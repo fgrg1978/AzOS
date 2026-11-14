@@ -246,16 +246,13 @@ pub(crate) fn openat(dirfd: c_int, path: CStr, oflag: c_int, _mode: mode_t) -> R
     let native = req.native;
     // POSIX paths resolve against the task's root `Cap<Dir>`: the kernel opens
     // the name beneath it and cannot be led out of it.
-    let root = azos_libsys::root_dir();
-    if root < 0 {
-        return Err(Errno(EACCES));
-    }
-    let h = azos_libsys::open_at(root as u32, &abs[1..], native);
-    if h == -1 {
+    let Ok(root) = azos_libsys::fs::root() else { return Err(Errno(EACCES)) };
+    let h = match azos_libsys::fs::open_at(root, &abs[1..], native) {
+        Ok(f) => f.into_raw(),
         // "-1 if the open fails": the call gives no reason.
-        return Err(Errno(if create { EACCES } else { ENOENT }));
-    }
-    let h = check(h)? as u32;
+        Err(azos_libsys::call_error::FsError::Refused) => return Err(Errno(if create { EACCES } else { ENOENT })),
+        Err(e) => return Err(super::errno_code(e.code())),
+    };
     let status = oflag & (O_ACCMODE | O_APPEND | O_NONBLOCK);
     let f = OpenFile::new(Kind::File, h, Some(abs.into()), status);
     fdtab::install(f, cloexec, 0).inspect_err(|_| {

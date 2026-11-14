@@ -700,7 +700,7 @@ pub extern "C" fn _start() -> ! {
         const E_CAPPERMS: isize = -(sys::Status::CapPerms as isize);
         const E_INVAL: isize = -(sys::Status::Invalid as isize);
 
-        let f = sys::open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::READ);
+        let f = open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::READ);
         report(b"file_open_typed(HELLO.TXT, O_RDONLY)", f >= 0, f);
         if f >= 0 {
             let c = f as u32;
@@ -717,7 +717,7 @@ pub extern "C" fn _start() -> ! {
             expect_errno(b"close_typed twice [stale]", sys::close_typed(c), E_CAPSTALE);
         }
         expect_errno(b"file_open_typed with neither READ nor WRITE",
-                     sys::open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::CREATE), E_INVAL);
+                     open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::CREATE), E_INVAL);
         let mut scratch = [0u8; 4];
         // Handle 0 names no kind at all: `SYS_INVOKE` refuses it as a malformed
         // call (Invalid, as `send_typed(0)` in abitest), not as a stale slot.
@@ -736,7 +736,7 @@ pub extern "C" fn _start() -> ! {
         const E_INVAL: isize = -(sys::Status::Invalid as isize);
         // Every name is beneath the task's root `Cap<Dir>` (read-only): the
         // write authority is the row's tree on `/fat` and `/tmp`.
-        let root = sys::root_dir() as u32;
+        let root = root_dir();
         let rc = |r: Result<(), sys::Status>| match r { Ok(()) => 0, Err(e) => e.to_syscall_ret() as isize };
         let mut st = [0u8; 48];
         let r = rc(sys::statfs_at(root, sys::cstr!(b"fat"), &mut st));
@@ -753,7 +753,7 @@ pub extern "C" fn _start() -> ! {
         let mut short = [0u8; 47];
         expect_errno(b"statfs(short buffer) -> -EINVAL", rc(sys::statfs_at(root, sys::cstr!(b"fat"), &mut short)), E_INVAL);
 
-        let f = sys::open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::READ);
+        let f = open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::READ);
         if f >= 0 {
             expect_errno(b"fsync_typed(READ-only file cap) -> 0", sys::fsync_typed(f as u32), 0);
             let _ = sys::close_typed(f as u32);
@@ -818,7 +818,7 @@ pub extern "C" fn _start() -> ! {
                      rc(sys::unlink_at(root, sys::cstr!(b"fat/NOSUCH.TXT"))), E_NOENT);
         expect_errno(b"rename(/fat/NOSUCH.TXT -> /fat/NEWNAME.TXT) -> -ENOENT [real errno]",
                      rc(sys::rename_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), sys::cstr!(b"fat/NEWNAME.TXT"))), E_NOENT);
-        let hf = sys::open_root(sys::cstr!(b"/fat/HERMF.TXT"), sys::OpenFlags::WRITE | sys::OpenFlags::CREATE);
+        let hf = open_root(sys::cstr!(b"/fat/HERMF.TXT"), sys::OpenFlags::WRITE | sys::OpenFlags::CREATE);
         report(b"file_open_typed(/fat/HERMF.TXT, CREATE) [tree /fat]", hf >= 0, hf);
         if hf >= 0 {
             expect_errno(b"file_write_typed(HERMF.TXT, 1 byte)", sys::file_write_typed(hf as u32, b"x"), 1);
@@ -1619,4 +1619,15 @@ const ABSENT_IRQ: u32 = 1000;
 fn panic(_: &core::panic::PanicInfo) -> ! {
     sys::println(b"[CAPTEST] PANIC");
     sys::exit(2);
+}
+
+/// `sys::fs::open_root` as the word these checks compare: the handle, or the
+/// negative status.
+fn open_root(path: &[u8], flags: sys::OpenFlags) -> isize {
+    sys::fs::open_root(path, flags).map_or_else(|e| e.word(), |f| f.into_raw() as isize)
+}
+
+/// The root directory's handle word, 0 without one.
+fn root_dir() -> u32 {
+    sys::fs::root().map_or(0, |d| d.raw())
 }

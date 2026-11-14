@@ -84,7 +84,7 @@ pub fn has_nul(s: &[u8]) -> bool {
 }
 
 /// The name of the absolute path `path` relative to the root directory
-/// (`root_dir`): its leading `/`s taken off. What `open_at(root_dir(), ..)`
+/// (`fs::root`): its leading `/`s taken off. What `fs::open_at(fs::root()?, ..)`
 /// takes for a path a program was given as `/fat/CONFIG.INI`. It resolves
 /// nothing and checks nothing: the kernel refuses a `..` that climbs out of
 /// the directory, and an empty name, however the name was made.

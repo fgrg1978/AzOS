@@ -299,7 +299,7 @@ const TCP_RING_MARKER: &[u8] = b"/fat/TCPRING.ON\0";
 /// Is this boot the `tcp: accept via ring` rows' (their disk carries
 /// [`TCP_RING_MARKER`])?
 fn tcp_ring_mode() -> bool {
-    let h = sys::open_root(TCP_RING_MARKER, sys::OpenFlags::READ);
+    let h = open_root(TCP_RING_MARKER, sys::OpenFlags::READ);
     if h < 0 {
         return false;
     }
@@ -938,19 +938,19 @@ fn check_paths_and_nul() {
     // ecall, so the kernel never scans past the literal.
     expect_eq(
         b"open(unterminated) -> E_INVAL from libsys",
-        sys::open_root(b"/fat/NOT_TERMINATED", sys::OpenFlags::READ),
+        open_root(b"/fat/NOT_TERMINATED", sys::OpenFlags::READ),
         sys::E_INVAL,
     );
     expect_eq(
         b"mkdir_at(unterminated) -> EINVAL from libsys",
-        sys::mkdir_at(sys::root_dir() as u32, b"nope").err().map_or(0, |e| e.to_syscall_ret() as isize),
+        sys::mkdir_at(root_dir(), b"nope").err().map_or(0, |e| e.to_syscall_ret() as isize),
         sys::E_INVAL,
     );
 
     // A properly terminated path reaches the kernel and gets a kernel answer
     // (not E_INVAL). Asserting a *missing* file keeps this independent of
     // whether a FAT32 image is attached — `qemu-smp` has no disk.
-    let rc = sys::open_root(sys::cstr!(b"/definitely/not/here"), sys::OpenFlags::READ);
+    let rc = open_root(sys::cstr!(b"/definitely/not/here"), sys::OpenFlags::READ);
     expect_true(
         b"open(cstr!, missing) reaches kernel, fails there",
         rc < 0 && rc != sys::E_INVAL,
@@ -2382,7 +2382,7 @@ extern "C" fn t_tables(_z: u64, _stack: u64, _arg: u64) -> ! {
     if sys::file_read_typed(h as u32, &mut b) == 1 {
         T_READ_OK.store(1, AO::Release);
     }
-    let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
+    let f = open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     T_OPENED.store(if f >= 0 { f as u32 } else { 0 }, AO::Release);
     T_TID.store(self_tid() as u32, AO::Release);
     let _ = sys::futex_wake(&T_TID, 1);
@@ -2567,7 +2567,7 @@ fn check_threads() {
         out(b"\n");
     }
     // 3. One capability table, one descriptor table.
-    let h = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
+    let h = open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     expect_true(b"threads: open a file for the thread", h >= 0);
     T_HANDLE.store(if h >= 0 { h as u32 } else { 0 }, AO::Release);
     T_READ_OK.store(0, AO::Relaxed);
@@ -3008,7 +3008,7 @@ fn check_mmap_prot() {
     };
     expect_eq(b"mprot: a store to PROT_READ memory faults (fault segv)", store(b"mmap-ro") as isize, azos_abi::exit_note::code::FAULT_SEGV as isize);
     expect_eq(b"mprot: PROT_READ memory reads zero", unsafe { core::ptr::read_volatile(ro as *const u8) } as isize, 0);
-    let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
+    let f = open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     let r = if f >= 0 {
         sys::file_read_typed(f as u32, unsafe { core::slice::from_raw_parts_mut(ro as *mut u8, 4) })
     } else { 0 };
@@ -3679,7 +3679,7 @@ fn check_fd_quota() {
     let mut fds = [-1isize; LIMIT + 2];
     let mut held = 0usize;
     for i in 0..LIMIT + 2 {
-        let fd = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
+        let fd = open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
         fds[i] = fd;
         if fd < 0 { break; }
         held += 1;
@@ -3694,7 +3694,7 @@ fn check_fd_quota() {
     if held > 0 {
         expect_eq(b"closing a file returns its slot to the quota",
                   sys::close_typed(fds[0] as u32), 0);
-        let again = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
+        let again = open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
         expect_true(b"after a close, the task may open once more", again >= 0);
         if again >= 0 { sys::close_typed(again as u32); }
         for i in 1..held { sys::close_typed(fds[i] as u32); }
@@ -3805,7 +3805,7 @@ fn check_close_names_one_object() {
     let mut files = [-1isize; FILES];
     let mut pair = (-1isize, -1isize, -1isize); // (file, socket, shared index)
     for f in files.iter_mut() {
-        let h = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
+        let h = open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
         if h < 0 {
             break;
         }
@@ -3904,7 +3904,7 @@ fn check_kernel_stubs() {
     //
     // `stat` is implemented (it was a `-1` stub asserted
     // here as one): the root is a directory.
-    let root = sys::root_dir() as u32;
+    let root = root_dir();
     let stat_rc = |r: &Result<sys::Stat, sys::Status>| match r { Ok(_) => 0, Err(e) => e.to_syscall_ret() as isize };
     let st = sys::stat_at(root, sys::cstr!(b"."));
     expect_eq(b"stat_at(root, .) -> 0", stat_rc(&st), 0);
@@ -4034,4 +4034,15 @@ fn check_foreign_abi() {
         return;
     }
     expect_eq(b"foreign: three traps reflected, answered and resumed", status as isize, 0);
+}
+
+/// `sys::fs::open_root` as the word these checks compare: the handle, or the
+/// negative status.
+fn open_root(path: &[u8], flags: sys::OpenFlags) -> isize {
+    sys::fs::open_root(path, flags).map_or_else(|e| e.word(), |f| f.into_raw() as isize)
+}
+
+/// The root directory's handle word, 0 without one.
+fn root_dir() -> u32 {
+    sys::fs::root().map_or(0, |d| d.raw())
 }

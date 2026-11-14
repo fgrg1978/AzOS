@@ -151,7 +151,7 @@ impl Abi for AzosAbi {
 
     /// `/fat/VSBLANES.TXT`, which only a filtered run's disk carries.
     fn lanes(&self) -> super::bench_core::Lanes {
-        let h = sys::open_root(b"/fat/VSBLANES.TXT\0", sys::OpenFlags::READ);
+        let h = open_root(b"/fat/VSBLANES.TXT\0", sys::OpenFlags::READ);
         if h < 0 { return super::bench_core::Lanes::all(); }
         let mut buf = [0u8; super::bench_core::LANES_MAX];
         let n = sys::file_read_typed(h as u32, &mut buf);
@@ -344,7 +344,12 @@ extern "C" fn fork_gate_entry() -> ! {
 /// Register [`fork_gate_entry`] once.
 /// A typed pipe transfer as the lane's word: the count, or the negative status.
 fn io_word(r: Result<usize, sys::call_error::IoError>) -> isize {
-    r.map_or_else(|e| -(e.code() as isize), |n| n as isize)
+    r.map_or_else(|e| e.word(), |n| n as isize)
+}
+
+/// `sys::fs::open_root` as the lane's word: the handle, or the negative status.
+fn open_root(path: &[u8], flags: sys::OpenFlags) -> isize {
+    sys::fs::open_root(path, flags).map_or_else(|e| e.word(), |f| f.into_raw() as isize)
 }
 
 fn fork_gate() {
@@ -391,7 +396,7 @@ impl Shell for AzosAbi {
         // tokens, read and written with no kernel entry.
         match sys::pipe::create() {
             Ok(ends) => Ok((ends[0] as u64, ends[1] as u64)),
-            Err(e) => Err(-(e.code() as i64)),
+            Err(e) => Err(e.word() as i64),
         }
     }
 
@@ -419,7 +424,7 @@ impl Shell for AzosAbi {
     fn fd_close(&self, fd: u64) { let _ = sys::pipe::close(fd as u32); }
 
     fn file_open_read_close(&self, buf: &mut [u8]) -> Result<(), i64> {
-        let h = sys::open_root(b"/fat/VSBENCH.ELF\0", sys::OpenFlags::READ);
+        let h = open_root(b"/fat/VSBENCH.ELF\0", sys::OpenFlags::READ);
         if h < 0 {
             return Err(h as i64);
         }
@@ -439,7 +444,7 @@ impl Shell for AzosAbi {
 
     /// `VSBENCH.ELF` opened read-only.
     fn file_hold(&self) -> Result<u64, i64> {
-        let h = sys::open_root(b"/fat/VSBENCH.ELF ", sys::OpenFlags::READ);
+        let h = open_root(b"/fat/VSBENCH.ELF ", sys::OpenFlags::READ);
         if h < 0 {
             return Err(h as i64);
         }
@@ -452,7 +457,7 @@ impl Shell for AzosAbi {
 
     fn tmp_setup(&self) -> Result<(), i64> {
         // The tree grant on `/tmp` admits the create.
-        let h = sys::open_root(TMP_PATH, sys::OpenFlags::READ_WRITE | sys::OpenFlags::CREATE);
+        let h = open_root(TMP_PATH, sys::OpenFlags::READ_WRITE | sys::OpenFlags::CREATE);
         if h < 0 {
             return Err(h as i64);
         }
@@ -467,7 +472,7 @@ impl Shell for AzosAbi {
     fn disk_setup(&self) -> Result<(), i64> { Ok(()) }
 
     fn disk_write_close(&self, data: &[u8], fsync: bool) -> Result<(), i64> {
-        let h = sys::open_root(DISK_PATH, REWRITE);
+        let h = open_root(DISK_PATH, REWRITE);
         if h < 0 {
             return Err(h as i64);
         }
@@ -481,7 +486,7 @@ impl Shell for AzosAbi {
     }
 
     fn tmp_open_read_close(&self, buf: &mut [u8]) -> Result<(), i64> {
-        let h = sys::open_root(TMP_PATH, sys::OpenFlags::READ);
+        let h = open_root(TMP_PATH, sys::OpenFlags::READ);
         if h < 0 {
             return Err(h as i64);
         }
@@ -514,16 +519,16 @@ impl super::bench_core::Uaccess for AzosAbi {
     /// name before it resolves it.
     fn ua_cstr(&self, path: &[u8]) -> i64 {
         let mut st = [0u8; 64];
-        let root = sys::root_dir();
-        if root < 0 {
-            return root as i64;
-        }
+        let root = match sys::fs::root() {
+            Ok(d) => d.raw(),
+            Err(e) => return e.word() as i64,
+        };
         let name = sys::below_root(path);
-        sys::invoke(root as u32, sys::invoke_abi::NODE_STATAT, [name.as_ptr() as u64, st.as_mut_ptr() as u64, 0, 0]).0 as i64
+        sys::invoke(root, sys::invoke_abi::NODE_STATAT, [name.as_ptr() as u64, st.as_mut_ptr() as u64, 0, 0]).0 as i64
     }
 
     fn ua_file_setup(&self) -> Result<(), i64> {
-        let h = sys::open_root(UA_PATH, REWRITE);
+        let h = open_root(UA_PATH, REWRITE);
         if h < 0 {
             return Err(h as i64);
         }
@@ -542,7 +547,7 @@ impl super::bench_core::Uaccess for AzosAbi {
     }
 
     fn ua_read(&self, buf: &mut [u8]) -> Result<(), i64> {
-        let h = sys::open_root(UA_PATH, sys::OpenFlags::READ);
+        let h = open_root(UA_PATH, sys::OpenFlags::READ);
         if h < 0 {
             return Err(h as i64);
         }
@@ -693,7 +698,7 @@ impl Net for AzosAbi {
     /// `/fat/VSBTCP.TXT`: the port, in decimal. Only the TCP pass's disk
     /// carries it.
     fn tcp_peer_port(&self) -> Option<u16> {
-        let h = sys::open_root(b"/fat/VSBTCP.TXT\0", sys::OpenFlags::READ);
+        let h = open_root(b"/fat/VSBTCP.TXT\0", sys::OpenFlags::READ);
         if h < 0 { return None; }
         let mut buf = [0u8; 8];
         let n = sys::file_read_typed(h as u32, &mut buf);

@@ -957,7 +957,7 @@ pub const E_PIPE: isize = azos_abi::error::Status::BrokenPipe.to_syscall_ret() a
 /// `azos_sched::copy_cstr_from_user` (`crates/core/sched/src/process.rs`),
 /// which scans forward from the pointer until it finds a zero byte — the
 /// slice length this library passes is never seen by the kernel. A caller
-/// writing `sys::open_at(dir, b"CONFIG.INI", 0)` therefore hands the kernel a
+/// writing `sys::fs::open_at(dir, b"CONFIG.INI", flags)` therefore hands the kernel a
 /// pointer into `.rodata` and lets it walk past the literal into whatever the
 /// linker placed next. That is exactly the bug that was found in
 /// `userspace/services/companion_client`.
@@ -965,7 +965,7 @@ pub const E_PIPE: isize = azos_abi::error::Status::BrokenPipe.to_syscall_ret() a
 /// `cstr!` removes the possibility instead of documenting it:
 ///
 /// ```ignore
-/// let fd = sys::open_at(dir, sys::cstr!(b"CONFIG.INI"), 0);
+/// let f = sys::fs::open_at(dir, sys::cstr!(b"CONFIG.INI"), OpenFlags::READ);
 /// ```
 ///
 /// An embedded NUL is a *compile* error (a `const` panic is evaluated at
@@ -1447,70 +1447,7 @@ const fn parse_page_size(s: &[u8]) -> usize {
 /// clamps anything longer, so a short count is normal, not an error.
 pub use azos_abi::syscall_nr::IO_MAX_BYTES;
 
-/// This task's root directory: the `Cap<Dir>` its signed row granted on `/`
-/// (a tree `Cap<File>`, `NODE_OPENAT`'s handle), looked up once. `NotFound`
-/// when the row grants none: the task then has no root to open beneath and can
-/// open only through a directory it holds some other way.
-///
-/// Whatever the task opens is beneath the directories it holds; this is the
-/// widest of them. A POSIX layer (relibc, the Linux runtime) resolves its
-/// absolute paths against it; a native program should hold a narrower
-/// directory and open beneath that.
-pub fn root_dir() -> isize {
-    match fs::root() {
-        Ok(d) => d.raw() as isize,
-        Err(e) => -(e.code() as isize),
-    }
-}
-
-/// Open `rel`, a NUL-terminated name relative to the directory `dir` (a
-/// `Cap<Dir>`: [`root_dir`], or a directory handle the task holds), and receive
-/// a `Cap<File>` for it (`NODE_OPENAT`). **There is no open by absolute path:**
-/// the name cannot start with `/` and cannot climb above `dir` with `..`; the
-/// kernel refuses both (`-1`), whatever the program passes.
-///
-/// The returned handle is not a small integer and not the descriptor behind
-/// it: hand it to [`file_read_typed`], [`file_write_typed`] and [`close_typed`]. The descriptor, when a
-/// call with no typed form needs it, is found with
-/// `cap_lookup(ty::FILE.raw(), fd)`.
-///
-/// The kernel reads the name with `copy_cstr_from_user` into a 512-byte
-/// buffer: it scans for a zero byte and **never sees `rel.len()`**. This
-/// wrapper rejects a slice with no NUL ([`E_INVAL`]) before the call. Prefer
-/// [`cstr!`], which appends the terminator at compile time:
-///
-/// ```ignore
-/// let f = sys::open_at(dir, sys::cstr!(b"CONFIG.INI"), OpenFlags::READ);
-/// ```
-///
-/// `OpenFlags::READ` and `WRITE` set the capability's permissions; an open
-/// with neither is `Invalid`. An open that writes, creates or truncates needs a tree of
-/// the task's row with `WRITE` that covers the file (`dir` itself when granted
-/// with `WRITE`, else another one): the root directory only names where to
-/// look, a write is authorised by the row's write trees (`CapPerms`). Returns the handle (`>= 0`), `-1` if the open
-/// fails, `CapKind` when `dir` is not a directory, or `TableFull` when the
-/// capability table is full.
-pub fn open_at(dir: u32, rel: &[u8], flags: OpenFlags) -> isize {
-    if !has_nul(rel) {
-        return E_INVAL;
-    }
-    invoke(dir, invoke_abi::NODE_OPENAT, [rel.as_ptr() as u64, flags.bits(), 0, 0]).0
-}
-
-/// Open `path`, a NUL-terminated absolute name such as `/fat/CONFIG.INI`,
-/// beneath this task's root directory ([`root_dir`]): [`open_at`] with the
-/// leading `/`s taken off. `NotFound` when the task's row grants no root
-/// directory (nothing is opened then, and the caller sees a plain failure, not
-/// a capability error from a garbage handle); otherwise as [`open_at`].
-pub fn open_root(path: &[u8], flags: OpenFlags) -> isize {
-    let root = root_dir();
-    if root < 0 {
-        return root;
-    }
-    open_at(root as u32, below_root(path), flags)
-}
-
-/// This task's root directory ([`root_dir`]) and the name of the absolute,
+/// This task's root directory ([`fs::root`]) and the name of the absolute,
 /// NUL-terminated `path` beneath it (`.` for `/` itself): what a program given
 /// an absolute path passes to the `*at` ops. The kernel takes no absolute
 /// path; this resolves nothing either, so a `..` that would climb above the

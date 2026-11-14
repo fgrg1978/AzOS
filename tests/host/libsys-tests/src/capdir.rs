@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Storage L12 on the libsys side: the only open the native API has is
-//! `open_at(dir, rel, flags)` on a `Cap<Dir>`; there is no open by path in the
-//! global namespace.
+//! `fs::open_at(dir, name, flags)` on a `Cap<Dir>`; there is no open by path in
+//! the global namespace.
 //!
 //! `lib.rs` cannot be pulled into a host test (it is `ecall`), so the rows
 //! that concern the wrappers read its source: what is checked is what ships.
@@ -35,40 +35,39 @@ fn below_root_takes_off_the_leading_slashes_only() {
     assert_eq!(below_root(b"/../etc"), b"../etc", "the kernel refuses the climb, not this");
 }
 
-/// **No ambient path open is left in the native API.** `DOMAIN_OPEN`, `open`
-/// and `file_open_typed` are gone from the library and the op list; the open is
-/// `NODE_OPENAT` on a directory handle.
+/// **No ambient path open is left in the native API.** `DOMAIN_OPEN`, `open`,
+/// `file_open_typed` and the word-answering `open_root`, `root_dir` and
+/// `open_at` are gone from the library and the op list; the open is
+/// `NODE_OPENAT` on a directory handle (`fs::open_at`).
 ///
-/// **Canary.** Re-add `pub fn open(path: &[u8], flags: u64)` to lib.rs: the
-/// first assert finds it.
+/// **Canary.** Re-add `pub fn open_root(path: &[u8], flags: OpenFlags) ->
+/// isize` to lib.rs: the first assert finds it.
 #[test]
 fn the_native_api_has_no_open_by_path() {
     let lib = code(LIB);
-    for banned in ["pub fn open(", "pub fn file_open_typed(", "DOMAIN_OPEN"] {
+    for banned in ["pub fn open(", "pub fn file_open_typed(", "DOMAIN_OPEN", "pub fn open_root(", "pub fn root_dir(", "pub fn open_at("] {
         assert!(!lib.iter().any(|l| l.contains(banned)), "libsys still has `{banned}`");
     }
     assert!(!code(ABI).iter().any(|l| l.contains("DOMAIN_OPEN")), "the op list still has DOMAIN_OPEN");
     assert!(!code(SECCOMP).iter().any(|l| l.contains("DOMAIN_OPEN")), "a profile still lists DOMAIN_OPEN");
-    assert!(lib.iter().any(|l| l.contains("pub fn open_at(dir: u32, rel: &[u8], flags: OpenFlags)")));
-    assert!(lib.iter().any(|l| l.contains("invoke_abi::NODE_OPENAT")));
+    let fs = code(FS);
+    assert!(fs.iter().any(|l| l.contains("pub fn open_at(dir: CapRef<'_, Dir>, name: &[u8], flags: OpenFlags) -> Result<Cap<File>, FsError>")));
     // The handle the open goes through is the caller's directory, never the
     // domain's self handle.
-    let at = LIB.find("pub fn open_at(").expect("open_at");
-    let body = &LIB[at..at + LIB[at..].find("\n}\n").unwrap()];
+    let at = FS.find("pub fn open_at(").expect("fs::open_at");
+    let body = &FS[at..at + FS[at..].find("\n}\n").unwrap()];
+    assert!(body.contains("invoke(dir.raw(), NODE_OPENAT"), "{body}");
     assert!(!body.contains("DOMAIN_SELF"), "open_at invokes the domain, not a directory");
 }
 
 /// **The root directory is looked up by the kernel's constant, not guessed.**
 /// `fs::root` asks the table for the `Dir` capability (the `FILE` wire type)
 /// whose resource is `ROOT_DIR_RESOURCE`, the tree on `/` that the kernel
-/// interns first; the raw `root_dir` answers the same word.
+/// interns first.
 #[test]
 fn the_root_directory_is_looked_up_by_the_constant_resource() {
     let at = FS.find("pub fn root()").expect("fs::root");
     let body = &FS[at..at + FS[at..].find("\n}\n").unwrap()];
     assert!(body.contains("let found: Result<Cap<Dir>, TableError> = caps::lookup(ROOT_DIR_RESOURCE);"), "{body}");
-    let at = LIB.find("pub fn root_dir()").expect("root_dir");
-    let body = &LIB[at..at + LIB[at..].find("\n}\n").unwrap()];
-    assert!(body.contains("fs::root()"), "{body}");
     assert!(ABI.contains("pub const ROOT_DIR_RESOURCE: u32 = 0x4000_0000;"));
 }

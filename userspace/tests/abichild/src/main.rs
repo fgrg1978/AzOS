@@ -283,7 +283,7 @@ fn store_code() {}
 /// read was refused.
 fn read_into_code() -> ! {
     let code = store_code as fn() as usize;
-    let f = sys::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
+    let f = open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     let code_buf = unsafe { core::slice::from_raw_parts_mut(code as *mut u8, 1) };
     let r = if f >= 0 { sys::file_read_typed(f as u32, code_buf) } else { -1 };
     sys::exit(if f >= 0 && r < 0 { 0 } else { 1 })
@@ -602,4 +602,10 @@ fn foreign() -> ! {
     // SAFETY: a frame that starts the program above on its own stack.
     let rc = unsafe { sys::foreign_resume(&f) };
     sys::exit(if rc < 0 { 15 } else { 16 })
+}
+
+/// `sys::fs::open_root` as the word these checks compare: the handle, or the
+/// negative status.
+fn open_root(path: &[u8], flags: sys::OpenFlags) -> isize {
+    sys::fs::open_root(path, flags).map_or_else(|e| e.word(), |f| f.into_raw() as isize)
 }

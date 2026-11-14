@@ -143,15 +143,10 @@ impl Native for Sys {
     }
     fn file_open(&self, path: &[u8], flags: sys::OpenFlags) -> i64 {
         // The runtime's POSIX paths resolve against the task's root `Cap<Dir>`.
-        let root = sys::root_dir();
-        if root < 0 {
-            return root as i64;
+        match sys::fs::open_root(path, flags) {
+            Ok(f) => f.into_raw() as i64,
+            Err(e) => e.word() as i64,
         }
-        let mut rel = path;
-        while rel.first() == Some(&b'/') {
-            rel = &rel[1..];
-        }
-        sys::open_at(root as u32, rel, flags) as i64
     }
     fn handle_read(&self, h: u32, buf: &mut [u8]) -> i64 {
         sys::file_read_typed(h, buf) as i64
