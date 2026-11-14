@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! SpacemiT K1 PWM (`spacemit,k1-pwm` with the `marvell,pxa910-pwm` fallback)
-//! over a register trait.
+//! over its register window.
 //!
 //! The K1 has 20 PWM controllers, each one output with a register window of
 //! its own (`pwm@d401a000` + `n * 0x400` for `n` in 0..8, `pwm@d4020000` +
@@ -49,17 +49,11 @@
 //! [`timing_for`] refuses it (`pwm_set_period` answers -1, as
 //! `pxa_pwm_config` answers Invalid for `prescale > 63`).
 //!
-//! The register access is the [`PxaPwmBus`] trait, so the host suite
-//! (`tests/host/drivers-tests`, `pwm_k1_tests`) runs the driver against a
+//! The registers are one controller's `azos_drvkit::Mmio` window, so the host
+//! suite (`tests/host/drivers-tests`, `pwm_k1_tests`) runs the driver against a
 //! register-level model of the part.
 
-/// Register access to one controller's window, supplied by the board.
-pub trait PxaPwmBus {
-    /// Read the register at byte offset `off`.
-    fn read32(&mut self, off: usize) -> u32;
-    /// Write the register at byte offset `off`.
-    fn write32(&mut self, off: usize, v: u32);
-}
+use azos_drvkit::Mmio;
 
 /// `PWMCR`, `PWMDCR`, `PWMPCR` of `pwm-pxa.c`.
 mod reg {
@@ -149,7 +143,7 @@ pub struct PxaPwm<B> {
     bus: B,
 }
 
-impl<B: PxaPwmBus> PxaPwm<B> {
+impl<B: Mmio> PxaPwm<B> {
     /// Wrap the bus. Nothing is written.
     pub const fn new(bus: B) -> Self {
         Self { bus }
@@ -158,7 +152,7 @@ impl<B: PxaPwmBus> PxaPwm<B> {
     /// Program the whole configuration in the order `pxa_pwm_config` does:
     /// `PWMCR` (prescale and `PWMCR_SD`), `PWMDCR`, `PWMPCR`. `dcr` is the raw
     /// duty register value ([`duty_count`], or 0 for an inactive output).
-    pub fn configure(&mut self, t: Timing, dcr: u32) {
+    pub fn configure(&self, t: Timing, dcr: u32) {
         self.bus.write32(reg::PWMCR, t.prescale | reg::CR_SD);
         self.bus.write32(reg::PWMDCR, dcr);
         self.bus.write32(reg::PWMPCR, t.pv);
@@ -166,13 +160,13 @@ impl<B: PxaPwmBus> PxaPwm<B> {
 
     /// Change the duty only: ONE store to `PWMDCR`. This is the stop path
     /// (duty 0) and what a duty write that leaves the period alone needs.
-    pub fn set_duty_reg(&mut self, dcr: u32) {
+    pub fn set_duty_reg(&self, dcr: u32) {
         self.bus.write32(reg::PWMDCR, dcr);
     }
 
     /// The duty percentage the part is programmed for now, decoded from the
     /// registers ([`duty_pct_of`]).
-    pub fn duty_pct(&mut self) -> u32 {
+    pub fn duty_pct(&self) -> u32 {
         let dcr = self.bus.read32(reg::PWMDCR);
         let pcr = self.bus.read32(reg::PWMPCR);
         duty_pct_of(dcr, pcr)
@@ -259,7 +253,7 @@ impl ChanState {
     /// that landed between this writer's computation and its stores would
     /// otherwise be overwritten with the stale duty). -1 when the period is
     /// out of range.
-    fn apply<B: PxaPwmBus>(&self, pwm: &mut PxaPwm<B>) -> i32 {
+    fn apply<B: Mmio>(&self, pwm: &PxaPwm<B>) -> i32 {
         match self.programmed() {
             Some((t, dcr)) => {
                 pwm.configure(t, dcr);
@@ -299,14 +293,14 @@ impl ChanState {
     }
 
     /// Start driving the duty. A channel nobody gave a duty stays low.
-    pub fn enable<B: PxaPwmBus>(&self, pwm: &mut PxaPwm<B>) -> i32 {
+    pub fn enable<B: Mmio>(&self, pwm: &PxaPwm<B>) -> i32 {
         self.enabled.store(true, Ordering::Release);
         self.apply(pwm)
     }
 
     /// Stop driving: ONE store, `PWMDCR` = 0, the output sits inactive. The
     /// period and duty are kept for the next [`enable`](ChanState::enable).
-    pub fn disable<B: PxaPwmBus>(&self, pwm: &mut PxaPwm<B>) -> i32 {
+    pub fn disable<B: Mmio>(&self, pwm: &PxaPwm<B>) -> i32 {
         self.enabled.store(false, Ordering::Release);
         pwm.set_duty_reg(0);
         0
@@ -316,7 +310,7 @@ impl ChanState {
     /// range ([`timing_for`]); `OUT_OF_RANGE` when it is shorter than the
     /// duty (a clamp of the duty to it would be full duty). The duty keeps its
     /// nanoseconds (a held one its percentage). The caller holds the channel's configuration lock.
-    pub fn set_period<B: PxaPwmBus>(&self, pwm: &mut PxaPwm<B>, period_ns: u32) -> i32 {
+    pub fn set_period<B: Mmio>(&self, pwm: &PxaPwm<B>, period_ns: u32) -> i32 {
         if timing_for(period_ns).is_none() {
             return -1;
         }
@@ -332,7 +326,7 @@ impl ChanState {
     /// Set the duty in nanoseconds; `OUT_OF_RANGE` past the period. -1 on a
     /// held channel unless it is the duty the stop holds. The caller holds the
     /// channel's configuration lock.
-    pub fn set_duty<B: PxaPwmBus>(&self, pwm: &mut PxaPwm<B>, duty_ns: u32) -> i32 {
+    pub fn set_duty<B: Mmio>(&self, pwm: &PxaPwm<B>, duty_ns: u32) -> i32 {
         if !crate::pwm_range::duty_fits(duty_ns, self.period_ns.load(Ordering::Acquire)) {
             return crate::pwm_range::OUT_OF_RANGE;
         }
@@ -346,7 +340,7 @@ impl ChanState {
     }
 
     /// Set the duty as a percentage of the period (clamped to 100).
-    pub fn set_duty_pct<B: PxaPwmBus>(&self, pwm: &mut PxaPwm<B>, pct: u32) -> i32 {
+    pub fn set_duty_pct<B: Mmio>(&self, pwm: &PxaPwm<B>, pct: u32) -> i32 {
         match self.write_pct(pwm, pct) {
             Some((_, true)) => 0,
             _ => -1,
@@ -359,13 +353,13 @@ impl ChanState {
     /// channel, shows up as a different number. `None` when the period is out
     /// of range. On a held channel a duty that would change it is refused and
     /// the number is the stop's.
-    pub fn set_duty_pct_reporting<B: PxaPwmBus>(&self, pwm: &mut PxaPwm<B>, pct: u32) -> Option<u32> {
+    pub fn set_duty_pct_reporting<B: Mmio>(&self, pwm: &PxaPwm<B>, pct: u32) -> Option<u32> {
         self.write_pct(pwm, pct).map(|(applied, _)| applied)
     }
 
     /// The duty write of the two above: the applied percentage and whether
     /// the command stands (the hold did not refuse it, before or after).
-    fn write_pct<B: PxaPwmBus>(&self, pwm: &mut PxaPwm<B>, pct: u32) -> Option<(u32, bool)> {
+    fn write_pct<B: Mmio>(&self, pwm: &PxaPwm<B>, pct: u32) -> Option<(u32, bool)> {
         if let Some(h) = self.held().filter(|&h| h != pct.min(100)) {
             return Some((h, false));
         }
@@ -386,7 +380,7 @@ impl ChanState {
     /// period is out of range) is recorded as a stop to 0 whatever `pct` asks,
     /// so the stop path can never start an output, not even through a later
     /// `enable`.
-    pub fn stop_to<B: PxaPwmBus>(&self, pwm: &mut PxaPwm<B>, pct: u32) {
+    pub fn stop_to<B: Mmio>(&self, pwm: &PxaPwm<B>, pct: u32) {
         let (enabled, period_ns, _) = self.snapshot();
         let pct = if enabled { pct.min(100) } else { 0 };
         // The hold, the fence, then the cache and the register: a writer that

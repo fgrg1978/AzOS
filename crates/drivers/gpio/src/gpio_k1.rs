@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SpacemiT K1 GPIO controller (`spacemit,k1-gpio`, `gpio@d4019000`) over a
-//! register trait.
+//! SpacemiT K1 GPIO controller (`spacemit,k1-gpio`, `gpio@d4019000`) over its
+//! register window.
 //!
 //! The controller is the PXA-family GPIO block: four banks of 32 pins, every
 //! register a *set* of words, one per bank. All of it is from Linux v7.2.9
@@ -45,9 +45,11 @@
 //! and cannot lose a neighbour's update. Only a direction change reads and
 //! writes `GPDR`; the caller serialises those.
 //!
-//! The register access is the [`K1GpioBus`] trait, so the host suite
-//! (`tests/host/drivers-tests`, `gpio_k1_tests`) runs the driver against a
-//! register-level model of the part.
+//! The registers are the controller's `azos_drvkit::Mmio` window, so the host
+//! suite (`tests/host/drivers-tests`, `gpio_k1_tests`) runs the driver against
+//! a register-level model of the part.
+
+use azos_drvkit::Mmio;
 
 /// Pins of the controller: 4 banks of 32. The kernel exposes the first
 /// `gpio::GPIO_MAX_PINS`.
@@ -72,13 +74,6 @@ mod reg {
     pub const GAPMASK: usize = 0x9c;
 }
 
-/// Register access to the controller's window, supplied by the board.
-pub trait K1GpioBus {
-    /// Read the register at byte offset `off`.
-    fn read32(&mut self, off: usize) -> u32;
-    /// Write the register at byte offset `off`.
-    fn write32(&mut self, off: usize, v: u32);
-}
 
 /// Byte offset of `register` for `pin`'s bank, and `pin`'s bit in it. `None`
 /// for a pin the controller does not have.
@@ -94,7 +89,7 @@ pub struct K1Gpio<B> {
     bus: B,
 }
 
-impl<B: K1GpioBus> K1Gpio<B> {
+impl<B: Mmio> K1Gpio<B> {
     /// Wrap the bus. Nothing is written: the pins keep the direction and
     /// level the firmware left (a board's reset and power-enable lines are
     /// among them).
@@ -104,14 +99,14 @@ impl<B: K1GpioBus> K1Gpio<B> {
 
     /// The level `pin` is at (`GPLR`), whatever its direction. `None` for a
     /// pin the controller does not have.
-    pub fn level(&mut self, pin: u32) -> Option<bool> {
+    pub fn level(&self, pin: u32) -> Option<bool> {
         let (off, bit) = locate(reg::GPLR, pin)?;
         Some(self.bus.read32(off) & bit != 0)
     }
 
     /// Drive `pin`'s output latch high or low: ONE store to `GPSR` or `GPCR`,
     /// no read, no lock. `false` for a pin the controller does not have.
-    pub fn set_level(&mut self, pin: u32, high: bool) -> bool {
+    pub fn set_level(&self, pin: u32, high: bool) -> bool {
         let Some((off, bit)) = locate(if high { reg::GPSR } else { reg::GPCR }, pin) else {
             return false;
         };
@@ -123,7 +118,7 @@ impl<B: K1GpioBus> K1Gpio<B> {
     /// same pin at once is a race of intent, not a corruption: each write
     /// still changes this pin only. `false` for a pin the controller does not
     /// have.
-    pub fn toggle(&mut self, pin: u32) -> bool {
+    pub fn toggle(&self, pin: u32) -> bool {
         match self.level(pin) {
             Some(now) => self.set_level(pin, !now),
             None => false,
@@ -136,7 +131,7 @@ impl<B: K1GpioBus> K1Gpio<B> {
     /// them). The word is read back, and the call is true only if `pin` now
     /// has the direction asked: a controller whose clock is off, or a pin the
     /// controller does not have, is false.
-    pub fn set_output(&mut self, pin: u32, output: bool) -> bool {
+    pub fn set_output(&self, pin: u32, output: bool) -> bool {
         let Some((off, bit)) = locate(reg::GPDR, pin) else {
             return false;
         };
@@ -147,7 +142,7 @@ impl<B: K1GpioBus> K1Gpio<B> {
 
     /// Whether `pin` is an output now (`GPDR`). `None` for a pin the
     /// controller does not have.
-    pub fn is_output(&mut self, pin: u32) -> Option<bool> {
+    pub fn is_output(&self, pin: u32) -> Option<bool> {
         let (off, bit) = locate(reg::GPDR, pin)?;
         Some(self.bus.read32(off) & bit != 0)
     }
@@ -155,7 +150,7 @@ impl<B: K1GpioBus> K1Gpio<B> {
     /// Before the kernel routes the controller's line: in every bank, every
     /// pin masked, edge detection off, and every edge the firmware left
     /// latched cleared. Writes only; no level or direction register.
-    pub fn edge_irq_init(&mut self) {
+    pub fn edge_irq_init(&self) {
         for bank in BANK_OFFSETS {
             self.bus.write32(bank + reg::GAPMASK, 0);
             self.bus.write32(bank + reg::GCRER, !0);
@@ -167,7 +162,7 @@ impl<B: K1GpioBus> K1Gpio<B> {
     /// Detect both edges of `pin` (`on`), or neither: one store to a set or
     /// a clear register per edge, no lock. `false` for a pin the controller
     /// does not have.
-    pub fn set_both_edges(&mut self, pin: u32, on: bool) -> bool {
+    pub fn set_both_edges(&self, pin: u32, on: bool) -> bool {
         let (rise, fall) = if on { (reg::GSRER, reg::GSFER) } else { (reg::GCRER, reg::GCFER) };
         let (Some((r, bit)), Some((f, _))) = (locate(rise, pin), locate(fall, pin)) else {
             return false;
@@ -180,7 +175,7 @@ impl<B: K1GpioBus> K1Gpio<B> {
     /// Mask (`false`) or unmask (`true`) `pin`'s interrupt: a read-modify-write
     /// of the bank's `GAPMASK`, which the CALLER serialises (the interrupt
     /// handler masks under the same lock).
-    pub fn set_unmasked(&mut self, pin: u32, on: bool) -> bool {
+    pub fn set_unmasked(&self, pin: u32, on: bool) -> bool {
         let Some((off, bit)) = locate(reg::GAPMASK, pin) else { return false };
         let cur = self.bus.read32(off);
         self.bus.write32(off, if on { cur | bit } else { cur & !bit });
@@ -192,7 +187,7 @@ impl<B: K1GpioBus> K1Gpio<B> {
     /// that bit only) and mask the pin, and say so. The caller samples the
     /// level and unmasks it again; an edge latched while it is masked stays
     /// for that unmask.
-    pub fn take(&mut self, pin: u32) -> bool {
+    pub fn take(&self, pin: u32) -> bool {
         let (Some((off, bit)), Some((mask, _))) = (locate(reg::GEDR, pin), locate(reg::GAPMASK, pin)) else {
             return false;
         };
@@ -205,7 +200,7 @@ impl<B: K1GpioBus> K1Gpio<B> {
 
     /// The handler's step for a COUNTED pin: if its edge is latched and the
     /// pin unmasked, clear the edge, leave it unmasked, and say so.
-    pub fn take_counted(&mut self, pin: u32) -> bool {
+    pub fn take_counted(&self, pin: u32) -> bool {
         let (Some((off, bit)), Some((mask, _))) = (locate(reg::GEDR, pin), locate(reg::GAPMASK, pin)) else {
             return false;
         };
@@ -214,7 +209,7 @@ impl<B: K1GpioBus> K1Gpio<B> {
 
     /// Clear `pin`'s latched edge: one store of its bit to `GEDR` (write one
     /// to clear), no other pin's edge touched.
-    pub fn ack(&mut self, pin: u32) -> bool {
+    pub fn ack(&self, pin: u32) -> bool {
         let Some((off, bit)) = locate(reg::GEDR, pin) else { return false };
         self.bus.write32(off, bit);
         true

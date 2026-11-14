@@ -87,8 +87,8 @@ impl Block {
 #[derive(Clone)]
 struct Bus(Rc<RefCell<Block>>);
 
-impl Jh7110Bus for Bus {
-    fn read32(&mut self, off: usize) -> u32 {
+impl Bus {
+    fn rd(&self, off: usize) -> u32 {
         let mut b = self.0.borrow_mut();
         match off {
             M_EN => b.en,
@@ -99,7 +99,7 @@ impl Jh7110Bus for Bus {
             }
         }
     }
-    fn write32(&mut self, off: usize, v: u32) {
+    fn wr(&self, off: usize, v: u32) {
         let mut b = self.0.borrow_mut();
         b.writes += 1;
         match off {
@@ -120,6 +120,8 @@ impl Jh7110Bus for Bus {
     }
 }
 
+azos_drvkit::model32!(Bus);
+
 fn part() -> (Rc<RefCell<Block>>, Jh7110Irq<Bus>) {
     let b = Rc::new(RefCell::new(Block::default()));
     (b.clone(), Jh7110Irq::new(Bus(b)))
@@ -127,7 +129,7 @@ fn part() -> (Rc<RefCell<Block>>, Jh7110Irq<Bus>) {
 
 #[test]
 fn init_masks_everything_clears_what_the_firmware_left_and_enables_the_block() {
-    let (b, mut c) = part();
+    let (b, c) = part();
     {
         let mut m = b.borrow_mut();
         m.ie = [0xffff_ffff, 0xffff_ffff];
@@ -142,7 +144,7 @@ fn init_masks_everything_clears_what_the_firmware_left_and_enables_the_block() {
 
 #[test]
 fn an_edge_on_the_armed_pin_raises_the_line_and_take_acks_and_masks() {
-    let (b, mut c) = part();
+    let (b, c) = part();
     c.init();
     for pin in [30u32, 33, 63] {
         assert!(c.set_both_edges(pin));
@@ -162,7 +164,7 @@ fn an_edge_on_the_armed_pin_raises_the_line_and_take_acks_and_masks() {
 
 #[test]
 fn take_ignores_another_pins_edge() {
-    let (b, mut c) = part();
+    let (b, c) = part();
     c.init();
     c.set_both_edges(30);
     c.set_unmasked(30, true);
@@ -174,7 +176,7 @@ fn take_ignores_another_pins_edge() {
 
 #[test]
 fn arming_one_pin_leaves_its_word_neighbours_alone() {
-    let (b, mut c) = part();
+    let (b, c) = part();
     {
         let mut m = b.borrow_mut();
         m.is = [0x0000_0005, 0];
@@ -190,7 +192,7 @@ fn arming_one_pin_leaves_its_word_neighbours_alone() {
 
 #[test]
 fn a_pin_the_block_does_not_have_is_refused_without_a_write() {
-    let (b, mut c) = part();
+    let (b, c) = part();
     assert!(!c.set_both_edges(64));
     assert!(!c.set_unmasked(64, true));
     assert!(!c.take(64));

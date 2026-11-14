@@ -12,7 +12,7 @@
 //! and the edge path a press at the edge's own handling.
 
 use super::debounce::{Step, Switch};
-use super::gpio_jh7110_irq::{Jh7110Bus, Jh7110Irq};
+use super::gpio_jh7110_irq::Jh7110Irq;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -53,12 +53,12 @@ impl Block {
 #[derive(Clone)]
 struct Bus(Rc<RefCell<Block>>);
 
-impl Jh7110Bus for Bus {
-    fn read32(&mut self, off: usize) -> u32 {
+impl Bus {
+    fn rd(&self, off: usize) -> u32 {
         let b = self.0.borrow();
         if off == 0x110 { b.ris & b.get(0x100) } else { b.get(off) }
     }
-    fn write32(&mut self, off: usize, v: u32) {
+    fn wr(&self, off: usize, v: u32) {
         let mut b = self.0.borrow_mut();
         if off == 0x0e8 {
             let rising = !b.get(0x0e8) & v;
@@ -68,12 +68,14 @@ impl Jh7110Bus for Bus {
     }
 }
 
+azos_drvkit::model32!(Bus);
+
 /// The edge path: the changes of the pad at one instant are applied, then
 /// handled (the handler, then the woken task's sample); a release window also
 /// gets its deadline sample. Returns the times of the presses.
 fn edge_path(history: &[(Us, bool)]) -> Vec<Us> {
     let block = Rc::new(RefCell::new(Block { level: true, ..Default::default() }));
-    let mut irq = Jh7110Irq::new(Bus(block.clone()));
+    let irq = Jh7110Irq::new(Bus(block.clone()));
     irq.init();
     irq.set_both_edges(PIN);
     irq.ack(PIN);
@@ -175,7 +177,7 @@ fn a_glitch_over_before_the_sample_is_not_a_press() {
 #[test]
 fn a_switch_held_at_the_arm_is_a_press_with_no_edge() {
     let block = Rc::new(RefCell::new(Block { level: false, ..Default::default() }));
-    let mut irq = Jh7110Irq::new(Bus(block.clone()));
+    let irq = Jh7110Irq::new(Bus(block.clone()));
     irq.init();
     irq.set_both_edges(PIN);
     irq.ack(PIN);

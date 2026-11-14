@@ -255,6 +255,7 @@ pub use sim::*;
 mod mmio {
     use super::*;
     use crate::pwm_hold::ChanHold;
+    use azos_drvkit::Mmio;
     use azos_drv_base::window::{Taken, Window};
 
     /// The `starfive,jh7110-pwm` window, attached when the hardware bus binds
@@ -327,19 +328,21 @@ mod mmio {
     /// An unbound read is 0 and an unbound write goes nowhere; the entry
     /// points check `bound()` first and answer "absent".
     #[inline(always)]
+    fn regs() -> Option<azos_drvkit::Window> {
+        // SAFETY: the base the bus bound and the kernel mapped; every offset
+        // used is one of the controller's word registers.
+        WINDOW.base().map(|b| unsafe { azos_drvkit::Window::new(b) })
+    }
+
+    #[inline(always)]
     fn reg_read(off: usize) -> u32 {
-        match WINDOW.base() {
-            // SAFETY: the base the bus bound and the kernel mapped.
-            Some(b) => unsafe { azos_arch_api::mmio::read32(b + off) },
-            None => 0,
-        }
+        regs().map_or(0, |r| r.read32(off))
     }
 
     #[inline(always)]
     fn reg_write(off: usize, val: u32) {
-        if let Some(b) = WINDOW.base() {
-            // SAFETY: as `reg_read`.
-            unsafe { azos_arch_api::mmio::write32(b + off, val) }
+        if let Some(r) = regs() {
+            r.write32(off, val)
         }
     }
 
@@ -575,7 +578,7 @@ pub use mmio::*;
 #[cfg(feature = "k1")]
 mod k1 {
     use super::*;
-    use crate::pwm_k1::{self, ChanState, PxaPwm, PxaPwmBus};
+    use crate::pwm_k1::{self, ChanState, PxaPwm};
     use azos_drv_base::window::{Taken, Window};
     use azos_sync::SpinLock;
 
@@ -606,28 +609,19 @@ mod k1 {
     /// and a duty change are three stores). The stop path does not take it.
     static CONFIG_LOCKS: [SpinLock<()>; PWM_MAX_CHANNELS] = [const { SpinLock::new(()) }; PWM_MAX_CHANNELS];
 
-    /// One controller's registers over its mapped window.
-    struct Mmio(usize);
-
-    impl PxaPwmBus for Mmio {
-        #[inline(always)]
-        fn read32(&mut self, off: usize) -> u32 {
-            // SAFETY: the base the bus bound and the kernel mapped; `off` is
-            // one of the block's three registers (below 0x10).
-            unsafe { azos_arch_api::mmio::read32(self.0 + off) }
-        }
-        #[inline(always)]
-        fn write32(&mut self, off: usize, v: u32) {
-            // SAFETY: as `read32`.
-            unsafe { azos_arch_api::mmio::write32(self.0 + off, v) }
-        }
+    /// The controller whose window the bus bound at `base`.
+    #[inline(always)]
+    fn at(base: usize) -> PxaPwm<azos_drvkit::Window> {
+        // SAFETY: the base the bus bound and the kernel mapped; the driver
+        // touches only the block's three registers (below 0x10).
+        PxaPwm::new(unsafe { azos_drvkit::Window::new(base) })
     }
 
     /// Channel `ch`'s controller, `None` when `ch` does not exist or no node
     /// is bound to it.
     #[inline(always)]
-    fn controller(ch: u32) -> Option<PxaPwm<Mmio>> {
-        WINDOWS.get(ch as usize)?.base().map(|b| PxaPwm::new(Mmio(b)))
+    fn controller(ch: u32) -> Option<PxaPwm<azos_drvkit::Window>> {
+        WINDOWS.get(ch as usize)?.base().map(at)
     }
 
     /// Whether any controller is attached (the tree had a PWM node the bus
@@ -642,42 +636,42 @@ mod k1 {
     pub fn pwm_attach(base: usize) -> Result<(), Taken> {
         let ch = pwm_k1::channel_of(base).filter(|&c| c < PWM_MAX_CHANNELS).ok_or(Taken)?;
         WINDOWS[ch].attach(base)?;
-        PxaPwm::new(Mmio(base)).set_duty_reg(0);
+        at(base).set_duty_reg(0);
         azos_drv_sys::kprintln!("[PWM] channel {} on SpacemiT K1 controller @ {:#010x}", ch, base);
         Ok(())
     }
 
     pub fn pwm_enable(ch: u32) -> i32 {
-        let Some(mut pwm) = controller(ch) else { return -1 };
+        let Some(pwm) = controller(ch) else { return -1 };
         let _guard = CONFIG_LOCKS[ch as usize].lock();
-        CHANNELS[ch as usize].enable(&mut pwm)
+        CHANNELS[ch as usize].enable(&pwm)
     }
 
     pub fn pwm_disable(ch: u32) -> i32 {
-        let Some(mut pwm) = controller(ch) else { return -1 };
+        let Some(pwm) = controller(ch) else { return -1 };
         let _guard = CONFIG_LOCKS[ch as usize].lock();
-        CHANNELS[ch as usize].disable(&mut pwm)
+        CHANNELS[ch as usize].disable(&pwm)
     }
 
     /// Set the channel's period. Refused (-1) when it needs a prescale past
     /// the 6-bit field: the range is 78 ns..5.12 ms at the 12.8 MHz function
     /// clock (`pwm_k1`).
     pub fn pwm_set_period(ch: u32, period_ns: u32) -> i32 {
-        let Some(mut pwm) = controller(ch) else { return -1 };
+        let Some(pwm) = controller(ch) else { return -1 };
         let _guard = CONFIG_LOCKS[ch as usize].lock();
-        CHANNELS[ch as usize].set_period(&mut pwm, period_ns)
+        CHANNELS[ch as usize].set_period(&pwm, period_ns)
     }
 
     pub fn pwm_set_duty(ch: u32, duty_ns: u32) -> i32 {
-        let Some(mut pwm) = controller(ch) else { return -1 };
+        let Some(pwm) = controller(ch) else { return -1 };
         let _guard = CONFIG_LOCKS[ch as usize].lock();
-        CHANNELS[ch as usize].set_duty(&mut pwm, duty_ns)
+        CHANNELS[ch as usize].set_duty(&pwm, duty_ns)
     }
 
     pub fn pwm_set_duty_pct(ch: u32, pct: u32) -> i32 {
-        let Some(mut pwm) = controller(ch) else { return -1 };
+        let Some(pwm) = controller(ch) else { return -1 };
         let _guard = CONFIG_LOCKS[ch as usize].lock();
-        CHANNELS[ch as usize].set_duty_pct(&mut pwm, pct)
+        CHANNELS[ch as usize].set_duty_pct(&pwm, pct)
     }
 
     /// `pwm_set_duty_pct`, plus the duty percentage the controller's
@@ -689,9 +683,9 @@ mod k1 {
     /// can land between the two register accesses (the config lock orders
     /// writers, not the readback).
     pub fn pwm_set_duty_pct_reporting(ch: u32, pct: u32) -> Option<u32> {
-        let mut pwm = controller(ch)?;
+        let pwm = controller(ch)?;
         let _guard = CONFIG_LOCKS[ch as usize].lock();
-        CHANNELS[ch as usize].set_duty_pct_reporting(&mut pwm, pct)
+        CHANNELS[ch as usize].set_duty_pct_reporting(&pwm, pct)
     }
 
     /// Emergency duty write for the panic handler and the kernel's safe-state
@@ -702,8 +696,8 @@ mod k1 {
     /// `pwm_set_period` does not restart the pre-stop duty. The channel is
     /// HELD at the stop's duty from here until [`pwm_release`].
     pub fn pwm_set_duty_pct_panic(ch: u32, pct: u32) -> i32 {
-        let Some(mut pwm) = controller(ch) else { return -1 };
-        CHANNELS[ch as usize].stop_to(&mut pwm, pct);
+        let Some(pwm) = controller(ch) else { return -1 };
+        CHANNELS[ch as usize].stop_to(&pwm, pct);
         0
     }
 

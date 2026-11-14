@@ -17,7 +17,7 @@ pid-no-rebaseline-canary = []
 pid-max-dt-fixed-canary = []
 
 [dependencies]
-azos_arch_api = { workspace = true }
+azos_drvkit = { workspace = true, features = ["window"] }
 azos_abi           = { workspace = true }
 azos_sync          = { workspace = true }
 azos_limits        = { workspace = true }

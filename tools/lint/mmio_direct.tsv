@@ -3,6 +3,4 @@
 # tools/lint/mmio_accessors.py: the direct azos_arch_api::mmio calls of the
 # driver crates, per file: <count><TAB><file><TAB><what calls it>. Edited by
 # hand: a driver reaches its window through azos_drvkit::Window instead.
-4	crates/drivers/actuator/src/pwm.rs	the kernel's PWM window helpers, not yet a kit Window
 2	crates/drivers/firmware/rpi_mailbox.rs	the mailbox's kernel port, not yet a kit Window
-4	crates/drivers/gpio/src/gpio.rs	the kernel's GPIO window helpers, not yet a kit Window

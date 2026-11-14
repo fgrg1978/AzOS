@@ -409,7 +409,8 @@ pub use sim::*;
 #[cfg(feature = "vf2")]
 mod mmio {
     use super::*;
-    use crate::gpio_jh7110_irq::{Jh7110Bus, Jh7110Irq};
+    use crate::gpio_jh7110_irq::Jh7110Irq;
+    use azos_drvkit::Mmio;
     use crate::hold::PinHold;
     use azos_drv_base::window::{Taken, Window};
     use azos_sync::SpinLock;
@@ -459,19 +460,21 @@ mod mmio {
     /// is 0 and an unbound write goes nowhere, so a path that missed the
     /// check still cannot reach an address that is not the controller's.
     #[inline(always)]
+    fn regs() -> Option<azos_drvkit::Window> {
+        // SAFETY: the base the bus bound and the kernel mapped; every offset
+        // used is a word register of the pad controller's window.
+        WINDOW.base().map(|b| unsafe { azos_drvkit::Window::new(b) })
+    }
+
+    #[inline(always)]
     fn reg_read32(offset: usize) -> u32 {
-        match WINDOW.base() {
-            // SAFETY: the base the bus bound and the kernel mapped.
-            Some(b) => unsafe { azos_arch_api::mmio::read32(b + offset) },
-            None => 0,
-        }
+        regs().map_or(0, |r| r.read32(offset))
     }
 
     #[inline(always)]
     fn reg_write32(offset: usize, val: u32) {
-        if let Some(b) = WINDOW.base() {
-            // SAFETY: as `reg_read32`.
-            unsafe { azos_arch_api::mmio::write32(b + offset, val) }
+        if let Some(r) = regs() {
+            r.write32(offset, val)
         }
     }
 
@@ -554,17 +557,10 @@ mod mmio {
     /// level writer.
     static IRQ_LOCK: SpinLock<()> = SpinLock::new(());
 
-    struct Mmio;
-
-    impl Jh7110Bus for Mmio {
-        #[inline(always)]
-        fn read32(&mut self, off: usize) -> u32 {
-            reg_read32(off)
-        }
-        #[inline(always)]
-        fn write32(&mut self, off: usize, v: u32) {
-            reg_write32(off, v)
-        }
+    /// The interrupt registers, `None` while no controller is bound.
+    #[inline(always)]
+    fn irq() -> Option<Jh7110Irq<azos_drvkit::Window>> {
+        regs().map(Jh7110Irq::new)
     }
 
     /// Mask every pin's interrupt and clear what the firmware left latched,
@@ -582,7 +578,9 @@ mod mmio {
         }
         {
             let _g = IRQ_LOCK.lock_irqsave();
-            Jh7110Irq::new(Mmio).init();
+            if let Some(c) = irq() {
+                c.init();
+            }
         }
         if !enable(line) {
             return None;
@@ -601,13 +599,14 @@ mod mmio {
         }
         let taken = {
             let _g = IRQ_LOCK.lock_irqsave();
-            let mut c = Jh7110Irq::new(Mmio);
-            for (slot, pin) in super::counted() {
-                if c.take_counted(pin) {
-                    super::COUNT_EDGES[slot].fetch_add(1, Ordering::Relaxed);
+            irq().is_some_and(|c| {
+                for (slot, pin) in super::counted() {
+                    if c.take_counted(pin) {
+                        super::COUNT_EDGES[slot].fetch_add(1, Ordering::Relaxed);
+                    }
                 }
-            }
-            edge_pin().is_some_and(|pin| c.take(pin))
+                edge_pin().is_some_and(|pin| c.take(pin))
+            })
         };
         Some(taken && edge_taken())
     }
@@ -642,7 +641,7 @@ mod mmio {
             return Some(EdgeMode::Polled);
         }
         let _g = IRQ_LOCK.lock_irqsave();
-        let mut c = Jh7110Irq::new(Mmio);
+        let c = irq()?;
         c.set_both_edges(pin);
         c.ack(pin);
         super::EDGE_PIN.store(pin, Ordering::Release);
@@ -657,7 +656,9 @@ mod mmio {
             return;
         }
         let _g = IRQ_LOCK.lock_irqsave();
-        Jh7110Irq::new(Mmio).set_unmasked(pin, true);
+        if let Some(c) = irq() {
+            c.set_unmasked(pin, true);
+        }
     }
 
     /// Stop taking `pin`'s edges.
@@ -667,7 +668,9 @@ mod mmio {
         }
         if ROUTED.load(Ordering::Acquire) {
             let _g = IRQ_LOCK.lock_irqsave();
-            Jh7110Irq::new(Mmio).set_unmasked(pin, false);
+            if let Some(c) = irq() {
+                c.set_unmasked(pin, false);
+            }
         }
     }
 
@@ -800,7 +803,7 @@ pub use mmio::*;
 #[cfg(feature = "k1")]
 mod k1 {
     use super::*;
-    use crate::gpio_k1::{K1Gpio, K1GpioBus, PINS, PINS_PER_BANK};
+    use crate::gpio_k1::{K1Gpio, PINS, PINS_PER_BANK};
     use crate::hold::PinHold;
     use azos_drv_base::window::{Taken, Window};
     use azos_sync::SpinLock;
@@ -826,27 +829,12 @@ mod k1 {
     /// The pins the kernel's stop holds (`crate::hold`).
     static HOLD: PinHold = PinHold::new();
 
-    /// The controller's registers over the mapped window.
-    struct Mmio(usize);
-
-    impl K1GpioBus for Mmio {
-        #[inline(always)]
-        fn read32(&mut self, off: usize) -> u32 {
-            // SAFETY: the base the bus bound and the kernel mapped; `off` is a
-            // register offset of `gpio_k1` (below 0x200).
-            unsafe { azos_arch_api::mmio::read32(self.0 + off) }
-        }
-        #[inline(always)]
-        fn write32(&mut self, off: usize, v: u32) {
-            // SAFETY: as `read32`.
-            unsafe { azos_arch_api::mmio::write32(self.0 + off, v) }
-        }
-    }
-
     /// The controller, `None` while no node is bound.
     #[inline(always)]
-    fn controller() -> Option<K1Gpio<Mmio>> {
-        WINDOW.base().map(|b| K1Gpio::new(Mmio(b)))
+    fn controller() -> Option<K1Gpio<azos_drvkit::Window>> {
+        // SAFETY: the base the bus bound and the kernel mapped; `gpio_k1`
+        // touches only its register offsets (below 0x200).
+        WINDOW.base().map(|b| K1Gpio::new(unsafe { azos_drvkit::Window::new(b) }))
     }
 
     /// The pin as the controller's index, if the kernel exposes it.
@@ -888,7 +876,7 @@ mod k1 {
     /// line (`enable`). The line when it was routed.
     pub fn gpio_irq_route(enable: impl FnOnce(u32) -> bool) -> Option<u32> {
         let line = LINE.load(Ordering::Acquire);
-        let mut c = controller()?;
+        let c = controller()?;
         if line == 0 {
             return None;
         }
@@ -916,7 +904,7 @@ mod k1 {
         if !ROUTED.load(Ordering::Acquire) || line != LINE.load(Ordering::Relaxed) {
             return None;
         }
-        let Some(mut c) = controller() else { return Some(false) };
+        let Some(c) = controller() else { return Some(false) };
         let taken = {
             let _g = IRQ_LOCK.lock_irqsave();
             for (slot, pin) in super::counted() {
@@ -951,7 +939,7 @@ mod k1 {
         if !exposed(pin) || gpio_set_direction(pin, GpioDir::Input) != 0 {
             return None;
         }
-        let mut c = controller()?;
+        let c = controller()?;
         if let Some(old) = edge_pin() {
             gpio_edge_disarm(old);
         }
@@ -975,7 +963,7 @@ mod k1 {
         if edge_pin() != Some(pin) || !ROUTED.load(Ordering::Acquire) {
             return;
         }
-        if let Some(mut c) = controller() {
+        if let Some(c) = controller() {
             let _g = IRQ_LOCK.lock_irqsave();
             c.set_unmasked(pin, true);
         }
@@ -986,7 +974,7 @@ mod k1 {
         if super::EDGE_PIN.compare_exchange(pin, super::NO_PIN, Ordering::AcqRel, Ordering::Relaxed).is_err() {
             return;
         }
-        if let (true, Some(mut c)) = (ROUTED.load(Ordering::Acquire), controller()) {
+        if let (true, Some(c)) = (ROUTED.load(Ordering::Acquire), controller()) {
             let _g = IRQ_LOCK.lock_irqsave();
             c.set_unmasked(pin, false);
             c.set_both_edges(pin, false);
@@ -1009,7 +997,7 @@ mod k1 {
     /// A held pin stays an output: the hold refuses to float it.
     pub fn gpio_set_direction(pin: u32, dir: GpioDir) -> i32 {
         if !exposed(pin) { return -1; }
-        let Some(mut c) = controller() else { return -1 };
+        let Some(c) = controller() else { return -1 };
         let input = dir == GpioDir::Input;
         let _guard = DIR_LOCK.lock();
         if input && HOLD.held(pin).is_some() { return -1; }
@@ -1023,7 +1011,7 @@ mod k1 {
 
     pub fn gpio_read(pin: u32) -> i32 {
         if !exposed(pin) { return -1; }
-        match controller().and_then(|mut c| c.level(pin)) {
+        match controller().and_then(|c| c.level(pin)) {
             Some(high) => high as i32,
             None => -1,
         }
@@ -1032,7 +1020,7 @@ mod k1 {
     /// -1 also for a pin the kernel's stop holds at the other level.
     pub fn gpio_write(pin: u32, val: u32) -> i32 {
         if !exposed(pin) { return -1; }
-        let Some(mut c) = controller() else { return -1 };
+        let Some(c) = controller() else { return -1 };
         if HOLD.refuses(pin, val) { return -1; }
         let ok = c.set_level(pin, val & 1 != 0);
         let stands = HOLD.after_write(pin, val, |p, h| { c.set_level(p, h != 0); });
@@ -1042,7 +1030,7 @@ mod k1 {
     /// A toggle always changes the level: refused on a held pin.
     pub fn gpio_toggle(pin: u32) -> i32 {
         if !exposed(pin) { return -1; }
-        let Some(mut c) = controller() else { return -1 };
+        let Some(c) = controller() else { return -1 };
         if HOLD.held(pin).is_some() { return -1; }
         let ok = c.toggle(pin);
         if let Some(h) = HOLD.held_after(pin) {
@@ -1058,7 +1046,7 @@ mod k1 {
     /// here until [`gpio_release`].
     pub fn gpio_write_panic(pin: u32, val: u32) -> i32 {
         if !exposed(pin) { return -1; }
-        let Some(mut c) = controller() else { return -1 };
+        let Some(c) = controller() else { return -1 };
         HOLD.hold(pin, val);
         if c.set_level(pin, val & 1 != 0) { 0 } else { -1 }
     }

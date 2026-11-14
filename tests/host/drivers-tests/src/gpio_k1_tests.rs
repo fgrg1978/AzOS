@@ -125,8 +125,8 @@ impl Model {
     }
 }
 
-impl K1GpioBus for Model {
-    fn read32(&mut self, off: usize) -> u32 {
+impl Model {
+    fn rd(&self, off: usize) -> u32 {
         let mut p = self.0.borrow_mut();
         p.log.push(Access::Read(off));
         let (bank, reg) = Part::decode(off);
@@ -143,7 +143,7 @@ impl K1GpioBus for Model {
             _ => panic!("read of the write-only register at {off:#x}"),
         }
     }
-    fn write32(&mut self, off: usize, v: u32) {
+    fn wr(&self, off: usize, v: u32) {
         let mut p = self.0.borrow_mut();
         p.log.push(Access::Write(off, v));
         let (bank, reg) = Part::decode(off);
@@ -167,6 +167,8 @@ impl K1GpioBus for Model {
     }
 }
 
+azos_drvkit::model32!(Model);
+
 fn pins() -> [u32; 9] {
     // Both ends of every bank, and the first pin the kernel does not expose.
     [0, 13, 31, 32, 63, 64, 96, 97, 127]
@@ -176,7 +178,7 @@ fn pins() -> [u32; 9] {
 fn a_level_write_is_one_store_to_the_right_set_or_clear_register() {
     for pin in pins() {
         let m = Model::new();
-        let mut g = K1Gpio::new(m.clone());
+        let g = K1Gpio::new(m.clone());
         let bank = (pin / 32) as usize;
         let bit = 1u32 << (pin % 32);
 
@@ -191,7 +193,7 @@ fn a_level_write_is_one_store_to_the_right_set_or_clear_register() {
 #[test]
 fn a_level_write_changes_that_pin_and_no_neighbour() {
     let m = Model::new();
-    let mut g = K1Gpio::new(m.clone());
+    let g = K1Gpio::new(m.clone());
     // Bank 0 all high, then pin 5 low: the other 31 stay high.
     for pin in 0..32 {
         assert!(g.set_level(pin, true));
@@ -208,7 +210,7 @@ fn a_level_write_changes_that_pin_and_no_neighbour() {
 #[test]
 fn the_level_of_an_output_is_its_latch_and_of_an_input_is_the_outside() {
     let m = Model::new();
-    let mut g = K1Gpio::new(m.clone());
+    let g = K1Gpio::new(m.clone());
     {
         let mut p = m.0.borrow_mut();
         p.external[1] = 1 << 3; // pin 35 driven high from outside
@@ -226,7 +228,7 @@ fn the_level_of_an_output_is_its_latch_and_of_an_input_is_the_outside() {
 #[test]
 fn a_direction_change_keeps_the_other_pins_of_the_word() {
     let m = Model::new();
-    let mut g = K1Gpio::new(m.clone());
+    let g = K1Gpio::new(m.clone());
     m.0.borrow_mut().dir[2] = 0b1010_0000; // firmware drove pins 69, 71 as outputs
     assert!(g.set_output(64, true));
     assert_eq!(m.0.borrow().dir[2], 0b1010_0001);
@@ -244,7 +246,7 @@ fn a_direction_change_keeps_the_other_pins_of_the_word() {
 #[test]
 fn toggle_flips_the_pin_it_names_only() {
     let m = Model::new();
-    let mut g = K1Gpio::new(m.clone());
+    let g = K1Gpio::new(m.clone());
     assert!(g.set_output(40, true));
     assert!(g.set_output(41, true));
     assert!(g.set_level(41, true));
@@ -257,7 +259,7 @@ fn toggle_flips_the_pin_it_names_only() {
 #[test]
 fn a_pin_the_controller_does_not_have_touches_nothing() {
     let m = Model::new();
-    let mut g = K1Gpio::new(m.clone());
+    let g = K1Gpio::new(m.clone());
     assert_eq!(g.level(128), None);
     assert_eq!(g.is_output(128), None);
     assert!(!g.set_level(128, true));
@@ -281,7 +283,7 @@ fn a_direction_that_did_not_stick_is_reported() {
     // firmware left it off, a write goes nowhere. The read-back tells.
     let m = Model::new();
     m.0.borrow_mut().gated = true;
-    let mut g = K1Gpio::new(m.clone());
+    let g = K1Gpio::new(m.clone());
     assert!(!g.set_output(7, true), "an output that did not take is not success");
     // Asking for an input on a gated controller reads 0 = input: that one is
     // indistinguishable from success, and harmless (an input drives nothing).
@@ -298,7 +300,7 @@ fn edge_init_masks_every_bank_disables_detection_and_clears_what_the_firmware_le
         p.edr = [0x10, 0, 0, 0x8000_0000];
         p.apmask = [!0; 4];
     }
-    let mut g = K1Gpio::new(m.clone());
+    let g = K1Gpio::new(m.clone());
     g.edge_irq_init();
     let p = m.0.borrow();
     assert_eq!((p.rer, p.fer, p.edr, p.apmask), ([0; 4], [0; 4], [0; 4], [0; 4]));
@@ -313,7 +315,7 @@ fn edge_init_masks_every_bank_disables_detection_and_clears_what_the_firmware_le
 fn both_edges_of_the_armed_pin_raise_the_line_and_take_acks_and_masks() {
     for pin in [0u32, 30, 33, 63, 96] {
         let m = Model::new();
-        let mut g = K1Gpio::new(m.clone());
+        let g = K1Gpio::new(m.clone());
         g.edge_irq_init();
         m.0.borrow_mut().drive(pin, true); // released, pulled up, before arming
         assert!(g.set_both_edges(pin, true));
@@ -336,7 +338,7 @@ fn both_edges_of_the_armed_pin_raise_the_line_and_take_acks_and_masks() {
 #[test]
 fn take_does_not_claim_a_neighbours_edge_and_arming_keeps_the_neighbours_mask() {
     let m = Model::new();
-    let mut g = K1Gpio::new(m.clone());
+    let g = K1Gpio::new(m.clone());
     g.edge_irq_init();
     m.0.borrow_mut().apmask[0] = 1 << 4;
     assert!(g.set_both_edges(5, true));
@@ -352,7 +354,7 @@ fn take_does_not_claim_a_neighbours_edge_and_arming_keeps_the_neighbours_mask() 
 #[test]
 fn edge_calls_on_a_pin_the_controller_does_not_have_touch_nothing() {
     let m = Model::new();
-    let mut g = K1Gpio::new(m.clone());
+    let g = K1Gpio::new(m.clone());
     assert!(!g.set_both_edges(128, true));
     assert!(!g.set_unmasked(128, true));
     assert!(!g.take(128));

@@ -31,7 +31,7 @@
 //! inactive-low).
 
 use super::pwm_k1::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 // The model's own copy of the reference.
@@ -97,8 +97,8 @@ impl Model {
     }
 }
 
-impl PxaPwmBus for Model {
-    fn read32(&mut self, off: usize) -> u32 {
+impl Model {
+    fn rd(&self, off: usize) -> u32 {
         let mut p = self.0.borrow_mut();
         p.log.push(Access::Read(off));
         if p.gated {
@@ -111,7 +111,7 @@ impl PxaPwmBus for Model {
             _ => panic!("read of offset {off:#x}: not a register of this block"),
         }
     }
-    fn write32(&mut self, off: usize, v: u32) {
+    fn wr(&self, off: usize, v: u32) {
         let mut p = self.0.borrow_mut();
         p.log.push(Access::Write(off, v));
         if p.gated {
@@ -125,6 +125,8 @@ impl PxaPwmBus for Model {
         }
     }
 }
+
+azos_drvkit::model32!(Model);
 
 // ── the period arithmetic ───────────────────────────────────────────────────
 
@@ -220,27 +222,27 @@ fn a_node_address_names_the_hardware_pwm_number() {
 fn chan(period_ns: u32) -> (ChanState, PxaPwm<Model>, Model) {
     let m = Model::new();
     let c = ChanState::new();
-    let mut p = PxaPwm::new(m.clone());
-    assert_eq!(c.set_period(&mut p, period_ns), 0);
+    let p = PxaPwm::new(m.clone());
+    assert_eq!(c.set_period(&p, period_ns), 0);
     m.clear_log();
     (c, p, m)
 }
 
 #[test]
 fn enabling_a_channel_nobody_gave_a_duty_leaves_it_low() {
-    let (c, mut p, m) = chan(1_000_000);
-    assert_eq!(c.enable(&mut p), 0);
+    let (c, p, m) = chan(1_000_000);
+    assert_eq!(c.enable(&p), 0);
     assert_eq!(m.out().duty_ns, 0);
     assert_eq!(c.snapshot(), (true, 1_000_000, 0));
 }
 
 #[test]
 fn a_duty_set_while_disabled_waits_for_the_enable() {
-    let (c, mut p, m) = chan(1_000_000);
-    assert_eq!(c.set_duty_pct(&mut p, 50), 0);
+    let (c, p, m) = chan(1_000_000);
+    assert_eq!(c.set_duty_pct(&p, 50), 0);
     assert_eq!(m.regs().1, 0, "disabled: PWMDCR stays 0, the output is inactive");
     assert_eq!(m.regs().2, 983, "but the period is programmed");
-    assert_eq!(c.enable(&mut p), 0);
+    assert_eq!(c.enable(&p), 0);
     let o = m.out();
     assert!(o.duty_ns.abs_diff(500_000) <= 1_100, "{o:?}");
     assert_eq!(m.regs().1, 492);
@@ -248,31 +250,31 @@ fn a_duty_set_while_disabled_waits_for_the_enable() {
 
 #[test]
 fn disable_is_one_store_that_zeroes_the_duty_and_enable_restores_it() {
-    let (c, mut p, m) = chan(1_000_000);
-    assert_eq!(c.set_duty_pct(&mut p, 25), 0);
-    assert_eq!(c.enable(&mut p), 0);
+    let (c, p, m) = chan(1_000_000);
+    assert_eq!(c.set_duty_pct(&p, 25), 0);
+    assert_eq!(c.enable(&p), 0);
     let live = m.regs();
     assert_eq!(live.1, 246);
 
     m.clear_log();
-    assert_eq!(c.disable(&mut p), 0);
+    assert_eq!(c.disable(&p), 0);
     assert_eq!(m.log(), vec![Access::Write(M_PWMDCR, 0)], "ONE store");
     assert_eq!(m.out().duty_ns, 0);
     assert_eq!(c.snapshot(), (false, 1_000_000, 250_000), "the setting is kept");
 
-    assert_eq!(c.enable(&mut p), 0);
+    assert_eq!(c.enable(&p), 0);
     assert_eq!(m.regs(), live, "the same registers as before the stop");
 }
 
 #[test]
 fn an_out_of_range_period_is_refused_and_changes_nothing() {
-    let (c, mut p, m) = chan(1_000_000);
-    assert_eq!(c.set_duty_pct(&mut p, 40), 0);
-    assert_eq!(c.enable(&mut p), 0);
+    let (c, p, m) = chan(1_000_000);
+    assert_eq!(c.set_duty_pct(&p, 40), 0);
+    assert_eq!(c.enable(&p), 0);
     let before = (m.regs(), c.snapshot());
     m.clear_log();
     for bad in [0u32, 5_121_000, 20_000_000] {
-        assert_eq!(c.set_period(&mut p, bad), -1, "{bad} ns");
+        assert_eq!(c.set_period(&p, bad), -1, "{bad} ns");
     }
     assert_eq!(m.log(), vec![], "no register written");
     assert_eq!((m.regs(), c.snapshot()), before);
@@ -287,39 +289,39 @@ fn an_out_of_range_period_is_refused_and_changes_nothing() {
 /// 2 ms period is taken over the 3 ms duty.
 #[test]
 fn a_period_shorter_than_the_duty_is_refused_not_clamped() {
-    let (c, mut p, m) = chan(4_000_000);
-    assert_eq!(c.enable(&mut p), 0);
-    assert_eq!(c.set_duty(&mut p, 3_000_000), 0);
+    let (c, p, m) = chan(4_000_000);
+    assert_eq!(c.enable(&p), 0);
+    assert_eq!(c.set_duty(&p, 3_000_000), 0);
     let before = (m.regs(), c.snapshot());
     m.clear_log();
-    assert_eq!(c.set_period(&mut p, 2_000_000), crate::pwm_range::OUT_OF_RANGE);
-    assert_eq!(c.set_duty(&mut p, 4_000_001), crate::pwm_range::OUT_OF_RANGE);
+    assert_eq!(c.set_period(&p, 2_000_000), crate::pwm_range::OUT_OF_RANGE);
+    assert_eq!(c.set_duty(&p, 4_000_001), crate::pwm_range::OUT_OF_RANGE);
     assert_eq!(m.log(), vec![], "a refused period or duty wrote a register");
     assert_eq!((m.regs(), c.snapshot()), before);
-    assert_eq!(c.set_period(&mut p, 3_000_000), 0, "a period equal to the duty");
+    assert_eq!(c.set_period(&p, 3_000_000), 0, "a period equal to the duty");
     assert_eq!(c.snapshot().2, 3_000_000);
-    assert_eq!(c.set_period(&mut p, 4_000_000), 0);
+    assert_eq!(c.set_period(&p, 4_000_000), 0);
     let o = m.out();
     assert!(o.duty_ns.abs_diff(3_000_000) <= 2_100 && o.period_ns.abs_diff(4_000_000) <= 2_100, "{o:?}");
 }
 
 #[test]
 fn the_reported_duty_is_the_hardwares_number() {
-    let (c, mut p, _m) = chan(1_000_000);
-    assert_eq!(c.enable(&mut p), 0);
+    let (c, p, _m) = chan(1_000_000);
+    assert_eq!(c.enable(&p), 0);
     for pct in 0..=100u32 {
-        let got = c.set_duty_pct_reporting(&mut p, pct).unwrap();
+        let got = c.set_duty_pct_reporting(&p, pct).unwrap();
         assert!(got.abs_diff(pct) <= 1, "asked {pct} %, the registers describe {got} %");
     }
-    assert_eq!(c.set_duty_pct_reporting(&mut p, 100), Some(100));
-    assert_eq!(c.set_duty_pct_reporting(&mut p, 250), Some(100), "clamped");
-    assert_eq!(c.set_duty_pct_reporting(&mut p, 0), Some(0));
+    assert_eq!(c.set_duty_pct_reporting(&p, 100), Some(100));
+    assert_eq!(c.set_duty_pct_reporting(&p, 250), Some(100), "clamped");
+    assert_eq!(c.set_duty_pct_reporting(&p, 0), Some(0));
 }
 
 #[test]
 fn a_disabled_channel_reports_zero_whatever_was_asked() {
-    let (c, mut p, _m) = chan(1_000_000);
-    assert_eq!(c.set_duty_pct_reporting(&mut p, 80), Some(0));
+    let (c, p, _m) = chan(1_000_000);
+    assert_eq!(c.set_duty_pct_reporting(&p, 80), Some(0));
 }
 
 #[test]
@@ -328,34 +330,34 @@ fn a_controller_whose_clock_is_off_is_reported_not_believed() {
     // off, the registers hold nothing. The driver reads back; it must say 0.
     let m = Model::gated();
     let c = ChanState::new();
-    let mut p = PxaPwm::new(m.clone());
-    assert_eq!(c.enable(&mut p), 0, "the writes themselves cannot tell");
-    assert_eq!(c.set_duty_pct_reporting(&mut p, 50), Some(0), "the readback can");
+    let p = PxaPwm::new(m.clone());
+    assert_eq!(c.enable(&p), 0, "the writes themselves cannot tell");
+    assert_eq!(c.set_duty_pct_reporting(&p, 50), Some(0), "the readback can");
     assert_eq!(m.regs(), (0, 0, 0));
 }
 
 #[test]
 fn the_panic_stop_is_one_store_and_never_starts_an_output() {
-    let (c, mut p, m) = chan(1_000_000);
+    let (c, p, m) = chan(1_000_000);
     // Disabled: a stop (or a mistaken "set 100") leaves the output low.
     m.clear_log();
-    c.stop_to(&mut p, 100);
+    c.stop_to(&p, 100);
     assert_eq!(m.log(), vec![Access::Write(M_PWMDCR, 0)], "one store, and it is 0");
     assert_eq!(c.held(), Some(0), "the stop holds the channel at what it wrote");
     c.release();
 
     // Enabled at 60 %: the stop to 0 is one store of 0.
-    assert_eq!(c.set_duty_pct(&mut p, 60), 0);
-    assert_eq!(c.enable(&mut p), 0);
+    assert_eq!(c.set_duty_pct(&p, 60), 0);
+    assert_eq!(c.enable(&p), 0);
     assert!(m.regs().1 > 0);
     m.clear_log();
-    c.stop_to(&mut p, 0);
+    c.stop_to(&p, 0);
     assert_eq!(m.log(), vec![Access::Write(M_PWMDCR, 0)]);
     assert_eq!(m.out().duty_ns, 0);
 
     // The safe-state drive may also ask for a duty on an enabled channel.
     m.clear_log();
-    c.stop_to(&mut p, 100);
+    c.stop_to(&p, 100);
     assert_eq!(m.log(), vec![Access::Write(M_PWMDCR, 1 << 10)]);
 }
 
@@ -364,10 +366,10 @@ fn only_the_stop_path_avoids_the_whole_configuration() {
     // A duty change on a live channel rewrites PWMCR, PWMDCR, PWMPCR (the
     // sequence pxa_pwm_config runs on every apply); the stop path is the one
     // single store.
-    let (c, mut p, m) = chan(1_000_000);
-    assert_eq!(c.enable(&mut p), 0);
+    let (c, p, m) = chan(1_000_000);
+    assert_eq!(c.enable(&p), 0);
     m.clear_log();
-    assert_eq!(c.set_duty_pct(&mut p, 10), 0);
+    assert_eq!(c.set_duty_pct(&p, 10), 0);
     let writes: Vec<usize> = m.log().iter().filter_map(|a| if let Access::Write(o, _) = a { Some(*o) } else { None }).collect();
     assert_eq!(writes, vec![M_PWMCR, M_PWMDCR, M_PWMPCR]);
 }
@@ -382,20 +384,20 @@ struct Hooked<'a> {
     inner: Model,
     trigger: usize,
     before: bool,
-    hook: Option<Box<dyn FnOnce() + 'a>>,
+    hook: Cell<Option<Box<dyn FnOnce() + 'a>>>,
 }
 
-impl PxaPwmBus for Hooked<'_> {
-    fn read32(&mut self, off: usize) -> u32 {
-        self.inner.read32(off)
+impl Hooked<'_> {
+    fn rd(&self, off: usize) -> u32 {
+        self.inner.rd(off)
     }
-    fn write32(&mut self, off: usize, v: u32) {
+    fn wr(&self, off: usize, v: u32) {
         if off == self.trigger && self.before {
             if let Some(h) = self.hook.take() {
                 h();
             }
         }
-        self.inner.write32(off, v);
+        self.inner.wr(off, v);
         if off == self.trigger {
             if let Some(h) = self.hook.take() {
                 h();
@@ -403,6 +405,8 @@ impl PxaPwmBus for Hooked<'_> {
         }
     }
 }
+
+azos_drvkit::model32!(Hooked<'_>);
 
 #[test]
 fn a_stop_that_lands_inside_a_configuration_is_not_overwritten_by_its_stale_duty() {
@@ -413,23 +417,23 @@ fn a_stop_that_lands_inside_a_configuration_is_not_overwritten_by_its_stale_duty
     for hit in [M_PWMCR, M_PWMDCR, M_PWMPCR] {
         let m = Model::new();
         let c = ChanState::new();
-        let mut p0 = PxaPwm::new(m.clone());
-        assert_eq!(c.set_period(&mut p0, 1_000_000), 0);
-        assert_eq!(c.enable(&mut p0), 0);
-        assert_eq!(c.set_duty_pct(&mut p0, 60), 0);
+        let p0 = PxaPwm::new(m.clone());
+        assert_eq!(c.set_period(&p0, 1_000_000), 0);
+        assert_eq!(c.enable(&p0), 0);
+        assert_eq!(c.set_duty_pct(&p0, 60), 0);
         assert!(m.out().duty_ns > 0);
 
         let stopper_bus = m.clone();
         let cr = &c;
-        let mut p = PxaPwm::new(Hooked {
+        let p = PxaPwm::new(Hooked {
             inner: m.clone(),
             trigger: hit,
             before: false,
-            hook: Some(Box::new(move || cr.stop_to(&mut PxaPwm::new(stopper_bus), 0))),
+            hook: Cell::new(Some(Box::new(move || cr.stop_to(&PxaPwm::new(stopper_bus), 0)))),
         });
         // The writer computed 80 % from the cache before the stop: the stop
         // holds the channel, so the command does not stand.
-        assert_eq!(c.set_duty_pct(&mut p, 80), -1, "a command the stop overtook reported success");
+        assert_eq!(c.set_duty_pct(&p, 80), -1, "a command the stop overtook reported success");
         assert_eq!(m.regs().1, 0, "stop after the writer's store at {hit:#x} was lost");
         assert_eq!(m.out().duty_ns, 0);
         assert_eq!(c.snapshot().2, 0, "the cache kept the overtaken command's duty");
@@ -446,19 +450,19 @@ fn a_stop_that_lands_inside_a_configuration_is_not_overwritten_by_its_stale_duty
 fn a_stop_inside_a_nanosecond_or_reporting_write_holds_the_channel() {
     let m = Model::new();
     let c = ChanState::new();
-    let mut p0 = PxaPwm::new(m.clone());
-    assert_eq!(c.set_period(&mut p0, 1_000_000), 0);
-    assert_eq!(c.enable(&mut p0), 0);
+    let p0 = PxaPwm::new(m.clone());
+    assert_eq!(c.set_period(&p0, 1_000_000), 0);
+    assert_eq!(c.enable(&p0), 0);
     let sb = m.clone();
     let cr = &c;
-    let mut p = PxaPwm::new(Hooked { inner: m.clone(), trigger: M_PWMDCR, before: false, hook: Some(Box::new(move || cr.stop_to(&mut PxaPwm::new(sb), 0))) });
-    assert_eq!(c.set_duty(&mut p, 700_000), -1);
+    let p = PxaPwm::new(Hooked { inner: m.clone(), trigger: M_PWMDCR, before: false, hook: Cell::new(Some(Box::new(move || cr.stop_to(&PxaPwm::new(sb), 0)))) });
+    assert_eq!(c.set_duty(&p, 700_000), -1);
     assert_eq!((m.out().duty_ns, c.snapshot().2), (0, 0));
 
     c.release();
     let sb = m.clone();
-    let mut p = PxaPwm::new(Hooked { inner: m.clone(), trigger: M_PWMDCR, before: false, hook: Some(Box::new(move || cr.stop_to(&mut PxaPwm::new(sb), 0))) });
-    assert_eq!(c.set_duty_pct_reporting(&mut p, 90), Some(0), "the readback is the stop's");
+    let p = PxaPwm::new(Hooked { inner: m.clone(), trigger: M_PWMDCR, before: false, hook: Cell::new(Some(Box::new(move || cr.stop_to(&PxaPwm::new(sb), 0)))) });
+    assert_eq!(c.set_duty_pct_reporting(&p, 90), Some(0), "the readback is the stop's");
     assert_eq!(c.held(), Some(0));
 }
 
@@ -468,14 +472,14 @@ fn a_stop_lands_before_a_writer_that_already_read_the_cache_and_still_wins() {
     // the writer stored (hook at the first store: PWMCR).
     let m = Model::new();
     let c = ChanState::new();
-    let mut p0 = PxaPwm::new(m.clone());
-    assert_eq!(c.set_period(&mut p0, 1_000_000), 0);
-    assert_eq!(c.enable(&mut p0), 0);
-    assert_eq!(c.set_duty_pct(&mut p0, 60), 0);
+    let p0 = PxaPwm::new(m.clone());
+    assert_eq!(c.set_period(&p0, 1_000_000), 0);
+    assert_eq!(c.enable(&p0), 0);
+    assert_eq!(c.set_duty_pct(&p0, 60), 0);
     let sb = m.clone();
     let cr = &c;
-    let mut p = PxaPwm::new(Hooked { inner: m.clone(), trigger: M_PWMCR, before: false, hook: Some(Box::new(move || cr.stop_to(&mut PxaPwm::new(sb), 0))) });
-    assert_eq!(c.enable(&mut p), 0);
+    let p = PxaPwm::new(Hooked { inner: m.clone(), trigger: M_PWMCR, before: false, hook: Cell::new(Some(Box::new(move || cr.stop_to(&PxaPwm::new(sb), 0)))) });
+    assert_eq!(c.enable(&p), 0);
     assert_eq!(m.regs().1, 0);
 }
 
@@ -483,43 +487,43 @@ fn a_stop_lands_before_a_writer_that_already_read_the_cache_and_still_wins() {
 fn after_a_stop_enable_set_period_and_disable_enable_do_not_restart_the_old_duty() {
     // Canary: the cache held the pre-stop 60 %; without recording the stop,
     // each of these re-applied it and the output restarted.
-    let (c, mut p, m) = chan(1_000_000);
-    assert_eq!(c.enable(&mut p), 0);
-    assert_eq!(c.set_duty_pct(&mut p, 60), 0);
-    c.stop_to(&mut p, 0);
+    let (c, p, m) = chan(1_000_000);
+    assert_eq!(c.enable(&p), 0);
+    assert_eq!(c.set_duty_pct(&p, 60), 0);
+    c.stop_to(&p, 0);
     assert_eq!(c.snapshot().2, 0, "the cache says what the part does");
 
-    assert_eq!(c.enable(&mut p), 0);
+    assert_eq!(c.enable(&p), 0);
     assert_eq!(m.out().duty_ns, 0, "enable");
-    assert_eq!(c.set_period(&mut p, 2_000_000), 0);
+    assert_eq!(c.set_period(&p, 2_000_000), 0);
     assert_eq!(m.out().duty_ns, 0, "set_period");
-    assert_eq!(c.disable(&mut p), 0);
-    assert_eq!(c.enable(&mut p), 0);
+    assert_eq!(c.disable(&p), 0);
+    assert_eq!(c.enable(&p), 0);
     assert_eq!(m.out().duty_ns, 0, "disable then enable");
 
     // A new duty command does not lift the stop: the channel is held until
     // its release. A command at the stop's duty is not a change and stands.
-    assert_eq!(c.set_duty_pct(&mut p, 25), -1);
-    assert_eq!(c.set_duty_pct_reporting(&mut p, 25), Some(0), "a refused command reports the held duty");
-    assert_eq!(c.set_duty(&mut p, 500_000), -1);
+    assert_eq!(c.set_duty_pct(&p, 25), -1);
+    assert_eq!(c.set_duty_pct_reporting(&p, 25), Some(0), "a refused command reports the held duty");
+    assert_eq!(c.set_duty(&p, 500_000), -1);
     assert_eq!(m.out().duty_ns, 0, "a duty command moved a held channel");
-    assert_eq!(c.set_duty_pct(&mut p, 0), 0, "a stop was refused");
+    assert_eq!(c.set_duty_pct(&p, 0), 0, "a stop was refused");
 
     // Released: the next command is the channel's, and nothing lingers.
     c.release();
     assert_eq!(c.held(), None);
-    assert_eq!(c.set_duty_pct(&mut p, 25), 0);
+    assert_eq!(c.set_duty_pct(&p, 25), 0);
     assert!(m.out().duty_ns.abs_diff(500_000) <= 2_100, "{:?}", m.out());
-    assert_eq!(c.set_period(&mut p, 1_000_000), 0);
+    assert_eq!(c.set_period(&p, 1_000_000), 0);
     assert!(m.out().duty_ns.abs_diff(500_000) <= 2_100, "{:?}", m.out());
 }
 
 #[test]
 fn a_stop_of_a_disabled_channel_is_zero_and_stays_zero_through_enable() {
-    let (c, mut p, m) = chan(1_000_000);
-    assert_eq!(c.set_duty_pct(&mut p, 70), 0);
-    c.stop_to(&mut p, 100);
-    assert_eq!(c.enable(&mut p), 0);
+    let (c, p, m) = chan(1_000_000);
+    assert_eq!(c.set_duty_pct(&p, 70), 0);
+    c.stop_to(&p, 100);
+    assert_eq!(c.enable(&p), 0);
     assert_eq!(m.out().duty_ns, 0, "a stop never starts an output");
 }
 
@@ -527,10 +531,10 @@ fn a_stop_of_a_disabled_channel_is_zero_and_stays_zero_through_enable() {
 fn a_stop_keeps_its_duty_across_a_period_change() {
     // The pending stop is a percentage, not a register value: a new period
     // changes the counters, and the re-asserted value follows them.
-    let (c, mut p, m) = chan(1_000_000);
-    assert_eq!(c.enable(&mut p), 0);
-    c.stop_to(&mut p, 40);
-    assert_eq!(c.set_period(&mut p, 2_000_000), 0);
+    let (c, p, m) = chan(1_000_000);
+    assert_eq!(c.enable(&p), 0);
+    c.stop_to(&p, 40);
+    assert_eq!(c.set_period(&p, 2_000_000), 0);
     let o = m.out();
     assert!(o.duty_ns.abs_diff(800_000) <= 4_200 && o.period_ns.abs_diff(2_000_000) <= 4_200, "{o:?}");
 }
@@ -541,14 +545,14 @@ fn a_disable_racing_a_stop_leaves_the_channel_low() {
     // then the stop's store: the channel is disabled and must end low.
     let m = Model::new();
     let c = ChanState::new();
-    let mut p0 = PxaPwm::new(m.clone());
-    assert_eq!(c.set_period(&mut p0, 1_000_000), 0);
-    assert_eq!(c.enable(&mut p0), 0);
-    assert_eq!(c.set_duty_pct(&mut p0, 60), 0);
+    let p0 = PxaPwm::new(m.clone());
+    assert_eq!(c.set_period(&p0, 1_000_000), 0);
+    assert_eq!(c.enable(&p0), 0);
+    assert_eq!(c.set_duty_pct(&p0, 60), 0);
     // The disable lands between the stop's read of `enabled` and its store.
     let db = m.clone();
     let cr = &c;
-    let mut p = PxaPwm::new(Hooked { inner: m.clone(), trigger: M_PWMDCR, before: true, hook: Some(Box::new(move || { cr.disable(&mut PxaPwm::new(db)); })) });
-    c.stop_to(&mut p, 100);
+    let p = PxaPwm::new(Hooked { inner: m.clone(), trigger: M_PWMDCR, before: true, hook: Cell::new(Some(Box::new(move || { cr.disable(&PxaPwm::new(db)); }))) });
+    c.stop_to(&p, 100);
     assert_eq!(m.out().duty_ns, 0);
 }

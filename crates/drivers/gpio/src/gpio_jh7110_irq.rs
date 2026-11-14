@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The GPIO interrupt registers of the StarFive JH7110 sys pin controller
-//! (`starfive,jh7110-sys-pinctrl`, `sysgpio: pinctrl@13040000`) over a
-//! register trait.
+//! (`starfive,jh7110-sys-pinctrl`, `sysgpio: pinctrl@13040000`) over its
+//! register window.
 //!
 //! The pin multiplexer's `DOUT`/`DOEN`/`GPIOIN` arrays are `gpio.rs`'s; the
 //! SoC pinctrl framework leaves this block to the GPIO driver
@@ -29,9 +29,11 @@
 //! holds one lock, taken with interrupts off, around every call here; the
 //! interrupt handler calls [`Jh7110Irq::take`] under it too).
 //!
-//! The register access is the [`Jh7110Bus`] trait, so the host suite
-//! (`tests/host/drivers-tests`, `gpio_jh7110_irq_tests`) runs this file
-//! against a register-level model of the part.
+//! The registers are the pin controller's `azos_drvkit::Mmio` window, so the
+//! host suite (`tests/host/drivers-tests`, `gpio_jh7110_irq_tests`) runs this
+//! file against a register-level model of the part.
+
+use azos_drvkit::Mmio;
 
 /// Pins of the controller.
 pub const PINS: u32 = 64;
@@ -43,14 +45,6 @@ mod reg {
     pub const GPIOIBE: usize = 0x0f0;
     pub const GPIOIE: usize = 0x100;
     pub const GPIOMIS: usize = 0x110;
-}
-
-/// Register access to the controller's window, supplied by the board.
-pub trait Jh7110Bus {
-    /// Read the register at byte offset `off`.
-    fn read32(&mut self, off: usize) -> u32;
-    /// Write the register at byte offset `off`.
-    fn write32(&mut self, off: usize, v: u32);
 }
 
 /// Word offset (from the register's first word) and bit of `pin`. `None` for
@@ -67,7 +61,7 @@ pub struct Jh7110Irq<B> {
     bus: B,
 }
 
-impl<B: Jh7110Bus> Jh7110Irq<B> {
+impl<B: Mmio> Jh7110Irq<B> {
     /// Wrap the bus. Nothing is written.
     pub const fn new(bus: B) -> Self {
         Self { bus }
@@ -76,7 +70,7 @@ impl<B: Jh7110Bus> Jh7110Irq<B> {
     /// Before the kernel routes the block's line: every pin masked, every
     /// edge the firmware left latched cleared, the block's interrupt on.
     /// Linux's sys driver does the same three writes at probe.
-    pub fn init(&mut self) {
+    pub fn init(&self) {
         for w in [0, 4] {
             self.bus.write32(reg::GPIOIE + w, 0);
             self.bus.write32(reg::GPIOIC + w, !0);
@@ -84,7 +78,7 @@ impl<B: Jh7110Bus> Jh7110Irq<B> {
         self.bus.write32(reg::GPIOEN, 1);
     }
 
-    fn rmw(&mut self, base: usize, pin: u32, set: bool) -> bool {
+    fn rmw(&self, base: usize, pin: u32, set: bool) -> bool {
         let Some((w, bit)) = irq_word_and_bit(pin) else { return false };
         let cur = self.bus.read32(base + w);
         self.bus.write32(base + w, if set { cur | bit } else { cur & !bit });
@@ -94,13 +88,13 @@ impl<B: Jh7110Bus> Jh7110Irq<B> {
     /// Make `pin` raise its interrupt on both edges (`IRQ_TYPE_EDGE_BOTH`:
     /// edge-triggered, both edges), still masked. `false` for a pin the
     /// controller does not have.
-    pub fn set_both_edges(&mut self, pin: u32) -> bool {
+    pub fn set_both_edges(&self, pin: u32) -> bool {
         self.rmw(reg::GPIOIS, pin, true) && self.rmw(reg::GPIOIBE, pin, true)
     }
 
     /// Clear `pin`'s latched edge (`jh7110_irq_ack`: the bit written 0, then
     /// 1, the word's other bits as read).
-    pub fn ack(&mut self, pin: u32) -> bool {
+    pub fn ack(&self, pin: u32) -> bool {
         let Some((w, bit)) = irq_word_and_bit(pin) else { return false };
         let cur = self.bus.read32(reg::GPIOIC + w) & !bit;
         self.bus.write32(reg::GPIOIC + w, cur);
@@ -109,7 +103,7 @@ impl<B: Jh7110Bus> Jh7110Irq<B> {
     }
 
     /// Mask (`false`) or unmask (`true`) `pin`'s interrupt.
-    pub fn set_unmasked(&mut self, pin: u32, on: bool) -> bool {
+    pub fn set_unmasked(&self, pin: u32, on: bool) -> bool {
         self.rmw(reg::GPIOIE, pin, on)
     }
 
@@ -117,7 +111,7 @@ impl<B: Jh7110Bus> Jh7110Irq<B> {
     /// and unmasked), acknowledge it and mask the pin, and say so. The caller
     /// samples the level and unmasks it again ([`Self::set_unmasked`]); an
     /// edge while it is masked stays latched and is taken on the unmask.
-    pub fn take(&mut self, pin: u32) -> bool {
+    pub fn take(&self, pin: u32) -> bool {
         let Some((w, bit)) = irq_word_and_bit(pin) else { return false };
         if self.bus.read32(reg::GPIOMIS + w) & bit == 0 {
             return false;
@@ -129,7 +123,7 @@ impl<B: Jh7110Bus> Jh7110Irq<B> {
 
     /// The handler's step for a COUNTED pin: if the block reports its edge,
     /// acknowledge it, leave it unmasked, and say so.
-    pub fn take_counted(&mut self, pin: u32) -> bool {
+    pub fn take_counted(&self, pin: u32) -> bool {
         let Some((w, bit)) = irq_word_and_bit(pin) else { return false };
         self.bus.read32(reg::GPIOMIS + w) & bit != 0 && self.ack(pin)
     }
