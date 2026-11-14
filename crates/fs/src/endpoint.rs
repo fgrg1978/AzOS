@@ -316,10 +316,12 @@ impl EndpointFs {
         // The server's rights word means nothing here: the caller's trees
         // say what is allowed, and the syscall layer fills it.
         b[STAT_OFF_RIGHTS..STAT_OFF_RIGHTS + 4].fill(0);
-        let n = azos_abi::fs::Stat::from_bytes(&b).ok_or(FsErr::Io)?;
+        let n = azos_abi::fs::Stat::from_bytes(&b);
+        // A kind this side does not name is not shown as a file it is not.
         let mut st = match n.kind {
             azos_abi::fs::NodeKind::Dir => FileStat::dir(n.size),
-            _ => FileStat::file(n.size, 0),
+            azos_abi::fs::NodeKind::File | azos_abi::fs::NodeKind::Stream => FileStat::file(n.size, 0),
+            _ => return Err(FsErr::Io),
         };
         if n.kind == azos_abi::fs::NodeKind::Stream {
             st.mode = S_IFCHR | 0o644;

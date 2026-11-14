@@ -13084,6 +13084,9 @@ host_job host_canary_row "abi: a typed handle that copies canary" abi-tests cap-
 # The exit note: a fault never reads as an exit, natively or in the Linux personality's wait4.
 host_job host_canary_row "exit note: faulted reads as exited canary" abi-tests faulted-reads-as-exited-canary a_fault_never_reads_as_an_exit
 host_job host_canary_row "exit note: wait4 codes canary" linux-abi-tests faulted-reads-as-exited-canary notes_read_as_the_linux_codes
+# A word or a record this ABI does not name is kept, not lost to the decoder.
+host_job host_canary_row "exit note: unnamed word lost canary" abi-tests exit-note-unknown-none-canary a_word_this_abi_does_not_name_is_kept_whole
+host_job host_canary_row "stat: unnamed kind or right canary" abi-tests stat-unknown-fails-canary a_stat_record_keeps_an_unnamed_kind_and_drops_an_unnamed_right
 # The startup roles: a child finds a role by its word, never by the slot it sits in; the
 # canary indexes the slot by the word, and the three readers (the ABI, libsys's table, the
 # Linux personality's numbering) go red.

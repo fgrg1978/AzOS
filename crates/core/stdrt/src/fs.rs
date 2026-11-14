@@ -143,7 +143,7 @@ fn stat_abs(abs: &AbsPath) -> Result<Stat, isize> {
     let (dir, name) = beneath(abs)?;
     let mut b = [0u8; STAT_BYTES];
     done(invoke(dir, inv::NODE_STATAT, [name.as_ptr() as u64, b.as_mut_ptr() as u64, 0, 0]).0)?;
-    Stat::from_bytes(&b).ok_or(IO)
+    Ok(Stat::from_bytes(&b))
 }
 
 /// The stat record of `path`.

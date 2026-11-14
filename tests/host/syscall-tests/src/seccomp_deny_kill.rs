@@ -62,7 +62,7 @@ fn an_unlisted_syscall_records_the_denial_before_it_kills_the_task() {
 fn the_kill_exit_is_a_breach_note_naming_the_number() {
     use azos_abi::exit_note::{BreachKind, ExitNote};
     for (kind, what) in [(BreachKind::Syscall, 4242u16), (BreachKind::Iface, 7), (BreachKind::Op, 0x2a05)] {
-        assert_eq!(ExitNote::from_code(breach_exit(kind, u64::from(what))), Some(ExitNote::Breach { kind, what }));
+        assert_eq!(ExitNote::from_code(breach_exit(kind, u64::from(what))), ExitNote::Breach { kind, what });
     }
 }
 

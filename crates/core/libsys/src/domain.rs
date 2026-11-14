@@ -165,7 +165,8 @@ pub fn stop(task: &Cap<Domain>, how: Stop) -> Result<u32, StopError> {
 
 /// Reap `child` and learn how it ended, waiting at most `timeout_ns`
 /// (0: do not block; `azos_abi::invoke::WAIT_FOREVER`: no limit).
-/// `Err(Pending)` when it has not ended in time.
+/// `Err(Pending)` when it has not ended in time. A reaped child's note always
+/// decodes: one this ABI does not name is `ExitNote::Other`, the word kept.
 #[inline(always)]
 pub fn wait(child: &Spawned, timeout_ns: u64) -> Result<ExitNote, WaitError> {
     wait_task(TaskId(child.id), timeout_ns)
@@ -180,15 +181,7 @@ pub fn wait_task(child: TaskId, timeout_ns: u64) -> Result<ExitNote, WaitError> 
     if r <= 0 {
         return Err(wait_error(r));
     }
-    note_of(code)
-}
-
-/// How a reaped child ended. The kernel writes only words [`ExitNote`]
-/// encodes, so this cannot fail against the kernel this libsys was built for:
-/// `Invalid` would mean another ABI's kernel, and the child is reaped either way.
-#[inline(always)]
-fn note_of(code: i32) -> Result<ExitNote, WaitError> {
-    ExitNote::from_code(code).ok_or(WaitError::Invalid)
+    Ok(ExitNote::from_code(code))
 }
 
 /// Reap whichever child ended first, waiting at most `timeout_ns` (as
@@ -202,7 +195,7 @@ pub fn reap_any(timeout_ns: u64) -> Result<(TaskId, ExitNote), WaitError> {
     if r <= 0 {
         return Err(wait_error(r));
     }
-    Ok((TaskId(r as u32), note_of(code)?))
+    Ok((TaskId(r as u32), ExitNote::from_code(code)))
 }
 
 /// Whether this task adopts its orphaned descendants (the subreaper mark):

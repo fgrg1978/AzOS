@@ -17,7 +17,8 @@ const SIGKILL: u32 = 9;
 const SIGSEGV: u32 = 11;
 const SIGSYS: u32 = 31;
 
-/// The signal a task that ended with `note` died of; `None` for an exit.
+/// The signal a task that ended with `note` died of; `None` for an exit and
+/// for a note this layer does not name.
 pub const fn signal_of(note: ExitNote) -> Option<u32> {
     Some(match note {
         ExitNote::Exited(_) => return None,
@@ -29,6 +30,7 @@ pub const fn signal_of(note: ExitNote) -> Option<u32> {
         ExitNote::Faulted(FaultKind::Kernel) => SIGABRT,
         ExitNote::Breach { kind: BreachKind::Syscall | BreachKind::Iface | BreachKind::Op, .. } => SIGSYS,
         ExitNote::Limit(_) => SIGKILL,
+        _ => return None,
     })
 }
 
@@ -37,12 +39,12 @@ pub const fn signal_of(note: ExitNote) -> Option<u32> {
 /// its own low 8 bits.
 pub const fn shell_code(code: i32) -> i32 {
     match ExitNote::from_code(code) {
-        Some(ExitNote::Exited(c)) => (c & 0xff) as i32,
-        Some(n) => match signal_of(n) {
+        ExitNote::Exited(c) => (c & 0xff) as i32,
+        ExitNote::Other(_) => code & 0xff,
+        n => match signal_of(n) {
             Some(s) => 128 + s as i32,
             None => 0,
         },
-        None => code & 0xff,
     }
 }
 
@@ -51,11 +53,11 @@ pub const fn shell_code(code: i32) -> i32 {
 /// the signal it died of.
 pub const fn wait_status(code: i32) -> i32 {
     match ExitNote::from_code(code) {
-        Some(ExitNote::Exited(c)) => ((c & 0xff) as i32) << 8,
-        Some(n) => match signal_of(n) {
+        ExitNote::Exited(c) => ((c & 0xff) as i32) << 8,
+        ExitNote::Other(_) => (code & 0xff) << 8,
+        n => match signal_of(n) {
             Some(s) => crate::wait_status_signalled(s),
             None => 0,
         },
-        None => (code & 0xff) << 8,
     }
 }

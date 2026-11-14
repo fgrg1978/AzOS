@@ -117,8 +117,8 @@ pub fn fsync(file: CapRef<'_, File>) -> Result<(), IoError> {
 }
 
 /// The record of `name` beneath `dir` (`NODE_STATAT`): what it is, its size,
-/// times, and the rights the caller's trees allow on it. `Io` for a record
-/// this ABI cannot read.
+/// times, and the rights the caller's trees allow on it (a kind this ABI
+/// does not name is `NodeKind::Other`).
 #[inline(always)]
 pub fn stat_at(dir: CapRef<'_, Dir>, name: &[u8]) -> Result<Stat, FsError> {
     if !has_nul(name) {
@@ -126,7 +126,7 @@ pub fn stat_at(dir: CapRef<'_, Dir>, name: &[u8]) -> Result<Stat, FsError> {
     }
     let mut out = [0u8; STAT_BYTES];
     done(invoke(dir.raw(), NODE_STATAT, [name.as_ptr() as u64, out.as_mut_ptr() as u64, 0, 0]).0)?;
-    Stat::from_bytes(&out).ok_or(FsError::Io)
+    Ok(Stat::from_bytes(&out))
 }
 
 /// One entry of a directory, as [`readdir_at`] answers it (the name is in the

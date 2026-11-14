@@ -17,7 +17,7 @@ fn ended(f: impl FnOnce() + std::panic::UnwindSafe) -> Option<ExitNote> {
     let msg = msg.downcast_ref::<String>().cloned().unwrap_or_default();
     assert!(msg.contains(azos_sched::TASK_EXIT_MARKER), "panicked elsewhere: {msg}");
     match azos_sched::shim_take_exit_codes()[..] {
-        [c] => ExitNote::from_code(c),
+        [c] => Some(ExitNote::from_code(c)),
         ref v => panic!("ended {} times: {v:?}", v.len()),
     }
 }

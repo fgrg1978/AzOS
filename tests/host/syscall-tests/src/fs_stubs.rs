@@ -100,7 +100,7 @@ fn stat_writes_the_documented_layout() {
     let u64_at = |o: usize| u64::from_le_bytes(out[o..o + 8].try_into().unwrap());
     let u32_at = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
     assert_eq!(u64_at(0), 0x1_2345_6789, "size is the full 64 bits at offset 0");
-    assert_eq!(u32_at(8), azos_abi::fs::NodeKind::File as u32, "kind");
+    assert_eq!(u32_at(8), azos_abi::fs::NodeKind::File.word(), "kind");
     assert_eq!(u32_at(12), u32::from(azos_abi::cap::CapPerms::RW.bits()), "rights: the tree on / is RW");
     assert_eq!((u64_at(16), u64_at(24), u64_at(32)), (0xA1, 0xB2, 0xC3));
     assert_eq!((u64_at(40), u64_at(48), u64_at(56)), (0, 0, 0), "reserved words are zero");
@@ -132,7 +132,7 @@ fn a_stat_reports_what_the_trees_allow() {
     crate::file_ops::set_file_ops(&STATTER);
     let name = b"x/y\0";
     let mut out = [0u8; azos_abi::syscall_nr::STAT_BYTES];
-    let rights = |out: &[u8; azos_abi::syscall_nr::STAT_BYTES]| azos_abi::fs::Stat::from_bytes(out).expect("a native record").rights;
+    let rights = |out: &[u8; azos_abi::syscall_nr::STAT_BYTES]| azos_abi::fs::Stat::from_bytes(out).rights;
     let dir = b"x\0";
     let mut stat = |n: &[u8]| {
         assert_eq!(super::sys_statat(d, n.as_ptr() as u64, out.as_mut_ptr() as u64), 0);

@@ -302,8 +302,8 @@ mod tests {
     }
 
     /// The wait names the child by its id and reads its exit note; a child
-    /// still running is `Pending`, one not ours `NotHeld`, and a word no exit
-    /// produces `Invalid`.
+    /// still running is `Pending`, one not ours `NotHeld`, and a word this ABI
+    /// does not name is kept whole (`Other`): the child is reaped either way.
     #[test]
     fn a_wait_answers_the_exit_note() {
         use azos_abi::exit_note::{ExitNote, FaultKind};
@@ -314,7 +314,7 @@ mod tests {
         set(|k| k.exit_code = ExitNote::Faulted(FaultKind::Segv).code());
         assert_eq!(domain::wait(&child, 0), Ok(ExitNote::Faulted(FaultKind::Segv)));
         set(|k| k.exit_code = 0x7000_0000);
-        assert_eq!(domain::wait(&child, 0), Err(WaitError::Invalid));
+        assert_eq!(domain::wait(&child, 0), Ok(ExitNote::Other(0x7000_0000)));
         assert_eq!(domain::wait(&child, 0), Err(WaitError::Pending));
         assert_eq!(domain::wait(&child, 0), Err(WaitError::NotHeld));
         assert_eq!(domain::wait(&child, azos_abi::invoke::WAIT_FOREVER), Err(WaitError::Interrupted));
@@ -592,7 +592,11 @@ mod tests {
         assert_eq!(fs::stat_at(d.as_ref(), b"a\0"), Err(FsError::NotFound));
         kernel(&[0]);
         set(|k| k.stat = Some([0; STAT_BYTES]));
-        assert_eq!(fs::stat_at(d.as_ref(), b"a\0"), Err(FsError::Io), "a record of no kind this ABI names");
+        assert_eq!(
+            fs::stat_at(d.as_ref(), b"a\0").map(|s| s.kind),
+            Ok(NodeKind::Other(0)),
+            "a record of no kind this ABI names keeps its word"
+        );
 
         let mut name = [0u8; READDIR_NAME_BYTES];
         kernel(&[1, 0, errno(NotDir)]);

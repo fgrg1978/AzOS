@@ -84,7 +84,7 @@ fn impossible_combinations_are_refused() {
 fn record(size: u64, kind: NodeKind, rights: CapPerms, mtime: u64) -> [u8; STAT_BYTES] {
     let mut b = [0u8; STAT_BYTES];
     b[STAT_OFF_SIZE..STAT_OFF_SIZE + 8].copy_from_slice(&size.to_le_bytes());
-    b[STAT_OFF_KIND..STAT_OFF_KIND + 4].copy_from_slice(&(kind as u32).to_le_bytes());
+    b[STAT_OFF_KIND..STAT_OFF_KIND + 4].copy_from_slice(&kind.word().to_le_bytes());
     b[STAT_OFF_RIGHTS..STAT_OFF_RIGHTS + 4].copy_from_slice(&u32::from(rights.bits()).to_le_bytes());
     b[STAT_OFF_MTIME..STAT_OFF_MTIME + 8].copy_from_slice(&mtime.to_le_bytes());
     b
@@ -94,19 +94,19 @@ fn record(size: u64, kind: NodeKind, rights: CapPerms, mtime: u64) -> [u8; STAT_
 /// **Canary:** reading the size from the kind offset gives 1, not 4096.
 #[test]
 fn the_stat_record_decodes() {
-    let s = Stat::from_bytes(&record(4096, NodeKind::File, CapPerms::RW, 1_700_000_000)).unwrap();
+    let s = Stat::from_bytes(&record(4096, NodeKind::File, CapPerms::RW, 1_700_000_000));
     assert_eq!((s.size, s.mtime), (4096, 1_700_000_000));
     assert!(!s.is_dir());
     assert!(s.writable());
-    let d = Stat::from_bytes(&record(0, NodeKind::Dir, CapPerms::RW, 0)).unwrap();
+    let d = Stat::from_bytes(&record(0, NodeKind::Dir, CapPerms::RW, 0));
     assert!(d.is_dir());
 }
 
 /// Read-only (`std`'s permission) is the absence of the `WRITE` right.
 #[test]
 fn readonly_means_no_write_right() {
-    assert!(!Stat::from_bytes(&record(1, NodeKind::File, CapPerms::READ, 0)).unwrap().writable());
-    assert!(Stat::from_bytes(&record(1, NodeKind::File, CapPerms::RW, 0)).unwrap().writable());
+    assert!(!Stat::from_bytes(&record(1, NodeKind::File, CapPerms::READ, 0)).writable());
+    assert!(Stat::from_bytes(&record(1, NodeKind::File, CapPerms::RW, 0)).writable());
 }
 
 /// The parent of a created name is the directory a missing-parent refusal is told apart in.

@@ -13,7 +13,10 @@
 //! ```
 //!
 //! `Exited(0)` is the word 0, so every reader that takes 0 for success stays
-//! right. A native exit code is 16 bits (`SYS_EXIT` masks it). The Linux
+//! right. A word this ABI does not name (a kind, a detail or a stop reason a
+//! later kernel adds) decodes as [`ExitNote::Other`], the word kept whole: a
+//! reaped child's note is never lost to the decoder, and the enums are
+//! `#[non_exhaustive]` so a variant can be added without a source break. A native exit code is 16 bits (`SYS_EXIT` masks it). The Linux
 //! personality's `128 + n` and wait statuses are built from a note in
 //! `azos_linux_abi::exit_status`, and nowhere else.
 
@@ -22,6 +25,7 @@ use crate::ushell::StopReason;
 /// What a user fault was.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum FaultKind {
     /// An access no mapping allows.
     Segv = 1,
@@ -38,6 +42,7 @@ pub enum FaultKind {
 /// What a breach broke: the image's profile did not list it.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum BreachKind {
     /// A syscall number.
     Syscall = 1,
@@ -50,6 +55,7 @@ pub enum BreachKind {
 /// Which limit ended the task.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum LimitKind {
     /// Its Domain's page limit: a page's first touch needed memory it refused.
     Pages = 1,
@@ -57,6 +63,7 @@ pub enum LimitKind {
 
 /// How a task ended.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum ExitNote {
     /// It called `SYS_EXIT` with this code.
     Exited(u16),
@@ -79,6 +86,8 @@ pub enum ExitNote {
     },
     /// A limit of its Domain ended it.
     Limit(LimitKind),
+    /// A note this ABI does not name: the word, kept whole.
+    Other(u32),
 }
 
 const KIND_SHIFT: u32 = 28;
@@ -107,6 +116,7 @@ impl ExitNote {
             Self::Faulted(k) => 2 << KIND_SHIFT | (k as u32) << DETAIL_SHIFT,
             Self::Breach { kind, what } => 3 << KIND_SHIFT | (kind as u32) << DETAIL_SHIFT | what as u32,
             Self::Limit(k) => 4 << KIND_SHIFT | (k as u32) << DETAIL_SHIFT,
+            Self::Other(w) => w,
         }
     }
 
@@ -116,8 +126,19 @@ impl ExitNote {
         self.word() as i32
     }
 
-    /// The note a word names; `None` for a word no exit produces.
-    pub const fn from_word(w: u32) -> Option<Self> {
+    /// The note a word names: every word decodes, one this ABI does not name
+    /// as [`Other`](Self::Other). Canary `exit-note-unknown-none-canary`: such
+    /// a word reads as an exit with its low 16 bits, the note lost.
+    pub const fn from_word(w: u32) -> Self {
+        match Self::named(w) {
+            Some(n) => n,
+            None if cfg!(feature = "exit-note-unknown-none-canary") => Self::Exited(w as u16),
+            None => Self::Other(w),
+        }
+    }
+
+    /// The note of a word this ABI names, `None` for any other.
+    const fn named(w: u32) -> Option<Self> {
         let detail = (w >> DETAIL_SHIFT) & DETAIL_MASK;
         let low = w & 0xffff;
         let forced = w & FORCED != 0;
@@ -151,7 +172,7 @@ impl ExitNote {
 
     /// [`from_word`](Self::from_word) of the `i32` an exit path carries.
     #[inline(always)]
-    pub const fn from_code(c: i32) -> Option<Self> {
+    pub const fn from_code(c: i32) -> Self {
         Self::from_word(c as u32)
     }
 

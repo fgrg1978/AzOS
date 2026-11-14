@@ -100,20 +100,21 @@ pub fn normalize(base: &[u8], path: &[u8], max: usize) -> Result<Vec<u8>, PathEr
 pub fn wait_status(code: i32) -> i32 {
     use azos_abi::exit_note::{ExitNote, FaultKind};
     let sig = match ExitNote::from_code(code) {
-        Some(ExitNote::Exited(c)) => return ((c & 0xff) as i32) << 8,
-        None => return (code & 0xff) << 8,
-        Some(ExitNote::Stopped { forced, reason }) => match reason.tag() {
+        ExitNote::Exited(c) => return ((c & 0xff) as i32) << 8,
+        ExitNote::Stopped { forced, reason } => match reason.tag() {
             0 if forced => 9,
             0 => 15,
             t => t as i32,
         },
-        Some(ExitNote::Faulted(FaultKind::Segv)) => 11,
-        Some(ExitNote::Faulted(FaultKind::Ill)) => 4,
-        Some(ExitNote::Faulted(FaultKind::Trap)) => 5,
-        Some(ExitNote::Faulted(FaultKind::Align)) => 7,
-        Some(ExitNote::Faulted(FaultKind::Kernel)) => 6,
-        Some(ExitNote::Breach { .. }) => 31,
-        Some(ExitNote::Limit(_)) => 9,
+        ExitNote::Faulted(FaultKind::Segv) => 11,
+        ExitNote::Faulted(FaultKind::Ill) => 4,
+        ExitNote::Faulted(FaultKind::Trap) => 5,
+        ExitNote::Faulted(FaultKind::Align) => 7,
+        ExitNote::Faulted(FaultKind::Kernel) => 6,
+        ExitNote::Breach { .. } => 31,
+        ExitNote::Limit(_) => 9,
+        // A note this layer does not name reads as an exit, as before it had one.
+        _ => return (code & 0xff) << 8,
     };
     sig & 0x7f
 }

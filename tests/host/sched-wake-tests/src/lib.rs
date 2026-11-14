@@ -3022,7 +3022,7 @@ mod stop_policy_tests {
         use azos_abi::ushell::StopReason;
         let reason = StopReason::SUPERVISOR.with_tag(3);
         let code = Stop { force: true, reason }.exit_code();
-        assert_eq!(ExitNote::from_code(code), Some(ExitNote::Stopped { forced: true, reason }));
+        assert_eq!(ExitNote::from_code(code), ExitNote::Stopped { forced: true, reason });
     }
 }
 

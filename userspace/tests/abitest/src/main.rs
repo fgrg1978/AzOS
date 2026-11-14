@@ -3123,7 +3123,7 @@ fn check_spawn() {
             b"spawned uhello is killed by seccomp (a breach): its profile refused the fast IPC call",
             matches!(
                 azos_abi::exit_note::ExitNote::from_code(status),
-                Some(azos_abi::exit_note::ExitNote::Breach { kind: azos_abi::exit_note::BreachKind::Syscall, .. })
+                azos_abi::exit_note::ExitNote::Breach { kind: azos_abi::exit_note::BreachKind::Syscall, .. }
             ),
         );
     }

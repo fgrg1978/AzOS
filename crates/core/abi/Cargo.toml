@@ -32,6 +32,11 @@ other-is-documented-canary = []
 # Canary of the exit note (`abi-tests`, `linux-abi-tests` enable it): a fault
 # encodes as an exit with the fault kind for its code.
 faulted-reads-as-exited-canary = []
+# Canaries of the tolerant readers (`abi-tests` enables them): an exit note
+# this ABI does not name reads as an exit, and a stat record with an unnamed
+# kind or rights bit as a read-only file.
+exit-note-unknown-none-canary = []
+stat-unknown-fails-canary = []
 # Canary of the startup roles (`abi-tests`, `libsys-tests` enable it): a role
 # is read from the slot its word indexes, not found by its word.
 role-index-as-fd-canary = []

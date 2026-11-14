@@ -371,6 +371,8 @@ pub fn mode_of(kind: azos_abi::fs::NodeKind, rights: azos_abi::cap::CapPerms) ->
         NodeKind::File => mode::S_IFREG,
         NodeKind::Dir => mode::S_IFDIR,
         NodeKind::Stream => mode::S_IFCHR,
+        // A kind the personality has no Linux type for carries no type bits.
+        _ => 0,
     };
     let r = if read { 0o444 } else { 0 };
     let w = if rights.contains(CapPerms::WRITE) { 0o200 } else { 0 };

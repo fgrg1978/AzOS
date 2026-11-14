@@ -88,25 +88,39 @@ impl core::ops::BitOr for OpenFlags {
 
 /// What a name in the tree is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u32)]
+#[non_exhaustive]
 pub enum NodeKind {
     /// Bytes at offsets: read, written, mapped.
-    File = 1,
+    File,
     /// A directory: names beneath it.
-    Dir = 2,
+    Dir,
     /// A byte stream with no offsets (a device node).
-    Stream = 3,
+    Stream,
+    /// A kind this ABI does not name: the record's word, kept whole.
+    Other(u32),
 }
 
 impl NodeKind {
-    /// The record's word, `None` for one this type does not name.
+    /// The record's word: every word decodes, one this ABI does not name as
+    /// [`Other`](Self::Other).
     #[inline(always)]
-    pub const fn from_word(w: u32) -> Option<Self> {
+    pub const fn from_word(w: u32) -> Self {
         match w {
-            1 => Some(Self::File),
-            2 => Some(Self::Dir),
-            3 => Some(Self::Stream),
-            _ => None,
+            1 => Self::File,
+            2 => Self::Dir,
+            3 => Self::Stream,
+            w => Self::Other(w),
+        }
+    }
+
+    /// The word the record carries.
+    #[inline(always)]
+    pub const fn word(self) -> u32 {
+        match self {
+            Self::File => 1,
+            Self::Dir => 2,
+            Self::Stream => 3,
+            Self::Other(w) => w,
         }
     }
 }
@@ -138,7 +152,7 @@ impl Stat {
     pub fn to_bytes(&self) -> [u8; STAT_BYTES] {
         let mut b = [0u8; STAT_BYTES];
         b[STAT_OFF_SIZE..STAT_OFF_SIZE + 8].copy_from_slice(&self.size.to_le_bytes());
-        b[STAT_OFF_KIND..STAT_OFF_KIND + 4].copy_from_slice(&(self.kind as u32).to_le_bytes());
+        b[STAT_OFF_KIND..STAT_OFF_KIND + 4].copy_from_slice(&self.kind.word().to_le_bytes());
         b[STAT_OFF_RIGHTS..STAT_OFF_RIGHTS + 4].copy_from_slice(&u32::from(self.rights.bits()).to_le_bytes());
         b[STAT_OFF_ATIME..STAT_OFF_ATIME + 8].copy_from_slice(&self.atime.to_le_bytes());
         b[STAT_OFF_MTIME..STAT_OFF_MTIME + 8].copy_from_slice(&self.mtime.to_le_bytes());
@@ -146,26 +160,29 @@ impl Stat {
         b
     }
 
-    /// The record in `b`; `None` for a kind or a right this ABI does not name.
-    pub fn from_bytes(b: &[u8; STAT_BYTES]) -> Option<Self> {
+    /// The record in `b`. Every record decodes: a kind this ABI does not name
+    /// is [`NodeKind::Other`], and a rights bit outside `READ | WRITE` is
+    /// dropped (a stat reports no other). Canary `stat-unknown-fails-canary`:
+    /// such a record reads as a plain file the caller may only read.
+    pub fn from_bytes(b: &[u8; STAT_BYTES]) -> Self {
         let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
         let u64_at = |o: usize| {
             let mut w = [0u8; 8];
             w.copy_from_slice(&b[o..o + 8]);
             u64::from_le_bytes(w)
         };
-        let rights = u32_at(STAT_OFF_RIGHTS);
-        if rights & !u32::from(CapPerms::RW.bits()) != 0 {
-            return None;
+        let (mut kind, mut rights) = (NodeKind::from_word(u32_at(STAT_OFF_KIND)), u32_at(STAT_OFF_RIGHTS));
+        if cfg!(feature = "stat-unknown-fails-canary") && (matches!(kind, NodeKind::Other(_)) || rights & !u32::from(CapPerms::RW.bits()) != 0) {
+            (kind, rights) = (NodeKind::File, u32::from(CapPerms::READ.bits()));
         }
-        Some(Self {
+        Self {
             size: u64_at(STAT_OFF_SIZE),
-            kind: NodeKind::from_word(u32_at(STAT_OFF_KIND))?,
-            rights: CapPerms::from_bits_truncate(rights as u8),
+            kind,
+            rights: CapPerms::from_bits_truncate((rights & u32::from(CapPerms::RW.bits())) as u8),
             atime: u64_at(STAT_OFF_ATIME),
             mtime: u64_at(STAT_OFF_MTIME),
             ctime: u64_at(STAT_OFF_CTIME),
-        })
+        }
     }
 
     /// A directory.

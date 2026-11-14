@@ -1714,8 +1714,8 @@ mod exit_note {
             ExitNote::Limit(LimitKind::Pages),
         ];
         for n in all {
-            assert_eq!(ExitNote::from_word(n.word()), Some(n), "{n:?}");
-            assert_eq!(ExitNote::from_code(n.code()), Some(n), "{n:?}");
+            assert_eq!(ExitNote::from_word(n.word()), n, "{n:?}");
+            assert_eq!(ExitNote::from_code(n.code()), n, "{n:?}");
         }
         assert_eq!(ExitNote::Exited(0).word(), 0);
         assert!(ExitNote::Exited(0).is_success() && !ExitNote::Exited(1).is_success());
@@ -1741,16 +1741,23 @@ mod exit_note {
             (code::FAULT_ALIGN, FaultKind::Align),
             (code::FAULT_KERNEL, FaultKind::Kernel),
         ] {
-            assert_eq!(ExitNote::from_code(c), Some(ExitNote::Faulted(k)), "{k:?}");
+            assert_eq!(ExitNote::from_code(c), ExitNote::Faulted(k), "{k:?}");
             assert_eq!(c as u32 >> 28, 2, "{k:?}: kind Faulted");
         }
     }
 
-    /// **A word no exit produces is refused,** not read as something else.
+    /// **A word this ABI does not name is kept whole,** not read as something
+    /// else nor lost: an unknown kind, fault, breach, limit or stop reason
+    /// decodes as `Other` with the word, and encodes back to it.
+    ///
+    /// **Canary.** `exit-note-unknown-none-canary` reads such a word as an
+    /// exit: red.
     #[test]
-    fn a_word_no_exit_produces_is_refused() {
+    fn a_word_this_abi_does_not_name_is_kept_whole() {
         for w in [1 << 16, 0x7000_0000, 2 << 28 | 1 << 27 | 1 << 16, 2 << 28 | 9 << 16, 1 << 28, 1 << 28 | 8, 3 << 28 | 4 << 16, 4 << 28 | 2 << 16, 0xffff_ffff] {
-            assert_eq!(ExitNote::from_word(w), None, "{w:#x}");
+            assert_eq!(ExitNote::from_word(w), ExitNote::Other(w), "{w:#x}");
+            assert_eq!(ExitNote::from_word(w).word(), w, "{w:#x}");
+            assert!(!ExitNote::from_word(w).is_success(), "{w:#x}");
         }
     }
 }
@@ -1843,7 +1850,8 @@ mod flag_words {
 mod stat_record {
     //! The native stat record (`azos_abi::fs::Stat`, `NODE_STATAT`'s): it
     //! encodes at the offsets `STAT_BYTES` documents and decodes to itself; a
-    //! kind or a right the ABI does not name does not decode.
+    //! kind the ABI does not name decodes as `Other`, a right it does not name
+    //! is dropped.
     use azos_abi::cap::CapPerms;
     use azos_abi::fs::{NodeKind, Stat};
     use azos_abi::syscall_nr::*;
@@ -1854,11 +1862,11 @@ mod stat_record {
             for rights in [CapPerms::NONE, CapPerms::READ, CapPerms::WRITE, CapPerms::RW] {
                 let s = Stat { size: 0x1_0000_0001, kind, rights, atime: 7, mtime: 8, ctime: 9 };
                 let b = s.to_bytes();
-                assert_eq!(Stat::from_bytes(&b), Some(s));
+                assert_eq!(Stat::from_bytes(&b), s);
                 let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
                 let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
                 assert_eq!(u64_at(STAT_OFF_SIZE), 0x1_0000_0001);
-                assert_eq!(u32_at(STAT_OFF_KIND), kind as u32);
+                assert_eq!(u32_at(STAT_OFF_KIND), kind.word());
                 assert_eq!(u32_at(STAT_OFF_RIGHTS), u32::from(rights.bits()));
                 assert_eq!((u64_at(STAT_OFF_ATIME), u64_at(STAT_OFF_MTIME), u64_at(STAT_OFF_CTIME)), (7, 8, 9));
                 assert!(b[40..].iter().all(|&x| x == 0), "reserved bytes are zero");
@@ -1866,15 +1874,28 @@ mod stat_record {
                 assert_eq!(s.writable(), rights.contains(CapPerms::WRITE));
             }
         }
-        let good = Stat { size: 0, kind: NodeKind::File, rights: CapPerms::READ, atime: 0, mtime: 0, ctime: 0 }.to_bytes();
+    }
+
+    /// **A record with a kind or a right this ABI does not name still reads:**
+    /// the kind as `Other` with its word (and back), the right dropped and the
+    /// rights it names kept, the rest of the record as written.
+    ///
+    /// **Canary.** `stat-unknown-fails-canary` reads such a record as a
+    /// read-only file: red.
+    #[test]
+    fn a_stat_record_keeps_an_unnamed_kind_and_drops_an_unnamed_right() {
+        let good = Stat { size: 5, kind: NodeKind::File, rights: CapPerms::RW, atime: 1, mtime: 2, ctime: 3 };
         for kind in [0u32, 4, u32::MAX] {
-            let mut b = good;
+            let mut b = good.to_bytes();
             b[STAT_OFF_KIND..STAT_OFF_KIND + 4].copy_from_slice(&kind.to_le_bytes());
-            assert_eq!(Stat::from_bytes(&b), None, "kind {kind}");
+            let s = Stat::from_bytes(&b);
+            assert_eq!(s, Stat { kind: NodeKind::Other(kind), ..good }, "kind {kind}");
+            assert_eq!(s.to_bytes(), b, "kind {kind} encodes back");
         }
-        let mut b = good;
-        b[STAT_OFF_RIGHTS..STAT_OFF_RIGHTS + 4].copy_from_slice(&u32::from(CapPerms::DELEGATE.bits()).to_le_bytes());
-        assert_eq!(Stat::from_bytes(&b), None, "a right a stat does not report");
+        let mut b = good.to_bytes();
+        let rw_and_delegate = u32::from(CapPerms::RW.bits() | CapPerms::DELEGATE.bits());
+        b[STAT_OFF_RIGHTS..STAT_OFF_RIGHTS + 4].copy_from_slice(&rw_and_delegate.to_le_bytes());
+        assert_eq!(Stat::from_bytes(&b), good, "a right a stat does not report is dropped");
     }
 }
 

@@ -115,9 +115,8 @@ fn fmt_status(code: i32, buf: &mut [u8; 21]) -> usize {
         n
     };
     match ExitNote::from_code(code) {
-        Some(ExitNote::Exited(c)) => fmt_num(i64::from(c), buf),
-        None => fmt_num(i64::from(code), buf),
-        Some(ExitNote::Stopped { forced, reason }) => {
+        ExitNote::Exited(c) => fmt_num(i64::from(c), buf),
+        ExitNote::Stopped { forced, reason } => {
             let why: &[u8] = match reason.code() {
                 1 => b"operator",
                 2 => b"supervisor",
@@ -129,15 +128,17 @@ fn fmt_status(code: i32, buf: &mut [u8; 21]) -> usize {
             };
             put(&[if forced { b"forced " } else { b"stopped " }, why])
         }
-        Some(ExitNote::Faulted(k)) => put(&[b"fault ", match k {
+        ExitNote::Faulted(k) => put(&[b"fault ", match k {
             FaultKind::Segv => b"segv",
             FaultKind::Ill => b"ill",
             FaultKind::Trap => b"trap",
             FaultKind::Align => b"align",
             FaultKind::Kernel => b"kernel",
+            _ => b"other",
         }]),
-        Some(ExitNote::Breach { .. }) => put(&[b"breach"]),
-        Some(ExitNote::Limit(_)) => put(&[b"limit pages"]),
+        ExitNote::Breach { .. } => put(&[b"breach"]),
+        ExitNote::Limit(_) => put(&[b"limit pages"]),
+        _ => fmt_num(i64::from(code), buf),
     }
 }
 
@@ -145,7 +146,7 @@ fn fmt_status(code: i32, buf: &mut [u8; 21]) -> usize {
 /// code, or 1 when it did not exit.
 fn exit_code_of(code: i32) -> i32 {
     match azos_abi::exit_note::ExitNote::from_code(code) {
-        Some(azos_abi::exit_note::ExitNote::Exited(c)) => i32::from(c),
+        azos_abi::exit_note::ExitNote::Exited(c) => i32::from(c),
         _ => 1,
     }
 }
