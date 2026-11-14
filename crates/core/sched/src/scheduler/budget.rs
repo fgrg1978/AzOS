@@ -1450,8 +1450,43 @@ pub(crate) fn slot_is_linux(idx: usize) -> bool {
 pub fn current_personality() -> u8 {
     match current_slot() {
         // SAFETY: as `slot_is_linux`.
-        Some(idx) if !cfg!(feature = "linux-abi-tag-canary") => TASKS[idx].abi,
+        Some(idx) if !cfg!(feature = "linux-abi-tag-canary") => TASKS[idx].personality().0,
         _ => crate::task::ABI_NATIVE,
+    }
+}
+
+/// The current task's personality state word (`Task::personality_state`),
+/// for its personality: the scheduler never reads it. 0 when no task is
+/// current.
+#[inline]
+pub fn current_personality_state() -> u64 {
+    current_slot().map_or(0, |idx| TASKS[idx].personality_state.get())
+}
+
+/// Set the current task's personality state word.
+#[inline]
+pub fn set_current_personality_state(w: u64) {
+    if let Some(idx) = current_slot() {
+        TASKS[idx].personality_state.set(w);
+    }
+}
+
+/// Task `tid`'s personality state word, for its personality (a parent's
+/// for the child it forks); `None` when `tid` names no live task.
+pub fn task_personality_state(tid: u32) -> Option<u64> {
+    idx_for_tid(tid).map(|idx| TASKS[idx].personality_state.get())
+}
+
+/// Set task `tid`'s personality state word: a spawned or forked child's,
+/// before it runs any of its personality's calls. `false` when `tid` names
+/// no live task.
+pub fn set_task_personality_state(tid: u32, w: u64) -> bool {
+    match idx_for_tid(tid) {
+        Some(idx) => {
+            TASKS[idx].personality_state.set(w);
+            true
+        }
+        None => false,
     }
 }
 

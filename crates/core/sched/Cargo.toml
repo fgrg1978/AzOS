@@ -220,7 +220,14 @@ threads-private-table-canary = []
 # its Linux numbers are read against the native table. The gate's `linux:` rows
 # must fail with it. Never in a real build.
 # Kconfig PERSONALITY_LINUX: the Linux rows can be spawned and their robust list walked.
-personality-linux = ["dep:azos_linux_abi"]
+personality-linux = ["dep:azos_linux_abi", "personality-state"]
+# A personality that keeps state per task is built (with personality-linux):
+# each task slot carries one word for it (`task::PersonalityState`), which the
+# scheduler stores and never reads. Off, the slot has none.
+personality-state = []
+# Gate canary (sched-wake-tests `personality_state`): `Task::personality`
+# reads the personality's state word as the id. Never in a real build.
+personality-state-read-by-sched = []
 # Kconfig PERSONALITY_FOREIGN: `src/foreign.rs`, the per-thread foreign entry, the
 # pending reflect and resume, and the ring-3 runtime's mapping.
 personality-foreign = []

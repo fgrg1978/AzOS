@@ -46,6 +46,7 @@ const FAKE: PersonalityId = PersonalityId::LINUX;
 impl Personality for Fake {
     const ID: PersonalityId = FAKE;
     const NAME: &'static str = "linux";
+    type State = ();
     fn encode_status(s: Status) -> i64 {
         -1000 - s.index() as i64
     }

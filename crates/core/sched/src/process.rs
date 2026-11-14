@@ -2521,6 +2521,8 @@ pub fn thread_create_impl(
             // A thread is nobody's child: its exit posts no notice.
             parent: 0,
             abi: crate::scheduler::current_abi(),
+            #[cfg(feature = "personality-state")]
+            personality_state: crate::scheduler::current_personality_state(),
             syscall_filter: Some(crate::scheduler::current_syscall_filter()),
             // D2: a thread joins its creator's domain, and with it the
             // capability table and the frame budget. Gate canary only

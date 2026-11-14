@@ -19,6 +19,25 @@ use azos_abi::error::Status;
 
 pub use azos_abi::personality::PersonalityId;
 
+/// A personality's per-task state as the word the scheduler keeps in the
+/// task's slot (`azos_sched::task::PersonalityState`). The scheduler stores
+/// it, clears it for a slot's new occupant and copies it to a thread the task
+/// starts; only the personality reads it. All-zero is a fresh task's state.
+pub trait StateWord: Copy + Default + Send + Sync + 'static {
+    fn from_word(w: u64) -> Self;
+    fn to_word(self) -> u64;
+}
+
+/// A personality that keeps nothing per task.
+impl StateWord for () {
+    #[inline(always)]
+    fn from_word(_: u64) -> Self {}
+    #[inline(always)]
+    fn to_word(self) -> u64 {
+        0
+    }
+}
+
 /// What every personality is.
 pub trait Personality: 'static {
     /// The id its tasks carry.
@@ -26,6 +45,8 @@ pub trait Personality: 'static {
     /// The row value that names it (`abi = "<name>"`): its row of
     /// [`PersonalityId::KNOWN`], which the list checks.
     const NAME: &'static str;
+    /// What it keeps per task: `()` for one that keeps nothing.
+    type State: StateWord;
     /// A native status as this personality's system-call return word: what a
     /// refusal the kernel decides before the personality runs (the Domain's
     /// pledge mask) answers its program.
@@ -38,6 +59,7 @@ pub struct Native;
 impl Personality for Native {
     const ID: PersonalityId = PersonalityId::NATIVE;
     const NAME: &'static str = "native";
+    type State = ();
     #[inline(always)]
     fn encode_status(s: Status) -> i64 {
         s.to_syscall_ret()

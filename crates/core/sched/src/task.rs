@@ -1317,6 +1317,47 @@ pub struct Task {
     /// end so `TASK_SATP_OFFSET` stays stable; all-zero is "none".
     pub fast_resume_sp: usize,
     pub fast_resume_pc: usize,
+
+    /// What the task's personality keeps per task
+    /// (`azos_personality::Personality::State`). Stored here, cleared for
+    /// each new occupant of the slot and copied to a thread the task starts;
+    /// never read by the scheduler, which reads [`Task::personality`].
+    /// Appended at the end so `TASK_SATP_OFFSET` stays stable; all-zero is a
+    /// fresh task's state.
+    pub personality_state: PersonalityState,
+}
+
+/// [`Task::personality_state`]: one word with a stateful personality built
+/// (feature `personality-state`, Kconfig PERSONALITY_LINUX), nothing without.
+#[derive(Default)]
+#[repr(C)]
+pub struct PersonalityState(
+    #[cfg(feature = "personality-state")] core::sync::atomic::AtomicU64,
+    #[cfg(not(feature = "personality-state"))] [u8; 0],
+);
+
+impl PersonalityState {
+    /// The word, for the task's personality.
+    #[inline(always)]
+    pub fn get(&self) -> u64 {
+        #[cfg(feature = "personality-state")]
+        {
+            self.0.load(core::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(not(feature = "personality-state"))]
+        {
+            0
+        }
+    }
+
+    /// Set the word.
+    #[inline(always)]
+    pub fn set(&self, w: u64) {
+        #[cfg(feature = "personality-state")]
+        self.0.store(w, core::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(feature = "personality-state"))]
+        let _ = w;
+    }
 }
 
 /// [`Task::abi`]: the native AzOS syscall table.
@@ -1361,6 +1402,17 @@ impl TaskMem {
 }
 
 impl Task {
+    /// The personality the task's calls are read against: its [`Task::abi`]
+    /// byte, never its personality's state. Gate canary only
+    /// (`personality-state-read-by-sched`): the state word is read as the id.
+    #[inline(always)]
+    pub fn personality(&self) -> azos_abi::personality::PersonalityId {
+        if cfg!(feature = "personality-state-read-by-sched") {
+            return azos_abi::personality::PersonalityId(self.personality_state.get() as u8);
+        }
+        azos_abi::personality::PersonalityId(self.abi)
+    }
+
     /// The CPU the task is pinned to (-1: none). Relaxed: RT admission writes
     /// it while wake paths on other CPUs read it, and the cost of a stale
     /// read is one wake placed on the previous CPU. A decision that needs the

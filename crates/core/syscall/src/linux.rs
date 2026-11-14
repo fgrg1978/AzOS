@@ -75,6 +75,7 @@ use azos_sched::scheduler::signal as sigst;
 
 /// Linux tasks alive at once.
 const PROCS: usize = 8;
+const _: () = assert!(PROCS < u8::MAX as usize, "State::proc holds an entry index + 1");
 /// Descriptors per Linux task (0..FDS).
 const FDS: usize = 16;
 /// Open directories per Linux task.
@@ -184,13 +185,36 @@ fn arch() -> lx::Arch {
     }
 }
 
-/// Run `f` on the current task's entry. `None` when it has none (a Linux
-/// task always has one: a spawn that cannot give it one is refused).
+/// What the Linux personality keeps per task ([`Linux`]'s
+/// `Personality::State`): which entry of [`TABLE`] is its process's. Every
+/// thread of a process carries its process's (the scheduler copies it to a
+/// thread the task starts).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct State {
+    /// The entry's index + 1; 0: none.
+    proc: u8,
+}
+
+impl azos_personality::StateWord for State {
+    #[inline(always)]
+    fn from_word(w: u64) -> Self {
+        State { proc: w as u8 }
+    }
+    #[inline(always)]
+    fn to_word(self) -> u64 {
+        u64::from(self.proc)
+    }
+}
+
+/// Run `f` on the current task's entry, the one its [`State`] names. `None`
+/// when it has none (a Linux task always has one: a spawn that cannot give
+/// it one is refused), or when the entry named is no longer its process's.
 fn with_me<R>(f: impl FnOnce(&mut Proc) -> R) -> Option<R> {
-    // One entry per process; every thread of it reaches it.
+    use azos_personality::StateWord;
     let me = azos_sched::current_proc_tid();
+    let i = usize::from(State::from_word(azos_sched::scheduler::current_personality_state()).proc).checked_sub(1)?;
     let mut t = TABLE.lock();
-    t.iter_mut().find(|p| p.tid == me && me != 0).map(f)
+    t.get_mut(i).filter(|p| p.tid == me && me != 0).map(f)
 }
 
 /// Give Linux child `tid` of row `row` its personality entry: the
@@ -205,6 +229,9 @@ pub fn proc_init(tid: u32, row: &str, exe: &[u8]) -> bool {
         t.iter().position(|p| p.tid == 0 || !azos_sched::scheduler::tid_is_linux(p.tid))
     });
     let Some(i) = slot else { return false };
+    if !azos_sched::scheduler::set_task_personality_state(tid, azos_personality::StateWord::to_word(State { proc: i as u8 + 1 })) {
+        return false;
+    }
     let p = &mut t[i];
     *p = PROC_FREE;
     p.tid = tid;
@@ -428,6 +455,7 @@ pub struct Linux;
 impl azos_personality::Personality for Linux {
     const ID: azos_personality::PersonalityId = azos_personality::PersonalityId::LINUX;
     const NAME: &'static str = "linux";
+    type State = State;
     #[inline(always)]
     fn encode_status(s: azos_abi::error::Status) -> i64 {
         -lx::errno_of_status(s)

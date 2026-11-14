@@ -425,6 +425,10 @@ pub struct TaskInit {
     /// spawned child is switched to (and its filter word cached) while it
     /// waits in `fork_child_entry`, before its hand-off is published.
     pub abi: u8,
+    /// `Task::personality_state`: 0 (a fresh task's) unless the task is a
+    /// thread of its creator's process, which shares its creator's.
+    #[cfg(feature = "personality-state")]
+    pub personality_state: u64,
     /// Join this domain (`thread_create`: the creator's) instead of getting
     /// a fresh one (`crate::domain`). `None` for every task that is its own
     /// process: a spawn, a fork, a kernel task.

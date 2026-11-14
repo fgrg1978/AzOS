@@ -94,6 +94,8 @@ mod wake_attrib_tests;
 
 #[path = "../../../../crates/core/sched/src/task.rs"]
 pub mod task;
+#[cfg(test)]
+mod personality_state_tests;
 
 
 /// Stub for `crate::smp`. `wait::task_block()` only needs a CPU id; the real

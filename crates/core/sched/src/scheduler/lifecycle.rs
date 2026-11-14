@@ -666,6 +666,8 @@ pub fn try_task_create_init(
                     // task (a spawned child is switched to while it waits for
                     // its hand-off, and its filter word is cached then).
                     task.abi = if azos_limits::PERSONALITY_LINUX { init.abi } else { crate::task::ABI_NATIVE };
+                    #[cfg(feature = "personality-state")]
+                    task.personality_state.set(init.personality_state);
                     publish_filter_word(idx);
 
                     // Stack grows down; top is the (ABI-aligned) end of the slice.
