@@ -235,9 +235,9 @@ fn every_cap_kind_has_its_own_recorder_code() {
     use azos_abi::cap::CapKind;
     let kinds = [
         CapKind::Null, CapKind::Endpoint, CapKind::MemObj, CapKind::Queue,
-        CapKind::Port, CapKind::Domain, CapKind::Node, CapKind::Device, CapKind::Log,
+        CapKind::Port, CapKind::Domain, CapKind::Node, CapKind::Device, CapKind::Log, CapKind::Thread,
     ];
-    assert_eq!(kinds.len(), 9, "a CapKind variant was added without a code here");
+    assert_eq!(kinds.len(), 10, "a CapKind variant was added without a code here");
     let mut codes: Vec<u8> = kinds.iter().map(|k| k.denial_code()).collect();
     let total = codes.len();
     codes.sort_unstable();

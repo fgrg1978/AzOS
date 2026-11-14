@@ -31,7 +31,7 @@ mod cap_tests {
     /// variant without adding it here is a compile error. An inferred
     /// `[CapKind; _]` would silently keep covering only the old set, which
     /// is the failure this array exists to prevent.
-    const ALL_KINDS: [CapKind; 9] = [
+    const ALL_KINDS: [CapKind; 10] = [
         CapKind::Null,
         CapKind::Endpoint,
         CapKind::MemObj,
@@ -41,10 +41,11 @@ mod cap_tests {
         CapKind::Node,
         CapKind::Device,
         CapKind::Log,
+        CapKind::Thread,
     ];
 
     /// Every named type (kind and class) the kernel's tables hold.
-    const ALL_TYPES: [CapType; 12] = [
+    const ALL_TYPES: [CapType; 13] = [
         ty::ENDPOINT,
         ty::PORT,
         ty::SHM,
@@ -57,6 +58,7 @@ mod cap_tests {
         ty::IRQ,
         ty::MMIO,
         ty::TRACE,
+        ty::THREAD,
     ];
 
     #[test]
@@ -168,7 +170,7 @@ mod cap_tests {
         // must both stay unpopulated. `from_raw` has no catch-all arm, so
         // this is the assertion that a future variant added to the enum
         // without an arm here is caught rather than aliasing.
-        assert_eq!(CapKind::from_raw(9), None);
+        assert_eq!(CapKind::from_raw(10), None);
         for r in [azos_abi::cap::reserved_kind::VM, azos_abi::cap::reserved_kind::VCPU] {
             assert!(r > 9 && r < 16, "reserved tags sit after Thread (9)");
             assert_eq!(CapKind::from_raw(r), None, "a reserved tag is not a kind yet: fail closed");
@@ -191,7 +193,7 @@ mod cap_tests {
         // The named types sit where the micro kernel needs them: below 32 for
         // every type it hands out, so a handle never reads as a negative rv32
         // result.
-        for t in [ty::ENDPOINT, ty::MMIO, ty::SHM, ty::LAUNCH] {
+        for t in [ty::ENDPOINT, ty::MMIO, ty::SHM, ty::LAUNCH, ty::THREAD] {
             assert!(t.raw() < 32, "{t:?}");
         }
     }
@@ -1572,6 +1574,7 @@ mod errors {
             Refused => Refused, NotFound => NotFound, Deadline => Expired, Denied => Denied, BadHandle => Closed,
         }));
         add(family!(DomainError { Refused => Refused, NotFound => NoProfile, Denied => Denied, }));
+        add(family!(ThreadError { Refused => Refused, Again => Again, }));
         add(family!(SpawnError { Refused => Refused, Denied => NoGrant, Busy => Busy, }));
         add(family!(StopError { Refused => Refused, NoTask => NoTask, Again => Contained, Denied => Denied, }));
         add(family!(WaitError { Refused => Pending, NotChild => NotHeld, Interrupted => Interrupted, Denied => Denied, }));
@@ -1660,7 +1663,7 @@ mod errors {
                 assert!(size_of::<Result<u32, $f>>() <= 8, stringify!($f));
             )*};
         }
-        sizes!(TableError, DomainError, SpawnError, StopError, WaitError, SleepError, SchedError, MemError, FsError,
+        sizes!(TableError, DomainError, ThreadError, SpawnError, StopError, WaitError, SleepError, SchedError, MemError, FsError,
                IoError, NetError, IpcError, RingError, PortError, DeviceError, ModuleError);
     }
 }

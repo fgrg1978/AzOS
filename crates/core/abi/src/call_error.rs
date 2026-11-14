@@ -183,6 +183,17 @@ family! {
 }
 
 family! {
+    /// Starting a thread of the caller's process (`SYS_THREAD_CREATE`).
+    ThreadError {
+        /// No user address space, or a zero stack (`-1`).
+        Refused = Refused,
+        /// The process has its most threads, the multi-thread processes are
+        /// at their most, the task pool is full, or the process is ending (`Again`).
+        Again = Again,
+    }
+}
+
+family! {
     /// Starting a task (`SYS_SPAWN_EX`).
     SpawnError {
         /// The image could not be found, read or loaded (`-1`).

@@ -303,8 +303,7 @@ const _: () = {
 ///
 /// The discriminant is the wire tag: 4 bits of the 6-bit kind field of a
 /// handle (the other 2 are the class), and also the code a capability denial
-/// is written under in the flight recorder. `Thread` joins in part B of D6,
-/// with the call that makes one.
+/// is written under in the flight recorder.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 #[non_exhaustive]
@@ -335,6 +334,10 @@ pub enum CapKind {
     Device = 7,
     /// A log: the kernel tracer (class `TRACE`) or the console (class `CONSOLE`).
     Log = 8,
+    /// A thread of the holder's own process: the right to hand it work that
+    /// is the holder's (a call's reply warrant, `SYS_IPC_REPLY_DELEGATE`).
+    /// `SYS_THREAD_CREATE` mints it; a thread is never named by a number.
+    Thread = 9,
 }
 
 impl CapKind {
@@ -351,6 +354,7 @@ impl CapKind {
             6 => Some(Self::Node),
             7 => Some(Self::Device),
             8 => Some(Self::Log),
+            9 => Some(Self::Thread),
             // No catch-all beyond the named arms: an unknown tag is not a
             // kind, and `None` is what makes an unpack of a corrupt or
             // future handle fail closed instead of aliasing onto a real one.
@@ -367,8 +371,8 @@ impl CapKind {
     }
 }
 
-/// Kind tags set aside for later parts of D6: `Thread` is 9 (part B, with the
-/// call that makes one), then these two. They are constants, not variants,
+/// Kind tags set aside for later parts of D6, after `Thread` (9). They are
+/// constants, not variants,
 /// so [`CapKind::from_raw`] answers `None` for them and no dead variant exists.
 /// (A proxy for a capability held by another node is not a kind: it is an
 /// `Endpoint` the topology names `rpc-...`, which the RPC server serves.)
@@ -518,6 +522,14 @@ pub mod ty {
     /// its raw value stays below 32 (the micro kernel returns handles as
     /// positive results).
     pub const CONSOLE: CapType = CapType::new(CapKind::Log, 1);
+    /// A thread of the holder's process, minted by `SYS_THREAD_CREATE` into
+    /// the process's table (which every thread of it shares). The resource
+    /// is the thread's task id, a number ring 3 never sees: the handle
+    /// resolves only while that thread lives and belongs to the holder's
+    /// process, so it is stale once the thread ends. `WRITE` is the right to
+    /// hand the thread a reply warrant (`SYS_IPC_REPLY_DELEGATE`). Minted
+    /// without `DUP` or `TRANSFER`: it never leaves the process.
+    pub const THREAD: CapType = CapType::new(CapKind::Thread, 0);
 }
 
 /// The resource of a [`ty::IOPORT`] capability: the first port in bits 0..16,
@@ -961,7 +973,8 @@ mod tests {
         assert_eq!(CapKind::from_raw(1), Some(CapKind::Endpoint));
         assert_eq!(CapKind::from_raw(2), Some(CapKind::MemObj));
         assert_eq!(CapKind::from_raw(8), Some(CapKind::Log));
-        assert_eq!(CapKind::from_raw(9), None);
+        assert_eq!(CapKind::from_raw(9), Some(CapKind::Thread));
+        assert_eq!(CapKind::from_raw(10), None);
         assert_eq!(CapKind::from_raw(15), None);
         assert_eq!(CapKind::from_raw(0x12), None, "the class bits are not part of a kind");
     }
@@ -980,7 +993,7 @@ mod tests {
             }
         }
         assert_eq!(CapType::from(CapKind::Port), ty::PORT);
-        assert_eq!(CapType::from_raw(9), None, "kind 9 does not exist");
+        assert_eq!(CapType::from_raw(10), None, "kind 10 does not exist");
         assert_eq!(CapType::from_raw(64), None, "past the field");
         assert_eq!(CapType::from_raw(0xFF), None);
     }
@@ -1122,6 +1135,7 @@ pub mod targets {
     target!(Launch, LAUNCH, "The right to start one image with `SYS_SPAWN_EX`.");
     target!(Trace, TRACE, "The kernel tracer: map its rings, read and set its class mask.");
     target!(Console, CONSOLE, "The console: `WRITE` puts bytes on it, `READ` waits for input on it.");
+    target!(Thread, THREAD, "A thread of the holder's process: the right to hand it a reply warrant.");
 }
 
 /// A capability handle held by ring 3: moved, never copied, and closed
