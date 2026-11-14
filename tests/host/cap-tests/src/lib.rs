@@ -1526,7 +1526,7 @@ mod cap_store_tests {
         let r = root_with(&a, CapPerms::RW_DELEGATE, 5, Warrant { expiry_ns: 1000, ..Warrant::ROOT });
         let b1 = dup(&a, &b, r).unwrap();
         // The fork: the child's table answers to the very handle, carrying the
-        // original's warrant (what `natfork::inherit_one` does).
+        // original's warrant (what `foreign_fork::inherit_one` does).
         let w = warrant(&b, b1);
         assert!(cap_store::with_table(child.tid, |t| t.install_at(b1, CapPerms::RW_DELEGATE, 5, &w)).unwrap());
         assert_eq!(warrant(&child, b1), w, "the copy is a sibling: same parent, same depth, same deadline");
@@ -1585,7 +1585,7 @@ mod cap_store_tests {
     /// A fork child's bare placeholder may stand for a row capability only
     /// when that capability is a plain root: a badge (`grant_badged`), an op
     /// mask (`grant_op_masked`), a deadline or a derive each fail
-    /// `is_plain_root`, so `natfork` keeps the row's own mint there.
+    /// `is_plain_root`, so `foreign_fork` keeps the row's own mint there.
     /// **Canary.** Make `is_plain_root` answer true for every live slot: the
     /// badged, masked, deadlined and derived assertions go red.
     #[test]

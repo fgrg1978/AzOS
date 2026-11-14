@@ -571,7 +571,7 @@ mod tests {
     }
 
     /// The two kinds of page a fork meets, as a model of the kernel rule
-    /// (`natfork::inherit_shm`, `cow::fork_share_range`): private memory is
+    /// (`foreign_fork::inherit_shm`, `cow::fork_share_range`): private memory is
     /// copy-on-write (the child's later stores are its own), a `Cap<Shm>`
     /// mapping the parent holds is the same frames in both.
     struct Space {

@@ -659,7 +659,7 @@ fn take_shoot(root: usize, va: usize, pages: usize) {
 /// from. The capability table and the frame budget stay where they are, in
 /// the process's domain.
 fn task_identity_moved(from: usize, to: usize, tid: u32) {
-    azos_syscall::natfork::hand_over(from, to, tid);
+    azos_syscall::seed_row::hand_over(from, to, tid);
 }
 
 /// The dying task `tid`'s wheels: every wheel it still commands is stopped

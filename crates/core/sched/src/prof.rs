@@ -20,8 +20,8 @@ pub const PHASES: usize = 24;
 /// Names, in phase order.
 pub const NAMES: [&str; PHASES] = [
     "fork.total", "fork.cow", "fork.kernel-slots", "fork.task-create", "fork.user-info",
-    "fork.before-release", "fork.endpoint-hook", "fork.fp+ctx", "natfork.pass1", "natfork.seed",
-    "natfork.pass3", "exit.total", "exit.hook", "exit.address-space", "exit.notice",
+    "fork.before-release", "fork.endpoint-hook", "fork.fp+ctx", "foreign_fork.pass1", "foreign_fork.seed",
+    "foreign_fork.pass3", "exit.total", "exit.hook", "exit.address-space", "exit.notice",
     "exit.late-hook", "child.entry", "wait.call", "exit.hook.svc+ipc", "exit.hook.fs",
     "exit.hook.net", "exit.hook.drv", "exit.hook.head", "fork.syscall",
 ];

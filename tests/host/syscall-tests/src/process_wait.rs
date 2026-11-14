@@ -55,6 +55,7 @@ fn yield_yields_exactly_once_and_answers_zero() {
 
 /// The fork forwards the trap state unchanged, and the child TID comes back
 /// as the fork reported it.
+#[cfg(feature = "personality-foreign")]
 #[test]
 fn fork_forwards_the_trap_state_unchanged() {
     let _g = serial();

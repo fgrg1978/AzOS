@@ -1686,7 +1686,7 @@ const _: () = {
 /// Every write of a slot goes through [`CapTable`]'s few store and clear
 /// points (`grant_raw`, `install_at`, `clear_at`, `clear_all`), so the count
 /// is exact through every caller: `cap_store`'s grant, revoke, move and exit
-/// wipe, the fork copy (`natfork`'s `install_at` / `grant_raw` /
+/// wipe, the fork copy (`azos_syscall::foreign_fork`'s `install_at` / `grant_raw` /
 /// `clear_slot`), and an exec's `delete_where`. Each change calls the delta
 /// hook (`endpoint::sender_delta`) with the slot's resource, under the
 /// table's lock; the hook only adjusts an atomic count and, on a fall to
@@ -3739,7 +3739,7 @@ impl CapTable {
     /// Is `handle` a plain root: no badge, no caveat, no deadline or quota,
     /// not derived from another slot? Weakness (a shadow table's) does not
     /// count. A copy that rebuilds a capability from its kind, rights and
-    /// resource alone (`natfork`) stands for it only when this holds;
+    /// resource alone (`azos_syscall::foreign_fork`) stands for it only when this holds;
     /// otherwise the copy would shed the badge or the caveats.
     pub fn is_plain_root(&self, handle: CapHandle) -> bool {
         let (Some(w), Some(e)) = (self.warrant_of(handle), self.ext_of(handle)) else { return false };

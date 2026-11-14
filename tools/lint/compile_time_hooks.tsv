@@ -206,8 +206,8 @@ mmc-flush-canary	pending
 mmc-flush-smoke	hot	a site on kernel/src/entry/riscv64/irq.rs
 mmc-poll-canary	pending	
 mprotect-shared-canary	hot	crates/core/mm/src/vmm.rs: the page-table walk
-natfork-template-noseal-canary	pending	
-natfork-template-tamper-canary	pending	
+foreign-fork-template-noseal-canary	pending	
+foreign-fork-template-tamper-canary	pending	
 native-fork-copy-canary	pending	
 native-fork-no-inherit-canary	pending	
 net-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name

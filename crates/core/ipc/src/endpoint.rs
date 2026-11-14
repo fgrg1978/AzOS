@@ -1150,7 +1150,7 @@ pub fn endpoint_declare(name: &[u8]) -> bool {
 /// **This is the half that lets a client reach a server's endpoint.** Stage 1's
 /// anonymous create mints an endpoint into its creator's own table and nowhere
 /// else, and `fork` copies no capabilities (a native child is seeded from its
-/// row and inherits only descriptors, `azos_syscall::natfork`; a runtime
+/// row and inherits only descriptors, `azos_syscall::foreign_fork`; a runtime
 /// object such as an anonymous endpoint is in no row), so
 /// without a name there is no way for two tasks to hold capabilities to one
 /// endpoint. A name in `CAPS.TOML` is that way, and it puts the service graph

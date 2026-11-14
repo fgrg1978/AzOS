@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The capabilities and descriptors of the child of a `SYS_FOREIGN_FORK`
-//! (NATFORK): the process copy a ring-3 runtime makes to host a foreign
-//! program's `fork`. A native program has no fork (its creation call is
-//! `SYS_SPAWN_EX`); the child's table is built here, in the `before_release`
-//! hook `handlers::sys_fork` gives `sys_fork_impl_hooked`.
+//! The capabilities and descriptors of the child of a `SYS_FOREIGN_FORK`:
+//! the process copy a ring-3 runtime makes to host a foreign program's
+//! `fork` (Kconfig PERSONALITY_FOREIGN). A native program has no fork (its
+//! creation call is `SYS_SPAWN_EX`); the child's table is built here, in the
+//! `before_release` hook `handlers::sys_fork` gives `sys_fork_impl_hooked`.
 //!
 //! The fork child inherits its parent's
 //! descriptors as duplicates sharing the open description (POSIX), and its
 //! capabilities are seeded from its OWN topology row, never copied from the
 //! parent's table. That is the model a Linux-personality child already has
 //! (`linux::fork_child_setup`). A fork child runs the parent's image, so its
-//! row is the parent's row, which [`record_row`] remembers per task.
+//! row is the parent's row, which `crate::seed_row` remembers per task.
 //!
 //! # Handles are the names, so the child answers to the parent's
 //!
-//! A native program names a file or a pipe by its raw handle and keeps those
-//! names in its own memory (libsys's small-fd table), which the child gets a
-//! copy-on-write copy of. So [`native_child_setup`] builds the child's table
+//! The runtime names a file or a pipe by its raw handle and keeps those
+//! names in its own memory (its descriptor table), which the child gets a
+//! copy-on-write copy of. So [`child_setup`] builds the child's table
 //! slot for slot against the parent's:
 //!
 //! 1. Every parent entry is walked in chunks. A file (not a directory-tree
@@ -75,62 +75,12 @@
 //! runs and its parent sees no child.
 
 use azos_abi::cap::ty;
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use azos_abi::cap::{CapHandle, CapPerms, CapType};
 use azos_abi::error::Status;
 use azos_ipc::cap::{Warrant, MAX_CAPS_PER_TASK};
-use azos_sched::task::MAX_TASKS;
+use core::sync::atomic::Ordering;
 
-// ── The row a task was seeded from ──────────────────────────────────────────
-
-/// Per pool slot: `tid << 32 | (row index + 1)`, 0 for none. Tagged with the
-/// TID so a reused slot never answers for its previous occupant.
-static ROW: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
-
-/// Remember that `tid` was seeded from topology row `row` (an index into
-/// `Topology::tasks`).
-pub fn record_row(tid: u32, row: usize) {
-    if let Some(idx) = azos_sched::idx_for_tid(tid) {
-        ROW[idx].store((tid as u64) << 32 | (row as u64 + 1), Ordering::Release);
-    }
-}
-
-/// [`record_row`] by the row's name, for the autorun loader.
-pub fn record_row_named(tid: u32, key: &[u8]) {
-    if let Some(row) = row_index(key) {
-        record_row(tid, row);
-    }
-}
-
-/// The seed row recorded for the process on slot `from`
-/// (its leader's) moves to slot `to`, which now holds the process's TID
-/// `tid` (an exec from a thread that was not the leader).
-pub fn hand_over(from: usize, to: usize, tid: u32) {
-    if from >= MAX_TASKS || to >= MAX_TASKS {
-        return;
-    }
-    let v = ROW[from].swap(0, Ordering::AcqRel);
-    if v >> 32 == tid as u64 {
-        ROW[to].store(v, Ordering::Release);
-    }
-}
-
-/// The row `tid` was seeded from, if it was.
-pub fn row_of(tid: u32) -> Option<usize> {
-    let idx = azos_sched::idx_for_tid(tid)?;
-    let v = ROW[idx].load(Ordering::Acquire);
-    (v >> 32 == tid as u64 && v as u32 != 0).then(|| (v as u32 - 1) as usize)
-}
-
-/// The index of the installed topology's row named `key`.
-pub fn row_index(key: &[u8]) -> Option<usize> {
-    let topo = azos_topology::get()?;
-    let name = azos_topology::MaybeStr::from_bytes(key);
-    topo.tasks().iter().position(|t| t.name == name)
-}
-
-// ── The child's table ───────────────────────────────────────────────────────
+use crate::seed_row::{record_row, row_of};
 
 /// Entries copied out of the parent's table per lock hold.
 const CHUNK: usize = 16;
@@ -143,7 +93,7 @@ const WORDS: usize = MAX_CAPS_PER_TASK.div_ceil(64);
 /// Build `child`'s capability table from `parent`'s descriptors and their
 /// shared row (see the module doc). An error if a descriptor could not be
 /// duplicated; the fork then fails with it and the child never runs.
-pub(crate) fn native_child_setup(parent: u32, child: u32) -> Result<(), Status> {
+pub(crate) fn child_setup(parent: u32, child: u32) -> Result<(), Status> {
     let row = row_of(parent);
     // The child of a `shadow = true` row is a shadow task too: its table is
     // weak before anything is copied in or minted (the fork fails closed).
@@ -399,7 +349,7 @@ fn find_candidate(
 // (a checksum over the row, the topology and every entry); an entry changed
 // after it was recorded fails the seal, and the template is then dropped and
 // rebuilt from the minters, never served (canaries
-// `natfork-template-tamper-canary`, `natfork-template-noseal-canary`).
+// `foreign-fork-template-tamper-canary`, `foreign-fork-template-noseal-canary`).
 
 /// Row capabilities a template can hold; a longer row is minted every time.
 const TMAX: usize = 64;
@@ -462,7 +412,7 @@ fn template_get(row: usize) -> Option<Template> {
     let mut g = TEMPLATES.lock();
     let i = g.t.iter().position(|t| t.row == key)?;
     let t = g.t[i];
-    if !cfg!(feature = "natfork-template-noseal-canary")
+    if !cfg!(feature = "foreign-fork-template-noseal-canary")
         && seal_of(t.row, t.n, &t.ents[..t.n as usize]) != t.seal
     {
         g.t[i] = TEMPLATE_NONE;
@@ -479,7 +429,7 @@ fn template_get(row: usize) -> Option<Template> {
 fn template_put(row: usize, n: usize, ents: &[TEnt; TMAX]) {
     let mut t = Template { row: row as u32 + 1, n: n as u32, seal: 0, ents: *ents };
     t.seal = seal_of(t.row, t.n, &t.ents[..n]);
-    #[cfg(feature = "natfork-template-tamper-canary")]
+    #[cfg(feature = "foreign-fork-template-tamper-canary")]
     {
         // Gate canary: the first recorded entry without WRITE gains it after
         // the seal (a template holds only kinds that name no live object, so

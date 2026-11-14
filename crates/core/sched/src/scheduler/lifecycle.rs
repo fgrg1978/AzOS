@@ -1079,7 +1079,7 @@ azos_common::ro_hook! {
     /// Called when an exec'ing thread takes its process's
     /// identity from the leader (`exec_take_over`) with `(from_idx, to_idx, tid)`:
     /// what other crates keep per pool slot for the process (`azos_ipc`'s
-    /// capability table, the seed row `natfork` recorded) moves from the
+    /// capability table, the seed row `azos_syscall::seed_row` recorded) moves from the
     /// leader's slot to the thread's, which the TID swap right after names
     /// `tid`. Called with interrupts off, before that swap. Registered by the
     /// kernel at boot, as [`TASK_EXIT_HOOK`].

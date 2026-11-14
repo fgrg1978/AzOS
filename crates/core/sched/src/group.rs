@@ -57,7 +57,7 @@
 //! that changes the shared address space (break, `mmap`/`munmap`, window
 //! maps, a fork of the group) and held across what that call does: frame
 //! allocation, page tables, the refcount table, a fork's capability tables,
-//! descriptor table and pipe pool (`natfork`). It waits by yielding, so it
+//! descriptor table and pipe pool (`azos_syscall::foreign_fork`). It waits by yielding, so it
 //! is never taken under a spinlock. Faults never take it: they install
 //! entries by compare-and-swap (`vmm::walk`, `demand`, `cow`).
 //!

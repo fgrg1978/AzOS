@@ -360,7 +360,7 @@ static void stage_fork(void)
 
     // Fork, second: under the ring-3 runtime the first fork of a row seeds
     // its child through the row's minters and records the row's template
-    // (`natfork`); this child is seeded from that template, so its authority
+    // (`foreign_fork`); this child is seeded from that template, so its authority
     // check is the template's. It holds its own FP pattern while the parent
     // holds another, tries a create its row does not allow, and exits with a
     // code that says what it saw.

@@ -438,7 +438,7 @@ fn the_config_store_and_the_updater_ask_the_gate_at_their_one_site() {
 }
 
 /// The Domain's row has to be on record when the reservation is asked: the
-/// probe finds it through `natfork::row_of`, and finds none (so lets the
+/// probe finds it through `seed_row::row_of`, and finds none (so lets the
 /// reservation go) for a task the spawn has not recorded yet. A topology
 /// task's reservation is made at spawn, so `spawn.rs` records the child's row
 /// before it calls `rt::reserve`, and does so once for the one reservation it
@@ -451,7 +451,7 @@ fn a_spawn_records_the_childs_row_before_it_reserves() {
     let src: String = include_str!("../../../../crates/core/syscall/src/spawn.rs").split_whitespace().collect();
     assert_eq!(src.matches("rt::reserve(").count(), 1, "one reservation at spawn");
     let reserve = src.find("rt::reserve(").unwrap();
-    let record = src[..reserve].rfind("natfork::record_row_named(tid,").expect("the row is recorded before the reservation");
+    let record = src[..reserve].rfind("seed_row::record_row_named(tid,").expect("the row is recorded before the reservation");
     // Nothing between the record and the reservation can change the child's slot.
     assert!(!src[record..reserve].contains("seed_caps("), "the capabilities are seeded between them");
     assert!(src[record..reserve].len() < 600, "the record is far from the reservation it serves");

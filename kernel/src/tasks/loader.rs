@@ -280,7 +280,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         let mut minted = 0u32;
         let mut skipped = 0u32;
         // A fork child of this task is seeded from the same row.
-        azos_syscall::natfork::record_row_named(tid, b"autorun");
+        azos_syscall::seed_row::record_row_named(tid, b"autorun");
         match azos_topology::get() {
             Some(topo) => match topo.find_task(&azos_topology::MaybeStr::from_bytes(b"autorun")) {
                 Some(task) => {

@@ -146,6 +146,7 @@ impl SpawnPrepared {
     /// `argv`/`env` are NUL-terminated strings, `argc`/`envc` of them.
     /// `false` (nothing written) when they do not fit or the stack pages are
     /// not mapped.
+    #[cfg(feature = "linux-abi")]
     pub fn write_linux_stack(
         &mut self,
         argv: &[u8],
@@ -176,6 +177,7 @@ impl SpawnPrepared {
 /// the address space `user_pt`, which no task runs on yet (a spawn's child
 /// before release, or an `execve`'s new image before the switch). The stack
 /// pointer, or `None` when it does not fit or the stack pages are not mapped.
+#[cfg(feature = "linux-abi")]
 #[allow(clippy::too_many_arguments)]
 pub fn write_linux_stack_into(
     user_pt: usize,

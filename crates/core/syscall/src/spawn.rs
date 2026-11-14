@@ -419,9 +419,9 @@ pub fn spawn_path_ex(
     );
     // The row the child is seeded from, remembered BEFORE the reservation: the
     // effect gate finds a Domain's `rt_time` envelope row through it
-    // (`natfork::row_of`), and `rt::reserve` asks it. Recorded after, the
+    // (`seed_row::row_of`), and `rt::reserve` asks it. Recorded after, the
     // question would find no row and let every topology task's reservation go.
-    crate::natfork::record_row_named(tid, plan.topology_key.as_bytes());
+    crate::seed_row::record_row_named(tid, plan.topology_key.as_bytes());
     // The reservation, then the band: never the band without it.
     let sched = match sched {
         crate::topo_sched::TopoSched::Apply { priority, class, declared, floored, rt: Some(r) } => {
@@ -655,24 +655,25 @@ fn has_row(key: &str) -> bool {
 ///
 /// The child is parked and its slot claimed, so these are the first
 /// `cap_store` operations for its TID (the ordering `cap_seed` requires).
-/// The row is remembered for the task (`natfork::record_row`): a native fork
-/// child is seeded from it again.
+/// The row is remembered for the task (`seed_row::record_row`): the child of a
+/// foreign fork is seeded from it again.
 pub(crate) fn seed_caps(tid: u32, key: &str) -> Seeded {
     if azos_topology::get().is_none() {
         return Seeded::NoTopology;
     }
-    let Some(row) = crate::natfork::row_index(key.as_bytes()) else { return Seeded::NoRow };
-    crate::natfork::record_row(tid, row);
+    let Some(row) = crate::seed_row::row_index(key.as_bytes()) else { return Seeded::NoRow };
+    crate::seed_row::record_row(tid, row);
     seed_row(tid, row)
 }
 
 /// Is the row capability `spec` withheld under filter `f`? A grant of a
 /// kernel-hosted endpoint goes only to a task whose filter LISTS its interface
 /// (`ImageProfile::ifaces`; the autorun loader's rule, `kernel/src/tasks/loader.rs`;
-/// a native fork child is seeded under its parent's filter by it). The
+/// the child of a foreign fork is seeded under its parent's filter by it). The
 /// topology names the `autorun` ROW, not an image, so without this the companion-link
 /// key would go to whichever blessed image CONFIG.INI names -- and the
 /// audit-mode rows (CAPTEST.ELF, ABITEST.ELF) let an unlisted call through.
+#[cfg(feature = "personality-foreign")]
 pub(crate) fn withheld(spec: &azos_topology::CapSpec, f: &azos_sched::filter::SyscallFilter) -> bool {
     if spec.kind != azos_abi::cap::CapKind::Endpoint {
         return false;
@@ -701,8 +702,8 @@ pub fn withheld_by_profile(spec: &azos_topology::CapSpec, p: &azos_sched::seccom
     }
 }
 
-/// Mint row `row`'s capabilities into `tid`'s table. (A native fork child is
-/// seeded by `natfork`, from the row's template or these same minters.)
+/// Mint row `row`'s capabilities into `tid`'s table. (The child of a foreign fork
+/// is seeded by `crate::foreign_fork`, from the row's template or these same minters.)
 pub(crate) fn seed_row(tid: u32, row: usize) -> Seeded {
     let Some(topo) = azos_topology::get() else { return Seeded::NoTopology };
     let Some(task) = topo.tasks().get(row) else { return Seeded::NoRow };

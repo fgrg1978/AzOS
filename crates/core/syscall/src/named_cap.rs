@@ -74,7 +74,7 @@ pub(crate) fn sys_lookup(name_ptr: u64, len: u64, masks: u64) -> i64 {
     }
     let (need, deny) = (CapPerms::from_bits_truncate(masks as u8), CapPerms::from_bits_truncate((masks >> 8) as u8));
     let me = azos_sched::current_task_tid();
-    match lookup(me, crate::natfork::row_of(me), &name[..len], need, deny) {
+    match lookup(me, crate::seed_row::row_of(me), &name[..len], need, deny) {
         Ok(h) => h.as_raw() as i64,
         Err(e) => e.to_syscall_ret(),
     }

@@ -1082,13 +1082,15 @@ pub fn sys_yield() -> i64 {
     0
 }
 
+/// `SYS_FOREIGN_FORK`'s process copy (`crate::foreign`).
+#[cfg(feature = "personality-foreign")]
 pub fn sys_fork(sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs) -> i64 {
     // **The child inherits descriptors and is seeded from its own row**
     //. Its files
     // and pipe ends are duplicates sharing the parent's open descriptions, at
     // the parent's exact handles; its other capabilities are minted from the
     // topology row its parent was seeded from, never copied from the
-    // parent's table. See `crate::natfork`.
+    // parent's table. See `crate::foreign_fork`.
     //
     // A verbatim copy of the parent's table was built here and
     // reverted: `userspace/tests/ipctest` phase C caught a child
@@ -1106,7 +1108,7 @@ pub fn sys_fork(sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs) -> i64 {
         if !fork_regions_to_child(child) {
             return Err(azos_abi::error::Status::NoMemory.to_syscall_ret());
         }
-        crate::natfork::native_child_setup(parent, child).map_err(|e| e.to_syscall_ret())
+        crate::foreign_fork::child_setup(parent, child).map_err(|e| e.to_syscall_ret())
     })
 }
 /// `DOMAIN_WAIT`, both forms: wait up to `timeout_ns` (0: look once;
@@ -4021,6 +4023,7 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
 /// all as one request. `false` (the fork is refused) when the child's budget
 /// cannot take it.
 /// Called with the group's `mm_lock` held, before the child can run.
+#[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
 pub(crate) fn fork_regions_to_child(child: u32) -> bool {
     let (Some(parent), Some(child_space)) = (azos_sched::current_aspace(), azos_sched::task_aspace(child)) else {
         return true;

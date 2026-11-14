@@ -117,7 +117,7 @@ ioport-open-unrecorded-canary = []
 # The syscall sources pulled in below name the robot crates through the shims
 # in `shims/` (robot, imu, gps); `use-robot` is what makes them do so
 # instead of importing `crates/core/syscall/src/no_robot.rs`.
-default = ["use-robot", "virtio-snd", "linux-abi", "board-io", "pkg-sec-floor"]
+default = ["use-robot", "virtio-snd", "linux-abi", "personality-foreign", "board-io", "pkg-sec-floor"]
 use-robot = []
 # Mirrors azos_syscall's `board-io`: the pulled-in khost.rs serves the `adc` key
 # (`adc_host.rs`) and handlers.rs reads the board's sensor types.
@@ -127,6 +127,11 @@ virtio-snd = []
 # Mirrors azos_syscall's `linux-abi` (the pulled-in handlers.rs): on, because
 # the tests drive the file helpers the Linux personality calls.
 linux-abi = []
+# Mirrors azos_syscall's `personality-foreign` (the pulled-in handlers.rs):
+# on, for `sys_fork`, the process copy of `SYS_FOREIGN_FORK`, and for a thread
+# that registered a foreign entry hosting a foreign program (`DOMAIN_CHILD_CAP`'s
+# caller test).
+personality-foreign = []
 # `invoke.rs`'s canary: `DOMAIN_CHILD_CAP` is served without the personality.
 domain-child-cap-canary = []
 # Gate canaries, never in a build: `DOMAIN_CHILD_CAP` mints a Domain's handle
@@ -138,9 +143,6 @@ child-cap-any-caller-canary = []
 child-cap-ancestry-canary = []
 child-cap-linux-only-canary = []
 spawn-mint-unclaimed-canary = []
-# Mirrors azos_syscall's: a thread that registered a foreign entry hosts a
-# foreign program (`DOMAIN_CHILD_CAP`'s caller test).
-personality-foreign = []
 # Mirrors azos_syscall's `energy` (the pulled-in power.rs): off here, so the
 # energy policy operations answer -ENOSYS (the host has no governor).
 energy = []

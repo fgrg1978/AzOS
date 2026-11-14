@@ -1614,7 +1614,7 @@ fn phase_g_stale_reply_accept() {
 // The stranger sweep reuses the parent's OWN capability handles, read out of
 // these statics. A forked child holds only its inherited descriptors and its
 // row's capabilities, and a parent handle on a runtime object is stale in it
-// (`natfork`), so every handle must fail to resolve there — that is the
+// (`foreign_fork`), so every handle must fail to resolve there — that is the
 // property, and `CapStale` is the exact answer for a stale handle.
 
 /// The parent's typed handles, shared with the forked stranger through memory.

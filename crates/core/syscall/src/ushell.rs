@@ -349,7 +349,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
             }
             // An endpoint goes only into a row that receives it: asked of
             // every entry before anything moves.
-            if let Err(e) = plan.decide_rows(crate::natfork::row_of(ctid)) {
+            if let Err(e) = plan.decide_rows(crate::seed_row::row_of(ctid)) {
                 azos_drv_sys::kwarn!("[SPAWN] REFUSED: tid={} hands tid={} an endpoint its row does not receive", me, ctid);
                 refusal.set(err(e));
                 return false;

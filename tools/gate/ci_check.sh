@@ -8156,7 +8156,7 @@ par "aarch64 dead client"        dead_client_row "aarch64 dead client"        ar
 
 # ── fork: a parent's runtime handles are stale in its child, BOTH ISAs ──────
 #
-# A fork child (`SYS_FOREIGN_FORK`, `crates/core/syscall/src/natfork.rs`)
+# A fork child (`SYS_FOREIGN_FORK`, `crates/core/syscall/src/foreign_fork.rs`)
 # inherits its parent's descriptors and is seeded from its own row; every
 # other parent handle (a port, an unmapped region, an io_ring) is installed as
 # a placeholder while the table is built and removed at the end, so it is
@@ -30450,7 +30450,7 @@ cat /fat/RTOUT.TXT"
             USH_KERNEL="$lx_rt_kc" USH_DISK=lxabi USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "linux: hosted spawn canary, no startup block ($ush_isa)" "$ush_isa" "$ush_feat,linux-abi-test,spawn-log,hosted-startup-canary" FAIL \
                 "$lx_rt_script" 150 "${lx_rt_markers[@]}"
             # The fork child's descriptors and capabilities (NATFORK;
-            # `crates/core/syscall/src/natfork.rs`) are the hosted fork's now:
+            # `crates/core/syscall/src/foreign_fork.rs`) are the hosted fork's now:
             # a native process has no fork of its own, and the runtime copies
             # its process with `SYS_FOREIGN_FORK`. A child inherits its
             # parent's files and pipe ends as duplicates sharing the open
@@ -30462,25 +30462,25 @@ cat /fat/RTOUT.TXT"
             # that gains WRITE after it was sealed (LXHELLO's read-only root).
             # The first fork of the row records the template and the second,
             # lxhello's authority fork, is seeded from it:
-            # `natfork-template-noseal-canary` serves the edited entry (that
+            # `foreign-fork-template-noseal-canary` serves the edited entry (that
             # child's create under /fat is not refused with EACCES: `lx: fork
-            # child holds only its row FAIL`), `natfork-template-tamper-canary`
+            # child holds only its row FAIL`), `foreign-fork-template-tamper-canary`
             # has the seal refuse it (dropped, minted again, said once: the run
             # is green and the line is there). `native-fork-copy-canary` (the
             # parent's other handles kept) is the ipctest row `fork: stale
             # parent handles canary`: lxhello's parent holds nothing a
             # placeholder would keep.
-            for nfc in native-fork-no-inherit-canary natfork-template-noseal-canary natfork-template-tamper-canary; do
+            for nfc in native-fork-no-inherit-canary foreign-fork-template-noseal-canary foreign-fork-template-tamper-canary; do
                 lx_rt_kn="$CI_LOG_DIR/kernel-lxrt-${nfc}-${ush_isa}"
                 if [ "$ush_isa" = rv ]; then
                     KCONFIG_CONFIG="$lx_rt_cfg" kbuild "$ush_feat,linux-abi-test,spawn-log,$nfc" && cp "$KERNEL" "$lx_rt_kn"
                 else
                     CI_KDEFER=0 AARCH64_CONFIG="$lx_rt_cfg" a64_kbuild "$ush_feat,linux-abi-test,spawn-log,$nfc" && cp "$A64_IMG" "$lx_rt_kn"
                 fi || { printf "  %-26s" "linux: hosted fork canary $nfc ($ush_isa)..."; bad; echo "      the kernel with $nfc did not build"; continue; }
-                if [ "$nfc" = natfork-template-tamper-canary ]; then
+                if [ "$nfc" = foreign-fork-template-tamper-canary ]; then
                     USH_KERNEL="$lx_rt_kn" USH_DISK=lxabi USH_FORBID="$RECOVERY_PROMPT_RE|lx: .* FAIL|SECCOMP" par_row ushell_row "linux: hosted fork canary $nfc ($ush_isa)" "$ush_isa" "$ush_feat,linux-abi-test,spawn-log,$nfc" PASS \
                         "$lx_rt_script" 150 "${lx_rt_markers[@]}" "capability template failed its seal: dropped, minted again"
-                elif [ "$nfc" = natfork-template-noseal-canary ]; then
+                elif [ "$nfc" = foreign-fork-template-noseal-canary ]; then
                     # Red for its own reason: the template-seeded child's check.
                     USH_KERNEL="$lx_rt_kn" USH_DISK=lxabi USH_FORBID="$RECOVERY_PROMPT_RE|SECCOMP" par_row ushell_row "linux: hosted fork canary $nfc ($ush_isa)" "$ush_isa" "$ush_feat,linux-abi-test,spawn-log,$nfc" PASS \
                         "$lx_rt_script" 150 "hosted by the ring-3 runtime" "lx: fork shares the file offset ok" "lx: fork child holds only its row FAIL"

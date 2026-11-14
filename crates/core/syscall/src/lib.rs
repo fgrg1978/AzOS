@@ -39,8 +39,11 @@ pub mod spawn_handoff;
 pub mod named_cap;
 /// The verified-image digest cache.
 pub mod image_cache;
-/// What a native fork child holds (descriptors, its row's capabilities).
-pub mod natfork;
+/// The topology row each task was seeded from.
+pub mod seed_row;
+/// What the child of a `SYS_FOREIGN_FORK` holds (descriptors, its row's capabilities).
+#[cfg(feature = "personality-foreign")]
+pub mod foreign_fork;
 /// The native thread calls (620..=623).
 pub mod threads;
 pub mod topo_sched;

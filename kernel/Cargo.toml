@@ -446,8 +446,8 @@ kcall-atomic-canary = ["azos_syscall/kcall-atomic-canary"]
 # security floor and the exec check refuses them.
 pkg-sec-floor = ["azos_syscall/pkg-sec-floor"]
 threads-private-table-canary = ["azos_sched/threads-private-table-canary"]
-natfork-template-tamper-canary = ["azos_syscall/natfork-template-tamper-canary"]
-natfork-template-noseal-canary = ["azos_syscall/natfork-template-noseal-canary"]
+foreign-fork-template-tamper-canary = ["azos_syscall/foreign-fork-template-tamper-canary"]
+foreign-fork-template-noseal-canary = ["azos_syscall/foreign-fork-template-noseal-canary"]
 # Kconfig LINUX_ABI: the Linux personality (`azos_syscall::linux`) and everything that
 # calls into it is compiled; without it none of that is in the image.
 linux-abi = ["azos_syscall/linux-abi", "azos_sched/linux-abi", "dep:azos_linux_abi"]

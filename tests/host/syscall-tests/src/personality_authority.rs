@@ -97,7 +97,7 @@ fn the_unanswered_and_refused_calls_are_counted() {
     assert!(reach.contains("SECCOMP_REFUSED.record(num);crate::handlers::seccomp_deny_kill(num)"), "a refusal is counted before the task is ended");
 }
 
-/// One claim for every fork: the native `sys_fork` (reached through
+/// One claim for every fork: the foreign `sys_fork` (reached through
 /// `SYS_FOREIGN_FORK`) and the personality's `clone` both fork through
 /// `sys_fork_impl_hooked`, which is where the row's instance is claimed
 /// (`the_fork_claims_its_row_before_the_child_exists_and_gives_it_back`), and

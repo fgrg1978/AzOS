@@ -10,7 +10,7 @@
 //! `azos_common::envelope::asked`); this file installs the ends:
 //!
 //! * the **probe** the gate asks for a Domain's row: the task's scheduler
-//!   class from the topology row it was seeded from (`natfork::row_of`, a
+//!   class from the topology row it was seeded from (`seed_row::row_of`, a
 //!   thread through its process), the class's `delete` or `egress` ceiling;
 //! * `azos_fs`'s delete gate, which passes the op and the volume of a change
 //!   ([`delete_gate`]; the kernel hands it to `azos_fs::set_delete_gate`,
@@ -46,7 +46,7 @@ const _: () = {
 /// runs in; `full` when nothing does.
 fn level(tid: u32, kind: u8) -> u8 {
     let Some(topo) = azos_topology::get() else { return ENVELOPE_FULL };
-    let Some(row) = azos_syscall::natfork::row_of(azos_sched::group::proc_tid(tid)) else {
+    let Some(row) = azos_syscall::seed_row::row_of(azos_sched::group::proc_tid(tid)) else {
         return ENVELOPE_FULL;
     };
     let Some(task) = topo.tasks().get(row) else { return ENVELOPE_FULL };

@@ -230,7 +230,7 @@ fn release_all(tid: u32, keep_named_endpoints: bool) {
 ///
 /// Only ever adds capabilities, into free slots, after the fork's own setup
 /// of the child (a native child's inherited descriptors at the
-/// parent's handles and its row's capabilities, `azos_syscall::natfork`;
+/// parent's handles and its row's capabilities, `azos_syscall::foreign_fork`;
 /// a Linux child's row) into a table that started the fork with none
 /// (`try_task_create_affinity` allocates a fresh pool slot, and a fresh or
 /// reused slot's `CapTable` is wiped — see `cap_store`'s module doc on slot

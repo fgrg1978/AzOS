@@ -717,7 +717,7 @@ a build with no topology, nothing is installed and nothing is held.
   reservation, and the scheduler's own admission still decides whether it fits.
   The row is the row of the Domain of the task admitted: a reservation made at
   spawn finds it because `spawn.rs` records the child's row before it reserves
-  (`natfork::record_row_named`), and one made by `schedctl` is the caller's own.
+  (`seed_row::record_row_named`), and one made by `schedctl` is the caller's own.
   A refusal is
   `Refusal::Envelope` (`EACCES`) and is the gate's own record: the
   `Rule::DeadlineAdmission` record that every other refusal of `rt::reserve`

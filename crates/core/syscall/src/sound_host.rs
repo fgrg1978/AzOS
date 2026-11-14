@@ -61,7 +61,7 @@
 //!   `[envelope.NAME]` row with `kind = "mic"` at a level other than `contained`
 //!   (default-deny, `crate::effect`); a class
 //!   with no such row, or a build with no topology, does not have it. The class is the one of the topology row the task
-//!   was seeded from (`natfork::row_of`); a task with no row has no class,
+//!   was seeded from (`seed_row::row_of`); a task with no row has no class,
 //!   so no grant.
 //! * **The indicator** that tells the person a microphone is live is a line on
 //!   the kernel console (`[AUDIO] microphone LIVE`, naming the requester) written

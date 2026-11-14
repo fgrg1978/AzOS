@@ -533,14 +533,17 @@ pub mod domain_cap;
 #[allow(dead_code)]
 pub mod thread_cap;
 
-// `handlers.rs`'s `sys_fork` names `crate::natfork`. The real file
+// `handlers.rs`'s `sys_fork` names `crate::foreign_fork`. The real file
 // needs the topology and the cap store; the sched shim's
 // `sys_fork_impl_hooked` never runs its hook, so this is never reached.
-pub mod natfork {
-    pub(crate) fn native_child_setup(_parent: u32, _child: u32) -> Result<(), azos_abi::error::Status> {
+#[cfg(feature = "personality-foreign")]
+pub mod foreign_fork {
+    pub(crate) fn child_setup(_parent: u32, _child: u32) -> Result<(), azos_abi::error::Status> {
         todo!("not reached: the sched shim never runs a fork's before_release hook")
     }
+}
 
+pub mod seed_row {
     /// The row a task was seeded from: every task here counts as seeded from
     /// row 0 (`sound_host`'s `mic_effect` asks, but only when another suite of
     /// this crate installed the process-wide topology slot, whose first row

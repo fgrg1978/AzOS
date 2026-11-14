@@ -2181,10 +2181,10 @@ pub fn fork_refusal_counts() -> [u32; FORK_REFUSAL_SITES] {
 ///  - Only works for user-mode tasks (user_pt != 0).
 ///  - A shared object's mapping, a device window and a ring page are not
 ///    inherited by the walk: the child holds a record of them only when the
-///    fork gives it one (`pager::fork_clone`, `natfork::inherit_shm`).
+///    fork gives it one (`pager::fork_clone`, `foreign_fork::inherit_shm`).
 ///  - Descriptors and capabilities are not this function's: the caller's
 ///    `before_release` hook gives the child its own (a native child's
-///    descriptors and row, `azos_syscall::natfork`; a Linux child's,
+///    descriptors and row, `azos_syscall::foreign_fork`; a Linux child's,
 ///    `azos_syscall::linux`). Without a hook the child holds none.
 ///
 /// K-A15: `sepc`/`user_sp` are the trap-time values from the parent's own
