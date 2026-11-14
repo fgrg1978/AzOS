@@ -125,7 +125,7 @@ fn beneath_root(abs: &[u8]) -> Result<(u32, &[u8])> {
 }
 
 /// A native refusal as relibc's errno.
-fn native(r: core::result::Result<(), azos_libsys::Errno>) -> Result<()> {
+fn native(r: core::result::Result<(), azos_libsys::Status>) -> Result<()> {
     r.map_err(|e| errno_of(e.to_syscall_ret() as isize))
 }
 
