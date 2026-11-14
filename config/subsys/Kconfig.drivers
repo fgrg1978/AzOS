@@ -573,6 +573,18 @@ config RTC_PCF8563_I2C_BUS
 
 menu "CAN bus"
 
+config SPI_CONTROLLER_DRIVEN
+    def_bool n
+    help
+      A driver for the board's SPI master is built, so a chip on one of its
+      chip selects can be reached: the condition under which a SPI chip's
+      driver is on by default. No board has one today (the VisionFive 2's
+      module is not the controller at its window, the SpacemiT K1 and the
+      Raspberry Pi 5 have none) and the QEMU simulation has no chip behind
+      it; a board's SPI master driver turns this on. The same fact, per
+      build, is `azos_drv_bus::spi::SPI_CONTROLLER_DRIVEN`, which the
+      kernel checks before it clocks a byte.
+
 config CAN_LOOPBACK
     # cargo-feature: can-loopback
     bool "CAN: loopback controller (no wire)"
@@ -593,7 +605,7 @@ config CAN_MCP2515
     # cargo-feature: can-mcp2515
     bool "CAN: Microchip MCP2515 on SPI"
     depends on FW_DEVICE_TREE
-    default y if USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE
+    default y if (USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE) && SPI_CONTROLLER_DRIVEN
     default n
     help
       Kernel feature `can-mcp2515` (crates/drivers/bus/src/mcp2515.rs):
@@ -604,15 +616,21 @@ config CAN_MCP2515
       `spi-max-frequency`, `interrupt-parent` + `interrupts` = its INT
       line). The kernel resets the chip on spi.CAN_MCP2515_SPI_BUS, checks
       that it answers as one out of reset, programs the bit timing for
-      CAN_MCP2515_BITRATE from the oscillator and puts it on the bus; a
-      `can-svc` task reads its receive buffers every CAN_MCP2515_POLL_US
+      CAN_MCP2515_BITRATE from the oscillator and starts it listen-only:
+      it neither acknowledges nor transmits, so a wrong rate puts nothing
+      on a bus other nodes use. It joins the bus (normal mode) after its
+      first frame received without error at that rate, or when a client
+      with EXEC on `can.0` sets the bitrate or calls `recover`; until then
+      a send answers NOT_READY. A `can-svc` task reads its receive buffers
+      every CAN_MCP2515_POLL_US
       (only the INT line's level when it is wired to a pin of the board's
       GPIO controller). A node without an oscillator rate, a board with no
       SPI controller driver, or a chip select where no MCP2515 answers
       leaves the chip off and the boot says why. On by default for the
-      robot, industrial and automotive uses, where CAN is the field bus;
-      a board without the node pays the probe's device-tree walk. QEMU
-      models no MCP2515, so on a QEMU image the probe finds nothing.
+      robot, industrial and automotive uses, where CAN is the field bus,
+      on a board whose SPI master is driven (SPI_CONTROLLER_DRIVEN: none
+      today); QEMU models no MCP2515, so its images leave it off and the
+      gate type-checks it on by hand.
 
 config CAN_MCP2515_SPI_BUS
     int "CAN: SPI bus the MCP2515 sits on"
@@ -630,11 +648,12 @@ config CAN_MCP2515_BITRATE
     range 10000 1000000
     default 500000
     help
-      The rate the chip joins the bus at; a client with EXEC on `can.0`
-      changes it (`Can::set_bitrate`). It must be the bus's: a node at
-      another rate sends error frames on every frame it sees until its
-      error counters take it off the bus. A rate the oscillator cannot
-      make exactly is refused at boot and the chip stays off.
+      The rate the chip listens at from boot, and joins the bus at once a
+      frame arrives without error at it; a client with EXEC on `can.0`
+      changes it (`Can::set_bitrate`, which also joins). A wrong rate
+      receives nothing and the chip keeps listening; it sends no error
+      frames. A rate the oscillator cannot make exactly is refused at boot
+      and the chip stays off.
 
 config CAN_MCP2515_POLL_US
     int "CAN: MCP2515 service period (us)"

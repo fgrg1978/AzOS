@@ -13241,6 +13241,7 @@ host_job host_canary_row "mcp2515: bus-off held canary" drivers-tests mcp2515-bu
 host_job host_canary_row "mcp2515: INT polarity canary" drivers-tests mcp2515-int-polarity-canary the_int_line_is_active_low_through_the_gpio_interface
 host_job host_canary_row "mcp2515: RX order canary" drivers-tests mcp2515-rx-order-canary a_frame_rolled_over_during_a_service_is_read_in_that_pass
 host_job host_canary_row "mcp2515: mode revert canary" drivers-tests mcp2515-mode-revert-canary a_mode_change_that_cannot_land_is_taken_back
+host_job host_canary_row "mcp2515: listen first canary" drivers-tests mcp2515-join-blind-canary the_chip_listens_until_a_frame_proves_the_bitrate
 host_job host_canary_row "net queue: unplugged NIC batch canary" drivers-tests net-queue-gated-end,net-queue-no-slot-reset a_pass_closes_the_batches_it_opened_on_a_nic_that_was_unplugged_meanwhile
 host_job host_canary_row "net queue: replugged NIC canary" drivers-tests net-queue-no-slot-reset a_replugged_usb_nic_does_not_inherit_the_batch_of_the_one_before
 host_job host_canary_row "net queue: batch end canary" drivers-tests net-queue-no-end-ring a_lone_frame_rings_at_once_a_batched_one_at_the_end_and_flush_does_not_wait
@@ -16154,6 +16155,22 @@ printf "  %-26s" "config: robot-embedded type-checks..."
 if re_out="$(make -s ARCH=riscv64 CHECK_DEFCONFIG_riscv64=config/defconfigs/robot-embedded-riscv64+board-generic.config CHECK_APPEND='CONFIG_BUILD_TYPE_DEV=y' CHECK_SELECT=qemu check 2>&1)" \
    && grep -q '^CONFIG_KLOG=y' "$AZOS_OUT/build/check-riscv64-generic.config"; then ok
 else bad; printf '%s\n' "$re_out" | grep -E "^error" -A4 | sed -n 1,8p | sed 's/^/      /'; fi
+fi; ci_row_end
+
+# The MCP2515 (Kconfig CAN_MCP2515) is on by default only with a driven SPI
+# master, which no QEMU cell has: the robot cell type-checks it on by hand, on
+# both device-tree ISAs, so its probe and service task stay compiled.
+if ci_row_begin "config: CAN_MCP2515 on type-checks (riscv64)"; then
+printf "  %-26s" "config: CAN_MCP2515 on type-checks (riscv64)..."
+if can_out="$(make -s ARCH=riscv64 CHECK_PRESET=robot CHECK_APPEND='CONFIG_CAN_MCP2515=y' check 2>&1)" \
+   && grep -q '^CONFIG_CAN_MCP2515=y' "$AZOS_OUT/build/check-riscv64-robot.config"; then ok
+else bad; printf '%s\n' "${can_out:-CAN_MCP2515 did not stay on}" | grep -E "^error" -A4 | sed -n 1,8p | sed 's/^/      /'; fi
+fi; ci_row_end
+if ci_row_begin "config: CAN_MCP2515 on type-checks (aarch64)"; then
+printf "  %-26s" "config: CAN_MCP2515 on type-checks (aarch64)..."
+if can_out="$(make -s ARCH=aarch64 CHECK_PRESET=robot CHECK_APPEND='CONFIG_CAN_MCP2515=y' check 2>&1)" \
+   && grep -q '^CONFIG_CAN_MCP2515=y' "$AZOS_OUT/build/check-aarch64-robot.config"; then ok
+else bad; printf '%s\n' "${can_out:-CAN_MCP2515 did not stay on}" | grep -E "^error" -A4 | sed -n 1,8p | sed 's/^/      /'; fi
 fi; ci_row_end
 
 # aead-link-tests asserts the LINK_PROVISIONING_ENFORCED const in BOTH
