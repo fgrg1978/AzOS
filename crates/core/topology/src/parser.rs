@@ -33,6 +33,7 @@
 //! committed to the topology pool when the task's section ends.
 
 use azos_abi::cap::{CapKind, CapPerms};
+pub use azos_rings::version::{FormatError, Version};
 
 use crate::types::{
     BuildId, CapSpec, ClassSpec, DegradeSpec, DeviceSpec, Envelope, FirewallSpec, FwAction, FwDir, FwProto, GuestSpec, IpAddr, IpPrefix, LeapEntry, RouteSpec, LOGIN_KEYS, SwapSpec, VolumeSpec, LivepatchSpec, MaybeStr, PatchIsa, PolicyKind, PolicyScope,
@@ -82,12 +83,20 @@ pub enum ParseError {
     Admission(AdmissionError),
     /// Two tasks declare WRITE on the same motor — see [`motor_write_conflict`].
     MotorWriteConflict,
-    /// `format = N` names a CAPS.TOML format this parser does not know
-    /// (only 1 to [`CAPS_FORMAT_MAX`] exist), or appears twice.
+    /// `format = 0`, a second `format` or `format_minor` line, a
+    /// `format_minor` before `format`, or a nonzero minor of a major older
+    /// than [`CAPS_FORMAT_MAX`] (those have none).
     UnsupportedFormat,
-    /// A key that exists only from a later format (`restart`:
-    /// format 2; `abi`: format 3; `imports`, `timer_slack`: format 5; a `[device.NAME]`, `[signer.NAME]` or `[peer.NAME]` section, `export`, `place`, `stateless`, `call_budget_us`: format 6; `shadow`, `isolated`, `kmem_kib`, the device keys `safe_state`, `commit_ns`, `compensate`, `lease_period_us`, `fallback`, `axis`, the peer keys `noise_pk` and `measurement`: format 7) in a file that did not declare it: the writer and this reader would not
-    /// agree on what the file says.
+    /// `format = N` with N above [`CAPS_FORMAT_MAX`]: a major this reader
+    /// does not read, refused at its line, before any row is decoded.
+    FormatTooNew(FormatError),
+    /// A key this parser does not know, in a file of a newer minor of its
+    /// major, that may carry authority (`key_may_carry_authority`): it is
+    /// refused, never skipped.
+    UnknownAuthority,
+    /// A key that exists only from a later format (see
+    /// [`CAPS_FORMAT_MAX`]) in a file that did not declare it: the writer
+    /// and this reader would not agree on what the file says.
     FieldNeedsFormat,
     /// A `[device.NAME]` key of the effect lease (`lease_period_us`,
     /// `fallback`, `axis`) in a build without Kconfig `EFFECT_LEASES`: the
@@ -121,7 +130,26 @@ pub enum ParseError {
 /// both are refused, `ParseError::Unsupported`). The new
 /// SCHED.TOML keys (`isolcpus`, a class's `envelope` and `principal`) carry no
 /// format: that file has none, and its hash is bound by the signed CAPS.TOM.
+///
+/// `format` is the major of the `topology` surface ([`SURFACE`]); every
+/// major up to this one is read. A later major is refused by name
+/// ([`ParseError::FormatTooNew`]).
 pub const CAPS_FORMAT_MAX: u8 = 9;
+
+/// The minor of [`CAPS_FORMAT_MAX`] this parser reads: `format_minor = N`
+/// after the `format` line, 0 when absent. A file of a newer minor is read
+/// with its unknown keys skipped, unless they may carry authority
+/// (`key_may_carry_authority`); its unknown sections, enum values and cap
+/// kinds stay refused. A key a minor adds must therefore be one an older
+/// reader may drop without granting more or less than the file says, or
+/// carry a name `key_may_carry_authority` refuses.
+pub const CAPS_FORMAT_MINOR: u16 = 0;
+
+/// The surface a [`FormatError`] of CAPS.TOML names.
+pub const SURFACE: &str = "topology";
+
+/// `major.minor` of the CAPS.TOML this parser writes and reads.
+pub const VERSION_OF: Version = Version::new(CAPS_FORMAT_MAX as u16, CAPS_FORMAT_MINOR);
 
 /// The top-level keys of a format-4 CAPS.TOML that bind the signed file to one
 /// device, to a counter the device never lets go backwards, and to the exact
@@ -140,8 +168,10 @@ pub const CAPS_FORMAT_MAX: u8 = 9;
 /// the loader's policy (`crate::signed`), not the parser's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Binding {
-    /// `format = N` (1 when the line is absent).
+    /// `format = N` (1 when the line is absent): the major.
     pub format: u8,
+    /// `format_minor = N` (0 when the line is absent).
+    pub minor: u16,
     /// `device = "<32 hex>"`.
     pub device: Option<[u8; crate::device_record::DEVICE_ID_LEN]>,
     /// `counter = N`, never 0.
@@ -155,7 +185,7 @@ pub struct Binding {
 /// SCHED.TOML is parsed: the loader needs `sched_sha256` to authenticate it.
 pub fn parse_binding(input: &[u8]) -> Result<Binding, ParseError> {
     let mut b = Binding { format: 1, ..Binding::default() };
-    let mut format_declared = false;
+    let mut declared = Declared::default();
     let mut rest: &[u8] = input;
     while !rest.is_empty() {
         let (line, next) = take_line(rest);
@@ -171,27 +201,59 @@ pub fn parse_binding(input: &[u8]) -> Result<Binding, ParseError> {
         if parse_section_line(effective)?.is_some() {
             break;
         }
-        top_level_line(effective, &mut b, &mut format_declared)?;
+        top_level_line(effective, &mut b, &mut declared)?;
     }
     Ok(b)
 }
 
+/// Which version lines a CAPS.TOML has shown so far.
+#[derive(Clone, Copy, Default)]
+struct Declared {
+    format: bool,
+    minor: bool,
+    /// A key other than `format` came first (read as format 1 so far).
+    stray: bool,
+}
+
 /// One line before the first section of a CAPS.TOML: `format = N` (once, a
-/// format this parser knows) or a [`Binding`] key (once, format 4 or later).
-/// Any other key is ignored, as every key outside a section was before
-/// format 2.
-fn top_level_line(line: &[u8], b: &mut Binding, format_declared: &mut bool) -> Result<(), ParseError> {
-    if let Some(n) = parse_format_line(line)? {
-        if *format_declared || n == 0 || n > CAPS_FORMAT_MAX as u64 {
+/// major this parser reads), `format_minor = N` (once, after it), or a
+/// [`Binding`] key (once, format 4 or later). In a file of an older major any
+/// other key is ignored, as every key outside a section was before format 2;
+/// in one of [`CAPS_FORMAT_MAX`] it is a key like any other (`unknown_key`),
+/// and nothing may come before the `format` line.
+fn top_level_line(line: &[u8], b: &mut Binding, declared: &mut Declared) -> Result<(), ParseError> {
+    if let Some(n) = parse_version_line(line, b"format")? {
+        if declared.format || n == 0 {
             return Err(ParseError::UnsupportedFormat);
         }
-        b.format = n as u8;
-        *format_declared = true;
+        if n > CAPS_FORMAT_MAX as u64 && !cfg!(feature = "topo-major-newer-canary") {
+            let major = u16::try_from(n).unwrap_or(u16::MAX);
+            return Err(ParseError::FormatTooNew(FormatError { surface: SURFACE, reader: VERSION_OF, record: Version::new(major, 0) }));
+        }
+        if n >= CAPS_FORMAT_MAX as u64 && declared.stray {
+            return Err(ParseError::UnknownField);
+        }
+        b.format = n.min(u8::MAX as u64) as u8;
+        declared.format = true;
         return Ok(());
     }
-    let Ok((key, after)) = take_ident(line) else { return Ok(()) };
-    if key != b"device" && key != b"counter" && key != b"sched_sha256" {
+    if let Some(n) = parse_version_line(line, b"format_minor")? {
+        if !declared.format || declared.minor || (b.format < CAPS_FORMAT_MAX && n != 0) {
+            return Err(ParseError::UnsupportedFormat);
+        }
+        b.minor = u16::try_from(n).map_err(|_| ParseError::BadValue)?;
+        declared.minor = true;
         return Ok(());
+    }
+    let Ok((key, after)) = take_ident(line) else {
+        return if b.format < CAPS_FORMAT_MAX { Ok(()) } else { Err(ParseError::UnknownField) };
+    };
+    if key != b"device" && key != b"counter" && key != b"sched_sha256" {
+        if b.format < CAPS_FORMAT_MAX {
+            declared.stray |= !declared.format;
+            return Ok(());
+        }
+        return unknown_key(None, line, b);
     }
     if b.format < 4 {
         return Err(ParseError::FieldNeedsFormat);
@@ -1051,7 +1113,7 @@ pub fn parse_caps<'a>(
     // repeated one fails the parse) and read by the loader with
     // `parse_binding`.
     let mut binding = Binding { format: 1, ..Binding::default() };
-    let mut format_declared = false;
+    let mut declared = Declared::default();
     // An open `[pipeline.NAME]`: its name and `dma_kb` so far.
     let mut current_pipeline: Option<(MaybeStr<'a>, u32)> = None;
     // An open `[device.NAME]`: the row so far, and whether `match` was given.
@@ -1225,59 +1287,53 @@ pub fn parse_caps<'a>(
             continue;
         }
 
-        // Otherwise it's a kv line within a section.
-        match current_section {
-            Some(Section::Task(_)) => {
-                handle_task_kv(
-                    &mut rest,
-                    effective,
-                    &mut current_task_caps,
-                    &mut current_task_caps_len,
-                    &mut current_task_class,
-                    &mut current_task_priority,
-                    &mut current_task_profile,
-                    &mut current_task_mem_pages,
-                    &mut current_task_mem_locked,
-                    &mut current_task_sqpoll_idle_ms,
-                    &mut current_task_instances,
-                    &mut current_task_start,
-                    &mut current_task_mem_huge_mib,
-                    &mut current_task_restart,
-                    &mut current_task_abi,
-                    &mut current_task_timer_slack,
-                    &mut current_task_lx_class,
-                    &mut current_task_place,
-                    &mut current_task_imports,
-                    &mut current_task_imports_len,
-                    &mut current_task_exports,
-                    &mut current_task_exports_len,
-                    &mut current_task_ext,
-                    binding.format,
-                )?;
-            }
-            Some(Section::Operator) => {
-                handle_operator_kv(effective, topology)?;
-            }
-            Some(Section::Pipeline(_)) => {
-                if let Some((_, kb)) = current_pipeline.as_mut() {
-                    handle_pipeline_kv(effective, kb)?;
-                }
-            }
-            Some(Section::Device(_)) => {
-                if let Some((spec, has_match)) = current_device.as_mut() {
-                    handle_device_kv(effective, spec, has_match, binding.format)?;
-                }
-            }
-            Some(Section::Signer(_)) => {
-                if let Some(st) = current_signer.as_mut() {
-                    st.kv(effective, binding.format)?;
-                }
-            }
-            Some(Section::Peer(_)) => {
-                if let Some(st) = current_peer.as_mut() {
-                    st.kv(effective, binding.format)?;
-                }
-            }
+        // Otherwise it's a kv line within a section. A key the section does
+        // not know ends at `unknown_key`, which skips it only in a file of a
+        // newer minor and only when it carries no authority.
+        let kv = match current_section {
+            Some(Section::Task(_)) => handle_task_kv(
+                &mut rest,
+                effective,
+                &mut current_task_caps,
+                &mut current_task_caps_len,
+                &mut current_task_class,
+                &mut current_task_priority,
+                &mut current_task_profile,
+                &mut current_task_mem_pages,
+                &mut current_task_mem_locked,
+                &mut current_task_sqpoll_idle_ms,
+                &mut current_task_instances,
+                &mut current_task_start,
+                &mut current_task_mem_huge_mib,
+                &mut current_task_restart,
+                &mut current_task_abi,
+                &mut current_task_timer_slack,
+                &mut current_task_lx_class,
+                &mut current_task_place,
+                &mut current_task_imports,
+                &mut current_task_imports_len,
+                &mut current_task_exports,
+                &mut current_task_exports_len,
+                &mut current_task_ext,
+                binding.format,
+            ),
+            Some(Section::Operator) => handle_operator_kv(effective, topology),
+            Some(Section::Pipeline(_)) => match current_pipeline.as_mut() {
+                Some((_, kb)) => handle_pipeline_kv(effective, kb),
+                None => Ok(()),
+            },
+            Some(Section::Device(_)) => match current_device.as_mut() {
+                Some((spec, has_match)) => handle_device_kv(effective, spec, has_match, binding.format),
+                None => Ok(()),
+            },
+            Some(Section::Signer(_)) => match current_signer.as_mut() {
+                Some(st) => st.kv(effective, binding.format),
+                None => Ok(()),
+            },
+            Some(Section::Peer(_)) => match current_peer.as_mut() {
+                Some(st) => st.kv(effective, binding.format),
+                None => Ok(()),
+            },
             Some(
                 Section::Policy(_)
                 | Section::Livepatch(_)
@@ -1290,18 +1346,21 @@ pub fn parse_caps<'a>(
                 | Section::Route(_)
                 | Section::Firewall(_)
                 | Section::V8(..),
-            ) => {
-                if let Some(r) = current_row.as_mut() {
-                    r.kv(effective, binding.format)?;
-                }
-            }
+            ) => match current_row.as_mut() {
+                Some(r) => r.kv(effective, binding.format),
+                None => Ok(()),
+            },
             // `format = N` before the first section. Once, and only
             // a format this parser knows.
-            None => {
-                top_level_line(effective, &mut binding, &mut format_declared)?;
-            }
+            None => top_level_line(effective, &mut binding, &mut declared),
             // KV outside a recognised section is ignored.
-            _ => {}
+            _ => Ok(()),
+        };
+        match kv {
+            Err(ParseError::UnknownField) if current_section.is_some() => {
+                unknown_key(current_section.as_ref(), effective, &binding)?;
+            }
+            r => r?,
         }
     }
 
@@ -1370,12 +1429,12 @@ pub fn parse_caps<'a>(
     Ok(())
 }
 
-/// `Some(N)` for a `format = N` line, `None` for any other key (ignored, as
-/// every key outside a section was before format 2). A `format` line whose
-/// value is not an unsigned integer with nothing after it is refused.
-fn parse_format_line(line: &[u8]) -> Result<Option<u64>, ParseError> {
+/// `Some(N)` for a `NAME = N` line (`format`, `format_minor`), `None` for
+/// any other key. A value that is not an unsigned integer with nothing after
+/// it is refused.
+fn parse_version_line(line: &[u8], name: &[u8]) -> Result<Option<u64>, ParseError> {
     let Ok((key, after)) = take_ident(line) else { return Ok(None) };
-    if key != b"format" {
+    if key != name {
         return Ok(None);
     }
     let after = skip_inline_ws(after);
@@ -1387,6 +1446,98 @@ fn parse_format_line(line: &[u8]) -> Result<Option<u64>, ParseError> {
         return Err(ParseError::BadValue);
     }
     Ok(Some(n))
+}
+
+/// Is `b` a newer minor of the major this parser reads?
+const fn newer_minor(b: &Binding) -> bool {
+    if cfg!(feature = "topo-minor-exact-canary") {
+        return false;
+    }
+    if cfg!(feature = "topo-same-lax-canary") {
+        return b.format == CAPS_FORMAT_MAX && b.minor >= CAPS_FORMAT_MINOR;
+    }
+    b.format == CAPS_FORMAT_MAX && b.minor > CAPS_FORMAT_MINOR
+}
+
+/// Keys some build of this parser reads and this one, with its Kconfig, does
+/// not: refused as unknown whatever the minor, as the build intends.
+const KCONFIG_KEYS: &[&[u8]] = &[b"max_age_us", b"cite"];
+
+/// The words of a key name (split at `_`) that mark it as one that may
+/// carry authority: it grants (capabilities, device resources, launching,
+/// placement, names lent or received), limits (a bound, a ceiling, an
+/// isolation) or trusts (a key, a measurement). Part of the surface: a minor
+/// adds a key with one of these words when dropping it would change what a
+/// row may do.
+pub const AUTHORITY_WORDS: &[&[u8]] = &[
+    b"cap", b"caps", b"mmio", b"irq", b"ioport", b"dma", b"msi", b"launch", b"start", b"place",
+    b"grant", b"perm", b"import", b"imports", b"export", b"receives", b"endpoint", b"auditor",
+    b"warrants", b"max", b"min", b"limit", b"quota", b"budget", b"deny", b"isolated", b"boundary",
+    b"ceiling", b"key", b"pk", b"measurement",
+];
+
+/// May an unknown `key = value` line of `section` carry authority? Yes when
+/// its name has a word of [`AUTHORITY_WORDS`], when its value is anything but
+/// one plain scalar on the line (an array or inline table may hold a grant),
+/// or when the section states authority or trust in every key it has
+/// (`[operator]`, `[signer.*]`, `[peer.*]`, `[login.*]`, `[policy.*]`,
+/// `[firewall.*]`, `[livepatch.*]`).
+fn key_may_carry_authority(section: Option<&Section<'_>>, key: &[u8], value: &[u8]) -> bool {
+    if cfg!(feature = "topo-minor-grant-canary") {
+        return false;
+    }
+    if matches!(
+        section,
+        Some(
+            Section::Operator
+                | Section::Signer(_)
+                | Section::Peer(_)
+                | Section::Login(_)
+                | Section::Policy(_)
+                | Section::Firewall(_)
+                | Section::Livepatch(_)
+        )
+    ) {
+        return true;
+    }
+    key.split(|&c| c == b'_').any(|w| AUTHORITY_WORDS.contains(&w)) || !plain_scalar(value)
+}
+
+/// One quoted string, unsigned integer or boolean, with nothing after it.
+fn plain_scalar(value: &[u8]) -> bool {
+    let tail = if value.starts_with(b"\"") {
+        match parse_quoted_string(value, 255) {
+            Ok((_, t)) => t,
+            Err(_) => return false,
+        }
+    } else if let Some(t) = strip_prefix(value, b"true").or_else(|| strip_prefix(value, b"false")) {
+        t
+    } else {
+        match parse_unsigned_int(value) {
+            Ok((_, t)) => t,
+            Err(_) => return false,
+        }
+    };
+    skip_inline_ws(tail).is_empty()
+}
+
+/// A key `section` does not know (`None`: before the first section, in a
+/// file of [`CAPS_FORMAT_MAX`]). Refused as [`ParseError::UnknownField`]
+/// unless the file is of a newer minor ([`CAPS_FORMAT_MINOR`]); there it is
+/// skipped, or refused as [`ParseError::UnknownAuthority`] when it may carry
+/// authority.
+fn unknown_key(section: Option<&Section<'_>>, line: &[u8], b: &Binding) -> Result<(), ParseError> {
+    if !newer_minor(b) {
+        return Err(ParseError::UnknownField);
+    }
+    let (key, value) = split_kv(line)?;
+    if KCONFIG_KEYS.contains(&key) {
+        return Err(ParseError::UnknownField);
+    }
+    if key_may_carry_authority(section, key, value) {
+        return Err(ParseError::UnknownAuthority);
+    }
+    Ok(())
 }
 
 /// Find the index of the first un-quoted `#` (start of a comment).

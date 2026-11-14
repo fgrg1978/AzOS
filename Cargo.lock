@@ -1172,6 +1172,7 @@ dependencies = [
  "azos_energy",
  "azos_hwbus",
  "azos_limits",
+ "azos_rings",
 ]
 
 [[package]]

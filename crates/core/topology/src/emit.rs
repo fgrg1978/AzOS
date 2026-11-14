@@ -128,13 +128,14 @@ fn perm_letters(p: azos_abi::cap::CapPerms) -> ([u8; 6], usize) {
     (b, n)
 }
 
-/// Write `CAPS.TOML`: `format`, the [`Binding`] keys `binding` carries
-/// (`device`, `counter`, `sched_sha256`; its `format` is ignored), one
+/// Write `CAPS.TOML`: `format` and `format_minor`, the [`Binding`] keys `binding` carries
+/// (`device`, `counter`, `sched_sha256`; its `format` and `minor` are ignored), one
 /// `[task.NAME]` per row in order (its grants in order), then
 /// `[pipeline.NAME]`, `[device.NAME]`, `[signer.NAME]`, `[peer.NAME]`, `[policy.NAME]`, `[livepatch.NAME]`, `[degrade.NAME]`, `[swap.NAME]`, `[login.NAME]`, `[volume.NAME]`, `[guest.NAME]`, `[route.NAME]`, `[firewall.NAME]`, `[clock]`, the format-8 rows (`[tsn.NAME]`, `[fieldbus.NAME]`, `[audio.NAME]`, `[display.NAME]`, `[user.NAME]`, `[key.NAME]`, `[mission]`, `[boot_chain.NAME]`, `[island.NAME]`, `[activity.NAME]`, `[numa.NAME]`, `[envelope.NAME]`, `[rtc]`, `[nic.NAME]`, `[model.NAME]`, `[usb.NAME]`) and `[operator]` when declared.
 pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) -> Result<(), EmitError> {
     writeln!(out, "# CAPS.TOML, the capability rows of the topology.")?;
     writeln!(out, "format = {}", EMIT_FORMAT)?;
+    writeln!(out, "format_minor = {}", crate::parser::CAPS_FORMAT_MINOR)?;
     if let Some(d) = binding.device {
         write!(out, "device = \"")?;
         for b in d {

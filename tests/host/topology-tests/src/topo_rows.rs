@@ -78,7 +78,7 @@ fn the_caps_format_is_nine() {
     assert_eq!(EMIT_FORMAT, 9);
     assert_eq!(azos_topology::parser::CAPS_FORMAT_MAX, 9);
     let (_, r) = parse("format = 10\n");
-    assert_eq!(r, Err(ParseError::UnsupportedFormat));
+    assert!(matches!(r, Err(ParseError::FormatTooNew(e)) if e.record.major == 10), "{r:?}");
 }
 
 // ── device: safe_state, commit_ns, compensate ──────────────────────────────
@@ -1559,6 +1559,7 @@ fn signed_pair(mutate_caps: impl Fn(String) -> String, mutate_sched: impl Fn(Str
     emit_sched(&t, &mut sched_out).unwrap();
     let b = Binding {
         format: EMIT_FORMAT,
+        minor: 0,
         device: Some(DEV),
         counter: Some(1),
         sched_sha256: Some(azos_crypto::sha256::sha256(sched_out.as_bytes())),

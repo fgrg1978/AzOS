@@ -1454,8 +1454,8 @@ mod restart_tests {
     /// **Canaries.** Drop the reset at a new `[task.*]` section: B inherits
     /// A's `always`. Drop `set_last_task_restart` from the final commit: C
     /// reads `on-failure`. Accept the key in format 1: the `FieldNeedsFormat`
-    /// assertion goes red. Let `format = 3` through: `UnsupportedFormat`
-    /// goes red.
+    /// assertion goes red. Let a second `format` line through:
+    /// `UnsupportedFormat` goes red.
     #[test]
     fn restart_is_a_format_2_key_with_on_failure_by_default() {
         // Format 1 (no `format` line): the earlier file.
@@ -1487,10 +1487,9 @@ mod restart_tests {
             assert_eq!(parse_caps(bad, &mut topo), Err(ParseError::FieldNeedsFormat),
                 "{:?}", core::str::from_utf8(bad));
         }
-        // Formats this parser does not know, and a second declaration.
-        // (4 is the TOPOSIGN binding keys; 5 with the
-        // `imports` task key; 6 with the `[device.NAME]`, `[signer.NAME]` and `[peer.NAME]` sections, `export` and the placement keys; 7 with TOPO-ROWS-A/B; 8 with TOPO-ROWS-C; 9 with the auditor keys.)
-        for bad in [&b"format = 10\n[task.A.ELF]\n"[..], b"format = 0\n[task.A.ELF]\n",
+        // A format that never existed, and a second declaration (a later
+        // major is `format_version`'s).
+        for bad in [&b"format = 0\n[task.A.ELF]\n"[..],
                     b"format = 2\nformat = 2\n[task.A.ELF]\n"] {
             let mut topo = Topology::empty();
             assert_eq!(parse_caps(bad, &mut topo), Err(ParseError::UnsupportedFormat),
@@ -5418,6 +5417,7 @@ mod signed_topology_tests {
         emit_sched(t, &mut sched).expect("emit SCHED.TOM");
         let b = Binding {
             format: EMIT_FORMAT,
+            minor: 0,
             device,
             counter,
             sched_sha256: Some(azos_crypto::sha256::sha256(sched.as_bytes())),
@@ -7270,6 +7270,10 @@ mod topo_rows;
 // TOPO-ROWS-C: the format-8 rows and fields.
 #[cfg(test)]
 mod topo_rows_c;
+
+// The CAPS.TOML version: major refused by name, minor read tolerantly.
+#[cfg(test)]
+mod format_version;
 
 // SUBTREE-POLICY: the shell's `[policy.shjobs]` row in the built-in topology.
 #[cfg(test)]

@@ -78,6 +78,7 @@ fn run(args: Args) -> Result<(), String> {
     emit::emit_sched(&built, &mut sched).map_err(|e| format!("SCHED.TOM: {e:?}"))?;
     let binding = Binding {
         format: emit::EMIT_FORMAT,
+        minor: 0,
         device: args.device,
         counter: args.counter,
         sched_sha256: Some(azos_crypto::sha256::sha256(sched.as_bytes())),

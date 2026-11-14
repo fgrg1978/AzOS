@@ -257,6 +257,7 @@ dependencies = [
  "azos_decision",
  "azos_hwbus",
  "azos_limits",
+ "azos_rings",
 ]
 
 [[package]]

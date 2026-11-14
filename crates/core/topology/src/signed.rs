@@ -100,12 +100,14 @@ impl SignedRefusal {
     /// 9 replay, 10 unbound, 11 unprovisioned), bits 24..27 the file (1 CAPS,
     /// 2 SCHED, 0 none), bits 0..23 the step's own value: the `present` mask
     /// of an incomplete set, the missing-key bits of an unbound one, the
-    /// replayed counter (saturated) of a replay.
+    /// replayed counter (saturated) of a replay, the file's major when it is
+    /// later than the reader's.
     pub const fn code(&self) -> u32 {
         let (step, file, low) = match *self {
             SignedRefusal::Incomplete { present } => (1u32, 0u32, present as u32),
             SignedRefusal::TooLarge(f) => (2, f as u32, 0),
             SignedRefusal::Signature(f, _) => (3, f as u32, 0),
+            SignedRefusal::Parse(f, ParseError::FormatTooNew(e)) => (4, f as u32, e.record.major as u32),
             SignedRefusal::Parse(f, _) => (4, f as u32, 0),
             SignedRefusal::Admission(_) => (5, 0, 0),
             SignedRefusal::HugeLeaves => (6, 0, 0),

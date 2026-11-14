@@ -628,6 +628,7 @@ fn signed_pair(mutate: impl Fn(String) -> String) -> Result<Option<u64>, SignedR
     emit_sched(&t, &mut sched_out).unwrap();
     let b = Binding {
         format: EMIT_FORMAT,
+        minor: 0,
         device: Some(DEV),
         counter: Some(1),
         sched_sha256: Some(azos_crypto::sha256::sha256(sched_out.as_bytes())),

@@ -30,6 +30,7 @@ mod fuzz_entry;
 mod index;
 mod loader_admit;
 mod python;
+mod rows_version;
 mod service;
 mod tftp_source;
 mod tool;

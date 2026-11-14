@@ -186,6 +186,11 @@ msi-slots-unbounded-canary = ["azos_topology/msi-slots-unbounded-canary"]
 admission-flag-canary = ["azos_topology/admission-flag-canary"]
 msi-register-scope-canary = ["azos_topology/msi-register-scope-canary"]
 neverallow-always-canary = ["azos_topology/neverallow-always-canary"]
+# The CAPS.TOML version's canaries (`src/format_version.rs`), one per rule.
+topo-major-newer-canary = ["azos_topology/topo-major-newer-canary"]
+topo-minor-exact-canary = ["azos_topology/topo-minor-exact-canary"]
+topo-minor-grant-canary = ["azos_topology/topo-minor-grant-canary"]
+topo-same-lax-canary = ["azos_topology/topo-same-lax-canary"]
 # Placement canary: a move is committed without its record.
 placement-norecord-canary = ["azos_topology/placement-norecord-canary"]
 # The placement controller moves a driver a safety decision reads.

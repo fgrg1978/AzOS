@@ -15,9 +15,18 @@ azos_crypto = { workspace = true }
 azos_limits = { workspace = true }
 azos_decision = { workspace = true }
 azos_hwbus = { workspace = true }
+azos_rings = { workspace = true }
 azos_energy = { workspace = true, optional = true }
 
 [features]
+# Host canaries (tests/host/topology-tests `format_version`), one per rule of
+# the CAPS.TOML version: a newer major is read; a newer minor is read exactly;
+# an unknown key that may carry authority is skipped under a newer minor; the
+# same version skips unknown keys.
+topo-major-newer-canary = []
+topo-minor-exact-canary = []
+topo-minor-grant-canary = []
+topo-same-lax-canary = []
 # Host canary (tests/host/topology-tests): writing the device record wipes the boot counter beside it.
 boot-count-wipe-canary = []
 # Host canary: a torn boot counter starts again at 1.
