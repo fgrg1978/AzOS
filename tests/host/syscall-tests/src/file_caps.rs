@@ -18,7 +18,7 @@
 //
 // The filesystem is a stand-in that tracks which descriptors are open, so a
 // test asks whether a close actually happened instead of trusting a return
-// code, and it hands out the lowest free number from 3 the way `vfs_open`
+// code, and it hands out the lowest free number from 0 the way `vfs_open`
 // does — which is what makes a reused number, the hazard itself, observable.
 
 use super::harness::serial;
@@ -35,6 +35,8 @@ use std::sync::Mutex;
 static OPEN: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 /// Every close the filesystem was asked for, refused or not.
 static CLOSES: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+/// Every write the filesystem took: the descriptor and the bytes.
+static WRITTEN: Mutex<Vec<(i32, Vec<u8>)>> = Mutex::new(Vec::new());
 
 fn open_fds() -> Vec<i32> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -49,7 +51,7 @@ struct Disk;
 impl crate::file_ops::FileOps for Disk {
     fn open_at(&self, _root: &[u8], _path: &[u8], _flags: azos_abi::fs::OpenFlags) -> i64 {
         let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-        let fd = (3..).find(|fd| !open.contains(fd)).unwrap();
+        let fd = (0..).find(|fd| !open.contains(fd)).unwrap();
         open.push(fd);
         fd as i64
     }
@@ -68,6 +70,7 @@ impl crate::file_ops::FileOps for Disk {
     }
     fn write(&self, fd: i32, src: &[u8]) -> i64 {
         if !open_fds().contains(&fd) { return -1; }
+        WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).push((fd, src.to_vec()));
         src.len() as i64
     }
     fn lseek(&self, _fd: i32, _offset: i64, _whence: i32) -> i64 { -1 }
@@ -132,6 +135,7 @@ fn ring3_caller(tid: u32) -> Scene {
 
     OPEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     CLOSES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     set_cap_deny_typed_recorder(recorder);
     crate::file_ops::set_file_ops(&DISK);
@@ -224,6 +228,33 @@ fn reads_and_writes_need_their_permission_and_a_refusal_is_recorded() {
     assert_eq!(super::sys_file_write_typed(wo as u64, BUF, 4), 4);
     assert_eq!(super::sys_file_read_typed(wo as u64, BUF, 4), err(Status::CapPerms));
     assert_eq!(seen(), vec![denial(CapError::MissingPerms); 2]);
+}
+
+/// **Three files on descriptors 0, 1 and 2, and each typed write lands in its
+/// own file.** Every descriptor is a file: none is taken for a console, so the
+/// first three a fresh table hands out carry writes like any other, through
+/// the `Cap<File>` that names them (resource 0 included).
+///
+/// **Canary.** `fd-skip-removed-canary` keeps 1 and 2 for the console in
+/// `sys_write`: those writes go to the console (the UART stand-in panics) and
+/// never reach their files.
+#[test]
+fn typed_write_lands_in_the_file_its_handle_names() {
+    const TID: u32 = 6411;
+    let _g = serial();
+    let s = ring3_caller(TID);
+
+    let caps: Vec<i64> = (0..3).map(|_| open(azos_abi::fs::OpenFlags::WRITE.bits())).collect();
+    let fds: Vec<i32> = caps.iter().map(|&c| { assert!(c >= 0, "open returned {c}"); fd_of(TID, c) }).collect();
+    assert_eq!(fds, [0, 1, 2], "a fresh table hands out 0, 1 and 2 first");
+    for (i, &c) in caps.iter().enumerate() {
+        let body = [b'a' + i as u8; 3];
+        unsafe { core::ptr::copy_nonoverlapping(body.as_ptr(), s.mem.add(64), body.len()); }
+        assert_eq!(super::sys_file_write_typed(c as u64, BUF, 3), 3, "the write through handle {i}");
+    }
+    let written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(written, vec![(0, b"aaa".to_vec()), (1, b"bbb".to_vec()), (2, b"ccc".to_vec())]);
+    assert_eq!(seen(), vec![], "a write was refused");
 }
 
 /// A close revokes, releases, and cannot be repeated against the file that

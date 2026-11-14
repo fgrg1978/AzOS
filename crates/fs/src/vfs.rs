@@ -851,8 +851,7 @@ impl<const N: usize> FdTableN<N> {
 /// The machine-wide descriptor table: `MAX_FDS` slots.
 pub type FdTable = FdTableN<MAX_FDS>;
 
-/// Slots in a [`ScratchFds`]: fds 0-2 stay reserved, as in every table, which
-/// leaves five for one operation.
+/// Slots in a [`ScratchFds`]: eight descriptors for one operation.
 pub const SCRATCH_FDS: usize = 8;
 
 /// The table a kernel-internal operation (the shell, OTA, the panic record,
@@ -1639,16 +1638,15 @@ fn try_backend_ro_stream_open(backend: &'static dyn FileSystem, sub: &[u8], flag
 
 // ─── FD table operations — port of `fd_table_init / fd_alloc / fd_free / fd_get` ──
 
-/// Allocate a file descriptor in a table. Returns the fd, or -1 on failure.
-///
-/// **Descriptors 0, 1 and 2 are skipped.** `sys_write` intercepts fd 1 and 2
-/// before it consults the filesystem at all and writes them straight to the
-/// UART (that path is `libsys::print` and every restricted profile grants it),
-/// so a real file handed out on fd 1 would have its writes silently go to the
-/// console instead of to the file. fd 0 has no such interception and is skipped
-/// only to keep the three consecutive.
+/// The first descriptor a table hands out. Every descriptor is a file: no
+/// number is kept for a console. Canary `fd-skip-stdio-canary`: 0, 1 and 2
+/// are skipped again.
+const FD_FIRST: usize = if cfg!(feature = "fd-skip-stdio-canary") { 3 } else { 0 };
+
+/// Allocate a file descriptor in a table: the lowest free one. Returns the
+/// fd, or -1 on failure.
 pub fn fd_alloc<const N: usize>(table: &mut FdTableN<N>, inode_idx: u32, flags: u32) -> i32 {
-    for fd in 3..N {
+    for fd in FD_FIRST..N {
         if !table.fds[fd].in_use {
             let Some(desc) = table.desc_alloc(0) else { return -1 };
             table.fds[fd] = FileDesc {
@@ -1844,7 +1842,7 @@ pub fn fd_adopt<const N: usize, const M: usize>(table: &mut FdTableN<N>, from: &
     if sfd < 0 || sfd as usize >= M || !from.fds[sfd as usize].in_use { return -1; }
     let e = from.fds[sfd as usize];
     let off = from.off(sfd);
-    for fd in 3..N {
+    for fd in FD_FIRST..N {
         if !table.fds[fd].in_use {
             let Some(desc) = table.desc_alloc(off) else { return -1 };
             table.fds[fd] = FileDesc { desc, owner_task: FD_NO_OWNER, ..e };

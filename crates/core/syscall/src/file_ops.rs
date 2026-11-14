@@ -34,7 +34,8 @@
 //! failure mode. That is not a degraded mode to be papered over — it is the
 //! property roadmap step 3 is after: a kernel built without a filesystem has
 //! file syscalls that are genuinely absent, while `print` still works, because
-//! `sys_write` to fd 1 and 2 never consults this seam.
+//! the console is a handle of its own (`LOG_CONSOLE_WRITE`) and never
+//! consults this seam.
 
 use azos_sync::SpinLock;
 

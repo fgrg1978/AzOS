@@ -17,6 +17,9 @@ endpoint-fs = ["dep:azos_devif", "dep:azos_idl"]
 # server's short read as it comes, without the end of the file. Never in a
 # real build.
 endpoint-short-read-canary = []
+# Gate canary (fs-tests `tmpfs_rows`): a table hands out descriptors from 3, as
+# when 1 and 2 were the console's (`three_files_open_on_descriptors_0_1_and_2` goes red).
+fd-skip-stdio-canary = []
 # Host canaries (fs-tests `endpoint_fs`), never in a real build: a refused
 # read is 0 bytes again (`endpoint-eof-canary`); a listed name is taken as
 # the server gives it (`endpoint-name-canary`); the opens of an earlier run of

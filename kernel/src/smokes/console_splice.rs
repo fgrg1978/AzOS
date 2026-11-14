@@ -17,9 +17,10 @@ use crate::*;
 //   * with `-smp 1`, a same-hart preemption between two pieces.
 //
 // The ring-3 side is `splice-w` calling `uart::console_write_ring3` — the
-// function `sys_write`'s fd 1/2 arm calls (crates/core/syscall/src/handlers.rs),
-// so no new ELF, seccomp row or topology entry is needed. Every writer line is
-// `[SPLICEU] n=NNNN <62 fixed bytes> END` (84 bytes with its newline); the
+// function the console handle's `WRITE` calls (`console_write_user`,
+// crates/core/syscall/src/handlers.rs), so no new ELF, seccomp row or
+// topology entry is needed. Every writer line is `[SPLICEU] n=NNNN <62 fixed
+// bytes> END` (84 bytes with its newline); the
 // host counts how many came out exactly that. See
 // tools/gate/console_splice_count.sh.
 #[cfg(feature = "console-splice-smoke")]

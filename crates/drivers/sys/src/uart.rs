@@ -1761,7 +1761,7 @@ impl Console for DirectHw {
 /// expanding `\n` to `\r\n`.
 ///
 /// The [`Console`]-dispatched write with no ownership protocol. Nothing in
-/// the kernel calls it today: `sys_write` to fd 1/2 goes through
+/// the kernel calls it today: a ring-3 console write goes through
 /// [`console_write_ring3`]. It takes no line lock and does not own the
 /// console, so a kernel line may land inside its bytes; and
 /// the platform [`Console`] impls queue into the TX ring and take the UART

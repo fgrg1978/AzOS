@@ -24,7 +24,7 @@
 //! the same, which is what the `rt-console-own` canaries need.
 //!
 //! It then makes ring-3 console writes through `uart::console_write_ring3`
-//! (what `sys_write` to fd 1/2 calls): they take the same append-only path.
+//! (what the console handle's `WRITE` calls): they take the same append-only path.
 //!
 //! Runtime canaries: `canary=rt-console-own` tells the probe's kernel lines
 //! to wait for the wire, `canary=rt-console-own-user` only its ring-3
@@ -70,7 +70,7 @@ fn rt_console_probe(_: usize) {
             i
         );
     }
-    // The ring-3 entry point (`sys_write` to fd 1/2 calls exactly this).
+    // The ring-3 entry point (the console handle's `WRITE` calls exactly this).
     if canary!("rt-console-own-user") {
         crate::canary_rt::RT_CONSOLE_TID.store(azos_sched::current_task_tid(), Ordering::SeqCst);
     }

@@ -18,6 +18,9 @@ doctest = false
 [features]
 # Round 48 canary: per-descriptor offsets (see crates/fs).
 fd-private-offset-canary = []
+# Mirrors crates/fs's: a table hands out descriptors from 3
+# (`three_files_open_on_descriptors_0_1_and_2` goes red).
+fd-skip-stdio-canary = []
 # Gate canary (crates/fs): the delete gate is never asked.
 envelope-delete-canary = []
 # Mirrors crates/fs's: the `*_beneath` defaults of `FileSystem` drop the floor

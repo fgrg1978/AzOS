@@ -292,8 +292,7 @@ fn the_file_syscalls_route_through_the_seam() {
 // in `KernelFileOps`, which no host test can enter, so the DECISION lives in
 // `file_ops.rs` and is tested here. What that costs: these tests prove the
 // rule, not that all six operations apply it — the six call sites are checked
-// by reading them, and `sys_write(1)`/`(2)` never reach the seam at all
-// because the console is intercepted before it.
+// by reading them.
 
 /// Sentinel matching `azos_fs::FD_NO_OWNER`, restated rather than imported
 /// because `crates/fs` is not in this suite's dependency graph — the seam

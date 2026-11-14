@@ -672,7 +672,7 @@ fn sys_write(fd: u64, buf: u64, count: u64) -> i64 {
     match e.kind {
         Kind::Console => {
             reach(k::SYS_INVOKE);
-            lx::errno_from_native(crate::handlers::sys_write(1, buf, n), le::EFAULT)
+            lx::errno_from_native(crate::handlers::console_write_user(buf, n), le::EFAULT)
         }
         Kind::Handle => {
             reach(k::SYS_INVOKE);

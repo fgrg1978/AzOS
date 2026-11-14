@@ -16,7 +16,7 @@
 //
 // | typed (needs WRITE)              | untyped twin                        | here            |
 // |----------------------------------|-------------------------------------|-----------------|
-// | FILE_WRITE_TYPED 565             | sys_write, fd >= 3                  | contained       |
+// | FILE_WRITE_TYPED 565             | sys_write, every fd                 | contained       |
 // | SEND_TYPED 569                   | sys_send_syscall, sys_sendto_syscall| contained       |
 // | CONNECT_TYPED 568                | sys_connect_syscall                 | contained       |
 // | GPIO/I2C/PWM writes              | none (200-213, 221 retired)         | device_guards.rs |
@@ -26,7 +26,8 @@
 // |   SET_GAINS/RESET_TYPED 550-555  |                                     |                 |
 // | MCAST_JOIN_TYPED 571             | SYS_MCAST_JOIN is a stub            | —               |
 //
-// Deliberately live: fd 1/2 (the console), every receive, every close, and every kernel-context caller.
+// Deliberately live: every receive, every close, and every kernel-context caller. The
+// console is a handle (`LOG_CONSOLE_WRITE`, `invoke_guards.rs`), not a descriptor.
 //
 // ── Releases and motors ─────────────────────
 //
@@ -217,34 +218,28 @@ fn a_file_write_is_contained_and_live_once_cleared() {
     assert_eq!(writes(), vec![(7, 4)]);
 }
 
-/// **The console stays live.** A write to fd 1 while contained reaches the
-/// UART, whose stand-in panics — so the panic IS the assertion.
+/// **Descriptors 1 and 2 are files like any other**: contained while degraded,
+/// and written to the filesystem once containment clears, never to the
+/// console.
 ///
-/// **Canary.** Move the check above the fd 1/2 arm: the call returns `Again`
-/// and never panics.
+/// **Canary.** `fd-skip-removed-canary` (the console arm kept): the contained
+/// write reaches the UART, whose stand-in panics.
 #[test]
-#[should_panic(expected = "MMIO stand-in")]
-fn stdout_is_not_contained() {
+fn descriptors_1_and_2_are_contained_as_files() {
     let _g = serial();
     let _s = ring3(fresh_tid());
     map_scratch();
     install_disk();
     azos_ipc::cap::degraded_set(true);
-    let r = sys_write(1, SCRATCH as u64, 4);
-    panic!("stdout did not reach the console while contained: returned {r}");
-}
-
-/// fd 2, the same arm.
-#[test]
-#[should_panic(expected = "MMIO stand-in")]
-fn stderr_is_not_contained() {
-    let _g = serial();
-    let _s = ring3(fresh_tid());
-    map_scratch();
-    install_disk();
-    azos_ipc::cap::degraded_set(true);
-    let r = sys_write(2, SCRATCH as u64, 4);
-    panic!("stderr did not reach the console while contained: returned {r}");
+    for fd in [1, 2] {
+        assert_eq!(sys_write(fd, SCRATCH as u64, 4), eagain(), "fd {fd} went through containment");
+    }
+    assert!(writes().is_empty(), "the filesystem saw {:?} while contained", writes());
+    azos_ipc::cap::degraded_set(false);
+    for fd in [1, 2] {
+        assert_eq!(sys_write(fd, SCRATCH as u64, 4), 4);
+    }
+    assert_eq!(writes(), vec![(1, 4), (2, 4)]);
 }
 
 /// Send, sendto (with and without an address) and connect are refused while

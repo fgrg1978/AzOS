@@ -13151,6 +13151,12 @@ host_job host_canary_row "containment: the companion link exempt canary (syscall
 host_job host_canary_row "linux: the personality's stat and listing ask no tree canary (syscall)" syscall-tests linux-path-unfloored-canary the_personality_stats_and_lists_beneath_the_covering_tree
 # The native stat record: its rights are what the caller's trees allow on the name.
 host_job host_canary_row "fs: a stat reports read-write everywhere canary (syscall)" syscall-tests rights-always-rw-canary a_stat_reports_what_the_trees_allow
+# Every descriptor is a file, from 0: none is kept for a console (the console
+# is a handle). `fd-skip-removed-canary` keeps 1 and 2 for it in `sys_write`;
+# `fd-skip-stdio-canary` makes the descriptor table skip 0, 1 and 2 again.
+host_job host_canary_row "fs: a typed write to descriptor 1 or 2 reaches the console canary" syscall-tests fd-skip-removed-canary typed_write_lands_in_the_file_its_handle_names
+host_job host_canary_row "fs: descriptors 1 and 2 not contained canary" syscall-tests fd-skip-removed-canary descriptors_1_and_2_are_contained_as_files
+host_job host_canary_row "fs: the descriptor table skips 0-2 canary" fs-tests fd-skip-stdio-canary three_files_open_on_descriptors_0_1_and_2
 # The ring-3 typed handle (azos_abi::cap::Cap): the canary makes it Copy, so
 # two holders close one slot; the abi-tests probe must go red.
 host_job host_canary_row "abi: a typed handle that copies canary" abi-tests cap-is-copy-canary a_cap_is_not_copy_and_its_view_is

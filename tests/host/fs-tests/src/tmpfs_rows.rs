@@ -417,6 +417,32 @@ fn the_root_lists_the_other_mount_points() {
     assert!(!root.iter().any(|e| e.0 == "dev"), "{root:?}");
 }
 
+/// **A fresh table hands out descriptors 0, 1 and 2 first, and each is a
+/// file:** three files opened on them, each write lands in its own file.
+///
+/// **Canary.** `fd-skip-stdio-canary` skips 0, 1 and 2 again: the
+/// descriptors read 3, 4 and 5.
+#[test]
+fn three_files_open_on_descriptors_0_1_and_2() {
+    let _g = serial();
+    setup();
+    let mut t = ScratchFds::new();
+    let names = [&b"/tmp/f0"[..], b"/tmp/f1", b"/tmp/f2"];
+    let fds: Vec<i32> = names.iter().map(|p| vfs::vfs_open(&mut t, p, O_WRONLY | O_CREAT | O_TRUNC)).collect();
+    assert_eq!(fds, [0, 1, 2]);
+    for (i, &fd) in fds.iter().enumerate() {
+        let body = [b'a' + i as u8; 3];
+        assert_eq!(vfs::vfs_write(&mut t, fd, body.as_ptr(), body.len()), 3);
+    }
+    for &fd in &fds {
+        vfs::vfs_close(&mut t, fd);
+    }
+    assert_eq!(get(b"/tmp/f0").as_deref(), Some(&b"aaa"[..]));
+    assert_eq!(get(b"/tmp/f1").as_deref(), Some(&b"bbb"[..]));
+    assert_eq!(get(b"/tmp/f2").as_deref(), Some(&b"ccc"[..]));
+    tmpfs_h::clear();
+}
+
 /// The console is a handle (`Cap<Console>`), not a path: no `/dev` is
 /// mounted, and none is made by creating under it.
 #[test]

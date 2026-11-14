@@ -132,6 +132,10 @@ linux-abi = []
 # that registered a foreign entry hosting a foreign program (`DOMAIN_CHILD_CAP`'s
 # caller test).
 personality-foreign = []
+# Mirrors azos_syscall's gate canary: `sys_write` keeps descriptors 1 and 2 for
+# the console (`typed_write_lands_in_the_file_its_handle_names` and
+# `descriptors_1_and_2_are_contained_as_files` go red).
+fd-skip-removed-canary = []
 # `invoke.rs`'s canary: `DOMAIN_CHILD_CAP` is served without the personality.
 domain-child-cap-canary = []
 # Gate canaries, never in a build: `DOMAIN_CHILD_CAP` mints a Domain's handle

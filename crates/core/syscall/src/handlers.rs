@@ -1726,9 +1726,6 @@ pub(crate) fn file_desc_of(cap_raw: u64) -> Result<u64, i64> {
 /// release the lock before any file I/O — the same shape as
 /// `sys_gpio_read_typed`, so a FAT32 read never holds a cap table.
 ///
-/// The descriptor is always 3 or above (`vfs_open` never hands out 0-2), so
-/// passing it on to `sys_read`/`sys_write` never meets their stdio arm.
-///
 /// `op` is the op the use performs (`NODE_READ`, `NODE_WRITE`, ...): it
 /// discharges an `OP_MASK` caveat of the capability.
 pub(crate) fn file_fd_for(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) -> Result<u64, i64> {
@@ -1999,8 +1996,8 @@ pub fn sys_read(fd: u64, buf: u64, count: u64) -> i64 {
 }
 
 /// Bytes from the user address `buf` to the console, at most
-/// `invoke::LOG_CONSOLE_WRITE_MAX` of them; the count taken. The console arm of
-/// [`sys_write`] (fd 1 and 2) and the `WRITE` op of the console handle.
+/// `invoke::LOG_CONSOLE_WRITE_MAX` of them; the count taken. The `WRITE` op of
+/// the console handle, and the Linux personality's console descriptors.
 pub(crate) fn console_write_user(buf: u64, count: u64) -> i64 {
     const MAX: usize = azos_abi::invoke::LOG_CONSOLE_WRITE_MAX as usize;
     let chunk = (count as usize).min(MAX);
@@ -2041,12 +2038,16 @@ pub(crate) fn console_write_user(buf: u64, count: u64) -> i64 {
     chunk as i64
 }
 
+/// The write of descriptor `fd` through the filesystem seam. Every descriptor
+/// is a file: the console is a handle of its own (`Cap<Console>`,
+/// `LOG_CONSOLE_WRITE`), and the Linux personality maps its fds 1 and 2 onto
+/// that console itself.
 pub fn sys_write(fd: u64, buf: u64, count: u64) -> i64 {
     let count = count as usize;
     if azos_sched::current_user_pt() != 0 {
-        // fd 1 (stdout) and fd 2 (stderr) are the console.
-        // The kernel FD table does not pre-open stdio for user processes.
-        if fd == 1 || fd == 2 {
+        // Canary `fd-skip-removed-canary`: descriptors 1 and 2 are taken for
+        // the console, as before descriptors started at 0.
+        if cfg!(feature = "fd-skip-removed-canary") && matches!(fd, 1 | 2) {
             return console_write_user(buf, count as u64);
         }
         // Copy user buffer into kernel temp buffer.
@@ -2056,19 +2057,12 @@ pub fn sys_write(fd: u64, buf: u64, count: u64) -> i64 {
         let Some(tmp) = bounce_from_user(&mut tmp, buf, chunk) else {
             return -1;
         };
-        // Below the console arm on purpose. A write to fd 1/2 is logging, and a
-        // contained program reporting what it sees is exactly what containment
-        // wants to keep; a write that reaches `file_ops` is the WRITE
-        // `NODE_WRITE` refuses — see `untyped_write_contained`.
+        // A write that reaches `file_ops` is the WRITE `NODE_WRITE` refuses
+        // while contained — see `untyped_write_contained`.
         if untyped_write_contained() { return E_CONTAINED; }
         match file_ops() { Some(o) => o.write(fd as i32, tmp), None => -1 }
     } else {
-        // Kernel context, as in `sys_read`. Note the asymmetry preserved from
-        // before this change: this branch has no fd 1/2 special case, so a
-        // kernel task writing to fd 1 goes to the filesystem on an unopened
-        // descriptor. That is left exactly as it was — fixing it is a separate
-        // change, and mixing it in here would make this seam's behaviour diff
-        // unreadable.
+        // Kernel context, as in `sys_read`.
         let src = unsafe { core::slice::from_raw_parts(buf as *const u8, count) };
         match file_ops() { Some(o) => o.write(fd as i32, src), None => -1 }
     }

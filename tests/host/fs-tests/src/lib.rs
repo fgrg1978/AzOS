@@ -1925,7 +1925,7 @@ mod vfs_open_close {
         assert!(sfd >= 0);
         let mut t = vfs::ScratchFds::new();
         let fd = vfs::fd_adopt(&mut t, &mut private, sfd);
-        assert!(fd >= 3, "adopted into a free slot");
+        assert_eq!(fd, 0, "adopted into the first free slot");
         assert!(!private.fds[sfd as usize].in_use, "moved, not copied");
         assert_eq!(private.desc_refs(sfd), 0);
 

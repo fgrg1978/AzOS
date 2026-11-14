@@ -253,6 +253,10 @@ thread-tls-zero-canary = []
 linux-signal-canary = []
 linux-sigpipe-canary = []
 linux-console-eof-canary = []
+# Gate canary (syscall-tests `file_caps`): `sys_write` keeps descriptors 1 and 2
+# for the console although the filesystem hands them out
+# (`typed_write_lands_in_the_file_its_handle_names` goes red).
+fd-skip-removed-canary = []
 # Canaries: a tkill/tgkill is posted as the process's signal (not to
 # its thread); a Linux wait4 reports a signalled child as exited 128 + n.
 linux-tkill-process-canary = []

@@ -137,7 +137,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     a.pre_console(fw_table, dt.as_ref());
 
     // Which device is the console, chosen here rather than hardcoded at every
-    // call site. `sys_write` to fd 1/2 goes through `uart::console_write`,
+    // call site. A ring-3 console write goes through `uart::console_write`,
     // which dispatches on this registration; the kernel's own `kprintln!` and
     // `kernel/src/panic.rs` deliberately stay on the direct path: a panic
     // handler that depends on a registered implementation prints nothing
