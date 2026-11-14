@@ -349,6 +349,7 @@ dependencies = [
  "azos_drv_api",
  "azos_drv_base",
  "azos_drv_sys",
+ "azos_drvkit",
  "azos_hwbus",
  "azos_limits",
  "azos_sync",

@@ -21,9 +21,19 @@ pub mod i2c_dw;
 #[cfg(feature = "k1")]
 pub mod i2c_k1;
 
-// SPI master driver (sim on QEMU; Cadence SPI on VF2).
+// SPI master: the `Spi` interface over the board's controllers (or the
+// simulation, or none).
 #[allow(dead_code)]
 pub mod spi;
+
+// What the SPI master drivers share, and the drivers (Kconfig SPI_PL022,
+// SPI_DESIGNWARE).
+#[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
+pub mod spi_ctl;
+#[cfg(feature = "spi-pl022")]
+pub mod spi_pl022;
+#[cfg(feature = "spi-dw")]
+pub mod spi_dw;
 
 // The CAN controller behind the `Can` interface: the loopback (Kconfig
 // CAN_LOOPBACK) or an MCP2515 on SPI (Kconfig CAN_MCP2515).

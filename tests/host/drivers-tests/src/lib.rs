@@ -821,6 +821,28 @@ mod mcp2515;
 #[cfg(test)]
 mod mcp2515_tests;
 
+// The SPI masters (Kconfig SPI_PL022, SPI_DESIGNWARE): the bus rules they
+// share (spi_ctl.rs) and each driver against a register-level model of its
+// block. `--no-default-features` is the row without them.
+#[cfg(feature = "spi-masters")]
+#[allow(dead_code)]
+#[path = "../../../../crates/drivers/bus/src/spi_ctl.rs"]
+mod spi_ctl;
+#[cfg(feature = "spi-masters")]
+#[allow(dead_code)]
+#[path = "../../../../crates/drivers/bus/src/spi_pl022.rs"]
+mod spi_pl022;
+#[cfg(feature = "spi-masters")]
+#[allow(dead_code)]
+#[path = "../../../../crates/drivers/bus/src/spi_dw.rs"]
+mod spi_dw;
+#[cfg(all(test, feature = "spi-masters"))]
+mod spi_ctl_tests;
+#[cfg(all(test, feature = "spi-masters"))]
+mod spi_pl022_tests;
+#[cfg(all(test, feature = "spi-masters"))]
+mod spi_dw_tests;
+
 #[cfg(test)]
 mod can_frames {
     use super::can::CanFrame;
@@ -6141,7 +6163,7 @@ mod input_events {
 
 // ── The `Spi` interface over the simulated bus (S4 HAL H3) ───────────────────
 //
-// `spi.rs` here, over its in-memory simulation (the `vf2` half names MMIO and
+// `spi.rs` here, over its in-memory simulation (the controllers' half names MMIO and
 // is out of reach of the host). The I2C interface is served by the kernel's
 // `I2cServer` (syscall-tests `device_guards`), which calls `i2c.rs` directly.
 #[allow(dead_code, unused_imports)]

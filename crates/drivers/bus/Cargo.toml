@@ -14,6 +14,25 @@ k1  = []
 # VisionFive 2's, the Raspberry Pi 5 RP1's, Intel LPSS) instead of the QEMU
 # simulation (src/i2c.rs).
 i2c-dw = []
+# Kconfig SPI_PL022 / SPI_DESIGNWARE: the ARM PL022 and the DesignWare APB
+# SSI SPI masters the hardware bus binds (src/spi_pl022.rs, src/spi_dw.rs)
+# instead of the simulation (src/spi.rs).
+spi-pl022 = ["dep:azos_drvkit"]
+spi-dw = ["dep:azos_drvkit"]
+# Canaries of src/spi_ctl.rs, src/spi_pl022.rs and src/spi_dw.rs
+# (tests/host/drivers-tests turns each red); never enabled in a build.
+spi-cs-polarity-canary = []
+spi-hold-canary = []
+spi-native-frame-canary = []
+spi-pl022-divider-canary = []
+spi-pl022-identity-canary = []
+spi-pl022-inflight-canary = []
+spi-pl022-overrun-canary = []
+spi-pl022-timeout-canary = []
+spi-dw-odd-divider-canary = []
+spi-dw-native-cs-canary = []
+spi-dw-overrun-canary = []
+spi-dw-timeout-canary = []
 # Kconfig CAN_LOOPBACK: the CAN controller with no wire (src/can.rs).
 can-loopback = []
 # Kconfig CAN_MCP2515: the MCP2515 on SPI behind the CAN controller
@@ -48,3 +67,4 @@ azos_drv_api  = { workspace = true }
 azos_drv_base = { workspace = true }
 azos_drv_sys  = { workspace = true }
 azos_hwbus    = { workspace = true }
+azos_drvkit   = { workspace = true, optional = true, features = ["window"] }
