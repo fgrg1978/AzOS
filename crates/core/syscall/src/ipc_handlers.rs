@@ -20,6 +20,17 @@ fn bind_op(source: CapType) -> u16 {
     class_op(source, CLASS_CTL)
 }
 
+/// Does a descriptor a task sends (`SYS_IPC_CALL`, `SYS_IPC_REPLY`) leave the
+/// words only the kernel writes alone: no flag but `MSG_KEEP` (`MSG_BADGED`
+/// and `MSG_MORE` are the receiver's), and no badge (the receiver reads the
+/// one the kernel stamps from the sender's capability)? A descriptor that sets
+/// one is refused, so a later version can give it a meaning on send. Canary
+/// `ipc-send-badge-canary`: a badge passes.
+#[inline(always)]
+pub(crate) const fn sent_desc_kernel_words_clear(d: &azos_abi::ipc_msg::MsgDesc) -> bool {
+    d.flags & !azos_abi::ipc_msg::MSG_KEEP == 0 && (d.badge == 0 || cfg!(feature = "ipc-send-badge-canary"))
+}
+
 // ── Cap<Port> typed handlers ──────────────────────────────────────────────
 
 pub(crate) fn errno_for_port_err(e: azos_ipc::port::PortCapError) -> i64 {

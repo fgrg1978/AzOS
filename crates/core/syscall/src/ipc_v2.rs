@@ -75,13 +75,14 @@ fn label_mask() -> u32 {
 }
 
 /// The kernel's checks of a descriptor a task sends: its version, counts
-/// within the Kconfig limits, no flag but `MSG_KEEP`, no reserved label bit,
-/// and each capability entry well formed. The entries go to `xs`; how many.
+/// within the Kconfig limits, none of the words the kernel writes
+/// (`ipc_handlers::sent_desc_kernel_words_clear`), no reserved label bit, and
+/// each capability entry well formed. The entries go to `xs`; how many.
 fn xfers(d: &MsgDesc, now_ns: u64, sender_tid: u32, xs: &mut [CapXfer; V2_CAPS]) -> Result<usize, i64> {
     if d.version != MSG_VERSION
         || d.n_words as usize > V2_WORDS
         || d.n_caps as usize > V2_CAPS
-        || d.flags & !MSG_KEEP != 0
+        || !crate::ipc_handlers::sent_desc_kernel_words_clear(d)
         || d.label & !label_mask() != 0
     {
         return Err(einval());

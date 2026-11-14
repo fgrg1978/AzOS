@@ -181,6 +181,32 @@ fn a_descriptor_must_be_readable_well_formed_and_carry_no_capability() {
     );
 }
 
+/// **A descriptor's fields no op reads must be zero**: its flags, badge,
+/// deadline and clock are each `Invalid` when set, so an op that gives one a
+/// meaning later can tell a caller that set it. The words-only descriptor is
+/// the control. Canary `invoke-desc-unused-canary`: each is served.
+#[test]
+fn a_descriptor_sets_none_of_the_fields_an_op_does_not_read() {
+    let _g = serial();
+    let (_, page) = ring3();
+    let einval = Status::Invalid.to_syscall_ret();
+    let a2 = SCRATCH as u64;
+    put_desc(page, &desc(1, 0));
+    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "the control call");
+    let set: [(&str, fn(&mut MsgDesc)); 4] = [
+        ("flags", |d| d.flags = azos_abi::ipc_msg::MSG_KEEP),
+        ("badge", |d| d.badge = 1),
+        ("deadline", |d| d.deadline = 1),
+        ("clock", |d| d.clock_id = 1),
+    ];
+    for (what, f) in set {
+        let mut d = desc(1, 0);
+        f(&mut d);
+        put_desc(page, &d);
+        assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "{what}");
+    }
+}
+
 /// **An op of another kind than the handle's is refused before the profile is
 /// asked.** The task's profile lists no op class at all; a console op on the
 /// domain's self handle is `Invalid` (the op does not belong to that kind) and

@@ -21,8 +21,9 @@ pub const HEADER: usize = 3 + 8 + 24;
 pub struct Reply {
     pub rc: i64,
     /// The descriptor was refused by the entry's own checks: a count, version or
-    /// label out of range, a capability entry, or words past the first four in
-    /// the registers of a descriptor call.
+    /// label out of range, a capability entry, a field no op reads (flags,
+    /// badge, deadline, clock), or words past the first four in the registers
+    /// of a descriptor call.
     pub refused: bool,
 }
 
@@ -71,6 +72,10 @@ pub fn sys_invoke(data: &[u8]) -> Reply {
         && (!d.well_formed()
             || d.n_caps != 0
             || (d.label != 0 && !azos_ipc::endpoint::label::ENABLED)
+            || d.flags != 0
+            || d.badge != 0
+            || d.deadline != 0
+            || d.clock_id != 0
             || a3 | a4 | a5 != 0);
     if own && !regs && opw & 0xFFFF == DOMAIN_SUBREAPER as u64 {
         let einval = Status::Invalid.to_syscall_ret();
@@ -108,7 +113,15 @@ mod replay {
         let ok = run("desc_words_only");
         assert!(!ok.refused);
         assert_eq!(ok.rc, 0);
-        for refused in ["desc_with_a_cap", "desc_unknown_version", "desc_too_many_words", "desc_reserved_label", "desc_stray_a3"] {
+        for refused in [
+            "desc_with_a_cap",
+            "desc_unknown_version",
+            "desc_too_many_words",
+            "desc_reserved_label",
+            "desc_stray_a3",
+            "desc_unread_flags",
+            "desc_unread_deadline",
+        ] {
             let r = run(refused);
             assert!(r.refused, "{refused}");
             assert_eq!(r.rc, einval, "{refused}");

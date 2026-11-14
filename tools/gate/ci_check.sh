@@ -14428,6 +14428,12 @@ host_job host_canary_row "fuzz: tcp replay CLOSE-WAIT canary" net-tests tcp-clos
     the_seeds_hold_what_the_state_machine_refuses_and_takes
 host_job host_canary_row "fuzz: invoke replay caps canary" syscall-tests invoke-desc-caps-canary \
     the_seeds_split_refused_descriptors_from_served_ones
+host_job host_canary_row "fuzz: invoke replay unread fields canary" syscall-tests invoke-desc-unused-canary \
+    the_seeds_split_refused_descriptors_from_served_ones
+host_job host_canary_row "invoke: descriptor unread fields canary" syscall-tests invoke-desc-unused-canary \
+    a_descriptor_sets_none_of_the_fields_an_op_does_not_read
+host_job host_canary_row "ipc: a sent badge canary" syscall-tests ipc-send-badge-canary \
+    a_sent_descriptor_sets_no_word_the_kernel_writes
 host_job host_canary_row "usb: ac64 canary" usb-tests canary-ac64 \
     controller_without_ac64_gets_low_memory
 host_job host_canary_row "usb: 64-byte contexts canary" usb-tests canary-csz \

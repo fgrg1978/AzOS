@@ -3702,3 +3702,18 @@ mod swap_rows {
         assert!(ages.age_of(pt, vpn(3)).is_none(), "nor the last");
     }
 }
+
+/// **A descriptor a task sends leaves the words only the kernel writes
+/// alone:** a badge, `MSG_BADGED` and `MSG_MORE` are refused on a call and on
+/// a reply (both go through this check in `ipc_v2::xfers`); `MSG_KEEP` is the
+/// sender's own flag. Canary `ipc-send-badge-canary`: the badge passes.
+#[test]
+fn a_sent_descriptor_sets_no_word_the_kernel_writes() {
+    use azos_abi::ipc_msg::{MsgDesc, MSG_BADGED, MSG_KEEP, MSG_MORE, MSG_VERSION};
+    let d = MsgDesc { version: MSG_VERSION, n_words: 1, ..MsgDesc::default() };
+    assert!(sent_desc_kernel_words_clear(&d), "the control");
+    assert!(sent_desc_kernel_words_clear(&MsgDesc { flags: MSG_KEEP, ..d }), "MSG_KEEP");
+    assert!(!sent_desc_kernel_words_clear(&MsgDesc { badge: 1, ..d }), "a badge");
+    assert!(!sent_desc_kernel_words_clear(&MsgDesc { flags: MSG_BADGED, ..d }), "MSG_BADGED");
+    assert!(!sent_desc_kernel_words_clear(&MsgDesc { flags: MSG_MORE, ..d }), "MSG_MORE");
+}

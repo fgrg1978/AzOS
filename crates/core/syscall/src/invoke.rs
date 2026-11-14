@@ -79,6 +79,15 @@ pub(crate) const fn class_op(t: CapType, class: u8) -> u16 {
     op(t.kind(), class, 0)
 }
 
+/// Are the descriptor fields no op reads zero: its flags, badge, deadline and
+/// clock? An op that gives one a meaning later can then tell a caller that
+/// set it from one that did not. Canary `invoke-desc-unused-canary`: they are
+/// not looked at.
+#[inline(always)]
+fn desc_unused_zero(d: &MsgDesc) -> bool {
+    cfg!(feature = "invoke-desc-unused-canary") || (d.flags == 0 && d.badge == 0 && d.deadline == 0 && d.clock_id == 0)
+}
+
 /// `SYS_INVOKE`: `a0` handle, `a1` op word, `a2..a5` words or a descriptor.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sys_invoke(
@@ -113,6 +122,9 @@ pub(crate) fn sys_invoke(
         // With Kconfig IPC_LABELS off nothing enforces a label, so one is
         // refused here as on the IPC calls (`ipc_v2::xfers`).
         if !desc.well_formed() || (desc.n_caps != 0 && !cfg!(feature = "invoke-desc-caps-canary")) || (desc.label != 0 && !azos_ipc::endpoint::label::ENABLED) {
+            return Status::Invalid.to_syscall_ret();
+        }
+        if !desc_unused_zero(&desc) {
             return Status::Invalid.to_syscall_ret();
         }
         c.w[..desc.n_words as usize].copy_from_slice(&desc.words[..desc.n_words as usize]);
