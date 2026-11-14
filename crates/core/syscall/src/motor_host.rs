@@ -138,8 +138,8 @@ pub fn set_effect_gate(gate: EffectGate) {
 pub type ProviderCheck = fn(&MotorEffect) -> bool;
 
 azos_common::ro_hook! {
-    /// The installed check, 0 until `azos_actuation::gate::install` runs,
-    /// which every image does. Unset reads as no provider: fail closed.
+    /// The installed check (`azos_actuation::gate::motor_served`), 0 until the
+    /// kernel installs it before the actuation gate, which every image does. Unset reads as no provider: fail closed.
     static PROVIDER_CHECK: ProviderCheck;
 }
 

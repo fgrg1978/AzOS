@@ -438,7 +438,7 @@ fn the_config_store_and_the_updater_ask_the_gate_at_their_one_site() {
 }
 
 /// The Domain's row has to be on record when the reservation is asked: the
-/// probe finds it through `seed_row::row_of`, and finds none (so lets the
+/// probe finds it through `azos_sched::seed_row::row_of`, and finds none (so lets the
 /// reservation go) for a task the spawn has not recorded yet. A topology
 /// task's reservation is made at spawn, so `spawn.rs` records the child's row
 /// before it calls `rt::reserve`, and does so once for the one reservation it

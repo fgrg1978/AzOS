@@ -32,6 +32,7 @@ pub use crate::estop::latch_and_stop;
 /// May a ring-3 motor op run? An op on an image no provider gives wheels is
 /// refused with a receipt instead of reaching a motor layer that has none.
 /// The motor host's provider check; the kernel installs it before [`install`].
+#[inline]
 pub fn motor_served(toward_safe: bool, wheel: u32, tid: u32) -> bool {
     use crate::kind::Class;
     let class = if toward_safe { Class::Safe } else { Class::Reversible };
