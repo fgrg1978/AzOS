@@ -8,6 +8,23 @@ use crate::api_impl::Aarch64;
 use azos_arch_api::{ArchPlatform, Mmu};
 
 impl ArchPlatform for Aarch64 {
+    #[inline(always)]
+    fn irq_token_enabled(&self, token: u64) -> bool {
+        token & crate::sysregs::DAIF_I == 0
+    }
+    #[inline(always)]
+    fn irq_mask(&self) -> usize {
+        let t: usize;
+        // SAFETY: masks IRQ and FIQ and returns the old `DAIF`; no `nomem`, so
+        // the caller's accesses stay inside the window.
+        unsafe { core::arch::asm!("mrs {0}, DAIF", "msr DAIFSet, #3", out(reg) t, options(nostack, preserves_flags)) };
+        t
+    }
+    #[inline(always)]
+    fn irq_unmask(&self, token: usize) {
+        // SAFETY: `DAIF` holds only the masks; the token is the whole word.
+        unsafe { core::arch::asm!("msr DAIF, {0}", in(reg) token, options(nostack, preserves_flags)) };
+    }
     fn pt_tag_leaf(&self, word: u64) -> u64 {
         crate::mmu::ptwin::tag(word)
     }

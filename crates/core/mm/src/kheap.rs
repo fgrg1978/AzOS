@@ -18,7 +18,7 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use azos_arch::ARCH;
-use azos_arch_api::Cpu;
+use azos_arch_api::{ArchPlatform, Cpu};
 use azos_arch::PAGE_SIZE;
 use crate::addr::{phys_to_virt, virt_to_phys, PhysAddr};
 use crate::buddy::order_for;
@@ -31,14 +31,7 @@ use crate::slab::{Backing, Params, Slab, NO_CLASS};
 /// aarch64, `RFLAGS.IF` set on x86_64 (the bits `restore` writes back).
 #[inline(always)]
 fn token_on(t: u64) -> bool {
-    #[cfg(target_arch = "riscv64")]
-    { t & azos_arch::cpu::SSTATUS_SIE as u64 != 0 }
-    #[cfg(target_arch = "aarch64")]
-    { t & azos_arch::sysregs::DAIF_I == 0 }
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    { t & azos_arch::cpu::RFLAGS_IF != 0 || cfg!(feature = "kheap-token-canary") }
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", all(target_arch = "x86_64", target_os = "none"))))]
-    { let _ = t; true }
+    ARCH.irq_token_enabled(t) || cfg!(feature = "kheap-token-canary")
 }
 
 /// [`token_on`] of a token [`irq_off`] returned: did that call find interrupts
@@ -57,22 +50,11 @@ pub fn irq_was_on(t: usize) -> bool { token_on(t as u64) }
 /// sees these windows.
 #[inline(always)]
 pub fn irq_off() -> usize {
-    #[cfg(all(target_arch = "riscv64", not(feature = "lat-trace")))]
-    {
-        let t: usize;
-        unsafe { core::arch::asm!("csrrci {0}, sstatus, 2", out(reg) t, options(nostack)) };
-        t
-    }
-    #[cfg(all(target_arch = "aarch64", not(feature = "lat-trace")))]
-    {
-        let t: usize;
-        unsafe { core::arch::asm!("mrs {0}, DAIF", "msr DAIFSet, #3", out(reg) t, options(nostack, preserves_flags)) };
-        t
-    }
-    #[cfg(any(feature = "lat-trace", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-    {
+    if cfg!(feature = "lat-trace") {
         use azos_arch_api::Interrupts;
         ARCH.disable_all().0 as usize
+    } else {
+        ARCH.irq_mask()
     }
 }
 
@@ -81,14 +63,11 @@ pub fn irq_off() -> usize {
 /// the token is the whole of `DAIF`.
 #[inline(always)]
 pub fn irq_restore(t: usize) {
-    #[cfg(all(target_arch = "riscv64", not(feature = "lat-trace")))]
-    unsafe { core::arch::asm!("csrs sstatus, {0}", in(reg) t & azos_arch::cpu::SSTATUS_SIE, options(nostack)) };
-    #[cfg(all(target_arch = "aarch64", not(feature = "lat-trace")))]
-    unsafe { core::arch::asm!("msr DAIF, {0}", in(reg) t, options(nostack, preserves_flags)) };
-    #[cfg(any(feature = "lat-trace", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-    {
+    if cfg!(feature = "lat-trace") {
         use azos_arch_api::Interrupts;
         ARCH.restore(azos_arch_api::InterruptState(t as u64));
+    } else {
+        ARCH.irq_unmask(t)
     }
 }
 

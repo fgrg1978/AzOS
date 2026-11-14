@@ -60,6 +60,9 @@ impl azos_arch_api::ArchPlatform for Arch {
     }
     fn user_root_word(&self, root_phys: usize, asid: u16) -> usize { mmu::make_satp(root_phys, asid) }
     fn install_user_root_local(&self, _word: usize) {}
+    fn irq_token_enabled(&self, _token: u64) -> bool { true }
+    fn irq_mask(&self) -> usize { 0 }
+    fn irq_unmask(&self, _token: usize) {}
     type UserAccess = ();
     fn user_access(&self) {}
 }

@@ -8,6 +8,26 @@ use crate::api_impl::Riscv64;
 use azos_arch_api::{ArchPlatform, Mmu};
 
 impl ArchPlatform for Riscv64 {
+    #[inline(always)]
+    fn irq_token_enabled(&self, token: u64) -> bool {
+        token & crate::cpu::SSTATUS_SIE as u64 != 0
+    }
+
+    #[inline(always)]
+    fn irq_mask(&self) -> usize {
+        let t: usize;
+        // SAFETY: clears `sstatus.SIE` and returns the old word; no `nomem`, so
+        // the caller's accesses stay inside the window.
+        unsafe { core::arch::asm!("csrrci {0}, sstatus, 2", out(reg) t, options(nostack)) };
+        t
+    }
+
+    #[inline(always)]
+    fn irq_unmask(&self, token: usize) {
+        // SAFETY: sets `sstatus.SIE` back only when the token had it.
+        unsafe { core::arch::asm!("csrs sstatus, {0}", in(reg) token & crate::cpu::SSTATUS_SIE, options(nostack)) };
+    }
+
     /// RISC-V instruction fetch is made coherent by `fence.i` (Zifencei), not
     /// by data-cache maintenance.
     #[inline]

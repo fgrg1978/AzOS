@@ -385,6 +385,19 @@ impl Drop for UserAccess {
 }
 
 impl ArchPlatform for X86_64 {
+    #[inline(always)]
+    fn irq_token_enabled(&self, token: u64) -> bool {
+        token & cpu::RFLAGS_IF != 0
+    }
+    /// `disable_all` itself: `pushfq; cli` is already the short form.
+    #[inline(always)]
+    fn irq_mask(&self) -> usize {
+        self.disable_all().0 as usize
+    }
+    #[inline(always)]
+    fn irq_unmask(&self, token: usize) {
+        self.restore(InterruptState(token as u64))
+    }
     fn pt_tag_leaf(&self, word: u64) -> u64 {
         mmu::ptwin::tag(word)
     }

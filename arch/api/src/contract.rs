@@ -138,6 +138,23 @@ pub trait ArchPlatform: Send + Sync {
     /// Close a window [`Self::pt_window_open`] opened.
     fn pt_window_close(&self, _saved: u64) {}
 
+    /// Does `token` (an [`crate::InterruptState`] word, or the token of
+    /// [`Self::irq_mask`]) say interrupts were enabled? riscv64 `sstatus.SIE`
+    /// set, aarch64 `DAIF.I` clear, x86_64 `RFLAGS.IF` set.
+    fn irq_token_enabled(&self, token: u64) -> bool;
+
+    /// Mask interrupts with the fewest instructions the ISA has (riscv64
+    /// `csrrci`, aarch64 `mrs` + `msr DAIFSet`, IRQ and FIQ), returning the
+    /// previous word for [`Self::irq_unmask`]. The asm has no `nomem`, so the
+    /// compiler keeps the caller's memory accesses inside the window. No
+    /// latency-trace hook: a caller that needs one uses `disable_all`.
+    fn irq_mask(&self) -> usize;
+
+    /// Undo [`Self::irq_mask`], with interrupts still masked: put back the
+    /// enable bit `token` had (riscv64 `csrs` of `SIE`, aarch64 the whole
+    /// `DAIF`).
+    fn irq_unmask(&self, token: usize);
+
     /// RAII window during which the kernel may touch user memory (riscv64
     /// `sstatus.SUM`, aarch64 `PSTATE.PAN` clear, x86 `stac`/`clac`).
     type UserAccess;
