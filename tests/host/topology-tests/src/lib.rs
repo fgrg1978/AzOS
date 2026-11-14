@@ -40,6 +40,41 @@ extern crate topology_seed_test_drivers as azos_drv_irqchip;
 const AUTORUN_DRIVETRAIN: bool =
     azos_topology::builder::DRIVETRAIN && !cfg!(feature = "flight-tool-drivetrain");
 
+/// How many rows the built-in topology declares, from the facts the builder
+/// reads: 26 with every optional row of a robot build (28 with the IPC
+/// canary's `VSSRV.ELF`/`EPSRV.ELF`), less each row this configuration leaves
+/// out and plus each opt-in row it adds.
+#[cfg(test)]
+fn default_tasks_len() -> usize {
+    (if cfg!(feature = "ipc-endpoint-canary") { 28 } else { 26 })
+        - !azos_topology::builder::COMPANION_LINK_ROW as usize
+        - !azos_topology::builder::REFLEX_ROW as usize
+        - !azos_topology::builder::COMPCLI_ROW as usize
+        - !azos_topology::builder::FLIGHT_ROW as usize
+        - !azos_topology::builder::BEHAVIOR_ROW as usize
+        - 2 * !azos_topology::builder::PKGD_ROW as usize
+        - !azos_topology::builder::INADRV_ROW as usize
+        - !azos_topology::builder::BUZZDRV_ROW as usize
+        + cfg!(feature = "lx-server") as usize
+        + azos_topology::builder::LXHELLO_ROW as usize
+        + azos_topology::builder::BUSYBOX_ROW as usize
+        + azos_topology::builder::COMPMGR_ROW as usize
+        + azos_topology::builder::COMPOSITOR_ROW as usize
+        + azos_topology::builder::ZENOH_GW_ROW as usize
+        + azos_topology::builder::PTPD_ROW as usize
+        + azos_topology::builder::AUDIOD_ROW as usize
+        + azos_topology::builder::RPCQUIC_ROW as usize
+        + azos_topology::builder::MCP_BRIDGE_ROW as usize
+        + azos_topology::builder::SSHD_ROW as usize
+        + azos_topology::builder::LOGIND_ROW as usize
+        + azos_topology::builder::VMMD_ROW as usize
+        + azos_topology::builder::INPUTD_ROW as usize
+        + azos_topology::builder::EXT4D_ROW as usize
+        + azos_limits::USERSPACE_RG as usize
+        + azos_limits::USERSPACE_FD as usize
+        + azos_limits::USERSPACE_KIBI as usize
+}
+
 // The component manager's tree and failure-contract table
 // (`userspace/services/compmgr`), pulled in to check the table against the
 // endpoints this topology serves.
@@ -1894,52 +1929,7 @@ mod builder_tests {
     #[test]
     fn default_topology_has_supervisor_and_the_robots_companion_link() {
         let t = default_minimal();
-        // supervisor, companion_link, autorun (P1 cap-seed migration entry —
-        // see `default_topology_has_autorun_motor_grants` below).
-        // 5: supervisor, companion_link, autorun, the
-        // `VSSRV.ELF` benchmark server (a `fork()`ed peer can never be
-        // addressed by capability) and the
-        // `EPSRV.ELF` row — the first named after an IMAGE, which is how a
-        // spawned process gets any capability at all.
-        // +3: the unconditional board service registry rows
-        // (`GPIODRV.ELF`/`REFLEX.ELF`/`COMPCLI.ELF`) — an
-        // ELF ships on a board volume iff the topology declares a service it
-        // provides. See `crates/core/topology/src/builder.rs`'s
-        // `TASK_GPIODRV_IMAGE` block comment.
-        // +3: the ring-3 ML service (MLSRV.ELF) and the ring-3
-        // driver rows (BUZZDRV.ELF/INADRV.ELF).
-        // +1 with the Terminal object: the terminal server (TERMD.ELF).
-        // +1 with the Names object: the name server (NAMESD.ELF).
-        // +2 with the Decisions object: the decision server and its tool
-        // (DECISD.ELF, WHY.ELF).
-        // +2 with the Packages object: the installer and its tool
-        // (PKGD.ELF, PKG.ELF).
-        // +1 with transparent RPC: the RPC server (RPCSRV.ELF).
-        // +1 with the structured kernel log: its sink (LOGD.ELF).
-        assert_eq!(t.tasks_len(), if cfg!(feature = "ipc-endpoint-canary") { 28 } else { 26 }
-            - !azos_topology::builder::COMPANION_LINK_ROW as usize
-            - !azos_topology::builder::COMPCLI_ROW as usize
-            - 2 * !azos_topology::builder::PKGD_ROW as usize
-            - !azos_topology::builder::INADRV_ROW as usize
-            - !azos_topology::builder::BUZZDRV_ROW as usize
-            + cfg!(feature = "lx-server") as usize
-            + azos_topology::builder::LXHELLO_ROW as usize
-            + azos_topology::builder::BUSYBOX_ROW as usize
-            + azos_topology::builder::COMPMGR_ROW as usize
-            + azos_topology::builder::COMPOSITOR_ROW as usize
-            + azos_topology::builder::ZENOH_GW_ROW as usize
-            + azos_topology::builder::PTPD_ROW as usize
-            + azos_topology::builder::AUDIOD_ROW as usize
-            + azos_topology::builder::RPCQUIC_ROW as usize
-            + azos_topology::builder::MCP_BRIDGE_ROW as usize
-            + azos_topology::builder::SSHD_ROW as usize
-            + azos_topology::builder::LOGIND_ROW as usize
-            + azos_topology::builder::VMMD_ROW as usize
-            + azos_topology::builder::INPUTD_ROW as usize
-            + azos_topology::builder::EXT4D_ROW as usize
-            + azos_limits::USERSPACE_RG as usize
-            + azos_limits::USERSPACE_FD as usize
-            + azos_limits::USERSPACE_KIBI as usize); // +1 per ported program (Kconfig USERSPACE_RG, USERSPACE_FD, USERSPACE_KIBI); +1 with Kconfig INPUTD: INPUTD.ELF; +1 with Kconfig HV: VMMD.ELF; +1 with Kconfig MCP_BRIDGE: MCPD.ELF; +1 with Kconfig SSHD: SSHD.ELF; +1 with Kconfig CONSOLE_LOGIN: LOGIND.ELF; +1 with Kconfig PTPD: PTPD.ELF; +1 with Kconfig AUDIOD: AUDIOD.ELF; +1 with Kconfig RPC_QUIC: RPCQUIC.ELF; +1 with Kconfig ZENOH_GW: ZENOHD.ELF; +1 with Kconfig USERSPACE_COMPMGR: COMPMGR.ELF; +3 for the shell stack: SH.ELF, TOOLBOX.ELF, POWER; +4: FLIGHT/BEHAVIOR/CONFIG/OTA.ELF; -1 per driver placed in the kernel; +1 under lx-server: LXSRV.ELF; +1 for the Linux test row (gate only); +1: TRACECTL.ELF
+        assert_eq!(t.tasks_len(), crate::default_tasks_len());
         let supervisor = t
             .find_task(&MaybeStr::from_bytes(b"supervisor"))
             .expect("supervisor present");
@@ -1952,9 +1942,8 @@ mod builder_tests {
         }
     }
 
-    /// The board service registry: the three
-    /// real board programs get their own topology row, unconditionally (no
-    /// feature gate), each carrying zero capabilities — the grant still
+    /// The board service registry: each real board program the volume carries
+    /// gets its own topology row (Kconfig `USERSPACE_<IMAGE>`), each carrying zero capabilities — the grant still
     /// flows through the generic `autorun` row until the kernel-side P1
     /// name→spawn wiring lands. This is the row `tools/image/gen_board_manifest.py`
     /// (via the `board_elfs` binary in this crate) reads to build the
@@ -1993,7 +1982,15 @@ mod builder_tests {
             azos_topology::builder::COMPCLI_ROW,
             "the companion client's row follows USERSPACE_COMPCLI"
         );
-        let mut names = vec![&b"GPIODRV.ELF"[..], &b"REFLEX.ELF"[..]];
+        assert_eq!(
+            t.find_task(&MaybeStr::from_bytes(b"REFLEX.ELF")).is_some(),
+            azos_topology::builder::REFLEX_ROW,
+            "the reflex program's row follows USERSPACE_REFLEX"
+        );
+        let mut names = vec![&b"GPIODRV.ELF"[..]];
+        if azos_topology::builder::REFLEX_ROW {
+            names.push(b"REFLEX.ELF");
+        }
         if azos_topology::builder::COMPCLI_ROW {
             names.push(b"COMPCLI.ELF");
         }
@@ -2332,49 +2329,7 @@ mod state_tests {
         // get() now returns the loaded topology.
         let t = get().expect("post-init get must yield topology");
         assert_eq!(t.classes_len(), 6);
-        // supervisor, companion_link, autorun (P1 cap-seed migration entry).
-        // 5: supervisor, companion_link, autorun, the
-        // `VSSRV.ELF` benchmark server (a `fork()`ed peer can never be
-        // addressed by capability) and the
-        // `EPSRV.ELF` row — the first named after an IMAGE, which is how a
-        // spawned process gets any capability at all.
-        // +3: the unconditional board service registry rows
-        // (`GPIODRV.ELF`/`REFLEX.ELF`/`COMPCLI.ELF`) — an
-        // ELF ships on a board volume iff the topology declares a service it
-        // provides. See `crates/core/topology/src/builder.rs`'s
-        // `TASK_GPIODRV_IMAGE` block comment.
-        // +3: the ring-3 ML service (MLSRV.ELF) and the ring-3
-        // driver rows (BUZZDRV.ELF/INADRV.ELF).
-        // +1 with the Terminal object: the terminal server (TERMD.ELF).
-        // +1 with the Names object: the name server (NAMESD.ELF).
-        // +2 with the Decisions object: the decision server and its tool
-        // (DECISD.ELF, WHY.ELF).
-        // +1 with transparent RPC: the RPC server (RPCSRV.ELF).
-        // +1 with the structured kernel log: its sink (LOGD.ELF).
-        assert_eq!(t.tasks_len(), if cfg!(feature = "ipc-endpoint-canary") { 28 } else { 26 }
-            - !azos_topology::builder::COMPANION_LINK_ROW as usize
-            - !azos_topology::builder::COMPCLI_ROW as usize
-            - 2 * !azos_topology::builder::PKGD_ROW as usize
-            - !azos_topology::builder::INADRV_ROW as usize
-            - !azos_topology::builder::BUZZDRV_ROW as usize
-            + cfg!(feature = "lx-server") as usize
-            + azos_topology::builder::LXHELLO_ROW as usize
-            + azos_topology::builder::BUSYBOX_ROW as usize
-            + azos_topology::builder::COMPMGR_ROW as usize
-            + azos_topology::builder::COMPOSITOR_ROW as usize
-            + azos_topology::builder::ZENOH_GW_ROW as usize
-            + azos_topology::builder::PTPD_ROW as usize
-            + azos_topology::builder::AUDIOD_ROW as usize
-            + azos_topology::builder::RPCQUIC_ROW as usize
-            + azos_topology::builder::MCP_BRIDGE_ROW as usize
-            + azos_topology::builder::SSHD_ROW as usize
-            + azos_topology::builder::LOGIND_ROW as usize
-            + azos_topology::builder::VMMD_ROW as usize
-            + azos_topology::builder::INPUTD_ROW as usize
-            + azos_topology::builder::EXT4D_ROW as usize
-            + azos_limits::USERSPACE_RG as usize
-            + azos_limits::USERSPACE_FD as usize
-            + azos_limits::USERSPACE_KIBI as usize); // +1 per ported program (Kconfig USERSPACE_RG, USERSPACE_FD, USERSPACE_KIBI); +1 with Kconfig INPUTD: INPUTD.ELF; +1 with Kconfig HV: VMMD.ELF; +1 with Kconfig MCP_BRIDGE: MCPD.ELF; +1 with Kconfig SSHD: SSHD.ELF; +1 with Kconfig CONSOLE_LOGIN: LOGIND.ELF; +1 with Kconfig PTPD: PTPD.ELF; +1 with Kconfig AUDIOD: AUDIOD.ELF; +1 with Kconfig RPC_QUIC: RPCQUIC.ELF; +1 with Kconfig ZENOH_GW: ZENOHD.ELF; +1 with Kconfig USERSPACE_COMPMGR: COMPMGR.ELF; +3 for the shell stack: SH.ELF, TOOLBOX.ELF, POWER; +4: FLIGHT/BEHAVIOR/CONFIG/OTA.ELF; -1 per driver placed in the kernel; +1 under lx-server: LXSRV.ELF; +1 for the Linux test row (gate only); +1: TRACECTL.ELF
+        assert_eq!(t.tasks_len(), crate::default_tasks_len());
 
         // A second init must fail with AlreadyInit, by either path, and
         // `init_with` must not run its fill on a slot it does not hold.
@@ -2387,48 +2342,7 @@ mod state_tests {
 
         // get() still returns the originally-loaded topology.
         let t = get().expect("topology still installed");
-        // 5: supervisor, companion_link, autorun, the
-        // `VSSRV.ELF` benchmark server (a `fork()`ed peer can never be
-        // addressed by capability) and the
-        // `EPSRV.ELF` row — the first named after an IMAGE, which is how a
-        // spawned process gets any capability at all.
-        // +3: the unconditional board service registry rows
-        // (`GPIODRV.ELF`/`REFLEX.ELF`/`COMPCLI.ELF`) — an
-        // ELF ships on a board volume iff the topology declares a service it
-        // provides. See `crates/core/topology/src/builder.rs`'s
-        // `TASK_GPIODRV_IMAGE` block comment.
-        // +3: the ring-3 ML service (MLSRV.ELF) and the ring-3
-        // driver rows (BUZZDRV.ELF/INADRV.ELF).
-        // +1 with the Terminal object: the terminal server (TERMD.ELF).
-        // +1 with the Names object: the name server (NAMESD.ELF).
-        // +2 with the Decisions object: the decision server and its tool
-        // (DECISD.ELF, WHY.ELF).
-        // +1 with transparent RPC: the RPC server (RPCSRV.ELF).
-        // +1 with the structured kernel log: its sink (LOGD.ELF).
-        assert_eq!(t.tasks_len(), if cfg!(feature = "ipc-endpoint-canary") { 28 } else { 26 }
-            - !azos_topology::builder::COMPANION_LINK_ROW as usize
-            - !azos_topology::builder::COMPCLI_ROW as usize
-            - 2 * !azos_topology::builder::PKGD_ROW as usize
-            - !azos_topology::builder::INADRV_ROW as usize
-            - !azos_topology::builder::BUZZDRV_ROW as usize
-            + cfg!(feature = "lx-server") as usize
-            + azos_topology::builder::LXHELLO_ROW as usize
-            + azos_topology::builder::BUSYBOX_ROW as usize
-            + azos_topology::builder::COMPMGR_ROW as usize
-            + azos_topology::builder::COMPOSITOR_ROW as usize
-            + azos_topology::builder::ZENOH_GW_ROW as usize
-            + azos_topology::builder::PTPD_ROW as usize
-            + azos_topology::builder::AUDIOD_ROW as usize
-            + azos_topology::builder::RPCQUIC_ROW as usize
-            + azos_topology::builder::MCP_BRIDGE_ROW as usize
-            + azos_topology::builder::SSHD_ROW as usize
-            + azos_topology::builder::LOGIND_ROW as usize
-            + azos_topology::builder::VMMD_ROW as usize
-            + azos_topology::builder::INPUTD_ROW as usize
-            + azos_topology::builder::EXT4D_ROW as usize
-            + azos_limits::USERSPACE_RG as usize
-            + azos_limits::USERSPACE_FD as usize
-            + azos_limits::USERSPACE_KIBI as usize); // +1 per ported program (Kconfig USERSPACE_RG, USERSPACE_FD, USERSPACE_KIBI); +1 with Kconfig INPUTD: INPUTD.ELF; +1 with Kconfig HV: VMMD.ELF; +1 with Kconfig MCP_BRIDGE: MCPD.ELF; +1 with Kconfig SSHD: SSHD.ELF; +1 with Kconfig CONSOLE_LOGIN: LOGIND.ELF; +1 with Kconfig PTPD: PTPD.ELF; +1 with Kconfig AUDIOD: AUDIOD.ELF; +1 with Kconfig RPC_QUIC: RPCQUIC.ELF; +1 with Kconfig ZENOH_GW: ZENOHD.ELF; +1 with Kconfig USERSPACE_COMPMGR: COMPMGR.ELF; +3 for the shell stack: SH.ELF, TOOLBOX.ELF, POWER; +4: FLIGHT/BEHAVIOR/CONFIG/OTA.ELF; -1 per driver placed in the kernel; +1 under lx-server: LXSRV.ELF; +1 for the Linux test row (gate only); +1: TRACECTL.ELF
+        assert_eq!(t.tasks_len(), crate::default_tasks_len());
     }
 
     /// The kernel installs `fill_default_minimal` in place
@@ -3852,12 +3766,13 @@ mod row_sched_tests {
         assert_eq!(applied(&t, b"autorun"), ("soft_rt".into(), 16, 16));
         // The three board programs: best_effort at the service number, 24,
         // declared as such (no row relies on the clamp).
-        let mut boards = vec![&b"GPIODRV.ELF"[..], b"REFLEX.ELF"];
-        if azos_topology::builder::COMPCLI_ROW {
-            boards.push(b"COMPCLI.ELF");
-        }
-        for n in boards {
-            assert_eq!(applied(&t, n), ("best_effort".into(), 24, 24));
+        use azos_topology::builder::{BEHAVIOR_ROW, COMPCLI_ROW, FLIGHT_ROW, REFLEX_ROW};
+        for (n, present) in [(&b"GPIODRV.ELF"[..], true), (b"REFLEX.ELF", REFLEX_ROW), (b"COMPCLI.ELF", COMPCLI_ROW)] {
+            if present {
+                assert_eq!(applied(&t, n), ("best_effort".into(), 24, 24));
+            } else {
+                assert_eq!(t.row_sched(n), RowSched::NoRow, "{:?} is not this domain's", core::str::from_utf8(n));
+            }
         }
         // The ML service: soft_rt at the default 16; it runs at the behavior
         // task's 14 only by donation, while the loop waits on it.
@@ -3880,13 +3795,20 @@ mod row_sched_tests {
         assert_eq!(applied(&t, b"TERMD.ELF"), ("best_effort".into(), 25, 25));
         assert_eq!(applied(&t, b"NAMESD.ELF"), ("best_effort".into(), 24, 24));
         assert_eq!(applied(&t, b"SH.ELF"), ("session".into(), sh, sh));
-        for n in [&b"TOOLBOX.ELF"[..], b"POWER.ELF", b"FLIGHT.ELF", b"BEHAVIOR.ELF", b"CONFIG.ELF", b"OTA.ELF"] {
-            assert_eq!(applied(&t, n), ("best_effort".into(), tool, tool));
+        for (n, present) in [(&b"TOOLBOX.ELF"[..], true), (b"POWER.ELF", true), (b"FLIGHT.ELF", FLIGHT_ROW),
+                             (b"BEHAVIOR.ELF", BEHAVIOR_ROW), (b"CONFIG.ELF", true), (b"OTA.ELF", true)] {
+            if present {
+                assert_eq!(applied(&t, n), ("best_effort".into(), tool, tool));
+            } else {
+                assert_eq!(t.row_sched(n), RowSched::NoRow, "{:?} is not this domain's", core::str::from_utf8(n));
+            }
         }
         // Rows that name no task the kernel creates; resolved all the same.
         assert_eq!(applied(&t, b"supervisor"), ("safety_critical".into(), 0, 0));
         if azos_topology::builder::COMPANION_LINK_ROW {
             assert_eq!(applied(&t, b"companion_link"), ("best_effort".into(), 24, 24));
+        } else {
+            assert_eq!(t.row_sched(b"companion_link"), RowSched::NoRow, "the companion link is the robot extension's");
         }
         // Gate-only rows: the servers of `autorun` (16), one above it.
         #[cfg(feature = "ipc-endpoint-canary")]
@@ -5222,8 +5144,17 @@ mod launch_cap_tests {
         use azos_abi::cap::CapPerms;
         let topo = default_minimal();
         let sh = topo.find_task(&MaybeStr::from_bytes(b"SH.ELF")).expect("SH.ELF row");
-        for img in [&b"FLIGHT.ELF"[..], b"BEHAVIOR.ELF", b"CONFIG.ELF", b"OTA.ELF"] {
-            let row = topo.find_task(&MaybeStr::from_bytes(img)).expect("family tool row");
+        use azos_topology::builder::{BEHAVIOR_ROW, FLIGHT_ROW};
+        for (img, present) in [(&b"FLIGHT.ELF"[..], FLIGHT_ROW), (b"BEHAVIOR.ELF", BEHAVIOR_ROW), (b"CONFIG.ELF", true), (b"OTA.ELF", true)] {
+            let row = topo.find_task(&MaybeStr::from_bytes(img));
+            assert_eq!(row.is_some(), present, "{:?}: a family tool's row follows its USERSPACE_ option", core::str::from_utf8(img));
+            // The shell's launch list is fixed: it names all four tools in every domain.
+            let launches = topo.caps_of(sh).iter()
+                .any(|c| c.kind == CapKind::Node && c.target == MaybeStr::from_bytes(img));
+            assert_eq!(launches, !azos_limits::CONSOLE_LOCKDOWN);
+            let Some(row) = row else {
+                continue;
+            };
             assert!(!row.start, "{:?} is started by the kernel", core::str::from_utf8(img));
             let caps = topo.caps_of(row);
             let want_perms = if cfg!(feature = "family-cap-canary") { CapPerms::READ } else { CapPerms::RW };
@@ -5254,9 +5185,6 @@ mod launch_cap_tests {
                 assert_eq!((caps[0].kind, caps[0].perms), (CapKind::Endpoint, want_perms));
                 assert_eq!(caps[0].target, MaybeStr::from_bytes(name));
             }
-            let launches = topo.caps_of(sh).iter()
-                .any(|c| c.kind == CapKind::Node && c.target == MaybeStr::from_bytes(img));
-            assert_eq!(launches, !azos_limits::CONSOLE_LOCKDOWN);
         }
         let autorun = topo.find_task(&MaybeStr::from_bytes(b"autorun")).expect("autorun row");
         let autorun_motors = topo.caps_of(autorun).iter().any(|c| c.kind == CapKind::Endpoint && c.target.as_str().starts_with("motor."));

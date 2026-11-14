@@ -148,6 +148,15 @@ pub const COMPANION_LINK_ROW: bool = azos_limits::USE_ROBOT;
 /// Does the topology declare the companion client's row? Whenever the volume carries
 /// `COMPCLI.ELF` (Kconfig `USERSPACE_COMPCLI`, on with the robot extension).
 pub const COMPCLI_ROW: bool = azos_limits::USERSPACE_COMPCLI;
+/// Does the topology declare the reflex program's row? Whenever the volume carries
+/// `REFLEX.ELF` (Kconfig `USERSPACE_REFLEX`, which exists only with the robot extension).
+pub const REFLEX_ROW: bool = azos_limits::USERSPACE_REFLEX;
+/// Does the topology declare the flight tool's row? Whenever the volume carries
+/// `FLIGHT.ELF` (Kconfig `USERSPACE_FLIGHT`, which exists only with the robot extension).
+pub const FLIGHT_ROW: bool = azos_limits::USERSPACE_FLIGHT;
+/// Does the topology declare the behavior tool's row? Whenever the volume carries
+/// `BEHAVIOR.ELF` (Kconfig `USERSPACE_BEHAVIOR`, which exists only with the robot extension).
+pub const BEHAVIOR_ROW: bool = azos_limits::USERSPACE_BEHAVIOR;
 /// The buzzer ring-3 host's image, the name of its row.
 pub const TASK_BUZZDRV_IMAGE: &[u8] = b"BUZZDRV.ELF";
 /// Does this topology declare the buzzer's ring-3 host? Whenever the volume
@@ -1456,7 +1465,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         #[cfg(feature = "ring3-driver-start")]
         topo.set_last_task_start(true);
     }
-    if azos_limits::USERSPACE_REFLEX {
+    if REFLEX_ROW {
         topo.push_task(MaybeStr::from_bytes(TASK_REFLEX_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), SERVICE_PRIORITY, &[])
             .expect("default_minimal_topology: REFLEX.ELF push failed");
     }
@@ -1830,8 +1839,8 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // family's typed call on every call, and the shell holds only the right
     // to start them, not under `CONSOLE_LOCKDOWN`.
     for (image, caps, shipped) in [
-        (TASK_FLIGHT_IMAGE, FLIGHT_CAPS, azos_limits::USERSPACE_FLIGHT),
-        (TASK_BEHAVIOR_IMAGE, BEHAVIOR_CAPS, azos_limits::USERSPACE_BEHAVIOR),
+        (TASK_FLIGHT_IMAGE, FLIGHT_CAPS, FLIGHT_ROW),
+        (TASK_BEHAVIOR_IMAGE, BEHAVIOR_CAPS, BEHAVIOR_ROW),
         (TASK_CONFIG_IMAGE, CONFIG_CAPS, azos_limits::USERSPACE_CONFIG),
         (TASK_OTA_IMAGE, OTA_CAPS, azos_limits::USERSPACE_OTA),
     ] {
@@ -4330,12 +4339,12 @@ mod tests {
     fn default_minimal_is_well_formed() {
         let topo = default_minimal();
         assert_eq!(topo.classes_len(), 6);
-        // supervisor, companion_link, autorun (P1 migration seed), the three
-        // unconditional board service rows (GPIODRV.ELF/REFLEX.ELF/
-        // COMPCLI.ELF — see the block comment above `TASK_GPIODRV_IMAGE`),
+        // supervisor, companion_link, autorun (P1 migration seed), the
+        // board service rows (GPIODRV.ELF/REFLEX.ELF/COMPCLI.ELF — see the
+        // block comment above `TASK_GPIODRV_IMAGE`),
         // the ML service (MLSRV.ELF) and the two ring-3 driver rows
         // (BUZZDRV.ELF/INADRV.ELF).
-        assert_eq!(topo.tasks_len(), 9 - !COMPANION_LINK_ROW as usize - !COMPCLI_ROW as usize);
+        assert_eq!(topo.tasks_len(), 9 - !COMPANION_LINK_ROW as usize - !REFLEX_ROW as usize - !COMPCLI_ROW as usize);
         assert!(topo.admission_check().is_ok());
 
         // Budgets sum to exactly 100.
