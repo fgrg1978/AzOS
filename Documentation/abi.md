@@ -687,12 +687,17 @@ Source: `crates/core/abi/src/vdso.rs`, `crates/core/mm/src/vdso.rs`,
 
 ## ABI version
 
-`ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 6: version 3's table (version
+`ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 7: version 3's table (version
 2's, with the descriptor-form `SYS_IPC_ACCEPT` reading `a1` as flags) with the
-native statuses (4), native sockets (5) and the typed native calls (6: the stop
+native statuses (4), native sockets (5), the typed native calls (6: the stop
 reason, the exit note, the startup roles, the native file and memory words,
-`Cap<Thread>`). It versions the syscall surface; the statuses have their own
-`STATUS_VERSION`, and the io_ring page its `IO_RING_VERSION` (4). A program and a kernel compare it at two places:
+`Cap<Thread>`) and the refused unread words (7: the unused descriptor fields
+of `SYS_INVOKE`, a sent badge, a handle word past 32 bits, `DOMAIN_WAIT`'s
+`TimedOut`, `DOMAIN_CHILD_CAP` and `DOMAIN_SUP_GIVE_UP` in `CLASS_ADMIN`, and
+the tolerant exit note and stat record). It versions the syscall surface; the
+statuses have their own `STATUS_VERSION`, and the io_ring page its
+`IO_RING_VERSION` (6: an entry with an unnamed flag bit or a field its opcode
+does not read is refused). A program and a kernel compare it at two places:
 
 - **The loader.** `libsys` embeds an ELF note `.note.azos.abi` (name `AZOS`,
   type `ABI_NOTE_TYPE` = 1, the version as a 4-byte descriptor). The kernel's

@@ -641,6 +641,7 @@ submission entries, advances `sq_tail`, and calls `SYS_RING_ENTER(a0 = handle)`
 | `VERSION` 3604 | 4 | `IO_RING_VERSION` (3), written at setup; `libsys::ring::setup` refuses a page that carries another (`RingError::Abi`) |
 | `VERSION` 3604 | 4 | `IO_RING_VERSION` (4), written at setup; `libsys::ioring::Ring::open` refuses a page that carries another |
 | `DEADLINE` 3608 | 8 | the absolute deadline (`ClockId::MONO` nanoseconds, 0 = none) the entries of a pass are held to; ring 3 writes it (`Ring::set_deadline`) before it publishes `sq_tail`, the kernel reads it once per pass |
+| `VERSION` 3604 | 4 | `IO_RING_VERSION` (6), written at setup; `libsys::ring::setup` refuses a page that carries another (`RingError::Abi`) |
 
 **Submission entry (32 bytes):** `opcode` u16 at 0, `flags` u16 at 2,
 `param0` u32 at 4, `param1` u32 at 8, `param2` u32 at 12, `addr` u16 at 16,

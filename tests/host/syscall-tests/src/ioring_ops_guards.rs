@@ -282,9 +282,9 @@ fn the_kernel_writes_the_layout_version_at_setup() {
     let mut word = [0u8; 4];
     assert!(azos_sched::copy_from_user(word.as_mut_ptr(), va + azos_abi::io_ring::VERSION, 4));
     assert_eq!(u32::from_le_bytes(word), azos_abi::io_ring::IO_RING_VERSION);
-    assert_eq!(u32::from_le_bytes(word), 5, "today's layout is version 5 (the deadline word after the version)");
+    assert_eq!(u32::from_le_bytes(word), 6, "today's layout is version 6 (the deadline word after the version; an entry's unread fields are refused)");
     // The kernel's own view of the same page agrees.
-    assert_eq!(unsafe { (*ring).version.load(Ordering::Acquire) }, 5);
+    assert_eq!(unsafe { (*ring).version.load(Ordering::Acquire) }, 6);
     assert_eq!(unsafe { (*ring).deadline.load(Ordering::Acquire) }, 0, "no pass deadline until ring 3 writes one");
     assert_eq!(sys_ioring_destroy_typed(cap), 0);
 }

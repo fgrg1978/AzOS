@@ -89,7 +89,12 @@ pub mod vdso;
 /// than 0, `DOMAIN_WAIT` answers an `exit_note::ExitNote`, `SpawnReq` 4 lends
 /// by role, the file and memory calls take `fs::OpenFlags`, `mem::Prot` and
 /// `mem::MapFlags` and answer an `fs::Stat`, and `SYS_THREAD_CREATE` answers
-/// the `Cap<Thread>` that `SYS_IPC_REPLY_DELEGATE` takes. It versions the
+/// the `Cap<Thread>` that `SYS_IPC_REPLY_DELEGATE` takes. Version 7 refuses
+/// the words no call reads (a `SYS_INVOKE` descriptor's flags, badge,
+/// deadline and clock; a sent badge; a handle word past 32 bits), answers
+/// `TimedOut` from `DOMAIN_WAIT` for a child not yet ended, moves
+/// `DOMAIN_CHILD_CAP` and `DOMAIN_SUP_GIVE_UP` to `CLASS_ADMIN`, and decodes
+/// every exit note and stat record (`Other`). It versions the
 /// syscall surface; the result codes are versioned by
 /// `error::STATUS_VERSION` alone. Three places read it, and a mismatch is
 /// refused at each:
@@ -103,7 +108,7 @@ pub mod vdso;
 ///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` compares it with
 ///    the version the program was built against.
 ///  * **`RobotInfo`.** The firmware version in `types::RobotInfo`.
-pub const ABI_VERSION: u32 = 6;
+pub const ABI_VERSION: u32 = 7;
 
 /// The note type of the `.note.azos.abi` ELF note (name `AZOS`).
 pub const ABI_NOTE_TYPE: u32 = 1;

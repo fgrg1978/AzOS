@@ -38,7 +38,7 @@ pub const DEADLINE: usize = 3608;
 /// The layout word the kernel writes at setup. Bump it with any change to
 /// an offset, to the SQE/CQE layout or to what an opcode means. Ring 3
 /// refuses a page that carries another one (`libsys::ioring::Ring::open`).
-pub const IO_RING_VERSION: u32 = 5;
+pub const IO_RING_VERSION: u32 = 6;
 /// SQ entries.
 pub const SQ_SIZE: u32 = 32;
 /// CQ entries.

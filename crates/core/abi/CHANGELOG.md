@@ -2,8 +2,8 @@
 
 Changes to the ABI crate (`crates/core/abi`), in the format of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no tagged
-releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 6 and
-`IO_RING_VERSION` (`crates/core/abi/src/io_ring.rs`) is 5. The tree-wide
+releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 7 and
+`IO_RING_VERSION` (`crates/core/abi/src/io_ring.rs`) is 6. The tree-wide
 changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ## [Unreleased]
@@ -86,6 +86,34 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Changed
 
+- `ABI_VERSION` 7, `IO_RING_VERSION` 6: words no call reads are refused, and
+  a decoder keeps what it does not name. The version is compared for
+  equality, so a 6 image, which may leave those words set, is refused rather
+  than turned away call by call.
+  - `SYS_INVOKE`'s descriptor form refuses a `MsgDesc` with flags, a badge, a
+    deadline or a clock id (`Invalid`); `SYS_IPC_CALL` and `SYS_IPC_REPLY`
+    refuse a sent badge, as they refuse `MSG_BADGED` and `MSG_MORE`.
+  - An io_ring entry with a flag bit outside `SQE_F_KNOWN`, or a non-zero
+    field its opcode does not read (`io_ring::sqe_fields`, the table of the
+    fields each opcode reads), is refused with `Invalid` and `CQE_F_REFUSED`.
+  - `SYS_PORT_WAIT`'s handle and `PORT_BIND`'s handle sources are `CapStale`
+    for a word past 32 bits.
+  - `DOMAIN_WAIT` answers `TimedOut` for a child that has not ended (it
+    answered `-1`); `call_error::WaitError::Pending` is `TimedOut`.
+  - `DOMAIN_SUP_GIVE_UP` is 0x5433 and `DOMAIN_CHILD_CAP` 0x5436, both
+    `CLASS_ADMIN` (they act on another task); their `CLASS_CTL` numbers are
+    in `RETIRED_OPS`. `DOMAIN_CHILD_CAP` is `Invalid` for a caller that hosts
+    no foreign program (a Linux task, or a thread with a foreign entry), goes
+    to the child's parent alone, and mints a Domain's handle once (`Denied`
+    after it or after a `SPAWN_F_DOMAIN_CAP` spawn's).
+  - `exit_note::ExitNote::from_word` / `from_code` and `fs::Stat::from_bytes`
+    are total: a word this ABI does not name is `ExitNote::Other` or
+    `fs::NodeKind::Other`, kept whole, and a stat rights bit outside
+    `READ | WRITE` is dropped. `ExitNote`, `FaultKind`, `BreachKind`,
+    `LimitKind` and `NodeKind` are `#[non_exhaustive]`; `NodeKind::word` is
+    its record word.
+  - `CAP_TYPED_SYSCALLS` adds `SYS_STOP`, `SYS_THREAD_CREATE`,
+    `SYS_SPAWN_EX` and `SYS_IPC_REPLY_DELEGATE`.
 - `ABI_VERSION` 6, `IO_RING_VERSION` 4, for the native typed stack as one
   surface. Every number between 3 and 6 was taken by a front branch that held
   part of it (4: the native status numbers, and the stacks built on them; 5:
@@ -235,6 +263,10 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Removed
 
+- `syscall_nr::CAP_INFO_TREE` (query 1, a tree by absolute path; it had no
+  arm and answered `Invalid`, as the retired number still does) and
+  `ushell::SPAWN_F_MAP_TASK_PAGE` (bit 2, never implemented; a spawn that
+  sets it is still `Invalid`). Neither number is given to anything else.
 - The io_ring device opcodes `OP_READ_SENSOR` (1), `OP_WRITE_GPIO` (2),
   `OP_READ_GPIO` (3), `OP_I2C_READ` (4), `OP_I2C_WRITE` (5), `OP_PWM_SET` (6) and
   `OP_MOTOR_SPEED` (7): a device is an `OP_CALL` of its interface. The numbers
