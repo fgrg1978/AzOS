@@ -54,8 +54,8 @@ struct Sys;
 /// another is waited on through its Domain handle ([`child_domain`]).
 fn domain_wait(tid: u32, code: &mut i32, timeout_ns: u64) -> isize {
     use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_WAIT};
-    let handle = if tid == 0 {
-        DOMAIN_SELF.as_raw()
+    let (handle, kept) = if tid == 0 {
+        (DOMAIN_SELF.as_raw(), true)
     } else {
         match child_domain(tid) {
             Ok(h) => h,
@@ -63,6 +63,9 @@ fn domain_wait(tid: u32, code: &mut i32, timeout_ns: u64) -> isize {
         }
     };
     let (r, rep) = sys::invoke(handle, DOMAIN_WAIT, [timeout_ns, 0, 0, 0]);
+    if !kept {
+        let _ = sys::close_typed(handle);
+    }
     if r > 0 {
         *code = rep[0] as u32 as i32;
     }
@@ -71,19 +74,17 @@ fn domain_wait(tid: u32, code: &mut i32, timeout_ns: u64) -> isize {
 
 /// The Domain handle of the child `tid`: the one its spawn gave, else the one
 /// the kernel gives the parent of a child it forked (also once that child has
-/// ended and waits to be reaped), kept for the next call.
-fn child_domain(tid: u32) -> Result<u32, isize> {
+/// ended and waits to be reaped), kept for the next call. `false` with it when
+/// the table is full: the caller uses it once and closes it.
+fn child_domain(tid: u32) -> Result<(u32, bool), isize> {
     if let Some(h) = CHILDREN.lock().iter().find(|c| c.0 == tid).map(|c| c.1) {
-        return Ok(h);
+        return Ok((h, true));
     }
     let h = sys::domain_child_cap(tid);
     if h < 0 {
         return Err(h);
     }
-    if !hold_child(tid, h as u32) {
-        return Err(azos_abi::error::Status::TableFull.to_syscall_ret() as isize);
-    }
-    Ok(h as u32)
+    Ok((h as u32, hold_child(tid, h as u32)))
 }
 
 impl Native for Sys {
@@ -220,7 +221,13 @@ impl Native for Sys {
     }
     fn alert(&self, tid: u32, how: u64, reason: azos_abi::ushell::StopReason) -> i64 {
         match child_domain(tid) {
-            Ok(handle) => sys::domain_stop(handle, how, reason, 0) as i64,
+            Ok((handle, kept)) => {
+                let r = sys::domain_stop(handle, how, reason, 0) as i64;
+                if !kept {
+                    let _ = sys::close_typed(handle);
+                }
+                r
+            }
             Err(e) => e as i64,
         }
     }
@@ -325,8 +332,8 @@ impl Native for Sys {
             req.nmoves += 1;
         }
         let tid = sys::spawn_ex(img.path, Some(&mut req));
-        if tid > 0 && req.domain_cap != 0 {
-            let _ = hold_child(tid as u32, req.domain_cap);
+        if tid > 0 && req.domain_cap != 0 && !hold_child(tid as u32, req.domain_cap) {
+            let _ = sys::close_typed(req.domain_cap);
         }
         tid as i64
     }
@@ -476,20 +483,15 @@ static RT: Runtime<Sys> = Runtime::new(Sys);
 /// none, and the next call asks again.
 static CHILDREN: sys::Lock<[(u32, u32); 16]> = sys::Lock::new([(0, 0); 16]);
 
-/// Remember the handle of the child `tid`; a full table closes it and answers
-/// `false`.
+/// Remember the handle of the child `tid`; `false` when the table is full
+/// and the handle stays the caller's.
 fn hold_child(tid: u32, handle: u32) -> bool {
-    let mut t = CHILDREN.lock();
-    match t.iter_mut().find(|c| c.0 == 0) {
+    match CHILDREN.lock().iter_mut().find(|c| c.0 == 0) {
         Some(slot) => {
             *slot = (tid, handle);
             true
         }
-        None => {
-            drop(t);
-            let _ = sys::close_typed(handle);
-            false
-        }
+        None => false,
     }
 }
 
