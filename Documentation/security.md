@@ -799,6 +799,12 @@ debugger's attach (`Rule::ThreadControl` has no caller); their class numbers (3
 and 8) are reserved. A package removal pkgd stages but no boot applies is in
 pkgd's journal, not here.
 
+An event about a task (the microphone, camera, egress, update, capability-denial,
+image-load, safety-line and effect-deadline rules, whose subject is a task id)
+also names the task that created it and the task's Domain key, so the Domain is
+still named after the task has gone; an event about a port, a row or a boot
+stage names neither. Each event says whether its class is high value, so a
+reader that does not know a class still knows that.
 
 **The rate cap.** Every copy passes a bucket of `SEC_LOG_PER_S` records a
 second; capability denials and their reports take at most a quarter of it each,

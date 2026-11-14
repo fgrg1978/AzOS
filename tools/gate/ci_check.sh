@@ -16321,8 +16321,9 @@ fi; ci_row_end
 # The decision layer's copies to the sealed security log's ring (decisions-
 # tests `seclog`): built from a copy of the gate's host configuration with
 # SEC_LOG on, so the ring exists; the `seclog_` tests read it back after
-# `record` and check the rate cap. Canary: `canary-no-security-copy` (nothing
-# is copied) must turn them red.
+# `record` and check the rate cap and the events' lineage. Canary:
+# `canary-no-security-copy` (nothing is copied) must turn them red; each
+# lineage canary turns its one test red.
 if ci_row_begin "decisions(seclog)"; then
 printf "  %-26s" "decisions(seclog)..."
 ds_cfg="$CI_LOG_DIR/decisions-seclog.config"; mkdir -p "$CI_LOG_DIR"
@@ -16331,13 +16332,20 @@ if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$ds_cfg" python3 -m olddefconfig >/dev/
     bad; echo "      $ds_cfg: olddefconfig lost SEC_LOG"
 else
     ds_run() { (cd "${REPO_ROOT}/tests/host/decisions-tests" && KCONFIG_CONFIG="$ds_cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/decisions-seclog" "$CARGO" test --release --features "seclog$1" -- seclog_ 2>&1); }
-    if ds_out=$(ds_run "") && echo "$ds_out" | qgrep -qE "^test result: ok\. 13 passed"; then
+    if ds_out=$(ds_run "") && echo "$ds_out" | qgrep -qE "^test result: ok\. 15 passed"; then
         ds_c=$(ds_run ",canary-no-security-copy"); ds_g=$(ds_run ",canary-global-security-bucket")
-        if echo "$ds_c" | qgrep -qE "^test result: FAILED\. 2 passed; 11 failed" \
-            && echo "$ds_g" | qgrep -qE "^test result: FAILED\. 9 passed; 4 failed"; then
+        ds_one=""
+        for ds_pair in canary-lineage-unwritten:seclog_a_tasks_event_names_its_parent_and_domain \
+            canary-lineage-any-subject:seclog_an_event_about_no_task_has_no_lineage; do
+            ds_o=$(ds_run ",${ds_pair%%:*}")
+            echo "$ds_o" | qgrep -qE "^test seclog::${ds_pair#*:} \.\.\. FAILED" \
+                && echo "$ds_o" | qgrep -qE "^test result: FAILED\. 14 passed; 1 failed" || ds_one="$ds_one ${ds_pair%%:*}"
+        done
+        if echo "$ds_c" | qgrep -qE "^test result: FAILED\. 2 passed; 13 failed" \
+            && echo "$ds_g" | qgrep -qE "^test result: FAILED\. 11 passed; 4 failed" && [ -z "$ds_one" ]; then
             ok
         else
-            bad; echo "      a canary did not turn its tests red (nothing copied: the ring's readers; shared bucket: exactly four):"; { echo "$ds_c"; echo "$ds_g"; } | grep "^test result" | sed 's/^/      /'
+            bad; echo "      a canary did not turn its tests red (nothing copied: the ring's readers; shared bucket: exactly four; lineage: its one test):${ds_one}"; { echo "$ds_c"; echo "$ds_g"; } | grep "^test result" | sed 's/^/      /'
         fi
     else
         bad; echo "$ds_out" | grep -m5 -E "^error|panicked at|FAILED|^test result" | sed 's/^/      /'; ci_debug_dump "decisions-seclog" "$ds_out"

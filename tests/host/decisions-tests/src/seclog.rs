@@ -46,6 +46,7 @@ fn seclog_a_security_rules_record_is_copied_with_its_class() {
     let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
     clock();
     assert!(azos_records::SECURITY, "run with SEC_LOG on");
+    TIME.store(TIME.load(Ordering::Relaxed) + 10_000, Ordering::Relaxed);
     let from = head();
     azos_decision::record(Rule::AudioCapture, Verdict::Admit, 7, [1, 2, 3]);
     azos_decision::record(Rule::Placement, Verdict::Place, 8, [0, 0, 0]);
@@ -488,4 +489,63 @@ fn segment_the_security_ring_alone_marks_a_sealed_decision() {
 /// The bytes of the shared region's rings packed back to back.
 fn packed_bytes() -> usize {
     azos_records::record::Layout::flat(azos_records::RINGS).bytes()
+}
+
+/// The lineage these tests' kernel answers: task `t` was created by task
+/// `t + 1000` and is in the Domain of key `t | 0x0003_0000`.
+fn lineage(tid: u32) -> (u32, u32) {
+    (tid + 1000, tid | 0x0003_0000)
+}
+
+/// The events from `from`, whole.
+fn whole(from: u64) -> Vec<Event> {
+    let ring = azos_records::reader(azos_records::SOURCE_SECURITY).expect("a security ring: SEC_LOG on");
+    let (mut c, mut env, mut p) = (from, azos_records::record::Envelope::default(), [0u8; azos_seclog::PAYLOAD]);
+    let mut v = Vec::new();
+    while ring.read(&mut c, &mut env, &mut p) == azos_records::record::Read::Record {
+        if env.kind == kind::EVENT {
+            v.push(Event::decode(&p).unwrap());
+        }
+    }
+    v
+}
+
+/// An event about a task carries the task that created it and its Domain
+/// key, and says whether its class is high value.
+///
+/// **Canaries.** `canary-no-security-copy`: nothing is copied;
+/// `canary-lineage-unwritten`: the lineage is 0.
+#[test]
+fn seclog_a_tasks_event_names_its_parent_and_domain() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    clock();
+    azos_decision::set_lineage(lineage);
+    TIME.store(TIME.load(Ordering::Relaxed) + 10_000, Ordering::Relaxed);
+    let from = head();
+    azos_decision::record(Rule::CamCapture, Verdict::Admit, 61, [0, 0, 0]);
+    azos_decision::record(Rule::CapDenial, Verdict::Refuse, 62, [0, 0, 0]);
+    let ev = whole(from);
+    let of = |s: u32| ev.iter().find(|e| e.subject == s).copied().unwrap_or_else(|| panic!("no event of {s}: {ev:?}"));
+    let (cam, denial) = (of(61), of(62));
+    assert_eq!((cam.parent, cam.domain), (1061, 0x0003_003d));
+    assert_eq!((denial.parent, denial.domain), (1062, 0x0003_003e));
+    assert_eq!((cam.flags, denial.flags), (azos_seclog::EVENT_HIGH_VALUE, 0));
+}
+
+/// An event whose subject is not a task (a USB port, a boot stage) carries
+/// no lineage, whatever task has that number.
+///
+/// **Canaries.** `canary-no-security-copy`: nothing is copied;
+/// `canary-lineage-any-subject`: the port is looked up as a task.
+#[test]
+fn seclog_an_event_about_no_task_has_no_lineage() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    clock();
+    azos_decision::set_lineage(lineage);
+    TIME.store(TIME.load(Ordering::Relaxed) + 10_000, Ordering::Relaxed);
+    let from = head();
+    azos_decision::record(Rule::UsbAuthorize, Verdict::Admit, 3, [0, 0, 0]);
+    let ev = whole(from);
+    let usb = ev.iter().find(|e| e.subject == 3).copied().unwrap_or_else(|| panic!("no usb event: {ev:?}"));
+    assert_eq!((usb.parent, usb.domain), (0, 0));
 }

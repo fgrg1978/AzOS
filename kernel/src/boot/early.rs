@@ -33,6 +33,15 @@ pub(crate) fn halt() -> ! {
 /// address is printed only on a `BUILD_TYPE_DEV` image: the line is on the
 /// console and in the crash log, and a release image keeps its layout out of
 /// both.
+/// `tid`'s creator and Domain key, `(0, 0)` for a task that is gone.
+fn task_lineage(tid: u32) -> (u32, u32) {
+    let domain = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
+    if domain == azos_sched::domain::NONE {
+        return (0, 0);
+    }
+    (azos_sched::scheduler::parent_of_tid(tid), domain)
+}
+
 fn kaslr_report() {
     use azos_arch::mmu::kaslr;
     if !kaslr::ENABLED {
@@ -151,6 +160,11 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     if azos_decision::DURABLE || azos_decision::ON {
         azos_decision::set_clock(azos_drv_sys::timebase::now, azos_drv_sys::timebase::TIMER_FREQ);
         azos_decision::set_clock_flags(azos_drv_sys::timebase::stamp_flags);
+    }
+    // A security event about a task names its creator and its Domain, read
+    // from the task table without a lock.
+    if azos_records::SECURITY {
+        azos_decision::set_lineage(task_lineage);
     }
 
     // ---- Firmware table: interrupt controller, timer and CPU extensions are

@@ -49,7 +49,37 @@ pub const fn security_class_of(rule: u8, n0: u64) -> Option<SecClass> {
     None
 }
 
+/// The security rules whose record's subject is a task id: their events
+/// carry its lineage. Another rule's subject is a row, a port, a stage or a
+/// Domain, which a task id lookup would misname.
+const TASK_SUBJECT: [Rule; 9] = [
+    Rule::AudioCapture,
+    Rule::CamCapture,
+    Rule::EnvelopeEgress,
+    Rule::EnvelopeOta,
+    Rule::CapDenial,
+    Rule::CapQuota,
+    Rule::ExecGrant,
+    Rule::SafetyLine,
+    Rule::EffectDeadline,
+];
+
 impl Rule {
+    /// Is a record of this rule about a task, its subject the task's id?
+    pub const fn subject_is_task(self) -> bool {
+        if cfg!(feature = "canary-lineage-any-subject") {
+            return true;
+        }
+        let mut i = 0;
+        while i < TASK_SUBJECT.len() {
+            if TASK_SUBJECT[i] as u8 == self as u8 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     /// The class of the sealed security log (Kconfig `SEC_LOG`) a record of
     /// this rule belongs to, every verdict alike; `n0` is the record's first
     /// number, which names the rule a [`Rule::RefusalLimited`] report held
@@ -268,6 +298,18 @@ fn sec_admit(class: SecClass, subject: u32, dest: Option<u64>) -> SecAdmit {
     })
 }
 
+azos_common::ro_hook! {
+    /// The lineage of live task `tid`: the task that created it and its
+    /// Domain key, `(0, 0)` when it is gone. Loads only: a security copy is
+    /// written from fault and e-stop paths.
+    static LINEAGE: fn(u32) -> (u32, u32);
+}
+
+/// Install the lineage source (the kernel, at boot, with the scheduler).
+pub fn set_lineage(f: fn(u32) -> (u32, u32)) {
+    LINEAGE.set(f);
+}
+
 /// Copy a record to the security ring (`azos_seclog`'s event), within the
 /// rate cap; what the cap holds back is counted by class, and the sealer
 /// declares it in the chain.
@@ -284,9 +326,15 @@ pub(super) fn copy(class: SecClass, r: &Receipt, n: [u64; 3], seq: u64) {
             return;
         }
     }
+    let (parent, domain) = match LINEAGE.get() {
+        Some(f) if rule.subject_is_task() && !cfg!(feature = "canary-lineage-unwritten") => f(subject),
+        _ => (0, 0),
+    };
     let e = azos_seclog::Event {
         image_hash_prefix: r.image,
         topology_row_id: r.row,
+        parent,
+        domain,
         ..azos_seclog::Event::of(seq, subject, rule as u8, verdict as u8, class, n)
     };
     let h = azos_records::Head {

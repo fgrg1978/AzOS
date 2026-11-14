@@ -98,7 +98,7 @@ pub use query::{for_each_held, lookup, query, Filter};
 #[cfg(feature = "security")]
 mod security;
 #[cfg(feature = "security")]
-pub use security::{hold_noted, security_class_of, security_tally, SecClass};
+pub use security::{hold_noted, security_class_of, security_tally, set_lineage, SecClass};
 
 use crate::a64::AtomicU64;
 use core::sync::atomic::{AtomicBool, Ordering};
