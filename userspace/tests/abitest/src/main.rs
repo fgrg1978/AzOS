@@ -200,6 +200,14 @@ pub extern "C" fn _start() -> ! {
 
 fn abitest_main() -> ! {
     outln(b"[ABITEST] Starting - libsys/kernel ABI conformance");
+    // The ring accept-and-connect check is its own mode: only the image the
+    // `tcp: accept via ring` rows boot carries the marker, so a check that
+    // has not yet passed once cannot turn the general abitest rows red.
+    if tcp_ring_mode() {
+        outln(b"[ABITEST] mode: tcp accept via ring");
+        check_tcp_accept_via_ring();
+        finish();
+    }
 
     check_process();
     // Chain E commit 8: the native syscall register contract. Early, before
@@ -216,7 +224,6 @@ fn abitest_main() -> ! {
     check_inline_dispatch_arms_refuse();
     check_udp_loopback();
     check_udp_empty_datagram();
-    check_tcp_accept_via_ring();
     check_wait_reaps_child();
     check_wait_status_reports_the_exit_code();
     check_waitpid_targets_one_child();
@@ -274,7 +281,25 @@ fn abitest_main() -> ! {
     // leaves. It asserts nothing itself — it reports, and the gate row for the
     // `mem-quota-canary` build reads the number.
     report_map_growth();
+    finish();
+}
 
+/// The marker file the `tcp: accept via ring` rows copy onto their disk.
+const TCP_RING_MARKER: &[u8] = b"/fat/TCPRING.ON\0";
+
+/// Is this boot the `tcp: accept via ring` rows' (their disk carries
+/// [`TCP_RING_MARKER`])?
+fn tcp_ring_mode() -> bool {
+    let h = sys::open_root(TCP_RING_MARKER, sys::OpenFlags::READ);
+    if h < 0 {
+        return false;
+    }
+    sys::close(h as u64);
+    true
+}
+
+/// Print the summary line the gate rows wait for and exit with the verdict.
+fn finish() -> ! {
     let failed = unsafe { FAILURES };
     let total = unsafe { CHECKS };
     out(b"[ABITEST] ");

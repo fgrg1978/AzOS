@@ -8391,6 +8391,12 @@ udp_empty_canary_judge() {
 # ring enter carries a connect to it and an accept on it; the accept's
 # completion holds the new Cap<Socket> and a byte crosses. Every one of its
 # checks must print and pass: a kernel with no network prints none of them.
+# The check is abitest's own mode, taken when its disk carries TCPRING.ON:
+# the general abitest rows never run it.
+tcp_ring_mark() { # <disk image>
+    local m="$CI_LOG_DIR/TCPRING.ON"
+    printf 'tcp accept via ring\n' > "$m" && mcopy -o -i "$1" "$m" ::TCPRING.ON 2>/dev/null
+}
 tcp_accept_ring_row() { # <label> <isa: rv|arm>
     local label="$1" isa="$2" feats="qemu"
     printf "  %-26s" "${label}..."
@@ -8404,6 +8410,7 @@ tcp_accept_ring_row() { # <label> <isa: rv|arm>
         rm -f $AZOS_OUT/build/disk-abitest.img
         make_disk $AZOS_OUT/build/disk-abitest.img
         cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        tcp_ring_mark "$dcopy" || { bad; echo "      could not put the mode marker on the disk copy"; return; }
         par_ready
         "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -8415,6 +8422,7 @@ tcp_accept_ring_row() { # <label> <isa: rv|arm>
             bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
         fi
         cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        tcp_ring_mark "$dcopy" || { bad; echo "      could not put the mode marker on the disk copy"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -8433,6 +8441,8 @@ tcp_accept_ring_row() { # <label> <isa: rv|arm>
     local why="" w
     if grep -aqiE "$fault" "$log" 2>/dev/null; then
         why="the kernel faulted: $(grep -aiE -m1 "$fault" "$log" | tr -d '\r')"
+    elif ! grep -aqF "[ABITEST] mode: tcp accept via ring" "$log"; then
+        why="abitest did not take the tcp accept via ring mode"
     elif grep -aq '\[ABITEST\]  FAIL  tcp: accept via ring: ' "$log"; then
         why="$(grep -a -m1 '\[ABITEST\]  FAIL  tcp: accept via ring: ' "$log" | tr -d '\r')"
     else
