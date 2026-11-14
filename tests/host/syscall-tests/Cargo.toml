@@ -107,6 +107,18 @@ virtio-snd = []
 linux-abi = []
 # `invoke.rs`'s canary: `DOMAIN_CHILD_CAP` is served without the personality.
 domain-child-cap-canary = []
+# Gate canaries, never in a build: `DOMAIN_CHILD_CAP` mints a Domain's handle
+# again; serves a native caller; serves any ancestor, not the parent alone;
+# asks the Linux tag and not a foreign entry; a spawn's mint leaves the
+# Domain unmarked.
+child-cap-remint-canary = []
+child-cap-any-caller-canary = []
+child-cap-ancestry-canary = []
+child-cap-linux-only-canary = []
+spawn-mint-unclaimed-canary = []
+# Mirrors azos_syscall's: a thread that registered a foreign entry hosts a
+# foreign program (`DOMAIN_CHILD_CAP`'s caller test).
+personality-foreign = []
 # Mirrors azos_syscall's `energy` (the pulled-in power.rs): off here, so the
 # energy policy operations answer -ENOSYS (the host has no governor).
 energy = []

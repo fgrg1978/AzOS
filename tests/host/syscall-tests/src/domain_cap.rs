@@ -17,7 +17,13 @@
 // `an_alert_needs_write_on_the_domain_handle` goes red, and so does
 // `alert-needs-domain-cap-canary` in the build without DOMAIN_CAP, which it
 // makes answer `-ENOSYS`. `narrow-widens-canary`:
-// `a_parent_narrows_a_child_and_never_widens_it` goes red.
+// `a_parent_narrows_a_child_and_never_widens_it` goes red. `DOMAIN_CHILD_CAP`:
+// `child-cap-remint-canary` (`a_linux_parent_is_given_its_childs_handle_once`),
+// `child-cap-any-caller-canary` (`a_native_task_is_refused_a_childs_handle`),
+// `child-cap-ancestry-canary` (`a_grandparent_without_a_handle_is_refused_one`),
+// `spawn-mint-unclaimed-canary` (`a_read_watcher_is_refused_a_read_write_handle`)
+// and, with `personality-foreign`, `child-cap-linux-only-canary`
+// (`a_foreign_runtime_thread_is_given_its_childs_handle`).
 
 use super::harness::serial;
 use crate::dispatch::SyscallOut;
@@ -208,52 +214,139 @@ fn an_alert_needs_write_on_the_domain_handle() {
     done(&[me], &[pd]);
 }
 
-/// **A parent is given a handle to a descendant it did not spawn with one (a
-/// fork's child, an orphan it adopted), once, by the relationship;** a task
-/// that is not its descendant, or is in its own Domain, is `NoTask`, and the
-/// handle is then like any other.
+/// `DOMAIN_CHILD_CAP` asked by the running task for `tid`.
+#[cfg(feature = "linux-abi")]
+fn ask_child_cap(tid: u32) -> i64 {
+    let mut out = SyscallOut::new();
+    sys_invoke(
+        u64::from(azos_abi::invoke::DOMAIN_SELF.as_raw()),
+        INVOKE_REGS | u64::from(DOMAIN_CHILD_CAP),
+        u64::from(tid),
+        0,
+        0,
+        0,
+        &mut out,
+    )
+}
+
+/// **A Linux task is given a handle to a child no spawn gave it one for (a
+/// fork's child, an orphan it adopted), once, by the relationship:** a task
+/// that is not its child, or is in its own Domain, is `NoTask`; the handle is
+/// then like any other, and asking again is `Denied`, while it is held and
+/// after it is closed. Canary `child-cap-remint-canary` mints again: red.
 #[cfg(feature = "linux-abi")]
 #[test]
-fn a_parent_is_given_a_handle_to_a_descendant_by_the_relationship() {
+fn a_linux_parent_is_given_its_childs_handle_once() {
     let _g = serial();
     let (pd, cd, xd) = (domain::create().unwrap(), domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
+    azos_sched::shim_set_linux(true);
     let (child, stranger) = (child_in(cd), child_in(xd));
     azos_sched::scheduler::shim_set_parent(child, me);
-    let ask = |tid: u32| {
-        let mut out = SyscallOut::new();
-        sys_invoke(
-            u64::from(azos_abi::invoke::DOMAIN_SELF.as_raw()),
-            INVOKE_REGS | u64::from(DOMAIN_CHILD_CAP),
-            u64::from(tid),
-            0,
-            0,
-            0,
-            &mut out,
-        )
-    };
-    assert_eq!(ask(stranger), errno(Status::NoTask), "not a descendant");
-    assert_eq!(ask(me), errno(Status::NoTask), "not itself");
-    assert_eq!(ask(0x7fff_0000), errno(Status::NoTask), "no such task");
-    let h = ask(child);
+    assert_eq!(ask_child_cap(stranger), errno(Status::NoTask), "not a child");
+    assert_eq!(ask_child_cap(me), errno(Status::NoTask), "not itself");
+    assert_eq!(ask_child_cap(0x7fff_0000), errno(Status::NoTask), "no such task");
+    let h = ask_child_cap(child);
     assert!(h > 0, "a handle: {h}");
     let h = CapHandle::from_raw(h as u32);
     assert_eq!(CapType_of(h), ty::DOMAIN);
     assert_eq!(crate::domain_cap::resolve_alert(me, u64::from(h.as_raw())), Ok(cd));
     assert_eq!(info(h).0, if azos_limits::DOMAIN_CAP { 0 } else { errno(Status::Unsupported) });
+    assert_eq!(ask_child_cap(child), errno(Status::Denied), "a second handle while the first is held");
+    assert_eq!(crate::domain_cap::close(h), 0);
+    assert_eq!(ask_child_cap(child), errno(Status::Denied), "nor after it is closed");
     done(&[me], &[pd, cd, xd]);
+}
+
+/// **A native task is not given a handle by the relationship, even for its own
+/// child:** the op is `Invalid` for it, as in a build without the
+/// personality, before the task id is looked at. Canary
+/// `child-cap-any-caller-canary` serves every caller: red.
+#[cfg(feature = "linux-abi")]
+#[test]
+fn a_native_task_is_refused_a_childs_handle() {
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let child = child_in(cd);
+    azos_sched::scheduler::shim_set_parent(child, me);
+    assert_eq!(ask_child_cap(child), errno(Status::Invalid), "its own child");
+    assert_eq!(ask_child_cap(0x7fff_0000), errno(Status::Invalid), "no task: the same word");
+    done(&[me], &[pd, cd]);
+}
+
+/// **A grandparent that holds no handle for a grandchild is not given one:**
+/// only the task's parent is, so a child's narrowing of its own children is
+/// not undone from above. Canary `child-cap-ancestry-canary` serves any
+/// ancestor: red.
+#[cfg(feature = "linux-abi")]
+#[test]
+fn a_grandparent_without_a_handle_is_refused_one() {
+    let _g = serial();
+    let (gd, pd, cd) = (domain::create().unwrap(), domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, gd);
+    azos_sched::shim_set_linux(true);
+    let (parent, grandchild) = (child_in(pd), child_in(cd));
+    azos_sched::scheduler::shim_set_parent(parent, me);
+    azos_sched::scheduler::shim_set_parent(grandchild, parent);
+    assert_eq!(ask_child_cap(grandchild), errno(Status::NoTask));
+    assert!(ask_child_cap(parent) > 0, "its own child it is");
+    done(&[me], &[gd, pd, cd]);
+}
+
+/// **A task that holds a `READ` watcher of its child's Domain, the spawn's
+/// handle closed, is not given a `READ | WRITE` one:** the spawn's mint was
+/// the relationship's one handle. Canary `spawn-mint-unclaimed-canary` leaves
+/// the spawn's mint unmarked: red.
+#[cfg(feature = "linux-abi")]
+#[test]
+fn a_read_watcher_is_refused_a_read_write_handle() {
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    azos_sched::shim_set_linux(true);
+    let child = child_in(cd);
+    azos_sched::scheduler::shim_set_parent(child, me);
+    let spawned = crate::domain_cap::mint(me, child).unwrap();
+    let watcher: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::READ, cd).unwrap();
+    assert_eq!(crate::domain_cap::close(spawned), 0);
+    assert_eq!(ask_child_cap(child), errno(Status::Denied));
+    assert_eq!(
+        crate::domain_cap::resolve_alert(me, u64::from(watcher.raw().as_raw())),
+        Err(errno(Status::CapPerms)),
+        "the watcher still cannot stop it"
+    );
+    done(&[me], &[pd, cd]);
+}
+
+/// **A native thread that registered a foreign entry (the ring-3 runtime
+/// hosting a program) is given its child's handle, as a Linux task is.**
+/// Canary `child-cap-linux-only-canary` asks the Linux tag alone: red.
+#[cfg(all(feature = "linux-abi", feature = "personality-foreign"))]
+#[test]
+fn a_foreign_runtime_thread_is_given_its_childs_handle() {
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let child = child_in(cd);
+    azos_sched::scheduler::shim_set_parent(child, me);
+    assert_eq!(ask_child_cap(child), errno(Status::Invalid), "no entry registered");
+    azos_sched::foreign::shim_set_entry(0x40_0000);
+    assert!(ask_child_cap(child) > 0, "with one");
+    done(&[me], &[pd, cd]);
 }
 
 /// **Without the Linux personality a Domain handle comes only from a spawn:**
 /// `DOMAIN_CHILD_CAP` is not an op of the build (`Invalid`), though the task
-/// asking is the descendant's parent. Canary `domain-child-cap-canary` serves it
-/// anyway and the test goes red.
+/// asking is the child's parent and looks like a Linux task. Canary
+/// `domain-child-cap-canary` serves it anyway and the test goes red.
 #[cfg(not(feature = "linux-abi"))]
 #[test]
 fn without_the_personality_a_domain_handle_comes_only_from_a_spawn() {
     let _g = serial();
     let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
+    azos_sched::shim_set_linux(true);
     let child = child_in(cd);
     azos_sched::scheduler::shim_set_parent(child, me);
     let mut out = SyscallOut::new();

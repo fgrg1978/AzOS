@@ -2677,12 +2677,15 @@ pub fn domain_stop(domain: u32, how: u64, reason: StopReason, flags: u64) -> isi
     unsafe { syscall5(SYS_STOP, domain as u64, how, u64::from(reason.word()), flags, 0) }
 }
 
-/// Ask for a handle to the Domain of the descendant `tid` (`DOMAIN_CHILD_CAP`),
-/// an op only the Linux personality has (`-EINVAL` in a build without it; a
-/// native task uses the handle its spawn gave it): a child the caller forked or an orphan it adopted, which no spawn gave a
-/// handle for. The handle (`READ | WRITE`) or a negative errno (`NoTask` for a
-/// task that is not a live descendant, `Unsupported` in a build without Domain
-/// handles). The caller closes it with [`close_typed`].
+/// Ask for a handle to the Domain of the child `tid` (`DOMAIN_CHILD_CAP`): a
+/// child the caller forked or an orphan it adopted, which no spawn gave a
+/// handle for. Only a caller hosting a foreign program has the op (`Invalid`
+/// for any other, and in a build without the Linux personality; a native task
+/// uses the handle its spawn gave it). The handle (`READ | WRITE`) or a
+/// negative status: `NoTask` for a task that is not a live child, `Denied`
+/// once the Domain was given its handle (the relationship mints one), and
+/// `Unsupported` in a build without Domain handles. The caller closes it with
+/// [`close_typed`].
 pub fn domain_child_cap(tid: u32) -> isize {
     domain_op(invoke_abi::DOMAIN_CHILD_CAP, [tid as u64, 0, 0, 0])
 }

@@ -665,7 +665,9 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_FOREIGN_ENTRY, SYS_FOREIGN_FORK,
         ],
         audit: false,
-        ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_CREATE_PORT, DOMAIN_CREATE_ENDPOINT, DOMAIN_UPTIME, DOMAIN_WAIT, PORT_POLL, PORT_BIND, MEMOBJ_ACQUIRE],
+        // Phase K stops a forked child through the handle `DOMAIN_CHILD_CAP`
+        // gives its parent (an `ADMIN` op: it acts on another task).
+        ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_CREATE_PORT, DOMAIN_CREATE_ENDPOINT, DOMAIN_UPTIME, DOMAIN_WAIT, PORT_POLL, PORT_BIND, MEMOBJ_ACQUIRE, DOMAIN_CHILD_CAP],
         ifaces: NO_IFACES,
     },
     // The reclaim rows' memory pressure driver: anonymous memory, a volatile

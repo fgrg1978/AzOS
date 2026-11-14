@@ -401,8 +401,10 @@ pub const DOMAIN_MODULE_MAP_X: u16 = op(CapKind::Domain, CLASS_MODULE, 35);
 /// domain `DOMAIN_STAT`, `_READDIR`, `_STATFS` (`READ` 13-15) and
 /// `DOMAIN_MKDIR`, `_UNLINK`, `_RMDIR`, `_RENAME`, `_TRUNCATE` (`FS_MUTATE`
 /// 20-24), whose names are now beneath a directory: the `NODE_*AT` ops; the
-/// line's `DEVICE_IRQ_BIND` (`DRIVER` 1), now the port's `PORT_SRC_IRQ`).
-pub const RETIRED_OPS: [u16; 15] = [
+/// line's `DEVICE_IRQ_BIND` (`DRIVER` 1), now the port's `PORT_SRC_IRQ`; the
+/// `CTL` numbers of `DOMAIN_SUP_GIVE_UP` and `DOMAIN_CHILD_CAP` (51, 54), which
+/// act on another task and are `ADMIN` ops).
+pub const RETIRED_OPS: [u16; 17] = [
     op(CapKind::Domain, CLASS_DRIVER, 39),
     op(CapKind::Domain, CLASS_DRIVER, 40),
     op(CapKind::Domain, CLASS_DRIVER, 44),
@@ -418,12 +420,14 @@ pub const RETIRED_OPS: [u16; 15] = [
     op(CapKind::Domain, CLASS_FS_MUTATE, 23),
     op(CapKind::Domain, CLASS_FS_MUTATE, 24),
     op(CapKind::Device, CLASS_DRIVER, 1),
+    op(CapKind::Domain, CLASS_CTL, 51),
+    op(CapKind::Domain, CLASS_CTL, 54),
 ];
 /// The component manager will not restart the row whose task `w0` was (a
 /// child it spawned that died with its named endpoints held): the kernel
 /// releases them and records the give-up. 0, or `NotFound` when `w0` is not a
 /// held child of the caller.
-pub const DOMAIN_SUP_GIVE_UP: u16 = op(CapKind::Domain, CLASS_CTL, 51);
+pub const DOMAIN_SUP_GIVE_UP: u16 = op(CapKind::Domain, CLASS_ADMIN, 51);
 /// Map device registers: `w0` the handle of a device of the hardware bus (not
 /// an address), `w1` the access (`CapPerms` bits: READ, or READ|WRITE). Maps
 /// exactly the device's register window read-only unless WRITE was asked and
@@ -473,15 +477,19 @@ pub const DOMAIN_NARROW_NO_ENDPOINTS: u64 = 1;
 pub const DOMAIN_NARROW_NO_PORTS: u64 = 2;
 
 /// Mint a handle (`ty::DOMAIN`, `READ | WRITE`) to the Domain of the task `w0`,
-/// a descendant of the caller (its parent chain, at most 8 steps) that no
-/// `SPAWN_F_DOMAIN_CAP` spawn gave a handle for: a child it forked, an orphan
-/// it adopted. Returns the handle. The relationship is the authority to be
-/// given the handle once; `SYS_STOP` and the Domain ops then take the
-/// handle, which can be closed, revoked and lent narrower like any other. A
-/// task that is not a live descendant of another Domain is `NoTask`, so a task
-/// cannot probe TIDs; `TableFull` when the table is full. On the caller's own
-/// Domain handle (`DOMAIN_SELF`).
-pub const DOMAIN_CHILD_CAP: u16 = op(CapKind::Domain, CLASS_CTL, 54);
+/// a child of the caller (its parent now: the task that forked it, or the
+/// subreaper that adopted it) that no `SPAWN_F_DOMAIN_CAP` spawn gave a handle
+/// for. Returns the handle. The relationship gives a Domain's handle once:
+/// `SYS_STOP` and the Domain ops then take the handle, which can be closed,
+/// revoked and lent narrower like any other, and a second ask is `Denied`,
+/// whether the first handle is still held or not (by this caller or by a
+/// parent the child had before it was adopted). Only a caller hosting a
+/// foreign program has the op (a Linux task, or a thread that registered a
+/// foreign entry): any other caller is `Invalid` before `w0` is read. A task
+/// that is not a live child in another Domain is `NoTask`, so a task cannot
+/// probe TIDs; `TableFull` when the table is full. On the caller's own Domain
+/// handle (`DOMAIN_SELF`).
+pub const DOMAIN_CHILD_CAP: u16 = op(CapKind::Domain, CLASS_ADMIN, 54);
 
 // ── Node: a file or a socket the caller holds ─────────────────────────────
 

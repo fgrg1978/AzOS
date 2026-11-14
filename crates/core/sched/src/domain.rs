@@ -469,6 +469,10 @@ static LIFECYCLE: SpinLock<()> = SpinLock::new(());
 /// (`TaskSpec::security_boundary`). Stored and reported; the kernel acts on it
 /// nowhere yet.
 const FLAG_SECURITY_BOUNDARY: u32 = 1;
+/// [`Domain::flags`]: a handle to the Domain was minted by a relationship (a
+/// spawn's `SPAWN_F_DOMAIN_CAP`, or `DOMAIN_CHILD_CAP`), so none is minted by
+/// one again ([`claim_handle`]).
+const FLAG_HANDLE_MINTED: u32 = 2;
 
 /// Table index of `key` (what the capability store indexes its tables by).
 #[inline(always)]
@@ -1548,6 +1552,22 @@ pub fn set_security_boundary(key: Key, on: bool) {
         } else {
             d.flags.fetch_and(!FLAG_SECURITY_BOUNDARY, Ordering::Relaxed);
         }
+    }
+}
+
+/// Take the one handle a relationship may mint for the Domain `key` names:
+/// `true` the first time, `false` once a handle was minted (whoever holds it
+/// now, and whether it was closed since) or for a key that names no Domain.
+pub fn claim_handle(key: Key) -> bool {
+    let Some(d) = get(key) else { return false };
+    let was = d.flags.fetch_or(FLAG_HANDLE_MINTED, Ordering::AcqRel);
+    was & FLAG_HANDLE_MINTED == 0
+}
+
+/// Give back a claim whose mint failed (a full table), so it can be asked again.
+pub fn unclaim_handle(key: Key) {
+    if let Some(d) = get(key) {
+        d.flags.fetch_and(!FLAG_HANDLE_MINTED, Ordering::AcqRel);
     }
 }
 

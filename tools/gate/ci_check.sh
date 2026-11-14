@@ -15169,6 +15169,20 @@ host_job domain_host_row "domain cap: handle, DOMAIN_CAP off" syscall-tests cap-
 host_job host_generic_row "domain cap: child handle, no Linux personality" without_the_personality_a_domain_handle_comes_only_from_a_spawn virtio-snd,board-io
 host_job host_canary_row "domain cap: child handle served without the personality canary" syscall-tests virtio-snd,board-io,domain-child-cap-canary \
     without_the_personality_a_domain_handle_comes_only_from_a_spawn --no-default-features
+# With the personality, only a caller hosting a foreign program (a Linux task, a
+# thread with a foreign entry) is given its child's handle, once, by its parent.
+host_job host_canary_row "domain cap: child handle minted again canary" syscall-tests child-cap-remint-canary \
+    a_linux_parent_is_given_its_childs_handle_once
+host_job host_canary_row "domain cap: child handle for a native caller canary" syscall-tests child-cap-any-caller-canary \
+    a_native_task_is_refused_a_childs_handle
+host_job host_canary_row "domain cap: child handle for an ancestor canary" syscall-tests child-cap-ancestry-canary \
+    a_grandparent_without_a_handle_is_refused_one
+host_job host_canary_row "domain cap: spawn mint unmarked canary" syscall-tests spawn-mint-unclaimed-canary \
+    a_read_watcher_is_refused_a_read_write_handle
+host_job host_generic_row "domain cap: child handle, foreign entry" a_foreign_runtime_thread_is_given_its_childs_handle \
+    virtio-snd,linux-abi,board-io,personality-foreign
+host_job host_canary_row "domain cap: child handle, foreign entry canary" syscall-tests personality-foreign,child-cap-linux-only-canary \
+    a_foreign_runtime_thread_is_given_its_childs_handle
 host_job domain_host_canary_row "domain cap: no generation check canary" syscall-tests domain-cap-no-gen-check-canary \
     a_handle_does_not_outlive_its_domain_or_name_the_next
 host_job domain_host_canary_row "domain cap: alert any domain canary" syscall-tests alert-any-domain-canary \

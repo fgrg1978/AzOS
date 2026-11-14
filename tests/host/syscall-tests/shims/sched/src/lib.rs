@@ -1069,6 +1069,13 @@ pub mod scheduler {
 
     static PARENTS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
 
+    /// Mirrors `scheduler::parent_of_tid` over the parents a test set with
+    /// [`shim_set_parent`]: 0 when none was set.
+    pub fn parent_of_tid(tid: u32) -> u32 {
+        let t = PARENTS.lock().unwrap_or_else(|e| e.into_inner());
+        t.iter().find(|(c, _)| *c == tid).map_or(0, |&(_, p)| p)
+    }
+
     /// Mirrors `scheduler::task_is_ancestor` over the parents a test set with
     /// [`shim_set_parent`] (at most 8 steps).
     pub fn task_is_ancestor(caller: u32, target: u32) -> bool {
@@ -1627,6 +1634,21 @@ pub mod ioport {
     }
 }
 
+/// Mirrors `azos_sched::foreign`'s per-thread entry: what the calling thread
+/// registered with `SYS_FOREIGN_ENTRY` (0: none), set by [`foreign::shim_set_entry`].
+pub mod foreign {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ENTRY: AtomicU64 = AtomicU64::new(0);
+    pub fn current_entry() -> u64 {
+        ENTRY.load(Ordering::SeqCst)
+    }
+    /// Test-only: the calling thread's registered entry.
+    pub fn shim_set_entry(entry: u64) {
+        crate::shim_assert_serial("shim_set_entry");
+        ENTRY.store(entry, Ordering::SeqCst);
+    }
+}
+
 pub mod futex {
     pub use crate::futex_table::Key;
     use std::sync::Mutex;
@@ -1754,6 +1776,7 @@ pub fn shim_reset() {
     USER_BRK.store(0, Ordering::SeqCst);
     USER_MMAP_LOW.store(0, Ordering::SeqCst);
     CURRENT_IS_LINUX.store(false, Ordering::SeqCst);
+    foreign::shim_set_entry(0);
     BUDGET.set_limit(0);
     BUDGET.reset();
     SCHED_CLASS.store(3, Ordering::SeqCst);

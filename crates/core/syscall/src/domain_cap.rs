@@ -9,8 +9,8 @@
 //! Domain is the one the key names ([`azos_sched::domain::held`]): a Domain
 //! that ended answers `Stale`, and so does a slot another Domain has taken
 //! since. Holding the handle with the right rights is the whole authority: no
-//! ancestry is looked at, except in `DOMAIN_CHILD_CAP`, which the Linux
-//! personality alone has.
+//! ancestry is looked at, except in `DOMAIN_CHILD_CAP`, which only a caller
+//! hosting a foreign program has, and which mints a Domain's handle once.
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
@@ -26,11 +26,17 @@ use crate::invoke::{class_op, errno_cap, Call};
 
 /// Give `me` a handle to the Domain of the task `child` (`READ | WRITE`, no
 /// `DUP`, no `TRANSFER`: a handle is lent by a derive the parent chooses to
-/// make). `None` when `child` has no Domain or `me`'s table is full.
+/// make), and mark the Domain as given its one relationship handle, so
+/// `DOMAIN_CHILD_CAP` mints none after it. `None` when `child` has no Domain
+/// or `me`'s table is full. Canary `spawn-mint-unclaimed-canary`: the Domain
+/// is left unmarked.
 pub(crate) fn mint(me: u32, child: u32) -> Option<CapHandle> {
     let key = azos_sched::idx_for_tid(child).map_or(domain::NONE, azos_sched::task_domain);
     if key == domain::NONE {
         return None;
+    }
+    if !cfg!(feature = "spawn-mint-unclaimed-canary") {
+        let _ = domain::claim_handle(key);
     }
     azos_ipc::cap_store::grant::<targets::Domain>(me, CapPerms::RW, key).map(|c| c.raw())
 }
@@ -52,23 +58,57 @@ pub(crate) fn resolve(tid: u32, raw: u32, need: CapPerms, op: u16) -> Result<Key
     Err(errno_cap(e))
 }
 
-/// `DOMAIN_CHILD_CAP`: a handle to the Domain of the descendant `tid` of
-/// `me`. Only the Linux personality has it (its `fork` makes children no
-/// spawn gave a handle for); a native task holds only the handles a spawn
-/// minted, and a build without the personality answers `Invalid`. Absent, not a descendant, and a task of the caller's own Domain
-/// answer alike (`NoTask`).
+/// Does the caller host a foreign program's process model: a Linux task, or
+/// a thread that registered a foreign entry (the test `SYS_FOREIGN_FORK`
+/// makes)? A native program has no fork, so it has no child no spawn gave a
+/// handle for. Canary `child-cap-any-caller-canary`: every caller does;
+/// canary `child-cap-linux-only-canary`: the foreign entry is not asked.
+#[cfg(any(feature = "linux-abi", feature = "domain-child-cap-canary"))]
+fn hosts_foreign_children() -> bool {
+    #[cfg(feature = "personality-foreign")]
+    if !cfg!(feature = "child-cap-linux-only-canary") && azos_sched::foreign::current_entry() != 0 {
+        return true;
+    }
+    cfg!(feature = "child-cap-any-caller-canary") || azos_sched::scheduler::current_is_linux()
+}
+
+/// `DOMAIN_CHILD_CAP`: a handle to the Domain of `tid`, a child of `me` (its
+/// parent now: the task that forked it, or the subreaper that adopted it),
+/// minted once. Only a caller that hosts a foreign program has it
+/// ([`hosts_foreign_children`]); any other caller, and a build without the
+/// Linux personality, answers `Invalid` before `tid` is looked at. Absent, not
+/// a child, and a task of the caller's own Domain answer alike (`NoTask`); a
+/// Domain already given its handle (by this op or by a `SPAWN_F_DOMAIN_CAP`
+/// spawn, closed since or not, to this caller or to a parent the child had
+/// before it was adopted) is `Denied`. Canary `child-cap-ancestry-canary`:
+/// any ancestor within the bound mints; canary `child-cap-remint-canary`: the
+/// mark is not asked.
 #[cfg(any(feature = "linux-abi", feature = "domain-child-cap-canary"))]
 pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
+    if !hosts_foreign_children() {
+        return Status::Invalid.to_syscall_ret();
+    }
     let esrch = Status::NoTask.to_syscall_ret();
     let Ok(tid) = u32::try_from(tid) else { return esrch };
     let own = azos_sched::idx_for_tid(me).map(azos_sched::task_domain);
-    let theirs = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain);
-    if tid == me || theirs.is_none() || theirs == own || !azos_sched::scheduler::task_is_ancestor(me, tid) {
+    let Some(theirs) = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) else { return esrch };
+    let related = if cfg!(feature = "child-cap-ancestry-canary") {
+        azos_sched::scheduler::task_is_ancestor(me, tid)
+    } else {
+        azos_sched::scheduler::parent_of_tid(tid) == me
+    };
+    if tid == me || theirs == domain::NONE || Some(theirs) == own || !related {
         return esrch;
     }
-    match mint(me, tid) {
-        Some(h) => i64::from(h.as_raw()),
-        None => Status::TableFull.to_syscall_ret(),
+    if !domain::claim_handle(theirs) && !cfg!(feature = "child-cap-remint-canary") {
+        return Status::Denied.to_syscall_ret();
+    }
+    match azos_ipc::cap_store::grant::<targets::Domain>(me, CapPerms::RW, theirs) {
+        Some(c) => i64::from(c.raw().as_raw()),
+        None => {
+            domain::unclaim_handle(theirs);
+            Status::TableFull.to_syscall_ret()
+        }
     }
 }
 
