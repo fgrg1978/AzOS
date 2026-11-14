@@ -13,7 +13,7 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   and `spec_end` (a held chain of drives, committed through the gate or dropped),
   appended after `command`; `UNSUPPORTED` unless Kconfig `EFFECT_SPECULATION`.
   Decision rule `speculative` (98). No syscall number or capability kind is added.
-- Decision rule `estop-ingress` (99): the e-stop ingress's refused frames and releases.
+- Decision rule `estop-ingress` (100): the e-stop ingress's refused frames and releases.
   No syscall number or capability kind is added.
 - `CAP_INFO_ENDPOINT` (3), a `SYS_CAP_INFO` query: the caller's handle on the
   endpoint named `endpoint.<name>` (`a0` the name, `a2` its length, `a3` the
