@@ -16,7 +16,7 @@ arch/api	34	10	0	0	0	41
 arch/facade	0	0	0	0	1	0
 arch/riscv	160	42	0	3	0	92
 arch/x86_64	161	18	4	11	0	59
-crates/core/abi	3	2	0	0	0	22
+crates/core/abi	3	2	0	0	0	18
 crates/core/actuation	0	0	0	0	1	0
 crates/core/azos-config	0	0	0	0	1	-
 crates/core/bytepipe	4	4	0	0	0	100
@@ -38,7 +38,7 @@ crates/core/image	0	0	0	0	1	0
 crates/core/inspect	1	1	0	0	0	3
 crates/core/ipc	36	9	6	0	0	50
 crates/core/ktest	3	0	0	0	0	66
-crates/core/libsys	110	10	2	0	0	94
+crates/core/libsys	127	16	2	0	0	96
 crates/core/libsys-macros	0	0	0	0	1	-
 crates/core/limits	4	0	0	0	0	9
 crates/core/linux-abi	0	0	0	0	1	0
@@ -46,6 +46,7 @@ crates/core/lx-loader	0	0	0	0	1	-
 crates/core/mm	328	50	13	0	0	82
 crates/core/ota	0	0	0	0	0	0
 crates/core/percpu	2	4	1	0	0	74
+crates/core/personality	0	0	0	0	1	0
 crates/core/pkg	0	0	0	0	1	0
 crates/core/records	8	1	1	0	0	100
 crates/core/recovery	5	0	0	0	0	56
@@ -115,7 +116,7 @@ crates/lib/bench	0	0	0	0	1	0
 crates/lib/control/ahrs	0	0	0	0	1	0
 crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
-crates/net/stack	20	0	2	0	0	58
+crates/net/stack	20	0	2	0	0	57
 crates/net/tftp	0	0	0	0	1	-
 kernel	418	15	13	53	0	61
 micro	20	4	0	0	0	67
@@ -146,7 +147,7 @@ userspace/lib/tls-probe	0	1	0	0	0	-
 userspace/lib/ualloc	10	5	2	0	0	-
 userspace/lib/zenoh	0	0	0	0	1	-
 userspace/services/audiod	4	0	1	0	0	-
-userspace/services/companion_client	35	0	0	0	0	-
+userspace/services/companion_client	34	0	0	0	0	-
 userspace/services/compmgr	1	0	0	0	0	-
 userspace/services/compositor	4	0	2	0	0	-
 userspace/services/coreutil	1	0	0	0	0	-
@@ -175,4 +176,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	495
+@unsafe-share	496
