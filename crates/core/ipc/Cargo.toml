@@ -84,6 +84,9 @@ port-recheck-canary = []
 # io_ring K1 canary: OP_FSYNC completes in the submit (the synchronous answer),
 # so `a_write_is_queued_and_its_fsync_completes_only_after_the_flush` goes red.
 ioring-sync-fsync-canary = []
+# io_ring canary (host suite ipc-tests): an OP_NET_ACCEPT completion carries 0
+# and no CQE_F_HANDLE instead of the handle it minted.
+accept-cqe-no-handle-canary = []
 # io_ring registered buffers: a vacated ring forgets the pins its buffers hold,
 # so `a_vacated_ring_gives_every_pin_back` goes red. Host suite only.
 ioring-regbuf-leak-canary = []

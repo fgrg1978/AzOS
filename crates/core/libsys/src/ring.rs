@@ -24,10 +24,10 @@ use super::syscall1;
 // The page layout, opcodes and flags: one definition in `crates/core/abi`, which the
 // kernel's `IoRing` is asserted against at compile time.
 pub use azos_abi::io_ring::{
-    CALL_WINDOW, CALL_WORDS, CQ_ENTRIES, CQ_HEAD, CQ_SIZE, CQ_TAIL, CQE_F_DURABLE, CQE_F_QUEUED, CQE_F_REFUSED,
+    CALL_WINDOW, CALL_WORDS, CQ_ENTRIES, CQ_HEAD, CQ_SIZE, CQ_TAIL, CQE_F_DURABLE, CQE_F_HANDLE, CQE_F_QUEUED, CQE_F_REFUSED,
     DATA, DATA_SIZE, IO_RING_VERSION, VERSION,
     OP_BLOCK_READ, OP_BLOCK_WRITE, OP_BUF_REGISTER, OP_BUF_UNREGISTER, OP_CALL, OP_FILE_READ, OP_FILE_WRITE, OP_FSYNC,
-    OP_NET_RECV, OP_NET_SEND, OP_NOP, OP_NOTIFY_WAIT, OP_SQPOLL_START, OP_TIMER, SQ_ENTRIES, SQ_FLAGS,
+    OP_NET_ACCEPT, OP_NET_CONNECT, OP_NET_RECV, OP_NET_SEND, OP_NOP, OP_NOTIFY_WAIT, OP_SQPOLL_START, OP_TIMER, SQ_ENTRIES, SQ_FLAGS,
     SQE_F_FIXED, SQE_F_LINK, SQ_F_NEED_WAKEUP, SQ_F_SQPOLL, SQ_HEAD, SQ_SIZE, SQ_TAIL,
 };
 
@@ -91,6 +91,14 @@ impl Cqe {
     #[inline(always)]
     pub const fn durable(&self) -> bool {
         self.flags & CQE_F_DURABLE != 0
+    }
+
+    /// The `Cap<Socket>` an `OP_NET_ACCEPT` minted into this task's table
+    /// (`CQE_F_HANDLE`), the whole word; `None` for any other completion.
+    /// [`Self::result`] does not read it: a handle's word may look negative.
+    #[inline(always)]
+    pub const fn accepted(&self) -> Option<u32> {
+        if self.flags & CQE_F_HANDLE != 0 { Some(self.word as u32) } else { None }
     }
 }
 
@@ -247,6 +255,23 @@ impl Ring {
     #[inline(always)]
     pub fn send(&self, socket: CapRef<'_, Socket>, src: Buf, tag: u64) -> bool {
         self.push_buf(OP_NET_SEND, socket.raw(), src, tag)
+    }
+
+    /// Queue a connect of `socket` (needs `WRITE`) with the
+    /// `azos_abi::net::ConnectReq` at data-buffer offset `off` (the peer and
+    /// the deadline): completes when the handshake ends, `0` connected or
+    /// `TimedOut` at the deadline.
+    #[inline(always)]
+    pub fn connect(&self, socket: CapRef<'_, Socket>, off: u32, tag: u64) -> bool {
+        self.push(OP_NET_CONNECT, 0, [socket.raw(), off, azos_abi::net::CONNECT_REQ_LEN as u32], 0, tag)
+    }
+
+    /// Queue an accept on the listening `socket` (needs `READ`): completes
+    /// when a connection is there, its new handle in [`Cqe::accepted`]. N
+    /// entries take N connections in one enter.
+    #[inline(always)]
+    pub fn accept(&self, socket: CapRef<'_, Socket>, tag: u64) -> bool {
+        self.push(OP_NET_ACCEPT, 0, [socket.raw(), 0, 0], 0, tag)
     }
 
     /// Queue a read (`write` false) or a write of `len` bytes (whole sectors)

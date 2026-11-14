@@ -136,6 +136,16 @@ pub const OP_BLOCK_READ: u16 = 20;
 /// Write sectors of a partition from the data buffer, as [`OP_BLOCK_READ`].
 /// Needs `WRITE`, and is refused while contained.
 pub const OP_BLOCK_WRITE: u16 = 21;
+/// `NODE_CONNECT` on a ring: `param0` a `Cap<Socket>` handle of the ring's
+/// owner (`WRITE`), `param1`/`param2` the `data_buf` window of an
+/// `azos_abi::net::ConnectReq`, copied out once. The handshake is started
+/// without waiting and the entry parks until it ends or its deadline passes.
+pub const OP_NET_CONNECT: u16 = 22;
+/// `NODE_ACCEPT` on a ring: `param0` a listening `Cap<Socket>` of the ring's
+/// owner (`READ`). Completes at once when a connection is waiting, else
+/// parks until one is; the new handle rides in the completion with
+/// [`CQE_F_HANDLE`].
+pub const OP_NET_ACCEPT: u16 = 23;
 
 /// [`SqEntry::flags`] bit: the next entry runs only after this one completed
 /// in its pass with a non-negative result. A failed or refused linked entry
@@ -243,6 +253,12 @@ pub const CQE_F_QUEUED: u32 = 1 << 1;
 /// with result 0; a failed flush completes with `Io` and no flag.
 pub const CQE_F_DURABLE: u32 = 1 << 2;
 
+/// [`CqEntry::flags`] bit: `result` holds, all 32 bits of it, the handle an
+/// [`OP_NET_ACCEPT`] minted into the owner's table. A handle's top bits are its
+/// capability type, so the word may read negative: it is not a failure, and a
+/// linked entry after it runs.
+pub const CQE_F_HANDLE: u32 = 1 << 3;
+
 // The ring page is ABI: ring 3 reads and writes it at the address
 // `SYS_RING_SETUP` returns. These pin the offsets it relies on.
 const _: () = {
@@ -277,6 +293,9 @@ const _: () = {
     assert!(OP_FSYNC == azos_abi::io_ring::OP_FSYNC);
     assert!(OP_BLOCK_READ == azos_abi::io_ring::OP_BLOCK_READ);
     assert!(OP_BLOCK_WRITE == azos_abi::io_ring::OP_BLOCK_WRITE);
+    assert!(OP_NET_CONNECT == azos_abi::io_ring::OP_NET_CONNECT);
+    assert!(OP_NET_ACCEPT == azos_abi::io_ring::OP_NET_ACCEPT);
+    assert!(CQE_F_HANDLE == azos_abi::io_ring::CQE_F_HANDLE);
     assert!(SQE_F_LINK == azos_abi::io_ring::SQE_F_LINK);
     assert!(CQE_F_QUEUED == azos_abi::io_ring::CQE_F_QUEUED);
     assert!(CQE_F_DURABLE == azos_abi::io_ring::CQE_F_DURABLE);
@@ -521,6 +540,12 @@ enum ParkedOn {
     /// layer: the token [`IoRingOps::block_start`] answered, the data-buffer
     /// offset and byte length of the window, and whether it is a write.
     Block(u32, u16, u16, bool),
+    /// [`OP_NET_ACCEPT`]: the listener's `Cap<Socket>` handle, resolved again
+    /// on every look.
+    Accept(u32),
+    /// [`OP_NET_CONNECT`] with its handshake running: the socket's handle and
+    /// the deadline in nanoseconds (`u64::MAX`: the stack's own budget).
+    Connect(u32, u64),
 }
 
 /// One parked entry: what it waits for and the tag its completion carries.
@@ -1724,6 +1749,25 @@ pub struct IoRingOps {
     /// (status first, zeros past it); `Err` with the negative errno of a
     /// refusal made before the interface ran.
     pub idl_call:      fn(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32>,
+    /// `NODE_ACCEPT` below the trap: resolve the listener `cap` in `owner_tid`'s
+    /// table (`READ`) and check its owner stamp as the typed call does, then
+    /// take one waiting connection, stamp it the owner's and mint its
+    /// `Cap<Socket>` into the owner's table: `Some(Ok(handle))`, `None` when no
+    /// connection is waiting (the entry parks), `Some(Err)` for a refusal
+    /// (containment, a full table). Never waits.
+    pub net_accept:    fn(owner_tid: u32, cap: u32) -> Option<OpResult>,
+    /// `NODE_CONNECT` below the trap: resolve `cap` (`WRITE`, containment) and
+    /// its owner stamp, and START a connect to `req`'s peer without waiting:
+    /// `Ok(0)` done (a datagram socket), `Ok(1)` a handshake running (the
+    /// entry parks), `Ok` with a negative status for the stack's refusal (the
+    /// egress gate), `Err` for a refusal before anything was started.
+    pub net_connect:   fn(owner_tid: u32, cap: u32, req: &azos_abi::net::ConnectReq) -> OpResult,
+    /// A look at a started connect: `None` while its handshake runs and
+    /// `deadline_ns` (`u64::MAX`: none of its own) has not passed; else
+    /// `Some(Ok(0))` connected, `Some(Ok(TimedOut))` past the deadline (the
+    /// handshake given up), `Some(Ok(-1))` refused or reset, `Some(Err)` for a
+    /// handle that no longer resolves.
+    pub net_connect_poll: fn(owner_tid: u32, cap: u32, deadline_ns: u64) -> Option<OpResult>,
 }
 
 /// What [`IoRingOps::buf_pin`] answers: the pinned object's packed reference
@@ -2160,6 +2204,7 @@ unsafe fn run_pass(
                 Ok(v) if v > 0 && (sqe.opcode == OP_FILE_WRITE || sqe.opcode == OP_NET_SEND) => {
                     (v, CQE_F_QUEUED)
                 }
+                Ok(v) if sqe.opcode == OP_NET_ACCEPT => accepted(v),
                 Ok(v) => (v, 0),
                 Err(errno) => (errno, CQE_F_REFUSED),
             };
@@ -2167,7 +2212,7 @@ unsafe fn run_pass(
             completions += 1;
             head = head.wrapping_add(1);
             if linked {
-                cancel = result < 0 || flags & CQE_F_REFUSED != 0;
+                cancel = failed(result, flags);
             }
         }
 
@@ -2192,7 +2237,13 @@ unsafe fn run_pass(
         for p in parked.e.iter() {
             match p.on {
                 ParkedOn::Timer(d) => next_deadline_ns = next_deadline_ns.min(d),
-                ParkedOn::Word(..) => words = true,
+                // Nothing posts a socket's readiness to the ring: only a later
+                // look completes these, as a notify wait.
+                ParkedOn::Word(..) | ParkedOn::Accept(_) => words = true,
+                ParkedOn::Connect(_, d) => {
+                    words = true;
+                    next_deadline_ns = next_deadline_ns.min(d);
+                }
                 // Posted by the flush path (`io_ring_flush_posted`) and the
                 // worker (`io_ring_worker_pass`).
                 ParkedOn::Flush(_) | ParkedOn::Block(..) | ParkedOn::Free => {}
@@ -2290,12 +2341,21 @@ unsafe fn reap_parked(ring: *mut IoRing, parked: &mut ParkedSet, ops: &IoRingOps
                     Some(r) => Ok(r),
                 }
             }
+            ParkedOn::Accept(cap) => match (ops.net_accept)(owner_tid, cap) {
+                None => continue,
+                Some(r) => r,
+            },
+            ParkedOn::Connect(cap, deadline) => match (ops.net_connect_poll)(owner_tid, cap, deadline) {
+                None => continue,
+                Some(r) => r,
+            },
         };
         let (result, flags) = match r {
             Ok(0) if matches!(p.on, ParkedOn::Flush(_)) => (0, CQE_F_DURABLE),
             // A block write the device completed is on the device, not yet
             // durable: `OP_FSYNC` is the flush point.
             Ok(v) if v > 0 && matches!(p.on, ParkedOn::Block(_, _, _, true)) => (v, CQE_F_QUEUED),
+            Ok(v) if matches!(p.on, ParkedOn::Accept(_)) => accepted(v),
             Ok(v) => (v, 0),
             Err(e) => (e, CQE_F_REFUSED),
         };
@@ -2303,7 +2363,7 @@ unsafe fn reap_parked(ring: *mut IoRing, parked: &mut ParkedSet, ops: &IoRingOps
         if p.link {
             // The barrier is down; a failure cancels what it guarded.
             parked.barrier = false;
-            parked.cancel_next = result < 0;
+            parked.cancel_next = failed(result, flags);
         }
         *p = Parked { on: ParkedOn::Free, user_data: 0, link: false };
         parked.n -= 1;
@@ -2324,6 +2384,54 @@ enum Step {
     Handoff,
     /// [`OP_SQPOLL_START`], admitted by seccomp; the pass decides the rest.
     StartSqpoll,
+}
+
+/// [`OP_NET_CONNECT`]: the request copied out of its window once, then the
+/// connect started. A started handshake needs a parked slot to finish in, so
+/// with none free the entry is refused before anything is started.
+#[inline(never)]
+fn dispatch_connect(
+    sqe: &SqEntry,
+    data_buf: &[u8; RING_DATA_BUF_SIZE],
+    ops: &IoRingOps,
+    owner_tid: u32,
+    parked_free: bool,
+) -> Step {
+    use azos_abi::net::{ConnectReq, CONNECT_REQ_LEN};
+    if let Err(e) = admit(ops, owner_tid, OpGate::Op(azos_abi::invoke::NODE_CONNECT)) {
+        return Step::Done(Err(e));
+    }
+    let (offset, len) = (sqe.param1 as usize, sqe.param2 as usize);
+    if len != CONNECT_REQ_LEN || !window_ok(offset, len) {
+        return Step::Done(Err(IO_ERR_INVALID_PARAM));
+    }
+    let at = window_start(offset);
+    let mut raw = [0u8; CONNECT_REQ_LEN];
+    raw.copy_from_slice(&data_buf[at..at + CONNECT_REQ_LEN]);
+    let Ok(req) = ConnectReq::from_bytes(&raw) else {
+        return Step::Done(Err(IO_ERR_INVALID_PARAM));
+    };
+    if !parked_free {
+        return Step::Done(Err(IO_ERR_PARKED_FULL));
+    }
+    match (ops.net_connect)(owner_tid, sqe.param0, &req) {
+        Ok(1) => Step::Park(ParkedOn::Connect(sqe.param0, req.deadline())),
+        r => Step::Done(r),
+    }
+}
+
+/// The completion word and flags of an entry that ran: a handle an
+/// [`OP_NET_ACCEPT`] minted rides with [`CQE_F_HANDLE`].
+#[inline(always)]
+fn accepted(handle: i32) -> (i32, u32) {
+    if cfg!(feature = "accept-cqe-no-handle-canary") { (0, 0) } else { (handle, CQE_F_HANDLE) }
+}
+
+/// Did a completion fail, for the entry linked after it: a negative word that
+/// is not a handle, or a refusal.
+#[inline(always)]
+const fn failed(result: i32, flags: u32) -> bool {
+    (result < 0 && flags & CQE_F_HANDLE == 0) || flags & CQE_F_REFUSED != 0
 }
 
 /// Must the worker run entry `opcode`, not this pass? `may_block`: the pass is
@@ -2408,6 +2516,16 @@ fn dispatch_entry(
             Step::StartSqpoll
         }
         OP_BLOCK_READ | OP_BLOCK_WRITE => dispatch_block(sqe, data_buf, ops, owner_tid, owner_priv, may_block, worker, parked_free),
+        OP_NET_ACCEPT => {
+            if let Err(e) = admit(ops, owner_tid, OpGate::Op(azos_abi::invoke::NODE_ACCEPT)) {
+                return Step::Done(Err(e));
+            }
+            match (ops.net_accept)(owner_tid, sqe.param0) {
+                Some(r) => Step::Done(r),
+                None => Step::Park(ParkedOn::Accept(sqe.param0)),
+            }
+        }
+        OP_NET_CONNECT => dispatch_connect(sqe, data_buf, ops, owner_tid, parked_free),
         OP_FSYNC => {
             if let Err(e) = admit(ops, owner_tid, OpGate::Op(azos_abi::invoke::NODE_FSYNC)) {
                 return Step::Done(Err(e));
@@ -2473,6 +2591,8 @@ pub const fn opcode_gate(opcode: u16) -> Option<OpGate> {
         OP_FSYNC => Some(OpGate::Op(inv::NODE_FSYNC)),
         OP_BLOCK_READ | OP_BLOCK_WRITE => Some(OpGate::Iface(key::BLOCK)),
         OP_NOTIFY_WAIT => Some(OpGate::Syscall(nr::SYS_FUTEX_WAIT)),
+        OP_NET_CONNECT => Some(OpGate::Op(inv::NODE_CONNECT)),
+        OP_NET_ACCEPT => Some(OpGate::Op(inv::NODE_ACCEPT)),
         _ => None,
     }
 }
@@ -3326,6 +3446,43 @@ mod tests {
         Ok(n as i32)
     }
 
+    /// Connections waiting on the test listener.
+    static ACCEPT_WAITING: AtomicU32 = AtomicU32::new(0);
+    /// The handle the test listener's accept mints: its type bits make it
+    /// negative as an `i32`, as a real `Cap<Socket>` is.
+    const ACCEPTED: u32 = 0x9A00_0042;
+    fn hook_net_accept(_owner: u32, cap: u32) -> Option<OpResult> {
+        if cap == BAD_CAP {
+            return Some(Err(E_STALE));
+        }
+        let n = ACCEPT_WAITING.load(AOrd::SeqCst);
+        if n == 0 {
+            return None;
+        }
+        ACCEPT_WAITING.store(n - 1, AOrd::SeqCst);
+        Some(Ok(ACCEPTED as i32))
+    }
+    /// Whether the test socket's handshake has ended (connected).
+    static CONNECTED: AtomicU32 = AtomicU32::new(0);
+    /// `(cap, peer port, deadline)` of every connect started.
+    static CONNECT_SEEN: Mutex<Vec<(u32, u16, u64)>> = Mutex::new(Vec::new());
+    fn hook_net_connect(_owner: u32, cap: u32, req: &azos_abi::net::ConnectReq) -> OpResult {
+        if cap == BAD_CAP {
+            return Err(E_STALE);
+        }
+        CONNECT_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((cap, req.to.port(), req.deadline()));
+        Ok(1)
+    }
+    fn hook_net_connect_poll(_owner: u32, _cap: u32, deadline_ns: u64) -> Option<OpResult> {
+        if CONNECTED.load(AOrd::SeqCst) != 0 {
+            return Some(Ok(0));
+        }
+        if deadline_ns != u64::MAX && hook_deadline_reached(deadline_ns) {
+            return Some(Ok(azos_abi::error::Status::TimedOut.to_syscall_ret() as i32));
+        }
+        None
+    }
+
     /// The arena the test "pins": registered buffers live in it, as the kernel's
     /// do in the direct map of the frames it pinned.
     const ARENA_LEN: usize = 8192;
@@ -3634,6 +3791,9 @@ mod tests {
         buf_unpin:   hook_buf_unpin,
         buf_usable:  hook_buf_usable,
         idl_call:    hook_idl_call,
+        net_accept:  hook_net_accept,
+        net_connect: hook_net_connect,
+        net_connect_poll: hook_net_connect_poll,
     };
 
     /// Put the test table's hooks back to "allow, not contained, nothing seen".
@@ -4881,6 +5041,8 @@ mod tests {
             (OP_BLOCK_WRITE, dev(key::BLOCK), 14),
             (OP_BUF_REGISTER, opg(azos_abi::invoke::MEMOBJ_ACQUIRE), 0x2301),
             (OP_BUF_UNREGISTER, opg(azos_abi::invoke::MEMOBJ_ACQUIRE), 0x2301),
+            (OP_NET_CONNECT, opg(azos_abi::invoke::NODE_CONNECT), 0x6805),
+            (OP_NET_ACCEPT, opg(azos_abi::invoke::NODE_ACCEPT), 0x680F),
         ];
         for (op, gate, literal) in table {
             assert_eq!(opcode_gate(op), Some(gate), "opcode {op}");
@@ -4907,7 +5069,7 @@ mod tests {
         }
         assert_eq!(CALLS.load(AOrd::SeqCst), 0, "a denied call reached its endpoint");
         assert!(io_seen().is_empty(), "a denied file or channel entry reached its hook");
-        for op in [OP_NOP, 1, 7, 15, 22, u16::MAX] {
+        for op in [OP_NOP, 1, 7, 15, 24, u16::MAX] {
             assert_eq!(opcode_gate(op), None, "opcode {op}");
         }
     }
@@ -4938,6 +5100,8 @@ mod tests {
             (OP_NOTIFY_WAIT, bw),
             (OP_SQPOLL_START, bw),
             (OP_NET_SEND, pledge_class(CLASS_NET)),
+            (OP_NET_CONNECT, pledge_class(CLASS_NET)),
+            (OP_NET_ACCEPT, pledge_class(CLASS_NET)),
             (OP_NET_RECV, pledge_class(CLASS_NET)),
             (OP_FILE_READ, pledge_class(CLASS_READ)),
             (OP_FILE_WRITE, pledge_class(CLASS_WRITE)),
@@ -5121,6 +5285,94 @@ mod tests {
             queue(phys, sqe(OP_TIMER, 50, 0, 0, 0, 0));
             assert_eq!(io_ring_submit(id), 1);
             assert_eq!(done((*ring).cq_entries[1]), (1, 0), "a passed deadline answers 1");
+        }
+    }
+
+    /// **An accept's completion carries the handle it minted.** With a
+    /// connection waiting it completes at once with [`CQE_F_HANDLE`] and the
+    /// whole handle word, negative as an `i32`, and the entry linked after it
+    /// runs; with none it parks, and a later look completes it the same way.
+    ///
+    /// **Canary** `accept-cqe-no-handle-canary`: the completion carries 0 and
+    /// no flag.
+    #[test]
+    fn an_accept_completes_with_the_handle_it_minted() {
+        let (_g, id, phys) = setup_unpriv();
+        let ring = phys as *mut IoRing;
+        ACCEPT_WAITING.store(1, AOrd::SeqCst);
+        // SAFETY: `phys` and `ring` are this test's live ring page; every access is by the test thread,
+        // between passes, and each helper called here states the same contract.
+        unsafe {
+            let mut a = tagged(sqe(OP_NET_ACCEPT, 0x79, 0, 0, 0, 0), 0xACC1);
+            a.flags = SQE_F_LINK;
+            queue(phys, a);
+            queue(phys, tagged(sqe(OP_NOP, 0, 0, 0, 0, 0), 0xACC2));
+            assert_eq!(io_ring_submit(id), 2);
+            let c = (*ring).cq_entries[0];
+            assert_eq!((c.user_data, c.result as u32, c.flags), (0xACC1, ACCEPTED, CQE_F_HANDLE));
+            assert_eq!(done((*ring).cq_entries[1]), (0, 0), "the linked entry ran: a handle is not a failure");
+
+            queue(phys, tagged(sqe(OP_NET_ACCEPT, 0x79, 0, 0, 0, 0), 0xACC3));
+            assert_eq!(io_ring_submit(id), 0, "nothing waiting: the accept parks");
+            assert_eq!(__io_ring_parked_for_tests(id as usize), 1);
+            ACCEPT_WAITING.store(1, AOrd::SeqCst);
+            assert_eq!(io_ring_submit(id), 1, "a later look takes the connection");
+            let c = (*ring).cq_entries[2];
+            assert_eq!((c.user_data, c.result as u32, c.flags), (0xACC3, ACCEPTED, CQE_F_HANDLE));
+            assert_eq!(__io_ring_parked_for_tests(id as usize), 0);
+
+            queue(phys, sqe(OP_NET_ACCEPT, BAD_CAP, 0, 0, 0, 0));
+            assert_eq!(io_ring_submit(id), 1);
+            assert_eq!(done((*ring).cq_entries[3]), (E_STALE, CQE_F_REFUSED));
+        }
+    }
+
+    /// **A connect is started from a request read once, and parks until its
+    /// handshake ends or its deadline passes.** A window that is not one
+    /// `ConnectReq`, or whose peer is malformed, is refused before anything
+    /// starts.
+    #[test]
+    fn a_connect_parks_until_the_handshake_or_its_deadline() {
+        use azos_abi::net::{ConnectReq, SockAddr, CONNECT_REQ_LEN};
+        let (_g, id, phys) = setup_unpriv();
+        let ring = phys as *mut IoRing;
+        CONNECT_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        CONNECTED.store(0, AOrd::SeqCst);
+        NOW_NS.store(100, AOrd::SeqCst);
+        let len = CONNECT_REQ_LEN as u32;
+        // SAFETY: `phys` and `ring` are this test's live ring page; every access is by the test thread,
+        // between passes, and each helper called here states the same contract.
+        unsafe {
+            let req = ConnectReq::new(SockAddr::v4([127, 0, 0, 1], 7), 300);
+            (&mut (*ring).data_buf)[64..64 + CONNECT_REQ_LEN].copy_from_slice(&req.to_bytes());
+            queue(phys, tagged(sqe(OP_NET_CONNECT, 0x77, 64, len, 0, 0), 0xC0));
+            assert_eq!(io_ring_submit(id), 0, "the handshake runs: parked");
+            assert_eq!(*CONNECT_SEEN.lock().unwrap(), vec![(0x77, 7, 300)]);
+            (&mut (*ring).data_buf)[64] = 0xEE;
+            CONNECTED.store(1, AOrd::SeqCst);
+            assert_eq!(io_ring_submit(id), 1);
+            assert_eq!(done((*ring).cq_entries[0]), (0, 0), "connected, from the request read when it started");
+
+            CONNECTED.store(0, AOrd::SeqCst);
+            (&mut (*ring).data_buf)[64..64 + CONNECT_REQ_LEN].copy_from_slice(&req.to_bytes());
+            queue(phys, sqe(OP_NET_CONNECT, 0x77, 64, len, 0, 0));
+            assert_eq!(io_ring_submit(id), 0);
+            NOW_NS.store(300, AOrd::SeqCst);
+            assert_eq!(io_ring_submit(id), 1);
+            assert_eq!(done((*ring).cq_entries[1]), (azos_abi::error::Status::TimedOut.to_syscall_ret() as i32, 0));
+
+            let before = CONNECT_SEEN.lock().unwrap().len();
+            for (off, l) in [(64u32, len - 1), (64, len + 1), (RING_DATA_BUF_SIZE as u32 - 8, len)] {
+                queue(phys, sqe(OP_NET_CONNECT, 0x77, off, l, 0, 0));
+                assert_eq!(io_ring_submit(id), 1, "offset {off} len {l}");
+            }
+            (&mut (*ring).data_buf)[64] = 2;
+            queue(phys, sqe(OP_NET_CONNECT, 0x77, 64, len, 0, 0));
+            assert_eq!(io_ring_submit(id), 1, "a Linux family word");
+            for i in 2..6 {
+                assert_eq!(done((*ring).cq_entries[i]), (IO_ERR_INVALID_PARAM, CQE_F_REFUSED));
+            }
+            assert_eq!(CONNECT_SEEN.lock().unwrap().len(), before, "nothing was started");
         }
     }
 

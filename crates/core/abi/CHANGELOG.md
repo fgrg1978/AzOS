@@ -28,6 +28,9 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   flags, every other bit refused) and `SockAddr`, one 20-byte address for
   both families (family 4 or 6, a zero byte, the port big-endian, sixteen
   address bytes), and `ConnectReq`, a ring connect's peer and deadline.
+- `io_ring`: `OP_NET_CONNECT` (22) and `OP_NET_ACCEPT` (23), and
+  `CQE_F_HANDLE`: the completion's word is the handle the entry minted.
+  `IO_RING_VERSION` is 4.
 - `syscall_nr::PORT_SRC_STOP` (10), reserved for the stop notice.
 
 - `cap::CapRef::from_raw` and `from_raw_unchecked`: a view of a handle word

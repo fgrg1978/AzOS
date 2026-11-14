@@ -54,6 +54,9 @@ pub const KERNEL_IORING_OPS_TABLE: IoRingOps = IoRingOps {
     buf_unpin,
     buf_usable,
     idl_call,
+    net_accept,
+    net_connect,
+    net_connect_poll,
 };
 
 azos_common::ro_hook! {
@@ -323,6 +326,87 @@ fn net_recv(owner_tid: u32, cap_raw: u32, buf: *mut u8, len: usize) -> OpResult 
         return Ok(Status::Eof.to_syscall_ret() as i32);
     }
     Ok(n)
+}
+
+/// The socket a ring entry's `Cap<Socket>` handle names in the OWNER's table
+/// (`need`, the op's mask and containment), its refusal recorded as the typed
+/// call records it, and its owner stamp checked as `socket_access_ok` does.
+fn ring_socket(owner_tid: u32, cap_raw: u32, need: azos_abi::cap::CapPerms, op: u16) -> Result<i32, i32> {
+    use azos_abi::cap::CapHandle;
+    use azos_ipc::cap::{targets::Socket, Cap};
+    let cap: Cap<Socket> = Cap::from_raw(CapHandle::from_raw(cap_raw));
+    let fd = match azos_ipc::cap_store::with_table(owner_tid, |t| t.get_op(cap, need, op)) {
+        Some(Ok(fd)) => fd as i32,
+        Some(Err(e)) => return refuse(owner_tid, ty::SOCKET, e),
+        None => return Err(errno(Status::Invalid)),
+    };
+    if azos_net::socket_owner(fd) != Some(owner_tid) {
+        crate::handlers::note_typed_denial_for(owner_tid, ty::SOCKET, azos_ipc::cap::CapError::MissingPerms);
+        return Err(crate::handlers::E_PERM as i32);
+    }
+    Ok(fd)
+}
+
+/// `NODE_ACCEPT` on a ring: the listener resolved in the owner's table, then
+/// one waiting connection taken and its `Cap<Socket>` minted into the OWNER's
+/// table, stamped the owner's: the pass may be the SQ poller's, whose own task
+/// owns nothing. Like the typed call it drains the NIC itself when no net-poll
+/// task runs. `None` with nothing waiting: the entry parks and is looked at
+/// again on the ring's next pass.
+fn net_accept(owner_tid: u32, cap_raw: u32) -> Option<OpResult> {
+    use azos_abi::cap::CapPerms;
+    let fd = match ring_socket(owner_tid, cap_raw, CapPerms::READ, azos_abi::invoke::NODE_ACCEPT) {
+        Ok(fd) => fd,
+        Err(e) => return Some(Err(e)),
+    };
+    if write_contained() {
+        return Some(Err(crate::handlers::E_CONTAINED as i32));
+    }
+    if !azos_net::poller_running() {
+        azos_net::net_poll();
+    }
+    match crate::handlers::accept_into(fd, owner_tid, owner_tid) {
+        Ok(h) => Some(Ok(h as i32)),
+        Err(e) if e == errno(Status::Again) as i64 => None,
+        Err(e) => Some(Err(e as i32)),
+    }
+}
+
+/// `NODE_CONNECT` on a ring: the socket resolved with `WRITE` (containment
+/// refuses it, as it refuses the typed call), then the connect started with
+/// no wait: `Ok(1)` while its handshake runs. A deadline already past is
+/// `Deadline`, before anything leaves.
+fn net_connect(owner_tid: u32, cap_raw: u32, req: &azos_abi::net::ConnectReq) -> OpResult {
+    use azos_abi::cap::CapPerms;
+    let fd = ring_socket(owner_tid, cap_raw, CapPerms::WRITE, azos_abi::invoke::NODE_CONNECT)?;
+    if write_contained() {
+        return Err(crate::handlers::E_CONTAINED as i32);
+    }
+    let d = req.deadline();
+    if d != u64::MAX && deadline_reached(d) {
+        return Err(errno(Status::Deadline));
+    }
+    let r = azos_net::socket::socket_connect_start(fd, &azos_net::socket::WireAddr::from_native(&req.to));
+    Ok(if r == azos_net::socket::CONNECT_PENDING { 1 } else { r })
+}
+
+/// A look at a ring connect's handshake: the handle resolved again (one
+/// revoked meanwhile ends the entry), the handshake given up at its deadline.
+/// With no deadline of its own the connection's own SYN retries end it.
+fn net_connect_poll(owner_tid: u32, cap_raw: u32, deadline_ns: u64) -> Option<OpResult> {
+    use azos_abi::cap::CapPerms;
+    let fd = match ring_socket(owner_tid, cap_raw, CapPerms::WRITE, azos_abi::invoke::NODE_CONNECT) {
+        Ok(fd) => fd,
+        Err(e) => return Some(Err(e)),
+    };
+    match azos_net::socket::socket_connect_poll(fd) {
+        azos_net::socket::CONNECT_PENDING if deadline_ns != u64::MAX && deadline_reached(deadline_ns) => {
+            azos_net::socket::socket_connect_abort(fd);
+            Some(Ok(errno(Status::TimedOut)))
+        }
+        azos_net::socket::CONNECT_PENDING => None,
+        r => Some(Ok(r)),
+    }
 }
 
 /// The typed calls' errno for a capability refusal (`errno_for_file_err`).

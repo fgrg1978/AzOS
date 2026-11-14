@@ -619,6 +619,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
             // `check_mmap_prot` (security).
             SYS_MO_MAP,
+            // `check_tcp_accept_via_ring`: a connect and an accept on a ring.
+            SYS_RING_SETUP, SYS_RING_ENTER,
         ],
         audit: true,
         ops: inv_ops![MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE, DOMAIN_EXIT_STATS, DOMAIN_SUBREAPER, PORT_POLL, PORT_BIND, NODE_OPENAT, NODE_MKDIRAT, DOMAIN_SOCKET, NODE_READ, NODE_WRITE, NODE_SEND, DOMAIN_WAIT, DEVICE_IRQ_ACK, DOMAIN_CREATE_PORT],

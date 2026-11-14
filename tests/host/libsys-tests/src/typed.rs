@@ -732,6 +732,30 @@ mod rings_ports_calls {
 
     use ring::{CQE_F_QUEUED, CQE_F_REFUSED, OP_BUF_REGISTER, OP_BUF_UNREGISTER, OP_CALL, OP_NET_RECV, OP_NOP, OP_TIMER, SQE_F_FIXED};
 
+    /// A connect names its `ConnectReq` window, an accept only the listener;
+    /// an accept's completion is read as the handle it minted, all 32 bits,
+    /// and no other completion is.
+    #[test]
+    fn a_ring_connects_and_accepts_and_the_handle_rides_in_the_completion() {
+        use ring::{CQE_F_HANDLE, OP_NET_ACCEPT, OP_NET_CONNECT};
+        let mut p = page(IO_RING_VERSION);
+        let r = ring_over(&mut p);
+        let sock = CapRef::<targets::Socket>::from_raw(word::<targets::Socket>(8)).unwrap();
+        assert!(r.connect(sock, 64, 0xC1));
+        assert!(r.accept(sock, 0xA1));
+        let w = word::<targets::Socket>(8);
+        assert_eq!(entry(&p, 0), (OP_NET_CONNECT, 0, w, 64, azos_abi::net::CONNECT_REQ_LEN as u32, 0, 0, 0xC1));
+        assert_eq!(entry(&p, 1), (OP_NET_ACCEPT, 0, w, 0, 0, 0, 0, 0xA1));
+        let new = word::<targets::Socket>(9);
+        assert!((new as i32) < 0, "a socket handle reads negative as an i32");
+        complete(&mut p, 0, 0xA1, new as i32, CQE_F_HANDLE);
+        complete(&mut p, 1, 0xC1, 0, 0);
+        let a = r.pop().unwrap();
+        assert_eq!((a.tag(), a.accepted()), (0xA1, Some(new)));
+        let c = r.pop().unwrap();
+        assert_eq!((c.accepted(), c.result()), (None, Ok(0)));
+    }
+
     /// The setup maps the page the kernel wrote and checks its layout; a page
     /// of another layout, or an address that is no page, is refused and the
     /// handle closed; a refused setup holds nothing.

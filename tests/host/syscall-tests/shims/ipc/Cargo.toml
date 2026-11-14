@@ -58,6 +58,7 @@ revoke-chain-canary = []
 inspect-view-canary = []
 # The pulled `io_ring.rs`'s K1 canary (OP_FSYNC answers in the submit).
 ioring-sync-fsync-canary = []
+accept-cqe-no-handle-canary = []
 # io_ring registered buffers: a vacated ring forgets the pins its buffers hold,
 # so `a_vacated_ring_gives_every_pin_back` goes red. Host suite only.
 ioring-regbuf-leak-canary = []

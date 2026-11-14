@@ -31,7 +31,7 @@ pub const VERSION: usize = 3604;
 /// The layout word the kernel writes at setup. Bump it with any change to
 /// an offset, to the SQE/CQE layout or to what an opcode means. Ring 3
 /// refuses a page that carries another one (`libsys::ioring::Ring::open`).
-pub const IO_RING_VERSION: u32 = 3;
+pub const IO_RING_VERSION: u32 = 4;
 /// SQ entries.
 pub const SQ_SIZE: u32 = 32;
 /// CQ entries.
@@ -49,6 +49,11 @@ pub const CQE_F_QUEUED: u32 = 1 << 1;
 /// `CqEntry::flags` bit: an `OP_FSYNC` completed at a flush point: every
 /// write queued before it reached the device and the device flushed.
 pub const CQE_F_DURABLE: u32 = 1 << 2;
+/// `CqEntry::flags` bit: `result` is not a count or a status but a handle the
+/// entry minted into the ring owner's table (an [`OP_NET_ACCEPT`]'s new
+/// `Cap<Socket>`), all 32 bits of it: read it as `result as u32`, never by
+/// its sign.
+pub const CQE_F_HANDLE: u32 = 1 << 3;
 /// `SqEntry::flags` bit: the entry's buffer is a REGISTERED one: `reg` is the
 /// buffer's slot ([`OP_BUF_REGISTER`]), `param1` the byte offset inside it and
 /// `param2` the length, in place of a window of the data buffer. Only the
@@ -123,3 +128,18 @@ pub const OP_BLOCK_READ: u16 = 20;
 /// Write sectors of a partition from the data buffer, as [`OP_BLOCK_READ`].
 /// Needs `WRITE`, and is refused while contained.
 pub const OP_BLOCK_WRITE: u16 = 21;
+/// Connect a socket (the ring twin of the `NODE_CONNECT` op): `param0` a
+/// `Cap<Socket>` handle (`WRITE`), `param1` the byte offset in the data buffer
+/// of an `azos_abi::net::ConnectReq` (the peer and the deadline), `param2` its
+/// length, `CONNECT_REQ_LEN`. The request is read once. The handshake is
+/// started without waiting and the entry completes when it ends: `0`
+/// connected, `TimedOut` at the deadline, `-1` refused or reset. A datagram
+/// socket only fixes its peer and completes at once.
+pub const OP_NET_CONNECT: u16 = 22;
+/// Take one connection from a listening socket (the ring twin of the
+/// `NODE_ACCEPT` op): `param0` the listener's `Cap<Socket>` handle (`READ`).
+/// The entry completes when a connection is there, with [`CQE_F_HANDLE`] and
+/// the new `Cap<Socket>` (`READ | WRITE | DELEGATE`, owned by the ring's owner)
+/// in `result`; a full handle table is `TableFull` with `CQE_F_REFUSED`, the
+/// connection then closed. N entries take N connections in one enter.
+pub const OP_NET_ACCEPT: u16 = 23;

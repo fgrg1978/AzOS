@@ -216,6 +216,7 @@ fn abitest_main() -> ! {
     check_inline_dispatch_arms_refuse();
     check_udp_loopback();
     check_udp_empty_datagram();
+    check_tcp_accept_via_ring();
     check_wait_reaps_child();
     check_wait_status_reports_the_exit_code();
     check_waitpid_targets_one_child();
@@ -1448,6 +1449,81 @@ fn check_sleep_blocks() {
 }
 
 // ── Syscalls the kernel answers with sys_stub() ─────────────────────────────
+
+/// `tcp: accept via ring`: a listener bound at create, then one ring carries
+/// a connect to it and an accept on it, both parked until the handshake ends.
+/// The accept's completion holds the new `Cap<Socket>` (`CQE_F_HANDLE`), and
+/// the byte the client sent arrives on it.
+fn check_tcp_accept_via_ring() {
+    use sys::{targets::Socket, CapRef};
+    let raw = sys::net_getip();
+    if raw <= 0 { return; }
+    let ip = (raw as u32).to_be_bytes();
+    const PORT: u16 = 7316;
+    let at = sys::SockAddr::v4(ip, PORT);
+    let l = sys::socket_typed(sys::SocketKind::TCP4, Some(&at));
+    expect_true(b"tcp: accept via ring: a listener bound at create", l >= 0);
+    let c = sys::socket_typed(sys::SocketKind::TCP4, None);
+    expect_true(b"tcp: accept via ring: a client socket", c >= 0);
+    if l < 0 || c < 0 { return; }
+    expect_eq(b"tcp: accept via ring: the listener listens", sys::listen_typed(l as u32), 0);
+    let Ok(ring) = sys::ring::setup() else {
+        expect_true(b"tcp: accept via ring: a ring", false);
+        return;
+    };
+    let (Some(lr), Some(cr)) = (CapRef::<Socket>::from_raw(l as u32), CapRef::<Socket>::from_raw(c as u32)) else {
+        expect_true(b"tcp: accept via ring: socket handles", false);
+        return;
+    };
+    // The handshake is over loopback, whose depth-1 guard drops the answer a
+    // delivery triggers: the stack's own retransmits finish it, so the connect
+    // gets the stack's budget, and the client's first data segment is what
+    // carries the ACK the listener's connection needs before it can be taken.
+    let req = azos_abi::net::ConnectReq::new(at, sys::NO_DEADLINE).to_bytes();
+    // SAFETY: the ring's data buffer is `DATA_SIZE` bytes of this task's mapped ring page.
+    unsafe { core::ptr::copy_nonoverlapping(req.as_ptr(), ring.data(), req.len()) };
+    expect_true(b"tcp: accept via ring: both entries queued", ring.connect(cr, 0, 0xC0) && ring.accept(lr, 0xAC));
+    let start = sys::vdso_now_ns();
+    let within = |limit_ns: u64, spins: &mut u32| {
+        *spins += 1;
+        if start == 0 { *spins < 200_000 } else { sys::vdso_now_ns().saturating_sub(start) < limit_ns }
+    };
+    let (mut connected, mut accepted, mut sent, mut spins) = (None, None, false, 0u32);
+    while within(15_000_000_000, &mut spins) {
+        let _ = sys::ring::enter(&ring);
+        while let Some(e) = ring.pop() {
+            match e.tag() {
+                0xC0 => connected = Some(e.result()),
+                0xAC => accepted = Some(e.accepted()),
+                _ => {}
+            }
+        }
+        if connected == Some(Ok(0)) && !sent {
+            sent = sys::send_typed(c as u32, b"A") == 1;
+        }
+        if (connected.is_some() && connected != Some(Ok(0))) || accepted.is_some() { break; }
+        sys::yield_now();
+    }
+    expect_true(b"tcp: accept via ring: the connect completed", connected == Some(Ok(0)));
+    expect_true(b"tcp: accept via ring: the client sends a byte", sent);
+    let new = accepted.flatten();
+    expect_true(b"tcp: accept via ring: the accept's completion carries a handle", new.is_some());
+    if let Some(h) = new {
+        let mut buf = [0u8; 4];
+        let mut n = 0;
+        let mut spins = 0u32;
+        while within(20_000_000_000, &mut spins) {
+            n = sys::recv_typed(h, &mut buf);
+            if n > 0 { break; }
+            sys::yield_now();
+        }
+        expect_true(b"tcp: accept via ring: it arrives on the accepted handle", n == 1 && buf[0] == b'A');
+        sys::close_typed(h);
+    }
+    let _ = sys::ring::destroy(ring);
+    sys::close_typed(c as u32);
+    sys::close_typed(l as u32);
+}
 
 /// A datagram socket tells an empty queue (`Again`) from an empty datagram
 /// (`0`): an empty one and a non-empty one are sent, and both arrive, in order,

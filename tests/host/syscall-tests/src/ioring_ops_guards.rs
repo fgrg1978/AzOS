@@ -33,7 +33,7 @@ use azos_drv_actuator::pwm::{set_pwm_probe, PwmOp};
 use azos_ipc::cap::CapTarget;
 use azos_ipc::io_ring::{
     CqEntry, IoRing, SqEntry, CQE_F_DURABLE, CQE_F_QUEUED, CQE_F_REFUSED, OP_BUF_REGISTER, OP_BUF_UNREGISTER, OP_FSYNC, OP_NET_RECV,
-    OP_NET_SEND, OP_FILE_READ, OP_FILE_WRITE, SQE_F_FIXED,
+    OP_NET_ACCEPT, OP_NET_CONNECT, OP_NET_SEND, OP_FILE_READ, OP_FILE_WRITE, SQE_F_FIXED,
     OP_NOP, OP_TIMER,
     RING_CQ_SIZE, RING_SQ_SIZE,
 };
@@ -282,9 +282,9 @@ fn the_kernel_writes_the_layout_version_at_setup() {
     let mut word = [0u8; 4];
     assert!(azos_sched::copy_from_user(word.as_mut_ptr(), va + azos_abi::io_ring::VERSION, 4));
     assert_eq!(u32::from_le_bytes(word), azos_abi::io_ring::IO_RING_VERSION);
-    assert_eq!(u32::from_le_bytes(word), 3, "today's layout is version 3 (`OP_CALL`)");
+    assert_eq!(u32::from_le_bytes(word), 4, "today's layout is version 4 (`OP_NET_ACCEPT`'s handle completion)");
     // The kernel's own view of the same page agrees.
-    assert_eq!(unsafe { (*ring).version.load(Ordering::Acquire) }, 3);
+    assert_eq!(unsafe { (*ring).version.load(Ordering::Acquire) }, 4);
     assert_eq!(sys_ioring_destroy_typed(cap), 0);
 }
 
@@ -839,6 +839,72 @@ fn a_net_send_entry_resolves_the_owners_socket_cap_and_never_waits() {
     assert_eq!((n, done(c)), (1, (-1, 0)), "the owner's socket was not reached, or the answer was flagged");
     azos_net::socket_close(mine);
     azos_net::socket_close(theirs);
+}
+
+/// **`OP_NET_ACCEPT` is `NODE_ACCEPT` below the trap, for the ring's owner.**
+/// A WRITE-only handle is refused `CapPerms`, a stranger's listener the owner
+/// stamp; the owner's listener with no connection waiting parks the entry
+/// (no completion), and containment refuses a new accept with `Again`.
+#[test]
+fn a_net_accept_entry_resolves_the_owners_listener_and_parks_until_a_connection() {
+    use azos_ipc::cap::targets::Socket;
+    let _g = serial();
+    let (s, pt) = ring3();
+    let _f = file_scene();
+    let (cap, _va, ring) = create(pt);
+    azos_net::shim_arm_net_poll(true);
+    let kind = azos_abi::net::SocketKind::TCP4;
+    let mine = azos_net::socket_create_owned(kind, s.tid);
+    let theirs = azos_net::socket_create_owned(kind, s.tid + 1000);
+    assert!(mine >= 0 && theirs >= 0);
+    assert_eq!(azos_net::socket_bind(mine, &azos_net::SockAddr::v4([0; 4], 7520)), 0);
+    assert_eq!(azos_net::socket_listen_bound(mine), 0);
+    let ro = grant::<Socket>(s.tid, CapPerms::READ, mine as u32) as u32;
+    let wo = grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32) as u32;
+    let stranger = grant::<Socket>(s.tid, CapPerms::READ, theirs as u32) as u32;
+
+    let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_ACCEPT, wo, 0, 0)) };
+    assert_eq!(done(c), (Status::CapPerms.to_syscall_ret() as i32, CQE_F_REFUSED));
+    let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_ACCEPT, stranger, 0, 0)) };
+    assert_eq!(done(c), (crate::handlers::E_PERM as i32, CQE_F_REFUSED), "a stranger's listener was reached");
+    azos_ipc::cap::degraded_set(true);
+    let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_ACCEPT, ro, 0, 0)) };
+    assert_eq!(done(c), (Status::Again.to_syscall_ret() as i32, CQE_F_REFUSED), "containment let a new connection in");
+    azos_ipc::cap::degraded_set(false);
+    let (n, _) = unsafe { submit(cap, ring, sqe(OP_NET_ACCEPT, ro, 0, 0)) };
+    assert_eq!(n, 0, "no connection waiting: the accept parks");
+    azos_net::shim_arm_net_poll(false);
+    azos_net::socket_close(mine);
+    azos_net::socket_close(theirs);
+}
+
+/// **`OP_NET_CONNECT` reads its request from the data buffer once and starts
+/// the connect without waiting.** A datagram socket only fixes its peer and
+/// completes at once; a deadline already past is `Deadline`, refused before
+/// anything starts; a window that is not one request is `Invalid`.
+#[test]
+fn a_net_connect_entry_reads_its_request_once_and_never_waits() {
+    use azos_abi::net::{ConnectReq, SockAddr, CONNECT_REQ_LEN};
+    use azos_ipc::cap::targets::Socket;
+    let _g = serial();
+    let (s, pt) = ring3();
+    let _f = file_scene();
+    let (cap, _va, ring) = create(pt);
+    let mine = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, s.tid);
+    assert!(mine >= 0);
+    let wo = grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32) as u32;
+    let len = CONNECT_REQ_LEN as u32;
+    let put = |r: &ConnectReq| unsafe { (&mut (*ring).data_buf)[..CONNECT_REQ_LEN].copy_from_slice(&r.to_bytes()) };
+
+    put(&ConnectReq::new(SockAddr::v4([10, 0, 0, 9], 9000), u64::MAX));
+    let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_CONNECT, wo, 0, len)) };
+    assert_eq!(done(c), (0, 0), "a datagram socket fixes its peer at once");
+    put(&ConnectReq::new(SockAddr::v4([10, 0, 0, 9], 9000), 0));
+    let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_CONNECT, wo, 0, len)) };
+    assert_eq!(done(c), (Status::Deadline.to_syscall_ret() as i32, CQE_F_REFUSED));
+    let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_CONNECT, wo, 0, 16)) };
+    assert_eq!(done(c), (Status::Invalid.to_syscall_ret() as i32, CQE_F_REFUSED), "a sockaddr_in's length");
+    azos_net::socket_close(mine);
 }
 
 /// **`OP_NET_RECV` is `NODE_RECV` below the trap, without the wait.** The SQE
