@@ -242,13 +242,13 @@ fn mode(m: ModeCmd, payload: &[u8]) {
                 let nonce = u64::from_be_bytes(payload[9..17].try_into().unwrap());
                 let mut sig = [0u8; safety::RELEASE_SIG_BYTES];
                 sig.copy_from_slice(&payload[17..17 + safety::RELEASE_SIG_BYTES]);
-                safety::release_by_warrant(arming, nonce, &sig).ok()
+                safety::release_by_warrant(arming, None, nonce, &sig).ok()
             } else {
                 None
             };
             if let Some(released) = released {
                 match released {
-                    safety::Release::Cleared => {
+                    safety::Release::Cleared | safety::Release::ClearedPastDead(_) => {
                         azos_drv_sys::kwarn!("[COMPANION] ESTOP cleared by verified operator authority");
                         let _ = logger::log_safety_violation_durable(logger::SAFETY_ESTOP, action_code, m.mode_id as u32);
                     }

@@ -12657,7 +12657,7 @@ proof_latch_canary_row() {
     printf "  %-26s" "${label}..."
     if "$CI_REAL_CARGO" kani --version >/dev/null 2>&1; then
         for feat in estop-latch-store-canary estop-warrant-arming-canary estop-release-past-held-canary \
-                    estop-release-unwarranted-canary; do
+                    estop-release-unwarranted-canary estop-dead-source-any-canary; do
             kcwd="$(mktemp -d)"
             CARGO_TARGET_DIR="$AZOS_OUT/target/kani-latch-canary" \
                 host_cargo out "$kcwd" kani -Z stubbing --features "$feat" --manifest-path "$suite/Cargo.toml"
@@ -12679,6 +12679,8 @@ host_job host_canary_row "proof: warrant arming bounded canary" latch-proof esto
 host_job host_canary_row "proof: release past a held source bounded canary" latch-proof estop-release-past-held-canary a_release_never_clears_past_a_held_source
 host_job host_canary_row "proof: unwarranted release bounded canary" latch-proof estop-release-unwarranted-canary \
     a_release_by_warrant_clears_only_its_arming_past_no_held_source
+host_job host_canary_row "proof: dead source bounded canary" latch-proof estop-dead-source-any-canary \
+    a_release_goes_past_a_held_source_only_dead_and_named
 
 # ── VA: user-page permission canaries, host side ──────────────────
 #
@@ -13462,6 +13464,8 @@ host_job host_canary_row "estop ingress: lost first record canary" actuation-tes
 host_job host_canary_row "estop: stop on a held latch canary" actuation-tests estop-restop-no-bump-canary a_stop_on_a_held_latch_arms_it_again_and_records_its_source
 host_job host_canary_row "estop: held condition per pass canary" actuation-tests estop-held-per-tick-canary a_condition_held_for_100_passes_arms_the_latch_once_per_assertion
 host_job host_canary_row "estop: release past a held source canary" actuation-tests estop-release-past-held-canary a_release_while_a_held_source_asserts_arms_the_latch_again
+host_job host_canary_row "estop: dead source canary" actuation-tests estop-dead-source-any-canary \
+    a_warrant_naming_a_held_source_no_longer_evaluated_releases_past_it
 host_job host_canary_row "estop: kill switch held canary" actuation-tests estop-kill-switch-not-held-canary \
     a_release_while_the_gpio_kill_switch_is_pressed_arms_the_latch_again
 host_job host_canary_row "fence: held breach per tick canary" behavior-tests estop-held-per-tick-canary a_breach_held_for_100_ticks_arms_a_held_latch_once

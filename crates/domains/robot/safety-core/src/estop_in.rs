@@ -332,7 +332,8 @@ fn tick(now: u64) {
                 if st.fired {
                     flags |= az::status::DEADMAN_FIRED;
                 }
-                status = st.ingress.as_mut().map(|i| i.status(view.arming, flags));
+                let held = azos_actuation::estop::held_masks(now);
+                status = st.ingress.as_mut().map(|i| i.status(view.arming, flags, held));
                 st.latched = latched;
                 st.next_status = now + ticks(1000 / STATUS_HZ);
                 peers = (st.eth_peer, st.udp_peer);
@@ -472,10 +473,24 @@ fn release(src: Src, r: &az::Release) {
     use azos_actuation::logger::{log_safety_violation_durable, SAFETY_ESTOP};
     use azos_actuation::estop as e;
     let t = az::Source::transport(&src);
-    let outcome = e::release_by_warrant(r.arming, r.nonce, &r.sig);
+    let past = match (r.past, e::Held::of_action(r.past)) {
+        (0, _) => None,
+        (_, Some(h)) => Some(h),
+        (code, None) => {
+            azos_drv_sys::kwarn!("[ESTOP-IN] RELEASE refused ({:?}): it names held source {}, which this kernel has not", src, code);
+            e::record_ingress_refusal(t, refusal::RELEASE_UNKNOWN_SOURCE, code as u32, r.arming);
+            return;
+        }
+    };
+    let outcome = e::release_by_warrant(r.arming, past, r.nonce, &r.sig);
     let (why, cause) = match outcome {
-        Ok(e::Release::Cleared) => {
-            azos_drv_sys::kwarn!("[ESTOP-IN] RELEASE verified ({:?}): the latch at arming {} is clear", src, r.arming);
+        Ok(released @ (e::Release::Cleared | e::Release::ClearedPastDead(_))) => {
+            match released {
+                e::Release::ClearedPastDead(h) => azos_drv_sys::kwarn!(
+                    "[ESTOP-IN] RELEASE verified ({:?}): the latch at arming {} is clear past {:?}, no longer evaluated",
+                    src, r.arming, h),
+                _ => azos_drv_sys::kwarn!("[ESTOP-IN] RELEASE verified ({:?}): the latch at arming {} is clear", src, r.arming),
+            }
             let _ = log_safety_violation_durable(SAFETY_ESTOP, e::ESTOP_ACTION_RELEASED, r.arming as u32);
             e::record_ingress_release(t, refusal::RELEASED, r.arming);
             return;

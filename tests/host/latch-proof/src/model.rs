@@ -217,11 +217,18 @@ pub fn release_past_a_held_source(start_word: u64, arming: u64, held: Option<Hel
 /// the arming the latch was in and no held source asserted; a warrant that was
 /// refused, or named another arming, leaves the word as it was.
 pub fn release_by_warrant_end_to_end(start_word: u64, arming: u64, nonce: u64, sig: &Sig, held: Option<Held>) {
+    release_by_warrant_past(start_word, arming, None, nonce, sig, held);
+}
+
+/// [`release_by_warrant_end_to_end`] with a warrant that may name a held
+/// source to release past (`past`): with the source's pass running (the
+/// stamp of now), it is still evaluated and holds the release back.
+pub fn release_by_warrant_past(start_word: u64, arming: u64, past: Option<Held>, nonce: u64, sig: &Sig, held: Option<Held>) {
     proof_set_state(start_word);
     assert_held(held);
     let before = estop_state();
     let floor = crate::estop::release_nonce_floor();
-    let r = crate::estop::release_by_warrant(arming, nonce, sig);
+    let r = crate::estop::release_by_warrant(arming, past, nonce, sig);
     let after = estop_state();
     let names_it = armed(before) && arming == counter(before);
     match r {
@@ -231,6 +238,7 @@ pub fn release_by_warrant_end_to_end(start_word: u64, arming: u64, nonce: u64, s
             assert_eq!(after, before & !1);
         }
         Ok(Release::Relatched(h)) => assert!(names_it && held == Some(h) && armed(after), "P5: a release past a held source"),
+        Ok(Release::ClearedPastDead(_)) => panic!("P6: a warrant released past a source still evaluated"),
         Ok(Release::NotAtArming) | Err(_) => assert_eq!(after, before, "a refused release touched the latch word"),
     }
     #[cfg(kani)]
@@ -239,6 +247,50 @@ pub fn release_by_warrant_end_to_end(start_word: u64, arming: u64, nonce: u64, s
         kani::cover!(r.is_err(), "a warrant was refused");
     }
     assert_held(None);
+}
+
+/// P6: a held source no longer evaluated keeps holding a release back, but
+/// for a warrant that names it. From `start_word`, with `held` asserted (its
+/// last pass at `seen`, the release at `now`, the clock both stubs read) and
+/// a warrant for `arming` past `past`: a release that names the current
+/// arming clears past `held` only when `past` names it and its pass is older
+/// than `HELD_DEAD_TICKS` (`ClearedPastDead`, the latch clear); with any
+/// other held source asserted, or a live one, it takes the next arming.
+pub fn release_past_a_dead_source(start_word: u64, arming: u64, held: Option<Held>, past: Option<Held>, seen: u64,
+                                  now: u64) -> Release {
+    proof_set_state(start_word);
+    assert_held(held);
+    if let Some(h) = held {
+        crate::estop::proof_set_held_seen(h, seen);
+    }
+    let before = estop_state();
+    let proof = match past {
+        Some(p) => ReleaseAuthority::for_test_past(arming, p),
+        None => ReleaseAuthority::for_test_arming(arming),
+    };
+    let r = estop_release_if(proof);
+    let after = estop_state();
+    let names_it = armed(before) && arming == counter(before);
+    let dead = held.is_some() && now.max(1).saturating_sub(seen) > crate::estop::HELD_DEAD_TICKS;
+    match (names_it, held) {
+        (false, _) => assert_eq!((r, after), (Release::NotAtArming, before), "P6: a release of another arming did something"),
+        (true, None) => assert_eq!(r, Release::Cleared),
+        (true, Some(h)) if past == Some(h) && dead => {
+            assert_eq!(r, Release::ClearedPastDead(h), "P6: a warrant naming a dead source did not release past it");
+            assert_eq!(after, before & !1);
+        }
+        (true, Some(h)) => {
+            assert_eq!(r, Release::Relatched(h), "P6: a release went past a source it did not name, or a live one");
+            assert!(armed(after));
+        }
+    }
+    #[cfg(kani)]
+    {
+        kani::cover!(matches!(r, Release::ClearedPastDead(_)), "a warrant released past a dead source");
+        kani::cover!(matches!(r, Release::Relatched(_)) && past.is_some(), "a warrant naming a live source was held back");
+    }
+    assert_held(None);
+    r
 }
 
 /// A key is provisioned for the P4 runs (any non-zero key does: the signature

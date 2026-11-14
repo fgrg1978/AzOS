@@ -166,6 +166,23 @@ config KILL_SWITCH_RECHECK_MS
       (the arm line says "polled"). 500 is the period of the poll it
       replaced (sys-wdt). Lower costs one wake per period.
 
+config ESTOP_HELD_DEAD_MS
+    int "E-stop: a held source no longer evaluated after (ms)"
+    range 1000 600000
+    default 5000
+    help
+      A held stop source (the RC lost link and kill switch, the geofence,
+      the flight failsafe, the GPIO kill switch: azos_actuation::estop::Held)
+      whose condition stays asserted holds every release back. One whose
+      pass has not run for longer than this is no longer evaluated (its
+      task died, its driver went away): it keeps holding releases back
+      until a reboot, or until an operator warrant that names it (a v3
+      latch warrant whose kind byte is the source's action code,
+      ReleaseTarget::LatchPastDead), which releases past it alone and is a
+      Rule::EstopRelease receipt of its own. A source still evaluated is
+      never released past. At least two kill-switch re-check periods
+      (KILL_SWITCH_RECHECK_MS), checked at build time. No cost.
+
 config TASK_RT_CLUSTER_CPUS
     int "Real-time cluster: CPUs, from the boot CPU up"
     range 0 64

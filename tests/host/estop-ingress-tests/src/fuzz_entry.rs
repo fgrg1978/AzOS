@@ -99,7 +99,7 @@ fn reaches_the_tag_check(f: &[u8], floor: u64) -> bool {
         return false;
     }
     match f[3] {
-        KIND_RELEASE => true,
+        KIND_RELEASE => f[37..40].iter().all(|&b| b == 0),
         kind => f[25..32].iter().all(|&b| b == 0) && (kind == KIND_STOP || f[24] == 0),
     }
 }
@@ -206,7 +206,8 @@ pub fn estop_ingress(data: &[u8]) -> Reached {
                 assert!(r.arming == view.arming && r.nonce > view.nonce_floor);
                 assert_eq!(r.arming, be64(&f, 20));
                 assert_eq!(r.nonce, be64(&f, 28));
-                assert_eq!(r.sig[..], f[36..100]);
+                assert_eq!(r.past, f[36]);
+                assert_eq!(r.sig[..], f[40..104]);
             }
             Action::Drop(_) => {}
         }

@@ -63,6 +63,7 @@ const DEVICE: [u8; RELEASE_DEVICE_ID_BYTES] = *b"robot-under-test";
 fn message_for(device: &[u8; RELEASE_DEVICE_ID_BYTES], target: ReleaseTarget, nonce: u64) -> [u8; RELEASE_MSG_LEN] {
     let (purpose, kind, subject, arming) = match target {
         ReleaseTarget::Latch { arming } => (RELEASE_PURPOSE_LATCH, 0u8, 0u16, arming),
+        ReleaseTarget::LatchPastDead { arming, source } => (RELEASE_PURPOSE_LATCH, source.action(), 0u16, arming),
         ReleaseTarget::Hold { kind, subject } => (RELEASE_PURPOSE_HOLD, kind, subject, 0),
     };
     let c = RELEASE_CONTEXT.len();

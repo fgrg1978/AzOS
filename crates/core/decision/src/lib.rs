@@ -1237,7 +1237,9 @@ pub const RULES: &[RuleInfo] = &[
         // active recorder refused the write; `floor` the release-nonce floor
         // at the time, `nonce` the one offered. Only a proof whose signature
         // and freshness already held is recorded, so a forger cannot fill the
-        // ring with these.
+        // ring with these. Cause 7 (an Admit) is a release past a held source
+        // no longer evaluated that the warrant named: `floor` is then the
+        // source's action code and `nonce` the arming.
         name: "estop-release",
         subject: "-",
         fields: ["cause", "floor", "nonce"],
@@ -1632,8 +1634,9 @@ pub const RULES: &[RuleInfo] = &[
         // `estop_ingress::why_code` (1-13) or an `estop_ingress::refusal` code; `ordinal` counts that
         // code since boot (only the 1st, 10th, 100th... are written, but every refusal of a RELEASE
         // frame whose tag verified); `detail` the frame's counter, the release's nonce, or 0. For a
-        // verified warrant's outcome (16 denied, 17 raced, 22 released, 23 armed again) `ordinal` is
-        // the denial's cause or the held source's action code, and `detail` the arming.
+        // verified warrant's outcome (16 denied, 17 raced, 22 released, 23 armed again, 24 a held
+        // source this kernel has not) `ordinal` is the denial's cause or the held source's action
+        // code, and `detail` the arming.
         name: "estop-ingress",
         subject: "transport",
         fields: ["why", "ordinal", "detail"],

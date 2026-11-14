@@ -21,8 +21,9 @@ pub const KIND_HEARTBEAT: u8 = 2;
 pub const KIND_RELEASE: u8 = 3;
 /// STOP and HEARTBEAT.
 pub const SHORT_LEN: usize = 48;
-/// RELEASE: the arming at its full 64 bits, the nonce, the signature.
-pub const RELEASE_LEN: usize = 116;
+/// RELEASE: the arming at its full 64 bits, the nonce, the held source the
+/// warrant releases past (0 none), three reserved bytes, the signature.
+pub const RELEASE_LEN: usize = 120;
 /// The robot's STATUS: the short frame's fields and the 64-bit arming.
 pub const STATUS_LEN: usize = 56;
 pub const TAG_LEN: usize = 16;
@@ -43,7 +44,8 @@ const OFF_RSV: usize = 25;
 const SHORT_BODY: usize = SHORT_LEN - TAG_LEN;
 const OFF_ARMING: usize = 20;
 const OFF_NONCE: usize = 28;
-const OFF_SIG: usize = 36;
+const OFF_PAST: usize = 36;
+const OFF_SIG: usize = 40;
 const OFF_STATUS_ARMING: usize = 32;
 
 const _: () = assert!(DEVICE_ID_BYTES == crate::estop::RELEASE_DEVICE_ID_BYTES);
@@ -81,6 +83,9 @@ pub enum Why {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Release {
     pub arming: u64,
+    /// The action code of the held source the warrant releases past while it
+    /// is no longer evaluated, 0 for none (the signed message's kind byte).
+    pub past: u8,
     pub nonce: u64,
     pub sig: [u8; SIG_LEN],
 }
@@ -116,6 +121,7 @@ struct Frame<'a> {
     seq: u64,
     ctx: u32,
     arming: u64,
+    past: u8,
     reason: u8,
     nonce: u64,
     sig: &'a [u8],
@@ -163,6 +169,9 @@ fn parse(buf: &[u8]) -> Result<Frame<'_>, Why> {
     dev.copy_from_slice(&buf[OFF_DEV..OFF_DEV + 4]);
     let release = matches!(kind, Kind::Release);
     let reason = if release { 0 } else { buf[OFF_REASON] };
+    if release && buf[OFF_PAST + 1..OFF_SIG].iter().any(|&b| b != 0) && !cfg!(feature = "estop-ingress-reserved-canary") {
+        return Err(Why::Reserved);
+    }
     if !release {
         let heartbeat_reason = matches!(kind, Kind::Heartbeat) && reason != 0;
         let rsv_set = buf[OFF_RSV..SHORT_BODY].iter().any(|&b| b != 0);
@@ -178,6 +187,7 @@ fn parse(buf: &[u8]) -> Result<Frame<'_>, Why> {
         seq: be64(buf, OFF_SEQ),
         ctx: if release { 0 } else { be32(buf, OFF_CTX) },
         arming: if release { be64(buf, OFF_ARMING) } else { 0 },
+        past: if release { buf[OFF_PAST] } else { 0 },
         reason,
         nonce: if release { be64(buf, OFF_NONCE) } else { 0 },
         sig: if release { &buf[OFF_SIG..OFF_SIG + SIG_LEN] } else { &[] },
@@ -313,7 +323,7 @@ impl Ingress {
                 }
                 let mut sig = [0u8; SIG_LEN];
                 sig.copy_from_slice(f.sig);
-                Action::ReleaseCandidate(Release { arming: f.arming, nonce: f.nonce, sig })
+                Action::ReleaseCandidate(Release { arming: f.arming, past: f.past, nonce: f.nonce, sig })
             }
         }
     }
@@ -323,9 +333,11 @@ impl Ingress {
     /// The robot's STATUS frame: how the station learns the boot id, the
     /// challenge its heartbeats must echo and the arming a release must name.
     /// The short frame's first 32 bytes, with kind [`KIND_STATUS`] (never
-    /// accepted as input), its own counter, the challenge as `ctx` and the
-    /// [`status`] flags at the reason byte; then the 64-bit arming and the tag.
-    pub fn status(&mut self, arming: u64, flags: u8) -> [u8; STATUS_LEN] {
+    /// accepted as input), its own counter, the challenge as `ctx`, the
+    /// [`status`] flags at the reason byte and after it the held sources
+    /// asserted and those no longer evaluated (bit `i`: `estop::Held` `i`),
+    /// which a warrant may name; then the 64-bit arming and the tag.
+    pub fn status(&mut self, arming: u64, flags: u8, held: (u8, u8)) -> [u8; STATUS_LEN] {
         self.tx_seq += 1;
         let mut f = [0u8; STATUS_LEN];
         f[..2].copy_from_slice(&MAGIC);
@@ -337,6 +349,8 @@ impl Ingress {
         let challenge = if cfg!(feature = "estop-status-challenge-canary") { 0 } else { self.challenge.unwrap_or(0) };
         f[OFF_CTX..OFF_CTX + 4].copy_from_slice(&challenge.to_be_bytes());
         f[OFF_REASON] = flags;
+        f[OFF_RSV] = held.0;
+        f[OFF_RSV + 1] = held.1;
         f[OFF_STATUS_ARMING..OFF_STATUS_ARMING + 8].copy_from_slice(&arming.to_be_bytes());
         let body = STATUS_LEN - TAG_LEN;
         let full = hmac_sha256(&self.key, &[TAG_CONTEXT, &self.device, &f[..body]]);
@@ -796,8 +810,10 @@ pub mod refusal {
     /// A held source still asserted its condition: the latch took the next
     /// arming instead (the record's `ordinal` is that source's action code).
     pub const RELEASE_RELATCHED: u8 = 23;
+    /// The warrant names a held source this kernel has none of.
+    pub const RELEASE_UNKNOWN_SOURCE: u8 = 24;
     /// Codes [`super::DropLog`] counts.
-    pub const CODES: usize = 24;
+    pub const CODES: usize = 25;
 
     /// The refusals of a RELEASE frame whose tag verified: each one is a
     /// record, not only the 1st, 10th, 100th...
@@ -1278,7 +1294,7 @@ mod kani_proofs {
         let mut out = Verdicts::new();
         let had: bool = kani::any();
         if had {
-            out.release = Some((Via(1), Release { arming: kani::any(), nonce: kani::any(), sig: [0; SIG_LEN] }));
+            out.release = Some((Via(1), Release { arming: kani::any(), past: kani::any(), nonce: kani::any(), sig: [0; SIG_LEN] }));
         }
         reset();
         j.judge(&mut ing, Via(2), &buf, &v, latched, now, &mut out);
@@ -1290,6 +1306,7 @@ mod kani_proofs {
                 assert!(tag_was_verified(&ing, &buf) && buf[OFF_KIND] == KIND_RELEASE);
                 assert!(r.arming == v.arming && r.nonce > v.nonce_floor);
                 assert!(r.arming == be64(&buf, OFF_ARMING) && r.sig[..] == buf[OFF_SIG..OFF_SIG + SIG_LEN]);
+                assert!(r.past == buf[OFF_PAST]);
             }
             Some(_) => assert!(had),
             None => {}

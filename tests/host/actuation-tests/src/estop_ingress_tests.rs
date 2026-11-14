@@ -66,14 +66,20 @@ mod with_option {
         seal(f)
     }
 
-    /// RELEASE: the arming (8 bytes) at 20, the nonce at 28, the signature at
-    /// 36..100, the tag over the 100 bytes before it.
-    fn release_signed(seq: u64, arming: u64, nonce: u64, sig: &[u8; 64]) -> Vec<u8> {
-        let mut f = header(3, &DEVICE, BOOT, seq, 116);
+    /// RELEASE: the arming (8 bytes) at 20, the nonce at 28, the held source
+    /// released past at 36 (0 none), three reserved bytes, the signature at
+    /// 40..104, the tag over the 104 bytes before it.
+    fn release_signed_past(seq: u64, arming: u64, past: u8, nonce: u64, sig: &[u8; 64]) -> Vec<u8> {
+        let mut f = header(3, &DEVICE, BOOT, seq, 120);
         f[20..28].copy_from_slice(&arming.to_be_bytes());
         f[28..36].copy_from_slice(&nonce.to_be_bytes());
-        f[36..100].copy_from_slice(sig);
+        f[36] = past;
+        f[40..104].copy_from_slice(sig);
         seal(f)
+    }
+
+    fn release_signed(seq: u64, arming: u64, nonce: u64, sig: &[u8; 64]) -> Vec<u8> {
+        release_signed_past(seq, arming, 0, nonce, sig)
     }
 
     fn release(seq: u64, arming: u64, nonce: u64) -> Vec<u8> {
@@ -199,7 +205,7 @@ mod with_option {
                 flips += 1;
             }
         }
-        assert_eq!(flips, (48 + 48 + 116) * 8);
+        assert_eq!(flips, (48 + 48 + 120) * 8);
     }
 
     #[test]
@@ -270,7 +276,7 @@ mod with_option {
         for n in 0..20_000u64 {
             i.begin_pass();
             let kind = 1 + (rng.next() % 3) as u8;
-            let mut f = header(kind, &DEVICE, BOOT, 100 + n, if kind == 3 { 116 } else { 48 });
+            let mut f = header(kind, &DEVICE, BOOT, 100 + n, if kind == 3 { 120 } else { 48 });
             for b in f[20..].iter_mut() {
                 *b = rng.next() as u8;
             }
@@ -283,6 +289,7 @@ mod with_option {
             } else {
                 f[20..28].copy_from_slice(&7u64.to_be_bytes());
                 f[28..36].copy_from_slice(&(1000 + n).to_be_bytes());
+                f[36..40].fill(0);
             }
             let a = i.step(&f, &VIEW);
             assert!(is_drop(a), "random tag accepted: {a:?}");
@@ -411,7 +418,7 @@ mod with_option {
     fn the_status_frame_names_boot_challenge_and_arming_under_the_stop_key() {
         let mut i = fresh();
         let arming = (1u64 << 40) + 7;
-        let f = i.status(arming, status::LATCHED | status::DEADMAN_ARMED);
+        let f = i.status(arming, status::LATCHED | status::DEADMAN_ARMED, (0b10, 0b10));
         assert_eq!(f.len(), 56);
         assert_eq!(&f[..4], &[b'A', b'E', 1, 0x81]);
         assert_eq!(&f[4..8], &dev_tag(&DEVICE));
@@ -419,10 +426,11 @@ mod with_option {
         assert_eq!(&f[12..20], &1u64.to_be_bytes());
         assert_eq!(&f[20..24], &0x2222u32.to_be_bytes());
         assert_eq!(f[24], 3);
-        assert!(f[25..32].iter().all(|&b| b == 0));
+        assert_eq!((f[25], f[26]), (0b10, 0b10), "the held sources asserted and no longer evaluated");
+        assert!(f[27..32].iter().all(|&b| b == 0));
         assert_eq!(&f[32..40], &arming.to_be_bytes(), "the arming at its full 64 bits");
         assert_eq!(&f[40..], &tag16(&KEY, &DEVICE, &f[..40]));
-        let g = i.status(7, 0);
+        let g = i.status(7, 0, (0, 0));
         assert_eq!(&g[12..20], &2u64.to_be_bytes(), "every STATUS carries a new counter");
         assert_eq!(i.step(&f, &VIEW), Action::Drop(Why::Kind), "a reflected STATUS is no frame of the operator's");
         assert_eq!(i.macs_spent(), 0);
@@ -431,7 +439,7 @@ mod with_option {
     #[test]
     fn a_heartbeat_formed_from_the_status_frame_is_taken() {
         let mut i = fresh();
-        let st = i.status(0, 0);
+        let st = i.status(0, 0, (0, 0));
         let mut challenge = [0u8; 4];
         challenge.copy_from_slice(&st[20..24]);
         assert_eq!(i.step(&heartbeat(1, u32::from_be_bytes(challenge)), &VIEW), Action::Heartbeat);
@@ -607,11 +615,17 @@ mod with_option {
         }
 
         fn sign_with(key: &SigningKey, arming: u64, nonce: u64) -> [u8; 64] {
+            sign_past(key, arming, 0, nonce)
+        }
+
+        /// The v3 latch warrant whose kind byte names the held source it
+        /// releases past (`ReleaseTarget::LatchPastDead`), 0 for none.
+        fn sign_past(key: &SigningKey, arming: u64, past: u8, nonce: u64) -> [u8; 64] {
             let mut msg = Vec::new();
             msg.extend_from_slice(estop::RELEASE_CONTEXT);
             msg.push(estop::RELEASE_PURPOSE_LATCH);
             msg.extend_from_slice(&DEVICE);
-            msg.extend_from_slice(&[0, 0, 0]);
+            msg.extend_from_slice(&[past, 0, 0]);
             msg.extend_from_slice(&arming.to_be_bytes());
             msg.extend_from_slice(&nonce.to_be_bytes());
             assert_eq!(msg.len(), estop::RELEASE_MSG_LEN);
@@ -646,7 +660,7 @@ mod with_option {
                 j.judge(i, Via(1), f, &view, word & 1 == 1, now, &mut out);
             }
             j.flush(&mut out);
-            let done = out.release.map(|(_, r)| estop::release_by_warrant(r.arming, r.nonce, &r.sig));
+            let done = out.release.map(|(_, r)| estop::release_by_warrant(r.arming, Held::of_action(r.past), r.nonce, &r.sig));
             (out, done)
         }
 
@@ -733,13 +747,59 @@ mod with_option {
             assert_eq!(Held::RcKill.stop(false, 0), None);
         }
 
+        /// A held source no longer evaluated keeps holding the release back,
+        /// until a warrant names it: a plain warrant, and one naming it while
+        /// its pass still runs, take the next arming; once its last pass is
+        /// older than `ESTOP_HELD_DEAD_MS`, a warrant naming another source
+        /// is held back and one naming it clears, with its own
+        /// `Rule::EstopRelease` receipt. STATUS names the source asserted and
+        /// dead. Canary `estop-dead-source-any-canary` (a live source is
+        /// released past).
+        // REQ: SC-ESTOP-008
+        #[test]
+        fn a_warrant_naming_a_held_source_no_longer_evaluated_releases_past_it() {
+            let _g = provisioned();
+            let t0 = 1u64 << 40;
+            azos_drv_sys::clint::set_test_time(t0);
+            assert_eq!(Held::RcLinkLoss.stop(true, 0), Some(true));
+            let link = Held::RcLinkLoss.action();
+            let (mut i, mut j) = (fresh(), Judge::new(500, 1_000));
+            let mut nonce = 0;
+            let mut send = |i: &mut Ingress, j: &mut Judge, past: u8, now: u64| {
+                nonce += 1;
+                let a = arming();
+                let frame = release_signed_past(nonce, a, past, nonce, &sign_past(&operator(), a, past, nonce));
+                pass(i, j, &[frame], now).1
+            };
+            assert_eq!(send(&mut i, &mut j, 0, 10_000), Some(Ok(Release::Relatched(Held::RcLinkLoss))));
+            assert_eq!(send(&mut i, &mut j, link, 20_000), Some(Ok(Release::Relatched(Held::RcLinkLoss))),
+                       "a source still evaluated is never released past");
+            let dead_at = t0 + estop::HELD_DEAD_TICKS + 1;
+            azos_drv_sys::clint::set_test_time(dead_at);
+            assert_eq!(estop::held_masks(dead_at), (1 << Held::RcLinkLoss as u8, 1 << Held::RcLinkLoss as u8));
+            let st = i.status(arming(), status::LATCHED, estop::held_masks(dead_at));
+            assert_eq!((st[25], st[26]), (1, 1), "STATUS names the source asserted and no longer evaluated");
+            assert_eq!(send(&mut i, &mut j, Held::Geofence.action(), 30_000), Some(Ok(Release::Relatched(Held::RcLinkLoss))),
+                       "a warrant naming another source");
+            let base = azos_decision::total();
+            assert_eq!(send(&mut i, &mut j, link, 40_000), Some(Ok(Release::ClearedPastDead(Held::RcLinkLoss))));
+            assert!(!estop::estop_is_active());
+            let mut receipt = false;
+            azos_decision::for_each(|r| {
+                receipt |= r.seq > base && r.rule == azos_decision::Rule::EstopRelease as u8
+                    && r.n[0] == estop::RELEASE_CAUSE_PAST_DEAD_SOURCE && r.n[1] == link as u64;
+            });
+            assert!(receipt, "the release past a dead source has its own receipt");
+            azos_drv_sys::clint::clear_test_time();
+        }
+
         #[test]
         fn an_arming_past_32_bits_is_carried_whole_from_status_to_the_release() {
             let _g = provisioned();
             let a = (1u64 << 40) + 3;
             estop::proof_set_state((a << 1) | 1);
             let mut i = fresh();
-            let st = i.status(a, status::LATCHED);
+            let st = i.status(a, status::LATCHED, (0, 0));
             let seen = u64::from_be_bytes(st[32..40].try_into().unwrap());
             assert_eq!(seen, a);
             let mut j = Judge::new(500, 1_000);
@@ -1113,8 +1173,8 @@ mod restop {
         f[12..20].copy_from_slice(&1u64.to_be_bytes());
         f[20..28].copy_from_slice(&before.to_be_bytes());
         f[28..36].copy_from_slice(&5u64.to_be_bytes());
-        let t = azos_crypto::hkdf::hmac_sha256(&key, &[TAG_CONTEXT, &device, &f[..100]]);
-        f[100..].copy_from_slice(&t[..16]);
+        let t = azos_crypto::hkdf::hmac_sha256(&key, &[TAG_CONTEXT, &device, &f[..104]]);
+        f[104..].copy_from_slice(&t[..16]);
         assert_eq!(i.step(&f, &view), Action::Drop(Why::StaleArming));
     }
 

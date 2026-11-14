@@ -199,6 +199,7 @@ impl Held {
     /// goes from clear to set, and on every pass it is set while the latch is
     /// released: a release does not answer a condition that still holds.
     pub fn fires(self, asserted: bool) -> bool {
+        HELD_SEEN[self as usize].store(azos_drv_sys::timebase::now().max(1), Ordering::Release);
         let was = HELD_ASSERTED[self as usize].swap(asserted, Ordering::AcqRel);
         asserted
             && (!was || cfg!(feature = "estop-held-per-tick-canary") || ESTOP_STATE.load(Ordering::Acquire) & 1 == 0)
@@ -210,9 +211,49 @@ impl Held {
     pub fn stop(self, asserted: bool, reason: u32) -> Option<bool> {
         self.fires(asserted).then(|| estop_stop(self.action(), reason))
     }
+
+    /// The source whose action code is `code`, as a warrant names it.
+    pub fn of_action(code: u8) -> Option<Held> {
+        Held::ALL.into_iter().find(|h| h.action() == code)
+    }
+
+    /// Is the source no longer evaluated: asserted, and no pass of it for
+    /// longer than Kconfig `ESTOP_HELD_DEAD_MS`?
+    pub fn dead(self, now: u64) -> bool {
+        let seen = HELD_SEEN[self as usize].load(Ordering::Acquire);
+        HELD_ASSERTED[self as usize].load(Ordering::Acquire)
+            && (cfg!(feature = "estop-dead-source-any-canary") || now.saturating_sub(seen) > HELD_DEAD_TICKS)
+    }
 }
 
 static HELD_ASSERTED: [AtomicBool; Held::ALL.len()] = [const { AtomicBool::new(false) }; Held::ALL.len()];
+/// When each held source's pass last ran (timebase ticks), 0 never.
+static HELD_SEEN: [AtomicU64; Held::ALL.len()] = [const { AtomicU64::new(0) }; Held::ALL.len()];
+/// Kconfig `ESTOP_HELD_DEAD_MS` in timebase ticks.
+pub const HELD_DEAD_TICKS: u64 = azos_drv_sys::timebase::TIMER_FREQ / 1000 * azos_limits::ESTOP_HELD_DEAD_MS as u64;
+const _: () = assert!(azos_limits::ESTOP_HELD_DEAD_MS >= 2 * azos_limits::KILL_SWITCH_RECHECK_MS,
+    "ESTOP_HELD_DEAD_MS below two kill-switch re-check periods: a live switch would read dead");
+
+/// The held sources asserted (bit `i` for `Held::ALL[i]`) and those of them no
+/// longer evaluated, as STATUS reports them to the station.
+pub fn held_masks(now: u64) -> (u8, u8) {
+    let (mut asserted, mut dead) = (0u8, 0u8);
+    for h in Held::ALL {
+        if HELD_ASSERTED[h as usize].load(Ordering::Acquire) {
+            asserted |= 1 << h as u8;
+        }
+        if h.dead(now) {
+            dead |= 1 << h as u8;
+        }
+    }
+    (asserted, dead)
+}
+
+/// A proof starts from any evaluation stamp.
+#[cfg(any(test, kani))]
+pub fn proof_set_held_seen(h: Held, stamp: u64) {
+    HELD_SEEN[h as usize].store(stamp, Ordering::Release);
+}
 
 /// Every held source back to clear, as at boot.
 #[cfg(test)]
@@ -220,15 +261,28 @@ pub fn test_reset_held() {
     for h in &HELD_ASSERTED {
         h.store(false, Ordering::Release);
     }
+    for s in &HELD_SEEN {
+        s.store(0, Ordering::Release);
+    }
 }
 
 /// The first held source whose condition its last pass found set.
 pub fn held_asserted() -> Option<Held> {
+    held_blocking(None, 0)
+}
+
+/// The first held source asserted that holds a release back: every one, but
+/// `past` when it is no longer evaluated ([`Held::dead`]).
+fn held_blocking(past: Option<Held>, now: u64) -> Option<Held> {
     if cfg!(feature = "estop-release-past-held-canary") {
         return None;
     }
     let skip_switch = cfg!(feature = "estop-kill-switch-not-held-canary");
-    Held::ALL.into_iter().find(|h| !(skip_switch && *h == Held::KillSwitch) && HELD_ASSERTED[*h as usize].load(Ordering::Acquire))
+    Held::ALL.into_iter().find(|h| {
+        !(skip_switch && *h == Held::KillSwitch)
+            && HELD_ASSERTED[*h as usize].load(Ordering::Acquire)
+            && !(past == Some(*h) && h.dead(now))
+    })
 }
 
 /// Refused e-stop clears since the latch last armed — see
@@ -283,7 +337,7 @@ pub fn note_refused_estop_clear() -> Option<u32> {
 /// latch, so the unchecked clear itself must not be reachable from outside
 /// this module. Body unchanged from the earlier `pub fn
 /// estop_deactivate`.
-fn estop_deactivate_unchecked(seen: Option<u64>) -> Release {
+fn estop_deactivate_unchecked(seen: Option<u64>, past: Option<Held>) -> Release {
     // Stamp before the latch bit drops, so the drivetrain loop that sees the
     // clear also sees the stamp; a release that fails gives the old stamp back.
     // `max(1)`: zero is "never cleared".
@@ -308,7 +362,7 @@ fn estop_deactivate_unchecked(seen: Option<u64>) -> Release {
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |w| match seen {
             Some(s) if s != w => None,
             Some(_) => {
-                relatch = held_asserted();
+                relatch = held_blocking(past, stamp);
                 Some(if relatch.is_some() { (w & !1).wrapping_add(2) | 1 } else { w & !1 })
             }
             None => Some(w & !1),
@@ -344,6 +398,7 @@ fn estop_deactivate_unchecked(seen: Option<u64>) -> Release {
                               [arming_of(ESTOP_STATE.load(Ordering::Acquire)), RESTOP_REASON_RELEASE, 0]);
         return Release::Relatched(held);
     }
+    let past_dead = past.filter(|h| HELD_ASSERTED[*h as usize].load(Ordering::Acquire));
     // The stamp lets a stop that lands right after the clear say so in its
     // record — see [`ring3_estop_record`].
     #[cfg(feature = "estop-stamp-after-canary")]
@@ -352,8 +407,20 @@ fn estop_deactivate_unchecked(seen: Option<u64>) -> Release {
     // first refused clear is recorded rather than metered away by the last
     // one's tally.
     ESTOP_REFUSED_CLEARS.store(0, Ordering::Relaxed);
-    Release::Cleared
+    match past_dead {
+        Some(h) => {
+            azos_decision::record_receipt(azos_decision::Rule::EstopRelease, azos_decision::Verdict::Admit, 0,
+                                          [RELEASE_CAUSE_PAST_DEAD_SOURCE, h.action() as u64, seen.map_or(0, arming_of)]);
+            Release::ClearedPastDead(h)
+        }
+        None => Release::Cleared,
+    }
 }
+
+/// `Rule::EstopRelease` cause of a release that cleared the latch past a held
+/// source no longer evaluated, which the warrant named. The receipt's words
+/// are the cause, the source's action code and the arming.
+pub const RELEASE_CAUSE_PAST_DEAD_SOURCE: u64 = 7;
 
 // Host tests: runs between a release's stamp and the drop of the latch bit.
 #[cfg(not(target_os = "none"))]
@@ -423,7 +490,12 @@ pub fn estop_cleared_at() -> u64 {
 /// now the ONLY way to clear [`ESTOP_STATE`] — there is no `pub` path to
 /// [`estop_deactivate_unchecked`] left in the kernel.
 #[derive(Debug)]
-pub struct ReleaseAuthority(Option<u64>);
+pub struct ReleaseAuthority {
+    arming: Option<u64>,
+    /// The held source the warrant names, released past while it is no longer
+    /// evaluated.
+    past: Option<Held>,
+}
 
 #[cfg(any(test, kani))]
 impl ReleaseAuthority {
@@ -435,12 +507,17 @@ impl ReleaseAuthority {
     /// deliberately not a `pub` bypass: the canary in the gate row greps the
     /// kernel binary for the symbol and expects it ABSENT.
     pub fn for_test() -> Self {
-        ReleaseAuthority(None)
+        ReleaseAuthority { arming: None, past: None }
     }
 
     /// Test-only proof of a warrant for the arming numbered `arming`.
     pub fn for_test_arming(arming: u64) -> Self {
-        ReleaseAuthority(Some(arming))
+        ReleaseAuthority { arming: Some(arming), past: None }
+    }
+
+    /// Test-only proof of a warrant for `arming` past the held source `past`.
+    pub fn for_test_past(arming: u64, past: Held) -> Self {
+        ReleaseAuthority { arming: Some(arming), past: Some(past) }
     }
 }
 
@@ -454,7 +531,7 @@ impl ReleaseAuthority {
 /// capability route) can produce.
 #[cfg(any(test, not(target_os = "none")))]
 pub fn estop_release(_proof: ReleaseAuthority) {
-    estop_deactivate_unchecked(None);
+    estop_deactivate_unchecked(None, None);
 }
 
 /// What the release rule did with a warrant ([`estop_release_if`]).
@@ -469,11 +546,16 @@ pub enum Release {
     /// took the next arming instead (a `Rule::EstopRestop` record), so it
     /// never read clear, and a new warrant must name the new arming.
     Relatched(Held),
+    /// Clear, past this held source: asserted, but no longer evaluated
+    /// ([`Held::dead`]), and the warrant named it
+    /// ([`ReleaseTarget::LatchPastDead`]); a `Rule::EstopRelease` receipt
+    /// ([`RELEASE_CAUSE_PAST_DEAD_SOURCE`]) says so.
+    ClearedPastDead(Held),
 }
 
 impl Release {
     pub fn cleared(self) -> bool {
-        self == Release::Cleared
+        matches!(self, Release::Cleared | Release::ClearedPastDead(_))
     }
 }
 
@@ -487,25 +569,35 @@ pub const RESTOP_REASON_RELEASE: u64 = 1 << 32;
 /// the latch is not armed at that arming (a later latch event landed, or it
 /// was released already); a warrant for a target other than the latch names
 /// no arming and releases nothing. [`Release::Relatched`] when a held source
-/// ([`Held`]) still asserts its condition: a release does not answer it.
+/// ([`Held`]) still asserts its condition: a release does not answer it, but
+/// for the one a [`ReleaseTarget::LatchPastDead`] warrant names when it is no
+/// longer evaluated ([`Release::ClearedPastDead`]).
 pub fn estop_release_if(proof: ReleaseAuthority) -> Release {
-    match proof.0 {
-        Some(arming) if arming < 1 << ARMING_BITS => estop_deactivate_unchecked(Some(armed_word(arming))),
+    match proof.arming {
+        Some(arming) if arming < 1 << ARMING_BITS => estop_deactivate_unchecked(Some(armed_word(arming)), proof.past),
         _ => Release::NotAtArming,
     }
 }
 
-/// An operator's warrant for the latch at `arming`, verified
-/// ([`verify_operator_release`]) and then handed to the one rule
-/// ([`estop_release_if`]).
-pub fn release_by_warrant(arming: u64, nonce: u64, sig: &[u8; RELEASE_SIG_BYTES]) -> Result<Release, ReleaseDenial> {
+/// An operator's warrant for the latch at `arming` (past the held source
+/// `past` names, if any), verified ([`verify_operator_release_of`]) and then
+/// handed to the one rule ([`estop_release_if`]).
+pub fn release_by_warrant(arming: u64, past: Option<Held>, nonce: u64, sig: &[u8; RELEASE_SIG_BYTES])
+    -> Result<Release, ReleaseDenial>
+{
     #[cfg(feature = "estop-release-unwarranted-canary")]
     let proof = {
         let _ = (nonce, sig);
-        ReleaseAuthority(Some(arming))
+        ReleaseAuthority { arming: Some(arming), past }
     };
     #[cfg(not(feature = "estop-release-unwarranted-canary"))]
-    let proof = verify_operator_release(arming, nonce, sig)?;
+    let proof = {
+        let target = match past {
+            Some(source) => ReleaseTarget::LatchPastDead { arming, source },
+            None => ReleaseTarget::Latch { arming },
+        };
+        verify_operator_release_of(target, nonce, sig)?
+    };
     Ok(estop_release_if(proof))
 }
 
@@ -527,6 +619,10 @@ pub enum ReleaseTarget {
     /// The e-stop latch, at the arming numbered `arming` ([`arming_of`]): the
     /// warrant releases that arming and no later one.
     Latch { arming: u64 },
+    /// The latch at `arming`, past the held source `source` when it is no
+    /// longer evaluated: signed as a latch release whose kind byte is the
+    /// source's action code (0, a plain latch release, names none).
+    LatchPastDead { arming: u64, source: Held },
     /// A device the kernel holds in its safe state (
     /// `safe_state::release`): its kind and subject.
     Hold { kind: u8, subject: u16 },
@@ -898,6 +994,7 @@ pub const RELEASE_CAUSE_KEY_NOT_DURABLE: u64 = 4;
 fn release_message(target: ReleaseTarget, device: &[u8; RELEASE_DEVICE_ID_BYTES], nonce: u64) -> [u8; RELEASE_MSG_LEN] {
     let (purpose, kind, subject, arming) = match target {
         ReleaseTarget::Latch { arming } => (RELEASE_PURPOSE_LATCH, 0, 0, arming),
+        ReleaseTarget::LatchPastDead { arming, source } => (RELEASE_PURPOSE_LATCH, source.action(), 0, arming),
         ReleaseTarget::Hold { kind, subject } => (RELEASE_PURPOSE_HOLD, kind, subject, 0),
     };
     let c = RELEASE_CONTEXT.len();
@@ -1096,13 +1193,14 @@ pub fn verify_operator_release_for(
         hold => hold,
     };
     accept_signed(dev_build, &key, &release_message(target, &device, nonce), nonce, sig)?;
-    Ok(ReleaseAuthority(match target {
+    Ok(match target {
         #[cfg(not(feature = "estop-warrant-arming-canary"))]
-        ReleaseTarget::Latch { arming } => Some(arming),
+        ReleaseTarget::Latch { arming } => ReleaseAuthority { arming: Some(arming), past: None },
         #[cfg(feature = "estop-warrant-arming-canary")]
-        ReleaseTarget::Latch { .. } => Some(arming_of(estop_state())),
-        ReleaseTarget::Hold { .. } => None,
-    }))
+        ReleaseTarget::Latch { .. } => ReleaseAuthority { arming: Some(arming_of(estop_state())), past: None },
+        ReleaseTarget::LatchPastDead { arming, source } => ReleaseAuthority { arming: Some(arming), past: Some(source) },
+        ReleaseTarget::Hold { .. } => ReleaseAuthority { arming: None, past: None },
+    })
 }
 
 /// This robot's identity for a warrant: its device record's id, or in a

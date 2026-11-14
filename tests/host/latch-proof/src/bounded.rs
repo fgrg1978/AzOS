@@ -105,7 +105,7 @@ fn a_release_never_clears_past_a_held_source() {
             for held in core::iter::once(None).chain(estop::Held::ALL.map(Some)) {
                 match model::release_past_a_held_source(start, arming, held) {
                     estop::Release::Relatched(_) => relatched += 1,
-                    estop::Release::Cleared => cleared += 1,
+                    estop::Release::Cleared | estop::Release::ClearedPastDead(_) => cleared += 1,
                     estop::Release::NotAtArming => {}
                 }
             }
@@ -124,6 +124,7 @@ fn key() -> SigningKey {
 fn sign(target: ReleaseTarget, nonce: u64) -> Sig {
     let (purpose, kind, subject, arming) = match target {
         ReleaseTarget::Latch { arming } => (RELEASE_PURPOSE_LATCH, 0, 0, arming),
+        ReleaseTarget::LatchPastDead { arming, source } => (RELEASE_PURPOSE_LATCH, source.action(), 0, arming),
         ReleaseTarget::Hold { kind, subject } => (RELEASE_PURPOSE_HOLD, kind, subject, 0),
     };
     let c = RELEASE_CONTEXT.len();
@@ -196,6 +197,32 @@ fn no_key_means_no_release() {
             model::no_key_refuses_everything(t, n, &[0u8; 64]);
         }
     }
+}
+
+#[test]
+fn a_release_goes_past_a_held_source_only_dead_and_named() {
+    let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let now = 1u64 << 40;
+    beh_test_drivers::clint::set_test_time(now);
+    let ticks = estop::HELD_DEAD_TICKS;
+    let (mut past_dead, mut held_back) = (0, 0);
+    for &start in &STARTS {
+        let a = model::counter(start);
+        for held in core::iter::once(None).chain(estop::Held::ALL.map(Some)) {
+            for past in core::iter::once(None).chain(estop::Held::ALL.map(Some)) {
+                for seen in [now, now - ticks, now - ticks - 1, 1] {
+                    match model::release_past_a_dead_source(start, a, held, past, seen, now) {
+                        estop::Release::ClearedPastDead(_) => past_dead += 1,
+                        estop::Release::Relatched(_) if past.is_some() => held_back += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    beh_test_drivers::clint::clear_test_time();
+    assert!(past_dead > 0 && held_back > 0, "the enumeration never reached both outcomes ({past_dead}, {held_back})");
+    model::start(0);
 }
 
 #[test]

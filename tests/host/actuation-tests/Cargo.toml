@@ -172,6 +172,8 @@ estop-release-past-held-canary = []
 estop-release-unwarranted-canary = []
 # Pulled in by #[path] from crates/core/actuation/src/estop.rs.
 estop-kill-switch-not-held-canary = []
+# Pulled in by #[path] from crates/core/actuation/src/estop.rs.
+estop-dead-source-any-canary = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }

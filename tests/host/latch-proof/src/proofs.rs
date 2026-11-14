@@ -44,7 +44,7 @@ fn sig_verify_any(_key: &[u8; 32], _sig: &[u8; 64], _msg: &[u8]) -> bool {
 /// any release) from any starting word keeps every property of `model::step`.
 #[kani::proof]
 #[kani::stub(beh_test_drivers::timebase::now, now_any)]
-#[kani::unwind(5)]
+#[kani::unwind(7)]
 fn latch_holds_under_any_interleaving() {
     model::start(kani::any());
     for _ in 0..OPS {
@@ -57,7 +57,7 @@ fn latch_holds_under_any_interleaving() {
 /// let any number of latch events land, release with the old word.
 #[kani::proof]
 #[kani::stub(beh_test_drivers::timebase::now, now_any)]
-#[kani::unwind(5)]
+#[kani::unwind(7)]
 fn release_for_an_older_arming_is_refused() {
     let start: u64 = kani::any();
     model::start(start);
@@ -138,6 +138,31 @@ fn record_none(_rule: azos_decision::Rule, _verdict: azos_decision::Verdict, _su
 #[kani::unwind(6)]
 fn a_release_never_clears_past_a_held_source() {
     crate::model::release_past_a_held_source(kani::any(), kani::any(), any_held());
+}
+
+/// The clock the P6 run reads, fixed, so the proof knows a source's age.
+#[allow(dead_code)]
+fn now_fixed() -> u64 {
+    P6_NOW
+}
+const P6_NOW: u64 = 1 << 40;
+
+// P6
+/// A held source no longer evaluated holds a release back but for a warrant
+/// that names it; a live one always does. From any word, arming, held source,
+/// named source and evaluation stamp.
+#[kani::proof]
+#[kani::stub(beh_test_drivers::timebase::now, now_fixed)]
+#[kani::stub(azos_decision::record, record_none)]
+#[kani::stub(azos_decision::record_receipt, receipt_none)]
+#[kani::unwind(6)]
+fn a_release_goes_past_a_held_source_only_dead_and_named() {
+    crate::model::release_past_a_dead_source(kani::any(), kani::any(), any_held(), any_held(), kani::any(), P6_NOW);
+}
+
+#[allow(dead_code)]
+fn receipt_none(_rule: azos_decision::Rule, _verdict: azos_decision::Verdict, _subject: u32, _n: [u64; 3]) -> u64 {
+    1
 }
 
 // P4, P5

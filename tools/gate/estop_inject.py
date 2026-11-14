@@ -107,11 +107,12 @@ class Station:
             t[0] ^= 0x80
         return body + bytes(t)
 
-    def release(self, arming, nonce, sig):
-        """A RELEASE frame: the arming and the nonce at 64 bits, the warrant, the tag."""
+    def release(self, arming, nonce, sig, past=0):
+        """A RELEASE frame: the arming and the nonce at 64 bits, the held source
+        the warrant releases past (0 none) and three zero bytes, the warrant, the tag."""
         self.seq += 1
         body = b"AE" + bytes([1, RELEASE]) + self.dev + struct.pack(">IQQQ", self.status["boot"], self.seq, arming, nonce)
-        body += sig
+        body += bytes([past, 0, 0, 0]) + sig
         return body + tag(self.key, self.device, body)
 
     def send(self, payload, src=STATION_MAC):

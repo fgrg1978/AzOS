@@ -14,7 +14,7 @@ config ESTOP_INGRESS
     help
       The AZES v1 frame parser and its `step` function
       (crates/core/actuation/src/estop_ingress.rs): a 48-byte STOP or
-      HEARTBEAT frame and a 116-byte RELEASE frame, each carrying a 4-byte
+      HEARTBEAT frame and a 120-byte RELEASE frame, each carrying a 4-byte
       device filter, the boot id the robot announced, a strictly increasing
       sequence number and a 16-byte HMAC-SHA256 tag under the robot's stop
       key (the primitives of crates/core/crypto; nothing new). A bad tag,
@@ -39,7 +39,8 @@ config ESTOP_INGRESS
       signed topology, would keep the two apart; there is no such key.
 
       Pick at least one transport below; the robot sends its 56-byte STATUS
-      frame (boot id, challenge, the 64-bit arming) on each one it has.
+      frame (boot id, challenge, the held sources asserted and no longer
+      evaluated, the 64-bit arming) on each one it has.
 
       Cost: about 4 KiB of code and 2 KiB of RAM (the receive ring and the
       serial line's buffer); one enforcer pass every ESTOP_INGRESS_POLL_MS.
@@ -190,10 +191,12 @@ config ESTOP_INGRESS_RELEASE
       user): a robot the dead-man or the station stopped is released over
       the same ingress once the link returns, with no TCP in the path.
 
-      A 116-byte RELEASE frame carries the arming it releases (64 bits, as
-      the station read it from STATUS), a nonce and the operator's Ed25519
-      warrant (`AZOS-RELEASE-v3`: purpose, device id, the arming, the
-      nonce), under the frame's tag. The tag only gates the verification:
+      A 120-byte RELEASE frame carries the arming it releases (64 bits, as
+      the station read it from STATUS), a nonce, the held source it
+      releases past (0 none; STATUS names the held sources asserted and
+      those no longer evaluated, ESTOP_HELD_DEAD_MS) and the operator's
+      Ed25519 warrant (`AZOS-RELEASE-v3`: purpose, device id, the source as
+      the kind byte, the arming, the nonce), under the frame's tag. The tag only gates the verification:
       a frame is refused before the signature is checked when its arming is
       not the current one (a stop of any source since, the dead-man or a
       STOP of another station, moved it on), its nonce is not above the

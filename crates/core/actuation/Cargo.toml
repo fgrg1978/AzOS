@@ -47,6 +47,9 @@ estop-held-per-tick-canary = []
 estop-release-past-held-canary = []
 # estop.rs: the GPIO kill switch, still pressed, does not hold a release back.
 estop-kill-switch-not-held-canary = []
+# estop.rs: a warrant releases past the held source it names even while that
+# source is still evaluated.
+estop-dead-source-any-canary = []
 # Gate canaries only (host suite `actuation-tests`), each one puts one check of
 # the ingress back: any tag is accepted; the release ignores the arming; the
 # release nonce floor is not enforced; the sequence floor is not enforced; a
