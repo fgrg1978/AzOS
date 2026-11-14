@@ -2625,7 +2625,7 @@ const ORPHAN_ADOPTED: i32 = 0x5A;
 fn check_orphans() {
     let me = self_tid() as u32;
     expect_eq(b"orphans: the subreaper mark starts clear",
-              task_subreaper(azos_abi::syscall_nr::SUBREAPER_GET), 0);
+              sys::domain::subreaper(sys::domain::Subreaper::Get).map_or_else(|e| -(e.code() as isize), |on| on as isize), 0);
     expect_eq(b"orphans: an unknown subreaper op is EINVAL", task_subreaper(9), -(sys::Status::Invalid as isize));
 
     // 1. Init adopts.

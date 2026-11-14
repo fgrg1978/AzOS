@@ -317,8 +317,8 @@ mod tests {
     }
 
     /// Any child: the id comes back with its exit note, typed; none ended is
-    /// `Pending`, none to wait for `NotHeld`. A task waited by its id is
-    /// named in `w0`.
+    /// `Pending`, and a sleeping wait with no child to end `NotHeld`. A task
+    /// waited by its id is named in `w0`.
     #[test]
     fn a_reap_of_any_child_answers_its_id_and_code() {
         kernel(&[41, -1, -(Status::NotChild as isize), 41]);

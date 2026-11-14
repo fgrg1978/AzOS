@@ -28,8 +28,9 @@ use super::{has_nul, invoke, syscall2};
 use super::{syscall0, syscall4};
 
 /// The kernel's name for a task: what a debug record prints and the kernel
-/// writes a task's decisions under. It confers nothing; every call that acts
-/// on another task takes its `Cap<Domain>`.
+/// writes a task's decisions under. It confers nothing: a stop takes the
+/// task's `Cap<Domain>`, and a wait by id ([`wait_task`]) reaches only a
+/// child of the caller, a relation the kernel checks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TaskId(u32);
 
@@ -183,8 +184,9 @@ pub fn wait_task(child: TaskId, timeout_ns: u64) -> Result<ExitNote, WaitError> 
 }
 
 /// Reap whichever child ended first, waiting at most `timeout_ns` (as
-/// [`wait`]): its id and how it ended. `Err(Pending)` when none ended in time,
-/// `Err(NotHeld)` when this task has no child to wait for.
+/// [`wait`]): its id and how it ended. `Err(Pending)` when none ended in time;
+/// with `timeout_ns` 0 also when there is no child at all. A wait that would
+/// sleep with no child that could end is `Err(NotHeld)`.
 #[inline(always)]
 pub fn reap_any(timeout_ns: u64) -> Result<(TaskId, ExitNote), WaitError> {
     let mut code = 0i32;
