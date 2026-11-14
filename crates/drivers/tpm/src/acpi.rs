@@ -8,12 +8,11 @@
 //! interface; 7 is the Command Response Buffer started by its `CTRL_START`
 //! register, 2 and 8 the CRB started through ACPI as well ([`crate::crb`]).
 //!
-//! The table carries no window: the TPM device's `_CRS` does, and reading
-//! it takes an AML interpreter. So the windows come from the table alone:
-//! the PC-client TIS window is fixed at [`TIS_DEFAULT_BASE`]; a CRB's control
-//! area is `ControlAreaAddress`, its locality registers the PTP layout puts
-//! 0x40 below it ([`crate::crb::head_for`]), and its buffers the addresses
-//! the control area holds.
+//! The table carries no window: the TPM device's `_CRS` does, and reading it takes an AML
+//! interpreter. So the windows come from the table alone: the PC-client TIS window is fixed at
+//! [`TIS_DEFAULT_BASE`]; a CRB's control area is `ControlAreaAddress`, its locality registers the
+//! PTP layout puts 0x40 below it ([`crate::crb::head_for`]), and its buffers the addresses the
+//! control area holds.
 
 use crate::crb::StartMethod;
 

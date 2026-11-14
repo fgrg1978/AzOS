@@ -3,9 +3,8 @@
 //! TIS over a memory-mapped window.
 //!
 //! Locality `n` lives at `base + n * 0x1000`. The PC-client window is
-//! [`crate::acpi::TIS_DEFAULT_BASE`]. The access primitive is a trait so the
-//! kernel supplies its own volatile accessors (and the host tests a fake);
-//! this crate has no `unsafe`.
+//! [`crate::acpi::TIS_DEFAULT_BASE`]. The access primitive is a trait so the kernel supplies its
+//! own volatile accessors (and the host tests a fake); this crate has no `unsafe`.
 
 use crate::tis::{TisRegs, REG_DATA_FIFO};
 use crate::BusError;
@@ -13,9 +12,9 @@ use crate::BusError;
 /// Bytes between two localities' register pages.
 pub const LOCALITY_STRIDE: u64 = 0x1000;
 
-/// Volatile accesses at a physical (or already-mapped) address. The TPM
-/// accepts byte and dword accesses; the TIS writes bytes only, the CRB's
-/// control registers take dwords ([`crate::crb`]).
+/// Volatile accesses at a physical (or already-mapped) address. The TPM accepts byte and dword
+/// accesses; the TIS writes bytes only, the CRB's control registers take dwords
+/// ([`crate::crb`]).
 pub trait MmioAccess {
     fn read8(&mut self, addr: u64) -> u8;
     fn read32(&mut self, addr: u64) -> u32;

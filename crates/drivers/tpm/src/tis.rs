@@ -2,12 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The TIS/FIFO interface (TCG PC Client Platform TPM Profile, FIFO).
 //!
-//! One command is: request the locality, make the TPM `commandReady`, push
-//! the command in `burstCount`-sized pieces holding the last byte back until
-//! `expect` has been seen set, `tpmGo`, wait for `dataAvail`, read the
-//! response in pieces, check `dataAvail` fell, go idle, release the locality.
-//! Every wait is bounded by the A/B/C timeouts or by the command's duration
-//! class; none spins forever.
+//! A command: locality, `commandReady`, the command in `burstCount` pieces with the last byte
+//! held back until `expect` was seen set, `tpmGo`, `dataAvail`, the response, `dataAvail`
+//! fallen, idle, release. Every wait is bounded by a timeout or the duration class.
 
 use crate::{BusError, Error, Transport, Wait};
 
@@ -46,19 +43,14 @@ pub const fn sts_family(v: u32) -> u8 {
     ((v >> 26) & 3) as u8
 }
 
-/// Highest locality the interface defines.
 pub const MAX_LOCALITY: u8 = 4;
-/// Bytes of a TPM 2.0 command or response header.
 pub const HEADER_BYTES: usize = 10;
-/// Largest command the driver builds and sends.
 pub const CMD_MAX: usize = 256;
-/// Largest response the driver accepts.
 pub const RESP_MAX: usize = 256;
 
-/// The register file of one TPM, one locality at a time. `reg` is the offset
-/// inside the locality page. A multi-byte read or write at [`REG_DATA_FIFO`]
-/// moves successive FIFO bytes; at any other register it moves successive
-/// bytes from `reg` upward (little-endian for the 32-bit registers).
+/// The register file of one TPM, one locality at a time. `reg` is the offset inside the locality
+/// page. A multi-byte read or write at [`REG_DATA_FIFO`] moves successive FIFO bytes; at any other
+/// register it moves successive bytes from `reg` upward (little-endian for 32-bit registers).
 pub trait TisRegs {
     fn read(&mut self, locality: u8, reg: u16, buf: &mut [u8]) -> Result<(), BusError>;
     fn write(&mut self, locality: u8, reg: u16, data: &[u8]) -> Result<(), BusError>;
@@ -86,8 +78,8 @@ impl Timeouts {
     pub const TPM2: Timeouts = Timeouts { a_us: 750_000, b_us: 2_000_000, c_us: 200_000 };
 }
 
-/// How long a command may take before `dataAvail`. Generous: a flash write on
-/// a cheap part is slow, and the bound only has to catch a dead TPM.
+/// How long a command may take before `dataAvail`. Generous: a flash write on a cheap part is
+/// slow, and the bound only has to catch a dead TPM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Duration {
     Short,
@@ -105,7 +97,6 @@ impl Duration {
     }
 }
 
-/// Identity registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub vid: u16,
@@ -192,7 +183,6 @@ impl<R: TisRegs, C: Clock> Tis<R, C> {
         poll(self, |t| &mut t.clock, what, timeout_us, f)
     }
 
-    /// `STS` once `stsValid` is set.
     fn wait_valid(&mut self, timeout_us: u32) -> Result<u32, Error> {
         self.poll(Wait::StsValid, timeout_us, |t| {
             let s = t.status()?;
@@ -200,7 +190,6 @@ impl<R: TisRegs, C: Clock> Tis<R, C> {
         })
     }
 
-    /// `STS` once it is valid and `burstCount` is non-zero.
     fn wait_burst(&mut self) -> Result<u32, Error> {
         let a = self.timeouts.a_us;
         self.poll(Wait::Burst, a, |t| {
@@ -209,7 +198,6 @@ impl<R: TisRegs, C: Clock> Tis<R, C> {
         })
     }
 
-    /// Read the identity registers and check there is a TPM 2.0 behind them.
     pub fn probe(&mut self) -> Result<DeviceInfo, Error> {
         if self.locality > MAX_LOCALITY {
             return Err(Error::BadLocality);
@@ -268,9 +256,7 @@ impl<R: TisRegs, C: Clock> Tis<R, C> {
         Ok(())
     }
 
-    /// Send `cmd`, put the response in `rsp`, return its length. The command's
-    /// size field must equal `cmd.len()`; the response's size field is checked
-    /// against 10 and `rsp.len()` before any byte past the header is read.
+    /// See [`crate::Transport::transmit`].
     pub fn transmit(&mut self, cmd: &[u8], rsp: &mut [u8], dur: Duration) -> Result<usize, Error> {
         check_command(cmd)?;
         self.request_locality()?;
@@ -287,7 +273,6 @@ impl<R: TisRegs, C: Clock> Tis<R, C> {
 
     fn exchange(&mut self, cmd: &[u8], rsp: &mut [u8], dur: Duration) -> Result<usize, Error> {
         let t = self.timeouts;
-        // Idle -> Ready.
         let s = self.status()?;
         if s as u8 & sts::CMD_READY == 0 {
             self.wr(REG_STS, &[sts::CMD_READY])?;
@@ -316,7 +301,6 @@ impl<R: TisRegs, C: Clock> Tis<R, C> {
             return Err(Error::ExpectMismatch);
         }
         self.wr(REG_STS, &[sts::GO])?;
-        // Execution.
         self.poll(Wait::DataAvail, dur.us(), |x| {
             let s = x.status()?;
             let want = sts::VALID | sts::DATA_AVAIL;
@@ -335,7 +319,6 @@ impl<R: TisRegs, C: Clock> Tis<R, C> {
         if s as u8 & sts::DATA_AVAIL != 0 {
             return Err(Error::TrailingData);
         }
-        // Back to idle for the next command.
         self.wr(REG_STS, &[sts::CMD_READY])?;
         Ok(total)
     }
