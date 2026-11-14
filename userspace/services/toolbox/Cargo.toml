@@ -18,6 +18,11 @@ azos_rings = { path = "../../../crates/core/rings" }
 azos_compositor = { path = "../../lib/compositor" }
 azos_input_wire = { path = "../../../crates/drivers/input/wire" }
 
+[features]
+# Gate canary: a stream's badge repeats from run to run, as a task-id seed
+# does (tests/host/drivers-tests beep_tests).
+badge-from-pid-canary = []
+
 [profile.release]
 opt-level = "s"
 lto = true

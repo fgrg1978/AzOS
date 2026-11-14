@@ -1661,3 +1661,15 @@ fn every_listed_peer_keeps_its_hello_floor() {
     to_b(&mut w, &from(1, 50));
     assert_eq!(w.b.st.borrow().ents, ents, "the first peer's older Hello is dropped before the key agreement");
 }
+
+/// The epoch tells a peer the node rebooted, so two boots of one image draw
+/// two epochs: from the entropy each boot reads, never from what repeats
+/// across boots (a task id). It is never 0.
+#[test]
+fn a_reboot_draws_its_epoch_from_its_entropy() {
+    let first = azos_rpc::boot_epoch([0x10, 0x32, 0x54, 0x76]);
+    let second = azos_rpc::boot_epoch([0x9a, 0xbc, 0xde, 0xf0]);
+    assert_ne!(first, second, "two boots, one epoch: the peer keeps the old sessions");
+    assert_ne!(azos_rpc::boot_epoch([0; 4]), 0);
+    assert_eq!(azos_rpc::boot_epoch([0xff; 4]) & EPOCH_ORDERED, 0, "drawn, not counted: no order claimed");
+}

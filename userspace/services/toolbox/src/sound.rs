@@ -132,13 +132,13 @@ fn audio_endpoint() -> Option<u32> {
     }))
 }
 
-/// Where `beep` plays: a call-only copy of the audio server's endpoint badged
-/// with this process's id, else the kernel's `sound.0`.
+/// Where `beep` plays: a call-only copy of the audio server's endpoint with a
+/// badge of its own ([`beep::stream_badge`]), else the kernel's `sound.0`.
 ///
 /// The client and the handle it calls through, which `run` closes after play.
 fn connect() -> Result<(SoundClient<Ep>, u32), &'static [u8]> {
     if let Some(ep) = audio_endpoint() {
-        let badge = sys::domain::self_id().map_or(1, |t| t.raw());
+        let badge = beep::stream_badge(sys::vdso_now_ns());
         let h = sys::cap_derive(ep, u16::from(CapPerms::WRITE.bits()), badge, 0);
         if h <= 0 {
             return Err(b"cannot derive this task's stream capability on the audio server");

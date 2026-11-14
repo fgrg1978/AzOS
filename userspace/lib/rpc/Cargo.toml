@@ -49,6 +49,9 @@ rpc-ack-mac-unsent-canary = []
 rpc-ack-mac-off-canary = []
 rpc-pair-refusal-canary = []
 rpc-hello-mac1-head-canary = []
+# Gate canary: the boot epoch ignores the entropy, as a task-id seed would
+# (tests/host/rpc-tests).
+badge-from-pid-canary = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

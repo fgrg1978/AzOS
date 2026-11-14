@@ -171,6 +171,19 @@ pub struct Held {
 /// by (`TOOLBOX_AUDIO_CAP`).
 const AUDIO_GRANT_RIGHTS: u8 = CapPerms::WRITE.union(CapPerms::DELEGATE).bits();
 
+/// The badge a stream is derived with, from the monotonic clock at the derive
+/// (`now_ns`): the server tells its streams apart by badge alone, and a task
+/// id comes back to a later task, which would find the stream of the one
+/// that held it. Never 0 (an unbadged call is refused).
+pub fn stream_badge(now_ns: u64) -> u32 {
+    #[cfg(feature = "badge-from-pid-canary")]
+    let now_ns = {
+        let _ = now_ns;
+        7u64
+    };
+    (now_ns ^ (now_ns >> 32)) as u32 | 1
+}
+
 /// The handle of the audio server's endpoint among `held`: the one capability
 /// that is an endpoint with exactly the rights of the row's grant, unbadged
 /// and never expiring. `None` when there is none, and also when there are two

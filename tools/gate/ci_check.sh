@@ -12903,6 +12903,10 @@ host_job host_canary_row "libsys: call slot window canary" libsys-tests call-slo
 # The typed files (libsys fs): a `Cap<Dir>` is never opened as a file. The
 # refusal is the VFS's; the canary skips its directory check.
 host_job host_canary_row "fs: a directory opens as a file canary" fs-tests dir-opens-as-file-canary a_directory_beneath_a_cap_dir_never_opens_as_a_file
+# A seed that must differ from run to run (the RPC boot epoch, beep's stream
+# badge): the canary seeds it with a constant, as a task id would.
+host_job host_canary_row "rpc: boot epoch from entropy canary" rpc-tests badge-from-pid-canary a_reboot_draws_its_epoch_from_its_entropy
+host_job host_canary_row "beep: stream badge not a task id canary" drivers-tests badge-from-pid-canary two_streams_never_share_a_badge
 host_job host_canary_row "telemetry: encoders canary" behavior-tests telemetry-ring-canary each_encoder_lands_its_fields_in_the_telemetry_ring
 host_job host_canary_row "telemetry: flood canary" behavior-tests telemetry-ring-canary a_telemetry_flood_leaves_the_flight_recorders_ring_alone
 # The host dry boot (tools/gate/azos_sim, `make sim`): its suite, and its canary

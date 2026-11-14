@@ -151,6 +151,19 @@ pub const PAID_KEPT: usize = 8;
 /// Records of the provenance journal.
 pub const JOURNAL_CAP: usize = 32;
 
+/// This boot's [`Config::epoch`] when it keeps no boot count, drawn from
+/// `entropy`: a task id or the boot clock would come out the same on the next
+/// boot of the same image, and the peer would take the new sessions for the old
+/// ones. Unordered ([`unordered_epoch`]) and never 0.
+pub fn boot_epoch(entropy: [u8; 4]) -> u32 {
+    #[cfg(feature = "badge-from-pid-canary")]
+    let entropy = {
+        let _ = entropy;
+        [7, 0, 0, 0]
+    };
+    unordered_epoch(u32::from_le_bytes(entropy))
+}
+
 /// The server's settings (Kconfig `RPC_*`, read by `rpcsrv`'s `main`).
 #[derive(Clone, Copy, Debug)]
 pub struct Config {

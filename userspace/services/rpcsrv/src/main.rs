@@ -339,12 +339,6 @@ extern "C" fn link_thread(_a0: u64, _stack: u64, _arg: u64) -> ! {
 pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
     sys::startup_init(a1);
     put(b"[rpcsrv] AzOS RPC server\n");
-    // The boot epoch is this device's boot count, which only goes up: a peer refuses a
-    // Hello of an older counted boot by comparison. A device that keeps none (the view
-    // says 0 or is not granted) takes an epoch that tells boots apart and no more.
-    let epoch = boot_count().and_then(azos_rpc::ordered_epoch).unwrap_or_else(|| {
-        azos_rpc::unordered_epoch(sys::vdso_now_ns() as u32 ^ sys::domain::self_id().map_or(0, |t| t.raw()).rotate_left(16))
-    });
     // The identity: the DICE static key of this image, and the entropy for the
     // ephemeral keys. Without either no session can be authenticated,
     // and the server does not run unauthenticated.
@@ -352,6 +346,16 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         put(b"[rpcsrv] no entropy endpoint in the row: no handshake can run\n");
         sys::exit(2);
     };
+    let mut rnd = [0u8; 4];
+    if sys::dev::entropy_read(entropy_ep, &mut rnd).is_err() {
+        put(b"[rpcsrv] the entropy endpoint gives nothing: no boot epoch, no handshake\n");
+        sys::exit(2);
+    }
+    // The boot epoch is this device's boot count, which only goes up: a peer refuses a
+    // Hello of an older counted boot by comparison. A device that keeps none (the view
+    // says 0 or is not granted) draws one from its entropy, which tells boots apart and
+    // claims no order.
+    let epoch = boot_count().and_then(azos_rpc::ordered_epoch).unwrap_or_else(|| azos_rpc::boot_epoch(rnd));
     let Some(key_ep) = sys::dev::lookup(sys::dev::key::LINK_KEY, 0) else {
         put(b"[rpcsrv] no linkkey endpoint in the row: no node identity, refusing to run\n");
         sys::exit(2);

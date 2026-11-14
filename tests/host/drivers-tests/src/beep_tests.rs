@@ -211,3 +211,14 @@ fn the_audio_endpoint_is_found_by_the_shape_of_its_grant() {
     // Nothing held.
     assert_eq!(audio_endpoint_of(core::iter::empty()), None);
 }
+
+/// Two runs of `beep` derive their streams at two moments and get two badges,
+/// whatever task ids they ran under; no badge is 0.
+/// Canary: `badge-from-pid-canary` (the badge repeats from run to run).
+#[test]
+fn two_streams_never_share_a_badge() {
+    let first = stream_badge(1_000_000_000);
+    let later = stream_badge(1_000_000_000 + 5_000_000_000);
+    assert_ne!(first, later, "a later stream finds the earlier one's badge");
+    assert_ne!(stream_badge(0), 0);
+}
