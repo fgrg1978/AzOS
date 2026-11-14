@@ -46,8 +46,8 @@ azos_devif = { path = "../../../crates/core/devif" }
 # Mirrors azos_sched's (domain.rs is pulled in): the pledge refusal bucket is the task's.
 pledge-per-tid-canary = []
 # `task.rs`'s personality state word, as a kernel with a stateful
-# personality (Kconfig PERSONALITY_LINUX) has it.
-default = ["personality-state"]
+# personality (Kconfig PERSONALITY_LINUX) has it; off by default, as a kernel
+# without one has none.
 personality-state = []
 # Gate canary (`personality_state_tests`): `Task::personality` reads the
 # state word as the id.

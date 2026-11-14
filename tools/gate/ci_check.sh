@@ -13282,6 +13282,25 @@ host_job host_canary_row "personality: every id takes the first arm canary" pers
 host_job host_group_row "trap: a refusal in the personality's words" trap-tests a_refused_personality_call_answers_in_its_words
 host_job host_canary_row "trap: refusal in the native word canary" trap-tests personality-refusal-native-word-canary \
     a_refused_personality_call_answers_in_its_words
+# A task's personality state (crates/core/sched/src/task.rs): the scheduler
+# stores it and dispatches on the abi byte, never on the state; the slot holds
+# one word with a stateful personality built (personality-state) and none
+# without. A hosted task's program is refused in its personality's words, its
+# runtime in the native one. The canaries read the state as the id, and word
+# every hosted refusal natively.
+host_job host_group_row "personality: the scheduler stores the state, dispatches on the abi" sched-wake-tests personality_state_tests::
+host_job host_feature_row "personality: one state word with a stateful personality" sched-wake-tests personality-state \
+    the_state_word_is_stored_as_given
+host_job host_canary_row "personality: state read by the scheduler canary" sched-wake-tests personality-state-read-by-sched \
+    the_personality_is_the_abi_byte_whatever_the_state
+host_job host_canary_row "personality: hosted refusal in the native word canary" sched-wake-tests hosted-refusal-native-word-canary \
+    a_hosted_program_is_refused_in_its_personality_words
+# The identity calls are the Linux personality's one body
+# (userspace/lib/linux_rt `Runtime::identity`), run over the program's memory
+# only, as the kernel's instance runs them. The canary keeps no mask.
+host_job host_group_row "linux: identity calls, one body over memory only" linux-rt-tests identity::
+host_job host_canary_row "linux: identity mask unkept canary" linux-rt-tests canary-identity-mask-unkept \
+    the_mask_is_the_runtime_state
 host_job host_feature_row "mm: pt window (model)" mm-tests pt-protection the_store_is_made_inside_the_window_and_the_token_comes_back
 host_job host_feature_row "mm: pt window lost race (model)" mm-tests pt-protection a_lost_race_closes_the_window_and_reports_the_word_found
 host_job host_feature_row "mm: pt window nesting (model)" mm-tests pt-protection windows_nest_and_each_restores_what_it_found
