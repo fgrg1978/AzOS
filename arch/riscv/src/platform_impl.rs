@@ -219,7 +219,7 @@ impl ArchPlatform for Riscv64 {
     #[inline(always)]
     fn user_tp_clear(&self) {}
     #[inline(always)]
-    fn user_tp_switch(&self, _have: u64, _want: u64) {}
+    fn user_tp_to_load(&self, _have: u64, _want: u64) -> Option<u64> { None }
     #[inline(always)]
     fn user_tp_forget_selectors(&self) {}
 

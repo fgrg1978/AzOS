@@ -383,7 +383,7 @@ impl azos_arch_api::ArchPlatform for Arch {
     fn user_tp_read(&self) -> u64 { 0 }
     fn user_tp_write(&self, _v: u64) {}
     fn user_tp_clear(&self) {}
-    fn user_tp_switch(&self, _have: u64, _want: u64) {}
+    fn user_tp_to_load(&self, _have: u64, _want: u64) -> Option<u64> { None }
     fn user_tp_forget_selectors(&self) {}
     type UserAccess = ();
     fn user_access(&self) {}

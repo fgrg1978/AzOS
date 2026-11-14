@@ -243,8 +243,8 @@ impl ArchPlatform for Aarch64 {
         unsafe { core::arch::asm!("msr TPIDR_EL0, xzr") };
     }
     #[inline(always)]
-    fn user_tp_switch(&self, _have: u64, want: u64) {
-        self.user_tp_write(want)
+    fn user_tp_to_load(&self, _have: u64, want: u64) -> Option<u64> {
+        Some(want)
     }
     #[inline(always)]
     fn user_tp_forget_selectors(&self) {}

@@ -272,11 +272,12 @@ pub trait ArchPlatform: Send + Sync {
     /// xzr`, a compiler barrier as well.
     fn user_tp_clear(&self);
 
-    /// [`ThreadPointer::KernelWritten`]: the switch's write, from the value
-    /// the leaving task had to the one the next task needs. x86_64 skips the
-    /// MSR only when both are 0 (`cpu::fs_base_to_load`): 0 is the one value
-    /// ring 3 can put there itself.
-    fn user_tp_switch(&self, have: u64, want: u64);
+    /// [`ThreadPointer::KernelWritten`]: what the switch writes, from the
+    /// value the leaving task had to the one the next task needs, or `None`
+    /// when the register holds it already. x86_64 skips only when both are 0
+    /// (`cpu::fs_base_to_load`): 0 is the one value ring 3 can put there
+    /// itself.
+    fn user_tp_to_load(&self, have: u64, want: u64) -> Option<u64>;
 
     /// [`ThreadPointer::KernelWritten`]: drop what user mode loaded over the
     /// register (x86_64 non-null FS and GS selectors). Interrupts off.

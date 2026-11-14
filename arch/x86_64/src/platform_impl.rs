@@ -202,10 +202,8 @@ impl ArchPlatform for X86_64 {
         self.user_tp_write(0)
     }
     #[inline(always)]
-    fn user_tp_switch(&self, have: u64, want: u64) {
-        if let Some(_b) = cpu::fs_base_to_load(have, want) {
-            self.user_tp_write(_b);
-        }
+    fn user_tp_to_load(&self, have: u64, want: u64) -> Option<u64> {
+        cpu::fs_base_to_load(have, want)
     }
     /// Two selector reads; the null load is out of line.
     #[inline(always)]

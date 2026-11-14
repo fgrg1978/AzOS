@@ -188,7 +188,7 @@ pub fn frame_load(a: &[u64; 33]) {
 /// and a slot is reset ([`reset`]) only when it is claimed again, which for
 /// an exited task is after the switch away from it (`finish_switch` frees a
 /// Zombie's slot on the next task's stack). The register is written unless
-/// both are 0 (`ArchPlatform::user_tp_switch`): a native task without a
+/// both are 0 (`ArchPlatform::user_tp_to_load`): a native task without a
 /// thread pointer, the common case, pays two loads and a test. The FS and GS
 /// selectors user mode may have loaded do not follow it either: they go back
 /// to null (two selector reads per switch, the load out of line). The user
@@ -225,8 +225,9 @@ pub fn switch_thread_pointer(_cpu: usize, prev: usize, next: usize) {
             }
             let base = |idx: usize| if idx < MAX_TASKS { TLS[idx].load(Ordering::Relaxed) } else { 0 };
             let (have, want) = (base(prev), base(next));
-            if !(canary && have == want) {
-                ARCH.user_tp_switch(have, want);
+            let load = if canary && have == want { None } else { ARCH.user_tp_to_load(have, want) };
+            if let Some(b) = load {
+                ARCH.user_tp_write(b);
             }
         }
     }
