@@ -16,9 +16,11 @@
 # which stays an indirect call where the linker could not relax it. Refused:
 #   - a call or jmp to the thunk whose %r11 was last set, in the same
 #     function, by a RIP-relative `lea` (the target is a link-time constant);
-#   - `call`/`jmp *disp(%rip)`, a call through a GOT slot or a static pointer;
+#   - `call`/`jmp *disp(%rip)` whose slot lies in `.got`, a call the linker
+#     could not relax (a static holding a function pointer is not refused);
 #   - a `.plt` section.
-# A call through a function pointer or a vtable keeps the thunk.
+# A call through a function pointer or a vtable keeps the thunk. Not seen: a
+# link-time target first put in another register and copied into %r11.
 #
 # Exit status: 0 clean, 1 a refused site, 2 cannot run.
 
@@ -35,7 +37,20 @@ check() { # check <ELF>: the verdict on stdout, the exit status as above
         echo "x86_64_direct_calls_check: $elf has a PLT"
         return 1
     fi
-    verdict="$(printf '%s\n' "$dis" | awk '
+    local got
+    got="$("$OBJDUMP" -h "$elf" 2>/dev/null | awk '$2 == ".got" { print $4, $3 }')"
+    verdict="$(printf '%s\n' "$dis" | awk -v got="$got" '
+        function hex16(h) { sub(/^0x/, "", h); h = tolower(h); while (length(h) < 16) h = "0" h; return h }
+        BEGIN {
+            # .got as [lo, hi) in fixed-width hex: string order is address order.
+            if (split(got, g, " ") == 2) {
+                lo = hex16(g[1]); n = length(lo); carry = 0; hi = ""; sz = hex16(g[2])
+                for (i = n; i >= 1; i--) {
+                    d = index("0123456789abcdef", substr(lo, i, 1)) + index("0123456789abcdef", substr(sz, i, 1)) - 2 + carry
+                    carry = int(d / 16); hi = substr("0123456789abcdef", d % 16 + 1, 1) hi
+                }
+            }
+        }
         /^[0-9a-f]+ <.*>:$/ { fn = substr($0, index($0, "<") + 1); sub(/>:$/, "", fn); r11 = ""; next }
         index($0, "\t") == 0 || index($0, ":") == 0 { next }
         {
@@ -47,12 +62,16 @@ check() { # check <ELF>: the verdict on stdout, the exit status as above
                     bad++; t = r11; sub(/^[^<]*</, "", t); sub(/>.*$/, "", t)
                     if (shown < 8) { print "    " op " to the thunk with a link-time target in " substr(fn, 1, 120) ": " t; shown++ }
                 }
-            } else if ((op ~ /^(callq?|jmpq?)$/) && ins ~ /\*-?0x[0-9a-f]+\(%rip\)/) {
-                bad++
-                if (shown < 8) { print "    " op " through a RIP-relative slot in " substr(fn, 1, 120) ": " ins; shown++ }
+            } else if ((op ~ /^(callq?|jmpq?)$/) && ins ~ /\*-?0x[0-9a-f]+\(%rip\)/ && lo != "") {
+                a = ins; sub(/^.*# /, "", a); sub(/[ \t<].*$/, "", a); a = hex16(a)
+                if (a >= lo && a < hi) {
+                    bad++
+                    if (shown < 8) { print "    " op " through a GOT slot in " substr(fn, 1, 120) ": " ins; shown++ }
+                }
             }
             body = ins; sub(/[ \t]*[#<].*$/, "", body)
-            if (body ~ /,[ \t]*%r11d?$/ || body ~ /^popq?[ \t]+%r11$/) r11 = ins
+            # Only an instruction that writes %r11 (not test, cmp, bt, push).
+            if (op !~ /^(test|cmp|bt|push)/ && (body ~ /,[ \t]*%r11d?$/ || body ~ /^popq?[ \t]+%r11$/)) r11 = ins
         }
         END { printf "summary %d %d\n", bad + 0, thunk + 0 }')"
     local bad thunks
@@ -71,32 +90,41 @@ if [ "${1:-}" = --self-test ]; then
     CC="${CC:-clang}"
     command -v "$CC" >/dev/null 2>&1 || { echo "x86_64_direct_calls_check: --self-test needs an assembler ($CC)" >&2; exit 2; }
     t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT
-    asm() { # asm <name> <body>: an x86_64 ELF object at $t/<name>.o
+    LLD="${LLD:-$(dirname "$OBJDUMP")/rust-lld}"
+    [ -x "$LLD" ] || { echo "x86_64_direct_calls_check: --self-test needs a linker: $LLD" >&2; exit 2; }
+    asm() { # asm <name> <body>: a linked x86_64 ELF at $t/<name>.o (slot addresses are final)
         printf '%s\n' "$2" >"$t/$1.s"
-        "$CC" -target x86_64-unknown-none-elf -c "$t/$1.s" -o "$t/$1.o" 2>"$t/$1.err" \
-            || { echo "x86_64_direct_calls_check: --self-test cannot assemble: $(cat "$t/$1.err")" >&2; exit 2; }
+        "$CC" -target x86_64-unknown-none-elf -c "$t/$1.s" -o "$t/$1.obj" 2>"$t/$1.err" \
+            && "$LLD" -flavor gnu -e caller -o "$t/$1.o" "$t/$1.obj" 2>>"$t/$1.err" \
+            || { echo "x86_64_direct_calls_check: --self-test cannot build: $(cat "$t/$1.err")" >&2; exit 2; }
     }
     thunk='__x86_indirect_thunk_r11: jmp *%r11
 callee: ret'
     asm clean "$thunk
 caller: call callee
  movq 8(%rdi), %r11
+ testq %r11, %r11
  call __x86_indirect_thunk_r11
  movq %rsi, %r11
- jmp __x86_indirect_thunk_r11"
+ jmp __x86_indirect_thunk_r11
+ call *hook(%rip)
+.data
+hook: .quad callee"
     asm lea "$thunk
 caller: leaq callee(%rip), %r11
  movq %rdi, %rax
+ testq %r11, %r11
  call __x86_indirect_thunk_r11"
     asm got "$thunk
 caller: call *slot(%rip)
  ret
+.section .got, \"aw\"
 slot: .quad callee"
     fail=0
     check "$t/clean.o" >/dev/null; [ $? -eq 0 ] || { echo "self-test: the clean object was refused"; fail=1; }
     check "$t/lea.o" >/dev/null; [ $? -eq 1 ] || { echo "self-test: a lea-loaded thunk call passed"; fail=1; }
-    check "$t/got.o" >/dev/null; [ $? -eq 1 ] || { echo "self-test: a call through a RIP-relative slot passed"; fail=1; }
-    [ "$fail" -eq 0 ] && echo "x86_64_direct_calls_check: self-test ok (pointer calls pass; a lea-loaded thunk call and a slot call fail)"
+    check "$t/got.o" >/dev/null; [ $? -eq 1 ] || { echo "self-test: a call through a GOT slot passed"; fail=1; }
+    [ "$fail" -eq 0 ] && echo "x86_64_direct_calls_check: self-test ok (pointer calls pass; a lea-loaded thunk call and a GOT-slot call fail)"
     exit "$fail"
 fi
 
