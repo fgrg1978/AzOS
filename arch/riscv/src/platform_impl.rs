@@ -26,6 +26,44 @@ impl ArchPlatform for Riscv64 {
         crate::mmu::kaslr::image_phys(va as u64) as usize
     }
 
+    #[inline]
+    fn tlb_join(&self, cpu: usize) {
+        crate::tlb::note_hart_online(cpu)
+    }
+
+    #[inline]
+    fn tlb_leave(&self, cpu: usize) -> usize {
+        let old = crate::tlb::AZOS_HART_SATP[cpu].load(core::sync::atomic::Ordering::Relaxed);
+        crate::tlb::publish(cpu, 0);
+        old
+    }
+
+    #[inline]
+    fn tlb_return(&self, cpu: usize, word: usize) {
+        crate::tlb::publish(cpu, word)
+    }
+
+    #[inline]
+    fn cpu_stop_available(&self, _cpu: usize) -> bool {
+        crate::firmware::hart_stop_available()
+    }
+
+    #[inline]
+    unsafe fn cpu_stop_current(&self) -> isize {
+        // SAFETY: the caller's contract.
+        unsafe { crate::firmware::stop_current() }
+    }
+
+    #[inline]
+    fn cpu_stop_resumed(&self, r: isize) -> bool {
+        r == crate::firmware::RESUMED
+    }
+
+    #[inline]
+    fn cpu_confirm_stopped(&self, cpu: usize) -> bool {
+        crate::firmware::hart_is_stopped(cpu)
+    }
+
     #[inline(always)]
     fn irq_token_enabled(&self, token: u64) -> bool {
         token & crate::cpu::SSTATUS_SIE as u64 != 0

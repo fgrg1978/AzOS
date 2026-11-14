@@ -181,6 +181,37 @@ pub trait ArchPlatform: Send + Sync {
     /// `DAIF`).
     fn irq_unmask(&self, token: usize);
 
+    /// CPU `cpu` (logical) runs, or is about to be started to run, this
+    /// kernel: the TLB shootdown's scan must cover it from now on (riscv64,
+    /// x86_64). Nothing on aarch64, whose `TLBI ...IS` broadcast scans nobody.
+    fn tlb_join(&self, cpu: usize);
+
+    /// Take `cpu` out of the shootdown's scan (a stopped CPU never answers an
+    /// IPI) and return the root word it had published, for [`Self::tlb_return`].
+    fn tlb_leave(&self, cpu: usize) -> usize;
+
+    /// Undo [`Self::tlb_leave`]: `cpu` publishes `word` again.
+    fn tlb_return(&self, cpu: usize, word: usize);
+
+    /// Can the firmware (riscv64 SBI HSM, aarch64 PSCI `CPU_OFF`) or the
+    /// platform (x86_64: an APIC ID and the start trampoline) stop and start
+    /// CPU `cpu` again?
+    fn cpu_stop_available(&self, cpu: usize) -> bool;
+
+    /// Stop the calling CPU keeping its context: [`Self::cpu_stop_resumed`] of
+    /// the answer once it was started again, otherwise the refusal.
+    ///
+    /// # Safety
+    /// Interrupts masked, the CPU's queues drained and its timers moved.
+    unsafe fn cpu_stop_current(&self) -> isize;
+
+    /// Is `r` (from [`Self::cpu_stop_current`]) "the CPU came back"?
+    fn cpu_stop_resumed(&self, r: isize) -> bool;
+
+    /// Does the firmware (or, on x86_64, the CPU's own parked flag followed by
+    /// an INIT) say CPU `cpu` is stopped?
+    fn cpu_confirm_stopped(&self, cpu: usize) -> bool;
+
     /// RAII window during which the kernel may touch user memory (riscv64
     /// `sstatus.SUM`, aarch64 `PSTATE.PAN` clear, x86 `stac`/`clac`).
     type UserAccess;

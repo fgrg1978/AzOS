@@ -163,6 +163,7 @@ impl Cpu for X86_64 {
     /// The CPU id stored at `%gs:0`: the kernel GS base is this CPU's
     /// `cpu::PerCpu` (swapped with `IA32_KERNEL_GS_BASE` by `swapgs` on
     /// every user/kernel transition), whose first word is the id.
+    #[inline(always)]
     fn percpu_base(&self) -> usize {
         on_x86!(cpu::percpu_id(), "x86_64: percpu_base: the CPU id at %gs:0")
     }
@@ -398,6 +399,38 @@ impl ArchPlatform for X86_64 {
     #[inline(always)]
     fn image_to_phys(&self, va: usize) -> usize {
         mmu::image_phys(va as u64) as usize
+    }
+    #[inline]
+    fn tlb_join(&self, cpu: usize) {
+        tlb::note_hart_online(cpu)
+    }
+    #[inline]
+    fn tlb_leave(&self, cpu: usize) -> usize {
+        let old = tlb::AZOS_HART_CR3[cpu].load(core::sync::atomic::Ordering::Relaxed);
+        tlb::publish(cpu, 0);
+        old
+    }
+    #[inline]
+    fn tlb_return(&self, cpu: usize, word: usize) {
+        tlb::publish(cpu, word)
+    }
+    #[inline]
+    fn cpu_stop_available(&self, _cpu: usize) -> bool {
+        on_x86!(smp::cpu_stop_available(_cpu), "x86_64: cpu_stop_available: APIC ID + trampoline")
+    }
+    #[inline]
+    unsafe fn cpu_stop_current(&self) -> isize {
+        // SAFETY: the caller's contract.
+        on_x86!(unsafe { smp::stop_current() }, "x86_64: cpu_stop_current: park in hlt")
+    }
+    #[inline]
+    fn cpu_stop_resumed(&self, _r: isize) -> bool {
+        on_x86!(_r == smp::RESUMED, "x86_64: cpu_stop_resumed")
+    }
+    /// The CPU said it halted; an INIT then puts it in wait-for-SIPI.
+    #[inline]
+    fn cpu_confirm_stopped(&self, _cpu: usize) -> bool {
+        on_x86!(smp::cpu_parked(_cpu) && smp::park_init(_cpu), "x86_64: cpu_confirm_stopped: parked + INIT")
     }
     #[inline(always)]
     fn irq_token_enabled(&self, token: u64) -> bool {

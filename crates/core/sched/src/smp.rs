@@ -18,6 +18,7 @@
 //! firmware calls, through `azos_percpu`'s map.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use azos_arch::{ArchPlatform, Cpu, ARCH};
 
 /// Pure liveness accounting for [`wake_harts`], in its own file only so the
 /// host test runner can compile it (this module cannot leave the target: it
@@ -231,9 +232,7 @@ pub unsafe fn wake_harts(num_cpus: usize) -> usize {
     // The boot hart publishes roots too; other harts' shootdowns must scan it.
     // riscv64 and x86_64 have no broadcast invalidate, so the boot CPU joins
     // the shootdown's IPI scan (aarch64 needs nothing: TLBI ...IS).
-    // arch-only: aarch64's broadcast TLBI has no scan to join.
-    #[cfg(any(target_arch = "riscv64", all(target_arch = "x86_64", target_os = "none")))]
-    azos_arch::tlb::note_hart_online(boot);
+    ARCH.tlb_join(boot);
 
     for hart_id in 0..num_cpus {
         if hart_id == boot {
@@ -290,28 +289,10 @@ pub unsafe fn wake_harts(num_cpus: usize) -> usize {
 /// call.
 #[inline(always)]
 pub fn current_cpu_id() -> usize {
-    let id: usize;
-    #[cfg(target_arch = "riscv64")]
-    unsafe {
-        core::arch::asm!("mv {}, tp", out(reg) id, options(nostack, nomem));
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!("mrs {}, TPIDR_EL1", out(reg) id, options(nostack, nomem));
-    }
-    // x86_64: the kernel GS base is this CPU's `PerCpu`, whose first word is
-    // the id (`azos_arch::cpu`); ring 3 reaches GS only through `swapgs`,
-    // which the trap entry undoes before any Rust runs.
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    {
-        id = azos_arch::cpu::percpu_id();
-    }
-    // A host build (tests) has no per-hart register and no SMP: everything runs
-    // on "CPU 0", which is what the host shims already assume.
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", all(target_arch = "x86_64", target_os = "none"))))]
-    {
-        id = 0;
-    }
+    // The per-CPU base register (`Cpu::percpu_base`): riscv64 `tp`, aarch64
+    // `TPIDR_EL1`, x86_64 the id at `%gs:0` (ring 3 reaches GS only through
+    // `swapgs`, which the trap entry undoes before any Rust runs).
+    let id = ARCH.percpu_base();
     #[cfg(feature = "cpuid-probe")]
     crate::cpuid_probe::observe(id);
     id
@@ -878,22 +859,8 @@ pub mod ktest_hook {
 // ---- Per-ISA pieces of the stop ----
 
 /// Can the firmware stop and start CPU `cpu`?
-#[cfg(target_arch = "riscv64")]
-fn stop_available(_cpu: usize) -> bool {
-    azos_arch::firmware::hart_stop_available()
-}
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-fn stop_available(_cpu: usize) -> bool {
-    azos_arch::firmware::cpu_stop_available()
-}
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
 fn stop_available(cpu: usize) -> bool {
-    azos_arch::smp::cpu_stop_available(cpu)
-}
-/// A host build has no CPUs to stop.
-#[cfg(not(target_os = "none"))]
-fn stop_available(_cpu: usize) -> bool {
-    false
+    ARCH.cpu_stop_available(cpu)
 }
 
 /// Stop the calling CPU keeping its context; the return value is the stop's
@@ -901,93 +868,28 @@ fn stop_available(_cpu: usize) -> bool {
 ///
 /// # Safety
 /// Interrupts off, queues drained, timers moved.
-#[cfg(target_arch = "riscv64")]
 unsafe fn stop_current() -> isize {
-    unsafe { azos_arch::firmware::stop_current() }
-}
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-unsafe fn stop_current() -> isize {
-    unsafe { azos_arch::firmware::stop_current() }
-}
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-unsafe fn stop_current() -> isize {
-    unsafe { azos_arch::smp::stop_current() }
-}
-#[cfg(not(target_os = "none"))]
-unsafe fn stop_current() -> isize {
-    -1
+    // SAFETY: the caller's contract.
+    unsafe { ARCH.cpu_stop_current() }
 }
 
 /// Did [`stop_current`] return because the CPU was started again?
 fn is_resumed(r: isize) -> bool {
-    #[cfg(any(target_arch = "riscv64", all(target_arch = "aarch64", target_os = "none")))]
-    {
-        r == azos_arch::firmware::RESUMED
-    }
-    #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-    {
-        r == azos_arch::smp::RESUMED
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        let _ = r;
-        false
-    }
+    ARCH.cpu_stop_resumed(r)
 }
 
 /// Does the firmware say CPU `cpu` is stopped?
-#[cfg(target_arch = "riscv64")]
 fn confirm_stopped(cpu: usize) -> bool {
-    azos_arch::firmware::hart_is_stopped(cpu)
-}
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-fn confirm_stopped(cpu: usize) -> bool {
-    azos_percpu::hw_id(cpu)
-        .is_some_and(|a| azos_arch::firmware::affinity_info(psci_target(a as u32)) == azos_arch::firmware::AFFINITY_OFF)
-}
-/// x86_64: the CPU said it halted; an INIT then puts it in wait-for-SIPI.
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-fn confirm_stopped(cpu: usize) -> bool {
-    azos_arch::smp::cpu_parked(cpu) && azos_arch::smp::park_init(cpu)
-}
-#[cfg(not(target_os = "none"))]
-fn confirm_stopped(_cpu: usize) -> bool {
-    false
+    ARCH.cpu_confirm_stopped(cpu)
 }
 
 /// Take `cpu` out of the TLB shootdown's scan (a stopped CPU would never answer
 /// an IPI, and the shooter waits). Returns the root it had published.
 fn tlb_leave(cpu: usize) -> usize {
-    #[cfg(target_arch = "riscv64")]
-    {
-        let old = azos_arch::tlb::AZOS_HART_SATP[cpu].load(Ordering::Relaxed);
-        azos_arch::tlb::publish(cpu, 0);
-        old
-    }
-    #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-    {
-        let old = azos_arch::tlb::AZOS_HART_CR3[cpu].load(Ordering::Relaxed);
-        azos_arch::tlb::publish(cpu, 0);
-        old
-    }
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    {
-        let old = azos_arch::tlb::AZOS_HART_TTBR0[cpu].load(Ordering::Relaxed);
-        azos_arch::tlb::publish(cpu, 0);
-        old
-    }
-    // Off the target nothing runs.
-    #[cfg(not(any(target_arch = "riscv64", target_os = "none")))]
-    {
-        let _ = cpu;
-        0
-    }
+    ARCH.tlb_leave(cpu)
 }
 
 /// Undo [`tlb_leave`] after a refused stop.
 fn tlb_return(cpu: usize, old: usize) {
-    #[cfg(any(target_arch = "riscv64", target_os = "none"))]
-    azos_arch::tlb::publish(cpu, old);
-    #[cfg(not(any(target_arch = "riscv64", target_os = "none")))]
-    let _ = (cpu, old);
+    ARCH.tlb_return(cpu, old)
 }

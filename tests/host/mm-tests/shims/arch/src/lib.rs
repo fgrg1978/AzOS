@@ -67,6 +67,13 @@ impl azos_arch_api::ArchPlatform for Arch {
     fn image_is_separate(&self) -> bool { false }
     fn is_image_va(&self, _va: usize) -> bool { false }
     fn image_to_phys(&self, va: usize) -> usize { va }
+    fn tlb_join(&self, _cpu: usize) {}
+    fn tlb_leave(&self, _cpu: usize) -> usize { 0 }
+    fn tlb_return(&self, _cpu: usize, _word: usize) {}
+    fn cpu_stop_available(&self, _cpu: usize) -> bool { false }
+    unsafe fn cpu_stop_current(&self) -> isize { -1 }
+    fn cpu_stop_resumed(&self, _r: isize) -> bool { false }
+    fn cpu_confirm_stopped(&self, _cpu: usize) -> bool { false }
     fn irq_token_enabled(&self, _token: u64) -> bool { true }
     fn irq_mask(&self) -> usize { 0 }
     fn irq_unmask(&self, _token: usize) {}

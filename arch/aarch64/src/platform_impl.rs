@@ -22,6 +22,40 @@ impl ArchPlatform for Aarch64 {
     fn image_to_phys(&self, va: usize) -> usize {
         crate::mmu::kaslr::image_phys(va as u64) as usize
     }
+    /// Nothing: `TLBI ...IS` reaches every PE without a scan.
+    #[inline]
+    fn tlb_join(&self, _cpu: usize) {}
+    #[inline]
+    fn tlb_leave(&self, cpu: usize) -> usize {
+        let old = crate::tlb::AZOS_HART_TTBR0[cpu].load(core::sync::atomic::Ordering::Relaxed);
+        crate::tlb::publish(cpu, 0);
+        old
+    }
+    #[inline]
+    fn tlb_return(&self, cpu: usize, word: usize) {
+        crate::tlb::publish(cpu, word)
+    }
+    #[inline]
+    fn cpu_stop_available(&self, _cpu: usize) -> bool {
+        crate::firmware::cpu_stop_available()
+    }
+    #[inline]
+    unsafe fn cpu_stop_current(&self) -> isize {
+        // SAFETY: the caller's contract.
+        unsafe { crate::firmware::stop_current() }
+    }
+    #[inline]
+    fn cpu_stop_resumed(&self, r: isize) -> bool {
+        r == crate::firmware::RESUMED
+    }
+    /// PSCI `AFFINITY_INFO` of the PE's MPIDR affinity is `OFF`.
+    #[inline]
+    fn cpu_confirm_stopped(&self, cpu: usize) -> bool {
+        azos_percpu::hw_id(cpu).is_some_and(|a| {
+            let target = crate::cpu::Mpidr::pack_for_psci(a as u8, (a >> 8) as u8, (a >> 16) as u8, (a >> 24) as u8);
+            crate::firmware::affinity_info(target) == crate::firmware::AFFINITY_OFF
+        })
+    }
     #[inline(always)]
     fn irq_token_enabled(&self, token: u64) -> bool {
         token & crate::sysregs::DAIF_I == 0
