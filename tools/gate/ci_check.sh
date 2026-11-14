@@ -15886,6 +15886,12 @@ host_job host_canary_row "ring-3: neverallow always canary" topology-tests never
     an_msi_slot_cannot_be_handed_on_and_its_rules_hold_with_the_option_off
 host_job host_canary_row "ring-3: msi register scope canary" topology-tests msi-register-scope-canary \
     a_device_register_grant_is_not_transferable_while_any_row_holds_a_slot
+# The closed safety rule on the signed topology and in the placement
+# controller (the list: `# safety-read:` in config/subsys/Kconfig.drivers).
+host_job host_canary_row "ring-3: safety-read row canary" topology-tests safety-read-neverallow-canary \
+    a_safety_read_drivers_row_never_places_it_in_ring3
+host_job host_canary_row "placement: safety-read move canary" topology-tests placement-safety-read-canary \
+    a_safety_read_driver_is_never_moved_by_the_controller
 host_job host_canary_row "ring-3: endpoint transfer canary" topology-tests endpoint-transfer-canary \
     only_the_server_of_an_endpoint_holds_it_with_delegate
 host_job host_canary_row "ring-3: admission option-off arm canary" topology-tests admission-always-skip-canary \
@@ -16125,6 +16131,15 @@ if ci_row_begin "kconfig_to_cargo tests"; then
 printf "  %-26s" "kconfig_to_cargo tests..."
 if kc_out="$(python3 "${REPO_ROOT}/tools/build/test_kconfig_to_cargo.py" 2>&1)"; then ok
 else bad; printf '%s\n' "$kc_out" | grep -E "FAIL|ERROR" | sed 's/^/      /'; fi
+fi; ci_row_end
+# Its canary: the build script reads the safety-read list as empty, and the
+# refusal test must go red.
+if ci_row_begin "kconfig_to_cargo: safety-read canary"; then
+printf "  %-26s" "kconfig_to_cargo safety-read canary..."
+if kc_out="$(KCONFIG_TO_CARGO_CANARY=safety-read python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import test_kconfig_to_cargo as t; t.test_a_safety_read_driver_is_never_placed_in_ring3()' "${REPO_ROOT}/tools/build" 2>&1)"; then
+    bad; echo "      the refusal test passed with the list read as empty"
+elif printf '%s\n' "$kc_out" | grep -q "^AssertionError"; then ok
+else bad; printf '%s\n' "$kc_out" | sed -n '1,6p' | sed 's/^/      /'; fi
 fi; ci_row_end
 # The board farm (tools/dev/farm/): the TAP parser, the relay backends, the
 # dnsmasq configuration, the TFTP client, the ELF registry count and a whole
