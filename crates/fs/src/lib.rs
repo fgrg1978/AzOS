@@ -89,6 +89,7 @@ pub use vfs::{
     cstr_to_bytes,
     init,
     vfs_mount_fs,
+    vfs_backend,
     // The filesystem abstraction: one interface for the three filesystems
     // this crate ships, and the opaque backing the generic inode now carries
     // in place of three FAT32-named fields.

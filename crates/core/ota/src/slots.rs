@@ -46,33 +46,16 @@ pub fn ota_active_slot() -> u8 {
     CFG_OTA_ACTIVE_SLOT.load(Ordering::Acquire) as u8
 }
 
-/// Replace the file at `path` with `bytes` (open with `O_CREAT|O_TRUNC`,
-/// write, close) and flush the volume.
-///
-/// Returns the step that failed, for the console. Every BOOTMETA writer used
-/// to ignore all three return values, so a record the volume refused — gate
-/// 192: a new `/fat/BOOTMETA.B` on a root directory whose chain was full —
-/// left no trace but its absence. For the FAT32 proxy the directory entry
-/// and the data are written by the CLOSE, so that is the step a refused
-/// create reports. The result is diagnostic only: every caller's decision
-/// still rests on reading the record back (`secure_boot_steer_to_recovery`),
-/// because a successful close is not proof that the record parses.
+/// The volume the update's files are on (`/fat`), as the VFS has it mounted
+/// (unmounted: a backend whose sync fails, so nothing is reported written).
+fn boot_volume() -> &'static dyn azos_fs::FileSystem {
+    azos_fs::vfs_backend(b"/fat")
+}
+
+/// [`crate::vfs_store::replace_file`] on [`boot_volume`]: the step that failed,
+/// for the console.
 pub(crate) fn fs_replace_file(path: &[u8], bytes: &[u8]) -> Result<(), &'static str> {
-    let mut fd_table = azos_fs::ScratchFds::new();
-    let fd = azos_fs::vfs_open(&mut fd_table, path,
-        azos_fs::O_WRONLY | azos_fs::O_CREAT | azos_fs::O_TRUNC);
-    if fd < 0 {
-        return Err("open");
-    }
-    let written = azos_fs::vfs_write(&mut fd_table, fd, bytes.as_ptr(), bytes.len());
-    let closed = azos_fs::vfs_close(&mut fd_table, fd);
-    // Flush the FAT32 dirty cache so the record is durable on disk
-    // before we return. A torn write here is exactly the case
-    // OT02.B is designed to survive — but we still want each record
-    // to be as durable as possible, and a record the volume did not
-    // flush is reported like one it did not take.
-    let synced = azos_fs::fat32_sync().is_ok();
-    pure::ota_replace_verdict_pure(written as isize, bytes.len(), closed, synced)
+    crate::vfs_store::replace_file(boot_volume(), path, bytes)
 }
 
 /// Say that a BOOTMETA file was not written, and at which step.
@@ -515,113 +498,11 @@ pub fn ota_write_sidecar(slot: u8, sig: &[u8]) -> Result<(), &'static str> {
     fs_replace_file(ota_sig_path(slot), sig)
 }
 
-/// The FAT32 volume as the stager's and the switch's [`update::Store`].
-struct FatStore {
-    fds: azos_fs::ScratchFds,
-    /// Descriptors opened for writing: their close is followed by a flush.
-    writing: u32,
-}
-
-impl FatStore {
-    fn new() -> Self {
-        FatStore { fds: azos_fs::ScratchFds::new(), writing: 0 }
-    }
-
-    fn missing(path: &[u8]) -> update::IoErr {
-        if azos_fs::vfs_stat(path).is_none() { update::IoErr::Missing } else { update::IoErr::Io }
-    }
-}
-
 // The step numbers of an update's two gated steps are the envelope's own.
 const _: () = {
     assert!(update::Apply::Stage as u8 == azos_common::envelope::OtaOp::Stage as u8);
     assert!(update::Apply::Switch as u8 == azos_common::envelope::OtaOp::Switch as u8);
 };
-
-impl update::Store for FatStore {
-    /// The effect gate's `ota` row for the calling Domain (a kernel task with
-    /// no row, like the recovery console's, is not held).
-    fn may_apply(&mut self, step: update::Apply, slot: u8) -> bool {
-        use azos_common::envelope::{asked, Ask, OtaOp};
-        let op = match step {
-            update::Apply::Stage => OtaOp::Stage,
-            update::Apply::Switch => OtaOp::Switch,
-        };
-        asked(Ask::Ota { op, slot })
-    }
-
-    fn open_read(&mut self, path: &[u8]) -> Result<u32, update::IoErr> {
-        let fd = azos_fs::vfs_open(&mut self.fds, path, azos_fs::O_RDONLY);
-        if fd < 0 { Err(Self::missing(path)) } else { Ok(fd as u32) }
-    }
-
-    fn read(&mut self, h: u32, buf: &mut [u8]) -> Result<usize, update::IoErr> {
-        let n = azos_fs::vfs_read(&mut self.fds, h as i32, buf.as_mut_ptr(), buf.len());
-        if n < 0 { Err(update::IoErr::Io) } else { Ok(n as usize) }
-    }
-
-    fn open_write(&mut self, path: &[u8]) -> Result<u32, update::IoErr> {
-        let fd = azos_fs::vfs_open(&mut self.fds, path,
-            azos_fs::O_WRONLY | azos_fs::O_CREAT | azos_fs::O_TRUNC);
-        if fd < 0 {
-            return Err(update::IoErr::Io);
-        }
-        self.writing |= 1 << fd;
-        Ok(fd as u32)
-    }
-
-    fn write(&mut self, h: u32, data: &[u8]) -> Result<(), update::IoErr> {
-        let n = azos_fs::vfs_write(&mut self.fds, h as i32, data.as_ptr(), data.len());
-        if n < 0 || n as usize != data.len() { Err(update::IoErr::Io) } else { Ok(()) }
-    }
-
-    fn close(&mut self, h: u32) -> Result<(), update::IoErr> {
-        let was_writing = self.writing & (1 << h) != 0;
-        self.writing &= !(1 << h);
-        let closed = azos_fs::vfs_close(&mut self.fds, h as i32);
-        // The FAT32 proxy writes the entry and the data at the close; flush the
-        // dirty cache so the file is on the medium before the record that
-        // depends on it, as `fs_replace_file` does for BOOTMETA.
-        let synced = !was_writing || azos_fs::fat32_sync().is_ok();
-        if closed == 0 && synced { Ok(()) } else { Err(update::IoErr::Io) }
-    }
-
-    fn remove(&mut self, path: &[u8]) -> Result<(), update::IoErr> {
-        azos_fs::vfs_unlink(path).map_err(|e| match e {
-            azos_fs::FsErr::NotFound => update::IoErr::Missing,
-            _ => update::IoErr::Io,
-        })
-    }
-
-    fn ensure_dir(&mut self, path: &[u8]) -> Result<(), update::IoErr> {
-        match azos_fs::vfs_stat(path) {
-            Some(st) if st.is_dir => Ok(()),
-            Some(_) => Err(update::IoErr::Io),
-            None => azos_fs::vfs_mkdir(path).map_err(|_| update::IoErr::Io),
-        }
-    }
-
-    fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; update::NAME_BUF]) -> Option<usize> {
-        let mut cookie = 0u64;
-        let mut seen = 0usize;
-        let mut ent = azos_fs::DirEnt::new();
-        // The cookie is the backend's; walk it, skipping the dot entries a
-        // backend may list, until the `index`-th real one.
-        loop {
-            cookie = azos_fs::vfs_readdir(dir, cookie, &mut ent).ok()??;
-            let n = ent.name();
-            if n == b"." || n == b".." {
-                continue;
-            }
-            if seen == index {
-                let len = n.len().min(update::NAME_BUF);
-                name[..len].copy_from_slice(&n[..len]);
-                return Some(len);
-            }
-            seen += 1;
-        }
-    }
-}
 
 /// Why [`ota_update_switch`] did not switch. In every case BOOTMETA still
 /// names the slot it named before.
@@ -690,7 +571,7 @@ pub fn ota_update_switch() -> Result<update::Verified, UpdateError> {
     };
     let boot = update::BootPaths { kernel: ota_slot_path(slot), kernel_sig: ota_sig_path(slot) };
 
-    let mut store = FatStore::new();
+    let mut store = crate::vfs_store::VfsStore::new(boot_volume());
     let mut buf = [0u8; OTA_RECV_BUF_SIZE];
     let v = update::switch(&mut store, &dev, &crate::trusted_keys(), &boot, &mut work, &mut buf)
         .map_err(UpdateError::Switch)?;
@@ -721,7 +602,7 @@ pub fn ota_update_switch() -> Result<update::Verified, UpdateError> {
 /// system's, and nothing may treat them as a set. The record side is
 /// [`ota_kernel_install_pure`], which zeroes the slot's epoch.
 pub fn ota_unstage_slot(slot: u8) -> Result<(), update::IoErr> {
-    update::unstage(&mut FatStore::new(), slot)
+    update::unstage(&mut crate::vfs_store::VfsStore::new(boot_volume()), slot)
 }
 
 /// What [`ota_install_boot_set`] decided for this boot.
@@ -754,7 +635,7 @@ pub fn ota_install_boot_set() -> BootSetOutcome {
         // Nothing else runs before the boot has installed the set.
         return BootSetOutcome::Refused { slot: meta.active_slot, why: update::Refusal::Io(update::Io::Read) };
     };
-    let mut store = FatStore::new();
+    let mut store = crate::vfs_store::VfsStore::new(boot_volume());
     match update::boot_set(&mut store, &meta, &crate::trusted_keys(), &mut work) {
         Ok(None) => BootSetOutcome::RootFiles,
         Ok(Some(set)) => {

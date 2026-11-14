@@ -25,6 +25,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos-config"
+version = "0.1.0"
+
+[[package]]
+name = "azos_abi"
+version = "1.0.0"
+
+[[package]]
+name = "azos_chaos"
+version = "0.1.0"
+dependencies = [
+ "azos_limits",
+]
+
+[[package]]
 name = "azos_common"
 version = "0.1.0"
 
@@ -47,13 +62,86 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_decision"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+ "azos_limits",
+]
+
+[[package]]
+name = "azos_devif"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_idl",
+ "azos_rings",
+]
+
+[[package]]
+name = "azos_drv_api"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+ "azos_devif",
+]
+
+[[package]]
+name = "azos_fs_tests"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_chaos",
+ "azos_common",
+ "azos_crypto",
+ "azos_decision",
+ "azos_devif",
+ "azos_drv_api",
+ "azos_idl",
+ "cap_test_sync",
+ "fs_test_drivers",
+ "fs_test_limits",
+ "fs_test_mm",
+]
+
+[[package]]
+name = "azos_idl"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_idl_macros",
+]
+
+[[package]]
+name = "azos_idl_macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
+name = "azos_limits"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+ "sha2",
+]
+
+[[package]]
 name = "azos_ota_tests"
 version = "0.1.0"
 dependencies = [
  "azos_common",
  "azos_crypto",
+ "azos_fs_tests",
  "ed25519-dalek",
 ]
+
+[[package]]
+name = "azos_rings"
+version = "0.1.0"
 
 [[package]]
 name = "block-buffer"
@@ -62,6 +150,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
  "generic-array",
+]
+
+[[package]]
+name = "cap_test_sync"
+version = "0.1.0"
+dependencies = [
+ "azos_limits",
 ]
 
 [[package]]
@@ -198,6 +293,22 @@ name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+
+[[package]]
+name = "fs_test_drivers"
+version = "0.1.0"
+dependencies = [
+ "azos_drv_api",
+ "fs_test_limits",
+]
+
+[[package]]
+name = "fs_test_limits"
+version = "0.1.0"
+
+[[package]]
+name = "fs_test_mm"
+version = "0.1.0"
 
 [[package]]
 name = "generic-array"

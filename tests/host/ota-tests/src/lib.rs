@@ -3,8 +3,8 @@
 //! OT01 — host-side unit tests for the pure OTA logic.
 //!
 //! Pulls in `crates/core/ota/src/pure.rs` directly via `#[path]` so we test the
-//! exact same source the kernel uses, without dragging in the FAT32 +
-//! drivers crates (which can't be built for the host).
+//! exact same source the kernel uses, without the drivers crates (which can't
+//! be built for the host); the store's VFS comes from fs-tests.
 
 #[path = "../../../../crates/core/ota/src/pure.rs"]
 pub mod pure;
@@ -20,6 +20,16 @@ pub(crate) mod update_tests;
 // The kernel-only receive's stream: the signature that travels with the image.
 #[cfg(test)]
 mod stream_tests;
+
+// The update's files through the VFS, synced on the volume that holds them
+// (`vfs_store.rs`), over a tmpfs mount.
+#[cfg(test)]
+extern crate azos_fs_tests as azos_fs;
+#[cfg(test)]
+#[path = "../../../../crates/core/ota/src/vfs_store.rs"]
+mod vfs_store;
+#[cfg(test)]
+mod vfs_store_tests;
 
 #[cfg(test)]
 mod boot_trust_tests;

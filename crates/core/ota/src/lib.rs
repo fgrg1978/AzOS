@@ -127,6 +127,8 @@ mod slots;
 #[cfg(feature = "boot-slots")]
 pub use slots::*;
 pub mod update;
+#[cfg(feature = "boot-slots")]
+pub mod vfs_store;
 
 // Re-export all pure constants, types, and functions for backwards compat.
 pub use pure::{

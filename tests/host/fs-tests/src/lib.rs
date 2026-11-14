@@ -129,9 +129,10 @@ extern crate alloc;
 // `dead_code` for the same reason as `fat32`: this suite drives the open /
 // write / close path, so the descriptor-table half of `vfs.rs` (dup,
 // owner quotas) is legitimately unreferenced here.
+// `pub`: the OTA suite runs its store over this VFS and a tmpfs mount.
 #[allow(dead_code)]
 #[path = "../../../../crates/fs/src/vfs.rs"]
-mod vfs;
+pub mod vfs;
 
 // The rotation policy for `/fat/CRASH.LOG` (`kernel/src/panic.rs`'s crash
 // black box). `dead_code` for the same reason as `fat32`/`vfs` above: every
@@ -173,7 +174,7 @@ mod swap_file;
 // `tmpfs_read_at`/`tmpfs_write_at`, not a hand-copy of them.
 #[allow(dead_code)]
 #[path = "../../../../crates/fs/src/tmpfs.rs"]
-mod tmpfs;
+pub mod tmpfs;
 #[cfg(test)]
 mod tmpfs_h;
 #[cfg(test)]

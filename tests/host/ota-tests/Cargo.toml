@@ -11,8 +11,8 @@ description = "Host-side unit tests for OTA pure logic (OT01). Excluded from wor
 #
 # Source layout:
 #   src/lib.rs  uses #[path] to include crates/core/ota/src/pure.rs directly.
-#   No deps on azos_drv_* or azos_fs — those would fail to
-#   build on host (they have MMIO + bare-metal asm).
+#   No deps on azos_drv_*; the VFS and tmpfs come from fs-tests, which
+#   pulls the real files over host shims.
 #
 # Run with:
 #   cd tests/host/ota-tests && cargo test
@@ -78,5 +78,8 @@ update-canary-boot-floor = []
 update-canary-release-key = []
 
 [dev-dependencies]
+# The update's store over the VFS (`crates/core/ota/src/vfs_store.rs`), run
+# over a tmpfs mount: the real vfs.rs and tmpfs.rs as fs-tests builds them.
+azos_fs_tests = { path = "../fs-tests" }
 # Signs the manifests the tests build (the crate the device verifies with).
 ed25519-dalek = { version = "2", default-features = false }

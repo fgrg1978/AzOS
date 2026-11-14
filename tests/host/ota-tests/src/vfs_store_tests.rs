@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! The update's store (`crates/core/ota/src/vfs_store.rs`) over the real VFS
+//! with a tmpfs mounted where the update's volume is (`/fat`): the files go
+//! through the VFS, and a written file counts as written only once the
+//! volume handed in has synced.
+
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::{Mutex, MutexGuard, Once};
+
+use azos_fs::tmpfs::TmpFs;
+use azos_fs::vfs::{self, FileStat, FileSystem, FsErr, InodeKey};
+
+use super::update::{IoErr, Store, NAME_BUF};
+use super::vfs_store::{replace_file, VfsStore};
+
+static TMP: TmpFs = TmpFs::new(false);
+
+fn mounted() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    static ONCE: Once = Once::new();
+    let g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    ONCE.call_once(|| {
+        vfs::init();
+        vfs::vfs_mount_fs(b"/fat", &TMP).expect("the mount table has room");
+    });
+    g
+}
+
+/// The volume as the store syncs it: tmpfs's own answers, the syncs counted,
+/// and a sync that fails when asked to.
+struct Volume {
+    syncs: AtomicU32,
+    fails: bool,
+}
+
+impl FileSystem for Volume {
+    fn fs_type(&self) -> u32 { TMP.fs_type() }
+    fn mount(&self) -> Result<(), FsErr> { Ok(()) }
+    fn sync(&self) -> Result<(), FsErr> {
+        self.syncs.fetch_add(1, SeqCst);
+        if self.fails { Err(FsErr::Io) } else { TMP.sync() }
+    }
+    fn key_for(&self, name: &[u8]) -> Option<InodeKey> { TMP.key_for(name) }
+    fn stat(&self, key: &InodeKey) -> Result<FileStat, FsErr> { TMP.stat(key) }
+    fn read_all(&self, key: &InodeKey, st: &FileStat, dst: &mut [u8]) -> Result<usize, FsErr> { TMP.read_all(key, st, dst) }
+    fn write_all(&self, key: &InodeKey, src: &[u8]) -> Result<(), FsErr> { TMP.write_all(key, src) }
+    fn unlink(&self, key: &InodeKey) -> Result<(), FsErr> { TMP.unlink(key) }
+    fn read_at(&self, key: &InodeKey, off: u64, dst: &mut [u8]) -> Result<usize, FsErr> { TMP.read_at(key, off, dst) }
+    fn write_at(&self, key: &InodeKey, off: u64, src: &[u8]) -> Result<usize, FsErr> { TMP.write_at(key, off, src) }
+}
+
+fn volume(fails: bool) -> Volume {
+    Volume { syncs: AtomicU32::new(0), fails }
+}
+
+fn read_back(store: &mut VfsStore<'_>, path: &[u8]) -> Result<Vec<u8>, IoErr> {
+    let h = store.open_read(path)?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 64];
+    loop {
+        match store.read(h, &mut buf)? {
+            0 => break,
+            n => out.extend_from_slice(&buf[..n]),
+        }
+    }
+    store.close(h)?;
+    Ok(out)
+}
+
+#[test]
+fn a_written_file_is_synced_on_its_volume_and_reads_back() {
+    let _g = mounted();
+    let v = volume(false);
+    let mut s = VfsStore::new(&v);
+    s.ensure_dir(b"/fat/PKG").unwrap();
+    let h = s.open_write(b"/fat/PKG/ONE").unwrap();
+    s.write(h, b"slot image").unwrap();
+    assert_eq!(s.close(h), Ok(()));
+    assert_eq!(v.syncs.load(SeqCst), 1, "the close of a written file syncs the volume once");
+    assert_eq!(read_back(&mut s, b"/fat/PKG/ONE").unwrap(), b"slot image");
+    assert_eq!(v.syncs.load(SeqCst), 1, "a read is not synced");
+    let mut name = [0u8; NAME_BUF];
+    let n = s.entry(b"/fat/PKG", 0, &mut name).expect("the directory lists the file");
+    assert_eq!(&name[..n], b"ONE");
+    s.remove(b"/fat/PKG/ONE").unwrap();
+    assert_eq!(s.open_read(b"/fat/PKG/ONE"), Err(IoErr::Missing));
+    assert_eq!(s.remove(b"/fat/PKG/ONE"), Err(IoErr::Missing));
+}
+
+#[test]
+fn a_write_the_volume_did_not_sync_is_not_written() {
+    let _g = mounted();
+    let v = volume(true);
+    let mut s = VfsStore::new(&v);
+    let h = s.open_write(b"/fat/TWO").unwrap();
+    s.write(h, b"x").unwrap();
+    assert_eq!(s.close(h), Err(IoErr::Io), "a switch must not rest on a file the volume did not sync");
+    assert_eq!(v.syncs.load(SeqCst), 1);
+}
+
+#[test]
+fn a_record_replaced_is_reported_by_the_step_that_failed() {
+    let _g = mounted();
+    assert_eq!(replace_file(&volume(false), b"/fat/BOOTMETA", b"a=1"), Ok(()));
+    let mut s = VfsStore::new(&TMP);
+    assert_eq!(read_back(&mut s, b"/fat/BOOTMETA").unwrap(), b"a=1");
+    assert!(replace_file(&volume(true), b"/fat/BOOTMETA", b"a=2").is_err(), "an unsynced record is not written");
+    assert_eq!(replace_file(&volume(false), b"/nowhere/BOOTMETA", b"a=3"), Err("open"));
+}
+
+#[test]
+fn the_volume_of_a_file_is_the_backend_the_vfs_puts_it_on() {
+    let _g = mounted();
+    let tmp: *const dyn FileSystem = &TMP;
+    assert!(core::ptr::addr_eq(vfs::vfs_backend(b"/fat/BOOTMETA"), tmp), "the /fat mount");
+    assert!(!core::ptr::addr_eq(vfs::vfs_backend(b"/elsewhere/BOOTMETA"), tmp), "not the /fat mount");
+}

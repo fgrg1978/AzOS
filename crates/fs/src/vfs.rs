@@ -1375,6 +1375,13 @@ fn overlaid<'a>(path: &'a [u8], buf: &'a mut [u8; OVERLAY_PATH_MAX]) -> &'a [u8]
     &buf[..o.dir_len + 1 + set_name.len()]
 }
 
+/// The mounted backend serving `path` (the one a write of it lands on), or
+/// [`GONE_FS`] when no mount does: a backend whose every call fails, so a
+/// caller that syncs it is told so.
+pub fn vfs_backend(path: &[u8]) -> &'static dyn FileSystem {
+    backend_for_path(path).map_or(&GONE_FS, |(b, _)| b)
+}
+
 /// Find the mounted backend serving `path`, and the backend's own name for the
 /// file: `path` with the mount prefix and its slash removed.
 ///
