@@ -24,7 +24,7 @@ fn cap_decode_fields() {
 }
 
 #[test]
-fn cap_decode_zero_is_a_one_entry_queue() {
+fn cap_zero_means_one_entry() {
     let c = decode_cap(0);
     assert_eq!(c.max_queue_entries, 1);
     assert!(!c.nvm_command_set);
@@ -78,7 +78,7 @@ fn sq_full_leaves_one_slot() {
 }
 
 #[test]
-fn sq_used_counts_across_the_wrap() {
+fn sq_used_counts_across_wrap() {
     assert_eq!(sq_used(0, 0, 8), 0);
     assert_eq!(sq_used(2, 5, 8), 3);
     assert_eq!(sq_used(6, 1, 8), 3);
@@ -128,14 +128,14 @@ fn reap(cq: &FakeCq, cur: &mut CqCursor, out: &mut Vec<u16>) {
 }
 
 #[test]
-fn zeroed_queue_has_no_new_entry() {
+fn zeroed_queue_no_new_entry() {
     let cq = FakeCq::new(4);
     let cur = CqCursor::new();
     assert!(!cqe_is_new(&cq.entries[0], cur.phase));
 }
 
 #[test]
-fn cursor_tracks_phase_over_three_laps() {
+fn cursor_phase_over_three_laps() {
     let depth = 4u16;
     let mut cq = FakeCq::new(depth);
     let mut cur = CqCursor::new();
@@ -156,7 +156,7 @@ fn cursor_tracks_phase_over_three_laps() {
 }
 
 #[test]
-fn cursor_reaps_a_burst_across_the_wrap() {
+fn cursor_reaps_burst_across_wrap() {
     let mut cq = FakeCq::new(4);
     let mut cur = CqCursor::new();
     let mut out = Vec::new();
@@ -233,7 +233,7 @@ fn flush_encoding() {
 
 /// FUA is CDW12 bit 30 and nothing else moves (the block count is below it).
 #[test]
-fn fua_sets_cdw12_bit_30_only() {
+fn fua_sets_only_cdw12_bit30() {
     let w = read_write(3, 1, true, 0x1_0000_0002, 8, 0x1000, 0);
     let f = with_fua(w);
     assert_eq!(f.0[12], w.0[12] | 1 << 30);
@@ -299,7 +299,7 @@ fn delete_and_features_encoding() {
 }
 
 #[test]
-fn sqe_bytes_are_little_endian_dwords() {
+fn sqe_little_endian_dwords() {
     let s = read_write(0x0102, 1, false, 0x1122_3344_5566_7788, 1, 0xdead_beef_0000_1000, 0);
     let b = s.to_bytes();
     assert_eq!(&b[0..4], &[0x02, 0x00, 0x02, 0x01]);
@@ -327,7 +327,7 @@ fn pages_spanned_cases() {
 }
 
 #[test]
-fn prp_one_page_has_no_prp2() {
+fn prp_one_page_no_prp2() {
     let p = pages(1);
     let mut list = [0u64; 8];
     assert_eq!(build_prps(&p, 0x200, 512, 0xdead000, &mut list), Ok((p[0] + 0x200, 0)));
@@ -335,7 +335,7 @@ fn prp_one_page_has_no_prp2() {
 }
 
 #[test]
-fn prp_two_pages_put_the_second_in_prp2() {
+fn prp_two_pages_second_prp2() {
     let p = pages(2);
     let mut list = [0u64; 8];
     assert_eq!(build_prps(&p, 0xe00, 0x400, 0xdead000, &mut list), Ok((p[0] + 0xe00, p[1])));
@@ -343,7 +343,7 @@ fn prp_two_pages_put_the_second_in_prp2() {
 }
 
 #[test]
-fn prp_many_pages_use_a_list() {
+fn prp_many_pages_use_list() {
     let p = pages(8);
     let mut list = [0u64; 16];
     let (prp1, prp2) = build_prps(&p, 0, 32 * 1024, 0xdead000, &mut list).unwrap();
@@ -354,7 +354,7 @@ fn prp_many_pages_use_a_list() {
 }
 
 #[test]
-fn prp_partial_last_page_still_counts() {
+fn prp_partial_last_page_counts() {
     let p = pages(3);
     let mut list = [0u64; 4];
     let (_, prp2) = build_prps(&p, 0, 2 * 4096 + 1, 0xbeef000, &mut list).unwrap();
@@ -401,7 +401,7 @@ fn controller_decode() {
 }
 
 #[test]
-fn namespace_decode_follows_the_formatted_lba_format() {
+fn namespace_uses_formatted_lbaf() {
     let mut id = [0u8; 4096];
     id[0..8].copy_from_slice(&0x2_0000u64.to_le_bytes());
     // Format 0: 512 B (LBADS 9); format 1: 4096 B + 8 B metadata. FLBAS selects 1.
@@ -415,7 +415,7 @@ fn namespace_decode_follows_the_formatted_lba_format() {
 }
 
 #[test]
-fn granted_queues_are_zero_based_in_the_completion() {
+fn granted_queues_zero_based() {
     assert_eq!(granted_queues(0x0001_0003), (4, 2));
     assert_eq!(granted_queues(0), (1, 1));
 }
@@ -429,7 +429,7 @@ fn granted_queues_are_zero_based_in_the_completion() {
 /// **Canary.** `CC_SHN_NORMAL` as `0b10 << 14` (an abrupt shutdown) or
 /// `CSTS_SHST_COMPLETE` as `0b01 << 2` (occurring): this row goes red.
 #[test]
-fn shutdown_notification_and_status_encodings() {
+fn shutdown_notify_status_encodings() {
     let en = cc_enable();
     assert_eq!(cc_shutdown(en), en | 1 << 14);
     assert_eq!(cc_shutdown(en) & CC_EN, CC_EN, "the controller stays enabled");
