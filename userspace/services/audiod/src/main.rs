@@ -60,6 +60,7 @@ use server::{DevMem, Env, Limits, Mapped, Server};
 use azos_srv::sys::Calls;
 use azos_srv::{Handler, Server as Loop};
 use sys::dev::{Ep, SoundCall, SoundClient};
+use sys::pi::{PiLock, PiSelf};
 
 /// A memory object this task made, and where it is mapped.
 #[derive(Clone, Copy)]
@@ -222,31 +223,43 @@ impl Env for Kernel {
 }
 
 struct Shared {
-    /// The PI word: free, or its owner's TID.
-    lock: AtomicU32,
+    /// Free, or held by the thread whose name it holds.
+    lock: PiLock,
     state: UnsafeCell<Option<Server<Kernel>>>,
 }
 // SAFETY: `state` is touched only with `lock` held (`with`), and written once
 // before the second thread exists.
 unsafe impl Sync for Shared {}
 
-static SHARED: Shared = Shared { lock: AtomicU32::new(0), state: UnsafeCell::new(None) };
+static SHARED: Shared = Shared { lock: PiLock::new(), state: UnsafeCell::new(None) };
 
 /// Bumped by the main thread whenever a call may have changed a stream; the
 /// pump thread's futex word.
 static CHANGED: AtomicU32 = AtomicU32::new(0);
 
-/// Run `f` on the server. The lock is a PI word: while the best-effort calls
-/// thread holds it, the kernel runs it at least at the mixer's attribute, so a
-/// mixer that finds it held is not kept off the CPU by tasks between the two.
-fn with<R>(f: impl FnOnce(&mut Server<Kernel>) -> R) -> R {
-    let rc = sys::futex_lock_pi_addr(SHARED.lock.as_ptr() as usize, 0);
-    assert!(rc >= 0, "audiod: state lock: {rc}");
+/// Run `f` on the server, on the thread `me` names. The lock inherits
+/// priority: while the best-effort calls thread holds it, the kernel runs it
+/// at least at the mixer's attribute, so a mixer that finds it held is not kept
+/// off the CPU by tasks between the two. Taken and let go without a system
+/// call while the other thread does not want it.
+fn with<R>(me: PiSelf, f: impl FnOnce(&mut Server<Kernel>) -> R) -> R {
+    if let Err(e) = SHARED.lock.lock(me) {
+        panic!("audiod: state lock: {e:?}");
+    }
     // SAFETY: the lock is held.
     let r = unsafe { (*SHARED.state.get()).as_mut() }.map(f);
-    let rc = sys::futex_unlock_pi_addr(SHARED.lock.as_ptr() as usize);
-    assert!(rc >= 0, "audiod: state unlock: {rc}");
+    if let Err(e) = SHARED.lock.unlock(me) {
+        panic!("audiod: state unlock: {e:?}");
+    }
     r.expect("audiod: state used before it was set up")
+}
+
+/// The calling thread's name for the state lock.
+fn pi_self() -> PiSelf {
+    match PiSelf::learn() {
+        Ok(me) => me,
+        Err(e) => panic!("audiod: no PI name: {e:?}"),
+    }
 }
 
 /// Time between two passes of the pump while the device stream is open, ns.
@@ -309,9 +322,10 @@ struct Stack([u8; 16384]);
 static mut PUMP_STACK: Stack = Stack([0; 16384]);
 
 extern "C" fn pump_thread(_: u64, _: u64, _: u64) -> ! {
+    let me = pi_self();
     let rc = reserve_mixer_time();
     let admitted = rc == 0;
-    with(|s| s.set_playback(admitted));
+    with(me, |s| s.set_playback(admitted));
     let (mut a, mut b, mut c) = ([0u8; 20], [0u8; 20], [0u8; 20]);
     if admitted {
         say(&[
@@ -331,7 +345,7 @@ extern "C" fn pump_thread(_: u64, _: u64, _: u64) -> ! {
         // Read the word BEFORE looking at the streams: a call that lands in
         // between changes it and the wait returns at once.
         let seen = CHANGED.load(Ordering::Acquire);
-        let busy = with(|s| {
+        let busy = with(me, |s| {
             s.tick();
             s.busy()
         });
@@ -371,18 +385,20 @@ pub extern "C" fn _start() -> ! {
     }
     sys::println(b"[audiod] AzOS audio server (Sound on endpoint.audio, mixing into sound.0)");
 
-    Loop::calls_only(Calls).run(&mut Audio)
+    Loop::calls_only(Calls).run(&mut Audio { me: pi_self() })
 }
 
 /// The calls on `endpoint.audio`, served on the main thread.
-struct Audio;
+struct Audio {
+    me: PiSelf,
+}
 
 impl Handler<Calls> for Audio {
     fn call(&mut self, _k: &mut Calls, handle: u64, req: &MsgDesc, rep: &mut MsgDesc) {
         // The badge of the capability the call came through, 0 when the call
         // was not badged: an unidentified caller, whom the server refuses.
         let badge = if req.flags & azos_abi::ipc_msg::MSG_BADGED != 0 { req.badge as u32 } else { 0 };
-        with(|s| {
+        with(self.me, |s| {
             s.caller = badge;
             // The call's warrant is the client's authority for a capture open.
             s.call = handle;

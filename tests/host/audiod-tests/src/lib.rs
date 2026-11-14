@@ -993,6 +993,8 @@ mod row {
 /// between the two delay the holder while the pump waits.
 ///
 /// **Canary.** `with` back on `futex_wait`/`futex_wake` on the word: red.
+/// The lock is libsys's `PiLock`, whose uncontended path makes no call
+/// (`libsys-tests` `pi_lock_tests`), each thread with its own name.
 #[cfg(test)]
 mod state_lock {
     fn with_body() -> String {
@@ -1005,8 +1007,10 @@ mod state_lock {
     #[test]
     fn the_state_lock_is_a_priority_inheritance_word() {
         let body = with_body();
-        assert!(body.contains("futex_lock_pi_addr"), "`with` takes the PI word");
-        assert!(body.contains("futex_unlock_pi_addr"), "`with` releases the PI word");
+        assert!(body.contains("SHARED.lock.lock(me)"), "`with` takes the PI lock as its thread");
+        assert!(body.contains("SHARED.lock.unlock(me)"), "`with` releases the PI lock");
+        let src = include_str!("../../../../userspace/services/audiod/src/main.rs");
+        assert!(src.contains("lock: PiLock"), "the state lock is a priority-inheriting lock");
         assert!(!body.contains("futex_wait") && !body.contains("futex_wake"), "no plain futex on the state lock");
     }
 }

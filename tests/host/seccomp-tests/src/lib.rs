@@ -1054,6 +1054,7 @@ mod image_profiles {
         ("ipc", include_str!("../../../../crates/core/libsys/src/ipc.rs")),
         ("fs", include_str!("../../../../crates/core/libsys/src/fs.rs")),
         ("mem", include_str!("../../../../crates/core/libsys/src/mem.rs")),
+        ("pi", include_str!("../../../../crates/core/libsys/src/pi.rs")),
         ("port", include_str!("../../../../crates/core/libsys/src/port.rs")),
         ("ring", include_str!("../../../../crates/core/libsys/src/ring.rs")),
         ("sched", include_str!("../../../../crates/core/libsys/src/sched.rs")),
@@ -1063,7 +1064,7 @@ mod image_profiles {
     /// The module prefixes a program calls typed functions under: the ones
     /// above, and the families still to come. A call under one of these whose
     /// function libsys does not define fails the derivation.
-    const TYPED_MODULES: &[&str] = &["caps", "device", "domain", "ipc", "mem", "port", "ring", "sched", "thread", "time", "fs", "net"];
+    const TYPED_MODULES: &[&str] = &["caps", "device", "domain", "ipc", "mem", "pi", "port", "ring", "sched", "thread", "time", "fs", "net"];
     /// Module paths a program may name in a `use sys::..` list: the typed
     /// modules (for their types) and the re-exported ABI modules.
     fn is_libsys_module(id: &str) -> bool {

@@ -19,6 +19,9 @@ azos_idl = { path = "../../../crates/core/idl" }
 azos_ktest = { path = "../../../crates/core/ktest" }
 
 [features]
+# Gate canary (libsys-tests `pi_lock_tests`): the PI lock enters the kernel
+# for every lock and unlock.
+pi-lock-no-fast-path-canary = []
 # Gate canaries: each one breaks the code a row tests (tools/gate/ci_check.sh).
 canary-logd-stall-polls-only = []
 canary-logd-telemetry-one-bucket = []

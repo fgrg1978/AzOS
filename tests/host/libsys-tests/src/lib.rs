@@ -62,6 +62,112 @@ use libsys as pure;
 #[path = "../../../../crates/core/libsys/src/fds.rs"]
 mod fds;
 
+// The priority-inheriting lock, as shipped. Its three system calls are the
+// model kernel's below.
+#[allow(dead_code)]
+#[path = "../../../../crates/core/libsys/src/pi.rs"]
+mod pi;
+
+/// The native PI calls `pi.rs` makes, answered as a kernel that names the
+/// calling thread [`pi_kernel::NAME`] would: a free word is taken for it, a
+/// held one would put it to sleep (answered `Again` here), and its own word is
+/// let go. Each call is counted.
+#[allow(dead_code)]
+mod pi_kernel {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use std::cell::Cell;
+
+    pub const NAME: u32 = 0x41;
+    const OWNER: u32 = 0x3FFF_FFFF;
+    thread_local! { pub static TRAPS: Cell<u32> = const { Cell::new(0) }; }
+
+    fn word(addr: usize) -> &'static AtomicU32 {
+        TRAPS.with(|t| t.set(t.get() + 1));
+        // SAFETY: the tests pass the address of a live `AtomicU32`.
+        unsafe { &*(addr as *const AtomicU32) }
+    }
+    fn status(s: azos_abi::error::Status) -> isize {
+        s.to_syscall_ret() as isize
+    }
+    pub fn trylock(addr: usize) -> isize {
+        match word(addr).compare_exchange(0, NAME, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) => 0,
+            Err(_) => status(azos_abi::error::Status::Again),
+        }
+    }
+    /// A held word: the kernel marks it waited on before the caller sleeps
+    /// (here the call answers `Again` instead of sleeping).
+    pub fn lock(addr: usize) -> isize {
+        let w = word(addr);
+        if w.load(Ordering::Relaxed) == 0 {
+            w.store(NAME, Ordering::Release);
+            return 0;
+        }
+        w.fetch_or(0x8000_0000, Ordering::AcqRel);
+        status(azos_abi::error::Status::Again)
+    }
+    pub fn unlock(addr: usize) -> isize {
+        let w = word(addr);
+        if w.load(Ordering::Relaxed) & OWNER == NAME {
+            w.store(0, Ordering::Release);
+            0
+        } else {
+            status(azos_abi::error::Status::NotOwner)
+        }
+    }
+}
+#[allow(dead_code)]
+fn status_of(r: isize) -> Result<(), azos_abi::error::Status> {
+    if r >= 0 { Ok(()) } else { Err(azos_abi::error::Status::from_syscall_ret(r as i64).unwrap_or(azos_abi::error::Status::Invalid)) }
+}
+#[allow(dead_code)]
+fn futex_trylock_pi_addr(addr: usize) -> isize {
+    pi_kernel::trylock(addr)
+}
+#[allow(dead_code)]
+fn futex_lock_pi_addr(addr: usize, _timeout_ns: u64) -> isize {
+    pi_kernel::lock(addr)
+}
+#[allow(dead_code)]
+fn futex_unlock_pi_addr(addr: usize) -> isize {
+    pi_kernel::unlock(addr)
+}
+
+/// The native PI lock writes the name the kernel gave its thread with a
+/// compare-exchange, and enters the kernel only when the word is held or
+/// waited on.
+///
+/// **Canary.** `pi-lock-no-fast-path-canary`: every lock and unlock traps.
+#[cfg(test)]
+mod pi_lock_tests {
+    use super::pi::{PiLock, PiSelf};
+    use super::pi_kernel::{NAME, TRAPS};
+
+    fn traps() -> u32 {
+        TRAPS.with(|t| t.replace(0))
+    }
+
+    #[test]
+    fn the_pi_lock_writes_its_own_name_and_traps_only_on_contention() {
+        traps();
+        let me = PiSelf::learn().expect("the kernel names the thread");
+        assert_eq!((me.name(), traps()), (NAME, 1), "one call learns the name");
+        let l = PiLock::new();
+        assert_eq!(l.lock(me), Ok(()));
+        assert_eq!((l.word(), traps()), (NAME, 0), "an uncontended lock writes its own name, no trap");
+        assert_eq!(l.unlock(me), Ok(()));
+        assert_eq!((l.word(), traps()), (0, 0), "an uncontended unlock frees the word, no trap");
+        assert_eq!(l.try_lock(me), Ok(()));
+        assert_eq!(traps(), 0, "an uncontended trylock");
+        // Held: the lock is the kernel's to wait on, and the waiter it marks
+        // makes the release the kernel's too.
+        assert_eq!(l.lock(me), Err(azos_abi::error::Status::Again));
+        assert_eq!((l.word(), traps()), (NAME | 0x8000_0000, 1), "a held word traps");
+        assert_eq!(l.unlock(me), Ok(()));
+        assert_eq!((l.word(), traps()), (0, 1), "a waited-on word is let go by the kernel");
+    }
+}
+
 #[cfg(test)]
 mod lock_tests {
     use super::lock::Lock;

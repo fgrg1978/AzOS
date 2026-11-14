@@ -133,6 +133,8 @@ pub mod fs;
 pub mod ipc;
 pub mod mem;
 #[cfg(not(target_arch = "riscv32"))]
+pub mod pi;
+#[cfg(not(target_arch = "riscv32"))]
 pub mod port;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod ring;
@@ -708,22 +710,65 @@ pub fn futex_wake_addr(addr: usize, n: u32) -> isize {
     unsafe { syscall2(SYS_FUTEX_WAKE, addr as u64, n as u64) }
 }
 
+/// `a1` of a PI futex call: the operation and its flags.
+const fn pi_op(op: u64, flags: u32) -> u64 {
+    op << azos_abi::syscall_nr::FUTEX_OP_SHIFT | flags as u64
+}
+
+/// A PI futex call: `nr` on the word at `addr` with operation `op`, its
+/// flags, and the timeout (0 for a wake, which takes none).
+fn pi_trap(nr: u64, addr: usize, op: u64, flags: u32, timeout_ns: u64) -> isize {
+    // SAFETY: a plain call; the kernel checks the address.
+    unsafe { syscall3(nr, addr as u64, pi_op(op, flags), timeout_ns) }
+}
+
 /// Take the PI word at `addr` (`SYS_FUTEX_WAIT`, `FUTEX_OP_PI_LOCK`): it holds
-/// the owner's TID; blocks until this task owns it, the owner running at least
-/// at this task's attribute meanwhile. `timeout_ns` relative, 0: none.
+/// its owner's native name ([`pi::PiLock`] is the lock built on it); blocks
+/// until this thread owns it, the owner running at least at this thread's
+/// attribute meanwhile. `timeout_ns` relative, 0: none.
 pub fn futex_lock_pi_addr(addr: usize, timeout_ns: u64) -> isize {
-    unsafe { syscall3(SYS_FUTEX_WAIT, addr as u64, azos_abi::syscall_nr::FUTEX_OP_PI_LOCK << azos_abi::syscall_nr::FUTEX_OP_SHIFT, timeout_ns) }
+    pi_trap(SYS_FUTEX_WAIT, addr, azos_abi::syscall_nr::FUTEX_OP_PI_LOCK, 0, timeout_ns)
 }
 
 /// Take the PI word at `addr` if it is free (`FUTEX_OP_PI_TRYLOCK`).
 pub fn futex_trylock_pi_addr(addr: usize) -> isize {
-    unsafe { syscall3(SYS_FUTEX_WAIT, addr as u64, azos_abi::syscall_nr::FUTEX_OP_PI_TRYLOCK << azos_abi::syscall_nr::FUTEX_OP_SHIFT, 0) }
+    pi_trap(SYS_FUTEX_WAIT, addr, azos_abi::syscall_nr::FUTEX_OP_PI_TRYLOCK, 0, 0)
 }
 
 /// Release the PI word at `addr` to its top waiter (`SYS_FUTEX_WAKE`,
 /// `FUTEX_OP_PI_UNLOCK`).
 pub fn futex_unlock_pi_addr(addr: usize) -> isize {
-    unsafe { syscall2(SYS_FUTEX_WAKE, addr as u64, azos_abi::syscall_nr::FUTEX_OP_PI_UNLOCK << azos_abi::syscall_nr::FUTEX_OP_SHIFT) }
+    pi_trap(SYS_FUTEX_WAKE, addr, azos_abi::syscall_nr::FUTEX_OP_PI_UNLOCK, 0, 0)
+}
+
+/// The answer of a call that answers 0 or a status.
+pub(crate) fn status_of(r: isize) -> Result<(), azos_abi::error::Status> {
+    if r >= 0 {
+        Ok(())
+    } else {
+        Err(azos_abi::error::Status::from_syscall_ret(r as i64).unwrap_or(azos_abi::error::Status::Invalid))
+    }
+}
+
+/// [`futex_lock_pi_addr`] (`try_only`: [`futex_trylock_pi_addr`]) on a word
+/// that holds the names this process's threads gave themselves
+/// ([`futex_pi_name`]): a personality runtime's PI words.
+pub fn futex_lock_pi_foreign_addr(addr: usize, timeout_ns: u64, try_only: bool) -> Result<(), azos_abi::error::Status> {
+    use azos_abi::syscall_nr::{FUTEX_OP_PI_LOCK, FUTEX_OP_PI_TRYLOCK, FUTEX_PI_FOREIGN};
+    let op = if try_only { FUTEX_OP_PI_TRYLOCK } else { FUTEX_OP_PI_LOCK };
+    status_of(pi_trap(SYS_FUTEX_WAIT, addr, op, FUTEX_PI_FOREIGN, timeout_ns))
+}
+
+/// [`futex_unlock_pi_addr`] on a word of foreign names.
+pub fn futex_unlock_pi_foreign_addr(addr: usize) -> Result<(), azos_abi::error::Status> {
+    use azos_abi::syscall_nr::{FUTEX_OP_PI_UNLOCK, FUTEX_PI_FOREIGN};
+    status_of(pi_trap(SYS_FUTEX_WAKE, addr, FUTEX_OP_PI_UNLOCK, FUTEX_PI_FOREIGN, 0))
+}
+
+/// Name the calling thread `name` in foreign PI words (`FUTEX_OP_PI_NAME`;
+/// 0 drops the name).
+pub fn futex_pi_name(name: u32) -> Result<(), azos_abi::error::Status> {
+    status_of(pi_trap(SYS_FUTEX_WAKE, 0, azos_abi::syscall_nr::FUTEX_OP_PI_NAME, name, 0))
 }
 
 /// `TimedOut`: what a futex wait answers when its timeout passes.
