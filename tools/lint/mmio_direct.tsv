@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/mmio_accessors.py: the direct azos_arch_api::mmio calls of the
+# driver crates, per file: <count><TAB><file><TAB><what calls it>. Edited by
+# hand: a driver reaches its window through azos_drvkit::Window instead.
+4	crates/drivers/actuator/src/pwm.rs	the kernel's PWM window helpers, not yet a kit Window
+6	crates/drivers/block/src/nvme.rs	the NVMe doorbell and register helpers, not yet a kit Window
+2	crates/drivers/bus/src/spi.rs	the SPI controller's window helpers, not yet a kit Window
+2	crates/drivers/bus/src/uart_bridge.rs	the bridge UART's window helpers, not yet a kit Window
+2	crates/drivers/display/src/dc8200.rs	the display controller's window helpers, not yet a kit Window
+2	crates/drivers/display/src/hdmi.rs	the HDMI transmitter's window helpers, not yet a kit Window
+3	crates/drivers/display/src/ramfb.rs	the fw_cfg window helpers, not yet a kit Window
+2	crates/drivers/firmware/rpi_mailbox.rs	the mailbox's kernel port, not yet a kit Window
+4	crates/drivers/gpio/src/gpio.rs	the kernel's GPIO window helpers, not yet a kit Window
+2	crates/drivers/net/src/pci_nic.rs	the NIC BAR helpers, not yet a kit Window
+8	crates/drivers/sys/src/uart.rs	the console UARTs' register helpers, not yet a kit Window
+2	crates/drivers/sys/src/wdt.rs	the JH7110 watchdog's helpers, not yet a kit Window
+2	crates/drivers/virtio/src/virtio/input.rs	virtio-mmio register helpers, not yet a kit Window
+3	crates/drivers/virtio/src/virtio/mod.rs	virtio-mmio register helpers, not yet a kit Window
+6	crates/drivers/virtio/src/virtio/pci.rs	the kernel's virtio-pci BAR (KernelBar), not yet a kit Window

@@ -1,18 +1,33 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""mmio_accessors.py: code that runs on aarch64 reaches a device only through
-azos_arch_api::mmio (arch/api/src/mmio.rs).
+"""mmio_accessors.py: a device register is reached through one named accessor,
+on every ISA: azos_arch_api::mmio (arch/api/src/mmio.rs) underneath, and
+azos_drvkit::Mmio (crates/drivers/kit) for a driver, so one source of a driver's
+chip logic runs in the kernel, in ring 3 and against a host model.
 
-`read_volatile`/`write_volatile` leave the addressing mode to the compiler, and
-a writeback or pair form on a device aborts the VM under HVF (arch/api/src/mmio.rs
-says why). The compiler cannot tell a register from RAM, and neither can a grep:
-so every raw volatile access in the scanned tree must be accounted for by
-tools/lint/mmio_accessors.tsv, one row per file, with the exact count and why those
-sites are memory. A new site in any file fails, whichever it is, until someone
-has looked at it and either uses the accessor or counts it here by hand.
+Three ratchets over arch/, kernel/src, crates/ and userspace/, each against a
+baseline edited by hand:
 
-  mmio_accessors.py              check the tree; prints how many files it scanned
+1. Raw volatile accesses (tools/lint/mmio_accessors.tsv, per file: the count and
+   what they touch). `read_volatile`/`write_volatile` leave the addressing mode
+   to the compiler (a writeback or pair form on a device aborts the VM under
+   HVF, arch/api/src/mmio.rs) and bypass the accessor a driver is tested
+   through. Memory is counted with what memory; the few device registers an
+   ISA crate or the hypervisor monitor still reaches this way are named.
+2. Register traits (tools/lint/mmio_register_traits.tsv, per file and trait).
+   Outside crates/drivers/kit and arch/, a trait with a read-shaped method
+   (`fn f(&self, off: <int>) -> u8..u64`) and a write-shaped one
+   (`fn g(&self, off: <int>, v: u8..u64)`) is a second access layer next to
+   the kit's. A driver's own typed layer is built on `Mmio`, not beside it.
+3. Direct azos_arch_api::mmio calls in driver crates
+   (tools/lint/mmio_direct.tsv, per file: the count): a driver goes through
+   the kit's `Window`, so its chip logic is not tied to the kernel's map.
+
+A new site, trait or call fails until it uses the kit or someone counts it by
+hand; a row the tree no longer matches fails until it is dropped.
+
+  mmio_accessors.py              check the tree; prints what it scanned
   mmio_accessors.py --self-test  the lint's own canaries
 """
 import os
@@ -25,75 +40,141 @@ import azos_tools  # noqa: E402
 from arch_cfg_lint import strip_rust  # noqa: E402
 
 REPO = azos_tools.ROOT
-BASELINE = "tools/lint/mmio_accessors.tsv"
+RAW_BASELINE = "tools/lint/mmio_accessors.tsv"
+TRAIT_BASELINE = "tools/lint/mmio_register_traits.tsv"
+DIRECT_BASELINE = "tools/lint/mmio_direct.tsv"
 ACCESSOR = "arch/api/src/mmio.rs"
-SCAN_ROOTS = ("arch/aarch64", "kernel/src", "crates/drivers", "userspace/drivers", "userspace/tests/captest")
-# Never built for aarch64.
-SKIP_PREFIXES = ("kernel/src/entry/riscv64/", "kernel/src/entry/x86_64/")
+SCAN_ROOTS = ("arch", "kernel/src", "crates", "userspace")
+# Where an access trait may be defined: the kit, and the ISA side under it.
+TRAIT_HOMES = ("crates/drivers/kit/", "arch/")
+# Where a direct azos_arch_api::mmio call is a driver bypassing the kit.
+DRIVER_ROOTS = ("crates/drivers/", "userspace/drivers/")
 SKIP_DIRS = {"target", "build", ".git", "third_party"}
 # Fewer files than this means the walk went wrong, not that the tree shrank.
-MIN_SCANNED = 400
+MIN_SCANNED = 1400
 RAW = re.compile(r"\b(?:read|write)_volatile\b")
+DIRECT = re.compile(r"\bmmio::(?:read|write)(?:8|16|32|64)\b")
+INT = r"(?:usize|u16|u32|u64)"
+VAL = r"(?:u8|u16|u32|u64)"
+READ_FN = re.compile(r"\bfn\s+\w+\s*\(\s*&(?:mut\s+)?self\s*,\s*\w+\s*:\s*" + INT + r"\s*\)\s*->\s*" + VAL + r"\b")
+WRITE_FN = re.compile(r"\bfn\s+\w+\s*\(\s*&(?:mut\s+)?self\s*,\s*\w+\s*:\s*" + INT + r"\s*,\s*\w+\s*:\s*" + VAL
+                      + r"\s*,?\s*\)\s*[;{]")
+TRAIT = re.compile(r"\btrait\s+(\w+)[^{;]*\{")
 FORMS = re.compile(r'"(?:ldr|str)[bh]? \{v:[wx]\}, \[\{a\}\]"')
 ALL_ASM = re.compile(r'"(?:ldr|str)[^"]*"')
 WIDTHS = 8  # read and write of four widths
 
 
-def count_sites(path):
-    with open(path, encoding="utf-8", errors="replace") as f:
-        return len(RAW.findall(strip_rust(f.read())))
+def braced(src, open_at):
+    """The text between the brace at `open_at` and its match."""
+    depth = 0
+    for i in range(open_at, len(src)):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[open_at + 1:i]
+    return src[open_at + 1:]
+
+
+def register_traits(src):
+    """The traits of `src` (comments and strings blanked) with a read-shaped
+    and a write-shaped method."""
+    out = []
+    for m in TRAIT.finditer(src):
+        body = braced(src, m.end() - 1)
+        if READ_FN.search(body) and WRITE_FN.search(body):
+            out.append(m.group(1))
+    return out
 
 
 def scan(repo):
-    """{relative path: raw volatile sites}, and how many files were read."""
-    sites, scanned = {}, 0
+    """{file: raw sites}, {(file, trait)}, {file: direct calls}, files read."""
+    raw, traits, direct, scanned = {}, set(), {}, 0
     for root in SCAN_ROOTS:
         for dirpath, dirnames, filenames in os.walk(os.path.join(repo, root)):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
             for name in filenames:
                 if not name.endswith(".rs"):
                     continue
                 path = os.path.join(dirpath, name)
                 rel = os.path.relpath(path, repo)
-                if rel.startswith(SKIP_PREFIXES):
-                    continue
                 scanned += 1
-                n = count_sites(path)
-                if n:
-                    sites[rel] = n
-    return sites, scanned
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    src = strip_rust(f.read())
+                if rel != ACCESSOR:
+                    n = len(RAW.findall(src))
+                    if n:
+                        raw[rel] = n
+                if not rel.startswith(TRAIT_HOMES):
+                    traits.update((rel, t) for t in register_traits(src))
+                if rel.startswith(DRIVER_ROOTS) and not rel.startswith(TRAIT_HOMES):
+                    n = len(DIRECT.findall(src))
+                    if n:
+                        direct[rel] = n
+    return raw, traits, direct, scanned
 
 
-def load_baseline(path):
-    rows = {}
+def rows(path, fields):
+    """The rows of a baseline: `fields` tab-separated columns, the last a
+    non-empty reason."""
+    out = []
     with open(path, encoding="utf-8") as f:
         for lineno, line in enumerate(f, 1):
             line = line.rstrip("\n")
             if not line or line.startswith("#"):
                 continue
             parts = line.split("\t")
-            if len(parts) != 3 or not parts[0].isdigit() or not parts[2].strip():
-                raise ValueError(f"{path}:{lineno}: want <count><TAB><file><TAB><why these are memory>")
-            rows[parts[1]] = int(parts[0])
-    return rows
+            if len(parts) != fields or not parts[-1].strip():
+                raise ValueError(f"{path}:{lineno}: want {fields} tab-separated fields, the last why")
+            out.append((lineno, parts))
+    return out
 
 
-def check(repo, baseline, min_scanned=MIN_SCANNED):
-    """The list of errors, and how many files were scanned."""
-    sites, scanned = scan(repo)
+def load_counts(path):
+    counts = {}
+    for lineno, (n, rel, _) in rows(path, 3):
+        if not n.isdigit():
+            raise ValueError(f"{path}:{lineno}: the first field is a count")
+        counts[rel] = int(n)
+    return counts
+
+
+def load_traits(path):
+    return {(rel, name) for _, (rel, name, _) in rows(path, 3)}
+
+
+def compare(found, counted, baseline, what, fix):
+    errors = []
+    for rel, n in sorted(found.items()):
+        want = counted.get(rel, 0)
+        if n != want:
+            errors.append(f"{rel}: {n} {what}, {baseline} counts {want}: {fix}")
+    for rel, want in sorted(counted.items()):
+        if rel not in found:
+            errors.append(f"{baseline}: {rel} counts {want}, the tree has none: drop the row")
+    return errors
+
+
+def check(repo, raw_counted, traits_counted, direct_counted, min_scanned=MIN_SCANNED):
+    """The list of errors, and what was scanned."""
+    raw, traits, direct, scanned = scan(repo)
     errors = []
     if scanned < min_scanned:
         errors.append(f"scanned only {scanned} files (expected at least {min_scanned}): the walk is broken")
-    for rel, n in sorted(sites.items()):
-        want = baseline.get(rel, 0)
-        if n != want:
-            errors.append(
-                f"{rel}: {n} raw volatile access(es), {BASELINE} counts {want}: "
-                f"a device register goes through azos_arch_api::mmio; memory is counted there by hand")
-    for rel, want in sorted(baseline.items()):
-        if rel not in sites:
-            errors.append(f"{BASELINE}: {rel} counts {want}, the tree has none: drop the row")
-    return errors, scanned
+    errors += compare(raw, raw_counted, RAW_BASELINE, "raw volatile access(es)",
+                      "a device register goes through azos_arch_api::mmio (a driver: azos_drvkit::Mmio); "
+                      "memory is counted there by hand")
+    for rel, name in sorted(traits - traits_counted):
+        errors.append(f"{rel}: trait {name} reads and writes registers by offset: a driver's registers go "
+                      f"through azos_drvkit::Mmio, and a typed layer of its own is built on it; "
+                      f"or name it in {TRAIT_BASELINE} with why")
+    for rel, name in sorted(traits_counted - traits):
+        errors.append(f"{TRAIT_BASELINE}: {rel} {name} is no register trait in the tree: drop the row")
+    errors += compare(direct, direct_counted, DIRECT_BASELINE, "direct azos_arch_api::mmio call(s)",
+                      "a driver reaches its window through azos_drvkit::Window")
+    return errors, (scanned, sum(raw.values()), len(traits), sum(direct.values()))
 
 
 def check_accessor(path):
@@ -108,33 +189,66 @@ def check_accessor(path):
 
 def self_test():
     with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, "crates/drivers/x/src")
-        os.makedirs(src)
-        good = os.path.join(src, "good.rs")
-        planted = os.path.join(src, "planted.rs")
-        with open(good, "w", encoding="utf-8") as f:
-            f.write("// read_volatile in a comment is not a site\nfn f() {}\n")
-        errors, scanned = check(tmp, {}, 2 + 1)
+        def put(rel, text):
+            path = os.path.join(tmp, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+
+        put("crates/drivers/x/src/good.rs", "// read_volatile, mmio::read32 and trait R { fn r(&self, o: usize)"
+            " -> u32; fn w(&self, o: usize, v: u32); } in a comment\nfn f() {}\n")
+        errors, (scanned, *_) = check(tmp, {}, set(), {}, 2)
         if scanned != 1 or len(errors) != 1 or "scanned only" not in errors[0]:
             return f"a tree of one file: scanned {scanned}, errors {errors}"
-        with open(planted, "w", encoding="utf-8") as f:
-            f.write("unsafe fn f(b: usize) { core::ptr::write_volatile((b + 4) as *mut u32, 1) }\n")
-        errors, scanned = check(tmp, {}, 2)
-        if scanned != 2 or len(errors) != 1 or "planted.rs: 1 raw" not in errors[0]:
-            return f"a planted site was not flagged: scanned {scanned}, errors {errors}"
+
         rel = "crates/drivers/x/src/planted.rs"
-        errors, _ = check(tmp, {rel: 1}, 2)
+        put(rel, "unsafe fn f(b: usize) { core::ptr::write_volatile((b + 4) as *mut u32, 1) }\n")
+        errors, _ = check(tmp, {}, set(), {}, 1)
+        if len(errors) != 1 or "planted.rs: 1 raw" not in errors[0]:
+            return f"a planted raw site was not flagged: {errors}"
+        if check(tmp, {rel: 1}, set(), {}, 1)[0]:
+            return "a counted raw site was flagged"
+        if not check(tmp, {rel: 2}, set(), {}, 1)[0]:
+            return "a raw count above the tree passed"
+        errors, _ = check(tmp, {rel: 1, "crates/drivers/x/src/gone.rs": 1}, set(), {}, 1)
+        if len(errors) != 1 or "gone.rs" not in errors[0]:
+            return f"a stale raw row passed: {errors}"
+
+        put(rel, "pub trait Regs {\n    fn rd(&self, off: usize) -> u32;\n"
+            "    fn wr(&mut self, off: usize, val: u32) { let _ = (off, val); }\n}\n")
+        errors, _ = check(tmp, {}, set(), {}, 1)
+        if len(errors) != 1 or "trait Regs" not in errors[0]:
+            return f"a planted register trait was not flagged: {errors}"
+        if check(tmp, {}, {(rel, "Regs")}, {}, 1)[0]:
+            return "a counted register trait was flagged"
+        errors, _ = check(tmp, {}, {(rel, "Regs"), (rel, "Gone")}, {}, 1)
+        if len(errors) != 1 or "Gone" not in errors[0]:
+            return f"a stale trait row passed: {errors}"
+        put(rel, "pub trait Clock {\n    fn now(&self) -> u64;\n    fn get(&self, i: usize) -> u32;\n}\n"
+            "pub trait Cfg {\n    fn read8(&self, bdf: u16, off: u16) -> u8;\n"
+            "    fn write8(&self, bdf: u16, off: u16, v: u8);\n}\n")
+        errors, _ = check(tmp, {}, set(), {}, 1)
         if errors:
-            return f"a counted site was flagged: {errors}"
-        errors, _ = check(tmp, {rel: 2}, 2)
-        if not errors:
-            return "a count above the tree passed"
-        errors, _ = check(tmp, {rel: 1, "crates/drivers/x/src/gone.rs": 1}, 2)
-        if not errors or "gone.rs" not in errors[0]:
-            return f"a stale row passed: {errors}"
-        with open(planted, "w", encoding="utf-8") as f:
-            f.write('asm!("str {v:w}, [{a}], #4")\n')
-        if not check_accessor(planted):
+            return f"a trait without both accessor shapes was flagged: {errors}"
+        put("crates/drivers/kit/src/lib.rs", "pub trait PortIo {\n    fn inb(&self, port: u16) -> u8;\n"
+            "    fn outb(&self, port: u16, v: u8);\n}\n")
+        put("arch/x/src/io.rs", "pub trait Io {\n    fn in8(&self, p: u16) -> u8;\n    fn out8(&self, p: u16, v: u8);\n}\n")
+        errors, _ = check(tmp, {}, set(), {}, 1)
+        if errors:
+            return f"an access trait in the kit or arch/ was flagged: {errors}"
+
+        put(rel, "fn f(b: usize) -> u32 { unsafe { azos_arch_api::mmio::read32(b) } }\n")
+        errors, _ = check(tmp, {}, set(), {}, 1)
+        if len(errors) != 1 or "planted.rs: 1 direct" not in errors[0]:
+            return f"a planted direct accessor call was not flagged: {errors}"
+        if check(tmp, {}, set(), {rel: 1}, 1)[0]:
+            return "a counted direct call was flagged"
+        put("kernel/src/boot/x.rs", "fn f(b: usize) -> u32 { unsafe { azos_arch_api::mmio::read32(b) } }\n")
+        if check(tmp, {}, set(), {rel: 1}, 1)[0]:
+            return "a direct call outside the driver crates was flagged"
+
+        put(rel, 'asm!("str {v:w}, [{a}], #4")\n')
+        if not check_accessor(os.path.join(tmp, rel)):
             return "a writeback template passed the accessor check"
     errors = check_accessor(os.path.join(REPO, ACCESSOR))
     if errors:
@@ -148,15 +262,23 @@ def main():
         if why:
             print(f"mmio_accessors self-test FAILED: {why}")
             return 1
-        print("mmio_accessors self-test: ok (planted site flagged, counted site passes, stale row and writeback form flagged)")
+        print("mmio_accessors self-test: ok (planted raw site, register trait and direct call flagged; counted "
+              "ones pass; stale rows and a writeback form flagged; the kit and arch/ may define access traits)")
         return 0
-    errors, scanned = check(REPO, load_baseline(os.path.join(REPO, BASELINE)))
+    try:
+        baselines = (load_counts(os.path.join(REPO, RAW_BASELINE)), load_traits(os.path.join(REPO, TRAIT_BASELINE)),
+                     load_counts(os.path.join(REPO, DIRECT_BASELINE)))
+    except ValueError as e:
+        print(f"ERROR {e}")
+        return 1
+    errors, (scanned, raw, traits, direct) = check(REPO, *baselines)
     errors += check_accessor(os.path.join(REPO, ACCESSOR))
     for e in errors:
         print(f"ERROR {e}")
     if errors:
         return 1
-    print(f"mmio_accessors: ok, {scanned} files scanned")
+    print(f"mmio_accessors: ok, {scanned} files scanned: {raw} raw volatile sites, {traits} register traits "
+          f"and {direct} direct accessor calls, all counted")
     return 0
 
 

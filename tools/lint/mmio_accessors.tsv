@@ -1,11 +1,66 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-# tools/lint/mmio_accessors.py: the raw volatile accesses of the scanned tree,
-# every one to memory, per file: <count><TAB><file><TAB><what memory>. Edited by
-# hand: a device register goes through azos_arch_api::mmio instead.
+# tools/lint/mmio_accessors.py: the raw volatile accesses of the tree, per file:
+# <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
+# register the ISA crate or the EL2 monitor reaches itself; a driver's register
+# goes through azos_drvkit::Mmio instead.
 2	arch/aarch64/src/irq/its.rs	the LPI configuration table and command queue, in RAM
 6	arch/aarch64/src/mmu/setup.rs	page table entries
 1	arch/aarch64/src/smp.rs	the spin-table release word, in RAM
+1	arch/riscv/src/cache.rs	the SiFive composable cache's flush register, the ISA crate's own
+2	arch/riscv/src/irq/aplic.rs	APLIC registers: the ISA crate's own interrupt controller
+2	arch/riscv/src/irq/plic.rs	PLIC registers: the ISA crate's own interrupt controller
+2	arch/riscv/src/spin.rs	a ticket lock's words, in RAM
+2	arch/x86_64/src/cpu/mod.rs	the per-CPU area, in RAM
+3	arch/x86_64/src/ext/hv/vmx.rs	the VM-entry/exit MSR areas, in RAM
+4	arch/x86_64/src/ext/hv/vmx_hw.rs	the VMXON and VMCS regions and a descriptor table, in RAM
+2	arch/x86_64/src/ext/retpoline.rs	kernel text
+2	arch/x86_64/src/irq/apic.rs	local APIC registers: the ISA crate's own interrupt controller
+4	arch/x86_64/src/irq/ioapic.rs	IOAPIC registers: the ISA crate's own interrupt controller
+2	arch/x86_64/src/mmu.rs	page table entries
+2	arch/x86_64/src/mmu/kaslr_boot.rs	page table entries
+1	arch/x86_64/src/platform_impl.rs	a FADT power register: the ISA crate's own firmware block
+9	arch/x86_64/src/timer.rs	HPET registers: the ISA crate's own clocksource
+2	crates/core/crypto/src/ct.rs	secrets zeroed in RAM
+2	crates/core/hv/src/ring.rs	a guest-shared page
+10	crates/core/hyp-mon/src/arch/its.rs	GIC ITS registers and its tables: the EL2 monitor, its own image without azos_arch_api
+2	crates/core/hyp-mon/src/arch/keys.rs	a donated request page and the key root, in RAM
+3	crates/core/hyp-mon/src/arch/pt.rs	page table entries
+5	crates/core/hyp-mon/src/arch/s2.rs	stage-2 table entries
+15	crates/core/hyp-mon/src/arch/smmu.rs	SMMUv3 registers and its queues: the EL2 monitor, its own image without azos_arch_api
+1	crates/core/ipc/src/io_ring.rs	a submission entry in a user-shared ring
+3	crates/core/ipc/src/trace.rs	kernel text (jump sites)
+3	crates/core/libsys/src/dev.rs	secrets zeroed on the stack
+11	crates/core/libsys/src/ioring.rs	a shared ring window
+22	crates/core/libsys/src/lib.rs	the vDSO and task pages, in RAM
+6	crates/core/mm/src/cow.rs	page table entries
+1	crates/core/mm/src/image_frames.rs	a page table entry
+4	crates/core/mm/src/kasan.rs	the sanitiser's statics
+2	crates/core/mm/src/pager.rs	page table entries
+1	crates/core/mm/src/pt.rs	a page table entry (the funnel)
+2	crates/core/mm/src/slab.rs	per-CPU cache counts, in RAM
+8	crates/core/mm/src/text_poke.rs	page table entries and kernel text
+12	crates/core/mm/src/uaccess.rs	user pages
+1	crates/core/mm/src/vdso.rs	the vDSO page
+91	crates/core/mm/src/vmm.rs	page table entries and user pages
+2	crates/core/rings/src/log.rs	a shared log's slots
+6	crates/core/rings/src/region/bytes.rs	a shared region's records
+4	crates/core/rings/src/region/mod.rs	a shared ring's slots
+2	crates/core/rings/src/region/record.rs	a shared region's records
+11	crates/core/rings/src/region/trace.rs	a shared trace ring's slots
+1	crates/core/sched/src/cpuid_probe.rs	kernel text (the trap vector)
+1	crates/core/sched/src/ctx_probe.rs	kernel text
+2	crates/core/sched/src/energy.rs	task and CPU signal tables, in RAM
+1	crates/core/sched/src/pac.rs	a key zeroed in RAM
+2	crates/core/sched/src/scheduler/ipc_fast.rs	a task's resume word, in RAM
+1	crates/core/sched/src/scheduler/lifecycle.rs	a stack canary
+1	crates/core/sched/src/scheduler/mod.rs	a stack canary
+1	crates/core/stdrt/src/entropy.rs	a message zeroed on the stack
+7	crates/core/stdrt/src/time.rs	the vDSO page
+1	crates/core/syscall/src/entropy.rs	a buffer zeroed in RAM
+1	crates/core/syscall/src/link_key.rs	a key zeroed in RAM
+2	crates/core/syscall/src/module_ops.rs	a module's text word (the tamper test)
+2	crates/core/syscall/src/vm.rs	stage-2 table entries
 3	crates/drivers/block/src/ahci.rs	the command list and tables, in our pages
 5	crates/drivers/block/src/nvme.rs	submission and completion queue entries, in RAM
 5	crates/drivers/display/src/ramfb.rs	the fw_cfg DMA descriptor and the payload, in RAM
@@ -27,14 +82,35 @@
 2	kernel/src/boot/spin_patch.rs	kernel text
 3	kernel/src/boot/stacks.rs	stack paint and magic words
 2	kernel/src/entry/aarch64/boot_hooks.rs	a static and the PAN probe's user page
+3	kernel/src/entry/aarch64/ext/hyp_cost.rs	a free root page-table slot the gate-only pt-set lane borrows and clears
 7	kernel/src/entry/aarch64/ext/hyp_monitor.rs	the image-lock probe's alias of a text page, the guard and keystore-root probes' reads of their donated pages, and the pt probe's reads and faulting store on the kernel root's words, and PE 1's read of the donated page in the secondary guard probe (RAM)
 1	kernel/src/entry/aarch64/ext/pan_patch.rs	kernel text
 2	kernel/src/entry/aarch64/mod.rs	the TTBR1 alias canary, a static
+2	kernel/src/entry/x86_64/boot_hooks.rs	page table entries
+2	kernel/src/entry/x86_64/ext/cpu_init.rs	a stack frame
+4	kernel/src/entry/x86_64/ext/hv.rs	EPT entries
+13	kernel/src/entry/x86_64/ext/limine.rs	the boot loader's request and response structures, in RAM
+2	kernel/src/entry/x86_64/fp.rs	the per-CPU area
 19	kernel/src/ktest.rs	statics, heap blocks, a kernel stack word, the locked-region mark, their aliases, and a pool page the expected-fault test stores to, and the direct-map alias of a GCS page a plain store must not reach
 1	kernel/src/prof.rs	a stack frame walk
 1	kernel/src/smokes/asid_rollover.rs	a test page
 1	kernel/src/smokes/panic_splice_smoke.rs	a deliberately bad address, which must fault
 1	kernel/src/smokes/tlb_probe.rs	a test page
 1	kernel/src/smokes/x86_64_ring3.rs	a test page
+1	userspace/bench/vsbench/src/abi_azos.rs	a futex word
+2	userspace/bench/vsbench/src/abi_linux.rs	futex words
+3	userspace/bench/vsbench/src/main.rs	test pages
 1	userspace/drivers/rng_drv/src/main.rs	the entropy buffer scrubbed after the feed, on our stack
-3	kernel/src/entry/aarch64/ext/hyp_cost.rs	a free root page-table slot the gate-only pt-set lane borrows and clears
+1	userspace/services/companion_client/src/link.rs	a key zeroed in RAM
+1	userspace/services/companion_client/src/main.rs	a key zeroed in RAM
+3	userspace/services/companion_client/src/mlcall.rs	shared tensor buffers
+1	userspace/services/lxrt/src/main.rs	a futex word
+2	userspace/services/lxsrv/src/main.rs	a guest page and a module export
+2	userspace/services/termd/src/secure.rs	secrets zeroed in RAM
+1	userspace/services/toolbox/src/window.rs	a shared framebuffer
+2	userspace/services/vmmd/src/trap.rs	a guest-shared page
+6	userspace/tests/abichild/src/main.rs	deliberate faults and statics
+6	userspace/tests/abitest/src/main.rs	statics and test pages
+19	userspace/tests/ipctest/src/main.rs	shared memory and ring windows
+2	userspace/tests/mempress/src/main.rs	test pages
+2	userspace/tests/syscall_test/src/main.rs	a test page

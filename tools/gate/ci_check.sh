@@ -2856,9 +2856,10 @@ else
     bad; printf '%s\n' "$acl_out" | sed 's/^/      /'
 fi
 
-# MMIO accessor lint (tools/lint/mmio_accessors.py): on the aarch64 tree a raw
-# volatile access is counted as memory by hand or it fails, so a device register
-# cannot leave azos_arch_api::mmio. Also its canaries (`--self-test`).
+# MMIO accessor lint (tools/lint/mmio_accessors.py): on every ISA a raw volatile
+# access, a register trait outside the driver kit and arch/, and a driver's direct
+# azos_arch_api::mmio call are counted by hand or they fail, so a driver reaches
+# its registers through azos_drvkit::Mmio. Also its canaries (`--self-test`).
 printf "  %-26s" "mmio accessors lint..."
 if mal_out="$(python3 "${REPO_ROOT}/tools/lint/mmio_accessors.py" --self-test 2>&1)" \
    && mal_out="$(python3 "${REPO_ROOT}/tools/lint/mmio_accessors.py" 2>&1)"; then

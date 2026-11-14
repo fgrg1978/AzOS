@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/mmio_accessors.py: the traits outside crates/drivers/kit and arch/
+# that read and write by offset, per file: <file><TAB><trait><TAB><why it is
+# not azos_drvkit::Mmio>. Edited by hand: a driver's registers go through
+# azos_drvkit::Mmio, and a typed layer of its own is built on it.
+crates/core/mm/src/memobj.rs	Host	not MMIO: the Domain frame accounting the IPC layer installs
+crates/core/mm/src/ptprot.rs	Window	not MMIO: the write window on a protected page-table word
+crates/core/syscall/src/fastpath.rs	IpcRegs	not MMIO: the trapping task's saved registers
+crates/drivers/actuator/src/pwm_k1.rs	PxaPwmBus	not yet the kit: the K1 PWM controller's window (&mut self)
+crates/drivers/firmware/rpi_mailbox.rs	MailboxPort	not yet the kit: the VideoCore mailbox, which also translates bus addresses
+crates/drivers/gpio/src/gpio_jh7110_irq.rs	Jh7110Bus	not yet the kit: the JH7110 GPIO interrupt window (&mut self)
+crates/drivers/gpio/src/gpio_k1.rs	K1GpioBus	not yet the kit: the K1 GPIO window (&mut self)
+crates/drivers/pci/src/lib.rs	BarMem	not yet the kit: the MSI-X table in a BAR
+crates/drivers/soc/src/lib.rs	Bus	not yet the kit: clock and reset providers by physical address
+crates/drivers/thermal/src/jh7110.rs	SfcTempBus	not yet the kit: the JH7110 sensor window, with its delay
+crates/drivers/thermal/src/k1.rs	K1TsensorBus	not yet the kit: the K1 sensor window (&mut self)
+crates/drivers/tpm/src/mmio.rs	MmioAccess	not yet the kit: the TIS and CRB windows by physical address
+crates/drivers/usb/src/hw.rs	Regs	not yet the kit: the xHCI and DWC2 register window
+crates/drivers/virtio/src/virtio/pci.rs	Mmio	not yet the kit: a virtio-pci BAR
