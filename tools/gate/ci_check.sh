@@ -2928,6 +2928,18 @@ else
     bad; printf '%s\n' "$tpl_out" | sed -n 1,10p | sed 's/^/      /'
 fi
 
+# One source per crypto primitive (tools/lint/crypto_source_lint.py): outside
+# crates/core/crypto no manifest declares a RustCrypto or dalek crate, no source
+# names one and no file #[path]-includes azos_crypto's sources. Ratchet in
+# tools/lint/crypto_source_lint.baseline; the row also runs the lint's canaries.
+printf "  %-26s" "crypto source lint (ratchet)..."
+if csl_out="$(python3 "${REPO_ROOT}/tools/lint/crypto_source_lint.py" --self-test 2>&1)" \
+   && csl_out="$(python3 "${REPO_ROOT}/tools/lint/crypto_source_lint.py" 2>&1)"; then
+    ok
+else
+    bad; printf '%s\n' "$csl_out" | sed -n 1,10p | sed 's/^/      /'
+fi
+
 # Neverallow (tools/lint/check_neverallow.py, `make check-neverallow`): the built-in
 # topology of every preset on every ISA, of every defconfig and the micro
 # kernel's, against the rules in crates/core/topology/src/neverallow.rs. Host

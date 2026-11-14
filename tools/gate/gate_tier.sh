@@ -332,6 +332,19 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
+# One source per crypto primitive (tools/lint/crypto_source_lint.py): a RustCrypto or
+# dalek crate named outside crates/core/crypto; ratchet in crypto_source_lint.baseline.
+if [ "$lints" = 1 ]; then
+    printf "  %-26s" "crypto source lint..."
+    if out="$(python3 tools/lint/crypto_source_lint.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/crypto_source_lint.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'
+    fi
+fi
+
 # The trap layer is written once (tools/lint/trap_lint.py): no dispatch logic in entry/<isa>/, a case for every syscall number.
 [ "$lints" = 1 ] && { printf "  %-26s" "trap layer lint..."; if out="$(python3 tools/lint/trap_lint.py --self-test 2>&1 && python3 tools/lint/trap_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 

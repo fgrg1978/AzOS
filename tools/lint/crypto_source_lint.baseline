@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/crypto_source_lint.py ratchet: the RustCrypto/dalek sites outside
+# crates/core/crypto, kind<TAB>file<TAB>crate. Lines may only be removed
+# (--update-baseline removes the ones that are gone).
+dep	crates/core/limits/Cargo.toml	sha2
+dep	userspace/lib/quic/Cargo.toml	aes
+dep	userspace/lib/quic/Cargo.toml	aes-gcm
+dep	userspace/lib/quic/Cargo.toml	chacha20
+dep	userspace/lib/quic/Cargo.toml	chacha20poly1305
+dep	userspace/lib/quic/Cargo.toml	ed25519-dalek
+dep	userspace/lib/quic/Cargo.toml	hkdf
+dep	userspace/lib/quic/Cargo.toml	hmac
+dep	userspace/lib/quic/Cargo.toml	rustls-rustcrypto
+dep	userspace/lib/quic/Cargo.toml	sha2
+dep	userspace/lib/tls-probe/Cargo.toml	rustls-rustcrypto
+dep	userspace/lib/tls/Cargo.toml	rustls-rustcrypto
+dep	userspace/lib/tls/Cargo.toml	sha2
+path	crates/core/limits/build.rs	sha2
+path	userspace/lib/quic/src/crypto.rs	aes-gcm
+path	userspace/lib/quic/src/crypto.rs	hkdf
+path	userspace/lib/quic/src/crypto.rs	hmac
+path	userspace/lib/quic/src/crypto.rs	sha2
+path	userspace/lib/quic/src/identity.rs	ed25519-dalek
+path	userspace/lib/quic/src/suite.rs	aes
+path	userspace/lib/quic/src/suite.rs	aes-gcm
+path	userspace/lib/quic/src/suite.rs	chacha20
+path	userspace/lib/quic/src/suite.rs	chacha20poly1305
+path	userspace/lib/quic/src/suite.rs	rustls-rustcrypto
+path	userspace/lib/tls-probe/src/tls.rs	rustls-rustcrypto
+path	userspace/lib/tls/src/lib.rs	rustls-rustcrypto
+path	userspace/lib/tls/src/pin.rs	sha2

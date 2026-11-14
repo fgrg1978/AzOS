@@ -632,7 +632,11 @@ The crate is `no_std` and has no allocation. It holds the protocol code; the
 primitives come from one source each, the vetted RustCrypto crates the ring-3
 TLS/QUIC provider links (`sha2`, `hmac`, `hkdf`, `chacha20`, `poly1305`,
 `chacha20poly1305`, `aes`, `ctr`) and `curve25519-dalek` / `ed25519-dalek`, all
-`default-features = false`. On bare metal they run their portable backends:
+`default-features = false`. No other crate names them: outside this crate a
+dependency on one, a path through one or a `#[path]` include of this crate's
+files fails `tools/lint/crypto_source_lint.py`, whose baseline
+(`tools/lint/crypto_source_lint.baseline`: today the ring-3 TLS/QUIC stack and
+the limits crate's build script) may only shrink. On bare metal they run their portable backends:
 the crates' run-time CPU detection (`cpufeatures`) answers false for
 `target_os = "none"` unless a feature is enabled at build time, and no kernel
 build enables a SIMD target feature (the kernels are soft-float). Checked by
