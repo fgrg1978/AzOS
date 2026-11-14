@@ -51,7 +51,7 @@
 //!
 //! # `dup` stays aliasing
 //!
-//! libsys `dup`/`dup2` alias small fds onto one handle, and the Linux
+//! relibc's `dup`/`dup2` alias small fds onto one handle, and the Linux
 //! personality's `dup3` does the same in its kernel-side table (one handle
 //! per open description per process, per-fd close-on-exec kept beside it).
 //! Both reach one `OpenDesc`, so offsets are already shared as POSIX

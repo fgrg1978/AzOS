@@ -929,10 +929,8 @@ pub trait Shell {
     /// `close`). The descriptor table's open file description is on this path.
     fn file_open_read_close(&self, buf: &mut [u8]) -> Result<(), i64>;
     /// `dup` a held descriptor and close the duplicate (two
-    /// descriptors on one description). Timed on AzOS too, as
-    /// the NATIVE `dup` is: libsys aliasing a handle in its small-fd table
-    /// (no kernel `dup`), with no trap on either call —
-    /// against Linux's two syscalls. `None` where a side offers no `dup`.
+    /// descriptors on one description). `None` where a side offers no `dup`:
+    /// the native AzOS side, which has no descriptor numbers.
     fn file_dup_close(&self, fd: u64) -> Option<Result<(), i64>>;
     /// The descriptor `file_dup_close` duplicates: the side's executable,
     /// opened read-only; closed with `pipe_close(fd, fd)`'s single half.

@@ -423,33 +423,19 @@ impl Shell for AzosAbi {
         Ok(())
     }
 
-    /// The native `dup`: libsys aliases the small fd's handle and the close
-    /// of the alias drops it again, both in user space (no kernel `dup`;
-    /// only the LAST close of a handle traps).
-    fn file_dup_close(&self, fd: u64) -> Option<Result<(), i64>> {
-        let d = sys::dup(fd);
-        if d < 0 {
-            return Some(Err(d as i64));
-        }
-        let c = sys::close(d as u64);
-        if c != 0 {
-            return Some(Err(c as i64));
-        }
-        Some(Ok(()))
+    /// No native `dup`: a handle is not a number with aliases (the C
+    /// library's `dup` is a copy in its own descriptor table).
+    fn file_dup_close(&self, _fd: u64) -> Option<Result<(), i64>> {
+        None
     }
 
-    /// `VSBENCH.ELF` opened read-only and installed at the lowest closed
-    /// small fd from 3, which `file_dup_close` duplicates.
+    /// `VSBENCH.ELF` opened read-only.
     fn file_hold(&self) -> Result<u64, i64> {
-        let Some(fd) = (3..sys::FD_TABLE_LEN as u64).find(|&f| sys::fd_get(f) == sys::FdEntry::Closed) else {
-            return Err(-(sys::Status::TableFull as i64)); // TableFull
-        };
-        let h = sys::open_root(b"/fat/VSBENCH.ELF\0", sys::OpenFlags::READ);
+        let h = sys::open_root(b"/fat/VSBENCH.ELF ", sys::OpenFlags::READ);
         if h < 0 {
             return Err(h as i64);
         }
-        sys::fd_install(fd, h as u32);
-        Ok(fd)
+        Ok(h as u64)
     }
 
     fn file_release(&self, fd: u64) {

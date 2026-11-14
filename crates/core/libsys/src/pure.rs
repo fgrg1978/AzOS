@@ -141,10 +141,10 @@ pub enum FdEntry {
     Handle(u32),
 }
 
-/// fds 0..=7 over capabilities, in user space: the kernel has no `dup`
-/// (decision 38), so `dup`/`dup2` alias one handle here and only the LAST
-/// close of a handle reaches the kernel (`SYS_CAP_CLOSE`). Without a
-/// startup block it is the old rule: 1 and 2 are the console.
+/// fds 0..=7 over capabilities, as a startup block lays them out: two fds
+/// may name one handle (`2>&1`), and only the LAST close of it reaches the
+/// kernel (`SYS_CAP_CLOSE`). Without a startup block 1 and 2 are the
+/// console.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FdTable {
     fds: [FdEntry; FD_TABLE_LEN],
@@ -199,50 +199,6 @@ impl FdTable {
             FdEntry::Handle(h) if self.fd_refs(h) == 0 => Some(h),
             _ => None,
         }
-    }
-
-    /// `dup`: the lowest closed fd now names what `fd` does. `None` when
-    /// `fd` is closed or the table is full.
-    pub fn fd_alias(&mut self, fd: u64) -> Option<u64> {
-        let e = self.fd_slot(fd);
-        if e == FdEntry::Closed {
-            return None;
-        }
-        let free = self.fds.iter().position(|x| *x == FdEntry::Closed)?;
-        self.fds[free] = e;
-        Some(free as u64)
-    }
-
-    /// `dup2`: `new` names what `old` does, closing what `new` named first.
-    /// Returns `Err(())` for a closed `old` or an out-of-range fd, else the
-    /// handle the kernel must now close, if `new`'s old handle lost its last
-    /// reference.
-    #[allow(clippy::result_unit_err)]
-    pub fn fd_alias_to(&mut self, old: u64, new: u64) -> Result<Option<u32>, ()> {
-        let e = self.fd_slot(old);
-        if e == FdEntry::Closed || new as usize >= FD_TABLE_LEN {
-            return Err(());
-        }
-        if old == new {
-            return Ok(None);
-        }
-        let gone = self.fd_release(new);
-        self.fds[new as usize] = e;
-        // `new` may have named the same handle `old` does: then it is still
-        // referenced and must not be closed.
-        Ok(gone.filter(|h| self.fd_refs(*h) == 0))
-    }
-
-    /// Install `h` as `fd` (a handle the program obtained itself, e.g. one end
-    /// of a pipe it means to pass on). Returns the handle to close, as
-    /// [`FdTable::fd_alias_to`].
-    pub fn fd_put_handle(&mut self, fd: u64, h: u32) -> Option<u32> {
-        if fd as usize >= FD_TABLE_LEN {
-            return None;
-        }
-        let gone = self.fd_release(fd);
-        self.fds[fd as usize] = FdEntry::Handle(h);
-        gone.filter(|g| self.fd_refs(*g) == 0)
     }
 }
 

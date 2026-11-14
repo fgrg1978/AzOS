@@ -2728,34 +2728,6 @@ pub(crate) fn startup_role(role: Role) -> Option<RoleEntry> {
     proc_state().startup?.role(role)
 }
 
-/// `dup`: the lowest closed small fd now names what `fd` names. No trap.
-pub fn dup(fd: u64) -> isize {
-    match FDS.dup(fd) {
-        Some(n) => n as isize,
-        None => E_BADF,
-    }
-}
-
-/// `dup2`: `new` names what `old` names; what `new` named is closed if that
-/// was its last fd. Traps only for that close.
-pub fn dup2(old: u64, new: u64) -> isize {
-    match FDS.dup2(old, new) {
-        Ok(Some(h)) => {
-            let _ = close_typed(h);
-            new as isize
-        }
-        Ok(None) => new as isize,
-        Err(()) => E_BADF,
-    }
-}
-
-/// Make small fd `fd` name handle `h` (closing what it named, if last).
-pub fn fd_install(fd: u64, h: u32) {
-    if let Some(gone) = FDS.put(fd, h) {
-        let _ = close_typed(gone);
-    }
-}
-
 /// Start the image at `path` (`SYS_SPAWN_EX`). `req`: arguments,
 /// environment, working directory and move list, or `None` for none. The
 /// pointers in `req` must stay valid for the call. The block is in/out: with

@@ -658,27 +658,6 @@ mod fd_table {
         assert_eq!(t.fd_slot(2), FdEntry::Handle(0x30));
     }
 
-    /// **Canary.** Make `fd_release` return the handle on every close: the
-    /// first assertion below sees `Some`.
-    #[test]
-    fn dup_and_dup2_alias_without_a_second_kernel_close() {
-        let mut t = FdTable::new();
-        t.fd_put_handle(3, 0x10);
-        let d = t.fd_alias(3).unwrap();
-        assert_eq!(d, 0, "the lowest closed fd");
-        assert_eq!(t.fd_release(3), None, "fd 0 still names it");
-        assert_eq!(t.fd_release(0), Some(0x10));
-        t.fd_put_handle(4, 0x20);
-        t.fd_put_handle(5, 0x30);
-        assert_eq!(t.fd_alias_to(4, 5), Ok(Some(0x30)), "dup2 over the last fd of 0x30 closes it");
-        assert_eq!(t.fd_slot(5), FdEntry::Handle(0x20));
-        assert_eq!(t.fd_alias_to(4, 4), Ok(None));
-        assert_eq!(t.fd_alias_to(6, 1), Err(()), "dup2 of a closed fd");
-        assert_eq!(t.fd_alias_to(4, 8), Err(()), "past the table");
-        // dup2 onto an fd that already names the same handle closes nothing.
-        assert_eq!(t.fd_alias_to(5, 4), Ok(None));
-    }
-
     #[test]
     fn strings_in_a_blob() {
         let blob = b"args\0two words\0\0";
@@ -1073,40 +1052,26 @@ mod tap_runner {
 #[cfg(test)]
 mod shared_fds_tests {
     use super::fds::SharedFds;
-    use super::libsys::{FdEntry, FD_TABLE_LEN};
+    use super::libsys::{FdEntry, FdTable, FD_TABLE_LEN};
+    use azos_abi::ushell::{Role, RoleEntry, STARTUP_ROLES};
     use std::sync::{Barrier, Mutex};
 
-    /// Threads of one program share its fd table: concurrent `dup`s of an open
-    /// fd are given distinct fds, and concurrent `close`s of one fd release its
-    /// handle once. **Canary.** Split `SharedFds::dup` into two holds (find the
-    /// free fd, yield, store): two threads take the same fd and the distinct
-    /// count comes up short.
+    /// Threads of one program share its fd table: concurrent `close`s of the
+    /// fds that name one handle release it once. **Canary.** Split
+    /// `SharedFds::close` into two holds (check, yield, release): two threads
+    /// both see the last reference.
     #[test]
-    fn concurrent_dups_get_distinct_fds_and_one_close_wins() {
-        let free = FD_TABLE_LEN - 3;
+    fn concurrent_closes_release_a_handle_once() {
         for round in 0..400 {
             let t = SharedFds::new();
-            assert_eq!(t.put(0, 77), None);
-            let go = Barrier::new(free);
-            let got = Mutex::new(Vec::new());
-            std::thread::scope(|sc| {
-                for _ in 0..free {
-                    sc.spawn(|| {
-                        go.wait();
-                        if let Some(n) = t.dup(0) {
-                            got.lock().unwrap().push(n);
-                        }
-                    });
-                }
-            });
-            let mut fds = got.into_inner().unwrap();
-            fds.sort();
-            fds.dedup();
-            assert_eq!(fds.len(), free, "round {round}: two threads were given the same fd");
-            assert_eq!(t.get(fds[0]), FdEntry::Handle(77));
-
-            // Every fd naming handle 77 closes at once: exactly one reports the last reference.
+            // Every role lends the one handle (`2>&1` for all of them).
+            let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+            for (fd, slot) in roles.iter_mut().enumerate() {
+                *slot = RoleEntry::new(Role::from_linux_fd(fd).expect("a role per slot"), 77);
+            }
+            t.replace(FdTable::fd_table_from_roles(&roles));
             let named: Vec<u64> = (0..FD_TABLE_LEN as u64).filter(|&f| t.get(f) == FdEntry::Handle(77)).collect();
+            assert_eq!(named.len(), STARTUP_ROLES);
             let go = Barrier::new(named.len());
             let last = Mutex::new(0usize);
             std::thread::scope(|sc| {
