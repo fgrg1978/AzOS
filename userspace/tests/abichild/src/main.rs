@@ -391,7 +391,7 @@ fn orphan_sentinel(orphan: u32) -> ! {
 fn subreaper() -> ! {
     let sme = sys::domain::self_id().map_or(0, |t| t.raw());
     let mut bad = 0i32;
-    if sys::task_subreaper(sys::SUBREAPER_SET) != 1 { bad |= 1; }
+    if sys::domain::subreaper(sys::domain::Subreaper::Set) != Ok(true) { bad |= 1; }
     let mut sme_dec = [0u8; 20];
     let want = dec(sme as u64, &mut sme_dec);
     let mid = spawn_child(&[b"orphan-mid", want]);
@@ -409,7 +409,7 @@ fn subreaper() -> ! {
         if st != ORPHAN_ADOPTED { bad |= 32; }
         if sentinel > 0 && reap_by_tid(sentinel) != (sentinel, 0) { bad |= 128; }
     }
-    if sys::task_subreaper(sys::SUBREAPER_CLEAR) != 0 { bad |= 64; }
+    if sys::domain::subreaper(sys::domain::Subreaper::Clear) != Ok(false) { bad |= 64; }
     sys::exit(bad)
 }
 

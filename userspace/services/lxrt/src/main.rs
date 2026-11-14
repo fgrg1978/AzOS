@@ -48,6 +48,14 @@ use azos_linux_rt::{Native, PipeReady, Runtime, Startup, NAME_BYTES};
 /// The native calls, over `azos_libsys`.
 struct Sys;
 
+/// The domain's wait op in the words Linux's `wait4` is translated from:
+/// the child's id, `-1` while it runs, a negative status when it can never
+/// answer (`tid` 0: any child; the personality keeps the pid table).
+fn domain_wait(tid: u32, code: &mut i32, timeout_ns: u64) -> isize {
+    use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_WAIT};
+    sys::invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [tid as u64, code as *mut i32 as u64, timeout_ns, 0]).0
+}
+
 impl Native for Sys {
     fn getpid(&self) -> i64 {
         sys::domain::self_id().map_or_else(|e| -(e.code() as i64), |t| t.raw() as i64)
@@ -141,14 +149,14 @@ impl Native for Sys {
         sys::foreign_fork() as i64
     }
     fn waitpid(&self, tid: u32, code: &mut i32) -> i64 {
-        let r = sys::waitpid(tid, code as *mut i32);
+        let r = domain_wait(tid, code, 0);
         if r > 0 {
             forget_child(r as u32);
         }
         r as i64
     }
     fn wait_block(&self, tid: u32, code: &mut i32) -> i64 {
-        let r = sys::wait_for(tid, code as *mut i32, azos_abi::invoke::WAIT_FOREVER);
+        let r = domain_wait(tid, code, azos_abi::invoke::WAIT_FOREVER);
         if r > 0 {
             forget_child(r as u32);
         }

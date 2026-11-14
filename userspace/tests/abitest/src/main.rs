@@ -176,6 +176,18 @@ fn self_tid() -> isize {
     sys::domain::self_id().map_or_else(|e| -(e.code() as isize), |t| t.raw() as isize)
 }
 
+/// The domain's wait op as the kernel answers it, without blocking (the rows
+/// check its words): `tid` 0 is any child, a null `status` reaps without
+/// reading the code.
+fn domain_wait(tid: u32, status: *mut i32) -> isize {
+    sys::invoke(sys::invoke_abi::DOMAIN_SELF.as_raw(), sys::invoke_abi::DOMAIN_WAIT, [tid as u64, status as u64, 0, 0]).0
+}
+
+/// The subreaper op's word: the mark after `op`, or the negative status.
+fn task_subreaper(op: u64) -> isize {
+    sys::invoke(sys::invoke_abi::DOMAIN_SELF.as_raw(), sys::invoke_abi::DOMAIN_SUBREAPER, [op, 0, 0, 0]).0
+}
+
 /// A plain boolean assertion with no syscall return to show.
 fn expect_true(name: &[u8], ok: bool) {
     report(name, ok, if ok { 0 } else { -1 });
@@ -828,7 +840,7 @@ fn check_endpoint_exchange() {
     let mut status: i32 = -12345;
     let mut got = -1isize;
     for _ in 0..2_000 {
-        got = sys::waitpid(srv as u32, &mut status as *mut i32);
+        got = domain_wait(srv as u32, &mut status as *mut i32);
         if got != -1 { break; }
         sys::sleep(2);
     }
@@ -863,7 +875,7 @@ fn check_process() {
     // `wait()` is NO LONGER a stub, but with no children to reap it still
     // returns -1 — the correct answer, not a failure. The check that it DOES
     // reap a real child lives in `check_wait_reaps_child`.
-    expect_err(b"wait() with no children -> -1 (correct, not a stub)", sys::wait());
+    expect_err(b"wait() with no children -> -1 (correct, not a stub)", domain_wait(0, core::ptr::null_mut()));
 }
 
 // ── Console I/O byte counts ─────────────────────────────────────────────────
@@ -1734,14 +1746,14 @@ fn check_wait_reaps_child() {
     let mut reaped = -1isize;
     let mut deadline = Deadline::in_ms(20_000);
     while !deadline.expired() {
-        reaped = sys::wait();
+        reaped = domain_wait(0, core::ptr::null_mut());
         if reaped > 0 { break; }
         sys::sleep(1);
     }
     expect_eq(b"wait() returns the exited child TID", reaped, pid);
 
     // And a second reap must not invent a child.
-    expect_err(b"wait() does not repeat an already-reaped child", sys::wait());
+    expect_err(b"wait() does not repeat an already-reaped child", domain_wait(0, core::ptr::null_mut()));
 }
 
 /// A child that faults is killed ALONE, and its parent's wait says how it
@@ -1760,7 +1772,7 @@ fn check_fault_kills_only_the_child() {
         let mut reaped = -1isize;
         let mut deadline = Deadline::in_ms(20_000);
         while !deadline.expired() {
-            reaped = sys::wait_status(&mut status as *mut i32);
+            reaped = domain_wait(0, &mut status as *mut i32);
             if reaped > 0 { break; }
             sys::sleep(1);
         }
@@ -1838,7 +1850,7 @@ fn check_ioports() {
         let mut got = -1isize;
         let mut deadline = Deadline::in_ms(20_000);
         while !deadline.expired() {
-            got = sys::waitpid(pid as u32, &mut status as *mut i32);
+            got = domain_wait(pid as u32, &mut status as *mut i32);
             if got > 0 { break; }
             sys::sleep(1);
         }
@@ -1866,7 +1878,7 @@ fn touch_exit_reap(pages: usize) -> (isize, isize) {
     let mut got = -1isize;
     let mut deadline = Deadline::in_ms(20_000);
     while !deadline.expired() {
-        got = sys::waitpid(pid as u32, &mut status as *mut i32);
+        got = domain_wait(pid as u32, &mut status as *mut i32);
         if got > 0 { break; }
         sys::sleep(1);
     }
@@ -1928,7 +1940,7 @@ fn storm_child(code: i32) -> (isize, isize, i32) {
     if pid > 0 {
         let mut deadline = Deadline::in_ms(20_000);
         while !deadline.expired() {
-            got = sys::waitpid(pid as u32, &mut status as *mut i32);
+            got = domain_wait(pid as u32, &mut status as *mut i32);
             if got != -1 { break; }
             sys::sleep(1);
         }
@@ -2073,7 +2085,7 @@ fn check_unreaped_children_are_kept() {
         let mut got = -1isize;
         let mut deadline = Deadline::in_ms(5_000);
         while !deadline.expired() {
-            got = sys::waitpid(kid, &mut status as *mut i32);
+            got = domain_wait(kid, &mut status as *mut i32);
             if got != -1 { break; }
             sys::sleep(1);
         }
@@ -2087,7 +2099,7 @@ fn check_unreaped_children_are_kept() {
         let mut status: i32 = -1;
         let mut deadline = Deadline::in_ms(5_000);
         while !deadline.expired() {
-            if sys::waitpid(again as u32, &mut status as *mut i32) == again {
+            if domain_wait(again as u32, &mut status as *mut i32) == again {
                 again_reaped = status == 0;
                 break;
             }
@@ -2613,8 +2625,8 @@ const ORPHAN_ADOPTED: i32 = 0x5A;
 fn check_orphans() {
     let me = self_tid() as u32;
     expect_eq(b"orphans: the subreaper mark starts clear",
-              sys::task_subreaper(sys::SUBREAPER_GET), 0);
-    expect_eq(b"orphans: an unknown subreaper op is EINVAL", sys::task_subreaper(9), -(sys::Status::Invalid as isize));
+              task_subreaper(azos_abi::syscall_nr::SUBREAPER_GET), 0);
+    expect_eq(b"orphans: an unknown subreaper op is EINVAL", task_subreaper(9), -(sys::Status::Invalid as isize));
 
     // 1. Init adopts.
     // The orphan stays alive once it saw itself adopted, until this task has
@@ -2772,7 +2784,7 @@ fn check_waitpid_targets_one_child() {
     let mut got = -1isize;
     let mut deadline = Deadline::in_ms(20_000);
     while !deadline.expired() {
-        got = sys::waitpid(b as u32, &mut status as *mut i32);
+        got = domain_wait(b as u32, &mut status as *mut i32);
         if got > 0 { break; }
         sys::sleep(1);
     }
@@ -2785,7 +2797,7 @@ fn check_waitpid_targets_one_child() {
     let mut got_a = -1isize;
     let mut deadline = Deadline::in_ms(20_000);
     while !deadline.expired() {
-        got_a = sys::waitpid(a as u32, &mut status_a as *mut i32);
+        got_a = domain_wait(a as u32, &mut status_a as *mut i32);
         if got_a > 0 { break; }
         sys::sleep(1);
     }
@@ -2796,9 +2808,9 @@ fn check_waitpid_targets_one_child() {
     // behaviour rather than an accident — nothing keeps a record of dead
     // children for the distinction to be drawn from.
     expect_eq(b"waitpid(B) after reaping -> ECHILD",
-              sys::waitpid(b as u32, core::ptr::null_mut()), E_CHILD);
+              domain_wait(b as u32, core::ptr::null_mut()), E_CHILD);
     expect_eq(b"waitpid(stranger) -> ECHILD",
-              sys::waitpid(0xFFFF, core::ptr::null_mut()), E_CHILD);
+              domain_wait(0xFFFF, core::ptr::null_mut()), E_CHILD);
 }
 
 /// `wait_status()` reports HOW the child died, not only which one.
@@ -2826,7 +2838,7 @@ fn check_wait_status_reports_the_exit_code() {
     let mut reaped = -1isize;
     let mut deadline = Deadline::in_ms(20_000);
     while !deadline.expired() {
-        reaped = sys::wait_status(&mut status as *mut i32);
+        reaped = domain_wait(0, &mut status as *mut i32);
         if reaped > 0 { break; }
         sys::sleep(1);
     }
@@ -2836,7 +2848,7 @@ fn check_wait_status_reports_the_exit_code() {
     // A null pointer is the documented way to get `wait()`'s behaviour from
     // this number, and must not fault.
     expect_err(b"wait_status(null) with no children -> -1",
-               sys::wait_status(core::ptr::null_mut()));
+               domain_wait(0, core::ptr::null_mut()));
 }
 
 /// `Status::Denied` — the answer for a file bound to no image profile.
@@ -2933,7 +2945,7 @@ fn check_spawn() {
         let mut got = -1isize;
         let mut deadline = Deadline::in_ms(20_000);
         while !deadline.expired() {
-            got = sys::waitpid(child as u32, &mut status as *mut i32);
+            got = domain_wait(child as u32, &mut status as *mut i32);
             // -1 is "still running"; anything else is final.
             if got != -1 { break; }
             sys::sleep(1);
@@ -3355,7 +3367,7 @@ fn check_udp_client_server() {
     expect_eq(b"the reply comes from the server port", port as isize, P_SRV as isize);
 
     sys::close_typed(c as u32);
-    let _ = sys::wait();
+    let _ = domain_wait(0, core::ptr::null_mut());
 
     check_socket_release();
     check_fd_quota();

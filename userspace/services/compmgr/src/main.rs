@@ -28,7 +28,7 @@
 //!
 //! # Waiting
 //!
-//! A child's end is read with `wait_status`, which does not block. The loop
+//! A child's end is read with `domain::reap_any(0)`, which does not block. The loop
 //! reaps every finished child, lets the tree start what is due **once, after
 //! the whole reap** (a session's tasks end together, and the tree must know of
 //! all of their ends before it starts any successor), and sleeps until the
@@ -355,14 +355,9 @@ fn main() -> ! {
     tree.start_all(&mut host);
     loop {
         // Every child that finished.
-        loop {
-            let mut code = 0i32;
-            let tid = sys::wait_status(&mut code as *mut i32);
-            if tid <= 0 {
-                break;
-            }
-            host.release(tid as u32);
-            tree.on_exit(tid as u32, code, &mut host);
+        while let Ok((task, note)) = sys::domain::reap_any(0) {
+            host.release(task.raw());
+            tree.on_exit(task.raw(), note.code(), &mut host);
         }
         tree.tick(&mut host);
         let now = sys::vdso_now_ns();

@@ -310,20 +310,21 @@ impl Job {
             if self.done[i] {
                 continue;
             }
-            let mut st: i32 = 0;
-            let r = sys::waitpid(self.tids[i], &mut st as *mut i32);
-            if r > 0 || r == -(sys::Status::NotChild as isize) {
-                // NotChild: already gone (reaped elsewhere); count it done.
-                self.done[i] = true;
-                if self.doms[i] != 0 {
-                    let _ = sys::close_typed(self.doms[i]);
-                    self.doms[i] = 0;
-                }
-                if i == self.n - 1 {
-                    self.status = if r > 0 { st } else { 127 };
-                }
-                any = true;
+            let st = match sys::domain::wait_task(sys::domain::TaskId::from_raw(self.tids[i]), 0) {
+                Ok(note) => note.code(),
+                // NotHeld: already gone (reaped elsewhere); count it done.
+                Err(sys::call_error::WaitError::NotHeld) => 127,
+                Err(_) => continue,
+            };
+            self.done[i] = true;
+            if self.doms[i] != 0 {
+                let _ = sys::close_typed(self.doms[i]);
+                self.doms[i] = 0;
             }
+            if i == self.n - 1 {
+                self.status = st;
+            }
+            any = true;
         }
         any
     }
@@ -557,20 +558,15 @@ impl Shell {
         // A child nobody waits for (a job given up on, or an
         // orphan of a job, which this shell adopts as a child subreaper):
         // reap it so its notice does not wake every later wait, and say so.
-        let mut st = 0i32;
-        loop {
-            let t = sys::wait_status(&mut st as *mut i32);
-            if t <= 0 {
-                break;
-            }
+        while let Ok((t, st)) = sys::domain::reap_any(0) {
             if !said {
                 out(b"\n");
             }
             out(b"[reaped] tid ");
-            out_num(t as i64);
+            out_num(t.raw() as i64);
             out(b", status ");
             let mut b = [0u8; 21];
-            let n = fmt_status(st, &mut b);
+            let n = fmt_status(st.code(), &mut b);
             out(&b[..n]);
             out(b"\n");
             said = true;
@@ -1346,7 +1342,7 @@ fn main() -> ! {
     // A child subreaper (`DOMAIN_SUBREAPER`), so what a job
     // leaves running when it exits is adopted here and reaped above
     // (`reap_background`), not left with no parent.
-    let _ = sys::task_subreaper(sys::SUBREAPER_SET);
+    let _ = sys::domain::subreaper(sys::domain::Subreaper::Set);
 
     // The terminal: the endpoint the name server lends for `term`, and the
     // server behind it. The name server starts before this shell, but ask

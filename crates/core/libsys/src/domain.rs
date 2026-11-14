@@ -12,8 +12,8 @@ use azos_abi::call_error::{DomainError, SpawnError, WaitError};
 use azos_abi::call_error::StopError;
 use azos_abi::exit_note::ExitNote;
 use azos_abi::cap::{targets::Domain, Cap};
-use azos_abi::invoke::{DOMAIN_EXIT_STATS, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_WAIT};
-use azos_abi::syscall_nr::SYS_SPAWN_EX;
+use azos_abi::invoke::{DOMAIN_EXIT_STATS, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_SUBREAPER, DOMAIN_WAIT};
+use azos_abi::syscall_nr::{SUBREAPER_CLEAR, SUBREAPER_GET, SUBREAPER_SET, SYS_SPAWN_EX};
 #[cfg(not(target_arch = "riscv32"))]
 use azos_abi::syscall_nr::SYS_GETPID;
 use azos_abi::ushell::SpawnReq;
@@ -167,12 +167,58 @@ pub fn stop(task: &Cap<Domain>, how: Stop) -> Result<u32, StopError> {
 /// `Err(Pending)` when it has not ended in time.
 #[inline(always)]
 pub fn wait(child: &Spawned, timeout_ns: u64) -> Result<ExitNote, WaitError> {
+    wait_task(TaskId(child.id), timeout_ns)
+}
+
+/// [`wait`] for a child known by its id: one started with `spawn_ex`, or an
+/// orphan this task adopted as a subreaper.
+#[inline(always)]
+pub fn wait_task(child: TaskId, timeout_ns: u64) -> Result<ExitNote, WaitError> {
     let mut code = 0i32;
-    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [child.id as u64, &mut code as *mut i32 as u64, timeout_ns, 0]).0;
+    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [child.0 as u64, &mut code as *mut i32 as u64, timeout_ns, 0]).0;
     if r <= 0 {
         return Err(wait_error(r));
     }
     ExitNote::from_code(code).ok_or(WaitError::Invalid)
+}
+
+/// Reap whichever child ended first, waiting at most `timeout_ns` (as
+/// [`wait`]): its id and how it ended. `Err(Pending)` when none ended in time,
+/// `Err(NotHeld)` when this task has no child to wait for.
+#[inline(always)]
+pub fn reap_any(timeout_ns: u64) -> Result<(TaskId, ExitNote), WaitError> {
+    let mut code = 0i32;
+    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [0, &mut code as *mut i32 as u64, timeout_ns, 0]).0;
+    if r <= 0 {
+        return Err(wait_error(r));
+    }
+    Ok((TaskId(r as u32), ExitNote::from_code(code).ok_or(WaitError::Invalid)?))
+}
+
+/// Whether this task adopts its orphaned descendants (the subreaper mark):
+/// [`subreaper`] sets, clears or reads it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Subreaper {
+    Get,
+    Set,
+    Clear,
+}
+
+/// The subreaper mark after `op`. A marked task is where its orphaned
+/// descendants go, so [`reap_any`] and [`wait_task`] reach them.
+#[inline(always)]
+pub fn subreaper(op: Subreaper) -> Result<bool, DomainError> {
+    let w = match op {
+        Subreaper::Get => SUBREAPER_GET,
+        Subreaper::Set => SUBREAPER_SET,
+        Subreaper::Clear => SUBREAPER_CLEAR,
+    };
+    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_SUBREAPER, [w, 0, 0, 0]).0;
+    if r >= 0 {
+        Ok(r != 0)
+    } else {
+        Err(domain_error(r))
+    }
 }
 
 /// Narrow what this Domain may ask of the kernel to `mask`

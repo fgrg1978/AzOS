@@ -141,14 +141,22 @@ fn forget_child(pid: pid_t) {
 
 // ── wait ─────────────────────────────────────────────────────────────────────
 
+/// The domain's wait op, not blocking: the child's id, `-1` while it runs, or
+/// the status of a child that can never answer (`tid` 0: any child). The pid
+/// table is this library's, so the word stays here.
+fn domain_wait(tid: u32, code: &mut i32) -> isize {
+    use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_WAIT};
+    azos_libsys::invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [tid as u64, code as *mut i32 as u64, 0, 0]).0
+}
+
 pub(crate) fn waitpid(pid: pid_t, stat_loc: Option<crate::out::Out<c_int>>, options: c_int) -> Result<pid_t> {
     let mut stat_loc = stat_loc;
     loop {
         let mut code = 0i32;
         let r = if pid > 0 {
-            azos_libsys::waitpid(pid as u32, &mut code)
+            domain_wait(pid as u32, &mut code)
         } else if pid == -1 {
-            azos_libsys::wait_status(&mut code)
+            domain_wait(0, &mut code)
         } else {
             // A process group is not a native object.
             return Err(Errno(ECHILD));

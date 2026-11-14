@@ -184,8 +184,13 @@ pub fn reap_by_tid(pid: isize) -> (isize, i32) {
     let mut got = -1isize;
     let mut deadline = Deadline::in_ms(20_000);
     while !deadline.expired() {
-        got = sys::waitpid(pid as u32, &mut st as *mut i32);
-        if got > 0 { break; }
+        match sys::domain::wait_task(sys::domain::TaskId::from_raw(pid as u32), 0) {
+            Ok(code) => {
+                (got, st) = (pid, code.code());
+                break;
+            }
+            Err(e) => got = -(e.code() as isize),
+        }
         sys::sleep(1);
     }
     (got, st)

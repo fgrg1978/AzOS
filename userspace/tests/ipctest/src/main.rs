@@ -2535,7 +2535,8 @@ fn phase_r_server() -> ! {
     let deadline = ms_deadline(WAIT_MS);
     let mut status: i32 = -1;
     while sys::uptime() < deadline {
-        if sys::waitpid(cp as u32, &mut status as *mut i32) == cp {
+        if let Ok(code) = sys::domain::wait_task(sys::domain::TaskId::from_raw(cp as u32), 0) {
+            status = code.code();
             break;
         }
         sys::sleep(5);
@@ -2653,10 +2654,9 @@ fn phase_r() {
 /// Reap `cp`, polling on the clock; its exit status, or `None` past `ms`.
 fn reap_within(cp: u32, ms: u32) -> Option<i32> {
     let deadline = ms_deadline(ms);
-    let mut status: i32 = -1;
     while sys::uptime() < deadline {
-        if sys::waitpid(cp, &mut status as *mut i32) == cp as isize {
-            return Some(status);
+        if let Ok(code) = sys::domain::wait_task(sys::domain::TaskId::from_raw(cp), 0) {
+            return Some(code.code());
         }
         sys::sleep(5);
     }

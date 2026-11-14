@@ -1388,65 +1388,6 @@ pub fn futex_wake(addr: &core::sync::atomic::AtomicU32, n: u32) -> isize {
 
 pub use azos_abi::sensor_sample::{sample_is_fresh_ns, SENSOR_SAMPLE_FLAG_SYNTHETIC};
 
-/// Reap one finished child. Returns its TID, or `-1` if none has finished.
-///
-/// **`WNOHANG` semantics, not POSIX `wait`: this does NOT block.** `-1` means
-/// "no child has finished yet", not "error" and not "you have no children" —
-/// the caller polls, typically with [`yield_now`] in between.
-///
-/// **The doc that stood here was false.** It read
-/// "Unimplemented in the kernel. `sys_wait` (`handlers.rs::sys_wait`) is
-/// `-1  // Phase 8+`. Always returns `-1`." Every part of that was wrong: the
-/// handler (`handlers.rs::sys_wait`) calls `azos_sched::take_exit_note`,
-/// and it returns the finished child's TID. It was implemented earlier
-/// and this comment — the one a ring-3 programmer actually reads — was left
-/// describing the stub. `userspace/bench/vsbench/src/bench_core.rs` still carries
-/// the same stale claim in `fork_exit`'s doc, and says the lane should take
-/// the reap back in now that `wait` exists.
-///
-/// **It does not report HOW the child died**, only which one did. The kernel
-/// records the exit code (`note_exit` stores it in the exit-note table) and
-/// this call discards it. Use [`wait_status`] when the difference between a
-/// clean exit and an abort matters — on a machine built with
-/// `panic = "abort"`, that difference is "the task finished" versus "the task
-/// panicked", which is not a distinction a supervisor can afford to lose.
-pub fn wait() -> isize {
-    domain_op(invoke_abi::DOMAIN_WAIT, [0, 0, 0, 0])
-}
-
-/// Reap ONE named child and learn its exit code.
-///
-/// Returns the child's TID; `-1` if that child is still running; `NotChild`
-/// (-10) if it is not a child of this task or was already reaped; `Fault`
-/// if `status` is unwritable. Pass a null `status` to reap without reading the
-/// code.
-///
-/// **`-1` and `NotChild` are different, and the difference is what makes a poll
-/// terminate.** [`wait`] and [`wait_status`] return the FIRST finished child,
-/// so a parent with several must consume and discard its other children's
-/// notices to find the one it cares about. Here `-1` means "not yet, poll
-/// again" and `NotChild` means "this will never answer".
-pub fn waitpid(child_tid: u32, status: *mut i32) -> isize {
-    domain_op(invoke_abi::DOMAIN_WAIT, [child_tid as u64, status as u64, 0, 0])
-}
-
-/// [`waitpid`] that sleeps until the child ends, at most `timeout_ns`
-/// nanoseconds (`invoke_abi::WAIT_FOREVER`: no limit); `0` child: any child.
-/// `-1` when none ended in time, `NotChild` when none could, `Interrupted` when
-/// this task is asked to stop.
-pub fn wait_for(child_tid: u32, status: *mut i32, timeout_ns: u64) -> isize {
-    domain_op(invoke_abi::DOMAIN_WAIT, [child_tid as u64, status as u64, timeout_ns, 0])
-}
-
-/// The caller's child-subreaper mark (the subreaper op): `op` is
-/// `azos_abi::syscall_nr::SUBREAPER_{GET,SET,CLEAR}`. Returns the mark
-/// afterwards (0 or 1), or `Invalid` (-22) for another `op`. A marked task
-/// adopts its orphaned descendants (their `waitpid` and task-list parent).
-pub fn task_subreaper(op: u64) -> isize {
-    invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_SUBREAPER, [op, 0, 0, 0]).0
-}
-
-pub use azos_abi::syscall_nr::{SUBREAPER_CLEAR, SUBREAPER_GET, SUBREAPER_SET};
 
 /// The second-argument value on which a `syscall-abi-canary` kernel flips a
 /// callee-saved bit on the native syscall exit (abitest's `sysabi:` check).
@@ -1458,29 +1399,6 @@ pub use azos_abi::syscall_nr::{
     EXIT_STAT_NOTICE_DROPS, EXIT_STAT_NOTICE_REFUSALS,
     EXIT_STAT_REUSE_TEARDOWNS,
 };
-
-/// Reap one finished child AND learn its exit code.
-///
-/// Writes the child's exit code as an `i32` to `status` and returns the
-/// child's TID; returns `-1` without writing when no child has finished.
-/// Pass a null `status` to behave exactly like [`wait`].
-///
-/// # Why a second syscall instead of an argument on the first
-///
-/// `DOMAIN_WAIT` takes no arguments today, and `syscall0` does not set `a0` — so
-/// giving it an out-pointer would have the kernel read whatever the register
-/// happened to hold for every existing caller, and write through it. A new
-/// number cannot break a caller that does not use it.
-///
-/// # Why not pack both into the return value
-///
-/// `(code << 32) | tid` fits, and it makes `-1` ambiguous the moment a child
-/// exits with a code whose sign bit lands wrong. The error path of a reaping
-/// call is not a place to introduce an encoding that has to be decoded
-/// correctly to notice.
-pub fn wait_status(status: *mut i32) -> isize {
-    domain_op(invoke_abi::DOMAIN_WAIT, [0, status as u64, 0, 0])
-}
 
 // ---------------------------------------------------------------------------
 //  Page size

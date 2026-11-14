@@ -288,7 +288,7 @@ impl Proc for AzosAbi {
             tid if tid > 0 => tid,
             e => return Err(e as i64),
         };
-        // `sys::waitpid`, not `sys::wait` — and that is what makes this lane
+        // A wait for this child, not for any — and that is what makes this lane
         // and the Linux one the same operation.
         //
         // `wait` returns the FIRST finished child of this task, so the version
@@ -303,11 +303,11 @@ impl Proc for AzosAbi {
         // ours or was already reaped, and no amount of polling changes that —
         // so an unexpected `NotChild` is reported rather than spun on.
         for _ in 0..POLL_BOUND {
-            let r = sys::waitpid(child as u32, core::ptr::null_mut());
-            if r == child {
+            let r = sys::domain::wait_task(sys::domain::TaskId::from_raw(child as u32), 0);
+            if r.is_ok() {
                 return Ok(());
             }
-            if r == -(sys::Status::NotChild as isize) {
+            if r == Err(sys::call_error::WaitError::NotHeld) {
                 // Once reachable when the notice was evicted:
                 // `note_exit`'s table held 32 entries and dropped the OLDEST
                 // when full, and the lane above left N_PROC unreaped.
@@ -364,13 +364,12 @@ impl Shell for AzosAbi {
         }
         // Targeted, polled, and a SLEEP between looks (`SPAWN_NAP_NS`): the
         // child runs below this task's priority.
-        let mut status = -1i32;
         for _ in 0..POLL_BOUND {
-            let r = sys::waitpid(child as u32, &mut status as *mut i32);
-            if r == child {
-                return if status == 0 { Ok(()) } else { Err(-2005) };
+            let r = sys::domain::wait_task(sys::domain::TaskId::from_raw(child as u32), 0);
+            if let Ok(status) = r {
+                return if status.is_success() { Ok(()) } else { Err(-2005) };
             }
-            if r == -(sys::Status::NotChild as isize) {
+            if r == Err(sys::call_error::WaitError::NotHeld) {
                 return Err(-2003);
             }
             let _ = sys::time::sleep_until(sys::vdso_now_ns() + SPAWN_NAP_NS);

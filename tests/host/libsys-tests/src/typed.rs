@@ -316,6 +316,37 @@ mod tests {
         assert_eq!(c[5].1[4], azos_abi::invoke::WAIT_FOREVER);
     }
 
+    /// Any child: the id comes back with its exit note, typed; none ended is
+    /// `Pending`, none to wait for `NotHeld`. A task waited by its id is
+    /// named in `w0`.
+    #[test]
+    fn a_reap_of_any_child_answers_its_id_and_code() {
+        kernel(&[41, -1, -(Status::NotChild as isize), 41]);
+        set(|k| k.exit_code = 9);
+        assert_eq!(domain::reap_any(0).map(|(t, n)| (t.raw(), n)), Ok((41, azos_abi::exit_note::ExitNote::Exited(9))));
+        assert_eq!(domain::reap_any(0), Err(WaitError::Pending));
+        assert_eq!(domain::reap_any(0), Err(WaitError::NotHeld));
+        assert_eq!(domain::wait_task(domain::TaskId::from_raw(41), 0), Ok(azos_abi::exit_note::ExitNote::Exited(9)));
+        let c = calls();
+        assert_eq!((c[0].1[1], c[0].1[2]), (DOMAIN_WAIT as u64, 0));
+        assert_eq!(c[3].1[2], 41);
+    }
+
+    /// The subreaper mark is read back as a bool after each op; the op word is
+    /// the ABI's.
+    #[test]
+    fn the_subreaper_mark_is_set_cleared_and_read() {
+        use azos_abi::invoke::DOMAIN_SUBREAPER;
+        kernel(&[1, 0, 0, -(Status::Denied as isize)]);
+        assert_eq!(domain::subreaper(domain::Subreaper::Set), Ok(true));
+        assert_eq!(domain::subreaper(domain::Subreaper::Clear), Ok(false));
+        assert_eq!(domain::subreaper(domain::Subreaper::Get), Ok(false));
+        assert_eq!(domain::subreaper(domain::Subreaper::Get), Err(DomainError::Denied));
+        let words: Vec<(u64, u64)> = calls().iter().map(|c| (c.1[1], c.1[2])).collect();
+        let op = DOMAIN_SUBREAPER as u64;
+        assert_eq!(words, [(op, SUBREAPER_SET), (op, SUBREAPER_CLEAR), (op, SUBREAPER_GET), (op, SUBREAPER_GET)]);
+    }
+
     #[test]
     fn a_pledge_answers_the_mask_in_force() {
         kernel(&[0x0100_0003, -(Status::Denied as isize)]);
