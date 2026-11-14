@@ -107,6 +107,38 @@ pub enum ParseError {
     TooManyEnergyEntries,
 }
 
+impl ParseError {
+    /// The error as one number for a record (`azos_pkg::Refusal::code` carries
+    /// it in its step's value): bits 16..24 the error, bits 0..16 the error's
+    /// own value. The numbers are fixed; a new error takes the next one.
+    pub const fn code(&self) -> u32 {
+        let (error, value): (u32, u32) = match *self {
+            ParseError::UnterminatedSection => (1, 0),
+            ParseError::UnknownSection => (2, 0),
+            ParseError::MissingEquals => (3, 0),
+            ParseError::BadValue => (4, 0),
+            ParseError::TypeMismatch => (5, 0),
+            ParseError::UnknownField => (6, 0),
+            ParseError::UnterminatedString => (7, 0),
+            ParseError::UnterminatedInlineTable => (8, 0),
+            ParseError::UnterminatedArray => (9, 0),
+            ParseError::MissingField => (10, 0),
+            ParseError::TooManyInlineFields => (11, 0),
+            ParseError::TooManyCapsPerTask => (12, 0),
+            ParseError::UnknownEnumValue => (13, 0),
+            ParseError::NameTooLong => (14, 0),
+            ParseError::Unsupported => (15, 0),
+            ParseError::Admission(_) => (16, 0),
+            ParseError::MotorWriteConflict => (17, 0),
+            ParseError::UnsupportedFormat => (18, 0),
+            ParseError::FieldNeedsFormat => (19, 0),
+            ParseError::LeaseKeysOff => (20, 0),
+            ParseError::TooManyEnergyEntries => (21, 0),
+        };
+        error << 16 | value
+    }
+}
+
 /// The CAPS.TOML formats this parser reads. A file with no `format = N`
 /// line before its first section is format 1 (every older topology).
 /// Format 2 adds the task key `restart`; format 3

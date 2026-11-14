@@ -199,7 +199,8 @@ impl Refusal {
     /// 7 hardware, 8 ABI, 9 interface level, 10 foreign section, 11 rows,
     /// 12 rows and images, 13 warrants, 14 real time, 15 frames, 16
     /// admission, 17 imports, 18 epoch, 19 boot admission, 20 unconfirmed trial, 21 volume, 22 repository index, 23 upgrade, 24 floor quota, 25 receives, 26 auditor), bits 0..24 the step's own value (the algorithm id, the
-    /// image or interface index, the row, the grant).
+    /// image or interface index, the row, the grant; for the rows, the parse error's
+    /// own code, `azos_topology::ParseError::code`).
     pub const fn code(&self) -> u64 {
         let (step, low) = match *self {
             Refusal::Container(_) => (1u64, 0u64),
@@ -212,7 +213,7 @@ impl Refusal {
             Refusal::Abi { wanted, .. } => (8, wanted as u64 & 0xFF_FFFF),
             Refusal::Api(i) => (9, i as u64),
             Refusal::ForeignSection => (10, 0),
-            Refusal::Rows(_) => (11, 0),
+            Refusal::Rows(e) => (11, if cfg!(feature = "pkg-rows-reason-canary") { 0 } else { e.code() as u64 }),
             Refusal::RowsImages => (12, 0),
             Refusal::OutsideWarrants { row, grant } => (13, (row as u64) << 12 | (grant as u64 & 0xFFF)),
             Refusal::RealTime(r) => (14, r as u64),

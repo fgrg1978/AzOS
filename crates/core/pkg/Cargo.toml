@@ -18,6 +18,8 @@ azos_devif = { path = "../devif" }
 # Canaries of the host suite and the gate; never in a shipped build.
 # Skips the signature check: a package with a forged signature is installed.
 pkg-verify-skip-canary = []
+# Step 11 (the rows) carries no reason: every parse error of the rows has one code.
+pkg-rows-reason-canary = []
 # Skips the signer lookup: a package signed by a key the device does not admit
 # is installed (under no ceiling at all).
 pkg-signer-canary = []

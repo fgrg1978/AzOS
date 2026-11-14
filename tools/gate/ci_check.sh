@@ -13956,6 +13956,10 @@ host_job host_canary_row "pkg: topology device floor canary" pkg-tests pkg-topol
     an_older_or_foreign_topology_is_not_read_as_the_devices
 host_job host_canary_row "pkg: unrecorded refusal canary" pkg-tests pkg-unrecorded-canary \
     a_refusal_the_journal_could_not_record_is_flagged_unrecorded
+# A refusal at the rows carries the parse error's code under step 11
+# (azos_topology::ParseError::code); the canary carries none.
+host_job host_canary_row "pkg: rows refusal reason canary" pkg-tests pkg-rows-reason-canary \
+    a_refusal_at_the_rows_carries_the_parse_error
 # rpc-hello-*-canary: `Rpc::on_hello` leaves out one of its checks before the key
 # agreement (rate per peer, size, the nonce already answered) or one bound of its log.
 host_job host_canary_row "rpc: hello rate canary" rpc-tests rpc-hello-rate-canary \

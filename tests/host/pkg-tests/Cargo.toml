@@ -36,6 +36,7 @@ description = "Host-side tests for signed application packages (crates/core/pkg)
 default = ["dev-key"]
 dev-key = ["azos_topology/dev-key"]
 pkg-verify-skip-canary = ["azos_pkg/pkg-verify-skip-canary"]
+pkg-rows-reason-canary = ["azos_pkg/pkg-rows-reason-canary"]
 pkg-signer-canary = ["azos_pkg/pkg-signer-canary"]
 pkg-image-canary = ["azos_pkg/pkg-image-canary"]
 pkg-import-canary = ["azos_pkg/pkg-import-canary"]

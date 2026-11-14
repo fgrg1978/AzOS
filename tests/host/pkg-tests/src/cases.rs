@@ -355,6 +355,40 @@ fn rows_and_images_correspond_one_to_one() {
     assert_eq!(install(&build(&s, &author()), &d), Err(Refusal::RowsImages), "no row at all");
 }
 
+/// A refusal at the rows carries why they did not parse, as the other steps
+/// carry their own value: every parse error has its own code under step 11,
+/// and a package whose rows name a format newer than this reader's says so.
+///
+/// **Canary.** `pkg-rows-reason-canary`: step 11 carries no reason, red on
+/// "step 11 carries the parse error's code".
+#[test]
+fn a_refusal_at_the_rows_carries_the_parse_error() {
+    use azos_topology::ParseError as E;
+    let all = [
+        E::UnterminatedSection, E::UnknownSection, E::MissingEquals, E::BadValue, E::TypeMismatch,
+        E::UnknownField, E::UnterminatedString, E::UnterminatedInlineTable, E::UnterminatedArray,
+        E::MissingField, E::TooManyInlineFields, E::TooManyCapsPerTask, E::UnknownEnumValue, E::NameTooLong,
+        E::Unsupported, E::Admission(AdmissionError::DuplicateTask), E::MotorWriteConflict,
+        E::UnsupportedFormat, E::FieldNeedsFormat, E::LeaseKeysOff, E::TooManyEnergyEntries,
+    ];
+    let codes: Vec<u64> = all.iter().map(|&e| Refusal::Rows(e).code()).collect();
+    for (e, c) in all.iter().zip(&codes) {
+        assert_eq!(c >> 24, 11, "{e:?} is not step 11");
+        assert_eq!(c & 0xFF_FFFF, e.code() as u64, "{e:?}: step 11 carries the parse error's code");
+    }
+    let mut seen = codes.clone();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), all.len(), "two parse errors of the rows share a code: {codes:x?}");
+
+    let d = dev();
+    let mut s = Spec::acme();
+    s.rows = format!("format = {}\n{}", azos_topology::parser::CAPS_FORMAT_MAX + 1, s.rows);
+    let newer = install(&build(&s, &author()), &d);
+    assert_eq!(newer, Err(Refusal::Rows(E::UnsupportedFormat)));
+    assert_eq!(newer.unwrap_err().code(), 11 << 24 | E::UnsupportedFormat.code() as u64);
+}
+
 /// A package cannot replace a row of the device, nor install twice.
 #[test]
 fn a_package_cannot_replace_a_row() {
