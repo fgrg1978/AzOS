@@ -11,11 +11,14 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 pub const UNRESOLVED: u32 = 0;
 /// A CPU whose hart has no S-mode context (the JH7110's S7 monitor core).
 pub const NO_CONTEXT: u32 = u32::MAX;
-const EMPTY: u64 = u64::MAX;
+/// An unused pair (0, so the table is zero-initialised); a used one carries
+/// [`USED`].
+const EMPTY: u64 = 0;
+const USED: u64 = 1 << 16;
 
 /// `H` harts of the device tree's map, `C` logical CPUs of the cache.
 pub struct ContextMap<const H: usize, const C: usize> {
-    /// `(hart id << 32) | context`, [`EMPTY`] past the last pair.
+    /// `(hart id << 32) | USED | context`, [`EMPTY`] past the last pair.
     pairs: [AtomicU64; H],
     /// Whether [`Self::configure`] gave a map.
     configured: AtomicBool,
@@ -37,7 +40,7 @@ impl<const H: usize, const C: usize> ContextMap<H, C> {
     /// cached context.
     pub fn configure(&self, s_contexts: &[(u32, u16)]) {
         for (slot, &(hart, ctx)) in self.pairs.iter().zip(s_contexts) {
-            let word = if cfg!(feature = "plic-context-map-canary") { EMPTY } else { (hart as u64) << 32 | ctx as u64 };
+            let word = if cfg!(feature = "plic-context-map-canary") { EMPTY } else { (hart as u64) << 32 | USED | ctx as u64 };
             slot.store(word, Ordering::Relaxed);
         }
         for slot in self.pairs.iter().skip(s_contexts.len()) {

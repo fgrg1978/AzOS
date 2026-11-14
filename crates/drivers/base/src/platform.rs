@@ -40,7 +40,7 @@ pub mod hw {
     /// `mtime` timer frequency reported by the hardware (Hz).
     pub const TIMER_FREQ:  u64   = azos_limits::TIMER_FREQ as u64;   // Kconfig TIMER_FREQ (V2.6): 10 MHz default under BOARD_QEMU
     /// Maximum usable CPU cores.
-    pub const NUM_CPUS:    usize = 4;
+    pub const NUM_CPUS:    usize = azos_limits::NR_CPUS;
     /// Physical RAM base (below OpenSBI): Kconfig RISCV_DRAM_BASE, the
     /// address the image is linked for.
     pub const RAM_BASE:    usize = azos_limits::RISCV_DRAM_BASE;

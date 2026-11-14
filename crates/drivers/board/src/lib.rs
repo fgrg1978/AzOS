@@ -11,6 +11,7 @@
 #![no_std]
 
 use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 pub mod dtb;
@@ -125,12 +126,13 @@ const EMPTY: u8 = 0;
 const WRITING: u8 = 1;
 const PUBLISHED: u8 = 2;
 
-struct Cell(UnsafeCell<Board>);
+struct Cell(UnsafeCell<MaybeUninit<Board>>);
 // SAFETY: written once, by the one caller that moves STATE from EMPTY to
 // WRITING, and read only after STATE is PUBLISHED (Release/Acquire).
 unsafe impl Sync for Cell {}
 
-static BOARD: Cell = Cell(UnsafeCell::new(Board::NONE));
+/// Zeroed (no initialised image in the kernel's data) until [`publish`].
+static BOARD: Cell = Cell(UnsafeCell::new(MaybeUninit::zeroed()));
 static STATE: AtomicU8 = AtomicU8::new(EMPTY);
 
 /// Publish the board. Once, on the boot CPU, before any driver binds; a
@@ -141,7 +143,7 @@ pub fn publish(b: Board) -> Result<&'static Board, Board> {
     }
     // SAFETY: this caller alone moved STATE out of EMPTY; no reader looks
     // before PUBLISHED.
-    unsafe { *BOARD.0.get() = b };
+    unsafe { (*BOARD.0.get()).write(b) };
     STATE.store(PUBLISHED, Ordering::Release);
     Ok(board())
 }
@@ -152,6 +154,6 @@ pub fn board() -> &'static Board {
     if STATE.load(Ordering::Acquire) != PUBLISHED {
         return &Board::NONE;
     }
-    // SAFETY: PUBLISHED: written once and never again.
-    unsafe { &*BOARD.0.get() }
+    // SAFETY: PUBLISHED: written once, initialised, and never again.
+    unsafe { (*BOARD.0.get()).assume_init_ref() }
 }
