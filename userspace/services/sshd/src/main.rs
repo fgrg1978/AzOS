@@ -633,8 +633,6 @@ impl Runner for Spawner {
                 _ => "could not start",
             });
         }
-        let _ = sys::pipe::set_nonblock(stdin[1], true);
-        let _ = sys::pipe::set_nonblock(stdout[0], true);
         self.release();
         self.tid = tid as u32;
         self.domain = r.domain_cap;
@@ -647,11 +645,11 @@ impl Runner for Spawner {
 
     fn write_stdin(&mut self, data: &[u8]) -> usize {
         let Some(t) = self.stdin else { return data.len() };
-        match sys::pipe::write(t, data) {
-            n if n > 0 => n as usize,
+        match sys::pipe::try_write(t, data) {
+            Ok(n) if n > 0 => n,
             // A full pipe: try again. Anything else (the command has gone, or
             // closed its input): the bytes have nowhere to go.
-            r if r == -(sys::Status::Again as isize) => 0,
+            Err(sys::call_error::IoError::Again) => 0,
             _ => data.len(),
         }
     }
@@ -664,11 +662,11 @@ impl Runner for Spawner {
 
     fn read_output(&mut self, buf: &mut [u8]) -> Read {
         let Some(t) = self.stdout else { return Read::Eof };
-        match sys::pipe::read(t, buf) {
-            n if n > 0 => Read::Data(n as usize),
-            0 => Read::Eof,
-            r if r == -(sys::Status::Again as isize) => Read::Empty,
-            _ => Read::Eof,
+        match sys::pipe::try_read(t, buf) {
+            Ok(0) => Read::Eof,
+            Ok(n) => Read::Data(n),
+            Err(sys::call_error::IoError::Again) => Read::Empty,
+            Err(_) => Read::Eof,
         }
     }
 

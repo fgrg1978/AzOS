@@ -38,7 +38,7 @@ use core::{
 };
 
 use super::{
-    check, errno_of, nosys, read_check,
+    check, errno_of, io_check, nosys, read_check,
     fdtab::{self, Kind, OpenFile, STDIN_STREAM},
     pure::{self, DirEntry},
 };
@@ -277,7 +277,9 @@ pub(crate) fn read(fd: c_int, buf: &mut [u8]) -> Result<usize> {
         Kind::Console if f.handle == STDIN_STREAM => {
             check(azos_libsys::console_wait(n, azos_libsys::CONSOLE_WAIT_FOREVER))
         }
-        Kind::File | Kind::Pipe => read_check(azos_libsys::file_read_typed(f.handle, n)),
+        Kind::File => read_check(azos_libsys::file_read_typed(f.handle, n)),
+        Kind::Pipe if f.nonblocking() => io_check(azos_libsys::pipe::try_read(f.handle, n)),
+        Kind::Pipe => io_check(azos_libsys::pipe::read(f.handle, n)),
         Kind::Dir => Err(Errno(EISDIR)),
         Kind::Console => Err(Errno(EBADF)),
     }
@@ -292,12 +294,14 @@ pub(crate) fn write(fd: c_int, buf: &[u8]) -> Result<usize> {
     while done < buf.len() {
         let chunk = &buf[done..buf.len().min(done + CHUNK)];
         let r = match f.kind {
-            Kind::Console if f.handle != STDIN_STREAM => azos_libsys::console_write(f.handle as u64, chunk),
-            Kind::File | Kind::Pipe => azos_libsys::file_write_typed(f.handle, chunk),
+            Kind::Console if f.handle != STDIN_STREAM => check(azos_libsys::console_write(f.handle as u64, chunk)),
+            Kind::File => check(azos_libsys::file_write_typed(f.handle, chunk)),
+            Kind::Pipe if f.nonblocking() => io_check(azos_libsys::pipe::try_write(f.handle, chunk)),
+            Kind::Pipe => io_check(azos_libsys::pipe::write(f.handle, chunk)),
             Kind::Dir => return Err(Errno(EISDIR)),
             Kind::Console => return Err(Errno(EBADF)),
         };
-        match check(r) {
+        match r {
             Ok(0) => break,
             Ok(n) => done += n,
             // A partial transfer is a success; the error is for the next call.

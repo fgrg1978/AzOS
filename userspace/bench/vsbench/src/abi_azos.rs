@@ -342,6 +342,11 @@ extern "C" fn fork_gate_entry() -> ! {
 }
 
 /// Register [`fork_gate_entry`] once.
+/// A typed pipe transfer as the lane's word: the count, or the negative status.
+fn io_word(r: Result<usize, sys::call_error::IoError>) -> isize {
+    r.map_or_else(|e| -(e.code() as isize), |n| n as isize)
+}
+
 fn fork_gate() {
     static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
     if !DONE.swap(true, core::sync::atomic::Ordering::Relaxed) {
@@ -386,16 +391,16 @@ impl Shell for AzosAbi {
         // tokens, read and written with no kernel entry.
         match sys::pipe::create() {
             Ok(ends) => Ok((ends[0] as u64, ends[1] as u64)),
-            Err(e) => Err(e as i64),
+            Err(e) => Err(-(e.code() as i64)),
         }
     }
 
     fn pipe_rw(&self, r: u64, w: u64, buf: &mut [u8]) -> Result<(), i64> {
-        let n = sys::write(w, buf);
+        let n = io_word(sys::pipe::write(w as u32, buf));
         if n != buf.len() as isize {
             return Err(n as i64);
         }
-        let m = sys::read(r, buf);
+        let m = io_word(sys::pipe::read(r as u32, buf));
         if m != buf.len() as isize {
             return Err(m as i64);
         }
@@ -407,9 +412,9 @@ impl Shell for AzosAbi {
         let _ = sys::pipe::close(w as u32);
     }
 
-    fn fd_read(&self, fd: u64, buf: &mut [u8]) -> isize { sys::read(fd, buf) }
+    fn fd_read(&self, fd: u64, buf: &mut [u8]) -> isize { io_word(sys::pipe::read(fd as u32, buf)) }
 
-    fn fd_write(&self, fd: u64, buf: &[u8]) -> isize { sys::write(fd, buf) }
+    fn fd_write(&self, fd: u64, buf: &[u8]) -> isize { io_word(sys::pipe::write(fd as u32, buf)) }
 
     fn fd_close(&self, fd: u64) { let _ = sys::pipe::close(fd as u32); }
 

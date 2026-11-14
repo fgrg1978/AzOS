@@ -20,7 +20,7 @@
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
-use super::{check, errno_of, pure::DirEntry};
+use super::{errno_code, pure::DirEntry};
 use crate::{
     error::{Errno, Result},
     header::{
@@ -103,6 +103,12 @@ impl OpenFile {
     /// The handle left this process (moved into a child): do not close it.
     pub(crate) fn mark_gone(&self) {
         self.gone.store(true, Ordering::Release);
+    }
+
+    /// Does a read or write of this description return at once instead of
+    /// waiting (`O_NONBLOCK`)?
+    pub(crate) fn nonblocking(&self) -> bool {
+        self.status.load(Ordering::Relaxed) & O_NONBLOCK != 0
     }
 
     /// Can this description be read / written, by its access mode?
@@ -191,15 +197,12 @@ pub(crate) fn fcntl(fd: c_int, cmd: c_int, arg: c_ulonglong) -> Result<c_int> {
         }
         F_GETFL => Ok(get(fd)?.status.load(Ordering::Relaxed)),
         F_SETFL => {
-            // Only the flags that can change after open.
+            // Only the flags that can change after open. `O_NONBLOCK` is the
+            // description's, which dup shares: a pipe read or write picks its
+            // call by it.
             let f = get(fd)?;
             let keep = f.status.load(Ordering::Relaxed) & !(O_APPEND | O_NONBLOCK);
             f.status.store(keep | (arg as c_int & (O_APPEND | O_NONBLOCK)), Ordering::Relaxed);
-            // A pipe end's non-blocking mode is read by the pipe itself on
-            // every call (it is a flag of the description, which dup shares).
-            if f.kind == Kind::Pipe {
-                check(azos_libsys::pipe::set_nonblock(f.handle, arg as c_int & O_NONBLOCK != 0))?;
-            }
             Ok(0)
         }
         _ => Err(Errno(EINVAL)),
@@ -210,14 +213,9 @@ pub(crate) fn pipe2(mut fildes: Out<[c_int; 2]>, flags: c_int) -> Result<()> {
     // A pipe is a byte ring in a shared region this process maps (`libsys`'s
     // `pipe` module); each end is a token, shared by `dup`, and its last close
     // gives the end up.
-    let ends = azos_libsys::pipe::create().map_err(errno_of)?;
+    let ends = azos_libsys::pipe::create().map_err(|e| errno_code(e.code()))?;
     let cloexec = flags & O_CLOEXEC != 0;
     let status = flags & O_NONBLOCK;
-    if status != 0 {
-        for t in ends {
-            let _ = azos_libsys::pipe::set_nonblock(t, true);
-        }
-    }
     let r = match install(OpenFile::new(Kind::Pipe, ends[0], None, O_RDONLY | status), cloexec, 0) {
         Ok(r) => r,
         Err(e) => {

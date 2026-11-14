@@ -47,7 +47,8 @@ mod tests {
         unmapped: Vec<(u64, u64)>,
         /// A write to a pipe answers `-EPIPE` (no reader left).
         broken_pipes: bool,
-        /// `handle_set_nonblock` calls, in order.
+        /// The pipe calls, in order: the end and whether the call was not to
+        /// wait.
         nonblock: Vec<(u32, bool)>,
         /// `resume_with_thread_pointer`: what a failed create answers (0: the
         /// resume happens, modelled as a panic, the call not returning), and
@@ -200,10 +201,15 @@ mod tests {
             // shared region; the runtime's tokens are not capabilities).
             CapHandle::from_raw(h).kind() == ty::SHM.raw()
         }
-        fn handle_set_nonblock(&self, h: u32, on: bool) {
-            self.0.borrow_mut().nonblock.push((h, on));
+        fn pipe_read(&self, h: u32, buf: &mut [u8], nonblock: bool) -> i64 {
+            self.0.borrow_mut().nonblock.push((h, nonblock));
+            self.handle_read(h, buf)
         }
-        fn pipe(&self, ends: &mut [u32; 2], _nonblock: bool) -> i64 {
+        fn pipe_write(&self, h: u32, buf: &[u8], nonblock: bool) -> i64 {
+            self.0.borrow_mut().nonblock.push((h, nonblock));
+            self.handle_write(h, buf)
+        }
+        fn pipe(&self, ends: &mut [u32; 2]) -> i64 {
             let mut m = self.0.borrow_mut();
             m.pipes.push(Vec::new());
             let id = m.pipes.len() - 1;
@@ -751,22 +757,37 @@ mod tests {
         assert_eq!(r.native().0.borrow().exited, None);
     }
 
+    /// The pipe keeps no mode: `O_NONBLOCK` is the descriptor's, and each
+    /// read and write of a pipe end says whether it waits.
+    ///
+    /// **Canary.** `canary-pipe-always-waits` (linux_rt): every pipe call
+    /// waits, and the reads after `F_SETFL` still ask to.
     #[test]
-    fn setfl_on_a_pipe_end_reaches_the_native_pipe() {
+    fn setfl_on_a_pipe_end_makes_its_calls_not_wait() {
         let r = rt();
         let mut fds = [0u32; 2];
         assert_eq!(call(&r, nr::PIPE2, [fds.as_mut_ptr() as u64, 0, 0, 0, 0, 0]), 0);
-        let rd = fds[0] as u64;
+        let (rd, wr) = (fds[0] as u64, fds[1] as u64);
+        let mut b = [0u8; 4];
+        assert_eq!(call(&r, nr::READ, [rd, b.as_mut_ptr() as u64, 4, 0, 0, 0]), 0);
         assert_eq!(call(&r, nr::FCNTL, [rd, lx::fcntl::F_SETFL, lx::oflag::O_NONBLOCK, 0, 0, 0]), 0);
         assert_eq!(call(&r, nr::FCNTL, [rd, lx::fcntl::F_GETFL, 0, 0, 0, 0]) as u64 & lx::oflag::O_NONBLOCK, lx::oflag::O_NONBLOCK);
+        assert_eq!(call(&r, nr::READ, [rd, b.as_mut_ptr() as u64, 4, 0, 0, 0]), 0);
+        assert_eq!(call(&r, nr::WRITE, [wr, p(b"x"), 1, 0, 0, 0]), 1);
         let n = r.native().0.borrow().nonblock.clone();
-        assert_eq!(n.len(), 1, "one description changed");
-        assert!(n[0].1);
+        assert_eq!(n.iter().map(|c| c.1).collect::<Vec<_>>(), [false, true, false], "the read end's calls after F_SETFL do not wait; the write end's still do");
+        assert!(n[0].0 == n[1].0 && n[1].0 != n[2].0, "two calls on the read end, one on the write end");
+        // A pipe made non-blocking: both ends' calls.
+        let mut nb = [0u32; 2];
+        assert_eq!(call(&r, nr::PIPE2, [nb.as_mut_ptr() as u64, lx::oflag::O_NONBLOCK, 0, 0, 0, 0]), 0);
+        assert_eq!(call(&r, nr::WRITE, [nb[1] as u64, p(b"x"), 1, 0, 0, 0]), 1);
+        assert_eq!(r.native().0.borrow().nonblock.last().map(|c| c.1), Some(true));
         // A file is not a pipe: nothing reaches the pipe.
         let file = c("/fat/HELLO.ELF");
         let ffd = call(&r, nr::OPENAT, [lx::AT_FDCWD, p(&file), 0, 0, 0, 0]);
         assert_eq!(call(&r, nr::FCNTL, [ffd as u64, lx::fcntl::F_SETFL, lx::oflag::O_NONBLOCK, 0, 0, 0]), 0);
-        assert_eq!(r.native().0.borrow().nonblock.len(), 1);
+        assert_eq!(call(&r, nr::READ, [ffd as u64, b.as_mut_ptr() as u64, 4, 0, 0, 0]) >= 0, true);
+        assert_eq!(r.native().0.borrow().nonblock.len(), 4);
     }
 
     #[test]

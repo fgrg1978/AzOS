@@ -300,7 +300,7 @@ pub(crate) unsafe fn spawn(
                             pipes.push((f.clone(), cap));
                             cap
                         }
-                        Err(e) => return Err(errno_of(e)),
+                        Err(e) => return Err(super::errno_code(e.code())),
                     },
                 }
             }

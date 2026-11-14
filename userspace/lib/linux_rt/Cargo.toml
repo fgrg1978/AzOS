@@ -26,6 +26,8 @@ canary-ppid-fixed = []
 # Every thread is named 0 for PI words: the kernel finds no owner by the id the
 # program writes (tests/host/linux-rt-tests).
 canary-pi-unnamed = []
+# A pipe call waits whatever the descriptor's `O_NONBLOCK` says.
+canary-pipe-always-waits = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }

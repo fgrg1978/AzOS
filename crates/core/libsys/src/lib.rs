@@ -1643,21 +1643,27 @@ pub fn console_write(stream: u64, buf: &[u8]) -> isize {
     invoke(h as u32, invoke_abi::LOG_CONSOLE_WRITE, [buf.as_ptr() as u64, buf.len() as u64, 0, 0]).0
 }
 
+/// The word of a typed pipe answer, as the handle calls below answer.
+fn pipe_word<T>(r: Result<T, call_error::IoError>, ok: impl FnOnce(T) -> isize) -> isize {
+    r.map_or_else(|e| -(e.code() as isize), ok)
+}
+
 /// Read through a `Cap<File>`. Needs `READ`. Same 4 KiB clamp as [`read`]. A
-/// pipe token ([`pipe::is_token`]) is read through the pipe, with no clamp.
+/// pipe token ([`pipe::is_token`]) is read through the pipe, waiting for a
+/// byte, with no clamp.
 pub fn file_read_typed(cap: u32, buf: &mut [u8]) -> isize {
     if pipe::is_token(cap) {
-        return pipe::read(cap, buf);
+        return pipe_word(pipe::read(cap, buf), |n| n as isize);
     }
     invoke(cap, invoke_abi::NODE_READ, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]).0
 }
 
 /// Write through a `Cap<File>`. Needs `WRITE`; refused with `Again` while
 /// degraded mode is armed. Same 4 KiB clamp as [`write()`]. A pipe token is
-/// written through the pipe.
+/// written through the pipe, waiting for room.
 pub fn file_write_typed(cap: u32, buf: &[u8]) -> isize {
     if pipe::is_token(cap) {
-        return pipe::write(cap, buf);
+        return pipe_word(pipe::write(cap, buf), |n| n as isize);
     }
     invoke(cap, invoke_abi::NODE_WRITE, [buf.as_ptr() as u64, buf.len() as u64, 0, 0]).0
 }
@@ -1670,7 +1676,7 @@ pub fn file_write_typed(cap: u32, buf: &[u8]) -> isize {
 /// token gives up its end ([`pipe::close`]).
 pub fn close_typed(cap: u32) -> isize {
     if pipe::is_token(cap) {
-        return pipe::close(cap);
+        return pipe_word(pipe::close(cap), |()| 0);
     }
     unsafe { syscall1(SYS_CAP_CLOSE, cap as u64) }
 }

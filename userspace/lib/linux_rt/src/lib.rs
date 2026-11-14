@@ -272,23 +272,25 @@ pub trait Native: NativeIds {
     /// Open `path` (NUL-terminated, absolute) with the native flags, beneath
     /// the task's root `Cap<Dir>` (`NODE_OPENAT`): a `Cap<File>` handle.
     fn file_open(&self, path: &[u8], flags: azos_abi::fs::OpenFlags) -> i64;
-    /// Read through a `Cap<File>` handle or a pipe end.
+    /// Read through a `Cap<File>` handle.
     fn handle_read(&self, h: u32, buf: &mut [u8]) -> i64;
-    /// Write through a `Cap<File>` handle or a pipe end (`-EPIPE` when no
-    /// reader is left).
+    /// Write through a `Cap<File>` handle.
     fn handle_write(&self, h: u32, buf: &[u8]) -> i64;
     /// Close a handle of either kind (`SYS_CAP_CLOSE`).
     fn handle_close(&self, h: u32) -> i64;
     /// Make a pipe: read and write end handles (an end may be a token of the
     /// image's own byte pipes, see [`Native::handle_is_pipe`]).
-    fn pipe(&self, ends: &mut [u32; 2], nonblock: bool) -> i64;
-    /// Is the handle `h` a pipe end? (Reads, writes and closes go the same way
-    /// for a file and a pipe end; a write to a pipe end with no reader left
-    /// raises `SIGPIPE`, and `fcntl(F_SETFL)` reaches the end's description.)
+    fn pipe(&self, ends: &mut [u32; 2]) -> i64;
+    /// Read from the pipe end `h`: waiting for a byte, or, `nonblock`
+    /// (the descriptor's `O_NONBLOCK`), `-EAGAIN` at once when it is empty.
+    /// The pipe keeps no mode of its own.
+    fn pipe_read(&self, h: u32, buf: &mut [u8], nonblock: bool) -> i64;
+    /// Write to the pipe end `h`, as [`Native::pipe_read`] waits or not
+    /// (`-EPIPE` when no reader is left).
+    fn pipe_write(&self, h: u32, buf: &[u8], nonblock: bool) -> i64;
+    /// Is the handle `h` a pipe end? (A write to a pipe end with no reader
+    /// left raises `SIGPIPE`.)
     fn handle_is_pipe(&self, h: u32) -> bool;
-    /// `O_NONBLOCK` of the pipe end `h` changed (`fcntl(F_SETFL)`): a flag of
-    /// the open file description, which the image keeps with the end.
-    fn handle_set_nonblock(&self, _h: u32, _on: bool) {}
     /// What a call on the pipe end `h` would find now, for `poll`; `None`
     /// when `h` names no open end.
     fn pipe_ready(&self, h: u32) -> Option<PipeReady>;
@@ -448,6 +450,11 @@ struct FdEnt {
 
 const FD_CLOSED: FdEnt = FdEnt { kind: Kind::Closed, handle: 0, dir: 0, cloexec: false, nonblock: false, accmode: 0 };
 const FD_CONSOLE: FdEnt = FdEnt { kind: Kind::Console, handle: 0, dir: 0, cloexec: false, nonblock: false, accmode: 2 };
+
+/// Does a pipe call on `e` return at once (`O_NONBLOCK`)?
+const fn nonblock(e: &FdEnt) -> bool {
+    e.nonblock && !cfg!(feature = "canary-pipe-always-waits")
+}
 
 #[derive(Clone, Copy)]
 struct DirEnt {
@@ -1318,12 +1325,21 @@ impl<N: Native> Runtime<N> {
         }
     }
 
+    /// A read of a file or a pipe end; a pipe end waits or not by the
+    /// descriptor's `O_NONBLOCK`.
+    fn read_handle(&self, e: &FdEnt, b: &mut [u8]) -> i64 {
+        match e.kind {
+            Kind::Pipe => self.native.pipe_read(e.handle, b, nonblock(e)),
+            _ => self.native.handle_read(e.handle, b),
+        }
+    }
+
     fn write_bytes(&self, e: &FdEnt, b: &[u8]) -> i64 {
         match e.kind {
             Kind::Console => lx::errno_from_native(self.native.console_write(b), le::EFAULT),
             Kind::File => lx::errno_from_native(self.native.handle_write(e.handle, b), le::EIO),
             Kind::Pipe => {
-                let r = lx::errno_from_native(self.native.handle_write(e.handle, b), le::EIO);
+                let r = lx::errno_from_native(self.native.pipe_write(e.handle, b, nonblock(e)), le::EIO);
                 if r == neg(le::EPIPE) {
                     self.sigpipe();
                 }
@@ -1359,7 +1375,7 @@ impl<N: Native> Runtime<N> {
             Kind::File | Kind::Pipe => {
                 // SAFETY: as `sys_write`.
                 let dst = unsafe { user_slice_mut(buf, n) };
-                lx::read_from_native(self.native.handle_read(e.handle, dst), le::EIO)
+                lx::read_from_native(self.read_handle(&e, dst), le::EIO)
             }
             Kind::Dir => neg(le::EISDIR),
             Kind::Closed => neg(le::EBADF),
@@ -1384,7 +1400,7 @@ impl<N: Native> Runtime<N> {
         } else {
             lx::iov::readv(&mut UserIov, iov, cnt, &mut bounce, |b| match e.kind {
                 Kind::Console => 0,
-                _ => lx::read_from_native(self.native.handle_read(e.handle, b), le::EIO),
+                _ => lx::read_from_native(self.read_handle(&e, b), le::EIO),
             })
         }
     }
@@ -1634,7 +1650,7 @@ impl<N: Native> Runtime<N> {
         let cloexec = flags & lx::oflag::O_CLOEXEC != 0;
         let nonblock = flags & lx::oflag::O_NONBLOCK != 0;
         let mut ends = [0u32; 2];
-        let r = self.native.pipe(&mut ends, nonblock);
+        let r = self.native.pipe(&mut ends);
         if r < 0 {
             return lx::errno_from_native(r, le::EMFILE);
         }
@@ -1716,9 +1732,6 @@ impl<N: Native> Runtime<N> {
             F_SETFL => {
                 let on = arg & lx::oflag::O_NONBLOCK != 0;
                 self.locked(|s| s.fds[fd as usize].nonblock = on);
-                if e.kind == Kind::Pipe {
-                    self.native.handle_set_nonblock(e.handle, on);
-                }
                 0
             }
             F_DUPFD | F_DUPFD_CLOEXEC => {

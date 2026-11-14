@@ -74,6 +74,21 @@ pub(crate) fn errno_of(ret: isize) -> Errno {
     Errno(pure::errno_of_native(ret) as c_int)
 }
 
+/// A typed native error as the POSIX error it stands for, by the status it
+/// carries.
+pub(crate) fn errno_code(code: u16) -> Errno {
+    errno_of(-(code as isize))
+}
+
+/// A typed transfer as a POSIX one: the end of a stream is 0.
+pub(crate) fn io_check(r: core::result::Result<usize, azos_libsys::call_error::IoError>) -> Result<usize> {
+    match r {
+        Ok(n) => Ok(n),
+        Err(azos_libsys::call_error::IoError::Eof) => Ok(0),
+        Err(e) => Err(errno_code(e.code())),
+    }
+}
+
 /// A native result as a POSIX one: `< 0` is `-errno`.
 pub(crate) fn check(ret: isize) -> Result<usize> {
     if ret < 0 { Err(errno_of(ret)) } else { Ok(ret as usize) }

@@ -121,6 +121,11 @@ impl NativeIds for Sys {
     }
 }
 
+/// A typed transfer as the native word the runtime translates.
+fn io_word(r: Result<usize, sys::call_error::IoError>) -> i64 {
+    r.map_or_else(|e| -(e.code() as i64), |n| n as i64)
+}
+
 impl Native for Sys {
     fn getpid(&self) -> i64 {
         sys::domain::self_id().map_or_else(|e| -(e.code() as i64), |t| t.raw() as i64)
@@ -156,27 +161,25 @@ impl Native for Sys {
         sys::close_typed(h) as i64
     }
     // Pipes are byte rings in shared regions (`azos_libsys::pipe`); an end is
-    // a token that `handle_read`, `handle_write` and `handle_close` above
-    // already serve (`libsys` routes a token to its pipe).
-    fn pipe(&self, ends: &mut [u32; 2], nonblock: bool) -> i64 {
+    // a token, which `handle_close` above already serves (`libsys` routes a
+    // token to its pipe).
+    fn pipe(&self, ends: &mut [u32; 2]) -> i64 {
         match sys::pipe::create() {
             Ok(t) => {
-                if nonblock {
-                    for e in t {
-                        let _ = sys::pipe::set_nonblock(e, true);
-                    }
-                }
                 *ends = t;
                 0
             }
-            Err(e) => e as i64,
+            Err(e) => -(e.code() as i64),
         }
+    }
+    fn pipe_read(&self, h: u32, buf: &mut [u8], nonblock: bool) -> i64 {
+        io_word(if nonblock { sys::pipe::try_read(h, buf) } else { sys::pipe::read(h, buf) })
+    }
+    fn pipe_write(&self, h: u32, buf: &[u8], nonblock: bool) -> i64 {
+        io_word(if nonblock { sys::pipe::try_write(h, buf) } else { sys::pipe::write(h, buf) })
     }
     fn handle_is_pipe(&self, h: u32) -> bool {
         sys::pipe::is_token(h)
-    }
-    fn handle_set_nonblock(&self, h: u32, on: bool) {
-        let _ = sys::pipe::set_nonblock(h, on);
     }
     fn pipe_ready(&self, h: u32) -> Option<PipeReady> {
         sys::pipe::ready(h).map(|r| PipeReady { write_end: r.end == sys::pipe::End::Write, ready: r.ready, hup: r.hup })
@@ -345,7 +348,7 @@ impl Native for Sys {
                     }
                     match sys::pipe::region_of(tok) {
                         Ok((cap, _)) => cap,
-                        Err(e) => return e as i64,
+                        Err(e) => return -(e.code() as i64),
                     }
                 }
             };

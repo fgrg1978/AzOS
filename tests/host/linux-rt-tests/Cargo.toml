@@ -15,6 +15,8 @@ canary-alert-how-both = ["azos_linux_rt/canary-alert-how-both"]
 canary-identity-mask-unkept = ["azos_linux_rt/canary-identity-mask-unkept"]
 # Gate canary (`identity::getppid_is_the_kernels_parent`): `getppid` answers 1.
 canary-ppid-fixed = ["azos_linux_rt/canary-ppid-fixed"]
+# Gate canary (linux_rt): a pipe call waits whatever the descriptor says.
+canary-pipe-always-waits = ["azos_linux_rt/canary-pipe-always-waits"]
 
 [dependencies]
 azos_linux_rt = { path = "../../../userspace/lib/linux_rt" }
