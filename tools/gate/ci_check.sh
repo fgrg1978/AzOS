@@ -14144,21 +14144,21 @@ host_job host_canary_row "usb: dead controller frees its memory canary" usb-test
 host_job host_canary_row "usb: DWC2 stuck channel taken for halted canary" usb-tests canary-dwc2-halt-ignored \
     a_channel_that_will_not_halt_kills_the_controller
 host_job host_canary_row "usb-hid: late descriptor into a freed page canary" usb-hid-tests canary-ep0-close-no-abort \
-    a_report_descriptor_answered_after_the_timeout_writes_nothing_freed
+    late_descriptor_writes_nothing_freed
 host_job host_canary_row "usb-hid: key array limits canary" usb-hid-tests canary-hid-array-range \
-    a_key_array_as_wide_as_its_field_does_not_overflow
+    wide_key_array_no_overflow
 host_job host_canary_row "usb-hid: rollover canary" usb-hid-tests canary-rollover \
     a_rollover_report_changes_nothing
 host_job host_canary_row "usb-hid: report ID canary" usb-hid-tests canary-report-id \
-    a_report_with_an_id_is_read_after_the_id
+    report_read_after_its_id
 host_job host_canary_row "usb-hid: axis sign canary" usb-hid-tests canary-sign \
     relative_axes_are_signed
 host_job host_canary_row "usb-hid: modifier order canary" usb-hid-tests canary-modifier-order \
-    modifiers_come_before_the_keys_of_their_report
+    modifiers_before_their_keys
 host_job host_canary_row "usb-hid: hub tier canary" usb-hid-tests canary-tier \
-    a_device_behind_too_many_hubs_is_refused
+    too_many_hubs_refused
 host_job host_canary_row "usb-hid: composite canary" usb-hid-tests canary-composite \
-    a_keyboard_that_is_also_storage_is_refused
+    keyboard_with_storage_refused
 host_job host_canary_row "usb-hid: no record canary" usb-hid-tests canary-no-record \
     every_authorization_is_recorded
 # USB CDC (azos_usb::class::cdc): each canary puts one communications-class bug
@@ -14253,7 +14253,7 @@ host_job host_canary_row "usb-uvc: bulk payload overflow canary" usb-uvc-tests c
 host_job host_canary_row "usb: admission rows canary" usb-tests canary-admit-all \
     a_row_admits_the_interfaces_it_names_and_only_those
 host_job host_canary_row "usb-hid: admission rows canary" usb-hid-tests canary-admit-all \
-    a_keyboard_no_topology_row_admits_never_reaches_the_driver_and_leaves_a_record
+    unadmitted_keyboard_refused_recorded
 host_job host_canary_row "usb: endpoint 0 as data canary" usb-tests canary-ep0-data-endpoint \
     an_endpoint_numbered_0_is_not_a_data_endpoint
 host_job host_canary_row "usb: claim generation canary" usb-tests canary-gen-u16 \
@@ -14263,7 +14263,7 @@ host_job host_canary_row "usb: no strike canary" usb-tests canary-no-strike \
 host_job host_canary_row "usb: strikes cleared by a plug canary" usb-tests canary-strike-cleared-on-success \
     a_device_its_driver_gave_up_on_is_not_admitted_again_at_once
 host_job host_canary_row "usb-hid: given-up interface not charged canary" usb-hid-tests canary-no-charge \
-    an_interface_given_up_on_is_charged_to_its_port
+    given_up_charged_to_port
 # Every class driver that gives up on its device charges the device's port
 # (UsbDevice::misbehaved); canary-give-up-uncharged is the shared canary and
 # each driver's test is the one that goes red.
@@ -14282,9 +14282,9 @@ host_job host_canary_row "usb-uvc: camera negotiation give-up uncharged canary" 
 host_job host_canary_row "usb-uvc: camera stream give-up uncharged canary" usb-uvc-tests canary-give-up-uncharged \
     a_stream_given_up_on_is_charged_to_its_port
 host_job host_canary_row "usb-hid: setup timeout uncharged canary" usb-hid-tests canary-no-stage-charge \
-    a_setup_stage_that_never_answers_is_charged_to_the_port
+    silent_setup_charged_to_port
 host_job host_canary_row "usb-hid: unreadable descriptor uncharged canary" usb-hid-tests canary-no-stage-charge \
-    a_device_that_stalls_its_descriptor_and_has_no_boot_protocol_is_charged_to_the_port
+    stalled_descriptor_charged_to_port
 # The strike, window and ban limits are Kconfig ints (USB_FAULT_STRIKES,
 # USB_FAULT_WINDOW_S, USB_FAULT_BAN_S). The host suites run with their defaults,
 # which the constants of the core also are, so these rows run the limit tests with
@@ -14328,7 +14328,7 @@ host_job host_canary_row "usb: port failure budget canary" usb-tests canary-port
 host_job host_canary_row "usb: hub status length canary" usb-tests canary-hub-mps \
     a_hub_with_another_endpoint_listed_first_still_reports_all_its_ports
 host_job host_canary_row "usb-hid: drop counter canary" usb-hid-tests canary-counter-wrap \
-    a_saturated_drop_counter_does_not_abort
+    saturated_drop_counter_no_abort
 host_job host_canary_row "usb: hub status budget canary" usb-tests canary-hub-status-no-budget \
     a_hub_that_never_answers_for_its_ports_is_dropped
 host_job host_canary_row "usb: failure table eviction canary" usb-tests canary-budget-round-robin \

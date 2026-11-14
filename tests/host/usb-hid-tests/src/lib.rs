@@ -16,13 +16,13 @@
 //! | canary | what it breaks | test |
 //! |---|---|---|
 //! | `canary-rollover` | a key array full of ErrorRollOver is taken for keys | `a_rollover_report_changes_nothing` |
-//! | `canary-report-id` | the report ID byte is not skipped | `a_report_with_an_id_is_read_after_the_id` |
-//! | `canary-counter-wrap` | the dropped-report counter aborts at its maximum | `a_saturated_drop_counter_does_not_abort` |
+//! | `canary-report-id` | the report ID byte is not skipped | `report_read_after_its_id` |
+//! | `canary-counter-wrap` | the dropped-report counter aborts at its maximum | `saturated_drop_counter_no_abort` |
 //! | `canary-sign` | a relative axis is not sign-extended | `relative_axes_are_signed` |
-//! | `canary-modifier-order` | modifiers after the keys of the same report | `modifiers_come_before_the_keys_of_their_report` |
-//! | `canary-tier` | the hub tier is not compared | `a_device_behind_too_many_hubs_is_refused` |
-//! | `canary-composite` | a keyboard that is also storage is admitted | `a_keyboard_that_is_also_storage_is_refused` |
-//! | `canary-admit-all` | the core offers a keyboard to the driver whatever the topology rows say | `a_keyboard_no_topology_row_admits_never_reaches_the_driver_and_leaves_a_record` |
+//! | `canary-modifier-order` | modifiers after the keys of the same report | `modifiers_before_their_keys` |
+//! | `canary-tier` | the hub tier is not compared | `too_many_hubs_refused` |
+//! | `canary-composite` | a keyboard that is also storage is admitted | `keyboard_with_storage_refused` |
+//! | `canary-admit-all` | the core offers a keyboard to the driver whatever the topology rows say | `unadmitted_keyboard_refused_recorded` |
 //! | `canary-no-record` | the decision is not recorded | `every_authorization_is_recorded` |
 
 pub mod fixtures;

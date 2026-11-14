@@ -115,7 +115,7 @@ fn records(vid_pid: u32) -> Vec<ProvenanceRecord> {
 }
 
 #[test]
-fn a_keyboard_with_a_descriptor_runs_in_report_protocol() {
+fn keyboard_descriptor_report_protocol() {
     let mut b = Bench::new(ADMIT);
     let kb = keyboard_with_descriptor(0x1111, 0x0001);
     b.rig.hw.attach_root(1, kb.clone());
@@ -138,7 +138,7 @@ fn a_keyboard_with_a_descriptor_runs_in_report_protocol() {
 }
 
 #[test]
-fn a_keyboard_that_will_not_give_its_descriptor_is_asked_for_the_boot_protocol() {
+fn keyboard_without_descriptor_gets_boot() {
     let mut b = Bench::new(ADMIT);
     // The mock's plain keyboard stalls GET_DESCRIPTOR(Report).
     let kb = keyboard();
@@ -158,7 +158,7 @@ fn a_keyboard_that_will_not_give_its_descriptor_is_asked_for_the_boot_protocol()
 }
 
 #[test]
-fn a_boot_mouse_without_a_descriptor_moves_and_clicks() {
+fn boot_mouse_without_descriptor_works() {
     let mut b = Bench::new(ADMIT);
     let m = device(0x1111, 0x0002, &[iface(0, 3, 1, 2, vec![ep(0x81, 3, 4, 10)])]);
     b.rig.hw.attach_root(1, m.clone());
@@ -171,7 +171,7 @@ fn a_boot_mouse_without_a_descriptor_moves_and_clicks() {
 }
 
 #[test]
-fn an_interface_that_is_not_a_boot_device_needs_its_descriptor() {
+fn non_boot_needs_descriptor() {
     let mut b = Bench::new(ADMIT);
     // Class 3, subclass 0: no boot protocol to fall back to.
     let d = device(0x1111, 0x0003, &[iface(0, 3, 0, 0, vec![ep(0x81, 3, 8, 10)])]);
@@ -189,7 +189,7 @@ fn no_pipe_in_use(b: &Bench) -> bool {
 }
 
 #[test]
-fn an_interface_that_keeps_failing_is_given_up_and_gives_everything_back() {
+fn failing_interface_given_up_freed() {
     let mut b = Bench::new(ADMIT);
     let kb = keyboard_with_descriptor(0x1111, 0x0008);
     b.rig.hw.attach_root(1, kb.clone());
@@ -235,12 +235,12 @@ fn wear_out_a_keyboard(fault_ban: bool) -> u32 {
 }
 
 #[test]
-fn an_interface_given_up_on_is_charged_to_its_port() {
+fn given_up_charged_to_port() {
     assert_eq!(wear_out_a_keyboard(true), 1);
 }
 
 #[test]
-fn an_interface_given_up_on_is_charged_to_nothing_without_the_ban() {
+fn given_up_uncharged_without_ban() {
     assert_eq!(wear_out_a_keyboard(false), 0);
 }
 
@@ -250,7 +250,7 @@ fn an_interface_given_up_on_is_charged_to_nothing_without_the_ban() {
 ///
 /// **Canary** (`canary-no-stage-charge`): neither give-up notes the strike.
 #[test]
-fn a_setup_stage_that_never_answers_is_charged_to_the_port() {
+fn silent_setup_charged_to_port() {
     let mut b = Bench::new(ADMIT);
     b.rig.usb.set_fault_ban(true);
     let kb = keyboard_with_descriptor(0x1111, 0x0009);
@@ -267,7 +267,7 @@ fn a_setup_stage_that_never_answers_is_charged_to_the_port() {
 }
 
 #[test]
-fn a_device_that_stalls_its_descriptor_and_has_no_boot_protocol_is_charged_to_the_port() {
+fn stalled_descriptor_charged_to_port() {
     let mut b = Bench::new(ADMIT);
     b.rig.usb.set_fault_ban(true);
     let d = device(0x1111, 0x000a, &[iface(0, 3, 0, 0, vec![ep(0x81, 3, 8, 10)])]);
@@ -278,7 +278,7 @@ fn a_device_that_stalls_its_descriptor_and_has_no_boot_protocol_is_charged_to_th
 }
 
 #[test]
-fn a_descriptor_that_is_answered_and_not_understood_is_not_charged() {
+fn unparsed_descriptor_not_charged() {
     let mut b = Bench::new(ADMIT);
     b.rig.usb.set_fault_ban(true);
     let d = device(0x1111, 0x000c, &[iface(0, 3, 0, 0, vec![ep(0x81, 3, 8, 10)])]);
@@ -290,7 +290,7 @@ fn a_descriptor_that_is_answered_and_not_understood_is_not_charged() {
 }
 
 #[test]
-fn a_setup_stage_that_never_answers_is_charged_to_nothing_without_the_ban() {
+fn silent_setup_uncharged_without_ban() {
     let mut b = Bench::new(ADMIT);
     b.rig.usb.set_fault_ban(false);
     let kb = keyboard_with_descriptor(0x1111, 0x000b);
@@ -303,7 +303,7 @@ fn a_setup_stage_that_never_answers_is_charged_to_nothing_without_the_ban() {
 }
 
 #[test]
-fn a_receiver_with_a_keyboard_a_mouse_and_a_vendor_interface_binds_the_first_two() {
+fn receiver_binds_keyboard_and_mouse() {
     let mut b = Bench::new(ADMIT);
     let r = device(
         0x046d,
@@ -331,7 +331,7 @@ fn a_receiver_with_a_keyboard_a_mouse_and_a_vendor_interface_binds_the_first_two
 }
 
 #[test]
-fn unplugging_releases_the_keys_and_frees_the_interface() {
+fn unplug_releases_keys_frees_interface() {
     let mut b = Bench::new(ADMIT);
     let kb = keyboard_with_descriptor(0x1111, 0x0004);
     b.rig.hw.attach_root(1, kb.clone());
@@ -358,7 +358,7 @@ fn unplugging_releases_the_keys_and_frees_the_interface() {
 }
 
 #[test]
-fn a_key_held_repeats_after_the_delay_and_stops_when_released() {
+fn held_key_repeats_until_released() {
     let mut b = Bench::new(ADMIT);
     let kb = keyboard_with_descriptor(0x1111, 0x0006);
     b.rig.hw.attach_root(1, kb.clone());
@@ -384,7 +384,7 @@ fn a_key_held_repeats_after_the_delay_and_stops_when_released() {
 }
 
 #[test]
-fn a_transfer_error_does_not_stop_the_keyboard() {
+fn transfer_error_keeps_keyboard() {
     let mut b = Bench::new(ADMIT);
     let kb = keyboard_with_descriptor(0x1111, 0x0007);
     b.rig.hw.attach_root(1, kb.clone());
@@ -401,7 +401,7 @@ fn a_transfer_error_does_not_stop_the_keyboard() {
 }
 
 #[test]
-fn a_mass_storage_stick_is_not_this_drivers() {
+fn mass_storage_not_claimed() {
     let mut b = Bench::new(ADMIT);
     let s = stick();
     b.rig.hw.attach_root(1, s);
@@ -411,7 +411,7 @@ fn a_mass_storage_stick_is_not_this_drivers() {
 }
 
 #[test]
-fn the_table_is_full_when_every_slot_is_claimed() {
+fn table_full_when_all_claimed() {
     let rings: &'static [PipeRings; MAX_PIPES] = Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new())));
     let mut c = HidClass::new(rings, ADMIT);
     let claim = |i: u32| azos_usb::Claim::new(i as u8 + 1, 0, 1).0;
@@ -431,7 +431,7 @@ fn the_table_is_full_when_every_slot_is_claimed() {
 // ---- Authorization ----
 
 #[test]
-fn a_keyboard_no_topology_row_admits_never_reaches_the_driver_and_leaves_a_record() {
+fn unadmitted_keyboard_refused_recorded() {
     let mut b = Bench::new(ADMIT);
     let mut rows = azos_usb::admit::Admission::with_default(true);
     rows.push(azos_usb::admit::Row { port: None, vid: Some(0x046d), pid: None, class: Some(8), allow: true });
@@ -457,7 +457,7 @@ fn a_keyboard_no_topology_row_admits_never_reaches_the_driver_and_leaves_a_recor
 }
 
 #[test]
-fn a_build_that_admits_no_hid_refuses_a_keyboard_before_it_talks_to_it() {
+fn no_hid_build_refuses_keyboard() {
     let mut b = Bench::new(Policy { admit_hid: false, ..ADMIT });
     let kb = keyboard_with_descriptor(0x2222, 0x0001);
     b.rig.hw.attach_root(2, kb.clone());
@@ -475,7 +475,7 @@ fn a_build_that_admits_no_hid_refuses_a_keyboard_before_it_talks_to_it() {
 }
 
 #[test]
-fn a_device_behind_too_many_hubs_is_refused() {
+fn too_many_hubs_refused() {
     for (max_tier, running) in [(0u8, false), (1, true)] {
         let mut b = Bench::new(Policy { max_tier, ..ADMIT });
         let h = hub_device(false, 4, 3, false);
@@ -492,7 +492,7 @@ fn a_device_behind_too_many_hubs_is_refused() {
 }
 
 #[test]
-fn a_keyboard_that_is_also_storage_is_refused() {
+fn keyboard_with_storage_refused() {
     let composite = || {
         let d = device(
             0x4444,
@@ -516,7 +516,7 @@ fn a_keyboard_that_is_also_storage_is_refused() {
 }
 
 #[test]
-fn a_keyboard_with_a_vendor_interface_is_not_a_composite_in_the_rule() {
+fn vendor_interface_not_composite() {
     let mut b = Bench::new(ADMIT);
     let d = device(
         0x4545,
@@ -544,7 +544,7 @@ fn every_authorization_is_recorded() {
 }
 
 #[test]
-fn a_report_descriptor_answered_after_the_timeout_writes_nothing_freed() {
+fn late_descriptor_writes_nothing_freed() {
     let mut b = Bench::new(ADMIT);
     let kb = keyboard_with_descriptor(0x1111, 0x0007);
     kb.borrow_mut().nak_requests.push((0x81, 6));

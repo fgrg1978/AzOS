@@ -28,7 +28,7 @@ fn kbd() -> (Decoder, Layout) {
 }
 
 #[test]
-fn the_usage_table_matches_the_hid_usage_tables() {
+fn usage_table_matches_hut() {
     // Letters, digits, the main block, the function keys, navigation and the keypad.
     assert_eq!(usage::key_code(0x04), KEY_A);
     assert_eq!(usage::key_code(0x1d), 44); // z
@@ -72,7 +72,7 @@ fn the_usage_table_matches_the_hid_usage_tables() {
 }
 
 #[test]
-fn every_keyboard_usage_maps_to_a_distinct_key() {
+fn keyboard_usages_map_distinct_keys() {
     let mut seen = std::collections::HashMap::new();
     for u in (0u16..0x74).chain(0xe0..=0xe7) {
         let c = usage::key_code(u);
@@ -86,7 +86,7 @@ fn every_keyboard_usage_maps_to_a_distinct_key() {
 }
 
 #[test]
-fn a_key_goes_down_stays_down_and_goes_up() {
+fn key_down_held_then_up() {
     let (mut d, l) = kbd();
     assert_eq!(run(&mut d, &l, &[0, 0, 4, 0, 0, 0, 0, 0]), vec![key(KEY_A, 1)]);
     // A second key: only the new one is an event.
@@ -99,7 +99,7 @@ fn a_key_goes_down_stays_down_and_goes_up() {
 }
 
 #[test]
-fn modifiers_come_before_the_keys_of_their_report() {
+fn modifiers_before_their_keys() {
     let (mut d, l) = kbd();
     // Left shift and `a` in one report: the shift first, or the console reads `a`.
     assert_eq!(run(&mut d, &l, &[0x02, 0, 4, 0, 0, 0, 0, 0]), vec![key(KEY_LEFTSHIFT, 1), key(KEY_A, 1)]);
@@ -111,7 +111,7 @@ fn modifiers_come_before_the_keys_of_their_report() {
 }
 
 #[test]
-fn the_console_reads_what_was_typed() {
+fn console_reads_typed_text() {
     let (mut d, l) = kbd();
     let mut km = Keymap::new();
     let mut routes = Vec::new();
@@ -160,7 +160,7 @@ fn a_rollover_report_changes_nothing() {
 }
 
 #[test]
-fn a_short_or_empty_report_is_not_a_crash() {
+fn short_report_no_crash() {
     let (mut d, l) = kbd();
     assert_eq!(run(&mut d, &l, &[]), vec![]);
     // Four bytes: the modifiers and the first two key slots are there.
@@ -169,7 +169,7 @@ fn a_short_or_empty_report_is_not_a_crash() {
 }
 
 #[test]
-fn a_nkro_bitmap_reports_every_key_it_holds() {
+fn nkro_bitmap_reports_every_key() {
     let l = Layout::parse(NKRO_KEYBOARD).unwrap();
     let mut d = Decoder::new();
     let mut r = [0u8; 15];
@@ -182,7 +182,7 @@ fn a_nkro_bitmap_reports_every_key_it_holds() {
 }
 
 #[test]
-fn the_boot_mouse_moves_clicks_and_y_is_not_inverted() {
+fn boot_mouse_y_not_inverted() {
     let l = Layout::parse(BOOT_MOUSE).unwrap();
     let mut d = Decoder::new();
     // Left button, X +5, Y +3 (HID Y is positive downward, as evdev's).
@@ -205,7 +205,7 @@ fn relative_axes_are_signed() {
 }
 
 #[test]
-fn a_report_with_an_id_is_read_after_the_id() {
+fn report_read_after_its_id() {
     let l = Layout::parse(LOGITECH_MOUSE).unwrap();
     let mut d = Decoder::new();
     // ID 2; buttons 1 and 16; X = -1 (0xfff), Y = 1 in 12 bits each; wheel -2; pan 3.
@@ -227,7 +227,7 @@ fn a_report_with_an_id_is_read_after_the_id() {
 }
 
 #[test]
-fn an_apple_keyboard_report_with_id_1_decodes_and_the_consumer_report_is_dropped() {
+fn apple_keyboard_drops_consumer_report() {
     let l = Layout::parse(APPLE_KEYBOARD).unwrap();
     let mut d = Decoder::new();
     assert_eq!(run(&mut d, &l, &[1, 0x08, 0, 0x2c, 0, 0, 0, 0, 0]), vec![key(KEY_LEFTMETA, 1), key(KEY_SPACE, 1)]);
@@ -238,7 +238,7 @@ fn an_apple_keyboard_report_with_id_1_decodes_and_the_consumer_report_is_dropped
 }
 
 #[test]
-fn a_tablet_position_is_scaled_and_sent_when_it_changes() {
+fn tablet_position_scaled_on_change() {
     let l = Layout::parse(QEMU_TABLET).unwrap();
     let mut d = Decoder::new();
     // Buttons 0, X = 0x7fff, Y = 0x3fff, wheel 0.
@@ -259,7 +259,7 @@ fn a_gamepad_report_gives_nothing() {
 }
 
 #[test]
-fn releasing_everything_leaves_no_key_down() {
+fn release_all_leaves_no_key() {
     let (mut d, l) = kbd();
     run(&mut d, &l, &[0x03, 0, 4, 5, 0, 0, 0, 0]);
     let mut v = Vec::new();
@@ -271,7 +271,7 @@ fn releasing_everything_leaves_no_key_down() {
 }
 
 #[test]
-fn autorepeat_repeats_the_last_key_after_a_delay_at_a_period() {
+fn autorepeat_last_key_delay_period() {
     let mut r = Repeat::new();
     r.observe(EV_KEY, KEY_A, 1, 1000, 500);
     assert_eq!(r.due(1499, 33), None);
@@ -291,7 +291,7 @@ fn autorepeat_repeats_the_last_key_after_a_delay_at_a_period() {
 }
 
 #[test]
-fn modifiers_buttons_and_axes_do_not_repeat() {
+fn modifiers_buttons_axes_never_repeat() {
     let mut r = Repeat::new();
     r.observe(EV_KEY, KEY_LEFTSHIFT, 1, 0, 500);
     r.observe(EV_KEY, BTN_LEFT, 1, 0, 500);
@@ -313,7 +313,7 @@ fn wide_array(lmin: i32, lmax: i32) -> Vec<u8> {
 }
 
 #[test]
-fn a_key_array_as_wide_as_its_field_does_not_overflow() {
+fn wide_key_array_no_overflow() {
     for (lmin, lmax, v) in [(0, i32::MAX, i32::MAX), (-2, i32::MAX, i32::MAX), (i32::MIN, i32::MAX, 5)] {
         let Ok(l) = Layout::parse(&wide_array(lmin, lmax)) else { continue };
         let mut d = Decoder::new();
@@ -322,14 +322,14 @@ fn a_key_array_as_wide_as_its_field_does_not_overflow() {
 }
 
 #[test]
-fn a_key_array_the_usages_can_hold_still_decodes() {
+fn key_array_within_usages_decodes() {
     let l = Layout::parse(&wide_array(0, 0x61)).unwrap();
     let mut d = Decoder::new();
     assert_eq!(run(&mut d, &l, &0u32.to_le_bytes()), vec![key(KEY_A, 1)]);
 }
 
 #[test]
-fn a_saturated_drop_counter_does_not_abort() {
+fn saturated_drop_counter_no_abort() {
     let (mut d, l) = kbd();
     d.dropped = u32::MAX;
     assert_eq!(run(&mut d, &l, &[]), vec![]);

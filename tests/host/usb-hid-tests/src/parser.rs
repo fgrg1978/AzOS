@@ -12,7 +12,7 @@ fn kinds(l: &Layout) -> Vec<(Kind, u16, u8, u16)> {
 }
 
 #[test]
-fn the_boot_keyboard_is_a_modifier_run_and_an_array_of_six() {
+fn boot_keyboard_modifiers_six_keys() {
     let l = Layout::parse(BOOT_KEYBOARD).unwrap();
     assert!(!l.has_ids && l.keys && !l.pointer);
     assert_eq!(l.n_ids, 1);
@@ -27,7 +27,7 @@ fn the_boot_keyboard_is_a_modifier_run_and_an_array_of_six() {
 }
 
 #[test]
-fn the_boot_mouse_is_three_buttons_and_two_signed_axes() {
+fn boot_mouse_buttons_signed_axes() {
     let l = Layout::parse(BOOT_MOUSE).unwrap();
     assert!(l.pointer && !l.keys && !l.has_ids);
     assert_eq!(l.bits[0], 24);
@@ -39,7 +39,7 @@ fn the_boot_mouse_is_three_buttons_and_two_signed_axes() {
 }
 
 #[test]
-fn the_drivers_boot_layouts_are_those_descriptors() {
+fn boot_layouts_match_descriptors() {
     for (proto, d) in [(1u8, BOOT_KEYBOARD), (2, BOOT_MOUSE)] {
         let l = azos_usb_hid::boot::layout(proto).unwrap();
         assert_eq!(kinds(&l), kinds(&Layout::parse(d).unwrap()));
@@ -49,7 +49,7 @@ fn the_drivers_boot_layouts_are_those_descriptors() {
 }
 
 #[test]
-fn the_logitech_receiver_mouse_has_report_id_2_and_twelve_bit_axes() {
+fn logitech_mouse_id2_12bit_axes() {
     let l = Layout::parse(LOGITECH_MOUSE).unwrap();
     assert!(l.has_ids && l.pointer);
     assert_eq!(&l.ids[..l.n_ids as usize], &[2]);
@@ -67,7 +67,7 @@ fn the_logitech_receiver_mouse_has_report_id_2_and_twelve_bit_axes() {
 }
 
 #[test]
-fn vendor_collections_advance_nothing_and_give_nothing() {
+fn vendor_collections_give_nothing() {
     let l = Layout::parse(LOGITECH_HIDPP).unwrap();
     assert!(l.has_ids);
     assert!(!l.is_useful());
@@ -77,7 +77,7 @@ fn vendor_collections_advance_nothing_and_give_nothing() {
 }
 
 #[test]
-fn an_apple_style_keyboard_keeps_its_keyboard_and_ignores_the_rest() {
+fn apple_keyboard_keeps_only_keyboard() {
     let l = Layout::parse(APPLE_KEYBOARD).unwrap();
     assert!(l.has_ids && l.keys && !l.pointer);
     // IDs 1 (keyboard) and 2 (consumer) have input; 0x11 has a Feature item only.
@@ -91,7 +91,7 @@ fn an_apple_style_keyboard_keeps_its_keyboard_and_ignores_the_rest() {
 }
 
 #[test]
-fn the_qemu_tablet_has_absolute_axes_and_a_relative_wheel() {
+fn qemu_tablet_absolute_relative_wheel() {
     let l = Layout::parse(QEMU_TABLET).unwrap();
     let c = l.controls();
     assert_eq!(c.len(), 4);
@@ -102,14 +102,14 @@ fn the_qemu_tablet_has_absolute_axes_and_a_relative_wheel() {
 }
 
 #[test]
-fn a_nkro_bitmap_is_one_control_over_112_usages() {
+fn nkro_bitmap_one_control() {
     let l = Layout::parse(NKRO_KEYBOARD).unwrap();
     assert_eq!(kinds(&l), vec![(Kind::Bits, 0, 1, 8), (Kind::Bits, 8, 1, 112)]);
     assert_eq!(l.controls()[1].base, 4);
 }
 
 #[test]
-fn a_gamepad_is_not_a_pointer() {
+fn gamepad_is_not_pointer() {
     let l = Layout::parse(GAMEPAD).unwrap();
     assert!(!l.is_useful() && !l.pointer && !l.keys);
     // Its bits are counted all the same.
@@ -117,7 +117,7 @@ fn a_gamepad_is_not_a_pointer() {
 }
 
 #[test]
-fn explicit_usages_are_judged_one_by_one() {
+fn explicit_usages_judged_singly() {
     // Keyboard app; a variable item with Usage lists (A, B, F1) of 1 bit each.
     let d = [
         0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x09, 0x04, 0x09, 0x05, 0x09, 0x3a, 0x15, 0x00, 0x25, 0x01, 0x75,
@@ -130,7 +130,7 @@ fn explicit_usages_are_judged_one_by_one() {
 }
 
 #[test]
-fn push_and_pop_restore_the_globals() {
+fn push_pop_restore_globals() {
     // Report size 8 / count 1 pushed, changed to 1 / 8 for the buttons, popped for an axis.
     let d = [
         0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x75, 0x08, 0x95, 0x01, 0xa4, 0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00,
@@ -142,7 +142,7 @@ fn push_and_pop_restore_the_globals() {
 }
 
 #[test]
-fn a_long_item_is_skipped_and_a_four_byte_usage_carries_its_page() {
+fn long_item_skipped_usage_page() {
     // A long item (0xfe, 2 data bytes, tag 0x10) before a keyboard whose
     // application usage is the extended 0x00010006.
     let d = [
@@ -155,7 +155,7 @@ fn a_long_item_is_skipped_and_a_four_byte_usage_carries_its_page() {
 }
 
 #[test]
-fn a_malformed_descriptor_is_refused_not_guessed() {
+fn malformed_descriptor_refused() {
     // An item whose data runs past the end.
     assert_eq!(Layout::parse(&BOOT_KEYBOARD[..BOOT_KEYBOARD.len() - 4]).err(), Some(ParseError::Truncated));
     assert_eq!(Layout::parse(&[0x05]).err(), Some(ParseError::Truncated));
@@ -168,7 +168,7 @@ fn a_malformed_descriptor_is_refused_not_guessed() {
 }
 
 #[test]
-fn more_controls_than_the_table_holds_is_an_error() {
+fn too_many_controls_error() {
     // Keyboard app; each main item names 16 explicit usages: 3 items = 48 controls.
     let mut d = vec![0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x10];
     for _ in 0..3 {
@@ -183,7 +183,7 @@ fn more_controls_than_the_table_holds_is_an_error() {
 }
 
 #[test]
-fn more_report_ids_than_the_table_holds_is_an_error() {
+fn too_many_report_ids_error() {
     let mut d = vec![0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x01, 0x75, 0x01, 0x95, 0x01];
     for id in 1..=9u8 {
         d.extend([0x85, id, 0x81, 0x02]);
@@ -193,7 +193,7 @@ fn more_report_ids_than_the_table_holds_is_an_error() {
 }
 
 #[test]
-fn a_logical_maximum_is_signed_only_when_the_minimum_is() {
+fn logical_max_signed_with_min() {
     // Logical 0..255 in one byte (`26 ff 00` is 2 bytes; `25 ff` is -1 as 1 byte but 255 here).
     let d = [
         0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, 0x05, 0x07, 0x19, 0x00, 0x29, 0xff, 0x15, 0x00, 0x25, 0xff, 0x75, 0x08, 0x95,
