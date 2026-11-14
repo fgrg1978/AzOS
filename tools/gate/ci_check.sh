@@ -8600,7 +8600,7 @@ par_row threads_row "aarch64 threads: reap window canary"    arm qemu,reap-windo
 # rule; aarch64 and x86_64 always gave 0) and, aarch64 only,
 # `thread-regs-canary` (a new thread starts with zeroed registers: its
 # argument reads 0).
-thread_objects_row() { # <label> <isa: rv|arm> <features> <ok|objects|regs|tls>
+thread_objects_row() { # <label> <isa: rv|arm> <features> <ok|objects|regs|tls|bytid|closed>
     local label="$1" isa="$2" feats="$3" want="$4"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
@@ -8640,23 +8640,25 @@ thread_objects_row() { # <label> <isa: rv|arm> <features> <ok|objects|regs|tls>
     kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
     rm -f "$kcopy" "$dcopy"
     local oks fails need
-    oks="$(grep -aE '\[ABITEST\]   ok   (proc objects|tls|args): ' "$log" | wc -l | tr -d ' ')"
-    fails="$(grep -aE '\[ABITEST\]  FAIL  (proc objects|tls|args): ' "$log" | tr -d '\r')"
+    oks="$(grep -aE '\[ABITEST\]   ok   (proc objects|thread handle|tls|args): ' "$log" | wc -l | tr -d ' ')"
+    fails="$(grep -aE '\[ABITEST\]  FAIL  (proc objects|thread handle|tls|args): ' "$log" | tr -d '\r')"
     case "$want" in
     ok)
         if grep -aqiE "$fault" "$log" 2>/dev/null; then
             bad; echo "      the kernel faulted:"
             grep -aiE -m3 "$fault" "$log" | tr -d '\r' | sed 's|^|        |'
-        elif [ "$oks" = 4 ] && [ -z "$fails" ]; then
+        elif [ "$oks" = 8 ] && [ -z "$fails" ]; then
             ok; rm -f "$log"; return
         else
-            bad; echo "      want 4 ok and no FAIL; read $oks ok:"
+            bad; echo "      want 8 ok and no FAIL; read $oks ok:"
         fi ;;
-    objects|regs|tls)
+    objects|regs|tls|bytid|closed)
         case "$want" in
         objects) need="proc objects: a port a thread made outlives the thread" ;;
         regs)    need="args: a new thread receives its argument" ;;
         tls)     need="tls: a thread made with tls = 0 starts with 0" ;;
+        bytid)   need="thread handle: the process id is no thread handle" ;;
+        closed)  need="thread handle: a closed handle is refused" ;;
         esac
         if printf '%s\n' "$fails" | qgrep -qF "$need"; then
             ok; rm -f "$log"; return
@@ -8672,6 +8674,8 @@ par_row thread_objects_row "thread objects canary"               rv  qemu,thread
 par_row thread_objects_row "aarch64 thread objects canary"       arm qemu,thread-objects-canary objects
 par_row thread_objects_row "aarch64 thread args: regs canary"    arm qemu,thread-regs-canary regs
 par_row thread_objects_row "threads: tls zero canary"            rv  qemu,thread-tls-zero-canary tls
+par_row thread_objects_row "thread handle: delegate by tid canary"  rv  qemu,delegate-by-tid-canary bytid
+par_row thread_objects_row "thread handle: close keeps canary"      rv  qemu,thread-cap-close-keeps-canary closed
 
 # ── W^X: a process's code and read-only data are not writable ────
 #
@@ -12840,7 +12844,7 @@ host_job host_canary_row "seccomp: scanner shapes narrow canary" seccomp-tests s
 # The call families' typed errors (azos_abi::call_error): the canary decodes the
 # first status each family names to Other, which the table must catch.
 host_job host_canary_row "abi: a named status decodes to Other canary" abi-tests other-is-documented-canary every_status_decodes_to_its_documented_variant
-host_job host_canary_row "abi: SYS_ALERT a4 ignored canary" abi-tests alert-a4-ignored-canary alert_reserves_its_fifth_word
+host_job host_canary_row "abi: SYS_STOP a4 ignored canary" abi-tests stop-a4-ignored-canary stop_reserves_its_fifth_word
 host_job host_canary_row "abi: socket kind reserved bit canary" abi-tests kind-reserved-bits-canary kind_words_name_a_transport_and_flags
 host_job host_canary_row "abi: SockAddr v4 tail canary" abi-tests sockaddr-v4-tail-canary an_address_is_one_shape_for_both_families
 host_job host_canary_row "abi: SockAddr v4 scope canary" abi-tests sockaddr-v4-scope-canary an_address_is_one_shape_for_both_families
@@ -14521,11 +14525,29 @@ host_job domain_host_row "stop: reason recorded, DOMAIN_CAP on" syscall-tests on
 host_job domain_host_row "stop: reason recorded, DOMAIN_CAP off" syscall-tests cap-off stop_reason::
 host_job domain_host_canary_row "stop: reason unrecorded canary" syscall-tests stop-reason-unrecorded-canary \
     stop_reason_goes_into_the_record
-# Minting and SYS_ALERT have no option: a supervisor stops what it started in both cells.
+# Minting and SYS_STOP have no option: a supervisor stops what it started in both cells.
 host_job domain_host_row "domain cap: alert, DOMAIN_CAP on" syscall-tests on an_alert_needs_write_on_the_domain_handle
 host_job domain_host_row "domain cap: alert, DOMAIN_CAP off" syscall-tests cap-off an_alert_needs_write_on_the_domain_handle
 host_job domain_host_canary_row "domain cap: alert needs the option canary" syscall-tests alert-needs-domain-cap-canary \
     an_alert_needs_write_on_the_domain_handle cap-off
+# Cap<Thread> (`thread_cap.rs`): the only name of a thread, the only target of a delegate.
+# No Kconfig option: the handle is the ABI word of the call (the suite's full row runs it).
+host_job host_canary_row "thread cap: delegate by task id canary" syscall-tests delegate-by-tid-canary \
+    a_task_id_is_no_thread_handle
+host_job host_canary_row "thread cap: process id as authority canary" syscall-tests delegate-by-tid-canary \
+    the_process_id_is_no_handle_of_any_call
+host_job host_canary_row "thread cap: ended thread canary" syscall-tests thread-cap-ended-canary \
+    a_handle_to_an_ended_thread_is_stale
+host_job host_canary_row "thread cap: another process canary" syscall-tests thread-cap-ended-canary \
+    a_thread_handle_names_no_thread_of_another_process
+host_job host_canary_row "thread cap: close keeps canary" syscall-tests thread-cap-close-keeps-canary \
+    a_closed_thread_handle_is_refused
+host_job host_canary_row "thread cap: read-only mint canary" syscall-tests thread-cap-read-only-canary \
+    a_delegate_moves_the_warrant_to_the_thread_the_handle_names
+host_job host_canary_row "thread cap: transferable mint canary" syscall-tests thread-cap-transferable-canary \
+    a_thread_handle_never_leaves_its_process
+host_job host_canary_row "linux: gettid is the pid canary (linux-abi)" linux-abi-tests gettid-is-pid-canary \
+    a_thread_is_named_by_the_stack_it_runs_on
 # DOMAIN_NARROW: the Domain's own narrowing has no option (the same in both cells), the op is
 # gated by DOMAIN_CAP (the syscall-tests rows above run it on and off).
 host_job domain_host_row "domain narrow: limits, DOMAIN_CAP on" sched-wake-tests on domain_narrow::
