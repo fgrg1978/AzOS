@@ -277,12 +277,6 @@ pub enum FsOp {
     MetaCommit,
     /// A data write that commits nothing; ordered by the caller's epochs.
     DataWrite,
-    /// The record a crash leaves behind: durable on its own, ordered after
-    /// nothing.
-    CrashLog,
-    /// The write that switches the boot slot: every write before it (the new
-    /// slot's image) durable first, and the switch durable when it returns.
-    SlotSwitch,
 }
 
 /// What [`required_flags`] answers.
@@ -308,17 +302,16 @@ pub const fn required_flags(op: FsOp, geo: Geometry) -> Required {
     let fua = geo.fua && !cfg!(feature = "fua-silently-dropped-canary");
     match (op, fua) {
         (FsOp::DataWrite, _) => Required::Flags(0),
-        (FsOp::Sync, true) | (FsOp::SlotSwitch, true) => Required::Flags(FLAG_PREFLUSH | FLAG_FUA),
-        (FsOp::MetaCommit, true) | (FsOp::CrashLog, true) => Required::Flags(FLAG_FUA),
+        (FsOp::Sync, true) => Required::Flags(FLAG_PREFLUSH | FLAG_FUA),
+        (FsOp::MetaCommit, true) => Required::Flags(FLAG_FUA),
         // Gate canary `fua-silently-dropped-canary`: a device with FUA is
         // sent the row without it and nothing behind it.
-        (FsOp::Sync, false) | (FsOp::SlotSwitch, false) if geo.fua => Required::Flags(FLAG_PREFLUSH),
-        (FsOp::MetaCommit, false) | (FsOp::CrashLog, false) if geo.fua => Required::Flags(0),
+        (FsOp::Sync, false) if geo.fua => Required::Flags(FLAG_PREFLUSH),
+        (FsOp::MetaCommit, false) if geo.fua => Required::Flags(0),
         // Gate canary `sync-without-flush-canary`: a sync on a device with no
         // FUA ends with its last write, and no flush.
         (FsOp::Sync, false) if cfg!(feature = "sync-without-flush-canary") => Required::Flags(0),
-        (FsOp::Sync, false) | (FsOp::MetaCommit, false) | (FsOp::CrashLog, false) => Required::FlushAfter(0),
-        (FsOp::SlotSwitch, false) => Required::FlushAfter(FLAG_PREFLUSH),
+        (FsOp::Sync, false) | (FsOp::MetaCommit, false) => Required::FlushAfter(0),
     }
 }
 

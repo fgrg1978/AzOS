@@ -100,31 +100,11 @@ fn a_data_write_asks_for_nothing_on_either_device() {
     assert_eq!(sent(FsOp::DataWrite, false), [Rq::Write(0)]);
 }
 
-#[test]
-fn a_crash_log_record_with_fua_is_one_fua_write() {
-    assert_eq!(sent(FsOp::CrashLog, true), [Rq::Write(FLAG_FUA)]);
-}
-
-#[test]
-fn a_crash_log_record_without_fua_is_the_write_and_a_flush() {
-    assert_eq!(sent(FsOp::CrashLog, false), [Rq::Write(0), Rq::Flush]);
-}
-
-#[test]
-fn a_slot_switch_with_fua_is_one_preflush_fua_write() {
-    assert_eq!(sent(FsOp::SlotSwitch, true), [Rq::Write(FLAG_PREFLUSH | FLAG_FUA)]);
-}
-
-#[test]
-fn a_slot_switch_without_fua_is_flushed_on_both_sides() {
-    assert_eq!(sent(FsOp::SlotSwitch, false), [Rq::Write(FLAG_PREFLUSH), Rq::Flush]);
-}
-
 /// Every op but a data write is durable when it returns, on either device,
 /// and no device is sent a FUA it does not have.
 #[test]
 fn every_op_that_commits_is_durable_and_fua_goes_only_where_it_is_native() {
-    for op in [FsOp::Sync, FsOp::MetaCommit, FsOp::CrashLog, FsOp::SlotSwitch] {
+    for op in [FsOp::Sync, FsOp::MetaCommit] {
         for fua in [true, false] {
             let log = sent(op, fua);
             assert!(durable(&log), "{op:?} fua={fua}: {log:?}");
@@ -136,7 +116,7 @@ fn every_op_that_commits_is_durable_and_fua_goes_only_where_it_is_native() {
 #[test]
 fn a_device_with_no_medium_is_refused_before_anything_is_written() {
     let geo = Geometry { sectors: 0, fua: true };
-    for op in [FsOp::Sync, FsOp::MetaCommit, FsOp::DataWrite, FsOp::CrashLog, FsOp::SlotSwitch] {
+    for op in [FsOp::Sync, FsOp::MetaCommit, FsOp::DataWrite] {
         assert_eq!(required_flags(op, geo), Required::Refuse, "{op:?}");
     }
     let mut d = Rec::new(true);
