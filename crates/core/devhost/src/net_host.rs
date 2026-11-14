@@ -12,7 +12,7 @@ use azos_abi::cap::CapPerms;
 use azos_devif::net::{FAMILY_V4, FAMILY_V6, NAME_MAX};
 use azos_devif::{outcome, Address, NtpStatus, Out, Query};
 
-use crate::khost::Caller;
+use crate::caller::Caller;
 
 /// Sleep about a millisecond, or until woken: the wait function of a task that
 /// waits on the stack (`dns::resolve_with_yield`, `ntp::ntp_sync_with_yield`).
@@ -72,3 +72,6 @@ impl azos_devif::Net for Server {
         Out::ok(ntp_status())
     }
 }
+
+/// The row of `Net` in the kernel's endpoint table.
+pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::NET, azos_devif::NetIdl, Server);

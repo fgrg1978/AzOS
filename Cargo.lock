@@ -259,6 +259,9 @@ dependencies = [
  "azos_drv_sys",
  "azos_idl",
  "azos_ipc",
+ "azos_net",
+ "azos_sched",
+ "azos_sync",
 ]
 
 [[package]]

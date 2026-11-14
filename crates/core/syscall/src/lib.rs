@@ -48,7 +48,7 @@ pub mod foreign_fork;
 pub mod threads;
 pub mod topo_sched;
 pub mod motor_host;
-pub mod authority_host;
+pub use azos_devhost::authority_host;
 pub mod sensor_host;
 pub mod block_host;
 pub mod link_key;
@@ -56,7 +56,7 @@ pub mod entropy;
 /// The kernel's clock discipline and the `Clock` interface it hosts.
 pub mod clock;
 /// The `Net` interface the kernel hosts: the resolver and the SNTP client's state.
-pub mod net_host;
+pub use azos_devhost::net_host;
 /// The `Display` interface the kernel hosts: the framebuffer's connector, its modes
 /// and the path from a display server's surface to the screen.
 pub mod display;
@@ -74,7 +74,7 @@ pub mod keys;
 /// The envelope rule of the effects a task asks for (`mic`, `cam`).
 pub mod effect;
 /// The check of a mounted volume, run by hand: the `Volume` interface the kernel hosts.
-pub mod volume_host;
+pub use azos_devhost::volume_host;
 /// The frame class's pool and the `Frame` interface the kernel hosts: the camera's
 /// frames, copied to a task's buffer.
 #[cfg(feature = "use-robot")]

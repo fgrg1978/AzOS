@@ -8,7 +8,7 @@ use azos_abi::cap::CapPerms;
 use azos_devif::authority::{put_bytes, FRAME_BYTES, PUT_BYTES, PUT_WORDS};
 use azos_devif::{outcome, Out};
 
-use crate::khost::Caller;
+use crate::caller::Caller;
 
 /// An extension's answer to frame `kind` with `payload` from task `tid`.
 pub type FrameHandler = fn(kind: u8, payload: &[u8], tid: u32);
@@ -107,3 +107,6 @@ impl azos_devif::Authority for Server {
         Out::ok(())
     }
 }
+
+/// The row of `Authority` in the kernel's endpoint table.
+pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::AUTHORITY, azos_devif::AuthorityIdl, Server);

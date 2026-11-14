@@ -15,6 +15,9 @@ azos_devif = { workspace = true }
 azos_drv_sys = { workspace = true }
 azos_idl = { workspace = true }
 azos_ipc = { workspace = true }
+azos_net = { workspace = true }
+azos_sched = { workspace = true }
+azos_sync = { workspace = true }
 
 [features]
 # The Robot application domain: a caller's buffer held across a copy

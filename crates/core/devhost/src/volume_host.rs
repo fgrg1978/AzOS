@@ -14,7 +14,7 @@ use azos_abi::cap::CapPerms;
 use azos_devif::volume::{Report, VOLUMES};
 use azos_devif::{outcome, Out};
 
-use crate::khost::Caller;
+use crate::caller::Caller;
 
 azos_common::ro_hook! {
     /// Check volume `n` (`azos_devif::volume`: 0 the boot volume, `p` the
@@ -48,3 +48,6 @@ impl azos_devif::Volume for Server {
         }
     }
 }
+
+/// The row of `Volume` in the kernel's endpoint table.
+pub const ROW: crate::row::Hosted = crate::hosted!(azos_devif::key::VOLUME, azos_devif::VolumeIdl, Server);

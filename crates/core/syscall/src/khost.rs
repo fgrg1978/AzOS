@@ -177,14 +177,14 @@ const HOSTED: &[Hosted] = {
         hosted!(k::UART, UartIdl, crate::devices::UartServer),
         #[cfg(feature = "board-io")]
         hosted!(k::ADC, AdcIdl, crate::adc_host::AdcServer),
-        hosted!(k::NET, NetIdl, crate::net_host::Server),
+        azos_devhost::net_host::ROW,
         hosted!(k::DISPLAY, DisplayIdl, crate::display::Server),
         hosted!(k::MEMCTL, MemCtlIdl, crate::memctl::Server),
         hosted!(k::KEYS, KeysIdl, crate::keys::Server),
-        hosted!(k::AUTHORITY, AuthorityIdl, crate::authority_host::Server),
+        azos_devhost::authority_host::ROW,
         #[cfg(feature = "use-robot")]
         hosted!(k::FRAME, FrameIdl, crate::frame_host::Server),
-        hosted!(k::VOLUME, VolumeIdl, crate::volume_host::Server),
+        azos_devhost::volume_host::ROW,
         #[cfg(feature = "virtio-snd")]
         hosted!(k::SOUND, SoundIdl, crate::sound_host::Server),
         #[cfg(feature = "hv")]

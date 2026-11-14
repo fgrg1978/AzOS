@@ -159,7 +159,7 @@ pub mod entropy;
 #[path = "../../../../crates/core/syscall/src/clock.rs"]
 pub mod clock;
 // The `Net` interface (the resolver and the SNTP client's state).
-#[path = "../../../../crates/core/syscall/src/net_host.rs"]
+#[path = "../../../../crates/core/devhost/src/net_host.rs"]
 pub mod net_host;
 // The `Display` interface (the framebuffer's connector, modes, claim and
 // present).
@@ -188,7 +188,7 @@ pub mod schedctl;
 #[path = "../../../../crates/core/syscall/src/effect.rs"]
 pub mod effect;
 // The `Volume` interface (the check of a mounted volume, by hand).
-#[path = "../../../../crates/core/syscall/src/volume_host.rs"]
+#[path = "../../../../crates/core/devhost/src/volume_host.rs"]
 pub mod volume_host;
 // The `Frame` interface and the frame class's pool.
 #[cfg(feature = "use-robot")]
@@ -208,7 +208,7 @@ pub mod devices;
 #[path = "../../../../crates/core/syscall/src/motor_host.rs"]
 pub mod motor_host;
 // The `Authority` interface, the real file.
-#[path = "../../../../crates/core/syscall/src/authority_host.rs"]
+#[path = "../../../../crates/core/devhost/src/authority_host.rs"]
 pub mod authority_host;
 #[path = "../../../../crates/core/syscall/src/sensor_host.rs"]
 pub mod sensor_host;

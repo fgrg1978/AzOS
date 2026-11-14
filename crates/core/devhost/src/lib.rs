@@ -14,3 +14,10 @@
 pub mod caller;
 pub mod denial;
 pub mod row;
+
+/// The `Authority` interface the kernel hosts: a ring-3 engine's protocol frame, answered by its extension's handler.
+pub mod authority_host;
+/// The `Net` interface the kernel hosts: the resolver and the SNTP client's state.
+pub mod net_host;
+/// The check of a mounted volume, run by hand: the `Volume` interface the kernel hosts.
+pub mod volume_host;
