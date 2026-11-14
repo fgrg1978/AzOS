@@ -326,7 +326,7 @@ checks its own table for the handle and its rights.
 older than its last change:
 
 * the task list, at each task made, become a zombie, freed, re-linked to a
-  reaper or swapped at an exec (`azos_sched::set_task_view_hook`,
+  reaper or swapped at an exec (`azos_sched::TaskHooks::view`,
   `kernel/src/boot/inspect_tasks.rs`); a spawn's caller finds its child, and
   a reaped child is gone, when the call returns;
 * a view's `endpoints/<name>/{index, server}`, at each change in the endpoint
