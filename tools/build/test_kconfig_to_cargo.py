@@ -820,7 +820,7 @@ KASLR_PIE = " -C relocation-model=static"
 # The tests below judge the codegen flags alone, so their configs pin the policy: KASLR
 # probes by default on every build type (test_kaslr_links_position_independent).
 NO_SLIDE = "CONFIG_KASLR_NEVER=y"
-KASLR_PIE_X86 = " -C relocation-model=pie -Z relax-elf-relocations=yes"
+KASLR_PIE_X86 = " -C relocation-model=pie -Z relax-elf-relocations=yes -Z direct-access-external-data=yes -Z plt=yes"
 
 
 def _pie(isa: str) -> str:
@@ -968,7 +968,7 @@ def test_kaslr_links_position_independent() -> None:
     with tempfile.TemporaryDirectory() as td:
         t = Path(td)
         for isa, model in (("AARCH64", "static"), ("RISCV64", "static"), ("X86_64", "pie")):
-            pie = f" -C relocation-model={model}" + (" -Z relax-elf-relocations=yes" if isa == "X86_64" else "")
+            pie = KASLR_PIE_X86 if isa == "X86_64" else f" -C relocation-model={model}"
             out = _expand([f"CONFIG_ARCH_{isa}=y", "CONFIG_KASLR_PROBE=y"], t, "p.config")
             assert "CONFIG_KASLR_PROBE=y" in out and "CONFIG_KASLR_AVAILABLE=y" in out, isa
             assert pie in _isa(t / "p.config", "--rustflags"), isa
@@ -977,6 +977,8 @@ def test_kaslr_links_position_independent() -> None:
             assert pie in _isa(t / "r.config", "--rustflags"), isa
             _expand([f"CONFIG_ARCH_{isa}=y", "CONFIG_KASLR_NEVER=y"], t, "n.config")
             assert "relocation-model" not in _isa(t / "n.config", "--rustflags"), isa
+            assert "direct-access-external-data" not in _isa(t / "n.config", "--rustflags"), isa
+            assert "plt=yes" not in _isa(t / "n.config", "--rustflags"), isa
         out = _expand(["CONFIG_ARCH_RISCV64=y", "CONFIG_HWCLASS_EMBEDDED=y", "CONFIG_KASLR_PROBE=y"], t, "e.config")
         assert "CONFIG_KASLR_AVAILABLE=y" not in out and "CONFIG_KASLR_PROBE=y" not in out
         assert "relocation-model" not in _isa(t / "e.config", "--rustflags")

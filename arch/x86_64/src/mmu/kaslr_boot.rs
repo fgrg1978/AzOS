@@ -13,8 +13,8 @@
 //!
 //!  * addresses reach this function as arguments from `boot.S` (`lea`, RIP-
 //!    relative, so they are the physical addresses the PC runs at), never
-//!    through an `extern` static (a GOT slot the relocations have not filled)
-//!    or a function pointer loaded from memory;
+//!    through an `extern` static (a GOT slot, where one is left, is filled by
+//!    the relocations) or a function pointer loaded from memory;
 //!  * no `panic!`, no formatting: the panic path loads a `Location` through a
 //!    pointer the relocations have not fixed yet. The shared arithmetic in
 //!    `azos_arch_api::kaslr` has the same rule.

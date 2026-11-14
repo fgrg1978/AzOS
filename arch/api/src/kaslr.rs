@@ -51,13 +51,12 @@ pub const SEED_DT: u64 = 2;
 // ── the slide ──────────────────────────────────────────────────────────────
 //
 // **Every function the boot calls before its relocations are applied is
-// `#[inline(always)]`.** A call from another crate is, in a `pie` link (x86_64
-// with the retpoline thunks), `movq f@GOTPCREL(%rip), %r11; call
-// __x86_indirect_thunk_r11`: a load from a GOT slot that holds zero until the
-// walk this module implements has run. The build asks the linker to relax such
-// loads (`-Z relax-elf-relocations`, tools/build/kconfig_to_cargo.py); inlined into
-// the arch crate's boot function, the arithmetic is code in one place and
-// calls nothing, whatever the linker does.
+// `#[inline(always)]`.** The x86_64 `pie` build makes calls between crates
+// direct (`kaslr_rustflags`, tools/build/kconfig_to_cargo.py), but a call the
+// linker had to route through the GOT would load a slot that holds zero until
+// the walk this module implements has run. Inlined into the arch crate's boot
+// function, the arithmetic is code in one place and calls nothing, whatever
+// the flags and the linker do.
 
 /// Where an ISA lets the kernel image sit, in bytes of virtual address
 /// space counted from the window's start (so no value here has to represent

@@ -342,18 +342,33 @@ def kaslr_rustflags(cfg: dict[str, str]) -> list[str]:
     relocation can slide; `pie` makes the same code `lea sym(%rip)`, still
     resolved at link time, and the code model stays `kernel`. A build without
     it fails to link (an `R_X86_64_32S` in a `-pie` link), it does not boot
-    wrong. It also needs `-Z relax-elf-relocations=yes`: `pie` code loads a
-    symbol another codegen unit or crate defines through the GOT (`movq
-    sym@GOTPCREL(%rip)`, also the callee of every call under the retpoline
-    thunks), and only a relocation marked relaxable lets the linker turn that
-    into `lea sym(%rip)`. Without it the boot's pre-relocation Rust
-    (`x86_64_early_kaslr`) reads a GOT slot that holds zero until its own walk
-    has run. `n` leaves the build exactly as it was."""
+    wrong.
+
+    `pie` alone would also treat every symbol another crate or codegen unit
+    defines as preemptible and reach it through the GOT, as a shared object
+    must. The kernel is one static image that nothing interposes on, so two
+    flags make those symbols local again, as `static` had them:
+    `-Z direct-access-external-data=yes` marks every upstream declaration
+    `dso_local` (functions and statics: `call f`, `addq sym(%rip)`), and
+    `-Z plt=yes` does the same for the calls LLVM emits itself (`memcpy`,
+    `memset`), which have no Rust declaration. Without them a direct call
+    becomes `movq f@GOTPCREL(%rip), %r11; call __x86_indirect_thunk_r11`
+    under the retpoline thunks: the linker can relax the load into a `lea`,
+    never the call, so a direct call pays the retpoline (or, patched, an
+    indirect jump), and the boot's pre-relocation Rust (`x86_64_early_kaslr`)
+    could read a GOT slot that holds zero until its own walk has run.
+    `-Z relax-elf-relocations=yes` stays for what still names the GOT
+    (assembly, a symbol only the linker defines). Calls through a function
+    pointer or a vtable are untouched: they keep the thunk.
+    tools/lint/x86_64_direct_calls_check.sh proves the linked kernel.
+    `n` leaves the build exactly as it was."""
     if cfg.get("CONFIG_KASLR_AVAILABLE") != "y" or cfi_policy(cfg, "KASLR") == "never":
         return []
     x86 = cfg.get("CONFIG_ARCH_X86_64") == "y"
-    return ["-C", f"relocation-model={'pie' if x86 else 'static'}"] \
-        + (["-Z", "relax-elf-relocations=yes"] if x86 else [])
+    if not x86:
+        return ["-C", "relocation-model=static"]
+    return ["-C", "relocation-model=pie", "-Z", "relax-elf-relocations=yes",
+            "-Z", "direct-access-external-data=yes", "-Z", "plt=yes"]
 
 
 def livepatch_rustflags(cfg: dict[str, str]) -> list[str]:
