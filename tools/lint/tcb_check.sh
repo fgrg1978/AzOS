@@ -110,7 +110,7 @@ ipc sched syscall stack energy
 crypto
 actuation channel ext-api
 config topology dtb
-linux-abi
+linux-abi personality
 percpu trace
 chaos decision
 hv
@@ -160,6 +160,9 @@ kit image hyp-api
 # and the decision records write into; it depends on rings and limits only.
 # `seclog` is CORE by the same direction: `records` and `decision` take the
 # security records' layout from it; it depends on rings and crypto only.
+
+# `personality` is CORE by the same direction: the personality contract and
+# its generated dispatch, a dependency of `syscall`; it depends on abi only.
 
 # `linux-abi` joined CORE: the Linux personality's
 # numbers and layouts, a dependency of `sched` (the initial stack's auxv) and
