@@ -125,6 +125,8 @@ use azos_arch_api::{MemType, Mmu, MmuError, PagePerms};
 
 pub struct Arch;
 pub static ARCH: Arch = Arch;
+/// Stand-in for `azos_arch::ArchImpl`, for the contract's associated consts.
+pub type ArchImpl = Arch;
 
 /// The page-table root whose shootdowns [`SHOOTDOWNS_ON_WATCHED_ROOT`] counts
 /// (0: none). Per root, so a test running beside others counts only its own.
@@ -347,6 +349,11 @@ impl azos_arch_api::ArchPlatform for Arch {
     }
     fn user_root_word(&self, root_phys: usize, asid: u16) -> usize { mmu::make_satp(root_phys, asid) }
     fn install_user_root_local(&self, _word: usize) {}
+    const KERNEL_PHYS_TO_VIRT_OFFSET: usize = 0;
+    const KERNEL_IMAGE_OFFSET: usize = 0;
+    fn image_is_separate(&self) -> bool { false }
+    fn is_image_va(&self, _va: usize) -> bool { false }
+    fn image_to_phys(&self, va: usize) -> usize { va }
     fn irq_token_enabled(&self, token: u64) -> bool { token != 0 }
     fn irq_mask(&self) -> usize { self.disable_all().0 as usize }
     fn irq_unmask(&self, token: usize) { self.restore(InterruptState(token as u64)) }

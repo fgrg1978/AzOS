@@ -43,6 +43,8 @@ pub use mmu::{PAGE_SHIFT, PAGE_SIZE};
 /// Stand-in singleton for `azos_arch::ARCH`.
 pub struct Arch;
 pub static ARCH: Arch = Arch;
+/// Stand-in for `azos_arch::ArchImpl`, for the contract's associated consts.
+pub type ArchImpl = Arch;
 
 /// The arch contract's `ArchPlatform`, host bodies: plain stores for zeroing,
 /// no caches or TLBs to maintain. Shared files call these through `ARCH`
@@ -60,6 +62,11 @@ impl azos_arch_api::ArchPlatform for Arch {
     }
     fn user_root_word(&self, root_phys: usize, asid: u16) -> usize { mmu::make_satp(root_phys, asid) }
     fn install_user_root_local(&self, _word: usize) {}
+    const KERNEL_PHYS_TO_VIRT_OFFSET: usize = 0;
+    const KERNEL_IMAGE_OFFSET: usize = 0;
+    fn image_is_separate(&self) -> bool { false }
+    fn is_image_va(&self, _va: usize) -> bool { false }
+    fn image_to_phys(&self, va: usize) -> usize { va }
     fn irq_token_enabled(&self, _token: u64) -> bool { true }
     fn irq_mask(&self) -> usize { 0 }
     fn irq_unmask(&self, _token: usize) {}

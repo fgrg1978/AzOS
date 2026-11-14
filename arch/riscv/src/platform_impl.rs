@@ -8,6 +8,24 @@ use crate::api_impl::Riscv64;
 use azos_arch_api::{ArchPlatform, Mmu};
 
 impl ArchPlatform for Riscv64 {
+    const KERNEL_PHYS_TO_VIRT_OFFSET: usize = 0;
+    const KERNEL_IMAGE_OFFSET: usize = 0;
+
+    #[inline(always)]
+    fn image_is_separate(&self) -> bool {
+        crate::mmu::kaslr::image_slid()
+    }
+
+    #[inline(always)]
+    fn is_image_va(&self, va: usize) -> bool {
+        crate::mmu::kaslr::is_image_va(va as u64)
+    }
+
+    #[inline(always)]
+    fn image_to_phys(&self, va: usize) -> usize {
+        crate::mmu::kaslr::image_phys(va as u64) as usize
+    }
+
     #[inline(always)]
     fn irq_token_enabled(&self, token: u64) -> bool {
         token & crate::cpu::SSTATUS_SIE as u64 != 0

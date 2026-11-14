@@ -138,6 +138,32 @@ pub trait ArchPlatform: Send + Sync {
     /// Close a window [`Self::pt_window_open`] opened.
     fn pt_window_close(&self, _saved: u64) {}
 
+    /// Where the kernel reaches RAM: `phys_to_virt(pa) == pa + this`. aarch64
+    /// `KERNEL_VA_OFFSET` (TTBR1), x86_64 the direct map `DIRECT_MAP_BASE`,
+    /// riscv64 0 (the identity). An associated const, unlike the methods:
+    /// `phys_to_virt` is a `const fn`.
+    const KERNEL_PHYS_TO_VIRT_OFFSET: usize;
+
+    /// How far the image links above its load address: the RAM offset on
+    /// aarch64 and riscv64 (one offset); on x86_64 the top 2 GiB
+    /// (`KERNEL_VA_OFFSET`, -mcmodel=kernel), apart from the direct map.
+    const KERNEL_IMAGE_OFFSET: usize;
+
+    /// Does the kernel image run outside the RAM map, so that an image
+    /// address is not `phys_to_virt` of its frames? Always on x86_64; on
+    /// aarch64 and riscv64 once KASLR slid the image (decided at boot).
+    fn image_is_separate(&self) -> bool;
+
+    /// Is `va` in the image's own region (not the RAM map)? Every x86_64
+    /// address at or above [`Self::KERNEL_IMAGE_OFFSET`]; on aarch64 and
+    /// riscv64 an address in the KASLR image window.
+    fn is_image_va(&self, va: usize) -> bool;
+
+    /// The physical address of an image address ([`Self::is_image_va`]):
+    /// x86_64 through the slide the boot recorded, aarch64 and riscv64
+    /// through the KASLR image bias.
+    fn image_to_phys(&self, va: usize) -> usize;
+
     /// Does `token` (an [`crate::InterruptState`] word, or the token of
     /// [`Self::irq_mask`]) say interrupts were enabled? riscv64 `sstatus.SIE`
     /// set, aarch64 `DAIF.I` clear, x86_64 `RFLAGS.IF` set.

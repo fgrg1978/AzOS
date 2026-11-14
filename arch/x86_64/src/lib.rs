@@ -385,6 +385,20 @@ impl Drop for UserAccess {
 }
 
 impl ArchPlatform for X86_64 {
+    const KERNEL_PHYS_TO_VIRT_OFFSET: usize = mmu::DIRECT_MAP_BASE as usize;
+    const KERNEL_IMAGE_OFFSET: usize = mmu::KERNEL_VA_OFFSET as usize;
+    #[inline(always)]
+    fn image_is_separate(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn is_image_va(&self, va: usize) -> bool {
+        va >= Self::KERNEL_IMAGE_OFFSET
+    }
+    #[inline(always)]
+    fn image_to_phys(&self, va: usize) -> usize {
+        mmu::image_phys(va as u64) as usize
+    }
     #[inline(always)]
     fn irq_token_enabled(&self, token: u64) -> bool {
         token & cpu::RFLAGS_IF != 0

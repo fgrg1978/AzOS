@@ -4,7 +4,7 @@
 ///
 /// These prevent accidentally mixing physical and virtual addresses.
 
-use azos_arch::{PAGE_SIZE, PAGE_SHIFT};
+use azos_arch::{ArchImpl, ArchPlatform, ARCH, PAGE_SIZE, PAGE_SHIFT};
 
 // ─────────────────────────────────────────────────────────────────────────
 // phys_to_virt / virt_to_phys — aarch64 TTBR1 migration scaffold.
@@ -40,27 +40,11 @@ use azos_arch::{PAGE_SIZE, PAGE_SHIFT};
 // offset stops being zero. [`virt_to_phys`] is the explicit inverse for
 // exactly that case: a symbol's own address (a VA once the kernel links
 // high) that must be handed to hardware as a PA.
-// The two offsets, per KERNEL build (riscv64 and every host test build keep
-// the identity; `target_os = "none"` is load-bearing: a bare
-// `target_arch = "aarch64"` also matches this Mac, and setting the offset
-// for host test builds broke `mm-tests`/`syscall-tests`):
-//   - `KERNEL_PHYS_TO_VIRT_OFFSET`, where RAM is reached: aarch64's
-//     `KERNEL_VA_OFFSET` (TTBR1); x86_64's direct map `DIRECT_MAP_BASE`.
-//   - `KERNEL_IMAGE_OFFSET`, how far the image links above its load address:
-//     the same as the RAM offset on aarch64 (one offset); on x86_64 the top
-//     2 GiB (`KERNEL_VA_OFFSET`, -mcmodel=kernel), apart from the direct map,
-//     so all of RAM, not 2 GiB of it, is reachable. The image's physical
-//     place is a boot-time fact on x86_64 (see `virt_to_phys`).
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub const KERNEL_PHYS_TO_VIRT_OFFSET: usize = azos_arch::mmu::KERNEL_VA_OFFSET as usize;
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub const KERNEL_PHYS_TO_VIRT_OFFSET: usize = azos_arch::mmu::DIRECT_MAP_BASE as usize;
-#[cfg(not(all(any(target_arch = "aarch64", target_arch = "x86_64"), target_os = "none")))]
-pub const KERNEL_PHYS_TO_VIRT_OFFSET: usize = 0;
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-pub const KERNEL_IMAGE_OFFSET: usize = azos_arch::mmu::KERNEL_VA_OFFSET as usize;
-#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-pub const KERNEL_IMAGE_OFFSET: usize = KERNEL_PHYS_TO_VIRT_OFFSET;
+// The two offsets are the arch contract's (`ArchPlatform`): where RAM is
+// reached, and how far the image links above its load address. Every host
+// test build keeps the identity through its arch stand-in.
+pub const KERNEL_PHYS_TO_VIRT_OFFSET: usize = <ArchImpl as ArchPlatform>::KERNEL_PHYS_TO_VIRT_OFFSET;
+pub const KERNEL_IMAGE_OFFSET: usize = <ArchImpl as ArchPlatform>::KERNEL_IMAGE_OFFSET;
 
 /// Convert a physical address of kernel-owned memory (a page-table frame,
 /// a PMM page, a COW page) into the address the kernel should dereference
@@ -80,18 +64,7 @@ pub const fn phys_to_virt(pa: usize) -> usize {
 /// and not executable.
 #[inline(always)]
 pub fn image_is_separate() -> bool {
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    {
-        true
-    }
-    #[cfg(all(any(target_arch = "aarch64", target_arch = "riscv64"), target_os = "none"))]
-    {
-        azos_arch::mmu::kaslr::image_slid()
-    }
-    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"), target_os = "none")))]
-    {
-        false
-    }
+    ARCH.image_is_separate()
 }
 
 /// Is `va` an address in the image's own region (not the RAM map)? True for
@@ -99,19 +72,7 @@ pub fn image_is_separate() -> bool {
 /// KASLR image window (never when the build does not slide); false elsewhere.
 #[inline(always)]
 pub fn is_image_va(va: usize) -> bool {
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    {
-        va >= KERNEL_IMAGE_OFFSET
-    }
-    #[cfg(all(any(target_arch = "aarch64", target_arch = "riscv64"), target_os = "none"))]
-    {
-        azos_arch::mmu::kaslr::is_image_va(va as u64)
-    }
-    #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"), target_os = "none")))]
-    {
-        let _ = va;
-        false
-    }
+    ARCH.is_image_va(va)
 }
 
 /// Inverse of [`phys_to_virt`]: given the kernel's own view of an address
@@ -139,21 +100,9 @@ pub fn virt_to_phys(va: usize) -> usize {
 
 /// An image address's physical address. x86_64: through the boot's recorded
 /// slide. aarch64 and riscv64: through the image bias the KASLR boot recorded.
-/// Never reached elsewhere.
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 #[inline(always)]
 fn image_to_phys(va: usize) -> usize {
-    azos_arch::mmu::image_phys(va as u64) as usize
-}
-#[cfg(all(any(target_arch = "aarch64", target_arch = "riscv64"), target_os = "none"))]
-#[inline(always)]
-fn image_to_phys(va: usize) -> usize {
-    azos_arch::mmu::kaslr::image_phys(va as u64) as usize
-}
-#[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"), target_os = "none")))]
-#[inline(always)]
-fn image_to_phys(va: usize) -> usize {
-    va - KERNEL_IMAGE_OFFSET
+    ARCH.image_to_phys(va)
 }
 
 /// A physical address.
