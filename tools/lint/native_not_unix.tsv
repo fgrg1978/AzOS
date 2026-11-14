@@ -68,7 +68,7 @@ src	userspace/services/termd/src/service.rs	unix_verb	1
 src	userspace/services/toolbox/src/sound.rs	unix_verb	3
 src	userspace/services/vmmd/src/ctl.rs	unix_verb	1
 src	userspace/tests/abichild/src/main.rs	unix_verb	2
-src	userspace/tests/abitest/src/main.rs	errno	27
+src	userspace/tests/abitest/src/main.rs	errno	26
 src	userspace/tests/abitest/src/main.rs	unix_verb	4
 src	userspace/tests/captest/src/abi_cases.rs	errno	4
 src	userspace/tests/captest/src/main.rs	errno	20

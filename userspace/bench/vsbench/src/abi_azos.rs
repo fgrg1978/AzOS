@@ -303,7 +303,7 @@ impl Proc for AzosAbi {
         for _ in 0..POLL_BOUND {
             match sys::domain::reap_any(0) {
                 Ok((t, _)) if t.raw() == child as u32 => return Ok(()),
-                Ok(_) => return Err(-2004),
+                Ok(_) => return Err(LANE_OTHER_CHILD),
                 // Notices are kept until reaped, so this is a real loss and
                 // not a slow child.
                 Err(sys::call_error::WaitError::NotHeld) => return Err(-2003),
@@ -314,6 +314,12 @@ impl Proc for AzosAbi {
         Err(-2002)
     }
 }
+
+/// The fork lane reaped a child that is not the one it forked: a notice an
+/// earlier lane left.
+const LANE_OTHER_CHILD: i64 = -2004;
+/// The spawn lane's spawn gave no Domain handle to wait on.
+const LANE_NO_HANDLE: i64 = -2006;
 
 /// The image the `spawn+wait` lane starts, NUL-terminated for
 /// `SYS_SPAWN_EX`: the shell's multicall tool, which the volume carries for
@@ -359,7 +365,7 @@ impl Shell for AzosAbi {
             Ok(c) => c,
             Err(e) => return Err(-i64::from(e.code())),
         };
-        let Some(task) = child.task.as_ref() else { return Err(-2006) };
+        let Some(task) = child.task.as_ref() else { return Err(LANE_NO_HANDLE) };
         // Targeted, polled, and a SLEEP between looks (`SPAWN_NAP_NS`): the
         // child runs below this task's priority.
         for _ in 0..POLL_BOUND {
