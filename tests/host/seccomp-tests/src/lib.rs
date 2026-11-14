@@ -1193,7 +1193,7 @@ mod image_profiles {
     const TOPOLOGY_SRC: &str = include_str!("../../../../crates/core/topology/src/builder.rs");
 
     /// The images the shell starts as pipeline stages: the `Cap<Launch>` grants
-    /// its row holds (`SH_CAPS_BASE` and the package tool's `PKG_LAUNCH` in the
+    /// its row may hold (`SH_LAUNCHES` and the package tool's `PKG_LAUNCH` in the
     /// topology builder) that have a native profile. A pipe end arrives in
     /// their startup block as a region, which `startup_init` maps, and a read,
     /// write or close on it sleeps, wakes and gives the end up. Their rows
@@ -1204,14 +1204,13 @@ mod image_profiles {
     /// stage the moment it is in it, and this finds it.
     fn pipe_stages() -> Vec<String> {
         let mut out = Vec::new();
-        for start in ["const SH_CAPS_BASE: &[CapSpec] = &[", "const PKG_LAUNCH: CapSpec = CapSpec {"] {
+        for start in ["pub const SH_LAUNCHES: &[(&[u8], bool)] = &[", "const PKG_LAUNCH: CapSpec = CapSpec {"] {
             let at = TOPOLOGY_SRC.find(start).unwrap_or_else(|| panic!("builder.rs no longer has `{start}`"));
             let rest = &TOPOLOGY_SRC[at..];
             let end = rest.find("\n];").or_else(|| rest.find("\n};")).expect("the end of the grant list");
             let mut span = &rest[..end];
-            while let Some(i) = span.find("from_bytes(TASK_") {
-                let id_start = i + "from_bytes(".len();
-                let id_len = span[id_start..].find(')').expect("a closing parenthesis");
+            while let Some(id_start) = span.find("TASK_") {
+                let id_len = span[id_start..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).expect("the end of a name");
                 let id = &span[id_start..id_start + id_len];
                 span = &span[id_start + id_len..];
                 if !id.ends_with("_IMAGE") {

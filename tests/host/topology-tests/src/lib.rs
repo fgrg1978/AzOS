@@ -5030,8 +5030,8 @@ mod launch_cap_tests {
         let sh = topo.find_task(&MaybeStr::from_bytes(b"SH.ELF")).unwrap();
         assert_eq!(
             topo.caps_of(sh).iter().any(|c| c.perms == CapPerms::EXEC && c.target.as_bytes() == TASK_KIBI_IMAGE),
-            !azos_limits::CONSOLE_LOCKDOWN,
-            "the shell may start the editor (not under the lockdown)",
+            azos_limits::USERSPACE_KIBI && !azos_limits::CONSOLE_LOCKDOWN,
+            "the shell may start the editor when the volume carries it (not under the lockdown)",
         );
     }
 
@@ -5193,24 +5193,63 @@ mod launch_cap_tests {
         assert!(topo.admission_check().is_ok(), "one writer per motor");
     }
 
-    /// **No launch grant names a family tool the domain does not ship.** Asked
-    /// both ways, the shell keeps its grant to start `FLIGHT.ELF` or
-    /// `BEHAVIOR.ELF` exactly when the domain ships it, and every other grant
-    /// whatever it ships; the built list drops one grant per absent tool.
+    /// **No launch grant names an image the volume does not carry.** Asked
+    /// both ways for every image of the shell's launch list, the shell keeps
+    /// the grant exactly when the list says the volume carries it, and no
+    /// other grant moves; an image the list does not name gets none. In the
+    /// built topology the grant (outside the lockdown) and the row both follow
+    /// the image's `USERSPACE_*` option, and one grant is dropped per image
+    /// left off the volume.
     ///
-    /// **Canary.** `sh-unshipped-launch-canary` keeps every grant.
+    /// **Canaries.** `sh-unshipped-launch-canary` keeps every grant;
+    /// `sh-optin-launch-canary` counts TRACECTL, WHY, RG, FD and KIBI as
+    /// carried whatever their options say.
     #[test]
-    fn the_shell_launches_only_the_family_tools_the_domain_ships() {
-        use azos_topology::builder::{sh_launch_kept, BEHAVIOR_ROW, FLIGHT_ROW, SH_LAUNCHES_DROPPED};
-        for (flight, behavior) in [(false, false), (true, false), (false, true), (true, true)] {
-            assert_eq!(sh_launch_kept(b"FLIGHT.ELF", flight, behavior), flight, "FLIGHT.ELF with flight={flight}");
-            assert_eq!(sh_launch_kept(b"BEHAVIOR.ELF", flight, behavior), behavior, "BEHAVIOR.ELF with behavior={behavior}");
-            for img in [&b"TOOLBOX.ELF"[..], b"POWER.ELF", b"CONFIG.ELF", b"OTA.ELF", b"FLIGHT"] {
-                assert!(sh_launch_kept(img, flight, behavior), "{:?} is every domain's", core::str::from_utf8(img));
+    fn the_shell_launches_only_the_images_the_volume_carries() {
+        use azos_topology::builder::{sh_launch_kept, SH_LAUNCHES, SH_LAUNCHES_DROPPED};
+        let name = |img: &[u8]| String::from_utf8_lossy(img).into_owned();
+        for (i, &(img, _)) in SH_LAUNCHES.iter().enumerate() {
+            for carried in [false, true] {
+                let mut list: Vec<(&[u8], bool)> = SH_LAUNCHES.iter().map(|&(n, _)| (n, true)).collect();
+                list[i].1 = carried;
+                assert_eq!(sh_launch_kept(img, &list), carried, "{} with carried={carried}", name(img));
+                for &(other, _) in list.iter().filter(|&&(n, _)| n != img) {
+                    assert!(sh_launch_kept(other, &list), "{} moved with {}", name(other), name(img));
+                }
             }
         }
-        assert_eq!(SH_LAUNCHES_DROPPED, !FLIGHT_ROW as usize + !BEHAVIOR_ROW as usize,
-                   "the shell's list drops one grant per family tool this domain leaves out");
+        assert!(!sh_launch_kept(b"NOTLISTED.ELF", SH_LAUNCHES), "a grant for an image the list does not name");
+
+        let options: [(&[u8], bool); 12] = [
+            (b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX),
+            (b"COREUTIL.ELF", azos_limits::USERSPACE_COREUTIL),
+            (b"POWER.ELF", azos_limits::USERSPACE_POWER),
+            (b"FLIGHT.ELF", azos_limits::USERSPACE_FLIGHT),
+            (b"BEHAVIOR.ELF", azos_limits::USERSPACE_BEHAVIOR),
+            (b"CONFIG.ELF", azos_limits::USERSPACE_CONFIG),
+            (b"OTA.ELF", azos_limits::USERSPACE_OTA),
+            (b"TRACECTL.ELF", azos_limits::USERSPACE_TRACECTL),
+            (b"WHY.ELF", azos_limits::USERSPACE_WHY),
+            (b"RG.ELF", azos_limits::USERSPACE_RG),
+            (b"FD.ELF", azos_limits::USERSPACE_FD),
+            (b"KIBI.ELF", azos_limits::USERSPACE_KIBI),
+        ];
+        assert_eq!(
+            SH_LAUNCHES.iter().map(|&(n, _)| n).collect::<Vec<_>>(),
+            options.iter().map(|&(n, _)| n).collect::<Vec<_>>(),
+            "the shell's launch list and this test name other images",
+        );
+        let topo = default_minimal();
+        let sh = topo.find_task(&MaybeStr::from_bytes(b"SH.ELF")).unwrap();
+        for (img, on) in options {
+            let grant = topo.caps_of(sh).iter()
+                .any(|c| c.kind == CapKind::Node && c.perms == CapPerms::EXEC && c.target == MaybeStr::from_bytes(img));
+            assert_eq!(grant, on && !azos_limits::CONSOLE_LOCKDOWN,
+                       "{}: the shell may start it exactly when the volume carries it, outside the lockdown", name(img));
+            assert_eq!(topo.find_task(&MaybeStr::from_bytes(img)).is_some(), on, "{}: its row follows its option", name(img));
+        }
+        assert_eq!(SH_LAUNCHES_DROPPED, options.iter().filter(|&&(_, on)| !on).count(),
+                   "one grant dropped per image the volume does not carry");
     }
 
     /// Flight is pair-wide: a row holding `WRITE` on the `flight` endpoint

@@ -3138,20 +3138,51 @@ const fn caps_concat<const N: usize>(a: &[CapSpec<'static>], b: &[CapSpec<'stati
     out
 }
 
-/// Does the shell's launch list keep a grant to start `image`? Not when it
-/// names a family tool this domain does not ship (`flight` is [`FLIGHT_ROW`],
-/// `behavior` [`BEHAVIOR_ROW`]): no grant names an image the volume cannot carry.
+/// The images the shell may start outside `CONSOLE_LOCKDOWN` (before the
+/// optional rows' launches), each with whether this build's volume carries
+/// it: its `USERSPACE_*` option, which also declares its row. The shell
+/// holds a grant to start exactly the carried ones ([`sh_launch_kept`]).
+///
+/// **Canary.** `sh-optin-launch-canary` says the volume carries the images
+/// that are opt-in on every domain (the tracer's reader, the decision query
+/// tool and the ported tools) whatever their options say.
+pub const SH_LAUNCHES: &[(&[u8], bool)] = &[
+    (TASK_TOOLBOX_IMAGE, azos_limits::USERSPACE_TOOLBOX),
+    (TASK_COREUTIL_IMAGE, azos_limits::USERSPACE_COREUTIL),
+    (TASK_POWER_IMAGE, azos_limits::USERSPACE_POWER),
+    (TASK_FLIGHT_IMAGE, FLIGHT_ROW),
+    (TASK_BEHAVIOR_IMAGE, BEHAVIOR_ROW),
+    (TASK_CONFIG_IMAGE, azos_limits::USERSPACE_CONFIG),
+    (TASK_OTA_IMAGE, azos_limits::USERSPACE_OTA),
+    (TASK_TRACECTL_IMAGE, azos_limits::USERSPACE_TRACECTL || SH_OPTIN_CANARY),
+    (TASK_WHY_IMAGE, azos_limits::USERSPACE_WHY || SH_OPTIN_CANARY),
+    (TASK_RG_IMAGE, azos_limits::USERSPACE_RG || SH_OPTIN_CANARY),
+    (TASK_FD_IMAGE, azos_limits::USERSPACE_FD || SH_OPTIN_CANARY),
+    (TASK_KIBI_IMAGE, azos_limits::USERSPACE_KIBI || SH_OPTIN_CANARY),
+];
+const SH_OPTIN_CANARY: bool = cfg!(feature = "sh-optin-launch-canary");
+
+/// Does the shell keep a grant to start `image`, given which images the
+/// volume carries (`carried`, as [`SH_LAUNCHES`])? Only when `carried` lists
+/// it as carried: no grant names an image the volume does not carry.
 ///
 /// **Canary.** `sh-unshipped-launch-canary` keeps every grant.
-pub const fn sh_launch_kept(image: &[u8], flight: bool, behavior: bool) -> bool {
+pub const fn sh_launch_kept(image: &[u8], carried: &[(&[u8], bool)]) -> bool {
     if cfg!(feature = "sh-unshipped-launch-canary") {
         return true;
     }
-    !(bytes_eq(image, TASK_FLIGHT_IMAGE) && !flight) && !(bytes_eq(image, TASK_BEHAVIOR_IMAGE) && !behavior)
+    let mut i = 0;
+    while i < carried.len() {
+        if bytes_eq(image, carried[i].0) {
+            return carried[i].1;
+        }
+        i += 1;
+    }
+    false
 }
 
-/// How many grants of the shell's listed launches this domain drops ([`sh_launch_kept`]).
-pub const SH_LAUNCHES_DROPPED: usize = SH_CAPS_LISTED.len() - SH_CAPS_BASE.len();
+/// How many of [`SH_LAUNCHES`] this build's shell holds no grant for.
+pub const SH_LAUNCHES_DROPPED: usize = SH_LAUNCHES.len() - SH_LAUNCHES_KEPT;
 
 const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -3167,108 +3198,43 @@ const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-const fn sh_kept(c: &CapSpec) -> bool {
-    sh_launch_kept(c.target.as_bytes(), FLIGHT_ROW, BEHAVIOR_ROW)
-}
-
-const SH_CAPS_BASE_LEN: usize = {
+const SH_LAUNCHES_KEPT: usize = {
     let mut n = 0;
     let mut i = 0;
-    while i < SH_CAPS_LISTED.len() {
-        n += sh_kept(&SH_CAPS_LISTED[i]) as usize;
+    while i < SH_LAUNCHES.len() {
+        n += sh_launch_kept(SH_LAUNCHES[i].0, SH_LAUNCHES) as usize;
         i += 1;
     }
     n
 };
-const SH_CAPS_BASE_KEPT: [CapSpec<'static>; SH_CAPS_BASE_LEN] = {
-    let mut out = [SH_CAPS_LISTED[0]; SH_CAPS_BASE_LEN];
+/// The shell's trees after its launches. The root directory ([`ROOT_RO`]) is
+/// what it opens its paths beneath: a redirection or `mkdir` changes only
+/// where `/fat` or `/tmp` covers it.
+const SH_TREES: &[CapSpec] = &[FAT_RW, TMP_RW, TASK_VIEW_CAP, ROOT_RO];
+const SH_CAPS_BASE_KEPT: [CapSpec<'static>; SH_LAUNCHES_KEPT + SH_TREES.len()] = {
+    let mut out = [ROOT_RO; SH_LAUNCHES_KEPT + SH_TREES.len()];
     let (mut i, mut n) = (0, 0);
-    while i < SH_CAPS_LISTED.len() {
-        if sh_kept(&SH_CAPS_LISTED[i]) {
-            out[n] = SH_CAPS_LISTED[i];
+    while i < SH_LAUNCHES.len() {
+        if sh_launch_kept(SH_LAUNCHES[i].0, SH_LAUNCHES) {
+            out[n] = CapSpec {
+                kind: CapKind::Node,
+                perms: CapPerms::EXEC,
+                target: MaybeStr::from_bytes(SH_LAUNCHES[i].0), transfer: false, ops: 0,
+            };
             n += 1;
         }
         i += 1;
     }
+    let mut j = 0;
+    while j < SH_TREES.len() {
+        out[n + j] = SH_TREES[j];
+        j += 1;
+    }
     out
 };
+/// Every grant the shell holds outside `CONSOLE_LOCKDOWN` before the optional
+/// rows' launches: the carried [`SH_LAUNCHES`], then [`SH_TREES`].
 const SH_CAPS_BASE: &[CapSpec] = &SH_CAPS_BASE_KEPT;
-/// Every grant the shell may hold outside `CONSOLE_LOCKDOWN` before the
-/// optional rows' launches; [`SH_CAPS_BASE`] is the part this domain keeps.
-const SH_CAPS_LISTED: &[CapSpec] = &[
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(TASK_TOOLBOX_IMAGE), transfer: false, ops: 0,
-    },
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(TASK_COREUTIL_IMAGE), transfer: false, ops: 0,
-    },
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(TASK_POWER_IMAGE), transfer: false, ops: 0,
-    },
-    // The other privileged tools, outside the lockdown only.
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(TASK_FLIGHT_IMAGE), transfer: false, ops: 0,
-    },
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(TASK_BEHAVIOR_IMAGE), transfer: false, ops: 0,
-    },
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(TASK_CONFIG_IMAGE), transfer: false, ops: 0,
-    },
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(TASK_OTA_IMAGE), transfer: false, ops: 0,
-    },
-    // The tracer's reader.
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(TASK_TRACECTL_IMAGE), transfer: false, ops: 0,
-    },
-    // The decision query tool.
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(TASK_WHY_IMAGE), transfer: false, ops: 0,
-    },
-    // The ported search and find tools.
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(TASK_RG_IMAGE), transfer: false, ops: 0,
-    },
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(TASK_FD_IMAGE), transfer: false, ops: 0,
-    },
-    // The ported editor.
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(TASK_KIBI_IMAGE), transfer: false, ops: 0,
-    },
-    FAT_RW,
-    TMP_RW,
-    TASK_VIEW_CAP,
-    // The root directory ([`ROOT_RO`]) the shell opens its paths beneath: a
-    // redirection or `mkdir` changes only where `/fat` or `/tmp` (above)
-    // covers it.
-    ROOT_RO,
-];
 
 /// The shell's way to the terminal: it holds NO grant on `endpoint.term`. Its
 /// row says `imports = ["term"]` (`set_last_task_imports`), the kernel gives

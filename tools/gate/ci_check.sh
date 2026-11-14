@@ -14555,10 +14555,17 @@ host_job host_canary_row "sshd: unread replies canary" sshd-tests sshd-backlog-c
 host_job opt_host_row "sshd: row with COREUTIL launch on" topology-tests CONFIG_SSHD_COREUTIL_EXEC=y the_ssh_row
 host_job host_canary_row "sshd: COREUTIL launch canary" topology-tests sshd-coreutil-canary \
     the_ssh_row_starts_the_write_tools_only_when_the_option_says_so
-# The shell holds no grant to start a family tool the domain does not ship
-# (FLIGHT.ELF, BEHAVIOR.ELF outside the robot domain); the canary keeps them.
-host_job host_canary_row "sh: launch of unshipped family tools canary" topology-tests sh-unshipped-launch-canary \
-    the_shell_launches_only_the_family_tools_the_domain_ships
+# The shell holds no grant to start an image the volume does not carry: the
+# family tools outside the robot domain, and the images opt-in on every domain
+# (TRACECTL, WHY, RG, FD, KIBI) with their USERSPACE_ option off. The suite's
+# cell has RG off; the opt row turns it on. The first canary keeps every
+# grant, the second counts the opt-in images as carried.
+host_job host_canary_row "sh: launch of unshipped images canary" topology-tests sh-unshipped-launch-canary \
+    the_shell_launches_only_the_images_the_volume_carries
+host_job host_canary_row "sh: launch of opt-in images canary" topology-tests sh-optin-launch-canary \
+    the_shell_launches_only_the_images_the_volume_carries
+host_job opt_host_row "sh: launch grants with RG on" topology-tests CONFIG_USERSPACE_RG=y \
+    the_shell_launches_only_the_images_the_volume_carries
 # The installer's subtree (/fat/PKG) is changed only by a tree rooted there
 # (FS_PKG_DIR_RESERVED): the suite's own cell has it on; off, a wide tree covers it.
 host_job opt_host_row "fs: /fat/PKG not reserved" syscall-tests CONFIG_FS_PKG_DIR_RESERVED=n only_a_tree_rooted_at_the_installers_subtree_changes_it

@@ -256,9 +256,13 @@ trace-cap-canary = []
 # their capabilities; every family operation must be refused and recorded.
 # Never in a real build.
 family-cap-canary = []
-# Canary: the shell keeps its grants to start FLIGHT.ELF and BEHAVIOR.ELF in a
-# domain that does not ship them. Never in a real build.
+# Canary: the shell keeps every launch grant, also for an image the volume
+# does not carry. Never in a real build.
 sh-unshipped-launch-canary = []
+# Canary: the shell's launch list counts the images that are opt-in on every
+# domain (TRACECTL, WHY, RG, FD, KIBI) as carried whatever their USERSPACE_
+# options say. Never in a real build.
+sh-optin-launch-canary = []
 # Gate row: the drivetrain (motor.0/motor.1 WRITE) is FLIGHT.ELF's
 # instead of the autorun row's, so `flight arm` from the user shell can
 # succeed (one writer per motor). Implies the actuation profile.
