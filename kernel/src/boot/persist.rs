@@ -168,6 +168,12 @@ pub(crate) fn recover_persistent_state() {
             // every release instead. The topology's key is pinned in the
             // flight recorder on first use; a later boot offering another is
             // refused and recorded (`estop::operator_key_pin_install`).
+            #[cfg(feature = "geofence")]
+            if let Some(g) = azos_topology::get().and_then(|t| t.geofence()) {
+                azos_behavior::safety::geofence_set_deployed_sources(g.position_sources as u32);
+                kprintln!("[GEOFENCE] position sources the topology trusts: {:#x} (the build's: {:#x})",
+                    g.position_sources, azos_limits::GEOFENCE_POSITION_SOURCES);
+            }
             let topology_op_key = azos_topology::get()
                 .map(|t| t.operator_pubkey())
                 .filter(|k| *k != [0u8; OPERATOR_KEY_BYTES]);

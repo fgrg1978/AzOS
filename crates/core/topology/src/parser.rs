@@ -564,6 +564,7 @@ enum Kind8 {
     Nic,
     Model,
     Usb,
+    Geofence,
 }
 
 impl Kind8 {
@@ -676,6 +677,8 @@ fn parse_section_line(line: &[u8]) -> Result<Option<Section<'_>>, ParseError> {
         Ok(Some(Section::V8(Kind8::Mission, &[])))
     } else if trim_trailing_ws(inner) == b"rtc" {
         Ok(Some(Section::V8(Kind8::Rtc, &[])))
+    } else if trim_trailing_ws(inner) == b"geofence" {
+        Ok(Some(Section::V8(Kind8::Geofence, &[])))
     } else if trim_trailing_ws(inner) == b"clock" {
         Ok(Some(Section::Clock))
     } else if trim_trailing_ws(inner) == b"energy" {
@@ -2067,6 +2070,7 @@ enum Stage8<'a> {
     Numa(NumaStage<'a>),
     Envelope(EnvelopeStage<'a>),
     Rtc(RtcStage<'a>),
+    Geofence(GeofenceStage),
     Nic(NicStage<'a>),
     Model(ModelStage<'a>),
     Usb(UsbStage<'a>),
@@ -2088,6 +2092,7 @@ impl<'a> Stage8<'a> {
             Kind8::Numa => Stage8::Numa(NumaStage::new(name)),
             Kind8::Envelope => Stage8::Envelope(EnvelopeStage::new(name)),
             Kind8::Rtc => Stage8::Rtc(RtcStage::new()),
+            Kind8::Geofence => Stage8::Geofence(GeofenceStage::new()),
             Kind8::Nic => Stage8::Nic(NicStage::new(name)),
             Kind8::Model => Stage8::Model(ModelStage::new(name)),
             Kind8::Usb => Stage8::Usb(UsbStage::new(name)),
@@ -2109,6 +2114,7 @@ impl<'a> Stage8<'a> {
             Stage8::Numa(st) => st.kv(line),
             Stage8::Envelope(st) => st.kv(line),
             Stage8::Rtc(st) => st.kv(line),
+            Stage8::Geofence(st) => st.kv(line),
             Stage8::Nic(st) => st.kv(line),
             Stage8::Model(st) => st.kv(line),
             Stage8::Usb(st) => st.kv(line),
@@ -2130,6 +2136,7 @@ impl<'a> Stage8<'a> {
             Stage8::Numa(st) => st.commit(topology),
             Stage8::Envelope(st) => st.commit(topology),
             Stage8::Rtc(st) => st.commit(topology),
+            Stage8::Geofence(st) => st.commit(topology),
             Stage8::Nic(st) => st.commit(topology),
             Stage8::Model(st) => st.commit(topology),
             Stage8::Usb(st) => st.commit(topology),
@@ -2429,6 +2436,45 @@ impl<'a> MissionStage<'a> {
             return Err(ParseError::MissingField);
         }
         topology.set_mission(self.spec).map_err(ParseError::Admission)
+    }
+}
+
+/// The `[geofence]` section: `position_sources` (required), a quoted
+/// comma-separated list of `GEOFENCE_SOURCE_NAMES`, each at most once.
+struct GeofenceStage {
+    spec: crate::types::GeofenceSpec,
+    seen: u16,
+}
+
+impl GeofenceStage {
+    fn new() -> Self {
+        Self { spec: crate::types::GeofenceSpec { position_sources: 0 }, seen: 0 }
+    }
+
+    fn kv(&mut self, line: &[u8]) -> Result<(), ParseError> {
+        let (key, after) = split_kv(line)?;
+        if key != b"position_sources" {
+            return Err(ParseError::UnknownField);
+        }
+        claim(&mut self.seen, 1)?;
+        let list = quoted_only(after, 64)?;
+        for name in list.split(|&b| b == b',') {
+            let name = trim_trailing_ws(name.trim_ascii_start());
+            let bit = crate::types::GEOFENCE_SOURCE_NAMES.iter().position(|n| n.as_bytes() == name)
+                .ok_or(ParseError::BadValue)?;
+            if self.spec.position_sources & (1 << bit) != 0 {
+                return Err(ParseError::BadValue);
+            }
+            self.spec.position_sources |= 1 << bit;
+        }
+        Ok(())
+    }
+
+    fn commit(self, topology: &mut Topology<'_>) -> Result<(), ParseError> {
+        if self.seen & 1 == 0 {
+            return Err(ParseError::MissingField);
+        }
+        topology.set_geofence(self.spec).map_err(ParseError::Admission)
     }
 }
 

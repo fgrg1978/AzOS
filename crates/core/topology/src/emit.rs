@@ -652,6 +652,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
     if a.users() != b.users() { return Some("user"); }
     if a.keys() != b.keys() { return Some("key"); }
     if a.mission() != b.mission() { return Some("mission"); }
+    if a.geofence() != b.geofence() { return Some("geofence"); }
     if a.boot_chain() != b.boot_chain() { return Some("boot_chain"); }
     if a.islands() != b.islands() { return Some("island"); }
     if a.activities() != b.activities() { return Some("activity"); }
@@ -719,6 +720,19 @@ fn emit_format8<W: Write>(topo: &Topology<'_>, out: &mut W) -> Result<(), EmitEr
         writeln!(out, "[mission]")?;
         writeln!(out, "reserve_mj = {}", m.reserve_mj)?;
         if let Some(t) = &m.task { writeln!(out, "task = \"{}\"", quoted(t)?)?; }
+    }
+    if let Some(g) = topo.geofence() {
+        writeln!(out)?;
+        writeln!(out, "[geofence]")?;
+        let mut first = true;
+        write!(out, "position_sources = \"")?;
+        for (bit, name) in crate::types::GEOFENCE_SOURCE_NAMES.iter().enumerate() {
+            if g.position_sources & (1 << bit) != 0 {
+                write!(out, "{}{}", if first { "" } else { "," }, name)?;
+                first = false;
+            }
+        }
+        writeln!(out, "\"")?;
     }
     for r in topo.boot_chain() {
         writeln!(out)?;

@@ -845,6 +845,8 @@ pub struct Topology<'a> {
     keys: Table<KeySpec<'a>, MAX_KEYS>,
     /// The `[mission]` row (format 8).
     mission: Option<MissionSpec<'a>>,
+    /// The `[geofence]` row (format 8).
+    geofence: Option<GeofenceSpec>,
     /// `[boot_chain.NAME]` rows (format 8).
     boot_chain: Table<BootChainSpec<'a>, MAX_BOOT_STAGES>,
     /// `[island.NAME]` rows (format 8).
@@ -2504,6 +2506,20 @@ pub struct MissionSpec<'a> {
     pub task: Option<MaybeStr<'a>>,
 }
 
+/// The `[geofence]` row (CAPS.TOML format 8): the position sources this
+/// deployment trusts, bit `i` the source `i` of
+/// `azos_behavior::safety::PositionSource` ([`GEOFENCE_SOURCE_NAMES`]).
+/// The geofence trusts the sources both it and Kconfig
+/// `GEOFENCE_POSITION_SOURCES` name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GeofenceSpec {
+    /// `position_sources`: a comma-separated list of [`GEOFENCE_SOURCE_NAMES`].
+    pub position_sources: u8,
+}
+
+/// The names `[geofence] position_sources` takes, by bit.
+pub const GEOFENCE_SOURCE_NAMES: [&str; 4] = ["gnss", "uwb", "localizer", "external"];
+
 /// One `[boot_chain.NAME]` row (CAPS.TOML format 8): a stage of the boot
 /// chain and the digest it must measure to. The digests are the first decision
 /// records of the boot.
@@ -2937,6 +2953,24 @@ impl<'a> Topology<'a> {
         Ok(())
     }
 
+    /// The `[geofence]` row, if there is one.
+    pub fn geofence(&self) -> Option<&GeofenceSpec> {
+        self.geofence.as_ref()
+    }
+
+    /// Declare the `[geofence]` row. `Err(DuplicateRow(Geofence))` for a
+    /// second one; `Err(BadRow(Geofence))` for no source or one with no name.
+    pub fn set_geofence(&mut self, spec: GeofenceSpec) -> Result<(), AdmissionError> {
+        if spec.position_sources == 0 || spec.position_sources >> GEOFENCE_SOURCE_NAMES.len() != 0 {
+            return Err(AdmissionError::BadRow(RowKind::Geofence));
+        }
+        if self.geofence.is_some() {
+            return Err(AdmissionError::DuplicateRow(RowKind::Geofence));
+        }
+        self.geofence = Some(spec);
+        Ok(())
+    }
+
     /// Borrow the declared `[boot_chain.NAME]` rows, in file order.
     pub fn boot_chain(&self) -> &[BootChainSpec<'a>] {
         self.boot_chain.as_slice()
@@ -3248,6 +3282,7 @@ impl<'a> Topology<'a> {
             users: Table::new(UserSpec::empty()),
             keys: Table::new(KeySpec::empty()),
             mission: None,
+            geofence: None,
             boot_chain: Table::new(BootChainSpec::empty()),
             islands: Table::new(IslandSpec::empty()),
             activities: Table::new(ActivitySpec::empty()),

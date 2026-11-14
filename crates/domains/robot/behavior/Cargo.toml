@@ -24,6 +24,8 @@ payload-ungated-canary = []
 payload-latch-blocks-safe-canary = []
 # A geofence breach latches without running the providers' stops.
 geofence-latch-only-canary = []
+# safety.rs: the fence acts on a stale or poor fix of a trusted source.
+geofence-any-fix-canary = []
 
 [dependencies]
 azos_common       = { workspace = true }

@@ -130,6 +130,8 @@ estop-release-past-held-canary = []
 estop-release-unwarranted-canary = []
 # Pulled in by #[path] from crates/core/actuation/src/estop.rs.
 estop-kill-switch-not-held-canary = []
+# Pulled in by #[path] from crates/domains/robot/behavior/src/safety.rs.
+geofence-any-fix-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

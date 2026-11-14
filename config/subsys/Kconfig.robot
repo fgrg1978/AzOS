@@ -621,6 +621,30 @@ config GEOFENCE_MIN_SATELLITES
       raise it where multipath makes a 4-satellite fix wander. Was the
       literal GEOFENCE_MIN_SATELLITES = 4 in safety.rs. No cost.
 
+config GEOFENCE_POSITION_SOURCES
+    hex "Geofence: position sources it may trust (bit i: source i)"
+    range 0x1 0xf
+    default 0x1
+    help
+      The sources whose fixes the fence acts on: bit 0 GNSS, bit 1 UWB, bit 2
+      a map localizer, bit 3 an external positioning system
+      (`safety::PositionSource`). The signed topology's `[geofence]
+      position_sources` narrows it for a deployment; the fence trusts the
+      sources both name. A good, fresh fix from any trusted source outside
+      the fence is a breach; a held breach ends only on a good, fresh fix
+      inside it from a trusted source, never on a stale or poor one. GNSS is
+      the one source with a producer today (the GPS stream); the others
+      report through `safety::geofence_report_position`. No cost.
+
+config GEOFENCE_FIX_MAX_AGE_MS
+    int "Geofence: oldest fix it acts on (ms)"
+    range 50 10000
+    default 1000
+    help
+      A fix older than this, from any source, is no evidence for the fence:
+      it neither starts nor ends a breach. The GNSS stream is also held to
+      its own staleness bound by the sensor bus. No cost.
+
 endmenu # RC input and geofence
 
 comment "Fleet OTA has no build-time option: tools/dev/ota_send.py --inventory"

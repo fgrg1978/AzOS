@@ -30,6 +30,8 @@ pub const RC_STICK_FULL_SCALE_PCT: usize = 100;
 pub const GEOFENCE: bool = true;
 pub const GEOFENCE_RADIUS_M: usize = 100;
 pub const GEOFENCE_MIN_SATELLITES: usize = 4;
+pub const GEOFENCE_POSITION_SOURCES: usize = 0x1;
+pub const GEOFENCE_FIX_MAX_AGE_MS: usize = 1000;
 /// Kconfig `NR_CPUS`, `LOG_QUEUES`, `LOG_QUEUE_ENTRIES` and
 /// `LOG_QUEUE_SAFETY_RESERVE`: four "CPUs" (`logger::cpu_for_test`) sharing
 /// two queues of the default depth, so two CPUs contend for each writer

@@ -78,6 +78,7 @@ const USER: &str = "[user.owner]\nroot = \"/home/owner\"\nkeystore = \"/keys/own
 const KEY: &str = "[key.link]\npurpose = \"link\"\nsource = \"dice\"\n\
 [key.vol]\npurpose = \"aead\"\nsource = \"keystore\"\nuser = \"owner\"\n";
 const MISSION: &str = "[mission]\nreserve_mj = 250000\ntask = \"RETURN.ELF\"\n";
+const GEOFENCE: &str = "[geofence]\nposition_sources = \"gnss, uwb\"\n";
 const BOOT: &str = "[boot_chain.spl]\nstage = 0\ndigest = \"1111111111111111111111111111111111111111111111111111111111111111\"\n\
 [boot_chain.kernel]\nstage = 1\ndigest = \"2222222222222222222222222222222222222222222222222222222222222222\"\n";
 const ISLAND: &str = "[island.lp]\nimage = \"LP.BIN\"\nsha256 = \"1111111111111111111111111111111111111111111111111111111111111111\"\n\
@@ -99,7 +100,7 @@ const USB: &str = "[usb.hub]\nvid = \"1d6b\"\npid = \"0002\"\nauthorize = \"allo
 fn everything() -> String {
     format!(
         "[task.RETURN.ELF]\ncaps = []\n[task.SYNC.ELF]\ncaps = []\n[task.INDEX.ELF]\nsecurity_boundary = true\npartition_id = 7\ncaps = []\n\
-{TSN}{FIELDBUS}{AUDIO}{DISPLAY}{USER}{KEY}{MISSION}{BOOT}{ISLAND}{ACTIVITY}{NUMA}{ENVELOPE}{RTC}{NIC}{MODEL}{USB}\
+{TSN}{FIELDBUS}{AUDIO}{DISPLAY}{USER}{KEY}{MISSION}{GEOFENCE}{BOOT}{ISLAND}{ACTIVITY}{NUMA}{ENVELOPE}{RTC}{NIC}{MODEL}{USB}\
 [guest.ais]\ncpus = 2\nmem_mib = 64\nenvelope = \"slow\"\ndevices = [\"virtio-net\"]\npassthrough = [\"uart2\", \"nvme0\"]\n\
 static = true\npcpus = 12\nmem_base = 2147483648\n"
     )
@@ -164,7 +165,7 @@ fn everything_together_is_admitted_and_round_trips() {
 
 #[test]
 fn the_rows_are_format_8() {
-    for body in [TSN, FIELDBUS, AUDIO, DISPLAY, USER, KEY, MISSION, BOOT, ISLAND, ACTIVITY, NUMA, ENVELOPE, RTC, NIC, MODEL, USB] {
+    for body in [TSN, FIELDBUS, AUDIO, DISPLAY, USER, KEY, MISSION, GEOFENCE, BOOT, ISLAND, ACTIVITY, NUMA, ENVELOPE, RTC, NIC, MODEL, USB] {
         needs_8(body);
     }
     needs_8("[task.A.ELF]\nsecurity_boundary = true\ncaps = []\n");
@@ -346,6 +347,25 @@ fn a_malformed_mission_rtc_nic_or_model_row_is_refused() {
     let (t, _) = parse8(MISSION);
     assert_eq!(t.admission_check(), Err(AdmissionError::BadRow(RowKind::Mission)));
     assert_eq!(ok("[mission]\nreserve_mj = 1\n").admission_check(), Ok(()));
+}
+
+/// `[geofence] position_sources`: the position sources a deployment trusts,
+/// by name, each once; the geofence trusts the ones Kconfig
+/// `GEOFENCE_POSITION_SOURCES` also names.
+#[test]
+fn the_geofence_row_names_the_position_sources_it_trusts() {
+    let t = ok(GEOFENCE);
+    assert_eq!(t.geofence().map(|g| g.position_sources), Some(0b0011));
+    assert_eq!(ok("[geofence]\nposition_sources = \"external\"\n").geofence().map(|g| g.position_sources), Some(0b1000));
+    assert!(ok("[mission]\nreserve_mj = 1\n").geofence().is_none());
+    all_refused(&[
+        ("[geofence]\nposition_sources = \"gnss,radar\"\n".to_string(), ParseError::BadValue),
+        ("[geofence]\nposition_sources = \"gnss,gnss\"\n".to_string(), ParseError::BadValue),
+        ("[geofence]\nposition_sources = \"\"\n".to_string(), ParseError::BadValue),
+        ("[geofence]\n".to_string(), ParseError::MissingField),
+        ("[geofence]\nsources = \"gnss\"\n".to_string(), ParseError::UnknownField),
+        (format!("{GEOFENCE}{GEOFENCE}"), dup(RowKind::Geofence)),
+    ]);
 }
 
 #[test]

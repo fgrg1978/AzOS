@@ -87,7 +87,8 @@ pub use types::{
 };
 pub use types::{
     dev_name_ok, ActivitySpec, ActivityTrigger, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, LeaseFallback, LeaseRefusal, Axis, lease_fallback_ok,
-    FieldbusKind, FieldbusSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, NicSpec, NumaSpec,
+    FieldbusKind, FieldbusSpec, GeofenceSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, NicSpec, NumaSpec,
+    GEOFENCE_SOURCE_NAMES,
     RtcSpec, TsnSpec, UsbAuthorize, UsbSpec, UserSpec, USB_VOLUME_PATH, AUDIO_CHANNELS_MAX, AUDIO_RATE_HZ, GUEST_PASSTHROUGH,
     GUEST_STATIC_ALIGN, ISLAND_WAKE, MAX_ACTIVITIES, MAX_AUDIO, MAX_BOOT_STAGES, MAX_DISPLAYS, MAX_ENVELOPES,
     MAX_FIELDBUS, MAX_ISLANDS, MAX_KEYS, MAX_MODELS, MAX_NICS, MAX_NUMA, MAX_TSN, MAX_USB_RULES, MAX_USERS,
@@ -290,6 +291,9 @@ pub enum RowKind {
     /// A `[usb.NAME]` row: name unique, no row after a catch-all or with the
     /// selector of an earlier one, a `pid` only with a `vid`.
     Usb,
+    /// The `[geofence]` row: at most one, naming at least one known position
+    /// source.
+    Geofence,
 }
 
 impl From<VerifyError> for TopologyError {

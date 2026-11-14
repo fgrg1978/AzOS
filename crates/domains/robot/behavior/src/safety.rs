@@ -22,7 +22,7 @@
 //!   HUMANOID — tilt, battery, fall detection (accel magnitude)
 //!   ACKERMANN — same as wheeled + steering limit
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use crate::types::*;
 
 // ---------------------------------------------------------------------------
@@ -829,19 +829,164 @@ pub const GEOFENCE_MIN_SATELLITES: u8 = azos_limits::GEOFENCE_MIN_SATELLITES as 
 const _: () = assert!(azos_limits::GEOFENCE_MIN_SATELLITES >= 4
     && azos_limits::GEOFENCE_MIN_SATELLITES <= u8::MAX as usize);
 
-/// Evaluate the configured geofence against the GPS data in a sensor snapshot.
-///
-/// `Unknown` whenever the fix is not trustworthy: a quality outside
+/// Where a position comes from: bit `i` of Kconfig `GEOFENCE_POSITION_SOURCES`
+/// and of the topology's `[geofence] position_sources` is source `i`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PositionSource {
+    Gnss = 0,
+    Uwb = 1,
+    Localizer = 2,
+    External = 3,
+}
+
+impl PositionSource {
+    pub const ALL: [PositionSource; 4] =
+        [PositionSource::Gnss, PositionSource::Uwb, PositionSource::Localizer, PositionSource::External];
+
+    pub const fn bit(self) -> u32 {
+        1 << self as u32
+    }
+}
+
+/// How the source rates its fix: only `Good` is evidence for the fence.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FixQuality {
+    None,
+    Poor,
+    Good,
+}
+
+/// One position, as one source reports it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PositionFix {
+    pub source: PositionSource,
+    pub quality: FixQuality,
+    /// How old the fix was when it was read.
+    pub age_ms: u32,
+    pub lat_udeg: i32,
+    pub lon_udeg: i32,
+}
+
+impl PositionFix {
+    /// The GNSS fix of a sensor snapshot: `Good` with a measured quality
+    /// ([`GEOFENCE_FIX_QUALITIES`]) and [`GEOFENCE_MIN_SATELLITES`]; the sensor
+    /// bus zeroes both for a stale fix, so its age here is 0.
+    pub fn of_gnss(state: &SensorState) -> Self {
+        let good = geofence_fix_trusted(state.gps_fix) && state.gps_satellites >= GEOFENCE_MIN_SATELLITES;
+        PositionFix {
+            source: PositionSource::Gnss,
+            quality: if good { FixQuality::Good } else if state.gps_fix != 0 { FixQuality::Poor } else { FixQuality::None },
+            age_ms: 0,
+            lat_udeg: state.gps_lat_udeg,
+            lon_udeg: state.gps_lon_udeg,
+        }
+    }
+
+    /// Evidence for the fence: a trusted source, a good fix, fresh.
+    fn usable(&self, trusted: u32) -> bool {
+        trusted & self.source.bit() != 0
+            && self.quality == FixQuality::Good
+            && self.age_ms as u64 <= azos_limits::GEOFENCE_FIX_MAX_AGE_MS as u64
+    }
+}
+
+/// The sources the signed topology's `[geofence] position_sources` names, set
+/// at boot ([`geofence_set_deployed_sources`]); every source without that row.
+static DEPLOYED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The boot hands over the topology's `[geofence] position_sources`.
+pub fn geofence_set_deployed_sources(mask: u32) {
+    DEPLOYED.store(mask, Ordering::Release);
+}
+
+/// The sources the fence trusts: the build's (Kconfig
+/// `GEOFENCE_POSITION_SOURCES`) that the signed topology's `[geofence]`
+/// also names, or all of the build's without that section.
+pub fn geofence_trusted_sources() -> u32 {
+    #[cfg(test)]
+    if let Some(m) = *TRUST_FOR_TEST.lock() {
+        return m;
+    }
+    let built = azos_limits::GEOFENCE_POSITION_SOURCES as u32;
+    built & DEPLOYED.load(Ordering::Acquire)
+}
+
+/// The last fix of each source other than GNSS (whose fix is the sensor
+/// snapshot's), with the clock (ns) it was reported at.
+static REPORTED: SpinLock<[Option<(PositionFix, u64)>; PositionSource::ALL.len()]> =
+    SpinLock::new([None; PositionSource::ALL.len()]);
+
+/// A position source reports its fix (the abstraction a UWB, localizer or
+/// external positioning driver feeds; GNSS comes through the sensor bus).
+pub fn geofence_report_position(fix: PositionFix) {
+    let now = azos_drv_sys::timebase::vdso_ns(azos_drv_sys::timebase::now());
+    REPORTED.lock()[fix.source as usize] = Some((fix, now));
+}
+
+/// Host tests: forget the reported fixes and trust what the build names.
+#[cfg(test)]
+pub fn geofence_test_forget_positions() {
+    *REPORTED.lock() = [None; PositionSource::ALL.len()];
+    *TRUST_FOR_TEST.lock() = None;
+}
+
+#[cfg(test)]
+static TRUST_FOR_TEST: SpinLock<Option<u32>> = SpinLock::new(None);
+
+/// Host tests: the trusted sources, as a build and a topology would name them.
+#[cfg(test)]
+pub fn geofence_test_trust(mask: u32) {
+    *TRUST_FOR_TEST.lock() = Some(mask);
+}
+
+/// The fixes the fence weighs now: the snapshot's GNSS fix and the last one
+/// each other source reported, aged to now.
+fn current_fixes(state: &SensorState) -> [Option<PositionFix>; PositionSource::ALL.len()] {
+    let now = azos_drv_sys::timebase::vdso_ns(azos_drv_sys::timebase::now());
+    let mut out = [None; PositionSource::ALL.len()];
+    out[0] = Some(PositionFix::of_gnss(state));
+    let reported = *REPORTED.lock();
+    for (slot, r) in out.iter_mut().zip(reported.iter()).skip(1) {
+        *slot = r.map(|(f, at)| {
+            let since_ms = now.saturating_sub(at) / 1_000_000;
+            PositionFix { age_ms: (f.age_ms as u64).saturating_add(since_ms).min(u32::MAX as u64) as u32, ..f }
+        });
+    }
+    out
+}
+
+/// The fence against a set of fixes: `Outside` when any usable fix is outside
+/// (and that fix), else `Inside` when one is inside, else `Unknown`: a stale or
+/// poor fix, or one from a source the fence does not trust, is no evidence.
+pub fn geofence_judge(fixes: &[Option<PositionFix>], trusted: u32) -> (GeofenceStatus, Option<PositionFix>) {
+    let mut verdict = GeofenceStatus::Unknown;
+    let mut at = None;
+    for f in fixes.iter().flatten() {
+        let usable = if cfg!(feature = "geofence-any-fix-canary") { trusted & f.source.bit() != 0 } else { f.usable(trusted) };
+        if !usable {
+            continue;
+        }
+        match geofence_eval(f.lat_udeg, f.lon_udeg) {
+            GeofenceStatus::Disabled => return (GeofenceStatus::Disabled, None),
+            GeofenceStatus::Outside => return (GeofenceStatus::Outside, Some(*f)),
+            GeofenceStatus::Inside if verdict == GeofenceStatus::Unknown => {
+                verdict = GeofenceStatus::Inside;
+                at = Some(*f);
+            }
+            _ => {}
+        }
+    }
+    (verdict, at)
+}
+
+/// Evaluate the configured geofence against the fixes of every trusted
+/// position source ([`geofence_judge`]): the snapshot's GNSS fix (`Unknown`
+/// alone whenever it is not trustworthy: a quality outside
 /// [`GEOFENCE_FIX_QUALITIES`], fewer than [`GEOFENCE_MIN_SATELLITES`]
 /// satellites, or — through `SensorBus::snapshot`, which zeroes both — a
-/// stale fix.
+/// stale fix) and the last fix each other source reported.
 pub fn geofence_status(state: &SensorState) -> GeofenceStatus {
-    let valid = geofence_fix_trusted(state.gps_fix)
-        && state.gps_satellites >= GEOFENCE_MIN_SATELLITES;
-
-    if !valid { return GeofenceStatus::Unknown; } // No trustworthy GPS fix.
-
-    geofence_eval(state.gps_lat_udeg, state.gps_lon_udeg)
+    geofence_judge(&current_fixes(state), geofence_trusted_sources()).0
 }
 
 /// Latch the emergency stop on a fence breach, once per breach.
@@ -857,18 +1002,23 @@ pub fn geofence_status(state: &SensorState) -> GeofenceStatus {
 /// a position going outside latches, or arms a latch another source holds,
 /// once, however many ticks it stays out. Only a position inside the fence, or no
 /// fence, ends the breach: `Unknown` (a stale fix) is no evidence the machine came
-/// back, so it neither ends nor starts one.
+/// back, so it neither ends nor starts one; a good, fresh fix inside the fence
+/// from any trusted source ([`geofence_trusted_sources`]) ends it.
 ///
 /// `Some(overshoot_m)` when the breach latched, for the caller to write as the
 /// `SAFETY_ESTOP` detail; `None` otherwise, so a breach lasting a thousand
 /// ticks writes one record rather than a thousand.
 pub fn geofence_breach_latch(state: &SensorState) -> Option<u32> {
-    let outside = match geofence_status(state) {
+    let (status, fix) = geofence_judge(&current_fixes(state), geofence_trusted_sources());
+    let outside = match status {
         GeofenceStatus::Outside => true,
         GeofenceStatus::Inside | GeofenceStatus::Disabled => false,
         GeofenceStatus::Unknown => return None,
     };
-    let overshoot_m = if outside { geofence_overshoot_m(state.gps_lat_udeg, state.gps_lon_udeg).unwrap_or(0) } else { 0 };
+    let overshoot_m = match fix {
+        Some(f) if outside => geofence_overshoot_m(f.lat_udeg, f.lon_udeg).unwrap_or(0),
+        _ => 0,
+    };
     // The latch alone leaves a running pump and an armed ESC as they are.
     #[cfg(feature = "geofence-latch-only-canary")]
     return Held::Geofence.fires(outside).then(|| { estop_activate(); overshoot_m });
@@ -897,6 +1047,7 @@ static HOME_ARM_DONE: AtomicBool = AtomicBool::new(false);
 /// stands, and the home arm is then spent.
 pub fn geofence_arm_home(state: &SensorState) -> Option<(i32, i32, u32)> {
     if HOME_ARM_DONE.load(Ordering::Acquire) { return None; }
+    if geofence_trusted_sources() & PositionSource::Gnss.bit() == 0 { return None; }
     if !(geofence_fix_trusted(state.gps_fix)
          && state.gps_satellites >= GEOFENCE_MIN_SATELLITES) {
         return None;
@@ -913,5 +1064,6 @@ pub fn geofence_arm_home(state: &SensorState) -> Option<(i32, i32, u32)> {
 pub fn geofence_test_reset() {
     HOME_ARM_DONE.store(false, Ordering::Release);
     geofence_disable();
+    geofence_test_forget_positions();
 }
 } // mod geofence

@@ -701,6 +701,7 @@ mod geofence {
         estop_release(ReleaseAuthority::for_test());
         safety_set_robot_type(ROBOT_TYPE_WHEELED);
         geofence_disable();
+        geofence_test_forget_positions();
         // `check_common`'s IMU-staleness tracker (`IMU_INVALID_SINCE`) is a
         // process-wide static keyed off the REAL clock (this module never
         // pins it) — an earlier test elsewhere in the suite that DOES pin
@@ -858,6 +859,65 @@ mod geofence {
         assert!(!estop_release_if(ReleaseAuthority::for_test_arming(before >> 1)).cleared(),
                 "a release signed before the second breach is stale");
         assert!(estop_is_active());
+        reset();
+    }
+
+    /// A position source other than GNSS: a UWB fix the fence trusts.
+    fn uwb(lon_udeg: i32, quality: FixQuality, age_ms: u32) -> PositionFix {
+        PositionFix { source: PositionSource::Uwb, quality, age_ms, lat_udeg: 0, lon_udeg }
+    }
+
+    /// A held breach ends only on a good, fresh fix inside the fence from a
+    /// trusted source: GNSS going stale does not end it, nor does a stale or
+    /// poor UWB fix, nor a good one from a source the fence does not trust;
+    /// a good, fresh UWB fix inside does, and a good one outside starts a
+    /// breach on its own. Canary `geofence-any-fix-canary` (a stale or poor
+    /// fix counts).
+    #[test]
+    fn a_held_breach_ends_only_on_a_good_fresh_fix_of_a_trusted_source() {
+        let _g = serial();
+        reset();
+        geofence_set(0, 0, 10);
+        geofence_test_trust(PositionSource::Gnss.bit() | PositionSource::Uwb.bit());
+        let mut stale_gnss = far_outside_fix();
+        stale_gnss.gps_fix = 0;
+        stale_gnss.gps_satellites = 0;
+        assert!(geofence_breach_latch(&far_outside_fix()).is_some(), "a GNSS fix outside latches");
+        let arming = || estop_state() >> 1;
+        for fix in [uwb(0, FixQuality::Good, 5_000), uwb(0, FixQuality::Poor, 0), uwb(0, FixQuality::None, 0)] {
+            geofence_report_position(fix);
+            assert_eq!(geofence_breach_latch(&stale_gnss), None);
+            assert_eq!(estop_release_if(ReleaseAuthority::for_test_arming(arming())), Release::Relatched(Held::Geofence),
+                       "{fix:?} ended the breach");
+        }
+        geofence_test_trust(PositionSource::Gnss.bit());
+        geofence_report_position(uwb(0, FixQuality::Good, 0));
+        assert_eq!(geofence_breach_latch(&stale_gnss), None);
+        assert_eq!(estop_release_if(ReleaseAuthority::for_test_arming(arming())), Release::Relatched(Held::Geofence),
+                   "a source the fence does not trust ended the breach");
+        geofence_test_trust(PositionSource::Gnss.bit() | PositionSource::Uwb.bit());
+        assert_eq!(geofence_breach_latch(&stale_gnss), None);
+        assert!(estop_release_if(ReleaseAuthority::for_test_arming(arming())).cleared(),
+                "a good, fresh UWB fix inside ended the breach");
+        geofence_report_position(uwb(10_000_000, FixQuality::Good, 0));
+        assert!(geofence_breach_latch(&stale_gnss).is_some(), "a trusted UWB fix outside is a breach of its own");
+        assert_eq!(geofence_status(&stale_gnss), GeofenceStatus::Outside);
+        reset();
+    }
+
+    #[test]
+    fn a_fix_outside_wins_over_one_inside_and_a_stale_one_is_no_evidence() {
+        let _g = serial();
+        reset();
+        geofence_set(0, 0, 10);
+        let both = PositionSource::Gnss.bit() | PositionSource::Uwb.bit();
+        let gnss_in = PositionFix { source: PositionSource::Gnss, quality: FixQuality::Good, age_ms: 0, lat_udeg: 0, lon_udeg: 0 };
+        let uwb_out = uwb(10_000_000, FixQuality::Good, 0);
+        assert_eq!(geofence_judge(&[Some(gnss_in), Some(uwb_out)], both).0, GeofenceStatus::Outside);
+        assert_eq!(geofence_judge(&[Some(gnss_in), Some(uwb_out)], PositionSource::Gnss.bit()).0, GeofenceStatus::Inside);
+        let old = azos_limits::GEOFENCE_FIX_MAX_AGE_MS as u32 + 1;
+        assert_eq!(geofence_judge(&[Some(uwb(0, FixQuality::Good, old))], both).0, GeofenceStatus::Unknown);
+        assert_eq!(geofence_judge(&[None, Some(uwb(0, FixQuality::Good, 0))], both).0, GeofenceStatus::Inside);
         reset();
     }
 
