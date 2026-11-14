@@ -27,8 +27,8 @@
 //! | foreign ABI (provisional) | [`SYS_FOREIGN_ENTRY`], [`SYS_FOREIGN_RESUME`], [`SYS_FOREIGN_FORK`] |
 //! | generic     | [`SYS_INVOKE`] |
 //!
-//! There is no compatibility promise inside a pre-release series: a number is
-//! renumbered in place when the table changes, and [`crate::ABI_VERSION`]
+//! A number keeps its meaning once assigned: a retired call or query leaves
+//! its number unused rather than renumbering the table, and [`crate::ABI_VERSION`]
 //! (carried in every `libsys` image as an ELF note, published by the kernel in
 //! the vDSO) is what a program and a kernel compare. Linux programs use the
 //! Linux numbers, which the in-kernel personality or the ring-3 runtime
@@ -234,9 +234,6 @@ pub const SYSCALL_ABI_CANARY_A1: u64 = 0x0CA1_1EE5;
 ///     `a2` (a `CapType` raw value) that names resource `a3` (for a kernel-hosted
 ///     `Endpoint`: `host_key << 32 | badge`); `NotFound` if it holds none,
 ///     `Invalid` for a type that does not exist.
-///   * [`CAP_INFO_TREE`]: the caller's handle for the directory tree
-///     (`ty::FILE`, a tree resource) that covers the NUL-terminated absolute
-///     path at `a2`; `NotFound` if it holds none.
 ///   * [`CAP_INFO_QUERY`]: of the handle `a0`: the type raw value in bits 0..8 and
 ///     the rights (`CapPerms`, six bits) in bits 8..14 of the result; the badge in `a1` and the
 ///     expiry (absolute ns on the MONO clock, 0 none) in `a2` of the reply.
@@ -280,8 +277,8 @@ pub const SYS_CAP_REVOKE: u64 = 4;
 /// [`SYS_CAP_INFO`] query: find a held capability by type and resource.
 pub const CAP_INFO_LOOKUP: u64 = 0;
 
-/// [`SYS_CAP_INFO`] query: find the held directory tree covering a path.
-pub const CAP_INFO_TREE: u64 = 1;
+// Query 1 is retired: it named a directory tree by an absolute path. It is
+// never given to another query, and answers `Invalid`.
 
 /// [`SYS_CAP_INFO`] query: read a held capability's type, rights, badge and
 /// expiry.
@@ -999,8 +996,8 @@ pub const PORT_EVENT_CALLS: u8 = 9;
 /// ([`PORT_SRC_DOORBELL`]); `source_id` is the region capability's handle.
 pub const PORT_EVENT_DOORBELL: u8 = 10;
 
-/// Byte offset of the event's code (`u16`, little-endian; a positive errno,
-/// 0 for an ordinary event) in the 16-byte port event. Bytes 12..16 are
+/// Byte offset of the event's code (`u16`, little-endian; a status's number,
+/// `azos_abi::error::Status`, 0 for an ordinary event) in the 16-byte port event. Bytes 12..16 are
 /// `source_id`.
 pub const PORT_EVENT_CODE_OFFSET: usize = 10;
 
@@ -1018,7 +1015,7 @@ pub struct PortEventInfo {
     pub key: u64,
     /// `PORT_EVENT_*`.
     pub source_type: u8,
-    /// A positive errno for a notice (`NoSenders`, `Revoked`,
+    /// A status's number for a notice (`NoSenders`, `Revoked`,
     /// `PeerDied`), 0 for an ordinary event.
     pub code: u16,
     /// For an IRQ event, the CPU the line is routed to; 0 for the others.
@@ -1051,7 +1048,7 @@ pub fn port_event_decode(b: &[u8; 16]) -> PortEventInfo {
 /// tasks that map the region at different addresses (the two sides of a
 /// shared ring) meet on it; any other word is keyed by the calling
 /// process, so only its threads meet on it. Returns 0 (woken), `Again`
-/// (the word differs), `TimedOut` (110), `Interrupted`, `Fault`, `Invalid`
+/// (the word differs), `TimedOut`, `Interrupted`, `Fault`, `Invalid`
 /// (misaligned).
 ///
 /// The high 32 bits of `a1` select a priority-inheritance operation on a word

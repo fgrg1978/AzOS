@@ -1044,7 +1044,7 @@ mod ushell_blocks {
         assert!(bad(&|r| r.version = 3), "version 3 numbered the child's descriptors");
         assert!(bad(&|r| r.version = 5));
         assert!(bad(&|r| r.domain_cap = 1), "the out word is zero on the way in");
-        assert!(bad(&|r| r.flags = SPAWN_F_MAP_TASK_PAGE), "the vDSO flag is reserved, refused");
+        assert!(bad(&|r| r.flags = 2), "the retired flag bit is refused");
         assert!(!bad(&|r| r.flags = SPAWN_F_CONSOLE_IN), "wave 13: the console lend is a known flag");
         assert!(!bad(&|r| r.flags = SPAWN_F_USER), "console login: the user session is a known flag");
         assert!(!bad(&|r| r.flags = SPAWN_F_DOMAIN_CAP), "the child's Domain handle is a known flag");
@@ -1196,7 +1196,8 @@ mod ushell_blocks {
         assert_eq!((MOVE_KIND_HANDLE, MOVE_KIND_ENDPOINT, MOVE_F_OFFER, SPAWN_REQ_VERSION), (0, 1, 0x100, 4));
         assert_eq!((KILL_REQUEST, KILL_FORCE, KILL_SUBTREE), (1, 2, 1));
         assert_eq!(KILL_MAX_ANCESTRY, 8);
-        assert_eq!((SPAWN_F_DIE_WITH_PARENT, SPAWN_F_MAP_TASK_PAGE, SPAWN_F_USER), (1, 2, 8));
+        assert_eq!((SPAWN_F_DIE_WITH_PARENT, SPAWN_F_USER), (1, 8));
+        assert_eq!(SPAWN_F_KNOWN & 2, 0, "bit 2 is retired");
         assert_eq!(SPAWN_F_DOMAIN_CAP, 16);
         assert_eq!((SPAWN_ARGV_MAX, SPAWN_ENV_MAX, SPAWN_ARGC_MAX, SPAWN_ENVC_MAX, SPAWN_CWD_MAX, SPAWN_MAX_MOVES),
                    (1024, 1024, 16, 16, 64, 8));

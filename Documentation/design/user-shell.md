@@ -655,8 +655,8 @@ Source: `userspace/services/sh/src/main.rs` (`terminal_gone`, `quit`),
 - **No process groups, sessions or job stop.** There is no `^Z`, `fg` or `bg`;
   jobs run in the foreground or with `&`. A stop request reaches a program only
   as `-EINTR` on a wait; a computing loop is ended by force.
-- **No stop word in the task page.** The spawn flag `SPAWN_F_MAP_TASK_PAGE` is
-  reserved and refused with `-EINVAL`.
+- **No stop word in the task page.** The spawn flag bit that was to map it is
+  retired and refused with `Invalid`.
 - **Kill reaches descendants only.** Stopping anything the shell did not start
   is not possible from the shell.
 - **No `;`, `&&`, `||` or command substitution.**
@@ -673,7 +673,7 @@ Source: `userspace/services/sh/src/main.rs` (`terminal_gone`, `quit`),
 - **Privileged operations other than the five families** have no ring-3 form
   and remain in the recovery console.
 
-Source: `crates/core/abi/src/ushell.rs` (`SPAWN_F_MAP_TASK_PAGE`),
+Source: `crates/core/abi/src/ushell.rs` (`SPAWN_F_KNOWN`),
 `crates/core/syscall/src/ushell.rs` (`sys_task_kill`),
 `userspace/services/sh/src/parse.rs`, `userspace/services/sh/src/path.rs`,
 `userspace/lib/term/src/lib.rs`.

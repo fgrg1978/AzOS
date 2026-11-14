@@ -20,9 +20,8 @@ pub const SPAWN_REQ_VERSION: u32 = 4;
 /// `SpawnReq::flags`: when the caller exits, the kernel force-stops this child
 /// ([`StopReason::PARENT_ENDED`]) by the same path `SYS_STOP` takes.
 pub const SPAWN_F_DIE_WITH_PARENT: u32 = 1;
-/// `SpawnReq::flags`: reserved for mapping the per-task vDSO page
-/// (the stop word) before release. Not implemented: refused with `Invalid`.
-pub const SPAWN_F_MAP_TASK_PAGE: u32 = 2;
+// `SpawnReq::flags` bit 2 (1 << 1) is retired, never implemented: a spawn
+// that sets it is refused with `Invalid`, like any bit outside `SPAWN_F_KNOWN`.
 /// `SpawnReq::flags`: the caller, the console's input owner (or a
 /// client of the owner over a call capability on an endpoint it serves: the
 /// shell of a terminal server), lends
