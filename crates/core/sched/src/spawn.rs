@@ -130,7 +130,16 @@ impl SpawnPrepared {
     /// Is the child hosted by a ring-3 runtime (`crate::foreign`)? Then the
     /// kernel keeps no personality state for it.
     pub fn is_hosted(&self) -> bool {
-        azos_limits::PERSONALITY_LINUX_RUNTIME && self.rt_entry.is_some()
+        self.rt_entry.is_some()
+    }
+
+    /// The child's personality.
+    pub fn personality(&self) -> azos_abi::personality::PersonalityId {
+        if self.is_linux() {
+            azos_abi::personality::PersonalityId::LINUX
+        } else {
+            azos_abi::personality::PersonalityId::NATIVE
+        }
     }
 
     /// Has the initial stack of a Linux child been written?
@@ -306,8 +315,10 @@ pub fn spawn_prepare(
     name: &str,
     sched: Option<(u32, u8)>,
     mem: crate::process::MemSpec,
-    linux: bool,
+    personality: azos_abi::personality::PersonalityId,
+    hosted: bool,
 ) -> Result<SpawnPrepared, SpawnError> {
+    let linux = personality == azos_abi::personality::PersonalityId::LINUX;
     // Without the personality a Linux child cannot be made, nor on an ISA
     // whose Linux ABI the in-kernel table cannot translate (x86_64) unless
     // the ring-3 runtime hosts it: refused, never run under another ISA's
@@ -361,11 +372,12 @@ pub fn spawn_prepare(
         ),
     };
     let user_pt = ctx.user_pt as usize;
-    // Kconfig PERSONALITY_LINUX_RUNTIME: the Linux personality is a ring-3 runtime in the
-    // child's own address space (`crate::foreign`), mapped here, after the
-    // image; its frames count against the row's budget with the image's.
-    #[cfg(feature = "personality-foreign")]
-    let rt_entry = if linux && azos_limits::PERSONALITY_LINUX_RUNTIME {
+    // `hosted`: the child's personality is a ring-3 runtime in its own
+    // address space (`crate::foreign`; its `runtime` hook said so), mapped
+    // here, after the image; its frames count against the row's budget with
+    // the image's.
+    #[cfg(feature = "personality-runtime")]
+    let rt_entry = if hosted {
         match crate::foreign::attach_runtime(user_pt) {
             Some(a) => {
                 ctx.frames = ctx.frames.saturating_add(a.frames);
@@ -380,8 +392,11 @@ pub fn spawn_prepare(
     } else {
         None
     };
-    #[cfg(not(feature = "personality-foreign"))]
-    let rt_entry: Option<u64> = None;
+    #[cfg(not(feature = "personality-runtime"))]
+    let rt_entry: Option<u64> = {
+        let _ = hosted;
+        None
+    };
     // The address space exists from here: what the loader left out of the page
     // table (the vDSO) is recorded in it, and every refusal below ends it.
     let Some(space) = azos_mm::aspace::create(user_pt) else {

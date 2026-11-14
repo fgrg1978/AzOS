@@ -379,11 +379,11 @@ pub fn spawn_path_ex(
             );
             return SpawnEx::Failed(azos_abi::error::Status::Denied.to_syscall_ret());
         }
-        let linux_row = personality == azos_personality::PersonalityId::LINUX;
+        let hosted = crate::personality::runtime(personality);
         let t_elf = census::now();
         cs.add(census::POLICY, t_policy, t_elf);
         let prepare = |elf: azos_sched::spawn::ElfImage<'_>| {
-            azos_sched::spawn::spawn_prepare(elf, plan.filter, plan.profile.image, params, mem, linux_row)
+            azos_sched::spawn::spawn_prepare(elf, plan.filter, plan.profile.image, params, mem, personality, hosted)
         };
         let prepared = match &src {
             Source::Kept(p) => prepare(azos_sched::spawn::ElfImage::Cached { pages: &p.pages, kept: p.kept }),
@@ -479,29 +479,15 @@ pub fn spawn_path_ex(
         crate::topo_sched::TopoSched::NoRow => {}
     }
     let seeded = seed_caps(tid, plan.topology_key);
-    // The personality's entry, before the caller's hook lays out
-    // the stack and the descriptors.
-    // A task hosted by the ring-3 runtime (Kconfig PERSONALITY_LINUX_RUNTIME) keeps that
-    // state in its own memory and has no entry in the kernel's.
-    #[cfg(feature = "personality-linux")]
-    {
-        if child.is_hosted() {
-            #[cfg(feature = "spawn-log")]
-            azos_drv_sys::kprintln!(
-                "[SPAWN] tid={} {} hosted by the ring-3 runtime (entry in {:#x}..{:#x})",
-                tid, plan.profile.image,
-                azos_abi::foreign::RUNTIME_BASE, azos_abi::foreign::RUNTIME_LIMIT,
-            );
-        } else if child.is_linux() {
-            if !crate::linux::proc_init(tid, plan.topology_key, path) {
-                azos_drv_sys::kwarn!(
-                    "[SPAWN] REFUSED: {} -- every Linux personality slot is in use",
-                    plan.profile.image,
-                );
-                let _ = azos_sched::spawn::spawn_abort(child);
-                return SpawnEx::Failed(azos_abi::error::Status::NoMemory.to_syscall_ret());
-            }
-        }
+    // The personality's state for the child, before the caller's hook lays
+    // out the stack and the descriptors.
+    if !crate::personality::on_spawn(child.personality(), &child, plan.topology_key, path) {
+        azos_drv_sys::kwarn!(
+            "[SPAWN] REFUSED: {} -- its personality ({}) has no room for another task",
+            plan.profile.image, child.personality().name(),
+        );
+        let _ = azos_sched::spawn::spawn_abort(child);
+        return SpawnEx::Failed(azos_abi::error::Status::NoMemory.to_syscall_ret());
     }
     if !before_release(&mut child) {
         let _ = azos_sched::spawn::spawn_abort(child);
@@ -509,20 +495,11 @@ pub fn spawn_path_ex(
             tid, plan.profile.image);
         return SpawnEx::Aborted;
     }
-    // A Linux child the hook gave no stack (a plain `SYS_SPAWN_EX`): argv is
-    // the image's name, no environment, the console on 0, 1 and 2.
-    #[cfg(feature = "personality-linux")]
-    {
-        if child.is_linux() && !child.linux_stack_written() {
-            let mut argv = [0u8; 16];
-            let name = plan.profile.image.as_bytes();
-            let n = name.len().min(argv.len() - 1);
-            argv[..n].copy_from_slice(&name[..n]);
-            if !child.write_linux_stack(&argv[..n + 1], 1, &[], 0, &crate::linux::random16()) {
-                let _ = azos_sched::spawn::spawn_abort(child);
-                return SpawnEx::Failed(azos_abi::error::Status::NoMemory.to_syscall_ret());
-            }
-        }
+    // A child the hook gave no stack (a plain `SYS_SPAWN_EX`): its
+    // personality's default layout, if it has one.
+    if crate::personality::exec_layout(child.personality(), &mut child, None, plan.profile.image.as_bytes()) == Some(false) {
+        let _ = azos_sched::spawn::spawn_abort(child);
+        return SpawnEx::Failed(azos_abi::error::Status::NoMemory.to_syscall_ret());
     }
     if !azos_sched::spawn::spawn_release(child) {
         return SpawnEx::Failed(-1);

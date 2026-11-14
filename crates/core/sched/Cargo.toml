@@ -228,6 +228,10 @@ personality-state = []
 # Gate canary (sched-wake-tests `personality_state`): `Task::personality`
 # reads the personality's state word as the id. Never in a real build.
 personality-state-read-by-sched = []
+# A personality hosted by a ring-3 runtime is built (with the kernel's
+# personality-linux-runtime): a spawn maps the runtime into a child whose
+# personality's `runtime` hook asks for it. Off, the mapping is not compiled.
+personality-runtime = ["personality-foreign"]
 # Gate canary (sched-wake-tests `personality_state`): a hosted task's
 # refused call answers the native word in its program too, so a hosted Linux
 # program reads an unrelated errno. Never in a real build.

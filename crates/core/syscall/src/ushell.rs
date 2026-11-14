@@ -437,22 +437,11 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
                     layout_startup(out, base, &argv[..al], argc as u32, &env[..el], req.envc, cwd, block_flags, &roles)
                 })
             };
-            #[cfg(feature = "personality-linux")]
-            let wrote = if child.is_hosted() {
-                write_hosted(
-                    child, &argv[..al], argc, &env[..el], req.envc as usize, cwd, block_flags, &roles,
-                )
-            } else if child.is_linux() {
-                crate::linux::proc_set_startup(ctid, &roles, block_flags, cwd)
-                    && child.write_linux_stack(
-                        &argv[..al], argc, &env[..el], req.envc as usize,
-                        &crate::linux::random16(),
-                    )
-            } else {
-                write_native(child)
+            let st = crate::personality::Startup {
+                argv: &argv[..al], argc, env: &env[..el], envc: req.envc as usize, cwd, flags: block_flags, roles: &roles,
             };
-            #[cfg(not(feature = "personality-linux"))]
-            let wrote = write_native(child);
+            let wrote = crate::personality::exec_layout(child.personality(), child, Some(&st), &[])
+                .unwrap_or_else(|| write_native(child));
             if !wrote {
                 plan.undo(me, ctid);
                 refusal.set(err(Status::NoMemory));
@@ -529,30 +518,22 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
     }
 }
 
-/// A child hosted by the ring-3 runtime (Kconfig PERSONALITY_LINUX_RUNTIME,
-/// `crate::foreign`): the startup block of a native child, with the roles
-/// and the working directory and no strings, then the Linux initial stack
-/// below it. `a1` carries the block's address at the runtime's first
-/// instruction, where the runtime builds its descriptor table from it
-/// (`azos_linux_rt::Runtime::init`); the Linux program never sees it.
+/// A child hosted by a ring-3 runtime (`crate::foreign`): the startup block
+/// of a native child, with the roles and the working directory of `st` and
+/// no strings; its personality lays its own initial stack out below it. `a1`
+/// carries the block's address at the runtime's first instruction, where the
+/// runtime builds its descriptor table from it
+/// (`azos_linux_rt::Runtime::init`); the hosted program never sees it.
 #[cfg(feature = "personality-linux")]
-#[allow(clippy::too_many_arguments)]
-fn write_hosted(
+pub(crate) fn write_hosted_startup(
     child: &mut azos_sched::spawn::SpawnPrepared,
-    argv: &[u8],
-    argc: usize,
-    env: &[u8],
-    envc: usize,
-    cwd: &[u8],
-    flags: u32,
-    roles: &[RoleEntry; STARTUP_ROLES],
+    st: &crate::personality::Startup<'_>,
 ) -> bool {
     // `hosted-startup-canary`: no block, the runtime starts on its defaults.
-    (cfg!(feature = "hosted-startup-canary")
-        || child.write_startup(azos_abi::ushell::STARTUP_BLOCK_SIZE + cwd.len() + 8, &mut |base, out| {
-            layout_startup(out, base, &[], 0, &[], 0, cwd, flags, roles)
-        }))
-        && child.write_linux_stack(argv, argc, env, envc, &crate::linux::random16())
+    cfg!(feature = "hosted-startup-canary")
+        || child.write_startup(azos_abi::ushell::STARTUP_BLOCK_SIZE + st.cwd.len() + 8, &mut |base, out| {
+            layout_startup(out, base, &[], 0, &[], 0, st.cwd, st.flags, st.roles)
+        })
 }
 
 /// Who may lend console input on `me`'s behalf: the input owner itself, or a

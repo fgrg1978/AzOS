@@ -469,6 +469,51 @@ impl azos_personality::Personality for Linux {
     }
 }
 
+impl crate::personality::Hooks for Linux {
+    #[inline(always)]
+    fn runtime() -> bool {
+        azos_limits::PERSONALITY_LINUX_RUNTIME
+    }
+
+    /// The child's entry in the table, unless the ring-3 runtime hosts it:
+    /// then that state is in its own memory, and the kernel keeps none.
+    fn on_spawn(child: &azos_sched::spawn::SpawnPrepared, row: &str, exe: &[u8]) -> bool {
+        if child.is_hosted() {
+            #[cfg(feature = "spawn-log")]
+            azos_drv_sys::kprintln!(
+                "[SPAWN] tid={} {} hosted by the ring-3 runtime (entry in {:#x}..{:#x})",
+                child.tid(), row, azos_abi::foreign::RUNTIME_BASE, azos_abi::foreign::RUNTIME_LIMIT,
+            );
+            return true;
+        }
+        proc_init(child.tid(), row, exe)
+    }
+
+    /// The initial stack a static Linux binary's `_start` reads. A hosted
+    /// child gets the startup block of a native child first (its roles and
+    /// working directory, which its runtime keeps); one of the in-kernel
+    /// translation has them put in its entry. A spawn with no request gives
+    /// argv the image's name, no environment, the console on 0..=2, unless
+    /// the caller's hook already laid the stack out.
+    fn exec_layout(child: &mut azos_sched::spawn::SpawnPrepared, st: Option<&crate::personality::Startup<'_>>, name: &[u8]) -> Option<bool> {
+        let Some(st) = st else {
+            if child.linux_stack_written() {
+                return Some(true);
+            }
+            let mut argv = [0u8; 16];
+            let n = name.len().min(argv.len() - 1);
+            argv[..n].copy_from_slice(&name[..n]);
+            return Some(child.write_linux_stack(&argv[..n + 1], 1, &[], 0, &random16()));
+        };
+        let startup = if child.is_hosted() {
+            crate::ushell::write_hosted_startup(child, st)
+        } else {
+            proc_set_startup(child.tid(), st.roles, st.flags, st.cwd)
+        };
+        Some(startup && child.write_linux_stack(st.argv, st.argc, st.env, st.envc, &random16()))
+    }
+}
+
 impl crate::personality::ZeroWord for Linux {
     #[inline(always)]
     fn zero_word(

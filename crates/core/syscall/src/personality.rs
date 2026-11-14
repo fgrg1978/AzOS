@@ -57,6 +57,48 @@ impl ZeroWord for Native {
     }
 }
 
+/// What a spawn's request hands the child: its strings, its working
+/// directory, the startup block's flags and its roles.
+pub struct Startup<'a> {
+    pub argv: &'a [u8],
+    pub argc: usize,
+    pub env: &'a [u8],
+    pub envc: usize,
+    pub cwd: &'a [u8],
+    pub flags: u32,
+    pub roles: &'a [azos_abi::ushell::RoleEntry; azos_abi::ushell::STARTUP_ROLES],
+}
+
+/// What starting a task asks of its personality.
+pub(crate) trait Hooks {
+    /// Does a ring-3 runtime of this personality host its tasks on this
+    /// build? The spawn maps it into the child (`azos_sched::foreign`).
+    fn runtime() -> bool;
+    /// A spawned child, before it runs: its personality's state for it.
+    /// `false` refuses the spawn.
+    fn on_spawn(child: &azos_sched::spawn::SpawnPrepared, row: &str, exe: &[u8]) -> bool;
+    /// The child's initial stack in this personality's layout, from the
+    /// request `st` (`None`: a spawn with no request, whose program is given
+    /// only its image's name `name`). `None`: the native layout, which the
+    /// caller writes; `Some(false)`: it did not fit, the spawn is refused.
+    fn exec_layout(child: &mut azos_sched::spawn::SpawnPrepared, st: Option<&Startup<'_>>, name: &[u8]) -> Option<bool>;
+}
+
+impl Hooks for Native {
+    #[inline(always)]
+    fn runtime() -> bool {
+        false
+    }
+    #[inline(always)]
+    fn on_spawn(_: &azos_sched::spawn::SpawnPrepared, _: &str, _: &[u8]) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn exec_layout(_: &mut azos_sched::spawn::SpawnPrepared, _: Option<&Startup<'_>>, _: &[u8]) -> Option<bool> {
+        None
+    }
+}
+
 azos_personality::personalities! {
     [Native, #[cfg(feature = "personality-linux")] crate::linux::Linux]
     /// The call of a task whose filter word was 0, by its personality `id`.
@@ -69,6 +111,16 @@ azos_personality::personalities! {
         else <Native as ZeroWord>::zero_word(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out);
     /// Status `s` as personality `id`'s return word.
     pub fn encode_status[id](s: Status) -> i64 = encode_status(s) else Native::encode_status(s);
+    /// Is personality `id` hosted by a ring-3 runtime on this build?
+    pub(crate) fn runtime[id]() -> bool = runtime() else false;
+    /// Personality `id`'s state for a spawned child; `false` refuses it.
+    pub(crate) fn on_spawn[id](child: &azos_sched::spawn::SpawnPrepared, row: &str, exe: &[u8]) -> bool
+        = on_spawn(child, row, exe) else false;
+    /// The child's initial stack in personality `id`'s layout, `None` for the
+    /// native one.
+    pub(crate) fn exec_layout[id](
+        child: &mut azos_sched::spawn::SpawnPrepared, st: Option<&Startup<'_>>, name: &[u8],
+    ) -> Option<bool> = exec_layout(child, st, name) else None;
 }
 
 /// `Denied` as the current task's personality answers it: what a call gets
