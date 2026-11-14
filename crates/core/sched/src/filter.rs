@@ -353,6 +353,7 @@ impl SyscallFilter {
     /// call under an audit filter is `false` here and [`FilterVerdict::Audit`]
     /// from [`Self::verdict`], which is what the dispatcher asks. Answered from
     /// the same lookup as the dispatcher's, so the two cannot disagree.
+    #[inline]
     pub fn is_allowed(&self, syscall_num: u16) -> bool {
         if !self.enabled { return true; }
         let n = syscall_num as usize;

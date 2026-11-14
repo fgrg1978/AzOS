@@ -243,6 +243,7 @@ fn cell_return(c: *mut TableCell) {
 fn cell_return(_: *mut TableCell) {}
 
 impl CapTables {
+    #[inline]
     fn get(&self, i: usize) -> Option<&TableCell> {
         let p = self.p.get(i)?.load(Ordering::Acquire);
         // SAFETY: a published cell is never freed.
@@ -391,6 +392,7 @@ pub fn kmem_discharge(key: u32, class: u8, bytes: u64) {
 
 /// The key of the Domain task `tid` runs in; `0` (no Domain, nothing billed)
 /// for a TID with no live task, the kernel's own owners among them.
+#[inline]
 pub fn domain_key_of(tid: u32) -> u32 {
     azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain)
 }
@@ -1512,6 +1514,7 @@ fn moved_event(from: usize, to: usize, kind: crate::cap::CapType, perms: CapPerm
 static MSI_BOUND: [core::sync::atomic::AtomicBool; MAX_TASKS] = [const { core::sync::atomic::AtomicBool::new(false) }; MAX_TASKS];
 
 /// The domain of `tid` bound a message-signalled slot.
+#[inline]
 pub fn note_msi_bound(tid: u32) {
     if let Some(i) = slot_for(tid) {
         MSI_BOUND[i].store(true, Ordering::Release);
@@ -1520,6 +1523,7 @@ pub fn note_msi_bound(tid: u32) {
 
 /// The domain of `tid` holds no message-signalled binding any more (they were
 /// all released).
+#[inline]
 pub fn forget_msi_bound(tid: u32) {
     if let Some(i) = slot_for(tid) {
         MSI_BOUND[i].store(false, Ordering::Release);

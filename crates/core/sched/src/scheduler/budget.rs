@@ -1593,6 +1593,7 @@ pub fn current_syscall_filter_enabled() -> bool {
     }
 }
 
+#[inline]
 pub fn current_syscall_filter() -> SyscallFilter {
     let idx = my_idx();
     {
@@ -1602,6 +1603,7 @@ pub fn current_syscall_filter() -> SyscallFilter {
 }
 
 /// Set the syscall filter for the current task.
+#[inline]
 pub fn set_current_syscall_filter(filter: SyscallFilter) {
     let idx = my_idx();
     unsafe {

@@ -933,6 +933,7 @@ impl CaveatBlock {
     }
 
     /// Free the block: every word zero.
+    #[inline]
     fn wipe(&self) {
         use core::sync::atomic::Ordering::Relaxed;
         self.owner.store(0, Relaxed);
@@ -1553,6 +1554,7 @@ pub(crate) fn forward_commit_domain(key: u32) {
 /// the record that its children are revoked (for a table wipe, `to` is how many
 /// slots were).
 /// Canary `forward-full-silent-canary`: no record.
+#[inline]
 pub(crate) fn forward_full_record(key: u32, from: u64, to: u64) {
     if !cfg!(feature = "forward-full-silent-canary") {
         azos_decision::record(azos_decision::Rule::CapRevoke, azos_decision::Verdict::Deny, key, [from, to, REVOKE_FORWARD_FULL]);
@@ -1562,6 +1564,7 @@ pub(crate) fn forward_full_record(key: u32, from: u64, to: u64) {
 /// A delete found no row to spare: its children are revoked instead, as an
 /// explicit revoke of the slot would owe (the revocation window and the
 /// sweep). Called after the slot was freed. Fails closed.
+#[inline]
 pub(crate) fn forward_refused() {
     revocation_cleared();
     SWEEP_PENDING.store(true, core::sync::atomic::Ordering::Release);
@@ -2052,6 +2055,7 @@ impl CapTable {
     /// [`hand_on`](Self::hand_on) without the record: `Err(Some((slot ref,
     /// parent)))` when the row table was full, `Err(None)` for the other
     /// reasons nothing is recorded.
+    #[inline]
     fn try_hand_on(&self, i: usize, w: u64) -> Result<(), Option<(u64, u64)>> {
         let wc = &self.warrant[i];
         if wc.meta.load(core::sync::atomic::Ordering::Relaxed) & META_KIDS == 0 || cfg!(feature = "delete-revokes-canary") {
@@ -2254,6 +2258,7 @@ impl CapTable {
     /// on — a torn slot. `T::TYPE` is never `Null`, so this can only fire on
     /// a caller passing runtime kind bits directly, which today is only the
     /// test in this module exercising the refusal itself.
+    #[inline]
     pub fn grant_raw(
         &self,
         kind: CapType,
@@ -3287,6 +3292,7 @@ impl CapTable {
     /// applied): this is the authority view, for a check such as `DUP`. What a
     /// release or a regrant must know, which end of a pipe a slot is, is
     /// [`peek_stored`](Self::peek_stored).
+    #[inline]
     pub fn peek_raw(&self, handle: CapHandle) -> Option<(CapType, CapPerms, u32)> {
         let w = self.peek_word(handle)?;
         Some((slot_word::ty(w), CapSlotCell::w_perms(w), CapSlotCell::w_resource(w)))
@@ -3505,6 +3511,7 @@ impl CapTable {
     /// repeats, so equal hot words mean the extension word belongs to them.
     /// [`CapExt::NONE`] for every live handle when Kconfig CAP_SLOT_EXT is
     /// off.
+    #[inline]
     pub fn ext_of(&self, handle: CapHandle) -> Option<CapExt> {
         use core::sync::atomic::Ordering;
         let i = handle.slot() as usize;
@@ -3528,6 +3535,7 @@ impl CapTable {
     /// and has not yet given the handle to its holder. `false` for a handle
     /// that is not live, and for a build without CAP_SLOT_EXT, which has no
     /// word to stamp (a capability to a device then carries no generation).
+    #[inline]
     pub fn stamp_device_gen(&self, handle: CapHandle, gen: u16) -> bool {
         use core::sync::atomic::Ordering;
         let i = handle.slot() as usize;
@@ -3934,6 +3942,7 @@ impl CapTable {
     /// that a bare id cannot match, and answering on the index half would call
     /// a capability to a freed object "held". No caller asks about those kinds:
     /// the callers are File and Socket.
+    #[inline]
     pub fn holds_kind_resource_with(&self, kind: CapType, resource: u32, need: CapPerms) -> bool {
         if need.contains(CapPerms::WRITE) && degraded_active() {
             return false;

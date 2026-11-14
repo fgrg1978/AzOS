@@ -229,6 +229,7 @@ pub fn grant_packed<T: CapTarget>(tid: u32, perms: CapPerms, r: u32) -> Option<C
 /// cap-table lock at a time, never nested with a pool lock: `port_destroy_cap`
 /// and its siblings hold a table lock and then take a pool lock, so this
 /// running under a pool lock would be the reverse order.
+#[inline]
 pub fn sweep_index(kind: CapType, idx: u32) -> usize {
     crate::cap_store::revoke_index_in_every_table(kind, idx)
 }
