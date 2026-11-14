@@ -120,8 +120,8 @@ state, so a forged file adds nothing.
 **Writing.** A record is written whole, `good bytes of the kept mirror || record`,
 to the mirror that was NOT kept; the kept one is never opened for writing. A power
 cut at any byte leaves the kept mirror whole, so the device boots on the chain it
-had, or on the one it gets. A partial tail of a mirror is dropped, not built on: the
-next record goes where the good bytes end. (An earlier version truncated and rewrote
+had, or on the one it gets. A partial tail of a mirror is dropped and nothing is
+appended to it: the next record goes where the good bytes end. (An earlier version truncated and rewrote
 a single file; a cut in that window after a rotation left no key that verifies.)
 Before a record is written, the set in force must equal what the mirrors replay to
 (else the volume changed under us: `Storage`), and a record that would retire the
