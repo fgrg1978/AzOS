@@ -397,23 +397,23 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
         }
         INT_EXTERNAL_S => {
             {
+                use azos_drv_irqchip::{IrqChip, CHIP};
                 let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH);
-                let irq = azos_drv_irqchip::irqchip::claim(hart as u32);
-                if irq != 0 {
+                if let Some(irq) = CHIP.claim(hart as u32) {
                     // A line a ring-3 driver bound is delivered
-                    // mask-until-ACK (`azos_drv_irqchip::
-                    // user_irq`): masked BEFORE the completion below, so a
-                    // level device the driver has not quietened yet is not
-                    // taken again on this handler's return; its
+                    // mask-until-ACK (`IrqChip`'s contract): masked BEFORE
+                    // the completion below, so a level device the driver has
+                    // not quietened yet is not taken again on this handler's
+                    // return; its
                     // `DEVICE_IRQ_ACK` unmasks it. A kernel line the IRQ
                     // thread serves (Kconfig IRQ_THREADED,
                     // `irq_thread::deferred`) is delivered the same way, and
                     // its thread ACKs it after the handler ran there.
-                    let user = azos_drv_irqchip::user_irq::owned(irq);
+                    let user = CHIP.owned(irq);
                     let threaded = !user && crate::irq_thread::deferred(irq);
                     if user {
                         #[cfg(not(feature = "irq-mask-canary"))]
-                        azos_drv_irqchip::user_irq::mask(irq);
+                        CHIP.mask(irq);
                         // Which hart took it: the first ACK
                         // after a bind reports it.
                         azos_drv_irqchip::user_irq::note_taken(irq, hart as u32);
@@ -434,7 +434,7 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
                             crate::trap::RESCHED.request(hart as usize);
                         }
                     } else if threaded {
-                        azos_drv_irqchip::user_irq::mask(irq);
+                        CHIP.mask(irq);
                     } else if kernel_line(irq) {
                         crate::trap::RESCHED.request(hart as usize);
                     }
@@ -443,7 +443,7 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
                     // queued, its waiter woken by TID).
                     azos_ipc::irq_dispatch(irq);
 
-                    azos_drv_irqchip::irqchip::complete(hart as u32, irq);
+                    CHIP.complete(hart as u32, irq);
                     if user || threaded {
                         crate::trap::RESCHED.request(hart as usize);
                     }

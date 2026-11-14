@@ -164,7 +164,7 @@ pub fn dispatch(vector: u8) -> bool {
         }
         v if apic::msi_owns(v) => msi(v),
         v => match encode::vector_gsi(apic::IRQ_VECTOR_BASE, v) {
-            Some(gsi) => device(gsi),
+            Some(gsi) => device(azos_sched::smp::current_cpu_id() as u32, gsi),
             None => {
                 STRAY.fetch_add(1, Ordering::Relaxed);
                 apic::eoi();
@@ -211,58 +211,60 @@ fn msi(vector: u8) -> bool {
     resched
 }
 
-/// An IOAPIC line.
-fn device(gsi: u32) -> bool {
+/// An IOAPIC line, taken on `cpu`: completed at the controller (`IrqChip`,
+/// the LAPIC's EOI) once its device was acknowledged.
+fn device(cpu: u32, gsi: u32) -> bool {
+    use azos_drv_irqchip::{IrqChip, CHIP};
     if gsi == COM1_GSI.load(Ordering::Relaxed) {
         let resched = Kernel::console_rx().1;
         // Edge-triggered: a cause still pending gets a fresh edge.
         azos_drv_sys::uart::irq_rearm();
-        apic::eoi();
+        CHIP.complete(cpu, gsi);
         return resched;
     }
     // The virtio-blk line (`boot::blk_irq`): acknowledged at the
     // device, its sleeping waiter woken by TID.
     if let Some(woke) = azos_drv_virtio::virtio::blk::irq(gsi) {
-        apic::eoi();
+        CHIP.complete(cpu, gsi);
         return woke;
     }
     // A virtio-input device (`boot::input_irq`): acknowledged at the device,
     // key bytes wake the console's parked reader.
     #[cfg(feature = "virtio-input")]
     if let Some(pushed) = azos_drv_virtio::virtio::input::irq(gsi) {
-        apic::eoi();
+        CHIP.complete(cpu, gsi);
         return pushed && crate::console_rx_wake();
     }
     // The virtio-sound device's line (`boot::snd_irq`): acknowledged at the
     // device, the device pump woken when a stream is open.
     #[cfg(feature = "virtio-snd")]
     if let Some(woke) = crate::boot::snd_irq::line(gsi) {
-        apic::eoi();
+        CHIP.complete(cpu, gsi);
         return woke;
     }
     // The PS/2 controller's keyboard or mouse line (`boot::ps2_irq`): bytes
     // are read at the controller, key bytes wake the console's parked reader.
     #[cfg(feature = "ps2")]
     if let Some(pushed) = azos_drv_input::ps2::irq(gsi) {
-        apic::eoi();
+        CHIP.complete(cpu, gsi);
         return pushed && crate::console_rx_wake();
     }
-    if azos_drv_irqchip::user_irq::owned(gsi) {
+    if CHIP.owned(gsi) {
         // Masked until the ring-3 owner acknowledges (a level line would
         // otherwise fire again at once).
-        azos_arch::irq::ioapic::set_masked(gsi, true);
-        apic::eoi();
+        CHIP.mask(gsi);
+        CHIP.complete(cpu, gsi);
         azos_ipc::irq_dispatch(gsi);
         return true;
     }
     // The virtio-mmio NIC's GSI (Kconfig NET_RX_IRQ): acknowledged at the
     // device first (a level line), then EOI; wake the poll task.
     if azos_drv_virtio::virtio::net::mmio_irq(gsi) {
-        apic::eoi();
+        CHIP.complete(cpu, gsi);
         return crate::net_msi_wake();
     }
     // Other kernel virtio-mmio lines: their drivers poll.
-    apic::eoi();
+    CHIP.complete(cpu, gsi);
     false
 }
 

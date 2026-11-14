@@ -183,8 +183,11 @@ fn handle_irq(_frame: &mut TrapFrame) {
     // `movi v8.2d, #0` back at this spot (this used to be here, when the
     // trap path saved the full FP file and handlers were allowed FP).
 
-    let intid = azos_arch::irq::gic::iar1();
-    const INTID_SPURIOUS: u32 = 1023;
+    use azos_drv_irqchip::{IrqChip, CHIP};
+    let cpu = azos_sched::smp::current_cpu_id();
+    // GICv3 §4.2: a spurious read (nothing was actually pending) must NOT be
+    // deactivated: there is nothing to complete.
+    let Some(intid) = CHIP.claim(cpu as u32) else { return };
     const INTID_EL1_VIRT_TIMER: u32 = azos_arch::irq::gic::PPI_VIRT_TIMER; // PPI 27
     // SGI 0 — this kernel's cross-core IPI, both for the scheduler's own
     // cross-CPU wake doorbell (`crates/core/sched::scheduler::cpu_enqueue_locked`
@@ -194,11 +197,6 @@ fn handle_irq(_frame: &mut TrapFrame) {
     // purpose, different mechanism (a CSR-pending bit there, a GIC SGI here).
     const INTID_IPI_SGI: u32 = 0;
 
-    if intid == INTID_SPURIOUS {
-        // GICv3 §4.2: a spurious read (nothing was actually pending) must
-        // NOT be deactivated — there is nothing to EOI.
-        return;
-    }
     // The irq class, the GIC INTID; the exit record is the
     // scope's drop, at every return below.
     let _irq_scope = azos_trace::IrqScope::enter(intid);
@@ -218,15 +216,14 @@ fn handle_irq(_frame: &mut TrapFrame) {
         // once the kernel has panicked it parks here (never returns, so no
         // EOI owed); then the wakes another core left for this one.
         Kernel::ipi_work();
-        let hart = azos_sched::smp::current_cpu_id();
-        if let Some(slot) = SGI_RECEIVED.get(hart) {
+        if let Some(slot) = SGI_RECEIVED.get(cpu) {
             slot.fetch_add(1, Ordering::Release);
         }
         // A cross-core wake only RAISES A FLAG here: `handle_irq` runs on this
         // hart's dedicated IRQ stack and `schedule()` can `context_switch()`
         // away. `request_resched()` targets THIS core's own slot.
         request_resched();
-        azos_arch::irq::gic::eoir1(intid);
+        CHIP.complete(cpu as u32, intid);
         return;
     }
 
@@ -238,7 +235,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
     let pmu = azos_arch::pmu::irq();
     if intid == pmu && pmu != 0 {
         crate::prof::on_overflow(|| interrupted(_frame));
-        azos_arch::irq::gic::eoir1(intid);
+        CHIP.complete(cpu as u32, intid);
         return;
     }
 
@@ -249,8 +246,8 @@ fn handle_irq(_frame: &mut TrapFrame) {
     // there and the thread's ACK unmasks the line. One load of one bitmap
     // word for every other interrupt.
     if crate::irq_thread::deferred(intid) {
-        azos_arch::irq::gic::disable_spi(intid);
-        azos_arch::irq::gic::eoir1(intid);
+        CHIP.mask(intid);
+        CHIP.complete(cpu as u32, intid);
         azos_ipc::irq_dispatch(intid);
         request_resched();
         return;
@@ -272,7 +269,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
         if pl011_rx() {
             request_resched();
         }
-        azos_arch::irq::gic::eoir1(intid);
+        CHIP.complete(cpu as u32, intid);
         return;
     }
 
@@ -301,8 +298,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
             azos_drv_sys::timebase::program_at(0, now.wrapping_add(period));
         }
         let ticks = TICK_COUNT.fetch_add(1, Ordering::Release) + 1;
-        let hart = azos_sched::smp::current_cpu_id();
-        if let Some(slot) = TICK_PER_HART.get(hart) {
+        if let Some(slot) = TICK_PER_HART.get(cpu) {
             slot.fetch_add(1, Ordering::Release);
         }
 
@@ -349,7 +345,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
         // Done: the tick does not walk the device ladder below (K1 L10: it
         // ran the LPI, virtio, input, sound and user-SPI tests on every tick,
         // and a driver that claimed INTID 27 would have acted on the timer).
-        azos_arch::irq::gic::eoir1(intid);
+        CHIP.complete(cpu as u32, intid);
         return;
     }
 
@@ -373,7 +369,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
             if woke {
                 request_resched();
             }
-            azos_arch::irq::gic::eoir1(intid);
+            CHIP.complete(cpu as u32, intid);
             return;
         }
         // Kconfig DRV_AHCI: the SATA host's MSI (`boot::ahci`, LPI slot 19, after
@@ -383,7 +379,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
             if woke {
                 request_resched();
             }
-            azos_arch::irq::gic::eoir1(intid);
+            CHIP.complete(cpu as u32, intid);
             return;
         }
         // Kconfig DRV_E1000E / DRV_IGC: an Intel NIC's MSI (LPI slot 16 / 17,
@@ -392,7 +388,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
             if crate::net_msi_wake() {
                 request_resched();
             }
-            azos_arch::irq::gic::eoir1(intid);
+            CHIP.complete(cpu as u32, intid);
             return;
         }
         // Kconfig DRV_VIRTIO_SND: the sound function's vector (LPI slot 18).
@@ -401,13 +397,13 @@ fn handle_irq(_frame: &mut TrapFrame) {
             if woke {
                 request_resched();
             }
-            azos_arch::irq::gic::eoir1(intid);
+            CHIP.complete(cpu as u32, intid);
             return;
         }
         if azos_drv_virtio::virtio::net::msi_irq(slot as u32) && crate::net_msi_wake() {
             request_resched();
         }
-        azos_arch::irq::gic::eoir1(intid);
+        CHIP.complete(cpu as u32, intid);
         return;
     }
 
@@ -418,7 +414,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
         if crate::net_msi_wake() {
             request_resched();
         }
-        azos_arch::irq::gic::eoir1(intid);
+        CHIP.complete(cpu as u32, intid);
         return;
     }
 
@@ -444,7 +440,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
     // The virtio-blk line (`boot::blk_irq`): the device is
     // acknowledged and its sleeping waiter woken by TID; the waiter reaps.
     if let Some(woke) = azos_drv_virtio::virtio::blk::irq(intid) {
-        azos_arch::irq::gic::eoir1(intid);
+        CHIP.complete(cpu as u32, intid);
         if woke { request_resched(); }
         return;
     }
@@ -453,7 +449,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
     // the device; key bytes wake the console's parked reader.
     #[cfg(feature = "virtio-input")]
     if let Some(pushed) = azos_drv_virtio::virtio::input::irq(intid) {
-        azos_arch::irq::gic::eoir1(intid);
+        CHIP.complete(cpu as u32, intid);
         if pushed && crate::console_rx_wake() { request_resched(); }
         return;
     }
@@ -462,24 +458,22 @@ fn handle_irq(_frame: &mut TrapFrame) {
     // the device; the device pump is woken when a stream is open.
     #[cfg(feature = "virtio-snd")]
     if let Some(woke) = crate::boot::snd_irq::line(intid) {
-        azos_arch::irq::gic::eoir1(intid);
+        CHIP.complete(cpu as u32, intid);
         if woke { request_resched(); }
         return;
     }
 
-    if azos_arch::irq::gic::user_spi_in_range(intid)
-        && azos_arch::irq::gic::user_spi_owned(intid)
-    {
+    if CHIP.owned(intid) {
         #[cfg(not(feature = "irq-mask-canary"))]
-        azos_arch::irq::gic::disable_spi(intid);
-        azos_arch::irq::gic::eoir1(intid);
+        CHIP.mask(intid);
+        CHIP.complete(cpu as u32, intid);
         // The event queued on the handler's port, its waiter woken by TID.
         azos_ipc::irq_dispatch(intid);
         request_resched();
         return;
     }
 
-    azos_arch::irq::gic::eoir1(intid);
+    CHIP.complete(cpu as u32, intid);
 }
 
 /// Called from `entry/aarch64/asm/trap_entry.S`'s IRQ path, AFTER
