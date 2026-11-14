@@ -143,7 +143,12 @@ pub mod caller;
 #[path = "../../../../crates/core/devhost/src/row.rs"]
 pub mod row;
 // The kernel installs the dispatcher's recorder as the device hosts' denial
-// sink at boot (`kernel/src/boot/seams.rs`); here the sink is that call.
+// sink at boot (`kernel/src/boot/seams.rs`); here the sink is that call, and
+// the real sink is `devhost_denial`, tested on its own.
+#[path = "../../../../crates/core/devhost/src/denial.rs"]
+pub mod devhost_denial;
+#[cfg(test)]
+mod devhost_denial_tests;
 pub mod denial {
     pub fn recorded(tid: u32, kind: azos_abi::cap::CapType, e: azos_ipc::cap::CapError) -> bool {
         crate::handlers::note_typed_denial_recorded(tid, kind, e)

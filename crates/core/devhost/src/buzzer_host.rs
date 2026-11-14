@@ -83,8 +83,8 @@ fn clock_ms() -> u64 {
 }
 
 /// Advance `h` to now: the time since its last advance is played first, so a
-/// request that does not replace the sound does not stretch the step. Kept
-/// out of line, as the call path had it before the host moved crates.
+/// request that does not replace the sound does not stretch the step. Out of
+/// line: inlined, it carries the chip logic's step loop into every op.
 #[inline(never)]
 fn catch_up(h: &mut Played<KernelPwm>) {
     let t = clock_ms();

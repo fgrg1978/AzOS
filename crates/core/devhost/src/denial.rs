@@ -5,7 +5,8 @@
 //! The record and its per-task bound are the dispatcher's
 //! (`azos_syscall::handlers::note_typed_denial_recorded`), which sits above
 //! this crate. The kernel installs it here before ring 3 starts. Only a
-//! refusal reaches it: an admitted op never loads the hook.
+//! refusal reaches it: an admitted op never loads the hook. Until it is
+//! installed a refusal still refuses, but leaves no record.
 
 use azos_abi::cap::CapType;
 use azos_ipc::cap::CapError;
@@ -25,7 +26,16 @@ pub fn set_sink(f: fn(tid: u32, kind: CapType, e: CapError) -> bool) {
 /// when nothing was recorded (no recorder yet, not a denial, or past the
 /// task's bound).
 pub fn recorded(tid: u32, kind: CapType, e: CapError) -> bool {
+    if cfg!(feature = "denial-sink-ignored-canary") {
+        return false;
+    }
     SINK.get().is_some_and(|f| f(tid, kind, e))
+}
+
+/// Forget the installed recorder (host suites).
+#[cfg(test)]
+pub fn __clear_for_tests() {
+    SINK.clear_for_tests();
 }
 
 /// [`recorded`], for a caller that does not report whether it was.

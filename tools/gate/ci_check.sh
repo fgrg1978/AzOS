@@ -16140,6 +16140,8 @@ host_job host_canary_row "cap: device generation partner unchecked canary" sysca
     a_stale_partner_wheel_capability_may_only_stop
 host_job host_canary_row "cap: device generation unchecked canary" syscall-tests device-gen-unchecked-canary \
     a_wheel_initialised_again_makes_its_old_capabilities_stale
+host_job host_canary_row "devhost: denial sink ignored canary" syscall-tests denial-sink-ignored-canary \
+    the_sink_records_nothing_until_installed_then_hands_every_refusal_on
 host_job host_canary_row "memobj: delete revokes canary" ipc-tests delete-revokes-canary \
     a_sharers_exit_leaves_the_share_and_its_mapping
 host_job host_canary_row "memobj: delete revokes canary (syscall)" syscall-tests delete-revokes-canary \

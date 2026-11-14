@@ -366,6 +366,8 @@ pi-name-unset-canary = []
 futex-look-faults-canary = []
 swap-settle-canary = []
 swappable-ring-allowed-canary = []
+# Canary of `crates/core/devhost/src/denial.rs`: the sink is never asked.
+denial-sink-ignored-canary = []
 pinned-map-pages-out-canary = []
 pinned-map-rt-restores-canary = []
 memobj-restore-op-skip-canary = []

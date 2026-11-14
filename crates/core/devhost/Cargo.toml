@@ -51,3 +51,6 @@ frame-copy-under-lock-canary = []
 # Canary (syscall-tests): a swappable object is let through as a kernel ring
 # or a call buffer.
 swappable-ring-allowed-canary = []
+# Canary (syscall-tests `devhost_denial`): the sink is never asked, so no
+# hosted op's refusal is recorded.
+denial-sink-ignored-canary = []
