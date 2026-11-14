@@ -177,10 +177,6 @@ estop-latch-store-canary = []
 # estop.rs: a release warrant does not bind the arming; it releases whichever is current.
 estop-warrant-arming-canary = []
 
-# estop_ingress.rs carries `#[cfg(kani)]` proof harnesses.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
-
 [dependencies]
 azos_arch     = { workspace = true }
 azos_arch_api = { workspace = true }
