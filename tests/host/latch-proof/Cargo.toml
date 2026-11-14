@@ -84,6 +84,9 @@ irreversible-ignores-failure-canary = []
 irreversible-off-canary = []
 # Pulled in by #[path] from crates/core/actuation/src/logger.rs.
 irreversible-no-wait-canary = []
+# Pulled in by #[path] from crates/core/actuation/src/estop.rs.
+estop-held-per-tick-canary = []
+estop-restop-no-bump-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

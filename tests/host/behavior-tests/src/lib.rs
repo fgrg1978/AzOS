@@ -855,7 +855,7 @@ mod geofence {
             let _ = geofence_breach_latch(&out);
         }
         assert_eq!(estop_state() >> 1, a0 + 2, "back inside and out again: a new breach");
-        assert!(!estop_release_if(ReleaseAuthority::for_test(), before),
+        assert!(!estop_release_if(ReleaseAuthority::for_test_arming(before >> 1)),
                 "a release signed before the second breach is stale");
         assert!(estop_is_active());
         reset();

@@ -264,7 +264,7 @@ fn tick(now: u64) {
     };
     let word = azos_actuation::estop::estop_state();
     let latched = word & 1 == 1;
-    let view = View { arming: word >> 1, nonce_floor: azos_actuation::estop::release_nonce_floor() };
+    let view = View { arming: (word >> 1) as u32, nonce_floor: azos_actuation::estop::release_nonce_floor() };
     let mut out = Verdicts::new();
     let mut status: Option<[u8; az::SHORT_LEN]> = None;
     let mut peers = (None, None);
@@ -328,7 +328,7 @@ fn tick(now: u64) {
                 if st.fired {
                     flags |= az::status::DEADMAN_FIRED;
                 }
-                status = st.ingress.as_mut().map(|i| i.status(word >> 1, flags));
+                status = st.ingress.as_mut().map(|i| i.status((word >> 1) as u32, flags));
                 st.latched = latched;
                 st.next_status = now + ticks(1000 / STATUS_HZ);
                 peers = (st.eth_peer, st.udp_peer);

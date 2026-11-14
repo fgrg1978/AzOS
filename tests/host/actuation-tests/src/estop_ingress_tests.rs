@@ -856,7 +856,7 @@ mod restop {
         assert_eq!(recs.len(), 1);
         assert_eq!((recs[0].subject, recs[0].verdict, recs[0].n), (estop::ESTOP_ACTION_DEADMAN as u32, Verdict::Admit as u8,
                    [(second >> 1) as u64, 500, 0]));
-        assert!(!estop::estop_release_if(estop::ReleaseAuthority::for_test(), first),
+        assert!(!estop::estop_release_if(estop::ReleaseAuthority::for_test_arming(first >> 1)),
                 "a release prepared before the second stop does not clear the latch");
         assert!(estop::estop_is_active());
     }
@@ -870,9 +870,9 @@ mod restop {
         let device = *b"azos-robot-00001";
         let mut i = Ingress::new(key, device, 1, 8).unwrap();
         assert!(estop::estop_stop(0, 0));
-        let before = estop::estop_state() >> 1;
+        let before = (estop::estop_state() >> 1) as u32;
         assert!(!estop::estop_stop(0, 0));
-        let view = View { arming: estop::estop_state() >> 1, nonce_floor: 0 };
+        let view = View { arming: (estop::estop_state() >> 1) as u32, nonce_floor: 0 };
         let d = azos_crypto::sha256::sha256(&device);
         let mut f = vec![0u8; RELEASE_LEN];
         f[..4].copy_from_slice(&[b'A', b'E', 1, KIND_RELEASE]);
@@ -929,7 +929,7 @@ mod held {
         n
     }
 
-    fn arming() -> u32 {
+    fn arming() -> u64 {
         estop::estop_state() >> 1
     }
 
@@ -956,7 +956,7 @@ mod held {
             }
             assert_eq!(arming(), a0 + 2, "{src:?}: cleared and asserted again, it arms once more");
             assert_eq!(restops_of(base, src), 2);
-            assert!(!estop::estop_release_if(estop::ReleaseAuthority::for_test(), before),
+            assert!(!estop::estop_release_if(estop::ReleaseAuthority::for_test_arming(before >> 1)),
                     "{src:?}: a release signed before the re-assertion is stale");
             assert!(estop::estop_is_active());
             assert_eq!(src.stop(false, 0), None);
