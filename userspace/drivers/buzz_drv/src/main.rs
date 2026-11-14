@@ -40,14 +40,21 @@
 //! lock they share; the lock is held across a handful of register-form PWM
 //! calls (served on the caller's own stack by the kernel, never queued) and
 //! never across a wait.
+//!
+//! The host is the one the kernel runs too (`azos_devhost_api::buzzer`, a
+//! `DeviceHost`), here over this program's channel and lock; this program
+//! links no part of the kernel.
 
 #![no_std]
 #![no_main]
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use azos_buzzer::{Driver, Pwm, BUZZER_PWM_CHANNEL, SOURCE_MARKER};
-use azos_devif::{BuzzerIdl, MsgDesc};
+use azos_buzzer::{Pwm, BUZZER_PWM_CHANNEL, SOURCE_MARKER};
+use azos_devhost_api::buzzer::{BuzzerHost, Played};
+use azos_devhost_api::{DeviceHost, HostLock, Who};
+use azos_devif::MsgDesc;
+use azos_topology::placement::PlaceSpec;
 use azos_libsys as sys;
 use azos_drvkit::PortIo;
 use azos_pcspk::{PcSpeaker, PORT_GATE, RANGE_GATE, RANGE_PIT};
@@ -172,29 +179,30 @@ fn speaker() -> Option<PcSpeaker<SpeakerPorts>> {
 }
 
 /// What the two threads share: the chip logic and the clock it was last
-/// advanced to.
-struct State {
-    drv: Driver<Channel>,
-    last_ms: u64,
+/// advanced to, set once the channel is chosen. Spins (yielding) while the
+/// other thread has it: its critical sections are a few register-form calls
+/// long.
+struct Shared(sys::Lock<Option<Played<Channel>>>);
+
+impl HostLock<Played<Channel>> for Shared {
+    fn with<R>(&self, f: impl FnOnce(&mut Played<Channel>) -> R) -> R {
+        let r = self.0.lock().as_mut().map(f);
+        r.expect("buzz_drv: state used before it was set up")
+    }
 }
 
-static SHARED: sys::Lock<Option<State>> = sys::Lock::new(None);
+type Host = BuzzerHost<Channel, Shared>;
+
+static HOST: Host = BuzzerHost::new(Shared(sys::Lock::new(None)));
 
 /// Bumped by the main thread whenever a call may have changed the sound; the
 /// timer thread's futex word.
 static CHANGED: AtomicU32 = AtomicU32::new(0);
 
-/// Run `f` on the shared state. Spins (yielding) while the other thread has
-/// it: its critical sections are a few register-form calls long.
-fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
-    let r = SHARED.lock().as_mut().map(f);
-    r.expect("buzz_drv: state used before it was set up")
-}
-
 /// Play the time that passed since the last advance first, so a request that
 /// does not replace the sound does not stretch the step. No clock: only a
 /// park that ran to its end is known (`ran_ms`).
-fn catch_up(st: &mut State, ran_ms: u32) {
+fn catch_up(st: &mut Played<Channel>, ran_ms: u32) {
     let e = match clock_ms() {
         Some(t) => {
             let e = t.saturating_sub(st.last_ms).min(u32::MAX as u64) as u32;
@@ -225,7 +233,7 @@ extern "C" fn timer_thread(_: u64, _: u64, _: u64) -> ! {
         // Read the word BEFORE looking at the sound: a call that lands in
         // between changes it and the wait returns at once.
         let seen = CHANGED.load(Ordering::Acquire);
-        let park = with(|st| {
+        let park = HOST.with(|st| {
             catch_up(st, 0);
             st.drv.player.park_ms()
         });
@@ -233,7 +241,7 @@ extern "C" fn timer_thread(_: u64, _: u64, _: u64) -> ! {
         let _ = sys::futex_wait(&CHANGED, seen, ms as u64 * 1_000_000);
         // A park that ran to its end with no clock is the only time known.
         if clock_ms().is_none() {
-            with(|st| st.drv.elapse(ms));
+            HOST.with(|st| st.drv.elapse(ms));
         }
     }
 }
@@ -253,16 +261,15 @@ pub extern "C" fn _start() -> ! {
             }
         },
     };
-    // Silent before serving, as the kernel host leaves the channel. While the
-    // driver is placed in the kernel this host is a standby and the kernel
-    // refuses its writes to the channel (`Pwm` is served per channel, and the
-    // buzzer's has one holder), so this cuts nothing the kernel host plays; the
-    // refusals are ignored, as is a timed step of a sound left over from before
-    // a move.
-    *SHARED.lock() = Some(State {
-        drv: Driver::new(channel),
-        last_ms: clock_ms().unwrap_or(0),
-    });
+    // Silent before serving (`bind`), as the kernel host leaves the channel.
+    // While the driver is placed in the kernel this host is a standby and the
+    // kernel refuses its writes to the channel (`Pwm` is served per channel,
+    // and the buzzer's has one holder), so this cuts nothing the kernel host
+    // plays; the refusals are ignored, as is a timed step of a sound left over
+    // from before a move. Ring 3 is not told its row's placement: the default
+    // one is what `bind` checks, and the kernel admitted the row.
+    *HOST.lock().0.lock() = Some(Played { last_ms: clock_ms().unwrap_or(0), ..Played::new(channel) });
+    let _ = HOST.bind(None, &PlaceSpec::DEFAULT);
     // The stack is the timer thread's alone, and its top is 16-aligned.
     let top = core::ptr::addr_of_mut!(TIMER_STACK) as usize + core::mem::size_of::<Stack>();
     if sys::thread::create(timer_thread, top, 0, core::ptr::null_mut()).is_err() {
@@ -274,6 +281,31 @@ pub extern "C" fn _start() -> ! {
     sys::print(b"[buzzdrv] ");
     sys::println(&SOURCE_MARKER);
 
+    serve(
+        &HOST,
+        || HOST.with(|st| catch_up(st, 0)),
+        || {
+            // The timer thread re-reads the park: a new sound may be due sooner.
+            CHANGED.fetch_add(1, Ordering::Release);
+            let _ = sys::futex_wake(&CHANGED, 1);
+        },
+    )
+}
+
+/// What a ring-3 host is told of its caller: the badge the call came with.
+struct Badge(u32);
+
+impl Who for Badge {
+    fn badge(&self) -> u32 {
+        self.0
+    }
+}
+
+/// The endpoint loop of a ring-3 host: each call, `before` it is served and
+/// `after`, answered. A driver a safety decision reads has no ring-3 host, so
+/// this does not build for one.
+fn serve<H: DeviceHost>(host: &H, before: impl Fn(), after: impl Fn()) -> ! {
+    const { assert!(!azos_topology::placement::safety_read(H::DRIVER), "a driver a safety decision reads has no ring-3 host") };
     loop {
         let mut req = MsgDesc::default();
         let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
@@ -282,13 +314,9 @@ pub extern "C" fn _start() -> ! {
             continue;
         };
         let mut rep = MsgDesc::default();
-        with(|st| {
-            catch_up(st, 0);
-            let _ = BuzzerIdl::dispatch(&mut st.drv, &req, &mut rep);
-        });
-        // The timer thread re-reads the park: a new sound may be due sooner.
-        CHANGED.fetch_add(1, Ordering::Release);
-        let _ = sys::futex_wake(&CHANGED, 1);
+        before();
+        host.serve(&Badge(req.badge as u32), &req, &mut rep);
+        after();
         let _ = sys::ipc::reply_msg(call, &rep);
     }
 }

@@ -243,10 +243,19 @@ INA219_CHIP_SRC := $(wildcard crates/drivers/ina219/src/*.rs) crates/drivers/ina
                    crates/drivers/ina219/build.rs $(CHIP_SRC_COMMON)
 BUZZER_CHIP_SRC := $(wildcard crates/drivers/buzzer/src/*.rs) crates/drivers/buzzer/Cargo.toml \
                    crates/drivers/buzzer/build.rs $(CHIP_SRC_COMMON)
-$(BUZZ_DRV_ELF): $(BUZZ_DRV_DIR)/src/main.rs $(BUZZER_CHIP_SRC) $(BUZZ_DRV_DIR)/Cargo.toml \
+# The buzzer's host itself (azos_devhost_api) and the safety-read list its
+# entry is checked against (azos_topology, config/subsys/Kconfig.drivers).
+# The topology crate is built with `dev-key` and without TOPOLOGY_PUBKEY_PATH,
+# as the QEMU ML service is: the program verifies no signature, so the key it
+# would embed is never read.
+BUZZ_DRV_HOST_SRC := $(wildcard crates/core/devhost-api/src/*.rs) crates/core/devhost-api/Cargo.toml \
+                     $(wildcard crates/core/topology/src/*.rs) crates/core/topology/Cargo.toml \
+                     crates/core/topology/build.rs config/subsys/Kconfig.drivers
+BUZZ_DRV_BUILD = env -u TOPOLOGY_PUBKEY_PATH $(USPACE_BUILD)
+$(BUZZ_DRV_ELF): $(BUZZ_DRV_DIR)/src/main.rs $(BUZZER_CHIP_SRC) $(BUZZ_DRV_HOST_SRC) $(BUZZ_DRV_DIR)/Cargo.toml \
                $(LIBSYS_SRC)
 	@mkdir -p $(OUT_BUILD)
-	cd $(BUZZ_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
+	cd $(BUZZ_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(BUZZ_DRV_BUILD) $(RV_UFLAGS)
 	python3 tools/lint/chip_source_check.py buzzer $(BUZZ_DRV_BUILT)
 	cp $(BUZZ_DRV_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
@@ -941,10 +950,10 @@ $(MLSRV_ELF_AARCH64): $(MLSRV_DEPS) $(TOPOLOGY_KEY_STAMP)
 	cd $(MLSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(MLSRV_QEMU_BUILD) $(AARCH64_UFLAGS) $(MLSRV_KEY_FEATURES)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/infsrv $@
 
-$(BUZZ_DRV_ELF_AARCH64): $(BUZZ_DRV_DIR)/src/main.rs $(BUZZER_CHIP_SRC) $(BUZZ_DRV_DIR)/Cargo.toml \
+$(BUZZ_DRV_ELF_AARCH64): $(BUZZ_DRV_DIR)/src/main.rs $(BUZZER_CHIP_SRC) $(BUZZ_DRV_HOST_SRC) $(BUZZ_DRV_DIR)/Cargo.toml \
                $(LIBSYS_SRC)
 	@mkdir -p $(AARCH64_DIR)
-	cd $(BUZZ_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
+	cd $(BUZZ_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(BUZZ_DRV_BUILD) $(AARCH64_UFLAGS)
 	python3 tools/lint/chip_source_check.py buzzer $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/buzz_drv
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/buzz_drv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
@@ -1333,10 +1342,10 @@ $(GPIO_DRV_ELF_X86_64): $(GPIO_DRV_DIR)/src/main.rs $(GPIO_DRV_DIR)/Cargo.toml \
 	cd $(GPIO_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/gpio_drv $@
 
-$(BUZZ_DRV_ELF_X86_64): $(BUZZ_DRV_DIR)/src/main.rs $(BUZZER_CHIP_SRC) $(BUZZ_DRV_DIR)/Cargo.toml \
+$(BUZZ_DRV_ELF_X86_64): $(BUZZ_DRV_DIR)/src/main.rs $(BUZZER_CHIP_SRC) $(BUZZ_DRV_HOST_SRC) $(BUZZ_DRV_DIR)/Cargo.toml \
                $(LIBSYS_SRC) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)
-	cd $(BUZZ_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
+	cd $(BUZZ_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(BUZZ_DRV_BUILD) $(X86_64_UFLAGS)
 	python3 tools/lint/chip_source_check.py buzzer $(UTGT_X86_64)/$(X86_64_UBUILT)/buzz_drv
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/buzz_drv $@
 
