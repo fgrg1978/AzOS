@@ -8,7 +8,4 @@
 pub trait CurrentTask {
     /// Its TID; 0 when no task runs here.
     fn tid() -> u32;
-    /// Its translation root word (`satp`, `TTBR0_EL1` or `CR3` with its
-    /// address-space tag); 0 when no task runs here.
-    fn space() -> usize;
 }

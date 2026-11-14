@@ -107,7 +107,7 @@ pub fn current_task_tid() -> u32 {
 }
 
 /// The scheduler's [`azos_percpu::CurrentTask`]: the running task's slot on
-/// this CPU, then its TID or its root. `tid` holds the read itself, so an
+/// this CPU, then its TID. `tid` holds the read itself, so an
 /// installer that takes it as a function pointer calls the read, not a jump
 /// to [`current_task_tid`].
 pub struct Current;
@@ -117,10 +117,6 @@ impl azos_percpu::CurrentTask for Current {
     fn tid() -> u32 {
         let idx = my_idx();
         if idx == usize::MAX { 0 } else { TASKS[idx].tid }
-    }
-    #[inline]
-    fn space() -> usize {
-        current_task_satp() as usize
     }
 }
 
