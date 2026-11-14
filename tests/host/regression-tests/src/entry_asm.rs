@@ -57,14 +57,17 @@ fn x86_64_lean_syscall_return_sends_a_rebuilt_frame_to_the_full_restore() {
     let rcx = ret.iter().position(|l| l == "movq TF_RIP(%rsp), %rcx").expect("rcx = RIP load");
     assert!(test < rcx, "the test must come before rcx/r11 are taken from RIP/RFLAGS: {ret:?}");
 
+    // The resume loads its frame through `ForeignRegs::load`, the reflect saves
+    // one through `ForeignRegs::save` (kernel/src/trap/foreign.rs).
     let rs = read("kernel/src/entry/x86_64/trap.rs");
-    let resume = &rs[rs.find("Some(Pending::Resume").expect("the Resume arm")..];
-    let resume = &resume[..resume.find("None =>").expect("the Resume arm's end")];
-    assert!(resume.contains("frame.vector = super::REBUILT_VECTOR"), "the Resume arm does not mark its frame: {resume}");
-    let reflect = &rs[rs.find("Some(Pending::Reflect").expect("the Reflect arm")..];
-    let reflect = &reflect[..reflect.find("foreign::reflect(&f)").expect("the reflect call")];
-    assert!(reflect.contains("f.gpr[1] = frame.rip") && reflect.contains("f.gpr[11] = frame.rflags"),
-        "the Reflect arm reports the lean frame's stale rcx/r11 slots: {reflect}");
+    let regs = &rs[rs.find("impl crate::trap::foreign::ForeignRegs for TrapFrame").expect("the ForeignRegs impl")..];
+    let load = &regs[regs.find("fn load(").expect("ForeignRegs::load")..];
+    let load = &load[..load.find("fn enter_runtime(").expect("the load's end")];
+    assert!(load.contains("self.vector = super::REBUILT_VECTOR"), "the resume's load does not mark its frame: {load}");
+    let save = &regs[regs.find("fn save(").expect("ForeignRegs::save")..];
+    let save = &save[..save.find("fn load(").expect("the save's end")];
+    assert!(save.contains("f.gpr[1] = self.rip") && save.contains("f.gpr[11] = self.rflags"),
+        "the reflect's save reports the lean frame's stale rcx/r11 slots: {save}");
 }
 
 /// **M5: the aarch64 boot CPU is whichever PE the loader started**: no MPIDR

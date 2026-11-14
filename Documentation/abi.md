@@ -126,8 +126,10 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 Arguments and results of the IPC calls (17 to 24) are in [ipc.md](ipc.md);
 the foreign-ABI frame is defined in `crates/core/abi/src/foreign.rs`.
 
-`SYS_FOREIGN_ENTRY` and `SYS_FOREIGN_FORK` answer `Unsupported` in a kernel built
-without Kconfig `LINUX_ABI`.
+The three foreign-ABI calls answer `Unsupported` in a kernel built without
+Kconfig `PERSONALITY_FOREIGN`. The family is provisional: it is not part of the
+frozen syscall surface until the hosted and in-kernel Linux translations have
+been measured against each other.
 
 `CAP_TYPED_SYSCALLS` lists the calls that take a handle in `a0` (or `a5` for
 `SYS_SCHEDCTL`) or mint one, so that a policy can treat them as a set. The

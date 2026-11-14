@@ -312,6 +312,9 @@ exclude = [
     # linux-rt-tests: the Linux personality's ring-3 runtime.
     # Run with:  cd tests/host/linux-rt-tests && cargo test --release
     "tests/host/linux-rt-tests",
+    # personality-tests: the personality contract's generated dispatch.
+    # Run with:  cd tests/host/personality-tests && cargo test --release
+    "tests/host/personality-tests",
     # ualloc-tests: the hardened ring-3 allocator (userspace/lib/ualloc).
     # Run with:  cd tests/host/ualloc-tests && cargo test --release
     "tests/host/ualloc-tests",
