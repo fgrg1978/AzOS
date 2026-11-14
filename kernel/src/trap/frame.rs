@@ -197,9 +197,10 @@ pub trait SyscallServices<F: Frame> {
     /// the first thing every call meets. A denied call never returns.
     fn verdict(num: u64) -> Self::Entry;
     /// The word a call the prologue refused answers (the Domain's pledge
-    /// mask): `Denied`, as the task's personality encodes it. Native is the
-    /// native word; a personality's call asks the task's personality.
-    fn refused(kind: EntryKind) -> i64;
+    /// mask): `Denied`, as the running task's personality encodes it. Asked
+    /// of the task, not of the call's kind, so the hot path keeps nothing
+    /// live across the prologue for it.
+    fn refused() -> i64;
     /// The calls answered from the number alone (`getpid`, `yield`); asked
     /// after the prologue, so they are counted like any other.
     fn shortcut(num: u64) -> Option<i64>;

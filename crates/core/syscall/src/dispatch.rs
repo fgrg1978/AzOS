@@ -620,8 +620,7 @@ pub fn syscall_dispatch_checked(
             if reflected {
                 0
             } else {
-                let id = azos_personality::PersonalityId(azos_sched::scheduler::current_personality());
-                crate::personality::zero_word(id, num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
+                crate::personality::zero_word_current(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
             }
         }
         _ => dispatch_slow(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out),

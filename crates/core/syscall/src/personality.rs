@@ -64,10 +64,24 @@ azos_personality::personalities! {
     pub fn encode_status[id](s: Status) -> i64 = encode_status(s) else Native::encode_status(s);
 }
 
-/// `Denied` as the current task's personality answers it: what a call of a
-/// task whose filter word is 0 gets when the prologue refused it. Out of line,
-/// so the native path keeps its shape.
+/// `Denied` as the current task's personality answers it: what a call gets
+/// when the prologue refused it. Out of line, so the native path keeps its
+/// shape.
 #[inline(never)]
 pub fn refused() -> i64 {
     encode_status(PersonalityId(azos_sched::scheduler::current_personality()), Status::Denied)
+}
+
+/// [`zero_word`] for the current task: out of line, as the Linux entry it
+/// replaces was, so the dispatch that calls it keeps its size and is inlined
+/// into the trap path as before.
+#[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn zero_word_current(
+    num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+    sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs, out: &mut SyscallOut,
+) -> i64 {
+    let id = PersonalityId(azos_sched::scheduler::current_personality());
+    zero_word(id, num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
 }

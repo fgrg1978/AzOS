@@ -131,11 +131,17 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
         azos_syscall::syscall_verdict(num)
     }
 
+    /// Without a non-native personality every task is native: the word is a
+    /// constant.
     #[inline(always)]
-    fn refused(kind: EntryKind) -> i64 {
-        match kind {
-            EntryKind::Native => azos_abi::error::Status::Denied.to_syscall_ret(),
-            EntryKind::Personality => azos_syscall::personality::refused(),
+    fn refused() -> i64 {
+        #[cfg(feature = "linux-abi")]
+        {
+            azos_syscall::personality::refused()
+        }
+        #[cfg(not(feature = "linux-abi"))]
+        {
+            azos_abi::error::Status::Denied.to_syscall_ret()
         }
     }
 

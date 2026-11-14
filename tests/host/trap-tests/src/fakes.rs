@@ -176,8 +176,8 @@ impl<F: Frame> SyscallServices<F> for Fake {
         log("verdict");
         with(|s| s.kind)
     }
-    fn refused(kind: EntryKind) -> i64 {
-        match kind {
+    fn refused() -> i64 {
+        match with(|s| s.kind) {
             EntryKind::Native => Status::Denied.to_syscall_ret(),
             EntryKind::Personality => PERSONALITY_DENIED,
         }

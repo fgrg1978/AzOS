@@ -66,7 +66,7 @@ pub fn enter<S: SyscallServices<F>, F: Frame, const FAST: bool>(frame: &mut F) -
         if cfg!(feature = "personality-refusal-native-word-canary") {
             Status::Denied.to_syscall_ret()
         } else {
-            S::refused(kind)
+            S::refused()
         }
     } else {
         match kind {
