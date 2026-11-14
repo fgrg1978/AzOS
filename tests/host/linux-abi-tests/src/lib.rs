@@ -1242,6 +1242,24 @@ mod file_mmap_args {
     /// testing `MAP_FIXED` alone (not "without NOREPLACE"): the FIXED|NOREPLACE
     /// row red; dropping `MAP_FIXED_NOREPLACE` from the mask: both NOREPLACE
     /// rows red.
+    /// Where both personalities place an anonymous mapping
+    /// (`mman::anon_place`, used by `lxrt` and relibc): the address of a
+    /// plain `mmap` is a hint the native call does not take, so the kernel
+    /// places it; `MAP_FIXED_NOREPLACE` is the exact placement at the address,
+    /// and at 0 is `-EINVAL`.
+    ///
+    /// **Canary.** `hint-kept-canary`: a hint becomes an exact placement.
+    #[test]
+    fn an_anonymous_mmap_drops_the_hint_and_places_noreplace_exactly() {
+        use azos_abi::mem::MapFlags as M;
+        use azos_linux_abi::mman::anon_place;
+        assert_eq!(anon_place(0, M::NONE), Ok(None));
+        assert_eq!(anon_place(0x7000_0000, M::NONE), Ok(None), "a hint is dropped");
+        assert_eq!(anon_place(0x7000_0000, M::POPULATE | M::LOCKED), Ok(None));
+        assert_eq!(anon_place(0x7000_0000, M::EXACT), Ok(Some(0x7000_0000)));
+        assert_eq!(anon_place(0, M::EXACT), Err(-azos_linux_abi::errno::EINVAL));
+    }
+
     #[test]
     fn an_anonymous_mmap_refuses_replacing_fixed_and_passes_noreplace() {
         use azos_abi::mem::{MapFlags as M, Prot as P};

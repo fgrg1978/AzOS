@@ -165,7 +165,7 @@ impl Pressure {
 }
 
 fn map(pages: usize) -> Option<usize> {
-    let r = sys::mmap(0, (pages * PAGE) as u64, RW, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
+    let r = map_word((pages * PAGE) as u64, RW);
     (r > 0).then_some(r as usize)
 }
 
@@ -238,7 +238,7 @@ fn verify(n: usize, chunk: usize, rev: bool) {
 
 fn release(n: usize, chunk: usize) {
     for r in &runs()[..n] {
-        sys::munmap(r.base as u64, (chunk * PAGE) as u64);
+        unmap_word(r.base as u64, (chunk * PAGE) as u64);
     }
 }
 
@@ -459,4 +459,19 @@ pub extern "C" fn _start() -> ! {
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     sys::exit(1);
+}
+
+/// `sys::mem::map_anon` as the word these checks compare: the address, or the
+/// negative status.
+fn map_word(len: u64, prot: sys::Prot) -> isize {
+    sys::mem::map_anon(len as usize, prot).map_or_else(|e| e.word(), |p| p.as_ptr() as isize)
+}
+
+/// `sys::mem::unmap_anon` as the word these checks compare: 0, or the
+/// negative status (`Invalid` for address 0, without the call).
+fn unmap_word(addr: u64, len: u64) -> isize {
+    match core::ptr::NonNull::new(addr as usize as *mut u8) {
+        Some(at) => sys::mem::unmap_anon(at, len as usize).map_or_else(|e| e.word(), |()| 0),
+        None => sys::E_INVAL,
+    }
 }

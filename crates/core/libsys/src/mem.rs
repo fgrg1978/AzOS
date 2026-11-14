@@ -12,13 +12,49 @@ use azos_abi::syscall_nr::{SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP};
 
 use super::{invoke, syscall2, syscall3, syscall5};
 
-pub use azos_abi::mem::Prot;
+pub use azos_abi::mem::{MapFlags, Prot};
 
 /// Map `len` bytes of zeroed anonymous memory with `prot`, placed by the
 /// kernel.
 #[inline(always)]
 pub fn map_anon(len: usize, prot: Prot) -> Result<NonNull<u8>, MemError> {
     address(unsafe { syscall5(SYS_MO_MAP, 0, 0, len as u64, prot.bits(), 0) })
+}
+
+/// Map `len` bytes of zeroed anonymous memory with `prot`, placed by the
+/// kernel, made as `flags` asks: `POPULATE` commits every page now, `LOCKED`
+/// also keeps the range from ever faulting (a real-time task's setup phase).
+/// Any other bit is `Invalid`, without the call: a file's bits belong to a
+/// file mapping, and `EXACT` to [`map_anon_at`].
+#[inline(always)]
+pub fn map_anon_with(len: usize, prot: Prot, flags: MapFlags) -> Result<NonNull<u8>, MemError> {
+    let Some(flags) = anon_flags(flags, false) else { return Err(MemError::Invalid) };
+    address(unsafe { syscall5(SYS_MO_MAP, 0, 0, len as u64, prot.bits(), flags.bits()) })
+}
+
+/// [`map_anon_with`] exactly at `at`, never over another mapping (`Exists`):
+/// what a driver server lays a module window out with. The kernel takes the
+/// placement only inside a window this task may place in (`Denied`).
+/// `flags` as [`map_anon_with`]'s; `EXACT` may be given, it is implied.
+#[inline(always)]
+pub fn map_anon_at(at: NonNull<u8>, len: usize, prot: Prot, flags: MapFlags) -> Result<NonNull<u8>, MemError> {
+    let Some(flags) = anon_flags(flags, true) else { return Err(MemError::Invalid) };
+    address(unsafe { syscall5(SYS_MO_MAP, 0, at.as_ptr() as u64, len as u64, prot.bits(), flags.bits()) })
+}
+
+/// The flags word `SYS_MO_MAP` takes for an anonymous mapping asked for with
+/// `flags`, `placed` when the caller names the address: `POPULATE` and
+/// `LOCKED` are the caller's to choose, `EXACT` is set exactly when the
+/// mapping is placed (given or not). `None` for any other bit: a file's bits
+/// belong to a file mapping, and `EXACT` without an address names nothing.
+#[inline(always)]
+fn anon_flags(flags: MapFlags, placed: bool) -> Option<MapFlags> {
+    let choices = MapFlags::POPULATE.union(MapFlags::LOCKED);
+    let allowed = if placed { choices.union(MapFlags::EXACT) } else { choices };
+    if !flags.within(allowed) {
+        return None;
+    }
+    Some(if placed && !cfg!(feature = "anon-exact-dropped-canary") { flags.union(MapFlags::EXACT) } else { flags })
 }
 
 /// Unmap `len` bytes of anonymous memory at `at`.

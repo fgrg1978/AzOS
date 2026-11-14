@@ -172,11 +172,9 @@ fn raise_flag(env: &mut Env, _w: WorkHandle) {
 /// `len` bytes of stack above one unmapped guard page.
 fn guarded_stack(len: usize) -> Option<*mut u8> {
     let page = sys::PAGE_SIZE;
-    let base = sys::mmap(0, (len + page) as u64, sys::Prot::READ_WRITE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
-    if base <= 0 || sys::munmap(base as u64, page as u64) != 0 {
-        return None;
-    }
-    Some((base as usize + page) as *mut u8)
+    let base = sys::mem::map_anon(len + page, sys::Prot::READ_WRITE).ok()?;
+    sys::mem::unmap_anon(base, page).ok()?;
+    Some(base.as_ptr().wrapping_add(page))
 }
 
 /// The time the passes run at. The gate's canary build feeds a clock that

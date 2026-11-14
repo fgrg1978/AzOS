@@ -203,12 +203,7 @@ fn idle() -> ! {
 
 fn mmap_pages(bytes: u64) -> Option<u64> {
     let len = bytes.div_ceil(PAGE).max(1) * PAGE;
-    let r = sys::mmap(0, len, sys::Prot::READ_WRITE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
-    if r <= 0 {
-        None
-    } else {
-        Some(r as u64)
-    }
+    sys::mem::map_anon(len as usize, sys::Prot::READ_WRITE).ok().map(|p| p.as_ptr() as u64)
 }
 
 struct Win(UnsafeCell<Option<Window>>);
@@ -243,13 +238,18 @@ fn plan_module(l: &Layout, slot: Option<(u64, u64)>) -> Option<Placement> {
 }
 
 /// Map the regions of a planned placement at their exact addresses
-/// (`SYS_MO_MAP` with `MapFlags::EXACT`). The kernel honours the exact
+/// (`mem::map_anon_at`). The kernel honours the exact
 /// placement only while this task holds the module's verify token, so call it
 /// after `DOMAIN_MODULE_VERIFY`.
 fn map_module(p: &Placement) -> bool {
     [(p.text_base, p.text_len), (p.data_base, p.data_len)]
         .iter()
-        .all(|&(at, len)| len == 0 || sys::mmap(at, len, sys::Prot::READ_WRITE, sys::MapFlags::EXACT, sys::MAP_ANON_FD, 0) == at as isize)
+        .all(|&(at, len)| {
+            len == 0
+                || core::ptr::NonNull::new(at as usize as *mut u8).is_some_and(|p| {
+                    sys::mem::map_anon_at(p, len as usize, sys::Prot::READ_WRITE, sys::MapFlags::NONE) == Ok(p)
+                })
+        })
 }
 
 // ── the module list the kernel hands the server ─────────────────────────────

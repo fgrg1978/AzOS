@@ -243,22 +243,15 @@ impl Ipc for AzosAbi {
 }
 
 impl Mem for AzosAbi {
-    /// This kernel's `mmap` is anonymous-only: `fd` must be `MAP_ANON_FD` and
-    /// `addr`/`flags`/`offset` are ignored -- the mapping always lands at the
-    /// current brk. `prot` is honoured (read-write here, the
-    /// Linux side's `PROT_READ | PROT_WRITE`).
+    /// Anonymous memory placed by the kernel, read-write (the Linux side's
+    /// `PROT_READ | PROT_WRITE`).
     fn map(&self, len: u64) -> Result<u64, i64> {
-        match sys::mmap(0, len, sys::Prot::READ_WRITE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0) {
-            r if r < 0 => Err(r as i64),
-            r => Ok(r as u64),
-        }
+        sys::mem::map_anon(len as usize, sys::Prot::READ_WRITE).map(|p| p.as_ptr() as u64).map_err(|e| e.word() as i64)
     }
 
     fn unmap(&self, base: u64, len: u64) -> Result<(), i64> {
-        match sys::munmap(base, len) {
-            r if r < 0 => Err(r as i64),
-            _ => Ok(()),
-        }
+        let at = core::ptr::NonNull::new(base as usize as *mut u8).ok_or(sys::call_error::MemError::Invalid.word() as i64)?;
+        sys::mem::unmap_anon(at, len as usize).map_err(|e| e.word() as i64)
     }
 }
 

@@ -1137,7 +1137,7 @@ pub extern "C" fn _start() -> ! {
         (b"munmap(virtio-mmio) is refused", 0xFEB0_0000u64),
     ];
     for (name, addr) in kernel_critical {
-        let rc = sys::munmap(addr, 4096);
+        let rc = unmap_word(addr, 4096);
         report(name, rc < 0, rc);
     }
 
@@ -1149,15 +1149,9 @@ pub extern "C" fn _start() -> ! {
     // over-broad fix: refusing the kernel's pages must not mean refusing
     // everything. "return -1 always" satisfies the three checks above and
     // breaks the syscall, and nothing else in the gate would notice.
-    //
-    // `fd` must be -1. `sys_mmap` accepts only anonymous mappings and rejects
-    // any other fd on its first line, which is a refusal that looks exactly
-    // like the guard failing -- worth stating here because passing 0 cost an
-    // investigation into a kernel bug that did not exist.
-    const MAP_ANON_FD: u64 = u64::MAX;
-    let p = sys::mmap(0, 4096, sys::Prot::READ_WRITE, sys::MapFlags::NONE, MAP_ANON_FD, 0);
+    let p = map_word(4096, sys::Prot::READ_WRITE);
     if p > 0 {
-        let rc = sys::munmap(p as u64, 4096);
+        let rc = unmap_word(p as u64, 4096);
         report(b"a task can still unmap its OWN page", rc >= 0, rc);
     } else {
         report(b"mmap for the own-page check", false, p);
@@ -1630,4 +1624,19 @@ fn open_root(path: &[u8], flags: sys::OpenFlags) -> isize {
 /// The root directory's handle word, 0 without one.
 fn root_dir() -> u32 {
     sys::fs::root().map_or(0, |d| d.raw())
+}
+
+/// `sys::mem::map_anon` as the word these checks compare: the address, or the
+/// negative status.
+fn map_word(len: u64, prot: sys::Prot) -> isize {
+    sys::mem::map_anon(len as usize, prot).map_or_else(|e| e.word(), |p| p.as_ptr() as isize)
+}
+
+/// `sys::mem::unmap_anon` as the word these checks compare: 0, or the
+/// negative status (`Invalid` for address 0, without the call).
+fn unmap_word(addr: u64, len: u64) -> isize {
+    match core::ptr::NonNull::new(addr as usize as *mut u8) {
+        Some(at) => sys::mem::unmap_anon(at, len as usize).map_or_else(|e| e.word(), |()| 0),
+        None => sys::E_INVAL,
+    }
 }

@@ -454,6 +454,34 @@ mod tests {
         let _ = shm.into_raw();
     }
 
+    /// **A placed anonymous map is exact; a map the kernel places takes only
+    /// the commit bits.** `map_anon_at` hands the kernel its address with
+    /// `EXACT`, given or not; `map_anon_with` hands `POPULATE` and `LOCKED`
+    /// through and refuses `EXACT` and a file's bits without the call.
+    ///
+    /// **Canary.** `anon-exact-dropped-canary`: the placed form leaves
+    /// `EXACT` off, and the address it names is only a hint.
+    #[test]
+    fn a_placed_anonymous_map_is_exact() {
+        use azos_abi::mem::MapFlags;
+        let at = core::ptr::NonNull::new(0x6000_0000usize as *mut u8).unwrap();
+        kernel(&[0x6000_0000, 0x6000_0000, 0x7000_0000]);
+        assert_eq!(mem::map_anon_at(at, 4096, mem::Prot::READ_WRITE, MapFlags::NONE), Ok(at));
+        assert_eq!(mem::map_anon_at(at, 4096, mem::Prot::READ_WRITE, MapFlags::LOCKED.union(MapFlags::EXACT)), Ok(at));
+        let lp = MapFlags::POPULATE.union(MapFlags::LOCKED);
+        assert!(mem::map_anon_with(4096, mem::Prot::READ, lp).is_ok());
+        let c = calls();
+        assert_eq!(c[0], (SYS_MO_MAP, [0, 0x6000_0000, 4096, 3, MapFlags::EXACT.bits(), 0]));
+        assert_eq!(c[1].1[4], MapFlags::LOCKED.union(MapFlags::EXACT).bits());
+        assert_eq!(c[2], (SYS_MO_MAP, [0, 0, 4096, 1, lp.bits(), 0]));
+        kernel(&[]);
+        for bad in [MapFlags::EXACT, MapFlags::SHARED, MapFlags::PRIVATE] {
+            assert_eq!(mem::map_anon_with(4096, mem::Prot::READ, bad).err(), Some(MemError::Invalid));
+        }
+        assert_eq!(mem::map_anon_at(at, 4096, mem::Prot::READ, MapFlags::SHARED).err(), Some(MemError::Invalid));
+        assert!(calls().is_empty(), "refused before the trap");
+    }
+
     /// A restore is an op of the region's own handle; a process that does not
     /// pin memory is refused.
     #[test]

@@ -1832,37 +1832,6 @@ pub fn mcast_leave_typed(cap: u32, group: [u8; 4]) -> isize {
 //  Memory management
 // ---------------------------------------------------------------------------
 
-/// Map anonymous memory.
-///
-/// ABI (`sys_mmap`, `handlers.rs::sys_mmap`): the POSIX six-argument shape is
-/// accepted, but the kernel supports **anonymous mappings only** — it
-/// returns `-1` unless `fd == u64::MAX` (i.e. `-1`). `addr` and `offset` are
-/// ignored, and the mapping is placed at the current brk, except with
-/// `MapFlags::EXACT` in `flags`: exactly at `addr`, inside a Linux
-/// driver server's module window (`SYS_MO_MAP`). `prot` is
-/// honoured: `Prot::READ` maps read-only pages (a store faults),
-/// `Prot::READ_WRITE` read-write ones, `Prot::NONE` reserves the range
-/// and maps nothing. `len` is capped at
-/// `azos_mm::pager::MAX_MAP_BYTES`.
-///
-/// Returns the mapped virtual address, or `-1`. Kernel tasks get `-1`.
-pub fn mmap(addr: u64, len: u64, prot: Prot, flags: MapFlags, fd: u64, offset: u64) -> isize {
-    let _ = offset;
-    // The anonymous form only: a file descriptor names no memory.
-    if fd != MAP_ANON_FD {
-        return -1;
-    }
-    unsafe { syscall5(SYS_MO_MAP, 0, addr, len, prot.bits(), flags.bits()) }
-}
-
-/// `fd` value [`mmap`] requires for an anonymous mapping.
-pub const MAP_ANON_FD: u64 = u64::MAX;
-
-
-/// Unmap memory at `addr` for `len` bytes.
-pub fn munmap(addr: u64, len: u64) -> isize {
-    unsafe { syscall3(SYS_MO_UNMAP, 0, addr, len) }
-}
 
 // ---------------------------------------------------------------------------
 //  Driver registry bridge

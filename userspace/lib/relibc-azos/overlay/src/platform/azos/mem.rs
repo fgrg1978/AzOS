@@ -10,7 +10,8 @@
 //! allocator (dlmalloc over `mmap`) and the TLS and stack mappings of relibc
 //! itself need.
 
-use super::{check, nosys};
+use super::{errno_code, nosys};
+use azos_libsys::call_error::MemError;
 use crate::{
     error::{Errno, Result},
     header::{
@@ -41,16 +42,26 @@ pub(crate) unsafe fn mmap(
     }
     let (prot, flags) = azos_linux_abi::mman::anon_map_flags(len as u64, prot as u64, flags as u64)
         .map_err(|_| Errno(EINVAL))?;
-    let r = azos_libsys::mmap(addr as u64, len as u64, prot, flags, azos_libsys::MAP_ANON_FD, 0);
-    // "-1": the mapping could not be made.
-    if r == -1 {
-        return Err(Errno(ENOMEM));
+    // `MAP_FIXED` is refused above: the address is a hint, or the exact
+    // `MAP_FIXED_NOREPLACE` placement.
+    let r = match azos_linux_abi::mman::anon_place(addr as u64, flags).map_err(|_| Errno(EINVAL))? {
+        None => azos_libsys::mem::map_anon_with(len, prot, flags),
+        Some(at) => match core::ptr::NonNull::new(at as usize as *mut u8) {
+            Some(at) => azos_libsys::mem::map_anon_at(at, len, prot, flags),
+            None => Err(MemError::Invalid),
+        },
+    };
+    match r {
+        Ok(p) => Ok(p.as_ptr().cast()),
+        // The bare refusal: the mapping could not be made.
+        Err(MemError::Refused) => Err(Errno(ENOMEM)),
+        Err(e) => Err(errno_code(e.code())),
     }
-    Ok(check(r)? as *mut c_void)
 }
 
 pub(crate) unsafe fn munmap(addr: *mut c_void, len: usize) -> Result<()> {
-    check(azos_libsys::munmap(addr as u64, len as u64)).map(|_| ())
+    let at = core::ptr::NonNull::new(addr.cast::<u8>()).ok_or(Errno(EINVAL))?;
+    azos_libsys::mem::unmap_anon(at, len).map_err(|e| errno_code(e.code()))
 }
 
 pub(crate) unsafe fn mprotect(_addr: *mut c_void, _len: usize, _prot: c_int) -> Result<()> {

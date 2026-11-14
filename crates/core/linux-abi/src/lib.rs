@@ -811,6 +811,20 @@ pub mod mman {
         Ok((p, f))
     }
 
+    /// Where the native call puts an anonymous mapping [`anon_map_flags`]
+    /// passed: `None`, the kernel places it (Linux's address is only a hint,
+    /// and the native call takes none), or the address, for
+    /// `MapFlags::EXACT`; `-EINVAL` for an exact placement at 0.
+    pub fn anon_place(addr: u64, flags: MapFlags) -> Result<Option<u64>, i64> {
+        if !flags.contains(MapFlags::EXACT) {
+            return Ok(if cfg!(feature = "hint-kept-canary") && addr != 0 { Some(addr) } else { None });
+        }
+        if addr == 0 {
+            return Err(-crate::errno::EINVAL);
+        }
+        Ok(Some(addr))
+    }
+
     /// What a file-backed `mmap` passes to the kernel's `NODE_MMAP`, or
     /// `-EINVAL` for what the personality refuses before asking: `MAP_FIXED`
     /// and `MAP_FIXED_NOREPLACE` (the kernel places a file mapping), an

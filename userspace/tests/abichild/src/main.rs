@@ -231,7 +231,7 @@ fn fault_udf() -> ! {
 /// measures.
 fn touch(pages: usize, code: i32) -> ! {
     for _ in 0..pages {
-        let a = sys::mmap(0, sys::PAGE_SIZE as u64, sys::Prot::READ_WRITE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
+        let a = map_word(sys::PAGE_SIZE as u64, sys::Prot::READ_WRITE);
         if a <= 0 {
             break;
         }
@@ -309,7 +309,7 @@ fn call_rodata() -> ! {
 /// Map a page with `prot` and store to it: a store to a `PROT_READ` or
 /// `PROT_NONE` mapping faults.
 fn mmap_store(prot: sys::Prot) -> ! {
-    let m = sys::mmap(0, 4096, prot, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
+    let m = map_word(4096, prot);
     if m <= 0 {
         sys::exit(2);
     }
@@ -608,4 +608,10 @@ fn foreign() -> ! {
 /// negative status.
 fn open_root(path: &[u8], flags: sys::OpenFlags) -> isize {
     sys::fs::open_root(path, flags).map_or_else(|e| e.word(), |f| f.into_raw() as isize)
+}
+
+/// `sys::mem::map_anon` as the word these checks compare: the address, or the
+/// negative status.
+fn map_word(len: u64, prot: sys::Prot) -> isize {
+    sys::mem::map_anon(len as usize, prot).map_or_else(|e| e.word(), |p| p.as_ptr() as isize)
 }

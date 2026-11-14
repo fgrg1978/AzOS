@@ -737,7 +737,7 @@ fn report_map_growth() {
     let pages = ASK_BYTES / sys::PAGE_SIZE;
     let mut granted = 0usize;
     while granted < pages
-        && sys::mmap(0, sys::PAGE_SIZE as u64, sys::Prot::READ_WRITE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0) > 0
+        && map_word(sys::PAGE_SIZE as u64, sys::Prot::READ_WRITE) > 0
     {
         granted += 1;
     }
@@ -2997,7 +2997,7 @@ fn check_rodata_not_executable() {
 /// nothing (a store faults). Canary `mmap-prot-canary`: every mapping is
 /// read-write again and these checks fail.
 fn check_mmap_prot() {
-    let ro = sys::mmap(0, 4096, sys::Prot::READ, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
+    let ro = map_word(4096, sys::Prot::READ);
     expect_true(b"mprot: mmap(PROT_READ)", ro > 0);
     if ro <= 0 { return; }
     // The store faults in a child that maps the same protection, as the
@@ -3014,13 +3014,13 @@ fn check_mmap_prot() {
     } else { 0 };
     if f >= 0 { sys::close_typed(f as u32); }
     expect_true(b"mprot: a read() into PROT_READ memory is refused", f >= 0 && r < 0);
-    let rw = sys::mmap(0, 4096, sys::Prot::READ_WRITE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
+    let rw = map_word(4096, sys::Prot::READ_WRITE);
     let ok = rw > 0 && unsafe {
         core::ptr::write_volatile(rw as *mut u8, 9);
         core::ptr::read_volatile(rw as *const u8) == 9
     };
     expect_true(b"mprot: PROT_READ|PROT_WRITE memory takes stores", ok);
-    let none = sys::mmap(0, 4096, sys::Prot::NONE, sys::MapFlags::NONE, sys::MAP_ANON_FD, 0);
+    let none = map_word(4096, sys::Prot::NONE);
     expect_true(b"mprot: mmap(PROT_NONE) reserves", none > 0);
     if none > 0 {
         expect_eq(b"mprot: a store to PROT_NONE memory faults (fault segv)", store(b"mmap-none") as isize, azos_abi::exit_note::code::FAULT_SEGV as isize);
@@ -4045,4 +4045,10 @@ fn open_root(path: &[u8], flags: sys::OpenFlags) -> isize {
 /// The root directory's handle word, 0 without one.
 fn root_dir() -> u32 {
     sys::fs::root().map_or(0, |d| d.raw())
+}
+
+/// `sys::mem::map_anon` as the word these checks compare: the address, or the
+/// negative status.
+fn map_word(len: u64, prot: sys::Prot) -> isize {
+    sys::mem::map_anon(len as usize, prot).map_or_else(|e| e.word(), |p| p.as_ptr() as isize)
 }

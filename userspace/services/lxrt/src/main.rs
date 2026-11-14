@@ -196,10 +196,21 @@ impl Native for Sys {
         sys::PAGE_SIZE as u64
     }
     fn mmap(&self, addr: u64, len: u64, prot: sys::Prot, flags: sys::MapFlags) -> i64 {
-        sys::mmap(addr, len, prot, flags, u64::MAX, 0) as i64
+        let r = match azos_linux_abi::mman::anon_place(addr, flags) {
+            Ok(None) => sys::mem::map_anon_with(len as usize, prot, flags),
+            Ok(Some(at)) => match core::ptr::NonNull::new(at as usize as *mut u8) {
+                Some(at) => sys::mem::map_anon_at(at, len as usize, prot, flags),
+                None => Err(sys::call_error::MemError::Invalid),
+            },
+            Err(e) => return e,
+        };
+        r.map_or_else(|e| e.word() as i64, |p| p.as_ptr() as i64)
     }
     fn munmap(&self, addr: u64, len: u64) -> i64 {
-        sys::munmap(addr, len) as i64
+        match core::ptr::NonNull::new(addr as usize as *mut u8) {
+            Some(at) => sys::mem::unmap_anon(at, len as usize).map_or_else(|e| e.word() as i64, |()| 0),
+            None => sys::call_error::MemError::Invalid.word() as i64,
+        }
     }
     fn sleep_until_ns(&self, deadline_ns: u64) {
         let _ = sys::time::sleep_until(deadline_ns);
