@@ -122,30 +122,18 @@ impl Clock for KClock {
     }
 }
 
-/// Volatile accesses to the TIS window, or to the CRB's registers and
-/// buffers, which [`probe`] mapped.
+/// A window [`probe`] mapped (identity: VA = PA): the TIS localities, or one
+/// of the CRB's control area, locality registers and buffers.
 #[cfg(target_arch = "x86_64")]
-struct Mmio;
+type Mmio = azos_drvkit::Window;
 
 #[cfg(target_arch = "x86_64")]
-impl azos_tpm::mmio::MmioAccess for Mmio {
-    fn read8(&mut self, addr: u64) -> u8 {
-        // SAFETY: inside the window `probe` mapped (identity: VA = PA).
-        unsafe { azos_arch_api::mmio::read8(addr as usize) }
-    }
-    fn read32(&mut self, addr: u64) -> u32 {
-        // SAFETY: as above; the driver reads dwords only at 4-aligned registers.
-        unsafe { azos_arch_api::mmio::read32(addr as usize) }
-    }
-    fn write8(&mut self, addr: u64, v: u8) {
-        // SAFETY: as above.
-        unsafe { azos_arch_api::mmio::write8(addr as usize, v) }
-    }
-    fn write32(&mut self, addr: u64, v: u32) {
-        // SAFETY: as above; the CRB driver writes dwords only at its 4-aligned
-        // control registers.
-        unsafe { azos_arch_api::mmio::write32(addr as usize, v) }
-    }
+fn window(pa: u64) -> Mmio {
+    // SAFETY: every caller passes a region `probe` mapped just before, and the
+    // driver's offsets stay inside it (the TIS page of locality 0, the only
+    // one the kernel's `Tis` uses; the CRB's `CTRL_BYTES`, its locality
+    // registers and the buffers' spans).
+    unsafe { azos_drvkit::Window::new(pa as usize) }
 }
 
 /// x86_64's two interfaces, chosen by the TPM2 table at run time.
@@ -226,7 +214,7 @@ fn probe(_dtb_ptr: usize) -> Option<(Iface, &'static str)> {
             if !super::map_mmio_region(base as usize, 0x1000) {
                 return None;
             }
-            Some((Iface::Tis(Tis::new(azos_tpm::mmio::MmioTis::new(Mmio, base), KClock, 0)), "acpi TPM2, TIS"))
+            Some((Iface::Tis(Tis::new(azos_tpm::mmio::MmioTis::new(window(base)), KClock, 0)), "acpi TPM2, TIS"))
         }
         Interface::Crb { control_area, start } => {
             use azos_tpm::crb::{self, StartMethod, CTRL_BYTES};
@@ -238,7 +226,7 @@ fn probe(_dtb_ptr: usize) -> Option<(Iface, &'static str)> {
             if !super::map_mmio_region(lo as usize, (hi - lo) as usize) {
                 return None;
             }
-            let buf = match crb::read_buffers(&mut Mmio, control_area) {
+            let buf = match crb::read_buffers(&window(control_area)) {
                 Ok(b) => b,
                 Err(e) => {
                     azos_drv_sys::kwarn!("[TPM] ACPI TPM2 CRB at {:#x}: its control area names no usable buffers \
@@ -255,7 +243,13 @@ fn probe(_dtb_ptr: usize) -> Option<(Iface, &'static str)> {
                 StartMethod::Crb => "acpi TPM2, CRB",
                 StartMethod::Acpi => "acpi TPM2, CRB with ACPI start (_DSM not run)",
             };
-            Some((Iface::Crb(crb::Crb::new(Mmio, KClock, control_area, start, buf)), via))
+            let win = crb::Windows {
+                ctrl: window(control_area),
+                head: crb::head_for(control_area, start).map(window),
+                cmd: window(buf.cmd),
+                rsp: window(buf.rsp),
+            };
+            Some((Iface::Crb(crb::Crb::new(win, KClock, start, buf)), via))
         }
         Interface::Unsupported(m) => {
             kprintln!("[TPM] ACPI TPM2 start method {}: not driven, TPM not used", m);

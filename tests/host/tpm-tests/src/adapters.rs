@@ -43,7 +43,6 @@ fn mmio_refuses_locality_above_four() {
     let dev: SharedDev = shared();
     let mut m = azos_tpm::mmio::MmioTis::new(
         FakeMmio { dev, base: MMIO_BASE, log: Default::default() },
-        MMIO_BASE,
     );
     let mut b = [0u8; 1];
     assert_eq!(m.read(5, 0, &mut b), Err(BusError));

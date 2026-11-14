@@ -49,7 +49,6 @@ pub fn rig(kind: Kind, loc: u8) -> (Tpm<Tis<Dyn, FakeClock>>, Rig) {
         Kind::Direct => Box::new(Direct(dev.clone())),
         Kind::Mmio => Box::new(MmioTis::new(
             FakeMmio { dev: dev.clone(), base: MMIO_BASE, log: mmio_log.clone() },
-            MMIO_BASE,
         )),
         Kind::Spi(w) => {
             let s = FakeSpi::new(dev.clone(), w);

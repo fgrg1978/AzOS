@@ -6,7 +6,7 @@
 //! protocol violation by the driver is logged instead of panicking, so a test
 //! can assert on the log.
 
-use azos_tpm::mmio::MmioAccess;
+use azos_drvkit::{Mmio, Width};
 use azos_devif::i2c::Bytes;
 use azos_devif::spi::SpiDirect;
 use azos_devif::{outcome, Out, Spi};
@@ -367,27 +367,30 @@ impl FakeMmio {
     }
 }
 
-impl MmioAccess for FakeMmio {
-    fn read8(&mut self, addr: u64) -> u8 {
+impl Mmio for FakeMmio {
+    fn load(&self, off: usize, w: Width) -> u64 {
+        let addr = self.base + off as u64;
         let (l, r) = self.decode(addr);
-        self.log.borrow_mut().push((addr, 1, false));
-        self.dev.borrow_mut().reg_read(l, r, 1)[0]
+        self.log.borrow_mut().push((addr, w.bytes() as u8, false));
+        let v = self.dev.borrow_mut().reg_read(l, r, w.bytes());
+        match w {
+            Width::W8 => v[0] as u64,
+            Width::W32 => u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as u64,
+            _ => panic!("{w:?} read at {addr:#x}: the TPM takes bytes and dwords"),
+        }
     }
-    fn read32(&mut self, addr: u64) -> u32 {
+    fn store(&self, off: usize, w: Width, v: u64) {
+        let addr = self.base + off as u64;
         let (l, r) = self.decode(addr);
-        self.log.borrow_mut().push((addr, 4, false));
-        let v = self.dev.borrow_mut().reg_read(l, r, 4);
-        u32::from_le_bytes([v[0], v[1], v[2], v[3]])
+        self.log.borrow_mut().push((addr, w.bytes() as u8, true));
+        match w {
+            Width::W8 => self.dev.borrow_mut().reg_write(l, r, &[v as u8]),
+            Width::W32 => self.dev.borrow_mut().reg_write(l, r, &(v as u32).to_le_bytes()),
+            _ => panic!("{w:?} write at {addr:#x}: the TPM takes bytes and dwords"),
+        }
     }
-    fn write8(&mut self, addr: u64, v: u8) {
-        let (l, r) = self.decode(addr);
-        self.log.borrow_mut().push((addr, 1, true));
-        self.dev.borrow_mut().reg_write(l, r, &[v]);
-    }
-    fn write32(&mut self, addr: u64, v: u32) {
-        let (l, r) = self.decode(addr);
-        self.log.borrow_mut().push((addr, 4, true));
-        self.dev.borrow_mut().reg_write(l, r, &v.to_le_bytes());
+    fn base(&self) -> usize {
+        self.base as usize
     }
 }
 

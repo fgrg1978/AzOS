@@ -2,10 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! TPM 2.0 driver core: the TIS/FIFO and CRB interfaces and the commands.
 //!
-//! [`tis::TisRegs`] reaches the registers over MMIO ([`mmio::MmioTis`]) or SPI with the PTP
-//! framing ([`spi::SpiTis`]); a [`Transport`] ([`tis::Tis`], the FIFO protocol, or
-//! [`crb::Crb`]) carries one command per `transmit`; [`wire`] checks every size it reads against
-//! what is left; [`tpm::Tpm`] is the API. The caller supplies the window, the bus and the clock.
+//! [`tis::TisRegs`] reaches the registers over an `azos_drvkit::Mmio` window ([`mmio::MmioTis`])
+//! or SPI with the PTP framing ([`spi::SpiTis`]); a [`Transport`] ([`tis::Tis`], the FIFO
+//! protocol, or [`crb::Crb`], over `azos_drvkit::Mmio` windows too) carries one command per
+//! `transmit`; [`wire`] checks every size it reads against what is left; [`tpm::Tpm`] is the API.
+//! The caller supplies the window, the bus and the clock.
 //! Not here: the ACPI `_DSM` some CRB start methods want (it needs AML), interrupts,
 //! non-password sessions and key hierarchies.
 #![no_std]

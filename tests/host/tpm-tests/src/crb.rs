@@ -7,8 +7,8 @@
 //! logged, not panicked, so a test asserts on the log.
 
 use crate::fake::{h, FakeClock};
-use azos_tpm::crb::{head_for, read_buffers, Buffers, Crb, StartMethod};
-use azos_tpm::mmio::MmioAccess;
+use azos_drvkit::{Mmio, Width};
+use azos_tpm::crb::{head_for, read_buffers, Buffers, Crb, StartMethod, Windows};
 use azos_tpm::tis::Duration;
 use azos_tpm::tpm::{StartupType, Tpm};
 use azos_tpm::{Error, Transport, Wait};
@@ -250,22 +250,34 @@ impl CrbDev {
 
 pub type SharedCrb = Rc<RefCell<CrbDev>>;
 
-pub struct CrbMmio(pub SharedCrb);
+/// One of the CRB's windows, at `base`, onto the device.
+pub struct CrbMmio(pub SharedCrb, pub u64);
 
-impl MmioAccess for CrbMmio {
-    fn read8(&mut self, a: u64) -> u8 {
-        self.0.borrow_mut().read8(a)
+impl Mmio for CrbMmio {
+    fn load(&self, off: usize, w: Width) -> u64 {
+        let a = self.1 + off as u64;
+        match w {
+            Width::W8 => self.0.borrow_mut().read8(a) as u64,
+            Width::W32 => {
+                assert_eq!(a % 4, 0, "unaligned dword {a:#x}");
+                self.0.borrow_mut().read32(a) as u64
+            }
+            _ => panic!("{w:?} read at {a:#x}"),
+        }
     }
-    fn read32(&mut self, a: u64) -> u32 {
-        assert_eq!(a % 4, 0, "unaligned dword {a:#x}");
-        self.0.borrow_mut().read32(a)
+    fn store(&self, off: usize, w: Width, v: u64) {
+        let a = self.1 + off as u64;
+        match w {
+            Width::W8 => self.0.borrow_mut().write8(a, v as u8),
+            Width::W32 => {
+                assert_eq!(a % 4, 0, "unaligned dword {a:#x}");
+                self.0.borrow_mut().write32(a, v as u32)
+            }
+            _ => panic!("{w:?} write at {a:#x}"),
+        }
     }
-    fn write8(&mut self, a: u64, v: u8) {
-        self.0.borrow_mut().write8(a, v)
-    }
-    fn write32(&mut self, a: u64, v: u32) {
-        assert_eq!(a % 4, 0, "unaligned dword {a:#x}");
-        self.0.borrow_mut().write32(a, v)
+    fn base(&self) -> usize {
+        self.1 as usize
     }
 }
 
@@ -278,8 +290,10 @@ pub fn crb_rig_with(start: StartMethod, cfg: impl FnOnce(&mut CrbDev)) -> (CrbTp
     cfg(&mut dev.borrow_mut());
     let ctrl = dev.borrow().ctrl;
     let clock = FakeClock::new();
-    let buf = read_buffers(&mut CrbMmio(dev.clone()), ctrl).expect("the control area names usable buffers");
-    let t = Tpm::new(Crb::new(CrbMmio(dev.clone()), clock.clone(), ctrl, start, buf));
+    let buf = read_buffers(&CrbMmio(dev.clone(), ctrl)).expect("the control area names usable buffers");
+    let at = |base: u64| CrbMmio(dev.clone(), base);
+    let win = Windows { ctrl: at(ctrl), head: head_for(ctrl, start).map(at), cmd: at(buf.cmd), rsp: at(buf.rsp) };
+    let t = Tpm::new(Crb::new(win, clock.clone(), start, buf));
     (t, dev, clock)
 }
 
@@ -315,7 +329,7 @@ fn probe_reads_intf_id_releases() {
 fn probe_refuses_absent_and_fatal() {
     let d = Rc::new(RefCell::new(CrbDev::new(StartMethod::Crb)));
     d.borrow_mut().present = false;
-    assert_eq!(read_buffers(&mut CrbMmio(d), BASE + 0x40), Err(Error::NoDevice), "all ones");
+    assert_eq!(read_buffers(&CrbMmio(d, BASE + 0x40)), Err(Error::NoDevice), "all ones");
     let (mut t, d, _) = crb_rig_with(StartMethod::Crb, |d| d.intf_type = 0);
     assert_eq!(t.probe(), Err(Error::NoDevice), "a FIFO interface");
     assert!(!d.borrow().assigned, "locality given back");
@@ -438,7 +452,7 @@ fn read_buffers_checks_control_area() {
     let read = |f: &dyn Fn(&mut CrbDev)| {
         let d = Rc::new(RefCell::new(CrbDev::new(StartMethod::Crb)));
         f(&mut d.borrow_mut());
-        read_buffers(&mut CrbMmio(d), BASE + 0x40)
+        read_buffers(&CrbMmio(d, BASE + 0x40))
     };
     assert_eq!(
         read(&|_| {}),

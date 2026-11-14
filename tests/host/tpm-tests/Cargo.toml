@@ -13,6 +13,8 @@ description = "Host-side tests for crates/drivers/tpm: the TIS/FIFO protocol, lo
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
 azos_tpm = { path = "../../../crates/drivers/tpm" }
+# The TIS and CRB windows the models answer.
+azos_drvkit = { path = "../../../crates/drivers/kit" }
 # The SPI bus the chip is driven over is the interface's caller trait.
 azos_devif = { path = "../../../crates/core/devif" }
 # wire.rs: the kernel's session against the real entropy pool, the OTA floor

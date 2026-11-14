@@ -17,6 +17,8 @@ SPI bus and the clock; tests/host/tpm-tests drives it against a scripted TPM.
 
 [dependencies]
 azos_devif = { workspace = true }
+# The TIS and CRB windows.
+azos_drvkit = { workspace = true }
 
 [features]
 # CRB: CTRL_START is never written, so no command starts. The kernel's
