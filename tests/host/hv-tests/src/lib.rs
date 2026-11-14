@@ -17,9 +17,6 @@
 #![cfg(test)]
 #![allow(clippy::needless_range_loop)]
 
-// The monitor's `kdf.rs` names `crate::hkdf`: the kernel's, as the monitor's own is its source.
-pub(crate) use azos_crypto::hkdf;
-
 mod admission;
 mod arm_enter;
 mod exits;

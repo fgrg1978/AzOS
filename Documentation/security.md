@@ -652,7 +652,7 @@ the kernel's own CPU probes, fails it.
 | `sha256` | SHA-256 (FIPS 180-4), streaming, over `digest`'s core API. The block function is chosen at boot and no caller picks it: `sha2::compress256`, the riscv64 `zbb` or `zknh` paths, or a hook the kernel installs (aarch64 SHA2 instructions; `select_riscv`, `select_hook`), each kept only after its self-test; the `no-bitmanip` feature compiles out the riscv64 paths. |
 | `aes` | AES-128 (FIPS 197) and CTR mode (`nonce(12) \|\| u32 BE counter from 1`), from `aes` (fixsliced software backend) and `ctr` |
 | `chachapoly` | ChaCha20, Poly1305 and the ChaCha20-Poly1305 AEAD (RFC 8439), from `chacha20`, `poly1305` and `chacha20poly1305`; `open` verifies the tag before decrypting and leaves the buffer untouched on mismatch |
-| `hkdf` | HMAC-SHA256 with arbitrary key, HKDF-SHA256 (RFC 5869), from `hmac` and `hkdf` over the crate's SHA-256; the resident monitor's key derivation includes this same file |
+| `hkdf` | HMAC-SHA256 with arbitrary key, HKDF-SHA256 (RFC 5869), from `hmac` and `hkdf` over the crate's SHA-256; the resident monitor's key derivation links this same crate |
 | `x25519` | X25519 (RFC 7748) via `curve25519-dalek`, with a checked variant that rejects low-order points |
 | `ed25519` | Ed25519 (RFC 8032) via `ed25519-dalek`: strict verification, and signing from a seed (the keystore's `SIGN` keys) |
 | `sig` | The signature algorithms by id and their key and signature sizes, the configured one (`SigAlg::CONFIGURED`), and the signed containers: `RSIG` (image signatures, with the 58-byte manifest message) and `DSIG` (detached signatures) |

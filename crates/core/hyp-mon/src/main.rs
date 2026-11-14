@@ -7,7 +7,8 @@
 //! (an identity map), host stage-2 (F2), and the PSCI/SMC filter (F3), then
 //! `eret`s the caller into EL1. It runs on its own stack and table, never
 //! dereferences a kernel VA, and links against nothing but the ISA-neutral
-//! ABI (`azos_hyp_api`): a reference to a kernel symbol is a link error.
+//! ABI (`azos_hyp_api`) and the kernel's crypto crate (`azos_crypto`, its
+//! SHA-256 and HKDF): a reference to a kernel symbol is a link error.
 //!
 //! Position-independent (built `-C relocation-model=pic`): the kernel's `.hyp`
 //! section chooses the physical address and the monitor forms every address
@@ -21,19 +22,6 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 mod arch;
 mod state;
-
-// The kernel's own crypto, by source: SHA-256, HMAC and HKDF are
-// `azos_crypto`'s files over the same RustCrypto crates, so the monitor and
-// the kernel derive the same bytes by the same code. The monitor answers the
-// SHA-256 block-function choice with the portable `sha2::compress256`.
-#[allow(dead_code)] // reason: the parts of azos_crypto's files the monitor does not call
-#[path = "../../crypto/src/ct.rs"]
-mod ct;
-#[allow(dead_code)] // reason: the parts of azos_crypto's files the monitor does not call
-#[path = "../../crypto/src/hkdf.rs"]
-mod hkdf;
-#[allow(dead_code)] // reason: the parts of azos_crypto's files the monitor does not call
-mod sha256;
 
 use state::HYP;
 

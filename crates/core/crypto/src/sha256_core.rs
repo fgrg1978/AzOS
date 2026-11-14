@@ -2,9 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! SHA-256 (FIPS 180-4) over RustCrypto's `digest` core API: the block
 //! buffer and the padding are `block-buffer`'s, the block function is the
-//! parent module's `compress_blocks` (the kernel's choice of backend; the
-//! resident monitor includes this file by path and answers with
-//! `sha2::compress256`).
+//! parent module's `compress_blocks` (the kernel's choice of backend).
 
 use super::compress_blocks;
 use crate::ct::secure_zero;

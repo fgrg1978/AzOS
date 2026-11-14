@@ -6,7 +6,7 @@
 //! root through HKDF. The root never leaves: `key_derive` returns what was
 //! derived from it.
 
-use crate::ct::secure_zero;
+use azos_crypto::ct::secure_zero;
 use crate::state::HYP;
 use azos_hyp_api::{
     derive_req_addr_error, key_root_error, DeriveReq, DENIED, INVALID, INV_KEY_ROOTS, KEY_LEN, KEY_ROOTS, OK,

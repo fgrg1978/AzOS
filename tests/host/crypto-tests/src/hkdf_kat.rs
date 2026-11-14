@@ -3,7 +3,7 @@
 //! HKDF-SHA256 against RFC 5869 Appendix A (cases 1 to 3) and against 32-byte
 //! roots with the keystore's salt and info lengths, whose answers come from
 //! Python's `hmac` / `hashlib`, not from this crate. The resident monitor
-//! runs this same source (`crates/core/hyp-mon`), so these are its answers
+//! (`crates/core/hyp-mon`) links this same crate, so these are its answers
 //! too.
 
 use azos_crypto::hkdf::{extract, hkdf};
