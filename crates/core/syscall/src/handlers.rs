@@ -1109,59 +1109,23 @@ pub fn sys_fork(sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs) -> i64 {
         crate::natfork::native_child_setup(parent, child).map_err(|e| e.to_syscall_ret())
     })
 }
-/// `DOMAIN_WAIT`: a0 = child TID, a1 = `*mut i32` for the exit code, or 0.
-///
-/// Reaps THAT child. Returns its TID; `-1` if it is alive; `NotChild` if it is
-/// not a child of the caller or was already reaped; `Fault` if the status
-/// pointer is unwritable.
-///
-/// # The three answers are three answers
-///
-/// `DOMAIN_WAIT` and `DOMAIN_WAIT` return the first finished child, so `-1`
-/// there means "none of mine has finished". Here `-1` means "this one has not"
-/// and `NotChild` means "asking again will never help" — a caller polling on
-/// `-1` would otherwise spin to its own bound against a TID that was never
-/// going to answer.
-///
-/// # The note is consumed before the pointer is validated
-///
-/// Same shape and same cost as `sys_wait_status`: `take_exit_note_for` is a
-/// destructive read, so an unwritable pointer loses the code. Reported as
-/// `Fault` rather than swallowed — "the child was reaped and the code is
-/// gone" is recoverable knowledge; `-1` would say "still running", which the
-/// caller cannot detect as false.
-pub fn sys_waitpid(child_tid: u64, status_ptr: u64) -> i64 {
+/// `DOMAIN_WAIT`, both forms: wait up to `timeout_ns` (0: look once;
+/// `WAIT_FOREVER`: no limit) for `take` to find the notice, and answer
+/// `(child, code)`. `take` is asked with the caller's process. Its `NotYet`
+/// waits; `NotOurs` is `NotChild` at once, since asking again will never help.
+/// `any`: waiting for whichever child ends, which is `NotChild` when the
+/// process has none left that could. The task is marked as waiting for a
+/// child before each look, so an exit between the look and the sleep wakes
+/// it; the sleep is also bounded to 10 ms against a wake that misses it. A
+/// child that has not ended in that time is `TimedOut`. Canary
+/// `domain-wait-timeout-refused-canary`: it is `-1`.
+pub(crate) fn domain_wait(
+    timeout_ns: u64,
+    any: bool,
+    mut take: impl FnMut(u32) -> Result<(u32, i32), azos_sched::WaitpidMiss>,
+) -> Result<(u32, i32), i64> {
     use azos_abi::error::Status;
     use azos_sched::WaitpidMiss;
-
-    if child_tid > u32::MAX as u64 {
-        // Cannot name a TID, so it cannot be one of ours.
-        return Status::NotChild.to_syscall_ret();
-    }
-    let me = azos_sched::current_proc_tid(); // The process's children
-    let (reaped, code) =
-        match azos_sched::take_exit_note_for(me, child_tid as u32) {
-            Ok(v) => v,
-            Err(WaitpidMiss::NotYet) => return -1,
-            Err(WaitpidMiss::NotOurs) => return Status::NotChild.to_syscall_ret(),
-        };
-    if status_ptr == 0 {
-        return reaped as i64;
-    }
-    if azos_sched::UserPtr::<i32>::new(status_ptr).write(&code.to_le()).is_err() {
-        return Status::Fault.to_syscall_ret();
-    }
-    reaped as i64
-}
-
-/// `DOMAIN_WAIT`: `child` (0: any), `status_ptr`, and how long to wait
-/// (`timeout_ns`, 0: not at all). The task is marked as waiting for a child
-/// before each look, so an exit between the look and the sleep wakes it; the
-/// sleep is also bounded to 10 ms, the in-kernel personality's bound, against
-/// a wake that misses it. A child that has not ended in that time is
-/// `TimedOut`. Canary `domain-wait-timeout-refused-canary`: it is `-1`.
-pub fn sys_domain_wait(child: u64, status_ptr: u64, timeout_ns: u64) -> i64 {
-    use azos_abi::error::Status;
     let deadline = azos_drv_sys::timebase::now().saturating_add(azos_abi::time::ns_to_ticks_ceil(
         timeout_ns,
         azos_drv_sys::timebase::TIMER_FREQ,
@@ -1171,25 +1135,44 @@ pub fn sys_domain_wait(child: u64, status_ptr: u64, timeout_ns: u64) -> i64 {
         if timeout_ns != 0 {
             azos_sched::scheduler::set_current_waits_child(true);
         }
-        let r = if child == 0 { sys_wait_status(status_ptr) } else { sys_waitpid(child, status_ptr) };
+        let r = take(me);
         let now = azos_drv_sys::timebase::now();
-        let again = r == -1 && timeout_ns != 0 && now < deadline;
-        let r = if again && child == 0 && !azos_sched::scheduler::has_reapable_child(me) {
-            Status::NotChild.to_syscall_ret()
-        } else if again && crate::ushell::stop_requested() {
-            Status::Interrupted.to_syscall_ret()
-        } else {
-            r
+        let r = match r {
+            Ok(v) => Ok(v),
+            Err(WaitpidMiss::NotOurs) => Err(Status::NotChild.to_syscall_ret()),
+            Err(WaitpidMiss::NotYet) if timeout_ns == 0 || now >= deadline => {
+                Err(if cfg!(feature = "domain-wait-timeout-refused-canary") { -1 } else { Status::TimedOut.to_syscall_ret() })
+            }
+            Err(WaitpidMiss::NotYet) if any && !azos_sched::scheduler::has_reapable_child(me) => {
+                Err(Status::NotChild.to_syscall_ret())
+            }
+            Err(WaitpidMiss::NotYet) if crate::ushell::stop_requested() => Err(Status::Interrupted.to_syscall_ret()),
+            Err(WaitpidMiss::NotYet) => {
+                crate::ushell::park_until(deadline.min(now.saturating_add(crate::ushell::ms_ticks(10))));
+                continue;
+            }
         };
-        if r != -1 || !again {
-            azos_sched::scheduler::set_current_waits_child(false);
-            return if r == -1 && !cfg!(feature = "domain-wait-timeout-refused-canary") {
-                Status::TimedOut.to_syscall_ret()
-            } else {
-                r
-            };
+        azos_sched::scheduler::set_current_waits_child(false);
+        return r;
+    }
+}
+
+/// `DOMAIN_WAIT` on `DOMAIN_SELF`: `w0` how long to wait; the other words 0.
+/// Reaps whichever child of the process ended first: its task id (a name, as
+/// `SYS_GETPID` gives one) and its exit note in `note`. Being the parent is the
+/// authority; no word names the child. A wait for one child takes its
+/// `Cap<Domain>` ([`crate::domain_cap::wait`]).
+pub fn sys_domain_wait(w: &[u64], note: &mut u64) -> i64 {
+    if w[1..4].iter().any(|&x| x != 0) {
+        return azos_abi::error::Status::Invalid.to_syscall_ret();
+    }
+    let taken = domain_wait(w[0], true, |me| azos_sched::take_exit_note(me).ok_or(azos_sched::WaitpidMiss::NotYet));
+    match taken {
+        Ok((child, code)) => {
+            *note = u64::from(code as u32);
+            i64::from(child)
         }
-        crate::ushell::park_until(deadline.min(now.saturating_add(crate::ushell::ms_ticks(10))));
+        Err(e) => e,
     }
 }
 
@@ -1200,47 +1183,6 @@ pub fn sys_exit_stats(which: u64) -> i64 {
         Some(n) => n as i64,
         None => azos_abi::error::Status::Invalid.to_syscall_ret(),
     }
-}
-
-/// `DOMAIN_WAIT`: a0 = `*mut i32` for the exit code, or 0.
-///
-/// Reaps one finished child, writes its exit code through `a0` when that
-/// pointer is non-null, and returns the child's TID. `-1` when nothing has
-/// finished — `WNOHANG`, exactly like `DOMAIN_WAIT`.
-///
-/// # The note is consumed before the pointer is validated, and that is a real
-/// # cost, taken with eyes open
-///
-/// `take_exit_note` is a DESTRUCTIVE read: the notice is removed from the
-/// table by the act of reading it. So a caller that passes an unwritable
-/// pointer loses the notice — the child stays reaped and its code is gone.
-/// The same shape as the driver-server handlers that pop before validating,
-/// which is a known and documented class in this tree.
-///
-/// It is done this way anyway because the alternative is worse: validating
-/// first means a window in which the notice is still in the table and this
-/// call has already decided to take it, and two harts polling the same parent
-/// would both pass validation and race to consume one notice. The write is
-/// therefore attempted and its failure REPORTED, rather than silently
-/// swallowed: `Fault` tells the caller the child was reaped and the code was
-/// lost, which is recoverable knowledge. A `-1` would have said "no child
-/// finished", which is a lie the caller cannot detect.
-pub fn sys_wait_status(status_ptr: u64) -> i64 {
-    use azos_abi::error::Status;
-    let me = azos_sched::current_proc_tid(); // The process's children
-    let (child_tid, code) = match azos_sched::take_exit_note(me) {
-        Some(v) => v,
-        None => return -1,
-    };
-    // A null pointer is "reap, do not report the code" — the documented way
-    // to get `DOMAIN_WAIT`'s behaviour from this number.
-    if status_ptr == 0 {
-        return child_tid as i64;
-    }
-    if azos_sched::UserPtr::<i32>::new(status_ptr).write(&code.to_le()).is_err() {
-        return Status::Fault.to_syscall_ret();
-    }
-    child_tid as i64
 }
 
 // ── Exec: only images a seccomp profile is bound to ───────────────────────

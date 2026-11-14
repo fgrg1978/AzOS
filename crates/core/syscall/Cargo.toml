@@ -75,6 +75,17 @@ stop-reason-unrecorded-canary = []
 alert-needs-domain-cap-canary = []
 # Gate canary (syscall-tests `domain_cap`): `DOMAIN_NARROW` accepts a widening.
 narrow-widens-canary = ["azos_sched/narrow-widens-canary"]
+# Gate canaries (syscall-tests `domain_cap`): a wait's handle word that is a child's task id reaps
+# that child; the wait on a handle reaps any child; the wait on a handle answers `Unsupported`
+# without Kconfig DOMAIN_CAP; `DOMAIN_SUP_GIVE_UP` takes its word as the dead child's task id;
+# `DOMAIN_CHILD_CAP` gives no handle for a child that ended and waits to be reaped.
+wait-by-tid-canary = []
+wait-any-domain-canary = []
+wait-needs-domain-cap-canary = []
+give-up-by-tid-canary = []
+child-cap-live-only-canary = []
+# Gate canary (syscall-tests `thread_cap`): `SYS_SCHEDCTL` takes any handle its table accepts as the caller.
+schedctl-any-target-canary = []
 # Gate canaries (syscall-tests `thread_cap`): a word naming a thread by its task id is
 # taken as that thread; a Thread handle to an ended thread still resolves; a close leaves the slot;
 # the handle is minted without `WRITE`; the handle is minted with `DUP` and `TRANSFER`.

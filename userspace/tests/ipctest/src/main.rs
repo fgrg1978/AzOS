@@ -2532,15 +2532,7 @@ fn phase_r_server() -> ! {
             done.store(1, Ordering::Release);
         }
     }
-    let deadline = ms_deadline(WAIT_MS);
-    let mut status: i32 = -1;
-    while sys::uptime() < deadline {
-        if let Ok(code) = sys::domain::wait_task(sys::domain::TaskId::from_raw(cp as u32), 0) {
-            status = code.code();
-            break;
-        }
-        sys::sleep(5);
-    }
+    let status = reap_within(cp as u32, WAIT_MS).unwrap_or(-1);
     if status == 0 {
         mask |= R_WAKER_FOUND_ONE;
     }
@@ -2651,16 +2643,28 @@ fn phase_r() {
     }
 }
 
-/// Reap `cp`, polling on the clock; its exit status, or `None` past `ms`.
+/// Reap the forked child `cp`, polling on the clock: its exit status, or
+/// `None` past `ms`. No spawn gave a handle for it and a task id names nothing
+/// to wait on, so it is waited on through the handle the Linux personality's
+/// `DOMAIN_CHILD_CAP` gives its parent; a build without the op reaps whichever
+/// child ends until `cp` does (this test has one child at a time).
 fn reap_within(cp: u32, ms: u32) -> Option<i32> {
+    let dom = u32::try_from(sys::domain_child_cap(cp)).ok().and_then(sys::CapRef::<sys::targets::Domain>::from_raw);
     let deadline = ms_deadline(ms);
-    while sys::uptime() < deadline {
-        if let Ok(code) = sys::domain::wait_task(sys::domain::TaskId::from_raw(cp), 0) {
-            return Some(code.code());
+    let mut st = None;
+    while st.is_none() && sys::uptime() < deadline {
+        st = match dom {
+            Some(d) => sys::domain::wait(d, 0).ok().map(|n| n.code()),
+            None => sys::domain::reap_any(0).ok().filter(|(t, _)| t.raw() == cp).map(|(_, n)| n.code()),
+        };
+        if st.is_none() {
+            sys::sleep(5);
         }
-        sys::sleep(5);
     }
-    None
+    if let Some(d) = dom {
+        let _ = sys::close_typed(d.raw());
+    }
+    st
 }
 
 // ── Phase P: one port, several sources, one wait with a deadline ────────────

@@ -285,9 +285,11 @@ pub trait Native {
     /// kernel duplicates them, sharing offsets) and the parent's address
     /// space, this runtime's state with it.
     fn fork(&self) -> i64;
-    /// The domain's `wait` op: the child `tid`'s exit code in `code` and `tid` when it
-    /// has ended; `TimedOut` while it has not, or `NotChild`-like (any other
-    /// negative) when it is nobody's child.
+    /// The domain's `wait` op on the child `tid`'s Domain handle (the
+    /// implementation keeps the pid → handle table; a task id is no handle):
+    /// its exit note in `code` and `tid` when it has ended; `TimedOut` while it
+    /// has not, or `NotChild`-like (any other negative) when it is nobody's
+    /// child.
     fn waitpid(&self, tid: u32, code: &mut i32) -> i64;
     /// The domain's `wait` op, sleeping: as [`waitpid`](Self::waitpid) (`tid`
     /// 0: any child), until a child ends, `NotChild` when none can, `Interrupted`.

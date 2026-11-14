@@ -21,14 +21,15 @@
 // `a_closed_thread_handle_is_refused` goes red. `thread-cap-read-only-canary`
 // mints without `WRITE`: `a_delegate_moves_the_warrant_to_the_thread_the_handle_names`
 // goes red. `thread-cap-transferable-canary` mints it with `DUP` and `TRANSFER`:
-// `a_thread_handle_never_leaves_its_process` goes red.
+// `a_thread_handle_never_leaves_its_process` goes red. `schedctl-any-target-canary` takes
+// any handle the table accepts as the caller: `schedctl_on_another_task_is_refused` goes red.
 
 use super::harness::serial;
 use crate::dispatch::SyscallOut;
 use crate::invoke::sys_invoke;
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
-use azos_abi::invoke::{DOMAIN_INFO, INVOKE_REGS};
+use azos_abi::invoke::{DOMAIN_INFO, DOMAIN_WAIT, INVOKE_REGS};
 use azos_ipc::cap::{targets::Domain as DomainTarget, targets::Thread as ThreadTarget, Cap};
 use azos_ipc::fastcall::{shim_answer_all, shim_serve, warrant_peer};
 use azos_sched::domain::{self, Key};
@@ -133,12 +134,8 @@ fn a_task_id_is_no_thread_handle() {
 
 /// **The process id (`SYS_GETPID`, the native `self_id`) is a name that
 /// opens nothing:** as a delegate's target, a Domain handle to stop, a handle
-/// to invoke and a handle to close it is refused, and the warrant stays. The
-/// calls that still read a task id give it nothing the caller lacks:
-/// `SYS_SCHEDCTL` answers it exactly as its own `0` (and refuses another
-/// task's id), and `DOMAIN_WAIT` finds no child by it. (`DOMAIN_SUP_GIVE_UP`'s
-/// authority is the kernel's record of the caller's spawns, behind a hook
-/// this suite does not host.)
+/// to invoke, a handle to close, `SYS_SCHEDCTL`'s target and `DOMAIN_WAIT`'s
+/// handle it is refused, and the warrant stays. No call takes a task id.
 #[test]
 fn the_process_id_is_no_handle_of_any_call() {
     let _g = serial();
@@ -155,13 +152,42 @@ fn the_process_id_is_no_handle_of_any_call() {
     assert!(crate::handlers::sys_close_typed(pid) < 0, "close");
     const NO_CLASS: u64 = 99;
     let own = crate::schedctl::sys_schedctl(0, NO_CLASS, 0, 0, 0, 0);
-    assert_eq!(crate::schedctl::sys_schedctl(pid, NO_CLASS, 0, 0, 0, 0), own, "schedctl: the caller itself, as 0");
-    assert_eq!(crate::schedctl::sys_schedctl(pid + 1, NO_CLASS, 0, 0, 0, 0), errno(Status::Refused), "schedctl: another task");
-    azos_sched::shim_program_exit_notes(&[], &[]);
-    assert_eq!(crate::handlers::sys_domain_wait(pid, 0, 0), errno(Status::NotChild), "wait: no child by that id");
-    let _ = azos_sched::shim_take_exit_table();
+    assert_eq!(own, errno(Status::Invalid), "schedctl: the caller, as 0");
+    assert!(crate::schedctl::sys_schedctl(pid, NO_CLASS, 0, 0, 0, 0) < 0, "schedctl: its own id is no target");
+    assert_ne!(crate::schedctl::sys_schedctl(pid, NO_CLASS, 0, 0, 0, 0), own, "schedctl: not taken as the caller");
+    let mut out = SyscallOut::new();
+    assert!(sys_invoke(pid, INVOKE_REGS | u64::from(DOMAIN_WAIT), 0, 0, 0, 0, &mut out) < -1, "wait: no handle");
     assert_eq!(warrant_peer(CALL, me), Some((CLIENT, true)), "nothing moved");
     done(&[me], &[dom]);
+}
+
+/// **`SYS_SCHEDCTL` acts on the caller only, named by 0 or by a handle:** a
+/// Thread handle to the caller itself is the caller; one to another thread of
+/// the process, and a `Cap<Domain>` to a child (another process), are
+/// `Refused`; a Domain handle without `WRITE` is `CapPerms`, a forged Thread
+/// word `CapStale`, and a word of another type `CapKind`.
+#[test]
+fn schedctl_on_another_task_is_refused() {
+    let _g = serial();
+    let (me, dom) = server();
+    let worker = thread_of(me, dom);
+    let cd = domain::create().unwrap();
+    let child = NEXT_TID.fetch_add(1, Ordering::SeqCst);
+    azos_sched::shim_bind_domain(child, cd);
+    const NO_CLASS: u64 = 99;
+    let sc = |a0: u64| crate::schedctl::sys_schedctl(a0, NO_CLASS, 0, 0, 0, 0);
+    let own = sc(0);
+    assert_eq!(own, errno(Status::Invalid), "the caller: its class is looked at");
+    let self_h: Cap<ThreadTarget> = azos_ipc::cap_store::grant(me, CapPerms::WRITE, me).unwrap();
+    assert_eq!(sc(word(self_h.raw())), own, "a Thread handle to the caller is the caller");
+    assert_eq!(sc(word(mint(me, worker))), errno(Status::Refused), "another thread of the process");
+    let child_h = crate::domain_cap::mint(me, child).unwrap();
+    assert_eq!(sc(word(child_h)), errno(Status::Refused), "a child's Domain");
+    let read_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::READ, cd).unwrap();
+    assert_eq!(sc(word(read_only.raw())), errno(Status::CapPerms), "a Domain handle without WRITE");
+    assert_eq!(sc(word(CapHandle::pack(ty::THREAD, 1, 900))), errno(Status::CapStale), "a forged Thread word");
+    assert_eq!(sc(u64::from(CapHandle::pack(ty::PORT, 1, 900).as_raw())), errno(Status::CapKind), "another type");
+    done(&[me, worker, child], &[cd, dom]);
 }
 
 /// **A closed handle is refused,** and a second close is `CapStale`; the

@@ -473,8 +473,10 @@ pub const SYS_YIELD: u64 = 11;
 /// Foundational case 2 (block/wake: sleeps until a deadline).
 pub const SYS_SLEEP_UNTIL: u64 = 12;
 
-/// `SYS_SCHEDCTL` (N6b) — `a0` = target tid (0 = the caller; another task is
-/// refused with `Refused` for now), `a1` = class ([`SCHEDCTL_CLASS_FAIR`],
+/// `SYS_SCHEDCTL` (N6b) — `a0` = the target: 0 for the caller, or a handle
+/// with `WRITE`, a `Cap<Thread>` of the caller's process or a child's
+/// `Cap<Domain>` (a handle that names another task than the caller is refused
+/// with `Refused` for now; a task id is no handle), `a1` = class ([`SCHEDCTL_CLASS_FAIR`],
 /// [`SCHEDCTL_CLASS_RT`] or [`SCHEDCTL_CLASS_DL`], the `azos_sched::sc::Class`
 /// numbers), `a2` = base priority (fair: `RT_PRIORITY_THRESHOLD..IDLE`;
 /// RT and DL: a band level, `< RT_PRIORITY_THRESHOLD`), `a3` = DL runtime
@@ -484,7 +486,8 @@ pub const SYS_SLEEP_UNTIL: u64 = 12;
 /// (`SAFETY_CAP_DENIED_TYPED`), so a task cannot promote itself. Fair needs
 /// none, but cannot leave the band or a reservation (`Busy`). Returns 0,
 /// `Invalid` (unknown class, a priority outside the class's range, zero
-/// or malformed DL times), `Refused`, `Busy` (DL on a task that already
+/// or malformed DL times), `Refused`, `CapKind` (a word that is no Thread or
+/// Domain handle), `Busy` (DL on a task that already
 /// holds a reservation, or fair from RT/DL), `Unsupported` (the class is
 /// compiled out), admission's refusal (`Refusal::errno`: `Busy` no room,
 /// `Denied` the Domain's `rt_time` envelope row holds it), or the

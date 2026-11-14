@@ -292,32 +292,22 @@ impl Proc for AzosAbi {
             tid if tid > 0 => tid,
             e => return Err(e as i64),
         };
-        // A wait for this child, not for any — and that is what makes this lane
-        // and the Linux one the same operation.
+        // A forked child has no handle (no spawn minted one), so it is reaped by
+        // the wait for any child, which answers its id. This task has this one
+        // child at a time, so that is the Linux side's `wait4(pid, ..)`: another
+        // id would be a notice left by an earlier lane, and is reported.
         //
-        // `wait` returns the FIRST finished child of this task, so the version
-        // of this lane that used it had to consume and discard notices left by
-        // `fork_exit` above (which used to fork N_PROC children and reap none). The
-        // Linux side calls `wait4(pid, ..)`, which targets one child. Two
-        // different operations timed against each other is the comparison this
-        // whole file refuses elsewhere.
-        //
-        // `DOMAIN_WAIT` was added because this lane needed it. Its `-1`
-        // means "that child is still running"; `NotChild` (-10) means it is not
-        // ours or was already reaped, and no amount of polling changes that —
-        // so an unexpected `NotChild` is reported rather than spun on.
+        // `Pending` (`TimedOut`) means "no child has finished yet"; `NotHeld` means there
+        // is no child to wait for, and no amount of polling changes that — so
+        // an unexpected `NotHeld` is reported rather than spun on.
         for _ in 0..POLL_BOUND {
-            let r = sys::domain::wait_task(sys::domain::TaskId::from_raw(child as u32), 0);
-            if r.is_ok() {
-                return Ok(());
-            }
-            if r == Err(sys::call_error::WaitError::NotHeld) {
-                // Once reachable when the notice was evicted:
-                // `note_exit`'s table held 32 entries and dropped the OLDEST
-                // when full, and the lane above left N_PROC unreaped.
-                // Notices are kept until reaped, so
-                // this is a real loss and not a slow child.
-                return Err(-2003);
+            match sys::domain::reap_any(0) {
+                Ok((t, _)) if t.raw() == child as u32 => return Ok(()),
+                Ok(_) => return Err(-2004),
+                // Notices are kept until reaped, so this is a real loss and
+                // not a slow child.
+                Err(sys::call_error::WaitError::NotHeld) => return Err(-2003),
+                Err(_) => {}
             }
             self.yield_now();
         }
@@ -362,14 +352,18 @@ impl Shell for AzosAbi {
             argc: 1,
             ..sys::SpawnReq::default()
         };
-        let child = sys::spawn_ex(SPAWN_IMAGE, Some(&mut req));
-        if child <= 0 {
-            return Err(child as i64);
-        }
+        // The native idiom: the spawn mints the child's `Cap<Domain>`, the
+        // wait takes it, and the handle is closed after (the Linux side's pid
+        // is freed by its `waitpid`).
+        let child = match sys::domain::spawn(SPAWN_IMAGE, Some(&mut req)) {
+            Ok(c) => c,
+            Err(e) => return Err(-i64::from(e.code())),
+        };
+        let Some(task) = child.task.as_ref() else { return Err(-2006) };
         // Targeted, polled, and a SLEEP between looks (`SPAWN_NAP_NS`): the
         // child runs below this task's priority.
         for _ in 0..POLL_BOUND {
-            let r = sys::domain::wait_task(sys::domain::TaskId::from_raw(child as u32), 0);
+            let r = sys::domain::wait(task.as_ref(), 0);
             if let Ok(status) = r {
                 return if status.is_success() { Ok(()) } else { Err(-2005) };
             }

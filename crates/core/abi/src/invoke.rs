@@ -377,16 +377,20 @@ pub const fn join_words(lo: u64, hi: u64, bits: u32) -> u64 {
         (hi << bits) | lo
     }
 }
-/// Reap a finished child of the process: `w0` the child's task id (0: any),
-/// `w1` a `*mut i32` for its exit note (`exit_note::ExitNote`'s word; 0: none), `w2` how long to wait for it
-/// in nanoseconds (0: do not block; [`WAIT_FOREVER`]: no limit). Returns the
-/// child's task id; `TimedOut` when it (or every child) has not finished in
-/// time (with `w2` 0: has not finished);
-/// `NotChild` for a task that is not a child of the caller or was reaped (and,
-/// waiting for any, when no child is left); `Interrupted` when the waiter is asked
-/// to stop. A waiting caller sleeps until a child's exit wakes it.
+/// Reap a finished child of the process. On a child's `Cap<Domain>`
+/// (`ty::DOMAIN`, `READ`): that child, and only it, also after its Domain has
+/// ended. On [`DOMAIN_SELF`]: whichever child ended first, an adopted orphan
+/// included. `w0` how long to wait in nanoseconds (0: do not block;
+/// [`WAIT_FOREVER`]: no limit); `w1..w3` 0, else `Invalid`. Returns the
+/// child's task id (a name, as `SYS_GETPID`'s, that opens nothing) with its
+/// exit note in the first reply word (`exit_note::ExitNote`'s word);
+/// `TimedOut` when it (or every child) has not finished in time (with `w0` 0:
+/// has not finished); `NotChild` when the handle's Domain holds no child of
+/// the caller or it was reaped (and, waiting for any, when no child is left);
+/// `Interrupted` when the waiter is asked to stop; a refused handle's
+/// capability error. A waiting caller sleeps until a child's exit wakes it.
 pub const DOMAIN_WAIT: u16 = op(CapKind::Domain, CLASS_WAIT, 31);
-/// [`DOMAIN_WAIT`]'s `w2`: wait with no time limit.
+/// [`DOMAIN_WAIT`]'s `w0`: wait with no time limit.
 pub const WAIT_FOREVER: u64 = u64::MAX;
 /// Map the caller's per-task vDSO page read-only and return its address.
 pub const DOMAIN_VDSO_MAP: u16 = op(CapKind::Domain, CLASS_CTL, 33);
@@ -424,10 +428,12 @@ pub const RETIRED_OPS: [u16; 17] = [
     op(CapKind::Domain, CLASS_CTL, 51),
     op(CapKind::Domain, CLASS_CTL, 54),
 ];
-/// The component manager will not restart the row whose task `w0` was (a
-/// child it spawned that died with its named endpoints held): the kernel
-/// releases them and records the give-up. 0, or `NotFound` when `w0` is not a
-/// held child of the caller.
+/// The component manager will not restart the row whose task ran in the
+/// Domain `w0` names (a `Cap<Domain>` with `WRITE` to a child it spawned that
+/// died with its named endpoints held, valid after the child ended): the
+/// kernel releases them and records the give-up. 0, `NotFound` when that
+/// Domain's task is not a held child of the caller, or the handle's
+/// capability error.
 pub const DOMAIN_SUP_GIVE_UP: u16 = op(CapKind::Domain, CLASS_ADMIN, 51);
 /// Map device registers: `w0` the handle of a device of the hardware bus (not
 /// an address), `w1` the access (`CapPerms` bits: READ, or READ|WRITE). Maps
@@ -480,16 +486,18 @@ pub const DOMAIN_NARROW_NO_PORTS: u64 = 2;
 /// Mint a handle (`ty::DOMAIN`, `READ | WRITE`) to the Domain of the task `w0`,
 /// a child of the caller (its parent now: the task that forked it, or the
 /// subreaper that adopted it) that no `SPAWN_F_DOMAIN_CAP` spawn gave a handle
-/// for. Returns the handle. The relationship gives a Domain's handle once:
-/// `SYS_STOP` and the Domain ops then take the handle, which can be closed,
-/// revoked and lent narrower like any other, and a second ask is `Denied`,
-/// whether the first handle is still held or not (by this caller or by a
-/// parent the child had before it was adopted). Only a caller hosting a
-/// foreign program has the op (a Linux task, or a thread that registered a
-/// foreign entry): any other caller is `Invalid` before `w0` is read. A task
-/// that is not a live child in another Domain is `NoTask`, so a task cannot
-/// probe TIDs; `TableFull` when the table is full. On the caller's own Domain
-/// handle (`DOMAIN_SELF`).
+/// for, or a child of the caller that ended and is not reaped (the handle then
+/// serves [`DOMAIN_WAIT`]). Returns the handle. The relationship gives a live
+/// Domain's handle once: `SYS_STOP` and the Domain ops then take the handle,
+/// which can be closed, revoked and lent narrower like any other, and a second
+/// ask is `Denied`, whether the first handle is still held or not (by this
+/// caller or by a parent the child had before it was adopted). Only a caller
+/// hosting a foreign program has the op (a Linux task, or a thread that
+/// registered a foreign entry): any other caller is `Invalid` before `w0` is
+/// read. A task that is neither a live child in another Domain nor an ended
+/// one waiting to be reaped is `NoTask`, so a task cannot probe TIDs;
+/// `TableFull` when the table is full. On the caller's own Domain handle
+/// (`DOMAIN_SELF`).
 pub const DOMAIN_CHILD_CAP: u16 = op(CapKind::Domain, CLASS_ADMIN, 54);
 
 // ── Node: a file or a socket the caller holds ─────────────────────────────

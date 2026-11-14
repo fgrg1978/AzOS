@@ -498,9 +498,10 @@ fn load_keys() -> auth::Parsed {
 struct Spawner {
     /// The kernel's `keys` endpoint, which arms the grant to start a command as the user.
     keys: u32,
+    /// The command's id, 0 before the first.
     tid: u32,
-    /// The command's Domain handle (`SYS_STOP` stops a Domain), closed once
-    /// the command is over; 0 for none.
+    /// The command's Domain handle (the stop and the wait take it), closed
+    /// once the command is reaped; 0 for none.
     domain: u32,
     /// The pipe ends this task keeps: the command's stdin (write) and
     /// stdout/stderr (read).
@@ -673,16 +674,18 @@ impl Runner for Spawner {
 
     fn exit_status(&mut self) -> Option<i32> {
         if self.status.is_none() && self.tid != 0 {
-            match sys::domain::wait_task(sys::domain::TaskId::from_raw(self.tid), 0) {
+            match sys::CapRef::<sys::targets::Domain>::from_raw(self.domain).map(|d| sys::domain::wait(d, 0)) {
                 // SSH's `exit-status` is the exit code; an end that was no
                 // exit (a stop, a fault, a breach) reads as 255.
-                Ok(azos_abi::exit_note::ExitNote::Exited(c)) => self.status = Some(i32::from(c)),
-                Ok(_) => self.status = Some(255),
-                Err(sys::call_error::WaitError::NotHeld) => {
-                    // Reaped elsewhere: gone.
-                    self.status = Some(127);
-                }
-                Err(_) => {}
+                Some(Ok(azos_abi::exit_note::ExitNote::Exited(c))) => self.status = Some(i32::from(c)),
+                Some(Ok(_)) => self.status = Some(255),
+                // Reaped elsewhere, or no handle to wait by: gone.
+                Some(Err(sys::call_error::WaitError::NotHeld)) | None => self.status = Some(127),
+                Some(Err(_)) => {}
+            }
+            if self.status.is_some() && self.domain != 0 {
+                let _ = sys::close_typed(self.domain);
+                self.domain = 0;
             }
         }
         if self.status.is_some() {

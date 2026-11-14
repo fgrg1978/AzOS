@@ -15213,6 +15213,26 @@ host_job domain_host_row "domain cap: alert, DOMAIN_CAP on" syscall-tests on an_
 host_job domain_host_row "domain cap: alert, DOMAIN_CAP off" syscall-tests cap-off an_alert_needs_write_on_the_domain_handle
 host_job domain_host_canary_row "domain cap: alert needs the option canary" syscall-tests alert-needs-domain-cap-canary \
     an_alert_needs_write_on_the_domain_handle cap-off
+# DOMAIN_WAIT on a child's Cap<Domain> and DOMAIN_SUP_GIVE_UP by it: no option (every build that spawns
+# waits), so the DOMAIN_CAP cells both run them. A task id is no handle of either.
+host_job domain_host_row "domain wait: by handle, DOMAIN_CAP on" syscall-tests on a_parent_waits_on_one_child_by_its_handle
+host_job domain_host_row "domain wait: by handle, DOMAIN_CAP off" syscall-tests cap-off a_parent_waits_on_one_child_by_its_handle
+host_job domain_host_row "domain wait: no task id, DOMAIN_CAP off" syscall-tests cap-off a_task_id_or_a_closed_handle_reaches_no_child
+host_job domain_host_row "domain give-up: by handle, DOMAIN_CAP off" syscall-tests cap-off a_give_up_names_the_dead_childs_domain_by_its_handle
+host_job domain_host_canary_row "domain wait: any child canary" syscall-tests wait-any-domain-canary \
+    a_parent_waits_on_one_child_by_its_handle
+host_job domain_host_canary_row "domain wait: needs the option canary" syscall-tests wait-needs-domain-cap-canary \
+    a_parent_waits_on_one_child_by_its_handle cap-off
+host_job domain_host_canary_row "domain wait: by task id canary" syscall-tests wait-by-tid-canary \
+    a_task_id_or_a_closed_handle_reaches_no_child
+host_job domain_host_canary_row "domain give-up: by task id canary" syscall-tests give-up-by-tid-canary \
+    a_give_up_names_the_dead_childs_domain_by_its_handle
+host_job domain_host_canary_row "domain wait: ended child handle canary" syscall-tests child-cap-live-only-canary \
+    an_ended_forked_child_is_waited_on_by_a_child_handle
+host_job host_canary_row "domain wait: notice by key canary" sched-wake-tests exit-note-any-domain-canary \
+    a_notice_is_taken_by_its_domain_and_only_by_its_parent
+host_job host_canary_row "schedctl: another task's handle canary" syscall-tests schedctl-any-target-canary \
+    schedctl_on_another_task_is_refused
 # Cap<Thread> (`thread_cap.rs`): the only name of a thread, the only target of a delegate.
 # No Kconfig option: the handle is the ABI word of the call (the suite's full row runs it).
 host_job host_canary_row "thread cap: delegate by task id canary" syscall-tests delegate-by-tid-canary \

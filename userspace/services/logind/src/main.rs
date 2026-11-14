@@ -148,9 +148,10 @@ impl Kernel for Sys {
     fn session_gone(&mut self, tid: u32) -> bool {
         // Pending: still running. Reaped now, or not ours to reap: gone.
         let gone = match &self.session {
-            Some(s) if s.id == tid => {
-                matches!(sys::domain::wait(s, 0), Ok(_) | Err(sys::call_error::WaitError::NotHeld))
-            }
+            Some(s) if s.id == tid => match s.task.as_ref() {
+                Some(task) => matches!(sys::domain::wait(task.as_ref(), 0), Ok(_) | Err(sys::call_error::WaitError::NotHeld)),
+                None => true,
+            },
             _ => true,
         };
         if gone {

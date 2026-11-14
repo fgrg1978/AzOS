@@ -13,7 +13,7 @@
 //! | `open`, `read`, `write`, `close`, `stat`, `mkdir`, `unlink`, `rename`, directory reads | the domain's file ops and the node ops of the handle (`fs.rs`), under a per-process fd table that maps small integers to handles (`fdtab.rs`) |
 //! | `pipe` | a byte ring in a shared `Cap<Shm>` region (`azos_libsys::pipe`, `azos_bytepipe`); a spawn shares the end with the child |
 //! | `posix_spawn` | `SYS_SPAWN_EX` with the file actions as its move list (`proc.rs`) |
-//! | `waitpid` | `DOMAIN_WAIT`, polled |
+//! | `waitpid` | `DOMAIN_WAIT` on the child's Domain handle (any child: on `DOMAIN_SELF`), polled |
 //! | threads, futexes | `SYS_THREAD_CREATE`, `SYS_FUTEX_WAIT`, `SYS_FUTEX_WAKE` (`proc.rs`) |
 //! | `mmap` (anonymous), `munmap` | `SYS_MO_MAP`, `SYS_MO_UNMAP` (`mem.rs`) |
 //! | clocks, `nanosleep` | the vDSO clock and `SYS_SLEEP_UNTIL` (`time.rs`) |

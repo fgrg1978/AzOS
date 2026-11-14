@@ -69,6 +69,20 @@ stop-reason-unrecorded-canary = []
 alert-needs-domain-cap-canary = []
 # `domain_cap.rs`'s: `DOMAIN_NARROW` accepts a widening (`a_parent_narrows_a_child_and_never_widens_it` goes red).
 narrow-widens-canary = ["azos_sched/narrow-widens-canary"]
+# `domain_cap.rs`'s (the wait on a child's handle): a handle word that is a child's task id reaps that
+# child (`a_task_id_or_a_closed_handle_reaches_no_child` goes red); the wait reaps any child
+# (`a_parent_waits_on_one_child_by_its_handle` goes red); the wait answers `Unsupported` without
+# DOMAIN_CAP (`a_parent_waits_on_one_child_by_its_handle` goes red in the cap-off cell); the give-up
+# takes its word as a task id (`a_give_up_names_the_dead_childs_domain_by_its_handle` goes red); no
+# handle for an ended child (`an_ended_forked_child_is_waited_on_by_a_child_handle` goes red).
+wait-by-tid-canary = []
+wait-any-domain-canary = []
+wait-needs-domain-cap-canary = []
+give-up-by-tid-canary = []
+child-cap-live-only-canary = []
+# `schedctl.rs`'s: a handle the table accepts is taken as the caller
+# (`schedctl_on_another_task_is_refused` goes red).
+schedctl-any-target-canary = []
 # `thread_cap.rs`'s: a word naming a thread by its task id is taken as that thread
 # (`neither_a_task_id_nor_the_process_id_is_a_thread_handle` goes red).
 delegate-by-tid-canary = []

@@ -11,7 +11,7 @@ use azos_abi::call_error::{DomainError, SpawnError, WaitError};
 #[cfg(not(target_arch = "riscv32"))]
 use azos_abi::call_error::StopError;
 use azos_abi::exit_note::ExitNote;
-use azos_abi::cap::{targets::Domain, Cap};
+use azos_abi::cap::{targets::Domain, Cap, CapRef};
 use azos_abi::invoke::{DOMAIN_EXIT_STATS, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_SUBREAPER, DOMAIN_WAIT};
 use azos_abi::syscall_nr::{SUBREAPER_CLEAR, SUBREAPER_GET, SUBREAPER_SET, SYS_SPAWN_EX};
 #[cfg(not(target_arch = "riscv32"))]
@@ -28,9 +28,8 @@ use super::{has_nul, invoke, syscall2};
 use super::{syscall0, syscall5};
 
 /// The kernel's name for a task: what a debug record prints and the kernel
-/// writes a task's decisions under. It confers nothing: a stop takes the
-/// task's `Cap<Domain>`, and a wait by id ([`wait_task`]) reaches only a
-/// child of the caller, a relation the kernel checks.
+/// writes a task's decisions under. It confers nothing: a stop and a wait take
+/// the task's `Cap<Domain>`, and no call takes an id.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TaskId(u32);
 
@@ -66,7 +65,7 @@ pub struct Spawned {
     /// `READ | WRITE` on the child's Domain: stop it, and with Kconfig
     /// `DOMAIN_CAP` narrow and watch it. `None` when the kernel wrote none.
     pub task: Option<Cap<Domain>>,
-    /// What [`wait`] names the task by.
+    /// The kernel's name for the task, as [`reap_any`] answers it.
     pub id: u32,
 }
 
@@ -163,39 +162,34 @@ pub fn stop(task: &Cap<Domain>, how: Stop) -> Result<u32, StopError> {
     }
 }
 
-/// Reap `child` and learn how it ended, waiting at most `timeout_ns`
-/// (0: do not block; `azos_abi::invoke::WAIT_FOREVER`: no limit).
-/// `Err(Pending)` when it has not ended in time. A reaped child's note always
-/// decodes: one this ABI does not name is `ExitNote::Other`, the word kept.
+/// Reap the child whose Domain `task` names (it needs `READ`) and learn how
+/// it ended, waiting at most `timeout_ns` (0: do not block;
+/// `azos_abi::invoke::WAIT_FOREVER`: no limit). `Err(Pending)` when it has not
+/// ended in time; `Err(NotHeld)` when the Domain holds no child of the caller
+/// or it was reaped. The handle stays the caller's to close. A reaped child's
+/// note always decodes: one this ABI does not name is `ExitNote::Other`, the
+/// word kept.
 #[inline(always)]
-pub fn wait(child: &Spawned, timeout_ns: u64) -> Result<ExitNote, WaitError> {
-    wait_task(TaskId(child.id), timeout_ns)
-}
-
-/// [`wait`] for a child known by its id: one started with `spawn_ex`, or an
-/// orphan this task adopted as a subreaper.
-#[inline(always)]
-pub fn wait_task(child: TaskId, timeout_ns: u64) -> Result<ExitNote, WaitError> {
-    let mut code = 0i32;
-    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [child.0 as u64, &mut code as *mut i32 as u64, timeout_ns, 0]).0;
+pub fn wait(task: CapRef<'_, Domain>, timeout_ns: u64) -> Result<ExitNote, WaitError> {
+    let (r, rep) = invoke(task.raw(), DOMAIN_WAIT, [timeout_ns, 0, 0, 0]);
     if r <= 0 {
         return Err(wait_error(r));
     }
-    Ok(ExitNote::from_code(code))
+    Ok(ExitNote::from_code(rep[0] as u32 as i32))
 }
 
 /// Reap whichever child ended first, waiting at most `timeout_ns` (as
-/// [`wait`]): its id and how it ended. `Err(Pending)` when none ended in time;
-/// with `timeout_ns` 0 also when there is no child at all. A wait that would
-/// sleep with no child that could end is `Err(NotHeld)`.
+/// [`wait`]): its id and how it ended. An orphan this task adopted as a
+/// subreaper is reaped here, since no handle names it. `Err(Pending)` when
+/// none ended in time; with `timeout_ns` 0 also when there is no child at all.
+/// A wait that would sleep with no child that could end is `Err(NotHeld)`.
 #[inline(always)]
 pub fn reap_any(timeout_ns: u64) -> Result<(TaskId, ExitNote), WaitError> {
-    let mut code = 0i32;
-    let r = invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [0, &mut code as *mut i32 as u64, timeout_ns, 0]).0;
+    let (r, rep) = invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [timeout_ns, 0, 0, 0]);
     if r <= 0 {
         return Err(wait_error(r));
     }
-    Ok((TaskId(r as u32), ExitNote::from_code(code)))
+    Ok((TaskId(r as u32), ExitNote::from_code(rep[0] as u32 as i32)))
 }
 
 /// Whether this task adopts its orphaned descendants (the subreaper mark):
@@ -208,7 +202,7 @@ pub enum Subreaper {
 }
 
 /// The subreaper mark after `op`. A marked task is where its orphaned
-/// descendants go, so [`reap_any`] and [`wait_task`] reach them.
+/// descendants go, so [`reap_any`] reaches them.
 #[inline(always)]
 pub fn subreaper(op: Subreaper) -> Result<bool, DomainError> {
     let w = match op {

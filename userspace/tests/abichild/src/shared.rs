@@ -3,7 +3,9 @@
 //! What `abitest` and `abichild` both need to watch a process tree: a wait
 //! bounded by the guest's clock, the task list of the kernel's introspection
 //! tree (the admin region, which their row is granted against the task view),
-//! and reaping a child by its TID. `abitest` includes this file with `#[path]`.
+//! and reaping a child by the handle its spawn gave (or, for an adopted
+//! orphan, which has none, by reaping any child). `abitest` includes this file
+//! with `#[path]`.
 
 use azos_inspect_lib::{str_in, u64_in, Inspector, Source, Value};
 use azos_libsys as sys;
@@ -178,22 +180,108 @@ pub fn only_child_of(parent: u32) -> u32 {
     }
 }
 
-/// Reap `pid` by TID within 20 s of clock: `(reaped, exit status)`.
+/// Reap `pid` within 20 s of clock: `(reaped, exit status)`.
 pub fn reap_by_tid(pid: isize) -> (isize, i32) {
     let mut st: i32 = -12345;
     let mut got = -1isize;
     let mut deadline = Deadline::in_ms(20_000);
     while !deadline.expired() {
-        match sys::domain::wait_task(sys::domain::TaskId::from_raw(pid as u32), 0) {
-            Ok(code) => {
-                (got, st) = (pid, code.code());
-                break;
-            }
-            Err(e) => got = -(e.code() as isize),
+        got = wait_child(pid as u32, &mut st);
+        if got > 0 {
+            break;
         }
         sys::sleep(1);
     }
     (got, st)
+}
+
+/// The children [`spawn_child`] started that no wait has reaped yet: `(id,
+/// Domain handle)`; and the notes reaping any child took for another child
+/// than the one asked for, `(id, note)`, which that child's wait answers.
+static KIDS: KidsCell = KidsCell(core::cell::UnsafeCell::new(([(0, 0); 32], [(0, 0); 8])));
+
+struct KidsCell(core::cell::UnsafeCell<([(u32, u32); 32], [(u32, i32); 8])>);
+// SAFETY: these programs spawn and reap from their main thread only.
+unsafe impl Sync for KidsCell {}
+
+#[allow(clippy::type_complexity)]
+fn kids() -> &'static mut ([(u32, u32); 32], [(u32, i32); 8]) {
+    // SAFETY: the main thread's alone (see `KidsCell`).
+    unsafe { &mut *KIDS.0.get() }
+}
+
+/// The Domain handle [`spawn_child`] got for `tid`, 0 for none.
+pub fn handle_of(tid: u32) -> u32 {
+    kids().0.iter().find(|k| k.0 == tid && tid != 0).map_or(0, |k| k.1)
+}
+
+/// `tid` is reaped: its handle is closed and forgotten.
+pub fn forget(tid: u32) {
+    if let Some(k) = kids().0.iter_mut().find(|k| k.0 == tid && tid != 0) {
+        let _ = sys::close_typed(k.1);
+        *k = (0, 0);
+    }
+}
+
+/// The domain's wait op on the handle `h`, not blocking: the child's id with
+/// its note in `note`, or the op's negative answer.
+pub fn wait_handle(h: u32, note: &mut i32) -> isize {
+    let (r, rep) = sys::invoke(h, sys::invoke_abi::DOMAIN_WAIT, [0, 0, 0, 0]);
+    if r > 0 {
+        *note = rep[0] as u32 as i32;
+    }
+    r
+}
+
+/// Reap whichever child ended first, not blocking (a note reaping a named
+/// child took on the way first): its id with its note in `note`, `TimedOut`
+/// when none has ended, or the op's negative answer.
+pub fn wait_any(note: &mut i32) -> isize {
+    if let Some(k) = kids().1.iter_mut().find(|k| k.0 != 0) {
+        let (tid, n) = *k;
+        *k = (0, 0);
+        *note = n;
+        return tid as isize;
+    }
+    let (r, rep) = sys::invoke(sys::invoke_abi::DOMAIN_SELF.as_raw(), sys::invoke_abi::DOMAIN_WAIT, [0, 0, 0, 0]);
+    if r > 0 {
+        *note = rep[0] as u32 as i32;
+        forget(r as u32);
+    }
+    r
+}
+
+/// Reap the child `tid`, not blocking: `tid` with its note in `note`,
+/// `TimedOut` while it runs, or the op's negative answer. By the handle its spawn gave;
+/// a child with none (an orphan this task adopted) by reaping any child until
+/// it is the one, keeping the others' notes for their own wait.
+pub fn wait_child(tid: u32, note: &mut i32) -> isize {
+    let h = handle_of(tid);
+    if h != 0 {
+        let r = wait_handle(h, note);
+        if r > 0 || r == -(sys::Status::NotChild as isize) {
+            forget(tid);
+        }
+        return r;
+    }
+    if let Some(k) = kids().1.iter_mut().find(|k| k.0 == tid && tid != 0) {
+        *note = k.1;
+        *k = (0, 0);
+        return tid as isize;
+    }
+    let mut n = 0;
+    let r = wait_any(&mut n);
+    if r <= 0 {
+        return r;
+    }
+    if r as u32 == tid {
+        *note = n;
+        return r;
+    }
+    if let Some(k) = kids().1.iter_mut().find(|k| k.0 == 0) {
+        *k = (r as u32, n);
+    }
+    -(sys::Status::TimedOut as isize)
 }
 
 /// The image every process of the tree runs, NUL-terminated for `spawn_ex`.
@@ -201,8 +289,19 @@ pub const CHILD_IMAGE: &[u8] = b"/fat/ABICHILD.ELF\0";
 
 /// Start `ABICHILD.ELF` with `args` as its argv after its own name: the first
 /// names what the child does, the rest are its parameters (decimal text, a
-/// name). Returns the child's TID, or the kernel's negative code.
+/// name). Returns the child's TID, or the kernel's negative code; the handle
+/// to its Domain is kept for [`wait_child`].
 pub fn spawn_child(args: &[&[u8]]) -> isize {
+    spawn_with(args, true)
+}
+
+/// [`spawn_child`] with no Domain handle: a child only a wait for any child
+/// reaps (a test that fills the task table, which handles would fill first).
+pub fn spawn_child_unheld(args: &[&[u8]]) -> isize {
+    spawn_with(args, false)
+}
+
+fn spawn_with(args: &[&[u8]], held: bool) -> isize {
     let mut argv = [0u8; 256];
     let mut len = 0usize;
     let mut put = |s: &[u8]| -> bool {
@@ -218,12 +317,22 @@ pub fn spawn_child(args: &[&[u8]]) -> isize {
     }
     let mut req = sys::SpawnReq {
         version: sys::SPAWN_REQ_VERSION,
+        flags: if held { sys::SPAWN_F_DOMAIN_CAP } else { 0 },
         argv_ptr: argv.as_ptr() as u64,
         argv_bytes: len as u32,
         argc: (args.len() + 1) as u32,
         ..sys::SpawnReq::default()
     };
-    sys::spawn_ex(CHILD_IMAGE, Some(&mut req))
+    let tid = sys::spawn_ex(CHILD_IMAGE, Some(&mut req));
+    if tid > 0 && held {
+        match kids().0.iter_mut().find(|k| k.0 == 0) {
+            Some(k) => *k = (tid as u32, req.domain_cap),
+            None => {
+                let _ = sys::close_typed(req.domain_cap);
+            }
+        }
+    }
+    tid
 }
 
 /// `n` as decimal text in `buf`; the digits.

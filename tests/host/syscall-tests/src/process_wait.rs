@@ -1,53 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // The process syscalls with no host test before this file: `SYS_EXIT`,
-// `SYS_GETPID`, `SYS_YIELD`, `SYS_FOREIGN_FORK`, `DOMAIN_WAIT`,
-// `DOMAIN_WAIT` and `DOMAIN_WAIT`.
+// `SYS_GETPID`, `SYS_YIELD`, `SYS_FOREIGN_FORK`, and `DOMAIN_WAIT` on
+// `DOMAIN_SELF` (any child; the wait on a child's handle is `domain_cap.rs`'s).
 //
 // The scheduler is the `shims/sched` stand-in: the exit-notice table, the
 // yield and the fork are programmed per test (unprogrammed they are `todo!()`,
 // so a handler that reaches one unexpectedly still panics). What is under
-// test is the handler: which TID it asks for, what it refuses before asking,
-// what it writes through the status pointer and what it answers when that
-// pointer is bad. The status pointer goes through the real `translate_user`
-// against a real Sv39 table, as in `file_ops_seam.rs`.
+// test is the handler: which parent it asks for, what it refuses before
+// asking, and the note it answers in the reply word (no user memory: the
+// status pointer the op once took is gone).
 
 use super::harness::serial;
 use azos_abi::error::Status;
-use azos_arch_api::PagePerms;
+use azos_abi::invoke::WAIT_FOREVER;
 use azos_sched::ShimExitNote;
 
-/// A VA clear of what the other guard files use.
-const STATUS_VA: usize = 0x0071_0000;
-/// Never mapped by this file.
-const UNMAPPED_VA: usize = 0x0072_0000;
-
 const ME: u32 = 21;
+/// What the reply word holds before the call: a note no exit leaves.
+const UNTOUCHED: u64 = 0xEEEE_EEEE;
 
 fn note(parent: u32, child: u32, code: i32) -> ShimExitNote {
-    ShimExitNote { parent, child, code }
+    ShimExitNote { parent, child, code, domain: 0 }
 }
 
-/// Ring 3, TID [`ME`], with one writable page at [`STATUS_VA`]. Returns the
-/// host pointer backing that page.
-fn ring3_with_status_page() -> *mut u8 {
-    let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
-    azos_sched::set_current_user_pt(pt);
-    azos_sched::set_current_task_tid(ME);
-    let phys = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
-    azos_mm::vmm::map(pt, STATUS_VA, phys, PagePerms::USER_RW).expect("map");
-    unsafe { core::ptr::write_bytes(phys as *mut u8, 0xEE, 4) };
-    phys as *mut u8
+/// `DOMAIN_WAIT` on `DOMAIN_SELF` with the words `w`: the answer and the
+/// reply word.
+fn wait_any(w: [u64; 4]) -> (i64, u64) {
+    let mut n = UNTOUCHED;
+    let r = super::sys_domain_wait(&w, &mut n);
+    (r, n)
 }
-
-fn read_status(host: *mut u8) -> i32 {
-    let mut b = [0u8; 4];
-    unsafe { core::ptr::copy_nonoverlapping(host, b.as_mut_ptr(), 4) };
-    i32::from_le_bytes(b)
-}
-
-fn echild() -> i64 { Status::NotChild.to_syscall_ret() }
-fn efault() -> i64 { Status::Fault.to_syscall_ret() }
 
 // ── SYS_GETPID / SYS_YIELD / SYS_EXIT ─────────────────────────────────────
 
@@ -90,113 +73,69 @@ fn fork_forwards_the_trap_state_unchanged() {
     assert_eq!(super::sys_fork(0, 0, &regs), -1);
 }
 
-// ── DOMAIN_WAIT ──────────────────────────────────────────────────────────────
+// ── DOMAIN_WAIT on DOMAIN_SELF ───────────────────────────────────────────────
 
-// ── DOMAIN_WAIT ───────────────────────────────────────────────────────
-
+/// **The wait for any child answers the child's id and puts its note in the
+/// reply word,** and the notice is gone after.
 #[test]
-fn wait_status_writes_the_code_through_a_mapped_pointer() {
-    let _g = serial();
-    let host = ring3_with_status_page();
-    azos_sched::shim_program_exit_notes(&[note(ME, 60, -42)], &[]);
-    assert_eq!(super::sys_wait_status(STATUS_VA as u64), 60);
-    assert_eq!(read_status(host), -42);
-}
-
-#[test]
-fn wait_status_with_a_null_pointer_reaps_without_writing() {
-    let _g = serial();
-    let host = ring3_with_status_page();
-    azos_sched::shim_program_exit_notes(&[note(ME, 61, 9)], &[]);
-    assert_eq!(super::sys_wait_status(0), 61);
-    assert_eq!(read_status(host), i32::from_le_bytes([0xEE; 4]), "wrote with a null pointer");
-    assert_eq!(super::sys_wait_status(0), -1, "the notice survived the reap");
-}
-
-/// Refusal: an unmapped status pointer is `Fault`, and the notice is GONE —
-/// the documented cost (the read is destructive and happens first). `-1`
-/// here would claim no child finished, which is false.
-#[test]
-fn wait_status_to_an_unmapped_pointer_is_efault_and_the_notice_is_consumed() {
-    let _g = serial();
-    ring3_with_status_page();
-    azos_sched::shim_program_exit_notes(&[note(ME, 62, 5)], &[]);
-    assert_eq!(super::sys_wait_status(UNMAPPED_VA as u64), efault());
-    let (left, _) = azos_sched::shim_take_exit_table().unwrap();
-    assert!(left.is_empty(), "EFAULT but the notice was not consumed: {left:?}");
-}
-
-#[test]
-fn wait_status_with_nothing_finished_is_minus_one_and_writes_nothing() {
-    let _g = serial();
-    let host = ring3_with_status_page();
-    azos_sched::shim_program_exit_notes(&[note(99, 63, 5)], &[]);
-    assert_eq!(super::sys_wait_status(STATUS_VA as u64), -1);
-    assert_eq!(read_status(host), i32::from_le_bytes([0xEE; 4]));
-}
-
-// ── DOMAIN_WAIT ───────────────────────────────────────────────────────────
-
-/// Refusal before the table: a0 that cannot name a TID is `NotChild`, and the
-/// table is never asked. It is left unprogrammed on purpose — a handler that
-/// narrowed `a0` first (`u32::MAX + 1` → TID 0) would reach the `todo!()` and
-/// panic, which is how this test fails.
-#[test]
-fn waitpid_refuses_a_tid_wider_than_u32_before_reading_the_table() {
+fn wait_any_answers_the_childs_id_and_its_note() {
     let _g = serial();
     azos_sched::set_current_task_tid(ME);
-    for a0 in [u32::MAX as u64 + 1, u32::MAX as u64 + 60, u64::MAX] {
-        assert_eq!(super::sys_waitpid(a0, 0), echild(), "a0={a0:#x}");
-    }
-}
-
-#[test]
-fn waitpid_reaps_that_child_and_writes_its_code() {
-    let _g = serial();
-    let host = ring3_with_status_page();
-    azos_sched::shim_program_exit_notes(&[note(ME, 70, 1), note(ME, 71, 2)], &[]);
-    assert_eq!(super::sys_waitpid(71, STATUS_VA as u64), 71);
-    assert_eq!(read_status(host), 2, "wrote the other child's code");
+    azos_sched::shim_program_exit_notes(&[note(ME, 60, -42)], &[]);
+    assert_eq!(wait_any([0; 4]), (60, u64::from(-42i32 as u32)));
+    assert_eq!(wait_any([0; 4]).0, Status::TimedOut.to_syscall_ret(), "the notice survived the reap");
     let (left, asked) = azos_sched::shim_take_exit_table().unwrap();
-    assert_eq!(left, vec![note(ME, 70, 1)], "reaped a child it was not asked for");
-    assert_eq!(asked, vec![(ME, Some(71))]);
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(asked, vec![(ME, None), (ME, None)], "asked for the caller's children only");
 }
 
-/// The three answers are three answers: alive is `-1`, not ours is `NotChild`,
-/// and a notice owned by another parent is not ours AND survives.
+/// **Nothing of the caller's finished: `TimedOut`, and another parent's
+/// notice stays.** The reply word is not written.
 #[test]
-fn waitpid_tells_alive_from_not_ours_and_leaves_other_parents_notices() {
+fn wait_any_with_nothing_finished_is_timed_out_and_leaves_other_parents_notices() {
     let _g = serial();
-    let host = ring3_with_status_page();
-    azos_sched::shim_program_exit_notes(&[note(99, 80, 3)], &[(ME, 81)]);
-    assert_eq!(super::sys_waitpid(81, STATUS_VA as u64), -1, "a live child");
-    assert_eq!(super::sys_waitpid(80, STATUS_VA as u64), echild(), "another parent's child");
-    assert_eq!(super::sys_waitpid(82, STATUS_VA as u64), echild(), "no such task");
-    assert_eq!(read_status(host), i32::from_le_bytes([0xEE; 4]), "a miss wrote a status");
+    azos_sched::set_current_task_tid(ME);
+    azos_sched::shim_program_exit_notes(&[note(99, 63, 5)], &[]);
+    assert_eq!(wait_any([0; 4]), (Status::TimedOut.to_syscall_ret(), UNTOUCHED));
     let (left, _) = azos_sched::shim_take_exit_table().unwrap();
-    assert_eq!(left, vec![note(99, 80, 3)], "another parent's notice was consumed");
+    assert_eq!(left, vec![note(99, 63, 5)], "another parent's notice was consumed");
 }
 
 /// **`DOMAIN_WAIT` answers `TimedOut` for a child that has not ended** (asked
 /// not to block here; a wait with a time does the same at its deadline) and
-/// the child's id once it has; `sys_waitpid` beneath it keeps its `-1`.
-/// Canary `domain-wait-timeout-refused-canary`: the live child reads `-1`.
+/// the child's id once it has. Canary `domain-wait-timeout-refused-canary`:
+/// the live child reads `-1`.
 #[test]
 fn domain_wait_answers_timed_out_for_a_child_that_has_not_ended() {
     let _g = serial();
-    ring3_with_status_page();
+    azos_sched::set_current_task_tid(ME);
     azos_sched::shim_program_exit_notes(&[note(ME, 72, 5)], &[(ME, 81)]);
-    assert_eq!(super::sys_domain_wait(81, STATUS_VA as u64, 0), Status::TimedOut.to_syscall_ret(), "a live child");
-    assert_eq!(super::sys_domain_wait(72, STATUS_VA as u64, 0), 72, "an ended one");
+    assert_eq!(wait_any([0; 4]), (72, 5), "an ended one");
+    assert_eq!(wait_any([0; 4]), (Status::TimedOut.to_syscall_ret(), UNTOUCHED), "a live child");
+    let _ = azos_sched::shim_take_exit_table();
 }
 
-/// Refusal: unmapped status pointer, `Fault`, notice consumed — same shape
-/// as `DOMAIN_WAIT`, and the child's TID must not come back as success.
+/// **The only word is the time; the others are 0, or the call is `Invalid`
+/// before the table is asked.** The table is left unprogrammed on purpose: a
+/// handler that read it first would reach the shim's `todo!()`. A child's task
+/// id in a word is no way to name it.
 #[test]
-fn waitpid_to_an_unmapped_pointer_is_efault_and_the_notice_is_consumed() {
+fn wait_any_takes_no_word_but_the_time() {
     let _g = serial();
-    ring3_with_status_page();
-    azos_sched::shim_program_exit_notes(&[note(ME, 90, 4)], &[]);
-    assert_eq!(super::sys_waitpid(90, UNMAPPED_VA as u64), efault());
-    assert_eq!(super::sys_waitpid(90, 0), echild(), "the notice survived an EFAULT");
+    azos_sched::set_current_task_tid(ME);
+    for w in [[0, 70, 0, 0], [0, 0, 1, 0], [0, 0, 0, u64::MAX]] {
+        assert_eq!(wait_any(w), (Status::Invalid.to_syscall_ret(), UNTOUCHED), "{w:?}");
+    }
+}
+
+/// **A sleeping wait ends on a stop request** (`Interrupted`; the shim's
+/// `stop_requested` answers yes), and a wait with no child left that could end
+/// would answer `NotChild` instead of sleeping.
+#[test]
+fn a_sleeping_wait_for_any_ends_on_a_stop_request() {
+    let _g = serial();
+    azos_sched::set_current_task_tid(ME);
+    azos_sched::shim_program_exit_notes(&[], &[]);
+    assert_eq!(wait_any([WAIT_FOREVER, 0, 0, 0]), (Status::Interrupted.to_syscall_ret(), UNTOUCHED));
+    let _ = azos_sched::shim_take_exit_table();
 }

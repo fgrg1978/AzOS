@@ -170,7 +170,7 @@ pub fn set_spawn_ex_hook(f: fn(&[u8], u32)) {
 }
 
 azos_common::ro_hook! {
-    /// `DOMAIN_SUP_GIVE_UP` (caller, dead task): the kernel's supervisor
+    /// `DOMAIN_SUP_GIVE_UP` (caller, the dead task's Domain): the kernel's supervisor
     /// releases what it holds for the component manager's row and records the
     /// give-up (installed by the kernel at boot).
     static SUP_GIVE_UP_HOOK: fn(u32, u32) -> i64;
@@ -181,10 +181,11 @@ pub fn set_sup_give_up_hook(f: fn(u32, u32) -> i64) {
     SUP_GIVE_UP_HOOK.set(f);
 }
 
-/// `DOMAIN_SUP_GIVE_UP`: `caller` gives up the row whose task `dead` was.
-/// The authority is the kernel's own record that `caller` spawned `dead`.
-pub(crate) fn sys_sup_give_up(caller: u32, dead: u64) -> i64 {
-    let Ok(dead) = u32::try_from(dead) else { return Status::Invalid.to_syscall_ret() };
+/// `DOMAIN_SUP_GIVE_UP`: `caller` gives up the row whose task ran in the
+/// Domain `dead` (the key of the handle it named,
+/// `crate::domain_cap::give_up`). The hook checks the kernel's own record that
+/// `caller` spawned that task.
+pub(crate) fn sys_sup_give_up(caller: u32, dead: u32) -> i64 {
     match SUP_GIVE_UP_HOOK.get() {
         Some(f) => f(caller, dead),
         None => Status::NotFound.to_syscall_ret(),

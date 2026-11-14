@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Processes and threads: `posix_spawn` over `SYS_SPAWN_EX`, `waitpid` over
-//! `DOMAIN_WAIT`, pthreads over `SYS_THREAD_CREATE`, futexes over
+//! `DOMAIN_WAIT` on the child's Domain handle (a pid is this library's name
+//! for the handle), pthreads over `SYS_THREAD_CREATE`, futexes over
 //! `SYS_FUTEX_WAIT`/`SYS_FUTEX_WAKE`.
 //!
 //! There is no `fork` and no `exec` on the native ABI: a program is created by
@@ -143,12 +144,16 @@ fn forget_child(pid: pid_t) {
 
 // ── wait ─────────────────────────────────────────────────────────────────────
 
-/// The domain's wait op, not blocking: the child's id, `TimedOut` while it
-/// runs, or the status of a child that can never answer (`tid` 0: any child). The pid
-/// table is this library's, so the word stays here.
-fn domain_wait(tid: u32, code: &mut i32) -> isize {
-    use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_WAIT};
-    azos_libsys::invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [tid as u64, code as *mut i32 as u64, 0, 0]).0
+/// The domain's wait op on `handle` (`DOMAIN_SELF`: any child), not
+/// blocking: the child's id with its note in `code`, `TimedOut` while it
+/// runs, or the status of a child that can never answer.
+fn domain_wait(handle: u32, code: &mut i32) -> isize {
+    use azos_abi::invoke::DOMAIN_WAIT;
+    let (r, rep) = azos_libsys::invoke(handle, DOMAIN_WAIT, [0, 0, 0, 0]);
+    if r > 0 {
+        *code = rep[0] as u32 as i32;
+    }
+    r
 }
 
 pub(crate) fn waitpid(pid: pid_t, stat_loc: Option<crate::out::Out<c_int>>, options: c_int) -> Result<pid_t> {
@@ -156,9 +161,10 @@ pub(crate) fn waitpid(pid: pid_t, stat_loc: Option<crate::out::Out<c_int>>, opti
     loop {
         let mut code = 0i32;
         let r = if pid > 0 {
-            domain_wait(pid as u32, &mut code)
+            // A pid this process did not spawn names nothing it can wait on.
+            domain_wait(child_domain(pid).ok_or(Errno(ECHILD))?, &mut code)
         } else if pid == -1 {
-            domain_wait(0, &mut code)
+            domain_wait(azos_abi::invoke::DOMAIN_SELF.as_raw(), &mut code)
         } else {
             // A process group is not a native object.
             return Err(Errno(ECHILD));

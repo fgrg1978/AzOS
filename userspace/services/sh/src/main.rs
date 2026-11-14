@@ -277,10 +277,10 @@ struct Job {
     /// The job's id for the terminal: the focus it is given, and the badge of
     /// the terminal it is lent.
     id: u32,
+    /// The kernel's name of each stage, for `jobs` and the job line.
     tids: [u32; parse::MAX_STAGES],
-    /// The Domain handle of each stage (`SYS_STOP` takes it, not the TID); 0
-    /// once the stage is reaped and the handle closed, or in a build with no
-    /// Domain handles.
+    /// The Domain handle of each stage, which the stop and the wait take; 0
+    /// once the stage is reaped and the handle closed.
     doms: [u32; parse::MAX_STAGES],
     done: [bool; parse::MAX_STAGES],
     n: usize,
@@ -311,7 +311,11 @@ impl Job {
             if self.done[i] {
                 continue;
             }
-            let st = match sys::domain::wait_task(sys::domain::TaskId::from_raw(self.tids[i]), 0) {
+            let Some(dom) = sys::CapRef::<sys::targets::Domain>::from_raw(self.doms[i]) else {
+                self.done[i] = true;
+                continue;
+            };
+            let st = match sys::domain::wait(dom, 0) {
                 Ok(note) => note.code(),
                 // NotHeld: already gone (reaped elsewhere); count it done.
                 Err(sys::call_error::WaitError::NotHeld) => 127,

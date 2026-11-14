@@ -384,8 +384,10 @@ The shell uses it for `^C`: it asks, remembers the time, forces after a grace of
 The shell is also a child **subreaper** (`DOMAIN_SUBREAPER`), so what a job
 leaves running is adopted by the shell and reaped there.
 
-`DOMAIN_WAIT` does not block: it reaps a finished child or answers `-1` when
-none has finished. A blocked call to the terminal server does not wake when a
+The shell waits on each stage by the stage's `Cap<Domain>` (`DOMAIN_WAIT` on
+the handle) and reaps an adopted orphan, which no handle names, by the wait on
+`DOMAIN_SELF`; it asks without blocking: the wait reaps a finished child or
+answers `-1` when none has finished. A blocked call to the terminal server does not wake when a
 child exits either, so the shell asks the server for events with a timeout that
 starts at 1 ms and doubles to 32 ms while a foreground job runs, and looks at its
 jobs between calls.

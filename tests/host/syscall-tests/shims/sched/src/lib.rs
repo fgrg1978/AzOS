@@ -858,12 +858,14 @@ pub fn shim_yields() -> Option<u64> {
 }
 
 /// One exit notice as the real `exit_note.rs` table keeps it: which parent
-/// may reap it, which child it names, and the child's exit code.
+/// may reap it, which child it names, the child's exit code and the key of
+/// the Domain the child ran in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShimExitNote {
     pub parent: u32,
     pub child: u32,
     pub code: i32,
+    pub domain: u32,
 }
 
 /// The notice table [`take_exit_note`] and [`take_exit_note_for`] read, plus
@@ -873,6 +875,7 @@ pub struct ShimExitNote {
 struct ExitTable {
     notes: Vec<ShimExitNote>,
     alive: Vec<(u32, u32)>,
+    live_domains: Vec<(u32, u32)>,
     asked: Vec<(u32, Option<u32>)>,
 }
 
@@ -883,6 +886,7 @@ pub fn shim_program_exit_notes(notes: &[ShimExitNote], alive: &[(u32, u32)]) {
     *EXIT_TABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(ExitTable {
         notes: notes.to_vec(),
         alive: alive.to_vec(),
+        live_domains: Vec::new(),
         asked: Vec::new(),
     });
 }
@@ -907,6 +911,40 @@ pub fn take_exit_note(parent_tid: u32) -> Option<(u32, i32)> {
     let i = t.notes.iter().position(|n| n.parent == parent_tid)?;
     let n = t.notes.remove(i);
     Some((n.child, n.code))
+}
+
+/// Destructive read of the notice of the child of `parent_tid` that ran in
+/// `domain`: `NotYet` while `(parent_tid, domain)` is programmed live (a child
+/// of this parent still in that Domain), `NotOurs` for anything else.
+pub fn take_exit_note_of_domain(parent_tid: u32, domain: u32) -> Result<(u32, i32), WaitpidMiss> {
+    let mut g = EXIT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(t) = g.as_mut() else { todo!("not reached by any test in this crate") };
+    t.asked.push((parent_tid, None));
+    if let Some(i) = t.notes.iter().position(|n| n.parent == parent_tid && n.domain == domain && domain != 0) {
+        let n = t.notes.remove(i);
+        return Ok((n.child, n.code));
+    }
+    if t.live_domains.contains(&(parent_tid, domain)) {
+        return Err(WaitpidMiss::NotYet);
+    }
+    Err(WaitpidMiss::NotOurs)
+}
+
+/// The Domain of the ended child `child_tid` of `parent_tid`, while its
+/// notice is programmed.
+pub fn exit_note_domain(parent_tid: u32, child_tid: u32) -> Option<u32> {
+    let g = EXIT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let t = g.as_ref()?;
+    t.notes.iter().find(|n| n.parent == parent_tid && n.child == child_tid).map(|n| n.domain).filter(|&d| d != 0)
+}
+
+/// Test-only control surface: the `(parent, domain)` pairs whose child is
+/// alive, for [`take_exit_note_of_domain`]. Programs an empty table first if
+/// none is.
+pub fn shim_set_live_domains(live: &[(u32, u32)]) {
+    let mut g = EXIT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let t = g.get_or_insert_with(|| ExitTable { notes: Vec::new(), alive: Vec::new(), live_domains: Vec::new(), asked: Vec::new() });
+    t.live_domains = live.to_vec();
 }
 
 /// Mirrors `azos_sched::exit_stat` (`DOMAIN_EXIT_STATS`, 605): the three

@@ -170,7 +170,7 @@ statuses! {
     /// such resource" are different fixes for the caller.
     NoTask = 36, "no such task";
     /// No child to wait for: [`DOMAIN_WAIT`](crate::invoke::DOMAIN_WAIT) says
-    /// "that TID is not a child of yours, or you already reaped it"
+    /// "that Domain holds no child of yours, or you already reaped it"
     /// distinctly from "-1, not finished yet": the first never becomes true
     /// however long the caller polls. Not `NoTask`: a child of another parent
     /// is alive and still not yours.

@@ -174,6 +174,15 @@ fn type_of(handle: u32) -> Option<CapType> {
 /// Give the op to the family that owns the handle's type, once the op belongs
 /// to the handle's kind and the image's profile lists its class.
 fn dispatch(c: &mut Call) -> i64 {
+    // Canary `wait-by-tid-canary`: a wait's handle word that is a child's task id
+    // reaps that child, the authority a number used to give.
+    if cfg!(feature = "wait-by-tid-canary") && c.op == DOMAIN_WAIT && !is_domain_self(c.handle) {
+        if let Ok((child, code)) = azos_sched::take_exit_note_for(azos_sched::current_proc_tid(), c.handle) {
+            c.rep[0] = u64::from(code as u32);
+            c.nrep = 1;
+            return i64::from(child);
+        }
+    }
     let Some(t) = type_of(c.handle) else { return Status::CapKind.to_syscall_ret() };
     let kind = t.kind() as u8;
     if op_kind(c.op) != kind {
@@ -254,7 +263,15 @@ fn domain_self_op(c: &mut Call) -> i64 {
         DOMAIN_NET_GETIP => crate::handlers::sys_net_getip(),
         DOMAIN_SOCKET => crate::handlers::sys_socket_typed(w[0], w[1], w[2]),
         DOMAIN_UPTIME => crate::handlers::sys_uptime(),
-        DOMAIN_WAIT => crate::handlers::sys_domain_wait(w[0], w[1], w[2]),
+        DOMAIN_WAIT => {
+            let mut note = 0;
+            let r = crate::handlers::sys_domain_wait(&w, &mut note);
+            if r > 0 {
+                c.rep[0] = note;
+                c.nrep = 1;
+            }
+            r
+        }
         DOMAIN_MPROTECT => crate::handlers::sys_mprotect(w[0], w[1], w[2]),
         DOMAIN_SET_CLEAR_TID if w[0] & 3 != 0 => azos_abi::error::Status::Invalid.to_syscall_ret(),
         DOMAIN_SET_CLEAR_TID => {
@@ -267,7 +284,7 @@ fn domain_self_op(c: &mut Call) -> i64 {
         #[cfg(feature = "lx-loader")]
         DOMAIN_MODULE_MAP_X => crate::module_ops::sys_module_map_x(w[0], w[1], w[2]),
         DOMAIN_MMIO_MAP => crate::mmio::sys_mmio_map(w[0], w[1]),
-        DOMAIN_SUP_GIVE_UP => crate::ushell::sys_sup_give_up(c.tid, w[0]),
+        DOMAIN_SUP_GIVE_UP => crate::domain_cap::give_up(c.tid, w[0]),
         #[cfg(any(feature = "linux-abi", feature = "domain-child-cap-canary"))]
         azos_abi::invoke::DOMAIN_CHILD_CAP => crate::domain_cap::child_cap(c.tid, w[0]),
         _ => Status::Invalid.to_syscall_ret(),

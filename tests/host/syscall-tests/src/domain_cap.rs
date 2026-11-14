@@ -408,3 +408,150 @@ fn a_parent_narrows_a_child_and_never_widens_it() {
     assert_eq!(narrow(h, [DOMAIN_NARROW_NO_PORTS, 0, 0]), errno(Status::CapStale), "the Domain ended");
     done(&[me], &[pd]);
 }
+
+// ── DOMAIN_WAIT on a child's handle, DOMAIN_SUP_GIVE_UP ─────────────────────
+//
+// The exit-notice table is the sched shim's, programmed per test with the key
+// of the Domain each child ran in (the real table keeps it from the child's
+// exit, `exit_note.rs`). No Kconfig option: every build that spawns waits, so
+// the gate runs these with DOMAIN_CAP on and off.
+
+fn exit_note(parent: u32, child: u32, code: i32, domain: Key) -> azos_sched::ShimExitNote {
+    azos_sched::ShimExitNote { parent, child, code, domain }
+}
+
+/// `DOMAIN_WAIT` on the word `h`, not blocking: the answer and the reply word.
+fn wait_on(h: u32) -> (i64, u64) {
+    let mut out = SyscallOut::new();
+    out.regs[0] = 0xEEEE;
+    let rc = sys_invoke(u64::from(h), INVOKE_REGS | u64::from(DOMAIN_WAIT), 0, 0, 0, 0, &mut out);
+    (rc, out.regs[0])
+}
+
+/// **A parent waits on one child by its handle:** the handle to B's Domain
+/// reaps B, with B's note, also after B's Domain has ended, and leaves A's
+/// notice; A's handle while A runs is `TimedOut`; B's handle once B is reaped is
+/// `NotChild`. A task holding a handle to a child it is not the parent of
+/// reaches no notice. The same without DOMAIN_CAP.
+#[test]
+fn a_parent_waits_on_one_child_by_its_handle() {
+    let _g = serial();
+    let (pd, ad, bd) = (domain::create().unwrap(), domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let (a, b) = (child_in(ad), child_in(bd));
+    let (ha, hb) = (crate::domain_cap::mint(me, a).unwrap(), crate::domain_cap::mint(me, b).unwrap());
+    assert!(domain::leave(bd), "B's Domain ends with B");
+    azos_sched::shim_program_exit_notes(&[exit_note(me, a, 7, ad), exit_note(me, b, 3, bd)], &[]);
+    azos_sched::shim_set_live_domains(&[]);
+    assert_eq!(wait_on(hb.as_raw()), (i64::from(b), 3), "B, with B's note");
+    assert_eq!(wait_on(hb.as_raw()).0, errno(Status::NotChild), "B is reaped");
+    let (left, _) = azos_sched::shim_take_exit_table().unwrap();
+    assert_eq!(left, vec![exit_note(me, a, 7, ad)], "A's notice stays");
+    azos_sched::shim_program_exit_notes(&[], &[]);
+    azos_sched::shim_set_live_domains(&[(me, ad)]);
+    assert_eq!(wait_on(ha.as_raw()), (errno(Status::TimedOut), 0xEEEE), "A runs");
+    // A stranger holding a handle to A's Domain is not A's parent.
+    let xd = domain::create().unwrap();
+    let stranger = task_in(SLOT_OTHER, xd);
+    let theirs: Cap<DomainTarget> = azos_ipc::cap_store::grant(stranger, CapPerms::READ, ad).unwrap();
+    azos_sched::shim_program_exit_notes(&[exit_note(me, a, 7, ad)], &[]);
+    assert_eq!(wait_on(theirs.raw().as_raw()).0, errno(Status::NotChild), "a holder that is not the parent");
+    let (left, _) = azos_sched::shim_take_exit_table().unwrap();
+    assert_eq!(left.len(), 1, "the parent's notice stays");
+    done(&[me, stranger], &[pd, ad, xd]);
+}
+
+/// **A task id or a closed handle reaches no child:** B's id as the word, a
+/// forged Domain word, a handle without `READ` and B's handle once closed are
+/// refused (none is `TimedOut`, "poll again"), the other words of the wait must be
+/// 0, and B's notice stays for the handle that names it.
+#[test]
+fn a_task_id_or_a_closed_handle_reaches_no_child() {
+    let _g = serial();
+    let (pd, bd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let b = child_in(bd);
+    let hb = crate::domain_cap::mint(me, b).unwrap();
+    azos_sched::shim_program_exit_notes(&[exit_note(me, b, 3, bd)], &[(me, b)]);
+    azos_sched::shim_set_live_domains(&[]);
+    let refused = |w: u32, what: &str| {
+        let (rc, rep) = wait_on(w);
+        assert!(rc < 0 && rc != errno(Status::TimedOut), "{what}: {rc}");
+        assert_eq!(rep, 0xEEEE, "{what}: no note");
+    };
+    refused(b, "B's task id");
+    refused(CapHandle::pack(ty::DOMAIN, 1, 900).as_raw(), "a forged Domain word");
+    let write_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::WRITE, bd).unwrap();
+    assert_eq!(wait_on(write_only.raw().as_raw()).0, errno(Status::CapPerms), "a wait needs READ");
+    let mut out = SyscallOut::new();
+    let rc = sys_invoke(u64::from(hb.as_raw()), INVOKE_REGS | u64::from(DOMAIN_WAIT), 0, u64::from(b), 0, 0, &mut out);
+    assert_eq!(rc, errno(Status::Invalid), "a second word");
+    let copy = hb;
+    assert_eq!(crate::handlers::sys_close_typed(u64::from(hb.as_raw())), 0);
+    assert_eq!(wait_on(copy.as_raw()).0, errno(Status::CapStale), "a closed handle");
+    let (left, _) = azos_sched::shim_take_exit_table().unwrap();
+    assert_eq!(left, vec![exit_note(me, b, 3, bd)], "B's notice stays");
+    done(&[me], &[pd, bd]);
+}
+
+/// **A give-up names the dead child's Domain by its handle** (`WRITE`, valid
+/// after the child ended): the supervisor's hook is reached with that
+/// Domain's key; the child's task id, a forged word and a handle without
+/// `WRITE` are refused and the hook is not reached.
+#[test]
+fn a_give_up_names_the_dead_childs_domain_by_its_handle() {
+    let _g = serial();
+    let (pd, bd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let b = child_in(bd);
+    let hb = crate::domain_cap::mint(me, b).unwrap();
+    let give_up = |w: u64| {
+        *crate::ushell::GAVE_UP.lock().unwrap() = None;
+        let mut out = SyscallOut::new();
+        let rc = sys_invoke(
+            u64::from(DOMAIN_SELF.as_raw()),
+            INVOKE_REGS | u64::from(DOMAIN_SUP_GIVE_UP),
+            w,
+            0,
+            0,
+            0,
+            &mut out,
+        );
+        (rc, crate::ushell::GAVE_UP.lock().unwrap().take())
+    };
+    assert_eq!(give_up(u64::from(b)).1, None, "B's task id");
+    assert_eq!(give_up(u64::from(CapHandle::pack(ty::DOMAIN, 1, 900).as_raw())).1, None, "a forged word");
+    let read_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::READ, bd).unwrap();
+    assert_eq!(give_up(u64::from(read_only.raw().as_raw())), (errno(Status::CapPerms), None), "READ gives nothing up");
+    assert!(domain::leave(bd), "B ended");
+    assert_eq!(give_up(u64::from(hb.as_raw())), (crate::ushell::REACHED, Some((me, bd))), "B's Domain, by the handle");
+    done(&[me], &[pd]);
+}
+
+/// **The Linux personality waits on a forked child that has already ended:**
+/// `DOMAIN_CHILD_CAP` gives the parent a handle to the Domain the child ran
+/// in while its notice waits, and the wait on that handle reaps it; a task
+/// whose notice is another parent's is `NoTask`.
+#[cfg(feature = "linux-abi")]
+#[test]
+fn an_ended_forked_child_is_waited_on_by_a_child_handle() {
+    let _g = serial();
+    let (pd, kd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    azos_sched::shim_set_linux(true);
+    let (kid, other) = (0x7b4f_0001, 0x7b4f_0002);
+    assert!(domain::leave(kd), "the child and its Domain are gone");
+    azos_sched::shim_program_exit_notes(&[exit_note(me, kid, 9, kd), exit_note(99, other, 1, kd)], &[]);
+    azos_sched::shim_set_live_domains(&[]);
+    let ask = |tid: u32| {
+        let mut out = SyscallOut::new();
+        sys_invoke(u64::from(DOMAIN_SELF.as_raw()), INVOKE_REGS | u64::from(DOMAIN_CHILD_CAP), u64::from(tid), 0, 0, 0, &mut out)
+    };
+    assert_eq!(ask(other), errno(Status::NoTask), "another parent's child");
+    let h = ask(kid);
+    assert!(h > 0, "a handle for the ended child: {h}");
+    assert_eq!(wait_on(h as u32), (i64::from(kid), 9));
+    let _ = azos_sched::shim_take_exit_table();
+    azos_sched::shim_set_linux(false);
+    done(&[me], &[pd]);
+}

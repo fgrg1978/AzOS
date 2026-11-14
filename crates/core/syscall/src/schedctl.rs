@@ -6,9 +6,12 @@
 //! priority) and DL (an EDF + CBS reservation, admitted by `rt::reserve`)
 //! need a time warrant, a `time` endpoint capability with `WRITE`, checked FIRST and
 //! recorded when refused: a task cannot promote itself above the fair
-//! class without one. Only the caller may be the target for now; binding
-//! another task (a supervisor's job) needs the task-authority check and is
-//! refused with `Refused`. Leaving the band or a reservation through this
+//! class without one. The target is the caller (`a0` 0) or a handle: a
+//! thread of the caller's process (`Cap<Thread>`) or a child's Domain
+//! (`Cap<Domain>`), each with `WRITE`. Only the caller may be the target for
+//! now; a handle that names another task is refused with `Refused`, so the
+//! word is a handle from the first ABI that freezes it and never a task id.
+//! Leaving the band or a reservation through this
 //! call is refused (`Busy`): a reservation is dropped when its task
 //! exits, and a band task's priority came from its topology row.
 
@@ -49,11 +52,38 @@ fn check_warrant(tid: u32, warrant: u64) -> Result<(), i64> {
     crate::handlers::time_warrant_recording(tid, warrant as u32).map_err(errno_for)
 }
 
+/// `SYS_SCHEDCTL`'s target `a0`: `Ok` when it is the caller, 0 or a Thread
+/// handle to the caller itself. A Thread or Domain handle the table refuses is
+/// its capability error; another type is `CapKind`; a handle that names
+/// another task is `Refused`. Canary `schedctl-any-target-canary`: a handle
+/// the table accepts is taken as the caller.
+fn target_is_caller(tid: u32, a0: u64) -> Result<(), i64> {
+    use azos_abi::cap::{ty, CapHandle, CapPerms};
+    use azos_abi::invoke::CLASS_CTL;
+    if a0 == 0 {
+        return Ok(());
+    }
+    let kind = u32::try_from(a0).map_or(0, |raw| CapHandle::from_raw(raw).kind());
+    let other = if kind == ty::THREAD.raw() {
+        crate::thread_cap::resolve(tid, a0)? != tid
+    } else if kind == ty::DOMAIN.raw() {
+        let raw = u32::try_from(a0).unwrap_or(0);
+        crate::domain_cap::resolve(tid, raw, CapPerms::WRITE, crate::invoke::class_op(ty::DOMAIN, CLASS_CTL))?;
+        true
+    } else {
+        return Err(Status::CapKind.to_syscall_ret());
+    };
+    if other && !cfg!(feature = "schedctl-any-target-canary") {
+        return Err(Status::Refused.to_syscall_ret());
+    }
+    Ok(())
+}
+
 /// `SYS_SCHEDCTL` — see the number's doc in `azos_abi::syscall_nr`.
 pub fn sys_schedctl(target: u64, class: u64, prio: u64, runtime_us: u64, period_us: u64, warrant: u64) -> i64 {
     let tid = azos_sched::current_task_tid();
-    if target != 0 && target != tid as u64 {
-        return Status::Refused.to_syscall_ret();
+    if let Err(e) = target_is_caller(tid, target) {
+        return e;
     }
     // RT and DL: the warrant FIRST, before anything else is looked at.
     if class == SCHEDCTL_CLASS_RT || class == SCHEDCTL_CLASS_DL {

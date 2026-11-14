@@ -180,10 +180,16 @@ fn self_tid() -> isize {
 const STILL_RUNNING: isize = -(sys::Status::TimedOut as isize);
 
 /// The domain's wait op as the kernel answers it, without blocking (the rows
-/// check its words): `tid` 0 is any child, a null `status` reaps without
-/// reading the code.
+/// check its answers): `tid` 0 is any child, another a child by the handle its
+/// spawn gave (`shared::wait_child`); a null `status` does not read the note.
 fn domain_wait(tid: u32, status: *mut i32) -> isize {
-    sys::invoke(sys::invoke_abi::DOMAIN_SELF.as_raw(), sys::invoke_abi::DOMAIN_WAIT, [tid as u64, status as u64, 0, 0]).0
+    let mut note = 0;
+    let r = if tid == 0 { shared::wait_any(&mut note) } else { shared::wait_child(tid, &mut note) };
+    if r > 0 && !status.is_null() {
+        // SAFETY: the callers pass a local or null.
+        unsafe { *status = note };
+    }
+    r
 }
 
 /// The subreaper op's word: the mark after `op`, or the negative status.
@@ -2169,7 +2175,7 @@ fn check_unreaped_children_are_kept() {
     let mut refused = false;
     while n < ZOMBIE_SPAWNS_MAX {
         let mut code = [0u8; 20];
-        let pid = spawn_child(&[b"exit", dec((1 + n % 100) as u64, &mut code)]);
+        let pid = shared::spawn_child_unheld(&[b"exit", dec((1 + n % 100) as u64, &mut code)]);
         if pid < 0 {
             refused = true;
             break;
@@ -2183,18 +2189,26 @@ fn check_unreaped_children_are_kept() {
             sys::sleep(1);
         }
     }
+    // No handle names these children (handles would fill the table before the
+    // notices do): each is reaped by the wait for any child, which names it.
     let mut reaped = 0usize;
-    for (i, &kid) in kids[..n].iter().enumerate() {
+    let mut deadline = Deadline::in_ms(5_000 + 20 * n as u64);
+    let mut left = n;
+    while left > 0 && !deadline.expired() {
         let mut status: i32 = -12345;
-        let mut got = -1isize;
-        let mut deadline = Deadline::in_ms(5_000);
-        while !deadline.expired() {
-            got = domain_wait(kid, &mut status as *mut i32);
-            if got != STILL_RUNNING { break; }
+        let got = domain_wait(0, &mut status as *mut i32);
+        if got == STILL_RUNNING {
             sys::sleep(1);
+            continue;
         }
-        if got == kid as isize && status == 1 + (i % 100) as i32 {
-            reaped += 1;
+        if got <= 0 {
+            break;
+        }
+        left -= 1;
+        if let Some(i) = kids[..n].iter().position(|&k| k as isize == got) {
+            if status == 1 + (i % 100) as i32 {
+                reaped += 1;
+            }
         }
     }
     let again = spawn_child(&[b"exit", b"0"]);
@@ -2925,40 +2939,52 @@ fn check_mmap_prot() {
 /// `Status::NotChild` — not a child of this task, or already reaped.
 const E_CHILD: isize = -(sys::Status::NotChild as isize);
 
-/// `waitpid()` reaps ONE named child, and says so three different ways.
+/// A wait on a child's `Cap<Domain>` reaps ONE child, and says so three
+/// different ways.
 ///
-/// `wait()` and `wait_status()` return the first finished child, so a parent
+/// The wait on `DOMAIN_SELF` returns the first finished child, so a parent
 /// with several learns that *a* child died and never which. The three answers
-/// here are the point:
+/// of the wait on a handle are the point:
 ///
-///   * the child's TID — reaped, with its code;
-///   * `-1` — that child is alive, poll again;
-///   * `NotChild` — not a child of ours, or already reaped; polling never helps.
+///   * the child's id — reaped, with its note;
+///   * `TimedOut` — that child is alive, poll again;
+///   * `NotChild` — the handle's Domain holds no child of ours any more.
 ///
 /// **Two children, and the second is reaped FIRST.** A single-child test
-/// passes against an implementation that ignores the TID argument and returns
-/// whatever finished — which is exactly the behaviour `waitpid` exists to
-/// replace. Reaping out of creation order is what proves the argument is read.
+/// passes against an implementation that ignores the handle and returns
+/// whatever finished. Reaping out of creation order is what proves the handle
+/// is read. A task id is no handle: neither the child's nor a stranger's
+/// reaches a child, and a closed handle is refused.
 fn check_waitpid_targets_one_child() {
     const CODE_A: i32 = 0x11;
     const CODE_B: i32 = 0x22;
 
     let a = spawn_child(&[b"exit", b"17"]);
     let b = spawn_child(&[b"exit", b"34"]);
-    expect_true(b"spawn two children for waitpid()", a > 0 && b > 0);
+    expect_true(b"spawn two children for wait(handle)", a > 0 && b > 0);
     if a <= 0 || b <= 0 { return; }
+    let (ha, hb) = (shared::handle_of(a as u32), shared::handle_of(b as u32));
+    expect_true(b"each child's spawn gave a Domain handle", ha != 0 && hb != 0);
+    if ha == 0 || hb == 0 { return; }
+
+    // A task id is no handle: B's own id and a stranger's are refused (not
+    // `STILL_RUNNING`, which would say "poll again"), and B is not reaped by them.
+    let mut status: i32 = -12345;
+    for (name, word) in [(&b"wait(B's task id as the handle) refused"[..], b as u32), (&b"wait(a stranger's id) refused"[..], 0xFFFF)] {
+        let r = shared::wait_handle(word, &mut status);
+        report(name, r < 0 && r != STILL_RUNNING, r);
+    }
 
     // B first, though A was created first.
-    let mut status: i32 = -12345;
     let mut got = -1isize;
     let mut deadline = Deadline::in_ms(20_000);
     while !deadline.expired() {
-        got = domain_wait(b as u32, &mut status as *mut i32);
+        got = shared::wait_handle(hb, &mut status);
         if got > 0 { break; }
         sys::sleep(1);
     }
-    expect_eq(b"waitpid(B) returns B, not A", got, b);
-    expect_eq(b"waitpid(B) reports B's exit code", status as isize, CODE_B as isize);
+    expect_eq(b"wait(B's handle) returns B, not A", got, b);
+    expect_eq(b"wait(B's handle) reports B's exit code", status as isize, CODE_B as isize);
 
     // A is still reapable and carries ITS code — proving B's reap did not
     // consume A's notice.
@@ -2966,20 +2992,20 @@ fn check_waitpid_targets_one_child() {
     let mut got_a = -1isize;
     let mut deadline = Deadline::in_ms(20_000);
     while !deadline.expired() {
-        got_a = domain_wait(a as u32, &mut status_a as *mut i32);
+        got_a = shared::wait_handle(ha, &mut status_a);
         if got_a > 0 { break; }
         sys::sleep(1);
     }
-    expect_eq(b"waitpid(A) still returns A afterwards", got_a, a);
-    expect_eq(b"waitpid(A) reports A's own exit code", status_a as isize, CODE_A as isize);
+    expect_eq(b"wait(A's handle) still returns A afterwards", got_a, a);
+    expect_eq(b"wait(A's handle) reports A's own exit code", status_a as isize, CODE_A as isize);
 
-    // Reaped once: now indistinguishable from a stranger, which is documented
-    // behaviour rather than an accident — nothing keeps a record of dead
-    // children for the distinction to be drawn from.
-    expect_eq(b"waitpid(B) after reaping -> ECHILD",
-              domain_wait(b as u32, core::ptr::null_mut()), E_CHILD);
-    expect_eq(b"waitpid(stranger) -> ECHILD",
-              domain_wait(0xFFFF, core::ptr::null_mut()), E_CHILD);
+    // Reaped once: the handle still names B's Domain, which holds no child
+    // of ours now; closed, it names nothing.
+    expect_eq(b"wait(B's handle) after reaping -> ECHILD", shared::wait_handle(hb, &mut status), E_CHILD);
+    shared::forget(a as u32);
+    shared::forget(b as u32);
+    let r = shared::wait_handle(hb, &mut status);
+    report(b"wait(a closed handle) refused as a capability", r == -(sys::Status::CapStale as isize), r);
 }
 
 /// `wait_status()` reports HOW the child died, not only which one.

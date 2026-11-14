@@ -45,7 +45,7 @@ Source: `tools/build/third_party_fetch.sh`, `tools/build/relibc_build.sh`, `conf
   existing file, and a check before it would race with it. `mkstemp`, `tmpfile`
   and `fopen("x")` fail until the native open can say "create only".
 - **Processes**: `posix_spawn` is `SYS_SPAWN_EX`, the file actions become its move
-  list (a moved handle leaves the parent); `waitpid` polls `DOMAIN_WAIT`.
+  list (a moved handle leaves the parent); `waitpid` polls `DOMAIN_WAIT` on the child's Domain handle.
   `fork` and `exec*` do not exist.
 - **Threads**: `SYS_THREAD_CREATE` with a thread pointer, `SYS_FUTEX_*`.
 - **Memory**: anonymous `mmap` over `SYS_MO_MAP`; the allocator is relibc's dlmalloc.

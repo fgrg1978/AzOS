@@ -28,7 +28,8 @@
 //!
 //! # Waiting
 //!
-//! A child's end is read with `domain::reap_any(0)`, which does not block. The loop
+//! A child's end is read with `domain::reap_any(0)`, which does not block and
+//! answers the child's id, the tree's name for it. The loop
 //! reaps every finished child, lets the tree start what is due **once, after
 //! the whole reap** (a session's tasks end together, and the tree must know of
 //! all of their ends before it starts any successor), and sleeps until the
@@ -59,11 +60,32 @@ const NO_VIEW_EXIT: i32 = 66;
 /// A directory, "/", an 8.3 name and the NUL.
 const PATH_MAX: usize = tree::DIR_MAX + 1 + 12 + 1;
 
-/// The manager's kernel: the Domain handle of each child it started and has not
-/// seen end, by TID (`SYS_STOP` stops a Domain, not a TID).
+/// A child the manager started: the tree's name for it, the handle to its
+/// Domain, whether the port reports its end, its component's image name, and
+/// whether it has ended. An ended child's handle is kept for the give-up that
+/// may name it (also after a refused respawn) until its component starts again.
+struct Child {
+    tid: u32,
+    handle: Option<sys::Cap<sys::targets::Domain>>,
+    watched: bool,
+    name: [u8; NAME_MAX],
+    len: u8,
+    ended: bool,
+}
+
+impl Child {
+    const NONE: Child = Child { tid: 0, handle: None, watched: false, name: [0; NAME_MAX], len: 0, ended: false };
+
+    fn of(&self, image: &[u8]) -> bool {
+        self.handle.is_some() && self.name[..self.len as usize] == image[..image.len().min(NAME_MAX)]
+    }
+}
+
+/// The manager's kernel: the Domain handle of each child it started, by the
+/// id the tree names it with (`SYS_STOP` and the give-up take the handle).
 struct Kernel {
-    /// `(tid, handle, the port reports its end)`.
-    held: [(u32, Option<sys::Cap<sys::targets::Domain>>, bool); MAX_COMPONENTS],
+    /// The children running, and each component's last one that ended.
+    held: [Child; 2 * MAX_COMPONENTS],
     /// A port the children's ends are reported on (none, or no build that
     /// reports them): the loop sleeps on it, so an exit is seen when it
     /// happens and not at the next poll.
@@ -74,7 +96,7 @@ struct Kernel {
 
 impl Kernel {
     const fn new() -> Self {
-        Self { held: [const { (0, None, false) }; MAX_COMPONENTS], port: None, watched: 0 }
+        Self { held: [const { Child::NONE }; 2 * MAX_COMPONENTS], port: None, watched: 0 }
     }
 
     /// Open the port the ends are reported on; without one the loop polls.
@@ -93,26 +115,45 @@ impl Kernel {
         let _ = sys::time::sleep_until(until);
     }
 
-    /// Remember the handle of the child `tid`; a full table keeps none, and
-    /// that child cannot be stopped.
-    fn hold(&mut self, tid: u32, handle: Option<sys::Cap<sys::targets::Domain>>) {
-        if let Some(handle) = handle {
-            if let Some(slot) = self.held.iter_mut().find(|h| h.0 == 0) {
-                let watched = self
-                    .port
-                    .as_ref()
-                    .is_some_and(|p| sys::port::bind(p.as_ref(), sys::port::Source::Domain(handle.as_ref()), u64::from(tid)).is_ok());
-                *slot = (tid, Some(handle), watched);
-                self.watched += u32::from(watched);
+    /// Remember the handle of the child `tid` of the component `image`; a
+    /// full table keeps none, and that child can be neither stopped nor given up.
+    fn hold(&mut self, tid: u32, image: &[u8], handle: Option<sys::Cap<sys::targets::Domain>>) {
+        let Some(handle) = handle else { return };
+        let Some(slot) = self.held.iter_mut().find(|h| h.handle.is_none()) else { return };
+        let watched = self
+            .port
+            .as_ref()
+            .is_some_and(|p| sys::port::bind(p.as_ref(), sys::port::Source::Domain(handle.as_ref()), u64::from(tid)).is_ok());
+        let len = image.len().min(NAME_MAX);
+        *slot = Child { tid, handle: Some(handle), watched, name: [0; NAME_MAX], len: len as u8, ended: false };
+        slot.name[..len].copy_from_slice(&image[..len]);
+        self.watched += u32::from(watched);
+    }
+
+    /// The running child `tid`.
+    fn running(&self, tid: u32) -> Option<&Child> {
+        self.held.iter().find(|h| h.handle.is_some() && !h.ended && h.tid == tid)
+    }
+
+    /// The child `tid` ended: its handle is kept as its component's last
+    /// ended child, in place of the one before.
+    fn ended(&mut self, tid: u32) {
+        let Some(i) = self.held.iter().position(|h| h.handle.is_some() && !h.ended && h.tid == tid) else { return };
+        self.watched -= u32::from(self.held[i].watched);
+        self.held[i].watched = false;
+        self.held[i].ended = true;
+        let (name, len) = (self.held[i].name, self.held[i].len as usize);
+        for (j, h) in self.held.iter_mut().enumerate() {
+            if j != i && h.ended && h.of(&name[..len]) {
+                *h = Child::NONE;
             }
         }
     }
 
-    /// The child `tid` ended: its handle is let go.
-    fn release(&mut self, tid: u32) {
-        if let Some(slot) = self.held.iter_mut().find(|h| h.0 == tid) {
-            self.watched -= u32::from(slot.2);
-            *slot = (0, None, false);
+    /// Let go of the ended children of the component `image`: it started again.
+    fn forget_ended(&mut self, image: &[u8]) {
+        for h in self.held.iter_mut().filter(|h| h.ended && h.of(image)) {
+            *h = Child::NONE;
         }
     }
 }
@@ -263,7 +304,7 @@ impl Host for Kernel {
         }
         match sys::domain::spawn(&path[..n + 1], Some(&mut req)) {
             Ok(child) => {
-                self.hold(child.id, child.task);
+                self.hold(child.id, image, child.task);
                 Ok(child.id)
             }
             Err(e) => Err(-i32::from(e.code())),
@@ -273,7 +314,7 @@ impl Host for Kernel {
     fn stop(&mut self, tid: u32) {
         // The stop record names the manager's reason: a restart or a stop of a
         // dependent is a supervisor's.
-        if let Some((_, Some(handle), _)) = self.held.iter().find(|h| h.0 == tid) {
+        if let Some(handle) = self.running(tid).and_then(|c| c.handle.as_ref()) {
             let _ = sys::domain::stop(handle, sys::domain::Stop::force(sys::StopReason::SUPERVISOR));
         }
     }
@@ -308,10 +349,19 @@ impl Host for Kernel {
         line.num(e.attempt as i64);
         line.put(b"\n");
         let _ = sys::console_write(sys::STDOUT, line.bytes());
-        // Not restarted again: the kernel releases the endpoints it held for
-        // the task that ended and records the give-up.
-        if matches!(e.kind, EventKind::GiveUp | EventKind::Escalate) && e.tid != 0 {
-            let _ = sys::sup_give_up(e.tid);
+        match e.kind {
+            EventKind::Start | EventKind::Restart => self.forget_ended(e.name),
+            // Not restarted again: the kernel releases the endpoints it held
+            // for the task that ended and records the give-up.
+            EventKind::GiveUp | EventKind::Escalate if e.tid != 0 => {
+                if let Some(h) = self.held.iter_mut().find(|h| h.ended && h.tid == e.tid) {
+                    if let Some(handle) = h.handle.as_ref() {
+                        let _ = sys::sup_give_up(handle.as_ref());
+                    }
+                    *h = Child::NONE;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -379,9 +429,13 @@ static TREE: sys::Lock<Tree> = sys::Lock::new(Tree::new(Intensity {
 /// strings, more than a ring-3 stack holds).
 static PLAN: sys::Lock<Plan> = sys::Lock::new(Plan { rows: [None; MAX_COMPONENTS], n: 0, whole: false });
 
+/// The manager's handles: a static, as the tree is (two per component).
+static HOST: sys::Lock<Kernel> = sys::Lock::new(Kernel::new());
+
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
-    let mut host = Kernel::new();
+    // The one reference, for the life of the program.
+    let host = HOST.lock().leak();
     host.open_port();
     // The one reference, for the life of the program.
     let plan = PLAN.lock().leak();
@@ -412,15 +466,15 @@ fn main() -> ! {
     }
     // The one reference, for the life of the program.
     let tree = TREE.lock().leak();
-    tree.load(&rows[..plan.n], plan.whole, &mut host);
-    tree.start_all(&mut host);
+    tree.load(&rows[..plan.n], plan.whole, host);
+    tree.start_all(host);
     loop {
         // Every child that finished.
         while let Ok((task, note)) = sys::domain::reap_any(0) {
-            host.release(task.raw());
-            tree.on_exit(task.raw(), note.code(), &mut host);
+            host.ended(task.raw());
+            tree.on_exit(task.raw(), note.code(), host);
         }
-        tree.tick(&mut host);
+        tree.tick(host);
         let now = sys::vdso_now_ns();
         let until = tree.wake_at().map_or(now + POLL_NS, |t| t.clamp(now, now + POLL_NS));
         host.sleep_until(until);

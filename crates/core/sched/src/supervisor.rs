@@ -840,7 +840,8 @@ pub const MANAGER_ROWS: usize = 24;
 pub struct ManagerRow {
     /// Its topology row.
     pub row: u16,
-    /// The task that died last.
+    /// The Domain of the task that died last (its key: a handle the manager
+    /// holds to it names it after it ended).
     pub dead: u32,
     /// The manager that spawned it: the one task that may give it up.
     pub manager: u32,
@@ -863,8 +864,8 @@ impl ManagerRows {
         ManagerRows { rows: [None; MANAGER_ROWS] }
     }
 
-    /// `dead`, spawned by `manager` for `row`, died and its endpoints are
-    /// held: the deaths so far, `None` when the table is full.
+    /// The task of Domain `dead`, spawned by `manager` for `row`, died and
+    /// its endpoints are held: the deaths so far, `None` when the table is full.
     pub fn died(&mut self, row: u16, dead: u32, manager: u32) -> Option<u8> {
         let i = self.rows.iter().position(|r| r.is_some_and(|r| r.row == row))
             .or_else(|| self.rows.iter().position(Option::is_none))?;
@@ -885,8 +886,9 @@ impl ManagerRows {
         Some(r.restarts)
     }
 
-    /// The manager `caller` gives up the row whose task `dead` was: `(row,
-    /// restarts)` when `dead` is held and `caller` spawned it; the hold ends.
+    /// The manager `caller` gives up the row whose task ran in Domain `dead`:
+    /// `(row, restarts)` when that death is held and `caller` spawned it; the
+    /// hold ends.
     pub fn give_up(&mut self, caller: u32, dead: u32) -> Option<(u16, u8)> {
         if dead == 0 {
             return None;

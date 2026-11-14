@@ -224,7 +224,7 @@ family! {
     WaitError {
         /// The task has not ended yet, or not before the deadline (`TimedOut`).
         Pending = TimedOut,
-        /// Not a child of the caller, or already reaped (`NotChild`).
+        /// The handle's Domain holds no child of the caller, or it was reaped (`NotChild`).
         NotHeld = NotChild,
         /// A stop request ended the wait (`Interrupted`).
         Interrupted = Interrupted,
@@ -246,7 +246,7 @@ family! {
 family! {
     /// Scheduling a task (`SYS_SCHEDCTL`, `qos_hint`).
     SchedError {
-        /// The target is not the caller (`-1`).
+        /// The handle names another task than the caller (`-1`).
         Refused = Refused,
         /// The class is held and cannot change now, or the reservation does not fit what is admitted (`Busy`).
         Busy = Busy,

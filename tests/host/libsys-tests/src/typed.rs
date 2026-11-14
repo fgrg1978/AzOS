@@ -61,7 +61,7 @@ struct Kernel {
     answers: VecDeque<isize>,
     /// What a spawn that asks for the Domain handle finds written back.
     domain_cap: u32,
-    /// What `DOMAIN_WAIT` writes through its status pointer.
+    /// What `DOMAIN_WAIT` answers in its first reply word.
     exit_code: i32,
     closed: Vec<u32>,
     /// What `NODE_STATAT` writes through its record pointer.
@@ -148,9 +148,8 @@ pub(crate) fn invoke(handle: u32, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
     if let Some(reply) = K.with(|k| k.borrow_mut().reply.take()) {
         return (r, reply);
     }
-    if op == azos_abi::invoke::DOMAIN_WAIT && r > 0 && w[1] != 0 {
-        // SAFETY: the wrapper passed a pointer to its own `i32`.
-        unsafe { (w[1] as *mut i32).write(K.with(|k| k.borrow().exit_code)) };
+    if op == azos_abi::invoke::DOMAIN_WAIT && r > 0 {
+        return (r, [u64::from(K.with(|k| k.borrow().exit_code) as u32), 0, 0, 0]);
     }
     if op == azos_abi::invoke::NODE_STATAT && r == 0 {
         if let Some(rec) = K.with(|k| k.borrow().stat) {
@@ -301,42 +300,44 @@ mod tests {
         assert_eq!(calls()[0], (SYS_GETPID, [0; 6]));
     }
 
-    /// The wait names the child by its id and reads its exit note; a child
-    /// still running is `Pending`, one not ours `NotHeld`, and a word this ABI
-    /// does not name is kept whole (`Other`): the child is reaped either way.
+    /// The wait is an op on the child's Domain handle, whose one word is the
+    /// time, and reads the exit note from the reply word; a child still
+    /// running is `Pending`, one not ours `NotHeld`, and a word this ABI does
+    /// not name is kept whole (`Other`): the child is reaped either way. No
+    /// task id goes in.
     #[test]
-    fn a_wait_answers_the_exit_note() {
+    fn a_wait_on_a_handle_answers_the_exit_note() {
         use azos_abi::exit_note::{ExitNote, FaultKind};
-        let child = domain::Spawned { task: None, id: 12 };
+        let h = azos_abi::cap::CapHandle::pack(azos_abi::cap::ty::DOMAIN, 1, 4).as_raw();
+        let task = azos_abi::cap::CapRef::<azos_abi::cap::targets::Domain>::from_raw(h).unwrap();
         kernel(&[12, 12, 12, -(Status::TimedOut as isize), -(Status::NotChild as isize), -(Status::Interrupted as isize)]);
         set(|k| k.exit_code = 3);
-        assert_eq!(domain::wait(&child, 0), Ok(ExitNote::Exited(3)));
+        assert_eq!(domain::wait(task, 0), Ok(ExitNote::Exited(3)));
         set(|k| k.exit_code = ExitNote::Faulted(FaultKind::Segv).code());
-        assert_eq!(domain::wait(&child, 0), Ok(ExitNote::Faulted(FaultKind::Segv)));
+        assert_eq!(domain::wait(task, 0), Ok(ExitNote::Faulted(FaultKind::Segv)));
         set(|k| k.exit_code = 0x7000_0000);
-        assert_eq!(domain::wait(&child, 0), Ok(ExitNote::Other(0x7000_0000)));
-        assert_eq!(domain::wait(&child, 0), Err(WaitError::Pending));
-        assert_eq!(domain::wait(&child, 0), Err(WaitError::NotHeld));
-        assert_eq!(domain::wait(&child, azos_abi::invoke::WAIT_FOREVER), Err(WaitError::Interrupted));
+        assert_eq!(domain::wait(task, 0), Ok(ExitNote::Other(0x7000_0000)));
+        assert_eq!(domain::wait(task, 0), Err(WaitError::Pending));
+        assert_eq!(domain::wait(task, 0), Err(WaitError::NotHeld));
+        assert_eq!(domain::wait(task, azos_abi::invoke::WAIT_FOREVER), Err(WaitError::Interrupted));
         let c = calls();
-        assert_eq!((c[0].1[0], c[0].1[1], c[0].1[2]), (DOMAIN_SELF.as_raw() as u64, DOMAIN_WAIT as u64, 12));
-        assert_eq!(c[5].1[4], azos_abi::invoke::WAIT_FOREVER);
+        assert_eq!(c[0].1, [u64::from(h), DOMAIN_WAIT as u64, 0, 0, 0, 0], "the handle, the op, the time");
+        assert_eq!(c[5].1[2], azos_abi::invoke::WAIT_FOREVER);
     }
 
-    /// Any child: the id comes back with its exit note, typed; none ended is
-    /// `Pending`, and a sleeping wait with no child to end `NotHeld`. A task
-    /// waited by its id is named in `w0`.
+    /// Any child: an op on `DOMAIN_SELF` whose one word is the time; the id
+    /// comes back with its exit note, typed; none ended is `Pending`, and a
+    /// sleeping wait with no child to end `NotHeld`.
     #[test]
     fn a_reap_of_any_child_answers_its_id_and_code() {
-        kernel(&[41, -(Status::TimedOut as isize), -(Status::NotChild as isize), 41]);
+        kernel(&[41, -(Status::TimedOut as isize), -(Status::NotChild as isize)]);
         set(|k| k.exit_code = 9);
         assert_eq!(domain::reap_any(0).map(|(t, n)| (t.raw(), n)), Ok((41, azos_abi::exit_note::ExitNote::Exited(9))));
         assert_eq!(domain::reap_any(0), Err(WaitError::Pending));
-        assert_eq!(domain::reap_any(0), Err(WaitError::NotHeld));
-        assert_eq!(domain::wait_task(domain::TaskId::from_raw(41), 0), Ok(azos_abi::exit_note::ExitNote::Exited(9)));
+        assert_eq!(domain::reap_any(5), Err(WaitError::NotHeld));
         let c = calls();
-        assert_eq!((c[0].1[1], c[0].1[2]), (DOMAIN_WAIT as u64, 0));
-        assert_eq!(c[3].1[2], 41);
+        assert_eq!(c[0].1, [DOMAIN_SELF.as_raw() as u64, DOMAIN_WAIT as u64, 0, 0, 0, 0]);
+        assert_eq!(c[2].1[2], 5, "the time is the one word");
     }
 
     /// The subreaper mark is read back as a bool after each op; the op word is

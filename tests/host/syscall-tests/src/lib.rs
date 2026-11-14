@@ -511,7 +511,12 @@ pub mod ushell {
     pub fn ms_ticks(ms: u64) -> u64 { ms }
     pub fn park_until(_deadline: u64) {}
     pub fn stop_requested() -> bool { true }
-    pub fn sys_sup_give_up(_caller: u32, _dead: u64) -> i64 { REACHED }
+    /// The `(caller, Domain)` the last give-up reached the supervisor's hook with.
+    pub static GAVE_UP: std::sync::Mutex<Option<(u32, u32)>> = std::sync::Mutex::new(None);
+    pub fn sys_sup_give_up(caller: u32, dead: u32) -> i64 {
+        *GAVE_UP.lock().unwrap_or_else(|e| e.into_inner()) = Some((caller, dead));
+        REACHED
+    }
 }
 #[path = "../../../../crates/core/syscall/src/invoke.rs"]
 #[allow(dead_code)]

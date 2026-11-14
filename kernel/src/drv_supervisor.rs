@@ -758,7 +758,8 @@ fn flush_child_records() {
 /// are held for the manager's restart.
 pub(crate) fn manager_child_died(tid: u32) {
     let (row, manager) = (row_of_task(tid), azos_sched::scheduler::managed_by(tid).unwrap_or(0));
-    let deaths = azos_sched::supervisor::sup_manager_child_died(row, tid, manager).unwrap_or(0);
+    let domain = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
+    let deaths = azos_sched::supervisor::sup_manager_child_died(row, domain, manager).unwrap_or(0);
     defer_record(SUP_ACTION_CHILD_DIED, row, deaths);
 }
 
@@ -772,9 +773,10 @@ pub(crate) fn manager_child_started(tid: u32) {
 }
 
 /// `DOMAIN_SUP_GIVE_UP`: the manager `caller` will not restart the row whose
-/// task `dead` was. Its held endpoints are released (a call on them answers
-/// `Stale` from now on) and the give-up is recorded. 0, or `NotFound` when
-/// `dead` holds nothing the caller spawned.
+/// task ran in Domain `dead` (the key of the handle the call named). Its held
+/// endpoints are released (a call on them answers `Stale` from now on) and the
+/// give-up is recorded. 0, or `NotFound` when that Domain's task holds nothing
+/// the caller spawned.
 pub(crate) fn manager_gives_up(caller: u32, dead: u32) -> i64 {
     let Some((row, restarts)) = azos_sched::supervisor::sup_manager_gives_up(caller, dead) else {
         return azos_abi::error::Status::NotFound.to_syscall_ret();
