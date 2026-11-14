@@ -22,6 +22,15 @@ impl ArchPlatform for Aarch64 {
     fn image_to_phys(&self, va: usize) -> usize {
         crate::mmu::kaslr::image_phys(va as u64) as usize
     }
+    const ELF_MACHINE: u16 = 0xb7;
+    #[inline(always)]
+    fn syscall_resume_pc(&self, trap_pc: u64) -> u64 {
+        trap_pc
+    }
+    #[inline(always)]
+    fn user_tls_base_ok(&self, _base: u64) -> bool {
+        true
+    }
     /// Nothing: `TLBI ...IS` reaches every PE without a scan.
     #[inline]
     fn tlb_join(&self, _cpu: usize) {}

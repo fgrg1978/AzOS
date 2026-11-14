@@ -212,6 +212,20 @@ pub trait ArchPlatform: Send + Sync {
     /// an INIT) say CPU `cpu` is stopped?
     fn cpu_confirm_stopped(&self, cpu: usize) -> bool;
 
+    /// The ELF `e_machine` of the images this kernel runs: `EM_RISCV` (0xf3),
+    /// `EM_AARCH64` (0xb7), `EM_X86_64` (0x3e).
+    const ELF_MACHINE: u16;
+
+    /// The user PC a syscall returns to, from the PC its trap recorded:
+    /// riscv64 `sepc` is the `ecall` itself (+4); aarch64 `ELR_EL1` and
+    /// x86_64 `RCX` are already past the instruction.
+    fn syscall_resume_pc(&self, trap_pc: u64) -> u64;
+
+    /// Can `base` become a thread's thread pointer without faulting the
+    /// kernel when it is loaded? Only x86_64 refuses one: `wrmsr` of a
+    /// non-canonical FS base is a #GP.
+    fn user_tls_base_ok(&self, base: u64) -> bool;
+
     /// RAII window during which the kernel may touch user memory (riscv64
     /// `sstatus.SUM`, aarch64 `PSTATE.PAN` clear, x86 `stac`/`clac`).
     type UserAccess;

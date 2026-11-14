@@ -168,12 +168,8 @@ const fn seg_limits() -> elf_bounds::SegLimits {
 /// seccomp image binding, so a host build expects EM_RISCV. A "matches
 /// neither ISA" value turned that test's real machine-check pass into a
 /// rejection before the loader got to the check the test is about.
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-const EXPECTED_MACHINE: u16 = elf_bounds::EM_AARCH64;
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-const EXPECTED_MACHINE: u16 = elf_bounds::EM_X86_64;
-#[cfg(not(all(any(target_arch = "aarch64", target_arch = "x86_64"), target_os = "none")))]
-const EXPECTED_MACHINE: u16 = elf_bounds::EM_RISCV;
+const EXPECTED_MACHINE: u16 = <azos_arch::ArchImpl as ArchPlatform>::ELF_MACHINE;
+const _: () = assert!(matches!(EXPECTED_MACHINE, elf_bounds::EM_RISCV | elf_bounds::EM_AARCH64 | elf_bounds::EM_X86_64));
 
 /// Everything the header walk is told ([`elf_bounds::ImageParams`]).
 fn image_params() -> elf_bounds::ImageParams {
@@ -1986,19 +1982,7 @@ pub fn copy_cstr_from_user(dst: &mut [u8], user_ptr: usize) -> Option<usize> {
 /// implementation to expose it until now.
 #[inline]
 fn child_resume_pc(sepc: u64) -> u64 {
-    #[cfg(target_arch = "riscv64")]
-    { sepc + 4 }
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    { sepc }
-    // x86_64: `syscall` leaves RIP (RCX) past itself, like aarch64's ELR.
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    { sepc }
-    #[cfg(not(any(
-        target_arch = "riscv64",
-        all(target_arch = "aarch64", target_os = "none"),
-        all(target_arch = "x86_64", target_os = "none"),
-    )))]
-    { sepc + 4 }
+    ARCH.syscall_resume_pc(sepc)
 }
 
 // ── Fork-refusal diagnostics ────────────────────────────────────────────
@@ -2496,10 +2480,7 @@ pub fn thread_create_impl(
     }
     // x86_64: the thread pointer is written to IA32_FS_BASE at the thread's
     // first entry, and `wrmsr` of a non-canonical value is a #GP in the kernel.
-    // arch-only: a non-canonical FS base faults on `wrmsr`; no other ISA has
-    // a thread-pointer write that can fault in the kernel.
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    if tls.is_some_and(|t| !azos_arch::cpu::is_user_tls_base(t)) {
+    if tls.is_some_and(|t| !ARCH.user_tls_base_ok(t)) {
         return -1;
     }
     let Some(me_idx) = crate::scheduler::current_slot() else { return -1 };
