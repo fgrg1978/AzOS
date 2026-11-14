@@ -14,6 +14,11 @@ use azos_abi::ushell::{SpawnReq, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_DOMAIN_CAP_OFFSET
 
 pub(crate) use crate::libsys::{below_root, has_nul};
 
+/// The place a process without a startup block starts at.
+pub(crate) fn start_place() -> &'static [u8] {
+    b"/"
+}
+
 #[allow(dead_code)]
 #[path = "../../../../crates/core/libsys/src/caps.rs"]
 pub mod caps;
@@ -572,6 +577,28 @@ mod tests {
         assert_eq!(calls()[0].1[..3], [root as u64, azos_abi::invoke::NODE_OPENAT as u64, path[1..].as_ptr() as u64]);
         drop(f);
         assert_eq!(closed(), vec![word::<targets::File>(3)], "the file closes, the root does not");
+    }
+
+    /// **A program's place is a path beneath the directory it holds.** A
+    /// path resolved against the place is named beneath the directory, `/`
+    /// as the directory itself, and an open goes to the directory's word:
+    /// the place gives no authority, the handle does.
+    ///
+    /// **Canary.** `place-root-unnamed-canary`: `/` is named by the empty
+    /// name, which the kernel refuses.
+    #[test]
+    fn a_place_names_paths_beneath_its_directory() {
+        use azos_abi::fs::OpenFlags;
+        let d = azos_abi::cap::CapRef::<targets::Dir>::from_raw(word::<targets::Dir>(5)).unwrap();
+        let here = fs::Here { dir: d, at: b"/fat/logs" };
+        assert_eq!(here.name(b"/fat/logs/A.TXT\0"), b"fat/logs/A.TXT\0");
+        assert_eq!(here.name(b"/\0"), b".\0", "the directory itself");
+        assert_eq!(here.name(b"//\0"), b".\0");
+        let file = word::<targets::File>(9);
+        kernel(&[file as isize]);
+        let f = fs::open_at(here.dir, here.name(b"/fat/logs/A.TXT\0"), OpenFlags::READ).expect("opened");
+        assert_eq!(calls()[0].1[..2], [d.raw() as u64, azos_abi::invoke::NODE_OPENAT as u64]);
+        drop(f);
     }
 
     /// **A file is read, written and synced through its own handle**, the

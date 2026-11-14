@@ -56,13 +56,49 @@ pub fn root() -> Result<CapRef<'static, Dir>, FsError> {
     }
 }
 
+/// Where a program's relative names are looked up: a directory it holds and
+/// the place beneath it, as a path from it (`/` is the directory itself). A
+/// program resolves a relative name against `at` and opens the result
+/// beneath `dir` ([`below_root`](super::below_root) turns it into the name):
+/// the place is only a name, the authority is the handle, and the kernel
+/// refuses whatever would climb out of `dir`. There is no working directory
+/// in the kernel or in this library to change: a program that moves keeps
+/// its own `Here`.
+#[derive(Clone, Copy)]
+pub struct Here {
+    pub dir: CapRef<'static, Dir>,
+    pub at: &'static [u8],
+}
+
+/// The place the spawner started this program at: the root directory
+/// ([`root`]) and the path its spawn request named beneath it, `/` without
+/// one. `NotFound` when the row grants no root.
+#[inline]
+pub fn here() -> Result<Here, FsError> {
+    Ok(Here { dir: root()?, at: super::start_place() })
+}
+
+impl Here {
+    /// The name beneath [`dir`](Here::dir) of the NUL-terminated `path`, a
+    /// path from it (`.` for `/` itself): what the `*_at` calls take.
+    #[inline(always)]
+    pub fn name<'p>(&self, path: &'p [u8]) -> &'p [u8] {
+        beneath(path)
+    }
+}
+
+#[inline(always)]
+fn beneath(path: &[u8]) -> &[u8] {
+    let name = below_root(path);
+    if name.first() == Some(&0) && !cfg!(feature = "place-root-unnamed-canary") { b".\0" } else { name }
+}
+
 /// The root directory and the name of the absolute, NUL-terminated `path`
 /// beneath it (`.` for `/` itself). Nothing is resolved here: a `..` that
 /// would climb above the root is the kernel's to refuse.
 #[inline(always)]
 pub fn beneath_root(path: &[u8]) -> Result<(CapRef<'static, Dir>, &[u8]), FsError> {
-    let name = below_root(path);
-    Ok((root()?, if name.first() == Some(&0) { b".\0" } else { name }))
+    Ok((root()?, beneath(path)))
 }
 
 /// Open `name` beneath `dir` (`NODE_OPENAT`). `READ` and `WRITE` set the

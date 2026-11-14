@@ -2469,9 +2469,9 @@ pub fn env_at(i: usize) -> Option<&'static [u8]> {
     cstr_at(startup_blob(b.env, b.env_bytes), i)
 }
 
-/// The working directory the spawner gave, `/` if none. The kernel keeps no
-/// working directory: a program makes its paths absolute against this.
-pub fn cwd() -> &'static [u8] {
+/// The place the spawner started this process at, as a path beneath its root
+/// directory, `/` if none ([`fs::here`]).
+pub(crate) fn start_place() -> &'static [u8] {
     match proc_state().startup {
         Some(b) if b.cwd != 0 => startup_blob(b.cwd, b.cwd_bytes),
         _ => b"/",

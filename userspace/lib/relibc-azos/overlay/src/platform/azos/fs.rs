@@ -72,9 +72,11 @@ const CHUNK: usize = azos_libsys::IO_MAX_BYTES;
 static CWD: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 static UMASK: AtomicU32 = AtomicU32::new(0o022);
 
-/// The working directory: what the spawner gave, `/` without one.
+/// The working directory: where the spawner placed the program beneath its
+/// root directory (`azos_libsys::fs::here`), `/` without a place. A POSIX
+/// path is a path beneath that root.
 fn cwd() -> Vec<u8> {
-    CWD.lock().get_or_insert_with(|| azos_libsys::cwd().to_vec()).clone()
+    CWD.lock().get_or_insert_with(|| azos_libsys::fs::here().map_or(b"/".to_vec(), |h| h.at.to_vec())).clone()
 }
 
 /// `path` made absolute and lexically normal, NUL-terminated.

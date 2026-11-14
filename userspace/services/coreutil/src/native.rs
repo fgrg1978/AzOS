@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `azos_coreutils::host::Host` on libsys: files and directories beneath the
-//! row's root `Cap<Dir>` (a path is made absolute against the working
-//! directory by the tool, then named below the root here), standard input and
+//! directory the spawner placed this task in (`fs::here`: a path is made
+//! absolute against the place by the tool, then named below the directory
+//! here), standard input and
 //! output through the roles the shell lent this task (`In`, `Out`, `Log`).
 
 use azos_abi::syscall_nr::STATFS_BYTES;
@@ -25,7 +26,7 @@ const FS_TMPFS: u32 = 2;
 const FS_AZVOL: u32 = 4;
 
 pub struct Native {
-    root: Option<CapRef<'static, Dir>>,
+    here: Option<sys::fs::Here>,
     out: [u8; 512],
     n: usize,
 }
@@ -70,11 +71,11 @@ fn below<'a>(path: &[u8], buf: &'a mut [u8; PATH_MAX + 2]) -> &'a [u8] {
 
 impl Native {
     pub fn new() -> Native {
-        Native { root: sys::fs::root().ok(), out: [0; 512], n: 0 }
+        Native { here: sys::fs::here().ok(), out: [0; 512], n: 0 }
     }
 
     fn root(&self) -> Result<CapRef<'static, Dir>, Error> {
-        self.root.ok_or(Error::NotFound)
+        self.here.map(|h| h.dir).ok_or(Error::NotFound)
     }
 
     /// Write out what standard output holds.
@@ -88,7 +89,7 @@ impl Host for Native {
     type File = Cap<File>;
 
     fn cwd(&self) -> &[u8] {
-        sys::cwd()
+        self.here.map_or(b"/", |h| h.at)
     }
 
     fn env(&self, i: usize) -> Option<&[u8]> {

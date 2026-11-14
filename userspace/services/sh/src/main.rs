@@ -1334,8 +1334,11 @@ static SHELL: sys::Lock<Shell> = sys::Lock::new(Shell {
 fn main() -> ! {
     // The one reference, for the life of the program.
     let sh = SHELL.lock().leak();
-    sh.root = sys::fs::root().ok();
-    let start = sys::cwd();
+    // Where the spawner placed the shell: the directory every path opens
+    // beneath, and the place in it `cd` starts from.
+    let here = sys::fs::here().ok();
+    sh.root = here.map(|h| h.dir);
+    let start = here.map_or(&b"/"[..], |h| h.at);
     sh.cwd[..start.len()].copy_from_slice(start);
     sh.cwd_len = start.len();
     let _ = sh.env.set(b"PATH", path::DEFAULT_PATH);

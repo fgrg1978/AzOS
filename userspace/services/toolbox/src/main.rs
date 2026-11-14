@@ -103,9 +103,15 @@ fn fail(what: &[u8], why: &[u8]) {
     let _ = put(Role::Log, b"\n");
 }
 
-/// `p` made absolute against the working directory, NUL-terminated.
+/// The place this task was started at (`fs::here`), `/` without a directory.
+fn place() -> &'static [u8] {
+    sys::fs::here().map_or(b"/", |h| h.at)
+}
+
+/// `p` made absolute against the place this task was started at
+/// (`fs::here`), NUL-terminated: the path beneath its directory.
 fn absolute(p: &[u8], out: &mut [u8; PATH_MAX + 1]) -> Option<usize> {
-    let path = azos_coreutils::path::PathBuf::resolve(sys::cwd(), p).ok()?;
+    let path = azos_coreutils::path::PathBuf::resolve(place(), p).ok()?;
     let b = path.as_bytes();
     out[..b.len()].copy_from_slice(b);
     out[b.len()] = 0;
@@ -391,8 +397,9 @@ fn cat() -> i32 {
     if sys::argc() < 2 {
         return copy_input();
     }
-    // The directory every name is opened beneath: the row's root `Cap<Dir>`.
-    let Ok(root) = sys::fs::root() else {
+    // The directory every name is opened beneath: the one this task was
+    // placed in.
+    let Ok(here) = sys::fs::here() else {
         fail(b"cat", b"no root directory granted");
         return 1;
     };
@@ -405,7 +412,7 @@ fn cat() -> i32 {
             st = 1;
             continue;
         };
-        let Ok(file) = sys::fs::open_at(root, sys::below_root(&p[..n + 1]), sys::OpenFlags::READ) else {
+        let Ok(file) = sys::fs::open_at(here.dir, here.name(&p[..n + 1]), sys::OpenFlags::READ) else {
             fail(a, b"no such file");
             st = 1;
             continue;
@@ -445,7 +452,8 @@ fn ls() -> i32 {
     let mut p = [0u8; PATH_MAX + 1];
     let Some(n) = absolute(target, &mut p) else { return 1 };
     let mut idx = 0u32;
-    let Ok((root, dir)) = sys::fs::beneath_root(&p[..n + 1]) else { return 1 };
+    let Ok(here) = sys::fs::here() else { return 1 };
+    let (root, dir) = (here.dir, here.name(&p[..n + 1]));
     loop {
         let mut nm = [0u8; sys::READDIR_NAME_BYTES];
         let Ok(Some(entry)) = sys::fs::readdir_at(root, dir, idx, &mut nm) else { break };
@@ -531,7 +539,7 @@ fn args() -> i32 {
         i += 1;
     }
     let _ = put(Role::Out, b"cwd=");
-    let _ = put(Role::Out, sys::cwd());
+    let _ = put(Role::Out, place());
     let _ = put(Role::Out, b"\n");
     0
 }

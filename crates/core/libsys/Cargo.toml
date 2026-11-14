@@ -44,3 +44,6 @@ call-slot-window-canary = []
 # Canary of the anonymous map, never in a build (`libsys-tests` enables it): a
 # placed mapping is asked for without `EXACT`, so the kernel places it anywhere.
 anon-exact-dropped-canary = []
+# Canary of a program's place, never in a build (`libsys-tests` enables it): the
+# directory itself is named by an empty name, which the kernel refuses.
+place-root-unnamed-canary = []
