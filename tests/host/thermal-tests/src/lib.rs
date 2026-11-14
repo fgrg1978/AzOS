@@ -1417,11 +1417,12 @@ mod jh7110 {
         SfcTemp::new(&bus, &bus).start();
         assert_eq!(*bus.ops.borrow(), ["w0x2", "w0x0", "w0x1", "w0x5"]);
         // Reset held, then the 50 us after PD falls (the 2nd write) before
-        // RSTN rises, then reset released before RUN.
+        // RSTN rises, then reset released before RUN. A wait of `n` us reads
+        // the clock `n + 1` times, one of them at its start.
         let at = bus.at_us.borrow();
         let gaps: Vec<u64> = at.windows(2).map(|w| w[1] - w[0]).collect();
-        assert!(gaps[0] >= RESET_US as u64 && gaps[2] >= RESET_US as u64, "{gaps:?}");
-        assert!(gaps[1] >= POWER_UP_US as u64, "{gaps:?}");
+        assert!(gaps[0] > RESET_US as u64 && gaps[2] > RESET_US as u64, "{gaps:?}");
+        assert!(gaps[1] > POWER_UP_US as u64, "{gaps:?}");
         assert!(POWER_UP_US >= 50);
     }
 
