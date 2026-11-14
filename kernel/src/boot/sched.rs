@@ -104,9 +104,10 @@ static TASK_HOOKS: azos_sched::TaskHooks = azos_sched::TaskHooks {
     // leader's identity; what is kept per pool slot outside `azos_sched`
     // moves with it.
     identity: task_identity_moved,
-    // The admin task list; it writes nothing until the tree is published.
+    // The admin task list; it writes nothing until the tree is published,
+    // and with no admin pages there is no list.
     #[cfg(feature = "inspect")]
-    view: Some(super::inspect::task_changed),
+    view: azos_sched::view_hook(azos_limits::INSPECT_ADMIN_PAGES as usize, super::inspect::task_changed),
     #[cfg(not(feature = "inspect"))]
     view: None,
     // What must wait for the dying task's address space to go: the driver

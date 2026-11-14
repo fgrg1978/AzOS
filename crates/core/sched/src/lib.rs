@@ -26,7 +26,7 @@ pub mod wake_list;
 pub mod scheduler;
 /// The lifecycle hooks the kernel installs once ([`TaskHooks`]).
 mod task_hooks;
-pub use task_hooks::{install_task_hooks, TaskHooks};
+pub use task_hooks::{install_task_hooks, view_hook, TaskHooks};
 /// ASIDs with generations; the switch-time TLB keep/flush decision.
 pub mod asid;
 /// The resource-partition tag follows the task: the per-hart cache and the

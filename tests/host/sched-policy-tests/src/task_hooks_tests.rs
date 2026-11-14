@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::task_hooks::{self, install_task_hooks, TaskHooks};
+use crate::task_hooks::{self, install_task_hooks, view_hook, TaskHooks};
 
 static CALLS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
 
@@ -10,14 +10,23 @@ fn calls() -> [u32; 6] {
     core::array::from_fn(|i| CALLS[i].load(Ordering::Relaxed))
 }
 
-static HOOKS: TaskHooks = TaskHooks {
-    exit: |tid| CALLS[0].store(tid, Ordering::Relaxed),
-    exec: |tid, _| CALLS[1].store(tid, Ordering::Relaxed),
-    identity: |from, to, tid| CALLS[2].store(tid + from as u32 + to as u32, Ordering::Relaxed),
-    view: Some(|idx| CALLS[3].store(idx as u32, Ordering::Relaxed)),
-    exit_late: |tid| CALLS[4].store(tid, Ordering::Relaxed),
-    fork: |parent, child| CALLS[5].store(parent * 100 + child, Ordering::Relaxed),
-};
+fn view(idx: usize) {
+    CALLS[3].store(idx as u32, Ordering::Relaxed);
+}
+
+const fn hooks(view: Option<fn(usize)>) -> TaskHooks {
+    TaskHooks {
+        exit: |tid| CALLS[0].store(tid, Ordering::Relaxed),
+        exec: |tid, _| CALLS[1].store(tid, Ordering::Relaxed),
+        identity: |from, to, tid| CALLS[2].store(tid + from as u32 + to as u32, Ordering::Relaxed),
+        view,
+        exit_late: |tid| CALLS[4].store(tid, Ordering::Relaxed),
+        fork: |parent, child| CALLS[5].store(parent * 100 + child, Ordering::Relaxed),
+    }
+}
+
+static NO_VIEW: TaskHooks = hooks(None);
+static HOOKS: TaskHooks = hooks(Some(view));
 
 fn fire() {
     task_hooks::exit(11);
@@ -33,7 +42,16 @@ fn fire() {
 fn every_lifecycle_point_reaches_its_hook_after_the_install() {
     fire();
     assert_eq!(calls(), [0; 6], "a lifecycle point reached a hook before the install");
+    install_task_hooks(&NO_VIEW);
+    fire();
+    assert_eq!(calls(), [11, 12, 13, 0, 15, 106], "a lifecycle point did not reach its hook, or a view hook ran with none installed");
     install_task_hooks(&HOOKS);
     fire();
     assert_eq!(calls(), [11, 12, 13, 14, 15, 106], "a lifecycle point did not reach its hook");
+}
+
+#[test]
+fn the_view_hook_follows_the_admin_pages() {
+    assert!(view_hook(0, view).is_none(), "a kernel with no admin pages installs a view hook");
+    assert!(view_hook(16, view).is_some(), "a kernel with admin pages installs no view hook");
 }

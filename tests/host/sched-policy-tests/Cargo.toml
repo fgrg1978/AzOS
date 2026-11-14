@@ -35,6 +35,9 @@ eevdf-noclamp-canary = []
 # `task_hooks.rs`: the install leaves the fork hook unset;
 # `every_lifecycle_point_reaches_its_hook_after_the_install` must go red.
 task-hook-unset-canary = []
+# `task_hooks.rs`: the view hook is installed with no admin pages;
+# `the_view_hook_follows_the_admin_pages` must go red.
+view-hook-always-canary = []
 eevdf-nowake-canary = []
 # Canary of `sc.rs`: the real-time classes get the fair class's timer slack;
 # `qos_timer_slack_is_fair_class_only` must go red.

@@ -60,6 +60,13 @@ static SLOTS: Slots = Slots {
     fork: Hook::new("TaskHooks::fork"),
 };
 
+/// The view hook a kernel installs: none when its task list has no pages
+/// (`admin_pages == 0`), so a kernel with nothing to publish pays no call at
+/// each change of a slot.
+pub const fn view_hook(admin_pages: usize, f: fn(usize)) -> Option<fn(usize)> {
+    if admin_pages == 0 && !cfg!(feature = "view-hook-always-canary") { None } else { Some(f) }
+}
+
 /// Install the lifecycle hooks. Once, during boot, before the seal.
 pub fn install_task_hooks(h: &'static TaskHooks) {
     SLOTS.exit.set(h.exit);
