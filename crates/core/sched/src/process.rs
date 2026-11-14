@@ -143,12 +143,10 @@ const _: () = assert!(azos_limits::LX_MODULE_WINDOW_SIZE > 0 && azos_limits::LX_
 const _: () = assert!(LX_WINDOW_END <= vdso::VDSO_USER_BASE);
 const _: () = assert!(LX_WINDOW_END - vmm::USER_GUARD_LIMIT <= 1 << 27);
 
-/// Pure `PT_LOAD` bounds checks, in their own file only so the host test
-/// runner (`tests/host/sched-wake-tests`) can compile them — the rest of this
-/// module cannot leave the target. Declared here rather than in `lib.rs` to
-/// keep it plainly a part of the loader.
-#[path = "elf_bounds.rs"]
-pub mod elf_bounds;
+/// Pure `PT_LOAD` bounds checks: the loader's facts crate, which the host
+/// suites and the fuzz target build as is; the rest of this module cannot
+/// leave the target.
+pub use azos_image::elf_bounds;
 
 /// The address limits `elf_bounds` enforces, taken from their real
 /// definitions. This is the only place they are named together; `elf_bounds`

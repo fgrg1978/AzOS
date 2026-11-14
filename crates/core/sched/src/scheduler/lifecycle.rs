@@ -2539,7 +2539,7 @@ pub static EXIT_NOTICE_REFUSALS: AtomicU32 = AtomicU32::new(0);
 /// Pure `EXIT_NOTE` insertion/orphan-eviction logic, in its own file only
 /// so the host test runner (`tests/host/sched-wake-tests`) can compile it —
 /// the rest of this module cannot leave the target. Same pattern as
-/// `process::elf_bounds` / `smp::hart_set`.
+/// `smp::hart_set`.
 #[path = "../exit_note.rs"]
 pub mod exit_note;
 

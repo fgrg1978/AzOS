@@ -1637,8 +1637,7 @@ mod tests {
 //   * `wake_harts` itself: the SBI call and `current_cpu_id()`. Only the
 //     accounting it feeds is here — but the accounting *was* the bug.
 
-#[path = "../../../../crates/core/sched/src/elf_bounds.rs"]
-pub mod elf_bounds;
+pub use azos_image::elf_bounds;
 
 #[path = "../../../../crates/core/sched/src/hart_set.rs"]
 pub mod hart_set;

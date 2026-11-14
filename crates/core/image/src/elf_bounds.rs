@@ -2,14 +2,14 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Pure bounds checks for the `PT_LOAD` headers of a ring-3 ELF image.
 //!
-//! Split out of `process.rs` for one reason: `process.rs` cannot be built for
-//! the host (PTE flags, the physical allocator, inline assembly), so **not one
-//! of these bounds was ever unit-tested**. Every rejection below fires only on
+//! Apart from `process.rs` (the scheduler's loader) for one reason: that file
+//! cannot be built for the host (PTE flags, the physical allocator, inline
+//! assembly), so these bounds could not be unit-tested there. Every rejection below fires only on
 //! a malformed or hostile image — exactly the class that a QEMU boot of a
 //! well-formed binary never exercises, so "it boots" was never evidence that
 //! any of them worked. This module has no dependencies at all, which is what
-//! lets `tests/host/sched-wake-tests` compile it verbatim (`#[path]`) and probe
-//! the edges directly.
+//! lets `tests/host/sched-wake-tests` and the fuzz target build it as is and
+//! probe the edges directly.
 //!
 //! `process.rs` **calls** this; it does not keep a copy. The three limits
 //! arrive in [`SegLimits`] from their real single-source definitions

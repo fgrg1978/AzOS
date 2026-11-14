@@ -96,7 +96,7 @@ pub(crate) fn ncpu() -> usize {
 /// 3a), in its own file only so the host test runner
 /// (`tests/host/sched-wake-tests`) can compile it — the rest of this module
 /// cannot leave the target. Same pattern as `exit_note` / `tid_alloc` /
-/// `process::elf_bounds` / `smp::hart_set`.
+/// `smp::hart_set`.
 #[path = "../resident_histogram.rs"]
 pub mod resident_histogram;
 
@@ -569,7 +569,7 @@ static TID_HAS_WRAPPED: core::sync::atomic::AtomicBool =
 /// Pure candidate-search logic behind [`alloc_tid`], in its own file only
 /// so the host test runner (`tests/host/sched-wake-tests`) can compile it —
 /// the rest of this module cannot leave the target. Same pattern as
-/// `exit_note` / `process::elf_bounds` / `smp::hart_set`.
+/// `exit_note` / `smp::hart_set`.
 #[path = "../tid_alloc.rs"]
 pub mod tid_alloc;
 

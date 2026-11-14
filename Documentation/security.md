@@ -18,7 +18,7 @@ every refusal here produces.
 | Crypto primitives | `crates/core/crypto/src` |
 | Entropy, TPM | `crates/core/crypto/src/entropy.rs`, `kernel/src/boot/entropy.rs`, `crates/drivers/tpm/src`, `kernel/src/boot/tpm.rs` |
 | Node identity, link keys | `crates/core/crypto/src/dice.rs`, `crates/core/syscall/src/link_key.rs`, `crates/core/crypto/src/secure_channel.rs`, `userspace/lib/rpc/src/chan.rs` |
-| Memory protection, DMA | `crates/core/mm/src/wx.rs`, `kernel/src/boot/early.rs`, `crates/core/sched/src/elf_bounds.rs`, `kernel/src/boot/dma.rs` |
+| Memory protection, DMA | `crates/core/mm/src/wx.rs`, `kernel/src/boot/early.rs`, `crates/core/image/src/elf_bounds.rs`, `kernel/src/boot/dma.rs` |
 
 Several of the checks below are build options, and the defaults differ by
 build type. `BUILD_TYPE` is `DEV` on `BOARD_QEMU` and `RELEASE` on every other
@@ -417,7 +417,7 @@ of a KASLR build.
 
 Source: `crates/core/mm/src/wx.rs`, `crates/core/mm/src/vmm.rs`,
 `crates/core/mm/src/text_poke.rs`, `kernel/src/boot/early.rs`,
-`crates/core/sched/src/elf_bounds.rs`, `crates/core/syscall/src/handlers.rs`,
+`crates/core/image/src/elf_bounds.rs`, `crates/core/syscall/src/handlers.rs`,
 `crates/core/mm/src/slab.rs`, `crates/core/mm/src/buddy.rs`,
 `config/arch/Kconfig.isa`, `config/subsys/Kconfig.topology`.
 

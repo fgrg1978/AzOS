@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! libFuzzer target: the ELF loader's header walk and per-segment checks.
 //!
-//! **What is real.** `elf_bounds.rs` (`crates/core/sched/src/`) is pulled in
-//! unchanged (`#[path]`, like `tests/host/sched-wake-tests`), and it holds
+//! **What is real.** `elf_bounds.rs` (`crates/core/image/src/`) is pulled in
+//! unchanged (`#[path]`), and it holds
 //! everything `load_elf_into` (`process.rs`) decides from an image's bytes:
 //! `parse_header`, the program-header walk `SegWalk` (segment bounds, page
 //! sharing, the executable-headers rule, the entry point, the ABI note and the
@@ -23,7 +23,7 @@
 #![no_main]
 
 #[allow(dead_code)]
-#[path = "../../../../crates/core/sched/src/elf_bounds.rs"]
+#[path = "../../../../crates/core/image/src/elf_bounds.rs"]
 mod elf_bounds;
 
 use elf_bounds::{entry_align, fill_runs, page_copy, page_up, parse_header, ImageParams, PageCopy, SegLimits, SegWalk, EM_AARCH64, EM_RISCV, EM_X86_64};

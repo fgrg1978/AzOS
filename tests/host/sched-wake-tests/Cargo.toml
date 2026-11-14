@@ -18,6 +18,7 @@ azos_chaos = { path = "../../../crates/core/chaos" }
 # of its own, so it compiles for the host unchanged.
 azos_limits = { path = "../../../crates/core/limits" }
 azos_sched_core = { path = "../../../crates/core/sched-core" }
+azos_image = { path = "../../../crates/core/image" }
 
 # Host stand-in for the K-C29 preemption mechanism. `wait.rs`'s
 # `task_block_outcome` names `azos_sync::preempt::depth()` and
@@ -100,11 +101,11 @@ rt-dl-cap-canary = ["azos_sched_core/rt-dl-cap-canary"]
 forced-seal-skip-canary = []
 # `elf_bounds.rs` (pulled by path): the gate's canary build accepts a page
 # shared by segments mapped differently, and `elf_bounds_tests` must fail.
-elf-mixed-page-canary = []
-elf-machine-canary = []
-elf-entry-align-canary = []
-elf-page-copy-canary = []
-elf-fill-canary = []
+elf-mixed-page-canary = ["azos_image/elf-mixed-page-canary"]
+elf-machine-canary = ["azos_image/elf-machine-canary"]
+elf-entry-align-canary = ["azos_image/elf-entry-align-canary"]
+elf-page-copy-canary = ["azos_image/elf-page-copy-canary"]
+elf-fill-canary = ["azos_image/elf-fill-canary"]
 # `task.rs`'s `sched_word::fast_claim`: the canary build trusts the read
 # before the CAS, and `fast_claim_sees_a_save_begun_after_its_check` must fail.
 state-gen-canary = []

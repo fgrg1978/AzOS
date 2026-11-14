@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! What the image loader needs about a static ELF image, for every image the
-//! kernel starts, native or Linux: where its program headers land
-//! ([`image_aux`]) and the initial stack its `_start` reads (argc, argv, envp,
-//! the auxiliary vector: [`layout_initial_stack`]). Pure, so a kernel with no
-//! personality keeps it and `tests/host/linux-abi-tests` checks it on the host.
+//! kernel starts, native or Linux: the bounds of its headers and segments
+//! ([`elf_bounds`]), where its program headers land ([`image_aux`]) and the
+//! initial stack its `_start` reads (argc, argv, envp, the auxiliary vector:
+//! [`layout_initial_stack`]). Pure, so a kernel with no personality keeps it
+//! and the host suites check it.
 #![no_std]
 #![forbid(unsafe_code)]
+
+pub mod elf_bounds;
 
 /// Auxiliary-vector keys the initial stack carries.
 pub mod at {

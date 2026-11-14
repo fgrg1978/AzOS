@@ -587,7 +587,7 @@ smaller. The header sits in the
 program header table, inside the first `STREAM_HDR_BYTES` of a streamed image,
 which an ELF note in the middle of the file would not.
 
-Source: `crates/core/sched/src/process.rs`, `crates/core/sched/src/elf_bounds.rs`,
+Source: `crates/core/sched/src/process.rs`, `crates/core/image/src/elf_bounds.rs`,
 `tools/lint/user_stacks.py`, `config/limits/Kconfig.limits`.
 
 ## Kept image frames
