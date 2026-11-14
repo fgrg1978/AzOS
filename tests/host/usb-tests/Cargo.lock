@@ -54,6 +54,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_drvkit"
+version = "0.1.0"
+
+[[package]]
 name = "azos_fuzz_replay"
 version = "0.1.0"
 
@@ -114,6 +118,7 @@ dependencies = [
  "azos_devif",
  "azos_dma",
  "azos_drv_api",
+ "azos_drvkit",
  "azos_idl",
  "azos_inspect",
  "azos_limits",
