@@ -37,6 +37,9 @@ azos_common = { path = "../../../../../crates/core/common" }
 pledge-per-tid-canary = []
 # Pulled-in supervisor.rs declares it (Kconfig DRIVER_SWAP): the table's swap requests.
 driver-swap = []
+# `filter.rs` (pulled in) carries the task's personality state word only with
+# a stateful personality built (azos_sched's `personality-state`); never on here.
+personality-state = []
 # Canary (host row, sched-wake-tests): an exec admits its image without counting what the objects keep.
 exec-admit-ignores-objects-canary = []
 domain-cap-no-gen-check-canary = []
