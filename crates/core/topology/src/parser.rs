@@ -90,10 +90,10 @@ pub enum ParseError {
     /// `format = N` with N above [`CAPS_FORMAT_MAX`]: a major this reader
     /// does not read, refused at its line, before any row is decoded.
     FormatTooNew(FormatError),
-    /// A key this parser does not know, in a file of a newer minor of its
-    /// major, that may carry authority (`key_may_carry_authority`): it is
-    /// refused, never skipped.
-    UnknownAuthority,
+    /// A key this parser does not know with the [`OPT_PREFIX`] mark, in a
+    /// file of a newer minor, whose value is not one plain scalar: a reader
+    /// that drops it cannot tell what it held.
+    OptNotScalar,
     /// A key that exists only from a later format (see
     /// [`CAPS_FORMAT_MAX`]) in a file that did not declare it: the writer
     /// and this reader would not agree on what the file says.
@@ -137,13 +137,17 @@ pub enum ParseError {
 pub const CAPS_FORMAT_MAX: u8 = 9;
 
 /// The minor of [`CAPS_FORMAT_MAX`] this parser reads: `format_minor = N`
-/// after the `format` line, 0 when absent. A file of a newer minor is read
-/// with its unknown keys skipped, unless they may carry authority
-/// (`key_may_carry_authority`); its unknown sections, enum values and cap
-/// kinds stay refused. A key a minor adds must therefore be one an older
-/// reader may drop without granting more or less than the file says, or
-/// carry a name `key_may_carry_authority` refuses.
+/// after the `format` line, 0 when absent. A minor adds keys only (a section
+/// needs a new major). In a file of a newer minor an unknown key is refused
+/// like any other, unless its name starts with [`OPT_PREFIX`] and its value is
+/// one plain scalar: then it is skipped. Unknown sections, enum values and cap
+/// kinds stay refused.
 pub const CAPS_FORMAT_MINOR: u16 = 0;
+
+/// The mark of a key a writer lets an older reader of the same major drop:
+/// one that grants, limits and trusts nothing, so a row means the same
+/// without it. A reader that knows such a key reads it like any other.
+pub const OPT_PREFIX: &[u8] = b"opt_";
 
 /// The surface a [`FormatError`] of CAPS.TOML names.
 pub const SURFACE: &str = "topology";
@@ -253,7 +257,7 @@ fn top_level_line(line: &[u8], b: &mut Binding, declared: &mut Declared) -> Resu
             declared.stray |= !declared.format;
             return Ok(());
         }
-        return unknown_key(None, line, b);
+        return unknown_key(line, b);
     }
     if b.format < 4 {
         return Err(ParseError::FieldNeedsFormat);
@@ -1358,7 +1362,7 @@ pub fn parse_caps<'a>(
         };
         match kv {
             Err(ParseError::UnknownField) if current_section.is_some() => {
-                unknown_key(current_section.as_ref(), effective, &binding)?;
+                unknown_key(effective, &binding)?;
             }
             r => r?,
         }
@@ -1459,64 +1463,6 @@ const fn newer_minor(b: &Binding) -> bool {
     b.format == CAPS_FORMAT_MAX && b.minor > CAPS_FORMAT_MINOR
 }
 
-/// Keys some build of this parser reads and this one, with its Kconfig, does
-/// not: refused as unknown whatever the minor, as the build intends.
-const KCONFIG_KEYS: &[&[u8]] = &[b"max_age_us", b"cite"];
-
-/// The words of a key name (split at `_`) that mark it as one that may
-/// carry authority: it grants (capabilities, device resources, launching,
-/// placement, names lent or received), limits (a bound, a ceiling, an
-/// isolation) or trusts (a key, a measurement). Part of the surface: a minor
-/// adds a key with one of these words when dropping it would change what a
-/// row may do.
-pub const AUTHORITY_WORDS: &[&[u8]] = &[
-    b"cap", b"caps", b"mmio", b"irq", b"ioport", b"dma", b"msi", b"launch", b"start", b"place",
-    b"grant", b"perm", b"import", b"imports", b"export", b"receives", b"endpoint", b"auditor",
-    b"warrants", b"max", b"min", b"limit", b"quota", b"budget", b"deny", b"isolated", b"boundary",
-    b"ceiling", b"key", b"pk", b"measurement",
-];
-
-/// May an unknown `key = value` line of `section` carry authority? Yes when
-/// its name has a word of [`AUTHORITY_WORDS`], when its value is anything but
-/// one plain scalar on the line (an array or inline table may hold a grant),
-/// or when the section states authority, trust or a physical effect in every
-/// key it has (`[operator]`, `[signer.*]`, `[peer.*]`, `[login.*]`,
-/// `[policy.*]`, `[firewall.*]`, `[livepatch.*]`, `[device.*]`, `[guest.*]`,
-/// `[user.*]`, `[key.*]`, `[usb.*]`, `[envelope.*]`, `[boot_chain.*]`,
-/// `[island.*]`, `[mission]`).
-fn key_may_carry_authority(section: Option<&Section<'_>>, key: &[u8], value: &[u8]) -> bool {
-    if cfg!(feature = "topo-minor-grant-canary") {
-        return false;
-    }
-    if matches!(
-        section,
-        Some(
-            Section::Operator
-                | Section::Signer(_)
-                | Section::Peer(_)
-                | Section::Login(_)
-                | Section::Policy(_)
-                | Section::Firewall(_)
-                | Section::Livepatch(_)
-                | Section::Device(_)
-                | Section::Guest(_)
-                | Section::V8(
-                    Kind8::User
-                        | Kind8::Key
-                        | Kind8::Usb
-                        | Kind8::Envelope
-                        | Kind8::BootChain
-                        | Kind8::Island
-                        | Kind8::Mission,
-                    _
-                )
-        )
-    ) {
-        return true;
-    }
-    key.split(|&c| c == b'_').any(|w| AUTHORITY_WORDS.contains(&w)) || !plain_scalar(value)
-}
-
 /// One quoted string, unsigned integer or boolean, with nothing after it.
 fn plain_scalar(value: &[u8]) -> bool {
     let tail = if value.starts_with(b"\"") {
@@ -1535,21 +1481,22 @@ fn plain_scalar(value: &[u8]) -> bool {
     skip_inline_ws(tail).is_empty()
 }
 
-/// A key `section` does not know (`None`: before the first section, in a
-/// file of [`CAPS_FORMAT_MAX`]). Refused as [`ParseError::UnknownField`]
-/// unless the file is of a newer minor ([`CAPS_FORMAT_MINOR`]); there it is
-/// skipped, or refused as [`ParseError::UnknownAuthority`] when it may carry
-/// authority.
-fn unknown_key(section: Option<&Section<'_>>, line: &[u8], b: &Binding) -> Result<(), ParseError> {
+/// A key this parser does not know, in a section or (in a file of
+/// [`CAPS_FORMAT_MAX`]) before the first one. Refused as
+/// [`ParseError::UnknownField`], unless the file is of a newer minor
+/// ([`CAPS_FORMAT_MINOR`]) and the key carries the [`OPT_PREFIX`] mark: then
+/// it is skipped when its value is one plain scalar, and refused as
+/// [`ParseError::OptNotScalar`] otherwise.
+fn unknown_key(line: &[u8], b: &Binding) -> Result<(), ParseError> {
     if !newer_minor(b) {
         return Err(ParseError::UnknownField);
     }
     let (key, value) = split_kv(line)?;
-    if KCONFIG_KEYS.contains(&key) {
+    if !key.starts_with(OPT_PREFIX) && !cfg!(feature = "topo-minor-unmarked-canary") {
         return Err(ParseError::UnknownField);
     }
-    if key_may_carry_authority(section, key, value) {
-        return Err(ParseError::UnknownAuthority);
+    if !plain_scalar(value) && !cfg!(feature = "topo-opt-nonscalar-canary") {
+        return Err(ParseError::OptNotScalar);
     }
     Ok(())
 }

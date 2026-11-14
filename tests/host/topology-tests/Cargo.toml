@@ -189,7 +189,8 @@ neverallow-always-canary = ["azos_topology/neverallow-always-canary"]
 # The CAPS.TOML version's canaries (`src/format_version.rs`), one per rule.
 topo-major-newer-canary = ["azos_topology/topo-major-newer-canary"]
 topo-minor-exact-canary = ["azos_topology/topo-minor-exact-canary"]
-topo-minor-grant-canary = ["azos_topology/topo-minor-grant-canary"]
+topo-minor-unmarked-canary = ["azos_topology/topo-minor-unmarked-canary"]
+topo-opt-nonscalar-canary = ["azos_topology/topo-opt-nonscalar-canary"]
 topo-same-lax-canary = ["azos_topology/topo-same-lax-canary"]
 # Placement canary: a move is committed without its record.
 placement-norecord-canary = ["azos_topology/placement-norecord-canary"]

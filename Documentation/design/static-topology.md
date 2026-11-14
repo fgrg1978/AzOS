@@ -270,21 +270,25 @@ what a file means.
 `format_minor = N` may follow it once, in a file of `CAPS_FORMAT_MAX` only
 (0 when absent; an older major has none). A file of the parser's own version,
 or an older one, is read exactly: an unknown key is refused (`UnknownField`).
-A file of a later minor is read with its unknown keys skipped, unless a key
-may carry authority, which is refused (`UnknownAuthority`): its name has a
-word of `AUTHORITY_WORDS` (split at `_`: `caps`, `mmio`, `irq`, `ioport`,
-`launch`, `place`, `max`, `key` and the rest of the list), its value is
-anything but one string, unsigned integer or boolean on the line, or it is in
-a section whose every key states authority, trust or a physical effect:
-`[operator]`, `[signer.*]`, `[peer.*]`, `[login.*]`, `[policy.*]`,
-`[firewall.*]`, `[livepatch.*]`, `[device.*]`, `[guest.*]`, `[user.*]`,
-`[key.*]`, `[usb.*]`, `[envelope.*]`, `[boot_chain.*]`, `[island.*]` or
-`[mission]`. Unknown sections, enum values and
-capability kinds stay refused under any minor. In a file of `CAPS_FORMAT_MAX`
-nothing comes before the `format` line, and an unknown top-level key follows
-the same rules; an older major ignores unknown top-level keys, as it always
-did. A minor may therefore only add keys an older reader can drop without
-changing what a row may do, or name them with one of those words.
+A minor adds keys only; a new section needs a new major. In a file of a later
+minor an unknown key is refused as well, unless its name starts with the
+reserved prefix `opt_` (`OPT_PREFIX`): such a key is skipped when its value is
+one string, unsigned integer or boolean on the line, and refused
+(`OptNotScalar`) otherwise. A writer marks a key `opt_` only when it grants,
+limits and trusts nothing, so a row means the same to a reader that drops it;
+a reader that knows an `opt_` key reads it like any other. Unknown sections,
+enum values and capability kinds stay refused under any minor. In a file of
+`CAPS_FORMAT_MAX` nothing comes before the `format` line, and an unknown
+top-level key follows the same rules; an older major ignores unknown
+top-level keys, as it always did.
+
+```toml
+format = 9
+format_minor = 1
+[task.CAM.ELF]
+opt_note = "front camera"   # a 9.0 reader skips it; an unmarked key would be refused
+caps = []
+```
 
 | Format | Adds |
 |--------|------|

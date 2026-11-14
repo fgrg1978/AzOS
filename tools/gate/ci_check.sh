@@ -14495,9 +14495,11 @@ host_job host_canary_row "topology: usb default rows canary" topology-tests usb-
 host_job host_canary_row "topology: newer major canary" topology-tests topo-major-newer-canary \
     a_newer_major_is_refused_by_name
 host_job host_canary_row "topology: newer minor exact canary" topology-tests topo-minor-exact-canary \
-    a_newer_minor_skips_an_unknown_key_that_carries_no_authority
-host_job host_canary_row "topology: unknown grant canary" topology-tests topo-minor-grant-canary \
-    a_newer_minor_refuses_an_unknown_key_that_may_carry_authority
+    a_newer_minor_skips_an_unknown_opt_key
+host_job host_canary_row "topology: unmarked key canary" topology-tests topo-minor-unmarked-canary \
+    a_newer_minor_refuses_an_unmarked_unknown_key
+host_job host_canary_row "topology: opt non-scalar canary" topology-tests topo-opt-nonscalar-canary \
+    a_newer_minor_refuses_an_opt_key_that_is_not_one_scalar
 host_job host_canary_row "topology: same version lax canary" topology-tests topo-same-lax-canary \
     the_same_version_is_read_exactly
 # SUBTREE-POLICY: `creation_gate` allows every creation, so the endpoint, port

@@ -2,10 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The version of the CAPS.TOML surface: `format` is the major
 //! (`CAPS_FORMAT_MAX`), `format_minor` the minor (`CAPS_FORMAT_MINOR`). A
-//! later major is refused by name; a later minor is read with its unknown
-//! keys skipped, unless they may carry authority; the reader's own version is
-//! read exactly. The versions are computed from the constants, so a bump
-//! keeps every case.
+//! later major is refused by name; a later minor is read with the unknown
+//! keys marked `opt_` (one plain scalar each) skipped and every other unknown
+//! key refused; the reader's own version is read exactly. The versions are
+//! computed from the constants, so a bump keeps every case.
 
 use crate::topo_rows::{parse_with, SCHED};
 use azos_topology::emit::{emit_caps, emit_sched};
@@ -54,16 +54,17 @@ fn a_newer_major_is_refused_by_name() {
 }
 
 /// **Canary** `topo-minor-exact-canary`: a later minor is read as the
-/// reader's own, and the unknown keys are refused.
+/// reader's own, and the `opt_` keys are refused.
 #[test]
-fn a_newer_minor_skips_an_unknown_key_that_carries_no_authority() {
-    let body = "colour = \"blue\"\n\
-                [task.A.ELF]\nlabel = \"the first\"\ncaps = []\nweight = 3\n\
-                [display.panel]\ndev = \"dsi0\"\nwidth = 1280\nheight = 720\nbezel_colour = \"black\"\n\
+fn a_newer_minor_skips_an_unknown_opt_key() {
+    let body = "opt_colour = \"blue\"\n\
+                [task.A.ELF]\nopt_label = \"the first\"\ncaps = []\nopt_weight = 3\n\
+                [device.m]\nmatch = \"virtio:2\"\nopt_vendor_note = true\n\
+                [operator]\nopt_note = \"x\"\n\
                 [task.B.ELF]\ncaps = []\n";
     assert_eq!(parsed(&newer_minor(body)), Ok(vec!["A.ELF".into(), "B.ELF".into()]));
     // The rows read are the ones without the keys.
-    let plain = "[task.A.ELF]\ncaps = []\n[display.panel]\ndev = \"dsi0\"\nwidth = 1280\nheight = 720\n[task.B.ELF]\ncaps = []\n";
+    let plain = "[task.A.ELF]\ncaps = []\n[device.m]\nmatch = \"virtio:2\"\n[operator]\n[task.B.ELF]\ncaps = []\n";
     let with: &'static str = Box::leak(newer_minor(body).into_boxed_str());
     let without: &'static str = Box::leak(exact(plain).into_boxed_str());
     let (a, ra) = parse_with(SCHED, with);
@@ -73,44 +74,30 @@ fn a_newer_minor_skips_an_unknown_key_that_carries_no_authority() {
     assert_eq!(parse_binding(with.as_bytes()).map(|b| (b.format, b.minor)), Ok((CAPS_FORMAT_MAX, CAPS_FORMAT_MINOR + 1)));
 }
 
-/// **Canary** `topo-minor-grant-canary`: an unknown key that may carry
-/// authority is skipped like any other, and the scalar cases go red.
+/// **Canary** `topo-minor-unmarked-canary`: an unknown key without the mark
+/// is skipped under a later minor, and the scalar cases go red.
 #[test]
-fn a_newer_minor_refuses_an_unknown_key_that_may_carry_authority() {
+fn a_newer_minor_refuses_an_unmarked_unknown_key() {
     let task = |line: &str| format!("[task.A.ELF]\ncaps = []\n{line}\n");
-    let cases = [
-        task("mmio_window = \"0x1000\""),
-        task("irq_line = 5"),
-        task("ioport_base = 96"),
-        task("launch = true"),
-        task("place_hint = \"kernel\""),
-        task("extra_caps = 1"),
-        task("max_rate_hz = 50"),
-        task("trust_pk = \"00\""),
-        // An array or an inline table may hold a grant whatever the key's name.
-        task("grants = [ { kind = \"endpoint\", target = \"term\", perm = \"r\" } ]"),
-        task("notes = [\n    \"a\",\n]"),
-        task("label = { text = \"x\" }"),
-        task("ratio = 1.5"),
-        "colour_caps = 1\n".to_string(),
-        "[device.m]\nmatch = \"virtio:2\"\ndma_window = 4096\n".to_string(),
-        // A section whose every key is authority, trust or a physical effect.
-        "[device.m]\nmatch = \"virtio:2\"\nvendor_note = true\n".to_string(),
-        "[guest.g]\ncpus = 1\nmem_mib = 1\nenvelope = \"full\"\nnote = 1\n".to_string(),
-        "[usb.rest]\nauthorize = \"allow\"\nnote = 1\n".to_string(),
-        "[operator]\nnote = 1\n".to_string(),
-        "[signer.acme]\nnote = 1\n".to_string(),
-        "[peer.cell]\nnote = 1\n".to_string(),
-    ];
-    for body in cases {
-        assert_eq!(parsed(&newer_minor(&body)), Err(ParseError::UnknownAuthority), "{body}");
-    }
-    // A known key with an unknown item in its value: the grant is not read.
-    let caps = task("caps = [ { kind = \"endpoint\", target = \"term\", perm = \"r\", scope = \"all\" } ]");
-    assert_eq!(parsed(&newer_minor(&caps)), Err(ParseError::UnknownAuthority), "{caps}");
-    // Everything else a minor cannot add is refused as at the reader's version.
     for body in [
-        "[gadget.x]\nsize = 1\n".to_string(),
+        task("label = \"x\""),
+        task("irq_line = 5"),
+        task("launch = true"),
+        task("priority_hint = 3"),
+        task("option_x = 1"),
+        "colour = \"blue\"\n".to_string(),
+        "[device.m]\nmatch = \"virtio:2\"\nsafe_state_v2 = \"brake\"\n".to_string(),
+        "[signer.acme]\nnote = 1\n".to_string(),
+    ] {
+        assert_eq!(parsed(&newer_minor(&body)), Err(ParseError::UnknownField), "{body}");
+    }
+    // A known key with an unknown item in its value: refused, the grant is not read.
+    let caps = task("caps = [ { kind = \"endpoint\", target = \"term\", perm = \"r\", scope = \"all\" } ]");
+    assert_eq!(parsed(&newer_minor(&caps)), Err(ParseError::UnknownField), "{caps}");
+    // Everything else a minor cannot add is refused as at the reader's version:
+    // a section needs a new major.
+    for body in [
+        "[gadget.x]\nopt_size = 1\n".to_string(),
         task("place = \"elsewhere\""),
         "[task.A.ELF]\ncaps = [ { kind = \"teleport\", target = \"x\", perm = \"r\" } ]\n".to_string(),
         task("start = maybe"),
@@ -118,6 +105,23 @@ fn a_newer_minor_refuses_an_unknown_key_that_may_carry_authority() {
         let at_reader = parsed(&exact(&body)).expect_err(&body);
         assert_ne!(at_reader, ParseError::UnknownField, "{body}");
         assert_eq!(parsed(&newer_minor(&body)), Err(at_reader), "{body}");
+    }
+}
+
+/// **Canary** `topo-opt-nonscalar-canary`: an `opt_` key is skipped whatever
+/// its value.
+#[test]
+fn a_newer_minor_refuses_an_opt_key_that_is_not_one_scalar() {
+    for line in [
+        "opt_grants = [ { kind = \"endpoint\", target = \"term\", perm = \"r\" } ]",
+        "opt_tags = [\"a\", \"b\"]",
+        "opt_label = { text = \"x\" }",
+        "opt_ratio = 1.5",
+        "opt_word = bare",
+        "opt_label = \"x\" extra",
+    ] {
+        let body = format!("[task.A.ELF]\ncaps = []\n{line}\n");
+        assert_eq!(parsed(&newer_minor(&body)), Err(ParseError::OptNotScalar), "{line}");
     }
 }
 
@@ -132,13 +136,13 @@ fn a_key_this_build_leaves_out_is_refused_under_a_newer_minor() {
 }
 
 /// **Canary** `topo-same-lax-canary`: the reader's own version skips an
-/// unknown key, and the refusals go red.
+/// `opt_` key, and the refusals go red.
 #[test]
 fn the_same_version_is_read_exactly() {
     let current = [exact(""), format!("format = {CAPS_FORMAT_MAX}\n")];
     for head in current {
-        for body in ["[task.A.ELF]\ncaps = []\nlabel = \"x\"\n", "colour = \"blue\"\n[task.A.ELF]\ncaps = []\n",
-                     "[display.panel]\ndev = \"dsi0\"\nwidth = 1280\nheight = 720\nbezel_colour = \"black\"\n"] {
+        for body in ["[task.A.ELF]\ncaps = []\nopt_label = \"x\"\n", "opt_colour = \"blue\"\n[task.A.ELF]\ncaps = []\n",
+                     "[device.m]\nmatch = \"virtio:2\"\nopt_vendor_note = true\n"] {
             assert_eq!(parsed(&format!("{head}{body}")), Err(ParseError::UnknownField), "{head}{body}");
         }
     }

@@ -20,12 +20,14 @@ azos_energy = { workspace = true, optional = true }
 
 [features]
 # Host canaries (tests/host/topology-tests `format_version`), one per rule of
-# the CAPS.TOML version: a newer major is read; a newer minor is read exactly;
-# an unknown key that may carry authority is skipped under a newer minor; the
-# same version skips unknown keys.
+# the CAPS.TOML version: a newer major is read; a newer minor is read exactly
+# (an `opt_` key is refused); an unknown key without the `opt_` mark is skipped
+# under a newer minor; an `opt_` key with a non-scalar value is skipped; the
+# same version skips `opt_` keys.
 topo-major-newer-canary = []
 topo-minor-exact-canary = []
-topo-minor-grant-canary = []
+topo-minor-unmarked-canary = []
+topo-opt-nonscalar-canary = []
 topo-same-lax-canary = []
 # Host canary (tests/host/topology-tests): writing the device record wipes the boot counter beside it.
 boot-count-wipe-canary = []
