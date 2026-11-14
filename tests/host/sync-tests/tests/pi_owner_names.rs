@@ -306,3 +306,25 @@ fn with_futex_pi_off_no_name_gives_a_thread() {
     assert_eq!((n.resolve_native(1, FIRST), n.resolve_foreign(1, 500)), (None, None));
     assert_eq!(POOL_LEN, 0);
 }
+
+/// A thread that is not the first one execs: the two swap identities, the old
+/// first thread ends as a member and the group dissolves. The survivor is the
+/// process's only thread, with the first name, and that name gives it.
+#[test]
+fn an_exec_by_a_member_leaves_it_the_first_thread() {
+    if !ON {
+        return;
+    }
+    let n = ThreadNames::new();
+    n.form(0, 1);
+    let m = n.join(0, 0, 2).expect("a name");
+    n.swap(1, 2);
+    assert_eq!(n.native_of(2), Some(FIRST), "the exec'ing thread holds the first thread's name");
+    assert_eq!(n.native_of(1), Some(m), "the old first thread holds the member's");
+    assert_eq!(n.resolve_native(2, m), Some(1));
+    n.leave(0, 0);
+    n.dissolve(0);
+    assert_eq!(n.native_of(2), Some(FIRST), "the survivor kept a name");
+    assert_eq!(n.resolve_native(2, FIRST), Some(2));
+    assert_eq!(n.native_of(1), None, "the member that left writes no name");
+}

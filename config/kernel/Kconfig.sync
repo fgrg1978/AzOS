@@ -297,7 +297,7 @@ config FUTEX_PI
       runtime's thread id, or the in-kernel personality's TID. n answers
       Unsupported (ENOSYS). Cost: one pi_state (about 48 B) per contended PI
       word, from a pool of MAX_TASKS, and the thread table: 12 B per task
-      and 4 B per member slot of each thread group.
+      and 8 B per member slot of each thread group.
 
 config FUTEX_PI_EXIT_RETRY_US
     int "PI futex: back-off (us) before a locker retries a word whose owner is exiting"

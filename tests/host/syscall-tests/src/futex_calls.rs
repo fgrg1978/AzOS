@@ -204,4 +204,5 @@ fn pi_name_names_the_calling_thread() {
     let me = azos_sched::current_task_slot().expect("a slot").0 as u32;
     assert_eq!(shim_take_named(), vec![(me, 501), (me, 0)]);
     assert!(shim_take_calls().is_empty());
+    azos_sched::shim_unbind_domain(TID);
 }

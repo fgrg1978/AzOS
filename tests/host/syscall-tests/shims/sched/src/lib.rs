@@ -571,6 +571,11 @@ pub fn shim_bind_domain(tid: u32, key: u32) {
     t.push((tid, key));
 }
 
+/// Test-only: `tid` is in no Domain any more (see [`shim_bind_domain`]).
+pub fn shim_unbind_domain(tid: u32) {
+    TASK_DOMAINS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(x, _)| *x != tid);
+}
+
 /// Test-only: no task is in a Domain any more (see [`shim_bind_domain`]).
 pub fn shim_unbind_domains() {
     TASK_DOMAINS.lock().unwrap_or_else(|e| e.into_inner()).clear();

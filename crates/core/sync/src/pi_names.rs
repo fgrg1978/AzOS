@@ -195,7 +195,9 @@ impl ThreadNames {
             }
         }
         let other = |t: u32| if t == a { Some(b) } else if t == b { Some(a) } else { None };
-        for g in [load(self.group.get(ai)), load(self.group.get(bi))] {
+        let (ga, gb) = (load(self.group.get(ai)), load(self.group.get(bi)));
+        // Once per group: a second pass over the same one swaps back.
+        for g in [ga, if gb == ga { 0 } else { gb }] {
             let Some(g) = (g as usize).checked_sub(1) else { continue };
             if let Some(l) = self.leader.get(g) {
                 if let Some(t) = l.load(Ordering::Acquire).checked_sub(1).and_then(other) {
