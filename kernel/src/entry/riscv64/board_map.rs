@@ -14,7 +14,8 @@ pub(crate) fn kernel_mmio_windows() -> impl Iterator<Item = (usize, usize)> {
     // IMSIC needs no mapping: the kernel reaches its own file through CSRs;
     // only devices write the file's physical page.
     let aplic = azos_irq::irqchip::aplic_mmio_base().map(|b| (b, 0x8000));
-    core::iter::once((azos_arch::irq::plic::base(), 0x40_0000))
+    let plic = Some(azos_arch::irq::plic::base()).filter(|&b| b != 0).map(|b| (b, 0x40_0000));
+    plic.into_iter()
         .chain(aplic)
         .chain(BOARD_WINDOWS.iter().copied())
 }

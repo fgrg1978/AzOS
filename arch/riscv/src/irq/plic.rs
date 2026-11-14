@@ -27,8 +27,9 @@ pub fn base() -> usize {
     BASE.load(Ordering::Relaxed)
 }
 
-/// The PLIC the device tree describes: its window and the `(hart id,
-/// S-mode context)` pairs of its `interrupts-extended`. Boot hart, before the
+/// The PLIC the device tree describes: its window (0: none, and nothing is
+/// ever written) and the `(hart id, S-mode context)` pairs of its
+/// `interrupts-extended`. Boot hart, before the
 /// device windows are mapped and before [`init`]. A hart the map leaves out
 /// (the JH7110's S7 monitor core) has no S-mode context: every access for it
 /// is skipped rather than aimed at a made-up context.
@@ -158,7 +159,7 @@ static IMPLEMENTED: [AtomicU32; IMPL_WORDS] = [const { AtomicU32::new(0) }; IMPL
 /// the external-interrupt handler's mask of a live line — which a read-back
 /// at bind time would.
 pub fn init_global(ring3_owned: fn(u32) -> bool) {
-    if GLOBAL_DONE.swap(true, Ordering::AcqRel) {
+    if GLOBAL_DONE.swap(true, Ordering::AcqRel) || base() == 0 {
         return;
     }
     for irq in 1..MAX_IRQS {
@@ -200,7 +201,7 @@ pub fn has_s_context(hart: u32) -> bool {
 
 /// Set the priority (0-7) for an interrupt source.
 pub fn set_priority(irq: u32, priority: u32) {
-    if irq == 0 || irq >= MAX_IRQS { return; }
+    if irq == 0 || irq >= MAX_IRQS || base() == 0 { return; }
     mmio_write32(priority_addr(irq), priority & 0x7);
 }
 

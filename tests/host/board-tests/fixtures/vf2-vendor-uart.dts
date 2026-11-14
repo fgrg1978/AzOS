@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+// The VisionFive 2 tree below with its console named by the vendor compatible
+// only (`starfive,jh7110-uart`, as crates/drivers/sys/hwbus.ids lists it).
+// A StarFive VisionFive 2 device tree, trimmed to what the Board reads, WRITTEN
+// FROM THE FACTS THIS TREE'S OLD CONSTANTS CARRIED (crates/drivers/base
+// platform.rs, arch/riscv/src/irq/plic.rs and crates/drivers/sys/src/uart.rs,
+// each cited there to Linux's arch/riscv/boot/dts/starfive/jh7110.dtsi), not
+// copied from a board's DTB. The S7 monitor core (hart 0) has an M-mode PLIC
+// context only. To be confirmed against the DTB U-Boot hands the kernel.
+//
+// Compile: dtc -I dts -O dtb -o vf2-vendor-uart.dtb vf2-vendor-uart.dts
+/dts-v1/;
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "starfive,visionfive-2-v1.3b", "starfive,jh7110";
+	model = "StarFive VisionFive 2 v1.3B";
+
+	aliases {
+		serial0 = "/soc/serial@10000000";
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0x0 0x40000000 0x1 0x0>;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		timebase-frequency = <4000000>;
+
+		cpu@0 {
+			compatible = "sifive,s7", "riscv";
+			device_type = "cpu";
+			reg = <0>;
+			riscv,isa = "rv64imac_zba_zbb";
+			cpu0_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+		cpu@1 {
+			compatible = "sifive,u74-mc", "riscv";
+			device_type = "cpu";
+			reg = <1>;
+			riscv,isa = "rv64imafdc_zba_zbb";
+			cpu1_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+		cpu@2 {
+			compatible = "sifive,u74-mc", "riscv";
+			device_type = "cpu";
+			reg = <2>;
+			riscv,isa = "rv64imafdc_zba_zbb";
+			cpu2_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+		cpu@3 {
+			compatible = "sifive,u74-mc", "riscv";
+			device_type = "cpu";
+			reg = <3>;
+			riscv,isa = "rv64imafdc_zba_zbb";
+			cpu3_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+		cpu@4 {
+			compatible = "sifive,u74-mc", "riscv";
+			device_type = "cpu";
+			reg = <4>;
+			riscv,isa = "rv64imafdc_zba_zbb";
+			cpu4_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#interrupt-cells = <1>;
+			};
+		};
+	};
+
+	soc {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		plic: interrupt-controller@c000000 {
+			compatible = "starfive,jh7110-plic", "sifive,plic-1.0.0";
+			reg = <0x0 0xc000000 0x0 0x4000000>;
+			interrupts-extended = <&cpu0_intc 11>,
+					      <&cpu1_intc 11>, <&cpu1_intc 9>,
+					      <&cpu2_intc 11>, <&cpu2_intc 9>,
+					      <&cpu3_intc 11>, <&cpu3_intc 9>,
+					      <&cpu4_intc 11>, <&cpu4_intc 9>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			#address-cells = <0>;
+			riscv,ndev = <136>;
+		};
+
+		serial@10000000 {
+			compatible = "starfive,jh7110-uart";
+			reg = <0x0 0x10000000 0x0 0x10000>;
+			interrupt-parent = <&plic>;
+			interrupts = <32>;
+			reg-io-width = <4>;
+			reg-shift = <2>;
+		};
+	};
+};

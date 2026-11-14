@@ -151,15 +151,50 @@ fn map_reg(dev: &Device, base: u64, size: u64) -> Result<usize, hwbus::ProbeErro
     Ok(base)
 }
 
-/// The `nth` device the firmware's tree names with `pattern`
-/// (`dt:<compatible>`), as the bus recorded it at enumeration: how a driver
-/// brought up outside the bus's stages (the Ethernet MAC, the UART bridge,
-/// the display, the SD hosts) finds its node's window and lines.
+/// The `nth` enabled device the firmware's tree names with `pattern`
+/// (`dt:<compatible>`): how a driver brought up outside the bus's stages (the
+/// Ethernet MAC, the UART bridge, the SPI master, the display, the SD hosts)
+/// finds its node's window and lines. The bus's record when it holds the node;
+/// else the tree itself, read again (a bus that filled up before the node, or
+/// refused its window, still leaves the driver its hardware).
 #[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub(crate) fn dt_device(pattern: &str, nth: usize) -> Option<Device> {
     let p = Pattern::parse(pattern)?;
-    hwbus::with(|b| b.find(&p, nth).and_then(|h| b.get(h)).map(|s| s.dev))
+    let Pattern::Dt(want) = p else { return None };
+    let held = hwbus::with(|b| {
+        let all = b.iter().filter(|(_, s)| s.dev.kind == hwbus::BusKind::Dt && s.dev.compatible().any(|c| c == want)).count();
+        (b.find(&p, nth).and_then(|h| b.get(h)).map(|s| s.dev), all)
+    });
+    if let (Some(dev), _) = held {
+        return Some(dev);
+    }
+    let dtb = FW_DTB.load(core::sync::atomic::Ordering::Relaxed);
+    if dtb == 0 {
+        return None;
+    }
+    let (mut seen, mut found) = (0usize, None);
+    // SAFETY: the firmware's tree `enumerate_firmware` walked; every read is
+    // bounded by its header.
+    unsafe {
+        azos_dtb::dtb_devices(azos_mm::addr::phys_to_virt(dtb) as *const u8, &mut |d: &azos_dtb::DtDevice<'_>| {
+            if found.is_none() && d.compatible.split(|&b| b == 0).any(|c| c == want.as_bytes()) {
+                if seen == nth {
+                    let name = core::str::from_utf8(d.name).unwrap_or("?");
+                    found = Some(Device::dt(name, d.compatible, d.base, d.size, d.irq).with_reg2(d.reg2).with_dt_node(d.dt_node));
+                }
+                seen += 1;
+            }
+        });
+    }
+    if found.is_some() {
+        azos_drv_sys::kwarn!("[HWBUS] {} #{} is not on the bus ({} held): taken from the tree", want, nth, held.1);
+    }
+    found
 }
+
+/// The firmware's tree (a physical address; 0: none), for [`dt_device`].
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
+static FW_DTB: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// The UART the companion's bridge is wired to (Kconfig `UART_BRIDGE_BASE`:
 /// the tree does not say which UART that is), if the tree has an enabled
@@ -1031,6 +1066,8 @@ fn report_refused_windows() {
 /// aarch64) and the populated virtio-mmio windows, then bind the kernel's own
 /// hardware among them. Call after the late MMIO windows are mapped.
 pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
+    #[cfg(any(feature = "starfive", feature = "spacemit"))]
+    FW_DTB.store(dtb_ptr, core::sync::atomic::Ordering::Relaxed);
     // The USB probes read `dr_mode` of a DWC3 or DWC2 node from the tree.
     #[cfg(feature = "usb-hc")]
     super::usb::note_dtb(dtb_ptr);

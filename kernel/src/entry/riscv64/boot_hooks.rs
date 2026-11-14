@@ -67,16 +67,22 @@ pub fn pre_console(fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) {
     // SAFETY: the firmware's tree, which `early_main` just parsed in place.
     let Ok(board) = (unsafe { azos_board::Dtb::new(fw_table as *const u8) }).probe() else { return };
     let Ok(board) = azos_board::publish(board) else { return };
-    let Some(c) = board.console else { return };
-    let dw = match c.kind {
-        ConsoleKind::Ns16550 => false,
-        ConsoleKind::DwApb => true,
-        ConsoleKind::Pl011 | ConsoleKind::Bcm2835Aux => return,
-    };
-    if azos_abi::vdso::vdso_shares_a_2mib_slot_with(c.base as usize, 0x1000) {
-        return;
+    let chosen = board.console.is_some_and(|c| {
+        let dw = match c.kind {
+            ConsoleKind::Ns16550 => false,
+            ConsoleKind::DwApb => true,
+            ConsoleKind::Pl011 | ConsoleKind::Bcm2835Aux => return false,
+        };
+        !azos_abi::vdso::vdso_shares_a_2mib_slot_with(c.base as usize, 0x1000)
+            && azos_drv_sys::uart::select_console(c.base as usize, c.reg_shift, c.io_width == 4, dw, c.irq)
+    });
+    // QEMU virt's UART is only a fallback where it is not RAM (the K1's RAM
+    // starts at 0).
+    let m = board.memory;
+    let uart = azos_drv_base::platform::hw::UART_BASE as u64;
+    if !chosen && m.size != 0 && (m.base..m.base.saturating_add(m.size)).contains(&uart) {
+        azos_drv_sys::uart::select_no_console();
     }
-    let _ = azos_drv_sys::uart::select_console(c.base as usize, c.reg_shift, c.io_width == 4, dw, c.irq);
 }
 
 /// The trap vector, installed before any code that could fault: until
@@ -144,12 +150,26 @@ pub fn firmware_table(hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbIn
 pub fn irqchip_probe(fw: &Firmware) {
     let Some(info) = &fw.info else { return };
     // The PLIC's window and contexts are the board's; a window in the vDSO
-    // page's 2 MiB slot is not taken.
-    if let Some(p) = azos_board::board().plic {
-        if azos_abi::vdso::vdso_shares_a_2mib_slot_with(p.base as usize, 0x40_0000) {
+    // page's 2 MiB slot is not taken. With a tree, QEMU virt's PLIC window is
+    // only a fallback where it is not RAM.
+    let b = azos_board::board();
+    match b.plic {
+        Some(p) if azos_abi::vdso::vdso_shares_a_2mib_slot_with(p.base as usize, 0x40_0000) => {
             azos_drv_sys::kerr!("[DTB] PLIC {:#x} shares the vDSO page's 2 MiB slot: not used", p.base);
-        } else {
+            azos_arch::irq::plic::configure(0, &[]);
+        }
+        Some(p) => {
+            if p.harts == 0 {
+                azos_drv_sys::kerr!("[DTB] PLIC {:#x}: no hart context map read: no hart takes its interrupts", p.base);
+            }
             azos_arch::irq::plic::configure(p.base as usize, &p.s_context[..p.harts as usize]);
+        }
+        None => {
+            let m = b.memory;
+            let plic = azos_arch::irq::plic::base() as u64;
+            if m.size != 0 && (m.base..m.base.saturating_add(m.size)).contains(&plic) {
+                azos_arch::irq::plic::configure(0, &[]);
+            }
         }
     }
     // Kconfig RV_AIA = n: the PLIC, even when the DTB has an APLIC.

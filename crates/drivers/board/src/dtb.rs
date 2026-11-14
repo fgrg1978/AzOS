@@ -22,9 +22,13 @@ fn lists(compatible: &[u8], name: &[u8]) -> bool {
 }
 
 fn console_kind(compatible: &[u8]) -> Option<ConsoleKind> {
-    if lists(compatible, b"snps,dw-apb-uart") {
+    if lists(compatible, b"snps,dw-apb-uart") || lists(compatible, b"starfive,jh7110-uart") {
         Some(ConsoleKind::DwApb)
-    } else if lists(compatible, b"ns16550a") || lists(compatible, b"ns16550") || lists(compatible, b"intel,xscale-uart") {
+    } else if lists(compatible, b"ns16550a")
+        || lists(compatible, b"ns16550")
+        || lists(compatible, b"intel,xscale-uart")
+        || lists(compatible, b"spacemit,k1-uart")
+    {
         Some(ConsoleKind::Ns16550)
     } else if lists(compatible, b"arm,pl011") {
         Some(ConsoleKind::Pl011)
@@ -44,13 +48,19 @@ impl Dtb {
         unsafe {
             azos_dtb::dtb_devices(self.0, &mut |d| {
                 if d.dt_node == node {
-                    found = console_kind(d.compatible).map(|kind| (d.base, d.irq, kind));
+                    found = Some((d.base, d.irq, console_kind(d.compatible)));
                 }
             });
         }
-        let (base, irq, kind) = found?;
         // SAFETY: as above.
         let cell = |prop: &[u8]| unsafe { azos_dtb::dtb_node_u32(self.0, node, prop) };
+        // A compatible this crate does not list, on a node that states the
+        // 16550 binding's stride or width, is taken as a 16550.
+        let (base, irq, kind) = match found? {
+            (base, irq, None) if cell(b"reg-shift").is_some() || cell(b"reg-io-width").is_some() => (base, irq, ConsoleKind::Ns16550),
+            (base, irq, Some(kind)) => (base, irq, kind),
+            (_, _, None) => return None,
+        };
         let reg_shift = if cfg!(feature = "board-field-falls-to-literal") { 0 } else { cell(b"reg-shift").unwrap_or(0) };
         Some(Console {
             base,
@@ -65,8 +75,12 @@ impl Dtb {
         if base == 0 {
             return None;
         }
-        // SAFETY: `new`'s precondition.
-        let c = unsafe { azos_dtb::dtb_plic_contexts(self.0) }?;
+        // SAFETY: `new`'s precondition. A context map that does not read is an
+        // empty one: every hart then has no S-mode context, rather than one
+        // guessed from another machine's layout.
+        let Some(c) = (unsafe { azos_dtb::dtb_plic_contexts(self.0) }) else {
+            return Some(Plic { base: base as u64, ndev: 0, s_context: [(0, 0); crate::PLIC_HARTS], harts: 0 });
+        };
         Some(Plic { base: base as u64, ndev: c.ndev, s_context: c.s, harts: c.n })
     }
 

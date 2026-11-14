@@ -92,6 +92,15 @@ mod tests {
         assert!(b.plic.is_none());
     }
 
+    const VF2_VENDOR_UART: &[u8] = include_bytes!("../fixtures/vf2-vendor-uart.dtb");
+    const K1_VENDOR_UART: &[u8] = include_bytes!("../fixtures/k1-vendor-uart.dtb");
+
+    #[test]
+    fn a_console_named_by_its_vendor_compatible_is_the_same_uart() {
+        assert_eq!(probe(VF2_VENDOR_UART).console, probe(VF2).console);
+        assert_eq!(probe(K1_VENDOR_UART).console, probe(K1).console);
+    }
+
     #[test]
     fn no_tree_is_no_board() {
         // SAFETY: a null pointer is the "no firmware table" case.

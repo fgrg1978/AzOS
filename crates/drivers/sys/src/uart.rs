@@ -241,6 +241,22 @@ mod ns16550a {
     /// The DesignWare LCR retry (`snps,dw-apb-uart`), read on an LCR write only.
     pub(super) static DW: AtomicBool = AtomicBool::new(false);
 
+    /// [`super::select_no_console`]'s registers: byte-addressed, the line
+    /// status (register 5) "transmitter empty, no data"; the writes land in
+    /// the other bytes.
+    #[repr(C, align(8))]
+    pub(super) struct Sink([core::sync::atomic::AtomicU8; 8]);
+    pub(super) static SINK: Sink = Sink([
+        const { core::sync::atomic::AtomicU8::new(0) },
+        const { core::sync::atomic::AtomicU8::new(0) },
+        const { core::sync::atomic::AtomicU8::new(0) },
+        const { core::sync::atomic::AtomicU8::new(0) },
+        const { core::sync::atomic::AtomicU8::new(0) },
+        const { core::sync::atomic::AtomicU8::new(LSR_THR_EMPTY | LSR_TEMT) },
+        const { core::sync::atomic::AtomicU8::new(0) },
+        const { core::sync::atomic::AtomicU8::new(0) },
+    ]);
+
     /// The register `reg`'s address and whether it takes 32-bit accesses.
     #[inline(always)]
     fn reg_addr(reg: usize) -> (usize, bool) {
@@ -873,8 +889,27 @@ fn console_regs() -> azos_drvkit::Window {
 #[cfg(target_arch = "riscv64")]
 #[inline(always)]
 pub fn mmio_base() -> usize {
+    if NO_CONSOLE.load(Ordering::Relaxed) {
+        return 0;
+    }
     ns16550a::PORT.load(Ordering::Relaxed) & !(ns16550a::SHIFT | ns16550a::WIDE)
 }
+
+/// No console: a tree that names none this kernel drives, on a machine
+/// whose RAM covers QEMU virt's UART window, where the default would store
+/// into memory. The registers become a word of the kernel's own whose line
+/// status always reads "transmitter empty, no data": output is dropped,
+/// nothing is read, no device window is mapped ([`mmio_base`] is 0).
+#[cfg(target_arch = "riscv64")]
+pub fn select_no_console() {
+    use ns16550a::{DW, PORT, SINK};
+    PORT.store(core::ptr::addr_of!(SINK) as usize, Ordering::Relaxed);
+    DW.store(false, Ordering::Relaxed);
+    NO_CONSOLE.store(true, Ordering::Relaxed);
+}
+
+#[cfg(target_arch = "riscv64")]
+static NO_CONSOLE: AtomicBool = AtomicBool::new(false);
 
 /// Make the 16550 at `base` (a physical address the boot maps as a device
 /// window) the console: register `n` at `base + (n << reg_shift)`, accessed
