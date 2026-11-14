@@ -221,11 +221,6 @@ pub trait ArchPlatform: Send + Sync {
     /// x86_64 `RCX` are already past the instruction.
     fn syscall_resume_pc(&self, trap_pc: u64) -> u64;
 
-    /// Can `base` become a thread's thread pointer without faulting the
-    /// kernel when it is loaded? Only x86_64 refuses one: `wrmsr` of a
-    /// non-canonical FS base is a #GP.
-    fn user_tls_base_ok(&self, base: u64) -> bool;
-
     /// The kernel half lives in the user root's own top-level table (one
     /// root register), so kernel-only slots exist there: riscv64 Sv39. aarch64
     /// keeps the kernel in `TTBR1_EL1`; x86_64 merges below a four-level root.

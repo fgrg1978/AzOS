@@ -29,10 +29,6 @@ impl ArchPlatform for Aarch64 {
     fn syscall_resume_pc(&self, trap_pc: u64) -> u64 {
         trap_pc
     }
-    #[inline(always)]
-    fn user_tls_base_ok(&self, _base: u64) -> bool {
-        true
-    }
     /// Nothing: `TLBI ...IS` reaches every PE without a scan.
     #[inline]
     fn tlb_join(&self, _cpu: usize) {}

@@ -2480,7 +2480,10 @@ pub fn thread_create_impl(
     }
     // x86_64: the thread pointer is written to IA32_FS_BASE at the thread's
     // first entry, and `wrmsr` of a non-canonical value is a #GP in the kernel.
-    if tls.is_some_and(|t| !ARCH.user_tls_base_ok(t)) {
+    // arch-only: a non-canonical FS base faults on `wrmsr`; no other ISA has
+    // a thread-pointer write that can fault in the kernel.
+    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+    if tls.is_some_and(|t| !azos_arch::cpu::is_user_tls_base(t)) {
         return -1;
     }
     let Some(me_idx) = crate::scheduler::current_slot() else { return -1 };

@@ -408,10 +408,6 @@ impl ArchPlatform for X86_64 {
     fn syscall_resume_pc(&self, trap_pc: u64) -> u64 {
         trap_pc
     }
-    #[inline(always)]
-    fn user_tls_base_ok(&self, base: u64) -> bool {
-        cpu::is_user_tls_base(base)
-    }
     #[inline]
     fn tlb_join(&self, cpu: usize) {
         tlb::note_hart_online(cpu)

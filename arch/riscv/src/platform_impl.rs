@@ -35,11 +35,6 @@ impl ArchPlatform for Riscv64 {
         trap_pc + 4
     }
 
-    #[inline(always)]
-    fn user_tls_base_ok(&self, _base: u64) -> bool {
-        true
-    }
-
     #[inline]
     fn tlb_join(&self, cpu: usize) {
         crate::tlb::note_hart_online(cpu)
