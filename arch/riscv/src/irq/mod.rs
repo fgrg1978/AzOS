@@ -14,6 +14,8 @@ pub mod aplic;
 pub mod clint;
 pub mod imsic;
 pub mod plic;
+/// Each CPU's PLIC supervisor context (pure; host-tested).
+pub mod plic_map;
 
 /// The hardware hart id (`mhartid`) of logical CPU `cpu`: how the AIA names a
 /// hart (the APLIC target's hart index, the IMSIC file index). The kernel's

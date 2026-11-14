@@ -67,6 +67,60 @@ mod cpu_power;
 #[cfg(test)]
 mod pgsz;
 
+// Which PLIC context is each CPU's supervisor one: the interrupt path's one
+// load, and the only place the VisionFive 2's layout (an S7 monitor core with
+// no S-mode context ahead of the U74s) is exercised before a board runs.
+#[allow(dead_code)]
+#[path = "../../../../arch/riscv/src/irq/plic_map.rs"]
+mod plic_map;
+
+#[cfg(test)]
+mod plic_map_tests {
+    use super::plic_map::{ContextMap, NO_CONTEXT, UNRESOLVED};
+
+    #[test]
+    fn without_a_map_every_hart_takes_the_qemu_virt_context() {
+        let m: ContextMap<8, 4> = ContextMap::new();
+        for cpu in 0..4u32 {
+            assert_eq!(m.cached(cpu), UNRESOLVED);
+            assert_eq!(m.resolve(cpu, Some(cpu as usize)), Some(2 * cpu as usize + 1));
+            assert_eq!(m.cached(cpu), 2 * cpu + 2, "cpu {cpu}: the context plus one is cached");
+        }
+    }
+
+    #[test]
+    fn the_vf2_map_gives_the_u74_harts_even_contexts() {
+        let m: ContextMap<8, 4> = ContextMap::new();
+        m.configure(&[(1, 2), (2, 4), (3, 6), (4, 8)]);
+        // Logical CPUs 0..3 run on harts 1..4; hart 0 (the S7) is no CPU.
+        for cpu in 0..4u32 {
+            assert_eq!(m.resolve(cpu, Some(cpu as usize + 1)), Some(2 * (cpu as usize + 1)), "cpu {cpu}");
+        }
+        assert_eq!(m.resolve(0, Some(0)), None, "the S7 has no S-mode context");
+        assert_eq!(m.cached(0), NO_CONTEXT);
+    }
+
+    #[test]
+    fn an_unknown_hart_is_not_cached_and_configure_forgets_the_cache() {
+        let m: ContextMap<8, 2> = ContextMap::new();
+        assert_eq!(m.resolve(0, None), None);
+        assert_eq!(m.cached(0), UNRESOLVED, "no hart id yet: asked again later");
+        assert_eq!(m.resolve(0, Some(3)), Some(7));
+        m.configure(&[(3, 1)]);
+        assert_eq!(m.cached(0), UNRESOLVED);
+        assert_eq!(m.resolve(0, Some(3)), Some(1));
+        assert_eq!(m.cached(5), NO_CONTEXT, "a CPU past the cache has none");
+    }
+
+    #[test]
+    fn a_hart_id_past_16_bits_keeps_its_context() {
+        let m: ContextMap<4, 1> = ContextMap::new();
+        m.configure(&[(0x1_0003, 9), (3, 5)]);
+        assert_eq!(m.resolve(0, Some(0x1_0003)), Some(9));
+        assert_eq!(m.resolve(0, Some(3)), Some(5));
+    }
+}
+
 // Shootdown: which harts a revoke must interrupt. A wrong mask is
 // silent in the direction that matters — a hart left out keeps a stale
 // translation and nothing faults — so the selection rule is pinned here.

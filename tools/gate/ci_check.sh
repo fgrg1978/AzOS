@@ -15180,6 +15180,10 @@ host_job host_canary_row "wait graph: heap shape canary" sync-tests pi-heap-no-s
     heap_matches_a_sorted_model_and_keeps_its_spine_logarithmic --test=waitgraph_heaps
 host_job host_canary_row "timer heap: rank canary" sched-wake-tests timer-rank-canary wake_due_pops_the_urgent_class_first
 host_job host_canary_row "tlbi: no ceiling canary" arch-tests tlbi-no-ceiling-canary a_shootdown_past_the_ceiling_is_one_flush
+# The PLIC's per-CPU S-mode context comes from the device tree's map: dropped,
+# the VisionFive 2's U74 harts take QEMU virt's odd contexts.
+host_job host_canary_row "plic: context map dropped canary" arch-tests plic-context-map-canary \
+    the_vf2_map_gives_the_u74_harts_even_contexts
 host_job host_canary_row "module map: reclaim held off canary" syscall-tests exec-reclaim-canary module_map_x_waits_out_a_store_in_flight
 host_job host_canary_row "vdso: cpu time of the last CPU canary" syscall-tests vdso-8cpu-canary tick_interval_covers_every_cpu
 host_job host_canary_row "munmap: stack batch canary" syscall-tests unmap-stack-batch-canary a_release_unmaps_a_region_with_one_shootdown_per_batch

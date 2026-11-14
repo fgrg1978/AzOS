@@ -8,6 +8,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
+use super::plic_map::{ContextMap, NO_CONTEXT, UNRESOLVED};
 use crate::api_impl::RISCV64 as ARCH;
 use crate::Interrupts;
 
@@ -16,24 +17,9 @@ const DEFAULT_BASE: usize = 0x0C00_0000;
 
 static BASE: AtomicUsize = AtomicUsize::new(DEFAULT_BASE);
 
-/// The harts a configured context map holds.
-const MAP_HARTS: usize = 64;
-
-/// `(hart id << 16) | context` of every hart the device tree gives an S-mode
-/// context, [`EMPTY`] past the last one.
-static HART_CTX: [AtomicU32; MAP_HARTS] = [const { AtomicU32::new(EMPTY) }; MAP_HARTS];
-const EMPTY: u32 = u32::MAX;
-
-/// Whether [`configure`] gave the context map; QEMU `virt`'s formula
-/// otherwise.
-static CONFIGURED: AtomicBool = AtomicBool::new(false);
-
-/// Each logical CPU's S-mode context plus one ([`UNRESOLVED`] until
-/// [`s_context`] first resolved it, [`NO_CONTEXT`] for a hart with none): the
-/// hot path's one load.
-static CPU_CTX: [AtomicU32; azos_limits::NR_CPUS] = [const { AtomicU32::new(UNRESOLVED) }; azos_limits::NR_CPUS];
-const UNRESOLVED: u32 = 0;
-const NO_CONTEXT: u32 = u32::MAX;
+/// Each CPU's S-mode context (`plic_map`): the device tree's map for 64
+/// harts, cached for the kernel's CPUs.
+static MAP: ContextMap<64, { azos_limits::NR_CPUS }> = ContextMap::new();
 
 /// The PLIC's MMIO window.
 #[inline(always)]
@@ -48,16 +34,7 @@ pub fn base() -> usize {
 /// is skipped rather than aimed at a made-up context.
 pub fn configure(base: usize, s_contexts: &[(u32, u16)]) {
     BASE.store(base, Ordering::Relaxed);
-    for (slot, &(hart, ctx)) in HART_CTX.iter().zip(s_contexts) {
-        slot.store(hart << 16 | ctx as u32, Ordering::Relaxed);
-    }
-    for slot in HART_CTX.iter().skip(s_contexts.len()) {
-        slot.store(EMPTY, Ordering::Relaxed);
-    }
-    for c in &CPU_CTX {
-        c.store(UNRESOLVED, Ordering::Relaxed);
-    }
-    CONFIGURED.store(true, Ordering::Release);
+    MAP.configure(s_contexts);
 }
 
 /// Priority register for IRQ `n`. Write priority 0-7.
@@ -81,28 +58,15 @@ fn s_context(cpu: u32) -> Option<usize> {
     }
 }
 
-/// `cpu`'s [`CPU_CTX`] word; [`NO_CONTEXT`] past the table.
 #[inline(always)]
 fn cached(cpu: u32) -> u32 {
-    CPU_CTX.get(cpu as usize).map_or(NO_CONTEXT, |c| c.load(Ordering::Relaxed))
+    MAP.cached(cpu)
 }
 
 #[cold]
 #[inline(never)]
 fn s_context_slow(cpu: u32) -> Option<usize> {
-    let hart = azos_percpu::hw_id(cpu as usize)?;
-    let ctx = if CONFIGURED.load(Ordering::Acquire) {
-        HART_CTX
-            .iter()
-            .map(|e| e.load(Ordering::Relaxed))
-            .take_while(|&e| e != EMPTY)
-            .find(|&e| (e >> 16) as usize == hart)
-            .map(|e| (e & 0xFFFF) as usize)
-    } else {
-        Some(hart * 2 + 1)
-    };
-    CPU_CTX[cpu as usize].store(ctx.map_or(NO_CONTEXT, |c| c as u32 + 1), Ordering::Relaxed);
-    ctx
+    MAP.resolve(cpu, azos_percpu::hw_id(cpu as usize))
 }
 
 /// Enable register base for a hart's S-mode context. `None` when the hart

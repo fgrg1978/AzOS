@@ -14,6 +14,9 @@ name = "azos_arch_riscv64"
 # VisionFive 2 (SiFive U74) does NOT support the V extension.
 [features]
 rvv = []
+# Canary of `src/irq/plic_map.rs` (built by tests/host/arch-tests): the device
+# tree's context map is dropped, every hart resolves to QEMU virt's layout or none.
+plic-context-map-canary = []
 # Gate canary for the TLB shootdown (`src/tlb.rs`): skip the remote fence.
 # Never part of a real build; see the `tlb-smoke` rows in tools/gate/ci_check.sh.
 tlb-local-only = []
