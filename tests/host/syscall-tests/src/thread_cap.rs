@@ -133,7 +133,12 @@ fn a_task_id_is_no_thread_handle() {
 
 /// **The process id (`SYS_GETPID`, the native `self_id`) is a name that
 /// opens nothing:** as a delegate's target, a Domain handle to stop, a handle
-/// to invoke and a handle to close it is refused, and the warrant stays.
+/// to invoke and a handle to close it is refused, and the warrant stays. The
+/// calls that still read a task id give it nothing the caller lacks:
+/// `SYS_SCHEDCTL` answers it exactly as its own `0` (and refuses another
+/// task's id), and `DOMAIN_WAIT` finds no child by it. (`DOMAIN_SUP_GIVE_UP`'s
+/// authority is the kernel's record of the caller's spawns, behind a hook
+/// this suite does not host.)
 #[test]
 fn the_process_id_is_no_handle_of_any_call() {
     let _g = serial();
@@ -148,6 +153,13 @@ fn the_process_id_is_no_handle_of_any_call() {
     let mut out = SyscallOut::new();
     assert_eq!(sys_invoke(pid, INVOKE_REGS | u64::from(DOMAIN_INFO), 0, 0, 0, 0, &mut out), errno(Status::CapKind), "invoke");
     assert!(crate::handlers::sys_close_typed(pid) < 0, "close");
+    const NO_CLASS: u64 = 99;
+    let own = crate::schedctl::sys_schedctl(0, NO_CLASS, 0, 0, 0, 0);
+    assert_eq!(crate::schedctl::sys_schedctl(pid, NO_CLASS, 0, 0, 0, 0), own, "schedctl: the caller itself, as 0");
+    assert_eq!(crate::schedctl::sys_schedctl(pid + 1, NO_CLASS, 0, 0, 0, 0), errno(Status::Refused), "schedctl: another task");
+    azos_sched::shim_program_exit_notes(&[], &[]);
+    assert_eq!(crate::handlers::sys_domain_wait(pid, 0, 0), errno(Status::NotChild), "wait: no child by that id");
+    let _ = azos_sched::shim_take_exit_table();
     assert_eq!(warrant_peer(CALL, me), Some((CLIENT, true)), "nothing moved");
     done(&[me], &[dom]);
 }
