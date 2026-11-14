@@ -545,7 +545,7 @@ pub(crate) fn install_sched_hooks() {
     }
     // A synchronous I2C transfer sleeps between the
     // controller steps of its own transaction (DesignWare, K1).
-    #[cfg(any(feature = "i2c-dw", feature = "k1"))]
+    #[cfg(any(feature = "i2c-dw", feature = "spacemit"))]
     azos_drv_bus::i2c::set_sleep_hook(i2c_sleep_us);
     // A SPI transfer sleeps for the wire between its steps, the lock released
     // (Kconfig SPI_CLOCK_FLOOR).
@@ -1182,7 +1182,7 @@ fn rt_console_wire_check() {
 /// if this context may sleep (a task, preemption on, interrupts on), else
 /// return `false` and the caller steps again at once (early boot, a caller
 /// under a spinlock).
-#[cfg(any(feature = "i2c-dw", feature = "k1", feature = "spi-pl022", feature = "spi-dw"))]
+#[cfg(any(feature = "i2c-dw", feature = "spacemit", feature = "spi-pl022", feature = "spi-dw"))]
 fn i2c_sleep_us(us: u64) -> bool {
     use azos_arch::Interrupts;
     if azos_sched::current_task_tid() == 0

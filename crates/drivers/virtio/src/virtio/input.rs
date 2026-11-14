@@ -39,7 +39,7 @@
 
 // The vf2 and k1 boards carry no virtio-input device: `init_at` below refuses
 // every window, and the bring-up it would call is not reachable.
-#![cfg_attr(any(feature = "vf2", feature = "k1"), allow(unused_imports, dead_code))]
+#![cfg_attr(any(feature = "starfive", feature = "spacemit"), allow(unused_imports, dead_code))]
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use azos_drvkit::Mmio;
@@ -204,10 +204,10 @@ unsafe fn cfg_query(dev: &VirtioDev, select: u8, subsel: u8, out: &mut [u8; CFG_
 /// before any line is enabled; the buffers are posted but the lines are the
 /// kernel's to wire ([`set_irq_line`]). `Err` for a window that is not an
 /// input device, a full device table, or a device that fails its bring-up.
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub fn init_at(_base: usize) -> Result<(), ()> { Err(()) }
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub fn init_at(base: usize) -> Result<(), ()> {
     let mut st = INPUT.lock();
     if st.n >= MAX_DEVS {

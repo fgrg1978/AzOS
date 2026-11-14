@@ -7,12 +7,12 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
-# Board selection, forwarded by the kernel's own `vf2` / `k1`.
+# The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` (Kconfig SOC_STARFIVE, SOC_SPACEMIT).
 # VF2 drives `dwmshc.rs` (DesignWare MSHC, IDMAC chain), K1 drives `mmc.rs`
 # (SDHCI, ADMA2 tables); both take their bounce pages from the DMA allocator
 # below 4 GiB.
-vf2 = ["dep:azos_dma", "dep:azos_mm"]
-k1  = ["dep:azos_dma", "dep:azos_mm"]
+starfive = ["dep:azos_dma", "dep:azos_mm"]
+spacemit = ["dep:azos_dma", "dep:azos_mm"]
 # QEMU only: compile `mmc.rs` without a board and drive QEMU's `sdhci-pci`
 # through a BAR the kernel assigns (`mmc::mmc_bind_pci_bar`). The block
 # device stays virtio; this exists so `mmc_flush` runs somewhere.

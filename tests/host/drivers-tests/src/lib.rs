@@ -1716,7 +1716,7 @@ mod i2c_bus_locks {
     // aliased across every bus, or on a lock that does not exclude at all.
     //
     // The array used to live inside `mod dw_i2c`, which is
-    // `#[cfg(feature = "vf2")]` and names MMIO, so no host test could reach
+    // `#[cfg(feature = "starfive")]` and names MMIO, so no host test could reach
     // it. It was moved out — same reasoning already written for
     // `i2c_bus_lock_slot` — precisely so these three can exist.
     //
@@ -6249,7 +6249,7 @@ mod bus_ports {
 
 // The register window a bound board driver (GPIO, PWM, I2C, watchdog, DMA
 // controller) is handed by the hardware bus (crates/drivers/base/src/window.rs).
-// The MMIO halves that read it are `#[cfg(feature = "vf2")]` and absent on the
+// The MMIO halves that read it are `#[cfg(feature = "starfive")]` and absent on the
 // host; this is the part of the mechanism that is ours: unbound means absent,
 // one controller attaches once, and the buses are numbered in bind order.
 #[path = "../../../../crates/drivers/base/src/window.rs"]

@@ -66,7 +66,7 @@
 
 // The vf2 and k1 boards carry no virtio-sound device: `init_at` refuses every
 // window.
-#![cfg_attr(any(feature = "vf2", feature = "k1"), allow(unused_imports, dead_code))]
+#![cfg_attr(any(feature = "starfive", feature = "spacemit"), allow(unused_imports, dead_code))]
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -1465,12 +1465,12 @@ fn report(transport: impl core::fmt::Display, f: &Found, caps: Option<Caps>) {
 /// enabled: the line is the kernel's to wire ([`set_irq_line`]). `Err` for a
 /// window that is not a sound device, a second device, or a device that fails
 /// its bring-up.
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub fn init_at(_base: usize) -> Result<(), InitError> {
     Err(InitError::NotSound)
 }
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub fn init_at(base: usize) -> Result<(), InitError> {
     let r = init_mmio(&DEVICE, base);
     if let Err(e) = r {
@@ -1479,7 +1479,7 @@ pub fn init_at(base: usize) -> Result<(), InitError> {
     r
 }
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 fn init_mmio(dev: &Device, base: usize) -> Result<(), InitError> {
     {
         let c = dev.ctl.lock();

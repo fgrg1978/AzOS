@@ -6,12 +6,11 @@
 Reads a kconfiglib-generated `.config` file and emits `cargo build` arguments
 to stdout:
 
-  --features vf2,qemu     (based on bool options that map to cargo features)
+  --features starfive,qemu  (based on bool options that map to cargo features)
   --target riscv64imac-unknown-none-elf  (based on ARCH_* selection)
 
-The existing crate-level `#[cfg(feature = "vf2")]` gates continue to work
-because the bridge translates Kconfig choices into the correct `--features`
-arguments.
+The crate-level `#[cfg(feature = "...")]` gates work because the bridge
+translates Kconfig symbols into the matching `--features` arguments.
 
 Usage:
     cargo build --release $(python3 tools/build/kconfig_to_cargo.py)

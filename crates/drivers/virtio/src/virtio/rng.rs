@@ -50,11 +50,11 @@ pub unsafe fn arm_read(vq: &mut Virtq, addr: u64, len: u32) -> Option<usize> {
 /// hardware bus binding `virtio-rng` to it, `kernel/src/boot/hwbus.rs`). The
 /// device is brought up by the first [`read_seed`], as before; `Err` for a
 /// window that is not an entropy device or when one is taken already.
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub fn bind(_base: usize) -> Result<(), ()> { Err(()) }
 
 /// See the board build's.
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub fn bind(base: usize) -> Result<(), ()> {
     device::bind(base)
 }
@@ -65,22 +65,22 @@ pub fn bind(base: usize) -> Result<(), ()> {
 /// driver's, and a later [`bind`] of the same device gives them back to it.
 /// `Err` for another device, a dead one, or one that never confirmed its
 /// reset (then latched dead).
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub fn unbind(_base: usize) -> Result<(), ()> { Err(()) }
 
 /// See the board build's.
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub fn unbind(base: usize) -> Result<(), ()> {
     device::unbind(base)
 }
 
 /// Take the device at `base` down for a system suspend, as [`unbind`] does,
 /// keeping it bound: the first read after the resume programs it again.
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub fn suspend(_base: usize) -> Result<(), ()> { Err(()) }
 
 /// See the board build's.
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub fn suspend(base: usize) -> Result<(), ()> {
     device::suspend(base)
 }
@@ -89,7 +89,7 @@ pub fn suspend(base: usize) -> Result<(), ()> {
 ///
 /// The first call probes and initialises the device; later calls reuse it.
 /// Bounded by a wall-clock budget per call (see `device::TIMEOUT_US`).
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub fn read_seed(out: &mut [u8]) -> SeedRead {
     let _ = out;
     SeedRead::NotPresent
@@ -99,12 +99,12 @@ pub fn read_seed(out: &mut [u8]) -> SeedRead {
 ///
 /// The first call probes and initialises the device; later calls reuse it.
 /// Bounded by a wall-clock budget per call (see `device::TIMEOUT_US`).
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub fn read_seed(out: &mut [u8]) -> SeedRead {
     device::read_seed(out)
 }
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 mod device {
     use super::{arm_read, SeedRead};
     use super::super::{

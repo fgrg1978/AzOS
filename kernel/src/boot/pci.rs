@@ -327,9 +327,9 @@ mod soc {
             let level = self.perst_assert_level.load(Ordering::Acquire) ^ u32::from(!asserted);
             // The pin is the VisionFive 2's: `claim_perst` refuses elsewhere,
             // so no other board gets here.
-            #[cfg(feature = "vf2")]
+            #[cfg(feature = "starfive")]
             let _ = azos_drv_gpio::gpio::gpio_write(pin, level);
-            #[cfg(not(feature = "vf2"))]
+            #[cfg(not(feature = "starfive"))]
             let _ = level;
         }
     }
@@ -338,7 +338,7 @@ mod soc {
     /// the first instant. The GPIO controller is already bound (`bind_safety`
     /// runs before the enumeration), so the pin is an input until this call
     /// drives it. `false`: this board has no driver for it.
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     fn claim_perst(pin: u32, assert_level: u32) -> bool {
         use azos_drv_gpio::gpio::{gpio_set_direction, gpio_write, GpioDir};
         // The level is latched before the pin becomes an output, so PERST#
@@ -346,7 +346,7 @@ mod soc {
         gpio_write(pin, assert_level) == 0 && gpio_set_direction(pin, GpioDir::Output) == 0
     }
 
-    #[cfg(not(feature = "vf2"))]
+    #[cfg(not(feature = "starfive"))]
     fn claim_perst(_pin: u32, _assert_level: u32) -> bool {
         false
     }

@@ -15,8 +15,8 @@ name = "azos_arch"
 [features]
 rvv     = ["azos_arch_riscv64/rvv"]
 # Board selection for the PLIC (riscv64 only; no effect on the other ISAs).
-vf2     = ["azos_arch_riscv64/vf2"]
-k1      = ["azos_arch_riscv64/k1"]
+starfive     = ["azos_arch_riscv64/starfive"]
+spacemit     = ["azos_arch_riscv64/spacemit"]
 # ITS canary: the ITS skips MAPTI, so a device's MSI never
 # becomes an LPI (aarch64 only: the dependency is target-specific, so a riscv64 build never compiles it).
 its-skip-mapti = ["azos_arch_aarch64/its-skip-mapti"]

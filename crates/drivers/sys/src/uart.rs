@@ -10,7 +10,7 @@
 /// a 4-byte stride), unlike QEMU's generic 16550 model, which is
 /// byte-addressed (`reg-shift = 0`). Confirmed against StarFive's own
 /// `u-boot` tree, `arch/riscv/dts/jh7110.dtsi`, `uart0`/`uart1` nodes
-/// (<https://github.com/starfive-tech/u-boot/blob/JH7110_VisionFive2_devel/arch/riscv/dts/jh7110.dtsi>). `#[cfg(feature = "vf2")]` below switches to the
+/// (<https://github.com/starfive-tech/u-boot/blob/JH7110_VisionFive2_devel/arch/riscv/dts/jh7110.dtsi>). `#[cfg(feature = "starfive")]` below switches to the
 /// shifted, 32-bit-wide access pattern; QEMU and K1 keep the original
 /// byte-stride path (K1's own UART register-stride behavior has not been
 /// independently re-verified in this pass — out of scope until board
@@ -240,9 +240,9 @@ mod ns16550a {
     use super::*;
 
     // UART reference clock and baud-rate divisor.
-    #[cfg(not(any(feature = "vf2", feature = "k1")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     const UART_DIVISOR: u8 = 3;   // QEMU only
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     const UART_DIVISOR: u8 = 13;  // VF2 JH7110: ~115200 baud
 
     // Register offsets
@@ -260,7 +260,7 @@ mod ns16550a {
     const LSR_TEMT: u8 = 1 << 6;
 
     const LCR_8BITS: u8 = 0x03;
-    #[cfg(not(feature = "k1"))]
+    #[cfg(not(feature = "spacemit"))]
     const LCR_DLAB: u8 = 1 << 7;
 
     const FCR_ENABLE_FIFO: u8 = 0x01;
@@ -285,13 +285,13 @@ mod ns16550a {
         unsafe { azos_drvkit::Window::new(UART_BASE) }
     }
 
-    #[cfg(not(any(feature = "vf2", feature = "k1")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     #[inline(always)]
     fn read_reg(reg: usize) -> u8 {
         regs().read8(reg)
     }
 
-    #[cfg(not(any(feature = "vf2", feature = "k1")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     #[inline(always)]
     fn write_reg(reg: usize, val: u8) {
         regs().write8(reg, val)
@@ -312,13 +312,13 @@ mod ns16550a {
     // silicon: integrated behind the K1 build's `compile_error!` so it does not rot before a board exists. The
     // DW busy-detect workaround below stays VF2-only: an xscale UART is not
     // a DesignWare part.
-    #[cfg(any(feature = "vf2", feature = "k1"))]
+    #[cfg(any(feature = "starfive", feature = "spacemit"))]
     #[inline(always)]
     fn read_reg(reg: usize) -> u8 {
         regs().read32(reg << 2) as u8
     }
 
-    #[cfg(any(feature = "vf2", feature = "k1"))]
+    #[cfg(any(feature = "starfive", feature = "spacemit"))]
     #[inline(always)]
     fn write_reg(reg: usize, val: u8) {
         regs().write32(reg << 2, val as u32)
@@ -341,14 +341,14 @@ mod ns16550a {
     // IP's `reg-shift = 2`), `DW_UART_USR_BUSY = BIT(0)` — both confirmed
     // against Linux mainline `drivers/tty/serial/8250/8250_dwlib.h`:
     // <https://raw.githubusercontent.com/torvalds/linux/master/drivers/tty/serial/8250/8250_dwlib.h>
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     const REG_USR: usize = 0x1f;
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     const USR_BUSY: u8 = 1 << 0;
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     const LCR_SPAR: u8 = 1 << 5;
 
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     fn set_lcr(value: u8) {
         write_reg(REG_LCR, value);
         if (read_reg(REG_LCR) & !LCR_SPAR) == (value & !LCR_SPAR) {
@@ -375,7 +375,7 @@ mod ns16550a {
         write_reg(REG_LCR, value);
     }
 
-    #[cfg(not(feature = "vf2"))]
+    #[cfg(not(feature = "starfive"))]
     #[inline(always)]
     fn set_lcr(value: u8) {
         write_reg(REG_LCR, value);
@@ -384,7 +384,7 @@ mod ns16550a {
     pub fn init() {
         write_reg(REG_IER, 0x00);
 
-        #[cfg(not(feature = "k1"))]
+        #[cfg(not(feature = "spacemit"))]
         {
             set_lcr(LCR_DLAB);
             write_reg(REG_RBR, UART_DIVISOR);
@@ -1204,9 +1204,9 @@ fn registered_console() -> Option<&'static dyn Console> {
 /// K1's real UART0 IRQ number has not been independently verified in this
 /// pass — kept on the QEMU-shaped default (out of scope until board
 /// bring-up).
-#[cfg(all(target_arch = "riscv64", not(feature = "vf2")))]
+#[cfg(all(target_arch = "riscv64", not(feature = "starfive")))]
 pub const UART_IRQ: u32 = 10;
-#[cfg(all(target_arch = "riscv64", feature = "vf2"))]
+#[cfg(all(target_arch = "riscv64", feature = "starfive"))]
 pub const UART_IRQ: u32 = 32;
 /// aarch64 / GICv3: QEMU `virt` wires the PL011 to SPI 1 — INTID =
 /// (32 = first SPI) + 1 = 33, the standard, widely-documented `virt`

@@ -266,7 +266,7 @@ fn net_tx_batch_selfcheck() {
 /// interrupt source (PLIC source 7, `jh7110.dtsi`), switching the driver to
 /// interrupt mode BEFORE the line is unmasked. When the NIC does not come up
 /// the stack runs on whatever else it finds.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub(crate) fn install_dwmac() {
     if let Err(e) = azos_drv_net::dwmac::board::init(azos_drv_net::dwmac::Config::JH7110_GMAC0) {
         azos_drv_sys::kerr!("[NET] gmac0 (DesignWare QoS) init failed: {:?}", e);

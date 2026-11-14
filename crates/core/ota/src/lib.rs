@@ -381,10 +381,10 @@ fn read_boot_meta_stored() -> BootMeta {
 /// Return the platform ID for the currently running kernel.
 #[must_use] 
 pub fn ota_current_platform() -> u8 {
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     { return OTA_PLATFORM_VF2; }
-    #[cfg(feature = "k1")]
+    #[cfg(feature = "spacemit")]
     { return OTA_PLATFORM_K1; }
-    #[cfg(not(any(feature = "vf2", feature = "k1")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     { OTA_PLATFORM_QEMU }
 }

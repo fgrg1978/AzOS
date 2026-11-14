@@ -20,8 +20,8 @@ use crate::*;
 /// `esc`, `rc`) branch on `target_arch` in their own crates — the
 /// same "simulated in QEMU on both ISAs" property `install_board_hw`'s own
 /// doc establishes for GPIO/PWM/I2C — so this compiles and behaves
-/// identically on both targets; the `#[cfg(feature = "k1")]`/`#[cfg(any(
-/// feature = "vf2", feature = "k1"))]` blocks stay feature-gated, unrelated
+/// identically on both targets; the `#[cfg(feature = "spacemit")]`/`#[cfg(any(
+/// feature = "starfive", feature = "spacemit"))]` blocks stay feature-gated, unrelated
 /// to `target_arch`.
 ///
 /// **Call only after `install_board_hw()` and after network bring-up**
@@ -158,9 +158,9 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
     //
     // Compiled only with Kconfig `RC_INPUT` (feature `rc-input`); the
     // receiver's say in the safety path is crates/domains/robot/safety-core/src/enforce.rs.
-    #[cfg(all(feature = "rc-input", not(any(feature = "vf2", feature = "k1", feature = "rpi5"))))]
+    #[cfg(all(feature = "rc-input", not(any(feature = "starfive", feature = "spacemit", feature = "rpi5"))))]
     azos_robot_drivers::rc::rc_init(azos_robot_drivers::rc::RcMode::Simulated);
-    #[cfg(all(feature = "rc-input", any(feature = "vf2", feature = "k1", feature = "rpi5")))]
+    #[cfg(all(feature = "rc-input", any(feature = "starfive", feature = "spacemit", feature = "rpi5")))]
     azos_robot_drivers::rc::rc_init(azos_robot_drivers::rc::RcMode::Sbus);
     kprintln!();
 }

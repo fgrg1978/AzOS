@@ -52,7 +52,7 @@
 
 // The vf2 and k1 boards carry no virtio-gpu device: `init_at` below refuses
 // every window.
-#![cfg_attr(any(feature = "vf2", feature = "k1"), allow(unused_imports, dead_code))]
+#![cfg_attr(any(feature = "starfive", feature = "spacemit"), allow(unused_imports, dead_code))]
 
 use core::sync::atomic::{fence, Ordering};
 
@@ -570,12 +570,12 @@ fn map_buffers(g: &mut Gpu, dma: Dma) -> Result<(), GpuError> {
 /// (`kernel/src/boot/hwbus.rs`: the stage that settles every device no earlier
 /// stage named, in task context), before the framebuffer is registered
 /// (`kernel/src/boot/fb.rs` then asks [`framebuffer`]).
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub fn init_at(_base: usize) -> Result<(), ()> {
     Err(())
 }
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub fn init_at(base: usize) -> Result<(), ()> {
     let mut g = GPU.lock();
     match init_mmio(&mut g, base) {
@@ -591,7 +591,7 @@ pub fn init_at(base: usize) -> Result<(), ()> {
     }
 }
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 fn init_mmio(g: &mut Gpu, base: usize) -> Result<(), GpuError> {
     if g.t.is_some() {
         return Err(GpuError::Busy);

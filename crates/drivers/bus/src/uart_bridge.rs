@@ -25,7 +25,7 @@ use core::sync::atomic::AtomicBool;
 static ESTOP_LINE: AtomicBool = AtomicBool::new(false);
 
 /// Whether this build has the bridge hardware.
-pub const BRIDGE_IN_BUILD: bool = cfg!(feature = "vf2");
+pub const BRIDGE_IN_BUILD: bool = cfg!(feature = "starfive");
 
 /// Give the line to the kernel's e-stop reader and initialise it, whatever
 /// else brings the network up. Called at boot, before any ring-3 program can
@@ -42,31 +42,31 @@ fn claimed_for_estop() -> bool {
 
 // ── QEMU / K1: no bridge hardware ───────────────────────────────────────────
 
-#[cfg(not(feature = "vf2"))]
+#[cfg(not(feature = "starfive"))]
 pub fn bridge_init() -> i32 { -1 }
 
-#[cfg(not(feature = "vf2"))]
+#[cfg(not(feature = "starfive"))]
 pub fn bridge_is_ready() -> bool { false }
 
-#[cfg(not(feature = "vf2"))]
+#[cfg(not(feature = "starfive"))]
 pub fn bridge_send(_data: &[u8]) -> i32 { -1 }
 
-#[cfg(not(feature = "vf2"))]
+#[cfg(not(feature = "starfive"))]
 pub fn bridge_recv(_buf: &mut [u8]) -> i32 { 0 }
 
 /// Same shape as the real one so a caller does not need a `cfg`. Zeroes are
 /// honest here: with no bridge there is no link to lose bytes on.
-#[cfg(not(feature = "vf2"))]
+#[cfg(not(feature = "starfive"))]
 pub fn bridge_losses() -> (u32, u32) { (0, 0) }
 
-#[cfg(not(feature = "vf2"))]
+#[cfg(not(feature = "starfive"))]
 pub fn bridge_info() {
     azos_drv_sys::kprintln!("[BRIDGE] Not available (no VF2 UART1)");
 }
 
 // ── VF2: NS16550A UART1 for ESP32 bridge ─────────────────────────────────────
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 mod uart1 {
     use azos_drvkit::Mmio;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -338,7 +338,7 @@ mod uart1 {
     }
 }
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub use uart1::*;
 
 // ── The `Uart` interface (azos_devif::uart) ───────────────────────────────────

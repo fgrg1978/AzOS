@@ -558,7 +558,7 @@ pub fn decode_mode_cmd(payload: &[u8]) -> Option<ModeCmd> {
 /// e-stop / degraded-mode containment.
 ///
 /// A pure predicate so the two `crates/domains/robot/safety-core/src/frames.rs` dispatch sites — the TCP
-/// companion link and the `feature = "vf2"` UART bridge, which is compiled out of
+/// companion link and the `feature = "starfive"` UART bridge, which is compiled out of
 /// every QEMU build — and the host tests all share one answer, instead of two
 /// (or three) copies of the same comparison that can silently drift apart.
 pub fn mode_clears_containment(mode_id: u8) -> bool {

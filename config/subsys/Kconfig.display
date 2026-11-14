@@ -6,7 +6,7 @@ config DRV_DISPLAY_HDMI
     # cargo-feature: hdmi
     bool "HDMI framebuffer (VF2 DC8200 + HDMI TX)"
     default n
-    depends on BOARD_VF2
+    depends on SOC_STARFIVE
     help
       Kernel feature `hdmi` (crates/drivers/display). Fixed resolution
       (HDMI_WIDTH/HDMI_HEIGHT, "Platform / Board"), no EDID, solid-colour

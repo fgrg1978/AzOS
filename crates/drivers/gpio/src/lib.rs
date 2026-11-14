@@ -23,7 +23,7 @@ pub mod debounce;
 /// The JH7110 sys pin controller's GPIO interrupt registers over a trait
 /// (`gpio.rs`'s `mmio` module is the kernel half). Compiled for the VF2 only;
 /// the host suite pulls the file in with `#[path]`.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub mod gpio_jh7110_irq;
 
 /// The pins a kernel service holds for itself (a fan's supply and
@@ -36,5 +36,5 @@ pub mod hold;
 /// The SpacemiT K1 controller's registers over a trait (`gpio.rs`'s `k1`
 /// module is the kernel half). Compiled for the K1 only; the host suite pulls
 /// the file in with `#[path]`.
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 pub mod gpio_k1;

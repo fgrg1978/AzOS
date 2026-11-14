@@ -430,13 +430,13 @@ fn ring3_quiesce(dev: u32) -> bool {
     if d.kind != BusKind::VirtioMmio || d.base == 0 {
         return false;
     }
-    #[cfg(not(any(feature = "vf2", feature = "k1")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     {
         // SAFETY: the transport window the enumerator read, which the kernel
         // keeps mapped; a reset touches only its status register.
         unsafe { azos_drv_virtio::virtio::reset_confirmed(d.base as *mut u32) }
     }
-    #[cfg(any(feature = "vf2", feature = "k1"))]
+    #[cfg(any(feature = "starfive", feature = "spacemit"))]
     {
         false
     }

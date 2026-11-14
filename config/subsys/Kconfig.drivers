@@ -122,7 +122,7 @@ config DRV_PCI
     # cargo-feature: pci
     bool "PCI bus: ECAM enumeration, MSI-X, virtio-pci transport"
     default n
-    depends on BOARD_QEMU || BOARD_VF2 || BOARD_RPI5
+    depends on BOARD_QEMU || SOC_STARFIVE || BOARD_RPI5
     help
       Kernel feature `pci` (crates/drivers/pci; virtio-pci modern transport
       for virtio-net). QEMU, and the boards whose PCIe controller PCI_SOC_HOST
@@ -156,7 +156,7 @@ config PCI_MAX_FUNCTIONS
 config PCI_SOC_HOST
     # cargo-feature: pci-soc-host
     bool "SoC PCIe host controllers: JH7110 (PLDA) and BCM2712 (brcmstb)"
-    depends on DRV_PCI && SOC_FRAMEWORKS && (BOARD_VF2 || BOARD_RPI5)
+    depends on DRV_PCI && SOC_FRAMEWORKS && (SOC_STARFIVE || BOARD_RPI5)
     default y
     help
       Emits the kernel cargo feature `pci-soc-host`. The PCIe controllers of
@@ -1233,7 +1233,7 @@ menu "I2C bus transactions"
 config I2C_DESIGNWARE
     # cargo-feature: i2c-dw
     bool "I2C: Synopsys DesignWare controllers (VisionFive 2, Raspberry Pi 5 RP1, Intel LPSS)"
-    depends on !BOARD_K1
+    depends on !SOC_SPACEMIT
     default y if BOARD_VF2 || BOARD_RPI5
     default n
     help
@@ -1287,7 +1287,7 @@ config I2C_DW_RX_FIFO_DEPTH
 
 config I2C_K1_FAST_MODE
     bool "I2C: SpacemiT K1 controllers in fast mode (400 kHz)"
-    depends on BOARD_K1
+    depends on SOC_SPACEMIT
     default y
     help
       The K1's I2C controllers (`spacemit,k1-i2c`, crates/drivers/bus/src/

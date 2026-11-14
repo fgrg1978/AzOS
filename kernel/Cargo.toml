@@ -5,11 +5,6 @@ edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
-# Pass --features vf2 to target StarFive VisionFive 2 (JH7110).
-# Pass --features k1  to target SpacemiT K1 (BananaPi BPI-F3, RV64GCVB + RVV1.0).
-# Pass --features rvv to enable RISC-V Vector Extension benchmarks (QEMU only).
-# vf2 and rvv are mutually exclusive (VF2 has no V extension).
-# k1 includes rvv because the K1 has native RVV 1.0 (VLEN=256).
 [features]
 # No `default` list: Kconfig is the only source of the feature set.
 # Every build gets its features from the expanded .config through
@@ -88,39 +83,28 @@ ps2 = []
 # features do not turn it on: Kconfig LINK_PROVISIONING_ENFORCED does, on every
 # build but BUILD_TYPE_DEV, through
 # tools/build/kconfig_to_cargo.py like any other symbol.
-# `azos_crypto/no-bitmanip`: the VF2 kernel carries no bit-manipulation
-# instruction, not even behind runtime detection (gate row `vf2: no B
-# extension`); its SHA-256 is the generic one.
-vf2 = [
-    "azos_drv_base/vf2", "azos_arch/vf2", "azos_drv_sys/vf2",
-    "azos_drv_gpio/vf2", "azos_drv_bus/vf2", "azos_drv_virtio/vf2",
-    "azos_drv_block/vf2", "azos_drv_net/vf2", "azos_drv_sensor?/vf2",
-    "azos_drv_actuator?/vf2",
-    "azos_robot_drivers?/vf2", "azos_ota/vf2", "azos_crypto/no-bitmanip",
-    "i2c-dw",
+# Kconfig SOC_STARFIVE and SOC_SPACEMIT: the native drivers of a SoC family's
+# on-chip controllers. Each binds from the device tree's `compatible` and takes
+# its window and lines from the node, so the two may be in one image. What the
+# boards need besides (the ISA level, `rvv`, I2C_DESIGNWARE) is their own
+# Kconfig symbols, defaulted by BOARD_VF2 and BOARD_K1.
+starfive = [
+    "azos_drv_base/starfive", "azos_arch/starfive", "azos_drv_sys/starfive",
+    "azos_drv_gpio/starfive", "azos_drv_bus/starfive", "azos_drv_virtio/starfive",
+    "azos_drv_block/starfive", "azos_drv_net/starfive", "azos_drv_sensor?/starfive",
+    "azos_drv_actuator?/starfive",
+    "azos_robot_drivers?/starfive", "azos_ota/starfive",
 ]
-# Composes `rvv` rather than re-listing its members. It used to hand-copy four
-# of the five (`arch`, `shell`, `ml`, `camera`) and drop two things: the
-# KERNEL's own `rvv` feature, which is what selects `context_switch_rvv.S`
-# over the scalar one in `main.rs`, and `azos_sched/rvv`. So a
-# `--features k1` build emitted vector instructions from `arch-riscv64`'s
-# kernels (reached by `ml` and `camera`) while linking a context switch that
-# leaves `v0`-`v31` untouched across a preemption — on the one board with real
-# vector hardware. The gate could not see it: `build_board "k1 (+linker)"`
-# checks that it compiles, and it does.
-#
-# Composing used to pull `azos_sched/rvv` in as well, which compiled the
-# K-C24 double-dispatch protection OUT of the scheduler — and because `k1`
-# composes `rvv`, the board with real vector hardware selected that build
-# transitively. `context_switch_rvv.S` now clears `context_saving` itself
-# (K-C23 tail), the `azos_sched/rvv` feature is deleted, and both builds
-# run the identical scheduler. Nothing here exempts anything any more.
-k1 = [
-    "rvv", "azos_drv_base/k1", "azos_arch/k1", "azos_drv_sys/k1",
-    "azos_drv_gpio/k1", "azos_drv_bus/k1", "azos_drv_virtio/k1",
-    "azos_drv_block/k1", "azos_drv_sensor?/k1", "azos_drv_actuator?/k1",
-    "azos_robot_drivers?/k1", "azos_ota/k1",
+spacemit = [
+    "azos_drv_base/spacemit", "azos_arch/spacemit", "azos_drv_sys/spacemit",
+    "azos_drv_gpio/spacemit", "azos_drv_bus/spacemit", "azos_drv_virtio/spacemit",
+    "azos_drv_block/spacemit", "azos_drv_sensor?/spacemit", "azos_drv_actuator?/spacemit",
+    "azos_robot_drivers?/spacemit", "azos_ota/spacemit",
 ]
+# Kconfig RV_ZBB_NEVER: no bit-manipulation instruction in the image, not even
+# behind runtime detection (gate row `vf2: no B extension`); the SHA-256 is the
+# generic one.
+no-bitmanip = ["azos_crypto/no-bitmanip"]
 # Raspberry Pi 5 (BOARD_RPI5): `make rpi5`, kernel8.img for the Pi firmware.
 rpi5 = ["azos_robot_drivers?/rpi5", "azos_drv_bus/rpi5", "i2c-dw"]
 # Kconfig I2C_DESIGNWARE: the Synopsys DesignWare I2C controllers (the JH7110's,
@@ -1097,7 +1081,7 @@ sched-reap-event = ["azos_sched/sched-reap-event"]
 # resolution (HDMI_WIDTH/HDMI_HEIGHT in config/arch/Kconfig.platform), no EDID
 # negotiation, solid-color milestone only — never validated against real
 # hardware (QEMU has no model for this peripheral at all).
-hdmi = ["azos_display", "azos_display/vf2"]
+hdmi = ["azos_display", "azos_display/starfive"]
 # QEMU-only ramfb framebuffer test (crates/drivers/display/src/ramfb.rs) — a
 # generic "can this kernel drive a framebuffer" check, unrelated to the
 # real VF2 DC8200/HDMI TX driver (`hdmi` above), which QEMU can't

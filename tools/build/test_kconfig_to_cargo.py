@@ -110,28 +110,28 @@ DEFCONFIG_EXPECTATIONS: list[tuple[str, str, set[str], set[str]]] = [
         "generic-sbc-riscv64-dev",
         "riscv64imac-unknown-none-elf",
         set(),                              # no features required
-        {"vf2", "k1"},  # must not appear
+        {"starfive", "spacemit"},  # must not appear
     ),
     # the riscv64 gate kernel (robot)
     (
         "robot-sbc-riscv64-dev+qemu+linux+gui",
         "riscv64imac-unknown-none-elf",
         set(),
-        {"vf2", "k1"},
+        {"starfive", "spacemit", "no-bitmanip"},
     ),
-    # vf2 — must emit vf2 feature
+    # vf2 — the StarFive driver set, no B instruction, the JH7110 frameworks
     (
         "robot-sbc-riscv64+vf2",
         "riscv64imac-unknown-none-elf",
-        {"vf2", "soc", "soc-jh7110"},       # SOC_FRAMEWORKS / SOC_JH7110, the board's frameworks
-        {"k1", "soc-k1", "iommu-riscv"},    # the JH7110 has no IOMMU unit
+        {"starfive", "no-bitmanip", "i2c-dw", "soc", "soc-jh7110"},
+        {"spacemit", "soc-k1", "rvv", "vf2", "iommu-riscv"},  # the JH7110 has no IOMMU unit
     ),
-    # k1 — must emit k1 feature, and the K1 providers of the SoC frameworks
+    # k1 — the SpacemiT driver set, the vector unit, the K1 frameworks
     (
         "robot-sbc-riscv64+k1",
         "riscv64imac-unknown-none-elf",
-        {"k1", "soc", "soc-k1"},            # SOC_FRAMEWORKS / SOC_K1, the board's frameworks
-        {"vf2", "soc-jh7110"},
+        {"spacemit", "rvv", "soc", "soc-k1"},
+        {"starfive", "soc-jh7110", "no-bitmanip", "i2c-dw", "k1"},
     ),
     # embedded — no cargo feature at all: its sizing is constants only, and
     # small-mem (PMM capped at 128 pages) must not come back
@@ -139,21 +139,21 @@ DEFCONFIG_EXPECTATIONS: list[tuple[str, str, set[str], set[str]]] = [
         "generic-embedded-riscv64+board-generic",
         "riscv64imac-unknown-none-elf",
         set(),
-        {"azos_mm/small-mem", "vf2", "k1", "qemu"},
+        {"azos_mm/small-mem", "starfive", "spacemit", "qemu"},
     ),
     # fleet — all defaults, large caps via constants (no cargo features)
     (
         "generic-server-riscv64+board-generic",
         "riscv64imac-unknown-none-elf",
         set(),
-        {"vf2", "k1"},
+        {"starfive", "spacemit"},
     ),
     # qemu-aarch64 — must emit aarch64 target
     (
         "robot-sbc-aarch64-dev+qemu+linux+gui",
         "aarch64-unknown-none-softfloat",
         set(),
-        {"vf2", "k1", "soc", "soc-jh7110", "soc-k1"},  # no aarch64 board enables the SoC frameworks
+        {"starfive", "spacemit", "soc", "soc-jh7110", "soc-k1"},  # no aarch64 board enables the SoC frameworks
     ),
 ]
 
@@ -213,7 +213,7 @@ def test_kernel_features_parseable() -> None:
     """Smoke test: we can parse kernel/Cargo.toml features block."""
     feats = parse_kernel_features(KERNEL_CARGO_TOML)
     # Known features that must be present
-    for expected in ("vf2", "k1", "qemu",
+    for expected in ("starfive", "spacemit", "no-bitmanip", "qemu",
                      "rvv", "dhcp-smoke",
                      "secure-boot-enforced"):
         assert expected in feats, f"Expected feature '{expected}' missing from kernel/Cargo.toml"
@@ -1583,10 +1583,11 @@ def test_select_applies_a_selection_through_kconfig() -> None:
         assert r.returncode == 1 and "CONFIG_HV=y does not hold" in r.stderr, r
         r = sel("CONFIG_VIRT_HOSTED=y")
         assert r.returncode == 0 and "hv" in r.stdout.split("--features ", 1)[1].split()[0].split(","), r
-        # The board is a choice: naming another one moves the configuration to it.
-        r = sel("vf2")
+        # A choice member's feature moves its choice to it (RV_ZBB: probe to n).
+        r = sel("no-bitmanip")
         feats = r.stdout.split("--features ", 1)[1].split()[0].split(",")
-        assert r.returncode == 0 and "vf2" in feats and "qemu" not in feats, r
+        assert r.returncode == 0 and "no-bitmanip" in feats and "qemu" in feats, r
+        assert "CONFIG_RV_ZBB_NEVER=y" in (t / "s.config").read_text().splitlines()
         r = sel("no-such-feature")
         assert r.returncode == 1 and "not a feature" in r.stderr, r
         # Nothing to apply: the configuration's own features, copied unchanged.
@@ -1618,8 +1619,6 @@ def test_select_applies_a_selection_through_kconfig() -> None:
         r = sel("supall-smoke,CONFIG_BOARD_IO=n")
         assert r.returncode == 1 and "CONFIG_BOARD_IO (for `supall-smoke`)" in r.stderr, r
         # A hook never switches a choice: off QEMU, a QEMU hook is refused.
-        r = sel("vf2,supall-smoke")
-        assert r.returncode == 1 and "CONFIG_BOARD_QEMU (for `supall-smoke`)" in r.stderr, r
         _expand(["CONFIG_BOARD_VF2=y", "CONFIG_BUILD_TYPE_DEV=y"], t, "v.config")
         r = subprocess.run([sys.executable, str(script), "--select", "supall-smoke",
                             "--out", str(t / "s.config"), str(t / "v.config")], capture_output=True, text=True)

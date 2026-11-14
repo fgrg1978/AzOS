@@ -233,11 +233,11 @@ fn kernel_line(irq: u32) -> bool {
     } else if let Some(woke) = {
         // An SD/eMMC host's completion (`boot::blk_irq::wire_mmc_irq`): the
         // events are harvested here and its waiter sleeps until this wake.
-        #[cfg(feature = "vf2")]
+        #[cfg(feature = "starfive")]
         { azos_drv_block::dwmshc::irq(irq) }
-        #[cfg(any(feature = "k1", feature = "mmc-flush-smoke"))]
+        #[cfg(any(feature = "spacemit", feature = "mmc-flush-smoke"))]
         { azos_drv_block::mmc::irq(irq) }
-        #[cfg(not(any(feature = "vf2", feature = "k1", feature = "mmc-flush-smoke")))]
+        #[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "mmc-flush-smoke")))]
         { None::<bool> }
     } {
         woke

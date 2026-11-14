@@ -18,7 +18,7 @@ pub mod i2c_dw;
 
 // SpacemiT K1 I2C master: the byte-at-a-time state machine `i2c.rs` drives
 // on the K1 board.
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 pub mod i2c_k1;
 
 // SPI master: the `Spi` interface over the board's controllers (or the

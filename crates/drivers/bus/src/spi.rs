@@ -50,7 +50,7 @@ impl SpiDevice {
 
 // ── QEMU: in-memory simulation ────────────────────────────────────────────────
 
-#[cfg(not(any(feature = "vf2", feature = "k1", feature = "rpi5", feature = "spi-pl022", feature = "spi-dw")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "rpi5", feature = "spi-pl022", feature = "spi-dw")))]
 mod sim {
     use super::*;
     use azos_sync::SpinLock;
@@ -228,7 +228,7 @@ mod sim {
     }
 }
 
-#[cfg(not(any(feature = "vf2", feature = "k1", feature = "rpi5", feature = "spi-pl022", feature = "spi-dw")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "rpi5", feature = "spi-pl022", feature = "spi-dw")))]
 pub use sim::*;
 
 // ── No controller: a board build without its master's driver ────────────────
@@ -237,7 +237,7 @@ pub use sim::*;
 // for does (`i2c.rs`): the `Spi` interface reports `NO_RESOURCE`/`FAULT` and
 // the chips behind it are not started.
 
-#[cfg(all(any(feature = "vf2", feature = "k1", feature = "rpi5"), not(any(feature = "spi-pl022", feature = "spi-dw"))))]
+#[cfg(all(any(feature = "starfive", feature = "spacemit", feature = "rpi5"), not(any(feature = "spi-pl022", feature = "spi-dw"))))]
 mod none {
     /// No controller is driven: every call fails.
     pub const SPI_CONTROLLER_DRIVEN: bool = false;
@@ -257,7 +257,7 @@ mod none {
     pub fn spi_frame_max(_bus: u8, _cs: u8) -> Option<usize> { Some(0) }
 }
 
-#[cfg(all(any(feature = "vf2", feature = "k1", feature = "rpi5"), not(any(feature = "spi-pl022", feature = "spi-dw"))))]
+#[cfg(all(any(feature = "starfive", feature = "spacemit", feature = "rpi5"), not(any(feature = "spi-pl022", feature = "spi-dw"))))]
 pub use none::*;
 
 // ── The controllers the hardware bus binds (PL022, DesignWare SSI) ──────────

@@ -35,9 +35,9 @@ azos_hwbus = { path = "../../../../../crates/drivers/hwbus" }
 # `instances.rs` is pulled in verbatim too: its canaries are drivers-tests'
 # rows, never enabled here.
 # `pwm_domain.rs` is pulled in verbatim (real code) and selects its instance
-# shape on a `vf2` cfg the drivers crate declares. Echoed here so the pulled
+# shape on a `starfive` cfg the drivers crate declares. Echoed here so the pulled
 # module does not emit `unexpected_cfgs` -- declared rather than silenced, so
 # the condition stays visible in the source. Same treatment, and the same
 # reason, as tests/host/drivers-tests/Cargo.toml.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("vf2", "k1", "instances-reuse-canary", "instances-no-drain-canary", "sensor-drop-canary", "sensor-reserve-canary", "pid-no-rebaseline-canary", "pid-max-dt-fixed-canary"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("starfive", "spacemit", "instances-reuse-canary", "instances-no-drain-canary", "sensor-drop-canary", "sensor-reserve-canary", "pid-no-rebaseline-canary", "pid-max-dt-fixed-canary"))'] }

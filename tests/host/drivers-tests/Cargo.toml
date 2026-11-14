@@ -54,12 +54,12 @@ azos_virtio_rng = { path = "../../../crates/drivers/virtio-rng" }
 # green. The kernel builds with overflow-checks = true and panic = "abort",
 # which is what turns a wrapped subtraction into a board reset, so a suite
 # that does not match it is testing a different program.
-# can.rs is split by both `vf2` and `k1`, i2c.rs by `i2c-dw` and `k1`, spi.rs by
+# can.rs is split by both `starfive` and `spacemit`, i2c.rs by `i2c-dw` and `spacemit`, spi.rs by
 # `spi-pl022` and `spi-dw`. Echoed here so the pulled modules do not emit
 # unexpected_cfgs -- declared rather than silenced, so the condition stays
 # visible in the source.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("vf2", "k1", "rpi5", "i2c-dw", "spi-pl022", "spi-dw"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("starfive", "spacemit", "rpi5", "i2c-dw", "spi-pl022", "spi-dw"))'] }
 
 [profile.release]
 overflow-checks = true

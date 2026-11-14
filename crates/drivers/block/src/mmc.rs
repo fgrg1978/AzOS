@@ -60,7 +60,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsiz
 use crate::dev_queue::{DevQueue, Turn};
 use crate::sd_csd::{csd_from_sdhci, csd_sectors};
 
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 use azos_drv_base::platform::hw::{MMC0_BASE, MMC1_BASE};
 
 // ── SDHCI register offsets ────────────────────────────────────────────────────
@@ -868,7 +868,7 @@ pub enum MmcSlot {
     Sd   = 1, // SDIO1 @ MMC1_BASE — microSD slot
 }
 
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 fn slot_base(slot: MmcSlot) -> usize {
     match slot { MmcSlot::Emmc => MMC0_BASE, MmcSlot::Sd => MMC1_BASE }
 }
@@ -876,20 +876,20 @@ fn slot_base(slot: MmcSlot) -> usize {
 /// `mmc-pci` (QEMU only): the SDHCI register block is BAR 0 of QEMU's
 /// `sdhci-pci`, at whatever address the kernel assigned — see
 /// [`mmc_bind_pci_bar`]. Both slots name it; 0 = not bound.
-#[cfg(not(feature = "k1"))]
+#[cfg(not(feature = "spacemit"))]
 static PCI_BAR: AtomicUsize = AtomicUsize::new(0);
 /// The PLIC/APLIC source the function's INTx pin is wired to.
-#[cfg(not(feature = "k1"))]
+#[cfg(not(feature = "spacemit"))]
 static PCI_LINE: AtomicU32 = AtomicU32::new(u32::MAX);
 
-#[cfg(not(feature = "k1"))]
+#[cfg(not(feature = "spacemit"))]
 fn slot_base(_slot: MmcSlot) -> usize {
     PCI_BAR.load(Ordering::Acquire)
 }
 
 /// Point this driver at a mapped SDHCI BAR (`mmc-pci`, QEMU only) whose INTx
 /// arrives on interrupt-controller source `line`.
-#[cfg(not(feature = "k1"))]
+#[cfg(not(feature = "spacemit"))]
 pub fn mmc_bind_pci_bar(base: usize, line: u32) {
     PCI_LINE.store(line, Ordering::Release);
     PCI_BAR.store(base, Ordering::Release);
@@ -898,12 +898,12 @@ pub fn mmc_bind_pci_bar(base: usize, line: u32) {
 /// The interrupt-controller source of `slot`'s SDHCI block. K1: the sources
 /// of `sdhci0` and `emmc` (`k1.dtsi`: 99, 101), which `MMC0_BASE` /
 /// `MMC1_BASE` name.
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 fn board_irq_line(slot: MmcSlot) -> Option<u32> {
     Some(match slot { MmcSlot::Emmc => 99, MmcSlot::Sd => 101 })
 }
 
-#[cfg(not(feature = "k1"))]
+#[cfg(not(feature = "spacemit"))]
 fn board_irq_line(_slot: MmcSlot) -> Option<u32> {
     Some(PCI_LINE.load(Ordering::Acquire)).filter(|&l| l != u32::MAX)
 }

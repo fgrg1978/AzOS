@@ -26,8 +26,8 @@
 // avoids two `pub mod hw` definitions colliding on the actual
 // `aarch64-unknown-none` target.
 #[cfg(not(any(
-    feature = "vf2",
-    feature = "k1",
+    feature = "starfive",
+    feature = "spacemit",
     all(target_arch = "aarch64", target_os = "none"),
     all(target_arch = "x86_64", target_os = "none"),
 )))]
@@ -138,7 +138,7 @@ pub mod hw {
 //
 // `pm.rs`'s `pm_clock_gate`/`dvfs_set_freq` syscrg write was already flagged
 // unverified before this pass and is unchanged here.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub mod hw {
     pub const PLATFORM_NAME: &str = "StarFive VisionFive 2 (JH7110)";
 
@@ -292,7 +292,7 @@ pub mod hw {
 }
 
 // ── SpacemiT K1 (BananaPi BPI-F3) ─────────────────────────────────────────────
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 pub mod hw {
     pub const PLATFORM_NAME: &str = "SpacemiT K1 (BananaPi BPI-F3)";
 
@@ -368,7 +368,7 @@ pub mod hw {
     /// apbc"` in mainline `k1.dtsi` — and mainline
     /// has no watchdog node anywhere on this SoC (`grep -i "watchdog\|wdt"
     /// k1.dtsi` → none). Kept as a named constant only because
-    /// `wdt.rs`'s `hw_wdt_init` used to write here under `feature = "k1"`;
+    /// `wdt.rs`'s `hw_wdt_init` used to write here under `feature = "spacemit"`;
     /// that call is now gated off by `wdt_has_hardware()` returning `false`
     /// for `k1` — this address is unused, not a corrected target.
     pub const WDT_BASE:    usize = 0xD401_5000;

@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # config/arch/Kconfig.platform — Board / SoC / platform selection
 #
-# Each BOARD_* choice locks in platform-specific
-# hardware addresses, clock frequencies, and RAM layout.
+# A BOARD_* choice sets the defaults of what the board's firmware does not
+# describe (its driver sets, timer rate, RAM size, link address); the rest
+# comes from the device tree or ACPI at boot.
 # BOARD_VF2/K1 imply ARCH_RISCV64.
 # BOARD_QEMU is ARCH-agnostic (one entry per ISA, but defaults to riscv64).
 
@@ -30,21 +31,26 @@ choice
           VirtIO block/net devices replace real hardware drivers.
 
     config BOARD_VF2
-        # cargo-feature: vf2
         bool "StarFive VisionFive 2 (JH7110, RISC-V)"
         depends on ARCH_RISCV64
         help
           StarFive VisionFive 2 SBC with JH7110 SoC.
           4-core rv64gc @ 1.5 GHz, 8 GiB LPDDR4.
           DesignWare Ethernet, StarFive GPIO/PWM/I2C controllers.
+          Not a code switch: it defaults SOC_STARFIVE (the drivers),
+          I2C_DESIGNWARE, RV64GC without bit-manipulation, the 4 MHz
+          timebase and the link address; the controllers bind from the
+          device tree.
 
     config BOARD_K1
-        # cargo-feature: k1
         bool "SpacemiT K1 / BananaPi BPI-F3 (RISC-V + RVV 1.0)"
         depends on ARCH_RISCV64
         help
           SpacemiT K1 SoC with 8-core rv64gcv @ 1.6 GHz + RVV V1.0 (VLEN=256).
           Used for ML/CNN inference acceleration paths.
+          Not a code switch: it defaults SOC_SPACEMIT (the drivers),
+          RV64GCV with Zba/Zbb/Zbs, the 24 MHz timebase and the link
+          address; the controllers bind from the device tree.
 
     config BOARD_RPI5
         # cargo-feature: rpi5
@@ -73,6 +79,37 @@ choice
           manually in the options below.
 
 endchoice
+
+config SOC_STARFIVE
+    # cargo-feature: starfive
+    bool "StarFive SoC drivers (JH7110)"
+    depends on ARCH_RISCV64
+    default y if BOARD_VF2
+    help
+      Emits the kernel cargo feature `starfive`: the native drivers of the
+      StarFive JH7110's on-chip controllers (the sys pad controller's GPIO
+      and its interrupt, the PWM, the PL022 SPI master, the DesignWare
+      watchdog and MSHC, the DesignWare QoS Ethernet, the UART1 bridge,
+      the sfctemp sensor, the camera ISP). Each binds from its device-tree
+      `compatible` and takes its window and interrupt lines from the node;
+      a tree without the node leaves that driver unbound. It is not a board
+      switch: an image may carry it with SOC_SPACEMIT and boot either SoC.
+      n: none of that code is in the image, and the controllers it drives
+      are simulated (QEMU) unless another SoC's driver set is in.
+
+config SOC_SPACEMIT
+    # cargo-feature: spacemit
+    bool "SpacemiT SoC drivers (K1)"
+    depends on ARCH_RISCV64
+    default y if BOARD_K1
+    help
+      Emits the kernel cargo feature `spacemit`: the native drivers of the
+      SpacemiT K1's on-chip controllers (`spacemit,k1-gpio`, the PWM, the
+      SPI master, the TWSI I2C masters, the SDHCI, the thermal sensor, the
+      camera ISP). Each binds from its device-tree `compatible` and takes
+      its window and interrupt lines from the node. It is not a board
+      switch: an image may carry it with SOC_STARFIVE. n: none of that code
+      is in the image.
 
 config FW_DEVICE_TREE
     # cargo-feature: fw-device-tree
@@ -256,7 +293,7 @@ config SOC_FRAMEWORKS
 config SOC_JH7110
     # cargo-feature: soc-jh7110
     bool "StarFive JH7110 providers: clock and reset controllers, power management unit, pad controllers"
-    depends on SOC_FRAMEWORKS && BOARD_VF2
+    depends on SOC_FRAMEWORKS && SOC_STARFIVE
     default y
     help
       Emits the kernel cargo feature `soc-jh7110`. Reads the
@@ -276,7 +313,7 @@ config SOC_JH7110
 config SOC_K1
     # cargo-feature: soc-k1
     bool "SpacemiT K1 providers: CPU cluster clocks with their PLL tree"
-    depends on SOC_FRAMEWORKS && BOARD_K1
+    depends on SOC_FRAMEWORKS && SOC_SPACEMIT
     default y
     help
       Emits the kernel cargo feature `soc-k1`. Reads the

@@ -45,10 +45,10 @@ use azos_drv_api::block::{
 /// `DRV_NVME`, `DRV_AHCI`), else the virtio-blk device the hardware bus bound.
 /// Zero-sized: the device is the one `queue::bind` was given, and every
 /// method is a request for the caller's Domain that waits for its outcome.
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub struct Queued;
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 impl Queued {
     #[inline]
     fn init(&self) -> Result<(), ()> {
@@ -62,7 +62,7 @@ impl Queued {
     }
 }
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 impl BlockDev for Queued {
     #[inline]
     fn geometry(&self) -> Geometry {
@@ -106,7 +106,7 @@ impl BlockDev for Queued {
     }
 }
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 type Backend = Queued;
 
 // ── Real-hardware SD backends (VisionFive 2, SpacemiT K1) ────────────────────
@@ -114,10 +114,10 @@ type Backend = Queued;
 /// DesignWare MSHC backend (VisionFive 2): the microSD controller the hardware
 /// bus bound from its device-tree node (`dwmshc::attach`). Zero-sized: the
 /// state lives in `dwmshc`.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub struct DwMshc;
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 impl DwMshc {
     #[inline]
     fn init(&self) -> Result<(), ()> {
@@ -125,7 +125,7 @@ impl DwMshc {
     }
 }
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 impl BlockDev for DwMshc {
     #[inline]
     fn geometry(&self) -> Geometry {
@@ -162,20 +162,20 @@ impl BlockDev for DwMshc {
     }
 }
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 type Backend = DwMshc;
 
 /// Boot storage slot on K1: the SD card socket (K1 naming: "Emmc" slot 0
 /// physically wires to the removable SD socket).
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 const BOOT_SLOT: crate::mmc::MmcSlot = crate::mmc::MmcSlot::Emmc;
 
 /// SDHCI MMC backend (K1). Zero-sized: state lives in `mmc::SLOT_STATE`,
 /// keyed by `BOOT_SLOT`.
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 pub struct Mmc;
 
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 impl Mmc {
     #[inline]
     fn init(&self) -> Result<(), ()> {
@@ -183,7 +183,7 @@ impl Mmc {
     }
 }
 
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 impl BlockDev for Mmc {
     #[inline]
     fn geometry(&self) -> Geometry {
@@ -222,7 +222,7 @@ impl BlockDev for Mmc {
     }
 }
 
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 type Backend = Mmc;
 
 /// The two SD backends have no request layer and no native FUA: a write that
@@ -230,7 +230,7 @@ type Backend = Mmc;
 /// own status poll, a device with nothing to flush has nothing to order, a
 /// flush that failed fails the write before it is made, and one that asks for
 /// FUA gets the refusal `fua_commit` says it would.
-#[cfg(any(feature = "vf2", feature = "k1", test))]
+#[cfg(any(feature = "starfive", feature = "spacemit", test))]
 #[inline]
 pub(crate) fn ordered_write(
     flags: u32,
@@ -249,7 +249,7 @@ pub(crate) fn ordered_write(
     write()
 }
 
-#[cfg(any(feature = "vf2", feature = "k1", test))]
+#[cfg(any(feature = "starfive", feature = "spacemit", test))]
 #[inline]
 fn flush_state(r: Result<(), FlushError>) -> Result<(), BlockError> {
     r.map_err(|e| match e {
@@ -261,11 +261,11 @@ fn flush_state(r: Result<(), FlushError>) -> Result<(), BlockError> {
 /// The board's backend: zero-sized, so a fresh value per call is the device.
 #[inline(always)]
 fn backend() -> Backend {
-    #[cfg(not(any(feature = "vf2", feature = "k1")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     return Queued;
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     return DwMshc;
-    #[cfg(feature = "k1")]
+    #[cfg(feature = "spacemit")]
     return Mmc;
 }
 

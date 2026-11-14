@@ -7,10 +7,10 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
-# Board selection, forwarded by the kernel's own `vf2` / `k1`.
-vf2 = []
-k1  = []
-# The Raspberry Pi 5 board (aarch64): like vf2/k1, no `RcMode::Simulated`.
+# The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` (Kconfig SOC_STARFIVE, SOC_SPACEMIT).
+starfive = []
+spacemit = []
+# The Raspberry Pi 5 board (aarch64): like the StarFive and SpacemiT driver sets, no `RcMode::Simulated`.
 rpi5 = []
 # Host-suite canary (tests/host/behavior-tests): the wheel-channel refusal is skipped.
 esc-wheel-channel-canary = []

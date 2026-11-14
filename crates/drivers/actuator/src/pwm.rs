@@ -47,7 +47,7 @@ impl PwmChannel {
 
 // ── QEMU: in-memory simulation ────────────────────────────────────────────────
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 mod sim {
     use super::*;
     use crate::pwm_hold::ChanHold;
@@ -220,7 +220,7 @@ mod sim {
 
 }
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub use sim::*;
 
 // ── VisionFive 2 / JH7110: register model UNVERIFIED ────
@@ -251,7 +251,7 @@ pub use sim::*;
 //   +0x10        PWMS      — shared scaled counter, read-only (unused here)
 //   +0x20+4*i    PWMCMP(i) — per-channel compare/duty value, i = 0..3
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 mod mmio {
     use super::*;
     use crate::pwm_hold::ChanHold;
@@ -547,7 +547,7 @@ mod mmio {
 
 }
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub use mmio::*;
 
 // ── SpacemiT K1: `spacemit,k1-pwm` ───────────────────────────────────────────
@@ -575,7 +575,7 @@ pub use mmio::*;
 // * the period range is the function clock's: 78 ns..5.12 ms. Longer
 //   periods (a 50 Hz servo) are refused with -1; see `pwm_k1.rs`.
 
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 mod k1 {
     use super::*;
     use crate::pwm_k1::{self, ChanState, PxaPwm};
@@ -722,5 +722,5 @@ mod k1 {
     }
 }
 
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 pub use k1::*;

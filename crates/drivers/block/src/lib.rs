@@ -16,18 +16,18 @@ pub mod dev_queue;
 pub mod queue;
 
 // The SD card's CSD register, which both SD host drivers read the size from.
-#[cfg(any(feature = "vf2", feature = "k1", feature = "mmc-pci"))]
+#[cfg(any(feature = "starfive", feature = "spacemit", feature = "mmc-pci"))]
 pub mod sd_csd;
 
 // SDHCI SD/eMMC driver: the SpacemiT K1's MMC blocks (`spacemit,k1-sdhci`);
 // on QEMU only under `mmc-pci`, which binds it to a `sdhci-pci` BAR for the
 // MMC flush row.
-#[cfg(any(feature = "k1", feature = "mmc-pci"))]
+#[cfg(any(feature = "spacemit", feature = "mmc-pci"))]
 pub mod mmc;
 
 // DesignWare MSHC SD driver: the StarFive JH7110's SDIO blocks
 // (`starfive,jh7110-mmc`), bound from the device tree by the hardware bus.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub mod dwmshc;
 
 // NVMe over PCIe (Kconfig DRV_NVME): the boot block device in place of

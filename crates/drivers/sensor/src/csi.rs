@@ -114,7 +114,7 @@ fn u8_to_fmt(v: u8) -> PixFmt {
 
 // ── Platform register bases (real hardware — stubs for now) ──────────────────
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 #[allow(dead_code)]
 mod hw {
     /// JH7110 ISP base address.
@@ -125,7 +125,7 @@ mod hw {
     pub const CLK_ISP_BASE: usize = 0x1302_0000;
 }
 
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 #[allow(dead_code)]
 mod hw {
     /// SpacemiT K1 ISP base address (approximate — from datasheet).
@@ -178,7 +178,7 @@ pub fn csi_init(width: u16, height: u16, fmt: PixFmt) {
     azos_drv_gpio::gpio::gpio_set_direction(CAMERA_POWER_GPIO, azos_drv_gpio::gpio::GpioDir::Output);
 
     // Platform-specific init
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     {
         // JH7110 ISP init sequence:
         // 1. Enable ISP clock domain (CLK_ISP_BASE)
@@ -192,7 +192,7 @@ pub fn csi_init(width: u16, height: u16, fmt: PixFmt) {
         // For now: camera captures work via the simulation path.
         azos_drv_sys::kprintln!("[CSI] VF2 JH7110 ISP init (base=0x{:08X})", hw::ISP_BASE);
     }
-    #[cfg(feature = "k1")]
+    #[cfg(feature = "spacemit")]
     {
         azos_drv_sys::kprintln!("[CSI] K1 SpacemiT ISP init (base=0x{:08X})", hw::ISP_BASE);
     }
@@ -396,11 +396,11 @@ pub fn csi_info() {
     azos_drv_sys::kconsoleln!("[CSI] {}x{} {} ({} bytes/frame)", w, h, fmt_name, frame_bytes);
     azos_drv_sys::kconsoleln!("[CSI] Power: {}, Frames: {}", if powered { "ON" } else { "OFF" }, frames);
 
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     azos_drv_sys::kconsoleln!("[CSI] Hardware: JH7110 ISP");
-    #[cfg(feature = "k1")]
+    #[cfg(feature = "spacemit")]
     azos_drv_sys::kconsoleln!("[CSI] Hardware: SpacemiT ISP");
-    #[cfg(not(any(feature = "vf2", feature = "k1")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     azos_drv_sys::kconsoleln!("[CSI] Hardware: QEMU simulated");
 }
 

@@ -31,7 +31,7 @@ pub const I2C_BUS_COUNT:   usize = 4;
 ///
 /// Kept as a top-level pure function, outside both `cfg` modules, for the
 /// same reason `pwm_domain` and `drv_resource` are separate: the MMIO module
-/// it serves is `#[cfg(any(feature = "i2c-dw", feature = "k1"))]` and names MMIO, so
+/// it serves is `#[cfg(any(feature = "i2c-dw", feature = "spacemit"))]` and names MMIO, so
 /// a host test cannot compile it, while this mapping is plain arithmetic that
 /// `tests/host/drivers-tests` can pull in and check.
 ///
@@ -55,7 +55,7 @@ pub fn i2c_bus_lock_slot(bus: u8) -> Option<usize> {
 
 /// The locks themselves, MOVED OUT of the board module for exactly
 /// the reason [`i2c_bus_lock_slot`] above is out here: that module is
-/// `#[cfg(any(feature = "i2c-dw", feature = "k1"))]` and names MMIO, so a host test cannot compile it
+/// `#[cfg(any(feature = "i2c-dw", feature = "spacemit"))]` and names MMIO, so a host test cannot compile it
 /// — and while the array sat inside it, **nothing tested the exclusion**, only
 /// the arithmetic that picks a slot. A mapping test passes just as happily on
 /// an array of one lock aliased across every bus.
@@ -170,10 +170,10 @@ impl I2cDevice {
 // Only where no controller driver is compiled: a build with one (a board, or
 // Kconfig I2C_DESIGNWARE on a PC) has no simulated sensor to read.
 
-#[cfg(all(feature = "i2c-dw", feature = "k1"))]
+#[cfg(all(feature = "i2c-dw", feature = "spacemit"))]
 compile_error!("I2C: the DesignWare and the SpacemiT K1 controller drivers are one board's choice, not both");
 
-#[cfg(not(any(feature = "i2c-dw", feature = "k1")))]
+#[cfg(not(any(feature = "i2c-dw", feature = "spacemit")))]
 mod sim {
     use super::*;
     use azos_sync::SpinLock;
@@ -412,7 +412,7 @@ mod sim {
 
 }
 
-#[cfg(not(any(feature = "i2c-dw", feature = "k1")))]
+#[cfg(not(any(feature = "i2c-dw", feature = "spacemit")))]
 pub use sim::*;
 
 /// May a transfer on this build's buses sleep? The DesignWare and K1
@@ -421,7 +421,7 @@ pub use sim::*;
 /// simulation's register file completes at submit. A bus that may sleep is not
 /// served from an io_ring pass: its devices are the typed call's.
 pub const fn transfer_may_sleep() -> bool {
-    cfg!(any(feature = "i2c-dw", feature = "k1"))
+    cfg!(any(feature = "i2c-dw", feature = "spacemit"))
 }
 
 // ── The controllers: DesignWare (Pi 5 RP1, Intel LPSS) and K1 (SpacemiT) ─
@@ -440,7 +440,7 @@ pub const fn transfer_may_sleep() -> bool {
 // (`probe` before the controller is a bus, `init_bus` once it is one) and
 // one bounded step of its state machine (`step`).
 
-#[cfg(any(feature = "i2c-dw", feature = "k1"))]
+#[cfg(any(feature = "i2c-dw", feature = "spacemit"))]
 mod board {
     use azos_drv_base::window::Windows;
     use super::{ctl, i2c_bus_lock_slot, I2C_BUS_COUNT, I2C_BUS_LOCKS, I2C_QUEUES};
@@ -641,9 +641,9 @@ mod board {
     }
 }
 
-#[cfg(any(feature = "i2c-dw", feature = "k1"))]
+#[cfg(any(feature = "i2c-dw", feature = "spacemit"))]
 pub use board::*;
-#[cfg(any(feature = "i2c-dw", feature = "k1"))]
+#[cfg(any(feature = "i2c-dw", feature = "spacemit"))]
 pub use ctl::{BusConfig, Probe, Refused};
 #[cfg(feature = "i2c-dw")]
 pub use ctl::i2c_lpss_release;
@@ -717,7 +717,7 @@ mod ctl {
 // VisionFive 2's), so a TWSI the firmware left gated is a bus that never goes
 // idle and fails by the timeout.
 
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 mod ctl {
     use azos_sync::SpinLock;
     use super::board::Mmio;

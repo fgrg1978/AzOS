@@ -191,7 +191,7 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     // scheduler exists to put waiters to sleep.
     wire_virtio_blk_irq();
     // The SD/eMMC host's sleepers too (the boards' boot card, the QEMU row's).
-    #[cfg(any(feature = "vf2", feature = "k1", feature = "mmc-flush-smoke"))]
+    #[cfg(any(feature = "starfive", feature = "spacemit", feature = "mmc-flush-smoke"))]
     wire_mmc_irq();
     #[cfg(feature = "mmc-flush-smoke")]
     mmc_irq_smoke_spawn();
@@ -284,7 +284,7 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     // driver is compiled (DesignWare: VisionFive 2, Pi 5, Intel LPSS; the
     // K1's SpacemiT) this task runs the controller's steps (board validation
     // pending; the QEMU simulation completes at submit).
-    #[cfg(all(feature = "use-robot", any(feature = "i2c-dw", feature = "k1")))]
+    #[cfg(all(feature = "use-robot", any(feature = "i2c-dw", feature = "spacemit")))]
     {
         install_i2c_service_kick();
         azos_sched::task_create("i2c-svc", i2c_service_task, 0,

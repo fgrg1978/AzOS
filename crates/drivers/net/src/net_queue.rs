@@ -150,11 +150,11 @@ pub fn unregister_usb() {
 }
 
 /// Is the board's Synopsys MAC up? Only the VisionFive 2 has one.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 fn dwmac_ready() -> bool {
     crate::dwmac::board::DwmacNetQueue.is_ready()
 }
-#[cfg(not(feature = "vf2"))]
+#[cfg(not(feature = "starfive"))]
 fn dwmac_ready() -> bool {
     false
 }
@@ -221,7 +221,7 @@ fn backend(nic: usize) -> u8 {
 macro_rules! on_nic {
     ($nic:expr, $d:ident => $e:expr, else $none:expr) => {
         match backend($nic) {
-            #[cfg(feature = "vf2")]
+            #[cfg(feature = "starfive")]
             BACKEND_DWMAC => { let $d = &crate::dwmac::board::DwmacNetQueue; $e }
             #[cfg(feature = "e1000e")]
             BACKEND_E1000E => { let $d = &crate::e1000e::E1000eNetQueue; $e }
@@ -410,7 +410,7 @@ pub fn reap_tx() -> Option<u64> {
 /// Switch the board Ethernet to interrupt mode on interrupt source `line`
 /// (the number the kernel's dispatcher will pass to [`irq`]); call before the
 /// line is unmasked. `false` when the board has no interrupt-capable NIC.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub fn enable_irq(line: u32) -> bool {
     crate::dwmac::board::enable_irq(line)
 }
@@ -420,7 +420,7 @@ pub fn enable_irq(line: u32) -> bool {
 /// gate open, and the caller wakes whatever drains the ring. Lock-free.
 #[inline]
 pub fn irq(line: u32) -> bool {
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     if crate::dwmac::board::irq(line) {
         return true;
     }
@@ -466,7 +466,7 @@ pub fn irq_driven() -> bool {
         let irq = match backend(nic) {
             BACKEND_NONE => continue,
             BACKEND_VIRTIO => azos_drv_virtio::virtio::net::irq_driven(),
-            #[cfg(feature = "vf2")]
+            #[cfg(feature = "starfive")]
             BACKEND_DWMAC => crate::dwmac::board::irq_driven(),
             #[cfg(feature = "e1000e")]
             BACKEND_E1000E => crate::e1000e::irq_driven(),

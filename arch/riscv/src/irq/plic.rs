@@ -20,9 +20,9 @@ use crate::Interrupts;
 /// share 0x0C00_0000; the K1 has it at 0xE000_0000. `azos_drv_base::platform::hw::PLIC_BASE`
 /// is the board description of the same address, and the riscv64 boot code
 /// asserts the two agree.
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 pub const PLIC_BASE: usize = 0xE000_0000;
-#[cfg(not(feature = "k1"))]
+#[cfg(not(feature = "spacemit"))]
 pub const PLIC_BASE: usize = 0x0C00_0000;
 
 /// Priority register for IRQ `n` (0-127). Write priority 0-7.
@@ -65,7 +65,7 @@ fn priority_addr(irq: u32) -> usize {
 #[inline(always)]
 fn s_context(cpu: u32) -> Option<usize> {
     let hart = azos_percpu::hw_id(cpu as usize)?;
-    if cfg!(feature = "vf2") {
+    if cfg!(feature = "starfive") {
         if hart == 0 || hart > 4 { None } else { Some(2 * hart) }
     } else {
         Some(hart * 2 + 1)
@@ -111,9 +111,9 @@ fn mmio_write32(addr: usize, val: u32) {
 
 /// Maximum number of interrupt sources.
 /// K1 (SpacemiT) supports 256 sources; QEMU/VF2 support 128.
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 pub const MAX_IRQS: u32 = 256;
-#[cfg(not(feature = "k1"))]
+#[cfg(not(feature = "spacemit"))]
 pub const MAX_IRQS: u32 = 128;
 
 /// Initialize the PLIC for `hart`: the global half once ([`init_global`]),

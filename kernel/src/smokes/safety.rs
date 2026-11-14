@@ -285,7 +285,7 @@ pub(crate) fn envelope_smoke_task(_arg: usize) {
     //   companion over UART (PKT_ESTOP) — NOT COVERABLE HERE, see below
     //
     // The UART one is not a gap waiting to be filled: the bridge is
-    // `cfg(feature = "vf2")`, `bridge_is_ready()` is a literal `false` in every
+    // `cfg(feature = "starfive")`, `bridge_is_ready()` is a literal `false` in every
     // QEMU build, and it reads UART1 at 0x10010000, which `-machine virt` does
     // not have and cannot be given. Its DECISION is covered on the host
     // instead (`tests/host/behavior-tests`, module `remote_actuation`), shared with

@@ -138,11 +138,11 @@ pub(crate) fn install(dtb_ptr: usize) {
     // constraints), and the always-on pass leaves them (`always-on-pending`:
     // the pass would read the PMIC under the lock). Other boards have no rail
     // behind a bus.
-    #[cfg(all(feature = "k1", feature = "soc-k1"))]
+    #[cfg(all(feature = "spacemit", feature = "soc-k1"))]
     let mut pmic = super::hwbus::PmicI2c::new();
-    #[cfg(all(feature = "k1", feature = "soc-k1"))]
+    #[cfg(all(feature = "spacemit", feature = "soc-k1"))]
     let i2c: Option<&mut dyn azos_soc::I2cMasters> = Some(&mut pmic);
-    #[cfg(not(all(feature = "k1", feature = "soc-k1")))]
+    #[cfg(not(all(feature = "spacemit", feature = "soc-k1")))]
     let i2c: Option<&mut dyn azos_soc::I2cMasters> = None;
     let soc = Soc::build(storage, &fdt, &mut Io { bus: &mut Mmio, i2c }, &mut GateSink);
     let r = soc.report;
@@ -165,7 +165,7 @@ pub(crate) fn install(dtb_ptr: usize) {
 /// back. Boot is single-threaded here (no task exists yet, the hardware bus's
 /// binds are over), so nothing asks for the frameworks meanwhile; [`with`]
 /// would answer `None` if something did.
-#[cfg(all(feature = "k1", feature = "soc-k1"))]
+#[cfg(all(feature = "spacemit", feature = "soc-k1"))]
 pub(crate) fn pin_pmic_always_on() {
     let Some(mut st) = SOC.lock().take() else { return };
     if st.soc.report.always_on_pending != 0 {

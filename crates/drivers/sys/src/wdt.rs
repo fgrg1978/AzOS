@@ -115,24 +115,24 @@ fn regs(base: usize) -> azos_drvkit::Window {
 }
 
 #[inline(always)]
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 fn rd32(base: usize, off: usize) -> u32 {
     regs(base).read32(off)
 }
 
 #[inline(always)]
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 fn wr32(base: usize, off: usize, val: u32) {
     regs(base).write32(off, val)
 }
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 #[inline(always)]
 fn wdt_unlock(base: usize) {
     wr32(base, WDT_LOCK, WDT_UNLOCK_KEY);
 }
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 #[inline(always)]
 fn wdt_lock(base: usize) {
     wr32(base, WDT_LOCK, wdt_lock_value());
@@ -140,13 +140,13 @@ fn wdt_lock(base: usize) {
 
 /// The `starfive,jh7110-wdt` window, attached when the hardware bus binds the
 /// node ([`wdt_attach`]). Unbound: no hardware watchdog.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 static WINDOW: azos_drv_base::window::Window = azos_drv_base::window::Window::new();
 
 /// Hand the driver the watchdog the hardware bus bound at `base`. Nothing is
 /// written: the counter stays as the firmware left it until [`wdt_init`] arms
 /// it. `Err` when a watchdog is already attached.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub fn wdt_attach(base: usize) -> Result<(), azos_drv_base::window::Taken> {
     WINDOW.attach(base)
 }
@@ -431,7 +431,7 @@ pub fn pm_reset(halt: bool) {
 /// no-op; the software watchdog in the kernel scheduler provides equivalent
 /// protection.
 pub fn wdt_init(timeout_ms: u32) {
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     hw_wdt_init(timeout_ms);
     // A found watchdog's counter may hold less: what is armed is what the
     // keepalive follows.
@@ -459,7 +459,7 @@ pub fn armed_timeout_ms() -> u32 {
 /// Call from the real-time tick handler at ≤ `timeout_ms / 2` intervals.
 #[inline(always)]
 pub fn wdt_kick() {
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     hw_wdt_kick();
     if let Some(w) = found() {
         (w.kick)();
@@ -468,7 +468,7 @@ pub fn wdt_kick() {
 
 /// Disable the watchdog (use only during graceful shutdown).
 pub fn wdt_disable() {
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     hw_wdt_disable();
     if let Some(w) = found() {
         (w.disarm)();
@@ -483,13 +483,13 @@ pub fn wdt_disable() {
 ///
 /// **K1 corrected: always `false`.** Mainline `k1.dtsi`
 /// has no watchdog node at all (`grep -i "watchdog\|wdt" k1.dtsi` → no
-/// match) — the address this file used to arm under `feature = "k1"`
+/// match) — the address this file used to arm under `feature = "spacemit"`
 /// (`platform::hw::WDT_BASE`, `0xD401_5000`) is `syscon_apbc`, an unrelated
 /// system controller. Claiming hardware that does not exist is worse than
 /// claiming none: `crates/core/actuation/src/watchdog.rs`'s boot-loop
 /// protection would otherwise trust a kick that reaches nothing.
 pub fn wdt_has_hardware() -> bool {
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     if WINDOW.base().is_some() {
         return true;
     }
@@ -498,7 +498,7 @@ pub fn wdt_has_hardware() -> bool {
 
 // ── StarFive WDT-L implementation (VF2 only — see `wdt_has_hardware`) ───────
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 fn hw_wdt_init(timeout_ms: u32) {
     let Some(base) = WINDOW.base() else { return };
     let count = wdt_count_for_ms(timeout_ms, azos_drv_base::platform::hw::WDT_CLK_HZ);
@@ -516,7 +516,7 @@ fn hw_wdt_init(timeout_ms: u32) {
     wdt_lock(base);
 }
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 #[inline(always)]
 fn hw_wdt_kick() {
     // The timer interrupt calls this: an unbound window (no node) is a plain
@@ -531,7 +531,7 @@ fn hw_wdt_kick() {
     wdt_lock(base);
 }
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 fn hw_wdt_disable() {
     let Some(base) = WINDOW.base() else { return };
     wdt_unlock(base);
@@ -544,7 +544,7 @@ fn hw_wdt_disable() {
 /// `LOAD` register must be rewritten with the SAME tick count on every kick
 /// (it is a plain down-counter, not a "reload from TOP" scheme like the
 /// DW-WDT this file used to model), and `wdt_kick` takes no argument.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 static LAST_TIMEOUT_MS: AtomicU32 = AtomicU32::new(0);
 
 /// `ticks = timeout_ms/1000 * clk_hz`, confirmed against `starfive-
@@ -552,19 +552,19 @@ static LAST_TIMEOUT_MS: AtomicU32 = AtomicU32::new(0);
 /// `wdt->freq` = the `core` clock this file's `WDT_CLK_HZ` already models).
 /// Saturating: a `timeout_ms` large enough to overflow u64 arithmetic here
 /// would need `clk_hz` in the GHz range, which no board declares.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 const fn wdt_count_for_ms(timeout_ms: u32, clk_hz: u64) -> u32 {
     let ticks = (timeout_ms as u64).saturating_mul(clk_hz) / 1000;
     if ticks > u32::MAX as u64 { u32::MAX } else { ticks as u32 }
 }
 
 /// Current watchdog counter value (hardware only; 0 on QEMU/K1).
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub fn wdt_counter() -> u32 {
     WINDOW.base().map_or(0, |base| rd32(base, WDT_VALUE))
 }
 
-#[cfg(not(feature = "vf2"))]
+#[cfg(not(feature = "starfive"))]
 pub fn wdt_counter() -> u32 { 0 }
 
 // ── F11.3: Crash counter (boot-loop detection) ──────────────────────────

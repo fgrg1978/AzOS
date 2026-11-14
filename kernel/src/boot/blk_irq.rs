@@ -157,7 +157,7 @@ pub(crate) fn unwire_line(line: u32, target: u32) {
 
 /// The SD/eMMC drivers' hooks (`mmc.rs`, `dwmshc.rs`): the caller's TID, the
 /// same sleep and wake the virtio-blk driver gets.
-#[cfg(any(feature = "vf2", feature = "k1", feature = "mmc-flush-smoke"))]
+#[cfg(any(feature = "starfive", feature = "spacemit", feature = "mmc-flush-smoke"))]
 static MMC_HOOKS: azos_drv_block::dev_queue::IrqHooks = azos_drv_block::dev_queue::IrqHooks {
     tid: azos_sync::waitqueue::caller_tid,
     block_until: blk_block_until,
@@ -168,7 +168,7 @@ static MMC_HOOKS: azos_drv_block::dev_queue::IrqHooks = azos_drv_block::dev_queu
 /// drivers to completions by interrupt (Kconfig `IRQ_THREADED`: served by the
 /// `irq-thread`, as the virtio disk's line is). A slot with no known line, or
 /// whose line cannot be routed, stays polled.
-#[cfg(any(feature = "k1", feature = "mmc-flush-smoke"))]
+#[cfg(any(feature = "spacemit", feature = "mmc-flush-smoke"))]
 pub(crate) fn wire_mmc_irq() {
     use azos_drv_block::mmc::{self, MmcSlot};
     for slot in [MmcSlot::Emmc, MmcSlot::Sd] {
@@ -192,7 +192,7 @@ pub(crate) fn wire_mmc_irq() {
 
 /// [`wire_mmc_irq`] for the VisionFive 2's DesignWare MSHC: the line is the
 /// one its device-tree node named when the hardware bus bound it.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub(crate) fn wire_mmc_irq() {
     use azos_drv_block::dwmshc;
     let Some(line) = dwmshc::irq_line() else { return; };

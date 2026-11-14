@@ -90,7 +90,7 @@ config THERMAL
     # cargo-feature: thermal
     bool "Thermal framework: zones, trips and cooling by OPP capping"
     depends on ENERGY
-    depends on SOC_FRAMEWORKS || !BOARD_VF2
+    depends on SOC_FRAMEWORKS || !SOC_STARFIVE
     # The Raspberry Pi's sensor and ARM clock are the VideoCore firmware's.
     depends on RPI_FIRMWARE || !ARCH_AARCH64
     default y if ENERGY && !HWCLASS_EMBEDDED && (PRESET_ROBOT || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER)

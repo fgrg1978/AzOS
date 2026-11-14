@@ -7,9 +7,9 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
-# Board selection, forwarded by the kernel's own `vf2` / `k1`.
-vf2 = []
-k1  = []
+# The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` (Kconfig SOC_STARFIVE, SOC_SPACEMIT).
+starfive = []
+spacemit = []
 # Relaxed WCET bounds for QEMU emulated environment.
 qemu    = []
 # Per-function `#[wcet(...)]` runtime telemetry. Default OFF — the

@@ -14,9 +14,9 @@ net-queue-no-full-ring = []
 # ...a batch is closed only on NICs still in the table; a USB slot keeps its doorbell state.
 net-queue-gated-end = []
 net-queue-no-slot-reset = []
-# Board selection, forwarded by the kernel's own `vf2` / `k1`.
-vf2 = []
-k1  = []
+# The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` (Kconfig SOC_STARFIVE, SOC_SPACEMIT).
+starfive = []
+spacemit = []
 
 # Kconfig DRV_E1000E: the Intel e1000e driver (e1000e.rs) over PCI + MSI, which
 # reuses the virtio crate's BAR mapping, MSI route and DMA domain (its `pci`

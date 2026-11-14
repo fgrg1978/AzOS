@@ -7,9 +7,9 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
-# Board selection, forwarded by the kernel's own `vf2` / `k1`.
-vf2 = []
-k1  = []
+# The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` (Kconfig SOC_STARFIVE, SOC_SPACEMIT).
+starfive = []
+spacemit = []
 # Kconfig GPIO_SOFT_EXPANDER: a soft 16-line expander as a second controller.
 soft-expander = []
 # Host canary (tests/host/drivers-tests, gpio_count_tests): a counted pin's

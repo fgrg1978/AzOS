@@ -32,12 +32,12 @@
 //! module's structure, abstractions, and Rust code are written from
 //! scratch for this (Apache-2.0 OR GPL-2.0-only) project.
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 mod dc8200;
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 mod hdmi;
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 mod imp {
     use azos_drv_base::platform::hw::{DC8200_MAIN_BASE, HDMI_TX_BASE};
 
@@ -114,11 +114,11 @@ mod imp {
     }
 }
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub use imp::display_init;
 
 /// No-op on any board other than VF2 — see the module doc comment.
-#[cfg(not(feature = "vf2"))]
+#[cfg(not(feature = "starfive"))]
 pub fn display_init() {}
 
 // ---- QEMU ramfb path: a framebuffer source for `azos_fb` — see ramfb.rs ----

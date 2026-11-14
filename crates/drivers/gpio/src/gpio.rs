@@ -172,7 +172,7 @@ pub enum GpioDir {
 
 // ── QEMU: in-memory simulation ────────────────────────────────────────────────
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 mod sim {
     use super::*;
     use crate::hold::PinHold;
@@ -372,7 +372,7 @@ mod sim {
     }
 }
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub use sim::*;
 
 // ── VisionFive 2 / JH7110: real MMIO GPIO ────────────────────────────────────
@@ -406,7 +406,7 @@ pub use sim::*;
 // its actual input level. The `DOUT` offset (0x040) was, by coincidence,
 // already the right register.
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 mod mmio {
     use super::*;
     use crate::gpio_jh7110_irq::Jh7110Irq;
@@ -771,7 +771,7 @@ mod mmio {
 
 }
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub use mmio::*;
 
 // ── SpacemiT K1: `spacemit,k1-gpio` ──────────────────────────────────────────
@@ -800,7 +800,7 @@ pub use mmio::*;
 //   (64): pins 64..127 (bank 2 and 3, among them the
 //   BPI-F3's user LED, GPIO 96) are not reachable until that constant moves.
 
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 mod k1 {
     use super::*;
     use crate::gpio_k1::{K1Gpio, PINS, PINS_PER_BANK};
@@ -1065,5 +1065,5 @@ mod k1 {
     }
 }
 
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 pub use k1::*;

@@ -526,7 +526,7 @@ overflow-checks = true
 
 [lints.rust]
 # `handlers.rs` is compiled here under a host target it was never written
-# for; a handful of driver/ipc modules it pulls in declare cfg's (qemu, vf2,
+# for; a handful of driver/ipc modules it pulls in declare cfg's (qemu, starfive,
 # kani, loom) that this crate's Cargo.toml does not also declare features
 # for. Declared rather than silenced, so the condition stays visible.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(feature, values("qemu"))', 'cfg(feature, values("vf2"))', 'cfg(feature, values("actuation-smoke"))', 'cfg(feature, values("arp-timing"))', 'cfg(feature, values("portwait-timer-canary"))', 'cfg(feature, values("accept-refusal-canary"))', 'cfg(fuzzing)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(feature, values("qemu"))', 'cfg(feature, values("starfive"))', 'cfg(feature, values("actuation-smoke"))', 'cfg(feature, values("arp-timing"))', 'cfg(feature, values("portwait-timer-canary"))', 'cfg(feature, values("accept-refusal-canary"))', 'cfg(fuzzing)'] }

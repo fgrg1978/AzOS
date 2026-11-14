@@ -458,11 +458,11 @@ const I2C_LPSS_CNL: Ops<Kernel> = bring_up(i2c_lpss_cnl_probe);
 // (`boot::soc::install`, when it comes up): the e-stop line does not depend
 // on another framework's success. The mapping record covers an identical
 // window already, so the second call costs no MAX_MMIO_REGIONS slot.
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 fn gpio_probe(_: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
     super::hwbus::attach_gpio(dev)
 }
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 const GPIO: Ops<Kernel> = bring_up(gpio_probe);
 
 // The development kernel's soft expander: its probe registers it as the next
@@ -487,19 +487,19 @@ fn gpio_soft_unbind(_: &mut KernelEnv<'_>, h: Handle, _: &Device) -> R {
 #[cfg(feature = "gpio-soft-expander")]
 const GPIO_SOFT: Ops<Kernel> = Ops { probe: gpio_soft_probe, unbind: unbind(gpio_soft_unbind), power: Power::Stateless };
 
-#[cfg(all(any(feature = "vf2", feature = "k1"), any(feature = "board-io", feature = "fan")))]
+#[cfg(all(any(feature = "starfive", feature = "spacemit"), any(feature = "board-io", feature = "fan")))]
 fn pwm_probe(_: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
     azos_drv_actuator::pwm::pwm_attach(super::hwbus::map_window(dev)?).map_err(|_| ProbeError::Busy)?;
     #[cfg(feature = "fan")]
     super::fan::note_pwm(dev.base);
     Ok(())
 }
-#[cfg(all(any(feature = "vf2", feature = "k1"), any(feature = "board-io", feature = "fan")))]
+#[cfg(all(any(feature = "starfive", feature = "spacemit"), any(feature = "board-io", feature = "fan")))]
 const PWM: Ops<Kernel> = bring_up(pwm_probe);
 
 /// A device-tree node here; the AMD FCH's SMBus function through the PCI
 /// bring-up (it reads the revision).
-#[cfg(any(feature = "vf2", feature = "wdt-sbsa", feature = "wdt-sp5100"))]
+#[cfg(any(feature = "starfive", feature = "wdt-sbsa", feature = "wdt-sp5100"))]
 fn wdt_probe(env: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
     match dev.kind {
         #[cfg(feature = "wdt-sp5100")]
@@ -510,7 +510,7 @@ fn wdt_probe(env: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
         }
     }
 }
-#[cfg(any(feature = "vf2", feature = "wdt-sbsa", feature = "wdt-sp5100"))]
+#[cfg(any(feature = "starfive", feature = "wdt-sbsa", feature = "wdt-sp5100"))]
 const WDT: Ops<Kernel> = bring_up(wdt_probe);
 
 // arch-only: the BCM2835 PM block is the Raspberry Pis', and the Pis are aarch64.
@@ -524,20 +524,20 @@ fn pm_wdt_probe(_: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
 #[cfg(all(feature = "wdt-bcm2835-pm", target_arch = "aarch64"))]
 const PM_WDT: Ops<Kernel> = bring_up(pm_wdt_probe);
 
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 fn dw_mshc_probe(_: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
     super::hwbus::attach_dwmshc(dev)
 }
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 const DW_MSHC: Ops<Kernel> = bring_up(dw_mshc_probe);
 
 /// One probe per controller the tree enables; the bus number is the order
 /// they bind in (`i2c_attach`). A DesignWare node brings its timing facts.
-#[cfg(any(feature = "i2c-dw", feature = "k1"))]
+#[cfg(any(feature = "i2c-dw", feature = "spacemit"))]
 fn i2c_probe(_: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
     super::hwbus::attach_i2c_node(dev, super::hwbus::map_window(dev)?)
 }
-#[cfg(any(feature = "i2c-dw", feature = "k1"))]
+#[cfg(any(feature = "i2c-dw", feature = "spacemit"))]
 const I2C: Ops<Kernel> = bring_up(i2c_probe);
 
 /// One probe per SPI master the tree enables; the bus number is the order
@@ -557,12 +557,12 @@ const SPI_DW: Ops<Kernel> = bring_up(spi_probe);
 // (its clock and reset are the platform's: the APBC controller has no
 // provider); the Raspberry Pi's VideoCore mailbox is both sensor and ARM
 // clock.
-#[cfg(all(feature = "vf2", feature = "thermal"))]
+#[cfg(all(feature = "starfive", feature = "thermal"))]
 fn sfctemp_probe(_: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
     super::thermal::attach_sfctemp(super::hwbus::map_window(dev)?);
     Ok(())
 }
-#[cfg(all(feature = "vf2", feature = "thermal"))]
+#[cfg(all(feature = "starfive", feature = "thermal"))]
 const SFCTEMP: Ops<Kernel> = bring_up(sfctemp_probe);
 
 #[cfg(all(feature = "soc-k1", feature = "thermal"))]

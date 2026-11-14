@@ -518,7 +518,7 @@ mod envelope {
 // `PKT_MODE` is the only rearm path in the tree, and until this gate existed
 // `decode_mode_cmd` handed back a byte NOTHING validated — any `mode_id`
 // cleared an armed e-stop. `crates/domains/robot/safety-core/src/frames.rs` has two dispatch sites (the
-// TCP companion link and the `feature = "vf2"` UART bridge, compiled out of every
+// TCP companion link and the `feature = "starfive"` UART bridge, compiled out of every
 // QEMU build) that both now call `mode_estop_record`/`mode_degrade_record`
 // and act on exactly what they return — no `if mode_id == ...` left inline at
 // either call site.
@@ -3197,7 +3197,7 @@ mod wire_golden {
 // there is one of it.
 //
 // This module is the only coverage the UART side can have. Its transport is
-// `cfg(feature = "vf2")` and reads a UART that does not exist on QEMU's virt
+// `cfg(feature = "starfive")` and reads a UART that does not exist on QEMU's virt
 // machine (`bridge_is_ready()` is a literal `false` in every QEMU build), so
 // no scenario can drive it. The decision is testable; the wire waits for the
 // board, and this comment says so rather than letting a green suite imply

@@ -30,8 +30,8 @@ trust-canary-unchecked-unrecorded = []
 # Kconfig OTA_LOADER_ATTESTS_SLOT: the loader always names the slot it loaded
 # (`azos.slot=`); a boot that does not hear it is judged like a mismatch.
 loader-attests-slot = []
-vf2     = []
-k1      = []
+starfive = []
+spacemit = []
 # Force `CFG_SECURE_BOOT_REQUIRE_SIG = 1` at build time. Production / release
 # builds should always pass this so a binary cannot ship with signature
 # enforcement disabled by accident (`secure_boot.rs:85`).

@@ -7,7 +7,7 @@
 use crate::*;
 
 /// The PWM controller as the boot log tells it.
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 fn pwm_state() -> &'static str {
     #[cfg(feature = "board-io")]
     {
@@ -20,7 +20,7 @@ fn pwm_state() -> &'static str {
 }
 
 /// The channels of the simulated PWM controller; none without the board's I/O.
-#[cfg(all(not(feature = "vf2"), any(not(feature = "k1"), feature = "i2c-dw")))]
+#[cfg(all(not(feature = "starfive"), any(not(feature = "spacemit"), feature = "i2c-dw")))]
 fn pwm_channels() -> usize {
     #[cfg(feature = "board-io")]
     {
@@ -72,7 +72,7 @@ pub(crate) fn install_board_hw() {
     // before the TPM probe (`bring_up_devices`).
     #[cfg(feature = "spi-dw")]
     super::hwbus::bind(&["spi-dw"]);
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     super::hwbus::bind(&[#[cfg(feature = "board-io")] "pwm", "sfctemp"]);
     // The K1's temperature block (Kconfig SOC_K1 and THERMAL).
     #[cfg(all(feature = "soc-k1", feature = "thermal"))]
@@ -85,36 +85,36 @@ pub(crate) fn install_board_hw() {
     // The K1's I2C masters, and its PWM controllers: one node per channel (the
     // GPIO bound earlier, `bind_safety`). The DMA controller is not driven
     // there: no consumer.
-    #[cfg(feature = "k1")]
+    #[cfg(feature = "spacemit")]
     super::hwbus::bind(&["i2c", #[cfg(feature = "board-io")] "pwm"]);
     // The PMIC's bus is attached: pin the always-on rails behind it (the
     // frameworks' build left them pending).
-    #[cfg(all(feature = "k1", feature = "soc-k1"))]
+    #[cfg(all(feature = "spacemit", feature = "soc-k1"))]
     super::soc::pin_pmic_always_on();
-    #[cfg(not(any(feature = "i2c-dw", feature = "k1")))]
+    #[cfg(not(any(feature = "i2c-dw", feature = "spacemit")))]
     azos_drv_bus::i2c::i2c_init();
     // What the tree's nodes bound, not what the drivers could drive: a node the
     // tree lacks (or a bind that failed) leaves its controller absent.
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     kprintln!("[HW] GPIO {}, PWM {}, I2C {} of {} buses bound",
         if azos_drv_gpio::gpio::gpio_has_hardware() { "bound" } else { "ABSENT" },
         pwm_state(),
         azos_drv_bus::i2c::i2c_buses_attached(),
         azos_drv_bus::i2c::I2C_BUS_COUNT);
-    #[cfg(feature = "k1")]
+    #[cfg(feature = "spacemit")]
     kprintln!("[HW] GPIO {}, PWM {}, I2C {} of {} buses bound",
         if azos_drv_gpio::gpio::gpio_has_hardware() { "bound" } else { "ABSENT" },
         pwm_state(),
         azos_drv_bus::i2c::i2c_buses_attached(),
         azos_drv_bus::i2c::I2C_BUS_COUNT);
-    #[cfg(not(any(feature = "vf2", feature = "k1", feature = "i2c-dw")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "i2c-dw")))]
     kprintln!("[HW] GPIO ({} pins), PWM ({} ch), I2C ({} buses) ready",
         azos_drv_gpio::gpio::GPIO_MAX_PINS,
         pwm_channels(),
         azos_drv_bus::i2c::I2C_BUS_COUNT);
     // A DesignWare I2C off the VisionFive 2 (the Pi 5, a PC): the GPIO and
     // PWM are still the simulations, the buses are what bound.
-    #[cfg(all(feature = "i2c-dw", not(feature = "vf2")))]
+    #[cfg(all(feature = "i2c-dw", not(feature = "starfive")))]
     kprintln!("[HW] GPIO ({} pins), PWM ({} ch) simulated, I2C {} of {} buses bound",
         azos_drv_gpio::gpio::GPIO_MAX_PINS,
         pwm_channels(),

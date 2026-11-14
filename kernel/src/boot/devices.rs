@@ -36,7 +36,7 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     // ── Entropy: virtio-rng seeds the kernel pool ────────────────────────────
     // Shared with aarch64's kernel_main — see `install_entropy`'s own doc
     // for the full reasoning and the ordering constraint.
-    #[cfg(not(any(feature = "vf2", feature = "k1")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     boot::hwbus::note_firmware_virtio(dtb_ptr);
     ARCH_ENTRY.map_late_mmio();
     // The hardware bus: the device tree's nodes and the populated virtio-mmio

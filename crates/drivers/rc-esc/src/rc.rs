@@ -51,7 +51,7 @@ pub enum RcMode {
     /// build that tries to select it must FAIL TO COMPILE. A runtime guard
     /// would still ship the code and still depend on somebody reaching it.
     /// Same principle as requiring secure boot instead of assuming it.
-    #[cfg(not(any(feature = "vf2", feature = "k1", feature = "rpi5")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "rpi5")))]
     Simulated,
 }
 
@@ -360,7 +360,7 @@ pub fn rc_init(mode: RcMode) {
     let mode_val = match mode {
         RcMode::Sbus => 0,
         RcMode::Ppm => 1,
-        #[cfg(not(any(feature = "vf2", feature = "k1", feature = "rpi5")))]
+        #[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "rpi5")))]
         RcMode::Simulated => 2,
     };
     RC_MODE.store(mode_val, Ordering::Relaxed);
@@ -369,7 +369,7 @@ pub fn rc_init(mode: RcMode) {
     SBUS_RX.lock().len = 0;
 
     match mode {
-        #[cfg(not(any(feature = "vf2", feature = "k1", feature = "rpi5")))]
+        #[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "rpi5")))]
         RcMode::Simulated => {
             RC_FAILSAFE.store(false, Ordering::Relaxed);
             RC_READY.store(true, Ordering::Release);
@@ -392,7 +392,7 @@ pub fn rc_init(mode: RcMode) {
     let mode_name = match mode {
         RcMode::Sbus => "SBUS",
         RcMode::Ppm => "PPM",
-        #[cfg(not(any(feature = "vf2", feature = "k1", feature = "rpi5")))]
+        #[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "rpi5")))]
         RcMode::Simulated => "Simulated",
     };
     azos_drv_sys::kprintln!("[RC] Initialized (mode: {})", mode_name);

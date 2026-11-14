@@ -85,10 +85,10 @@ pub const PWM_DOMAIN_INDEPENDENT_8: PwmDomain = PwmDomain::new(8, false);
 pub const PWM_DOMAIN_VF2_DRIVER: PwmDomain = PwmDomain::new(4, true);
 
 /// The domain of the instance this build actually drives.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub const PWM_DOMAIN: PwmDomain = PWM_DOMAIN_VF2_DRIVER;
 /// The domain of the instance this build actually drives.
-#[cfg(not(feature = "vf2"))]
+#[cfg(not(feature = "starfive"))]
 pub const PWM_DOMAIN: PwmDomain = PWM_DOMAIN_INDEPENDENT_8;
 
 /// Bitmask of the channels that a control-register write named for `ch`

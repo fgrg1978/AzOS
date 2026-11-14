@@ -97,7 +97,7 @@ const NO_RESOURCES: [&str; 1] = ["gpio"];
 /// Whether the bus gives `driver`'s node its SoC resources around the bind.
 #[cfg(feature = "soc")]
 pub(super) fn wants_resources(driver: &str) -> bool {
-    !super::driver_records::pinned(driver) && !(cfg!(feature = "vf2") && NO_RESOURCES.contains(&driver))
+    !super::driver_records::pinned(driver) && !(cfg!(feature = "starfive") && NO_RESOURCES.contains(&driver))
 }
 
 /// Map the register window of a board controller's node and return its base:
@@ -108,8 +108,8 @@ pub(super) fn wants_resources(driver: &str) -> bool {
 /// at build time (`platform.rs`), a tree's are checked here.
 // arch-only: the Raspberry Pi mailbox and PM block (aarch64) are the only callers that are neither a vf2 nor a K1.
 #[cfg(any(
-    feature = "vf2",
-    feature = "k1",
+    feature = "starfive",
+    feature = "spacemit",
     feature = "wdt-sbsa",
     feature = "i2c-dw",
     feature = "spi-pl022",
@@ -125,8 +125,8 @@ pub(super) fn map_window(dev: &Device) -> Result<usize, hwbus::ProbeError> {
 /// Map one register window of `dev` (`base`, `size`): see [`map_window`].
 // arch-only: as `map_window`.
 #[cfg(any(
-    feature = "vf2",
-    feature = "k1",
+    feature = "starfive",
+    feature = "spacemit",
     feature = "wdt-sbsa",
     feature = "i2c-dw",
     feature = "spi-pl022",
@@ -155,7 +155,7 @@ fn map_reg(dev: &Device, base: u64, size: u64) -> Result<usize, hwbus::ProbeErro
 /// attached (`i2c_attach` numbers them): what turns the master a device-tree
 /// node names (`reg` of the controller) into the bus number the I2C driver
 /// answers to. 0: not attached.
-#[cfg(all(feature = "k1", feature = "soc"))]
+#[cfg(all(feature = "spacemit", feature = "soc"))]
 static I2C_WINDOWS: [core::sync::atomic::AtomicUsize; azos_drv_bus::i2c::I2C_BUS_COUNT] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; azos_drv_bus::i2c::I2C_BUS_COUNT];
 
@@ -165,7 +165,7 @@ static I2C_WINDOWS: [core::sync::atomic::AtomicUsize; azos_drv_bus::i2c::I2C_BUS
 /// node or on the provider's (the RP1's clock block assigns its own `clk_sys`),
 /// else the `clock-frequency` of a `fixed-clock` provider. What the SoC bind
 /// would have set had the provider modelled the clock.
-#[cfg(all(any(feature = "vf2", feature = "i2c-dw", feature = "spi-pl022", feature = "spi-dw"), feature = "soc"))]
+#[cfg(all(any(feature = "starfive", feature = "i2c-dw", feature = "spi-pl022", feature = "spi-dw"), feature = "soc"))]
 fn tree_clock_rate(fdt: &azos_soc::Fdt<'_>, n: azos_soc::NodeId, sel: azos_soc::consumer::Sel<'_>) -> Option<u64> {
     use azos_soc::consumer;
     let want = consumer::lookup(fdt, n, "clocks", "clock-names", "#clock-cells", sel).ok()?;
@@ -228,14 +228,14 @@ fn dw_i2c_timing(dev: &Device) -> azos_drv_bus::i2c_dw::Timing {
 /// An I2C controller node of the tree, its window mapped at `base`: a
 /// DesignWare one with its node's timing facts (`dw_i2c_timing`), a K1 one
 /// recorded by window for the PMIC's bus (`I2C_WINDOWS`).
-#[cfg(any(feature = "i2c-dw", feature = "k1"))]
+#[cfg(any(feature = "i2c-dw", feature = "spacemit"))]
 pub(super) fn attach_i2c_node(dev: &Device, base: usize) -> Result<(), hwbus::ProbeError> {
     #[cfg(feature = "i2c-dw")]
     let cfg = dw_i2c_timing(dev);
-    #[cfg(feature = "k1")]
+    #[cfg(feature = "spacemit")]
     let cfg = azos_drv_bus::i2c::BusConfig;
     let _bus = attach_i2c(dev.name.as_str(), dev.base, base, &cfg)?;
-    #[cfg(all(feature = "k1", feature = "soc"))]
+    #[cfg(all(feature = "spacemit", feature = "soc"))]
     if let Some(w) = I2C_WINDOWS.get(_bus as usize) {
         w.store(dev.base as usize, core::sync::atomic::Ordering::Release);
     }
@@ -245,7 +245,7 @@ pub(super) fn attach_i2c_node(dev: &Device, base: usize) -> Result<(), hwbus::Pr
 /// An I2C controller, its window mapped at `base`, to the driver with what
 /// the binding knows of it (`timing`; the K1 takes nothing), and the boot
 /// line that says which bus it became.
-#[cfg(any(feature = "i2c-dw", feature = "k1"))]
+#[cfg(any(feature = "i2c-dw", feature = "spacemit"))]
 fn attach_i2c(name: &str, phys: u64, base: usize, cfg: &azos_drv_bus::i2c::BusConfig) -> Result<u8, hwbus::ProbeError> {
     use azos_drv_bus::i2c::AttachError;
     match azos_drv_bus::i2c::i2c_attach(base, cfg) {
@@ -264,7 +264,7 @@ fn attach_i2c(name: &str, phys: u64, base: usize, cfg: &azos_drv_bus::i2c::BusCo
                         bus, name, phys, found.version, khz, found.hcnt, found.lcnt, found.rx_depth, fifo),
                 }
             }
-            #[cfg(feature = "k1")]
+            #[cfg(feature = "spacemit")]
             {
                 let () = found;
                 kprintln!("[I2C] bus {} on {} ({:#x})", bus, name, phys);
@@ -447,9 +447,9 @@ pub(super) fn attach_spi_node(dev: &Device, base: usize) -> Result<(), hwbus::Pr
 /// A device-tree watchdog: the VF2's WDT-L or an SBSA Generic Watchdog,
 /// whichever the node's `compatible` names (the id table bound only the ones
 /// this image compiles).
-#[cfg(any(feature = "vf2", feature = "wdt-sbsa", feature = "wdt-sp5100"))]
+#[cfg(any(feature = "starfive", feature = "wdt-sbsa", feature = "wdt-sp5100"))]
 pub(super) fn attach_wdt(dev: &Device) -> Result<(), hwbus::ProbeError> {
-    #[cfg(feature = "vf2")]
+    #[cfg(feature = "starfive")]
     if dev.compatible().any(|c| c == "starfive,jh7110-wdt") {
         return azos_drv_sys::wdt::wdt_attach(map_window(dev)?).map_err(|_| hwbus::ProbeError::Busy);
     }
@@ -521,7 +521,7 @@ pub(crate) fn attach_sp5100(vendor: u16, device: u16, revision: u8) -> Result<()
 /// applied when it read the kernel from this very card. A rate neither can
 /// answer fails the bind rather than guess a constant, since the card clock is
 /// divided from it.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub(super) fn attach_dwmshc(dev: &Device) -> Result<(), hwbus::ProbeError> {
     use azos_drv_block::dwmshc;
     let Some(node) = dev.dt_node else { return Err(hwbus::ProbeError::NoSuchDriver) };
@@ -560,7 +560,7 @@ pub(super) fn attach_dwmshc(dev: &Device) -> Result<(), hwbus::ProbeError> {
 
 /// The GPIO controller: its window and interrupt line to the driver, then
 /// what the tree says about its input pins (`describe_gpio_keys`).
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub(super) fn attach_gpio(dev: &Device) -> Result<(), hwbus::ProbeError> {
     azos_drv_gpio::gpio::gpio_attach(map_window(dev)?, dev.irq).map_err(|_| hwbus::ProbeError::Busy)?;
     #[cfg(feature = "fan")]
@@ -579,7 +579,7 @@ pub(super) fn attach_gpio(dev: &Device) -> Result<(), hwbus::ProbeError> {
 /// `#gpio-cells` and the driver decodes it (`gpio_specifier`), so no board's
 /// layout is assumed here. Without the SoC frameworks there is no tree to
 /// read, and no pin is described.
-#[cfg(all(feature = "soc", any(feature = "vf2", feature = "k1")))]
+#[cfg(all(feature = "soc", any(feature = "starfive", feature = "spacemit")))]
 fn describe_gpio_keys(node: u32) {
     use azos_drv_gpio::gpio::{self, KeyLine};
     let mut described = 0u32;
@@ -621,7 +621,7 @@ fn describe_gpio_keys(node: u32) {
 }
 
 /// The bus number of the controller at `base`.
-#[cfg(all(feature = "k1", feature = "soc"))]
+#[cfg(all(feature = "spacemit", feature = "soc"))]
 fn i2c_bus_at(base: u64) -> Option<u8> {
     if base == 0 {
         return None;
@@ -640,17 +640,17 @@ fn i2c_bus_at(base: u64) -> Option<u8> {
 /// both are a refused call (`azos_soc::Error::Hardware` in the provider); a
 /// controller that is not attached has no device (`Unsupported`, and
 /// `present` says so before a rail is tried).
-#[cfg(all(feature = "k1", feature = "soc"))]
+#[cfg(all(feature = "spacemit", feature = "soc"))]
 pub(crate) struct PmicI2c(Option<azos_devif::i2c::I2cDirect<azos_drv_bus::i2c_port::I2cPort>>);
 
-#[cfg(all(feature = "k1", feature = "soc"))]
+#[cfg(all(feature = "spacemit", feature = "soc"))]
 impl PmicI2c {
     pub(crate) const fn new() -> Self {
         PmicI2c(None)
     }
 }
 
-#[cfg(all(feature = "k1", feature = "soc"))]
+#[cfg(all(feature = "spacemit", feature = "soc"))]
 impl azos_soc::I2cMasters for PmicI2c {
     fn present(&self, ctrl: u64) -> bool {
         i2c_bus_at(ctrl).is_some()
@@ -882,18 +882,18 @@ fn add(dev: Device) {
 /// x86_64's PVH start): `false` only for a tree that describes a machine
 /// without them (a Raspberry Pi 3 has RAM where QEMU `virt` puts them).
 /// Set by [`note_firmware_virtio`] before the windows are mapped.
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub(crate) fn virtio_mmio_windows_exist() -> bool {
     VIRTIO_IN_TREE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 static VIRTIO_IN_TREE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// Record from the tree at `dtb_ptr` (a physical address; 0: none) whether it
 /// names a `virtio,mmio` node ([`virtio_mmio_windows_exist`]). Once, before the
 /// late windows are mapped.
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 pub(crate) fn note_firmware_virtio(dtb_ptr: usize) {
     // arch-only: x86_64's firmware table is no device tree.
     #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
@@ -956,10 +956,10 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
     super::usb::note_dtb(dtb_ptr);
     // The virtio-mmio windows the device tree declared DMA-coherent: the
     // window enumerator below builds those devices, not this walk.
-    #[cfg(not(any(feature = "vf2", feature = "k1")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     #[allow(unused_mut)]
     let mut virtio_coherent = [0u64; azos_drv_virtio::virtio::VIRTIO_MMIO_COUNT];
-    #[cfg(not(any(feature = "vf2", feature = "k1")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     #[allow(unused_mut)]
     let mut virtio_coherent_n = 0usize;
     protect_memory_windows();
@@ -974,7 +974,7 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
                 // The virtio-mmio windows are the next enumerator's: it
                 // reads the device each one holds.
                 if d.compatible.split(|&b| b == 0).any(|c| c == b"virtio,mmio") {
-                    #[cfg(not(any(feature = "vf2", feature = "k1")))]
+                    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
                     if d.dma_coherent && virtio_coherent_n < virtio_coherent.len() {
                         virtio_coherent[virtio_coherent_n] = d.base;
                         virtio_coherent_n += 1;
@@ -999,7 +999,7 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
     let _ = dtb_ptr;
     report_refused_windows();
 
-    #[cfg(not(any(feature = "vf2", feature = "k1")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     {
         use azos_drv_virtio::virtio::{
             probe, VirtioDev, VIRTIO_MMIO_BASE, VIRTIO_MMIO_COUNT, VIRTIO_MMIO_STRIDE,
@@ -1161,7 +1161,7 @@ pub(crate) fn bind_safety() {
     bind(&["gpio", "wdt", "pm-wdt"]);
     // The K1 has no watchdog node in its tree (`wdt_has_hardware()` is false
     // there), so the second line is the truth at every K1 boot.
-    #[cfg(any(feature = "vf2", feature = "k1"))]
+    #[cfg(any(feature = "starfive", feature = "spacemit"))]
     {
         if !azos_drv_gpio::gpio::gpio_has_hardware() {
             azos_drv_sys::kerr!("[SAFETY] no GPIO controller bound: the e-stop line is NOT driven \

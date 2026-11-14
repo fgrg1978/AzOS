@@ -113,7 +113,7 @@
 //! throttle, degrade record and recovery on a machine with no sensor
 //! (`kernel/src/smokes/thermal_smoke.rs`).
 
-#[cfg(all(feature = "vf2", feature = "thermal", not(feature = "soc")))]
+#[cfg(all(feature = "starfive", feature = "thermal", not(feature = "soc")))]
 compile_error!("THERMAL on the VisionFive 2 needs SOC_FRAMEWORKS: the CPU clock it moves is the frameworks'");
 
 use azos_abi::sensor_sample::instance;
@@ -134,10 +134,10 @@ enum Board {
     /// frameworks have (the sensor, the levels and the shutdown still work;
     /// every cap is refused and raises the level instead); without `THERMAL`
     /// there is no board then.
-    #[cfg(all(feature = "vf2", feature = "soc"))]
+    #[cfg(all(feature = "starfive", feature = "soc"))]
     Jh7110 { clock: Option<(azos_soc::clk::Clk, u32)> },
     /// SpacemiT K1: the `TSEN` block, and per cluster a clock and a P1 buck.
-    #[cfg(all(feature = "soc-k1", feature = "k1"))]
+    #[cfg(all(feature = "soc-k1", feature = "spacemit"))]
     K1 {
         /// Which clock, rail and OPP table each cluster has (`None`: left
         /// alone).
@@ -168,9 +168,9 @@ enum Board {
 impl Board {
     const fn name(&self) -> &'static str {
         match self {
-            #[cfg(all(feature = "vf2", feature = "soc"))]
+            #[cfg(all(feature = "starfive", feature = "soc"))]
             Board::Jh7110 { .. } => "jh7110",
-            #[cfg(all(feature = "soc-k1", feature = "k1"))]
+            #[cfg(all(feature = "soc-k1", feature = "spacemit"))]
             Board::K1 { .. } => "k1",
             // arch-only: as the variant.
             #[cfg(all(target_arch = "aarch64", feature = "rpi-firmware"))]
@@ -204,8 +204,8 @@ const NO_FANS: Fans = ();
 // A build with no board object ticks none.
 #[cfg_attr(
     not(any(
-        all(feature = "vf2", feature = "soc"),
-        all(feature = "soc-k1", feature = "k1"),
+        all(feature = "starfive", feature = "soc"),
+        all(feature = "soc-k1", feature = "spacemit"),
         all(target_arch = "aarch64", feature = "rpi-firmware"),
         all(target_arch = "x86_64", not(feature = "thermal-smoke")),
         feature = "thermal-smoke"
@@ -322,12 +322,12 @@ const _: () = assert!(sensor_class::INSTANCES > instance::COUNT, "Kconfig SENSOR
 // ── JH7110: the sensor ───────────────────────────────────────────────────────
 
 /// Where the `sfctemp` window was mapped (0: no sensor bound).
-#[cfg(all(feature = "vf2", feature = "thermal"))]
+#[cfg(all(feature = "starfive", feature = "thermal"))]
 static SFCTEMP_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// The JH7110 temperature sensor over the window `hwbus::map_window` mapped
 /// for the bound node.
-#[cfg(all(feature = "vf2", feature = "thermal"))]
+#[cfg(all(feature = "starfive", feature = "thermal"))]
 fn sfctemp(base: usize) -> azos_thermal::jh7110::SfcTemp<azos_drvkit::Window, azos_drv_sys::timebase::Timebase> {
     // SAFETY: `base` is that window, and the sensor's one register is at its
     // start.
@@ -336,7 +336,7 @@ fn sfctemp(base: usize) -> azos_thermal::jh7110::SfcTemp<azos_drvkit::Window, az
 
 /// The `sfctemp` node's probe: power the sensor up and let it convert, and
 /// remember the window for the tick.
-#[cfg(all(feature = "vf2", feature = "thermal"))]
+#[cfg(all(feature = "starfive", feature = "thermal"))]
 pub(super) fn attach_sfctemp(base: usize) {
     sfctemp(base).start();
     SFCTEMP_BASE.store(base, core::sync::atomic::Ordering::Release);
@@ -346,10 +346,10 @@ pub(super) fn attach_sfctemp(base: usize) {
 }
 
 /// The `sfctemp` as a sensor instance: its last conversion.
-#[cfg(all(feature = "vf2", feature = "thermal"))]
+#[cfg(all(feature = "starfive", feature = "thermal"))]
 struct SfcTempChip;
 
-#[cfg(all(feature = "vf2", feature = "thermal"))]
+#[cfg(all(feature = "starfive", feature = "thermal"))]
 impl SensorChip for SfcTempChip {
     fn read(&self) -> Result<Sample, ReadError> {
         let base = SFCTEMP_BASE.load(core::sync::atomic::Ordering::Acquire);
@@ -363,19 +363,19 @@ impl SensorChip for SfcTempChip {
     }
 }
 
-#[cfg(all(feature = "vf2", feature = "thermal"))]
+#[cfg(all(feature = "starfive", feature = "thermal"))]
 static SFCTEMP: Sensor = Sensor::new(&sensor_class::TEMPERATURE_CHANNELS, Source::Chip(&SfcTempChip));
 
 /// The instance of the `sfctemp` (`NO_INSTANCE`: none registered).
-#[cfg(all(feature = "vf2", feature = "thermal"))]
+#[cfg(all(feature = "starfive", feature = "thermal"))]
 static SFCTEMP_INSTANCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(NO_INSTANCE);
 
 /// A cluster clock the frameworks cannot name: every request is refused, so
 /// the runtime raises the level instead of running hot unannounced.
-#[cfg(all(feature = "vf2", feature = "thermal"))]
+#[cfg(all(feature = "starfive", feature = "thermal"))]
 struct NoClock;
 
-#[cfg(all(feature = "vf2", feature = "thermal"))]
+#[cfg(all(feature = "starfive", feature = "thermal"))]
 impl azos_thermal::jh7110::CpuClock for NoClock {
     fn set_cpu_khz(&mut self, _khz: u32) -> Result<(), azos_energy::opp::ActuateError> {
         Err(azos_energy::opp::ActuateError::Unsupported)
@@ -448,7 +448,7 @@ static K1_INSTANCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU3
 
 /// Busy-wait `us` microseconds: the rail's ramp, between the rail write and
 /// the clock that needs it.
-#[cfg(all(feature = "soc-k1", feature = "k1"))]
+#[cfg(all(feature = "soc-k1", feature = "spacemit"))]
 fn busy_delay_us(us: u32) {
     let end = azos_drv_sys::timebase::now()
         .saturating_add(us as u64 * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000 + 1);
@@ -460,10 +460,10 @@ fn busy_delay_us(us: u32) {
 /// The clock framework for the K1 actuator: each operation takes the
 /// frameworks' lock for itself (a register access or two) and releases it, so
 /// the rail's I2C transfers between two clock operations run with none held.
-#[cfg(all(feature = "soc-k1", feature = "k1"))]
+#[cfg(all(feature = "soc-k1", feature = "spacemit"))]
 struct LockedClocks;
 
-#[cfg(all(feature = "soc-k1", feature = "k1"))]
+#[cfg(all(feature = "soc-k1", feature = "spacemit"))]
 impl azos_thermal::k1_soc::K1Clocks for LockedClocks {
     fn rate(&mut self, clk: azos_soc::clk::Clk) -> Result<u64, azos_soc::Error> {
         super::soc::with(|_fdt, soc, bus, _fx| soc.clocks.rate(bus, clk)).unwrap_or(Err(azos_soc::Error::NoProvider))
@@ -620,8 +620,8 @@ fn zones_of(_dtb_ptr: usize) -> Option<azos_dtb::DtThermal> {
     any(
         target_arch = "x86_64",
         all(target_arch = "aarch64", feature = "rpi-firmware"),
-        all(feature = "vf2", feature = "soc"),
-        all(feature = "soc-k1", feature = "k1")
+        all(feature = "starfive", feature = "soc"),
+        all(feature = "soc-k1", feature = "spacemit")
     )
 ))]
 fn runtime(
@@ -778,9 +778,9 @@ fn board_runtime(
     dt: Option<&azos_dtb::DtThermal>,
     model: &azos_energy::EnergyModel,
     // Read by the K1 board only (its clusters come from the tree again).
-    #[cfg_attr(not(all(feature = "soc-k1", feature = "k1")), allow(unused_variables))] dtb_ptr: usize,
+    #[cfg_attr(not(all(feature = "soc-k1", feature = "spacemit")), allow(unused_variables))] dtb_ptr: usize,
 ) -> Option<(Runtime, Option<azos_thermal::runtime::Report>, Board)> {
-    #[cfg(all(feature = "vf2", feature = "soc"))]
+    #[cfg(all(feature = "starfive", feature = "soc"))]
     {
         #[cfg(feature = "thermal")]
         let sensed = SFCTEMP_BASE.load(core::sync::atomic::Ordering::Acquire) != 0;
@@ -803,7 +803,7 @@ fn board_runtime(
             return Some((rt, r, Board::Jh7110 { clock }));
         }
     }
-    #[cfg(all(feature = "soc-k1", feature = "k1"))]
+    #[cfg(all(feature = "soc-k1", feature = "spacemit"))]
     {
         #[cfg(feature = "thermal")]
         let sensed = K1_TSENSOR_BASE.load(core::sync::atomic::Ordering::Acquire) != 0;
@@ -871,7 +871,7 @@ fn board_runtime(
 /// P1 buck is not touched (the plan keeps a copy of it and the tick drives it
 /// with no lock held; its always-on pin was taken earlier, by
 /// `soc::pin_pmic_always_on`).
-#[cfg(all(not(feature = "thermal-smoke"), feature = "soc-k1", feature = "k1"))]
+#[cfg(all(not(feature = "thermal-smoke"), feature = "soc-k1", feature = "spacemit"))]
 fn k1_plan(dtb_ptr: usize, model: &azos_energy::EnergyModel) -> Option<(azos_thermal::k1_soc::K1Plan, [Option<u32>; azos_thermal::k1::MAX_K1_DOMAINS])> {
     // SAFETY: the firmware's blob, parsed before by `early_main`.
     let energy = unsafe { azos_dtb::dtb_energy(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8) }?;
@@ -944,9 +944,9 @@ fn inputs(model: &azos_energy::EnergyModel) -> Inputs {
 
 /// What a board's tick has to say beyond the settled state: the K1 reports a
 /// move that left a rail above what its clock needs.
-#[cfg(all(feature = "soc-k1", feature = "k1"))]
+#[cfg(all(feature = "soc-k1", feature = "spacemit"))]
 type Note = Option<azos_thermal::k1::RailLag>;
-#[cfg(not(all(feature = "soc-k1", feature = "k1")))]
+#[cfg(not(all(feature = "soc-k1", feature = "spacemit")))]
 type Note = ();
 
 /// Tick the runtime over its board, with the state out of its lock
@@ -963,7 +963,7 @@ fn tick_board(st: &mut State, model: &azos_energy::EnergyModel, now: u64, inp: &
     };
     #[cfg(not(feature = "thermal-tick-canary"))]
     let settled = match board {
-        #[cfg(all(feature = "vf2", feature = "soc"))]
+        #[cfg(all(feature = "starfive", feature = "soc"))]
         Board::Jh7110 { clock } => {
             // A sensor that is not registered is never read: its runtime has no
             // zone.
@@ -986,7 +986,7 @@ fn tick_board(st: &mut State, model: &azos_energy::EnergyModel, now: u64, inp: &
                 None => rt.last(),
             }
         }
-        #[cfg(all(feature = "soc-k1", feature = "k1"))]
+        #[cfg(all(feature = "soc-k1", feature = "spacemit"))]
         Board::K1 { plan, lagged } => {
             // No lock is held here: each clock access takes the frameworks'
             // lock for the one operation (`LockedClocks`), and the rail's I2C
@@ -1109,14 +1109,14 @@ fn tick_once() -> Option<(Option<u32>, bool)> {
         }
     }
 
-    #[cfg(all(feature = "soc-k1", feature = "k1"))]
+    #[cfg(all(feature = "soc-k1", feature = "spacemit"))]
     if let Some(l) = note {
         azos_drv_sys::kwarn!(
             "[THERMAL] k1: cluster {} runs {} kHz and its rail did not reach {} uV (last known {} uV, {:?}): a supply above the clock's need, retried at the next move",
             l.domain, l.khz, l.want_uv, l.last_uv, l.err,
         );
     }
-    #[cfg(not(all(feature = "soc-k1", feature = "k1")))]
+    #[cfg(not(all(feature = "soc-k1", feature = "spacemit")))]
     let _ = note;
 
     let mut level = before;
@@ -1205,7 +1205,7 @@ struct TreeIds {
     zones: [Option<azos_inspect::NodeId>; TREE_ZONES],
     domains: [Option<(azos_inspect::NodeId, azos_inspect::NodeId)>; MAX_DOMAINS],
     /// K1: the rail moves that lagged their clock.
-    #[cfg(all(feature = "soc-k1", feature = "k1"))]
+    #[cfg(all(feature = "soc-k1", feature = "spacemit"))]
     rail_lagged: azos_inspect::NodeId,
     /// x86: RAPL's package energy and power, when the meter reads.
     // arch-only: RAPL is the PC board's meter; no other board has it.
@@ -1237,7 +1237,7 @@ pub(crate) fn inspect_build(
         records: azos_inspect::NodeId::ROOT,
         zones: [None; TREE_ZONES],
         domains: [None; MAX_DOMAINS],
-        #[cfg(all(feature = "soc-k1", feature = "k1"))]
+        #[cfg(all(feature = "soc-k1", feature = "spacemit"))]
         rail_lagged: b.u64(t, "rail_lagged", 0)?,
         // arch-only: RAPL is the PC board's meter; no other board has it.
         #[cfg(all(target_arch = "x86_64", not(feature = "thermal-smoke")))]
@@ -1301,7 +1301,7 @@ pub(crate) fn inspect_refresh(w: &azos_inspect::Writer<'_>) -> u32 {
         }
     }
     // Irrefutable where the K1 is the only board object.
-    #[cfg(all(feature = "soc-k1", feature = "k1"))]
+    #[cfg(all(feature = "soc-k1", feature = "spacemit"))]
     #[allow(irrefutable_let_patterns)]
     if let Board::K1 { lagged, .. } = &st.board {
         ok(w.set_u64(ids.rail_lagged, *lagged as u64));

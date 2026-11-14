@@ -1078,7 +1078,7 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
 /// The statics, the interrupt hook and the [`NetQueue`] face of the VF2's
 /// `gmac0`: what `net_queue` dispatches to. Compiled for the board only,
 /// because the rings are ~75 KiB of `.bss`.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 pub mod board {
     use super::*;
     use azos_drv_api::net::NetQueue;

@@ -12,7 +12,7 @@ pub mod pwm;
 /// The SpacemiT K1 PWM's registers and period arithmetic over a trait
 /// (`pwm.rs`'s `k1` module is the kernel half). Compiled for the K1 only; the
 /// host suite pulls the file in with `#[path]`.
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 pub mod pwm_k1;
 
 /// Which channels one PWM control-register write actually reaches. Kept out
@@ -28,7 +28,7 @@ pub mod pwm_claim;
 pub mod pwm_range;
 
 /// The channels the kernel's stop holds (the simulated and VF2 `pwm`).
-#[cfg(not(feature = "k1"))]
+#[cfg(not(feature = "spacemit"))]
 pub mod pwm_hold;
 
 // PID velocity controller for wheeled robots (4WD differential drive).

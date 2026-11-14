@@ -11,7 +11,7 @@ use crate::*;
 /// boot phase (see `boot`'s module doc).
 #[inline(always)]
 pub(crate) fn start_network() {
-    #[cfg(all(feature = "net", feature = "vf2"))]
+    #[cfg(all(feature = "net", feature = "starfive"))]
     {
         // The board Ethernet is the Synopsys DesignWare QoS MAC (gmac0).
         install_dwmac();

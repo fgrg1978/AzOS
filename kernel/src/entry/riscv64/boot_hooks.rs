@@ -447,9 +447,9 @@ pub fn irq_enable_early() {
 /// `VIRTIO_IRQ_BASE + n`. VF2/K1 have no virtio-mmio window.
 #[inline(always)]
 pub fn virtio_mmio_line(slot: usize, _base: usize) -> Option<u32> {
-    #[cfg(not(any(feature = "vf2", feature = "k1")))]
+    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     { Some(azos_drv_base::platform::hw::VIRTIO_IRQ_BASE + slot as u32) }
-    #[cfg(any(feature = "vf2", feature = "k1"))]
+    #[cfg(any(feature = "starfive", feature = "spacemit"))]
     { let _ = slot; None }
 }
 

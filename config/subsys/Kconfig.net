@@ -777,22 +777,22 @@ config NET_VIRTIO_TXQ_SIZE
 # default and what the smallest ring holds, so a preset never fails the bound
 # build.rs checks on an explicit value.
 config NET_TXRING_GE_64
-    def_bool NET_VIRTIO_TXQ_SIZE >= 128 && (!DRV_E1000E || E1000E_TX_DESCS > 64) && (!DRV_IGC || IGC_TX_DESCS > 64) && (!BOARD_VF2 || DWMAC_TX_DESCS > 64)
+    def_bool NET_VIRTIO_TXQ_SIZE >= 128 && (!DRV_E1000E || E1000E_TX_DESCS > 64) && (!DRV_IGC || IGC_TX_DESCS > 64) && (!SOC_STARFIVE || DWMAC_TX_DESCS > 64)
 
 config NET_TXRING_GE_32
-    def_bool NET_VIRTIO_TXQ_SIZE >= 64 && (!DRV_E1000E || E1000E_TX_DESCS > 32) && (!DRV_IGC || IGC_TX_DESCS > 32) && (!BOARD_VF2 || DWMAC_TX_DESCS > 32)
+    def_bool NET_VIRTIO_TXQ_SIZE >= 64 && (!DRV_E1000E || E1000E_TX_DESCS > 32) && (!DRV_IGC || IGC_TX_DESCS > 32) && (!SOC_STARFIVE || DWMAC_TX_DESCS > 32)
 
 config NET_TXRING_GE_16
-    def_bool NET_VIRTIO_TXQ_SIZE >= 32 && (!DRV_E1000E || E1000E_TX_DESCS > 16) && (!DRV_IGC || IGC_TX_DESCS > 16) && (!BOARD_VF2 || DWMAC_TX_DESCS > 16)
+    def_bool NET_VIRTIO_TXQ_SIZE >= 32 && (!DRV_E1000E || E1000E_TX_DESCS > 16) && (!DRV_IGC || IGC_TX_DESCS > 16) && (!SOC_STARFIVE || DWMAC_TX_DESCS > 16)
 
 config NET_TXRING_GE_8
-    def_bool NET_VIRTIO_TXQ_SIZE >= 16 && (!DRV_E1000E || E1000E_TX_DESCS > 8) && (!DRV_IGC || IGC_TX_DESCS > 8) && (!BOARD_VF2 || DWMAC_TX_DESCS > 8)
+    def_bool NET_VIRTIO_TXQ_SIZE >= 16 && (!DRV_E1000E || E1000E_TX_DESCS > 8) && (!DRV_IGC || IGC_TX_DESCS > 8) && (!SOC_STARFIVE || DWMAC_TX_DESCS > 8)
 
 config NET_TXRING_GE_4
-    def_bool NET_VIRTIO_TXQ_SIZE >= 8 && (!DRV_E1000E || E1000E_TX_DESCS > 4) && (!DRV_IGC || IGC_TX_DESCS > 4) && (!BOARD_VF2 || DWMAC_TX_DESCS > 4)
+    def_bool NET_VIRTIO_TXQ_SIZE >= 8 && (!DRV_E1000E || E1000E_TX_DESCS > 4) && (!DRV_IGC || IGC_TX_DESCS > 4) && (!SOC_STARFIVE || DWMAC_TX_DESCS > 4)
 
 config NET_TXRING_GE_2
-    def_bool NET_VIRTIO_TXQ_SIZE >= 4 && (!DRV_E1000E || E1000E_TX_DESCS > 2) && (!DRV_IGC || IGC_TX_DESCS > 2) && (!BOARD_VF2 || DWMAC_TX_DESCS > 2)
+    def_bool NET_VIRTIO_TXQ_SIZE >= 4 && (!DRV_E1000E || E1000E_TX_DESCS > 2) && (!DRV_IGC || IGC_TX_DESCS > 2) && (!SOC_STARFIVE || DWMAC_TX_DESCS > 2)
 
 config NET_TX_BATCH_MAX
     int "NIC TX frames posted per doorbell inside a batch"

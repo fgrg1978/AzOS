@@ -19,9 +19,9 @@ azos_devif = { path = "../../../../../crates/core/devif" }
 azos_hwbus = { path = "../../../../../crates/drivers/hwbus" }
 azos_sync = { path = "../sync", package = "topology_seed_test_sync" }
 
-# `pwm_domain.rs` is pulled in with `#[path]` and is split by a `vf2` cfg the
+# `pwm_domain.rs` is pulled in with `#[path]` and is split by a `starfive` cfg the
 # real drivers crate declares. Echoed here so the pulled module does not emit
 # `unexpected_cfgs` — DECLARED rather than silenced, so the condition stays
 # visible. Same reason, same shape, as `tests/host/drivers-tests`.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("vf2", "k1"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("starfive", "spacemit"))'] }
