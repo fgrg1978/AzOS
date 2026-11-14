@@ -12,13 +12,18 @@ azos_devif = { path = "../../../crates/core/devif" }
 azos_buzzer = { path = "../../../crates/drivers/buzzer" }
 # The host the kernel runs too (DeviceHost over the buzzer's chip logic).
 azos_devhost_api = { path = "../../../crates/core/devhost-api" }
-# The safety-read list its entry is checked against. `dev-key`: the trust
-# anchor the topology crate embeds is never read here (no signature is
-# verified), so the TEST key stands in, and the build takes no key choice.
-azos_topology = { path = "../../../crates/core/topology", features = ["dev-key"] }
+# The safety-read list its entry is checked against. The trust anchor the
+# topology crate embeds is never read here (no signature is verified); the
+# build chooses it (mk/userspace.mk, BUZZ_DRV_BUILD).
+azos_topology = { path = "../../../crates/core/topology" }
 # The PC speaker as the channel (x86_64, ports its row grants).
 azos_pcspk = { path = "../../../crates/drivers/pcspk" }
 azos_drvkit = { path = "../../../crates/drivers/kit" }
+
+[features]
+# The TEST key as the topology crate's anchor (QEMU builds; a board build names
+# the fleet's key instead).
+dev-key = ["azos_topology/dev-key"]
 
 [profile.release]
 opt-level = "s"
