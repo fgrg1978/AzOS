@@ -52,6 +52,14 @@ name = "azos_rings"
 version = "0.1.0"
 
 [[package]]
+name = "azos_sched_core"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_limits",
+]
+
+[[package]]
 name = "azos_sched_policy_tests"
 version = "0.1.0"
 dependencies = [
@@ -60,6 +68,7 @@ dependencies = [
  "azos_common",
  "azos_decision",
  "azos_limits",
+ "azos_sched_core",
 ]
 
 [[package]]

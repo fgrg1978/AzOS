@@ -12,13 +12,13 @@
 //!
 //! [`Class`] is the dispatch class, with a fixed precedence
 //! `stop > DL > RT > fair > idle`. It is not the budget-class
-//! [`SchedClass`](crate::class::SchedClass) (`class.rs`): that one names the
+//! `azos_sched::class::SchedClass` (`class.rs`): that one names the
 //! Adaptive Partitioning budget classes of the topology (`[class.<name>]`)
 //! and, by the same decision, survives as the fair class's group weights; this one decides
 //! which class's queue the CPU is taken from.
 //!
 //! Pure: no kernel dependency, so the host suite
-//! (`tests/host/sched-policy-tests`) compiles it as is. The kernel's class
+//! (`tests/host/sched-policy-tests`) and the 32-bit micro kernel build it as is. The kernel's class
 //! implementations over the live ready queues are `classes.rs`.
 
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering};

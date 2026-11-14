@@ -5,7 +5,7 @@
 //! priority ceiling computes an effective priority with (`micro/`).
 //!
 //! Pure and free of statics, locks and limits, so the host suites and the
-//! 32-bit kernel compile this file as is (`#[path]`).
+//! 32-bit kernel build it as is.
 
 /// A task's scheduling attribute as the graph compares it. The scheduler
 /// (N6a) converts its SchedContext into this; the graph never reads the SC.

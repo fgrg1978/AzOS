@@ -216,7 +216,7 @@ liveness rule.
 
 ## Timer slack and coalescing
 
-Source: `crates/core/sched/src/sc.rs` (`timer_slack_us`),
+Source: `crates/core/sched-core/src/sc.rs` (`timer_slack_us`),
 `crates/core/sched/src/timer_heap.rs` (`coalesce_target`),
 `crates/core/abi/src/syscall_nr.rs` (`SCHEDCTL_HINT_QOS`, `QOS_*`),
 Kconfig `QOS_TIMER_TOLERANCE`, `QOS_TIMER_TOLERANCE_ROWS_ONLY`, `QOS_SLACK_*_US`.

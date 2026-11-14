@@ -24,7 +24,7 @@ pub mod scope;
 pub mod qsbr;
 /// Pure logic behind `qsbr`. Host-tested in `tests/host/sync-tests`.
 pub mod qsbr_core;
-pub mod pi_attr;
+pub use azos_sched_core::pi_attr;
 pub mod pi_heap;
 pub mod waitgraph;
 pub mod kmutex;

@@ -26,6 +26,7 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_common = { path = "../../../crates/core/common" }
 azos_arch = { path = "shims/arch", package = "sync_test_arch" }
 azos_limits = { path = "../../../crates/core/limits" }
+azos_sched_core = { path = "../../../crates/core/sched-core" }
 # `waitgraph.rs` leaves a `wait-cycle` record on a refused block; `on` is the
 # ring the deadlock test reads back (the kernel enables it with `decisions`).
 azos_decision = { path = "../../../crates/core/decision", features = ["on"] }

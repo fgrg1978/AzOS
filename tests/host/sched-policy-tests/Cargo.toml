@@ -35,22 +35,22 @@ eevdf-noclamp-canary = []
 eevdf-nowake-canary = []
 # Canary of `sc.rs`: the real-time classes get the fair class's timer slack;
 # `qos_timer_slack_is_fair_class_only` must go red.
-qos-rt-slack-canary = []
+qos-rt-slack-canary = ["azos_sched_core/qos-rt-slack-canary"]
 # Canary of `rt_receipt.rs`: the Domain's `rt_time` row is never asked;
 # `a_reservation_the_row_holds_is_refused_and_leaves_one_record` must go red.
 rt-envelope-canary = []
-rt-mask32-canary = []
+rt-mask32-canary = ["azos_sched_core/rt-mask32-canary"]
 # Gate canary of `rt_core.rs`, never in a build: a throttled reservation is
 # exhausted again by each accounting point (`cbs_overrun_is_counted_once`).
-cbs-recount-canary = []
+cbs-recount-canary = ["azos_sched_core/cbs-recount-canary"]
 # Gate canary of `rt_core.rs`, never in a build: admission ignores
 # `RT_DL_CAP_PCT` (`admission_stops_at_the_dl_cap`).
-rt-dl-cap-canary = []
+rt-dl-cap-canary = ["azos_sched_core/rt-dl-cap-canary"]
 # Canary of `rt_core.rs`: proxy execution never finds a proxy;
 # `a_passive_server_runs_on_the_reservation_of_the_call_it_serves` must go red.
-rt-proxy-canary = []
-# Mirrors azos_sched's per-call budget canary in the pulled-in rt_core.rs.
-ipc-budget-canary = []
+rt-proxy-canary = ["azos_sched_core/rt-proxy-canary"]
+# Mirrors azos_sched's per-call budget canary in rt_core.rs.
+ipc-budget-canary = ["azos_sched_core/ipc-budget-canary"]
 # Canaries of `azos_abi::rt_levels::levels_check`: the cross-level rule binds
 # under EDF across levels too (`rt_exactness`
 # `a_set_only_the_level_rule_refused_is_admitted_under_edf_and_keeps_its_deadlines`
@@ -78,6 +78,7 @@ azos_decision = { path = "../../../crates/core/decision", features = ["durable"]
 azos_chaos = { path = "../../../crates/core/chaos" }
 # Kconfig SCHED_ASYM_CPUS in the #[path]-pulled `topo.rs`.
 azos_limits = { path = "../../../crates/core/limits" }
+azos_sched_core = { path = "../../../crates/core/sched-core" }
 azos_abi = { path = "../../../crates/core/abi" }
 # The ask gate `rt_receipt::held_by_row` asks (the real hook, a model gate behind it).
 azos_common = { path = "../../../crates/core/common" }

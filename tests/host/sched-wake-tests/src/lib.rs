@@ -77,10 +77,7 @@ mod subtree_policy;
 
 // Cross-class wake-up preemption (`scheduler/wake/preempt.rs`): pure, so it is
 // compiled as is, with the dispatch classes and the EDF rule it is built on.
-#[path = "../../../../crates/core/sched/src/sc.rs"]
-pub mod sc;
-#[path = "../../../../crates/core/sched/src/rt_core.rs"]
-pub mod rt_core;
+pub use azos_sched_core::{rt_core, sc};
 #[path = "../../../../crates/core/sched/src/scheduler/wake/preempt.rs"]
 pub mod wake_preempt;
 #[cfg(test)]

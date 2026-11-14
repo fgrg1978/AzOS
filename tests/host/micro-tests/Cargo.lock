@@ -145,6 +145,7 @@ dependencies = [
  "azos_abi",
  "azos_libsys",
  "azos_limits",
+ "azos_sched_core",
  "azos_topology",
 ]
 
@@ -165,6 +166,14 @@ version = "0.1.0"
 [[package]]
 name = "azos_safety_list"
 version = "0.1.0"
+
+[[package]]
+name = "azos_sched_core"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_limits",
+]
 
 [[package]]
 name = "azos_topology"

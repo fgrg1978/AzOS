@@ -113,8 +113,7 @@ pub mod qsbr_core;
 // and the PI futex seam. Stubs: only their
 // fixed, already-implemented parts are tested here (the attribute order,
 // the futex word protocol, the Kconfig-off behaviour).
-#[path = "../../../../crates/core/sync/src/pi_attr.rs"]
-pub mod pi_attr;
+pub use azos_sched_core::pi_attr;
 #[path = "../../../../crates/core/sync/src/pi_heap.rs"]
 pub mod pi_heap;
 #[path = "../../../../crates/core/sync/src/waitgraph.rs"]

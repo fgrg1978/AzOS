@@ -12,6 +12,7 @@ azos_arch = { workspace = true }
 azos_common = { workspace = true }
 azos_decision = { workspace = true }
 azos_percpu = { workspace = true }
+azos_sched_core = { workspace = true }
 
 [features]
 # Masked-window tracer hooks on the preemption counter and the spinlock

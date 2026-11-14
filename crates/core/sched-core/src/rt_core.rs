@@ -6,8 +6,8 @@
 //! `scheduler.rs` cannot be compiled for the host (static task pool, CSRs,
 //! assembly context switch), so everything that decides *when* a budget runs
 //! out, *what* a release does to a reservation and *whether* a reservation
-//! fits a hart lives here, and `tests/host/sched-policy-tests` pulls this file
-//! in with `#[path]`. The kernel side (`rt.rs`) only stores these values per
+//! fits a hart lives here, and `tests/host/sched-policy-tests` tests it on the
+//! host. The kernel side (`rt.rs`) only stores these values per
 //! hart / per task and calls them at the dispatch, tick and switch points.
 //!
 //! Units are the monotonic counter's ticks (`timebase::now()`), never

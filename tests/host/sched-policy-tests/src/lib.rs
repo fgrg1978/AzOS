@@ -39,13 +39,11 @@ mod cpu_power;
 #[cfg(test)]
 mod rt_exactness;
 
-#[path = "../../../../crates/core/sched/src/rt_core.rs"]
-pub mod rt_core;
+pub use azos_sched_core::rt_core;
 #[path = "../../../../crates/core/sched/src/rt_receipt.rs"]
 pub mod rt_receipt;
 
-#[path = "../../../../crates/core/sched/src/sc.rs"]
-pub mod sc;
+pub use azos_sched_core::sc;
 
 #[path = "../../../../crates/core/sched/src/slot_bitmap.rs"]
 pub mod slot_bitmap;

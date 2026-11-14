@@ -1,0 +1,34 @@
+[package]
+name = "azos_sched_core"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The scheduling core both kernels compile: the scheduling context and dispatch classes, the EDF/CBS and band arithmetic, and the order of scheduling attributes. Pure no_std, 32- and 64-bit."
+
+[features]
+# Gate canary, never in a real build: `sc::timer_slack_us` gives the stop,
+# deadline and real-time classes the fair class's timer slack. Host test
+# `qos_timer_slack_is_fair_class_only` (tests/host/sched-policy-tests) and
+# ktest `qos_timer_slack_never_real_time` must go red.
+qos-rt-slack-canary = []
+# Gate canary, never in a real build: `rt_core::first_fit_by` cuts the CPU mask
+# to 32 bits. Host test `a_reservation_lands_on_cpu_40` must go red.
+rt-mask32-canary = []
+# Gate canary, never in a build: a throttled reservation is exhausted again by
+# each accounting point (`cbs_overrun_is_counted_once`).
+cbs-recount-canary = []
+# Gate canary, never in a build: admission ignores `RT_DL_CAP_PCT`
+# (`admission_stops_at_the_dl_cap`).
+rt-dl-cap-canary = []
+# Proxy execution is off: a reservation whose holder is blocked in a call runs
+# nothing (`rt_core::proxy_chain`; host row `a_passive_server_runs_on_the_
+# reservation_of_the_call_it_serves`).
+rt-proxy-canary = []
+# Per-call budget canary (`rt_core::call_over`): a server is never over its
+# per-call budget, so the donation is never stopped.
+ipc-budget-canary = []
+
+[dependencies]
+azos_abi = { workspace = true }
+azos_limits = { workspace = true }

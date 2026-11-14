@@ -436,6 +436,7 @@ members = [
     "crates/drivers/rc-esc",
     "crates/core/mm",
     "crates/core/sched",
+    "crates/core/sched-core",
     # Utilisation tracking, energy model, scheduler energy seams.
     "crates/core/energy",
     "crates/core/syscall",
@@ -591,6 +592,7 @@ azos_drv_power = { path = "crates/drivers/power" }
 azos_robot_drivers = { path = "crates/drivers/rc-esc" }
 azos_mm = { path = "crates/core/mm" }
 azos_sched = { path = "crates/core/sched" }
+azos_sched_core = { path = "crates/core/sched-core" }
 azos_energy = { path = "crates/core/energy" }
 azos_syscall = { path = "crates/core/syscall" }
 azos_devhost = { path = "crates/core/devhost" }

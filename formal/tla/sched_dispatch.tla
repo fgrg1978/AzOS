@@ -1,6 +1,6 @@
 --------------------------- MODULE sched_dispatch ---------------------------
 (*
-One dispatch over the class table (crates/core/sched/src/sc.rs, classes.rs,
+One dispatch over the class table (crates/core/sched-core/src/sc.rs, classes.rs,
 scheduler/mod.rs do_schedule): per-CPU queues per class, the walk Dl > Rt > Fair (the first class with
 an eligible task wins, the running task competing), the class's own throttle
 (`force`), a remote enqueue with its doorbell, a class change, the tick, and

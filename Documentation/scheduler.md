@@ -40,7 +40,7 @@ Two class vocabularies exist and are separate types:
 
 The dispatcher (`do_schedule`) takes its pick from `classes::pick`: the walk of `sc::walk` over a `ClassSet` of five `ClassStep` implementations (`StopClass`, `DlClass`, `RtClass`, `FairClass`, `IdleClass`, each with a `pick_next`), unrolled at compile time and run under the CPU's run-queue lock. The running task competes in its own class and outranks every later class; a class whose budget throttles it takes it out of the competition. `scheduler/wake/preempt.rs` holds the wake-time rule across classes (`must_preempt`, `local_resched`): a task woken onto the waking CPU that outranks the one it runs sets `need_resched`.
 
-Source: `crates/core/sched/src/sc.rs`, `crates/core/sched/src/classes.rs`, `crates/core/sched/src/class.rs`, `crates/core/sched/src/scheduler/mod.rs` (`do_schedule`, `cpu_dequeue`), `config/kernel/Kconfig.sched` (`SCHED_CLASS_*`, `SCHED_DEFAULT_*`).
+Source: `crates/core/sched-core/src/sc.rs`, `crates/core/sched/src/classes.rs`, `crates/core/sched/src/class.rs`, `crates/core/sched/src/scheduler/mod.rs` (`do_schedule`, `cpu_dequeue`), `config/kernel/Kconfig.sched` (`SCHED_CLASS_*`, `SCHED_DEFAULT_*`).
 
 ## Scheduling context
 
@@ -63,7 +63,7 @@ The SC belongs to its task. The tree does not transfer budget from one SC to ano
 
 `SYS_SCHEDCTL` with `SCHEDCTL_HINT_QOS` records a QoS hint (0..=3) in the caller's SC; it grants nothing and needs no capability. The timer-sleeper heap reads it: `sc::timer_slack_us` returns how long a timer armed by a task may fire after its deadline. Only the fair class has slack; stop, deadline, real-time and idle tasks get 0 whatever their hint, row or mode. `SlackMode` is `Off`, `Rows` (only a task whose topology row says `timer_slack = true`, recorded in `SC_FLAG_TIMER_SLACK`) or `All`. The heap arms a slack-tolerant sleeper at an instant it already wakes for, inside `[deadline, deadline + slack]` (`TimerHeap::coalesce_target`). Kconfig: `QOS_TIMER_TOLERANCE` (off: `Off`), `QOS_TIMER_TOLERANCE_ROWS_ONLY` (`Rows` instead of `All`; the default of the robot, industrial and automotive presets).
 
-Source: `crates/core/sched/src/sc.rs`, `crates/core/sched/src/timer_heap.rs`, `crates/core/sched/src/timer_sleepers.rs`, `crates/core/abi/src/syscall_nr.rs` (`SCHEDCTL_HINT_QOS`, `QOS_*`), `crates/core/syscall/src/schedctl.rs`.
+Source: `crates/core/sched-core/src/sc.rs`, `crates/core/sched/src/timer_heap.rs`, `crates/core/sched/src/timer_sleepers.rs`, `crates/core/abi/src/syscall_nr.rs` (`SCHEDCTL_HINT_QOS`, `QOS_*`), `crates/core/syscall/src/schedctl.rs`.
 
 ## Stop class
 
@@ -74,7 +74,7 @@ The stop class has two sources of tasks:
 
 In the dispatch the exempt loops are the stop class: `rt_core::stop_pick` keeps a running exempt loop, or takes a queued one past any running task, ahead of every reservation and band task; between two exempt loops the more urgent level wins. Stop work runs to completion: a running exempt loop is displaced only by a more urgent queued one (`rt_core::stop_preempts`).
 
-Source: `crates/core/sched/src/classes.rs` (`StopClass`, `set_stop_task`), `crates/core/sched/src/rt.rs` (`exempt_from_band_cap`), `crates/core/sched/src/rt_core.rs` (`stop_pick`, `stop_preempts`).
+Source: `crates/core/sched/src/classes.rs` (`StopClass`, `set_stop_task`), `crates/core/sched/src/rt.rs` (`exempt_from_band_cap`), `crates/core/sched-core/src/rt_core.rs` (`stop_pick`, `stop_preempts`).
 
 ## Deadline class: EDF with CBS
 
@@ -116,13 +116,13 @@ A run-time refusal is printed and, but for `Envelope`, written as a `Rule::Deadl
 
 `SYS_SCHEDCTL` (`sys_schedctl`) moves the calling task to a class (a target other than the caller is `EPERM`): `SCHEDCTL_CLASS_DL` takes a runtime and a period (the relative deadline is the period), `SCHEDCTL_CLASS_RT` and `SCHEDCTL_CLASS_FAIR` take a priority. DL and RT require a warrant with `WRITE` on a `time` endpoint, checked first; a refusal is recorded. Fair needs none but cannot leave the band or a reservation (`EBUSY`); its priority must be a fair level (`EINVAL` otherwise). Topology `deadline` rows reach `reserve` from the spawn path (`crates/core/syscall/src/spawn.rs`). With `IRQ_THREADED`, binding an interrupt line requires the binder to hold a hard reservation (see `config/kernel/Kconfig.sched`).
 
-Source: `crates/core/sched/src/rt_core.rs`, `crates/core/sched/src/rt.rs`, `crates/core/abi/src/rt_levels.rs`, `crates/core/topology/src/deadline.rs`, `crates/core/syscall/src/schedctl.rs`, `crates/core/abi/src/syscall_nr.rs` (`SYS_SCHEDCTL`), `config/kernel/Kconfig.sched`.
+Source: `crates/core/sched-core/src/rt_core.rs`, `crates/core/sched/src/rt.rs`, `crates/core/abi/src/rt_levels.rs`, `crates/core/topology/src/deadline.rs`, `crates/core/syscall/src/schedctl.rs`, `crates/core/abi/src/syscall_nr.rs` (`SYS_SCHEDCTL`), `config/kernel/Kconfig.sched`.
 
 ## Real-time class: the band
 
 Priorities `0..12` form the band. Dispatch inside it is strict priority, FIFO within a level, with no time slicing; a ready task of a more urgent level preempts (`rt_core`, and `must_preempt` at wake-up). The band is bounded by a per-hart budget (`rt_core::Band`): in each window of `RT_BAND_WINDOW_MS`, while a task outside the band is ready on the hart, the band may run at most `RT_BAND_CAP_PCT` percent. Past it, the pick skips the band levels until the window ends (`rt_core::band_throttled`). With nothing else ready the band keeps the CPU, and the overshoot is charged. A cap of 100 disables the budget. Enforcement instants (budget exhaustion, window end, reservation budget, replenishment) are armed with `timebase::arm_if_earlier`, which only writes the comparator when the instant is earlier than what the hart already has programmed.
 
-Source: `crates/core/sched/src/rt_core.rs` (`Band`, `band_cap_ticks`), `crates/core/sched/src/rt.rs` (`pick`, `tick`), `crates/drivers/sys/src/timebase.rs` (`arm_if_earlier`), `config/kernel/Kconfig.sched` (`RT_BAND_WINDOW_MS`, `RT_BAND_CAP_PCT`).
+Source: `crates/core/sched-core/src/rt_core.rs` (`Band`, `band_cap_ticks`), `crates/core/sched/src/rt.rs` (`pick`, `tick`), `crates/drivers/sys/src/timebase.rs` (`arm_if_earlier`), `config/kernel/Kconfig.sched` (`RT_BAND_WINDOW_MS`, `RT_BAND_CAP_PCT`).
 
 ## Fair class: EEVDF
 
@@ -204,7 +204,7 @@ Counted donation (`boost_step`, `return_step`, `boost_locked` in `crates/core/sc
 | fast IPC call | wait graph (`Edge::lend`) |
 | kernel mutex, PI futex | wait graph |
 
-Source: `crates/core/sync/src/waitgraph.rs`, `crates/core/sync/src/pi_attr.rs`, `crates/core/sync/src/kmutex.rs`, `crates/core/sync/src/pi_futex.rs`, `crates/core/sched/src/classes.rs` (`ClassPi`, `ClassPiInline`, `pi_prio`, `graph_floored`), `crates/core/sched/src/donation.rs`, `crates/core/sched/src/scheduler/donation.rs`, `crates/core/ipc/src/fastcall.rs`, `kernel/src/boot/sched.rs` (`register_sched`), `crates/fs/src/fat32.rs`, `config/kernel/Kconfig.sync` (`PI_MAX_DEPTH`, `FUTEX_PI`).
+Source: `crates/core/sync/src/waitgraph.rs`, `crates/core/sched-core/src/pi_attr.rs`, `crates/core/sync/src/kmutex.rs`, `crates/core/sync/src/pi_futex.rs`, `crates/core/sched/src/classes.rs` (`ClassPi`, `ClassPiInline`, `pi_prio`, `graph_floored`), `crates/core/sched/src/donation.rs`, `crates/core/sched/src/scheduler/donation.rs`, `crates/core/ipc/src/fastcall.rs`, `kernel/src/boot/sched.rs` (`register_sched`), `crates/fs/src/fat32.rs`, `config/kernel/Kconfig.sync` (`PI_MAX_DEPTH`, `FUTEX_PI`).
 
 ## CPU topology
 
@@ -280,9 +280,9 @@ The crate root (`lib.rs`) declares the model modules and re-exports the API. The
 | Module | File | Role |
 |---|---|---|
 | `class` | `src/class.rs` | topology class names (`SchedClass`) |
-| `sc` | `src/sc.rs` | `Class`, `SchedContext`, `ClassStep`, `ClassSet`, the precedence `walk` (pure) |
+| `sc` | `../sched-core/src/sc.rs` (`azos_sched_core`, shared with `micro/`) | `Class`, `SchedContext`, `ClassStep`, `ClassSet`, the precedence `walk` (pure) |
 | `eevdf_core` | `src/eevdf_core.rs` | EEVDF arithmetic (pure) |
-| `rt_core` | `src/rt_core.rs` | band budget, EDF + CBS, admission arithmetic (pure) |
+| `rt_core` | `../sched-core/src/rt_core.rs` (`azos_sched_core`) | band budget, EDF + CBS, admission arithmetic (pure) |
 | `rt_receipt` | `src/rt_receipt.rs` | writes the decision record of a refused reservation |
 | `topo` | `src/topo.rs` | CPU topology and core scheduling policy (pure) |
 | `donation`, `timer_heap`, `ready_list`, `wake_list` | `src/*.rs` | donation rule, timer heap, ready-queue and deferred-wake lists |

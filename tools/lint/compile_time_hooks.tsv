@@ -249,7 +249,7 @@ pstore-corrupt-smoke	pending
 pstore-smoke	pending	
 qos-armed-at-canary	hot	crates/core/sched/src/timer_sleepers.rs: every timed sleep
 qos-fire-canary	hot	crates/core/sched/src/timer_sleepers.rs: every timed sleep
-qos-rt-slack-canary	hot	crates/core/sched/src/sc.rs: the dispatch-class decision
+qos-rt-slack-canary	hot	crates/core/sched-core/src/sc.rs: the dispatch-class decision
 eevdf-late-unlink-canary	hot	crates/core/sched/src/scheduler/mod.rs: the order of a removal from a ready list
 eevdf-tree-canary	hot	crates/core/sched/src/eevdf_tree.rs: the least v of a subtree
 eevdf-place-reread-canary	hot	crates/core/sched/src/fairq.rs: the bucket an enqueue links its node under

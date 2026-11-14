@@ -34,7 +34,7 @@ tree also builds desktop and server configurations.
   machine has, and a set that does not fit is refused. An interrupt line can
   be bound to a handler that runs on its own reservation (Kconfig
   `IRQ_THREADED`; riscv64 and aarch64, since x86_64's IOAPIC loses an edge
-  that arrives while the line is masked). Source: `crates/core/sched/src/sc.rs`,
+  that arrives while the line is masked). Source: `crates/core/sched-core/src/sc.rs`,
   `config/kernel/Kconfig.sched`.
 - **A small native ABI.** 30 system calls, plus `SYS_INVOKE(handle, op,
   words)` for operations on an object a task holds a handle to. Devices and

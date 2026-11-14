@@ -78,6 +78,14 @@ name = "azos_rings"
 version = "0.1.0"
 
 [[package]]
+name = "azos_sched_core"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_limits",
+]
+
+[[package]]
 name = "azos_sched_wake_tests"
 version = "0.1.0"
 dependencies = [
@@ -87,6 +95,7 @@ dependencies = [
  "azos_decision",
  "azos_devif",
  "azos_limits",
+ "azos_sched_core",
  "sched_wake_test_mm",
  "sched_wake_test_sync",
 ]

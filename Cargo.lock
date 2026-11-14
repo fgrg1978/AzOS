@@ -1130,10 +1130,19 @@ dependencies = [
  "azos_linux_abi",
  "azos_mm",
  "azos_percpu",
+ "azos_sched_core",
  "azos_sync",
  "azos_topology",
  "azos_trace",
  "wcet-macro",
+]
+
+[[package]]
+name = "azos_sched_core"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_limits",
 ]
 
 [[package]]
@@ -1168,6 +1177,7 @@ dependencies = [
  "azos_decision",
  "azos_limits",
  "azos_percpu",
+ "azos_sched_core",
 ]
 
 [[package]]

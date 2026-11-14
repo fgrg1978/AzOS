@@ -91,7 +91,7 @@ eevdf-nowake-canary = []
 # deadline and real-time classes the fair class's timer slack. Host test
 # `qos_timer_slack_is_fair_class_only` (tests/host/sched-policy-tests) and
 # ktest `qos_timer_slack_never_real_time` must go red.
-qos-rt-slack-canary = []
+qos-rt-slack-canary = ["azos_sched_core/qos-rt-slack-canary"]
 # Gate canary, never in a real build: `rt_receipt::held_by_row` never asks the
 # Domain's `rt_time` envelope row, so `rt::reserve` admits what the row holds.
 # Host test `a_reservation_the_row_holds_is_refused_and_leaves_one_record`
@@ -99,13 +99,13 @@ qos-rt-slack-canary = []
 rt-envelope-canary = []
 # Gate canary, never in a real build: `rt_core::first_fit_by` cuts the CPU mask
 # to 32 bits. Host test `a_reservation_lands_on_cpu_40` must go red.
-rt-mask32-canary = []
+rt-mask32-canary = ["azos_sched_core/rt-mask32-canary"]
 # Gate canary of `rt_core.rs`, never in a build: a throttled reservation is
 # exhausted again by each accounting point (`cbs_overrun_is_counted_once`).
-cbs-recount-canary = []
+cbs-recount-canary = ["azos_sched_core/cbs-recount-canary"]
 # Gate canary of `rt_core.rs`, never in a build: admission ignores
 # `RT_DL_CAP_PCT` (`admission_stops_at_the_dl_cap`).
-rt-dl-cap-canary = []
+rt-dl-cap-canary = ["azos_sched_core/rt-dl-cap-canary"]
 # Gate canaries of the QoS timer coalescing path (`timer_sleepers.rs`), never
 # in a build; ktest `qos_timer_coalescing_path` must go red on each.
 # `qos-fire-canary`: `fire_of` forgets the slot's slack, so `peek_live` pulls a
@@ -335,11 +335,11 @@ rt-admit-canary = []
 # Proxy execution is off: a reservation whose holder is blocked in a call runs
 # nothing (`rt_core::proxy_chain`; host row `a_passive_server_runs_on_the_
 # reservation_of_the_call_it_serves`).
-rt-proxy-canary = []
+rt-proxy-canary = ["azos_sched_core/rt-proxy-canary"]
 # Per-call budget canary (`rt_core::call_over`): a server is never over its
 # per-call budget, so the donation is never stopped. Host suite
 # (tests/host/sched-policy-tests); the kernel has the runtime canary of the same name.
-ipc-budget-canary = []
+ipc-budget-canary = ["azos_sched_core/ipc-budget-canary"]
 # The CBS wake rule tests the budget against the bandwidth q/t, not the
 # density q/d: a self-suspending server with d < t runs above its density.
 rt-wake-rate-canary = []
@@ -411,6 +411,7 @@ sched-reap-event = []
 
 [dependencies]
 azos_percpu = { workspace = true }
+azos_sched_core = { workspace = true }
 # `seccomp.rs` derives its syscall numbers from here instead of restating
 # them; `abi` has zero dependencies so this closes no cycle.
 azos_abi          = { workspace = true }

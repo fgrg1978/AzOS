@@ -438,7 +438,7 @@ pub(crate) const NAMES: &[&str] = &[
     // fast path parked that resumes where it blocked keeps its resume point
     // (ktests `ipc_fastpath_resume_point_*`).
     "ipc-resume-stale",
-    // crates/core/sched/src/sc.rs `pick_in_precedence`: the class walk runs
+    // crates/core/sched-core/src/sc.rs `pick_in_precedence`: the class walk runs
     // the precedence backwards, idle first (ktest `sched_class_precedence`).
     "sched-class-invert",
     // sched/futex.rs: a futex requeue wakes every waiter on the source word

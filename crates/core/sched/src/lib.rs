@@ -6,7 +6,7 @@
 // admission path use `SchedClass`.
 pub mod class;
 /// the scheduling context and the dispatch-class model (pure).
-pub mod sc;
+pub use azos_sched_core::sc;
 /// The fair class's arithmetic: EEVDF (pure, host-tested).
 pub mod eevdf_core;
 /// The fair class's order over its queue: an AVL tree keyed by deadline (pure, host-tested).
@@ -16,7 +16,7 @@ pub mod filter;
 pub mod task;
 pub mod ready_list;
 /// Band budget and EDF + CBS arithmetic (host-tested).
-pub mod rt_core;
+pub use azos_sched_core::rt_core;
 pub mod rt_receipt;
 /// Live instances per topology row (host-tested).
 pub mod row_gate;

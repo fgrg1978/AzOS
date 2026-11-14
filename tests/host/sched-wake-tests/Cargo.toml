@@ -17,6 +17,7 @@ azos_chaos = { path = "../../../crates/core/chaos" }
 # task.rs re-exports MAX_TASKS from this leaf; it has no runtime dependencies
 # of its own, so it compiles for the host unchanged.
 azos_limits = { path = "../../../crates/core/limits" }
+azos_sched_core = { path = "../../../crates/core/sched-core" }
 
 # Host stand-in for the K-C29 preemption mechanism. `wait.rs`'s
 # `task_block_outcome` names `azos_sync::preempt::depth()` and
@@ -86,15 +87,15 @@ budget-death-keeps-growth-canary = ["azos_mm/budget-death-keeps-growth-canary"]
 kill-reblock-canary = []
 # ipc-deadline-budget's proxy canary of the pulled-in `rt_core.rs`, declared
 # for the same reason, never enabled.
-rt-proxy-canary = []
+rt-proxy-canary = ["azos_sched_core/rt-proxy-canary"]
 # The shared rt_core.rs names the CPU-mask canary in a `cfg!`; declared, never enabled.
-rt-mask32-canary = []
+rt-mask32-canary = ["azos_sched_core/rt-mask32-canary"]
 # Gate canary of `rt_core.rs`, never in a build: a throttled reservation is
 # exhausted again by each accounting point (`cbs_overrun_is_counted_once`).
-cbs-recount-canary = []
+cbs-recount-canary = ["azos_sched_core/cbs-recount-canary"]
 # Gate canary of `rt_core.rs`, never in a build: admission ignores
 # `RT_DL_CAP_PCT` (`admission_stops_at_the_dl_cap`).
-rt-dl-cap-canary = []
+rt-dl-cap-canary = ["azos_sched_core/rt-dl-cap-canary"]
 # Canary of the pulled-in `stop_policy.rs` (forced-stop accounting).
 forced-seal-skip-canary = []
 # `elf_bounds.rs` (pulled by path): the gate's canary build accepts a page
@@ -123,9 +124,9 @@ wake-attrib-canary = []
 # writers' exclusion, and `a_late_writer_does_not_clobber_a_newer_entry` must fail.
 wake-ring-canary = []
 # `sc.rs` (pulled by path), declared for the lint, never enabled here.
-qos-rt-slack-canary = []
+qos-rt-slack-canary = ["azos_sched_core/qos-rt-slack-canary"]
 # `azos_devif::call_slot::park_reason`'s canary: a park is on a value of its own time, and
 # `a_wake_after_the_commit_finds_the_task_parked_on_the_reason_it_names` must fail.
 call-slot-park-canary = ["azos_devif/call-slot-park-canary"]
-# Pulled in by #[path] from crates/core/sched/src/rt_core.rs.
-ipc-budget-canary = []
+# Forwarded to azos_sched_core (rt_core.rs): the call budget is not charged.
+ipc-budget-canary = ["azos_sched_core/ipc-budget-canary"]

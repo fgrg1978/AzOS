@@ -13,12 +13,11 @@
 //!
 //! # What it shares with the main kernel
 //!
-//! The pure modules below are compiled from the main kernel's own sources
-//! (`#[path]`, the sharing mechanism the host suites already use), not
-//! copied: the scheduling context and dispatch classes, the EDF/CBS
-//! arithmetic and the scheduling-attribute order. The topology parser and
-//! verifier, the ABI numbers, the capability handle and the slot word are the
-//! crates `azos_topology` and `azos_abi`. A change to
+//! The scheduling context and dispatch classes, the EDF/CBS arithmetic and
+//! the scheduling-attribute order are the crate `azos_sched_core`, which the
+//! main kernel's scheduler builds on too. The topology parser and verifier,
+//! the ABI numbers, the capability handle and the slot word are the crates
+//! `azos_topology` and `azos_abi`. A change to
 //! any of them is a change to both kernels, and the 32-bit build checks the
 //! layouts that must not move (`const` assertions in each file).
 //!
@@ -28,15 +27,7 @@
 
 #![no_std]
 
-/// The scheduling context and the dispatch classes (the main kernel's).
-#[path = "../../crates/core/sched/src/sc.rs"]
-pub mod sc;
-/// EDF + CBS and the real-time band arithmetic (the main kernel's).
-#[path = "../../crates/core/sched/src/rt_core.rs"]
-pub mod rt_core;
-/// The order of scheduling attributes (the wait graph's, and the ceiling's).
-#[path = "../../crates/core/sync/src/pi_attr.rs"]
-pub mod pi_attr;
+pub use azos_sched_core::{pi_attr, rt_core, sc};
 
 pub mod captable;
 pub mod ceiling;
