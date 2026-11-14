@@ -1479,9 +1479,11 @@ pub const AUTHORITY_WORDS: &[&[u8]] = &[
 /// May an unknown `key = value` line of `section` carry authority? Yes when
 /// its name has a word of [`AUTHORITY_WORDS`], when its value is anything but
 /// one plain scalar on the line (an array or inline table may hold a grant),
-/// or when the section states authority or trust in every key it has
-/// (`[operator]`, `[signer.*]`, `[peer.*]`, `[login.*]`, `[policy.*]`,
-/// `[firewall.*]`, `[livepatch.*]`).
+/// or when the section states authority, trust or a physical effect in every
+/// key it has (`[operator]`, `[signer.*]`, `[peer.*]`, `[login.*]`,
+/// `[policy.*]`, `[firewall.*]`, `[livepatch.*]`, `[device.*]`, `[guest.*]`,
+/// `[user.*]`, `[key.*]`, `[usb.*]`, `[envelope.*]`, `[boot_chain.*]`,
+/// `[island.*]`, `[mission]`).
 fn key_may_carry_authority(section: Option<&Section<'_>>, key: &[u8], value: &[u8]) -> bool {
     if cfg!(feature = "topo-minor-grant-canary") {
         return false;
@@ -1496,6 +1498,18 @@ fn key_may_carry_authority(section: Option<&Section<'_>>, key: &[u8], value: &[u
                 | Section::Policy(_)
                 | Section::Firewall(_)
                 | Section::Livepatch(_)
+                | Section::Device(_)
+                | Section::Guest(_)
+                | Section::V8(
+                    Kind8::User
+                        | Kind8::Key
+                        | Kind8::Usb
+                        | Kind8::Envelope
+                        | Kind8::BootChain
+                        | Kind8::Island
+                        | Kind8::Mission,
+                    _
+                )
         )
     ) {
         return true;

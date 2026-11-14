@@ -275,8 +275,11 @@ may carry authority, which is refused (`UnknownAuthority`): its name has a
 word of `AUTHORITY_WORDS` (split at `_`: `caps`, `mmio`, `irq`, `ioport`,
 `launch`, `place`, `max`, `key` and the rest of the list), its value is
 anything but one string, unsigned integer or boolean on the line, or it is in
+a section whose every key states authority, trust or a physical effect:
 `[operator]`, `[signer.*]`, `[peer.*]`, `[login.*]`, `[policy.*]`,
-`[firewall.*]` or `[livepatch.*]`. Unknown sections, enum values and
+`[firewall.*]`, `[livepatch.*]`, `[device.*]`, `[guest.*]`, `[user.*]`,
+`[key.*]`, `[usb.*]`, `[envelope.*]`, `[boot_chain.*]`, `[island.*]` or
+`[mission]`. Unknown sections, enum values and
 capability kinds stay refused under any minor. In a file of `CAPS_FORMAT_MAX`
 nothing comes before the `format` line, and an unknown top-level key follows
 the same rules; an older major ignores unknown top-level keys, as it always

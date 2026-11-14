@@ -59,11 +59,11 @@ fn a_newer_major_is_refused_by_name() {
 fn a_newer_minor_skips_an_unknown_key_that_carries_no_authority() {
     let body = "colour = \"blue\"\n\
                 [task.A.ELF]\nlabel = \"the first\"\ncaps = []\nweight = 3\n\
-                [device.m]\nmatch = \"virtio:2\"\nvendor_note = true\n\
+                [display.panel]\ndev = \"dsi0\"\nwidth = 1280\nheight = 720\nbezel_colour = \"black\"\n\
                 [task.B.ELF]\ncaps = []\n";
     assert_eq!(parsed(&newer_minor(body)), Ok(vec!["A.ELF".into(), "B.ELF".into()]));
     // The rows read are the ones without the keys.
-    let plain = "[task.A.ELF]\ncaps = []\n[device.m]\nmatch = \"virtio:2\"\n[task.B.ELF]\ncaps = []\n";
+    let plain = "[task.A.ELF]\ncaps = []\n[display.panel]\ndev = \"dsi0\"\nwidth = 1280\nheight = 720\n[task.B.ELF]\ncaps = []\n";
     let with: &'static str = Box::leak(newer_minor(body).into_boxed_str());
     let without: &'static str = Box::leak(exact(plain).into_boxed_str());
     let (a, ra) = parse_with(SCHED, with);
@@ -94,7 +94,10 @@ fn a_newer_minor_refuses_an_unknown_key_that_may_carry_authority() {
         task("ratio = 1.5"),
         "colour_caps = 1\n".to_string(),
         "[device.m]\nmatch = \"virtio:2\"\ndma_window = 4096\n".to_string(),
-        // A section whose every key is authority or trust.
+        // A section whose every key is authority, trust or a physical effect.
+        "[device.m]\nmatch = \"virtio:2\"\nvendor_note = true\n".to_string(),
+        "[guest.g]\ncpus = 1\nmem_mib = 1\nenvelope = \"full\"\nnote = 1\n".to_string(),
+        "[usb.rest]\nauthorize = \"allow\"\nnote = 1\n".to_string(),
         "[operator]\nnote = 1\n".to_string(),
         "[signer.acme]\nnote = 1\n".to_string(),
         "[peer.cell]\nnote = 1\n".to_string(),
@@ -135,7 +138,7 @@ fn the_same_version_is_read_exactly() {
     let current = [exact(""), format!("format = {CAPS_FORMAT_MAX}\n")];
     for head in current {
         for body in ["[task.A.ELF]\ncaps = []\nlabel = \"x\"\n", "colour = \"blue\"\n[task.A.ELF]\ncaps = []\n",
-                     "[device.m]\nmatch = \"virtio:2\"\nvendor_note = true\n"] {
+                     "[display.panel]\ndev = \"dsi0\"\nwidth = 1280\nheight = 720\nbezel_colour = \"black\"\n"] {
             assert_eq!(parsed(&format!("{head}{body}")), Err(ParseError::UnknownField), "{head}{body}");
         }
     }
