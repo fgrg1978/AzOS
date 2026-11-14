@@ -67,6 +67,24 @@ overflow-checks = true
 # beep.rs (pulled via #[path]): a stream's badge repeats from run to run
 # (`two_streams_never_share_a_badge` goes red).
 badge-from-pid-canary = []
+# can.rs's backends (Kconfig CAN_LOOPBACK, CAN_MCP2515): both on by default;
+# `--no-default-features` is the row without them.
+default = ["can-loopback", "can-mcp2515"]
+can-loopback = []
+can-mcp2515 = []
+# mcp2515.rs and can.rs canaries: each turns its test in mcp2515_tests.rs red.
+mcp2515-timing-canary = []
+mcp2515-tx-priority-canary = []
+mcp2515-tx-order-canary = []
+mcp2515-no-reset-canary = []
+mcp2515-identity-canary = []
+mcp2515-std-data-canary = []
+mcp2515-overflow-canary = []
+mcp2515-error-count-canary = []
+mcp2515-bus-off-canary = []
+mcp2515-osc-default-canary = []
+mcp2515-int-polarity-canary = []
+can-hw-filter-only-canary = []
 # instances.rs (pulled via #[path]): a freed number goes to another device
 # (`a_freed_number_is_never_another_devices` goes red); an unregistration does
 # not wait for the ops in flight (`an_unbind_waits_for_the_op_inside_the_controller`).

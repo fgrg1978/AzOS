@@ -36,6 +36,9 @@ mod sim {
     /// its peripheral clock).
     pub const SIM_SPEED_CEILING_HZ: u32 = 25_000_000;
 
+    /// A transfer reaches the devices this module serves.
+    pub const SPI_CONTROLLER_DRIVEN: bool = true;
+
     /// What the controller was last programmed with: the bus is shared, so
     /// the last chip select to configure it decides how the next transfer
     /// clocks.
@@ -212,6 +215,9 @@ pub use sim::*;
 
 #[cfg(feature = "k1")]
 mod k1_spi {
+    /// No controller is driven: every call fails.
+    pub const SPI_CONTROLLER_DRIVEN: bool = false;
+
     pub fn spi_transfer(_bus: u8, _cs: u8, _tx: &[u8], _rx: &mut [u8]) -> i32 { -1 }
 
     pub fn spi_write(_bus: u8, _cs: u8, _data: &[u8]) -> i32 { -1 }
@@ -258,6 +264,10 @@ mod cdns_spi {
     /// see the module doc above). Now the real `spi0` address — but this
     /// module's register layout below is still the wrong IP's.
     const SPI0_BASE: usize = azos_drv_base::platform::hw::SPI0_BASE;
+
+    /// The register model is not the controller at `SPI0_BASE` and no board
+    /// maps the window: a driver that needs a working bus must not start.
+    pub const SPI_CONTROLLER_DRIVEN: bool = false;
 
     // Register offsets
     const CDNS_SPI_CR:  usize = 0x00;

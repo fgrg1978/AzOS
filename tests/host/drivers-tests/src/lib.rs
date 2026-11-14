@@ -65,6 +65,10 @@ pub mod timebase {
     pub fn now() -> u64 {
         super::clint::get_time()
     }
+
+    pub fn freq() -> u64 {
+        TIMER_FREQ
+    }
 }
 
 /// Stand-in for the console RX ring's second producer, which
@@ -803,17 +807,19 @@ mod dwmac;
 #[cfg(test)]
 mod dwmac_tests;
 
-// can.rs has no hardware (MMIO) half at all right now — see the doc comment
-// at the top of the file for why one was not added this session (the SoC
-// register map is not derivable from anything in this repo, and even the
-// already-decided MCP2515-over-SPI design cannot be wired up: `spi.rs` has
-// no hardware path under `feature = "k1"`, and the board wiring — which
-// bus/CS the chip sits on — is not recorded anywhere in-tree). What's tested
-// here is exactly the roadmap's own stated gap: "frame packing/unpacking and
-// ID handling (pure logic, already present and untested)".
+// can.rs: the CAN controller (the loopback with `can-loopback`, the MCP2515
+// attach and service with `can-mcp2515`); mcp2515.rs: the chip's logic,
+// tested against a register-level model of the part (mcp2515_tests.rs).
 #[allow(dead_code)]
 #[path = "../../../../crates/drivers/bus/src/can.rs"]
 mod can;
+
+#[allow(dead_code)]
+#[path = "../../../../crates/drivers/bus/src/mcp2515.rs"]
+mod mcp2515;
+
+#[cfg(test)]
+mod mcp2515_tests;
 
 #[cfg(test)]
 mod can_frames {
@@ -1338,18 +1344,20 @@ mod can_driver_lifecycle {
 
     // Mirrors can.rs's private `CAN_RX_CAP` (16 slots, one always left empty
     // to disambiguate a full ring from an empty one).
+    #[cfg(feature = "can-loopback")]
     const RX_USABLE: usize = 15;
 
     #[test]
+    #[cfg(feature = "can-loopback")]
     fn lifecycle_send_filter_and_overflow_are_consistent() {
         assert!(matches!(can::can_get_state(), can::CanState::Uninit));
 
-        can::can_init();
+        assert_eq!(can::can_init(), can::CanBackend::Loopback);
         assert!(matches!(can::can_get_state(), can::CanState::Active));
         assert_eq!(can::can_stats(), (0, 0, 0));
 
         // No filters yet: accept-all, loopback delivers what was sent.
-        assert_eq!(can::can_send(&CanFrame::standard(0x123, &[1, 2, 3])), 0);
+        assert_eq!(can::can_send(&CanFrame::standard(0x123, &[1, 2, 3])), Ok(()));
         assert_eq!(can::can_stats(), (1, 1, 0));
         let got = can::can_recv().expect("frame should have looped back");
         assert_eq!(got.id, 0x123);
@@ -1360,18 +1368,18 @@ mod can_driver_lifecycle {
         // (the node did transmit); RX does not (it never crossed the
         // filter) — and this is filtering working as designed, not an
         // error, so `err_count` must not move either.
-        assert!(can::can_add_filter(0x456, 0x7FF));
+        assert_eq!(can::can_add_filter(0x456, 0x7FF), Ok(()));
         let (rx0, tx0, err0) = can::can_stats();
-        assert_eq!(can::can_send(&CanFrame::standard(0x123, &[])), 0);
+        assert_eq!(can::can_send(&CanFrame::standard(0x123, &[])), Ok(()));
         assert_eq!(can::can_stats(), (rx0, tx0 + 1, err0));
         assert!(can::can_recv().is_none());
 
         // A frame that matches the filter is still delivered.
-        assert_eq!(can::can_send(&CanFrame::standard(0x456, &[9])), 0);
+        assert_eq!(can::can_send(&CanFrame::standard(0x456, &[9])), Ok(()));
         assert_eq!(can::can_stats(), (rx0 + 1, tx0 + 2, err0));
         assert_eq!(can::can_recv().unwrap().id, 0x456);
 
-        can::can_clear_filters();
+        can::can_clear_filters().unwrap();
 
         // **Overflow via `can_send`'s own loopback branch.** This pins the
         // discard-and-count fix directly: the old code called `rx_push` and
@@ -1382,14 +1390,14 @@ mod can_driver_lifecycle {
         // survived).
         let (rx0, tx0, err0) = can::can_stats();
         for i in 0..RX_USABLE {
-            assert_eq!(can::can_send(&CanFrame::standard(0x700 + i as u32, &[])), 0);
+            assert_eq!(can::can_send(&CanFrame::standard(0x700 + i as u32, &[])), Ok(()));
         }
         assert_eq!(can::can_available(), RX_USABLE);
         assert_eq!(can::can_stats(), (rx0 + RX_USABLE as u32, tx0 + RX_USABLE as u32, err0));
 
         // One more: the node still "transmits" (return value 0 — the bus
         // send itself did not fail) but the ring is full.
-        assert_eq!(can::can_send(&CanFrame::standard(0x7AA, &[])), 0);
+        assert_eq!(can::can_send(&CanFrame::standard(0x7AA, &[])), Ok(()));
         let (rx1, tx1, err1) = can::can_stats();
         assert_eq!(rx1, rx0 + RX_USABLE as u32, "a full ring must not bump rx_count");
         assert_eq!(tx1, tx0 + RX_USABLE as u32 + 1);
@@ -1461,6 +1469,24 @@ mod can_driver_lifecycle {
         assert_eq!(port.set_bitrate(9_999).code, outcome::BAD_ARGUMENT);
         assert!(port.set_bitrate(250_000).is_ok());
         assert!(port.recover().is_ok(), "recovering on the bus is served");
+    }
+
+    /// Without the loopback (Kconfig CAN_LOOPBACK off) and no MCP2515
+    /// attached, the controller is never started: the interface answers
+    /// NOT_READY to a frame and reports `STATE_UNINIT`.
+    #[test]
+    #[cfg(not(feature = "can-loopback"))]
+    fn without_a_controller_the_interface_is_not_ready() {
+        use azos_devif::can as iface;
+        use azos_devif::{outcome, Can};
+        assert_eq!(can::can_init(), can::CanBackend::None);
+        assert_eq!(can::can_backend(), can::CanBackend::None);
+        assert_eq!(can::can_send(&CanFrame::standard(0x123, &[1])), Err(outcome::NOT_READY));
+        let mut port = can::CanPort;
+        assert_eq!(port.send(iface::Frame::new(0x123, 0, &[1])).code, outcome::NOT_READY);
+        assert_eq!(port.state().value, iface::STATE_UNINIT);
+        assert_eq!(port.recover().code, outcome::NOT_READY);
+        assert!(!can::can_service(), "no chip to service");
     }
 }
 

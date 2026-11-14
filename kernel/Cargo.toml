@@ -1224,6 +1224,11 @@ rtc = ["dep:azos_rtc", "dep:azos_drvkit"]
 # Kconfig DRV_RTC_PCF8563: the PCF8563 on I2C, for a board without a
 # memory-mapped RTC.
 rtc-pcf8563 = ["rtc"]
+# Kconfig CAN_LOOPBACK: the `Can` interface's loopback controller (no wire).
+can-loopback = ["azos_drv_bus/can-loopback"]
+# Kconfig CAN_MCP2515: the MCP2515 on SPI (crates/drivers/bus/src/mcp2515.rs),
+# found in the device tree (azos_soc is the reader) and served by `can-svc`.
+can-mcp2515 = ["azos_drv_bus/can-mcp2515", "dep:azos_soc"]
 # Kconfig DECISION_REFUSALS_DURABLE: every refusal also writes a flight-recorder
 # record (the sink installed in kernel/src/boot/sched.rs). Independent of the ring.
 # A `base` tag (the Kconfig default is y on every preset): emitted unless the

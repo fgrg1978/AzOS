@@ -291,6 +291,13 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
             azos_limits::I2C_SERVICE_PRIORITY as u32);
     }
 
+    // The MCP2515's service step, when the boot attached one.
+    #[cfg(feature = "can-mcp2515")]
+    if azos_drv_bus::can::can_backend() == azos_drv_bus::can::CanBackend::Mcp2515 {
+        azos_sched::task_create("can-svc", crate::boot::can::can_service_task, 0,
+            azos_limits::CAN_MCP2515_PRIORITY as u32);
+    }
+
     // Fast-IPC slot census, diagnostic only. Gated so production builds and
     // ordinary QEMU runs never create the task at all.
     #[cfg(feature = "ipc-census")]

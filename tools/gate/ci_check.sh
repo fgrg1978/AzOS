@@ -13209,6 +13209,36 @@ pid_max_dt_canary_row() { # <label> <feature> <test fn>
 }
 host_job pid_max_dt_row "motor pid: PID_MAX_DT_MS from Kconfig"
 host_job pid_max_dt_canary_row "motor pid: fixed limit canary" pid-max-dt-fixed-canary max_dt_is_the_configured_one
+# CAN (crates/drivers/bus/src/can.rs, mcp2515.rs): the MCP2515 against a
+# register-level model of the chip (drivers-tests mcp2515_tests.rs, run by the
+# suite with both backends on), and the controller with Kconfig CAN_LOOPBACK
+# and CAN_MCP2515 off (`--no-default-features`): not started, NOT_READY.
+can_off_row() { # <label> <test fn>
+    local label="$1" test="$2" out
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/drivers-tests-nocan" \
+        host_cargo out "${REPO_ROOT}/tests/host/drivers-tests" test --release --no-default-features -- "$test"
+    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
+    else
+        bad; echo "      drivers-tests --no-default-features: $test did not pass alone"
+        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+host_job can_off_row "can: no backend, not ready" without_a_controller_the_interface_is_not_ready
+host_job host_feature_row "can: loopback on" drivers-tests can-loopback lifecycle_send_filter_and_overflow_are_consistent
+host_job host_canary_row "mcp2515: reset first canary" drivers-tests mcp2515-no-reset-canary probe_resets_the_chip_and_programs_the_bit_timing_in_config_mode
+host_job host_canary_row "mcp2515: bit timing canary" drivers-tests mcp2515-timing-canary the_bit_timing_makes_the_bitrate_from_common_oscillators
+host_job host_canary_row "mcp2515: identity canary" drivers-tests mcp2515-identity-canary what_is_not_an_mcp2515_is_not_started
+host_job host_canary_row "mcp2515: no oscillator canary" drivers-tests mcp2515-osc-default-canary the_binding_reads_the_linux_properties_and_wants_an_oscillator
+host_job host_canary_row "mcp2515: TX priority canary" drivers-tests mcp2515-tx-priority-canary send_orders_the_transmit_buffers_by_identifier
+host_job host_canary_row "mcp2515: TX order canary" drivers-tests mcp2515-tx-order-canary frames_of_one_identifier_keep_their_order
+host_job host_canary_row "mcp2515: std data filter canary" drivers-tests mcp2515-std-data-canary receive_passes_what_the_filters_accept_and_the_chip_drops_most_of_the_rest
+host_job host_canary_row "can: exact filter match canary" drivers-tests can-hw-filter-only-canary receive_passes_what_the_filters_accept_and_the_chip_drops_most_of_the_rest
+host_job host_canary_row "mcp2515: overflow canary" drivers-tests mcp2515-overflow-canary a_full_chip_counts_its_overflow_and_clears_the_flag
+host_job host_canary_row "mcp2515: error counters canary" drivers-tests mcp2515-error-count-canary error_counters_follow_the_chip_and_error_passive_is_seen
+host_job host_canary_row "mcp2515: bus-off held canary" drivers-tests mcp2515-bus-off-canary bus_off_holds_the_chip_off_the_bus_until_recover
+host_job host_canary_row "mcp2515: INT polarity canary" drivers-tests mcp2515-int-polarity-canary the_int_line_is_active_low_through_the_gpio_interface
 host_job host_canary_row "net queue: unplugged NIC batch canary" drivers-tests net-queue-gated-end,net-queue-no-slot-reset a_pass_closes_the_batches_it_opened_on_a_nic_that_was_unplugged_meanwhile
 host_job host_canary_row "net queue: replugged NIC canary" drivers-tests net-queue-no-slot-reset a_replugged_usb_nic_does_not_inherit_the_batch_of_the_one_before
 host_job host_canary_row "net queue: batch end canary" drivers-tests net-queue-no-end-ring a_lone_frame_rings_at_once_a_batched_one_at_the_end_and_flush_does_not_wait

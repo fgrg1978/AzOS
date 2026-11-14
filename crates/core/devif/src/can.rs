@@ -115,7 +115,9 @@ impl Wire for Frame {
 pub trait Can {
     /// Transmit `frame` (not [`Frame::is_valid`]: `BAD_ARGUMENT`). `NOT_READY`
     /// before the controller is started, `FAULT` when it is off the bus
-    /// ([`STATE_BUS_OFF`]). Needs `WRITE`.
+    /// ([`STATE_BUS_OFF`]), `BUSY` when every transmit buffer that may take
+    /// it is still pending (frames of one identifier leave in order, so a
+    /// later one waits for the earlier ones). Needs `WRITE`.
     #[once_only]
     #[on_failure(degrade)]
     #[deadline_ns = 2_000_000]

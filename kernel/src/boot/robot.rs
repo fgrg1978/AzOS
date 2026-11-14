@@ -33,7 +33,7 @@ use crate::*;
 /// note #4 — aarch64's pre-merge order called this before net, for no
 /// stated reason).
 #[inline(always)]
-pub(crate) fn install_robot_payload_and_sensors() {
+pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
     #[cfg(feature = "use-robot")]
     {
         azos_safety_core::frames::set_buzzer(
@@ -63,8 +63,11 @@ pub(crate) fn install_robot_payload_and_sensors() {
     // maps `SPI0_BASE`/`USB0_BASE` in its MMIO list and both register models
     // are unverified (see `platform.rs`'s VF2 checklist); re-add the day a
     // board's `boot_hooks.rs` maps them.
-    azos_drv_bus::can::can_init();
-    kprintln!("[HW] CAN initialized");
+    #[cfg(feature = "can-mcp2515")]
+    super::can::probe_mcp2515(dtb_ptr);
+    #[cfg(not(feature = "can-mcp2515"))]
+    let _ = dtb_ptr;
+    let _ = azos_drv_bus::can::can_init();
 
     kprintln!();
 
@@ -170,7 +173,7 @@ pub(crate) fn install_robot_payload_and_sensors() {
 /// capture task, and the behavior engine's banner; the two install calls run
 /// on every image. Inlined, as every boot phase (see `boot`'s module doc).
 #[inline(always)]
-pub(crate) fn bring_up_robot() {
+pub(crate) fn bring_up_robot(dtb_ptr: usize) {
     // ---- Phase 17: Robot Physical Integration ----
 
     #[cfg(feature = "use-robot")]
@@ -203,7 +206,7 @@ pub(crate) fn bring_up_robot() {
     // `install_robot_payload_and_sensors`'s own doc for the merge-task
     // finding (this was riscv64-only; now shared) and the ordering
     // constraint (must follow network bring-up).
-    install_robot_payload_and_sensors();
+    install_robot_payload_and_sensors(dtb_ptr);
     // On a robot image, the camera's capture task.
     #[cfg(feature = "use-robot")]
     camera_capture_init();

@@ -426,7 +426,7 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     boot::report_security(&early);
 
     // Phases 17 and G1: the robot hardware, payload and sensors, the behavior banner.
-    boot::bring_up_robot();
+    boot::bring_up_robot(dtb_ptr);
 
     // Phase 5: the topology and what it declares, the console and log regions, then the scheduler.
     boot::init_scheduler(num_cpus, dtb_ptr);

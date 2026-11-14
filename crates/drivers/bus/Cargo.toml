@@ -14,6 +14,25 @@ k1  = []
 # VisionFive 2's, the Raspberry Pi 5 RP1's, Intel LPSS) instead of the QEMU
 # simulation (src/i2c.rs).
 i2c-dw = []
+# Kconfig CAN_LOOPBACK: the CAN controller with no wire (src/can.rs).
+can-loopback = []
+# Kconfig CAN_MCP2515: the MCP2515 on SPI behind the CAN controller
+# (src/mcp2515.rs).
+can-mcp2515 = []
+# Canaries of src/mcp2515.rs and src/can.rs (tests/host/drivers-tests turns
+# each red); never enabled in a build.
+mcp2515-timing-canary = []
+mcp2515-tx-priority-canary = []
+mcp2515-tx-order-canary = []
+mcp2515-no-reset-canary = []
+mcp2515-identity-canary = []
+mcp2515-std-data-canary = []
+mcp2515-overflow-canary = []
+mcp2515-error-count-canary = []
+mcp2515-bus-off-canary = []
+mcp2515-osc-default-canary = []
+mcp2515-int-polarity-canary = []
+can-hw-filter-only-canary = []
 
 [dependencies]
 azos_arch_api = { workspace = true }

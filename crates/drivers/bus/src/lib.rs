@@ -25,9 +25,12 @@ pub mod i2c_k1;
 #[allow(dead_code)]
 pub mod spi;
 
-// CAN bus driver (simulation only — no CAN hardware on supported platforms).
-#[allow(dead_code)]
+// The CAN controller behind the `Can` interface: the loopback (Kconfig
+// CAN_LOOPBACK) or an MCP2515 on SPI (Kconfig CAN_MCP2515).
 pub mod can;
+
+#[cfg(feature = "can-mcp2515")]
+pub mod mcp2515;
 
 // UART bridge driver for ESP32-C3 WiFi relay (VF2 UART1; stub on others).
 pub mod uart_bridge;
