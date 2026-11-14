@@ -804,7 +804,12 @@ image-load, safety-line and effect-deadline rules, whose subject is a task id)
 also names the task that created it and the task's Domain key, so the Domain is
 still named after the task has gone; an event about a port, a row or a boot
 stage names neither. Each event says whether its class is high value, so a
-reader that does not know a class still knows that.
+reader that does not know a class still knows that. With `SEC_LOG_IMAGE`, the
+first admitted exec of an image in a boot is preceded by an `image` record: the
+full digest (the event keeps its first 8 bytes), the package that carries it,
+what admitted it and its topology row, once a digest a boot
+(`SEC_LOG_IMAGE_SEEN` digests remembered, the oldest replaced and recorded
+again).
 
 **The rate cap.** Every copy passes a bucket of `SEC_LOG_PER_S` records a
 second; capability denials and their reports take at most a quarter of it each,

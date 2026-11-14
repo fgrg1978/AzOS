@@ -107,9 +107,24 @@ pub fn grant_for(tid: u32, image: &str, digest: &[u8; 32]) -> Option<Basis> {
         .map(|_| Basis::Package)
 }
 
+/// The topology row (1-based, 0 for none) of the image whose bytes hash to
+/// `digest`.
+fn image_row(digest: &[u8; 32]) -> u32 {
+    let Some(p) = azos_sched::seccomp::image_for_digest(digest) else { return 0 };
+    let name = azos_topology::MaybeStr::from_bytes(p.image.as_bytes());
+    azos_topology::get().and_then(|t| t.tasks().iter().position(|r| r.name == name)).map_or(0, |i| i as u32 + 1)
+}
+
 /// Write the record of one exec by task `tid`; its id (0 when nothing kept it).
+/// An admitted exec's image is named in full first, once a boot
+/// (`azos_decision::image_admitted`).
 pub fn record(tid: u32, site: Site, basis: Basis, digest: &[u8; 32]) -> u64 {
     let verdict = if basis.admitted() { Verdict::Admit } else { Verdict::Refuse };
+    if basis.admitted() {
+        azos_decision::image_admitted(digest, basis as u8, || {
+            (azos_sched::seccomp::package_of_digest(digest).unwrap_or([0; 32]), image_row(digest))
+        });
+    }
     let prefix = u64::from_be_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]);
     azos_decision::record_keyed(
         Rule::ExecGrant,

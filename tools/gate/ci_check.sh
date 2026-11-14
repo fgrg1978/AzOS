@@ -13087,8 +13087,7 @@ host_job host_canary_row "seclog: live anchor canary" seclog-tests canary-no-ext
 host_job host_canary_row "seclog: unverified receipt canary" seclog-tests canary-receipts-all-chained tool_a_receipt_the_chain_lacks_is_marked_unverified
 # The format's versions (seclog-tests compat.rs): a later minor's class, kind
 # and trailing bytes fold and its seal verifies, a trust claim the verifier
-# does not know is refused, a line of another major is refused by name, and
-# the last of the 32 fixed class slots round-trips.
+# does not know is refused, a line of another major is refused by name.
 host_job host_canary_row "seclog: later minor canary" seclog-tests canary-unknown-refused compat_a_later_minor_folds_what_it_adds_and_its_seal_verifies
 host_job host_canary_row "seclog: unknown trust canary" seclog-tests canary-trust-claim-skipped compat_a_trust_claim_this_verifier_does_not_know_is_refused
 host_job host_canary_row "seclog: later major canary" seclog-tests canary-any-major compat_a_line_of_a_later_major_is_refused_by_name
@@ -16320,32 +16319,39 @@ fi; ci_row_end
 
 # The decision layer's copies to the sealed security log's ring (decisions-
 # tests `seclog`): built from a copy of the gate's host configuration with
-# SEC_LOG on, so the ring exists; the `seclog_` tests read it back after
-# `record` and check the rate cap and the events' lineage. Canary:
-# `canary-no-security-copy` (nothing is copied) must turn them red; each
-# lineage canary turns its one test red.
+# SEC_LOG and SEC_LOG_IMAGE on, so the ring exists; the `seclog_` tests read
+# it back after `record` and check the rate cap, the events' lineage and the
+# image records. Canary: `canary-no-security-copy` (nothing is copied) must
+# turn them red; each lineage and image canary turns its one test red.
 if ci_row_begin "decisions(seclog)"; then
 printf "  %-26s" "decisions(seclog)..."
 ds_cfg="$CI_LOG_DIR/decisions-seclog.config"; mkdir -p "$CI_LOG_DIR"
-cp "${KCONFIG_CONFIG:-$REPO_ROOT/.config}" "$ds_cfg" 2>/dev/null; printf 'CONFIG_KLOG=y\nCONFIG_SEC_LOG=y\n' >>"$ds_cfg"
-if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$ds_cfg" python3 -m olddefconfig >/dev/null 2>&1) || ! grep -q '^CONFIG_SEC_LOG=y$' "$ds_cfg"; then
-    bad; echo "      $ds_cfg: olddefconfig lost SEC_LOG"
+cp "${KCONFIG_CONFIG:-$REPO_ROOT/.config}" "$ds_cfg" 2>/dev/null; printf 'CONFIG_KLOG=y\nCONFIG_SEC_LOG=y\nCONFIG_SEC_LOG_IMAGE=y\n' >>"$ds_cfg"
+if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$ds_cfg" python3 -m olddefconfig >/dev/null 2>&1) || ! grep -q '^CONFIG_SEC_LOG=y$' "$ds_cfg" || ! grep -q '^CONFIG_SEC_LOG_IMAGE=y$' "$ds_cfg"; then
+    bad; echo "      $ds_cfg: olddefconfig lost SEC_LOG or SEC_LOG_IMAGE"
 else
     ds_run() { (cd "${REPO_ROOT}/tests/host/decisions-tests" && KCONFIG_CONFIG="$ds_cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/decisions-seclog" "$CARGO" test --release --features "seclog$1" -- seclog_ 2>&1); }
-    if ds_out=$(ds_run "") && echo "$ds_out" | qgrep -qE "^test result: ok\. 15 passed"; then
+    if ds_out=$(ds_run "") && echo "$ds_out" | qgrep -qE "^test result: ok\. 16 passed"; then
         ds_c=$(ds_run ",canary-no-security-copy"); ds_g=$(ds_run ",canary-global-security-bucket")
         ds_one=""
         for ds_pair in canary-lineage-unwritten:seclog_a_tasks_event_names_its_parent_and_domain \
-            canary-lineage-any-subject:seclog_an_event_about_no_task_has_no_lineage; do
+            canary-lineage-any-subject:seclog_an_event_about_no_task_has_no_lineage \
+            canary-image-every-exec:seclog_an_image_is_recorded_once_a_boot; do
             ds_o=$(ds_run ",${ds_pair%%:*}")
             echo "$ds_o" | qgrep -qE "^test seclog::${ds_pair#*:} \.\.\. FAILED" \
-                && echo "$ds_o" | qgrep -qE "^test result: FAILED\. 14 passed; 1 failed" || ds_one="$ds_one ${ds_pair%%:*}"
+                && echo "$ds_o" | qgrep -qE "^test result: FAILED\. 15 passed; 1 failed" || ds_one="$ds_one ${ds_pair%%:*}"
         done
-        if echo "$ds_c" | qgrep -qE "^test result: FAILED\. 2 passed; 13 failed" \
-            && echo "$ds_g" | qgrep -qE "^test result: FAILED\. 11 passed; 4 failed" && [ -z "$ds_one" ]; then
+        ds_off="$CI_LOG_DIR/decisions-seclog-noimage.config"
+        grep -v '^CONFIG_SEC_LOG_IMAGE=' "$ds_cfg" >"$ds_off"; echo '# CONFIG_SEC_LOG_IMAGE is not set' >>"$ds_off"
+        (cd "$REPO_ROOT" && KCONFIG_CONFIG="$ds_off" python3 -m olddefconfig >/dev/null 2>&1)
+        ds_offrun() { (cd "${REPO_ROOT}/tests/host/decisions-tests" && KCONFIG_CONFIG="$ds_off" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/decisions-seclog-noimage" "$CARGO" test --release --features "seclog$1" -- imageoff_ 2>&1); }
+        ds_offrun "" | qgrep -qE "^test result: ok\. 1 passed" || ds_one="$ds_one SEC_LOG_IMAGE=n"
+        ds_offrun ",canary-image-ignores-option" | qgrep -qE "^test result: FAILED\. 0 passed; 1 failed" || ds_one="$ds_one canary-image-ignores-option"
+        if echo "$ds_c" | qgrep -qE "^test result: FAILED\. 3 passed; 13 failed" \
+            && echo "$ds_g" | qgrep -qE "^test result: FAILED\. 12 passed; 4 failed" && [ -z "$ds_one" ]; then
             ok
         else
-            bad; echo "      a canary did not turn its tests red (nothing copied: the ring's readers; shared bucket: exactly four; lineage: its one test):${ds_one}"; { echo "$ds_c"; echo "$ds_g"; } | grep "^test result" | sed 's/^/      /'
+            bad; echo "      a canary did not turn its tests red (nothing copied: the ring's readers; shared bucket: exactly four; lineage and image: their one test):${ds_one}"; { echo "$ds_c"; echo "$ds_g"; } | grep "^test result" | sed 's/^/      /'
         fi
     else
         bad; echo "$ds_out" | grep -m5 -E "^error|panicked at|FAILED|^test result" | sed 's/^/      /'; ci_debug_dump "decisions-seclog" "$ds_out"

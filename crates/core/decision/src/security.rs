@@ -151,6 +151,12 @@ struct SecTokens {
     next_dest: usize,
     top: [(u32, u32); azos_seclog::Held::SUBJECTS],
     started: bool,
+    /// The full digests whose [`azos_seclog::Image`] record this boot has
+    /// written, the oldest replaced first: a digest that fell out is written
+    /// again, never lost.
+    images: [[u8; 32]; IMAGES_SEEN],
+    images_next: usize,
+    images_filled: usize,
 }
 
 // SAFETY: `s` is touched only with `busy` held.
@@ -167,6 +173,9 @@ static SEC_CAP: SecCap = SecCap {
         next_dest: 0,
         top: [(0, 0); azos_seclog::Held::SUBJECTS],
         started: false,
+        images: [[0; 32]; IMAGES_SEEN],
+        images_next: 0,
+        images_filled: 0,
     }),
 };
 
@@ -308,6 +317,51 @@ azos_common::ro_hook! {
 /// Install the lineage source (the kernel, at boot, with the scheduler).
 pub fn set_lineage(f: fn(u32) -> (u32, u32)) {
     LINEAGE.set(f);
+}
+
+const IMAGES_SEEN: usize = azos_limits::SEC_LOG_IMAGE_SEEN as usize;
+
+/// Is this the first time `digest` is noted since it was last replaced?
+fn image_first(digest: &[u8; 32]) -> bool {
+    if cfg!(feature = "canary-image-every-exec") {
+        return true;
+    }
+    sec_cap(|t| {
+        let first = !t.images[..t.images_filled].contains(digest);
+        if first {
+            t.images[t.images_next] = *digest;
+            t.images_next = (t.images_next + 1) % IMAGES_SEEN;
+            t.images_filled = (t.images_filled + 1).min(IMAGES_SEEN);
+        }
+        first
+    })
+}
+
+/// The [`azos_seclog::Image`] record of an exec the kernel admitted
+/// (Kconfig `SEC_LOG_IMAGE`): the image's full digest, the exec record's
+/// basis, and what `about` looks up only for a digest not yet recorded: its
+/// package (zero for a shipped image) and its topology row. Written once a
+/// digest a boot, before the exec's event, so the event's digest prefix
+/// names a record of the same boot.
+pub fn image_admitted(digest: &[u8; 32], basis: u8, about: impl FnOnce() -> ([u8; 32], u32)) {
+    if !(azos_limits::SEC_LOG_IMAGE || cfg!(feature = "canary-image-ignores-option")) || !azos_records::SECURITY {
+        return;
+    }
+    let Some(w) = azos_records::writer(azos_records::SOURCE_SECURITY) else { return };
+    if !image_first(digest) {
+        return;
+    }
+    let (package, topology_row_id) = about();
+    let r = azos_seclog::Image { digest: *digest, package, basis, topology_row_id };
+    let h = azos_records::Head {
+        ts: clock_now(),
+        clock: azos_records::CLOCK_TIMEBASE,
+        kind: azos_seclog::kind::IMAGE,
+        len: azos_seclog::Image::LEN as u16,
+        cpu: 0,
+        flags: CLOCK_FLAGS.get().map_or(0, |f| f()),
+    };
+    w.publish(&h, |p| p.bytes(0, &r.encode()));
 }
 
 /// Copy a record to the security ring (`azos_seclog`'s event), within the

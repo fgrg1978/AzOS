@@ -2164,6 +2164,17 @@ fn record_full(r: Receipt) -> u64 {
     seq
 }
 
+/// The sealed security log's record of an admitted exec's image (Kconfig
+/// `SEC_LOG_IMAGE`): see `security::image_admitted`. Nothing without the
+/// security copy.
+#[inline(always)]
+pub fn image_admitted(digest: &[u8; 32], basis: u8, about: impl FnOnce() -> ([u8; 32], u32)) {
+    #[cfg(feature = "security")]
+    security::image_admitted(digest, basis, about);
+    #[cfg(not(feature = "security"))]
+    let _ = (digest, basis, about);
+}
+
 #[inline(never)]
 fn durable(r: &Receipt, n: [u64; 3], seq: u64) {
     let mut p = ProvenanceRecord::new(r.rule as u8, r.verdict as u8, r.subject, n);

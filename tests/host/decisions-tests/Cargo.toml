@@ -40,6 +40,8 @@ receipt-wrapper-diverges-canary = ["azos_decision/receipt-wrapper-diverges-canar
 canary-global-security-bucket = ["azos_decision/canary-global-security-bucket"]
 canary-lineage-unwritten = ["azos_decision/canary-lineage-unwritten"]
 canary-lineage-any-subject = ["azos_decision/canary-lineage-any-subject"]
+canary-image-every-exec = ["azos_decision/canary-image-every-exec"]
+canary-image-ignores-option = ["azos_decision/canary-image-ignores-option"]
 compact-saturate-canary = ["azos_decision/compact-saturate-canary"]
 # Host canary (decisions-tests), never in a real build: the compact receipt drops
 # the receipt id, the boot and the clock.

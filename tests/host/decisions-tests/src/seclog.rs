@@ -549,3 +549,57 @@ fn seclog_an_event_about_no_task_has_no_lineage() {
     let usb = ev.iter().find(|e| e.subject == 3).copied().unwrap_or_else(|| panic!("no usb event: {ev:?}"));
     assert_eq!((usb.parent, usb.domain), (0, 0));
 }
+
+/// The images from `from`.
+fn images(from: u64) -> Vec<azos_seclog::Image> {
+    let ring = azos_records::reader(azos_records::SOURCE_SECURITY).expect("a security ring: SEC_LOG on");
+    let (mut c, mut env, mut p) = (from, azos_records::record::Envelope::default(), [0u8; azos_seclog::PAYLOAD]);
+    let mut v = Vec::new();
+    while ring.read(&mut c, &mut env, &mut p) == azos_records::record::Read::Record {
+        if env.kind == kind::IMAGE {
+            v.push(azos_seclog::Image::decode(&p[..env.len as usize]).unwrap());
+        }
+    }
+    v
+}
+
+/// An admitted image's full digest is recorded once a boot (Kconfig
+/// `SEC_LOG_IMAGE`), and again only once more images than the boot
+/// remembers have come since.
+///
+/// **Canary.** `canary-image-every-exec`: a record at every exec.
+#[test]
+fn seclog_an_image_is_recorded_once_a_boot() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    clock();
+    assert!(azos_limits::SEC_LOG_IMAGE, "run with SEC_LOG_IMAGE on");
+    let from = head();
+    let (digest, package) = ([0xa5u8; 32], [0x5au8; 32]);
+    for _ in 0..3 {
+        azos_decision::image_admitted(&digest, 2, || (package, 7));
+    }
+    let want = azos_seclog::Image { digest, package, basis: 2, topology_row_id: 7 };
+    assert_eq!(images(from), vec![want]);
+    let seen = azos_limits::SEC_LOG_IMAGE_SEEN as u8;
+    for i in 0..seen {
+        azos_decision::image_admitted(&[i; 32], 1, || ([0; 32], 0));
+    }
+    azos_decision::image_admitted(&digest, 2, || (package, 7));
+    let all = images(from);
+    assert_eq!((all.len(), all.last()), (2 + seen as usize, Some(&want)), "a digest that fell out is written again");
+}
+
+/// Kconfig `SEC_LOG_IMAGE` off: an admitted exec writes no image record (its
+/// event keeps the digest prefix). Run with SEC_LOG on and SEC_LOG_IMAGE off
+/// (the gate row `decisions(seclog)`'s second configuration).
+///
+/// **Canary.** `canary-image-ignores-option`: the record is written anyway.
+#[test]
+fn imageoff_no_image_is_recorded_without_its_option() {
+    let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    clock();
+    assert!(azos_records::SECURITY && !azos_limits::SEC_LOG_IMAGE, "run with SEC_LOG on and SEC_LOG_IMAGE off");
+    let from = head();
+    azos_decision::image_admitted(&[0xc3; 32], 1, || ([0; 32], 0));
+    assert_eq!(images(from), vec![]);
+}

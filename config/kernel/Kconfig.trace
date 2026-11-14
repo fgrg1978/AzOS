@@ -848,6 +848,38 @@ config SEC_LOG_PER_S
       the decision clock time stands still, and the buckets give only what
       they start with.
 
+config SEC_LOG_IMAGE
+    bool "Sealed security log: the full digest of each image a boot admits"
+    depends on SEC_LOG
+    default y if PRESET_ROBOT || PRESET_INDUSTRIAL
+    default n
+    help
+      An exec the kernel admits (a launch grant on the image or its
+      package, or a Linux execve into its own row) is an image-load event
+      that names the image by its digest's first 8 bytes. With this, the
+      first admitted exec of a digest in a boot also writes an `image`
+      record to the security ring, before that event: the full SHA-256
+      digest, the package that carries it (zero for an image the build
+      shipped), what admitted it and its topology row. A reader that checks
+      an image against its signer, or quarantines it, needs the whole
+      digest; the prefix only correlates within a boot. One record per
+      distinct image a boot, not per exec (SEC_LOG_IMAGE_SEEN).
+
+      On with the robot and industrial presets, which seal the log
+      (SEC_LOG): a post-incident reader of those must be able to name each
+      program that ran. Off: the events keep the prefix alone.
+
+config SEC_LOG_IMAGE_SEEN
+    int "Sealed security log: digests a boot remembers as recorded" if SEC_LOG_IMAGE
+    range 4 256
+    default 32
+    help
+      Asked with SEC_LOG_IMAGE only. The digests whose `image` record this
+      boot has written, 32 bytes each in kernel memory. A boot that runs
+      more distinct images than this replaces the oldest, and the next exec
+      of a replaced one writes its record again: a record is repeated,
+      never lost.
+
 config SEC_LOG_SEAL_S
     int "Sealed security log: seconds between seals" if SEC_LOG
     range 1 86400
