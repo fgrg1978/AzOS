@@ -37,8 +37,8 @@ cqe-tag-mismatch-canary = []
 dma-unmapped-twice-canary = []
 # A ring stub's call lands in the first window, not its slot's (`crates/core/libsys/src/ring.rs`).
 call-slot-window-canary = []
-# `fd_table::roles`: a role is read from the slot its word indexes
-# (`azos_abi::ushell::role_entry`; `the_table_follows_the_roles_not_the_slots` goes red).
+# A role is read from the slot its word indexes
+# (`azos_abi::ushell::role_entry`; `the_streams_follow_the_roles_not_the_slots` goes red).
 role-index-as-fd-canary = ["azos_abi/role-index-as-fd-canary"]
 
 # Reproduce the kernel's release profile: overflow-checks is what turns a

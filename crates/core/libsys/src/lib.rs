@@ -109,13 +109,9 @@ pub mod pipe;
 #[cfg(not(target_arch = "riscv32"))]
 mod lock;
 #[cfg(not(target_arch = "riscv32"))]
-mod fds;
-#[cfg(not(target_arch = "riscv32"))]
 pub mod roles;
 #[cfg(not(target_arch = "riscv32"))]
 pub use lock::{Lock, LockGuard};
-#[cfg(not(target_arch = "riscv32"))]
-use fds::SharedFds;
 
 #[cfg(not(target_arch = "riscv32"))]
 pub mod dev;
@@ -941,7 +937,7 @@ pub const E_PERM_DISPATCH: isize = azos_abi::error::Status::Refused.to_syscall_r
 /// `Invalid`, as this library answers before the ecall is issued (see
 /// [`has_nul`]) and as the kernel answers a malformed call.
 pub const E_INVAL: isize = azos_abi::error::Status::Invalid.to_syscall_ret() as isize;
-/// `BadHandle`: a small fd that is not open (the process fd table).
+/// `BadHandle`: a handle or pipe end the caller does not hold.
 pub const E_BADF: isize = azos_abi::error::Status::BadHandle.to_syscall_ret() as isize;
 /// `Interrupted`: a wait ended by a stop request or a child's exit.
 pub const E_INTR: isize = azos_abi::error::Status::Interrupted.to_syscall_ret() as isize;
@@ -1447,17 +1443,9 @@ const fn parse_page_size(s: &[u8]) -> usize {
 //  File I/O
 // ---------------------------------------------------------------------------
 
-/// Largest single transfer honoured by [`read`] / [`write()`]: the kernel
+/// Largest single transfer honoured by [`file_read_typed`] / [`file_write_typed`]: the kernel
 /// clamps anything longer, so a short count is normal, not an error.
 pub use azos_abi::syscall_nr::IO_MAX_BYTES;
-
-/// The capability handle a POSIX-named call was given, or `None` for a value
-/// no handle can take. The kernel reads a handle as 32 bits, so a wider value
-/// would reach it as a different handle.
-#[inline]
-fn handle_arg(fd: u64) -> Option<u32> {
-    u32::try_from(fd).ok()
-}
 
 /// This task's root directory: the `Cap<Dir>` its signed row granted on `/`
 /// (a tree `Cap<File>`, `NODE_OPENAT`'s handle), looked up once. `NotFound`
@@ -1482,7 +1470,7 @@ pub fn root_dir() -> isize {
 /// kernel refuses both (`-1`), whatever the program passes.
 ///
 /// The returned handle is not a small integer and not the descriptor behind
-/// it: hand it to [`read`], [`write()`] and [`close`]. The descriptor, when a
+/// it: hand it to [`file_read_typed`], [`file_write_typed`] and [`close_typed`]. The descriptor, when a
 /// call with no typed form needs it, is found with
 /// `cap_lookup(ty::FILE.raw(), fd)`.
 ///
@@ -1532,93 +1520,11 @@ pub fn beneath_root(path: &[u8]) -> Result<(u32, &[u8]), Status> {
     fs::beneath_root(path).map(|(d, name)| (d.raw(), name)).map_err(errno_of_fs)
 }
 
-/// Close what a handle names: a file from [`open_at`], a socket from
-/// [`socket_typed`] — one call for both (`SYS_CAP_CLOSE`).
-///
-/// **Why one integer can no longer close the wrong object.** File descriptors
-/// and socket indices overlap (both count from small numbers), and the
-/// untyped `SYS_CAP_CLOSE` reaches the descriptor table only. A program that
-/// closed its socket 3 while it had file 3 open closed the file. A handle
-/// carries its kind in its top bits (`azos_abi::cap::CapHandle`), and the
-/// kernel releases the object that kind names.
-///
-/// Returns 0, `CapStale` for a handle already closed (or never minted), or
-/// `CapKind` for a kind with no close. [`E_INVAL`] for a value wider than a
-/// handle, without the call.
-pub fn close(fd: u64) -> isize {
-    // A small fd is a table entry; only the last fd naming a
-    // handle closes it in the kernel.
-    if fd < FD_TABLE_LEN as u64 {
-        return match FDS.close(fd) {
-            Err(()) => E_BADF,
-            Ok(Some(h)) => close_typed(h),
-            Ok(None) => 0,
-        };
-    }
-    match handle_arg(fd) {
-        Some(cap) => close_typed(cap),
-        None => E_INVAL,
-    }
-}
-
-/// Read from the file a handle names into `buf` (`NODE_READ`).
-/// Needs `READ`.
-///
-/// The kernel clamps the count to [`IO_MAX_BYTES`], so a buffer larger than
-/// 4 KiB is filled at most 4 KiB per call. There is no stdin descriptor:
-/// console input is [`console_wait`].
-///
-/// Returns bytes read (may be less than `buf.len()`, 0 at end of file), or
-/// negative on error. [`E_INVAL`] for a value wider than a handle, without
-/// the call.
-pub fn read(fd: u64, buf: &mut [u8]) -> isize {
-    // Fds 0..=7 are the process's fd table (a startup block's, or
-    // 1 and 2 the console). The console has no read.
-    if fd < FD_TABLE_LEN as u64 {
-        return match fd_entry(fd) {
-            FdEntry::Handle(h) => file_read_typed(h, buf),
-            FdEntry::Console | FdEntry::Closed => E_BADF,
-        };
-    }
-    match handle_arg(fd) {
-        Some(cap) => file_read_typed(cap, buf),
-        None => E_INVAL,
-    }
-}
-
-/// Write `buf` to [`STDOUT`] or [`STDERR`], or to the file a handle names.
-///
-/// fd 1 and 2 are the console ([`console_write`]): the kernel's
-/// descriptor table does not pre-open stdio for user processes, and a
-/// capability handle is never 1 or 2 (its kind bits are set). Any other value
-/// is a `Cap<File>` handle (`NODE_WRITE`), which needs `WRITE` and is
-/// refused with `Again` while degraded mode is contained; the console stays
-/// live, since it is where a contained program still reports.
-///
-/// The kernel clamps the count to [`IO_MAX_BYTES`]. Returns bytes written, or
-/// negative on error.
-pub fn write(fd: u64, buf: &[u8]) -> isize {
-    // Fds 0..=7 are the process's fd table. Without a startup block
-    // it says 1 and 2 are the console, the rule this function always had.
-    if fd < FD_TABLE_LEN as u64 {
-        return match fd_entry(fd) {
-            FdEntry::Console => console_write(if fd == STDERR { STDERR } else { STDOUT }, buf),
-            FdEntry::Handle(h) => file_write_typed(h, buf),
-            FdEntry::Closed => E_BADF,
-        };
-    }
-    match handle_arg(fd) {
-        Some(cap) => file_write_typed(cap, buf),
-        None => E_INVAL,
-    }
-}
-
 /// Write `buf` to the console: [`STDOUT`] or [`STDERR`], through the console handle's `WRITE` op.
 ///
-/// The console half of [`write()`], for callers that never write a file —
-/// [`print`] among them — so a binary that only logs names the console and not
-/// the file write it has no use for. Any other `stream` is [`E_INVAL`],
-/// without the call.
+/// For callers that never write a file — [`print`] among them — so a binary
+/// that only logs names the console and not the file write it has no use for.
+/// Any other `stream` is [`E_INVAL`], without the call.
 ///
 /// Returns the clamped count ([`IO_MAX_BYTES`]) the kernel was handed, not the
 /// bytes the UART emitted after LF-to-CRLF translation.
@@ -1638,7 +1544,7 @@ fn pipe_word<T>(r: Result<T, call_error::IoError>, ok: impl FnOnce(T) -> isize) 
     r.map_or_else(|e| -(e.code() as isize), ok)
 }
 
-/// Read through a `Cap<File>`. Needs `READ`. Same 4 KiB clamp as [`read`]. A
+/// Read through a `Cap<File>`. Needs `READ`. At most [`IO_MAX_BYTES`]. A
 /// pipe token ([`pipe::is_token`]) is read through the pipe, waiting for a
 /// byte, with no clamp.
 pub fn file_read_typed(cap: u32, buf: &mut [u8]) -> isize {
@@ -1649,7 +1555,7 @@ pub fn file_read_typed(cap: u32, buf: &mut [u8]) -> isize {
 }
 
 /// Write through a `Cap<File>`. Needs `WRITE`; refused with `Again` while
-/// degraded mode is armed. Same 4 KiB clamp as [`write()`]. A pipe token is
+/// degraded mode is armed. At most [`IO_MAX_BYTES`]. A pipe token is
 /// written through the pipe, waiting for room.
 pub fn file_write_typed(cap: u32, buf: &[u8]) -> isize {
     if pipe::is_token(cap) {
@@ -2590,9 +2496,6 @@ struct ProcState {
     startup: Option<StartupBlock>,
 }
 
-/// The fd table, shared by every thread of the program.
-static FDS: SharedFds = SharedFds::new();
-
 struct ProcCell(core::cell::UnsafeCell<ProcState>);
 // SAFETY: `startup` is written once by `startup_init`, first thing in
 // `_start`, before the program can create a thread; it is only read after.
@@ -2605,14 +2508,10 @@ fn proc_state() -> &'static mut ProcState {
     unsafe { &mut *PROC.0.get() }
 }
 
-fn fd_entry(fd: u64) -> FdEntry {
-    FDS.get(fd)
-}
-
 /// Read the startup block `SYS_SPAWN_EX` left for this process. Call it
 /// first thing in `_start(_a0, a1)` with `a1` (`x1`); 0, or a block that
-/// does not validate, leaves the defaults (no arguments, no roles; fd 1 and
-/// 2 the console). Returns whether a block was taken.
+/// does not validate, leaves the defaults (no arguments, no roles: `Out` and
+/// `Log` the console). Returns whether a block was taken.
 pub fn startup_init(a1: usize) -> bool {
     if a1 == 0 || a1 % 8 != 0 {
         return false;
@@ -2626,7 +2525,6 @@ pub fn startup_init(a1: usize) -> bool {
     // which end).
     let mut roles = sb.roles;
     pipe::adopt_startup(&mut roles);
-    FDS.replace(FdTable::fd_table_from_roles(&roles));
     p.startup = Some(StartupBlock { roles, ..sb });
     true
 }
@@ -2672,11 +2570,6 @@ pub fn cwd() -> &'static [u8] {
         Some(b) if b.cwd != 0 => startup_blob(b.cwd, b.cwd_bytes),
         _ => b"/",
     }
-}
-
-/// What small fd `fd` is.
-pub fn fd_get(fd: u64) -> FdEntry {
-    fd_entry(fd)
 }
 
 /// The slot the spawner lent this process as `role` (a pipe's region already

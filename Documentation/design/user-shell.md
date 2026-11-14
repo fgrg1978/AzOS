@@ -60,7 +60,8 @@ Source: `crates/core/topology/src/builder.rs` (`SH_CAPS`, `TERMD_CAPS`,
    directory kept by that personality instead.)
 
 Source: `crates/core/syscall/src/ushell.rs` (`sys_spawn_ex`),
-`crates/core/libsys/src/pure.rs` (`FdTable`), `userspace/services/sh/src/main.rs`.
+`crates/core/libsys/src/pure.rs` (`stream_of`: what a lent role leads to),
+`userspace/services/sh/src/main.rs`.
 
 ## 3. Starting a program: `SYS_SPAWN_EX`
 

@@ -55,12 +55,6 @@ fn yield_now() {
     std::thread::yield_now();
 }
 
-// The fd table the threads of a program share, as shipped (`fds.rs` names the
-// pure helpers as `crate::pure`).
-use libsys as pure;
-#[allow(dead_code)]
-#[path = "../../../../crates/core/libsys/src/fds.rs"]
-mod fds;
 
 // The priority-inheriting lock, as shipped. Its three system calls are the
 // model kernel's below.
@@ -745,71 +739,10 @@ mod streams {
     }
 }
 
-/// The process fd table `dup`/`dup2` live in, and the
-/// startup-block string helpers.
+/// The startup block's string helpers.
 #[cfg(test)]
-mod fd_table {
-    use super::libsys::{cstr_at, env_lookup, FdEntry, FdTable};
-    use azos_abi::ushell::{Role, RoleEntry, STARTUP_ROLES};
-
-    #[test]
-    fn without_a_startup_block_one_and_two_are_the_console() {
-        let t = FdTable::new();
-        assert_eq!(t.fd_slot(0), FdEntry::Closed);
-        assert_eq!(t.fd_slot(1), FdEntry::Console);
-        assert_eq!(t.fd_slot(2), FdEntry::Console);
-        assert_eq!(t.fd_slot(99), FdEntry::Closed);
-    }
-
-    /// The table a startup block's roles give: `In` 0, `Out` 1, `Log` 2,
-    /// `Grant(n)` 3 + n; the console on 1 and 2 only where it was lent and no
-    /// handle took the role; one handle under two roles aliased.
-    #[test]
-    fn the_roles_set_every_fd_and_alias_one_handle() {
-        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
-        roles[0] = RoleEntry::new(Role::In, 0x55);
-        roles[1] = RoleEntry::new(Role::Out, 0x77);
-        roles[2] = RoleEntry::new(Role::Log, 0x77);
-        roles[3] = RoleEntry::new(Role::Grant(2), 0x99);
-        roles[4] = RoleEntry::new(Role::Console, 0);
-        let mut t = FdTable::fd_table_from_roles(&roles);
-        assert_eq!(t.fd_slot(0), FdEntry::Handle(0x55));
-        assert_eq!(t.fd_slot(1), FdEntry::Handle(0x77), "a lent Out is not the console");
-        assert_eq!(t.fd_slot(5), FdEntry::Handle(0x99));
-        assert_eq!((t.fd_slot(3), t.fd_slot(4)), (FdEntry::Closed, FdEntry::Closed));
-        // `> f 2>&1`: one handle, two fds. Only the last close reaches the
-        // kernel.
-        assert_eq!(t.fd_release(1), None);
-        assert_eq!(t.fd_release(2), Some(0x77));
-        assert_eq!(t.fd_release(2), None, "closing a closed fd closes nothing");
-        // The console lent, nothing else: 1 and 2; never 0 (no console read).
-        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
-        roles[0] = RoleEntry::new(Role::Console, 0);
-        let t = FdTable::fd_table_from_roles(&roles);
-        assert_eq!((t.fd_slot(0), t.fd_slot(1), t.fd_slot(2)), (FdEntry::Closed, FdEntry::Console, FdEntry::Console));
-        // Nothing lent: everything closed (the spawner withheld the console).
-        let t = FdTable::fd_table_from_roles(&[RoleEntry::default(); STARTUP_ROLES]);
-        assert!((0..8).all(|fd| t.fd_slot(fd) == FdEntry::Closed));
-    }
-
-    /// **The table follows the roles, not the slots.** The kernel lays the
-    /// roles out in the lend list's order; a table that read slot `n` as fd
-    /// `n` would hand a program the shell's `Out` as its input whenever the
-    /// list named `Out` first.
-    ///
-    /// **Canary.** `role-index-as-fd-canary`: `role_entry` reads the slot the
-    /// role's word indexes, and fd 0 comes up closed.
-    #[test]
-    fn the_table_follows_the_roles_not_the_slots() {
-        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
-        roles[0] = RoleEntry::new(Role::Out, 0x20);
-        roles[1] = RoleEntry::new(Role::In, 0x10);
-        roles[7] = RoleEntry::new(Role::Log, 0x30);
-        let t = FdTable::fd_table_from_roles(&roles);
-        assert_eq!(t.fd_slot(0), FdEntry::Handle(0x10));
-        assert_eq!(t.fd_slot(1), FdEntry::Handle(0x20));
-        assert_eq!(t.fd_slot(2), FdEntry::Handle(0x30));
-    }
+mod startup_strings {
+    use super::libsys::{cstr_at, env_lookup};
 
     #[test]
     fn strings_in_a_blob() {
@@ -1199,48 +1132,6 @@ mod tap_runner {
         let line = text.lines().find(|l| l.starts_with("not ok")).unwrap();
         assert!(line.len() < 192 && line.starts_with("not ok 1 - t # é-this"), "{line}");
         assert!(text.ends_with("# 1 tests, 1 failed\n"));
-    }
-}
-
-#[cfg(test)]
-mod shared_fds_tests {
-    use super::fds::SharedFds;
-    use super::libsys::{FdEntry, FdTable, FD_TABLE_LEN};
-    use azos_abi::ushell::{Role, RoleEntry, STARTUP_ROLES};
-    use std::sync::{Barrier, Mutex};
-
-    /// Threads of one program share its fd table: concurrent `close`s of the
-    /// fds that name one handle release it once. **Canary.** Split
-    /// `SharedFds::close` into two holds (check, yield, release): two threads
-    /// both see the last reference.
-    #[test]
-    fn concurrent_closes_release_a_handle_once() {
-        for round in 0..400 {
-            let t = SharedFds::new();
-            // Every role lends the one handle (`2>&1` for all of them).
-            let mut roles = [RoleEntry::default(); STARTUP_ROLES];
-            for (fd, slot) in roles.iter_mut().enumerate() {
-                *slot = RoleEntry::new(Role::from_linux_fd(fd).expect("a role per slot"), 77);
-            }
-            t.replace(FdTable::fd_table_from_roles(&roles));
-            let named: Vec<u64> = (0..FD_TABLE_LEN as u64).filter(|&f| t.get(f) == FdEntry::Handle(77)).collect();
-            assert_eq!(named.len(), STARTUP_ROLES);
-            let go = Barrier::new(named.len());
-            let last = Mutex::new(0usize);
-            std::thread::scope(|sc| {
-                for &f in &named {
-                    let (t, go, last) = (&t, &go, &last);
-                    sc.spawn(move || {
-                        go.wait();
-                        if let Ok(Some(77)) = t.close(f) {
-                            *last.lock().unwrap() += 1;
-                        }
-                    });
-                }
-            });
-            assert_eq!(last.into_inner().unwrap(), 1, "round {round}: the handle was released {} times", named.len());
-            assert_eq!(t.close(0), Err(()), "a closed fd reports EBADF");
-        }
     }
 }
 
