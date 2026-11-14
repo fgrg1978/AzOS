@@ -10,7 +10,7 @@
 
 use super::*;
 use super::irq::irq_arm;
-use crate::trap::frame::{Disposition, KernelFault};
+use crate::trap::frame::{Disposition, KernelFault, SyscallFrame};
 use crate::trap::{ArchFrame, Frame, Kernel, TrapClass};
 
 /// NMIs taken (each one returns; nothing else is done with them yet).
@@ -70,6 +70,33 @@ impl Frame for TrapFrame {
         self.error_code & PF_FETCH != 0
     }
 
+    /// A ring-3 fault is the task's, whichever vector, except #DF and #MC:
+    /// those are the machine's.
+    fn user_kill_status(&self) -> Option<i32> {
+        use azos_abi::exit_note::code as es;
+        let v = self.vector as usize;
+        if v == idt::DF || v == idt::MC {
+            return None;
+        }
+        Some(match v {
+            idt::BP | idt::DB => es::FAULT_TRAP,
+            idt::AC => es::FAULT_ALIGN,
+            idt::GP | idt::SS | idt::NP => es::FAULT_SEGV,
+            _ => es::FAULT_ILL,
+        })
+    }
+
+    fn print(&self, what: &str) {
+        print_trap(self, what);
+    }
+
+    fn print_kernel_fault(&self, f: &KernelFault) {
+        azos_drv_sys::kerr!("[FATAL] x86_64 kernel page fault: {} at {:#x} (rip={:#x}, error={:#x})",
+            if f.write { "write" } else { "read/exec" }, f.va, self.rip, self.error_code);
+    }
+}
+
+impl SyscallFrame for TrapFrame {
     #[inline]
     fn pc(&self) -> u64 {
         self.rip
@@ -101,31 +128,6 @@ impl Frame for TrapFrame {
     /// `syscall` already left RIP past itself (RCX): no adjustment.
     #[inline]
     fn skip_syscall(&mut self) {}
-
-    /// A ring-3 fault is the task's, whichever vector, except #DF and #MC:
-    /// those are the machine's.
-    fn user_kill_status(&self) -> Option<i32> {
-        use azos_abi::exit_note::code as es;
-        let v = self.vector as usize;
-        if v == idt::DF || v == idt::MC {
-            return None;
-        }
-        Some(match v {
-            idt::BP | idt::DB => es::FAULT_TRAP,
-            idt::AC => es::FAULT_ALIGN,
-            idt::GP | idt::SS | idt::NP => es::FAULT_SEGV,
-            _ => es::FAULT_ILL,
-        })
-    }
-
-    fn print(&self, what: &str) {
-        print_trap(self, what);
-    }
-
-    fn print_kernel_fault(&self, f: &KernelFault) {
-        azos_drv_sys::kerr!("[FATAL] x86_64 kernel page fault: {} at {:#x} (rip={:#x}, error={:#x})",
-            if f.write { "write" } else { "read/exec" }, f.va, self.rip, self.error_code);
-    }
 }
 
 impl ArchFrame for TrapFrame {

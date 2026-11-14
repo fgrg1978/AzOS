@@ -1363,6 +1363,9 @@ pub use ioport::{IoPorts, PortGrant};
 /// device-tree seed, the parts every ISA shares.
 pub mod kaslr;
 
+pub mod syscall_frame;
+pub use syscall_frame::SyscallFrame;
+
 // ──────────────────────────────────────────────────────────────────────────
 // Arch contract: ArchPlatform (ISA crates) and ArchEntry (kernel boot hooks)
 // ──────────────────────────────────────────────────────────────────────────

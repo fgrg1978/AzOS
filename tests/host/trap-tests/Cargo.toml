@@ -12,6 +12,8 @@ description = "Host-side tests for the generic trap layer (kernel/src/trap) and 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
 azos_limits = { path = "../../../crates/core/limits" }
+# The trap layer's frame bound (`SyscallFrame`).
+azos_arch_api = { path = "../../../arch/api" }
 # `domain.rs` (pulled by path) writes its refusal receipts through the ring.
 azos_decision = { path = "../../../crates/core/decision", features = ["on", "durable"] }
 azos_chaos = { path = "../../../crates/core/chaos" }

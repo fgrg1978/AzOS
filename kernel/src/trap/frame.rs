@@ -19,11 +19,13 @@
 //! (`tests/host/trap-tests`), which a `dyn` over kernel types would not.
 //!
 //! This file, `syscall.rs`, `fault.rs` and `irq.rs` name nothing outside
-//! `core` and `azos_abi`: everything else the policy needs is a method of
+//! `core`, `azos_abi` and the arch contract's [`SyscallFrame`]: everything else the policy needs is a method of
 //! [`SyscallServices`], [`FaultServices`] or [`IrqServices`], implemented once
 //! for the kernel in `kernel.rs`.
 
 use core::fmt;
+
+pub use azos_arch_api::SyscallFrame;
 
 /// Class of trap, abstracted over the ISA-native cause encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,8 +63,9 @@ pub struct KernelFault {
     pub resolved: (u64, u64),
 }
 
-/// What the generic trap policy reads from, and writes to, a saved frame.
-pub trait Frame {
+/// What the generic trap policy reads from, and writes to, a saved frame:
+/// the system call's view of it ([`SyscallFrame`]) and the rest.
+pub trait Frame: SyscallFrame {
     /// The ISA's name, in a fatal report.
     const ISA: &'static str;
 
@@ -85,26 +88,6 @@ pub trait Frame {
     /// Was the faulting access an instruction fetch?
     fn fault_is_fetch(&self) -> bool;
 
-    /// The program counter of the trapped instruction.
-    fn pc(&self) -> u64;
-
-    /// Resume at `pc` after the trap (a ktest's expected fault steps over its
-    /// own faulting instruction, `trap::fault::expected`).
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
-    fn set_pc(&mut self, pc: u64);
-
-    /// The syscall number the task passed (`a7` / `x8` / `rax`).
-    fn syscall_number(&self) -> u64;
-
-    /// Syscall argument `n` (0..=5).
-    fn syscall_arg(&self, n: usize) -> u64;
-
-    /// Set the syscall's result register.
-    fn set_syscall_return(&mut self, v: i64);
-
-    /// Step over the trap instruction when the ISA leaves the PC at it
-    /// (riscv64's `ecall`); nothing where the hardware already did.
-    fn skip_syscall(&mut self);
 
     /// The exit status a user-mode exception that is not a page fault is
     /// killed with (an `azos_abi::exit_note` code): the ISA's cause decode. `None`: not a

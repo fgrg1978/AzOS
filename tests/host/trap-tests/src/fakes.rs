@@ -9,7 +9,8 @@
 use std::cell::RefCell;
 
 use crate::trap::frame::{
-    Cow, Demand, Disposition, EntryKind, FaultServices, Frame, IrqServices, KernelFault, SyscallServices, TrapClass,
+    Cow, Demand, Disposition, EntryKind, FaultServices, Frame, IrqServices, KernelFault, SyscallFrame, SyscallServices,
+    TrapClass,
 };
 use azos_abi::error::Status;
 use azos_abi::exit_note::code as es;
@@ -413,24 +414,6 @@ impl Frame for RvFrame {
     fn fault_is_fetch(&self) -> bool {
         self.scause == 12
     }
-    fn pc(&self) -> u64 {
-        self.sepc
-    }
-    fn set_pc(&mut self, pc: u64) {
-        self.sepc = pc;
-    }
-    fn syscall_number(&self) -> u64 {
-        self.regs[17]
-    }
-    fn syscall_arg(&self, n: usize) -> u64 {
-        self.regs[10 + n]
-    }
-    fn set_syscall_return(&mut self, v: i64) {
-        self.regs[10] = v as u64;
-    }
-    fn skip_syscall(&mut self) {
-        self.sepc = self.sepc.wrapping_add(4);
-    }
     fn user_kill_status(&self) -> Option<i32> {
         Some(match self.scause {
             0 | 4 | 6 => es::FAULT_ALIGN,
@@ -445,6 +428,32 @@ impl Frame for RvFrame {
     fn print_kernel_fault(&self, f: &KernelFault) {
         log(format!("print_kernel_fault riscv64 {} at {:#x} cpu={} null={} resolved={:?}",
             if f.write { "write" } else { "read/exec" }, f.va, f.cpu, f.null_guard, f.resolved));
+    }
+}
+
+impl SyscallFrame for RvFrame {
+    fn pc(&self) -> u64 {
+        self.sepc
+    }
+
+    fn set_pc(&mut self, pc: u64) {
+        self.sepc = pc;
+    }
+
+    fn syscall_number(&self) -> u64 {
+        self.regs[17]
+    }
+
+    fn syscall_arg(&self, n: usize) -> u64 {
+        self.regs[10 + n]
+    }
+
+    fn set_syscall_return(&mut self, v: i64) {
+        self.regs[10] = v as u64;
+    }
+
+    fn skip_syscall(&mut self) {
+        self.sepc = self.sepc.wrapping_add(4);
     }
 }
 
@@ -490,22 +499,6 @@ impl Frame for ArmFrame {
     fn fault_is_fetch(&self) -> bool {
         matches!(self.esr >> 26, 0x20 | 0x21)
     }
-    fn pc(&self) -> u64 {
-        self.elr
-    }
-    fn set_pc(&mut self, pc: u64) {
-        self.elr = pc;
-    }
-    fn syscall_number(&self) -> u64 {
-        self.regs[8]
-    }
-    fn syscall_arg(&self, n: usize) -> u64 {
-        self.regs[n]
-    }
-    fn set_syscall_return(&mut self, v: i64) {
-        self.regs[0] = v as u64;
-    }
-    fn skip_syscall(&mut self) {}
     fn user_kill_status(&self) -> Option<i32> {
         self.lower_el_sync.then(|| match (self.esr >> 26) & 0x3F {
             0x22 | 0x26 => es::FAULT_ALIGN,
@@ -520,6 +513,30 @@ impl Frame for ArmFrame {
         log(format!("print_kernel_fault aarch64 {} at {:#x} cpu={} null={} resolved={:?}",
             if f.write { "write" } else { "read/exec" }, f.va, f.cpu, f.null_guard, f.resolved));
     }
+}
+
+impl SyscallFrame for ArmFrame {
+    fn pc(&self) -> u64 {
+        self.elr
+    }
+
+    fn set_pc(&mut self, pc: u64) {
+        self.elr = pc;
+    }
+
+    fn syscall_number(&self) -> u64 {
+        self.regs[8]
+    }
+
+    fn syscall_arg(&self, n: usize) -> u64 {
+        self.regs[n]
+    }
+
+    fn set_syscall_return(&mut self, v: i64) {
+        self.regs[0] = v as u64;
+    }
+
+    fn skip_syscall(&mut self) {}
 }
 
 /// x86_64: number in rax, arguments rdi rsi rdx r10 r8 r9, result rax,
@@ -575,22 +592,6 @@ impl Frame for X86Frame {
     fn fault_is_fetch(&self) -> bool {
         self.error_code & (1 << 4) != 0
     }
-    fn pc(&self) -> u64 {
-        self.rip
-    }
-    fn set_pc(&mut self, pc: u64) {
-        self.rip = pc;
-    }
-    fn syscall_number(&self) -> u64 {
-        self.rax
-    }
-    fn syscall_arg(&self, n: usize) -> u64 {
-        [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9][n]
-    }
-    fn set_syscall_return(&mut self, v: i64) {
-        self.rax = v as u64;
-    }
-    fn skip_syscall(&mut self) {}
     fn user_kill_status(&self) -> Option<i32> {
         match self.vector {
             Self::DF | 18 => None,
@@ -607,6 +608,30 @@ impl Frame for X86Frame {
         log(format!("print_kernel_fault x86_64 {} at {:#x} cpu={} null={} resolved={:?}",
             if f.write { "write" } else { "read/exec" }, f.va, f.cpu, f.null_guard, f.resolved));
     }
+}
+
+impl SyscallFrame for X86Frame {
+    fn pc(&self) -> u64 {
+        self.rip
+    }
+
+    fn set_pc(&mut self, pc: u64) {
+        self.rip = pc;
+    }
+
+    fn syscall_number(&self) -> u64 {
+        self.rax
+    }
+
+    fn syscall_arg(&self, n: usize) -> u64 {
+        [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9][n]
+    }
+
+    fn set_syscall_return(&mut self, v: i64) {
+        self.rax = v as u64;
+    }
+
+    fn skip_syscall(&mut self) {}
 }
 
 /// A user-mode `ecall` / `svc` / `syscall` of number `num` with arguments

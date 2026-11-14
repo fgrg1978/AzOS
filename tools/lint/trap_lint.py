@@ -24,8 +24,8 @@ ISA's cause decode and its interrupt controller. This lint fails when:
      case (a `t[SYS_X as usize] = CASE_*;` row of `SYSCALL_CASE`), or a row
      names a number that does not exist, or a row's case is not one of the two;
   4. one of the host-testable files of the trap layer (`frame.rs`, `syscall.rs`,
-     `fault.rs`, `irq.rs`, `foreign.rs`) names a kernel crate: they may name `core` and
-     `azos_abi` only, so `tests/host/trap-tests` compiles them unchanged. What
+     `fault.rs`, `irq.rs`, `foreign.rs`) names a kernel crate: they may name `core`,
+     `azos_abi` and the arch contract's `azos_arch_api::SyscallFrame` only, so `tests/host/trap-tests` compiles them unchanged. What
      they need of the kernel is a method of a services trait (`frame.rs`),
      implemented once in `kernel.rs`.
 
@@ -57,7 +57,7 @@ FAULT_POLICY = re.compile(
     r"\b(handle_cow_fault|handle_demand_fault|task_exit_by_signal|kill_current|halt_begin|halt_report|"
     r"set_panicked|motor_cmd_zero|syscall_entry_fast|syscall_verdict|syscall_dispatch_checked|foreign_return)\b"
     r"|\bfastpath::(entry|wants)\b|\bforeign::(take_pending|reflect|resume|read_frame)\b")
-KERNEL_CRATE = re.compile(r"\bazos_(?!abi\b)[a-z0-9_]+\s*::")
+KERNEL_CRATE = re.compile(r"\bazos_(?!abi\b|arch_api\s*::\s*SyscallFrame\b)[a-z0-9_]+\s*::")
 
 
 def scrub(text):

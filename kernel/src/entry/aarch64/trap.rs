@@ -9,7 +9,7 @@
 
 use super::*;
 use super::irq::irq_arm;
-use crate::trap::frame::{Disposition, KernelFault};
+use crate::trap::frame::{Disposition, KernelFault, SyscallFrame};
 use crate::trap::{ArchFrame, Frame, Kernel, TrapClass};
 
 // R — O3.1 nested-trap probe, aarch64 side. Mirrors riscv64's
@@ -220,6 +220,29 @@ impl Frame for TrapFrame {
         matches!((self.esr_el1 >> ESR_EC_SHIFT) & ESR_EC_MASK, EC_INSTR_ABORT_EL0 | EC_INSTR_ABORT_EL1)
     }
 
+    /// A synchronous exception from EL0 is the task's fault (an undefined
+    /// instruction, a misaligned SP/PC, a BRK, a trapped system register). SError
+    /// and FIQ are not, and take the fatal path.
+    fn user_kill_status(&self) -> Option<i32> {
+        (self.vector == VEC_SYNC_LOWER_EL).then(|| kill_status_of(self.esr_el1))
+    }
+
+    fn print(&self, what: &str) {
+        print_trap(self, what);
+    }
+
+    /// `lr` is printed on purpose: the faulting PC is almost always inside
+    /// `memcpy`/`memset`, and the caller is what identifies the bug. Five of
+    /// the six physical-address-as-pointer faults found during the upper-half
+    /// migration were located this way in one boot each.
+    fn print_kernel_fault(&self, f: &KernelFault) {
+        azos_drv_sys::kerr!();
+        azos_drv_sys::kerr!("[FATAL] aarch64 kernel page fault: {} at {:#x} (elr={:#x} lr={:#x})",
+            if f.write { "write" } else { "read/exec" }, f.va, self.elr_el1, self.regs[30]);
+    }
+}
+
+impl SyscallFrame for TrapFrame {
     #[inline]
     fn pc(&self) -> u64 {
         self.elr_el1
@@ -257,27 +280,6 @@ impl Frame for TrapFrame {
     /// instruction that followed the `svc`.
     #[inline]
     fn skip_syscall(&mut self) {}
-
-    /// A synchronous exception from EL0 is the task's fault (an undefined
-    /// instruction, a misaligned SP/PC, a BRK, a trapped system register). SError
-    /// and FIQ are not, and take the fatal path.
-    fn user_kill_status(&self) -> Option<i32> {
-        (self.vector == VEC_SYNC_LOWER_EL).then(|| kill_status_of(self.esr_el1))
-    }
-
-    fn print(&self, what: &str) {
-        print_trap(self, what);
-    }
-
-    /// `lr` is printed on purpose: the faulting PC is almost always inside
-    /// `memcpy`/`memset`, and the caller is what identifies the bug. Five of
-    /// the six physical-address-as-pointer faults found during the upper-half
-    /// migration were located this way in one boot each.
-    fn print_kernel_fault(&self, f: &KernelFault) {
-        azos_drv_sys::kerr!();
-        azos_drv_sys::kerr!("[FATAL] aarch64 kernel page fault: {} at {:#x} (elr={:#x} lr={:#x})",
-            if f.write { "write" } else { "read/exec" }, f.va, self.elr_el1, self.regs[30]);
-    }
 }
 
 impl ArchFrame for TrapFrame {

@@ -7,7 +7,7 @@
 
 use azos_arch::Cpu as _;
 use crate::trap::{ArchFrame, Frame, Kernel, TrapClass};
-use crate::trap::frame::{Disposition, KernelFault};
+use crate::trap::frame::{Disposition, KernelFault, SyscallFrame};
 use crate::*;
 // The ISA crate's trap-frame definitions, not this module.
 use azos_arch::trap;
@@ -151,43 +151,6 @@ impl Frame for TrapFrame {
     #[inline]
     fn fault_is_fetch(&self) -> bool {
         self.scause as usize == trap::TRAP_INSTR_PAGE_FAULT
-    }
-
-    #[inline]
-    fn pc(&self) -> u64 {
-        self.sepc as u64
-    }
-
-    #[inline]
-    fn set_pc(&mut self, pc: u64) {
-        self.sepc = pc as _;
-    }
-
-    /// `a7`.
-    #[inline]
-    fn syscall_number(&self) -> u64 {
-        self.regs[17] as u64
-    }
-
-    /// `a0..a5`.
-    #[inline]
-    fn syscall_arg(&self, n: usize) -> u64 {
-        self.regs[10 + n] as u64
-    }
-
-    /// `a0`.
-    #[inline]
-    fn set_syscall_return(&mut self, v: i64) {
-        self.regs[10] = v as _;
-    }
-
-    /// `sepc` is left AT the `ecall`: step over it. Wrapping: an `ecall` at the
-    /// top 4 bytes of the address space cannot exist (no U-mode or kernel
-    /// mapping is there), so the overflow panic was two dead instructions on
-    /// every syscall.
-    #[inline]
-    fn skip_syscall(&mut self) {
-        self.sepc = self.sepc.wrapping_add(4);
     }
 
     fn user_kill_status(&self) -> Option<i32> {
