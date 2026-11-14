@@ -190,6 +190,8 @@ neverallow-always-canary = ["azos_topology/neverallow-always-canary"]
 placement-norecord-canary = ["azos_topology/placement-norecord-canary"]
 # The placement controller moves a driver a safety decision reads.
 placement-safety-read-canary = ["azos_topology/placement-safety-read-canary"]
+# The `safety-read-driver-in-kernel` rule finds nothing.
+safety-read-neverallow-canary = ["azos_topology/safety-read-neverallow-canary"]
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

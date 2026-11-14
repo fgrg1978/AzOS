@@ -7003,6 +7003,57 @@ mod exports_tests {
     }
 }
 
+/// `safety-read-driver-in-kernel`: the closed rule on the signed topology.
+#[cfg(test)]
+mod safety_read_row_tests {
+    use azos_topology::neverallow::{self, Env, RULES};
+    use azos_topology::placement::{self, Host, BUZZER, SAFETY_TEST_ROW};
+    use azos_topology::{parse_caps, AdmissionError, Topology};
+
+    fn parsed(text: &str) -> Box<Topology<'static>> {
+        let text: &'static [u8] = Box::leak(text.as_bytes().to_vec().into_boxed_slice());
+        let mut t = Box::new(Topology::empty());
+        parse_caps(text, &mut t).unwrap();
+        t
+    }
+
+    /// **A signed row that places a driver a safety decision reads in ring 3
+    /// is refused**, by `place = "ring3"` or by saying nothing (ring 3 is the
+    /// default), with the option on and off: the rule is `always`. The same
+    /// row placed in the kernel is admitted, and so is the buzzer's row in
+    /// ring 3 (no safety decision reads it). The refusal names the row and no
+    /// grant.
+    ///
+    /// **Canary.** `safety-read-neverallow-canary`: the rule finds nothing.
+    #[test]
+    fn a_safety_read_drivers_row_never_places_it_in_ring3() {
+        let env = Env { desktop: false };
+        let id = RULES.iter().position(|r| r.id == "safety-read-driver-in-kernel").expect("the rule") as u8;
+        assert!(RULES[id as usize].always && RULES[id as usize].exceptions.is_empty());
+        assert!(placement::safety_read(SAFETY_TEST_ROW.driver), "the hook names a listed driver");
+        let row = core::str::from_utf8(SAFETY_TEST_ROW.row).unwrap();
+        let buzz = core::str::from_utf8(BUZZER.row).unwrap();
+        let file = |name: &str, place: &str| format!("format = 6\n[task.OTHER.ELF]\ncaps = []\n[task.{name}]\n{place}caps = []\n");
+        for place in ["place = \"ring3\"\n", "", "place = \"ring3\"\nstateless = true\n"] {
+            let t = parsed(&file(row, place));
+            assert_eq!(t.tasks()[1].place.host, Host::Ring3);
+            for all in [true, false] {
+                match t.neverallow_admission(&env, all) {
+                    Err(AdmissionError::Neverallow(r)) => {
+                        assert_eq!((r.rule, r.row, r.kind, r.grant), (id, 1, 0, 0), "{place:?} all={all}")
+                    }
+                    other => panic!("{place:?} all={all}: {other:?}"),
+                }
+            }
+        }
+        let kernel = parsed(&file(row, "place = \"kernel\"\nstateless = true\n"));
+        assert_eq!(kernel.neverallow_admission(&env, true), Ok(()));
+        let buzzer = parsed(&file(buzz, "place = \"ring3\"\nstateless = true\n"));
+        assert_eq!(buzzer.neverallow_admission(&env, true), Ok(()));
+        assert_eq!(neverallow::check(&azos_topology::default_minimal(), &Env::BUILD), Ok(()));
+    }
+}
+
 /// `msi-slot-one-device`: a vector given back is kept for its slot, so the
 /// rows holding one `msi.<k>` slot must drive the same devices.
 ///
@@ -7065,7 +7116,7 @@ mod msi_slot_tests {
         assert_eq!(refused(&row(&[slot, nic])), None);
         // The `always` rules are the safety ones.
         let always: Vec<_> = RULES.iter().filter(|r| r.always).map(|r| r.id).collect();
-        assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "record-objects-designated-rows"]);
+        assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "safety-read-driver-in-kernel", "record-objects-designated-rows"]);
         let bad = two(&[slot, nic], &[slot, dev(b"mmio.pci:1b36:0010")]);
         assert!(neverallow::check_always(&bad, &env).is_err(), "a lint-off admission still refuses it");
         assert!(neverallow::check_always(&row(&[slot, nic]), &env).is_ok());

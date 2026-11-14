@@ -34,6 +34,10 @@ placement-norecord-canary = []
 # safety decision reads like any other. The host test
 # `a_safety_read_driver_is_never_moved_by_the_controller` must go red.
 placement-safety-read-canary = []
+# Gate canary, never in a real build: the `neverallow` rule
+# `safety-read-driver-in-kernel` finds nothing
+# (`a_safety_read_drivers_row_never_places_it_in_ring3` must go red).
+safety-read-neverallow-canary = []
 # Host test hook, never in a real build: `placement::DRIVER_ROWS` also names
 # `SAFETEST.ELF` as the placement row of the first safety-read driver, so the
 # host tests can declare the placement the rules refuse.
