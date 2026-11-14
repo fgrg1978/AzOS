@@ -119,7 +119,7 @@ pub mod hw {
 // | constant | mainline node | scope of this pass's fix |
 // |---|---|---|
 // | `I2C1_BASE` | `i2c1@10040000` | address only (was `uart2`'s address) |
-// | `SPI0_BASE` (new) | `spi0@10060000` | address only (register model: unverified, wrong IP — see `spi.rs`) |
+// | (spi0, removed) | `spi0@10060000` (`arm,pl022`) | the window now comes from the tree's node: `spi_pl022.rs`, bound by the hardware bus |
 // | `WDT_BASE` | `watchdog@13070000` | address + register-level rewrite (`wdt.rs`, cited against `starfive-wdt.c`) |
 // | `USB0_BASE` (new) | `usb0@10100000`/`usb@0` (`cdns,usb3`) | address only (register model: unverified, no driver) |
 // | `ETH0_BASE` | `gmac0@16030000` (`starfive,jh7110-dwmac`) | compatible-string correction, then a driver for the right IP: `azos_drv_net::dwmac` (register map recalled from the stmmac headers, what only the databook says is marked in its module doc) |
@@ -178,20 +178,6 @@ pub mod hw {
     pub const RAM_BASE:    usize = 0x4000_0000;
     /// Kernel load address on VF2 (above OpenSBI 2 MiB reservation).
     pub const KERNEL_LOAD: usize = 0x4020_0000;
-
-    // ── SPI (ARM PL022, PrimeCell) ───────────────────────────────────────────
-    /// `spi0@10060000` — **NOT** `0x1004_0000` (that is `i2c1@10040000`;
-    /// `crates/drivers/bus/src/spi.rs`'s own `SPI_BASE` literal carried the same
-    /// wrong address, modelled as a Cadence SPI controller). Real IP is
-    /// `arm,pl022`/`arm,primecell` (SSP/PL022), confirmed against
-    /// `jh7110.dtsi`'s `spi0` node. Register layout
-    /// (`SSPCR0`/`SSPCR1`/`SSPDR`/`SSPSR`/`SSPCPSR`) is a separate, not-yet-
-    /// ported fix — `spi.rs` is left marked unverified against this address
-    /// rather than reprogrammed against a still-unconfirmed register map
-    /// (see that file's module doc): a base-address fix without a register
-    /// fix would still mis-program the real PL022.
-    pub const SPI0_BASE: usize = 0x1006_0000;
-    pub const SPI_COMPATIBLE: &str = "arm,pl022";
 
     // ── Ethernet (DesignWare QoS, StarFive glue) ────────────────────────────
     /// GMAC0 base — `gmac0: ethernet@16030000` in `jh7110.dtsi`, a Synopsys
@@ -271,7 +257,6 @@ pub mod hw {
         assert!(!collides(DC8200_MAIN_BASE, 0x2000), "vDSO shares VF2 DC8200 main's 2 MiB slot");
         assert!(!collides(DC8200_NOC_BASE, 0x1000), "vDSO shares VF2 PMU's 2 MiB slot");
         assert!(!collides(HDMI_TX_BASE, 0x1000), "vDSO shares VF2 HDMI TX's 2 MiB slot");
-        assert!(!collides(SPI0_BASE, 0x1000), "vDSO shares VF2 SPI0's 2 MiB slot");
         assert!(!collides(USB0_BASE, 0x1_0000), "vDSO shares VF2 USB0's 2 MiB slot");
     };
 
@@ -298,7 +283,6 @@ pub mod hw {
             }
             true
         }
-        assert!(has_prefix(SPI_COMPATIBLE), "SPI_COMPATIBLE lost its vendor prefix");
         assert!(has_prefix(ETH0_COMPATIBLE), "ETH0_COMPATIBLE lost its vendor prefix");
         assert!(has_prefix(USB0_COMPATIBLE), "USB0_COMPATIBLE lost its vendor prefix");
         assert!(has_prefix(PMU_COMPATIBLE), "PMU_COMPATIBLE lost its vendor prefix");

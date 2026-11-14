@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// SPI master driver — full-duplex serial peripheral interface.
+/// SPI master: the `Spi` interface (`SpiPort`, below) over the board's
+/// controllers.
 ///
-/// QEMU: in-memory simulation with 2 devices (SPI flash + LIDAR placeholder).
-/// VF2:  Cadence SPI controller — MMIO skeleton (register model UNVERIFIED,
-/// see the `vf2` module doc below).
-/// K1:   no controller driver: the K1's SPI (`spacemit,k1-spi`) is none of
-/// the above and no reference source for it is vendored, so the `k1_spi`
-/// module below answers "no controller" to every call — it neither drives
-/// the simulation nor pokes MMIO.
+/// - Kconfig `SPI_PL022` / `SPI_DESIGNWARE`: the PL022 (`spi_pl022.rs`, the
+///   VisionFive 2's) and the DesignWare APB SSI (`spi_dw.rs`, the Raspberry
+///   Pi 5 RP1's) the hardware bus binds from the device tree, numbered in
+///   bind order (`board`). Both unverified on silicon.
+/// - A VisionFive 2 or SpacemiT K1 build without them: no controller, every
+///   call fails (`none`). The K1's own SPI (`spacemit,k1-spi`) has no
+///   driver: no reference for its registers is in the tree.
+/// - Everywhere else: an in-memory simulation with two devices (`sim`).
 pub const SPI_MAX_DEVICES: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -26,7 +28,7 @@ impl SpiDevice {
 
 // ── QEMU: in-memory simulation ────────────────────────────────────────────────
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "vf2", feature = "k1", feature = "spi-pl022", feature = "spi-dw")))]
 mod sim {
     use super::*;
     use azos_sync::SpinLock;
@@ -199,22 +201,17 @@ mod sim {
     }
 }
 
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "vf2", feature = "k1", feature = "spi-pl022", feature = "spi-dw")))]
 pub use sim::*;
 
-// ── SpacemiT K1: no controller driver ────────────────────────────────────────
+// ── No controller: a VisionFive 2 or K1 build without its driver ────────────
 //
-// Until U05-4 a `k1` build refused to compile here (`compile_error!`) because
-// it fell through to the simulation above while the platform advertised real
-// MMIO. That fall-through is what is gone: on the K1 every entry point
-// answers failure, the way an I2C bus the tree has no node for does
-// (`i2c.rs`), so the `Spi` interface (`SpiPort`, below) reports
-// `NO_RESOURCE`/`FAULT` and the TPM bring-up finds no device. A K1 SPI master
-// (the SSP block, `spacemit,k1-spi`) replaces this module when a board user
-// needs one; nothing on the K1 image does today.
+// Every entry point answers failure, the way an I2C bus the tree has no node
+// for does (`i2c.rs`): the `Spi` interface reports `NO_RESOURCE`/`FAULT` and
+// the chips behind it are not started.
 
-#[cfg(feature = "k1")]
-mod k1_spi {
+#[cfg(all(any(feature = "vf2", feature = "k1"), not(any(feature = "spi-pl022", feature = "spi-dw"))))]
+mod none {
     /// No controller is driven: every call fails.
     pub const SPI_CONTROLLER_DRIVEN: bool = false;
 
@@ -229,183 +226,201 @@ mod k1_spi {
     pub fn spi_apply(_bus: u8, _cs: u8, _mode: u8, _hz: u32, _held: bool) -> bool { false }
 }
 
-#[cfg(feature = "k1")]
-pub use k1_spi::*;
+#[cfg(all(any(feature = "vf2", feature = "k1"), not(any(feature = "spi-pl022", feature = "spi-dw"))))]
+pub use none::*;
 
-// ── VisionFive 2 / JH7110: register model UNVERIFIED ───
+// ── The controllers the hardware bus binds (PL022, DesignWare SSI) ──────────
 //
-// **Both the address and the IP identity below were wrong.** `0x1004_0000`
-// is `i2c1@10040000` in mainline `jh7110.dtsi` (`compatible =
-// "snps,designware-i2c"`) — `i2c_init` (`i2c.rs`) programs this SAME
-// address as bus 1 today, so this module's real hardware target has, until
-// now, also been a live I2C controller's `IC_CON`/`IC_SS_SCL_HCNT`. The
-// real `spi0` is `spi0@10060000`, `compatible = "arm,pl022", "arm,primecell"`
-// — an ARM PL022 (SSP), a completely different register model
-// (`SSPCR0`/`SSPCR1`/`SSPDR`/`SSPSR`/`SSPCPSR`) from the Cadence/Zynq one
-// implemented below. Base corrected to `platform::hw::SPI0_BASE`
-// (`0x1006_0000`); the PL022 register map is a separate, not-yet-ported
-// fix (the Cadence register offsets below are left as documented, known-
-// wrong dead code rather than rewritten this pass) — `main.rs`'s
-// unconditional `spi_init()` call needs gating on a board that actually
-// maps this address before this module is safe to call at all (see the
-// `main.rs` diff in this front's report).
-//
-// Register map below is the OLD (Cadence/Zynq) model — NOT what is at
-// `SPI0_BASE` now. Kept for reference only:
-//   0x00  CDNS_SPI_CR   — Config: manual CS, CPOL, CPHA, master mode, baud
-//   0x04  CDNS_SPI_SR   — Status: TX full, TX empty, RX not empty, busy
-//   0x14  CDNS_SPI_ER   — Enable register (bit 0 = SPI enable)
-//   0x1C  CDNS_SPI_TXD  — TX data (8-bit write)
-//   0x20  CDNS_SPI_RXD  — RX data (8-bit read)
+// `kernel/src/boot/hwbus.rs` maps a node's window, reads its clock and chip
+// selects from the tree and attaches it: the first is bus 0. Each bus is its
+// controller behind the rules of `spi_ctl::Bus` (one held chip select owns the
+// bus; a native chip select frames one FIFO), under a spinlock held for one
+// transfer, which `spi_ctl::wire_budget_us` bounds.
 
-#[cfg(feature = "vf2")]
-mod cdns_spi {
-    /// Corrected: was a literal `0x1004_0000` (`i2c1`,
-    /// see the module doc above). Now the real `spi0` address — but this
-    /// module's register layout below is still the wrong IP's.
-    const SPI0_BASE: usize = azos_drv_base::platform::hw::SPI0_BASE;
+#[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
+mod board {
+    use crate::spi_ctl::{Bus, SpiError};
+    use azos_drvkit::Window;
+    use azos_sync::SpinLock;
+    use core::sync::atomic::{AtomicUsize, Ordering};
 
-    /// The register model is not the controller at `SPI0_BASE` and no board
-    /// maps the window: a driver that needs a working bus must not start.
-    pub const SPI_CONTROLLER_DRIVEN: bool = false;
+    /// A transfer reaches the devices on the attached buses.
+    pub const SPI_CONTROLLER_DRIVEN: bool = true;
+    /// Controllers one image drives.
+    pub const SPI_BUS_COUNT: usize = 4;
 
-    // Register offsets
-    const CDNS_SPI_CR:  usize = 0x00;
-    const CDNS_SPI_SR:  usize = 0x04;
-    const CDNS_SPI_ER:  usize = 0x14;
-    const CDNS_SPI_TXD: usize = 0x1C;
-    const CDNS_SPI_RXD: usize = 0x20;
+    /// The kernel's timebase, for the bounded waits.
+    #[derive(Clone, Copy)]
+    pub struct KTicks;
 
-    // CR bits
-    const CR_MASTER:    u32 = 1 << 0;
-    const CR_CPOL:      u32 = 1 << 1;
-    const CR_CPHA:      u32 = 1 << 2;
-    const CR_CS_BITS:   u32 = 0xF << 10; // CS[3:0] in bits 13:10 (active low)
-    const CR_MANUAL_CS: u32 = 1 << 14;
-
-    // SR bits
-    const SR_TX_FULL:      u32 = 1 << 3;
-    const SR_TX_NOT_FULL:  u32 = 1 << 2;
-    const SR_RX_NOT_EMPTY: u32 = 1 << 4;
-
-    /// Timeout for TX/RX spin loops (~10 ms at typical clock).
-    const SPI_TIMEOUT: u32 = 100_000;
-
-    #[inline(always)]
-    fn rd(base: usize, off: usize) -> u32 {
-        unsafe { azos_arch_api::mmio::read32(base + off) }
-    }
-
-    #[inline(always)]
-    fn wr(base: usize, off: usize, val: u32) {
-        unsafe { azos_arch_api::mmio::write32(base + off, val) }
-    }
-
-    /// Assert CS line for the given slave (active low in CR bits 13:10).
-    fn cs_assert(cs: u8) {
-        let mut cr = rd(SPI0_BASE, CDNS_SPI_CR);
-        // Clear all CS bits then clear the target bit (active low)
-        cr |= CR_CS_BITS;
-        cr &= !(1u32 << (10 + (cs & 3)));
-        wr(SPI0_BASE, CDNS_SPI_CR, cr);
-    }
-
-    /// Deassert all CS lines (set all CS bits high = inactive).
-    fn cs_deassert() {
-        let cr = rd(SPI0_BASE, CDNS_SPI_CR) | CR_CS_BITS;
-        wr(SPI0_BASE, CDNS_SPI_CR, cr);
-    }
-
-    /// Wait for a status bit with timeout. Returns false on timeout.
-    #[inline]
-    fn wait_sr(mask: u32, expect_set: bool) -> bool {
-        for _ in 0..SPI_TIMEOUT {
-            let sr = rd(SPI0_BASE, CDNS_SPI_SR);
-            if expect_set { if sr & mask != 0 { return true; } }
-            else          { if sr & mask == 0 { return true; } }
-            core::hint::spin_loop();
+    impl azos_drvkit::Ticks for KTicks {
+        #[inline]
+        fn now(&self) -> u64 {
+            azos_drv_sys::timebase::now()
         }
-        false
-    }
-
-    pub fn spi_init() {
-        // Enable SPI master, CPOL=0, CPHA=0, manual CS, all CS deasserted
-        wr(SPI0_BASE, CDNS_SPI_CR, CR_MASTER | CR_MANUAL_CS | CR_CS_BITS);
-        wr(SPI0_BASE, CDNS_SPI_ER, 1); // enable
-        azos_drv_sys::kprintln!("[SPI] JH7110 Cadence SPI @ {:#010x}", SPI0_BASE);
-    }
-
-    pub fn spi_transfer(bus: u8, cs: u8, tx: &[u8], rx: &mut [u8]) -> i32 {
-        if bus != 0 { return -1; }
-        cs_assert(cs);
-        let len = tx.len().min(rx.len());
-        for i in 0..len {
-            if !wait_sr(SR_TX_NOT_FULL, true) { cs_deassert(); return -1; }
-            wr(SPI0_BASE, CDNS_SPI_TXD, tx[i] as u32);
-            if !wait_sr(SR_RX_NOT_EMPTY, true) { cs_deassert(); return -1; }
-            rx[i] = (rd(SPI0_BASE, CDNS_SPI_RXD) & 0xFF) as u8;
+        #[inline]
+        fn freq_hz(&self) -> u64 {
+            azos_drv_sys::timebase::freq()
         }
-        cs_deassert();
-        0
     }
 
-    pub fn spi_write(bus: u8, cs: u8, data: &[u8]) -> i32 {
-        if bus != 0 { return -1; }
-        cs_assert(cs);
-        for &b in data {
-            if !wait_sr(SR_TX_NOT_FULL, true) { cs_deassert(); return -1; }
-            wr(SPI0_BASE, CDNS_SPI_TXD, b as u32);
-            // Drain RX FIFO
-            while rd(SPI0_BASE, CDNS_SPI_SR) & SR_RX_NOT_EMPTY != 0 {
-                let _ = rd(SPI0_BASE, CDNS_SPI_RXD);
+    enum Ctl {
+        #[cfg(feature = "spi-pl022")]
+        Pl022(Bus<crate::spi_pl022::Pl022<Window, KTicks>>),
+        #[cfg(feature = "spi-dw")]
+        Dw(Bus<crate::spi_dw::DwSsi<Window, KTicks>>),
+    }
+
+    macro_rules! with_bus {
+        ($c:expr, $b:ident => $e:expr) => {
+            match $c {
+                #[cfg(feature = "spi-pl022")]
+                Ctl::Pl022($b) => $e,
+                #[cfg(feature = "spi-dw")]
+                Ctl::Dw($b) => $e,
+            }
+        };
+    }
+
+    static BUSES: [SpinLock<Option<Ctl>>; SPI_BUS_COUNT] = [const { SpinLock::new(None) }; SPI_BUS_COUNT];
+    static BASES: [AtomicUsize; SPI_BUS_COUNT] = [const { AtomicUsize::new(0) }; SPI_BUS_COUNT];
+
+    /// Why a controller did not become a bus.
+    #[derive(Clone, Copy, Debug)]
+    pub enum AttachError {
+        /// Every bus is taken, or `base` already is one.
+        Taken,
+        #[cfg(feature = "spi-pl022")]
+        Pl022(crate::spi_pl022::ProbeError),
+        #[cfg(feature = "spi-dw")]
+        Dw(crate::spi_dw::ProbeError),
+    }
+
+    /// Claim the next bus number for `base`; the controller goes in by `put`.
+    fn attach(base: usize, put: impl FnOnce(Window) -> Result<Ctl, AttachError>) -> Result<u8, AttachError> {
+        if base == 0 || BASES.iter().any(|b| b.load(Ordering::Acquire) == base) {
+            return Err(AttachError::Taken);
+        }
+        let bus = BASES
+            .iter()
+            .position(|b| b.compare_exchange(0, base, Ordering::AcqRel, Ordering::Relaxed).is_ok())
+            .ok_or(AttachError::Taken)?;
+        // SAFETY: `base` is the register window the hardware bus mapped for
+        // the bound node (the caller's contract), and both drivers access only
+        // offsets inside the block's register map, 32 bits wide and aligned.
+        let w = unsafe { Window::new(base) };
+        match put(w) {
+            Ok(c) => {
+                *BUSES[bus].lock() = Some(c);
+                Ok(bus as u8)
+            }
+            Err(e) => {
+                BASES[bus].store(0, Ordering::Release);
+                Err(e)
             }
         }
-        cs_deassert();
-        0
     }
 
-    pub fn spi_read(bus: u8, cs: u8, reg: u8, buf: &mut [u8]) -> i32 {
-        if bus != 0 { return -1; }
-        cs_assert(cs);
-        // Send register address
-        if !wait_sr(SR_TX_NOT_FULL, true) { cs_deassert(); return -1; }
-        wr(SPI0_BASE, CDNS_SPI_TXD, reg as u32);
-        if !wait_sr(SR_RX_NOT_EMPTY, true) { cs_deassert(); return -1; }
-        let _ = rd(SPI0_BASE, CDNS_SPI_RXD); // discard dummy byte
-        // Read data
-        for b in buf.iter_mut() {
-            if !wait_sr(SR_TX_NOT_FULL, true) { cs_deassert(); return -1; }
-            wr(SPI0_BASE, CDNS_SPI_TXD, 0x00); // clock out dummy
-            if !wait_sr(SR_RX_NOT_EMPTY, true) { cs_deassert(); return -1; }
-            *b = (rd(SPI0_BASE, CDNS_SPI_RXD) & 0xFF) as u8;
+    /// The PL022 at `base` (mapped) becomes the next bus.
+    #[cfg(feature = "spi-pl022")]
+    pub fn spi_attach_pl022(base: usize, cfg: &crate::spi_pl022::Config) -> Result<u8, AttachError> {
+        attach(base, |w| {
+            crate::spi_pl022::Pl022::probe(w, KTicks, cfg).map(|c| Ctl::Pl022(Bus::new(c))).map_err(AttachError::Pl022)
+        })
+    }
+
+    /// The DesignWare SSI at `base` (mapped) becomes the next bus; what its
+    /// probe found.
+    #[cfg(feature = "spi-dw")]
+    pub fn spi_attach_dw(base: usize, cfg: &crate::spi_dw::Config) -> Result<(u8, crate::spi_dw::Found), AttachError> {
+        let mut found = None;
+        let bus = attach(base, |w| {
+            let c = crate::spi_dw::DwSsi::probe(w, KTicks, cfg).map_err(AttachError::Dw)?;
+            found = Some(c.found());
+            Ok(Ctl::Dw(Bus::new(c)))
+        })?;
+        found.map(|f| (bus, f)).ok_or(AttachError::Taken)
+    }
+
+    /// How many buses are attached (buses `0..n` exist).
+    pub fn spi_buses_attached() -> usize {
+        BASES.iter().filter(|b| b.load(Ordering::Acquire) != 0).count()
+    }
+
+    fn on<R>(bus: u8, f: impl FnOnce(&mut Ctl) -> R) -> Option<R> {
+        BUSES.get(bus as usize)?.lock().as_mut().map(f)
+    }
+
+    fn code(r: Option<Result<(), SpiError>>) -> i32 {
+        if matches!(r, Some(Ok(()))) { 0 } else { -1 }
+    }
+
+    /// Full duplex on `cs`: `tx` out, `rx` (as long) in, one chip-select
+    /// assertion.
+    pub fn spi_transfer(bus: u8, cs: u8, tx: &[u8], rx: &mut [u8]) -> i32 {
+        code(on(bus, |c| with_bus!(c, b => b.transfer(cs, tx, rx))))
+    }
+
+    /// `data` out, what comes in dropped.
+    pub fn spi_write(bus: u8, cs: u8, data: &[u8]) -> i32 {
+        let mut sink = [0u8; azos_devif::spi::MAX_BYTES];
+        match sink.get_mut(..data.len()) {
+            Some(rx) => spi_transfer(bus, cs, data, rx),
+            None => -1,
         }
-        cs_deassert();
+    }
+
+    /// `reg`, then `buf.len()` bytes clocked in after it; the count read.
+    pub fn spi_read(bus: u8, cs: u8, reg: u8, buf: &mut [u8]) -> i32 {
+        const N: usize = azos_devif::spi::MAX_BYTES + 1;
+        let n = buf.len() + 1;
+        if n > N {
+            return -1;
+        }
+        let (mut tx, mut rx) = ([0u8; N], [0u8; N]);
+        tx[0] = reg;
+        if spi_transfer(bus, cs, &tx[..n], &mut rx[..n]) != 0 {
+            return -1;
+        }
+        buf.copy_from_slice(&rx[1..n]);
         buf.len() as i32
     }
 
-    pub fn spi_detect(bus: u8, _cs: u8) -> bool {
-        // On real hardware: try a JEDEC ID read and check for valid response
-        bus == 0
+    /// Whether `bus` is attached and has chip select `cs`. A SPI device
+    /// cannot be detected from the master: the chip's driver checks its own
+    /// identity.
+    pub fn spi_detect(bus: u8, cs: u8) -> bool {
+        on(bus, |c| with_bus!(c, b => crate::spi_ctl::Master::lines(&b.m).get(cs).is_some())).unwrap_or(false)
     }
 
-    /// The register model above is not the PL022 at `SPI0_BASE` (see the
-    /// module note), so no mode, clock or chip-select hold is programmed:
-    /// only the setup the controller comes up in is accepted, and the
-    /// interface answers `UNSUPPORTED` for the rest.
-    pub fn spi_apply(_bus: u8, _cs: u8, mode: u8, hz: u32, held: bool) -> bool {
-        mode == 0 && hz == azos_devif::spi::SPEED_DEFAULT_HZ && !held
+    /// Program `cs`'s mode, clock and hold; false when the controller cannot.
+    pub fn spi_apply(bus: u8, cs: u8, mode: u8, hz: u32, held: bool) -> bool {
+        code(on(bus, |c| with_bus!(c, b => b.apply(cs, mode, hz, held)))) == 0
     }
 
     pub fn spi_info() {
-        let sr = rd(SPI0_BASE, CDNS_SPI_SR);
-        let cr = rd(SPI0_BASE, CDNS_SPI_CR);
-        azos_drv_sys::kconsoleln!("[SPI] JH7110 Cadence SPI @ {:#010x}", SPI0_BASE);
-        azos_drv_sys::kconsoleln!("[SPI]   CR={:#010x}  SR={:#010x}", cr, sr);
+        for bus in 0..SPI_BUS_COUNT as u8 {
+            let _ = on(bus, |c| {
+                let (kind, clk) = match c {
+                    #[cfg(feature = "spi-pl022")]
+                    Ctl::Pl022(b) => ("PL022", b.m.clk_hz()),
+                    #[cfg(feature = "spi-dw")]
+                    Ctl::Dw(b) => ("DesignWare SSI", b.m.clk_hz()),
+                };
+                let (prog, held) = with_bus!(c, b => (b.programmed(), b.held()));
+                azos_drv_sys::kconsoleln!("[SPI] bus {}: {} @ {:#x}, input clock {} Hz", bus, kind,
+                    BASES[bus as usize].load(Ordering::Acquire), clk);
+                if let Some((cs, s)) = prog {
+                    azos_drv_sys::kconsoleln!("[SPI]   cs {}: mode {} {} Hz{}", cs, s.mode, s.hz,
+                        if held == Some(cs) { " (held)" } else { "" });
+                }
+            });
+        }
     }
 }
 
-#[cfg(feature = "vf2")]
-pub use cdns_spi::*;
+#[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
+pub use board::*;
 
 // ── The `Spi` interface (azos_devif::spi) ─────────────────────────────────────
 //
