@@ -59,6 +59,7 @@ pub mod fp;
 pub mod ioport;
 // Per-process PAC keys (aarch64, Kconfig A64_PAUTH_PROC_KEYS).
 pub mod pac;
+#[cfg(feature = "personality-foreign")]
 pub mod foreign;
 pub mod spawn_policy;
 /// Typed pointers into the current task's memory (front uaccess-pin).

@@ -912,6 +912,7 @@ fn publish_filter_word(idx: usize) {
     // A new occupant has not been signalled.
     signal::clear_slot_signalled(idx);
     // A new occupant has registered no foreign entry and has nothing pending.
+    #[cfg(feature = "personality-foreign")]
     crate::foreign::clear_slot(idx);
     // The slot is being filled under POOL_LOCK (or restored before it is
     // published); only its address and one byte are read.
@@ -941,6 +942,7 @@ fn publish_filter_word(idx: usize) {
 /// the slot's own word and this CPU's cached copy together with interrupts
 /// off, so a preemption cannot leave the two disagreeing or write another
 /// CPU's cache after a migration.
+#[cfg(feature = "personality-foreign")]
 pub(crate) fn set_current_foreign_mode(foreign: bool) {
     let irqs = azos_arch::ARCH.disable_all();
     if let Some(idx) = current_slot() {

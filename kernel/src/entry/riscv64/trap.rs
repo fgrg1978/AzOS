@@ -375,9 +375,6 @@ pub(crate) fn handle_exception(frame: &mut TrapFrame) -> usize {
 #[inline(never)]
 pub(crate) fn signal_return(frame: &mut trap::TrapFrame, from_syscall: bool) {
     use azos_linux_abi::signal as sig;
-    if foreign_return(frame) {
-        return;
-    }
     let mut ctx = sig::Context {
         gpr: core::array::from_fn(|i| frame.regs[i] as u64),
         pc: frame.sepc as u64,
@@ -410,52 +407,32 @@ pub(crate) fn signal_return(frame: &mut trap::TrapFrame, from_syscall: bool) {
     }
 }
 
-/// D6, the foreign-ABI family (`azos_abi::foreign`): finish a trap the current
-/// thread's dispatch left pending. A trap in foreign mode is reflected: its
-/// registers go on the user stack and the thread returns to the runtime's
-/// entry with the frame's address in `a0` and `sp`. A `SYS_FOREIGN_RESUME`
-/// restores the registers of the frame it names. Only `x1..x31` and `sepc`
-/// are written: `sstatus` never comes from a user frame.
-// arch-only: riscv64's trap frame; aarch64 and x86_64 build theirs in kernel/src/entry/.
-#[cfg(all(target_arch = "riscv64", feature = "linux-abi"))]
-#[inline(never)]
-fn foreign_return(frame: &mut trap::TrapFrame) -> bool {
-    use azos_abi::foreign::ForeignFrame;
-    use azos_sched::foreign::{self, Pending};
-    match foreign::take_pending() {
-        None => false,
-        Some(Pending::Reflect { num, arg0 }) => {
-            let mut f = ForeignFrame::ZERO;
-            for i in 1..32 {
-                f.gpr[i] = frame.regs[i] as u64;
-            }
-            // `a0` holds the call's result by now, `a7` is as the program left it.
-            f.gpr[10] = arg0;
-            f.gpr[17] = num;
-            // The trap path has already stepped over the `ecall`.
-            f.pc = frame.sepc as u64;
-            match foreign::reflect(&f) {
-                Some((entry, base)) => {
-                    frame.sepc = entry as _;
-                    frame.regs[2] = base as _;
-                    frame.regs[10] = base as _;
-                }
-                // The stack cannot take the frame: a fault's end.
-                None => crate::trap::kernel::kill(azos_abi::exit_note::code::FAULT_SEGV),
-            }
-            true
+/// The foreign-ABI frame of a riscv64 trap (`crate::trap::foreign`): `gpr[n]`
+/// is `xn`. Only `x1..x31` and `sepc` move: `sstatus` never comes from a user
+/// frame.
+#[cfg(feature = "personality-foreign")]
+impl crate::trap::foreign::ForeignRegs for trap::TrapFrame {
+    #[inline(always)]
+    fn save(&self, f: &mut azos_abi::foreign::ForeignFrame) {
+        for i in 1..32 {
+            f.gpr[i] = self.regs[i] as u64;
         }
-        Some(Pending::Resume { frame: at }) => {
-            match foreign::read_frame(at).and_then(foreign::resume) {
-                Some(f) => {
-                    for i in 1..32 {
-                        frame.regs[i] = f.gpr[i] as _;
-                    }
-                    frame.sepc = f.pc as _;
-                }
-                None => crate::trap::kernel::kill(azos_abi::exit_note::code::FAULT_SEGV),
-            }
-            true
+        // The trap path has already stepped over the `ecall`.
+        f.pc = self.sepc as u64;
+    }
+
+    #[inline(always)]
+    fn load(&mut self, f: &azos_abi::foreign::ForeignFrame) {
+        for i in 1..32 {
+            self.regs[i] = f.gpr[i] as _;
         }
+        self.sepc = f.pc as _;
+    }
+
+    #[inline(always)]
+    fn enter_runtime(&mut self, entry: u64, base: u64) {
+        self.sepc = entry as _;
+        self.regs[2] = base as _;
+        self.regs[10] = base as _;
     }
 }

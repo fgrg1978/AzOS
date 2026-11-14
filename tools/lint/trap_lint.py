@@ -16,12 +16,15 @@ ISA's cause decode and its interrupt controller. This lint fails when:
      `kill_current`), the fatal tail (`halt_begin`, `halt_report`,
      `set_panicked`, `motor_cmd_zero`), or the filter and dispatch entry points
      (`syscall_entry_fast`, `syscall_verdict`, `syscall_dispatch_checked`,
-     `fastpath::entry`, `fastpath::wants`);
+     `fastpath::entry`, `fastpath::wants`), or the foreign-ABI family's
+     return work (`foreign_return`, `foreign::take_pending`, `foreign::reflect`,
+     `foreign::resume`): an ISA says where its registers go
+     (`impl ForeignRegs`), `kernel/src/trap/foreign.rs` decides what happens;
   3. a syscall number of `crates/core/abi/src/syscall_nr.rs` has no foundational
      case (a `t[SYS_X as usize] = CASE_*;` row of `SYSCALL_CASE`), or a row
      names a number that does not exist, or a row's case is not one of the two;
   4. one of the host-testable files of the trap layer (`frame.rs`, `syscall.rs`,
-     `fault.rs`, `irq.rs`) names a kernel crate: they may name `core` and
+     `fault.rs`, `irq.rs`, `foreign.rs`) names a kernel crate: they may name `core` and
      `azos_abi` only, so `tests/host/trap-tests` compiles them unchanged. What
      they need of the kernel is a method of a services trait (`frame.rs`),
      implemented once in `kernel.rs`.
@@ -46,14 +49,14 @@ ROOT = os.path.realpath(azos_tools.ROOT)
 PRAGMA = "trap-lint: ok"
 ISAS = ("riscv64", "aarch64", "x86_64")
 SYSCALL_NR = "crates/core/abi/src/syscall_nr.rs"
-HOST_TESTABLE = ("frame.rs", "syscall.rs", "fault.rs", "irq.rs")
+HOST_TESTABLE = ("frame.rs", "syscall.rs", "fault.rs", "irq.rs", "foreign.rs")
 CASES = {"CASE_AUTHORITY", "CASE_BLOCK_WAKE"}
 
 SYS_TOKEN = re.compile(r"\bSYS_(?!NR_RESERVED_UPPER\b)[A-Z0-9_]+\b")
 FAULT_POLICY = re.compile(
     r"\b(handle_cow_fault|handle_demand_fault|task_exit_by_signal|kill_current|halt_begin|halt_report|"
-    r"set_panicked|motor_cmd_zero|syscall_entry_fast|syscall_verdict|syscall_dispatch_checked)\b"
-    r"|\bfastpath::(entry|wants)\b")
+    r"set_panicked|motor_cmd_zero|syscall_entry_fast|syscall_verdict|syscall_dispatch_checked|foreign_return)\b"
+    r"|\bfastpath::(entry|wants)\b|\bforeign::(take_pending|reflect|resume|read_frame)\b")
 KERNEL_CRATE = re.compile(r"\bazos_(?!abi\b)[a-z0-9_]+\s*::")
 
 
@@ -207,6 +210,10 @@ def self_test():
          dict(entry="fn f() { azos_syscall::syscall_entry_fast(1); }\n"), "syscall_entry_fast"),
         ("the fast path in an entry",
          dict(entry="fn f() { azos_syscall::fastpath::entry(1, r); }\n"), "fastpath::entry"),
+        ("the foreign return work in an entry",
+         dict(entry="fn foreign_return(f: &mut F) -> bool { false }\n", isa="x86_64"), "foreign_return"),
+        ("the foreign family's state in an entry",
+         dict(entry="fn f() { let _ = azos_sched::foreign::take_pending(); }\n", isa="aarch64"), "foreign::take_pending"),
         ("a syscall number with no case",
          dict(nr=CLEAN_NR.replace("    t[SYS_BAR as usize] = CASE_BLOCK_WAKE;\n", "")), "SYS_BAR has no foundational case"),
         ("a case row for a number that does not exist",

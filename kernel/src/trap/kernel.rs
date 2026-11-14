@@ -13,11 +13,18 @@ use core::fmt;
 
 use azos_syscall::SyscallEntry;
 
+#[cfg(feature = "personality-foreign")]
+use super::foreign::ForeignRegs;
+/// Without the foreign-ABI family a frame owes it nothing.
+#[cfg(not(feature = "personality-foreign"))]
+pub(crate) trait ForeignRegs {}
+#[cfg(not(feature = "personality-foreign"))]
+impl<T> ForeignRegs for T {}
 use super::frame::{Cow, Demand, Disposition, EntryKind, FaultServices, Frame, IrqServices, SyscallServices};
 use super::irq::Resched;
 
 /// What an ISA adds to [`Frame`] for the kernel-typed half of the trap flow.
-pub(crate) trait ArchFrame: Frame + Sized {
+pub(crate) trait ArchFrame: Frame + ForeignRegs + Sized {
     /// The IPC fast path's view of this frame: arguments in, extra results out,
     /// and the resume stub.
     type Ipc<'a>: azos_syscall::fastpath::IpcRegs
@@ -48,9 +55,8 @@ pub(crate) trait ArchFrame: Frame + Sized {
     /// to install.
     fn exec_enter(&mut self, ctx: &azos_sched::ExecHandoff) -> u64;
     /// Deliver the signals (or apply the `rt_sigreturn`) of the current task
-    /// at its return to user mode, from a syscall or from an interrupt, and
-    /// finish a foreign-ABI trap its dispatch left pending. Out of line and not
-    /// cold: a cold callee reshapes the hot caller.
+    /// at its return to user mode, from a syscall or from an interrupt. Out of
+    /// line and not cold: a cold callee reshapes the hot caller.
     #[cfg(feature = "linux-abi")]
     fn deliver_work(&mut self, from_syscall: bool);
     /// Does `cpu`'s interrupt stack still carry its magic word (riscv64's)?
@@ -181,15 +187,22 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
         frame.exec_enter(&ctx)
     }
 
-    #[cfg(feature = "linux-abi")]
+    #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
     #[inline(always)]
     fn return_work_pending() -> bool {
         azos_sched::scheduler::signal::work_pending()
     }
 
-    #[cfg(feature = "linux-abi")]
+    #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+    /// A foreign-ABI request first: a reflected or resumed thread returns
+    /// to the frame it names, and its signals wait for its next return.
     #[inline(never)]
     fn return_work(frame: &mut F) {
+        #[cfg(feature = "personality-foreign")]
+        if super::foreign::foreign_return::<Kernel, F>(frame) {
+            return;
+        }
+        #[cfg(feature = "linux-abi")]
         frame.deliver_work(true);
     }
 }
@@ -212,7 +225,7 @@ fn dispatch<F: ArchFrame, const TRY_FAST: bool>(frame: &mut F, num: u64, entry: 
     // forks through the same snapshot): any new reader must be added here or
     // it reads zeroes.
     let wants = F::SNAPSHOT_REGS
-        && (azos_syscall::foreign::needs_user_regs(num) || linux_clone(num));
+        && (azos_syscall::dispatch::needs_user_regs(num) || linux_clone(num));
     let [a0, a1, a2, a3, a4, a5] = frame.syscall_args();
     let (pc, sp) = (frame.pc(), frame.user_sp());
     let mut out = azos_syscall::SyscallOut::new();
@@ -223,6 +236,33 @@ fn dispatch<F: ArchFrame, const TRY_FAST: bool>(frame: &mut F, num: u64, entry: 
         frame.write_out(&out.regs);
     }
     result
+}
+
+#[cfg(feature = "personality-foreign")]
+impl super::foreign::ForeignServices for Kernel {
+    #[inline(always)]
+    fn take_pending() -> Option<super::foreign::Pending> {
+        use azos_sched::foreign::Pending as P;
+        use super::foreign::Pending;
+        azos_sched::foreign::take_pending().map(|p| match p {
+            P::Reflect { num, arg0 } => Pending::Reflect { num, arg0 },
+            P::Resume { frame } => Pending::Resume { frame },
+        })
+    }
+
+    #[inline(always)]
+    fn reflect(f: &azos_abi::foreign::ForeignFrame) -> Option<(u64, u64)> {
+        azos_sched::foreign::reflect(f)
+    }
+
+    #[inline(always)]
+    fn resume(at: u64) -> Option<azos_abi::foreign::ForeignFrame> {
+        azos_sched::foreign::read_frame(at).and_then(azos_sched::foreign::resume)
+    }
+
+    fn kill_fault() -> ! {
+        kill(azos_abi::exit_note::code::FAULT_SEGV)
+    }
 }
 
 // ── Faults ──────────────────────────────────────────────────────────────────

@@ -489,7 +489,7 @@ pub fn spawn_path_ex(
             azos_drv_sys::kprintln!(
                 "[SPAWN] tid={} {} hosted by the ring-3 runtime (entry in {:#x}..{:#x})",
                 tid, plan.profile.image,
-                azos_sched::foreign::RUNTIME_BASE, azos_sched::foreign::RUNTIME_LIMIT,
+                azos_abi::foreign::RUNTIME_BASE, azos_abi::foreign::RUNTIME_LIMIT,
             );
         } else if child.is_linux() {
             if !crate::linux::proc_init(tid, plan.topology_key, path) {

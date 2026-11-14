@@ -218,6 +218,9 @@ threads-private-table-canary = []
 # must fail with it. Never in a real build.
 # Kconfig LINUX_ABI: the Linux rows can be spawned and their robust list walked.
 linux-abi = ["dep:azos_linux_abi"]
+# Kconfig PERSONALITY_FOREIGN: `src/foreign.rs`, the per-thread foreign entry, the
+# pending reflect and resume, and the ring-3 runtime's mapping.
+personality-foreign = []
 linux-abi-tag-canary = []
 # Canary: a Linux task's riscv64 FP file and aarch64
 # TPIDR_EL0 are not switched with it. The FP and BusyBox fork rows must fail.

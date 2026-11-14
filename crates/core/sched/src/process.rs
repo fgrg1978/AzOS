@@ -546,6 +546,7 @@ pub fn exec_commit(p: PreparedExec) -> i64 {
     crate::scheduler::set_current_kmem_kib(spec.kmem_kib);
     crate::scheduler::set_current_partition(spec.partition);
     // The old image's foreign-ABI registration goes with it.
+    #[cfg(feature = "personality-foreign")]
     crate::foreign::on_exec();
     // The old image's shared-memory mapping records name page tables that are
     // about to go.
@@ -2392,6 +2393,7 @@ fn fork_hooked_inner(
     // AQ11: Inherit parent's syscall filter — child cannot be less restricted.
     let parent_filter = crate::scheduler::current_syscall_filter();
     crate::scheduler::set_task_syscall_filter(child_idx, parent_filter);
+    #[cfg(feature = "personality-foreign")]
     crate::foreign::inherit_from_current(child_idx);
     crate::prof::add(4, t_ph);
 
@@ -2564,6 +2566,7 @@ pub fn thread_create_impl(
         crate::scheduler::task_stop(child, true, azos_abi::ushell::StopReason::RESOURCE);
     }
     crate::fp::fork_copy(child_idx);
+    #[cfg(feature = "personality-foreign")]
     crate::foreign::inherit_from_current(child_idx);
     // A thread shares its process's address space, so its PAC keys.
     crate::pac::inherit_from_current(child_idx);

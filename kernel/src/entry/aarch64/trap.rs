@@ -598,9 +598,6 @@ fn print_trap(frame: &TrapFrame, what: &str) {
 #[inline(never)]
 fn signal_return(frame: &mut TrapFrame, from_syscall: bool) {
     use azos_linux_abi::signal as sig;
-    if foreign_return(frame) {
-        return;
-    }
     let mut gpr = [0u64; 32];
     gpr[..31].copy_from_slice(&frame.regs[..31]);
     gpr[31] = frame.sp_el0;
@@ -639,51 +636,33 @@ fn signal_return(frame: &mut TrapFrame, from_syscall: bool) {
     }
 }
 
-/// D6, the foreign-ABI family (`azos_abi::foreign`): finish a trap the current
-/// thread's dispatch left pending. A trap in foreign mode is reflected: its
-/// registers go on the user stack and the thread returns to the runtime's
-/// entry with the frame's address in `x0` and `sp`. A `SYS_FOREIGN_RESUME`
-/// restores the registers of the frame it names. `SPSR_EL1` keeps its EL0t
-/// mode and interrupt mask; only N, Z, C and V come from a user frame.
-#[cfg(feature = "linux-abi")]
-#[inline(never)]
-fn foreign_return(frame: &mut TrapFrame) -> bool {
-    use azos_abi::foreign::{ForeignFrame, FLAGS_USER_MASK};
-    use azos_sched::foreign::{self, Pending};
-    match foreign::take_pending() {
-        None => false,
-        Some(Pending::Reflect { num, arg0 }) => {
-            let mut f = ForeignFrame::ZERO;
-            f.gpr[..31].copy_from_slice(&frame.regs[..31]);
-            f.gpr[31] = frame.sp_el0;
-            // `x0` holds the call's result by now, `x8` is as the program left it.
-            f.gpr[0] = arg0;
-            f.gpr[8] = num;
-            // `ELR_EL1` is already past the `svc`.
-            f.pc = frame.elr_el1;
-            f.flags = frame.spsr_el1 & FLAGS_USER_MASK;
-            match foreign::reflect(&f) {
-                Some((entry, base)) => {
-                    frame.elr_el1 = entry;
-                    frame.sp_el0 = base;
-                    frame.regs[0] = base;
-                }
-                // The stack cannot take the frame: a fault's end.
-                None => crate::trap::kernel::kill(azos_abi::exit_note::code::FAULT_SEGV),
-            }
-            true
-        }
-        Some(Pending::Resume { frame: at }) => {
-            match foreign::read_frame(at).and_then(foreign::resume) {
-                Some(f) => {
-                    frame.regs[..31].copy_from_slice(&f.gpr[..31]);
-                    frame.sp_el0 = f.gpr[31];
-                    frame.elr_el1 = f.pc;
-                    frame.spsr_el1 = (frame.spsr_el1 & !FLAGS_USER_MASK) | f.flags;
-                }
-                None => crate::trap::kernel::kill(azos_abi::exit_note::code::FAULT_SEGV),
-            }
-            true
-        }
+/// The foreign-ABI frame of an aarch64 trap (`crate::trap::foreign`): `gpr[n]`
+/// is `xn`, `gpr[31]` is `SP_EL0`. `SPSR_EL1` keeps its EL0t mode and
+/// interrupt mask; only N, Z, C and V move (`FLAGS_USER_MASK`).
+#[cfg(feature = "personality-foreign")]
+impl crate::trap::foreign::ForeignRegs for TrapFrame {
+    #[inline(always)]
+    fn save(&self, f: &mut azos_abi::foreign::ForeignFrame) {
+        f.gpr[..31].copy_from_slice(&self.regs[..31]);
+        f.gpr[31] = self.sp_el0;
+        // `ELR_EL1` is already past the `svc`.
+        f.pc = self.elr_el1;
+        f.flags = self.spsr_el1 & azos_abi::foreign::FLAGS_USER_MASK;
+    }
+
+    #[inline(always)]
+    fn load(&mut self, f: &azos_abi::foreign::ForeignFrame) {
+        use azos_abi::foreign::FLAGS_USER_MASK;
+        self.regs[..31].copy_from_slice(&f.gpr[..31]);
+        self.sp_el0 = f.gpr[31];
+        self.elr_el1 = f.pc;
+        self.spsr_el1 = (self.spsr_el1 & !FLAGS_USER_MASK) | f.flags;
+    }
+
+    #[inline(always)]
+    fn enter_runtime(&mut self, entry: u64, base: u64) {
+        self.elr_el1 = entry;
+        self.sp_el0 = base;
+        self.regs[0] = base;
     }
 }

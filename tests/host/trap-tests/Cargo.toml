@@ -40,8 +40,14 @@ fresh-reset-walks-hook-canary = []
 kmem-default-off-canary = []
 # Mirrors the kernel's `linux-abi` (Kconfig LINUX_ABI): on, because the tests drive the
 # return-to-user work the pulled-in trap code runs for the Linux personality.
-default = ["linux-abi"]
+default = ["linux-abi", "personality-foreign"]
 linux-abi = []
+# Mirrors the kernel's `personality-foreign` (Kconfig PERSONALITY_FOREIGN): on, for the
+# return-to-user work of the foreign-ABI family.
+personality-foreign = []
+# Gate canary (`foreign_tests::a_resume_loads_the_frame_it_names`): a resume
+# validates the frame and never loads it.
+foreign-resume-skips-load-canary = []
 # `budget.rs` (pulled by the mm shim) reads this; never enabled here.
 budget-racy-charge-canary = []
 # The kernel feature the pulled-in trap code gates the boot self-tests on

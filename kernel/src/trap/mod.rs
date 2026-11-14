@@ -6,6 +6,7 @@
 //! | file        | policy                                                                     |
 //! |-------------|----------------------------------------------------------------------------|
 //! | `frame.rs`  | [`Frame`], the common view of a saved frame; the services traits           |
+//! | `foreign.rs`| the foreign-ABI family's reflect and resume at the return to user mode     |
 //! | `syscall.rs`| the syscall flow and its **prologue** (entry counters, pledge, tracepoint) |
 //! | `fault.rs`  | page-fault policy, exception policy, the fatal tail                         |
 //! | `irq.rs`    | the interrupt bracket, the tick's shared work, the reschedule point        |
@@ -20,11 +21,13 @@
 //! `match` on syscall numbers, the page-fault policy, the fatal tail) shows up
 //! there again.
 //!
-//! The first four files name nothing outside `core` and `azos_abi`, so
+//! The first five files name nothing outside `core` and `azos_abi`, so
 //! `tests/host/trap-tests` compiles them unchanged against fake frames.
 
 #[cfg(feature = "crashdump")]
 pub(crate) mod crash;
+#[cfg(feature = "personality-foreign")]
+pub mod foreign;
 pub mod frame;
 pub mod fault;
 pub mod irq;

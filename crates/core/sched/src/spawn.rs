@@ -362,6 +362,7 @@ pub fn spawn_prepare(
     // Kconfig LINUX_RUNTIME: the Linux personality is a ring-3 runtime in the
     // child's own address space (`crate::foreign`), mapped here, after the
     // image; its frames count against the row's budget with the image's.
+    #[cfg(feature = "personality-foreign")]
     let rt_entry = if linux && azos_limits::LINUX_RUNTIME {
         match crate::foreign::attach_runtime(user_pt) {
             Some(a) => {
@@ -377,6 +378,8 @@ pub fn spawn_prepare(
     } else {
         None
     };
+    #[cfg(not(feature = "personality-foreign"))]
+    let rt_entry: Option<u64> = None;
     // The address space exists from here: what the loader left out of the page
     // table (the vDSO) is recorded in it, and every refusal below ends it.
     let Some(space) = azos_mm::aspace::create(user_pt) else {

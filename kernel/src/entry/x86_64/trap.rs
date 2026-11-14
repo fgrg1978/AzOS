@@ -192,16 +192,11 @@ impl ArchFrame for TrapFrame {
         ctx.satp
     }
 
-    /// Only the foreign-ABI work: Linux signal delivery is not here yet (the
-    /// `signal::Context` is aarch64-shaped), and a foreign trap is only ever
-    /// left pending by a syscall's dispatch.
+    /// Nothing yet: Linux signal delivery is not here (the
+    /// `signal::Context` is aarch64-shaped).
     #[cfg(feature = "linux-abi")]
     #[inline(never)]
-    fn deliver_work(&mut self, from_syscall: bool) {
-        if from_syscall {
-            foreign_return(self);
-        }
-    }
+    fn deliver_work(&mut self, _from_syscall: bool) {}
 
     /// The TLB probe's one load (`smokes/tlb_probe.rs`) faulted in the kernel.
     #[cfg(all(feature = "qemu", any(feature = "tlb-smoke", feature = "ktest")))]
@@ -405,72 +400,55 @@ fn native_syscall<const FAST: bool>(frame: &mut TrapFrame) -> u64 {
 /// `azos_abi::foreign::ForeignFrame::gpr` index of each of the trap frame's
 /// registers (`gpr` order, rax..r15 without rsp), in the hardware's
 /// encoding order the ABI documents.
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-foreign")]
 const FOREIGN_GPR: [(usize, usize); gpr::COUNT] = [
     (gpr::RAX, 0), (gpr::RCX, 1), (gpr::RDX, 2), (gpr::RBX, 3), (gpr::RBP, 5), (gpr::RSI, 6),
     (gpr::RDI, 7), (gpr::R8, 8), (gpr::R9, 9), (gpr::R10, 10), (gpr::R11, 11), (gpr::R12, 12),
     (gpr::R13, 13), (gpr::R14, 14), (gpr::R15, 15),
 ];
 /// The foreign frame's index of rsp.
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-foreign")]
 const FOREIGN_RSP: usize = 4;
 
-/// D6, the foreign-ABI family (`azos_abi::foreign`): finish a trap the current
-/// thread's dispatch left pending. A trap in foreign mode is reflected: its
-/// registers go on the user stack (below the red zone) and the thread
-/// returns to the runtime's entry with the frame's address in `rdi` and
-/// `rsp`. A `SYS_FOREIGN_RESUME` restores the registers of the frame it
-/// names. Only the arithmetic flags and the direction flag come from a user
-/// frame (`FLAGS_USER_MASK`): IF, TF, IOPL and the rest stay the kernel's.
-#[cfg(feature = "linux-abi")]
-#[inline(never)]
-fn foreign_return(frame: &mut TrapFrame) {
-    use azos_abi::foreign::{ForeignFrame, FLAGS_USER_MASK};
-    use azos_sched::foreign::{self, Pending};
-    match foreign::take_pending() {
-        None => {}
-        Some(Pending::Reflect { num, arg0 }) => {
-            let mut f = ForeignFrame::ZERO;
-            for (k, i) in FOREIGN_GPR {
-                f.gpr[i] = frame.regs[k];
-            }
-            f.gpr[FOREIGN_RSP] = frame.rsp;
-            // `rax` holds the call's result by now; `rdi` is as the program left it.
-            f.gpr[0] = num;
-            f.gpr[7] = arg0;
-            // `syscall` overwrote rcx and r11 with the return RIP and RFLAGS,
-            // and the lean entry does not save them (its frame slots are an
-            // earlier trap's): report what the hardware left, as a full save.
-            f.gpr[1] = frame.rip;
-            f.gpr[11] = frame.rflags;
-            // `syscall` left RIP past itself.
-            f.pc = frame.rip;
-            f.flags = frame.rflags & FLAGS_USER_MASK;
-            match foreign::reflect(&f) {
-                Some((entry, base)) => {
-                    frame.rip = entry;
-                    frame.rsp = base;
-                    frame.regs[gpr::RDI] = base;
-                }
-                // The stack cannot take the frame: a fault's end.
-                None => crate::trap::kernel::kill(azos_abi::exit_note::code::FAULT_SEGV),
-            }
+/// The foreign-ABI frame of an x86_64 `syscall` (`crate::trap::foreign`).
+/// Only the arithmetic flags and the direction flag move (`FLAGS_USER_MASK`):
+/// IF, TF, IOPL and the rest stay the kernel's.
+#[cfg(feature = "personality-foreign")]
+impl crate::trap::foreign::ForeignRegs for TrapFrame {
+    #[inline(always)]
+    fn save(&self, f: &mut azos_abi::foreign::ForeignFrame) {
+        for (k, i) in FOREIGN_GPR {
+            f.gpr[i] = self.regs[k];
         }
-        Some(Pending::Resume { frame: at }) => {
-            match foreign::read_frame(at).and_then(foreign::resume) {
-                Some(f) => {
-                    for (k, i) in FOREIGN_GPR {
-                        frame.regs[k] = f.gpr[i];
-                    }
-                    frame.rsp = f.gpr[FOREIGN_RSP];
-                    frame.rip = f.pc;
-                    frame.rflags = (frame.rflags & !FLAGS_USER_MASK) | f.flags;
-                    // rcx and r11 are the runtime's: the full return.
-                    frame.vector = super::REBUILT_VECTOR;
-                }
-                None => crate::trap::kernel::kill(azos_abi::exit_note::code::FAULT_SEGV),
-            }
+        f.gpr[FOREIGN_RSP] = self.rsp;
+        // `syscall` overwrote rcx and r11 with the return RIP and RFLAGS,
+        // and the lean entry does not save them (its frame slots are an
+        // earlier trap's): report what the hardware left, as a full save.
+        f.gpr[1] = self.rip;
+        f.gpr[11] = self.rflags;
+        // `syscall` left RIP past itself.
+        f.pc = self.rip;
+        f.flags = self.rflags & azos_abi::foreign::FLAGS_USER_MASK;
+    }
+
+    #[inline(always)]
+    fn load(&mut self, f: &azos_abi::foreign::ForeignFrame) {
+        use azos_abi::foreign::FLAGS_USER_MASK;
+        for (k, i) in FOREIGN_GPR {
+            self.regs[k] = f.gpr[i];
         }
+        self.rsp = f.gpr[FOREIGN_RSP];
+        self.rip = f.pc;
+        self.rflags = (self.rflags & !FLAGS_USER_MASK) | f.flags;
+        // rcx and r11 are the runtime's: the full return.
+        self.vector = super::REBUILT_VECTOR;
+    }
+
+    #[inline(always)]
+    fn enter_runtime(&mut self, entry: u64, base: u64) {
+        self.rip = entry;
+        self.rsp = base;
+        self.regs[gpr::RDI] = base;
     }
 }
 

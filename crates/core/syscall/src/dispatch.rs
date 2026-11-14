@@ -524,11 +524,13 @@ pub fn syscall_verdict(num: u64) -> SyscallEntry {
         azos_sched::filter::FilterVerdict::Audit => {
             crate::handlers::record_seccomp_audit(num as u16);
         }
-        // A Linux task's number is a Linux number. The personality
-        // checks the filter itself, on each native call it reaches. The guard
-        // is a constant: without `LINUX_ABI` this arm is not compiled and the
-        // match keeps its three-way shape (`Linux` is never answered then).
-        azos_sched::filter::FilterVerdict::Linux if azos_limits::LINUX_ABI => {
+        // A Linux task's number is a Linux number, and a foreign-mode
+        // thread's trap is reflected. The personality checks the filter
+        // itself, on each native call it reaches. The guard is a constant:
+        // without `LINUX_ABI` and `PERSONALITY_FOREIGN` this arm is not
+        // compiled and the match keeps its three-way shape (`Linux` is never
+        // answered then).
+        azos_sched::filter::FilterVerdict::Linux if azos_limits::LINUX_ABI || azos_limits::PERSONALITY_FOREIGN => {
             return SyscallEntry::Linux;
         }
         // kill, not `-1` — see
@@ -582,6 +584,14 @@ pub fn syscall_register_only(num: u64) -> SyscallEntry {
     }
 }
 
+/// Does the call `num` read the caller's register file (a fork hands it to its
+/// child)? The trap entries build the snapshot only for these, since it is
+/// costly: [`SYS_FOREIGN_FORK`] is the one native call that needs it.
+#[inline]
+pub fn needs_user_regs(num: u64) -> bool {
+    cfg!(feature = "personality-foreign") && num == SYS_FOREIGN_FORK
+}
+
 /// Second half of a syscall whose [`syscall_entry_fast`] verdict was not
 /// `Done`: the filter has run; this only routes.
 #[allow(clippy::too_many_arguments)]
@@ -596,15 +606,19 @@ pub fn syscall_dispatch_checked(
     crate::kheap_census::enter(num);
     let r = match entry {
         SyscallEntry::Done(r) => r,
-        #[cfg(feature = "linux-abi")]
+        #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
         SyscallEntry::Linux => {
             // A thread that registered a runtime entry has its foreign trap
             // reflected at the return to user mode (`azos_sched::foreign`);
             // anything else is a Linux task of the in-kernel personality.
-            if azos_sched::foreign::any_registered() && azos_sched::foreign::request_reflect(num, a0) {
+            #[cfg(feature = "personality-foreign")]
+            let reflected = azos_sched::foreign::any_registered() && azos_sched::foreign::request_reflect(num, a0);
+            #[cfg(not(feature = "personality-foreign"))]
+            let reflected = false;
+            if reflected {
                 0
             } else {
-                crate::linux::entry(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
+                zero_word_entry(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
             }
         }
         _ => dispatch_slow(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out),
@@ -624,11 +638,57 @@ pub fn syscall_dispatch_out(
     syscall_dispatch_checked(entry, num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
 }
 
+/// A call whose filter word was 0 and that was not reflected: a Linux task's,
+/// or a native call with no word published.
+#[cfg(feature = "linux-abi")]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn zero_word_entry(
+    num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+    sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,
+    out: &mut SyscallOut,
+) -> i64 {
+    crate::linux::entry(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
+}
+
+/// A call whose filter word was 0 and that was not reflected, in a kernel with
+/// no Linux task: a native call, judged by the slot's own filter.
+#[cfg(all(feature = "personality-foreign", not(feature = "linux-abi")))]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn zero_word_entry(
+    num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+    sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,
+    out: &mut SyscallOut,
+) -> i64 {
+    zero_word_native(azos_sched::scheduler::zero_word_native_verdict(num), num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
+}
+
+/// A native call whose filter word was 0: `verdict` is the slot's own
+/// filter's (`zero_word_native_verdict`), `None` for a Linux task, which a
+/// kernel without the personality never has.
+#[cfg(all(feature = "personality-foreign", not(feature = "linux-abi")))]
+#[allow(clippy::too_many_arguments)]
+fn zero_word_native(
+    verdict: Option<azos_sched::filter::FilterVerdict>,
+    num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+    sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,
+    out: &mut SyscallOut,
+) -> i64 {
+    use azos_sched::filter::FilterVerdict;
+    match verdict {
+        Some(FilterVerdict::Allow) | None => {}
+        Some(FilterVerdict::Audit) => crate::handlers::record_seccomp_audit(num as u16),
+        Some(FilterVerdict::Deny | FilterVerdict::Linux) => crate::handlers::seccomp_deny_kill(num),
+    }
+    dispatch_native_checked(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
+}
+
 /// Everything `syscall_dispatch_out` does after the filter check,
 /// for a native call that reached the Linux personality's entry because its
 /// filter word was 0 (no task current, or a word not published). Not on the
 /// native path.
-#[cfg(feature = "linux-abi")]
+#[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_native_checked(
     num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
@@ -973,10 +1033,15 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         SYS_CAP_REVOKE => crate::caps::sys_cap_revoke(a0),
         // a task's dispatch class; RT and DL need a time warrant.
         SYS_SCHEDCTL => crate::schedctl::sys_schedctl(a0, a1, a2, a3, a4, a5),
-        // D6: the foreign-ABI family (`crate::foreign`).
+        // The foreign-ABI family (`crate::foreign`, Kconfig PERSONALITY_FOREIGN).
+        #[cfg(feature = "personality-foreign")]
         SYS_FOREIGN_ENTRY => crate::foreign::sys_foreign_entry(a0, a1),
+        #[cfg(feature = "personality-foreign")]
         SYS_FOREIGN_RESUME => crate::foreign::sys_foreign_resume(a0),
+        #[cfg(feature = "personality-foreign")]
         SYS_FOREIGN_FORK => crate::foreign::sys_foreign_fork(sepc, user_sp, regs),
+        #[cfg(not(feature = "personality-foreign"))]
+        SYS_FOREIGN_ENTRY | SYS_FOREIGN_RESUME | SYS_FOREIGN_FORK => azos_abi::error::Status::Unsupported.to_syscall_ret(),
         SYS_SLEEP_UNTIL => crate::sleep::sys_sleep_until(a0, a1),
 
         // File I/O. A file is opened with `NODE_OPENAT` beneath a `Cap<Dir>`

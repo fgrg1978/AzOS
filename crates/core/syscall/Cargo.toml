@@ -164,6 +164,9 @@ ktest = []
 # Kernel feature `linux-abi` (Kconfig LINUX_ABI): `src/linux.rs`, the Linux personality's
 # translation, and the spawn paths that start a Linux task.
 linux-abi = ["dep:azos_linux_abi", "azos_sched/linux-abi"]
+# Kconfig PERSONALITY_FOREIGN: `src/foreign.rs`, the foreign-ABI family, and the
+# reflect of a foreign-mode trap.
+personality-foreign = ["azos_sched/personality-foreign"]
 # Kconfig PKG_SEC_FLOOR_ENFORCE: the exec check refuses a program of a package
 # installed below its security floor (`exec_grant::floor_check`). Off, the check
 # is not compiled.

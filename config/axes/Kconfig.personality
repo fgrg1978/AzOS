@@ -289,11 +289,39 @@ config LINUX_ABI
       CLONE_VM | CLONE_VFORK child with a stack, requeue and
       priority-inheritance futexes.
 
+config PERSONALITY_FOREIGN
+    # cargo-feature: personality-foreign
+    bool "Foreign-ABI family: a ring-3 runtime hosts another system's calls (provisional)"
+    default y if LINUX_ABI
+    depends on !HWCLASS_EMBEDDED
+    help
+      The three calls of crates/core/abi/src/foreign.rs: SYS_FOREIGN_ENTRY
+      registers a thread's trap entry, SYS_FOREIGN_RESUME hands the thread
+      back to the program it hosts, SYS_FOREIGN_FORK copies a hosting
+      process for a foreign fork. A trap taken in foreign mode is reflected
+      to the entry with the thread's registers on its own stack; the kernel
+      keeps no foreign call number and no foreign state.
+
+      Its users are the hosted Linux personality (LINUX_RUNTIME, which
+      needs it) and any native program that hosts an ABI of its own
+      (abitest's foreign probe). On by default with LINUX_ABI: the images
+      of those configurations are the ones that host a runtime, and the
+      QEMU rows that probe the family run there.
+
+      Off, the three numbers answer Unsupported, the per-thread entry,
+      the pending reflect and resume and the runtime's mapping are not
+      compiled, and the trap return has no foreign work to look for.
+
+      Provisional: whether the hosted or the in-kernel Linux translation
+      is the default per domain is decided by measurement, and if the
+      in-kernel one wins everywhere the family loses its user. Its numbers
+      are not a frozen part of the syscall ABI until then.
+
 config LINUX_RUNTIME
     # cargo-feature: linux-runtime
     bool "Host the Linux personality in a ring-3 runtime (trap reflect)"
     default y if ARCH_X86_64
-    depends on LINUX_ABI && !HWCLASS_EMBEDDED && !AARCH64_PAGE_16K && !AARCH64_PAGE_64K
+    depends on LINUX_ABI && PERSONALITY_FOREIGN && !HWCLASS_EMBEDDED && !AARCH64_PAGE_16K && !AARCH64_PAGE_64K
     help
       A Linux task is hosted by `userspace/lib/linux_rt`, mapped into its
       own address space at spawn (built into the kernel image, so covered

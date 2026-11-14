@@ -4,9 +4,10 @@
 //!
 //! What is real here, compiled from the kernel tree unmodified via `#[path]`:
 //!
-//!   * `kernel/src/trap/{frame,syscall,fault,irq}.rs`: the syscall flow and
-//!     its prologue, the page-fault and exception policy, the fatal tail, the
-//!     interrupt bracket, the tick's shared work and the reschedule gate;
+//!   * `kernel/src/trap/{frame,syscall,fault,irq,foreign}.rs`: the syscall flow
+//!     and its prologue, the page-fault and exception policy, the fatal tail,
+//!     the interrupt bracket, the tick's shared work, the reschedule gate and
+//!     the foreign-ABI family's reflect and resume;
 //!   * `crates/core/sched/src/domain.rs`: the per-Domain entry counters and
 //!     pledge mask the prologue calls;
 //!   * `azos_abi::syscall_nr`: the case of each syscall number.
@@ -42,6 +43,8 @@ mod case_tests;
 mod crashdump_tests;
 #[cfg(test)]
 mod fault_tests;
+#[cfg(all(test, feature = "personality-foreign"))]
+mod foreign_tests;
 #[cfg(test)]
 mod irq_tests;
 #[cfg(test)]

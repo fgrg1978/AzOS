@@ -425,6 +425,9 @@ exit-irq-masked-canary = ["azos_sched/exit-irq-masked-canary"]
 percpu-accessor-race-canary = ["azos_sched/percpu-accessor-race-canary"]
 orphan-late-adopter-canary = ["azos_sched/orphan-late-adopter-canary"]
 foreign-regs-canary = ["azos_sched/foreign-regs-canary"]
+# Canary (trap-tests `foreign_tests`): the trap return validates a resumed frame and
+# never loads it. Never in a real build.
+foreign-resume-skips-load-canary = []
 udp-recv-zero-canary = ["azos_net/udp-recv-zero-canary"]
 hosted-startup-canary = ["azos_syscall/hosted-startup-canary"]
 percpu-hazard-canary = ["azos_sched/percpu-hazard-canary"]
@@ -438,6 +441,9 @@ natfork-template-noseal-canary = ["azos_syscall/natfork-template-noseal-canary"]
 # Kconfig LINUX_ABI: the Linux personality (`azos_syscall::linux`) and everything that
 # calls into it is compiled; without it none of that is in the image.
 linux-abi = ["azos_syscall/linux-abi", "azos_sched/linux-abi", "dep:azos_linux_abi"]
+# Kconfig PERSONALITY_FOREIGN: the foreign-ABI family and the trap return's reflect
+# and resume.
+personality-foreign = ["azos_syscall/personality-foreign", "azos_sched/personality-foreign"]
 # Kconfig LINUX_RUNTIME: the ring-3 runtime that hosts the Linux personality
 # (`userspace/lib/linux_rt`, built to $AZOS_OUT/build/linux_rt.elf) is embedded in the
 # kernel image and mapped into every Linux process at spawn.

@@ -12909,6 +12909,12 @@ host_job host_canary_row "mm: firmware RAM window canary" mm-tests mem-window-sk
 host_job host_canary_row "mm: firmware RAM image canary" mm-tests mem-image-skip-canary fw_ram_window_over_the_image_or_a_claim_without_it_is_refused
 host_job host_group_row "dtb: memory windows" dtb-tests fw_mem_
 host_job host_feature_row "trap: expected kernel fault (model)" trap-tests ktest an_armed_kernel_fault_resumes_at_its_target_once
+# The foreign-ABI family's return work, written once for every ISA
+# (kernel/src/trap/foreign.rs): reflect and resume on a fake frame. The canary
+# validates a resumed frame and never loads it.
+host_job host_group_row "trap: foreign reflect and resume" trap-tests foreign_tests::
+host_job host_canary_row "trap: foreign resume skips the load canary" trap-tests foreign-resume-skips-load-canary \
+    a_resume_loads_the_frame_it_names
 host_job host_feature_row "mm: pt window (model)" mm-tests pt-protection the_store_is_made_inside_the_window_and_the_token_comes_back
 host_job host_feature_row "mm: pt window lost race (model)" mm-tests pt-protection a_lost_race_closes_the_window_and_reports_the_word_found
 host_job host_feature_row "mm: pt window nesting (model)" mm-tests pt-protection windows_nest_and_each_restores_what_it_found
@@ -31104,21 +31110,33 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
     # report symbols (the row's PASS = the check flagged them).
     lo_nm="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-nm"
     lo_re='(^|[^[:alnum:]])(linux|lx)([^[:alnum:]]|_|$)|_(linux|lx)_|azos_(linux|lx)'
-    lo_kernel() { # lo_kernel <rv|arm|x86> <on|off> -> prints the kernel ELF
+    lo_kernel() { # lo_kernel <rv|arm|x86> <on|off|foff|fonly> -> prints the kernel ELF
+        # foff: Linux on, PERSONALITY_FOREIGN off; fonly: Linux off, PERSONALITY_FOREIGN on.
         local isa="$1" mode="$2" dir base cfg tmp elf
         dir="$AZOS_OUT/target/linux-$mode-$isa"
         case "$isa" in rv) base="$PRIMARY_CONFIG" ;; arm) base="$AARCH64_CONFIG" ;; *) base="$REPO_ROOT/config/defconfigs/${GATE_DEFC_X86}.config" ;; esac
         mkdir -p "$dir"; cfg="$dir/linux.config"; tmp="$(mktemp -d)"
-        if [ "$mode" = off ]; then
+        case "$mode" in
+        off|fonly)
             sed -e 's/^CONFIG_LINUX_ABI=y$/# CONFIG_LINUX_ABI is not set/' -e '/^CONFIG_LINUX_RUNTIME=y$/d' \
                 -e 's/^CONFIG_USERLAND_BOTH=y$/CONFIG_USERLAND_NATIVE=y/' "$base" >"$tmp/c.config"
-        else
+            [ "$mode" = fonly ] && printf 'CONFIG_PERSONALITY_FOREIGN=y\n' >>"$tmp/c.config" ;;
+        foff)
+            sed -e '/^CONFIG_LINUX_RUNTIME=y$/d' "$base" >"$tmp/c.config"
+            printf '# CONFIG_PERSONALITY_FOREIGN is not set\n' >>"$tmp/c.config" ;;
+        *)
             cp "$base" "$tmp/c.config"
-            [ "$isa" = x86 ] && printf 'CONFIG_LINUX_RUNTIME=y\n' >>"$tmp/c.config"
-        fi
+            [ "$isa" = x86 ] && printf 'CONFIG_LINUX_RUNTIME=y\n' >>"$tmp/c.config" ;;
+        esac
         (cd "$REPO_ROOT" && KCONFIG_CONFIG="$tmp/c.config" python3 -m olddefconfig >/dev/null 2>&1) || { rm -rf "$tmp"; return; }
-        if [ "$mode" = off ]; then grep -q '^CONFIG_LINUX_ABI=y$' "$tmp/c.config" && { rm -rf "$tmp"; return; }
-        else grep -q '^CONFIG_LINUX_ABI=y$' "$tmp/c.config" || { rm -rf "$tmp"; return; }; fi
+        case "$mode" in
+        off|fonly) grep -q '^CONFIG_LINUX_ABI=y$' "$tmp/c.config" && { rm -rf "$tmp"; return; } ;;
+        *) grep -q '^CONFIG_LINUX_ABI=y$' "$tmp/c.config" || { rm -rf "$tmp"; return; } ;;
+        esac
+        case "$mode" in
+        on|fonly) grep -q '^CONFIG_PERSONALITY_FOREIGN=y$' "$tmp/c.config" || { rm -rf "$tmp"; return; } ;;
+        *) grep -q '^CONFIG_PERSONALITY_FOREIGN=y$' "$tmp/c.config" && { rm -rf "$tmp"; return; } ;;
+        esac
         cmp -s "$tmp/c.config" "$cfg" || cp "$tmp/c.config" "$cfg"
         rm -rf "$tmp"
         case "$isa" in
@@ -31173,6 +31191,43 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
     for lo_isa in rv arm x86; do
         host_job linux_off_row "linux off: no Linux code, no BusyBox ($lo_isa)" "$lo_isa" PASS
         host_job linux_off_row "linux off: canary, the Linux kernel is flagged ($lo_isa)" "$lo_isa" FAIL
+    done
+
+    # ── The foreign-ABI family on its own (Kconfig PERSONALITY_FOREIGN) ────
+    #
+    # PERSONALITY_FOREIGN is its own option, not a part of LINUX_ABI: Linux on
+    # with it off links no `foreign::` symbol of the kernel's (the family's
+    # calls, the per-thread entry, the trap return's reflect and resume) and
+    # keeps every Linux one; Linux off with it on keeps the family and links no
+    # Linux symbol. Each query is first run on the default Linux-ON kernel
+    # (both on), where it must find both kinds. The canary row runs the
+    # foreign-off check on that kernel and must flag it.
+    fo_re='azos_sched::foreign::|azos_syscall::foreign::|::foreign_return'
+    foreign_off_row() { # foreign_off_row <label> <rv|arm|x86> <foff|fonly|FAIL>
+        local label="$1" isa="$2" mode="$3" on_elf elf nf nl
+        printf "  %-26s" "${label}..."
+        on_elf="$(lo_kernel "$isa" on)"
+        [ -n "$on_elf" ] || { bad; echo "      the Linux-ON kernel did not build (log: $AZOS_OUT/target/linux-on-$isa/build.log)"; return; }
+        nf="$("$lo_nm" -C "$on_elf" 2>/dev/null | grep -cE "$fo_re")"
+        nl="$("$lo_nm" -C "$on_elf" 2>/dev/null | grep -cE "$lo_re")"
+        if [ "${nf:-0}" -eq 0 ] || [ "${nl:-0}" -eq 0 ]; then
+            bad; echo "      the Linux-ON kernel has $nf foreign and $nl Linux symbols: a query is blind"; return
+        fi
+        if [ "$mode" = FAIL ]; then ok; return; fi
+        elf="$(lo_kernel "$isa" "$mode")"
+        [ -n "$elf" ] || { bad; echo "      the $mode kernel did not build (log: $AZOS_OUT/target/linux-$mode-$isa/build.log)"; return; }
+        nf="$("$lo_nm" -C "$elf" 2>/dev/null | grep -cE "$fo_re")"
+        nl="$("$lo_nm" -C "$elf" 2>/dev/null | grep -cE "$lo_re")"
+        case "$mode" in
+        foff) [ "${nf:-0}" -eq 0 ] && [ "${nl:-0}" -ne 0 ] || { bad; echo "      foreign off, Linux on: $nf foreign and $nl Linux symbols ($elf)"; return; } ;;
+        fonly) [ "${nf:-0}" -ne 0 ] && [ "${nl:-0}" -eq 0 ] || { bad; echo "      foreign on, Linux off: $nf foreign and $nl Linux symbols ($elf)"; return; } ;;
+        esac
+        ok
+    }
+    for lo_isa in rv arm x86; do
+        host_job foreign_off_row "foreign off: Linux without the family ($lo_isa)" "$lo_isa" foff
+        host_job foreign_off_row "foreign on: the family without Linux ($lo_isa)" "$lo_isa" fonly
+        host_job foreign_off_row "foreign off: canary, the default kernel is flagged ($lo_isa)" "$lo_isa" FAIL
     done
 
     # ── Energy-aware scheduling, stages E0-E2 ─────

@@ -10,6 +10,10 @@ const _: () = assert!(
     cfg!(feature = "linux-abi") == azos_limits::LINUX_ABI,
     "cargo feature `linux-abi` and Kconfig LINUX_ABI disagree: build through tools/build/kconfig_to_cargo.py"
 );
+const _: () = assert!(
+    cfg!(feature = "personality-foreign") == azos_limits::PERSONALITY_FOREIGN,
+    "cargo feature `personality-foreign` and Kconfig PERSONALITY_FOREIGN disagree: build through tools/build/kconfig_to_cargo.py"
+);
 
 pub mod file_ops;
 pub mod file_map;
@@ -80,6 +84,7 @@ pub mod exec_grant;
 // The Linux personality's translation (Kconfig `LINUX_ABI`).
 #[cfg(feature = "linux-abi")]
 pub mod linux;
+#[cfg(feature = "personality-foreign")]
 pub mod foreign;
 /// D6: `SYS_INVOKE`, the operations on a handle.
 pub mod invoke;

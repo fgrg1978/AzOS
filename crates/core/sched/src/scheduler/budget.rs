@@ -1324,12 +1324,12 @@ pub fn current_syscall_verdict(num: u64) -> crate::filter::FilterVerdict {
         // and the `TASKS` base — 8 instructions on every syscall in the system,
         // to recompute a value that only changes when the running task does.
         if filter == 0 {
-            // A Linux task's word is 0. `Linux` sends the call to
-            // the personality's entry, which tells a Linux task from the
-            // other 0-word cases (`zero_word_native_verdict`) out of line, so
-            // the native path keeps its shape. Without `LINUX_ABI`, Allow as
-            // before.
-            return if azos_limits::LINUX_ABI {
+            // A Linux task's word is 0, and so is a foreign-mode thread's.
+            // `Linux` sends the call to the personality's entry, which tells
+            // those from the other 0-word cases (`zero_word_native_verdict`)
+            // out of line, so the native path keeps its shape. Without
+            // `LINUX_ABI` and `PERSONALITY_FOREIGN`, Allow as before.
+            return if azos_limits::LINUX_ABI || azos_limits::PERSONALITY_FOREIGN {
                 crate::filter::FilterVerdict::Linux
             } else {
                 crate::filter::FilterVerdict::Allow
