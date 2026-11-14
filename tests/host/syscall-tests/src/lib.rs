@@ -119,7 +119,7 @@ pub mod ioring_ops;
 
 // The motor-commander table the `Motor` interface notes into,
 // the real file. At the crate root, where the kernel's `lib.rs` declares it.
-#[path = "../../../../crates/core/syscall/src/motor_commander.rs"]
+#[path = "../../../../crates/core/devhost/src/motor_commander.rs"]
 pub mod motor_commander;
 
 // The `LinkKey` server. At the crate root, same reason as
@@ -217,12 +217,12 @@ pub mod families;
 #[path = "../../../../crates/core/devhost/src/devices.rs"]
 pub mod devices;
 // D6 part A: the `Motor` interface, the real file.
-#[path = "../../../../crates/core/syscall/src/motor_host.rs"]
+#[path = "../../../../crates/core/devhost/src/motor_host.rs"]
 pub mod motor_host;
 // The `Authority` interface, the real file.
 #[path = "../../../../crates/core/devhost/src/authority_host.rs"]
 pub mod authority_host;
-#[path = "../../../../crates/core/syscall/src/sensor_host.rs"]
+#[path = "../../../../crates/core/devhost/src/sensor_host.rs"]
 pub mod sensor_host;
 // The stand-in for the robot crates that `use-robot` off selects (generic image).
 #[cfg(not(feature = "use-robot"))]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The per-task vDSO page (`DOMAIN_VDSO_MAP` 594,
-//! the sensor bind of the `Sensor` interface) and its timer-interrupt
+//! The per-task vDSO page (`DOMAIN_VDSO_MAP` 594; the `Sensor` interface's
+//! bind is `azos_devhost::sensor_host`'s) and its timer-interrupt
 //! publisher; and the native futex calls (`SYS_FUTEX_WAIT`, `SYS_FUTEX_WAKE`).
 //!
 //! The page itself, its layout and its scoping rules are in
@@ -37,19 +37,11 @@ pub fn tick_interval(hart: usize, now: u64) -> u64 {
     if last == 0 || now < last { 0 } else { now - last }
 }
 
-/// The sensor types the timer interrupt can sample: the two whose source is
-/// a pair of lock-free atomics (`azos_robot::{encoder_read, odom_get}`).
-/// Every other type is read over I2C/UART/CSI by its syscall and cannot be
-/// read from an interrupt; its slot is never published.
-fn isr_sampled(t: u32) -> bool {
-    matches!(t, ENCODER | ODOM)
-}
-
 /// Fill `buf` with sensor type `t` in the `Sensor` interface's record format,
 /// from interrupt context, with its acquisition time (vDSO-clock ns, the stamp
 /// the interface reports for the same read: the encoder counters are
 /// read here, so their stamp is this read; odometry carries `odom_task`'s).
-/// `None` for a type [`isr_sampled`] refuses.
+/// `None` for a type `sensor_host::isr_sampled` refuses.
 fn sample_isr(t: u32, buf: &mut [u8; azos_mm::vdso::VDSO_SENSOR_DATA_MAX]) -> Option<(usize, u64)> {
     let ((a, b), acq) = match t {
         ENCODER => azos_robot::encoder_read_stamped(),
@@ -136,21 +128,6 @@ pub fn release_task_page(tid: u32) {
     if let Some((phys, va)) = azos_mm::vdso::task_page_take_va(f.idx, tid) {
         crate::phys_map::unmap_user(va, phys, 1);
     }
-}
-
-/// Publish sensor type `t` into the caller's page (the `Sensor` interface's
-/// `bind_vdso`; the capability question is the server's). `Ok(true)` when the
-/// type is published at every timer interrupt, `Ok(false)` when it is bound
-/// but has no interrupt-safe source (its slot stays unpublished), `Err` when
-/// the caller has not mapped its page (`NotFound`) or is no task (`Invalid`).
-pub fn bind_sensor(tid: u32, t: u32) -> Result<bool, Status> {
-    let Some(f) = azos_sched::scheduler::current_task_vdso_facts() else {
-        return Err(Status::Invalid);
-    };
-    if !azos_mm::vdso::task_page_bind_sensor(f.idx, tid, t) {
-        return Err(Status::NotFound);
-    }
-    Ok(isr_sampled(t))
 }
 
 // ── Futex words ─────────────────────────────────────────────────────────────

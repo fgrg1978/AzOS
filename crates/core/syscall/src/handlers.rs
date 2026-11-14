@@ -88,45 +88,10 @@ pub fn set_cap_deny_recorder(f: fn(kind_code: u8, target: u32, need_write: bool)
     CAP_DENY_RECORDER.set(f);
 }
 
-azos_common::ro_hook! {
-    /// Where a ring-3 emergency stop is carried out, installed by the kernel at
-    /// boot.
-    ///
-    /// Same seam and the same reason as `CAP_DENY_RECORDER` above: latching the
-    /// e-stop lives in `crates/domains/robot/behavior`, disarming the ESC in `crates/drivers/rc-esc`,
-    /// and the durable record in the flight recorder — all above this crate in the
-    /// graph, so the kernel is the one place that can see both sides.
-    ///
-    /// **`None` fails CLOSED here, not silently.** A missing denial recorder costs
-    /// a log line; a missing e-stop handler would mean returning success for an
-    /// emergency that nothing carried out, which is the worst answer this call can
-    /// give. `MotorServer::estop` reports the failure to the caller instead.
-    static ESTOP_HANDLER: fn();
-}
-/// Install the emergency-stop handler. Called once at boot.
-pub fn set_estop_handler(f: fn()) {
-    ESTOP_HANDLER.set(f);
-}
-
-/// Test-only: forget the installed handler.
+/// The emergency-stop handler is the `Motor` interface's (`azos_devhost::motor_host`).
+pub use azos_devhost::motor_host::set_estop_handler;
 #[cfg(test)]
-pub fn __estop_handler_clear_for_tests() {
-    ESTOP_HANDLER.clear_for_tests();
-}
-
-/// Run the installed emergency-stop handler (the `Motor` interface's `estop`,
-/// after its authority check). `false` when none is installed: the stop was
-/// not carried out, and the caller must say so.
-pub(crate) fn run_estop_handler() -> bool {
-    let h = ESTOP_HANDLER.get();
-    match h {
-        Some(f) => {
-            f();
-            true
-        }
-        None => false,
-    }
-}
+pub use azos_devhost::motor_host::__estop_handler_clear_for_tests;
 
 /// Report one denial.
 ///

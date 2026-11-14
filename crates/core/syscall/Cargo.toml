@@ -127,8 +127,9 @@ cap-denial-needs-recorder-canary = []
 # executable space leaves no decision record.
 module-refusal-silent-canary = []
 # Gate canary (syscall-tests `motor_guards`): `khost::admit` does not compare the
-# device generation stamped in the capability with the device's current one.
-device-gen-unchecked-canary = []
+# device generation stamped in the capability with the device's current one,
+# nor does the motor host's effect gate (`azos_devhost::motor_host`).
+device-gen-unchecked-canary = ["azos_devhost/device-gen-unchecked-canary"]
 # Gate canary (syscall-tests `motor_guards`): `khost::admit` refuses every op
 # through a stale device capability, a stop included.
 device-gen-stop-refused-canary = []
@@ -301,22 +302,6 @@ ipc-late-canary = []
 # Hosted/kernel calls go through the refusing chain rule (a stop under an expired
 # ceiling is refused): `a_hosted_or_kernel_call_is_never_refused_by_the_chain` goes red.
 ipc-hosted-chain-canary = []
-# Gate canaries, never in a real build (R6): a held drive is replayed at commit
-# without asking whether the machine is halted; a stop is held like any drive.
-# The host tests `an_estop_between_hold_and_commit_...` and
-# `a_stop_is_carried_out_at_once_and_never_held` must go red.
-spec-replay-halted-canary = []
-spec-hold-stop-canary = []
-spec-end-any-wheel-canary = []
-spec-replay-holder-canary = []
-# Gate canary, never in a real build: `Sensor::bind_vdso` binds a robot sensor
-# on an image built without the Robot domain, so the timer interrupt publishes a
-# zero slot. The host test `a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain`,
-# run without `use-robot`, must go red.
-vdso-bind-canary = []
-# Gate canary, never in a real build: `drivetrain_command` leaves a stop half
-# unapplied when its partner wheel is refused.
-drivetrain-half-canary = []
 # Gate canary, never in a real build: the `linkkey` ops hand out the board key
 # itself instead of the link's derived statics (`link_key.rs`). The host test
 # `a_holder_of_read_gets_the_links_statics_and_not_the_board_key` must go red.
@@ -363,9 +348,6 @@ module-token-leak-canary = ["lx-loader"]
 # Host canary, never in a real build: a module name with no row in the digest
 # table is admitted (`tests/host/syscall-tests`, `module_tokens::verdict`).
 module-unlisted-canary = ["lx-loader"]
-# Gate canary: a dead commander's wheels are taken off the table and
-# never stopped (ktest `motor_commander_exit_stops_its_wheels`).
-commander-exit-nostop-canary = []
 # Fast-IPC path trace. Off by default: it prints on every CALL/ACCEPT/REPLY,
 # and a UART `write` costs ~160 us per 64 bytes under QEMU, so turning it on
 # completely changes the timing under investigation.
@@ -420,21 +402,6 @@ digest-recheck-canary = []
 digest-removable-trusted-canary = []
 # image_cache: `forget_fs` drops nothing.
 image-forget-noop-canary = []
-# Marker inside `MotorServer::speed`, for scenarios that must prove ring 3
-# COMMANDED the motors rather than merely reached the code.
-#
-# It has to live in this crate and behind its own feature. The reflex scenario
-# asserted only that the daemon logged, and stubbing this handler to actuate
-# nothing left it GREEN (measured). A marker at the actuation gate
-# was tried the same day and removed: `rt_motor_task` writes the motors every
-# control tick, so the print fired ~2300 times per boot either way — 2328
-# baseline vs 2308 stubbed. A check on that would always pass, which is worse
-# than no check because it reads as coverage.
-#
-# This handler is reachable ONLY by `ecall`: no kernel task calls it. That is
-# what makes the marker attribute an actuation to ring 3 and never to the
-# kernel's own path, which publishes through a channel.
-actuation-smoke = []
 # The Robot application domain: the motor and robot-sensor syscalls
 # reach the real robot crates. Off, they reach `src/no_robot.rs` (no motor,
 # no IMU/GPS) and the robot crates are not linked. The kernel's own

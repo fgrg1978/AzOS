@@ -55,6 +55,13 @@ pub mod frame_host;
 pub mod display;
 /// The envelope rule of the effects a task asks for (`mic`, `cam`).
 pub mod effect;
+/// The `Sensor` interface the kernel hosts, and its vDSO bind.
+pub mod sensor_host;
+/// The `Motor` interface the kernel hosts: one wheel and the drivetrain's PID
+/// loop, through the effect gate; and the e-stop handler it runs.
+pub mod motor_host;
+/// Which ring-3 task commands each wheel; its exit stops them.
+pub mod motor_commander;
 /// Without the Robot domain: what the device hosts see in place of the robot
 /// crates.
 #[cfg(not(feature = "use-robot"))]

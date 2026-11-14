@@ -56,9 +56,9 @@ pub mod foreign_fork;
 /// The native thread calls (620..=623).
 pub mod threads;
 pub mod topo_sched;
-pub mod motor_host;
+pub use azos_devhost::motor_host;
 pub use azos_devhost::authority_host;
-pub mod sensor_host;
+pub use azos_devhost::sensor_host;
 pub use azos_devhost::block_host;
 pub mod link_key;
 pub mod entropy;
@@ -134,7 +134,7 @@ pub mod ipc_deadline;
 pub mod kcall;
 pub mod schedctl;
 /// Which ring-3 task commands each wheel; its exit stops them.
-pub mod motor_commander;
+pub use azos_devhost::motor_commander;
 #[cfg(feature = "lx-loader")]
 pub mod module_ops;
 /// The module window: exact placement for a Linux driver server's modules.

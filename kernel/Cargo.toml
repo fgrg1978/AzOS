@@ -391,7 +391,7 @@ qos-armed-at-canary = ["azos_sched/qos-armed-at-canary"]
 futex-wake-noop-canary = ["azos_sched/futex-wake-noop-canary"]
 threads-no-cleartid-canary = ["azos_sched/threads-no-cleartid-canary"]
 leader-cleartid-canary = ["azos_sched/leader-cleartid-canary"]
-commander-exit-nostop-canary = ["azos_syscall/commander-exit-nostop-canary"]
+commander-exit-nostop-canary = ["azos_devhost/commander-exit-nostop-canary"]
 # ktest `ram_fs_bound_refuses`: a full tmpfs entry table does not refuse (`crates/fs/Cargo.toml`).
 tmpfs-bound-canary = ["azos_fs/tmpfs-bound-canary"]
 threads-tls-canary = ["azos_sched/threads-tls-canary"]
@@ -929,7 +929,7 @@ disk-part-row = ["qemu", "use-robot", "azos_topology/disk-part-row"]
 # because the assertion is on the kernel's own wheel writes.
 estop-gpio-smoke = ["qemu", "actuation-smoke"]
 # Fast-IPC path trace (diagnostic; see crates/core/syscall/Cargo.toml).
-actuation-smoke = ["qemu", "use-robot", "azos_syscall/actuation-smoke", "azos_safety_core?/actuation-smoke"]
+actuation-smoke = ["qemu", "use-robot", "azos_devhost/actuation-smoke", "azos_safety_core?/actuation-smoke"]
 # gate-skip-smoke: canary for Q1.4's fail-closed default —
 # `azos_safety_core::actuation::install()` does not install the motor
 # gate, so `motor_set_reporting` must clamp every duty to 0. Never in the

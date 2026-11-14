@@ -59,7 +59,7 @@ use azos_devif::{key, outcome, Out};
 use azos_robot::{motor_halted, motor_release, motor_safe_state, motor_set_reporting, motor_stop_reporting, MotorDir, MOTOR_REFUSED_HALTED};
 
 
-use crate::khost::Caller;
+use crate::caller::Caller;
 
 /// What a motor op declares about its timing and its wheel's inverse ops
 /// (the gate's `Timing`; this crate cannot name the actuation crate). The
@@ -471,7 +471,7 @@ fn effect_authority(e: &MotorEffect) -> Result<(), Unissued> {
     let checked = azos_ipc::cap_store::read_table(e.tid, |t| {
         if !e.toward_safe
             && !cfg!(feature = "device-gen-unchecked-canary")
-            && t.ext_of(h).is_some_and(|x| crate::khost::device_moved(azos_devif::key::MOTOR, &x))
+            && t.ext_of(h).is_some_and(|x| crate::caller::device_moved(azos_devif::key::MOTOR, &x))
         {
             return Err(azos_ipc::cap::CapError::Stale);
         }
@@ -479,7 +479,7 @@ fn effect_authority(e: &MotorEffect) -> Result<(), Unissued> {
     });
     match checked {
         Some(Err(azos_ipc::cap::CapError::Stale)) => {
-            crate::handlers::note_typed_denial_for(e.tid, azos_abi::cap::ty::ENDPOINT, azos_ipc::cap::CapError::Stale);
+            crate::denial::note(e.tid, azos_abi::cap::ty::ENDPOINT, azos_ipc::cap::CapError::Stale);
             Err(Unissued::Refused)
         }
         Some(Err(_)) => Err(Unissued::Refused),
@@ -599,7 +599,7 @@ pub fn drivetrain_command_via(left: i32, right: i32, tid: u32, ep: u32) -> Resul
 /// May an io_ring pass serve a `Motor` call? A wheel is a PWM duty and the
 /// board's direction pins, register writes on every backend
 /// (`pwm::write_may_sleep`; the board's GPIO controller does not sleep).
-pub(crate) fn ring_served(badge: u32) -> bool {
+pub fn ring_served(badge: u32) -> bool {
     crate::devices::pwm_ring_served(badge)
 }
 
@@ -623,7 +623,7 @@ fn outcome_of(rc: i32) -> u32 {
 /// rule's refusal as the contained-write errno, anything else as it came.
 #[cfg(feature = "actuation-smoke")]
 fn marker_rc(rc: i32) -> i64 {
-    if rc == MOTOR_REFUSED_HALTED { crate::handlers::E_CONTAINED } else { rc as i64 }
+    if rc == MOTOR_REFUSED_HALTED { azos_abi::error::Status::Again.to_syscall_ret() } else { rc as i64 }
 }
 
 fn direction_of(dir: u32) -> Option<MotorDir> {
@@ -977,10 +977,57 @@ impl azos_devif::Motor for MotorServer {
         }
         // A missing handler fails CLOSED: success for an emergency nothing
         // carried out is not an answer.
-        if crate::handlers::run_estop_handler() {
+        if run_estop_handler() {
             Out::ok(())
         } else {
             Out::err(outcome::FAULT)
         }
     }
 }
+
+// ── The e-stop ──────────────────────────────────────────────────────────────
+
+azos_common::ro_hook! {
+    /// Where a ring-3 emergency stop is carried out, installed by the kernel at
+    /// boot.
+    ///
+    /// Same seam and the same reason as the dispatcher's capability-denial
+    /// recorder (`handlers::set_cap_deny_recorder`): latching the
+    /// e-stop lives in `crates/domains/robot/behavior`, disarming the ESC in `crates/drivers/rc-esc`,
+    /// and the durable record in the flight recorder — all above this crate in the
+    /// graph, so the kernel is the one place that can see both sides.
+    ///
+    /// **`None` fails CLOSED here, not silently.** A missing denial recorder costs
+    /// a log line; a missing e-stop handler would mean returning success for an
+    /// emergency that nothing carried out, which is the worst answer this call can
+    /// give. `MotorServer::estop` reports the failure to the caller instead.
+    static ESTOP_HANDLER: fn();
+}
+/// Install the emergency-stop handler. Called once at boot.
+pub fn set_estop_handler(f: fn()) {
+    ESTOP_HANDLER.set(f);
+}
+
+/// Test-only: forget the installed handler.
+#[cfg(test)]
+pub fn __estop_handler_clear_for_tests() {
+    ESTOP_HANDLER.clear_for_tests();
+}
+
+/// Run the installed emergency-stop handler (the `Motor` interface's `estop`,
+/// after its authority check). `false` when none is installed: the stop was
+/// not carried out, and the caller must say so.
+fn run_estop_handler() -> bool {
+    let h = ESTOP_HANDLER.get();
+    match h {
+        Some(f) => {
+            f();
+            true
+        }
+        None => false,
+    }
+}
+
+/// The row of `Motor` in the kernel's endpoint table.
+pub const ROW: crate::row::Hosted =
+    crate::hosted!(ring = ring_served; azos_devif::key::MOTOR, azos_devif::MotorIdl, MotorServer);

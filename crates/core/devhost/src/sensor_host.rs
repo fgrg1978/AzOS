@@ -20,13 +20,16 @@ use azos_devif::sensor::{Sample, TYPES};
 use azos_devif::{outcome, Out};
 use azos_drv_base::sensors::{self, ReadError};
 
-use crate::khost::Caller;
+use azos_abi::error::Status;
+use azos_abi::sensor_sample::instance::{ENCODER, ODOM};
+
+use crate::caller::Caller;
 
 /// May an io_ring pass serve a `Sensor` call on the instance `badge` names?
 /// Its source says: a stream is a copy of what a producer published; a chip
 /// says whether its read may sleep (the power monitor's I2C or ring-3 host).
 /// An instance that is not registered is refused by the server without a read.
-pub(crate) fn ring_served(badge: u32) -> bool {
+pub fn ring_served(badge: u32) -> bool {
     sensors::get(badge).is_none_or(|s| !s.may_sleep())
 }
 
@@ -61,9 +64,36 @@ impl azos_devif::Sensor for SensorServer {
         if !cfg!(feature = "vdso-bind-canary") && sensors::get(self.0.badge).is_none() {
             return Out::err(outcome::NOT_READY);
         }
-        match crate::vdso_notify::bind_sensor(self.0.tid, self.0.badge) {
+        match bind_sensor(self.0.tid, self.0.badge) {
             Ok(published) => Out::ok(published),
             Err(_) => Out::err(outcome::NOT_READY),
         }
     }
 }
+
+/// The sensor types the timer interrupt can sample: the two whose source is
+/// a pair of lock-free atomics (`azos_robot::{encoder_read, odom_get}`).
+/// Every other type is read over I2C/UART/CSI by its syscall and cannot be
+/// read from an interrupt; its slot is never published.
+pub fn isr_sampled(t: u32) -> bool {
+    matches!(t, ENCODER | ODOM)
+}
+
+/// Publish sensor type `t` into the caller's page (the `Sensor` interface's
+/// `bind_vdso`; the capability question is the server's). `Ok(true)` when the
+/// type is published at every timer interrupt, `Ok(false)` when it is bound
+/// but has no interrupt-safe source (its slot stays unpublished), `Err` when
+/// the caller has not mapped its page (`NotFound`) or is no task (`Invalid`).
+pub fn bind_sensor(tid: u32, t: u32) -> Result<bool, Status> {
+    let Some(f) = azos_sched::scheduler::current_task_vdso_facts() else {
+        return Err(Status::Invalid);
+    };
+    if !azos_mm::vdso::task_page_bind_sensor(f.idx, tid, t) {
+        return Err(Status::NotFound);
+    }
+    Ok(isr_sampled(t))
+}
+
+/// The row of `Sensor` in the kernel's endpoint table.
+pub const ROW: crate::row::Hosted =
+    crate::hosted!(ring = ring_served; azos_devif::key::SENSOR, azos_devif::SensorIdl, SensorServer);

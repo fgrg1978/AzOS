@@ -28,6 +28,7 @@ azos_sched = { workspace = true }
 azos_sync = { workspace = true }
 # The device hosts' buses, controllers, queues and limits.
 azos_config = { workspace = true }
+azos_drv_base = { workspace = true }
 azos_drv_bus = { workspace = true }
 azos_drv_gpio = { workspace = true }
 azos_limits = { workspace = true }
@@ -108,3 +109,41 @@ effect-default-allow-canary = []
 frame-effect-ignored-canary = []
 frame-unrecorded-canary = []
 frame-first-read-always-canary = []
+# Gate canary (syscall-tests `motor_guards`): the motor host's effect gate does
+# not compare the device generation stamped in the capability (forwarded from
+# azos_syscall's, which `khost::admit` reads too).
+device-gen-unchecked-canary = []
+# Gate canaries, never in a real build (R6): a held drive is replayed at commit
+# without asking whether the machine is halted; a stop is held like any drive.
+# The host tests `an_estop_between_hold_and_commit_...` and
+# `a_stop_is_carried_out_at_once_and_never_held` must go red.
+spec-replay-halted-canary = []
+spec-hold-stop-canary = []
+spec-end-any-wheel-canary = []
+spec-replay-holder-canary = []
+# Gate canary, never in a real build: `Sensor::bind_vdso` binds a robot sensor
+# on an image built without the Robot domain, so the timer interrupt publishes a
+# zero slot. The host test `a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain`,
+# run without `use-robot`, must go red.
+vdso-bind-canary = []
+# Gate canary, never in a real build: `drivetrain_command` leaves a stop half
+# unapplied when its partner wheel is refused.
+drivetrain-half-canary = []
+# Gate canary: a dead commander's wheels are taken off the table and
+# never stopped (ktest `motor_commander_exit_stops_its_wheels`).
+commander-exit-nostop-canary = []
+# Marker inside `MotorServer::speed`, for scenarios that must prove ring 3
+# COMMANDED the motors rather than merely reached the code.
+#
+# It has to live in the motor host's crate and behind its own feature. The reflex scenario
+# asserted only that the daemon logged, and stubbing this handler to actuate
+# nothing left it GREEN (measured). A marker at the actuation gate
+# was tried the same day and removed: `rt_motor_task` writes the motors every
+# control tick, so the print fired ~2300 times per boot either way — 2328
+# baseline vs 2308 stubbed. A check on that would always pass, which is worse
+# than no check because it reads as coverage.
+#
+# This handler is reachable ONLY by `ecall`: no kernel task calls it. That is
+# what makes the marker attribute an actuation to ring 3 and never to the
+# kernel's own path, which publishes through a channel.
+actuation-smoke = []
