@@ -288,11 +288,16 @@ config FUTEX_PI
     bool "PI futexes: FUTEX_LOCK_PI/UNLOCK_PI/TRYLOCK_PI and requeue-PI"
     default y
     help
-      crates/core/sync/src/pi_futex.rs (N10): Linux's PI futex word
-      protocol (TID | FUTEX_WAITERS | FUTEX_OWNER_DIED) on the wait graph,
-      owner-died through the robust list, and CMP_REQUEUE_PI /
-      WAIT_REQUEUE_PI. n answers ENOSYS as today. Cost: one pi_state
-      (about 48 B) per contended PI word, from a pool of MAX_TASKS.
+      crates/core/sync/src/pi_futex.rs (N10): the PI futex word protocol
+      (owner name | FUTEX_WAITERS | FUTEX_OWNER_DIED) on the wait graph, for
+      the native FUTEX_OP_PI_* calls and the Linux personality's
+      FUTEX_*_PI, owner-died through the robust list, and CMP_REQUEUE_PI /
+      WAIT_REQUEUE_PI. A name is looked up in the caller's process only
+      (pi_names.rs): a native thread-table slot and its generation, a hosted
+      runtime's thread id, or the in-kernel personality's TID. n answers
+      Unsupported (ENOSYS). Cost: one pi_state (about 48 B) per contended PI
+      word, from a pool of MAX_TASKS, and the thread table: 12 B per task
+      and 4 B per member slot of each thread group.
 
 config FUTEX_PI_EXIT_RETRY_US
     int "PI futex: back-off (us) before a locker retries a word whose owner is exiting"

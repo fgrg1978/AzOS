@@ -514,7 +514,36 @@ under the table lock, and a wake takes the same lock, so a wake cannot be lost.
 The io_ring's `OP_NOTIFY_WAIT` completes on a change of a shared word.
 
 The native surface is these two calls. The Linux personality additionally
-supports requeue and priority-inheritance futex operations over the same table.
+supports requeue futex operations over the same table.
+
+### Priority-inheriting words
+
+With an operation in the high half of `a1`, the same calls run the PI word
+protocol: `FUTEX_OP_PI_LOCK` and `FUTEX_OP_PI_TRYLOCK` on `SYS_FUTEX_WAIT`,
+`FUTEX_OP_PI_UNLOCK` on `SYS_FUTEX_WAKE`. The word is `name | FUTEX_WAITERS |
+FUTEX_OWNER_DIED`, 0 free. A waiter sleeps on the wait graph and the owner runs
+at least at the waiter's attribute until it lets go; the release hands the word
+to the top waiter.
+
+The name is the owner's slot in its process's thread table and the generation
+the slot had when the thread took it (`crates/core/sync/src/pi_names.rs`). The
+kernel looks a name up in the caller's process only, so a word can name a
+thread of that process or nobody, never a task of another one. A name of no
+live thread (unknown, of a thread that left, or of a slot another thread took
+since) boosts nothing and answers `CapStale`, unless the word carries
+`FUTEX_OWNER_DIED`. Ring 3 never builds a name: the kernel writes the caller's
+when it takes a free word for it, so a thread learns its own with one trylock on
+a word of its own (`azos_libsys::pi::PiSelf::learn`). `azos_libsys::pi::PiLock`
+then takes and lets go of a free word with a compare-exchange and enters the
+kernel only on contention. A word of a shm region is `Invalid`: another process
+may write it.
+
+A personality runtime whose program writes its own thread ids into PI words
+(the hosted Linux runtime) names each of its threads with `FUTEX_OP_PI_NAME` on
+`SYS_FUTEX_WAKE` and passes `FUTEX_PI_FOREIGN` in the low half of `a1`: the
+kernel then reads and writes those ids, looked for among the caller's process's
+threads. The in-kernel Linux personality's words hold its TIDs, also of the
+caller's process only (`ESRCH` otherwise).
 
 Source: `crates/core/abi/src/syscall_nr.rs`, `crates/core/sched/src/futex.rs`,
 `crates/core/sched/src/futex_table.rs`, `crates/core/sync/src/pi_futex.rs`.

@@ -119,8 +119,8 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 25 | `SYS_RING_SETUP` | IPC | A | Allocate an io_ring page and mint a `Cap<IoRing>`; the page address is written to `*a0`. |
 | 26 | `SYS_RING_ENTER` | IPC | B | Process the pending submission entries of an io_ring. |
 | 27 | `SYS_PORT_WAIT` | IPC | B | Wait on an event port with an absolute deadline; writes a 16-byte event. |
-| 28 | `SYS_FUTEX_WAIT` | futex | B | Block while a 32-bit word holds an expected value, with an optional relative timeout. |
-| 29 | `SYS_FUTEX_WAKE` | futex | B | Wake at most `n` waiters on a word. |
+| 28 | `SYS_FUTEX_WAIT` | futex | B | Block while a 32-bit word holds an expected value, with an optional relative timeout; or take a priority-inheriting word whose owner name the kernel looks up in the caller's process ([ipc.md](ipc.md#priority-inheriting-words)). |
+| 29 | `SYS_FUTEX_WAKE` | futex | B | Wake at most `n` waiters on a word; or let a priority-inheriting word go, or name the calling thread for foreign PI words. |
 | 30 | `SYS_FOREIGN_FORK` | foreign ABI | A | Copy-on-write copy of the calling process for a ring-3 runtime hosting a foreign program's `fork`. Refused with `Refused` unless a foreign entry is registered. |
 
 Arguments and results of the IPC calls (17 to 24) are in [ipc.md](ipc.md);
