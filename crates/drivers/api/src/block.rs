@@ -63,6 +63,14 @@ impl Durability {
 pub use azos_devif::block::{FLAGS_ALL, FLAG_FUA, FLAG_PREFLUSH};
 use azos_devif::block::{REQ_DISCARD, REQ_FLUSH, REQ_READ, REQ_WRITE};
 
+/// The partition a `block` endpoint's badge names: badge `n + 1` is partition
+/// `n` of the table the kernel publishes; badge 0, the whole medium, names
+/// none. The block host serves by it and the capability seeding mints by it.
+#[inline]
+pub const fn partition_of_badge(badge: u32) -> Option<u32> {
+    if badge >= 1 && badge <= azos_devif::block::PARTS { Some(badge - 1) } else { None }
+}
+
 /// What a [`BlockReq`] does. The numbers are the wire codes of
 /// `azos_devif::block` (`REQ_READ`..`REQ_DISCARD`), the one definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

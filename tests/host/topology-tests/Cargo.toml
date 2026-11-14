@@ -206,6 +206,8 @@ azos_common = { path = "../../../crates/core/common" }
 azos_chaos = { path = "../../../crates/core/chaos" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_devif = { path = "../../../crates/core/devif" }
+# `cap_seed.rs` decodes a block badge with `azos_drv_api::block`.
+azos_drv_api = { path = "../../../crates/drivers/api" }
 azos_crypto = { path = "../../../crates/core/crypto" }
 azos_topology = { path = "../../../crates/core/topology" }
 # The component manager's failure-contract table, checked against the

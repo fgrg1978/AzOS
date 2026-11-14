@@ -37,6 +37,28 @@ mod durability_tests {
     }
 }
 
+/// The block badge namespace (`azos_drv_api::block::partition_of_badge`):
+/// badge `n + 1` is partition `n`; badge 0, the whole medium, and a badge past
+/// the table name none.
+#[cfg(test)]
+mod block_badge_tests {
+    use azos_devif::block::PARTS;
+    use azos_drv_api::block::partition_of_badge;
+
+    #[test]
+    fn badge_n_plus_one_is_partition_n() {
+        assert_eq!(partition_of_badge(1), Some(0));
+        assert_eq!(partition_of_badge(PARTS), Some(PARTS - 1));
+    }
+
+    #[test]
+    fn the_whole_medium_and_a_badge_past_the_table_name_no_partition() {
+        assert_eq!(partition_of_badge(0), None);
+        assert_eq!(partition_of_badge(PARTS + 1), None);
+        assert_eq!(partition_of_badge(u32::MAX), None);
+    }
+}
+
 /// The device-timeout policy (`azos_drv_api::recovery`): reset once, then latch dead, and say so. Driven by a fake
 /// device that follows the driver contract (stop, confirm, reprogram, tell
 /// `reset_done`); the AHCI driver runs the same policy over its HBA model in

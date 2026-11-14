@@ -32,6 +32,7 @@ name = "azos_drv_api_tests"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_devif",
  "azos_drv_api",
 ]
 

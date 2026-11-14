@@ -201,6 +201,8 @@ azos_dma          = { workspace = true }
 azos_drv_block    = { workspace = true }
 # `irq_bind`: the controller contract and the ring-3 line table.
 azos_irq          = { workspace = true }
+# The block badge decoder (`block::partition_of_badge`).
+azos_drv_api      = { workspace = true }
 azos_arch = { workspace = true }
 # `ioport_cap`: the ISA's port space (`azos_arch_api::ioport::PORTS`).
 azos_arch_api = { workspace = true }

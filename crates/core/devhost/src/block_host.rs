@@ -17,7 +17,8 @@
 use azos_abi::cap::ty;
 use azos_abi::cap::{CapPerms};
 use azos_abi::error::Status;
-use azos_devif::block::{PARTS, SECTOR_BYTES};
+use azos_devif::block::SECTOR_BYTES;
+use azos_drv_api::block::partition_of_badge;
 use azos_devif::{outcome, Out};
 use azos_ipc::io_ring::{OpResult, IO_ERR_PERM};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -29,12 +30,6 @@ use crate::caller::Caller;
 /// the `SAFETY_CAP_DENIED` record each refusal also makes.
 pub static BLOCK_SCOPE_REFUSALS: AtomicU32 = AtomicU32::new(0);
 
-/// The partition a badge names (`n + 1`); badge 0 is the whole medium, which
-/// no capability names.
-const fn partition_of(badge: u32) -> Option<u32> {
-    if badge >= 1 && badge <= PARTS { Some(badge - 1) } else { None }
-}
-
 /// The `Block` interface served for one caller.
 pub struct BlockServer(pub Caller);
 
@@ -43,7 +38,7 @@ impl azos_devif::Block for BlockServer {
         if let Err(o) = self.0.gate::<u64>(CapPerms::READ) {
             return o;
         }
-        let Some(part) = partition_of(self.0.badge) else {
+        let Some(part) = partition_of_badge(self.0.badge) else {
             return Out::err(outcome::BAD_ARGUMENT);
         };
         match azos_drv_block::partition::partition(part) {
@@ -157,7 +152,7 @@ fn domain_key(tid: u32) -> u32 {
 /// flood the UART; the record has its own limiter and the counter keeps every
 /// one). `Err` is the negative errno the entry completes with.
 pub fn scope(badge: u32, write: bool, sector: u64, len: usize) -> Result<(u64, u32), i32> {
-    let Some(part) = partition_of(badge) else {
+    let Some(part) = partition_of_badge(badge) else {
         return Err(Status::Invalid.to_syscall_ret() as i32);
     };
     let count = (len / SECTOR_BYTES) as u64;

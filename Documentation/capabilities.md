@@ -657,6 +657,9 @@ other subsystems' objects (`memobj_cap`, `launch_cap`, `irq_bind`, `mmio_cap`,
 `ioport_cap`, `dma_bind`), which stay in `crates/core/ipc/src`. `cap_seed`
 mints endpoints, lines, windows and port ranges, and asks the block driver
 whether a partition exists, so it sits above both crates.
+A `block` endpoint's badge names a partition (`n + 1` is partition `n`); the
+block host and `cap_seed` both decode it with
+`azos_drv_api::block::partition_of_badge`, which the block class owns.
 
 The hooks the store calls out through are installed once at boot
 (`kernel/src/boot/sched.rs`): the kernel-memory charge, the move and sweep

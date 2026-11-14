@@ -513,8 +513,8 @@ fn block_grantable(badge: u32, perms: CapPerms) -> bool {
     let bits = perms.bits();
     bits != 0
         && bits & !CapPerms::RW.bits() == 0
-        && badge >= 1
-        && azos_drv_block::partition::partition(badge - 1).is_some()
+        && azos_drv_api::block::partition_of_badge(badge)
+            .is_some_and(|n| azos_drv_block::partition::partition(n).is_some())
 }
 
 /// Match a target against one exact bare word — `"trace"`. The kind names no
