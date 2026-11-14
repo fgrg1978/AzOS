@@ -240,8 +240,8 @@ impl Transport {
                 },
                 #[cfg(all(feature = "pci", target_os = "none"))]
                 Transport::Pci { status, .. } => {
-                    let mut bar = super::pci::msix_selftest::KernelBar::new(status);
-                    super::pci::Mmio::write8(&mut bar, 0, 0);
+                    let bar = super::pci::msix_selftest::kernel_bar(status);
+                    super::pci::Mmio::write8(&bar, 0, 0);
                     super::pci::Mmio::read8(&bar, 0) == 0
                 }
             };
@@ -1568,11 +1568,10 @@ where
     C: azos_pci::ConfigSpace,
     R: super::pci::msix_selftest::MsiRoute,
 {
-    use super::pci::msix_selftest::{map_bars, KernelBar};
+    use super::pci::msix_selftest::{kernel_bar, map_bars};
     use super::pci::{
-        common_cfg_bar, find_virtio_caps, VirtioPciDevice, VIRTIO_F_ACCESS_PLATFORM_HI_BIT, VIRTIO_PCI_NO_VECTOR,
+        common_cfg_bar, find_virtio_caps, Mmio, VirtioPciDevice, VIRTIO_F_ACCESS_PLATFORM_HI_BIT, VIRTIO_PCI_NO_VECTOR,
     };
-    use azos_pci::BarMem;
 
     if dev.ctl.lock().t.is_some() {
         return Err(InitError::Busy);
@@ -1596,20 +1595,20 @@ where
             if table_base == 0 {
                 return Err(InitError::Pci("msi-x table bar unmapped"));
             }
-            let mut table = KernelBar::new(table_base);
+            let table = kernel_bar(table_base);
             let (addr, data) = route.target(0);
             // The message is a DMA write to the doorbell: a translating domain
             // must let it through.
             dma.allow_msi(addr).map_err(|_| InitError::Dma)?;
-            azos_pci::program_msix_entry(&mut table, &m, 0, addr, data, false);
-            let _ = BarMem::read32(&table, m.table_offset as usize);
+            azos_pci::program_msix_entry(&table, &m, 0, addr, data, false);
+            let _ = Mmio::read32(&table, m.table_offset as usize);
             azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
         }
 
         let (caps, n) = find_virtio_caps(cfg, info.bdf);
         let bar = common_cfg_bar(&caps, n).ok_or(InitError::Pci("no virtio capabilities"))?;
         let dev_base = bar_base.get(bar as usize).copied().filter(|&b| b != 0).ok_or(InitError::Pci("bar unmapped"))?;
-        let mut pdev = VirtioPciDevice::new(KernelBar::new(dev_base), &caps, n, bar, super::pci::bar_size(info, bar))
+        let mut pdev = VirtioPciDevice::new(kernel_bar(dev_base), &caps, n, bar, super::pci::bar_size(info, bar))
             .ok_or(InitError::Pci("capabilities in different BARs, or outside theirs"))?;
         if !pdev.device_cfg_holds(12) {
             pdev.reset();
@@ -1646,10 +1645,10 @@ where
             notify[q as usize] = dev_base + at;
         }
         // Three words at the start of the device config: jacks, streams, chmaps.
-        let bar_mem = KernelBar::new(dev_base);
+        let bar_mem = kernel_bar(dev_base);
         let mut raw = [0u8; p::CONFIG_LEN];
         for i in 0..3 {
-            raw[i * 4..i * 4 + 4].copy_from_slice(&BarMem::read32(&bar_mem, pdev.device_cfg + i * 4).to_le_bytes());
+            raw[i * 4..i * 4 + 4].copy_from_slice(&Mmio::read32(&bar_mem, pdev.device_cfg + i * 4).to_le_bytes());
         }
         dma.enable().map_err(|_| InitError::Dma)?;
         let t = Transport::Pci { notify, status: dev_base + pdev.status_offset() };

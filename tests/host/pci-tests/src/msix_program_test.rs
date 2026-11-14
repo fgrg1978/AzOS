@@ -3,38 +3,20 @@
 //! Host tests for the MSI-X table/PBA arithmetic and programming added to
 //! `azos_pci` for AIA/IMSIC interrupt delivery (A1). Reuses
 //! `FakeBus`/`FakeFunction` from `lib.rs` for the capability-level enable
-//! bit; adds a small fake BAR-memory stand-in for the table/PBA side,
-//! mirroring the shape `virtio_pci_test.rs` uses for its own `Mmio` fake.
+//! bit; the table/PBA side runs against the driver kit's register file.
 
 #![cfg(test)]
 
 use crate::{FakeBus, FakeFunction};
+use azos_drvkit::Mmio;
 use azos_pci::*;
 
-/// A fake PCI BAR's byte-addressed memory, big enough for a handful of
-/// MSI-X table entries plus a PBA dword.
-struct FakeBar {
-    /// 16 KiB — enough headroom for table offsets like `0x1000`/`0x2000`
-    /// (this fake's tests place the table and PBA at BAR-realistic
-    /// offsets, not packed at 0, to catch an implementation that ignores
-    /// `table_offset`/`pba_offset` and always writes at BAR-relative 0).
-    words: [u32; 4096],
-}
-
-impl FakeBar {
-    fn new() -> Self {
-        FakeBar { words: [0; 4096] }
-    }
-}
-
-impl BarMem for FakeBar {
-    fn read32(&self, offset: usize) -> u32 {
-        self.words[offset / 4]
-    }
-    fn write32(&mut self, offset: usize, val: u32) {
-        self.words[offset / 4] = val;
-    }
-}
+/// A fake PCI BAR's memory (the kit's register file), 16 KiB: enough
+/// headroom for table offsets like `0x1000`/`0x2000` (the tests place the
+/// table and PBA at BAR-realistic offsets, not packed at 0, to catch an
+/// implementation that ignores `table_offset`/`pba_offset` and always writes
+/// at BAR-relative 0).
+type FakeBar = azos_drvkit::fake::FakeMmio<0x4000>;
 
 /// An MSI-X capability's parse: `n` vectors, the table at `table_offset` and
 /// the PBA at `pba_offset`, both in BAR 0.
@@ -70,12 +52,12 @@ fn pba_word_and_bit_pack_32_vectors_per_dword() {
 
 #[test]
 fn program_msix_entry_writes_all_four_dwords() {
-    let mut bar = FakeBar::new();
+    let bar = FakeBar::new();
     let table_offset = 0x1000u32;
     let addr: u64 = 0x2800_2000; // an IMSIC hart file address, e.g. hart 2
     let data: u32 = 42; // the interrupt identity
 
-    assert!(program_msix_entry(&mut bar, &msix_info(4, table_offset, 0x2000), 3, addr, data, false));
+    assert!(program_msix_entry(&bar, &msix_info(4, table_offset, 0x2000), 3, addr, data, false));
 
     let base = (table_offset + msix_table_entry_offset(3)) as usize;
     assert_eq!(bar.read32(base), addr as u32);
@@ -86,12 +68,12 @@ fn program_msix_entry_writes_all_four_dwords() {
 
 #[test]
 fn program_msix_entry_masked_sets_only_the_mask_bit() {
-    let mut bar = FakeBar::new();
+    let bar = FakeBar::new();
     let table_offset = 0u32;
     let addr: u64 = 0x2800_1000;
     let data: u32 = 7;
 
-    assert!(program_msix_entry(&mut bar, &msix_info(1, table_offset, 0x2000), 0, addr, data, true));
+    assert!(program_msix_entry(&bar, &msix_info(1, table_offset, 0x2000), 0, addr, data, true));
 
     assert_eq!(bar.read32(0), addr as u32, "masking must not corrupt the address");
     assert_eq!(bar.read32(4), (addr >> 32) as u32);
@@ -101,10 +83,10 @@ fn program_msix_entry_masked_sets_only_the_mask_bit() {
 
 #[test]
 fn program_msix_entry_addresses_do_not_overlap_between_vectors() {
-    let mut bar = FakeBar::new();
+    let bar = FakeBar::new();
     let m = msix_info(2, 0, 0x2000);
-    assert!(program_msix_entry(&mut bar, &m, 0, 0x1111, 1, false));
-    assert!(program_msix_entry(&mut bar, &m, 1, 0x2222, 2, false));
+    assert!(program_msix_entry(&bar, &m, 0, 0x1111, 1, false));
+    assert!(program_msix_entry(&bar, &m, 1, 0x2222, 2, false));
 
     assert_eq!(bar.read32(0), 0x1111);
     assert_eq!(bar.read32(4 * 4), 0x2222, "vector 1's entry must start at byte 16, not overwrite vector 0");
@@ -116,7 +98,7 @@ fn program_msix_entry_addresses_do_not_overlap_between_vectors() {
 
 #[test]
 fn msix_pba_pending_reads_the_right_bit() {
-    let mut bar = FakeBar::new();
+    let bar = FakeBar::new();
     let pba_offset = 0x2000u32;
     // Set bit 5 of PBA dword 0 (vector 5 pending) and bit 3 of dword 1
     // (vector 32+3 = 35 pending).
@@ -140,12 +122,12 @@ fn msix_pba_pending_reads_the_right_bit() {
 /// **Canary:** drop the `index >= table_size` check: the PBA is overwritten.
 #[test]
 fn program_msix_entry_refuses_a_vector_past_the_table() {
-    let mut bar = FakeBar::new();
+    let bar = FakeBar::new();
     // Two vectors at 0x1000, the PBA right after the table.
     let m = msix_info(2, 0x1000, 0x1020);
     bar.write32(0x1020, 0x5a5a_5a5a);
-    assert!(program_msix_entry(&mut bar, &m, 1, 0x2800_0000, 1, false));
-    assert!(!program_msix_entry(&mut bar, &m, 2, 0x2800_0000, 2, false));
+    assert!(program_msix_entry(&bar, &m, 1, 0x2800_0000, 1, false));
+    assert!(!program_msix_entry(&bar, &m, 2, 0x2800_0000, 2, false));
     assert_eq!(bar.read32(0x1020), 0x5a5a_5a5a, "the PBA after the table is untouched");
 }
 

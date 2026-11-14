@@ -14,14 +14,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_drvkit"
+version = "0.1.0"
+
+[[package]]
 name = "azos_pci"
 version = "0.1.0"
+dependencies = [
+ "azos_drvkit",
+]
 
 [[package]]
 name = "azos_pci_tests"
 version = "0.1.0"
 dependencies = [
  "azos_dma",
+ "azos_drvkit",
  "azos_pci",
  "azos_virtio_proto",
 ]

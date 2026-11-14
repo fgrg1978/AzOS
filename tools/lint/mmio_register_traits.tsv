@@ -11,9 +11,7 @@ crates/drivers/actuator/src/pwm_k1.rs	PxaPwmBus	not yet the kit: the K1 PWM cont
 crates/drivers/firmware/rpi_mailbox.rs	MailboxPort	not yet the kit: the VideoCore mailbox, which also translates bus addresses
 crates/drivers/gpio/src/gpio_jh7110_irq.rs	Jh7110Bus	not yet the kit: the JH7110 GPIO interrupt window (&mut self)
 crates/drivers/gpio/src/gpio_k1.rs	K1GpioBus	not yet the kit: the K1 GPIO window (&mut self)
-crates/drivers/pci/src/lib.rs	BarMem	not yet the kit: the MSI-X table in a BAR
 crates/drivers/soc/src/lib.rs	Bus	not yet the kit: clock and reset providers by physical address
 crates/drivers/thermal/src/jh7110.rs	SfcTempBus	not yet the kit: the JH7110 sensor window, with its delay
 crates/drivers/thermal/src/k1.rs	K1TsensorBus	not yet the kit: the K1 sensor window (&mut self)
 crates/drivers/usb/src/hw.rs	Regs	blanket over azos_drvkit::Mmio: the 64-bit registers as two 32-bit halves, low first (xHCI 5.1), and usb-tests' register-level controller models
-crates/drivers/virtio/src/virtio/pci.rs	Mmio	not yet the kit: a virtio-pci BAR

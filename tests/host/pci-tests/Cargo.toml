@@ -10,6 +10,8 @@ description = "Host-side tests for crates/drivers/pci (ECAM math, cap walk, BAR 
 
 [dependencies]
 azos_pci = { path = "../../../crates/drivers/pci" }
+# The BAR windows: azos_drvkit::Mmio, and its register file for the fakes.
+azos_drvkit = { path = "../../../crates/drivers/kit", features = ["fake"] }
 # virtio/pci.rs (pulled in by #[path]) orders the ring before the doorbell
 # with azos_dma::order::io_wmb.
 azos_dma = { path = "../../../crates/drivers/dma" }
@@ -21,6 +23,7 @@ azos_virtio_proto = { path = "../../../crates/drivers/virtio-proto" }
 msix-enable-canary = ["azos_pci/msix-enable-canary"]
 # virtio/pci.rs is pulled in by #[path]: the feature is this crate's too.
 virtio-cap-bounds-canary = []
+virtio-64-whole-canary = []
 
 [profile.release]
 overflow-checks = true

@@ -30,6 +30,8 @@ input-rx-canary = []
 iommu-tx-canary = []
 # Gate canary only: a virtio-pci capability's window is not checked against its BAR.
 virtio-cap-bounds-canary = []
+# Gate canary only: a virtio-pci queue address is written as one 64-bit access.
+virtio-64-whole-canary = []
 # Gate canary only: a stuck virtio-snd is not reset before its arena goes back.
 snd-no-reset-canary = []
 # Host canary (tests/host/drivers-tests): an arena map the unit did not confirm answers a plain fault.
@@ -70,3 +72,5 @@ azos_virtio_proto = { workspace = true }
 # Kconfig CHAOS: the `virtio-net-tx-wedge` injection point (off: a constant false).
 azos_chaos       = { workspace = true }
 azos_pci         = { workspace = true, optional = true }
+# The virtio-pci BAR window (`virtio::pci::Mmio`, `KernelBar`).
+azos_drvkit      = { workspace = true, features = ["window"] }

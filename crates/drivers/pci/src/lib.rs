@@ -934,18 +934,6 @@ pub fn msi_is_enabled<C: ConfigSpace>(cfg: &C, bdf: Bdf, msi: &MsiInfo) -> bool 
     cfg.read16(bdf, msi.cap_offset + 2) & MSGCTRL_MSI_ENABLE != 0
 }
 
-/// Byte-addressed MMIO access to a mapped PCI BAR — the seam that makes
-/// MSI-X table/PBA programming host-testable, mirroring [`ConfigSpace`]
-/// above. Deliberately NOT the same trait as
-/// `crates/drivers/virtio/src/virtio/pci.rs`'s `Mmio` (which covers a virtio
-/// device's own common/notify/isr BAR): reusing that one would make this
-/// crate depend on `azos_drv_virtio`, inverting the dependency direction
-/// this crate's module doc already commits to (drivers depends on pci).
-pub trait BarMem {
-    fn read32(&self, offset: usize) -> u32;
-    fn write32(&mut self, offset: usize, val: u32);
-}
-
 /// Program MSI-X table entry `index` of `msix`'s table: message address
 /// `addr` (64-bit — e.g. a RISC-V IMSIC hart file's physical address, or a
 /// GICv3 ITS translater address on aarch64; this function has no ISA
@@ -955,8 +943,8 @@ pub trait BarMem {
 /// `table_size` entries, and what follows it in the BAR (or past the BAR,
 /// for a table at its end) is not ours to write. That the table itself
 /// fits its BAR is [`msix_fits`]'s, checked when the function is probed.
-pub fn program_msix_entry<M: BarMem>(
-    mem: &mut M,
+pub fn program_msix_entry<M: azos_drvkit::Mmio>(
+    mem: &M,
     msix: &MsixInfo,
     index: u16,
     addr: u64,
@@ -979,7 +967,7 @@ pub fn program_msix_entry<M: BarMem>(
 /// this task's acceptance criteria wants is driven by the interrupt
 /// controller (APLIC/IMSIC), not by polling this — this function exists
 /// for tests and diagnostics, not the hot path.
-pub fn msix_pba_pending<M: BarMem>(mem: &M, msix: &MsixInfo, index: u16) -> Option<bool> {
+pub fn msix_pba_pending<M: azos_drvkit::Mmio>(mem: &M, msix: &MsixInfo, index: u16) -> Option<bool> {
     if index >= msix.table_size {
         return None;
     }

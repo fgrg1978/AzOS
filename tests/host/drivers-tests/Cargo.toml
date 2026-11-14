@@ -200,3 +200,5 @@ pid-no-rebaseline-canary = []
 pid-max-dt-fixed-canary = []
 # Pulled in by #[path] from crates/drivers/gpio/src/gpio.rs.
 gpio-count-canary = []
+# Pulled in by #[path] from crates/drivers/virtio/src/virtio/pci.rs.
+virtio-64-whole-canary = []

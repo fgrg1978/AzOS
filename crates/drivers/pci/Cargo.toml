@@ -12,6 +12,8 @@ tests/host/pci-tests.
 """
 
 [dependencies]
+# The BAR window MSI-X tables are programmed through.
+azos_drvkit = { workspace = true }
 
 [features]
 # Gate canary only: `msix_set_enable(.., true)` leaves MSI-X Enable clear, so

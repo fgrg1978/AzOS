@@ -652,7 +652,7 @@ fn init_pci_locked<C: azos_pci::ConfigSpace>(
     info: &azos_pci::FunctionInfo,
     window: &mut azos_pci::BarWindow,
 ) -> Result<(), GpuError> {
-    use super::pci::msix_selftest::{map_bars, KernelBar};
+    use super::pci::msix_selftest::{kernel_bar, map_bars};
     use super::pci::{
         common_cfg_bar, find_virtio_caps, VirtioPciDevice, VIRTIO_F_ACCESS_PLATFORM_HI_BIT, VIRTIO_PCI_NO_VECTOR,
     };
@@ -670,7 +670,7 @@ fn init_pci_locked<C: azos_pci::ConfigSpace>(
     let (caps, n) = find_virtio_caps(cfg, info.bdf);
     let bar = common_cfg_bar(&caps, n).ok_or(GpuError::Pci("no virtio capabilities"))?;
     let dev_base = bar_base.get(bar as usize).copied().filter(|&b| b != 0).ok_or(GpuError::Pci("bar unmapped"))?;
-    let mut dev = VirtioPciDevice::new(KernelBar::new(dev_base), &caps, n, bar, super::pci::bar_size(info, bar))
+    let mut dev = VirtioPciDevice::new(kernel_bar(dev_base), &caps, n, bar, super::pci::bar_size(info, bar))
         .ok_or(GpuError::Pci("capabilities in different BARs, or outside theirs"))?;
     dev.begin(p::F_EDID, VIRTIO_F_ACCESS_PLATFORM_HI_BIT).map_err(|_| GpuError::Features)?;
     let edid = dev.driver_features_low() & p::F_EDID != 0;

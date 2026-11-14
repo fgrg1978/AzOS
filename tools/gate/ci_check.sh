@@ -14667,6 +14667,8 @@ host_job host_canary_row "iommu: vt-d registers past the window canary" iommu-te
     a_vtd_unit_whose_registers_leave_the_window_is_refused
 host_job host_canary_row "virtio-pci: capability bounds canary" pci-tests virtio-cap-bounds-canary \
     a_capability_outside_its_bar_refuses_the_device
+host_job host_canary_row "virtio-pci: 64-bit queue address in one access canary" pci-tests virtio-64-whole-canary \
+    queue_addresses_are_two_32_bit_writes_low_first
 host_job host_canary_row "virtio-snd: stuck device not reset canary" drivers-tests snd-no-reset-canary \
     a_close_the_device_did_not_answer_resets_it_before_the_arena_goes_back
 host_job host_canary_row "usb: closed control pipe keeps its transfer canary" usb-tests canary-ep0-close-no-abort \

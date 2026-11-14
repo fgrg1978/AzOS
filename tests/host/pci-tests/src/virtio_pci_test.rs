@@ -8,7 +8,9 @@
 #[path = "../../../../crates/drivers/virtio/src/virtio/pci.rs"]
 mod virtio_pci;
 
+use azos_drvkit::Width;
 use azos_pci::{Bdf, ConfigSpace, CAP_ID_VENDOR};
+use std::cell::Cell;
 use virtio_pci::*;
 
 /// One function's plain 4 KiB config space — no BAR-sizing hardware
@@ -84,21 +86,21 @@ const BAR_SIZE: usize = 0x4000;
 /// plain flat memory, which is all they need since none of them are
 /// windowed.
 struct FakeMmio {
-    bytes: [u8; BAR_SIZE],
-    device_feature: [u32; 2],
-    driver_feature: [u32; 2],
-    device_feature_select: usize,
-    driver_feature_select: usize,
+    flat: azos_drvkit::fake::FakeMmio<BAR_SIZE>,
+    device_feature: Cell<[u32; 2]>,
+    driver_feature: Cell<[u32; 2]>,
+    device_feature_select: Cell<usize>,
+    driver_feature_select: Cell<usize>,
 }
 
 impl FakeMmio {
     fn new() -> Self {
         FakeMmio {
-            bytes: [0; BAR_SIZE],
-            device_feature: [0, 0],
-            driver_feature: [0, 0],
-            device_feature_select: 0,
-            driver_feature_select: 0,
+            flat: azos_drvkit::fake::FakeMmio::new(),
+            device_feature: Cell::new([0, 0]),
+            driver_feature: Cell::new([0, 0]),
+            device_feature_select: Cell::new(0),
+            driver_feature_select: Cell::new(0),
         }
     }
 }
@@ -109,39 +111,39 @@ const OFF_DRIVER_FEATURE_SELECT: usize = 0x08;
 const OFF_DRIVER_FEATURE: usize = 0x0c;
 
 impl Mmio for FakeMmio {
-    fn read8(&self, offset: usize) -> u8 {
-        self.bytes[offset]
-    }
-    fn write8(&mut self, offset: usize, val: u8) {
-        self.bytes[offset] = val;
+    fn load(&self, off: usize, w: Width) -> u64 {
+        if w != Width::W32 {
+            return self.flat.load(off, w);
+        }
+        (match off {
+            OFF_DEVICE_FEATURE_SELECT => self.device_feature_select.get() as u32,
+            OFF_DEVICE_FEATURE => self.device_feature.get()[self.device_feature_select.get()],
+            OFF_DRIVER_FEATURE_SELECT => self.driver_feature_select.get() as u32,
+            OFF_DRIVER_FEATURE => self.driver_feature.get()[self.driver_feature_select.get()],
+            _ => return self.flat.load(off, w),
+        }) as u64
     }
 
-    fn read32(&self, offset: usize) -> u32 {
-        match offset {
-            OFF_DEVICE_FEATURE_SELECT => self.device_feature_select as u32,
-            OFF_DEVICE_FEATURE => self.device_feature[self.device_feature_select],
-            OFF_DRIVER_FEATURE_SELECT => self.driver_feature_select as u32,
-            OFF_DRIVER_FEATURE => self.driver_feature[self.driver_feature_select],
-            _ => u32::from_le_bytes([
-                self.bytes[offset],
-                self.bytes[offset + 1],
-                self.bytes[offset + 2],
-                self.bytes[offset + 3],
-            ]),
+    fn store(&self, off: usize, w: Width, v: u64) {
+        if w != Width::W32 {
+            return self.flat.store(off, w, v);
+        }
+        let set = |c: &Cell<[u32; 2]>, i: usize| {
+            let mut a = c.get();
+            a[i] = v as u32;
+            c.set(a)
+        };
+        match off {
+            OFF_DEVICE_FEATURE_SELECT => self.device_feature_select.set((v & 1) as usize),
+            OFF_DEVICE_FEATURE => set(&self.device_feature, self.device_feature_select.get()),
+            OFF_DRIVER_FEATURE_SELECT => self.driver_feature_select.set((v & 1) as usize),
+            OFF_DRIVER_FEATURE => set(&self.driver_feature, self.driver_feature_select.get()),
+            _ => self.flat.store(off, w, v),
         }
     }
 
-    fn write32(&mut self, offset: usize, val: u32) {
-        match offset {
-            OFF_DEVICE_FEATURE_SELECT => self.device_feature_select = (val & 1) as usize,
-            OFF_DEVICE_FEATURE => self.device_feature[self.device_feature_select] = val,
-            OFF_DRIVER_FEATURE_SELECT => self.driver_feature_select = (val & 1) as usize,
-            OFF_DRIVER_FEATURE => self.driver_feature[self.driver_feature_select] = val,
-            _ => {
-                let b = val.to_le_bytes();
-                self.bytes[offset..offset + 4].copy_from_slice(&b);
-            }
-        }
+    fn base(&self) -> usize {
+        0
     }
 }
 
@@ -282,6 +284,28 @@ fn setup_queue_programs_addresses_and_no_vector_by_default() {
     assert_eq!(dev.mmio_read_queue_device(), 0x1000_2000);
     assert_eq!(dev.mmio_read_queue_msix_vector(), VIRTIO_PCI_NO_VECTOR);
     assert_eq!(dev.mmio_read_queue_enable(), 1);
+}
+
+/// The queue addresses are 64-bit fields the driver writes as two 32-bit
+/// halves, low first (virtio 1.x 4.1.3.1), never as one 64-bit access.
+/// **Canary:** `virtio-64-whole-canary` writes each as one access.
+#[test]
+fn queue_addresses_are_two_32_bit_writes_low_first() {
+    use azos_drvkit::fake::Access;
+    let mut dev = make_device();
+    dev.mmio_window().flat.take_log();
+    dev.setup_queue(0, 16, 0x0000_0001_1000_0000, 0x0000_0002_1000_1000, 0x0000_0003_1000_2000, VIRTIO_PCI_NO_VECTOR);
+    let writes: Vec<_> = dev.mmio_window().flat.take_log().into_iter()
+        .filter_map(|a| match a {
+            Access::Write { off, width, val } if (0x20..0x38).contains(&off) => Some((off, width, val)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(writes, [
+        (0x20, 4, 0x1000_0000), (0x24, 4, 1),
+        (0x28, 4, 0x1000_1000), (0x2c, 4, 2),
+        (0x30, 4, 0x1000_2000), (0x34, 4, 3),
+    ]);
 }
 
 #[test]

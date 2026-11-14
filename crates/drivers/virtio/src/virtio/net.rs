@@ -1410,11 +1410,10 @@ where
     C: azos_pci::ConfigSpace,
     R: super::pci::msix_selftest::MsiRoute,
 {
-    use super::pci::msix_selftest::{map_bars, KernelBar};
+    use super::pci::msix_selftest::{kernel_bar, map_bars};
     use super::pci::{
         common_cfg_bar, find_virtio_caps, Mmio, VirtioPciDevice, VIRTIO_PCI_NO_VECTOR,
     };
-    use azos_pci::BarMem;
 
     let mut net = NET.lock();
     if net.ready {
@@ -1441,17 +1440,17 @@ where
         if table_base == 0 {
             return Err(PciNetError::Bars(super::pci::msix_selftest::SelftestError::BarAssign));
         }
-        let mut table = KernelBar::new(table_base);
+        let table = kernel_bar(table_base);
         for vec in 0..NUM_VECTORS as u16 {
             let (addr, data) = route.target(vec);
             // The message is a DMA write to the doorbell: a translating
             // domain must let it through.
             dma.allow_msi(addr).map_err(|_| PciNetError::Dma)?;
-            azos_pci::program_msix_entry(&mut table, &m, vec, addr, data, false);
+            azos_pci::program_msix_entry(&table, &m, vec, addr, data, false);
         }
         // Read one entry back so a table the device ignores shows up here
         // rather than as silence later.
-        let _ = BarMem::read32(&table, m.table_offset as usize);
+        let _ = Mmio::read32(&table, m.table_offset as usize);
         azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
         msix_on = azos_pci::msix_is_enabled(cfg, info.bdf, &m);
     }
@@ -1462,7 +1461,7 @@ where
     if dev_base == 0 {
         return Err(PciNetError::NoVirtioCaps);
     }
-    let mut dev = VirtioPciDevice::new(KernelBar::new(dev_base), &caps, n, common_bar, super::pci::bar_size(info, common_bar))
+    let mut dev = VirtioPciDevice::new(kernel_bar(dev_base), &caps, n, common_bar, super::pci::bar_size(info, common_bar))
         .ok_or(PciNetError::NoVirtioCaps)?;
     if !dev.device_cfg_holds(6) {
         return Err(PciNetError::NoVirtioCaps);
@@ -1510,7 +1509,7 @@ where
 
     // MAC: six bytes at the start of the device config (virtio-net
     // `struct virtio_net_config`), read as single bytes.
-    let cfg_bar = KernelBar::new(dev_base);
+    let cfg_bar = kernel_bar(dev_base);
     for i in 0..6 {
         net.mac[i] = cfg_bar.read8(dev.device_cfg + i);
     }

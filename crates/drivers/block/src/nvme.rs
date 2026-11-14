@@ -95,7 +95,7 @@ use azos_drv_api::block::{DeviceWait, StallClock, STALL_GAP_US, STALL_SAY_EVERY_
 use azos_drv_api::recovery::{Class, Recovery, Verdict};
 use azos_drv_sys::kprintln;
 use azos_drv_virtio::virtio::blk_proto::queue_of;
-use azos_drv_virtio::virtio::pci::msix_selftest::{map_bars, KernelBar, MsiRoute, SelftestError};
+use azos_drv_virtio::virtio::pci::msix_selftest::{kernel_bar, map_bars, MsiRoute, SelftestError};
 use crate::nvme_route::{self as route_math, qid_of, CpuVectors, MAXQ, VEC_ADMIN};
 pub use crate::nvme_route::{PerCpuRoute, QueueRoute};
 
@@ -709,13 +709,13 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
         if table_base == 0 {
             return Err(NvmeError::Bars(SelftestError::BarAssign));
         }
-        let mut table = KernelBar::new(table_base);
+        let table = kernel_bar(table_base);
         for vec in 0..=routed as u16 {
             let (addr, data) = route.target(vec);
             // The message is a DMA write to the doorbell: a translating
             // domain must let it through.
             dma.allow_msi(addr).map_err(|_| NvmeError::Dma)?;
-            azos_pci::program_msix_entry(&mut table, &m, vec, addr, data, false);
+            azos_pci::program_msix_entry(&table, &m, vec, addr, data, false);
         }
         azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
         msix_on = azos_pci::msix_is_enabled(cfg, info.bdf, &m);

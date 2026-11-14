@@ -17,4 +17,3 @@
 2	crates/drivers/sys/src/wdt.rs	the JH7110 watchdog's helpers, not yet a kit Window
 2	crates/drivers/virtio/src/virtio/input.rs	virtio-mmio register helpers, not yet a kit Window
 3	crates/drivers/virtio/src/virtio/mod.rs	virtio-mmio register helpers, not yet a kit Window
-6	crates/drivers/virtio/src/virtio/pci.rs	the kernel's virtio-pci BAR (KernelBar), not yet a kit Window

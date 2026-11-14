@@ -12,7 +12,7 @@
 //! # Why only [`msix_selftest`] uses `crate::...`
 //!
 //! Everything outside [`msix_selftest`] depends only on `azos_pci`
-//! (config-space types) and a local [`Mmio`] trait — no drivers-crate
+//! (config-space types) and `azos_drvkit::Mmio` — no drivers-crate
 //! internals, no raw `*mut u32`. That is what lets `azos_pci_tests`
 //! pull this exact file with `#[path]` and test it against a fake config
 //! space + fake BAR memory. [`msix_selftest`] is the kernel-side glue
@@ -41,48 +41,11 @@
 
 use azos_pci::{Bdf, Capability, ConfigSpace, CAP_ID_VENDOR};
 
-// ---------------------------------------------------------------------
-// Mmio — the seam that makes this module host-testable
-// ---------------------------------------------------------------------
-
-/// Byte-addressed access into one PCI BAR's memory window. The kernel
-/// implementor wraps a volatile `*mut u8` over the mapped BAR;
-/// `azos_pci_tests` implements it over a `Vec<u8>` (well, a fixed
-/// array — no allocator needed for a BAR-sized fake).
-pub trait Mmio {
-    fn read8(&self, offset: usize) -> u8;
-    fn write8(&mut self, offset: usize, val: u8);
-
-    fn read16(&self, offset: usize) -> u16 {
-        u16::from_le_bytes([self.read8(offset), self.read8(offset + 1)])
-    }
-    fn write16(&mut self, offset: usize, val: u16) {
-        let b = val.to_le_bytes();
-        self.write8(offset, b[0]);
-        self.write8(offset + 1, b[1]);
-    }
-    fn read32(&self, offset: usize) -> u32 {
-        u32::from_le_bytes([
-            self.read8(offset),
-            self.read8(offset + 1),
-            self.read8(offset + 2),
-            self.read8(offset + 3),
-        ])
-    }
-    fn write32(&mut self, offset: usize, val: u32) {
-        let b = val.to_le_bytes();
-        for (i, byte) in b.iter().enumerate() {
-            self.write8(offset + i, *byte);
-        }
-    }
-    fn read64(&self, offset: usize) -> u64 {
-        (self.read32(offset) as u64) | ((self.read32(offset + 4) as u64) << 32)
-    }
-    fn write64(&mut self, offset: usize, val: u64) {
-        self.write32(offset, val as u32);
-        self.write32(offset + 4, (val >> 32) as u32);
-    }
-}
+/// One PCI BAR's register window: the kernel's mapped BAR
+/// ([`msix_selftest::KernelBar`]), or the host tests' model of one. Every
+/// access is one access of its width: virtio common-cfg registers must not
+/// be split into byte accesses, and its 64-bit fields are two 32-bit halves.
+pub use azos_drvkit::Mmio;
 
 // ---------------------------------------------------------------------
 // virtio_pci_cap (vendor-specific capability, cfg_type 1..5)
@@ -389,9 +352,13 @@ impl<M: Mmio> VirtioPciDevice<M> {
         let size = max_size.min(requested);
         self.mmio.write16(self.c(common_off::QUEUE_SIZE), size);
 
-        self.mmio.write64(self.c(common_off::QUEUE_DESC), desc);
-        self.mmio.write64(self.c(common_off::QUEUE_DRIVER), driver_avail);
-        self.mmio.write64(self.c(common_off::QUEUE_DEVICE), device_used);
+        for (reg, addr) in [(common_off::QUEUE_DESC, desc), (common_off::QUEUE_DRIVER, driver_avail), (common_off::QUEUE_DEVICE, device_used)] {
+            if cfg!(feature = "virtio-64-whole-canary") {
+                self.mmio.write64(self.c(reg), addr);
+            } else {
+                self.mmio.write64_lo_hi(self.c(reg), addr);
+            }
+        }
         self.mmio.write16(self.c(common_off::QUEUE_MSIX_VECTOR), msix_vector);
         self.mmio.write16(self.c(common_off::QUEUE_ENABLE), 1);
 
@@ -470,6 +437,9 @@ pub fn common_cfg_bar(caps: &[Option<VirtioPciCap>], n: usize) -> Option<u8> {
 /// driver's API surface.
 #[cfg(test)]
 impl<M: Mmio> VirtioPciDevice<M> {
+    pub fn mmio_window(&self) -> &M {
+        &self.mmio
+    }
     pub fn mmio_poke_device_features(&mut self, select: u32, val: u32) {
         self.mmio.write32(self.c(common_off::DEVICE_FEATURE_SELECT), select);
         self.mmio.write32(self.c(common_off::DEVICE_FEATURE), val);
@@ -479,13 +449,13 @@ impl<M: Mmio> VirtioPciDevice<M> {
         self.mmio.read32(self.c(common_off::DRIVER_FEATURE))
     }
     pub fn mmio_read_queue_desc(&self) -> u64 {
-        self.mmio.read64(self.c(common_off::QUEUE_DESC))
+        self.mmio.read64_lo_hi(self.c(common_off::QUEUE_DESC))
     }
     pub fn mmio_read_queue_driver(&self) -> u64 {
-        self.mmio.read64(self.c(common_off::QUEUE_DRIVER))
+        self.mmio.read64_lo_hi(self.c(common_off::QUEUE_DRIVER))
     }
     pub fn mmio_read_queue_device(&self) -> u64 {
-        self.mmio.read64(self.c(common_off::QUEUE_DEVICE))
+        self.mmio.read64_lo_hi(self.c(common_off::QUEUE_DEVICE))
     }
     pub fn mmio_read_queue_msix_vector(&self) -> u16 {
         self.mmio.read16(self.c(common_off::QUEUE_MSIX_VECTOR))
@@ -549,7 +519,7 @@ impl<M: Mmio> VirtioPciDevice<M> {
 #[cfg(target_os = "none")]
 pub mod msix_selftest {
     use super::*;
-    use azos_pci::{BarKind, BarMem, BarWindow, FunctionInfo, BAR_COUNT};
+    use azos_pci::{BarKind, BarWindow, FunctionInfo, BAR_COUNT};
 
     /// Where a device's MSI-X vectors are delivered — the one part of this
     /// self-test that differs between interrupt controllers. riscv64 AIA:
@@ -653,59 +623,17 @@ pub mod msix_selftest {
         }
     }
 
-    /// Volatile access to a BAR mapped at `base` (identity-mapped MMIO).
-    /// Every width is a single access of that width: virtio common-cfg
-    /// registers must not be split into byte accesses.
-    pub struct KernelBar {
-        base: usize,
-    }
+    /// A BAR mapped at `base` (identity-mapped MMIO), as a kit window.
+    pub type KernelBar = azos_drvkit::Window;
 
-    impl KernelBar {
-        /// `base` must be a BAR mapped by [`map_bars`] (or equivalent).
-        pub const fn new(base: usize) -> Self {
-            KernelBar { base }
-        }
-        /// The CPU address of byte `off` of this BAR.
-        pub const fn addr(&self, off: usize) -> usize {
-            self.base + off
-        }
-    }
-
-    impl Mmio for KernelBar {
-        fn read8(&self, off: usize) -> u8 {
-            // SAFETY: `base` is a mapped BAR and `off` lies inside it
-            // (offsets come from the device's own virtio caps / MSI-X cap).
-            unsafe { azos_arch_api::mmio::read8(self.base + off) }
-        }
-        fn write8(&mut self, off: usize, val: u8) {
-            // SAFETY: as for `read8`.
-            unsafe { azos_arch_api::mmio::write8(self.base + off, val) }
-        }
-        fn read16(&self, off: usize) -> u16 {
-            // SAFETY: as for `read8`; virtio register offsets are aligned.
-            unsafe { azos_arch_api::mmio::read16(self.base + off) }
-        }
-        fn write16(&mut self, off: usize, val: u16) {
-            // SAFETY: as for `read16`.
-            unsafe { azos_arch_api::mmio::write16(self.base + off, val) }
-        }
-        fn read32(&self, off: usize) -> u32 {
-            // SAFETY: as for `read16`.
-            unsafe { azos_arch_api::mmio::read32(self.base + off) }
-        }
-        fn write32(&mut self, off: usize, val: u32) {
-            // SAFETY: as for `read16`.
-            unsafe { azos_arch_api::mmio::write32(self.base + off, val) }
-        }
-    }
-
-    impl BarMem for KernelBar {
-        fn read32(&self, off: usize) -> u32 {
-            Mmio::read32(self, off)
-        }
-        fn write32(&mut self, off: usize, val: u32) {
-            Mmio::write32(self, off, val)
-        }
+    /// The window of a BAR [`map_bars`] (or equivalent) mapped at `base`;
+    /// every offset the caller uses comes from the device's own virtio caps
+    /// or MSI-X capability, inside the BAR.
+    pub const fn kernel_bar(base: usize) -> KernelBar {
+        // SAFETY: every caller passes a base `map_bars` returned (the self-test,
+        // virtio-net, -snd and -gpu over PCI, NVMe), and the offsets it then
+        // uses are the device's own, inside the BAR.
+        unsafe { azos_drvkit::Window::new(base) }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -809,10 +737,10 @@ pub mod msix_selftest {
         // Vector 0 (config change) and vector 1 (TX queue), routed by `route`.
         let mut ids = [0u32; 2];
         let mut target = 0u64;
-        let mut table = KernelBar { base: table_base };
+        let table = kernel_bar(table_base);
         for vec in 0..2u16 {
             let (addr, data) = route.target(vec);
-            azos_pci::program_msix_entry(&mut table, &msix, vec, addr, data, false);
+            azos_pci::program_msix_entry(&table, &msix, vec, addr, data, false);
             ids[vec as usize] = data;
             target = addr;
         }
@@ -826,7 +754,7 @@ pub mod msix_selftest {
         if dev_base == 0 {
             return Err(SelftestError::NoVirtioCaps);
         }
-        let mut dev = VirtioPciDevice::new(KernelBar { base: dev_base }, &caps, n, common_bar, bar_size(info, common_bar))
+        let mut dev = VirtioPciDevice::new(kernel_bar(dev_base), &caps, n, common_bar, bar_size(info, common_bar))
             .ok_or(SelftestError::NoVirtioCaps)?;
         dev.begin(0, VIRTIO_F_ACCESS_PLATFORM_HI_BIT).map_err(SelftestError::Negotiate)?;
         dev.set_msix_config_vector(0);

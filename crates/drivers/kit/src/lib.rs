@@ -85,6 +85,20 @@ pub trait Mmio {
         u32, read32, write32, W32;
         u64, read64, write64, W64;
     }
+
+    /// A 64-bit register as two 32-bit accesses, low half first: how a
+    /// device that defines its 64-bit fields that way (virtio-pci's common
+    /// configuration) must be read.
+    #[inline(always)]
+    fn read64_lo_hi(&self, off: usize) -> u64 {
+        self.read32(off) as u64 | (self.read32(off + 4) as u64) << 32
+    }
+    /// The write of [`Mmio::read64_lo_hi`].
+    #[inline(always)]
+    fn write64_lo_hi(&self, off: usize, v: u64) {
+        self.write32(off, v as u32);
+        self.write32(off + 4, (v >> 32) as u32)
+    }
 }
 
 impl<T: Mmio + ?Sized> Mmio for &T {
