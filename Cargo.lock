@@ -450,6 +450,7 @@ name = "azos_drv_power"
 version = "0.1.0"
 dependencies = [
  "azos_decision",
+ "azos_drvkit",
  "azos_sync",
 ]
 
@@ -482,6 +483,7 @@ dependencies = [
  "azos_drv_api",
  "azos_drv_base",
  "azos_drv_power",
+ "azos_drvkit",
  "azos_limits",
  "azos_records",
  "azos_rings",
