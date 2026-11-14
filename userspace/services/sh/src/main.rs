@@ -1335,7 +1335,7 @@ fn main() -> ! {
     sh.cwd_len = start.len();
     let _ = sh.env.set(b"PATH", path::DEFAULT_PATH);
     // A session the console login started carries the user's name.
-    let user = sys::getenv(b"USER");
+    let user = sys::config(b"USER");
     if let Some(u) = user {
         let _ = sh.env.set(b"USER", u);
     }

@@ -2614,8 +2614,10 @@ pub fn arg(i: usize) -> Option<&'static [u8]> {
     cstr_at(startup_blob(b.argv, b.argv_bytes), i)
 }
 
-/// The value of environment variable `key`.
-pub fn getenv(key: &[u8]) -> Option<&'static [u8]> {
+/// The value the spawner gave for `key` in the startup block's `KEY=VALUE`
+/// list: one lookup in the block, not an environment the program edits (a
+/// C program's `environ` and `getenv` are relibc's, built from [`env_at`]).
+pub fn config(key: &[u8]) -> Option<&'static [u8]> {
     let b = proc_state().startup?;
     env_lookup(startup_blob(b.env, b.env_bytes), key)
 }
