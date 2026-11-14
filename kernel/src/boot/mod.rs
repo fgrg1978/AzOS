@@ -36,6 +36,8 @@ pub(crate) mod rtc;
 // Kconfig CAN_MCP2515: the MCP2515 found in the device tree.
 #[cfg(feature = "can-mcp2515")]
 pub(crate) mod can;
+#[cfg(any(feature = "usb-hc", feature = "can-mcp2515"))]
+pub(crate) mod dt_tree;
 mod config_auth;
 pub(crate) use config_auth::*;
 pub(crate) mod entropy_pool;

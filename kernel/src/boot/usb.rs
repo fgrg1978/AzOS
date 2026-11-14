@@ -483,9 +483,6 @@ mod host {
     /// none), kept for the one property the probes read from it.
     static DTB: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-    /// The largest device tree the kernel reads (`azos_dtb`'s own bound).
-    const MAX_DTB: usize = 4 * 1024 * 1024;
-
     /// Remember the device tree, before the hardware bus binds anything.
     pub(crate) fn note_dtb(dtb_ptr: usize) {
         DTB.store(dtb_ptr, core::sync::atomic::Ordering::Relaxed);
@@ -494,21 +491,7 @@ mod host {
     /// What `f` makes of the device tree the firmware handed the kernel;
     /// `None` for a tree that cannot be read.
     fn dt_blob<T>(f: impl FnOnce(&azos_soc::Fdt<'_>) -> T) -> Option<T> {
-        let ptr = DTB.load(core::sync::atomic::Ordering::Relaxed);
-        if ptr == 0 {
-            return None;
-        }
-        let base = azos_mm::addr::phys_to_virt(ptr) as *const u8;
-        // SAFETY: the firmware handed the kernel this pointer and `early_main`
-        // parsed the header; the size field bounds the slice below.
-        let total = unsafe { core::slice::from_raw_parts(base.add(4), 4) };
-        let total = u32::from_be_bytes([total[0], total[1], total[2], total[3]]) as usize;
-        if !(40..=MAX_DTB).contains(&total) {
-            return None;
-        }
-        // SAFETY: `total` bytes from the header's own size field.
-        let blob = unsafe { core::slice::from_raw_parts(base, total) };
-        Some(f(&azos_soc::Fdt::parse(blob)?))
+        crate::boot::dt_tree::with_tree(DTB.load(core::sync::atomic::Ordering::Relaxed), f)
     }
 
     /// What `f` makes of the `dr_mode` property of the device-tree node at
