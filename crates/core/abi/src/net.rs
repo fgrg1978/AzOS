@@ -39,8 +39,9 @@ impl SocketKind {
     pub const TRANSPORT_RAW: u32 = 3;
     /// Flag: over IPv6 (an IPv4 socket otherwise).
     pub const V6: u32 = 1 << 8;
-    /// Flag: share the bound port with other sockets of the caller. Named so
-    /// the bit is taken; this kernel answers `Unsupported` for it.
+    /// Flag: share the bound port with other sockets of the caller. Reserved
+    /// and frozen as such in this ABI: `DOMAIN_SOCKET` refuses a kind with it
+    /// with `Unsupported`, and a later version gives it a meaning.
     pub const REUSE_PORT: u32 = 1 << 9;
     const KNOWN: u32 = Self::TRANSPORT_MASK | Self::V6 | Self::REUSE_PORT;
 

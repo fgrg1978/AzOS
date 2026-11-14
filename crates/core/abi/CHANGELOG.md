@@ -24,8 +24,9 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Added
 
-- `net`: `SocketKind` (the transport in the low byte, `V6` and `REUSE_PORT`
-  flags, every other bit refused) and `SockAddr`, one 24-byte address for
+- `net`: `SocketKind` (the transport in the low byte, the `V6` flag, the
+  `REUSE_PORT` bit reserved and refused with `Unsupported`, every other bit
+  refused) and `SockAddr`, one 24-byte address for
   both families (family 4 or 6, a zero byte, the port big-endian, the IPv6
   scope id, 0 for IPv4, sixteen address bytes; no flow information), and
   `ConnectReq`, a ring connect's peer and deadline.
