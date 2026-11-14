@@ -947,17 +947,27 @@ fn every_typed_call_records_one_denial_under_its_own_kind() {
             let t = azos_sched::current_task_tid();
             crate::handlers::time_warrant_recording(t, 0).map_or(-1, |()| 0)
         }),
+        // `SYS_STOP` resolves its Domain handle through this step.
+        ("stop", ty::DOMAIN, || {
+            let t = azos_sched::current_task_tid();
+            crate::domain_cap::resolve_alert(t, 0).map_or(-1, |_| 0)
+        }),
+        // `SYS_IPC_REPLY_DELEGATE` resolves its Thread handle (`a1`) so.
+        ("reply_delegate", ty::THREAD, || {
+            let t = azos_sched::current_task_tid();
+            crate::thread_cap::resolve(t, 0).map_or(-1, |_| 0)
+        }),
     ];
-    // The FOUR mints (533, 536, 563, 567) resolve no capability. Every
-    // other member consumes one, so the list grows with the table and the four
-    // stay four. The domain's creation ops
+    // The FOUR mints (`SYS_MO_CREATE`, `SYS_RING_SETUP`, `SYS_THREAD_CREATE`,
+    // `SYS_SPAWN_EX`) resolve no capability. Every other member consumes one,
+    // so the list grows with the table and the four stay four. The domain's creation ops
     // (a port, an endpoint, a pipe) are ops of `invoke` on the caller's own
     // domain, no members of the typed set.
     // The ops of `invoke` and the handle calls that resolve a capability of the
     // table keep a line here though they are no member of the typed set: a
     // port's poll, bind and destroy; a memory object's acquire; a file's and a socket's node ops (read, write, fsync,
     // connect, send, recv, multicast); `SYS_CAP_CLOSE`; the derive.
-    const INVOKE_OPS_IN_THIS_LIST: usize = 17;
+    const INVOKE_OPS_IN_THIS_LIST: usize = 15;
     assert_eq!(
         calls.len(),
         azos_abi::syscall_nr::CAP_TYPED_SYSCALLS.len() - 4 + INVOKE_OPS_IN_THIS_LIST,

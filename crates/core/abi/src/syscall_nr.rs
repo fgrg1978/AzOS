@@ -1220,21 +1220,29 @@ pub const STATFS_OFF_NAMEMAX: usize = 40;
 
 // ── The Cap<T> families, as a set ────────────────────────────────────────
 
-/// Every syscall of the table that takes a handle in `a0` (or in `a5`, for
+/// Every syscall of the table that takes a capability handle (in `a0`; in
+/// `a1` for [`SYS_IPC_REPLY_DELEGATE`]'s Thread, in `a5` for
 /// [`SYS_SCHEDCTL`]'s warrant) or mints one.
 ///
 /// **Membership is the call, not a number range.** [`SYS_CAP_INFO`],
 /// [`SYS_CAP_CLOSE`], [`SYS_CAP_DERIVE`] and [`SYS_CAP_REVOKE`] are the handle
 /// family itself and are not listed: they are how a task finds, ends and
-/// derives the handles the members take.
+/// derives the handles the members take. [`SYS_INVOKE`] is not listed either:
+/// what it may do is granted per op class of the handle's kind (a role
+/// profile allows its console write and nothing else), not by its number.
+/// [`SYS_IPC_ACCEPT`], [`SYS_IPC_REPLY`] and [`SYS_IPC_REPLY_ACCEPT`] name the
+/// exchange by its reply warrant, which is no capability slot, and take or
+/// mint no handle of the table.
 ///
 /// **Members are not uniform**, and a reader deciding policy from this list
 /// must know it. Most consume a handle, and are therefore *narrower* than a
-/// call that names its object. Two MINT one instead of consuming one —
-/// [`SYS_MO_CREATE`] and [`SYS_RING_SETUP`] — and are in the set precisely so a
-/// rule cannot skip them by accident: granting a minter to a sandbox profile
-/// hands it the power to create authority. [`SYS_MO_MAP`] and [`SYS_MO_UNMAP`]
-/// take a handle or 0 (anonymous memory).
+/// call that names its object. Four MINT one instead of consuming one —
+/// [`SYS_MO_CREATE`], [`SYS_RING_SETUP`], [`SYS_THREAD_CREATE`] (the new
+/// thread's `Cap<Thread>`) and [`SYS_SPAWN_EX`] (the child's `Cap<Domain>`,
+/// and the handles it lends) — and are in the set precisely so a rule cannot
+/// skip them by accident: granting a minter to a sandbox profile hands it the
+/// power to create authority. [`SYS_MO_MAP`] and [`SYS_MO_UNMAP`] take a
+/// handle or 0 (anonymous memory).
 ///
 /// The consumer today is `tests/host/seccomp-tests`: no role profile may grant
 /// a member (image rows list what their binary issues, derived from its
@@ -1250,6 +1258,10 @@ pub const CAP_TYPED_SYSCALLS: &[u64] = &[
     SYS_MO_MAP,
     SYS_IPC_CALL,
     SYS_SCHEDCTL,
+    SYS_STOP,
+    SYS_THREAD_CREATE,
+    SYS_SPAWN_EX,
+    SYS_IPC_REPLY_DELEGATE,
 ];
 
 /// Reserved upper bound: the table's length. Numbers `>=` this are unassigned
