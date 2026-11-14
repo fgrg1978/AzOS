@@ -27,5 +27,8 @@ pub use x86_64::Apic as Chip;
 #[cfg(not(target_os = "none"))]
 pub use azos_irq::fake::FakeChip as Chip;
 
+#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))))]
+compile_error!("no IrqChip implementer for this ISA");
+
 /// This build's controller.
 pub const CHIP: Chip = Chip::NEW;

@@ -26,8 +26,9 @@
 2	crates/core/sched/src/task.rs
 3	crates/core/sync/src/preempt.rs
 1	crates/core/sync/src/spinlock.rs
-4	crates/core/syscall/src/handlers.rs
 4	crates/drivers/base/src/platform.rs
+9	crates/drivers/irqchip/src/chip/aarch64.rs
+1	crates/drivers/irqchip/src/chip/x86_64.rs
 17	crates/drivers/irqchip/src/irqchip.rs
 17	crates/drivers/irqchip/src/user_irq.rs
 4	crates/drivers/virtio/src/virtio/pci.rs

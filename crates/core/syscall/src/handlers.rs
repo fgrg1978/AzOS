@@ -4079,6 +4079,60 @@ pub fn sys_irq_ack(tid: u32, irq: u32) -> i64 {
     }
 }
 
+/// riscv64's report of where a ring-3 line goes: the hart it was routed to at
+/// its bind and the hart that took its first delivery since, which the
+/// `riscv64 ring-3 irq` row compares with the owner's pin. A hart without
+/// external interrupts sends a line elsewhere there; the other ISAs route
+/// where asked and print nothing.
+#[cfg(target_arch = "riscv64")]
+mod route_report {
+    use azos_drv_irqchip::user_irq;
+
+    pub(super) fn routed(irq: u32) -> Option<u32> {
+        user_irq::routed_hart(irq)
+    }
+
+    /// The CPU a bind asks the controller for; canary `irq-route-canary`:
+    /// the old rule, every ring-3 line on the boot hart.
+    pub(super) fn cpu(cpu: u32) -> u32 {
+        if cfg!(feature = "irq-route-canary") { user_irq::boot_hart() } else { cpu }
+    }
+
+    pub(super) fn bound(irq: u32, before: Option<u32>, hart: u32) {
+        if before != Some(hart) {
+            let tid = azos_sched::current_task_tid();
+            azos_drv_sys::kprintln!(
+                "[IRQ] ring-3 line {} -> hart {} (owner tid {}, pinned {}, was {})",
+                irq, hart, tid, azos_sched::task_cpu_affinity(tid).unwrap_or(-1),
+                before.map_or(-1, |h| h as i64));
+        }
+    }
+
+    pub(super) fn first_delivery(irq: u32) {
+        if let Some(taken) = user_irq::first_delivery(irq) {
+            azos_drv_sys::kprintln!(
+                "[IRQ] ring-3 line {} taken on hart {} (routed to hart {})",
+                irq, taken, user_irq::routed_hart(irq).map_or(-1, |h| h as i64));
+        }
+    }
+}
+
+#[cfg(not(target_arch = "riscv64"))]
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod route_report {
+    pub(super) fn routed(_irq: u32) -> Option<u32> {
+        None
+    }
+
+    pub(super) fn cpu(cpu: u32) -> u32 {
+        cpu
+    }
+
+    pub(super) fn bound(_irq: u32, _before: Option<u32>, _hart: u32) {}
+
+    pub(super) fn first_delivery(_irq: u32) {}
+}
+
 /// The controller half of [`sys_irq_ack`]: a line ring 3 still holds is
 /// unmasked (`IrqChip::unmask`). Host test builds have no controller.
 fn arch_irq_unmask(irq: u32) {
@@ -4086,16 +4140,7 @@ fn arch_irq_unmask(irq: u32) {
     {
         use azos_drv_irqchip::{IrqChip, CHIP};
         if CHIP.owned(irq) {
-            // The hart that took the line's first delivery since its bind,
-            // once per bind: the `riscv64 ring-3 irq` row compares it with
-            // the route and the owner's pin.
-            #[cfg(target_arch = "riscv64")]
-            if let Some(taken) = azos_drv_irqchip::user_irq::first_delivery(irq) {
-                azos_drv_sys::kprintln!(
-                    "[IRQ] ring-3 line {} taken on hart {} (routed to hart {})",
-                    irq, taken,
-                    azos_drv_irqchip::user_irq::routed_hart(irq).map_or(-1, |h| h as i64));
-            }
+            route_report::first_delivery(irq);
             // Canary: an ACK that does not unmask. The second interrupt of
             // `userspace/tests/captest`'s IRQ section never arrives.
             #[cfg(not(feature = "irq-ack-canary"))]
@@ -4143,20 +4188,9 @@ pub(crate) fn arch_irq_bound(irq: u32, cpu: u32) -> bool {
     #[cfg(target_os = "none")]
     {
         use azos_drv_irqchip::{IrqChip, CHIP};
-        // Canary: the old rule, every ring-3 line on the boot hart.
-        #[cfg(all(target_arch = "riscv64", feature = "irq-route-canary"))]
-        let cpu = azos_drv_irqchip::user_irq::boot_hart();
-        #[cfg(target_arch = "riscv64")]
-        let before = azos_drv_irqchip::user_irq::routed_hart(irq);
-        let Some(_hart) = CHIP.route_user(irq, cpu) else { return false };
-        #[cfg(target_arch = "riscv64")]
-        if before != Some(_hart) {
-            let tid = azos_sched::current_task_tid();
-            azos_drv_sys::kprintln!(
-                "[IRQ] ring-3 line {} -> hart {} (owner tid {}, pinned {}, was {})",
-                irq, _hart, tid, azos_sched::task_cpu_affinity(tid).unwrap_or(-1),
-                before.map_or(-1, |h| h as i64));
-        }
+        let before = route_report::routed(irq);
+        let Some(hart) = CHIP.route_user(irq, route_report::cpu(cpu)) else { return false };
+        route_report::bound(irq, before, hart);
         true
     }
     #[cfg(not(target_os = "none"))]
