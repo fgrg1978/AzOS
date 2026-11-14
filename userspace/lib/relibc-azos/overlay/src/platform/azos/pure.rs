@@ -287,8 +287,9 @@ pub enum WaitStep {
     NotYet,
     /// None ended yet: ask again.
     Again,
-    /// No child can answer (or the call failed): this errno.
-    Fail(i32),
+    /// No child can answer (or the call failed): the native word, which
+    /// `errno_of` translates.
+    Fail(isize),
 }
 
 /// The domain wait's `word` (the child's id, `-1` while it runs, else a
@@ -297,7 +298,7 @@ pub fn wait_step(word: isize, nohang: bool) -> WaitStep {
     match word {
         -1 if nohang => WaitStep::NotYet,
         -1 => WaitStep::Again,
-        w if w < 0 => WaitStep::Fail(errno_of_native(w)),
+        w if w < 0 => WaitStep::Fail(w),
         w => WaitStep::Reaped(w as u32),
     }
 }

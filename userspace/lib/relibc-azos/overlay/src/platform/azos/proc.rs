@@ -164,7 +164,7 @@ pub(crate) fn waitpid(pid: pid_t, stat_loc: Option<crate::out::Out<c_int>>, opti
         match pure::wait_step(r, options & WNOHANG != 0) {
             pure::WaitStep::NotYet => return Ok(0),
             pure::WaitStep::Again => azos_libsys::sleep(1),
-            pure::WaitStep::Fail(e) => return Err(Errno(e as c_int)),
+            pure::WaitStep::Fail(w) => return Err(errno_of(w)),
             pure::WaitStep::Reaped(tid) => {
                 forget_child(tid as pid_t);
                 if let Some(s) = stat_loc.as_mut() {

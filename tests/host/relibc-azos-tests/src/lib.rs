@@ -162,8 +162,8 @@ mod tests {
     type Step = fn(isize, bool) -> WaitStep;
 
     /// `waitpid` over the domain wait: a pid is a reap, `-1` is "not yet"
-    /// (0 under `WNOHANG`, ask again otherwise), and a status is its errno,
-    /// never a pid.
+    /// (0 under `WNOHANG`, ask again otherwise), and a status is a failure
+    /// whose errno is the status table's, never a pid.
     fn check_wait_step(step: Step) -> Result<(), &'static str> {
         let not_child = azos_abi::error::Status::NotChild.to_syscall_ret() as isize;
         let interrupted = azos_abi::error::Status::Interrupted.to_syscall_ret() as isize;
@@ -173,10 +173,14 @@ mod tests {
         if step(-1, true) != WaitStep::NotYet || step(-1, false) != WaitStep::Again {
             return Err("-1 is not yet");
         }
-        if step(not_child, false) != WaitStep::Fail(10) || step(not_child, true) != WaitStep::Fail(10) {
+        let errno = |s| match s {
+            WaitStep::Fail(w) => Some(errno_of_native(w)),
+            _ => None,
+        };
+        if errno(step(not_child, false)) != Some(10) || errno(step(not_child, true)) != Some(10) {
             return Err("no child is ECHILD, with WNOHANG too");
         }
-        if step(interrupted, false) != WaitStep::Fail(4) {
+        if errno(step(interrupted, false)) != Some(4) {
             return Err("a stop request is EINTR");
         }
         Ok(())
