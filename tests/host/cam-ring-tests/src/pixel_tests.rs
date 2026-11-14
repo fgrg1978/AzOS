@@ -3,7 +3,7 @@
 //! Host tests for the raw-pixel helpers of `azos_cam_ring`.
 
 #[test]
-fn the_luma_of_a_yuyv_frame_is_every_other_byte() {
+fn yuyv_luma_every_other_byte() {
     use azos_cam_ring::yuyv_luma;
     // 4x2 pixels: Y values 10..18 interleaved with chroma 200+.
     let yuyv: Vec<u8> = (0..8u8).flat_map(|i| [10 + i, 200 + i]).collect();
@@ -13,7 +13,7 @@ fn the_luma_of_a_yuyv_frame_is_every_other_byte() {
 }
 
 #[test]
-fn a_big_yuyv_frame_is_decimated_to_fit() {
+fn big_yuyv_frame_decimated() {
     use azos_cam_ring::yuyv_luma;
     // 8x4 pixels into 4x4: every second pixel of every second row (step 2).
     let yuyv: Vec<u8> = (0..32u8).flat_map(|i| [i, 0xee]).collect();
@@ -26,7 +26,7 @@ fn a_big_yuyv_frame_is_decimated_to_fit() {
 }
 
 #[test]
-fn a_yuyv_frame_that_does_not_add_up_gives_nothing() {
+fn bad_yuyv_size_gives_nothing() {
     use azos_cam_ring::yuyv_luma;
     let mut dst = [0u8; 16];
     assert_eq!(yuyv_luma(&[0; 15], 2, 4, &mut dst, 8, 8), None, "a byte short of 2 * w * h");
@@ -48,7 +48,7 @@ fn jpeg_head(w: u16, h: u16) -> Vec<u8> {
 }
 
 #[test]
-fn a_jpeg_says_its_size_in_the_start_of_frame() {
+fn jpeg_size_from_sof() {
     use azos_cam_ring::jpeg_size;
     assert_eq!(jpeg_size(&jpeg_head(160, 120)), Some((160, 120)));
     assert_eq!(jpeg_size(&jpeg_head(640, 480)), Some((640, 480)));
@@ -63,7 +63,7 @@ fn a_jpeg_says_its_size_in_the_start_of_frame() {
 }
 
 #[test]
-fn bytes_that_are_not_a_jpeg_with_a_frame_header_have_no_size() {
+fn non_jpeg_has_no_size() {
     use azos_cam_ring::jpeg_size;
     let j = jpeg_head(160, 120);
     assert_eq!(jpeg_size(&[]), None);

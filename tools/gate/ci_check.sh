@@ -13027,11 +13027,11 @@ host_job host_canary_row "mm: pool unrouted (model) canary" mm-tests hyp-monitor
 # oldest refuses while a reader lags; a dropped frame reference is never given
 # back; a detached reader still holds the producer back. Each makes the row
 # that guards it fail alone.
-host_job host_canary_row "frame: reader writes canary" cam-ring-tests canary-reader-writes a_reader_cannot_change_a_frame_another_reader_will_read
-host_job host_canary_row "frame: backpressure drops canary" cam-ring-tests canary-backpressure-drops backpressure_keeps_the_frame_a_reader_is_owed
-host_job host_canary_row "frame: overwrite refuses canary" cam-ring-tests canary-overwrite-refuses a_slow_reader_never_blocks_the_producer
-host_job host_canary_row "frame: reference leaks canary" cam-ring-tests canary-reference-leaks one_commit_serves_every_reader_and_the_references_end_with_the_reads
-host_job host_canary_row "frame: detach keeps canary" cam-ring-tests canary-detach-keeps a_detached_reader_holds_nothing_back
+host_job host_canary_row "frame: reader writes canary" cam-ring-tests canary-reader-writes reader_cannot_change_shared_frame
+host_job host_canary_row "frame: backpressure drops canary" cam-ring-tests canary-backpressure-drops backpressure_keeps_owed_frame
+host_job host_canary_row "frame: overwrite refuses canary" cam-ring-tests canary-overwrite-refuses slow_reader_never_blocks_producer
+host_job host_canary_row "frame: reference leaks canary" cam-ring-tests canary-reference-leaks one_commit_serves_all_readers
+host_job host_canary_row "frame: detach keeps canary" cam-ring-tests canary-detach-keeps detached_reader_holds_nothing_back
 # The Frame interface the kernel hosts (syscall-tests, frame_guards).
 host_job host_canary_row "frame: copy skip canary" syscall-tests frame-copy-skip-canary the_frame_a_producer_committed_is_the_frame_a_task_reads
 host_job host_canary_row "frame: one lend per boot canary" syscall-tests frame-lend-once-canary a_failed_buffer_lend_is_tried_again_by_the_next_attach_within_a_bound
@@ -13042,9 +13042,9 @@ host_job host_canary_row "rings: record hook region canary" rings-tests canary-h
 host_job host_canary_row "frame: copy under lock canary" syscall-tests frame-copy-under-lock-canary a_frame_goes_page_by_page_into_scattered_frames_with_the_table_free
 host_job host_canary_row "frame: first frame base canary" syscall-tests memobj-write-first-frame-canary a_frame_goes_page_by_page_into_scattered_frames_with_the_table_free
 host_job host_canary_row "memobj: write hold first frame canary" ipc-tests memobj-write-first-frame-canary a_write_hold_addresses_scattered_frames_and_outlives_its_owner
-host_job host_canary_row "frame: unowed reader holds back canary" cam-ring-tests canary-unowed-holds-back a_reader_the_pool_is_not_owed_to_never_holds_the_producer_back
-host_job host_canary_row "frame: reader recheck canary" cam-ring-tests canary-reader-skips-recheck a_reader_whose_buffer_was_reused_takes_the_newest_frame_instead
-host_job host_canary_row "frame: producer recheck canary" cam-ring-tests canary-producer-skips-recheck a_producer_that_chose_a_buffer_a_reader_then_took_leaves_it_alone
+host_job host_canary_row "frame: unowed reader holds back canary" cam-ring-tests canary-unowed-holds-back unowed_reader_never_blocks_producer
+host_job host_canary_row "frame: reader recheck canary" cam-ring-tests canary-reader-skips-recheck reused_buffer_reader_takes_newest
+host_job host_canary_row "frame: producer recheck canary" cam-ring-tests canary-producer-skips-recheck producer_leaves_newly_taken_buffer
 host_job host_canary_row "frame: cam default-allow canary" syscall-tests effect-default-allow-canary a_task_nothing_grants_the_camera_is_refused_and_recorded
 host_job host_canary_row "sound: mic default-allow canary" syscall-tests effect-default-allow-canary the_mic_effect_is_granted_only_by_a_row_that_does_not_contain_it
 host_job host_canary_row "frame: cam effect ignored canary" syscall-tests frame-effect-ignored-canary a_class_without_the_cam_effect_is_refused_and_recorded

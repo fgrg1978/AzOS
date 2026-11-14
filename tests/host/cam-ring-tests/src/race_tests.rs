@@ -62,7 +62,7 @@ fn producer_reuses_the_buffer(pool: usize) {
 /// **Canary.** `canary-reader-skips-recheck`: it returns frame 1 with the bytes
 /// of frame 5.
 #[test]
-fn a_reader_whose_buffer_was_reused_takes_the_newest_frame_instead() {
+fn reused_buffer_reader_takes_newest() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let p = pool();
     p.attach(0);
@@ -120,7 +120,7 @@ fn reader_holds(pool: usize) {
 /// **Canary.** `canary-producer-skips-recheck`: the producer writes into the
 /// buffer the reader holds, and the reader's bytes change.
 #[test]
-fn a_producer_that_chose_a_buffer_a_reader_then_took_leaves_it_alone() {
+fn producer_leaves_newly_taken_buffer() {
     let _g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let p = pool();
     p.attach(0);

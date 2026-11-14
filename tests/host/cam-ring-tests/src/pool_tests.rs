@@ -52,7 +52,7 @@ fn produce(r: &Ring) -> Option<u64> {
 }
 
 #[test]
-fn a_pool_without_buffers_claims_nothing_and_takes_no_reader() {
+fn empty_pool_claims_nothing() {
     let r = Ring::new(Policy::OverwriteOldest);
     assert!(!r.ready());
     assert!(r.claim().is_none());
@@ -69,7 +69,7 @@ fn a_pool_without_buffers_claims_nothing_and_takes_no_reader() {
 }
 
 #[test]
-fn overwrite_oldest_never_refuses_and_the_latest_frame_wins() {
+fn overwrite_oldest_latest_wins() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
     r.attach(STREAM);
@@ -89,7 +89,7 @@ fn overwrite_oldest_never_refuses_and_the_latest_frame_wins() {
 }
 
 #[test]
-fn two_readers_keep_their_own_cursors() {
+fn readers_keep_own_cursors() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
     r.attach(STREAM);
@@ -116,7 +116,7 @@ fn two_readers_keep_their_own_cursors() {
 }
 
 #[test]
-fn a_lagging_reader_skips_to_the_newest_frame() {
+fn lagging_reader_skips_to_newest() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
     r.attach(STREAM);
@@ -135,7 +135,7 @@ fn a_lagging_reader_skips_to_the_newest_frame() {
 }
 
 #[test]
-fn a_referenced_frame_is_never_overwritten() {
+fn referenced_frame_never_overwritten() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
     r.attach(STREAM);
@@ -157,7 +157,7 @@ fn a_referenced_frame_is_never_overwritten() {
 }
 
 #[test]
-fn backpressure_refuses_until_the_slowest_owed_reader_takes_its_frames() {
+fn backpressure_waits_slowest_owed() {
     let r = pool(Policy::Backpressure);
     r.attach_owed(TX);
     r.attach_owed(STREAM);
@@ -193,7 +193,7 @@ fn backpressure_refuses_until_the_slowest_owed_reader_takes_its_frames() {
 }
 
 #[test]
-fn attach_starts_at_the_newest_frame_and_detach_is_idempotent() {
+fn attach_newest_detach_idempotent() {
     let r = pool(Policy::OverwriteOldest);
     produce(&r).unwrap();
     assert!(!r.any_attached());
@@ -213,7 +213,7 @@ fn attach_starts_at_the_newest_frame_and_detach_is_idempotent() {
 /// sequence number) and sequence numbers only grow, whatever the
 /// interleaving. The producer is never refused.
 #[test]
-fn concurrent_readers_never_see_a_torn_frame() {
+fn readers_never_see_torn_frame() {
     const FRAMES: u64 = 200_000;
     let r: Arc<Ring> = Arc::new(pool(Policy::OverwriteOldest));
     r.attach(TX);
@@ -274,7 +274,7 @@ fn write_through_sink(sink: &dyn FrameSink, payloads: &[&[u8]], stamp: u64, info
 }
 
 #[test]
-fn a_frame_written_through_the_sink_carries_its_format_and_size() {
+fn sink_frame_carries_format_size() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
     write_through_sink(&r, &[b"\xff\xd8", b"jpeg", b"\xff\xd9"], 11, FrameInfo::JPEG);
@@ -298,7 +298,7 @@ fn a_frame_written_through_the_sink_carries_its_format_and_size() {
 }
 
 #[test]
-fn the_sink_is_wanted_only_while_a_reader_is_attached() {
+fn sink_wanted_only_while_attached() {
     let r = pool(Policy::OverwriteOldest);
     assert!(!FrameSink::wanted(&r));
     r.attach(TX);
@@ -308,7 +308,7 @@ fn the_sink_is_wanted_only_while_a_reader_is_attached() {
 }
 
 #[test]
-fn an_aborted_sink_frame_publishes_nothing() {
+fn aborted_sink_frame_publishes_nothing() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
     let sink: &dyn FrameSink = &r;
@@ -322,7 +322,7 @@ fn an_aborted_sink_frame_publishes_nothing() {
 }
 
 #[test]
-fn a_second_producer_cannot_claim_while_the_first_holds_a_slot() {
+fn second_producer_cannot_claim() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
     // The USB driver holds a slot across turns of its task; the capture task
@@ -340,7 +340,7 @@ fn a_second_producer_cannot_claim_while_the_first_holds_a_slot() {
 }
 
 #[test]
-fn two_producers_never_write_a_slot_together() {
+fn producers_never_share_slot() {
     // Real threads: each producer writes its own byte over a whole slot
     // between claim and commit; the reader must never see a mixed frame.
     let r = Arc::new(pool(Policy::OverwriteOldest));
@@ -382,7 +382,7 @@ fn two_producers_never_write_a_slot_together() {
 // ---- The guarantees of the class ----
 
 #[test]
-fn one_commit_serves_every_reader_and_the_references_end_with_the_reads() {
+fn one_commit_serves_all_readers() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
     r.attach(STREAM);
@@ -401,7 +401,7 @@ fn one_commit_serves_every_reader_and_the_references_end_with_the_reads() {
 }
 
 #[test]
-fn a_slow_reader_never_blocks_the_producer() {
+fn slow_reader_never_blocks_producer() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
     r.attach(STREAM);
@@ -420,7 +420,7 @@ fn a_slow_reader_never_blocks_the_producer() {
 }
 
 #[test]
-fn backpressure_keeps_the_frame_a_reader_is_owed() {
+fn backpressure_keeps_owed_frame() {
     let r = pool(Policy::Backpressure);
     r.attach_owed(TX);
     for want in 1..=N as u64 {
@@ -438,7 +438,7 @@ fn backpressure_keeps_the_frame_a_reader_is_owed() {
 }
 
 #[test]
-fn a_reader_the_pool_is_not_owed_to_never_holds_the_producer_back() {
+fn unowed_reader_never_blocks_producer() {
     let r = pool(Policy::Backpressure);
     r.attach_owed(TX);
     // The stream reader attaches plainly, takes nothing and does not go away.
@@ -454,7 +454,7 @@ fn a_reader_the_pool_is_not_owed_to_never_holds_the_producer_back() {
 }
 
 #[test]
-fn a_detached_reader_holds_nothing_back() {
+fn detached_reader_holds_nothing_back() {
     let r = pool(Policy::Backpressure);
     r.attach_owed(TX);
     r.attach_owed(STREAM);
@@ -470,7 +470,7 @@ fn a_detached_reader_holds_nothing_back() {
 }
 
 #[test]
-fn a_reader_cannot_change_a_frame_another_reader_will_read() {
+fn reader_cannot_change_shared_frame() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
     r.attach(STREAM);
