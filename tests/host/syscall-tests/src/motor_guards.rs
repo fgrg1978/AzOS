@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Host tests for the `Motor` interface the kernel hosts (D6 part A) --
-// `crates/core/syscall/src/motor_host.rs`. They restate the typed motor calls'
+// `crates/core/devhost/src/motor_host.rs`. They restate the typed motor calls'
 // tests for the endpoint ops:
 //
 // * the halt rule: while an e-stop is latched or containment is armed, a stop

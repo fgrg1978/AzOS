@@ -106,7 +106,7 @@ CORE_CRATES="
 abi arch/facade arch/api arch/riscv arch/aarch64 arch/x86_64 common sync mm limits
 api base irqchip sys gpio kill-switch bus virtio virtio-proto block net sensor actuator power
 ina219 buzzer rings records seclog pci dma iommu
-ipc sched syscall devhost stack energy
+ipc sched syscall devhost devhost-api stack energy
 crypto
 actuation channel ext-api
 config topology dtb
@@ -147,6 +147,8 @@ kit image hyp-api
 
 # `devhost` is CORE by dependency direction: `syscall` (CORE) calls the
 # kernel's device hosts and the caller of a hosted op, which it holds.
+# `devhost-api` (the DeviceHost contract and the buzzer's host, which a
+# ring-3 driver links too) is CORE for the same reason: `devhost` depends on it.
 
 # `energy` joined CORE: the scheduler's energy seams and
 # utilisation tracker (pure, no_std); `sched` (CORE) depends on it.
@@ -300,7 +302,8 @@ BASELINE_VIOLATIONS=0
 # compile time in `behavior`); `safety-core` is PROFILE now (see CORE_CRATES);
 # `syscall`'s three became OPTIONAL dependencies enabled only by its
 # `use-robot` feature (the kernel's Robot domain), with
-# `crates/core/syscall/src/no_robot.rs` standing in without it. An optional
+# `crates/core/devhost/src/no_robot.rs` standing in without it (the device
+# hosts moved to `devhost` with the same optional edges). An optional
 # dependency is not counted here: `deps_of` skips `optional = true` lines and
 # `optional_deps_of` lists them under "domain-gated edges" below, so they stay
 # visible. A NON-optional core -> profile edge is a violation again.

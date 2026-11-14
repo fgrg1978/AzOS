@@ -1329,7 +1329,7 @@ pub const ESTOP_ACTION_RC_KILL: u8 = 13;
 
 /// `SAFETY_ESTOP` action code of the SAFE STOP a dead motor commander's
 /// exit makes (Kconfig `MOTOR_COMMANDER_EXIT_STOP`,
-/// `crates/core/syscall/src/motor_commander.rs`): the wheels a ring-3 task
+/// `crates/core/devhost/src/motor_commander.rs`): the wheels a ring-3 task
 /// left at a non-zero duty are set to duty 0 when it exits or dies.
 /// `detail` is [`commander_lost_detail`]. It does NOT latch
 /// (`logger::estop_action_latches` answers `None`, as for the self-check's

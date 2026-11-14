@@ -516,7 +516,7 @@ compensation or a freshness bound. At most `TOPOLOGY_MAX_DEVICE_ROWS` rows; name
 Source: `crates/core/topology/src/parser.rs` (`handle_device_kv`),
 `crates/core/topology/src/types.rs` (`DeviceSpec`, `Topology::push_device`),
 `crates/drivers/hwbus/src/pattern.rs`, `kernel/src/boot/hwbus.rs`,
-`crates/core/syscall/src/motor_host.rs`.
+`crates/core/devhost/src/motor_host.rs`.
 
 #### `[signer.NAME]` (format 6)
 
@@ -731,7 +731,7 @@ authorize = "allow"
 
 Outside the topology crate, code reads `partition_id` and the
 `[envelope.NAME]` rows (`crates/core/syscall/src/topo_sched.rs`,
-`crates/core/actuation/src/envelope.rs`, `crates/core/syscall/src/sound_host.rs`).
+`crates/core/actuation/src/envelope.rs`, `crates/core/devhost/src/sound_host.rs`).
 Nothing outside it reads the other format-8 rows and keys (`security_boundary`,
 the guest keys `passthrough`, `static`, `pcpus`, `mem_base`, and the `tsn`,
 `fieldbus`, `audio`, `display`, `user`, `key`, `mission`, `boot_chain`,

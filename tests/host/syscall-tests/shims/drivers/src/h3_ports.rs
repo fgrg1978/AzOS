@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host stand-ins for the four interface adapters the kernel hosts in
-//! `crates/core/syscall/src/devices.rs`: `SpiPort` and `CanPort`
+//! `crates/core/devhost/src/devices.rs`: `SpiPort` and `CanPort`
 //! (`crates/drivers/bus`), `BridgePort` (the UART bridge) and `AdcPort`
 //! (`crates/drivers/sensor`'s ADS1115).
 //!

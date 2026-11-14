@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Host tests for the kernel-hosted `Sound` interface --
-// `crates/core/syscall/src/sound_host.rs`, with `khost::serve` in front of it,
+// `crates/core/devhost/src/sound_host.rs`, with `khost::serve` in front of it,
 // over the model of the virtio-sound device in `shims/drivers` (`snd::fake`):
 // the authority each op demands, what `open` checks before it touches the
 // device, a playback stream from the client's `ready` queue to the device and

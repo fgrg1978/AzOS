@@ -207,7 +207,7 @@ running the op twice and not at all.
 Consumers of the op table in the tree: the RPC engine
 (`userspace/lib/rpc/src/engine.rs`) refuses, with `IdlError::Refused`, an op with
 no delivery class instead of sending it over a link; the kernel's motor host
-(`crates/core/syscall/src/motor_host.rs`) reads `deadline_ns` and `budget_us` of
+(`crates/core/devhost/src/motor_host.rs`) reads `deadline_ns` and `budget_us` of
 a motor op as the deadline and the placement latency it hands the actuation
 gate.
 

@@ -263,7 +263,7 @@ Source: `crates/core/actuation/src/effect_gate.rs` (`Effect`, `Class`,
 `verify_operator_release`), `crates/core/actuation/src/providers.rs`,
 `crates/core/actuation/src/effect.rs`, `crates/core/ext-api/src/lib.rs`,
 `crates/drivers/kill-switch/src/lib.rs`,
-`crates/core/syscall/src/motor_host.rs`, `crates/core/syscall/src/ioring_ops.rs`
+`crates/core/devhost/src/motor_host.rs`, `crates/core/syscall/src/ioring_ops.rs`
 (`idl_call`), `crates/drivers/soc/src/effect.rs`,
 `config/kernel/Kconfig.effects` (`EFFECT_WRITE_AHEAD`).
 
@@ -544,7 +544,7 @@ effect proves nothing at commit: it is a request the gate decides again.
 
 Source: `crates/core/actuation/src/effect_spec.rs`,
 `crates/core/actuation/src/effect_gate.rs` (`judge`, `refusal_parts`, `dry_run`),
-`crates/core/syscall/src/motor_host.rs`, `crates/domains/robot/safety-core/src/actuation.rs`
+`crates/core/devhost/src/motor_host.rs`, `crates/domains/robot/safety-core/src/actuation.rs`
 (`wire_speculative_effects`), `config/kernel/Kconfig.effects` (`EFFECT_SPECULATION`,
 `EFFECT_SPEC_HELD`, `EFFECT_SPEC_DOMAINS`, `EFFECT_SPEC_WINDOW_MS`).
 

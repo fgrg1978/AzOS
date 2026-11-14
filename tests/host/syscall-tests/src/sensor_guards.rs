@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Host tests for the `Sensor` interface the kernel hosts (D6 part A) --
-// `crates/core/syscall/src/sensor_host.rs`. They restate the typed sensor
+// `crates/core/devhost/src/sensor_host.rs`. They restate the typed sensor
 // read's tests (the record, the acquisition stamp, the capability check) for
 // the endpoint op:
 //

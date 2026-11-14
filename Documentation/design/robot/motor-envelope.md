@@ -65,7 +65,7 @@ unavoidable is the gate inside the motor layer:
   (`azos_safety_core::actuation::ROBOT`).
 * The raw device interfaces cannot reach a wheel past the gate: a PWM channel
   or GPIO pin bound to a motor is refused by the kernel-hosted PWM and GPIO
-  interfaces (`crates/core/syscall/src/devices.rs`) and the I/O ring
+  interfaces (`crates/core/devhost/src/devices.rs`) and the I/O ring
   (`pwm_channel_is_motor_bound`, `gpio_pin_is_motor_bound` in
   `crates/core/syscall/src/handlers.rs`).
 * A second query, `set_motor_halt` / `actuation_halt`, answers true for a
@@ -86,7 +86,7 @@ change. With Kconfig `MOTOR_COMMANDER_EXIT_STOP` (default `y` with the robot
 domain) a ring-3 task that leaves a wheel at a non-zero duty through the
 `Motor` interface and then exits has that wheel stopped (coast, duty 0) and a
 durable `SAFETY_ESTOP` record written that does not latch
-(`crates/core/syscall/src/motor_commander.rs`).
+(`crates/core/devhost/src/motor_commander.rs`).
 
 ## Confidence-aware limit
 

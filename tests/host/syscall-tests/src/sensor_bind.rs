@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-// Host test of `Sensor::bind_vdso` (`crates/core/syscall/src/sensor_host.rs`)
+// Host test of `Sensor::bind_vdso` (`crates/core/devhost/src/sensor_host.rs`)
 // against the build of the Robot domain. The rest of the suite drives the robot
 // shims and builds only with `use-robot`; this file also builds without it, so
 // the generic image's answer is asserted by the real `SensorServer`:

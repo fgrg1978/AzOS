@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Host tests for the kernel-hosted `Frame` interface --
-// `crates/core/syscall/src/frame_host.rs::Server`: the frames a producer
+// `crates/core/devhost/src/frame_host.rs::Server`: the frames a producer
 // commits into the pool reach a task's buffer as copies, whose reader slot is
 // the task's for as long as it lives. The pool itself (references, both
 // policies, fan-out) is `tests/host/cam-ring-tests`.

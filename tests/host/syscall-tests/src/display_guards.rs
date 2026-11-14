@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Host tests for the kernel-hosted `Display` interface --
-// `crates/core/syscall/src/display.rs::Server`, and `khost::serve` in front of
+// `crates/core/devhost/src/display.rs::Server`, and `khost::serve` in front of
 // it: the authority each op demands, the claim and the console handover, the
 // bands of a surface, the copy of a present into a framebuffer that is a
 // `Vec`, the frame event on a port, the exit of the holder, and the mode list

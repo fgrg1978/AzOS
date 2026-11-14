@@ -4,7 +4,7 @@
 //! table, the wire form of its types, the rules the kernel's server applies
 //! before it touches a pixel (surface and damage checks, the claim) and the
 //! generated client and dispatcher over a mock. The server behind the row is
-//! `crates/core/syscall/src/display.rs`, driven by
+//! `crates/core/devhost/src/display.rs`, driven by
 //! `tests/host/syscall-tests/src/display_guards.rs`.
 
 use azos_devif::display::{

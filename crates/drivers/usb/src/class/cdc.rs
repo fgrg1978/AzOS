@@ -104,7 +104,7 @@
 //! Both functions are bound in the kernel (Kconfig `USB_CDC`,
 //! `kernel/src/boot/usb.rs`). The network function becomes a NIC. The serial
 //! function becomes a **port of the `Uart` table**
-//! (`crates/core/syscall/src/devices.rs`): when it is ready the kernel offers
+//! (`crates/core/devhost/src/devices.rs`): when it is ready the kernel offers
 //! it as `uart.2` ([`CdcAcm`] behind a sleeping lock, `kernel/src/boot/usb/serial.rs`),
 //! and withdraws it when the device is unplugged, so a task that holds a
 //! `uart.2` endpoint attaches its queues like on the bridge's port and the

@@ -116,7 +116,7 @@ dma-refusal-silent-canary = ["azos_ipc/dma-refusal-silent-canary"]
 ioport-open-unrecorded-canary = []
 # The syscall sources pulled in below name the robot crates through the shims
 # in `shims/` (robot, imu, gps); `use-robot` is what makes them do so
-# instead of importing `crates/core/syscall/src/no_robot.rs`.
+# instead of importing `crates/core/devhost/src/no_robot.rs`.
 default = ["use-robot", "virtio-snd", "personality-linux", "personality-foreign", "board-io", "pkg-sec-floor"]
 use-robot = []
 # Mirrors azos_syscall's `board-io`: the pulled-in khost.rs serves the `adc` key

@@ -3,7 +3,7 @@
 //! The `Spi`, `Can`, `Uart` and `Adc` rows of the registry: the host keys, the
 //! topology spelling of each interface's resource (the badge the kernel's
 //! server reads back) and the bound of every spelling. The servers behind the
-//! rows are `crates/core/syscall/src/devices.rs`, driven by
+//! rows are `crates/core/devhost/src/devices.rs`, driven by
 //! `tests/host/syscall-tests/src/h3_hosts.rs`.
 
 use azos_devif::{adc, by_key, by_name, can, key, parse_target, spi, uart, IFACES};

@@ -13921,7 +13921,7 @@ host_job host_canary_row "envelope: companion key canary" actuation-tests config
 host_job host_canary_row "envelope: ota row canary" actuation-tests envelope-row-canary an_ota_row_stops_a_domain_at_the_step_its_level_reaches
 host_job host_canary_row "envelope: rt_time row canary" actuation-tests envelope-row-canary an_rt_time_row_caps_what_one_reservation_may_take
 # R6: the dry run and the speculative chain (crates/core/actuation effect_spec.rs;
-# the Motor ops in crates/core/syscall/src/motor_host.rs). Each canary puts one
+# the Motor ops in crates/core/devhost/src/motor_host.rs). Each canary puts one
 # bug back and the named test must be the one that goes red.
 host_job host_canary_row "speculative: dry run skips admission canary" actuation-tests dry-run-skips-judge-canary a_dry_run_gives_the_receipt_the_real_call_gets_and_changes_nothing
 host_job host_canary_row "speculative: dry run queues a record canary" actuation-tests dry-run-records-canary a_hundred_held_effects_leave_nothing_until_commit_then_issue_in_order

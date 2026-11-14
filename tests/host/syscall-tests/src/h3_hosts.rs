@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Host tests for the `Spi`, `Can`, `Uart` and `Adc` interfaces the kernel
-// hosts (`crates/core/syscall/src/devices.rs`, dispatched by
+// hosts (`crates/core/devhost/src/devices.rs`, dispatched by
 // `khost.rs::serve`). The adapters behind the servers are stand-ins that only
 // record that they were reached (`shims/drivers/src/h3_ports.rs`; the
 // adapters are tested against their drivers in `tests/host/drivers-tests`):

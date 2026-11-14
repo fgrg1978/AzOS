@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Host tests for the `Gpio`, `I2c` and `Pwm` interfaces the kernel hosts
-// (D6 part A) -- `crates/core/syscall/src/devices.rs`, and
+// (D6 part A) -- `crates/core/devhost/src/devices.rs`, and
 // `crates/core/syscall/src/khost.rs::serve` in front of them. They are the
 // typed calls' tests restated for the endpoint op: which op class each op
 // demands (both directions: a read that started demanding WRITE is as wrong as
