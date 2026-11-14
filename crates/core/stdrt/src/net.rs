@@ -36,7 +36,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use crate::netpure::{self, Addr, Backoff, Kind, Op, RecvStep, AF_INET, AF_INET6, SOCK_DGRAM, SOCK_STREAM};
+use crate::netpure::{self, Addr, Backoff, Kind, Op, RecvStep};
 use crate::sys::{invoke, syscall6};
 use crate::time;
 use azos_abi::invoke as inv;
@@ -67,16 +67,12 @@ pub struct Socket {
 }
 
 impl Socket {
-    /// A new, unconnected socket. `v6` makes an `AF_INET6` one; the stack has
-    /// no UDP over IPv6, so a datagram socket there is `Unsupported` without
+    /// A new, unconnected socket. `v6` makes an IPv6 one; the stack has no
+    /// UDP over IPv6, so a datagram socket there is `Unsupported` without
     /// asking the kernel.
     pub fn new(v6: bool, stream: bool) -> Result<Socket, Kind> {
-        if v6 && !stream {
-            return Err(Kind::Unsupported);
-        }
-        let domain = if v6 { AF_INET6 } else { AF_INET } as u64;
-        let ty = if stream { SOCK_STREAM } else { SOCK_DGRAM };
-        let (h, _) = invoke(inv::DOMAIN_SELF.as_raw(), inv::DOMAIN_SOCKET, [domain, ty, 0, 0]);
+        let kind = netpure::socket_kind(v6, stream).ok_or(Kind::Unsupported)?;
+        let (h, _) = invoke(inv::DOMAIN_SELF.as_raw(), inv::DOMAIN_SOCKET, [kind.word(), 0, 0, 0]);
         if h < 0 {
             return Err(netpure::kind_of(h, Op::Socket));
         }
@@ -122,9 +118,9 @@ impl Socket {
     /// datagram socket only fixes the peer, and the stack gives it a local port.
     pub fn connect(&self, addr: &Addr) -> Result<(), Kind> {
         let held = self.hold().ok_or(Kind::InvalidInput)?;
-        let mut raw = [0u8; netpure::SOCKADDR_V6_LEN];
+        let mut raw = [0u8; netpure::SOCKADDR_LEN];
         let len = addr.encode(&mut raw);
-        let (r, _) = invoke(held.h(), inv::NODE_CONNECT, [raw.as_ptr() as u64, len as u64, 0, 0]);
+        let (r, _) = invoke(held.h(), inv::NODE_CONNECT, [raw.as_ptr() as u64, len as u64, u64::MAX, 0]);
         if r < 0 {
             return Err(netpure::kind_of(r, Op::Connect));
         }
@@ -141,7 +137,7 @@ impl Socket {
             return Err(Kind::InvalidInput);
         }
         let held = self.hold().ok_or(Kind::InvalidInput)?;
-        let mut raw = [0u8; netpure::SOCKADDR_V6_LEN];
+        let mut raw = [0u8; netpure::SOCKADDR_LEN];
         let fixed = addr.port() != 0;
         for _ in 0..if fixed { 1 } else { BIND_TRIES } {
             let port = if fixed { addr.port() } else { random_ephemeral_port() };
@@ -166,7 +162,7 @@ impl Socket {
             return Err(Kind::InvalidInput);
         }
         let held = self.hold().ok_or(Kind::InvalidInput)?;
-        let mut raw = [0u8; netpure::SOCKADDR_V6_LEN];
+        let mut raw = [0u8; netpure::SOCKADDR_LEN];
         let fixed = addr.port() != 0;
         for _ in 0..if fixed { 1 } else { BIND_TRIES } {
             let port = if fixed { addr.port() } else { random_ephemeral_port() };
@@ -273,7 +269,7 @@ impl Socket {
                 return Ok(0);
             }
             let len = buf.len().min(netpure::RECV_MAX) as u64;
-            let mut raw = [0u8; netpure::SOCKADDR_V6_LEN];
+            let mut raw = [0u8; netpure::SOCKADDR_LEN];
             let r = {
                 let held = self.hold().ok_or(Kind::InvalidInput)?;
                 if from.is_some() {
@@ -331,7 +327,7 @@ impl Socket {
         let op = if self.stream { Op::SendStream } else { Op::SendDgram };
         loop {
             let len = buf.len().min(netpure::SEND_MAX) as u64;
-            let mut raw = [0u8; netpure::SOCKADDR_V6_LEN];
+            let mut raw = [0u8; netpure::SOCKADDR_LEN];
             let r = {
                 let held = self.hold().ok_or(Kind::BrokenPipe)?;
                 match to {

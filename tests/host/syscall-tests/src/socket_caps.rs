@@ -86,19 +86,11 @@ fn ring3_caller(tid: u32) -> Scene {
 }
 
 fn udp_typed() -> i64 {
-    super::sys_socket_typed(
-        azos_net::socket::AF_INET as u64,
-        azos_net::socket::SOCK_DGRAM as u64,
-        azos_net::socket::IPPROTO_UDP as u64,
-    )
+    super::sys_socket_typed(azos_abi::net::SocketKind::UDP4.word(), 0, 0)
 }
 
 fn udp_plain() -> i64 {
-    super::sys_socket(
-        azos_net::socket::AF_INET as u64,
-        azos_net::socket::SOCK_DGRAM as u64,
-        azos_net::socket::IPPROTO_UDP as u64,
-    )
+    super::sys_socket(azos_abi::net::SocketKind::UDP4.word())
 }
 
 fn socket_cap(raw: i64) -> Cap<Socket> {
@@ -194,12 +186,12 @@ fn send_and_connect_need_write_and_recv_needs_read() {
     let wo = wo.raw().as_raw() as u64;
 
     assert_eq!(super::sys_send_typed(ro, 0, 4), err(Status::CapPerms));
-    assert_eq!(super::sys_connect_typed(ro, 0, 16), err(Status::CapPerms));
+    assert_eq!(super::sys_connect_typed(ro, 0, 20, u64::MAX), err(Status::CapPerms));
     assert_eq!(super::sys_recv_typed(ro, 0, 4), -1, "READ did not reach the receive handler");
 
     assert_eq!(super::sys_recv_typed(wo, 0, 4), err(Status::CapPerms));
     assert_eq!(super::sys_send_typed(wo, 0, 4), -1, "WRITE did not reach the send handler");
-    assert_eq!(super::sys_connect_typed(wo, 0, 16), -1, "WRITE did not reach the connect handler");
+    assert_eq!(super::sys_connect_typed(wo, 0, 20, u64::MAX), -1, "WRITE did not reach the connect handler");
 
     assert_eq!(seen(), vec![denial(CapError::MissingPerms); 3]);
 }
@@ -216,10 +208,58 @@ fn containment_refuses_send_and_connect_and_leaves_recv_and_close() {
     assert!(raw >= 0);
     azos_ipc::cap::degraded_set(true);
     assert_eq!(super::sys_send_typed(raw as u64, 0, 4), err(Status::Again));
-    assert_eq!(super::sys_connect_typed(raw as u64, 0, 16), err(Status::Again));
+    assert_eq!(super::sys_connect_typed(raw as u64, 0, 20, u64::MAX), err(Status::Again));
     assert_eq!(super::sys_recv_typed(raw as u64, 0, 4), -1, "containment reached the receive, which is READ");
     assert!(seen().is_empty(), "containment recorded as a denial: {:?}", seen());
     assert_eq!(super::sys_close_typed(raw as u64), 0, "containment blocked the close");
+}
+
+/// `DOMAIN_SOCKET` takes a native kind word: a malformed one is `Invalid`, a
+/// shared port and UDP over IPv6 `Unsupported`, a raw socket `Denied` (the
+/// kernel's own), and an address that is not one `SockAddr` `Invalid`.
+#[test]
+fn a_socket_is_made_from_a_kind_word() {
+    use azos_abi::net::SocketKind;
+    const TID: u32 = 6520;
+    let _g = serial();
+    let _s = ring3_caller(TID);
+    for k in [SocketKind::TCP4, SocketKind::TCP6, SocketKind::UDP4] {
+        let raw = super::sys_socket_typed(k.word(), 0, 0);
+        assert!(raw >= 0, "{k:?}: {raw}");
+        assert_eq!(super::sys_close_typed(raw as u64), 0);
+    }
+    assert_eq!(super::sys_socket_typed(1 << 10 | 1, 0, 0), err(Status::Invalid), "a reserved bit");
+    assert_eq!(super::sys_socket_typed(SocketKind::UDP6.word(), 0, 0), err(Status::Unsupported));
+    assert_eq!(super::sys_socket_typed(SocketKind::TCP4.word() | SocketKind::REUSE_PORT as u64, 0, 0), err(Status::Unsupported));
+    assert_eq!(super::sys_socket_typed(SocketKind::RAW.word(), 0, 0), err(Status::Denied));
+    assert_eq!(super::sys_socket_typed(SocketKind::UDP4.word(), 0x2000, 16), err(Status::Invalid), "a sockaddr_in's length");
+    release_sockets_of(TID);
+}
+
+/// A bind at create, read as a kernel caller reads it (the pointer as it is):
+/// the socket comes back bound, a taken port is the stack's `-1` with no
+/// socket left, a Linux family word `Invalid`. `NODE_CONNECT` with a deadline
+/// already past is `Deadline`.
+#[test]
+fn a_socket_binds_at_create_and_a_past_deadline_is_refused() {
+    use azos_abi::net::{SocketKind, SOCKADDR_LEN};
+    const TID: u32 = 6521;
+    let _g = serial();
+    let _s = ring3_caller(TID);
+    azos_sched::set_current_user_pt(0);
+    let at = any_addr(7530);
+    let a = super::sys_socket_typed(SocketKind::UDP4.word(), at.as_ptr() as u64, SOCKADDR_LEN as u64);
+    assert!(a >= 0, "bind at create: {a}");
+    assert_eq!(super::sys_socket_typed(SocketKind::UDP4.word(), at.as_ptr() as u64, SOCKADDR_LEN as u64), -1, "the port is taken");
+    let mut linux = at;
+    linux[0] = 2;
+    assert_eq!(super::sys_socket_typed(SocketKind::UDP4.word(), linux.as_ptr() as u64, SOCKADDR_LEN as u64), err(Status::Invalid));
+    let peer = azos_abi::net::SockAddr::v4([10, 0, 0, 9], 9000).to_bytes();
+    assert_eq!(super::sys_connect_typed(a as u64, peer.as_ptr() as u64, SOCKADDR_LEN as u64, 0), err(Status::Deadline));
+    assert_eq!(super::sys_connect_typed(a as u64, peer.as_ptr() as u64, SOCKADDR_LEN as u64, u64::MAX), 0, "a datagram socket fixes its peer");
+    assert_eq!(super::sys_close_typed(a as u64), 0);
+    azos_sched::set_current_user_pt(0x1000);
+    release_sockets_of(TID);
 }
 
 /// Handle 0 is stale on every call of the family and recorded as a Socket
@@ -232,7 +272,7 @@ fn a_forged_handle_is_stale_on_every_call_and_recorded() {
 
     assert_eq!(super::sys_send_typed(0, 0, 4), err(Status::CapStale));
     assert_eq!(super::sys_recv_typed(0, 0, 4), err(Status::CapStale));
-    assert_eq!(super::sys_connect_typed(0, 0, 16), err(Status::CapStale));
+    assert_eq!(super::sys_connect_typed(0, 0, 20, u64::MAX), err(Status::CapStale));
     assert_eq!(seen(), vec![denial(CapError::Stale); 3]);
 }
 
@@ -303,19 +343,12 @@ fn a_moved_or_stale_socket_handle_closes_only_the_holders_handle() {
 // ── Listening (NODE_LISTEN, NODE_ACCEPT) ──────────────────────────────────
 
 fn tcp_typed() -> i64 {
-    super::sys_socket_typed(
-        azos_net::socket::AF_INET as u64,
-        azos_net::socket::SOCK_STREAM as u64,
-        azos_net::socket::IPPROTO_TCP as u64,
-    )
+    super::sys_socket_typed(azos_abi::net::SocketKind::TCP4.word(), 0, 0)
 }
 
-/// A `sockaddr_in` for `0.0.0.0:port`: family (LE), port (BE), address, pad.
-fn any_addr(port: u16) -> [u8; 16] {
-    let mut a = [0u8; 16];
-    a[0] = 2;
-    a[2..4].copy_from_slice(&port.to_be_bytes());
-    a
+/// The native address `0.0.0.0:port`.
+fn any_addr(port: u16) -> [u8; azos_abi::net::SOCKADDR_LEN] {
+    azos_abi::net::SockAddr::v4([0; 4], port).to_bytes()
 }
 
 /// Bind `raw` to `0.0.0.0:port`. The address is read through the caller's
@@ -397,12 +430,7 @@ fn listen_and_accept_are_refused_on_a_socket_the_caller_does_not_own() {
     let _g = serial();
     let _s = ring3_caller(TID);
 
-    let other = azos_net::socket_create_owned(
-        azos_net::socket::AF_INET as u32,
-        azos_net::socket::SOCK_STREAM as u32,
-        azos_net::socket::IPPROTO_TCP as u32,
-        TID + 1,
-    );
+    let other = azos_net::socket_create_owned(azos_abi::net::SocketKind::TCP4, TID + 1);
     assert!(other >= 0);
     // A handle to it, as a moved capability would be.
     let cap = azos_ipc::cap_store::grant::<Socket>(TID, CapPerms::RW_DELEGATE, other as u32).unwrap();
@@ -442,17 +470,17 @@ fn an_op_mask_gates_each_socket_op_by_its_class() {
     // The handlers' own answers for a call with no buffer (-1, as in
     // `send_and_connect_need_write_and_recv_needs_read`): the op ran.
     assert_eq!(super::sys_send_typed(net, 0, 4), -1);
-    assert_eq!(super::sys_connect_typed(net, 0, 16), -1);
+    assert_eq!(super::sys_connect_typed(net, 0, 20, u64::MAX), -1);
     assert_eq!(super::sys_recv_typed(net, 0, 4), -1);
     for h in [ctl, rd] {
         assert_eq!(super::sys_send_typed(h, 0, 4), denied);
-        assert_eq!(super::sys_connect_typed(h, 0, 16), denied);
+        assert_eq!(super::sys_connect_typed(h, 0, 20, u64::MAX), denied);
         assert_eq!(super::sys_recv_typed(h, 0, 4), denied);
-        assert_eq!(super::sys_bind_typed(h, 0, 16), denied);
+        assert_eq!(super::sys_bind_typed(h, 0, 20), denied);
         assert_eq!(super::sys_mcast_join_typed(h, 0), denied);
         assert_eq!(super::sys_mcast_leave_typed(h, 0), denied);
     }
-    assert_ne!(super::sys_bind_typed(net, 0, 16), denied);
+    assert_ne!(super::sys_bind_typed(net, 0, 20), denied);
     // The close: CTL.
     for h in [net, rd] {
         assert_eq!(super::sys_close_typed(h), denied);

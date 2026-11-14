@@ -1751,6 +1751,62 @@ mod unanswered_tally {
         let lines: Vec<u32> = (1..=40).filter(|&c| worth_a_line(c)).collect();
         assert_eq!(lines, vec![1, 2, 4, 8, 16, 32]);
     }
+
+}
+
+/// The Linux personality's `socket(2)` translation (`azos_linux_abi::net`).
+#[cfg(test)]
+mod net {
+    /// `socket(2)`'s three words translate to the native kind, and the
+    /// address families to the native address, only here: the native ABI has
+    /// neither. Canary `socket-proto-ignored-canary`: the protocol is not
+    /// checked against the type and a stream asked for over UDP is a TCP one.
+    #[test]
+    fn socket_kinds() {
+        use azos_abi::net::{SockAddr, SocketKind};
+        use azos_linux_abi::{errno, net::*};
+        for (d, t, p, k) in [
+            (AF_INET, SOCK_STREAM, IPPROTO_IP, SocketKind::TCP4),
+            (AF_INET, SOCK_STREAM, IPPROTO_TCP, SocketKind::TCP4),
+            (AF_INET, SOCK_DGRAM, IPPROTO_UDP, SocketKind::UDP4),
+            (AF_INET6, SOCK_STREAM, IPPROTO_IP, SocketKind::TCP6),
+            (AF_INET6, SOCK_DGRAM, IPPROTO_IP, SocketKind::UDP6),
+            (AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_IP, SocketKind::TCP4),
+            (AF_PACKET, SOCK_RAW, 0x0300, SocketKind::RAW),
+        ] {
+            assert_eq!(socket_kind(d, t, p), Ok(k), "socket({d}, {t:#x}, {p})");
+        }
+        assert_eq!(socket_kind(AF_INET, SOCK_STREAM, IPPROTO_UDP), Err(errno::EPROTONOSUPPORT));
+        assert_eq!(socket_kind(AF_INET, SOCK_DGRAM, IPPROTO_TCP), Err(errno::EPROTONOSUPPORT));
+        assert_eq!(socket_kind(AF_INET, SOCK_RAW, IPPROTO_IP), Err(errno::EINVAL));
+        assert_eq!(socket_kind(AF_INET, SOCK_STREAM | 0x100, IPPROTO_IP), Err(errno::EINVAL));
+        assert_eq!(socket_kind(AF_PACKET, SOCK_DGRAM, 0), Err(errno::EINVAL));
+        assert_eq!(socket_kind(1, SOCK_STREAM, 0), Err(errno::EAFNOSUPPORT), "AF_UNIX");
+
+        let mut sin = [0u8; SOCKADDR_IN_LEN];
+        sin[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+        sin[2..4].copy_from_slice(&8080u16.to_be_bytes());
+        sin[4..8].copy_from_slice(&[10, 0, 2, 15]);
+        let a = sockaddr_from_linux(&sin).unwrap();
+        assert_eq!(a, SockAddr::v4([10, 0, 2, 15], 8080));
+        let mut out = [0u8; SOCKADDR_IN6_LEN];
+        assert_eq!(sockaddr_to_linux(&a, &mut out), SOCKADDR_IN_LEN);
+        assert_eq!(&out[..SOCKADDR_IN_LEN], &sin);
+
+        let ip6 = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAB, 0xCD];
+        let mut sin6 = [0u8; SOCKADDR_IN6_LEN];
+        sin6[0..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+        sin6[2..4].copy_from_slice(&443u16.to_be_bytes());
+        sin6[8..24].copy_from_slice(&ip6);
+        let b = sockaddr_from_linux(&sin6).unwrap();
+        assert_eq!(b, SockAddr::v6(ip6, 443));
+        assert_eq!(sockaddr_to_linux(&b, &mut out), SOCKADDR_IN6_LEN);
+        assert_eq!(out, sin6);
+        assert_eq!(sockaddr_from_linux(&sin6[..SOCKADDR_IN6_LEN - 1]), Err(errno::EINVAL));
+        assert_eq!(sockaddr_from_linux(&sin[..SOCKADDR_IN_LEN - 1]), Err(errno::EINVAL));
+        sin[0] = 1;
+        assert_eq!(sockaddr_from_linux(&sin), Err(errno::EAFNOSUPPORT));
+    }
 }
 
 /// `azos_linux_abi::startup`: where a role becomes a descriptor. The

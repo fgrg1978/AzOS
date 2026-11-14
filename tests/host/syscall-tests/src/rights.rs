@@ -221,11 +221,7 @@ fn the_creator_of_a_socket_may_give_it_away() {
     cap_store::reset(a);
     azos_sched::set_current_user_pt(0x1000);
     azos_sched::set_current_task_tid(a);
-    let raw = super::sys_socket_typed(
-        azos_net::socket::AF_INET as u64,
-        azos_net::socket::SOCK_DGRAM as u64,
-        azos_net::socket::IPPROTO_UDP as u64,
-    );
+    let raw = super::sys_socket_typed(azos_abi::net::SocketKind::UDP4.word(), 0, 0);
     assert!(raw > 0, "socket_typed returned {raw}");
     assert_eq!(rights_of(a, raw as u64), CapPerms::RW_DELEGATE);
     assert_eq!(super::sys_close_typed(raw as u64), 0);

@@ -77,6 +77,7 @@ pub const fn linux_task_runs(abi: bool, runtime: bool, native: Option<Arch>) -> 
 mod table;
 pub use table::{native_reach, nr, number_of, Class, Syscall, TABLE};
 pub mod tally;
+pub mod net;
 
 /// Linux errno values (the generic table).
 pub mod errno {
@@ -112,6 +113,8 @@ pub mod errno {
     pub const EDQUOT: i64 = 122;
     pub const ETIMEDOUT: i64 = 110;
     pub const ECANCELED: i64 = 125;
+    pub const EPROTONOSUPPORT: i64 = 93;
+    pub const EAFNOSUPPORT: i64 = 97;
 }
 
 /// The Linux errno of every native status, in [`Status::ALL`] order (the

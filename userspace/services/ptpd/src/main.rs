@@ -129,7 +129,7 @@ impl Host for Env {
             Link::Udp { event, .. } => {
                 // The software transmit timestamp: as late as the call allows.
                 let t = wall();
-                (sys::sendto_typed(*event, msg, Some(&sys::sockaddr_in(link::GROUP, link::PORT_EVENT))) > 0).then_some(t)
+                (sys::sendto_typed(*event, msg, Some(&sys::SockAddr::v4(link::GROUP, link::PORT_EVENT))) > 0).then_some(t)
             }
         }
     }
@@ -158,12 +158,12 @@ impl Host for Env {
 
 /// A UDP socket bound to `port` in the PTP group.
 fn udp(port: u16) -> Option<u32> {
-    let cap = sys::socket_typed(2, 2, 0);
+    let cap = sys::socket_typed(sys::SocketKind::UDP4, None);
     if cap < 0 {
         return None;
     }
     let cap = cap as u32;
-    if sys::bind_typed(cap, &sys::sockaddr_in([0, 0, 0, 0], port)) < 0 || sys::mcast_join_typed(cap, link::GROUP) < 0 {
+    if sys::bind_typed(cap, &sys::SockAddr::v4([0, 0, 0, 0], port)) < 0 || sys::mcast_join_typed(cap, link::GROUP) < 0 {
         let _ = sys::close_typed(cap);
         return None;
     }

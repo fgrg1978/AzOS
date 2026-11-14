@@ -2339,7 +2339,7 @@ mod socket_quota {
 
         let mut got = 0usize;
         for _ in 0..socket::MAX_SOCKETS {
-            if socket::socket_create_owned(socket::AF_INET, socket::SOCK_STREAM, 0, TASK) >= 0 {
+            if socket::socket_create_owned(azos_abi::net::SocketKind::TCP4, TASK) >= 0 {
                 got += 1;
             }
         }
@@ -2362,7 +2362,7 @@ mod socket_quota {
 
         let mut got = 0usize;
         for _ in 0..socket::MAX_SOCKETS {
-            if socket::socket_create(socket::AF_INET, socket::SOCK_STREAM, 0) >= 0 {
+            if socket::socket_create(azos_abi::net::SocketKind::TCP4) >= 0 {
                 got += 1;
             }
         }
@@ -4639,10 +4639,9 @@ mod udp_icmp {
     /// over one a socket bound by number holds, instead of failing.
     #[test]
     fn a_udp_connect_draws_a_port_no_other_socket_holds() {
-        use crate::socket::{socket_close, socket_connect, socket_create, socket_send, SockAddr,
-                            AF_INET, SOCK_DGRAM};
+        use crate::socket::{socket_close, socket_connect, socket_create, socket_send, SockAddr};
         let _g = begin();
-        let peer = SockAddr { family: 2, port: 9100, addr: PEER_IP };
+        let peer = SockAddr::v4(PEER_IP, 9100);
         let src_port = |fd: i32| {
             wire::clear_sent();
             assert_eq!(socket_send(fd, b"x"), 1);
@@ -4650,7 +4649,7 @@ mod udp_icmp {
             let p = &s.last().expect("a datagram on the wire").payload;
             u16::from_be_bytes([p[0], p[1]])
         };
-        let a = socket_create(AF_INET, SOCK_DGRAM, 0);
+        let a = socket_create(azos_abi::net::SocketKind::UDP4);
         assert_eq!(socket_connect(a, &peer, 0), 0);
         let pa = src_port(a);
         // The draw is a counter: the next one is this port plus one, which a
@@ -4659,7 +4658,7 @@ mod udp_icmp {
         let next = |p: u16| tcp::EPHEMERAL_MIN + ((p - tcp::EPHEMERAL_MIN) as u32 + 1).rem_euclid(span) as u16;
         let squatter = udp::bind(next(pa));
         assert!(squatter >= 0, "precondition: the next draw is free");
-        let b = socket_create(AF_INET, SOCK_DGRAM, 0);
+        let b = socket_create(azos_abi::net::SocketKind::UDP4);
         assert_eq!(socket_connect(b, &peer, 0), 0, "the connect failed on a held port");
         assert_ne!(src_port(b), next(pa), "the connect took the squatter's port");
         socket_close(a);
@@ -5185,11 +5184,11 @@ mod udp_icmp {
     /// `udp-any-source-canary`.
     #[test]
     fn a_connected_udp_socket_takes_datagrams_only_from_its_peer() {
-        use crate::socket::{socket_close, socket_connect, socket_create, socket_recv, SockAddr,
-                            AF_INET, SOCK_DGRAM};
+        use crate::socket::{socket_close, socket_connect, socket_create, socket_recv, SockAddr, FAMILY_V4};
+        use azos_abi::net::SocketKind;
         let _g = begin();
-        let peer = SockAddr { family: 2, port: 9300, addr: PEER_IP };
-        let fd = socket_create(AF_INET, SOCK_DGRAM, 0);
+        let peer = SockAddr { family: FAMILY_V4, port: 9300, addr: PEER_IP };
+        let fd = socket_create(SocketKind::UDP4);
         assert_eq!(socket_connect(fd, &peer, 0), 0);
         let local = {
             wire::clear_sent();
@@ -5219,14 +5218,15 @@ mod udp_icmp {
         udp::unbind(open as usize);
     }
 
-    /// An `AF_INET6` datagram socket made through the socket layer: bound,
+    /// An IPv6 datagram socket made through the socket layer: bound,
     /// it takes IPv6 datagrams and reports the 128-bit sender; connected, it
     /// takes its peer's alone. **Canary** `udp-any-source-canary`.
     #[test]
     fn an_ipv6_datagram_socket_binds_connects_and_filters_by_peer() {
         use crate::ipv6;
         use crate::socket::{socket_bind6, socket_close, socket_connect6_with_yield, socket_create,
-                            socket_recv, socket_recvfrom6, SockAddr6, AF_INET6, SOCK_DGRAM};
+                            socket_recv, socket_recvfrom6, SockAddr6, NO_DEADLINE};
+        use azos_abi::net::SocketKind;
         let _g = begin();
         let me = ipv6::ipv6_link_local();
         let a = [0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42];
@@ -5242,7 +5242,7 @@ mod udp_icmp {
             d[6..8].copy_from_slice(&(if ck == 0 { 0xFFFF } else { ck }).to_be_bytes());
             d
         };
-        let fd = socket_create(AF_INET6, SOCK_DGRAM, 0);
+        let fd = socket_create(SocketKind::UDP6);
         assert!(fd >= 0, "no IPv6 datagram socket");
         assert_eq!(socket_bind6(fd, &SockAddr6 { port: 7200, addr: [0; 16] }), 0);
         let mut buf = [0u8; 8];
@@ -5252,10 +5252,10 @@ mod udp_icmp {
         assert_eq!((from.addr, from.port), (a, 40200), "the 128-bit sender");
         socket_close(fd);
 
-        let c = socket_create(AF_INET6, SOCK_DGRAM, 0);
+        let c = socket_create(SocketKind::UDP6);
         let port = 7201;
         assert_eq!(socket_bind6(c, &SockAddr6 { port, addr: [0; 16] }), 0);
-        assert_eq!(socket_connect6_with_yield(c, &SockAddr6 { port: 9400, addr: a }, 0, || {}), 0);
+        assert_eq!(socket_connect6_with_yield(c, &SockAddr6 { port: 9400, addr: a }, 0, NO_DEADLINE, || {}), 0);
         udp::udpv6_rx(&b, &me, &dgram(&b, 9400, port));
         udp::udpv6_rx(&a, &me, &dgram(&a, 9401, port));
         assert_eq!(socket_recv(c, &mut buf), udp::RECV_EMPTY, "a stranger reached a connected IPv6 socket");
@@ -5594,8 +5594,8 @@ mod mcast_sockets {
     use super::NET_SERIAL as SERIAL;
     use super::{igmp, ip, socket, udp, wire};
     use socket::{
-        McastError, SockAddr, AF_INET, MAX_MCAST_GROUPS_PER_TASK, MAX_MCAST_PER_SOCKET,
-        MAX_SOCKETS, SOCK_DGRAM, SOCK_STREAM,
+        McastError, SockAddr, MAX_MCAST_GROUPS_PER_TASK, MAX_MCAST_PER_SOCKET,
+        MAX_SOCKETS,
     };
 
     const OUR_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02];
@@ -5629,13 +5629,13 @@ mod mcast_sockets {
     }
 
     fn udp_sock_owned(owner: u32) -> i32 {
-        let fd = socket::socket_create_owned(AF_INET, SOCK_DGRAM, 0, owner);
+        let fd = socket::socket_create_owned(azos_abi::net::SocketKind::UDP4, owner);
         assert!(fd >= 0, "no socket");
         fd
     }
 
     fn bind(fd: i32, port: u16) {
-        let sa = SockAddr { family: AF_INET as u16, port, addr: [0; 4] };
+        let sa = SockAddr::v4([0; 4], port);
         assert_eq!(socket::socket_bind(fd, &sa), 0, "bind {port}");
     }
 
@@ -5757,7 +5757,7 @@ mod mcast_sockets {
         let _g = begin();
         let (mine, theirs) = ([239, 23, 0, 1], [239, 23, 0, 2]);
         let s = udp_sock();
-        let other = socket::socket_create_owned(AF_INET, SOCK_DGRAM, 0, TASK + 1);
+        let other = socket::socket_create_owned(azos_abi::net::SocketKind::UDP4, TASK + 1);
         assert!(other >= 0);
         assert_eq!(join(s, &mine), Ok(()));
         assert_eq!(join(other, &theirs), Ok(()));
@@ -5774,7 +5774,7 @@ mod mcast_sockets {
     fn a_join_is_refused_for_a_tcp_socket_a_free_slot_and_an_unjoinable_group() {
         let _g = begin();
         let s = udp_sock();
-        let t = socket::socket_create_owned(AF_INET, SOCK_STREAM, 0, TASK);
+        let t = socket::socket_create_owned(azos_abi::net::SocketKind::TCP4, TASK);
         assert!(t >= 0);
         let g = [239, 24, 0, 1];
         assert_eq!(join(t, &g), Err(McastError::NotUdp));
@@ -5877,7 +5877,7 @@ mod mcast_sockets {
         assert_eq!(join(rx, &g), Ok(()));
         wire::reset();
 
-        let dst = SockAddr { family: AF_INET as u16, port: PORT, addr: g };
+        let dst = SockAddr::v4(g, PORT);
         assert_eq!(socket::socket_sendto(tx, b"loop", &dst), 4);
         let mut buf = [0u8; 16];
         let n = socket::socket_recv(rx, &mut buf);
@@ -7359,7 +7359,7 @@ mod dhcp_client {
 mod socket_table {
     use super::NET_SERIAL as SERIAL;
     use super::{socket, tcp, udp, wire};
-    use socket::{AF_INET, MAX_SOCKETS, SOCK_DGRAM, SOCK_OWNER_KERNEL, SOCK_STREAM};
+    use socket::{MAX_SOCKETS, SOCK_OWNER_KERNEL};
 
     const TASK_A: u32 = 7;
     const TASK_B: u32 = 9;
@@ -7390,15 +7390,15 @@ mod socket_table {
     }
 
     fn sa(addr: [u8; 4], port: u16) -> socket::SockAddr {
-        socket::SockAddr { family: AF_INET as u16, port, addr }
+        socket::SockAddr::v4(addr, port)
     }
 
     fn udp_sock(owner: u32) -> i32 {
-        socket::socket_create_owned(AF_INET, SOCK_DGRAM, 0, owner)
+        socket::socket_create_owned(azos_abi::net::SocketKind::UDP4, owner)
     }
 
     fn tcp_sock(owner: u32) -> i32 {
-        socket::socket_create_owned(AF_INET, SOCK_STREAM, 0, owner)
+        socket::socket_create_owned(azos_abi::net::SocketKind::TCP4, owner)
     }
 
     /// **A recycled slot must never answer for its previous occupant.**
@@ -7449,7 +7449,7 @@ mod socket_table {
         let a1 = udp_sock(TASK_A);
         let a2 = tcp_sock(TASK_A);
         let b1 = udp_sock(TASK_B);
-        let k = socket::socket_create(AF_INET, SOCK_DGRAM, 0); // kernel-owned
+        let k = socket::socket_create(azos_abi::net::SocketKind::UDP4); // kernel-owned
         assert!(a1 >= 0 && a2 >= 0 && b1 >= 0 && k >= 0);
 
         socket::socket_release_all(TASK_A);
@@ -7472,7 +7472,7 @@ mod socket_table {
     #[test]
     fn the_exit_hook_refuses_the_sentinel_tids() {
         let _g = begin();
-        let k = socket::socket_create(AF_INET, SOCK_DGRAM, 0);
+        let k = socket::socket_create(azos_abi::net::SocketKind::UDP4);
         let a = udp_sock(TASK_A);
 
         socket::socket_release_all(SOCK_OWNER_KERNEL);
@@ -7510,26 +7510,60 @@ mod socket_table {
         }
     }
 
-    /// Only AF_INET and AF_INET6, and only the two socket types this stack
-    /// implements (a datagram socket is IPv4 only).
+    /// A socket is made from a native kind word (`azos_abi::net::SocketKind`):
+    /// TCP over either family, UDP over IPv4. UDP over IPv6, a shared port and
+    /// a raw socket are not made here, and only TCP listens. Canary
+    /// `udp-listens-canary`: a UDP socket with a port opens a listener.
     #[test]
-    fn unsupported_domains_and_types_are_refused() {
+    fn kind_words_make_the_socket_they_name() {
+        use azos_abi::net::SocketKind;
         let _g = begin();
-        for domain in [0u32, 1, 3, 11, u32::MAX] {
-            assert_eq!(
-                socket::socket_create(domain, SOCK_STREAM, 0), -1,
-                "domain {domain} is not AF_INET or AF_INET6",
-            );
-        }
-        let dg = socket::socket_create(socket::AF_INET6, SOCK_DGRAM, 0);
-        assert!(dg >= 0, "an IPv6 datagram socket is offered");
-        socket::socket_close(dg);
-        for ty in [0u32, 3, 5, u32::MAX] {
-            assert_eq!(
-                socket::socket_create(AF_INET, ty, 0), -1,
-                "type {ty} is neither SOCK_STREAM nor SOCK_DGRAM",
-            );
-        }
+        let tcp = socket::socket_create_owned(SocketKind::TCP4, TASK_A);
+        let tcp6 = socket::socket_create_owned(SocketKind::TCP6, TASK_A);
+        let udp = socket::socket_create_owned(SocketKind::UDP4, TASK_A);
+        assert!(tcp >= 0 && tcp6 >= 0 && udp >= 0);
+        assert!(socket::socket_is_datagram(udp) && !socket::socket_is_datagram(tcp));
+        assert!(socket::socket_is_v6(tcp6) && !socket::socket_is_v6(tcp) && !socket::socket_is_v6(udp));
+        let udp6 = socket::socket_create_owned(SocketKind::UDP6, TASK_A);
+        assert!(udp6 >= 0 && socket::socket_is_datagram(udp6) && socket::socket_is_v6(udp6), "UDP over IPv6");
+        socket::socket_close(udp6);
+        assert_eq!(socket::socket_create_owned(SocketKind::RAW, SOCK_OWNER_KERNEL), -1, "a raw socket is socket_create_packet's");
+        let shared = SocketKind::from_word(SocketKind::TCP4.word() | SocketKind::REUSE_PORT as u64).unwrap();
+        assert_eq!(socket::socket_create_owned(shared, TASK_A), -1, "no shared port");
+
+        assert_eq!(socket::socket_bind(udp, &sa([0; 4], 7401)), 0);
+        assert_eq!(socket::socket_listen_bound(udp), -1, "a UDP socket does not listen");
+        assert_eq!(socket::socket_bind(tcp, &sa([0; 4], 7402)), 0);
+        assert_eq!(socket::socket_listen_bound(tcp), 0);
+        assert_eq!(
+            socket::socket_bind_wire(tcp6, &socket::WireAddr::V4(sa([0; 4], 7403))), -1,
+            "an IPv4 address does not bind an IPv6 socket",
+        );
+    }
+
+    /// `DOMAIN_SOCKET`'s bind at create: the socket comes back bound, and an
+    /// address it cannot take leaves no socket behind. Canary
+    /// `bind-at-create-skipped-canary`: the address is ignored.
+    #[test]
+    fn a_bind_at_create_is_one_call() {
+        use azos_abi::net::SocketKind;
+        use socket::WireAddr;
+        let _g = begin();
+        let at = WireAddr::V4(sa([0; 4], 7410));
+        let a = socket::socket_open(SocketKind::UDP4, Some(&at), TASK_A);
+        assert!(a >= 0);
+        let mut buf = [0u8; 4];
+        assert_ne!(socket::socket_recv(a, &mut buf), -1, "a bound UDP socket receives");
+        let held = (0..MAX_SOCKETS as i32).filter(|&fd| socket::socket_owner(fd) == Some(TASK_A)).count();
+        assert_eq!(socket::socket_open(SocketKind::UDP4, Some(&at), TASK_A), -1, "the port is taken");
+        let after = (0..MAX_SOCKETS as i32).filter(|&fd| socket::socket_owner(fd) == Some(TASK_A)).count();
+        assert_eq!(after, held, "a failed bind leaves no socket");
+
+        let l = socket::socket_open(SocketKind::TCP4, Some(&WireAddr::V4(sa([0; 4], 7411))), TASK_A);
+        assert!(l >= 0);
+        assert_eq!(socket::socket_listen_bound(l), 0, "the stream socket listens on the port it was made with");
+        let c = socket::socket_open(SocketKind::TCP4, None, TASK_A);
+        assert_eq!(socket::socket_listen_bound(c), -1, "a socket made with no address has no port");
     }
 
     /// The table is 16 entries and an exhausted one must report failure, not
@@ -7549,12 +7583,12 @@ mod socket_table {
         let _g = begin();
         let mut fds = Vec::new();
         for i in 0..MAX_SOCKETS {
-            let fd = socket::socket_create_owned(AF_INET, SOCK_DGRAM, 0, SOCK_OWNER_KERNEL);
+            let fd = socket::socket_create_owned(azos_abi::net::SocketKind::UDP4, SOCK_OWNER_KERNEL);
             assert!(fd >= 0, "socket {i} should have been created");
             fds.push(fd);
         }
         assert_eq!(
-            socket::socket_create_owned(AF_INET, SOCK_DGRAM, 0, SOCK_OWNER_KERNEL), -1,
+            socket::socket_create_owned(azos_abi::net::SocketKind::UDP4, SOCK_OWNER_KERNEL), -1,
             "the {MAX_SOCKETS}th+1 socket must be refused",
         );
         // Freeing one makes exactly one available again.
@@ -8577,9 +8611,9 @@ mod accept_after_peer_fin {
             "data plus FIN before any accept means CloseWait, got {}",
             st(tcp::conn_state(idx)),
         );
-        let listener = socket::socket_create_owned(socket::AF_INET, socket::SOCK_STREAM, 0, OWNER);
+        let listener = socket::socket_create_owned(azos_abi::net::SocketKind::TCP4, OWNER);
         assert!(listener >= 0);
-        let addr = socket::SockAddr { family: socket::AF_INET as u16, port: 7707, addr: [0; 4] };
+        let addr = socket::SockAddr::v4([0; 4], 7707);
         assert_eq!(socket::socket_bind(listener, &addr), 0);
         let fd = socket::socket_accept_owned(listener, OWNER);
         assert!(fd >= 0, "a half-closed connection with data was not accepted");
@@ -8613,13 +8647,13 @@ mod connect_handshake_deadline {
     const TICKS_PER_US: u64 = azos_drv_irqchip::clint::TIMER_FREQ / 1_000_000;
 
     fn tcp_socket() -> i32 {
-        let fd = socket::socket_create(socket::AF_INET, socket::SOCK_STREAM, 0);
+        let fd = socket::socket_create(azos_abi::net::SocketKind::TCP4);
         assert!(fd >= 0, "no free socket");
         fd
     }
 
     fn peer() -> socket::SockAddr {
-        socket::SockAddr { family: socket::AF_INET as u16, port: PEER_PORT, addr: PEER_IP }
+        socket::SockAddr::v4(PEER_IP, PEER_PORT)
     }
 
     /// The peer's SYN-ACK arrives after 3 s of counter time; each wait costs
@@ -8632,7 +8666,7 @@ mod connect_handshake_deadline {
         let answer_at = t0 + 3_000_000 * TICKS_PER_US;
         let mut waits = 0u64;
         let mut answered = false;
-        let rc = socket::socket_connect_with_yield(fd, &peer(), 45800, || {
+        let rc = socket::socket_connect_with_yield(fd, &peer(), 45800, socket::NO_DEADLINE, || {
             waits += 1;
             let now = azos_drv_irqchip::clint::get_time() + TICKS_PER_US;
             azos_drv_irqchip::clint::set_test_time(now);
@@ -8661,13 +8695,13 @@ mod connect_handshake_deadline {
         let fd = tcp_socket();
         let t0 = azos_drv_irqchip::clint::get_time();
         let mut waits = 0u64;
-        let rc = socket::socket_connect_with_yield(fd, &peer(), 45801, || {
+        let rc = socket::socket_connect_with_yield(fd, &peer(), 45801, socket::NO_DEADLINE, || {
             waits += 1;
             let now = azos_drv_irqchip::clint::get_time() + 1_000 * TICKS_PER_US;
             azos_drv_irqchip::clint::set_test_time(now);
         });
         let spent_us = (azos_drv_irqchip::clint::get_time() - t0) / TICKS_PER_US;
-        assert_eq!(rc, -1, "nobody answered");
+        assert_eq!(rc, socket::CONNECT_TIMED_OUT, "nobody answered");
         assert!(
             spent_us >= socket::CONNECT_HANDSHAKE_BUDGET_US
                 && spent_us <= socket::CONNECT_HANDSHAKE_BUDGET_US + 1_000,
@@ -8677,6 +8711,57 @@ mod connect_handshake_deadline {
         assert!(waits <= 10_001, "{waits} waits: the bound is the clock, not a count");
         assert_eq!(count_in(tcp::TcpState::Established), 0, "nothing may have connected");
         socket::socket_close(fd);
+    }
+
+    /// The caller's own deadline ends the wait with `TimedOut` (`NODE_CONNECT`'s
+    /// deadline word), however long the stack's budget is. **Canary:** the
+    /// deadline ignored: the wait runs to the 10 s budget.
+    #[test]
+    fn an_own_deadline_ends_the_handshake_with_timed_out() {
+        let _g = begin();
+        let fd = tcp_socket();
+        let t0 = azos_drv_irqchip::clint::get_time();
+        let deadline = t0 + 2_000_000 * TICKS_PER_US;
+        let rc = socket::socket_connect_with_yield(fd, &peer(), 45802, deadline, || {
+            let now = azos_drv_irqchip::clint::get_time() + 1_000 * TICKS_PER_US;
+            azos_drv_irqchip::clint::set_test_time(now);
+        });
+        let spent_us = (azos_drv_irqchip::clint::get_time() - t0) / TICKS_PER_US;
+        assert_eq!(rc, socket::CONNECT_TIMED_OUT);
+        assert!((2_000_000..=2_001_000).contains(&spent_us), "gave up after {spent_us} us, deadline 2 s");
+        assert_eq!(count_in(tcp::TcpState::SynSent), 0, "the connection was given up");
+        socket::socket_close(fd);
+    }
+
+    /// The ring's connect never waits: it starts the handshake, and each look
+    /// says pending until the SYN-ACK, then established. A started connect
+    /// given up (its deadline passed) frees its slot and may be started again.
+    #[test]
+    fn a_ring_connect_is_started_then_looked_at() {
+        let _g = begin();
+        let fd = tcp_socket();
+        let to = socket::WireAddr::V4(peer());
+        assert_eq!(socket::socket_connect_start(fd, &to), socket::CONNECT_PENDING);
+        assert_eq!(socket::socket_connect_poll(fd), socket::CONNECT_PENDING);
+        assert_eq!(socket::socket_connect_start(fd, &to), -1, "one connect at a time");
+        let p = super::wire::sent().last().expect("the SYN").payload.clone();
+        let (sport, seq) = (u16::from_be_bytes([p[0], p[1]]), u32::from_be_bytes([p[4], p[5], p[6], p[7]]));
+        assert_eq!(p[13] & SYN, SYN);
+        deliver(&segment(PEER_PORT, sport, 0xC000_0000, seq.wrapping_add(1), SYN | ACK, 4096, &[]));
+        assert_eq!(socket::socket_connect_poll(fd), 0, "the SYN-ACK established it");
+        socket::socket_close(fd);
+
+        let fd = tcp_socket();
+        assert_eq!(socket::socket_connect_start(fd, &to), socket::CONNECT_PENDING);
+        socket::socket_connect_abort(fd);
+        assert_eq!(count_in(tcp::TcpState::SynSent), 0, "the abort freed the slot");
+        assert_eq!(socket::socket_connect_poll(fd), -1, "nothing is started any more");
+        assert_eq!(socket::socket_connect_start(fd, &to), socket::CONNECT_PENDING, "and it may start again");
+        socket::socket_close(fd);
+
+        let udp = socket::socket_create(azos_abi::net::SocketKind::UDP4);
+        assert_eq!(socket::socket_connect_start(udp, &to), 0, "a datagram socket only fixes its peer");
+        socket::socket_close(udp);
     }
 }
 

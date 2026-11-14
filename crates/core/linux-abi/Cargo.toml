@@ -35,6 +35,9 @@ errno-passthrough-canary = []
 # Gate canary (N6): `O_APPEND` translates to the native `TRUNCATE`, so an
 # appending writer wipes the file; `append_maps_to_append` fails.
 append-maps-to-truncate-canary = []
+# Gate canary: `socket(2)`'s protocol is not checked against its type, so a
+# stream asked for with `IPPROTO_UDP` is a TCP socket; `socket_kinds` fails.
+socket-proto-ignored-canary = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

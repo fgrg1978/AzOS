@@ -708,12 +708,12 @@ impl Drop for Spawner {
 // ── Sockets ─────────────────────────────────────────────────────────────────
 
 fn listen(port: u16) -> Option<u32> {
-    let cap = sys::socket_typed(2, 1, 0);
+    let cap = sys::socket_typed(sys::SocketKind::TCP4, None);
     if cap < 0 {
         return None;
     }
     let cap = cap as u32;
-    if sys::bind_typed(cap, &sys::sockaddr_in([0, 0, 0, 0], port)) < 0 || sys::listen_typed(cap) < 0 {
+    if sys::bind_typed(cap, &sys::SockAddr::v4([0, 0, 0, 0], port)) < 0 || sys::listen_typed(cap) < 0 {
         let _ = sys::close_typed(cap);
         return None;
     }

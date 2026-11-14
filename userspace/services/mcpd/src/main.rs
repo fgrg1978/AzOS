@@ -206,11 +206,11 @@ fn ipv4(s: &str) -> Option<[u8; 4]> {
 
 /// A TCP connection to `ip:port`, or `None`.
 fn dial(ip: [u8; 4], port: u16) -> Option<u32> {
-    let cap = sys::socket_typed(2, 1, 0);
+    let cap = sys::socket_typed(sys::SocketKind::TCP4, None);
     if cap < 0 {
         return None;
     }
-    if sys::connect_typed(cap as u32, &sys::sockaddr_in(ip, port)) < 0 {
+    if sys::connect_typed(cap as u32, &sys::SockAddr::v4(ip, port), sys::NO_DEADLINE) < 0 {
         let _ = sys::close_typed(cap as u32);
         return None;
     }

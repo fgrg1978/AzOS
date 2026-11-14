@@ -335,8 +335,12 @@ pub const DOMAIN_MEMINFO: u16 = op(CapKind::Domain, CLASS_READ, 16);
 pub const DOMAIN_TASKINFO: u16 = op(CapKind::Domain, CLASS_READ, 17);
 /// The interface's IPv4 address, as `u32::from_be_bytes`.
 pub const DOMAIN_NET_GETIP: u16 = op(CapKind::Domain, CLASS_READ, 18);
-/// Create a socket: `w0` the domain, `w1` the type, `w2` the protocol; returns a
-/// `ty::SOCKET` handle with `READ|WRITE|DUP|TRANSFER`.
+/// Create a socket: `w0` its kind (`net::SocketKind`), `w1` a `net::SockAddr`
+/// to bind it to or 0, `w2` that address's length (`net::SOCKADDR_LEN`, or 0);
+/// returns a `ty::SOCKET` handle with `READ|WRITE|DUP|TRANSFER`. A malformed
+/// kind or address is `Invalid`; a shared port or UDP over IPv6 `Unsupported`;
+/// a raw socket `Denied`; `-1` when no socket could be made or the address
+/// could not be taken.
 pub const DOMAIN_SOCKET: u16 = op(CapKind::Domain, CLASS_NET, 28);
 
 // ── Domain: the caller's own process, as the kernel serves it ───────────────
@@ -489,9 +493,13 @@ pub const NODE_READ: u16 = op(CapKind::Node, CLASS_READ, 1);
 pub const NODE_WRITE: u16 = op(CapKind::Node, CLASS_WRITE, 2);
 /// Flush the file to its device. Needs `WRITE`.
 pub const NODE_FSYNC: u16 = op(CapKind::Node, CLASS_WRITE, 3);
-/// Bind a socket to the local sockaddr `w0` (16 bytes). Needs `WRITE`.
+/// Bind a socket to the local `net::SockAddr` at `w0`, `w1` its length. Needs
+/// `WRITE`.
 pub const NODE_BIND: u16 = op(CapKind::Node, CLASS_NET, 4);
-/// Connect a socket to the sockaddr `w0` of `w1` bytes. Needs `WRITE`.
+/// Connect a socket to the `net::SockAddr` at `w0` (`w1` its length), the
+/// handshake finished by `w2` (absolute nanoseconds on the time counter;
+/// `u64::MAX` for the stack's own budget): `TimedOut` when it is not,
+/// `Deadline` for a deadline already past. Needs `WRITE`.
 pub const NODE_CONNECT: u16 = op(CapKind::Node, CLASS_NET, 5);
 /// Send the buffer `w0` of `w1` bytes on a connected socket. Needs `WRITE`.
 pub const NODE_SEND: u16 = op(CapKind::Node, CLASS_NET, 6);
@@ -499,11 +507,11 @@ pub const NODE_SEND: u16 = op(CapKind::Node, CLASS_NET, 6);
 /// (0: nothing yet). A TCP socket whose connection has ended with nothing left to
 /// read answers `Eof`; any other refusal is a bare `-1` or a capability errno.
 pub const NODE_RECV: u16 = op(CapKind::Node, CLASS_NET, 7);
-/// Send the buffer `w0` of `w1` bytes to the sockaddr `w2` (0: the connected
-/// peer). Needs `WRITE`.
+/// Send the buffer `w0` of `w1` bytes to the `net::SockAddr` at `w2` (0: the
+/// connected peer). Needs `WRITE`.
 pub const NODE_SENDTO: u16 = op(CapKind::Node, CLASS_NET, 8);
-/// Receive into the buffer `w0` of `w1` bytes, the sender's sockaddr into `w2`
-/// (0: none). Needs `READ`. Does not block.
+/// Receive into the buffer `w0` of `w1` bytes, the sender's `net::SockAddr`
+/// into `w2` (0: none). Needs `READ`. Does not block.
 pub const NODE_RECVFROM: u16 = op(CapKind::Node, CLASS_NET, 9);
 /// Join IPv4 multicast group `w0` (network byte order) on a UDP socket.
 /// Needs `WRITE`.

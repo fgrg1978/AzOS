@@ -113,11 +113,8 @@ pub(crate) fn net_pair_smoke() {
     let is_server = mac[5] == 1;
 
     if is_server {
-        let fd = azos_net::socket_create(
-            azos_net::AF_INET, azos_net::SOCK_STREAM, 0);
-        let mut a = azos_net::SockAddr::new();
-        a.family = azos_net::AF_INET as u16;
-        a.port   = PORT;
+        let fd = azos_net::socket_create(azos_abi::net::SocketKind::TCP4);
+        let a = azos_net::SockAddr::v4([0; 4], PORT);
         if fd < 0
             || azos_net::socket_bind(fd, &a) < 0
             || azos_net::socket_listen_bound(fd) < 0
@@ -157,12 +154,8 @@ pub(crate) fn net_pair_smoke() {
             azos_net::socket_close(fd);
         }
     } else {
-        let fd = azos_net::socket_create(
-            azos_net::AF_INET, azos_net::SOCK_STREAM, 0);
-        let mut a = azos_net::SockAddr::new();
-        a.family = azos_net::AF_INET as u16;
-        a.port   = PORT;
-        a.addr   = SERVER;
+        let fd = azos_net::socket_create(azos_abi::net::SocketKind::TCP4);
+        let a = azos_net::SockAddr::v4(SERVER, PORT);
         // Resolve ARP first. `tcp::connect` does no address resolution:
         // on a cache miss the SYN is simply dropped and never retried,
         // so connecting cold would hang in SynSent forever. Pinging

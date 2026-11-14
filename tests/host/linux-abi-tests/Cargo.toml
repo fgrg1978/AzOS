@@ -24,6 +24,7 @@ faulted-reads-as-exited-canary = ["azos_abi/faulted-reads-as-exited-canary"]
 # `startup_fds`: a role is read from the slot its word indexes (`the_roles_number_as_linux_reads_them` goes red).
 role-index-as-fd-canary = ["azos_abi/role-index-as-fd-canary"]
 append-maps-to-truncate-canary = ["azos_linux_abi/append-maps-to-truncate-canary"]
+socket-proto-ignored-canary = ["azos_linux_abi/socket-proto-ignored-canary"]
 
 [profile.release]
 overflow-checks = true

@@ -437,7 +437,7 @@ fn node_op(c: &mut Call) -> i64 {
         NODE_FSYNC => h::sys_fsync_typed(hd),
         NODE_SEEK => h::sys_file_seek_typed(hd, w[0] as i64, w[1]),
         NODE_BIND => h::sys_bind_typed(hd, w[0], w[1]),
-        NODE_CONNECT => h::sys_connect_typed(hd, w[0], w[1]),
+        NODE_CONNECT => h::sys_connect_typed(hd, w[0], w[1], w[2]),
         NODE_SEND => h::sys_send_typed(hd, w[0], w[1]),
         NODE_RECV => h::sys_recv_typed(hd, w[0], w[1]),
         NODE_SENDTO => h::sys_sendto_typed(hd, w[0], w[1], w[2]),

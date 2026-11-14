@@ -628,11 +628,11 @@ impl Net for AzosAbi {
         if raw <= 0 { return Err(-1); }
         let ip = (raw as u32).to_be_bytes();
 
-        let fd = sys::socket_typed(2, 2, 0);          // AF_INET, SOCK_DGRAM
+        let fd = sys::socket_typed(sys::SocketKind::UDP4, None);
         if fd < 0 { return Err(-2000 + fd as i64); }
-        let rb = sys::bind_typed(fd as u32, &sys::sockaddr_in(ip, local_port));
+        let rb = sys::bind_typed(fd as u32, &sys::SockAddr::v4(ip, local_port));
         if rb != 0 { return Err(-3000 + rb as i64); }
-        let rc = sys::connect_typed(fd as u32, &sys::sockaddr_in(ip, peer_port));
+        let rc = sys::connect_typed(fd as u32, &sys::SockAddr::v4(ip, peer_port), sys::NO_DEADLINE);
         if rc != 0 { return Err(-4000 + rc as i64); }
         unsafe { *NET.0.get() = (fd, true) };
         Ok(())
@@ -665,9 +665,9 @@ impl Net for AzosAbi {
 
     fn egress_setup(&self) -> Result<(), i64> {
         if sys::net_getip() <= 0 { return Err(-1); }
-        let fd = sys::socket_typed(2, 2, 0);          // AF_INET, SOCK_DGRAM
+        let fd = sys::socket_typed(sys::SocketKind::UDP4, None);
         if fd < 0 { return Err(-2000 + fd as i64); }
-        let rc = sys::connect_typed(fd as u32, &sys::sockaddr_in([255, 255, 255, 255], 9));
+        let rc = sys::connect_typed(fd as u32, &sys::SockAddr::v4([255, 255, 255, 255], 9), sys::NO_DEADLINE);
         if rc != 0 { return Err(-4000 + rc as i64); }
         unsafe { *EGRESS.0.get() = (fd, true) };
         Ok(())
@@ -698,11 +698,11 @@ impl Net for AzosAbi {
     /// never share a 4-tuple.
     fn tcp_open(&self, port: u16) -> Result<(), i64> {
         use core::sync::atomic::Ordering::Relaxed;
-        let fd = sys::socket_typed(2, 1, 0);          // AF_INET, SOCK_STREAM
+        let fd = sys::socket_typed(sys::SocketKind::TCP4, None);
         if fd < 0 { return Err(-2000 + fd as i64); }
         TCP_REFUSED.store(0, Relaxed);
         // Blocks until the handshake completes (or fails).
-        let rc = sys::connect_typed(fd as u32, &sys::sockaddr_in(super::bench_core::TCP_HOST_IP, port));
+        let rc = sys::connect_typed(fd as u32, &sys::SockAddr::v4(super::bench_core::TCP_HOST_IP, port), sys::NO_DEADLINE);
         if rc != 0 {
             let _ = sys::close_typed(fd as u32);
             return Err(-4000 + rc as i64);

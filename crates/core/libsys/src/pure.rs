@@ -97,30 +97,6 @@ pub fn below_root(path: &[u8]) -> &[u8] {
     &path[i..]
 }
 
-/// Build a `sockaddr_in` in the exact 16-byte layout
-/// `read_sockaddr` parses (`crates/core/syscall/src/handlers.rs:789`):
-/// `family(u16 LE) | port(u16 BE) | addr(4 bytes) | 8 bytes pad`.
-///
-/// The kernel reads exactly 16 bytes, never `addrlen`, so handing it a
-/// shorter buffer is a read past the end of the caller's object. Producing
-/// the array here is what makes `&[u8; 16]` on `bind`/`connect` enforceable.
-pub fn sockaddr_in(ip: [u8; 4], port: u16) -> [u8; 16] {
-    /// AF_INET, as `read_sockaddr` expects it (little-endian u16).
-    const AF_INET: u16 = 2;
-    let mut sa = [0u8; 16];
-    let fam = AF_INET.to_le_bytes();
-    let p = port.to_be_bytes();
-    sa[0] = fam[0];
-    sa[1] = fam[1];
-    sa[2] = p[0];
-    sa[3] = p[1];
-    sa[4] = ip[0];
-    sa[5] = ip[1];
-    sa[6] = ip[2];
-    sa[7] = ip[3];
-    sa
-}
-
 // The ring over shared memory is `azos_rings::region` (the kernel produces
 // into it too, so its layout is shared by both sides). `lib.rs` re-exports it,
 // so every `azos_libsys::SpscRing` path resolves.

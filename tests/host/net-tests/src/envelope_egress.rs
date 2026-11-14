@@ -12,7 +12,7 @@
 
 #![cfg(test)]
 
-use crate::socket::{self, SockAddr, AF_INET, AF_INET6, EGRESS_REFUSED, SOCK_DGRAM, SOCK_STREAM};
+use crate::socket::{self, SockAddr, EGRESS_REFUSED};
 use crate::{arp, igmp, tcp, udp, wire, NET_SERIAL};
 use azos_common::envelope::DestClass;
 use std::sync::Mutex;
@@ -79,7 +79,7 @@ fn asked() -> usize {
 }
 
 fn to(addr: [u8; 4], port: u16) -> SockAddr {
-    SockAddr { family: AF_INET as u16, port, addr }
+    SockAddr::v4(addr, port)
 }
 
 /// A bound UDP socket (an unbound one cannot send).
@@ -87,12 +87,12 @@ fn bound(fd: i32) -> i32 {
     static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(41_000);
     assert!(fd >= 0);
     let port = PORT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(socket::socket_bind(fd, &SockAddr { family: AF_INET as u16, port, addr: [0; 4] }), 0);
+    assert_eq!(socket::socket_bind(fd, &SockAddr::v4([0; 4], port)), 0);
     fd
 }
 
 fn udp_sock(owner: u32) -> i32 {
-    bound(socket::socket_create_owned(AF_INET, SOCK_DGRAM, 0, owner))
+    bound(socket::socket_create_owned(azos_abi::net::SocketKind::UDP4, owner))
 }
 
 fn datagrams_to(dst: [u8; 4]) -> usize {
@@ -171,9 +171,9 @@ fn a_connect_asks_once_for_the_peer_and_a_refused_one_connects_nothing() {
 #[test]
 fn a_tcp_connect_past_the_reach_sends_no_syn() {
     let _s = begin(1);
-    let fd = socket::socket_create_owned(AF_INET, SOCK_STREAM, 0, TASK);
+    let fd = socket::socket_create_owned(azos_abi::net::SocketKind::TCP4, TASK);
     assert!(fd >= 0);
-    let rc = socket::socket_connect_with_yield(fd, &to(PUBLIC, 443), 0, || {});
+    let rc = socket::socket_connect_with_yield(fd, &to(PUBLIC, 443), 0, socket::NO_DEADLINE, || {});
     assert_eq!(rc, EGRESS_REFUSED, "tcp_connect_is_refused");
     assert!(wire::sent().iter().all(|s| s.dst_ip != PUBLIC), "a SYN left");
     let rc = socket::socket_connect(fd, &to(PRIVATE, 443), 0);
@@ -187,7 +187,7 @@ fn a_tcp_connect_past_the_reach_sends_no_syn() {
 #[test]
 fn an_ipv6_connect_is_classed_by_its_address() {
     let _s = begin(1);
-    let fd = socket::socket_create_owned(AF_INET6, SOCK_STREAM, 0, TASK);
+    let fd = socket::socket_create_owned(azos_abi::net::SocketKind::TCP6, TASK);
     assert!(fd >= 0);
     let mut a = [0u8; 16];
     a[0] = 0x20;
@@ -196,33 +196,31 @@ fn an_ipv6_connect_is_classed_by_its_address() {
     a[3] = 0xb8;
     a[15] = 1;
     let dst = socket::SockAddr6 { port: 443, addr: a };
-    assert_eq!(socket::socket_connect6_with_yield(fd, &dst, 0, || {}), EGRESS_REFUSED, "ipv6_connect_is_refused");
+    assert_eq!(socket::socket_connect6_with_yield(fd, &dst, 0, socket::NO_DEADLINE, || {}), EGRESS_REFUSED, "ipv6_connect_is_refused");
     assert_eq!(ASKED.lock().unwrap()[0], (TASK, DestClass::Public as u8, 1, 443));
 }
 
-/// A task's `sockaddr_in6`, as `std` encodes it, reaches the IPv6 connect
-/// (`NODE_CONNECT` read only 16 bytes and called the IPv4 one, which refuses
-/// an `AF_INET6` socket with -1). **Canary.** Parse `AF_INET6` as the IPv4
-/// form in `WireAddr::parse`: -1, red.
+/// A task's IPv6 address, as `std` encodes it (the native `SockAddr`),
+/// reaches the IPv6 connect, and an IPv4 one the IPv4 calls. **Canary.** Read
+/// the IPv6 form as an IPv4 address in `WireAddr::from_native`: -1, red.
 #[test]
-fn a_ring3_sockaddr_in6_reaches_the_ipv6_connect() {
+fn a_ring3_ipv6_address_reaches_the_ipv6_connect() {
     let _s = begin(1);
-    let fd = socket::socket_create_owned(AF_INET6, SOCK_STREAM, 0, TASK);
+    let fd = socket::socket_create_owned(azos_abi::net::SocketKind::TCP6, TASK);
     assert!(fd >= 0);
     let mut ip = [0u8; 16];
     ip[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
     ip[15] = 1;
-    let mut raw = [0u8; crate::netpure::SOCKADDR_V6_LEN];
-    let n = crate::netpure::Addr::V6 { ip, port: 443, flowinfo: 7, scope_id: 2 }.encode(&mut raw);
-    assert_eq!(n, socket::SOCKADDR_IN6_LEN);
-    assert!(socket::WireAddr::parse(&raw[..socket::SOCKADDR_IN_LEN]).is_none(), "16 bytes are not a sockaddr_in6");
-    let a = socket::WireAddr::parse(&raw[..n]).expect("a sockaddr_in6");
-    assert_eq!(socket::socket_connect_wire_with_yield(fd, &a, 0, || {}), EGRESS_REFUSED, "the IPv6 connect asked the gate");
+    let mut raw = [0u8; crate::netpure::SOCKADDR_LEN];
+    crate::netpure::Addr::V6 { ip, port: 443, flowinfo: 7, scope_id: 2 }.encode(&mut raw);
+    let native = azos_abi::net::SockAddr::from_bytes(&raw).expect("a native address");
+    let a = socket::WireAddr::from_native(&native);
+    assert_eq!(socket::socket_connect_wire_with_yield(fd, &a, 0, socket::NO_DEADLINE, || {}), EGRESS_REFUSED, "the IPv6 connect asked the gate");
     assert_eq!(ASKED.lock().unwrap()[0], (TASK, DestClass::Public as u8, 1, 443));
-    // The IPv4 form still reaches the IPv4 calls.
-    let mut raw4 = [0u8; crate::netpure::SOCKADDR_V6_LEN];
-    let n4 = crate::netpure::Addr::V4 { ip: PRIVATE, port: 53 }.encode(&mut raw4);
-    assert!(matches!(socket::WireAddr::parse(&raw4[..n4]), Some(socket::WireAddr::V4(SockAddr { port: 53, addr: PRIVATE, .. }))));
+    let mut raw4 = [0u8; crate::netpure::SOCKADDR_LEN];
+    crate::netpure::Addr::V4 { ip: PRIVATE, port: 53 }.encode(&mut raw4);
+    let native4 = azos_abi::net::SockAddr::from_bytes(&raw4).expect("a native address");
+    assert!(matches!(socket::WireAddr::from_native(&native4), socket::WireAddr::V4(SockAddr { port: 53, addr: PRIVATE, .. })));
 }
 
 /// What is not gated: loopback, a kernel-owned socket (the companion link, OTA,
@@ -233,7 +231,7 @@ fn loopback_the_kernels_own_sockets_and_a_missing_gate_are_not_held() {
     let fd = udp_sock(TASK);
     assert_eq!(socket::socket_connect(fd, &to([127, 0, 0, 1], 9), 0), 0);
     assert_eq!(asked(), 0, "loopback never leaves the node");
-    let k = bound(socket::socket_create(AF_INET, SOCK_DGRAM, 0));
+    let k = bound(socket::socket_create(azos_abi::net::SocketKind::UDP4));
     assert_eq!(socket::socket_sendto(k, b"x", &to(PUBLIC, 123)), 1);
     assert_eq!(asked(), 0, "a kernel socket belongs to no Domain");
     socket::clear_egress_gate_for_test();
@@ -279,9 +277,9 @@ fn an_accepted_connection_is_held_to_the_owners_envelope() {
     use super::tcp_options::{handshake, mss};
     let _s = begin(0);
     tcp::init([0x02, 0, 0, 0, 0, 0x02], [10, 0, 0, 2]);
-    let lfd = socket::socket_create_owned(AF_INET, SOCK_STREAM, 0, TASK);
+    let lfd = socket::socket_create_owned(azos_abi::net::SocketKind::TCP4, TASK);
     assert!(lfd >= 0);
-    assert_eq!(socket::socket_bind(lfd, &SockAddr { family: AF_INET as u16, port: 7740, addr: [0; 4] }), 0);
+    assert_eq!(socket::socket_bind(lfd, &SockAddr { family: socket::FAMILY_V4, port: 7740, addr: [0; 4] }), 0);
     assert_eq!(socket::socket_listen_bound(lfd), 0);
     handshake(7740, 41740, 0x4000_0000, &mss(1460), 4096);
     let fd = socket::socket_accept_owned(lfd, TASK);
@@ -302,13 +300,13 @@ fn an_accepted_connection_is_held_to_the_owners_envelope() {
 #[test]
 fn a_tighter_level_asks_again_for_an_ipv6_peer_too() {
     let _s = begin(0);
-    let fd = socket::socket_create_owned(AF_INET6, SOCK_DGRAM, 0, TASK);
+    let fd = socket::socket_create_owned(azos_abi::net::SocketKind::UDP6, TASK);
     assert!(fd >= 0);
     let mut a = [0u8; 16];
     a[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
     a[15] = 1;
     let dst = socket::SockAddr6 { port: 443, addr: a };
-    assert_eq!(socket::socket_connect6_with_yield(fd, &dst, 0, || {}), 0);
+    assert_eq!(socket::socket_connect6_with_yield(fd, &dst, 0, socket::NO_DEADLINE, || {}), 0);
     assert_ne!(socket::socket_send(fd, b"x"), EGRESS_REFUSED);
     let before = asked();
     assert_ne!(socket::socket_send(fd, b"x"), EGRESS_REFUSED);

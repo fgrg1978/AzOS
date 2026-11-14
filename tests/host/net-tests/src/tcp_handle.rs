@@ -75,16 +75,16 @@ fn a_stale_handle_closes_nothing_after_its_slot_is_reissued() {
 #[test]
 fn closing_an_fd_whose_slot_was_reissued_leaves_the_new_owner_alone() {
     let _g = begin();
-    use crate::socket::{socket_close, socket_connect, socket_create, SockAddr, AF_INET, SOCK_STREAM};
-    let peer = |port| SockAddr { family: 2, port, addr: PEER_IP };
+    use crate::socket::{socket_close, socket_connect, socket_create, SockAddr};
+    let peer = |port| SockAddr::v4(PEER_IP, port);
 
-    let fd1 = socket_create(AF_INET, SOCK_STREAM, 0);
+    let fd1 = socket_create(azos_abi::net::SocketKind::TCP4);
     assert!(fd1 >= 0);
     assert_eq!(socket_connect(fd1, &peer(9010), 0), 0, "connect fd1");
     let (p1, isn1) = last_syn();
     refuse(9010, p1, isn1);
 
-    let fd2 = socket_create(AF_INET, SOCK_STREAM, 0);
+    let fd2 = socket_create(azos_abi::net::SocketKind::TCP4);
     assert!(fd2 >= 0 && fd2 != fd1);
     assert_eq!(socket_connect(fd2, &peer(9011), 0), 0, "connect fd2");
     let h1 = crate::socket::socket_tcp_conn(fd1).expect("fd1 has a connection");
@@ -122,13 +122,13 @@ fn two_consecutive_connects_get_different_ephemeral_ports() {
 #[test]
 fn a_reused_fd_connects_from_a_new_port() {
     let _g = begin();
-    use crate::socket::{socket_close, socket_connect, socket_create, SockAddr, AF_INET, SOCK_STREAM};
-    let peer = SockAddr { family: 2, port: 9030, addr: PEER_IP };
-    let fd = socket_create(AF_INET, SOCK_STREAM, 0);
+    use crate::socket::{socket_close, socket_connect, socket_create, SockAddr};
+    let peer = SockAddr::v4(PEER_IP, 9030);
+    let fd = socket_create(azos_abi::net::SocketKind::TCP4);
     assert_eq!(socket_connect(fd, &peer, 0), 0);
     let (p1, _) = last_syn();
     socket_close(fd);
-    let fd2 = socket_create(AF_INET, SOCK_STREAM, 0);
+    let fd2 = socket_create(azos_abi::net::SocketKind::TCP4);
     assert_eq!(fd2, fd, "precondition: the fd is reused");
     assert_eq!(socket_connect(fd2, &peer, 0), 0);
     let (p2, _) = last_syn();

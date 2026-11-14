@@ -10,35 +10,24 @@ use super::{ethernet, igmp, ip, ipv6, tcp, udp};
 pub use azos_limits::MAX_SOCKETS;
 use azos_common::envelope::{classify_v4, classify_v6, DestClass};
 
-// Domain
-pub const AF_INET: u32  = 2;
-/// IPv6 stream and datagram sockets. A datagram socket binds with
-/// [`socket_bind6`], connects with [`socket_connect6_with_yield`] and reports
-/// a sender with [`socket_recvfrom6`].
-pub const AF_INET6: u32 = 10;
+use azos_abi::net::{SocketKind, Transport};
 
-/// Raw link-layer sockets: whole Ethernet frames in and out of one
-/// interface, picked by EtherType. See [`packet_rx`].
-pub const AF_PACKET: u32 = 17;
+/// [`SockAddr::family`] of an IPv4 address.
+pub const FAMILY_V4: u16 = azos_abi::net::FAMILY_V4 as u16;
+/// [`SockAddr::family`] of a stream socket bound over IPv6 (its port only).
+pub const FAMILY_V6: u16 = azos_abi::net::FAMILY_V6 as u16;
+/// [`SockAddr::family`] of a packet socket's sender: `port` is the interface
+/// the frame came in on.
+pub const FAMILY_LINK: u16 = 0x11;
 
-// Type
-pub const SOCK_STREAM: u32 = 1;   // TCP
-pub const SOCK_DGRAM:  u32 = 2;   // UDP
-/// The only type of an `AF_PACKET` socket.
-pub const SOCK_RAW:    u32 = 3;
-
-/// `proto` of an `AF_PACKET` socket that wants every EtherType (Linux's
-/// `ETH_P_ALL`, kept so the number means the same to a port of a Linux
-/// program). Any other value is the one EtherType the socket receives and
-/// may send, in host byte order (`0x88F7`, not its byte-swapped form).
+/// The EtherType a packet socket asks for to receive every frame. Any other
+/// value is the one EtherType the socket receives and may send, in host byte
+/// order (`0x88F7`, not its byte-swapped form).
 pub const ETH_P_ALL: u32 = 0x0003;
-
-// Proto
-pub const IPPROTO_TCP: u32 = 6;
-pub const IPPROTO_UDP: u32 = 17;
 
 #[derive(Clone, Copy)]
 pub struct SockAddr {
+    /// [`FAMILY_V4`], [`FAMILY_V6`] or [`FAMILY_LINK`]; 0 for none.
     pub family: u16,
     pub port:   u16,    // host byte order
     pub addr:   [u8; 4],
@@ -47,6 +36,11 @@ pub struct SockAddr {
 impl SockAddr {
     pub const fn new() -> Self {
         SockAddr { family: 0, port: 0, addr: [0; 4] }
+    }
+
+    /// The IPv4 address `addr`, port `port`.
+    pub const fn v4(addr: [u8; 4], port: u16) -> Self {
+        SockAddr { family: FAMILY_V4, port, addr }
     }
 }
 
@@ -58,15 +52,8 @@ pub struct SockAddr6 {
     pub addr: [u8; 16],
 }
 
-/// Bytes of the `sockaddr_in` a task passes: the family (`u16` little
-/// endian), the port (big endian), the address, 8 bytes of padding.
-pub const SOCKADDR_IN_LEN: usize = 16;
-/// Bytes of a `sockaddr_in6`, Linux's layout (the one `azos_stdrt::netpure`
-/// writes): the family, the port (big endian), the flow info (big endian),
-/// the 16 address bytes, the scope id.
-pub const SOCKADDR_IN6_LEN: usize = 28;
-
-/// The socket address a task passes to `NODE_BIND` or `NODE_CONNECT`.
+/// The socket address a task names (`azos_abi::net::SockAddr`), in the
+/// stack's own two forms.
 #[derive(Clone, Copy)]
 pub enum WireAddr {
     V4(SockAddr),
@@ -74,24 +61,17 @@ pub enum WireAddr {
 }
 
 impl WireAddr {
-    /// Read the bytes a task passed (as many as its length said, at most
-    /// [`SOCKADDR_IN6_LEN`]). `AF_INET6` needs the whole `sockaddr_in6`; any
-    /// other family is the 16-byte IPv4 form, as these calls have always read
-    /// it. The flow info and the scope id are not kept: the stack routes on
-    /// neither. `None` when the bytes are short of the family's form.
-    pub fn parse(raw: &[u8]) -> Option<WireAddr> {
-        if raw.len() < SOCKADDR_IN_LEN {
-            return None;
+    /// The native address, which `SockAddr::from_bytes` already checked.
+    pub fn from_native(a: &azos_abi::net::SockAddr) -> WireAddr {
+        match a.ipv4() {
+            Some(ip) => WireAddr::V4(SockAddr::v4(ip, a.port())),
+            None => WireAddr::V6(SockAddr6 { port: a.port(), addr: a.addr }),
         }
-        let family = u16::from_le_bytes([raw[0], raw[1]]);
-        let port = u16::from_be_bytes([raw[2], raw[3]]);
-        if family == AF_INET6 as u16 {
-            let a = raw.get(8..24).filter(|_| raw.len() >= SOCKADDR_IN6_LEN)?;
-            let mut addr = [0u8; 16];
-            addr.copy_from_slice(a);
-            return Some(WireAddr::V6(SockAddr6 { port, addr }));
-        }
-        Some(WireAddr::V4(SockAddr { family, port, addr: [raw[4], raw[5], raw[6], raw[7]] }))
+    }
+
+    /// Over IPv6.
+    pub const fn v6(&self) -> bool {
+        matches!(self, WireAddr::V6(_))
     }
 }
 
@@ -100,7 +80,7 @@ enum SockKind {
     Free,
     Tcp,
     Udp,
-    /// `AF_PACKET`: `Socket::slot` is its ring in [`PACKETS`].
+    /// A packet socket: `Socket::slot` is its ring in [`PACKETS`].
     Packet,
 }
 
@@ -131,9 +111,9 @@ struct Socket {
     tcp:    Option<tcp::TcpHandle>,
     local:  SockAddr,
     remote: SockAddr,
-    /// The peer of a connected `AF_INET6` datagram socket.
+    /// The peer of a connected IPv6 datagram socket.
     remote6: SockAddr6,
-    /// Created with `AF_INET6`: a stream socket that listens for, accepts and
+    /// Created over IPv6: a stream socket that listens for, accepts and
     /// connects over IPv6 only. `local.port` holds its bound port.
     v6:     bool,
     /// TID that created this socket, or [`SOCK_OWNER_KERNEL`].
@@ -486,8 +466,8 @@ fn egress_admitted_v6(fd: usize, dst: &SockAddr6) -> bool {
 /// and echo server in `crates/core/shell`). Sockets it hands out carry
 /// [`SOCK_OWNER_KERNEL`] and are therefore never reachable through the
 /// syscall gate. Userspace goes through [`socket_create_owned`].
-pub fn socket_create(domain: u32, sock_type: u32, proto: u32) -> i32 {
-    socket_create_owned(domain, sock_type, proto, SOCK_OWNER_KERNEL)
+pub fn socket_create(kind: SocketKind) -> i32 {
+    socket_create_owned(kind, SOCK_OWNER_KERNEL)
 }
 
 /// Create a new socket stamped with `owner`. Returns a
@@ -498,21 +478,17 @@ pub fn socket_create(domain: u32, sock_type: u32, proto: u32) -> i32 {
 /// agnostic. Every later entry point is gated against this stamp — see the
 /// `owner` field on `Socket` for what that prevents.
 ///
-/// `AF_PACKET` + `SOCK_RAW` makes a raw link-layer socket whose `proto` is the
-/// EtherType it wants (see [`packet_rx`]); only the kernel may own one.
-pub fn socket_create_owned(domain: u32, sock_type: u32, proto: u32, owner: u32) -> i32 {
-    if domain == AF_PACKET {
-        return create_packet(sock_type, proto, owner);
+/// A TCP or UDP socket over either family. A shared port is not offered; a
+/// raw socket is [`socket_create_packet`]'s.
+pub fn socket_create_owned(kind: SocketKind, owner: u32) -> i32 {
+    if kind.reuse_port() {
+        return -1;
     }
-    let v6 = match domain {
-        AF_INET  => false,
-        AF_INET6 => true,
-        _        => return -1,
-    };
-    let kind = match sock_type {
-        SOCK_STREAM => SockKind::Tcp,
-        SOCK_DGRAM  => SockKind::Udp,
-        _           => return -1,
+    let v6 = kind.v6();
+    let kind = match kind.transport() {
+        Transport::Tcp => SockKind::Tcp,
+        Transport::Udp => SockKind::Udp,
+        _ => return -1,
     };
     let mut t = SOCKS.lock();
 
@@ -585,6 +561,24 @@ pub fn socket_tcp_conn(fd: i32) -> Option<tcp::TcpHandle> {
     if s.kind == SockKind::Tcp { s.tcp } else { None }
 }
 
+/// A socket of `kind` for `owner`, bound to `bind` when it names an address:
+/// the socket, or -1 when none could be made, or the bind's own answer when
+/// the address could not be taken (the socket is closed again then).
+pub fn socket_open(kind: SocketKind, bind: Option<&WireAddr>, owner: u32) -> i32 {
+    let fd = socket_create_owned(kind, owner);
+    if fd < 0 {
+        return fd;
+    }
+    if let Some(a) = bind {
+        let r = if cfg!(feature = "bind-at-create-skipped-canary") { 0 } else { socket_bind_wire(fd, a) };
+        if r < 0 {
+            socket_close(fd);
+            return r;
+        }
+    }
+    fd
+}
+
 /// Bind a socket to a local address/port.
 pub fn socket_bind(fd: i32, addr: &SockAddr) -> i32 {
     if fd < 0 || fd as usize >= MAX_SOCKETS { return -1; }
@@ -618,7 +612,7 @@ pub fn socket_bind(fd: i32, addr: &SockAddr) -> i32 {
     }
 }
 
-/// Bind an `AF_INET6` stream or datagram socket to a local port.
+/// Bind an IPv6 stream or datagram socket to a local port.
 ///
 /// `addr.addr` must be the unspecified address `::` or one of ours. The
 /// listener that follows takes the whole family either way — as
@@ -632,7 +626,7 @@ pub fn socket_bind6(fd: i32, addr: &SockAddr6) -> i32 {
     match kind {
         SockKind::Tcp => {
             SOCKS.lock().sockets[fd as usize].local =
-                SockAddr { family: AF_INET6 as u16, port: addr.port, addr: [0; 4] };
+                SockAddr { family: FAMILY_V6, port: addr.port, addr: [0; 4] };
             0
         }
         SockKind::Udp => {
@@ -640,16 +634,18 @@ pub fn socket_bind6(fd: i32, addr: &SockAddr6) -> i32 {
             if slot < 0 { return -1; }
             let mut t = SOCKS.lock();
             t.sockets[fd as usize].slot  = slot;
-            t.sockets[fd as usize].local = SockAddr { family: AF_INET6 as u16, port: addr.port, addr: [0; 4] };
+            t.sockets[fd as usize].local = SockAddr { family: FAMILY_V6, port: addr.port, addr: [0; 4] };
             0
         }
         _ => -1,
     }
 }
 
-/// `NODE_BIND` for either family: [`socket_bind`] or [`socket_bind6`].
+/// `NODE_BIND` for either family: [`socket_bind`] or [`socket_bind6`]. An
+/// IPv4 address does not bind a socket made over IPv6.
 pub fn socket_bind_wire(fd: i32, addr: &WireAddr) -> i32 {
     match addr {
+        WireAddr::V4(_) if socket_is_v6(fd) => -1,
         WireAddr::V4(a) => socket_bind(fd, a),
         WireAddr::V6(a) => socket_bind6(fd, a),
     }
@@ -664,7 +660,7 @@ pub fn socket_listen_bound(fd: i32) -> i32 {
         let t = SOCKS.lock();
         (t.sockets[fd_idx].kind, t.sockets[fd_idx].local.port, t.sockets[fd_idx].v6)
     };
-    if kind != SockKind::Tcp { return -1; }
+    if kind != SockKind::Tcp && !(cfg!(feature = "udp-listens-canary") && kind == SockKind::Udp) { return -1; }
     if port == 0 { return -1; }
     let Some(h) = (if v6 { tcp::TcpHandle::listen6(port) } else { tcp::TcpHandle::listen(port) })
     else { return -1 };
@@ -787,7 +783,7 @@ pub fn socket_connect(fd: i32, addr: &SockAddr, src_port: u16) -> i32 {
             if slot < 0 { return -1; }
             t = SOCKS.lock();
             t.sockets[fd].slot = slot;
-            t.sockets[fd].local = SockAddr { family: 2, port, addr: [0, 0, 0, 0] };
+            t.sockets[fd].local = SockAddr::v4([0; 4], port);
         }
         t.sockets[fd].remote = *addr;
         udp::connect_peer(t.sockets[fd].slot as usize, addr.addr, addr.port);
@@ -860,6 +856,7 @@ pub fn socket_connect_with_yield<F: FnMut()>(
     fd: i32,
     addr: &SockAddr,
     src_port: u16,
+    deadline: u64,
     mut yield_fn: F,
 ) -> i32 {
     if fd < 0 || fd as usize >= MAX_SOCKETS { return -1; }
@@ -892,7 +889,8 @@ pub fn socket_connect_with_yield<F: FnMut()>(
     let Some(h) = tcp::TcpHandle::connect_with_yield(addr.addr, addr.port, src_port,
                                                      &mut yield_fn)
     else { return -1 };
-    if !await_handshake(h, &mut yield_fn) { return -1; }
+    let r = await_handshake(h, deadline, &mut yield_fn);
+    if r != 0 { return r; }
 
     let mut t = SOCKS.lock();
     t.sockets[fd].slot   = h.slot() as i32;
@@ -901,7 +899,7 @@ pub fn socket_connect_with_yield<F: FnMut()>(
     0
 }
 
-/// `connect` on an `AF_INET6` datagram socket: fix its peer, binding an
+/// `connect` on an IPv6 datagram socket: fix its peer, binding an
 /// ephemeral port first when it has none.
 fn udp_connect6(fd: usize, addr: &SockAddr6) -> i32 {
     if !egress_admitted_v6(fd, addr) { return EGRESS_REFUSED; }
@@ -915,7 +913,7 @@ fn udp_connect6(fd: usize, addr: &SockAddr6) -> i32 {
         if slot < 0 { return -1; }
         let mut t = SOCKS.lock();
         t.sockets[fd].slot  = slot;
-        t.sockets[fd].local = SockAddr { family: AF_INET6 as u16, port, addr: [0; 4] };
+        t.sockets[fd].local = SockAddr { family: FAMILY_V6, port, addr: [0; 4] };
     }
     let mut t = SOCKS.lock();
     t.sockets[fd].remote6 = *addr;
@@ -923,13 +921,14 @@ fn udp_connect6(fd: usize, addr: &SockAddr6) -> i32 {
     0
 }
 
-/// [`socket_connect_with_yield`] for an `AF_INET6` stream socket: dial
+/// [`socket_connect_with_yield`] for an IPv6 stream socket: dial
 /// `addr` and wait for the handshake. No ARP step: IPv6 frames leave without
 /// a neighbour lookup (`ethernet::send_ipv6`).
 pub fn socket_connect6_with_yield<F: FnMut()>(
     fd: i32,
     addr: &SockAddr6,
     src_port: u16,
+    deadline: u64,
     mut yield_fn: F,
 ) -> i32 {
     if fd < 0 || fd as usize >= MAX_SOCKETS { return -1; }
@@ -946,7 +945,8 @@ pub fn socket_connect6_with_yield<F: FnMut()>(
     }
     if !egress_admitted_v6(fd, addr) { return EGRESS_REFUSED; }
     let Some(h) = tcp::TcpHandle::connect(addr.addr, addr.port, src_port) else { return -1 };
-    if !await_handshake(h, &mut yield_fn) { return -1; }
+    let r = await_handshake(h, deadline, &mut yield_fn);
+    if r != 0 { return r; }
     let mut t = SOCKS.lock();
     t.sockets[fd].slot = h.slot() as i32;
     t.sockets[fd].tcp  = Some(h);
@@ -956,23 +956,38 @@ pub fn socket_connect6_with_yield<F: FnMut()>(
 
 /// `NODE_CONNECT` for either family: [`socket_connect_with_yield`] or
 /// [`socket_connect6_with_yield`].
-pub fn socket_connect_wire_with_yield<F: FnMut()>(fd: i32, addr: &WireAddr, src_port: u16, yield_fn: F) -> i32 {
+pub fn socket_connect_wire_with_yield<F: FnMut()>(fd: i32, addr: &WireAddr, src_port: u16, deadline: u64, yield_fn: F) -> i32 {
     match addr {
-        WireAddr::V4(a) => socket_connect_with_yield(fd, a, src_port, yield_fn),
-        WireAddr::V6(a) => socket_connect6_with_yield(fd, a, src_port, yield_fn),
+        WireAddr::V4(a) => socket_connect_with_yield(fd, a, src_port, deadline, yield_fn),
+        WireAddr::V6(a) => socket_connect6_with_yield(fd, a, src_port, deadline, yield_fn),
     }
 }
 
-/// Wait for the three-way handshake of `h` to finish, calling `yield_fn`
-/// between looks, for at most [`CONNECT_HANDSHAKE_BUDGET_US`]. `false` after
-/// giving the connection up: an unreachable peer must not look connected.
-fn await_handshake<F: FnMut()>(h: tcp::TcpHandle, yield_fn: &mut F) -> bool {
-    // Wait out the handshake. Anything that is neither Established nor still
-    // in SynSent (a RST closes the connection) is a failure, and reporting it
-    // as such is the whole point: an unreachable peer must not look connected.
+/// A connect whose handshake did not finish by its deadline: `TimedOut`.
+pub const CONNECT_TIMED_OUT: i32 = -(azos_abi::error::Status::TimedOut as i32);
+
+/// A connect's deadline in counter ticks: [`NO_DEADLINE`] for the stack's own
+/// budget ([`CONNECT_HANDSHAKE_BUDGET_US`] from `start`).
+fn handshake_end(start: u64, deadline: u64) -> u64 {
+    if deadline != NO_DEADLINE && !cfg!(feature = "connect-deadline-ignored-canary") {
+        return deadline;
+    }
     let budget_ticks = CONNECT_HANDSHAKE_BUDGET_US
         .saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000;
+    start.saturating_add(budget_ticks)
+}
+
+/// The deadline word meaning "the stack's own handshake budget".
+pub const NO_DEADLINE: u64 = u64::MAX;
+
+/// Wait for the three-way handshake of `h` to finish, calling `yield_fn`
+/// between looks, until `deadline` (counter ticks, [`NO_DEADLINE`] for
+/// [`CONNECT_HANDSHAKE_BUDGET_US`]): 0 established, -1 refused or reset,
+/// [`CONNECT_TIMED_OUT`] at the deadline. The connection is given up on
+/// either failure: an unreachable peer must not look connected.
+fn await_handshake<F: FnMut()>(h: tcp::TcpHandle, deadline: u64, yield_fn: &mut F) -> i32 {
     let start = azos_drv_sys::timebase::now();
+    let end = handshake_end(start, deadline);
     let mut yields: u32 = 0;
     // N7: the SYN-ACK (or the RST) wakes this task (see `crate::wait`).
     let armed = crate::wait::TCP_WAITERS.arm();
@@ -980,20 +995,114 @@ fn await_handshake<F: FnMut()>(h: tcp::TcpHandle, yield_fn: &mut F) -> bool {
         match h.state() {
             tcp::TcpState::Established => break,
             tcp::TcpState::SynSent => {}
-            _ => { h.close(); return false; }
+            _ => { h.close(); return -1; }
         }
-        if azos_drv_sys::timebase::now().wrapping_sub(start) >= budget_ticks
-            || yields >= CONNECT_HANDSHAKE_SPIN_CAP
-        {
-            // Nobody holds the connection after this -1: give its slot
-            // back now instead of leaving it to the SYN retry timer.
+        let timed_out = azos_drv_sys::timebase::now() >= end;
+        if timed_out || yields >= CONNECT_HANDSHAKE_SPIN_CAP {
+            // Nobody holds the connection after this: give its slot back now
+            // instead of leaving it to the SYN retry timer.
             h.close();
-            return false;
+            return if timed_out { CONNECT_TIMED_OUT } else { -1 };
         }
-        armed.wait(start.wrapping_add(budget_ticks), &mut *yield_fn);
+        armed.wait(end, &mut *yield_fn);
         yields += 1;
     }
-    true
+    0
+}
+
+/// [`socket_connect_start`]: the handshake was started and has not finished.
+pub const CONNECT_PENDING: i32 = 1;
+
+/// Start a connect without waiting for anything: 0 when it is already done
+/// (a datagram socket only fixes its peer), [`CONNECT_PENDING`] when a TCP
+/// handshake was started (finish it with [`socket_connect_poll`]), a negative
+/// answer for a refusal. The SYN leaves once the peer's link address is known,
+/// by the connection's own retry: nothing here waits for ARP.
+pub fn socket_connect_start(fd: i32, addr: &WireAddr) -> i32 {
+    if fd < 0 || fd as usize >= MAX_SOCKETS { return -1; }
+    let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS);
+    let (kind, v6, held) = {
+        let t = SOCKS.lock();
+        let s = &t.sockets[fd];
+        (s.kind, s.v6, s.tcp)
+    };
+    // A connection that ended (a handshake nobody looked at again, a peer's
+    // reset) does not keep the socket from connecting again.
+    let busy = held.is_some_and(|h| h.state() != tcp::TcpState::Closed);
+    match (kind, addr) {
+        (SockKind::Udp, WireAddr::V4(a)) => socket_connect(fd as i32, a, 0),
+        (SockKind::Tcp, _) if busy || v6 != addr.v6() => -1,
+        (SockKind::Tcp, WireAddr::V4(a)) => {
+            if !egress_admitted_v4(fd, a) { return EGRESS_REFUSED; }
+            let Some(h) = tcp::TcpHandle::connect(a.addr, a.port, 0) else { return -1 };
+            let mut t = SOCKS.lock();
+            t.sockets[fd].slot   = h.slot() as i32;
+            t.sockets[fd].tcp    = Some(h);
+            t.sockets[fd].remote = *a;
+            CONNECT_PENDING
+        }
+        (SockKind::Tcp, WireAddr::V6(a)) => {
+            if !egress_admitted_v6(fd, a) { return EGRESS_REFUSED; }
+            let Some(h) = tcp::TcpHandle::connect(a.addr, a.port, 0) else { return -1 };
+            let mut t = SOCKS.lock();
+            t.sockets[fd].slot = h.slot() as i32;
+            t.sockets[fd].tcp  = Some(h);
+            CONNECT_PENDING
+        }
+        _ => -1,
+    }
+}
+
+/// Where a started connect stands: 0 established, [`CONNECT_PENDING`] while
+/// the handshake runs, -1 when it failed (the connection is given up and the
+/// socket may connect again). `-1` too for a socket with no connect started.
+pub fn socket_connect_poll(fd: i32) -> i32 {
+    if fd < 0 || fd as usize >= MAX_SOCKETS { return -1; }
+    let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS);
+    let held = {
+        let t = SOCKS.lock();
+        let s = &t.sockets[fd];
+        s.tcp.filter(|_| s.kind == SockKind::Tcp)
+    };
+    let Some(h) = held else { return -1 };
+    match h.state() {
+        tcp::TcpState::Established => 0,
+        tcp::TcpState::SynSent => CONNECT_PENDING,
+        _ => {
+            forget_connect(fd, h);
+            -1
+        }
+    }
+}
+
+/// Drop the started connection `h` from socket `fd` (only if it is still the
+/// socket's) and give its slot back.
+fn forget_connect(fd: usize, h: tcp::TcpHandle) {
+    {
+        let mut t = SOCKS.lock();
+        let s = &mut t.sockets[fd];
+        if s.tcp == Some(h) {
+            s.tcp = None;
+            s.slot = -1;
+        }
+    }
+    h.close();
+}
+
+/// Give up a started connect that is still in its handshake (its deadline
+/// passed): the connection's slot goes back now, and the socket may connect
+/// again. An established connection is left as it is.
+pub fn socket_connect_abort(fd: i32) {
+    if fd < 0 || fd as usize >= MAX_SOCKETS { return; }
+    let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS);
+    let held = {
+        let t = SOCKS.lock();
+        let s = &t.sockets[fd];
+        s.tcp.filter(|_| s.kind == SockKind::Tcp)
+    };
+    if let Some(h) = held.filter(|h| h.state() == tcp::TcpState::SynSent) {
+        forget_connect(fd, h);
+    }
 }
 
 /// Listen on a TCP socket.
@@ -1126,6 +1235,14 @@ pub fn socket_sendto(fd: i32, data: &[u8], dst: &SockAddr) -> i32 {
     }
 }
 
+/// Whether `fd` was made over IPv6.
+pub fn socket_is_v6(fd: i32) -> bool {
+    if fd < 0 || fd as usize >= MAX_SOCKETS { return false; }
+    let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS);
+    let t = SOCKS.lock();
+    t.sockets[fd].kind != SockKind::Free && t.sockets[fd].v6
+}
+
 /// Whether `fd` is a datagram socket: the kind whose message may be empty.
 pub fn socket_is_datagram(fd: i32) -> bool {
     if fd < 0 || fd as usize >= MAX_SOCKETS { return false; }
@@ -1133,7 +1250,7 @@ pub fn socket_is_datagram(fd: i32) -> bool {
     matches!(SOCKS.lock().sockets[fd].kind, SockKind::Udp)
 }
 
-/// [`socket_recvfrom`] for an `AF_INET6` datagram socket.
+/// [`socket_recvfrom`] for an IPv6 datagram socket.
 pub fn socket_recvfrom6(fd: i32, buf: &mut [u8], src: &mut SockAddr6) -> i32 {
     if fd < 0 || fd as usize >= MAX_SOCKETS { return -1; }
     let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS);
@@ -1162,7 +1279,7 @@ pub fn socket_recvfrom(fd: i32, buf: &mut [u8], src: &mut SockAddr) -> i32 {
             let mut port = 0u16;
             let n = udp::recvfrom(slot, buf, &mut ip, &mut port);
             if n >= 0 {
-                src.family = 2;
+                src.family = FAMILY_V4;
                 src.addr = ip;
                 src.port = port;
             }
@@ -1173,7 +1290,7 @@ pub fn socket_recvfrom(fd: i32, buf: &mut [u8], src: &mut SockAddr) -> i32 {
         SockKind::Packet => {
             let (n, ifindex) = packet_recv(slot, buf);
             if n > 0 {
-                src.family = AF_PACKET as u16;
+                src.family = FAMILY_LINK;
                 src.port = ifindex as u16;
             }
             n
@@ -1364,7 +1481,7 @@ pub fn socket_mcast_leave(fd: i32, group: &[u8; 4]) -> Result<(), McastError> {
     Ok(())
 }
 
-// ── AF_PACKET: raw link-layer sockets ───────────────────────────────────────
+// ── Packet sockets: raw link-layer frames ───────────────────────────────────────
 //
 // A packet socket sees whole Ethernet frames of one interface (or all), by
 // EtherType, and sends whole frames out of the interface that owns the frame's
@@ -1444,9 +1561,11 @@ pub fn packet_stats() -> (u64, u64) {
     (PACKET_DELIVERED.load(Relaxed), PACKET_DROPPED.load(Relaxed))
 }
 
-fn create_packet(sock_type: u32, proto: u32, owner: u32) -> i32 {
-    if sock_type != SOCK_RAW || owner != SOCK_OWNER_KERNEL { return -1; }
-    let Ok(ethertype) = u16::try_from(proto) else { return -1 };
+/// A raw link-layer socket for `owner` that receives the frames of
+/// `ethertype` ([`ETH_P_ALL`]: every frame); only the kernel may own one.
+pub fn socket_create_packet(ethertype: u32, owner: u32) -> i32 {
+    if owner != SOCK_OWNER_KERNEL { return -1; }
+    let Ok(ethertype) = u16::try_from(ethertype) else { return -1 };
     let mut t = SOCKS.lock();
     let Some(idx) = t.alloc() else { return -1 };
     let mut p = PACKETS.lock();

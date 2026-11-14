@@ -21,7 +21,7 @@
 //! caller instead of the route fails.
 
 use crate::NET_SERIAL as SERIAL;
-use crate::socket::{self, AF_PACKET, ETH_P_ALL, SOCK_OWNER_KERNEL, SOCK_RAW, SockAddr};
+use crate::socket::{self, ETH_P_ALL, SOCK_OWNER_KERNEL, SockAddr};
 use crate::{arp, ip, raw, wire};
 
 const T0: u64 = 70_000;
@@ -50,7 +50,7 @@ struct Session {
 impl Session {
     /// A kernel-owned packet socket for `ethertype` (or [`ETH_P_ALL`]).
     fn packet(&mut self, ethertype: u32) -> i32 {
-        let fd = socket::socket_create_owned(AF_PACKET, SOCK_RAW, ethertype, SOCK_OWNER_KERNEL);
+        let fd = socket::socket_create_packet(ethertype, SOCK_OWNER_KERNEL);
         assert!(fd >= 0, "a kernel packet socket must be creatable");
         self.fds.push(fd);
         fd
@@ -503,7 +503,7 @@ fn arp_on_an_unknown_link_is_dropped() {
     assert_eq!(arp::lookup_on(1, &PEER_A), None);
 }
 
-// ── AF_PACKET ───────────────────────────────────────────────────────────────
+// ── Packet sockets ───────────────────────────────────────────────────────────────
 
 /// **Discriminates.** Receive filters by EtherType: a socket for 0x88F7 gets
 /// the gPTP frame and not the IPv4 one, and `ETH_P_ALL` gets both. A socket
@@ -537,7 +537,7 @@ fn a_bound_packet_socket_sees_one_interface_and_reports_it() {
     let mut s = begin();
     let fd = s.packet(PTP as u32);
     let mut a = SockAddr::new();
-    a.family = AF_PACKET as u16;
+    a.family = socket::FAMILY_LINK;
     a.port = 2;
     assert_eq!(socket::socket_bind(fd, &a), 0);
 
@@ -549,7 +549,7 @@ fn a_bound_packet_socket_sees_one_interface_and_reports_it() {
     let n = socket::socket_recvfrom(fd, &mut buf, &mut from);
     assert!(n > 0);
     assert_eq!(&buf[14..21], b"on-eth1");
-    assert_eq!((from.family, from.port), (AF_PACKET as u16, 2));
+    assert_eq!((from.family, from.port), (socket::FAMILY_LINK, 2));
     assert_eq!(socket::socket_recv(fd, &mut buf), 0, "eth0's frame was filtered out");
 
     a.port = 9;
@@ -601,20 +601,19 @@ fn a_short_buffer_truncates_the_frame() {
 #[test]
 fn creation_is_kernel_only_typed_and_bounded() {
     let mut s = begin();
-    assert_eq!(socket::socket_create_owned(AF_PACKET, SOCK_RAW, PTP as u32, 7), -1,
+    assert_eq!(socket::socket_create_packet(PTP as u32, 7), -1,
                "a ring-3 task has no authority over the wire");
-    assert_eq!(socket::socket_create_owned(AF_PACKET, socket::SOCK_DGRAM, PTP as u32, SOCK_OWNER_KERNEL), -1);
-    assert_eq!(socket::socket_create_owned(AF_PACKET, SOCK_RAW, 0x1_0000, SOCK_OWNER_KERNEL), -1);
+    assert_eq!(socket::socket_create_packet(0x1_0000, SOCK_OWNER_KERNEL), -1);
 
     let mut open = Vec::new();
     for _ in 0..socket::PACKET_SOCKETS {
         open.push(s.packet(PTP as u32));
     }
-    assert_eq!(socket::socket_create_owned(AF_PACKET, SOCK_RAW, PTP as u32, SOCK_OWNER_KERNEL), -1,
+    assert_eq!(socket::socket_create_packet(PTP as u32, SOCK_OWNER_KERNEL), -1,
                "NET_PACKET_SOCKETS is a bound");
     socket::socket_close(open[0]);
     s.fds.retain(|&f| f != open[0]);
-    let again = socket::socket_create_owned(AF_PACKET, SOCK_RAW, PTP as u32, SOCK_OWNER_KERNEL);
+    let again = socket::socket_create_packet(PTP as u32, SOCK_OWNER_KERNEL);
     assert!(again >= 0, "closing gave the slot back");
     s.fds.push(again);
 }

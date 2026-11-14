@@ -257,11 +257,7 @@ fn stderr_is_not_contained() {
 fn socket_writes_are_contained_and_receive_stays_live() {
     let _g = serial();
     let _s = ring3(fresh_tid());
-    let fd = sys_socket(
-        azos_net::socket::AF_INET as u64,
-        azos_net::socket::SOCK_DGRAM as u64,
-        azos_net::socket::IPPROTO_UDP as u64,
-    );
+    let fd = sys_socket(azos_abi::net::SocketKind::UDP4.word());
     assert!(fd >= 0, "socket returned {fd}");
     let fd = fd as u64;
 
@@ -269,7 +265,7 @@ fn socket_writes_are_contained_and_receive_stays_live() {
     assert_eq!(sys_send_syscall(fd, UNMAPPED, 4, 0), eagain(), "send");
     assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, 0), eagain(), "sendto without an address");
     assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, UNMAPPED), eagain(), "sendto with an address");
-    assert_eq!(sys_connect_syscall(fd, UNMAPPED, 16), eagain(), "connect");
+    assert_eq!(sys_connect_syscall(fd, UNMAPPED, 20, u64::MAX), eagain(), "connect");
     // Receive: the null-buffer guard answers, not containment.
     assert_eq!(sys_recv_syscall(fd, 0, 4, 0), -1, "receive");
     assert_eq!(sys_recvfrom_syscall(fd, 0, 4, 0), -1, "recvfrom");
@@ -278,7 +274,7 @@ fn socket_writes_are_contained_and_receive_stays_live() {
     assert_eq!(sys_send_syscall(fd, UNMAPPED, 4, 0), -1, "send did not reach its copy");
     assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, 0), -1, "sendto did not reach its copy");
     assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, UNMAPPED), -1, "sendto did not reach its address");
-    assert_eq!(sys_connect_syscall(fd, UNMAPPED, 16), -1, "connect did not reach its address");
+    assert_eq!(sys_connect_syscall(fd, UNMAPPED, 20, u64::MAX), -1, "connect did not reach its address");
 
 }
 
@@ -295,11 +291,7 @@ fn an_unheld_object_keeps_its_own_refusal_while_contained() {
     // A socket some other task owns.
     let other = fresh_tid();
     azos_sched::set_current_task_tid(other);
-    let theirs = sys_socket(
-        azos_net::socket::AF_INET as u64,
-        azos_net::socket::SOCK_DGRAM as u64,
-        azos_net::socket::IPPROTO_UDP as u64,
-    );
+    let theirs = sys_socket(azos_abi::net::SocketKind::UDP4.word());
     assert!(theirs >= 0);
     azos_sched::set_current_task_tid(s.tid);
     let _other = Scene { tid: other };
@@ -308,7 +300,7 @@ fn an_unheld_object_keeps_its_own_refusal_while_contained() {
     let theirs = theirs as u64;
     assert_eq!(sys_send_syscall(theirs, UNMAPPED, 4, 0), -1, "send");
     assert_eq!(sys_sendto_syscall(theirs, UNMAPPED, 4, UNMAPPED), -1, "sendto");
-    assert_eq!(sys_connect_syscall(theirs, UNMAPPED, 16), -1, "connect");
+    assert_eq!(sys_connect_syscall(theirs, UNMAPPED, 20, u64::MAX), -1, "connect");
 }
 
 /// **A kernel-context caller is not contained.** It holds no capability, and
@@ -925,7 +917,7 @@ fn every_typed_call_records_one_denial_under_its_own_kind() {
         ("close", ty::FILE, || sys_close_typed(0)),
         // 600, owner round 23.
         ("fsync", ty::FILE, || sys_fsync_typed(0)),
-        ("connect", ty::SOCKET, || sys_connect_typed(0, S, 16)),
+        ("connect", ty::SOCKET, || sys_connect_typed(0, S, 20, u64::MAX)),
         ("send", ty::SOCKET, || sys_send_typed(0, S, 4)),
         ("recv", ty::SOCKET, || sys_recv_typed(0, S, 4)),
         ("mcast_join", ty::SOCKET, || sys_mcast_join_typed(0, 0xE000_0001)),
@@ -1158,13 +1150,9 @@ fn stream_to(peer: ([u8; 4], u16)) -> u64 {
         gateway: [10, 0, 2, 1],
         ..Default::default()
     });
-    let fd = sys_socket(
-        azos_net::socket::AF_INET as u64,
-        azos_net::socket::SOCK_STREAM as u64,
-        0,
-    );
+    let fd = sys_socket(azos_abi::net::SocketKind::TCP4.word());
     assert!(fd >= 0, "socket returned {fd}");
-    let addr = azos_net::socket::SockAddr { family: azos_net::socket::AF_INET as u16, port: peer.1, addr: peer.0 };
+    let addr = azos_net::socket::SockAddr::v4(peer.0, peer.1);
     assert_eq!(azos_net::socket::socket_connect(fd as i32, &addr, 0), 0, "connect");
     fd as u64
 }
@@ -1223,11 +1211,7 @@ fn a_contained_engine_writes_only_its_companion_socket() {
     grant_link(s.tid);
     let link = stream_to(COMPANION);
     let other_stream = stream_to(STRANGER);
-    let datagram = sys_socket(
-        azos_net::socket::AF_INET as u64,
-        azos_net::socket::SOCK_DGRAM as u64,
-        azos_net::socket::IPPROTO_UDP as u64,
-    ) as u64;
+    let datagram = sys_socket(azos_abi::net::SocketKind::UDP4.word()) as u64;
     let link_cap = held::<Socket>(s.tid, CapPerms::RW_DELEGATE, link as u32);
     let other_cap = held::<Socket>(s.tid, CapPerms::RW_DELEGATE, other_stream as u32);
 
@@ -1239,20 +1223,17 @@ fn a_contained_engine_writes_only_its_companion_socket() {
     assert_eq!(sys_send_typed(other_cap, UNMAPPED, 4), eagain(), "typed send, another stream socket");
     assert_eq!(sys_send_syscall(datagram, UNMAPPED, 4, 0), eagain(), "a datagram socket");
     // A connect: the address is read, so it must be the companion's.
-    assert_eq!(sys_connect_syscall(other_stream, UNMAPPED, 16), -1, "the holder's connect did not reach its address");
-    assert_eq!(sys_connect_syscall(datagram, UNMAPPED, 16), eagain(), "connect of a datagram socket");
+    assert_eq!(sys_connect_syscall(other_stream, UNMAPPED, 20, u64::MAX), -1, "the holder's connect did not reach its address");
+    assert_eq!(sys_connect_syscall(datagram, UNMAPPED, 20, u64::MAX), eagain(), "connect of a datagram socket");
 
     map_scratch();
     let put = |peer: ([u8; 4], u16)| {
-        let mut raw = [0u8; 16];
-        raw[..2].copy_from_slice(&(azos_net::socket::AF_INET as u16).to_le_bytes());
-        raw[2..4].copy_from_slice(&peer.1.to_be_bytes());
-        raw[4..8].copy_from_slice(&peer.0);
-        azos_sched::UserSlice::<u8>::new(SCRATCH as u64, 16).write_from(&raw).expect("write");
+        let raw = azos_abi::net::SockAddr::v4(peer.0, peer.1).to_bytes();
+        azos_sched::UserSlice::<u8>::new(SCRATCH as u64, raw.len()).write_from(&raw).expect("write");
     };
     put(STRANGER);
-    assert_eq!(sys_connect_syscall(other_stream, SCRATCH as u64, 16), eagain(), "a connect to another host");
-    assert_eq!(sys_connect_typed(other_cap, SCRATCH as u64, 16), eagain(), "typed connect to another host");
+    assert_eq!(sys_connect_syscall(other_stream, SCRATCH as u64, 20, u64::MAX), eagain(), "a connect to another host");
+    assert_eq!(sys_connect_typed(other_cap, SCRATCH as u64, 20, u64::MAX), eagain(), "typed connect to another host");
 
     // The same companion socket, without the grant: another task.
     let thief = fresh_tid();
@@ -1261,7 +1242,7 @@ fn a_contained_engine_writes_only_its_companion_socket() {
     let theirs = stream_to(COMPANION);
     assert_eq!(sys_send_syscall(theirs, UNMAPPED, 4, 0), eagain(), "a task without the grant");
     put(COMPANION);
-    assert_eq!(sys_connect_syscall(theirs, SCRATCH as u64, 16), eagain(), "connect without the grant");
+    assert_eq!(sys_connect_syscall(theirs, SCRATCH as u64, 20, u64::MAX), eagain(), "connect without the grant");
 
     azos_sched::set_current_task_tid(s.tid);
     azos_ipc::cap::degraded_set(false);

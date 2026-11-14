@@ -74,15 +74,15 @@ pub use socket::{
     socket_create, socket_bind, socket_connect,
     socket_listen, socket_listen_bound, socket_accept,
     socket_send, socket_recv, socket_close,
-    SockAddr, AF_INET, SOCK_STREAM, SOCK_DGRAM, IPPROTO_TCP, IPPROTO_UDP,
+    SockAddr, socket_open,
     // Per-task socket ownership. `socket_create_owned` / `socket_accept_owned`
     // stamp the owning TID; `socket_owner` is what the syscall layer's gate
     // reads; `socket_release_all` is the task-exit hook. See `socket.rs`.
     socket_create_owned, socket_accept_owned, socket_owner,
     socket_release_all, SOCK_OWNER_KERNEL, MAX_SOCKETS,
-    // Raw layer-2 sockets (kernel-owned): `proto` is the EtherType wanted
-    // (`ETH_P_ALL` for all), `socket_bind` takes the interface in `port`.
-    AF_PACKET, SOCK_RAW, ETH_P_ALL,
+    // Raw layer-2 sockets (kernel-owned): the EtherType wanted (`ETH_P_ALL`
+    // for all); `socket_bind` takes the interface in `port`.
+    socket_create_packet, ETH_P_ALL,
 };
 
 // The interface registry and the routing table (`ip.rs`): the kernel's boot

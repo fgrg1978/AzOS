@@ -124,9 +124,8 @@ pub(crate) fn nicq_cost_probe() {
         ok && rxv.try_pop(&mut slot).0 != RingStep::Blocked
     }));
 
-    let fd = azos_net::socket_create_owned(azos_net::AF_INET, azos_net::SOCK_DGRAM, 0, azos_net::SOCK_OWNER_KERNEL);
-    let bound = fd >= 0
-        && azos_net::socket_bind(fd, &azos_net::SockAddr { family: azos_net::AF_INET as u16, port: PORT, addr: [0; 4] }) >= 0;
+    let fd = azos_net::socket_create(azos_abi::net::SocketKind::UDP4);
+    let bound = fd >= 0 && azos_net::socket_bind(fd, &azos_net::SockAddr::v4([0; 4], PORT)) >= 0;
     if bound {
         let mut buf = [0u8; 64];
         show("rx socket", per_frame(|| {
@@ -157,7 +156,7 @@ pub(crate) fn nicq_cost_probe() {
     kprintln!("[NICQ-COST] tx ring: {} of {} sends refused by the NIC", refused, 3 * N);
 
     if bound {
-        let dst = azos_net::SockAddr { family: azos_net::AF_INET as u16, port: PORT, addr: [255; 4] };
+        let dst = azos_net::SockAddr::v4([255; 4], PORT);
         let mut refused = 0u32;
         show("tx socket", per_frame(|| {
             refused += (azos_net::socket::socket_sendto(fd, &[0x5A; PAYLOAD], &dst) != PAYLOAD as i32) as u32;

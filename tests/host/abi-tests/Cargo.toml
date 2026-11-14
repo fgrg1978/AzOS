@@ -20,3 +20,5 @@ other-is-documented-canary = ["azos_abi/other-is-documented-canary"]
 # (`a_role_is_found_by_its_word_wherever_it_sits` goes red).
 role-index-as-fd-canary = ["azos_abi/role-index-as-fd-canary"]
 stop-a4-ignored-canary = ["azos_abi/stop-a4-ignored-canary"]
+kind-reserved-bits-canary = ["azos_abi/kind-reserved-bits-canary"]
+sockaddr-v4-tail-canary = ["azos_abi/sockaddr-v4-tail-canary"]

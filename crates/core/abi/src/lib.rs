@@ -58,6 +58,7 @@ pub mod io_ring;
 pub mod ipc_msg;
 /// The words of the memory calls: protection and map flags.
 pub mod mem;
+pub mod net;
 pub mod nic_queue;
 pub mod power;
 /// The cross-level admission rule boot and run-time admission share.
@@ -81,7 +82,10 @@ pub mod vdso;
 /// descriptor form reading `a1` as flags (`IPC_ACCEPT_F_POLL`, any other bit
 /// `Invalid`), which a version-2 program left as garbage. Version 4 is the
 /// first with the native result codes, which before it shared Linux's errno
-/// numbers. It versions the syscall surface; the result codes are versioned
+/// numbers. Version 5 makes sockets native: `DOMAIN_SOCKET` takes a kind and
+/// a bind address, every socket op one `net::SockAddr`, `NODE_CONNECT` a
+/// deadline, and `SYS_ALERT` refuses a fifth word other than 0. It versions
+/// the syscall surface; the result codes are versioned
 /// by `error::STATUS_VERSION` alone. Three places read it, and a mismatch is
 /// refused at each:
 ///
@@ -94,7 +98,7 @@ pub mod vdso;
 ///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` compares it with
 ///    the version the program was built against.
 ///  * **`RobotInfo`.** The firmware version in `types::RobotInfo`.
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 
 /// The note type of the `.note.azos.abi` ELF note (name `AZOS`).
 pub const ABI_NOTE_TYPE: u32 = 1;

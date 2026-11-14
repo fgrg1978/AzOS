@@ -38,3 +38,7 @@ role-index-as-fd-canary = []
 # Canary of `ushell::stop_args_ok` (`abi-tests` enables it): `SYS_STOP`'s
 # reserved fifth word is ignored instead of refused.
 stop-a4-ignored-canary = []
+# Canaries of `net` (`abi-tests` enables them): a kind word with a reserved
+# bit is taken; an IPv4 `SockAddr` with bytes past its four is taken.
+kind-reserved-bits-canary = []
+sockaddr-v4-tail-canary = []

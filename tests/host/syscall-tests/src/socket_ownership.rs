@@ -15,7 +15,6 @@
 
 use super::harness::serial;
 use azos_arch_api::PagePerms;
-use azos_net::socket::{AF_INET, IPPROTO_TCP, SOCK_STREAM};
 
 const A: u32 = 31;
 const B: u32 = 32;
@@ -39,16 +38,14 @@ impl Drop for Scene {
 }
 
 /// Ring 3, one user page table for both tasks (the handlers under test read
-/// only the address through it), `sockaddr_in` for 0.0.0.0:`port` at
+/// only the address through it), native address for 0.0.0.0:`port` at
 /// [`ADDR_VA`].
 fn scene(port: u16) -> Scene {
     let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     let phys = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_mm::vmm::map(pt, ADDR_VA, phys, PagePerms::USER_RW).expect("map");
-    let mut sa = [0u8; 16];
-    sa[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
-    sa[2..4].copy_from_slice(&port.to_be_bytes());
-    unsafe { core::ptr::copy_nonoverlapping(sa.as_ptr(), phys as *mut u8, 16) };
+    let sa = azos_abi::net::SockAddr::v4([0; 4], port).to_bytes();
+    unsafe { core::ptr::copy_nonoverlapping(sa.as_ptr(), phys as *mut u8, sa.len()) };
     azos_sched::set_current_user_pt(pt);
     Scene
 }
@@ -59,7 +56,7 @@ fn as_task(tid: u32) {
 
 fn tcp_socket_of(tid: u32) -> u64 {
     as_task(tid);
-    let fd = super::sys_socket(AF_INET as u64, SOCK_STREAM as u64, IPPROTO_TCP as u64);
+    let fd = super::sys_socket(azos_abi::net::SocketKind::TCP4.word());
     assert!(fd >= 0, "socket() for tid {tid} failed: {fd}");
     assert_eq!(azos_net::socket_owner(fd as i32), Some(tid));
     fd as u64
@@ -77,11 +74,11 @@ fn bind_refuses_another_tasks_socket_and_leaves_it_unbound() {
     let b_fd = tcp_socket_of(B);
 
     as_task(A);
-    assert_eq!(super::sys_bind(b_fd, ADDR_VA as u64, 16), -1, "A bound B's socket");
+    assert_eq!(super::sys_bind(b_fd, ADDR_VA as u64, 20), -1, "A bound B's socket");
 
     as_task(B);
     assert_eq!(azos_net::socket_listen_bound(b_fd as i32), -1, "A's refused bind still set the port");
-    assert_eq!(super::sys_bind(b_fd, ADDR_VA as u64, 16), 0, "the owner could not bind");
+    assert_eq!(super::sys_bind(b_fd, ADDR_VA as u64, 20), 0, "the owner could not bind");
     assert_eq!(azos_net::socket_listen_bound(b_fd as i32), 0, "the owner could not listen once bound");
 }
 
@@ -92,8 +89,8 @@ fn bind_refuses_a_null_or_unmapped_address_and_stores_nothing() {
     let _g = serial();
     let _s = scene(7102);
     let fd = tcp_socket_of(A);
-    assert_eq!(super::sys_bind(fd, 0, 16), -1, "null sockaddr");
-    assert_eq!(super::sys_bind(fd, UNMAPPED_VA as u64, 16), -1, "unmapped sockaddr");
+    assert_eq!(super::sys_bind(fd, 0, 20), -1, "null sockaddr");
+    assert_eq!(super::sys_bind(fd, UNMAPPED_VA as u64, 20), -1, "unmapped sockaddr");
     assert_eq!(azos_net::socket_listen_bound(fd as i32), -1, "a refused bind stored a port");
 }
 
@@ -107,7 +104,7 @@ fn bind_refuses_out_of_range_descriptors() {
     as_task(A);
     let max = azos_net::MAX_SOCKETS as u64;
     for fd in [max, 16384, u64::MAX, (1u64 << 32) | 1] {
-        assert_eq!(super::sys_bind(fd, ADDR_VA as u64, 16), -1, "bind fd={fd:#x}");
+        assert_eq!(super::sys_bind(fd, ADDR_VA as u64, 20), -1, "bind fd={fd:#x}");
         assert_eq!(azos_net::socket_listen_bound(fd as i32), -1, "listen fd={fd:#x}");
     }
 }
@@ -118,10 +115,10 @@ fn bind_refuses_out_of_range_descriptors() {
 fn a_ring3_caller_without_a_tid_cannot_bind_a_kernel_socket() {
     let _g = serial();
     let _s = scene(7104);
-    let k = azos_net::socket_create_owned(AF_INET, SOCK_STREAM, IPPROTO_TCP, azos_net::SOCK_OWNER_KERNEL);
+    let k = azos_net::socket_create_owned(azos_abi::net::SocketKind::TCP4, azos_net::SOCK_OWNER_KERNEL);
     assert!(k >= 0);
     as_task(0);
-    let rc = super::sys_bind(k as u64, ADDR_VA as u64, 16);
+    let rc = super::sys_bind(k as u64, ADDR_VA as u64, 20);
     azos_net::socket_close(k);
     assert_eq!(rc, -1, "tid 0 in ring 3 bound a kernel socket");
 }

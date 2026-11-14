@@ -5,29 +5,28 @@
 //! the blocking wait's back-off. `crate::net` (the calls) and
 //! `sdk/std/sys/net/connection/azos.rs` (the `std` types) are thin around them.
 //!
-//! **Wire layout.** `NODE_BIND`, `NODE_CONNECT` and `NODE_SENDTO` take a
-//! `sockaddr` in a user buffer, `NODE_RECVFROM` writes one. The IPv4 form is
-//! the 16 bytes the kernel's `read_sockaddr` reads today: the family (`u16`
-//! little endian), the port (big endian), the address, 8 bytes of padding. The
-//! IPv6 form is Linux's `sockaddr_in6` so the same text means the same thing to
-//! a ported program: family, port (big endian), flow info (big endian), the 16
-//! address bytes, the scope id (little endian, the ISAs' byte order), 28 bytes.
-//! `NODE_BIND` and `NODE_CONNECT` take either: the length argument says which
-//! (`handlers.rs::read_sockaddr_wire`). `NODE_SENDTO` and `NODE_RECVFROM` speak
-//! the IPv4 form only: the stack has no UDP over IPv6 sockets.
+//! **Wire layout.** `NODE_BIND`, `NODE_CONNECT` and `NODE_SENDTO` take the
+//! native `azos_abi::net::SockAddr` in a user buffer, `NODE_RECVFROM` writes
+//! one: 20 bytes, the same shape for both families. The flow information and
+//! the scope id of an IPv6 address are not carried (the stack routes on
+//! neither), so a decoded one has them 0. `NODE_SENDTO` and `NODE_RECVFROM`
+//! speak IPv4 only: the stack has no UDP over IPv6 sockets.
 
-/// `AF_INET`, the family of a 16-byte `sockaddr_in`.
-pub const AF_INET: u16 = 2;
-/// `AF_INET6`, the family of a 28-byte `sockaddr_in6`.
-pub const AF_INET6: u16 = 10;
-/// `SOCK_STREAM` (TCP).
-pub const SOCK_STREAM: u64 = 1;
-/// `SOCK_DGRAM` (UDP).
-pub const SOCK_DGRAM: u64 = 2;
-/// Bytes of a `sockaddr_in`.
-pub const SOCKADDR_V4_LEN: usize = 16;
-/// Bytes of a `sockaddr_in6`.
-pub const SOCKADDR_V6_LEN: usize = 28;
+use azos_abi::net::{SockAddr, SocketKind};
+
+/// Bytes of the address the socket calls read and write.
+pub const SOCKADDR_LEN: usize = azos_abi::net::SOCKADDR_LEN;
+
+/// The kind of socket `Socket::new(v6, stream)` asks for; `None` for UDP over
+/// IPv6, which the stack does not offer.
+pub const fn socket_kind(v6: bool, stream: bool) -> Option<SocketKind> {
+    match (v6, stream) {
+        (false, true) => Some(SocketKind::TCP4),
+        (true, true) => Some(SocketKind::TCP6),
+        (false, false) => Some(SocketKind::UDP4),
+        (true, false) => None,
+    }
+}
 
 /// A socket address, in host byte order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,57 +51,30 @@ impl Addr {
         }
     }
 
-    /// `AF_INET` or `AF_INET6`.
-    pub const fn family(&self) -> u16 {
-        match self {
-            Addr::V4 { .. } => AF_INET,
-            Addr::V6 { .. } => AF_INET6,
-        }
-    }
-
-    /// Write the `sockaddr` form into `out` and return its length (16 or 28);
-    /// the bytes past it are zero.
-    pub fn encode(&self, out: &mut [u8; SOCKADDR_V6_LEN]) -> usize {
-        *out = [0; SOCKADDR_V6_LEN];
-        out[0..2].copy_from_slice(&self.family().to_le_bytes());
-        out[2..4].copy_from_slice(&self.port().to_be_bytes());
+    /// The native address.
+    pub const fn native(&self) -> SockAddr {
         match *self {
-            Addr::V4 { ip, .. } => {
-                out[4..8].copy_from_slice(&ip);
-                SOCKADDR_V4_LEN
-            }
-            Addr::V6 { ip, flowinfo, scope_id, .. } => {
-                out[4..8].copy_from_slice(&flowinfo.to_be_bytes());
-                out[8..24].copy_from_slice(&ip);
-                out[24..28].copy_from_slice(&scope_id.to_le_bytes());
-                SOCKADDR_V6_LEN
-            }
+            Addr::V4 { ip, port } => SockAddr::v4(ip, port),
+            Addr::V6 { ip, port, .. } => SockAddr::v6(ip, port),
         }
     }
 
-    /// Read a `sockaddr` the kernel wrote. `None` for a family this layer does
-    /// not speak or a buffer shorter than the family's form (an all-zero
-    /// buffer, which a kernel that had nothing to say leaves, is `None` too).
+    /// Write the native address's bytes into `out`; their count is returned.
+    pub fn encode(&self, out: &mut [u8; SOCKADDR_LEN]) -> usize {
+        *out = self.native().to_bytes();
+        SOCKADDR_LEN
+    }
+
+    /// Read an address the kernel wrote. `None` for a buffer shorter than the
+    /// address or bytes that are no address (an all-zero buffer, which a
+    /// kernel that had nothing to say leaves, is `None` too).
     pub fn decode(raw: &[u8]) -> Option<Addr> {
-        if raw.len() < 4 {
-            return None;
-        }
-        let family = u16::from_le_bytes([raw[0], raw[1]]);
-        let port = u16::from_be_bytes([raw[2], raw[3]]);
-        match family {
-            AF_INET if raw.len() >= SOCKADDR_V4_LEN => Some(Addr::V4 { ip: [raw[4], raw[5], raw[6], raw[7]], port }),
-            AF_INET6 if raw.len() >= SOCKADDR_V6_LEN => {
-                let mut ip = [0u8; 16];
-                ip.copy_from_slice(&raw[8..24]);
-                Some(Addr::V6 {
-                    ip,
-                    port,
-                    flowinfo: u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]),
-                    scope_id: u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]),
-                })
-            }
-            _ => None,
-        }
+        let b: &[u8; SOCKADDR_LEN] = raw.get(..SOCKADDR_LEN)?.try_into().ok()?;
+        let a = SockAddr::from_bytes(b).ok()?;
+        Some(match a.ipv4() {
+            Some(ip) => Addr::V4 { ip, port: a.port() },
+            None => Addr::V6 { ip: a.addr, port: a.port(), flowinfo: 0, scope_id: 0 },
+        })
     }
 }
 

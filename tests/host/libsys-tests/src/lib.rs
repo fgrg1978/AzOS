@@ -260,28 +260,7 @@ mod vdso_flags {
 
 #[cfg(test)]
 mod sockaddr {
-    use super::libsys::{sockaddr_in, has_nul};
-
-    /// **The family is little-endian and the port is big-endian, in the same
-    /// struct.** Getting them the same way round is the classic mistake, it
-    /// compiles, the syscall succeeds, and the packet goes to the wrong port.
-    /// `abitest` proved this shape matters from ring 3; this pins the bytes.
-    #[test]
-    fn family_is_le_and_port_is_be() {
-        let sa = sockaddr_in([10, 0, 2, 15], 0x1234);
-        assert_eq!(&sa[0..2], &[2, 0], "AF_INET=2 little-endian");
-        assert_eq!(&sa[2..4], &[0x12, 0x34], "port big-endian (network order)");
-        assert_eq!(&sa[4..8], &[10, 0, 2, 15], "address in wire order");
-        assert!(sa[8..].iter().all(|&b| b == 0), "tail must be zeroed");
-    }
-
-    /// A port whose two bytes differ is the only case that can tell the byte
-    /// orders apart; 0 or 0x0101 would pass either way round.
-    #[test]
-    fn an_asymmetric_port_pins_the_order() {
-        assert_eq!(&sockaddr_in([0; 4], 7)[2..4], &[0, 7]);
-        assert_eq!(&sockaddr_in([0; 4], 0xFF00)[2..4], &[0xFF, 0]);
-    }
+    use super::libsys::has_nul;
 
     /// `has_nul` asks *contains*, not *ends with*: the kernel's
     /// `copy_cstr_from_user` stops at the first zero, so a 256-byte scratch

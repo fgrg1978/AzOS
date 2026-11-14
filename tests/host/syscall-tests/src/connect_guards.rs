@@ -6,7 +6,7 @@
 // on a0 first.
 //
 // The `addr_ptr` path goes through `read_sockaddr` (`handlers.rs:881`), which
-// for a user caller copies 16 bytes with `azos_sched::copy_from_user`.
+// for a user caller copies the 20-byte address with `azos_sched::copy_from_user`.
 // **What that costs and what it buys:** `copy_from_user` is the one place in
 // this crate where kernel logic is transcribed rather than pulled (see
 // `shims/sched/src/lib.rs`) — but the decision it makes per page is a call
@@ -32,12 +32,7 @@ const SCRATCH: usize = 0x0020_0000;
 /// in each test below returns without ever calling `azos_sched::
 /// task_yield`, which is a `todo!()` here.
 fn udp_socket_for_current_task(pt: usize) -> i32 {
-    let fd = azos_net::socket_create_owned(
-        azos_net::socket::AF_INET,
-        azos_net::socket::SOCK_DGRAM,
-        azos_net::socket::IPPROTO_UDP,
-        1,
-    );
+    let fd = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, 1);
     assert!(fd >= 0, "socket table full");
     azos_sched::set_current_user_pt(pt);
     azos_sched::set_current_task_tid(1);
@@ -55,13 +50,10 @@ fn map_scratch(pt: usize, va: usize, flags: PagePerms) -> *mut u8 {
     phys as *mut u8
 }
 
-/// A well-formed `sockaddr_in`: AF_INET, port 9000, 10.0.0.2.
+/// A well-formed native address: 10.0.0.2, port 9000.
 fn write_sockaddr(dst: *mut u8) {
-    let mut raw = [0u8; 16];
-    raw[0..2].copy_from_slice(&2u16.to_le_bytes()); // family, little-endian
-    raw[2..4].copy_from_slice(&9000u16.to_be_bytes()); // port, network order
-    raw[4..8].copy_from_slice(&[10, 0, 0, 2]);
-    unsafe { core::ptr::copy_nonoverlapping(raw.as_ptr(), dst, 16) };
+    let raw = azos_abi::net::SockAddr::v4([10, 0, 0, 2], 9000).to_bytes();
+    unsafe { core::ptr::copy_nonoverlapping(raw.as_ptr(), dst, raw.len()) };
 }
 
 /// A null `sockaddr` pointer, from both kinds of caller.
@@ -70,7 +62,7 @@ fn write_sockaddr(dst: *mut u8) {
 /// caller, deleting `read_sockaddr`'s `if ptr == 0` line changes nothing: the
 /// copy still goes through `translate_user`, VA 0 is unmapped, the copy
 /// fails, the answer is still -1. The check earns its place on the
-/// `user_pt == 0` branch, which does a raw 16-byte read at the pointer — with
+/// `user_pt == 0` branch, which does a raw 20-byte read at the pointer — with
 /// the line removed that is a load from address 0 in S-mode, i.e. a fatal
 /// fault and a reset. Both are asserted, with which is which recorded, so the
 /// user-context assertion is not mistaken for coverage of the check.
@@ -81,11 +73,11 @@ fn connect_refuses_a_null_sockaddr() {
     let fd = udp_socket_for_current_task(pt);
 
     // User context: subsumed by the page walk, asserted for completeness.
-    assert_eq!(sys_connect_syscall(fd as u64, 0, 16), -1);
+    assert_eq!(sys_connect_syscall(fd as u64, 0, 20, u64::MAX), -1);
 
     // Kernel context: this is the one the null check exists for.
     azos_sched::set_current_user_pt(0);
-    assert_eq!(sys_connect_syscall(fd as u64, 0, 16), -1);
+    assert_eq!(sys_connect_syscall(fd as u64, 0, 20, u64::MAX), -1);
 
     azos_net::socket_close(fd);
 }
@@ -105,24 +97,19 @@ fn connect_refuses_a_socket_owned_by_another_task() {
     let _g = serial();
     let pt = azos_mm::pmm::alloc_page().unwrap().as_usize();
     let mine = udp_socket_for_current_task(pt);
-    let theirs = azos_net::socket_create_owned(
-        azos_net::socket::AF_INET,
-        azos_net::socket::SOCK_DGRAM,
-        azos_net::socket::IPPROTO_UDP,
-        2,
-    );
+    let theirs = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, 2);
     assert!(theirs >= 0);
 
     let p = map_scratch(pt, SCRATCH, PagePerms::USER_RW);
     write_sockaddr(p);
 
     assert_eq!(
-        sys_connect_syscall(theirs as u64, SCRATCH as u64, 16),
+        sys_connect_syscall(theirs as u64, SCRATCH as u64, 20, u64::MAX),
         -1,
         "tid 1 must not connect tid 2's socket"
     );
     assert_eq!(
-        sys_connect_syscall(mine as u64, SCRATCH as u64, 16),
+        sys_connect_syscall(mine as u64, SCRATCH as u64, 20, u64::MAX),
         0,
         "control: the identical call on its own socket succeeds"
     );
@@ -145,12 +132,12 @@ fn connect_refuses_an_unmapped_sockaddr() {
     let pt = azos_mm::pmm::alloc_page().unwrap().as_usize();
     let fd = udp_socket_for_current_task(pt);
 
-    assert_eq!(sys_connect_syscall(fd as u64, SCRATCH as u64, 16), -1);
+    assert_eq!(sys_connect_syscall(fd as u64, SCRATCH as u64, 20, u64::MAX), -1);
 
     let p = map_scratch(pt, SCRATCH, PagePerms::USER_RW);
     write_sockaddr(p);
     assert_eq!(
-        sys_connect_syscall(fd as u64, SCRATCH as u64, 16),
+        sys_connect_syscall(fd as u64, SCRATCH as u64, 20, u64::MAX),
         0,
         "control: the identical call with the page mapped must succeed"
     );
@@ -165,8 +152,8 @@ fn connect_refuses_an_unmapped_sockaddr() {
 /// **Divergence:** the two versions — per-page validation and
 /// base-address-only validation — agree on every pointer that does not
 /// straddle a page boundary. They differ only here. So the offsets are
-/// chosen to put the 16-byte read across the boundary by one byte at a time:
-/// `PAGE_SIZE - 15` is the first offset that straddles, `PAGE_SIZE - 16` is
+/// chosen to put the 20-byte read across the boundary by one byte at a time:
+/// `PAGE_SIZE - 19` is the first offset that straddles, `PAGE_SIZE - 20` is
 /// the last that does not, and both are asserted.
 #[test]
 fn connect_refuses_a_sockaddr_that_straddles_into_an_unmapped_page() {
@@ -179,21 +166,21 @@ fn connect_refuses_a_sockaddr_that_straddles_into_an_unmapped_page() {
     assert_eq!(azos_mm::vmm::translate_user(pt, SCRATCH + PAGE_SIZE, false), None);
 
     // The last pointer that fits entirely inside the mapped page.
-    let last_ok = SCRATCH + PAGE_SIZE - 16;
-    write_sockaddr(unsafe { p.add(PAGE_SIZE - 16) });
+    let last_ok = SCRATCH + PAGE_SIZE - 20;
+    write_sockaddr(unsafe { p.add(PAGE_SIZE - 20) });
     assert_eq!(
-        sys_connect_syscall(fd as u64, last_ok as u64, 16),
+        sys_connect_syscall(fd as u64, last_ok as u64, 20, u64::MAX),
         0,
-        "16 bytes ending on the last byte of the page are entirely readable"
+        "20 bytes ending on the last byte of the page are entirely readable"
     );
 
     // One byte further and the read's last byte falls in the unmapped page.
-    for off in 1..=15usize {
+    for off in 1..=19usize {
         assert_eq!(
-            sys_connect_syscall(fd as u64, (last_ok + off) as u64, 16),
+            sys_connect_syscall(fd as u64, (last_ok + off) as u64, 20, u64::MAX),
             -1,
             "sockaddr at page_end - {} must be refused, not partially read",
-            16 - off
+            20 - off
         );
     }
     azos_net::socket_close(fd);
@@ -217,7 +204,7 @@ fn connect_refuses_a_kernel_page_named_by_a_user_task() {
     let p = map_scratch(pt, SCRATCH, PagePerms::KERNEL_RW);
     write_sockaddr(p);
     assert_eq!(
-        sys_connect_syscall(fd as u64, SCRATCH as u64, 16),
+        sys_connect_syscall(fd as u64, SCRATCH as u64, 20, u64::MAX),
         -1,
         "a kernel-only page must not be readable through a syscall argument"
     );
@@ -226,7 +213,7 @@ fn connect_refuses_a_kernel_page_named_by_a_user_task() {
     azos_mm::vmm::unmap(pt, SCRATCH);
     azos_mm::vmm::map(pt, SCRATCH, p as usize, PagePerms::USER_RW).unwrap();
     assert_eq!(
-        sys_connect_syscall(fd as u64, SCRATCH as u64, 16),
+        sys_connect_syscall(fd as u64, SCRATCH as u64, 20, u64::MAX),
         0,
         "control: the refusal above was about the USER bit and nothing else"
     );
@@ -255,9 +242,9 @@ fn connect_denies_an_out_of_range_fd() {
         0x1_0000u64,        // wraps to 0 when narrowed with `as u16`
         u64::MAX,
     ] {
-        assert_eq!(sys_connect_syscall(bogus, SCRATCH as u64, 16), -1, "fd = {bogus:#x}");
+        assert_eq!(sys_connect_syscall(bogus, SCRATCH as u64, 20, u64::MAX), -1, "fd = {bogus:#x}");
     }
     // Control: the owned, in-range fd with the same pointer succeeds.
-    assert_eq!(sys_connect_syscall(fd as u64, SCRATCH as u64, 16), 0);
+    assert_eq!(sys_connect_syscall(fd as u64, SCRATCH as u64, 20, u64::MAX), 0);
     azos_net::socket_close(fd);
 }

@@ -323,15 +323,15 @@ fn mmap_store(prot: sys::Prot) -> ! {
 /// "pong" to whoever wrote it, without knowing in advance who that is.
 fn udp_server(ip: u32, port: u16) -> ! {
     const REPLY: &[u8] = b"pong";
-    let s = sys::socket_typed(2, 2, 0);
+    let s = sys::socket_typed(sys::SocketKind::UDP4, None);
     if s < 0 {
         sys::exit(1);
     }
-    if sys::bind_typed(s as u32, &sys::sockaddr_in(ip.to_be_bytes(), port)) != 0 {
+    if sys::bind_typed(s as u32, &sys::SockAddr::v4(ip.to_be_bytes(), port)) != 0 {
         sys::exit(1);
     }
     let mut buf = [0u8; 32];
-    let mut sender = [0u8; sys::SOCKADDR_LEN];
+    let mut sender = sys::SockAddr::v4([0; 4], 0);
     let mut deadline = Deadline::in_ms(30_000);
     while !deadline.expired() {
         let n = sys::recvfrom_typed(s as u32, &mut buf, Some(&mut sender));

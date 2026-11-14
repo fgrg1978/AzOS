@@ -79,8 +79,7 @@ pub(crate) fn telemetry_task(_: usize) {
 
         // Lazily create UDP socket.
         if udp_fd < 0 {
-            udp_fd = azos_net::socket_create(
-                azos_net::AF_INET, azos_net::SOCK_DGRAM, 0);
+            udp_fd = azos_net::socket_create(azos_abi::net::SocketKind::UDP4);
             if udp_fd < 0 { continue; }
         }
 

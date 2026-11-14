@@ -874,10 +874,10 @@ pub(crate) fn run(nic_present: bool) {
                 // talk over IP without going through fast-IPC.
                 use azos_net::socket::{self, SockAddr};
                 const PUERTO: u16 = 7777;
-                let rx = socket::socket_create(2, 2, 0);   // AF_INET, SOCK_DGRAM
-                let tx = socket::socket_create(2, 2, 0);
+                let rx = socket::socket_create(azos_abi::net::SocketKind::UDP4);
+                let tx = socket::socket_create(azos_abi::net::SocketKind::UDP4);
                 if rx >= 0 && tx >= 0 {
-                    let dir = SockAddr { family: 2, port: PUERTO, addr: ip };
+                    let dir = SockAddr::v4(ip, PUERTO);
                     let ok_bind = socket::socket_bind(rx, &dir) == 0;
                     let ok_conn = socket::socket_connect(tx, &dir, 0) == 0;
                     let sent = socket::socket_send(tx, b"udp-loopback");

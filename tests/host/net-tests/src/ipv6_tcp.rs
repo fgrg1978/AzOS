@@ -1087,12 +1087,11 @@ fn an_af_inet6_stream_socket_listens_accepts_connects_sends_and_closes() {
     let me = ipv6::ipv6_link_local();
     for fd in 0..MAX_SOCKETS { socket_close(fd as i32); }
 
-    let dg = socket_create(AF_INET6, SOCK_DGRAM, 0);
+    let dg = socket_create(azos_abi::net::SocketKind::UDP6);
     assert!(dg >= 0, "an IPv6 datagram socket");
     socket_close(dg);
-    assert_eq!(socket_create(AF_INET6 + 100, SOCK_STREAM, 0), -1);
 
-    let l = socket_create(AF_INET6, SOCK_STREAM, 0);
+    let l = socket_create(azos_abi::net::SocketKind::TCP6);
     assert!(l >= 0);
     // Bind refuses an address that is not ours, and a v4-only call on it.
     let mut a = SockAddr6 { port: 7100, addr: FE80_PEER };
@@ -1101,19 +1100,19 @@ fn an_af_inet6_stream_socket_listens_accepts_connects_sends_and_closes() {
     assert_eq!(socket_bind6(l, &a), 0);
     assert_eq!(socket_listen_bound(l), 0);
 
-    let c = socket_create(AF_INET6, SOCK_STREAM, 0);
+    let c = socket_create(azos_abi::net::SocketKind::TCP6);
     // A v4 socket cannot dial v6, a v6 socket cannot dial v4.
-    let v4 = socket_create(AF_INET, SOCK_STREAM, 0);
+    let v4 = socket_create(azos_abi::net::SocketKind::TCP4);
     let to = SockAddr6 { port: 7100, addr: me };
-    assert_eq!(socket_connect6_with_yield(v4, &to, 0, || {}), -1,
+    assert_eq!(socket_connect6_with_yield(v4, &to, 0, super::socket::NO_DEADLINE, || {}), -1,
         "an AF_INET socket does not connect over IPv6");
-    let to4 = SockAddr { family: AF_INET as u16, port: 80, addr: [10, 0, 0, 9] };
+    let to4 = SockAddr::v4([10, 0, 0, 9], 80);
     assert_eq!(socket_connect(c, &to4, 0), -1, "an AF_INET6 socket does not connect over IPv4");
     assert_eq!(socket_bind6(v4, &a), -1, "bind6 is for AF_INET6 sockets");
     socket_close(v4);
 
     assert_eq!(socket_accept(l), -1, "nobody has dialled yet");
-    assert_eq!(socket_connect6_with_yield(c, &to, 0, pump), 0, "the handshake must complete");
+    assert_eq!(socket_connect6_with_yield(c, &to, 0, super::socket::NO_DEADLINE, pump), 0, "the handshake must complete");
     let s = socket_accept(l);
     assert!(s >= 0, "accept must hand out the connection");
     assert_eq!(socket_accept(l), -1, "only once");
@@ -1147,7 +1146,7 @@ fn a_v6_connect_to_a_dead_peer_gives_up_and_frees_the_slot() {
     let _g = begin();
     for fd in 0..MAX_SOCKETS { socket_close(fd as i32); }
     // A RST from the peer ends the wait at once: the yield plays the peer.
-    let c = socket_create(AF_INET6, SOCK_STREAM, 0);
+    let c = socket_create(azos_abi::net::SocketKind::TCP6);
     let to = SockAddr6 { port: 9, addr: FE80_PEER };
     fn reset_it() {
         let syn = raw::all().iter().filter_map(|f| Sent::parse(f)).find(|f| f.tcp_flags() == SYN);
@@ -1159,7 +1158,7 @@ fn a_v6_connect_to_a_dead_peer_gives_up_and_frees_the_slot() {
         inbound::push_frame(rst);
         super::net_poll();
     }
-    assert_eq!(socket_connect6_with_yield(c, &to, 0, reset_it), -1);
+    assert_eq!(socket_connect6_with_yield(c, &to, 0, super::socket::NO_DEADLINE, reset_it), -1);
     assert_eq!(tcp_rx::count_in(tcp::TcpState::SynSent), 0, "the slot is free again");
     socket_close(c);
 }

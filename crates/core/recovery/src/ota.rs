@@ -206,16 +206,13 @@ fn cmd_ota_recv(port: u16) {
     let platform = azos_ota::ota_current_platform();
 
     // Create TCP listener
-    let listen_fd = azos_net::socket_create(
-        azos_net::AF_INET, azos_net::SOCK_STREAM, 0);
+    let listen_fd = azos_net::socket_create(azos_abi::net::SocketKind::TCP4);
     if listen_fd < 0 {
         azos_drv_sys::kconsoleln!("[OTA] socket_create failed");
         return;
     }
 
-    let mut addr = azos_net::SockAddr::new();
-    addr.family = azos_net::AF_INET as u16;
-    addr.port   = port;
+    let addr = azos_net::SockAddr::v4([0; 4], port);
 
     if azos_net::socket_bind(listen_fd, &addr) < 0 ||
        azos_net::socket_listen_bound(listen_fd) < 0 {

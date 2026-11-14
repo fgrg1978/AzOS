@@ -776,7 +776,7 @@ fn check_endpoint_exchange() {
     // `SYS_CAP_CLOSE`. The sensor and GPIO capabilities its topology row
     // grants would have needed syscalls outside its seccomp profile to prove
     // anything, and `sensor_info` is a kernel stub that always answers -1.
-    let sock = sys::socket_typed(2, 2, 0); // AF_INET, SOCK_DGRAM
+    let sock = sys::socket_typed(sys::SocketKind::UDP4, None);
     expect_pos(b"socket_typed mints a Cap<Socket> to move", sock);
     let moving = if sock > 0 { sock as u32 } else { 0 };
 
@@ -1456,16 +1456,16 @@ fn check_udp_empty_datagram() {
     let raw = sys::net_getip();
     if raw <= 0 { return; }
     let ip = (raw as u32).to_be_bytes();
-    let rx = sys::socket_typed(2, 2, 0);
-    let tx = sys::socket_typed(2, 2, 0);
+    let rx = sys::socket_typed(sys::SocketKind::UDP4, None);
+    let tx = sys::socket_typed(sys::SocketKind::UDP4, None);
     if rx < 0 || tx < 0 { return; }
-    let rx_addr = sys::sockaddr_in(ip, 7314);
-    let tx_addr = sys::sockaddr_in(ip, 7315);
+    let rx_addr = sys::SockAddr::v4(ip, 7314);
+    let tx_addr = sys::SockAddr::v4(ip, 7315);
     expect_eq(b"udp empty: bind the receiver", sys::bind_typed(rx as u32, &rx_addr), 0);
     expect_eq(b"udp empty: bind the sender", sys::bind_typed(tx as u32, &tx_addr), 0);
 
     let mut buf = [0u8; 32];
-    let mut from = [0u8; sys::SOCKADDR_LEN];
+    let mut from = sys::SockAddr::v4([0; 4], 0);
     expect_eq(b"udp empty: an empty queue answers -EAGAIN",
               sys::recvfrom_typed(rx as u32, &mut buf, Some(&mut from)), -(sys::Status::Again as isize));
     expect_eq(b"udp empty: an empty datagram is sent",
@@ -1481,7 +1481,7 @@ fn check_udp_empty_datagram() {
         sys::yield_now();
     }
     expect_eq(b"udp empty: the empty datagram arrives as 0", n, 0);
-    let port = ((from[2] as u16) << 8) | from[3] as u16;
+    let port = from.port();
     expect_eq(b"udp empty: the empty datagram names its sender", port as isize, 7315);
 
     n = -(sys::Status::Again as isize);
@@ -1527,8 +1527,8 @@ fn check_udp_loopback() {
     let ip = (raw as u32).to_be_bytes();
     const PORT: u16 = 7311;
 
-    let rx = sys::socket_typed(2, 2, 0);   // AF_INET, SOCK_DGRAM
-    let tx = sys::socket_typed(2, 2, 0);
+    let rx = sys::socket_typed(sys::SocketKind::UDP4, None);
+    let tx = sys::socket_typed(sys::SocketKind::UDP4, None);
     // **`>= 0`, not `> 0`.** The first version used `expect_pos` and failed
     // with `rc=0`: descriptor 0 is a perfectly valid socket. It was the
     // assertion that was wrong, not the kernel — worth writing down, because
@@ -1537,9 +1537,9 @@ fn check_udp_loopback() {
     expect_true(b"socket(AF_INET, SOCK_DGRAM) tx", tx >= 0);
     if rx < 0 || tx < 0 { return; }
 
-    let addr = sys::sockaddr_in(ip, PORT);
+    let addr = sys::SockAddr::v4(ip, PORT);
     expect_eq(b"bind() a UDP socket", sys::bind_typed(rx as u32, &addr), 0);
-    expect_eq(b"connect() over UDP (TCP-only before)", sys::connect_typed(tx as u32, &addr), 0);
+    expect_eq(b"connect() over UDP (TCP-only before)", sys::connect_typed(tx as u32, &addr, sys::NO_DEADLINE), 0);
 
     const PAYLOAD: &[u8] = b"abitest-udp";
     expect_eq(
@@ -1574,17 +1574,17 @@ fn check_udp_loopback() {
     //
     // Without this a UDP server cannot answer whoever speaks to it: it
     // receives the datagram and does not know where it came from.
-    let srv = sys::socket_typed(2, 2, 0);
+    let srv = sys::socket_typed(sys::SocketKind::UDP4, None);
     expect_true(b"socket() for the unconnected server", srv >= 0);
     if srv >= 0 {
         const P_SRV: u16 = 7312;
-        let srv_addr = sys::sockaddr_in(ip, P_SRV);
+        let srv_addr = sys::SockAddr::v4(ip, P_SRV);
         expect_eq(b"bind() the server", sys::bind_typed(srv as u32, &srv_addr), 0);
 
         // Sent WITHOUT connect, naming the destination in the call itself.
-        let cli = sys::socket_typed(2, 2, 0);
+        let cli = sys::socket_typed(sys::SocketKind::UDP4, None);
         if cli >= 0 {
-            let cli_addr = sys::sockaddr_in(ip, 7313);
+            let cli_addr = sys::SockAddr::v4(ip, 7313);
             expect_eq(b"bind() the client", sys::bind_typed(cli as u32, &cli_addr), 0);
             const M: &[u8] = b"no-connect";
             expect_eq(
@@ -1594,7 +1594,7 @@ fn check_udp_loopback() {
             );
 
             let mut b2 = [0u8; 32];
-            let mut sender = [0u8; sys::SOCKADDR_LEN];
+            let mut sender = sys::SockAddr::v4([0; 4], 0);
             let mut n = -1isize;
             let mut deadline = Deadline::in_ms(5_000);
             while !deadline.expired() {
@@ -1604,11 +1604,11 @@ fn check_udp_loopback() {
             }
             expect_eq(b"recvfrom() delivers the datagram", n, M.len() as isize);
             // The sender must be the client's port, in network order.
-            let sender_port = ((sender[2] as u16) << 8) | sender[3] as u16;
+            let sender_port = sender.port();
             expect_eq(b"recvfrom() REPORTS the sender", sender_port as isize, 7313);
             expect_true(
                 b"sender IP is the local one",
-                sender[4..8] == ip,
+                sender.ipv4() == Some(ip),
             );
             sys::close_typed(cli as u32);
         }
@@ -1625,15 +1625,15 @@ fn check_udp_loopback() {
         const P_TYPED: u16 = 7314;
         const TP: &[u8] = b"abitest-typed";
 
-        let trx = sys::socket_typed(2, 2, 0);
-        let ttx = sys::socket_typed(2, 2, 0);
+        let trx = sys::socket_typed(sys::SocketKind::UDP4, None);
+        let ttx = sys::socket_typed(sys::SocketKind::UDP4, None);
         expect_true(b"socket_typed(AF_INET, SOCK_DGRAM) rx", trx >= 0);
         expect_true(b"socket_typed(AF_INET, SOCK_DGRAM) tx", ttx >= 0);
         if trx >= 0 && ttx >= 0 {
-            let taddr = sys::sockaddr_in(ip, P_TYPED);
+            let taddr = sys::SockAddr::v4(ip, P_TYPED);
             expect_eq(b"bind_typed() the socket behind a Cap<Socket>",
                       sys::bind_typed(trx as u32, &taddr), 0);
-            expect_eq(b"connect_typed() over UDP", sys::connect_typed(ttx as u32, &taddr), 0);
+            expect_eq(b"connect_typed() over UDP", sys::connect_typed(ttx as u32, &taddr, sys::NO_DEADLINE), 0);
             expect_eq(b"send_typed() returns bytes",
                       sys::send_typed(ttx as u32, TP), TP.len() as isize);
 
@@ -1679,13 +1679,13 @@ fn check_udp_loopback() {
         const P_MCAST: u16 = 7315;
         const MP: &[u8] = b"abitest-group";
 
-        let mrx = sys::socket_typed(2, 2, 0);
-        let mtx = sys::socket_typed(2, 2, 0);
+        let mrx = sys::socket_typed(sys::SocketKind::UDP4, None);
+        let mtx = sys::socket_typed(sys::SocketKind::UDP4, None);
         expect_true(b"socket_typed() multicast rx", mrx >= 0);
         expect_true(b"socket_typed() multicast tx", mtx >= 0);
         if mrx >= 0 && mtx >= 0 {
             expect_eq(b"bind() the multicast rx",
-                      sys::bind_typed(mrx as u32, &sys::sockaddr_in(ip, P_MCAST)), 0);
+                      sys::bind_typed(mrx as u32, &sys::SockAddr::v4(ip, P_MCAST)), 0);
             expect_eq(b"mcast_join_typed(239.1.2.3)", sys::mcast_join_typed(mrx as u32, GROUP), 0);
             expect_eq(b"mcast_join_typed(own IP) [not a group]",
                       sys::mcast_join_typed(mrx as u32, ip), E_INVAL);
@@ -1695,7 +1695,7 @@ fn check_udp_loopback() {
             expect_eq(b"mcast_join_typed(0) [null handle]", sys::mcast_join_typed(0, GROUP), E_INVAL);
 
             expect_eq(b"connect_typed() to the group",
-                      sys::connect_typed(mtx as u32, &sys::sockaddr_in(GROUP, P_MCAST)), 0);
+                      sys::connect_typed(mtx as u32, &sys::SockAddr::v4(GROUP, P_MCAST), sys::NO_DEADLINE), 0);
             let sent = sys::send_typed(mtx as u32, MP);
             expect_true(b"send_typed() to the group: bytes, or -1 for a wire copy with no NIC",
                         sent == MP.len() as isize || sent == -1);
@@ -3331,14 +3331,14 @@ fn check_udp_client_server() {
     if pid <= 0 { return; }
 
     // ── CLIENT ──
-    let c = sys::socket_typed(2, 2, 0);
+    let c = sys::socket_typed(sys::SocketKind::UDP4, None);
     expect_true(b"socket() for the client", c >= 0);
     if c < 0 { return; }
-    expect_eq(b"bind() the client", sys::bind_typed(c as u32, &sys::sockaddr_in(ip, P_CLI)), 0);
+    expect_eq(b"bind() the client", sys::bind_typed(c as u32, &sys::SockAddr::v4(ip, P_CLI)), 0);
 
-    let srv_addr = sys::sockaddr_in(ip, P_SRV);
+    let srv_addr = sys::SockAddr::v4(ip, P_SRV);
     let mut buf = [0u8; 32];
-    let mut from = [0u8; sys::SOCKADDR_LEN];
+    let mut from = sys::SockAddr::v4([0; 4], 0);
     let mut got = -1isize;
 
     // The send is retried: the server may not have reached its `bind` yet. A
@@ -3363,7 +3363,7 @@ fn check_udp_client_server() {
         got > 0 && &buf[..got as usize] == REPLY,
     );
     // And it comes from the server's port, not just any.
-    let port = ((from[2] as u16) << 8) | from[3] as u16;
+    let port = from.port();
     expect_eq(b"the reply comes from the server port", port as isize, P_SRV as isize);
 
     sys::close_typed(c as u32);
@@ -3435,7 +3435,7 @@ fn check_socket_release() {
     const ROUNDS: usize = 12;   // past the per-task quota of 8
     let mut opened = 0usize;
     for _ in 0..ROUNDS {
-        let s = sys::socket_typed(2, 2, 0);   // AF_INET, SOCK_DGRAM
+        let s = sys::socket_typed(sys::SocketKind::UDP4, None);
         if s < 0 { break; }
         opened += 1;
         sys::close_typed(s as u32);
@@ -3448,7 +3448,7 @@ fn check_socket_release() {
     // reads it as a forged handle and refuses it as stale. The close that
     // follows through the real handle is what tells a refusal from a close: it
     // succeeds only on a socket that is still open.
-    let mut s = sys::socket_typed(2, 2, 0);
+    let mut s = sys::socket_typed(sys::SocketKind::UDP4, None);
     let mut idx = if s >= 0 { index_of(sys::ty::SOCKET.raw(), s) } else { -1 };
     // The index is the kernel's, shared by every task, so it may land on 1 or
     // 2, which in this process are OPEN fds (the console, libsys's fd table):
@@ -3461,7 +3461,7 @@ fn check_socket_release() {
     while (idx == 1 || idx == 2) && n_held < held.len() {
         held[n_held] = s;
         n_held += 1;
-        s = sys::socket_typed(2, 2, 0);
+        s = sys::socket_typed(sys::SocketKind::UDP4, None);
         idx = if s >= 0 { index_of(sys::ty::SOCKET.raw(), s) } else { -1 };
     }
     // `>= 0`, not `expect_pos`: the socket table allocates from index 0, so a
@@ -3513,7 +3513,7 @@ fn check_close_names_one_object() {
 
     let mut socks = [(-1isize, -1isize); SOCKETS]; // (handle, socket index)
     for slot in socks.iter_mut() {
-        let s = sys::socket_typed(2, 2, 0);
+        let s = sys::socket_typed(sys::SocketKind::UDP4, None);
         if s < 0 {
             break;
         }

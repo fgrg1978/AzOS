@@ -22,12 +22,7 @@
 use super::harness::serial;
 
 fn open_socket_owned_by(tid: u32) -> i32 {
-    let fd = azos_net::socket_create_owned(
-        azos_net::socket::AF_INET,
-        azos_net::socket::SOCK_DGRAM,
-        azos_net::socket::IPPROTO_UDP,
-        tid,
-    );
+    let fd = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, tid);
     assert!(fd >= 0, "socket_create_owned failed (table full?)");
     fd
 }

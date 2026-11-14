@@ -821,10 +821,8 @@ fn a_net_send_entry_resolves_the_owners_socket_cap_and_never_waits() {
     let (s, pt) = ring3();
     let _f = file_scene();
     let (cap, _va, ring) = create(pt);
-    let mine = azos_net::socket_create_owned(azos_net::socket::AF_INET, azos_net::socket::SOCK_DGRAM,
-        azos_net::socket::IPPROTO_UDP, s.tid);
-    let theirs = azos_net::socket_create_owned(azos_net::socket::AF_INET, azos_net::socket::SOCK_DGRAM,
-        azos_net::socket::IPPROTO_UDP, s.tid + 1000);
+    let mine = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, s.tid);
+    let theirs = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, s.tid + 1000);
     assert!(mine >= 0 && theirs >= 0);
     let ro = grant::<Socket>(s.tid, CapPerms::READ, mine as u32) as u32;
     let wo = grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32) as u32;
@@ -862,10 +860,8 @@ fn a_net_recv_entry_resolves_the_owners_socket_cap_and_never_waits() {
     let (s, pt) = ring3();
     let _f = file_scene();
     let (cap, _va, ring) = create(pt);
-    let mine = azos_net::socket_create_owned(azos_net::socket::AF_INET, azos_net::socket::SOCK_DGRAM,
-        azos_net::socket::IPPROTO_UDP, s.tid);
-    let theirs = azos_net::socket_create_owned(azos_net::socket::AF_INET, azos_net::socket::SOCK_DGRAM,
-        azos_net::socket::IPPROTO_UDP, s.tid + 1000);
+    let mine = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, s.tid);
+    let theirs = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, s.tid + 1000);
     assert!(mine >= 0 && theirs >= 0);
     let ro = grant::<Socket>(s.tid, CapPerms::READ, mine as u32) as u32;
     let wo = grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32) as u32;

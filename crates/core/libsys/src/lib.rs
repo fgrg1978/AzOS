@@ -1846,11 +1846,12 @@ pub fn net_getip() -> isize {
 //  Sockets
 // ---------------------------------------------------------------------------
 
-/// Size of the `sockaddr_in` the kernel reads. `read_sockaddr`
-/// (`handlers.rs::read_sockaddr`) copies **exactly 16 bytes** and never looks at the
-/// `addrlen` argument, so a shorter object is read past its end. Build the
-/// address with [`sockaddr_in`].
-pub const SOCKADDR_LEN: usize = 16;
+/// What a socket is ([`SocketKind`]) and the one address shape every socket
+/// call takes ([`SockAddr`], both families).
+pub use azos_abi::net::{SockAddr, SocketKind, SOCKADDR_LEN};
+
+/// [`connect_typed`]'s deadline for "the stack's own handshake budget".
+pub const NO_DEADLINE: u64 = u64::MAX;
 
 /// Largest payload a single [`send_typed`] transmits; longer buffers are clamped,
 /// not rejected (`handlers.rs::sys_send_syscall`).
@@ -1858,22 +1859,35 @@ pub const SOCK_SEND_MAX: usize = 1460;
 /// Largest payload a single [`recv_typed`] returns (`handlers.rs::sys_recv_syscall`).
 pub const SOCK_RECV_MAX: usize = 4096;
 
-/// Create a socket and receive a `Cap<Socket>` (`READ | WRITE`) for it rather
-/// than a socket index.
+#[inline(always)]
+fn addr_words(a: Option<&SockAddr>) -> (u64, u64) {
+    a.map_or((0, 0), |a| (a as *const SockAddr as u64, SOCKADDR_LEN as u64))
+}
+
+/// Create a socket of `kind`, bound to `bind` when given (one call where
+/// `bind_typed` would be a second), and receive a `Cap<Socket>`
+/// (`READ | WRITE`) for it.
 ///
 /// Use it with [`connect_typed`], [`send_typed`], [`recv_typed`] and
 /// [`bind_typed`], [`sendto_typed`], [`recvfrom_typed`] and [`close_typed`].
 ///
 /// Returns the raw handle (`>= 0`), `-1` if no socket could be created (the
-/// per-task quota included), or `TableFull` when the capability table is full.
-pub fn socket_typed(domain: u64, sock_type: u64, protocol: u64) -> isize {
-    invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_SOCKET, [domain, sock_type, protocol, 0]).0
+/// per-task quota included) or the address could not be taken, `Invalid`,
+/// `Unsupported` or `Denied` for a kind this caller cannot have, or
+/// `TableFull` when the capability table is full.
+pub fn socket_typed(kind: SocketKind, bind: Option<&SockAddr>) -> isize {
+    let (p, n) = addr_words(bind);
+    invoke(invoke_abi::DOMAIN_SELF.as_raw(), invoke_abi::DOMAIN_SOCKET, [kind.word(), p, n, 0]).0
 }
 
-/// Connect through a `Cap<Socket>`. Needs `WRITE`, so it is refused with
-/// `Again` while degraded mode is contained.
-pub fn connect_typed(cap: u32, addr: &[u8; SOCKADDR_LEN]) -> isize {
-    invoke(cap, invoke_abi::NODE_CONNECT, [addr.as_ptr() as u64, SOCKADDR_LEN as u64, 0, 0]).0
+/// Connect through a `Cap<Socket>` to `to`, the handshake finished by
+/// `deadline_ns` (absolute, on the time counter; [`NO_DEADLINE`] for the
+/// stack's own budget): `TimedOut` when it is not, `Deadline` for a deadline
+/// already past. Needs `WRITE`, so it is refused with `Again` while degraded
+/// mode is contained.
+pub fn connect_typed(cap: u32, to: &SockAddr, deadline_ns: u64) -> isize {
+    let (p, n) = addr_words(Some(to));
+    invoke(cap, invoke_abi::NODE_CONNECT, [p, n, deadline_ns, 0]).0
 }
 
 /// Send through a `Cap<Socket>`. Needs `WRITE`; refused with `Again` while
@@ -1891,13 +1905,14 @@ pub fn recv_typed(cap: u32, buf: &mut [u8]) -> isize {
     invoke(cap, invoke_abi::NODE_RECV, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]).0
 }
 
-/// Bind a `Cap<Socket>` to the local address `addr` (a `sockaddr_in`,
-/// [`sockaddr_in`] builds one). Needs `WRITE`. 0, or negative.
-pub fn bind_typed(cap: u32, addr: &[u8; SOCKADDR_LEN]) -> isize {
-    invoke(cap, invoke_abi::NODE_BIND, [addr.as_ptr() as u64, 0, 0, 0]).0
+/// Bind a `Cap<Socket>` to the local address `addr`. Needs `WRITE`. 0, or
+/// negative.
+pub fn bind_typed(cap: u32, addr: &SockAddr) -> isize {
+    let (p, n) = addr_words(Some(addr));
+    invoke(cap, invoke_abi::NODE_BIND, [p, n, 0, 0]).0
 }
 
-/// Listen on a TCP `Cap<Socket>` at the port [`bind_typed`] gave it. Needs
+/// Listen on a TCP `Cap<Socket>` at the port its bind gave it. Needs
 /// `WRITE`. 0, or negative (not TCP, no port, the port is taken).
 pub fn listen_typed(cap: u32) -> isize {
     invoke(cap, invoke_abi::NODE_LISTEN, [0; 4]).0
@@ -1905,25 +1920,25 @@ pub fn listen_typed(cap: u32) -> isize {
 
 /// Take one connection from a listening `Cap<Socket>`: a new `Cap<Socket>`
 /// for it, or `Again` when none is waiting (it does not block). Needs
-/// `READ`.
+/// `READ`. One trap per connection: a ring's `OP_NET_ACCEPT` takes many in one.
 pub fn accept_typed(cap: u32) -> isize {
     invoke(cap, invoke_abi::NODE_ACCEPT, [0; 4]).0
 }
 
-/// Send `buf` on a `Cap<Socket>` to `addr`, or to the connected peer when
-/// `addr` is `None`. Needs `WRITE`. The bytes sent, or negative; an empty `buf`
-/// on a datagram socket sends an empty datagram.
-pub fn sendto_typed(cap: u32, buf: &[u8], addr: Option<&[u8; SOCKADDR_LEN]>) -> isize {
-    let p = addr.map_or(0, |a| a.as_ptr() as u64);
+/// Send `buf` on a `Cap<Socket>` to `to`, or to the connected peer when `to`
+/// is `None`. Needs `WRITE`. The bytes sent, or negative; an empty `buf` on a
+/// datagram socket sends an empty datagram.
+pub fn sendto_typed(cap: u32, buf: &[u8], to: Option<&SockAddr>) -> isize {
+    let p = to.map_or(0, |a| a as *const SockAddr as u64);
     invoke(cap, invoke_abi::NODE_SENDTO, [buf.as_ptr() as u64, buf.len() as u64, p, 0]).0
 }
 
-/// Receive on a `Cap<Socket>` into `buf`, the sender's `sockaddr_in` into
-/// `from` when given. Needs `READ`. **Does not block**: the bytes received (`0`
-/// for an empty datagram, whose sender is reported too), or negative when nothing
-/// is queued (`Again` on a datagram socket).
-pub fn recvfrom_typed(cap: u32, buf: &mut [u8], from: Option<&mut [u8; SOCKADDR_LEN]>) -> isize {
-    let p = from.map_or(0, |a| a.as_mut_ptr() as u64);
+/// Receive on a `Cap<Socket>` into `buf`, the sender into `from` when given.
+/// Needs `READ`. **Does not block**: the bytes received (`0` for an empty
+/// datagram, whose sender is reported too), or negative when nothing is
+/// queued (`Again` on a datagram socket).
+pub fn recvfrom_typed(cap: u32, buf: &mut [u8], from: Option<&mut SockAddr>) -> isize {
+    let p = from.map_or(0, |a| a as *mut SockAddr as u64);
     invoke(cap, invoke_abi::NODE_RECVFROM, [buf.as_mut_ptr() as u64, buf.len() as u64, p, 0]).0
 }
 

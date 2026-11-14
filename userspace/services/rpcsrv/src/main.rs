@@ -165,7 +165,7 @@ impl Host for Kernel {
 struct Udp {
     sock: AtomicU32,
     peer_node: NodeId,
-    peer: [u8; sys::SOCKADDR_LEN],
+    peer: sys::SockAddr,
 }
 
 impl Link for Udp {
@@ -209,7 +209,7 @@ static SHARED: Shared = Shared {
     // All zeros until `_start` configures it: the image holds no bytes for it.
     rpc: UnsafeCell::new(Rpc::new(
         Kernel { entropy_ep: 0, has_key: false, static_sk: [0; 32] },
-        Udp { sock: AtomicU32::new(0), peer_node: 0, peer: [0; sys::SOCKADDR_LEN] },
+        Udp { sock: AtomicU32::new(0), peer_node: 0, peer: sys::SockAddr::v4([0; 4], 0) },
         &CATALOG,
     )),
 };
@@ -312,7 +312,7 @@ extern "C" fn link_thread(_a0: u64, _stack: u64, _arg: u64) -> ! {
     let tick_ns = azos_limits::RPC_RTO_MS as u64 * 1_000_000 / 2;
     let mut last = sys::vdso_now_ns();
     loop {
-        let mut from = [0u8; sys::SOCKADDR_LEN];
+        let mut from = sys::SockAddr::v4([0; 4], 0);
         let n = sys::recvfrom_typed(sock, &mut buf, Some(&mut from));
         // The tick is due whether or not frames keep arriving: steady traffic
         // (or a flood) must not starve the probes and the Hello resends.
@@ -322,12 +322,12 @@ extern "C" fn link_thread(_a0: u64, _stack: u64, _arg: u64) -> ! {
             with(|r| r.tick());
         }
         if n > 0 {
-            // Family, port and address: the first 8 bytes of a `sockaddr_in`.
+            // The source the cookie is bound to is the whole native address.
             // Anything from elsewhere is not the peer's, whatever node id it states.
-            if from[..8] == peer[..8] {
+            if (from.ipv4(), from.port()) == (peer.ipv4(), peer.port()) {
                 // SAFETY: only this thread uses `ASM`.
                 let asm = unsafe { &mut *ASM.0.get() };
-                with(|r| r.on_frame(asm, &from[..8], &buf[..n as usize]));
+                with(|r| r.on_frame(asm, &from.to_bytes(), &buf[..n as usize]));
             }
             continue;
         }
@@ -379,7 +379,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         sys::exit(2);
     }
     // The socket: the stack's address (it may still be coming up), the link port.
-    let sock = sys::socket_typed(2, 2, 0);
+    let sock = sys::socket_typed(sys::SocketKind::UDP4, None);
     if sock < 0 {
         put(b"[rpcsrv] no socket\n");
         sys::exit(2);
@@ -406,7 +406,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         };
         (peer_ip, azos_limits::RPC_UDP_PORT as u16)
     };
-    if sys::bind_typed(sock as u32, &sys::sockaddr_in(local, azos_limits::RPC_UDP_PORT as u16)) != 0 {
+    if sys::bind_typed(sock as u32, &sys::SockAddr::v4(local, azos_limits::RPC_UDP_PORT as u16)) != 0 {
         put(b"[rpcsrv] cannot bind the link port\n");
         sys::exit(2);
     }
@@ -419,7 +419,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         r.link.peer_node = azos_limits::RPC_PEER_NODE as NodeId;
         r.set_policy(policy);
         r.link.sock.store(sock as u32, Ordering::Relaxed);
-        r.link.peer = sys::sockaddr_in(link_ip, link_port);
+        r.link.peer = sys::SockAddr::v4(link_ip, link_port);
     });
     azos_rpc::chan::wipe(&mut sk);
     let top = LINK_STACK.0.get() as usize + 16 * 1024;

@@ -26,8 +26,8 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use azos_abi::error::Status;
 use azos_stdrt::netpure::{
-    deadline, ephemeral_port, is_eof, kind_of, recv_step, timeout_ns, Addr, Backoff, Kind, Op, RecvStep, AF_INET, AF_INET6, EPHEMERAL_FIRST, RECV_MAX,
-    SEND_MAX, SOCKADDR_V4_LEN, SOCKADDR_V6_LEN,
+    deadline, ephemeral_port, is_eof, kind_of, recv_step, socket_kind, timeout_ns, Addr, Backoff, Kind, Op, RecvStep,
+    EPHEMERAL_FIRST, RECV_MAX, SEND_MAX, SOCKADDR_LEN,
 };
 
 const KERNEL_HANDLERS: &str = include_str!("../../../../crates/core/syscall/src/handlers.rs");
@@ -37,93 +37,70 @@ const STDRT_NET: &str = include_str!("../../../../crates/core/stdrt/src/net.rs")
 const STD_NET: &str = include_str!("../../../../sdk/std/sys/net/connection/azos.rs");
 
 fn encoded(a: &Addr) -> Vec<u8> {
-    let mut raw = [0u8; SOCKADDR_V6_LEN];
+    let mut raw = [0u8; SOCKADDR_LEN];
     let n = a.encode(&mut raw);
     raw[..n].to_vec()
 }
 
-/// The kernel's `read_sockaddr`, restated: family little endian, port big
-/// endian, four address bytes. **Canary:** an encoder that wrote the port little
-/// endian fails the byte check below.
-fn kernel_reads(raw: &[u8; 16]) -> (u16, u16, [u8; 4]) {
-    (u16::from_le_bytes([raw[0], raw[1]]), u16::from_be_bytes([raw[2], raw[3]]), [raw[4], raw[5], raw[6], raw[7]])
-}
-
-/// The restatement above is the kernel's, not an invention: the handler's text
-/// holds the same three reads and the same 16-byte copy, and the socket layer's
-/// family numbers are this layer's.
+/// The bytes are the native address the kernel reads (`azos_abi::net`), not
+/// a layout of this layer's: the kernel's reader takes them back unchanged.
+/// **Canary:** an encoder that wrote the port little endian fails the bytes.
 #[test]
-fn the_v4_layout_is_the_one_the_kernel_reads() {
-    for needle in [
-        "let mut raw = [0u8; 16];",
-        "let family = u16::from_le_bytes([raw[0], raw[1]]);",
-        "let port   = u16::from_be_bytes([raw[2], raw[3]]);",
-        "let addr   = [raw[4], raw[5], raw[6], raw[7]];",
-    ] {
-        assert!(KERNEL_HANDLERS.contains(needle), "read_sockaddr changed: {needle}");
-    }
-    assert!(KERNEL_SOCKET.contains(&format!("pub const AF_INET: u32  = {AF_INET};")));
-    assert!(KERNEL_SOCKET.contains(&format!("pub const AF_INET6: u32 = {AF_INET6};")));
-    assert!(KERNEL_SOCKET.contains("pub const SOCK_STREAM: u32 = 1;"));
-    assert!(KERNEL_SOCKET.contains("pub const SOCK_DGRAM:  u32 = 2;"));
-}
-
-#[test]
-fn v4_encodes_as_the_16_bytes_the_kernel_parses() {
+fn v4_encodes_as_the_native_address() {
     let a = Addr::V4 { ip: [10, 0, 2, 15], port: 0x1F90 };
     let raw = encoded(&a);
-    assert_eq!(raw.len(), SOCKADDR_V4_LEN);
-    assert_eq!(raw, [2, 0, 0x1F, 0x90, 10, 0, 2, 15, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let fixed: [u8; 16] = raw.as_slice().try_into().unwrap();
-    assert_eq!(kernel_reads(&fixed), (AF_INET, 0x1F90, [10, 0, 2, 15]));
+    assert_eq!(raw.len(), SOCKADDR_LEN);
+    assert_eq!(&raw[..8], &[4, 0, 0x1F, 0x90, 10, 0, 2, 15]);
+    assert!(raw[8..].iter().all(|&b| b == 0));
+    let b: [u8; SOCKADDR_LEN] = raw.as_slice().try_into().unwrap();
+    assert_eq!(azos_abi::net::SockAddr::from_bytes(&b), Ok(azos_abi::net::SockAddr::v4([10, 0, 2, 15], 0x1F90)));
 }
 
-/// Linux's `sockaddr_in6` for `[fe80::1]:443`, flow 7, scope 3: the family and
-/// scope little endian, the port and flow info big endian.
+/// `[fe80::1]:443`: the family, the port big endian, the sixteen bytes. The
+/// flow information and the scope id are not on the wire.
 #[test]
-fn v6_encodes_as_sockaddr_in6() {
+fn v6_encodes_as_the_native_address() {
     let mut ip = [0u8; 16];
     ip[0] = 0xfe;
     ip[1] = 0x80;
     ip[15] = 1;
     let a = Addr::V6 { ip, port: 443, flowinfo: 7, scope_id: 3 };
     let raw = encoded(&a);
-    assert_eq!(raw.len(), SOCKADDR_V6_LEN);
-    assert_eq!(&raw[0..2], &[10, 0]);
-    assert_eq!(&raw[2..4], &[0x01, 0xBB]);
-    assert_eq!(&raw[4..8], &[0, 0, 0, 7]);
-    assert_eq!(&raw[8..24], &ip);
-    assert_eq!(&raw[24..28], &[3, 0, 0, 0]);
+    assert_eq!(raw.len(), SOCKADDR_LEN);
+    assert_eq!(&raw[0..4], &[6, 0, 0x01, 0xBB]);
+    assert_eq!(&raw[4..20], &ip);
 }
 
 #[test]
 fn addresses_survive_the_wire() {
     let v4 = Addr::V4 { ip: [192, 168, 1, 77], port: 65535 };
-    let v6 = Addr::V6 { ip: [0x20, 0x01, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAB, 0xCD], port: 1, flowinfo: 0xABCDEF, scope_id: 9 };
+    let v6 = Addr::V6 { ip: [0x20, 0x01, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xAB, 0xCD], port: 1, flowinfo: 0, scope_id: 0 };
     for a in [v4, v6] {
         assert_eq!(Addr::decode(&encoded(&a)), Some(a));
     }
-    // The kernel's reply buffer is 28 bytes whatever the family: the extra
-    // bytes after a 16-byte v4 form are ignored.
-    let mut buf = [0u8; SOCKADDR_V6_LEN];
-    v4.encode(&mut buf);
-    assert_eq!(Addr::decode(&buf), Some(v4));
 }
 
 #[test]
 fn what_is_not_an_address_does_not_decode() {
     // Nothing written: the zero family.
-    assert_eq!(Addr::decode(&[0u8; SOCKADDR_V6_LEN]), None);
-    // A family this layer does not speak (AF_PACKET).
-    let mut other = [0u8; SOCKADDR_V6_LEN];
-    other[0] = 17;
+    assert_eq!(Addr::decode(&[0u8; SOCKADDR_LEN]), None);
+    // A Linux family word.
+    let mut other = encoded(&Addr::V4 { ip: [1; 4], port: 2 });
+    other[0] = 2;
     assert_eq!(Addr::decode(&other), None);
-    // Shorter than the family's form.
-    let v6 = encoded(&Addr::V6 { ip: [1; 16], port: 2, flowinfo: 0, scope_id: 0 });
-    assert_eq!(Addr::decode(&v6[..SOCKADDR_V6_LEN - 1]), None);
     let v4 = encoded(&Addr::V4 { ip: [1; 4], port: 2 });
-    assert_eq!(Addr::decode(&v4[..SOCKADDR_V4_LEN - 1]), None);
+    assert_eq!(Addr::decode(&v4[..SOCKADDR_LEN - 1]), None);
     assert_eq!(Addr::decode(&[]), None);
+}
+
+/// A socket is asked for by what it carries; UDP over IPv6 is not offered.
+#[test]
+fn a_socket_is_asked_for_by_its_kind() {
+    use azos_abi::net::SocketKind;
+    assert_eq!(socket_kind(false, true), Some(SocketKind::TCP4));
+    assert_eq!(socket_kind(true, true), Some(SocketKind::TCP6));
+    assert_eq!(socket_kind(false, false), Some(SocketKind::UDP4));
+    assert_eq!(socket_kind(true, false), None);
 }
 
 #[test]
@@ -140,7 +117,12 @@ fn std_addresses_convert_both_ways() {
     }
     for a in [v4, v6] {
         assert_eq!(addr::from_addr(addr::to_addr(&a)), a);
-        assert_eq!(addr::from_addr(Addr::decode(&encoded(&addr::to_addr(&a))).unwrap()), a);
+    }
+    // The wire carries no flow information or scope id: the stack routes on
+    // neither, so an address read back has them 0.
+    let v6_on_wire = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x1234), 443, 0, 0));
+    for (a, back) in [(v4, v4), (v6, v6_on_wire)] {
+        assert_eq!(addr::from_addr(Addr::decode(&encoded(&addr::to_addr(&a))).unwrap()), back);
     }
     assert_eq!(Addr::V4 { ip: [1; 4], port: 80 }.with_port(8080), Addr::V4 { ip: [1; 4], port: 8080 });
     assert_eq!(Addr::V4 { ip: [1; 4], port: 80 }.port(), 80);
@@ -247,7 +229,7 @@ fn the_std_listener_listens_and_accepts_through_the_native_ops() {
     // socket layer's 0 or -1; sshd uses the same two ops through libsys.
     // A failed accept goes through `accept_failure`: EAGAIN when nobody is
     // waiting, EACCES only for a connection the egress gate refused.
-    assert!(KERNEL_HANDLERS.contains("    if conn < 0 {\n        return accept_failure(conn);"));
+    assert!(KERNEL_HANDLERS.contains("    if conn < 0 {\n        return Err(accept_failure(conn));"));
     assert!(KERNEL_HANDLERS.contains("azos_abi::error::Status::Again.to_syscall_ret()\n    }\n}"));
     assert!(KERNEL_HANDLERS.contains("azos_net::socket_listen_bound(fd as i32) as i64"));
     assert!(LIBSYS.contains("invoke(cap, invoke_abi::NODE_LISTEN, [0; 4]).0"));

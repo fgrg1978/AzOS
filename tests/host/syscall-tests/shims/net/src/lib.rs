@@ -169,7 +169,7 @@ pub mod socket;
 
 // The real, callable surface `handlers.rs` uses at the crate root.
 pub use socket::{
-    socket_bind, socket_listen_bound, socket_create_owned, socket_accept_owned,
+    socket_bind, socket_listen_bound, socket_create_owned, socket_accept_owned, socket_open,
     socket_send, socket_recv, socket_close, socket_owner, SockAddr, MAX_SOCKETS,
     SOCK_OWNER_KERNEL,
 };

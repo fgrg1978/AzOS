@@ -80,10 +80,6 @@ use sys::{
 const ACT_HDR_SIZE: usize = 3;          // type(1) + n_channels(1) + flags(1)
 const FLAG_EMERGENCY: u8 = 0x01;
 
-// Network
-const AF_INET: u64 = 2;
-const SOCK_STREAM: u64 = 1;
-
 // Timing
 const SENSOR_PERIOD_MS: u64 = 50;       // 20 Hz sensor rate
 const CONNECT_RETRY_MS: u64 = 2000;     // retry connection every 2s
@@ -605,30 +601,6 @@ impl Line {
     }
 }
 
-// ── SockAddr (matches kernel's read_sockaddr: family LE + port BE + addr) ────
-#[repr(C)]
-struct SockAddr {
-    family: u16,        // AF_INET = 2, little-endian
-    port: [u8; 2],      // big-endian
-    addr: [u8; 4],      // IPv4
-    _pad: [u8; 8],
-}
-
-impl SockAddr {
-    fn new(ip: [u8; 4], port: u16) -> Self {
-        Self {
-            family: AF_INET as u16,
-            port: port.to_be_bytes(),
-            addr: ip,
-            _pad: [0; 8],
-        }
-    }
-
-    fn as_bytes(&self) -> &[u8; 16] {
-        unsafe { &*(self as *const Self as *const [u8; 16]) }
-    }
-}
-
 // ── Little-endian helpers ────────────────────────────────────────────────────
 
 fn put_i32_le(buf: &mut [u8], off: usize, v: i32) {
@@ -844,16 +816,12 @@ fn apply_actuator_cmd(payload: &[u8], now_ms: u64) -> Option<behave::Remote> {
 /// the number next. This client reconnects forever, which is exactly the
 /// program that used to leak a socket per reconnect.
 fn connect_to_companion(ip: [u8; 4], port: u16) -> isize {
-    let cap = sys::socket_typed(AF_INET, SOCK_STREAM, 0);
+    let cap = sys::socket_typed(sys::SocketKind::TCP4, None);
     if cap < 0 {
         return -1;
     }
 
-    // `sys::connect_typed` takes `&[u8; 16]` directly: the kernel's
-    // `read_sockaddr` copies exactly 16 bytes and never reads the `addrlen`
-    // argument, so the length is not the caller's to get wrong.
-    let addr = SockAddr::new(ip, port);
-    let ret = sys::connect_typed(cap as u32, addr.as_bytes());
+    let ret = sys::connect_typed(cap as u32, &sys::SockAddr::v4(ip, port), sys::NO_DEADLINE);
     if ret < 0 {
         sys::close_typed(cap as u32);
         return -1;

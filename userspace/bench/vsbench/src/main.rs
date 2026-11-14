@@ -3000,12 +3000,12 @@ fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
         abi.write(b"\n");
     };
     let ip = (sys::net_getip() as u32).to_be_bytes();
-    let sock = sys::socket_typed(2, 2, 0); // AF_INET, SOCK_DGRAM
+    let sock = sys::socket_typed(sys::SocketKind::UDP4, None);
     if sock < 0 {
         return fail(b"(socket)", sock as i64);
     }
     let sock = sock as u32;
-    let rb = sys::bind_typed(sock, &sys::sockaddr_in(ip, RECV_LANE_PORT));
+    let rb = sys::bind_typed(sock, &sys::SockAddr::v4(ip, RECV_LANE_PORT));
     if rb != 0 {
         sys::close_typed(sock);
         return fail(b"(bind)", rb as i64);

@@ -2,7 +2,7 @@
 
 Changes to the ABI crate (`crates/core/abi`), in the format of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no tagged
-releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 4. The tree-wide
+releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 5. The tree-wide
 changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ## [Unreleased]
@@ -23,6 +23,12 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   Linux personality's numbering, the one place a role is a number.
 
 ### Added
+
+- `net`: `SocketKind` (the transport in the low byte, `V6` and `REUSE_PORT`
+  flags, every other bit refused) and `SockAddr`, one 20-byte address for
+  both families (family 4 or 6, a zero byte, the port big-endian, sixteen
+  address bytes), and `ConnectReq`, a ring connect's peer and deadline.
+- `syscall_nr::PORT_SRC_STOP` (10), reserved for the stop notice.
 
 - `cap::CapRef::from_raw` and `from_raw_unchecked`: a view of a handle word
   that no `Cap` holds, checked against `T`'s type tag (or not, for a word
@@ -60,6 +66,13 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   `-ECAPSTALE` when it grants one the caller does not hold.
 
 ### Changed
+
+- `ABI_VERSION` 5: `DOMAIN_SOCKET` takes a `SocketKind` and an optional bind
+  address instead of a domain, a type and a protocol; `NODE_BIND`,
+  `NODE_CONNECT`, `NODE_SENDTO` and `NODE_RECVFROM` read and write a
+  `SockAddr` instead of a `sockaddr_in`/`sockaddr_in6`; `NODE_CONNECT`'s `w2` is
+  the handshake's deadline. `SYS_ALERT`'s fifth word must be 0. The Linux
+  personality's translation is `azos_linux_abi::net`.
 
 - `ABI_VERSION` is 4: the result codes have the native ABI's own numbering,
   `error::STATUS_VERSION` 1. `Refused` stays 1 (the bare `-1`); every other

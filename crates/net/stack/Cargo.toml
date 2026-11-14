@@ -53,6 +53,15 @@ slaac-no-dad-canary = []
 # one holds is taken, as it was: the `NODE_LISTEN` that must say `AddrInUse`
 # (std's `TcpListener::bind` of a taken port) succeeds. Never in a real build.
 listen-dup-canary = []
+# Gate canary (host suite `net-tests`): `NODE_LISTEN` on a UDP socket opens a
+# TCP listener on its port instead of being refused. Never in a real build.
+udp-listens-canary = []
+# Gate canary (host suite `net-tests`): a socket made with a bind address is
+# left unbound (`DOMAIN_SOCKET`'s bind at create). Never in a real build.
+bind-at-create-skipped-canary = []
+# Gate canary (host suite `net-tests`): a connect's own deadline is ignored
+# and the handshake waits the stack's whole budget. Never in a real build.
+connect-deadline-ignored-canary = []
 # Gate canary (host suite `net-tests`): a segment without the ACK bit is
 # processed like one with it in a synchronised state, so its payload is
 # delivered. Never in a real build.

@@ -16,9 +16,8 @@ use azos_abi::mem::{MapFlags, Prot};
 use crate::no_robot::robot as azos_robot;
 use crate::file_ops::{cstr_to_bytes, file_ops};
 use azos_net::{
-    socket_create_owned,
     socket_recv, socket_close,
-    SockAddr, net_get_ip,
+    net_get_ip,
 };
 
 // ── The capability check of the untyped calls ────────────────────────────────
@@ -2803,18 +2802,25 @@ fn socket_access_ok(fd: u64) -> bool {
     azos_net::socket_owner(fd as i32) == Some(tid)
 }
 
-/// Parse a `sockaddr_in` from a (kernel or user-space) pointer.
-/// Layout: family(u16 LE), port(u16 BE), addr(4 bytes), 8 bytes pad.
-fn read_sockaddr(ptr: u64) -> Option<SockAddr> {
-    if ptr == 0 { return None; }
-    let mut raw = [0u8; 16];
-    if !copy_in(&mut raw, ptr) {
-        return None;
+/// Read the native `SockAddr` (`azos_abi::net`) a socket op names at `ptr`,
+/// `len` bytes: `-1` for no address or one that cannot be read (what these
+/// ops answered before they read one), `Invalid` for a length that is not
+/// the address's or an address that is not well formed.
+fn read_native_addr(ptr: u64, len: u64) -> Result<azos_net::socket::WireAddr, i64> {
+    use azos_abi::net::{SockAddr as NativeAddr, SOCKADDR_LEN};
+    if ptr == 0 {
+        return Err(-1);
     }
-    let family = u16::from_le_bytes([raw[0], raw[1]]);
-    let port   = u16::from_be_bytes([raw[2], raw[3]]);
-    let addr   = [raw[4], raw[5], raw[6], raw[7]];
-    Some(SockAddr { family, port, addr })
+    if len != SOCKADDR_LEN as u64 {
+        return Err(azos_abi::error::Status::Invalid.to_syscall_ret());
+    }
+    let mut raw = [0u8; SOCKADDR_LEN];
+    if !copy_in(&mut raw, ptr) {
+        return Err(-1);
+    }
+    NativeAddr::from_bytes(&raw)
+        .map(|a| azos_net::socket::WireAddr::from_native(&a))
+        .map_err(|e| e.to_syscall_ret())
 }
 
 /// Copy `dst.len()` bytes at `ptr` from the caller (user memory through its
@@ -2828,55 +2834,80 @@ fn copy_in(dst: &mut [u8], ptr: u64) -> bool {
     true
 }
 
-/// Read the `sockaddr` of `NODE_BIND` / `NODE_CONNECT`: the 16-byte
-/// `sockaddr_in`, or for `AF_INET6` the 28-byte `sockaddr_in6` when `addrlen`
-/// says the caller passed one (no byte past the length it named is read).
-fn read_sockaddr_wire(ptr: u64, addrlen: u64) -> Option<azos_net::socket::WireAddr> {
-    use azos_net::socket::{WireAddr, SOCKADDR_IN6_LEN, SOCKADDR_IN_LEN};
-    if ptr == 0 { return None; }
-    let mut raw = [0u8; SOCKADDR_IN6_LEN];
-    if !copy_in(&mut raw[..SOCKADDR_IN_LEN], ptr) {
-        return None;
+/// The socket kind word `kind` (`azos_abi::net::SocketKind`) as one ring 3 may
+/// make: `Invalid` for a malformed word, `Unsupported` for a shared port or
+/// UDP over IPv6 (this stack offers neither), `Denied` for a raw socket (the
+/// kernel's own).
+fn user_socket_kind(kind: u64) -> Result<azos_abi::net::SocketKind, i64> {
+    use azos_abi::error::Status;
+    use azos_abi::net::{SocketKind, Transport};
+    let k = SocketKind::from_word(kind).map_err(|e| e.to_syscall_ret())?;
+    match (k.transport(), k.v6()) {
+        _ if k.reuse_port() => Err(Status::Unsupported.to_syscall_ret()),
+        (Transport::Raw, _) => Err(Status::Denied.to_syscall_ret()),
+        (Transport::Udp, true) => Err(Status::Unsupported.to_syscall_ret()),
+        _ => Ok(k),
     }
-    let v6 = u16::from_le_bytes([raw[0], raw[1]]) == azos_net::socket::AF_INET6 as u16;
-    let n = if v6 && addrlen >= SOCKADDR_IN6_LEN as u64 { SOCKADDR_IN6_LEN } else { SOCKADDR_IN_LEN };
-    if n > SOCKADDR_IN_LEN && !copy_in(&mut raw[SOCKADDR_IN_LEN..n], ptr + SOCKADDR_IN_LEN as u64) {
-        return None;
-    }
-    WireAddr::parse(&raw[..n])
 }
 
-/// DOMAIN_SOCKET: a0=domain, a1=type, a2=proto. Returns socket fd or -1.
+/// A socket of kind word `kind` for the caller, bound to `bind` when it names
+/// an address. Returns the socket index, `-1` when none could be made or the
+/// address could not be taken, or the kind's refusal ([`user_socket_kind`]).
 ///
 /// Stamps the new socket with the caller's TID. That stamp is the only thing
 /// standing between a user task and every other task's connection — see
 /// [`socket_access_ok`].
-pub fn sys_socket(domain: u64, sock_type: u64, proto: u64) -> i64 {
+pub fn sys_socket_bound(kind: u64, bind: Option<&azos_net::socket::WireAddr>) -> i64 {
+    let kind = match user_socket_kind(kind) {
+        Ok(k) => k,
+        Err(e) => return e,
+    };
     let owner = match socket_owner_for_caller() {
         Some(o) => o,
         None    => return -1,
     };
-    socket_create_owned(domain as u32, sock_type as u32, proto as u32, owner) as i64
+    azos_net::socket_open(kind, bind, owner) as i64
 }
 
-/// NODE_BIND: a0=fd, a1=sockaddr_ptr, a2=addrlen (a `sockaddr_in`, or a
-/// `sockaddr_in6` for an `AF_INET6` socket). Returns 0 or -1.
+/// [`sys_socket_bound`] with no address.
+pub fn sys_socket(kind: u64) -> i64 {
+    sys_socket_bound(kind, None)
+}
+
+/// NODE_BIND: a0=fd, a1=addr_ptr, a2=addr_len (a native `SockAddr`). Returns
+/// 0, -1 for an address the socket cannot take, or `Invalid`.
 pub fn sys_bind(fd: u64, addr_ptr: u64, addrlen: u64) -> i64 {
     // Ownership gate: binding another task's socket would let an attacker
     // steer the port it is about to listen on.
     if !socket_access_ok(fd) { return -1; }
-    match read_sockaddr_wire(addr_ptr, addrlen) {
-        Some(addr) => azos_net::socket::socket_bind_wire(fd as i32, &addr) as i64,
-        None       => -1,
+    match read_native_addr(addr_ptr, addrlen) {
+        Ok(addr) => azos_net::socket::socket_bind_wire(fd as i32, &addr) as i64,
+        Err(e)   => e,
     }
 }
 
-/// NODE_CONNECT: a0=fd, a1=sockaddr_ptr, a2=addrlen.
+/// A connect's deadline word (absolute nanoseconds on the time counter,
+/// `u64::MAX` for the stack's own handshake budget) as counter ticks, or
+/// `Deadline` for one already past.
+fn connect_deadline(deadline_ns: u64) -> Result<u64, i64> {
+    use azos_drv_sys::timebase::{now, TIMER_FREQ};
+    if deadline_ns == u64::MAX {
+        return Ok(azos_net::socket::NO_DEADLINE);
+    }
+    let ticks = azos_abi::time::ns_to_ticks_ceil(deadline_ns, TIMER_FREQ);
+    if ticks <= now() {
+        return Err(azos_abi::error::Status::Deadline.to_syscall_ret());
+    }
+    Ok(ticks)
+}
+
+/// NODE_CONNECT: a0=fd, a1=addr_ptr, a2=addr_len, a3=deadline_ns.
 ///
 /// `-1` for a socket the caller does not own; `Again` while degraded mode is
 /// contained, as `SYS_CONNECT_TYPED` answers — choosing where a socket talks
-/// to is a write to it.
-pub fn sys_connect_syscall(fd: u64, addr_ptr: u64, addrlen: u64) -> i64 {
+/// to is a write to it. `TimedOut` for a handshake still running at the
+/// deadline, `Deadline` for a deadline already past.
+pub fn sys_connect_syscall(fd: u64, addr_ptr: u64, addrlen: u64, deadline_ns: u64) -> i64 {
     // Ownership gate FIRST — before `fd` is used for anything at all:
     // connecting another task's socket redirects its stream to an
     // attacker-chosen peer.
@@ -2893,26 +2924,30 @@ pub fn sys_connect_syscall(fd: u64, addr_ptr: u64, addrlen: u64) -> i64 {
     // connection's 4-tuple, which the peer may still hold (TIME-WAIT) and
     // answer with a RST.
     let src_port = 0;
-    // A `sockaddr_in`, or a `sockaddr_in6` for an `AF_INET6` socket.
-    let wire = read_sockaddr_wire(addr_ptr, addrlen);
+    let wire = read_native_addr(addr_ptr, addrlen);
     if contained {
         let dest = match &wire {
-            Some(azos_net::socket::WireAddr::V4(a)) => Some((a.addr, a.port)),
+            Ok(azos_net::socket::WireAddr::V4(a)) => Some((a.addr, a.port)),
             _ => None,
         };
-        if wire.is_some() && !companion_link_exempt(true, dest, companion_peer()) {
+        if wire.is_ok() && !companion_link_exempt(true, dest, companion_peer()) {
             return E_CONTAINED;
         }
     }
-    match wire {
-        // Yield-aware: connect must not report success until the handshake
-        // completes, and waiting without yielding would burn the hart.
-        Some(addr) => azos_net::socket::socket_connect_wire_with_yield(
-            fd as i32, &addr, src_port,
-            || crate::sleep::sleep_ms(1),
-        ) as i64,
-        None       => -1,
-    }
+    let addr = match wire {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let deadline = match connect_deadline(deadline_ns) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    // Yield-aware: connect must not report success until the handshake
+    // completes, and waiting without yielding would burn the hart.
+    azos_net::socket::socket_connect_wire_with_yield(
+        fd as i32, &addr, src_port, deadline,
+        || crate::sleep::sleep_ms(1),
+    ) as i64
 }
 
 /// NODE_SEND / NODE_SENDTO: a0=fd, a1=buf_ptr, a2=len, a3=flags (ignored).
@@ -2941,7 +2976,12 @@ pub fn sys_sendto_syscall(fd: u64, buf_ptr: u64, len: u64, addr_ptr: u64) -> i64
     // With no address it behaves as `send`: that is what it did before, and a
     // caller passing 0 must not start failing because of this change.
     if addr_ptr == 0 { return sys_send_syscall(fd, buf_ptr, len, 0); }
-    let addr = match read_sockaddr(addr_ptr) { Some(a) => a, None => return -1 };
+    // A datagram names an IPv4 address only; an IPv6 datagram socket sends to the peer it connected to.
+    let addr = match read_native_addr(addr_ptr, azos_abi::net::SOCKADDR_LEN as u64) {
+        Ok(azos_net::socket::WireAddr::V4(a)) => a,
+        Ok(azos_net::socket::WireAddr::V6(_)) => return azos_abi::error::Status::Unsupported.to_syscall_ret(),
+        Err(e) => return e,
+    };
     let count = (len as usize).min(1460);
     let mut tmp = [0u8; 1460];
     if !empty
@@ -2981,7 +3021,7 @@ fn recvfrom_bounced(fd: u64, buf_ptr: u64, count: usize, addr_ptr: u64) -> i64 {
         // so discovering `buf_ptr` or `addr_ptr` is bad only afterwards
         // would drop the datagram for good with the caller told `Fault`.
         if !azos_sched::user_range_prepare_write(buf_ptr as usize, count)
-            || !azos_sched::user_range_prepare_write(addr_ptr as usize, 16)
+            || !azos_sched::user_range_prepare_write(addr_ptr as usize, azos_abi::net::SOCKADDR_LEN)
         {
             return -1;
         }
@@ -3003,11 +3043,8 @@ fn recvfrom_bounced(fd: u64, buf_ptr: u64, count: usize, addr_ptr: u64) -> i64 {
         // The address is written AFTER the data: if copying the sender out
         // fails, the caller already holds the datagram and loses only the
         // return address, instead of losing both.
-        let mut raw = [0u8; 16];
-        raw[0..2].copy_from_slice(&src.family.to_le_bytes());
-        raw[2..4].copy_from_slice(&src.port.to_be_bytes());
-        raw[4..8].copy_from_slice(&src.addr);
-        if azos_sched::UserPtr::<[u8; 16]>::new(addr_ptr).write(&raw).is_err() {
+        let raw = azos_abi::net::SockAddr::v4(src.addr, src.port).to_bytes();
+        if azos_sched::UserPtr::<[u8; azos_abi::net::SOCKADDR_LEN]>::new(addr_ptr).write(&raw).is_err() {
             return -1;
         }
         n as i64
@@ -3135,16 +3172,28 @@ fn errno_for_socket_err(e: azos_ipc::cap::CapError) -> i64 {
     }
 }
 
-/// `DOMAIN_SOCKET`: a0=domain, a1=type, a2=proto. Creates a socket
-/// like [`sys_socket`] and mints a `Cap<Socket>` with `READ | WRITE` naming it
-/// into the caller's own table. Returns the raw handle, `-1` if the socket
-/// could not be created, `TableFull` if the cap table is full.
-pub fn sys_socket_typed(domain: u64, sock_type: u64, proto: u64) -> i64 {
+/// `DOMAIN_SOCKET`: a0=kind (`azos_abi::net::SocketKind`), a1=the native
+/// `SockAddr` to bind to (0: none), a2=its length. Creates a socket like
+/// [`sys_socket_bound`] and mints a `Cap<Socket>` with `READ | WRITE` naming it
+/// into the caller's own table. Returns the raw handle, the kind's or the
+/// address's refusal, `-1` if the socket could not be created or bound,
+/// `TableFull` if the cap table is full.
+pub fn sys_socket_typed(kind: u64, addr_ptr: u64, addr_len: u64) -> i64 {
     use azos_abi::cap::CapPerms;
     use azos_abi::error::Status;
     use azos_ipc::cap::targets::Socket;
 
-    let fd = sys_socket(domain, sock_type, proto);
+    let bind = if addr_ptr == 0 && addr_len == 0 {
+        None
+    } else {
+        match read_native_addr(addr_ptr, addr_len) {
+            Ok(a) => Some(a),
+            Err(-1) if addr_ptr == 0 => return Status::Invalid.to_syscall_ret(),
+            Err(-1) => return Status::Fault.to_syscall_ret(),
+            Err(e) => return e,
+        }
+    };
+    let fd = sys_socket_bound(kind, bind.as_ref());
     if fd < 0 {
         return fd;
     }
@@ -3194,11 +3243,11 @@ fn socket_fd_for(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) -> Result
     }
 }
 
-/// `SYS_CONNECT_TYPED`: a0=cap, a1=sockaddr_ptr, a2=addrlen. Requires
+/// `NODE_CONNECT`: a0=cap, a1=addr_ptr, a2=addr_len, a3=deadline_ns. Requires
 /// `WRITE`: choosing where a socket talks to is a write to it.
-pub fn sys_connect_typed(cap_raw: u64, addr_ptr: u64, addrlen: u64) -> i64 {
+pub fn sys_connect_typed(cap_raw: u64, addr_ptr: u64, addrlen: u64, deadline_ns: u64) -> i64 {
     match socket_fd_for(cap_raw, azos_abi::cap::CapPerms::WRITE, azos_abi::invoke::NODE_CONNECT) {
-        Ok(fd) => sys_connect_syscall(fd, addr_ptr, addrlen),
+        Ok(fd) => sys_connect_syscall(fd, addr_ptr, addrlen, deadline_ns),
         Err(e) => e,
     }
 }
@@ -3247,8 +3296,6 @@ pub fn sys_listen_typed(cap_raw: u64) -> i64 {
 /// connection then closed.
 pub fn sys_accept_typed(cap_raw: u64) -> i64 {
     use azos_abi::cap::CapPerms;
-    use azos_abi::error::Status;
-    use azos_ipc::cap::targets::Socket;
 
     let fd = match socket_fd_for(cap_raw, CapPerms::READ, azos_abi::invoke::NODE_ACCEPT) {
         Ok(fd) => fd,
@@ -3257,20 +3304,37 @@ pub fn sys_accept_typed(cap_raw: u64) -> i64 {
     if !socket_access_ok(fd) {
         return -1;
     }
-    if untyped_write_contained() {
-        return E_CONTAINED;
-    }
     let Some(owner) = socket_owner_for_caller() else { return -1 };
-    let conn = azos_net::socket_accept_owned(fd as i32, owner);
-    if conn < 0 {
-        return accept_failure(conn);
+    match accept_into(fd as i32, owner, azos_sched::current_task_tid()) {
+        Ok(h) => h as i64,
+        Err(e) => e,
     }
-    let tid = azos_sched::current_task_tid();
+}
+
+/// Take one established connection from listening socket `fd`, stamp it
+/// `owner`'s and mint its `Cap<Socket>` (`READ | WRITE | DELEGATE`) into the
+/// table of `tid`: the handle word. The listener's capability and owner were
+/// checked by the caller. `Again` when none is waiting and while containment
+/// is armed (a new connection is a new write capability); `TableFull` when the
+/// table is full, the connection then closed. `NODE_ACCEPT` and the ring's
+/// `OP_NET_ACCEPT` (for the ring's owner, whoever runs the pass) share it.
+pub fn accept_into(fd: i32, owner: u32, tid: u32) -> Result<u32, i64> {
+    use azos_abi::cap::CapPerms;
+    use azos_abi::error::Status;
+    use azos_ipc::cap::targets::Socket;
+
+    if untyped_write_contained() {
+        return Err(E_CONTAINED);
+    }
+    let conn = azos_net::socket_accept_owned(fd, owner);
+    if conn < 0 {
+        return Err(accept_failure(conn));
+    }
     match azos_ipc::cap_store::grant::<Socket>(tid, CapPerms::RW_DELEGATE, conn as u32) {
-        Some(cap) => cap.raw().as_raw() as i64,
+        Some(cap) => Ok(cap.raw().as_raw()),
         None => {
             socket_close(conn);
-            Status::TableFull.to_syscall_ret()
+            Err(Status::TableFull.to_syscall_ret())
         }
     }
 }

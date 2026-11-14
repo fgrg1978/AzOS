@@ -87,20 +87,12 @@ fn ring3_caller(tid: u32) -> Scene {
     Scene { tid }
 }
 
-fn typed_socket(sock_type: u32) -> i64 {
-    super::sys_socket_typed(
-        azos_net::socket::AF_INET as u64,
-        sock_type as u64,
-        0,
-    )
+fn typed_socket(kind: azos_abi::net::SocketKind) -> i64 {
+    super::sys_socket_typed(kind.word(), 0, 0)
 }
 
 fn plain_udp() -> i64 {
-    super::sys_socket(
-        azos_net::socket::AF_INET as u64,
-        azos_net::socket::SOCK_DGRAM as u64,
-        azos_net::socket::IPPROTO_UDP as u64,
-    )
+    super::sys_socket(azos_abi::net::SocketKind::UDP4.word())
 }
 
 fn grant(tid: u32, perms: CapPerms, fd: u32) -> u64 {
@@ -170,7 +162,7 @@ fn containment_refuses_the_join_and_leaves_the_leave_live() {
     let _g = serial();
     let _s = ring3_caller(TID);
 
-    let raw = typed_socket(azos_net::socket::SOCK_DGRAM);
+    let raw = typed_socket(azos_abi::net::SocketKind::UDP4);
     assert!(raw >= 0, "socket_typed failed: {raw}");
     azos_ipc::cap::degraded_set(true);
     assert_eq!(super::sys_mcast_join_typed(raw as u64, UNICAST), err(Status::Again));
@@ -258,8 +250,8 @@ fn a_socket_that_is_not_udp_is_refused_on_both_calls() {
     let _g = serial();
     let _s = ring3_caller(TID);
 
-    let raw = typed_socket(azos_net::socket::SOCK_STREAM);
-    assert!(raw >= 0, "socket_typed(SOCK_STREAM) failed: {raw}");
+    let raw = typed_socket(azos_abi::net::SocketKind::TCP4);
+    assert!(raw >= 0, "socket_typed(TCP4) failed: {raw}");
     assert_eq!(super::sys_mcast_join_typed(raw as u64, GROUP), err(Status::Invalid));
     assert_eq!(super::sys_mcast_leave_typed(raw as u64, GROUP), err(Status::Invalid));
     assert!(seen().is_empty());

@@ -25,6 +25,12 @@ nic-queue-blind-canary = []
 slaac-no-dad-canary = []
 # Gate canary (crates/net/stack): a second TCP listener on a taken port is taken.
 listen-dup-canary = []
+# Gate canary (crates/net/stack): NODE_LISTEN on a UDP socket is taken.
+udp-listens-canary = []
+# Gate canary (crates/net/stack): a bind address at create is ignored.
+bind-at-create-skipped-canary = []
+# Gate canary (crates/net/stack): a connect's own deadline is ignored.
+connect-deadline-ignored-canary = []
 # Gate canary (crates/net/stack): a segment without the ACK bit delivers its payload.
 tcp-no-ack-canary = []
 udp-recv-zero-canary = []
