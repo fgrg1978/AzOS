@@ -11,6 +11,17 @@
 //! * [`SYS_FOREIGN_RESUME`] hands the
 //!   thread back to the foreign program with a register frame.
 //!
+//! Kconfig `PERSONALITY_FOREIGN`; without it the numbers answer `Unsupported`.
+//!
+//! # Provisional
+//!
+//! The family exists for the hosted form of a personality (the Linux
+//! runtime). The in-kernel and hosted Linux translations are both kept, and
+//! which is the default in each domain is decided by measuring them; if the
+//! in-kernel one wins everywhere the family has no user left. Until that is
+//! decided its numbers, its frame layout and its flags word are not part of
+//! the frozen syscall surface: they may change or go without a new major.
+//!
 //! # Modes
 //!
 //! A thread that registered an entry is in one of two modes, a per-thread bit

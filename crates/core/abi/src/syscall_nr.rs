@@ -24,7 +24,7 @@
 //! | memory      | [`SYS_MO_CREATE`], [`SYS_MO_MAP`], [`SYS_MO_UNMAP`] |
 //! | IPC         | [`SYS_IPC_CALL`], [`SYS_IPC_ACCEPT`], [`SYS_IPC_REPLY`], [`SYS_IPC_REPLY_ACCEPT`], [`SYS_IPC_REPLY_DELEGATE`], [`SYS_RING_SETUP`], [`SYS_RING_ENTER`], [`SYS_PORT_WAIT`] |
 //! | futex       | [`SYS_FUTEX_WAIT`], [`SYS_FUTEX_WAKE`] |
-//! | foreign ABI | [`SYS_FOREIGN_ENTRY`], [`SYS_FOREIGN_RESUME`], [`SYS_FOREIGN_FORK`] |
+//! | foreign ABI (provisional) | [`SYS_FOREIGN_ENTRY`], [`SYS_FOREIGN_RESUME`], [`SYS_FOREIGN_FORK`] |
 //! | generic     | [`SYS_INVOKE`] |
 //!
 //! There is no compatibility promise inside a pre-release series: a number is
@@ -1082,7 +1082,11 @@ pub const fn futex_op(a1: u64) -> (u64, u32) {
 /// in runtime mode; a later [`SYS_FOREIGN_RESUME`] puts it in foreign mode.
 /// `a0` = 0 withdraws the registration. Returns 0, `Invalid` (flags not 0, or
 /// an entry that is not a user address), `Unsupported` (kernel built without
-/// Kconfig `LINUX_ABI`, whose per-CPU syscall word the mode bit shares).
+/// Kconfig `PERSONALITY_FOREIGN`).
+///
+/// Provisional, with the whole family: not frozen with the syscall surface
+/// until measurement decides whether the hosted Linux personality is the
+/// default anywhere (`crate::foreign`).
 ///
 /// Foundational case 1 (authority: registers a trap reflection for the thread).
 pub const SYS_FOREIGN_ENTRY: u64 = 18;
@@ -1093,7 +1097,8 @@ pub const SYS_FOREIGN_ENTRY: u64 = 18;
 /// mode and returns to user mode at the frame's program counter. Does not
 /// return to its caller on success; `Fault` (frame unreadable) and `Invalid`
 /// (no entry registered, or the frame names a program counter outside user
-/// space) leave the thread in runtime mode.
+/// space) leave the thread in runtime mode; `Unsupported` without Kconfig
+/// `PERSONALITY_FOREIGN`. Provisional, as [`SYS_FOREIGN_ENTRY`].
 ///
 /// Foundational case 1 (protection: only the kernel installs a full register frame).
 pub const SYS_FOREIGN_RESUME: u64 = 19;
@@ -1118,7 +1123,8 @@ pub const SYS_INVOKE: u64 = 20;
 /// the caller's table. Refused with `Refused` unless the caller has registered
 /// a foreign entry ([`SYS_FOREIGN_ENTRY`]): a native program has no fork, its
 /// creation call is [`SYS_SPAWN_EX`]. Returns `Again` when the copy cannot be
-/// made, `-ENOSYS` in a kernel built without Kconfig `LINUX_ABI`.
+/// made, `Unsupported` in a kernel built without Kconfig `PERSONALITY_FOREIGN`.
+/// Provisional, as [`SYS_FOREIGN_ENTRY`].
 ///
 /// Foundational case 1 (protection: copies an address space).
 pub const SYS_FOREIGN_FORK: u64 = 30;

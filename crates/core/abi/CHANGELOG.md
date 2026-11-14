@@ -76,8 +76,15 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   address instead of a domain, a type and a protocol; `NODE_BIND`,
   `NODE_CONNECT`, `NODE_SENDTO` and `NODE_RECVFROM` read and write a
   `SockAddr` instead of a `sockaddr_in`/`sockaddr_in6`; `NODE_CONNECT`'s `w2` is
-  the handshake's deadline. `SYS_ALERT`'s fifth word must be 0. The Linux
+  the handshake's deadline. `SYS_STOP`'s fifth word must be 0. The Linux
   personality's translation is `azos_linux_abi::net`.
+
+- The foreign-ABI family (`SYS_FOREIGN_ENTRY`, `SYS_FOREIGN_RESUME`,
+  `SYS_FOREIGN_FORK`, `foreign::ForeignFrame`) is provisional: outside the
+  frozen syscall surface until the hosted and in-kernel Linux translations
+  are measured against each other. Its own Kconfig option,
+  `PERSONALITY_FOREIGN`, answers `Unsupported` for the three numbers when
+  off (it was `LINUX_ABI`). No number or layout changes.
 
 - `ABI_VERSION` is 4: the result codes have the native ABI's own numbering,
   `error::STATUS_VERSION` 1. `Refused` stays 1 (the bare `-1`); every other
