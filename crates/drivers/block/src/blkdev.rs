@@ -42,7 +42,8 @@ use azos_drv_api::block::{
 
 /// `$body` with `$hw` the bound device ([`crate::queue::Bound`]) as its own
 /// type: one arm per driver of the build, so every call the request layer
-/// makes on the device is a static one.
+/// makes on the device is a static one. Its callers here are not inlined
+/// into other crates, so each driver's request engine is compiled once.
 macro_rules! on_bound {
     ($b:expr, $hw:ident => $body:expr) => {
         match $b {
@@ -93,7 +94,7 @@ impl Queued {
 
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 impl BlockDev for Queued {
-    #[inline]
+    #[inline(never)]
     fn geometry(&self) -> Geometry {
         match crate::queue::bound() {
             None => Geometry { sectors: 0, fua: false },
@@ -104,7 +105,7 @@ impl BlockDev for Queued {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn submit(&mut self, req: BlockReq<'_>) -> Result<(), BlockError> {
         let Some(b) = crate::queue::bound() else {
             return Err(if req.op == BlockOp::Discard { BlockError::Unsupported } else { BlockError::Io });
@@ -656,7 +657,7 @@ pub struct RawTicket(crate::queue::Ticket);
 /// Sectors one [`submit_raw`] request carries at most; `None` when the boot
 /// disk is not behind the request layer (an SD/eMMC board), where a raw
 /// transfer is [`read_raw`] / [`write_raw`] and waits.
-#[inline]
+#[inline(never)]
 pub fn raw_max_sectors() -> Option<u32> {
     crate::queue::bound().map(|b| on_bound!(b, hw => hw.caps().max_sectors))
 }
@@ -674,7 +675,7 @@ pub fn raw_max_sectors() -> Option<u32> {
 /// `buf` is `count * 512` bytes that stay valid, and for a read untouched,
 /// until [`wait_raw`] returns for the ticket. The device never sees it: the
 /// queue copies through the device's own staging memory.
-#[inline]
+#[inline(never)]
 pub unsafe fn submit_raw(owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8) -> Result<RawTicket, ()> {
     let b = crate::queue::bound().ok_or(())?;
     on_bound!(b, hw => crate::queue::enqueue(hw, owner, write, sector, count, buf)).map(RawTicket).map_err(|_| ())
@@ -683,6 +684,7 @@ pub unsafe fn submit_raw(owner: u32, write: bool, sector: u64, count: u32, buf: 
 /// Collect `t`, running the device meanwhile and sleeping until the request is
 /// over; frees its slot. `Err` when the device failed it (a CHAOS `disk-io`
 /// point counts here as it does for [`read_raw`]).
+#[inline(never)]
 pub fn wait_raw(t: RawTicket) -> Result<(), ()> {
     rt_io_check();
     let Some(b) = crate::queue::bound() else { return Err(()) };
