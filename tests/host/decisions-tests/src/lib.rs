@@ -526,7 +526,7 @@ mod tests {
     #[test]
     fn a_keyed_login_record_keeps_the_users_row() {
         let _g = guard();
-        let origin = azos_decision::Origin { topology_row_id: 2, image_hash_prefix: 0 };
+        let origin = azos_decision::Origin { topology_row_id: 2, image_hash_prefix: 0, ..Default::default() };
         let id = azos_decision::record_keyed_with(Rule::Login, Verdict::Refuse, 9, 9, [6, 0, 3], origin);
         assert_ne!(id, 0, "a login record is always kept");
         let p = azos_decision::lookup(id).expect("the record is in the journal");
