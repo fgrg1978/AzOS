@@ -38,6 +38,13 @@ pub struct Caller {
     pub ep: u32,
 }
 
+impl crate::Who for Caller {
+    #[inline]
+    fn badge(&self) -> u32 {
+        self.badge
+    }
+}
+
 impl Caller {
     /// May the caller use op class `class` (`READ`, `WRITE` or `EXEC`)?
     /// False when the capability lacks it, and for `WRITE` also while the

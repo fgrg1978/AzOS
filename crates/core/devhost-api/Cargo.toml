@@ -1,0 +1,25 @@
+[package]
+name = "azos_devhost_api"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The DeviceHost contract both hosts of a driver compile: the trait, and the hosts written once over it (the buzzer's). Names no kernel type, so a ring-3 driver links it as the kernel does (Documentation/contracts/devhost.md)."
+
+[dependencies]
+azos_abi = { path = "../abi" }
+azos_buzzer = { path = "../../drivers/buzzer" }
+azos_devif = { path = "../devif" }
+azos_hwbus = { path = "../../drivers/hwbus" }
+azos_topology = { path = "../topology" }
+
+[features]
+# Canary (tests/host/devhost-tests): the buzzer host's `quiesce` keeps the sound
+# it was playing, so a timed step still reaches the channel.
+quiesce-keeps-sound-canary = []
+# Canary: `bind` leaves the channel as the previous host left it
+# (`bind_silences_the_channel_under_both_harnesses` goes red).
+bind-keeps-channel-canary = []
+# Canary: `reset` answers Ok though the device refused the write
+# (`a_refused_write_fails_the_step_under_both_harnesses` goes red).
+reset-refusal-hidden-canary = []

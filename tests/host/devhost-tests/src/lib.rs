@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Contract tests of `DeviceHost` (`crates/core/devhost/src/host.rs`).
+//! Contract tests of `DeviceHost` (`crates/core/devhost-api/src/host.rs`).
 //!
-//! One implementation, the buzzer's (`crates/core/devhost/src/buzzer.rs`,
+//! One implementation, the buzzer's (`crates/core/devhost-api/src/buzzer.rs`,
 //! the real files by `#[path]`), under the two hosts a row can place it in:
 //!
 //! * [`KernelShaped`]: a call is served on the caller's own thread, through
@@ -30,11 +30,17 @@ pub mod caller {
         pub rights: azos_abi::cap::CapPerms,
         pub ep: u32,
     }
+
+    impl crate::host::Who for Caller {
+        fn badge(&self) -> u32 {
+            self.badge
+        }
+    }
 }
 
-#[path = "../../../../crates/core/devhost/src/host.rs"]
+#[path = "../../../../crates/core/devhost-api/src/host.rs"]
 pub mod host;
-#[path = "../../../../crates/core/devhost/src/buzzer.rs"]
+#[path = "../../../../crates/core/devhost-api/src/buzzer.rs"]
 pub mod buzzer;
 
 use std::sync::mpsc::{channel, Sender};
@@ -43,9 +49,9 @@ use std::thread::{self, JoinHandle, ThreadId};
 use azos_abi::cap::CapPerms;
 use azos_topology::placement::{Host, PlaceSpec};
 
-use buzzer::BuzzerHost;
+use buzzer::{BuzzerHost, Played};
 use caller::Caller;
-use host::{DeviceHost, HostError};
+use host::{DeviceHost, HostError, HostLock};
 
 use azos_buzzer::Pwm;
 use azos_devif::MsgDesc;
@@ -55,7 +61,26 @@ pub trait Timed {
     fn elapse(&self, ms: u32);
 }
 
-impl<P: Pwm> Timed for BuzzerHost<P> {
+/// What a ring-3 host is told of its caller: the badge its message came with.
+pub struct Badge(pub u32);
+
+impl host::Who for Badge {
+    fn badge(&self) -> u32 {
+        self.0
+    }
+}
+
+/// A host's state behind a lock of the test's own: each harness shares or
+/// owns the host, and the host keeps its exclusion.
+pub struct TestLock<T>(pub std::sync::Mutex<T>);
+
+impl<T: Send> HostLock<T> for TestLock<T> {
+    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        f(&mut self.0.lock().unwrap())
+    }
+}
+
+impl<P: Pwm, L: HostLock<Played<P>>> Timed for BuzzerHost<P, L> {
     fn elapse(&self, ms: u32) {
         self.with(|b| b.drv.elapse(ms))
     }
@@ -130,7 +155,7 @@ enum Msg {
 ///
 /// ```
 /// const DRIVER: &str = azos_topology::placement::BUZZER.driver;
-/// # use azos_devhost_tests::{caller::Caller, host::{DeviceHost, HostError}, Harness, Ring3Shaped, Timed, PLACE};
+/// # use azos_devhost_tests::{host::{DeviceHost, HostError, Who}, Harness, Ring3Shaped, Timed, PLACE};
 /// # use azos_devif::MsgDesc;
 /// # use azos_hwbus::Device;
 /// # use azos_topology::placement::PlaceSpec;
@@ -143,7 +168,7 @@ enum Msg {
 ///     fn quiesce(&self) -> Result<(), HostError> { Ok(()) }
 ///     fn reset(&self) -> Result<(), HostError> { Ok(()) }
 ///     fn unbind(&self) {}
-///     fn serve(&self, _: &Caller, _: &MsgDesc, _: &mut MsgDesc) {}
+///     fn serve<W: Who>(&self, _: &W, _: &MsgDesc, _: &mut MsgDesc) {}
 /// }
 /// impl Timed for Host {
 ///     fn elapse(&self, _: u32) {}
@@ -158,7 +183,7 @@ enum Msg {
 ///
 /// ```compile_fail,E0080
 /// const DRIVER: &str = "WDT";
-/// # use azos_devhost_tests::{caller::Caller, host::{DeviceHost, HostError}, Harness, Ring3Shaped, Timed, PLACE};
+/// # use azos_devhost_tests::{host::{DeviceHost, HostError, Who}, Harness, Ring3Shaped, Timed, PLACE};
 /// # use azos_devif::MsgDesc;
 /// # use azos_hwbus::Device;
 /// # use azos_topology::placement::PlaceSpec;
@@ -171,7 +196,7 @@ enum Msg {
 ///     fn quiesce(&self) -> Result<(), HostError> { Ok(()) }
 ///     fn reset(&self) -> Result<(), HostError> { Ok(()) }
 ///     fn unbind(&self) {}
-///     fn serve(&self, _: &Caller, _: &MsgDesc, _: &mut MsgDesc) {}
+///     fn serve<W: Who>(&self, _: &W, _: &MsgDesc, _: &mut MsgDesc) {}
 /// }
 /// impl Timed for Host {
 ///     fn elapse(&self, _: u32) {}
@@ -195,9 +220,8 @@ impl<H: DeviceHost + Timed + Send + 'static> Harness<H> for Ring3Shaped {
             while let Ok(m) = rx.recv() {
                 match m {
                     Msg::Call(req, back) => {
-                        let who = Caller { badge: req.badge as u32, ..WHO };
                         let mut rep = MsgDesc::default();
-                        host.serve(&who, &req, &mut rep);
+                        host.serve(&Badge(req.badge as u32), &req, &mut rep);
                         back.send((rep, thread::current().id())).unwrap();
                     }
                     Msg::Elapse(ms, back) => {
@@ -294,7 +318,7 @@ mod tests {
         }
     }
 
-    type Buzz = BuzzerHost<FakePwm>;
+    type Buzz = BuzzerHost<FakePwm, TestLock<Played<FakePwm>>>;
 
     /// The generated client's transport into a harness, recording the thread
     /// that served the last call.
@@ -323,7 +347,7 @@ mod tests {
 
     fn host() -> (Buzz, FakePwm) {
         let pwm = FakePwm::default();
-        (BuzzerHost::new(pwm.clone()), pwm)
+        (BuzzerHost::new(TestLock(Mutex::new(Played::new(pwm.clone())))), pwm)
     }
 
     /// A tone of `freq` Hz, as the chip logic starts it.
@@ -455,7 +479,7 @@ mod tests {
         <KernelShaped<Buzz> as Harness<Buzz>>::reset(&k).unwrap();
         <KernelShaped<Buzz> as Harness<Buzz>>::unbind(k);
         pwm.take();
-        let (r, bound) = <Ring3Shaped as Harness<Buzz>>::start(BuzzerHost::new(pwm.clone()), PLACE);
+        let (r, bound) = <Ring3Shaped as Harness<Buzz>>::start(BuzzerHost::new(TestLock(Mutex::new(Played::new(pwm.clone())))), PLACE);
         assert_eq!(bound, Ok(()));
         assert_eq!(pwm.take(), vec![Write::Off]);
         <Ring3Shaped as Harness<Buzz>>::elapse(&r, 10_000);

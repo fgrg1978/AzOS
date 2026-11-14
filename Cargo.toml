@@ -441,6 +441,7 @@ members = [
     "crates/core/energy",
     "crates/core/syscall",
     "crates/core/devhost",
+    "crates/core/devhost-api",
     "crates/fs",
     "crates/net/stack",
     "crates/core/ipc",
@@ -592,6 +593,7 @@ azos_sched = { path = "crates/core/sched" }
 azos_energy = { path = "crates/core/energy" }
 azos_syscall = { path = "crates/core/syscall" }
 azos_devhost = { path = "crates/core/devhost" }
+azos_devhost_api = { path = "crates/core/devhost-api" }
 azos_fs = { path = "crates/fs" }
 azos_net = { path = "crates/net/stack" }
 azos_ipc = { path = "crates/core/ipc" }

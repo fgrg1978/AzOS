@@ -21,7 +21,21 @@ use azos_abi::ipc_msg::MsgDesc;
 use azos_hwbus::Device;
 use azos_topology::placement::PlaceSpec;
 
-use crate::caller::Caller;
+/// What a host is told of the caller of one request. The kernel's caller
+/// (`azos_devhost::caller::Caller`) carries its task and rights too; a ring-3
+/// host has the badge its message came with.
+pub trait Who {
+    /// The badge of the capability the call came through.
+    fn badge(&self) -> u32;
+}
+
+/// The exclusion a host keeps around its state: the kernel's spin lock, or a
+/// ring-3 program's. Held across a handful of register writes, never across
+/// a wait.
+pub trait HostLock<T>: Sync {
+    /// Run `f` on the state, holding the lock.
+    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R;
+}
 
 /// Why a lifecycle step did not complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,5 +79,5 @@ pub trait DeviceHost: Sync {
     fn unbind(&self);
     /// Serve one request for `who`: decode `req`, run the op, write the reply
     /// (always a valid reply, as `<Name>Idl::dispatch` writes it).
-    fn serve(&self, who: &Caller, req: &MsgDesc, rep: &mut MsgDesc);
+    fn serve<W: Who>(&self, who: &W, req: &MsgDesc, rep: &mut MsgDesc);
 }

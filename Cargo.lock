@@ -256,6 +256,7 @@ dependencies = [
  "azos_buzzer",
  "azos_common",
  "azos_decision",
+ "azos_devhost_api",
  "azos_devif",
  "azos_drv_actuator",
  "azos_drv_block",
@@ -266,6 +267,17 @@ dependencies = [
  "azos_net",
  "azos_sched",
  "azos_sync",
+ "azos_topology",
+]
+
+[[package]]
+name = "azos_devhost_api"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_buzzer",
+ "azos_devif",
+ "azos_hwbus",
  "azos_topology",
 ]
 

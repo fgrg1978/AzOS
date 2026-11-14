@@ -18,12 +18,9 @@ pub mod denial;
 pub mod row;
 
 /// `DeviceHost`: what the host of a device interface provides, in the kernel
-/// or in ring 3.
-pub mod host;
-pub use host::{DeviceHost, HostError};
-
-/// The buzzer as a `DeviceHost`, over any PWM channel.
-pub mod buzzer;
+/// or in ring 3, and the buzzer's host over it (`azos_devhost_api`, which a
+/// ring-3 driver links too).
+pub use azos_devhost_api::{buzzer, host, DeviceHost, HostError, HostLock, Who};
 /// The buzzer's kernel host (Kconfig BOARD_IO: the PWM driver it plays through).
 #[cfg(feature = "board-io")]
 pub mod buzzer_host;

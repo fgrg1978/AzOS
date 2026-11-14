@@ -4,12 +4,13 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "The kernel side that hosts drivers: what a kernel-hosted op knows of its caller, the row a hosted interface takes in the dispatcher's table, and the servers of the device interfaces the kernel hosts. The DeviceHost contract (azos_devif::host) is re-exported here. Below azos_syscall: the dispatcher depends on this crate, never the reverse (Documentation/contracts/devhost.md)."
+description = "The kernel side that hosts drivers: what a kernel-hosted op knows of its caller, the row a hosted interface takes in the dispatcher's table, and the servers of the device interfaces the kernel hosts. The DeviceHost contract (azos_devhost_api) is re-exported here. Below azos_syscall: the dispatcher depends on this crate, never the reverse (Documentation/contracts/devhost.md)."
 
 [dependencies]
 azos_abi = { workspace = true }
 azos_arch = { workspace = true }
 azos_buzzer = { workspace = true }
+azos_devhost_api = { workspace = true }
 # The PWM driver the buzzer's kernel host plays through (Kconfig BOARD_IO).
 azos_drv_actuator = { workspace = true, optional = true }
 # The partitions and the raw device the `Block` interface reaches.
@@ -41,15 +42,6 @@ block-bounce-unbilled-canary = []
 block-bounce-plain-on-rt-canary = []
 # Kernel feature `board-io` (Kconfig BOARD_IO): the buzzer's kernel host.
 board-io = ["dep:azos_drv_actuator"]
-# Canary (tests/host/devhost-tests): the buzzer host's `quiesce` keeps the sound
-# it was playing, so a timed step still reaches the channel.
-quiesce-keeps-sound-canary = []
-# Canary: `bind` leaves the channel as the previous host left it
-# (`bind_silences_the_channel_under_both_harnesses` goes red).
-bind-keeps-channel-canary = []
-# Canary: `reset` answers Ok though the device refused the write
-# (`a_refused_write_fails_the_step_under_both_harnesses` goes red).
-reset-refusal-hidden-canary = []
 # The Robot application domain: a caller's buffer held across a copy
 # (`Caller::pin_buffer`, the `Frame` interface's).
 use-robot = []

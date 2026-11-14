@@ -9,7 +9,7 @@
 //! while the system runs (a `stateless` row), so both are always built.
 //!
 //! The host is [`BuzzerHost`](crate::buzzer::BuzzerHost) over the kernel's
-//! PWM channel, and the placement drives it through its `DeviceHost` steps:
+//! PWM channel and spin lock, and the placement drives it through its `DeviceHost` steps:
 //! the host task binds it when it starts serving, a move out of the kernel
 //! quiesces and unbinds it.
 //!
@@ -37,8 +37,10 @@ use azos_topology::placement::PlaceSpec;
 use azos_drv_actuator::pwm;
 use azos_drv_sys::timebase::{now, TIMER_FREQ};
 
+use azos_sync::SpinLock;
+
 use crate::buzzer::{BuzzerHost, Played};
-use crate::host::DeviceHost;
+use crate::host::{DeviceHost, HostLock};
 
 /// C4 (middle C), Hz.
 pub const TONE_C4: u16 = azos_buzzer::TONE_C4;
@@ -69,7 +71,17 @@ impl Pwm for KernelPwm {
     }
 }
 
-static HOST: BuzzerHost<KernelPwm> = BuzzerHost::new(KernelPwm);
+/// The host's state behind the kernel's spin lock.
+pub struct KernelLock(SpinLock<Played<KernelPwm>>);
+
+impl HostLock<Played<KernelPwm>> for KernelLock {
+    #[inline]
+    fn with<R>(&self, f: impl FnOnce(&mut Played<KernelPwm>) -> R) -> R {
+        f(&mut self.0.lock())
+    }
+}
+
+static HOST: BuzzerHost<KernelPwm, KernelLock> = BuzzerHost::new(KernelLock(SpinLock::new(Played::new(KernelPwm))));
 
 /// The host task's TID, 0 while no host is serving.
 static HOST_TID: AtomicU32 = AtomicU32::new(0);
