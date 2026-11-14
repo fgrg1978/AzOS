@@ -20,6 +20,7 @@ pub mod rt_core;
 pub mod rt_receipt;
 /// Live instances per topology row (host-tested).
 pub mod row_gate;
+pub mod seed_row;
 pub mod timer_heap;
 pub mod wake_list;
 pub mod scheduler;
