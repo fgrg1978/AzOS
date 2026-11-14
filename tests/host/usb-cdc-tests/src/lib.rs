@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host tests for the USB network and serial class drivers
 //! (crates/drivers/usb/src/class/cdc.rs, class/smsc95xx.rs) and the kernel's
-//! NIC adapter over them (crates/drivers/net/src/usb_net.rs).
+//! NIC adapter over them (crates/drivers/usb-net/src/usb_net.rs).
 //!
 //! The NTB-16 parser and builder and the class-specific descriptor parser run
 //! on bytes ([`ntb`]); the three functions run over the xHCI mock of
@@ -41,5 +41,5 @@ mod smsc;
 
 /// The kernel's NIC adapter over the network function, as the kernel builds it.
 #[cfg(test)]
-#[path = "../../../../crates/drivers/net/src/usb_net.rs"]
+#[path = "../../../../crates/drivers/usb-net/src/usb_net.rs"]
 mod usb_net;

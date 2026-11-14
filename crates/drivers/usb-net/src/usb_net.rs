@@ -7,7 +7,7 @@
 //!
 //! The protocol is the class driver's (descriptors or registers, setup, the
 //! bulk pipes; pure and host-tested against an xHCI mock); this file is what
-//! the kernel adds, as `block/src/usb_msc.rs` does for a stick: one lock
+//! the kernel adds, as `azos_usb_msc` does for a stick: one lock
 //! around the protocol, the [`NetQueue`] it implements, and the class-driver
 //! handle the USB core is given.
 //!
@@ -23,8 +23,8 @@
 //! - the `usb` task runs the core's `service`, then [`UsbNic::drive`]: it
 //!   opens the pipes of the claims the core just handed over, advances the
 //!   setup, reaps completions, and reports when the NIC came up or went away
-//!   (the caller then [`register_usb`](crate::net_queue::register_usb)s or
-//!   [`unregister_usb`](crate::net_queue::unregister_usb)s it);
+//!   (the caller then `azos_drv_net::net_queue::register_usb`s or
+//!   `unregister_usb`s it);
 //! - the network stack: [`NetQueue::post`] puts a frame (or a block of them)
 //!   into the bulk-OUT ring and [`NetQueue::reap_rx`] takes frames out of the
 //!   buffers bulk-IN completed. Each time something went into a ring the `usb`

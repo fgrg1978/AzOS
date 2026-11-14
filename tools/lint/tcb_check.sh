@@ -218,12 +218,14 @@ SCAFFOLD_CRATES="
 fs camera ota display bench cam-ring telemetry tftp
 ktest
 fb inspect tpm thermal firmware soc recovery
-usb rtc usb-hid scsi pkg
+usb rtc usb-hid usb-msc usb-net scsi pkg
 "
 
 # `usb-hid` and `scsi` joined SCAFFOLD with the USB host: the HID class driver
 # is linked by the kernel binary only behind the kernel's `usb-hid` feature (it depends on
-# `usb`), and `scsi` is the SCSI-over-bulk-only layer `usb` uses.
+# `usb`), and `scsi` is the SCSI-over-bulk-only layer `usb` uses. `usb-msc` and
+# `usb-net` are the disk and NIC adapters over `usb`'s class drivers, linked
+# only behind `usb-storage` and `usb-net`.
 # `pkg` is the signed-package container and its admission as a topology delta;
 # only the kernel binary and the ring-3 installer link it, no CORE crate does.
 

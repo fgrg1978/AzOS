@@ -8,7 +8,7 @@
 //! claims the one vendor-class interface of the function, and moves data only
 //! through the pipes the core opened for that claim. The protocol, no lock,
 //! no hardware; the kernel half is the same NIC adapter the CDC function has
-//! (`crates/drivers/net/src/usb_net.rs`, through [`NetFunction`]). The
+//! (`crates/drivers/usb-net/src/usb_net.rs`, through [`NetFunction`]). The
 //! register layout and the bring-up order follow the LAN9512/9514 datasheet
 //! as Linux `drivers/net/usb/smsc95xx.c` drives it; the code is our own.
 //!

@@ -9,7 +9,7 @@
 //!                            are driven through the request layer
 //!                            ([`crate::queue`]).
 //!                            A USB mass-storage disk (Kconfig `USB_STORAGE`,
-//!                            `usb_msc`) is driven through the same
+//!                            `azos_usb_msc`) is driven through the same
 //!                            layer but is never bound here: it has a request
 //!                            queue of its own, so a stick that comes and goes
 //!                            cannot take the boot disk's place.

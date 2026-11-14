@@ -557,11 +557,11 @@ usb-dwc2 = ["usb-hc", "azos_usb/dwc2"]
 # event ring (kernel/src/boot/usb_hid.rs).
 usb-hid = ["usb-hc", "dep:azos_usb_hid"]
 # Kconfig USB_STORAGE: the mass-storage class driver, as a disk behind its own
-# request queue (crates/drivers/block/src/usb_msc.rs).
-usb-storage = ["usb-hc", "azos_drv_block/usb-msc"]
+# request queue (crates/drivers/usb-msc).
+usb-storage = ["usb-hc", "dep:azos_usb_msc"]
 # A USB network function as a NIC (derived: USB_CDC or USB_SMSC95XX turns
-# it on; azos_drv_net's adapter, crates/drivers/net/src/usb_net.rs).
-usb-net = ["usb-hc", "azos_drv_net/usb-net"]
+# it on; the adapter is crates/drivers/usb-net).
+usb-net = ["usb-hc", "dep:azos_usb_net"]
 # Kconfig USB_STORAGE_VOLUME: the stick's FAT32 volume mounted beside /fat
 # (crates/fs/src/usbvol.rs).
 usb-storage-volume = ["usb-storage", "azos_fs/usb-volume"]
@@ -573,7 +573,7 @@ fs-ext4-ring3 = ["azos_fs/endpoint-fs"]
 # row's size check must fail.
 endpoint-short-read-canary = ["fs-ext4-ring3", "azos_fs/endpoint-short-read-canary"]
 # Kconfig USB_CDC: the CDC class driver: ECM/NCM as a NIC of the network device
-# table (crates/drivers/net/src/usb_net.rs), ACM as a `Uart` port
+# table (crates/drivers/usb-net), ACM as a `Uart` port
 # (kernel/src/boot/usb/serial.rs).
 usb-cdc = ["usb-net"]
 # Kconfig USB_SMSC95XX: the SMSC LAN95xx USB Ethernet function as a NIC
@@ -1533,6 +1533,8 @@ azos_iommu = { workspace = true, optional = true }
 azos_dma   = { workspace = true }
 azos_usb   = { workspace = true, optional = true }
 azos_usb_hid = { workspace = true, optional = true }
+azos_usb_msc = { workspace = true, optional = true }
+azos_usb_net = { workspace = true, optional = true }
 azos_config = { workspace = true }
 azos_imu    = { workspace = true, optional = true }
 azos_baro   = { workspace = true, optional = true }

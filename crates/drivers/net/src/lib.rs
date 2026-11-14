@@ -22,10 +22,6 @@ pub mod pci_nic;
 // Kconfig DRV_IGC: the Intel I225/I226 2.5 GbE NIC over PCI.
 #[cfg(feature = "igc")]
 pub mod igc;
-// Kconfig USB_CDC / USB_SMSC95XX: a USB network function (CDC-ECM/NCM, SMSC
-// LAN95xx) as a NIC.
-#[cfg(feature = "usb-net")]
-pub mod usb_net;
 
 // Synopsys DesignWare Ethernet QoS MAC + MDIO/PHY (the VisionFive 2's gmac0).
 // The driver proper is generic over the register window and the DMA domain

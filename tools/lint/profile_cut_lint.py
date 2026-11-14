@@ -46,8 +46,9 @@ CUTS = {
 # name: (the presets whose defconfigs have the crates between them, preset of the cut, crates)
 PRESET_CUTS = {
     "microvm": (("robot", "generic"), "microvm",
-                ("azos_linux_abi", "azos_tpm", "azos_usb", "azos_usb_hid", "azos_scsi",
-                 "azos_drv_sensor", "azos_cam_ring", "azos_drv_actuator", "azos_kill_switch") + ROBOT_CRATES),
+                ("azos_linux_abi", "azos_tpm", "azos_usb", "azos_usb_hid", "azos_usb_msc", "azos_usb_net",
+                 "azos_scsi", "azos_drv_sensor", "azos_cam_ring", "azos_drv_actuator", "azos_kill_switch")
+                + ROBOT_CRATES),
 }
 # The overlays of a preset's gate cell (mk/lints.mk CHECK_OVERLAYS).
 OVERLAYS = {"microvm": "qemu"}

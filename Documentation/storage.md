@@ -99,7 +99,7 @@ write not made, unlike a plain flush request, whose `Unsupported` is an error;
 it. `tests/host/fs-tests/src/block_order.rs` checks both per request against a
 device with a volatile cache.
 
-A USB mass-storage disk (Kconfig `USB_STORAGE`, `crates/drivers/block/src/usb_msc.rs`)
+A USB mass-storage disk (Kconfig `USB_STORAGE`, `crates/drivers/usb-msc/src/usb_msc.rs`)
 is a hardware queue of the request layer too, but never a `blkdev` backend: it
 keeps a request queue of its own, so a stick that comes and goes cannot take the
 boot disk's place, and the kernel only reads its sector 0 when it becomes ready
@@ -423,7 +423,7 @@ Source: `crates/drivers/api/src/block.rs`,
 `crates/drivers/block/src/partition.rs`,
 `crates/drivers/block/src/nvme.rs`,
 `crates/drivers/block/src/ahci.rs`,
-`crates/drivers/block/src/usb_msc.rs`,
+`crates/drivers/usb-msc/src/usb_msc.rs`,
 `crates/drivers/virtio/src/virtio/blk.rs`,
 `crates/core/devhost/src/block_host.rs`.
 

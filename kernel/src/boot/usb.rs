@@ -21,7 +21,7 @@
 //! - the listing: the lister class driver is registered with the core, and
 //!   the introspection tree (`usb/devN`) reads its rows;
 //! - the mass-storage class driver (Kconfig `USB_STORAGE`): a stick becomes a
-//!   disk behind its own request queue (`azos_drv_block::usb_msc`); the `usb`
+//!   disk behind its own request queue (`azos_usb_msc`); the `usb`
 //!   task drives it after each turn of the core. With Kconfig
 //!   `USB_STORAGE_VOLUME` its FAT32 volume is mounted at `/usb` once it is
 //!   ready and retired when it goes ([`stick`], `azos_fs::usbvol`), and an
@@ -30,7 +30,7 @@
 //! - the network class drivers (Kconfig `USB_CDC`, `USB_SMSC95XX`): a CDC-ECM
 //!   or CDC-NCM function, or an SMSC LAN95xx one (the Raspberry Pi 3 B's
 //!   Ethernet), becomes a NIC of the network device table
-//!   (`azos_drv_net::usb_net`). The `usb` task drives it after each turn of the
+//!   (`azos_usb_net`). The `usb` task drives it after each turn of the
 //!   core; when the function comes up the NIC is registered and the stack
 //!   gets an interface for it (`azos_net::net_nic_added`, and a DHCP exchange
 //!   when it is the primary one and CONFIG.INI asks for it), when it goes the
@@ -81,11 +81,11 @@ mod host {
     use super::LISTER;
     use azos_usb::listing::Lister;
     #[cfg(feature = "usb-storage")]
-    use azos_drv_block::usb_msc::{Event, UsbDisk};
+    use azos_usb_msc::{Event, UsbDisk};
     #[cfg(feature = "usb-storage")]
     use azos_usb::class::msc::Msc;
     #[cfg(feature = "usb-net")]
-    use azos_drv_net::usb_net::{Event as NicEvent, UsbNic};
+    use azos_usb_net::{Event as NicEvent, UsbNic};
     #[cfg(feature = "usb-net")]
     use azos_usb::class::net::NetFunction;
     #[cfg(feature = "usb-cdc")]
@@ -646,7 +646,7 @@ mod host {
             Disk::init(&mut slot, msc);
             // SAFETY: `init` wrote every field.
             let disk: &'static Disk = alloc::boxed::Box::leak(unsafe { slot.assume_init() });
-            azos_drv_block::usb_msc::set_hooks(crate::boot::blk_block_until, crate::boot::blk_wake, usb_kick);
+            azos_usb_msc::set_hooks(crate::boot::blk_block_until, crate::boot::blk_wake, usb_kick);
             *DISK.lock_irqsave() = Some(disk);
             #[cfg(feature = "usb-storage-volume")]
             stick::start();

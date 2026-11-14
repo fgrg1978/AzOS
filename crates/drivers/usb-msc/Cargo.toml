@@ -1,0 +1,22 @@
+[package]
+name = "azos_usb_msc"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = """
+A USB mass-storage disk as a hardware queue of the block request layer (Kconfig
+`USB_STORAGE`): the kernel's half of `azos_usb::class::msc`, one lock around the
+protocol, the `HwQueue` of `azos_drv_block::queue` it implements, and the wait.
+The kernel half that registers and drives it is kernel/src/boot/usb.rs.
+"""
+
+[dependencies]
+azos_arch      = { workspace = true }
+azos_common    = { workspace = true }
+azos_devif     = { workspace = true }
+azos_drv_api   = { workspace = true }
+azos_drv_block = { workspace = true }
+azos_drv_sys   = { workspace = true }
+azos_sync      = { workspace = true }
+azos_usb       = { workspace = true }

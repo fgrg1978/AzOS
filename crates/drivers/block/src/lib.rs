@@ -42,11 +42,6 @@ pub mod nvme_route;
 #[cfg(feature = "ahci")]
 pub mod ahci;
 
-// A USB mass-storage disk as a hardware queue of the request layer (Kconfig
-// USB_STORAGE), with a request layer of its own: it is not the boot disk.
-#[cfg(feature = "usb-msc")]
-pub mod usb_msc;
-
 // Partition table parser, and the table the disk capability is scoped by.
 // Pure; `tests/host/fs-tests` pulls it with `#[path]`.
 pub mod partition;

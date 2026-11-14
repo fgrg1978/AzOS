@@ -7,7 +7,7 @@
 //! serve [`UsbClass`], claim interfaces, and move data only through the pipes
 //! the core opened for those claims. This file is the protocol and nothing
 //! else: no lock, no hardware. The kernel half wraps one function in a lock
-//! (`crates/drivers/net/src/usb_net.rs` for the NIC, which registers with the
+//! (`crates/drivers/usb-net/src/usb_net.rs` for the NIC, which registers with the
 //! device table as `net_queue::register_usb`) and turns the crank from the
 //! `usb` task: [`CdcNet::session_wanted`] / [`CdcNet::open`] after each turn
 //! of the core, then [`CdcNet::service`] ([`CdcAcm::pump`] for a serial line).

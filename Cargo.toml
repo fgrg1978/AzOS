@@ -423,6 +423,10 @@ members = [
     "crates/drivers/usb",
     # The USB HID class driver: keyboards and mice on the USB host.
     "crates/drivers/usb-hid",
+    # A USB mass-storage disk behind the block request layer.
+    "crates/drivers/usb-msc",
+    # A USB network function as a NIC.
+    "crates/drivers/usb-net",
     "crates/drivers/input",
     "crates/drivers/virtio",
     "crates/drivers/virtio-proto",
@@ -664,6 +668,8 @@ azos_rtc    = { path = "crates/drivers/rtc" }
 azos_drvkit = { path = "crates/drivers/kit" }
 azos_usb    = { path = "crates/drivers/usb" }
 azos_usb_hid = { path = "crates/drivers/usb-hid" }
+azos_usb_msc = { path = "crates/drivers/usb-msc" }
+azos_usb_net = { path = "crates/drivers/usb-net" }
 
 [profile.release]
 opt-level = 2

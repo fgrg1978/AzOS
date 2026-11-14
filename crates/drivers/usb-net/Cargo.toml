@@ -1,0 +1,19 @@
+[package]
+name = "azos_usb_net"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = """
+A USB network function as a NIC of the network device table (Kconfig `USB_CDC` /
+`USB_SMSC95XX`): any `azos_usb::class::net::NetFunction` behind one lock as a
+`NetQueue`, and the class-driver handle the USB core is given. The kernel half
+that registers and drives it is kernel/src/boot/usb.rs; tests/host/usb-cdc-tests
+runs it over the xHCI mock.
+"""
+
+[dependencies]
+azos_devif   = { workspace = true }
+azos_drv_api = { workspace = true }
+azos_sync    = { workspace = true }
+azos_usb     = { workspace = true }

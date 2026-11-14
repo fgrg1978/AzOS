@@ -143,7 +143,7 @@ config USB_MSC_MEDIUM_CHANGE
     default n
     depends on USB_STORAGE
     help
-      crates/drivers/usb/src/class/msc.rs, crates/drivers/block/src/usb_msc.rs.
+      crates/drivers/usb/src/class/msc.rs, crates/drivers/usb-msc/src/usb_msc.rs.
       y: a command that is answered UNIT ATTENTION 28h (medium may have
       changed) or NOT READY 3Ah (no medium) is failed, never retried, and the
       unit is identified again from TEST UNIT READY on: the volume mounted
@@ -316,7 +316,7 @@ config USB_STORAGE
     depends on USB_XHCI || USB_DWC2
     help
       Kernel feature `usb-storage` (crates/drivers/usb/src/class/msc.rs, the
-      adapter crates/drivers/block/src/usb_msc.rs, kernel/src/boot/usb.rs).
+      adapter crates/drivers/usb-msc/src/usb_msc.rs, kernel/src/boot/usb.rs).
       The mass-storage class driver of the USB host: an interface of class 8,
       subclass 6, protocol 0x50 (Bulk-Only Transport) becomes a block device
       behind the request layer: INQUIRY, TEST UNIT READY, READ CAPACITY(10),
@@ -403,7 +403,7 @@ config USB_SMSC95XX
     depends on USB_XHCI || USB_DWC2
     help
       Kernel feature `usb-smsc95xx` (crates/drivers/usb/src/class/smsc95xx.rs,
-      the adapter crates/drivers/net/src/usb_net.rs it shares with USB_CDC,
+      the adapter crates/drivers/usb-net/src/usb_net.rs it shares with USB_CDC,
       kernel/src/boot/usb.rs). The vendor class driver of the SMSC (Microchip)
       LAN9500, LAN9500A, LAN9505, LAN9512, LAN9514, LAN9530 and LAN9730 USB
       Ethernet functions: the chip's registers through its vendor requests,
@@ -429,7 +429,7 @@ config USB_NET
     help
       Derived: a USB network function as a NIC (USB_CDC or USB_SMSC95XX
       on). Kernel feature `usb-net`, azos_drv_net's adapter
-      (crates/drivers/net/src/usb_net.rs).
+      (crates/drivers/usb-net/src/usb_net.rs).
 
 config USB_CDC_CONSOLE
     # cargo-feature: usb-cdc-console

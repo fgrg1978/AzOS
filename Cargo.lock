@@ -386,7 +386,6 @@ dependencies = [
  "azos_pci",
  "azos_percpu",
  "azos_sync",
- "azos_usb",
 ]
 
 [[package]]
@@ -438,7 +437,6 @@ name = "azos_drv_net"
 version = "0.1.0"
 dependencies = [
  "azos_arch_api",
- "azos_devif",
  "azos_dma",
  "azos_drv_api",
  "azos_drv_base",
@@ -449,7 +447,6 @@ dependencies = [
  "azos_mm",
  "azos_pci",
  "azos_sync",
- "azos_usb",
 ]
 
 [[package]]
@@ -809,6 +806,8 @@ dependencies = [
  "azos_trace",
  "azos_usb",
  "azos_usb_hid",
+ "azos_usb_msc",
+ "azos_usb_net",
 ]
 
 [[package]]
@@ -1308,6 +1307,30 @@ dependencies = [
  "azos_input_wire",
  "azos_limits",
  "azos_rings",
+ "azos_usb",
+]
+
+[[package]]
+name = "azos_usb_msc"
+version = "0.1.0"
+dependencies = [
+ "azos_arch",
+ "azos_common",
+ "azos_devif",
+ "azos_drv_api",
+ "azos_drv_block",
+ "azos_drv_sys",
+ "azos_sync",
+ "azos_usb",
+]
+
+[[package]]
+name = "azos_usb_net"
+version = "0.1.0"
+dependencies = [
+ "azos_devif",
+ "azos_drv_api",
+ "azos_sync",
  "azos_usb",
 ]
 

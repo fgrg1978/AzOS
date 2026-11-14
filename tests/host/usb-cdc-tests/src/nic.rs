@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's adapter (`crates/drivers/net/src/usb_net.rs`): a network
+//! The kernel's adapter (`crates/drivers/usb-net/src/usb_net.rs`): a network
 //! function as the `NetQueue` the stack addresses, driven the way the `usb`
 //! task drives it.
 

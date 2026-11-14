@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! What a USB network function is to the NIC adapter of the kernel
-//! (`crates/drivers/net/src/usb_net.rs`): one trait, so a CDC-ECM/NCM
+//! (`crates/drivers/usb-net/src/usb_net.rs`): one trait, so a CDC-ECM/NCM
 //! function ([`super::cdc::CdcNet`]) and a vendor one ([`super::smsc95xx`])
 //! become a NIC through the same adapter, the same lock and the same turn of
 //! the `usb` task.

@@ -82,10 +82,6 @@ ahci-no-sync-canary = []
 # or an offset past the slots, a capacity past 2^48 sectors) are off.
 ahci-no-guards-canary = []
 
-# Kconfig USB_STORAGE: a USB mass-storage disk behind the request layer
-# (usb_msc.rs), over the USB host's mass-storage class driver.
-usb-msc = ["dep:azos_usb", "dep:azos_arch"]
-
 [dependencies]
 azos_arch_api = { workspace = true }
 azos_drvkit = { workspace = true, features = ["window"] }
@@ -104,4 +100,3 @@ azos_mm         = { workspace = true, optional = true }
 azos_dma        = { workspace = true, optional = true }
 azos_arch       = { workspace = true, optional = true }
 azos_percpu     = { workspace = true, optional = true }
-azos_usb        = { workspace = true, optional = true }

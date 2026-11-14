@@ -5,8 +5,9 @@
 //!
 //! The protocol is `azos_usb::class::msc` (Bulk-Only Transport and SCSI over
 //! the pipes of the USB core, pure and host-tested against an xHCI mock); this
-//! file is what the kernel adds, as `nvme.rs` is for `azos_nvme`: one lock
-//! around the protocol, the [`HwQueue`] it implements, and the wait.
+//! file is what the kernel adds, as `azos_drv_block`'s `nvme.rs` is for
+//! `azos_nvme`: one lock around the protocol, the [`HwQueue`] it implements,
+//! and the wait.
 //!
 //! # Who runs it
 //!
@@ -48,7 +49,7 @@ use azos_usb::hw::{Clock, Memory, Regs};
 use azos_usb::usbcore::Usb;
 use azos_devif::Out;
 
-use crate::queue::{Claim, Failure, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, ReqQueue, HW_TAGS_MAX};
+use azos_drv_block::queue::{Claim, Failure, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, ReqQueue, HW_TAGS_MAX};
 
 azos_common::ro_hook! {
     /// The kernel's hook: block the caller until woken or `deadline`
