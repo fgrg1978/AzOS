@@ -2,24 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The HID report descriptor parser (HID 1.11, section 6.2.2).
 //!
-//! A report descriptor is a stream of short items: a prefix byte (size, type,
-//! tag) and up to four data bytes. Global items (usage page, logical range,
-//! report size/count/ID) set state that holds until changed; local items
-//! (usages) belong to the next main item and are cleared after it; an Input
-//! main item turns the state into a field of the report. [`Layout::parse`]
-//! runs that machine once and keeps only what a keyboard or a mouse driver
-//! reads: for each field of an Input item it either knows an evdev meaning
-//! (a key, a button, a relative or an absolute axis) or it only advances the
-//! bit position. The result is a [`Layout`], a flat table of [`Control`]s a
-//! [`crate::decode::Decoder`] walks for every report.
-//!
-//! What a control means depends on the application collection it sits in: the
-//! keyboard page's usages only under a Keyboard or Keypad collection; buttons,
-//! the X, Y and wheel axes and AC Pan only under a Mouse or Pointer one. A
-//! gamepad's X and Y are not a pointer's, and a vendor collection is nobody's.
-//!
-//! No allocation: the table has [`MAX_CONTROLS`] entries and [`MAX_IDS`]
-//! report IDs; a descriptor that needs more is refused, not truncated.
+//! Global items hold until changed, local items (usages) belong to the next main item, and an
+//! Input main item makes a field. [`Layout::parse`] keeps, per Input field, an evdev meaning or
+//! just the advancing bit position. Keyboard usages count only under a Keyboard or Keypad
+//! collection, buttons and axes only under a Mouse or Pointer one: a gamepad is no pointer.
+//! A descriptor past [`MAX_CONTROLS`] or [`MAX_IDS`] is refused, not truncated.
 
 use azos_input_wire::event::{REL_HWHEEL, REL_WHEEL, REL_X, REL_Y, ABS_X, ABS_Y};
 
@@ -28,55 +15,42 @@ use crate::usage::{
     PAGE_BUTTON, PAGE_CONSUMER, PAGE_GENERIC_DESKTOP, PAGE_KEYBOARD,
 };
 
-/// Controls a layout holds.
 pub const MAX_CONTROLS: usize = 32;
-/// Distinct report IDs a layout holds (one when the descriptor has none).
+/// One when the descriptor has no IDs.
 pub const MAX_IDS: usize = 8;
-/// Explicit usages one main item may name (a range counts as two).
+/// A range counts as two.
 const MAX_USAGES: usize = 16;
-/// Push/Pop depth.
 const MAX_STACK: usize = 4;
-/// Collection nesting.
 const MAX_DEPTH: usize = 16;
-/// Largest report, in bits, a field may reach into.
 const MAX_REPORT_BITS: u32 = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// A run of `count` variable fields of `size` bits, each a key or a button
-    /// that is down while its value is not zero. Element `i` is usage
-    /// `base + i` of `page` (keyboard or button).
+    /// `count` variable fields, each a key or button down while not zero: element `i` is usage
+    /// `base + i` of `page`.
     Bits,
-    /// An array of `count` fields of `size` bits, each naming a keyboard-page
-    /// usage: the value `v` is usage `base + (v - lmin)`; a value outside
+    /// `count` fields each naming the keyboard usage `base + (v - lmin)`; a value outside
     /// `lmin..=lmax` names nothing.
     Array,
-    /// A relative axis: the value is a movement.
     Rel,
-    /// An absolute axis: the value is a position in `lmin..=lmax`.
     Abs,
 }
 
-/// One field (or run of fields) of an Input report with an evdev meaning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Control {
     pub kind: Kind,
-    /// Index into [`Layout::ids`] of the report the control is in.
+    /// Index into [`Layout::ids`].
     pub id: u8,
-    /// Bit offset of the first element from the start of the report's payload
-    /// (after the ID byte, when there are IDs).
+    /// Bit offset in the report's payload (after the ID byte, when there are IDs).
     pub off: u16,
-    /// Bits per element (1..=32).
     pub size: u8,
     pub count: u16,
-    /// [`Kind::Bits`]: the usage page of the run.
     pub page: u16,
-    /// [`Kind::Bits`]: usage of element 0. [`Kind::Array`]: usage of the value
-    /// `lmin`.
+    /// [`Kind::Bits`]: usage of element 0. [`Kind::Array`]: usage of the value `lmin`.
     pub base: u16,
     pub lmin: i32,
     pub lmax: i32,
-    /// [`Kind::Rel`] and [`Kind::Abs`]: the evdev axis code.
+    /// The evdev axis code of a Rel or Abs control.
     pub code: u16,
 }
 
@@ -85,38 +59,27 @@ impl Control {
         Control { kind: Kind::Bits, id: 0, off: 0, size: 0, count: 0, page: 0, base: 0, lmin: 0, lmax: 0, code: 0 };
 }
 
-/// What the parser refuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
-    /// An item runs past the end of the descriptor.
     Truncated,
-    /// More controls than [`MAX_CONTROLS`].
     TooManyControls,
-    /// More report IDs than [`MAX_IDS`].
     TooManyIds,
-    /// Collections or Push/Pop nested deeper than the parser holds, or an End
-    /// Collection / Pop with nothing to end.
+    /// Nesting past the parser's depth, or an End Collection or Pop with nothing to end.
     Unbalanced,
-    /// A report larger than the parser reads.
     TooBig,
 }
 
-/// The fields of a descriptor's Input reports a driver here reads.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
     controls: [Control; MAX_CONTROLS],
     n: u8,
-    /// The report IDs, in order of first appearance; `ids[0]` is 0 when the
-    /// descriptor has no Report ID item.
+    /// In order of first appearance; `ids[0]` is 0 without a Report ID item.
     pub ids: [u8; MAX_IDS],
     pub n_ids: u8,
-    /// Input bits of each report (the payload, without the ID byte).
+    /// Payload bits of each report, without the ID byte.
     pub bits: [u16; MAX_IDS],
-    /// The descriptor uses report IDs: byte 0 of every report is the ID.
     pub has_ids: bool,
-    /// The layout has a key (a keyboard collection with keys).
     pub keys: bool,
-    /// The layout has a button or an axis (a pointer).
     pub pointer: bool,
 }
 
@@ -136,31 +99,26 @@ impl Layout {
         &self.controls[..self.n as usize]
     }
 
-    /// Does the descriptor give the driver anything to report?
     pub fn is_useful(&self) -> bool {
         self.n > 0
     }
 
-    /// The index of report ID `id`, if the layout has it.
     pub fn index_of(&self, id: u8) -> Option<usize> {
         self.ids[..self.n_ids as usize].iter().position(|&i| i == id)
     }
 
-    /// The bytes of the largest report, ID byte included.
+    /// ID byte included.
     pub fn max_report_bytes(&self) -> usize {
         let payload = self.bits[..self.n_ids as usize].iter().map(|&b| (b as usize).div_ceil(8)).max().unwrap_or(0);
         payload + self.has_ids as usize
     }
 
-    /// Parse a report descriptor.
     pub fn parse(desc: &[u8]) -> Result<Layout, ParseError> {
         let mut p = Parser::new();
         p.run(desc)?;
         Ok(p.finish())
     }
 }
-
-// ---- The parser ----
 
 #[derive(Clone, Copy)]
 struct Global {
@@ -195,7 +153,6 @@ impl Local {
     const INIT: Local = Local { usages: [0; MAX_USAGES], n: 0, min: None, max: None };
 }
 
-/// Which usages a collection's controls are read as.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum App {
     Other,
@@ -212,7 +169,6 @@ struct Parser {
     /// Open collections, and the application collection the outermost is.
     depth: usize,
     app: App,
-    /// Input bits consumed so far in each report.
     off: [u32; MAX_IDS],
 }
 
@@ -360,7 +316,6 @@ impl Parser {
         Ok(())
     }
 
-    /// The report slot of the current ID.
     fn slot(&mut self) -> Result<usize, ParseError> {
         let n = self.layout.n_ids as usize;
         if let Some(i) = self.layout.ids[..n].iter().position(|&i| i == self.g.id) {

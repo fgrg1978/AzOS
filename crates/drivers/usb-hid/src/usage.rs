@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! HID usages to evdev codes.
-//!
-//! The numbers on the left are the HID Usage Tables 1.4 (keyboard/keypad page
-//! 0x07, button page 0x09, generic desktop page 0x01, consumer page 0x0C); the
-//! numbers on the right are the evdev codes `azos_input_wire::event` and every
-//! other input producer (PS/2, virtio-input) already speak, so a USB keyboard
-//! and a PS/2 one are the same keyboard to the console.
+//! HID usages (HID Usage Tables 1.4) to the evdev codes every other input producer (PS/2,
+//! virtio-input) speaks, so a USB keyboard and a PS/2 one are the same keyboard to the console.
 
 use azos_input_wire::event::{
     BTN_LEFT, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA,
@@ -18,21 +13,17 @@ pub const PAGE_KEYBOARD: u16 = 0x07;
 pub const PAGE_BUTTON: u16 = 0x09;
 pub const PAGE_CONSUMER: u16 = 0x0c;
 
-/// Generic desktop usages of the application collections a driver here serves.
 pub const GD_POINTER: u16 = 0x01;
 pub const GD_MOUSE: u16 = 0x02;
 pub const GD_KEYBOARD: u16 = 0x06;
 pub const GD_KEYPAD: u16 = 0x07;
-/// Generic desktop axes.
 pub const GD_X: u16 = 0x30;
 pub const GD_Y: u16 = 0x31;
 pub const GD_WHEEL: u16 = 0x38;
-/// Consumer page: AC Pan, the horizontal wheel.
+/// AC Pan, the horizontal wheel.
 pub const CONSUMER_AC_PAN: u16 = 0x238;
 
-/// First keyboard usage that is a modifier (Left Control).
 pub const MODIFIER_FIRST: u16 = 0xe0;
-/// Last modifier usage (Right GUI).
 pub const MODIFIER_LAST: u16 = 0xe7;
 
 /// The evdev code of the modifier keys, in the order of usages 0xe0..=0xe7.
@@ -47,8 +38,7 @@ pub const MODIFIER_CODES: [u16; 8] = [
     KEY_RIGHTMETA,
 ];
 
-/// Keyboard usages 0x00..=0x73 (0x00..=0x03 are "no event" and the error
-/// codes). 0 is "no key".
+/// Keyboard usages 0x00..=0x73; 0 is no key.
 const KEYBOARD: [u8; 0x74] = [
     // 0x00..=0x03: reserved, ErrorRollOver, POSTFail, ErrorUndefined.
     0, 0, 0, 0,
@@ -71,7 +61,6 @@ const KEYBOARD: [u8; 0x74] = [
     183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194,
 ];
 
-/// The evdev code of keyboard-page usage `usage`, 0 for none.
 pub const fn key_code(usage: u16) -> u16 {
     if usage >= MODIFIER_FIRST && usage <= MODIFIER_LAST {
         return MODIFIER_CODES[(usage - MODIFIER_FIRST) as usize];
@@ -83,13 +72,11 @@ pub const fn key_code(usage: u16) -> u16 {
     }
 }
 
-/// The evdev code of button `usage` (1-based) of a pointer: `BTN_LEFT`,
-/// `BTN_RIGHT`, `BTN_MIDDLE`, `BTN_SIDE`, ... up to 16 buttons; 0 for none.
+/// Button `usage` (1-based, up to 16) from `BTN_LEFT` on; 0 for none.
 pub const fn button_code(usage: u16) -> u16 {
     if usage >= 1 && usage <= 16 { BTN_LEFT + usage - 1 } else { 0 }
 }
 
-/// Is `code` one of the eight modifier keys?
 pub const fn is_modifier_code(code: u16) -> bool {
     let mut i = 0;
     while i < MODIFIER_CODES.len() {
