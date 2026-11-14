@@ -14,6 +14,8 @@ Run with:
     python3 tools/build/test_kconfig_to_cargo.py
     python3 tools/build/test_kconfig_to_cargo.py --update-golden   (rewrite
         tools/build/kconfig_to_cargo.golden: what every defconfig builds)
+    python3 tools/build/test_kconfig_to_cargo.py --golden   (only the golden
+        file's check, for the n0 lints tier)
 
 Or via pytest:
     python3 -m pytest tools/build/test_kconfig_to_cargo.py -v
@@ -1771,5 +1773,13 @@ if __name__ == "__main__":
     if "--update-golden" in sys.argv[1:]:
         GOLDEN.write_text("\n".join(_golden_lines()) + "\n", encoding="utf-8")
         print(f"wrote {GOLDEN.relative_to(REPO_ROOT)}")
+        sys.exit(0)
+    if "--golden" in sys.argv[1:]:
+        try:
+            test_defconfig_features_match_the_golden_file()
+        except AssertionError as exc:
+            print(f"FAIL {exc}")
+            sys.exit(1)
+        print("kconfig_to_cargo.golden: every defconfig builds what it records")
         sys.exit(0)
     sys.exit(_run_all_tests())

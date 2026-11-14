@@ -313,6 +313,8 @@ fi
 [ "$lints" = 1 ] && { printf "  %-26s" "extension lint..."; if out="$(python3 tools/lint/extension_lint.py --self-test 2>&1 && python3 tools/lint/extension_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 # No linker script and no per-crate cargo config under userspace/, one target spec per ISA (sdk/targets).
 [ "$lints" = 1 ] && { printf "  %-26s" "user image layout lint..."; if out="$(python3 tools/lint/user_entry_lint.py --self-test 2>&1 && python3 tools/lint/user_entry_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
+# What every defconfig builds against tools/build/kconfig_to_cargo.golden (the full suite is a ci_check.sh row).
+[ "$lints" = 1 ] && { printf "  %-26s" "kconfig_to_cargo golden..."; if out="$(python3 tools/build/test_kconfig_to_cargo.py --golden 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 [ "$lints" = 1 ] && { printf "  %-26s" "doc lint..."; if out="$(python3 tools/lint/doc_lint.py --self-test 2>&1 && python3 tools/lint/doc_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 # Every ABI surface against tools/lint/abi_snapshot.tsv: a frozen one changes only additively or with its version bump.
 [ "$lints" = 1 ] && { printf "  %-26s" "abi snapshot lint..."; if out="$(python3 tools/lint/abi_snapshot.py --self-test 2>&1 && python3 tools/lint/abi_snapshot.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
