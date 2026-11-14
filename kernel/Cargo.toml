@@ -93,13 +93,13 @@ starfive = [
     "azos_drv_gpio/starfive", "azos_drv_bus/starfive", "azos_drv_virtio/starfive",
     "azos_drv_block/starfive", "azos_drv_net/starfive", "azos_drv_sensor?/starfive",
     "azos_drv_actuator?/starfive",
-    "azos_robot_drivers?/starfive", "azos_ota/starfive",
+    "azos_robot_drivers?/starfive",
 ]
 spacemit = [
     "azos_drv_sys/spacemit",
     "azos_drv_gpio/spacemit", "azos_drv_bus/spacemit", "azos_drv_virtio/spacemit",
     "azos_drv_block/spacemit", "azos_drv_sensor?/spacemit", "azos_drv_actuator?/spacemit",
-    "azos_robot_drivers?/spacemit", "azos_ota/spacemit",
+    "azos_robot_drivers?/spacemit",
 ]
 # Kconfig RV_ZBB_NEVER: no bit-manipulation instruction in the image, not even
 # behind runtime detection (gate row `vf2: no B extension`); the SHA-256 is the
@@ -1077,7 +1077,7 @@ sched-ipc-affinity = ["azos_sched/sched-ipc-affinity"]
 # default; see crates/core/sched/Cargo.toml.
 sched-reap-event = ["azos_sched/sched-reap-event"]
 # VF2-only DC8200 + Innosilicon HDMI TX framebuffer driver
-# (crates/drivers/display). Opt-in, not part of the `vf2` feature bundle: fixed
+# (crates/drivers/display). Opt-in, not part of the `starfive` driver set: fixed
 # resolution (HDMI_WIDTH/HDMI_HEIGHT in config/arch/Kconfig.platform), no EDID
 # negotiation, solid-color milestone only — never validated against real
 # hardware (QEMU has no model for this peripheral at all).

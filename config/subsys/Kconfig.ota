@@ -175,6 +175,20 @@ choice
         depends on TPM
 endchoice
 
+config OTA_PLATFORM
+    int "OTA: the platform ID an update for this image carries"
+    range 0 255
+    default 1 if BOARD_VF2
+    default 2 if BOARD_K1
+    default 0
+    help
+      The `platform` byte of the OTA header (crates/core/ota/src/pure.rs:
+      0 QEMU, 1 VisionFive 2, 2 K1; tools/sign/sign_ota.py PLATFORMS): an
+      update whose header names another platform is refused. It names the
+      image family the fleet ships to the device, not the hardware the
+      kernel finds at boot: an image that boots several boards from their
+      device trees carries one ID.
+
 config OTA_MAX_IMAGE_SIZE_MB
     int "Maximum OTA image size (MiB)"
     range 1 64

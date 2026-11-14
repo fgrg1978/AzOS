@@ -378,13 +378,10 @@ fn read_boot_meta_stored() -> BootMeta {
 
 // ── Current platform detection ─────────────────────────────────────────────
 
-/// Return the platform ID for the currently running kernel.
-#[must_use] 
+/// The platform ID an update for this kernel must carry (Kconfig
+/// `OTA_PLATFORM`: [`OTA_PLATFORM_QEMU`], [`OTA_PLATFORM_VF2`],
+/// [`OTA_PLATFORM_K1`]): which image family the fleet ships to this device.
+#[must_use]
 pub fn ota_current_platform() -> u8 {
-    #[cfg(feature = "starfive")]
-    { return OTA_PLATFORM_VF2; }
-    #[cfg(feature = "spacemit")]
-    { return OTA_PLATFORM_K1; }
-    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
-    { OTA_PLATFORM_QEMU }
+    azos_limits::OTA_PLATFORM as u8
 }
