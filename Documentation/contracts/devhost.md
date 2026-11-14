@@ -18,10 +18,10 @@ crates. The dispatcher depends on it; it never depends on the dispatcher.
 |---|---|
 | `caller.rs` | `Caller`: what a hosted op knows of its caller (task, badge, rights, endpoint handle), the rights checks every op makes first (`allows`, `gate`, the pair rule's `also_holds`), the buffer a call shares (`with_buffer`, `pin_buffer`), and `ring_addressable` |
 | `row.rs` | `Hosted` and `hosted!`: the row an interface takes in the kernel's endpoint table. A host writes its row beside its server |
-| `denial.rs` | The sink a hosted op's capability refusal is recorded through |
+| `denial.rs` | The two sinks a hosted op's capability refusal is recorded through (typed, and the untyped flight record of a block scope refusal) |
 | `host.rs` | `DeviceHost`, below |
 | `buzzer.rs`, `buzzer_host.rs` | The buzzer's host, the first `DeviceHost`, and its kernel placement |
-| `authority_host.rs`, `net_host.rs`, `volume_host.rs` | The servers of the `Authority`, `Net` and `Volume` interfaces the kernel hosts |
+| `authority_host.rs`, `block_host.rs`, `net_host.rs`, `volume_host.rs` | The servers of the `Authority`, `Block`, `Net` and `Volume` interfaces the kernel hosts; `block_host.rs` also holds the io_ring's block scope and bounce buffer |
 
 The endpoint table itself (`crates/core/syscall/src/khost.rs`: `HOSTED`, the
 compile-time key-to-row index, `admit`, `serve`, `serve_regs`) stays with the
@@ -85,12 +85,14 @@ crate paths folded):
 | Path | Cost of the boundary |
 |---|---|
 | A hosted call: `admit`, its table walk, `serve`, `serve_regs` | none: the same instructions |
-| A row's dispatch (`Pwm`, every other row the dispatcher keeps, and the three moved rows) | none: the same instructions. A row's dispatch is a named function compiled in the crate that writes the row, beside its server; a closure in the table constant would be compiled by the table's crate, away from the server, and made the server copy its `Caller` |
+| A row's dispatch (`Pwm`, every other row the dispatcher keeps, and the four moved rows) | none: the same instructions. A row's dispatch is a named function compiled in the crate that writes the row, beside its server; a closure in the table constant would be compiled by the table's crate, away from the server, and made the server copy its `Caller` |
 | `Caller`'s checks, from a server in either crate | none: every function is `#[inline]`, so each crate compiles them with its servers as one crate did |
-| A refusal a server records through `Caller` | one load of the installed sink and an indirect call, where the dispatcher's recorder was a direct call. The admitted path never loads it |
-| The `Motor` row (the pair rule's `also_carries`) | the same work, inlined differently: 23 more instructions in the row's dispatch, no extra call or copy |
-| The buzzer's kernel host (`KernelBuzzer`) | the PWM driver's channel calls and the chip logic's step start are now calls across crates: a call and return more per sound started. Not on a hot path |
-| Image size | `.text` +1,228 bytes for the whole of the above (3,018,728 to 3,019,956) |
+| A refusal a server records through `Caller` | a call into `denial`, one load of the installed sink and an indirect call, where the dispatcher's recorder was a direct call. The admitted path never loads it. Until the boot installs the sinks (before the hooks are sealed, ahead of any ring-3 task) a refusal still refuses but leaves no record |
+| The io_ring's queued block path (`block_start`, `block_poll`, `block_service`, a pending entry's drop) | none: the same instructions. `scope` and `BilledBounce::new` stay out of line, as they were; the buffer's `Drop` and `Deref` are `#[inline]` |
+| The moved servers' own bodies (`Authority`, `Net`, `Volume`, `Block`, `block_io`, `scope`) | the refusal path above, and the driver calls they make now cross a crate: `block_io`, the inline fallback of a block entry that cannot be queued, is 29 instructions longer around a device wait |
+| The `Motor` row and its server (the pair rule's `also_carries`) | the same work, inlined differently: the row's dispatch takes in three PID ops (23 more instructions, one call to `pair` in place of one to each op) and `Motor::command` takes in `also_carries` (18 more instructions, one call fewer); no copy of the `Caller` |
+| The buzzer's kernel host (`KernelBuzzer`) | not the same: the chip logic's step start and the PWM driver's `pwm_set_duty_pct` and `pwm_enable`, inlined into a call before, are now three calls across crates (`beep` 172 to 154 instructions of its own, plus the callees). A sound start is not a hot path; `#[inline]` on the PWM channel ops would restore it but changes every other caller of them, the `Pwm` row's included |
+| Image size | `.text` +1,772 bytes for the whole of the above (3,018,728 to 3,020,500) |
 
 `DeviceHost` itself adds nothing to a call: the table keeps its one `fn`
 pointer per interface, which is what a hosted call already paid.
@@ -101,13 +103,15 @@ These still live in `crates/core/syscall` or `crates/core/ipc` and move here
 one host at a time, each behind its `ROW`:
 
 - `devices.rs` (`Gpio`, `I2c`, `Pwm`, `Spi`, `Can`, `Uart` and the client
-  queues), `adc_host.rs`, `sensor_host.rs`, `block_host.rs`, `motor_host.rs`,
-  `frame_host.rs`, `sound_host.rs`, and the hosting half of `display.rs`. Each
-  still names something of the dispatcher's (the GPIO safety-line guards, the
-  vDSO publication, the effect envelope, the motor commander table, the io_ring
-  block path), which moves down with it or stays behind as a direct call.
-- `dma_bind.rs`, `mmio_cap.rs` and `ioport_cap.rs` in `crates/core/ipc`, which
-  the capability seed and the task release path call.
+  queues), `adc_host.rs`, `sensor_host.rs`, `motor_host.rs`, `frame_host.rs`,
+  `sound_host.rs`, and the hosting half of `display.rs`. Each still names
+  something of the dispatcher's (the GPIO safety-line guards, the vDSO
+  publication, the effect envelope, the motor commander table, the NIC queue
+  rings), which moves down with it or stays behind as a direct call.
+- `dma_bind.rs`, `mmio_cap.rs`, `ioport_cap.rs` and `irq_bind.rs` in
+  `crates/core/ipc`, which the capability seed and the task release path call.
+- No hosted interface is a row built from `DeviceHost::serve` yet: the buzzer
+  is task-hosted, and the table's rows are built from the IDL servers.
 - The ring-3 buzzer driver (`userspace/drivers/buzz_drv`) serves the interface
   through the IDL dispatcher, not through `DeviceHost`: the trait names the
   kernel's `Caller`, which ring 3 does not link.
