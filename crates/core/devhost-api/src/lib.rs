@@ -9,6 +9,7 @@
 //! ([`Who`]) and the exclusion it keeps ([`HostLock`]) are each host's own,
 //! given as type parameters, so the ring-3 build links no part of the kernel.
 #![no_std]
+#![forbid(unsafe_code)]
 
 pub mod host;
 pub use host::{DeviceHost, HostError, HostLock, Who};
