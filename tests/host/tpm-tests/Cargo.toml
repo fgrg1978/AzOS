@@ -24,6 +24,7 @@ azos_seclog = { path = "../../../crates/core/seclog" }
 
 [features]
 canary-crb-start = ["azos_tpm/canary-crb-start"]
+canary-spi-gate = ["azos_tpm/canary-spi-gate"]
 
 [profile.release]
 overflow-checks = true

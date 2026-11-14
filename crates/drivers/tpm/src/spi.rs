@@ -22,6 +22,29 @@ pub const WAIT_RETRIES: usize = 50;
 /// Top byte of the 24-bit TPM address.
 const ADDR_HI: u8 = 0xD4;
 
+/// Why a `tcg,tpm_tis-spi` node is not probed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotProbed {
+    /// The board's SPI master has no driver: a byte sent there would reach
+    /// a window nothing maps, or another controller's registers.
+    NoController,
+    /// The controller has no such chip select.
+    NoChipSelect,
+}
+
+/// Whether the host probes a TPM on a SPI chip select: only behind a driven
+/// controller (`controller_driven`), and only on a chip select it has
+/// (`cs_exists`, not asked otherwise).
+pub fn may_probe(controller_driven: bool, cs_exists: impl FnOnce() -> bool) -> Result<(), NotProbed> {
+    if !controller_driven && !cfg!(feature = "canary-spi-gate") {
+        return Err(NotProbed::NoController);
+    }
+    if !cs_exists() {
+        return Err(NotProbed::NoChipSelect);
+    }
+    Ok(())
+}
+
 pub struct SpiTis<S: SpiCall> {
     spi: S,
 }

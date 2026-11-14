@@ -259,3 +259,22 @@ fn small_response_buffer_refused() {
     // 16 bytes into 12.
     assert_eq!(t.transport().transmit(&c, &mut rsp, Duration::Short), Err(Error::BadResponseSize));
 }
+
+/// The TPM is probed on a SPI chip select only behind a driven controller
+/// (`SPI_CONTROLLER_DRIVEN` on), and the chip select is not even looked at
+/// otherwise: on a board whose controller has no driver, `spi_detect` itself
+/// may answer for a window nothing maps.
+/// **Canary** `canary-spi-gate`: the first assertion goes red.
+#[test]
+fn a_tpm_on_spi_is_probed_only_behind_a_driven_controller() {
+    use azos_tpm::spi::{may_probe, NotProbed};
+    let asked = std::cell::Cell::new(false);
+    let ask = || {
+        asked.set(true);
+        true
+    };
+    assert_eq!(may_probe(false, ask), Err(NotProbed::NoController), "SPI_CONTROLLER_DRIVEN off: not probed");
+    assert!(!asked.get(), "the chip select was looked at behind an undriven controller");
+    assert_eq!(may_probe(true, || true), Ok(()), "SPI_CONTROLLER_DRIVEN on, the chip select exists");
+    assert_eq!(may_probe(true, || false), Err(NotProbed::NoChipSelect));
+}

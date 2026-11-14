@@ -22,3 +22,5 @@ azos_devif = { workspace = true }
 # CRB: CTRL_START is never written, so no command starts. The kernel's
 # tpm-crb-canary boots the QEMU TPM canary row with it; never in a shipping build.
 canary-crb-start = []
+# A TPM node is probed on a board whose SPI master has no driver.
+canary-spi-gate = []

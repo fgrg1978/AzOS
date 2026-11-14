@@ -277,10 +277,19 @@ fn probe(dtb_ptr: usize) -> Option<(Iface, &'static str)> {
     // `dtb_spi_slave` bounds every read by the blob's own header.
     let node = unsafe { azos_dtb::dtb_spi_slave(blob, b"tcg,tpm_tis-spi") }?;
     let (bus, cs) = (azos_limits::TPM_SPI_BUS as u8, node.cs as u8);
-    if node.cs > u32::from(u8::MAX) || !azos_drv_bus::spi::spi_detect(bus, cs) {
-        kprintln!("[TPM] device tree node (cs {}) but nothing answers spi.{}.{}: TPM not used",
-                  node.cs, bus, cs);
-        return None;
+    let cs_exists = || node.cs <= u32::from(u8::MAX) && azos_drv_bus::spi::spi_detect(bus, cs);
+    match azos_tpm::spi::may_probe(azos_drv_bus::spi::SPI_CONTROLLER_DRIVEN, cs_exists) {
+        Ok(()) => {}
+        Err(azos_tpm::spi::NotProbed::NoController) => {
+            kprintln!("[TPM] device tree node on spi.{}.{}: this board's SPI controller has no driver: TPM not used",
+                      bus, node.cs);
+            return None;
+        }
+        Err(azos_tpm::spi::NotProbed::NoChipSelect) => {
+            kprintln!("[TPM] device tree node (cs {}) but nothing answers spi.{}.{}: TPM not used",
+                      node.cs, bus, cs);
+            return None;
+        }
     }
     let mut port = azos_drv_bus::spi::SpiPort::new(bus, cs);
     // The TPM's SPI is mode 0. A controller that cannot take the part's clock
