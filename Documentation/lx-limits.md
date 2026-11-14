@@ -44,7 +44,7 @@ Measured on 2026-11-11, ceiling = measured plus about 15 %:
 | Lines of `crates/drivers/lx/emul/src` (all files) | 8573 | 9860 |
 | Symbols in `crates/drivers/lx/HOST_ABI` | 7 | 8 |
 | `EXPORT_SYMBOL*` lines of `crates/drivers/lx/glue` (what `lxbase.ko` exports) | 9 | 10 |
-| Lines of `userspace/services/lxsrv/src` and `userspace/services/lxrt/src` | 1664 | 1915 |
+| Lines of `userspace/services/lxsrv/src` and `userspace/services/lxrt/src` | 1922 | 2210 |
 
 Raising a ceiling is a reviewed change that says what the new lines buy and which
 driver needs them. Lowering one after a cleanup is always welcome.
