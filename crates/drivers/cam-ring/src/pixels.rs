@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Raw pixels of a camera frame, for the consumer that wants something else
-//! than what the camera sent.
+//! Raw pixels of a camera frame, for a consumer that wants something else.
 
-/// The luma plane of a YUY2 frame (`w` x `h`, `Y0 U Y1 V` per two pixels,
-/// `2 * w * h` bytes), taking every `step`-th pixel of every `step`-th row,
-/// with the smallest `step` that fits the result in `max_w` x `max_h`, into
-/// `dst`. Returns the size of the result, or `None` for a frame that is not
-/// `w * h` pixels or a `dst` too small for the result.
-///
-/// The perception path is grayscale, and a grayscale JPEG of the luma is what
-/// the link carries; chroma is dropped, not converted.
+/// The luma plane of a `w` x `h` YUY2 frame into `dst`, decimated by the smallest step that
+/// fits `max_w` x `max_h`; `None` for a frame that is not `w * h` pixels or a short `dst`.
+/// Chroma is dropped, not converted: perception and the link are grayscale.
 pub fn yuyv_luma(yuyv: &[u8], w: usize, h: usize, dst: &mut [u8], max_w: usize, max_h: usize) -> Option<(usize, usize)> {
     if w == 0 || h == 0 || max_w == 0 || max_h == 0 || yuyv.len() < 2 * w * h {
         return None;
@@ -29,13 +23,8 @@ pub fn yuyv_luma(yuyv: &[u8], w: usize, h: usize, dst: &mut [u8], max_w: usize, 
     Some((cw, ch))
 }
 
-/// The size (width, height) a JPEG's start-of-frame segment declares, or
-/// `None` if the bytes do not start a JPEG or end before a SOF is seen.
-///
-/// A Motion-JPEG frame of a camera carries its own size ([`FrameInfo::JPEG`]
-/// has none), and the link's camera header has to say it.
-///
-/// [`FrameInfo::JPEG`]: crate::FrameInfo::JPEG
+/// The size a JPEG's start-of-frame declares: a camera's Motion-JPEG frame carries its own
+/// size ([`crate::FrameInfo::JPEG`] has none), and the link's camera header must say it.
 pub fn jpeg_size(jpeg: &[u8]) -> Option<(u16, u16)> {
     if jpeg.len() < 4 || jpeg[..2] != [0xff, 0xd8] {
         return None;
@@ -47,7 +36,6 @@ pub fn jpeg_size(jpeg: &[u8]) -> Option<(u16, u16)> {
         }
         let marker = jpeg[at + 1];
         match marker {
-            // Fill byte before the marker.
             0xff => at += 1,
             // Standalone markers (TEM, RSTn, SOI): no length.
             0x01 | 0xd0..=0xd8 => at += 2,

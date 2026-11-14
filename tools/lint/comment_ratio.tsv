@@ -69,7 +69,7 @@ crates/drivers/base	1353	352	65	160	426
 crates/drivers/block	10004	1537	539	752	283
 crates/drivers/bus	3844	713	160	277	299
 crates/drivers/buzzer	231	33	17	4	234
-crates/drivers/cam-ring	745	126	73	50	334
+crates/drivers/cam-ring	553	35	17	31	150
 crates/drivers/camera	183	21	18	34	399
 crates/drivers/display	730	138	75	72	390
 crates/drivers/dma	1528	319	185	60	369
