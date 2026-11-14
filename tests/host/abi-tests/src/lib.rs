@@ -1595,7 +1595,7 @@ mod errors {
         add(family!(ThreadError { Refused => Refused, Again => Again, }));
         add(family!(SpawnError { Refused => Refused, Denied => NoGrant, Busy => Busy, }));
         add(family!(StopError { Refused => Refused, NoTask => NoTask, Again => Contained, Denied => Denied, }));
-        add(family!(WaitError { Refused => Pending, NotChild => NotHeld, Interrupted => Interrupted, Denied => Denied, }));
+        add(family!(WaitError { TimedOut => Pending, NotChild => NotHeld, Interrupted => Interrupted, Denied => Denied, }));
         add(family!(SleepError { Refused => Refused, Denied => Denied, }));
         add(family!(SchedError { Refused => Refused, Busy => Busy, Denied => Denied, Again => Contained, }));
         add(family!(MemError {

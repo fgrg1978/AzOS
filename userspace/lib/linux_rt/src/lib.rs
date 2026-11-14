@@ -223,6 +223,9 @@ pub struct PipeReady {
 /// on a pipe a peer fills later.
 pub const POLL_TICK_NS: u64 = 1_000_000;
 
+/// The domain's `wait` op's word for a child that has not ended yet.
+const STILL_RUNNING: i64 = azos_abi::error::Status::TimedOut.to_syscall_ret();
+
 /// The native calls the runtime makes. The runtime image implements them
 /// with `azos_libsys`; the host tests implement them with a model. Every
 /// error is the native negative code (`azos_linux_abi::errno_from_native` maps
@@ -283,8 +286,8 @@ pub trait Native {
     /// space, this runtime's state with it.
     fn fork(&self) -> i64;
     /// The domain's `wait` op: the child `tid`'s exit code in `code` and `tid` when it
-    /// has ended; a negative code while it has not (`-1`), or `NotChild`-like
-    /// (any other negative) when it is nobody's child.
+    /// has ended; `TimedOut` while it has not, or `NotChild`-like (any other
+    /// negative) when it is nobody's child.
     fn waitpid(&self, tid: u32, code: &mut i32) -> i64;
     /// The domain's `wait` op, sleeping: as [`waitpid`](Self::waitpid) (`tid`
     /// 0: any child), until a child ends, `NotChild` when none can, `Interrupted`.
@@ -1050,7 +1053,7 @@ impl<N: Native> Runtime<N> {
                         break;
                     }
                     // Still running.
-                    -1 => any = true,
+                    STILL_RUNNING => any = true,
                     // Nobody's child any more (taken by another waiter):
                     // forget it, it will never answer.
                     _ => self.locked(|s| {

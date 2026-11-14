@@ -284,7 +284,7 @@ mod tests {
             };
             match (tid, any) {
                 (0, Some(k)) => self.waitpid(k, code),
-                (0, None) => -1,
+                (0, None) => azos_abi::error::Status::TimedOut.to_syscall_ret(),
                 _ => self.waitpid(tid, code),
             }
         }
@@ -299,7 +299,7 @@ mod tests {
                     m.kids.retain(|k| *k != tid);
                     tid as i64
                 }
-                None => -1,
+                None => azos_abi::error::Status::TimedOut.to_syscall_ret(),
             }
         }
         fn exit(&self, code: i32) -> ! {

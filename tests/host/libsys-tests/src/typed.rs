@@ -308,7 +308,7 @@ mod tests {
     fn a_wait_answers_the_exit_note() {
         use azos_abi::exit_note::{ExitNote, FaultKind};
         let child = domain::Spawned { task: None, id: 12 };
-        kernel(&[12, 12, 12, -1, -(Status::NotChild as isize), -(Status::Interrupted as isize)]);
+        kernel(&[12, 12, 12, -(Status::TimedOut as isize), -(Status::NotChild as isize), -(Status::Interrupted as isize)]);
         set(|k| k.exit_code = 3);
         assert_eq!(domain::wait(&child, 0), Ok(ExitNote::Exited(3)));
         set(|k| k.exit_code = ExitNote::Faulted(FaultKind::Segv).code());
@@ -328,7 +328,7 @@ mod tests {
     /// waited by its id is named in `w0`.
     #[test]
     fn a_reap_of_any_child_answers_its_id_and_code() {
-        kernel(&[41, -1, -(Status::NotChild as isize), 41]);
+        kernel(&[41, -(Status::TimedOut as isize), -(Status::NotChild as isize), 41]);
         set(|k| k.exit_code = 9);
         assert_eq!(domain::reap_any(0).map(|(t, n)| (t.raw(), n)), Ok((41, azos_abi::exit_note::ExitNote::Exited(9))));
         assert_eq!(domain::reap_any(0), Err(WaitError::Pending));

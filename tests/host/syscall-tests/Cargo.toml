@@ -20,6 +20,8 @@ invoke-desc-unused-canary = []
 ipc-send-badge-canary = []
 # Gate canary: a handle word past 32 bits is cut to its low half.
 handle-word-truncates-canary = []
+# Gate canary: `DOMAIN_WAIT` answers -1 for a child that has not ended.
+domain-wait-timeout-refused-canary = []
 # Mirrors azos_syscall's (the pulled-in handlers.rs): the companion link is not
 # exempt from containment.
 link-exempt-canary = []

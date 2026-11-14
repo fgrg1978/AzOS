@@ -49,8 +49,8 @@ use azos_linux_rt::{Native, PipeReady, Runtime, Startup, NAME_BYTES};
 struct Sys;
 
 /// The domain's wait op in the words Linux's `wait4` is translated from:
-/// the child's id, `-1` while it runs, a negative status when it can never
-/// answer (`tid` 0: any child; the personality keeps the pid table).
+/// the child's id, `TimedOut` while it runs, another negative status when it
+/// can never answer (`tid` 0: any child; the personality keeps the pid table).
 fn domain_wait(tid: u32, code: &mut i32, timeout_ns: u64) -> isize {
     use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_WAIT};
     sys::invoke(DOMAIN_SELF.as_raw(), DOMAIN_WAIT, [tid as u64, code as *mut i32 as u64, timeout_ns, 0]).0

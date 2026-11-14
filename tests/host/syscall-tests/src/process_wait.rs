@@ -177,6 +177,19 @@ fn waitpid_tells_alive_from_not_ours_and_leaves_other_parents_notices() {
     assert_eq!(left, vec![note(99, 80, 3)], "another parent's notice was consumed");
 }
 
+/// **`DOMAIN_WAIT` answers `TimedOut` for a child that has not ended** (asked
+/// not to block here; a wait with a time does the same at its deadline) and
+/// the child's id once it has; `sys_waitpid` beneath it keeps its `-1`.
+/// Canary `domain-wait-timeout-refused-canary`: the live child reads `-1`.
+#[test]
+fn domain_wait_answers_timed_out_for_a_child_that_has_not_ended() {
+    let _g = serial();
+    ring3_with_status_page();
+    azos_sched::shim_program_exit_notes(&[note(ME, 72, 5)], &[(ME, 81)]);
+    assert_eq!(super::sys_domain_wait(81, STATUS_VA as u64, 0), Status::TimedOut.to_syscall_ret(), "a live child");
+    assert_eq!(super::sys_domain_wait(72, STATUS_VA as u64, 0), 72, "an ended one");
+}
+
 /// Refusal: unmapped status pointer, `Fault`, notice consumed — same shape
 /// as `DOMAIN_WAIT`, and the child's TID must not come back as success.
 #[test]

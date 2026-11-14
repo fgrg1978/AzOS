@@ -1158,7 +1158,8 @@ pub fn sys_waitpid(child_tid: u64, status_ptr: u64) -> i64 {
 /// (`timeout_ns`, 0: not at all). The task is marked as waiting for a child
 /// before each look, so an exit between the look and the sleep wakes it; the
 /// sleep is also bounded to 10 ms, the in-kernel personality's bound, against
-/// a wake that misses it.
+/// a wake that misses it. A child that has not ended in that time is
+/// `TimedOut`. Canary `domain-wait-timeout-refused-canary`: it is `-1`.
 pub fn sys_domain_wait(child: u64, status_ptr: u64, timeout_ns: u64) -> i64 {
     use azos_abi::error::Status;
     let deadline = azos_drv_sys::timebase::now().saturating_add(azos_abi::time::ns_to_ticks_ceil(
@@ -1182,7 +1183,11 @@ pub fn sys_domain_wait(child: u64, status_ptr: u64, timeout_ns: u64) -> i64 {
         };
         if r != -1 || !again {
             azos_sched::scheduler::set_current_waits_child(false);
-            return r;
+            return if r == -1 && !cfg!(feature = "domain-wait-timeout-refused-canary") {
+                Status::TimedOut.to_syscall_ret()
+            } else {
+                r
+            };
         }
         crate::ushell::park_until(deadline.min(now.saturating_add(crate::ushell::ms_ticks(10))));
     }

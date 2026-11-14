@@ -63,6 +63,8 @@ invoke-desc-unused-canary = []
 ipc-send-badge-canary = []
 # Gate canary: a handle word past 32 bits is cut to its low half.
 handle-word-truncates-canary = []
+# Gate canary: `DOMAIN_WAIT` answers -1 for a child that has not ended.
+domain-wait-timeout-refused-canary = []
 # Gate canary (syscall-tests `domain_cap`): a Domain handle resolves by the Domain's slot alone.
 domain-cap-no-gen-check-canary = ["azos_sched/domain-cap-no-gen-check-canary"]
 # Gate canary (syscall-tests `domain_cap`): `SYS_STOP` does not ask the Domain handle for `WRITE`.

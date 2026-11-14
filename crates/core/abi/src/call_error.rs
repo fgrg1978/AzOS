@@ -222,8 +222,8 @@ family! {
 family! {
     /// Waiting for a task to end (`DOMAIN_WAIT`).
     WaitError {
-        /// The task has not ended yet, or not before the deadline (`-1`).
-        Pending = Refused,
+        /// The task has not ended yet, or not before the deadline (`TimedOut`).
+        Pending = TimedOut,
         /// Not a child of the caller, or already reaped (`NotChild`).
         NotHeld = NotChild,
         /// A stop request ended the wait (`Interrupted`).

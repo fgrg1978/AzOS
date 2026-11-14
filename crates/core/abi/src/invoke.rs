@@ -380,7 +380,8 @@ pub const fn join_words(lo: u64, hi: u64, bits: u32) -> u64 {
 /// Reap a finished child of the process: `w0` the child's task id (0: any),
 /// `w1` a `*mut i32` for its exit note (`exit_note::ExitNote`'s word; 0: none), `w2` how long to wait for it
 /// in nanoseconds (0: do not block; [`WAIT_FOREVER`]: no limit). Returns the
-/// child's task id; `-1` when it (or every child) has not finished in time;
+/// child's task id; `TimedOut` when it (or every child) has not finished in
+/// time (with `w2` 0: has not finished);
 /// `NotChild` for a task that is not a child of the caller or was reaped (and,
 /// waiting for any, when no child is left); `Interrupted` when the waiter is asked
 /// to stop. A waiting caller sleeps until a child's exit wakes it.

@@ -143,8 +143,8 @@ fn forget_child(pid: pid_t) {
 
 // ── wait ─────────────────────────────────────────────────────────────────────
 
-/// The domain's wait op, not blocking: the child's id, `-1` while it runs, or
-/// the status of a child that can never answer (`tid` 0: any child). The pid
+/// The domain's wait op, not blocking: the child's id, `TimedOut` while it
+/// runs, or the status of a child that can never answer (`tid` 0: any child). The pid
 /// table is this library's, so the word stays here.
 fn domain_wait(tid: u32, code: &mut i32) -> isize {
     use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_WAIT};

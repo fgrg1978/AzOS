@@ -293,12 +293,13 @@ pub enum WaitStep {
     Fail(isize),
 }
 
-/// The domain wait's `word` (the child's id, `-1` while it runs, else a
-/// status) as a step of `waitpid`, with `WNOHANG` or not.
+/// The domain wait's `word` (the child's id, `TimedOut` while it runs, else
+/// a status) as a step of `waitpid`, with `WNOHANG` or not.
 pub fn wait_step(word: isize, nohang: bool) -> WaitStep {
+    const RUNNING: isize = azos_abi::error::Status::TimedOut.to_syscall_ret() as isize;
     match word {
-        -1 if nohang => WaitStep::NotYet,
-        -1 => WaitStep::Again,
+        RUNNING if nohang => WaitStep::NotYet,
+        RUNNING => WaitStep::Again,
         w if w < 0 => WaitStep::Fail(w),
         w => WaitStep::Reaped(w as u32),
     }

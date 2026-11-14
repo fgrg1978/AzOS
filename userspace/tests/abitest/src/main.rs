@@ -176,6 +176,9 @@ fn self_tid() -> isize {
     sys::domain::self_id().map_or_else(|e| -(e.code() as isize), |t| t.raw() as isize)
 }
 
+/// The domain wait's word for a child that has not ended yet.
+const STILL_RUNNING: isize = -(sys::Status::TimedOut as isize);
+
 /// The domain's wait op as the kernel answers it, without blocking (the rows
 /// check its words): `tid` 0 is any child, a null `status` reaps without
 /// reading the code.
@@ -867,7 +870,7 @@ fn check_endpoint_exchange() {
     let mut got = -1isize;
     for _ in 0..2_000 {
         got = domain_wait(srv as u32, &mut status as *mut i32);
-        if got != -1 { break; }
+        if got != STILL_RUNNING { break; }
         sys::sleep(2);
     }
     expect_eq(b"waitpid(epsrv) returns its TID", got, srv);
@@ -2042,7 +2045,7 @@ fn storm_child(code: i32) -> (isize, isize, i32) {
         let mut deadline = Deadline::in_ms(20_000);
         while !deadline.expired() {
             got = domain_wait(pid as u32, &mut status as *mut i32);
-            if got != -1 { break; }
+            if got != STILL_RUNNING { break; }
             sys::sleep(1);
         }
     }
@@ -2187,7 +2190,7 @@ fn check_unreaped_children_are_kept() {
         let mut deadline = Deadline::in_ms(5_000);
         while !deadline.expired() {
             got = domain_wait(kid, &mut status as *mut i32);
-            if got != -1 { break; }
+            if got != STILL_RUNNING { break; }
             sys::sleep(1);
         }
         if got == kid as isize && status == 1 + (i % 100) as i32 {
@@ -3112,8 +3115,8 @@ fn check_spawn() {
         let mut deadline = Deadline::in_ms(20_000);
         while !deadline.expired() {
             got = domain_wait(child as u32, &mut status as *mut i32);
-            // -1 is "still running"; anything else is final.
-            if got != -1 { break; }
+            // `STILL_RUNNING` is not final; anything else is.
+            if got != STILL_RUNNING { break; }
             sys::sleep(1);
         }
         expect_eq(b"waitpid(spawned child) returns its TID", got, child);

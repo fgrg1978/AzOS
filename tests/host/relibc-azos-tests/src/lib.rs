@@ -161,17 +161,21 @@ mod tests {
 
     type Step = fn(isize, bool) -> WaitStep;
 
-    /// `waitpid` over the domain wait: a pid is a reap, `-1` is "not yet"
-    /// (0 under `WNOHANG`, ask again otherwise), and a status is a failure
-    /// whose errno is the status table's, never a pid.
+    /// `waitpid` over the domain wait: a pid is a reap, `TimedOut` is "not
+    /// yet" (0 under `WNOHANG`, ask again otherwise), and any other status is
+    /// a failure whose errno is the status table's, never a pid.
     fn check_wait_step(step: Step) -> Result<(), &'static str> {
         let not_child = azos_abi::error::Status::NotChild.to_syscall_ret() as isize;
         let interrupted = azos_abi::error::Status::Interrupted.to_syscall_ret() as isize;
+        let running = azos_abi::error::Status::TimedOut.to_syscall_ret() as isize;
         if step(42, false) != WaitStep::Reaped(42) || step(42, true) != WaitStep::Reaped(42) {
             return Err("a pid is a reap");
         }
-        if step(-1, true) != WaitStep::NotYet || step(-1, false) != WaitStep::Again {
-            return Err("-1 is not yet");
+        if step(running, true) != WaitStep::NotYet || step(running, false) != WaitStep::Again {
+            return Err("TimedOut is not yet");
+        }
+        if !matches!(step(-1, false), WaitStep::Fail(-1)) {
+            return Err("-1 is a refusal, not a child still running");
         }
         let errno = |s| match s {
             WaitStep::Fail(w) => Some(errno_of_native(w)),
