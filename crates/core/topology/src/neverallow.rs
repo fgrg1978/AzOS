@@ -36,7 +36,7 @@
 //! | `endpoint-grant-transfer-server-only` | a ring-3 row that does not serve a task-hosted endpoint holding a grant on it with `DELEGATE`: whoever holds `DUP` on an unbadged endpoint capability can mint any badge, so only the server may hold the unbadged right |
 //! | `record-objects-designated-rows` | a grant on one of the kernel's record objects (`MemObj klog.ring`, `klog.ack`, `klog.sec`) by any row but the one designated for it: the log sink (`LOGD.ELF`) for the record region and its page, the decision server (`DECISD.ELF`) and the rows of the auditor role for the security ring alone |
 //! | `keys-grant-masked` | a `keys` grant with no op mask, or with the session ops outside the SSH server and the login service |
-//! | `safety-read-driver-in-kernel` | a row the kernel reads a driver's placement from ([`placement::DRIVER_ROWS`](crate::placement::DRIVER_ROWS)) with `place = "ring3"`, when a safety decision reads that driver ([`placement::safety_read`](crate::placement::safety_read)). A rule about the row, not a grant: its refusal names no grant (kind 0) |
+//! | `safety-read-device-not-ring3` | a ring-3 row holding the registers or the line (`mmio.<selector>`, `irq.<selector>`) of a device whose driver a safety decision reads ([`placement::safety_read_device`](crate::placement::safety_read_device)) |
 //!
 //! # Exceptions
 //!
@@ -59,7 +59,7 @@
 
 use azos_abi::cap::{CapKind, CapPerms};
 
-use crate::placement::{self, Host};
+use crate::placement;
 use crate::types::{CapSpec, TaskSpec, Topology};
 
 /// What the topology is built for: the facts a rule may depend on besides the
@@ -82,10 +82,9 @@ pub struct NeverallowRefusal {
     pub rule: u8,
     /// Index of the row in the topology.
     pub row: u16,
-    /// [`CapKind::denial_code`] of the grant that matched; 0 for a rule about
-    /// the row, which matches no grant.
+    /// [`CapKind::denial_code`] of the grant that matched.
     pub kind: u8,
-    /// Index of the grant in the row (0 for a rule about the row).
+    /// Index of the grant in the row.
     pub grant: u16,
 }
 
@@ -188,16 +187,8 @@ pub struct Rule {
     pub always: bool,
     /// The rows that may break it anyway (see the module doc).
     pub exceptions: &'static [Exception],
-    breaks: Test,
-}
-
-/// What a rule looks at.
-#[derive(Clone, Copy)]
-enum Test {
     /// Does grant `c` of `row` break the rule (before exceptions)?
-    Grant(fn(&Env, &Topology<'_>, &TaskSpec<'_>, &CapSpec<'_>) -> bool),
-    /// Does `row` itself break it, whatever it holds? Takes no exception.
-    Row(fn(&Env, &Topology<'_>, &TaskSpec<'_>) -> bool),
+    breaks: fn(&Env, &Topology<'_>, &TaskSpec<'_>, &CapSpec<'_>) -> bool,
 }
 
 /// Is `c` an endpoint grant of the interface whose resources are named
@@ -357,13 +348,16 @@ fn record_objects_designated_rows(_: &Env, _t: &Topology<'_>, _: &TaskSpec<'_>, 
     c.kind == CapKind::MemObj && RECORD_OBJECTS.contains(&c.target.as_str()) && !cfg!(feature = "record-objects-any-row-canary")
 }
 
-/// A driver a safety decision reads runs in the kernel only: the row its
-/// placement is read from may not say ring 3 (a row that says nothing is
-/// ring 3, [`placement::PlaceSpec::DEFAULT`]). Which rows those are and which
-/// drivers are safety-read is compiled into the image, never read from the row.
-fn safety_read_driver_in_kernel(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>) -> bool {
-    row.place.host == Host::Ring3
-        && placement::row_driver(row.name.as_bytes()).is_some_and(placement::safety_read)
+/// A driver a safety decision reads runs in the kernel only, so no ring-3 row
+/// holds its device's registers or line. Which devices those are is compiled
+/// into the image from the safety-read list and the id files, never read from
+/// the row. A line or window named by number, not by selector, names no
+/// device here.
+fn safety_read_device_not_ring3(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    let t = c.target.as_str();
+    row.is_ring3()
+        && c.kind == CapKind::Device
+        && t.strip_prefix("mmio.").or_else(|| t.strip_prefix("irq.")).and_then(placement::safety_read_device).is_some()
         && !cfg!(feature = "safety-read-neverallow-canary")
 }
 
@@ -409,56 +403,56 @@ pub const RULES: [Rule; 12] = [
                          thing that may drive it",
             },
         ],
-        breaks: Test::Grant(actuation_outside_actuation_row),
+        breaks: actuation_outside_actuation_row,
     },
     Rule {
         id: "desktop-grants-no-motor",
         text: "no row of a USE_DESKTOP image holds a motor",
         always: false,
         exceptions: &[],
-        breaks: Test::Grant(desktop_grants_no_motor),
+        breaks: desktop_grants_no_motor,
     },
     Rule {
         id: "names-import-and-service-export",
         text: "no row both imports names from the name server and serves an endpoint or registers a driver",
         always: false,
         exceptions: &[],
-        breaks: Test::Grant(names_import_and_service_export),
+        breaks: names_import_and_service_export,
     },
     Rule {
         id: "actuation-grant-not-transferable",
         text: "no motor, PWM, GPIO or buzzer grant carries TRANSFER (transfer = true, or perm \"t\")",
         always: false,
         exceptions: &[],
-        breaks: Test::Grant(actuation_grant_not_transferable),
+        breaks: actuation_grant_not_transferable,
     },
     Rule {
         id: "proxy-endpoint-not-realtime",
         text: "no row with a real-time reservation or class holds a grant on a proxy endpoint",
         always: false,
         exceptions: &[],
-        breaks: Test::Grant(proxy_endpoint_not_realtime),
+        breaks: proxy_endpoint_not_realtime,
     },
     Rule {
         id: "proxy-endpoint-served-by-rpcsrv-only",
         text: "no row but RPCSRV.ELF serves a proxy endpoint",
         always: false,
         exceptions: &[],
-        breaks: Test::Grant(proxy_endpoint_served_by_rpcsrv_only),
+        breaks: proxy_endpoint_served_by_rpcsrv_only,
     },
     Rule {
         id: "msi-slot-one-device",
         text: "no two rows that hold the same msi.<k> slot drive different devices (mmio.<selector> and ioport.* grants)",
         always: true,
         exceptions: &[],
-        breaks: Test::Grant(msi_slot_one_device),
+        breaks: msi_slot_one_device,
     },
     Rule {
         id: "msi-grant-not-transferable",
         text: "no msi.<k> grant carries TRANSFER or DUP, nor does any device register grant (mmio.*, ioport.*) while a row holds an msi.<k>",
         always: true,
         exceptions: &[],
-        breaks: Test::Grant(msi_grant_not_transferable),
+        breaks: msi_grant_not_transferable,
     },
     Rule {
         id: "endpoint-grant-transfer-server-only",
@@ -501,21 +495,21 @@ pub const RULES: [Rule; 12] = [
                 reason: "the tool derives the badged copy the audio server tells its streams apart by",
             },
         ],
-        breaks: Test::Grant(endpoint_grant_transfer_server_only),
+        breaks: endpoint_grant_transfer_server_only,
     },
     Rule {
         id: "keys-grant-masked",
         text: "no row holds `keys` with every op (no ops mask); login_report and login_grant, which start a session as any listed user, are the SSH server's alone, and login_drop the SSH server's and the login service's",
         always: false,
         exceptions: &[],
-        breaks: Test::Grant(keys_grant_masked),
+        breaks: keys_grant_masked,
     },
     Rule {
-        id: "safety-read-driver-in-kernel",
-        text: "no row the kernel reads a driver's placement from says place = \"ring3\" for a driver a safety decision reads (`# safety-read:` in config/subsys/Kconfig.drivers)",
+        id: "safety-read-device-not-ring3",
+        text: "no ring-3 row holds the registers or the line (mmio.<selector>, irq.<selector>) of a device whose driver a safety decision reads (`# safety-read:` in config/subsys/Kconfig.drivers)",
         always: true,
         exceptions: &[],
-        breaks: Test::Row(safety_read_driver_in_kernel),
+        breaks: safety_read_device_not_ring3,
     },
     Rule {
         id: "record-objects-designated-rows",
@@ -571,17 +565,8 @@ fn check_where(t: &Topology<'_>, env: &Env, wanted: impl Fn(&Rule) -> bool) -> R
     }
     for (ri, rule) in RULES.iter().enumerate().filter(|(_, r)| wanted(r)) {
         for (row_i, row) in t.tasks().iter().enumerate() {
-            let breaks = match rule.breaks {
-                Test::Grant(f) => f,
-                Test::Row(f) => {
-                    if f(env, t, row) {
-                        return Err(NeverallowRefusal { rule: ri as u8, row: row_i as u16, kind: 0, grant: 0 });
-                    }
-                    continue;
-                }
-            };
             for (grant, c) in t.caps_of(row).iter().enumerate() {
-                if breaks(env, t, row, c) && !rule.exceptions.iter().any(|e| e.excuses(row, c)) {
+                if (rule.breaks)(env, t, row, c) && !rule.exceptions.iter().any(|e| e.excuses(row, c)) {
                     return Err(NeverallowRefusal {
                         rule: ri as u8,
                         row: row_i as u16,

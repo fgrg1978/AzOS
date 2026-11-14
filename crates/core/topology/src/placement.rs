@@ -75,23 +75,17 @@ pub struct DriverRow {
 
 /// The piezo buzzer (`DRV_BUZZER_PLACEMENT`).
 pub const BUZZER: DriverRow = DriverRow { driver: "BUZZER", row: crate::builder::TASK_BUZZDRV_IMAGE };
-/// The INA219 power monitor (`DRV_INA219_PLACEMENT`).
-pub const INA219: DriverRow = DriverRow { driver: "INA219", row: crate::builder::TASK_INADRV_IMAGE };
-/// Host test hook: a row that names the first safety-read driver, so a test
-/// can declare the placement the `neverallow` rule and [`Elastic`] refuse.
-#[cfg(feature = "safety-read-test-row")]
-pub const SAFETY_TEST_ROW: DriverRow = DriverRow { driver: SAFETY_READ[0], row: b"SAFETEST.ELF" };
 
-/// Every row whose `place` the kernel reads.
-#[cfg(not(feature = "safety-read-test-row"))]
-pub const DRIVER_ROWS: &[DriverRow] = &[BUZZER, INA219];
-/// Every row whose `place` the kernel reads, and the test hook's.
-#[cfg(feature = "safety-read-test-row")]
-pub const DRIVER_ROWS: &[DriverRow] = &[BUZZER, INA219, SAFETY_TEST_ROW];
-
-/// The driver whose placement row is called `row`.
-pub fn row_driver(row: &[u8]) -> Option<&'static str> {
-    DRIVER_ROWS.iter().find(|d| d.row == row).map(|d| d.driver)
+/// The driver a safety decision reads whose device the hardware-bus selector
+/// `selector` (`dt:<compatible>`, `pci:<v>:<d>`, `virtio:<id>`) names, by
+/// [`SAFETY_READ_IDS`]; `None` for any other device and for text that is no
+/// selector.
+pub fn safety_read_device(selector: &str) -> Option<&'static str> {
+    let p = azos_hwbus::Pattern::parse(selector)?;
+    SAFETY_READ_IDS
+        .iter()
+        .find(|(s, _)| azos_hwbus::Pattern::parse(s).is_some_and(|q| q.overlaps(&p)))
+        .map(|&(_, driver)| driver)
 }
 
 /// Where a driver runs.

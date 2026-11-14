@@ -1547,6 +1547,7 @@ def test_the_safety_read_list_has_one_home_and_every_entry_a_reason() -> None:
 
         assert "belongs in" in refused(good, "# safety-read: STRAY  read by nothing here\n")
         assert "<what reads it>" in refused(good + "# safety-read: LONELY\n")
+        assert "<what reads it>" in refused(good + "# safety-read: LONELY hwbus=uart\n")
         assert "listed twice" in refused(good + "# safety-read: WDT  again\n")
         assert "lists no" in refused(good.replace("# safety-read:", "# was:"))
         assert refused(good) == ""

@@ -489,7 +489,7 @@ def _load_tags():
 # CONFIG_<symbol> -> cargo feature for FOO=y.
 KCONFIG_TO_CARGO_FEATURE = _load_tags()
 
-# The `# safety-read: <NAME> <what reads it>` lines: the closed list of drivers
+# The `# safety-read: <NAME> [hwbus=...] <what reads it>` lines: the closed list of drivers
 # a safety decision reads, never placed in ring 3. They live in this one file;
 # crates/core/topology/build.rs reads the same lines for the signed topology's
 # `neverallow` rule and the placement controller.
@@ -515,9 +515,10 @@ def parse_safety_read(root: str = REPO_ROOT) -> list[str]:
                 where = f"kconfig_to_cargo: {rel}:{no}: "
                 if os.path.abspath(path) != os.path.abspath(home):
                     raise SystemExit(where + f"a safety-read line belongs in {SAFETY_READ_FILE}")
-                name, why = m.group(1), m.group(2)
+                name, why = m.group(1), re.sub(r"^hwbus=\S*\s*", "", m.group(2))
                 if not re.fullmatch(r"[A-Z][A-Z0-9_]*", name) or not why:
-                    raise SystemExit(where + "a safety-read line is `# safety-read: <NAME> <what reads it>`")
+                    raise SystemExit(where + "a safety-read line is "
+                                     "`# safety-read: <NAME> [hwbus=<driver>,...] <what reads it>`")
                 if name in names:
                     raise SystemExit(where + f"{name} is listed twice")
                 names.append(name)

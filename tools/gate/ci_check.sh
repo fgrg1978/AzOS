@@ -15888,8 +15888,8 @@ host_job host_canary_row "ring-3: msi register scope canary" topology-tests msi-
     a_device_register_grant_is_not_transferable_while_any_row_holds_a_slot
 # The closed safety rule on the signed topology and in the placement
 # controller (the list: `# safety-read:` in config/subsys/Kconfig.drivers).
-host_job host_canary_row "ring-3: safety-read row canary" topology-tests safety-read-neverallow-canary \
-    a_safety_read_drivers_row_never_places_it_in_ring3
+host_job host_canary_row "ring-3: safety-read window canary" topology-tests safety-read-neverallow-canary \
+    a_ring3_row_holds_no_window_of_a_safety_read_device
 host_job host_canary_row "placement: safety-read move canary" topology-tests placement-safety-read-canary \
     a_safety_read_driver_is_never_moved_by_the_controller
 host_job host_canary_row "ring-3: endpoint transfer canary" topology-tests endpoint-transfer-canary \
@@ -16720,7 +16720,7 @@ elif echo "$na_out" | qgrep -qE "^error(\[E[0-9]+\]|: could not compile)"; then
     bad; echo "      did not compile:"; echo "$na_out" | grep -m3 -E "^error" | sed 's/^/        /'
 else
     na_failed="$(echo "$na_out" | sed -n 's/^test \([a-z0-9_:]*\) \.\.\. FAILED$/\1/p' | sort | tr '\n' ' ')"
-    if [ "$na_failed" = "exports_tests::a_proxy_endpoint_is_called_by_ordinary_rows_and_served_by_rpcsrv_only msi_slot_tests::a_device_register_grant_is_not_transferable_while_any_row_holds_a_slot msi_slot_tests::admission_with_the_option_off_applies_the_always_rules_only msi_slot_tests::an_msi_slot_cannot_be_handed_on_and_its_rules_hold_with_the_option_off msi_slot_tests::two_rows_of_one_msi_slot_drive_one_device neverallow_tests::a_desktop_image_grants_no_motor neverallow_tests::a_keys_grant_is_masked_and_the_session_ops_are_the_ssh_servers neverallow_tests::admission_check_refuses_a_row_a_rule_forbids neverallow_tests::an_exception_covers_its_rule_its_row_and_its_grants_only neverallow_tests::each_rule_refuses_its_grant neverallow_tests::only_the_server_of_an_endpoint_holds_it_with_delegate neverallow_tests::the_listed_rows_hold_only_their_own_actuators neverallow_tests::the_record_objects_go_to_their_designated_rows_only safety_read_row_tests::a_safety_read_drivers_row_never_places_it_in_ring3 " ]; then
+    if [ "$na_failed" = "exports_tests::a_proxy_endpoint_is_called_by_ordinary_rows_and_served_by_rpcsrv_only msi_slot_tests::a_device_register_grant_is_not_transferable_while_any_row_holds_a_slot msi_slot_tests::admission_with_the_option_off_applies_the_always_rules_only msi_slot_tests::an_msi_slot_cannot_be_handed_on_and_its_rules_hold_with_the_option_off msi_slot_tests::two_rows_of_one_msi_slot_drive_one_device neverallow_tests::a_desktop_image_grants_no_motor neverallow_tests::a_keys_grant_is_masked_and_the_session_ops_are_the_ssh_servers neverallow_tests::admission_check_refuses_a_row_a_rule_forbids neverallow_tests::an_exception_covers_its_rule_its_row_and_its_grants_only neverallow_tests::each_rule_refuses_its_grant neverallow_tests::only_the_server_of_an_endpoint_holds_it_with_delegate neverallow_tests::the_listed_rows_hold_only_their_own_actuators neverallow_tests::the_record_objects_go_to_their_designated_rows_only safety_read_window_tests::a_ring3_row_holds_no_window_of_a_safety_read_device " ]; then
         ok
     else
         bad; echo "      expected exactly the refusal tests to fail, got: ${na_failed:-none}"; ci_debug_dump "topology-neverallow" "$na_out"

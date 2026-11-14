@@ -692,32 +692,35 @@ endmenu # CAN bus
 #
 # Closed rule: a driver a safety decision reads never goes to ring 3, so it
 # has no choice here and always runs in the kernel. The list is the
-# `safety-read:` lines below, one per driver (its DRV_<NAME> name, then what
-# reads it), and nowhere else. Three places read it:
-# tools/build/kconfig_to_cargo.py (refuses a .config that sets
-# DRV_<NAME>_PLACEMENT_RING3 for one), the `neverallow` rule
-# `safety-read-driver-in-kernel` (refuses a signed row that places one in
-# ring 3) and `azos_topology::placement::Elastic` (never moves one); the last
-# two through crates/core/topology/build.rs. A driver joins the list only by a
+# `safety-read:` lines below, one per driver (its DRV_<NAME> name, the
+# hardware-bus drivers of crates/drivers/*/hwbus.ids that drive its devices
+# as `hwbus=<driver>,...` where it has any, then what reads it), and nowhere
+# else. Three places read it: tools/build/kconfig_to_cargo.py (refuses a
+# .config that sets DRV_<NAME>_PLACEMENT_RING3 for one), the `neverallow`
+# rule `safety-read-device-not-ring3` (refuses a signed ring-3 row that holds
+# the registers or the line of one's device) and
+# `azos_topology::placement::Elastic` (never moves one); the last two through
+# crates/core/topology/build.rs. A driver without `hwbus=` sits on a bus
+# another listed driver owns (motor, ESC, RC, IMU, rangefinder, ADS1115). A driver joins the list only by a
 # reviewed change to this file. Drivers of Linux origin always run in ring 3
 # (none is in the tree yet).
 #
-# safety-read: CLINT        interrupt controller
-# safety-read: PLIC         interrupt controller
-# safety-read: WDT          the watchdog
-# safety-read: PWM          actuation gate, rt_motor, flight control
-# safety-read: GPIO         actuation gate, e-stop pin
+# safety-read: CLINT        hwbus=intc  interrupt controller
+# safety-read: PLIC         hwbus=intc  interrupt controller
+# safety-read: WDT          hwbus=wdt,pm-wdt  the watchdog
+# safety-read: PWM          hwbus=pwm  actuation gate, rt_motor, flight control
+# safety-read: GPIO         hwbus=gpio  actuation gate, e-stop pin
 # safety-read: MOTOR        actuation gate, rt_motor
 # safety-read: MOTOR_PID    rt_motor
 # safety-read: ESC          flight control
 # safety-read: RC           flight failsafe
-# safety-read: I2C          the IMU's bus: attitude, imu_valid
+# safety-read: I2C          hwbus=i2c,i2c-lpss-spt,i2c-lpss-cnl  the IMU's bus: attitude, imu_valid
 # safety-read: IMU          attitude, imu_valid
 # safety-read: RANGEFINDER  obstacle check
 # safety-read: ADS1115      battery check
-# safety-read: UART         console, panic path
-# safety-read: VIRTIO_BLK   e-stop latch replay, crash log
-# safety-read: MMC          e-stop latch replay, crash log
+# safety-read: UART         hwbus=uart  console, panic path
+# safety-read: VIRTIO_BLK   hwbus=virtio-blk  e-stop latch replay, crash log
+# safety-read: MMC          hwbus=dw-mshc  e-stop latch replay, crash log
 
 config DRV_RING3_DEFAULT
     bool "Place drivers that support it in ring 3 by default"

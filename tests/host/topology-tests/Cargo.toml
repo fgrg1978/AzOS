@@ -190,7 +190,7 @@ neverallow-always-canary = ["azos_topology/neverallow-always-canary"]
 placement-norecord-canary = ["azos_topology/placement-norecord-canary"]
 # The placement controller moves a driver a safety decision reads.
 placement-safety-read-canary = ["azos_topology/placement-safety-read-canary"]
-# The `safety-read-driver-in-kernel` rule finds nothing.
+# The `safety-read-device-not-ring3` rule finds nothing.
 safety-read-neverallow-canary = ["azos_topology/safety-read-neverallow-canary"]
 
 [dependencies]
@@ -231,10 +231,6 @@ azos_sync = { path = "shims/sync", package = "topology_seed_test_sync" }
 azos_sched = { path = "shims/sched", package = "topology_seed_test_sched" }
 topology_seed_test_drivers = { path = "shims/drivers" }
 [dev-dependencies]
-# `safety-read-test-row`: a placement row of a safety-read driver, for the
-# tests of the rules that refuse to place it in ring 3. A dev-dependency, so
-# the bins (`topo_emit`, `topo_neverallow`) are built without it.
-azos_topology = { path = "../../../crates/core/topology", features = ["safety-read-test-row"] }
 # Signs the emitted topology in `signed_topology_tests` (the same crate the
 # kernel verifies with, already in the lock through azos_crypto).
 ed25519-dalek = { version = "2", default-features = false }

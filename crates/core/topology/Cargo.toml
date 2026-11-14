@@ -35,13 +35,9 @@ placement-norecord-canary = []
 # `a_safety_read_driver_is_never_moved_by_the_controller` must go red.
 placement-safety-read-canary = []
 # Gate canary, never in a real build: the `neverallow` rule
-# `safety-read-driver-in-kernel` finds nothing
-# (`a_safety_read_drivers_row_never_places_it_in_ring3` must go red).
+# `safety-read-device-not-ring3` finds nothing
+# (`a_ring3_row_holds_no_window_of_a_safety_read_device` must go red).
 safety-read-neverallow-canary = []
-# Host test hook, never in a real build: `placement::DRIVER_ROWS` also names
-# `SAFETEST.ELF` as the placement row of the first safety-read driver, so the
-# host tests can declare the placement the rules refuse.
-safety-read-test-row = []
 # The release-key policy `build.rs` includes from azos_ota (`release_key.rs`); the host
 # suite of the policy is tests/host/ota-tests.
 update-canary-release-key = []
