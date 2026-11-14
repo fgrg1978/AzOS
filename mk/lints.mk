@@ -215,9 +215,11 @@ size-update-microvm: size-kernel-microvm
 	@$(PYTHON) tools/lint/size_budget.py --report $(SIZE_MV_LABELS)
 	@$(PYTHON) tools/lint/size_budget.py --update --reason "$(REASON)" $(SIZE_MV_LABELS)
 
-# The native-not-Unix ratchets (tools/lint/native_not_unix.py): the symbol denylist reads the
-# USERLAND_NATIVE kernel of each ISA. x86_64 and aarch64 are the microvm size cells above;
-# riscv64 is built here from its microvm defconfig the way size-kernel builds the dev cell.
+# The native-not-Unix ratchets (tools/lint/native_not_unix.py): the symbol and data denylist
+# reads the USERLAND_NATIVE kernel of each ISA. x86_64 and aarch64 are the microvm size cells
+# above; riscv64 is built here from its microvm defconfig the way size-kernel builds the dev
+# cell. The dev cell itself (size-kernel: LINUX_ABI and PERSONALITY_FOREIGN on) is the control:
+# every marker must find its symbols there.
 NATIVE_RV_DEFCONFIG := config/defconfigs/microvm-sbc-riscv64-dev+qemu.config
 NATIVE_RV_KCONFIG   := $(OUT_BUILD)/native-riscv64.config
 NATIVE_RV_DIR       := $(AZOS_OUT)/target/native-riscv64
@@ -238,9 +240,9 @@ native-kernel-riscv64: $(NATIVE_RV_KCONFIG)
 	    $${isa:+--config "$$isa"} $$(python3 tools/build/kconfig_to_cargo.py $(NATIVE_RV_KCONFIG))
 	@$(MAKE) --no-print-directory prune
 
-native-not-unix: size-kernel-microvm native-kernel-riscv64
+native-not-unix: size-kernel-microvm native-kernel-riscv64 size-kernel
 	@$(PYTHON) tools/lint/native_not_unix.py --self-test
-	@$(PYTHON) tools/lint/native_not_unix.py riscv64=$(NATIVE_RV_ELF) x86_64=$(SIZE_MV_ELF_x86_64) aarch64=$(SIZE_MV_ELF_aarch64)
+	@$(PYTHON) tools/lint/native_not_unix.py --require-elf riscv64=$(NATIVE_RV_ELF) x86_64=$(SIZE_MV_ELF_x86_64) aarch64=$(SIZE_MV_ELF_aarch64) control=$(SIZE_ELF)
 
 # RustSec advisories against the snapshot in third_party/advisory-db (tools/lint/advisories.sh).
 .PHONY: advisories advisories-update

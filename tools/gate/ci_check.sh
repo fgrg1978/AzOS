@@ -3131,6 +3131,21 @@ size_microvm_row() {
     fi
 }
 ci_row "size budget: microvm" size_microvm_row
+# The native kernels carry no personality (`make native-not-unix`: the microvm
+# cells above and riscv64's, against tools/lint/native_not_unix.tsv): no signal
+# tables, no fork copy, no foreign family, no devfs, by symbol and by data
+# bytes; the robot dev cell (LINUX_ABI and PERSONALITY_FOREIGN on) shows every
+# marker, so a 0 is the code's absence.
+native_not_unix_row() {
+    local out
+    printf "  %-26s" "native: not unix..."
+    if out="$(make native-not-unix 2>&1)"; then
+        ok
+    else
+        bad; printf '%s\n' "$out" | grep -E "native_not_unix|^  |^error|\*\*\*" | sed -n 1,12p | sed 's/^/      /'
+    fi
+}
+ci_row "native: not unix" native_not_unix_row
 
 # No forced recompile here any more. This line used to `touch` every .rs file
 # under the kernel source roots because "rustc only emits warnings when it

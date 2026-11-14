@@ -2,29 +2,32 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Baseline of tools/lint/native_not_unix.py. Counts may only fall; after a fall,
 # `python3 tools/lint/native_not_unix.py --update [isa=ELF ...]` locks it in.
-# kind	key	key	count   (sym: isa, symbol marker | src: file, rule | isize: libsys, count)
-sym	aarch64	devfs	34
+# kind	key	key	count   (sym: isa, symbol marker | bss: isa, bytes | src: file, rule | isize: libsys, count)
+bss	aarch64	0
+sym	aarch64	devfs	0
+sym	aarch64	fork_copy	0
 sym	aarch64	fork_regions_to_child	0
 sym	aarch64	linux::	0
-sym	aarch64	natfork	9
 sym	aarch64	sched::foreign	0
-sym	aarch64	signal_state	27
-sym	aarch64	sys_fork	1
+sym	aarch64	signal_state	0
+sym	aarch64	sys_fork	0
 sym	aarch64	write_linux_stack	0
-sym	riscv64	devfs	34
+bss	riscv64	0
+sym	riscv64	devfs	0
+sym	riscv64	fork_copy	0
 sym	riscv64	fork_regions_to_child	0
 sym	riscv64	linux::	0
-sym	riscv64	natfork	4
 sym	riscv64	sched::foreign	0
-sym	riscv64	signal_state	29
+sym	riscv64	signal_state	0
 sym	riscv64	sys_fork	0
 sym	riscv64	write_linux_stack	0
-sym	x86_64	devfs	34
+bss	x86_64	0
+sym	x86_64	devfs	0
+sym	x86_64	fork_copy	0
 sym	x86_64	fork_regions_to_child	0
 sym	x86_64	linux::	0
-sym	x86_64	natfork	3
 sym	x86_64	sched::foreign	0
-sym	x86_64	signal_state	25
+sym	x86_64	signal_state	0
 sym	x86_64	sys_fork	0
 sym	x86_64	write_linux_stack	0
 src	Documentation/sdk.md	doc_claim	1
