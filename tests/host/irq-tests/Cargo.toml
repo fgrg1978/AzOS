@@ -1,0 +1,25 @@
+[package]
+name = "azos_irq_tests"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "Host-side tests for the interrupt controller contract and the ring-3 line table (crates/core/irq) on a fake controller. Excluded from the kernel workspace. Run with: cd tests/host/irq-tests && cargo test --release"
+
+# Its own workspace root, like the other host-test crates.
+[workspace]
+
+[dependencies]
+# The real crate (crates/core/irq) over the sync stand-in: its own source,
+# only its dependencies differ.
+azos_irq = { path = "shims/irq", package = "irq_test_irq" }
+
+[features]
+# Canary (`a_throttle_masks_an_idle_line_on_the_chip`): the throttle holds an idle line without masking it.
+irq-throttle-no-mask-canary = ["azos_irq/irq-throttle-no-mask-canary"]
+# Canary (`a_held_line_stays_masked_at_its_ack`): an ACK unmasks a line whose owner's budget is spent.
+irq-ack-ignores-budget-canary = ["azos_irq/irq-ack-ignores-budget-canary"]
+# Canary (`a_line_another_task_binds_is_busy`): a bind takes a line another task holds.
+irq-store-takes-busy-canary = ["azos_irq/irq-store-takes-busy-canary"]
+# Canary (`a_moved_line_records_the_cpu_the_chip_chose`): a move records the CPU asked for, not the one the chip routed to.
+irq-move-records-asked-canary = ["azos_irq/irq-move-records-asked-canary"]

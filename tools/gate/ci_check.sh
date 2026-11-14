@@ -12863,7 +12863,7 @@ HOST_SUITES="flight-sim regression-tests ota-tests sched-policy-tests scsi-tests
          drv-api-tests
          cam-ring-tests dtb-tests aead-link-tests
          cap-tests vmmd-tests hv-tests
-         ipc-fast-tests ipc-tests sched-wake-tests
+         ipc-fast-tests ipc-tests irq-tests sched-wake-tests
          fs-tests arch-tests drivers-tests mm-tests libsys-tests behavior-tests
          net-tests seccomp-tests syscall-tests trap-tests sync-tests flight-tests
          shell-tests sh-tests term-tests input-tests inputd-tests audiod-tests names-tests coreutils-tests devif-tests devhost-tests panic-policy-tests energy-tests thermal-tests power-tests linux-abi-tests linux-rt-tests personality-tests ualloc-tests
@@ -15777,6 +15777,17 @@ host_job host_cfg_canary_row "pkg: receipt signer canary" pkg-tests on receipt-p
     receipt_package_names_its_signer_and_writer_as_the_symbol_says
 host_job host_cfg_canary_row "pkg: receipt provenance off canary" pkg-tests off receipt-package-leak-canary \
     receipt_package_names_its_signer_and_writer_as_the_symbol_says
+# The interrupt controller contract and the ring-3 line table (crates/core/irq) on
+# its fake chip: the budget's mask, the ACK of a held line, the bind of a taken
+# line, and the hotplug move each turn their row red.
+host_job host_canary_row "irq: throttle masks an idle line canary" irq-tests irq-throttle-no-mask-canary \
+    a_throttle_masks_an_idle_line_on_the_chip
+host_job host_canary_row "irq: held line ACK canary" irq-tests irq-ack-ignores-budget-canary \
+    a_held_line_stays_masked_at_its_ack
+host_job host_canary_row "irq: bind of a taken line canary" irq-tests irq-store-takes-busy-canary \
+    a_line_another_task_binds_is_busy
+host_job host_canary_row "irq: move records the chip's CPU canary" irq-tests irq-move-records-asked-canary \
+    a_moved_line_records_the_cpu_the_chip_chose
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back
