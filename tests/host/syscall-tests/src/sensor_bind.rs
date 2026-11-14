@@ -5,7 +5,7 @@
 // shims and builds only with `use-robot`; this file also builds without it, so
 // the generic image's answer is asserted by the real `SensorServer`:
 //
-//     cargo test --release --no-default-features --features virtio-snd,linux-abi,board-io a_vdso_bind
+//     cargo test --release --no-default-features --features virtio-snd,personality-linux,board-io a_vdso_bind
 
 use super::harness::serial;
 use crate::khost::Caller;

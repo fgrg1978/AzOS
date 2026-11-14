@@ -215,7 +215,7 @@ fn an_alert_needs_write_on_the_domain_handle() {
 }
 
 /// `DOMAIN_CHILD_CAP` asked by the running task for `tid`.
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-linux")]
 fn ask_child_cap(tid: u32) -> i64 {
     let mut out = SyscallOut::new();
     sys_invoke(
@@ -234,7 +234,7 @@ fn ask_child_cap(tid: u32) -> i64 {
 /// that is not its child, or is in its own Domain, is `NoTask`; the handle is
 /// then like any other, and asking again is `Denied`, while it is held and
 /// after it is closed. Canary `child-cap-remint-canary` mints again: red.
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-linux")]
 #[test]
 fn a_linux_parent_is_given_its_childs_handle_once() {
     let _g = serial();
@@ -262,7 +262,7 @@ fn a_linux_parent_is_given_its_childs_handle_once() {
 /// child:** the op is `Invalid` for it, as in a build without the
 /// personality, before the task id is looked at. Canary
 /// `child-cap-any-caller-canary` serves every caller: red.
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-linux")]
 #[test]
 fn a_native_task_is_refused_a_childs_handle() {
     let _g = serial();
@@ -279,7 +279,7 @@ fn a_native_task_is_refused_a_childs_handle() {
 /// only the task's parent is, so a child's narrowing of its own children is
 /// not undone from above. Canary `child-cap-ancestry-canary` serves any
 /// ancestor: red.
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-linux")]
 #[test]
 fn a_grandparent_without_a_handle_is_refused_one() {
     let _g = serial();
@@ -298,7 +298,7 @@ fn a_grandparent_without_a_handle_is_refused_one() {
 /// handle closed, is not given a `READ | WRITE` one:** the spawn's mint was
 /// the relationship's one handle. Canary `spawn-mint-unclaimed-canary` leaves
 /// the spawn's mint unmarked: red.
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-linux")]
 #[test]
 fn a_read_watcher_is_refused_a_read_write_handle() {
     let _g = serial();
@@ -322,7 +322,7 @@ fn a_read_watcher_is_refused_a_read_write_handle() {
 /// **A native thread that registered a foreign entry (the ring-3 runtime
 /// hosting a program) is given its child's handle, as a Linux task is.**
 /// Canary `child-cap-linux-only-canary` asks the Linux tag alone: red.
-#[cfg(all(feature = "linux-abi", feature = "personality-foreign"))]
+#[cfg(all(feature = "personality-linux", feature = "personality-foreign"))]
 #[test]
 fn a_foreign_runtime_thread_is_given_its_childs_handle() {
     let _g = serial();
@@ -340,7 +340,7 @@ fn a_foreign_runtime_thread_is_given_its_childs_handle() {
 /// `DOMAIN_CHILD_CAP` is not an op of the build (`Invalid`), though the task
 /// asking is the child's parent and looks like a Linux task. Canary
 /// `domain-child-cap-canary` serves it anyway and the test goes red.
-#[cfg(not(feature = "linux-abi"))]
+#[cfg(not(feature = "personality-linux"))]
 #[test]
 fn without_the_personality_a_domain_handle_comes_only_from_a_spawn() {
     let _g = serial();
@@ -532,7 +532,7 @@ fn a_give_up_names_the_dead_childs_domain_by_its_handle() {
 /// `DOMAIN_CHILD_CAP` gives the parent a handle to the Domain the child ran
 /// in while its notice waits, and the wait on that handle reaps it; a task
 /// whose notice is another parent's is `NoTask`.
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-linux")]
 #[test]
 fn an_ended_forked_child_is_waited_on_by_a_child_handle() {
     let _g = serial();

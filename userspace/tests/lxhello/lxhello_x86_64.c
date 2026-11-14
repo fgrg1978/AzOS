@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //
 // lxhello for x86_64: a static Linux x86-64 binary for the ring-3 Linux
-// runtime (Kconfig LINUX_RUNTIME, `userspace/services/lxrt`).
+// runtime (Kconfig PERSONALITY_LINUX_RUNTIME, `userspace/services/lxrt`).
 //
 // `lxhello.c` is written in the asm-generic syscall table (riscv64, aarch64);
 // Linux's x86-64 ABI is another one (its own numbers, `syscall` with the

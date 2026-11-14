@@ -31,7 +31,7 @@ pub struct St {
     pub dispatch_ret: i64,
     pub dispatches: Vec<(u64, bool)>,
     pub exec: Option<u64>,
-    #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+    #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
     pub work: bool,
     pub trace: bool,
     pub probe: Option<u64>,
@@ -64,7 +64,7 @@ impl St {
             dispatch_ret: 1000,
             dispatches: Vec::new(),
             exec: None,
-            #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+            #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
             work: false,
             trace: false,
             probe: None,
@@ -214,11 +214,11 @@ impl<F: Frame> SyscallServices<F> for Fake {
         log(format!("exec_enter {ctx:#x}"));
         ctx
     }
-    #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+    #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
     fn return_work_pending() -> bool {
         with(|s| s.work)
     }
-    #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+    #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
     fn return_work(_frame: &mut F) {
         log("return_work");
     }

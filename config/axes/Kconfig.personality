@@ -243,7 +243,7 @@ choice
       Which userland the image carries. The in-kernel recovery console is
       in every choice, so a boot that cannot start the console program, or
       that is in safe mode, ends at the recovery prompt whichever is chosen.
-      The choice sets defaults: a value set by hand (LINUX_ABI, BUSYBOX,
+      The choice sets defaults: a value set by hand (PERSONALITY_LINUX, BUSYBOX,
       CONSOLE_PROGRAM) wins over it.
 
       Defaults per preset, and why:
@@ -270,7 +270,7 @@ choice
         bool "Native: our shell and tools, no Linux personality"
         help
           The native userland (sh, toolbox, the family tools, built against
-          the SDK) and nothing Linux: LINUX_ABI, the ring-3 Linux runtime
+          the SDK) and nothing Linux: PERSONALITY_LINUX, the ring-3 Linux runtime
           and BusyBox are off by default, so no Linux code is compiled and
           the system volume carries no BUSYBOX.ELF. The console program is
           the native shell. The way to bring ported programs in is the
@@ -282,7 +282,7 @@ choice
         depends on !HWCLASS_EMBEDDED
         help
           BusyBox is the console program: its ash runs as `sh` through the
-          Linux personality (LINUX_ABI; on x86_64 the ring-3 runtime), and
+          Linux personality (PERSONALITY_LINUX; on x86_64 the ring-3 runtime), and
           BUSYBOX.ELF is on the system volume. The native shell session is
           not the console (except on x86_64, below). Choosing it is the by-hand opt-in to GPL-2.0-only
           code (USERSPACE_GPL turns on with it in any build type; see its
@@ -310,8 +310,8 @@ endchoice
 
 config USERSPACE_GPL
     bool "Allow third-party GPL userspace programs (e.g. BusyBox)"
-    default y if LINUX_ABI && USERLAND_LINUX
-    default y if BUILD_TYPE_DEV && LINUX_ABI
+    default y if PERSONALITY_LINUX && USERLAND_LINUX
+    default y if BUILD_TYPE_DEV && PERSONALITY_LINUX
     help
       LICENCE NOTE: with this on, a volume that carries a program below is a
       distribution of that program, GPL-2.0-only, not of the kernel's
@@ -328,7 +328,7 @@ config USERSPACE_GPL
 config BUSYBOX
     bool "BusyBox (static, run through the Linux personality)"
     default y if BUILD_TYPE_DEV || USERLAND_LINUX
-    depends on USERSPACE_GPL && LINUX_ABI && (!ARCH_X86_64 || LINUX_RUNTIME)
+    depends on USERSPACE_GPL && PERSONALITY_LINUX && (!ARCH_X86_64 || PERSONALITY_LINUX_RUNTIME)
     help
       BusyBox on the system volume as BUSYBOX.ELF, reachable as `busybox sh`
       from the native shell. A development build turns it on with the Linux
@@ -336,7 +336,7 @@ config BUSYBOX
       licence note and the source offer).
 
       Not where it cannot run: on x86_64 only the ring-3 runtime
-      (LINUX_RUNTIME) hosts a Linux program, so without it a Linux row is
+      (PERSONALITY_LINUX_RUNTIME) hosts a Linux program, so without it a Linux row is
       refused at spawn and BusyBox is unavailable.
 
       The pinned release is the gitlink third_party/busybox (its upstream
@@ -349,8 +349,8 @@ config BUSYBOX
       the build stops and names what to run (zig, and
       tools/build/third_party_fetch.sh busybox for the source tree).
 
-config LINUX_ABI
-    # cargo-feature: linux-abi
+config PERSONALITY_LINUX
+    # cargo-feature: personality-linux
     bool "Linux syscall personality (static Linux binaries)"
     default y if USERLAND_LINUX || USERLAND_BOTH
     default n
@@ -386,7 +386,7 @@ config LINUX_ABI
 config PERSONALITY_FOREIGN
     # cargo-feature: personality-foreign
     bool "Foreign-ABI family: a ring-3 runtime hosts another system's calls (provisional)"
-    default y if LINUX_ABI
+    default y if PERSONALITY_LINUX
     depends on !HWCLASS_EMBEDDED
     help
       The three calls of crates/core/abi/src/foreign.rs: SYS_FOREIGN_ENTRY
@@ -396,9 +396,9 @@ config PERSONALITY_FOREIGN
       to the entry with the thread's registers on its own stack; the kernel
       keeps no foreign call number and no foreign state.
 
-      Its users are the hosted Linux personality (LINUX_RUNTIME, which
+      Its users are the hosted Linux personality (PERSONALITY_LINUX_RUNTIME, which
       needs it) and any native program that hosts an ABI of its own
-      (abitest's foreign probe). On by default with LINUX_ABI: the images
+      (abitest's foreign probe). On by default with PERSONALITY_LINUX: the images
       of those configurations are the ones that host a runtime, and the
       QEMU rows that probe the family run there.
 
@@ -411,11 +411,11 @@ config PERSONALITY_FOREIGN
       in-kernel one wins everywhere the family loses its user. Its numbers
       are not a frozen part of the syscall ABI until then.
 
-config LINUX_RUNTIME
-    # cargo-feature: linux-runtime
+config PERSONALITY_LINUX_RUNTIME
+    # cargo-feature: personality-linux-runtime
     bool "Host the Linux personality in a ring-3 runtime (trap reflect)"
     default y if ARCH_X86_64
-    depends on LINUX_ABI && PERSONALITY_FOREIGN && !HWCLASS_EMBEDDED && !AARCH64_PAGE_16K && !AARCH64_PAGE_64K
+    depends on PERSONALITY_LINUX && PERSONALITY_FOREIGN && !HWCLASS_EMBEDDED && !AARCH64_PAGE_16K && !AARCH64_PAGE_64K
     help
       A Linux task is hosted by `userspace/lib/linux_rt`, mapped into its
       own address space at spawn (built into the kernel image, so covered
@@ -427,7 +427,7 @@ config LINUX_RUNTIME
       runtime's native calls meet the row's seccomp profile and the task's
       capability tables as any native call does.
 
-      On x86_64 it defaults to on with LINUX_ABI: the in-kernel table does
+      On x86_64 it defaults to on with PERSONALITY_LINUX: the in-kernel table does
       not speak x86-64, so without the runtime a Linux row is refused at spawn.
 
       Not on a small board (HWCLASS_EMBEDDED): such a board keeps every
@@ -454,7 +454,7 @@ config LINUX_RUNTIME
       rustc's soft-float `x86_64-unknown-none` target (no SSE: the
       program's vector registers are live while it runs) and linked at the
       same window as on the other ISAs. Only the hosted personality speaks
-      x86-64: the in-kernel table (LINUX_ABI without this option) is the
+      x86-64: the in-kernel table (PERSONALITY_LINUX without this option) is the
       asm-generic one and does not understand an x86-64 program's call
       numbers. Not answered there, besides what no ISA answers yet:
       `arch_prctl`, because the thread pointer (FS base) is hardware state
@@ -481,7 +481,7 @@ config LINUX_ROBUST_LIST_LIMIT
       the bound caps a hostile list's exit at limit times that. The same on
       every ISA. Lower it on an embedded profile where an exit must stay
       short; raise it only for a program that really holds more robust
-      locks at once. Unused without LINUX_ABI.
+      locks at once. Unused without PERSONALITY_LINUX.
 
 config LINUX_IO_MAX
     int "Linux personality: bytes one read/write/readv/writev moves at most"
@@ -501,4 +501,4 @@ config LINUX_IO_MAX
       Costs this many bytes of kernel stack during the call, no static
       RAM; the gather is one memcpy per segment instead of one syscall
       path per segment. Lower it only on a task stack too small for 4 KiB
-      of bounce; the same on every ISA. Unused without LINUX_ABI.
+      of bounce; the same on every ISA. Unused without PERSONALITY_LINUX.

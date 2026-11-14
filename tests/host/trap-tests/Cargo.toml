@@ -38,10 +38,10 @@ domain-exit-code-through-get-canary = []
 narrow-cap-not-inherited-canary = []
 fresh-reset-walks-hook-canary = []
 kmem-default-off-canary = []
-# Mirrors the kernel's `linux-abi` (Kconfig LINUX_ABI): on, because the tests drive the
+# Mirrors the kernel's `personality-linux` (Kconfig PERSONALITY_LINUX): on, because the tests drive the
 # return-to-user work the pulled-in trap code runs for the Linux personality.
-default = ["linux-abi", "personality-foreign"]
-linux-abi = []
+default = ["personality-linux", "personality-foreign"]
+personality-linux = []
 # Mirrors the kernel's `personality-foreign` (Kconfig PERSONALITY_FOREIGN): on, for the
 # return-to-user work of the foreign-ABI family.
 personality-foreign = []

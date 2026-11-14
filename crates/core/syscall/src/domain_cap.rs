@@ -139,7 +139,7 @@ pub(crate) fn give_up(tid: u32, w0: u64) -> i64 {
 /// makes)? A native program has no fork, so it has no child no spawn gave a
 /// handle for. Canary `child-cap-any-caller-canary`: every caller does;
 /// canary `child-cap-linux-only-canary`: the foreign entry is not asked.
-#[cfg(any(feature = "linux-abi", feature = "domain-child-cap-canary"))]
+#[cfg(any(feature = "personality-linux", feature = "domain-child-cap-canary"))]
 fn hosts_foreign_children() -> bool {
     #[cfg(feature = "personality-foreign")]
     if !cfg!(feature = "child-cap-linux-only-canary") && azos_sched::foreign::current_entry() != 0 {
@@ -163,7 +163,7 @@ fn hosts_foreign_children() -> bool {
 /// `child-cap-ancestry-canary`: any ancestor within the bound mints; canary
 /// `child-cap-remint-canary`: the mark is not asked; canary
 /// `child-cap-live-only-canary`: an ended child gets none.
-#[cfg(any(feature = "linux-abi", feature = "domain-child-cap-canary"))]
+#[cfg(any(feature = "personality-linux", feature = "domain-child-cap-canary"))]
 pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
     if !hosts_foreign_children() {
         return Status::Invalid.to_syscall_ret();

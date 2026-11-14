@@ -2056,7 +2056,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // The third-party `BUSYBOX.ELF` (`make busybox`), a
     // Linux row holding only `/tmp`: its `sh` forks and runs applets under
     // the same row. Not gate-only any more. A build whose `.config`
-    // says `BUSYBOX` (USERSPACE_GPL + LINUX_ABI, default off) carries this
+    // says `BUSYBOX` (USERSPACE_GPL + PERSONALITY_LINUX, default off) carries this
     // row and the shell's grant to start it, so a deployment that ships
     // BusyBox runs it from the shell; the gate's `linux-busybox-test` adds it
     // to a configuration without the Kconfig option.
@@ -2483,7 +2483,7 @@ const CONSOLE_MEM_PAGES: u32 = SH_MEM_PAGES;
 
 /// Does the built-in topology carry the `LXTHR.ELF` row? Gate builds
 /// (`linux-threads-test`) with the Linux personality.
-pub const LXTHR_ROW: bool = cfg!(feature = "linux-threads-test") && azos_limits::LINUX_ABI;
+pub const LXTHR_ROW: bool = cfg!(feature = "linux-threads-test") && azos_limits::PERSONALITY_LINUX;
 /// The image name of the threads test (`make lxthreads`).
 #[cfg(feature = "linux-threads-test")]
 pub const TASK_LXTHR_IMAGE: &[u8] = b"LXTHR.ELF";
@@ -2499,7 +2499,7 @@ const LXTHR_INSTANCES: u16 = 2;
 /// personality, when the `.config` says `BUSYBOX` (a deployment that ships
 /// it) or the gate asks for it (`linux-busybox-test`).
 pub const BUSYBOX_ROW: bool =
-    (cfg!(feature = "linux-busybox-test") || azos_limits::BUSYBOX) && azos_limits::LINUX_ABI;
+    (cfg!(feature = "linux-busybox-test") || azos_limits::BUSYBOX) && azos_limits::PERSONALITY_LINUX;
 
 /// The third-party BusyBox image.
 pub const TASK_BUSYBOX_IMAGE: &[u8] = b"BUSYBOX.ELF";
@@ -2747,15 +2747,15 @@ const VMMD_CAPS: [CapSpec<'static>; VMMD_VCPU_GRANTS + 4] = {
 };
 
 /// Does the built-in topology carry the `LXHELLO.ELF` row? Gate builds
-/// (`linux-abi-test`) of a kernel with the Linux personality (`LINUX_ABI`).
-pub const LXHELLO_ROW: bool = cfg!(feature = "linux-abi-test") && azos_limits::LINUX_ABI;
+/// (`linux-abi-test`) of a kernel with the Linux personality (`PERSONALITY_LINUX`).
+pub const LXHELLO_ROW: bool = cfg!(feature = "linux-abi-test") && azos_limits::PERSONALITY_LINUX;
 
 /// Frames the Linux runtime takes from every Linux row's memory budget when it
-/// hosts the personality (Kconfig `LINUX_RUNTIME`): its text, read-only data
+/// hosts the personality (Kconfig `PERSONALITY_LINUX_RUNTIME`): its text, read-only data
 /// and data+bss pages (`userspace/services/lxrt`, about 32 KiB), the page
 /// tables of the window it is mapped in, and the stack it grows on the
 /// program's own stack. 0 with the in-kernel personality.
-const LINUX_RUNTIME_PAGES: u32 = if azos_limits::LINUX_RUNTIME { 16 } else { 0 };
+const LINUX_RUNTIME_PAGES: u32 = if azos_limits::PERSONALITY_LINUX_RUNTIME { 16 } else { 0 };
 
 /// The Linux personality's test image, gate only.
 #[cfg(feature = "linux-abi-test")]

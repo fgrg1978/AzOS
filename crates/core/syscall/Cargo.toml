@@ -188,9 +188,9 @@ energy = ["azos_sched/energy"]
 # ktest builds: the IPC fast path's per-slot hit counters, which only the
 # ktests read (`fastpath::hits_of`).
 ktest = []
-# Kernel feature `linux-abi` (Kconfig LINUX_ABI): `src/linux.rs`, the Linux personality's
+# Kernel feature `personality-linux` (Kconfig PERSONALITY_LINUX): `src/linux.rs`, the Linux personality's
 # translation, and the spawn paths that start a Linux task.
-linux-abi = ["dep:azos_linux_abi", "azos_sched/linux-abi"]
+personality-linux = ["dep:azos_linux_abi", "azos_sched/personality-linux"]
 # Kconfig PERSONALITY_FOREIGN: `src/foreign.rs`, the foreign-ABI family, and the
 # reflect of a foreign-mode trap.
 personality-foreign = ["azos_sched/personality-foreign"]

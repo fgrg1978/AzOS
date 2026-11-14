@@ -3134,7 +3134,7 @@ ci_row "size budget: microvm" size_microvm_row
 # The native kernels carry no personality (`make native-not-unix`: the microvm
 # cells above and riscv64's, against tools/lint/native_not_unix.tsv): no signal
 # tables, no fork copy, no foreign family, no devfs, by symbol and by data
-# bytes; the robot dev cell (LINUX_ABI and PERSONALITY_FOREIGN on) shows every
+# bytes; the robot dev cell (PERSONALITY_LINUX and PERSONALITY_FOREIGN on) shows every
 # marker, so a 0 is the code's absence.
 native_not_unix_row() {
     local out
@@ -13040,7 +13040,7 @@ mutant_row() { # <label> <mutant id>
 # sensors there, as `read` does, instead of letting the timer interrupt publish
 # a zero slot. The canary (`vdso-bind-canary`) skips the refusal.
 host_generic_row() { # <label> <test fn> [features, default the board I/O's]
-    local label="$1" test="$2" feats="${3:-virtio-snd,linux-abi,board-io}" out
+    local label="$1" test="$2" feats="${3:-virtio-snd,personality-linux,board-io}" out
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
     CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/syscall-tests-generic" \
@@ -13053,8 +13053,8 @@ host_generic_row() { # <label> <test fn> [features, default the board I/O's]
     fi
 }
 host_job host_generic_row "sensor: vdso bind, board-io image without the robot extension" a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain
-host_job host_generic_row "sensor: vdso bind, image with neither robot nor board I/O" a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain virtio-snd,linux-abi
-host_job host_canary_row "sensor: vdso bind canary" syscall-tests virtio-snd,linux-abi,board-io,vdso-bind-canary \
+host_job host_generic_row "sensor: vdso bind, image with neither robot nor board I/O" a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain virtio-snd,personality-linux
+host_job host_canary_row "sensor: vdso bind canary" syscall-tests virtio-snd,personality-linux,board-io,vdso-bind-canary \
     a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain --no-default-features
 # The native basic utilities (userspace/lib/coreutils): each canary puts one bug back, and the
 # named test of coreutils-tests must be the one that goes red.
@@ -15290,7 +15290,7 @@ host_job host_canary_row "domain cap: child handle for an ancestor canary" sysca
 host_job host_canary_row "domain cap: spawn mint unmarked canary" syscall-tests spawn-mint-unclaimed-canary \
     a_read_watcher_is_refused_a_read_write_handle
 host_job host_generic_row "domain cap: child handle, foreign entry" a_foreign_runtime_thread_is_given_its_childs_handle \
-    virtio-snd,linux-abi,board-io,personality-foreign
+    virtio-snd,personality-linux,board-io,personality-foreign
 host_job host_canary_row "domain cap: child handle, foreign entry canary" syscall-tests personality-foreign,child-cap-linux-only-canary \
     a_foreign_runtime_thread_is_given_its_childs_handle
 host_job domain_host_canary_row "domain cap: no generation check canary" syscall-tests domain-cap-no-gen-check-canary \
@@ -23039,7 +23039,7 @@ CPU 5 lacks hwcap bits"
     par "x86_64 INA219 placed in kernel" x86_drvplace_row "x86_64 INA219 placed in kernel" "ring3-drv-smoke,ina219-kernel" ina-kernel
     par "x86_64 INA219 wrong-value canary" x86_drvplace_row "x86_64 INA219 wrong-value canary" "ring3-drv-smoke" ina-wrong
     par "x86_64 INA219 idle wake-up canary" x86_drvplace_row "x86_64 INA219 idle wake-up canary" "ring3-drv-smoke" ina-idle
-    # D6 on x86_64 (Kconfig LINUX_RUNTIME): the ring-3 runtime hosts a static
+    # D6 on x86_64 (Kconfig PERSONALITY_LINUX_RUNTIME): the ring-3 runtime hosts a static
     # Linux x86-64 binary. `lxhello rt` (userspace/tests/lxhello/lxhello_x86_64.c)
     # issues the calls a static musl binary issues, in Linux's x86-64 numbers
     # and registers (`syscall`, `rdi rsi rdx r10 r8 r9`, the `open`, `stat`,
@@ -23051,7 +23051,7 @@ CPU 5 lacks hwcap bits"
     # a time, each after the previous job's last line (a typed line a Linux
     # job does not read would be lost). `[SPAWN] ... hosted by the ring-3
     # runtime` is printed only for a hosted child (`spawn-log`), so a kernel
-    # that translated in-kernel (LINUX_RUNTIME off) cannot pass.
+    # that translated in-kernel (PERSONALITY_LINUX_RUNTIME off) cannot pass.
     # Canaries: the host tests of the x86-64 face (tests/host/linux-abi-tests,
     # linux-rt-tests: the argument registers, `struct stat`, `dup2` onto itself,
     # `sigaction`, `uname`); at boot, a runtime that read `rcx` for `r10` makes
@@ -23062,7 +23062,7 @@ CPU 5 lacks hwcap bits"
         mkdir -p "$CI_LOG_DIR"
         local log="$CI_LOG_DIR/x86-lxrt.log" kimg="$CI_LOG_DIR/kernel-x86-lxrt" disk="$CI_LOG_DIR/disk-x86-lxrt.img"
         local def="$CI_LOG_DIR/x86-lxrt.defconfig" X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-lxrt.elf X86_KBUILD_ARGS
-        { cat config/defconfigs/${GATE_DEFC_X86}.config; echo "CONFIG_LINUX_RUNTIME=y"; } >"$def"
+        { cat config/defconfigs/${GATE_DEFC_X86}.config; echo "CONFIG_PERSONALITY_LINUX_RUNTIME=y"; } >"$def"
         X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-lxrt.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-lxrt X86_64_IMG=$X86_KBUILD_OUT"
         # The runtime is embedded in the kernel (`include_bytes!`): built first.
         make $X86_KBUILD_ARGS "$AZOS_OUT/build/x86_64/linux_rt.elf" >/dev/null 2>&1 \
@@ -29491,7 +29491,7 @@ PYEOF
     }
     # x86 (`ushell_row ... x86 ...`): x86_64 hosts a Linux task only in the
     # ring-3 runtime, so its kernel is built from `USH_X86_DEFCONFIG` (default:
-    # the QEMU defconfig plus LINUX_RUNTIME) into an image of its own, and
+    # the QEMU defconfig plus PERSONALITY_LINUX_RUNTIME) into an image of its own, and
     # boots on microvm with one CPU (`USH_SMP` does not apply); `USH_DISK=sh`
     # and `lxabi` are build/disk-x86_64.img (it carries LXHELLO.ELF), any
     # other volume build/disk-x86_64-<name>.img.
@@ -29523,7 +29523,7 @@ PYEOF
             [ -f "$img" ] || cp "$AZOS_OUT/build/disk-$dsk.img.pristine" "$img"; cp "${USH_KERNEL:-$KERNEL}" "$kimg"
         elif [ "$isa" = x86 ]; then
             local xdef="${USH_X86_DEFCONFIG:-$CI_LOG_DIR/ush-x86-lxrt.defconfig}" xt xvol
-            [ -n "${USH_X86_DEFCONFIG:-}" ] || { cat config/defconfigs/${GATE_DEFC_X86}.config; echo "CONFIG_LINUX_RUNTIME=y"; } >"$xdef"
+            [ -n "${USH_X86_DEFCONFIG:-}" ] || { cat config/defconfigs/${GATE_DEFC_X86}.config; echo "CONFIG_PERSONALITY_LINUX_RUNTIME=y"; } >"$xdef"
             xt="$(basename "$xdef" .defconfig)"
             if [ -n "${USH_KERNEL:-}" ]; then cp "$USH_KERNEL" "$kimg"
             elif ! X86_KBUILD_OUT="$AZOS_OUT/build/kernel-x86_64-$xt.elf" \
@@ -30406,7 +30406,7 @@ echo after-lx \$?" 120 \
             "lx: mprot: a store to PROT_READ memory faults ok" "lx: mprot: mprotect(PROT_READ) makes a store fault ok" \
             "lx: mprot: mprotect(PROT_EXEC) is refused ok" "lx: mprot: a PROT_NONE mapping made read-write ok" \
             "lx: done failures=0" "after-lx 0"
-        # D6 (Kconfig LINUX_RUNTIME, `crates/core/abi/src/foreign.rs`): the same
+        # D6 (Kconfig PERSONALITY_LINUX_RUNTIME, `crates/core/abi/src/foreign.rs`): the same
         # personality hosted by the ring-3 runtime (`userspace/lib/linux_rt`),
         # which the kernel maps into LXHELLO's address space at spawn and which
         # answers each Linux call the kernel reflects to it. `lxhello rt` runs
@@ -30455,9 +30455,9 @@ cat /fat/RTOUT.TXT"
         else
             cp "${REPO_ROOT}/config/defconfigs/${GATE_DEFC_A64}.config" "$lx_rt_cfg"
         fi
-        printf 'CONFIG_LINUX_RUNTIME=y\n' >>"$lx_rt_cfg"
+        printf 'CONFIG_PERSONALITY_LINUX_RUNTIME=y\n' >>"$lx_rt_cfg"
         if (cd "$REPO_ROOT" && KCONFIG_CONFIG="$lx_rt_cfg" python3 -m olddefconfig >/dev/null 2>&1) \
-           && grep -q '^CONFIG_LINUX_RUNTIME=y$' "$lx_rt_cfg" \
+           && grep -q '^CONFIG_PERSONALITY_LINUX_RUNTIME=y$' "$lx_rt_cfg" \
            && make -s "$([ "$ush_isa" = rv ] && echo $AZOS_OUT/build/linux_rt.elf || echo $AZOS_OUT/build/aarch64/linux_rt.elf)" >/dev/null 2>&1 \
            && if [ "$ush_isa" = rv ]; then
                   KCONFIG_CONFIG="$lx_rt_cfg" kbuild "$ush_feat,linux-abi-test,spawn-log" && cp "$KERNEL" "$lx_rt_k" \
@@ -30534,7 +30534,7 @@ cat /fat/RTOUT.TXT"
             LXRT_REBUILD=1 make -s "$lx_rt_elf" >/dev/null 2>&1
         else
             printf "  %-26s" "linux: hosted by the ring-3 runtime ($ush_isa)..."
-            bad; echo "      the LINUX_RUNTIME kernel did not build"
+            bad; echo "      the PERSONALITY_LINUX_RUNTIME kernel did not build"
         fi
         USH_DISK=lxabi USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "linux: runtime canary, in-kernel personality ($ush_isa)" "$ush_isa" "$ush_feat,linux-abi-test,spawn-log" FAIL \
             "$lx_rt_script" 150 "${lx_rt_markers[@]}"
@@ -31080,7 +31080,7 @@ echo after-x \$?"
             # (ushell_row's USH_X86_DEFCONFIG), the gate's .config stays.
             case "$ush_isa" in rv) bb_cfg="$bb_cfg_rv" ;; arm) bb_cfg="$bb_cfg_arm" ;; *) bb_cfg="$PRIMARY_CONFIG" ;; esac
             bb_x86_def="$CI_LOG_DIR/ush-x86-busybox.defconfig"
-            { cat config/defconfigs/${GATE_DEFC_X86}.config; printf 'CONFIG_LINUX_RUNTIME=y\nCONFIG_USERSPACE_GPL=y\nCONFIG_BUSYBOX=y\n'; } >"$bb_x86_def"
+            { cat config/defconfigs/${GATE_DEFC_X86}.config; printf 'CONFIG_PERSONALITY_LINUX_RUNTIME=y\nCONFIG_USERSPACE_GPL=y\nCONFIG_BUSYBOX=y\n'; } >"$bb_x86_def"
             # The volume is the system volume `make build` makes for that
             # configuration (mk/vars.mk SYSTEM_VOLUME): the shell volume plus
             # BUSYBOX.ELF, x86_64's the busybox variant of its one volume.
@@ -31326,7 +31326,7 @@ input watch -n 100 &
     # refusal line is missing). Each kernel is built from the primary
     # column's config plus the lines given, in a target dir of its own (as
     # `sh: lockdown` does).
-    # x86: from the x86_64 QEMU defconfig plus LINUX_RUNTIME (x86_64 hosts a
+    # x86: from the x86_64 QEMU defconfig plus PERSONALITY_LINUX_RUNTIME (x86_64 hosts a
     # Linux task only in the ring-3 runtime), built by `make x86_64`.
     con_kernel() { # con_kernel <rv|arm|x86> <tag> <features> [CONFIG_X=v...] -> prints the image path
         local isa="$1" tag="$2" feats="$3"; shift 3
@@ -31337,7 +31337,7 @@ input watch -n 100 &
         # CON_STRIP_RE: lines of the base dropped first, so what the lines given
         # leave unsaid is derived by Kconfig (the USERLAND rows name one choice).
         if [ -n "${CON_STRIP_RE:-}" ]; then grep -Ev -- "$CON_STRIP_RE" "$tmp/c.config" >"$tmp/d"; mv "$tmp/d" "$tmp/c.config"; fi
-        if [ "$isa" = x86 ]; then case " $* " in *" CONFIG_USERLAND_NATIVE=y "*) ;; *) set -- CONFIG_LINUX_RUNTIME=y "$@" ;; esac; fi
+        if [ "$isa" = x86 ]; then case " $* " in *" CONFIG_USERLAND_NATIVE=y "*) ;; *) set -- CONFIG_PERSONALITY_LINUX_RUNTIME=y "$@" ;; esac; fi
         for l in "$@"; do
             k="${l%%=*}"
             grep -v -e "^$k=" -e "^# $k is not set" "$tmp/c.config" >"$tmp/d"; mv "$tmp/d" "$tmp/c.config"
@@ -31479,13 +31479,13 @@ x=con; echo bb\$x-ok
             *) con_disk=$AZOS_OUT/build/disk-aarch64-busybox.img; con_feat=qemu ;;
         esac
         con_k=""; con_wanted "console: busybox sh ($con_isa)" \
-            && con_k="$(con_kernel "$con_isa" bbsh "$con_feat" CONFIG_USERSPACE_GPL=y CONFIG_LINUX_ABI=y CONFIG_BUSYBOX=y CONFIG_CONSOLE_PROGRAM_BUSYBOX_SH=y 'CONFIG_CONSOLE_PATH="/fat/BUSYBOX.ELF"')"
+            && con_k="$(con_kernel "$con_isa" bbsh "$con_feat" CONFIG_USERSPACE_GPL=y CONFIG_PERSONALITY_LINUX=y CONFIG_BUSYBOX=y CONFIG_CONSOLE_PROGRAM_BUSYBOX_SH=y 'CONFIG_CONSOLE_PATH="/fat/BUSYBOX.ELF"')"
         CON_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|SECCOMP|\[compmgr\] start SH.ELF" \
             par_row con_row "console: busybox sh ($con_isa)" "$con_isa" "$con_k" "$con_disk" "" PASS "$con_bb_script" 150 \
             "[compmgr] start BUSYBOX.ELF" "[CONSOLE] user shell tid=" "bbcon-ok"
         if [ "$con_isa" = rv ]; then
             con_k=""; con_wanted "console: busybox sh canary, plain spawn (rv)" \
-                && con_k="$(con_kernel rv bbsh-canary qemu,console-spawn-canary CONFIG_USERSPACE_GPL=y CONFIG_LINUX_ABI=y CONFIG_BUSYBOX=y CONFIG_CONSOLE_PROGRAM_BUSYBOX_SH=y)"
+                && con_k="$(con_kernel rv bbsh-canary qemu,console-spawn-canary CONFIG_USERSPACE_GPL=y CONFIG_PERSONALITY_LINUX=y CONFIG_BUSYBOX=y CONFIG_CONSOLE_PROGRAM_BUSYBOX_SH=y)"
             CON_FORBID="$RECOVERY_PROMPT_RE" \
                 par_row con_row "console: busybox sh canary, plain spawn ($con_isa)" rv "$con_k" "$con_disk" "" FAIL "$con_bb_script" 90 \
                 "[compmgr] start BUSYBOX.ELF" "bbcon-ok"
@@ -31496,11 +31496,11 @@ x=con; echo bb\$x-ok
     # NOT RUN YET (arm phase): written without a QEMU run; `CI_USERLAND=1`
     # includes the rows, and until they have passed once on arm they are not
     # part of the gate. Each kernel is the primary column's config with the
-    # USERLAND group (CON_STRIP_RE) dropped and ONE choice named: LINUX_ABI,
+    # USERLAND group (CON_STRIP_RE) dropped and ONE choice named: PERSONALITY_LINUX,
     # USERSPACE_GPL, BUSYBOX and the console program are Kconfig's derivation,
     # not lines here. All boot the BusyBox volume (it also carries SH.ELF).
     #   native  the native session is the console, and `busybox` is refused:
-    #           the topology has no BUSYBOX.ELF row without LINUX_ABI.
+    #           the topology has no BUSYBOX.ELF row without PERSONALITY_LINUX.
     #   both    the native session is the console; `busybox sh -c` runs.
     #   linux   rv, arm: BusyBox sh is the console program, SH.ELF does not
     #           start. x86_64: the ring-3 runtime gives a hosted task no console
@@ -31511,7 +31511,7 @@ x=con; echo bb\$x-ok
     # native row on the `both` kernel (`busybox` runs: forbidden line printed)
     # and the linux row (rv, arm) on the `both` kernel (SH.ELF starts, BusyBox
     # does not).
-    ul_strip='^(CONFIG_(USERLAND_[A-Z]+|LINUX_ABI|LINUX_RUNTIME|BUSYBOX|USERSPACE_GPL|CONSOLE_PROGRAM_[A-Z_]+|CONSOLE_PATH|CONSOLE_ARGS)=|# CONFIG_(USERLAND_[A-Z]+|LINUX_ABI|LINUX_RUNTIME|BUSYBOX|USERSPACE_GPL|CONSOLE_PROGRAM_[A-Z_]+) is not set)'
+    ul_strip='^(CONFIG_(USERLAND_[A-Z]+|PERSONALITY_LINUX|PERSONALITY_LINUX_RUNTIME|BUSYBOX|USERSPACE_GPL|CONSOLE_PROGRAM_[A-Z_]+|CONSOLE_PATH|CONSOLE_ARGS)=|# CONFIG_(USERLAND_[A-Z]+|PERSONALITY_LINUX|PERSONALITY_LINUX_RUNTIME|BUSYBOX|USERSPACE_GPL|CONSOLE_PROGRAM_[A-Z_]+) is not set)'
     ul_native_script="#wait start SH.ELF tid=
 #sleep 3
 busybox sh -c 'x=nat; echo bb-\$x-ok'
@@ -31573,7 +31573,7 @@ busybox sh -c 'x=box; echo bb-\$x-ok'
         mkdir -p "$tdir"
         for kase in "login, native shell|CONFIG_CONSOLE_LOGIN=y CONFIG_USERSPACE_LOGIND=y|build" \
                     "login, no console program|CONFIG_CONSOLE_LOGIN=y CONFIG_USERSPACE_LOGIND=y CONFIG_CONSOLE_PROGRAM_NONE=y|refuse" \
-                    "login, busybox sh|CONFIG_CONSOLE_LOGIN=y CONFIG_USERSPACE_LOGIND=y CONFIG_USERSPACE_GPL=y CONFIG_LINUX_ABI=y CONFIG_BUSYBOX=y CONFIG_CONSOLE_PROGRAM_BUSYBOX_SH=y|refuse"; do
+                    "login, busybox sh|CONFIG_CONSOLE_LOGIN=y CONFIG_USERSPACE_LOGIND=y CONFIG_USERSPACE_GPL=y CONFIG_PERSONALITY_LINUX=y CONFIG_BUSYBOX=y CONFIG_CONSOLE_PROGRAM_BUSYBOX_SH=y|refuse"; do
             lines="$(printf '%s' "$kase" | cut -d'|' -f2)"; want="$(printf '%s' "$kase" | cut -d'|' -f3)"
             cp "$PRIMARY_CONFIG" "$cfg"
             for l in $lines; do
@@ -31602,27 +31602,27 @@ busybox sh -c 'x=box; echo bb-\$x-ok'
         ok
     }
     ci_row "console: Kconfig gates" console_kconfig_row
-    # Cargo feature `linux-abi` and Kconfig LINUX_ABI are two spellings of one
+    # Cargo feature `personality-linux` and Kconfig PERSONALITY_LINUX are two spellings of one
     # fact, and `azos_syscall` refuses a build in which they differ. The
     # feature is named by hand here, as a build outside the Kconfig flow would.
     # Canary: the assertion removed, the two disagreeing builds go through.
     linuxabi_kconfig_row() {
-        printf "  %-26s" "linux-abi: feature and Kconfig agree..."
+        printf "  %-26s" "personality-linux: feature and Kconfig agree..."
         local tdir="$AZOS_OUT/target/linuxabi-kconfig" cfg="$AZOS_OUT/target/linuxabi-kconfig/linuxabi.config" out kase on want got
         mkdir -p "$tdir"
-        for kase in "feature on, Kconfig on|y|--features linux-abi|build" \
-                    "feature on, Kconfig off|n|--features linux-abi|refuse" \
+        for kase in "feature on, Kconfig on|y|--features personality-linux|build" \
+                    "feature on, Kconfig off|n|--features personality-linux|refuse" \
                     "feature off, Kconfig on|y||refuse"; do
             on="$(printf '%s' "$kase" | cut -d'|' -f2)"; want="$(printf '%s' "$kase" | cut -d'|' -f4)"
             cp "$PRIMARY_CONFIG" "$cfg"
-            grep -v -e '^CONFIG_LINUX_ABI=' -e '^# CONFIG_LINUX_ABI is not set' "$cfg" >"$cfg.d"; mv "$cfg.d" "$cfg"
-            if [ "$on" = y ]; then echo "CONFIG_LINUX_ABI=y" >>"$cfg"; else echo "# CONFIG_LINUX_ABI is not set" >>"$cfg"; fi
+            grep -v -e '^CONFIG_PERSONALITY_LINUX=' -e '^# CONFIG_PERSONALITY_LINUX is not set' "$cfg" >"$cfg.d"; mv "$cfg.d" "$cfg"
+            if [ "$on" = y ]; then echo "CONFIG_PERSONALITY_LINUX=y" >>"$cfg"; else echo "# CONFIG_PERSONALITY_LINUX is not set" >>"$cfg"; fi
             (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1)
-            if [ "$on" = y ]; then grep -qx "CONFIG_LINUX_ABI=y" "$cfg"; else grep -qx "# CONFIG_LINUX_ABI is not set" "$cfg"; fi \
-                || { bad; echo "      $(printf '%s' "$kase" | cut -d'|' -f1): the config lost LINUX_ABI=$on"; return; }
+            if [ "$on" = y ]; then grep -qx "CONFIG_PERSONALITY_LINUX=y" "$cfg"; else grep -qx "# CONFIG_PERSONALITY_LINUX is not set" "$cfg"; fi \
+                || { bad; echo "      $(printf '%s' "$kase" | cut -d'|' -f1): the config lost PERSONALITY_LINUX=$on"; return; }
             if out="$(KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$tdir" "$CARGO" check --release -p azos_syscall $(printf '%s' "$kase" | cut -d'|' -f3) 2>&1)"; then
                 got=build
-            elif printf '%s\n' "$out" | qgrep -q "cargo feature .linux-abi. and Kconfig LINUX_ABI disagree"; then
+            elif printf '%s\n' "$out" | qgrep -q "cargo feature .linux-abi. and Kconfig PERSONALITY_LINUX disagree"; then
                 got=refuse
             else
                 got=error
@@ -31635,7 +31635,7 @@ busybox sh -c 'x=box; echo bb-\$x-ok'
         done
         ok
     }
-    ci_row "linux-abi: feature and Kconfig agree" linuxabi_kconfig_row
+    ci_row "personality-linux: feature and Kconfig agree" linuxabi_kconfig_row
     if ci_wants "console: init= ignored under secure boot (rv)" "console: init= canary, check compiled out (rv)"; then
         [ -f $AZOS_OUT/build/disk-signed.img ] || make_disk $AZOS_OUT/build/disk-signed.img
     fi
@@ -32288,9 +32288,9 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
     #
     # The Linux personality and everything that serves it (the runtime, the
     # drivers, BusyBox) are Kconfig options and compile out entirely: a
-    # configuration with LINUX_ABI off links no `linux` or `lx` symbol and its
+    # configuration with PERSONALITY_LINUX off links no `linux` or `lx` symbol and its
     # system volume carries no BusyBox. Built from the gate's own defconfig of
-    # the ISA with LINUX_ABI turned off (x86_64: LINUX_RUNTIME goes with it),
+    # the ISA with PERSONALITY_LINUX turned off (x86_64: PERSONALITY_LINUX_RUNTIME goes with it),
     # in a target dir of its own; `llvm-nm -C` is read for the symbols and
     # `make -n build` for the volume `make build` would make.
     # Both queries are first run on the Linux-ON kernel and on a configuration
@@ -32307,20 +32307,20 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
         mkdir -p "$dir"; cfg="$dir/linux.config"; tmp="$(mktemp -d)"
         case "$mode" in
         off|fonly)
-            sed -e 's/^CONFIG_LINUX_ABI=y$/# CONFIG_LINUX_ABI is not set/' -e '/^CONFIG_LINUX_RUNTIME=y$/d' \
+            sed -e 's/^CONFIG_PERSONALITY_LINUX=y$/# CONFIG_PERSONALITY_LINUX is not set/' -e '/^CONFIG_PERSONALITY_LINUX_RUNTIME=y$/d' \
                 -e 's/^CONFIG_USERLAND_BOTH=y$/CONFIG_USERLAND_NATIVE=y/' "$base" >"$tmp/c.config"
             [ "$mode" = fonly ] && printf 'CONFIG_PERSONALITY_FOREIGN=y\n' >>"$tmp/c.config" ;;
         foff)
-            sed -e '/^CONFIG_LINUX_RUNTIME=y$/d' "$base" >"$tmp/c.config"
+            sed -e '/^CONFIG_PERSONALITY_LINUX_RUNTIME=y$/d' "$base" >"$tmp/c.config"
             printf '# CONFIG_PERSONALITY_FOREIGN is not set\n' >>"$tmp/c.config" ;;
         *)
             cp "$base" "$tmp/c.config"
-            [ "$isa" = x86 ] && printf 'CONFIG_LINUX_RUNTIME=y\n' >>"$tmp/c.config" ;;
+            [ "$isa" = x86 ] && printf 'CONFIG_PERSONALITY_LINUX_RUNTIME=y\n' >>"$tmp/c.config" ;;
         esac
         (cd "$REPO_ROOT" && KCONFIG_CONFIG="$tmp/c.config" python3 -m olddefconfig >/dev/null 2>&1) || { rm -rf "$tmp"; return; }
         case "$mode" in
-        off|fonly) grep -q '^CONFIG_LINUX_ABI=y$' "$tmp/c.config" && { rm -rf "$tmp"; return; } ;;
-        *) grep -q '^CONFIG_LINUX_ABI=y$' "$tmp/c.config" || { rm -rf "$tmp"; return; } ;;
+        off|fonly) grep -q '^CONFIG_PERSONALITY_LINUX=y$' "$tmp/c.config" && { rm -rf "$tmp"; return; } ;;
+        *) grep -q '^CONFIG_PERSONALITY_LINUX=y$' "$tmp/c.config" || { rm -rf "$tmp"; return; } ;;
         esac
         case "$mode" in
         on|fonly) grep -q '^CONFIG_PERSONALITY_FOREIGN=y$' "$tmp/c.config" || { rm -rf "$tmp"; return; } ;;
@@ -32384,7 +32384,7 @@ sys.exit(0 if "login: alice" in t else 1)' "$log" || missing="$missing [login: a
 
     # ── The foreign-ABI family on its own (Kconfig PERSONALITY_FOREIGN) ────
     #
-    # PERSONALITY_FOREIGN is its own option, not a part of LINUX_ABI: Linux on
+    # PERSONALITY_FOREIGN is its own option, not a part of PERSONALITY_LINUX: Linux on
     # with it off links no `foreign::` symbol of the kernel's (the family's
     # calls, the per-thread entry, the trap return's reflect and resume) and
     # keeps every Linux one; Linux off with it on keeps the family and links no

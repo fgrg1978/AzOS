@@ -10,7 +10,7 @@ cell (`make check-deps`, a `cargo tree`, nothing is built) must name none of
 those crates. `--self-test` runs the cut's on defconfig as is, where every
 crate must appear: the lint can see what it forbids.
 
-  linux     LINUX_ABI (LINUX_RUNTIME depends on it): azos_linux_abi
+  linux     PERSONALITY_LINUX (PERSONALITY_LINUX_RUNTIME depends on it): azos_linux_abi
   board-io  BOARD_IO: the board's sensors, actuators, kill switch and the camera frame pool
   robot     USE_ROBOT: the robot extension's crates (core and kernel name none)
   microvm   PRESET_MICROVM: no Linux personality, no physical-hardware driver
@@ -38,7 +38,7 @@ ROBOT_CRATES = ("azos_robot", "azos_behavior", "azos_safety_core", "azos_robot_d
                 "azos_bench", "azos_robot_bench", "azos_camera")
 # name: (preset of the defconfig with the symbol on, symbol, lines dropped, crates)
 CUTS = {
-    "linux": ("generic", "LINUX_ABI", ("CONFIG_LINUX_ABI", "CONFIG_LINUX_RUNTIME"), ("azos_linux_abi",)),
+    "linux": ("generic", "PERSONALITY_LINUX", ("CONFIG_PERSONALITY_LINUX", "CONFIG_PERSONALITY_LINUX_RUNTIME"), ("azos_linux_abi",)),
     "board-io": ("robot", "BOARD_IO", ("CONFIG_BOARD_IO", "CONFIG_USE_ROBOT", "CONFIG_PRESET_"),
                  ("azos_drv_sensor", "azos_cam_ring", "azos_drv_actuator", "azos_kill_switch")),
     "robot": ("robot", "USE_ROBOT", ("CONFIG_USE_ROBOT", "CONFIG_PRESET_"), ROBOT_CRATES),

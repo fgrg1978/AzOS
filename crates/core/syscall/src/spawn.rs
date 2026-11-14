@@ -369,12 +369,12 @@ pub fn spawn_path_ex(
         }
         // A row with `abi = "linux"` makes the child a Linux task,
         // decided here so it is in the slot before the child is runnable.
-        // Without Kconfig `LINUX_ABI` such a row is refused, never run native.
+        // Without Kconfig `PERSONALITY_LINUX` such a row is refused, never run native.
         let linux_row = azos_topology::get()
             .is_some_and(|t| t.abi_of(plan.topology_key.as_bytes()) == azos_topology::TaskAbi::Linux);
-        if linux_row && !azos_limits::LINUX_ABI {
+        if linux_row && !azos_limits::PERSONALITY_LINUX {
             azos_drv_sys::kwarn!(
-                "[SPAWN] REFUSED: {} is a Linux row and this kernel has no Linux personality (LINUX_ABI=n)",
+                "[SPAWN] REFUSED: {} is a Linux row and this kernel has no Linux personality (PERSONALITY_LINUX=n)",
                 plan.profile.image,
             );
             return SpawnEx::Failed(azos_abi::error::Status::Denied.to_syscall_ret());
@@ -480,9 +480,9 @@ pub fn spawn_path_ex(
     let seeded = seed_caps(tid, plan.topology_key);
     // The personality's entry, before the caller's hook lays out
     // the stack and the descriptors.
-    // A task hosted by the ring-3 runtime (Kconfig LINUX_RUNTIME) keeps that
+    // A task hosted by the ring-3 runtime (Kconfig PERSONALITY_LINUX_RUNTIME) keeps that
     // state in its own memory and has no entry in the kernel's.
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     {
         if child.is_hosted() {
             #[cfg(feature = "spawn-log")]
@@ -510,7 +510,7 @@ pub fn spawn_path_ex(
     }
     // A Linux child the hook gave no stack (a plain `SYS_SPAWN_EX`): argv is
     // the image's name, no environment, the console on 0, 1 and 2.
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     {
         if child.is_linux() && !child.linux_stack_written() {
             let mut argv = [0u8; 16];

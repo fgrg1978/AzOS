@@ -273,7 +273,7 @@ VMMD_DIR      := userspace/services/vmmd
 VMMD_BUILT    := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/vmmd
 VMMD_ELF      := $(OUT_BUILD)/vmmd.elf
 VMMD_SRC      := $(wildcard $(VMMD_DIR)/src/*.rs) $(VMMD_DIR)/Cargo.toml $(VMMD_DIR)/build.rs $(wildcard crates/drivers/virtio-proto/src/*.rs)
-# Kconfig LINUX_RUNTIME: the ring-3 half of the Linux personality
+# Kconfig PERSONALITY_LINUX_RUNTIME: the ring-3 half of the Linux personality
 # (userspace/lib/linux_rt behind userspace/services/lxrt). Not a disk image:
 # the kernel embeds it (`include_bytes!` in kernel/src/boot/seams.rs) and maps
 # it into every Linux process at spawn. Built only when the .config asks.
@@ -293,7 +293,7 @@ LXRT_UFLAGS_AARCH64 = --target $(LXRT_TARGET_AARCH64) \
 	--config 'target.$(LXRT_TARGET_AARCH64).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)","-C","code-model=small"]'
 LXRT_UFLAGS_X86_64 = --target $(LXRT_TARGET_X86_64) \
 	--config 'target.$(LXRT_TARGET_X86_64).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)","-C","code-model=small","-C","relocation-model=static"]'
-# `yes` when the .config asks for LINUX_RUNTIME: the runtime ELF then joins the
+# `yes` when the .config asks for PERSONALITY_LINUX_RUNTIME: the runtime ELF then joins the
 # prerequisites of the image-hash tables every kernel build depends on, as the
 # embedded runtime's `include_bytes!` needs it to exist.
 # `LXRT_FEATURES=canary-no-lseek` (gate canaries, `userspace/lib/linux_rt`):
@@ -301,7 +301,7 @@ LXRT_UFLAGS_X86_64 = --target $(LXRT_TARGET_X86_64) \
 # ELF path is the one the kernel embeds. `LXRT_REBUILD=1` puts the plain one back.
 LXRT_FEATURE_FLAGS = $(if $(LXRT_FEATURES),--features $(LXRT_FEATURES))
 LXRT_FORCE         = $(if $(or $(LXRT_FEATURES),$(LXRT_REBUILD)),FORCE)
-LXRT_NEED     = $(shell grep -qs '^CONFIG_LINUX_RUNTIME=y' $(or $(KCONFIG_CONFIG),.config) </dev/null && echo yes)
+LXRT_NEED     = $(shell grep -qs '^CONFIG_PERSONALITY_LINUX_RUNTIME=y' $(or $(KCONFIG_CONFIG),.config) </dev/null && echo yes)
 # The other privileged families' tools, one crate with one binary
 # each (`FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF`, `OTA.ELF`).
 FAMTOOLS_DIR  := userspace/services/famtools
@@ -1065,12 +1065,12 @@ VSBENCH_ELF_X86_64   := $(X86_64_DIR)/vsbench.elf
 VSSRV_ELF_X86_64     := $(X86_64_DIR)/vssrv.elf
 LXSRV_ELF_X86_64     := $(X86_64_DIR)/lxsrv.elf
 LXHELLO_ELF_X86_64   := $(X86_64_DIR)/lxhello.elf
-# The Linux runtime the x86_64 kernel embeds (Kconfig LINUX_RUNTIME), as
+# The Linux runtime the x86_64 kernel embeds (Kconfig PERSONALITY_LINUX_RUNTIME), as
 # LXRT_ELF is for riscv64: a prerequisite of the image-hash table, not a disk
 # image. `yes` when the x86_64 configuration asks for it (the generated
 # configuration may not exist yet when this is read: its defconfig counts too).
 LXRT_ELF_X86_64      := $(X86_64_DIR)/linux_rt.elf
-LXRT_NEED_X86_64      = $(shell grep -qs '^CONFIG_LINUX_RUNTIME=y' $(X86_64_KCONFIG) $(X86_64_DEFCONFIG) </dev/null && echo yes)
+LXRT_NEED_X86_64      = $(shell grep -qs '^CONFIG_PERSONALITY_LINUX_RUNTIME=y' $(X86_64_KCONFIG) $(X86_64_DEFCONFIG) </dev/null && echo yes)
 IMAGE_ELFS_X86_64 := HELLO.ELF=$(HELLO_ELF_X86_64) SYSTEST.ELF=$(SYSTEST_ELF_X86_64) UHELLO.ELF=$(UHELLO_ELF_X86_64) EPSRV.ELF=$(EPSRV_ELF_X86_64) ABICHILD.ELF=$(ABICHILD_ELF_X86_64) \
               REFLEX.ELF=$(REFLEX_ELF_X86_64) COMPCLI.ELF=$(COMPCLI_ELF_X86_64) \
               ABITEST.ELF=$(ABITEST_ELF_X86_64) IPCTEST.ELF=$(IPCTEST_ELF_X86_64) MEMPRESS.ELF=$(MEMPRESS_ELF_X86_64) \

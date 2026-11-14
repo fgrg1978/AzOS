@@ -170,7 +170,7 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   frozen syscall surface until the hosted and in-kernel Linux translations
   are measured against each other. Its own Kconfig option,
   `PERSONALITY_FOREIGN`, answers `Unsupported` for the three numbers when
-  off (it was `LINUX_ABI`). No number or layout changes.
+  off (it was `PERSONALITY_LINUX`). No number or layout changes.
 
 - `ABI_VERSION` is 4: the result codes have the native ABI's own numbering,
   `error::STATUS_VERSION` 1. `Refused` stays 1 (the bare `-1`); every other

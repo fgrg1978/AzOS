@@ -665,7 +665,7 @@ pub fn try_task_create_init(
                     // personality; in place before the enqueue publishes the
                     // task (a spawned child is switched to while it waits for
                     // its hand-off, and its filter word is cached then).
-                    task.abi = if azos_limits::LINUX_ABI { init.abi } else { crate::task::ABI_NATIVE };
+                    task.abi = if azos_limits::PERSONALITY_LINUX { init.abi } else { crate::task::ABI_NATIVE };
                     publish_filter_word(idx);
 
                     // Stack grows down; top is the (ABI-aligned) end of the slice.
@@ -1481,7 +1481,7 @@ unsafe fn exec_take_over(idx: usize, lead: u32) -> Option<u32> {
     azos_arch::ARCH.restore(irqs);
     view_note(idx);
     view_note(to);
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     signal::hand_over(idx, to);
     Some(by)
 }
@@ -1577,10 +1577,10 @@ unsafe fn clear_tid_word(idx: usize, proc_id: u32) {
 /// `LINUX_ROBUST_LIST_LIMIT`. Run before the clear-tid wake: a joiner may
 /// free the thread's stack, where musl keeps the list head, once that word
 /// is cleared.
-#[cfg(not(feature = "linux-abi"))]
+#[cfg(not(feature = "personality-linux"))]
 fn robust_list_exit(_idx: usize, _tid: u32, _proc_id: u32) {}
 
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-linux")]
 fn robust_list_exit(idx: usize, tid: u32, proc_id: u32) {
     let head = crate::group::take_robust_list(idx);
     // Gate canary only: the list is never walked (a lock its owner died
@@ -2693,7 +2693,7 @@ pub fn note_exit(idx: usize, code: i32) {
     // How the child ended (a signal, for a Linux parent's `wait4`),
     // recorded BEFORE its notice can be taken: a parent polling `wait4` on
     // another hart takes the notice the instant it is queued below.
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     signal::note_child_end(idx, child, parent);
     // U02-6 fix. `PARENT_TID` used to be cleared only when the CHILD
     // exits — nothing ran when the PARENT died — so every child of a
@@ -2736,7 +2736,7 @@ pub fn note_exit(idx: usize, code: i32) {
     }
     // `SIGCHLD` to a Linux parent (a native parent has no signal
     // state: `NotLinux`, nothing done). Discarded unless it set a handler.
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     if !cfg!(feature = "linux-sigchld-canary") {
         let _ = signal::post(parent, 17, child);
     }
@@ -2932,7 +2932,7 @@ pub mod stop_policy;
 pub mod return_work;
 
 /// The per-task signal words of Linux tasks.
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-linux")]
 #[path = "../signal_state.rs"]
 pub mod signal;
 
@@ -3051,7 +3051,7 @@ pub fn task_stop(tid: u32, force: bool, reason: StopReason) -> bool {
     // A request to a thread of a Linux process is its process's signal,
     // posted once: a subtree stop names the process and each of its threads,
     // and only the process (its leader) posts.
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     if !force {
         let p = crate::group::proc_tid(tid);
         let sig = azos_linux_abi::stop::signal_of(reason, false);

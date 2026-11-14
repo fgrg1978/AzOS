@@ -1045,7 +1045,7 @@ static void stage_orphans(void)
           "bits", (st >> 8) & 0xff);
 }
 
-// `lxhello rt`: the calls the ring-3 runtime (Kconfig LINUX_RUNTIME) answers
+// `lxhello rt`: the calls the ring-3 runtime (Kconfig PERSONALITY_LINUX_RUNTIME) answers
 // over the native ABI today, and nothing else: fork and wait4 but no thread,
 // no execve, no signal delivery, no lseek, no mprotect, no console input. The same checks run under the
 // in-kernel personality, which answers all of them as well, so one stage

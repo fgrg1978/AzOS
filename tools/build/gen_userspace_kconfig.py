@@ -335,14 +335,14 @@ def render(root):
         a("")
         a("config CONSOLE_PROGRAM_BUSYBOX_SH")
         a('    bool "BusyBox sh (BUSYBOX.ELF, Linux personality, GPL-2.0-only)"')
-        a("    depends on USERSPACE_GPL && LINUX_ABI && BUSYBOX")
+        a("    depends on USERSPACE_GPL && PERSONALITY_LINUX && BUSYBOX")
         a("    help")
         for ln in wrap(
             "BusyBox's ash, run as `sh` under the Linux personality: the kernel "
             "starts BUSYBOX.ELF with argv `sh`, descriptors 0-2 on the console and "
             "console input lent to it (^C is SIGINT to it and its children). "
             "Needs USERSPACE_GPL (the volume is then distributed under GPL-2.0, "
-            "see `make busybox-source-offer`), LINUX_ABI and BUSYBOX on. Needs zig and "
+            "see `make busybox-source-offer`), PERSONALITY_LINUX and BUSYBOX on. Needs zig and "
             "the pinned tarball to build (`make busybox`)."
         ):
             a(ln)

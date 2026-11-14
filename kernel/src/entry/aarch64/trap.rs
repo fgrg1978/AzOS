@@ -364,7 +364,7 @@ impl ArchFrame for TrapFrame {
         ctx.satp
     }
 
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     #[inline(never)]
     fn deliver_work(&mut self, from_syscall: bool) {
         signal_return(self, from_syscall);
@@ -594,7 +594,7 @@ fn print_trap(frame: &TrapFrame, what: &str) {
 /// `SPSR_EL1` keeps its EL0t mode and interrupt mask; only N, Z, C and V may
 /// come from a user frame, so a sigreturn cannot enter EL1 or mask its own
 /// interrupts. The FP file moves through the lazy save area.
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-linux")]
 #[inline(never)]
 fn signal_return(frame: &mut TrapFrame, from_syscall: bool) {
     use azos_linux_abi::signal as sig;

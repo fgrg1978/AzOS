@@ -209,7 +209,7 @@ pub(crate) mod futex_requeue;
 pub(crate) mod futex_pi;
 // FX5: a process signal pending on a thread that is detached goes back to
 // the process (the Linux exit path's `signal::detach`).
-#[cfg(all(feature = "ktest", feature = "linux-abi"))]
+#[cfg(all(feature = "ktest", feature = "personality-linux"))]
 pub(crate) mod sig_retarget;
 // The sensor class's streams: a virtual IMU loses no sample (ktest).
 #[cfg(feature = "ktest")]

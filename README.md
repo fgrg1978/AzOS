@@ -116,10 +116,10 @@ Kconfig is the single source of configuration. Source: `Kconfig`,
 - **C programs.** A port of relibc to the native ABI (`posix_spawn`, no
   `fork`). See
   [`userspace/lib/relibc-azos/README.md`](userspace/lib/relibc-azos/README.md).
-- **Linux binaries.** An optional personality (Kconfig `LINUX_ABI`, off by
+- **Linux binaries.** An optional personality (Kconfig `PERSONALITY_LINUX`, off by
   default) runs static Linux binaries of a topology row marked `abi = "linux"`,
   with no hardware capability. It is translated in the kernel or, with
-  `LINUX_RUNTIME`, hosted by a ring-3 runtime.
+  `PERSONALITY_LINUX_RUNTIME`, hosted by a ring-3 runtime.
 - **Between nodes.** `userspace/services/rpcsrv` exports endpoints to a peer
   node under per-session warrants. Interfaces declare delivery semantics per
   operation (`#[idempotent]`, `#[at_most_once]`, `#[once_only]`).

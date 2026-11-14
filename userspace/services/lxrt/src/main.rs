@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Linux runtime image (Kconfig `LINUX_RUNTIME`): `userspace/lib/linux_rt`
+//! The Linux runtime image (Kconfig `PERSONALITY_LINUX_RUNTIME`): `userspace/lib/linux_rt`
 //! over the native ABI, linked at `azos_abi::foreign`'s runtime window and
 //! embedded in the kernel image (`kernel/src/boot/seams.rs`).
 //!

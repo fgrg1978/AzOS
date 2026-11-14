@@ -182,7 +182,7 @@ overrides an axis, and the assembled file says so in a comment where it does.
 | Overlay | What it adds |
 |---|---|
 | `qemu` | The QEMU development and test images: the kernel log at debug. |
-| `linux` | The Linux personality (`LINUX_ABI`, with `USERLAND_BOTH`) and the C library (`RELIBC`), on so the gate tests them. |
+| `linux` | The Linux personality (`PERSONALITY_LINUX`, with `USERLAND_BOTH`) and the C library (`RELIBC`), on so the gate tests them. |
 | `gui` | The input server; on riscv64 the compositor on QEMU's ramfb, on x86_64 the USB keyboard. |
 | `hv-host`, `hv-example-guest` | The hypervisor host role (hosted) and its built-in example guest. |
 | `hv-guest` | The guest kernel of `make azos-guest`: the RAM the host gives it. |
@@ -842,11 +842,9 @@ The index lists every declared option: 1423.
 | `LAT_FAT_SMOKE` | `config/axes/Kconfig.build` | Gate kernel: the latency smoke with its disk load through FAT32 |
 | `LAT_TRACE` | `config/kernel/Kconfig.trace` | Interrupts-masked / preemption-disabled window tracer |
 | `LINK_PROVISIONING_ENFORCED` | `config/subsys/Kconfig.secure-boot` | Companion link provisioning: no boot without a link key |
-| `LINUX_ABI` | `config/axes/Kconfig.personality` | Linux syscall personality (static Linux binaries) |
 | `LINUX_DRIVERS` | `config/axes/Kconfig.personality` | Linux driver support (ring-3 servers) |
 | `LINUX_IO_MAX` | `config/axes/Kconfig.personality` | Linux personality: bytes one read/write/readv/writev moves at most |
 | `LINUX_ROBUST_LIST_LIMIT` | `config/axes/Kconfig.personality` | Linux personality: robust futex list entries walked at a thread's exit |
-| `LINUX_RUNTIME` | `config/axes/Kconfig.personality` | Host the Linux personality in a ring-3 runtime (trap reflect) |
 | `LIVEPATCH` | `config/kernel/Kconfig.livepatch` | Signed kernel livepatch of non-sleeping functions |
 | `LIVEPATCH_ENTRY_NOPS` | `config/kernel/Kconfig.livepatch` | Live-update entry NOPs per function (patchable-function-entry) |
 | `LIVEPATCH_FP` | `config/kernel/Kconfig.livepatch` | Live-update frame pointers (-C force-frame-pointers=yes) |
@@ -1036,6 +1034,8 @@ The index lists every declared option: 1423.
 | `PCI_MAX_FUNCTIONS` | `config/subsys/Kconfig.drivers` | Most PCI functions the boot enumeration keeps |
 | `PCI_SOC_HOST` | `config/subsys/Kconfig.drivers` | SoC PCIe host controllers: JH7110 (PLDA) and BCM2712 (brcmstb) |
 | `PERSONALITY_FOREIGN` | `config/axes/Kconfig.personality` | Foreign-ABI family: a ring-3 runtime hosts another system's calls (provisional) |
+| `PERSONALITY_LINUX` | `config/axes/Kconfig.personality` | Linux syscall personality (static Linux binaries) |
+| `PERSONALITY_LINUX_RUNTIME` | `config/axes/Kconfig.personality` | Host the Linux personality in a ring-3 runtime (trap reflect) |
 | `PID_DT_MS` | `config/subsys/Kconfig.robot` | Motor PID loop delta-T (ms) |
 | `PID_MAX_DT_MS` | `config/subsys/Kconfig.robot` | Motor PID: longest gap (ms) between two ticks that still gives a velocity |
 | `PI_MAX_DEPTH` | `config/limits/Kconfig.limits` | Longest ownership chain a priority-inheritance walk follows |

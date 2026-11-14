@@ -14,7 +14,7 @@ azos_abi = { path = "../../../crates/core/abi" }
 
 [features]
 # A personality of the tests' own, listed behind this feature as Linux is
-# behind `linux-abi`: on, its arm must exist; off, its type and arm are not
+# behind `personality-linux`: on, its arm must exist; off, its type and arm are not
 # compiled at all.
 fake = []
 # Gate canary: every id takes the list's first arm.

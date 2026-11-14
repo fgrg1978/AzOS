@@ -4,11 +4,11 @@
 extern crate alloc;
 
 // A build that skips tools/build/kconfig_to_cargo.py (a bare `cargo build
-// --features linux-abi`) could compile the Linux translation into a kernel
+// --features personality-linux`) could compile the Linux translation into a kernel
 // whose constants refuse Linux tasks, or leave it out of one that admits them.
 const _: () = assert!(
-    cfg!(feature = "linux-abi") == azos_limits::LINUX_ABI,
-    "cargo feature `linux-abi` and Kconfig LINUX_ABI disagree: build through tools/build/kconfig_to_cargo.py"
+    cfg!(feature = "personality-linux") == azos_limits::PERSONALITY_LINUX,
+    "cargo feature `personality-linux` and Kconfig PERSONALITY_LINUX disagree: build through tools/build/kconfig_to_cargo.py"
 );
 const _: () = assert!(
     cfg!(feature = "personality-foreign") == azos_limits::PERSONALITY_FOREIGN,
@@ -84,8 +84,8 @@ pub mod khost;
 pub mod vdso_notify;
 pub mod ushell;
 pub mod exec_grant;
-// The Linux personality's translation (Kconfig `LINUX_ABI`).
-#[cfg(feature = "linux-abi")]
+// The Linux personality's translation (Kconfig `PERSONALITY_LINUX`).
+#[cfg(feature = "personality-linux")]
 pub mod linux;
 #[cfg(feature = "personality-foreign")]
 pub mod foreign;

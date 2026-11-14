@@ -88,7 +88,7 @@ pub fn enter<S: SyscallServices<F>, F: Frame, const FAST: bool>(frame: &mut F) -
         S::census_exit();
         return S::exec_enter(frame, ctx);
     }
-    #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+    #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
     {
         if S::return_work_pending() {
             S::return_work(frame);

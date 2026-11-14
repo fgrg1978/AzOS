@@ -61,7 +61,7 @@ pub const fn arm(id: PersonalityId, want: PersonalityId) -> bool {
 ///
 /// ```ignore
 /// azos_personality::personalities! {
-///     [azos_personality::Native, #[cfg(feature = "linux-abi")] crate::linux::Linux]
+///     [azos_personality::Native, #[cfg(feature = "personality-linux")] crate::linux::Linux]
 ///     /// A call of the task's personality.
 ///     pub fn syscall[id](num: u64, a0: u64) -> i64 = syscall(num, a0) else native_default(num);
 ///     pub fn encode_status[id](s: Status) -> i64 = encode_status(s) else s.to_syscall_ret();

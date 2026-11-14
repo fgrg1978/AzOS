@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The personality contract's generated dispatch (`azos_personality::
 //! personalities!`) over a list like the kernel's: native first, then a
-//! personality behind a feature (`fake`, as Linux is behind `linux-abi`).
+//! personality behind a feature (`fake`, as Linux is behind `personality-linux`).
 //!
 //! With `fake` on, its arm exists and takes its own id; with it off, the type
 //! is not compiled (so the list cannot name it unless the arm goes with it)

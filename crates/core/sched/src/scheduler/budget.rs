@@ -1340,8 +1340,8 @@ pub fn current_syscall_verdict(num: u64) -> crate::filter::FilterVerdict {
             // `Linux` sends the call to the personality's entry, which tells
             // those from the other 0-word cases (`zero_word_native_verdict`)
             // out of line, so the native path keeps its shape. Without
-            // `LINUX_ABI` and `PERSONALITY_FOREIGN`, Allow as before.
-            return if azos_limits::LINUX_ABI || azos_limits::PERSONALITY_FOREIGN {
+            // `PERSONALITY_LINUX` and `PERSONALITY_FOREIGN`, Allow as before.
+            return if azos_limits::PERSONALITY_LINUX || azos_limits::PERSONALITY_FOREIGN {
                 crate::filter::FilterVerdict::Personality
             } else {
                 crate::filter::FilterVerdict::Allow
@@ -1457,13 +1457,13 @@ pub fn current_personality() -> u8 {
 
 /// Is the current task a Linux task?
 pub fn current_is_linux() -> bool {
-    azos_limits::LINUX_ABI && current_slot().is_some_and(slot_is_linux)
+    azos_limits::PERSONALITY_LINUX && current_slot().is_some_and(slot_is_linux)
 }
 
 /// Is `tid` a live Linux task? A personality entry whose TID is not one has
 /// outlived its process (the TID may be a native task's by now) and is free.
 pub fn tid_is_linux(tid: u32) -> bool {
-    azos_limits::LINUX_ABI && idx_for_tid(tid).is_some_and(slot_is_linux)
+    azos_limits::PERSONALITY_LINUX && idx_for_tid(tid).is_some_and(slot_is_linux)
 }
 
 /// Does the task in slot `idx` carry a foreign ABI's per-thread CPU state
@@ -1477,7 +1477,7 @@ pub(crate) fn slot_is_foreign(idx: usize) -> bool {
 
 /// Is the current task foreign in that sense (see [`slot_is_foreign`])?
 pub fn current_is_foreign() -> bool {
-    azos_limits::LINUX_ABI && current_slot().is_some_and(slot_is_foreign)
+    azos_limits::PERSONALITY_LINUX && current_slot().is_some_and(slot_is_foreign)
 }
 
 /// The current task's `abi` (`task::ABI_*`), for a child it creates to
@@ -1485,7 +1485,7 @@ pub fn current_is_foreign() -> bool {
 pub(crate) fn current_abi() -> u8 {
     match current_slot() {
         // SAFETY: as `slot_is_linux`.
-        Some(idx) if azos_limits::LINUX_ABI => TASKS[idx].abi,
+        Some(idx) if azos_limits::PERSONALITY_LINUX => TASKS[idx].abi,
         _ => crate::task::ABI_NATIVE,
     }
 }

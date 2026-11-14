@@ -273,13 +273,13 @@ def self_test():
                 fails.append(f"{name}: Kconfig drops an assignment: {w.strip()}")
             linux = p not in NO_LINUX_PRESETS
             for sym in (f"PRESET_{p.upper()}", f"HWCLASS_{hw.upper()}", f"ARCH_{isa.upper()}",
-                        "BUILD_TYPE_DEV") + (("LINUX_ABI", "USERSPACE_GPL") if linux else ()):
+                        "BUILD_TYPE_DEV") + (("PERSONALITY_LINUX", "USERSPACE_GPL") if linux else ()):
                 if k.syms[sym].str_value != "y":
                     fails.append(f"{name}: expands without {sym}")
-            if not linux and k.syms["LINUX_ABI"].str_value != "n":
-                fails.append(f"{name}: a preset without the Linux personality expands with LINUX_ABI")
+            if not linux and k.syms["PERSONALITY_LINUX"].str_value != "n":
+                fails.append(f"{name}: a preset without the Linux personality expands with PERSONALITY_LINUX")
             unhosted = isa == "x86_64" and hw == "embedded"   # no ring-3 runtime there, so no BusyBox
-            for sym in ("BUSYBOX",) + (("LINUX_RUNTIME",) if isa == "x86_64" else ()):
+            for sym in ("BUSYBOX",) + (("PERSONALITY_LINUX_RUNTIME",) if isa == "x86_64" else ()):
                 want = "n" if unhosted or not linux else "y"
                 if k.syms[sym].str_value != want:
                     fails.append(f"{name}: {sym} is {k.syms[sym].str_value}, want {want}")

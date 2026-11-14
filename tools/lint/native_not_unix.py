@@ -65,7 +65,7 @@ SYM_DENY = {
     "linux::": r"linux::|azos_linux_abi",
 }
 SYM_RE = {k: re.compile(v) for k, v in SYM_DENY.items()}
-# The markers a kernel with LINUX_ABI and PERSONALITY_FOREIGN on must show
+# The markers a kernel with PERSONALITY_LINUX and PERSONALITY_FOREIGN on must show
 # (`control=ELF`). `devfs` is gone from every build; the fork helpers and the
 # stack writer are inlined into their callers.
 CONTROL = ["signal_state", "fork_copy", "sys_fork", "sched::foreign", "linux::"]

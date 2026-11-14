@@ -1666,7 +1666,7 @@ mod abi_tests {
     #[test]
     fn the_busybox_row_and_the_shell_grant_follow_the_config() {
         use azos_abi::cap::{CapKind, CapPerms};
-        let expect = (cfg!(feature = "linux-busybox-test") || azos_limits::BUSYBOX) && azos_limits::LINUX_ABI;
+        let expect = (cfg!(feature = "linux-busybox-test") || azos_limits::BUSYBOX) && azos_limits::PERSONALITY_LINUX;
         assert_eq!(azos_topology::builder::BUSYBOX_ROW, expect);
         let topo = default_minimal();
         let row = topo.tasks().iter().find(|t| t.name.as_bytes() == b"BUSYBOX.ELF");

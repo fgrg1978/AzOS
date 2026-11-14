@@ -285,7 +285,7 @@ fn domain_self_op(c: &mut Call) -> i64 {
         DOMAIN_MODULE_MAP_X => crate::module_ops::sys_module_map_x(w[0], w[1], w[2]),
         DOMAIN_MMIO_MAP => crate::mmio::sys_mmio_map(w[0], w[1]),
         DOMAIN_SUP_GIVE_UP => crate::domain_cap::give_up(c.tid, w[0]),
-        #[cfg(any(feature = "linux-abi", feature = "domain-child-cap-canary"))]
+        #[cfg(any(feature = "personality-linux", feature = "domain-child-cap-canary"))]
         azos_abi::invoke::DOMAIN_CHILD_CAP => crate::domain_cap::child_cap(c.tid, w[0]),
         _ => Status::Invalid.to_syscall_ret(),
     }

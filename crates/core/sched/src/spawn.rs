@@ -124,13 +124,13 @@ impl SpawnPrepared {
     /// Is the child a Linux task (created with `linux` by
     /// [`spawn_prepare`])?
     pub fn is_linux(&self) -> bool {
-        azos_limits::LINUX_ABI && self.linux
+        azos_limits::PERSONALITY_LINUX && self.linux
     }
 
     /// Is the child hosted by a ring-3 runtime (`crate::foreign`)? Then the
     /// kernel keeps no personality state for it.
     pub fn is_hosted(&self) -> bool {
-        azos_limits::LINUX_RUNTIME && self.rt_entry.is_some()
+        azos_limits::PERSONALITY_LINUX_RUNTIME && self.rt_entry.is_some()
     }
 
     /// Has the initial stack of a Linux child been written?
@@ -146,7 +146,7 @@ impl SpawnPrepared {
     /// `argv`/`env` are NUL-terminated strings, `argc`/`envc` of them.
     /// `false` (nothing written) when they do not fit or the stack pages are
     /// not mapped.
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     pub fn write_linux_stack(
         &mut self,
         argv: &[u8],
@@ -177,7 +177,7 @@ impl SpawnPrepared {
 /// the address space `user_pt`, which no task runs on yet (a spawn's child
 /// before release, or an `execve`'s new image before the switch). The stack
 /// pointer, or `None` when it does not fit or the stack pages are not mapped.
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn write_linux_stack_into(
     user_pt: usize,
@@ -312,17 +312,17 @@ pub fn spawn_prepare(
     // whose Linux ABI the in-kernel table cannot translate (x86_64) unless
     // the ring-3 runtime hosts it: refused, never run under another ISA's
     // numbers.
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     let (lx_runs, lx_native) = {
         let n = azos_linux_abi::Arch::native();
-        (azos_linux_abi::linux_task_runs(azos_limits::LINUX_ABI, azos_limits::LINUX_RUNTIME, n), n.is_some())
+        (azos_linux_abi::linux_task_runs(azos_limits::PERSONALITY_LINUX, azos_limits::PERSONALITY_LINUX_RUNTIME, n), n.is_some())
     };
-    #[cfg(not(feature = "linux-abi"))]
+    #[cfg(not(feature = "personality-linux"))]
     let (lx_runs, lx_native) = (false, false);
     if linux && !lx_runs {
         azos_drv_sys::kwarn!(
-            "[SPAWN] REFUSED: {} -- a Linux row this kernel cannot run (LINUX_ABI={}, LINUX_RUNTIME={}, in-kernel table: {})",
-            name, azos_limits::LINUX_ABI as u8, azos_limits::LINUX_RUNTIME as u8, lx_native as u8,
+            "[SPAWN] REFUSED: {} -- a Linux row this kernel cannot run (PERSONALITY_LINUX={}, PERSONALITY_LINUX_RUNTIME={}, in-kernel table: {})",
+            name, azos_limits::PERSONALITY_LINUX as u8, azos_limits::PERSONALITY_LINUX_RUNTIME as u8, lx_native as u8,
         );
         return Err(SpawnError::BadImage);
     }
@@ -339,7 +339,7 @@ pub fn spawn_prepare(
     // The auxiliary values are read from the headers `load_elf` accepted;
     // unused unless the row makes the child a Linux task.
     let aux_of = |hdr: &[u8]| {
-        if !azos_limits::LINUX_ABI {
+        if !azos_limits::PERSONALITY_LINUX {
             return Default::default();
         }
         azos_image::image_aux(hdr, azos_arch::PAGE_SIZE as u64).unwrap_or_default()
@@ -361,11 +361,11 @@ pub fn spawn_prepare(
         ),
     };
     let user_pt = ctx.user_pt as usize;
-    // Kconfig LINUX_RUNTIME: the Linux personality is a ring-3 runtime in the
+    // Kconfig PERSONALITY_LINUX_RUNTIME: the Linux personality is a ring-3 runtime in the
     // child's own address space (`crate::foreign`), mapped here, after the
     // image; its frames count against the row's budget with the image's.
     #[cfg(feature = "personality-foreign")]
-    let rt_entry = if linux && azos_limits::LINUX_RUNTIME {
+    let rt_entry = if linux && azos_limits::PERSONALITY_LINUX_RUNTIME {
         match crate::foreign::attach_runtime(user_pt) {
             Some(a) => {
                 ctx.frames = ctx.frames.saturating_add(a.frames);

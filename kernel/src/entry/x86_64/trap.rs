@@ -194,7 +194,7 @@ impl ArchFrame for TrapFrame {
 
     /// Nothing yet: Linux signal delivery is not here (the
     /// `signal::Context` is aarch64-shaped).
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     #[inline(never)]
     fn deliver_work(&mut self, _from_syscall: bool) {}
 

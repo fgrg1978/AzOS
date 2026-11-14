@@ -205,7 +205,7 @@ pub fn snapshot_current() -> FpState {
 
 /// [`snapshot_current`], or `None` when the
 /// current task has no FP state at all (never used the file since its exec).
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-linux")]
 pub fn snapshot_current_if_used() -> Option<FpState> {
     let _m = IrqMask::new();
     let (area, tid) = current_area()?;

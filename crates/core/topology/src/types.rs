@@ -561,7 +561,7 @@ pub enum TaskAbi {
     /// The AzOS syscall numbers. The default.
     Native,
     /// Linux numbers (asm-generic), translated by the kernel's Linux
-    /// personality (Kconfig `LINUX_ABI`).
+    /// personality (Kconfig `PERSONALITY_LINUX`).
     Linux,
 }
 

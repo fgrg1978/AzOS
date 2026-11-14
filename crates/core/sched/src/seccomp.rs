@@ -1637,7 +1637,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_THREAD_EXIT, SYS_SPAWN_EX,
             // `futex` (a robust lock's waiter, a parked thread).
             SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
-            // The ring-3 runtime's own calls (Kconfig LINUX_RUNTIME,
+            // The ring-3 runtime's own calls (Kconfig PERSONALITY_LINUX_RUNTIME,
             // `azos_linux_rt::RUNTIME_NATIVE`).
             SYS_FOREIGN_ENTRY, SYS_FOREIGN_RESUME, SYS_GETPID, SYS_CAP_INFO,
         ],

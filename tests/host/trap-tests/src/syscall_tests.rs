@@ -173,7 +173,7 @@ fn an_exec_returns_the_new_address_space() {
 }
 
 #[test]
-#[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn signal_and_foreign_work_runs_at_the_return_when_pending() {
     reset();
     let mut f = rv_call(SYS_CAP_INFO, [0, 0]);

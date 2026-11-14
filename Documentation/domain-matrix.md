@@ -666,14 +666,14 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `BUSYBOX` | BusyBox (static, run through the Linux personality) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LINUX_ABI` | Linux syscall personality (static Linux binaries) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `LINUX_DRIVERS` | Linux driver support (ring-3 servers) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `LINUX_RUNTIME` | Host the Linux personality in a ring-3 runtime (trap reflect) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `LX_MODULE_MAP_PER_ID` | A Linux class server loads only what its admitted devices need | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `LX_MODULE_POSTRELOC_DIGEST` | MAP_X binds the relocated module text to a build-time digest | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `LX_SERVER_PER_DEVICE` | One Linux server per device, not one per driver class | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `LX_SERVER_SKELETON` | Server skeleton only (development) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `PERSONALITY_FOREIGN` | Foreign-ABI family: a ring-3 runtime hosts another system's calls (provisional) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
+| `PERSONALITY_LINUX` | Linux syscall personality (static Linux binaries) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
+| `PERSONALITY_LINUX_RUNTIME` | Host the Linux personality in a ring-3 runtime (trap reflect) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USERLAND_BOTH` | Both: native userland plus a Linux box | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
 | `USERLAND_LINUX` | Linux: BusyBox through the Linux personality | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USERLAND_NATIVE` | Native: our shell and tools, no Linux personality | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ● |

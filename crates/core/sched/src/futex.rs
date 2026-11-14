@@ -52,7 +52,7 @@ impl FutexEnv for KernelEnv {
         if crate::scheduler::current_stop_request().is_some() {
             return true;
         }
-        #[cfg(feature = "linux-abi")]
+        #[cfg(feature = "personality-linux")]
         if crate::scheduler::signal::current_deliverable() {
             return true;
         }

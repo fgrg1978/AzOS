@@ -218,7 +218,7 @@ size-update-microvm: size-kernel-microvm
 # The native-not-Unix ratchets (tools/lint/native_not_unix.py): the symbol and data denylist
 # reads the USERLAND_NATIVE kernel of each ISA. x86_64 and aarch64 are the microvm size cells
 # above; riscv64 is built here from its microvm defconfig the way size-kernel builds the dev
-# cell. The dev cell itself (size-kernel: LINUX_ABI and PERSONALITY_FOREIGN on) is the control:
+# cell. The dev cell itself (size-kernel: PERSONALITY_LINUX and PERSONALITY_FOREIGN on) is the control:
 # every marker must find its symbols there.
 NATIVE_RV_DEFCONFIG := config/defconfigs/microvm-sbc-riscv64-dev+qemu.config
 NATIVE_RV_KCONFIG   := $(OUT_BUILD)/native-riscv64.config

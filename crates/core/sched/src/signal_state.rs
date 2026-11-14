@@ -279,9 +279,9 @@ fn post_one_between(tid: u32, sig: u32, sender: u32, process: Option<u32>, betwe
     }
     if sig == SIGKILL {
         // Without the personality no task is Linux (`slot_of` found none).
-        #[cfg(feature = "linux-abi")]
+        #[cfg(feature = "personality-linux")]
         let reason = azos_linux_abi::stop::reason_of(SIGKILL as u64);
-        #[cfg(not(feature = "linux-abi"))]
+        #[cfg(not(feature = "personality-linux"))]
         let reason = super::StopReason::OPERATOR;
         return if super::task_stop(tid, true, reason) { Posted::Killed } else { Posted::NotLinux };
     }
@@ -459,7 +459,7 @@ static SIGNALLED: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TAS
 /// carries the process's end (the first mark wins, as the group's exit code
 /// does).
 pub fn mark_current_signalled(sig: u32) {
-    if !azos_limits::LINUX_ABI {
+    if !azos_limits::PERSONALITY_LINUX {
         return;
     }
     let Some(idx) = current_slot() else { return };

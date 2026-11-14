@@ -66,8 +66,8 @@ impl Arch {
 }
 
 /// Whether this kernel can run a Linux task: it has the personality (Kconfig
-/// `LINUX_ABI`), and the task is hosted by the ring-3 runtime (`runtime`,
-/// Kconfig `LINUX_RUNTIME`) or translated by the in-kernel table, which needs
+/// `PERSONALITY_LINUX`), and the task is hosted by the ring-3 runtime (`runtime`,
+/// Kconfig `PERSONALITY_LINUX_RUNTIME`) or translated by the in-kernel table, which needs
 /// the ISA's asm-generic layouts (`native`, [`Arch::native`]). A spawn of a
 /// Linux row is refused otherwise, never translated with another ISA's.
 pub const fn linux_task_runs(abi: bool, runtime: bool, native: Option<Arch>) -> bool {

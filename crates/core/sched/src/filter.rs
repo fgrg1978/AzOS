@@ -184,7 +184,7 @@ pub enum FilterVerdict {
     /// translation asks the filter about each NATIVE call it reaches,
     /// `scheduler::current_native_verdict`), or its trap is a foreign-mode
     /// one to reflect. Only `scheduler::current_syscall_verdict` answers it,
-    /// and only when Kconfig `LINUX_ABI` or `PERSONALITY_FOREIGN` is on;
+    /// and only when Kconfig `PERSONALITY_LINUX` or `PERSONALITY_FOREIGN` is on;
     /// [`SyscallFilter::verdict_for`] never does.
     Personality,
 }

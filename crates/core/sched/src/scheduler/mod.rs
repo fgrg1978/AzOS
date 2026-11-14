@@ -785,7 +785,7 @@ const EMPTY_CPU: PerCpuSched = PerCpuSched {
 unsafe fn set_current_task(cpu: usize, next_idx: usize) {
     unsafe {
         let (filter, slow) = if next_idx < MAX_TASKS {
-            if azos_limits::LINUX_ABI {
+            if azos_limits::PERSONALITY_LINUX {
                 // The word published at the slot's creation
                 // (`publish_filter_word`) and flipped by the foreign-ABI
                 // mode (`set_current_foreign_mode`): its filter's address, or
@@ -910,7 +910,7 @@ fn publish_filter_word(idx: usize) {
         return;
     }
     // A new occupant has not been signalled.
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     signal::clear_slot_signalled(idx);
     // A new occupant has registered no foreign entry and has nothing pending.
     #[cfg(feature = "personality-foreign")]

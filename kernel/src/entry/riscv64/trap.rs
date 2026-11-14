@@ -289,7 +289,7 @@ impl ArchFrame for TrapFrame {
         ctx.satp
     }
 
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     #[inline(never)]
     fn deliver_work(&mut self, from_syscall: bool) {
         signal_return(self, from_syscall);
@@ -371,7 +371,7 @@ pub(crate) fn handle_exception(frame: &mut TrapFrame) -> usize {
 ///
 /// Only `x1..x31` and `sepc` are written back: `sstatus` never comes from a
 /// user frame, so a sigreturn cannot raise its own privilege.
-#[cfg(all(target_arch = "riscv64", feature = "linux-abi"))]
+#[cfg(all(target_arch = "riscv64", feature = "personality-linux"))]
 #[inline(never)]
 pub(crate) fn signal_return(frame: &mut trap::TrapFrame, from_syscall: bool) {
     use azos_linux_abi::signal as sig;

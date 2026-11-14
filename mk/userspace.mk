@@ -658,7 +658,7 @@ $(LXHELLO_ELF_X86_64): $(LXHELLO_DIR)/lxhello_x86_64.c
 
 # ── Third-party GPL userspace: BusyBox ──────────────
 # Built only when the .config sets CONFIG_BUSYBOX=y (which needs
-# CONFIG_USERSPACE_GPL and CONFIG_LINUX_ABI); never part of the base image,
+# CONFIG_USERSPACE_GPL and CONFIG_PERSONALITY_LINUX); never part of the base image,
 # never committed, never fetched by make. The source is the gitlink
 # third_party/busybox (.gitmodules: its upstream tag), checked out by
 # `tools/build/third_party_fetch.sh busybox`; each ISA builds from a copy of it
@@ -700,7 +700,7 @@ THIRDPARTY_HASHES_X86_64 := $(OUT_BUILD)/thirdparty_hashes_x86_64.rs
 .PHONY: busybox busybox-config busybox-check busybox-one busybox-source-offer thirdparty-hashes
 busybox-config:
 	@grep -q '^CONFIG_BUSYBOX=y' $(BUSYBOX_CONFIG_FILE) || { \
-	  echo "busybox: CONFIG_BUSYBOX is not set in $(BUSYBOX_CONFIG_FILE) (needs USERSPACE_GPL and LINUX_ABI; on by default in a development build with the Linux personality)"; exit 1; }
+	  echo "busybox: CONFIG_BUSYBOX is not set in $(BUSYBOX_CONFIG_FILE) (needs USERSPACE_GPL and PERSONALITY_LINUX; on by default in a development build with the Linux personality)"; exit 1; }
 
 # What a rebuild needs: zig and the pinned source tree. Only the ELF rule below
 # runs it, so a cache that is current (the pin, the fragment and the compiler

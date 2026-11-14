@@ -2,11 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The Linux personality: in-kernel
 //! translation of Linux syscalls for the tasks whose signed topology row says
-//! `abi = "linux"`, behind Kconfig `LINUX_ABI`.
+//! `abi = "linux"`, behind Kconfig `PERSONALITY_LINUX`.
 //!
 //! # Two forms
 //!
-//! With Kconfig `LINUX_RUNTIME` a Linux row is hosted by the ring-3 runtime
+//! With Kconfig `PERSONALITY_LINUX_RUNTIME` a Linux row is hosted by the ring-3 runtime
 //! (`userspace/lib/linux_rt`) and this file answers nothing: the kernel
 //! reflects the trap (`azos_sched::foreign`) and keeps no Linux state for the
 //! task. Both forms are kept; which one a domain runs by default is decided
@@ -19,7 +19,7 @@
 //! for a Linux task (its per-CPU filter word is 0, set at the context switch
 //! from `Task::abi`), and the dispatch hands the call to the personality list
 //! (`crate::personality`), whose Linux arm is [`Linux`]. A native task never
-//! reaches this file, and with `LINUX_ABI` off the arm is not compiled.
+//! reaches this file, and with `PERSONALITY_LINUX` off the arm is not compiled.
 //!
 //! # What is preserved
 //!

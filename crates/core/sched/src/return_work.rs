@@ -8,17 +8,17 @@
 //! A kernel with neither personality has no such work and no word: [`pending`]
 //! is the constant `false`.
 
-#[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 pub static WORK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Is there return work anywhere? One relaxed load.
 #[inline(always)]
 pub fn pending() -> bool {
-    #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+    #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
     {
         WORK.load(core::sync::atomic::Ordering::Relaxed) != 0
     }
-    #[cfg(not(any(feature = "linux-abi", feature = "personality-foreign")))]
+    #[cfg(not(any(feature = "personality-linux", feature = "personality-foreign")))]
     {
         false
     }

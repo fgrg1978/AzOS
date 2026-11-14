@@ -117,16 +117,16 @@ ioport-open-unrecorded-canary = []
 # The syscall sources pulled in below name the robot crates through the shims
 # in `shims/` (robot, imu, gps); `use-robot` is what makes them do so
 # instead of importing `crates/core/syscall/src/no_robot.rs`.
-default = ["use-robot", "virtio-snd", "linux-abi", "personality-foreign", "board-io", "pkg-sec-floor"]
+default = ["use-robot", "virtio-snd", "personality-linux", "personality-foreign", "board-io", "pkg-sec-floor"]
 use-robot = []
 # Mirrors azos_syscall's `board-io`: the pulled-in khost.rs serves the `adc` key
 # (`adc_host.rs`) and handlers.rs reads the board's sensor types.
 board-io = []
 # Mirrors azos_syscall's `virtio-snd`: the pulled-in khost.rs serves the `sound` key.
 virtio-snd = []
-# Mirrors azos_syscall's `linux-abi` (the pulled-in handlers.rs): on, because
+# Mirrors azos_syscall's `personality-linux` (the pulled-in handlers.rs): on, because
 # the tests drive the file helpers the Linux personality calls.
-linux-abi = []
+personality-linux = []
 # Mirrors azos_syscall's `personality-foreign` (the pulled-in handlers.rs):
 # on, for `sys_fork`, the process copy of `SYS_FOREIGN_FORK`, and for a thread
 # that registered a foreign entry hosting a foreign program (`DOMAIN_CHILD_CAP`'s

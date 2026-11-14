@@ -219,8 +219,8 @@ threads-private-table-canary = []
 # Canary: a Linux task's filter word never carries the Linux bit, so
 # its Linux numbers are read against the native table. The gate's `linux:` rows
 # must fail with it. Never in a real build.
-# Kconfig LINUX_ABI: the Linux rows can be spawned and their robust list walked.
-linux-abi = ["dep:azos_linux_abi"]
+# Kconfig PERSONALITY_LINUX: the Linux rows can be spawned and their robust list walked.
+personality-linux = ["dep:azos_linux_abi"]
 # Kconfig PERSONALITY_FOREIGN: `src/foreign.rs`, the per-thread foreign entry, the
 # pending reflect and resume, and the ring-3 runtime's mapping.
 personality-foreign = []
@@ -412,7 +412,7 @@ azos_trace = { workspace = true }
 # The image loader's facts and initial stack (native and Linux images).
 azos_image = { workspace = true }
 # The Linux personality's numbers and layouts (pure, no state), with Kconfig
-# LINUX_ABI only.
+# PERSONALITY_LINUX only.
 azos_linux_abi = { workspace = true, optional = true }
 azos_drv_base = { workspace = true }
 azos_drv_sys  = { workspace = true }

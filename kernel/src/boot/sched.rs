@@ -451,17 +451,17 @@ pub(crate) fn install_sched_hooks() {
         azos_sched::rt::canary_running_elsewhere();
     }
     // Runtime canary: a thread's exit drops a process signal pending on it.
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     if canary!("sig-exit-drop") {
         azos_sched::scheduler::signal::canary_exit_drop();
     }
     // Runtime canary: a signal slot is cleared without waiting for its posts.
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     if canary!("sig-stale-slot") {
         azos_sched::scheduler::signal::canary_no_quiesce();
     }
     // Runtime canary: the masks `rt_sigsuspend` saves are one cell for every task.
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     if canary!("sigsuspend-shared") {
         azos_sched::scheduler::signal::canary_suspend_shared();
     }
@@ -771,7 +771,7 @@ fn task_release_all_resources(tid: u32) {
     // A job the input was lent to gives it back, and its signal
     // words go (nothing is delivered to a task that has exited).
     let _ = azos_drv_sys::uart::CONSOLE_RX.end_lend(tid);
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     azos_sched::scheduler::signal::detach(tid);
     // Children spawned with `SPAWN_F_DIE_WITH_PARENT` stop with
     // it, and a forced stop that ended this task is settled.
@@ -3766,7 +3766,7 @@ fn cap_clock_ns() -> u64 {
 // the window; the exit must wait for the post, so the slot cannot be reused
 // until the post is done. Canary `sig-stale-slot-canary` (the exit does not
 // wait): `not ok`.
-#[cfg(all(feature = "ktest", feature = "linux-abi"))]
+#[cfg(all(feature = "ktest", feature = "personality-linux"))]
 mod sig_stale_slot_ktests {
     use azos_sched::scheduler::idx_for_tid;
     use azos_sched::scheduler::signal as sig;

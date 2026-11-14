@@ -13,7 +13,7 @@
 //! - From then on [`switch`] (called by `set_current_task`, the one place a
 //!   hart changes task) saves the outgoing task's file and loads the
 //!   incoming one's, only for slots so marked. A native task pays two loads
-//!   of a flag per switch, and only with Kconfig `LINUX_ABI`.
+//!   of a flag per switch, and only with Kconfig `PERSONALITY_LINUX`.
 //! - A fork child inherits the parent's live file ([`fork_copy`]); an exec
 //!   starts clean ([`exec_reset`]).
 //!
@@ -42,8 +42,8 @@ pub const SSTATUS_FS_MASK: usize = 3 << 13;
 
 /// Does this build have tasks whose per-thread CPU state the out-of-line
 /// path moves ([`switch_slow`])? Only a Linux task's riscv64 F/D file (Kconfig
-/// `LINUX_ABI`); on the other ISAs `set_current_task` compiles none of it.
-pub const SWITCH_STATE: bool = azos_limits::LINUX_ABI && cfg!(all(target_arch = "riscv64", target_os = "none"));
+/// `PERSONALITY_LINUX`); on the other ISAs `set_current_task` compiles none of it.
+pub const SWITCH_STATE: bool = azos_limits::PERSONALITY_LINUX && cfg!(all(target_arch = "riscv64", target_os = "none"));
 
 /// A new task in slot `idx` has not used the FP file, and has no thread
 /// pointer: its first switch in loads 0 ([`switch_thread_pointer`]), never
@@ -101,7 +101,7 @@ pub fn switch_slow(prev: usize, next: usize) {
 /// and answer `true` (retry the instruction). `false`: a real illegal
 /// instruction, or a native task.
 pub fn first_use(sstatus: &mut u64) -> bool {
-    if !azos_limits::LINUX_ABI || !cfg!(all(target_arch = "riscv64", target_os = "none")) {
+    if !azos_limits::PERSONALITY_LINUX || !cfg!(all(target_arch = "riscv64", target_os = "none")) {
         return false;
     }
     if *sstatus as usize & SSTATUS_FS_MASK != 0 || !crate::scheduler::current_is_foreign() {
@@ -119,7 +119,7 @@ pub fn first_use(sstatus: &mut u64) -> bool {
 /// The current task forks child slot `child`: the child starts with the
 /// parent's live file (Linux semantics), not yet runnable.
 pub fn fork_copy(child: usize) {
-    if !azos_limits::LINUX_ABI || !cfg!(all(target_arch = "riscv64", target_os = "none")) {
+    if !azos_limits::PERSONALITY_LINUX || !cfg!(all(target_arch = "riscv64", target_os = "none")) {
         return;
     }
     let Some(me) = crate::scheduler::current_slot() else { return };
@@ -134,7 +134,7 @@ pub fn fork_copy(child: usize) {
 /// The current Linux task's live F/D file, for its signal frame;
 /// `None` when it has not used the file (riscv64 only).
 pub fn frame_save() -> Option<[u64; 33]> {
-    if !azos_limits::LINUX_ABI || !cfg!(all(target_arch = "riscv64", target_os = "none")) {
+    if !azos_limits::PERSONALITY_LINUX || !cfg!(all(target_arch = "riscv64", target_os = "none")) {
         return None;
     }
     let idx = crate::scheduler::current_slot()?;
@@ -151,7 +151,7 @@ pub fn frame_save() -> Option<[u64; 33]> {
 /// `rt_sigreturn` puts back the F/D file a signal frame saved, for a
 /// task that uses the file (riscv64 only; anything else is ignored).
 pub fn frame_load(a: &[u64; 33]) {
-    if !azos_limits::LINUX_ABI || !cfg!(all(target_arch = "riscv64", target_os = "none")) {
+    if !azos_limits::PERSONALITY_LINUX || !cfg!(all(target_arch = "riscv64", target_os = "none")) {
         return;
     }
     let Some(idx) = crate::scheduler::current_slot() else { return };

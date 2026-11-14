@@ -414,7 +414,7 @@ threads-late-start-canary = ["azos_sched/threads-late-start-canary"]
 exec-no-dethread-canary = ["azos_sched/exec-no-dethread-canary"]
 # Gate canary: a Linux writev makes one write per iovec again,
 # so another writer lands between two segments (the LXTHR writev check FAILs).
-writev-per-segment-canary = ["linux-abi", "azos_linux_abi/writev-per-segment-canary"]
+writev-per-segment-canary = ["personality-linux", "azos_linux_abi/writev-per-segment-canary"]
 thread-objects-canary = ["azos_syscall/thread-objects-canary"]
 exec-no-pid-swap-canary = ["azos_sched/exec-no-pid-swap-canary"]
 exec-bounce-pi-canary = []
@@ -448,16 +448,16 @@ pkg-sec-floor = ["azos_syscall/pkg-sec-floor"]
 threads-private-table-canary = ["azos_sched/threads-private-table-canary"]
 foreign-fork-template-tamper-canary = ["azos_syscall/foreign-fork-template-tamper-canary"]
 foreign-fork-template-noseal-canary = ["azos_syscall/foreign-fork-template-noseal-canary"]
-# Kconfig LINUX_ABI: the Linux personality (`azos_syscall::linux`) and everything that
+# Kconfig PERSONALITY_LINUX: the Linux personality (`azos_syscall::linux`) and everything that
 # calls into it is compiled; without it none of that is in the image.
-linux-abi = ["azos_syscall/linux-abi", "azos_sched/linux-abi", "dep:azos_linux_abi"]
+personality-linux = ["azos_syscall/personality-linux", "azos_sched/personality-linux", "dep:azos_linux_abi"]
 # Kconfig PERSONALITY_FOREIGN: the foreign-ABI family and the trap return's reflect
 # and resume.
 personality-foreign = ["azos_syscall/personality-foreign", "azos_sched/personality-foreign"]
-# Kconfig LINUX_RUNTIME: the ring-3 runtime that hosts the Linux personality
+# Kconfig PERSONALITY_LINUX_RUNTIME: the ring-3 runtime that hosts the Linux personality
 # (`userspace/lib/linux_rt`, built to $AZOS_OUT/build/linux_rt.elf) is embedded in the
 # kernel image and mapped into every Linux process at spawn.
-linux-runtime = []
+personality-linux-runtime = []
 # The Linux driver layer (Kconfig LINUX_DRIVERS + LX_SERVER_SKELETON): the
 # module loader's two syscalls and digest table (`azos_syscall/lx-loader`)
 # and `LXSRV.ELF`'s topology row with `start = true`

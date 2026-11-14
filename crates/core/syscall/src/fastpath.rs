@@ -621,7 +621,7 @@ fn park<R: IpcRegs>(regs: &R, slot: usize) {
 /// exit tracepoint to record, no Linux signal work pending anywhere?
 #[inline(always)]
 fn exit_is_plain() -> bool {
-    !azos_trace::syscall_on() && !(azos_limits::LINUX_ABI && azos_sched::scheduler::return_work::pending())
+    !azos_trace::syscall_on() && !(azos_limits::PERSONALITY_LINUX && azos_sched::scheduler::return_work::pending())
 }
 
 /// [`reply_accept`] resumed without a deposit (woken by an ordinary call, or

@@ -57,7 +57,7 @@ pub(crate) trait ArchFrame: Frame + ForeignRegs + Sized {
     /// Deliver the signals (or apply the `rt_sigreturn`) of the current task
     /// at its return to user mode, from a syscall or from an interrupt. Out of
     /// line and not cold: a cold callee reshapes the hot caller.
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     fn deliver_work(&mut self, from_syscall: bool);
     /// Does `cpu`'s interrupt stack still carry its magic word (riscv64's)?
     fn irq_stack_intact(_cpu: usize) -> bool {
@@ -135,11 +135,11 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
     /// constant.
     #[inline(always)]
     fn refused() -> i64 {
-        #[cfg(feature = "linux-abi")]
+        #[cfg(feature = "personality-linux")]
         {
             azos_syscall::personality::refused()
         }
-        #[cfg(not(feature = "linux-abi"))]
+        #[cfg(not(feature = "personality-linux"))]
         {
             azos_abi::error::Status::Denied.to_syscall_ret()
         }
@@ -201,13 +201,13 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
         frame.exec_enter(&ctx)
     }
 
-    #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+    #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
     #[inline(always)]
     fn return_work_pending() -> bool {
         azos_sched::scheduler::return_work::pending()
     }
 
-    #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+    #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
     /// A foreign-ABI request first: a reflected or resumed thread returns
     /// to the frame it names, and its signals wait for its next return.
     #[inline(never)]
@@ -216,7 +216,7 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
         if super::foreign::foreign_return::<Kernel, F>(frame) {
             return;
         }
-        #[cfg(feature = "linux-abi")]
+        #[cfg(feature = "personality-linux")]
         frame.deliver_work(true);
     }
 }
@@ -558,7 +558,7 @@ impl<F: ArchFrame> IrqServices<F> for Kernel {
         azos_sched::reap_stamped_sleepers();
     }
 
-    #[cfg_attr(not(feature = "linux-abi"), allow(unused_variables))]
+    #[cfg_attr(not(feature = "personality-linux"), allow(unused_variables))]
     fn user_return_work(frame: &mut F) {
         // A task told to stop (`SYS_STOP` force) that computes
         // without a syscall ends here, a safe point: it holds no kernel lock
@@ -567,7 +567,7 @@ impl<F: ArchFrame> IrqServices<F> for Kernel {
             azos_sched::scheduler::exit_if_forced();
         }
         // A Linux task computing without a syscall takes its signal here.
-        #[cfg(feature = "linux-abi")]
+        #[cfg(feature = "personality-linux")]
         {
             if azos_sched::scheduler::return_work::pending() {
                 frame.deliver_work(false);
@@ -607,7 +607,7 @@ impl Kernel {
         if !azos_drv_sys::uart::irq_handler() {
             return (false, false);
         }
-        #[cfg(feature = "linux-abi")]
+        #[cfg(feature = "personality-linux")]
         {
             if azos_drv_sys::uart::take_intr() {
                 azos_syscall::linux::console_signal(2);
@@ -623,9 +623,9 @@ impl Kernel {
 /// A Linux task's `clone`, which needs the caller's registers for the child.
 #[inline(always)]
 fn linux_clone(num: u64) -> bool {
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     return num == azos_linux_abi::nr::CLONE && azos_sched::scheduler::current_is_linux();
-    #[cfg(not(feature = "linux-abi"))]
+    #[cfg(not(feature = "personality-linux"))]
     return {
         let _ = num;
         false

@@ -984,7 +984,7 @@ read-execute (`DOMAIN_MODULE_MAP_X`, never both), and calls its init. A forged t
 larger than the verified module and a reused token are each refused. Its row holds `READ` on
 `entropy` and `ROOT_RO`, and no actuator.
 
-The Linux runtime image (`lxrt`, Kconfig `LINUX_RUNTIME`) has no row: it is
+The Linux runtime image (`lxrt`, Kconfig `PERSONALITY_LINUX_RUNTIME`) has no row: it is
 `userspace/lib/linux_rt` over the native ABI, linked at the runtime window
 (`azos_abi::foreign`) and embedded in the kernel image. The kernel maps it into every Linux
 process at spawn and starts the process there; each Linux system call the program makes

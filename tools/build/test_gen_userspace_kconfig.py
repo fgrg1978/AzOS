@@ -19,7 +19,7 @@ of the Kconfig tree and of the program metadata under userspace/:
   5. every console program the choice offers has its effect: its image in
      CONSOLE_PATH, its argv in CONSOLE_ARGS, and
      the choice offers exactly those (native sh, BusyBox sh, none);
-  6. every USERLAND choice has its effect on LINUX_ABI, USERSPACE_GPL, BUSYBOX
+  6. every USERLAND choice has its effect on PERSONALITY_LINUX, USERSPACE_GPL, BUSYBOX
      and the console program, per preset default, ISA and build type.
 
     python3 tools/build/test_gen_userspace_kconfig.py      (exit 0 = all pass)
@@ -211,7 +211,7 @@ def main():
                         and not ln.startswith("# CONFIG_CONSOLE_PROGRAM_")]
             with open(cfg, "w") as f:
                 f.writelines(kept)
-                f.write("CONFIG_USERSPACE_GPL=y\nCONFIG_LINUX_ABI=y\nCONFIG_BUSYBOX=y\n"
+                f.write("CONFIG_USERSPACE_GPL=y\nCONFIG_PERSONALITY_LINUX=y\nCONFIG_BUSYBOX=y\n"
                         f"CONFIG_CONSOLE_PROGRAM_{member}=y\n")
             rc, log = olddefconfig(tmp, cfg)
             v = values(cfg)
@@ -289,31 +289,31 @@ def main():
         for arch in ("RISCV64", "AARCH64", "X86_64"):
             isa = [f"CONFIG_ARCH_{arch}=y"]
             rc, v = userland(base + isa + ["CONFIG_USERLAND_NATIVE=y"])
-            check(rc == 0 and v.get("LINUX_ABI") is None and v.get("BUSYBOX") is None
-                  and v.get("USERSPACE_GPL") is None and v.get("LINUX_RUNTIME") is None
+            check(rc == 0 and v.get("PERSONALITY_LINUX") is None and v.get("BUSYBOX") is None
+                  and v.get("USERSPACE_GPL") is None and v.get("PERSONALITY_LINUX_RUNTIME") is None
                   and v.get("CONSOLE_PROGRAM_SH") == "y",
                   f"{arch} native: no Linux personality, no BusyBox, native console")
             rc, v = userland(base + isa + ["CONFIG_USERLAND_LINUX=y"])
             bb = arch != "X86_64"
-            check(rc == 0 and v.get("LINUX_ABI") == "y" and v.get("USERSPACE_GPL") == "y" and v.get("BUSYBOX") == "y"
+            check(rc == 0 and v.get("PERSONALITY_LINUX") == "y" and v.get("USERSPACE_GPL") == "y" and v.get("BUSYBOX") == "y"
                   and (v.get("CONSOLE_PROGRAM_BUSYBOX_SH") == "y") == bb and (v.get("CONSOLE_PROGRAM_SH") == "y") != bb
                   and v.get("CONSOLE_PATH") == ('"/fat/BUSYBOX.ELF"' if bb else '"/fat/TERMD.ELF"'),
                   f"{arch} linux: personality, GPL, BusyBox on; console {'BusyBox' if bb else 'native (no console input in the ring-3 runtime)'}")
             rc, v = userland(base + isa + ["CONFIG_USERLAND_BOTH=y"])
-            check(rc == 0 and v.get("LINUX_ABI") == "y" and v.get("BUSYBOX") == "y" and v.get("CONSOLE_PROGRAM_SH") == "y",
+            check(rc == 0 and v.get("PERSONALITY_LINUX") == "y" and v.get("BUSYBOX") == "y" and v.get("CONSOLE_PROGRAM_SH") == "y",
                   f"{arch} both: personality and BusyBox on, native console")
         rc, v = userland(["CONFIG_PRESET_GENERIC=y", "CONFIG_ARCH_RISCV64=y", "CONFIG_USERLAND_LINUX=y"])
-        check(rc == 0 and v.get("LINUX_ABI") == "y" and v.get("USERSPACE_GPL") == "y" and v.get("BUSYBOX") == "y",
+        check(rc == 0 and v.get("PERSONALITY_LINUX") == "y" and v.get("USERSPACE_GPL") == "y" and v.get("BUSYBOX") == "y",
               "linux in a release build: choosing it opts in to BusyBox")
         rc, v = userland(["CONFIG_PRESET_GENERIC=y", "CONFIG_ARCH_RISCV64=y", "CONFIG_USERLAND_BOTH=y"])
-        check(rc == 0 and v.get("LINUX_ABI") == "y" and v.get("USERSPACE_GPL") is None and v.get("BUSYBOX") is None,
+        check(rc == 0 and v.get("PERSONALITY_LINUX") == "y" and v.get("USERSPACE_GPL") is None and v.get("BUSYBOX") is None,
               "both in a release build: personality on, no GPL code by default")
         rc, v = userland(["CONFIG_PRESET_GENERIC=y", "CONFIG_ARCH_RISCV64=y", "CONFIG_HWCLASS_EMBEDDED=y",
                           "CONFIG_USERLAND_LINUX=y"])
-        check(rc == 0 and member(v) == ["NATIVE"] and v.get("LINUX_ABI") is None,
+        check(rc == 0 and member(v) == ["NATIVE"] and v.get("PERSONALITY_LINUX") is None,
               "a small board is not offered linux or both")
-        rc, v = userland(base + ["CONFIG_ARCH_RISCV64=y", "CONFIG_USERLAND_NATIVE=y", "CONFIG_LINUX_ABI=y"])
-        check(rc == 0 and v.get("LINUX_ABI") == "y" and member(v) == ["NATIVE"],
+        rc, v = userland(base + ["CONFIG_ARCH_RISCV64=y", "CONFIG_USERLAND_NATIVE=y", "CONFIG_PERSONALITY_LINUX=y"])
+        check(rc == 0 and v.get("PERSONALITY_LINUX") == "y" and member(v) == ["NATIVE"],
               "a value set by hand wins over the choice")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

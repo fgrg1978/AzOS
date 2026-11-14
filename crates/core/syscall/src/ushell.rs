@@ -56,7 +56,7 @@ pub(crate) fn stop_requested() -> bool {
     if azos_sched::scheduler::current_stop_request().is_some() {
         return true;
     }
-    #[cfg(feature = "linux-abi")]
+    #[cfg(feature = "personality-linux")]
     if azos_sched::scheduler::signal::current_deliverable() {
         return true;
     }
@@ -437,7 +437,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
                     layout_startup(out, base, &argv[..al], argc as u32, &env[..el], req.envc, cwd, block_flags, &roles)
                 })
             };
-            #[cfg(feature = "linux-abi")]
+            #[cfg(feature = "personality-linux")]
             let wrote = if child.is_hosted() {
                 write_hosted(
                     child, &argv[..al], argc, &env[..el], req.envc as usize, cwd, block_flags, &roles,
@@ -451,7 +451,7 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
             } else {
                 write_native(child)
             };
-            #[cfg(not(feature = "linux-abi"))]
+            #[cfg(not(feature = "personality-linux"))]
             let wrote = write_native(child);
             if !wrote {
                 plan.undo(me, ctid);
@@ -529,13 +529,13 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
     }
 }
 
-/// A child hosted by the ring-3 runtime (Kconfig LINUX_RUNTIME,
+/// A child hosted by the ring-3 runtime (Kconfig PERSONALITY_LINUX_RUNTIME,
 /// `crate::foreign`): the startup block of a native child, with the roles
 /// and the working directory and no strings, then the Linux initial stack
 /// below it. `a1` carries the block's address at the runtime's first
 /// instruction, where the runtime builds its descriptor table from it
 /// (`azos_linux_rt::Runtime::init`); the Linux program never sees it.
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-linux")]
 #[allow(clippy::too_many_arguments)]
 fn write_hosted(
     child: &mut azos_sched::spawn::SpawnPrepared,

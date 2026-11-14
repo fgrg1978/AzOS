@@ -12,15 +12,15 @@
 use azos_abi::error::Status;
 use azos_personality::{Native, Personality, PersonalityId};
 
-#[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 use crate::SyscallOut;
 
 const _: () = assert!(azos_sched::task::ABI_NATIVE == PersonalityId::NATIVE.0);
-#[cfg(feature = "linux-abi")]
+#[cfg(feature = "personality-linux")]
 const _: () = assert!(azos_sched::task::ABI_LINUX == PersonalityId::LINUX.0);
 
 /// A call whose filter word was 0, in the personality's own terms.
-#[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 pub(crate) trait ZeroWord {
     #[allow(clippy::too_many_arguments)]
     fn zero_word(
@@ -34,7 +34,7 @@ pub(crate) trait ZeroWord {
 /// ring-3 runtime never gets here (its entry word is the runtime's or the
 /// native one): a word-0 trap of one is a breach, not a native call under a
 /// foreign number.
-#[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 impl ZeroWord for Native {
     #[inline(always)]
     fn zero_word(
@@ -51,9 +51,9 @@ impl ZeroWord for Native {
 }
 
 azos_personality::personalities! {
-    [Native, #[cfg(feature = "linux-abi")] crate::linux::Linux]
+    [Native, #[cfg(feature = "personality-linux")] crate::linux::Linux]
     /// The call of a task whose filter word was 0, by its personality `id`.
-    #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+    #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn zero_word[id](
         num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
@@ -75,7 +75,7 @@ pub fn refused() -> i64 {
 /// [`zero_word`] for the current task: out of line, as the Linux entry it
 /// replaces was, so the dispatch that calls it keeps its size and is inlined
 /// into the trap path as before.
-#[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn zero_word_current(

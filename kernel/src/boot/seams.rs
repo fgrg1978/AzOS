@@ -7,16 +7,16 @@ use crate::*;
 
 /// The Linux runtime (`userspace/services/lxrt`), built before the kernel
 /// (`make $AZOS_OUT/build/linux_rt.elf`, a prerequisite of the image-hash table every
-/// kernel target depends on, when Kconfig `LINUX_RUNTIME` is on) and embedded
+/// kernel target depends on, when Kconfig `PERSONALITY_LINUX_RUNTIME` is on) and embedded
 /// so the kernel image's signature covers it.
-#[cfg(all(feature = "linux-runtime", target_arch = "riscv64"))]
+#[cfg(all(feature = "personality-linux-runtime", target_arch = "riscv64"))]
 static LINUX_RUNTIME_ELF: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/build/linux_rt.elf"));
-#[cfg(all(feature = "linux-runtime", target_arch = "aarch64"))]
+#[cfg(all(feature = "personality-linux-runtime", target_arch = "aarch64"))]
 static LINUX_RUNTIME_ELF: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/build/aarch64/linux_rt.elf"));
-#[cfg(all(feature = "linux-runtime", target_arch = "x86_64"))]
+#[cfg(all(feature = "personality-linux-runtime", target_arch = "x86_64"))]
 static LINUX_RUNTIME_ELF: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), "/build/x86_64/linux_rt.elf"));
-#[cfg(all(feature = "linux-runtime", not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))))]
-compile_error!("Kconfig LINUX_RUNTIME hosts the Linux personality on riscv64, aarch64 and x86_64 only");
+#[cfg(all(feature = "personality-linux-runtime", not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))))]
+compile_error!("Kconfig PERSONALITY_LINUX_RUNTIME hosts the Linux personality on riscv64, aarch64 and x86_64 only");
 
 /// Allocate and publish the vDSO page: the shared timing page every
 /// user process maps read-only at `VDSO_USER_BASE` so ring 3 can read
@@ -38,13 +38,13 @@ compile_error!("Kconfig LINUX_RUNTIME hosts the Linux personality on riscv64, aa
 pub(crate) fn install_vdso(timebase_hz: u64, counter_scale: Option<(u64, u64, u64)>) {
     {
         azos_mm::vdso::vdso_init();
-        // Kconfig LINUX_RUNTIME: the ring-3 half of the Linux personality,
+        // Kconfig PERSONALITY_LINUX_RUNTIME: the ring-3 half of the Linux personality,
         // which `spawn` maps into every Linux process.
-        #[cfg(feature = "linux-runtime")]
+        #[cfg(feature = "personality-linux-runtime")]
         azos_sched::foreign::set_runtime_image(LINUX_RUNTIME_ELF);
         // The riscv64 sigreturn trampoline Linux handlers return to
         // (a no-op on aarch64 and without the personality).
-        #[cfg(feature = "linux-abi")]
+        #[cfg(feature = "personality-linux")]
         azos_mm::vdso::sigtramp_init(&azos_linux_abi::signal::RV_SIGRETURN_CODE);
         azos_mm::vdso::vdso_set_timebase(timebase_hz);
         // riscv64: ring 3 reads `time` itself when the boot hart's read of it
