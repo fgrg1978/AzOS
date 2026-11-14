@@ -152,6 +152,8 @@ sshd-coreutil-canary = ["azos_topology/sshd-coreutil-canary"]
 # The family tools without capabilities, and the drivetrain moved to
 # FLIGHT.ELF (gate rows).
 family-cap-canary = ["azos_topology/family-cap-canary"]
+# The shell's launch grants for family tools the domain does not ship: the launch test must turn red.
+sh-unshipped-launch-canary = ["azos_topology/sh-unshipped-launch-canary"]
 flight-tool-drivetrain = ["azos_topology/flight-tool-drivetrain"]
 # The Linux personality's test row (LXHELLO.ELF).
 linux-abi-test = ["azos_topology/linux-abi-test"]

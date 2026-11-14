@@ -3138,7 +3138,64 @@ const fn caps_concat<const N: usize>(a: &[CapSpec<'static>], b: &[CapSpec<'stati
     out
 }
 
-const SH_CAPS_BASE: &[CapSpec] = &[
+/// Does the shell's launch list keep a grant to start `image`? Not when it
+/// names a family tool this domain does not ship (`flight` is [`FLIGHT_ROW`],
+/// `behavior` [`BEHAVIOR_ROW`]): no grant names an image the volume cannot carry.
+///
+/// **Canary.** `sh-unshipped-launch-canary` keeps every grant.
+pub const fn sh_launch_kept(image: &[u8], flight: bool, behavior: bool) -> bool {
+    if cfg!(feature = "sh-unshipped-launch-canary") {
+        return true;
+    }
+    !(bytes_eq(image, TASK_FLIGHT_IMAGE) && !flight) && !(bytes_eq(image, TASK_BEHAVIOR_IMAGE) && !behavior)
+}
+
+/// How many grants of the shell's listed launches this domain drops ([`sh_launch_kept`]).
+pub const SH_LAUNCHES_DROPPED: usize = SH_CAPS_LISTED.len() - SH_CAPS_BASE.len();
+
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn sh_kept(c: &CapSpec) -> bool {
+    sh_launch_kept(c.target.as_bytes(), FLIGHT_ROW, BEHAVIOR_ROW)
+}
+
+const SH_CAPS_BASE_LEN: usize = {
+    let mut n = 0;
+    let mut i = 0;
+    while i < SH_CAPS_LISTED.len() {
+        n += sh_kept(&SH_CAPS_LISTED[i]) as usize;
+        i += 1;
+    }
+    n
+};
+const SH_CAPS_BASE_KEPT: [CapSpec<'static>; SH_CAPS_BASE_LEN] = {
+    let mut out = [SH_CAPS_LISTED[0]; SH_CAPS_BASE_LEN];
+    let (mut i, mut n) = (0, 0);
+    while i < SH_CAPS_LISTED.len() {
+        if sh_kept(&SH_CAPS_LISTED[i]) {
+            out[n] = SH_CAPS_LISTED[i];
+            n += 1;
+        }
+        i += 1;
+    }
+    out
+};
+const SH_CAPS_BASE: &[CapSpec] = &SH_CAPS_BASE_KEPT;
+/// Every grant the shell may hold outside `CONSOLE_LOCKDOWN` before the
+/// optional rows' launches; [`SH_CAPS_BASE`] is the part this domain keeps.
+const SH_CAPS_LISTED: &[CapSpec] = &[
     CapSpec {
         kind: CapKind::Node,
         perms: CapPerms::EXEC,

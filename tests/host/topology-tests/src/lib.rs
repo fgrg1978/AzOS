@@ -5148,10 +5148,10 @@ mod launch_cap_tests {
         for (img, present) in [(&b"FLIGHT.ELF"[..], FLIGHT_ROW), (b"BEHAVIOR.ELF", BEHAVIOR_ROW), (b"CONFIG.ELF", true), (b"OTA.ELF", true)] {
             let row = topo.find_task(&MaybeStr::from_bytes(img));
             assert_eq!(row.is_some(), present, "{:?}: a family tool's row follows its USERSPACE_ option", core::str::from_utf8(img));
-            // The shell's launch list is fixed: it names all four tools in every domain.
             let launches = topo.caps_of(sh).iter()
                 .any(|c| c.kind == CapKind::Node && c.target == MaybeStr::from_bytes(img));
-            assert_eq!(launches, !azos_limits::CONSOLE_LOCKDOWN);
+            assert_eq!(launches, present && !azos_limits::CONSOLE_LOCKDOWN,
+                       "{:?}: the shell may start a family tool the domain ships, outside the lockdown", core::str::from_utf8(img));
             let Some(row) = row else {
                 continue;
             };
@@ -5191,6 +5191,26 @@ mod launch_cap_tests {
         assert_eq!(autorun_motors,
                    azos_topology::builder::DRIVETRAIN && !cfg!(feature = "flight-tool-drivetrain"));
         assert!(topo.admission_check().is_ok(), "one writer per motor");
+    }
+
+    /// **No launch grant names a family tool the domain does not ship.** Asked
+    /// both ways, the shell keeps its grant to start `FLIGHT.ELF` or
+    /// `BEHAVIOR.ELF` exactly when the domain ships it, and every other grant
+    /// whatever it ships; the built list drops one grant per absent tool.
+    ///
+    /// **Canary.** `sh-unshipped-launch-canary` keeps every grant.
+    #[test]
+    fn the_shell_launches_only_the_family_tools_the_domain_ships() {
+        use azos_topology::builder::{sh_launch_kept, BEHAVIOR_ROW, FLIGHT_ROW, SH_LAUNCHES_DROPPED};
+        for (flight, behavior) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(sh_launch_kept(b"FLIGHT.ELF", flight, behavior), flight, "FLIGHT.ELF with flight={flight}");
+            assert_eq!(sh_launch_kept(b"BEHAVIOR.ELF", flight, behavior), behavior, "BEHAVIOR.ELF with behavior={behavior}");
+            for img in [&b"TOOLBOX.ELF"[..], b"POWER.ELF", b"CONFIG.ELF", b"OTA.ELF", b"FLIGHT"] {
+                assert!(sh_launch_kept(img, flight, behavior), "{:?} is every domain's", core::str::from_utf8(img));
+            }
+        }
+        assert_eq!(SH_LAUNCHES_DROPPED, !FLIGHT_ROW as usize + !BEHAVIOR_ROW as usize,
+                   "the shell's list drops one grant per family tool this domain leaves out");
     }
 
     /// Flight is pair-wide: a row holding `WRITE` on the `flight` endpoint

@@ -256,6 +256,9 @@ trace-cap-canary = []
 # their capabilities; every family operation must be refused and recorded.
 # Never in a real build.
 family-cap-canary = []
+# Canary: the shell keeps its grants to start FLIGHT.ELF and BEHAVIOR.ELF in a
+# domain that does not ship them. Never in a real build.
+sh-unshipped-launch-canary = []
 # Gate row: the drivetrain (motor.0/motor.1 WRITE) is FLIGHT.ELF's
 # instead of the autorun row's, so `flight arm` from the user shell can
 # succeed (one writer per motor). Implies the actuation profile.

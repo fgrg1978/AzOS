@@ -14555,6 +14555,10 @@ host_job host_canary_row "sshd: unread replies canary" sshd-tests sshd-backlog-c
 host_job opt_host_row "sshd: row with COREUTIL launch on" topology-tests CONFIG_SSHD_COREUTIL_EXEC=y the_ssh_row
 host_job host_canary_row "sshd: COREUTIL launch canary" topology-tests sshd-coreutil-canary \
     the_ssh_row_starts_the_write_tools_only_when_the_option_says_so
+# The shell holds no grant to start a family tool the domain does not ship
+# (FLIGHT.ELF, BEHAVIOR.ELF outside the robot domain); the canary keeps them.
+host_job host_canary_row "sh: launch of unshipped family tools canary" topology-tests sh-unshipped-launch-canary \
+    the_shell_launches_only_the_family_tools_the_domain_ships
 # The installer's subtree (/fat/PKG) is changed only by a tree rooted there
 # (FS_PKG_DIR_RESERVED): the suite's own cell has it on; off, a wide tree covers it.
 host_job opt_host_row "fs: /fat/PKG not reserved" syscall-tests CONFIG_FS_PKG_DIR_RESERVED=n only_a_tree_rooted_at_the_installers_subtree_changes_it
