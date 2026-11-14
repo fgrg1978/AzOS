@@ -49,6 +49,10 @@ azos_devif = { workspace = true }
 azos_idl = { workspace = true }
 # The Linux personality's numbers and layouts (pure, no state).
 azos_linux_abi = { workspace = true, optional = true }
+# The Linux personality's one body (`userspace/lib/linux_rt`), instantiated in
+# the kernel over the in-kernel native calls for the calls moved to it
+# (`src/linux_native.rs`).
+azos_linux_rt = { path = "../../../userspace/lib/linux_rt", optional = true }
 # SHA-256 of a module for `DOMAIN_MODULE_VERIFY` (stage L0b, `lx-loader`) and the
 # node identity `LinkKey::node_key` derives (DICE-ID, `azos_crypto::dice`).
 azos_crypto = { workspace = true }
@@ -190,7 +194,7 @@ energy = ["azos_sched/energy"]
 ktest = []
 # Kernel feature `personality-linux` (Kconfig PERSONALITY_LINUX): `src/linux.rs`, the Linux personality's
 # translation, and the spawn paths that start a Linux task.
-personality-linux = ["dep:azos_linux_abi", "azos_sched/personality-linux"]
+personality-linux = ["dep:azos_linux_abi", "dep:azos_linux_rt", "azos_sched/personality-linux"]
 # Kconfig PERSONALITY_FOREIGN: `src/foreign.rs`, the foreign-ABI family, and the
 # reflect of a foreign-mode trap.
 personality-foreign = ["azos_sched/personality-foreign"]

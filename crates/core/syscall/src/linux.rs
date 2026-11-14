@@ -38,13 +38,14 @@
 //!
 //! # What the personality keeps
 //!
-//! Per Linux task, in a small pool keyed by TID ([`PROCS`]): the descriptor
-//! table (small integers onto console / `Cap<File>` handles / pipe regions /
-//! open directories), the working directory, the signal actions and mask
-//! (state only: no delivery yet, which is a later stage), and the
-//! umask. The pool entry is written at spawn ([`proc_init`],
-//! [`proc_set_startup`]) and dropped at `exit_group`; an entry whose task is
-//! gone is reused.
+//! Per Linux process, in a small pool ([`PROCS`]) whose entry the task's
+//! [`State`] names: the descriptor table (small integers onto console /
+//! `Cap<File>` handles / pipe regions / open directories), the working
+//! directory, and the signal actions and mask. The umask is the
+//! personality's one body's (`crate::linux_native`: the hosted runtime's
+//! code, instantiated in the kernel for the calls moved to it). The pool
+//! entry is written at spawn ([`proc_init`], [`proc_set_startup`]) and
+//! dropped at `exit_group`; an entry whose task is gone is reused.
 //!
 //! `clone` in the fork and vfork shapes ([`sys_clone`]: the child is seeded
 //! from its row and shares the parent's open descriptions) and `execve` of
@@ -74,7 +75,7 @@ use azos_linux_abi::signal as sig;
 use azos_sched::scheduler::signal as sigst;
 
 /// Linux tasks alive at once.
-const PROCS: usize = 8;
+pub(crate) const PROCS: usize = 8;
 const _: () = assert!(PROCS < u8::MAX as usize, "State::proc holds an entry index + 1");
 /// Descriptors per Linux task (0..FDS).
 const FDS: usize = 16;
@@ -141,7 +142,6 @@ struct Proc {
     cwd: [u8; CWD_MAX],
     cwd_len: u8,
     act: [lx::KSigaction; NSIG],
-    umask: u32,
     /// The topology row (image name) the task runs under: what a forked
     /// child is reseeded from, and the only row `execve` may enter.
     row: [u8; 16],
@@ -164,7 +164,6 @@ const PROC_FREE: Proc = Proc {
     cwd: [0; CWD_MAX],
     cwd_len: 0,
     act: [KSA_DFL; NSIG],
-    umask: 0o022,
     row: [0; 16],
     row_len: 0,
     exe: [0; EXE_MAX],
@@ -206,13 +205,18 @@ impl azos_personality::StateWord for State {
     }
 }
 
+/// The index of the entry the current task's [`State`] names.
+fn my_index() -> Option<usize> {
+    use azos_personality::StateWord;
+    usize::from(State::from_word(azos_sched::scheduler::current_personality_state()).proc).checked_sub(1)
+}
+
 /// Run `f` on the current task's entry, the one its [`State`] names. `None`
 /// when it has none (a Linux task always has one: a spawn that cannot give
 /// it one is refused), or when the entry named is no longer its process's.
 fn with_me<R>(f: impl FnOnce(&mut Proc) -> R) -> Option<R> {
-    use azos_personality::StateWord;
     let me = azos_sched::current_proc_tid();
-    let i = usize::from(State::from_word(azos_sched::scheduler::current_personality_state()).proc).checked_sub(1)?;
+    let i = my_index()?;
     let mut t = TABLE.lock();
     t.get_mut(i).filter(|p| p.tid == me && me != 0).map(f)
 }
@@ -246,6 +250,9 @@ pub fn proc_init(tid: u32, row: &str, exe: &[u8]) -> bool {
     p.exe_len = exe.len() as u8;
     // Its signal words, every disposition the default.
     sigst::attach(tid, 0, ignored_of(&p.act));
+    drop(t);
+    // Outside `TABLE`: the instance's lock yields while another holds it.
+    crate::linux_native::start(i, tid, exe);
     true
 }
 
@@ -496,8 +503,7 @@ pub fn dispatch(
             azos_sched::current_task_tid() as i64
         }
         nr::FUTEX => sys_futex(a0, a1, a2, a3, a4, a5),
-        // No users on this kernel (POSIX subset rule 3): everyone is 0.
-        nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0,
+        nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID | nr::UNAME | nr::UMASK => one_body(num, a0),
         nr::CLONE => sys_clone(a0, a1, a2, a3, a4, sepc, user_sp, regs),
         nr::RT_SIGRETURN => sys_rt_sigreturn(user_sp),
         // Out of the big `match`, for the reason the identity calls
@@ -516,6 +522,15 @@ pub fn dispatch(
             r
         }
     }
+}
+
+/// A call of a family moved to the personality's one body
+/// (`crate::linux_native`, the code the hosted runtime runs), answered by the
+/// current process's instance of it. Out of line: `uname`'s record is on its
+/// frame, not [`dispatch`]'s.
+#[inline(never)]
+fn one_body(num: u64, a0: u64) -> i64 {
+    my_index().and_then(|i| crate::linux_native::call(i, num, a0)).unwrap_or_else(|| unanswered(num))
 }
 
 /// Everything but the identity calls. `#[inline(never)]` is structural: see
@@ -588,16 +603,6 @@ fn dispatch_slow(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64)
             }
             sys_tkill(a0 as i64, a1 as i64, a2)
         }
-        nr::UNAME => {
-            let u = lx::utsname_bytes(arch(), b"azos");
-            if put_user(a0, &u) { 0 } else { neg(le::EFAULT) }
-        }
-        nr::UMASK => with_me(|p| {
-            let old = p.umask;
-            p.umask = (a0 & 0o777) as u32;
-            old as i64
-        })
-        .unwrap_or(0o022),
         nr::GETPPID => azos_sched::scheduler::current_task_parent_tid() as i64,
         // The head of this thread's robust futex list, walked at its
         // exit (`scheduler::robust_list_exit`). Linux's only length, else
@@ -2647,9 +2652,9 @@ fn fork_child_setup(parent: u32, child: u32) -> bool {
     dst.cwd = src.cwd;
     dst.cwd_len = src.cwd_len;
     dst.act = src.act;
-    dst.umask = src.umask;
     let ign = ignored_of(&dst.act);
     drop(t);
+    crate::linux_native::fork(ci, pi);
     sigst::attach(child, mask, ign);
     true
 }

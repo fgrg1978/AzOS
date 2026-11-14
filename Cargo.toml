@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 exclude = [
+    # azos_linux_rt — the Linux personality's body: its own workspace (the
+    # hosted runtime links it), a path dependency of azos_syscall.
+    "userspace/lib/linux_rt",
     "userspace/services/companion_client",
     "userspace/services/reflex",
     # uhello — minimal Rust user-space ELF.

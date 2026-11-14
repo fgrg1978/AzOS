@@ -87,6 +87,8 @@ pub mod exec_grant;
 // The Linux personality's translation (Kconfig `PERSONALITY_LINUX`).
 #[cfg(feature = "personality-linux")]
 pub mod linux;
+#[cfg(feature = "personality-linux")]
+mod linux_native;
 #[cfg(feature = "personality-foreign")]
 pub mod foreign;
 // The personalities this build enables and the calls routed through them.
