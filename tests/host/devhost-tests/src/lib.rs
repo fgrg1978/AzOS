@@ -47,7 +47,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::thread::{self, JoinHandle, ThreadId};
 
 use azos_abi::cap::CapPerms;
-use azos_topology::placement::{Host, PlaceSpec};
+use azos_safety_list::{Host, PlaceSpec};
 
 use buzzer::{BuzzerHost, Played};
 use caller::Caller;
@@ -154,11 +154,11 @@ enum Msg {
 /// safety decision reads. The buzzer's is not:
 ///
 /// ```
-/// const DRIVER: &str = azos_topology::placement::BUZZER.driver;
+/// const DRIVER: &str = azos_safety_list::BUZZER.driver;
 /// # use azos_devhost_tests::{host::{DeviceHost, HostError, Who}, Harness, Ring3Shaped, Timed, PLACE};
 /// # use azos_devif::MsgDesc;
 /// # use azos_hwbus::Device;
-/// # use azos_topology::placement::PlaceSpec;
+/// # use azos_safety_list::PlaceSpec;
 /// struct Host;
 /// impl DeviceHost for Host {
 ///     const KEY: u16 = 0;
@@ -186,7 +186,7 @@ enum Msg {
 /// # use azos_devhost_tests::{host::{DeviceHost, HostError, Who}, Harness, Ring3Shaped, Timed, PLACE};
 /// # use azos_devif::MsgDesc;
 /// # use azos_hwbus::Device;
-/// # use azos_topology::placement::PlaceSpec;
+/// # use azos_safety_list::PlaceSpec;
 /// struct Host;
 /// impl DeviceHost for Host {
 ///     const KEY: u16 = 0;
@@ -212,7 +212,7 @@ pub struct Ring3Shaped {
 
 impl<H: DeviceHost + Timed + Send + 'static> Harness<H> for Ring3Shaped {
     fn start(host: H, place: PlaceSpec) -> (Self, Result<(), HostError>) {
-        const { assert!(!azos_topology::placement::safety_read(H::DRIVER), "a driver a safety decision reads has no ring-3 host") };
+        const { assert!(!azos_safety_list::safety_read(H::DRIVER), "a driver a safety decision reads has no ring-3 host") };
         let (port, rx) = channel::<Msg>();
         let (bound_tx, bound_rx) = channel();
         let thread = thread::spawn(move || {

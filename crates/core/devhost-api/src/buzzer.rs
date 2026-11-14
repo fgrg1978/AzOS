@@ -15,7 +15,7 @@ use core::marker::PhantomData;
 use azos_abi::ipc_msg::MsgDesc;
 use azos_buzzer::{Driver, Player, Pwm};
 use azos_hwbus::Device;
-use azos_topology::placement::PlaceSpec;
+use azos_safety_list::PlaceSpec;
 
 use crate::host::{DeviceHost, HostError, HostLock, Who};
 
@@ -62,7 +62,7 @@ impl<P: Pwm + Send, L: HostLock<Played<P>>> DeviceHost for BuzzerHost<P, L> {
     const KEY: u16 = 0;
     /// The sound is all it holds, and a host that starts silent rebuilds it.
     const STATELESS: bool = true;
-    const DRIVER: &'static str = azos_topology::placement::BUZZER.driver;
+    const DRIVER: &'static str = azos_safety_list::BUZZER.driver;
 
     /// Silent before it serves. A row may not say `stateless` of a host that is not.
     fn bind(&self, _: Option<&Device>, place: &PlaceSpec) -> Result<(), HostError> {

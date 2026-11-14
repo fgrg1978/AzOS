@@ -106,7 +106,7 @@ CORE_CRATES="
 abi arch/facade arch/api arch/riscv arch/aarch64 arch/x86_64 common sync mm limits
 api base irqchip sys gpio kill-switch bus virtio virtio-proto block net sensor actuator power
 ina219 buzzer rings records seclog pci dma iommu
-ipc sched syscall devhost devhost-api stack energy
+ipc sched syscall devhost devhost-api safety-list stack energy
 crypto
 actuation channel ext-api
 config topology dtb
@@ -149,6 +149,8 @@ kit image hyp-api
 # kernel's device hosts and the caller of a hosted op, which it holds.
 # `devhost-api` (the DeviceHost contract and the buzzer's host, which a
 # ring-3 driver links too) is CORE for the same reason: `devhost` depends on it.
+# `safety-list` (the safety-read list and the placement record, no dependency)
+# is CORE: `topology` and `devhost-api` depend on it.
 
 # `energy` joined CORE: the scheduler's energy seams and
 # utilisation tracker (pure, no_std); `sched` (CORE) depends on it.

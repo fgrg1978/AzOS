@@ -10,6 +10,8 @@ description = "AZOS static topology. Parses signed CAPS.TOML + SCHED.TOML into a
 name = "azos_topology"
 
 [dependencies]
+# The safety-read list and the placement record (re-exported by `placement`).
+azos_safety_list = { path = "../safety-list" }
 azos_abi = { workspace = true }
 azos_crypto = { workspace = true }
 azos_limits = { workspace = true }

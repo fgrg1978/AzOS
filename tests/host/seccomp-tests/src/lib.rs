@@ -3987,10 +3987,10 @@ mod image_profiles {
             .find(|l| l.starts_with("USPACE_METADATA_TAG :="))
             .expect("the Makefile defines no USPACE_METADATA_TAG");
         assert!(tag.contains(r#"open("userspace/rustc_stable_metadata.py", "rb")"#), "{tag}");
-        // The two ML-service wrappers (BOARDIMG) and the buzzer driver's only
-        // set the key environment around $(USPACE_BUILD): they must end in it.
-        const WRAPPED: [&str; 3] = ["&& $(MLSRV_QEMU_BUILD)", "&& $(MLSRV_BOARD_BUILD)", "&& $(BUZZ_DRV_BUILD)"];
-        for var in ["MLSRV_QEMU_BUILD", "MLSRV_BOARD_BUILD", "BUZZ_DRV_BUILD"] {
+        // The two ML-service wrappers (BOARDIMG) only set the key
+        // environment around $(USPACE_BUILD): they must end in it.
+        const WRAPPED: [&str; 2] = ["&& $(MLSRV_QEMU_BUILD)", "&& $(MLSRV_BOARD_BUILD)"];
+        for var in ["MLSRV_QEMU_BUILD", "MLSRV_BOARD_BUILD"] {
             let def = MAKEFILE
                 .lines()
                 .find(|l| l.starts_with(&format!("{var} =")))

@@ -289,7 +289,7 @@ dependencies = [
  "azos_buzzer",
  "azos_devif",
  "azos_hwbus",
- "azos_topology",
+ "azos_safety_list",
 ]
 
 [[package]]
@@ -1090,6 +1090,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_safety_list"
+version = "0.1.0"
+
+[[package]]
 name = "azos_sched"
 version = "0.1.0"
 dependencies = [
@@ -1226,6 +1230,7 @@ dependencies = [
  "azos_hwbus",
  "azos_limits",
  "azos_rings",
+ "azos_safety_list",
 ]
 
 [[package]]

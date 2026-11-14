@@ -796,8 +796,9 @@ endmenu # CAN bus
 # .config that sets DRV_<NAME>_PLACEMENT_RING3 for one), the `neverallow`
 # rule `safety-read-device-not-ring3` (refuses a signed ring-3 row that holds
 # the registers or the line of one's device) and
-# `azos_topology::placement::Elastic` (never moves one); the last two through
-# crates/core/topology/build.rs. A driver without `hwbus=` sits on a bus
+# `azos_topology::placement::Elastic` (never moves one); the last two, and
+# every ring-3 host's compile-time check, through the list
+# crates/core/safety-list/build.rs generates. A driver without `hwbus=` sits on a bus
 # another listed driver owns (motor, ESC, RC, IMU, rangefinder, ADS1115). A driver joins the list only by a
 # reviewed change to this file. Drivers of Linux origin always run in ring 3
 # (none is in the tree yet).

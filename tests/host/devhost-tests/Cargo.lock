@@ -77,6 +77,7 @@ dependencies = [
  "azos_buzzer",
  "azos_devif",
  "azos_hwbus",
+ "azos_safety_list",
  "azos_topology",
 ]
 
@@ -127,6 +128,10 @@ name = "azos_rings"
 version = "0.1.0"
 
 [[package]]
+name = "azos_safety_list"
+version = "0.1.0"
+
+[[package]]
 name = "azos_topology"
 version = "0.1.0"
 dependencies = [
@@ -136,6 +141,7 @@ dependencies = [
  "azos_hwbus",
  "azos_limits",
  "azos_rings",
+ "azos_safety_list",
 ]
 
 [[package]]

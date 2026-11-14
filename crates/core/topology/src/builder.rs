@@ -158,7 +158,7 @@ pub const FLIGHT_ROW: bool = azos_limits::USERSPACE_FLIGHT;
 /// `BEHAVIOR.ELF` (Kconfig `USERSPACE_BEHAVIOR`, which exists only with the robot extension).
 pub const BEHAVIOR_ROW: bool = azos_limits::USERSPACE_BEHAVIOR;
 /// The buzzer ring-3 host's image, the name of its row.
-pub const TASK_BUZZDRV_IMAGE: &[u8] = b"BUZZDRV.ELF";
+pub const TASK_BUZZDRV_IMAGE: &[u8] = azos_safety_list::BUZZER.row;
 /// Does this topology declare the buzzer's ring-3 host? Whenever the volume
 /// carries `BUZZDRV.ELF` (Kconfig `USERSPACE_BUZZDRV`, which needs `BOARD_IO`).
 pub const BUZZDRV_ROW: bool = azos_limits::USERSPACE_BUZZDRV;

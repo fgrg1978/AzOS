@@ -54,7 +54,7 @@ use azos_buzzer::{Pwm, BUZZER_PWM_CHANNEL, SOURCE_MARKER};
 use azos_devhost_api::buzzer::{BuzzerHost, Played};
 use azos_devhost_api::{DeviceHost, HostLock, Who};
 use azos_devif::MsgDesc;
-use azos_topology::placement::PlaceSpec;
+use azos_safety_list::PlaceSpec;
 use azos_libsys as sys;
 use azos_drvkit::PortIo;
 use azos_pcspk::{PcSpeaker, PORT_GATE, RANGE_GATE, RANGE_PIT};
@@ -305,7 +305,7 @@ impl Who for Badge {
 /// `after`, answered. A driver a safety decision reads has no ring-3 host, so
 /// this does not build for one.
 fn serve<H: DeviceHost>(host: &H, before: impl Fn(), after: impl Fn()) -> ! {
-    const { assert!(!azos_topology::placement::safety_read(H::DRIVER), "a driver a safety decision reads has no ring-3 host") };
+    const { assert!(!azos_safety_list::safety_read(H::DRIVER), "a driver a safety decision reads has no ring-3 host") };
     loop {
         let mut req = MsgDesc::default();
         let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {

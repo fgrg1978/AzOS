@@ -506,8 +506,9 @@ KCONFIG_TO_CARGO_FEATURE = _load_tags()
 
 # The `# safety-read: <NAME> [hwbus=...] <what reads it>` lines: the closed list of drivers
 # a safety decision reads, never placed in ring 3. They live in this one file;
-# crates/core/topology/build.rs reads the same lines for the signed topology's
-# `neverallow` rule and the placement controller.
+# crates/core/safety-list/build.rs reads the same lines for the signed
+# topology's `neverallow` rule, the placement controller and the ring-3 hosts'
+# compile-time check.
 SAFETY_READ_FILE = os.path.join("config", "subsys", "Kconfig.drivers")
 _SAFETY_READ_RE = re.compile(r"^\s*#\s*safety-read:\s*(\S+)\s*(.*?)\s*$")
 

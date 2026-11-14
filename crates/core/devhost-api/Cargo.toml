@@ -11,7 +11,7 @@ azos_abi = { path = "../abi" }
 azos_buzzer = { path = "../../drivers/buzzer" }
 azos_devif = { path = "../devif" }
 azos_hwbus = { path = "../../drivers/hwbus" }
-azos_topology = { path = "../topology" }
+azos_safety_list = { path = "../safety-list" }
 
 [features]
 # Canary (tests/host/devhost-tests): the buzzer host's `quiesce` keeps the sound
