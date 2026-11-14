@@ -99,7 +99,7 @@ pub(crate) unsafe fn rlct_clone(stack: *mut usize) -> Result<OsTid> {
     let sp = stack as usize & !15;
     let tls = unsafe { thread_pointer_for(stack) };
     // The thread is named by its TCB here; its native handle is closed at once.
-    azos_libsys::thread::create_with_tls(thread_entry, sp, stack as u64, core::ptr::null_mut(), tls)
+    let _ = azos_libsys::thread::create_with_tls(thread_entry, sp, stack as u64, core::ptr::null_mut(), tls)
         .map_err(|e| errno_of(-(e.code() as isize)))?;
     // words[3] is the new thread's TCB.
     Ok(os_tid_of(unsafe { *stack.add(3) }))
