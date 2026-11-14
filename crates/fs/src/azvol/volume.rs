@@ -845,8 +845,7 @@ impl<D: BlockDev> Volume<D> {
         new_sb.deadlist = deadf.to_disk();
         let mut buf = vec![0u8; BLOCK_SIZE];
         new_sb.encode(&mut buf);
-        core.dev.write_blocks(SB_SLOTS[(txn & 1) as usize], &buf).map_err(|_| Error::Io)?;
-        core.dev.barrier().map_err(|_| Error::Io)?;
+        core.dev.commit_blocks(SB_SLOTS[(txn & 1) as usize], &buf).map_err(|_| Error::Io)?;
         // 4. durable: the old tree's blocks may be reused, and the device may
         // deallocate them (nothing is allocated before this returns)
         *sb = new_sb;

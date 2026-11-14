@@ -16,6 +16,10 @@ description = "Host-side tests for crates/fs/src/fat32.rs and crates/fs/src/vfs.
 doctest = false
 
 [features]
+# The durability table's canaries (crates/drivers/api): the `durability_table`
+# rows of a device without FUA go red (sync), of one with FUA (dropped).
+sync-without-flush-canary = ["azos_drv_api/sync-without-flush-canary"]
+fua-silently-dropped-canary = ["azos_drv_api/fua-silently-dropped-canary"]
 # Round 48 canary: per-descriptor offsets (see crates/fs).
 fd-private-offset-canary = []
 # Mirrors crates/fs's: a table hands out descriptors from 3

@@ -258,6 +258,85 @@ pub trait BlockDev {
     }
 }
 
+// ── The durability table ────────────────────────────────────────────────
+//
+// What a filesystem asks of the device so that an operation of its is durable
+// when it returns, as data: one row per op, by what the device offers. A
+// filesystem reads the row instead of choosing flags itself, so a device
+// without native FUA is never sent a FUA write it would refuse or ignore, and
+// no op that must survive a power cut ends without a FUA write or a flush.
+
+/// A filesystem operation, as the durability table knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsOp {
+    /// Make every completed write durable (`fsync`, a volume sync): the last
+    /// write-back run of the sync, if it has one, is the write the row is for.
+    Sync,
+    /// The write that commits a transaction (a superblock, a journal record),
+    /// once the caller's barrier has ordered what it commits.
+    MetaCommit,
+    /// A data write that commits nothing; ordered by the caller's epochs.
+    DataWrite,
+    /// The record a crash leaves behind: durable on its own, ordered after
+    /// nothing.
+    CrashLog,
+    /// The write that switches the boot slot: every write before it (the new
+    /// slot's image) durable first, and the switch durable when it returns.
+    SlotSwitch,
+}
+
+/// What [`required_flags`] answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Required {
+    /// The write with these flags is the whole op: durable when it completes.
+    Flags(u32),
+    /// The write with these flags, then a device flush: durable when the
+    /// flush completes.
+    FlushAfter(u32),
+    /// Nothing can make the op durable on this device (it has no medium):
+    /// refused before anything is written.
+    Refuse,
+}
+
+/// The durability table: what `op` needs from a device of geometry `geo`.
+/// `geo.fua` is set only for a native FUA the build relies on (Kconfig
+/// `BLK_FUA`); everywhere else the row ends with a flush.
+pub const fn required_flags(op: FsOp, geo: Geometry) -> Required {
+    if geo.sectors == 0 {
+        return Required::Refuse;
+    }
+    let fua = geo.fua && !cfg!(feature = "fua-silently-dropped-canary");
+    match (op, fua) {
+        (FsOp::DataWrite, _) => Required::Flags(0),
+        (FsOp::Sync, true) | (FsOp::SlotSwitch, true) => Required::Flags(FLAG_PREFLUSH | FLAG_FUA),
+        (FsOp::MetaCommit, true) | (FsOp::CrashLog, true) => Required::Flags(FLAG_FUA),
+        // Gate canary `fua-silently-dropped-canary`: a device with FUA is
+        // sent the row without it and nothing behind it.
+        (FsOp::Sync, false) | (FsOp::SlotSwitch, false) if geo.fua => Required::Flags(FLAG_PREFLUSH),
+        (FsOp::MetaCommit, false) | (FsOp::CrashLog, false) if geo.fua => Required::Flags(0),
+        // Gate canary `sync-without-flush-canary`: a sync on a device with no
+        // FUA ends with its last write, and no flush.
+        (FsOp::Sync, false) if cfg!(feature = "sync-without-flush-canary") => Required::Flags(0),
+        (FsOp::Sync, false) | (FsOp::MetaCommit, false) | (FsOp::CrashLog, false) => Required::FlushAfter(0),
+        (FsOp::SlotSwitch, false) => Required::FlushAfter(FLAG_PREFLUSH),
+    }
+}
+
+/// The write that ends `op`: `buf` at `sector`, made durable as the table's
+/// row for `dev` says. `Unsupported` for a row that refuses, before anything
+/// is written.
+#[inline]
+pub fn write_durable<D: BlockDev + ?Sized>(dev: &mut D, op: FsOp, sector: u64, buf: &[u8]) -> Result<(), BlockError> {
+    match required_flags(op, dev.geometry()) {
+        Required::Refuse => Err(BlockError::Unsupported),
+        Required::Flags(f) => dev.write_flagged(sector, buf, f),
+        Required::FlushAfter(f) => {
+            dev.write_flagged(sector, buf, f)?;
+            dev.flush()
+        }
+    }
+}
+
 /// A window onto `[start, start + sectors)` of the device under it: the
 /// stacked device a partition is. Everything it forwards is shifted by
 /// `start`, and a request that leaves the window is refused before the

@@ -204,6 +204,9 @@ mod blk_units;
 mod azvol_format;
 #[cfg(test)]
 mod block_order;
+// The durability table and its consumers: `durability_table.rs` rows.
+#[cfg(test)]
+mod durability_table;
 #[cfg(test)]
 mod azvol_aead;
 #[cfg(test)]

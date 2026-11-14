@@ -57,6 +57,17 @@ pub trait Blocks: BlockDev {
         Ok(self.flush()?)
     }
 
+    /// The write that commits a transaction: `buf` at block `first`, durable
+    /// when this returns, as the durability table's `MetaCommit` row says
+    /// (one FUA write, or the write and a flush). The caller's [`barrier`]
+    /// before it orders what it commits.
+    ///
+    /// [`barrier`]: Blocks::barrier
+    fn commit_blocks(&mut self, first: u64, buf: &[u8]) -> Result<(), DevError> {
+        let sector = first.checked_mul(SECTORS).ok_or(DevError)?;
+        Ok(azos_drv_api::block::write_durable(self, azos_drv_api::block::FsOp::MetaCommit, sector, buf)?)
+    }
+
     /// The medium sector where block `block` starts, when the blocks are a
     /// plain window onto the medium (a partition): the bytes the volume writes
     /// are the bytes on the sectors, nothing between. A wrapper that

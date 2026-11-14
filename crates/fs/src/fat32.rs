@@ -1833,6 +1833,12 @@ pub fn fat32_ktest_wb_waiters() -> usize {
 /// error is returned.
 fn wb_write_back(v: &'static Vol, _claim: &WbClaim, upto: u64, commit: bool) -> Result<bool, FsError> {
     let mut committed = false;
+    // The durability table's sync row: a row that is one write's flags lets
+    // the last run of the pass be the commit.
+    let commit_flags = match sync_row(v) {
+        azos_drv_api::block::Required::Flags(f) if commit => Some(f),
+        _ => None,
+    };
     loop {
         // SAFETY: the claim makes this task the stage's only user.
         let stage = unsafe { &mut *WB_STAGE.0.get() };
@@ -1859,20 +1865,22 @@ fn wb_write_back(v: &'static Vol, _claim: &WbClaim, upto: u64, commit: bool) -> 
         pi_io_probe();
         let bytes = run.sectors as usize * SECTOR_SIZE;
         // The commit run (Kconfig `BLK_FUA`, a device whose FUA is native):
-        // the run that leaves no dirty line behind carries PREFLUSH | FUA, so
-        // every write that completed before it started is durable first and
-        // the run is stable when it completes: the explicit flush an fsync
-        // ends with has nothing left to do. The dirty counter still counts this
-        // run's own lines (they are cleaned at the checkin below), so equal
-        // means no other line is dirty, of any epoch.
-        let last = commit
-            && v.dev().fua_commit()
-            && v.sector_cache.lock().dirty_count() == run.blocks as usize;
+        // the run that leaves no dirty line behind carries the sync row's
+        // flags (PREFLUSH | FUA), so every write that completed before it
+        // started is durable first and the run is stable when it completes:
+        // the explicit flush an fsync ends with has nothing left to do. The
+        // dirty counter still counts this run's own lines (they are cleaned at
+        // the checkin below), so equal means no other line is dirty, of any
+        // epoch.
+        let last = commit_flags.filter(|_| v.sector_cache.lock().dirty_count() == run.blocks as usize);
+        let f = last.unwrap_or(0);
         // One request: the flush the epoch rule asks for (`flush_first`) goes
         // out ahead of the data with no round trip to this task between them
         // (`Unsupported`, a device with nothing to flush, passes as before).
         let r = v.dev().write_run(
-            dev_lba(v, run.lba), run.sectors, &stage[..bytes], run.flush_first || last, last);
+            dev_lba(v, run.lba), run.sectors, &stage[..bytes],
+            run.flush_first || f & azos_drv_api::block::FLAG_PREFLUSH != 0,
+            f & azos_drv_api::block::FLAG_FUA != 0);
         if r.is_ok() && run.flush_first {
             v.sector_cache.lock().note_ordering_flush();
         }
@@ -1882,7 +1890,7 @@ fn wb_write_back(v: &'static Vol, _claim: &WbClaim, upto: u64, commit: bool) -> 
         }
         // A later run (a line dirtied meanwhile in an epoch the pass covers)
         // is written after this one, and ends the commit instead.
-        committed = last;
+        committed = last.is_some();
     }
 }
 
@@ -5367,13 +5375,29 @@ fn device_flush(v: &'static Vol) -> Result<(), FsError> {
             Err(_) => return Err(FsError::Io),
         }
     }
-    let r = device_flush_raw(v);
+    // Write-through: every write went out as it was made, so only a row
+    // that asks for no flag at all leaves the flush out.
+    let r = match sync_row(v) {
+        azos_drv_api::block::Required::Flags(0) => Ok(()),
+        azos_drv_api::block::Required::Refuse => Err(FsError::Io),
+        _ => device_flush_raw(v),
+    };
     if r.is_ok() {
         let mut c = v.sector_cache.lock();
         c.note_flushed();
         c.barrier();
     }
     r
+}
+
+/// The durability table's row for a sync of `v`'s device
+/// ([`azos_drv_api::block::required_flags`]).
+fn sync_row(v: &Vol) -> azos_drv_api::block::Required {
+    let d = v.dev();
+    azos_drv_api::block::required_flags(
+        azos_drv_api::block::FsOp::Sync,
+        azos_drv_api::block::Geometry { sectors: d.capacity_sectors(), fua: d.fua_commit() },
+    )
 }
 
 /// The device flush alone, with the driver's answer mapped to `FsError`.

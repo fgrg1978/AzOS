@@ -10,6 +10,14 @@ repository = "https://github.com/azos-project/azos"
 [lib]
 name = "azos_drv_api"
 
+[features]
+# Gate canaries of the durability table (`block.rs`, `required_flags`), each
+# turning its fs-tests rows red. Never in a real build.
+#   sync-without-flush-canary: a sync on a device with no FUA ends without a flush.
+#   fua-silently-dropped-canary: a device with FUA is sent the row without it.
+sync-without-flush-canary = []
+fua-silently-dropped-canary = []
+
 [dependencies]
 # `recovery`'s sink is an ro_after_init hook.
 azos_common = { workspace = true }

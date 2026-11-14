@@ -212,7 +212,7 @@ fn read_file(v: &mut Volume<Disk>, ino: u64) -> Vec<u8> {
 }
 
 /// **An azvol commit, per request.** A file is rewritten and committed (data,
-/// barrier, superblock, barrier): every cut mounts, checks clean, and shows
+/// barrier, superblock as a FUA write): every cut mounts, checks clean, and shows
 /// the old content or the new, never a mix.
 ///
 /// **Canary.** `Blocks::barrier` in `azvol/dev.rs` answers `Ok(())` without
@@ -232,7 +232,10 @@ fn an_azvol_commit_is_old_or_new_at_every_cut_of_every_request() {
     v.write(f, 0, &new).unwrap();
     v.commit().unwrap();
     let log = v.device().log.clone();
-    assert!(log.iter().filter(|r| matches!(r, Rq::Flush)).count() >= 2, "data barrier and commit barrier");
+    // The data barrier, and the superblock as the durability table's
+    // `MetaCommit` row has it on this FUA device: one FUA write.
+    assert!(log.iter().any(|r| matches!(r, Rq::Flush)), "data barrier");
+    assert!(log.iter().any(|r| matches!(r, Rq::Write { fua: true, .. })), "the superblock is a FUA write");
     let (mut olds, mut news) = (0, 0);
     sweep(&base, &log, |cut, fate, img| {
         let mut dev = Disk::new(0);
