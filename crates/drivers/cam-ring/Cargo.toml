@@ -10,25 +10,6 @@ publish = false
 name = "azos_cam_ring"
 
 [features]
-# Canaries of tests/host/cam-ring-tests; each breaks one guarantee so the row
-# that guards it must go red. Never enabled by the kernel build.
-#
-# A reader's view of a frame writes into it.
-canary-reader-writes = []
-# Backpressure overwrites an owed frame and counts nothing.
-canary-backpressure-drops = []
-# Overwrite-oldest refuses a frame while a reader lags.
-canary-overwrite-refuses = []
-# A dropped frame reference is never given back.
-canary-reference-leaks = []
-# A detached reader still holds the producer back.
-canary-detach-keeps = []
-# A reader the pool is not owed to holds the producer back.
-canary-unowed-holds-back = []
-# A reader does not re-read the buffer's sequence number after taking its reference.
-canary-reader-skips-recheck = []
-# The producer does not re-read the references after marking a buffer filling.
-canary-producer-skips-recheck = []
 # Stop points in the reader/producer handshake for the host tests (`pool::race`).
 race-hook = []
 

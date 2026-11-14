@@ -183,11 +183,6 @@ impl<const N: usize, const SZ: usize, const C: usize> FrameRef<'_, N, SZ, C> {
         let s = &self.pool.slots[self.idx];
         let len = s.len.load(Ordering::Acquire).min(SZ);
         let base = s.base.load(Ordering::Relaxed) as *mut u8;
-        #[cfg(feature = "canary-reader-writes")]
-        if len > 0 {
-            // SAFETY: the canary is the reader writing a frame it holds.
-            unsafe { base.write(0xEE) };
-        }
         // SAFETY: the buffer is referenced and holds committed frame
         // `self.seq`; the producer never writes a referenced buffer (module
         // doc), and `base` is `SZ` lent bytes.
@@ -214,7 +209,6 @@ impl<const N: usize, const SZ: usize, const C: usize> FrameRef<'_, N, SZ, C> {
 
 impl<const N: usize, const SZ: usize, const C: usize> Drop for FrameRef<'_, N, SZ, C> {
     fn drop(&mut self) {
-        #[cfg(not(feature = "canary-reference-leaks"))]
         self.pool.slots[self.idx].refs.fetch_sub(1, Ordering::Release);
     }
 }
@@ -309,7 +303,6 @@ impl<const N: usize, const SZ: usize, const C: usize> FramePool<N, SZ, C> {
     /// Detach reader `c`: the producer stops holding frames for it.
     pub fn detach(&self, c: usize) {
         assert!(c < C);
-        #[cfg(not(feature = "canary-detach-keeps"))]
         self.attached.fetch_and(!(1usize << c), Ordering::AcqRel);
         self.owed.fetch_and(!(1usize << c), Ordering::AcqRel);
     }
@@ -342,10 +335,7 @@ impl<const N: usize, const SZ: usize, const C: usize> FramePool<N, SZ, C> {
             #[cfg(feature = "race-hook")]
             race::at(&race::BEFORE_REF, self as *const Self as usize);
             s.refs.fetch_add(1, Ordering::SeqCst);
-            #[cfg(not(feature = "canary-reader-skips-recheck"))]
             let whole = s.seq.load(Ordering::SeqCst) == id.seq;
-            #[cfg(feature = "canary-reader-skips-recheck")]
-            let whole = true;
             if whole {
                 #[cfg(feature = "race-hook")]
                 race::at(&race::AFTER_REF, self as *const Self as usize);
@@ -443,19 +433,9 @@ impl<const N: usize, const SZ: usize, const C: usize> FramePool<N, SZ, C> {
             let Some((idx, old)) = pick else { continue };
             let attached = self.attached.load(Ordering::Acquire);
             let pending = old != EMPTY && self.min_cursor(attached).is_some_and(|m| old > m);
-            #[cfg(not(feature = "canary-unowed-holds-back"))]
             let owed = attached & self.owed.load(Ordering::Acquire);
-            #[cfg(feature = "canary-unowed-holds-back")]
-            let owed = attached;
             let owed_pending = old != EMPTY && self.min_cursor(owed).is_some_and(|m| old > m);
-            #[cfg(not(feature = "canary-backpressure-drops"))]
             if owed_pending && self.policy == Policy::Backpressure {
-                self.refused.fetch_add(1, Ordering::Relaxed);
-                self.writing.store(NO_SLOT, Ordering::Release);
-                return None;
-            }
-            #[cfg(feature = "canary-overwrite-refuses")]
-            if pending && self.policy == Policy::OverwriteOldest {
                 self.refused.fetch_add(1, Ordering::Relaxed);
                 self.writing.store(NO_SLOT, Ordering::Release);
                 return None;
@@ -464,16 +444,12 @@ impl<const N: usize, const SZ: usize, const C: usize> FramePool<N, SZ, C> {
             #[cfg(feature = "race-hook")]
             race::at(&race::BEFORE_FILL, self as *const Self as usize);
             s.seq.store(FILLING, Ordering::SeqCst);
-            #[cfg(not(feature = "canary-producer-skips-recheck"))]
             let held = s.refs.load(Ordering::SeqCst) != 0;
-            #[cfg(feature = "canary-producer-skips-recheck")]
-            let held = false;
             if held {
                 // A reader referenced it between the scan and the store.
                 s.seq.store(old, Ordering::SeqCst);
                 continue;
             }
-            #[cfg(not(feature = "canary-backpressure-drops"))]
             if pending {
                 self.overwritten.fetch_add(1, Ordering::Relaxed);
             }

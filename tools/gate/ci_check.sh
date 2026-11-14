@@ -13027,11 +13027,11 @@ host_job host_canary_row "mm: pool unrouted (model) canary" mm-tests hyp-monitor
 # oldest refuses while a reader lags; a dropped frame reference is never given
 # back; a detached reader still holds the producer back. Each makes the row
 # that guards it fail alone.
-host_job host_canary_row "frame: reader writes canary" cam-ring-tests canary-reader-writes reader_cannot_change_shared_frame
-host_job host_canary_row "frame: backpressure drops canary" cam-ring-tests canary-backpressure-drops backpressure_keeps_owed_frame
-host_job host_canary_row "frame: overwrite refuses canary" cam-ring-tests canary-overwrite-refuses slow_reader_never_blocks_producer
-host_job host_canary_row "frame: reference leaks canary" cam-ring-tests canary-reference-leaks one_commit_serves_all_readers
-host_job host_canary_row "frame: detach keeps canary" cam-ring-tests canary-detach-keeps detached_reader_holds_nothing_back
+host_job mutant_row "frame: reader writes canary" cam-ring-reader-writes
+host_job mutant_row "frame: backpressure drops canary" cam-ring-backpressure-drops
+host_job mutant_row "frame: overwrite refuses canary" cam-ring-overwrite-refuses
+host_job mutant_row "frame: reference leaks canary" cam-ring-reference-leaks
+host_job mutant_row "frame: detach keeps canary" cam-ring-detach-keeps
 # The Frame interface the kernel hosts (syscall-tests, frame_guards).
 host_job host_canary_row "frame: copy skip canary" syscall-tests frame-copy-skip-canary the_frame_a_producer_committed_is_the_frame_a_task_reads
 host_job host_canary_row "frame: one lend per boot canary" syscall-tests frame-lend-once-canary a_failed_buffer_lend_is_tried_again_by_the_next_attach_within_a_bound
@@ -13042,15 +13042,15 @@ host_job host_canary_row "rings: record hook region canary" rings-tests canary-h
 host_job host_canary_row "frame: copy under lock canary" syscall-tests frame-copy-under-lock-canary a_frame_goes_page_by_page_into_scattered_frames_with_the_table_free
 host_job host_canary_row "frame: first frame base canary" syscall-tests memobj-write-first-frame-canary a_frame_goes_page_by_page_into_scattered_frames_with_the_table_free
 host_job host_canary_row "memobj: write hold first frame canary" ipc-tests memobj-write-first-frame-canary a_write_hold_addresses_scattered_frames_and_outlives_its_owner
-host_job host_canary_row "frame: unowed reader holds back canary" cam-ring-tests canary-unowed-holds-back unowed_reader_never_blocks_producer
-host_job host_canary_row "frame: reader recheck canary" cam-ring-tests canary-reader-skips-recheck reused_buffer_reader_takes_newest
-host_job host_canary_row "frame: producer recheck canary" cam-ring-tests canary-producer-skips-recheck producer_leaves_newly_taken_buffer
+host_job mutant_row "frame: unowed reader holds back canary" cam-ring-unowed-holds-back
+host_job mutant_row "frame: reader recheck canary" cam-ring-reader-skips-recheck
+host_job mutant_row "frame: producer recheck canary" cam-ring-producer-skips-recheck
 host_job host_canary_row "frame: cam default-allow canary" syscall-tests effect-default-allow-canary a_task_nothing_grants_the_camera_is_refused_and_recorded
 host_job host_canary_row "sound: mic default-allow canary" syscall-tests effect-default-allow-canary the_mic_effect_is_granted_only_by_a_row_that_does_not_contain_it
 host_job host_canary_row "frame: cam effect ignored canary" syscall-tests frame-effect-ignored-canary a_class_without_the_cam_effect_is_refused_and_recorded
 host_job host_canary_row "frame: unrecorded canary" syscall-tests frame-unrecorded-canary the_grant_the_first_frame_and_the_refusals_are_recorded
 host_job host_canary_row "frame: first read always canary" syscall-tests frame-first-read-always-canary the_grant_the_first_frame_and_the_refusals_are_recorded
-host_job host_canary_row "frame: task writes canary" syscall-tests frame-reader-writes-canary what_a_task_writes_to_its_buffer_never_reaches_another_reader
+host_job mutant_row "frame: task writes canary" cam-ring-reader-writes-task
 host_job host_canary_row "tls: no pin canary" tls-tests canary-no-pin a_pin_mismatch_is_refused
 host_job host_canary_row "tls: no validity canary" tls-tests canary-no-validity an_expired_certificate_is_refused
 host_job host_canary_row "tls: rsa key canary" tls-tests canary-rsa-keys the_server_refuses_an_rsa_private_key

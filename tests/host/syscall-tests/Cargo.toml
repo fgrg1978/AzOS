@@ -152,7 +152,6 @@ frame-check-late-canary = []
 frame-lend-once-canary = []
 frame-slot-per-call-canary = []
 frame-exit-keeps-canary = []
-frame-reader-writes-canary = ["azos_cam_ring/canary-reader-writes"]
 # `ipc_handlers.rs` `doorbell_word`'s canary: the doorbell offset's end wraps
 # (`a_doorbell_offset_outside_its_region_is_refused` goes red).
 doorbell-wrap-canary = []
