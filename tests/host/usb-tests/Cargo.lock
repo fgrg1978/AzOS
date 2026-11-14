@@ -133,6 +133,7 @@ dependencies = [
  "azos_chaos",
  "azos_devif",
  "azos_drv_api",
+ "azos_drvkit",
  "azos_fuzz_replay",
  "azos_hwbus",
  "azos_idl",

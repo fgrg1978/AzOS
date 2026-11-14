@@ -11,19 +11,6 @@ name = "azos_abi"
 version = "1.0.0"
 
 [[package]]
-name = "azos_arch_api"
-version = "0.1.0"
-dependencies = [
- "azos_common",
- "azos_limits",
- "azos_percpu",
-]
-
-[[package]]
-name = "azos_common"
-version = "0.1.0"
-
-[[package]]
 name = "azos_devif"
 version = "0.1.0"
 dependencies = [
@@ -31,6 +18,10 @@ dependencies = [
  "azos_idl",
  "azos_rings",
 ]
+
+[[package]]
+name = "azos_drvkit"
+version = "0.1.0"
 
 [[package]]
 name = "azos_dtb"
@@ -51,7 +42,7 @@ dependencies = [
 name = "azos_firmware"
 version = "0.1.0"
 dependencies = [
- "azos_arch_api",
+ "azos_drvkit",
 ]
 
 [[package]]
@@ -80,13 +71,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "azos_percpu"
-version = "0.1.0"
-dependencies = [
- "azos_limits",
-]
-
-[[package]]
 name = "azos_rings"
 version = "0.1.0"
 
@@ -101,6 +85,7 @@ dependencies = [
 name = "azos_thermal"
 version = "0.1.0"
 dependencies = [
+ "azos_drvkit",
  "azos_dtb",
  "azos_energy",
  "azos_firmware",
@@ -111,6 +96,7 @@ dependencies = [
 name = "azos_thermal_tests"
 version = "0.1.0"
 dependencies = [
+ "azos_drvkit",
  "azos_dtb",
  "azos_energy",
  "azos_firmware",

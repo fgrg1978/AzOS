@@ -142,6 +142,7 @@ version = "0.1.0"
 dependencies = [
  "azos_devif",
  "azos_drv_api",
+ "azos_drvkit",
  "azos_hwbus",
  "azos_idl",
  "azos_inspect",
