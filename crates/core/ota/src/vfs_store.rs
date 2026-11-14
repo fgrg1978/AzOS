@@ -4,8 +4,7 @@
 //! [`Store`], and the BOOTMETA writer. The files go through the VFS, which
 //! keeps its checks on every name (the Domain's delete gate, a read-only
 //! mount, the root overlay); a written file is made durable by the sync of
-//! the volume that holds it, the [`FileSystem`] the caller hands in (the
-//! durability table's `SlotSwitch` row is that sync's).
+//! the volume that holds it, the [`FileSystem`] the caller hands in.
 //!
 //! Names only `azos_fs::vfs` and this crate's `update` and `pure`, so the host
 //! suite runs it over a tmpfs mount.
