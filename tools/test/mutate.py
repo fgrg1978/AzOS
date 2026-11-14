@@ -29,7 +29,9 @@ exactly once (stale).
   mutate.py --from-canaries F... [--write]
         turn inline canary features into rows: each `cfg!(feature = "F")` term
         (`&& !cfg!`, `!cfg! &&`, `|| cfg!`, `cfg! ||`), each `if cfg!(F) {..}`
-        and `if !cfg!(F) {..}` block with no else, each `#[cfg(feature = "F")]`
+        and `if !cfg!(F) {..}` block, with or without one `else {..}` (the mutant
+        runs the other arm in its place; any other if shape is refused by name),
+        each `#[cfg(feature = "F")]`
         item and `#[cfg(not(feature = "F"))]` pair. Prints
         the rows, the edits and what it could not convert (`manual:`); --write
         deletes the cfgs, the features from the Cargo.toml files that declare or
@@ -351,6 +353,33 @@ def item_end(lines, i):
     return len(lines)
 
 
+def if_shape(lines, i):
+    """(then end, else line, end) of the `if .. {` opening line i, as line indexes: `else line`
+    is None for `if .. { .. }` and the `} else {` line otherwise; `end` is past the closing `}`.
+    None for any other shape (`} else if`, a brace on a line with code, a one-line if)."""
+    depth, j, else_line, then_end = 1, i + 1, None, None
+    while j < len(lines):
+        code = re.sub(r'"(?:\\.|[^"\\])*"|//.*', "", lines[j])
+        for ch in code:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    if then_end is None and re.match(r"^\s*\}\s*else\s*\{\s*$", code):
+                        then_end = else_line = j
+                        depth = 1
+                        break
+                    if code.strip() != "}":
+                        return None
+                    nxt = lines[j + 1].lstrip() if j + 1 < len(lines) else ""
+                    if nxt.startswith("else"):
+                        return None
+                    return (then_end if then_end is not None else j), else_line, j + 1
+        j += 1
+    return None
+
+
 def convert_file(text, f):
     """(production text, [(final start line, final end line, mutant lines)], [manual notes]).
     A site's final lines [a, b) of the production text become the mutant lines."""
@@ -390,14 +419,38 @@ def convert_file(text, f):
             continue
         blk = if_block.match(ln)
         if blk:
-            e = item_end(lines, i)
-            after = lines[e].lstrip() if e < len(lines) else ""
-            body = lines[i + 1:e - 1]
+            shape = if_shape(lines, i)
             ind = blk.group(1)
-            if lines[e - 1].strip() != "}" or after.startswith("else") or any_ref.search("\n".join(body)):
+            inner = ind + "    "
+
+            def unwraps(arm):
+                return not any(x.strip() and not x.startswith(inner) for x in arm) and not any(
+                    re.match(re.escape(inner) + r"let\b", x) for x in arm)
+            if shape is None:
+                manual.append("%s:%d: %s (an if shape the tool does not convert)" % (f, i + 1, ln.strip()))
+                out.append(ln)
+                i += 1
+                continue
+            then_end, else_line, e = shape
+            body = lines[i + 1:then_end]
+            if any_ref.search("\n".join(lines[i + 1:e])):
                 manual.append("%s:%d: %s" % (f, i + 1, ln.strip()))
                 out.append(ln)
                 i += 1
+                continue
+            if else_line is not None:
+                # `if cfg!(F) { a } else { b }`: the build runs `b`, the mutant `a` in its place.
+                other = lines[else_line + 1:e - 1]
+                canary, kept = (other, body) if blk.group(2) else (body, other)
+                if not (unwraps(canary) and unwraps(kept)):
+                    manual.append("%s:%d: %s (a top-level let or an odd indent)" % (f, i + 1, ln.strip()))
+                    out.append(ln)
+                    i += 1
+                    continue
+                a = len(out)
+                out.extend(ind + x[len(inner):] if x.strip() else x for x in kept)
+                sites.append((a, len(out), [ind + x[len(inner):] if x.strip() else x for x in canary]))
+                i = e
                 continue
             if not blk.group(2):
                 # `if cfg!(F) { .. }`: only the canary runs it, so it goes; the mutant puts it back.
@@ -405,9 +458,7 @@ def convert_file(text, f):
                 i = e
                 continue
             # `if !cfg!(F) { .. }`: always run, unwrapped; a `let` at its top would leak.
-            inner = ind + "    "
-            if any(not x.startswith(inner) and x.strip() for x in body) or any(
-                    re.match(re.escape(inner) + r"let\b", x) for x in body):
+            if not unwraps(body):
                 manual.append("%s:%d: %s (a top-level let or an odd indent)" % (f, i + 1, ln.strip()))
                 out.append(ln)
                 i += 1
@@ -662,18 +713,26 @@ def self_test():
             with open(p, "w") as fh:
                 fh.write(t)
         put("crates/pipe/Cargo.toml", '[package]\nname = "pipe"\n\n[dependencies]\n\n[features]\n'
-            "std = []\n# Canary: no EOF.\ncanary-no-eof = []\n# Canary: a block.\nblock-canary = []\nskip-wake-canary = []\n")
+            "std = []\n# Canary: no EOF.\ncanary-no-eof = []\n# Canary: a block.\nblock-canary = []\nskip-wake-canary = []\n"
+            "wrap-canary = []\n")
+        put("crates/odd/Cargo.toml", '[package]\nname = "odd"\n\n[features]\nodd-canary = []\n')
         put("crates/pipe/src/lib.rs", "fn read() {\n    if gone && !cfg!(feature = \"canary-no-eof\") {\n        eof();\n"
             "    }\n    if nb {\n        x();\n    }\n}\n#[cfg(not(feature = \"block-canary\"))]\nfn wait() {\n"
             "    sleep();\n}\n#[cfg(feature = \"block-canary\")]\nfn wait() {\n    spin();\n}\n"
             "fn close() {\n    drop_end();\n    if cfg!(feature = \"skip-wake-canary\") {\n        return;\n    }\n    wake();\n"
-            "    if !cfg!(feature = \"skip-wake-canary\") {\n        bell();\n    }\n}\n")
+            "    if !cfg!(feature = \"skip-wake-canary\") {\n        bell();\n    }\n}\n"
+            "fn drop_one(&mut self) {\n    if cfg!(feature = \"wrap-canary\") {\n        self.dropped += 1;\n"
+            "    } else {\n        self.dropped = self.dropped.saturating_add(1);\n    }\n}\n")
+        put("crates/odd/src/lib.rs", "fn a() {\n    if cfg!(feature = \"odd-canary\") {\n        x();\n    } else if y {\n"
+            "        z();\n    }\n    let s = if cfg!(feature = \"odd-canary\") { 4 } else { 8 };\n}\n")
         put("tests/host/pipe-tests/Cargo.toml", '[package]\nname = "pipe-tests"\n\n[features]\n'
             '# Forwards.\ncanary-no-eof = ["pipe/canary-no-eof"]\nblock-canary = ["pipe/block-canary"]\n')
         put("tests/host/pipe-tests/src/lib.rs", "#[test]\nfn guard() {}\n#[test]\nfn other() {}\n")
         put("tools/gate/ci_check.sh", 'host_job host_canary_row "pipe: eof canary" pipe-tests canary-no-eof \\\n'
             '    guard\nhost_job host_canary_row "pipe: block canary" pipe-tests block-canary other\n'
-            'host_job host_canary_row "pipe: wake canary" pipe-tests skip-wake-canary guard\n')
+            'host_job host_canary_row "pipe: wake canary" pipe-tests skip-wake-canary guard\n'
+            'host_job host_canary_row "pipe: wrap canary" pipe-tests wrap-canary guard\n'
+            'host_job host_canary_row "pipe: odd canary" pipe-tests odd-canary guard\n')
         put("third_party/big/x.rs", "shared\n")
         put(".gitignore", "ignored.rs\n")
         put("ignored.rs", "generated\n")
@@ -685,12 +744,20 @@ def self_test():
         subprocess.run(["git", "-C", root, "add", "-A"], check=True)
         subprocess.run(["git", "-C", root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x"], check=True)
         with contextlib.redirect_stdout(io.StringIO()) as buf:
-            rows, man = from_canaries(root, ["canary-no-eof", "block-canary", "skip-wake-canary"], write=True)
-        expect("from-canaries rows %r %r" % (rows, man), len(rows) == 4 and not man)
+            odd_rows, odd_man = from_canaries(root, ["odd-canary"])
+        expect("canary: an else-if and a one-line if are refused by name %r %r" % (odd_rows, odd_man),
+               not odd_rows and len(odd_man) == 2 and all("odd-canary" in m for m in odd_man)
+               and any("else" in m or "shape" in m for m in odd_man))
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            rows, man = from_canaries(root, ["canary-no-eof", "block-canary", "skip-wake-canary", "wrap-canary"],
+                                      write=True)
+        expect("from-canaries rows %r %r" % (rows, man), len(rows) == 5 and not man)
         with open(os.path.join(root, "crates/pipe/src/lib.rs")) as fh:
             lib = fh.read()
         expect("cfgs deleted %r" % lib, "cfg" not in lib and "if gone {" in lib and "sleep()" in lib and "spin" not in lib
                and "drop_end();\n    wake();\n    bell();\n}" in lib)
+        expect("canary: an if/else keeps the build's arm %r" % lib,
+               "fn drop_one(&mut self) {\n    self.dropped = self.dropped.saturating_add(1);\n}" in lib)
         with open(os.path.join(root, "crates/pipe/Cargo.toml")) as fh:
             ct = fh.read()
         expect("features dropped %r" % ct, "canary" not in ct.lower() and "std = []" in ct)
@@ -703,9 +770,14 @@ def self_test():
             g = fh.read()
         expect("gate rows %r" % g, g == 'host_job mutant_row "pipe: eof canary" pipe-no-eof\n'
                'host_job mutant_row "pipe: block canary" pipe-block\n'
-               'host_job mutant_row "pipe: wake canary" pipe-skip-wake\n')
+               'host_job mutant_row "pipe: wake canary" pipe-skip-wake\n'
+               'host_job mutant_row "pipe: wrap canary" pipe-wrap\n'
+               'host_job host_canary_row "pipe: odd canary" pipe-tests odd-canary guard\n')
         muts = group(read_mutants(root))
-        expect("ids %r" % sorted(muts), sorted(muts) == ["pipe-block", "pipe-no-eof", "pipe-skip-wake"])
+        expect("ids %r" % sorted(muts), sorted(muts) == ["pipe-block", "pipe-no-eof", "pipe-skip-wake", "pipe-wrap"])
+        wr = apply_rows(lambda f: lib, muts["pipe-wrap"])["crates/pipe/src/lib.rs"]
+        expect("the if/else mutant runs the canary arm in place %r" % wr,
+               "fn drop_one(&mut self) {\n    self.dropped += 1;\n}" in wr)
         wk = apply_rows(lambda f: lib, muts["pipe-skip-wake"])["crates/pipe/src/lib.rs"]
         expect("the block mutants reinstate both blocks %r" % wk,
                "drop_end();\n    if true {\n        return;\n    }\n    wake();\n    if false {\n        bell();\n    }\n}" in wk)
