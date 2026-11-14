@@ -1228,6 +1228,11 @@ rtc = ["dep:azos_rtc", "dep:azos_drvkit"]
 # Kconfig DRV_RTC_PCF8563: the PCF8563 on I2C, for a board without a
 # memory-mapped RTC.
 rtc-pcf8563 = ["rtc"]
+# Kconfig SPI_PL022 / SPI_DESIGNWARE: the PL022 and DesignWare APB SSI SPI
+# masters, bound from the device tree (kernel/src/boot/hwbus.rs reads each
+# node's clock and cs-gpios through the SoC frameworks).
+spi-pl022 = ["azos_drv_bus/spi-pl022"]
+spi-dw = ["azos_drv_bus/spi-dw"]
 # Kconfig CAN_LOOPBACK: the `Can` interface's loopback controller (no wire).
 can-loopback = ["azos_drv_bus/can-loopback"]
 # Kconfig CAN_MCP2515: the MCP2515 on SPI (crates/drivers/bus/src/mcp2515.rs),

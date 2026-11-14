@@ -16,6 +16,16 @@
 i2c              dt:snps,designware-i2c   boot   if=I2C_DESIGNWARE
 i2c              dt:spacemit,k1-i2c       boot   if=BOARD_K1
 
+# The SPI masters: the ARM PL022 (the JH7110's) and the DesignWare APB SSI
+# (the RP1's, behind the Pi 5's PCIe): every node the tree enables binds, in
+# tree order, and becomes bus 0, 1, ... (crates/drivers/bus/src/spi.rs). Two
+# names, two stages: the PL022s bind before the TPM probe, the SSIs after the
+# PCI bring-up that makes the RP1's windows real. `boot`: the kernel's own
+# chip drivers (the TPM, the MCP2515) are their users, so ring 3 is never
+# handed a window.
+spi-pl022        dt:arm,pl022             boot   if=SPI_PL022
+spi-dw           dt:snps,dw-apb-ssi       boot   if=SPI_DESIGNWARE
+
 # Intel LPSS I2C: a DesignWare controller in BAR 0 of a PCI function, behind
 # the LPSS private registers (crates/drivers/bus/src/i2c_dw.rs). The driver
 # name carries the controller's input clock, which Linux keys by PCI id too

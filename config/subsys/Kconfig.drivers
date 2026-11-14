@@ -571,19 +571,65 @@ config RTC_PCF8563_I2C_BUS
       the chip's fixed 0x51, the bus number is the I2C driver's own
       numbering (crates/drivers/bus/src/i2c.rs).
 
-menu "CAN bus"
+menu "SPI bus"
+
+config SPI_PL022
+    # cargo-feature: spi-pl022
+    bool "SPI: ARM PL022 masters (VisionFive 2)"
+    depends on FW_DEVICE_TREE && SOC_FRAMEWORKS
+    default y if BOARD_VF2
+    default n
+    help
+      Kernel feature `spi-pl022` (crates/drivers/bus/src/spi_pl022.rs).
+      Drives every ARM PrimeCell PL022 SSP the device tree enables
+      (`compatible = "arm,pl022"`: the JH7110's spi0..spi6) as a SPI master
+      behind the `Spi` interface, bus 0, 1, ... in tree order. The block's
+      identity is checked (`arm,primecell-periphid`, else its ID
+      registers), the bit rate is divided from the node's `sspclk` as close
+      to each chip select's request as the block allows, a node without
+      that clock's rate is not driven. Chip select: the block's own frame
+      line, which frames at most one FIFO (8 bytes) per transfer and cannot
+      be held between transfers, or the node's `cs-gpios` on the board's
+      GPIO controller, which frame any length and can be held. PIO, polled,
+      each wait bounded by the transfer's wire time. On by default on the
+      VisionFive 2, whose SPI is this IP. Written from the Linux and u-boot
+      drivers (the TRM is not in the tree); board validation pending.
+
+config SPI_DESIGNWARE
+    # cargo-feature: spi-dw
+    bool "SPI: Synopsys DesignWare APB SSI masters (Raspberry Pi 5 RP1)"
+    depends on FW_DEVICE_TREE && SOC_FRAMEWORKS
+    default y if BOARD_RPI5
+    default n
+    help
+      Kernel feature `spi-dw` (crates/drivers/bus/src/spi_dw.rs). Drives
+      every DesignWare APB SSI the device tree enables (`compatible =
+      "snps,dw-apb-ssi"`) as a SPI master behind the `Spi` interface,
+      numbered after the PL022s. The FIFO depth, the native chip selects
+      (or `num-cs`) and the frame-size field are read from the IP, the bit
+      rate is divided from the node's first clock, a node without that
+      clock's rate or with a `reg-io-width` other than 4 is not driven.
+      Chip select as SPI_PL022's, the native one framing one FIFO. On by
+      default on the Raspberry Pi 5, whose RP1 SPI blocks are this IP: the
+      tree the Pi firmware hands over places them (no tree in this
+      repository does). Written from the Linux driver (the databook is not
+      in the tree); board validation pending.
 
 config SPI_CONTROLLER_DRIVEN
-    def_bool n
+    bool
+    default y if SPI_PL022 || SPI_DESIGNWARE
     help
-      A driver for the board's SPI master is built, so a chip on one of its
-      chip selects can be reached: the condition under which a SPI chip's
-      driver is on by default. No board has one today (the VisionFive 2's
-      module is not the controller at its window, the SpacemiT K1 and the
-      Raspberry Pi 5 have none) and the QEMU simulation has no chip behind
-      it; a board's SPI master driver turns this on. The same fact, per
-      build, is `azos_drv_bus::spi::SPI_CONTROLLER_DRIVEN`, which the
-      kernel checks before it clocks a byte.
+      A driver for the board's SPI master is built (SPI_PL022,
+      SPI_DESIGNWARE), so a chip on one of its chip selects can be reached:
+      the condition under which a SPI chip's driver is on by default. The
+      QEMU simulation has no chip behind it and the SpacemiT K1's SPI has no
+      driver. The same fact, per build, is
+      `azos_drv_bus::spi::SPI_CONTROLLER_DRIVEN`, which the kernel checks
+      before it clocks a byte to a chip (the MCP2515, the TPM).
+
+endmenu # SPI bus
+
+menu "CAN bus"
 
 config CAN_LOOPBACK
     # cargo-feature: can-loopback
@@ -628,9 +674,10 @@ config CAN_MCP2515
       SPI controller driver, or a chip select where no MCP2515 answers
       leaves the chip off and the boot says why. On by default for the
       robot, industrial and automotive uses, where CAN is the field bus,
-      on a board whose SPI master is driven (SPI_CONTROLLER_DRIVEN: none
-      today); QEMU models no MCP2515, so its images leave it off and the
-      gate type-checks it on by hand.
+      on a board whose SPI master is driven (SPI_CONTROLLER_DRIVEN: the
+      VisionFive 2's PL022, the Raspberry Pi 5's DesignWare SSI); QEMU
+      models no MCP2515, so its images leave it off and the gate
+      type-checks it on by hand.
 
 config CAN_MCP2515_SPI_BUS
     int "CAN: SPI bus the MCP2515 sits on"

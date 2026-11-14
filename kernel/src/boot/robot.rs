@@ -58,11 +58,8 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
     #[cfg(feature = "use-robot")]
     azos_drv_actuator::motor_pid::motor_pid_init();
 
-    // Phase H: additional drivers
-    // `spi_init`/`usb_init` deleted here — no board
-    // maps `SPI0_BASE`/`USB0_BASE` in its MMIO list and both register models
-    // are unverified (see `platform.rs`'s VF2 checklist); re-add the day a
-    // board's `boot_hooks.rs` maps them.
+    // Phase H: additional drivers. The SPI masters bound from the tree
+    // (`bring_up_devices`, `install_board_hw`).
     #[cfg(feature = "can-mcp2515")]
     super::can::probe_mcp2515(dtb_ptr);
     #[cfg(not(feature = "can-mcp2515"))]

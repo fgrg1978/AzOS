@@ -64,6 +64,11 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     // virtio device (the entropy seed's) is probed.
     boot::dma_init(early.ram);
     boot::hwbus::bind(&["virtio-rng"]);
+    // The PL022 SPI masters, before the TPM probe that may sit on one. The
+    // DesignWare SSIs bind after PCI (`install_board_hw`): the RP1's windows
+    // answer only once its BAR is assigned.
+    #[cfg(feature = "spi-pl022")]
+    boot::hwbus::bind(&["spi-pl022"]);
     install_entropy(dtb_ptr);
 
     // The PCI bring-up runs BEFORE the block device is brought up: with

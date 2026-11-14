@@ -540,6 +540,17 @@ fn i2c_probe(_: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
 #[cfg(any(feature = "i2c-dw", feature = "k1"))]
 const I2C: Ops<Kernel> = bring_up(i2c_probe);
 
+/// One probe per SPI master the tree enables; the bus number is the order
+/// they bind in.
+#[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
+fn spi_probe(_: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
+    super::hwbus::attach_spi_node(dev, super::hwbus::map_window(dev)?)
+}
+#[cfg(feature = "spi-pl022")]
+const SPI_PL022: Ops<Kernel> = bring_up(spi_probe);
+#[cfg(feature = "spi-dw")]
+const SPI_DW: Ops<Kernel> = bring_up(spi_probe);
+
 // The thermal sensors: the kernel's thermal task reads them (`boot::thermal`,
 // which keeps the window). The VisionFive 2's `sfctemp` is powered up and
 // left converting; the K1's five-channel block checks the window it is given

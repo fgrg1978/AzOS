@@ -45,13 +45,7 @@ fn int_pin(fdt: &Fdt<'_>, spec: IntSpec) -> Option<u32> {
     if ncells == 0 || ncells > spec.n {
         return None;
     }
-    let bound = azos_drv_bus::hwbus::with(|b| {
-        b.iter().any(|(_, s)| {
-            s.dev.dt_node == Some(parent.0)
-                && matches!(&s.binding, azos_drv_bus::hwbus::Binding::Native(n) if n.as_str() == "gpio")
-        })
-    });
-    if !bound {
+    if !super::hwbus::board_gpio_bound(parent.0) {
         return None;
     }
     azos_drv_gpio::gpio::gpio_specifier(&spec.cells[..ncells]).map(|(pin, _)| pin)

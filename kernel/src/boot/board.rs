@@ -68,6 +68,10 @@ pub(crate) fn install_board_hw() {
     // Raspberry Pi 5 RP1's); an Intel LPSS one bound in the PCI stage already.
     #[cfg(feature = "i2c-dw")]
     super::hwbus::bind(&["i2c"]);
+    // The DesignWare SSI masters, after PCI (the RP1's); the PL022s bound
+    // before the TPM probe (`bring_up_devices`).
+    #[cfg(feature = "spi-dw")]
+    super::hwbus::bind(&["spi-dw"]);
     #[cfg(feature = "vf2")]
     super::hwbus::bind(&[#[cfg(feature = "board-io")] "pwm", "sfctemp"]);
     // The K1's temperature block (Kconfig SOC_K1 and THERMAL).

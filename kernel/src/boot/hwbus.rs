@@ -112,6 +112,8 @@ pub(super) fn wants_resources(driver: &str) -> bool {
     feature = "k1",
     feature = "wdt-sbsa",
     feature = "i2c-dw",
+    feature = "spi-pl022",
+    feature = "spi-dw",
     all(feature = "soc-k1", feature = "thermal"),
     all(feature = "rpi-firmware", target_arch = "aarch64"),
     all(feature = "wdt-bcm2835-pm", target_arch = "aarch64")
@@ -126,6 +128,9 @@ pub(super) fn map_window(dev: &Device) -> Result<usize, hwbus::ProbeError> {
     feature = "vf2",
     feature = "k1",
     feature = "wdt-sbsa",
+    feature = "i2c-dw",
+    feature = "spi-pl022",
+    feature = "spi-dw",
     all(feature = "soc-k1", feature = "thermal"),
     all(feature = "rpi-firmware", target_arch = "aarch64"),
     all(feature = "wdt-bcm2835-pm", target_arch = "aarch64")
@@ -160,7 +165,7 @@ static I2C_WINDOWS: [core::sync::atomic::AtomicUsize; azos_drv_bus::i2c::I2C_BUS
 /// node or on the provider's (the RP1's clock block assigns its own `clk_sys`),
 /// else the `clock-frequency` of a `fixed-clock` provider. What the SoC bind
 /// would have set had the provider modelled the clock.
-#[cfg(all(any(feature = "vf2", feature = "i2c-dw"), feature = "soc"))]
+#[cfg(all(any(feature = "vf2", feature = "i2c-dw", feature = "spi-pl022", feature = "spi-dw"), feature = "soc"))]
 fn tree_clock_rate(fdt: &azos_soc::Fdt<'_>, n: azos_soc::NodeId, sel: azos_soc::consumer::Sel<'_>) -> Option<u64> {
     use azos_soc::consumer;
     let want = consumer::lookup(fdt, n, "clocks", "clock-names", "#clock-cells", sel).ok()?;
@@ -272,6 +277,171 @@ fn attach_i2c(name: &str, phys: u64, base: usize, cfg: &azos_drv_bus::i2c::BusCo
             Err(hwbus::ProbeError::Failed)
         }
     }
+}
+
+/// Whether the device-tree node `node` is the controller the hardware bus
+/// bound the `gpio` driver to: the only GPIO controller whose pin numbers
+/// `azos_drv_gpio::gpio` speaks.
+#[cfg(any(feature = "can-mcp2515", feature = "spi-pl022", feature = "spi-dw"))]
+pub(crate) fn board_gpio_bound(node: u32) -> bool {
+    hwbus::with(|b| {
+        b.iter().any(|(_, s)| s.dev.dt_node == Some(node) && matches!(&s.binding, Binding::Native(n) if n.as_str() == "gpio"))
+    })
+}
+
+/// What a SPI master node says beyond its window: its input clock (`clock`,
+/// the frameworks' rate when they model it, else [`tree_clock_rate`]), the
+/// identity a PL022 node overrides, `num-cs`, `reg-io-width`, and its
+/// `cs-gpios` with each entry's controller node.
+#[cfg(all(any(feature = "spi-pl022", feature = "spi-dw"), feature = "soc"))]
+struct SpiFacts {
+    clk_hz: u32,
+    #[cfg(feature = "spi-pl022")]
+    periph_id: Option<u32>,
+    #[cfg(feature = "spi-dw")]
+    num_cs: Option<u32>,
+    #[cfg(feature = "spi-dw")]
+    io_width: u32,
+    cs: [Option<CsFact>; azos_drv_bus::spi_ctl::MAX_CS],
+    cs_parses: bool,
+}
+
+/// One `cs-gpios` index: no GPIO, or a GPIO and its controller's node when
+/// that node is a `gpio-controller`.
+#[cfg(all(any(feature = "spi-pl022", feature = "spi-dw"), feature = "soc"))]
+#[derive(Clone, Copy)]
+enum CsFact {
+    Native,
+    Gpio(Option<u32>, azos_drv_bus::spi_ctl::CsGpioSpec),
+}
+
+#[cfg(all(any(feature = "spi-pl022", feature = "spi-dw"), feature = "soc"))]
+fn spi_facts(dev: &Device, clock: azos_soc::consumer::Sel<'_>) -> Option<SpiFacts> {
+    use azos_drv_bus::spi_ctl::{decode_cs_gpios, MAX_CS};
+    let node = dev.dt_node?;
+    super::soc::with(|fdt, soc, bus, _| {
+        let n = azos_soc::NodeId(node);
+        let live = soc.clocks.get(fdt, n, clock).ok().and_then(|c| soc.clocks.rate(bus, c).ok()).filter(|&hz| hz != 0);
+        let clk_hz = live.or_else(|| tree_clock_rate(fdt, n, clock)).map_or(0, |hz| u32::try_from(hz).unwrap_or(0));
+        let mut cs = [None; MAX_CS];
+        let decoded = fdt.prop(n, "cs-gpios").map(|v| {
+            decode_cs_gpios(v, |ph| fdt.by_phandle(ph).and_then(|p| fdt.u32_prop(p, "#gpio-cells")).map(|c| c as usize))
+        });
+        let cs_parses = !matches!(decoded, Some(None));
+        if let Some(Some((specs, count))) = decoded {
+            for (slot, spec) in cs.iter_mut().zip(specs.iter()).take(count) {
+                *slot = Some(match spec {
+                    None => CsFact::Native,
+                    Some(sp) => CsFact::Gpio(
+                        fdt.by_phandle(sp.parent).filter(|&p| fdt.has_prop(p, "gpio-controller")).map(|p| p.0),
+                        *sp,
+                    ),
+                });
+            }
+        }
+        SpiFacts {
+            clk_hz,
+            #[cfg(feature = "spi-pl022")]
+            periph_id: fdt.u32_prop(n, "arm,primecell-periphid"),
+            #[cfg(feature = "spi-dw")]
+            num_cs: fdt.u32_prop(n, "num-cs"),
+            #[cfg(feature = "spi-dw")]
+            io_width: fdt.u32_prop(n, "reg-io-width").unwrap_or(4),
+            cs,
+            cs_parses,
+        }
+    })
+}
+
+#[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
+fn spi_cs_drive(pin: u32, high: bool) -> bool {
+    azos_drv_gpio::gpio::gpio_write(pin, u32::from(high)) >= 0
+}
+
+/// The `cs-gpios` of a node as the drivers take them: an entry on the
+/// board's GPIO controller becomes its pin, set up as an output released
+/// (high); an entry on another controller, or one whose pin cannot be
+/// driven, makes that chip select unusable.
+#[cfg(all(any(feature = "spi-pl022", feature = "spi-dw"), feature = "soc"))]
+fn spi_cs_gpios(f: &SpiFacts) -> azos_drv_bus::spi_ctl::CsGpios {
+    use azos_drv_bus::spi_ctl::{CsEntry, CsGpios};
+    use azos_drv_gpio::gpio::{gpio_set_direction, gpio_specifier, GpioDir};
+    let mut g = CsGpios { drive: Some(spi_cs_drive), ..CsGpios::default() };
+    for (e, slot) in g.entries.iter_mut().zip(f.cs.iter()) {
+        *e = slot.map(|fact| match fact {
+            CsFact::Native => CsEntry::Native,
+            CsFact::Gpio(parent, sp) => parent
+                .filter(|&p| board_gpio_bound(p))
+                .and_then(|_| gpio_specifier(&sp.cells[..sp.n]))
+                .map(|(pin, _)| pin)
+                .filter(|&pin| spi_cs_drive(pin, true) && gpio_set_direction(pin, GpioDir::Output) >= 0)
+                .map_or(CsEntry::Unusable, CsEntry::Gpio),
+        });
+    }
+    g
+}
+
+/// A SPI master node of the tree, its window mapped at `base`: a PL022 or a
+/// DesignWare SSI, whichever its `compatible` names, attached as the next
+/// bus with what the tree says of it, and the boot line that says which bus
+/// it became. A node without its clock's rate, or whose `cs-gpios` does not
+/// parse, is not driven.
+#[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
+pub(super) fn attach_spi_node(dev: &Device, base: usize) -> Result<(), hwbus::ProbeError> {
+    use azos_drv_bus::spi::{self, AttachError};
+    let name = dev.name.as_str();
+    #[cfg(feature = "soc")]
+    {
+        use azos_soc::consumer::Sel;
+        #[cfg(feature = "spi-pl022")]
+        if dev.compatible().any(|c| azos_drv_bus::spi_pl022::COMPATIBLES.contains(&c)) {
+            let Some(f) = spi_facts(dev, Sel::Name("sspclk")) else { return Err(hwbus::ProbeError::Failed) };
+            if !f.cs_parses {
+                azos_drv_sys::kerr!("[SPI] {} ({:#x}) not driven: its cs-gpios does not parse", name, dev.base);
+                return Err(hwbus::ProbeError::Failed);
+            }
+            let cfg = azos_drv_bus::spi_pl022::Config { clk_hz: f.clk_hz, periph_id: f.periph_id, cs: spi_cs_gpios(&f) };
+            return match spi::spi_attach_pl022(base, &cfg) {
+                Ok(bus) => {
+                    kprintln!("[SPI] bus {} on {} ({:#x}): PL022, sspclk {} kHz, unverified on silicon",
+                        bus, name, dev.base, cfg.clk_hz / 1000);
+                    Ok(())
+                }
+                Err(AttachError::Taken) => Err(hwbus::ProbeError::Busy),
+                Err(e) => {
+                    azos_drv_sys::kerr!("[SPI] {} ({:#x}) not driven: {:?}", name, dev.base, e);
+                    Err(hwbus::ProbeError::Failed)
+                }
+            };
+        }
+        #[cfg(feature = "spi-dw")]
+        if dev.compatible().any(|c| azos_drv_bus::spi_dw::COMPATIBLES.contains(&c)) {
+            let Some(f) = spi_facts(dev, Sel::Index(0)) else { return Err(hwbus::ProbeError::Failed) };
+            if !f.cs_parses {
+                azos_drv_sys::kerr!("[SPI] {} ({:#x}) not driven: its cs-gpios does not parse", name, dev.base);
+                return Err(hwbus::ProbeError::Failed);
+            }
+            let cfg = azos_drv_bus::spi_dw::Config {
+                clk_hz: f.clk_hz, num_cs: f.num_cs, io_width: f.io_width, cs: spi_cs_gpios(&f),
+            };
+            return match spi::spi_attach_dw(base, &cfg) {
+                Ok((bus, found)) => {
+                    kprintln!("[SPI] bus {} on {} ({:#x}): DesignWare SSI {:#x}, ssi_clk {} kHz, FIFO {}, {} native cs, \
+                               unverified on silicon", bus, name, dev.base, found.version, cfg.clk_hz / 1000,
+                               found.fifo, found.native_cs);
+                    Ok(())
+                }
+                Err(AttachError::Taken) => Err(hwbus::ProbeError::Busy),
+                Err(e) => {
+                    azos_drv_sys::kerr!("[SPI] {} ({:#x}) not driven: {:?}", name, dev.base, e);
+                    Err(hwbus::ProbeError::Failed)
+                }
+            };
+        }
+    }
+    let _ = base;
+    azos_drv_sys::kerr!("[SPI] {} ({:#x}) not driven: no SoC frameworks to read its clock", name, dev.base);
+    Err(hwbus::ProbeError::Failed)
 }
 
 /// A device-tree watchdog: the VF2's WDT-L or an SBSA Generic Watchdog,
