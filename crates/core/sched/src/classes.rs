@@ -328,6 +328,13 @@ pub fn canary_invert_precedence() {
     INVERTED.store(true, Ordering::Relaxed);
 }
 
+/// Is the inverted-precedence canary armed? What every kernel walk context
+/// answers to [`WalkCtx::inverted`].
+#[inline(always)]
+pub fn precedence_inverted() -> bool {
+    INVERTED.load(Ordering::Relaxed)
+}
+
 impl WalkCtx for PickCtx {
     #[inline(always)]
     fn prev_class(&self) -> Option<Class> {
@@ -335,7 +342,7 @@ impl WalkCtx for PickCtx {
     }
     #[inline(always)]
     fn inverted(&self) -> bool {
-        INVERTED.load(Ordering::Relaxed)
+        precedence_inverted()
     }
 }
 

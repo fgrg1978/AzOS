@@ -2332,6 +2332,7 @@ mod sched_class_ktests {
     }
     impl WalkCtx for Ctx {
         fn prev_class(&self) -> Option<Class> { self.prev }
+        fn inverted(&self) -> bool { azos_sched::scheduler::classes::precedence_inverted() }
     }
     struct Stub<const K: u8, const ON: bool>;
     impl<const K: u8, const ON: bool> ClassStep<Ctx> for Stub<K, ON> {
