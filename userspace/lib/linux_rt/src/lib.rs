@@ -55,7 +55,9 @@
 //! number, never silently. `lseek`, `mprotect`, `futex` wait and wake and the
 //! priority-inheritance futexes are answered over `NODE_SEEK`,
 //! `DOMAIN_MPROTECT` and `SYS_FUTEX_WAIT/WAKE` (the PI ones through its
-//! `FUTEX_OP_PI_*` operations, the same word protocol).
+//! `FUTEX_OP_PI_*` operations on foreign names: every thread names itself
+//! by its Linux id with `FUTEX_OP_PI_NAME`, so the kernel reads and writes
+//! the ids the program puts in its words, among this process's threads only).
 //!
 //! # Threads and `execve`
 //!
@@ -331,10 +333,13 @@ pub trait Native: NativeIds {
     fn futex_wait(&self, addr: u64, expected: u32, timeout_ns: u64) -> i64;
     /// `SYS_FUTEX_WAKE`: how many waiters were woken.
     fn futex_wake(&self, addr: u64, n: u32) -> i64;
-    /// The native PI word operations (`FUTEX_OP_PI_*`): take (`timeout_ns`
-    /// relative, 0: none; `try_only`: do not block) and release the word at `addr`.
+    /// The native PI word operations (`FUTEX_OP_PI_*`) on a word of foreign
+    /// names (`FUTEX_PI_FOREIGN`): take (`timeout_ns` relative, 0: none;
+    /// `try_only`: do not block) and release the word at `addr`.
     fn futex_lock_pi(&self, addr: u64, timeout_ns: u64, try_only: bool) -> i64;
     fn futex_unlock_pi(&self, addr: u64) -> i64;
+    /// `FUTEX_OP_PI_NAME`: the calling thread's name in foreign PI words.
+    fn pi_name(&self, name: u32) -> i64;
     /// `SYS_THREAD_CREATE` for a Linux thread: it resumes `start` (the
     /// creator's registers, result 0, stack pointer `newsp`) with the thread
     /// pointer `tls`, after storing `tid` (its Linux id, the runtime's) at
@@ -684,6 +689,7 @@ impl<N: Native> Runtime<N> {
     /// initial stack pointer: the first thread's calls are made below it.
     pub fn init(&self, exe: &[u8], startup: Option<&Startup>, stack_top: u64) {
         self.reset(self.native.getpid(), exe);
+        self.name_thread(self.pid32());
         self.first_top.store(stack_top, Ordering::Relaxed);
         let Some(st) = startup else { return };
         self.locked(|s| {
@@ -933,6 +939,7 @@ impl<N: Native> Runtime<N> {
             // The child: its own id, nobody's child yet (its parent's id is
             // the kernel's to say, `getppid`).
             self.pid.store(self.native.getpid(), Ordering::Relaxed);
+            self.name_thread(self.pid32());
             self.live.store(1, Ordering::Relaxed);
             self.threaded.store(false, Ordering::Relaxed);
             self.locked(|s| {
@@ -957,6 +964,19 @@ impl<N: Native> Runtime<N> {
     /// The process's id, as a Linux id.
     fn pid32(&self) -> i32 {
         self.pid.load(Ordering::Relaxed) as i32
+    }
+
+    /// The calling thread is `tid` in the PI words the program writes (its
+    /// `gettid`). A kernel without PI futexes refuses the name; the PI calls
+    /// are refused there too, so it is not reported.
+    fn name_thread(&self, tid: i32) {
+        let _ = self.native.pi_name(if cfg!(feature = "canary-pi-unnamed") { 0 } else { tid as u32 });
+    }
+
+    /// A thread `clone` made starts here, on itself, before the program's
+    /// first instruction: `tid` is its Linux id.
+    pub fn thread_started(&self, tid: i32) {
+        self.name_thread(tid);
     }
 
     /// The id of the thread whose call was made on the stack at `sp`: the

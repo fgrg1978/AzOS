@@ -23,6 +23,9 @@ canary-identity-mask-unkept = []
 # `getppid` answers 1 whatever the parent, as the runtime answered a process
 # the shell started before it asked the kernel.
 canary-ppid-fixed = []
+# Every thread is named 0 for PI words: the kernel finds no owner by the id the
+# program writes (tests/host/linux-rt-tests).
+canary-pi-unnamed = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }

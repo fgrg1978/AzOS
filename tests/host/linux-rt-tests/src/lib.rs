@@ -63,6 +63,8 @@ mod tests {
         /// PI word calls: (addr, relative ns, trylock) for a take, addr for a release.
         pi_locks: Vec<(u64, u64, bool)>,
         pi_unlocks: Vec<u64>,
+        /// The names threads gave themselves for PI words, in order.
+        pi_names: Vec<u32>,
         /// `mprotect` calls (addr, len, prot).
         protects: Vec<(u64, u64, u64)>,
         /// `thread_create` calls: (newsp, clear_tid, tls, settid, result register, sp register,
@@ -366,6 +368,10 @@ mod tests {
         }
         fn futex_unlock_pi(&self, addr: u64) -> i64 {
             self.0.borrow_mut().pi_unlocks.push(addr);
+            0
+        }
+        fn pi_name(&self, name: u32) -> i64 {
+            self.0.borrow_mut().pi_names.push(name);
             0
         }
         fn alert(&self, tid: u32, how: u64, reason: azos_abi::ushell::StopReason) -> i64 {
@@ -1192,6 +1198,32 @@ mod tests {
         call(&r, nr::CLONE, [MUSL_THREAD, 0x8000, 0, 0, 0, 0]);
         caught(&r, || call(&r, nr::EXIT_GROUP, [5, 0, 0, 0, 0, 0]));
         assert_eq!((r.native().0.borrow().exited, r.native().0.borrow().thread_exited), (Some(5), None));
+    }
+
+    /// The kernel reads and writes a PI word's owner by the names threads
+    /// gave themselves: the runtime names the first thread by the process id
+    /// at its start (and a fork's child at its own), and a thread `clone`
+    /// made by its id before the program runs on it. Each name is the id
+    /// `gettid` answers on that thread, which the program writes into its PI
+    /// words, so the kernel boosts the thread the word names.
+    ///
+    /// **Canary.** `azos_linux_rt/canary-pi-unnamed`: every thread is named 0.
+    #[test]
+    fn every_thread_is_named_for_pi_words_by_its_gettid() {
+        const ON_THREAD: u64 = 0x8000 - 0x100;
+        let r = rt();
+        assert_eq!(r.native().0.borrow().pi_names, vec![42], "the first thread, at the start");
+        r.native().0.borrow_mut().next_thread = 9;
+        let tid = call(&r, nr::CLONE, [MUSL_THREAD, 0x8000, 0, 0, 0, 0]);
+        assert_eq!(tid, 43);
+        let given = r.native().0.borrow().threads[0].6;
+        assert_eq!(i64::from(given), tid, "the thread starts knowing its id");
+        r.thread_started(given);
+        assert_eq!(r.native().0.borrow().pi_names, vec![42, 43]);
+        assert_eq!(call_on(&r, ON_THREAD, nr::GETTID, [0; 6]), 43, "the name is the thread's gettid");
+        // The PI calls are the foreign-name ones (the native side's choice).
+        assert_eq!(call(&r, nr::FUTEX, [0x1000, lx::futex::FUTEX_LOCK_PI, 0, 0, 0, 0]), 0);
+        assert_eq!(r.native().0.borrow().pi_locks, vec![(0x1000, 0, false)]);
     }
 
     #[test]

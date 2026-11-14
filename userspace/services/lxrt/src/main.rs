@@ -241,14 +241,13 @@ impl Native for Sys {
         sys::futex_wake_addr(addr as usize, n) as i64
     }
     fn futex_lock_pi(&self, addr: u64, timeout_ns: u64, try_only: bool) -> i64 {
-        if try_only {
-            sys::futex_trylock_pi_addr(addr as usize) as i64
-        } else {
-            sys::futex_lock_pi_addr(addr as usize, timeout_ns) as i64
-        }
+        status_word(sys::futex_lock_pi_foreign_addr(addr as usize, timeout_ns, try_only))
     }
     fn futex_unlock_pi(&self, addr: u64) -> i64 {
-        sys::futex_unlock_pi_addr(addr as usize) as i64
+        status_word(sys::futex_unlock_pi_foreign_addr(addr as usize))
+    }
+    fn pi_name(&self, name: u32) -> i64 {
+        status_word(sys::futex_pi_name(name))
     }
     fn alert(&self, tid: u32, how: u64, reason: azos_abi::ushell::StopReason) -> i64 {
         match child_domain(tid) {
@@ -430,6 +429,8 @@ mod successor {
     /// `exit_group`).
     pub(super) fn start(frame: &ForeignFrame, tp: u64) -> i64 {
         let top = STACK.0.get() as usize + STACK_BYTES;
+        // The program's thread moves to the successor, and its PI name with it.
+        let _ = sys::futex_pi_name(0);
         let r: i64;
         // SAFETY: SYS_THREAD_CREATE(entry, stack, arg = the frame, no
         // clear-tid word, tls); on success the loop never ends, so the
@@ -460,6 +461,8 @@ mod successor {
                 options(nostack),
             );
         }
+        // No successor: the program's thread keeps its name.
+        let _ = sys::futex_pi_name(sys::domain::self_id().map_or(0, |t| t.raw()));
         r
     }
 
@@ -471,6 +474,7 @@ mod successor {
     /// took it never returns to user mode.
     #[unsafe(no_mangle)]
     unsafe extern "C" fn lxrt_successor(_zero: u64, _stack: u64, frame: *const ForeignFrame) -> ! {
+        let _ = sys::futex_pi_name(sys::domain::self_id().map_or(0, |t| t.raw()));
         // SAFETY: as above.
         unsafe { sys::foreign_resume(frame) };
         sys::exit(121)
@@ -495,6 +499,7 @@ extern "C" fn lxrt_thread_start(_zero: u64, _stack: u64, start: u64) -> ! {
     // SAFETY: `Sys::thread_create` wrote the block at `start` before the
     // thread could run.
     let st = unsafe { &*(start as *const ThreadStart) };
+    RT.thread_started(st.tid);
     for a in st.settid {
         if a != 0 {
             // SAFETY: the 32-bit words the program named in its `clone`.
@@ -507,6 +512,12 @@ extern "C" fn lxrt_thread_start(_zero: u64, _stack: u64, start: u64) -> ! {
 }
 
 static RT: Runtime<Sys> = Runtime::new(Sys);
+
+/// A typed answer as the word the runtime's native calls answer: 0 or the
+/// negated status.
+fn status_word(r: Result<(), azos_abi::error::Status>) -> i64 {
+    r.map_or_else(|e| e.to_syscall_ret(), |()| 0)
+}
 
 /// The Domain handle of each child this process spawned or forked and has not
 /// reaped, by TID: a stop (`SYS_STOP`) and a wait name a Domain. A forked
