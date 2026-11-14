@@ -21,12 +21,16 @@
 //! task already.
 //!
 //! Every task's thread pointer is its own on every ISA
-//! ([`switch_thread_pointer`], also called by `set_current_task`): riscv64
-//! `tp` (a general register every trap frame saves), aarch64 `TPIDR_EL0` and
-//! x86_64 FS base (kept per slot here).
+//! ([`switch_thread_pointer`], also called by `set_current_task`). Where it
+//! lives is the ISA's fact (`ArchPlatform::THREAD_POINTER`), and with it the
+//! register protocol (`ArchPlatform::user_tp_*`); which tasks keep one, and
+//! the per-slot copies, are this file's policy.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use azos_arch::{ArchImpl, ArchPlatform, ThreadPointer, ARCH};
 use crate::task::MAX_TASKS;
+
+const TP: ThreadPointer = <ArchImpl as ArchPlatform>::THREAD_POINTER;
 
 /// `f0..f31` then `fcsr`.
 #[repr(C, align(8))]
@@ -51,25 +55,20 @@ pub const SWITCH_STATE: bool = azos_limits::PERSONALITY_LINUX && cfg!(all(target
 pub fn reset(idx: usize) {
     if idx < MAX_TASKS {
         USED[idx].store(false, Ordering::Relaxed);
-        #[cfg(all(target_os = "none", not(target_arch = "riscv64")))]
-        TLS[idx].store(0, Ordering::Relaxed);
+        if TLS_SLOTS != 0 {
+            TLS[idx].store(0, Ordering::Relaxed);
+        }
     }
 }
 
-/// aarch64: each task's `TPIDR_EL0` (relibc's and musl's thread pointer, a
-/// Linux class server's Linux `current`), saved when it leaves a hart. EL0
-/// writes the register itself, so the value is read back at every switch
-/// away ([`switch_thread_pointer`]).
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-static TLS: [core::sync::atomic::AtomicU64; MAX_TASKS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_TASKS];
-/// x86_64: each task's FS base (its thread pointer: musl's TLS for a Linux
-/// task, `SYS_THREAD_CREATE`'s `tls` for a native thread), kept per slot:
-/// the value the kernel last gave it ([`set_fs_base`]). Ring 3 can only zero
-/// its own (`azos_arch::cpu::fs_base_to_load`), which the next switch undoes.
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-static TLS: [core::sync::atomic::AtomicU64; MAX_TASKS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_TASKS];
+/// Each task's thread pointer, saved when it leaves a hart
+/// ([`ThreadPointer::UserWritten`]: aarch64 `TPIDR_EL0`, relibc's and musl's
+/// thread pointer, a Linux class server's Linux `current`) or the value the
+/// kernel last gave it ([`ThreadPointer::KernelWritten`]: x86_64 FS base,
+/// musl's TLS for a Linux task, `SYS_THREAD_CREATE`'s `tls` for a native
+/// thread; [`set_thread_pointer`]). None where it is in the trap frame.
+const TLS_SLOTS: usize = if matches!(TP, ThreadPointer::InFrame) { 0 } else { MAX_TASKS };
+static TLS: [AtomicU64; TLS_SLOTS] = [const { AtomicU64::new(0) }; TLS_SLOTS];
 
 /// riscv64: save `prev`'s F/D file and load `next`'s, for the slots that use
 /// it. Called by `set_current_task` on the switching hart before the switch,
@@ -169,108 +168,94 @@ pub fn frame_load(a: &[u64; 33]) {
 /// `current`). A new slot's is 0 ([`reset`]), so no task starts with the
 /// one its hart's previous task left. The caller has interrupts off.
 ///
-/// x86_64: the FS base. The kernel writes the MSR, so as `prev` leaves it
-/// holds `prev`'s slot value, or 0 if ring 3 zeroed it with a selector load
-/// (a CPU that ran no task holds 0, `enable_syscall`); nothing is read back.
-/// `prev`'s slot value cannot change under the switch: only the task itself
-/// writes it ([`set_fs_base`]), and a slot is reset ([`reset`]) only when it
-/// is claimed again, which for an exited task is after the switch away from
-/// it (`finish_switch` frees a Zombie's slot on the next task's stack).
-/// The MSR is written unless both are 0 (`azos_arch::cpu::fs_base_to_load`):
-/// a native task without a thread pointer, the common case, pays two loads
-/// and a test. The FS and GS selectors ring 3 may have loaded do not follow
-/// it either: they go back to null (two selector reads per switch, the load
-/// out of line). The user GS base is 0 for every task (`x86_64_enter_user`,
-/// and a fork child takes its parent's), so nothing is kept for it.
-/// Gate canary `fs-base-cache-canary`: the old rule (an equal base is not
-/// rewritten, selectors are left) — ktests `fs_selector_load_keeps_the_next_task_s_fs_base`
-/// and `fs_gs_selectors_do_not_follow_a_task` are `not ok`.
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-#[inline]
-pub fn switch_thread_pointer(_cpu: usize, prev: usize, next: usize) {
-    let canary = cfg!(feature = "fs-base-cache-canary");
-    if !canary {
-        forget_user_selectors();
-    }
-    let base = |idx: usize| if idx < MAX_TASKS { TLS[idx].load(Ordering::Relaxed) } else { 0 };
-    let (have, want) = (base(prev), base(next));
-    let load = if canary && have == want { None } else { azos_arch::cpu::fs_base_to_load(have, want) };
-    if let Some(b) = load {
-        azos_arch::cpu::wrmsr(azos_arch::cpu::IA32_FS_BASE, b);
-    }
-}
-
-/// x86_64: null FS and GS selectors, if ring 3 loaded others (a switch,
-/// [`set_fs_base`]). Interrupts off (`azos_arch::cpu::null_user_selectors`).
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-#[inline(always)]
-fn forget_user_selectors() {
-    if azos_arch::cpu::user_selectors() != 0 {
-        azos_arch::cpu::null_user_selectors();
-    }
-}
-/// aarch64: `TPIDR_EL0`. EL0 writes it without a call (relibc's
-/// `activate_tls`, a thread's start shim, musl), so unlike x86_64's FS base
-/// it is read back from the register as `prev` leaves (`mrs`, a store) and
+/// [`ThreadPointer::InFrame`] (riscv64 `tp`): nothing, the trap frame keeps
+/// it; a new task's first entry zeroes it with the rest.
+///
+/// [`ThreadPointer::UserWritten`] (aarch64 `TPIDR_EL0`): user mode writes it
+/// without a call, so it is read back as `prev` leaves (`mrs`, a store) and
 /// `next`'s is written (a load, `msr`): four instructions and two slot
-/// bounds tests on every switch.
-/// The kernel itself never uses `TPIDR_EL0` (its hart id is `TPIDR_EL1`).
-/// Gate canaries: `tpidr-foreign-only-canary` keeps it only for a Linux
-/// task, the old rule (ktests `native_tasks_keep_tpidr_el0` and
-/// `new_task_starts_with_tpidr_el0_zero` are `not ok`);
-/// `linux-abi-fp-canary` keeps it for every task but a Linux one.
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+/// bounds tests on every switch. Gate canaries: `tpidr-foreign-only-canary`
+/// keeps it only for a Linux task, the old rule (ktests
+/// `native_tasks_keep_tpidr_el0` and `new_task_starts_with_tpidr_el0_zero`
+/// are `not ok`); `linux-abi-fp-canary` keeps it for every task but a Linux
+/// one.
+///
+/// [`ThreadPointer::KernelWritten`] (x86_64 FS base): the kernel writes the
+/// register, so as `prev` leaves it holds `prev`'s slot value, or 0 if user
+/// mode zeroed it with a selector load (a CPU that ran no task holds 0,
+/// `enable_syscall`); nothing is read back. `prev`'s slot value cannot change
+/// under the switch: only the task itself writes it ([`set_thread_pointer`]),
+/// and a slot is reset ([`reset`]) only when it is claimed again, which for
+/// an exited task is after the switch away from it (`finish_switch` frees a
+/// Zombie's slot on the next task's stack). The register is written unless
+/// both are 0 (`ArchPlatform::user_tp_switch`): a native task without a
+/// thread pointer, the common case, pays two loads and a test. The FS and GS
+/// selectors user mode may have loaded do not follow it either: they go back
+/// to null (two selector reads per switch, the load out of line). The user
+/// GS base is 0 for every task (`x86_64_enter_user`, and a fork child takes
+/// its parent's), so nothing is kept for it. Gate canary
+/// `fs-base-cache-canary`: the old rule (an equal base is not rewritten,
+/// selectors are left) — ktests `fs_selector_load_keeps_the_next_task_s_fs_base`
+/// and `fs_gs_selectors_do_not_follow_a_task` are `not ok`.
 #[inline]
 pub fn switch_thread_pointer(_cpu: usize, prev: usize, next: usize) {
-    let keeps = |idx: usize| {
-        if cfg!(feature = "linux-abi-fp-canary") {
-            !crate::scheduler::slot_is_foreign(idx)
-        } else if cfg!(feature = "tpidr-foreign-only-canary") {
-            crate::scheduler::slot_is_foreign(idx)
-        } else {
-            true
+    match TP {
+        ThreadPointer::InFrame => {}
+        ThreadPointer::UserWritten => {
+            let keeps = |idx: usize| {
+                if cfg!(feature = "linux-abi-fp-canary") {
+                    !crate::scheduler::slot_is_foreign(idx)
+                } else if cfg!(feature = "tpidr-foreign-only-canary") {
+                    crate::scheduler::slot_is_foreign(idx)
+                } else {
+                    true
+                }
+            };
+            if prev < MAX_TASKS && keeps(prev) {
+                TLS[prev].store(ARCH.user_tp_read(), Ordering::Relaxed);
+            }
+            if next < MAX_TASKS && keeps(next) {
+                ARCH.user_tp_write(TLS[next].load(Ordering::Relaxed));
+            }
         }
-    };
-    if prev < MAX_TASKS && keeps(prev) {
-        let v: u64;
-        // SAFETY: reading this hart's EL0 thread pointer, the outgoing
-        // task's.
-        unsafe { core::arch::asm!("mrs {0}, TPIDR_EL0", out(reg) v, options(nomem, nostack, preserves_flags)) };
-        TLS[prev].store(v, Ordering::Relaxed);
-    }
-    if next < MAX_TASKS && keeps(next) {
-        let v = TLS[next].load(Ordering::Relaxed);
-        // SAFETY: EL1 writes the incoming task's EL0 thread pointer; the
-        // kernel itself does not use TPIDR_EL0.
-        unsafe { core::arch::asm!("msr TPIDR_EL0, {0}", in(reg) v, options(nomem, nostack, preserves_flags)) };
+        ThreadPointer::KernelWritten => {
+            let canary = cfg!(feature = "fs-base-cache-canary");
+            if !canary {
+                ARCH.user_tp_forget_selectors();
+            }
+            let base = |idx: usize| if idx < MAX_TASKS { TLS[idx].load(Ordering::Relaxed) } else { 0 };
+            let (have, want) = (base(prev), base(next));
+            if !(canary && have == want) {
+                ARCH.user_tp_switch(have, want);
+            }
+        }
     }
 }
-/// riscv64: nothing. The thread pointer is `tp`, a general register that
-/// every trap frame saves and restores and every syscall preserves
-/// (`azos_abi::syscall_nr`), so it is the task's own already; a new task's
-/// first entry zeroes it with the rest. A host build has no thread pointer
-/// to switch.
-#[cfg(any(target_arch = "riscv64", not(target_os = "none")))]
-#[inline(always)]
-pub fn switch_thread_pointer(_cpu: usize, _prev: usize, _next: usize) {}
 
-/// x86_64: the current task's FS base becomes `base` now (the one writer of
-/// the MSR besides [`switch_thread_pointer`]), with null FS and GS
-/// selectors: a task's first entry to ring 3 and an exec (whose old image
-/// may have loaded a selector). The slot's value and the MSR change together
-/// with interrupts off, so no switch sees them apart.
-#[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-pub fn set_fs_base(base: u64) {
-    use azos_arch::Interrupts;
-    let irq = azos_arch::ARCH.disable_all();
-    if !cfg!(feature = "fs-base-cache-canary") {
-        forget_user_selectors();
+/// The current task's thread pointer becomes `base` now: a task's first
+/// entry to user mode and an exec (whose old image may have loaded a
+/// selector). [`ThreadPointer::KernelWritten`]: the slot's value and the
+/// register change together with interrupts off, so no switch sees them
+/// apart, and the user selectors go back to null.
+/// [`ThreadPointer::UserWritten`]: the register alone (the slot takes it as
+/// the task leaves). [`ThreadPointer::InFrame`]: the caller's frame holds it.
+pub fn set_thread_pointer(base: u64) {
+    match TP {
+        ThreadPointer::InFrame => {}
+        ThreadPointer::UserWritten => ARCH.user_tp_write(base),
+        ThreadPointer::KernelWritten => {
+            use azos_arch::Interrupts;
+            let irq = ARCH.disable_all();
+            if !cfg!(feature = "fs-base-cache-canary") {
+                ARCH.user_tp_forget_selectors();
+            }
+            if let Some(me) = crate::scheduler::current_slot() {
+                TLS[me].store(base, Ordering::Relaxed);
+            }
+            ARCH.user_tp_write(base);
+            ARCH.restore(irq);
+        }
     }
-    if let Some(me) = crate::scheduler::current_slot() {
-        TLS[me].store(base, Ordering::Relaxed);
-    }
-    azos_arch::cpu::wrmsr(azos_arch::cpu::IA32_FS_BASE, base);
-    azos_arch::ARCH.restore(irq);
 }
 
 /// The current task execs a new image: it starts without FP state, and
@@ -285,14 +270,13 @@ pub fn exec_reset() {
         if cfg!(feature = "exec-regs-canary") {
             return;
         }
-        // The register only: the slot's copy is written as the task
-        // leaves the hart ([`switch_thread_pointer`]).
-        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-        // SAFETY: EL1 clears this task's EL0 thread pointer; the kernel
-        // itself does not use TPIDR_EL0.
-        unsafe { core::arch::asm!("msr TPIDR_EL0, xzr") };
-        #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-        set_fs_base(0);
+        match TP {
+            ThreadPointer::InFrame => {}
+            // The register only: the slot's copy is written as the task
+            // leaves the hart ([`switch_thread_pointer`]).
+            ThreadPointer::UserWritten => ARCH.user_tp_clear(),
+            ThreadPointer::KernelWritten => set_thread_pointer(0),
+        }
     }
 }
 

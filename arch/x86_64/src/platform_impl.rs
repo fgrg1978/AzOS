@@ -7,7 +7,7 @@
 use crate::{cpu, mmu, seed, tlb, InterruptState, Interrupts, UserAccess, X86_64};
 #[cfg(target_arch = "x86_64")]
 use crate::{Cpu, PAGE_SIZE};
-use azos_arch_api::ArchPlatform;
+use azos_arch_api::{ArchPlatform, ThreadPointer};
 
 impl ArchPlatform for X86_64 {
     const KERNEL_PHYS_TO_VIRT_OFFSET: usize = mmu::DIRECT_MAP_BASE as usize;
@@ -184,6 +184,35 @@ impl ArchPlatform for X86_64 {
     fn fork_regs_spawn_start(&self, r: &mut crate::fork_regs::TaskForkRegs, user_sp: u64, arg1: u64) {
         r.rsp = user_sp;
         r.gpr[crate::fork_regs::gpr::RSI] = arg1;
+    }
+
+    /// The FS base. Ring 3 cannot write it (FSGSBASE is not enabled), only
+    /// zero it with a selector load.
+    const THREAD_POINTER: ThreadPointer = ThreadPointer::KernelWritten;
+    #[inline(always)]
+    fn user_tp_read(&self) -> u64 {
+        on_x86!(cpu::rdmsr(cpu::IA32_FS_BASE), "x86_64: user_tp_read: IA32_FS_BASE")
+    }
+    #[inline(always)]
+    fn user_tp_write(&self, _v: u64) {
+        on_x86!(cpu::wrmsr(cpu::IA32_FS_BASE, _v), "x86_64: user_tp_write: IA32_FS_BASE")
+    }
+    #[inline(always)]
+    fn user_tp_clear(&self) {
+        self.user_tp_write(0)
+    }
+    #[inline(always)]
+    fn user_tp_switch(&self, have: u64, want: u64) {
+        if let Some(_b) = cpu::fs_base_to_load(have, want) {
+            self.user_tp_write(_b);
+        }
+    }
+    /// Two selector reads; the null load is out of line.
+    #[inline(always)]
+    fn user_tp_forget_selectors(&self) {
+        on_x86!(if cpu::user_selectors() != 0 {
+            cpu::null_user_selectors();
+        }, "x86_64: user_tp_forget_selectors: FS/GS selectors")
     }
 
     type UserAccess = UserAccess;

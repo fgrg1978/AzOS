@@ -91,6 +91,13 @@ impl azos_arch_api::ArchPlatform for Arch {
         r[2] = user_sp;
         r[11] = arg1;
     }
+    // No thread pointer to switch: the host runs no task.
+    const THREAD_POINTER: azos_arch_api::ThreadPointer = azos_arch_api::ThreadPointer::InFrame;
+    fn user_tp_read(&self) -> u64 { 0 }
+    fn user_tp_write(&self, _v: u64) {}
+    fn user_tp_clear(&self) {}
+    fn user_tp_switch(&self, _have: u64, _want: u64) {}
+    fn user_tp_forget_selectors(&self) {}
     type UserAccess = ();
     fn user_access(&self) {}
 }

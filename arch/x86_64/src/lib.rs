@@ -98,7 +98,7 @@ mod platform_impl;
 
 pub use azos_arch_api::{
     ArchEntry, ArchPlatform, FirmwareMemory, Boot, Cpu, HartStartError, InterruptState, Interrupts, Mmu,
-    MmuError, PagePerms, Vector, PAGE_SHIFT, PAGE_SIZE,
+    MmuError, PagePerms, ThreadPointer, Vector, PAGE_SHIFT, PAGE_SIZE,
 };
 // Spin-wait and CAS: the trait and its ordering type.
 pub use azos_arch_api::{CasOrder, SpinWait};

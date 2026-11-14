@@ -13,7 +13,7 @@ pub use azos_arch_api::{
 };
 // The rest of the arch contract (`ArchPlatform`, `ArchEntry`) and the page
 // geometry, under the same ISA-neutral names on every ISA.
-pub use azos_arch_api::{ArchEntry, ArchPlatform, FirmwareMemory, PAGE_SHIFT, PAGE_SIZE};
+pub use azos_arch_api::{ArchEntry, ArchPlatform, FirmwareMemory, ThreadPointer, PAGE_SHIFT, PAGE_SIZE};
 // Spin-wait and CAS: the trait and its ordering type.
 pub use azos_arch_api::{CasOrder, SpinWait};
 // The performance counters (`ARCH.cycles()`, `.instructions()`, `.event(sel)`).

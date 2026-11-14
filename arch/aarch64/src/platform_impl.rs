@@ -5,7 +5,7 @@
 //! `cache`/`sysregs` (which a new ISA would not have).
 
 use crate::api_impl::Aarch64;
-use azos_arch_api::{ArchPlatform, Mmu};
+use azos_arch_api::{ArchPlatform, Mmu, ThreadPointer};
 
 impl ArchPlatform for Aarch64 {
     const KERNEL_PHYS_TO_VIRT_OFFSET: usize = crate::mmu::KERNEL_VA_OFFSET as usize;
@@ -220,6 +220,34 @@ impl ArchPlatform for Aarch64 {
         r.sp_el0 = user_sp;
         r.gpr[1] = arg1;
     }
+
+    /// `TPIDR_EL0`: EL0 writes it without a call (relibc's `activate_tls`,
+    /// a thread's start shim, musl). The kernel's own hart id is `TPIDR_EL1`.
+    const THREAD_POINTER: ThreadPointer = ThreadPointer::UserWritten;
+    #[inline(always)]
+    fn user_tp_read(&self) -> u64 {
+        let v: u64;
+        // SAFETY: reading this hart's EL0 thread pointer.
+        unsafe { core::arch::asm!("mrs {0}, TPIDR_EL0", out(reg) v, options(nomem, nostack, preserves_flags)) };
+        v
+    }
+    #[inline(always)]
+    fn user_tp_write(&self, v: u64) {
+        // SAFETY: EL1 writes the EL0 thread pointer; the kernel itself does
+        // not use TPIDR_EL0.
+        unsafe { core::arch::asm!("msr TPIDR_EL0, {0}", in(reg) v, options(nomem, nostack, preserves_flags)) };
+    }
+    #[inline(always)]
+    fn user_tp_clear(&self) {
+        // SAFETY: as `user_tp_write`.
+        unsafe { core::arch::asm!("msr TPIDR_EL0, xzr") };
+    }
+    #[inline(always)]
+    fn user_tp_switch(&self, _have: u64, want: u64) {
+        self.user_tp_write(want)
+    }
+    #[inline(always)]
+    fn user_tp_forget_selectors(&self) {}
 
     type UserAccess = crate::sysregs::UserAccess;
 

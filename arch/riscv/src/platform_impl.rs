@@ -5,7 +5,7 @@
 //! `firmware`/`cpu`/`cache` (which a new ISA would not have).
 
 use crate::api_impl::Riscv64;
-use azos_arch_api::{ArchPlatform, Mmu};
+use azos_arch_api::{ArchPlatform, Mmu, ThreadPointer};
 
 impl ArchPlatform for Riscv64 {
     const KERNEL_PHYS_TO_VIRT_OFFSET: usize = 0;
@@ -208,6 +208,20 @@ impl ArchPlatform for Riscv64 {
         r[2] = user_sp;
         r[11] = arg1;
     }
+
+    /// `tp` is a general register: every trap frame saves it and every
+    /// syscall preserves it (`azos_abi::syscall_nr`).
+    const THREAD_POINTER: ThreadPointer = ThreadPointer::InFrame;
+    #[inline(always)]
+    fn user_tp_read(&self) -> u64 { 0 }
+    #[inline(always)]
+    fn user_tp_write(&self, _v: u64) {}
+    #[inline(always)]
+    fn user_tp_clear(&self) {}
+    #[inline(always)]
+    fn user_tp_switch(&self, _have: u64, _want: u64) {}
+    #[inline(always)]
+    fn user_tp_forget_selectors(&self) {}
 
     type UserAccess = crate::cpu::UserAccess;
 

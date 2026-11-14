@@ -1474,7 +1474,7 @@ mod tlb_request_ktests {
 // segment ring 3 may load), and the kernel did not know: a switch between
 // two tasks with the same base wrote nothing (`fs_base_to_load`), so the
 // second ran with 0, and the selector stayed loaded for it. Late: two kernel
-// tasks pinned to one CPU are given the same FS base (`fp::set_fs_base`);
+// tasks pinned to one CPU are given the same FS base (`fp::set_thread_pointer`);
 // the first loads USER_DS into FS (allowed at CPL0 for a DPL-3 data segment:
 // the same base load ring 3 gets, on every vendor; a null selector zeroes
 // the base on Intel and QEMU only) and both yield in turn, so the second
@@ -1499,7 +1499,7 @@ mod fs_base_ktests {
     }
 
     fn loader(_: usize) {
-        azos_sched::fp::set_fs_base(BASE);
+        azos_sched::fp::set_thread_pointer(BASE);
         while !READY.load(Ordering::Acquire) {
             azos_sched::task_yield();
         }
@@ -1514,7 +1514,7 @@ mod fs_base_ktests {
     }
 
     fn reader(_: usize) {
-        azos_sched::fp::set_fs_base(BASE);
+        azos_sched::fp::set_thread_pointer(BASE);
         READY.store(true, Ordering::Release);
         while !LOADED.load(Ordering::Acquire) {
             azos_sched::task_yield();

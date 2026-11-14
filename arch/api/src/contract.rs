@@ -255,12 +255,54 @@ pub trait ArchPlatform: Send + Sync {
     /// argument register, `arg1`.
     fn fork_regs_spawn_start(&self, r: &mut Self::ForkRegs, user_sp: u64, arg1: u64);
 
+    /// Where a task's user thread pointer lives, which decides how the
+    /// scheduler keeps one per task (`azos_sched::fp`).
+    const THREAD_POINTER: ThreadPointer;
+
+    /// The user thread pointer register as user mode left it
+    /// ([`ThreadPointer::UserWritten`]: aarch64 `TPIDR_EL0`).
+    fn user_tp_read(&self) -> u64;
+
+    /// Set the user thread pointer register (aarch64 `TPIDR_EL0`, x86_64 the
+    /// FS base MSR). Interrupts off on x86_64, where it is per-CPU state the
+    /// switch also writes.
+    fn user_tp_write(&self, v: u64);
+
+    /// Clear it, as an exec starts the new image: aarch64 `msr TPIDR_EL0,
+    /// xzr`, a compiler barrier as well.
+    fn user_tp_clear(&self);
+
+    /// [`ThreadPointer::KernelWritten`]: the switch's write, from the value
+    /// the leaving task had to the one the next task needs. x86_64 skips the
+    /// MSR only when both are 0 (`cpu::fs_base_to_load`): 0 is the one value
+    /// ring 3 can put there itself.
+    fn user_tp_switch(&self, have: u64, want: u64);
+
+    /// [`ThreadPointer::KernelWritten`]: drop what user mode loaded over the
+    /// register (x86_64 non-null FS and GS selectors). Interrupts off.
+    fn user_tp_forget_selectors(&self);
+
     /// RAII window during which the kernel may touch user memory (riscv64
     /// `sstatus.SUM`, aarch64 `PSTATE.PAN` clear, x86 `stac`/`clac`).
     type UserAccess;
 
     /// Open a user-memory access window; it closes when the value drops.
     fn user_access(&self) -> Self::UserAccess;
+}
+
+/// Where a task's user thread pointer lives ([`ArchPlatform::THREAD_POINTER`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThreadPointer {
+    /// A general register every trap frame saves (riscv64 `tp`): each task's
+    /// own already, nothing to switch.
+    InFrame,
+    /// A register user mode writes without a trap (aarch64 `TPIDR_EL0`): the
+    /// register is the value, read back as a task leaves the CPU.
+    UserWritten,
+    /// A register only the kernel sets, which user mode can at most zero
+    /// (x86_64 FS base: a selector load clears it): the kernel's per-task
+    /// copy is the value, written as a task arrives.
+    KernelWritten,
 }
 
 /// What the firmware table says about RAM and CPUs, in the shape the generic
