@@ -7,6 +7,29 @@ use crate::{Mmio, PortIo, Ticks, Width};
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
+/// `impl Mmio` for a test's model of a controller whose registers are all 32
+/// bits: the model has `fn rd(&self, off: usize) -> u32` and
+/// `fn wr(&self, off: usize, val: u32)`, and any other width is a driver bug
+/// the test fails on.
+#[macro_export]
+macro_rules! model32 {
+    ($t:ty) => {
+        impl $crate::Mmio for $t {
+            fn load(&self, off: usize, w: $crate::Width) -> u64 {
+                assert_eq!(w, $crate::Width::W32, "read of {off:#x}");
+                self.rd(off) as u64
+            }
+            fn store(&self, off: usize, w: $crate::Width, v: u64) {
+                assert_eq!(w, $crate::Width::W32, "write of {off:#x}");
+                self.wr(off, v as u32)
+            }
+            fn base(&self) -> usize {
+                0
+            }
+        }
+    };
+}
+
 /// One access a driver made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
