@@ -24,6 +24,7 @@ mod devices;
 pub(crate) use devices::bring_up_devices;
 // The boot disk as `/fat`'s device.
 mod boot_disk;
+pub(crate) use boot_disk::install_boot_disk;
 // kernel_main's Phase G2: CONFIG.INI, the OTA slots, the link and operator keys.
 mod persist;
 pub(crate) use persist::recover_persistent_state;

@@ -361,6 +361,8 @@ pub struct EarlyBoot {
 /// per-arch hook does.
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
+    // `/fat`'s device before anything can read the volume: only a pointer.
+    boot::install_boot_disk();
     let early = boot::early_main(boot_hw_id, dtb_ptr);
     // The boot CPU is logical CPU 0 whatever its hardware id (`boot_hw_id`:
     // riscv64's `mhartid` from OpenSBI, 0 on the other ISAs); every hook and

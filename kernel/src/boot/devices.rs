@@ -140,7 +140,6 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     // are up; the `fs-wb` task it wakes comes later and is a no-op until then).
     boot::pagecache::install_page_cache();
 
-    boot::boot_disk::install_boot_disk();
     if azos_drv_block::blkdev::capacity_sectors() > 0 {
         match azos_fs::fat32_mount() {
             Ok(()) => {

@@ -43,7 +43,8 @@ impl VolDev for BootDisk {
 
 static BOOT_DISK: &dyn VolDev = &BootDisk;
 
-/// `/fat`'s device from now on: before the FAT32 mount.
+/// `/fat`'s device from now on: first thing at boot, before any path can
+/// reach the volume (the block layer answers "no disk" until it binds one).
 pub(crate) fn install_boot_disk() {
     azos_fs::fat32::install_boot_disk(&BOOT_DISK);
 }
