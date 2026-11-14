@@ -28,6 +28,7 @@ Each surface has a status in the snapshot, `@status`:
 """
 import argparse
 import hashlib
+import io
 import os
 import re
 import subprocess
@@ -58,12 +59,13 @@ A = "crates/core/abi/src/"
 ABI = "syscall:const ABI_VERSION"
 
 # name, version keys (a key of the surface, or "surface:key"; "iface" = each
-# interface's own `iface NAME` fact), sources.
+# interface's own `iface NAME` fact; a tuple is one key, its first member that
+# either compared side has, else its last), sources.
 SURFACES = [
     ("syscall", [ABI], [Src(A + "lib.rs", kinds="const"), Src(A + "syscall_nr.rs")]),
     ("invoke", [ABI], [Src(A + "invoke.rs", bodies=("op", "op_kind", "op_class", "op_of"))]),
     ("cap", [ABI], [Src(A + "cap.rs", priv=True)]),
-    ("errors", [ABI], [Src(A + "error.rs"), Src(A + "families.rs"), Src(A + "exit_status.rs"),
+    ("errors", [("const STATUS_VERSION", ABI)], [Src(A + "error.rs"), Src(A + "families.rs"), Src(A + "exit_status.rs"),
                        Src(A + "fault.rs")]),
     ("spawn", ["const SPAWN_REQ_VERSION", "const STARTUP_VERSION", ABI], [Src(A + "ushell.rs")]),
     ("io_ring", ["const IO_RING_VERSION"], [Src(A + "io_ring.rs")]),
@@ -103,6 +105,7 @@ SURFACES = [
     ("kconfig", [], [Src("", kconfig=True)]),
 ]
 SURFACE_NAMES = [s[0] for s in SURFACES]
+VKEYS = {n: v for n, v, _ in SURFACES}
 
 # Families of numbers that name one thing each: two keys with one value is a
 # collision two branches can land without a textual conflict.
@@ -609,8 +612,21 @@ def version_value(snap_or_tree, surf, vkey, key):
     return snap_or_tree.get(surf, {}).get(vkey)
 
 
-def is_version_key(surf, vkeys, key):
-    return any(v == key or (v == "iface" and key.startswith("iface ")) for v in vkeys)
+def governing(old, new, surf):
+    """The version keys in force for `surf` between `old` and `new`. A constant
+    that appears on the new side governs already: its appearance is the bump."""
+    out = []
+    for v in VKEYS[surf]:
+        if isinstance(v, tuple):
+            v = next((a for a in v if version_value(old, surf, a, "") is not None
+                      or version_value(new, surf, a, "") is not None), v[-1])
+        out.append(v)
+    return out
+
+
+def is_version_key(surf, key):
+    alts = [a for v in VKEYS[surf] for a in (v if isinstance(v, tuple) else (v,))]
+    return any(v == key or (v == "iface" and key.startswith("iface ")) for v in alts)
 
 
 def iface_id(v):
@@ -622,7 +638,6 @@ def compare(old, new, status, only=None):
     """[(surface, status, adds, dels, chgs, breaking)] where `breaking` lists
     the removals and changes no version bump covers."""
     res = []
-    vkeys = {n: v for n, v, _ in SURFACES}
     for surf in SURFACE_NAMES:
         if only and surf not in only:
             continue
@@ -631,14 +646,15 @@ def compare(old, new, status, only=None):
         dels = sorted(k for k in o if k not in n)
         chgs = sorted(k for k in n if k in o and n[k] != o[k])
         breaking = []
+        vkeys = governing(old, new, surf)
         for k in dels + chgs:
-            if is_version_key(surf, vkeys[surf], k):
+            if is_version_key(surf, k):
                 # Removing a version, or renumbering an interface, is never a bump.
                 if k in dels or (k.startswith("iface ") and iface_id(o[k]) != iface_id(n[k])):
                     breaking.append(k)
                 continue
-            bumped = any(version_value(old, surf, v, k) != version_value(new, surf, v, k)
-                         for v in vkeys[surf])
+            bumped = any(version_value(new, surf, v, k) not in (None, version_value(old, surf, v, k))
+                         for v in vkeys)
             if not bumped:
                 breaking.append(k)
         if adds or dels or chgs:
@@ -658,7 +674,7 @@ def report(diffs, old, new, out=sys.stdout, limit=40):
             verdict = "FROZEN, additive or bumped: record it with --write"
         else:
             verdict = "report"
-        print(f"{surf}: {n} difference(s) [{verdict}]", file=out)
+        print(f"{surf}: {n} difference(s) [{verdict}]{versions(old, new, surf)}", file=out)
         rows = [f"  + {k}\t{new[surf][k]}" for k in adds] + [f"  - {k}\t{old[surf][k]}" for k in dels]
         rows += [f"  ~ {k}\t{old[surf][k]} -> {new[surf][k]}" for k in chgs]
         if st == "frozen":
@@ -668,6 +684,19 @@ def report(diffs, old, new, out=sys.stdout, limit=40):
         if len(rows) > limit:
             print(f"  ... {len(rows) - limit} more", file=out)
     return rc
+
+
+def versions(old, new, surf):
+    """`; versioned by KEY OLD -> NEW` for each version key in force, but the
+    per-interface ones."""
+    shown = []
+    for v in governing(old, new, surf):
+        if v == "iface":
+            continue
+        a, b = version_value(old, surf, v, ""), version_value(new, surf, v, "")
+        name = v.split(":", 1)[1] if v.split(":", 1)[0] in SURFACE_NAMES else v
+        shown.append(f"{name} {a or '(none)'}" + (f" -> {b or '(none)'}" if a != b else ""))
+    return f"; versioned by {', '.join(shown)}" if shown else ""
 
 
 def collisions(new):
@@ -802,6 +831,43 @@ def self_test():
     iface = "iface " + m.split(" ", 1)[1].split(".")[0]
     idl["idl"][iface] = idl["idl"][iface] + "9"
     ok(not compare(ex, idl, status)[0][5], "the interface's level bump covers it")
+
+    # errors keys on STATUS_VERSION once either side has it, on ABI_VERSION before.
+    st_err = dict(status, errors="frozen")
+    fact = next(k for k in sorted(ex["errors"]) if k.startswith("variant "))
+
+    def tree(sv=None, changed=False, abi=None):
+        t = {k: dict(v) for k, v in ex.items()}
+        t["errors"].pop("const STATUS_VERSION", None)
+        if sv:
+            t["errors"]["const STATUS_VERSION"] = sv
+        if changed:
+            t["errors"][fact] = "=4094"
+        if abi:
+            t["syscall"]["const ABI_VERSION"] = abi
+        return t
+
+    def breaks(old, new):
+        return next((d[5] for d in compare(old, new, st_err, ["errors"])), [])
+
+    def shown(old, new):
+        buf = io.StringIO()
+        report(compare(old, new, st_err, ["errors"]), old, new, out=buf)
+        return buf.getvalue()
+
+    pre = tree()
+    ok(breaks(pre, tree(changed=True)) == [fact], "canary: before STATUS_VERSION an unbumped errors change passed")
+    ok(not breaks(pre, tree(changed=True, abi="u32=999")), "before STATUS_VERSION, an ABI_VERSION bump covers errors")
+    ok("versioned by const ABI_VERSION" in shown(pre, tree(changed=True)), "the report names ABI_VERSION before STATUS_VERSION")
+    post = tree(sv="u32=1")
+    ok(breaks(post, tree(sv="u32=1", changed=True, abi="u32=999")) == [fact],
+       "canary: with STATUS_VERSION, an ABI_VERSION bump alone covered an errors change")
+    ok(not breaks(post, tree(sv="u32=2", changed=True)), "a STATUS_VERSION bump covers an errors change")
+    ok("versioned by const STATUS_VERSION u32=1 -> u32=2" in shown(post, tree(sv="u32=2", changed=True)),
+       "the report names STATUS_VERSION and its bump")
+    ok(not breaks(pre, tree(sv="u32=1", changed=True)), "STATUS_VERSION appearing is the bump of that change")
+    ok(breaks(post, tree(changed=True, abi="u32=999")) == ["const STATUS_VERSION", fact],
+       "canary: removing STATUS_VERSION passed")
 
     two = {"cap": {"const SHM_A": "u32=0x5354_0001", "const SHM_B": "u32=0x5354_0002"}}
     ok(not collisions(two), "two SHM ids with two values")
