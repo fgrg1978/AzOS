@@ -21130,7 +21130,28 @@ CPU 5 lacks hwcap bits"
         fi
         rm -f "$kimg" "$kimg.features"
     }
+    # No direct call routed through the retpoline thunk or a GOT slot in the
+    # gate's x86_64 kernel, a KASLR `pie` build with the thunks
+    # (tools/lint/x86_64_direct_calls_check.sh, `kaslr_rustflags` in
+    # tools/build/kconfig_to_cargo.py). Canary: the script's --self-test (a
+    # lea-loaded thunk call, a call through a RIP-relative slot).
+    x86_direct_row() { # x86_direct_row <label>
+        local kimg="$CI_LOG_DIR/kernel-x86-direct" out
+        mkdir -p "$CI_LOG_DIR"
+        if ! x86_kbuild "" "$kimg"; then
+            printf "  %-26s" "${1}..."; bad; echo "      make x86_64 did not build"; return
+        fi
+        par_ready
+        printf "  %-26s" "${1}..."
+        if out="$(bash tools/lint/x86_64_direct_calls_check.sh --self-test 2>&1 && bash tools/lint/x86_64_direct_calls_check.sh "$kimg" 2>&1)"; then
+            ok
+        else
+            bad; printf '%s\n' "$out" | sed -n 1,8p | sed 's|^|      |'
+        fi
+        rm -f "$kimg" "$kimg.features"
+    }
     par "x86_64 kernel SIMD-free" x86_simd_row "x86_64 kernel SIMD-free" ""
+    par "x86_64 kernel direct calls" x86_direct_row "x86_64 kernel direct calls"
     par "x86_64 kernel SIMD-free robot" x86_simd_row "x86_64 kernel SIMD-free robot" use-robot
     par "stack frames: x86_64" x86_stack_row "stack frames: x86_64" frames ""
     par "stack chain: x86_64" x86_stack_row "stack chain: x86_64" chain ""
