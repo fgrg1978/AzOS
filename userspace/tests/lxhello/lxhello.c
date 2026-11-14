@@ -1497,6 +1497,17 @@ static void run(i64 *sp)
 #endif
     check("uname", r == 0 && seq(uts, "Linux") && seq(uts + 4 * 65, machine), "rc", r);
 
+    // umask: the personality's one body keeps it, and a fork's child takes
+    // the parent's (it exits 0 when it finds 027).
+    i64 m0 = lx_sc1(NR_umask, 027);
+    i64 mpid = lx_sc6(NR_clone, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+    if (mpid == 0) lx_sc1(NR_exit_group, lx_sc1(NR_umask, 022) == 027 ? 0 : 1);
+    int mst = 0;
+    i64 mw = mpid > 0 ? lx_sc4(NR_wait4, mpid, &mst, 0, 0) : -1;
+    i64 m1 = lx_sc1(NR_umask, m0);
+    check("umask kept, and a fork's child inherits it",
+          m0 == 022 && m1 == 027 && mw == mpid && ((mst >> 8) & 0xff) == 0, "umask", m0);
+
     // getcwd: 17 was a native spawn and getcwd here.
     r = lx_sc2(NR_getcwd, big, sizeof big);
     check("getcwd", r > 0 && big[0] == '/', "rc", r);

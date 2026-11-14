@@ -10,6 +10,11 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Added
 
+- `personality`: `PersonalityId`, the byte a task carries for the system-call
+  ABI it speaks, and `PersonalityId::KNOWN`, the personalities a topology row
+  may name (`abi = "native" | "linux"`), with `by_name`, `name` and
+  `is_known`. It replaces the topology crate's `TaskAbi`. No wire word
+  changes.
 - `cap`: `CapKind::Thread` (9) and `ty::THREAD` (class 0): a thread of the
   holder's process, named by its handle and by no number. `call_error::ThreadError`
   (`Refused`, `Again`) is what `SYS_THREAD_CREATE` answers.
