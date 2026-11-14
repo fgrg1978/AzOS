@@ -252,17 +252,36 @@ Source: `crates/core/topology/src/parser.rs` (`parse_energy`),
 The lines before the first section are the top-level keys:
 
 ```toml
-format = 8
+format = 9
+format_minor = 0
 device = "00112233445566778899aabbccddeeff"
 counter = 3
 sched_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ```
 
-`format = N` may appear once and selects what the file may contain. A file
-with no `format` line is format 1. The parser reads formats 1 to 8
-(`CAPS_FORMAT_MAX`). A key or section that belongs to a later format than
-the file declares is refused with `FieldNeedsFormat`, so a writer and this
-reader cannot disagree about what a file means.
+`format = N` may appear once and selects what the file may contain: it is
+the major of the `topology` surface. A file with no `format` line is format 1.
+The parser reads every major up to `CAPS_FORMAT_MAX`; a later one is refused at
+its line with `FormatTooNew`, which names the surface and both versions. A key
+or section that belongs to a later format than the file declares is refused
+with `FieldNeedsFormat`, so a writer and this reader cannot disagree about
+what a file means.
+
+`format_minor = N` may follow it once, in a file of `CAPS_FORMAT_MAX` only
+(0 when absent; an older major has none). A file of the parser's own version,
+or an older one, is read exactly: an unknown key is refused (`UnknownField`).
+A file of a later minor is read with its unknown keys skipped, unless a key
+may carry authority, which is refused (`UnknownAuthority`): its name has a
+word of `AUTHORITY_WORDS` (split at `_`: `caps`, `mmio`, `irq`, `ioport`,
+`launch`, `place`, `max`, `key` and the rest of the list), its value is
+anything but one string, unsigned integer or boolean on the line, or it is in
+`[operator]`, `[signer.*]`, `[peer.*]`, `[login.*]`, `[policy.*]`,
+`[firewall.*]` or `[livepatch.*]`. Unknown sections, enum values and
+capability kinds stay refused under any minor. In a file of `CAPS_FORMAT_MAX`
+nothing comes before the `format` line, and an unknown top-level key follows
+the same rules; an older major ignores unknown top-level keys, as it always
+did. A minor may therefore only add keys an older reader can drop without
+changing what a row may do, or name them with one of those words.
 
 | Format | Adds |
 |--------|------|
@@ -274,6 +293,7 @@ reader cannot disagree about what a file means.
 | 6 | Sections `[device.NAME]`, `[signer.NAME]`, `[peer.NAME]`; task keys `export`, `place`, `stateless`, `call_budget_us`, `donate_budget_us`, `lx_class`. |
 | 7 | Task keys `shadow`, `isolated`, `kmem_kib`, `principal`; device keys `safe_state`, `commit_ns`, `compensate`; peer keys `noise_pk`, `measurement`; sections `[policy.NAME]`, `[livepatch.NAME]`, `[degrade.NAME]`, `[clock]`, `[swap.NAME]`, `[login.NAME]`, `[volume.NAME]`, `[guest.NAME]`, `[route.NAME]`, `[firewall.NAME]`. |
 | 8 | Task keys `security_boundary`, `partition_id`, `mem_pages_max`, `receives`; guest keys `passthrough`, `static`, `pcpus`, `mem_base`; the sections of "Format 8 rows" below. |
+| 9 | Task key `auditor`, signer key `auditor` (Kconfig `AUDIT`). |
 
 The three binding keys (format 4 or later, each at most once, before the
 first section) sit inside the signed bytes:

@@ -9,6 +9,13 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ### Added
 
+- The CAPS.TOML version under the ABI scheme: `format` is the major of the `topology` surface
+  (`CAPS_FORMAT_MAX`), `format_minor` its minor (`CAPS_FORMAT_MINOR`, written by the emitter).
+  A later major is refused by name (`ParseError::FormatTooNew`, the major also in the
+  flight-recorder word); a later minor is read with unknown keys skipped unless they may carry
+  authority (`ParseError::UnknownAuthority`); the reader's own version is read exactly, top-level
+  keys included.
+
 - The auditor contract (Kconfig `AUDIT`, `userspace/lib/audit`, contract version 1): the
   sealed security log's ring alone (`MemObj klog.sec`) for rows of the auditor role,
   certified by the topology's signer (`auditor = true` on a row and on a `[signer.NAME]`,

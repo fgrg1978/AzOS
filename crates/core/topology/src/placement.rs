@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Where a driver's code runs, as a row of the signed topology says it
-//! (CAPS.TOML format 6).
+//! Where a driver's code runs, as a row of the signed topology says it.
 //!
 //! A driver that exists in two hosts from one source (the chip logic written
 //! once, `crates/drivers/buzzer`: a kernel host that is called directly and a
