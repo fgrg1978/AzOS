@@ -13213,6 +13213,10 @@ host_job host_canary_row "stat: unnamed kind or right canary" abi-tests stat-unk
 # Linux personality's numbering) go red.
 host_job host_canary_row "roles: slot index as the role canary" abi-tests role-index-as-fd-canary a_role_is_found_by_its_word_wherever_it_sits
 host_job host_canary_row "roles: libsys streams by slot canary" libsys-tests role-index-as-fd-canary the_streams_follow_the_roles_not_the_slots
+host_job host_canary_row "linux-rt: a pipe call waits by its descriptor canary" linux-rt-tests canary-pipe-always-waits setfl_on_a_pipe_end_makes_its_calls_not_wait
+host_job host_canary_row "libsys: a placed anonymous map is exact canary" libsys-tests anon-exact-dropped-canary a_placed_anonymous_map_is_exact
+host_job host_canary_row "libsys: a place names / as its directory canary" libsys-tests place-root-unnamed-canary a_place_names_paths_beneath_its_directory
+host_job host_canary_row "linux-abi: an mmap hint is dropped canary" linux-abi-tests hint-kept-canary an_anonymous_mmap_drops_the_hint_and_places_noreplace_exactly
 host_job host_canary_row "roles: linux numbering by slot canary" linux-abi-tests role-index-as-fd-canary the_roles_number_as_linux_reads_them
 # The seccomp derivation sees every shape of a typed call and of a held Cap (turbofish, azos_abi paths, prelude).
 host_job host_canary_row "seccomp: scanner shapes narrow canary" seccomp-tests scan-shapes-narrow-canary every_shape_of_a_held_cap_and_a_typed_call_is_seen
@@ -30122,6 +30126,26 @@ beep 400 &
 cd /fat
 args one 'two words'" 120 \
             "argc=3" "argv[0]=args" "argv[2]=two words" "env FOO=bar" "cwd=/fat"
+        # A relative name is resolved against the place the shell started the
+        # tool at (`fs::Here`: its directory and the path beneath it) and opened
+        # beneath that directory: after `cd`, `echo > R.TXT`, `cp` and `cat`
+        # name files in it without a slash. The canary is the same lines
+        # without the `cd`: the names land beneath `/`, which no write tree
+        # covers, and nothing is made.
+        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: relative names beneath the place ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
+            "mkdir -p /fat/RELD
+cd /fat/RELD
+echo abc > R.TXT
+cp R.TXT S.TXT
+cat S.TXT | wc
+cat /fat/RELD/S.TXT | tr a-z A-Z" 150 \
+            "1 1 4" "ABC"
+        USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: relative names without a place canary ($ush_isa)" "$ush_isa" "$ush_feat" FAIL \
+            "echo abc > R.TXT
+cp R.TXT S.TXT
+cat S.TXT | wc
+cat /fat/RELD/S.TXT | tr a-z A-Z" 150 \
+            "1 1 4" "ABC"
         USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: pipeline ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
             "echo a b c | wc
 echo one two | cat | wc
