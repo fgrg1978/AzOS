@@ -222,7 +222,7 @@ pub(crate) fn net_msi_wake() -> bool {
 /// its wake kicks it (`tcp::poll_sleep_until`), on every NIC mode.
 #[cfg(feature = "net")]
 pub(crate) fn install_net_hooks() {
-    azos_net::wait::set_hooks(azos_sched::current_task_tid, net_wait_block, net_wait_wake);
+    azos_net::wait::set_hooks(<azos_sched::Current as azos_percpu::CurrentTask>::tid, net_wait_block, net_wait_wake);
     azos_net::tcp::set_timer_kick(net_timer_kick);
     // A NIC queue a ring-3 program took (`QUEUE_NICQ_ATTACH`): its frames go
     // to the program's ring, and the queue the link peer's route leaves by is

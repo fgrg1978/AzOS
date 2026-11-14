@@ -82,7 +82,7 @@ pub use scheduler::{
     set_current_sched_params, current_sched_params, task_class_raw, thread_is_realtime, thread_pins_memory, domain_pinning_task,
     task_aspace, mm_charge_request_tid, mm_charge_domain, mm_discharge_domain, mm_charge_restore_domain,
     current_user_pages, mm_quota_refusals, mm_budget_growths, mm_peak_pages, mm_peak_global,
-    current_task_name, current_task_tid, current_task_slot, current_task_parent_tid, current_task_stack_top,
+    Current, current_task_name, current_task_tid, current_task_slot, current_task_parent_tid, current_task_stack_top,
     current_task_switches, current_task_hart,
     current_user_pt, current_aspace, task_space_root, tid_domain, kernel_task_satp, current_proc_tid, current_task_satp,
     task_domain, domain_shared,

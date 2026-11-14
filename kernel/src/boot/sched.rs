@@ -514,7 +514,7 @@ pub(crate) fn install_sched_hooks() {
         azos_sched::wq_wake_by_tid,
         // Per-CPU, deliberately: see `WQ_TID_FN`'s own note on why the
         // global current-tid is wrong the moment a second core exists.
-        azos_sched::scheduler::current_task_tid,
+        <azos_sched::Current as azos_percpu::CurrentTask>::tid,
     );
     // The timed half: a sleep that waits for another task or a device blocks
     // on a timer for at most one slice (`WaitQueue::wait_if_for`).

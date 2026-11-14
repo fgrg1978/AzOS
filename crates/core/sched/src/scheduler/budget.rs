@@ -109,6 +109,21 @@ pub fn current_task_tid() -> u32 {
     }
 }
 
+/// The scheduler's [`azos_percpu::CurrentTask`]: the running task as
+/// [`current_task_tid`] and [`current_task_satp`] read it.
+pub struct Current;
+
+impl azos_percpu::CurrentTask for Current {
+    #[inline]
+    fn tid() -> u32 {
+        current_task_tid()
+    }
+    #[inline]
+    fn space() -> usize {
+        current_task_satp() as usize
+    }
+}
+
 /// The pool slot and TID of the task running on this CPU, or `None` when
 /// none is current: [`current_task_tid`] plus the slot it read, so a caller
 /// keyed by slot (the capability tables) need not find it again with
