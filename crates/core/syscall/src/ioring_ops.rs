@@ -137,7 +137,7 @@ fn syscall_allowed(owner_tid: u32, nr: u64) -> bool {
         }
         // `task_syscall_verdict` reads the filter itself, never the Linux
         // tag; refused all the same if a later change routes it here.
-        FilterVerdict::Deny | FilterVerdict::Linux => false,
+        FilterVerdict::Deny | FilterVerdict::Personality => false,
     }
 }
 
@@ -160,7 +160,7 @@ fn iface_allowed(owner_tid: u32, key: u16) -> bool {
             crate::handlers::record_seccomp_audit_for(owner_tid, azos_abi::syscall_nr::SYS_IPC_CALL as u16);
             true
         }
-        FilterVerdict::Deny | FilterVerdict::Linux => false,
+        FilterVerdict::Deny | FilterVerdict::Personality => false,
     }
 }
 
@@ -184,7 +184,7 @@ fn op_allowed(owner_tid: u32, op: u16) -> bool {
             crate::handlers::record_seccomp_audit_for(owner_tid, azos_abi::syscall_nr::SYS_INVOKE as u16);
             true
         }
-        FilterVerdict::Deny | FilterVerdict::Linux => false,
+        FilterVerdict::Deny | FilterVerdict::Personality => false,
     }
 }
 

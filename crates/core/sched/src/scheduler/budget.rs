@@ -1330,7 +1330,7 @@ pub fn current_syscall_verdict(num: u64) -> crate::filter::FilterVerdict {
             // out of line, so the native path keeps its shape. Without
             // `LINUX_ABI` and `PERSONALITY_FOREIGN`, Allow as before.
             return if azos_limits::LINUX_ABI || azos_limits::PERSONALITY_FOREIGN {
-                crate::filter::FilterVerdict::Linux
+                crate::filter::FilterVerdict::Personality
             } else {
                 crate::filter::FilterVerdict::Allow
             };
@@ -1416,7 +1416,7 @@ pub fn zero_word_native_verdict(num: u64) -> Option<crate::filter::FilterVerdict
 /// The verdict the current task's filter gives NATIVE call `num`, whatever
 /// its ABI: what the Linux personality asks for each native call a Linux
 /// call reaches ("seccomp after translation"). Never answers
-/// [`crate::filter::FilterVerdict::Linux`].
+/// [`crate::filter::FilterVerdict::Personality`].
 pub fn current_native_verdict(num: u64) -> crate::filter::FilterVerdict {
     let Some(idx) = current_slot() else { return crate::filter::FilterVerdict::Allow };
     // SAFETY: the current task's own slot, its filter read in place.
@@ -1429,6 +1429,18 @@ pub(crate) fn slot_is_linux(idx: usize) -> bool {
     // SAFETY: a byte of a slot, written only at slot creation under
     // POOL_LOCK; a stale read names a task that is not switching here.
     !cfg!(feature = "linux-abi-tag-canary") && TASKS[idx].abi == crate::task::ABI_LINUX
+}
+
+/// The current task's personality (`task::ABI_*`, the id the personality
+/// list dispatches on), read as [`slot_is_linux`] reads it: native when no
+/// task is current.
+#[inline]
+pub fn current_personality() -> u8 {
+    match current_slot() {
+        // SAFETY: as `slot_is_linux`.
+        Some(idx) if !cfg!(feature = "linux-abi-tag-canary") => TASKS[idx].abi,
+        _ => crate::task::ABI_NATIVE,
+    }
 }
 
 /// Is the current task a Linux task?

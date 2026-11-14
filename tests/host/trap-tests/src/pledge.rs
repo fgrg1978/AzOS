@@ -200,10 +200,10 @@ fn exit_and_thread_exit_are_always_allowed() {
     assert_eq!(with(|s| s.dispatches.len()), before, "none of them ran");
 
     // A Linux task: the mask's bit 0 judges every call of it, exit's number included.
-    with(|s| s.kind = EntryKind::Linux);
+    with(|s| s.kind = EntryKind::Personality);
     let mut f = arm_call(SYS_EXIT, [0, 0]);
     enter::<_, false>(&mut f);
-    assert_eq!(f.regs[0], eacces(), "bit 0 is gone, and a Linux number is judged by it alone");
+    assert_eq!(f.regs[0], PERSONALITY_DENIED as u64, "bit 0 is gone, and a Linux number is judged by it alone");
     domain::leave(k);
 }
 
@@ -214,7 +214,7 @@ fn exit_and_thread_exit_are_always_allowed() {
 fn a_linux_task_is_judged_by_bit_zero() {
     reset();
     let k = running();
-    with(|s| s.kind = EntryKind::Linux);
+    with(|s| s.kind = EntryKind::Personality);
     assert_eq!(domain::pledge_narrow(k, pledge_case(0) | BLOCK_WAKE), Ok(pledge_case(0) | BLOCK_WAKE | PLEDGE_ALWAYS));
     let mut f = arm_call(29, [0, 0]);
     enter::<_, false>(&mut f);
@@ -222,7 +222,25 @@ fn a_linux_task_is_judged_by_bit_zero() {
     assert_eq!(domain::pledge_narrow(k, BLOCK_WAKE), Ok(BLOCK_WAKE | PLEDGE_ALWAYS));
     let mut f = arm_call(29, [0, 0]);
     enter::<_, false>(&mut f);
-    assert_eq!(f.regs[0], eacces(), "29 is a block/wake number natively; for a Linux task it has no case");
+    assert_eq!(f.regs[0], PERSONALITY_DENIED as u64, "29 is a block/wake number natively; for a Linux task it has no case");
+    domain::leave(k);
+}
+
+/// **A call the mask refuses answers in the task's personality's words**: a
+/// native task gets the native `Denied`, a Linux task its personality's
+/// encoding of it (`-EACCES`), never the native word read as an errno.
+#[test]
+fn a_refused_personality_call_answers_in_its_words() {
+    reset();
+    let k = running();
+    assert_eq!(domain::pledge_narrow(k, BLOCK_WAKE), Ok(BLOCK_WAKE | PLEDGE_ALWAYS));
+    let mut f = arm_call(SYS_CAP_INFO, [0, 0]);
+    enter::<_, false>(&mut f);
+    assert_eq!(f.regs[0], eacces(), "native: the native word");
+    with(|s| s.kind = EntryKind::Personality);
+    let mut f = arm_call(SYS_CAP_INFO, [0, 0]);
+    enter::<_, false>(&mut f);
+    assert_eq!(f.regs[0], PERSONALITY_DENIED as u64, "a personality's task: its personality's word");
     domain::leave(k);
 }
 

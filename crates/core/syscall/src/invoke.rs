@@ -158,7 +158,7 @@ fn dispatch(c: &mut Call) -> i64 {
     // The image's op classes (`ImageProfile::ops`): unlisted is refused like an
     // unlisted syscall number, with the task killed (audit mode records it).
     match azos_sched::scheduler::current_op_verdict(kind, op_class(c.op)) {
-        azos_sched::filter::FilterVerdict::Deny | azos_sched::filter::FilterVerdict::Linux => {
+        azos_sched::filter::FilterVerdict::Deny | azos_sched::filter::FilterVerdict::Personality => {
             crate::handlers::seccomp_deny_op_kill(c.op)
         }
         azos_sched::filter::FilterVerdict::Audit => {
@@ -308,7 +308,7 @@ fn port_bind_irq(c: &mut Call) -> i64 {
     use azos_abi::invoke::CLASS_DRIVER;
     let kind = azos_abi::cap::CapKind::Device as u8;
     match azos_sched::scheduler::current_op_verdict(kind, CLASS_DRIVER) {
-        azos_sched::filter::FilterVerdict::Deny | azos_sched::filter::FilterVerdict::Linux => {
+        azos_sched::filter::FilterVerdict::Deny | azos_sched::filter::FilterVerdict::Personality => {
             crate::handlers::seccomp_deny_op_kill(op(azos_abi::cap::CapKind::Device, CLASS_DRIVER, 0));
         }
         azos_sched::filter::FilterVerdict::Audit => {

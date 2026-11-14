@@ -393,6 +393,8 @@ members = [
     "crates/core/image",
     "crates/core/ext-api",
     "crates/core/linux-abi",
+    # The personality contract: ids, status encoding, the dispatch macro.
+    "crates/core/personality",
     "crates/core/topology",
     "crates/core/common",
     "arch/facade",
@@ -548,6 +550,7 @@ azos_abi = { path = "crates/core/abi" }
 azos_image = { path = "crates/core/image" }
 azos_ext_api = { path = "crates/core/ext-api" }
 azos_linux_abi = { path = "crates/core/linux-abi" }
+azos_personality = { path = "crates/core/personality" }
 azos_common = { path = "crates/core/common" }
 azos_arch = { path = "arch/facade" }
 azos_sync = { path = "crates/core/sync" }

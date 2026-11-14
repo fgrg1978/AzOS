@@ -895,6 +895,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_personality"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
+
+[[package]]
 name = "azos_pkg"
 version = "0.1.0"
 dependencies = [
@@ -1122,6 +1129,7 @@ dependencies = [
  "azos_linux_abi",
  "azos_mm",
  "azos_net",
+ "azos_personality",
  "azos_rings",
  "azos_robot",
  "azos_sched",

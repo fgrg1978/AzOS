@@ -132,6 +132,14 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
     }
 
     #[inline(always)]
+    fn refused(kind: EntryKind) -> i64 {
+        match kind {
+            EntryKind::Native => azos_abi::error::Status::Denied.to_syscall_ret(),
+            EntryKind::Personality => azos_syscall::personality::refused(),
+        }
+    }
+
+    #[inline(always)]
     fn shortcut(num: u64) -> Option<i64> {
         match azos_syscall::syscall_register_only(num) {
             SyscallEntry::Done(r) => Some(r),
@@ -144,7 +152,7 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
         match entry {
             // `syscall_verdict` never answers a call.
             SyscallEntry::Done(_) | SyscallEntry::Native => EntryKind::Native,
-            SyscallEntry::Linux => EntryKind::Linux,
+            SyscallEntry::Personality => EntryKind::Personality,
         }
     }
 

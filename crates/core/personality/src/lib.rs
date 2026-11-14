@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! The personality contract.
+//!
+//! A personality is the system-call ABI a task speaks: native, or a foreign
+//! one such as Linux's. Which ones exist is closed at build time (Kconfig), so
+//! a call is routed by a `match` over the enabled ones, generated from one
+//! list by [`personalities!`]: a disabled personality's type, arm and code are
+//! not compiled, and a native task's call meets the native arm first. There
+//! is no table of function pointers and no `dyn`.
+//!
+//! A personality is a zero-sized type with static methods: [`Personality`]
+//! here, and whatever calls the crate that lists them routes (each a trait of
+//! that crate, implemented for the same types).
+#![no_std]
+
+use azos_abi::error::Status;
+
+/// A personality's id: the byte a task carries (`azos_sched::task::ABI_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PersonalityId(pub u8);
+
+impl PersonalityId {
+    /// The native system: typed results and handles.
+    pub const NATIVE: PersonalityId = PersonalityId(0);
+    /// Linux's system-call ABI.
+    pub const LINUX: PersonalityId = PersonalityId(1);
+}
+
+/// What every personality is.
+pub trait Personality: 'static {
+    /// The id its tasks carry.
+    const ID: PersonalityId;
+    /// A native status as this personality's system-call return word: what a
+    /// refusal the kernel decides before the personality runs (the Domain's
+    /// pledge mask) answers its program.
+    fn encode_status(s: Status) -> i64;
+}
+
+/// The native personality.
+pub struct Native;
+
+impl Personality for Native {
+    const ID: PersonalityId = PersonalityId::NATIVE;
+    #[inline(always)]
+    fn encode_status(s: Status) -> i64 {
+        s.to_syscall_ret()
+    }
+}
+
+/// Does arm `want` take a call of `id`? Out of the macro so the canary is
+/// this crate's feature, whichever crate expands the list.
+#[doc(hidden)]
+#[inline(always)]
+pub const fn arm(id: PersonalityId, want: PersonalityId) -> bool {
+    cfg!(feature = "personality-first-arm-canary") || id.0 == want.0
+}
+
+/// The static dispatch over a list of personalities.
+///
+/// ```ignore
+/// azos_personality::personalities! {
+///     [azos_personality::Native, #[cfg(feature = "linux-abi")] crate::linux::Linux]
+///     /// A call of the task's personality.
+///     pub fn syscall[id](num: u64, a0: u64) -> i64 = syscall(num, a0) else native_default(num);
+///     pub fn encode_status[id](s: Status) -> i64 = encode_status(s) else s.to_syscall_ret();
+/// }
+/// ```
+///
+/// Each `fn` line generates `fn name(id: PersonalityId, params) -> ret` (the
+/// name in brackets is the id parameter's, which the `else` answer may read), one
+/// `match` arm per listed personality in the list's order (each arm keeps the
+/// attributes written before its type, so `#[cfg]` compiles it out), calling
+/// `<P>::method(args)` through whatever trait the expanding crate implements
+/// for `P`; an id no arm takes answers the `else` expression. One list, so no
+/// call can be routed for a personality another call does not know.
+#[macro_export]
+macro_rules! personalities {
+    (
+        $list:tt
+        $(
+            $(#[$fm:meta])*
+            $vis:vis fn $name:ident [ $id:ident ] $params:tt -> $ret:ty = $method:ident $args:tt else $default:expr ;
+        )+
+    ) => {
+        $( $crate::__personality_fn! { $list $(#[$fm])* $vis fn $name [ $id ] $params -> $ret = $method $args else $default } )+
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __personality_fn {
+    (
+        [ $( $(#[$m:meta])* $p:path ),+ $(,)? ]
+        $(#[$fm:meta])*
+        $vis:vis fn $name:ident [ $id:ident ] ( $($params:tt)* ) -> $ret:ty = $method:ident $args:tt else $default:expr
+    ) => {
+        $(#[$fm])*
+        #[inline(always)]
+        $vis fn $name($id: $crate::PersonalityId, $($params)*) -> $ret {
+            match $id {
+                $(
+                    $(#[$m])*
+                    _ if $crate::arm($id, <$p as $crate::Personality>::ID) => <$p>::$method $args,
+                )+
+                _ => $default,
+            }
+        }
+    };
+}

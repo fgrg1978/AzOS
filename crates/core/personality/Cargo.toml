@@ -1,0 +1,15 @@
+[package]
+name = "azos_personality"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The personality contract: a personality's id and its status encoding, and the macro that turns the list of the personalities a build enables into static dispatch (one generated match per call, native first, no fn pointer and no dyn)."
+
+[dependencies]
+azos_abi = { path = "../abi" }
+
+[features]
+# Gate canary (personality-tests): every id takes the list's first arm, so a
+# Linux row runs the native arm; `each_id_takes_its_own_arm` fails.
+personality-first-arm-canary = []

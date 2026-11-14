@@ -1,0 +1,23 @@
+[package]
+name = "azos_personality_tests"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "Host-side tests for the personality contract (crates/core/personality): the generated dispatch takes each enabled personality's arm and compiles a disabled one out. Excluded from workspace."
+
+# Run with:  cd tests/host/personality-tests && cargo test --release
+
+[dependencies]
+azos_personality = { path = "../../../crates/core/personality" }
+azos_abi = { path = "../../../crates/core/abi" }
+
+[features]
+# A personality of the tests' own, listed behind this feature as Linux is
+# behind `linux-abi`: on, its arm must exist; off, its type and arm are not
+# compiled at all.
+fake = []
+# Gate canary: every id takes the list's first arm.
+personality-first-arm-canary = ["azos_personality/personality-first-arm-canary"]
+
+[workspace]

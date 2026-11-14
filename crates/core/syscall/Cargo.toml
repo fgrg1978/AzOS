@@ -8,6 +8,8 @@ publish = false
 [dependencies]
 azos_abi = { workspace = true }
 azos_sched = { workspace = true }
+# The personality contract: the list below is dispatched through it (`src/personality.rs`).
+azos_personality = { workspace = true }
 azos_mm = { workspace = true }
 azos_net = { workspace = true }
 azos_trace = { workspace = true }

@@ -428,6 +428,9 @@ foreign-regs-canary = ["azos_sched/foreign-regs-canary"]
 # Canary (trap-tests `foreign_tests`): the trap return validates a resumed frame and
 # never loads it. Never in a real build.
 foreign-resume-skips-load-canary = []
+# Canary (trap-tests `a_refused_personality_call_answers_in_its_words`): a refused
+# call of a non-native task answers the native word. Never in a real build.
+personality-refusal-native-word-canary = []
 udp-recv-zero-canary = ["azos_net/udp-recv-zero-canary"]
 hosted-startup-canary = ["azos_syscall/hosted-startup-canary"]
 percpu-hazard-canary = ["azos_sched/percpu-hazard-canary"]

@@ -107,7 +107,7 @@ fn an_unnarrowed_domain_is_refused_no_call() {
 fn a_linux_task_is_counted_in_slot_0() {
     reset();
     let k = running_domain();
-    with(|s| s.kind = EntryKind::Linux);
+    with(|s| s.kind = EntryKind::Personality);
     // A Linux number that is ALSO a native number with a case
     // (29 is native `SYS_FUTEX_WAKE`, case 2; Linux's is `ioctl`).
     assert_eq!(syscall_case(29), CASE_BLOCK_WAKE);

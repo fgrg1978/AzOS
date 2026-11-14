@@ -48,6 +48,9 @@ personality-foreign = []
 # Gate canary (`foreign_tests::a_resume_loads_the_frame_it_names`): a resume
 # validates the frame and never loads it.
 foreign-resume-skips-load-canary = []
+# Gate canary (`pledge::a_refused_personality_call_answers_in_its_words`): a
+# refused call of a non-native task answers the native word.
+personality-refusal-native-word-canary = []
 # `budget.rs` (pulled by the mm shim) reads this; never enabled here.
 budget-racy-charge-canary = []
 # The kernel feature the pulled-in trap code gates the boot self-tests on

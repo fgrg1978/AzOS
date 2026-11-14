@@ -130,8 +130,9 @@ pub trait Frame {
 pub enum EntryKind {
     /// A native call the filter passed: dispatch it.
     Native,
-    /// A Linux task's number: the personality's, not the native table's.
-    Linux,
+    /// A non-native personality's number (or a foreign-mode trap), not the
+    /// native table's: the task's personality says what it is.
+    Personality,
 }
 
 /// How copy-on-write resolution of a user fault ended.
@@ -195,6 +196,10 @@ pub trait SyscallServices<F: Frame> {
     /// The syscall filter's verdict on `num` for the running task: seccomp is
     /// the first thing every call meets. A denied call never returns.
     fn verdict(num: u64) -> Self::Entry;
+    /// The word a call the prologue refused answers (the Domain's pledge
+    /// mask): `Denied`, as the task's personality encodes it. Native is the
+    /// native word; a personality's call asks the task's personality.
+    fn refused(kind: EntryKind) -> i64;
     /// The calls answered from the number alone (`getpid`, `yield`); asked
     /// after the prologue, so they are counted like any other.
     fn shortcut(num: u64) -> Option<i64>;

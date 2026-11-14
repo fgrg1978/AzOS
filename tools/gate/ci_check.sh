@@ -12915,6 +12915,18 @@ host_job host_feature_row "trap: expected kernel fault (model)" trap-tests ktest
 host_job host_group_row "trap: foreign reflect and resume" trap-tests foreign_tests::
 host_job host_canary_row "trap: foreign resume skips the load canary" trap-tests foreign-resume-skips-load-canary \
     a_resume_loads_the_frame_it_names
+# The personality contract (crates/core/personality): the dispatch generated
+# from the list takes each enabled personality's arm (`fake` on) and compiles a
+# disabled one out (`fake` off: the type does not exist and the list still
+# expands). The canary sends every id to the first arm. A refused call of a
+# word-0 task answers in its personality's words; the canary answers the native one.
+host_job host_group_row "personality: native arm, a disabled one compiled out" personality-tests dispatch::
+host_job host_feature_row "personality: an enabled personality's arm" personality-tests fake each_id_takes_its_own_arm
+host_job host_canary_row "personality: every id takes the first arm canary" personality-tests fake,personality-first-arm-canary \
+    each_id_takes_its_own_arm
+host_job host_group_row "trap: a refusal in the personality's words" trap-tests a_refused_personality_call_answers_in_its_words
+host_job host_canary_row "trap: refusal in the native word canary" trap-tests personality-refusal-native-word-canary \
+    a_refused_personality_call_answers_in_its_words
 host_job host_feature_row "mm: pt window (model)" mm-tests pt-protection the_store_is_made_inside_the_window_and_the_token_comes_back
 host_job host_feature_row "mm: pt window lost race (model)" mm-tests pt-protection a_lost_race_closes_the_window_and_reports_the_word_found
 host_job host_feature_row "mm: pt window nesting (model)" mm-tests pt-protection windows_nest_and_each_restores_what_it_found

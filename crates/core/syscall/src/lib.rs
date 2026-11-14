@@ -86,6 +86,8 @@ pub mod exec_grant;
 pub mod linux;
 #[cfg(feature = "personality-foreign")]
 pub mod foreign;
+// The personalities this build enables and the calls routed through them.
+pub mod personality;
 /// D6: `SYS_INVOKE`, the operations on a handle.
 pub mod invoke;
 pub mod memory;

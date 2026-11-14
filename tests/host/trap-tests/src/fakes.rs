@@ -11,7 +11,12 @@ use std::cell::RefCell;
 use crate::trap::frame::{
     Cow, Demand, Disposition, EntryKind, FaultServices, Frame, IrqServices, KernelFault, SyscallServices, TrapClass,
 };
+use azos_abi::error::Status;
 use azos_abi::exit_note::code as es;
+
+/// What the fake personality of a word-0 task answers a refused call with:
+/// not the native word, so a flow that ignored the personality shows.
+pub const PERSONALITY_DENIED: i64 = -13;
 
 // ── The fake kernel ─────────────────────────────────────────────────────────
 
@@ -171,6 +176,13 @@ impl<F: Frame> SyscallServices<F> for Fake {
         log("verdict");
         with(|s| s.kind)
     }
+    fn refused(kind: EntryKind) -> i64 {
+        match kind {
+            EntryKind::Native => Status::Denied.to_syscall_ret(),
+            EntryKind::Personality => PERSONALITY_DENIED,
+        }
+    }
+
     fn shortcut(num: u64) -> Option<i64> {
         log(format!("shortcut {num}"));
         with(|s| s.shortcut)

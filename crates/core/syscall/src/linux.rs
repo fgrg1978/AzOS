@@ -4,25 +4,22 @@
 //! translation of Linux syscalls for the tasks whose signed topology row says
 //! `abi = "linux"`, behind Kconfig `LINUX_ABI`.
 //!
-//! # Being replaced
+//! # Two forms
 //!
 //! With Kconfig `LINUX_RUNTIME` a Linux row is hosted by the ring-3 runtime
-//! (`userspace/lib/linux_rt`, plan D6) and this file answers nothing: the
-//! kernel reflects the trap (`azos_sched::foreign`) and keeps no Linux state
-//! for the task. The runtime answers fewer calls today (it lacks the native
-//! seek, mprotect, signal-delivery, thread and exec primitives the ABI cut
-//! adds), so this file stays, and with it `FilterVerdict::Linux` and
-//! `SyscallEntry::Linux`, until the runtime passes every row it passes
-//! (`lxhello`, `lxthreads`, BusyBox); then it and the state it keeps are
-//! deleted in one change.
+//! (`userspace/lib/linux_rt`) and this file answers nothing: the kernel
+//! reflects the trap (`azos_sched::foreign`) and keeps no Linux state for the
+//! task. Both forms are kept; which one a domain runs by default is decided
+//! by measuring them against each other, and until then neither replaces the
+//! other.
 //!
 //! # Where it sits
 //!
-//! `scheduler::current_syscall_verdict` answers `FilterVerdict::Linux` for a
-//! Linux task (one bit of the per-CPU filter word, set at the context switch
-//! from `Task::abi`), and `syscall_dispatch_out` hands the trap here instead
-//! of to the native table. A native task never reaches this file, and with
-//! `LINUX_ABI` off the bit is never set and the branch folds away.
+//! `scheduler::current_syscall_verdict` answers `FilterVerdict::Personality`
+//! for a Linux task (its per-CPU filter word is 0, set at the context switch
+//! from `Task::abi`), and the dispatch hands the call to the personality list
+//! (`crate::personality`), whose Linux arm is [`Linux`]. A native task never
+//! reaches this file, and with `LINUX_ABI` off the arm is not compiled.
 //!
 //! # What is preserved
 //!
@@ -299,7 +296,7 @@ fn reach(num: u64) {
     match azos_sched::scheduler::current_native_verdict(num) {
         FilterVerdict::Allow => {}
         FilterVerdict::Audit => crate::handlers::record_seccomp_audit(num as u16),
-        FilterVerdict::Deny | FilterVerdict::Linux => {
+        FilterVerdict::Deny | FilterVerdict::Personality => {
             SECCOMP_REFUSED.record(num);
             crate::handlers::seccomp_deny_kill(num)
         }
@@ -424,31 +421,25 @@ fn is_dir(path: &[u8]) -> Result<bool, i64> {
 
 // ── The dispatcher ──────────────────────────────────────────────────────────
 
-/// Where a call whose filter word is 0 arrives. A Linux task's
-/// calls go to [`dispatch`]; anything else (no task current, a native slot
-/// whose word was not published) gets the native verdict and handler. A task
-/// hosted by the ring-3 runtime never gets here (its entry word is the runtime's
-/// or the native one): a word-0 trap of one is a breach, not a native call under
-/// a Linux number.
-#[allow(clippy::too_many_arguments)]
-pub fn entry(
-    num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
-    sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,
-    out: &mut crate::SyscallOut,
-) -> i64 {
-    if azos_sched::scheduler::current_is_foreign() && !azos_sched::scheduler::current_is_linux() {
-        crate::handlers::seccomp_deny_kill(num)
+/// The Linux personality, as the personality list routes it
+/// (`crate::personality`).
+pub struct Linux;
+
+impl azos_personality::Personality for Linux {
+    const ID: azos_personality::PersonalityId = azos_personality::PersonalityId::LINUX;
+    #[inline(always)]
+    fn encode_status(s: azos_abi::error::Status) -> i64 {
+        -lx::errno_of_status(s)
     }
-    match azos_sched::scheduler::zero_word_native_verdict(num) {
-        None => dispatch(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out),
-        Some(v) => {
-            match v {
-                FilterVerdict::Allow => {}
-                FilterVerdict::Audit => crate::handlers::record_seccomp_audit(num as u16),
-                FilterVerdict::Deny | FilterVerdict::Linux => crate::handlers::seccomp_deny_kill(num),
-            }
-            crate::dispatch::dispatch_native_checked(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
-        }
+}
+
+impl crate::personality::ZeroWord for Linux {
+    #[inline(always)]
+    fn zero_word(
+        num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
+        sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs, out: &mut crate::SyscallOut,
+    ) -> i64 {
+        dispatch(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
     }
 }
 

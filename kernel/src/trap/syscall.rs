@@ -42,8 +42,8 @@ pub fn prologue<S: SyscallServices<F>, F: Frame>(frame: &F, num: u64, kind: Entr
     if S::trace_on() {
         S::trace_enter(num, frame.syscall_arg(0), frame.syscall_arg(1));
     }
-    let linux = kind == EntryKind::Linux;
-    S::domain_entry(num, if linux { 0 } else { syscall_case(num) }, pledge_bit(num, frame.syscall_arg(1), linux))
+    let foreign = kind == EntryKind::Personality;
+    S::domain_entry(num, if foreign { 0 } else { syscall_case(num) }, pledge_bit(num, frame.syscall_arg(1), foreign))
 }
 
 /// A syscall from user mode: everything between the trap and the return to
@@ -63,7 +63,11 @@ pub fn enter<S: SyscallServices<F>, F: Frame, const FAST: bool>(frame: &mut F) -
     let entry = S::verdict(num);
     let kind = S::kind(&entry);
     let result = if !prologue::<S, F>(frame, num, kind) {
-        Status::Denied.to_syscall_ret()
+        if cfg!(feature = "personality-refusal-native-word-canary") {
+            Status::Denied.to_syscall_ret()
+        } else {
+            S::refused(kind)
+        }
     } else {
         match kind {
             _ if FAST => S::fast_or_dispatch(frame, num, entry),
@@ -71,7 +75,7 @@ pub fn enter<S: SyscallServices<F>, F: Frame, const FAST: bool>(frame: &mut F) -
                 Some(r) => r,
                 None => S::dispatch(frame, num, entry),
             },
-            EntryKind::Linux => S::dispatch(frame, num, entry),
+            EntryKind::Personality => S::dispatch(frame, num, entry),
         }
     };
     frame.set_syscall_return(result);

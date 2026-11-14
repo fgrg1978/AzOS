@@ -481,9 +481,10 @@ pub enum SyscallEntry {
     /// The filter passed it (or audited it) and it is a native call: finish
     /// it with [`syscall_dispatch_checked`].
     Native,
-    /// A Linux task's number; finish it with
-    /// [`syscall_dispatch_checked`], which hands it to the personality.
-    Linux,
+    /// A call whose filter word is 0: a non-native personality's number, or
+    /// a foreign-mode trap; finish it with [`syscall_dispatch_checked`], which
+    /// reflects it or hands it to the task's personality.
+    Personality,
 }
 
 /// The syscall filter verdict, then the three calls that need nothing but the
@@ -495,16 +496,17 @@ pub enum SyscallEntry {
 /// first thing every syscall meets, and `Done` is only ever returned after it.
 #[inline(always)]
 pub fn syscall_entry_fast(num: u64) -> SyscallEntry {
-    if let SyscallEntry::Linux = syscall_verdict(num) {
-        return SyscallEntry::Linux;
+    if let SyscallEntry::Personality = syscall_verdict(num) {
+        return SyscallEntry::Personality;
     }
     syscall_register_only(num)
 }
 
 /// [`syscall_entry_fast`]'s first half: the syscall filter verdict on `num`
 /// for the current task, and nothing else. `Native` when the filter passed it
-/// (an audited call recorded), `Linux` for a Linux task's number (with
-/// `LINUX_ABI`); a denied call never returns (`seccomp_deny_kill`). Never
+/// (an audited call recorded), `Personality` for a word-0 call (a Linux
+/// task's number or a foreign-mode trap, with `LINUX_ABI` or
+/// `PERSONALITY_FOREIGN`); a denied call never returns (`seccomp_deny_kill`). Never
 /// `Done`. Alone for an entry that knows `num` is none of the three
 /// register-only calls: the lean native entries' IPC branch (Chain E cut 7,
 /// `SYS_IPC_CALL` / `SYS_IPC_REPLY_ACCEPT`).
@@ -528,10 +530,10 @@ pub fn syscall_verdict(num: u64) -> SyscallEntry {
         // thread's trap is reflected. The personality checks the filter
         // itself, on each native call it reaches. The guard is a constant:
         // without `LINUX_ABI` and `PERSONALITY_FOREIGN` this arm is not
-        // compiled and the match keeps its three-way shape (`Linux` is never
+        // compiled and the match keeps its three-way shape (`Personality` is never
         // answered then).
-        azos_sched::filter::FilterVerdict::Linux if azos_limits::LINUX_ABI || azos_limits::PERSONALITY_FOREIGN => {
-            return SyscallEntry::Linux;
+        azos_sched::filter::FilterVerdict::Personality if azos_limits::LINUX_ABI || azos_limits::PERSONALITY_FOREIGN => {
+            return SyscallEntry::Personality;
         }
         // kill, not `-1` — see
         // `handlers::seccomp_deny_kill`'s doc for why the logic lives there.
@@ -542,7 +544,7 @@ pub fn syscall_verdict(num: u64) -> SyscallEntry {
         azos_sched::filter::FilterVerdict::Deny => seccomp_deny_kill(num),
         // Never answered without the personality; refused like `Deny` if it
         // ever were.
-        azos_sched::filter::FilterVerdict::Linux => seccomp_deny_kill(num),
+        azos_sched::filter::FilterVerdict::Personality => seccomp_deny_kill(num),
     }
     SyscallEntry::Native
 }
@@ -607,10 +609,10 @@ pub fn syscall_dispatch_checked(
     let r = match entry {
         SyscallEntry::Done(r) => r,
         #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
-        SyscallEntry::Linux => {
+        SyscallEntry::Personality => {
             // A thread that registered a runtime entry has its foreign trap
             // reflected at the return to user mode (`azos_sched::foreign`);
-            // anything else is a Linux task of the in-kernel personality.
+            // anything else goes to the task's personality.
             #[cfg(feature = "personality-foreign")]
             let reflected = azos_sched::foreign::any_registered() && azos_sched::foreign::request_reflect(num, a0);
             #[cfg(not(feature = "personality-foreign"))]
@@ -618,7 +620,8 @@ pub fn syscall_dispatch_checked(
             if reflected {
                 0
             } else {
-                zero_word_entry(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
+                let id = azos_personality::PersonalityId(azos_sched::scheduler::current_personality());
+                crate::personality::zero_word(id, num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
             }
         }
         _ => dispatch_slow(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out),
@@ -638,38 +641,12 @@ pub fn syscall_dispatch_out(
     syscall_dispatch_checked(entry, num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
 }
 
-/// A call whose filter word was 0 and that was not reflected: a Linux task's,
-/// or a native call with no word published.
-#[cfg(feature = "linux-abi")]
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn zero_word_entry(
-    num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
-    sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,
-    out: &mut SyscallOut,
-) -> i64 {
-    crate::linux::entry(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
-}
-
-/// A call whose filter word was 0 and that was not reflected, in a kernel with
-/// no Linux task: a native call, judged by the slot's own filter.
-#[cfg(all(feature = "personality-foreign", not(feature = "linux-abi")))]
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn zero_word_entry(
-    num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
-    sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,
-    out: &mut SyscallOut,
-) -> i64 {
-    zero_word_native(azos_sched::scheduler::zero_word_native_verdict(num), num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
-}
-
 /// A native call whose filter word was 0: `verdict` is the slot's own
-/// filter's (`zero_word_native_verdict`), `None` for a Linux task, which a
-/// kernel without the personality never has.
-#[cfg(all(feature = "personality-foreign", not(feature = "linux-abi")))]
+/// filter's (`zero_word_native_verdict`); `None` (a Linux task's) is not the
+/// native arm's to see.
+#[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]
 #[allow(clippy::too_many_arguments)]
-fn zero_word_native(
+pub(crate) fn zero_word_native(
     verdict: Option<azos_sched::filter::FilterVerdict>,
     num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64,
     sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs,
@@ -679,13 +656,13 @@ fn zero_word_native(
     match verdict {
         Some(FilterVerdict::Allow) | None => {}
         Some(FilterVerdict::Audit) => crate::handlers::record_seccomp_audit(num as u16),
-        Some(FilterVerdict::Deny | FilterVerdict::Linux) => crate::handlers::seccomp_deny_kill(num),
+        Some(FilterVerdict::Deny | FilterVerdict::Personality) => crate::handlers::seccomp_deny_kill(num),
     }
     dispatch_native_checked(num, a0, a1, a2, a3, a4, a5, sepc, user_sp, regs, out)
 }
 
 /// Everything `syscall_dispatch_out` does after the filter check,
-/// for a native call that reached the Linux personality's entry because its
+/// for a native call that reached the personality list because its
 /// filter word was 0 (no task current, or a word not published). Not on the
 /// native path.
 #[cfg(any(feature = "linux-abi", feature = "personality-foreign"))]

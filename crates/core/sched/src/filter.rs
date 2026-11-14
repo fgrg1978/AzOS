@@ -179,13 +179,14 @@ pub enum FilterVerdict {
     Audit,
     /// Unlisted: refused.
     Deny,
-    /// The current task runs under the Linux personality: the
-    /// number is a LINUX number and goes to the translation table, which
-    /// asks the filter about each NATIVE call it reaches
-    /// (`scheduler::current_native_verdict`). Only
-    /// `scheduler::current_syscall_verdict` answers it, and only when
-    /// Kconfig `LINUX_ABI` is on; [`SyscallFilter::verdict_for`] never does.
-    Linux,
+    /// The current task's filter word is 0: it runs under a personality
+    /// other than the native one (the number is that personality's, and the
+    /// translation asks the filter about each NATIVE call it reaches,
+    /// `scheduler::current_native_verdict`), or its trap is a foreign-mode
+    /// one to reflect. Only `scheduler::current_syscall_verdict` answers it,
+    /// and only when Kconfig `LINUX_ABI` or `PERSONALITY_FOREIGN` is on;
+    /// [`SyscallFilter::verdict_for`] never does.
+    Personality,
 }
 
 impl SyscallFilter {
