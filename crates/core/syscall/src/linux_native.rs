@@ -34,8 +34,9 @@ impl NativeMem for KNative {
     }
 }
 
-/// One instance per entry of `linux.rs`'s table.
-static RUNTIMES: [Runtime<KNative>; crate::linux::PROCS] = [const { Runtime::new(KNative) }; crate::linux::PROCS];
+/// One instance per entry of `linux.rs`'s table, all-zero until [`start`]
+/// resets one (so the pool is `.bss`, not image).
+static RUNTIMES: [Runtime<KNative>; crate::linux::PROCS] = [const { Runtime::empty(KNative) }; crate::linux::PROCS];
 
 /// Entry `i`'s instance, for process `pid` starting with the console on
 /// 0..=2 and `/`: a spawned or forked child's, before it runs.

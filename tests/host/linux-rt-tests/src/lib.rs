@@ -1778,4 +1778,14 @@ mod identity {
         assert_eq!(r.identity(nr::GETPID, 0), None);
         assert_eq!(r.identity(nr::WRITE, 0), None);
     }
+
+    /// The zero-initialised instance serves no process until it is reset.
+    #[test]
+    fn an_empty_runtime_serves_no_process_until_reset() {
+        let r = Runtime::empty(MemOnly::default());
+        assert_eq!(r.pid(), 0);
+        r.reset(5, b"/x");
+        assert_eq!(r.pid(), 5);
+        assert_eq!(r.identity(nr::UMASK, 0), Some(0o022), "the reset gives it the initial mask");
+    }
 }

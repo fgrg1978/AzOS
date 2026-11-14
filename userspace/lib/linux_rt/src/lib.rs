@@ -487,6 +487,10 @@ struct State {
     fs_base: u64,
 }
 
+/// [`STATE_INIT`] with every byte zero (umask 0): what [`Runtime::empty`]
+/// holds until it is reset.
+const STATE_ZERO: State = State { umask: 0, ..STATE_INIT };
+
 /// Threads one process may have besides its first (the native limit is 16 per group).
 pub const THREADS: usize = 16;
 
@@ -553,6 +557,15 @@ impl<N: NativeMem> Runtime<N> {
     /// descriptors 0, 1 and 2, working directory `/`.
     pub const fn new(native: N) -> Self {
         Self { native, st: Lock::new(STATE_INIT), pid: AtomicI64::new(0), ppid: AtomicI64::new(1), live: AtomicU32::new(1), threaded: AtomicBool::new(false), first_top: AtomicU64::new(u64::MAX) }
+    }
+
+    /// A runtime whose every byte is zero, for a static that keeps several
+    /// (it lands in `.bss`, not in the image): no process yet, its [`pid`]
+    /// 0, until [`Runtime::reset`] gives it one.
+    ///
+    /// [`pid`]: Runtime::pid
+    pub const fn empty(native: N) -> Self {
+        Self { native, st: Lock::new(STATE_ZERO), pid: AtomicI64::new(0), ppid: AtomicI64::new(0), live: AtomicU32::new(0), threaded: AtomicBool::new(false), first_top: AtomicU64::new(0) }
     }
 
     /// Run `f` on the process's state, yielding through the native call while
