@@ -1583,11 +1583,12 @@ def test_select_applies_a_selection_through_kconfig() -> None:
         assert r.returncode == 1 and "CONFIG_HV=y does not hold" in r.stderr, r
         r = sel("CONFIG_VIRT_HOSTED=y")
         assert r.returncode == 0 and "hv" in r.stdout.split("--features ", 1)[1].split()[0].split(","), r
-        # A choice member's feature moves its choice to it (RV_ZBB: probe to n).
-        r = sel("no-bitmanip")
+        # A choice member's feature moves its choice to it (MM_RECLAIM: off to
+        # reclaim+compress).
+        r = sel("mm-reclaim")
         feats = r.stdout.split("--features ", 1)[1].split()[0].split(",")
-        assert r.returncode == 0 and "no-bitmanip" in feats and "qemu" in feats, r
-        assert "CONFIG_RV_ZBB_NEVER=y" in (t / "s.config").read_text().splitlines()
+        assert r.returncode == 0 and "mm-reclaim" in feats and "qemu" in feats, r
+        assert "CONFIG_MM_RECLAIM_COMPRESS=y" in (t / "s.config").read_text().splitlines()
         r = sel("no-such-feature")
         assert r.returncode == 1 and "not a feature" in r.stderr, r
         # Nothing to apply: the configuration's own features, copied unchanged.

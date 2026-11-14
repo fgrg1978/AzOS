@@ -101,7 +101,7 @@ spacemit = [
     "azos_drv_block/spacemit", "azos_drv_sensor?/spacemit", "azos_drv_actuator?/spacemit",
     "azos_robot_drivers?/spacemit",
 ]
-# Kconfig RV_ZBB_NEVER: no bit-manipulation instruction in the image, not even
+# Kconfig RV_NO_BITMANIP: no bit-manipulation instruction in the image, not even
 # behind runtime detection (gate row `vf2: no B extension`); the SHA-256 is the
 # generic one.
 no-bitmanip = ["azos_crypto/no-bitmanip"]

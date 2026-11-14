@@ -206,25 +206,34 @@ endchoice
 choice
     prompt "Zbb (basic bit-manipulation)"
     default RV_ZBB_REQUIRE if BOARD_K1
-    default RV_ZBB_NEVER if BOARD_VF2
     default RV_ZBB_PROBE
     help
       Rotates, clz/ctz/cpop, rev8, andn/orn. probe: the kernel's SHA-256 (module
       and image digests) takes its rotate path when cpu@0 declares Zbb, and the
       vDSO hwcap advertises it to ring 3. n: the generic SHA-256 and no hwcap
-      bit, and no bit-manipulation instruction anywhere in the image, not even
-      behind detection (kernel feature `no-bitmanip`; the VF2's U74 has none).
-      require: compiled in everywhere with +zbb (bitmaps, hashing, byte
+      bit. require: compiled in everywhere with +zbb (bitmaps, hashing, byte
       swaps) and a hart without it is refused.
 
     config RV_ZBB_NEVER
-        # cargo-feature: no-bitmanip
         bool "n: never use it"
     config RV_ZBB_PROBE
         bool "probe: use it when the boot finds it, fall back otherwise"
     config RV_ZBB_REQUIRE
         bool "require: baseline; refuse to boot without it"
 endchoice
+
+config RV_NO_BITMANIP
+    # cargo-feature: no-bitmanip
+    bool "No bit-manipulation instruction anywhere in the kernel image"
+    depends on !RV_ZBA_REQUIRE && !RV_ZBB_REQUIRE && !RV_ZBS_REQUIRE
+    default y if BOARD_VF2
+    help
+      Kernel feature `no-bitmanip`: the riscv64 Zbb/Zknh SHA-256 paths are not
+      compiled, so the image carries no Zba/Zbb/Zbs instruction even behind a
+      runtime check (the gate's `vf2: no B extension` row disassembles the
+      VF2 kernel for one). The policies above still decide what ring 3 is
+      told (the vDSO hwcap). On for the VisionFive 2 image by default; n
+      keeps the probed paths.
 
 choice
     prompt "Zbs (single-bit instructions)"
