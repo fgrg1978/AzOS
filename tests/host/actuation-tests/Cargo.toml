@@ -20,13 +20,12 @@ config-companion-tune-canary = ["azos_common/config-companion-tune-canary"]
 # Kconfig EFFECT_LEASES: the lease table (`lease.rs`) and its tests are built.
 # On here so the suite runs them; `--no-default-features` is the build with it
 # off (one gate row runs it).
-default = ["effect-leases"]
+default = ["effect-leases", "estop-ingress"]
 effect-leases = []
 # lease.rs: a lapsed lease is never fired. A known value, off unless the canary row builds with it.
 lease-never-expires-canary = []
 # Kconfig ESTOP_INGRESS: the AZES parser (estop_ingress.rs). On by default so the
 # suite covers it; `--no-default-features` is the build without the option.
-default = ["estop-ingress"]
 estop-ingress = []
 # estop_ingress.rs's canaries: known values, off unless a canary row builds with them.
 estop-ingress-no-mac-canary = ["estop-ingress"]

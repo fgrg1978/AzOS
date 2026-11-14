@@ -42,6 +42,7 @@ core	crates/core/actuation/src/effect_spec.rs	the speculative chain: a dry run o
 core	crates/core/actuation/src/enforce.rs	enforcement entry points
 core	crates/core/actuation/src/envelope.rs	envelope levels the gate applies
 core	crates/core/actuation/src/estop.rs	the e-stop latch and the release authority
+core	crates/core/actuation/src/estop_ingress.rs	the AZES e-stop ingress: frame checks, the dead-man, the release candidate
 core	crates/core/actuation/src/estop_line.rs	the e-stop line liveness
 core	crates/core/actuation/src/estop_pin.rs	the e-stop input pin
 core	crates/core/actuation/src/freshness.rs	freshness at actuation: a non-Safe effect citing a stale sample is refused
@@ -74,6 +75,7 @@ depends	crates/drivers/kill-switch/src/lib.rs	the physical kill switch
 test	tests/host/actuation-tests/src/lib.rs	gate order, write-ahead records, reserve, power-cut model
 test	tests/host/actuation-tests/src/b4.rs	provenance meet
 test	tests/host/actuation-tests/src/deadline.rs	deadline admission and safe-state drive
+test	tests/host/actuation-tests/src/estop_ingress_tests.rs	the AZES v1 parser and step
 test	tests/host/actuation-tests/src/envelope.rs	envelope rows
 test	tests/host/actuation-tests/src/held.rs	hold and release of a held device
 test	tests/host/actuation-tests/src/ext_conformance.rs	the latch runs the providers after the latch store
