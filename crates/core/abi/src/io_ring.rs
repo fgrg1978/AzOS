@@ -156,3 +156,40 @@ pub const OP_NET_CONNECT: u16 = 22;
 /// in `result`; a full handle table is `TableFull` with `CQE_F_REFUSED`, the
 /// connection then closed. N entries take N connections in one enter.
 pub const OP_NET_ACCEPT: u16 = 23;
+
+/// Every `SqEntry::flags` bit this ABI names; an entry with another is
+/// refused with `Invalid` before it is read further.
+pub const SQE_F_KNOWN: u16 = SQE_F_LINK | SQE_F_FIXED;
+
+/// [`sqe_fields`] bit: the entry reads `param0`.
+pub const SQE_P0: u8 = 1 << 0;
+/// [`sqe_fields`] bit: the entry reads `param1`.
+pub const SQE_P1: u8 = 1 << 1;
+/// [`sqe_fields`] bit: the entry reads `param2`.
+pub const SQE_P2: u8 = 1 << 2;
+/// [`sqe_fields`] bit: the entry reads `addr`.
+pub const SQE_ADDR: u8 = 1 << 3;
+/// [`sqe_fields`] bit: the entry reads `reg`.
+pub const SQE_REG: u8 = 1 << 4;
+/// Every field [`sqe_fields`] can name.
+pub const SQE_FIELDS_ALL: u8 = SQE_P0 | SQE_P1 | SQE_P2 | SQE_ADDR | SQE_REG;
+
+/// The parameter fields opcode `op` reads, `fixed` its [`SQE_F_FIXED`] bit.
+/// A field outside the set must be zero, or the entry is refused with
+/// `Invalid`, so a later version can give it a meaning. An opcode this ABI
+/// does not name reads all of them (it is refused as unknown, not for its
+/// fields). `user_data` is the caller's and is never checked.
+pub const fn sqe_fields(op: u16, fixed: bool) -> u8 {
+    let window = SQE_P0 | SQE_P1 | SQE_P2;
+    match op {
+        OP_NOP | OP_SQPOLL_START => 0,
+        OP_NET_SEND | OP_NET_RECV | OP_FILE_READ | OP_FILE_WRITE if fixed => window | SQE_REG,
+        OP_CALL | OP_NET_SEND | OP_NET_RECV | OP_FILE_READ | OP_FILE_WRITE | OP_NOTIFY_WAIT | OP_NET_CONNECT => window,
+        OP_BUF_REGISTER => window | SQE_REG,
+        OP_BUF_UNREGISTER => SQE_REG,
+        OP_TIMER => SQE_P0 | SQE_P1,
+        OP_FSYNC | OP_NET_ACCEPT => SQE_P0,
+        OP_BLOCK_READ | OP_BLOCK_WRITE => SQE_FIELDS_ALL,
+        _ => SQE_FIELDS_ALL,
+    }
+}

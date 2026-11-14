@@ -166,6 +166,8 @@ move-lifts-depth-canary = []
 stamped-move-canary = []
 # Pulled in by #[path] from crates/core/ipc/src/io_ring.rs.
 ring-deadline-canary = []
+ioring-sqe-flags-unchecked-canary = []
+ioring-sqe-params-unchecked-canary = []
 
 [dependencies]
 azos_common = { path = "../../../../../crates/core/common" }

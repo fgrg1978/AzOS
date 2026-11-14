@@ -86,6 +86,10 @@ port-recheck-canary = []
 # io_ring K1 canary: OP_FSYNC completes in the submit (the synchronous answer),
 # so `a_write_is_queued_and_its_fsync_completes_only_after_the_flush` goes red.
 ioring-sync-fsync-canary = []
+# io_ring entry shape canaries: a flag bit the ABI does not name, and a
+# non-zero field the opcode does not read, pass. Host suite ipc-tests.
+ioring-sqe-flags-unchecked-canary = []
+ioring-sqe-params-unchecked-canary = []
 # io_ring canary (host suite ipc-tests): an OP_NET_ACCEPT completion carries 0
 # and no CQE_F_HANDLE instead of the handle it minted.
 accept-cqe-no-handle-canary = []

@@ -179,8 +179,10 @@ mod ring {
         OP_CALL, OP_FILE_WRITE, OP_FSYNC, OP_NET_RECV, OP_NET_SEND, OP_NOTIFY_WAIT, OP_TIMER, RING_CQ_SIZE, RING_SQ_SIZE,
     };
 
+    /// An entry of `opcode` with a length of 8 where the opcode reads one.
     fn sqe(opcode: u16) -> SqEntry {
-        SqEntry { opcode, flags: 0, param0: 0, param1: 0, param2: 8, addr: 0, reg: 0, user_data: 0x91ed }
+        let param2 = if azos_abi::io_ring::sqe_fields(opcode, false) & azos_abi::io_ring::SQE_P2 != 0 { 8 } else { 0 };
+        SqEntry { opcode, flags: 0, param0: 0, param1: 0, param2, addr: 0, reg: 0, user_data: 0x91ed }
     }
 
     /// A ring of `owner` (a kernel-style one: no user page table), and its page.

@@ -13105,6 +13105,9 @@ host_job host_canary_row "net: UDP listens canary" net-tests udp-listens-canary 
 host_job host_canary_row "net: bind at create skipped canary" net-tests bind-at-create-skipped-canary a_bind_at_create_is_one_call
 host_job host_canary_row "net: connect deadline ignored canary" net-tests connect-deadline-ignored-canary an_own_deadline_ends_the_handshake_with_timed_out
 host_job host_canary_row "io_ring: accept CQE carries no handle canary" ipc-tests accept-cqe-no-handle-canary an_accept_completes_with_the_handle_it_minted
+# An entry names only the flag bits and the fields its opcode reads.
+host_job host_canary_row "io_ring: unknown SQE flag canary" ipc-tests ioring-sqe-flags-unchecked-canary an_entry_with_an_unknown_flag_bit_is_refused_unread
+host_job host_canary_row "io_ring: unread SQE field canary" ipc-tests ioring-sqe-params-unchecked-canary an_entry_with_a_field_its_opcode_does_not_read_is_refused
 host_job host_canary_row "port: stop source open canary" syscall-tests stop-source-open-canary a_typed_bind_refuses_in_its_documented_order
 host_job host_canary_row "linux: stat of a huge size canary (linux-abi)" linux-abi-tests stat-size-wrap-canary a_huge_size_does_not_overflow_stat
 host_job host_canary_row "linux: sigreturn pc canary (linux-abi)" linux-abi-tests sigreturn-pc-unbounded-canary a_frame_with_a_kernel_pc_is_not_restored

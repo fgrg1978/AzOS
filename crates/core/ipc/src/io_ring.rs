@@ -2489,9 +2489,7 @@ fn dispatch_entry(
     parked_free: bool,
     deadline: u64,
 ) -> Step {
-    // A registered buffer is named only by the data-moving opcodes: on any other
-    // `reg` means something else or nothing, and the entry is refused unread.
-    if sqe.flags & SQE_F_FIXED != 0 && !takes_fixed(sqe.opcode) {
+    if !sqe_shape_ok(sqe) {
         return Step::Done(Err(IO_ERR_INVALID_PARAM));
     }
     // Every opcode below `OP_TIMER` completes now: one compare, not a chain,
@@ -2558,6 +2556,32 @@ fn dispatch_entry(
         }
         _ => Step::Done(dispatch_sqe(sqe, data_buf, bufs, ops, owner_tid, deadline)),
     }
+}
+
+/// Is the entry's shape one this ABI names, before anything else about it is
+/// read: no flag bit outside `SQE_F_KNOWN`, a registered buffer
+/// ([`SQE_F_FIXED`]) only on an opcode that moves bytes, and zero in every
+/// field the opcode does not read (`azos_abi::io_ring::sqe_fields`), so a
+/// later version can give each of them a meaning. A table read and five
+/// compares on the path every entry takes. Canaries
+/// `ioring-sqe-flags-unchecked-canary` (any flag bit passes) and
+/// `ioring-sqe-params-unchecked-canary` (any field passes).
+#[inline(always)]
+fn sqe_shape_ok(sqe: &SqEntry) -> bool {
+    use azos_abi::io_ring::{sqe_fields, SQE_ADDR, SQE_F_KNOWN, SQE_P0, SQE_P1, SQE_P2, SQE_REG};
+    let fixed = sqe.flags & SQE_F_FIXED != 0;
+    if fixed && !takes_fixed(sqe.opcode) {
+        return false;
+    }
+    if sqe.flags & !SQE_F_KNOWN != 0 && !cfg!(feature = "ioring-sqe-flags-unchecked-canary") {
+        return false;
+    }
+    let set = if sqe.param0 != 0 { SQE_P0 } else { 0 }
+        | if sqe.param1 != 0 { SQE_P1 } else { 0 }
+        | if sqe.param2 != 0 { SQE_P2 } else { 0 }
+        | if sqe.addr != 0 { SQE_ADDR } else { 0 }
+        | if sqe.reg != 0 { SQE_REG } else { 0 };
+    set & !sqe_fields(sqe.opcode, fixed) == 0 || cfg!(feature = "ioring-sqe-params-unchecked-canary")
 }
 
 /// Does opcode `op` take [`SQE_F_FIXED`]: the ones that move bytes between a
@@ -3992,6 +4016,14 @@ mod tests {
         SqEntry { opcode, flags: 0, param0, param1, param2, addr, reg, user_data: 0 }
     }
 
+    /// [`sqe`] with each field the opcode does not read left zero.
+    fn shaped(opcode: u16, param0: u32, param1: u32, param2: u32) -> SqEntry {
+        use azos_abi::io_ring::{sqe_fields, SQE_P0, SQE_P1, SQE_P2};
+        let f = sqe_fields(opcode, false);
+        let keep = |bit: u8, v: u32| if f & bit != 0 { v } else { 0 };
+        sqe(opcode, keep(SQE_P0, param0), keep(SQE_P1, param1), keep(SQE_P2, param2), 0, 0)
+    }
+
     /// **A ring is kernel memory kept for its creator's Domain, and its page a
     /// frame of the budget.** Both are charged at create to the calling process
     /// and refused together (nothing stays charged when either refuses), and both
@@ -4998,6 +5030,49 @@ mod tests {
         (c.result, c.flags)
     }
 
+    /// **An entry with a flag bit this ABI does not name is refused unread,
+    /// `Invalid` with `CQE_F_REFUSED`;** the two it names pass. Canary
+    /// `ioring-sqe-flags-unchecked-canary`: the unknown bit runs the no-op.
+    #[test]
+    fn an_entry_with_an_unknown_flag_bit_is_refused_unread() {
+        let (_g, id, phys) = setup_unpriv();
+        // SAFETY: `phys` is this test's live ring page, no other user (see `submit_one_cqe`).
+        let run = |flags| unsafe { done(submit_one_cqe(id, phys, SqEntry { flags, ..sqe(OP_NOP, 0, 0, 0, 0, 0) })) };
+        assert_eq!(run(0), (IO_OK, 0));
+        assert_eq!(run(SQE_F_LINK), (IO_OK, 0), "a link is a known bit");
+        for bit in 2..16 {
+            assert_eq!(run(1 << bit), (IO_ERR_INVALID_PARAM, CQE_F_REFUSED), "bit {bit}");
+        }
+    }
+
+    /// **An entry with a non-zero field its opcode does not read is refused
+    /// unread** (`azos_abi::io_ring::sqe_fields`): any field of a no-op, an
+    /// accept's `param1`, a sync's `param2`, a timer's `param2`, an unregister's
+    /// `param0`, a block-less entry's `addr`, and a send's `reg` without
+    /// `SQE_F_FIXED`. The same entries with those fields zero are not refused
+    /// for their shape. Canary `ioring-sqe-params-unchecked-canary`: they run.
+    #[test]
+    fn an_entry_with_a_field_its_opcode_does_not_read_is_refused() {
+        let (_g, id, phys) = setup_unpriv();
+        // SAFETY: as above.
+        let run = |e| unsafe { done(submit_one_cqe(id, phys, e)) };
+        let refused = (IO_ERR_INVALID_PARAM, CQE_F_REFUSED);
+        for e in [
+            sqe(OP_NOP, 1, 0, 0, 0, 0),
+            sqe(OP_NOP, 0, 0, 0, 0, 1),
+            sqe(OP_NET_ACCEPT, 5, 1, 0, 0, 0),
+            sqe(OP_FSYNC, 5, 0, 8, 0, 0),
+            sqe(OP_TIMER, 0, 0, 1, 0, 0),
+            sqe(OP_BUF_UNREGISTER, 1, 0, 0, 0, 0),
+            sqe(OP_CALL, 5, 0, 1, 1, 0),
+            sqe(OP_NET_SEND, 5, 0, 4, 0, 3),
+        ] {
+            assert_eq!(run(e), refused, "opcode {} with an unread field", e.opcode);
+        }
+        assert_eq!(run(sqe(OP_NOP, 0, 0, 0, 0, 0)), (IO_OK, 0));
+        assert_ne!(run(sqe(OP_NET_SEND, 5, 0, 4, 0, 0)).0, IO_ERR_INVALID_PARAM, "a send reads what it was given");
+    }
+
     /// **A block entry needs the partition's endpoint with the op class, whole
     /// sectors inside the data window, and (a write) no containment; the first
     /// sector is the entry's `addr` and `reg`, low half first.**
@@ -5103,7 +5178,7 @@ mod tests {
                 }
             }
             // SAFETY: `phys` is this test's live ring page, no other user (see `submit_one_cqe`).
-            let c = unsafe { submit_one_cqe(id, phys, sqe(op, 0, 0, 1, 0, 0)) };
+            let c = unsafe { submit_one_cqe(id, phys, shaped(op, 0, 0, 1)) };
             assert_eq!(done(c), (-1, CQE_F_REFUSED), "opcode {op} ran past a profile denying {gate:?}");
         }
         assert_eq!(CALLS.load(AOrd::SeqCst), 0, "a denied call reached its endpoint");
@@ -5154,7 +5229,7 @@ mod tests {
             assert_eq!(1u32 << bit, mask_bit, "opcode {op}: the bit {gate:?} is judged by");
             PLEDGE_DROPPED.store(bit as u32, AOrd::SeqCst);
             // SAFETY: `phys` is this test's live ring page, no other user (see `submit_one_cqe`).
-            let c = unsafe { submit_one_cqe(id, phys, sqe(op, 0, 0, 1, 0, 0)) };
+            let c = unsafe { submit_one_cqe(id, phys, shaped(op, 0, 0, 1)) };
             assert_eq!(done(c), (IO_ERR_PLEDGE, CQE_F_REFUSED), "opcode {op} ran past a mask without {gate:?}'s bit");
         }
         assert_eq!(CALLS.load(AOrd::SeqCst), 0, "a pledged-away call reached its endpoint");
@@ -5816,7 +5891,7 @@ mod tests {
     }
 
     fn ent(opcode: u16, cap: u32, flags: u16, ud: u64) -> SqEntry {
-        SqEntry { opcode, flags, param0: cap, param1: 0, param2: 8, addr: 0, reg: 0, user_data: ud }
+        SqEntry { flags, user_data: ud, ..shaped(opcode, cap, 0, 8) }
     }
 
     const FILE: u32 = 7;
