@@ -44,7 +44,7 @@ use-robot = [
 # (crates/drivers/actuator: PWM, the motor PID loop, the buzzer) and the kernel
 # side that serves them (`azos_syscall/board-io`, `tasks/ina219_host.rs`,
 # `buzzer.rs`).
-board-io = ["dep:azos_drv_sensor", "dep:azos_drv_actuator", "azos_syscall/board-io"]
+board-io = ["dep:azos_drv_sensor", "dep:azos_drv_actuator", "azos_syscall/board-io", "azos_devhost/board-io"]
 # Kconfig KILL_SWITCH: the physical kill switch, a base provider of the robot and industrial domains.
 kill-switch = ["dep:azos_kill_switch"]
 # config/subsys/Kconfig.robot RC_INPUT, GEOFENCE (robot

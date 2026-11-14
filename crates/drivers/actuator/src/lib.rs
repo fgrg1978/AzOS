@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Actuators: PWM (and which channels a write reaches, `pwm_domain`), the motor
-//! PID loop, and the piezo buzzer's kernel host, each with its `Driver`
-//! registration where one exists.
+//! PID loop, and who holds the piezo buzzer's channel, each with its `Driver`
+//! registration where one exists. The buzzer's kernel host is
+//! `azos_devhost::buzzer_host`.
 
 #![no_std]
 
@@ -33,6 +34,5 @@ pub mod pwm_hold;
 // PID velocity controller for wheeled robots (4WD differential drive).
 pub mod motor_pid;
 
-// Piezo buzzer: the kernel host (the ring-3 host is `userspace/drivers/buzz_drv`).
-pub mod buzzer;
+// Which of the buzzer's two hosts holds its PWM channel.
 pub mod buzzer_channel;

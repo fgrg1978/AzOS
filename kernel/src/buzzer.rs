@@ -4,7 +4,7 @@
 //! (Phase 4 elasticity; the first driver whose row is `stateless`).
 //!
 //! `buzzer_beep()` and the rest are one call on a [`BuzzerPlaced`]: the
-//! direct-call stub over the kernel host (`azos_drv_actuator::buzzer`) while
+//! direct-call stub over the kernel host (`azos_devhost::buzzer_host`) while
 //! the driver is placed in the kernel, the endpoint-call stub through
 //! [`KernelEndpoint`] (the capability the kernel mints for the calling task on
 //! `endpoint.buzzer`, which `BUZZDRV.ELF` serves) while it is placed in ring
@@ -104,6 +104,12 @@ const fn code(h: Host) -> u8 {
     }
 }
 
+/// The row's placement, which the kernel host binds for (the default row's
+/// when there is no controller: no host is started then).
+pub(crate) fn place() -> azos_topology::placement::PlaceSpec {
+    PLACEMENT.lock().as_ref().map_or(azos_topology::placement::PlaceSpec::DEFAULT, |e| e.spec())
+}
+
 /// Find the row, start the controller, measure the kernel host and say where
 /// the driver starts. Called once by `kernel_main`, with the topology
 /// installed and the PWM controller up, before any caller and before the
@@ -114,7 +120,7 @@ pub(crate) fn init() -> Option<Host> {
     let row = topo.tasks().iter().position(|t| t.name.as_bytes() == BUZZER.row)?;
     let spec = topo.tasks()[row].place;
     let mut e = Elastic::new(BUZZER.driver, row as u32, spec, Policy::from_limits());
-    let kernel_ns = azos_drv_actuator::buzzer::calibrate(8);
+    let kernel_ns = azos_devhost::buzzer_host::calibrate(8);
     e.set_kernel_cost(kernel_ns);
     *PLACEMENT.lock() = Some(e);
     HOST.store(code(spec.host), Ordering::Release);
@@ -140,7 +146,7 @@ pub(crate) fn host() -> Option<Host> {
 #[cfg(any(feature = "ring3-drv-smoke", feature = "drv-contain-smoke", feature = "supall-smoke", feature = "hung-smoke", feature = "restart-smoke"))]
 pub(crate) fn driver_tid() -> Option<u32> {
     match host()? {
-        Host::Kernel => azos_drv_actuator::buzzer::host_tid(),
+        Host::Kernel => azos_devhost::buzzer_host::host_tid(),
         Host::Ring3 => ring3_host_tid(),
     }
 }
@@ -162,7 +168,7 @@ mod callers {
 
     use azos_devif::buzzer::ENDPOINT_NAME;
     use azos_devif::{BuzzerCall, BuzzerClient, BuzzerDirect, BuzzerPlaced, IdlResult, Out};
-    use azos_drv_actuator::buzzer::KernelBuzzer;
+    use azos_devhost::buzzer_host::KernelBuzzer;
     use azos_drv_sys::timebase::{freq, now};
     use azos_syscall::kcall::{self, KernelEndpoint};
     use azos_topology::placement::{Decision, Host};
@@ -327,7 +333,7 @@ fn serving(host: Host, ms: u64) -> bool {
     let end = now() + ms * ticks_per_ms();
     loop {
         let up = match host {
-            Host::Kernel => azos_drv_actuator::buzzer::host_tid().is_some(),
+            Host::Kernel => azos_devhost::buzzer_host::host_tid().is_some(),
             Host::Ring3 => ring3_host_tid().is_some(),
         };
         if up {
@@ -350,7 +356,7 @@ fn demote() {
     let _ = quiesce(QUIESCE_MS);
     // The host is gone: nothing it was playing is remembered, and no call is
     // served in the kernel until a host registers again.
-    azos_drv_actuator::buzzer::host_gone();
+    azos_devhost::buzzer_host::host_gone();
     // The ring-3 host is the component manager's and has been up since boot;
     // if it is not serving (still starting, or the manager gave up on it), the
     // controller waits a while for it and does not start one itself.
@@ -392,7 +398,7 @@ fn promote(r: Receipt) {
     if !serving(Host::Kernel, START_WAIT_MS) {
         let _ = azos_sched::supervisor::sup_retire(host_tid);
         azos_sched::scheduler::task_stop(host_tid, true, azos_abi::ushell::StopReason::SUPERVISOR);
-        azos_drv_actuator::buzzer::host_gone();
+        azos_devhost::buzzer_host::host_gone();
         fail_promotion(r, "the kernel host did not start");
         return;
     }

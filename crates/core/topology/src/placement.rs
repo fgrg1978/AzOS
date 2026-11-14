@@ -335,6 +335,11 @@ impl Elastic {
         }
     }
 
+    /// The row's placement.
+    pub const fn spec(&self) -> PlaceSpec {
+        self.spec
+    }
+
     /// The host the driver is in.
     pub const fn host(&self) -> Host {
         self.host

@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! Contract tests of `DeviceHost` (`crates/core/devhost/src/host.rs`).
+//!
+//! One implementation, the buzzer's (`crates/core/devhost/src/buzzer.rs`,
+//! the real files by `#[path]`), under the two hosts a row can place it in:
+//!
+//! * [`KernelShaped`]: a call is served on the caller's own thread, through
+//!   the one function pointer a kernel-hosted interface is reached by, from
+//!   several threads at once, as the kernel serves a call on the caller's
+//!   stack from any CPU;
+//! * [`Ring3Shaped`]: the host lives on a thread of its own and serves one
+//!   message at a time from its one port, as a ring-3 driver's endpoint loop.
+//!
+//! The same requests must give the same replies and the same writes to the
+//! channel under both, and the lifecycle (`bind`, `serve`, `quiesce`, `reset`,
+//! `unbind`) must hold under both. Both harnesses are generic over the host;
+//! nothing is `dyn`.
+
+#![cfg(test)]
+
+
+/// What a hosted op knows of its caller: the kernel's type is
+/// `crates/core/devhost/src/caller.rs`, whose methods ask the capability
+/// store. The buzzer reads none of it; the fields are the kernel's.
+pub mod caller {
+    #[derive(Clone, Copy, Debug)]
+    pub struct Caller {
+        pub tid: u32,
+        pub badge: u32,
+        pub rights: azos_abi::cap::CapPerms,
+        pub ep: u32,
+    }
+}
+
+#[path = "../../../../crates/core/devhost/src/host.rs"]
+pub mod host;
+#[path = "../../../../crates/core/devhost/src/buzzer.rs"]
+pub mod buzzer;
+
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle, ThreadId};
+
+use azos_abi::cap::CapPerms;
+use azos_buzzer::{Pwm, TONE_ALERT, TONE_OK};
+use azos_devif::{BuzzerCall, BuzzerClient, MsgDesc, Transport};
+use azos_topology::placement::{Host, PlaceSpec};
+
+use buzzer::BuzzerHost;
+use caller::Caller;
+use host::{DeviceHost, HostError};
+
+/// One write the chip logic made to its channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Write {
+    Period(u32),
+    Duty(u32),
+    On,
+    Off,
+}
+
+/// A channel that records what it was told and may refuse everything.
+#[derive(Clone, Default)]
+struct FakePwm {
+    log: Arc<Mutex<Vec<Write>>>,
+    refuse: Arc<Mutex<bool>>,
+}
+
+impl FakePwm {
+    fn put(&self, w: Write) -> bool {
+        self.log.lock().unwrap().push(w);
+        !*self.refuse.lock().unwrap()
+    }
+    fn take(&self) -> Vec<Write> {
+        core::mem::take(&mut *self.log.lock().unwrap())
+    }
+}
+
+impl Pwm for FakePwm {
+    fn set_period_ns(&mut self, period_ns: u32) -> bool {
+        self.put(Write::Period(period_ns))
+    }
+    fn set_duty_pct(&mut self, pct: u32) -> bool {
+        self.put(Write::Duty(pct))
+    }
+    fn enable(&mut self) -> bool {
+        self.put(Write::On)
+    }
+    fn disable(&mut self) -> bool {
+        self.put(Write::Off)
+    }
+}
+
+type Buzz = BuzzerHost<FakePwm>;
+
+/// The host clock: both harnesses advance the sound the same way.
+trait Timed {
+    fn elapse(&self, ms: u32);
+}
+
+impl<P: Pwm> Timed for BuzzerHost<P> {
+    fn elapse(&self, ms: u32) {
+        self.with(|b| b.drv.elapse(ms))
+    }
+}
+
+/// The row both harnesses bind for: the buzzer's, moving.
+const PLACE: PlaceSpec = PlaceSpec { host: Host::Kernel, stateless: true, call_budget_us: 0 };
+
+/// The caller a request comes from (an endpoint capability that may act).
+const WHO: Caller = Caller { tid: 7, badge: 0, rights: CapPerms::RW, ep: 3 };
+
+/// What a test asks of a host, whichever shape it has.
+trait Harness<H>: Sized {
+    /// Take `host` and bind it for `place`.
+    fn start(host: H, place: PlaceSpec) -> (Self, Result<(), HostError>);
+    /// One request, answered; the thread it was served on.
+    fn call(&self, req: &MsgDesc) -> (MsgDesc, ThreadId);
+    /// Some time passed on the host's clock.
+    fn elapse(&self, ms: u32);
+    fn quiesce(&self) -> Result<(), HostError>;
+    fn reset(&self) -> Result<(), HostError>;
+    fn unbind(self);
+}
+
+/// The kernel's shape: one `fn` pointer per hosted interface, built from the
+/// host's `serve`, called on the caller's thread; the host is shared, so
+/// several callers may be in it at once.
+struct KernelShaped<H: 'static> {
+    host: &'static H,
+    dispatch: fn(&H, &Caller, &MsgDesc, &mut MsgDesc),
+}
+
+impl<H: DeviceHost + Timed + 'static> Harness<H> for KernelShaped<H> {
+    fn start(host: H, place: PlaceSpec) -> (Self, Result<(), HostError>) {
+        let host: &'static H = Box::leak(Box::new(host));
+        let bound = host.bind(None, &place);
+        (KernelShaped { host, dispatch: |h, who, req, rep| h.serve(who, req, rep) }, bound)
+    }
+    fn call(&self, req: &MsgDesc) -> (MsgDesc, ThreadId) {
+        let mut rep = MsgDesc::default();
+        (self.dispatch)(self.host, &WHO, req, &mut rep);
+        (rep, thread::current().id())
+    }
+    fn elapse(&self, ms: u32) {
+        self.host.elapse(ms)
+    }
+    fn quiesce(&self) -> Result<(), HostError> {
+        self.host.quiesce()
+    }
+    fn reset(&self) -> Result<(), HostError> {
+        self.host.reset()
+    }
+    fn unbind(self) {
+        self.host.unbind()
+    }
+}
+
+/// What reaches the ring-3 host's one port.
+enum Msg {
+    Call(MsgDesc, Sender<(MsgDesc, ThreadId)>),
+    Elapse(u32, Sender<()>),
+    Quiesce(Sender<Result<(), HostError>>),
+    Reset(Sender<Result<(), HostError>>),
+    Unbind(Sender<()>),
+}
+
+/// The ring-3 shape: the host lives on its own thread and serves one message
+/// at a time from its port; the caller is the badge the message carries.
+struct Ring3Shaped {
+    port: Sender<Msg>,
+    thread: JoinHandle<()>,
+}
+
+impl<H: DeviceHost + Timed + Send + 'static> Harness<H> for Ring3Shaped {
+    fn start(host: H, place: PlaceSpec) -> (Self, Result<(), HostError>) {
+        let (port, rx) = channel::<Msg>();
+        let (bound_tx, bound_rx) = channel();
+        let thread = thread::spawn(move || {
+            bound_tx.send(host.bind(None, &place)).unwrap();
+            while let Ok(m) = rx.recv() {
+                match m {
+                    Msg::Call(req, back) => {
+                        let who = Caller { badge: req.badge as u32, ..WHO };
+                        let mut rep = MsgDesc::default();
+                        host.serve(&who, &req, &mut rep);
+                        back.send((rep, thread::current().id())).unwrap();
+                    }
+                    Msg::Elapse(ms, back) => {
+                        host.elapse(ms);
+                        back.send(()).unwrap();
+                    }
+                    Msg::Quiesce(back) => back.send(host.quiesce()).unwrap(),
+                    Msg::Reset(back) => back.send(host.reset()).unwrap(),
+                    Msg::Unbind(back) => {
+                        host.unbind();
+                        back.send(()).unwrap();
+                        return;
+                    }
+                }
+            }
+        });
+        let bound = bound_rx.recv().unwrap();
+        (Ring3Shaped { port, thread }, bound)
+    }
+    fn call(&self, req: &MsgDesc) -> (MsgDesc, ThreadId) {
+        let (tx, rx) = channel();
+        self.port.send(Msg::Call(*req, tx)).unwrap();
+        rx.recv().unwrap()
+    }
+    fn elapse(&self, ms: u32) {
+        let (tx, rx) = channel();
+        self.port.send(Msg::Elapse(ms, tx)).unwrap();
+        rx.recv().unwrap()
+    }
+    fn quiesce(&self) -> Result<(), HostError> {
+        let (tx, rx) = channel();
+        self.port.send(Msg::Quiesce(tx)).unwrap();
+        rx.recv().unwrap()
+    }
+    fn reset(&self) -> Result<(), HostError> {
+        let (tx, rx) = channel();
+        self.port.send(Msg::Reset(tx)).unwrap();
+        rx.recv().unwrap()
+    }
+    fn unbind(self) {
+        let (tx, rx) = channel();
+        self.port.send(Msg::Unbind(tx)).unwrap();
+        rx.recv().unwrap();
+        self.thread.join().unwrap();
+    }
+}
+
+/// The generated client's transport into a harness, recording the thread
+/// that served the last call.
+struct Via<'a, X> {
+    x: &'a X,
+    on: Mutex<Option<ThreadId>>,
+}
+
+impl<'a, X: Harness<Buzz>> Via<'a, X> {
+    fn new(x: &'a X) -> Self {
+        Via { x, on: Mutex::new(None) }
+    }
+    fn served_on(&self) -> ThreadId {
+        self.on.lock().unwrap().unwrap()
+    }
+}
+
+impl<X: Harness<Buzz>> Transport for &Via<'_, X> {
+    fn call(&self, msg: &mut MsgDesc) -> azos_devif::IdlResult {
+        let (rep, on) = self.x.call(msg);
+        *msg = rep;
+        *self.on.lock().unwrap() = Some(on);
+        Ok(())
+    }
+}
+
+fn host() -> (Buzz, FakePwm) {
+    let pwm = FakePwm::default();
+    (BuzzerHost::new(pwm.clone()), pwm)
+}
+
+/// A tone of `freq` Hz, as the chip logic starts it.
+fn tone(freq: u16) -> Vec<Write> {
+    vec![Write::Period(1_000_000_000 / freq as u32), Write::Duty(azos_buzzer::DUTY_PCT), Write::On]
+}
+
+/// One step of the script: its name, what it answered, what reached the channel.
+type Seen = (&'static str, Vec<u32>, Vec<Write>);
+
+/// The script both harnesses run.
+fn script<X: Harness<Buzz>>() -> Vec<Seen> {
+    let (h, pwm) = host();
+    let (x, bound) = X::start(h, PLACE);
+    let mut seen = vec![("bind", vec![bound.is_ok() as u32], pwm.take())];
+    let via = Via::new(&x);
+    let mut client = BuzzerClient::new(&via);
+    let code = |r: azos_devif::IdlResult<azos_devif::Out<()>>| r.map_or(u32::MAX, |o| o.code);
+    seen.push(("beep", vec![code(client.beep())], pwm.take()));
+    seen.push(("tone", vec![code(client.tone(440, 30))], pwm.take()));
+    x.elapse(30);
+    seen.push(("tone ends", vec![], pwm.take()));
+    seen.push(("alert", vec![code(client.alert())], pwm.take()));
+    x.elapse(80);
+    seen.push(("alert gap", vec![], pwm.take()));
+    seen.push(("quiesce", vec![x.quiesce().is_ok() as u32], pwm.take()));
+    x.elapse(1_000);
+    seen.push(("after quiesce", vec![], pwm.take()));
+    seen.push(("reset", vec![x.reset().is_ok() as u32], pwm.take()));
+    x.unbind();
+    seen.push(("unbind", vec![], pwm.take()));
+    seen
+}
+
+fn both() -> [Vec<Seen>; 2] {
+    [script::<KernelShaped<Buzz>>(), script::<Ring3Shaped>()]
+}
+
+fn step<'a>(seen: &'a [Seen], name: &str) -> &'a Seen {
+    seen.iter().find(|s| s.0 == name).unwrap()
+}
+
+/// **The same impl answers and drives the device alike under both hosts**:
+/// every reply and every write of the script match, and the script did play.
+#[test]
+fn both_harnesses_answer_and_drive_the_channel_alike() {
+    let [kernel, ring3] = both();
+    assert_eq!(kernel, ring3);
+    assert_eq!(step(&kernel, "beep").1, vec![azos_devif::outcome::OK]);
+    assert_eq!(step(&kernel, "beep").2, tone(TONE_OK));
+    assert_eq!(step(&kernel, "tone ends").2, vec![Write::Off]);
+    assert_eq!(step(&kernel, "alert").2, tone(TONE_ALERT));
+    assert_eq!(step(&kernel, "alert gap").2, vec![Write::Off]);
+}
+
+/// **`bind` leaves the device silent before the first request**, under both.
+#[test]
+fn bind_silences_the_channel_under_both_harnesses() {
+    for seen in both() {
+        assert_eq!(seen[0], ("bind", vec![1], vec![Write::Off]));
+    }
+}
+
+/// **After `quiesce` nothing the host started reaches the device**: the alert
+/// was mid-pattern, and its remaining steps never play. **Canary**
+/// `quiesce-keeps-sound-canary`: the pattern goes on.
+#[test]
+fn quiesce_drops_the_pending_steps_under_both_harnesses() {
+    for seen in both() {
+        assert_eq!(step(&seen, "quiesce").2, vec![], "quiesce issues nothing itself");
+        assert_eq!(step(&seen, "after quiesce").2, vec![]);
+    }
+}
+
+/// **`reset` takes the device to its power-on state** (silent), and nothing is
+/// issued at `unbind`.
+#[test]
+fn reset_silences_and_unbind_issues_nothing() {
+    for seen in both() {
+        assert_eq!(step(&seen, "reset"), &("reset", vec![1], vec![Write::Off]));
+        assert_eq!(step(&seen, "unbind").2, vec![]);
+    }
+}
+
+/// **The kernel shape serves on the caller's thread, the ring-3 shape on its
+/// own**: the agreement above is between two different hosts.
+#[test]
+fn the_kernel_shape_serves_on_the_callers_thread_and_ring3_on_its_own() {
+    let me = thread::current().id();
+    let (k, _) = <KernelShaped<Buzz> as Harness<Buzz>>::start(host().0, PLACE);
+    let via = Via::new(&k);
+    BuzzerClient::new(&via).off().unwrap();
+    assert_eq!(via.served_on(), me);
+    let (r, _) = <Ring3Shaped as Harness<Buzz>>::start(host().0, PLACE);
+    let via = Via::new(&r);
+    BuzzerClient::new(&via).off().unwrap();
+    assert_ne!(via.served_on(), me);
+    <Ring3Shaped as Harness<Buzz>>::unbind(r);
+}
+
+/// **The kernel host is shared**: callers on several threads at once are each
+/// served whole (`&self` and the host's own lock), and every request answers.
+#[test]
+fn the_kernel_shape_serves_callers_on_several_threads_at_once() {
+    let (k, _) = <KernelShaped<Buzz> as Harness<Buzz>>::start(host().0, PLACE);
+    let k = &k;
+    thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(move || {
+                let via = Via::new(k);
+                for _ in 0..200 {
+                    assert!(BuzzerClient::new(&via).beep().unwrap().is_ok());
+                }
+            });
+        }
+    });
+}
+
+/// **A stateless row moves with nothing carried across**: a host quiesced,
+/// reset and unbound in the middle of a sound, then a fresh host of the same
+/// driver bound under the other shape, starts silent and plays only what it
+/// is asked.
+#[test]
+fn a_move_between_the_shapes_carries_no_state() {
+    let (h, pwm) = host();
+    let (k, _) = <KernelShaped<Buzz> as Harness<Buzz>>::start(h, PLACE);
+    BuzzerClient::new(&Via::new(&k)).on(1000).unwrap();
+    <KernelShaped<Buzz> as Harness<Buzz>>::quiesce(&k).unwrap();
+    <KernelShaped<Buzz> as Harness<Buzz>>::reset(&k).unwrap();
+    <KernelShaped<Buzz> as Harness<Buzz>>::unbind(k);
+    pwm.take();
+    let (r, bound) = <Ring3Shaped as Harness<Buzz>>::start(BuzzerHost::new(pwm.clone()), PLACE);
+    assert_eq!(bound, Ok(()));
+    assert_eq!(pwm.take(), vec![Write::Off]);
+    <Ring3Shaped as Harness<Buzz>>::elapse(&r, 10_000);
+    assert_eq!(pwm.take(), vec![]);
+    <Ring3Shaped as Harness<Buzz>>::unbind(r);
+}
+
+/// **A refusing device fails the step, under both**: `bind` and `reset`
+/// answer `Device`, an op answers `FAULT`.
+#[test]
+fn a_refused_write_fails_the_step_under_both_harnesses() {
+    fn run<X: Harness<Buzz>>() -> (Result<(), HostError>, u32, Result<(), HostError>) {
+        let (h, pwm) = host();
+        *pwm.refuse.lock().unwrap() = true;
+        let (x, bound) = X::start(h, PLACE);
+        let beep = BuzzerClient::new(&Via::new(&x)).beep().unwrap().code;
+        let reset = x.reset();
+        x.unbind();
+        (bound, beep, reset)
+    }
+    let want = (Err(HostError::Device), azos_devif::outcome::FAULT, Err(HostError::Device));
+    assert_eq!(run::<KernelShaped<Buzz>>(), want);
+    assert_eq!(run::<Ring3Shaped>(), want);
+}
+
+/// **The buzzer's constants are the contract's**: no kernel-table row (it is a
+/// task-hosted endpoint), and stateless, which is what lets its row move.
+#[test]
+fn the_buzzer_is_a_stateless_task_hosted_interface() {
+    assert_eq!(<Buzz as DeviceHost>::KEY, 0);
+    const { assert!(<Buzz as DeviceHost>::STATELESS) };
+    let fixed = PlaceSpec { stateless: false, ..PLACE };
+    let (r, bound) = <Ring3Shaped as Harness<Buzz>>::start(host().0, fixed);
+    assert_eq!(bound, Ok(()), "a row that does not move may hold a stateless host");
+    <Ring3Shaped as Harness<Buzz>>::unbind(r);
+}

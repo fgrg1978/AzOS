@@ -7,7 +7,7 @@
 //! holds a `WRITE` capability on the endpoint calls it through the generated
 //! `BuzzerClient`: the kernel's callers do (`azos_syscall::kcall`), and so
 //! could any ring-3 task whose row said so. The same chip logic is the kernel
-//! host of the driver (`crates/drivers/actuator`, called directly); the
+//! host of the driver (`crates/core/devhost`, called directly); the
 //! topology row's placement says which of the two runs, and a `stateless` row
 //! such as this one can be moved between them while the system runs.
 //!

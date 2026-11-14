@@ -5,7 +5,7 @@
 //! `DRV_BUZZER_PLACEMENT` at boot, and a later move: `crate::buzzer`).
 //!
 //! The ring-3 host's timer thread (`userspace/drivers/buzz_drv`) without the
-//! requests: callers play through `azos_drv_actuator::buzzer::KernelBuzzer`
+//! requests: callers play through `azos_devhost::buzzer_host::KernelBuzzer`
 //! directly, and this task only advances the timed steps, parked until the
 //! current one is due (or until a call wakes it).
 
@@ -22,10 +22,11 @@ const IDLE_PARK_MS: u64 = 1_000;
 /// kernel, and by a move into the kernel. Never returns.
 pub(crate) fn buzzer_host_task(_: usize) {
     use crate::kprintln;
-    use azos_drv_actuator::buzzer::{host_step, SOURCE_MARKER};
+    use azos_devhost::buzzer_host::{host_step, SOURCE_MARKER};
     use azos_drv_sys::timebase::{now, TIMER_FREQ};
     let tid = azos_sched::current_task_tid();
-    let mut park = host_step(tid, wake_host);
+    let place = crate::buzzer::place();
+    let mut park = host_step(tid, wake_host, &place);
     kprintln!("[BUZZER] kernel host tid={}: serving ({})",
               tid, core::str::from_utf8(SOURCE_MARKER).unwrap_or("?"));
     loop {
@@ -41,6 +42,6 @@ pub(crate) fn buzzer_host_task(_: usize) {
         if crate::smokes::drv_contain_smoke::take_panic_request() {
             panic!("drv-contain-smoke: deliberate panic in the buzzer's kernel host");
         }
-        park = host_step(tid, wake_host);
+        park = host_step(tid, wake_host, &place);
     }
 }

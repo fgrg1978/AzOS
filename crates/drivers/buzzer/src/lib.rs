@@ -9,7 +9,7 @@
 //! player and a channel. A host supplies the channel, the clock and the
 //! loop: ring 3 (`userspace/drivers/buzz_drv`, which serves the interface on
 //! its endpoint, the channel through the `pwm` endpoint) or the kernel
-//! (`crates/drivers/actuator`, a direct call; the channel through the
+//! (`crates/core/devhost`, a direct call; the channel through the
 //! kernel's PWM driver). The topology row's placement (`place = ...`, and
 //! Kconfig `DRV_BUZZER_PLACEMENT` for the built-in one) picks the host, and a
 //! `stateless` row can move between them while the system runs.

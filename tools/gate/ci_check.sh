@@ -12866,7 +12866,7 @@ HOST_SUITES="flight-sim regression-tests ota-tests sched-policy-tests scsi-tests
          ipc-fast-tests ipc-tests sched-wake-tests
          fs-tests arch-tests drivers-tests mm-tests libsys-tests behavior-tests
          net-tests seccomp-tests syscall-tests trap-tests sync-tests flight-tests
-         shell-tests sh-tests term-tests input-tests inputd-tests audiod-tests names-tests coreutils-tests devif-tests panic-policy-tests energy-tests thermal-tests power-tests linux-abi-tests linux-rt-tests personality-tests ualloc-tests
+         shell-tests sh-tests term-tests input-tests inputd-tests audiod-tests names-tests coreutils-tests devif-tests devhost-tests panic-policy-tests energy-tests thermal-tests power-tests linux-abi-tests linux-rt-tests personality-tests ualloc-tests
          fuzz-replay percpu-tests trace-tests iommu-tests pci-tests dma-tests
          nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests bytepipe-tests idl-tests decisions-tests micro-tests hwbus-tests
          logind-tests stdrt-tests pkg-tests zenoh-tests mcp-tests inspect-tests actuation-tests latch-proof estop-ingress-tests
@@ -13651,6 +13651,11 @@ host_job host_canary_row "port: calls binder canary" syscall-tests calls-any-bin
 host_job host_canary_row "gpio: badge controller canary (devif)" devif-tests badge-without-controller-canary a_gpio_badge_names_its_controller
 host_job host_canary_row "call task: an idle park on a value of its own time canary (devif)" devif-tests call-slot-park-canary every_park_is_on_the_one_reason_a_wake_names
 host_job host_canary_row "call task: a joiner of a posted call does not wake the task canary" devif-tests call-slot-joiner-canary a_client_that_joins_a_posted_call_wakes_the_task
+# The DeviceHost contract (tests/host/devhost-tests): the buzzer's host under a
+# kernel-shaped and a ring-3-shaped harness; each lifecycle step has its canary.
+host_job host_canary_row "devhost: quiesce keeps the sound canary" devhost-tests quiesce-keeps-sound-canary quiesce_drops_the_pending_steps_under_both_harnesses
+host_job host_canary_row "devhost: bind keeps the channel canary" devhost-tests bind-keeps-channel-canary bind_silences_the_channel_under_both_harnesses
+host_job host_canary_row "devhost: reset hides a refusal canary" devhost-tests reset-refusal-hidden-canary a_refused_write_fails_the_step_under_both_harnesses
 host_job host_canary_row "call task: a wake after the commit names another park canary (sched-wake)" sched-wake-tests call-slot-park-canary a_wake_after_the_commit_finds_the_task_parked_on_the_reason_it_names
 # A kernel call task's wait for a ring-3 server ends at the call's deadline: the
 # wait that never ends keeps the slot busy; a reply that lands as the timer fires

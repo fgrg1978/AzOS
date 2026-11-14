@@ -253,15 +253,19 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_arch",
+ "azos_buzzer",
  "azos_common",
  "azos_decision",
  "azos_devif",
+ "azos_drv_actuator",
  "azos_drv_sys",
+ "azos_hwbus",
  "azos_idl",
  "azos_ipc",
  "azos_net",
  "azos_sched",
  "azos_sync",
+ "azos_topology",
 ]
 
 [[package]]

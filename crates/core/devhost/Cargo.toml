@@ -9,6 +9,11 @@ description = "The kernel side that hosts drivers: what a kernel-hosted op knows
 [dependencies]
 azos_abi = { workspace = true }
 azos_arch = { workspace = true }
+azos_buzzer = { workspace = true }
+# The PWM driver the buzzer's kernel host plays through (Kconfig BOARD_IO).
+azos_drv_actuator = { workspace = true, optional = true }
+azos_hwbus = { workspace = true }
+azos_topology = { workspace = true }
 azos_common = { workspace = true }
 azos_decision = { workspace = true }
 azos_devif = { workspace = true }
@@ -20,6 +25,17 @@ azos_sched = { workspace = true }
 azos_sync = { workspace = true }
 
 [features]
+# Kernel feature `board-io` (Kconfig BOARD_IO): the buzzer's kernel host.
+board-io = ["dep:azos_drv_actuator"]
+# Canary (tests/host/devhost-tests): the buzzer host's `quiesce` keeps the sound
+# it was playing, so a timed step still reaches the channel.
+quiesce-keeps-sound-canary = []
+# Canary: `bind` leaves the channel as the previous host left it
+# (`bind_silences_the_channel_under_both_harnesses` goes red).
+bind-keeps-channel-canary = []
+# Canary: `reset` answers Ok though the device refused the write
+# (`a_refused_write_fails_the_step_under_both_harnesses` goes red).
+reset-refusal-hidden-canary = []
 # The Robot application domain: a caller's buffer held across a copy
 # (`Caller::pin_buffer`, the `Frame` interface's).
 use-robot = []

@@ -6,7 +6,8 @@
 //! caller's own stack, or by a ring-3 driver from its endpoint. This crate is
 //! the kernel's half: what an op knows of its caller ([`caller::Caller`]), the
 //! row a hosted interface takes in the kernel's endpoint table
-//! ([`row::Hosted`]), and the servers of the interfaces it hosts. The table
+//! ([`row::Hosted`]), the servers of the interfaces it hosts, and
+//! [`DeviceHost`], the lifecycle a driver's host gives the placement. The table
 //! itself and the call path into it stay with the dispatcher
 //! (`azos_syscall::khost`), which names the non-device interfaces too.
 #![no_std]
@@ -14,6 +15,17 @@
 pub mod caller;
 pub mod denial;
 pub mod row;
+
+/// `DeviceHost`: what the host of a device interface provides, in the kernel
+/// or in ring 3.
+pub mod host;
+pub use host::{DeviceHost, HostError};
+
+/// The buzzer as a `DeviceHost`, over any PWM channel.
+pub mod buzzer;
+/// The buzzer's kernel host (Kconfig BOARD_IO: the PWM driver it plays through).
+#[cfg(feature = "board-io")]
+pub mod buzzer_host;
 
 /// The `Authority` interface the kernel hosts: a ring-3 engine's protocol frame, answered by its extension's handler.
 pub mod authority_host;
