@@ -11,6 +11,8 @@ description = "Host-side tests for the Linux personality's ring-3 runtime (users
 [features]
 # Gate canary: the stop asked of the kernel carries both `how` bits again.
 canary-alert-how-both = ["azos_linux_rt/canary-alert-how-both"]
+# Gate canary (`identity::the_mask_is_the_runtime_state`): `umask` keeps no mask.
+canary-identity-mask-unkept = ["azos_linux_rt/canary-identity-mask-unkept"]
 
 [dependencies]
 azos_linux_rt = { path = "../../../userspace/lib/linux_rt" }

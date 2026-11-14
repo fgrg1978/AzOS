@@ -225,12 +225,30 @@ pub const POLL_TICK_NS: u64 = 1_000_000;
 
 /// The domain's `wait` op's word for a child that has not ended yet.
 const STILL_RUNNING: i64 = azos_abi::error::Status::TimedOut.to_syscall_ret();
+/// The native calls every family of calls needs: the program's memory and
+/// the yield a waiter for the process's state makes. All the kernel's
+/// instance of the runtime implements (`crates/core/syscall/src/
+/// linux_native.rs`), which answers only the families whose calls need
+/// nothing more ([`Runtime::identity`]); a family that moves into the kernel
+/// moves its native calls from [`Native`] into a trait of its own here.
+pub trait NativeMem {
+    /// Copy `bytes` to the program's memory at `ptr` (never 0): `false` when
+    /// the program may not be written there. The runtime never writes the
+    /// program's memory itself through these calls' pointers: in ring 3 the
+    /// copy is the program's own store, in the kernel a checked user copy.
+    fn copy_out(&self, ptr: u64, bytes: &[u8]) -> bool;
+    /// Copy the program's memory at `ptr` (never 0) into `bytes`: `false`
+    /// when the program may not be read there.
+    fn copy_in(&self, ptr: u64, bytes: &mut [u8]) -> bool;
+    /// `SYS_YIELD`.
+    fn yield_now(&self);
+}
 
 /// The native calls the runtime makes. The runtime image implements them
 /// with `azos_libsys`; the host tests implement them with a model. Every
 /// error is the native negative code (`azos_linux_abi::errno_from_native` maps
 /// it to a Linux errno).
-pub trait Native {
+pub trait Native: NativeMem {
     /// The process's id (`SYS_GETPID`, from any of its threads): its Linux pid.
     fn getpid(&self) -> i64;
     /// Monotonic nanoseconds (the vDSO, no system call).
@@ -278,8 +296,6 @@ pub trait Native {
     fn munmap(&self, addr: u64, len: u64) -> i64;
     /// Sleep until the monotonic clock reads `deadline_ns` (`SYS_SLEEP_UNTIL`).
     fn sleep_until_ns(&self, deadline_ns: u64);
-    /// `SYS_YIELD`.
-    fn yield_now(&self);
     /// `SYS_FOREIGN_FORK`: 0 in the child, the child's id in the parent. The
     /// child has the parent's open descriptions at the same handles (the
     /// kernel duplicates them, sharing offsets) and the parent's address
@@ -440,6 +456,7 @@ const NO_PATH: KeptPath = KeptPath { len: 0, path: [0; KEEP_PATH_MAX] };
 
 const KSA_DFL: lx::KSigaction = lx::KSigaction { handler: 0, flags: 0, restorer: 0, mask: 0 };
 
+#[derive(Clone, Copy)]
 struct State {
     fds: [FdEnt; FDS],
     paths: [KeptPath; FDS],
@@ -512,7 +529,7 @@ fn neg(e: i64) -> i64 {
 // ── The runtime ─────────────────────────────────────────────────────────────
 
 /// The Linux personality of one process.
-pub struct Runtime<N: Native> {
+pub struct Runtime<N> {
     native: N,
     st: Lock<State>,
     /// The process's id (its first thread's), asked of the kernel once at
@@ -531,7 +548,7 @@ pub struct Runtime<N: Native> {
     first_top: AtomicU64,
 }
 
-impl<N: Native> Runtime<N> {
+impl<N: NativeMem> Runtime<N> {
     /// A runtime with the process's initial state: the console on
     /// descriptors 0, 1 and 2, working directory `/`.
     pub const fn new(native: N) -> Self {
@@ -549,56 +566,110 @@ impl<N: Native> Runtime<N> {
         &self.native
     }
 
-    /// Set the process up: its descriptors and working directory from the
-    /// startup block the spawn gave it (`startup`), or, for a spawn that
-    /// gave none (`SYS_SPAWN_EX` without a request), the console on 0..=2 and `/`;
-    /// and the image's path (what `/proc/self/exe` names). `stack_top` is the
-    /// program's initial stack pointer: the first thread's calls are made
-    /// below it.
-    pub fn init(&self, exe: &[u8], startup: Option<&Startup>, stack_top: u64) {
-        self.pid.store(self.native.getpid(), Ordering::Relaxed);
-        self.first_top.store(stack_top, Ordering::Relaxed);
+    /// Copy `bytes` to user address `ptr`: 0, or `-EFAULT` for a null
+    /// pointer or memory the program may not write.
+    fn put_user(&self, ptr: u64, bytes: &[u8]) -> i64 {
+        if ptr == 0 || !self.native.copy_out(ptr, bytes) {
+            return neg(le::EFAULT);
+        }
+        0
+    }
+
+    /// Copy user bytes at `ptr` into `bytes`: 0, or `-EFAULT` for a null
+    /// pointer or memory the program may not read.
+    fn get_user(&self, ptr: u64, bytes: &mut [u8]) -> i64 {
+        if ptr == 0 || !self.native.copy_in(ptr, bytes) {
+            return neg(le::EFAULT);
+        }
+        0
+    }
+
+    /// The identity calls: the user and group ids (no users on this kernel,
+    /// POSIX subset rule 3: everyone is 0), `uname`, and the file-creation
+    /// mask the runtime keeps. `None` for any other number. The one body of
+    /// these calls: the hosted runtime answers them here from [`Self::call`],
+    /// the kernel's Linux personality from its own instance of the runtime
+    /// (`crates/core/syscall/src/linux_native.rs`).
+    pub fn identity(&self, num: u64, a0: u64) -> Option<i64> {
+        Some(match num {
+            nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0,
+            nr::UNAME => self.put_user(a0, &lx::utsname_bytes(arch(), b"azos")),
+            nr::UMASK => self.locked(|s| {
+                let old = s.umask;
+                if !cfg!(feature = "canary-identity-mask-unkept") {
+                    s.umask = (a0 & 0o777) as u32;
+                }
+                old as i64
+            }),
+            _ => return None,
+        })
+    }
+
+    /// Take `parent`'s process state, as a fork's copy of the address space
+    /// gives it to the hosted runtime: what an instance that lives outside
+    /// the process (the kernel's) does for a forked child.
+    pub fn fork_from(&self, parent: &Self) {
+        let st = parent.locked(|s| *s);
+        self.locked(|s| *s = st);
+    }
+
+    /// Set process `pid` up with the console on descriptors 0..=2, working
+    /// directory `/`, and the image's path `exe` (what `/proc/self/exe`
+    /// names). What [`Runtime::init`] starts from, and all the kernel's
+    /// instance is given at a spawn.
+    pub fn reset(&self, pid: i64, exe: &[u8]) {
+        self.pid.store(pid, Ordering::Relaxed);
         self.live.store(1, Ordering::Relaxed);
         self.threaded.store(false, Ordering::Relaxed);
         self.locked(|s| {
             *s = STATE_INIT;
             s.cwd[0] = b'/';
             s.cwd_len = 1;
-            match startup {
-                None => {
-                    s.fds[0] = FD_CONSOLE;
-                    s.fds[1] = FD_CONSOLE;
-                    s.fds[2] = FD_CONSOLE;
-                }
-                Some(st) => {
-                    use azos_linux_abi::startup::FdSource;
-                    for (fd, f) in azos_linux_abi::startup::fds_from_roles(st.roles, st.flags).iter().enumerate() {
-                        s.fds[fd] = match *f {
-                            FdSource::Console => FD_CONSOLE,
-                            // The kind is in the handle's own bits: the
-                            // native read, write and close calls serve both.
-                            FdSource::Handle(h) => FdEnt {
-                                kind: if self.native.handle_is_pipe(h) {
-                                    Kind::Pipe
-                                } else {
-                                    Kind::File
-                                },
-                                handle: h,
-                                accmode: 2,
-                                ..FD_CLOSED
-                            },
-                            FdSource::Closed => FD_CLOSED,
-                        };
-                    }
-                    if st.cwd.first() == Some(&b'/') && st.cwd.len() <= CWD_MAX {
-                        s.cwd[..st.cwd.len()].copy_from_slice(st.cwd);
-                        s.cwd_len = st.cwd.len() as u8;
-                    }
-                }
-            }
+            s.fds[0] = FD_CONSOLE;
+            s.fds[1] = FD_CONSOLE;
+            s.fds[2] = FD_CONSOLE;
             let n = exe.len().min(EXE_MAX);
             s.exe[..n].copy_from_slice(&exe[..n]);
             s.exe_len = n as u8;
+        });
+    }
+
+    /// The process's id, as [`Runtime::reset`] or [`Runtime::init`] set it.
+    pub fn pid(&self) -> i64 {
+        self.pid.load(Ordering::Relaxed)
+    }
+}
+
+impl<N: Native> Runtime<N> {
+    /// Set the process up: [`Runtime::reset`] for the calling process, then
+    /// its descriptors and working directory from the startup block the
+    /// spawn gave it (`startup`; a spawn that gave none, `SYS_SPAWN_EX`
+    /// without a request, keeps the reset's). `stack_top` is the program's
+    /// initial stack pointer: the first thread's calls are made below it.
+    pub fn init(&self, exe: &[u8], startup: Option<&Startup>, stack_top: u64) {
+        self.reset(self.native.getpid(), exe);
+        self.first_top.store(stack_top, Ordering::Relaxed);
+        let Some(st) = startup else { return };
+        self.locked(|s| {
+            use azos_linux_abi::startup::FdSource;
+            for (fd, f) in azos_linux_abi::startup::fds_from_roles(st.roles, st.flags).iter().enumerate() {
+                s.fds[fd] = match *f {
+                    FdSource::Console => FD_CONSOLE,
+                    // The kind is in the handle's own bits: the native
+                    // read, write and close calls serve both.
+                    FdSource::Handle(h) => FdEnt {
+                        kind: if self.native.handle_is_pipe(h) { Kind::Pipe } else { Kind::File },
+                        handle: h,
+                        accmode: 2,
+                        ..FD_CLOSED
+                    },
+                    FdSource::Closed => FD_CLOSED,
+                };
+            }
+            if st.cwd.first() == Some(&b'/') && st.cwd.len() <= CWD_MAX {
+                s.cwd[..st.cwd.len()].copy_from_slice(st.cwd);
+                s.cwd_len = st.cwd.len() as u8;
+            }
         });
     }
 
@@ -654,7 +725,7 @@ impl<N: Native> Runtime<N> {
                         self.poll(a[0], a[1], wait)
                     }
                     Post::Sigaction => self.sys_rt_sigaction(lx::Arch::Aarch64, a[0], a[1], a[2], a[3]),
-                    Post::Uname(buf) => put_user(buf, &x86::utsname_bytes(b"azos")),
+                    Post::Uname(buf) => self.put_user(buf, &x86::utsname_bytes(b"azos")),
                     Post::ArchPrctl => self.sys_arch_prctl(f, a[0], a[1]),
                     Post::DupSame(fd) => {
                         let r = self.call(sp, c.num, a[0], a[1], a[2], a[3], a[4], a[5]);
@@ -667,10 +738,10 @@ impl<N: Native> Runtime<N> {
                         } else {
                             // The call wrote the generic layout there.
                             let mut g = [0u8; lx::STAT_SIZE];
-                            if get_user(buf, &mut g) != 0 {
+                            if self.get_user(buf, &mut g) != 0 {
                                 neg(le::EFAULT)
                             } else {
-                                put_user(buf, &x86::stat_from_generic(&g))
+                                self.put_user(buf, &x86::stat_from_generic(&g))
                             }
                         }
                     }
@@ -697,7 +768,7 @@ impl<N: Native> Runtime<N> {
                 self.locked(|s| s.fs_base = old);
                 lx::errno_from_native(r, le::ENOMEM)
             }
-            GET_FS => put_user(addr, &self.locked(|s| s.fs_base).to_le_bytes()),
+            GET_FS => self.put_user(addr, &self.locked(|s| s.fs_base).to_le_bytes()),
             _ => neg(le::EINVAL),
         }
     }
@@ -717,8 +788,9 @@ impl<N: Native> Runtime<N> {
                 self.locked(|s| s.tid_addr = a0);
                 self.pid.load(Ordering::Relaxed)
             }
-            // No users on this kernel (POSIX subset rule 3): everyone is 0.
-            nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => 0,
+            nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID | nr::UNAME | nr::UMASK => {
+                self.identity(num, a0).unwrap_or_else(|| self.unanswered(num))
+            }
             nr::WRITE => self.sys_write(a0, a1, a2),
             nr::READ => self.sys_read(a0, a1, a2),
             nr::WRITEV => self.sys_rwv(a0, a1, a2, true),
@@ -761,25 +833,16 @@ impl<N: Native> Runtime<N> {
             nr::RT_SIGPROCMASK => self.sys_rt_sigprocmask(a0, a1, a2, a3),
             nr::RT_SIGPENDING => self.sys_rt_sigpending(a0, a1),
             nr::SIGALTSTACK => self.sys_sigaltstack(a0, a1),
-            nr::UNAME => {
-                let u = lx::utsname_bytes(arch(), b"azos");
-                put_user(a0, &u)
-            }
-            nr::UMASK => self.locked(|s| {
-                let old = s.umask;
-                s.umask = (a0 & 0o777) as u32;
-                old as i64
-            }),
             nr::SCHED_GETAFFINITY => {
                 if a1 < 8 {
                     return neg(le::EINVAL);
                 }
-                if put_user(a2, &1u64.to_le_bytes()) == 0 { 8 } else { neg(le::EFAULT) }
+                if self.put_user(a2, &1u64.to_le_bytes()) == 0 { 8 } else { neg(le::EFAULT) }
             }
             nr::PRCTL => match a0 {
                 // PR_SET_NAME, PR_GET_NAME: the task's name is its image's.
                 15 => 0,
-                16 => put_user(a1, &[0u8; 16]),
+                16 => self.put_user(a1, &[0u8; 16]),
                 _ => neg(le::EINVAL),
             },
             _ => self.unanswered(num),
@@ -1030,7 +1093,7 @@ impl<N: Native> Runtime<N> {
         if options & !KNOWN != 0 {
             return neg(le::EINVAL);
         }
-        if rusage != 0 && put_user(rusage, &[0u8; 144]) != 0 {
+        if rusage != 0 && self.put_user(rusage, &[0u8; 144]) != 0 {
             return neg(le::EFAULT);
         }
         let pid = pid as i64;
@@ -1071,7 +1134,7 @@ impl<N: Native> Runtime<N> {
                         *c = 0;
                     }
                 });
-                if status_ptr != 0 && put_user(status_ptr, &lx::exit_status::wait_status(code).to_le_bytes()) != 0 {
+                if status_ptr != 0 && self.put_user(status_ptr, &lx::exit_status::wait_status(code).to_le_bytes()) != 0 {
                     return neg(le::EFAULT);
                 }
                 return tid as i64;
@@ -1093,7 +1156,7 @@ impl<N: Native> Runtime<N> {
                         *c = 0;
                     }
                 });
-                if status_ptr != 0 && put_user(status_ptr, &lx::exit_status::wait_status(code).to_le_bytes()) != 0 {
+                if status_ptr != 0 && self.put_user(status_ptr, &lx::exit_status::wait_status(code).to_le_bytes()) != 0 {
                     return neg(le::EFAULT);
                 }
                 return r;
@@ -1432,7 +1495,7 @@ impl<N: Native> Runtime<N> {
             Err(r) => return r,
         };
         match self.stat_fd(fd, e) {
-            Ok(st) => put_user(buf, &st.to_bytes()),
+            Ok(st) => self.put_user(buf, &st.to_bytes()),
             Err(r) => r,
         }
     }
@@ -1462,7 +1525,7 @@ impl<N: Native> Runtime<N> {
                 Err(r) => return r,
             }
         };
-        put_user(buf, &st.to_bytes())
+        self.put_user(buf, &st.to_bytes())
     }
 
     fn sys_getdents64(&self, fd: u64, buf: u64, count: u64) -> i64 {
@@ -1500,7 +1563,7 @@ impl<N: Native> Runtime<N> {
                 return neg(le::EINVAL);
             }
         }
-        if used > 0 && put_user(buf, &out[..used]) != 0 {
+        if used > 0 && self.put_user(buf, &out[..used]) != 0 {
             return neg(le::EFAULT);
         }
         self.locked(|s| s.dirs[e.dir as usize].next = idx);
@@ -1529,7 +1592,7 @@ impl<N: Native> Runtime<N> {
                 let mut o = [0u8; 8];
                 o[..4].copy_from_slice(&(a as u32).to_le_bytes());
                 o[4..].copy_from_slice(&(c as u32).to_le_bytes());
-                if put_user(fds_ptr, &o) == 0 { 0 } else { neg(le::EFAULT) }
+                if self.put_user(fds_ptr, &o) == 0 { 0 } else { neg(le::EFAULT) }
             }
             (r1, _) => {
                 if let Ok(a) = r1 {
@@ -1628,12 +1691,12 @@ impl<N: Native> Runtime<N> {
         }
         match req {
             // The console has no size probe: 24 x 80.
-            TIOCGWINSZ => put_user(arg, &lx::winsize_bytes(24, 80)),
-            TCGETS => put_user(arg, &lx::termios_bytes()),
+            TIOCGWINSZ => self.put_user(arg, &lx::winsize_bytes(24, 80)),
+            TCGETS => self.put_user(arg, &lx::termios_bytes()),
             // Accepted, without effect: the native shell owns the line
             // discipline.
             TCSETS | TCSETSW | TCSETSF | TIOCSWINSZ => 0,
-            TIOCGPGRP => put_user(arg, &(self.pid.load(Ordering::Relaxed) as i32).to_le_bytes()),
+            TIOCGPGRP => self.put_user(arg, &(self.pid.load(Ordering::Relaxed) as i32).to_le_bytes()),
             TIOCSPGRP => 0,
             _ => neg(le::EINVAL),
         }
@@ -1648,7 +1711,7 @@ impl<N: Native> Runtime<N> {
         }
         let mut out = [0u8; CWD_MAX + 1];
         out[..n].copy_from_slice(&c[..n]);
-        if put_user(buf, &out[..n + 1]) == 0 { (n + 1) as i64 } else { neg(le::EFAULT) }
+        if self.put_user(buf, &out[..n + 1]) == 0 { (n + 1) as i64 } else { neg(le::EFAULT) }
     }
 
     fn sys_chdir(&self, path_ptr: u64) -> i64 {
@@ -1750,14 +1813,14 @@ impl<N: Native> Runtime<N> {
         // until a time source sets them.
         let Some(clock) = ClockId::from_posix(id) else { return neg(le::EINVAL) };
         match self.native.clock_ns(clock) {
-            Ok(ns) => put_user(ts, &lx::timespec_bytes(ns)),
+            Ok(ns) => self.put_user(ts, &lx::timespec_bytes(ns)),
             Err(_) => neg(le::EINVAL),
         }
     }
 
     fn sys_nanosleep(&self, req: u64) -> i64 {
         let mut b = [0u8; 16];
-        if get_user(req, &mut b) != 0 {
+        if self.get_user(req, &mut b) != 0 {
             return neg(le::EFAULT);
         }
         let Some(ns) = lx::timespec_ns(&b) else { return neg(le::EINVAL) };
@@ -1774,7 +1837,7 @@ impl<N: Native> Runtime<N> {
             None
         } else {
             let mut b = [0u8; 16];
-            if get_user(tmo, &mut b) != 0 {
+            if self.get_user(tmo, &mut b) != 0 {
                 return neg(le::EFAULT);
             }
             let Some(ns) = lx::timespec_ns(&b) else { return neg(le::EINVAL) };
@@ -1796,12 +1859,12 @@ impl<N: Native> Runtime<N> {
             for i in 0..nfds {
                 let at = fds.wrapping_add(i * POLLFD_BYTES as u64);
                 let mut rec = [0u8; POLLFD_BYTES];
-                if get_user(at, &mut rec) != 0 {
+                if self.get_user(at, &mut rec) != 0 {
                     return neg(le::EFAULT);
                 }
                 let (fd, events) = parse(&rec);
                 let revents = if fd < 0 { 0 } else { self.revents(fd as u64, events) };
-                if put_user(at.wrapping_add(6), &revents.to_le_bytes()) != 0 {
+                if self.put_user(at.wrapping_add(6), &revents.to_le_bytes()) != 0 {
                     return neg(le::EFAULT);
                 }
                 ready += i64::from(revents != 0);
@@ -1907,7 +1970,7 @@ impl<N: Native> Runtime<N> {
                     0
                 } else {
                     let mut b = [0u8; 16];
-                    if get_user(timeout, &mut b) != 0 {
+                    if self.get_user(timeout, &mut b) != 0 {
                         return neg(le::EFAULT);
                     }
                     let Some(ns) = lx::timespec_ns(&b) else { return neg(le::EINVAL) };
@@ -1947,7 +2010,7 @@ impl<N: Native> Runtime<N> {
                     0
                 } else {
                     let mut b = [0u8; 16];
-                    if get_user(timeout, &mut b) != 0 {
+                    if self.get_user(timeout, &mut b) != 0 {
                         return neg(le::EFAULT);
                     }
                     let Some(ns) = lx::timespec_ns(&b) else { return neg(le::EINVAL) };
@@ -2086,7 +2149,7 @@ impl<N: Native> Runtime<N> {
                     for (i, v) in w[..n].iter().enumerate() {
                         bytes[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
                     }
-                    put_user(base, &bytes[..n * 8]);
+                    self.put_user(base, &bytes[..n * 8]);
                     let restorer = if act.flags & sg::sa::RESTORER != 0 && act.restorer != 0 {
                         act.restorer
                     } else {
@@ -2104,7 +2167,7 @@ impl<N: Native> Runtime<N> {
                             let mut r = [0u8; 16];
                             r[..8].copy_from_slice(&ctx.gpr[29].to_le_bytes());
                             r[8..].copy_from_slice(&ctx.gpr[30].to_le_bytes());
-                            put_user(rec, &r);
+                            self.put_user(rec, &r);
                             f.gpr[29] = rec;
                             f.gpr[30] = restorer;
                         }
@@ -2128,7 +2191,7 @@ impl<N: Native> Runtime<N> {
             self.native.exit(128 + 11);
         }
         let mut bytes = [0u8; sg::FRAME_WORDS_MAX * 8];
-        get_user(sp, &mut bytes[..n * 8]);
+        self.get_user(sp, &mut bytes[..n * 8]);
         let mut w = [0u64; sg::FRAME_WORDS_MAX];
         for (i, v) in w[..n].iter_mut().enumerate() {
             *v = u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
@@ -2153,7 +2216,7 @@ impl<N: Native> Runtime<N> {
                 return neg(le::EINVAL);
             }
             let mut b = [0u8; 32];
-            if get_user(act, &mut b[..size]) != 0 {
+            if self.get_user(act, &mut b[..size]) != 0 {
                 return neg(le::EFAULT);
             }
             new = lx::KSigaction::from_bytes(&b[..size], a);
@@ -2165,7 +2228,7 @@ impl<N: Native> Runtime<N> {
             }
             old
         });
-        if oact != 0 && put_user(oact, &old.to_bytes(a)[..size]) != 0 {
+        if oact != 0 && self.put_user(oact, &old.to_bytes(a)[..size]) != 0 {
             return neg(le::EFAULT);
         }
         0
@@ -2178,7 +2241,7 @@ impl<N: Native> Runtime<N> {
         }
         let new = if set != 0 {
             let mut b = [0u8; 8];
-            if get_user(set, &mut b) != 0 {
+            if self.get_user(set, &mut b) != 0 {
                 return neg(le::EFAULT);
             }
             Some(u64::from_le_bytes(b))
@@ -2200,7 +2263,7 @@ impl<N: Native> Runtime<N> {
             }
             old
         });
-        if oset != 0 && put_user(oset, &old.to_le_bytes()) != 0 {
+        if oset != 0 && self.put_user(oset, &old.to_le_bytes()) != 0 {
             return neg(le::EFAULT);
         }
         0
@@ -2212,7 +2275,7 @@ impl<N: Native> Runtime<N> {
             return neg(le::EINVAL);
         }
         let held = self.locked(|s| s.pending & s.mask);
-        put_user(set, &held.to_le_bytes())
+        self.put_user(set, &held.to_le_bytes())
     }
 
     /// `sigaltstack`: no alternate stack is offered. The old one reads back
@@ -2222,13 +2285,13 @@ impl<N: Native> Runtime<N> {
         if old_ss != 0 {
             let mut b = [0u8; 24];
             b[8..12].copy_from_slice(&lx::signal::SS_DISABLE.to_le_bytes());
-            if put_user(old_ss, &b) != 0 {
+            if self.put_user(old_ss, &b) != 0 {
                 return neg(le::EFAULT);
             }
         }
         if ss != 0 {
             let mut b = [0u8; 24];
-            if get_user(ss, &mut b) != 0 {
+            if self.get_user(ss, &mut b) != 0 {
                 return neg(le::EFAULT);
             }
             if u32::from_le_bytes([b[8], b[9], b[10], b[11]]) & lx::signal::SS_DISABLE == 0 {

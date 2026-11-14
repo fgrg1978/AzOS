@@ -12,7 +12,7 @@ mod tests {
     use azos_linux_abi::nr;
     use azos_abi::cap::{CapHandle, ty, CapType};
     use azos_abi::ushell::{Role, RoleEntry, STARTUP_ROLES};
-    use azos_linux_rt::{ExecFd, Native, PipeReady, Runtime, SpawnImage, Startup, NAME_BYTES};
+    use azos_linux_rt::{ExecFd, Native, NativeMem, PipeReady, Runtime, SpawnImage, Startup, NAME_BYTES};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
@@ -97,6 +97,20 @@ mod tests {
 
     fn trim(p: &[u8]) -> &[u8] {
         p.strip_suffix(&[0]).unwrap_or(p)
+    }
+
+    impl NativeMem for Mock {
+            fn copy_out(&self, ptr: u64, bytes: &[u8]) -> bool {
+                // SAFETY: the tests pass their own buffers' addresses.
+                unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
+                true
+            }
+            fn copy_in(&self, ptr: u64, bytes: &mut [u8]) -> bool {
+                // SAFETY: as `copy_out`.
+                unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), bytes.len()) };
+                true
+            }
+            fn yield_now(&self) {}
     }
 
     impl Native for Mock {
@@ -257,7 +271,6 @@ mod tests {
                 m.pipes[id].extend(data);
             }
         }
-        fn yield_now(&self) {}
         fn fork(&self) -> i64 {
             let mut m = self.0.borrow_mut();
             let r = m.fork_result;
@@ -1677,5 +1690,92 @@ mod tests {
         assert!(waits.load(Ordering::SeqCst) >= 1, "the contended thread never yielded");
         assert!(release.load(Ordering::SeqCst), "the holder was never released by a yield");
         assert_eq!(lock.with(|| {}, |v| *v), 2);
+    }
+}
+
+/// The identity family is the Linux personality's one body
+/// (`Runtime::identity`): the kernel instantiates the runtime over the
+/// in-kernel native calls, which give it the program's memory and nothing
+/// else (`NativeMem`). These run it the same way, over memory only.
+#[cfg(test)]
+mod identity {
+    use azos_linux_abi as lx;
+    use azos_linux_abi::errno as le;
+    use azos_linux_abi::nr;
+    use azos_linux_rt::{NativeMem, Runtime};
+    use std::cell::Cell;
+
+    /// The program's memory, and whether it may be written.
+    #[derive(Default)]
+    struct MemOnly {
+        refuse: Cell<bool>,
+        yields: Cell<u32>,
+    }
+
+    impl NativeMem for MemOnly {
+        fn copy_out(&self, ptr: u64, bytes: &[u8]) -> bool {
+            if self.refuse.get() {
+                return false;
+            }
+            // SAFETY: the tests pass their own buffers' addresses.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
+            true
+        }
+        fn copy_in(&self, ptr: u64, bytes: &mut [u8]) -> bool {
+            // SAFETY: as `copy_out`.
+            unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), bytes.len()) };
+            !self.refuse.get()
+        }
+        fn yield_now(&self) {
+            self.yields.set(self.yields.get() + 1);
+        }
+    }
+
+    fn rt() -> Runtime<MemOnly> {
+        let r = Runtime::new(MemOnly::default());
+        r.reset(41, b"/bin/x");
+        r
+    }
+
+    #[test]
+    fn the_mask_is_the_runtime_state() {
+        let r = rt();
+        assert_eq!(r.identity(nr::UMASK, 0o077), Some(0o022), "a fresh process's mask");
+        assert_eq!(r.identity(nr::UMASK, 0o7777), Some(0o077), "the old one comes back; only 0o777 is kept");
+        assert_eq!(r.identity(nr::UMASK, 0), Some(0o777));
+        r.reset(41, b"/bin/x");
+        assert_eq!(r.identity(nr::UMASK, 0), Some(0o022), "a reset process starts over");
+        assert_eq!(r.pid(), 41);
+    }
+
+    #[test]
+    fn a_fork_takes_the_parents_mask() {
+        let (parent, child) = (rt(), rt());
+        parent.identity(nr::UMASK, 0o027);
+        child.fork_from(&parent);
+        assert_eq!(child.identity(nr::UMASK, 0), Some(0o027));
+        assert_eq!(parent.identity(nr::UMASK, 0), Some(0o027), "the parent keeps its own");
+    }
+
+    #[test]
+    fn uname_writes_through_the_native_copy() {
+        let r = rt();
+        let mut buf = [0u8; lx::UTSNAME_SIZE];
+        assert_eq!(r.identity(nr::UNAME, buf.as_mut_ptr() as u64), Some(0));
+        assert_eq!(&buf[..5], b"Linux");
+        assert_eq!(&buf[65..69], b"azos", "the node name");
+        assert_eq!(r.identity(nr::UNAME, 0), Some(-le::EFAULT), "a null pointer");
+        r.native().refuse.set(true);
+        assert_eq!(r.identity(nr::UNAME, buf.as_mut_ptr() as u64), Some(-le::EFAULT), "memory the program may not write");
+    }
+
+    #[test]
+    fn the_ids_are_zero_and_other_calls_are_not_this_familys() {
+        let r = rt();
+        for n in [nr::GETUID, nr::GETEUID, nr::GETGID, nr::GETEGID] {
+            assert_eq!(r.identity(n, 0), Some(0));
+        }
+        assert_eq!(r.identity(nr::GETPID, 0), None);
+        assert_eq!(r.identity(nr::WRITE, 0), None);
     }
 }

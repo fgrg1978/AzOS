@@ -16,6 +16,9 @@ canary-no-kill = []
 canary-no-threads = []
 canary-no-execve = []
 canary-alert-how-both = []
+# Gate canary (linux-rt-tests `identity`): `umask` answers the old mask and
+# keeps none, in both forms of the personality.
+canary-identity-mask-unkept = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }

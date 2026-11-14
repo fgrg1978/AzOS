@@ -43,7 +43,7 @@ use azos_abi::foreign::{ForeignFrame, REG_SP};
 use azos_libsys as sys;
 use azos_linux_abi::at;
 use azos_abi::ushell::{StartupBlock, STARTUP_BLOCK_SIZE};
-use azos_linux_rt::{Native, PipeReady, Runtime, Startup, NAME_BYTES};
+use azos_linux_rt::{Native, NativeMem, PipeReady, Runtime, Startup, NAME_BYTES};
 
 /// The native calls, over `azos_libsys`.
 struct Sys;
@@ -85,6 +85,24 @@ fn child_domain(tid: u32) -> Result<(u32, bool), isize> {
         return Err(h);
     }
     Ok((h as u32, hold_child(tid, h as u32)))
+}
+
+impl NativeMem for Sys {
+    // The runtime shares the program's address space: a copy is the
+    // program's own load or store, and a bad pointer faults the program.
+    fn copy_out(&self, ptr: u64, bytes: &[u8]) -> bool {
+        // SAFETY: the program's own memory.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
+        true
+    }
+    fn copy_in(&self, ptr: u64, bytes: &mut [u8]) -> bool {
+        // SAFETY: the program's own memory.
+        unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), bytes.len()) };
+        true
+    }
+    fn yield_now(&self) {
+        sys::yield_now();
+    }
 }
 
 impl Native for Sys {
@@ -169,9 +187,6 @@ impl Native for Sys {
     }
     fn sleep_until_ns(&self, deadline_ns: u64) {
         let _ = sys::time::sleep_until(deadline_ns);
-    }
-    fn yield_now(&self) {
-        sys::yield_now();
     }
     // The child holds every pipe end the parent does, and shares the regions
     // (the kernel's fork rule for a `Cap<Shm>`, which counts the child's ends
