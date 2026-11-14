@@ -67,6 +67,8 @@ alert-needs-domain-cap-canary = []
 narrow-widens-canary = ["azos_sched/narrow-widens-canary"]
 # Gate canary (syscall-tests `typed_ipc`): `PORT_BIND` knows `PORT_SRC_DOMAIN` whether or not Kconfig DOMAIN_DEATH_NOTICE is on.
 domain-bind-ignores-option-canary = []
+# Gate canary (syscall-tests `typed_ipc`): the reserved stop-notice source binds as a timer.
+stop-source-open-canary = []
 # Gate canary (syscall-tests `unit6_contain`): no write is exempt from
 # containment, the companion link's included
 # (`a_contained_engine_writes_only_its_companion_socket` goes red).

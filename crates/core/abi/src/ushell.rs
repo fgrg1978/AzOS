@@ -746,3 +746,13 @@ impl StopReason {
         Some(Self(w as u32))
     }
 }
+
+/// Are `SYS_STOP`'s words after the handle and the reason well formed: `how`
+/// one of [`KILL_REQUEST`] / [`KILL_FORCE`], `flags` within [`KILL_SUBTREE`],
+/// and `a4` zero. `a4` is the grace deadline a stop will carry; until it has a
+/// meaning a non-zero word is refused, so a program cannot come to depend on
+/// it being ignored.
+pub const fn stop_args_ok(how: u64, flags: u64, a4: u64) -> bool {
+    let a4 = if cfg!(feature = "stop-a4-ignored-canary") { 0 } else { a4 };
+    (how == KILL_REQUEST || how == KILL_FORCE) && flags & !KILL_SUBTREE == 0 && a4 == 0
+}

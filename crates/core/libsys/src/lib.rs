@@ -2680,7 +2680,7 @@ pub fn console_wait(buf: &mut [u8], timeout_ns: u64) -> isize {
 /// `flags` `KILL_SUBTREE` or 0. Tasks told, or a negative errno (`CapStale`
 /// for a Domain that ended, `Unsupported` in a build without Domain handles).
 pub fn domain_stop(domain: u32, how: u64, reason: StopReason, flags: u64) -> isize {
-    unsafe { syscall4(SYS_STOP, domain as u64, how, u64::from(reason.word()), flags) }
+    unsafe { syscall5(SYS_STOP, domain as u64, how, u64::from(reason.word()), flags, 0) }
 }
 
 /// Ask for a handle to the Domain of the descendant `tid` (`DOMAIN_CHILD_CAP`),

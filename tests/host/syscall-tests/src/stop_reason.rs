@@ -53,8 +53,8 @@ fn stop_reason_goes_into_the_record() {
     let (me, h, pd, cd) = caller_with_handle();
     let _ = shim_take_stops();
     let tagged = StopReason::SUPERVISOR.with_tag(9);
-    assert_eq!(crate::domain_cap::sys_stop(h, KILL_FORCE, u64::from(tagged.word()), KILL_SUBTREE), 1);
-    assert_eq!(crate::domain_cap::sys_stop(h, KILL_REQUEST, u64::from(StopReason::TEST.word()), 0), 1);
+    assert_eq!(crate::domain_cap::sys_stop(h, KILL_FORCE, u64::from(tagged.word()), KILL_SUBTREE, 0), 1);
+    assert_eq!(crate::domain_cap::sys_stop(h, KILL_REQUEST, u64::from(StopReason::TEST.word()), 0, 0), 1);
     assert_eq!(
         shim_take_stops(),
         vec![
@@ -74,12 +74,13 @@ fn a_reason_above_the_table_is_einval() {
     let (me, h, pd, cd) = caller_with_handle();
     let _ = shim_take_stops();
     for bad in [0, u64::from(StopReason::LAST) + 1, 0xffff, 1 << 24 | 1] {
-        assert_eq!(crate::domain_cap::sys_stop(h, KILL_FORCE, bad, 0), einval(), "reason {bad:#x}");
-        assert_eq!(crate::domain_cap::sys_stop(1, KILL_FORCE, bad, 0), einval(), "reason {bad:#x}, no handle");
+        assert_eq!(crate::domain_cap::sys_stop(h, KILL_FORCE, bad, 0, 0), einval(), "reason {bad:#x}");
+        assert_eq!(crate::domain_cap::sys_stop(1, KILL_FORCE, bad, 0, 0), einval(), "reason {bad:#x}, no handle");
     }
     let ok = u64::from(StopReason::OPERATOR.word());
-    assert_eq!(crate::domain_cap::sys_stop(h, 3, ok, 0), einval(), "how");
-    assert_eq!(crate::domain_cap::sys_stop(h, KILL_REQUEST, ok, 2), einval(), "flags");
+    assert_eq!(crate::domain_cap::sys_stop(h, 3, ok, 0, 0), einval(), "how");
+    assert_eq!(crate::domain_cap::sys_stop(h, KILL_REQUEST, ok, 2, 0), einval(), "flags");
+    assert_eq!(crate::domain_cap::sys_stop(h, KILL_REQUEST, ok, 0, 1), einval(), "a fifth word: the reserved grace deadline");
     assert!(shim_take_stops().is_empty(), "nothing was stopped");
     done(me, pd, cd);
 }
@@ -90,7 +91,7 @@ fn a_domain_with_no_task_is_esrch() {
     let _g = serial();
     let (me, h, pd, cd) = caller_with_handle();
     azos_sched::scheduler::shim_set_stop_told(0);
-    let r = crate::domain_cap::sys_stop(h, KILL_FORCE, u64::from(StopReason::OPERATOR.word()), 0);
+    let r = crate::domain_cap::sys_stop(h, KILL_FORCE, u64::from(StopReason::OPERATOR.word()), 0, 0);
     azos_sched::scheduler::shim_set_stop_told(1);
     assert_eq!(r, Status::NoTask.to_syscall_ret());
     done(me, pd, cd);

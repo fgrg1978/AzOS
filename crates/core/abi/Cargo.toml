@@ -35,3 +35,6 @@ faulted-reads-as-exited-canary = []
 # Canary of the startup roles (`abi-tests`, `libsys-tests` enable it): a role
 # is read from the slot its word indexes, not found by its word.
 role-index-as-fd-canary = []
+# Canary of `ushell::stop_args_ok` (`abi-tests` enables it): `SYS_STOP`'s
+# reserved fifth word is ignored instead of refused.
+stop-a4-ignored-canary = []

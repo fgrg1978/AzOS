@@ -61,6 +61,8 @@ alert-needs-domain-cap-canary = []
 narrow-widens-canary = ["azos_sched/narrow-widens-canary"]
 # Gate canary (syscall-tests `typed_ipc`): `PORT_BIND` knows `PORT_SRC_DOMAIN` whether or not Kconfig DOMAIN_DEATH_NOTICE is on.
 domain-bind-ignores-option-canary = []
+# `ipc_handlers.rs`'s: the reserved stop-notice source binds as a timer (`a_typed_bind_refuses_in_its_documented_order` goes red).
+stop-source-open-canary = []
 ring3-reuse-canary = ["azos_dma/ring3-reuse-canary"]
 # `dma_bind.rs`'s canary: a device no IOMMU confines is given memory anyway
 # (`an_unconfined_device_is_refused_without_the_acceptance` goes red).

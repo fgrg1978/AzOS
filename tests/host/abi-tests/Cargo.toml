@@ -19,3 +19,4 @@ other-is-documented-canary = ["azos_abi/other-is-documented-canary"]
 # `ushell_blocks`: a role is read from the slot its word indexes
 # (`a_role_is_found_by_its_word_wherever_it_sits` goes red).
 role-index-as-fd-canary = ["azos_abi/role-index-as-fd-canary"]
+stop-a4-ignored-canary = ["azos_abi/stop-a4-ignored-canary"]

@@ -25,7 +25,7 @@ use azos_abi::{
 
 use super::{has_nul, invoke, syscall2};
 #[cfg(not(target_arch = "riscv32"))]
-use super::{syscall0, syscall4};
+use super::{syscall0, syscall5};
 
 /// The kernel's name for a task: what a debug record prints and the kernel
 /// writes a task's decisions under. It confers nothing: a stop takes the
@@ -155,7 +155,7 @@ impl Stop {
 #[cfg(not(target_arch = "riscv32"))]
 #[inline(always)]
 pub fn stop(task: &Cap<Domain>, how: Stop) -> Result<u32, StopError> {
-    let r = unsafe { syscall4(SYS_STOP, task.raw() as u64, how.how, u64::from(how.reason.word()), how.flags) };
+    let r = unsafe { syscall5(SYS_STOP, task.raw() as u64, how.how, u64::from(how.reason.word()), how.flags, 0) };
     if r > 0 {
         Ok(r as u32)
     } else {

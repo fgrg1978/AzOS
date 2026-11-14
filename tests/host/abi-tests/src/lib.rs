@@ -1173,6 +1173,22 @@ mod ushell_blocks {
         }
     }
 
+    /// `SYS_STOP`'s fifth word is reserved for a grace deadline: zero is the
+    /// only word a stop takes today, so the deadline can be added without a new
+    /// version. Canary `stop-a4-ignored-canary`: the word is ignored and the
+    /// non-zero rows pass.
+    #[test]
+    fn stop_reserves_its_fifth_word() {
+        assert!(stop_args_ok(KILL_REQUEST, 0, 0));
+        assert!(stop_args_ok(KILL_FORCE, KILL_SUBTREE, 0));
+        for a4 in [1, 1_000_000, u64::MAX] {
+            assert!(!stop_args_ok(KILL_REQUEST, 0, a4), "a4 = {a4}");
+            assert!(!stop_args_ok(KILL_FORCE, KILL_SUBTREE, a4), "a4 = {a4}");
+        }
+        assert!(!stop_args_ok(0, 0, 0), "an unknown how");
+        assert!(!stop_args_ok(KILL_REQUEST, 2, 0), "an unknown flag");
+    }
+
     #[test]
     fn flag_and_limit_values() {
         assert_eq!((MOVE_KIND_HANDLE, MOVE_KIND_ENDPOINT, MOVE_F_OFFER, SPAWN_REQ_VERSION), (0, 1, 0x100, 4));

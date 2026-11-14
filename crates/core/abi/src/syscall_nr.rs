@@ -375,7 +375,8 @@ pub const SYS_EXIT: u64 = 8;
 /// `SYS_STOP` — `a0 = domain` (a `ty::DOMAIN` handle with `WRITE`, the one
 /// `SpawnReq::domain_cap` gives), `a1 = how` (`KILL_REQUEST` | `KILL_FORCE`),
 /// `a2 = reason` (a `ushell::StopReason` word: a reason of the native table and
-/// the caller's tag), `a3 = flags` (`KILL_SUBTREE`). Tell every task of that
+/// the caller's tag), `a3 = flags` (`KILL_SUBTREE`), `a4 = 0` (reserved for a
+/// grace deadline; any other word is `Invalid`). Tell every task of that
 /// Domain to stop (with `KILL_SUBTREE`, of every Domain beneath it too).
 /// Holding the handle is the whole authority: no ancestry is looked at. A
 /// reason outside the table is `Invalid`, a word that is no live handle of the
@@ -922,6 +923,12 @@ pub const PORT_SRC_DOMAIN: u64 = 8;
 /// once, with [`PORT_SRC_DOMAIN`]; `PORT_BIND` answers `Invalid` for it until
 /// that front lands.
 pub const PORT_SRC_CAPS: u64 = 9;
+
+/// Port source: a stop request to the calling Domain itself (the source word
+/// is `DOMAIN_SELF`), reported as an event carrying the stop's reason. The
+/// number is taken so the source is added without a new version; `PORT_BIND`
+/// answers `Invalid` for it until it is implemented.
+pub const PORT_SRC_STOP: u64 = 10;
 
 /// Event source type: an io_ring has completions.
 pub const PORT_EVENT_RING: u8 = 2;

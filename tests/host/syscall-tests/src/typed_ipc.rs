@@ -17,7 +17,7 @@ use crate::ipc_handlers::*;
 use azos_abi::cap::{CapHandle, CapKind, CapPerms, ty, CapType};
 use azos_abi::error::Status;
 use azos_abi::syscall_nr::{
-    SCHEDCTL_CLASS_RT, PORT_BIND_F_REMOVE, PORT_SRC_CALLS, PORT_SRC_CAPS, PORT_SRC_DOMAIN, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT,
+    SCHEDCTL_CLASS_RT, PORT_BIND_F_REMOVE, PORT_SRC_CALLS, PORT_SRC_CAPS, PORT_SRC_STOP, PORT_SRC_DOMAIN, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT,
     PORT_SRC_PRESSURE, PORT_SRC_RING, PORT_SRC_TIMER,
 };
 use azos_arch_api::PagePerms;
@@ -796,8 +796,10 @@ fn a_typed_bind_refuses_in_its_documented_order() {
     assert_eq!(sys_port_bind_typed(0, PORT_SRC_ENDPOINT, irq, 1, 0), errno(Status::CapStale), "a forged port handle first");
     assert_eq!(sys_port_bind_typed(ro_port, PORT_SRC_RING, irq, 1, 0), errno(Status::CapPerms), "a READ-only port");
     assert_eq!(sys_port_bind_typed(irq, PORT_SRC_RING, irq, 1, 0), errno(Status::CapKind), "an IRQ handle as the port");
-    assert_eq!(sys_port_bind_typed(port, PORT_SRC_CAPS + 1, irq, 1, 0), errno(Status::Invalid), "an unknown source type");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_STOP + 1, irq, 1, 0), errno(Status::Invalid), "an unknown source type");
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_CAPS, irq, 1, 0), errno(Status::Invalid), "the revocation notices have no source yet");
+    let me = u64::from(azos_abi::invoke::DOMAIN_SELF.as_raw());
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_STOP, me, 1, 0), errno(Status::Invalid), "the stop notice is reserved, not a source yet");
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_RING, irq, 1, 4), errno(Status::Invalid), "an offset is a doorbell's");
     assert_eq!(sys_port_bind_typed(port, u64::MAX, irq, 1, 0), errno(Status::Invalid));
     // A ring and an endpoint take their own capability, a

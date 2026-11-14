@@ -14,7 +14,7 @@
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
-use azos_abi::ushell::{StopReason, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE};
+use azos_abi::ushell::{stop_args_ok, StopReason, KILL_FORCE, KILL_SUBTREE};
 use azos_abi::invoke::{
     CLASS_CTL, DOMAIN_INFO, DOMAIN_INFO_F_SECURITY_BOUNDARY, DOMAIN_NARROW, DOMAIN_NARROW_NO_ENDPOINTS,
     DOMAIN_NARROW_NO_PORTS,
@@ -95,10 +95,10 @@ pub(crate) fn resolve_alert(tid: u32, handle: u64) -> Result<Key, i64> {
 /// against the native table before the handle is looked at, and goes into every
 /// target's stop record. Canary `stop-reason-unrecorded-canary`: every stop is
 /// recorded as `OPERATOR`.
-pub fn sys_stop(handle: u64, how: u64, reason: u64, flags: u64) -> i64 {
+pub fn sys_stop(handle: u64, how: u64, reason: u64, flags: u64, a4: u64) -> i64 {
     let einval = Status::Invalid.to_syscall_ret();
     let Some(reason) = StopReason::from_word(reason) else { return einval };
-    if (how != KILL_REQUEST && how != KILL_FORCE) || flags & !KILL_SUBTREE != 0 {
+    if !stop_args_ok(how, flags, a4) {
         return einval;
     }
     let me = azos_sched::current_task_tid();

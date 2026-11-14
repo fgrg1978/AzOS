@@ -174,7 +174,7 @@ pub fn sys_port_destroy_typed(cap_raw: u64) -> i64 {
 /// Port source types in `SYS_PORT_BIND`'s (512) encoding, which 575 keeps.
 use azos_abi::syscall_nr::{
     PORT_SRC_CALLS, PORT_SRC_DOMAIN, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_PRESSURE, PORT_SRC_RING,
-    PORT_SRC_TIMER,
+    PORT_SRC_STOP, PORT_SRC_TIMER,
 };
 
 /// The time counter in nanoseconds: the clock a port's timer sources and
@@ -387,6 +387,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             PORT_SRC_DOORBELL => azos_sched::futex_table::SHARED,
             // A child Domain's end: the death notice needs the handle for it.
             PORT_SRC_DOMAIN => DOMAIN_BIND,
+            PORT_SRC_STOP => cfg!(feature = "stop-source-open-canary"),
             _ => false,
         };
         if !known || flags & !PORT_BIND_F_REMOVE != 0 || (ty != PORT_SRC_DOORBELL && offset != 0) {
