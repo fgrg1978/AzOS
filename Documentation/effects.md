@@ -128,6 +128,12 @@ shared by every domain with an actuator.
   after CONFIG.INI is loaded, at the effects phase, with the board's devices
   (the extension attaches what it produces to the instance numbers the base
   reserves: the robot's ten sensors), and with the system watchdog's task.
+  Its console hooks run at events, each time: after a configuration change
+  (`ConfigChanged`: the robot takes its behaviour layers and encoder
+  parameters again), in the recovery console's `security` overview
+  (`SecurityReport`: the RT motor watchdog's line), and as recovery commands
+  (`RecoveryCommand`: the robot's `bench`). The recovery console names no
+  extension crate.
 - The only tasks an extension keeps in the kernel are its hard-deadline
   loops over an effect (`ext_api::EffectLoop`: a name, the loop body its
   driver provides, a priority in the real-time band). The robot registers

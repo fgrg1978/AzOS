@@ -9,4 +9,5 @@ description = "The robot extension's microbenchmarks: the companion protocol's w
 [dependencies]
 azos_drv_sys  = { workspace = true }
 azos_behavior = { workspace = true }
-azos_bench    = { workspace = true }
+azos_bench    = { workspace = true, features = ["all"] }
+azos_ext_api  = { workspace = true }

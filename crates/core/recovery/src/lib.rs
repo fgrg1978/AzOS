@@ -38,7 +38,7 @@ pub use keys::key_rotation_record;
 pub use ota::ota_recv_task_entry;
 #[cfg(feature = "boot-slots")]
 use ota::cmd_ota;
-/// The flight/behavior/config/OTA bodies, shared with ring 3.
+/// The config/OTA bodies, shared with ring 3.
 pub mod families;
 /// The minidump of a ring-3 task a fault killed: layout, file ring, report
 /// (`kernel/src/trap/crash.rs` writes it, `why crash` reads it).
@@ -326,16 +326,8 @@ fn cmd_security() {
     azos_drv_sys::kconsoleln!(
         "[SEC]  Stack canaries:  {}/{} intact  (magic=0xDEADBEEFCAFE1234)", ok, total);
 
-    // RT motor watchdog
-    #[cfg(feature = "use-robot")]
-    let wdt_fired = azos_robot::motor_watchdog_fired();
-    #[cfg(feature = "use-robot")]
-    if wdt_fired {
-        azos_drv_sys::kconsoleln!("[SEC]  RT watchdog:     FIRED   (motors stopped)");
-    } else {
-        let t = azos_robot::watchdog_timeout_ticks() / (azos_drv_sys::timebase::TIMER_FREQ / 1000);
-        azos_drv_sys::kconsoleln!("[SEC]  RT watchdog:     OK      (timeout={} ms)", t);
-    }
+    // The extensions' own layers (a robot's RT motor watchdog).
+    azos_actuation::providers::security_report();
 
     // System watchdog task
     azos_drv_sys::kconsoleln!("[SEC]  System watchdog: RUNNING (sys-wdt task, ~500 ms)");
@@ -531,7 +523,7 @@ fn parse_u16(s: &[u8]) -> u16 { parse_u32_sat(s).min(65535) as u16 }
 
 // ── Phase 18 + G2: Persistent configuration ──────────────────────────────────
 
-/// Push config atomics to every subsystem (net, sched, behavior, encoder, wdt).
+/// Push config atomics to every subsystem (net, sched, the extensions', wdt).
 /// Called after `cfg_apply()` from `config set` or `config defaults` (and the ring-3 `config set`).
 pub(crate) fn apply_config_to_subsystems() {
     use core::sync::atomic::Ordering;
@@ -551,24 +543,8 @@ pub(crate) fn apply_config_to_subsystems() {
         azos_drv_sys::timebase::sched_hz_set(hz as u64);
     }
 
-    // Behavior layers
-    #[cfg(feature = "use-robot")]
-    azos_behavior::layer_set_enabled(1,
-        azos_config::BEHAVIOR_L1_ENABLED.load(Ordering::Relaxed));
-    #[cfg(feature = "use-robot")]
-    azos_behavior::layer_set_enabled(2,
-        azos_config::BEHAVIOR_L2_ENABLED.load(Ordering::Relaxed));
-    #[cfg(feature = "use-robot")]
-    azos_behavior::layer_set_enabled(3,
-        azos_config::BEHAVIOR_L3_ENABLED.load(Ordering::Relaxed));
-
-    // Encoder physical params
-    #[cfg(feature = "use-robot")]
-    azos_robot::set_ticks_per_m(
-        azos_config::CFG_TICKS_PER_M.load(Ordering::Relaxed));
-    #[cfg(feature = "use-robot")]
-    azos_robot::set_wheel_base_mm(
-        azos_config::CFG_WHEEL_BASE_MM.load(Ordering::Relaxed));
+    // The extensions' keys (a robot's behaviour layers and encoder parameters)
+    azos_actuation::providers::config_changed();
 
     // Watchdog (note: wdt_init re-programs the hardware timer)
     azos_drv_sys::wdt::wdt_init(
@@ -722,53 +698,6 @@ fn cmd_wcet(args: &[&[u8]; MAX_ARGS], argc: usize) {
 }
 
 
-/// `bench [subsystem|all] [iters]` — run synthetic kernel microbenches.
-///
-/// Each subsystem emits one `[BENCH-RES] <subsystem>.<name> iters=N
-/// min_cycles=… max_cycles=… avg_cycles=… total_cycles=…` line per
-/// microbench.  The bench harness parses these into the bench JSON.
-///
-/// Defaults: `bench all` with `iters=1000`.  Override iters with the
-/// second arg, e.g. `bench ipc 100` or `bench all 5000`.
-#[cfg(feature = "use-robot")]
-fn cmd_bench(args: &[&[u8]; MAX_ARGS], argc: usize) {
-    let subsystem: &[u8] = if argc >= 2 { args[1] } else { b"all" };
-    let iters: u64 = if argc >= 3 {
-        // Quick decimal parse; fallback to default on garbage.
-        let mut n = 0u64;
-        for &b in args[2] {
-            if !b.is_ascii_digit() { n = 0; break; }
-            n = n.saturating_mul(10).saturating_add((b - b'0') as u64);
-        }
-        if n == 0 { azos_bench::DEFAULT_ITERS } else { n }
-    } else {
-        azos_bench::DEFAULT_ITERS
-    };
-
-    let emitted = match subsystem {
-        b"all"    => azos_robot_bench::run_all(iters),
-        b"ipc"    => azos_bench::ipc::run(iters),
-        b"mm"     => azos_bench::mm::run(iters),
-        b"sched"  => azos_bench::sched::run(iters),
-        b"net"    => azos_bench::net::run(iters),
-        b"fs"     => azos_bench::fs::run(iters),
-        b"crypto" => azos_bench::crypto::run(iters),
-        _         => {
-            azos_drv_sys::kconsoleln!(
-                "[BENCH] unknown subsystem; valid: all ipc mm sched net fs crypto",
-            );
-            0
-        }
-    };
-    let _ = emitted;
-}
-
-/// Without the Robot domain there is no bench crate.
-#[cfg(not(feature = "use-robot"))]
-fn cmd_bench(_args: &[&[u8]; MAX_ARGS], _argc: usize) {
-    azos_drv_sys::kconsoleln!(
-        "[RECOVERY] 'bench' needs the Robot domain (USE_ROBOT); this image was built without it");
-}
 
 
 // ── Main loop ─────────────────────────────────────────────────────────────────
@@ -823,9 +752,13 @@ pub fn recovery_run() -> ! {
                 else if cmd == b"ifconfig" { cmd_ifconfig(); }
                 else if cmd == b"dhcp"     { cmd_dhcp(); }
                 else if cmd == b"wcet"     { cmd_wcet(&args, argc); }
-                else if cmd == b"bench"    { cmd_bench(&args, argc); }
                 else if cmd == b"shutdown" { cmd_shutdown(); }
                 else if cmd == b"reboot"   { cmd_reboot(); }
+                else if let Some(c) = azos_actuation::providers::recovery_command(cmd) { (c.run)(&args[..argc]); }
+                else if cmd == b"bench" {
+                    azos_drv_sys::kconsoleln!(
+                        "[RECOVERY] 'bench' needs the Robot domain (USE_ROBOT); this image was built without it");
+                }
                 else {
                     azos_drv_sys::kconsole!("[RECOVERY] Unknown: ");
                     azos_drv_sys::uart::write_locked(cmd);

@@ -12,6 +12,7 @@
 //! the one scaffolding call this path makes (the OTA boot-good mark).
 
 pub mod actuation;
+pub mod console;
 pub mod enforce;
 pub mod esc_rule;
 #[cfg(feature = "estop-ingress")]

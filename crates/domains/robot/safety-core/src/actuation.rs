@@ -393,6 +393,9 @@ const ROBOT_HOOKS: &[azos_ext_api::BootHook] = &[
     #[cfg(feature = "estop-ingress-release")]
     azos_ext_api::BootHook::Tasks(crate::estop_in::create_release_worker),
     azos_ext_api::BootHook::EffectLoop(&FLIGHT_CTRL),
+    azos_ext_api::BootHook::ConfigChanged(crate::console::config_changed),
+    azos_ext_api::BootHook::SecurityReport(crate::console::security_report),
+    azos_ext_api::BootHook::RecoveryCommand(&azos_robot_bench::RECOVERY_BENCH),
 ];
 #[cfg(not(feature = "effect-gate"))]
 const ROBOT_HOOKS: &[azos_ext_api::BootHook] = &[
@@ -405,6 +408,9 @@ const ROBOT_HOOKS: &[azos_ext_api::BootHook] = &[
     #[cfg(feature = "estop-ingress-release")]
     azos_ext_api::BootHook::Tasks(crate::estop_in::create_release_worker),
     azos_ext_api::BootHook::EffectLoop(&FLIGHT_CTRL),
+    azos_ext_api::BootHook::ConfigChanged(crate::console::config_changed),
+    azos_ext_api::BootHook::SecurityReport(crate::console::security_report),
+    azos_ext_api::BootHook::RecoveryCommand(&azos_robot_bench::RECOVERY_BENCH),
 ];
 
 const _: () = assert!(azos_ext_api::enforcers_in(ROBOT_HOOKS) <= azos_actuation::enforce::MAX_ENFORCERS,

@@ -38,7 +38,7 @@ use-robot = [
     "dep:azos_imu", "dep:azos_baro", "dep:azos_ahrs",
     "dep:azos_telemetry", "dep:azos_robot_bench",
     "dep:azos_camera", "dep:azos_robot_drivers", "dep:azos_cam_ring",
-    "azos_recovery/use-robot", "azos_syscall/use-robot", "board-io", "kill-switch",
+    "azos_syscall/use-robot", "board-io", "kill-switch",
 ]
 # Kconfig BOARD_IO: the board's sensors (crates/drivers/sensor), its actuators
 # (crates/drivers/actuator: PWM, the motor PID loop, the buzzer) and the kernel

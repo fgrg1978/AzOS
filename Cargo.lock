@@ -54,7 +54,6 @@ dependencies = [
  "azos_rings",
  "azos_sched",
  "azos_sync",
- "azos_syscall",
  "azos_topology",
 ]
 
@@ -939,22 +938,16 @@ dependencies = [
  "azos_abi",
  "azos_actuation",
  "azos_arch",
- "azos_behavior",
- "azos_bench",
  "azos_common",
  "azos_config",
  "azos_decision",
  "azos_drv_sys",
- "azos_flight",
  "azos_fs",
  "azos_ipc",
  "azos_limits",
  "azos_mm",
  "azos_net",
  "azos_ota",
- "azos_robot",
- "azos_robot_bench",
- "azos_robot_drivers",
  "azos_sched",
 ]
 
@@ -982,6 +975,7 @@ dependencies = [
  "azos_behavior",
  "azos_bench",
  "azos_drv_sys",
+ "azos_ext_api",
 ]
 
 [[package]]
@@ -1041,6 +1035,7 @@ dependencies = [
  "azos_nav",
  "azos_percpu",
  "azos_robot",
+ "azos_robot_bench",
  "azos_robot_drivers",
  "azos_robot_sensors",
  "azos_sched",

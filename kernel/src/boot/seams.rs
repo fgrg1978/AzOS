@@ -1056,19 +1056,29 @@ pub(crate) fn install_ring3_seams() {
             core::sync::atomic::Ordering::Relaxed);
     }
 
-    // The flight/behavior/config/OTA typed calls run
-    // the console's own command bodies (`azos_recovery::families`), which a
-    // core crate cannot name. Installed with the other seams, before any
-    // ring-3 task exists; without the Robot domain flight and behavior
-    // answer `Unsupported` from those bodies.
+    // The config/OTA typed calls run the console's own command bodies
+    // (`azos_recovery::families`), flight and behavior the robot's
+    // (`azos_safety_core::console`), which a core crate cannot name. Installed
+    // with the other seams, before any ring-3 task exists; without the Robot
+    // domain flight and behavior answer `Unsupported`.
     {
         struct KernelFamilyOps;
         impl azos_syscall::families::FamilyOps for KernelFamilyOps {
+            #[cfg(feature = "use-robot")]
             fn flight(&self, op: u64) -> i64 {
-                azos_recovery::families::flight(op)
+                azos_safety_core::console::flight(op)
             }
+            #[cfg(not(feature = "use-robot"))]
+            fn flight(&self, _op: u64) -> i64 {
+                azos_abi::error::Status::Unsupported.to_syscall_ret()
+            }
+            #[cfg(feature = "use-robot")]
             fn behavior(&self, op: u64, layer: u64) -> i64 {
-                azos_recovery::families::behavior(op, layer)
+                azos_safety_core::console::behavior(op, layer)
+            }
+            #[cfg(not(feature = "use-robot"))]
+            fn behavior(&self, _op: u64, _layer: u64) -> i64 {
+                azos_abi::error::Status::Unsupported.to_syscall_ret()
             }
             fn config_get(&self, key: &[u8], out: &mut [u8]) -> i64 {
                 azos_recovery::families::config_get(key, out)

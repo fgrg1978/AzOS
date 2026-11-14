@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The bodies of the console's `flight arm|disarm`,
-//! `behavior enable|disable|status`, `config get|set` and `ota
-//! status|rollback`, shared by the recovery console's commands and by the
-//! ring-3 interfaces (`azos_devif::{Flight, Behavior, Config, Ota}`, which reach them
-//! through the kernel's `FamilyOps` seam, `kernel/src/boot/seams.rs`).
+//! The bodies of the console's `config get|set` and `ota status|rollback`,
+//! shared by the recovery console's commands and by the ring-3 interfaces
+//! (`azos_devif::{Config, Ota}`, which reach them through the kernel's
+//! `FamilyOps` seam, `kernel/src/boot/seams.rs`).
 //!
 //! **No authority is checked here.** The console checks its own capability
 //! table first (`authority.rs`), the syscalls the calling image's
@@ -13,61 +12,11 @@
 //! answers as the syscall does: a value or 0, or a negative errno.
 
 use azos_abi::error::Status;
-#[cfg(any(feature = "use-robot", feature = "boot-slots"))]
+#[cfg(feature = "boot-slots")]
 use azos_abi::families::*;
 
 fn errno(e: Status) -> i64 {
     e.to_syscall_ret()
-}
-
-/// `flight arm` / `flight disarm`: the flight controller's state and the
-/// ESCs. Arming while the e-stop latch holds is refused by the controller
-/// (`Again`); the ESC call runs as the console always made it.
-#[cfg(feature = "use-robot")]
-pub fn flight(op: u64) -> i64 {
-    match op {
-        FLIGHT_OP_ARM => {
-            let armed = azos_flight::flight_arm();
-            azos_robot_drivers::esc::esc_arm();
-            if armed { 0 } else { errno(Status::Again) }
-        }
-        FLIGHT_OP_DISARM => {
-            azos_flight::flight_disarm();
-            azos_robot_drivers::esc::esc_disarm();
-            0
-        }
-        _ => errno(Status::Invalid),
-    }
-}
-
-/// No Robot domain: no flight controller.
-#[cfg(not(feature = "use-robot"))]
-pub fn flight(_op: u64) -> i64 {
-    errno(Status::Unsupported)
-}
-
-/// `behavior enable|disable <layer>` (1..`NUM_LAYERS`; layer 0 cannot be
-/// switched) and the enabled-layer mask (`layer` ignored).
-#[cfg(feature = "use-robot")]
-pub fn behavior(op: u64, layer: u64) -> i64 {
-    match op {
-        BEHAVIOR_OP_STATUS => azos_behavior::layer_mask() as i64,
-        BEHAVIOR_OP_ENABLE | BEHAVIOR_OP_DISABLE => {
-            let l = layer as usize;
-            if l == 0 || l >= azos_behavior::NUM_LAYERS {
-                return errno(Status::Invalid);
-            }
-            azos_behavior::layer_set_enabled(l, op == BEHAVIOR_OP_ENABLE);
-            0
-        }
-        _ => errno(Status::Invalid),
-    }
-}
-
-/// No Robot domain: no behavior stack.
-#[cfg(not(feature = "use-robot"))]
-pub fn behavior(_op: u64, _layer: u64) -> i64 {
-    errno(Status::Unsupported)
 }
 
 /// `config get <key>`: its value into `out`; the length, `NotFound` for a key

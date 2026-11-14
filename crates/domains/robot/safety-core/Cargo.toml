@@ -85,6 +85,7 @@ azos_ext_api = { workspace = true }
 azos_behavior = { workspace = true }
 azos_robot_sensors = { workspace = true }
 azos_robot    = { workspace = true }
+azos_robot_bench = { workspace = true }
 azos_config   = { workspace = true }
 azos_limits   = { workspace = true }
 azos_crypto   = { workspace = true }

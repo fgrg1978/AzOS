@@ -97,7 +97,7 @@ pub fn check_power_row(cmd: &'static str) -> bool {
 }
 
 // No `#[cfg(test)]` module here: `azos_sched`/`azos_ipc`/
-// `azos_drv_*`/`azos_behavior` are the REAL kernel crates and do
+// `azos_drv_*` are the REAL kernel crates and do
 // not host-compile (arch-specific asm, MMIO). The decision itself (which row
 // is enforced, under which switch) is host-tested through
 // `authority_policy.rs` in `tests/host/shell-tests`; what only QEMU can show is
