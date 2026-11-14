@@ -56,6 +56,7 @@ const fn txb(n: usize) -> usize {
 }
 
 const CONFIG: u8 = 4;
+const LISTEN: u8 = 3;
 const NORMAL: u8 = 0;
 
 /// One MCP2515 as the data sheet describes it.
@@ -416,9 +417,10 @@ impl Chip {
         self.hit[n] = hit;
     }
 
-    /// A frame arrives from the bus. `true` when the chip kept it.
+    /// A frame arrives from the bus. `true` when the chip kept it (in normal
+    /// and listen-only mode; listen-only neither acknowledges nor transmits).
     fn deliver(&mut self, f: Frame) -> bool {
-        if self.mode() != NORMAL {
+        if self.mode() != NORMAL && self.mode() != LISTEN {
             return false;
         }
         if let Some(hit) = self.accepted_by(&f, 0) {
@@ -545,8 +547,16 @@ fn chip() -> Shared {
     Rc::new(RefCell::new(Chip::new()))
 }
 
-fn probe(c: &Shared) -> Result<Driver, Error> {
+/// The driver as the probe leaves it: listening for the bus's rate.
+fn probe_listening(c: &Shared) -> Result<Driver, Error> {
     Mcp2515::probe(SpiDirect(Wire(c.clone())), Ticks(Rc::new(Cell::new(0))), OSC, RATE)
+}
+
+/// The driver on the bus (a client vouched for the rate with `recover`).
+fn probe(c: &Shared) -> Result<Driver, Error> {
+    let mut d = probe_listening(c)?;
+    d.recover()?;
+    Ok(d)
 }
 
 fn std(id: u32, data: &[u8]) -> Frame {
@@ -571,13 +581,13 @@ fn drain(d: &mut Driver) -> Vec<Frame> {
 fn probe_resets_the_chip_and_programs_the_bit_timing_in_config_mode() {
     let c = chip();
     c.borrow_mut().left_running();
-    let d = probe(&c).expect("an MCP2515 out of reset");
+    let d = probe_listening(&c).expect("an MCP2515 out of reset");
     let m = c.borrow();
     assert_eq!(m.ignored, 0, "no write needing configuration mode was sent outside it");
     let (rate, sample) = m.programmed_rate(OSC);
     assert_eq!(rate, RATE);
     assert!((800..=900).contains(&sample), "sample point {sample} per mille");
-    assert_eq!(m.mode(), NORMAL, "on the bus after the probe");
+    assert_eq!(m.mode(), LISTEN, "listening for the rate after the probe");
     assert_eq!(m.regs[R_CANINTE], 0x23, "RX0, RX1 and error interrupts");
     assert_eq!(m.regs[R_RXB0CTRL] & 0x64, 0x64, "no filter yet, RXB0 rolls over");
     assert_eq!(d.state(), State::Active);
@@ -621,7 +631,7 @@ fn what_is_not_an_mcp2515_is_not_started() {
     assert_eq!(stuck, Some(Error::NotPresent));
     let c = chip();
     c.borrow_mut().stuck = true;
-    assert_eq!(probe(&c).err(), Some(Error::Mode), "a chip that never leaves configuration mode: a bounded wait");
+    assert_eq!(probe_listening(&c).err(), Some(Error::Mode), "a chip that never leaves configuration mode: a bounded wait");
     assert_eq!(c.borrow().mode(), CONFIG);
 }
 
@@ -676,6 +686,38 @@ fn the_binding_reads_the_linux_properties_and_wants_an_oscillator() {
     assert_eq!(b.osc_hz, 0, "no oscillator in the tree is no rate, never a guess");
     assert_eq!(b.int, None);
     assert!(Binding::decode(|_| None, osc).is_none(), "no chip select, no device");
+}
+
+/// **Canary `mcp2515-join-blind-canary`.** The chip comes up listen-only:
+/// nothing goes on the bus before a frame has been received without error at
+/// the configured rate; then it is in normal mode, with the filters in force,
+/// and sends. A client's `set_bitrate` or `recover` joins it too.
+#[test]
+fn the_chip_listens_until_a_frame_proves_the_bitrate() {
+    let c = chip();
+    let mut d = probe_listening(&c).unwrap();
+    assert!(!d.joined());
+    assert_eq!(d.send(&std(0x10, &[1])), Err(Error::Listening));
+    assert!(c.borrow_mut().drain_tx().is_empty() && (0..3).all(|n| !c.borrow().txreq(n)), "no TX while listening");
+    d.set_filters(&[(0x700, 0x7FF)]).unwrap();
+    assert_eq!(c.borrow().mode(), LISTEN, "a filter change goes back to listening");
+    assert!(c.borrow_mut().deliver(std(0x123, &[])), "listening, every frame is let through");
+    let got = drain(&mut d);
+    assert_eq!(got[0].id, 0x123);
+    assert!(d.joined());
+    assert_eq!(c.borrow().mode(), NORMAL);
+    assert_eq!(c.borrow().regs[R_RXB0CTRL] & 0x60, 0, "joined, the filters are in force");
+    d.send(&std(0x10, &[1])).unwrap();
+    assert_eq!(c.borrow_mut().drain_tx().len(), 1);
+
+    let c = chip();
+    let mut d = probe_listening(&c).unwrap();
+    d.set_bitrate(250_000).unwrap();
+    assert!(d.joined() && c.borrow().mode() == NORMAL, "set_bitrate vouches for the rate");
+    let c = chip();
+    let mut d = probe_listening(&c).unwrap();
+    d.recover().unwrap();
+    assert!(d.joined() && c.borrow().mode() == NORMAL, "recover joins");
 }
 
 // ── Transmit ────────────────────────────────────────────────────────────────

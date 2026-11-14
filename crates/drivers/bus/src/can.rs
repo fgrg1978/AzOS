@@ -349,6 +349,7 @@ fn hw_code(e: crate::mcp2515::Error) -> u32 {
     use crate::mcp2515::Error;
     match e {
         Error::Busy | Error::Mode => outcome::BUSY,
+        Error::Listening => outcome::NOT_READY,
         Error::Bitrate => outcome::UNSUPPORTED,
         Error::BusOff | Error::Bus | Error::NotPresent | Error::Oscillator => outcome::FAULT,
     }
@@ -387,7 +388,8 @@ pub fn can_backend() -> CanBackend {
     CAN.lock().backend()
 }
 
-/// Send a frame: `NOT_READY` before the controller is started, `FAULT` off
+/// Send a frame: `NOT_READY` before the controller is started or while the
+/// MCP2515 listens for the bus's rate, `FAULT` off
 /// the bus or on a failed transfer, `BUSY` when the chip has no transmit
 /// buffer the frame may take.
 pub fn can_send(frame: &CanFrame) -> Result<(), u32> {
@@ -445,15 +447,15 @@ pub fn can_set_bitrate(bitrate: u32) -> Result<(), u32> {
     Ok(())
 }
 
-/// Rejoin the bus after bus-off. `false` before the controller is started
-/// or when the chip did not take normal mode; served and unchanged when it
-/// is on the bus.
+/// Rejoin the bus after bus-off, or join it for an MCP2515 still listening
+/// for the rate. `false` before the controller is started or when the chip
+/// did not take normal mode; served and unchanged when it is on the bus.
 pub fn can_recover() -> bool {
     let step = |rejoin: &mut dyn FnMut() -> bool| {
         let state = CAN.lock().state;
         match state {
             CanState::Uninit => false,
-            CanState::Active => true,
+            CanState::Active => rejoin(),
             CanState::BusOff => {
                 if !rejoin() {
                     return false;
@@ -556,8 +558,8 @@ pub fn can_info() {
         let s = a.chip.stats();
         let rxs = a.chip.rx_status().unwrap_or(0);
         azos_drv_sys::kconsoleln!(
-            "[CAN] MCP2515: TEC {} REC {} EFLG {:#04x}{}{} overflow {} bus-off {} RX STATUS {:#04x}",
-            s.tec, s.rec, s.eflg,
+            "[CAN] MCP2515{}: TEC {} REC {} EFLG {:#04x}{}{} overflow {} bus-off {} RX STATUS {:#04x}",
+            if a.chip.joined() { "" } else { " (listening)" }, s.tec, s.rec, s.eflg,
             if s.tx_passive() { " tx-passive" } else { "" },
             if s.rx_passive() { " rx-passive" } else { "" },
             s.overflow, s.bus_off, rxs);

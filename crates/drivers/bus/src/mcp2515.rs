@@ -33,6 +33,14 @@
 //! numbered below every pending one of its TXP, so two frames of one
 //! identifier never overtake each other.
 //!
+//! Joining the bus: the chip comes up listen-only at the configured rate. It
+//! neither acknowledges nor transmits, so a wrong rate costs nothing on a bus
+//! other nodes use. It goes to normal mode once it has received a frame
+//! without error at that rate, or when a client sets the bitrate or asks it
+//! to recover; until then a send answers `Listening`. While it listens every
+//! frame is let through, so the first one proves the rate whatever the
+//! filters keep.
+//!
 //! Bus-off: the chip rejoins the bus by itself after 128 sequences of 11
 //! recessive bits. The contract says only `recover` rejoins, so on bus-off
 //! the driver takes the chip to configuration mode, keeps it there and drops
@@ -205,6 +213,8 @@ pub enum Error {
     Busy,
     /// The chip is off the bus.
     BusOff,
+    /// The chip listens for the bus's rate and has not joined yet.
+    Listening,
 }
 
 /// The CNF1-CNF3 fields of one bit rate (5.3): `brp` 1..=64, the segments
@@ -440,6 +450,8 @@ pub struct Mcp2515<S: SpiCall, C: Clock> {
     osc_hz: u32,
     bitrate: u32,
     state: State,
+    /// The chip is on the bus in normal mode (not listen-only).
+    joined: bool,
     /// `recover` has asked the chip back on the bus and the chip has not yet
     /// cleared its bus-off flag: its own recovery sequence is running.
     recovering: bool,
@@ -463,6 +475,7 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
             osc_hz,
             bitrate,
             state: State::Active,
+            joined: false,
             recovering: false,
             txp: [0; TX_BUFFERS],
             filters: None,
@@ -476,7 +489,11 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
             return Err(Error::NotPresent);
         }
         chip.configure(&t)?;
-        chip.set_mode(MODE_NORMAL)?;
+        if cfg!(feature = "mcp2515-join-blind-canary") {
+            chip.join()?;
+        } else {
+            chip.set_mode(MODE_LISTEN)?;
+        }
         Ok(chip)
     }
 
@@ -486,6 +503,27 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// On the bus in normal mode; `false` while it listens for the rate.
+    pub fn joined(&self) -> bool {
+        self.joined
+    }
+
+    /// The mode the chip runs in outside a reconfiguration.
+    fn run_mode(&self) -> u8 {
+        if self.joined { MODE_NORMAL } else { MODE_LISTEN }
+    }
+
+    /// Leave listen-only mode: the filters take effect and the chip
+    /// acknowledges and transmits.
+    fn join(&mut self) -> Result<(), Error> {
+        self.joined = true;
+        let r = self.program_rx_mode().and_then(|()| self.set_mode(MODE_NORMAL));
+        if r.is_err() {
+            self.joined = false;
+        }
+        r
     }
 
     pub fn stats(&self) -> Stats {
@@ -588,12 +626,17 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         self.program_filters()
     }
 
+    /// RXB0/RXB1's mode: every frame while listening or with no filter,
+    /// else the masks and filters.
+    fn program_rx_mode(&mut self) -> Result<(), Error> {
+        let rxm = if self.filters.is_some() && self.joined { RXB_RXM_FILTERED } else { RXB_RXM_ANY };
+        self.write(RXB0CTRL, &[rxm | RXB0_BUKT])?;
+        self.write(RXB1CTRL, &[rxm])
+    }
+
     fn program_filters(&mut self) -> Result<(), Error> {
         match self.filters {
-            None => {
-                self.write(RXB0CTRL, &[RXB_RXM_ANY | RXB0_BUKT])?;
-                self.write(RXB1CTRL, &[RXB_RXM_ANY])
-            }
+            None => self.program_rx_mode(),
             Some(h) => {
                 #[cfg(not(feature = "mcp2515-std-data-canary"))]
                 let std_mask = id_bytes(h.std.mask, false);
@@ -619,13 +662,12 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
                 b[4..8].copy_from_slice(&f4);
                 b[8..].copy_from_slice(&f5);
                 self.write(RXF3, &b)?;
-                self.write(RXB0CTRL, &[RXB_RXM_FILTERED | RXB0_BUKT])?;
-                self.write(RXB1CTRL, &[RXB_RXM_FILTERED])
+                self.program_rx_mode()
             }
         }
     }
 
-    /// Run `f` in configuration mode and go back to normal mode. The chip is
+    /// Run `f` in configuration mode and go back to the mode it ran in. The chip is
     /// off the bus meanwhile: frames on the wire are not received. The chip
     /// enters configuration mode only once its pending transmissions are
     /// done; `Mode` when they outlast the wait, and nothing was changed.
@@ -635,15 +677,19 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         }
         self.set_mode(MODE_CONFIG)?;
         let r = f(self);
-        self.set_mode(MODE_NORMAL)?;
+        self.set_mode(self.run_mode())?;
         r
     }
 
-    /// Program a new bitrate.
+    /// Program a new bitrate. A client that sets it says it is the bus's, so
+    /// a chip still listening joins.
     pub fn set_bitrate(&mut self, bitrate: u32) -> Result<(), Error> {
         let t = timing(self.osc_hz, bitrate).ok_or(Error::Bitrate)?;
         self.in_config(|c| c.configure(&t))?;
         self.bitrate = bitrate;
+        if !self.joined && self.state == State::Active {
+            self.join()?;
+        }
         Ok(())
     }
 
@@ -678,6 +724,9 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
     pub fn send(&mut self, f: &Frame) -> Result<(), Error> {
         if self.state == State::BusOff {
             return Err(Error::BusOff);
+        }
+        if !self.joined {
+            return Err(Error::Listening);
         }
         let txp = tx_priority(f);
         let status = self.read_status()?;
@@ -751,6 +800,9 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
             self.stats.tec = tec;
             self.stats.rec = rec;
         }
+        if !self.joined && done.received > 0 && intf & INT_MERR == 0 {
+            self.join()?;
+        }
         if eflg & EFLG_TXBO == 0 {
             self.recovering = false;
         } else if !self.recovering && self.state == State::Active {
@@ -773,10 +825,12 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
 
     /// Bring the chip back to normal mode after bus-off. It rejoins the bus
     /// once its own recovery sequence (128 times 11 recessive bits) is done.
+    /// A chip still listening joins the bus: the client vouches for the rate.
     pub fn recover(&mut self) -> Result<(), Error> {
         if self.state == State::Active {
-            return Ok(());
+            return if self.joined { Ok(()) } else { self.join() };
         }
+        self.joined = true;
         self.set_mode(MODE_NORMAL)?;
         self.state = State::Active;
         self.recovering = true;

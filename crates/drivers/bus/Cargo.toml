@@ -34,6 +34,7 @@ mcp2515-osc-default-canary = []
 mcp2515-int-polarity-canary = []
 mcp2515-mode-revert-canary = []
 mcp2515-rx-order-canary = []
+mcp2515-join-blind-canary = []
 can-hw-filter-only-canary = []
 
 [dependencies]

@@ -13,6 +13,9 @@
 //! driver to): the `can-svc` task then reads its level before it spends a
 //! SPI transfer. Otherwise the chip is polled.
 //!
+//! The chip starts listen-only at `CAN_MCP2515_BITRATE` and joins the bus
+//! after its first good frame (`azos_drv_bus::mcp2515`).
+//!
 //! Every refusal leaves the chip off the bus and says why: no oscillator
 //! rate (a guessed one puts error frames on a live bus), a board with no SPI
 //! controller driver, nothing that answers as an MCP2515 out of reset, a
@@ -95,8 +98,9 @@ pub(crate) fn probe_mcp2515(dtb_ptr: usize) {
             }
             can::can_attach_mcp2515(chip, pin.map(|p| LinePin { pin: p, read: azos_drv_gpio::gpio::gpio_read }));
             match pin {
-                Some(p) => kprintln!("[CAN] MCP2515 on spi.{}.{}, INT on GPIO {}", bus, cs, p),
-                None => kprintln!("[CAN] MCP2515 on spi.{}.{}, polled (no INT line on the board's GPIO)", bus, cs),
+                Some(p) => kprintln!("[CAN] MCP2515 on spi.{}.{}, INT on GPIO {}, listening at {} bps", bus, cs, p, bitrate),
+                None => kprintln!("[CAN] MCP2515 on spi.{}.{}, polled (no INT line on the board's GPIO), listening at {} bps",
+                                  bus, cs, bitrate),
             }
         }
         Err(e) => kprintln!("[CAN] MCP2515 on spi.{}.{}: {:?}: not started", bus, cs, e),

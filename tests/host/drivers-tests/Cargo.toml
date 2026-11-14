@@ -86,6 +86,7 @@ mcp2515-osc-default-canary = []
 mcp2515-int-polarity-canary = []
 mcp2515-mode-revert-canary = []
 mcp2515-rx-order-canary = []
+mcp2515-join-blind-canary = []
 can-hw-filter-only-canary = []
 # instances.rs (pulled via #[path]): a freed number goes to another device
 # (`a_freed_number_is_never_another_devices` goes red); an unregistration does

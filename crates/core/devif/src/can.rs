@@ -114,7 +114,9 @@ impl Wire for Frame {
 #[azos_interface(id = 0x4341_4E20, level = 1)]
 pub trait Can {
     /// Transmit `frame` (not [`Frame::is_valid`]: `BAD_ARGUMENT`). `NOT_READY`
-    /// before the controller is started, `FAULT` when it is off the bus
+    /// before the controller is started or while it listens for the bus's
+    /// rate (it joins after a good frame, `set_bitrate` or `recover`),
+    /// `FAULT` when it is off the bus
     /// ([`STATE_BUS_OFF`]), `BUSY` when every transmit buffer that may take
     /// it is still pending (frames of one identifier leave in order, so a
     /// later one waits for the earlier ones). Needs `WRITE`.
@@ -148,8 +150,9 @@ pub trait Can {
     /// `STATE_*`. Needs `READ`.
     #[idempotent]
     fn state(&self) -> Out<u32>;
-    /// Rejoin the bus after bus-off; served and a no-op on a controller that
-    /// is on the bus. `NOT_READY` before the controller is started. Needs
+    /// Rejoin the bus after bus-off, or join it for a controller still
+    /// listening for the rate; served and a no-op on a controller that is on
+    /// the bus. `NOT_READY` before the controller is started. Needs
     /// `EXEC`.
     #[idempotent]
     fn recover(&mut self) -> Out<()>;
