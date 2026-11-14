@@ -12,6 +12,8 @@ description = "Host-side tests for the decision replay tool (tools/forensic/deci
 decision_replay = { path = "../../../tools/forensic/decision_replay" }
 # `durable`: the refusals under test go down the durable path, as in every preset.
 azos_decision = { path = "../../../crates/core/decision", features = ["durable"] }
+# The admission cap the run-time refusals are computed under.
+azos_limits = { path = "../../../crates/core/limits" }
 
 [features]
 # DECISION_SLACK on: the sites store their margin.

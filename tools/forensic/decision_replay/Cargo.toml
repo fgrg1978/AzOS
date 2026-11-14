@@ -19,6 +19,8 @@ path = "src/main.rs"
 [dependencies]
 azos_decision = { path = "../../../crates/core/decision" }
 azos_abi = { path = "../../../crates/core/abi" }
+# The pulled-in `rt_core.rs` reads RT_DL_CAP_PCT.
+azos_limits = { path = "../../../crates/core/limits" }
 
 [features]
 # Canaries of tests/host/decision-replay-tests, never in a real build: the
@@ -29,6 +31,8 @@ canary-guess-missing = []
 # Declared for the pulled-in `rt_core.rs` (`cfg!(feature = ...)`), never enabled.
 rt-mask32-canary = []
 rt-proxy-canary = []
+cbs-recount-canary = []
+rt-dl-cap-canary = []
 
 # Own workspace root: not a member of the kernel workspace.
 [workspace]

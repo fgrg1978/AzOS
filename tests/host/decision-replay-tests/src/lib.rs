@@ -35,6 +35,17 @@ fn rt_no_room() -> [u64; 3] {
     refusal_numbers(Refusal::NoRoom, ask, &loads, 1, 0)
 }
 
+/// What [`rt_no_room`]'s hart has left of the 10 ms period under the
+/// admission cap (Kconfig `RT_DL_CAP_PCT`): the cap less its 80 % load.
+fn rt_no_room_available_us() -> u64 {
+    10_000 * (azos_limits::RT_DL_CAP_PCT as u64).saturating_sub(80) / 100
+}
+
+/// How far [`rt_no_room`]'s 5 ms ask is past what is available.
+fn rt_no_room_short_us() -> u64 {
+    5000 - rt_no_room_available_us()
+}
+
 /// The log: one record per kind of outcome, as the kernel's sites write them.
 fn fixture() -> Vec<ProvenanceRecord> {
     let mut v = vec![
@@ -48,8 +59,8 @@ fn fixture() -> Vec<ProvenanceRecord> {
         // The DMA pool's refusal, `[pool, free, 0]`, and a structural one.
         rec(Rule::MemoryAdmission, Verdict::Refuse, 4, [512, 1000, 0]),
         rec(Rule::MemoryAdmission, Verdict::Refuse, 4, [0, 1000, 64]),
-        // deadline-admission, run time: no room (3000 us short), malformed, levels.
-        with_slack(rec(Rule::DeadlineAdmission, Verdict::Refuse, 12, rt_no_room()), unit::US, 3000),
+        // deadline-admission, run time: no room (short of the cap), malformed, levels.
+        with_slack(rec(Rule::DeadlineAdmission, Verdict::Refuse, 12, rt_no_room()), unit::US, rt_no_room_short_us()),
         rec(Rule::DeadlineAdmission, Verdict::Refuse, 12, [0, 10_000, (Refusal::Malformed.code() as u64) << 32]),
         rec(Rule::DeadlineAdmission, Verdict::Refuse, 12, [1000, 10_000, (Refusal::Levels.code() as u64) << 32 | 4000]),
         // deadline-admission, boot: the topology is the input.
@@ -186,9 +197,8 @@ fn the_reason_codes_are_the_schedulers() {
     assert_eq!(rd::RT_BAND_CAP, Refusal::BandCap.code());
     let n = rt_no_room();
     assert_eq!(rd::rt_reason(n[2]), Refusal::NoRoom.code());
-    // The recorded available budget is 20 % of the 10 ms period.
-    assert_eq!(rd::rt_available_us(n[2]), 2000);
-    assert_eq!(rd::rt_short_by_us(n), Some(3000));
+    assert_eq!(rd::rt_available_us(n[2]), rt_no_room_available_us());
+    assert_eq!(rd::rt_short_by_us(n), Some(rt_no_room_short_us()));
     for (i, name) in azos_decision::REFUSAL_REASONS.iter().enumerate().skip(1) {
         let r = [Refusal::Malformed, Refusal::NoRoom, Refusal::BandCap, Refusal::Busy, Refusal::Levels, Refusal::ClassOff,
             Refusal::Envelope, Refusal::CoreClass][i - 1];
@@ -249,7 +259,7 @@ fn slack_a_refusal_carries_its_margin_only_when_built_in() {
     let sites = [
         (Rule::KmemCharge, [8192, 90_000, 96_000], unit::BYTES, 2192),
         (Rule::DeadlineExpired, [1_000, 1_180_000, 1], unit::NS, 1_179_000),
-        (Rule::DeadlineAdmission, rt_no_room(), unit::US, 3000),
+        (Rule::DeadlineAdmission, rt_no_room(), unit::US, rt_no_room_short_us()),
         (Rule::MemoryAdmission, [1200, 1000, 64], unit::PAGES, 200),
     ];
     for (rule, n, u, margin) in sites {
