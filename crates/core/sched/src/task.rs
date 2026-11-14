@@ -1364,12 +1364,13 @@ impl PersonalityState {
 pub const ABI_NATIVE: u8 = 0;
 /// [`Task::abi`]: Linux syscall numbers, translated.
 pub const ABI_LINUX: u8 = 1;
-/// [`Task::abi`]: a foreign program hosted by a ring-3 runtime of its own
-/// ABI (`azos_abi::foreign`): it starts in runtime mode and its traps are
-/// reflected once it is resumed into the program. The kernel holds no state
-/// of that ABI; the task only carries the per-thread CPU state the foreign
+/// [`Task::abi`] bit, beside the personality's id: the task is hosted by a
+/// ring-3 runtime of its personality (`azos_abi::foreign`). It starts in
+/// runtime mode, whose calls are native, and its traps are reflected once it
+/// is resumed into the program. The kernel holds none of that personality's
+/// state for it; the task only carries the per-thread CPU state the foreign
 /// program owns (floating point, thread pointer), as a Linux task does.
-pub const ABI_HOSTED: u8 = 2;
+pub const ABI_HOSTED: u8 = 0x80;
 
 /// Per-task memory accounting that is not the budget itself.
 #[derive(Debug, Default)]
@@ -1410,7 +1411,30 @@ impl Task {
         if cfg!(feature = "personality-state-read-by-sched") {
             return azos_abi::personality::PersonalityId(self.personality_state.get() as u8);
         }
-        azos_abi::personality::PersonalityId(self.abi)
+        azos_abi::personality::PersonalityId(self.abi & !ABI_HOSTED)
+    }
+
+    /// Is the task hosted by a ring-3 runtime ([`ABI_HOSTED`])?
+    #[inline(always)]
+    pub fn hosted(&self) -> bool {
+        self.abi & ABI_HOSTED != 0
+    }
+
+    /// The personality whose words a call of this task the kernel refuses
+    /// before it runs (the Domain's pledge mask) answers in. `foreign_mode`:
+    /// the trap was taken with the task's syscall word 0, in its program. A
+    /// hosted task's runtime speaks native: only a trap of its program is in
+    /// its personality's words. Gate canary only
+    /// (`hosted-refusal-native-word-canary`): a hosted task always gets the
+    /// native word.
+    #[inline]
+    pub fn refusal_personality(&self, foreign_mode: bool) -> azos_abi::personality::PersonalityId {
+        let native_runtime = self.hosted() && (!foreign_mode || cfg!(feature = "hosted-refusal-native-word-canary"));
+        if native_runtime {
+            azos_abi::personality::PersonalityId::NATIVE
+        } else {
+            self.personality()
+        }
     }
 
     /// The CPU the task is pinned to (-1: none). Relaxed: RT admission writes

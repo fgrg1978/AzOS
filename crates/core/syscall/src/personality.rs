@@ -18,6 +18,13 @@ use crate::SyscallOut;
 const _: () = assert!(azos_sched::task::ABI_NATIVE == PersonalityId::NATIVE.0);
 #[cfg(feature = "personality-linux")]
 const _: () = assert!(azos_sched::task::ABI_LINUX == PersonalityId::LINUX.0);
+const _: () = {
+    let mut i = 0;
+    while i < PersonalityId::KNOWN.len() {
+        assert!(PersonalityId::KNOWN[i].1 .0 & azos_sched::task::ABI_HOSTED == 0, "an id takes the hosted bit");
+        i += 1;
+    }
+};
 
 /// A call whose filter word was 0, in the personality's own terms.
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
@@ -65,11 +72,13 @@ azos_personality::personalities! {
 }
 
 /// `Denied` as the current task's personality answers it: what a call gets
-/// when the prologue refused it. Out of line, so the native path keeps its
-/// shape.
+/// when the prologue refused it. A hosted task's program gets its
+/// personality's word, its runtime the native one
+/// (`azos_sched::scheduler::current_refusal_personality`). Out of line, so
+/// the native path keeps its shape.
 #[inline(never)]
 pub fn refused() -> i64 {
-    encode_status(PersonalityId(azos_sched::scheduler::current_personality()), Status::Denied)
+    encode_status(PersonalityId(azos_sched::scheduler::current_refusal_personality()), Status::Denied)
 }
 
 /// [`zero_word`] out of line, so the dispatch that calls it keeps its size

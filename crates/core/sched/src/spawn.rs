@@ -429,7 +429,7 @@ pub fn spawn_prepare(
         abi: if !linux {
             crate::task::ABI_NATIVE
         } else if rt_entry.is_some() {
-            crate::task::ABI_HOSTED
+            crate::task::ABI_LINUX | crate::task::ABI_HOSTED
         } else {
             crate::task::ABI_LINUX
         },

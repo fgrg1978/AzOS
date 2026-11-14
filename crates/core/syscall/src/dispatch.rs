@@ -533,7 +533,7 @@ pub fn syscall_verdict(num: u64) -> SyscallEntry {
         // compiled and the match keeps its three-way shape (`Personality` is never
         // answered then).
         azos_sched::filter::FilterVerdict::Personality if azos_limits::PERSONALITY_LINUX || azos_limits::PERSONALITY_FOREIGN => {
-            return SyscallEntry::Personality(azos_personality::PersonalityId(azos_sched::scheduler::current_personality()));
+            return SyscallEntry::Personality(azos_personality::PersonalityId(azos_sched::scheduler::current_dispatch_personality()));
         }
         // kill, not `-1` — see
         // `handlers::seccomp_deny_kill`'s doc for why the logic lives there.

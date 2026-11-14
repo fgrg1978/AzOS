@@ -6,8 +6,15 @@
 //! word holds. Canary: `personality-state-read-by-sched` (`Task::personality`
 //! reads the state word) turns `the_personality_is_the_abi_byte_whatever_the_state`
 //! red.
+//!
+//! A call the kernel refuses before the personality runs (the Domain's
+//! pledge mask) answers in the words of the personality the trap came from
+//! (`Task::refusal_personality`): a hosted task's program in its
+//! personality's, its runtime (whose calls are native) in the native one.
+//! Canary: `hosted-refusal-native-word-canary` turns
+//! `a_hosted_program_is_refused_in_its_personality_words` red.
 
-use crate::task::{Task, ABI_LINUX, ABI_NATIVE};
+use crate::task::{Task, ABI_HOSTED, ABI_LINUX, ABI_NATIVE};
 use azos_abi::personality::PersonalityId;
 
 fn task(abi: u8, state: u64) -> Box<Task> {
@@ -41,4 +48,19 @@ fn the_state_word_is_stored_as_given() {
         assert_eq!(t.personality_state.get(), 0);
         assert_eq!(core::mem::size_of::<crate::task::PersonalityState>(), 0);
     }
+}
+
+#[test]
+fn a_hosted_program_is_refused_in_its_personality_words() {
+    let hosted = task(ABI_LINUX | ABI_HOSTED, 0);
+    assert!(hosted.hosted());
+    assert_eq!(hosted.personality(), PersonalityId::LINUX, "a hosted Linux task is a Linux task");
+    assert_eq!(hosted.refusal_personality(true), PersonalityId::LINUX, "its program, in foreign mode");
+    assert_eq!(hosted.refusal_personality(false), PersonalityId::NATIVE, "its runtime, whose calls are native");
+    let in_kernel = task(ABI_LINUX, 0);
+    assert!(!in_kernel.hosted());
+    assert_eq!(in_kernel.refusal_personality(true), PersonalityId::LINUX);
+    let native = task(ABI_NATIVE, 0);
+    assert_eq!(native.refusal_personality(false), PersonalityId::NATIVE);
+    assert_eq!(native.refusal_personality(true), PersonalityId::NATIVE, "a native program hosting an ABI of its own");
 }

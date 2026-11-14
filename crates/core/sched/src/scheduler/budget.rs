@@ -1455,6 +1455,28 @@ pub fn current_personality() -> u8 {
     }
 }
 
+/// The personality a refusal of the current task's call is worded in
+/// (`Task::refusal_personality`): its own, but native while a ring-3 runtime
+/// hosting it runs (its syscall word is not 0 then). Native when no task is
+/// current.
+pub fn current_refusal_personality() -> u8 {
+    match current_slot() {
+        Some(idx) => TASKS[idx].refusal_personality(super::filter_word_of(idx) == 0).0,
+        None => crate::task::ABI_NATIVE,
+    }
+}
+
+/// The personality whose kernel arm answers the current task's word-0 calls:
+/// its own, or native for a hosted task, whose program's traps are reflected
+/// to its runtime and whose other word-0 calls are native ones.
+#[inline]
+pub fn current_dispatch_personality() -> u8 {
+    match current_slot() {
+        Some(idx) if !TASKS[idx].hosted() => current_personality(),
+        _ => crate::task::ABI_NATIVE,
+    }
+}
+
 /// The current task's personality state word (`Task::personality_state`),
 /// for its personality: the scheduler never reads it. 0 when no task is
 /// current.

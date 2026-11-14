@@ -52,6 +52,9 @@ personality-state = []
 # Gate canary (`personality_state_tests`): `Task::personality` reads the
 # state word as the id.
 personality-state-read-by-sched = []
+# Gate canary (`personality_state_tests`): a hosted task's program is refused
+# in the native word.
+hosted-refusal-native-word-canary = []
 # Canary (host row, sched-wake-tests): an exec admits its image without counting what the objects keep.
 exec-admit-ignores-objects-canary = []
 fresh-reset-walks-hook-canary = []

@@ -903,6 +903,12 @@ static FILTER_WORD: [AtomicUsize; MAX_TASKS] = [const { AtomicUsize::new(0) }; M
 static SLOW_SWITCH: [core::sync::atomic::AtomicBool; MAX_TASKS] =
     [const { core::sync::atomic::AtomicBool::new(false) }; MAX_TASKS];
 
+/// Slot `idx`'s syscall word: 0 for a task whose calls go to its personality
+/// (in-kernel, or a hosted program in foreign mode).
+pub(crate) fn filter_word_of(idx: usize) -> usize {
+    FILTER_WORD.get(idx).map_or(0, |w| w.load(Ordering::Relaxed))
+}
+
 /// Publish slot `idx`'s word ([`FILTER_WORD`]) from its `abi`. Called where a
 /// slot is filled, before it is runnable.
 fn publish_filter_word(idx: usize) {
