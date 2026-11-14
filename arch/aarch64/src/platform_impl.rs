@@ -22,6 +22,8 @@ impl ArchPlatform for Aarch64 {
     fn image_to_phys(&self, va: usize) -> usize {
         crate::mmu::kaslr::image_phys(va as u64) as usize
     }
+    const KERNEL_HALF_IN_USER_ROOT: bool = false;
+    const KERNEL_ROOT_SEPARATE: bool = true;
     const ELF_MACHINE: u16 = 0xb7;
     #[inline(always)]
     fn syscall_resume_pc(&self, trap_pc: u64) -> u64 {

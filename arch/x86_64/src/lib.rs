@@ -400,6 +400,8 @@ impl ArchPlatform for X86_64 {
     fn image_to_phys(&self, va: usize) -> usize {
         mmu::image_phys(va as u64) as usize
     }
+    const KERNEL_HALF_IN_USER_ROOT: bool = false;
+    const KERNEL_ROOT_SEPARATE: bool = false;
     const ELF_MACHINE: u16 = 0x3e;
     /// `syscall` leaves RIP (RCX) past itself.
     #[inline(always)]

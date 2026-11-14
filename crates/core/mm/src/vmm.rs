@@ -729,7 +729,6 @@ fn l1_read(slot: *const u64) -> u64 {
 }
 
 /// The whole page-table frame at physical `table`, as atomic words.
-#[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 fn table_words<'a>(table: usize) -> &'a [core::sync::atomic::AtomicU64] {
     // SAFETY: as `pt_word`, for every index below `entries_per_table()`.
     unsafe {
@@ -2201,8 +2200,11 @@ const KERNEL_GLOBAL: bool = KERNEL_HALF_IN_ROOT && azos_limits::RV_KERNEL_GLOBAL
 /// (one `satp`), so kernel-only slots exist there. aarch64 keeps the kernel
 /// in `TTBR1_EL1` (its user roots hold device windows above the stack, owned
 /// by the root) and x86_64 merges at the PDPT level below a four-level root.
-// arch-only: Sv39 is the one layout whose kernel slots sit in the user root.
-const KERNEL_HALF_IN_ROOT: bool = cfg!(all(target_arch = "riscv64", target_os = "none"));
+const KERNEL_HALF_IN_ROOT: bool = <azos_arch::ArchImpl as ArchPlatform>::KERNEL_HALF_IN_USER_ROOT;
+
+/// aarch64: the kernel's table is `TTBR1_EL1`'s, which a task's root never
+/// reaches; a task's root receives only the device windows, page by page.
+const KERNEL_ROOT_SEPARATE: bool = <azos_arch::ArchImpl as ArchPlatform>::KERNEL_ROOT_SEPARATE;
 
 /// Record where the user address space ends (`USER_STACK_TOP`, from the
 /// board's layout): the slots at and above the one holding `ceiling`'s
@@ -2363,8 +2365,6 @@ pub fn map_recorded_mmio_into(pt: usize) -> usize {
 /// `(vpn2, vpn1)` for the exec refusal message, or `None`. The page-granular
 /// counterpart of [`kernel_entry_collision`]'s slot check, for the layout
 /// where device windows are mapped into a task's table page by page.
-// arch-only: aarch64 maps device windows page by page into user tables.
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 fn mmio_page_collision(user_pt: usize) -> Option<(usize, usize)> {
     let regions = *MMIO_REGIONS.lock();
     let count = *MMIO_REGION_COUNT.lock();
@@ -3165,8 +3165,6 @@ fn megapage_leaf_at(pt_phys: usize, vaddr: usize) -> bool {
 /// probe caught exactly that.
 ///
 /// Returns the pages mapped, so the caller can print a read-back count.
-// arch-only: the aarch64 TTBR0/TTBR1 split.
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn install_device_only_ttbr0() -> KResult<usize> {
     let pt = create_pagetable()?;
     let pages = map_recorded_mmio_into(pt);
@@ -3359,13 +3357,11 @@ pub fn copy_kernel_entries_to_user(user_pt: usize) {
     // device windows, because the kernel touches devices while that task is
     // current and device registers live in the low half — mapped
     // `PagePerms::MMIO` (no USER bit), so EL0 still cannot see them.
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    {
+    if KERNEL_ROOT_SEPARATE {
         let _ = map_recorded_mmio_into(user_pt);
         return;
     }
 
-    #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
     {
     // Into the roster only once merged, so a roster walker never sees a
     // half-merged root. A kernel mapping `propagate_kernel_entries` pushed
@@ -3389,7 +3385,6 @@ pub fn copy_kernel_entries_to_user(user_pt: usize) {
 
 /// Bumped under `PT_META` by every [`propagate_kernel_entries`] (N12g), so a
 /// merge that ran outside the lock can tell it may have missed a push.
-#[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 static PROPAGATE_GEN: AtomicUsize = AtomicUsize::new(0);
 
 /// Push the kernel's current entries into every root of the merged-root
@@ -3433,11 +3428,9 @@ static PROPAGATE_GEN: AtomicUsize = AtomicUsize::new(0);
 /// canary `kernel-l1-copy` also `(0, 0)`: the property that canary breaks
 /// is "a kernel mapping added later reaches every root".
 pub fn propagate_kernel_entries() -> (usize, usize) {
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    {
-        (0, 0)
+    if KERNEL_ROOT_SEPARATE {
+        return (0, 0);
     }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
     {
     if CANARY_L1_COPY.load(Ordering::Relaxed) {
         return (0, 0);
@@ -3498,7 +3491,6 @@ pub fn with_merged_roots<E>(mut f: impl FnMut(usize) -> Result<(), E>) -> Result
 /// [`copy_kernel_entries_to_user`] at one level: above level 2 (x86_64) a
 /// kernel entry the task lacks is copied, one both have is descended; at
 /// level 2 the merge below.
-#[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 #[inline(always)]
 fn merge_kernel_entries(kpt: usize, user_pt: usize, level: usize) -> usize {
     if level <= 2 {
@@ -3508,7 +3500,6 @@ fn merge_kernel_entries(kpt: usize, user_pt: usize, level: usize) -> usize {
     }
 }
 
-#[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 #[inline(never)]
 fn merge_kernel_upper(kpt: usize, user_pt: usize, level: usize) -> usize {
     let n = if level == root_level() { root_entries() } else { entries_per_table() };
@@ -3539,7 +3530,6 @@ fn merge_kernel_upper(kpt: usize, user_pt: usize, level: usize) -> usize {
 
 /// The two-level merge: `kpt` and `user_pt` are level-2 tables (the roots on
 /// riscv64; on x86_64 the PDPTs one path reaches).
-#[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 fn merge_kernel_l2(kpt: usize, user_pt: usize) -> usize {
     let mut vpn2_next = 0usize;
     let mut written = 0usize;
@@ -3636,7 +3626,6 @@ pub fn canary_kernel_l1_copy() {
 /// The root PTE [`merge_kernel_l2`] installs for kernel slot `vpn2`: `kpte`
 /// itself, or under canary `kernel-l1-copy` a link to a private copy of the
 /// first kernel-only slot's L1.
-#[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
 #[inline(always)]
 fn canary_private_l1(_kpt: usize, vpn2: usize, kpte: u64) -> u64 {
     if !CANARY_L1_COPY.load(Ordering::Relaxed)
@@ -3936,9 +3925,7 @@ pub fn kernel_entry_collision(user_pt: usize) -> Option<(usize, usize)> {
     // then report the device windows' level-1 slot — 512 MiB at 64 KiB,
     // which also holds the ring-3 image at 0x20_0000 — although nothing is
     // shared. What must not collide is a user page with a device page.
-    // arch-only: aarch64 granules above 4 KiB (see above).
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    if MEGA_SIZE != 2 * 1024 * 1024 {
+    if KERNEL_ROOT_SEPARATE && MEGA_SIZE != 2 * 1024 * 1024 {
         return mmio_page_collision(user_pt);
     }
     let kpt = *KERNEL_PT.lock();

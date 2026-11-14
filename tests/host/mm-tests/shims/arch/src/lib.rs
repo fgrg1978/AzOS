@@ -67,6 +67,8 @@ impl azos_arch_api::ArchPlatform for Arch {
     fn image_is_separate(&self) -> bool { false }
     fn is_image_va(&self, _va: usize) -> bool { false }
     fn image_to_phys(&self, va: usize) -> usize { va }
+    const KERNEL_HALF_IN_USER_ROOT: bool = false;
+    const KERNEL_ROOT_SEPARATE: bool = false;
     const ELF_MACHINE: u16 = 0xf3;
     fn syscall_resume_pc(&self, trap_pc: u64) -> u64 { trap_pc + 4 }
     fn user_tls_base_ok(&self, _base: u64) -> bool { true }

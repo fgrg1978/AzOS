@@ -226,6 +226,16 @@ pub trait ArchPlatform: Send + Sync {
     /// non-canonical FS base is a #GP.
     fn user_tls_base_ok(&self, base: u64) -> bool;
 
+    /// The kernel half lives in the user root's own top-level table (one
+    /// root register), so kernel-only slots exist there: riscv64 Sv39. aarch64
+    /// keeps the kernel in `TTBR1_EL1`; x86_64 merges below a four-level root.
+    const KERNEL_HALF_IN_USER_ROOT: bool;
+
+    /// The kernel's table is a root of its own that a task's root never
+    /// reaches (aarch64 `TTBR1_EL1`): a task's root receives only the device
+    /// windows, page by page, and no kernel entries are merged into it.
+    const KERNEL_ROOT_SEPARATE: bool;
+
     /// RAII window during which the kernel may touch user memory (riscv64
     /// `sstatus.SUM`, aarch64 `PSTATE.PAN` clear, x86 `stac`/`clac`).
     type UserAccess;

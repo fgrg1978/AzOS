@@ -26,6 +26,8 @@ impl ArchPlatform for Riscv64 {
         crate::mmu::kaslr::image_phys(va as u64) as usize
     }
 
+    const KERNEL_HALF_IN_USER_ROOT: bool = true;
+    const KERNEL_ROOT_SEPARATE: bool = false;
     const ELF_MACHINE: u16 = 0xf3;
 
     #[inline(always)]
