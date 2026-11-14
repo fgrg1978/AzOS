@@ -368,5 +368,6 @@ hyp-cpu-on-probe	pending
 usb-deny-test	pending
 delegate-by-tid-canary	host-shared	crates/core/syscall/src/thread_cap.rs (the SYS_IPC_REPLY_DELEGATE path), also built by tests/host/syscall-tests with this feature
 thread-cap-close-keeps-canary	host-shared	crates/core/syscall/src/thread_cap.rs, also built by tests/host/syscall-tests with this feature
+pi-name-no-generation-canary	host-shared	crates/core/sync/src/pi_names.rs (the PI owner lookup under the futex table), also built by tests/host/sync-tests with this feature
 usb-listed-test	pending
 usb-admit-all-canary	pending

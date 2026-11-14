@@ -400,6 +400,9 @@ thread-tls-zero-canary = ["azos_syscall/thread-tls-zero-canary"]
 # by its task id is taken as that thread; a closed Thread handle keeps its slot.
 delegate-by-tid-canary = ["azos_syscall/delegate-by-tid-canary"]
 thread-cap-close-keeps-canary = ["azos_syscall/thread-cap-close-keeps-canary"]
+# Canary (abitest `pi lock:` lines): a native PI name's generation is not checked,
+# so a stale name gives the slot's next thread.
+pi-name-no-generation-canary = ["azos_sync/pi-name-no-generation-canary"]
 # Canaries, see `crates/core/sched/Cargo.toml`.
 robust-list-canary = ["azos_sched/robust-list-canary", "linux-abi-test"]
 elf-mixed-page-canary = ["azos_sched/elf-mixed-page-canary"]

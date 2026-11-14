@@ -8776,7 +8776,7 @@ par_row threads_row "aarch64 threads: reap window canary"    arm qemu,reap-windo
 # rule; aarch64 and x86_64 always gave 0) and, aarch64 only,
 # `thread-regs-canary` (a new thread starts with zeroed registers: its
 # argument reads 0).
-thread_objects_row() { # <label> <isa: rv|arm> <features> <ok|objects|regs|tls|bytid|closed>
+thread_objects_row() { # <label> <isa: rv|arm> <features> <ok|objects|regs|tls|bytid|closed|boot>
     local label="$1" isa="$2" feats="$3" want="$4"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
@@ -8819,6 +8819,8 @@ thread_objects_row() { # <label> <isa: rv|arm> <features> <ok|objects|regs|tls|b
     oks="$(grep -aE '\[ABITEST\]   ok   (proc objects|thread handle|tls|args): ' "$log" | wc -l | tr -d ' ')"
     fails="$(grep -aE '\[ABITEST\]  FAIL  (proc objects|thread handle|tls|args): ' "$log" | tr -d '\r')"
     case "$want" in
+    # The boot alone: the caller reads the log (`native_pi_row`).
+    boot) return ;;
     ok)
         if grep -aqiE "$fault" "$log" 2>/dev/null; then
             bad; echo "      the kernel faulted:"
@@ -8852,6 +8854,31 @@ par_row thread_objects_row "aarch64 thread args: regs canary"    arm qemu,thread
 par_row thread_objects_row "threads: tls zero canary"            rv  qemu,thread-tls-zero-canary tls
 par_row thread_objects_row "thread handle: delegate by tid canary"  rv  qemu,delegate-by-tid-canary bytid
 par_row thread_objects_row "thread handle: close keeps canary"      rv  qemu,thread-cap-close-keeps-canary closed
+# Native PI names (abitest `pi lock:` lines, `check_pi_names`): a thread learns
+# its name, an uncontended lock writes it, another thread's trylock and unlock are
+# refused, a stale and a forged name boost nobody, a foreign name is the caller's.
+# Canary pi-name-no-generation-canary: the stale name gives the slot's next thread.
+native_pi_row() { # <label> <isa: rv|arm> <features> <ok|stale>
+    local label="$1" isa="$2" feats="$3" want="$4" log oks fails
+    log="$CI_LOG_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//').log"
+    # A build that failed is counted by thread_objects_row, which leaves no log.
+    thread_objects_row "$label" "$isa" "$feats" boot >/dev/null
+    [ -s "$log" ] || return
+    oks="$(grep -aE '\[ABITEST\]   ok   pi lock: ' "$log" 2>/dev/null | wc -l | tr -d ' ')"
+    fails="$(grep -aE '\[ABITEST\]  FAIL  pi lock: ' "$log" 2>/dev/null | tr -d '\r')"
+    printf "  %-26s" "${label}..."
+    case "$want" in
+    ok) if [ "$oks" = 7 ] && [ -z "$fails" ]; then ok; rm -f "$log"; return; fi
+        bad; echo "      want 7 ok and no FAIL; read $oks ok" ;;
+    stale) if printf '%s\n' "$fails" | qgrep -qF "pi lock: a stale name boosts nobody"; then ok; rm -f "$log"; return; fi
+        bad; echo "      the canary ($feats) still passed the stale line; read $oks ok" ;;
+    esac
+    [ -n "$fails" ] && printf '%s\n' "$fails" | sed -n '1,6s|^|        |p'
+    echo "      log kept: $log"
+}
+par_row native_pi_row "native pi names"                     rv  qemu ok
+par_row native_pi_row "aarch64 native pi names"             arm qemu ok
+par_row native_pi_row "native pi names: stale slot canary"  rv  qemu,pi-name-no-generation-canary stale
 
 # ── W^X: a process's code and read-only data are not writable ────
 #
@@ -15182,6 +15209,55 @@ host_job host_canary_row "pi futex: heir state leak canary" sync-tests pi-state-
     a_heir_with_no_waiter_behind_it_drops_the_state --test=pi_futex_graph
 host_job host_canary_row "pi futex: stale edge canary" sync-tests pi-keep-edge-canary \
     a_word_naming_its_waiter_ends_the_edge --test=pi_futex_graph
+# A PI word's owner name is looked up in the caller's process only (sync-tests
+# tests/pi_owner_names.rs, through pi_names.rs, the PI ops and the wait graph).
+# pi-name-any-process-canary: a native name is looked up in every process, so a
+# forged word boosts another process's thread. pi-name-no-generation-canary: a
+# stale slot names the slot's next thread. pi-name-first-for-all-canary: every
+# thread writes the first thread's name. pi-foreign-as-native-canary: the hosted
+# Linux runtime's ids are read as native names. pi-tid-any-process-canary: an
+# in-kernel Linux TID of another process is taken.
+host_job host_canary_row "pi names: forged word canary" sync-tests pi-name-any-process-canary \
+    a_forged_name_of_another_process_boosts_nothing --test=pi_owner_names
+host_job host_canary_row "pi names: stale slot canary" sync-tests pi-name-no-generation-canary \
+    a_stale_slot_boosts_nothing --test=pi_owner_names
+host_job host_canary_row "pi names: owner boost canary" sync-tests pi-name-first-for-all-canary \
+    a_real_owner_is_boosted_and_unboosted --test=pi_owner_names
+host_job host_canary_row "pi names: hosted linux canary" sync-tests pi-foreign-as-native-canary \
+    a_hosted_linux_lock_boosts_the_thread_its_id_names --test=pi_owner_names
+host_job host_canary_row "pi names: linux tid canary" sync-tests pi-tid-any-process-canary \
+    a_linux_tid_of_another_process_names_nobody --test=pi_owner_names
+# FUTEX_PI n: the thread table is empty and no name gives a thread.
+pi_names_off_row() { # <label>
+    local out cfg="$AZOS_OUT/build/pi-off-host.config"
+    ci_tier_skips "$1" && return 0
+    printf "  %-26s" "${1}..."
+    { cat "$KCONFIG_CONFIG" 2>/dev/null || cat "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config"; echo 'CONFIG_FUTEX_PI=n'; } >"$cfg"
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1)
+    grep -q '^# CONFIG_FUTEX_PI is not set$' "$cfg" || { bad; echo "      $cfg kept FUTEX_PI"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/sync-tests-pi-off" \
+        host_cargo out "${REPO_ROOT}/tests/host/sync-tests" test --release --test pi_owner_names -- with_futex_pi_off
+    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+host_job pi_names_off_row "pi names: FUTEX_PI off"
+# The native PI calls (syscall-tests futex_calls.rs). pi-native-shared-canary: a
+# word of a shm region, which another process may write, reaches the PI table.
+# pi-name-unset-canary: FUTEX_OP_PI_NAME names nobody.
+host_job host_canary_row "pi futex: native shm word canary" syscall-tests pi-native-shared-canary \
+    a_native_pi_call_names_its_words_and_refuses_a_shared_word
+host_job host_canary_row "pi futex: thread name canary" syscall-tests pi-name-unset-canary \
+    pi_name_names_the_calling_thread
+# The native PI lock writes its own name and traps only on contention
+# (libsys-tests pi_lock_tests). pi-lock-no-fast-path-canary: every lock traps.
+host_job host_canary_row "pi lock: fast path canary" libsys-tests pi-lock-no-fast-path-canary \
+    the_pi_lock_writes_its_own_name_and_traps_only_on_contention
+# The hosted Linux runtime names every thread by its gettid for PI words
+# (linux-rt-tests). canary-pi-unnamed: every thread is named 0.
+host_job host_canary_row "linux rt: pi thread names canary" linux-rt-tests azos_linux_rt/canary-pi-unnamed \
+    every_thread_is_named_for_pi_words_by_its_gettid
 # An address space that ends takes its records with it, and a reference kept
 # past the end reaches nothing of the next space made from the object
 # (azos_mm::aspace, syscall-tests aspace_life.rs). as-stale-root-canary: the

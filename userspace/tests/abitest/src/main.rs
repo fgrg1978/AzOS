@@ -2658,6 +2658,7 @@ fn check_thread_objects() {
            made && rc == E_EAGAIN, rc);
     drop(held);
     check_thread_handles();
+    check_pi_names();
     check_thread_pointer();
     // A new thread receives the argument `thread::create` was given (aarch64
     // used to start every thread with its registers zeroed, so it read 0;
@@ -2718,6 +2719,97 @@ fn check_thread_handles() {
     X_GATE.store(1, AO::Release);
     let _ = sys::futex_wake(&X_GATE, 1);
     let _ = t_join(0);
+}
+
+/// What [`x_pi`] learned and saw: its PI name, then the answer of its trylock
+/// of [`PI_HELD`] while the main thread holds it.
+static PI_NAME: AtomicU32 = AtomicU32::new(0);
+static PI_SEEN: AtomicU64 = AtomicU64::new(0);
+static PI_HELD: sys::pi::PiLock = sys::pi::PiLock::new();
+
+/// A thread learns its PI name; with `arg` 1 it tries [`PI_HELD`], which the
+/// main thread holds, and tries to let it go.
+extern "C" fn x_pi(_z: u64, _stack: u64, arg: u64) -> ! {
+    let code = |r: Result<(), sys::Status>| r.map_or_else(|e| e as u64, |()| 0);
+    match sys::pi::PiSelf::learn() {
+        Ok(me) => {
+            PI_NAME.store(me.name(), AO::Release);
+            if arg == 1 {
+                let tried = code(PI_HELD.try_lock(me));
+                let freed = code(PI_HELD.unlock(me));
+                PI_SEEN.store(tried << 32 | freed, AO::Release);
+            }
+        }
+        Err(e) => PI_NAME.store(u32::MAX - e as u32, AO::Release),
+    }
+    sys::thread_exit(0)
+}
+
+/// A PI word names its owner by a name only the kernel makes, looked up in
+/// this process only. Two threads learn two names; an uncontended lock writes
+/// the owner's and makes no call; another thread's trylock of a held word is
+/// `Again` and its unlock `NotOwner`; a name of a thread that ended, after its
+/// slot was taken again, and a forged one, boost nobody (`CapStale`); a
+/// foreign name is the caller's own.
+///
+/// Canary (gate row): `pi-name-no-generation-canary` takes the stale name as
+/// the slot's new thread, so the stale line fails.
+fn check_pi_names() {
+    use sys::pi::{PiLock, PiSelf};
+    let rc = |r: Result<(), sys::Status>| r.map_or_else(|e| -(e as isize), |()| 0);
+    let Ok(me) = PiSelf::learn() else {
+        report(b"pi lock: a thread learns its own name", false, -1);
+        return;
+    };
+    report(b"pi lock: a thread learns its own name", me.name() != 0, me.name() as isize);
+    let l = PiLock::new();
+    let took = rc(l.lock(me));
+    let word = l.word();
+    let freed = rc(l.unlock(me));
+    report(b"pi lock: an uncontended lock writes the owner's name", took == 0 && word == me.name() && freed == 0 && l.word() == 0, word as isize);
+
+    PI_NAME.store(0, AO::Release);
+    PI_SEEN.store(u64::MAX, AO::Release);
+    let held = rc(PI_HELD.lock(me));
+    T_CTID[1].store(u32::MAX, AO::Release);
+    let started = t_start(x_pi, 1, 1) > 0;
+    let joined = started && t_join(1);
+    let other = PI_NAME.load(AO::Acquire);
+    let seen = PI_SEEN.load(AO::Acquire);
+    let _ = PI_HELD.unlock(me);
+    report(b"pi lock: two threads have two names", joined && held == 0 && other != 0 && other != me.name(), other as isize);
+    let again = sys::Status::Again as u64;
+    let not_owner = sys::Status::NotOwner as u64;
+    report(b"pi lock: a held word is Again to another thread, its unlock NotOwner", seen == again << 32 | not_owner, seen as isize);
+
+    // The ended thread's slot is taken again (by a thread that parks until
+    // the gate opens); its name gives nobody now.
+    X_GATE.store(0, AO::Release);
+    T_CTID[1].store(u32::MAX, AO::Release);
+    let again_started = t_start(x_park, 1, 0) > 0;
+    let stale_rc = pi_trylock_word(other);
+    X_GATE.store(1, AO::Release);
+    let _ = sys::futex_wake(&X_GATE, 1);
+    let _ = t_join(1);
+    X_GATE.store(0, AO::Release);
+    let stale_ok = stale_rc == -(sys::Status::CapStale as isize);
+    report(b"pi lock: a stale name boosts nobody (CapStale)", again_started && stale_ok, stale_rc);
+    let forged = pi_trylock_word(0x3FFF_FFE1);
+    report(b"pi lock: a forged name boosts nobody (CapStale)", forged == -(sys::Status::CapStale as isize), forged);
+
+    let named = rc(sys::futex_pi_name(77));
+    let fw = AtomicU32::new(0);
+    let took = rc(sys::futex_lock_pi_foreign_addr(fw.as_ptr() as usize, 0, true));
+    let seen = fw.load(AO::Acquire);
+    let freed = rc(sys::futex_unlock_pi_foreign_addr(fw.as_ptr() as usize));
+    let _ = sys::futex_pi_name(0);
+    report(b"pi lock: a foreign name is the caller's own", named == 0 && took == 0 && seen == 77 && freed == 0, seen as isize);
+}
+
+/// `FUTEX_OP_PI_TRYLOCK` on a word that holds `name`.
+fn pi_trylock_word(name: u32) -> isize {
+    let w = AtomicU32::new(name);
+    sys::futex_trylock_pi_addr(w.as_ptr() as usize)
 }
 
 /// The thread pointer [`check_thread_pointer`]'s first thread is given: 8 is
