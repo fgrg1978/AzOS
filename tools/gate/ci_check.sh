@@ -5630,12 +5630,12 @@ seclog_row() { # seclog_row <riscv64|aarch64> <pass|tamper>
     if otae2e_trap "$log"; then bad; echo "      the boot trapped"; echo "      log kept: $log"; return; fi
     files="$work/export"; mkdir -p "$files"
     for n in 0 1 2 3 4 5 6 7 8 9 A B C D E F; do mtype -i "$disk" "::KLOG$n.TXT" 2>/dev/null | tr -d '\r' >"$files/KLOG$n.TXT"; done
-    if ! grep -aqE '^[0-9]+ [0-9]+ [0-9]+ I @security v5 [0-9]+ [0-9]+ 0 1 [0-9]+ [0-9]+ [0-9a-f]+ event cap-denial ' "$files"/KLOG*.TXT; then
+    if ! grep -aqE '^[0-9]+ [0-9]+ [0-9]+ I @security v6 [0-9]+ [0-9]+ 0 1 [0-9]+ [0-9]+ [0-9a-f]+ event cap-denial ' "$files"/KLOG*.TXT; then
         bad; echo "      the files hold no @security capability denial (log kept: $log, volume: $disk)"; return
     fi
     if [ "$mode" = tamper ]; then
-        local f; f="$(grep -alE ' @security v5 [0-9]+ [0-9]+ 0 1 ' "$files"/KLOG*.TXT | sed -n 1p)"
-        awk '!done && / @security v5 [0-9]+ [0-9]+ 0 1 / { n = split($0, t, " "); h = t[13]; c = substr(h, 1, 1); t[13] = (c == "0" ? "1" : "0") substr(h, 2); $0 = t[1]; for (i = 2; i <= n; i++) $0 = $0 " " t[i]; done = 1 } { print }' "$f" >"$f.t" && mv "$f.t" "$f"
+        local f; f="$(grep -alE ' @security v6 [0-9]+ [0-9]+ 0 1 ' "$files"/KLOG*.TXT | sed -n 1p)"
+        awk '!done && / @security v6 [0-9]+ [0-9]+ 0 1 / { n = split($0, t, " "); h = t[13]; c = substr(h, 1, 1); t[13] = (c == "0" ? "1" : "0") substr(h, 2); $0 = t[1]; for (i = 2; i <= n; i++) $0 = $0 " " t[i]; done = 1 } { print }' "$f" >"$f.t" && mv "$f.t" "$f"
     fi
     out="$(cd "$REPO_ROOT" && make -s seclog-verify SECLOG_EXPORT="$files" SECLOG_WITNESS="$log" 2>&1)"
     if [ "$mode" = pass ]; then
@@ -13087,10 +13087,13 @@ host_job host_canary_row "seclog: live anchor canary" seclog-tests canary-no-ext
 host_job host_canary_row "seclog: unverified receipt canary" seclog-tests canary-receipts-all-chained tool_a_receipt_the_chain_lacks_is_marked_unverified
 # The format's versions (seclog-tests compat.rs): a later minor's class, kind
 # and trailing bytes fold and its seal verifies, a trust claim the verifier
-# does not know is refused, a line of another major is refused by name.
+# does not know is refused, a line of another major is refused by name, and
+# the last of the 32 fixed class slots round-trips.
 host_job host_canary_row "seclog: later minor canary" seclog-tests canary-unknown-refused compat_a_later_minor_folds_what_it_adds_and_its_seal_verifies
 host_job host_canary_row "seclog: unknown trust canary" seclog-tests canary-trust-claim-skipped compat_a_trust_claim_this_verifier_does_not_know_is_refused
 host_job host_canary_row "seclog: later major canary" seclog-tests canary-any-major compat_a_line_of_a_later_major_is_refused_by_name
+host_job host_canary_row "seclog: class 31 canary" seclog-tests canary-classes-known-only compat_class_31_round_trips
+host_job host_canary_row "seclog: unverified receipt canary" seclog-tests canary-receipts-all-chained tool_a_receipt_the_chain_lacks_is_marked_unverified
 host_job host_canary_row "logd: security resume canary" libsys-tests canary-logd-resume-one-file a_security_line_in_an_older_file_is_found
 host_job host_canary_row "logd: stalled record canary" libsys-tests canary-logd-stall-polls-only a_record_the_ring_left_behind_is_given_up_at_once
 host_job host_canary_row "logd: quiet ring stall canary" libsys-tests canary-logd-stall-polls-only a_quiet_rings_stalled_record_does_not_hold_a_busy_ring_to_be_lapped

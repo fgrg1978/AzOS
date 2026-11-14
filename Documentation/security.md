@@ -790,12 +790,15 @@ sink: `logd` writes them as `@security` lines in its `KLOGn.TXT` files):
 | `update` | `EnvelopeOta`, `PackageInstall` |
 | `login` | `Login`: the console (method 4), the companion link (5), SSH by key (2: the SSH server reports what it decided through `keys`' `login_report`, and the kernel writes the record) |
 | `usb` | `UsbAuthorize` |
+| `hardening` | `HardeningFallback`: a defence the build asked for that the board lacks |
+| `safety` | `EstopRelease`, `SafeState`, `EffectDeadline`, `SafetyLine` |
 | `limited` | `RefusalLimited` naming one of the rules above |
 
 Screen capture has no producer (no rule records it) and neither has a
 debugger's attach (`Rule::ThreadControl` has no caller); their class numbers (3
 and 8) are reserved. A package removal pkgd stages but no boot applies is in
 pkgd's journal, not here.
+
 
 **The rate cap.** Every copy passes a bucket of `SEC_LOG_PER_S` records a
 second; capability denials and their reports take at most a quarter of it each,
@@ -819,7 +822,7 @@ subjects it held back most (a table of four, each with its count), and declared 
 **The chain.** Per boot, the `seclog` task folds every record of the ring, in
 sequence order, into `head_i = SHA-256(0x01 || head_{i-1} || canon_i)`
 (`canon`: the format version, every envelope field but the source, the
-payload), from `head_0 = SHA-256("azos/seclog/v5" || boot anchor || nonce)`.
+payload), from `head_0 = SHA-256("azos/seclog/v6" || boot anchor || nonce)`.
 It seals at its first pass, every `SEC_LOG_SEAL_S`, `SEC_LOG_SEAL_URGENT_S`
 after a record of a class whose loss hides what spyware does (every class but
 the denials and their reports) or after it declared a loss, and at an orderly
@@ -895,7 +898,7 @@ sealed; the export reports them as records after the last seal.
 
 **Checking an export.** `make seclog-verify SECLOG_EXPORT=<the KLOGn.TXT files
 or their directory>` (no network) reads the files in the order of their serials
-(a serial missing between two present ones is evidence) and reports, per boot (lines of another format version are named as an unsupported version and not read; this is format v5):
+(a serial missing between two present ones is evidence) and reports, per boot (lines of another major, earlier or later, are named as an unsupported version and not read; this is format 6.0, whose by-class counts have 32 slots whatever the minor):
 records missing from the export (and who declared the loss: the sealer, or the
 sink through the kernel), the classes of what was declared lost, a seal whose
 head the records before it do not give (a rewritten, inserted or removed

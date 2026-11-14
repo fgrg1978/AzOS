@@ -44,7 +44,7 @@ impl Rig {
     }
 
     fn event(&self, ts: u64, class: Class, subject: u32) -> u64 {
-        let e = Event { id: 0, subject, rule: 1, verdict: 0, class: class.into(), n: [0; 3], image_hash_prefix: 0, topology_row_id: 0 };
+        let e = Event::of(0, subject, 1, 0, class, [0; 3]);
         self.publish(ts, kind::EVENT, &e.encode())
     }
 

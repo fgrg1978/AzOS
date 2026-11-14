@@ -973,6 +973,7 @@ impl Verifier {
                 self.sum.events += 1;
                 crate::Event::decode(p).is_none()
             }
+            kind::IMAGE => crate::Image::decode(p).is_none(),
             kind::SEAL => match Seal::decode(p) {
                 Some(s) => {
                     self.check_seal(seq, &s, out);

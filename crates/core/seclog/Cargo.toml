@@ -41,3 +41,7 @@ canary-unknown-refused = []
 canary-trust-claim-skipped = []
 # The text reader takes a line of any major for its own.
 canary-any-major = []
+# Every receipt reads as chained, whatever the chain holds.
+# The by-class counts are written and read for the classes this build knows
+# only: a later class's count is dropped.
+canary-classes-known-only = []

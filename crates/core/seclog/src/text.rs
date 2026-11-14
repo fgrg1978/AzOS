@@ -4,8 +4,8 @@
 //! the canonical bytes, so a reader recomputes the chain from the text alone.
 //!
 //! ```text
-//! v5 <seq> <ts> <clock> <kind> <cpu> <flags> <payload hex> [<what>]
-//! v5 seam
+//! v6 <seq> <ts> <clock> <kind> <cpu> <flags> <payload hex> [<what>]
+//! v6 seam
 //! ```
 //!
 //! Numbers are decimal, the payload is lowercase hex (its length is the
@@ -15,15 +15,16 @@
 //! boot, or files that no longer match the ring): the next record may begin
 //! a boot.
 //!
-//! The tag is the format's version: `v5` is 5.0, `v5.1` a later minor, read
-//! as this one is (see the crate's versions).
+//! The tag is the format's version: `v6` is 6.0, `v6.1` a later minor, read
+//! as this one is; another major is not read (see the crate's versions).
 
 use crate::{kind, Envelope, Event, FormatError, Seal, Version, PAYLOAD, SURFACE, VERSION, VERSION_OF};
 
 /// Bytes of the longest message.
 pub const MSG_MAX: usize = 3 + 6 * 21 + 2 * PAYLOAD + 1 + 64;
 
-const SEAM: &[u8] = b"v5 seam";
+const SEAM: &[u8] = b"v6 seam";
+const _: () = assert!(SEAM[1] == b'0' + VERSION && VERSION < 10);
 
 struct Put<'a> {
     out: &'a mut [u8],
@@ -77,6 +78,7 @@ pub fn render(env: &Envelope, payload: &[u8], out: &mut [u8]) -> usize {
         kind::LOSS => "loss",
         kind::HELD => "held",
         kind::SINK_LOSS => "sink-loss",
+        kind::IMAGE => "image",
         _ => "",
     };
     if !what.is_empty() {

@@ -493,7 +493,11 @@ mod tests {
             (azos_decision::COMPACT_BASE_CODE, azos_decision::COMPACT_EXT_CODE, azos_decision::COMPACT_VERSION, azos_decision::COMPACT_BYTES)
         );
         let n = [u64::MAX, 7, 0x12_3456_789A_BCDE];
-        let e = Event { id: 0x5_0000_0009, subject: 77, rule: Rule::EstopRelease as u8, verdict: Verdict::Refuse as u8, class: Class::Safety.into(), n, image_hash_prefix: 0x1122_3344_5566_7788, topology_row_id: 4 };
+        let e = Event {
+            image_hash_prefix: 0x1122_3344_5566_7788,
+            topology_row_id: 4,
+            ..Event::of(0x5_0000_0009, 77, Rule::EstopRelease as u8, Verdict::Refuse as u8, Class::Safety, n)
+        };
         let mut p = azos_decision::ProvenanceRecord::new(e.rule, e.verdict, e.subject, e.n);
         (p.seq, p.image_hash_prefix, p.topology_row_id, p.session_id, p.clock_ns) = (e.id, e.image_hash_prefix, 5, 3, 1234);
         let c = p.to_compact();

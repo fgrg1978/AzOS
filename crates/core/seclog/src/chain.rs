@@ -6,6 +6,10 @@
 use crate::{canon, kind, Backend, Envelope, Hash, Seal, CANON_MAX, CLASSES, FLAG_DIVERGED, FLAG_HARDWARE};
 use azos_crypto::sha256::Sha256;
 
+/// The chain's domain: the format's major.
+const TAG: &[u8] = b"azos/seclog/v6";
+const _: () = assert!(TAG[TAG.len() - 1] == b'0' + crate::VERSION && crate::VERSION < 10);
+
 const TAG_FOLD: u8 = 1;
 const TAG_SEAL: u8 = 2;
 const TAG_DECLARATION: u8 = 3;
@@ -14,7 +18,7 @@ const TAG_DECLARATION: u8 = 3;
 /// `boot_anchor` and whose nonce is `nonce`.
 pub fn genesis(boot_anchor: &Hash, nonce: u64) -> Hash {
     let mut h = Sha256::new();
-    h.update(b"azos/seclog/v5");
+    h.update(TAG);
     h.update(boot_anchor);
     h.update(&nonce.to_le_bytes());
     h.finalize()

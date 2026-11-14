@@ -12,7 +12,11 @@
 //! to its files as `@security` lines. A record is one of these kinds:
 //!
 //! * [`kind::EVENT`]: a decision record of a security class ([`Class`]),
-//!   copied by `azos_decision` when it is written.
+//!   copied by `azos_decision` when it is written, with the subject's
+//!   lineage: the task that created it and its Domain ([`Event`]).
+//! * [`kind::IMAGE`]: an image's full digest, its package and what admitted
+//!   it, once per digest a boot, before the first event that names its
+//!   prefix ([`Image`]).
 //! * [`kind::ANCHOR`]: the boot's identity and its link to what came before
 //!   it: the value and counter the seal backend held when the boot started,
 //!   a random nonce, and why the boot seals without hardware if it does
@@ -29,7 +33,7 @@
 //!
 //! # The chain
 //!
-//! Per boot, in sequence order: `head_0 = SHA-256("azos/seclog/v5" ||
+//! Per boot, in sequence order: `head_0 = SHA-256("azos/seclog/v6" ||
 //! boot_anchor || nonce)`, `head_i = SHA-256(0x01 || head_{i-1} || canon_i)`,
 //! `canon` the record's [canonical bytes](canon) (every envelope field but the
 //! source, and the payload). Seal `k` commits `data_k = SHA-256(0x02 ||
@@ -47,9 +51,13 @@
 //! chain, the canonical bytes and the tag carry the major only, so a later
 //! minor leaves every head and seal as it was; a line's tag is `v<major>` or
 //! `v<major>.<minor>`. A reader of a later minor decodes what it knows: an
-//! event of a class it does not know is [`EventClass::Other`], a record of a
-//! kind it does not know is folded into the chain and named, never read, and
-//! the bytes past a payload's known length are folded and skipped. An anchor
+//! event of a class it does not know is [`EventClass::Other`], and the event
+//! says whether it is high value ([`EVENT_HIGH_VALUE`]); a record of a kind
+//! it does not know is folded into the chain and named, never read; the
+//! bytes past a payload's known length are folded and skipped. The by-class
+//! counts have [`CLASSES`] slots whatever the minor, so a class a later minor
+//! adds changes no record's length. A record of another major, earlier or
+//! later, is refused by name ([`FormatError`]). An anchor
 //! or a seal is a trust claim: one with a flag, a backend or a reason this
 //! reader does not know is refused, and so is a record of a kind it does not
 //! know with [`kind::CRITICAL`] set ([`refused`]).
@@ -86,13 +94,15 @@ pub use azos_rings::version::{FormatError, Version};
 pub const VERSION_OF: Version = Version::new(VERSION as u16, 0);
 /// Its major: the first byte of every record's canonical bytes and the
 /// number of its line's tag.
-pub const VERSION: u8 = 5;
+pub const VERSION: u8 = 6;
 /// The surface a [`FormatError`] of the log names.
 pub const SURFACE: &str = "seclog";
 /// Payload bytes a security ring slot holds: the largest kind's, a seal's.
 pub const PAYLOAD: usize = 208;
-/// Class numbers a by-class count covers (index = the class's number).
-pub const CLASSES: usize = 14;
+/// Class numbers a by-class count covers (index = the class's number):
+/// every class of this major, those a later minor adds too. Fixed, so a new
+/// class moves no [`Loss`] or [`Held`] byte.
+pub const CLASSES: usize = 32;
 /// SHA-256 digest bytes.
 pub const HASH: usize = 32;
 pub type Hash = [u8; HASH];
@@ -109,6 +119,7 @@ pub mod kind {
     pub const LOSS: u16 = 4;
     pub const HELD: u16 = 5;
     pub const SINK_LOSS: u16 = 6;
+    pub const IMAGE: u16 = 7;
     /// Set in a kind a later minor adds whose record carries trust (as a
     /// seal does): a reader that does not know the kind refuses it rather
     /// than skip it. Clear: the reader may fold it unread.
@@ -116,7 +127,7 @@ pub mod kind {
 
     /// One of the kinds this reader reads.
     pub const fn known(k: u16) -> bool {
-        matches!(k, EVENT | ANCHOR | SEAL | LOSS | HELD | SINK_LOSS)
+        matches!(k, EVENT | ANCHOR | SEAL | LOSS | HELD | SINK_LOSS | IMAGE)
     }
 }
 
@@ -143,6 +154,8 @@ pub enum Class {
     /// to its safe state, a missed effect deadline, a safety-line operation.
     Safety = 13,
 }
+
+const _: () = assert!((Class::Safety as usize) < CLASSES);
 
 impl Class {
     pub const fn from_u8(v: u8) -> Option<Class> {
@@ -223,7 +236,7 @@ impl EventClass {
     }
 
     /// As [`Class::high_value`]; a class this reader does not know is
-    /// taken as one.
+    /// taken as one (an event says for itself: [`Event::high_value`]).
     pub const fn high_value(self) -> bool {
         match self {
             EventClass::Known(c) => c.high_value(),
@@ -359,21 +372,30 @@ fn hash_at(p: &[u8], at: usize) -> Hash {
     h
 }
 
+/// The slots a count is written and read in: all of them.
+const SLOTS: usize = if cfg!(feature = "canary-classes-known-only") { Class::Safety as usize + 1 } else { CLASSES };
+
 fn put_classes(p: &mut [u8], at: usize, c: &[u32; CLASSES]) {
-    for (i, v) in c.iter().enumerate() {
+    for (i, v) in c.iter().take(SLOTS).enumerate() {
         p[at + 4 * i..at + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
     }
 }
 
 fn classes_at(p: &[u8], at: usize) -> [u32; CLASSES] {
     let mut c = [0u32; CLASSES];
-    for (i, v) in c.iter_mut().enumerate() {
+    for (i, v) in c.iter_mut().take(SLOTS).enumerate() {
         *v = le32(p, at + 4 * i);
     }
     c
 }
 
-/// A security event: the decision record it copies.
+/// An event's flag: its class is one whose loss hides what spyware does
+/// ([`Class::high_value`]), so a reader that does not know the class still
+/// knows that.
+pub const EVENT_HIGH_VALUE: u8 = 1;
+
+/// A security event: the decision record it copies, and the lineage of its
+/// subject when the subject is a task.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Event {
     /// The decision record's id (0: it was stored nowhere else).
@@ -382,24 +404,49 @@ pub struct Event {
     pub rule: u8,
     pub verdict: u8,
     pub class: EventClass,
+    /// [`EVENT_HIGH_VALUE`]; the other bits are 0, and a reader ignores them.
+    pub flags: u8,
     pub n: [u64; 3],
     pub image_hash_prefix: u64,
     pub topology_row_id: u32,
+    /// The task that created the subject, when the record was written (0:
+    /// the kernel started it, or the subject is not a task).
+    pub parent: u32,
+    /// The subject's Domain key, index and generation: what names the Domain
+    /// after the task has gone (0: none, or the subject is not a task).
+    pub domain: u32,
 }
 
 impl Event {
-    pub const LEN: usize = 52;
+    pub const LEN: usize = 60;
+
+    /// The event, its flags as `class` gives them.
+    pub fn of(id: u64, subject: u32, rule: u8, verdict: u8, class: Class, n: [u64; 3]) -> Event {
+        let flags = if class.high_value() { EVENT_HIGH_VALUE } else { 0 };
+        Event { id, subject, rule, verdict, class: class.into(), flags, n, image_hash_prefix: 0, topology_row_id: 0, parent: 0, domain: 0 }
+    }
+
+    /// Is this a record whose loss hides what spyware does? A class this
+    /// reader knows says so itself; one it does not, the event's flag.
+    pub const fn high_value(&self) -> bool {
+        match self.class {
+            EventClass::Known(c) => c.high_value(),
+            EventClass::Other(_) => self.flags & EVENT_HIGH_VALUE != 0,
+        }
+    }
 
     pub fn encode(&self) -> [u8; Self::LEN] {
         let mut p = [0u8; Self::LEN];
         p[0..8].copy_from_slice(&self.id.to_le_bytes());
         p[8..12].copy_from_slice(&self.subject.to_le_bytes());
-        (p[12], p[13], p[14]) = (self.rule, self.verdict, self.class.code());
+        (p[12], p[13], p[14], p[15]) = (self.rule, self.verdict, self.class.code(), self.flags);
         for (i, v) in self.n.iter().enumerate() {
             p[16 + 8 * i..24 + 8 * i].copy_from_slice(&v.to_le_bytes());
         }
         p[40..48].copy_from_slice(&self.image_hash_prefix.to_le_bytes());
         p[48..52].copy_from_slice(&self.topology_row_id.to_le_bytes());
+        p[52..56].copy_from_slice(&self.parent.to_le_bytes());
+        p[56..60].copy_from_slice(&self.domain.to_le_bytes());
         p
     }
 
@@ -419,9 +466,54 @@ impl Event {
             rule: p[12],
             verdict: p[13],
             class,
+            flags: p[15],
             n: [le64(p, 16), le64(p, 24), le64(p, 32)],
             image_hash_prefix: le64(p, 40),
             topology_row_id: le32(p, 48),
+            parent: le32(p, 52),
+            domain: le32(p, 56),
+        })
+    }
+}
+
+/// An image the kernel admitted an exec of: its full digest, the package
+/// that carries it (zero for an image the build shipped), what admitted it
+/// (the exec record's basis) and its topology row (1-based, 0 for none).
+/// An event names the image by the digest's first 8 bytes; this record,
+/// once a digest a boot, before that event, gives the rest.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Image {
+    pub digest: Hash,
+    pub package: Hash,
+    pub basis: u8,
+    pub topology_row_id: u32,
+}
+
+impl Image {
+    pub const LEN: usize = 69;
+
+    /// The digest's first 8 bytes, as an event's `image_hash_prefix` holds them.
+    pub fn prefix(&self) -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&self.digest[..8]);
+        u64::from_be_bytes(b)
+    }
+
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut p = [0u8; Self::LEN];
+        p[0..32].copy_from_slice(&self.digest);
+        p[32..64].copy_from_slice(&self.package);
+        p[64] = self.basis;
+        p[65..69].copy_from_slice(&self.topology_row_id.to_le_bytes());
+        p
+    }
+
+    pub fn decode(p: &[u8]) -> Option<Image> {
+        (p.len() >= Self::LEN).then(|| Image {
+            digest: hash_at(p, 0),
+            package: hash_at(p, 32),
+            basis: p[64],
+            topology_row_id: le32(p, 65),
         })
     }
 }
@@ -627,7 +719,12 @@ impl Held {
 }
 
 const _: () = assert!(
-    Event::LEN <= PAYLOAD && Anchor::LEN <= PAYLOAD && Seal::LEN <= PAYLOAD && Loss::LEN <= PAYLOAD && Held::LEN <= PAYLOAD
+    Event::LEN <= PAYLOAD
+        && Image::LEN <= PAYLOAD
+        && Anchor::LEN <= PAYLOAD
+        && Seal::LEN <= PAYLOAD
+        && Loss::LEN <= PAYLOAD
+        && Held::LEN <= PAYLOAD
 );
 
 /// The canonical bytes of a record into `out`; their length. A payload
