@@ -1581,6 +1581,7 @@ mod errors {
                     .unwrap_or($f::Other(NonZeroU16::new(code(e)).unwrap()));
                 assert_eq!(got, want, "{}::from_word({:?})", stringify!($f), e);
                 assert_eq!(got.code(), code(e), "{}: {:?} does not round-trip", stringify!($f), e);
+                assert_eq!(got.word() as i64, e.to_syscall_ret(), "{}: {:?}'s word is not the wire's", stringify!($f), e);
             }
             table.iter().map(|&(e, _)| e).collect::<Vec<_>>()
         }};

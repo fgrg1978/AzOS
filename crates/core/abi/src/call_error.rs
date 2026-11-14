@@ -147,6 +147,14 @@ macro_rules! family {
                     Self::Other(n) => n.get(),
                 }
             }
+
+            /// The failing word the wire carried for this error (the negative
+            /// status), as [`from_word`](Self::from_word) takes it: what a
+            /// layer that still answers in words hands on.
+            #[inline(always)]
+            pub const fn word(self) -> isize {
+                -(self.code() as isize)
+            }
         }
 
         const _: () = assert!(size_of::<Result<(), $name>>() == 4);
