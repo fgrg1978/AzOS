@@ -380,6 +380,7 @@ pub fn mask(irq: u32) {
 
 /// x86_64 skeleton (and any further ISA): the GSI's redirection entry mask bit.
 #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
+#[inline]
 pub fn mask(irq: u32) {
     azos_arch::irq::ioapic::set_masked(irq, true);
 }
