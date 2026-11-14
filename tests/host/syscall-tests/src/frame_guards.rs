@@ -288,7 +288,7 @@ fn a_task_that_exits_reads_no_more() {
 /// scribbles over the copy it got; the companion link's sender, a reader of the same
 /// frame, still gets the bytes the producer wrote.
 ///
-/// **Canary.** `frame-reader-writes-canary` (the pool's view of a frame
+/// **Mutant** `cam-ring-reader-writes-task` (the pool's view of a frame
 /// writes into it): the sender reads a changed first byte.
 #[test]
 fn what_a_task_writes_to_its_buffer_never_reaches_another_reader() {

@@ -14133,7 +14133,7 @@ host_job host_canary_row "usb: arena clean canary" usb-tests canary-arena-clean 
 # bug back (a phantom report taken for keys, a report ID not skipped, an unsigned
 # axis, modifiers after their report's keys, a hub tier not compared, a keyboard
 # that is also a drive admitted, a decision not recorded) and requires its test
-# to fail (tests/host/usb-hid-tests, table in src/lib.rs).
+# to fail (tests/host/usb-hid-tests; the mutants are usb-hid-* in tools/test/mutants.tsv).
 # A buffer goes back only once the controller can no longer write it
 # (tests/host/usb-tests/src/abort.rs). The driver and the core are the same on
 # every ISA; the mock holds the controller's side of it.
