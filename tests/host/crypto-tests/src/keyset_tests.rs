@@ -495,7 +495,7 @@ fn each_role_verifies_its_own() {
 
 /// Each role has its floor: rotating one role retires none of the other.
 #[test]
-fn a_rotation_keeps_the_other_role() {
+fn rotation_keeps_the_other_role() {
     let mut s = module_set();
     applied(&mut s, &rotate(A, 1, B, 1));
     assert!(trusts(&s, B) && !trusts(&s, A));
