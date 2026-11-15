@@ -5,3 +5,4 @@ stage	config/axes/Kconfig.build	experimental and micro	the defconfig is named ex
 stage	config/kernel/Kconfig.hardening	experimental-zicfilp	the LLVM feature name
 stage	config/subsys/Kconfig.net	local experimental EtherType	IEEE 802 names the EtherType range for local experimental use
 stage	config/subsys/Kconfig.estop	local experimental	IEEE 802 names the EtherType range for local experimental use
+priv	config/kernel/Kconfig.trace	not yet	`why` prints "not yet" for a record no seal covers so far; the help names that output
