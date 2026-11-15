@@ -22,7 +22,10 @@ renumbers those after it. The budget is in microseconds: `ns` rounds up, and
 import os
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+import azos_tools  # noqa: E402
+
+ROOT = os.path.realpath(azos_tools.ROOT)
 INDEX = os.path.join("crates", "drivers", "sys", "wcet_points.json")
 SCAN_ROOTS = ("crates", "tests/host", "tests/qemu")
 FIXED = ["pid_loop", "sensor_read", "ctx_switch", "timer_isr", "actuator_write",
