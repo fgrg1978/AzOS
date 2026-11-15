@@ -467,7 +467,7 @@ fn transfer_on(bus: &RefCell<Bus<Fake>>, clock: &Clock, tx: &[u8]) -> Result<Vec
 /// **Canary** `spi-wait-release-canary`: the ownership is kept when the
 /// transfer fails.
 #[test]
-fn a_waiter_gets_the_bus_when_the_session_ends() {
+fn waiter_owns_after_session() {
     let clock = Clock::new();
     let bus = RefCell::new(Bus::with_policy(fake(bus().m.lines), Policy::new(0, 10)));
     let gate = busy_bus(&bus, &clock, 300, true);
@@ -483,7 +483,7 @@ fn a_waiter_gets_the_bus_when_the_session_ends() {
 
 /// **Canary** `spi-wait-error-canary`: a wait that ran out is answered BUSY.
 #[test]
-fn a_waiter_past_its_bound_gets_the_timeout() {
+fn waiter_past_bound_times_out() {
     use azos_devif::outcome;
     let clock = Clock::new();
     let bus = RefCell::new(Bus::with_policy(fake(bus().m.lines), Policy::new(0, 10)));
@@ -497,7 +497,7 @@ fn a_waiter_past_its_bound_gets_the_timeout() {
 }
 
 #[test]
-fn a_zero_bound_or_an_atomic_caller_gets_busy() {
+fn zero_or_atomic_is_busy() {
     let clock = Clock::new();
     let bus = RefCell::new(Bus::with_policy(fake(bus().m.lines), Policy::new(0, 10)));
     let zero = busy_bus(&bus, &clock, 300, true);
@@ -514,7 +514,7 @@ fn a_zero_bound_or_an_atomic_caller_gets_busy() {
 /// **Canary** `spi-wait-caller-bound-canary`: the caller's own bound is
 /// ignored.
 #[test]
-fn a_caller_may_pass_a_shorter_bound_never_a_longer_one() {
+fn caller_bound_only_shortens() {
     assert_eq!(WAITING.wait_bound_us(200), 200);
     assert_eq!(WAITING.wait_bound_us(u64::MAX), 1_000, "no longer than the build's");
     assert_eq!(WAITING.wait_bound_us(0), 0);
@@ -528,7 +528,7 @@ fn a_caller_may_pass_a_shorter_bound_never_a_longer_one() {
 /// **Canary** `spi-wait-gate-canary`: a policy that does not wait still goes
 /// through the gate.
 #[test]
-fn the_option_off_answers_busy_and_never_touches_the_gate() {
+fn option_off_is_busy() {
     let clock = Clock::new();
     let bus = RefCell::new(Bus::with_policy(fake(bus().m.lines), Policy::new(0, 10)));
     let gate = busy_bus(&bus, &clock, 300, true);
@@ -544,7 +544,7 @@ fn the_option_off_answers_busy_and_never_touches_the_gate() {
 
 /// **Canary** `spi-wait-policy-canary`: the build's policy ignores the option.
 #[test]
-fn the_build_waits_exactly_when_the_option_is_on() {
+fn build_waits_with_option() {
     let p = Policy::CONFIGURED;
     if cfg!(feature = "spi-clock-floor") && cfg!(feature = "spi-bus-wait") {
         assert_eq!(p.wait_us, azos_limits::SPI_BUS_WAIT_US as u64);
@@ -565,14 +565,14 @@ impl BusOwner for Unused {
 }
 
 #[test]
-fn the_longest_transfer_at_the_floor_is_what_the_default_bound_covers() {
+fn bound_covers_longest_transfer() {
     assert_eq!(wire_us(33, 10_000), 26_400, "33 bytes at the default floor of 10 kHz");
     assert_eq!(wire_us(33, 1_000), 264_000);
     assert_eq!(wire_us(1, 0), 8_000_000, "a zero rate counts as 1 Hz, not a division by zero");
 }
 
 #[test]
-fn a_port_takes_the_builds_wait_bound_unless_it_sets_its_own() {
+fn port_wait_bound_default() {
     use crate::spi::{SpiPort, SPI_WAIT_BUILD};
     assert_eq!(SpiPort::new(0, 1).wait_us, SPI_WAIT_BUILD);
     assert_eq!(SpiPort::from_badge(1 << 8 | 2).wait_us, SPI_WAIT_BUILD, "a badge names no bound");

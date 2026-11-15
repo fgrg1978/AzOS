@@ -137,7 +137,7 @@ fn owned() -> &'static PiOwner {
 }
 
 #[test]
-fn a_waiter_gets_the_bus_when_the_session_ends() {
+fn release_wakes_waiter() {
     let _g = setup();
     let o = owned();
     let h = task(WAITER, move || o.own(ms(2_000), true, &|| clock()));
@@ -149,7 +149,7 @@ fn a_waiter_gets_the_bus_when_the_session_ends() {
 }
 
 #[test]
-fn a_waiter_past_its_bound_gets_the_timeout() {
+fn waiter_times_out_typed() {
     let _g = setup();
     let o = owned();
     let t0 = Instant::now();
@@ -161,7 +161,7 @@ fn a_waiter_past_its_bound_gets_the_timeout() {
 }
 
 #[test]
-fn the_owner_runs_at_the_waiters_priority_for_the_wait_and_not_after_it() {
+fn owner_inherits_then_drops() {
     let _g = setup();
     let o = owned();
     let h = task(WAITER, move || o.own(ms(2_000), true, &|| clock()));
@@ -173,7 +173,7 @@ fn the_owner_runs_at_the_waiters_priority_for_the_wait_and_not_after_it() {
 }
 
 #[test]
-fn a_waiter_that_gives_up_takes_its_boost_back() {
+fn timeout_drops_boost() {
     let _g = setup();
     let o = owned();
     let h = task(WAITER, move || o.own(ms(150), true, &|| clock()));
@@ -185,7 +185,7 @@ fn a_waiter_that_gives_up_takes_its_boost_back() {
 }
 
 #[test]
-fn a_zero_bound_is_busy_and_never_sleeps() {
+fn zero_bound_is_busy() {
     let _g = setup();
     let o = owned();
     let r = task(WAITER, move || o.own(0, true, &|| clock())).join().unwrap();
@@ -195,7 +195,7 @@ fn a_zero_bound_is_busy_and_never_sleeps() {
 }
 
 #[test]
-fn a_caller_that_cannot_sleep_is_busy_at_once() {
+fn atomic_caller_is_busy() {
     let _g = setup();
     let o = owned();
     let t0 = Instant::now();
@@ -206,7 +206,7 @@ fn a_caller_that_cannot_sleep_is_busy_at_once() {
 }
 
 #[test]
-fn a_release_between_the_failed_attempt_and_the_sleep_is_not_lost() {
+fn release_before_sleep_kept() {
     let _g = setup();
     let o = owned();
     // The release lands inside the waiter's `lend`, after the attempt failed
@@ -220,7 +220,7 @@ fn a_release_between_the_failed_attempt_and_the_sleep_is_not_lost() {
 }
 
 #[test]
-fn a_free_bus_is_taken_without_a_sleep_and_given_back() {
+fn free_bus_taken_clean() {
     let _g = setup();
     let o: &'static PiOwner = Box::leak(Box::new(PiOwner::new()));
     assert_eq!(task(WAITER, move || o.own(ms(10), true, &|| clock())).join().unwrap(), Ok(()));

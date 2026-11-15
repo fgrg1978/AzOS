@@ -13711,11 +13711,11 @@ host_job host_canary_row "spi: session canary" drivers-tests spi-session-canary 
 # spi-wait-caller-bound-canary: a caller's shorter bound is ignored.
 # spi-wait-gate-canary: a policy that does not wait still goes through the gate.
 host_job host_features_row "spi: bus wait on" drivers-tests spi-clock-floor,spi-bus-wait
-host_job host_canary_row "spi: wait policy canary" drivers-tests spi-clock-floor,spi-bus-wait,spi-wait-policy-canary the_build_waits_exactly_when_the_option_is_on
-host_job host_canary_row "spi: wait release canary" drivers-tests spi-clock-floor,spi-bus-wait,spi-wait-release-canary a_waiter_gets_the_bus_when_the_session_ends
-host_job host_canary_row "spi: wait timeout canary" drivers-tests spi-clock-floor,spi-bus-wait,spi-wait-error-canary a_waiter_past_its_bound_gets_the_timeout
-host_job host_canary_row "spi: wait caller bound canary" drivers-tests spi-clock-floor,spi-bus-wait,spi-wait-caller-bound-canary a_caller_may_pass_a_shorter_bound_never_a_longer_one
-host_job host_canary_row "spi: wait off gate canary" drivers-tests spi-clock-floor,spi-wait-gate-canary the_option_off_answers_busy_and_never_touches_the_gate
+host_job host_canary_row "spi: wait policy canary" drivers-tests spi-clock-floor,spi-bus-wait,spi-wait-policy-canary build_waits_with_option
+host_job host_canary_row "spi: wait release canary" drivers-tests spi-clock-floor,spi-bus-wait,spi-wait-release-canary waiter_owns_after_session
+host_job host_canary_row "spi: wait timeout canary" drivers-tests spi-clock-floor,spi-bus-wait,spi-wait-error-canary waiter_past_bound_times_out
+host_job host_canary_row "spi: wait caller bound canary" drivers-tests spi-clock-floor,spi-bus-wait,spi-wait-caller-bound-canary caller_bound_only_shortens
+host_job host_canary_row "spi: wait off gate canary" drivers-tests spi-clock-floor,spi-wait-gate-canary option_off_is_busy
 host_job host_canary_row "spi: lock release canary" drivers-tests spi-step-single-hold-canary steps_release_the_lock_between
 host_job host_canary_row "pl022: step hold canary" drivers-tests spi-step-hold-canary pl022_step_hold_is_bounded
 host_job host_canary_row "dw ssi: step hold canary" drivers-tests spi-step-hold-canary dw_step_hold_is_bounded
@@ -15484,19 +15484,19 @@ host_job host_canary_row "linux rt: pi thread names canary" linux-rt-tests azos_
 # bound waits. pi-owner-atomic-sleeps-canary: a caller that cannot sleep sleeps.
 # pi-owner-lost-wake-canary: the wake is sampled after the failed attempt.
 host_job host_canary_row "pi owner: release wakes canary" sync-tests pi-owner-no-wake-canary \
-    a_waiter_gets_the_bus_when_the_session_ends --test=pi_owner
+    release_wakes_waiter --test=pi_owner
 host_job host_canary_row "pi owner: lend canary" sync-tests pi-owner-no-lend-canary \
-    the_owner_runs_at_the_waiters_priority_for_the_wait_and_not_after_it --test=pi_owner
+    owner_inherits_then_drops --test=pi_owner
 host_job host_canary_row "pi owner: leave on timeout canary" sync-tests pi-owner-no-leave-canary \
-    a_waiter_that_gives_up_takes_its_boost_back --test=pi_owner
+    timeout_drops_boost --test=pi_owner
 host_job host_canary_row "pi owner: typed timeout canary" sync-tests pi-owner-timeout-as-busy-canary \
-    a_waiter_past_its_bound_gets_the_timeout --test=pi_owner
+    waiter_times_out_typed --test=pi_owner
 host_job host_canary_row "pi owner: zero bound canary" sync-tests pi-owner-zero-bound-waits-canary \
-    a_zero_bound_is_busy_and_never_sleeps --test=pi_owner
+    zero_bound_is_busy --test=pi_owner
 host_job host_canary_row "pi owner: atomic caller canary" sync-tests pi-owner-atomic-sleeps-canary \
-    a_caller_that_cannot_sleep_is_busy_at_once --test=pi_owner
+    atomic_caller_is_busy --test=pi_owner
 host_job host_canary_row "pi owner: lost wake canary" sync-tests pi-owner-lost-wake-canary \
-    a_release_between_the_failed_attempt_and_the_sleep_is_not_lost --test=pi_owner
+    release_before_sleep_kept --test=pi_owner
 # An address space that ends takes its records with it, and a reference kept
 # past the end reaches nothing of the next space made from the object
 # (azos_mm::aspace, syscall-tests aspace_life.rs). as-stale-root-canary: the
