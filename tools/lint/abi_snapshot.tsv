@@ -2051,7 +2051,7 @@ records	field record::RingSpec.slot_bytes	#2 u32
 records	field record::RingSpec.source	#0 u8
 records	struct record::Envelope	repr(Rust) fields=8
 records	struct record::RingSpec	repr(Rust) fields=4
-seclog	@status	frozen
+seclog	@status	report
 seclog	body canon	1f8313543bceca24
 seclog	const Anchor::LEN	usize=56
 seclog	const CANON_MAX	usize=CANON_HDR+PAYLOAD
@@ -2513,7 +2513,7 @@ image	tag azos-rsig-kern-1	domain
 image	tag azos-rsig-lpat-1	domain
 image	tag azos-rsig-ucod-1	domain
 image	tag azos.slot=	domain
-topology	@status	frozen
+topology	@status	report
 topology	const CAPS_FORMAT_MAX	u8=9
 topology	const CAPS_FORMAT_MINOR	u16=1
 topology	const CONFIG_SIG_DOMAIN	[u8;16]=*b"AZOS-CFG-SIG-v02"

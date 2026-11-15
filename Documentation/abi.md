@@ -762,12 +762,13 @@ Source: `crates/core/abi/src/lib.rs`, `crates/core/abi/src/version.rs`,
 
 ## The v1 freeze
 
-Every ABI surface froze at 1.0 (`version::ABI_V1`), or, where its number is
-part of its names, its signed fixtures or its key ladder, at the major it had.
-From the freeze a surface only grows by adding: a new number, op, field at
-the end, variant, record kind or key, with the surface's minor raised in the
-same change. Nothing that is there is renumbered, moved, changes meaning or
-goes away; such a change is a new major, which a reader refuses.
+The ABI surfaces froze at 1.0 (`version::ABI_V1`), all but the security log
+(6.0), `CAPS.TOML` (9.1) and the `CONFIG.SIG` sidecar (2.0), which are tracked
+and not yet frozen. From the freeze a surface only grows by adding: a new
+number, op, field at the end, variant, record kind or key, with the surface's
+minor raised in the same change. Nothing that is there is renumbered, moved,
+changes meaning or goes away; such a change is a new major, which a reader
+refuses.
 
 One scheme serves every surface: `major` and `minor` (`version::Version`, or
 the first four bytes of `version::Header`). A data reader takes any minor of
@@ -808,7 +809,8 @@ On a frozen surface it refuses a removal, a change, another major, a lower
 minor and an addition with no minor raised, and asks for `--write` on an
 addition with its minor raised.
 
-Two tracked surfaces are not frozen. `libsys`'s Rust signatures are the
+Besides the security log and the topology formats, two tracked surfaces are
+not frozen. `libsys`'s Rust signatures are the
 source library a program links; its binary contract with the kernel is the
 frozen syscall, vDSO and note surfaces. The Kconfig symbol names choose what
 a build contains; a running program sees a build's choices only through the

@@ -9,10 +9,10 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ### Changed
 
-- The ABI froze at v1. Every surface is 1.0, or, where the number is part of
-  its names, signed fixtures or key ladder, keeps the major it had (the
-  security log 6.0, `CAPS.TOML` 9.1, `CONFIG.SIG` 2.0); from here a surface
-  only grows by adding, each addition raising its minor
+- The ABI froze at v1. Every surface is 1.0 but the security log (6.0),
+  `CAPS.TOML` (9.1) and `CONFIG.SIG` (2.0), which are tracked and not yet
+  frozen; from here a frozen surface only grows by adding, each addition
+  raising its minor
   ([Documentation/abi.md](Documentation/abi.md#the-v1-freeze)). The node RPC
   frame is 1 (was 5), the extension contract's `API_LEVEL` 1 (was 6), the
   decision records' full and compact forms 1.0 (2.0). The loader refuses an
