@@ -8,7 +8,7 @@
 #![no_std]
 
 pub use azos_console::{console_defer, console_rx, klog, ratelimit, uart, Uart};
-pub use azos_console::{__klog, kconsole, kconsoleln, kdebug, kerr, kinfo, kprint, kprintln, kwarn};
+pub use azos_records::{__klog, kconsole, kconsoleln, kdebug, kerr, kinfo, kprint, kprintln, kwarn};
 pub use azos_drv_base::{kit_irq, ON_QEMU};
 pub use azos_time::{clockdisc, timer_arm};
 pub use azos_wcet as wcet;

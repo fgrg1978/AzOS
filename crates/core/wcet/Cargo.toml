@@ -23,7 +23,7 @@ azos_sync     = { workspace = true }
 azos_time     = { workspace = true }
 azos_limits   = { workspace = true }
 azos_drv_base = { workspace = true }
-azos_console  = { workspace = true }
+azos_records  = { workspace = true }
 
 [build-dependencies]
 # No external deps — build.rs uses only std: it reads wcet_points.json

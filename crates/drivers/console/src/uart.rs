@@ -684,6 +684,7 @@ impl<const RING3: bool> crate::console_defer::DeferLock<DEFER_BYTES> for KernelD
 /// handler): kernel output bypasses ownership from now on, and whatever was
 /// deferred goes to the wire now if the UART lock is free. Returns whether
 /// it was (the panic handler's existing lock peek).
+#[export_name = "azos_console_bypass_for_halt"]
 pub fn console_bypass_for_halt() -> bool {
     BYPASS.store(true, Ordering::SeqCst);
     flush_deferred_if_free()
@@ -1029,113 +1030,24 @@ impl fmt::Write for Uart {
     }
 }
 
-// ---- Kernel log levels ----
+// ---- The entry points of `azos_records::log` ----
 //
-// Linux numbering (`KERN_ERR` 3 .. `KERN_DEBUG` 7). A build keeps the lines
-// at or below `CONFIG_LOG_LEVEL` (config/kernel/Kconfig.trace); a line above
-// it sits behind a constant-false `if`, so its format string, its formatting
-// code and its call are not in the image and its arguments are not
-// evaluated. The arguments still type-check, so a variable read only by a
-// compiled-out line raises no unused warning at any level.
-//
-// Which macro a line takes:
-// - `kerr!`: something failed or was refused and the system is worse for
-//   it (a fault that kills a task, a boot self-check that failed, a driver
-//   given up on, a halting refusal).
-// - `kwarn!`: a security refusal or a safety event the system handled
-//   (a capability or seccomp denial, a verification failure, an e-stop,
-//   a watchdog stop), or a degraded mode.
-// - `kinfo!` / `kprintln!` / `kprint!`: progress and status.
-// - `kdebug!`: diagnostics for a developer.
-// - `kconsole!` / `kconsoleln!`: not a log line. Output a person asked for
-//   (the shell's commands) and the panic report: always printed.
+// Every layer writes `kprintln!`/`kconsole!` through `azos_records::log`,
+// which calls these by their link names; the types below make a definition
+// that drifts from the declaration a compile error.
+const _: azos_records::log::LogFn = kernel_log;
+const _: azos_records::log::PrintFn = kernel_print;
+const _: azos_records::log::TryPrintFn = try_print;
+const _: azos_records::log::BypassFn = console_bypass_for_halt;
 
-/// Kernel log levels (Linux numbering).
-pub mod level {
-    /// `KERN_ERR`.
-    pub const ERR: usize = 3;
-    /// `KERN_WARNING`.
-    pub const WARN: usize = 4;
-    /// `KERN_INFO`: what a plain `kprintln!` logs at.
-    pub const INFO: usize = 6;
-    /// `KERN_DEBUG`.
-    pub const DEBUG: usize = 7;
-}
-
-/// This build's log level (`CONFIG_LOG_LEVEL`; `azos_limits`' build script
-/// refuses any value but 3, 4, 6 or 7).
-pub const LOG_LEVEL: usize = azos_limits::LOG_LEVEL;
-
-/// One kernel log line at `$lvl`, or nothing when the build's level is
-/// below it. Use the named macros.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __klog {
-    ($lvl:expr, $nl:expr, $($arg:tt)*) => {{
-        if const { $crate::uart::LOG_LEVEL >= $lvl } {
-            $crate::uart::kernel_log($lvl, module_path!(), format_args!($($arg)*), $nl);
-        }
-    }};
-}
-
-/// Print formatted output to UART (SMP-safe), no newline, at info level:
-/// one kernel line, see [`uart::kernel_print`](crate::uart::kernel_print).
-#[macro_export]
-macro_rules! kprint {
-    ($($arg:tt)*) => { $crate::__klog!($crate::uart::level::INFO, false, $($arg)*) };
-}
-
-/// Print formatted output to UART with newline (SMP-safe), at info level.
-#[macro_export]
-macro_rules! kprintln {
-    () => { $crate::__klog!($crate::uart::level::INFO, false, "\n") };
-    ($($arg:tt)*) => { $crate::__klog!($crate::uart::level::INFO, true, $($arg)*) };
-}
-
-/// A kernel log line at err level (see the level guide above `level`).
-#[macro_export]
-macro_rules! kerr {
-    () => { $crate::__klog!($crate::uart::level::ERR, false, "\n") };
-    ($($arg:tt)*) => { $crate::__klog!($crate::uart::level::ERR, true, $($arg)*) };
-}
-
-/// A kernel log line at warn level.
-#[macro_export]
-macro_rules! kwarn {
-    () => { $crate::__klog!($crate::uart::level::WARN, false, "\n") };
-    ($($arg:tt)*) => { $crate::__klog!($crate::uart::level::WARN, true, $($arg)*) };
-}
-
-/// A kernel log line at info level (same as `kprintln!`).
-#[macro_export]
-macro_rules! kinfo {
-    () => { $crate::__klog!($crate::uart::level::INFO, false, "\n") };
-    ($($arg:tt)*) => { $crate::__klog!($crate::uart::level::INFO, true, $($arg)*) };
-}
-
-/// A kernel log line at debug level.
-#[macro_export]
-macro_rules! kdebug {
-    () => { $crate::__klog!($crate::uart::level::DEBUG, false, "\n") };
-    ($($arg:tt)*) => { $crate::__klog!($crate::uart::level::DEBUG, true, $($arg)*) };
-}
-
-/// Console output that is not a log line, no newline: printed at every
-/// level (the shell's command output, the panic report).
-#[macro_export]
-macro_rules! kconsole {
-    ($($arg:tt)*) => {{
-        $crate::uart::kernel_print(format_args!($($arg)*), false);
-    }};
-}
-
-/// [`kconsole!`] with a newline.
-#[macro_export]
-macro_rules! kconsoleln {
-    () => { $crate::kconsole!("\n") };
-    ($($arg:tt)*) => {{
-        $crate::uart::kernel_print(format_args!($($arg)*), true);
-    }};
+/// `args` straight to the wire if the UART lock is free now, else nothing:
+/// a report from interrupt context (`azos_wcet`'s bound violation), which
+/// must not spin on the lock.
+#[export_name = "azos_console_try_print"]
+pub fn try_print(args: fmt::Arguments<'_>) {
+    if let Some(_guard) = try_acquire() {
+        let _ = fmt::Write::write_fmt(&mut Uart, args);
+    }
 }
 
 // ---- IRQ-driven RX ----

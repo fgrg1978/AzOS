@@ -33,6 +33,8 @@
 
 #![no_std]
 
+pub mod log;
+
 use azos_rings::region::record::{self as rec, Layout, Ring, RingSpec, Writer, ENV_BYTES};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicPtr, Ordering};

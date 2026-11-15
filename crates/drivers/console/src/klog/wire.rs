@@ -40,7 +40,7 @@ pub const FLAG_PARTIAL: u8 = 1;
 /// The line was longer than [`MSG_BYTES`]: the message is its beginning.
 pub const FLAG_TRUNC: u8 = 2;
 
-/// Linux numbering, as `uart::level`.
+/// Linux numbering, as `azos_records::log::level`.
 pub const LEVEL_ERR: u8 = 3;
 /// See [`LEVEL_ERR`].
 pub const LEVEL_WARN: u8 = 4;

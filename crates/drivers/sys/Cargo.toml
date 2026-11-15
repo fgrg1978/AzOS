@@ -28,6 +28,7 @@ console-tx-sync = ["azos_console/console-tx-sync"]
 [dependencies]
 azos_console  = { workspace = true }
 azos_drv_base = { workspace = true }
+azos_records  = { workspace = true }
 azos_time     = { workspace = true }
 azos_wcet     = { workspace = true }
 azos_wdt      = { workspace = true }

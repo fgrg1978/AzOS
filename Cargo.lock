@@ -524,6 +524,7 @@ version = "0.1.0"
 dependencies = [
  "azos_console",
  "azos_drv_base",
+ "azos_records",
  "azos_time",
  "azos_wcet",
  "azos_wdt",
@@ -1416,9 +1417,9 @@ name = "azos_wcet"
 version = "0.1.0"
 dependencies = [
  "azos_arch",
- "azos_console",
  "azos_drv_base",
  "azos_limits",
+ "azos_records",
  "azos_sync",
  "azos_time",
 ]

@@ -402,15 +402,11 @@ pub fn wcet_end(point: u8, start: u64) -> u64 {
         let elapsed_us = cycles_to_us(elapsed);
         if elapsed_us > bound_us {
             WCET.violations[idx].fetch_add(1, Ordering::Relaxed);
-            // Non-blocking print: try_acquire avoids spinning in ISR context.
-            // Write directly to Uart (bypasses acquire) since we already hold the lock.
-            if let Some(_guard) = azos_console::uart::try_acquire() {
-                use core::fmt::Write;
-                let _ = writeln!(azos_console::Uart,
-                    "[WCET] VIOLATION: {} took {}µs > bound {}µs",
-                    name_of(point), elapsed_us, bound_us
-                );
-            }
+            // Non-blocking: interrupt context must not spin on the console lock.
+            azos_records::log::try_print(format_args!(
+                "[WCET] VIOLATION: {} took {}µs > bound {}µs\n",
+                name_of(point), elapsed_us, bound_us
+            ));
         }
     }
 
@@ -489,8 +485,8 @@ pub fn wcet_reset_all() {
 
 /// Print a WCET report table to UART.
 pub fn wcet_report() {
-    azos_console::kconsoleln!("[WCET] ── Execution Time Report ────────────────────────────────────");
-    azos_console::kconsoleln!("[WCET]  {:16} {:>10} {:>10} {:>10} {:>7} {:>6}",
+    azos_records::kconsoleln!("[WCET] ── Execution Time Report ────────────────────────────────────");
+    azos_records::kconsoleln!("[WCET]  {:16} {:>10} {:>10} {:>10} {:>7} {:>6}",
         "name", "min_us", "max_us", "avg_us", "count", "viol");
     for i in 0..WCET_MAX_POINTS {
         let count = WCET.count[i].load(Ordering::Relaxed);
@@ -505,10 +501,10 @@ pub fn wcet_report() {
         let max_us = cycles_to_us(max_c);
         let avg_us = cycles_to_us(avg_c);
 
-        azos_console::kconsoleln!("[WCET]  {:16} {:>10} {:>10} {:>10} {:>7} {:>6}",
+        azos_records::kconsoleln!("[WCET]  {:16} {:>10} {:>10} {:>10} {:>7} {:>6}",
             name_of(i as u8), min_us, max_us, avg_us, count, viol);
     }
-    azos_console::kconsoleln!("[WCET] ────────────────────────────────────────────────────────────");
+    azos_records::kconsoleln!("[WCET] ────────────────────────────────────────────────────────────");
 }
 
 /// Check all bounds and log any points that have recorded violations.
@@ -522,7 +518,7 @@ pub fn wcet_check_bounds() -> usize {
             let max_c  = WCET.max[i].load(Ordering::Relaxed);
             let max_us = cycles_to_us(max_c);
             let bound  = WCET_BOUNDS_US[i];
-            azos_console::kwarn!(
+            azos_records::kwarn!(
                 "[WCET] BOUND EXCEEDED: {} max={}µs bound={}µs violations={}",
                 name_of(i as u8), max_us, bound, viol
             );
@@ -628,8 +624,8 @@ pub fn jitter_report() {
         "timer_isr", "isr_to_act", "unused_2", "unused_3"
     ];
 
-    azos_console::kconsoleln!("[JITTER] ── Jitter Report ──────────────────────────────────────────");
-    azos_console::kconsoleln!("[JITTER]  {:12} {:>12} {:>12} {:>10}",
+    azos_records::kconsoleln!("[JITTER] ── Jitter Report ──────────────────────────────────────────");
+    azos_records::kconsoleln!("[JITTER]  {:12} {:>12} {:>12} {:>10}",
         "series", "min_ns", "max_ns", "samples");
 
     // Cycles per second, from the measurement rather than the timer clock —
@@ -652,8 +648,8 @@ pub fn jitter_report() {
         let min_ns = if freq > 0 { min_c.saturating_mul(NS_PER_SEC) / freq } else { 0 };
         let max_ns = if freq > 0 { max_c.saturating_mul(NS_PER_SEC) / freq } else { 0 };
 
-        azos_console::kconsoleln!("[JITTER]  {:12} {:>12} {:>12} {:>10}",
+        azos_records::kconsoleln!("[JITTER]  {:12} {:>12} {:>12} {:>10}",
             NAMES[i], min_ns, max_ns, count);
     }
-    azos_console::kconsoleln!("[JITTER] ────────────────────────────────────────────────────────────");
+    azos_records::kconsoleln!("[JITTER] ────────────────────────────────────────────────────────────");
 }
