@@ -159,10 +159,11 @@ tests/host/coreutils-tests/src/text_tools.rs	15
 tests/host/crypto-tests/src/dice.rs	5
 tests/host/crypto-tests/src/entropy_tests.rs	16
 tests/host/crypto-tests/src/hkdf_kat.rs	3
+tests/host/crypto-tests/src/keyset_tests.rs	18
 tests/host/crypto-tests/src/keystore_tests.rs	33
 tests/host/crypto-tests/src/lib.rs	1
 tests/host/crypto-tests/src/link_key_tests.rs	3
-tests/host/crypto-tests/src/sig_tests.rs	12
+tests/host/crypto-tests/src/sig_tests.rs	13
 tests/host/crypto-tests/tests/chachapoly_rfc8439.rs	5
 tests/host/crypto-tests/tests/hkdf_rfc5869.rs	2
 tests/host/crypto-tests/tests/kat_primitives.rs	2
@@ -424,7 +425,9 @@ tests/host/ota-tests/src/boot_trust_tests.rs	13
 tests/host/ota-tests/src/delta_tests.rs	11
 tests/host/ota-tests/src/lib.rs	69
 tests/host/ota-tests/src/release_key_tests.rs	3
-tests/host/ota-tests/src/update_tests.rs	38
+tests/host/ota-tests/src/stream_tests.rs	3
+tests/host/ota-tests/src/trust_tests.rs	16
+tests/host/ota-tests/src/update_tests.rs	39
 tests/host/ota-tests/src/wire.rs	6
 tests/host/ota-tests/tests/boot_floor_hardware.rs	1
 tests/host/ota-tests/tests/floor_without_slots.rs	1
