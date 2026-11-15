@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 920. Domains: 11.
+Options and choices: 921. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 883 | 245 | 37 | 0 |
-| robot | 916 | 281 | 4 | 32 |
-| industrial | 884 | 264 | 36 | 0 |
-| automotive | 883 | 267 | 37 | 0 |
-| firmware | 849 | 195 | 71 | 0 |
-| iot-hmi | 883 | 266 | 37 | 0 |
-| wearable | 849 | 206 | 71 | 0 |
-| gateway | 883 | 261 | 37 | 0 |
-| desktop | 883 | 276 | 37 | 0 |
-| server | 883 | 272 | 37 | 0 |
-| microvm | 883 | 229 | 37 | 0 |
+| generic | 884 | 245 | 37 | 0 |
+| robot | 917 | 282 | 4 | 32 |
+| industrial | 885 | 265 | 36 | 0 |
+| automotive | 884 | 267 | 37 | 0 |
+| firmware | 850 | 195 | 71 | 0 |
+| iot-hmi | 884 | 266 | 37 | 0 |
+| wearable | 850 | 206 | 71 | 0 |
+| gateway | 884 | 261 | 37 | 0 |
+| desktop | 884 | 276 | 37 | 0 |
+| server | 884 | 272 | 37 | 0 |
+| microvm | 884 | 229 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -1051,6 +1051,7 @@ On by default in exactly one domain, available in others:
 | `RT_BLOCK_IO_CHECK` | Panic when a real-time task enters the block layer | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RT_CONSOLE_WIRE_CHECK` | Panic when a real-time task waits for the console wire | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SEC_LOG` | Sealed security log: security records hash-chained and sealed | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `SEC_LOG_IMAGE` | Sealed security log: the full digest of each image a boot admits | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SEC_LOG_SEAL_FORWARD` | forward-only: print each seal on the console, local seal advisory | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● |
 | `SEC_LOG_SEAL_TPM_NV` | tpm-nv: a TPM 2.0 extend index and counter index | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
 | `WCET` | Per-function WCET telemetry (#\[wcet\] sites) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
