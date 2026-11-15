@@ -33,6 +33,7 @@ rt-mask32-canary = []
 rt-proxy-canary = []
 cbs-recount-canary = []
 rt-dl-cap-canary = []
+ipc-budget-canary = []
 
 # Own workspace root: not a member of the kernel workspace.
 [workspace]
