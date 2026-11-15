@@ -8,7 +8,7 @@ description = "Explainable decision records (Kconfig DECISION_RECORDS_DEV, DECIS
 
 [dependencies]
 azos_common = { workspace = true }
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_core", path = "../limits/core" }
 azos_records = { workspace = true, optional = true }
 azos_seclog = { workspace = true, optional = true }
 

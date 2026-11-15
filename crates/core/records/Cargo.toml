@@ -8,5 +8,5 @@ description = "The kernel's record substrate: the region the kernel log, the dec
 
 [dependencies]
 azos_rings  = { workspace = true }
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_core", path = "../limits/core" }
 azos_seclog = { workspace = true }

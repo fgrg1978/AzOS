@@ -13,8 +13,7 @@ azos_arch_api = { workspace = true }
 azos_common = { workspace = true }
 # The clock a kit driver bounds its waits by (`Timebase`, `azos_drvkit::Ticks`).
 azos_drvkit = { workspace = true }
-azos_limits = { workspace = true }
-
+azos_limits = { package = "azos_limits_core", path = "../limits/core" }
 [features]
 # Gate canary (tests/host/time-tests): a deadline is converted rounding down.
 deadline-floor-canary = []

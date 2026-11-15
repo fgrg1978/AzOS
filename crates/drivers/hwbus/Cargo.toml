@@ -8,7 +8,7 @@ publish = false
 build = "build.rs"
 
 [dependencies]
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }
 azos_hwbus_match = { workspace = true }
 
 [build-dependencies]
