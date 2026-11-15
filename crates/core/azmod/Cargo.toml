@@ -1,0 +1,35 @@
+[package]
+name = "azos_azmod"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = """
+Native driver modules (`.az`, Documentation/design/az-modules.md): the signed
+container, the kernel's verdict on it, and the ring-3 host's admission (the
+note, the kit ABI, imports against the kit's table only, the grants) and
+lifecycle (load, unload, replace) over the relocatable-module loader
+(`azos_lx_loader`). Pure logic, no_std, no allocation and no unsafe: the host
+owns the memory and the kernel makes text executable. Host-tested by
+tests/host/azmod-tests.
+"""
+
+[features]
+default = ["host"]
+# The ring-3 host's half (admission, placement, lifecycle). Without it only
+# the signed container and its verdict, what the kernel links.
+host = ["dep:azos_lx_loader", "dep:azos_drvkit"]
+# Host canaries, never in a real build (tests/host/azmod-tests):
+# an unload leaves the data region mapped;
+unload-keeps-data-canary = ["host"]
+# a replace unloads the running module before the new one is verified;
+replace-unloads-first-canary = ["host"]
+# an import is resolved by the host's own lookup without the kit table;
+import-any-canary = ["host"]
+# a module built for a newer kit major is admitted.
+kit-major-ignored-canary = ["host"]
+
+[dependencies]
+azos_crypto = { path = "../crypto", default-features = false }
+azos_lx_loader = { path = "../lx-loader", optional = true }
+azos_drvkit = { path = "../../drivers/kit", optional = true }
