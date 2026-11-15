@@ -3,7 +3,7 @@
 # tools/lint/task_place_lint.py ratchet: task creations pinned to a literal
 # CPU, per file (test code that pins on purpose). Counts may only go
 # down. Regenerate with --update-baseline.
-20	kernel/src/boot/sched.rs
+20	kernel/src/boot/sync/ktests/kmutex.rs
 2	kernel/src/drv_supervisor.rs
 8	kernel/src/ktest.rs
 5	kernel/src/lat_smoke.rs

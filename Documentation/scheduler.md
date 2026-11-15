@@ -204,7 +204,7 @@ Counted donation (`boost_step`, `return_step`, `boost_locked` in `crates/core/sc
 | fast IPC call | wait graph (`Edge::lend`) |
 | kernel mutex, PI futex | wait graph |
 
-Source: `crates/core/sync/src/waitgraph.rs`, `crates/core/sched-core/src/pi_attr.rs`, `crates/core/sync/src/kmutex.rs`, `crates/core/sync/src/pi_futex.rs`, `crates/core/sched/src/classes.rs` (`ClassPi`, `ClassPiInline`, `pi_prio`, `graph_floored`), `crates/core/sched/src/donation.rs`, `crates/core/sched/src/scheduler/donation.rs`, `crates/core/ipc/src/fastcall.rs`, `kernel/src/boot/sched.rs` (`register_sched`), `crates/fs/src/fat32.rs`, `config/kernel/Kconfig.sync` (`PI_MAX_DEPTH`, `FUTEX_PI`).
+Source: `crates/core/sync/src/waitgraph.rs`, `crates/core/sched-core/src/pi_attr.rs`, `crates/core/sync/src/kmutex.rs`, `crates/core/sync/src/pi_futex.rs`, `crates/core/sched/src/classes.rs` (`ClassPi`, `ClassPiInline`, `pi_prio`, `graph_floored`), `crates/core/sched/src/donation.rs`, `crates/core/sched/src/scheduler/donation.rs`, `crates/core/ipc/src/fastcall.rs`, `kernel/src/boot/sync/mod.rs` (`register_sched`), `crates/fs/src/fat32.rs`, `config/kernel/Kconfig.sync` (`PI_MAX_DEPTH`, `FUTEX_PI`).
 
 ## CPU topology
 

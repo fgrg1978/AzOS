@@ -245,7 +245,7 @@ durable flight-recorder record that waits for the medium (an e-stop, the
 release nonce floor, a decision refusal: pushed by a `*_durable` call and not
 yet covered by an `Ok` fsync). The kernel registers one source
 (`queue::set_rt_class_source`, `block_request_serves_record` in
-`kernel/src/boot/sched.rs`) that answers for two cases: the flush that carries the record
+`kernel/src/boot/rt/mod.rs`) that answers for two cases: the flush that carries the record
 (`logger::rt_request_class_now`: the log flusher's pass, or a non-real-time
 `*_durable` caller's own flush, in whatever Domain's context) and, while such a
 record is pending, a write-back
@@ -599,7 +599,7 @@ directory entry durable, and is freed into the next epoch (`defer_free`,
 `release_held`).
 
 Source: `crates/fs/src/fat32.rs`, `crates/fs/src/bcache.rs`,
-`crates/drivers/block/src/blkdev.rs`, `kernel/src/boot/sched.rs`,
+`crates/drivers/block/src/blkdev.rs`, `kernel/src/boot/rt/mod.rs`,
 `config/limits/Kconfig.limits`.
 
 ## The page-cache path

@@ -662,7 +662,7 @@ block host and `cap_seed` both decode it with
 `azos_drv_api::block::partition_of_badge`, which the block class owns.
 
 The hooks the store calls out through are installed once at boot
-(`kernel/src/boot/sched.rs`): the kernel-memory charge, the move and sweep
+(`kernel/src/boot/caps/mod.rs`, `kernel/src/boot/ipc/mod.rs`): the kernel-memory charge, the move and sweep
 notices for memory objects, and the capability event for ports. Each is one
 load and an indirect call, as before the split.
 

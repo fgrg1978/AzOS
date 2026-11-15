@@ -4,7 +4,7 @@
 //! it at a SAFE STOP. A probe task drives wheel 0 at 30 % through the `Motor`
 //! interface's `speed` path (`motor_host::wheel_speed`: the effect gate, the
 //! motor layer, the commander note; the call and an io_ring `OP_CALL` both
-//! end there), and returns; its exit hook (`kernel/src/boot/sched.rs`) must
+//! end there), and returns; its exit hook (`kernel/src/boot/sched/exit.rs`) must
 //! take the wheel and have the motor layer confirm duty 0. A command that
 //! skipped that path names no commander, and the test reports `not ok`. The hook also writes the
 //! `SAFETY_ESTOP` / action 14 record and its `[MOTOR] commander ... SAFE

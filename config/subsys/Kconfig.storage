@@ -14,7 +14,7 @@ config IORING_WORKER
     bool "io_ring worker: runs a real-time submitter's file entries outside the RT band"
     default y
     help
-      kernel/src/boot/sched.rs `ioring-wk`, crates/core/ipc/src/io_ring.rs
+      kernel/src/boot/ipc/mod.rs `ioring-wk`, crates/core/ipc/src/io_ring.rs
       `io_ring_worker_pass`. Owner rule: a real-time task only enqueues and
       never reaches the block layer. A submit (or SQ poller) pass of an RT
       task stops at its first OP_FILE_READ, OP_FILE_WRITE or OP_FSYNC and

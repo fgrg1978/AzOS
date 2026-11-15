@@ -116,7 +116,7 @@ config FS_WRITEBACK_PRIORITY
     range 12 30
     default 20
     help
-      kernel/src/boot/sched.rs, `fs-wb`: the task that writes the FAT32
+      kernel/src/boot/fs/mod.rs, `fs-wb`: the task that writes the FAT32
       cache's dirty lines back by age and watermark. Never real-time (owner
       rule: an RT task never does block I/O); below the log flusher (12) so
       durable records go first.
@@ -129,7 +129,7 @@ config LOG_FLUSHER_PRIORITY
     range 12 30
     default 12
     help
-      kernel/src/boot/sched.rs, `log-flush`: the kernel task that writes
+      kernel/src/boot/sched/kthreads.rs, `log-flush`: the kernel task that writes
       the flight recorder's ring to disk and runs the block I/O that
       real-time tasks hand it (owner rule: an RT task never does block
       I/O). Woken by every flush request; an RT task's `*_durable` record
@@ -295,7 +295,7 @@ config TASK_SYS_WDT_PLACE
     default "general"
     help
       The system watchdog task (canaries and timer liveness,
-      kernel/src/boot/sched.rs). Default `general`: the first CPU outside
+      kernel/src/boot/sched/kthreads.rs). Default `general`: the first CPU outside
       the real-time cluster, where its only other residents are the behavior
       tasks below it in priority.
 

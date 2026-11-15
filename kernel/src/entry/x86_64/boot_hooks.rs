@@ -1350,7 +1350,7 @@ pub fn install_resume() {
     crate::entry::x86_64::resume::install();
 }
 
-/// ktest `user_visible_state_is_set_on_every_cpu` (`boot/sched.rs`): the
+/// ktest `user_visible_state_is_set_on_every_cpu` (`boot/sched/ktests/user_state.rs`): the
 /// state [`user_visible_state_wrong`] reads, by its `bad` index.
 #[cfg(feature = "ktest")]
 pub(crate) const USER_STATE: &[&str] = &["LDTR", "FS/GS selectors", "IA32_FS_BASE", "IA32_TSC_AUX", "CR4.MCE"];

@@ -139,7 +139,7 @@ Source: `tools/lint/lx_license_lint.py` (T1 to T5, A1).
 |---|---|---|
 | The module window: the Kconfig range, the fixed no-replace flag on `SYS_MO_MAP` for a task that holds a live module token, the break kept below it, the window check in `DOMAIN_MODULE_MAP_X`, and the loader's planner | `crates/core/sched/src/process.rs`, `crates/core/syscall/src/module_window.rs`, `crates/core/lx-loader/src/window.rs`, `lxsrv` | `tests/host/syscall-tests`, `tests/host/lx-loader-tests` |
 | The instruction rewriter: the riscv64 `sstatus` rewrites and the aarch64 `SP_EL0`/`TPIDR_EL1`/`TPIDR_EL2` rewrites, with a refusal for anything else privileged | `crates/core/lx-loader/src/riscv64.rs`, `crates/core/lx-loader/src/aarch64.rs` | `tests/host/lx-loader-tests`, over the built filesystem set |
-| `TPIDR_EL0` saved and restored per task for every task (a native relibc task writes it too) | `crates/core/sched/src/fp.rs` | ktests in `kernel/src/boot/sched.rs` |
+| `TPIDR_EL0` saved and restored per task for every task (a native relibc task writes it too) | `crates/core/sched/src/fp.rs` | ktests in `kernel/src/boot/sched/ktests/` |
 | Interrupt lines: `request_irq`, `request_threaded_irq`, `free_irq`, `enable_irq` and `disable_irq` over the kernel's mask-until-ACK line, with thread functions on their own tasks; the `irqsave` family over the emulated interrupt flag | `crates/drivers/lx/emul/src/irq.rs`, `crates/drivers/lx/emul/src/lock.rs` | the crate's unit tests |
 | The preemption count, the spinlock calls that raise it, the CPU number, and `current` as a word per task, installed at each task switch through the server's `CurrentOps` | `crates/drivers/lx/emul/src/percpu.rs` | the crate's unit tests |
 
