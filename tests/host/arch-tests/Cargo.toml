@@ -9,6 +9,9 @@ description = "Host-side tests for the pure parts of arch/riscv and arch/aarch64
 # Run with:  cd tests/host/arch-tests && cargo test --release
 
 [features]
+# `arch/aarch64/src/ext/callee_saved.rs`: the switch context grows the dead
+# `d8..d15` words back; `the_switch_context_keeps_no_fp_words` must fail.
+switch-fp-words-canary = []
 # Mirrors azos_hyp_mon's (its EL2 code is pulled in): the HCRX write is skipped.
 hyp-hcrx-skip-canary = []
 # `crates/core/hyp-mon/src/arch/ptcheck.rs` (pulled in by path) reads them;

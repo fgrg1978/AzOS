@@ -326,6 +326,23 @@ mod aarch64_wfxt;
 #[path = "../../../../arch/aarch64/src/ext/tlbi_range.rs"]
 mod aarch64_tlbi_range;
 
+// The aarch64 switch context's callee-saved words: eleven integers, no FP.
+// Canary: `--features switch-fp-words-canary`.
+#[allow(dead_code)]
+#[path = "../../../../arch/aarch64/src/ext/callee_saved.rs"]
+mod aarch64_callee_saved;
+
+#[cfg(test)]
+mod switch_ctx {
+    use super::aarch64_callee_saved::{CalleeSaved, CALLEE_SAVED_BYTES};
+
+    #[test]
+    fn the_switch_context_keeps_no_fp_words() {
+        assert_eq!(core::mem::size_of::<CalleeSaved>(), CALLEE_SAVED_BYTES);
+        assert_eq!(core::mem::align_of::<CalleeSaved>(), 8);
+    }
+}
+
 // The x86_64 CPUID decoding, for the same reason: a bit index off by one
 // reports the neighbouring extension, and a vector extension read without
 // its XCR0 state is one the OS can never enable. `read_cpuid()` answers all

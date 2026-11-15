@@ -19,12 +19,16 @@ pub struct CalleeSaved {
     pub x27: u64,
     pub x28: u64,
     pub x29: u64,
+    /// `d8..d15`, the old context's dead FP words (canary only).
+    #[cfg(feature = "switch-fp-words-canary")]
+    pub d8_d15: [u64; 8],
 }
 
 /// Bytes of the switch context's callee-saved words: eleven integer
 /// registers and nothing else.
 pub const CALLEE_SAVED_BYTES: usize = 11 * 8;
 
+#[cfg(not(feature = "switch-fp-words-canary"))]
 const _: () = assert!(core::mem::size_of::<CalleeSaved>() == CALLEE_SAVED_BYTES);
 
 // `context_switch.S` moves x19..x28 with `stp`/`ldp`, one instruction per

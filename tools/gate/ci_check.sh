@@ -15194,6 +15194,7 @@ host_job host_canary_row "tlbi: no ceiling canary" arch-tests tlbi-no-ceiling-ca
 # the VisionFive 2's U74 harts take QEMU virt's odd contexts.
 host_job host_canary_row "plic: context map dropped canary" arch-tests plic-context-map-canary \
     the_vf2_map_gives_the_u74_harts_even_contexts
+host_job host_canary_row "switch ctx: dead FP words canary" arch-tests switch-fp-words-canary the_switch_context_keeps_no_fp_words
 host_job host_canary_row "module map: reclaim held off canary" syscall-tests exec-reclaim-canary module_map_x_waits_out_a_store_in_flight
 host_job host_canary_row "vdso: cpu time of the last CPU canary" syscall-tests vdso-8cpu-canary tick_interval_covers_every_cpu
 host_job host_canary_row "munmap: stack batch canary" syscall-tests unmap-stack-batch-canary a_release_unmaps_a_region_with_one_shootdown_per_batch

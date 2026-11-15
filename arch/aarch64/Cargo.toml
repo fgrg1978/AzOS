@@ -38,6 +38,9 @@ azos_limits       = { workspace = true }
 bitflags          = { workspace = true }
 
 [features]
+# Gate canary, never in a real build: `CalleeSaved` carries the eight dead
+# `d8..d15` words again (+64 bytes per task), so `the_switch_context_keeps_no_fp_words` must fail.
+switch-fp-words-canary = []
 # Canary hook for the ITS acceptance test (see
 # `arch/aarch64/src/irq/its.rs`'s `ItsDriver::map_vector`): skips the
 # `MAPTI` command a real mapping would issue, so a PCI device's MSI-X

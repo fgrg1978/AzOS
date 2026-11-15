@@ -97,6 +97,10 @@ global_asm!(
 #[cfg(target_arch = "aarch64")]
 const _: () = assert!(azos_mm::kstack::WINDOW_NEG_TAG < 1 << 24);
 
+// The aarch64 switch context: ra, sp, x19..x29, pc, tp (15 words), no FP.
+#[cfg(target_arch = "aarch64")]
+const _: () = assert!(core::mem::size_of::<azos_sched::task::TaskContext>() == 120);
+
 // Context switch asm — Phase 3 (context switch + scheduler on aarch64).
 // Same B2-01 shape as the two blocks above: every offset read off the real
 // `azos_sched::task::TaskContext` / `Task` structs via `offset_of!`,
