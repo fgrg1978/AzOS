@@ -2,7 +2,7 @@
 
 Changes to the ABI crate (`crates/core/abi`), in the format of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no tagged
-releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 7 and
+releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 8 and
 `IO_RING_VERSION` (`crates/core/abi/src/io_ring.rs`) is 6. The tree-wide
 changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
@@ -86,6 +86,21 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Changed
 
+- `DOMAIN_WAIT`, `DOMAIN_SUP_GIVE_UP` and `SYS_SCHEDCTL` take a handle, never
+  a task id. `DOMAIN_WAIT` on a child's `Cap<Domain>` (`READ`) reaps that
+  child only, also after its Domain has ended; on `DOMAIN_SELF` it reaps
+  whichever child ended first (an adopted orphan, which no handle names,
+  included). Its one word is the time to wait (`w1..w3` 0, else `Invalid`);
+  it answers the child's task id (a name, as `SYS_GETPID`'s) with the
+  `exit_note::ExitNote` word in the first reply word, `TimedOut` for a child
+  that has not ended, and no longer takes a task id or a status pointer. `DOMAIN_SUP_GIVE_UP`'s `w0` is the dead
+  child's `Cap<Domain>` (`WRITE`). `SYS_SCHEDCTL`'s `a0` is 0 (the caller) or
+  a `Cap<Thread>` / `Cap<Domain>` with `WRITE`; a handle that names another
+  task than the caller is `Refused`, a word of another type `CapKind`.
+  `DOMAIN_CHILD_CAP` also gives the parent a handle to an ended child that
+  waits to be reaped (the Linux personality's `wait4` of a forked child); a
+  live child's handle is still minted once. `ABI_VERSION` 8: a program built
+  against 7 passes `DOMAIN_WAIT` a task id and a status pointer.
 - `ABI_VERSION` 7, `IO_RING_VERSION` 6: words no call reads are refused, and
   a decoder keeps what it does not name. The version is compared for
   equality, so a 6 image, which may leave those words set, is refused rather

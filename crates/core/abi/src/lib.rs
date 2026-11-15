@@ -94,7 +94,10 @@ pub mod vdso;
 /// deadline and clock; a sent badge; a handle word past 32 bits), answers
 /// `TimedOut` from `DOMAIN_WAIT` for a child not yet ended, moves
 /// `DOMAIN_CHILD_CAP` and `DOMAIN_SUP_GIVE_UP` to `CLASS_ADMIN`, and decodes
-/// every exit note and stat record (`Other`). It versions the
+/// every exit note and stat record (`Other`). Version 8 takes a handle where
+/// a task id was: `DOMAIN_WAIT` on a child's `Cap<Domain>` (or `DOMAIN_SELF`
+/// for any child) with the note in its reply word, `DOMAIN_SUP_GIVE_UP`'s
+/// `w0` and `SYS_SCHEDCTL`'s `a0`. It versions the
 /// syscall surface; the result codes are versioned by
 /// `error::STATUS_VERSION` alone. Three places read it, and a mismatch is
 /// refused at each:
@@ -108,7 +111,7 @@ pub mod vdso;
 ///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` compares it with
 ///    the version the program was built against.
 ///  * **`RobotInfo`.** The firmware version in `types::RobotInfo`.
-pub const ABI_VERSION: u32 = 7;
+pub const ABI_VERSION: u32 = 8;
 
 /// The note type of the `.note.azos.abi` ELF note (name `AZOS`).
 pub const ABI_NOTE_TYPE: u32 = 1;

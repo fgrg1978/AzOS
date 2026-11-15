@@ -745,8 +745,8 @@ mod abi_version_tests {
     use azos_abi::ABI_VERSION;
 
     #[test]
-    fn abi_version_is_v5() {
-        assert_eq!(ABI_VERSION, 7);
+    fn abi_version_is_v8() {
+        assert_eq!(ABI_VERSION, 8);
     }
 
     /// The vDSO word sits after the layout version, 4-aligned, inside the
