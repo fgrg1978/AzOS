@@ -378,6 +378,15 @@ fn pledge_sink(p: &azos_decision::ProvenanceRecord) {
     }
 }
 
+/// The durable sink is process-wide and the tests run in parallel: it is
+/// installed once and stays, and a test reads only the receipts of the tids it
+/// made (`fresh_tid`), so a sibling can neither swap the sink out from under a
+/// test nor clear what it recorded.
+fn record_durable_pledges() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| azos_decision::set_durable_sink(pledge_sink));
+}
+
 /// **The durable bucket is the Domain's.** Threads of one Domain, each refused
 /// the same call over and over, share one burst of durable `Deny` receipts: the
 /// count does not grow with the number of tids.
@@ -386,8 +395,7 @@ fn pledge_sink(p: &azos_decision::ProvenanceRecord) {
 #[test]
 fn threads_of_one_domain_share_the_pledge_refusal_burst() {
     reset();
-    azos_decision::set_durable_sink(pledge_sink);
-    DURABLE_PLEDGES.lock().unwrap().clear();
+    record_durable_pledges();
     let k = domain::create().unwrap();
     assert_eq!(domain::pledge_narrow(k, BLOCK_WAKE), Ok(BLOCK_WAKE | PLEDGE_ALWAYS));
     let tids: Vec<u32> = (0..4).map(|_| fresh_tid()).collect();
@@ -398,7 +406,6 @@ fn threads_of_one_domain_share_the_pledge_refusal_burst() {
         }
     }
     let denies = DURABLE_PLEDGES.lock().unwrap().iter().filter(|r| r.0 == Verdict::Deny as u8 && tids.contains(&r.1)).count() as u64;
-    azos_decision::set_durable_sink(|_| {});
     assert!(denies <= azos_decision::DENY_DURABLE_BURST, "{denies} durable denials for one Domain: the bucket was per task");
 }
 
@@ -410,8 +417,7 @@ fn threads_of_one_domain_share_the_pledge_refusal_burst() {
 #[test]
 fn the_first_refusal_of_a_new_bit_is_durable_after_a_flood() {
     reset();
-    azos_decision::set_durable_sink(pledge_sink);
-    DURABLE_PLEDGES.lock().unwrap().clear();
+    record_durable_pledges();
     let k = domain::create().unwrap();
     assert_eq!(domain::pledge_narrow(k, BLOCK_WAKE), Ok(BLOCK_WAKE | PLEDGE_ALWAYS));
     let t = fresh_tid();
@@ -421,6 +427,5 @@ fn the_first_refusal_of_a_new_bit_is_durable_after_a_flood() {
     let other = 8 + CLASS_NET;
     assert!(!domain::admit(k, t, 0, other));
     let refuses = DURABLE_PLEDGES.lock().unwrap().iter().filter(|r| r.0 == Verdict::Refuse as u8 && r.1 == t).count();
-    azos_decision::set_durable_sink(|_| {});
     assert_eq!(refuses, 2, "the first refusal of each of two bits is durable");
 }
