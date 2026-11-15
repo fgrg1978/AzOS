@@ -329,10 +329,23 @@ pub fn wake_fast_ipc_server(server_tid: u32) {
 /// deliberately leaves the wake stamp untouched.
 pub fn wake_fast_ipc_client_tid(caller_tid: u32, handle: u64) {
     // IPC hand-off: the replying server goes back to accept.
-    scheduler::wake_task_by_tid_ipc(
-        caller_tid,
-        &|r| matches!(r, WaitReason::FastIpcClient(h) if *h == handle),
-    );
+    scheduler::wake_task_by_tid_ipc(caller_tid, &|r| client_waits_on(r, handle));
+}
+
+/// Is `r` the wait of the client of exchange `handle`? Its own reply wait, or,
+/// for a kernel caller that bounds its wait by the call's deadline
+/// (`azos_syscall::kcall`), the timer it sleeps on: that task is in one call at
+/// a time, and a wake that lands in a later timed sleep is a spurious wake
+/// there, which every `Timer` sleeper re-tests against the clock
+/// ([`wake_port_timed_waiter`]). Canary `call-timed-wake-canary`: a reply wakes
+/// only the untimed wait, and the timed caller sleeps to its deadline.
+#[inline(always)]
+pub fn client_waits_on(r: &WaitReason, handle: u64) -> bool {
+    match r {
+        WaitReason::FastIpcClient(h) => *h == handle,
+        WaitReason::Timer(_) => !cfg!(feature = "call-timed-wake-canary"),
+        _ => false,
+    }
 }
 
 /// Wake one registered waiter of an event port, addressed by its TID.

@@ -869,8 +869,8 @@ mod tests {
         let log = with_log(|| { wait::wake_fast_ipc_client_tid(9, 3); scheduler::log() });
         let (tid, accepts) = only_by_tid(&log);
         assert_eq!(tid, 9, "must address the client TID, not the slot");
-        assert_eq!(accepts, vec![WaitReason::FastIpcClient(3)],
-                   "must not accept FastIpcClient(4) — wrong slot is a mismatch");
+        assert_eq!(accepts, vec![WaitReason::Timer(1234), WaitReason::FastIpcClient(3)],
+                   "must not accept FastIpcClient(4) — wrong slot is a mismatch; a timer is the wait of a caller bounded by its deadline");
     }
 
     #[test]
@@ -882,7 +882,7 @@ mod tests {
             ("client", with_log(|| { wait::wake_fast_ipc_client_tid(9, 3); scheduler::log() })),
         ] {
             let (_, accepts) = only_by_tid(&log);
-            assert_eq!(accepts.len(), 1, "{label}: predicate must be exact");
+            assert_eq!(accepts.len(), if label == "client" { 2 } else { 1 }, "{label}: predicate must be exact");
             assert!(!accepts.contains(&WaitReason::None),
                     "{label}: must never accept WaitReason::None");
             assert!(!accepts.contains(&WaitReason::WaitQueue),

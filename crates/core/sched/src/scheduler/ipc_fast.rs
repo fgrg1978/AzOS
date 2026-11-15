@@ -94,7 +94,7 @@ pub fn fast_ipc_call_handoff(server_tid: u32, handle: u64) {
 pub fn fast_ipc_reply_handoff(caller_tid: u32, handle: u64, server_tid: u32) {
     ipc_wake_then_block(
         caller_tid,
-        &|r| matches!(r, WaitReason::FastIpcClient(h) if *h == handle),
+        &|r| crate::wait::client_waits_on(r, handle),
         WaitReason::FastIpcServer(server_tid),
     );
 }
