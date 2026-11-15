@@ -16748,7 +16748,7 @@ host_job host_canary_row "elf: fill without memory canary (host)" sched-wake-tes
 # (note type 1) is refused by name. `abi-pre-v1-loaded-canary` reads its note
 # as one of this ABI's.
 host_job host_canary_row "elf: pre-freeze image loaded canary (host)" sched-wake-tests abi-pre-v1-loaded-canary \
-    a_pre_freeze_image_is_refused
+    pre_freeze_images_are_refused
 # QoS timer tolerance: `qos-rt-slack-canary` gives the stop, deadline and
 # real-time classes the fair class's timer slack: the policy test in
 # sched-policy-tests (`sc::timer_slack_us`) must fail. Its in-kernel twin is

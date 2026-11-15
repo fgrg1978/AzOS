@@ -173,7 +173,7 @@ fn the_abi_note_and_the_stack_request_are_read_from_the_headers() {
 ///
 /// **Canary.** `abi-pre-v1-loaded-canary`: its note is read as this ABI's.
 #[test]
-fn a_pre_freeze_image_is_refused() {
+fn pre_freeze_images_are_refused() {
     let m = EM_AARCH64;
     for n in [ABI.to_word(), 1, 10] {
         let mut img = image(m, 0x20_0000, &[(PT_LOAD, RX, 0x1000, 0x20_0000, 0x100, 0x100), (PT_NOTE, R, 0x1800, 0, 24, 24)], 0x2000);

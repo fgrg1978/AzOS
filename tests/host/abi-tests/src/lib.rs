@@ -868,7 +868,7 @@ mod sensor_sample_tests {
 
     /// The per-task page keeps `acq_ns` in the slot after the payload.
     #[test]
-    fn the_task_page_holds_acq_ns_in_its_slot() {
+    fn acq_ns_sits_in_the_slot() {
         assert_eq!(VDSO_TASK_VERSION, 1);
         assert_eq!(VTP_VERSION, 4);
         assert_eq!(VTP_SENSOR_ACQ_NS, 48);
