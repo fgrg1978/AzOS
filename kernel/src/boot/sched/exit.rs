@@ -168,10 +168,10 @@ pub(super) fn task_release_all_resources(tid: u32) {
             kprintln!("[FS] reclaimed {} fd(s) from task {}", freed, tid);
         }
     }
-    // Dead client: a Linux module server's
+    // Dead client: a module host's (Linux or `.az`)
     // unused verification tokens go with it instead of holding a slot until
     // some later grant evicts them.
-    #[cfg(feature = "lx-server")]
+    #[cfg(any(feature = "lx-server", feature = "az-modules"))]
     {
         let tokens = azos_syscall::module_ops::module_tokens_release(tid);
         if tokens > 0 {
