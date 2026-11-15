@@ -17,12 +17,13 @@ crates/core/abi/src/cap.rs	4
 crates/core/abi/src/error.rs	1
 crates/core/actuation/src/logger.rs	3
 crates/core/azos-config/src/lib.rs	9
+crates/core/caps/src/cap.rs	18
+crates/core/caps/src/objref.rs	6
 crates/core/decision/src/deny.rs	7
 crates/core/decision/src/prov.rs	6
 crates/core/decision/src/query.rs	2
 crates/core/idl-macros/src/tests.rs	14
 crates/core/idl/tests/roundtrip.rs	17
-crates/core/ipc/src/cap.rs	18
 crates/core/ipc/src/cap_seed.rs	13
 crates/core/ipc/src/endpoint.rs	49
 crates/core/ipc/src/ep_queue.rs	72
@@ -30,7 +31,6 @@ crates/core/ipc/src/inspect_region.rs	5
 crates/core/ipc/src/io_ring.rs	84
 crates/core/ipc/src/irq_bind.rs	29
 crates/core/ipc/src/kregion.rs	6
-crates/core/ipc/src/objref.rs	6
 crates/core/ipc/src/port.rs	48
 crates/core/libsys-macros/src/tests.rs	3
 crates/core/mm/src/memobj.rs	82
@@ -75,7 +75,7 @@ tests/host/actuation-tests/src/decision_sink.rs	4
 tests/host/actuation-tests/src/envelope.rs	17
 tests/host/actuation-tests/src/estop_ingress_tests.rs	63
 tests/host/actuation-tests/src/estop_refusal.rs	1
-tests/host/actuation-tests/src/ext_conformance.rs	5
+tests/host/actuation-tests/src/ext_conformance.rs	6
 tests/host/actuation-tests/src/freshness_tests.rs	12
 tests/host/actuation-tests/src/held.rs	8
 tests/host/actuation-tests/src/irreversible.rs	12
@@ -95,6 +95,7 @@ tests/host/arch-api-tests/src/bbm.rs	10
 tests/host/arch-api-tests/src/cpu_power.rs	7
 tests/host/arch-api-tests/src/idle_deep.rs	10
 tests/host/arch-api-tests/src/ioport.rs	4
+tests/host/arch-api-tests/src/lazy_fp.rs	12
 tests/host/arch-api-tests/src/lib.rs	110
 tests/host/arch-api-tests/src/pmu.rs	19
 tests/host/arch-api-tests/src/suspend.rs	5
@@ -111,7 +112,7 @@ tests/host/arch-tests/src/hv_arm.rs	27
 tests/host/arch-tests/src/hv_rv.rs	62
 tests/host/arch-tests/src/idle_deep.rs	9
 tests/host/arch-tests/src/idle_x86.rs	11
-tests/host/arch-tests/src/lib.rs	35
+tests/host/arch-tests/src/lib.rs	40
 tests/host/arch-tests/src/mmio_width.rs	2
 tests/host/arch-tests/src/pac_keys.rs	12
 tests/host/arch-tests/src/pgsz.rs	13
@@ -134,6 +135,7 @@ tests/host/behavior-tests/src/motor_stop_latch.rs	9
 tests/host/behavior-tests/src/operator_key_source.rs	3
 tests/host/behavior-tests/src/robot_sensor_tests.rs	3
 tests/host/behavior-tests/src/telemetry_ring.rs	5
+tests/host/board-tests/src/lib.rs	7
 tests/host/bytepipe-tests/src/lib.rs	1
 tests/host/cap-tests/src/b3.rs	13
 tests/host/cap-tests/src/b4.rs	5
@@ -178,6 +180,7 @@ tests/host/decisions-tests/src/compat.rs	4
 tests/host/decisions-tests/src/lib.rs	32
 tests/host/decisions-tests/src/receipt.rs	6
 tests/host/decisions-tests/src/seclog.rs	18
+tests/host/devhost-tests/src/lib.rs	9
 tests/host/devif-tests/tests/block_request.rs	4
 tests/host/devif-tests/tests/buzzer.rs	4
 tests/host/devif-tests/tests/call_slot.rs	14
@@ -234,7 +237,7 @@ tests/host/drivers-tests/src/stop_hold_tests.rs	6
 tests/host/drivers-tests/src/virtio_proto_tests.rs	9
 tests/host/drivers-tests/src/virtio_rng_tests.rs	3
 tests/host/drivers-tests/src/wdt_tests.rs	5
-tests/host/drv-api-tests/src/lib.rs	9
+tests/host/drv-api-tests/src/lib.rs	11
 tests/host/dtb-tests/src/lib.rs	114
 tests/host/energy-tests/src/apply.rs	7
 tests/host/energy-tests/src/assertion.rs	7
@@ -275,6 +278,7 @@ tests/host/fs-tests/src/capdir.rs	10
 tests/host/fs-tests/src/crash_dump.rs	2
 tests/host/fs-tests/src/dir_claim.rs	5
 tests/host/fs-tests/src/dir_cursor.rs	1
+tests/host/fs-tests/src/durability_table.rs	10
 tests/host/fs-tests/src/endpoint_fs.rs	11
 tests/host/fs-tests/src/envelope_delete.rs	5
 tests/host/fs-tests/src/fat_lows.rs	6
@@ -342,6 +346,7 @@ tests/host/ipc-fast-tests/src/rights.rs	2
 tests/host/ipc-tests/src/lib.rs	3
 tests/host/ipc-tests/src/refcount_wrap.rs	2
 tests/host/ipc-tests/tests/pipe_ends.rs	15
+tests/host/irq-tests/src/lib.rs	8
 tests/host/kaslr-tests/src/elf.rs	5
 tests/host/kaslr-tests/src/lib.rs	37
 tests/host/latch-proof/src/bounded.rs	8
@@ -431,6 +436,7 @@ tests/host/ota-tests/src/release_key_tests.rs	3
 tests/host/ota-tests/src/stream_tests.rs	3
 tests/host/ota-tests/src/trust_tests.rs	16
 tests/host/ota-tests/src/update_tests.rs	39
+tests/host/ota-tests/src/vfs_store_tests.rs	4
 tests/host/ota-tests/src/wire.rs	6
 tests/host/ota-tests/tests/boot_floor_hardware.rs	1
 tests/host/ota-tests/tests/floor_without_slots.rs	1
@@ -447,7 +453,7 @@ tests/host/pci-tests/src/msix_program_test.rs	18
 tests/host/pci-tests/src/rp1_test.rs	2
 tests/host/pci-tests/src/soc_host.rs	21
 tests/host/pci-tests/src/tree_test.rs	6
-tests/host/pci-tests/src/virtio_pci_test.rs	20
+tests/host/pci-tests/src/virtio_pci_test.rs	21
 tests/host/pci-tests/src/window_test.rs	12
 tests/host/percpu-tests/src/lib.rs	18
 tests/host/personality-tests/src/lib.rs	6
@@ -507,6 +513,7 @@ tests/host/sched-policy-tests/src/lib.rs	91
 tests/host/sched-policy-tests/src/nohz.rs	12
 tests/host/sched-policy-tests/src/row_gate_tests.rs	4
 tests/host/sched-policy-tests/src/rt_exactness.rs	10
+tests/host/sched-policy-tests/src/task_hooks_tests.rs	2
 tests/host/sched-policy-tests/src/topo.rs	29
 tests/host/sched-policy-tests/tests/percpu_window.rs	17
 tests/host/sched-wake-tests/src/call_park_tests.rs	2
@@ -568,6 +575,7 @@ tests/host/sync-tests/src/qsbr_cpuid.rs	1
 tests/host/sync-tests/tests/kmutex_deadlock.rs	1
 tests/host/sync-tests/tests/pi_futex_graph.rs	9
 tests/host/sync-tests/tests/pi_owner_names.rs	6
+tests/host/sync-tests/tests/wait_seam.rs	2
 tests/host/sync-tests/tests/waitgraph_heaps.rs	2
 tests/host/syscall-tests/src/aspace_life.rs	4
 tests/host/syscall-tests/src/authority_guards.rs	4
@@ -579,6 +587,7 @@ tests/host/syscall-tests/src/cap_denial_record.rs	10
 tests/host/syscall-tests/src/clock_guards.rs	9
 tests/host/syscall-tests/src/connect_guards.rs	4
 tests/host/syscall-tests/src/demand_paging.rs	10
+tests/host/syscall-tests/src/devhost_denial_tests.rs	1
 tests/host/syscall-tests/src/device_guards.rs	21
 tests/host/syscall-tests/src/dispatch_table.rs	2
 tests/host/syscall-tests/src/display_guards.rs	3
@@ -669,6 +678,7 @@ tests/host/tftp-tests/src/lib.rs	12
 tests/host/thermal-tests/src/fan.rs	16
 tests/host/thermal-tests/src/lib.rs	144
 tests/host/thermal-tests/src/x86_pc.rs	26
+tests/host/time-tests/src/lib.rs	5
 tests/host/tls-tests/tests/data.rs	8
 tests/host/tls-tests/tests/installer.rs	3
 tests/host/tls-tests/tests/remote.rs	10
