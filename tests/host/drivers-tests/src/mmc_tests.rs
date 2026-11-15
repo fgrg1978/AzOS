@@ -58,6 +58,8 @@ const ERR_DATA_CRC: u32 = 1 << 21;
 const ERR_ADMA: u32 = 1 << 25;
 
 const CARD_SECTORS: usize = 8192;
+/// A 48-bit command and its 48-bit response at the 400 kHz identification clock.
+const CMD_BUS_US: u64 = 250;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Fault {
@@ -195,6 +197,7 @@ impl Inner {
         let trnmod = self.get16(R_TRNMOD);
         let blkcnt = self.get16(R_BLKCNT);
         self.cmds.push(cmd);
+        crate::clint::advance_us(CMD_BUS_US);
 
         if self.fault == Fault::CmdTimeout || self.mute.contains(&cmd) {
             if self.fault == Fault::CmdTimeout {
@@ -222,6 +225,11 @@ impl Inner {
             (true, 41) => {
                 // Powered up after a few polls, like a real card.
                 self.acmd41_polls += 1;
+                if self.acmd41_polls > 10_000 {
+                    self.violation("ACMD41 polled past any bound by time");
+                    self.stages.push_back(ERR_CMD_TIMEOUT);
+                    return;
+                }
                 let up = if self.acmd41_polls >= self.acmd41_after { 1u32 << 31 } else { 0 };
                 resp[0] = up | 0x00FF_8000 | if self.sdhc { 1 << 30 } else { 0 };
                 if up != 0 { self.state = ST_READY; }
@@ -876,14 +884,25 @@ fn the_capacity_is_the_cards_csd_and_a_request_past_it_is_refused() {
 }
 
 /// **Discriminates.** The ACMD41 loop is bounded by time, not by a count of
-/// iterations: a card that powers up only after thousands of polls (still well
-/// inside the SD spec's second on this model) is initialised. Canary
-/// `mmc-init-unchecked-canary` (1000 iterations).
+/// iterations, on virtual time the model's commands advance: a card that powers
+/// up after 1500 polls (0.75 s) is initialised, and one that never does is
+/// given up on at the SD spec's second. Canary `mmc-init-unchecked-canary`
+/// (1000 iterations).
 #[test]
 fn a_card_that_powers_up_late_is_initialised_and_the_loop_is_bounded_by_time() {
+    let _t = crate::clint::VirtualTime::start();
+    {
+        let (_g, m) = fresh(true);
+        m.with(|i| i.acmd41_after = 1500);
+        assert!(mmc::init_on(&*m, SLOT), "ACMD41 was given up on after a count of iterations");
+        clean(&m);
+    }
     let (_g, m) = fresh(true);
-    m.with(|i| i.acmd41_after = 4000);
-    assert!(mmc::init_on(&*m, SLOT), "ACMD41 was given up on after a count of iterations");
+    m.with(|i| i.acmd41_after = u32::MAX);
+    let t0 = crate::now();
+    assert!(!mmc::init_on(&*m, SLOT));
+    let waited_us = (crate::now() - t0) * 1_000_000 / crate::TIMER_FREQ;
+    assert!((1_000_000..1_010_000).contains(&waited_us), "gave up after {waited_us} us");
     clean(&m);
 }
 

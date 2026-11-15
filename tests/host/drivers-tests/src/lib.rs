@@ -42,9 +42,45 @@ pub mod clint {
     /// timeout, so it has to advance -- a constant would make any deadline
     /// either never expire or expire instantly.
     pub fn get_time() -> u64 {
+        if let Some(t) = VIRTUAL.with(|v| v.get()) {
+            // One tick per read, so a loop that waits on the clock alone still ends.
+            VIRTUAL.with(|v| v.set(Some(t + 1)));
+            return t;
+        }
         use std::time::{SystemTime, UNIX_EPOCH};
         let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         d.as_nanos() as u64 / 100          // 10 MHz ticks
+    }
+
+    thread_local! {
+        static VIRTUAL: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// While alive, this thread's clock moves only by [`advance_us`] (and a
+    /// tick per read): a bound by time then holds however loaded the host is.
+    #[cfg(test)]
+    pub struct VirtualTime;
+
+    #[cfg(test)]
+    impl VirtualTime {
+        pub fn start() -> Self {
+            let wall = get_time();
+            VIRTUAL.with(|v| v.set(Some(wall)));
+            VirtualTime
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for VirtualTime {
+        fn drop(&mut self) {
+            VIRTUAL.with(|v| v.set(None));
+        }
+    }
+
+    /// No effect unless a [`VirtualTime`] is alive on this thread.
+    #[cfg(test)]
+    pub fn advance_us(us: u64) {
+        VIRTUAL.with(|v| v.set(v.get().map(|t| t + us * TIMER_FREQ / 1_000_000)));
     }
 }
 
