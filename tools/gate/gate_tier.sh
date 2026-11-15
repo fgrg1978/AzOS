@@ -632,16 +632,22 @@ esac
 case " $suites " in *micro-tests*) make -s micro-config </dev/null >/dev/null 2>&1 ;; esac
 # lx-loader-tests reads the lxtest modules from $AZOS_OUT/build/lx (`make lx-modules`), as its gate row builds them.
 case " $suites " in *lx-loader-tests*) make -s lx-modules </dev/null >/dev/null 2>&1 ;; esac
+# One target dir for every host suite, so the crates they share (abi, limits, decision, ...) compile once per
+# profile and feature set; cargo keys each unit on both, so suites that differ coexist without rebuilding each
+# other. micro-tests keeps a dir of its own: it reads another KCONFIG_CONFIG, which azos_limits' build script
+# is keyed on, and sharing would rebuild it on every switch.
+shared_tgt="$AZOS_OUT/tgt/tests/host/shared"
 for s in $suites; do
     printf "  %-26s" "host ${s#tests/host/}..."
-    kc=""; case "$s" in *micro-tests) kc="$AZOS_OUT/build/micro.config" ;; esac
+    kc=""; htgt="$shared_tgt"
+    case "$s" in *micro-tests) kc="$AZOS_OUT/build/micro.config"; htgt="$AZOS_OUT/tgt/$s" ;; esac
     # compile: `cargo check --tests` (nothing runs); COMPILE_ONLY: the tests run, built in the validate profile.
     case "$tier:$compile_only" in
         compile:*) hcmd="cargo check --tests --profile validate" ;;
         *:1) hcmd="cargo test --profile validate" ;;
         *) hcmd="cargo test --release" ;;
     esac
-    if out="$(cd "$s" && env CARGO_TARGET_DIR="$AZOS_OUT/tgt/$s" ${kc:+KCONFIG_CONFIG=$kc} $hcmd 2>&1)" \
+    if out="$(cd "$s" && env CARGO_TARGET_DIR="$htgt" ${kc:+KCONFIG_CONFIG=$kc} $hcmd 2>&1)" \
        && ! printf '%s\n' "$out" | qgrep -q 'test result: FAILED' \
        && ! printf '%s\n' "$out" | qgrep -qE '^warning: .*generated'; then
         echo ok
