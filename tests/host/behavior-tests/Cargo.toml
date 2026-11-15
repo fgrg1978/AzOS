@@ -53,6 +53,8 @@ esc-wheel-channel-canary = []
 esc-halt-canary = []
 # esc_rule.rs: the ESCs arm even when the flight controller refused the arm.
 esc-arm-unconditional-canary = []
+# esc_rule.rs: the latch is not read again after the ESCs arm.
+esc-arm-recheck-canary = []
 esc-disarm-wheel-canary = []
 esc-refusal-silent-canary = []
 # estop.rs: the release stamps after the latch bit drops; a raced release has the refused-clear code.

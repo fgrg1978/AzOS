@@ -38,13 +38,34 @@ pub const fn esc_needs_record(last: u16, now: u16) -> bool {
 
 /// The ESCs follow the flight controller: `arm_escs` runs only when the
 /// controller accepted the arm, so a refusal (the e-stop latch) leaves the
-/// outputs as they were.
-pub fn arm_escs_if_accepted(accepted: bool, arm_escs: fn()) {
+/// outputs as they were. A latch can land between the controller's answer and
+/// the outputs coming on, after its own stop already ran `disarm_escs`; the
+/// latch is read again once they are on, and `false` comes back with the
+/// outputs off. The latch is set before its stop runs, so either this read
+/// sees it or the stop runs after the outputs are on. No lock is held across
+/// the steps.
+pub fn arm_escs_if_accepted(
+    accepted: bool,
+    arm_escs: fn(),
+    latched: fn() -> bool,
+    disarm_escs: fn(),
+) -> bool {
     #[cfg(not(feature = "esc-arm-unconditional-canary"))]
     if !accepted {
-        return;
+        return false;
     }
     #[cfg(feature = "esc-arm-unconditional-canary")]
     let _ = accepted;
     arm_escs();
+    #[cfg(not(any(feature = "esc-arm-recheck-canary", feature = "esc-arm-unconditional-canary")))]
+    {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        if latched() {
+            disarm_escs();
+            return false;
+        }
+    }
+    #[cfg(any(feature = "esc-arm-recheck-canary", feature = "esc-arm-unconditional-canary"))]
+    let _ = (latched, disarm_escs);
+    true
 }

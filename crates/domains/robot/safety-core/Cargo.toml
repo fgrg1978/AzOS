@@ -42,6 +42,8 @@ esc-halt-canary = []
 esc-record-canary = []
 # console.rs: the ESCs arm even when the flight controller refused the arm.
 esc-arm-unconditional-canary = []
+# esc_rule.rs: the latch is not read again after the ESCs arm.
+esc-arm-recheck-canary = []
 # `effect-spec` (forwarded by the kernel's, Kconfig EFFECT_SPECULATION): the
 # Motor interface's dry run, held chain and commit are wired to the effect gate.
 effect-spec = ["effect-gate"]

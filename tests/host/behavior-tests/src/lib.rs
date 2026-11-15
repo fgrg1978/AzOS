@@ -3563,9 +3563,12 @@ mod esc_arm_follows_flight {
     }
 
     fn console_arm() -> bool {
-        let accepted = !estop_is_active();
-        arm_escs_if_accepted(accepted, esc_arm);
-        accepted
+        arm_escs_if_accepted(!estop_is_active(), esc_arm, estop_is_active, esc_disarm)
+    }
+
+    fn arm_as_the_latch_lands() {
+        esc_arm();
+        estop_activate();
     }
 
     fn start() {
@@ -3586,6 +3589,20 @@ mod esc_arm_follows_flight {
         assert!(!esc_is_armed());
         let shell = include_str!("../../../../crates/domains/robot/safety-core/src/console.rs");
         assert!(!shell.contains("esc::esc_arm();"), "the console arms the ESCs unconditionally");
+        estop_release(ReleaseAuthority::for_test());
+    }
+
+    /// **Canary** (`esc-arm-recheck-canary`): the latch is not read again
+    /// after the ESCs arm.
+    #[test]
+    fn latch_during_arm_disarms() {
+        let _g = super::envelope::serial();
+        start();
+        assert!(!estop_is_active());
+        let armed = arm_escs_if_accepted(true, arm_as_the_latch_lands, estop_is_active, esc_disarm);
+        assert!(!armed, "an arm that raced the latch is refused");
+        assert_eq!(outputs_on(), 0, "no PWM output may stay enabled");
+        assert!(!esc_is_armed());
         estop_release(ReleaseAuthority::for_test());
     }
 

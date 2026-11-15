@@ -19,12 +19,21 @@ fn errno(e: Status) -> i64 {
 
 /// `flight arm` / `flight disarm`: the flight controller's state and the
 /// ESCs. Arming while the e-stop latch holds is refused by the controller
-/// (`Again`), and then the ESC outputs stay as they were.
+/// (`Again`), and then the ESC outputs stay as they were; a latch that lands
+/// while the ESCs arm turns them off again and refuses the arm.
 pub fn flight(op: u64) -> i64 {
     match op {
         FLIGHT_OP_ARM => {
-            let armed = azos_flight::flight_arm();
-            crate::esc_rule::arm_escs_if_accepted(armed, azos_robot_drivers::esc::esc_arm);
+            let accepted = azos_flight::flight_arm();
+            let armed = crate::esc_rule::arm_escs_if_accepted(
+                accepted,
+                azos_robot_drivers::esc::esc_arm,
+                azos_behavior::safety::estop_is_active,
+                azos_robot_drivers::esc::esc_disarm,
+            );
+            if accepted && !armed {
+                azos_flight::flight_disarm();
+            }
             if armed { 0 } else { errno(Status::Again) }
         }
         FLIGHT_OP_DISARM => {
