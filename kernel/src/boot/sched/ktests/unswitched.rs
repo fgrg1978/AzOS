@@ -41,7 +41,7 @@ fn prober(cpu: usize) {
             break t;
         }
         // Sleeping: the helper needs the CPU to reach its wait.
-        let until = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ / 500;
+        let until = azos_time::now() + azos_time::TIMER_FREQ / 500;
         azos_sched::task_block(azos_sched::WaitReason::Timer(until));
     };
     GO.store(true, Ordering::Release);
@@ -103,7 +103,7 @@ fn sleep_until(done: impl Fn() -> bool) -> bool {
         if done() {
             return true;
         }
-        let until = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ / 500;
+        let until = azos_time::now() + azos_time::TIMER_FREQ / 500;
         azos_sched::task_block(azos_sched::WaitReason::Timer(until));
     }
     done()

@@ -34,7 +34,7 @@ pub(crate) fn install_keystore_roots() {
     match install_volume_root() {
         VolumeRoot::Off | VolumeRoot::Read => {}
         VolumeRoot::Created => kprintln!("[KEYS] {}: made, the volume backend has its root", azos_limits::KEYSTORE_VOLUME_ROOT_PATH),
-        VolumeRoot::Failed => azos_drv_sys::kwarn!(
+        VolumeRoot::Failed => azos_records::kwarn!(
             "[KEYS] {} cannot be read or made (no file system, a file that is not 32 bytes, or an \
              unseeded entropy pool): the volume backend has no root", azos_limits::KEYSTORE_VOLUME_ROOT_PATH),
     }

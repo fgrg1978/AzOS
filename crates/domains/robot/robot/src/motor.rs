@@ -96,7 +96,7 @@ pub fn motor_init(id: u32, pwm_ch: u32, dir_a: u32, dir_b: u32) -> i32 {
     // `pwm_set_duty_pct`: TRM-blocked register aliasing bug, not fixed
     // here), so at minimum the period must be programmed once up front.
     if azos_drv_actuator::pwm::pwm_set_period(pwm_ch, MOTOR_PWM_PERIOD_NS) != 0 {
-        azos_drv_sys::kerr!(
+        azos_records::kerr!(
             "[MOTOR] motor {}: pwm_set_period(ch={}) failed", id, pwm_ch
         );
     }

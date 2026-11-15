@@ -34,8 +34,8 @@ static GO: AtomicBool = AtomicBool::new(false);
 static MEMBER_DONE: AtomicBool = AtomicBool::new(false);
 
 fn sleep_ms(ms: u64) {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    let due = azos_drv_sys::timebase::now() + ms * per_ms;
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    let due = azos_time::now() + ms * per_ms;
     azos_sched::task_block(azos_sched::WaitReason::Timer(due));
 }
 

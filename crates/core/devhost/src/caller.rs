@@ -219,7 +219,7 @@ impl Caller {
             azos_caps::cap::CapError::MissingPerms
         };
         if super::denial::recorded(self.tid, azos_abi::cap::ty::ENDPOINT, e) {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[AUTHORITY] {} REFUSED: tid {} (ring 3) lacks the endpoint right {} (recorded)",
                 cmd, self.tid, if class.contains(CapPerms::WRITE) { "WRITE" } else { "READ" });
         }

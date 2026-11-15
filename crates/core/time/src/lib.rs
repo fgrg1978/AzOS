@@ -20,7 +20,7 @@
 //!
 //! What stays here is the **test seam**. Test crates
 //! (`behavior-tests`, `fs-tests`, `syscall-tests`, `topology-tests`) shim
-//! `azos_drv_sys` and `azos_time` and pin this clock so the flight recorder's records
+//! `azos_time` and pin this clock so the flight recorder's records
 //! decode reproducibly — a wall-clock stamp would make the bytes a test
 //! asserts on different every run. Pointing the call sites at
 //! `azos_arch::ARCH.now_ticks()` directly would have needed three NEW arch
@@ -42,15 +42,12 @@
 //! and the console's idle drain read two words that drivers above this crate
 //! publish; each has exactly one writer:
 //!
-//! - [`set_watchdog_armed_ms`]: `azos_drv_sys::wdt`, when it arms and disarms
+//! - [`set_watchdog_armed_ms`]: `azos_wdt`, when it arms and disarms
 //!   the hardware watchdog (an idle hart 0 sizes its keepalive from it);
-//! - [`set_console_stranded`]: `azos_drv_sys::uart`, when a console residual is
+//! - [`set_console_stranded`]: `azos_console::uart`, when a console residual is
 //!   stranded or drained (an idle hart must not sleep to its ceiling then).
 //!
 //! Nothing else may call either setter.
-//!
-//! `azos_drv_sys::timebase` is a transitional re-export of this crate for the
-//! call sites not yet moved here.
 
 #![no_std]
 #![forbid(unsafe_code)]

@@ -25,7 +25,8 @@ esc-disarm-print-canary = []
 [dependencies]
 azos_common       = { workspace = true }
 azos_drv_actuator = { workspace = true }
-azos_drv_sys      = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
 # The SBUS byte source's partial-frame buffer (`rc_feed_byte`).
 azos_sync         = { workspace = true }
 azos_rings        = { workspace = true }

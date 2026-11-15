@@ -253,7 +253,7 @@ fn listed(at: Span) -> usize {
 pub(crate) fn install_inspect(num_cpus: usize) {
     let pages = azos_limits::INSPECT_PUBLIC_PAGES as usize;
     let Some((public, pub_at)) = make_region(pages, Class::Public) else {
-        azos_drv_sys::kwarn!("[INSPECT] no public region ({} pages): the tree stays off", pages);
+        azos_records::kwarn!("[INSPECT] no public region ({} pages): the tree stays off", pages);
         return;
     };
     let admin_pages = azos_limits::INSPECT_ADMIN_PAGES as usize;
@@ -262,7 +262,7 @@ pub(crate) fn install_inspect(num_cpus: usize) {
     } else {
         let a = make_region(admin_pages, Class::Admin);
         if a.is_none() {
-            azos_drv_sys::kwarn!("[INSPECT] no admin region ({} pages)", admin_pages);
+            azos_records::kwarn!("[INSPECT] no admin region ({} pages)", admin_pages);
         }
         a
     };
@@ -273,7 +273,7 @@ pub(crate) fn install_inspect(num_cpus: usize) {
         Ok(())
     });
     let Some(ids) = ids else {
-        azos_drv_sys::kwarn!("[INSPECT] the public tree does not fit {} pages ({:?}): the tree stays off", pages, built);
+        azos_records::kwarn!("[INSPECT] the public tree does not fit {} pages ({:?}): the tree stays off", pages, built);
         return;
     };
     // The admin tree's shape, once: the task rows, the wake log, the records.
@@ -290,7 +290,7 @@ pub(crate) fn install_inspect(num_cpus: usize) {
             Ok(())
         });
         if let Err(e) = r {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[INSPECT] the admin tree does not hold {} task rows, the wake log and the decisions ({:?}): \
                  raise INSPECT_ADMIN_PAGES", azos_sched::MAX_TASKS.min(inspect_tasks::ROWS), e);
         }
@@ -305,13 +305,13 @@ pub(crate) fn install_inspect(num_cpus: usize) {
     // The check a ring-3 reader's open would make, before any capability to
     // the regions exists.
     if !reader_check(pub_at, Class::Public, "sched/tasks_ready") {
-        azos_drv_sys::kwarn!("[INSPECT] the public region does not open as a reader: the tree stays off");
+        azos_records::kwarn!("[INSPECT] the public region does not open as a reader: the tree stays off");
         return;
     }
     let admin_at = admin_at.filter(|at| {
         let ok = reader_check(*at, Class::Admin, "sched/tasks");
         if !ok {
-            azos_drv_sys::kwarn!("[INSPECT] the admin region does not open as a reader: it is not granted");
+            azos_records::kwarn!("[INSPECT] the admin region does not open as a reader: it is not granted");
         }
         ok
     });
@@ -324,7 +324,7 @@ pub(crate) fn install_inspect(num_cpus: usize) {
     super::inspect_views::install_views();
     azos_ipc::cap_seed::set_shm_inspect_minter(azos_ipc::kregion::seed_mint_any);
     let (nodes, node_cap, words, word_cap) = st.public.usage();
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[INSPECT] tree published: public region {} KiB ({}/{} nodes, {}/{} value words), reader check ok",
         pub_at.bytes / 1024, nodes, node_cap, words, word_cap);
     if let (Some(at), Some((w, _))) = (admin_at, st.admin.as_ref()) {
@@ -341,7 +341,7 @@ pub(crate) fn install_inspect(num_cpus: usize) {
         #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
         super::inspect_views::install_records(*w, records);
         let (nodes, node_cap, words, word_cap) = w.usage();
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[INSPECT] admin region {} KiB ({} task rows, {} tasks listed, {}/{} nodes, {}/{} value words), granted against the task view, reader check ok",
             at.bytes / 1024, shape.rows(), listed(at), nodes, node_cap, words, word_cap);
     }
@@ -352,7 +352,7 @@ pub(crate) fn install_inspect(num_cpus: usize) {
     let rt = azos_sync::qsbr::NOCBS_CPUS | isolated;
     let cpu = azos_sync::qsbr_core::callback_cpu(azos_percpu::nr_cpu_ids(), rt, azos_percpu::cpu_possible);
     if cpu.is_none() {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[INSPECT] every CPU is real-time (RCU_NOCBS_CPUS {:#x}, isolcpus {:#x}): the refresh task is not pinned",
             azos_sync::qsbr::NOCBS_CPUS, isolated);
     }
@@ -448,12 +448,12 @@ fn build_public(b: &mut Builder<'_, 'static>, cpus: usize) -> Result<Ids, Error>
     // The system's identity and counters; the topology's wiring is in the
     // view regions (`inspect_views::install_views`).
     if let Err(e) = super::inspect_views::build(b, root) {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[INSPECT] the system subtrees do not fit {} pages ({:?}): raise INSPECT_PUBLIC_PAGES",
             azos_limits::INSPECT_PUBLIC_PAGES, e);
     }
     if let Err(e) = super::hwbus::inspect_build(b, root) {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[INSPECT] the devices subtree does not fit {} pages ({:?}): raise INSPECT_PUBLIC_PAGES",
             azos_limits::INSPECT_PUBLIC_PAGES, e);
     }
@@ -462,7 +462,7 @@ fn build_public(b: &mut Builder<'_, 'static>, cpus: usize) -> Result<Ids, Error>
     // not the tree above. A cut subtree is not published (its nodes stay
     // zero), and the boot says so.
     if let Err(e) = inspect_metrics::build(b, cpus) {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[INSPECT] the metrics subtree does not fit {} pages ({:?}): raise INSPECT_PUBLIC_PAGES",
             azos_limits::INSPECT_PUBLIC_PAGES, e);
     }
@@ -470,21 +470,21 @@ fn build_public(b: &mut Builder<'_, 'static>, cpus: usize) -> Result<Ids, Error>
     // The USB listing: a fixed-shape subtree, values rewritten on refresh.
     #[cfg(feature = "usb-host")]
     if let Err(e) = super::usb::inspect_build(b, root) {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[INSPECT] the usb subtree does not fit {} pages ({:?}): raise INSPECT_PUBLIC_PAGES",
             azos_limits::INSPECT_PUBLIC_PAGES, e);
     }
     #[cfg(feature = "soc")]
     if let Err(e) = super::soc::inspect_build(b, root) {
-        azos_drv_sys::kwarn!("[INSPECT] the soc subtree does not fit ({:?})", e);
+        azos_records::kwarn!("[INSPECT] the soc subtree does not fit ({:?})", e);
     }
     #[cfg(feature = "energy")]
     if let Err(e) = super::thermal::inspect_build(b, root) {
-        azos_drv_sys::kwarn!("[INSPECT] the thermal subtree does not fit ({:?})", e);
+        azos_records::kwarn!("[INSPECT] the thermal subtree does not fit ({:?})", e);
     }
     #[cfg(feature = "lat-trace")]
     if let Err(e) = crate::lat_trace::inspect_build(b, root) {
-        azos_drv_sys::kwarn!("[INSPECT] the latency subtree does not fit ({:?})", e);
+        azos_records::kwarn!("[INSPECT] the latency subtree does not fit ({:?})", e);
     }
 
     Ok(Ids {
@@ -573,7 +573,7 @@ impl State {
             if let Some(l) = task_list() {
                 l.resample(&slot_row);
                 if l.cut_unsaid() {
-                    azos_drv_sys::kwarn!(
+                    azos_records::kwarn!(
                         "[INSPECT] more tasks than the {} rows of the task list: the newest are not listed",
                         azos_sched::MAX_TASKS.min(inspect_tasks::ROWS));
                 }
@@ -581,7 +581,7 @@ impl State {
             a.stamp(self.refreshes);
         }
         if bad != 0 {
-            azos_drv_sys::kwarn!("[INSPECT] {} values were not published", bad);
+            azos_records::kwarn!("[INSPECT] {} values were not published", bad);
         }
     }
 }

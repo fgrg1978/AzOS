@@ -16,15 +16,15 @@ pub(crate) fn init() {
     azos_mm::cache::init_spaces();
     azos_net::tcp::set_conn_source(tcp_conns);
     if !azos_net::tcp::provision() {
-        azos_drv_sys::kerr!("[MM] FAILED: no memory for the TCP connection table");
+        azos_records::kerr!("[MM] FAILED: no memory for the TCP connection table");
         super::early::halt();
     }
     if !azos_ipc::endpoint::provision() {
-        azos_drv_sys::kerr!("[MM] FAILED: no memory for the endpoint table");
+        azos_records::kerr!("[MM] FAILED: no memory for the endpoint table");
         super::early::halt();
     }
     if !azos_mm::memobj::provision() {
-        azos_drv_sys::kerr!("[MM] FAILED: no memory for the MemObj headers");
+        azos_records::kerr!("[MM] FAILED: no memory for the MemObj headers");
         super::early::halt();
     }
     if PRELOAD {
@@ -34,7 +34,7 @@ pub(crate) fn init() {
             & azos_caps::cap_store::preload_cells()
             & azos_sched::scheduler::preload_tasks();
         if !ok {
-            azos_drv_sys::kprintln!("[MM] preload: a boot cache could not be filled");
+            azos_records::kprintln!("[MM] preload: a boot cache could not be filled");
         }
     }
 }

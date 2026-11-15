@@ -31,7 +31,7 @@ choice
       Which kernel log lines are compiled in, Linux numbering (err 3,
       warning 4, info 6, debug 7). A line above the level is not compiled
       at all: no format string, no formatting code, no call
-      (crates/drivers/sys/src/uart.rs, `kerr!`/`kwarn!`/`kinfo!`/
+      (crates/drivers/console/src/uart.rs, `kerr!`/`kwarn!`/`kinfo!`/
       `kdebug!`; a plain `kprintln!` is info).
 
       Every deployment profile defaults to warn: errors, security
@@ -588,7 +588,7 @@ config KLOG
       record `{ts, level, module, msg}` in a ring of KLOG_ENTRIES slots of
       the record substrate (crates/core/records: one region the kernel owns
       and a ring-3 task maps read-only, a ring per source, the decision
-      records' beside it, one envelope; crates/drivers/sys/src/klog.rs). The UART mirror is unchanged: the
+      records' beside it, one envelope; crates/drivers/console/src/klog.rs). The UART mirror is unchanged: the
       same bytes go out the same way. A producer claims a slot with one
       atomic add, never waits and never takes a lock, and a full ring
       overwrites its oldest record, so a slow sink loses old lines and never
@@ -1010,7 +1010,7 @@ config WCET
     default n
     help
       Times every `#[wcet(...)]` function with the cycle counter and
-      reports its worst case (crates/drivers/sys/src/wcet.rs). Meant for
+      reports its worst case (crates/core/wcet/src/lib.rs). Meant for
       real hardware, where the cycle counter is reliable (K1); on
       QEMU the numbers are the emulator's. Off: a `#[wcet]` site is the
       bare function.

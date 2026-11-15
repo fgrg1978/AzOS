@@ -7,7 +7,7 @@
 //! file is that client, in both directions:
 //!
 //! - **Input.** What the device sends goes into the console's RX ring
-//!   (`azos_drv_sys::uart::rx_push`), the one owner of console input, exactly
+//!   (`azos_console::uart::rx_push`), the one owner of console input, exactly
 //!   where a UART byte or a USB keyboard's key ends: the shell reads it with
 //!   no UART at all, and the console's parked reader is woken. `^C`
 //!   interception, the single input owner and a lent console work as for any
@@ -17,7 +17,7 @@
 //!   reader is woken afterwards.
 //! - **Output.** Every byte the console is given (kernel lines, a ring-3
 //!   `write(1, ..)`, the shell's echo) passes the console tap
-//!   (`azos_drv_sys::uart::set_console_tee`), which may run in an interrupt
+//!   (`azos_console::uart::set_console_tee`), which may run in an interrupt
 //!   handler or with locks held. [`tee`] therefore only copies the bytes, with
 //!   `\n` as `\r\n`, into a ring of `USB_CDC_CONSOLE_BYTES` behind a leaf spin
 //!   lock, a few at a time so a long write keeps interrupts masked for no
@@ -96,7 +96,7 @@ impl Ring {
 
 static OUT: SpinLock<Ring> = SpinLock::new(Ring::new());
 
-/// The console tap (`azos_drv_sys::uart::set_console_tee`): queue `bytes` for
+/// The console tap (`azos_console::uart::set_console_tee`): queue `bytes` for
 /// the line. Any context.
 pub(super) fn tee(bytes: &[u8]) {
     if !BOUND.load(Ordering::Relaxed) {
@@ -138,7 +138,7 @@ impl PortClient for Console {
         let irq = azos_arch::ARCH.disable_all();
         let mut woke = false;
         for &b in chunk.bytes() {
-            woke |= azos_drv_sys::uart::rx_push(b);
+            woke |= azos_console::uart::rx_push(b);
         }
         azos_arch::ARCH.restore(irq);
         if woke {

@@ -40,8 +40,8 @@ fn waker(_: usize) {
         Q.wake_all();
         // Spinning first: the next round's window opens as soon as this
         // one is answered, and it is shorter than the shortest sleep.
-        let spin_until = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ / 50;
-        while ANSWERED.load(Ordering::Acquire) < r && azos_drv_sys::timebase::now() < spin_until {
+        let spin_until = azos_time::now() + azos_time::TIMER_FREQ / 50;
+        while ANSWERED.load(Ordering::Acquire) < r && azos_time::now() < spin_until {
             core::hint::spin_loop();
         }
         if !crate::ktest::until(|| ANSWERED.load(Ordering::Acquire) >= r) {

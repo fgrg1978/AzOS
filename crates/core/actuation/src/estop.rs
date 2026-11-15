@@ -199,7 +199,7 @@ impl Held {
     /// goes from clear to set, and on every pass it is set while the latch is
     /// released: a release does not answer a condition that still holds.
     pub fn fires(self, asserted: bool) -> bool {
-        HELD_SEEN[self as usize].store(azos_drv_sys::timebase::now().max(1), Ordering::Release);
+        HELD_SEEN[self as usize].store(azos_time::now().max(1), Ordering::Release);
         let was = HELD_ASSERTED[self as usize].swap(asserted, Ordering::AcqRel);
         asserted
             && (!was || cfg!(feature = "estop-held-per-tick-canary") || ESTOP_STATE.load(Ordering::Acquire) & 1 == 0)
@@ -230,7 +230,7 @@ static HELD_ASSERTED: [AtomicBool; Held::ALL.len()] = [const { AtomicBool::new(f
 /// When each held source's pass last ran (timebase ticks), 0 never.
 static HELD_SEEN: [AtomicU64; Held::ALL.len()] = [const { AtomicU64::new(0) }; Held::ALL.len()];
 /// Kconfig `ESTOP_HELD_DEAD_MS` in timebase ticks.
-pub const HELD_DEAD_TICKS: u64 = azos_drv_sys::timebase::TIMER_FREQ / 1000 * azos_limits::ESTOP_HELD_DEAD_MS as u64;
+pub const HELD_DEAD_TICKS: u64 = azos_time::TIMER_FREQ / 1000 * azos_limits::ESTOP_HELD_DEAD_MS as u64;
 const _: () = assert!(azos_limits::ESTOP_HELD_DEAD_MS >= 2 * azos_limits::KILL_SWITCH_RECHECK_MS,
     "ESTOP_HELD_DEAD_MS below two kill-switch re-check periods: a live switch would read dead");
 
@@ -341,7 +341,7 @@ fn estop_deactivate_unchecked(seen: Option<u64>, past: Option<Held>) -> Release 
     // Stamp before the latch bit drops, so the drivetrain loop that sees the
     // clear also sees the stamp; a release that fails gives the old stamp back.
     // `max(1)`: zero is "never cleared".
-    let stamp = azos_drv_sys::timebase::now().max(1);
+    let stamp = azos_time::now().max(1);
     #[cfg(not(feature = "estop-stamp-after-canary"))]
     let prev = ESTOP_CLEARED_AT.swap(stamp, Ordering::AcqRel);
     #[cfg(feature = "estop-stamp-after-canary")]
@@ -1404,7 +1404,7 @@ pub const ESTOP_DETAIL_RELATCHED: u32 = 0x8000_0000;
 
 /// How soon after an operator clear a ring-3 stop is recorded as re-latching
 /// it: 10 s. It changes only the record, never whether the stop happens.
-pub const ESTOP_RELATCH_WINDOW_TICKS: u64 = azos_drv_sys::timebase::TIMER_FREQ * 10;
+pub const ESTOP_RELATCH_WINDOW_TICKS: u64 = azos_time::TIMER_FREQ * 10;
 
 /// What a ring-3 stop latched at `now` by task `tid` writes to the flight
 /// recorder, as `(action_code, detail)` for `SAFETY_ESTOP`.

@@ -8,7 +8,8 @@
 //! drives them over an enumerated state space, so the host suite checks the
 //! same statements when Kani is not installed. `docs`: Documentation/design/proofs.md.
 
-extern crate beh_test_drivers as azos_drv_sys;
+extern crate beh_test_drivers as azos_time;
+extern crate beh_test_drivers as azos_console;
 
 #[allow(dead_code)]
 #[path = "../../../../crates/core/actuation/src/logger.rs"]

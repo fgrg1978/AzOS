@@ -10,7 +10,7 @@ use azos_seclog::{kind, Backend, Class, Seal};
 use seclog_verify::{parse_witness, render, verify, Options, Verdict};
 
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/sys/src/klog/wire.rs"]
+#[path = "../../../../crates/drivers/console/src/klog/wire.rs"]
 mod wire;
 
 fn put(out: &mut Vec<u8>, seq: u64, module: &str, msg: &[u8]) {

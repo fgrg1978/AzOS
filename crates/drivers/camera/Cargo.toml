@@ -10,4 +10,4 @@ rvv = ["azos_arch/rvv"]
 
 [dependencies]
 azos_arch    = { workspace = true }
-azos_drv_sys = { workspace = true }
+azos_records = { workspace = true }

@@ -1119,7 +1119,7 @@ pub(crate) fn forget_pump_task() {
 /// or park on the wait queue with no deadline when nothing is attached
 /// ([`kick_pump`] wakes it).
 fn pump_task(_: usize) {
-    use azos_drv_sys::timebase::{now, TIMER_FREQ};
+    use azos_time::{now, TIMER_FREQ};
     PUMP_TID.store(azos_sched::current_task_tid(), Ordering::Release);
     let poll_ns = azos_limits::DEVIF_PUMP_POLL_US as u64 * 1_000;
     loop {

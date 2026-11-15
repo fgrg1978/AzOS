@@ -568,7 +568,7 @@ impl<R: Mmio> Port<'_, R> {
             return false;
         }
         if !wait_for(b.link_us, || self.rd(P_SERR) & SERR_DIAG_X != 0) {
-            azos_drv_sys::kprintln!("[AHCI] no COMINIT seen after the link reset (PxSERR {:#010x})", self.rd(P_SERR));
+            azos_records::kprintln!("[AHCI] no COMINIT seen after the link reset (PxSERR {:#010x})", self.rd(P_SERR));
         }
         wait_for(b.ready_us, || self.rd(P_TFD) & (TFD_BSY | TFD_DRQ) == 0 && self.rd(P_SIG) == SIG_ATA)
     }
@@ -597,16 +597,16 @@ impl<R: Mmio> Port<'_, R> {
 // ---- Time ----
 
 fn now() -> u64 {
-    azos_drv_sys::timebase::now()
+    azos_time::now()
 }
 
 fn deadline_after_us(us: u64) -> u64 {
-    now().saturating_add(us.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000)
+    now().saturating_add(us.saturating_mul(azos_time::TIMER_FREQ) / 1_000_000)
 }
 
 /// Timebase ticks of `ns` nanoseconds.
 fn ns_to_ticks(ns: u64) -> u64 {
-    let f = azos_drv_sys::timebase::TIMER_FREQ;
+    let f = azos_time::TIMER_FREQ;
     (ns / 1_000_000_000).saturating_mul(f).saturating_add((ns % 1_000_000_000) * f / 1_000_000_000)
 }
 
@@ -961,7 +961,7 @@ impl<R: Mmio> Ahci<R> {
             if stopped || cfg!(feature = "ahci-free-unstopped-canary") {
                 free_page(cl_pa);
             } else {
-                azos_drv_sys::kerr!("[AHCI] a port did not stop: its page is kept");
+                azos_records::kerr!("[AHCI] a port did not stop: its page is kept");
             }
             return Err(AhciError::NoDisk);
         };
@@ -1034,7 +1034,7 @@ impl<R: Mmio> Ahci<R> {
             return Err(AhciError::NoMemory);
         }
         me.ncq = me.slots > 1;
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[AHCI] port {}: {} command slot(s){} (disk queue depth {}, HBA {} slots{}, Kconfig {})",
             me.port,
             me.slots,
@@ -1045,7 +1045,7 @@ impl<R: Mmio> Ahci<R> {
             MAX_SLOTS
         );
         if me.slots < want {
-            azos_drv_sys::kprintln!("[AHCI] port {}: memory for {} of {} slots only", me.port, me.slots, want);
+            azos_records::kprintln!("[AHCI] port {}: memory for {} of {} slots only", me.port, me.slots, want);
         }
         Ok(me)
     }
@@ -1076,7 +1076,7 @@ impl<R: Mmio> Ahci<R> {
 
         let mut model = [0u8; 40];
         let n = model_string(&words, &mut model);
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[AHCI] port {} {}: {} sectors mode={} xfer={} KiB flush={} wcache={} ncq={} fua={} trim={} (w75 {:#06x} w76 {:#06x} w84 {:#06x} w169 {:#06x})",
             self.port,
             core::str::from_utf8(&model[..n]).unwrap_or("?"),
@@ -1155,7 +1155,7 @@ impl<R: Mmio> Ahci<R> {
         self.r.write32(REG_GHC, GHC_AE | GHC_HR);
         let reset = wait_for(self.b.reset_us, || self.r.read32(REG_GHC) & GHC_HR == 0);
         if !(stopped && reset) && !cfg!(feature = "ahci-free-unstopped-canary") {
-            azos_drv_sys::kerr!("[AHCI] the HBA did not stop (port {}, reset {}): its pages are kept",
+            azos_records::kerr!("[AHCI] the HBA did not stop (port {}, reset {}): its pages are kept",
                 if stopped { "stopped" } else { "running" }, if reset { "done" } else { "pending" });
             return;
         }
@@ -1395,12 +1395,12 @@ impl<R: Mmio> Ahci<R> {
     /// tick it read.
     fn watch(&self, st: &Slots) -> u64 {
         let t = now();
-        let ticks = |us: u64| us * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000;
+        let ticks = |us: u64| us * azos_time::TIMER_FREQ / 1_000_000;
         let busy = st.queued | st.single != 0 || st.log.is_some();
         if let Some(n) = self.stall.look(t, ticks(STALL_GAP_US), ticks(STALL_SAY_EVERY_US), busy) {
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[AHCI] guest did not run for {} ms: command budgets extended by that time ({} more since the last line)",
-                n.ticks * 1000 / azos_drv_sys::timebase::TIMER_FREQ, n.held
+                n.ticks * 1000 / azos_time::TIMER_FREQ, n.held
             );
         }
         t
@@ -1433,7 +1433,7 @@ impl<R: Mmio> Ahci<R> {
             return;
         }
         let _ = self.reset_hba();
-        azos_drv_sys::kerr!("[AHCI] Error: {} - controller reset, block I/O disabled", reason);
+        azos_records::kerr!("[AHCI] Error: {} - controller reset, block I/O disabled", reason);
     }
 
     /// A command ran out of its budget and the policy handed this caller the
@@ -1444,24 +1444,24 @@ impl<R: Mmio> Ahci<R> {
     /// not taken for this one. The commands the device held are over (the
     /// reset stopped the engine): the caller ends them.
     fn reset_after_timeout(&self) -> bool {
-        azos_drv_sys::kerr!("[AHCI] port {}: command timed out: resetting the HBA", self.port);
+        azos_records::kerr!("[AHCI] port {}: command timed out: resetting the HBA", self.port);
         if !self.reset_hba() {
-            azos_drv_sys::kerr!("[AHCI] the HBA reset did not complete");
+            azos_records::kerr!("[AHCI] the HBA reset did not complete");
             return false;
         }
         self.r.write32(REG_GHC, GHC_AE);
         if probe_port(&self.port_regs(), self.cl_pa, &self.b, !cfg!(feature = "ahci-no-hr-comreset-canary")) != Probe::Disk {
-            azos_drv_sys::kerr!("[AHCI] port {}: no disk after the reset", self.port);
+            azos_records::kerr!("[AHCI] port {}: no disk after the reset", self.port);
             return false;
         }
         match self.start_port() {
             Ok(id) if Ident { write_cache: false, ..id } == Ident { write_cache: false, ..self.ident } => {
                 self.events.store(0, Ordering::Release);
-                azos_drv_sys::kprintln!("[AHCI] port {}: reset done, the disk is back", self.port);
+                azos_records::kprintln!("[AHCI] port {}: reset done, the disk is back", self.port);
                 true
             }
             Ok(id) => {
-                azos_drv_sys::kerr!("[AHCI] port {}: a different disk after the reset ({:?}, was {:?})",
+                azos_records::kerr!("[AHCI] port {}: a different disk after the reset ({:?}, was {:?})",
                     self.port, id, self.ident);
                 false
             }
@@ -1505,7 +1505,7 @@ impl<R: Mmio> Ahci<R> {
             // The engine is stopped or the HBA is held in reset; the pages
             // stay quarantined all the same.
             let _ = self.reset_hba();
-            azos_drv_sys::kerr!("[AHCI] Error: reset did not bring the disk back - block I/O disabled");
+            azos_records::kerr!("[AHCI] Error: reset did not bring the disk back - block I/O disabled");
         }
         let mut st = self.st.lock();
         st.end(late, HwStatus::Timeout);
@@ -1530,7 +1530,7 @@ impl<R: Mmio> Ahci<R> {
     /// `waited_ms` of a command issued with `budget_us` and due at
     /// `deadline`, seen late at `t`.
     fn waited_ms(budget_us: u64, deadline: u64, t: u64) -> u64 {
-        budget_us / 1000 + t.saturating_sub(deadline).saturating_mul(1000) / azos_drv_sys::timebase::TIMER_FREQ.max(1)
+        budget_us / 1000 + t.saturating_sub(deadline).saturating_mul(1000) / azos_time::TIMER_FREQ.max(1)
     }
 
     /// After a fatal port error (AHCI 1.3 section 6.2.2.1): stop the command
@@ -1677,7 +1677,7 @@ impl<R: Mmio> Ahci<R> {
             let link = ev & (IS_IFS | IS_HBDS | IS_HBFS) != 0 && !cfg!(feature = "ahci-no-link-reset-canary");
             let held = if link { HwStatus::Reset } else { HwStatus::Io };
             if !aborted {
-                azos_drv_sys::kerr!("[AHCI] port {}: error interrupt {:#010x}, task file {:#06x}: {} command(s) failed, port {}",
+                azos_records::kerr!("[AHCI] port {}: error interrupt {:#010x}, task file {:#06x}: {} command(s) failed, port {}",
                     self.port, ev & IS_FATAL, tfd & 0xFFFF, (st.queued | single).count_ones(),
                     if link { "restarted after a link reset" } else { "restarted" });
             }
@@ -1702,12 +1702,12 @@ impl<R: Mmio> Ahci<R> {
             let c = st.cmd[k];
             self.slot_for_cpu(k, &c);
             let status = if tfd & (TFD_ERR | TFD_DF) != 0 {
-                azos_drv_sys::kerr!("[AHCI] port {}: command ended with task file {:#06x}", self.port, tfd & 0xFFFF);
+                azos_records::kerr!("[AHCI] port {}: command ended with task file {:#06x}", self.port, tfd & 0xFFFF);
                 if c.optional && (tfd >> 8) & ATA_ERR_ABRT != 0 { HwStatus::Unsupported } else { HwStatus::Io }
             } else {
                 let moved = get32(self.cl_va + CL_OFF + k * HDR_BYTES + 4);
                 if moved != c.bytes {
-                    azos_drv_sys::kerr!("[AHCI] port {}: {} of {} bytes moved", self.port, moved, c.bytes);
+                    azos_records::kerr!("[AHCI] port {}: {} of {} bytes moved", self.port, moved, c.bytes);
                     HwStatus::Io
                 } else {
                     self.count_ok(st, st.single);
@@ -1764,7 +1764,7 @@ impl<R: Mmio> Ahci<R> {
         }
         if ev & IS_FATAL != 0 || (over && (tfd & (TFD_ERR | TFD_DF) != 0 || get32(self.cl_va + CL_OFF + 4) as usize != SECTOR_SIZE)) {
             st.log = None;
-            azos_drv_sys::kerr!("[AHCI] port {}: NCQ error, and its log could not be read (task file {:#06x}): {} command(s) failed",
+            azos_records::kerr!("[AHCI] port {}: NCQ error, and its log could not be read (task file {:#06x}): {} command(s) failed",
                 self.port, tfd & 0xFFFF, log.held.count_ones());
             st.end(log.held, HwStatus::Io);
             if !self.restart_port() {
@@ -1775,7 +1775,7 @@ impl<R: Mmio> Ahci<R> {
         }
         if !over {
             if self.stall.expired(t, log.deadline, log.credit) {
-                azos_drv_sys::kerr!("[AHCI] port {}: the NCQ error log was not read in time", self.port);
+                azos_records::kerr!("[AHCI] port {}: the NCQ error log was not read in time", self.port);
                 let first = log.held.trailing_zeros() as usize;
                 let lba = if log.held != 0 { st.cmd[first].lba } else { 0 };
                 return self.on_timeout(st, 0, lba, Self::waited_ms(self.b.identify_us, log.deadline, t));
@@ -1803,10 +1803,10 @@ impl<R: Mmio> Ahci<R> {
         st.end(lost, HwStatus::Io);
         st.armed |= again;
         if named {
-            azos_drv_sys::kerr!("[AHCI] port {}: NCQ error on tag {} (status {:#04x}, error {:#04x}): it failed, {} issued again, {} failed twice",
+            azos_records::kerr!("[AHCI] port {}: NCQ error on tag {} (status {:#04x}, error {:#04x}): it failed, {} issued again, {} failed twice",
                 self.port, tag, status, error, again.count_ones(), lost.count_ones());
         } else {
-            azos_drv_sys::kerr!("[AHCI] port {}: NCQ error the log does not name (byte 0 {:#04x}): {} command(s) failed",
+            azos_records::kerr!("[AHCI] port {}: NCQ error the log does not name (byte 0 {:#04x}): {} command(s) failed",
                 self.port, b0, culprit.count_ones());
         }
         After::Nothing
@@ -1875,7 +1875,7 @@ fn probe_stopped_port<R: Mmio>(p: &Port<'_, R>, cl_pa: u64, b: &Budgets, hard: b
     }
     let live = || p.link_live();
     let start = now();
-    let absent_ticks = b.absent_us.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000;
+    let absent_ticks = b.absent_us.saturating_mul(azos_time::TIMER_FREQ) / 1_000_000;
     // Nothing (or an offline device) for `absent_us` is an empty port; a
     // device detected without a link yet is given the whole `link_us`.
     if !wait_for(b.link_us, || {
@@ -1981,7 +1981,7 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
                 let mut st = self.st.lock();
                 let cached = self.ident.write_cache && !cfg!(feature = "ahci-flush-lie-canary");
                 if cached {
-                    azos_drv_sys::kerr!("[AHCI] port {}: the disk has a write cache and no flush command", self.port);
+                    azos_records::kerr!("[AHCI] port {}: the disk has a write cache and no flush command", self.port);
                 }
                 st.end(1 << k, if cached { HwStatus::Io } else { HwStatus::Unsupported });
                 self.publish(&st);
@@ -2194,7 +2194,7 @@ pub unsafe fn attach(abar: usize, dma_mask: u64, requester_id: Option<u32>, msi_
     let window = unsafe { azos_drvkit::Window::new(abar) };
     let dma = azos_dma::registry::domain_for(requester_id);
     if !dma.coherent() {
-        azos_drv_sys::kprintln!("[AHCI] DMA is not cache-coherent: the command structures and staging pages are synced around every command");
+        azos_records::kprintln!("[AHCI] DMA is not cache-coherent: the command structures and staging pages are synced around every command");
     }
     match Ahci::attach(window, dma_mask, dma, msi_token.is_some(), Budgets::DEFAULT) {
         Ok(a) => {

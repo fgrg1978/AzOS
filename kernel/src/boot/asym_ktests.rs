@@ -6,7 +6,7 @@
 //! Logic only: QEMU's CPUs do not differ in speed.
 
 use azos_decision::{Filter, Rule, Verdict};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_ktest::skip;
 use azos_sched::rt::{self, Reservation};
 use azos_sched::rt_core::Refusal;
@@ -226,15 +226,15 @@ fn periodic_hog(ms: usize) {
     azos_sched::scheduler::fairq::misfit_watch(tid);
     azos_sched::scheduler::ktest_set_pin(tid, -1);
     HOG_TID.store(tid, Ordering::Release);
-    let hz = azos_drv_sys::timebase::TIMER_FREQ;
+    let hz = azos_time::TIMER_FREQ;
     for period in 1..=PERIODS {
-        let until = azos_drv_sys::timebase::now() + hz * ms as u64 / 1000;
-        while azos_drv_sys::timebase::now() < until {
+        let until = azos_time::now() + hz * ms as u64 / 1000;
+        while azos_time::now() < until {
             core::hint::spin_loop();
         }
         HOG_PERIOD.store(period, Ordering::Release);
         // Woken by the test, through wake placement; the timer is only its bound.
-        azos_sched::task_block(azos_sched::WaitReason::Timer(azos_drv_sys::timebase::now() + hz));
+        azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + hz));
     }
     azos_sched::task_exit();
 }

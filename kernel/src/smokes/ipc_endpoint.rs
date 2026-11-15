@@ -43,8 +43,8 @@ fn dispatch(num: u64, a: [u64; 6], out: &mut SyscallOut) -> i64 {
 }
 
 fn sleep_ms(ms: u64) {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    let due = azos_drv_sys::timebase::now() + ms * per_ms;
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    let due = azos_time::now() + ms * per_ms;
     azos_sched::task_block(azos_sched::WaitReason::Timer(due));
 }
 
@@ -318,7 +318,7 @@ pub(crate) fn poll(port: u64) -> Option<Ev> {
 
 /// Wait up to `ms` for an event on `port`: `None` when the time passed.
 pub(crate) fn wait_event(port: u64, ms: u64) -> Option<Ev> {
-    let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
+    let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
     let mut buf = [0u8; 16];
     let mut out = SyscallOut::new();
     let rc = dispatch(SYS_PORT_WAIT, [port, buf.as_mut_ptr() as u64, now + ms * 1_000_000, 0, 0, 0], &mut out);

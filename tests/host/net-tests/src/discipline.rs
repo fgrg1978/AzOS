@@ -15,7 +15,7 @@ use crate::ntp::{self, Exchange};
 use std::sync::Mutex;
 
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/sys/src/clockdisc.rs"]
+#[path = "../../../../crates/core/time/src/clockdisc.rs"]
 mod clockdisc;
 use clockdisc::{source, Discipline, Params, Verdict};
 

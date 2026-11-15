@@ -30,10 +30,10 @@ pub(crate) fn boot_stack_report() {
     if deepest == redzone {
         // The bottom word is written: the overflow went through the whole red
         // zone and into .bss, so how far is unknown.
-        azos_drv_sys::kerr!("[MM] Boot stack FAILED: overflowed through its {} KiB red zone ({} KiB stack)",
+        azos_records::kerr!("[MM] Boot stack FAILED: overflowed through its {} KiB red zone ({} KiB stack)",
             (start - redzone) >> 10, (end - start) >> 10);
     } else if deepest < start {
-        azos_drv_sys::kerr!("[MM] Boot stack FAILED: overflowed {} KiB into its {} KiB red zone ({} KiB stack)",
+        azos_records::kerr!("[MM] Boot stack FAILED: overflowed {} KiB into its {} KiB red zone ({} KiB stack)",
             (start - deepest) >> 10, (start - redzone) >> 10, (end - start) >> 10);
     } else {
         kprintln!("[MM] Boot stack: {} of {} KiB used", (end - deepest) >> 10, (end - start) >> 10);

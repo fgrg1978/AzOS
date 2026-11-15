@@ -663,7 +663,7 @@ pub mod k1 {
         let ch = pwm_k1::channel_of(base).filter(|&c| c < PWM_MAX_CHANNELS).ok_or(Taken)?;
         WINDOWS[ch].attach(base)?;
         at(base).set_duty_reg(0);
-        azos_drv_sys::kprintln!("[PWM] channel {} on SpacemiT K1 controller @ {:#010x}", ch, base);
+        azos_records::kprintln!("[PWM] channel {} on SpacemiT K1 controller @ {:#010x}", ch, base);
         Ok(())
     }
 

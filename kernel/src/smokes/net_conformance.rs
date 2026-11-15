@@ -857,7 +857,7 @@ pub(crate) fn run(nic_present: bool) {
             let rc = azos_net::ip::send(
                 &mac, &ip, &ip, azos_net::ip::IP_PROTO_UDP, probe);
             if rc != 0 {
-                azos_drv_sys::kerr!("[NET]  loopback FAIL rc={} - a local destination must not go to ARP", rc);
+                azos_records::kerr!("[NET]  loopback FAIL rc={} - a local destination must not go to ARP", rc);
             } else {
                 kprintln!("[NET]  loopback: local delivery OK (never reaches the wire)");
 
@@ -894,7 +894,7 @@ pub(crate) fn run(nic_present: bool) {
                     socket::socket_close(rx);
                     socket::socket_close(tx);
                 } else {
-                    azos_drv_sys::kerr!("[NET]  UDP loopback: could not create sockets");
+                    azos_records::kerr!("[NET]  UDP loopback: could not create sockets");
                 }
             }
         } else {

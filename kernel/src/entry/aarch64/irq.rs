@@ -37,7 +37,7 @@ pub fn arm_periodic_timer(period_ticks: u64) {
     let now = ARCH.now_ticks();
     // Through `timebase`, which records what this core programmed: a task
     // blocking on a timer deadline compares against that record.
-    azos_drv_sys::timebase::program_at(0, now.wrapping_add(period_ticks));
+    azos_time::program_at(0, now.wrapping_add(period_ticks));
 }
 
 /// Task 4c — prove FP/SIMD state survives an interrupt.
@@ -295,7 +295,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
         if period != 0 {
             use azos_arch::{Cpu, ARCH};
             now = ARCH.now_ticks();
-            azos_drv_sys::timebase::program_at(0, now.wrapping_add(period));
+            azos_time::program_at(0, now.wrapping_add(period));
         }
         let ticks = TICK_COUNT.fetch_add(1, Ordering::Release) + 1;
         if let Some(slot) = TICK_PER_HART.get(cpu) {
@@ -326,7 +326,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
         #[cfg(not(feature = "oneshot-canary"))]
         if period != 0 {
             if let Some(d) = azos_sched::nearest_timer_deadline() {
-                azos_drv_sys::timebase::arm_if_earlier(d);
+                azos_time::arm_if_earlier(d);
             }
         }
 

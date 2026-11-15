@@ -23,7 +23,8 @@ azos_common        = { workspace = true }
 azos_sync          = { workspace = true }
 azos_drv_api       = { workspace = true }
 azos_drv_base      = { workspace = true }
-azos_drv_sys       = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
 # The board controller's pin space (`azos_devif::gpio::BOARD_PINS`).
 azos_devif         = { workspace = true }
 # Kconfig GPIO_CONTROLLERS: the controllers `chips` keeps.

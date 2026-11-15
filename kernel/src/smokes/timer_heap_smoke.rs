@@ -29,8 +29,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_records::kprintln;
+use azos_time::{now, TIMER_FREQ};
 use azos_sched::WaitReason;
 
 /// Sleepers per online hart.

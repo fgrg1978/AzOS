@@ -78,7 +78,7 @@ pub(crate) fn net_poll_task(_: usize) {
     // task from the NIC IRQ instead of a timer — both design changes, neither
     // made here.
     // Kconfig `NET_POLL_PERIOD_US` (default 1000: the 1 ms above).
-    let hz = azos_drv_sys::timebase::freq();
+    let hz = azos_time::freq();
     let net_poll_interval: u64 = hz * azos_limits::NET_POLL_PERIOD_US / 1_000_000;
     // IRQ mode or no NIC, with no TCP deadline pending: nothing but an RX
     // MSI or a [`net_timer_kick`] can give this task work, so it sleeps
@@ -139,7 +139,7 @@ pub(crate) fn net_poll_task(_: usize) {
         // the self-heal ceiling (RX interrupt, or no NIC). TCP timing no
         // longer depends on this task's cadence: a 40 ms delayed ACK leaves
         // at 40 ms, not at the next 100 ms tick.
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         let ceiling = now + if !tick_on_demand { net_poll_interval } else { net_idle_ceiling_irq_mode };
         let dl = match azos_net::tcp::next_deadline() {
             Some(d) => d.max(now + 1).min(ceiling),
@@ -155,7 +155,7 @@ pub(crate) fn net_poll_task(_: usize) {
             let rx = azos_drv_net::net_queue::rx_irq_count();
             if rx != rx_seen {
                 announced = true;
-                let early = azos_drv_sys::timebase::now() < dl;
+                let early = azos_time::now() < dl;
                 let dispatched = NET_MSI_WAKES[1].load(Ordering::Relaxed);
                 let other = NET_MSI_WAKES[0].load(Ordering::Relaxed);
                 // "RX MSI" on virtio-pci (a gate row reads that line), "RX
@@ -191,7 +191,7 @@ pub(crate) fn start_net_poll() {
     // Prints the BOUND, not an invented rate: this task's cadence is whatever
     // the scheduler tick grants it (see `NET_POLL_INTERVAL`).
     kprintln!("[SCHED] Created net-poll task (IO-wait, <= sched_hz={} Hz) [hart {}]",
-              azos_drv_sys::timebase::sched_hz_get(), cpu);
+              azos_time::sched_hz_get(), cpu);
 }
 
 /// TID of `net_poll_task`, published by the task itself (0 = not running).

@@ -32,8 +32,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::buzzer::{buzzer_beep, buzzer_off, buzzer_tone, driver_tid, host};
 use azos_devhost::buzzer_host::PWM_CHANNEL as BUZZER_PWM_CHANNEL;
 use azos_topology::placement::{Cause, Host, Move, Reason};
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_records::kprintln;
+use azos_time::{now, TIMER_FREQ};
 
 /// How long the observer waits for the host (first start, and successor).
 const HOST_WAIT_MS: u64 = 5_000;

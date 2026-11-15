@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The clock discipline (`crates/drivers/sys/src/clockdisc.rs`) against a model
+//! The clock discipline (`crates/core/time/src/clockdisc.rs`) against a model
 //! clock: a counter that runs fast or slow by a fixed rate, a reference that
 //! is noisy, and a loop that ticks every 10 ms as the timer interrupt does.
 //!
@@ -12,7 +12,7 @@
 //! Wired by `mod discipline;` in `lib.rs`.
 
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/sys/src/clockdisc.rs"]
+#[path = "../../../../crates/core/time/src/clockdisc.rs"]
 mod clockdisc;
 
 use clockdisc::{Discipline, Params, State, Verdict, source};

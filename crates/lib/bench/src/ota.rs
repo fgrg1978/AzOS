@@ -6,7 +6,7 @@
 //! transfer.  Both are pure compute, good signal under TCG.
 
 use crate::{BenchResult, report, best_of};
-use azos_drv_sys::wcet::read_cycles;
+use azos_wcet::read_cycles;
 use azos_ota::pure;
 
 /// CRC-32 over a 256-byte chunk (one `PKT_OTA_CHUNK` payload).  Per-chunk

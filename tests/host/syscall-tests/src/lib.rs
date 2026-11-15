@@ -82,7 +82,9 @@ extern crate syscall_test_drivers as azos_drv_gpio;
 extern crate syscall_test_drivers as azos_drv_irqchip;
 extern crate syscall_test_drivers as azos_drv_power;
 extern crate syscall_test_drivers as azos_drv_sensor;
-extern crate syscall_test_drivers as azos_drv_sys;
+extern crate syscall_test_drivers as azos_records;
+extern crate syscall_test_drivers as azos_time;
+extern crate syscall_test_drivers as azos_console;
 extern crate syscall_test_drivers as azos_drv_virtio;
 
 // `handlers.rs` takes a disk call's bounce buffer from the heap

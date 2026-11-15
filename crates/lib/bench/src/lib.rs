@@ -168,7 +168,7 @@ pub const DEFAULT_ITERS: u64 = 1000;
 pub const BENCH_REPEATS: u32 = 5;
 
 /// Result of one microbenchmark.  All cycle counts come from
-/// `azos_drv_sys::wcet::read_cycles()`.
+/// `azos_wcet::read_cycles()`.
 #[derive(Copy, Clone)]
 pub struct BenchResult {
     /// Number of iterations executed per loop repetition.
@@ -279,7 +279,7 @@ pub fn best_of<F: FnMut() -> BenchResult>(mut f: F) -> BenchResult {
 /// — the dot becomes the JSON nesting key separator on the companion side.
 pub fn report(name: &str, r: &BenchResult) {
     if r.tail_measured {
-        azos_drv_sys::kconsoleln!(
+        azos_records::kconsoleln!(
             "[BENCH-RES] {} iters={} min_cycles={} max_cycles={} avg_cycles={} total_cycles={} repeats={}",
             name, r.iters, r.min_cycles, r.max_cycles, r.avg_cycles, r.total_cycles, r.repeats,
         );
@@ -296,7 +296,7 @@ pub fn report(name: &str, r: &BenchResult) {
         // bracket ran once, unadjusted. It is a claim about which
         // preemption outliers were rejected across repeated *whole loops*,
         // never a claim about a per-iteration distribution.
-        azos_drv_sys::kconsoleln!(
+        azos_records::kconsoleln!(
             "[BENCH-RES] {} iters={} avg_cycles={} total_cycles={} repeats={} tail=unmeasured",
             name, r.iters, r.avg_cycles, r.total_cycles, r.repeats,
         );
@@ -307,7 +307,7 @@ pub fn report(name: &str, r: &BenchResult) {
 /// expose "ops per millisecond" derived numbers without floating point.
 #[inline]
 pub fn cycles_to_ns(cycles: u64) -> u64 {
-    let freq = azos_drv_sys::timebase::TIMER_FREQ;
+    let freq = azos_time::TIMER_FREQ;
     if freq == 0 { return 0; }
     cycles.saturating_mul(1_000_000_000) / freq
 }
@@ -356,10 +356,10 @@ static BENCH_IN_PROGRESS: AtomicU64 = AtomicU64::new(0);
 /// out of the qemu.log directly.
 pub fn run_all(iters: u64) -> u32 {
     if BENCH_IN_PROGRESS.swap(1, Ordering::AcqRel) != 0 {
-        azos_drv_sys::kconsoleln!("[BENCH-RES] busy — another bench run in progress, skipping");
+        azos_records::kconsoleln!("[BENCH-RES] busy — another bench run in progress, skipping");
         return 0;
     }
-    azos_drv_sys::kconsoleln!("[BENCH-RES] ── run_all start iters={} ──", iters);
+    azos_records::kconsoleln!("[BENCH-RES] ── run_all start iters={} ──", iters);
     // Shadowed per enabled suite rather than `mut`: with no suite feature on
     // (a bare `cargo build` of the workspace member) a `mut` is never written.
     let emitted: u32 = 0;
@@ -391,7 +391,7 @@ pub fn run_all(iters: u64) -> u32 {
     #[cfg(feature = "asyncrt")]
     let emitted = emitted.saturating_add(asyncrt::run(iters));
 
-    azos_drv_sys::kconsoleln!("[BENCH-RES] ── run_all done emitted={} ──", emitted);
+    azos_records::kconsoleln!("[BENCH-RES] ── run_all done emitted={} ──", emitted);
     BENCH_IN_PROGRESS.store(0, Ordering::Release);
     emitted
 }
@@ -409,7 +409,7 @@ pub fn run_all_quiescent(iters: u64) -> u32 {
     if BENCH_IN_PROGRESS.swap(1, Ordering::AcqRel) != 0 {
         return 0;
     }
-    azos_drv_sys::kconsoleln!("[BENCH-RES] ── run_all start iters={} (boot/quiescent) ──", iters);
+    azos_records::kconsoleln!("[BENCH-RES] ── run_all start iters={} (boot/quiescent) ──", iters);
     // Shadowed per enabled suite rather than `mut`: with no suite feature on
     // (a bare `cargo build` of the workspace member) a `mut` is never written.
     let emitted: u32 = 0;
@@ -433,7 +433,7 @@ pub fn run_all_quiescent(iters: u64) -> u32 {
     #[cfg(feature = "asyncrt")]
     let emitted = emitted.saturating_add(asyncrt::run(iters));
 
-    azos_drv_sys::kconsoleln!("[BENCH-RES] ── run_all done emitted={} ──", emitted);
+    azos_records::kconsoleln!("[BENCH-RES] ── run_all done emitted={} ──", emitted);
     BENCH_IN_PROGRESS.store(0, Ordering::Release);
     emitted
 }

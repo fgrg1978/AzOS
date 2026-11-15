@@ -362,7 +362,7 @@ fn read_boot_meta_stored() -> BootMeta {
                 .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
-                azos_drv_sys::kwarn!(
+                azos_records::kwarn!(
                 "[OTA] WARNING: both BOOTMETA.A/.B are missing or failed CRC — \
                  falling back to the UNAUTHENTICATED legacy /fat/BOOTMETA \
                  (active_slot={}, min_fw_version={}). Anti-rollback floor from \

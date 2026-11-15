@@ -356,7 +356,7 @@ fn hung_host(_: usize) {
     HUNG_PRIO[0].store(prio(), Ordering::Release);
     HUNG_TAKEN_WAITING.store(waiting(), Ordering::Release);
     let t0 = HUNG_T0.load(Ordering::Acquire);
-    let took = azos_drv_sys::timebase::now().saturating_sub(t0) * 1000 / azos_drv_sys::timebase::freq();
+    let took = azos_time::now().saturating_sub(t0) * 1000 / azos_time::freq();
     HUNG_TAKE_MS.store(took.min(u64::from(u32::MAX)) as u32, Ordering::Release);
     HUNG_TOOK.store(true, Ordering::Release);
     let _ = crate::ktest::until_for(azos_limits::PROXY_REPLY_TIMEOUT_MS / 2, || !waiting());
@@ -374,7 +374,7 @@ fn hung_host(_: usize) {
 
 #[cfg(feature = "board-io")]
 fn hung_reader(_: usize) {
-    use azos_drv_sys::timebase::{freq, now};
+    use azos_time::{freq, now};
     let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, n_words: 1, ..MsgDesc::default() };
     let t0 = now();
     HUNG_T0.store(t0, Ordering::Release);
@@ -413,7 +413,7 @@ azos_ktest::ktest_late! {
         // The host samples the call task's priority after the read ended.
         crate::ktest::wait("the hung host never answered", || HUNG_PRIO[2].load(Ordering::Acquire) != 0)?;
         let (take, mid) = (HUNG_PRIO[0].load(Ordering::Acquire), HUNG_PRIO[1].load(Ordering::Acquire));
-        azos_drv_sys::kprintln!("# hung host: took the call {} ms into the read, the call task at {} then and {} halfway (0: the read had ended)",
+        azos_records::kprintln!("# hung host: took the call {} ms into the read, the call task at {} then and {} halfway (0: the read had ended)",
             HUNG_TAKE_MS.load(Ordering::Acquire), take, mid);
         if !HUNG_TAKEN_WAITING.load(Ordering::Acquire) {
             return Err("the host took the call only after the read had ended: the lend cannot be judged");
@@ -424,7 +424,7 @@ azos_ktest::ktest_late! {
         if HUNG_SERVER[1].load(Ordering::Acquire) != 1 {
             return Err("the call reached the host without a deadline, so nothing was lent to it");
         }
-        azos_drv_sys::kprintln!("# hung host: the host held the call at priority {} (reader {}, its own {})",
+        azos_records::kprintln!("# hung host: the host held the call at priority {} (reader {}, its own {})",
             HUNG_SERVER[0].load(Ordering::Acquire), PRIO, azos_sched::DEFAULT_PRIORITY);
         if HUNG_SERVER[0].load(Ordering::Acquire) != PRIO {
             return Err("the host did not run at the waiting reader's priority");

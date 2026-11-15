@@ -86,7 +86,7 @@ fn device_id(h: Handle) -> Option<azos_drv_base::instances::DeviceId> {
 /// `INSTANCE_UNBIND_WAIT_US` from the first time it is asked.
 #[cfg(feature = "gpio-soft-expander")]
 fn unbind_wait() -> impl FnMut() -> bool {
-    use azos_drv_sys::timebase::{now, TIMER_FREQ};
+    use azos_time::{now, TIMER_FREQ};
     let wait = azos_limits::INSTANCE_UNBIND_WAIT_US as u64 * TIMER_FREQ / 1_000_000;
     let mut end = None;
     move || {
@@ -142,7 +142,7 @@ impl Env for KernelEnv<'_> {
         #[cfg(feature = "soc")]
         if let (true, Some(node)) = (super::hwbus::wants_resources(driver), dev.dt_node) {
             if let Err(e) = super::soc::bind(node) {
-                azos_drv_sys::kwarn!("[HWBUS] {} resources for {} refused: {:?}", dev.name.as_str(), driver, e);
+                azos_records::kwarn!("[HWBUS] {} resources for {} refused: {:?}", dev.name.as_str(), driver, e);
                 return Err(ProbeError::Resources);
             }
         }
@@ -154,7 +154,7 @@ impl Env for KernelEnv<'_> {
         #[cfg(feature = "soc")]
         if let (true, Some(node)) = (super::hwbus::wants_resources(driver), dev.dt_node) {
             if let Err(e) = super::soc::unbind(node) {
-                azos_drv_sys::kwarn!("[HWBUS] {} resources of {} not all released: {:?}", dev.name.as_str(), driver, e);
+                azos_records::kwarn!("[HWBUS] {} resources of {} not all released: {:?}", dev.name.as_str(), driver, e);
             }
         }
         let _ = (driver, dev);
@@ -478,7 +478,7 @@ fn gpio_soft_probe(_: &mut KernelEnv<'_>, h: Handle, _: &Device) -> R {
 fn gpio_soft_unbind(_: &mut KernelEnv<'_>, h: Handle, _: &Device) -> R {
     let dev = device_id(h).ok_or(ProbeError::Failed)?;
     azos_drv_gpio::chips::unregister(dev, &mut unbind_wait()).map(|_| ()).map_err(|e| {
-        azos_drv_sys::kwarn!("[GPIO] the soft expander stays bound: {:?}", e);
+        azos_records::kwarn!("[GPIO] the soft expander stays bound: {:?}", e);
         ProbeError::Failed
     })
 }

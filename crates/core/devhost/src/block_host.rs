@@ -169,7 +169,7 @@ pub fn scope(badge: u32, write: bool, sector: u64, len: usize) -> Result<(u64, u
         let prior = BLOCK_SCOPE_REFUSALS.fetch_add(1, Ordering::Relaxed);
         crate::denial::untyped(ty::ENDPOINT, badge, write);
         if prior < 8 {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[BLOCK] scope: tid {} partition {} refused {} sector {}+{}",
                 azos_sched::current_task_tid(), part,
                 if write { "write" } else { "read" }, sector, count);

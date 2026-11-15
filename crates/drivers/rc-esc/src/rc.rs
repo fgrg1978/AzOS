@@ -378,7 +378,7 @@ pub fn rc_init(mode: RcMode) {
             // Not ready until a decoded frame arrives through
             // `rc_feed_byte` (SBUS); PPM has no byte source at all. Fail
             // closed rather than fabricate a live link.
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[RC] {} receiver: held in failsafe (not ready) until a frame arrives",
                 if mode_val == 0 { "SBUS" } else { "PPM" }
             );
@@ -387,7 +387,7 @@ pub fn rc_init(mode: RcMode) {
         }
     }
 
-    rc_publish(RC_STATE.latest().1.channels, azos_drv_sys::timebase::now());
+    rc_publish(RC_STATE.latest().1.channels, azos_time::now());
 
     let mode_name = match mode {
         RcMode::Sbus => "SBUS",
@@ -395,7 +395,7 @@ pub fn rc_init(mode: RcMode) {
         #[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "rpi5")))]
         RcMode::Simulated => "Simulated",
     };
-    azos_drv_sys::kprintln!("[RC] Initialized (mode: {})", mode_name);
+    azos_records::kprintln!("[RC] Initialized (mode: {})", mode_name);
 }
 
 /// Read current RC channel values.
@@ -421,7 +421,7 @@ pub fn rc_last_update() -> u64 {
 ///
 /// Updates channel values and resets failsafe timer.
 pub fn rc_set_channels(channels: &[u16; 16]) {
-    rc_publish(*channels, azos_drv_sys::timebase::now());
+    rc_publish(*channels, azos_time::now());
     RC_FAILSAFE.store(false, Ordering::Release);
 }
 
@@ -476,7 +476,7 @@ pub fn rc_is_ready() -> bool {
 /// Print RC status info.
 pub fn rc_info() {
     if !RC_READY.load(Ordering::Acquire) {
-        azos_drv_sys::kconsoleln!("[RC] Not initialized");
+        azos_records::kconsoleln!("[RC] Not initialized");
         return;
     }
     let mode_val = RC_MODE.load(Ordering::Relaxed);
@@ -486,12 +486,12 @@ pub fn rc_info() {
         _ => "Simulated",
     };
     let failsafe = RC_FAILSAFE.load(Ordering::Acquire);
-    azos_drv_sys::kconsoleln!("[RC] Mode: {}  Failsafe: {}  Frames: {} (bad {})", mode_name,
+    azos_records::kconsoleln!("[RC] Mode: {}  Failsafe: {}  Frames: {} (bad {})", mode_name,
         failsafe, RC_FRAMES.load(Ordering::Acquire), RC_FRAMES_BAD.load(Ordering::Relaxed));
 
     let channels = RC_STATE.latest().1.channels;
-    azos_drv_sys::kconsoleln!("[RC] CH1(roll)={} CH2(pitch)={} CH3(thr)={} CH4(yaw)={}",
+    azos_records::kconsoleln!("[RC] CH1(roll)={} CH2(pitch)={} CH3(thr)={} CH4(yaw)={}",
         channels[0], channels[1], channels[2], channels[3]);
-    azos_drv_sys::kconsoleln!("[RC] CH5(mode)={} CH6(aux)={}",
+    azos_records::kconsoleln!("[RC] CH5(mode)={} CH6(aux)={}",
         channels[4], channels[5]);
 }

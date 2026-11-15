@@ -371,7 +371,7 @@ The Linux personality's terminal (`/dev/ptmx`, termios) is not mapped onto this
 object. A foreground Linux job reads the console through the kernel's own
 discipline while the owner lends it input (section 3.5).
 
-Source: `crates/drivers/sys/src/console_rx.rs` (`RxOwner`),
+Source: `crates/drivers/console/src/console_rx.rs` (`RxOwner`),
 `crates/core/syscall/src/ushell.rs` (`sys_console_wait`),
 `crates/core/abi/src/invoke.rs` (`LOG_CONSOLE_WRITE`, `LOG_CONSOLE_WAIT`),
 `userspace/lib/term/src/lib.rs`, `userspace/services/termd/src/disc.rs`,

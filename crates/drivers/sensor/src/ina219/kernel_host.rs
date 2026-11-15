@@ -26,7 +26,7 @@ use azos_ina219::{Bus, Ina219, Monitor, INA219_ADDR, INA219_BUS, INA219_POLL_HZ}
 use azos_rings::{Log, Writer};
 use azos_sync::SpinLock;
 
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_time::{now, TIMER_FREQ};
 
 /// Time between chip samples, in timebase ticks: 1 / `INA219_POLL_HZ`.
 pub const SAMPLE_PERIOD_TICKS: u64 = TIMER_FREQ / INA219_POLL_HZ as u64;

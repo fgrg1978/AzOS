@@ -51,7 +51,7 @@ fn driver(_: usize) {
         if t != 0 && sched::ktest_parked(t) {
             break t;
         }
-        let until = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ / 500;
+        let until = azos_time::now() + azos_time::TIMER_FREQ / 500;
         azos_sched::task_block(azos_sched::WaitReason::Timer(until));
     };
     GO.store(true, Ordering::Release);
@@ -59,7 +59,7 @@ fn driver(_: usize) {
     let r = STEPS[STEP.load(Ordering::Acquire)](tid);
     azos_arch::ARCH.restore(irq);
     if let Err(why) = r {
-        azos_drv_sys::kprintln!("# fair tree: {}", why);
+        azos_records::kprintln!("# fair tree: {}", why);
     }
     ANSWER.store(if r.is_ok() { PASSED } else { FAILED }, Ordering::Release);
 }

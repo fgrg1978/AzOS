@@ -670,10 +670,10 @@ Perfetto JSON directly.
 
 ## Kernel log
 
-Source: `crates/drivers/sys/src/uart.rs`, `crates/drivers/sys/src/console_defer.rs`,
+Source: `crates/drivers/console/src/uart.rs`, `crates/drivers/console/src/console_defer.rs`,
 `config/kernel/Kconfig.trace` (`LOG_LEVEL`), `crates/core/actuation/src/logger.rs`.
 
-Kernel output goes to the console UART through macros in `azos_drv_sys`:
+Kernel output goes to the console UART through the macros of `azos_records::log`, which the console (`azos_console`) serves:
 
 | Macro | Level | Use |
 |-------|-------|-----|
@@ -764,7 +764,7 @@ telemetry: they keep the flight recorder's own ring and files below.
 The kernel tracer (`region::trace`, `tracectl`) is not a ring of this region: it keeps another
 clock (per-CPU cycle stamps), another full-ring policy (drop the newest) and other consumers.
 
-**Structured log** (Kconfig `KLOG`; `crates/drivers/sys/src/klog.rs`, `klog/wire.rs`). Each
+**Structured log** (Kconfig `KLOG`; `crates/drivers/console/src/klog.rs`, `klog/wire.rs`). Each
 line the macros above print is also a record of the substrate's kernel-log ring of
 `KLOG_ENTRIES` slots of 320 bytes: the envelope (its kind is the level) and a payload of a
 24-byte module path and a 256-byte message. The console path is unchanged: the line is

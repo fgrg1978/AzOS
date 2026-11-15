@@ -111,14 +111,14 @@ pub(crate) fn recover_persistent_state() {
                     link_key_reason = "key loaded";
                 }
                 Err(azos_crypto::secure_channel::LinkKeyFault::Malformed) => {
-                    azos_drv_sys::kerr!("[SECCHAN] link key REFUSED: reserved sector {} holds no valid \
+                    azos_records::kerr!("[SECCHAN] link key REFUSED: reserved sector {} holds no valid \
                                link-key record (magic, version or integrity tag wrong, or a zero \
                                key) — companion link down",
                         crate::reserved_tail::LINK_KEY);
                     link_key_reason = "key sector malformed (no valid link-key record)";
                 }
                 Err(azos_crypto::secure_channel::LinkKeyFault::Absent) => {
-                    azos_drv_sys::kwarn!("[SECCHAN] link key absent (reserved sector {} unreadable, \
+                    azos_records::kwarn!("[SECCHAN] link key absent (reserved sector {} unreadable, \
                                not ours, or all-zero) — companion link down",
                         crate::reserved_tail::LINK_KEY);
                     link_key_reason = "key sector absent/unprovisioned";
@@ -185,13 +185,13 @@ pub(crate) fn recover_persistent_state() {
                     match operator_key_pin_install(&key) {
                         KeyPin::Installed => kprintln!("[ESTOP] operator release authority \
                                    provisioned from signed topology ([operator] section)"),
-                        KeyPin::Changed => azos_drv_sys::kerr!("[ESTOP] the topology's [operator] \
+                        KeyPin::Changed => azos_records::kerr!("[ESTOP] the topology's [operator] \
                                    key differs from the one this robot pinned — key refused and \
                                    recorded, every release refused"),
-                        KeyPin::NotDurable => azos_drv_sys::kerr!("[ESTOP] the topology's [operator] \
+                        KeyPin::NotDurable => azos_records::kerr!("[ESTOP] the topology's [operator] \
                                    key could not be pinned in the flight recorder — key refused, \
                                    every release refused"),
-                        KeyPin::Zero => azos_drv_sys::kwarn!("[ESTOP] topology declared an \
+                        KeyPin::Zero => azos_records::kwarn!("[ESTOP] topology declared an \
                                    [operator] key but it was rejected — every release refused"),
                     }
                 }
@@ -208,19 +208,19 @@ pub(crate) fn recover_persistent_state() {
                         if n == OPERATOR_KEY_BYTES as i32
                             && azos_actuation::estop::operator_authority_init(&op_key_buf)
                         {
-                            azos_drv_sys::kwarn!("[ESTOP] /fat/OPERATOR.PUB loaded (UNSIGNED, \
+                            azos_records::kwarn!("[ESTOP] /fat/OPERATOR.PUB loaded (UNSIGNED, \
                                        development build only) — release authority provisioned");
                         } else {
-                            azos_drv_sys::kwarn!("[ESTOP] /fat/OPERATOR.PUB missing/wrong-size/all-zero — \
+                            azos_records::kwarn!("[ESTOP] /fat/OPERATOR.PUB missing/wrong-size/all-zero — \
                                        no release authority provisioned, every release refused");
                         }
                     } else {
-                        azos_drv_sys::kwarn!("[ESTOP] /fat/OPERATOR.PUB absent — no release authority \
+                        azos_records::kwarn!("[ESTOP] /fat/OPERATOR.PUB absent — no release authority \
                                    provisioned, every release refused");
                     }
                 }
                 OperatorKeySource::None => {
-                    azos_drv_sys::kwarn!("[ESTOP] no [operator] key in the signed topology; a release \
+                    azos_records::kwarn!("[ESTOP] no [operator] key in the signed topology; a release \
                                build ignores /fat/OPERATOR.PUB — every release refused");
                 }
             }
@@ -231,7 +231,7 @@ pub(crate) fn recover_persistent_state() {
             // release (`ReleaseDenial::NoDeviceIdentity`).
             match boot::read_device_record() {
                 Some(r) => azos_actuation::estop::release_device_init(&r.device_id),
-                None => azos_drv_sys::kwarn!("[ESTOP] no device record: release warrants bind no robot \
+                None => azos_records::kwarn!("[ESTOP] no device record: release warrants bind no robot \
                            ({})", if azos_limits::BUILD_TYPE_DEV { "development build: the zero id" }
                                   else { "every release refused" }),
             }
@@ -264,13 +264,13 @@ pub(crate) fn recover_persistent_state() {
                     [LOGIN_METHOD_COMPANION_LINK, 0, LOGIN_NO_KEY],
                 );
                 if azos_crypto::secure_channel::link_provisioning_enforced() {
-                    azos_drv_sys::kerr!("[SECCHAN] FATAL: companion link has no key — {} — \
+                    azos_records::kerr!("[SECCHAN] FATAL: companion link has no key — {} — \
                                link-provisioning-enforced is compiled in, refusing to boot \
                                (decision {})",
                         link_key_reason, receipt);
                     loop { azos_arch::Cpu::wait_for_interrupt(&azos_arch::ARCH); }
                 }
-                azos_drv_sys::kwarn!("[SECCHAN] WARNING: companion link has no key — {} \
+                azos_records::kwarn!("[SECCHAN] WARNING: companion link has no key — {} \
                            (link-provisioning-enforced not compiled in — booting anyway, \
                            the link stays down; decision {})",
                     link_key_reason, receipt);
@@ -295,14 +295,14 @@ pub(crate) fn recover_persistent_state() {
         let cfg_hz = azos_config::cfg_get_u32(b"sched_hz", sched_hz_default);
         let sched_hz_res = azos_config::resolve_sched_hz(
             cfg_hz, sched_hz_default, sched_hz_floor);
-        azos_drv_sys::timebase::sched_hz_set(sched_hz_res.effective as u64);
+        azos_time::sched_hz_set(sched_hz_res.effective as u64);
         if sched_hz_res.clamped {
-            azos_drv_sys::kwarn!("[CFG] sched_hz: CONFIG.INI requested {} Hz, clamped to {} Hz \
+            azos_records::kwarn!("[CFG] sched_hz: CONFIG.INI requested {} Hz, clamped to {} Hz \
                        (compile-time default {} Hz, floor {} Hz)",
                 sched_hz_res.requested, sched_hz_res.effective,
                 sched_hz_default, sched_hz_floor);
         }
-        kprintln!("[CFG] sched_hz={}", azos_drv_sys::timebase::sched_hz_get());
+        kprintln!("[CFG] sched_hz={}", azos_time::sched_hz_get());
 
         // Behavior layers.
         #[cfg(feature = "use-robot")]

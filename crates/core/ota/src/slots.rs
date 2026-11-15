@@ -61,7 +61,7 @@ pub(crate) fn fs_replace_file(path: &[u8], bytes: &[u8]) -> Result<(), &'static 
 /// Say that a BOOTMETA file was not written, and at which step.
 fn report_meta_write(path: &[u8], result: Result<(), &'static str>) {
     if let Err(step) = result {
-        azos_drv_sys::kerr!(
+        azos_records::kerr!(
             "[OTA] {} not written: {} failed",
             core::str::from_utf8(path).unwrap_or("BOOTMETA"),
             step
@@ -197,14 +197,14 @@ pub fn ota_void_unconfirmed_boot() -> VoidOutcome {
     let (slot, count) = ((packed >> 32) as u8, packed as u32);
     let mut meta = ota_read_boot_meta();
     if !ota_void_boot_pure(&mut meta, slot, count) {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[OTA] orderly shutdown: BOOTMETA no longer holds this boot's mark (slot={} count={}): left alone",
             ota_slot_char(meta.active_slot), meta.boot_count);
         return VoidOutcome::RecordMoved;
     }
     ota_write_boot_meta(&meta);
     ota_apply_meta(&meta);
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[OTA] orderly shutdown before the boot was confirmed: its mark voided (boot_count {} -> {})",
         count, meta.boot_count);
     VoidOutcome::Voided { from: count }
@@ -255,7 +255,7 @@ pub fn ota_mark_boot_good() {
     let running = running_slot();
     let mut meta = ota_read_boot_meta();
     if let Err(why) = ota_confirm_boot_pure(&mut meta, recorded, running) {
-        azos_drv_sys::kerr!(
+        azos_records::kerr!(
             "[OTA] Boot NOT confirmed: {:?} (record: slot={} count={}); record, floors and counters left alone",
             why, ota_slot_char(meta.active_slot), meta.boot_count);
         return;
@@ -268,8 +268,8 @@ pub fn ota_mark_boot_good() {
     floor::commit(pure::ota_confirmed_epoch(&meta));
     ota_write_boot_meta(&meta);
     CFG_OTA_BOOT_COUNT.store(0, Ordering::Release);
-    azos_drv_sys::wdt::crash_counter_reset();
-    azos_drv_sys::kprintln!("[OTA] Boot marked good (slot={})",
+    azos_wdt::crash_counter_reset();
+    azos_records::kprintln!("[OTA] Boot marked good (slot={})",
         ota_slot_char(meta.active_slot));
 }
 
@@ -413,26 +413,26 @@ pub fn ota_boot_validate() -> BootValidation {
     // boot does not know which image executes.
     RUNNING_SLOT.store(attested.confirmable().map_or(SLOT_UNKNOWN, u32::from), Ordering::Release);
     match attested {
-        pure::RunningSlot::Mismatch { loader, record } => azos_drv_sys::kerr!(
+        pure::RunningSlot::Mismatch { loader, record } => azos_records::kerr!(
             "[OTA] The loader ran slot {} but BOOTMETA names slot {}: this boot is judged as slot {} \
              and will not be confirmed",
             ota_slot_char(loader), ota_slot_char(record), ota_slot_char(loader)),
-        pure::RunningSlot::Missing(record) => azos_drv_sys::kerr!(
+        pure::RunningSlot::Missing(record) => azos_records::kerr!(
             "[OTA] The loader did not name the slot it loaded but this build requires it: BOOTMETA names slot {}, \
              this boot is judged as that slot and will not be confirmed",
             ota_slot_char(record)),
-        pure::RunningSlot::Unattested(_) => azos_drv_sys::kprintln!(
+        pure::RunningSlot::Unattested(_) => azos_records::kprintln!(
             "[OTA] The loader did not name the slot it loaded: the running slot is taken from BOOTMETA"),
         pure::RunningSlot::Attested(_) => {}
     }
 
     if outcome == BootValidateOutcome::RolledBack {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[OTA] Boot loop detected (max={}) — rolling back to slot {}",
             max_attempts,
             ota_slot_char(meta.last_good));
     } else if outcome == BootValidateOutcome::Exhausted {
-        azos_drv_sys::kerr!(
+        azos_records::kerr!(
             "[OTA] Boot loop detected (max={}) with nothing to roll back to: slot {} IS \
              last_good. Count kept at {}; boot attempts exhausted.",
             max_attempts,
@@ -443,7 +443,7 @@ pub fn ota_boot_validate() -> BootValidation {
         // fallback slot is recorded in `bad_slots` as having failed secure
         // boot. Loud, because the device is now in a state that needs an OTA
         // or a reflash — and silent-and-rolling-back is precisely the attack.
-        azos_drv_sys::kerr!(
+        azos_records::kerr!(
             "[OTA] Boot loop detected (max={}) — REFUSING to roll back: slot {} \
              failed secure-boot verification (bad_slots={:#04x}). Staying on \
              slot {}; install a signed image or reflash.",
@@ -470,7 +470,7 @@ pub fn ota_boot_validate() -> BootValidation {
     // changes. Without this field, a verdict written by one boot would be
     // invisible on every boot after it — and "did it persist" is the whole
     // point of writing it down.
-    azos_drv_sys::kprintln!("[OTA] Boot: slot={} count={}/{} last_good={} bad_slots={:#04x}",
+    azos_records::kprintln!("[OTA] Boot: slot={} count={}/{} last_good={} bad_slots={:#04x}",
         ota_slot_char(meta.active_slot),
         meta.boot_count, max_attempts,
         ota_slot_char(meta.last_good),
@@ -591,7 +591,7 @@ pub fn ota_update_switch() -> Result<update::Verified, UpdateError> {
     {
         return Err(UpdateError::Record);
     }
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[OTA] System update: slot {} (epoch {}, fw {}) switched to; reboot to apply, it confirms after the boot is good",
         ota_slot_char(v.slot), v.sec_epoch, v.fw_version);
     Ok(v)

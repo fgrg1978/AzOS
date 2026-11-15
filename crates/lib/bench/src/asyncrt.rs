@@ -47,7 +47,7 @@
 //! feature; zero cost in any build that does not enable it.
 
 use crate::{BenchResult, report, best_of};
-use azos_drv_sys::wcet::read_cycles;
+use azos_wcet::read_cycles;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};

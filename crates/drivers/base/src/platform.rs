@@ -116,11 +116,11 @@ pub mod hw {
     pub const PLATFORM_NAME: &str = "QEMU virt (aarch64)";
 
     /// PL011 UART0 base — QEMU `virt` machine (`hw/arm/virt.c`'s
-    /// `VIRT_UART0` MemMapEntry). See `crates/drivers/sys/src/uart.rs`'s `pl011` module
+    /// `VIRT_UART0` MemMapEntry). See `crates/drivers/console/src/uart.rs`'s `pl011` module
     /// for the register layout.
     pub const UART_BASE:   usize = 0x0900_0000;
     pub const UART_COMPATIBLE: &str = "arm,pl011";
-    // UART IRQ number lives in `azos_drv_sys::uart::UART_IRQ`, not here — matching
+    // UART IRQ number lives in `azos_console::uart::UART_IRQ`, not here — matching
     // the convention the RISC-V blocks above already use (10/32 are defined
     // in `uart.rs`, per-feature, not in `platform::hw`).
     /// ARMv8 generic-timer counter frequency (`CNTFRQ_EL0`), as QEMU's

@@ -1168,7 +1168,7 @@ enum Into {
 /// few stores, so a handle frees in well under a round; the bound is for a
 /// holder that never lets go.
 const BUSY_ROUNDS: usize = 1 << 12;
-const BUSY_WAIT_TICKS: u64 = azos_drv_sys::timebase::TIMER_FREQ / 20_000;
+const BUSY_WAIT_TICKS: u64 = azos_time::TIMER_FREQ / 20_000;
 
 /// The CPU whose queue a push tries first.
 fn home_queue() -> usize {
@@ -1178,7 +1178,7 @@ fn home_queue() -> usize {
     }
     // percpu-hint: a placement hint under the caller's interrupt mask; the
     // writer handle, not the CPU number, is what keeps one producer per queue
-    azos_drv_sys::klog::cpu_tag() as usize % LOG_QUEUES
+    azos_console::klog::cpu_tag() as usize % LOG_QUEUES
 }
 
 /// Runtime canary `log-queue-full-drops` (the kernel arms it at boot) and the
@@ -1593,7 +1593,7 @@ fn announce_latch_durable() {
     }
     if LATCH_PENDING.compare_exchange(pend, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
         LATCH_DURABLE.fetch_add(1, Ordering::Relaxed);
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[SAFETY] ESTOP record durable (action {}): fsync confirmed",
             LATCH_PENDING_ACTION.load(Ordering::Relaxed),
         );
@@ -2168,7 +2168,7 @@ fn next_record(st: &mut Flush) -> Option<Queued> {
             if seq <= st.next || cfg!(feature = "durable-merge-canary") {
                 if seq < st.next {
                     // A number stepped over after the wait, published late.
-                    azos_drv_sys::kwarn!("[LOG] record {} written after its successors", seq);
+                    azos_records::kwarn!("[LOG] record {} written after its successors", seq);
                 }
                 st.next = st.next.max(seq + 1);
                 return st.fronts[i].take();
@@ -2196,7 +2196,7 @@ fn next_record(st: &mut Flush) -> Option<Queued> {
             continue;
         }
         if LOG_HOLES.fetch_add(1, Ordering::Relaxed) == 0 {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[LOG] record {} was never published ({}): stepped over",
                 st.next, if writing { "its producer did not finish" } else { "not pushed" });
         }
@@ -2456,7 +2456,7 @@ fn receipt_note(payload: &[u8; LOG_PAYLOAD_BYTES], ts: u64) {
 /// of `now` (another hart's clock read a moment later). Exact and free of
 /// overflow for any tick count.
 fn receipt_ms(ts: u64, now: u64) -> u64 {
-    let (t, f) = (now.saturating_sub(ts), azos_drv_sys::timebase::TIMER_FREQ);
+    let (t, f) = (now.saturating_sub(ts), azos_time::TIMER_FREQ);
     (t / f).saturating_mul(1000).saturating_add((t % f) * 1000 / f)
 }
 
@@ -2928,8 +2928,8 @@ fn telemetry(kind: u8, payload: [u8; LOG_PAYLOAD_BYTES]) {
         clock: azos_records::CLOCK_TIMEBASE,
         kind: kind as u16,
         len: LOG_PAYLOAD_BYTES as u16,
-        cpu: azos_drv_sys::klog::cpu_tag(),
-        flags: azos_drv_sys::timebase::stamp_flags(),
+        cpu: azos_console::klog::cpu_tag(),
+        flags: azos_console::klog::stamp_flags(),
     };
     w.publish(&h, |p| p.bytes(0, &payload));
 }
@@ -3009,16 +3009,16 @@ fn note_latch_lost(payload: &[u8; LOG_PAYLOAD_BYTES], why: Refused) {
     if payload[0] == SAFETY_ESTOP && estop_action_latches(payload[1]) == Some(true) {
         LATCH_LOST.fetch_add(1, Ordering::Relaxed);
         match why {
-            Refused::Busy => azos_drv_sys::kwarn!(
+            Refused::Busy => azos_records::kwarn!(
                 "[SAFETY] ESTOP record LOST (action {}): every recorder queue's writer stayed taken", payload[1]),
-            Refused::Full { .. } => azos_drv_sys::kwarn!(
+            Refused::Full { .. } => azos_records::kwarn!(
                 "[SAFETY] ESTOP record LOST (action {}): every recorder queue is full (the safety reserve too)", payload[1]),
         }
     }
 }
 
 fn now_ticks() -> u64 {
-    azos_drv_sys::timebase::now()
+    azos_time::now()
 }
 
 /// The clock the busy wait's time bound reads. A host test can freeze it, so
@@ -3716,7 +3716,7 @@ mod receipt_index_tests {
 
     /// Timebase ticks in `ms` milliseconds.
     fn ms(n: u64) -> u64 {
-        n * (azos_drv_sys::timebase::TIMER_FREQ / 1000)
+        n * (azos_time::TIMER_FREQ / 1000)
     }
 
     /// An effect payload: kind, class, subject.
@@ -3783,7 +3783,7 @@ mod receipt_index_tests {
     /// overflows and reads a receipt from the future as age 0.
     #[test]
     fn age_is_exact_and_bounded() {
-        let f = azos_drv_sys::timebase::TIMER_FREQ;
+        let f = azos_time::TIMER_FREQ;
         assert_eq!(receipt_ms(0, f), 1000);
         assert_eq!(receipt_ms(0, f / 1000 - 1), 0);
         assert_eq!(receipt_ms(7, 7 + 3 * f + f / 2), 3500);

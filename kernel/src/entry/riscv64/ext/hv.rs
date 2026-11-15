@@ -39,7 +39,7 @@ pub(crate) fn wire(sstc_on: bool) {
     let w = Wiring::resolve(h, sstc_on, h && probe::smstateen_probe(), ids, files);
     inject::wire(w);
     if h {
-        azos_drv_sys::kprintln!("[HV] guest wiring: sstc={} smstateen={} imsic-guest-ids={}",
+        azos_records::kprintln!("[HV] guest wiring: sstc={} smstateen={} imsic-guest-ids={}",
             w.sstc, w.smstateen, w.guest_ids);
     }
 }

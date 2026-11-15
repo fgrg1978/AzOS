@@ -83,7 +83,7 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallTask<W, SHARE, LE
     }
 
     fn kick(&self) {
-        wake(self.tid(), park_reason(azos_drv_sys::timebase::now()));
+        wake(self.tid(), park_reason(azos_time::now()));
     }
 
     fn task(arg: usize) {
@@ -93,11 +93,11 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallTask<W, SHARE, LE
         loop {
             let job = this.slot.lock().take();
             let Some(job) = job else {
-                let _ = azos_sched::task_block_outcome(WaitReason::Timer(park_reason(azos_drv_sys::timebase::now())));
+                let _ = azos_sched::task_block_outcome(WaitReason::Timer(park_reason(azos_time::now())));
                 continue;
             };
             let mut msg = job.msg;
-            msg.deadline = carried_deadline_ns(msg.deadline, job.until, azos_drv_sys::timebase::freq());
+            msg.deadline = carried_deadline_ns(msg.deadline, job.until, azos_time::freq());
             let res = (this.run)(job.node, &mut msg).map_err(deadline_error);
             let woken = this.slot.lock().finish(job.seq, &msg, res);
             let me = azos_sched::current_task_tid();
@@ -123,14 +123,14 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallTask<W, SHARE, LE
             return Err(IdlError::Transport(-1));
         }
         let me = azos_sched::current_task_tid();
-        let deadline = deadline_in(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::freq(), reply_ms);
+        let deadline = deadline_in(azos_time::now(), azos_time::freq(), reply_ms);
         let posted = self.slot.lock().post(me, deadline, node, msg)?;
         let _lent = Lent::to(self.tid(), me);
         if posted.wake {
             self.kick();
         }
         loop {
-            let (polled, unread) = self.slot.lock().poll(posted.waiter, azos_drv_sys::timebase::now());
+            let (polled, unread) = self.slot.lock().poll(posted.waiter, azos_time::now());
             self.give_back(unread);
             match polled {
                 Poll::Answer(m, res) => {

@@ -27,4 +27,5 @@ azos_buzzer        = { workspace = true }
 azos_devif         = { workspace = true }
 azos_drv_api       = { workspace = true }
 azos_drv_base      = { workspace = true }
-azos_drv_sys       = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }

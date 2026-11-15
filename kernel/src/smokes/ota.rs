@@ -23,9 +23,9 @@ pub(crate) fn orderly_reboot_smoke_task(_: usize) {
     if !ORDERLY_SMOKE_FRESH.load(Ordering::Acquire) {
         return;
     }
-    let t = azos_drv_sys::timebase::now() + 3 * azos_drv_sys::timebase::TIMER_FREQ;
+    let t = azos_time::now() + 3 * azos_time::TIMER_FREQ;
     azos_sched::task_block(azos_sched::WaitReason::Timer(t));
-    let up_ms = azos_drv_sys::timebase::now() / (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
+    let up_ms = azos_time::now() / (azos_time::TIMER_FREQ / 1000).max(1);
     kprintln!("[ORDERLY] smoke: sys_reboot at {} ms of uptime, before the boot is confirmed", up_ms);
     azos_syscall::handlers::reboot_orderly();
 }
@@ -38,7 +38,7 @@ pub(crate) fn orderly_reboot_smoke_task(_: usize) {
 /// own sync can put the file on the medium. The host reads the volume back.
 #[cfg(feature = "power-off-durability-smoke")]
 pub(crate) fn power_off_durability_smoke_task(_: usize) {
-    use azos_drv_sys::timebase::{now, TIMER_FREQ};
+    use azos_time::{now, TIMER_FREQ};
     const BODY: &[u8] = b"durable-ok\n";
     let past = (u64::from(azos_ota::OTA_BOOT_GOOD_DELAY_S) + 5) * TIMER_FREQ;
     while now() < past {
@@ -65,7 +65,7 @@ pub(crate) fn power_off_durability_smoke_task(_: usize) {
 #[cfg(feature = "orderly-drain-smoke")]
 pub(crate) fn orderly_drain_smoke_task(_: usize) {
     use azos_actuation::logger;
-    use azos_drv_sys::timebase::{now, TIMER_FREQ};
+    use azos_time::{now, TIMER_FREQ};
     let past = (u64::from(azos_ota::OTA_BOOT_GOOD_DELAY_S) + 5) * TIMER_FREQ;
     while now() < past {
         azos_sched::task_block(azos_sched::WaitReason::Timer(past));
@@ -94,7 +94,7 @@ pub(crate) fn orderly_drain_smoke_task(_: usize) {
 #[cfg(feature = "safe-mode-smoke")]
 pub(crate) fn safe_mode_probe_task(_: usize) {
     use azos_behavior::companion_protocol::{PayloadCmd, PAYLOAD_ON, PAYLOAD_TYPE_SPRAY};
-    use azos_drv_sys::timebase::{now, TIMER_FREQ};
+    use azos_time::{now, TIMER_FREQ};
     use azos_robot::motor::{motor_set_reporting, motor_state, MotorDir, MOTOR_REFUSED_HALTED};
     fn sleep_ms(ms: u64) {
         azos_sched::task_block(azos_sched::WaitReason::Timer(now() + ms * (TIMER_FREQ / 1000).max(1)));

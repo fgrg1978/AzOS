@@ -25,7 +25,9 @@ azos_sync = { workspace = true }
 azos_drv_base     = { workspace = true }
 # The interrupt controller contract, this build's CHIP and the ring-3 line table.
 azos_irq          = { workspace = true }
-azos_drv_sys      = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
+azos_console = { workspace = true }
 azos_drv_gpio     = { workspace = true }
 azos_drv_bus      = { workspace = true }
 azos_drv_virtio   = { workspace = true }

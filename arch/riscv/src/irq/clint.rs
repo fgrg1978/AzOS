@@ -6,7 +6,7 @@
 //! The name is historical: the writes are the SBI call or a CSR, none of
 //! them the CLINT's MMIO. The tick rate, the tick
 //! arithmetic and the per-hart record of what is programmed are ISA-neutral
-//! and live in `azos_drv_sys::timebase`, which calls [`set_timer`] here on
+//! and live in `azos_time`, which calls [`set_timer`] here on
 //! riscv64 and `Interrupts::set_timer_deadline` elsewhere.
 //!
 //! Ported from kernel/core/irq.c (CLINT parts)

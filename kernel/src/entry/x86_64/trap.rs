@@ -91,7 +91,7 @@ impl Frame for TrapFrame {
     }
 
     fn print_kernel_fault(&self, f: &KernelFault) {
-        azos_drv_sys::kerr!("[FATAL] x86_64 kernel page fault: {} at {:#x} (rip={:#x}, error={:#x})",
+        azos_records::kerr!("[FATAL] x86_64 kernel page fault: {} at {:#x} (rip={:#x}, error={:#x})",
             if f.write { "write" } else { "read/exec" }, f.va, self.rip, self.error_code);
     }
 }
@@ -542,7 +542,7 @@ fn split_lock_fault(frame: &mut TrapFrame) -> Disposition {
         azos_decision::record(azos_decision::Rule::SplitLock, azos_decision::Verdict::Refuse, tid,
                               [frame.rip, cpu, 0]);
         if crate::trap::kernel::user_fault_report() {
-            azos_drv_sys::kwarn!("[SPLIT-LOCK] task '{}' (tid {}) split-locked an atomic at rip {:#x} on cpu {}: killed",
+            azos_records::kwarn!("[SPLIT-LOCK] task '{}' (tid {}) split-locked an atomic at rip {:#x} on cpu {}: killed",
                 azos_sched::current_task_name(), tid, frame.rip, cpu);
         }
         return Disposition::Kill(es::FAULT_ALIGN);
@@ -551,7 +551,7 @@ fn split_lock_fault(frame: &mut TrapFrame) -> Disposition {
         panic!("[SPLIT-LOCK] the kernel split-locked an atomic at rip {:#x} on cpu {}", frame.rip, cpu);
     }
     if crate::trap::kernel::user_fault_report() {
-        azos_drv_sys::kwarn!("[SPLIT-LOCK] the kernel split-locked an atomic at rip {:#x} on cpu {}: \
+        azos_records::kwarn!("[SPLIT-LOCK] the kernel split-locked an atomic at rip {:#x} on cpu {}: \
                               detection off on this CPU", frame.rip, cpu);
     }
     azos_arch::ext::splitlock::disable_this_cpu();
@@ -559,9 +559,9 @@ fn split_lock_fault(frame: &mut TrapFrame) -> Disposition {
 }
 
 fn print_trap(frame: &TrapFrame, what: &str) {
-    azos_drv_sys::kwarn!("[X86-TRAP] {}: vector {} ({}), error code {:#x}", what, frame.vector,
+    azos_records::kwarn!("[X86-TRAP] {}: vector {} ({}), error code {:#x}", what, frame.vector,
         idt::vector_name(frame.vector as usize), frame.error_code);
-    azos_drv_sys::kwarn!("[X86-TRAP]   rip {:#x} cs {:#x} rflags {:#x} rsp {:#x} ss {:#x}",
+    azos_records::kwarn!("[X86-TRAP]   rip {:#x} cs {:#x} rflags {:#x} rsp {:#x} ss {:#x}",
         frame.rip, frame.cs, frame.rflags, frame.rsp, frame.ss);
 }
 
@@ -632,7 +632,7 @@ pub unsafe extern "C" fn x86_64_enter_user_forked(entry: u64, cr3: u64, regs: *c
 /// early table): report and stop, instead of a triple fault.
 #[unsafe(no_mangle)]
 pub extern "C" fn x86_64_early_exception(vector: u64, error_code: u64, rip: u64) -> ! {
-    azos_drv_sys::kprintln!("[X86] CPU exception {} (error code {:#x}) at rip {:#x}: no trap path yet, stopping",
+    azos_records::kprintln!("[X86] CPU exception {} (error code {:#x}) at rip {:#x}: no trap path yet, stopping",
         vector, error_code, rip);
     azos_arch::Boot::shutdown(&azos_arch::ARCH)
 }

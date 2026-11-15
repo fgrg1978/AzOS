@@ -102,7 +102,7 @@ pub(crate) fn create_rcu_callback_task() {
         let by_hand = azos_sync::qsbr_core::callback_cpu(azos_percpu::nr_cpu_ids(),
             azos_limits::RCU_NOCBS_CPUS | azos_sync::qsbr::isolated_cpus(), azos_percpu::cpu_possible).is_none();
         if by_hand {
-            azos_drv_sys::kwarn!("[RCU] RT CPUs {:#x} name every CPU: callbacks run on CPU 0", rt);
+            azos_records::kwarn!("[RCU] RT CPUs {:#x} name every CPU: callbacks run on CPU 0", rt);
         } else {
             kprintln!("[RCU] RT CPUs {:#x} (the cluster) leave no CPU outside: callbacks run on CPU 0", rt);
         }

@@ -53,7 +53,7 @@
 use azos_drv_api::block::{BlockData, BlockDev, BlockError, BlockOp, BlockReq, Geometry, Part, FLAG_PREFLUSH};
 use azos_drv_block::blkdev::Boot;
 use azos_drv_block::partition;
-use azos_drv_sys::{kprintln, kwarn};
+use azos_records::{kprintln, kwarn};
 use azos_fs::azvol::verity::{Fail, Tamper};
 use azos_fs::azvol::{Error, VolumeKey, BLOCK_SIZE};
 use azos_fs::azvol_mount::{mount_rows, Env, Outcome, Row, Why};
@@ -128,7 +128,7 @@ pub(super) fn clock_ns() -> u64 {
     let Some(real) = ClockId::from_posix(posix_clock::REALTIME) else { return 0 };
     clock_now_with(
         real,
-        || azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ),
+        || azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ),
         azos_mm::vdso::clock_offsets,
     )
     .unwrap_or(0)

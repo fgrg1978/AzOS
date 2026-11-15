@@ -760,7 +760,7 @@ mod with_option {
         fn a_warrant_naming_a_held_source_no_longer_evaluated_releases_past_it() {
             let _g = provisioned();
             let t0 = 1u64 << 40;
-            azos_drv_sys::clint::set_test_time(t0);
+            beh_test_drivers::clint::set_test_time(t0);
             assert_eq!(Held::RcLinkLoss.stop(true, 0), Some(true));
             let link = Held::RcLinkLoss.action();
             let (mut i, mut j) = (fresh(), Judge::new(500, 1_000));
@@ -775,7 +775,7 @@ mod with_option {
             assert_eq!(send(&mut i, &mut j, link, 20_000), Some(Ok(Release::Relatched(Held::RcLinkLoss))),
                        "a source still evaluated is never released past");
             let dead_at = t0 + estop::HELD_DEAD_TICKS + 1;
-            azos_drv_sys::clint::set_test_time(dead_at);
+            beh_test_drivers::clint::set_test_time(dead_at);
             assert_eq!(estop::held_masks(dead_at), (1 << Held::RcLinkLoss as u8, 1 << Held::RcLinkLoss as u8));
             let st = i.status(arming(), status::LATCHED, estop::held_masks(dead_at));
             assert_eq!((st[25], st[26]), (1, 1), "STATUS names the source asserted and no longer evaluated");
@@ -790,7 +790,7 @@ mod with_option {
                     && r.n[0] == estop::RELEASE_CAUSE_PAST_DEAD_SOURCE && r.n[1] == link as u64;
             });
             assert!(receipt, "the release past a dead source has its own receipt");
-            azos_drv_sys::clint::clear_test_time();
+            beh_test_drivers::clint::clear_test_time();
         }
 
         #[test]

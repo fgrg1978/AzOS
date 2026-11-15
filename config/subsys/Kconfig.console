@@ -209,7 +209,7 @@ config CONSOLE_TX_RING_BYTES
     default 4096
     help
       Bytes of console output queued for the UART transmit interrupt
-      (crates/drivers/sys/src/uart.rs, TX_RING_BYTES). A ring-3
+      (crates/drivers/console/src/uart.rs, TX_RING_BYTES). A ring-3
       writer that outruns the wire waits for room; a kernel line that
       does not fit is deferred. 4096 is about 0.36 s of wire at 115200
       baud. Must stay well above the 256-byte line reserve of
@@ -224,7 +224,7 @@ config CONSOLE_DEFER_BYTES
     default 8192
     help
       Kernel console lines written while another context owns the UART
-      wait here (crates/drivers/sys/src/uart.rs, DEFER_BYTES). A full
+      wait here (crates/drivers/console/src/uart.rs, DEFER_BYTES). A full
       buffer drops lines and prints "[CONSOLE] dropped", which fails every
       gate row. 8192 is 1.9x the largest high-water mark measured
       (4257 B, aarch64 -smp 2 splice stress).
@@ -237,6 +237,6 @@ config CONSOLE_TX_IRQ_BUDGET
     range 16 4096
     default 256
     help
-      crates/drivers/sys/src/uart.rs, TX_IRQ_BUDGET. On a real UART
+      crates/drivers/console/src/uart.rs, TX_IRQ_BUDGET. On a real UART
       the 16-byte FIFO fills first, so this never binds; under QEMU,
       which transmits instantly, it is the bound.

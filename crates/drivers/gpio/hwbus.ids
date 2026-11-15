@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #
 # The ids this crate's native drivers answer to, for the hardware bus
-# (crates/drivers/hwbus; see crates/drivers/sys/hwbus.ids for the format).
+# (crates/drivers/hwbus; see crates/drivers/console/hwbus.ids for the format).
 #
 # JH7110 sys pin controller (`sysgpio: pinctrl@13040000`): its DOEN / DOUT /
 # GPIOIN arrays are the board's GPIO (crates/drivers/gpio, the e-stop pin

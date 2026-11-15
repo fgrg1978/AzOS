@@ -163,7 +163,7 @@ pub(crate) fn publish_partitions() {
                 }
             }
         }
-        Err(e) => azos_drv_sys::kwarn!("[DISK] partition table refused: {:?}", e),
+        Err(e) => azos_records::kwarn!("[DISK] partition table refused: {:?}", e),
     }
 }
 

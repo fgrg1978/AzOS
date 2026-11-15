@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #
 # The ids the SoC frameworks (this crate) answer to, for the hardware bus
-# (crates/drivers/hwbus; see crates/drivers/sys/hwbus.ids for the format).
+# (crates/drivers/hwbus; see crates/drivers/console/hwbus.ids for the format).
 # The clock, reset, power and pad controllers of the JH7110 are driven by the kernel
 # from boot (kernel/src/boot/soc.rs), outside the bus: `boot` binds them to a
 # driver that only records the fact, so ring 3 is never handed their windows.

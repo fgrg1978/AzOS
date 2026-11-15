@@ -21,10 +21,10 @@
 //! * **0 means "no counter".** [`Pmu::cycles`] and [`Pmu::instructions`]
 //!   answer 0 where [`PmuCaps`] says [`Source::None`] (a hypervisor without
 //!   a PMU, Kconfig `n`): a zero delta is "no measurement", the convention
-//!   `azos_drv_sys::wcet` has always had.
+//!   `azos_wcet` has always had.
 //! * **Cycles are not time.** They stop while the core sleeps in `wfi`/`hlt`
 //!   on most cores and tick at the core clock, not the timebase; the rate is
-//!   measured once against the timebase (`azos_drv_sys::wcet::calibrate_cpu_freq`).
+//!   measured once against the timebase (`azos_wcet::calibrate_cpu_freq`).
 //!
 //! **Overflow sampling** (the profiler, Kconfig `PROFILER_PMU`): one more
 //! counter per CPU counts core cycles from [`sample_init`] and interrupts on

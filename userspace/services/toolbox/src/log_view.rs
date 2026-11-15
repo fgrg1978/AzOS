@@ -8,7 +8,7 @@
 //! ```
 //!
 //! Pure (no system call): the files are read by `main.rs`, the line grammar is
-//! `wire.rs`'s (`crates/drivers/sys/src/klog/wire.rs`, the source `logd` writes
+//! `wire.rs`'s (`crates/drivers/console/src/klog/wire.rs`, the source `logd` writes
 //! them with), and the host tests run this file as it ships
 //! (`tests/host/libsys-tests`).
 

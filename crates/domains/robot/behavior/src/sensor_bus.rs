@@ -156,7 +156,7 @@ impl SensorBus {
 
     /// Take the newest sample of every stream into `state`.
     pub fn snapshot(&self, state: &mut crate::types::SensorState) {
-        self.snapshot_at(state, azos_drv_sys::timebase::vdso_ns(azos_drv_sys::timebase::now()));
+        self.snapshot_at(state, azos_time::vdso_ns(azos_time::now()));
     }
 
     /// [`snapshot`](Self::snapshot), judging freshness at `now_ns` (the vDSO

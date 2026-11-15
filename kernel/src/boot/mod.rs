@@ -145,7 +145,7 @@ pub(crate) use ps2_irq::*;
 /// queued input and by the pump task after the USB serial console did.
 #[cfg(any(feature = "virtio-input", feature = "ps2", feature = "usb-hid", feature = "usb-cdc-console"))]
 pub(crate) fn console_rx_wake() -> bool {
-    let tid = azos_drv_sys::uart::rx_waiter_take();
+    let tid = azos_console::uart::rx_waiter_take();
     tid != 0 && azos_sched::scheduler::wake_task_by_tid(
         tid, &|r| matches!(r, azos_sched::WaitReason::Timer(_)))
 }
@@ -250,14 +250,14 @@ pub(crate) fn map_mmio_region(base: usize, size: usize) -> bool {
         Ok(()) => true,
         Err(azos_common::error::KernelError::CapacityFull) => {
             if !SAID.swap(true, Ordering::Relaxed) {
-                azos_drv_sys::kerr!("[MM] device window {:#x} (+{:#x}) NOT mapped: the record holds \
+                azos_records::kerr!("[MM] device window {:#x} (+{:#x}) NOT mapped: the record holds \
                     MAX_MMIO_REGIONS = {} windows (make config); later refusals are counted, not printed",
                     base, size, azos_limits::MAX_MMIO_REGIONS);
             }
             false
         }
         Err(e) => {
-            azos_drv_sys::kerr!("[MM] device window {:#x} (+{:#x}) NOT mapped: {:?}", base, size, e);
+            azos_records::kerr!("[MM] device window {:#x} (+{:#x}) NOT mapped: {:?}", base, size, e);
             false
         }
     }

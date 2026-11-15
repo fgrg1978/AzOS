@@ -51,7 +51,7 @@ use std::collections::VecDeque;
 const SYN: u8 = 0x02;
 const ACK: u8 = 0x10;
 
-const TICKS_PER_MS: u64 = azos_drv_sys::timebase::TIMER_FREQ / 1000;
+const TICKS_PER_MS: u64 = azos_time::TIMER_FREQ / 1000;
 /// How often the simulation calls `tcp_tick`.
 const TICK: u64 = 5 * TICKS_PER_MS;
 
@@ -240,7 +240,7 @@ fn run(seed: u64, lossy: bool) -> Report {
     let mut now = 50_000_000u64;
     azos_drv_irqchip::clint::set_test_time(now);
     let rtt = RTT_MS * TICKS_PER_MS;
-    let ticks_per_byte = 8 * azos_drv_sys::timebase::TIMER_FREQ / (BOTTLENECK_MBPS * 1_000_000);
+    let ticks_per_byte = 8 * azos_time::TIMER_FREQ / (BOTTLENECK_MBPS * 1_000_000);
     let mut fwd = Pipe::new(rtt / 2, ticks_per_byte, QUEUE_FRAMES);
     let mut back = Pipe::new(rtt / 2, 0, 0);
     let mut rng = SplitMix64::new(seed);

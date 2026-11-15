@@ -9,7 +9,7 @@
 //! The blob variant is chosen by feature so a gate canary that removes one
 //! monitor mechanism links a differently-built monitor and turns one row red.
 
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_hyp_api::{
     is_monitor_call, words_to_out, DeriveReq, LockDesc, TextSite, CALL_GUARD_PAGES, CALL_KEY_DERIVE,
     CALL_KEY_ROOT_SET, CALL_LOCK_KERNEL_IMAGE, CALL_LOCK_RO_DATA, CALL_PIN, CALL_PROBE, CALL_PT_LOCK_POOL, CALL_PT_SET, CALL_TEXT_PATCH, INVARIANT_NAMES, KEY_LEN, KEY_ROOTS, LOCK_RAM_MAX, OK, PIN_FGT, PT_POOL_PAGES_MAX, RACED, TEXT_SITES_MAX,
@@ -334,11 +334,11 @@ const PIN_COST_WRITES: u64 = 256;
 #[cfg(feature = "hyp-pin-probe")]
 fn ttbr0_ticks() -> u64 {
     let root = azos_arch::sysregs::read_ttbr0_el1() as usize;
-    let t0 = azos_drv_sys::timebase::now();
+    let t0 = azos_time::now();
     for _ in 0..PIN_COST_WRITES {
         azos_arch::sysregs::install_ttbr0_flush_local(root);
     }
-    azos_drv_sys::timebase::now() - t0
+    azos_time::now() - t0
 }
 #[cfg(feature = "hyp-pin-probe")]
 static UNPINNED_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

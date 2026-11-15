@@ -10,6 +10,6 @@ publish = false
 azos_drvkit  = { workspace = true }
 azos_sync    = { workspace = true }
 azos_rings    = { workspace = true }
-azos_drv_sys = { workspace = true }
+azos_console = { workspace = true }
 azos_limits  = { workspace = true }
 azos_input_wire = { workspace = true }

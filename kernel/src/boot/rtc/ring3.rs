@@ -39,8 +39,8 @@
 use azos_devif::outcome;
 use azos_devif::rtc::{request_observes, ENDPOINT_NAME};
 use azos_devif::{IdlResult, MsgDesc, Out, RtcChipCall, RtcChipClient, Transport};
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{freq, now};
+use azos_records::kprintln;
+use azos_time::{freq, now};
 use azos_rtc::civil::year_start;
 use azos_syscall::clock::{RtcFault, RtcHost};
 use azos_syscall::kcall::{KernelNamed, Purpose};
@@ -134,17 +134,17 @@ fn seed_task(_: usize) {
                 return;
             }
             Ok(t) => {
-                azos_drv_sys::kwarn!(
+                azos_records::kwarn!(
                     "[RTC] ring 3: {} is before {} (RTC_FLOOR_YEAR): not used, the wall clock stays unset",
                     Utc(t), azos_limits::RTC_FLOOR_YEAR);
                 return;
             }
             Err(RtcFault::Lost) => {
-                azos_drv_sys::kwarn!("[RTC] ring 3: the chip has no time: the wall clock stays unset");
+                azos_records::kwarn!("[RTC] ring 3: the chip has no time: the wall clock stays unset");
                 return;
             }
             Err(e) if now() >= give_up => {
-                azos_drv_sys::kwarn!(
+                azos_records::kwarn!(
                     "[RTC] ring 3: no answer from the driver in {} s ({:?}): the wall clock stays unset",
                     azos_limits::RTC_RING3_WAIT_S, e);
                 return;

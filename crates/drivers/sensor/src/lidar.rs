@@ -258,7 +258,7 @@ unsafe fn process_packet() {
     let back_idx = ACC_COUNT.load(Ordering::Relaxed) as usize;
     if back_idx == 0 {
         // The revolution's first packet: its acquisition time.
-        ACC_ACQ.store(azos_drv_sys::timebase::now(), Ordering::Relaxed);
+        ACC_ACQ.store(azos_time::now(), Ordering::Relaxed);
     }
     let data_start = 6; // offset of first point in packet
 

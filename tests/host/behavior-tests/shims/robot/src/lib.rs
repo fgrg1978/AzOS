@@ -16,7 +16,7 @@
 // one host stand-in `beh_test_drivers`.
 extern crate beh_test_drivers as azos_drv_actuator;
 extern crate beh_test_drivers as azos_drv_gpio;
-extern crate beh_test_drivers as azos_drv_sys;
+extern crate beh_test_drivers as azos_records;
 
 #[path = "../../../../../../crates/domains/robot/robot/src/pid.rs"]
 pub mod pid;

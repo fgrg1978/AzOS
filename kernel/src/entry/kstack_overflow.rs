@@ -23,7 +23,7 @@ pub(crate) fn setup() {
         if cpu >= crate::MAX_HARTS { continue; }
         match azos_mm::pmm::alloc_contiguous(pages) {
             Ok(pa) => AZOS_KSTACK_OVF_TOP[cpu].store(azos_mm::addr::phys_to_virt(pa.as_usize()) + OVF, Ordering::Release),
-            Err(_) => azos_drv_sys::kwarn!("[KSTACK] no overflow stack for CPU {}: an overflow there stops it unreported", cpu),
+            Err(_) => azos_records::kwarn!("[KSTACK] no overflow stack for CPU {}: an overflow there stops it unreported", cpu),
         }
     }
 }

@@ -19,7 +19,7 @@ pub(crate) struct Raw;
 impl Write for Raw {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         for b in s.bytes() {
-            azos_drv_sys::uart::putc(b);
+            azos_console::uart::putc(b);
         }
         Ok(())
     }
@@ -43,7 +43,7 @@ pub(crate) fn refuse_text(msg: &str) -> ! {
 /// aarch64 this runs before `uart::init` (register writes only, no lock),
 /// and a second init right before the power-off is harmless elsewhere.
 pub(crate) fn refuse_level(level: &str, missing: &str) -> ! {
-    azos_drv_sys::uart::init();
+    azos_console::uart::init();
     refuse(|w| isa::write_level_refusal(w, level, missing))
 }
 

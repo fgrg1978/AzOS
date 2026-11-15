@@ -19,7 +19,7 @@
 //!
 //! The interrupt, DMA and configuration traits have one implementer per
 //! host, kept with the mechanism it is over: the kernel's in
-//! `azos_drv_sys::kit_irq`, `azos_drv_virtio::virtio::kit_dma` and
+//! `azos_drv_base::kit_irq`, `azos_drv_virtio::virtio::kit_dma` and
 //! `azos_pci::Function`, ring 3's in [`ring3`] (feature `ring3`).
 //!
 //! The fakes (feature `fake`) are what `tests/host` drives a driver through: a

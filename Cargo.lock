@@ -43,9 +43,9 @@ dependencies = [
  "azos_arch_api",
  "azos_common",
  "azos_config",
+ "azos_console",
  "azos_crypto",
  "azos_decision",
- "azos_drv_sys",
  "azos_ext_api",
  "azos_ipc",
  "azos_limits",
@@ -54,7 +54,9 @@ dependencies = [
  "azos_rings",
  "azos_sched",
  "azos_sync",
+ "azos_time",
  "azos_topology",
+ "azos_wdt",
 ]
 
 [[package]]
@@ -63,9 +65,10 @@ version = "0.1.0"
 dependencies = [
  "azos_baro",
  "azos_channel",
- "azos_drv_sys",
  "azos_gps",
  "azos_imu",
+ "azos_records",
+ "azos_time",
 ]
 
 [[package]]
@@ -123,8 +126,9 @@ version = "0.1.0"
 dependencies = [
  "azos_devif",
  "azos_drv_bus",
- "azos_drv_sys",
+ "azos_records",
  "azos_sync",
+ "azos_time",
 ]
 
 [[package]]
@@ -139,11 +143,12 @@ dependencies = [
  "azos_drv_actuator",
  "azos_drv_base",
  "azos_drv_gpio",
- "azos_drv_sys",
  "azos_limits",
+ "azos_records",
  "azos_rings",
  "azos_robot_sensors",
  "azos_sync",
+ "azos_time",
  "azos_topology",
  "azos_wcet",
  "wcet-macro",
@@ -155,14 +160,16 @@ version = "0.1.0"
 dependencies = [
  "azos_caps",
  "azos_crypto",
- "azos_drv_sys",
  "azos_fs",
  "azos_ipc",
  "azos_mm",
  "azos_net",
  "azos_ota",
+ "azos_records",
  "azos_sched",
  "azos_sync",
+ "azos_time",
+ "azos_wcet",
 ]
 
 [[package]]
@@ -198,7 +205,7 @@ name = "azos_camera"
 version = "0.1.0"
 dependencies = [
  "azos_arch",
- "azos_drv_sys",
+ "azos_records",
 ]
 
 [[package]]
@@ -310,7 +317,6 @@ dependencies = [
  "azos_drv_bus",
  "azos_drv_gpio",
  "azos_drv_sensor",
- "azos_drv_sys",
  "azos_drv_virtio",
  "azos_hwbus",
  "azos_idl",
@@ -318,10 +324,12 @@ dependencies = [
  "azos_limits",
  "azos_mm",
  "azos_net",
+ "azos_records",
  "azos_rings",
  "azos_robot",
  "azos_sched",
  "azos_sync",
+ "azos_time",
  "azos_topology",
 ]
 
@@ -354,11 +362,12 @@ dependencies = [
  "azos_arch",
  "azos_dma",
  "azos_drv_base",
- "azos_drv_sys",
  "azos_drvkit",
  "azos_fb",
  "azos_limits",
  "azos_mm",
+ "azos_records",
+ "azos_time",
 ]
 
 [[package]]
@@ -377,10 +386,11 @@ dependencies = [
  "azos_devif",
  "azos_drv_api",
  "azos_drv_base",
- "azos_drv_sys",
  "azos_drvkit",
  "azos_limits",
+ "azos_records",
  "azos_sync",
+ "azos_time",
 ]
 
 [[package]]
@@ -418,7 +428,6 @@ dependencies = [
  "azos_dma",
  "azos_drv_api",
  "azos_drv_base",
- "azos_drv_sys",
  "azos_drv_virtio",
  "azos_drvkit",
  "azos_limits",
@@ -426,6 +435,7 @@ dependencies = [
  "azos_nvme",
  "azos_pci",
  "azos_percpu",
+ "azos_records",
  "azos_sync",
  "azos_time",
 ]
@@ -440,10 +450,10 @@ dependencies = [
  "azos_devif",
  "azos_drv_api",
  "azos_drv_base",
- "azos_drv_sys",
  "azos_drvkit",
  "azos_hwbus",
  "azos_limits",
+ "azos_records",
  "azos_sync",
  "azos_time",
 ]
@@ -457,17 +467,18 @@ dependencies = [
  "azos_devif",
  "azos_drv_api",
  "azos_drv_base",
- "azos_drv_sys",
  "azos_drvkit",
  "azos_limits",
+ "azos_records",
  "azos_sync",
+ "azos_time",
 ]
 
 [[package]]
 name = "azos_drv_input"
 version = "0.1.0"
 dependencies = [
- "azos_drv_sys",
+ "azos_console",
  "azos_drvkit",
  "azos_input_wire",
  "azos_limits",
@@ -483,13 +494,14 @@ dependencies = [
  "azos_dma",
  "azos_drv_api",
  "azos_drv_base",
- "azos_drv_sys",
  "azos_drv_virtio",
  "azos_drvkit",
  "azos_limits",
  "azos_mm",
  "azos_pci",
+ "azos_records",
  "azos_sync",
+ "azos_time",
 ]
 
 [[package]]
@@ -512,23 +524,12 @@ dependencies = [
  "azos_drv_base",
  "azos_drv_bus",
  "azos_drv_gpio",
- "azos_drv_sys",
  "azos_ina219",
  "azos_limits",
+ "azos_records",
  "azos_rings",
  "azos_sync",
-]
-
-[[package]]
-name = "azos_drv_sys"
-version = "0.1.0"
-dependencies = [
- "azos_console",
- "azos_drv_base",
- "azos_records",
  "azos_time",
- "azos_wcet",
- "azos_wdt",
 ]
 
 [[package]]
@@ -539,18 +540,20 @@ dependencies = [
  "azos_arch_api",
  "azos_chaos",
  "azos_common",
+ "azos_console",
  "azos_devif",
  "azos_dma",
  "azos_drv_api",
  "azos_drv_base",
  "azos_drv_input",
- "azos_drv_sys",
  "azos_drvkit",
  "azos_irq",
  "azos_limits",
  "azos_mm",
  "azos_pci",
+ "azos_records",
  "azos_sync",
+ "azos_time",
  "azos_virtio_proto",
 ]
 
@@ -608,9 +611,9 @@ dependencies = [
  "azos_ahrs",
  "azos_channel",
  "azos_common",
- "azos_drv_sys",
  "azos_flight_math",
  "azos_gps",
+ "azos_records",
  "azos_rings",
  "azos_robot_drivers",
  "azos_sync",
@@ -629,11 +632,12 @@ dependencies = [
  "azos_crypto",
  "azos_devif",
  "azos_drv_api",
- "azos_drv_sys",
  "azos_idl",
  "azos_limits",
  "azos_mm",
+ "azos_records",
  "azos_sync",
+ "azos_time",
 ]
 
 [[package]]
@@ -641,9 +645,10 @@ name = "azos_gps"
 version = "0.1.0"
 dependencies = [
  "azos_channel",
- "azos_drv_sys",
+ "azos_records",
  "azos_rings",
  "azos_sync",
+ "azos_time",
 ]
 
 [[package]]
@@ -701,7 +706,8 @@ dependencies = [
  "azos_config",
  "azos_devif",
  "azos_drv_bus",
- "azos_drv_sys",
+ "azos_records",
+ "azos_time",
 ]
 
 [[package]]
@@ -787,6 +793,7 @@ dependencies = [
  "azos_chaos",
  "azos_common",
  "azos_config",
+ "azos_console",
  "azos_crypto",
  "azos_decision",
  "azos_devhost",
@@ -803,7 +810,6 @@ dependencies = [
  "azos_drv_net",
  "azos_drv_power",
  "azos_drv_sensor",
- "azos_drv_sys",
  "azos_drv_virtio",
  "azos_drvkit",
  "azos_dtb",
@@ -857,6 +863,8 @@ dependencies = [
  "azos_usb_hid",
  "azos_usb_msc",
  "azos_usb_net",
+ "azos_wcet",
+ "azos_wdt",
 ]
 
 [[package]]
@@ -866,11 +874,12 @@ dependencies = [
  "azos_actuation",
  "azos_config",
  "azos_drv_gpio",
- "azos_drv_sys",
  "azos_ext_api",
  "azos_limits",
+ "azos_records",
  "azos_sched",
  "azos_sync",
+ "azos_time",
 ]
 
 [[package]]
@@ -951,9 +960,9 @@ name = "azos_nav"
 version = "0.1.0"
 dependencies = [
  "azos_channel",
- "azos_drv_sys",
  "azos_flight",
  "azos_gps",
+ "azos_records",
  "azos_sync",
 ]
 
@@ -968,8 +977,8 @@ dependencies = [
  "azos_decision",
  "azos_drv_bus",
  "azos_drv_net",
- "azos_drv_sys",
  "azos_limits",
+ "azos_records",
  "azos_rings",
  "azos_sync",
  "azos_time",
@@ -988,10 +997,11 @@ dependencies = [
  "azos_common",
  "azos_config",
  "azos_crypto",
- "azos_drv_sys",
  "azos_fs",
  "azos_limits",
+ "azos_records",
  "azos_sync",
+ "azos_wdt",
 ]
 
 [[package]]
@@ -1054,15 +1064,19 @@ dependencies = [
  "azos_caps",
  "azos_common",
  "azos_config",
+ "azos_console",
  "azos_decision",
- "azos_drv_sys",
  "azos_fs",
  "azos_ipc",
  "azos_limits",
  "azos_mm",
  "azos_net",
  "azos_ota",
+ "azos_records",
  "azos_sched",
+ "azos_time",
+ "azos_wcet",
+ "azos_wdt",
 ]
 
 [[package]]
@@ -1077,9 +1091,10 @@ dependencies = [
  "azos_common",
  "azos_drv_actuator",
  "azos_drv_gpio",
- "azos_drv_sys",
+ "azos_records",
  "azos_rings",
  "azos_sync",
+ "azos_time",
 ]
 
 [[package]]
@@ -1088,8 +1103,9 @@ version = "0.1.0"
 dependencies = [
  "azos_behavior",
  "azos_bench",
- "azos_drv_sys",
  "azos_ext_api",
+ "azos_records",
+ "azos_wcet",
 ]
 
 [[package]]
@@ -1098,9 +1114,10 @@ version = "0.1.0"
 dependencies = [
  "azos_common",
  "azos_drv_actuator",
- "azos_drv_sys",
+ "azos_records",
  "azos_rings",
  "azos_sync",
+ "azos_time",
 ]
 
 [[package]]
@@ -1140,7 +1157,6 @@ dependencies = [
  "azos_drv_bus",
  "azos_drv_gpio",
  "azos_drv_sensor",
- "azos_drv_sys",
  "azos_ext_api",
  "azos_flight",
  "azos_gps",
@@ -1148,6 +1164,7 @@ dependencies = [
  "azos_limits",
  "azos_nav",
  "azos_percpu",
+ "azos_records",
  "azos_robot",
  "azos_robot_bench",
  "azos_robot_drivers",
@@ -1155,6 +1172,7 @@ dependencies = [
  "azos_sched",
  "azos_sync",
  "azos_syscall",
+ "azos_time",
 ]
 
 [[package]]
@@ -1248,6 +1266,7 @@ dependencies = [
  "azos_caps",
  "azos_common",
  "azos_config",
+ "azos_console",
  "azos_crypto",
  "azos_decision",
  "azos_devhost",
@@ -1260,7 +1279,6 @@ dependencies = [
  "azos_drv_gpio",
  "azos_drv_power",
  "azos_drv_sensor",
- "azos_drv_sys",
  "azos_drv_virtio",
  "azos_hv",
  "azos_idl",
@@ -1272,10 +1290,12 @@ dependencies = [
  "azos_mm",
  "azos_net",
  "azos_personality",
+ "azos_records",
  "azos_rings",
  "azos_robot",
  "azos_sched",
  "azos_sync",
+ "azos_time",
  "azos_topology",
  "azos_trace",
 ]
@@ -1285,9 +1305,9 @@ name = "azos_telemetry"
 version = "0.1.0"
 dependencies = [
  "azos_ahrs",
- "azos_drv_sys",
  "azos_gps",
  "azos_imu",
+ "azos_records",
 ]
 
 [[package]]
@@ -1390,8 +1410,9 @@ dependencies = [
  "azos_devif",
  "azos_drv_api",
  "azos_drv_block",
- "azos_drv_sys",
+ "azos_records",
  "azos_sync",
+ "azos_time",
  "azos_usb",
 ]
 

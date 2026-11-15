@@ -10,7 +10,8 @@ description = "The physical kill switch on a GPIO line: its task latches the e-s
 azos_actuation = { workspace = true }
 azos_config    = { workspace = true }
 azos_drv_gpio  = { workspace = true }
-azos_drv_sys   = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
 azos_ext_api   = { workspace = true }
 azos_limits    = { workspace = true }
 azos_sched     = { workspace = true }

@@ -59,7 +59,7 @@ pub(crate) use ota::*;
 pub(crate) fn behave_smoke_task(_arg: usize) {
     use azos_drv_sensor::rangefinder;
     use azos_syscall::sleep::sleep_ms;
-    use azos_drv_sys::kprintln;
+    use azos_records::kprintln;
     // A turn away to the right (the left wheel faster, neither backward) and
     // then a stop, whatever speeds the engine picks for them.
     let seen = |want: fn(i32, i32) -> bool| {
@@ -92,7 +92,7 @@ pub(crate) fn rtwd_flap_task(_arg: usize) {
             azos_robot::motor_cmd_publish(0, 0);
         }
         tick = tick.wrapping_add(1);
-        let dl = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::freq() / 10;
+        let dl = azos_time::now() + azos_time::freq() / 10;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
     }
 }

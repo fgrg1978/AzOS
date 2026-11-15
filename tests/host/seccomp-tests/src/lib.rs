@@ -1386,7 +1386,7 @@ mod image_profiles {
             src!("userspace/lib/logstore/src/lib.rs"),
             src!("userspace/lib/logstore/src/store.rs"),
             src!("userspace/lib/logstore/src/stall.rs"),
-            src!("crates/drivers/sys/src/klog/wire.rs"),
+            src!("crates/drivers/console/src/klog/wire.rs"),
         ]),
         // The reference auditor: the contract's reader and logd's file ring.
         ("AUDREF.ELF", Lang::Rust, &[
@@ -1396,7 +1396,7 @@ mod image_profiles {
             src!("userspace/lib/logstore/src/lib.rs"),
             src!("userspace/lib/logstore/src/store.rs"),
             src!("userspace/lib/logstore/src/stall.rs"),
-            src!("crates/drivers/sys/src/klog/wire.rs"),
+            src!("crates/drivers/console/src/klog/wire.rs"),
         ]),
         ("WHY.ELF", Lang::RustStd, &[
             src!("userspace/services/why/src/main.rs"),
@@ -1642,7 +1642,7 @@ mod image_profiles {
             src!("userspace/services/sh/src/req.rs"),
             src!("userspace/lib/ualloc/src/native.rs"),
         ]),
-        ("TOOLBOX.ELF", Lang::Rust, &[src!("userspace/services/toolbox/src/main.rs"), src!("userspace/services/toolbox/src/beep.rs"), src!("userspace/services/toolbox/src/fsck.rs"), src!("userspace/services/toolbox/src/host.rs"), src!("userspace/services/toolbox/src/log_view.rs"), src!("userspace/services/toolbox/src/metrics_view.rs"), src!("userspace/services/toolbox/src/ntp.rs"), src!("userspace/services/toolbox/src/ps_view.rs"), src!("userspace/services/toolbox/src/sound.rs"), src!("userspace/services/toolbox/src/vm.rs"), src!("crates/drivers/sys/src/klog/wire.rs"), src!("userspace/services/toolbox/src/input.rs"), src!("userspace/services/toolbox/src/window.rs")]),
+        ("TOOLBOX.ELF", Lang::Rust, &[src!("userspace/services/toolbox/src/main.rs"), src!("userspace/services/toolbox/src/beep.rs"), src!("userspace/services/toolbox/src/fsck.rs"), src!("userspace/services/toolbox/src/host.rs"), src!("userspace/services/toolbox/src/log_view.rs"), src!("userspace/services/toolbox/src/metrics_view.rs"), src!("userspace/services/toolbox/src/ntp.rs"), src!("userspace/services/toolbox/src/ps_view.rs"), src!("userspace/services/toolbox/src/sound.rs"), src!("userspace/services/toolbox/src/vm.rs"), src!("crates/drivers/console/src/klog/wire.rs"), src!("userspace/services/toolbox/src/input.rs"), src!("userspace/services/toolbox/src/window.rs")]),
         ("COREUTIL.ELF", Lang::Rust, &[
             src!("userspace/services/coreutil/src/main.rs"),
             src!("userspace/services/coreutil/src/native.rs"),

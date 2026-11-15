@@ -436,10 +436,10 @@ fn journal_replay_rename(v: &'static Vol, entry: &JournalEntry) {
         None => false,
     };
     if !dst_ok || !src_ok {
-        azos_drv_sys::kwarn!("[FAT32] Journal recovery: RENAME entry does not match its dirents — discarded");
+        azos_records::kwarn!("[FAT32] Journal recovery: RENAME entry does not match its dirents — discarded");
         return;
     }
-    azos_drv_sys::kprintln!("[FAT32] Journal recovery: completing rename (clus={}, old_clus={})",
+    azos_records::kprintln!("[FAT32] Journal recovery: completing rename (clus={}, old_clus={})",
         entry.cluster, entry.fat_value);
     let _ = rename_apply(v, entry.dir_sector, entry.dir_offset, src_sector, src_off, &src_name,
         entry.cluster, entry.size, entry.fat_value, true);
@@ -540,14 +540,14 @@ fn fat32_journal_recover(v: &'static Vol) -> Result<(), ()> {
                 };
 
             if !dirent_matches {
-                azos_drv_sys::kwarn!(
+                azos_records::kwarn!(
                     "[FAT32] Journal recovery: OVERWRITE entry does not match the dirent \
                      it names — discarded, not replayed"
                 );
                 return fat32_journal_clear(v);
             }
 
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[FAT32] Journal recovery: completing overwrite (new_clus={}, old_clus={})",
                 entry.cluster, entry.fat_value
             );
@@ -586,7 +586,7 @@ fn fat32_journal_recover(v: &'static Vol) -> Result<(), ()> {
             // touched yet, so there is nothing to undo. The worst case is one
             // leaked cluster — against freeing a live one, that is not a
             // trade, it is a strict improvement.
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[FAT32] Journal recovery: discarded pending op={}",
                 entry.op_type
             );
@@ -594,7 +594,7 @@ fn fat32_journal_recover(v: &'static Vol) -> Result<(), ()> {
         }
         JOURNAL_COMMITTED => {
             // Operation completed but journal wasn't cleared — just clear it.
-            azos_drv_sys::kprintln!("[FAT32] Journal recovery: cleared committed entry");
+            azos_records::kprintln!("[FAT32] Journal recovery: cleared committed entry");
             fat32_journal_clear(v)
         }
         _ => {
@@ -2546,7 +2546,7 @@ fn mount_attempt(v: &'static Vol) -> Result<(), ()> {
         v.stream_geom_b.store(((fat_start as u64) << 32) | limit as u64, Release);
     }
 
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[FAT32] Mounted: FAT@{}, data@{}, root_clus={}, spc={}, base LBA {}",
         fat_start, data_start, root_clus, spc, base
     );
@@ -2596,7 +2596,7 @@ fn mount_attempt(v: &'static Vol) -> Result<(), ()> {
     // `FS_CHECK_FAILED`). Either way the volume is not marked dirty here, so
     // it stays unclean and the next mount checks it again.
     if rep.checked && rep.limited && !rep.complete {
-        azos_drv_sys::kprintln!("[FAT32] check: stopped at a limit; lost clusters not reclaimed");
+        azos_records::kprintln!("[FAT32] check: stopped at a limit; lost clusters not reclaimed");
     }
     match check_verdict(&rep, CHECK_FAILED_REFUSE, matches!(v.sector_cache, VolCache::Removable(_))) {
         CheckVerdict::Serve => {}
@@ -3146,11 +3146,11 @@ fn check_reclaim_lost(v: &'static Vol, marks: &Marks, reclaim: bool, rep: &mut M
 fn check_volume(v: &'static Vol, rep: &mut MountReport, repair: bool) {
     rep.checked = true;
     if check_fat_copies(v, rep, repair).is_err() {
-        azos_drv_sys::kprintln!("[FAT32] check: FAT copy comparison or repair failed (read error, or a medium that refuses writes)");
+        azos_records::kprintln!("[FAT32] check: FAT copy comparison or repair failed (read error, or a medium that refuses writes)");
     }
     let clusters = v.fat32.lock().data_clusters;
     let Some(mut marks) = Marks::new(clusters) else {
-        azos_drv_sys::kprintln!("[FAT32] check: volume too large or heap short, lost clusters not scanned");
+        azos_records::kprintln!("[FAT32] check: volume too large or heap short, lost clusters not scanned");
         rep.limited = true;
         return;
     };
@@ -3167,14 +3167,14 @@ fn check_volume(v: &'static Vol, rep: &mut MountReport, repair: bool) {
     })();
     rep.complete = scanned.is_ok();
     if !rep.complete {
-        azos_drv_sys::kprintln!("[FAT32] check: directory scan incomplete, nothing reclaimed");
+        azos_records::kprintln!("[FAT32] check: directory scan incomplete, nothing reclaimed");
     }
     // Only a sound volume's leaks are given back: past a broken or
     // cross-linked chain, a "lost" cluster may be the tail of a live file.
     let sound = rep.cross_linked == 0 && rep.broken_chains == 0;
     let reclaim = repair && rep.complete && sound && !cfg!(feature = "fat-no-repair-canary");
     if check_reclaim_lost(v, &marks, reclaim, rep).is_err() {
-        azos_drv_sys::kprintln!("[FAT32] check: FAT pass failed");
+        azos_records::kprintln!("[FAT32] check: FAT pass failed");
     }
 }
 

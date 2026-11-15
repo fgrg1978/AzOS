@@ -418,7 +418,6 @@ members = [
     "crates/core/hwbus-match",
     "crates/core/time",
     "crates/drivers/base",
-    "crates/drivers/sys",
     "crates/drivers/console",
     "crates/drivers/wdt",
     "crates/core/wcet",
@@ -587,7 +586,6 @@ azos_sync = { path = "crates/core/sync" }
 azos_percpu = { path = "crates/core/percpu" }
 azos_time = { path = "crates/core/time" }
 azos_drv_base = { path = "crates/drivers/base" }
-azos_drv_sys = { path = "crates/drivers/sys" }
 azos_console = { path = "crates/drivers/console" }
 azos_wdt = { path = "crates/drivers/wdt" }
 azos_wcet = { path = "crates/core/wcet" }

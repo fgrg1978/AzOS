@@ -8,7 +8,7 @@
 //! keymap (`azos_drv_input::keymap::route`, one [`Keymap`] per interface for
 //! its modifier state) and puts the result in the same places the PS/2 and
 //! virtio-input drivers end in: a console byte in the UART's RX ring
-//! (`azos_drv_sys::uart::rx_push`, the one owner of console input, so the shell
+//! (`azos_console::uart::rx_push`, the one owner of console input, so the shell
 //! reads a USB keyboard with no UART and no PS/2) or a packed event in the ring
 //! the ring-3 terminal server drains (`azos_drv_input::events`) while the
 //! console holds the focus, and the input server's stream alone while a task
@@ -67,7 +67,7 @@ impl Sink for KernelSink {
             // for the UART: the user types it again.
             Route::Byte(b) => {
                 events::observe(pack(ty, code, value), true);
-                self.wake |= azos_drv_sys::uart::rx_push(b)
+                self.wake |= azos_console::uart::rx_push(b)
             }
             // A swallowed key event (the release of a key that made a byte)
             // still belongs to the input server's stream.
@@ -83,7 +83,7 @@ impl Sink for KernelSink {
                 // drop counter, which the terminal server resynchronizes on).
                 let r = events::publish(pack(ty, code, value), console);
                 if r.wake() {
-                    azos_drv_sys::uart::rx_nudge();
+                    azos_console::uart::rx_nudge();
                     self.wake = true;
                 }
             }
@@ -122,7 +122,7 @@ impl Hid {
         M: azos_usb::hw::Memory,
         C: azos_usb::hw::Clock,
     {
-        let now_ms = azos_drv_sys::timebase::now().saturating_mul(1000) / azos_drv_sys::timebase::TIMER_FREQ;
+        let now_ms = azos_time::now().saturating_mul(1000) / azos_time::TIMER_FREQ;
         self.class.0.poll(usb, now_ms, &mut self.sink);
         let running = self.class.0.running();
         if running != self.running {

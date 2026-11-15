@@ -44,7 +44,7 @@ use crate::e1000e::{
 };
 use azos_drv_api::net::{NetError, ETH_FRAME_MAX};
 use azos_drv_api::recovery::{Class, Recovery, StallClock, TxWatch, Verdict, STALL_GAP_US, TX_LOOK_US};
-use azos_drv_sys::kit_irq::MsiIrq;
+use azos_drv_base::kit_irq::MsiIrq;
 use azos_drvkit::{Direction, Dma, DmaBuf, DmaError, Irq, Mmio};
 use azos_sync::SpinLock;
 use core::marker::PhantomData;
@@ -163,12 +163,12 @@ impl<W: Wire> Regs<W> {
 }
 
 fn now() -> u64 {
-    azos_drv_sys::timebase::now()
+    azos_time::now()
 }
 
 /// Spin for `us` microseconds.
 pub fn wait_us(us: u64) {
-    let end = now().saturating_add(us.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000);
+    let end = now().saturating_add(us.saturating_mul(azos_time::TIMER_FREQ) / 1_000_000);
     while now() < end {
         core::hint::spin_loop();
     }
@@ -176,7 +176,7 @@ pub fn wait_us(us: u64) {
 
 /// Spin up to `us` microseconds for `cond`; whether it held.
 pub fn wait_for(us: u64, mut cond: impl FnMut() -> bool) -> bool {
-    let end = now().saturating_add(us.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000);
+    let end = now().saturating_add(us.saturating_mul(azos_time::TIMER_FREQ) / 1_000_000);
     loop {
         if cond() {
             return true;
@@ -631,7 +631,7 @@ impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B,
     /// The stall clock looks at the controller now: the tick, and its credit.
     fn look(&self) -> (u64, u64) {
         let t = now();
-        self.stall.observe(t, STALL_GAP_US * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000);
+        self.stall.observe(t, STALL_GAP_US * azos_time::TIMER_FREQ / 1_000_000);
         (t, self.stall.credit())
     }
 
@@ -659,7 +659,7 @@ impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B,
     fn reclaim_and_watch(&self, tx: &mut TxState<B>) -> Option<(u64, u64)> {
         self.reclaim(tx);
         let (t, _) = self.look();
-        let budget = self.tx_budget_ms.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1000;
+        let budget = self.tx_budget_ms.saturating_mul(azos_time::TIMER_FREQ) / 1000;
         if !tx.watch.expired(&self.stall, t, budget) {
             return None;
         }
@@ -682,7 +682,7 @@ impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B,
             self.tx_timed_out(held, waited);
             return None;
         }
-        tx.watch.running().then(|| now() + TX_LOOK_US * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000)
+        tx.watch.running().then(|| now() + TX_LOOK_US * azos_time::TIMER_FREQ / 1_000_000)
     }
 
     /// Tell the controller about every frame published so far.
@@ -707,21 +707,21 @@ impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B,
     /// or [`Nic::reap_tx`] with no lock held.
     #[cold]
     fn tx_timed_out(&self, held: u64, waited: u64) {
-        let ms = waited.saturating_mul(1000) / azos_drv_sys::timebase::TIMER_FREQ.max(1);
+        let ms = waited.saturating_mul(1000) / azos_time::TIMER_FREQ.max(1);
         match self.recovery.timed_out(held, ms) {
             Verdict::Reset => {
-                azos_drv_sys::kerr!("[NET] {}: {} frames sat {} ms in the transmit ring: resetting the controller", W::NAME, held, ms);
+                azos_records::kerr!("[NET] {}: {} frames sat {} ms in the transmit ring: resetting the controller", W::NAME, held, ms);
                 let f = *self.restart.lock();
                 let ok = f.is_some_and(|f| f(self));
                 if !ok {
                     self.stop();
-                    azos_drv_sys::kerr!("[NET] {}: the reset did not bring the controller back: the NIC is down until reboot", W::NAME);
+                    azos_records::kerr!("[NET] {}: the reset did not bring the controller back: the NIC is down until reboot", W::NAME);
                 }
                 self.recovery.reset_done(ok, held, ms);
             }
             Verdict::Latch => {
                 self.stop();
-                azos_drv_sys::kerr!("[NET] {}: transmit ring wedged again with its resets spent: the NIC is down until reboot", W::NAME);
+                azos_records::kerr!("[NET] {}: transmit ring wedged again with its resets spent: the NIC is down until reboot", W::NAME);
             }
             Verdict::Handled => {}
         }
@@ -822,7 +822,7 @@ mod bring_up {
         mac_from_ra, ra_from_mac, ring_bytes, CTRL_CLEAR, CTRL_SLU, EECD_AUTO_RD, MTA_DWORDS, REG_CTRL, REG_EECD,
         REG_MTA, REG_RAH0, REG_RAL0, REG_RCTL, REG_TCTL, TCTL_PSP, XDCTL_QUEUE_ENABLE,
     };
-    use azos_drv_sys::{kprintln, kwarn};
+    use azos_records::{kprintln, kwarn};
     use azos_drv_virtio::virtio::kit_dma::{KernelBuf, KernelDma, Storage};
     use azos_drv_virtio::virtio::pci::msix_selftest::{map_bars, MsiRoute, SelftestError};
     use azos_drv_virtio::virtio::Dma as Domain;

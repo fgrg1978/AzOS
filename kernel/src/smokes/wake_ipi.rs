@@ -21,7 +21,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use azos_drv_sys::timebase::{freq, now};
+use azos_time::{freq, now};
 
 const WAKES: usize = 9;
 const PRIO: u32 = 20;
@@ -103,7 +103,7 @@ azos_ktest::ktest_late! {
         v.sort_unstable();
         let median = v[WAKES / 2];
         let bound = 1_000_000_000 / azos_limits::SCHED_HZ as u64 / 10;
-        azos_drv_sys::kprintln!("# cross-hart wake: median {} ns, worst {} ns, bound {} ns (a tenth of a tick)", median, v[WAKES - 1], bound);
+        azos_records::kprintln!("# cross-hart wake: median {} ns, worst {} ns, bound {} ns (a tenth of a tick)", median, v[WAKES - 1], bound);
         if median > bound {
             return Err("a task woken on an idle hart ran only a tick-order time later: the hart was not rung");
         }

@@ -63,13 +63,13 @@ pub(crate) fn discover_cpus(fw: azos_percpu::FirmwareCpus) -> usize {
     // when the table forgot it, so it is not counted as one of the table's.
     let kept = fw.map.len() - usize::from(!fw.map.boot_listed());
     if fw.found > kept {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[SMP] {} names {} CPUs, NR_CPUS is {}: the rest are never started (raise NR_CPUS in make config)",
             fw.source, fw.found, azos_percpu::NR_CPUS);
     } else if fw.found == 0 {
-        azos_drv_sys::kwarn!("[SMP] no CPU count from the firmware ({}): booting on the boot CPU alone", fw.source);
+        azos_records::kwarn!("[SMP] no CPU count from the firmware ({}): booting on the boot CPU alone", fw.source);
     } else if !fw.map.boot_listed() {
-        azos_drv_sys::kwarn!("[SMP] {} does not list the boot CPU (hardware id {}): it is CPU {} anyway",
+        azos_records::kwarn!("[SMP] {} does not list the boot CPU (hardware id {}): it is CPU {} anyway",
             fw.source, fw.map.hw_id(BOOT_CPU).unwrap_or(0), BOOT_CPU);
     }
     // A prefix, always, so "possible" and "below nr_cpu_ids" are the same
@@ -176,7 +176,7 @@ pub(crate) fn setup_per_cpu_areas() {
             let pa = match azos_mm::pmm::alloc_contiguous(size.div_ceil(PAGE_BYTES)) {
                 Ok(pa) => pa.as_usize(),
                 Err(e) => {
-                    azos_drv_sys::kerr!("[PERCPU] FATAL: no {} KiB for CPU {}'s area ({:?})", size >> 10, cpu, e);
+                    azos_records::kerr!("[PERCPU] FATAL: no {} KiB for CPU {}'s area ({:?})", size >> 10, cpu, e);
                     ARCH.halt();
                 }
             };
@@ -246,7 +246,7 @@ fn percpu_self_check() {
             kprintln!("[PERCPU] self-check: CPUs 0..{} attached, CPU {} past nr_cpu_ids refused (POISON {:#x}): PASS",
                 n, n, azos_percpu::POISON);
         } else {
-            azos_drv_sys::kerr!("[PERCPU] self-check FAILED: {} CPU(s) below nr_cpu_ids {} without an area, \
+            azos_records::kerr!("[PERCPU] self-check FAILED: {} CPU(s) below nr_cpu_ids {} without an area, \
                 CPU {} past it {}", missing, n, n, if caught { "refused" } else { "HAS AN AREA" });
         }
     });

@@ -27,7 +27,7 @@ const OUR_IP: [u8; 4] = [10, 0, 0, 2];
 const PEER_MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
 const PEER_IP: [u8; 4] = [10, 0, 0, 9];
 const T0: u64 = 50_000;
-const SEC: u64 = azos_drv_sys::timebase::TIMER_FREQ;
+const SEC: u64 = azos_time::TIMER_FREQ;
 
 /// What the filter was asked.
 #[derive(Clone, Debug, PartialEq, Eq)]

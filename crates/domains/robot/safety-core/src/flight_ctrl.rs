@@ -4,7 +4,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// Completed flight-control iterations, every path through the loop
 /// included (armed or not). For measurement: the RT7 rows read whether the
@@ -30,7 +30,7 @@ struct ContainedPanicLanding {
 
 impl ContainedPanicLanding {
     const LAND_TICKS: u64 = azos_limits::PANIC_CONTAIN_LAND_MS as u64
-        * (azos_drv_sys::timebase::TIMER_FREQ / 1000);
+        * (azos_time::TIMER_FREQ / 1000);
 
     fn new() -> Self {
         Self { seen: azos_common::panic_policy::contained_count(), since: None }
@@ -48,22 +48,22 @@ impl ContainedPanicLanding {
         if count != self.seen {
             self.seen = count;
             if !is_armed() {
-                azos_drv_sys::kerr!("[FLIGHT] contained kernel panic #{}: not armed, nothing to land", count);
+                azos_records::kerr!("[FLIGHT] contained kernel panic #{}: not armed, nothing to land", count);
             } else if self.since.is_none() {
-                azos_drv_sys::kerr!("[FLIGHT] contained kernel panic #{}: Land", count);
+                azos_records::kerr!("[FLIGHT] contained kernel panic #{}: Land", count);
                 set_flight_mode(FlightMode::Land);
                 self.since = Some(now);
             } else {
-                azos_drv_sys::kerr!("[FLIGHT] contained kernel panic #{}: already landing", count);
+                azos_records::kerr!("[FLIGHT] contained kernel panic #{}: already landing", count);
             }
         }
         let Some(t0) = self.since else { return };
         if !is_armed() {
             // Disarmed by something else meanwhile (a failsafe, the shell).
-            azos_drv_sys::kerr!("[FLIGHT] contained kernel panic: disarmed during Land");
+            azos_records::kerr!("[FLIGHT] contained kernel panic: disarmed during Land");
             self.since = None;
         } else if now.wrapping_sub(t0) >= Self::LAND_TICKS {
-            azos_drv_sys::kerr!("[FLIGHT] contained kernel panic: Land done after {} ms, Disarm",
+            azos_records::kerr!("[FLIGHT] contained kernel panic: Land done after {} ms, Disarm",
                 azos_limits::PANIC_CONTAIN_LAND_MS);
             flight_disarm();
             azos_robot_drivers::esc::esc_disarm();
@@ -115,10 +115,10 @@ pub fn flight_control_task(_: usize) {
 
     /// Nominal flight-control period: 1 kHz (the documented upper design
     /// rate; the tickless grid bounds the effective rate below it).
-    const FLIGHT_TICK_INTERVAL: u64 = azos_drv_sys::timebase::TIMER_FREQ / 1000;
+    const FLIGHT_TICK_INTERVAL: u64 = azos_time::TIMER_FREQ / 1000;
     #[inline]
     fn flight_tick_sleep() {
-        let dl = azos_drv_sys::timebase::now() + FLIGHT_TICK_INTERVAL;
+        let dl = azos_time::now() + FLIGHT_TICK_INTERVAL;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
     }
 
@@ -126,15 +126,15 @@ pub fn flight_control_task(_: usize) {
 
     let mut pid = FlightPid::new();
     let frame = FrameType::QuadX;
-    let mut last_time = azos_drv_sys::timebase::now();
+    let mut last_time = azos_time::now();
     let mut contained = ContainedPanicLanding::new();
 
     loop {
         FLIGHT_TICKS.fetch_add(1, Ordering::Relaxed);
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         contained.tick(now);
         let dt_ticks = now.wrapping_sub(last_time);
-        let dt_us = (dt_ticks * 1_000_000 / azos_drv_sys::timebase::TIMER_FREQ) as u32;
+        let dt_us = (dt_ticks * 1_000_000 / azos_time::TIMER_FREQ) as u32;
         last_time = now;
 
         // Skip unreasonable dt.
@@ -200,33 +200,33 @@ pub fn flight_control_task(_: usize) {
         // `CH_RC_INPUT` is published only when `rc_read()` returns `Some`, and
         // `RcMode::Sbus` fails closed and returns `None`. See
         // `Channel::age_us`.
-        let att_age = CH_ATTITUDE.age_us(now, azos_drv_sys::timebase::TIMER_FREQ);
-        let rc_age = CH_RC_INPUT.age_us(now, azos_drv_sys::timebase::TIMER_FREQ);
+        let att_age = CH_ATTITUDE.age_us(now, azos_time::TIMER_FREQ);
+        let rc_age = CH_RC_INPUT.age_us(now, azos_time::TIMER_FREQ);
         // Server age: use flight target channel.
-        let srv_age = CH_FLIGHT_TARGET.age_us(now, azos_drv_sys::timebase::TIMER_FREQ);
+        let srv_age = CH_FLIGHT_TARGET.age_us(now, azos_time::TIMER_FREQ);
 
         // A lost companion link hands a server-driven flight to the failsafe:
         // hold, then land. The motors keep running; only the ground or an
         // e-stop cuts them.
         let held = azos_behavior::link_watch::flight_handoff_since().map(|t| now.wrapping_sub(t));
         let server_driven = matches!(flight_mode(), FlightMode::Auto | FlightMode::PosHold);
-        let fs = flight_failsafe(att_age, rc_age, srv_age, server_driven, held, azos_drv_sys::timebase::TIMER_FREQ);
+        let fs = flight_failsafe(att_age, rc_age, srv_age, server_driven, held, azos_time::TIMER_FREQ);
         match fs {
             FailsafeAction::Disarm => {
-                azos_drv_sys::kerr!("[FLIGHT] FAILSAFE: Disarm (critical failure)");
+                azos_records::kerr!("[FLIGHT] FAILSAFE: Disarm (critical failure)");
                 failsafe_disarm(true);
                 flight_tick_sleep();
                 continue;
             }
             FailsafeAction::Land => {
                 if flight_mode() != FlightMode::Land {
-                    azos_drv_sys::kerr!("[FLIGHT] FAILSAFE: Land (attitude loss)");
+                    azos_records::kerr!("[FLIGHT] FAILSAFE: Land (attitude loss)");
                     set_flight_mode(FlightMode::Land);
                 }
             }
             FailsafeAction::RTL => {
                 if flight_mode() != FlightMode::RTL && flight_mode() != FlightMode::Land {
-                    azos_drv_sys::kerr!("[FLIGHT] FAILSAFE: RTL (RC link loss)");
+                    azos_records::kerr!("[FLIGHT] FAILSAFE: RTL (RC link loss)");
                     set_flight_mode(FlightMode::RTL);
                 }
             }
@@ -291,7 +291,7 @@ pub fn flight_control_task(_: usize) {
         // flight does not go on with motors it cannot set.
         let refused = (0..mix.count as u8).find(|&i| !azos_robot_drivers::esc::esc_set_throttle(i, mix.motors[i as usize]));
         if let Some(i) = refused {
-            azos_drv_sys::kerr!("[FLIGHT] FAILSAFE: ESC {} refused its throttle, Disarm", i);
+            azos_records::kerr!("[FLIGHT] FAILSAFE: ESC {} refused its throttle, Disarm", i);
         }
         failsafe_disarm(refused.is_some());
 

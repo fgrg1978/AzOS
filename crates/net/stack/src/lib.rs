@@ -206,7 +206,7 @@ pub fn net_init() {
         let mac = net_queue::mac(nic);
         let ll = ipv6::eui64_link_local(&mac);
         if ip::iface_attach(nic as u8, mac, ip::ETH_MTU as u16, ll).is_none() {
-            azos_drv_sys::kprintln!("[NET] NIC {} left unused: NET_MAX_INTERFACES ({}) reached",
+            azos_records::kprintln!("[NET] NIC {} left unused: NET_MAX_INTERFACES ({}) reached",
                 nic, MAX_IFS);
         }
     }
@@ -214,7 +214,7 @@ pub fn net_init() {
     if ip::iface_get(PRIMARY_IF).is_some_and(|i| i.attached()) {
         primary_up();
         if nics > 1 {
-            azos_drv_sys::kprintln!("[NET] {} interfaces up", ip::iface_count());
+            azos_records::kprintln!("[NET] {} interfaces up", ip::iface_count());
         }
     }
 }
@@ -227,12 +227,12 @@ fn primary_up() {
     // F22: IPv6 — compute link-local address from MAC (EUI-64).
     ipv6::ipv6_init(&cfg.mac);
     let ll = ipv6::ipv6_link_local();
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[NET] Stack ready — IP: {}.{}.{}.{}, GW: {}.{}.{}.{}",
         cfg.ip[0], cfg.ip[1], cfg.ip[2], cfg.ip[3],
         cfg.gateway[0], cfg.gateway[1], cfg.gateway[2], cfg.gateway[3],
     );
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[NET] IPv6 link-local: {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:\
          {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}",
         ll[0],ll[1],ll[2],ll[3],ll[4],ll[5],ll[6],ll[7],
@@ -252,7 +252,7 @@ pub fn net_nic_added(nic: usize) -> Option<IfIndex> {
     let mac = net_queue::mac(nic);
     let ifindex = ip::iface_attach(nic as u8, mac, ip::ETH_MTU as u16, ipv6::eui64_link_local(&mac));
     match ifindex {
-        None => azos_drv_sys::kprintln!("[NET] NIC {} left unused: NET_MAX_INTERFACES ({}) reached", nic, MAX_IFS),
+        None => azos_records::kprintln!("[NET] NIC {} left unused: NET_MAX_INTERFACES ({}) reached", nic, MAX_IFS),
         Some(PRIMARY_IF) if !primary_was_up => primary_up(),
         Some(_) => {}
     }
@@ -331,7 +331,7 @@ fn net_poll_pass() -> bool {
     /// default ≈ one Ethernet line-rate burst.
     const MAX_DRAIN_PER_CALL: usize = azos_limits::NET_RX_DRAIN_PER_POLL;
 
-    let t0 = azos_drv_sys::wcet::read_cycles();
+    let t0 = azos_wcet::read_cycles();
     let mut drained = 0usize;
     let mut budget_hit = false;
     // The transmit rings' budget (Kconfig NET_TX_TIMEOUT_MS) is looked at
@@ -398,7 +398,7 @@ fn net_poll_pass() -> bool {
         // Receive cost: the drain and the protocol work it did, per frame
         // (`ifconfig`). Cycles on riscv64 (instructions under -icount), TSC ticks
         // on x86_64; 0 where `read_cycles` has no counter (aarch64 without PMUv3).
-        let dt = azos_drv_sys::wcet::read_cycles().wrapping_sub(t0);
+        let dt = azos_wcet::read_cycles().wrapping_sub(t0);
         RX_PASS_CYCLES.fetch_add(dt, core::sync::atomic::Ordering::Relaxed);
         RX_PASS_FRAMES.fetch_add(drained as u64, core::sync::atomic::Ordering::Relaxed);
     }
@@ -466,36 +466,36 @@ pub fn net_info() {
         let name = ip::iface_name(ifindex);
         let name = core::str::from_utf8(&name).unwrap_or("eth?");
         let mac = &cfg.mac;
-        azos_drv_sys::kconsoleln!(
+        azos_records::kconsoleln!(
             "[NET] {}: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}  mtu {}",
             name, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], cfg.mtu
         );
-        azos_drv_sys::kconsoleln!(
+        azos_records::kconsoleln!(
             "[NET]       inet {}.{}.{}.{}  mask {}.{}.{}.{}",
             cfg.ip[0], cfg.ip[1], cfg.ip[2], cfg.ip[3],
             cfg.mask[0], cfg.mask[1], cfg.mask[2], cfg.mask[3],
         );
-        azos_drv_sys::kconsoleln!(
+        azos_records::kconsoleln!(
             "[NET]       gw   {}.{}.{}.{}",
             cfg.gateway[0], cfg.gateway[1], cfg.gateway[2], cfg.gateway[3],
         );
         if cfg.attached() {
             let l = &cfg.ip6_link_local;
-            azos_drv_sys::kconsoleln!(
+            azos_records::kconsoleln!(
                 "[NET]       inet6 {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:\
                  {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}",
                 l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7],
                 l[8], l[9], l[10], l[11], l[12], l[13], l[14], l[15]);
         } else {
-            azos_drv_sys::kconsoleln!("[NET]       (not ready — no NIC)");
+            azos_records::kconsoleln!("[NET]       (not ready — no NIC)");
         }
     }
     if !any {
-        azos_drv_sys::kconsoleln!("[NET] eth0: (not ready — no NIC)");
+        azos_records::kconsoleln!("[NET] eth0: (not ready — no NIC)");
     }
     for r in ip::routes().iter().flatten() {
         let name = ip::iface_name(r.ifindex);
-        azos_drv_sys::kconsoleln!(
+        azos_records::kconsoleln!(
             "[NET] route {}.{}.{}.{}/{} via {}.{}.{}.{} dev {} metric {}",
             r.dest[0], r.dest[1], r.dest[2], r.dest[3], r.plen,
             r.via[0], r.via[1], r.via[2], r.via[3],
@@ -504,11 +504,11 @@ pub fn net_info() {
     }
     let (pd, pdrop) = socket::packet_stats();
     if pd != 0 || pdrop != 0 {
-        azos_drv_sys::kconsoleln!("[NET]       packet sockets: {} frames delivered, {} dropped", pd, pdrop);
+        azos_records::kconsoleln!("[NET]       packet sockets: {} frames delivered, {} dropped", pd, pdrop);
     }
     // IO-QUEUES N1/N2: frames per doorbell is tx_frames / tx_doorbells.
     if let Some(q) = net_queue::virtio_queue_stats() {
-        azos_drv_sys::kconsoleln!(
+        azos_records::kconsoleln!(
             "[NET]       queues: tx {} frames {} doorbells {} skipped {} dropped, \
              rx {} frames {} doorbells {} skipped, {} irqs",
             q.tx_frames, q.tx_doorbells, q.tx_skipped, q.tx_dropped,
@@ -518,11 +518,11 @@ pub fn net_info() {
     // a request rather than draining beside it.
     let (cy, fr) = (RX_PASS_CYCLES.load(core::sync::atomic::Ordering::Relaxed),
                     RX_PASS_FRAMES.load(core::sync::atomic::Ordering::Relaxed));
-    azos_drv_sys::kconsoleln!("[NET]       rx passes: {} contended, {} frames in {} cycles ({} per frame)",
+    azos_records::kconsoleln!("[NET]       rx passes: {} contended, {} frames in {} cycles ({} per frame)",
         rx_pass_contended(), fr, cy, if fr != 0 { cy / fr } else { 0 });
     let (fired, late) = tcp::timer_lateness();
     let tpus = (azos_time::TIMER_FREQ / 1_000_000).max(1);
-    azos_drv_sys::kconsoleln!("[NET]       tcp timers: {} fired, latest {} us past its deadline",
+    azos_records::kconsoleln!("[NET]       tcp timers: {} fired, latest {} us past its deadline",
         fired, late / tpus);
 }
 

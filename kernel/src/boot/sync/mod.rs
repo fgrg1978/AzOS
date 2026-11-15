@@ -13,11 +13,11 @@ mod ktests;
 /// block the scheduler refuses (a critical section is open) is `Refused`.
 fn wq_block_for(slice_ns: u64) -> azos_sync::waitqueue::Slept {
     use azos_sync::waitqueue::Slept;
-    let ticks = slice_ns.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000_000;
-    let deadline = azos_drv_sys::timebase::now().saturating_add(ticks);
+    let ticks = slice_ns.saturating_mul(azos_time::TIMER_FREQ) / 1_000_000_000;
+    let deadline = azos_time::now().saturating_add(ticks);
     match azos_sched::task_block_outcome(azos_sched::WaitReason::Timer(deadline)) {
         azos_sched::BlockOutcome::Refused => Slept::Refused,
-        azos_sched::BlockOutcome::Returned if azos_drv_sys::timebase::now() >= deadline => Slept::Expired,
+        azos_sched::BlockOutcome::Returned if azos_time::now() >= deadline => Slept::Expired,
         azos_sched::BlockOutcome::Returned => Slept::Woken,
     }
 }

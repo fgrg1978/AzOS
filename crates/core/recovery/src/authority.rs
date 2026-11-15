@@ -46,7 +46,7 @@ pub fn seed_console_authority() {
     let tid = azos_sched::current_task_tid();
     let ifaces = policy::console_seed_ifaces(LOCKDOWN);
     if ifaces.is_empty() {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[AUTHORITY] console lockdown: the power, config and ota endpoints \
              withheld — reboot, shutdown and the lockdown rows are refused");
     }
@@ -63,7 +63,7 @@ pub fn seed_console_authority() {
 /// failure-only: a command's success path never prints it, so a gate row can grep for it as proof of the negative case without also
 /// matching the positive one.
 fn record_denial(cmd: &str) {
-    azos_drv_sys::kconsoleln!(
+    azos_records::kconsoleln!(
         "[AUTHORITY] {} REFUSED: console lacks the endpoint right WRITE", cmd);
     let _ = azos_actuation::logger::log_safety_violation_durable(
         azos_actuation::logger::SAFETY_CAP_DENIED_TYPED,

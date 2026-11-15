@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #
 # The ids this crate answers to, for the hardware bus (crates/drivers/hwbus;
-# see crates/drivers/sys/hwbus.ids for the format).
+# see crates/drivers/console/hwbus.ids for the format).
 # The IOMMU units the kernel drives from the PCI bring-up (kernel/src/boot/dma.rs),
 # outside the bus: `boot` binds them to a driver that only records the fact,
 # so ring 3 is never handed the registers of the unit that confines its DMA.

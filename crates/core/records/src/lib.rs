@@ -51,7 +51,7 @@ pub const DECISIONS: bool = azos_limits::DECISION_RECORDS_DEV;
 /// The security records keep a ring (Kconfig `SEC_LOG`, which needs `KLOG`).
 pub const SECURITY: bool = azos_limits::SEC_LOG && KLOG;
 
-/// Payload bytes of a kernel log record (`azos_drv_sys::klog::wire`'s layout).
+/// Payload bytes of a kernel log record (`azos_console::klog::wire`'s layout).
 pub const KLOG_PAYLOAD: usize = 288;
 /// Payload bytes of a decision record (`azos_decision`'s layout).
 pub const DECISION_PAYLOAD: usize = 32;

@@ -5,7 +5,7 @@
 //! The pure parts live elsewhere and are host-tested there: the request and
 //! startup blocks in `azos_abi::ushell`, the pipe ring in
 //! `azos_bytepipe`, the console input owner in
-//! `azos_drv_sys::console_rx`, the ancestor relation in
+//! `azos_console::console_rx`, the ancestor relation in
 //! `azos_sched::scheduler::stop_policy`. What is here is the glue that
 //! needs user memory, the capability tables and the scheduler.
 //!
@@ -25,7 +25,7 @@ use azos_abi::ushell::{
     SPAWN_ARGV_MAX, SPAWN_CWD_MAX, SPAWN_ENV_MAX, SPAWN_F_CONSOLE_IN, SPAWN_F_DIE_WITH_PARENT,
     SPAWN_F_USER, STARTUP_ROLES,
 };
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_time::{now, TIMER_FREQ};
 use azos_sched::WaitReason;
 
 /// `SAFETY_EXEC_REFUSED` action code for a `SYS_SPAWN_EX` refused because the
@@ -85,8 +85,8 @@ fn user_writable(ptr: u64, len: usize) -> bool {
 
 /// `LOG_CONSOLE_WAIT`: see `azos_abi::syscall_nr::LOG_CONSOLE_WAIT`.
 pub fn sys_console_wait(buf: u64, len: u64, timeout_ns: u64, a3: u64) -> i64 {
-    use azos_drv_sys::console_rx::Claim;
-    use azos_drv_sys::uart;
+    use azos_console::console_rx::Claim;
+    use azos_console::uart;
     if a3 != 0 {
         return err(Status::Invalid);
     }
@@ -315,7 +315,7 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
         match crate::keys::take_login_grant(me) {
             Some(root) => Some(root),
             None => {
-                azos_drv_sys::kwarn!("[SPAWN] REFUSED: tid={} asked for a user session and holds no login grant", me);
+                azos_records::kwarn!("[SPAWN] REFUSED: tid={} asked for a user session and holds no login grant", me);
                 return err(Status::Denied);
             }
         }
@@ -335,7 +335,7 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
                 Ok(_) => return true,
                 Err(r) => r,
             };
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[SPAWN] REFUSED: tid={} for {}: {}{}", me, image, refused.why(),
                 if refused.receipt != 0 { " (exec-grant record)" } else { "" },
             );
@@ -356,7 +356,7 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
             // An endpoint goes only into a row that receives it: asked of
             // every entry before anything moves.
             if let Err(e) = plan.decide_rows(crate::seed_row::row_of(ctid)) {
-                azos_drv_sys::kwarn!("[SPAWN] REFUSED: tid={} hands tid={} an endpoint its row does not receive", me, ctid);
+                azos_records::kwarn!("[SPAWN] REFUSED: tid={} hands tid={} an endpoint its row does not receive", me, ctid);
                 refusal.set(err(e));
                 return false;
             }
@@ -486,14 +486,14 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
             // The console program, Linux: it reads the console, so console
             // input is claimed for it and lent to it before it runs.
             if console.is_some() && child.is_linux() {
-                let _ = azos_drv_sys::uart::CONSOLE_RX.claim(ctid);
-                let _ = azos_drv_sys::uart::CONSOLE_RX.lend(ctid, ctid);
+                let _ = azos_console::uart::CONSOLE_RX.claim(ctid);
+                let _ = azos_console::uart::CONSOLE_RX.lend(ctid, ctid);
             }
             // The foreground Linux job reads the console the caller
             // owns, for its life (a native child has no console read).
             if flags & SPAWN_F_CONSOLE_IN != 0 && child.is_linux() {
                 if let Some(owner) = console_lender(me) {
-                    let _ = azos_drv_sys::uart::CONSOLE_RX.lend(owner, ctid);
+                    let _ = azos_console::uart::CONSOLE_RX.lend(owner, ctid);
                 }
             }
             true
@@ -560,11 +560,11 @@ pub(crate) fn write_hosted_startup(
 /// authority is the capability (the `endpoint.term` call right the name
 /// server lent it, from the shell's signed `imports`), not a
 /// task id; the lend itself is still the owner's, one at a time
-/// ([`azos_drv_sys::console_rx::RxOwner::lend`]), and it ends with the job.
+/// ([`azos_console::console_rx::RxOwner::lend`]), and it ends with the job.
 /// Returns the OWNER's id (what `lend` checks), `None` if `me` is neither.
 fn console_lender(me: u32) -> Option<u32> {
-    let owner = azos_drv_sys::uart::CONSOLE_RX.owner();
-    if owner == azos_drv_sys::console_rx::RX_OWNER_NONE || owner == azos_drv_sys::console_rx::RX_OWNER_KERNEL {
+    let owner = azos_console::uart::CONSOLE_RX.owner();
+    if owner == azos_console::console_rx::RX_OWNER_NONE || owner == azos_console::console_rx::RX_OWNER_KERNEL {
         return None;
     }
     if owner == me {

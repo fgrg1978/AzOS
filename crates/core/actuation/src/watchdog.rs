@@ -9,7 +9,7 @@
 
 use azos_arch::Cpu as _;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// Total timer ticks received across all CPUs (for verification).
 ///
@@ -111,10 +111,10 @@ pub fn feed_from_timer_tick() {
     // (WDT is a no-op on QEMU; real effect on VF2/K1.)
     // percpu-hint: the watchdog tick runs in the timer interrupt: interrupts off
     if azos_arch::ARCH.hart_id() == 0 {
-        let grace = azos_drv_sys::timebase::TIMER_FREQ.saturating_mul(WDT_CONTROL_STALL_GRACE_MS) / 1_000;
+        let grace = azos_time::TIMER_FREQ.saturating_mul(WDT_CONTROL_STALL_GRACE_MS) / 1_000;
         if WDT_FEED.kick(CONTROL_HEARTBEAT.load(Ordering::Relaxed), ENFORCE_HEARTBEAT.load(Ordering::Relaxed),
-                         azos_drv_sys::timebase::now(), WDT_CONTROL_STALL_LIMIT, grace) {
-            azos_drv_sys::wdt::wdt_kick();
+                         azos_time::now(), WDT_CONTROL_STALL_LIMIT, grace) {
+            azos_wdt::wdt_kick();
         }
     }
 }
@@ -123,10 +123,10 @@ pub fn feed_from_timer_tick() {
 /// immediately before `sched::start()`.
 pub fn hw_init() {
     let wdt_ms = azos_config::CFG_WATCHDOG_MS.load(Ordering::Relaxed);
-    azos_drv_sys::wdt::wdt_init(wdt_ms);
-    if azos_drv_sys::wdt::wdt_has_hardware() {
+    azos_wdt::wdt_init(wdt_ms);
+    if azos_wdt::wdt_has_hardware() {
         kprintln!("[WDT] Hardware watchdog initialized ({} ms timeout)", wdt_ms);
-        kprintln!("[WDT] Counter = {}", azos_drv_sys::wdt::wdt_counter());
+        kprintln!("[WDT] Counter = {}", azos_wdt::wdt_counter());
     } else {
         kprintln!("[WDT] No hardware WDT (QEMU) — software watchdog active");
     }

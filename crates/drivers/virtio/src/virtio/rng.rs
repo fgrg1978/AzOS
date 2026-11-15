@@ -309,8 +309,8 @@ mod device {
             st.ready = true;
         }
 
-        let deadline = azos_drv_sys::timebase::now()
-            + TIMEOUT_US * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000;
+        let deadline = azos_time::now()
+            + TIMEOUT_US * azos_time::TIMER_FREQ / 1_000_000;
         let mut filled = 0;
         while filled < out.len() {
             let want = (out.len() - filled).min(BUF_BYTES);
@@ -330,7 +330,7 @@ mod device {
                     Some((id, len)) if id == idx => break Ok(len.min(want)),
                     Some(_) => break Err("foreign completion id"),
                     None => {
-                        if azos_drv_sys::timebase::now() >= deadline {
+                        if azos_time::now() >= deadline {
                             break Err("read timeout");
                         }
                     }

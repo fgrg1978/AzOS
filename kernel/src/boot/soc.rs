@@ -100,13 +100,13 @@ pub(crate) fn install(dtb_ptr: usize) {
     let total = unsafe { core::slice::from_raw_parts(base.add(4), 4) };
     let total = u32::from_be_bytes([total[0], total[1], total[2], total[3]]) as usize;
     if !(40..=MAX_DTB).contains(&total) {
-        azos_drv_sys::kwarn!("[SOC] the device tree size {} is not readable: no frameworks", total);
+        azos_records::kwarn!("[SOC] the device tree size {} is not readable: no frameworks", total);
         return;
     }
     // SAFETY: `total` bytes from the header's own size field.
     let blob: &'static [u8] = unsafe { core::slice::from_raw_parts(base, total) };
     let Some(fdt) = Fdt::parse(blob) else {
-        azos_drv_sys::kwarn!("[SOC] the device tree is not readable: no frameworks");
+        azos_records::kwarn!("[SOC] the device tree is not readable: no frameworks");
         return;
     };
     let storage: &'static mut Storage<Window> = Box::leak(Box::new(Storage::new()));
@@ -120,7 +120,7 @@ pub(crate) fn install(dtb_ptr: usize) {
         })
     });
     if win.failed != 0 {
-        azos_drv_sys::kwarn!("[SOC] {} register window(s) not mapped: their providers are not used", win.failed);
+        azos_records::kwarn!("[SOC] {} register window(s) not mapped: their providers are not used", win.failed);
     }
     // The K1's PMIC rails are reached over its I2C master, which attaches
     // after the frameworks come up (`install_board_hw`): the transport is given
@@ -140,7 +140,7 @@ pub(crate) fn install(dtb_ptr: usize) {
         Ok(n) => kprintln!(
             "[SOC] clocks={} resets={} regulators={} domains={} pins={} always-on={} always-on-pending={} windows={} dropped={} no-transport={}",
             r.clocks, r.resets, r.regulators, r.domains, r.pin_controllers, n, r.always_on_pending, win.mapped, r.dropped, r.no_transport),
-        Err(e) => azos_drv_sys::kwarn!(
+        Err(e) => azos_records::kwarn!(
             "[SOC] clocks={} resets={} regulators={} domains={} pins={} always-on rail refused: {:?} no-transport={}",
             r.clocks, r.resets, r.regulators, r.domains, r.pin_controllers, e, r.no_transport),
     }
@@ -164,7 +164,7 @@ pub(crate) fn pin_pmic_always_on() {
         let r = st.soc.report;
         match r.always_on {
             Ok(n) => kprintln!("[SOC] always-on={} always-on-pending={} (PMIC rails pinned)", n, r.always_on_pending),
-            Err(e) => azos_drv_sys::kwarn!(
+            Err(e) => azos_records::kwarn!(
                 "[SOC] a PMIC always-on rail refused: {:?} (always-on-pending={})", e, r.always_on_pending),
         }
     }

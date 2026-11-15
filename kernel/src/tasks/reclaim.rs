@@ -250,7 +250,7 @@ fn age_domain(key: domain::Key, now: u64) {
     };
     b.note_aged(now);
     if tally.overflow != 0 && !OVERFLOWED[owner].swap(true, SeqCst) {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[RECLAIM] domain slot {}: {} chunks of pages did not fit the age table ({} pages tracked, MM_AGING_CHUNKS {}): their pages are never reclaimed",
             owner,
             tally.overflow,
@@ -267,7 +267,7 @@ fn age_domain(key: domain::Key, now: u64) {
 /// locked, at or under its low watermark).
 fn age_all(interval: u64) {
     each_domain(|key| {
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         if !domain::mem_locked(key) && domain::budget(key).is_some_and(|b| b.aging_due(now, interval)) {
             age_domain(key, now);
         }
@@ -375,9 +375,9 @@ impl Stages for Pass {
 /// fault may hold a lock the task is waiting for (a filesystem's, copying to a
 /// user page), and this must end all the same.
 fn restore_backoff() {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    let end = azos_drv_sys::timebase::now() + azos_limits::MM_RECLAIM_POLL_MS as u64 * per_ms;
-    while azos_drv_sys::timebase::now() < end {
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    let end = azos_time::now() + azos_limits::MM_RECLAIM_POLL_MS as u64 * per_ms;
+    while azos_time::now() < end {
         azos_sched::task_block(azos_sched::WaitReason::Timer(end));
     }
 }
@@ -405,15 +405,15 @@ fn restore_wait(owner: usize) {
 }
 
 fn reclaim_task(_: usize) {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     let poll = azos_limits::MM_RECLAIM_POLL_MS as u64 * per_ms;
     let aging = azos_limits::MM_AGING_INTERVAL_MS as u64 * per_ms;
     // Compression rounds a pass makes at most: one per swap slot it can fill,
     // and the first.
     let rounds = zpool::SWAP_SEGMENTS as u32 + 1;
     loop {
-        let end = azos_drv_sys::timebase::now() + poll;
-        while azos_drv_sys::timebase::now() < end {
+        let end = azos_time::now() + poll;
+        while azos_time::now() < end {
             azos_sched::task_block(azos_sched::WaitReason::Timer(end));
         }
         announce_all();
@@ -439,7 +439,7 @@ pub(crate) fn create_reclaim_task() {
     let isolated = azos_topology::get().map_or(0, |t| t.sched_config().isolcpus as usize);
     let rt = azos_sync::qsbr::NOCBS_CPUS | isolated;
     let Some(cpu) = azos_sync::qsbr_core::callback_cpu(azos_percpu::nr_cpu_ids(), rt, azos_percpu::cpu_possible) else {
-        azos_drv_sys::kwarn!("[RECLAIM] every CPU is real-time (RCU_NOCBS_CPUS {:#x}, isolcpus {:#x}): no reclaim task", azos_sync::qsbr::NOCBS_CPUS, isolated);
+        azos_records::kwarn!("[RECLAIM] every CPU is real-time (RCU_NOCBS_CPUS {:#x}, isolcpus {:#x}): no reclaim task", azos_sync::qsbr::NOCBS_CPUS, isolated);
         return;
     };
     RT_CPUS.store(rt, SeqCst);

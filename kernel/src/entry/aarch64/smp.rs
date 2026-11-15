@@ -5,7 +5,7 @@
 //! proof.
 
 use core::sync::atomic::Ordering;
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// Start every secondary hart via PSCI `CPU_ON`, correct `NUM_ONLINE_CPUS`
 /// down to the real count, rescue any stranded task, then (aarch64-only:
@@ -14,7 +14,7 @@ use azos_drv_sys::kprintln;
 /// cut from the former aarch64 `kernel_main`'s own body.
 pub(crate) fn wake_secondaries(num_cpus: usize) {
     let dtb_num_cpus = num_cpus;
-    azos_drv_sys::uart::enable_smp_lock();
+    azos_console::uart::enable_smp_lock();
     kprintln!("[SMP] UART lock enabled");
 
     kprintln!("[SMP] Starting {} secondary hart(s) via PSCI CPU_ON or the spin table...", dtb_num_cpus - 1);
@@ -36,10 +36,10 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
         )
     };
     #[cfg(feature = "hyp-cost-probe")]
-    let cpu_on_start = azos_drv_sys::timebase::now();
+    let cpu_on_start = azos_time::now();
     let online = unsafe { azos_sched::smp::wake_harts(dtb_num_cpus) };
     if online != dtb_num_cpus {
-        azos_drv_sys::kwarn!("[SMP] WARNING: only {}/{} harts started — degraded to {} online CPU(s)",
+        azos_records::kwarn!("[SMP] WARNING: only {}/{} harts started — degraded to {} online CPU(s)",
             online, dtb_num_cpus, online);
     }
     azos_sched::smp::NUM_ONLINE_CPUS.store(online, Ordering::SeqCst);
@@ -68,7 +68,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
         for hart in 1..online {
             while !crate::entry::aarch64::CORE_ONLINE[hart].load(Ordering::Acquire) {
                 if ARCH.now_ticks() >= deadline {
-                    azos_drv_sys::kerr!("[SMP] FAILED: hart {} never published online \
+                    azos_records::kerr!("[SMP] FAILED: hart {} never published online \
                                (CORE_ONLINE timed out)", hart);
                     break;
                 }
@@ -77,7 +77,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
             if crate::entry::aarch64::CORE_ONLINE[hart].load(Ordering::Acquire) {
                 #[cfg(feature = "hyp-cost-probe")]
                 if hart == 1 {
-                    crate::entry::aarch64::ext::hyp_cost::cpu_on_online(azos_drv_sys::timebase::now() - cpu_on_start);
+                    crate::entry::aarch64::ext::hyp_cost::cpu_on_online(azos_time::now() - cpu_on_start);
                 }
                 let mpidr = crate::entry::aarch64::CORE_MPIDR[hart].load(Ordering::Acquire);
                 let got_id = crate::entry::aarch64::CORE_HART_ID[hart].load(Ordering::Acquire);
@@ -89,7 +89,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
                 // TPIDR_EL1 write) passes this line and fails the TTBR and
                 // CPACR_EL1 readbacks below instead.
                 if got_id != hart as u64 {
-                    azos_drv_sys::kerr!("[SMP] FAILED: hart {} current_cpu_id() reported {} \
+                    azos_records::kerr!("[SMP] FAILED: hart {} current_cpu_id() reported {} \
                                (TPIDR_EL1 not set to this core's own id)", hart, got_id);
                 }
 
@@ -110,11 +110,11 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
                 kprintln!("[SMP] hart {} TTBR0_EL1={:#x} TTBR1_EL1={:#x}",
                     hart, got_ttbr0, got_ttbr1);
                 if !ttbr0_ok {
-                    azos_drv_sys::kerr!("[SMP] FAILED: hart {} TTBR0_EL1={:#x}, expected the \
+                    azos_records::kerr!("[SMP] FAILED: hart {} TTBR0_EL1={:#x}, expected the \
                                device-only root {:#x}", hart, got_ttbr0, want_ttbr0);
                 }
                 if !ttbr1_ok {
-                    azos_drv_sys::kerr!("[SMP] FAILED: hart {} TTBR1_EL1={:#x}, expected the \
+                    azos_records::kerr!("[SMP] FAILED: hart {} TTBR1_EL1={:#x}, expected the \
                                kernel page table {:#x} (still the boot alias?)",
                                hart, got_ttbr1, want_ttbr1);
                 }
@@ -135,7 +135,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
                 }
                 let ticks = crate::entry::aarch64::TICK_PER_HART[hart].load(Ordering::Acquire);
                 if ticks < MIN_TICKS {
-                    azos_drv_sys::kerr!("[SMP] FAILED: hart {} took only {} tick(s), expected >= {}",
+                    azos_records::kerr!("[SMP] FAILED: hart {} took only {} tick(s), expected >= {}",
                         hart, ticks, MIN_TICKS);
                 } else {
                     // MARKER, asserted by the gate.
@@ -160,7 +160,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
         if fpen == 0b01 {
             kprintln!("[FP] hart {} CPACR_EL1.FPEN=0b01: EL0 FP traps (lazy save)", hart);
         } else {
-            azos_drv_sys::kerr!("[FP] FAILED: hart {} CPACR_EL1={:#x} (FPEN={:#04b}), expected FPEN=0b01",
+            azos_records::kerr!("[FP] FAILED: hart {} CPACR_EL1={:#x} (FPEN={:#04b}), expected FPEN=0b01",
                 hart, cpacr, fpen);
         }
     }
@@ -176,7 +176,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
             let now_count = crate::entry::aarch64::SGI_RECEIVED[target_hart].load(Ordering::Acquire);
             if now_count > before { break; }
             if ARCH.now_ticks() >= deadline {
-                azos_drv_sys::kerr!("[SGI] FAILED: hart 0 sent SGI 0 to hart {} — never received \
+                azos_records::kerr!("[SGI] FAILED: hart 0 sent SGI 0 to hart {} — never received \
                            ({} == {})", target_hart, now_count, before);
                 break;
             }

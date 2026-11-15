@@ -103,7 +103,7 @@ pub fn ota_switch() -> i64 {
     match azos_ota::ota_update_switch() {
         Ok(v) => i64::from(v.sec_epoch),
         Err(e) => {
-            azos_drv_sys::kwarn!("[OTA] System update not switched: {:?}", e);
+            azos_records::kwarn!("[OTA] System update not switched: {:?}", e);
             match e {
                 UpdateError::NoKey | UpdateError::Switch(azos_ota::update::SwitchError::Refused(_)) => {
                     errno(Status::Denied)
@@ -128,7 +128,7 @@ pub fn ota(op: u64) -> i64 {
         }
         OTA_OP_ROLLBACK => match ota_rollback() {
             Rollback::Done(old, new) => {
-                azos_drv_sys::kwarn!("[OTA] Rolled back: {} → {} (reboot to apply)",
+                azos_records::kwarn!("[OTA] Rolled back: {} → {} (reboot to apply)",
                     azos_ota::ota_slot_char(old), azos_ota::ota_slot_char(new));
                 0
             }

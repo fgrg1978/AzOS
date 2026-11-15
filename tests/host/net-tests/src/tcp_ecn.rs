@@ -122,7 +122,7 @@ fn a_syn_that_does_not_ask_gets_no_ecn() {
 #[test]
 fn a_retransmission_is_not_ect() {
     let _g = begin();
-    let t0 = azos_drv_sys::timebase::now();
+    let t0 = azos_time::now();
     let (idx, _ours, _theirs, _) = open(7903, 47904, 0x5200_0000, SYN | ECE | CWR);
     assert_eq!(tcp::send_data(idx, &[1; SEG]), SEG as i32);
     assert_eq!(out()[0].0, ip::ECN_ECT0, "precondition: the first transmission is ECT(0)");

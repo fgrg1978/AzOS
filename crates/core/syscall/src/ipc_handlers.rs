@@ -192,8 +192,8 @@ use azos_abi::syscall_nr::{
 /// 604's deadline are read against (`SYS_SLEEP_UNTIL`'s unit).
 fn port_now_ns() -> u64 {
     azos_abi::time::ticks_to_ns(
-        azos_drv_sys::timebase::now(),
-        azos_drv_sys::timebase::TIMER_FREQ,
+        azos_time::now(),
+        azos_time::TIMER_FREQ,
     )
 }
 
@@ -206,7 +206,7 @@ fn port_block_reason(r: u32, until_ns: Option<u64>) -> azos_sched::WaitReason {
         None => azos_sched::WaitReason::Port(r),
         Some(ns) => azos_sched::WaitReason::Timer(azos_abi::time::ns_to_ticks_ceil(
             ns,
-            azos_drv_sys::timebase::TIMER_FREQ,
+            azos_time::TIMER_FREQ,
         )),
     }
 }

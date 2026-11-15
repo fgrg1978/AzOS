@@ -134,7 +134,7 @@ PYEOF
 # The repository lives under iCloud Drive, which resolves a sync conflict by
 # writing a second copy named `<stem> <digit>.<ext>` (`build 2.rs`,
 # `Cargo 2.toml`) or `<name> <digit>`. Cargo and `include!` then pick the copy up
-# as a real module: gate 194 failed with E0428 in crates/drivers/sys/build.rs
+# as a real module: gate 194 failed with E0428 in crates/core/wcet/build.rs
 # because of one, and the rows after it reported verdicts about a tree nobody
 # wrote. Only UNTRACKED, non-ignored paths are considered, so a tracked file
 # that legitimately has such a name never trips this. Any path component counts
@@ -2660,7 +2660,7 @@ dry_boot_row() {
 # after the boot hook had enabled the RX interrupt; the 16550 re-init wrote
 # IER = 0 while `IRQ_MODE` stayed set, so `can_read()` polled a ring buffer the
 # ISR never filled again and typed bytes sat in the FIFO. `uart::init()` now
-# programs the device once. Canary: drop that guard in crates/drivers/sys/src/
+# programs the device once. Canary: drop that guard in crates/drivers/console/src/
 # uart.rs and the riscv64 row goes red with "echoed: no". The
 # aarch64 kernel calls `uart::enable_irq()` too (PL011 RX interrupt, INTID from
 # the DTB), so its shell reads the ring the RX ISR fills and that canary now
@@ -9435,7 +9435,7 @@ par_row orphan_row "aarch64 orphans late adopter"    arm qemu,orphan-late-adopte
 # ASKS-SCHED ...` — a timer-ISR `kprintln!` landed between two 16-byte pieces
 # of a ring-3 write. The ring-3 writer OWNS the console with
 # interrupts on, and kernel lines from any hart or interrupt handler wait in a
-# buffer it drains (`crates/drivers/sys/src/console_defer.rs`).
+# buffer it drains (`crates/drivers/console/src/console_defer.rs`).
 #
 # The `console-splice-smoke` kernel pushes 2000 known 84-byte lines through
 # `console_write_ring3` (the `sys_write` fd 1/2 function) while a task on
@@ -16873,7 +16873,7 @@ host_job host_canary_row "sched: fair wake lag canary (host)" sched-policy-tests
 host_job host_canary_row "sched: fair tree augmentation canary (host)" sched-policy-tests eevdf-tree-canary \
     the_tree_picks_what_the_list_picks_over_random_sequences
 # A real board has no rangefinder driver: the refusal must leave a record
-# (`drivers-tests` stands in for `azos_drv_sys` with `ON_QEMU` false; a QEMU
+# (`drivers-tests` stands in for `azos_drv_base` with `ON_QEMU` false; a QEMU
 # kernel never refuses).
 host_job host_canary_row "rangefinder: refusal record canary (host)" drivers-tests rangefinder-record-canary \
     a_board_with_no_driver_records_the_refusal
@@ -28749,7 +28749,7 @@ PYEOF
     # The console's interrupts-masked window: the lat smoke's
     # load prints a ~100-byte line every other period, and with `lat-trace`
     # the tracer names the worst masked windows by site. Every window at a
-    # console site (`crates/drivers/sys/src/uart.rs`) must be at most
+    # console site (`crates/drivers/console/src/uart.rs`) must be at most
     # 2,000 ns of -icount time. Kernel lines are formatted before the UART
     # lock (`kernel_print`) and copied into the TX ring in blocks
     # (`TxRing::put`): measured 1,800 ns riscv64, 1,935 ns aarch64, the same
@@ -28853,11 +28853,11 @@ PYEOF
             fi
             return
         fi
-        if ! printf '%s\n' "$sites" | qgrep -q 'site=crates/drivers/sys/src/uart.rs:'; then
+        if ! printf '%s\n' "$sites" | qgrep -q 'site=crates/drivers/console/src/uart.rs:'; then
             bad; echo "      no console window among the $(printf '%s\n' "$sites" | wc -l | tr -d ' ') traced sites (did the load print?); the worst five:"
             printf '%s\n' "$sites" | sed -n 1,5p | sed 's/^/      /'; echo "      log kept: $log"; return
         fi
-        worst="$(printf '%s\n' "$sites" | grep 'site=crates/drivers/sys/src/uart.rs:' \
+        worst="$(printf '%s\n' "$sites" | grep 'site=crates/drivers/console/src/uart.rs:' \
             | sed -n 's/.* max_ns=\([0-9]*\) .*/\1/p' | sort -n | sed -n '$p')"
         if [ -z "$worst" ] || [ "$worst" -gt 2000 ]; then
             bad; echo "      console masked window ${worst:-?} ns > 2000 ns:"

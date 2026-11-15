@@ -15,17 +15,17 @@ pub fn enter(nr: u64) { c::set_tag(nr); }
 
 pub fn leave() {
     c::clear_tag();
-    let f = azos_drv_sys::timebase::TIMER_FREQ;
+    let f = azos_time::TIMER_FREQ;
     if c::due(f / 20) { dump(); }
 }
 
 static BENCHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn dump() {
-    let f = azos_drv_sys::timebase::TIMER_FREQ;
+    let f = azos_time::TIMER_FREQ;
     let ns = |t: u64, n: u64| if n == 0 { 0 } else { t.saturating_mul(1_000_000_000 / f) / n };
     let en = c::EMPTY_N.load(Relaxed);
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[KHEAP-CENSUS] refused={} in_isr={} big_align={} live={} peak={} empty_ns={} used={} size={}",
         c::REFUSED.load(Relaxed), c::IN_ISR.load(Relaxed), c::BIG_ALIGN.load(Relaxed),
         c::LIVE.load(Relaxed), c::PEAK.load(Relaxed), ns(c::EMPTY_T.load(Relaxed), en),
@@ -34,7 +34,7 @@ fn dump() {
     for b in 0..c::NB {
         let (an, fnn) = (c::A_N[b].load(Relaxed), c::F_N[b].load(Relaxed));
         if an == 0 && fnn == 0 { continue; }
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[KHEAP-BUCKET] le={} allocs={} alloc_ns={} frees={} free_ns={}",
             8usize << b, an, ns(c::A_T[b].load(Relaxed), an), fnn, ns(c::F_T[b].load(Relaxed), fnn),
         );
@@ -42,7 +42,7 @@ fn dump() {
     for t in 0..c::NT {
         let row: [u32; c::NB] = core::array::from_fn(|b| c::CNT[t][b].load(Relaxed));
         if row.iter().all(|&v| v == 0) { continue; }
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[KHEAP-TAG] nr={} {} {} {} {} {} {} {} {} {} {} {} {}",
             if t == c::NT - 1 { -1 } else { t as i64 },
             row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9], row[10], row[11],
@@ -58,7 +58,7 @@ fn dump() {
             i += 1;
         }
         if k == 0 { continue; }
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[KHEAP-FINE] {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{} {}:{}",
             line[0].0, line[0].1, line[1].0, line[1].1, line[2].0, line[2].1, line[3].0, line[3].1,
             line[4].0, line[4].1, line[5].0, line[5].1, line[6].0, line[6].1, line[7].0, line[7].1,
@@ -99,7 +99,7 @@ fn bench_pass(kind: &str) {
     const K: usize = 64;
     const ROUNDS: u64 = 32;
     const SIZES: [usize; 16] = [8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 2048, 4096, 8192];
-    let f = azos_drv_sys::timebase::TIMER_FREQ;
+    let f = azos_time::TIMER_FREQ;
     for &s in SIZES.iter() {
         let lay = core::alloc::Layout::from_size_align(s, 8).unwrap();
         let mut ptrs = [core::ptr::null_mut::<u8>(); K];
@@ -124,7 +124,7 @@ fn bench_pass(kind: &str) {
             if !p.is_null() { azos_mm::kheap::bench_raw_free(core::hint::black_box(p), lay); }
         }
         let tp = c::now() - t0;
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[KHEAP-BENCH] heap={} size={} alloc_ns={} free_ns={} pair_ns={} cached={}",
             kind, s, ta * (1_000_000_000 / f) / n, tf * (1_000_000_000 / f) / n,
             tp * (1_000_000_000 / f) / n, azos_mm::kheap::slab_cached(),

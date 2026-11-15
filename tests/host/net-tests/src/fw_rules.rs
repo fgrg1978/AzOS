@@ -23,7 +23,7 @@ const PEER_MAC: [u8; 6] = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
 const PEER_IP: [u8; 4] = [10, 0, 0, 9];
 const FAR_IP: [u8; 4] = [192, 168, 7, 7];
 const T0: u64 = 50_000;
-const SEC: u64 = azos_drv_sys::timebase::TIMER_FREQ;
+const SEC: u64 = azos_time::TIMER_FREQ;
 const UDP_S: u64 = azos_limits::FIREWALL_UDP_TIMEOUT_S as u64;
 const TCP_S: u64 = azos_limits::FIREWALL_TCP_TIMEOUT_S as u64;
 const HALF_OPEN_S: u64 = 20;
@@ -60,7 +60,7 @@ fn at(secs_after_t0: u64) {
 }
 
 fn now() -> u64 {
-    azos_drv_sys::timebase::now()
+    azos_time::now()
 }
 
 // ── Packets and rules ───────────────────────────────────────────────────────

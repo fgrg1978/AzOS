@@ -33,14 +33,14 @@ static BODY: SpinLock<Option<fn(usize) -> Result<(), &'static str>>> = SpinLock:
 /// Wait on the running clock, not the KTEST_LATE timeout: a canary's wait ends
 /// here, and a stop in a healthy kernel takes well under this.
 fn settle(mut done: impl FnMut() -> bool) -> bool {
-    let end = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ * 3;
+    let end = azos_time::now() + azos_time::TIMER_FREQ * 3;
     while !done() {
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         if now >= end {
             return false;
         }
         // Asleep: the driver outranks what it waits for on its own CPU.
-        azos_sched::task_block(WaitReason::Timer(now + azos_drv_sys::timebase::TIMER_FREQ / 500));
+        azos_sched::task_block(WaitReason::Timer(now + azos_time::TIMER_FREQ / 500));
     }
     true
 }
@@ -118,7 +118,7 @@ fn snapshot_in_the_window(stage: Stage, _cpu: usize) {
 }
 
 fn rcu_ms() -> u64 {
-    azos_drv_sys::timebase::now() / (azos_drv_sys::timebase::TIMER_FREQ / 1000)
+    azos_time::now() / (azos_time::TIMER_FREQ / 1000)
 }
 
 azos_ktest::ktest_late! {

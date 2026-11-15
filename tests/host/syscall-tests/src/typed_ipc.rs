@@ -1069,7 +1069,7 @@ fn event_at_buf() -> (u64, u8, u32) {
 /// Ticks of the 10 MHz host counter at `ns`, rounded up: the `Timer` reason a
 /// wait until `ns` blocks on.
 fn ticks(ns: u64) -> u64 {
-    azos_abi::time::ns_to_ticks_ceil(ns, azos_drv_sys::timebase::TIMER_FREQ)
+    azos_abi::time::ns_to_ticks_ceil(ns, azos_time::TIMER_FREQ)
 }
 
 /// **604 with a passed deadline polls; with a future one and nothing bound it

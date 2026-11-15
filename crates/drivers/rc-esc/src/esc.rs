@@ -61,7 +61,7 @@ pub fn esc_init(count: u8) {
     ESC_ARMED.store(false, Ordering::Relaxed);
     ESC_READY.store(true, Ordering::Release);
 
-    azos_drv_sys::kprintln!("[ESC] Initialized {} channels (simulated PWM 400 Hz)", count);
+    azos_records::kprintln!("[ESC] Initialized {} channels (simulated PWM 400 Hz)", count);
 }
 
 /// Arm the ESCs (send minimum throttle for arming sequence).
@@ -86,7 +86,7 @@ pub fn esc_arm() {
     }
 
     ESC_ARMED.store(true, Ordering::Release);
-    azos_drv_sys::kprintln!("[ESC] Armed ({} channels)", count);
+    azos_records::kprintln!("[ESC] Armed ({} channels)", count);
 }
 
 /// Disarm the ESCs (cut all motor power).
@@ -104,7 +104,7 @@ pub fn esc_disarm() {
     // The latch's stop runs this: no console line, which would take the UART
     // lock (a stalled holder would hold the stop with it).
     #[cfg(feature = "esc-disarm-print-canary")]
-    azos_drv_sys::kprintln!("[ESC] Disarmed");
+    azos_records::kprintln!("[ESC] Disarmed");
 }
 
 /// Emergency ESC disarm for the panic handler.
@@ -268,15 +268,15 @@ pub fn esc_count() -> u8 {
 pub fn esc_info() {
     let ready = ESC_READY.load(Ordering::Acquire);
     if !ready {
-        azos_drv_sys::kconsoleln!("[ESC] Not initialized");
+        azos_records::kconsoleln!("[ESC] Not initialized");
         return;
     }
     let count = ESC_COUNT.load(Ordering::Relaxed);
     let armed = ESC_ARMED.load(Ordering::Acquire);
-    azos_drv_sys::kconsoleln!("[ESC] Channels: {}  Armed: {}  PWM: 400 Hz (sim)", count, armed);
+    azos_records::kconsoleln!("[ESC] Channels: {}  Armed: {}  PWM: 400 Hz (sim)", count, armed);
 
     for i in 0..count as usize {
         let thr = ESC_THROTTLE[i].load(Ordering::Relaxed);
-        azos_drv_sys::kconsoleln!("[ESC]   M{}: {}‰", i + 1, thr);
+        azos_records::kconsoleln!("[ESC]   M{}: {}‰", i + 1, thr);
     }
 }

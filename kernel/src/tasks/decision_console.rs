@@ -14,11 +14,11 @@ use crate::kprintln;
 const POLL_MS: u64 = 50;
 
 fn decision_console_task(_: usize) {
-    let poll = POLL_MS * (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
+    let poll = POLL_MS * (azos_time::TIMER_FREQ / 1000).max(1);
     let mut next = 1u64;
     loop {
-        let end = azos_drv_sys::timebase::now() + poll;
-        while azos_drv_sys::timebase::now() < end {
+        let end = azos_time::now() + poll;
+        while azos_time::now() < end {
             azos_sched::task_block(WaitReason::Timer(end));
         }
         let last = azos_decision::total();

@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use azos_sched::WaitReason;
 
 fn ticks_to_ns(t: u64) -> u64 {
-    t.saturating_mul(1_000_000_000) / azos_drv_sys::timebase::TIMER_FREQ
+    t.saturating_mul(1_000_000_000) / azos_time::TIMER_FREQ
 }
 
 static STORM_AT: AtomicU64 = AtomicU64::new(0);
@@ -37,7 +37,7 @@ fn wake_places(flags: &[AtomicBool]) -> (u32, u32) {
 
 /// A sleeper that arms after the instant (a stalled host) is not due with the others.
 fn block_until(at: u64) {
-    if azos_drv_sys::timebase::now() >= at {
+    if azos_time::now() >= at {
         STORM_LATE.store(true, Ordering::Release);
     }
     azos_sched::task_block(WaitReason::Timer(at));
@@ -62,7 +62,7 @@ fn urgent_sleeper(_: usize) {
     let mut at = STORM_AT.load(Ordering::Acquire);
     while at == 0 {
         // Sleeps instead of yielding: nothing below its band runs on a yield.
-        azos_sched::task_block(WaitReason::Timer(azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ / 1000));
+        azos_sched::task_block(WaitReason::Timer(azos_time::now() + azos_time::TIMER_FREQ / 1000));
         at = STORM_AT.load(Ordering::Acquire);
     }
     block_until(at);
@@ -103,7 +103,7 @@ fn storm_with(k: usize, mid: impl FnOnce() -> Result<(), &'static str>) -> Resul
     let _ = azos_sched::ktest_take_tick_pass_max();
     azos_sched::ktest_wake_order_reset();
     // Far enough for every sleeper to commit its block first, on any host.
-    let at = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ / 5;
+    let at = azos_time::now() + azos_time::TIMER_FREQ / 5;
     STORM_AT.store(at, Ordering::Release);
     crate::ktest::wait("the sleepers did not all wake", || {
         STORM_WOKEN.load(Ordering::Acquire) == k && URGENT_WOKEN.load(Ordering::Acquire) == URGENT
@@ -124,7 +124,7 @@ azos_ktest::ktest_late! {
             let (ticks, popped) = storm(k)?;
             let ns = ticks_to_ns(ticks);
             let (urgent_last, fair_first) = (wake_places(&URGENT_SLOT).1, wake_places(&FAIR_SLOT).0);
-            azos_drv_sys::kprintln!("# irqoff timer-storm: sleepers={} popped_one_pass={} longest_pass_ns={} urgent_last_wake={} fair_first_wake={}",
+            azos_records::kprintln!("# irqoff timer-storm: sleepers={} popped_one_pass={} longest_pass_ns={} urgent_last_wake={} fair_first_wake={}",
                 k, popped, ns, urgent_last, fair_first);
             if popped > azos_limits::SCHED_TIMER_WAKES_PER_IRQ {
                 return Err("one masked pass woke past SCHED_TIMER_WAKES_PER_IRQ");
@@ -319,9 +319,9 @@ mod graph {
         // Masked, so the time is the hold's and not a preemption's.
         use azos_arch::Interrupts as _;
         let irq = azos_arch::ARCH.disable_all();
-        let t0 = azos_drv_sys::timebase::now();
+        let t0 = azos_time::now();
         let r = f();
-        *max = (*max).max(azos_drv_sys::timebase::now().wrapping_sub(t0));
+        *max = (*max).max(azos_time::now().wrapping_sub(t0));
         azos_arch::ARCH.restore(irq);
         r
     }
@@ -421,7 +421,7 @@ mod graph {
                 let b = many_owned(n)?;
                 let c = chain(n)?;
                 let d = lazy_owner_change(n)?;
-                azos_drv_sys::kprintln!("# irqoff wait-graph: tasks={} one_object_ns={} many_owned_ns={} chain_ns={} lazy_owner_ns={}",
+                azos_records::kprintln!("# irqoff wait-graph: tasks={} one_object_ns={} many_owned_ns={} chain_ns={} lazy_owner_ns={}",
                     n, ticks_to_ns(a), ticks_to_ns(b), ticks_to_ns(c), ticks_to_ns(d));
             }
             Ok(())

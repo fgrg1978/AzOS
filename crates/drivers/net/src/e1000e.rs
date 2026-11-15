@@ -32,7 +32,7 @@
 //! buffers, carved from the driver's `.bss` storage and mapped through the
 //! function's DMA domain (`azos_drv_virtio::virtio::kit_dma`) before the
 //! controller is started; the interrupt is an `azos_drvkit::Irq`
-//! (`azos_drv_sys::kit_irq::MsiIrq`).
+//! (`azos_drv_base::kit_irq::MsiIrq`).
 //!
 //! The receive and transmit sides have a lock each, so a frame the stack
 //! answers from inside the receive path can be sent without waiting for the
@@ -483,7 +483,7 @@ pub use device::*;
 mod device {
     use super::*;
     use crate::pci_nic::{storage_for, Chip, IrqRegs, Nic, NicError, Regs, Wire};
-    use azos_drv_sys::kit_irq::MsiIrq;
+    use azos_drv_base::kit_irq::MsiIrq;
     use azos_drv_virtio::virtio::kit_dma::{KernelBuf, Storage};
     use azos_drv_api::net::{NetError, NetQueue};
     use azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute;

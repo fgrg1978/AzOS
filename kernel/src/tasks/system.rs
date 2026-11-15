@@ -83,7 +83,7 @@ pub(crate) fn idle_task(_arg: usize) {
         // writer to drain it: on a quiet system only idle runs, and hart 0's
         // 100 ms keepalive brings it here. One relaxed load when nothing is
         // stranded (`uart::console_idle_drain`).
-        azos_drv_sys::uart::console_idle_drain();
+        azos_console::uart::console_idle_drain();
 
         // The K-C25 reaper's safety net (w14): a full walk here, never in the
         // tick, for a stamp whose waker forgot the flag. One load when no
@@ -145,9 +145,9 @@ pub(crate) fn bench_boot_task(_arg: usize) {
     const WCET_REPORT_INTERVAL_S: u64 = 10;
     azos_robot_bench::run_all(azos_limits::BOOT_BENCH_ITERS as u64);
     loop {
-        let dl = azos_drv_sys::timebase::now() + WCET_REPORT_INTERVAL_S * azos_drv_sys::timebase::freq();
+        let dl = azos_time::now() + WCET_REPORT_INTERVAL_S * azos_time::freq();
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
-        azos_drv_sys::wcet::wcet_report();
-        azos_drv_sys::wcet::jitter_report();
+        azos_wcet::wcet_report();
+        azos_wcet::jitter_report();
     }
 }

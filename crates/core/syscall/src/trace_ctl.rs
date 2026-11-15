@@ -56,7 +56,7 @@ pub fn trace_op(cap_raw: u64, op: u16, arg: u64) -> i64 {
     let tid = azos_sched::current_task_tid();
     if let Err(e) = azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, perms, op)).unwrap_or(Err(azos_caps::cap::CapError::Stale)) {
         if crate::handlers::note_typed_denial_recorded(tid, ty::TRACE, e) {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[TRACE] op {:#06x} REFUSED: tid {} (ring 3) lacks Cap<Trace> {} (recorded)",
                 op, tid, if perms == CapPerms::READ { "READ" } else if perms == CapPerms::WRITE { "WRITE" } else { "READ|WRITE" });
         }

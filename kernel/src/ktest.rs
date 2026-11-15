@@ -41,7 +41,7 @@ const _: () = assert!(
     "Kconfig KTEST must not reach a release or certifiable build (BUILD_TYPE): drop the `ktest` feature"
 );
 
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 fn isa() -> &'static str {
     if cfg!(target_arch = "riscv64") { "riscv64" } else if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }
@@ -72,7 +72,7 @@ fn power_off(failed: bool) -> ! {
     // Once the scheduler runs, kernel output may sit in the console's TX
     // ring or deferred buffer: put it on the wire first, or the summary
     // line is cut by the power-off (seen on a late run).
-    azos_drv_sys::uart::console_flush_for_reboot();
+    azos_console::uart::console_flush_for_reboot();
     // arch-only: QEMU riscv64 virt's sifive_test finisher; aarch64 and x86_64
     // carry the status below.
     #[cfg(all(target_arch = "riscv64", feature = "qemu"))]
@@ -1787,10 +1787,10 @@ const LD_PI_HOLD_MS: u64 = azos_limits::KTEST_LATE_TIMEOUT_MS as u64 / 4;
 fn ld_pi_holder(_: usize) {
     let mut g = LD_PI.lock();
     LD_PI_HELD.store(true, Ordering::Release);
-    let deadline = azos_drv_sys::timebase::now()
+    let deadline = azos_time::now()
         .saturating_add(azos_syscall::sleep::ms_to_ticks(LD_PI_HOLD_MS));
     while azos_sync::lockdep::watched_contended_hits() == 0 {
-        if azos_drv_sys::timebase::now() >= deadline {
+        if azos_time::now() >= deadline {
             break;
         }
         core::hint::spin_loop();
@@ -2493,7 +2493,7 @@ static CLAIM_PI_DONE: AtomicUsize = AtomicUsize::new(0);
 static CLAIM_PI_SEEN: AtomicUsize = AtomicUsize::new(0);
 
 fn claim_pi_now_ms() -> u64 {
-    azos_drv_sys::timebase::now() / (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1)
+    azos_time::now() / (azos_time::TIMER_FREQ / 1000).max(1)
 }
 
 fn claim_pi_owner(_: usize) {
@@ -3447,8 +3447,8 @@ fn pin_member(_: usize) {
         if PIN_GO.load(Acquire) {
             break;
         }
-        let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-        azos_sched::task_block(azos_sched::WaitReason::Timer(azos_drv_sys::timebase::now() + per_ms));
+        let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+        azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + per_ms));
     }
 }
 

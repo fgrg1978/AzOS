@@ -13,7 +13,7 @@
 //! The master is chosen by `bmc` (Announce, qualification, best dataset) and
 //! the exchange ends in one number pair, which [`Host::sample`] hands to the
 //! kernel's `Clock` interface. **The engine disciplines nothing**: the kernel's
-//! PLL/FLL (`azos_drv_sys::clockdisc`) filters, slews or steps; this file only
+//! PLL/FLL (`azos_time::clockdisc`) filters, slews or steps; this file only
 //! has to measure the wall clock against the master correctly.
 //!
 //! **Sign and scale.** A sample is `offset_ns` = reference minus wall clock
@@ -111,7 +111,7 @@ pub const STALE_SYNCS: u64 = 3;
 const STAMP_JITTER_NS: i128 = 2_000_000;
 /// How fast the wall clock may run against the monotonic one, parts per
 /// million: the discipline's slew limit and frequency correction (500 ppm
-/// each, `azos_drv_sys::clockdisc`) plus the oscillator.
+/// each, `azos_time::clockdisc`) plus the oscillator.
 const RATE_PPM_MAX: i128 = 1_500;
 /// Intervals stated by a header are `2^n` seconds; the ones believed lie here.
 const LOG_MIN: i8 = -7;

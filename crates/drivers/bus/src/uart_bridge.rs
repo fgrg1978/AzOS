@@ -61,7 +61,7 @@ pub fn bridge_losses() -> (u32, u32) { (0, 0) }
 
 #[cfg(not(feature = "starfive"))]
 pub fn bridge_info() {
-    azos_drv_sys::kprintln!("[BRIDGE] Not available (no VF2 UART1)");
+    azos_records::kprintln!("[BRIDGE] Not available (no VF2 UART1)");
 }
 
 // ── VF2: NS16550A UART1 for ESP32 bridge ─────────────────────────────────────
@@ -201,16 +201,16 @@ mod uart1 {
         let lsr = rd(LSR);
         if lsr == 0xFF {
             // No UART at this address (floating bus)
-            azos_drv_sys::kprintln!("[BRIDGE] UART1 @ {:#010x} not responding", base());
+            azos_records::kprintln!("[BRIDGE] UART1 @ {:#010x} not responding", base());
             return -1;
         }
         if !loopback() {
-            azos_drv_sys::kprintln!("[BRIDGE] UART1 @ {:#010x} did not carry a byte back in loopback", base());
+            azos_records::kprintln!("[BRIDGE] UART1 @ {:#010x} did not carry a byte back in loopback", base());
             return -1;
         }
 
         INIT_DONE.store(true, Ordering::Release);
-        azos_drv_sys::kprintln!("[BRIDGE] UART1 @ {:#010x} ready (115200 8N1)", base());
+        azos_records::kprintln!("[BRIDGE] UART1 @ {:#010x} ready (115200 8N1)", base());
         0
     }
 
@@ -334,23 +334,23 @@ mod uart1 {
 
     pub fn bridge_info() {
         if !INIT_DONE.load(Ordering::Acquire) {
-            azos_drv_sys::kprintln!("[BRIDGE] UART1 not initialized");
+            azos_records::kprintln!("[BRIDGE] UART1 not initialized");
             return;
         }
         let lsr = rd(LSR);
-        azos_drv_sys::kprintln!("[BRIDGE] UART1 @ {:#010x} (115200 8N1)", base());
+        azos_records::kprintln!("[BRIDGE] UART1 @ {:#010x} (115200 8N1)", base());
         // Printed even when zero: "no losses" is the useful reading, and a
         // line that only appears on failure cannot be checked for absence.
         let (dropped, overruns) = bridge_losses();
-        azos_drv_sys::kwarn!("[BRIDGE]   lost: {} ring-full, {} hw overrun", dropped, overruns);
-        azos_drv_sys::kprintln!("[BRIDGE]   LSR={:#04x} (data_ready={}, thr_empty={})",
+        azos_records::kwarn!("[BRIDGE]   lost: {} ring-full, {} hw overrun", dropped, overruns);
+        azos_records::kprintln!("[BRIDGE]   LSR={:#04x} (data_ready={}, thr_empty={})",
             lsr,
             if lsr & LSR_DATA_READY != 0 { "yes" } else { "no" },
             if lsr & LSR_THR_EMPTY  != 0 { "yes" } else { "no" });
         let head = RX_HEAD.load(Ordering::Relaxed);
         let tail = RX_TAIL.load(Ordering::Relaxed);
         let used = (head + RX_CAP - tail) % RX_CAP;
-        azos_drv_sys::kprintln!("[BRIDGE]   RX buffer: {}/{} bytes", used, RX_CAP);
+        azos_records::kprintln!("[BRIDGE]   RX buffer: {}/{} bytes", used, RX_CAP);
     }
 }
 

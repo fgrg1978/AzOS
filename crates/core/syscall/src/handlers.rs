@@ -700,7 +700,7 @@ pub(crate) fn seccomp_deny_kill(num: u64) -> ! {
     // and need a new one to grep; this is the replacement (see the report
     // for the exact rows and why this line's shape was chosen to be
     // greppable per-row: tid identifies WHICH task, `num` WHICH syscall).
-    azos_drv_sys::kwarn!(
+    azos_records::kwarn!(
         "[SECCOMP] tid={} killed: syscall {} not in its profile",
         azos_sched::current_task_tid(), num,
     );
@@ -718,7 +718,7 @@ pub(crate) fn seccomp_deny_iface_kill(key: u16) -> ! {
         forced_stop_exit(num, code)
     }
     azos_ipc::trace_event(azos_ipc::TRACE_SYSCALL, num as u32, 0xDEAD, 0, 0);
-    azos_drv_sys::kwarn!(
+    azos_records::kwarn!(
         "[SECCOMP] tid={} killed: endpoint interface {} not in its profile",
         azos_sched::current_task_tid(), key,
     );
@@ -736,7 +736,7 @@ pub(crate) fn seccomp_deny_op_kill(op: u16) -> ! {
         forced_stop_exit(num, code)
     }
     azos_ipc::trace_event(azos_ipc::TRACE_SYSCALL, num as u32, 0xDEAD, 0, 0);
-    azos_drv_sys::kwarn!(
+    azos_records::kwarn!(
         "[SECCOMP] tid={} killed: invoke op {:#06x} (kind {}, class {}) not in its profile",
         azos_sched::current_task_tid(), op, azos_abi::invoke::op_kind(op), azos_abi::invoke::op_class(op),
     );
@@ -752,7 +752,7 @@ fn forced_stop_exit(num: u64, code: i32) -> ! {
     if azos_sched::group::current_group_ending() {
         azos_sched::task_exit_with_code(code)
     }
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[KILL] tid={} stopped by an ancestor at syscall {}: exit {:#x}",
         azos_sched::current_task_tid(), num, code,
     );
@@ -1086,9 +1086,9 @@ pub(crate) fn domain_wait(
 ) -> Result<(u32, i32), i64> {
     use azos_abi::error::Status;
     use azos_sched::WaitpidMiss;
-    let deadline = azos_drv_sys::timebase::now().saturating_add(azos_abi::time::ns_to_ticks_ceil(
+    let deadline = azos_time::now().saturating_add(azos_abi::time::ns_to_ticks_ceil(
         timeout_ns,
-        azos_drv_sys::timebase::TIMER_FREQ,
+        azos_time::TIMER_FREQ,
     ));
     let me = azos_sched::current_proc_tid();
     loop {
@@ -1096,7 +1096,7 @@ pub(crate) fn domain_wait(
             azos_sched::scheduler::set_current_waits_child(true);
         }
         let r = take(me);
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         let r = match r {
             Ok(v) => Ok(v),
             Err(WaitpidMiss::NotOurs) => Err(Status::NotChild.to_syscall_ret()),
@@ -1247,7 +1247,7 @@ pub(crate) fn exec_forget_resolves() {
 pub(crate) fn exec_end_other_threads() -> Result<(), azos_sched::scheduler::ExecDethreadError> {
     let n = azos_sched::scheduler::exec_end_other_threads()?;
     if n != 0 {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[EXEC] tid={} ended {} other thread(s) before replacing its image",
             azos_sched::current_task_tid(), n,
         );
@@ -1385,7 +1385,7 @@ pub fn time_warrant_recording(tid: u32, cap_raw: u32) -> Result<(), azos_caps::c
     .unwrap_or(Err(CapError::Stale));
     if let Err(e) = r {
         if note_typed_denial_recorded(tid, ty::ENDPOINT, e) {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[SCHED] schedctl REFUSED: tid {} lacks the time endpoint WRITE (recorded)", tid);
         }
     }
@@ -2108,14 +2108,14 @@ pub(crate) fn console_write_user(buf: u64, count: u64) -> i64 {
     //
     // 3. `console_write_ring3`, not `write_str_translated`: goes to
     //    whichever device boot registered as the `Console`
-    //    (`azos_drv_sys::uart::console_register`), so "which
+    //    (`azos_console::uart::console_register`), so "which
     //    device is the console" is a boot-time choice rather than a
     //    hardcoded call into the platform UART. The kernel's own
     //    diagnostics (`kprintln!`) and the panic path deliberately
     //    stay on the direct `write_str_translated` path — see that
     //    function's doc. Unregistered, this falls back to the direct
     //    path, so this cannot lose early output.
-    azos_drv_sys::uart::console_write_ring3(tmp);
+    azos_console::uart::console_write_ring3(tmp);
     chunk as i64
 }
 
@@ -2531,7 +2531,7 @@ pub fn sys_taskinfo(out_ptr: u64, out_len: u64) -> i64 {
 }
 
 pub fn sys_uptime() -> i64 {
-    azos_drv_sys::timebase::now() as i64
+    azos_time::now() as i64
 }
 
 // ── System control ────────────────────────────────────────────────────────────
@@ -2582,17 +2582,17 @@ fn orderly_power_off() {
 /// and the entropy seed are writes, and this makes them durable too.
 fn orderly_storage_down() {
     let ms = |t0: u64| {
-        (azos_drv_sys::timebase::now().saturating_sub(t0)) * 1000 / azos_drv_sys::timebase::TIMER_FREQ.max(1)
+        (azos_time::now().saturating_sub(t0)) * 1000 / azos_time::TIMER_FREQ.max(1)
     };
-    let t0 = azos_drv_sys::timebase::now();
+    let t0 = azos_time::now();
     let fs = crate::file_ops::file_ops().map(|o| o.sync_all()).unwrap_or_default();
-    azos_drv_sys::kprintln!("[ORDERLY] filesystems: {} volume(s) synced, {} failed, {} timed out ({} ms)",
+    azos_records::kprintln!("[ORDERLY] filesystems: {} volume(s) synced, {} failed, {} timed out ({} ms)",
         fs.volumes, fs.failed, fs.timed_out, ms(t0));
     // The boot volume's clean mark, the mount's last write: without it every
     // boot after an orderly power-off would check /fat again, and a check that
     // misreads a settled volume would serve it read-only (FS_CHECK_FAILED).
     let clean = crate::file_ops::file_ops().is_some_and(|o| o.clean_unmount());
-    azos_drv_sys::kprintln!("[ORDERLY] boot volume: {}",
+    azos_records::kprintln!("[ORDERLY] boot volume: {}",
         if clean { "unmounted, marked clean" } else { "not unmounted (the next mount checks it)" });
     azos_drv_block::blkdev::shutdown();
     if let Some(f) = ORDERLY_DEVICES_HOOK.get() { f(); }
@@ -2607,7 +2607,7 @@ pub fn power_off_orderly() -> ! {
     orderly_storage_down();
     // Deferred kernel lines reach the wire before the power-off (see
     // `reboot_orderly`).
-    azos_drv_sys::uart::console_flush_for_reboot();
+    azos_console::uart::console_flush_for_reboot();
     // riscv64: SBI SRST shutdown; aarch64: PSCI `SYSTEM_OFF`. The host shim
     // of `tests/host/syscall-tests` implements `Boot` with `todo!()` bodies
     // (never reached by its tests).
@@ -2621,7 +2621,7 @@ pub fn reboot_orderly() -> ! {
     orderly_storage_down();
     // Deferred kernel lines (ring 3 may own the console on another hart)
     // reach the wire before the reset, not never.
-    azos_drv_sys::uart::console_flush_for_reboot();
+    azos_console::uart::console_flush_for_reboot();
     // riscv64: SBI SRST cold reboot; aarch64: PSCI `SYSTEM_RESET`.
     azos_arch::Boot::reboot(&azos_arch::ARCH)
 }
@@ -2837,7 +2837,7 @@ pub fn sys_bind(fd: u64, addr_ptr: u64, addrlen: u64) -> i64 {
 /// `u64::MAX` for the stack's own handshake budget) as counter ticks, or
 /// `Deadline` for one already past.
 fn connect_deadline(deadline_ns: u64) -> Result<u64, i64> {
-    use azos_drv_sys::timebase::{now, TIMER_FREQ};
+    use azos_time::{now, TIMER_FREQ};
     if deadline_ns == u64::MAX {
         return Ok(azos_net::socket::NO_DEADLINE);
     }
@@ -4220,7 +4220,7 @@ mod route_report {
     pub(super) fn bound(irq: u32, before: Option<u32>, hart: u32) {
         if before != Some(hart) {
             let tid = azos_sched::current_task_tid();
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[IRQ] ring-3 line {} -> hart {} (owner tid {}, pinned {}, was {})",
                 irq, hart, tid, azos_sched::task_cpu_affinity(tid).unwrap_or(-1),
                 before.map_or(-1, |h| h as i64));
@@ -4229,7 +4229,7 @@ mod route_report {
 
     pub(super) fn first_delivery(irq: u32) {
         if let Some(taken) = user_irq::first_delivery(irq) {
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[IRQ] ring-3 line {} taken on hart {} (routed to hart {})",
                 irq, taken, user_irq::routed_hart(irq).map_or(-1, |h| h as i64));
         }
@@ -4334,7 +4334,7 @@ fn route_stored_binding_with(irq: u32, tid: u32, route: impl FnOnce(u32) -> bool
     }
     let _ = azos_ipc::irq_bind::irq_unbind(&azos_irq::CHIP, irq, tid);
     // Read back after the undo, not assumed: captest's refusal row checks 0.
-    azos_drv_sys::kwarn!(
+    azos_records::kwarn!(
         "[IRQ] ring-3 line {} refused by the interrupt controller (tid {}): -ENODEV, bindings left on the line: {}",
         irq, tid, azos_ipc::irq_bind::irq_bindings_of(irq));
     false

@@ -20,7 +20,8 @@
 
 // The driver class crates the compiled sources name, all served by the
 // one host stand-in `beh_test_drivers`.
-extern crate beh_test_drivers as azos_drv_sys;
+extern crate beh_test_drivers as azos_records;
+extern crate beh_test_drivers as azos_wcet;
 extern crate beh_test_drivers as azos_time;
 
 #[allow(dead_code)]

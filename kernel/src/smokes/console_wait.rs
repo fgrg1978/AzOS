@@ -23,8 +23,8 @@ fn console_wait_probe(_: usize) {
     if canary!("console-drop") {
         crate::canary_rt::CONSOLE_DROP_TID.store(tid, Ordering::SeqCst);
     }
-    azos_drv_sys::uart::console_watch(tid);
-    azos_drv_sys::kprintln!("[CONSOLE-WAIT] probe line from task context: waited for, never dropped");
+    azos_console::uart::console_watch(tid);
+    azos_records::kprintln!("[CONSOLE-WAIT] probe line from task context: waited for, never dropped");
     crate::canary_rt::CONSOLE_DROP_TID.store(0, Ordering::SeqCst);
     DONE.store(true, Ordering::Release);
 }
@@ -33,19 +33,19 @@ fn console_wait_probe(_: usize) {
 azos_ktest::ktest_late! {
     fn console_task_line_waits_never_drops() {
         DONE.store(false, Ordering::SeqCst);
-        let dropped0 = azos_drv_sys::uart::console_defer_stats().1;
-        let held = azos_drv_sys::uart::console_hold(|| -> Result<(), &'static str> {
+        let dropped0 = azos_console::uart::console_defer_stats().1;
+        let held = azos_console::uart::console_hold(|| -> Result<(), &'static str> {
             let mut n = 0u32;
             loop {
-                let (free, owned) = azos_drv_sys::uart::console_defer_room();
+                let (free, owned) = azos_console::uart::console_defer_room();
                 if !owned {
                     return Err("the hold did not own the console");
                 }
-                if free < azos_drv_sys::console_defer::LINE_RESERVE {
+                if free < azos_console::console_defer::LINE_RESERVE {
                     break;
                 }
                 // 48 bytes: always fits in the LINE_RESERVE left, never drops.
-                azos_drv_sys::kprintln!("[CONSOLE-WAIT] filler {:05} behind the hold", n);
+                azos_records::kprintln!("[CONSOLE-WAIT] filler {:05} behind the hold", n);
                 n += 1;
                 if n > 100_000 {
                     return Err("the deferred buffer never filled");
@@ -56,19 +56,19 @@ azos_ktest::ktest_late! {
             // The probe either waits for this hold (the fix) or returns
             // after dropping its line (the canary).
             crate::ktest::wait("the probe neither waited for the console nor returned", || {
-                DONE.load(Ordering::Acquire) || azos_drv_sys::uart::console_watched_waited()
+                DONE.load(Ordering::Acquire) || azos_console::uart::console_watched_waited()
             })
         });
         held?;
         crate::ktest::wait("the probe did not finish after the hold", || DONE.load(Ordering::Acquire))?;
-        let waited = azos_drv_sys::uart::console_watched_waited();
-        azos_drv_sys::uart::console_watch(0);
+        let waited = azos_console::uart::console_watched_waited();
+        azos_console::uart::console_watch(0);
         // Diagnostic only: lines of contexts that may not wait (interrupt
         // handlers, RT tasks) can drop during the hold; the probe's cannot
         // once it waited (it writes as the line lock's holder).
-        let others = azos_drv_sys::uart::console_defer_stats().1.wrapping_sub(dropped0);
+        let others = azos_console::uart::console_defer_stats().1.wrapping_sub(dropped0);
         if others != 0 {
-            azos_drv_sys::kprintln!("# console: {} lines of other contexts dropped during the hold", others);
+            azos_records::kprintln!("# console: {} lines of other contexts dropped during the hold", others);
         }
         if !waited {
             Err("the probe's line did not wait for the console (it was appended into a full buffer)")

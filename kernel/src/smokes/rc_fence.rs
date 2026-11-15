@@ -12,8 +12,8 @@
 //! kernel's own lines (`[RC] ...`, `[ENVELOPE] refused: ...`, `[SAFETY]
 //! geofence breach`).
 
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_records::kprintln;
+use azos_time::{now, TIMER_FREQ};
 
 fn sleep_ms(ms: u64) {
     azos_sched::task_block(azos_sched::WaitReason::Timer(now() + ms * (TIMER_FREQ / 1000).max(1)));

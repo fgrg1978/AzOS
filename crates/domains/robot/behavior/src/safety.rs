@@ -55,7 +55,7 @@ pub const SAFETY_MAX_GYRO_MDPS: u32 = 90_000;
 /// menu, default 5); the tick count is still derived here from the board's
 /// `TIMER_FREQ`, so it is the same time on every board.
 pub const SAFETY_COMMS_TIMEOUT_TICKS: u64 =
-    azos_drv_sys::timebase::TIMER_FREQ * azos_limits::SAFETY_COMMS_TIMEOUT_S as u64;
+    azos_time::TIMER_FREQ * azos_limits::SAFETY_COMMS_TIMEOUT_S as u64;
 
 // ── Wheeled ─────────────────────────────────────────────────────────────────
 /// Battery cutoff for wheeled robots (mV).
@@ -83,7 +83,7 @@ pub const SAFETY_DRONE_MAX_TILT_CDEG: u16 = 3500;
 /// The seconds come from Kconfig `SAFETY_DRONE_COMMS_TIMEOUT_S`
 /// (Robot menu, default 3), scaled by the board's `TIMER_FREQ` here.
 pub const SAFETY_DRONE_COMMS_TIMEOUT_TICKS: u64 =
-    azos_drv_sys::timebase::TIMER_FREQ * azos_limits::SAFETY_DRONE_COMMS_TIMEOUT_S as u64;
+    azos_time::TIMER_FREQ * azos_limits::SAFETY_DRONE_COMMS_TIMEOUT_S as u64;
 /// Maximum altitude (mm) — geofence ceiling.
 pub const SAFETY_DRONE_MAX_ALTITUDE_MM: i32 = 50_000;
 /// Minimum GPS satellites for safe flight.
@@ -360,7 +360,7 @@ pub fn safety_check(state: &SensorState) -> SafetyResult {
 /// threshold of one: `check_common` keeps today's "no reading yet, skip the
 /// checks that need one" behaviour for up to this long, and only escalates
 /// to [`SafetyViolation::SensorIncoherent`] beyond it.
-pub const IMU_INCOHERENT_AFTER_TICKS: u64 = azos_drv_sys::timebase::TIMER_FREQ; // ~1 s, per-board
+pub const IMU_INCOHERENT_AFTER_TICKS: u64 = azos_time::TIMER_FREQ; // ~1 s, per-board
 
 /// CLINT tick the CURRENT stretch of `!imu_valid` started, or 0 while the
 /// IMU is valid (or has never been invalid this boot). An edge, not a level:
@@ -396,7 +396,7 @@ fn check_common(state: &SensorState) -> SafetyResult {
     }
 
     if !state.imu_valid {
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         let since = IMU_INVALID_SINCE.load(Ordering::Relaxed);
         let since = if since == 0 {
             // The edge: this is the first invalid tick of a new stretch.
@@ -919,7 +919,7 @@ static REPORTED: SpinLock<[Option<(PositionFix, u64)>; PositionSource::ALL.len()
 /// A position source reports its fix (the abstraction a UWB, localizer or
 /// external positioning driver feeds; GNSS comes through the sensor bus).
 pub fn geofence_report_position(fix: PositionFix) {
-    let now = azos_drv_sys::timebase::vdso_ns(azos_drv_sys::timebase::now());
+    let now = azos_time::vdso_ns(azos_time::now());
     REPORTED.lock()[fix.source as usize] = Some((fix, now));
 }
 
@@ -942,7 +942,7 @@ pub fn geofence_test_trust(mask: u32) {
 /// The fixes the fence weighs now: the snapshot's GNSS fix and the last one
 /// each other source reported, aged to now.
 fn current_fixes(state: &SensorState) -> [Option<PositionFix>; PositionSource::ALL.len()] {
-    let now = azos_drv_sys::timebase::vdso_ns(azos_drv_sys::timebase::now());
+    let now = azos_time::vdso_ns(azos_time::now());
     let mut out = [None; PositionSource::ALL.len()];
     out[0] = Some(PositionFix::of_gnss(state));
     let reported = *REPORTED.lock();

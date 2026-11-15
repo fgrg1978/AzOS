@@ -4,7 +4,7 @@
 //! `hart_start` per hart.
 
 use core::sync::atomic::Ordering;
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// Start every secondary hart via SBI HSM `hart_start`, correct
 /// `NUM_ONLINE_CPUS` down to the real count, and rescue any task an
@@ -13,7 +13,7 @@ use azos_drv_sys::kprintln;
 pub(crate) fn wake_secondaries(num_cpus: usize) {
 
     // Enable SMP UART lock before secondary CPUs can print.
-    azos_drv_sys::uart::enable_smp_lock();
+    azos_console::uart::enable_smp_lock();
     kprintln!("[SMP] UART lock enabled");
 
     // Start secondary harts via SBI HSM hart_start (OpenSBI parks them by default).
@@ -21,7 +21,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
         kprintln!("[SMP] Starting {} secondary harts via SBI HSM...", num_cpus - 1);
         let online = unsafe { azos_sched::smp::wake_harts(num_cpus) };
         if online != num_cpus {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[SMP] WARNING: only {}/{} harts started — degraded to {} online CPU(s)",
                 online, num_cpus, online
             );

@@ -21,7 +21,7 @@ pub fn report_without_kill_switch(pin: u32) -> bool {
     if pin == NO_PIN {
         return false;
     }
-    azos_drv_sys::kwarn!(
+    azos_records::kwarn!(
         "[SAFETY] e-stop pin configured but NOT armed: no kill switch in this image (estop_gpio_pin={}, Kconfig BOARD_IO off)",
         pin);
     logger::log_safety_violation(logger::SAFETY_ESTOP_PIN_INVALID, PIN_NO_KILL_SWITCH, pin);

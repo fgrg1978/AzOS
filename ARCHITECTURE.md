@@ -142,7 +142,7 @@ frequency, and the kernel and ring 3 convert with the same functions
 clock without a trap.
 
 - Source: `crates/core/abi/src/time.rs`, `crates/core/mm/src/vdso.rs`,
-  `crates/drivers/sys` (timebase and timer programming),
+  `crates/core/time` (timebase and timer programming),
   `crates/core/sched/src/timer_heap.rs`.
 - Doc: [time.md](Documentation/time.md).
 

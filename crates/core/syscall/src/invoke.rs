@@ -432,7 +432,7 @@ fn endpoint_derive(c: &mut Call) -> i64 {
             Err(e) => return errno_cap(e),
         }
     }
-    let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
+    let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
     if azos_decision::rederive::expired(d.expiry_ns, now) {
         azos_decision::record_slack(
             azos_decision::Rule::DeadlineExpired,

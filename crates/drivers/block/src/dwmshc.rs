@@ -318,11 +318,11 @@ fn io_rmb() {
 }
 
 fn now() -> u64 {
-    azos_drv_sys::timebase::now()
+    azos_time::now()
 }
 
 fn deadline_after_us(us: u64) -> u64 {
-    now().saturating_add(us.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000)
+    now().saturating_add(us.saturating_mul(azos_time::TIMER_FREQ) / 1_000_000)
 }
 
 /// Wait `us` microseconds (init only, before any task sleeps).
@@ -517,7 +517,7 @@ fn sleep_until<R: Mmio>(r: &R, deadline: u64, ready: impl FnOnce(&R) -> bool) ->
     if tid == 0 || tid == u32::MAX {
         return false;
     }
-    let slice = azos_limits::VIRTIO_BLK_IRQ_SLICE_US as u64 * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000;
+    let slice = azos_limits::VIRTIO_BLK_IRQ_SLICE_US as u64 * azos_time::TIMER_FREQ / 1_000_000;
     let until = deadline.min(now().saturating_add(slice.max(1)));
     let mut blocked = false;
     // `park` lists the task, fences, asks `ready` (an event raised before the
@@ -544,7 +544,7 @@ fn wait_events<R: Mmio>(r: &R, want: u32, timeout_us: u64) -> Result<(), Fault> 
             // A card that does not answer is an expected outcome of some
             // commands (CMD8 on an SD 1.x card): the caller says if it is not.
             if ev & RI_RTO == 0 {
-                azos_drv_sys::kerr!("[SDMMC] error event {:#010x} waiting for {:#x}", ev & EV_ERR, want);
+                azos_records::kerr!("[SDMMC] error event {:#010x} waiting for {:#x}", ev & EV_ERR, want);
             }
             recover(r);
             return Err(if ev & RI_RTO != 0 {
@@ -560,7 +560,7 @@ fn wait_events<R: Mmio>(r: &R, want: u32, timeout_us: u64) -> Result<(), Fault> 
             return Ok(());
         }
         if now() >= deadline {
-            azos_drv_sys::kerr!("[SDMMC] timeout waiting for {:#x} ({} us)", want, timeout_us);
+            azos_records::kerr!("[SDMMC] timeout waiting for {:#x} ({} us)", want, timeout_us);
             recover(r);
             return Err(Fault::Deadline);
         }
@@ -864,7 +864,7 @@ fn update_clock<R: Mmio>(r: &R) -> bool {
 /// clock stopped while the divider changes (U-Boot `dwmci_update_div`).
 fn set_clock<R: Mmio>(r: &R, target_hz: u32) -> bool {
     let Some(div) = clock_divider(CIU_HZ.load(Ordering::Acquire), target_hz) else {
-        azos_drv_sys::kerr!("[SDMMC] card clock {} Hz is out of reach of the {} Hz CIU clock",
+        azos_records::kerr!("[SDMMC] card clock {} Hz is out of reach of the {} Hz CIU clock",
             target_hz, CIU_HZ.load(Ordering::Acquire));
         return false;
     };
@@ -940,7 +940,7 @@ fn send_cmd_on<R: Mmio>(r: &R, turn: Option<&Turn<'_>>, cmd: u32, arg: u32, resp
     // A previous write's programming, or an R1b's busy: the controller waits on
     // its own for the data state machine (PRV_DAT_WAIT), but DAT0 is the card's.
     if !abort && !waiting(turn, || wait_not_busy(r, BUSY_TIMEOUT_US)) {
-        azos_drv_sys::kerr!("[SDMMC] CMD{}: the card stayed busy", cmd);
+        azos_records::kerr!("[SDMMC] CMD{}: the card stayed busy", cmd);
         return Err(Fault::Deadline);
     }
     let mut flags = cmd | resp.flags() | CMD_START | CMD_USE_HOLD;
@@ -954,7 +954,7 @@ fn send_cmd_on<R: Mmio>(r: &R, turn: Option<&Turn<'_>>, cmd: u32, arg: u32, resp
         r.write32(CMD, flags);
     });
     if !waiting(turn, || wait_clear(r, CMD, CMD_START, START_TIMEOUT_US)) {
-        azos_drv_sys::kerr!("[SDMMC] CMD{}: the controller did not take the command", cmd);
+        azos_records::kerr!("[SDMMC] CMD{}: the controller did not take the command", cmd);
         waiting(turn, || recover(r));
         return Err(Fault::Deadline);
     }
@@ -991,7 +991,7 @@ fn data_cmd<R: Mmio>(r: &R, turn: Option<&Turn<'_>>, cmd: u32, arg: u32, write: 
     azos_dma::order::io_wmb();
 
     if !waiting(turn, || wait_not_busy(r, BUSY_TIMEOUT_US)) {
-        azos_drv_sys::kerr!("[SDMMC] CMD{}: the card stayed busy", cmd);
+        azos_records::kerr!("[SDMMC] CMD{}: the card stayed busy", cmd);
         return Err(Fault::Deadline);
     }
     // The FIFO is empty before a transfer (a reset bit, a few CIU clocks).
@@ -1021,7 +1021,7 @@ fn data_cmd<R: Mmio>(r: &R, turn: Option<&Turn<'_>>, cmd: u32, arg: u32, write: 
 
     let res = (|| {
         if !waiting(turn, || wait_clear(r, CMD, CMD_START, START_TIMEOUT_US)) {
-            azos_drv_sys::kerr!("[SDMMC] CMD{}: the controller did not take the command", cmd);
+            azos_records::kerr!("[SDMMC] CMD{}: the controller did not take the command", cmd);
             waiting(turn, || recover(r));
             return Err(Fault::Deadline);
         }
@@ -1122,7 +1122,7 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
     CAPACITY.store(0, Ordering::Release);
     let ciu = CIU_HZ.load(Ordering::Acquire);
     if ciu < CLK_IDENT_HZ {
-        azos_drv_sys::kerr!("[SDMMC] no CIU clock rate: not initialising");
+        azos_records::kerr!("[SDMMC] no CIU clock rate: not initialising");
         return false;
     }
 
@@ -1130,7 +1130,7 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
     r.write32(PWREN, 1);
     r.write32(CTRL, CTRL_RESET_ALL);
     if !wait_clear(r, CTRL, CTRL_RESET_ALL, RESET_TIMEOUT_US) {
-        azos_drv_sys::kerr!("[SDMMC] controller reset did not complete");
+        azos_records::kerr!("[SDMMC] controller reset did not complete");
         return false;
     }
 
@@ -1143,7 +1143,7 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
     wait_clear(r, BMOD, BMOD_SWR, RESET_TIMEOUT_US);
     DMA64.store(r.read32(HCON) & HCON_ADDR64 != 0, Ordering::Release);
     if !dma_prepare() {
-        azos_drv_sys::kerr!("[SDMMC] no DMA-reachable memory for the IDMAC chain");
+        azos_records::kerr!("[SDMMC] no DMA-reachable memory for the IDMAC chain");
         return false;
     }
 
@@ -1155,7 +1155,7 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
 
     // ── 4. Card clock at 400 kHz ────────────────────────────────────────────
     if !set_clock(r, CLK_IDENT_HZ) {
-        azos_drv_sys::kerr!("[SDMMC] clock setup failed");
+        azos_records::kerr!("[SDMMC] clock setup failed");
         return false;
     }
 
@@ -1180,13 +1180,13 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
             }
             // Nothing answers CMD55: no card, or not an SD card.
             Err(Fault::NoResponse) => {
-                azos_drv_sys::kprintln!("[SDMMC] no SD card answers");
+                azos_records::kprintln!("[SDMMC] no SD card answers");
                 return false;
             }
             Err(_) => {}
         }
         if now() >= deadline {
-            azos_drv_sys::kerr!("[SDMMC] ACMD41 timeout (OCR={:#x})", ocr);
+            azos_records::kerr!("[SDMMC] ACMD41 timeout (OCR={:#x})", ocr);
             return false;
         }
         delay_us(1_000);
@@ -1195,41 +1195,41 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
 
     // ── 7. CMD2, CMD3, CMD9 ─────────────────────────────────────────────────
     if send_cmd_on(r, None, CMD_ALL_SEND_CID, 0, Resp::R2).is_err() {
-        azos_drv_sys::kerr!("[SDMMC] CMD2 (CID) failed");
+        azos_records::kerr!("[SDMMC] CMD2 (CID) failed");
         return false;
     }
     let rca = match send_cmd_on(r, None, CMD_SEND_RCA, 0, Resp::R1) {
         Ok(resp) => resp[0] >> 16,
         Err(_) => {
-            azos_drv_sys::kerr!("[SDMMC] CMD3 (RCA) failed");
+            azos_records::kerr!("[SDMMC] CMD3 (RCA) failed");
             return false;
         }
     };
     let csd = match send_cmd_on(r, None, CMD_SEND_CSD, rca << 16, Resp::R2) {
         Ok(csd) => csd,
         Err(_) => {
-            azos_drv_sys::kerr!("[SDMMC] CMD9 (CSD) failed");
+            azos_records::kerr!("[SDMMC] CMD9 (CSD) failed");
             return false;
         }
     };
     let Some(capacity) = csd_sectors(&csd) else {
-        azos_drv_sys::kerr!("[SDMMC] CSD {:08x}{:08x}{:08x}{:08x}: structure not supported", csd[0], csd[1], csd[2], csd[3]);
+        azos_records::kerr!("[SDMMC] CSD {:08x}{:08x}{:08x}{:08x}: structure not supported", csd[0], csd[1], csd[2], csd[3]);
         return false;
     };
 
     // ── 8. CMD7 selects the card (R1b), CMD16 on a standard-capacity card ───
     if send_cmd_on(r, None, CMD_SELECT, rca << 16, Resp::R1).is_err() {
-        azos_drv_sys::kerr!("[SDMMC] CMD7 (select) failed");
+        azos_records::kerr!("[SDMMC] CMD7 (select) failed");
         return false;
     }
     if !is_sdhc && send_cmd_on(r, None, CMD_SET_BLOCKLEN, 512, Resp::R1).is_err() {
-        azos_drv_sys::kerr!("[SDMMC] CMD16 failed");
+        azos_records::kerr!("[SDMMC] CMD16 failed");
         return false;
     }
 
     // ── 9. ACMD6: 4-bit bus, then the controller's CTYPE ────────────────────
     if send_acmd_on(r, None, rca, ACMD_SET_BUS_WIDTH, 2, Resp::R1).is_err() {
-        azos_drv_sys::kerr!("[SDMMC] ACMD6 (bus width) failed");
+        azos_records::kerr!("[SDMMC] ACMD6 (bus width) failed");
         return false;
     }
     r.write32(CTYPE, CTYPE_4BIT);
@@ -1246,7 +1246,7 @@ pub fn init_on<R: Mmio>(r: &R) -> bool {
     CAPACITY.store(capacity, Ordering::Release);
     WRITE_FAULT.store(false, Ordering::Release);
     READY.store(true, Ordering::Release);
-    azos_drv_sys::kprintln!("[SDMMC] {} card ready  RCA={:#06x}  {} MiB  4-bit {}",
+    azos_records::kprintln!("[SDMMC] {} card ready  RCA={:#06x}  {} MiB  4-bit {}",
         if is_sdhc { "SDHC" } else { "SDSC" }, rca, capacity / 2048,
         if hs { "50 MHz" } else { "25 MHz" });
     true
@@ -1329,7 +1329,7 @@ fn write_chunks<R: Mmio>(r: &R, turn: &Turn<'_>, lba: u64, count: u32, buf: &[u8
         let r1 = xfer_chunk(r, turn, true, card_addr(lba + done as u64), n).map_err(|_| ())?;
         // The data phase ran to its end; the card's verdict decides the request.
         if r1 & R1_ERRORS != 0 {
-            azos_drv_sys::kerr!("[SDMMC] write lba {} status {:#010x} (error bits {:#010x})",
+            azos_records::kerr!("[SDMMC] write lba {} status {:#010x} (error bits {:#010x})",
                 lba + done as u64, r1, r1 & R1_ERRORS);
             return Err(());
         }
@@ -1346,12 +1346,12 @@ fn wait_card_ready<R: Mmio>(r: &R, turn: &Turn<'_>, rca: u32) -> Result<u32, Flu
     let deadline = deadline_after_us(FLUSH_TIMEOUT_US);
     loop {
         let Ok(resp) = send_cmd_on(r, Some(turn), CMD_SEND_STATUS, rca << 16, Resp::R1) else {
-            azos_drv_sys::kprintln!("[SDMMC] flush: CMD13 did not complete");
+            azos_records::kprintln!("[SDMMC] flush: CMD13 did not complete");
             return Err(FlushError::Io);
         };
         let st = resp[0];
         if st & R1_ERRORS != 0 {
-            azos_drv_sys::kerr!("[SDMMC] flush: card status {:#010x} carries error bits {:#010x}", st, st & R1_ERRORS);
+            azos_records::kerr!("[SDMMC] flush: card status {:#010x} carries error bits {:#010x}", st, st & R1_ERRORS);
             return Err(FlushError::Io);
         }
         let state = (st >> R1_STATE_SHIFT) & R1_STATE_MASK;
@@ -1359,12 +1359,12 @@ fn wait_card_ready<R: Mmio>(r: &R, turn: &Turn<'_>, rca: u32) -> Result<u32, Flu
             STATE_TRAN if st & R1_READY_FOR_DATA != 0 => return Ok(st),
             STATE_TRAN | STATE_PRG | STATE_RCV => {}
             _ => {
-                azos_drv_sys::kprintln!("[SDMMC] flush: card in state {} (status {:#010x}), not tran", state, st);
+                azos_records::kprintln!("[SDMMC] flush: card in state {} (status {:#010x}), not tran", state, st);
                 return Err(FlushError::Io);
             }
         }
         if now() >= deadline {
-            azos_drv_sys::kprintln!("[SDMMC] flush: card still busy after {} us (last {:#010x})", FLUSH_TIMEOUT_US, st);
+            azos_records::kprintln!("[SDMMC] flush: card still busy after {} us (last {:#010x})", FLUSH_TIMEOUT_US, st);
             return Err(FlushError::Io);
         }
     }
@@ -1392,7 +1392,7 @@ pub fn flush_on<R: Mmio>(r: &R) -> Result<(), FlushError> {
         return Err(FlushError::Io);
     }
     if WRITE_FAULT.swap(false, Ordering::AcqRel) {
-        azos_drv_sys::kerr!("[SDMMC] flush: a write failed since the last flush");
+        azos_records::kerr!("[SDMMC] flush: a write failed since the last flush");
         return Err(FlushError::Io);
     }
     wait_card_ready(r, &turn, RCA.load(Ordering::Acquire)).map(|_| ())

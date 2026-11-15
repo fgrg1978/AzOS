@@ -57,7 +57,7 @@
 use core::sync::atomic::{fence, Ordering};
 
 use azos_dma::Direction;
-use azos_drv_sys::{kprintln, timebase};
+use azos_records::kprintln;
 use azos_sync::SpinLock;
 
 use super::gpu_proto::{self as p, Damage, Rect};
@@ -328,14 +328,14 @@ impl Gpu {
     /// Reap until `done`; `false` when the device made no progress within
     /// [`WAIT_MS`]: it is then dead.
     fn wait_until(&mut self, done: impl Fn(&Gpu) -> bool) -> bool {
-        let limit = timebase::TIMER_FREQ * WAIT_MS / 1000;
-        let t0 = timebase::now();
+        let limit = azos_time::TIMER_FREQ * WAIT_MS / 1000;
+        let t0 = azos_time::now();
         loop {
             self.reap();
             if done(self) {
                 return true;
             }
-            if timebase::now().wrapping_sub(t0) > limit {
+            if azos_time::now().wrapping_sub(t0) > limit {
                 self.dead = true;
                 kprintln!("[VIRTIO-GPU] no answer in {} ms: display stopped", WAIT_MS);
                 return false;

@@ -40,9 +40,9 @@ pub const fn line(bridge_in_build: bool, initialised: bool) -> Line {
 /// Say what the claim found. `false`: the e-stop must be latched.
 pub fn report(line: Line) -> bool {
     match line {
-        Line::Ready => azos_drv_sys::kprintln!("[SAFETY] UART e-stop line ready (the SoC UART answered; the far side is not probed)"),
-        Line::NoBridge => azos_drv_sys::kwarn!("[SAFETY] UART e-stop line ABSENT: no bridge hardware in this build"),
-        Line::Dead => azos_drv_sys::kerr!("[SAFETY] UART e-stop line DEAD: the SoC UART does not answer or fails its loopback; the e-stop is latched until the operator's signed release"),
+        Line::Ready => azos_records::kprintln!("[SAFETY] UART e-stop line ready (the SoC UART answered; the far side is not probed)"),
+        Line::NoBridge => azos_records::kwarn!("[SAFETY] UART e-stop line ABSENT: no bridge hardware in this build"),
+        Line::Dead => azos_records::kerr!("[SAFETY] UART e-stop line DEAD: the SoC UART does not answer or fails its loopback; the e-stop is latched until the operator's signed release"),
     }
     line != Line::Dead
 }

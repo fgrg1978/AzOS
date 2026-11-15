@@ -134,7 +134,7 @@ tcp-inbound-drop-silent-canary = []
 qemu = []
 
 [dependencies]
-azos_drv_sys = { workspace = true }
+azos_records = { workspace = true }
 azos_time = { workspace = true }
 # `ntp.rs`: the wall-clock reading it publishes is in `azos_abi::time`'s units.
 azos_abi = { workspace = true }

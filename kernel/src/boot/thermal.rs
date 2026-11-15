@@ -289,7 +289,7 @@ static FAKE_SENSOR: Sensor = Sensor::new(&sensor_class::TEMPERATURE_CHANNELS, So
 /// A board's reading of its sensor as the class's answer, stamped now.
 fn reading(r: Result<i32, SensorError>) -> Result<Sample, ReadError> {
     match r {
-        Ok(mdeg) => Ok(sensor_class::temperature_sample(mdeg, azos_drv_sys::timebase::vdso_ns(azos_drv_sys::timebase::now()))),
+        Ok(mdeg) => Ok(sensor_class::temperature_sample(mdeg, azos_time::vdso_ns(azos_time::now()))),
         Err(SensorError::Io) => Err(ReadError::Io),
         Err(SensorError::Absent) => Err(ReadError::Unsupported),
         Err(SensorError::Invalid) => Err(ReadError::NotReady),
@@ -302,7 +302,7 @@ fn register_temperatures(sensors: &[&'static Sensor]) -> Option<u32> {
     match sensor_class::register_boards(sensors) {
         Ok(first) => Some(first),
         Err(_) => {
-            azos_drv_sys::kwarn!("[THERMAL] Kconfig SENSOR_INSTANCES is full: this board's temperature sensors are not read");
+            azos_records::kwarn!("[THERMAL] Kconfig SENSOR_INSTANCES is full: this board's temperature sensors are not read");
             None
         }
     }
@@ -328,10 +328,10 @@ static SFCTEMP_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::Atomi
 /// The JH7110 temperature sensor over the window `hwbus::map_window` mapped
 /// for the bound node.
 #[cfg(all(feature = "starfive", feature = "thermal"))]
-fn sfctemp(base: usize) -> azos_thermal::jh7110::SfcTemp<azos_drvkit::Window, azos_drv_sys::timebase::Timebase> {
+fn sfctemp(base: usize) -> azos_thermal::jh7110::SfcTemp<azos_drvkit::Window, azos_time::Timebase> {
     // SAFETY: `base` is that window, and the sensor's one register is at its
     // start.
-    azos_thermal::jh7110::SfcTemp::new(unsafe { azos_drvkit::Window::new(base) }, azos_drv_sys::timebase::Timebase)
+    azos_thermal::jh7110::SfcTemp::new(unsafe { azos_drvkit::Window::new(base) }, azos_time::Timebase)
 }
 
 /// The `sfctemp` node's probe: power the sensor up and let it convert, and
@@ -450,9 +450,9 @@ static K1_INSTANCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU3
 /// the clock that needs it.
 #[cfg(all(feature = "soc-k1", feature = "spacemit"))]
 fn busy_delay_us(us: u32) {
-    let end = azos_drv_sys::timebase::now()
-        .saturating_add(us as u64 * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000 + 1);
-    while azos_drv_sys::timebase::now() < end {
+    let end = azos_time::now()
+        .saturating_add(us as u64 * azos_time::TIMER_FREQ / 1_000_000 + 1);
+    while azos_time::now() < end {
         core::hint::spin_loop();
     }
 }
@@ -662,7 +662,7 @@ fn install_x86(model: &azos_energy::EnergyModel) {
     // made. Say so rather than leave a working actuator silently unused.
     let movable = model.domains().iter().any(|d| d.opps().len() >= 2);
     if hw.perf != Perf::None && !movable {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[THERMAL] x86: the CPU takes level requests, but the energy model ({}) has no domain with two OPPs: no cap or governor request will be made (declare [energy.domain.*] OPPs in the topology)",
             model.source.as_str(),
         );
@@ -797,7 +797,7 @@ fn board_runtime(
         let dt = dt.filter(|_| sensed);
         if dt.is_some() || clock.is_some() {
             if clock.is_none() {
-                azos_drv_sys::kwarn!("[THERMAL] jh7110: no CPU clock the frameworks can move: caps will be refused");
+                azos_records::kwarn!("[THERMAL] jh7110: no CPU clock the frameworks can move: caps will be refused");
             }
             let (rt, r) = runtime(dt, model, |d| clock.filter(|_| d == 0).map(|(_, khz)| khz));
             return Some((rt, r, Board::Jh7110 { clock }));
@@ -842,11 +842,11 @@ fn board_runtime(
         }
         match clock {
             Some(c) => kprintln!("[THERMAL] rpi: ARM clock {}..{} kHz", c.min_hz / 1000, c.max_hz / 1000),
-            None => azos_drv_sys::kwarn!("[THERMAL] rpi: no ARM clock range the firmware lets us move: caps will be refused"),
+            None => azos_records::kwarn!("[THERMAL] rpi: no ARM clock range the firmware lets us move: caps will be refused"),
         }
         let boot = fw.arm_khz();
         if boot.is_none() {
-            azos_drv_sys::kwarn!("[THERMAL] rpi: the firmware did not report the ARM clock: it will not be restored after the heat");
+            azos_records::kwarn!("[THERMAL] rpi: the firmware did not report the ARM clock: it will not be restored after the heat");
         }
         Some(runtime(dt, model, |d| boot.filter(|_| d == 0)))
     })
@@ -876,7 +876,7 @@ fn k1_plan(dtb_ptr: usize, model: &azos_energy::EnergyModel) -> Option<(azos_the
     // SAFETY: the firmware's blob, parsed before by `early_main`.
     let energy = unsafe { azos_dtb::dtb_energy(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8) }?;
     if model.domains().is_empty() {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[THERMAL] k1: no energy model (the tree gives no usable one and the topology no rows): no cluster to move, the sensor still guards the critical trip"
         );
     }
@@ -887,14 +887,14 @@ fn k1_plan(dtb_ptr: usize, model: &azos_energy::EnergyModel) -> Option<(azos_the
             boot[d] = w.and_then(|w| soc.clocks.rate(w.clk).ok()).and_then(|hz| u32::try_from(hz / 1000).ok());
         }
         if plan.left_out != 0 {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[THERMAL] k1: {} cluster(s) not wired completely (clock, a P1 buck behind cpu-supply, OPP table): left alone, their caps are refused",
                 plan.left_out,
             );
         }
         for (d, n) in plan.unmatched.iter().enumerate() {
             if *n != 0 {
-                azos_drv_sys::kwarn!(
+                azos_records::kwarn!(
                     "[THERMAL] k1: cluster {}: {} OPP(s) of the energy model have no row in the tree's table (another frequency, or over the rail): requests for them are refused",
                     d, n,
                 );
@@ -911,7 +911,7 @@ fn report_tree(r: &azos_thermal::runtime::Report) {
         kprintln!("[THERMAL] fans: {} kept, {} dropped", r.fans, r.fans_dropped);
     }
     if r.zones_dropped != 0 || r.trips_dropped != 0 || r.coolers_dropped != 0 || r.truncated {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[THERMAL] tree: {} zone(s) kept; dropped {} zone(s), {} trip(s), {} cooling device(s){}",
             r.zones, r.zones_dropped, r.trips_dropped, r.coolers_dropped, if r.truncated { " (truncated)" } else { "" },
         );
@@ -921,7 +921,7 @@ fn report_tree(r: &azos_thermal::runtime::Report) {
 // ── The tick ────────────────────────────────────────────────────────────────
 
 fn now_ms() -> u64 {
-    azos_drv_sys::timebase::now() / (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1)
+    azos_time::now() / (azos_time::TIMER_FREQ / 1000).max(1)
 }
 
 /// What the governor seam wants and the real-time ledger holds, per domain.
@@ -1111,7 +1111,7 @@ fn tick_once() -> Option<(Option<u32>, bool)> {
 
     #[cfg(all(feature = "soc-k1", feature = "spacemit"))]
     if let Some(l) = note {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[THERMAL] k1: cluster {} runs {} kHz and its rail did not reach {} uV (last known {} uV, {:?}): a supply above the clock's need, retried at the next move",
             l.domain, l.khz, l.want_uv, l.last_uv, l.err,
         );
@@ -1149,7 +1149,7 @@ fn report(r: &azos_energy::thermal::Record, level_rose: bool) {
 }
 
 fn thermal_task(_: usize) {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     // The governor wakes this task when a choice changes, and asserts it is
     // answered, for every domain of the model (one the board cannot move
     // answers so, and leaves the assertion).
@@ -1166,8 +1166,8 @@ fn thermal_task(_: usize) {
             None => return,
         };
         // With no zone the only reason to tick is a changed choice.
-        let end = wait.map_or(u64::MAX, |ms| azos_drv_sys::timebase::now() + ms as u64 * per_ms);
-        while azos_drv_sys::timebase::now() < end && !azos_sched::energy::apply_take() {
+        let end = wait.map_or(u64::MAX, |ms| azos_time::now() + ms as u64 * per_ms);
+        while azos_time::now() < end && !azos_sched::energy::apply_take() {
             azos_sched::task_block(azos_sched::WaitReason::Timer(end));
         }
     }
@@ -1182,7 +1182,7 @@ pub(crate) fn create_task() {
     let isolated = azos_topology::get().map_or(0, |t| t.sched_config().isolcpus as usize);
     let rt = azos_sync::qsbr::NOCBS_CPUS | isolated;
     let Some(cpu) = azos_sync::qsbr_core::callback_cpu(azos_percpu::nr_cpu_ids(), rt, azos_percpu::cpu_possible) else {
-        azos_drv_sys::kwarn!("[THERMAL] every CPU is real-time (RCU_NOCBS_CPUS {:#x}, isolcpus {:#x}): no thermal task, the zones are not read", azos_sync::qsbr::NOCBS_CPUS, isolated);
+        azos_records::kwarn!("[THERMAL] every CPU is real-time (RCU_NOCBS_CPUS {:#x}, isolcpus {:#x}): no thermal task, the zones are not read", azos_sync::qsbr::NOCBS_CPUS, isolated);
         return;
     };
     azos_sched::task_create_affinity("thermal", thermal_task, 0, azos_limits::THERMAL_TASK_PRIORITY as u32, cpu as i8);

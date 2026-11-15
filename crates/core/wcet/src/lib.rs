@@ -29,6 +29,7 @@
 //!   timer ticks (`cycles_per_us` is 1).
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 // ── Generated per-function WCET points ────────────────────────────
 //

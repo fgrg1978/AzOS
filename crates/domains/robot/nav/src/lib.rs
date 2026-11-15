@@ -621,9 +621,9 @@ pub fn nav_info() {
     let obs = CH_OBSTACLES.read();
     let prox = CH_PROXIMITY.read();
 
-    azos_drv_sys::kconsoleln!("[NAV] Obstacles: {} detected (ch seq={})",
+    azos_records::kconsoleln!("[NAV] Obstacles: {} detected (ch seq={})",
         obs.val.count, obs.seq);
-    azos_drv_sys::kconsoleln!("[NAV] Proximity: {} sensors (ch seq={})",
+    azos_records::kconsoleln!("[NAV] Proximity: {} sensors (ch seq={})",
         prox.val.count, prox.seq);
 
     if prox.val.count > 0 {
@@ -632,13 +632,13 @@ pub fn nav_info() {
         for i in 0..prox.val.count as usize {
             if i >= 6 { break; }
             if d[i] > 0 {
-                azos_drv_sys::kconsoleln!("[NAV]   {}: {} mm", labels[i], d[i]);
+                azos_records::kconsoleln!("[NAV]   {}: {} mm", labels[i], d[i]);
             }
         }
     }
 
     let wp_idx = MISSION_CURRENT.load(Ordering::Relaxed);
-    azos_drv_sys::kconsoleln!("[NAV] Mission: waypoint {}", wp_idx);
+    azos_records::kconsoleln!("[NAV] Mission: waypoint {}", wp_idx);
 }
 
 // ── A* Path Planning (F13) ──────────────────────────────────────────────────

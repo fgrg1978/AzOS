@@ -28,7 +28,7 @@ mod libsys;
 // reference auditor's): the wire both ends share, and the pure store policy,
 // as shipped; `logd`'s own policy of what it keeps.
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/sys/src/klog/wire.rs"]
+#[path = "../../../../crates/drivers/console/src/klog/wire.rs"]
 mod wire;
 #[allow(dead_code)]
 #[path = "../../../../userspace/lib/logstore/src/store.rs"]

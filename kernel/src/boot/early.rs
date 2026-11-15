@@ -16,7 +16,7 @@
 //! common steps here, in one order for every ISA.
 
 use azos_arch::{ArchEntry, Cpu, PAGE_SIZE};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 use crate::{EarlyBoot, ARCH_ENTRY};
 
@@ -87,10 +87,10 @@ fn vet_firmware_ram(start: usize, size: usize, image: (usize, usize), fdt: bool,
         // SAFETY: the tree `early_main` parsed; every read is bounded by its header.
         match unsafe { azos_dtb::dtb_mem_windows(fw_table as *const u8, lo, hi, &mut windows) } {
             Some(n) => found = n,
-            None => azos_drv_sys::kwarn!("[MM] the device tree is damaged: the device windows read before it are used"),
+            None => azos_records::kwarn!("[MM] the device tree is damaged: the device windows read before it are used"),
         }
         if found > windows.len() {
-            azos_drv_sys::kerr!("[MM] FAILED: {} device windows overlap the firmware's RAM claim, more than the {} the boot checks",
+            azos_records::kerr!("[MM] FAILED: {} device windows overlap the firmware's RAM claim, more than the {} the boot checks",
                                 found, windows.len());
             halt();
         }
@@ -98,17 +98,17 @@ fn vet_firmware_ram(start: usize, size: usize, image: (usize, usize), fdt: bool,
     match azos_mm::pmm::vet_range(start, size, ceiling, image, azos_limits::FW_MEM_VET, &windows[..found]) {
         Ok(v) => {
             if v.clamped {
-                azos_drv_sys::kwarn!("[MM] firmware RAM {:#x} + {} MiB cut to the ceiling of {} MiB (FW_MEM_CEILING_MIB)",
+                azos_records::kwarn!("[MM] firmware RAM {:#x} + {} MiB cut to the ceiling of {} MiB (FW_MEM_CEILING_MIB)",
                                      start, size >> 20, azos_limits::FW_MEM_CEILING_MIB);
             }
             if v.trimmed {
-                azos_drv_sys::kwarn!("[MM] firmware RAM {:#x} + {} MiB overlaps {} device window(s): kept {:#x} + {} MiB",
+                azos_records::kwarn!("[MM] firmware RAM {:#x} + {} MiB overlaps {} device window(s): kept {:#x} + {} MiB",
                                      start, size >> 20, found, v.base, v.size >> 20);
             }
             (v.base, v.size)
         }
         Err(why) => {
-            azos_drv_sys::kerr!("[MM] FAILED: refused firmware RAM {:#x} + {:#x}: {:?} (kernel image {:#x}..{:#x})",
+            azos_records::kerr!("[MM] FAILED: refused firmware RAM {:#x} + {:#x}: {:?} (kernel image {:#x}..{:#x})",
                                 start, size, why, image.0, image.1);
             halt();
         }
@@ -143,13 +143,13 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // handler that depends on a registered implementation prints nothing
     // exactly when it matters. Runs on the boot CPU before
     // `enable_smp_lock()`, which is the contract `console_register` states.
-    azos_drv_sys::uart::init();
+    azos_console::uart::init();
     #[cfg(not(feature = "console-route-canary"))]
-    azos_drv_sys::uart::console_register(&azos_drv_sys::uart::CONSOLE);
+    azos_console::uart::console_register(&azos_console::uart::CONSOLE);
     // Gate-only: a console whose effect is VISIBLE, so the row can tell a live
     // registration from the silent fallback. See `uart::CanaryConsole`.
     #[cfg(feature = "console-route-canary")]
-    azos_drv_sys::uart::console_register(&azos_drv_sys::uart::CANARY_CONSOLE);
+    azos_console::uart::console_register(&azos_console::uart::CANARY_CONSOLE);
 
     a.trap_init();
     a.boot_banner(boot_hw_id, fw_table);
@@ -158,8 +158,8 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // the timebase, from the first record on (on x86_64 uncalibrated until
     // timer_probe: those records carry FLAG_CLOCK_UNCALIBRATED).
     if azos_decision::DURABLE || azos_decision::ON {
-        azos_decision::set_clock(azos_drv_sys::timebase::now, azos_drv_sys::timebase::TIMER_FREQ);
-        azos_decision::set_clock_flags(azos_drv_sys::timebase::stamp_flags);
+        azos_decision::set_clock(azos_time::now, azos_time::TIMER_FREQ);
+        azos_decision::set_clock_flags(azos_console::klog::stamp_flags);
     }
     // A security event about a task names its creator and its Domain, read
     // from the task table without a lock.
@@ -272,7 +272,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // below it stays reserved.
     let pmm_floor = a.pmm_floor(mem_start, mem_size, kernel_start_pa, kernel_end_pa);
     if !azos_mm::pmm::init(mem_start, mem_size, pmm_floor) {
-        azos_drv_sys::kerr!("[MM] FAILED: refused memory map — mem_start {:#x}, size {:#x}, kernel_end {:#x} \
+        azos_records::kerr!("[MM] FAILED: refused memory map — mem_start {:#x}, size {:#x}, kernel_end {:#x} \
                    (RAM starting after the kernel's own image is impossible on real hardware; \
                    or the range is empty, or too small for the frame descriptors)",
                    mem_start, mem_size, pmm_floor);
@@ -331,7 +331,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // page after reserving the image cannot build a page table; vmm::init is
     // next. Name the reason instead of failing there.
     if azos_mm::pmm::free_pages() == 0 {
-        azos_drv_sys::kerr!("[MM] FAILED: no free pages after reserving the kernel \
+        azos_records::kerr!("[MM] FAILED: no free pages after reserving the kernel \
                    ({} pages managed, image ends at {:#x})",
             azos_mm::pmm::total_pages(), kernel_end_aligned);
         halt();
@@ -353,7 +353,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
         match azos_mm::vmm::init(mem_start, mem_size) {
             Ok(()) => kprintln!("[MM] VMM initialized (megapages), kernel PT created"),
             Err(e) => {
-                azos_drv_sys::kerr!("[MM] VMM init FAILED: {:?}", e);
+                azos_records::kerr!("[MM] VMM init FAILED: {:?}", e);
                 halt();
             }
         }
@@ -367,7 +367,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
                                    kernel_start_va, kernel_start_pa, n >> 10,
                                    azos_mm::addr::phys_to_virt(0)),
                 Err(e) => {
-                    azos_drv_sys::kerr!("[MM] FAILED: kernel image map: {:?}", e);
+                    azos_records::kerr!("[MM] FAILED: kernel image map: {:?}", e);
                     halt();
                 }
             }
@@ -378,8 +378,8 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
         // recorded, so a device-only user half (aarch64 TTBR0) gets the same
         // windows.
         {
-            if <crate::arch_entry::Entry as ArchEntry>::CONSOLE_MMIO && azos_drv_sys::uart::mmio_base() != 0 {
-                let _ = super::map_mmio_region(azos_drv_sys::uart::mmio_base(), 0x1000);
+            if <crate::arch_entry::Entry as ArchEntry>::CONSOLE_MMIO && azos_console::uart::mmio_base() != 0 {
+                let _ = super::map_mmio_region(azos_console::uart::mmio_base(), 0x1000);
             }
             for (base, bytes) in a.kernel_mmio_windows() {
                 let _ = super::map_mmio_region(base, bytes);
@@ -419,7 +419,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
 
             let unsplit = azos_mm::vmm::split_mega_range(text_start, kernel_end_aligned);
             if unsplit != 0 {
-                azos_drv_sys::kwarn!("[MM] W^X WARN: {} megapage(s) unsplit (out of memory)", unsplit);
+                azos_records::kwarn!("[MM] W^X WARN: {} megapage(s) unsplit (out of memory)", unsplit);
             }
 
             // Runtime gate canary `canary=wx-skip`: the image keeps its boot-time leaves.
@@ -450,7 +450,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
             } else {
                 // A kernel whose text is writable is a finding, not a warning;
                 // the counts say which of the four ways it failed.
-                azos_drv_sys::kerr!(
+                azos_records::kerr!(
                     "[MM] W^X FAILED: {} pages checked, {} W+X, {} wrong-flags, \
                      {} unmapped, {} unsplit-mega, first bad {:#x}",
                     rep.checked, rep.write_exec, rep.wrong_flags,
@@ -492,7 +492,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
                     stripped.bytes() >> 20,
                 );
             } else {
-                azos_drv_sys::kerr!(
+                azos_records::kerr!(
                     "[MM] NX FAILED: {} MiB still executable outside the image \
                      ({} megapages, {} pages, first {:#x})",
                     left.bytes() >> 20, left.megapages, left.pages, left.first,
@@ -517,7 +517,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
                 if rep.is_clean() && unsplit == 0 {
                     kprintln!("[MM] Image alias in the RAM map: {} pages read-only, not executable", rep.checked);
                 } else {
-                    azos_drv_sys::kerr!(
+                    azos_records::kerr!(
                         "[MM] FAILED: image alias in the RAM map: {} checked, {} W+X, {} wrong-flags, \
                          {} unmapped, {} unsplit, first bad {:#x}",
                         rep.checked, rep.write_exec, rep.wrong_flags, rep.unmapped,
@@ -539,7 +539,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
         // canary `canary=stack-guard-skip`: the guards are mapped too.
         let skip = canary!("stack-guard-skip");
         if !azos_sched::setup_stack_guard_pages(skip) {
-            azos_drv_sys::kerr!("[MM] FAILED: the kernel stack window overlaps a mapping");
+            azos_records::kerr!("[MM] FAILED: the kernel stack window overlaps a mapping");
             halt();
         }
         if !skip {
@@ -562,13 +562,13 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
             let addr = azos_sched::stack_guard_addr(0);
             kprintln!("[MM] GUARD PROBE: writing to stack guard at {:#x} (must fault)", addr);
             unsafe { core::ptr::write_volatile(addr as *mut u8, 0xAA) };
-            azos_drv_sys::kerr!("[MM] GUARD PROBE FAILED: write to {:#x} did not fault", addr);
+            azos_records::kerr!("[MM] GUARD PROBE FAILED: write to {:#x} did not fault", addr);
         }
         #[cfg(feature = "guard-fault-probe-null")]
         {
             kprintln!("[MM] GUARD PROBE: writing to null guard at {:#x} (must fault)", 0usize);
             unsafe { core::ptr::write_volatile(0usize as *mut u8, 0xAA) };
-            azos_drv_sys::kerr!("[MM] GUARD PROBE FAILED: write to {:#x} did not fault", 0usize);
+            azos_records::kerr!("[MM] GUARD PROBE FAILED: write to {:#x} did not fault", 0usize);
         }
     }
 

@@ -18,7 +18,7 @@ pub(crate) fn install_core_classes(online: usize) {
     use azos_energy::model::CPUID_EFFICIENCY_CAPACITY;
     use azos_sched::topo;
     if (0..online).any(|c| recorded_class(c).is_none()) {
-        azos_drv_sys::kwarn!("[TOPO] a CPU recorded no core type: every CPU counts as equal");
+        azos_records::kwarn!("[TOPO] a CPU recorded no core type: every CPU counts as equal");
         return;
     }
     let small = |c: usize| !matches!(recorded_class(c), Some(CoreClass::Uniform | CoreClass::Performance));

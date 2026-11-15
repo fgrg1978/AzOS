@@ -41,8 +41,8 @@ azos_ktest::ktest_late! {
             min = min.min(dt);
             max = max.max(dt);
         }
-        let ns = |t: u64| t.saturating_mul(1_000_000_000) / azos_drv_sys::timebase::TIMER_FREQ;
-        azos_drv_sys::kprintln!(
+        let ns = |t: u64| t.saturating_mul(1_000_000_000) / azos_time::TIMER_FREQ;
+        azos_records::kprintln!(
             "[KTEST] blk submit: {} ns mean, {} min, {} max over {} submits (one ns is one instruction under -icount shift=0)",
             ns(sum) / ROUNDS, ns(min), ns(max), ROUNDS
         );

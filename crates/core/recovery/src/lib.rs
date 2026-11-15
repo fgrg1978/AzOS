@@ -59,8 +59,8 @@ const MAX_ARGS:  usize = 8;
 /// bulk transfer deliberately do NOT use it.
 #[cfg(feature = "boot-slots")]
 fn listen_poll_sleep() {
-    let dl = azos_drv_sys::timebase::now()
-        + azos_drv_sys::timebase::TIMER_FREQ / 100;
+    let dl = azos_time::now()
+        + azos_time::TIMER_FREQ / 100;
     azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
 }
 
@@ -73,7 +73,7 @@ fn readline(buf: &mut [u8; MAX_LINE]) -> usize {
     /// UART poll period while the line is idle: 50 Hz. Worst-case 20 ms of
     /// added latency on the first byte of a burst; once `can_read()` is
     /// true the inner loop drains the FIFO without sleeping.
-    const UART_POLL_INTERVAL: u64 = azos_drv_sys::timebase::TIMER_FREQ / 50;
+    const UART_POLL_INTERVAL: u64 = azos_time::TIMER_FREQ / 50;
     let mut pos = 0usize;
     loop {
         // Poll until a character is available. sleep between polls —
@@ -81,7 +81,7 @@ fn readline(buf: &mut [u8; MAX_LINE]) -> usize {
         // spinner that, wherever placement put it, starved everything below
         // priority 13 on that hart once the RT daemons stopped masking it.
         loop {
-            if azos_drv_sys::uart::can_read() { break; }
+            if azos_console::uart::can_read() { break; }
             // aarch64 with the PL011 RX interrupt wired: park until the IRQ
             // arm wakes this task by TID (`entry::aarch64::handle_irq`), not
             // for 20 ms at a time. Still a `Timer` wait, with a 1 s ceiling:
@@ -94,31 +94,31 @@ fn readline(buf: &mut [u8; MAX_LINE]) -> usize {
             // the stamp and returns at once — the loop re-tests either way.
             // Both ISAs: riscv64's PLIC arm wakes
             // the waiter too.
-            if azos_drv_sys::uart::rx_wake_wired() {
-                azos_drv_sys::uart::rx_waiter_arm(azos_sched::current_task_tid());
-                if azos_drv_sys::uart::can_read() {
-                    azos_drv_sys::uart::rx_waiter_disarm();
+            if azos_console::uart::rx_wake_wired() {
+                azos_console::uart::rx_waiter_arm(azos_sched::current_task_tid());
+                if azos_console::uart::can_read() {
+                    azos_console::uart::rx_waiter_disarm();
                     break;
                 }
-                let dl = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ;
+                let dl = azos_time::now() + azos_time::TIMER_FREQ;
                 azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
-                azos_drv_sys::uart::rx_waiter_disarm();
+                azos_console::uart::rx_waiter_disarm();
                 continue;
             }
-            let dl = azos_drv_sys::timebase::now() + UART_POLL_INTERVAL;
+            let dl = azos_time::now() + UART_POLL_INTERVAL;
             azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
         }
-        let c = azos_drv_sys::uart::getc();
+        let c = azos_console::uart::getc();
         match c {
             b'\r' | b'\n' => {
-                azos_drv_sys::uart::putc_locked(b'\n');
+                azos_console::uart::putc_locked(b'\n');
                 break;
             }
             // Backspace / DEL
             0x08 | 0x7F => {
                 if pos > 0 {
                     pos -= 1;
-                    azos_drv_sys::uart::puts_locked("\x08 \x08");
+                    azos_console::uart::puts_locked("\x08 \x08");
                 }
             }
             // Printable ASCII
@@ -126,7 +126,7 @@ fn readline(buf: &mut [u8; MAX_LINE]) -> usize {
                 if pos < MAX_LINE - 1 {
                     buf[pos] = c;
                     pos += 1;
-                    azos_drv_sys::uart::putc_locked(c);
+                    azos_console::uart::putc_locked(c);
                 }
             }
             _ => {}
@@ -163,25 +163,25 @@ fn parse_args<'a>(line: &'a [u8], args: &mut [&'a [u8]; MAX_ARGS]) -> usize {
 // ── Status ────────────────────────────────────────────────────────────────────
 
 fn cmd_help() {
-    azos_drv_sys::kconsoleln!("Available commands (recovery console):");
-    azos_drv_sys::kconsoleln!("  help              - this message");
-    azos_drv_sys::kconsoleln!("  mem               - memory info");
-    azos_drv_sys::kconsoleln!("  uptime            - system uptime ticks");
+    azos_records::kconsoleln!("Available commands (recovery console):");
+    azos_records::kconsoleln!("  help              - this message");
+    azos_records::kconsoleln!("  mem               - memory info");
+    azos_records::kconsoleln!("  uptime            - system uptime ticks");
     #[cfg(feature = "driver-swap")]
-    azos_drv_sys::kconsoleln!("  swap <image>      - live update of a supervised server (successor from its row, endpoints handed over)");
-    azos_drv_sys::kconsoleln!("  security          - security overview");
-    azos_drv_sys::kconsoleln!("  estop             - e-stop latch / safe mode");
-    azos_drv_sys::kconsoleln!("  ls [path]         - list directory");
-    azos_drv_sys::kconsoleln!("  cat <path>        - print file");
-    azos_drv_sys::kconsoleln!("  crash [log|clear] - crash log");
-    azos_drv_sys::kconsoleln!("  why [id]          - explain a decision: its rule, numbers and provenance (no id: the latest)");
+    azos_records::kconsoleln!("  swap <image>      - live update of a supervised server (successor from its row, endpoints handed over)");
+    azos_records::kconsoleln!("  security          - security overview");
+    azos_records::kconsoleln!("  estop             - e-stop latch / safe mode");
+    azos_records::kconsoleln!("  ls [path]         - list directory");
+    azos_records::kconsoleln!("  cat <path>        - print file");
+    azos_records::kconsoleln!("  crash [log|clear] - crash log");
+    azos_records::kconsoleln!("  why [id]          - explain a decision: its rule, numbers and provenance (no id: the latest)");
     #[cfg(feature = "boot-slots")]
-    azos_drv_sys::kconsoleln!("  ota [status|verify|rollback|recv <port>] - firmware slots");
-    azos_drv_sys::kconsoleln!("  config [list|get|set|save|defaults] - persistent config");
-    azos_drv_sys::kconsoleln!("  ifconfig          - network interface info");
-    azos_drv_sys::kconsoleln!("  dhcp              - DHCP client (acquire IP)");
-    azos_drv_sys::kconsoleln!("  shutdown          - shutdown system");
-    azos_drv_sys::kconsoleln!("  reboot            - reboot system");
+    azos_records::kconsoleln!("  ota [status|verify|rollback|recv <port>] - firmware slots");
+    azos_records::kconsoleln!("  config [list|get|set|save|defaults] - persistent config");
+    azos_records::kconsoleln!("  ifconfig          - network interface info");
+    azos_records::kconsoleln!("  dhcp              - DHCP client (acquire IP)");
+    azos_records::kconsoleln!("  shutdown          - shutdown system");
+    azos_records::kconsoleln!("  reboot            - reboot system");
 }
 
 /// `swap <image path>`: a live update of the supervised server started from
@@ -193,17 +193,17 @@ fn cmd_help() {
 #[cfg(feature = "driver-swap")]
 fn cmd_swap(args: &[&[u8]; MAX_ARGS], argc: usize) {
     if argc < 2 {
-        azos_drv_sys::kconsoleln!("[SWAP] usage: swap <image path>");
+        azos_records::kconsoleln!("[SWAP] usage: swap <image path>");
         return;
     }
     let Some((slot, _)) = azos_sched::supervisor::sup_find_image(args[1]) else {
-        azos_drv_sys::kconsoleln!("[SWAP] no supervised image of that path");
+        azos_records::kconsoleln!("[SWAP] no supervised image of that path");
         return;
     };
     if azos_sched::supervisor::sup_request_swap(slot) {
-        azos_drv_sys::kconsoleln!("[SWAP] requested for supervisor entry {}", slot);
+        azos_records::kconsoleln!("[SWAP] requested for supervisor entry {}", slot);
     } else {
-        azos_drv_sys::kconsoleln!("[SWAP] refused: not a serving spawned image, or a swap is under way");
+        azos_records::kconsoleln!("[SWAP] refused: not a serving spawned image, or a swap is under way");
     }
 }
 
@@ -211,16 +211,16 @@ fn cmd_mem() {
     let free  = azos_mm::pmm::free_pages();
     let total = azos_mm::pmm::total_pages();
     let used  = azos_mm::pmm::used_pages();
-    azos_drv_sys::kconsoleln!("[MEM] Total: {} pages ({} KiB)", total, total * 4);
-    azos_drv_sys::kconsoleln!("[MEM] Used:  {} pages ({} KiB)", used,  used  * 4);
-    azos_drv_sys::kconsoleln!("[MEM] Free:  {} pages ({} KiB)", free,  free  * 4);
+    azos_records::kconsoleln!("[MEM] Total: {} pages ({} KiB)", total, total * 4);
+    azos_records::kconsoleln!("[MEM] Used:  {} pages ({} KiB)", used,  used  * 4);
+    azos_records::kconsoleln!("[MEM] Free:  {} pages ({} KiB)", free,  free  * 4);
 }
 
 
 fn cmd_uptime() {
-    let ticks = azos_drv_sys::timebase::now();
-    azos_drv_sys::kconsoleln!("[UPTIME] {} ticks (~{} ms)", ticks,
-        ticks / (azos_drv_sys::timebase::TIMER_FREQ / 1000));
+    let ticks = azos_time::now();
+    azos_records::kconsoleln!("[UPTIME] {} ticks (~{} ms)", ticks,
+        ticks / (azos_time::TIMER_FREQ / 1000));
 }
 
 /// `estop`: is the actuators' e-stop latch (or safe mode, which holds the
@@ -228,7 +228,7 @@ fn cmd_uptime() {
 /// this console's.
 fn cmd_estop() {
     let active = azos_actuation::estop::estop_is_active();
-    azos_drv_sys::kconsoleln!("[ESTOP] {}",
+    azos_records::kconsoleln!("[ESTOP] {}",
         if active { "ACTIVE (e-stop latched or safe mode)" } else { "clear" });
 }
 
@@ -239,18 +239,18 @@ fn cmd_ls(args: &[&[u8]; MAX_ARGS], argc: usize) {
     // FAT32 paths: /fat or /fat/...
     let is_fat = path == b"/fat" || path.starts_with(b"/fat/");
     if is_fat {
-        azos_drv_sys::kconsole!("[FS] ls ");
-        azos_drv_sys::uart::write_locked(path);
-        azos_drv_sys::kconsoleln!(" (FAT32):");
+        azos_records::kconsole!("[FS] ls ");
+        azos_console::uart::write_locked(path);
+        azos_records::kconsoleln!(" (FAT32):");
         azos_fs::fat32_ls_root(|name, size, is_dir| {
             if is_dir {
-                azos_drv_sys::kconsole!("  [DIR]  ");
-                azos_drv_sys::uart::write_locked(name);
-                azos_drv_sys::kconsoleln!();
+                azos_records::kconsole!("  [DIR]  ");
+                azos_console::uart::write_locked(name);
+                azos_records::kconsoleln!();
             } else {
-                azos_drv_sys::kconsole!("  [FILE] ");
-                azos_drv_sys::uart::write_locked(name);
-                azos_drv_sys::kconsoleln!("  ({} B)", size);
+                azos_records::kconsole!("  [FILE] ");
+                azos_console::uart::write_locked(name);
+                azos_records::kconsoleln!("  ({} B)", size);
             }
         });
         return;
@@ -258,52 +258,52 @@ fn cmd_ls(args: &[&[u8]; MAX_ARGS], argc: usize) {
 
     let mut ent = azos_fs::DirEnt::new();
     if azos_fs::vfs_readdir(path, 0, &mut ent).is_err() {
-        azos_drv_sys::kconsole!("[FS] Not found: ");
-        azos_drv_sys::uart::write_locked(path);
-        azos_drv_sys::kconsoleln!();
+        azos_records::kconsole!("[FS] Not found: ");
+        azos_console::uart::write_locked(path);
+        azos_records::kconsoleln!();
         return;
     }
-    azos_drv_sys::kconsole!("[FS] ls ");
-    azos_drv_sys::uart::write_locked(path);
-    azos_drv_sys::kconsoleln!(":");
+    azos_records::kconsole!("[FS] ls ");
+    azos_console::uart::write_locked(path);
+    azos_records::kconsoleln!(":");
     let mut cookie = 0u64;
     while let Ok(Some(next)) = azos_fs::vfs_readdir(path, cookie, &mut ent) {
-        azos_drv_sys::kconsole!("  {} ", if ent.is_dir { "[DIR] " } else { "[FILE]" });
-        azos_drv_sys::uart::write_locked(ent.name());
-        azos_drv_sys::kconsoleln!();
+        azos_records::kconsole!("  {} ", if ent.is_dir { "[DIR] " } else { "[FILE]" });
+        azos_console::uart::write_locked(ent.name());
+        azos_records::kconsoleln!();
         cookie = next;
     }
 }
 
 fn cmd_cat(args: &[&[u8]; MAX_ARGS], argc: usize) {
     if argc < 2 {
-        azos_drv_sys::kconsoleln!("Usage: cat <path>");
+        azos_records::kconsoleln!("Usage: cat <path>");
         return;
     }
     let path = args[1];
     let mut fd_table = azos_fs::ScratchFds::new();
     let fd = azos_fs::vfs_open(&mut fd_table, path, azos_fs::O_RDONLY);
     if fd < 0 {
-        azos_drv_sys::kconsole!("[FS] Cannot open: ");
-        azos_drv_sys::uart::write_locked(path);
-        azos_drv_sys::kconsoleln!();
+        azos_records::kconsole!("[FS] Cannot open: ");
+        azos_console::uart::write_locked(path);
+        azos_records::kconsoleln!();
         return;
     }
     let mut buf = [0u8; 256];
     loop {
         let n = azos_fs::vfs_read(&mut fd_table, fd, buf.as_mut_ptr(), 256);
         if n <= 0 { break; }
-        azos_drv_sys::uart::write_locked(&buf[..n as usize]);
+        azos_console::uart::write_locked(&buf[..n as usize]);
     }
     azos_fs::vfs_close(&mut fd_table, fd);
-    azos_drv_sys::uart::putc_locked(b'\n');
+    azos_console::uart::putc_locked(b'\n');
 }
 
 /// Phase 16: print a summary of all active security layers.
 fn cmd_security() {
-    azos_drv_sys::kconsoleln!("[SEC] ========================================");
-    azos_drv_sys::kconsoleln!("[SEC]  Phase 16: Security overview");
-    azos_drv_sys::kconsoleln!("[SEC] ========================================");
+    azos_records::kconsoleln!("[SEC] ========================================");
+    azos_records::kconsoleln!("[SEC]  Phase 16: Security overview");
+    azos_records::kconsoleln!("[SEC] ========================================");
 
     // Sv39 paging (RISC-V). aarch64 has no `satp` CSR to read here — see
     // `crates/core/sched/src/process.rs`'s `make_satp` doc for the same gap on
@@ -313,26 +313,26 @@ fn cmd_security() {
     {
         let satp = azos_arch::cpu::read_satp();
         if satp != 0 {
-            azos_drv_sys::kconsoleln!("[SEC]  Sv39 paging:     ACTIVE  (satp={:#x})", satp);
+            azos_records::kconsoleln!("[SEC]  Sv39 paging:     ACTIVE  (satp={:#x})", satp);
         } else {
-            azos_drv_sys::kconsoleln!("[SEC]  Sv39 paging:     DISABLED");
+            azos_records::kconsoleln!("[SEC]  Sv39 paging:     DISABLED");
         }
     }
     #[cfg(not(target_arch = "riscv64"))]
-    azos_drv_sys::kconsoleln!("[SEC]  VMSAv8-64 paging: (TTBR0_EL1 read not wired up yet)");
+    azos_records::kconsoleln!("[SEC]  VMSAv8-64 paging: (TTBR0_EL1 read not wired up yet)");
 
     // Stack canaries
     let (ok, total) = azos_sched::stack_canary_check();
-    azos_drv_sys::kconsoleln!(
+    azos_records::kconsoleln!(
         "[SEC]  Stack canaries:  {}/{} intact  (magic=0xDEADBEEFCAFE1234)", ok, total);
 
     // The extensions' own layers (a robot's RT motor watchdog).
     azos_actuation::providers::security_report();
 
     // System watchdog task
-    azos_drv_sys::kconsoleln!("[SEC]  System watchdog: RUNNING (sys-wdt task, ~500 ms)");
+    azos_records::kconsoleln!("[SEC]  System watchdog: RUNNING (sys-wdt task, ~500 ms)");
 
-    azos_drv_sys::kconsoleln!("[SEC] ========================================");
+    azos_records::kconsoleln!("[SEC] ========================================");
 }
 
 /// Crash log management: `crash log` / `crash clear`.
@@ -344,7 +344,7 @@ fn cmd_crash(args: &[&[u8]; MAX_ARGS], argc: usize) {
         let fd = azos_fs::vfs_open(&mut fd_table, b"/fat/CRASH.LOG",
                                         azos_fs::O_RDONLY);
         if fd < 0 {
-            azos_drv_sys::kconsoleln!("[CRASH] No crash log found");
+            azos_records::kconsoleln!("[CRASH] No crash log found");
             return;
         }
         static mut CRASH_READ_BUF: [u8; 2048] = [0u8; 2048];
@@ -352,19 +352,19 @@ fn cmd_crash(args: &[&[u8]; MAX_ARGS], argc: usize) {
         let n = azos_fs::vfs_read(&mut fd_table, fd, buf.as_mut_ptr(), buf.len());
         azos_fs::vfs_close(&mut fd_table, fd);
         if n <= 0 {
-            azos_drv_sys::kconsoleln!("[CRASH] Crash log empty");
+            azos_records::kconsoleln!("[CRASH] Crash log empty");
             return;
         }
-        azos_drv_sys::kconsoleln!("[CRASH] === /fat/CRASH.LOG ({} bytes) ===", n);
-        azos_drv_sys::uart::write_locked(&buf[..n as usize]);
-        azos_drv_sys::kconsoleln!("[CRASH] === end ===");
+        azos_records::kconsoleln!("[CRASH] === /fat/CRASH.LOG ({} bytes) ===", n);
+        azos_console::uart::write_locked(&buf[..n as usize]);
+        azos_records::kconsoleln!("[CRASH] === end ===");
     } else if sub == b"clear" {
         match azos_fs::vfs_unlink(b"/fat/CRASH.LOG") {
-            Ok(()) => azos_drv_sys::kconsoleln!("[CRASH] Crash log cleared"),
-            Err(e) => azos_drv_sys::kconsoleln!("[CRASH] Crash log not cleared: {:?}", e),
+            Ok(()) => azos_records::kconsoleln!("[CRASH] Crash log cleared"),
+            Err(e) => azos_records::kconsoleln!("[CRASH] Crash log not cleared: {:?}", e),
         }
     } else {
-        azos_drv_sys::kconsoleln!("Usage: crash [log|clear]");
+        azos_records::kconsoleln!("Usage: crash [log|clear]");
     }
 }
 
@@ -416,7 +416,7 @@ const WHY_LIST: usize = 12;
 /// (`DECISION_RECORDS_DEV`). Ids restart at a reset.
 fn cmd_why(args: &[&[u8]; MAX_ARGS], argc: usize) {
     if !(azos_decision::DURABLE || azos_decision::ON) {
-        azos_drv_sys::kconsoleln!("[WHY] decision records are not built in (DECISION_REFUSALS_DURABLE=n, DECISION_RECORDS_DEV=n)");
+        azos_records::kconsoleln!("[WHY] decision records are not built in (DECISION_REFUSALS_DURABLE=n, DECISION_RECORDS_DEV=n)");
         return;
     }
     let mut out = ChainBuf { b: [0; 1024], n: 0 };
@@ -426,25 +426,25 @@ fn cmd_why(args: &[&[u8]; MAX_ARGS], argc: usize) {
         let mut ids = [0u64; WHY_LIST];
         let n = azos_decision::query(&f, &mut ids);
         if n == 0 {
-            azos_drv_sys::kconsoleln!("[WHY] no decision held ({} since boot)", total);
+            azos_records::kconsoleln!("[WHY] no decision held ({} since boot)", total);
             return;
         }
-        azos_drv_sys::kconsoleln!("[WHY] latest {} of {} decisions since boot (why <id> for the chain):", n, total);
+        azos_records::kconsoleln!("[WHY] latest {} of {} decisions since boot (why <id> for the chain):", n, total);
         for &id in &ids[..n] {
             out.n = 0;
             if let Some(p) = azos_decision::lookup(id) {
                 let _ = p.write_line(&mut out);
-                azos_drv_sys::uart::write_locked(&out.b[..out.n]);
+                azos_console::uart::write_locked(&out.b[..out.n]);
             }
         }
         return;
     }
     let Some(id) = parse_u64(args[1]) else {
-        azos_drv_sys::kconsoleln!("Usage: why [id]");
+        azos_records::kconsoleln!("Usage: why [id]");
         return;
     };
     match azos_decision::lookup(id) {
-        None => azos_drv_sys::kconsoleln!(
+        None => azos_records::kconsoleln!(
             "[WHY] decision {} is not held ({} since boot; the journal keeps {})",
             id,
             azos_decision::total(),
@@ -452,7 +452,7 @@ fn cmd_why(args: &[&[u8]; MAX_ARGS], argc: usize) {
         ),
         Some(p) => {
             let _ = p.write_chain(&mut out);
-            azos_drv_sys::uart::write_locked(&out.b[..out.n]);
+            azos_console::uart::write_locked(&out.b[..out.n]);
         }
     }
 }
@@ -464,12 +464,12 @@ fn cmd_shutdown() {
     if !authority::check_power_row(authority_policy::CMD_SHUTDOWN) {
         return;
     }
-    azos_drv_sys::kconsoleln!("[RECOVERY] System shutdown...");
+    azos_records::kconsoleln!("[RECOVERY] System shutdown...");
     // Orderly: void this boot's unconfirmed mark rather than count a crash.
     #[cfg(feature = "boot-slots")]
     let _ = azos_ota::ota_void_unconfirmed_boot();
     // The line above may be deferred (ring 3 owns the console): out first.
-    azos_drv_sys::uart::console_flush_for_reboot();
+    azos_console::uart::console_flush_for_reboot();
     // Same 1:1 wrapper as `crates/core/syscall`'s `sys_shutdown` fix — see its
     // comment for why this is not a behavior change on RISC-V.
     use azos_arch::Boot;
@@ -482,10 +482,10 @@ fn cmd_reboot() {
     if !authority::check_power_row(authority_policy::CMD_REBOOT) {
         return;
     }
-    azos_drv_sys::kconsoleln!("[RECOVERY] System reboot...");
+    azos_records::kconsoleln!("[RECOVERY] System reboot...");
     #[cfg(feature = "boot-slots")]
     let _ = azos_ota::ota_void_unconfirmed_boot();
-    azos_drv_sys::uart::console_flush_for_reboot();
+    azos_console::uart::console_flush_for_reboot();
     use azos_arch::Boot;
     azos_arch::ARCH.reboot()
 }
@@ -540,14 +540,14 @@ pub(crate) fn apply_config_to_subsystems() {
     // Scheduler Hz
     let hz = azos_config::cfg_get_u32(b"sched_hz", 100);
     if hz >= 10 {
-        azos_drv_sys::timebase::sched_hz_set(hz as u64);
+        azos_time::sched_hz_set(hz as u64);
     }
 
     // The extensions' keys (a robot's behaviour layers and encoder parameters)
     azos_actuation::providers::config_changed();
 
     // Watchdog (note: wdt_init re-programs the hardware timer)
-    azos_drv_sys::wdt::wdt_init(
+    azos_wdt::wdt_init(
         azos_config::CFG_WATCHDOG_MS.load(Ordering::Relaxed));
 }
 
@@ -561,13 +561,13 @@ fn cmd_config(args: &[&[u8]; MAX_ARGS], argc: usize) {
 
     if sub == b"list" {
         let count = azos_config::cfg_count();
-        azos_drv_sys::kconsoleln!("[CFG] {} entries:", count);
+        azos_records::kconsoleln!("[CFG] {} entries:", count);
         for i in 0..count {
             if let Some((k, v)) = azos_config::cfg_iter(i) {
-                azos_drv_sys::uart::write_locked(k);
-                azos_drv_sys::uart::putc_locked(b'=');
-                azos_drv_sys::uart::write_locked(v);
-                azos_drv_sys::kconsoleln!();
+                azos_console::uart::write_locked(k);
+                azos_console::uart::putc_locked(b'=');
+                azos_console::uart::write_locked(v);
+                azos_records::kconsoleln!();
             }
         }
         return;
@@ -575,21 +575,21 @@ fn cmd_config(args: &[&[u8]; MAX_ARGS], argc: usize) {
 
     if sub == b"get" {
         if argc < 3 {
-            azos_drv_sys::kconsoleln!("Usage: config get <key>");
+            azos_records::kconsoleln!("Usage: config get <key>");
             return;
         }
         let key = args[2];
         match azos_config::cfg_get(key) {
             None => {
-                azos_drv_sys::kconsole!("[CFG] not found: ");
-                azos_drv_sys::uart::write_locked(key);
-                azos_drv_sys::kconsoleln!();
+                azos_records::kconsole!("[CFG] not found: ");
+                azos_console::uart::write_locked(key);
+                azos_records::kconsoleln!();
             }
             Some(v) => {
-                azos_drv_sys::uart::write_locked(key);
-                azos_drv_sys::uart::putc_locked(b'=');
-                azos_drv_sys::uart::write_locked(v);
-                azos_drv_sys::kconsoleln!();
+                azos_console::uart::write_locked(key);
+                azos_console::uart::putc_locked(b'=');
+                azos_console::uart::write_locked(v);
+                azos_records::kconsoleln!();
             }
         }
         return;
@@ -597,7 +597,7 @@ fn cmd_config(args: &[&[u8]; MAX_ARGS], argc: usize) {
 
     if sub == b"set" {
         if argc < 4 {
-            azos_drv_sys::kconsoleln!("Usage: config set <key> <val>");
+            azos_records::kconsoleln!("Usage: config set <key> <val>");
             return;
         }
         let key = args[2];
@@ -608,9 +608,9 @@ fn cmd_config(args: &[&[u8]; MAX_ARGS], argc: usize) {
             return;
         }
         if families::config_set(key, val) == 0 {
-            azos_drv_sys::kconsoleln!("[CFG] set OK");
+            azos_records::kconsoleln!("[CFG] set OK");
         } else {
-            azos_drv_sys::kconsoleln!(
+            azos_records::kconsoleln!(
                 "[CFG] FAILED: key>{} or val>{} bytes, or table full ({})",
                 azos_config::MAX_KEY, azos_config::MAX_VAL,
                 azos_config::MAX_ENTRIES);
@@ -623,14 +623,14 @@ fn cmd_config(args: &[&[u8]; MAX_ARGS], argc: usize) {
         let buf = unsafe { &mut *(&raw mut SAVE_BUF) };
         let n = azos_config::cfg_serialize(buf);
         if n == 0 {
-            azos_drv_sys::kconsoleln!("[CFG] nothing to save");
+            azos_records::kconsoleln!("[CFG] nothing to save");
             return;
         }
         let mut fd_table = azos_fs::ScratchFds::new();
         let fd = azos_fs::vfs_open(&mut fd_table, b"/fat/CONFIG.INI",
             azos_fs::O_WRONLY | azos_fs::O_CREAT | azos_fs::O_TRUNC);
         if fd < 0 {
-            azos_drv_sys::kconsoleln!("[CFG] cannot open /fat/CONFIG.INI for write");
+            azos_records::kconsoleln!("[CFG] cannot open /fat/CONFIG.INI for write");
             return;
         }
         let written = azos_fs::vfs_write(&mut fd_table, fd, buf.as_ptr(), n);
@@ -638,7 +638,7 @@ fn cmd_config(args: &[&[u8]; MAX_ARGS], argc: usize) {
         // A close queues under FAT32's write-back cache; "saved" means on
         // the medium.
         let _ = azos_fs::fat32_sync();
-        azos_drv_sys::kconsoleln!("[CFG] saved {} bytes to /fat/CONFIG.INI", written);
+        azos_records::kconsoleln!("[CFG] saved {} bytes to /fat/CONFIG.INI", written);
         return;
     }
 
@@ -647,12 +647,12 @@ fn cmd_config(args: &[&[u8]; MAX_ARGS], argc: usize) {
         azos_config::cfg_defaults();
         azos_config::cfg_apply();
         apply_config_to_subsystems();
-        azos_drv_sys::kconsoleln!("[CFG] factory defaults applied ({} entries)",
+        azos_records::kconsoleln!("[CFG] factory defaults applied ({} entries)",
             azos_config::cfg_count());
         return;
     }
 
-    azos_drv_sys::kconsoleln!(
+    azos_records::kconsoleln!(
         "Usage: config [list|get <key>|set <k> <v>|save|defaults]");
 }
 
@@ -663,12 +663,12 @@ fn cmd_ifconfig() {
 }
 
 fn cmd_dhcp() {
-    azos_drv_sys::kconsoleln!("[DHCP] Starting DHCP discovery...");
+    azos_records::kconsoleln!("[DHCP] Starting DHCP discovery...");
     let ok = azos_net::dhcp::dhcp_start(azos_sched::task_yield);
     if ok {
-        azos_drv_sys::kconsoleln!("[DHCP] Bound successfully");
+        azos_records::kconsoleln!("[DHCP] Bound successfully");
     } else {
-        azos_drv_sys::kconsoleln!("[DHCP] Failed to obtain IP");
+        azos_records::kconsoleln!("[DHCP] Failed to obtain IP");
     }
 }
 
@@ -679,22 +679,22 @@ fn cmd_dhcp() {
 
 fn cmd_wcet(args: &[&[u8]; MAX_ARGS], argc: usize) {
     if argc >= 2 && args[1] == b"reset" {
-        azos_drv_sys::wcet::wcet_reset_all();
-        azos_drv_sys::kconsoleln!("[WCET] Statistics reset.");
+        azos_wcet::wcet_reset_all();
+        azos_records::kconsoleln!("[WCET] Statistics reset.");
         return;
     }
     if argc >= 2 && args[1] == b"jitter" {
-        azos_drv_sys::wcet::jitter_report();
+        azos_wcet::jitter_report();
         return;
     }
     if argc >= 2 && args[1] == b"check" {
-        let viols = azos_drv_sys::wcet::wcet_check_bounds();
+        let viols = azos_wcet::wcet_check_bounds();
         if viols == 0 {
-            azos_drv_sys::kconsoleln!("[WCET] All bounds satisfied.");
+            azos_records::kconsoleln!("[WCET] All bounds satisfied.");
         }
         return;
     }
-    azos_drv_sys::wcet::wcet_report();
+    azos_wcet::wcet_report();
 }
 
 
@@ -705,9 +705,9 @@ fn cmd_wcet(args: &[&[u8]; MAX_ARGS], argc: usize) {
 /// The recovery console's entry. Runs forever, reading and executing
 /// commands. Called from a kernel task (`kernel/src/tasks/system.rs`).
 pub fn recovery_run() -> ! {
-    azos_drv_sys::kconsoleln!();
-    azos_drv_sys::kconsoleln!("AzOS shell — type 'help' for commands");
-    azos_drv_sys::kconsoleln!();
+    azos_records::kconsoleln!();
+    azos_records::kconsoleln!("AzOS shell — type 'help' for commands");
+    azos_records::kconsoleln!();
 
     // seed the console's own endpoints before the first command can
     // possibly run. See `authority.rs` module doc — commenting this call out
@@ -717,7 +717,7 @@ pub fn recovery_run() -> ! {
     let mut line_buf = [0u8; MAX_LINE];
 
     loop {
-        azos_drv_sys::uart::puts_locked(azos_limits::PRESET_PROMPT);
+        azos_console::uart::puts_locked(azos_limits::PRESET_PROMPT);
 
         let len = readline(&mut line_buf);
         azos_net::net_poll();
@@ -729,7 +729,7 @@ pub fn recovery_run() -> ! {
             if argc > 0 {
                 let cmd = args[0];
                 if let Some(why) = unbuilt::answer(cmd) {
-                    azos_drv_sys::kconsoleln!("[RECOVERY] {}", why);
+                    azos_records::kconsoleln!("[RECOVERY] {}", why);
                 }
                 else if cmd == b"help"     { cmd_help(); }
                 else if cmd == b"mem"      { cmd_mem(); }
@@ -756,13 +756,13 @@ pub fn recovery_run() -> ! {
                 else if cmd == b"reboot"   { cmd_reboot(); }
                 else if let Some(c) = azos_actuation::providers::recovery_command(cmd) { (c.run)(&args[..argc]); }
                 else if cmd == b"bench" {
-                    azos_drv_sys::kconsoleln!(
+                    azos_records::kconsoleln!(
                         "[RECOVERY] 'bench' needs the Robot domain (USE_ROBOT); this image was built without it");
                 }
                 else {
-                    azos_drv_sys::kconsole!("[RECOVERY] Unknown: ");
-                    azos_drv_sys::uart::write_locked(cmd);
-                    azos_drv_sys::kconsoleln!(" (type 'help')");
+                    azos_records::kconsole!("[RECOVERY] Unknown: ");
+                    azos_console::uart::write_locked(cmd);
+                    azos_records::kconsoleln!(" (type 'help')");
                 }
             }
         }

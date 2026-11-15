@@ -36,7 +36,7 @@ pub(crate) fn probe_irq_in_syscall() -> usize {
     use azos_arch::Interrupts;
     azos_arch::ARCH.enable_all();
     let tick_before = azos_actuation::watchdog::ticks();
-    let hz = azos_drv_sys::timebase::TIMER_FREQ;
+    let hz = azos_time::TIMER_FREQ;
     let deadline = azos_arch::ARCH.now_ticks() + hz / 20; // ~50 ms
     while azos_arch::ARCH.now_ticks() < deadline {}
     let tick_after = azos_actuation::watchdog::ticks();
@@ -158,31 +158,31 @@ impl Frame for TrapFrame {
     }
 
     fn print(&self, what: &str) {
-        azos_drv_sys::kwarn!();
-        azos_drv_sys::kwarn!("[EXCEPTION] CPU {} - {}: {}", azos_arch::ARCH.hart_id(), what,
+        azos_records::kwarn!();
+        azos_records::kwarn!("[EXCEPTION] CPU {} - {}: {}", azos_arch::ARCH.hart_id(), what,
             trap::cause_str(self.scause as usize));
-        azos_drv_sys::kwarn!("  sepc:   {:#x}", self.sepc);
-        azos_drv_sys::kwarn!("  stval:  {:#x}", self.stval);
-        azos_drv_sys::kwarn!("  scause: {:#x}", self.scause);
-        azos_drv_sys::kwarn!("  regs[1] (ra):  {:#x}", self.regs[1]);
-        azos_drv_sys::kwarn!("  regs[2] (sp):  {:#x}", self.regs[2]);
+        azos_records::kwarn!("  sepc:   {:#x}", self.sepc);
+        azos_records::kwarn!("  stval:  {:#x}", self.stval);
+        azos_records::kwarn!("  scause: {:#x}", self.scause);
+        azos_records::kwarn!("  regs[1] (ra):  {:#x}", self.regs[1]);
+        azos_records::kwarn!("  regs[2] (sp):  {:#x}", self.regs[2]);
     }
 
     fn print_kernel_fault(&self, f: &KernelFault) {
-        azos_drv_sys::kerr!();
-        azos_drv_sys::kerr!("[PAGE FAULT] CPU {} \u{2014} {} at {:#x}", f.cpu, trap::cause_str(self.scause as usize), self.stval);
-        azos_drv_sys::kerr!("  sepc: {:#x}  task: {}", self.sepc, azos_sched::current_task_name());
+        azos_records::kerr!();
+        azos_records::kerr!("[PAGE FAULT] CPU {} \u{2014} {} at {:#x}", f.cpu, trap::cause_str(self.scause as usize), self.stval);
+        azos_records::kerr!("  sepc: {:#x}  task: {}", self.sepc, azos_sched::current_task_name());
         // The kernel REFUSED to fix a fault in the null guard: without this
         // line it looks like an ordinary unmapped page. `azos_mm::vmm::USER_GUARD_LIMIT`.
         if f.null_guard {
-            azos_drv_sys::kerr!("  null guard: VA < {:#x} is never mapped (null pointer dereference)",
+            azos_records::kerr!("  null guard: VA < {:#x} is never mapped (null pointer dereference)",
                 azos_mm::vmm::USER_GUARD_LIMIT);
         }
-        azos_drv_sys::kerr!("  resolved so far: {} COW, {} demand", f.resolved.0, f.resolved.1);
-        azos_drv_sys::kerr!("[FATAL] Kernel page fault on CPU {} \u{2014} initiating shutdown", f.cpu);
-        azos_drv_sys::kerr!("  regs[1] (ra):  {:#x}", self.regs[1]);
-        azos_drv_sys::kerr!("  regs[2] (sp):  {:#x}", self.regs[2]);
-        azos_drv_sys::kerr!("  regs[8] (s0):  {:#x}", self.regs[8]);
+        azos_records::kerr!("  resolved so far: {} COW, {} demand", f.resolved.0, f.resolved.1);
+        azos_records::kerr!("[FATAL] Kernel page fault on CPU {} \u{2014} initiating shutdown", f.cpu);
+        azos_records::kerr!("  regs[1] (ra):  {:#x}", self.regs[1]);
+        azos_records::kerr!("  regs[2] (sp):  {:#x}", self.regs[2]);
+        azos_records::kerr!("  regs[8] (s0):  {:#x}", self.regs[8]);
     }
 }
 

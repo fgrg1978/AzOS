@@ -60,7 +60,7 @@ macro_rules! kprintln {
     ($($arg:tt)*) => {{ $crate::KPRINTLN_CALLS.with(|c| c.set(c.get() + 1)); println!($($arg)*) }};
 }
 
-/// The leveled forms (`crates/drivers/sys/src/uart.rs`): every level prints
+/// The leveled forms (`crates/drivers/console/src/uart.rs`): every level prints
 /// on the host.
 #[macro_export]
 macro_rules! kerr {
@@ -92,14 +92,40 @@ macro_rules! kconsole {
     ($($arg:tt)*) => { print!($($arg)*) };
 }
 
-/// `azos_drv_sys::wcet::read_cycles`, used by `dns.rs` to stamp its
+/// `azos_wcet::read_cycles`, used by `dns.rs` to stamp its
 /// WCET probes. The absolute value is irrelevant to every caller here; it
 /// only has to advance.
-/// Mirrors `azos_drv_sys::klog::cpu_tag`.
+/// Mirrors `azos_console::klog::cpu_tag`.
 pub mod klog {
     pub fn cpu_tag() -> u8 {
         0
     }
+
+    pub use super::timebase::stamp_flags;
+}
+
+/// The console's entry points behind `azos_records::log` (the suites that
+/// link the real record substrate write their lines through it): every line
+/// prints on the host and counts in `KPRINTLN_CALLS`.
+#[export_name = "azos_console_log"]
+pub fn console_log(_level: usize, _module: &'static str, args: core::fmt::Arguments<'_>, newline: bool) {
+    console_print(args, newline);
+}
+
+#[export_name = "azos_console_print"]
+pub fn console_print(args: core::fmt::Arguments<'_>, newline: bool) {
+    KPRINTLN_CALLS.with(|c| c.set(c.get() + 1));
+    if newline { println!("{args}") } else { print!("{args}") }
+}
+
+#[export_name = "azos_console_try_print"]
+pub fn console_try_print(args: core::fmt::Arguments<'_>) {
+    console_print(args, false);
+}
+
+#[export_name = "azos_console_bypass_for_halt"]
+pub fn console_bypass_for_halt() -> bool {
+    true
 }
 
 pub mod wcet {
@@ -240,7 +266,7 @@ pub mod pwm {
     pub fn pwm_held(_ch: u32) -> Option<u32> { None }
 }
 
-/// Mirrors `azos_drv_sys::timebase` — the ISA-neutral name the tree's
+/// Mirrors `azos_time` — the ISA-neutral name the tree's
 /// clock reads migrated to.
 ///
 /// **Delegates to this shim's own `clint::get_time`, deliberately.** The real
@@ -250,7 +276,7 @@ pub mod pwm {
 /// settable clock per test crate instead of a second one that could disagree
 /// with the first.
 pub mod timebase {
-    /// Mirrors `azos_drv_sys::timebase::TIMER_FREQ`, which re-exports the
+    /// Mirrors `azos_time::TIMER_FREQ`, which re-exports the
     /// same constant this shim already defines next door — one value, two
     /// names, so a test cannot read a different timebase than the code under
     /// test computes against.
@@ -261,19 +287,22 @@ pub mod timebase {
         super::clint::get_time()
     }
 
-    /// Mirrors `azos_drv_sys::timebase::stamp_flags`: the host clock is calibrated.
+    /// Mirrors `azos_console::klog::stamp_flags`: the host clock is calibrated.
     pub fn stamp_flags() -> u8 {
         0
     }
 
-    /// Mirrors `azos_drv_sys::timebase::vdso_ns`.
+    /// Mirrors `azos_time::vdso_ns`.
     pub const fn vdso_ns(ticks: u64) -> u64 {
         if ticks == 0 { 0 } else { azos_abi::time::ticks_to_ns(ticks, TIMER_FREQ) }
     }
 }
 
 /// The `azos_time` stand-in: the clock the shim already pins.
-pub use timebase::{now, TIMER_FREQ};
+pub use timebase::{now, vdso_ns, TIMER_FREQ};
+
+/// The `azos_wcet` stand-in.
+pub use wcet::read_cycles;
 
 /// `azos_drv_base`'s sensor class, verbatim: the sensor bus reads its streams.
 #[path = "../../../../../../crates/drivers/base/src/instances.rs"]

@@ -189,12 +189,12 @@ mod host {
             use core::sync::atomic::Ordering;
             if QUARANTINE.load(Ordering::Acquire) {
                 let n = LEAKED_REGIONS.fetch_add(1, Ordering::Relaxed) + 1;
-                azos_drv_sys::kwarn!("[USB] {} bytes kept from the dead controller ({} regions so far)", b.len(), n);
+                azos_records::kwarn!("[USB] {} bytes kept from the dead controller ({} regions so far)", b.len(), n);
                 return;
             }
             let pa = azos_mm::addr::virt_to_phys(b.cpu() as usize) as u64;
             if let Err(e) = azos_dma::unmap_and_free(self.domain, &Pmm, pa, azos_dma::DmaAddr(b.bus()), b.len()) {
-                azos_drv_sys::kerr!("[USB] {} bytes at {:#x} stay allocated, the unmap failed: {:?}", b.len(), pa, e);
+                azos_records::kerr!("[USB] {} bytes at {:#x} stay allocated, the unmap failed: {:?}", b.len(), pa, e);
             }
         }
 
@@ -240,7 +240,7 @@ mod host {
 
     impl Clock for KClock {
         fn now_us(&self) -> u64 {
-            azos_drv_sys::timebase::now().saturating_mul(1_000_000) / azos_drv_sys::timebase::TIMER_FREQ
+            azos_time::now().saturating_mul(1_000_000) / azos_time::TIMER_FREQ
         }
         fn delay_us(&self, us: u32) {
             if us >= 1_000 {
@@ -404,7 +404,7 @@ mod host {
         let usb = match started {
             Ok(u) => u,
             Err(e) => {
-                azos_drv_sys::kwarn!("[USB] {}: the controller did not start: {:?}", what, e);
+                azos_records::kwarn!("[USB] {}: the controller did not start: {:?}", what, e);
                 return Err(());
             }
         };
@@ -461,10 +461,10 @@ mod host {
         dma_mask: u64,
     ) -> Result<(), ()> {
         let bars = azos_drv_virtio::virtio::pci::msix_selftest::map_bars(cfg, f, window).map_err(|e| {
-            azos_drv_sys::kwarn!("[USB] xHCI {}: BARs not mapped: {:?}", f.bdf, e);
+            azos_records::kwarn!("[USB] xHCI {}: BARs not mapped: {:?}", f.bdf, e);
         })?;
         if bars[0] == 0 {
-            azos_drv_sys::kwarn!("[USB] xHCI {}: BAR 0 is not a memory window", f.bdf);
+            azos_records::kwarn!("[USB] xHCI {}: BAR 0 is not a memory window", f.bdf);
             return Err(());
         }
         let rid = (f.bdf.bus as u32) << 8 | (f.bdf.device as u32) << 3 | f.bdf.function as u32;
@@ -522,7 +522,7 @@ mod host {
                 return Err(ProbeError::Failed);
             }
             if dev.size < azos_usb::dwc3::MIN_WINDOW {
-                azos_drv_sys::kwarn!("[USB] {}: the snps,dwc3 window is too small for its global registers", dev.name.as_str());
+                azos_records::kwarn!("[USB] {}: the snps,dwc3 window is too small for its global registers", dev.name.as_str());
                 return Err(ProbeError::Failed);
             }
         }
@@ -551,7 +551,7 @@ mod host {
             return Err(ProbeError::Failed);
         }
         if dev.size < azos_usb::dwc2::MIN_WINDOW {
-            azos_drv_sys::kwarn!("[USB] {}: the DWC2 window is too small for its host registers", dev.name.as_str());
+            azos_records::kwarn!("[USB] {}: the DWC2 window is too small for its host registers", dev.name.as_str());
             return Err(ProbeError::Failed);
         }
         if !map_dt_window(dev) {
@@ -608,18 +608,18 @@ mod host {
         })
         .unwrap_or(true);
         if !ok {
-            azos_drv_sys::kwarn!("[USB] {}: its power-domains cannot be read", what);
+            azos_records::kwarn!("[USB] {}: its power-domains cannot be read", what);
             return false;
         }
         for &id in &domains[..n] {
             let Some(device) = azos_firmware::power_device_for_domain(id) else {
-                azos_drv_sys::kwarn!("[USB] {}: firmware power domain {} has no device this kernel knows", what, id);
+                azos_records::kwarn!("[USB] {}: firmware power domain {} has no device this kernel knows", what, id);
                 return false;
             };
             match crate::entry::aarch64::ext::rpi_mbox::power_on(&root[..root_len], device) {
                 Ok(()) => kprintln!("[USB] {}: firmware power domain {} (device {}) on", what, id, device),
                 Err(e) => {
-                    azos_drv_sys::kwarn!("[USB] {}: the firmware did not power domain {} (device {}): {:?}", what, id, device, e);
+                    azos_records::kwarn!("[USB] {}: the firmware did not power domain {} (device {}): {:?}", what, id, device, e);
                     return false;
                 }
             }
@@ -662,7 +662,7 @@ mod host {
             // Once, before the boot seals the hooks: it does nothing until a
             // serial function is bound to the console.
             #[cfg(feature = "usb-cdc-console")]
-            azos_drv_sys::uart::set_console_tee(super::console::tee);
+            azos_console::uart::set_console_tee(super::console::tee);
         }
         #[cfg(feature = "usb-smsc95xx")]
         {
@@ -716,7 +716,7 @@ mod host {
         #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc"))]
         {
             let ticks = azos_syscall::sleep::ms_to_ticks(nap_ms());
-            if crate::boot::blk_block_until(azos_drv_sys::timebase::now().saturating_add(ticks)) {
+            if crate::boot::blk_block_until(azos_time::now().saturating_add(ticks)) {
                 return;
             }
         }
@@ -769,7 +769,7 @@ mod host {
                 return;
             }
             Some(Err(())) => {
-                azos_drv_sys::kwarn!("[ORDERLY] usb volume: eject FAILED (the stick may be left dirty)");
+                azos_records::kwarn!("[ORDERLY] usb volume: eject FAILED (the stick may be left dirty)");
                 return;
             }
             None => {}
@@ -780,7 +780,7 @@ mod host {
         }
         match disk.flush(azos_devif::block::OWNER_KERNEL) {
             Ok(()) => crate::kprintln!("[ORDERLY] usb disk: synchronize cache ok"),
-            Err(e) => azos_drv_sys::kwarn!("[ORDERLY] usb disk: synchronize cache FAILED ({:?})", e),
+            Err(e) => azos_records::kwarn!("[ORDERLY] usb disk: synchronize cache FAILED ({:?})", e),
         }
     }
 
@@ -868,7 +868,7 @@ mod host {
                     // Until the `usb` task notes something; the re-check
                     // after listing keeps a note made just before from
                     // being slept through.
-                    let until = azos_drv_sys::timebase::now()
+                    let until = azos_time::now()
                         .saturating_add(azos_syscall::sleep::ms_to_ticks(60_000));
                     WAITER.park(tid, || PENDING.load(Ordering::SeqCst) != 0, || crate::boot::blk_block_until(until));
                 }
@@ -946,7 +946,7 @@ mod host {
         match turn {
             SerialEvent::Up => {
                 let Some(port) = plug_line(line) else {
-                    azos_drv_sys::kwarn!("[USB-CDC] a serial function is up, but the Uart table has no port for it");
+                    azos_records::kwarn!("[USB-CDC] a serial function is up, but the Uart table has no port for it");
                     return;
                 };
                 SERIAL_PORT.store(port, core::sync::atomic::Ordering::Release);
@@ -982,7 +982,7 @@ mod host {
             kprintln!("[USB-CDC] console on uart.{} ({} baud)", port, azos_limits::USB_CDC_CONSOLE_BAUD);
         } else {
             super::console::unbind();
-            azos_drv_sys::kwarn!("[USB-CDC] console not put on uart.{}: attach answered {}", port, r.code);
+            azos_records::kwarn!("[USB-CDC] console not put on uart.{}: attach answered {}", port, r.code);
         }
     }
 
@@ -997,12 +997,12 @@ mod host {
             NicEvent::Up => {
                 let mac = nic.mac();
                 if NIC_HOLDER.compare_exchange(0, who, Ordering::AcqRel, Ordering::Acquire).is_err() {
-                    azos_drv_sys::kwarn!("[USB-NET] a network function is up, but another holds the USB NIC");
+                    azos_records::kwarn!("[USB-NET] a network function is up, but another holds the USB NIC");
                     return;
                 }
                 let Some(n) = azos_drv_net::net_queue::register_usb(nic) else {
                     NIC_HOLDER.store(0, Ordering::Release);
-                    azos_drv_sys::kwarn!("[USB-NET] a network function is up, but the NIC table has no number for it");
+                    azos_records::kwarn!("[USB-NET] a network function is up, but the NIC table has no number for it");
                     return;
                 };
                 kprintln!(
@@ -1054,7 +1054,7 @@ mod host {
             m[0] = (m[0] & !1) | 2;
             return m;
         }
-        azos_drv_sys::kwarn!("[USB-NET] no MAC address for the LAN95xx and no entropy: a fixed local one");
+        azos_records::kwarn!("[USB-NET] no MAC address for the LAN95xx and no entropy: a fixed local one");
         [0x02, 0x41, 0x7a, 0x4f, 0x53, 0x95]
     }
 
@@ -1066,7 +1066,7 @@ mod host {
     fn dhcp_task(_arg: usize) {
         kprintln!("[USB-NET] running DHCP on the new interface");
         if !azos_net::dhcp::dhcp_start(azos_sched::task_yield) {
-            azos_drv_sys::kwarn!("[USB-NET] DHCP failed: the interface keeps its static configuration");
+            azos_records::kwarn!("[USB-NET] DHCP failed: the interface keeps its static configuration");
         }
     }
 
@@ -1111,7 +1111,7 @@ mod host {
                 (CamState::Ready, Some(c), Some(m)) => kprintln!(
                     "[UVC] {:?} {}x{} at {} fps, {:?}: ready",
                     c.pixels, c.width, c.height, c.fps(), m),
-                (CamState::Failed(f), _, _) => azos_drv_sys::kwarn!("[UVC] camera failed: {:?}", f),
+                (CamState::Failed(f), _, _) => azos_records::kwarn!("[UVC] camera failed: {:?}", f),
                 (CamState::Streaming, _, _) => kprintln!("[UVC] streaming"),
                 (CamState::Idle, _, _) => kprintln!(
                     "[UVC] camera removed: {} frames, {} dropped, {} intervals lost, {} declined",
@@ -1131,7 +1131,7 @@ mod host {
     /// nanoseconds, as the CSI path's.
     #[cfg(feature = "usb-uvc")]
     fn camera_stamp() -> u64 {
-        azos_drv_sys::timebase::vdso_ns(azos_drv_sys::timebase::now())
+        azos_time::vdso_ns(azos_time::now())
     }
 
     /// A USB camera is the frame source: the CSI capture task stands down.

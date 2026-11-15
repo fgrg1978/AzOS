@@ -17,6 +17,7 @@ azos_common    = { workspace = true }
 azos_devif     = { workspace = true }
 azos_drv_api   = { workspace = true }
 azos_drv_block = { workspace = true }
-azos_drv_sys   = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
 azos_sync      = { workspace = true }
 azos_usb       = { workspace = true }

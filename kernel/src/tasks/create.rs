@@ -434,7 +434,7 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     {
         let cut = azos_config::cfg_truncated_count();
         if cut > 0 {
-            azos_drv_sys::kwarn!("[CONFIG] WARNING: {} value(s) in CONFIG.INI exceeded {} \
+            azos_records::kwarn!("[CONFIG] WARNING: {} value(s) in CONFIG.INI exceeded {} \
                        bytes and were truncated — the running config is NOT \
                        what is on disk", cut, azos_config::MAX_VAL);
         }
@@ -443,7 +443,7 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
         // reads as "none configured" rather than "your file did not fit".
         let dropped = azos_config::cfg_dropped_count();
         if dropped > 0 {
-            azos_drv_sys::kwarn!("[CONFIG] WARNING: {} line(s) in CONFIG.INI did not fit \
+            azos_records::kwarn!("[CONFIG] WARNING: {} line(s) in CONFIG.INI did not fit \
                        in {} entries and were dropped — the running config is \
                        NOT what is on disk", dropped, azos_config::MAX_ENTRIES);
         }

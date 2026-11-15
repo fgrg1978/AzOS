@@ -66,7 +66,7 @@ use super::{mmio_read, mmio_write, probe, reset_confirmed, unmap_all, virtq_init
 use azos_dma::Direction;
 use azos_drv_api::block::{Claim, DeviceWait, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, StallClock, HW_TAGS_MAX, STALL_GAP_US, STALL_SAY_EVERY_US};
 use azos_drv_api::recovery::{Class, Recovery, Verdict};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_sync::kmutex::Mutex;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -276,14 +276,14 @@ pub fn report_once(lock: &Mutex<()>, f: ReportFlags<'_>, dead: bool, checked: im
 /// stall, at most once per `STALL_SAY_EVERY_US`. Returns the timebase tick it
 /// read.
 fn watch() -> u64 {
-    let now = azos_drv_sys::timebase::now();
-    let ticks = |us: u64| us * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000;
+    let now = azos_time::now();
+    let ticks = |us: u64| us * azos_time::TIMER_FREQ / 1_000_000;
     // Gate canary `blk-stall-canary`: no gap is a stall, the budget is wall-clock.
     let gap = if cfg!(feature = "blk-stall-canary") { u64::MAX } else { ticks(STALL_GAP_US) };
     if let Some(n) = STALL.look(now, gap, ticks(STALL_SAY_EVERY_US), waiting_on_device()) {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[VIRTIO-BLK] guest did not run for {} ms: command budgets extended by that time ({} more since the last line)",
-            n.ticks * 1000 / azos_drv_sys::timebase::TIMER_FREQ, n.held);
+            n.ticks * 1000 / azos_time::TIMER_FREQ, n.held);
     }
     now
 }
@@ -439,13 +439,13 @@ pub fn irq(line: u32) -> Option<bool> {
 
 /// Timebase ticks of `ns` nanoseconds.
 fn ns_to_ticks(ns: u64) -> u64 {
-    let f = azos_drv_sys::timebase::TIMER_FREQ;
+    let f = azos_time::TIMER_FREQ;
     (ns / 1_000_000_000).saturating_mul(f).saturating_add((ns % 1_000_000_000) * f / 1_000_000_000)
 }
 
 /// Timebase tick `us` microseconds from now.
 fn deadline_after_us(us: u64) -> u64 {
-    azos_drv_sys::timebase::now().saturating_add(us * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000)
+    azos_time::now().saturating_add(us * azos_time::TIMER_FREQ / 1_000_000)
 }
 
 /// `blk-wait-probe` (the `lat-fat` smoke): waits for a completion, and those
@@ -542,7 +542,7 @@ pub fn init_at(base: usize) -> Result<(), ()> {
     // init would re-arm that same device (DRIVER_OK) while the latch still
     // blocks all I/O -- an inconsistent half-alive state. Refuse instead.
     if RECOVERY.dead() {
-        azos_drv_sys::kerr!("[VIRTIO-BLK] init refused: driver latched dead after timeout");
+        azos_records::kerr!("[VIRTIO-BLK] init refused: driver latched dead after timeout");
         return Err(());
     }
     // One device: a second init would leak the ring pages (the PMM cannot
@@ -585,7 +585,7 @@ pub fn init_at(base: usize) -> Result<(), ()> {
 
     unsafe {
         let (offered, accepted) = negotiate(&mut dev.vdev).map_err(|_| {
-            azos_drv_sys::kerr!("[VIRTIO-BLK] Failed to initialize VirtIO device");
+            azos_records::kerr!("[VIRTIO-BLK] Failed to initialize VirtIO device");
         })?;
 
         // Read capacity from device config (offset 0 = uint64 capacity in sectors)
@@ -638,18 +638,18 @@ pub fn init_at(base: usize) -> Result<(), ()> {
         let dma = dev.dma;
         dev.hdr_bus = dma.map(
             (&raw const BLK_REQ_HDR) as *const u8, SLOTS * HDR_STRIDE as usize, Direction::ToDevice)
-            .map_err(|_| azos_drv_sys::kerr!("[VIRTIO-BLK] request headers not mappable"))?;
+            .map_err(|_| azos_records::kerr!("[VIRTIO-BLK] request headers not mappable"))?;
         dev.status_bus = dma.map(
             (&raw const BLK_STATUS) as *const u8, SLOTS * STATUS_STRIDE as usize, Direction::FromDevice)
-            .map_err(|_| azos_drv_sys::kerr!("[VIRTIO-BLK] status bytes not mappable"))?;
+            .map_err(|_| azos_records::kerr!("[VIRTIO-BLK] status bytes not mappable"))?;
         dev.buf_bus = dma.map(
             (&raw const BLK_DMA_BUF) as *const u8, SLOTS * BUF_STRIDE as usize, Direction::Bidirectional)
-            .map_err(|_| azos_drv_sys::kerr!("[VIRTIO-BLK] staging buffers not mappable"))?;
+            .map_err(|_| azos_records::kerr!("[VIRTIO-BLK] staging buffers not mappable"))?;
 
         // The request queues (queue indices 0..queues).
         for q in 0..dev.queues {
             virtq_init(&mut dev.vdev, q as u32, &mut (*(&raw mut VQS))[q], &dma).map_err(|_| {
-                azos_drv_sys::kerr!("[VIRTIO-BLK] Failed to initialize queue {}", q);
+                azos_records::kerr!("[VIRTIO-BLK] Failed to initialize queue {}", q);
             })?;
         }
         dma.enable()?;
@@ -671,8 +671,8 @@ const PARK_CLAIM_WAIT_US: u64 = 10_000;
 /// Sleep about a millisecond (spin where the caller cannot block), not past
 /// `until` (timebase ticks).
 fn pause(until: u64) {
-    let step = azos_drv_sys::timebase::now()
-        .saturating_add((azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1))
+    let step = azos_time::now()
+        .saturating_add((azos_time::TIMER_FREQ / 1000).max(1))
         .min(until);
     if !BLOCK_FN.get().is_some_and(|f| f(step)) {
         core::hint::spin_loop();
@@ -707,7 +707,7 @@ pub fn park(base: usize) -> Result<(), ()> {
         (0..dev.slots).any(|t| busy & (1 << t) != 0 && !SLOT_INFLIGHT[t].load(Ordering::Acquire))
     };
     let until = deadline_after_us(PARK_CLAIM_WAIT_US);
-    while claimed_unstarted() && azos_drv_sys::timebase::now() < until {
+    while claimed_unstarted() && azos_time::now() < until {
         pause(until);
     }
     {
@@ -726,14 +726,14 @@ pub fn park(base: usize) -> Result<(), ()> {
                 // SAFETY: `QLOCK[q]` is held.
                 unsafe { drain(q) };
             }
-            if !(0..dev.slots).any(in_device) || azos_drv_sys::timebase::now() >= until {
+            if !(0..dev.slots).any(in_device) || azos_time::now() >= until {
                 break;
             }
             pause(until);
         }
     }
     let until = deadline_after_us(2 * RESET_WAIT_US);
-    while RECOVERY.resetting() && azos_drv_sys::timebase::now() < until {
+    while RECOVERY.resetting() && azos_time::now() < until {
         pause(until);
     }
     if RECOVERY.resetting() {
@@ -803,7 +803,7 @@ pub fn release(base: usize) -> Result<(), ()> {
     PARKED.store(0, Ordering::Release);
     RELEASED.store(base, Ordering::Release);
     if r == Release::Partial {
-        azos_drv_sys::kerr!("[VIRTIO-BLK] device at {:#x}: its DMA domain refused an unmap; some memory may still be reachable", base);
+        azos_records::kerr!("[VIRTIO-BLK] device at {:#x}: its DMA domain refused an unmap; some memory may still be reachable", base);
         return Err(());
     }
     kprintln!("[VIRTIO-BLK] device at {:#x} let go: its memory is out of its DMA domain", base);
@@ -889,7 +889,7 @@ fn latch_dead(reason: &str, latched: bool) {
     // SAFETY: the transport base was set in bring-up, before `READY`.
     unsafe { mmio_write((*(&raw const BLK_DEV)).vdev.base, VIRTIO_MMIO_STATUS, 0) };
     READY.store(false, Ordering::Release);
-    azos_drv_sys::kerr!("[VIRTIO-BLK] Error: {} - device reset, block I/O disabled", reason);
+    azos_records::kerr!("[VIRTIO-BLK] Error: {} - device reset, block I/O disabled", reason);
 }
 
 /// Commands in `late` (a slot bitmap, every one in the device) ran out of
@@ -913,14 +913,14 @@ fn timed_out(late: u32, now: u64) {
     let sector = unsafe { core::ptr::read_volatile(&raw const BLK_REQ_HDR[first].0.sector) };
     let budget = proto::budget_us(SLOT_OP[first].load(Ordering::Relaxed));
     let waited_ms = budget / 1000 + now.saturating_sub(SLOT_DEADLINE[first].load(Ordering::Relaxed))
-        * 1000 / azos_drv_sys::timebase::TIMER_FREQ;
+        * 1000 / azos_time::TIMER_FREQ;
     let verdict = RECOVERY.timed_out(sector, waited_ms);
     // The verdict is taken under the lock (a `park` clears READY under it and
     // then waits for a reset in progress); the reset wait is not.
     drop(guard);
     match verdict {
         Verdict::Reset => {
-            azos_drv_sys::kerr!("[VIRTIO-BLK] request timeout at sector {}: resetting the device", sector);
+            azos_records::kerr!("[VIRTIO-BLK] request timeout at sector {}: resetting the device", sector);
             // SAFETY: the transport base was set in bring-up.
             let base = unsafe { (*(&raw const BLK_DEV)).vdev.base };
             // SAFETY: as above; status 0 resets the device.
@@ -930,10 +930,10 @@ fn timed_out(late: u32, now: u64) {
                 // SAFETY: as above.
                 unsafe { mmio_write(base, VIRTIO_MMIO_STATUS, 0) };
                 READY.store(false, Ordering::Release);
-                azos_drv_sys::kerr!("[VIRTIO-BLK] Error: {} - block I/O disabled",
+                azos_records::kerr!("[VIRTIO-BLK] Error: {} - block I/O disabled",
                     if stopped { "the reset device would not program again" } else { "the device did not confirm its reset" });
             } else {
-                azos_drv_sys::kprintln!("[VIRTIO-BLK] device reset and programmed again: block I/O resumed");
+                azos_records::kprintln!("[VIRTIO-BLK] device reset and programmed again: block I/O resumed");
             }
             RECOVERY.reset_done(ok, sector, waited_ms);
             if !ok {
@@ -974,7 +974,7 @@ fn reprogram(dev: &BlkDev, late: u32) -> bool {
     unsafe {
         let Ok((_, accepted)) = negotiate(&mut vdev) else { return false };
         if accepted != dev.accepted || read_config64(&vdev, 0) != dev.capacity {
-            azos_drv_sys::kerr!("[VIRTIO-BLK] the reset device offers other features or another size");
+            azos_records::kerr!("[VIRTIO-BLK] the reset device offers other features or another size");
             return false;
         }
         for q in 0..dev.queues {
@@ -1043,15 +1043,15 @@ static DISCARD_ANSWERED: AtomicBool = AtomicBool::new(false);
 fn hw_status(op: u8, st: u8) -> HwStatus {
     let s = proto::status_of(op == OP_DATA, st);
     if s == HwStatus::Io {
-        azos_drv_sys::kerr!("[VIRTIO-BLK] Error: status {}", st);
+        azos_records::kerr!("[VIRTIO-BLK] Error: status {}", st);
     }
     // The first discard's answer, once: a device that refuses the command
     // switches the file system's discard off without a word otherwise.
     if op == OP_DISCARD && s != HwStatus::Io && !DISCARD_ANSWERED.swap(true, Ordering::Relaxed) {
         if s == HwStatus::Ok {
-            azos_drv_sys::kprintln!("[VIRTIO-BLK] discard: the device took the first one");
+            azos_records::kprintln!("[VIRTIO-BLK] discard: the device took the first one");
         } else {
-            azos_drv_sys::kwarn!("[VIRTIO-BLK] discard: the device refused the first one (status {})", st);
+            azos_records::kwarn!("[VIRTIO-BLK] discard: the device refused the first one (status {})", st);
         }
     }
     s

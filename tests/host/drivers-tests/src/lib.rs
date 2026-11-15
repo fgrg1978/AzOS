@@ -19,14 +19,15 @@
 //! root rather than a separate shim crate: `crate::clint::TIMER_FREQ` inside
 //! the driver becomes `crate::clint::TIMER_FREQ` here, and the real module
 //! never has to change. A driver that names a module of ANOTHER driver class
-//! crate (`azos_drv_irqchip::clint::TIMER_FREQ`, `azos_drv_sys::kprintln!`)
+//! crate (`azos_drv_irqchip::clint::TIMER_FREQ`, `azos_records::kprintln!`)
 //! reaches the same root stand-ins through the `extern crate self` aliases
 //! below, one per class crate the pulled files name.
 
 
 extern crate self as azos_drv_base;
 extern crate self as azos_drv_irqchip;
-extern crate self as azos_drv_sys;
+extern crate self as azos_records;
+extern crate self as azos_console;
 extern crate self as azos_time;
 extern crate self as azos_drv_virtio;
 extern crate self as azos_drv_input;
@@ -92,7 +93,7 @@ pub mod clint {
 /// independent host clocks could disagree, and `blk.rs`'s wall-clock timeout
 /// would then expire against a different timebase than the one a test reads.
 pub mod timebase {
-    /// Mirrors `azos_drv_sys::timebase::TIMER_FREQ`, which re-exports the
+    /// Mirrors `azos_time::TIMER_FREQ`, which re-exports the
     /// same constant this shim already defines next door — one value, two
     /// names, so a test cannot read a different timebase than the code under
     /// test computes against.
@@ -110,7 +111,7 @@ pub mod timebase {
 
 /// The `azos_time` stand-in: the clock the shim already pins, and the real
 /// contract's deadline rounding over it.
-pub use timebase::{now, TIMER_FREQ};
+pub use timebase::{freq, now, TIMER_FREQ};
 
 #[path = "../../../../crates/core/time/src/source.rs"]
 pub mod time_source;
@@ -133,12 +134,12 @@ pub fn deadline_after_ns(ns: u64) -> u64 {
 }
 
 /// The kernel's `azos_drvkit::Irq` over a message-signalled vector
-/// (`azos_drv_sys::kit_irq`), the real file.
-#[path = "../../../../crates/drivers/sys/src/kit_irq.rs"]
+/// (`azos_drv_base::kit_irq`), the real file.
+#[path = "../../../../crates/drivers/base/src/kit_irq.rs"]
 pub mod kit_irq;
 
 /// Stand-in for the console RX ring's second producer, which
-/// `virtio/input.rs` and `azos_drv_input::ps2` feed key bytes (`azos_drv_sys::uart::rx_push`). The host
+/// `virtio/input.rs` and `azos_drv_input::ps2` feed key bytes (`azos_console::uart::rx_push`). The host
 /// has no UART; the keymap and config tests below do not reach the handler.
 pub mod uart {
     pub fn rx_push(_c: u8) -> bool { false }
@@ -153,7 +154,7 @@ macro_rules! kprintln {
     ($($arg:tt)*) => { println!($($arg)*) };
 }
 
-/// The leveled forms (`crates/drivers/sys/src/uart.rs`): every level prints
+/// The leveled forms (`crates/drivers/console/src/uart.rs`): every level prints
 /// on the host.
 #[macro_export]
 macro_rules! kerr {
@@ -416,12 +417,12 @@ mod nvme_route;
 mod nvme_route_tests;
 
 // The SBSA Generic Watchdog and the AMD FCH watchdog: the register logic
-// `azos_drv_sys::wdt` drives as found backends, over scripted registers.
+// `azos_wdt` drives as found backends, over scripted registers.
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/sys/src/wdt_sbsa.rs"]
+#[path = "../../../../crates/drivers/wdt/src/wdt_sbsa.rs"]
 mod wdt_sbsa;
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/sys/src/wdt_sp5100.rs"]
+#[path = "../../../../crates/drivers/wdt/src/wdt_sp5100.rs"]
 mod wdt_sp5100;
 #[cfg(test)]
 mod wdt_tests;
@@ -2824,7 +2825,7 @@ mod user_irq_tests {
 // that are not excluded by the protocol interleave — the only thing keeping
 // lines whole below is the protocol itself.
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/sys/src/console_defer.rs"]
+#[path = "../../../../crates/drivers/console/src/console_defer.rs"]
 mod console_defer;
 
 #[cfg(test)]
@@ -3699,7 +3700,7 @@ mod console_ownership {
 
 // ── ratelimit.rs: console report rate limit (LOGLEVEL) ─────────────
 #[allow(dead_code)] // only the test module calls it
-#[path = "../../../../crates/drivers/sys/src/ratelimit.rs"]
+#[path = "../../../../crates/drivers/console/src/ratelimit.rs"]
 mod ratelimit;
 
 #[cfg(test)]
@@ -3861,7 +3862,7 @@ mod timer_arm_tests {
 
 // The one owner of console input. Real code, pulled in.
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/sys/src/console_rx.rs"]
+#[path = "../../../../crates/drivers/console/src/console_rx.rs"]
 mod console_rx;
 
 #[cfg(test)]
@@ -4041,7 +4042,7 @@ mod buzzer_chip {
 
 // ── ADS1115 pipelined read ────────────────────────────────────
 //
-// `rangefinder.rs` on a real board (this crate stands in for `azos_drv_sys`, with
+// `rangefinder.rs` on a real board (this crate stands in for `azos_drv_base`, with
 // `ON_QEMU` false): there is no driver, so it refuses, serves nothing and leaves a
 // record of the refusal.
 pub const ON_QEMU: bool = false;
@@ -6387,7 +6388,7 @@ mod window_tests {
 // `log` read with: the real file, pulled in, so a reader cannot drift from the
 // writer. It names nothing but `core`.
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/sys/src/klog/wire.rs"]
+#[path = "../../../../crates/drivers/console/src/klog/wire.rs"]
 mod klog_wire;
 
 #[cfg(test)]

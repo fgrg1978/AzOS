@@ -27,7 +27,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use azos_devif::{IdlError, IdlResult, MsgDesc, Transport};
-use azos_drv_sys::{kprintln, kwarn};
+use azos_records::{kprintln, kwarn};
 use azos_fs::endpoint::{EndpointFs, Link, REGION_BYTES};
 use azos_ipc::memobj::{memobj_create_kernel, MemPerms, MemSpec};
 use azos_syscall::kcall::{self, KernelEndpoint};

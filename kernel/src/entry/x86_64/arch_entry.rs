@@ -145,7 +145,7 @@ impl ArchEntry for Entry {
     /// The vDSO clock: tick count and the clock (TIMER_FREQ) in ms.
     fn vdso_clock(&self) -> Option<(u64, u64)> {
         let hz = azos_arch::timer::TICK_HZ;
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         if now != 0 && hz >= 1000 {
             Some((crate::entry::x86_64::irq::TICK_COUNT.load(core::sync::atomic::Ordering::Relaxed), now / (hz / 1000)))
         } else {

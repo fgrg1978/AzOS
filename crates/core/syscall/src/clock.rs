@@ -42,7 +42,7 @@ use azos_abi::time::ClockId;
 use azos_decision::{Rule, Verdict as Decision};
 use azos_devif::clock::{FILTERED, SLEWED, STATE_SEEDED, STATE_SYNCED, STATE_UNSET, STEPPED};
 use azos_devif::{outcome, ClockStatus, Out};
-use azos_drv_sys::clockdisc::{self, Discipline, Params, State, Verdict};
+use azos_time::clockdisc::{self, Discipline, Params, State, Verdict};
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -116,7 +116,7 @@ pub fn __clock_reset_for_tests() {
 
 /// Monotonic nanoseconds, the clock the discipline and the SNTP exchange share.
 fn mono_ns() -> u64 {
-    azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ)
+    azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)
 }
 
 /// The `[clock]` row's TAI-UTC table, `(utc_secs, tai_offset)` oldest first.
@@ -206,7 +206,7 @@ fn persist_wall() {
     let Some(host) = rtc() else { return };
     let wall = mono_ns().saturating_add(azos_mm::vdso::clock_offsets().real);
     if let Err(e) = host.set(wall / 1_000_000_000, 0) {
-        azos_drv_sys::kwarn!("[RTC] the wall clock was not written back: {:?}", e);
+        azos_records::kwarn!("[RTC] the wall clock was not written back: {:?}", e);
     }
 }
 
