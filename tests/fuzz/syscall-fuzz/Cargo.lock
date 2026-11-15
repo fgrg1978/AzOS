@@ -39,12 +39,43 @@ name = "azos_abi"
 version = "1.0.0"
 
 [[package]]
+name = "azos_arch"
+version = "0.1.0"
+dependencies = [
+ "azos_arch_aarch64",
+ "azos_arch_riscv64",
+ "azos_arch_x86_64",
+]
+
+[[package]]
+name = "azos_arch_aarch64"
+version = "0.1.0"
+dependencies = [
+ "azos_arch_api",
+ "azos_common",
+ "azos_limits",
+ "azos_percpu",
+ "bitflags",
+]
+
+[[package]]
 name = "azos_arch_api"
 version = "0.1.0"
 dependencies = [
  "azos_common",
  "azos_limits",
  "azos_percpu",
+]
+
+[[package]]
+name = "azos_arch_riscv64"
+version = "0.1.0"
+dependencies = [
+ "azos_arch_api",
+ "azos_common",
+ "azos_limits",
+ "azos_percpu",
+ "bitflags",
 ]
 
 [[package]]
@@ -168,8 +199,13 @@ name = "azos_hwbus"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+ "azos_hwbus_match",
  "azos_limits",
 ]
+
+[[package]]
+name = "azos_hwbus_match"
+version = "0.1.0"
 
 [[package]]
 name = "azos_idl"
@@ -219,6 +255,9 @@ dependencies = [
 [[package]]
 name = "azos_rings"
 version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
 
 [[package]]
 name = "azos_safety_list"
@@ -263,9 +302,11 @@ dependencies = [
  "cap_test_sched",
  "cap_test_sync",
  "syscall_test_arch",
+ "syscall_test_caps",
  "syscall_test_drivers",
  "syscall_test_ipc",
  "syscall_test_ipc_sched",
+ "syscall_test_irq",
  "syscall_test_mm",
  "syscall_test_net",
  "syscall_test_robot",
@@ -280,7 +321,7 @@ dependencies = [
  "azos_abi",
  "azos_crypto",
  "azos_decision",
- "azos_hwbus",
+ "azos_hwbus_match",
  "azos_limits",
  "azos_rings",
  "azos_safety_list",
@@ -291,7 +332,8 @@ name = "azos_trace"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
- "azos_arch_x86_64",
+ "azos_arch",
+ "azos_arch_api",
  "azos_limits",
  "azos_percpu",
  "azos_rings",
@@ -334,6 +376,7 @@ dependencies = [
 name = "cap_test_sync"
 version = "0.1.0"
 dependencies = [
+ "azos_common",
  "azos_limits",
 ]
 
@@ -670,6 +713,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "syscall_test_caps"
+version = "0.1.0"
+dependencies = [
+ "syscall_test_ipc",
+ "syscall_test_sched",
+]
+
+[[package]]
 name = "syscall_test_drivers"
 version = "0.1.0"
 dependencies = [
@@ -701,6 +752,7 @@ dependencies = [
  "syscall_test_arch",
  "syscall_test_ipc_drivers",
  "syscall_test_ipc_sched",
+ "syscall_test_irq",
  "syscall_test_mm",
  "wcet-macro",
 ]
@@ -718,6 +770,14 @@ version = "0.1.0"
 dependencies = [
  "cap_test_sched",
  "syscall_test_sched",
+]
+
+[[package]]
+name = "syscall_test_irq"
+version = "0.1.0"
+dependencies = [
+ "azos_decision",
+ "cap_test_sync",
 ]
 
 [[package]]

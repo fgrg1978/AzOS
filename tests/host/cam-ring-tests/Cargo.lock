@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "azos_abi"
+version = "1.0.0"
+
+[[package]]
 name = "azos_cam_ring"
 version = "0.1.0"
 dependencies = [
@@ -19,3 +23,6 @@ dependencies = [
 [[package]]
 name = "azos_rings"
 version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]

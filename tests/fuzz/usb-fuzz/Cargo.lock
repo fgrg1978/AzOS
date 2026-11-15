@@ -33,8 +33,6 @@ version = "0.1.0"
 dependencies = [
  "azos_common",
  "azos_limits",
- "azos_records",
- "azos_seclog",
 ]
 
 [[package]]
@@ -62,12 +60,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_drvkit"
+version = "0.1.0"
+
+[[package]]
 name = "azos_hwbus"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+ "azos_hwbus_match",
  "azos_limits",
 ]
+
+[[package]]
+name = "azos_hwbus_match"
+version = "0.1.0"
 
 [[package]]
 name = "azos_idl"
@@ -99,30 +106,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "azos_records"
-version = "0.1.0"
-dependencies = [
- "azos_limits",
- "azos_rings",
- "azos_seclog",
-]
-
-[[package]]
 name = "azos_rings"
 version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
 
 [[package]]
 name = "azos_scsi"
 version = "0.1.0"
 dependencies = [
  "azos_drv_api",
-]
-
-[[package]]
-name = "azos_seclog"
-version = "0.1.0"
-dependencies = [
- "azos_rings",
 ]
 
 [[package]]
@@ -134,6 +128,7 @@ dependencies = [
  "azos_devif",
  "azos_dma",
  "azos_drv_api",
+ "azos_drvkit",
  "azos_idl",
  "azos_inspect",
  "azos_limits",
@@ -155,6 +150,7 @@ version = "0.1.0"
 dependencies = [
  "azos_devif",
  "azos_drv_api",
+ "azos_drvkit",
  "azos_hwbus",
  "azos_idl",
  "azos_inspect",
