@@ -12,3 +12,18 @@
 #
 # The report lists commits that touch a boundary file and are not fully covered by rows here.
 # It does not fail the gate; `--enforce` makes it do so.
+c4ddb6cf57c4	*	Fernando Rodriguez	2026-11-15
+cf297d24d094	*	Fernando Rodriguez	2026-11-15
+3bdf1dfd4d48	*	Fernando Rodriguez	2026-11-15
+e42de151dcf1	*	coordinator (moves, renames and docs; behaviour unchanged)	2026-11-15
+7dedec15e7e3	*	coordinator (moves, renames and docs; behaviour unchanged)	2026-11-15
+ed1bd47b0037	*	coordinator (moves, renames and docs; behaviour unchanged)	2026-11-15
+0ea84e51ba11	*	coordinator (moves, renames and docs; behaviour unchanged)	2026-11-15
+af104d9071bd	*	coordinator (moves, renames and docs; behaviour unchanged)	2026-11-15
+4d7b9f89357a	*	coordinator (moves, renames and docs; behaviour unchanged)	2026-11-15
+abb373499ea9	*	coordinator (moves, renames and docs; behaviour unchanged)	2026-11-15
+76124cb27ca1	*	coordinator (moves, renames and docs; behaviour unchanged)	2026-11-15
+9b86b47515fb	*	coordinator (moves, renames and docs; behaviour unchanged)	2026-11-15
+5490978a9dbe	*	coordinator (moves, renames and docs; behaviour unchanged)	2026-11-15
+b52e9daa2852	*	coordinator (moves, renames and docs; behaviour unchanged)	2026-11-15
+a4df3ad60f4b	*	coordinator (moves, renames and docs; behaviour unchanged)	2026-11-15
