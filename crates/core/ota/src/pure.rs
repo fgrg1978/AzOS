@@ -34,8 +34,10 @@ use crate::update::{
 /// Magic bytes identifying an OTA transfer: "ROTA".
 pub const OTA_MAGIC: [u8; 4] = *b"ROTA";
 
-/// Current header format version.
+/// Current header format version: its major.
 pub const OTA_HEADER_VERSION: u32 = 1;
+/// The header format's minor: the additions since its major.
+pub const OTA_HEADER_MINOR: u32 = 0;
 
 /// Size of the OTA on-wire header in bytes.
 pub const OTA_HEADER_SIZE: usize = 24;
@@ -1563,8 +1565,10 @@ fn parse_u32_simple(s: &[u8]) -> u32 {
 
 /// "AZDL": AzOS delta.
 pub const DELTA_MAGIC: [u8; 4] = *b"AZDL";
-/// The delta format this build reads.
+/// The delta format this build reads: its major.
 pub const DELTA_FORMAT: u16 = 1;
+/// The delta format's minor: the additions since its major.
+pub const DELTA_FORMAT_MINOR: u16 = 0;
 /// Bytes of the delta head.
 pub const DELTA_HEAD_LEN: usize = 80;
 /// Bytes of a COPY op: tag, source offset, length.

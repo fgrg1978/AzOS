@@ -75,8 +75,8 @@ without one the call is refused with `-EACCES`.
 
 ### 3.1 The request block
 
-`SpawnReq` is a little-endian `repr(C)` structure of 192 bytes (major 5,
-minor 0), starting with the version header (`azos_abi::version`).
+`SpawnReq` is a little-endian `repr(C)` structure of 192 bytes (version 1.0),
+starting with the version header (`azos_abi::version`).
 
 | Field | Meaning | Limit |
 |---|---|---|
@@ -144,7 +144,7 @@ Before the child runs, the kernel writes a `StartupBlock` and the argument,
 environment and directory strings at the top of its user stack, and passes the
 block's address in the **second argument register** (`a1` on riscv64, `x1` on
 aarch64, `rsi` on x86_64); the first register is zeroed by the spawn hand-off.
-The block is 128 bytes, begins with the version header (major 3) and the
+The block is 128 bytes, begins with the version header (1.0) and the
 magic `"KSB2"`, and carries up to eight
 `RoleEntry` slots (`role`, `shape`, `handle`): the roles lent, in lend-list
 order, which the child never relies on. A role is found by its word

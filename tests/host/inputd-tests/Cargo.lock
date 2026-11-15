@@ -49,6 +49,9 @@ dependencies = [
 [[package]]
 name = "azos_rings"
 version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
 
 [[package]]
 name = "proc-macro2"

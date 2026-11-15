@@ -12,7 +12,7 @@
 //! image's device id and SCHED.TOM's hash with floor 0, both parses, then
 //! `admission_check`).
 //!
-//! `azos_topology::verify_config_sig_v2` for the config (the call the
+//! `azos_topology::verify_config_sig` for the config (the call the
 //! kernel's `cfg_load_verified` makes) and `verify_signature` for the policy
 //! file (the call the ring-3 inference service makes), both against
 //! `TRUSTED_PUBKEY`, which is whatever key this binary was BUILT with:
@@ -20,7 +20,7 @@
 //! Used by `tools/sign/check_board_keys.py sigs`. Exit 1 when any
 //! signature does not verify.
 
-use azos_topology::{verify_config_sig_v2, verify_signature, TRUSTED_PUBKEY};
+use azos_topology::{verify_config_sig, verify_signature, TRUSTED_PUBKEY};
 
 fn read(path: &str) -> Vec<u8> {
     std::fs::read(path).unwrap_or_else(|e| {
@@ -49,7 +49,7 @@ fn main() {
         });
     }
     let mut bad = 0;
-    match verify_config_sig_v2(&read(&a[1]), &read(&a[2]), &id, &TRUSTED_PUBKEY) {
+    match verify_config_sig(&read(&a[1]), &read(&a[2]), &id, &TRUSTED_PUBKEY) {
         Ok(counter) => println!("CONFIG.SIG verified (counter {counter})"),
         Err(e) => {
             println!("CONFIG.SIG REFUSED: {e:?}");

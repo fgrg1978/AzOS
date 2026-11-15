@@ -39,9 +39,18 @@ pub(crate) fn sys_cap_info(h: u64, query: u64, a2: u64, a3: u64, out: &mut Sysca
                 None => Status::CapStale.to_syscall_ret(),
             }
         }
-        _ => Status::Invalid.to_syscall_ret(),
+        _ => UNKNOWN_QUERY,
     }
 }
+
+/// The answer to a `SYS_CAP_INFO` query this kernel does not have (a newer
+/// minor's, or none): `Unsupported`. Canary `cap-info-unknown-invalid-canary`:
+/// `Invalid`.
+pub(crate) const UNKNOWN_QUERY: i64 = if cfg!(feature = "cap-info-unknown-invalid-canary") {
+    Status::Invalid.to_syscall_ret()
+} else {
+    Status::Unsupported.to_syscall_ret()
+};
 
 /// `SYS_CAP_CLOSE`: release what the handle names, by its type, and revoke it.
 pub(crate) fn sys_cap_close(h: u64) -> i64 {

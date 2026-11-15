@@ -14,11 +14,10 @@ use crate::version::{check, Header};
 
 // ── SYS_SPAWN_EX ──────────────────────────────────────────────────────
 
-/// `SpawnReq`'s major ([`crate::version`]). Major 5 starts the block with the
-/// version header; since 4 an entry of the lend list names the ROLE the child
-/// reads the handle by ([`Role`]), never a descriptor number, and carries the
-/// [`Shape`] of what it lends.
-pub const SPAWN_REQ_MAJOR: u16 = 5;
+/// `SpawnReq`'s major ([`crate::version`]). An entry of the lend list names
+/// the ROLE the child reads the handle by ([`Role`]), never a descriptor
+/// number, and carries the [`Shape`] of what it lends.
+pub const SPAWN_REQ_MAJOR: u16 = 1;
 /// `SpawnReq`'s minor.
 pub const SPAWN_REQ_MINOR: u16 = 0;
 /// The oldest minor the kernel takes.
@@ -460,7 +459,7 @@ pub fn console_argv(path: &[u8], args: &[u8]) -> ([u8; SPAWN_ARGV_MAX], usize, u
 /// block from whatever else `a1` could point at; the header versions it.
 pub const STARTUP_MAGIC: u32 = u32::from_le_bytes(*b"KSB2");
 /// `StartupBlock`'s major ([`crate::version`]).
-pub const STARTUP_MAJOR: u16 = 3;
+pub const STARTUP_MAJOR: u16 = 1;
 /// `StartupBlock`'s minor.
 pub const STARTUP_MINOR: u16 = 0;
 /// The oldest minor a reader of this ABI takes.

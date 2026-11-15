@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The message descriptor of ABI v2 of the call.
+//! The message descriptor of the descriptor form of the call.
 //!
 //! One `repr(C)` layout, the same in a v2 call, its reply, and (later) on
 //! the wire to another node: a version, inline words, and capability
@@ -36,7 +36,7 @@
 use crate::version::{check, Header};
 
 /// The descriptor's major ([`crate::version`]).
-pub const MSG_MAJOR: u16 = 2;
+pub const MSG_MAJOR: u16 = 1;
 /// The descriptor's minor.
 pub const MSG_MINOR: u16 = 0;
 /// The oldest minor a reader of this ABI takes.
@@ -211,6 +211,18 @@ impl MsgDesc {
             && (self.n_words as usize) <= MSG_WORDS_MAX
             && (self.n_caps as usize) <= MSG_CAPS_MAX
             && self.label & !LABEL_KNOWN == 0
+    }
+
+    /// The bytes the kernel writes back into a descriptor whose header is
+    /// `declared`: its own struct, never past the size the caller declared.
+    #[inline(always)]
+    pub const fn write_back_len(declared: Header) -> usize {
+        let own = core::mem::size_of::<MsgDesc>();
+        if (declared.size as usize) < own && !cfg!(feature = "msg-write-back-whole-canary") {
+            declared.size as usize
+        } else {
+            own
+        }
     }
 
     /// The header names this major, a minor this ABI takes and at least the

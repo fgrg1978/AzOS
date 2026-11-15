@@ -61,6 +61,9 @@ const _: () = assert!(
 );
 // SAFETY: see above.
 unsafe impl Pod for azos_abi::ipc_msg::MsgDesc {}
+const _: () = assert!(size_of::<azos_abi::version::Header>() == 2 + 2 + 4);
+// SAFETY: see above.
+unsafe impl Pod for azos_abi::version::Header {}
 const _: () = assert!(size_of::<azos_abi::foreign::ForeignFrame>() == 34 * 8);
 // SAFETY: see above.
 unsafe impl Pod for azos_abi::foreign::ForeignFrame {}
@@ -124,6 +127,12 @@ impl<T: Pod> UserPtr<T> {
     #[inline]
     pub fn write(self, v: &T) -> Result<(), Efault> {
         crate::copy_to_user(self.addr, v as *const T as *const u8, size_of::<T>()).then_some(()).ok_or(Efault)
+    }
+
+    /// Write the first `len` bytes of `v` (all of it when `len` is larger).
+    #[inline]
+    pub fn write_prefix(self, v: &T, len: usize) -> Result<(), Efault> {
+        crate::copy_to_user(self.addr, v as *const T as *const u8, len.min(size_of::<T>())).then_some(()).ok_or(Efault)
     }
 }
 

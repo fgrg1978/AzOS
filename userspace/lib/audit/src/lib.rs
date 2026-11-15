@@ -48,9 +48,12 @@ pub use azos_seclog::{
     kind, Anchor, Event, EventClass as Class, FormatError, Held, Image, Loss, Seal, Version, CLASSES, EVENT_HIGH_VALUE, PAYLOAD,
 };
 
-/// The version of this contract: the handle's key, the reader's behaviour and
-/// the decoded forms below. Later versions only add.
+/// The major of this contract: the handle's key, the reader's behaviour and
+/// the decoded forms below. It only grows by adding, each addition raising
+/// [`CONTRACT_MINOR`].
 pub const CONTRACT_VERSION: u32 = 1;
+/// The contract's minor: the additions since its major.
+pub const CONTRACT_MINOR: u32 = 0;
 
 /// The records' format this reader decodes (`azos_seclog::VERSION_OF`); the
 /// security ring's descriptor names its major.

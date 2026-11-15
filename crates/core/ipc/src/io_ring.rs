@@ -1557,7 +1557,11 @@ pub fn io_ring_release_all(tid: u32) {
 /// are negative statuses and always travel with [`CQE_F_REFUSED`]; `IO_ERR_NO_OPS`
 /// and `IO_ERR_CQ_FULL` are answers of the submit itself, never a completion.
 pub const IO_OK: i32 = 0;
-pub const IO_ERR_INVALID_OP: i32 = azos_abi::error::Status::Unsupported.to_syscall_ret() as i32;
+pub const IO_ERR_INVALID_OP: i32 = if cfg!(feature = "ioring-unknown-op-invalid-canary") {
+    azos_abi::error::Status::Invalid.to_syscall_ret() as i32
+} else {
+    azos_abi::error::Status::Unsupported.to_syscall_ret() as i32
+};
 pub const IO_ERR_INVALID_PARAM: i32 = azos_abi::error::Status::Invalid.to_syscall_ret() as i32;
 /// No op table is registered yet: the ring can run nothing.
 pub const IO_ERR_NO_OPS: i32 = azos_abi::error::Status::Unsupported.to_syscall_ret() as i32;
@@ -3927,6 +3931,7 @@ mod tests {
             reg: 0,
             user_data: 0,
         };
+        assert_eq!(IO_ERR_INVALID_OP, azos_abi::error::Status::Unsupported.to_syscall_ret() as i32, "an unknown opcode is Unsupported");
         for op in [1u16, 2, 3, 4, 5, 6, 7, 15, 22, 23] {
             assert_eq!(
                 dispatch_sqe(&sqe_for(op), &mut buf, &mut bufs, &TEST_OPS, 1, 0),

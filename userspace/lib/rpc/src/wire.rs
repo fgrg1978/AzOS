@@ -51,8 +51,11 @@ use azos_crypto::hkdf::hmac_sha256;
 
 /// The first two bytes of a frame ("RZ").
 pub const MAGIC: u16 = 0x5A52;
-/// The format version.
-pub const VERSION: u8 = 5;
+/// The format's major, the version byte of every frame.
+pub const VERSION: u8 = 1;
+/// The format's minor: the additions since its major (a frame carries the
+/// major only; a reader skips what it does not know).
+pub const VERSION_MINOR: u8 = 0;
 /// The largest frame, header included: what a UDP datagram carries in one
 /// Ethernet frame with room to spare.
 pub const FRAME_MAX: usize = 1200;

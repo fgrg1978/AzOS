@@ -54,6 +54,16 @@ pub struct SysCtx<'a, R, O> {
 /// One entry of the table: `(num, a0, a1, a2, a3, a4, a5, ctx)`.
 pub type SyscallFn<R, O> = fn(u64, u64, u64, u64, u64, u64, u64, &mut SysCtx<'_, R, O>) -> i64;
 
+/// The answer to a syscall number this kernel does not serve: one past the
+/// table, unassigned, or a call this build leaves out. `Unsupported`, so a
+/// program built against a newer minor tells it from a malformed call.
+/// Canary `syscall-unknown-number-canary`: `-1`.
+pub const UNKNOWN_CALL: i64 = if cfg!(feature = "syscall-unknown-number-canary") {
+    -1
+} else {
+    azos_abi::error::Status::Unsupported.to_syscall_ret()
+};
+
 /// Build a `[SyscallFn<R, O>; LEN]` from `match` arms. See the module doc.
 ///
 /// ```ignore

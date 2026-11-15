@@ -22,7 +22,7 @@ pub const BASE_CODE: u8 = 0x1B;
 pub const EXT_CODE: u8 = 0x1C;
 /// The layout version, the high nibble of every part's byte 3
 /// (`azos_decision::COMPACT_VERSION`).
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 1;
 /// Bytes of one part (`azos_decision::COMPACT_BYTES`).
 pub const BASE_LEN: usize = 20;
 

@@ -98,3 +98,59 @@ azos_ktest::ktest_late! {
         run("exec-grant-no", 1)
     }
 }
+
+/// An image whose ABI note has the type of one built before the freeze, for
+/// this kernel's machine: an ELF header and one `PT_NOTE` header, nothing to
+/// load. `pre` false gives the note of this ABI instead.
+fn note_image(pre: bool) -> [u8; 152] {
+    let mut b = [0u8; 152];
+    b[..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1]);
+    let machine = <azos_arch::ArchImpl as azos_arch_api::ArchPlatform>::ELF_MACHINE;
+    b[18..20].copy_from_slice(&machine.to_le_bytes());
+    b[32..40].copy_from_slice(&64u64.to_le_bytes());
+    b[54..56].copy_from_slice(&56u16.to_le_bytes());
+    b[56..58].copy_from_slice(&1u16.to_le_bytes());
+    // PT_NOTE at 64: its 24 bytes at file offset 128.
+    b[64..68].copy_from_slice(&4u32.to_le_bytes());
+    b[72..80].copy_from_slice(&128u64.to_le_bytes());
+    b[96..104].copy_from_slice(&24u64.to_le_bytes());
+    let ty = if pre { azos_abi::ABI_NOTE_TYPE_PRE_V1 } else { azos_abi::ABI_NOTE_TYPE };
+    let desc = if pre { 10 } else { azos_abi::ABI_VERSION };
+    b[128..132].copy_from_slice(&5u32.to_le_bytes());
+    b[132..136].copy_from_slice(&4u32.to_le_bytes());
+    b[136..140].copy_from_slice(&ty.to_le_bytes());
+    b[140..145].copy_from_slice(azos_abi::ABI_NOTE_NAME);
+    b[148..152].copy_from_slice(&desc.to_le_bytes());
+    b
+}
+
+azos_ktest::ktest_late! {
+    fn a_pre_freeze_image_is_refused_at_spawn() {
+        let spawn = |img: &[u8]| {
+            let mem = azos_sched::process::MemSpec {
+                limit: 0, locked: false, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, partition: 0, ceiling: 0,
+            };
+            azos_sched::spawn::spawn_prepare(
+                azos_sched::spawn::ElfImage::Bytes(img),
+                azos_sched::filter::SyscallFilter::disabled(),
+                "ABIPRE.ELF",
+                None,
+                mem,
+                azos_abi::personality::PersonalityId::NATIVE,
+                false,
+            )
+            .err()
+        };
+        match spawn(&note_image(true)) {
+            Some(e) if azos_syscall::spawn::refusal(e) == azos_abi::error::Status::AbiVersion.to_syscall_ret() => {}
+            Some(_) => return Err("a pre-freeze image was refused, but not as AbiVersion"),
+            None => return Err("a pre-freeze image was prepared"),
+        }
+        // The control: this ABI's note passes the note and fails on what is
+        // not there (no segment to load), not as an ABI refusal.
+        if spawn(&note_image(false)) == Some(azos_sched::spawn::SpawnError::Abi) {
+            return Err("an image of this ABI was refused as another ABI's");
+        }
+        Ok(())
+    }
+}

@@ -671,7 +671,7 @@ fn sc_one_wait() -> Verdict {
                 let _ = irq_bind::irq_ack_unmask(&azos_irq::CHIP, ONE_LINE, me);
             }
             Some((KEY_CALLS, PORT_EVENT_CALLS, _)) => {
-                let mut req = MsgDesc::default();
+                let mut req = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
                 let mut out = SyscallOut::new();
                 let h = dispatch(SYS_IPC_ACCEPT, [&mut req as *mut MsgDesc as u64, IPC_ACCEPT_F_POLL, 0, 0, 0, 0], &mut out);
                 if h < 0 {
@@ -747,7 +747,7 @@ fn two_client(k: usize) {
 
 /// The poll accept: its handle (or code) and the request.
 fn accept_poll(flags: u64) -> (i64, azos_abi::ipc_msg::MsgDesc) {
-    let mut req = azos_abi::ipc_msg::MsgDesc::default();
+    let mut req = azos_abi::ipc_msg::MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..Default::default() };
     let mut out = SyscallOut::new();
     let h = dispatch(SYS_IPC_ACCEPT, [&mut req as *mut _ as u64, flags, 0, 0, 0, 0], &mut out);
     (h, req)
@@ -982,8 +982,16 @@ fn v2_server(_: usize) {
     }
     V2_READY.store(true, Ordering::Release);
     let me = azos_sched::current_task_tid();
-    let mut m = MsgDesc::default();
     let mut out = SyscallOut::new();
+    // A buffer whose header declares no descriptor of this ABI is refused
+    // before a call is taken, and nothing is written into it.
+    let mut unheaded = MsgDesc { words: [0x5a; azos_abi::ipc_msg::MSG_WORDS_MAX], ..MsgDesc::default() };
+    let r = dispatch(SYS_IPC_ACCEPT, [&mut unheaded as *mut MsgDesc as u64, azos_abi::syscall_nr::IPC_ACCEPT_F_POLL, 0, 0, 0, 0], &mut out);
+    if r != azos_abi::error::Status::Invalid.to_syscall_ret() || unheaded.words[0] != 0x5a {
+        V2_SERVER.store(-7, Ordering::Release);
+        return;
+    }
+    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
     let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
     if h < 0 {
         V2_SERVER.store(-2, Ordering::Release);

@@ -168,7 +168,7 @@ fn describing_a_domain_needs_read_and_closing_the_handle_leaves_it_running() {
     let other = op(azos_abi::cap::CapKind::Domain, CLASS_READ, 60);
     assert_eq!(
         sys_invoke(u64::from(write_only.raw().as_raw()), INVOKE_REGS | u64::from(other), 0, 0, 0, 0, &mut out),
-        errno(Status::Invalid)
+        errno(Status::Unsupported)
     );
     done(&[me], &[pd, cd]);
 }

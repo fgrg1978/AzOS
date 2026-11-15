@@ -38,8 +38,10 @@ use azos_crypto::sha256::{sha256, Sha256};
 
 /// `AZPK`.
 pub const MAGIC: [u8; 4] = *b"AZPK";
-/// The only container format.
+/// The only container format: its major.
 pub const FORMAT: u16 = 1;
+/// The container format's minor: the additions since its major.
+pub const FORMAT_MINOR: u16 = 0;
 /// Bytes before the key.
 pub const HEADER_LEN: usize = 24;
 /// The domain tag of the signed message.

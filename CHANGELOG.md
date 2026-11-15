@@ -7,6 +7,22 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ## [Unreleased]
 
+### Changed
+
+- The ABI froze at v1. Every surface is 1.0 but `CAPS.TOML` (9.1), which is
+  tracked and not yet frozen (the security log is 1.0, was 6; the
+  `CONFIG.SIG` sidecar 1.0, was 2); an unknown syscall number, op, query,
+  futex operation or io_ring opcode answers `Unsupported`; from here a frozen surface only grows by adding, each addition
+  raising its minor
+  ([Documentation/abi.md](Documentation/abi.md#the-v1-freeze)). The node RPC
+  frame is 1 (was 5), the extension contract's `API_LEVEL` 1 (was 6), the
+  decision records' full and compact forms 1.0 (2.0). The loader refuses an
+  image of another major, of a newer minor or built before the freeze, by
+  name; `SYS_SPAWN_EX` answers `AbiVersion`. `tools/lint/abi_snapshot.py`
+  refuses any change to a frozen surface that is not an addition with its
+  minor raised; `libsys`'s signatures and the Kconfig names are reported, not
+  frozen.
+
 ### Added
 
 - The CAPS.TOML version under the ABI scheme: `format` is the major of the `topology` surface

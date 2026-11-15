@@ -1046,7 +1046,7 @@ peer_port_image() {
       && grep -q "^behavior_server_port=$port\$" "$ini" \
       && { [ -z "$extra" ] || printf '%s\n' "$extra" >>"$ini"; } \
       && mcopy -o -i "$img" "$ini" ::CONFIG.INI 2>/dev/null \
-      && python3 tools/sign/gen_config_sig.py "$ini" --config-v2 --counter 1 --image "$img" \
+      && python3 tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$img" \
              --out "$ini.sig" >/dev/null 2>&1 \
       && mcopy -o -i "$img" "$ini.sig" ::CONFIG.SIG 2>/dev/null || rc=1
     rm -f "$ini" "$ini.in" "$ini.sig"
@@ -5230,7 +5230,7 @@ otae2e_listen() {
       && { printf 'ota_auto_recv_port=8080\n'; sed -e 's/^behavior_server_port=.*/behavior_server_port=0/' "$ini.in"; } >"$ini" \
       && grep -q '^behavior_server_port=0' "$ini" \
       && mcopy -o -i "$disk" "$ini" ::CONFIG.INI 2>/dev/null \
-      && python3 tools/sign/gen_config_sig.py "$ini" --config-v2 --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
+      && python3 tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
       && mcopy -o -i "$disk" "$ini.sig" ::CONFIG.SIG 2>/dev/null || rc=1
     rm -f "$ini" "$ini.in" "$ini.sig"
     return $rc
@@ -6085,7 +6085,7 @@ otabun_volume() {
       && sed -e 's/^behavior_server_port=.*/behavior_server_port=0/' "$ini.in" >"$ini" \
       && grep -q '^behavior_server_port=0' "$ini" \
       && mcopy -o -i "$disk" "$ini" ::CONFIG.INI 2>/dev/null \
-      && python3 tools/sign/gen_config_sig.py "$ini" --config-v2 --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
+      && python3 tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
       && mcopy -o -i "$disk" "$ini.sig" ::CONFIG.SIG 2>/dev/null || return 1
     printf 'tftp=10.0.2.2\nfile=SYS.AZU\n' >"$work/SOURCE.CFG"
     mcopy -o -i "$disk" "$work/SOURCE.CFG" ::PKG/SOURCE.CFG 2>/dev/null || return 1
@@ -11418,7 +11418,7 @@ safe_mode_row() {
        || ! { printf 'ota_auto_recv_port=8080\n'; sed -e 's/^behavior_server_port=.*/behavior_server_port=0/' "$ini.in"; } >"$ini" \
        || ! grep -q '^behavior_server_port=0' "$ini" \
        || ! mcopy -o -i "$disk" "$ini" ::CONFIG.INI 2>/dev/null \
-       || ! python3 tools/sign/gen_config_sig.py "$ini" --config-v2 --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
+       || ! python3 tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
        || ! mcopy -o -i "$disk" "$ini.sig" ::CONFIG.SIG 2>/dev/null; then
         bad; echo "      could not rewrite CONFIG.INI in $disk with mtools"; return
     fi
@@ -13366,6 +13366,8 @@ host_job host_canary_row "version: another major taken canary" abi-tests version
 host_job host_canary_row "version: an older minor taken canary" abi-tests version-minor-unchecked-canary an_older_minor_is_refused
 host_job host_canary_row "version: a short struct taken canary" abi-tests version-size-unchecked-canary a_short_struct_is_refused
 host_job host_canary_row "version: a newer minor refused canary" abi-tests version-exact-canary a_newer_minor_is_read
+host_job host_canary_row "version: a newer consumer served canary" abi-tests version-newer-served-canary a_newer_consumer_is_refused
+host_job host_canary_row "descriptor: write-back past the declared size canary" abi-tests msg-write-back-whole-canary write_back_stops_at_size
 host_job host_canary_row "version: ring page of another major canary" libsys-tests version-major-ignored-canary a_setup_checks_the_page_and_closes_what_it_refuses
 host_job host_canary_row "version: newer ring page refused canary" libsys-tests version-exact-canary a_newer_ring_page_is_read
 host_job host_canary_row "version: kernel takes another major canary" syscall-tests version-major-ignored-canary a_descriptor_must_be_readable_well_formed_and_carry_no_capability
@@ -14847,6 +14849,18 @@ host_job host_canary_row "fuzz: invoke replay caps canary" syscall-tests invoke-
     the_seeds_split_refused_descriptors_from_served_ones
 host_job host_canary_row "fuzz: invoke replay unread fields canary" syscall-tests invoke-desc-unused-canary \
     the_seeds_split_refused_descriptors_from_served_ones
+# An op the handle's kind does not have answers `Unsupported` (a newer minor's
+# op on an older kernel); the canary answers `Invalid`.
+host_job host_canary_row "invoke: unknown op invalid canary" syscall-tests invoke-unknown-op-invalid-canary unknown_ops_answer_unsupported
+# The other selector spaces answer an unknown value `Unsupported` too: an unassigned
+# syscall number, a SYS_CAP_INFO query, a futex operation, an io_ring opcode.
+host_job host_canary_row "syscall: unknown number -1 canary" syscall-tests syscall-unknown-number-canary unknown_numbers_answer_unsupported
+host_job host_canary_row "cap info: unknown query invalid canary" syscall-tests cap-info-unknown-invalid-canary unknown_queries_answer_unsupported
+host_job host_canary_row "futex: unknown op invalid canary" syscall-tests futex-unknown-op-invalid-canary expected_is_the_low_32_bits_and_the_high_ones_are_the_operation
+host_job host_canary_row "io_ring: unknown opcode invalid canary" ipc-tests ioring-unknown-op-invalid-canary an_unimplemented_opcode_refuses_instead_of_reporting_success
+# A package of a newer ABI minor, and a program whose kernel is of an older one, are refused.
+host_job host_canary_row "pkg: newer minor package admitted canary" pkg-tests version-newer-served-canary newer_minor_package_refused
+host_job host_canary_row "libsys: older kernel serves canary" libsys-tests version-newer-served-canary kernel_serves_the_program
 host_job host_canary_row "invoke: descriptor unread fields canary" syscall-tests invoke-desc-unused-canary \
     a_descriptor_sets_none_of_the_fields_an_op_does_not_read
 host_job host_canary_row "ipc: a sent badge canary" syscall-tests ipc-send-badge-canary \
@@ -16851,6 +16865,11 @@ host_job host_canary_row "elf: mid-page copy canary (host)" sched-wake-tests elf
 # its file bytes.
 host_job host_canary_row "elf: fill without memory canary (host)" sched-wake-tests elf-fill-canary \
     a_segment_without_memory_receives_no_file_bytes
+# The ABI note (`elf_bounds::abi_served`): an image built before the ABI froze
+# (note type 1) is refused by name. `abi-pre-v1-loaded-canary` reads its note
+# as one of this ABI's.
+host_job host_canary_row "elf: pre-freeze image loaded canary (host)" sched-wake-tests abi-pre-v1-loaded-canary \
+    pre_freeze_images_are_refused
 # QoS timer tolerance: `qos-rt-slack-canary` gives the stop, deadline and
 # real-time classes the fair class's timer slack: the policy test in
 # sched-policy-tests (`sc::timer_slack_us`) must fail. Its in-kernel twin is
@@ -18315,7 +18334,7 @@ else
         cp $AZOS_OUT/build/disk.img "$img" \
           && make topo-volume TOPO_IMAGE="$img" TOPO_ISA=riscv64 TOPO_KCONFIG_RISCV64="$1" TOPO_PRIV="$GATE_RELEASE_PRIV" >/dev/null 2>&1 \
           && mcopy -n -i "$img" ::CONFIG.INI "$ini" \
-          && python3 tools/sign/gen_config_sig.py "$ini" --config-v2 --counter 1 --image "$img" --priv "$GATE_RELEASE_PRIV" --out "$sig" >/dev/null \
+          && python3 tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$img" --priv "$GATE_RELEASE_PRIV" --out "$sig" >/dev/null \
           && mcopy -o -i "$img" "$sig" ::CONFIG.SIG \
           && { [ "${3:-}" = keyless ] \
                || { dd if=/dev/urandom of="$lk" bs=32 count=1 2>/dev/null \
@@ -20876,12 +20895,14 @@ CPU 5 lacks hwcap bits"
     par "ktest cap generation canary (rv)" ktest_row "ktest cap generation canary (rv)" rv "" "cap_slot_restarts_past_its_last_generation" "canary=cap-gen-retire"
     par "ktest cap full record canary (rv)" ktest_row "ktest cap full record canary (rv)" rv "" "cap_table_full_refuses_with_a_record" "canary=cap-full-silent"
     par "ktest exec grant canary (rv)" ktest_row "ktest exec grant canary (rv)" rv "" "exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
+    par "ktest pre-freeze image at spawn (rv)" ktest_row "ktest pre-freeze image at spawn (rv)" rv "" "a_pre_freeze_image_is_refused_at_spawn"
     par "ktest unswitched block canary (arm)" ktest_row "ktest unswitched block canary (arm)" arm "" "unswitched_block_returns_running" "canary=unswitched-block-stays"
     par "ktest ttbr0 holders canary (arm)" ktest_row "ktest ttbr0 holders canary (arm)" arm "" "tlb_shootdown_cross_cpu" "canary=ttbr0-holders-self" "root_holders did not name exactly"
     par "ktest save gate redraw canary (arm)" ktest_row "ktest save gate redraw canary (arm)" arm "" "save_gate_stuck_top_lets_lower_run" "canary=save-gate-no-redraw"
     par "ktest cap generation canary (arm)" ktest_row "ktest cap generation canary (arm)" arm "" "cap_slot_restarts_past_its_last_generation" "canary=cap-gen-retire"
     par "ktest cap full record canary (arm)" ktest_row "ktest cap full record canary (arm)" arm "" "cap_table_full_refuses_with_a_record" "canary=cap-full-silent"
     par "ktest exec grant canary (arm)" ktest_row "ktest exec grant canary (arm)" arm "" "exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
+    par "ktest pre-freeze image at spawn (arm)" ktest_row "ktest pre-freeze image at spawn (arm)" arm "" "a_pre_freeze_image_is_refused_at_spawn"
     par "ktest pi boost racing wake canary (rv)" ktest_row "ktest pi boost racing wake canary (rv)" rv "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
     par "ktest pi boost racing wake canary (arm)" ktest_row "ktest pi boost racing wake canary (arm)" arm "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
     ktest_17cpu_row() { KTEST_SMP=17 ktest_row "$@"; }
@@ -23041,6 +23062,7 @@ CPU 5 lacks hwcap bits"
     par "ktest cap generation canary (x86)" x86_ktest_row "ktest cap generation canary (x86)" "" "cap_slot_restarts_past_its_last_generation" "canary=cap-gen-retire"
     par "ktest cap full record canary (x86)" x86_ktest_row "ktest cap full record canary (x86)" "" "cap_table_full_refuses_with_a_record" "canary=cap-full-silent"
     par "ktest exec grant canary (x86)" x86_ktest_row "ktest exec grant canary (x86)" "" "exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
+    par "ktest pre-freeze image at spawn (x86)" x86_ktest_row "ktest pre-freeze image at spawn (x86)" "" "a_pre_freeze_image_is_refused_at_spawn"
     par "ktest pi boost racing wake canary (x86)" x86_ktest_row "ktest pi boost racing wake canary (x86)" "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
     x86_ktest_17cpu_row() { KTEST_SMP=17 x86_ktest_row "$@"; }
     par "ktest 17 cpus (x86)" x86_ktest_17cpu_row "ktest 17 cpus (x86)" "" ""
@@ -24570,8 +24592,8 @@ CPU 5 lacks hwcap bits"
         if ! mcopy -o -i "$img" "$dir/BOOTMETA" ::BOOTMETA 2>/dev/null \
            || ! python3 tools/sign/device_provision.py "$img" >/dev/null \
            || ! mcopy -n -i "$img" ::CONFIG.INI "$dir/CONFIG.INI" 2>/dev/null \
-           || ! python3 tools/sign/gen_config_sig.py "$dir/CONFIG.INI" --config-v2 --counter 1 --image "$img" --out "$dir/old.sig" >/dev/null \
-           || ! python3 tools/sign/gen_config_sig.py "$dir/CONFIG.INI" --config-v2 --counter 2 --image "$img" --out "$dir/new.sig" >/dev/null \
+           || ! python3 tools/sign/gen_config_sig.py "$dir/CONFIG.INI" --config-sidecar --counter 1 --image "$img" --out "$dir/old.sig" >/dev/null \
+           || ! python3 tools/sign/gen_config_sig.py "$dir/CONFIG.INI" --config-sidecar --counter 2 --image "$img" --out "$dir/new.sig" >/dev/null \
            || ! mcopy -o -i "$img" "$dir/new.sig" ::CONFIG.SIG 2>/dev/null; then
             bad; echo "      could not provision and sign $img"; rm -f "$kimg"; return
         fi
@@ -31582,10 +31604,10 @@ echo after-x \$?" 180 \
 echo after-x \$?"
                 USH_DISK=busybox USH_FORBID="$RECOVERY_PROMPT_RE|lx: hello" par_row ushell_row "linux: execve into a row, no grant ($ush_isa)" "$ush_isa" "$ush_feat,linux-busybox-test" PASS \
                     "$exec_refused_script" 150 \
-                    "execve REFUSED: row BUSYBOX.ELF holds no launch grant for LXHELLO.ELF (exec-grant record)" "LXHELLO.ELF: Permission denied"
+                    "execve REFUSED: row BUSYBOX.ELF for LXHELLO.ELF: no launch grant (exec-grant record)" "LXHELLO.ELF: Permission denied"
                 USH_DISK=busybox USH_FORBID="$RECOVERY_PROMPT_RE" USH_QEMU_EXTRA="-append canary=exec-grant-skip" par_row ushell_row "linux: execve launch canary ($ush_isa)" "$ush_isa" "$ush_feat,linux-busybox-test" FAIL \
                     "$exec_refused_script" 150 \
-                    "execve REFUSED: row BUSYBOX.ELF holds no launch grant for LXHELLO.ELF (exec-grant record)"
+                    "execve REFUSED: row BUSYBOX.ELF for LXHELLO.ELF: no launch grant (exec-grant record)"
                 # A fork child counts against its row's `instances`
                 # (BUSYBOX.ELF declares 4): the shell and three background
                 # children fit, the fourth fork is refused and the shell says

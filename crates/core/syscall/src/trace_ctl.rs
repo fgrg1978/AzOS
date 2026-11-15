@@ -48,7 +48,7 @@ fn op_perms(op: u16) -> Option<CapPerms> {
 /// `LOG_TRACE_*`, `arg` its argument.
 pub fn trace_op(cap_raw: u64, op: u16, arg: u64) -> i64 {
     let Some(perms) = op_perms(op) else {
-        return Status::Invalid.to_syscall_ret();
+        return crate::invoke::UNKNOWN_OP;
     };
     // The capability FIRST: a caller without it learns nothing, not even
     // whether the tracer is compiled in.
@@ -80,6 +80,6 @@ pub fn trace_op(cap_raw: u64, op: u16, arg: u64) -> i64 {
         }
         // Booked to the process, as every shared-memory mapping is.
         LOG_TRACE_MAP => crate::ipc_handlers::map_region_ref(azos_sched::current_proc_tid(), region, true, true),
-        _ => Status::Invalid.to_syscall_ret(),
+        _ => crate::invoke::UNKNOWN_OP,
     }
 }

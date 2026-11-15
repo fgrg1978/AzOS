@@ -563,6 +563,10 @@ pub mod domain_cap;
 #[path = "../../../../crates/core/syscall/src/thread_cap.rs"]
 #[allow(dead_code)]
 pub mod thread_cap;
+// The handle family: `SYS_CAP_INFO` is driven directly (the dispatch is a stand-in).
+#[path = "../../../../crates/core/syscall/src/caps.rs"]
+#[allow(dead_code)]
+pub mod caps;
 
 // `handlers.rs`'s `sys_fork` names `crate::foreign_fork`. The real file
 // needs the topology and the cap store; the sched shim's

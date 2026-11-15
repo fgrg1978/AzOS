@@ -356,19 +356,25 @@ fn ptpd_and_zenohd_list_the_pledge_op() {
     }
 }
 
-/// A retired op answers the dispatcher's default arm, `Invalid`, on the
-/// caller's own domain, and does nothing.
+/// A retired op answers the dispatcher's default arm on the caller's own
+/// domain, and does nothing: `Unsupported` for a Domain op, `Invalid` for an
+/// op word of another kind.
 ///
 /// **Canary.** Give `DOMAIN_UPTIME` the retired number `(DRIVER, 39)`: that
 /// call answers the uptime here.
 #[test]
-fn a_retired_op_answers_einval() {
+fn a_retired_op_is_unsupported() {
     let _g = serial();
     for &o in &azos_abi::invoke::RETIRED_OPS {
         let mut out = SyscallOut::new();
         assert_eq!(
             sys_invoke(SELF, INVOKE_REGS | o as u64, 0, 0, 0, 0, &mut out),
-            azos_abi::error::Status::Invalid.to_syscall_ret(),
+            if azos_abi::invoke::op_kind(o) == azos_abi::cap::CapKind::Domain as u8 {
+                azos_abi::error::Status::Unsupported
+            } else {
+                azos_abi::error::Status::Invalid
+            }
+            .to_syscall_ret(),
             "retired op {o:#06x}"
         );
     }

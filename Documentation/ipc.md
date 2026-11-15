@@ -659,7 +659,7 @@ submission entries, advances `sq_tail`, and calls `SYS_RING_ENTER(a0 = handle)`
 
 | Offset | Size | Field |
 |---:|---:|---|
-| `HEADER` 0 | 8 | the version header (`IO_RING_VERSION`, major 7, size `RING_LAYOUT_SIZE` 3624), one word written at setup; `libsys::ring::setup` refuses a page whose header `azos_abi::version::check` refuses (`RingError::Abi`) |
+| `HEADER` 0 | 8 | the version header (`IO_RING_VERSION`, 1.0, size `RING_LAYOUT_SIZE` 3624), one word written at setup; `libsys::ring::setup` refuses a page whose header `azos_abi::version::check` refuses (`RingError::Abi`) |
 | `SQ_HEAD` 8 | 4 | kernel consumes from here |
 | `SQ_TAIL` 12 | 4 | ring 3 produces to here |
 | `SQ_ENTRIES` 16 | 32 x 32 | submission queue (`SQ_SIZE` = 32 entries) |

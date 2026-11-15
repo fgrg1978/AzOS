@@ -9,8 +9,11 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Bumped on any change of a call's arguments or of [`Violation`].
+/// The monitor ABI's major. A call's arguments and [`Violation`] only grow by
+/// adding, each addition raising [`ABI_MINOR`].
 pub const ABI_VERSION: u64 = 1;
+/// The monitor ABI's minor: the additions since its major.
+pub const ABI_MINOR: u64 = 0;
 
 /// SMCCC fast call, 64-bit convention, owner "vendor hypervisor service"
 /// (OEN 6): the range PSCI and firmware services never use, so one trap

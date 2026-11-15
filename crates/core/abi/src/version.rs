@@ -19,6 +19,101 @@
 //! an older writer at a minor the reader still accepts is read with the fields
 //! it lacks at their zero value. Each surface names its `*_MAJOR`, `*_MINOR`,
 //! `*_MIN_MINOR` and `*_MIN_SIZE` next to its struct.
+//!
+//! A surface with no struct header (the syscall table, the vDSO page, a record
+//! format) carries a [`Version`]: the same major and minor, the same rule for a
+//! data reader ([`Version::reads`]), and the opposite one for a provider such
+//! as the kernel serving a program ([`Version::serves`]): the program may be
+//! older, never newer. Every surface started at [`ABI_V1`]; from there it only
+//! grows by adding, each with its own minor.
+
+/// The version every surface froze at. A surface's major stays its major; its
+/// minor grows with each addition.
+pub const ABI_V1: Version = Version::new(1, 0);
+
+/// `major.minor` of a surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    /// Changes only with a change an older reader would misread.
+    pub major: u16,
+    /// Grows with each addition since the major began.
+    pub minor: u16,
+}
+
+impl Version {
+    /// `major.minor`.
+    pub const fn new(major: u16, minor: u16) -> Version {
+        Version { major, minor }
+    }
+
+    /// The word a note, a page or a record stores it as: major in bits 0..16,
+    /// minor in 16..32.
+    pub const fn to_word(self) -> u32 {
+        self.major as u32 | (self.minor as u32) << 16
+    }
+
+    /// The inverse of [`to_word`](Self::to_word).
+    pub const fn from_word(w: u32) -> Version {
+        Version { major: w as u16, minor: (w >> 16) as u16 }
+    }
+
+    /// May a reader of `self` decode a record of `record`, of `surface`? Any
+    /// minor of the reader's major: a newer one's additions are skipped.
+    pub const fn reads(self, surface: &'static str, record: Version) -> Result<(), FormatError> {
+        if record.major == self.major {
+            Ok(())
+        } else {
+            Err(FormatError { surface, reader: self, record })
+        }
+    }
+
+    /// May a provider of `self` serve a consumer built against `wanted`? The
+    /// same major, and a minor no newer than the provider's: a consumer of a
+    /// newer minor may call what this provider does not have.
+    #[inline(always)]
+    pub const fn serves(self, wanted: Version) -> Result<(), VersionError> {
+        if wanted.major != self.major && !cfg!(feature = "version-major-ignored-canary") {
+            return Err(VersionError::Major);
+        }
+        if wanted.minor > self.minor && !cfg!(feature = "version-newer-served-canary") {
+            return Err(VersionError::Newer);
+        }
+        Ok(())
+    }
+}
+
+impl core::fmt::Display for Version {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+/// A record of a major the reader does not read, naming the surface and both
+/// versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FormatError {
+    /// The surface the record belongs to.
+    pub surface: &'static str,
+    /// The reader's version.
+    pub reader: Version,
+    /// The record's version.
+    pub record: Version,
+}
+
+impl FormatError {
+    /// The record is of a later major than the reader's (otherwise an
+    /// earlier one, no longer read).
+    pub const fn newer(&self) -> bool {
+        self.record.major > self.reader.major
+    }
+}
+
+impl core::fmt::Display for FormatError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let rel = if self.newer() { "newer" } else { "older" };
+        write!(f, "{} format {} is {} than this reader's {}", self.surface, self.record, rel, self.reader)
+    }
+}
 
 /// The first 8 bytes of a versioned struct, in this order on every ISA.
 #[repr(C)]
@@ -62,6 +157,8 @@ pub enum VersionError {
     Minor,
     /// Fewer bytes than the fields of the reader's oldest minor.
     Short,
+    /// A consumer built against a newer minor than the provider has.
+    Newer,
 }
 
 /// Does a reader of `major`, taking minors from `min_minor` with at least

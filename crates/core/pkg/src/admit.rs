@@ -33,7 +33,9 @@ use crate::Refusal;
 pub struct Device<'d> {
     /// The hardware class (Kconfig `HWCLASS`, [`HwClass::THIS`]).
     pub hwclass: HwClass,
-    /// The ABI version (`azos_abi::ABI_VERSION`).
+    /// The ABI version the device serves (`azos_abi::ABI_VERSION`, the
+    /// `major.minor` word): a package of its major and a minor no newer is
+    /// admitted.
     pub abi: u32,
     /// The security epoch floor in force (`azos_ota`: BOOTMETA's
     /// `min_sec_epoch`, lifted by the hardware floor): a package signed
@@ -92,7 +94,8 @@ pub fn admit<'a>(
     if !meta.runs_on(dev.hwclass) {
         return Err(Refusal::Hardware);
     }
-    if meta.abi != dev.abi {
+    use azos_abi::version::Version;
+    if Version::from_word(dev.abi).serves(Version::from_word(meta.abi)).is_err() {
         return Err(Refusal::Abi { wanted: meta.abi, have: dev.abi });
     }
     if !cfg!(feature = "pkg-epoch-canary") && meta.sec_epoch < dev.epoch_floor {

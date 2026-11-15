@@ -14,8 +14,8 @@ fn later_minor(b: &Boot) -> Vec<Vec<u8>> {
     b.lines()
         .into_iter()
         .map(|l| {
-            let rest = l.strip_prefix(b"v6 ").expect("a v6 line");
-            [b"v6.1 ".as_slice(), rest].concat()
+            let rest = l.strip_prefix(b"v1 ").expect("a v1 line");
+            [b"v1.1 ".as_slice(), rest].concat()
         })
         .collect()
 }
@@ -85,16 +85,16 @@ fn compat_a_trust_claim_this_verifier_does_not_know_is_refused() {
 #[test]
 fn compat_a_line_of_a_later_major_is_refused_by_name() {
     let refused = |major, minor| Some(Parsed::Unsupported(FormatError { surface: "seclog", reader: VERSION_OF, record: Version::new(major, minor) }));
-    assert_eq!(VERSION_OF, Version::new(6, 0));
-    assert_eq!(text::parse(b"v7 1 2 0 1 0 0 00"), refused(7, 0));
-    assert_eq!(text::parse(b"v7.2 seam"), refused(7, 2));
-    assert_eq!(text::parse(b"v5 1 2 0 1 0 0 00"), refused(5, 0));
-    assert_eq!(text::parse(b"v6.3 seam"), Some(Parsed::Seam));
-    let Some(Parsed::Unsupported(e)) = text::parse(b"v7 1 2 0 1 0 0 00") else { unreachable!() };
+    assert_eq!(VERSION_OF, Version::new(1, 0));
+    assert_eq!(text::parse(b"v2 1 2 0 1 0 0 00"), refused(2, 0));
+    assert_eq!(text::parse(b"v2.2 seam"), refused(2, 2));
+    assert_eq!(text::parse(b"v0 1 2 0 1 0 0 00"), refused(0, 0));
+    assert_eq!(text::parse(b"v1.3 seam"), Some(Parsed::Seam));
+    let Some(Parsed::Unsupported(e)) = text::parse(b"v2 1 2 0 1 0 0 00") else { unreachable!() };
     assert!(e.newer());
-    assert_eq!(e.to_string(), "seclog format 7.0 is newer than this reader's 6.0");
-    let Some(Parsed::Unsupported(e)) = text::parse(b"v5 1 2 0 1 0 0 00") else { unreachable!() };
-    assert_eq!((e.newer(), e.to_string()), (false, "seclog format 5.0 is older than this reader's 6.0".to_string()));
+    assert_eq!(e.to_string(), "seclog format 2.0 is newer than this reader's 1.0");
+    let Some(Parsed::Unsupported(e)) = text::parse(b"v0 1 2 0 1 0 0 00") else { unreachable!() };
+    assert_eq!((e.newer(), e.to_string()), (false, "seclog format 0.0 is older than this reader's 1.0".to_string()));
 }
 
 /// The last class slot, 31, is a class like any other: an event of it is

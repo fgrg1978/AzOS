@@ -12,12 +12,14 @@
 //!
 //! # How it changes
 //!
-//! There is no tagged release and nothing outside this tree builds against
-//! the crate, so a layout or a number changes in place, with every reader in
-//! the same commit. What keeps the two sides of the boundary equal:
+//! Every surface froze at [`version::ABI_V1`] (1.0). From there it only grows
+//! by adding: a new number, op, field at the end or variant, with its
+//! surface's minor raised in the same commit. Nothing is renumbered, moved or
+//! removed (`tools/lint/abi_snapshot.py` refuses it). What keeps the two sides
+//! of the boundary equal:
 //!
-//! - [`ABI_VERSION`] (below): the loader, the vDSO and `RobotInfo` refuse a
-//!   program built against another version.
+//! - [`ABI`] (below): the loader and the vDSO refuse a program built against
+//!   another major, or a newer minor than the kernel's.
 //! - The structs that cross the boundary whole (`SpawnReq`, `StartupBlock`,
 //!   `MsgDesc`, the io_ring page) start with one [`version::Header`] (major,
 //!   minor, size), which every reader checks with [`version::check`].
@@ -81,56 +83,54 @@ pub mod vdso;
 /// The version header of the structs that cross the boundary whole.
 pub mod version;
 
-/// AZOS ABI version. Bumps on **major** breaking change only.
+/// The version of the native ABI: the syscall table, the `SYS_INVOKE` ops, the
+/// handle format and the shared definitions without a version of their own.
+/// It froze at [`version::ABI_V1`]; from there it only grows by adding, and
+/// each addition raises the minor ([`version`] says the rule). The result
+/// codes have their own [`error::STATUS_VERSION`], and each struct that
+/// crosses the boundary whole its header. Two places compare it, and a
+/// mismatch is refused at each:
 ///
-/// Version 2 was the native ABI of `SYS_INVOKE` and the 33-call table
-/// (`syscall_nr`); version 3 is the same table with `SYS_IPC_ACCEPT`'s
-/// descriptor form reading `a1` as flags (`IPC_ACCEPT_F_POLL`, any other bit
-/// `Invalid`), which a version-2 program left as garbage. Version 4 is the
-/// first with the native result codes, which before it shared Linux's errno
-/// numbers. Version 5 makes sockets native: `DOMAIN_SOCKET` takes a kind and
-/// a bind address, every socket op one `net::SockAddr`, `NODE_CONNECT` a
-/// deadline. Version 6 is the typed native surface as one: `SYS_STOP` (was
-/// `SYS_ALERT`) takes a `ushell::StopReason` and refuses a fifth word other
-/// than 0, `DOMAIN_WAIT` answers an `exit_note::ExitNote`, `SpawnReq` 4 lends
-/// by role, the file and memory calls take `fs::OpenFlags`, `mem::Prot` and
-/// `mem::MapFlags` and answer an `fs::Stat`, and `SYS_THREAD_CREATE` answers
-/// the `Cap<Thread>` that `SYS_IPC_REPLY_DELEGATE` takes. Version 7 refuses
-/// the words no call reads (a `SYS_INVOKE` descriptor's flags, badge,
-/// deadline and clock; a sent badge; a handle word past 32 bits), answers
-/// `TimedOut` from `DOMAIN_WAIT` for a child not yet ended, moves
-/// `DOMAIN_CHILD_CAP` and `DOMAIN_SUP_GIVE_UP` to `CLASS_ADMIN`, and decodes
-/// every exit note and stat record (`Other`). Version 8 takes a handle where
-/// a task id was: `DOMAIN_WAIT` on a child's `Cap<Domain>` (or `DOMAIN_SELF`
-/// for any child) with the note in its reply word, `DOMAIN_SUP_GIVE_UP`'s
-/// `w0` and `SYS_SCHEDCTL`'s `a0`. Version 9 starts `SpawnReq`,
-/// `StartupBlock`, `MsgDesc` and the io_ring page with a
-/// [`version::Header`] each. Version 10 makes the launch authority a handle:
-/// `SYS_SPAWN_EX` takes the `Cap<Launch>` in `a0` and the path in `a2`, and
-/// `CAP_INFO_LAUNCH` finds a grant by its target's name. It versions the
-/// syscall surface; the result codes are versioned by
-/// `error::STATUS_VERSION` alone. Three places read it, and a mismatch is
-/// refused at each:
-///
-///  * **The loader.** `libsys` carries an ELF note (`.note.azos.abi`, name
-///    `AZOS`, type [`ABI_NOTE_TYPE`], the version as its 4-byte descriptor); the
-///    kernel's ELF loader refuses an image whose note names another version.
-///    An image with no note (a hand-assembled test, a Linux program) is not
-///    refused: it is not built on `libsys`.
-///  * **The vDSO.** The kernel publishes the version of the ABI it implements at
-///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` compares it with
+///  * **The loader.** `libsys` and `stdrt` carry an ELF note
+///    (`.note.azos.abi`, name `AZOS`, type [`ABI_NOTE_TYPE`], [`ABI_VERSION`]
+///    as its 4-byte descriptor). The kernel's ELF loader refuses an image of
+///    another major, or of a newer minor than its own (`Version::serves`), and
+///    an image built before the freeze, whose note has the type
+///    [`ABI_NOTE_TYPE_PRE_V1`], by that name. An image with no note (a
+///    hand-assembled test, a Linux program) is not refused: it is not built
+///    on `libsys`.
+///  * **The vDSO.** The kernel publishes [`ABI_VERSION`] at
+///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` asks it to serve
 ///    the version the program was built against.
-///  * **`RobotInfo`.** The firmware version in `types::RobotInfo`.
-pub const ABI_VERSION: u32 = 10;
+pub const ABI: version::Version = version::Version::new(1, 0);
+/// [`ABI`] as the word the ELF note, the vDSO page, `RobotInfo` and a
+/// package's `abi` carry ([`version::Version::to_word`]).
+pub const ABI_VERSION: u32 = ABI.to_word();
 
 /// The note type of the `.note.azos.abi` ELF note (name `AZOS`).
-pub const ABI_NOTE_TYPE: u32 = 1;
+pub const ABI_NOTE_TYPE: u32 = 2;
+/// The note type an image built before the freeze carries, its descriptor a
+/// plain number (2..=10). The loader refuses it by this name.
+pub const ABI_NOTE_TYPE_PRE_V1: u32 = 1;
 /// The name of that note, with its terminating NUL.
 pub const ABI_NOTE_NAME: &[u8; 5] = b"AZOS\0";
+
+// Every surface with a struct header froze at the major of ABI_V1, and an
+// addition never moves it.
+const _: () = assert!(
+    ABI.major == version::ABI_V1.major
+        && ushell::SPAWN_REQ_MAJOR == version::ABI_V1.major
+        && ushell::STARTUP_MAJOR == version::ABI_V1.major
+        && ipc_msg::MSG_MAJOR == version::ABI_V1.major
+        && io_ring::IO_RING_MAJOR == version::ABI_V1.major
+        && error::STATUS_VERSION.major == version::ABI_V1.major
+        && vdso::VDSO_LAYOUT.major == version::ABI_V1.major
+        && vdso::VDSO_TASK.major == version::ABI_V1.major
+);
 
 /// Re-exports for the most-used items.
 pub mod prelude {
     pub use crate::cap::{Cap, CapHandle, CapKind, CapPerms, CapRef, CAP_NULL};
     pub use crate::error::Status;
-    pub use crate::ABI_VERSION;
+    pub use crate::{ABI, ABI_VERSION};
 }

@@ -96,7 +96,7 @@ pub use types::{
 };
 pub use deadline::{band_entry, BandEntry, DeadlineRefusal, ProfileFault, SchedProfile, RT_BAND_THRESHOLD};
 pub use paths::{CAPS_SIG_PATH, CAPS_TOML_PATH, SCHED_SIG_PATH, SCHED_TOML_PATH};
-pub use verify::{verify_config_sig_v2, verify_signature, ConfigSigError, VerifyError, CONFIG_SIG_V2_LEN, SIDECAR_MAX, TRUSTED_PUBKEY};
+pub use verify::{verify_config_sig, verify_signature, ConfigSigError, VerifyError, CONFIG_SIG_LEN, SIDECAR_MAX, TRUSTED_PUBKEY};
 
 /// Top-level errors a boot loader is expected to discriminate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

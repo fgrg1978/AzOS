@@ -372,7 +372,7 @@ tests/host/mcp-tests/src/json.rs	1
 tests/host/mcp-tests/src/jsonrpc.rs	3
 tests/host/mcp-tests/src/mcp.rs	1
 tests/host/mcpd-tests/src/tests.rs	31
-tests/host/micro-tests/src/kernel.rs	35
+tests/host/micro-tests/src/kernel.rs	34
 tests/host/micro-tests/src/lib.rs	32
 tests/host/mm-tests/src/aging.rs	18
 tests/host/mm-tests/src/buddy_tests.rs	19
@@ -618,7 +618,7 @@ tests/host/syscall-tests/src/image_binding.rs	4
 tests/host/syscall-tests/src/image_cache_tests.rs	9
 tests/host/syscall-tests/src/image_frames_tests.rs	5
 tests/host/syscall-tests/src/info_forwarders.rs	3
-tests/host/syscall-tests/src/invoke_guards.rs	17
+tests/host/syscall-tests/src/invoke_guards.rs	16
 tests/host/syscall-tests/src/ioring_ops_guards.rs	46
 tests/host/syscall-tests/src/ipc_deadline_tests.rs	22
 tests/host/syscall-tests/src/irq_route.rs	2

@@ -680,7 +680,7 @@ fn an_irq_bind_refuses_in_its_documented_order() {
     let forged_port = CapHandle::pack(ty::PORT, 1, 78).as_raw() as u64;
     let any = DEVICE_IRQ_CPU_ANY;
 
-    assert_eq!(irq_invoke(irq, op(CapKind::Device, CLASS_DRIVER, 99), 0, 0, 0), errno(Status::Invalid), "an unknown op");
+    assert_eq!(irq_invoke(irq, op(CapKind::Device, CLASS_DRIVER, 99), 0, 0, 0), errno(Status::Unsupported), "an unknown op");
     assert_eq!(irq_ack_op(forged_irq), errno(Status::CapStale), "a forged line, ACK");
     assert_eq!(irq_bind_op(forged_irq, port, 1, any), errno(Status::CapStale), "a forged line, bind");
     assert_eq!(irq_bind_op(wo_irq, port, 1, any), errno(Status::CapPerms), "a line without READ");

@@ -38,9 +38,8 @@
 //!
 //! **Versions.** Each byte form names its own, `major.minor`: the full form
 //! in byte [`OFF_VERSION`] (major in the low nibble, minor in the high one:
-//! the layout of version 2 is 2.0), the compact form in every payload's high
-//! nibble of byte 3 (major in its low two bits, minor in its high two: the
-//! layout version 2 is 2.0). A reader decodes any minor of its major: it skips
+//! byte 1 is 1.0), the compact form in every payload's high nibble of byte 3
+//! (major in its low two bits, minor in its high two: 1 is 1.0). A reader decodes any minor of its major: it skips
 //! the bytes past the length it knows, ignores the reserved ones, and leaves
 //! out a compact part it does not know unless the part's number has
 //! [`PART_CRITICAL`], which refuses the receipt. Another major is refused with
@@ -72,7 +71,7 @@ pub const COMPACT_BASE_CODE: u8 = 0x1B;
 /// Flight-recorder payload code of the compact parts after the first.
 pub const COMPACT_EXT_CODE: u8 = 0x1C;
 /// The compact layout's major.
-pub const COMPACT_MAJOR: u8 = 2;
+pub const COMPACT_MAJOR: u8 = 1;
 /// The compact layout's minor.
 pub const COMPACT_MINOR: u8 = 0;
 /// The compact layout's version, in the high nibble of every payload's byte 3.
@@ -225,7 +224,7 @@ pub const OFF_RESERVED: usize = 102;
 pub const OFF_CITES: usize = 104;
 
 /// The full form's major.
-pub const FULL_MAJOR: u8 = 2;
+pub const FULL_MAJOR: u8 = 1;
 /// The full form's minor.
 pub const FULL_MINOR: u8 = 0;
 /// The full form's version, byte [`OFF_VERSION`].

@@ -46,7 +46,7 @@ fn sentinel() -> ProvenanceRecord {
 /// goes red.
 #[test]
 fn receipt_full_form_matches_the_design_table() {
-    assert_eq!((PROVENANCE_SIZE, PROVENANCE_WORDS, PROVENANCE_VERSION), (152, 19, 2));
+    assert_eq!((PROVENANCE_SIZE, PROVENANCE_WORDS, PROVENANCE_VERSION), (152, 19, 1));
     assert_eq!(core::mem::size_of::<ProvenanceRecord>(), 152);
     let b = sentinel().to_bytes();
     assert_eq!((b[0], b[1], b[2], b[3]), (0x11, 0x22, PROVENANCE_VERSION, 0x33));
@@ -102,10 +102,10 @@ fn receipt_round_trips_through_bytes_and_words() {
 #[test]
 fn receipt_decoder_refuses_another_version_and_reserved_bytes() {
     let good = sentinel().to_bytes();
-    for v in [0u8, 1, 3, 255] {
+    for v in [0u8, 2, 3, 255] {
         let mut b = good;
         b[2] = v;
-        assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Version { form: "decision/full", reader: (2, 0), record: (v & 0xF, v >> 4) }), "version {v}");
+        assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Version { form: "decision/full", reader: (1, 0), record: (v & 0xF, v >> 4) }), "version {v}");
     }
     for at in [102usize, 103] {
         let mut b = good;

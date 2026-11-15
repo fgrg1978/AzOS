@@ -17,9 +17,11 @@
 //! [`EffectLoop`]s: the base creates them, as safety tasks, from the
 //! descriptor the extension's driver registers.
 
-/// The contract's level. A change to [`Provider`] or [`Manifest`] that an
-/// extension built against the old shape could not meet raises it.
-pub const API_LEVEL: u16 = 6;
+/// The contract's major. It froze at 1: [`Provider`] and [`Manifest`] only
+/// grow by adding, each addition raising [`API_MINOR`].
+pub const API_LEVEL: u16 = 1;
+/// The contract's minor: the additions since its major.
+pub const API_MINOR: u16 = 0;
 
 /// What an extension owns of the machine's effects, as the actuation core
 /// drives it.

@@ -10,13 +10,18 @@ sizes and offsets the tree asserts, record, wire and package format constants
 and their tags, IDL interfaces (id, level, methods in order), libsys's public
 functions and re-exports, the topology keywords and the Kconfig symbol names.
 
-Each surface has a status in the snapshot, `@status`:
+Every surface has a `major.minor` (one or more version specs below: a
+`Version::new(M, m)` constant, a major and a minor constant, or the level of
+each IDL interface), and froze at 1.0 (azos_abi::version::ABI_V1) or at the
+major it had. Each surface has a status in the snapshot, `@status`:
 
   report   a difference is printed and the lint passes;
-  frozen   the tree must equal the snapshot. An addition, or a change that
-           comes with a bump of the surface's version constant, is recorded
-           with --write. A removal or a change without that bump is refused,
-           by the check and by --write.
+  frozen   the tree must equal the snapshot, but for additions: a frozen
+           surface only grows by adding, and an addition raises its minor (an
+           IDL method its interface's level). A removal, a change, another
+           major, a lower minor, or an addition with no minor raised is
+           refused, by the check and by --write; an addition with its minor
+           raised is recorded with --write.
 
   abi_snapshot.py                 compare the tree with the snapshot
   abi_snapshot.py --write         record the tree (keeps every @status)
@@ -58,62 +63,66 @@ class Src:
 
 
 A = "crates/core/abi/src/"
-ABI = "syscall:const ABI_VERSION"
+ABI = "syscall:const ABI"
 
-# name, version keys (a key of the surface, or "surface:key"; "iface" = each
-# interface's own `iface NAME` fact; a tuple is one key, its first member that
-# either compared side has, else its last), sources.
+# name, version specs, sources. A spec is a key whose value is a
+# `Version::new(M, m)`, a (major key, minor key) pair, "surface:spec" for
+# another surface's, or "iface" (each interface's own `iface NAME` fact, its
+# level the minor of its methods).
 SURFACES = [
-    ("syscall", [ABI], [Src(A + "lib.rs", kinds="const"), Src(A + "syscall_nr.rs")]),
+    ("syscall", ["const ABI"], [Src(A + "lib.rs", kinds="const"), Src(A + "syscall_nr.rs")]),
     ("invoke", [ABI], [Src(A + "invoke.rs", bodies=("op", "op_kind", "op_class", "op_of"))]),
     ("cap", [ABI], [Src(A + "cap.rs", priv=True)]),
-    ("errors", [("const STATUS_VERSION", ABI)], [Src(A + "error.rs"), Src(A + "families.rs"), Src(A + "exit_status.rs"),
-                       Src(A + "fault.rs")]),
-    ("spawn", ["const SPAWN_REQ_MAJOR", "const SPAWN_REQ_MINOR", "const STARTUP_MAJOR", "const STARTUP_MINOR", ABI],
+    ("errors", ["const STATUS_VERSION"], [Src(A + "error.rs"), Src(A + "families.rs"), Src(A + "exit_status.rs"),
+                                          Src(A + "fault.rs")]),
+    ("spawn", [("const SPAWN_REQ_MAJOR", "const SPAWN_REQ_MINOR"), ("const STARTUP_MAJOR", "const STARTUP_MINOR"), ABI],
      [Src(A + "ushell.rs")]),
-    ("io_ring", ["const IO_RING_MAJOR", "const IO_RING_MINOR"], [Src(A + "io_ring.rs")]),
-    ("ipc_msg", ["const MSG_MAJOR", "const MSG_MINOR"], [Src(A + "ipc_msg.rs")]),
-    ("vdso", ["const VDSO_LAYOUT_VERSION", "const VDSO_TASK_VERSION"], [Src(A + "vdso.rs")]),
+    ("io_ring", [("const IO_RING_MAJOR", "const IO_RING_MINOR")], [Src(A + "io_ring.rs")]),
+    ("ipc_msg", [("const MSG_MAJOR", "const MSG_MINOR")], [Src(A + "ipc_msg.rs")]),
+    ("vdso", ["const VDSO_LAYOUT", "const VDSO_TASK"], [Src(A + "vdso.rs")]),
     ("abi_types", [ABI], [Src(A + f) for f in ("time.rs", "types.rs", "foreign.rs", "nic_queue.rs",
                                                 "power.rs", "sensor_sample.rs", "trace.rs", "rt_levels.rs",
                                                 "version.rs")]),
     ("libsys", [ABI], [Src("crates/core/libsys/src", kinds="fn,use,const,struct,enum")]),
-    ("idl", ["iface"], [Src("crates/core/idl/src/lib.rs", kinds="const"),
+    ("idl", [ABI, "iface"], [Src("crates/core/idl/src/lib.rs", kinds="const"),
                         Src("", kinds="iface", grep="#[azos_interface(", roots=("crates", "userspace"),
                             skip=("crates/core/idl/", "crates/core/idl-macros/", "userspace/tests/"))]),
-    ("records", ["const record::VERSION"],
+    ("records", ["const record::VERSION_OF"],
      [Src("crates/core/rings/src/region/record.rs", kinds="const,struct,tag", ns="record::",
           structs="Envelope|RingSpec"),
       Src("crates/core/records/src/lib.rs", kinds="const", ns="records::")]),
-    ("seclog", ["const VERSION"],
+    ("seclog", ["const VERSION_OF"],
      [Src("crates/core/seclog/src/lib.rs", kinds="const,enum,struct,tag",
           structs="Event|Anchor|Seal|Loss|Held", bodies=("canon",)),
       Src("crates/core/seclog/src/chain.rs", kinds="tag"), Src("crates/core/seclog/src/text.rs", kinds="const,tag")]),
-    ("decision", ["const COMPACT_VERSION"], [Src("crates/core/decision/src/prov.rs", kinds="const,struct,size")]),
-    ("rpc", ["const VERSION"],
+    ("decision", [("const COMPACT_MAJOR", "const COMPACT_MINOR"), ("const FULL_MAJOR", "const FULL_MINOR")],
+     [Src("crates/core/decision/src/prov.rs", kinds="const,struct,size")]),
+    ("rpc", [("const VERSION", "const VERSION_MINOR")],
      [Src("userspace/lib/rpc/src/wire.rs", kinds="const,enum,struct,tag", structs="Header|Caveat|Token",
           bodies=("put_header", "get_header", "put_desc", "get_desc", "get_data", "put_token", "get_token")),
       Src("userspace/lib/rpc/src/chan.rs", kinds="tag")]),
-    ("estop", ["const VERSION"],
+    ("estop", [("const VERSION", "const VERSION_MINOR")],
      [Src("crates/core/actuation/src/estop_ingress.rs", kinds="const,enum,struct,tag", structs="Release|View")]),
-    ("pkg", ["const pkg::FORMAT", "const idx::FORMAT", "const idx::BODY_FORMAT"],
+    ("pkg", [("const pkg::FORMAT", "const pkg::FORMAT_MINOR"), ("const idx::FORMAT", "const idx::FORMAT_MINOR"),
+             ("const idx::BODY_FORMAT", "const idx::BODY_FORMAT_MINOR")],
      [Src("crates/core/pkg/src/container.rs", kinds="const,enum,tag", ns="pkg::"),
       Src("crates/core/pkg/src/index.rs", kinds="const,enum,tag", ns="idx::")]),
-    ("image", ["const OTA_HEADER_VERSION", ABI],
+    ("image", [("const OTA_HEADER_VERSION", "const OTA_HEADER_MINOR"), ("const DELTA_FORMAT", "const DELTA_FORMAT_MINOR"),
+               ABI],
      [Src("crates/core/image/src/lib.rs", kinds="const"), Src("crates/core/ota/src/pure.rs", kinds="const,tag"),
       Src("crates/core/crypto/src/sig.rs", kinds="const,tag")]),
-    ("topology", ["const CONFIG_SIG_VERSION"],
+    ("topology", [("const CONFIG_SIG_VERSION", "const CONFIG_SIG_MINOR"), "const VERSION_OF"],
      [Src("crates/core/topology/src/verify.rs", kinds="const,tag"),
       Src("crates/core/topology/src/signed.rs", kinds="const,enum"),
-      Src("crates/core/topology/src/parser.rs", kinds="kw")]),
+      Src("crates/core/topology/src/parser.rs", kinds="kw,const")]),
     # The contracts third parties build against: extensions, Linux driver
     # modules, the resident monitor, auditors of the security log.
-    ("ext_api", ["const API_LEVEL"], [Src("crates/core/ext-api/src/lib.rs", kinds="const,struct,enum,fn,type")]),
-    ("lx_host", ["const HOST_ABI_VERSION"],
+    ("ext_api", [("const API_LEVEL", "const API_MINOR")], [Src("crates/core/ext-api/src/lib.rs", kinds="const,struct,enum,fn,type")]),
+    ("lx_host", [("const HOST_ABI_VERSION", "const HOST_ABI_MINOR")],
      [Src("crates/drivers/lx/HOST_ABI", reader=lambda t, p: symbol_facts(t, p)),
       Src("userspace/services/lxsrv/src/main.rs", reader=lambda t, p: lx_host_facts(t, p))]),
-    ("hyp", ["const hyp::ABI_VERSION"], [Src("crates/core/hyp-api/src/lib.rs", ns="hyp::")]),
-    ("audit", ["const CONTRACT_VERSION"],
+    ("hyp", [("const hyp::ABI_VERSION", "const hyp::ABI_MINOR")], [Src("crates/core/hyp-api/src/lib.rs", ns="hyp::")]),
+    ("audit", [("const CONTRACT_VERSION", "const CONTRACT_MINOR")],
      [Src("userspace/lib/audit/src/lib.rs", kinds="const,struct,enum,fn,use,type")]),
     ("kconfig", [], [Src("", kconfig=True)]),
 ]
@@ -560,7 +569,7 @@ def symbol_facts(src, path):
 
 
 LX_HOST_FN = re.compile(r"\bfn\s+host_abi\s*\(")
-LX_HOST_VERSION = re.compile(r"\bpub\s+const\s+HOST_ABI_VERSION\s*:([^=;]+)=([^;]+);")
+LX_HOST_VERSION = re.compile(r"\bpub\s+const\s+(HOST_ABI_VERSION|HOST_ABI_MINOR)\s*:([^=;]+)=([^;]+);")
 LX_HOST_ARM = re.compile(r'b"(\w+)"\s*=>\s*\w+\s+as\s+((?:unsafe\s+)?extern\s+"C"\s+fn\s*\([^)]*\)(?:\s*->\s*[\w*\s]+?)?)\s+as\s+usize')
 
 
@@ -568,7 +577,7 @@ def lx_host_facts(src, path):
     """The server's `HOST_ABI_VERSION`, and `sig NAME` with its C type for each
     arm of its `host_abi` resolver."""
     code, mask = scan(src)
-    out = [Fact("const HOST_ABI_VERSION", norm(f"{v.group(1)}={v.group(2)}"), f"{path}:{line_of(src, v.start())}")
+    out = [Fact(f"const {v.group(1)}", norm(f"{v.group(2)}={v.group(3)}"), f"{path}:{line_of(src, v.start())}")
            for v in LX_HOST_VERSION.finditer(code)]
     m = LX_HOST_FN.search(code)
     if not m:
@@ -651,42 +660,115 @@ def dump(path, status, facts):
                 f.write(f"{surf}\t{k}\t{facts[surf][k]}\n")
 
 
-def version_value(snap_or_tree, surf, vkey, key):
-    """The value of the version fact `vkey` that governs `key` of `surf`."""
-    if vkey == "iface":
-        scope = key.split(" ", 1)[1].split(".")[0].split("::")[0] if " " in key else ""
-        return snap_or_tree.get(surf, {}).get(f"iface {scope}")
-    if ":" in vkey and vkey.split(":", 1)[0] in SURFACE_NAMES:
-        s2, k2 = vkey.split(":", 1)
-        return snap_or_tree.get(s2, {}).get(k2)
-    return snap_or_tree.get(surf, {}).get(vkey)
+# ---- versions: every surface's major.minor ----------------------------------
+
+VERSION_NEW = re.compile(r"(?:Version|Header)::new\(([^,()]+),([^,()]+)")
 
 
-def governing(old, new, surf):
-    """The version keys in force for `surf` between `old` and `new`. A constant
-    that appears on the new side governs already: its appearance is the bump."""
-    out = []
+def spec_keys(surf):
+    """The fact keys of `surf` its own version specs read."""
+    out = set()
     for v in VKEYS[surf]:
-        if isinstance(v, tuple):
-            v = next((a for a in v if version_value(old, surf, a, "") is not None
-                      or version_value(new, surf, a, "") is not None), v[-1])
-        out.append(v)
+        for k in (v if isinstance(v, tuple) else (v,)):
+            if k != "iface" and not (":" in k and k.split(":", 1)[0] in SURFACE_NAMES):
+                out.add(k)
     return out
 
 
-def is_version_key(surf, key):
-    alts = [a for v in VKEYS[surf] for a in (v if isinstance(v, tuple) else (v,))]
-    return any(v == key or (v == "iface" and key.startswith("iface ")) for v in alts)
+def number(snap, surf, expr, depth=0):
+    """The integer `expr` (a literal, or the name of an integer or `Version`
+    constant of `surf`, `.major`/`.minor` of one) stands for, or None."""
+    expr = re.sub(r"\s+as\s+\w+$", "", expr.strip())
+    if re.fullmatch(r"\d[\d_]*", expr):
+        return int(expr.replace("_", ""))
+    if re.fullmatch(r"0x[0-9a-fA-F_]+", expr):
+        return int(expr.replace("_", ""), 16)
+    m = re.fullmatch(r"([A-Za-z_]\w*(?:::\w+)*)(?:\.(major|minor))?", expr)
+    if not m or depth > 4:
+        return None
+    name = m.group(1).split("::")[-1]
+    val = next((v for k, v in snap.get(surf, {}).items() if k.startswith("const ") and k.split("::")[-1].split(" ")[-1] == name), None)
+    if val is None:
+        return None
+    if m.group(2):
+        pair = parse_version(snap, surf, val, depth + 1)
+        return None if pair is None else pair[0 if m.group(2) == "major" else 1]
+    return number(snap, surf, val.split("=", 1)[-1], depth + 1)
 
 
-def iface_id(v):
-    m = re.search(r"\bid=([^,]+)", v or "")
+def parse_version(snap, surf, val, depth=0):
+    """(major, minor) of a `Version::new(a, b)` value, or None."""
+    m = VERSION_NEW.search(val or "")
+    if not m:
+        return None
+    a, b = number(snap, surf, m.group(1), depth), number(snap, surf, m.group(2), depth)
+    return None if a is None or b is None else (a, b)
+
+
+def version_of(snap, surf, spec):
+    """(major, minor) the spec `spec` of `surf` reads in `snap`, or None."""
+    if isinstance(spec, tuple):
+        # A major whose minor constant is not there yet is that major's .0.
+        a, b = (number(snap, surf, snap.get(surf, {}).get(k, "").split("=", 1)[-1]) if k in snap.get(surf, {}) else None
+                for k in spec)
+        return None if a is None else (a, 0 if b is None else b)
+    if ":" in spec and spec.split(":", 1)[0] in SURFACE_NAMES:
+        s2, k2 = spec.split(":", 1)
+        return version_of(snap, s2, k2)
+    return parse_version(snap, surf, snap.get(surf, {}).get(spec))
+
+
+def spec_name(spec):
+    return "+".join(spec) if isinstance(spec, tuple) else spec
+
+
+def iface_of(key):
+    """The interface a key of the IDL surface belongs to, or None."""
+    m = re.match(r"(?:iface|method) (\w+)", key)
     return m.group(1) if m else None
 
 
+def iface_parts(v):
+    """{field: value} of an `iface` fact (`id=7,level=2,words=4`)."""
+    return dict(p.split("=", 1) for p in (v or "").split(",") if "=" in p)
+
+
+# Facts an addition moves: a bound, a mask or a list of what is known. With
+# the surface's minor raised, such a fact may only extend.
+GROWS = re.compile(r"const (?:\w+::)*\w*(?:_KNOWN|_ALL|RESERVED_UPPER|LAST|_COUNT|CAP_TYPED_SYSCALLS)$")
+
+
+def grows(key, a, b):
+    """Does fact `key` only extend from `a` to `b`: a struct with more fields
+    at the end, a larger size, or a bound, mask or list of `GROWS` that keeps
+    every old value?"""
+    if key.startswith("struct "):
+        fa, fb = re.search(r"fields=(\d+)", a), re.search(r"fields=(\d+)", b)
+        return bool(fa and fb) and int(fb.group(1)) > int(fa.group(1)) and \
+            re.sub(r"fields=\d+", "", a) == re.sub(r"fields=\d+", "", b)
+    if key.startswith("size "):
+        return a.isdigit() and b.isdigit() and int(b) > int(a)
+    if not GROWS.match(key) or "=" not in a or "=" not in b:
+        return False
+    (ta, va), (tb, vb) = a.split("=", 1), b.split("=", 1)
+    if ta != tb:
+        return False
+    if va.isdigit() and vb.isdigit():
+        return int(vb) > int(va)
+    la, lb = re.fullmatch(r"&\[(.*?),?\]", va), re.fullmatch(r"&\[(.*?),?\]", vb)
+    if la and lb:
+        xa, xb = la.group(1).split(","), lb.group(1).split(",")
+        return len(xb) > len(xa) and xb[:len(xa)] == xa
+    terms = lambda v: set(v.split("|"))  # noqa: E731
+    return "|" in vb and terms(va) < terms(vb)
+
+
 def compare(old, new, status, only=None):
-    """[(surface, status, adds, dels, chgs, breaking)] where `breaking` lists
-    the removals and changes no version bump covers."""
+    """[(surface, status, adds, dels, chgs, breaking)]: `breaking` lists, as
+    (key, why), what a frozen surface does not take. A frozen surface only
+    grows by adding, and an addition raises its minor: a removal, a change,
+    another major, a lower minor, or an addition with no minor raised is
+    breaking."""
     res = []
     for surf in SURFACE_NAMES:
         if only and surf not in only:
@@ -695,18 +777,45 @@ def compare(old, new, status, only=None):
         adds = sorted(k for k in n if k not in o)
         dels = sorted(k for k in o if k not in n)
         chgs = sorted(k for k in n if k in o and n[k] != o[k])
-        breaking = []
-        vkeys = governing(old, new, surf)
-        for k in dels + chgs:
-            if is_version_key(surf, k):
-                # Removing a version, or renumbering an interface, is never a bump.
-                if k in dels or (k.startswith("iface ") and iface_id(o[k]) != iface_id(n[k])):
-                    breaking.append(k)
+        breaking, raised = [], False
+        for spec in VKEYS[surf]:
+            if spec == "iface":
                 continue
-            bumped = any(version_value(new, surf, v, k) not in (None, version_value(old, surf, v, k))
-                         for v in vkeys)
-            if not bumped:
-                breaking.append(k)
+            vo, vn = version_of(old, surf, spec), version_of(new, surf, spec)
+            if vo and not vn:
+                breaking.append((spec_name(spec), "its version is gone"))
+            elif vo and vn and vn[0] != vo[0]:
+                breaking.append((spec_name(spec), f"another major ({vo[0]}.{vo[1]} -> {vn[0]}.{vn[1]})"))
+            elif vo and vn and vn[1] < vo[1]:
+                breaking.append((spec_name(spec), f"a lower minor ({vo[0]}.{vo[1]} -> {vn[0]}.{vn[1]})"))
+            elif vn and (not vo or vn[1] > vo[1]):
+                raised = True
+        own = spec_keys(surf)
+        for k in dels:
+            if k not in own:
+                breaking.append((k, "removed"))
+        for k in chgs:
+            if k in own:
+                continue
+            if k.startswith("iface "):
+                a, b = iface_parts(o[k]), iface_parts(n[k])
+                la, lb = int(a.get("level", "0") or 0), int(b.get("level", "0") or 0)
+                if {x: y for x, y in a.items() if x != "level"} != {x: y for x, y in b.items() if x != "level"} or lb < la:
+                    breaking.append((k, "changed"))
+                continue
+            if not (raised and grows(k, o[k], n[k])):
+                breaking.append((k, "changed"))
+        for k in adds:
+            if k in own:
+                continue
+            i = iface_of(k) if "iface" in VKEYS[surf] else None
+            if i is not None:
+                ok_ = f"iface {i}" not in o or (int(iface_parts(n.get(f"iface {i}")).get("level", "0") or 0)
+                                                > int(iface_parts(o.get(f"iface {i}")).get("level", "0") or 0))
+            else:
+                ok_ = raised
+            if not ok_:
+                breaking.append((k, "added without its minor raised"))
         if adds or dels or chgs:
             res.append((surf, status.get(surf, "report"), adds, dels, chgs, breaking))
     return res
@@ -718,17 +827,18 @@ def report(diffs, old, new, out=sys.stdout, limit=40):
         n = len(adds) + len(dels) + len(chgs)
         if st == "frozen" and breaking:
             rc = 1
-            verdict = f"FROZEN, {len(breaking)} removal(s) or change(s) without a version bump"
+            verdict = (f"FROZEN, {len(breaking)} refused: a frozen surface only grows by adding, "
+                       "and each addition raises its minor")
         elif st == "frozen":
             rc = 1
-            verdict = "FROZEN, additive or bumped: record it with --write"
+            verdict = "FROZEN, an addition with its minor raised: record it with --write"
         else:
             verdict = "report"
         print(f"{surf}: {n} difference(s) [{verdict}]{versions(old, new, surf)}", file=out)
         rows = [f"  + {k}\t{new[surf][k]}" for k in adds] + [f"  - {k}\t{old[surf][k]}" for k in dels]
         rows += [f"  ~ {k}\t{old[surf][k]} -> {new[surf][k]}" for k in chgs]
         if st == "frozen":
-            rows = [f"  ! {k}" for k in breaking] + rows
+            rows = [f"  ! {k}: {why}" for k, why in breaking] + rows
         for r in rows[:limit]:
             print(r, file=out)
         if len(rows) > limit:
@@ -737,15 +847,17 @@ def report(diffs, old, new, out=sys.stdout, limit=40):
 
 
 def versions(old, new, surf):
-    """`; versioned by KEY OLD -> NEW` for each version key in force, but the
+    """`; versioned by SPEC OLD -> NEW` for each version spec, but the
     per-interface ones."""
     shown = []
-    for v in governing(old, new, surf):
+    for v in VKEYS[surf]:
         if v == "iface":
             continue
-        a, b = version_value(old, surf, v, ""), version_value(new, surf, v, "")
-        name = v.split(":", 1)[1] if v.split(":", 1)[0] in SURFACE_NAMES else v
-        shown.append(f"{name} {a or '(none)'}" + (f" -> {b or '(none)'}" if a != b else ""))
+        a, b = version_of(old, surf, v), version_of(new, surf, v)
+        fa, fb = (f"{x[0]}.{x[1]}" if x else "(none)" for x in (a, b))
+        name = spec_name(v)
+        name = name.split(":", 1)[1] if name.split(":", 1)[0] in SURFACE_NAMES else name
+        shown.append(f"{name} {fa}" + (f" -> {fb}" if a != b else ""))
     return f"; versioned by {', '.join(shown)}" if shown else ""
 
 
@@ -857,7 +969,6 @@ def self_test():
 
     ex = flat(extract(Tree(REPO)))
     rpc = ex.get("rpc", {})
-    ok(rpc.get("const VERSION", "").startswith("u8="), "the real rpc surface has its VERSION")
     ok("variant Kind::Hello" in rpc and "field Header.ctr" in rpc, "the real rpc surface has Kind and Header")
     ok(re.fullmatch(r"u64=\d+", ex.get("syscall", {}).get("const SYS_INVOKE", "")), "the real syscall table")
     ok(len(ex.get("kconfig", {})) > 500, "the Kconfig symbols")
@@ -876,91 +987,113 @@ def self_test():
     def run(new):
         return report(compare(ex, new, status), ex, new, out=sink)
 
-    ok(run(ex) == 0, "the tree against itself")
-    mut = {k: dict(v) for k, v in ex.items()}
-    mut["rpc"]["const HEADER_BYTES"] = "usize=49"
-    ok(run(mut) == 1, "canary: a frozen surface changed without a version bump passed")
-    ok(compare(ex, mut, status)[0][5] == ["const HEADER_BYTES"], "the breaking row is named")
-    bumped = {k: dict(v) for k, v in mut.items()}
-    bumped["rpc"]["const VERSION"] = "u8=99"
-    ok(not compare(ex, bumped, status)[0][5], "a bump covers the change")
-    ok(run(bumped) == 1, "a bumped frozen surface still asks for --write")
-    gone = {k: dict(v) for k, v in ex.items()}
-    del gone["rpc"]["variant Kind::Bye"]
-    ok(run(gone) == 1 and compare(ex, gone, status)[0][5], "canary: a removed frozen fact passed")
-    added = {k: dict(v) for k, v in ex.items()}
-    added["rpc"]["variant Kind::New"] = "=10"
-    ok(not compare(ex, added, status)[0][5], "an addition is not breaking")
-    rep = {k: dict(v) for k, v in ex.items()}
-    rep["syscall"]["const SYS_INVOKE"] = "u64=21"
-    ok(run(rep) == 0, "a report surface fails nothing")
-    idl = {k: dict(v) for k, v in ex.items()}
-    m = next(k for k in idl["idl"] if k.startswith("method "))
-    idl["idl"][m] = idl["idl"][m] + "x"
-    ok(compare(ex, idl, status)[0][5] == [m], "an IDL method change without a level bump is breaking")
-    iface = "iface " + m.split(" ", 1)[1].split(".")[0]
-    idl["idl"][iface] = idl["idl"][iface] + "9"
-    ok(not compare(ex, idl, status)[0][5], "the interface's level bump covers it")
+    def breaks(old, new, st=status, only=None):
+        return [k for d in compare(old, new, st, only) for k, _ in d[5]]
 
-    # errors keys on STATUS_VERSION once either side has it, on ABI_VERSION before.
-    st_err = dict(status, errors="frozen")
-    fact = next(k for k in sorted(ex["errors"]) if k.startswith("variant "))
+    def copy(t):
+        return {k: dict(v) for k, v in t.items()}
 
-    def tree(sv=None, changed=False, abi=None):
-        t = {k: dict(v) for k, v in ex.items()}
-        t["errors"].pop("const STATUS_VERSION", None)
-        if sv:
-            t["errors"]["const STATUS_VERSION"] = sv
-        if changed:
-            t["errors"][fact] = "=4094"
-        if abi:
-            t["syscall"]["const ABI_VERSION"] = abi
+    def minor_up(t, surf, key, by=1):
+        typ, val = t[surf][key].split("=", 1)
+        t[surf][key] = f"{typ}={int(val) + by}"
         return t
 
-    def breaks(old, new):
-        return next((d[5] for d in compare(old, new, st_err, ["errors"])), [])
+    ok(run(ex) == 0, "the tree against itself")
+    ok(version_of(ex, "rpc", ("const VERSION", "const VERSION_MINOR")) is not None, "the real rpc surface has its major.minor")
+    for surf in SURFACE_NAMES:
+        for spec in VKEYS[surf]:
+            if spec != "iface" and ex.get(surf):
+                ok(version_of(ex, surf, spec) is not None, f"{surf}: {spec_name(spec)} reads as major.minor")
+    mut = copy(ex)
+    mut["rpc"]["const HEADER_BYTES"] = "usize=49"
+    ok(run(mut) == 1, "canary: a frozen surface changed and passed")
+    ok(breaks(ex, mut) == ["const HEADER_BYTES"], "the refused row is named")
+    ok(breaks(ex, minor_up(copy(mut), "rpc", "const VERSION_MINOR")) == ["const HEADER_BYTES"],
+       "canary: a minor raise covered a change of a frozen surface")
+    gone = copy(ex)
+    del gone["rpc"]["variant Kind::Bye"]
+    ok(run(gone) == 1 and breaks(ex, gone) == ["variant Kind::Bye"], "canary: a removed frozen fact passed")
+    added = copy(ex)
+    added["rpc"]["variant Kind::New"] = "=10"
+    ok(breaks(ex, added) == ["variant Kind::New"], "canary: an addition without its minor raised passed")
+    ok(not breaks(ex, minor_up(copy(added), "rpc", "const VERSION_MINOR")), "an addition with the minor raised is taken")
+    ok(run(minor_up(copy(added), "rpc", "const VERSION_MINOR")) == 1, "an addition still asks for --write")
+    major = copy(added)
+    major["rpc"]["const VERSION"] = "u8=2"
+    ok("const VERSION+const VERSION_MINOR" in breaks(ex, major), "canary: another major passed")
+    low = minor_up(copy(ex), "rpc", "const VERSION_MINOR", by=0)
+    low["rpc"]["const VERSION_MINOR"] = "u8=0"
+    high = minor_up(copy(ex), "rpc", "const VERSION_MINOR", by=2)
+    ok("const VERSION+const VERSION_MINOR" in breaks(high, low), "canary: a lower minor passed")
+    bare = copy(ex)
+    del bare["rpc"]["const VERSION_MINOR"]
+    renumbered = copy(ex)
+    renumbered["rpc"]["const VERSION"] = "u8=9"
+    ok("const VERSION+const VERSION_MINOR" in breaks(bare, renumbered), "canary: a renumbered major whose minor appears passed")
+    ok(not breaks(bare, ex), "a minor constant that appears at 0 is no change")
+    # What an addition moves: a struct's field count, a size, a bound, a mask, a list.
+    ipo = {"ipc_msg": {"const MSG_MAJOR": "u16=1", "const MSG_MINOR": "u16=0", "struct MsgDesc": "repr(C) fields=2",
+                       "field MsgDesc.a": "#0 u32", "field MsgDesc.b": "#1 u32", "size MsgDesc": "8",
+                       "const LABEL_KNOWN": "u32=LABEL_A|LABEL_B"}}
+    ipn = copy(ipo)
+    ipn["ipc_msg"].update({"struct MsgDesc": "repr(C) fields=3", "field MsgDesc.c": "#2 u32", "size MsgDesc": "12",
+                           "const LABEL_C": "u32=4", "const LABEL_KNOWN": "u32=LABEL_A|LABEL_B|LABEL_C"})
+    ok(sorted(breaks(ipo, ipn, {n: "frozen" for n in SURFACE_NAMES}, ["ipc_msg"])) ==
+       sorted(["const LABEL_C", "const LABEL_KNOWN", "field MsgDesc.c", "size MsgDesc", "struct MsgDesc"]),
+       "canary: a field appended with the minor unchanged passed")
+    ipn["ipc_msg"]["const MSG_MINOR"] = "u16=1"
+    ok(not breaks(ipo, ipn, {n: "frozen" for n in SURFACE_NAMES}, ["ipc_msg"]), "a field appended with the minor raised is taken")
+    ipr = copy(ipn)
+    ipr["ipc_msg"]["const LABEL_KNOWN"] = "u32=LABEL_A|LABEL_C"
+    ok(breaks(ipo, ipr, {n: "frozen" for n in SURFACE_NAMES}, ["ipc_msg"]) == ["const LABEL_KNOWN"],
+       "canary: a mask that lost a bit passed")
+    ips = copy(ipn)
+    ips["ipc_msg"]["size MsgDesc"] = "4"
+    ok(breaks(ipo, ips, {n: "frozen" for n in SURFACE_NAMES}, ["ipc_msg"]) == ["size MsgDesc"], "canary: a struct that shrank passed")
+    sco = {"syscall": {"const ABI": "version::Version=version::Version::new(1,0)", "const SYS_NR_RESERVED_UPPER": "u64=31",
+                       "const CAP_TYPED_SYSCALLS": "&[u64]=&[SYS_A,SYS_B,]"}}
+    scn = copy(sco)
+    scn["syscall"].update({"const ABI": "version::Version=version::Version::new(1,1)", "const SYS_C": "u64=31",
+                           "const SYS_NR_RESERVED_UPPER": "u64=32", "const CAP_TYPED_SYSCALLS": "&[u64]=&[SYS_A,SYS_B,SYS_C,]"})
+    ok(not breaks(sco, scn, {n: "frozen" for n in SURFACE_NAMES}, ["syscall"]), "a syscall appended with the ABI minor raised is taken")
+    scr = copy(scn)
+    scr["syscall"]["const CAP_TYPED_SYSCALLS"] = "&[u64]=&[SYS_C,SYS_A,SYS_B,]"
+    ok(breaks(sco, scr, {n: "frozen" for n in SURFACE_NAMES}, ["syscall"]) == ["const CAP_TYPED_SYSCALLS"],
+       "canary: a list reordered passed")
+    rep = copy(ex)
+    rep["syscall"]["const SYS_INVOKE"] = "u64=21"
+    ok(run(rep) == 0, "a report surface fails nothing")
 
-    def shown(old, new):
-        buf = io.StringIO()
-        report(compare(old, new, st_err, ["errors"]), old, new, out=buf)
-        return buf.getvalue()
-
-    pre = tree()
-    ok(breaks(pre, tree(changed=True)) == [fact], "canary: before STATUS_VERSION an unbumped errors change passed")
-    ok(not breaks(pre, tree(changed=True, abi="u32=999")), "before STATUS_VERSION, an ABI_VERSION bump covers errors")
-    ok("versioned by const ABI_VERSION" in shown(pre, tree(changed=True)), "the report names ABI_VERSION before STATUS_VERSION")
-    post = tree(sv="u32=1")
-    ok(breaks(post, tree(sv="u32=1", changed=True, abi="u32=999")) == [fact],
-       "canary: with STATUS_VERSION, an ABI_VERSION bump alone covered an errors change")
-    ok(not breaks(post, tree(sv="u32=2", changed=True)), "a STATUS_VERSION bump covers an errors change")
-    ok("versioned by const STATUS_VERSION u32=1 -> u32=2" in shown(post, tree(sv="u32=2", changed=True)),
-       "the report names STATUS_VERSION and its bump")
-    ok(not breaks(pre, tree(sv="u32=1", changed=True)), "STATUS_VERSION appearing is the bump of that change")
-    ok(breaks(post, tree(changed=True, abi="u32=999")) == ["const STATUS_VERSION", fact],
-       "canary: removing STATUS_VERSION passed")
-
-    # The third-party contracts: each keys on its own version; the lx host ABI has none yet.
-    st_tp = {n: "frozen" for n in SURFACE_NAMES}
-    third = {
-        "ext_api": ("const API_LEVEL", {"const API_LEVEL": "u16=5", "field Provider.stop": "#2 fn()"}),
-        "hyp": ("const hyp::ABI_VERSION", {"const hyp::ABI_VERSION": "u64=1", "const hyp::CALL_PIN": "u64=CALL_BASE+6"}),
-        "audit": ("const CONTRACT_VERSION", {"const CONTRACT_VERSION": "u32=1", "variant Step::Empty": "#1"}),
-        "lx_host": ("const HOST_ABI_VERSION", {"const HOST_ABI_VERSION": "u32=1", "sig lxh_a": 'extern "C" fn()'}),
-    }
-    for surf, (vk, facts) in third.items():
-        fact = next(k for k in facts if k != vk)
-        old = {surf: dict(facts)}
-        moved = {surf: dict(facts, **{fact: facts[fact] + "x"})}
-        ok(next(d[5] for d in compare(old, moved, st_tp, [surf])) == [fact],
-           f"canary: {surf} drifted without its {vk} bump and passed")
-        moved[surf][vk] = facts[vk] + "1"
-        ok(not next(d[5] for d in compare(old, moved, st_tp, [surf])), f"a {vk} bump covers {surf}'s drift")
-        bumped_abi = {surf: dict(moved[surf], **{vk: facts[vk]}), "syscall": {"const ABI_VERSION": "u32=99"}}
-        ok(next(d[5] for d in compare(old, bumped_abi, st_tp, [surf])) == [fact],
-           f"canary: the syscall ABI_VERSION covered {surf}'s drift")
-    lxo = {"lx_host": {"const HOST_ABI_VERSION": "u32=1", "sym lxh_a": "export", "sig lxh_a": 'extern "C" fn()'}}
-    lxn = {"lx_host": dict(lxo["lx_host"], **{"sym lxh_b": "export", "sig lxh_b": 'extern "C" fn()'})}
-    ok(not next(d[5] for d in compare(lxo, lxn, st_tp, ["lx_host"])), "a new host ABI symbol is additive")
+    # A Version-valued spec, a cross-surface one, and the IDL's per-interface level.
+    st_all = {n: "frozen" for n in SURFACE_NAMES}
+    syso = {"syscall": {"const ABI": "version::Version=version::Version::new(1,0)", "const SYS_A": "u64=1"},
+            "invoke": {"const OP_A": "u16=op(1)"}}
+    sysn = copy(syso)
+    sysn["invoke"]["const OP_B"] = "u16=op(2)"
+    ok(breaks(syso, sysn, st_all, ["invoke"]) == ["const OP_B"], "canary: an op added with the ABI minor unchanged passed")
+    sysn["syscall"]["const ABI"] = "version::Version=version::Version::new(1,1)"
+    ok(not breaks(syso, sysn, st_all, ["invoke", "syscall"]), "the ABI's minor covers an op added to invoke")
+    sysn["syscall"]["const ABI"] = "version::Version=version::Version::new(2,0)"
+    ok(breaks(syso, sysn, st_all, ["syscall"]) == ["const ABI"], "canary: the ABI's major moved and passed")
+    resolved = {"seclog": {"const VERSION": "u8=6", "const VERSION_OF": "Version=Version::new(VERSION as u16,0)"}}
+    ok(version_of(resolved, "seclog", "const VERSION_OF") == (6, 0), "a version naming another constant resolves")
+    idl = copy(ex)
+    m = next(k for k in idl["idl"] if k.startswith("method "))
+    iface = "iface " + m.split(" ", 1)[1].split(".")[0]
+    idl["idl"][m] = idl["idl"][m] + "x"
+    ok(breaks(ex, idl, st_all, ["idl"]) == [m], "canary: an IDL method changed and passed")
+    lvl = copy(ex)
+    lvl["idl"][m + "2"] = "#[op=99] fn more(&mut self)"
+    ok(breaks(ex, lvl, st_all, ["idl"]) == [m + "2"], "canary: an IDL method added without its level raised passed")
+    lvl["idl"][iface] = re.sub(r"level=(\d+)", lambda x: f"level={int(x.group(1)) + 1}", lvl["idl"][iface])
+    ok(not breaks(ex, lvl, st_all, ["idl"]), "the interface's level raised covers the method it adds")
+    renum = copy(ex)
+    renum["idl"][iface] = re.sub(r"id=(\d+)", lambda x: f"id={int(x.group(1)) + 1000}", renum["idl"][iface])
+    ok(breaks(ex, renum, st_all, ["idl"]) == [iface], "canary: an interface renumbered passed")
+    fresh = copy(ex)
+    fresh["idl"]["iface Fresh"] = "id=999,level=1"
+    fresh["idl"]["method Fresh.go"] = "#[op=1] fn go(&mut self)"
+    ok(not breaks(ex, fresh, st_all, ["idl"]), "a new interface needs no level raised elsewhere")
     if not ex.get("audit"):
         buf = io.StringIO()
         ok(report(compare(ex, ex, status), ex, ex, out=buf) == 0 and not buf.getvalue(),
@@ -985,7 +1118,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--force-unbumped", action="store_true",
-                    help="with --write: record a frozen change without a version bump (a reviewed exception)")
+                    help="with --write: record what a frozen surface refuses (a reviewed exception)")
     ap.add_argument("--rev")
     ap.add_argument("--base", help="with --rev: compare against this revision instead of the snapshot")
     ap.add_argument("--locate", action="store_true")
@@ -1019,7 +1152,7 @@ def main():
         bad = [(s, b) for s, st, _, _, _, b in diffs if st == "frozen" and b]
         if bad and not a.force_unbumped:
             report(diffs, old, new)
-            print("abi_snapshot: refused: a frozen surface changed without its version bump")
+            print("abi_snapshot: refused: a frozen surface only grows by adding, each addition with its minor raised")
             return 1
         dump(a.snapshot, status, new)
         print(f"abi_snapshot: wrote {TSV}: {sum(len(v) for v in new.values())} facts")

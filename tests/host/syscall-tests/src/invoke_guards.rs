@@ -119,17 +119,17 @@ fn an_unknown_flag_or_a_wide_handle_is_einval() {
     assert_eq!(invoke(SELF | (1 << 32), SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), einval, "a handle past 32 bits");
 }
 
-/// **An op the handle's type has none of is `Invalid`**, not a guess at the
-/// nearest one.
+/// **An op the handle's type has none of is `Unsupported`**, not a guess at
+/// the nearest one.
 ///
 /// **Canary.** Make the `_` arm of `domain_self_op` return 0: the call
 /// answers 0.
 #[test]
-fn an_op_the_handle_type_does_not_have_is_einval() {
+fn a_missing_op_is_unsupported() {
     let _g = serial();
     ring3();
     let unknown = op(CapKind::Domain, CLASS_READ, 250) as u64;
-    assert_eq!(invoke(SELF, INVOKE_REGS | unknown, 0, 0, 0, 0), Status::Invalid.to_syscall_ret());
+    assert_eq!(invoke(SELF, INVOKE_REGS | unknown, 0, 0, 0, 0), Status::Unsupported.to_syscall_ret());
 }
 
 /// **The descriptor form takes its words from the descriptor alone**: `a3`,
@@ -529,11 +529,47 @@ fn an_endpoint_derive_refuses_a_deadline_already_past() {
 /// class.** An endpoint op on a handle of another kind is `Invalid` and the
 /// task lives; a profile with no endpoint class kills the task at the call; one
 /// listing `ENDPOINT_DERIVE` runs it; an op number of the kind the endpoint arm
-/// does not know is `Invalid`.
+/// does not know is `Unsupported`.
 ///
 /// **Canary.** Delete the `ty::ENDPOINT` arm of `dispatch`: the listed call
 /// answers `CapKind`; make `endpoint_op` answer 0 for any op: the unknown op
 /// answers 0.
+/// **An op the handle's kind does not have is `Unsupported`**, on every kind
+/// (a newer minor's op on an older kernel); an op word of another kind stays
+/// `Invalid`.
+///
+/// **Canary.** `invoke-unknown-op-invalid-canary`: the unknown op is `Invalid`.
+#[test]
+fn unknown_ops_answer_unsupported() {
+    use azos_abi::invoke::{op, CLASS_CTL, ENDPOINT_DERIVE};
+    let _g = serial();
+    let (tid, _) = ring3();
+    let unsupported = Status::Unsupported.to_syscall_ret();
+    let regs = |h: u64, o: u16| invoke(h, INVOKE_REGS | o as u64, 0, 0, 0, 0);
+    assert_eq!(regs(SELF, op(CapKind::Domain, CLASS_CTL, 0xEE)), unsupported, "the domain");
+    let con = console_cap(tid, CapPerms::WRITE);
+    let con_op = op(CapKind::Log, CLASS_CTL, 0xEE);
+    assert_eq!(regs(con, con_op), unsupported, "the console");
+    let ep = endpoint_with(tid, CapPerms::RW_DELEGATE);
+    assert_eq!(regs(ep, op(CapKind::Endpoint, CLASS_CTL, 0xEE)), unsupported, "an endpoint");
+    assert_eq!(regs(SELF, ENDPOINT_DERIVE), Status::Invalid.to_syscall_ret(), "an op of another kind");
+}
+
+/// **A `SYS_CAP_INFO` query this kernel does not have is `Unsupported`**; a
+/// known one on a handle the caller does not hold answers its own refusal.
+///
+/// **Canary.** `cap-info-unknown-invalid-canary`: the unknown query is `Invalid`.
+#[test]
+fn unknown_queries_answer_unsupported() {
+    let _g = serial();
+    ring3();
+    let mut out = SyscallOut::new();
+    assert_eq!(crate::caps::sys_cap_info(0, 0xEE, 0, 0, &mut out), Status::Unsupported.to_syscall_ret());
+    let stale = CapHandle::pack(azos_abi::cap::ty::PORT, 3, 9).as_raw() as u64;
+    let q = azos_abi::syscall_nr::CAP_INFO_QUERY;
+    assert_eq!(crate::caps::sys_cap_info(stale, q, 0, 0, &mut out), Status::CapStale.to_syscall_ret());
+}
+
 #[test]
 fn an_endpoint_derive_is_an_endpoint_op_and_a_profile_class() {
     use azos_abi::invoke::{op, ENDPOINT_DERIVE, CLASS_CTL};
@@ -548,7 +584,7 @@ fn an_endpoint_derive_is_an_endpoint_op_and_a_profile_class() {
     assert_eq!(call(SELF, ENDPOINT_DERIVE), Status::Invalid.to_syscall_ret(), "an endpoint op on the domain");
     let con = console_cap(tid, CapPerms::WRITE);
     assert_eq!(call(con, ENDPOINT_DERIVE), Status::Invalid.to_syscall_ret(), "an endpoint op on the console");
-    assert_eq!(call(src, op(CapKind::Endpoint, CLASS_CTL, 2)), Status::Invalid.to_syscall_ret(), "an op the endpoint does not have");
+    assert_eq!(call(src, op(CapKind::Endpoint, CLASS_CTL, 2)), Status::Unsupported.to_syscall_ret(), "an op the endpoint does not have");
 
     let mut profile = SyscallFilter::disabled();
     profile.enabled = true;
@@ -578,7 +614,7 @@ fn the_port_op_answers_enodev_without_a_port_space() {
     assert_eq!(invoke(forged, INVOKE_REGS | DEVICE_IOPORT_ENABLE as u64, 0, 0, 0, 0),
                Status::NoDevice.to_syscall_ret());
     let unknown = op(CapKind::Device, CLASS_DRIVER, 250) as u64;
-    assert_eq!(invoke(forged, INVOKE_REGS | unknown, 0, 0, 0, 0), Status::Invalid.to_syscall_ret());
+    assert_eq!(invoke(forged, INVOKE_REGS | unknown, 0, 0, 0, 0), Status::Unsupported.to_syscall_ret());
 }
 
 /// **A port-range capability takes its ports with it.** `SYS_CAP_CLOSE` on

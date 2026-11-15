@@ -37,7 +37,7 @@ const PF_W: u32 = 2;
 fuzz_target!(|elf: &[u8]| {
     for machine in [EM_RISCV, EM_AARCH64, EM_X86_64] {
         for refuse_exec_headers in [false, true] {
-            walk(elf, ImageParams { machine, limits: LIM, refuse_exec_headers, abi_note_type: 1, abi_version: 1 });
+            walk(elf, ImageParams { machine, limits: LIM, refuse_exec_headers, abi_note_type: 2, abi_note_type_pre_v1: 1, abi: azos_abi::version::ABI_V1 });
         }
     }
 });

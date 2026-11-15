@@ -95,6 +95,9 @@ dependencies = [
 [[package]]
 name = "azos_image"
 version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
 
 [[package]]
 name = "azos_limits"
@@ -124,6 +127,9 @@ dependencies = [
 [[package]]
 name = "azos_rings"
 version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
 
 [[package]]
 name = "azos_safety_list"
