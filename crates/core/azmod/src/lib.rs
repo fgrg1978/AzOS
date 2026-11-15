@@ -3,7 +3,8 @@
 //! Native driver modules (`.az`).
 //!
 //! A `.az` file is an `RSIG` of kind [`RsigKind::Module`] followed by its
-//! payload, one ELF64 `ET_REL` object built for ring 3. The signature is the
+//! payload: the [`binding`] record, then one ELF64 `ET_REL` object built for
+//! ring 3. The signature is the
 //! module's only root of trust: the kernel checks it ([`kernel_verdict`]) in
 //! `DOMAIN_MODULE_VERIFY` before it grants the one-shot token that lets the
 //! host make the module's text executable, so a new or changed module needs
@@ -21,12 +22,16 @@ use azos_crypto::ct::ct_eq;
 use azos_crypto::sha256::Digest;
 use azos_crypto::sig::{Rsig, RsigKind, TrustedKeys, KEY_LEN};
 
+pub mod binding;
+
 #[cfg(feature = "host")]
 mod admit;
 #[cfg(feature = "host")]
+pub mod stubs;
+#[cfg(feature = "host")]
 mod host;
 #[cfg(feature = "host")]
-pub use admit::{admit, load, Admitted};
+pub use admit::{admit, bind_slot, load, place, Admitted};
 #[cfg(feature = "host")]
 pub use host::{Host, Platform, Running, SLOTS};
 #[cfg(feature = "host")]
@@ -72,6 +77,9 @@ pub enum Refusal {
     NotGranted(u32),
     /// The module does not fit its slot of the module window.
     Window,
+    /// No binding record, or one that does not name this slot's placement
+    /// and page size, or text that does not hash to the record's digest.
+    Binding,
     /// A module is already running where a load wants one (replace instead).
     Busy,
     /// No module is running where an unload or replace wants one.
@@ -151,6 +159,12 @@ pub fn verify<'a, K: TrustedKeys + ?Sized>(file: &'a [u8], trust: &Trust<'_, K>)
     let (sig, payload) = split(file)?;
     let epoch = kernel_verdict(&file[..sig.wire_len()], file.len() as u64, &azos_crypto::sha256::sha256(payload), trust)?;
     Ok((epoch, payload))
+}
+
+/// The binding record and the object of a module's payload.
+pub fn bound(payload: &[u8]) -> Result<(binding::Binding, &[u8]), Refusal> {
+    let b = binding::Binding::decode(payload).ok_or(Refusal::Binding)?;
+    Ok((b, &payload[binding::LEN..]))
 }
 
 /// Is `name` a module's file name (non-empty stem, [`SUFFIX`])?

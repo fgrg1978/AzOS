@@ -24,6 +24,8 @@ host = ["dep:azos_lx_loader", "dep:azos_drvkit"]
 signature-unchecked-canary = []
 # a module signed by the topology or the update key is admitted;
 key-role-canary = []
+# text that does not hash to its binding record's digest is made executable;
+text-unbound-canary = []
 # an unload leaves the data region mapped;
 unload-keeps-data-canary = ["host"]
 # a replace unloads the running module before the new one is verified;

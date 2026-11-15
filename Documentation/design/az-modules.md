@@ -39,8 +39,8 @@ Source: `crates/core/caps/src/seccomp.rs` (`IMAGE_SHA256`),
 
 `NAME.AZ` is an `RSIG` (`azos_crypto::sig`, kind `RsigKind::Module`, domain
 tag `azos-rsig-amod-1`, its `fw_version` the module's rollback epoch)
-followed by its payload: one ELF64 `ET_REL` object for one ISA, built for
-ring 3 (the SDK target of the ISA, `-C relocation-model=static`, fat LTO into
+followed by its payload: the binding record (below), then one ELF64
+`ET_REL` object for one ISA, built for ring 3 (the SDK target of the ISA, `-C relocation-model=static`, fat LTO into
 one codegen unit). The signature covers the domain, the algorithm, the epoch,
 the payload size and the payload's SHA-256. Nothing of the payload is parsed
 before the kernel has checked it (`azos_azmod::kernel_verdict`).
@@ -224,13 +224,32 @@ a kernel rebuild, admits a module. That is the point of the format, and it
 is the kernel's decision, not the host's: a host alone cannot make anything
 executable.
 
-**Residual risk.** A Linux module with `LX_MODULE_POSTRELOC_DIGEST` is bound
-to the text the build computed for its address; a `.az` is bound to its file
-bytes only, as a Linux module without that option is: a compromised host can
-write other code into the verified range between relocation and the flip,
-bounded to the verified length. Closing it means signing the relocated
-text's digest for a fixed slot, which ties a module to the host's kit
-addresses (a fixed kit table address would remove that tie).
+**The relocated text is bound.** As `LX_MODULE_POSTRELOC_DIGEST` binds a
+Linux module, a `.az` binds what becomes executable, always: the signed
+payload starts with a binding record (`azos_azmod::binding`, 144 bytes: the
+module's name, the page size, and for each of the two slots of the module
+window its text address, page-rounded text length, data address and the
+SHA-256 of the text once relocated there). The kernel cannot parse the ELF
+note without parsing the object, so the record is a fixed layout in front of
+it rather than in the note. VERIFY copies the record from the very bytes it
+hashes (never re-read) into the token; the file name's stem must be the
+record's name. MAP_X then refuses a range that is not one slot's text, and
+otherwise freezes it read-only, hashes it through the kernel's alias and
+compares with that slot's digest: a mismatch unmaps it and ends the host
+(`module_postreloc::outcome`), as for a Linux module. A module relocated
+anywhere else, or written after its relocation, never runs.
+
+The text depends on its slot alone: an import resolves to a kit stub at the
+end of the module's text (`azos_azmod::stubs`, one 16-byte indirect jump per
+kit symbol: `jmp [rip+d]`, `adrp/ldr/br x16`, `auipc/ld/jr t3`) through a
+word of a table at the end of its data, which the host fills with its kit
+functions' addresses. A host rebuild does not invalidate a module. The
+signing tool computes the digests with the code a host loads with
+(`az_bind`, `azos_azmod::bind_slot`) for the window and page size of the
+configuration (`LX_MODULE_WINDOW_BASE`, `LX_MODULE_WINDOW_SIZE`,
+`PAGE_SHIFT`); a host with another layout refuses the module before it asks
+the kernel (`Refusal::Binding`), and so does one whose relocated text is not
+the bound one.
 
 Source: `crates/core/syscall/src/module_ops.rs` (`verify_az`),
 `crates/core/caps/src/seccomp.rs`.
@@ -271,7 +290,11 @@ Key roles: `azmod-tests` `a_topology_signed_module_is_refused`
 (canary `key-role-canary`), `crypto-tests` `each_role_verifies_its_own`,
 `a_rotation_keeps_the_other_role`, `roles_do_not_share_keys` (canary
 `keyset-canary-role-ignored`), `ota-tests` `a_module_rotation_spares_recovery`;
-QEMU `drivers: topology-signed .az refused`.
+QEMU `drivers: topology-signed .az refused`. Text binding:
+`azmod-tests` `the_text_is_the_bound_one`, `kit_calls_reach_the_kit` (the
+stubs decoded on every ISA), `unbound_text_is_refused` (canary
+`text-unbound-canary`); QEMU `drivers: .az text changed refused` (runtime
+canary `lx-postreloc-tamper` flips a bit after relocation).
 
 
 `tests/host/azmod-tests`: the signed `INA219.AZ` of each ISA through a fake
@@ -290,6 +313,5 @@ the INA219 served from the module, and a tampered module refused.
 ## Open questions
 
 - The rollback floor for a module's epoch, and where it lives.
-- Signing the relocated text (above).
 - Whether the RING3 placement of a driver with a module glue becomes the
   module placement, once the QEMU rows hold.

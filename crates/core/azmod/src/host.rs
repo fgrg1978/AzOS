@@ -9,12 +9,13 @@
 //! running untouched.
 
 use azos_drvkit::az::{self, Grant};
-use azos_lx_loader::{Isa, Window};
+use azos_lx_loader::Isa;
 
-use crate::{admit, load, split, Refusal};
+use crate::binding::text_matches;
+use crate::{admit, load, place, split, Refusal};
 
 /// Slots of the module window: the running module's and its replacement's.
-pub const SLOTS: usize = 2;
+pub const SLOTS: usize = crate::binding::SLOTS;
 /// Most grants one module is bound.
 pub const GRANTS_MAX: usize = 4;
 /// Most exports a host looks up in one module besides its entry.
@@ -128,17 +129,19 @@ impl<P: Platform> Host<P> {
         // The kernel judges the bytes before this process parses any of them.
         let token = self.platform.verify(file, name).ok_or(Refusal::KernelRefused)?;
         let (_, payload) = split(file)?;
-        let adm = admit(payload, self.isa, az::place::RING3, self.held)?;
-        if name.strip_suffix(crate::SUFFIX) != Some(adm.note.name()) {
+        let (binding, obj) = crate::bound(payload)?;
+        let adm = admit(obj, self.isa, az::place::RING3, self.held)?;
+        let stem = name.strip_suffix(crate::SUFFIX);
+        if stem != Some(adm.note.name()) || stem != Some(binding.name()) {
             return Err(Refusal::Name);
         }
-        let (base, size, page) = self.window;
-        let part = size / SLOTS as u64 / page * page;
-        let place = Window::new(base + slot as u64 * part, part, page)
-            .and_then(|mut w| w.place(&adm.layout))
-            .map_err(|_| Refusal::Window)?;
-        let text = (place.text_base, place.text_len);
-        let data = (place.data_base, place.data_len);
+        // The kernel makes executable only the text the record names for this
+        // slot; a module bound for another window or page size stops here.
+        let (text, data) = place(&adm, self.window, slot)?;
+        let bound = binding.slots[slot];
+        if u64::from(binding.page) != self.window.2 || (bound.text, bound.text_len, bound.data) != (text.0, text.1, data.0) {
+            return Err(Refusal::Binding);
+        }
         let mut r = Running { note: adm.note, slot, text, data, entry: 0, exports: [0; EXPORTS_MAX] };
         if text.1 != 0 && !self.platform.map(text.0, text.1) {
             return Err(Refusal::Map);
@@ -151,15 +154,10 @@ impl<P: Platform> Host<P> {
         for (a, s) in kit.iter_mut().zip(az::SYMBOLS) {
             *a = self.platform.kit(s.name.as_bytes()).unwrap_or(0);
         }
-        let mut resolve = |n: &[u8]| {
-            let i = az::SYMBOLS.iter().position(|s| s.name.as_bytes() == n);
-            if cfg!(feature = "import-any-canary") && i.is_none() {
-                return Some(kit[0]);
-            }
-            i.map(|i| kit[i]).filter(|&a| a != 0)
-        };
+        let mut resolve = |n: &[u8]| az::SYMBOLS.iter().position(|s| s.name.as_bytes() == n).map(|i| kit[i]).filter(|&a| a != 0);
         let loaded = match self.platform.regions(text, data) {
-            Some((t, d)) => load(&adm, t, text.0, d, data.0, &mut resolve),
+            Some((t, d)) => load(&adm, &mut *t, text.0, d, data.0, &mut resolve)
+                .and_then(|l| if text_matches(&bound, &azos_crypto::sha256::sha256(t)) { Ok(l) } else { Err(Refusal::Binding) }),
             None => Err(Refusal::Map),
         };
         let found = loaded.and_then(|(l, entry)| {

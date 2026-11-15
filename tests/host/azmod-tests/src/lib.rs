@@ -20,7 +20,9 @@ use azos_drvkit::az::{self, grant, Grant};
 use azos_lx_loader::Isa;
 use std::path::PathBuf;
 
-const WINDOW: (u64, u64, u64) = (0x4000_0000, 16 << 20, 4096);
+/// The window `make az` binds a module to: Kconfig's defaults of
+/// LX_MODULE_WINDOW_BASE and LX_MODULE_WINDOW_SIZE, 4 KiB pages.
+const WINDOW: (u64, u64, u64) = (0x0400_0000, 0x0200_0000, 4096);
 const KIT_BASE: u64 = 0x3fff_0000;
 const EXPORTS: [&[u8]; 4] = azos_devif::powermon::module::EXPORTS;
 
@@ -176,21 +178,90 @@ fn a_signed_module_loads() {
     }
 }
 
-/// A call into the kit lands on the host's address of that function. The
-/// first instruction of `azmod_init` reaches `azk_i2c_write` through the
-/// relocation the loader applied; checked here on x86_64, where the call is
-/// one `call rel32` per transfer.
+fn word(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn sext(v: u64, bits: u32) -> i64 {
+    ((v << (64 - bits)) as i64) >> (64 - bits)
+}
+
+/// The table word the kit stub at text offset `at` (address `va`) jumps through.
+fn stub_word(isa: Isa, text: &[u8], at: usize, va: u64) -> u64 {
+    match isa {
+        Isa::X86_64 => {
+            assert_eq!(text[at..at + 2], [0xff, 0x25], "jmp [rip+disp32]");
+            (va as i64 + 6 + i32::from_le_bytes(text[at + 2..at + 6].try_into().unwrap()) as i64) as u64
+        }
+        Isa::Aarch64 => {
+            let (adrp, ldr) = (word(text, at), word(text, at + 4));
+            assert_eq!((adrp & 0x9f00_001f, ldr & 0xffc0_03ff, word(text, at + 8)), (0x9000_0010, 0xf940_0210, 0xd61f_0200));
+            let pages = sext(u64::from(((adrp >> 5) & 0x7_ffff) << 2 | (adrp >> 29) & 3), 21);
+            ((va & !0xfff) as i64 + (pages << 12)) as u64 + u64::from((ldr >> 10) & 0xfff) * 8
+        }
+        Isa::Riscv64 => {
+            let (auipc, ld, jr) = (word(text, at), word(text, at + 4), word(text, at + 8));
+            assert_eq!((auipc & 0xfff, ld & 0xfffff, jr), (0xe17, 0xe3e03, 0x000e_0067));
+            (va as i64 + sext(u64::from(auipc & 0xffff_f000), 32) + sext(u64::from(ld >> 20), 12)) as u64
+        }
+    }
+}
+
+/// A call into the kit lands on its stub at the end of the text, and the
+/// stub jumps through the table word that holds the host's address of that
+/// function. Checked on every ISA by decoding the stub the loader wrote.
 #[test]
 fn kit_calls_reach_the_kit() {
-    let mut h = host(Isa::X86_64);
-    let r = *h.load(&module("x86_64"), b"INA219.AZ", &EXPORTS).unwrap();
-    let text = &h.platform.maps.iter().find(|m| m.0 == r.text.0).unwrap().1;
-    let write = KIT_BASE + 16 * az::SYMBOLS.iter().position(|s| s.name == "azk_i2c_write").unwrap() as u64;
-    let hits = (0..text.len() - 5).filter(|&i| {
-        let rel = i32::from_le_bytes(text[i + 1..i + 5].try_into().unwrap()) as i64;
-        matches!(text[i], 0xe8 | 0xe9) && (r.text.0 as i64 + i as i64 + 5 + rel) as u64 == write
-    });
-    assert!(hits.count() >= 1, "no call or jump reaches azk_i2c_write");
+    for (name, isa) in ISAS {
+        let mut h = host(isa);
+        let r = *h.load(&module(name), b"INA219.AZ", &EXPORTS).unwrap();
+        let f = &h.platform;
+        let text = &f.maps.iter().find(|m| m.0 == r.text.0).unwrap().1;
+        let data = &f.maps.iter().find(|m| m.0 == r.data.0).unwrap().1;
+        let i = az::SYMBOLS.iter().position(|s| s.name == "azk_i2c_write").unwrap();
+        let file = module(name);
+        let p = payload(&file);
+        let adm = azos_azmod::admit(azos_azmod::bound(&p).unwrap().1, isa, az::place::RING3, grant::I2C).unwrap();
+        let at = adm.stub_offset(i) as usize;
+        let w = stub_word(isa, text, at, r.text.0 + at as u64);
+        assert!(w >= r.data.0 && w < r.data.0 + r.data.1, "{name}: the stub's word is in the module's data");
+        let held = u64::from_le_bytes(data[(w - r.data.0) as usize..][..8].try_into().unwrap());
+        assert_eq!(held, KIT_BASE + 16 * i as u64, "{name}: the word holds the host's azk_i2c_write");
+    }
+}
+
+/// The text the host made executable is the one the signed binding record
+/// names for its slot, whatever the host's kit addresses are.
+#[test]
+fn the_text_is_the_bound_one() {
+    for (name, isa) in ISAS {
+        let file = module(name);
+        let (b, _) = azos_azmod::bound(&payload(&file)).unwrap();
+        let mut h = host(isa);
+        let r = *h.load(&file, b"INA219.AZ", &EXPORTS).unwrap();
+        let text = &h.platform.maps.iter().find(|m| m.0 == r.text.0).unwrap().1;
+        let slot = b.slot_at(r.text.0, r.text.1).expect("the slot the record names");
+        assert_eq!(azos_crypto::sha256::sha256(text), slot.digest, "{name}");
+        assert_eq!(b.name(), b"INA219");
+    }
+}
+
+/// A module bound for another window (or another page size) is refused by
+/// the host before it asks the kernel; one whose record names other text is
+/// refused once relocated. **Canary** `text-unbound-canary`: the second loads.
+#[test]
+fn unbound_text_is_refused() {
+    for (name, isa) in ISAS {
+        let file = module(name);
+        let mut h = Host::new(Fake::default(), isa, grant::I2C, WINDOW.0 + 0x10_0000, WINDOW.1, WINDOW.2);
+        assert_eq!(h.load(&file, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Binding), "{name}: another window");
+        assert!(h.platform.maps.is_empty() && h.platform.exec.is_empty(), "{name}: nothing mapped");
+        let mut p = payload(&file);
+        p[32 + 24] ^= 1;
+        let mut h = host(isa);
+        assert_eq!(h.load(&sign(&p, RsigKind::Module, 0), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Binding), "{name}: other text");
+        assert!(h.platform.maps.is_empty() && h.platform.exec.is_empty(), "{name}: nothing mapped or executable");
+    }
 }
 
 #[test]
@@ -392,3 +463,4 @@ fn auto_placement_follows_the_budget() {
     rt.placements = az::place::RING3;
     assert_eq!(azos_azmod::auto(&rt, 6_000_000, 10), None, "a ring-0 need never falls back to ring 3");
 }
+

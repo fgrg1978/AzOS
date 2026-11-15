@@ -101,6 +101,18 @@ use no_linux_tables::*;
 /// signature ([`verify_az`]).
 const AZ_ROW: usize = usize::MAX;
 
+/// What makes a range executable for MAP_X, beyond the token.
+#[derive(Clone, Copy)]
+enum Bind {
+    /// Nothing more (a Linux module without LX_MODULE_POSTRELOC_DIGEST).
+    None,
+    /// The build's post-relocation digest table (LX_MODULE_POSTRELOC_DIGEST).
+    Table,
+    /// A native module's signed binding record: the text of this slot.
+    #[cfg(feature = "az-modules")]
+    Az(azos_azmod::binding::Slot),
+}
+
 // `MODULE_POSTRELOC: &[module_postreloc::Row]`, in the same generated file.
 
 /// Most modules one class server is handed (Kconfig `LX_MODULES_PER_SERVER`),
@@ -123,6 +135,11 @@ const SLOTS: usize = azos_limits::LX_MODULE_TOKENS;
 
 static TOKENS: azos_sync::SpinLock<crate::module_tokens::Tokens<SLOTS>> =
     azos_sync::SpinLock::new(crate::module_tokens::Tokens::new());
+/// The binding record of the native module each token was granted for, by
+/// token slot: copied from the bytes VERIFY hashed, never read again from
+/// the caller's memory.
+#[cfg(feature = "az-modules")]
+static AZ_BOUND: azos_sync::SpinLock<[Option<azos_azmod::binding::Binding>; SLOTS]> = azos_sync::SpinLock::new([None; SLOTS]);
 /// The leaf each server has verified first (Kconfig `LX_SERVER_PER_DEVICE`).
 #[cfg(feature = "lx-server-per-device")]
 static PINS: azos_sync::SpinLock<module_map::Pins<SLOTS>> = azos_sync::SpinLock::new(module_map::Pins::new());
@@ -449,6 +466,8 @@ fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
     let wire = azos_crypto::sig::Rsig::parse(&head[..head_len]).map_or(len, |r| r.wire_len() as u64);
     let mut h = azos_crypto::sha256::Sha256::new();
     let mut chunk = [0u8; 256];
+    // The binding record starts the payload: kept from the bytes hashed.
+    let mut bind = [0u8; azos_azmod::binding::LEN];
     let mut done = wire.min(len);
     while done < len {
         let n = (len - done).min(chunk.len() as u64) as usize;
@@ -456,11 +475,25 @@ fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
             return err(Status::Fault);
         }
         h.update(&chunk[..n]);
+        let off = (done - wire) as usize;
+        if off < bind.len() {
+            let k = (bind.len() - off).min(n);
+            bind[off..off + k].copy_from_slice(&chunk[..k]);
+        }
         done += n as u64;
     }
     let digest = h.finalize();
     let verdict = AZ_TRUST.get().map_or(Err(azos_azmod::Refusal::BadSignature), |t| (t.verdict)(&head[..head_len], len, &digest));
-    if let Err(why) = verdict {
+    let stem = name.strip_suffix(azos_azmod::SUFFIX);
+    let bound = verdict.and_then(|_| {
+        let b = (len - wire >= bind.len() as u64).then(|| azos_azmod::binding::Binding::decode(&bind)).flatten();
+        match b {
+            None => Err(azos_azmod::Refusal::Binding),
+            Some(b) if stem != Some(b.name()) => Err(azos_azmod::Refusal::Name),
+            Some(b) => Ok(b),
+        }
+    });
+    if let Err(why) = bound {
         let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
         crate::exec_grant::record_module_refusal(
             tid,
@@ -478,6 +511,9 @@ fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
     let max_pages = (len - wire).div_ceil(azos_arch::PAGE_SIZE as u64) as usize;
     let nonce = NONCE.fetch_add(0x9e37_79b9, Ordering::Relaxed) | 1;
     let slot = TOKENS.lock().grant(tid, nonce, max_pages, AZ_ROW);
+    if let (Ok(b), Some(at)) = (bound, AZ_BOUND.lock().get_mut(slot)) {
+        *at = Some(b);
+    }
     kprintln!(
         "[AZ] module verified: tid {} {} sha256 {:02x}{:02x}{:02x}{:02x}... ({} bytes, up to {} pages executable)",
         tid, core::str::from_utf8(name).unwrap_or("?"), digest[0], digest[1], digest[2], digest[3], len, max_pages
@@ -494,6 +530,10 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     let Some((max_pages, row)) = TOKENS.lock().take(slot, tid, nonce) else {
         return err(Status::Refused);
     };
+    #[cfg(feature = "az-modules")]
+    let az_bound = if row == AZ_ROW { AZ_BOUND.lock().get_mut(slot).and_then(Option::take) } else { None };
+    #[cfg(not(feature = "az-modules"))]
+    let az_bound: Option<()> = None;
     let module = if row == AZ_ROW { "az-module" } else { MODULE_SHA256.get(row).map_or("?", |r| r.0) };
     let page = azos_arch::PAGE_SIZE as u64;
     if len == 0 || addr % page != 0 {
@@ -517,13 +557,21 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
         crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleWindow, addr);
         return err(Status::Invalid);
     }
-    // A native module has no build-time text digest: its signature binds the
-    // file, as a Linux module's digest does without the post-relocation one.
-    let postreloc = POSTRELOC && row != AZ_ROW;
-    if postreloc && module_postreloc::placement(MODULE_POSTRELOC, module.as_bytes(), addr, pages * page) != Reloc::Placed {
+    // A native module's text is bound by its signed binding record: the
+    // range must be the text of one of its slots, and hash to that slot's digest.
+    let bind = if row != AZ_ROW {
+        if POSTRELOC { Bind::Table } else { Bind::None }
+    } else if let Some(b) = az_slot(&az_bound, addr, pages * page) {
+        b
+    } else {
+        refuse_postreloc(tid, module, addr, "the range is not a text placement the module's binding record names");
+        return err(Status::Refused);
+    };
+    if matches!(bind, Bind::Table) && module_postreloc::placement(MODULE_POSTRELOC, module.as_bytes(), addr, pages * page) != Reloc::Placed {
         refuse_postreloc(tid, module, addr, "the range is not the text placement the build computed");
         return err(Status::Refused);
     }
+    let postreloc = !matches!(bind, Bind::None);
     let pt = azos_sched::current_user_pt();
     if pt == 0 {
         return err(Status::Refused);
@@ -565,7 +613,7 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
         kprintln!("[LX] module text frozen read-only, not executable: tid {} {} hashed before it can run", tid, module);
     }
     let outcome = if postreloc {
-        module_postreloc::outcome(text_verdict(pt, module, addr as usize, end as usize))
+        module_postreloc::outcome(text_verdict(pt, module, bind, addr as usize, end as usize))
     } else {
         Outcome::Admit
     };
@@ -606,6 +654,16 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     0
 }
 
+/// The slot of a native module's binding record whose text is `[addr, addr + len)`.
+#[cfg(feature = "az-modules")]
+fn az_slot(b: &Option<azos_azmod::binding::Binding>, addr: u64, len: u64) -> Option<Bind> {
+    b.as_ref().and_then(|b| b.slot_at(addr, len)).map(|s| Bind::Az(*s))
+}
+#[cfg(not(feature = "az-modules"))]
+fn az_slot(_: &Option<()>, _: u64, _: u64) -> Option<Bind> {
+    None
+}
+
 /// A MAP_X refused by the post-relocation digest: recorded, counted with the
 /// verify refusals, and its console line limited the same way.
 fn refuse_postreloc(tid: u32, module: &str, addr: u64, why: &str) {
@@ -617,10 +675,11 @@ fn refuse_postreloc(tid: u32, module: &str, addr: u64, why: &str) {
 }
 
 /// Do the pages of `[start, end)`, read through the kernel's alias of each
-/// frame, hash to the digest the build computed for `module`? The pages are
-/// frozen read-only and not executable, so no store can change them under the
-/// hash and none has run.
-fn text_verdict(pt: usize, module: &str, start: usize, end: usize) -> Reloc {
+/// frame, hash to the digest the build computed for `module` (or, for a
+/// native module, the one its binding record names for the slot)? The pages
+/// are frozen read-only and not executable, so no store can change them under
+/// the hash and none has run.
+fn text_verdict(pt: usize, module: &str, bind: Bind, start: usize, end: usize) -> Reloc {
     let page = azos_arch::PAGE_SIZE;
     // Gate canary (runtime name `lx-postreloc-tamper`): flip one bit of the
     // first frame, as a server writing after relocation would have left it.
@@ -644,7 +703,12 @@ fn text_verdict(pt: usize, module: &str, start: usize, end: usize) -> Reloc {
     if CANARY_RT && canary(canaries::SKIP) {
         return Reloc::Match;
     }
-    module_postreloc::judge(MODULE_POSTRELOC, module.as_bytes(), &h.finalize())
+    let got = h.finalize();
+    match bind {
+        #[cfg(feature = "az-modules")]
+        Bind::Az(slot) => if azos_azmod::binding::text_matches(&slot, &got) { Reloc::Match } else { Reloc::Tampered },
+        _ => module_postreloc::judge(MODULE_POSTRELOC, module.as_bytes(), &got),
+    }
 }
 
 /// Make the instruction fetch of EVERY hart see the bytes the server wrote

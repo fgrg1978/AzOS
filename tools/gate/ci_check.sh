@@ -7831,7 +7831,10 @@ drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
 #            (`[inadrv] FAILED: INA219.AZ refused`) and no reading passes.
 #   topokey  the same payload signed with the topology key (test_priv.bin):
 #            refused as a key of another role (`KeyRole`), and no reading.
-drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey>
+#   retext   the module's text changed after relocation (runtime canary
+#            `lx-postreloc-tamper` flips a bit of it): MAP_X hashes it against
+#            the binding record, unmaps it and ends the host, and no reading.
+drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey|retext>
     local label="$1" kind="$2"
     printf "  %-26s" "${label}..."
     local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -7840,6 +7843,8 @@ drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey>
     local cfg="$sub/build/drvaz.config"
     cp "${KCONFIG_CONFIG:-$PRIMARY_CONFIG}" "$cfg"
     printf 'CONFIG_AZ_MODULES=y\nCONFIG_BOARD_IO=y\nCONFIG_DRV_INA219_PLACEMENT_MODULE=y\n' >>"$cfg"
+    local append=""
+    [ "$kind" = retext ] && { printf 'CONFIG_CANARY_RUNTIME=y\n' >>"$cfg"; append="canary=lx-postreloc-tamper"; }
     if ! (KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1 \
           && grep -qs '^CONFIG_DRV_INA219_PLACEMENT_MODULE=y' "$cfg" \
           && AZOS_OUT="$sub" KCONFIG_CONFIG="$cfg" make "$sub/build/disk-drv.img" "$sub/build/image_hashes.rs" >/dev/null 2>&1 \
@@ -7867,10 +7872,11 @@ Path(sys.argv[3]).write_bytes(sigalg.rsig(s, payload, 0, kind="module") + payloa
     fi
     par_ready
     "$QEMU" -machine virt -nographic -bios default -kernel "$sub/target/riscv64imac-unknown-none-elf/release/kernel" -smp 4 \
+        ${append:+-append "$append"} \
         -global virtio-mmio.force-legacy=false \
         -drive file="$img",if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
-    local pid=$! i=0 until="DRV1\] ina219 (PASS|FAIL)|\[inadrv\] FAILED"
+    local pid=$! i=0 until="DRV1\] ina219 (PASS|FAIL)|\[inadrv\] FAILED|TERMINATED the server"
     while [ "$i" -lt 480 ]; do
         grep -aqE "$until" "$log" 2>/dev/null && break
         grep -aqiE "panic|\[FATAL\]" "$log" 2>/dev/null && break
@@ -7892,6 +7898,10 @@ Path(sys.argv[3]).write_bytes(sigalg.rsig(s, payload, 0, kind="module") + payloa
             grep -aqF "[AZ] module verify REFUSED" "$log" || why="the kernel did not refuse the tampered module"
             grep -aqF "[inadrv] FAILED: INA219.AZ refused" "$log" || why="the host did not end on the refusal"
             grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with a tampered module"
+            ;;
+        retext)
+            grep -aqF "module map_x TERMINATED the server" "$log" || why="MAP_X did not end the host over text that is not the bound one"
+            grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with text that is not the bound one"
             ;;
         topokey)
             grep -aqE "\[AZ\] module verify REFUSED.*KeyRole" "$log" || why="the kernel did not refuse a module signed with the topology key"
@@ -17832,6 +17842,8 @@ elif make az MOD=ina219 >/dev/null 2>&1; then
         a_tampered_module_is_refused
     host_canary_row "az: key role canary (host)" azmod-tests key-role-canary \
         a_topology_signed_module_is_refused
+    host_canary_row "az: text unbound canary (host)" azmod-tests text-unbound-canary \
+        unbound_text_is_refused
     host_canary_row "az: unload keeps data canary (host)" azmod-tests unload-keeps-data-canary \
         unload_frees_every_region
     host_canary_row "az: replace unloads first canary (host)" azmod-tests replace-unloads-first-canary \
@@ -27925,6 +27937,7 @@ PYEOF
     par_row drvaz_row "drivers: INA219 as a .az module" load
     par_row drvaz_row "drivers: tampered INA219.AZ refused" tamper
     par_row drvaz_row "drivers: topology-signed .az refused" topokey
+    par_row drvaz_row "drivers: .az text changed refused" retext
 
     # ── Seccomp image binding ───────────────────────────────────────────
     #
