@@ -15237,6 +15237,7 @@ host_job subdir_host_canary_row "fs: minted tree under /fat/PKG canary" y minted
 host_job subdir_host_canary_row "fs: seeded directory lent canary" y lend-seeded-dir-canary granted_dir_is_not_lent
 host_job subdir_host_canary_row "fs: subdirectory asked beneath the root canary" y beneath-root-canary subdir_mints_and_opens_beneath
 host_job subdir_host_canary_row "fs: minted tree never freed canary" y minted-tree-never-freed-canary last_close_frees_the_slot
+host_job subdir_host_canary_row "fs: minted tree kept at exit canary" y minted-exit-kept-canary exit_frees_minted_trees
 host_job subdir_host_canary_row "fs: directory lent to any row canary" y lend-without-row-optin-canary lent_only_to_declaring_row
 host_job host_canary_row "topology: receives_dir skipped canary" topology-tests receives-dir-skipped-canary receives_dir_is_per_row
 host_job host_canary_row "sh: jail writable by default canary" sh-tests jail-writable-canary jail_defaults_to_read_only
