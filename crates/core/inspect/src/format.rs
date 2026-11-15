@@ -51,7 +51,7 @@ pub(crate) const N_NAME: usize = 4;
 /// Longest node name, in bytes.
 pub const NAME_MAX: usize = 32;
 /// Largest string (or bytes) capacity of a node, in bytes.
-pub const STR_MAX: usize = 128;
+pub const STR_MAX: usize = 160;
 /// Most buckets of a histogram.
 pub const HIST_MAX: usize = 32;
 /// Deepest nesting below the root.

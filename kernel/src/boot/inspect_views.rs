@@ -556,6 +556,10 @@ pub(crate) fn component_unstartable(row: usize) {
 
 /// The admin region's decision records: [`DECISION_ROWS`] slots, empty, under
 /// `decisions/records/`, into `out`. Built with the admin tree, once.
+// A record node holds a whole provenance record: a larger record needs a larger STR_MAX.
+#[cfg(any(feature = "decisions", feature = "decisions-durable"))]
+const _: () = assert!(azos_decision::PROVENANCE_SIZE <= azos_inspect::STR_MAX);
+
 #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
 pub(crate) fn build_admin(b: &mut Builder<'_, '_>, out: &mut [NodeId; DECISION_ROWS]) -> Result<(), Error> {
     let dec = b.dir(NodeId::ROOT, "decisions")?;
