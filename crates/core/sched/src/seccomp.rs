@@ -1588,6 +1588,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_SLEEP_UNTIL, SYS_MO_MAP, SYS_MO_UNMAP,
             SYS_IPC_CALL,
             SYS_CAP_CLOSE,
+            // The loaded-module table's lock yields when it is contended.
+            SYS_YIELD,
         ],
         audit: false,
         ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, DOMAIN_UPTIME, DOMAIN_MODULE_VERIFY],
