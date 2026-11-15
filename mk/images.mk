@@ -195,7 +195,7 @@ provision_link_key = dd if=/dev/urandom of=$@.tmp_linkkey bs=32 count=1 2>/dev/n
 	python3 tools/sign/link_key_provision.py $@ $@.tmp_linkkey && \
 	rm -f $@.tmp_linkkey
 provision_and_sign_config = python3 tools/sign/device_provision.py $@ >/dev/null && \
-	python3 tools/sign/gen_config_sig.py $(1) --config-v2 --counter 1 --image $@ --priv $(or $(3),$(TEST_PRIV_KEY)) --out $(2)
+	python3 tools/sign/gen_config_sig.py $(1) --config-sidecar --counter 1 --image $@ --priv $(or $(3),$(TEST_PRIV_KEY)) --out $(2)
 
 # Temporaries live next to their target (`$@.tmp_*`), not in fixed /tmp paths:
 # two disk builds at once (parallel fronts in separate worktrees, or `make -j`)

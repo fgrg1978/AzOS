@@ -112,26 +112,26 @@ fn verify_raw(message: &[u8], signature: &[u8], trusted_pubkey: &[u8]) -> Result
     }
 }
 
-// ── CONFIG.SIG format v2 ────────────────────────────────────────────────────
+// ── CONFIG.SIG format ────────────────────────────────────────────────────
 //
 // A bare signature over CONFIG.INI's bytes (the v1 sidecar, what
 // `verify_signature` checks) can be replayed: an older, validly signed
 // CONFIG.INI — one with an OTA listener port set — copied
-// back onto the device, or onto any device that shares the key, verifies. v2
+// back onto the device, or onto any device that shares the key, verifies. The sidecar
 // binds the signature to ONE device and to a counter the kernel never lets go
 // backwards (the floor in the device record, `crate::device_record`).
 
-/// Magic of a `CONFIG.SIG` v2 sidecar.
+/// Magic of a `CONFIG.SIG` sidecar.
 pub const CONFIG_SIG_MAGIC: [u8; 4] = *b"KCFG";
 /// Version byte of the only sidecar format this kernel accepts: its major.
-pub const CONFIG_SIG_VERSION: u8 = 2;
+pub const CONFIG_SIG_VERSION: u8 = 1;
 /// The sidecar format's minor: the additions since its major (the sidecar
 /// carries the major only).
 pub const CONFIG_SIG_MINOR: u8 = 0;
-/// Bytes of a v2 sidecar: magic, version, a zero byte, the algorithm id (2),
+/// Bytes of a sidecar: magic, version, a zero byte, the algorithm id (2),
 /// device id, counter, signature (the configured algorithm's length).
-pub const CONFIG_SIG_V2_LEN: usize = 4 + 1 + 1 + 2 + crate::device_record::DEVICE_ID_LEN + 8 + SIG_LEN;
-/// Domain tag the signed message starts with, so a v2 signature can never be
+pub const CONFIG_SIG_LEN: usize = 4 + 1 + 1 + 2 + crate::device_record::DEVICE_ID_LEN + 8 + SIG_LEN;
+/// Domain tag the signed message starts with, so a sidecar signature can never be
 /// read as a signature over some other kind of message under the same key.
 pub const CONFIG_SIG_DOMAIN: [u8; 16] = *b"AZOS-CFG-SIG-v02";
 /// Bytes of the signed message: domain, device id, counter, SHA-256 of the file.
@@ -141,7 +141,7 @@ pub const CONFIG_SIG_MESSAGE_LEN: usize = 16 + crate::device_record::DEVICE_ID_L
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ConfigSigError {
     /// A bare signature (no header): the replayable v1 format, refused.
-    V1Format,
+    BareSignature,
     /// Wrong length, magic, version, non-zero padding, an algorithm other
     /// than the device's, or counter 0.
     BadFormat,
@@ -151,7 +151,7 @@ pub enum ConfigSigError {
     InvalidSignature,
 }
 
-/// The message a v2 `CONFIG.SIG` signs: `domain ‖ device id ‖ counter (LE) ‖
+/// The message a `CONFIG.SIG` sidecar signs: `domain ‖ device id ‖ counter (LE) ‖
 /// SHA-256(ini)`. Fixed size, so the file itself is never copied.
 pub fn config_sig_message(
     device_id: &[u8; crate::device_record::DEVICE_ID_LEN],
@@ -167,23 +167,23 @@ pub fn config_sig_message(
     m
 }
 
-/// Check a `CONFIG.SIG` v2 sidecar over `ini` for THIS device: the counter it
+/// Check a `CONFIG.SIG` sidecar over `ini` for THIS device: the counter it
 /// signs on success. The caller compares it with the floor; this function
 /// knows nothing about the floor.
 ///
 /// The device id is compared before the signature is verified, and the
 /// signature is verified over OUR id, not over the one the sidecar carries,
 /// so a sidecar can never name a device it was not signed for.
-pub fn verify_config_sig_v2(
+pub fn verify_config_sig(
     ini: &[u8],
     sidecar: &[u8],
     device_id: &[u8; crate::device_record::DEVICE_ID_LEN],
     trusted_pubkey: &[u8],
 ) -> Result<u64, ConfigSigError> {
     if sidecar.len() == SIG_LEN {
-        return Err(ConfigSigError::V1Format);
+        return Err(ConfigSigError::BareSignature);
     }
-    if sidecar.len() != CONFIG_SIG_V2_LEN
+    if sidecar.len() != CONFIG_SIG_LEN
         || sidecar[..4] != CONFIG_SIG_MAGIC
         || sidecar[4] != CONFIG_SIG_VERSION
         || sidecar[5] != 0

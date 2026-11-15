@@ -1044,7 +1044,7 @@ peer_port_image() {
       && grep -q "^behavior_server_port=$port\$" "$ini" \
       && { [ -z "$extra" ] || printf '%s\n' "$extra" >>"$ini"; } \
       && mcopy -o -i "$img" "$ini" ::CONFIG.INI 2>/dev/null \
-      && python3 tools/sign/gen_config_sig.py "$ini" --config-v2 --counter 1 --image "$img" \
+      && python3 tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$img" \
              --out "$ini.sig" >/dev/null 2>&1 \
       && mcopy -o -i "$img" "$ini.sig" ::CONFIG.SIG 2>/dev/null || rc=1
     rm -f "$ini" "$ini.in" "$ini.sig"
@@ -5228,7 +5228,7 @@ otae2e_listen() {
       && { printf 'ota_auto_recv_port=8080\n'; sed -e 's/^behavior_server_port=.*/behavior_server_port=0/' "$ini.in"; } >"$ini" \
       && grep -q '^behavior_server_port=0' "$ini" \
       && mcopy -o -i "$disk" "$ini" ::CONFIG.INI 2>/dev/null \
-      && python3 tools/sign/gen_config_sig.py "$ini" --config-v2 --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
+      && python3 tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
       && mcopy -o -i "$disk" "$ini.sig" ::CONFIG.SIG 2>/dev/null || rc=1
     rm -f "$ini" "$ini.in" "$ini.sig"
     return $rc
@@ -6083,7 +6083,7 @@ otabun_volume() {
       && sed -e 's/^behavior_server_port=.*/behavior_server_port=0/' "$ini.in" >"$ini" \
       && grep -q '^behavior_server_port=0' "$ini" \
       && mcopy -o -i "$disk" "$ini" ::CONFIG.INI 2>/dev/null \
-      && python3 tools/sign/gen_config_sig.py "$ini" --config-v2 --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
+      && python3 tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
       && mcopy -o -i "$disk" "$ini.sig" ::CONFIG.SIG 2>/dev/null || return 1
     printf 'tftp=10.0.2.2\nfile=SYS.AZU\n' >"$work/SOURCE.CFG"
     mcopy -o -i "$disk" "$work/SOURCE.CFG" ::PKG/SOURCE.CFG 2>/dev/null || return 1
@@ -11325,7 +11325,7 @@ safe_mode_row() {
        || ! { printf 'ota_auto_recv_port=8080\n'; sed -e 's/^behavior_server_port=.*/behavior_server_port=0/' "$ini.in"; } >"$ini" \
        || ! grep -q '^behavior_server_port=0' "$ini" \
        || ! mcopy -o -i "$disk" "$ini" ::CONFIG.INI 2>/dev/null \
-       || ! python3 tools/sign/gen_config_sig.py "$ini" --config-v2 --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
+       || ! python3 tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
        || ! mcopy -o -i "$disk" "$ini.sig" ::CONFIG.SIG 2>/dev/null; then
         bad; echo "      could not rewrite CONFIG.INI in $disk with mtools"; return
     fi
@@ -18226,7 +18226,7 @@ else
         cp $AZOS_OUT/build/disk.img "$img" \
           && make topo-volume TOPO_IMAGE="$img" TOPO_ISA=riscv64 TOPO_KCONFIG_RISCV64="$1" TOPO_PRIV="$GATE_RELEASE_PRIV" >/dev/null 2>&1 \
           && mcopy -n -i "$img" ::CONFIG.INI "$ini" \
-          && python3 tools/sign/gen_config_sig.py "$ini" --config-v2 --counter 1 --image "$img" --priv "$GATE_RELEASE_PRIV" --out "$sig" >/dev/null \
+          && python3 tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$img" --priv "$GATE_RELEASE_PRIV" --out "$sig" >/dev/null \
           && mcopy -o -i "$img" "$sig" ::CONFIG.SIG \
           && { [ "${3:-}" = keyless ] \
                || { dd if=/dev/urandom of="$lk" bs=32 count=1 2>/dev/null \
@@ -24476,8 +24476,8 @@ CPU 5 lacks hwcap bits"
         if ! mcopy -o -i "$img" "$dir/BOOTMETA" ::BOOTMETA 2>/dev/null \
            || ! python3 tools/sign/device_provision.py "$img" >/dev/null \
            || ! mcopy -n -i "$img" ::CONFIG.INI "$dir/CONFIG.INI" 2>/dev/null \
-           || ! python3 tools/sign/gen_config_sig.py "$dir/CONFIG.INI" --config-v2 --counter 1 --image "$img" --out "$dir/old.sig" >/dev/null \
-           || ! python3 tools/sign/gen_config_sig.py "$dir/CONFIG.INI" --config-v2 --counter 2 --image "$img" --out "$dir/new.sig" >/dev/null \
+           || ! python3 tools/sign/gen_config_sig.py "$dir/CONFIG.INI" --config-sidecar --counter 1 --image "$img" --out "$dir/old.sig" >/dev/null \
+           || ! python3 tools/sign/gen_config_sig.py "$dir/CONFIG.INI" --config-sidecar --counter 2 --image "$img" --out "$dir/new.sig" >/dev/null \
            || ! mcopy -o -i "$img" "$dir/new.sig" ::CONFIG.SIG 2>/dev/null; then
             bad; echo "      could not provision and sign $img"; rm -f "$kimg"; return
         fi

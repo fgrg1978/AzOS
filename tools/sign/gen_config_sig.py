@@ -41,19 +41,19 @@ default (its public half, `tools/keys/test_pub.bin`). Run
 
 Usage:
     python3 tools/sign/gen_config_sig.py <file> [--priv tools/keys/test_priv.bin] [--out <file>.SIG]
-    python3 tools/sign/gen_config_sig.py CONFIG.INI --config-v2 --counter N \
+    python3 tools/sign/gen_config_sig.py CONFIG.INI --config-sidecar --counter N \
         (--device-id <32 hex> | --image <disk image>) --out CONFIG.SIG
 
-# CONFIG.SIG is format v2
+# CONFIG.SIG is the sidecar format 1.0
 
 A bare signature over the file's bytes can be replayed: an older, validly
 signed CONFIG.INI (one with an OTA listener port set, say) copied onto the same
-device, or onto any device sharing the key, verifies. `--config-v2` binds the
+device, or onto any device sharing the key, verifies. `--config-sidecar` binds the
 signature to one device and to a counter the kernel never lets go backwards
 (the device record in reserved tail sector 2, `tools/sign/device_provision.py`):
 
     0   4   magic "KCFG"
-    4   1   version 2
+    4   1   version 1
     5   1   zero
     6   2   algorithm id (u16 LE)
     8  16   device id
@@ -61,7 +61,7 @@ signature to one device and to a counter the kernel never lets go backwards
     32  n   signature (n = the algorithm's) over
             "AZOS-CFG-SIG-v02" || device id || counter (LE) || SHA-256(file)
 
-The kernel refuses a bare CONFIG.SIG (v1), a counter below the floor
+The kernel refuses a bare CONFIG.SIG signature, a counter below the floor
 it recorded, and a device id that is not its own. The policy sidecar
 (POLICY.SIG) is a `DSIG` file, like CAPS.SIG: this flag is for
 CONFIG.INI only. `--image` reads the device id from a provisioned image.
@@ -144,12 +144,12 @@ def main() -> int:
         default=None,
         help="Output .SIG path. Default: <file>.SIG",
     )
-    p.add_argument("--config-v2", action="store_true",
-                   help="write a CONFIG.SIG v2 sidecar (device id + counter)")
-    p.add_argument("--counter", type=int, default=None, help="v2: counter (>= 1)")
-    p.add_argument("--device-id", default=None, help="v2: device id, 32 hex digits")
+    p.add_argument("--config-sidecar", action="store_true",
+                   help="write a CONFIG.SIG sidecar (device id + counter)")
+    p.add_argument("--counter", type=int, default=None, help="sidecar: counter (>= 1)")
+    p.add_argument("--device-id", default=None, help="sidecar: device id, 32 hex digits")
     p.add_argument("--image", type=Path, default=None,
-                   help="v2: read the device id from this provisioned disk image")
+                   help="sidecar: read the device id from this provisioned disk image")
     args = p.parse_args()
 
     if not args.file.is_file():
@@ -159,17 +159,17 @@ def main() -> int:
     priv = sigalg.signer(args.priv)
     payload = args.file.read_bytes()
 
-    if args.config_v2:
+    if args.config_sidecar:
         limit = boot_ini_max_bytes()
         if len(payload) > limit:
             print(f"error: {args.file} is {len(payload)} bytes; the boot reads at most {limit} "
                   "(Kconfig BOOT_INI_MAX_KB) and refuses a larger CONFIG.INI unread", file=sys.stderr)
             return 1
         if args.counter is None or args.counter < 1 or args.counter >= 1 << 64:
-            print("error: --config-v2 needs --counter N with 1 <= N < 2^64", file=sys.stderr)
+            print("error: --config-sidecar needs --counter N with 1 <= N < 2^64", file=sys.stderr)
             return 1
         if (args.device_id is None) == (args.image is None):
-            print("error: --config-v2 needs exactly one of --device-id, --image", file=sys.stderr)
+            print("error: --config-sidecar needs exactly one of --device-id, --image", file=sys.stderr)
             return 1
         if args.image is not None:
             import device_provision
@@ -192,13 +192,13 @@ def main() -> int:
         signature = priv.sign(message)
         alg_id, _, sig_len = sigalg.info(priv.alg)
         assert len(signature) == sig_len
-        sidecar = CONFIG_SIG_MAGIC + bytes([2, 0]) + struct.pack("<H", alg_id) + device_id + counter + signature
+        sidecar = CONFIG_SIG_MAGIC + bytes([1, 0]) + struct.pack("<H", alg_id) + device_id + counter + signature
         assert len(sidecar) == 32 + sig_len
         out_path = args.out or args.file.with_name(args.file.name + ".SIG")
         out_path.write_bytes(sidecar)
         print(
             f"[SIGN] {args.file} ({len(payload)} bytes) -> {out_path} "
-            f"(CONFIG.SIG v2, device {device_id.hex()}, counter {args.counter}, key {args.priv})"
+            f"(CONFIG.SIG sidecar, device {device_id.hex()}, counter {args.counter}, key {args.priv})"
         )
         return 0
 
