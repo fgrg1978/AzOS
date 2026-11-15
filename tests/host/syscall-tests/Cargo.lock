@@ -152,6 +152,7 @@ dependencies = [
  "azos_buzzer",
  "azos_devif",
  "azos_hwbus",
+ "azos_rtc",
  "azos_safety_list",
 ]
 
@@ -178,6 +179,10 @@ dependencies = [
  "azos_common",
  "azos_devif",
 ]
+
+[[package]]
+name = "azos_drvkit"
+version = "0.1.0"
 
 [[package]]
 name = "azos_fb"
@@ -279,6 +284,14 @@ name = "azos_rings"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+]
+
+[[package]]
+name = "azos_rtc"
+version = "0.1.0"
+dependencies = [
+ "azos_devif",
+ "azos_drvkit",
 ]
 
 [[package]]
