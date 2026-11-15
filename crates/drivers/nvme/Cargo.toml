@@ -18,10 +18,6 @@ numbers, and tests/host/nvme-tests exercises it on the host.
 # PRP2 of a 3+ page transfer points at the second DATA page, not at the list:
 # the QEMU nvme canary row (azos_block's nvme-prp-canary) boots with it.
 canary-prp = []
-# NLB (CDW12) carries the sector count instead of count-1.
-canary-nlb = []
-# Full and empty confused: `sq_full` is `tail == head`.
-canary-full = []
 # A Flush answered Invalid Opcode is "nothing to flush" even when the
 # controller declared a volatile write cache.
 canary-vwc-flush = []
