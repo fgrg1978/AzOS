@@ -169,7 +169,6 @@ impl ArchPlatform for X86_64 {
     type CalleeSaved = CalleeSaved;
     /// SysV has no callee-saved FP/SIMD register: the ring-3 XMM/YMM state
     /// is the FPU path's (saved at the switch, restored on the way to ring 3).
-    type CalleeSavedFp = ();
     type ForkRegs = crate::fork_regs::TaskForkRegs;
 
     #[inline(always)]

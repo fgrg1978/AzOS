@@ -203,8 +203,7 @@ impl ArchPlatform for Aarch64 {
         }
     }
 
-    type CalleeSaved = CalleeSaved;
-    type CalleeSavedFp = CalleeSavedFp;
+    type CalleeSaved = crate::ext::callee_saved::CalleeSaved;
     type ForkRegs = crate::fork_regs::ForkRegs;
 
     #[inline(always)]
@@ -256,54 +255,3 @@ impl ArchPlatform for Aarch64 {
         crate::sysregs::UserAccess::enable()
     }
 }
-
-/// `x19..x28` and `x29` (the frame pointer), AAPCS64's callee-saved
-/// integer set.
-#[repr(C)]
-#[derive(Default)]
-pub struct CalleeSaved {
-    pub x19: u64,
-    pub x20: u64,
-    pub x21: u64,
-    pub x22: u64,
-    pub x23: u64,
-    pub x24: u64,
-    pub x25: u64,
-    pub x26: u64,
-    pub x27: u64,
-    pub x28: u64,
-    pub x29: u64,
-}
-
-/// The low halves of `v8..v15`, AAPCS64's callee-saved FP set. The kernel
-/// is soft-float, so `context_switch.S` never writes them.
-#[repr(C)]
-#[derive(Default)]
-pub struct CalleeSavedFp {
-    pub d8: u64,
-    pub d9: u64,
-    pub d10: u64,
-    pub d11: u64,
-    pub d12: u64,
-    pub d13: u64,
-    pub d14: u64,
-    pub d15: u64,
-}
-
-const _: () = assert!(core::mem::size_of::<CalleeSaved>() == 11 * 8);
-const _: () = assert!(core::mem::size_of::<CalleeSavedFp>() == 8 * 8);
-
-// `context_switch.S` moves x19..x28 with `stp`/`ldp`, one instruction per
-// register pair at `[base, base + 8]`.
-const _: () = {
-    macro_rules! assert_adjacent {
-        ($a:ident, $b:ident) => {
-            assert!(core::mem::offset_of!(CalleeSaved, $b) - core::mem::offset_of!(CalleeSaved, $a) == 8);
-        };
-    }
-    assert_adjacent!(x19, x20);
-    assert_adjacent!(x21, x22);
-    assert_adjacent!(x23, x24);
-    assert_adjacent!(x25, x26);
-    assert_adjacent!(x27, x28);
-};

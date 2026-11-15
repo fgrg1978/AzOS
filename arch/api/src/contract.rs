@@ -238,10 +238,6 @@ pub trait ArchPlatform: Send + Sync {
     /// takes every offset from `offset_of!` on it.
     type CalleeSaved: Default;
 
-    /// The callee-saved FP words a switch context keeps after its `tp` word:
-    /// aarch64 `d8..d15`; `()` where the calling convention has none.
-    type CalleeSavedFp: Default;
-
     /// A forked or spawned child's first user register file
     /// (`azos_sched::task::UserRegs`, one per task slot): riscv64 `x0..x31`,
     /// aarch64 and x86_64 their `fork_regs` records.

@@ -191,7 +191,6 @@ impl ArchPlatform for Riscv64 {
     }
 
     type CalleeSaved = CalleeSaved;
-    type CalleeSavedFp = ();
     /// The trap frame's own register file, `x0..x31` (`sp` at `x2`).
     type ForkRegs = [u64; 32];
 

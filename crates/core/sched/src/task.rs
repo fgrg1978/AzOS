@@ -114,9 +114,11 @@ pub type CtxReg = u64;
 /// `TPIDR_EL1`, published once per hart by `boot.S`; see
 /// `entry/aarch64/asm/context_switch.S`'s header for the hazard it was).
 ///
-/// The ISA's callee-saved sets are its own types (`ArchPlatform::CalleeSaved`
-/// between `sp` and `pc`, `ArchPlatform::CalleeSavedFp` after `tp`), so each
-/// target's struct carries only its own registers. `context_switch` is a
+/// The ISA's callee-saved integer set is its own type
+/// (`ArchPlatform::CalleeSaved`, between `sp` and `pc`), so each target's
+/// struct carries only its own registers. No ISA keeps FP words: the kernel
+/// holds no FP value across a switch (aarch64 is built soft-float and
+/// `tools/lint/aarch64_fp_free_check.sh` proves it on the ELF). `context_switch` is a
 /// plain function call, so only the ABI's callee-saved subset is its
 /// responsibility; the trap path (`TrapFrame`) saves everything. Every
 /// offset the asm uses is injected with `offset_of!` (the `global_asm!`
@@ -129,7 +131,6 @@ pub struct TaskContext {
     pub callee: <ArchImpl as ArchPlatform>::CalleeSaved,
     pub pc:  CtxReg,
     pub tp:  CtxReg,  // placement record: the CPU the task last ran on or is queued for; saved, never loaded into the hart's tp
-    pub callee_fp: <ArchImpl as ArchPlatform>::CalleeSavedFp,
 }
 
 // No padding: every word is a `CtxReg`.
@@ -137,7 +138,6 @@ const _: () = assert!(
     core::mem::size_of::<TaskContext>()
         == 4 * core::mem::size_of::<CtxReg>()
             + core::mem::size_of::<<ArchImpl as ArchPlatform>::CalleeSaved>()
-            + core::mem::size_of::<<ArchImpl as ArchPlatform>::CalleeSavedFp>()
 );
 
 /// [`Task::queued`]: an `AtomicBool`'s interface over a word (
@@ -1673,7 +1673,7 @@ const _: () = assert!(
 //
 // The number frozen below is `syscall_filter`'s offset past the context
 // (whose size is the ISA's, see `TaskContext`): 104 on every target, so
-// 232 on riscv64 (128-byte context), 288 on aarch64 (184), 184 on x86_64
+// 232 on riscv64 (128-byte context), 224 on aarch64 (120), 184 on x86_64
 // (80) and 136 on the host stand-ins (32). With the default 128-entry
 // filter (340 bytes) `task_satp` lands at 576 on riscv64: 232 + 340 = 572,
 // rounded up to its 8-byte alignment. The history that follows is of

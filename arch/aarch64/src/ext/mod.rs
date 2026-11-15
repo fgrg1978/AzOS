@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! aarch64-only extras with no counterpart on the other ISAs.
 
+/// The words the task switch keeps per task (pure, so a host suite pins them).
+pub mod callee_saved;
 /// Hypervisor primitives (step H1): the resident EL2 stub, stage-2 tables, the
 /// vGICv3 list-register model, the virtual timer.
 pub mod hv;

@@ -27,7 +27,7 @@
 // thing this file does is the lazy-FP block at the top of `context_switch`:
 // the outgoing task's USER FP state, saved into its per-task area
 // (`kernel/src/entry/aarch64/fp.rs`) only if it is live on this hart.
-// `TaskContext`'s d8..d15 words are not touched here.
+// `TaskContext` has no d8..d15 words for the same reason.
 //
 // `tp` is not a literal GPR on this ISA, and — closed hazard, found during
 // the aarch64 ipctest SMP-stall investigation — `CTX_TP` (`TaskContext::tp`)

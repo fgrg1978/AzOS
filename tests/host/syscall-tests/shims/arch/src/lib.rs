@@ -371,7 +371,6 @@ impl azos_arch_api::ArchPlatform for Arch {
     // A task context and a fork register file of the riscv64 shape the
     // host's ISA-neutral code is written against: no callee-saved words.
     type CalleeSaved = ();
-    type CalleeSavedFp = ();
     type ForkRegs = [u64; 32];
     fn fork_regs_clear_clobbers(&self, _r: &mut [u64; 32]) {}
     fn fork_regs_spawn_start(&self, r: &mut [u64; 32], user_sp: u64, arg1: u64) {
