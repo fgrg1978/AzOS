@@ -11,7 +11,7 @@ lone literal. A bool that nothing can hide is always written, and a `.config`
 without one predates the tree: it is not filled, so its reader fails to
 compile.
 
-The resolved symbols are split into groups (GROUPS): `<config>.limits/<group>.config`
+The resolved symbols are split into groups by the crates that read them (GROUPS): `<config>.limits/<group>.config`
 holds one group's lines, and each `crates/core/limits/<group>` crate builds
 from that file alone. The file is rewritten only when its bytes change, so a
 change to one subsystem's options rebuilds only the crates that read that
@@ -22,11 +22,13 @@ configuration, and refreshes a stale split before it fails the build.
     limits_split.py resolve <config> [GROUP]    the resolved lines (of GROUP) on stdout, after one
                                                 `# rerun-if-changed: PATH` line per file read
     limits_split.py check <config>              exit 3 (after rewriting it) if <config>.limits/ is stale
-    limits_split.py group SYMBOL...             the group of each symbol
+    limits_split.py group SYMBOL...             the group of each symbol and its readers
+    limits_split.py notes                       the symbols readers of two groups send down to core
     limits_split.py --self-test
 """
 
 import os
+import re
 import sys
 import tempfile
 
@@ -36,44 +38,45 @@ import azos_tools  # noqa: E402
 ROOT = azos_tools.ROOT
 SPLIT_SUFFIX = ".limits"
 
-# (group, Kconfig files, symbols): a symbol goes to the first group naming it
-# (a trailing `*` matches a prefix), then to the group of the file declaring
-# it, else to core. A crate reads one group and the groups below it
-# (crates/core/limits/<group>/Cargo.toml), so a symbol that low crates read
-# belongs in core even when its menu is a subsystem's: the crates under
-# sched, ipc and caps rebuild with every group they reach.
+# A symbol goes to the group its readers share: the crates whose Cargo.toml
+# takes azos_limits from a group crate (`package = "azos_limits_<view>"`)
+# and name the symbol in their source. Each view reaches its own group and
+# the groups below it (crates/core/limits/<view>/Cargo.toml); the symbol goes
+# to the highest group every reader reaches, so one read by crates of two
+# groups goes down to the group both reach (core, mostly), and a new symbol
+# needs no entry here. FORCE overrides that; GROUPS (the Kconfig files and
+# name patterns of a group) places a symbol no group crate reads, and breaks
+# a tie between two groups every reader reaches.
+FORCE = [("KHEAP_*", "core"), ("PRESET_*", "core")]
 GROUPS = [
-    ("core", [], [
-        "NET_MAX_INTERFACES", "DMA_MAP_ENTRIES", "IORING_ASYNC", "BLK_DISCARD_OFF",
-        "FS_PKG_DIR_RESERVED", "TOPOLOGY_MAX_GUESTS", "TOPOLOGY_MAX_FIREWALL_ROWS",
-        "TOPOLOGY_MAX_ROUTES", "DEVICE_TIMEOUT_RESETS", "MAX_FDS",
-    ]),
+    ("core", [], []),
     ("sys", [
         "config/subsys/Kconfig.topology", "config/subsys/Kconfig.ota", "config/subsys/Kconfig.packages",
         "config/subsys/Kconfig.ports", "config/subsys/Kconfig.keystore", "config/subsys/Kconfig.secure-boot",
         "config/subsys/Kconfig.netsvc", "config/subsys/Kconfig.rpc", "config/Kconfig.userspace",
-    ], [
-        "INFSRV_*", "SDK_*", "TOOLBOX_INSTANCES", "COREUTIL_INSTANCES", "AUTORUN_MEM_PAGES",
-        "RING3_MEM_PAGES_DEFAULT", "AUDIOD", "COMPOSITOR", "COMPOSITOR_SURFACE_PAGES", "CONSOLE_LOGIN",
-        "DRV_BUZZER_CALL_BUDGET_US", "DRV_PS2", "DRV_VIRTIO_INPUT", "DRV_VIRTIO_SND", "FB_CONSOLE",
-        "FS_EXT4_RING3*", "INPUTD", "USB_ADMIT_WITHOUT_ROWS", "USB_HID", "USB_SMSC95XX",
-        "USB_STORAGE_VOLUME",
-    ]),
-    ("netdev", [], [
-        "E1000E_*", "IGC_*", "DWMAC_*", "NET_VIRTIO_*", "NET_RX_BATCH_MAX", "NET_TX_TIMEOUT_MS",
-        "NET_TX_BATCH_MAX",
-    ]),
-    ("net", ["config/subsys/Kconfig.net"], ["TCP_MAX_CONNS", "MAX_SOCKETS", "ESTOP_INGRESS_UDP_PORT"]),
+    ], ["INFSRV_*", "SDK_*"]),
+    ("netdev", [], ["E1000E_*", "IGC_*", "DWMAC_*", "NET_VIRTIO_*"]),
+    ("net", ["config/subsys/Kconfig.net"], []),
     ("storage", ["config/subsys/Kconfig.fs", "config/subsys/Kconfig.storage"], [
-        "VFS_*", "FS_BLOCK_CACHE_KB", "FS_WRITEBACK_RUN_KB", "FS_DEFERRED_FREE_SLOTS", "FAT32_*", "FAT_*",
-        "TMPFS_*", "VIRTIO_BLK_*", "NVME_*", "AHCI_*", "USB_VOLUME_*",
+        "VFS_*", "FAT32_*", "FAT_*", "TMPFS_*", "VIRTIO_BLK_*", "NVME_*", "AHCI_*",
     ]),
     ("drivers", [
         "config/subsys/Kconfig.drivers", "config/subsys/Kconfig.usb", "config/subsys/Kconfig.display",
         "config/subsys/Kconfig.console", "config/subsys/Kconfig.audio",
-    ], ["USB_*", "FB_CONSOLE_SCROLLBACK", "HWBUS_MAX_DEVICES", "MOTOR_COMMANDER_EXIT_STOP"]),
+    ], ["USB_*"]),
     ("robot", ["config/subsys/Kconfig.robot", "config/subsys/Kconfig.estop"], []),
 ]
+# crates/core/azos-config `byte_expanded_key`: derived const -> source symbol.
+DERIVED = {
+    "KERNEL_HEAP_SIZE_BYTES": "KERNEL_HEAP_SIZE",
+    "USER_STACK_SIZE_BYTES": "USER_STACK_SIZE_KB",
+    "USER_STACK_MAX_BYTES": "USER_STACK_MAX_KB",
+    "KERNEL_STACK_SIZE_BYTES": "KERNEL_STACK_SIZE_KB",
+    "INTERRUPT_STACK_SIZE_BYTES": "INTERRUPT_STACK_SIZE_KB",
+    "SECONDARY_STACK_SIZE_BYTES": "SECONDARY_STACK_SIZE_KB",
+    "OTA_MAX_IMAGE_SIZE_BYTES": "OTA_MAX_IMAGE_SIZE_MB",
+}
+SCAN = ("arch", "crates", "kernel", "userspace")
 GROUP_NAMES = [g for g, _, _ in GROUPS]
 
 
@@ -260,11 +263,15 @@ def resolve(root, config):
     return lines, decl, files + [gen, os.path.abspath(__file__)]
 
 
-def group_of(name, decl):
-    for g, _, names in GROUPS:
-        for pat in names:
-            if name == pat or (pat.endswith("*") and name.startswith(pat[:-1])):
-                return g
+def _match(name, pats):
+    return any(name == p or (p.endswith("*") and name.startswith(p[:-1])) for p in pats)
+
+
+def default_group(name, decl):
+    """The group of a symbol no group crate reads: its name pattern, else its file's group, else core."""
+    for g, _, pats in GROUPS:
+        if _match(name, pats):
+            return g
     f = decl.get(name)
     for g, kfiles, _ in GROUPS:
         if f in kfiles:
@@ -272,11 +279,92 @@ def group_of(name, decl):
     return "core"
 
 
-def fragments(lines, decl):
+VIEW_RE = re.compile(r'^\s*azos_limits\s*=\s*\{[^}\n]*\bpackage\s*=\s*"(azos_limits_[a-z_]+)"', re.M)
+TOKEN_RE = re.compile(r"\b[A-Z][A-Z0-9_]+\b")
+STRING_RE = re.compile(r'"(?:\\.|[^"\\\n])*"')
+BLOCK_RE = re.compile(r"/\*.*?\*/", re.S)
+
+
+def views(root):
+    """{package: the groups it reaches} of the crates under crates/core/limits/."""
+    base = os.path.join(root, "crates/core/limits")
+    own, deps = {}, {}
+    for d in sorted(os.listdir(base)):
+        toml = os.path.join(base, d, "Cargo.toml")
+        if not os.path.isfile(toml):
+            continue
+        t = open(toml, encoding="utf-8").read()
+        name = re.search(r'^name\s*=\s*"([^"]+)"', t, re.M).group(1)
+        deps[name] = re.findall(r"^(azos_limits_[a-z_]+)\s*=", t, re.M)
+        # crates/core/limits/group_build.rs builds the group the package is named after.
+        own[name] = {name[len("azos_limits_"):]} if re.search(r'^build\s*=\s*"../group_build.rs"', t, re.M) else set()
+
+    def reach(n):
+        return own[n].union(*(reach(x) for x in deps[n]))
+    return {n: reach(n) for n in own}
+
+
+def readers(root):
+    """{NAME: {(package, crate dir)}}: what the crates on a group crate name in their
+    source, outside comments; a name in a macro call counts as a read."""
+    crates = {}
+    for top in SCAN:
+        for d, subs, names in os.walk(os.path.join(root, top)):
+            subs[:] = [x for x in subs if x not in ("target", "third_party") and not x.startswith(".")]
+            if "Cargo.toml" in names:
+                with open(os.path.join(d, "Cargo.toml"), encoding="utf-8") as f:
+                    m = VIEW_RE.search(f.read())
+                crates[d] = m.group(1) if m else None
+    out = {}
+    for d, pkg in crates.items():
+        if pkg is None:
+            continue
+        rel = os.path.relpath(d, root)
+        for sd, subs, names in os.walk(d):
+            subs[:] = [x for x in subs if x != "target" and not x.startswith(".")
+                       and os.path.join(sd, x) not in crates]
+            for n in names:
+                if not n.endswith(".rs"):
+                    continue
+                try:
+                    with open(os.path.join(sd, n), encoding="utf-8") as f:
+                        text = f.read()
+                except (OSError, UnicodeDecodeError):
+                    continue
+                code = BLOCK_RE.sub(" ", STRING_RE.sub('""', text))
+                code = "\n".join(l.split("//", 1)[0] for l in code.splitlines())
+                for t in set(TOKEN_RE.findall(code)):
+                    out.setdefault(DERIVED.get(t, t), set()).add((pkg, rel))
+    return out
+
+
+def assign(names, decl, read, reach):
+    """({NAME: group}, [note]) for every name (see GROUPS)."""
+    below = {g: reach.get("azos_limits_" + g, {g}) for g in GROUP_NAMES}
+    groups, notes = {}, []
+    for name in names:
+        forced = next((g for p, g in FORCE if _match(name, [p])), None)
+        who = read.get(name, set())
+        if forced or not who:
+            groups[name] = forced or default_group(name, decl)
+            continue
+        common = set(GROUP_NAMES).intersection(*(reach.get(pkg, set()) for pkg, _ in who))
+        top = [g for g in GROUP_NAMES if g in common and not any(g in below[h] and g != h for h in common)]
+        fallback = default_group(name, decl)
+        groups[name] = fallback if fallback in top else (top[0] if top else "core")
+        pkgs = sorted({pkg for pkg, _ in who})
+        if len(pkgs) > 1 and groups[name] == "core" and fallback != "core":
+            notes.append(f"{name}: read by " + ", ".join(sorted(f"{d} ({p})" for p, d in who)) + ": core")
+    return groups, notes
+
+
+def split(root, lines, decl):
+    """{group: its lines} and the notes of the assignment."""
+    groups, notes = assign(lines, decl, readers(root), views(root))
     by = {g: [] for g in GROUP_NAMES}
     for key in sorted(lines):
-        by[group_of(key, decl)].append(lines[key])
-    return {g: "".join(l + "\n" for l in ls) for g, ls in by.items()}
+        by[groups[key]].append(lines[key])
+    return {g: "".join(l + "\n" for l in ls) for g, ls in by.items()}, notes
 
 
 def split_dir(config):
@@ -310,7 +398,7 @@ def write(root, config):
     os.makedirs(d, exist_ok=True)
     for n in _others(d):
         os.remove(os.path.join(d, n))
-    return [g for g, text in fragments(lines, decl).items()
+    return [g for g, text in split(root, lines, decl)[0].items()
             if _write_if_changed(os.path.join(d, g + ".config"), text)]
 
 
@@ -321,7 +409,7 @@ def stale(root, config):
         return []
     lines, decl, _ = resolve(root, config)
     bad = _others(d)
-    for g, text in fragments(lines, decl).items():
+    for g, text in split(root, lines, decl)[0].items():
         try:
             with open(os.path.join(d, g + ".config"), encoding="utf-8") as f:
                 if f.read() == text:
@@ -396,22 +484,40 @@ def self_test():
     check("CONTROL_TXN_TICKS" not in hb, "a top-level switch is always written")
 
     decl = {"TCP_BUF_SIZE": "config/subsys/Kconfig.net", "NET_MAX_INTERFACES": "config/subsys/Kconfig.net",
-            "MAX_TASKS": "config/limits/Kconfig.limits", "NVME_QUEUES": "config/limits/Kconfig.limits"}
-    check(group_of("TCP_BUF_SIZE", decl) == "net", "a symbol takes its file's group")
-    check(group_of("NET_MAX_INTERFACES", decl) == "core", "a symbol rule wins over the file")
-    check(group_of("NVME_QUEUES", decl) == "storage", "a prefix rule places a limit")
-    check(group_of("MAX_TASKS", decl) == "core", "the rest is core")
-    check(group_of("UNDECLARED", decl) == "core", "an undeclared key is core")
+            "MAX_TASKS": "config/limits/Kconfig.limits", "NVME_QUEUES": "config/limits/Kconfig.limits",
+            "USB_ROWS": "config/subsys/Kconfig.usb", "NEW_FS_CAPS": "config/subsys/Kconfig.fs",
+            "KHEAP_X": "config/limits/Kconfig.limits"}
+    check(default_group("TCP_BUF_SIZE", decl) == "net", "an unread symbol takes its file's group")
+    check(default_group("NVME_QUEUES", decl) == "storage", "a name pattern places an unread limit")
+    check(default_group("MAX_TASKS", decl) == "core", "the rest is core")
+    check(default_group("UNDECLARED", decl) == "core", "an undeclared key is core")
+    reach = {"azos_limits_core": {"core"}, "azos_limits_net": {"core", "net"},
+             "azos_limits_sys": {"core", "sys"}, "azos_limits_storage": {"core", "storage"},
+             "azos_limits_drivers": {"core", "drivers"},
+             "azos_limits_drivers_sys": {"core", "drivers", "sys"}}
+    read = {"TCP_BUF_SIZE": {("azos_limits_net", "crates/net")},
+            "NET_MAX_INTERFACES": {("azos_limits_net", "crates/net"), ("azos_limits_core", "crates/ipc")},
+            "NEW_FS_CAPS": {("azos_limits_sys", "crates/topology")},
+            "USB_ROWS": {("azos_limits_drivers_sys", "crates/usb"), ("azos_limits_sys", "crates/topology")},
+            "NVME_QUEUES": {("azos_limits_net", "crates/net"), ("azos_limits_storage", "crates/fs")},
+            "KHEAP_X": {("azos_limits_net", "crates/net")}}
+    got, notes = assign(list(read) + ["MAX_TASKS"], decl, read, reach)
+    check(got["TCP_BUF_SIZE"] == "net", f"a symbol only net crates read is in net: {got}")
+    check(got["NET_MAX_INTERFACES"] == "core", "a symbol a core crate reads is in core")
+    check(got["NEW_FS_CAPS"] == "sys", "a new symbol goes where its reader is, whatever its file")
+    check(got["USB_ROWS"] == "sys", "two readers share the highest group both reach")
+    check(got["NVME_QUEUES"] == "core", "readers of two groups share core")
+    check(any(n.startswith("NVME_QUEUES:") for n in notes) and not any(n.startswith("USB_ROWS") for n in notes),
+          f"a symbol sent down to core by two groups is noted: {notes}")
+    check(got["KHEAP_X"] == "core", "FORCE wins over the readers")
+    check(got["MAX_TASKS"] == "core", "an unread symbol takes its default")
 
     tmp = tempfile.mkdtemp(prefix="limits_split_cfg_")
     cfg = os.path.join(tmp, "t.config")
     with open(cfg, "w") as f:
         f.write("CONFIG_TCP_BUF_SIZE=16384\nCONFIG_MAX_TASKS=64\n# CONFIG_ARCH_AARCH64 is not set\n")
     lines = read_config(cfg)
-    fr = fragments(lines, decl)
-    check(fr["net"] == "CONFIG_TCP_BUF_SIZE=16384\n", f"the net file holds the net lines: {fr['net']!r}")
-    check(fr["core"] == "# CONFIG_ARCH_AARCH64 is not set\nCONFIG_MAX_TASKS=64\n", "core holds the rest")
-    check(set(fr) == set(GROUP_NAMES), "every group has a file")
+    check(set(lines) == {"TCP_BUF_SIZE", "MAX_TASKS", "ARCH_AARCH64"}, "every .config line is read")
     tree = os.path.join(tmp, "x.config")
     os.makedirs(split_dir(tree))
     p = os.path.join(split_dir(tree), "net.config")
@@ -435,7 +541,7 @@ def self_test():
 def main(argv):
     if argv[1:] == ["--self-test"]:
         return self_test()
-    if len(argv) < 3:
+    if len(argv) < 3 and argv[1:] != ["notes"]:
         print(__doc__, file=sys.stderr)
         return 2
     cmd, rest = argv[1], argv[2:]
@@ -443,8 +549,16 @@ def main(argv):
     try:
         if cmd == "group":
             _, decl, _ = resolve(root, os.devnull)
+            read = readers(root)
+            groups, _ = assign(rest, decl, read, views(root))
             for name in rest:
-                print(f"{name} {group_of(name, decl)}")
+                who = ", ".join(sorted(d for _, d in read.get(name, ()))) or "no group crate"
+                print(f"{name} {groups[name]} (read by {who})")
+            return 0
+        if cmd == "notes":
+            _, decl, _ = resolve(root, os.devnull)
+            for n in assign(sorted(decl), decl, readers(root), views(root))[1]:
+                print(n)
             return 0
         config = rest[0]
         if cmd == "write":
@@ -457,7 +571,10 @@ def main(argv):
                 raise SplitError(f"no group {group!r} (groups: {', '.join(GROUP_NAMES)})")
             for p in files:
                 print(f"# rerun-if-changed: {p}")
-            text = fragments(lines, decl)[group] if group else "".join(lines[k] + "\n" for k in sorted(lines))
+            # Without a split the groups' readers are not watched: everything is
+            # core, which every group crate reaches.
+            whole = "".join(lines[k] + "\n" for k in sorted(lines))
+            text = whole if group in (None, "core") else ""
             sys.stdout.write(text)
             return 0
         if cmd == "check":

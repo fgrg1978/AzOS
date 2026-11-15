@@ -16,15 +16,16 @@ finds out; a `cfg` that hides the read too only postpones that.
 The cells are the ones `make check` type-checks (mk/lints.mk): generic, robot
 and microvm on riscv64, aarch64 and x86_64. A read is a path
 `azos_limits::NAME`, a `use azos_limits::{..}` list, or `alias::NAME` after
-`use azos_limits as alias`, in crates/, kernel/ and userspace/, outside
+`use azos_limits as alias`, in arch/, crates/, kernel/ and userspace/, outside
 comments. NAME must be a Kconfig symbol (or a `_BYTES` const derived from
 one); a const build.rs derives on its own is not checked.
 
 A crate whose Cargo.toml takes `azos_limits` from a group crate
 (`package = "azos_limits_<group>"`, crates/core/limits/<group>) sees only
-that group and the groups below it: each NAME it reads must be in one of
-them (tools/build/limits_split.py `group_of`), in every cfg, not only in the
-ones a cell compiles.
+that group and the groups below it. tools/build/limits_split.py places each
+symbol in the highest group all its readers reach; a read the placement puts
+out of a crate's reach (a FORCE entry) is a finding, and a subsystem's symbol
+that readers of two groups send down to core is printed as a note.
 
     python3 tools/lint/limits_presence_lint.py              lint the tree (exit 1 on a finding)
     python3 tools/lint/limits_presence_lint.py --self-test  the canary: hidden symbols without a
@@ -37,22 +38,14 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import limits_split  # noqa: E402
 
 ROOT = os.path.realpath(azos_tools.ROOT)
-SCAN = ("crates", "kernel", "userspace")
+SCAN = ("arch", "crates", "kernel", "userspace")
 ISAS = ("riscv64", "aarch64", "x86_64")
 PRESETS = ("generic", "robot", "microvm")
 OVERLAYS = {"microvm": "qemu"}
-# crates/core/azos-config/src/lib.rs `byte_expanded_key`: derived const -> source symbol.
-DERIVED = {
-    "KERNEL_HEAP_SIZE_BYTES": "KERNEL_HEAP_SIZE",
-    "USER_STACK_SIZE_BYTES": "USER_STACK_SIZE_KB",
-    "USER_STACK_MAX_BYTES": "USER_STACK_MAX_KB",
-    "KERNEL_STACK_SIZE_BYTES": "KERNEL_STACK_SIZE_KB",
-    "INTERRUPT_STACK_SIZE_BYTES": "INTERRUPT_STACK_SIZE_KB",
-    "SECONDARY_STACK_SIZE_BYTES": "SECONDARY_STACK_SIZE_KB",
-    "OTA_MAX_IMAGE_SIZE_BYTES": "OTA_MAX_IMAGE_SIZE_MB",
-}
+DERIVED = limits_split.DERIVED
 PATH_RE = re.compile(r"\bazos_limits::([A-Z][A-Z0-9_]*)\b")
 LIST_RE = re.compile(r"\buse\s+azos_limits::\{([^}]*)\}")
 ALIAS_RE = re.compile(r"\buse\s+azos_limits\s+as\s+([a-z_][a-z0-9_]*)\s*;")
@@ -147,50 +140,29 @@ def lint(root, kconfig="Kconfig", cell_list=None):
         os.chdir(here)
 
 
-VIEW_RE = re.compile(r'^\s*azos_limits\s*=\s*\{[^}\n]*\bpackage\s*=\s*"(azos_limits_[a-z_]+)"', re.M)
-
-
-def group_crates(root):
-    """{package: groups it reaches} of the crates under crates/core/limits/."""
-    base = os.path.join(root, "crates/core/limits")
-    own, deps = {}, {}
-    for d in sorted(os.listdir(base)):
-        toml = os.path.join(base, d, "Cargo.toml")
-        if not os.path.isfile(toml):
-            continue
-        t = open(toml, encoding="utf-8").read()
-        name = re.search(r'^name\s*=\s*"([^"]+)"', t, re.M).group(1)
-        deps[name] = re.findall(r"^(azos_limits_[a-z_]+)\s*=", t, re.M)
-        # crates/core/limits/group_build.rs builds the group the package is named after.
-        own[name] = {name[len("azos_limits_"):]} if re.search(r'^build\s*=\s*"../group_build.rs"', t, re.M) else set()
-
-    def reach(n):
-        return own[n].union(*(reach(x) for x in deps[n]))
-    return {n: reach(n) for n in own}
-
-
-def group_lint(root):
-    """Reads of a crate on a group crate that its groups do not hold."""
+def _limits_split(root):
     sys.path.insert(0, os.path.join(root, "tools/build"))
     try:
         import limits_split
     finally:
         sys.path.pop(0)
-    syms, _ = limits_split.read_tree(root)
+    return limits_split
+
+
+def group_lint(root):
+    """(findings, notes): reads of a crate on a group crate that its groups do not
+    hold, and the symbols that readers of two groups send down to core."""
+    ls = _limits_split(root)
+    syms, _ = ls.read_tree(root)
     decl = {}
     for s in syms:
         decl.setdefault(s.name, s.file)
-    reach = group_crates(root)
-    crates = {}
-    for top in SCAN:
-        for d, subs, names in os.walk(os.path.join(root, top)):
-            subs[:] = [s for s in subs if s not in ("target", ".git", "third_party")]
-            if "Cargo.toml" in names:
-                m = VIEW_RE.search(open(os.path.join(d, "Cargo.toml"), encoding="utf-8").read())
-                crates[os.path.relpath(d, root)] = m.group(1) if m else None
+    reach, read = ls.views(root), ls.readers(root)
+    groups, notes = ls.assign(sorted(set(decl) | set(read)), decl, read, reach)
+    crates = {d: pkg for (pkg, d) in set().union(*read.values())} if read else {}
     findings = []
     for name, sites in sorted(reads(root).items()):
-        group = limits_split.group_of(DERIVED.get(name, name), decl)
+        group = groups.get(ls.DERIVED.get(name, name), "core")
         for rel, line in sites:
             d = os.path.dirname(rel)
             while d and d not in crates:
@@ -199,7 +171,7 @@ def group_lint(root):
             if pkg and group not in reach.get(pkg, set()):
                 findings.append(f"{rel}:{line}: azos_limits::{name} is in the `{group}` group, which "
                                 f"{pkg} ({d}/Cargo.toml) does not reach ({', '.join(sorted(reach.get(pkg, ())))})")
-    return findings
+    return findings, notes
 
 
 def group_self_test(fails):
@@ -217,15 +189,27 @@ def group_self_test(fails):
         put("crates/core/limits/net/Cargo.toml", 'name = "azos_limits_net"\nbuild = "../group_build.rs"\n'
                                                  'azos_limits_core = { path = "../core" }\n')
         put("crates/n/Cargo.toml", 'azos_limits = { package = "azos_limits_net", path = "../core/limits/net" }\n')
-        put("crates/n/src/lib.rs", "const A: usize = azos_limits::NET_X + azos_limits::CORE_X;\n")
+        put("crates/n/src/lib.rs", "const A: usize = azos_limits::NET_X + azos_limits::CORE_X;\n"
+                                   "#[cfg(feature = \"x\")]\nconst B: usize = azos_limits::DRV_X;\n")
         put("crates/f/Cargo.toml", 'azos_limits = { workspace = true }\n')
         put("crates/f/src/lib.rs", "const A: usize = azos_limits::DRV_X;\n")
-        if group_lint(d):
-            fails.append(f"reads within a crate's groups, or through the facade, are reported: {group_lint(d)}")
-        put("crates/n/src/more.rs", "\n#[cfg(feature = \"x\")]\nconst B: usize = azos_limits::DRV_X;\n")
-        got = group_lint(d)
-        if not any("crates/n/src/more.rs:3" in f and "`drivers`" in f for f in got):
-            fails.append(f"a net crate's read of a drivers symbol is not reported: {got}")
+        got, notes = group_lint(d)
+        if got or notes:
+            fails.append(f"reads placed by their readers, or through the facade, are reported: {got} {notes}")
+        put("crates/c/Cargo.toml", 'azos_limits = { package = "azos_limits_core", path = "../core/limits/core" }\n')
+        put("crates/c/src/lib.rs", "const C: usize = azos_limits::NET_X;\n")
+        got, notes = group_lint(d)
+        if got or not any(n.startswith("NET_X:") and "crates/c" in n for n in notes):
+            fails.append(f"a net symbol a core crate also reads is not noted as sent down to core: {got} {notes}")
+        real = _limits_split(ROOT)
+        saved = real.FORCE
+        real.FORCE = saved + [("DRV_X", "drivers")]
+        try:
+            got, _ = group_lint(d)
+        finally:
+            real.FORCE = saved
+        if not any("crates/n/src/lib.rs:3" in f and "`drivers`" in f for f in got):
+            fails.append(f"a read a FORCE entry puts out of the crate's reach is not reported: {got}")
 
 
 def self_test():
@@ -285,7 +269,10 @@ def self_test():
 def main():
     if sys.argv[1:] == ["--self-test"]:
         return self_test()
-    found = lint(ROOT) + group_lint(ROOT)
+    gfound, notes = group_lint(ROOT)
+    found = lint(ROOT) + gfound
+    for n in notes:
+        print(f"note: {n}")
     for f in found:
         print(f)
     print("limits_presence_lint: " + (f"{len(found)} finding(s)" if found else "ok"))

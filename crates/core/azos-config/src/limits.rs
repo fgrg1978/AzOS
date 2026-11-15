@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The build scripts of `azos_limits` and its group crates: the configuration
 //! resolved by `tools/build/limits_split.py`. A group crate watches only
-//! `<config>.limits/<group>.config` when the build wrote it, else the whole configuration.
+//! `<config>.limits/<group>.config` when the build wrote it; without it core holds everything.
 
 use crate::{emit_consts, parse_config, parse_config_text, ConfigMap};
 use std::env;
@@ -61,7 +61,7 @@ pub fn resolve(root: &Path, config: &Path) -> ConfigMap {
     resolved(root, &[OsStr::new("resolve"), config.as_os_str()])
 }
 
-/// One group of the configuration, filled in as [`resolve`] does.
+/// One group of the configuration, filled in as [`resolve`] does (without a split: all of it in core).
 pub fn group(root: &Path, config: &Path, name: &str) -> ConfigMap {
     let dir = split_dir(config);
     if dir.is_dir() {
