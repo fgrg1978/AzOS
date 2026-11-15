@@ -65,6 +65,7 @@ crates/core/time/**	time
 crates/drivers/sys/**	time
 crates/drivers/rtc/**	time
 kernel/src/boot/rtc.rs	time
+kernel/src/boot/rtc/**	time
 userspace/services/ptpd/**	time
 tests/host/{time,ptpd}-tests/**	time
 Documentation/time.md	time
@@ -84,7 +85,8 @@ tests/host/ualloc-tests/**	mm
 tools/lint/unsafe_budget.*	mm
 # sched
 crates/core/{sched,sched-core,sync,percpu}/**	sched
-kernel/src/boot/{sched,sched_init,smp,sched_ktests}.rs	sched
+kernel/src/boot/{sched_init,smp,sched_ktests}.rs	sched
+kernel/src/boot/{sched,sync,rt}/**	sched
 kernel/src/tasks/{create,place,system}.rs	sched
 tools/lint/task_place_lint*	sched
 tests/host/{sched-policy,sched-wake,sync,percpu,micro}-tests/**	sched
@@ -390,3 +392,6 @@ deny.toml	docs
 CLA.md	docs
 .gitignore	docs
 .gitattributes	docs
+kernel/src/boot/caps/**	caps
+kernel/src/boot/ipc/**	ipc
+kernel/src/boot/fs/**	fs

@@ -32,18 +32,18 @@ crates/core/caps/src/cap.rs	CLOCK	-	trait-pending	CapsHooks struct of azos_caps 
 crates/core/caps/src/cap.rs	DELTA	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap.rs	FLUSH	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap.rs	RECEIPTS	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
-crates/core/caps/src/cap.rs	set_hooks	kernel/src/boot/sched.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/cap.rs	set_hooks	kernel/src/boot/sched/canaries.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	CAP_EVENT_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	KMEM_CHARGE_ATOMIC_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	KMEM_CHARGE_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	KMEM_DISCHARGE_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	MOVE_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	SWEPT_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
-crates/core/caps/src/cap_store.rs	set_cap_event_hook	crates/core/ipc/src/port.rs,kernel/src/boot/sched.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
-crates/core/caps/src/cap_store.rs	set_kmem_atomic_hook	kernel/src/boot/sched.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
-crates/core/caps/src/cap_store.rs	set_kmem_hooks	kernel/src/boot/sched.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
-crates/core/caps/src/cap_store.rs	set_move_hook	crates/core/mm/src/memobj.rs,kernel/src/boot/sched.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
-crates/core/caps/src/cap_store.rs	set_swept_hook	crates/core/mm/src/memobj.rs,kernel/src/boot/sched.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/cap_store.rs	set_cap_event_hook	crates/core/ipc/src/port.rs,kernel/src/boot/caps/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/cap_store.rs	set_kmem_atomic_hook	kernel/src/boot/caps/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/cap_store.rs	set_kmem_hooks	kernel/src/boot/caps/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/cap_store.rs	set_move_hook	crates/core/mm/src/memobj.rs,kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/cap_store.rs	set_swept_hook	crates/core/mm/src/memobj.rs,kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/common/src/envelope.rs	ASK_GATE	-	trait-pending	azos_ext_api provider
 crates/core/crypto/src/sha256.rs	HOOK	-	const	test hook of the primitive, never set by a layer above
 crates/core/decision/src/lib.rs	CLOCK_FLAGS	-	trait-pending	azos_records sink and TimeSource
@@ -51,7 +51,7 @@ crates/core/decision/src/lib.rs	CLOCK_NOW	-	trait-pending	azos_records sink and 
 crates/core/decision/src/lib.rs	SINK	-	trait-pending	azos_records sink and TimeSource
 crates/core/decision/src/lib.rs	TAI_OFFSET	-	trait-pending	azos_records sink and TimeSource
 crates/core/decision/src/lib.rs	VIEW	-	trait-pending	azos_records sink and TimeSource
-crates/core/decision/src/lib.rs	set_durable_sink	kernel/src/boot/sched.rs	trait-pending	azos_records sink and TimeSource
+crates/core/decision/src/lib.rs	set_durable_sink	kernel/src/boot/rt/mod.rs	trait-pending	azos_records sink and TimeSource
 crates/core/decision/src/lib.rs	set_view_sink	kernel/src/boot/inspect_views.rs	trait-pending	azos_records sink and TimeSource
 crates/core/decision/src/security.rs	LINEAGE	-	trait-pending	azos_records sink and TimeSource
 crates/core/devhost/src/authority_host.rs	HANDLER	-	extension	robot effect provider through azos_ext_api
@@ -71,7 +71,7 @@ crates/core/devhost/src/motor_host.rs	RECEIPT_GATE	-	extension	robot effect prov
 crates/core/devhost/src/volume_host.rs	CHECK_HOOK	-	trait-pending	DeviceHost
 crates/core/devhost/src/volume_host.rs	set_check_hook	kernel/src/boot/azvol.rs	trait-pending	DeviceHost
 crates/core/ipc/src/cap_seed.rs	SHM_MINTER	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
-crates/core/ipc/src/dma_bind.rs	set_hooks	crates/core/ipc/src/endpoint.rs,kernel/src/boot/dma.rs,kernel/src/boot/sched.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/ipc/src/dma_bind.rs	set_hooks	crates/core/ipc/src/endpoint.rs,kernel/src/boot/dma.rs,kernel/src/boot/sched/canaries.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/endpoint.rs	VIEW_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/endpoint.rs	set_view_hook	kernel/src/boot/inspect_views.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/mm/src/aspace.rs	CURRENT_HOOK	-	trait-pending	MmHooks struct of azos_mm
@@ -83,9 +83,9 @@ crates/core/mm/src/memobj.rs	LEAF_CLEAR_HOOK	-	trait-pending	MmHooks struct of a
 crates/core/mm/src/memobj.rs	PROTECT_HOOK	-	trait-pending	MmHooks struct of azos_mm
 crates/core/mm/src/memobj.rs	SHOOTDOWN_HOOK	-	trait-pending	MmHooks struct of azos_mm
 crates/core/mm/src/memobj.rs	UNMAP_HOOK	-	trait-pending	MmHooks struct of azos_mm
-crates/core/mm/src/memobj.rs	set_protect_hook	kernel/src/boot/sched.rs	trait-pending	MmHooks struct of azos_mm
-crates/core/mm/src/memobj.rs	set_take_hooks	kernel/src/boot/sched.rs	trait-pending	MmHooks struct of azos_mm
-crates/core/mm/src/memobj.rs	set_unmap_hook	kernel/src/boot/sched.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/memobj.rs	set_protect_hook	kernel/src/boot/ipc/mod.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/memobj.rs	set_take_hooks	kernel/src/boot/ipc/mod.rs	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/memobj.rs	set_unmap_hook	kernel/src/boot/ipc/mod.rs	trait-pending	MmHooks struct of azos_mm
 crates/core/mm/src/pager.rs	RESTORE_HOOK	-	trait-pending	MmHooks struct of azos_mm
 crates/core/mm/src/pager.rs	RESTORE_WAIT_HOOK	-	trait-pending	MmHooks struct of azos_mm
 crates/core/mm/src/pager.rs	set_restore_hook	kernel/src/tasks/reclaim.rs	trait-pending	MmHooks struct of azos_mm
@@ -102,8 +102,8 @@ crates/core/mm/src/vmm_boot.rs	install_pt_protection_hook	kernel/src/main.rs	tra
 crates/core/ota/src/floor.rs	BACKEND	-	trait-pending	FileSystem trait object
 crates/core/sched/src/domain.rs	DEATH_HOOK	-	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/domain.rs	RETAINED_HOOK	-	trait-pending	SchedHooks struct of azos_sched
-crates/core/sched/src/domain.rs	set_death_hook	kernel/src/boot/sched.rs	trait-pending	SchedHooks struct of azos_sched
-crates/core/sched/src/domain.rs	set_retained_hook	kernel/src/boot/sched.rs	trait-pending	SchedHooks struct of azos_sched
+crates/core/sched/src/domain.rs	set_death_hook	kernel/src/boot/sched/task.rs	trait-pending	SchedHooks struct of azos_sched
+crates/core/sched/src/domain.rs	set_retained_hook	kernel/src/boot/sched/task.rs	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/futex.rs	SHM_WORD_OF	-	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/rt.rs	CALL_BUDGET_HOOK	-	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/rt.rs	CALL_KEY_HOOK	-	trait-pending	SchedHooks struct of azos_sched
@@ -113,9 +113,9 @@ crates/core/sched/src/rt.rs	set_call_budget_hook	kernel/src/boot/early.rs	trait-
 crates/core/sched/src/rt.rs	set_call_key_hook	kernel/src/boot/early.rs	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/rt.rs	set_call_server_hook	kernel/src/boot/early.rs	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/rt.rs	set_proxy_timeout_hook	kernel/src/boot/early.rs	trait-pending	SchedHooks struct of azos_sched
-crates/core/sched/src/scheduler/budget.rs	install_mm_hooks	kernel/src/boot/sched.rs	trait-pending	SchedHooks struct of azos_sched
+crates/core/sched/src/scheduler/budget.rs	install_mm_hooks	kernel/src/boot/sync/mod.rs	trait-pending	SchedHooks struct of azos_sched
 crates/core/sched/src/scheduler/mod.rs	PI_FLOOR_RECORDER	crates/core/sched/src/scheduler/donation.rs	trait-pending	SchedHooks struct of azos_sched
-crates/core/sched/src/task_hooks.rs	install_task_hooks	kernel/src/boot/sched.rs	trait-pending	SchedHooks struct of azos_sched
+crates/core/sched/src/task_hooks.rs	install_task_hooks	kernel/src/boot/mod.rs,kernel/src/boot/sched/task.rs	trait-pending	SchedHooks struct of azos_sched
 crates/core/sync/src/kmutex.rs	PROBES	-	trait-pending	WaitSeam of azos_sync
 crates/core/sync/src/lockdep.rs	RT_PROBE	-	const	lockdep probe: debug only, off in release
 crates/core/sync/src/preempt.rs	RESCHED_FN	-	trait-pending	WaitSeam of azos_sync
@@ -144,9 +144,9 @@ crates/core/syscall/src/link_key.rs	set_link_key_read_hook	kernel/src/boot/persi
 crates/core/syscall/src/topo_sched.rs	REFUSAL_RECORDER	-	trait-pending	azos_records sink
 crates/core/syscall/src/ushell.rs	SPAWN_EX_HOOK	-	trait-pending	syscall seam, trait not chosen yet
 crates/core/syscall/src/ushell.rs	SUP_GIVE_UP_HOOK	-	trait-pending	syscall seam, trait not chosen yet
-crates/core/syscall/src/ushell.rs	set_console_start_hook	kernel/src/boot/sched.rs	trait-pending	syscall seam, trait not chosen yet
-crates/core/syscall/src/ushell.rs	set_spawn_ex_hook	kernel/src/boot/sched.rs	trait-pending	syscall seam, trait not chosen yet
-crates/core/syscall/src/ushell.rs	set_sup_give_up_hook	kernel/src/boot/sched.rs	trait-pending	syscall seam, trait not chosen yet
+crates/core/syscall/src/ushell.rs	set_console_start_hook	kernel/src/boot/sched/task.rs	trait-pending	syscall seam, trait not chosen yet
+crates/core/syscall/src/ushell.rs	set_spawn_ex_hook	kernel/src/boot/sched/task.rs	trait-pending	syscall seam, trait not chosen yet
+crates/core/syscall/src/ushell.rs	set_sup_give_up_hook	kernel/src/boot/sched/task.rs	trait-pending	syscall seam, trait not chosen yet
 crates/core/time/src/lib.rs	IDLE_POLL_HOOK	-	trait-pending	TimeSource
 crates/core/time/src/lib.rs	TICK_STOP_HOOK	-	trait-pending	TimeSource
 crates/core/time/src/lib.rs	set_idle_poll_hook	kernel/src/main.rs	trait-pending	TimeSource
@@ -181,11 +181,10 @@ crates/drivers/sys/src/uart_console.rs	RT_CALLER_FN	-	trait-pending	azos_console
 crates/drivers/sys/src/uart_console.rs	RT_WIRE_CHECK_FN	-	trait-pending	azos_console after the drv_sys split
 crates/drivers/sys/src/uart_console.rs	TEE	-	trait-pending	azos_console after the drv_sys split
 crates/drivers/sys/src/uart_console.rs	WAIT_VETO_FN	-	trait-pending	azos_console after the drv_sys split
-crates/drivers/sys/src/uart_console.rs	set_rt_console_hooks	kernel/src/boot/sched.rs	trait-pending	azos_console after the drv_sys split
+crates/drivers/sys/src/uart_console.rs	set_rt_console_hooks	kernel/src/boot/rt/mod.rs	trait-pending	azos_console after the drv_sys split
 crates/drivers/usb-msc/src/usb_msc.rs	KICK_FN	-	trait-pending	WaitSeam of azos_sync
 crates/drivers/virtio/src/virtio/blk.rs	BLOCK_FN	-	trait-pending	WaitSeam of azos_sync
 crates/drivers/virtio/src/virtio/blk.rs	WAKE_FN	-	trait-pending	WaitSeam of azos_sync
-crates/fs/src/fat32.rs	CLAIM_PI_HOOKS	-	trait-pending	FileSystem/BlockDev contract
 crates/fs/src/fat32.rs	WB_CLOCK	-	trait-pending	FileSystem/BlockDev contract
 crates/fs/src/fat32.rs	WB_WAKE	-	trait-pending	FileSystem/BlockDev contract
 crates/fs/src/vfs.rs	DELETE_GATE	-	trait-pending	FileSystem/BlockDev contract
@@ -195,7 +194,7 @@ crates/net/stack/src/lib.rs	RANDOM_SOURCE	-	trait-pending	NetQueue contract
 crates/net/stack/src/nic_queue.rs	LINK_PEER	-	trait-pending	NetQueue contract
 crates/net/stack/src/nic_queue.rs	SINK	-	trait-pending	NetQueue contract
 crates/net/stack/src/nic_queue.rs	SINK_END	-	trait-pending	NetQueue contract
-crates/net/stack/src/nic_queue.rs	set_hooks	kernel/src/boot/sched.rs,kernel/src/tasks/net_poll.rs	trait-pending	NetQueue contract
+crates/net/stack/src/nic_queue.rs	set_hooks	kernel/src/boot/sched/canaries.rs,kernel/src/tasks/net_poll.rs	trait-pending	NetQueue contract
 crates/net/stack/src/ntp.rs	EXCHANGE_SINK	-	trait-pending	NetQueue contract
 crates/net/stack/src/ntp.rs	set_exchange_sink	kernel/src/boot/net.rs	trait-pending	NetQueue contract
 crates/net/stack/src/socket.rs	EGRESS_EXEMPT	-	trait-pending	NetQueue contract
@@ -203,10 +202,21 @@ crates/net/stack/src/socket.rs	EGRESS_GATE	-	trait-pending	NetQueue contract
 crates/net/stack/src/socket.rs	EGRESS_LEVEL	-	trait-pending	NetQueue contract
 crates/net/stack/src/tcp.rs	TIMER_KICK	-	trait-pending	NetQueue contract
 kernel/src/boot/ota.rs	install_ota_boot_good_hook	kernel/src/tasks/create.rs	const	the kernel's own installer: the one composition point, not a seam
-kernel/src/boot/sched.rs	install_sched_hooks	kernel/src/boot/devices.rs	const	the kernel's own installer: the one composition point, not a seam
+kernel/src/boot/mod.rs	install_sched_hooks	kernel/src/boot/devices.rs	const	the kernel's own installer: the one composition point, not a seam
 kernel/src/boot/seclog.rs	HW	-	const	the kernel's own installer: the one composition point, not a seam
 kernel/src/boot/seclog.rs	SINK	-	const	the kernel's own installer: the one composition point, not a seam
 kernel/src/boot/seclog.rs	install_sink	kernel/src/boot/klog_region.rs	const	the kernel's own installer: the one composition point, not a seam
-kernel/src/drv_supervisor.rs	register_block_sink	kernel/src/boot/sched.rs	const	the kernel's own installer: the one composition point, not a seam
+kernel/src/drv_supervisor.rs	register_block_sink	kernel/src/boot/rt/mod.rs	const	the kernel's own installer: the one composition point, not a seam
 kernel/src/entry/x86_64/irq.rs	TLB_IPI_HANDLER	-	trait-pending	azos_arch_api Interrupts/IrqChip
 kernel/src/tasks/net_poll.rs	install_net_hooks	kernel/src/tasks/create.rs	const	the kernel's own installer: the one composition point, not a seam
+crates/core/sync/src/pi_owner.rs	GRAPH_ID	-	trait-pending	WaitSeam of azos_sync
+crates/drivers/bus/src/spi.rs	CAN_SLEEP	-	trait-pending	WaitSeam of azos_sync
+crates/drivers/bus/src/spi.rs	set_can_sleep_hook	kernel/src/boot/rt/mod.rs	trait-pending	WaitSeam of azos_sync
+kernel/src/boot/caps/mod.rs	install_cap_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
+kernel/src/boot/ipc/mod.rs	install_memobj_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
+kernel/src/boot/rt/mod.rs	install_decision_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
+kernel/src/boot/rt/mod.rs	install_rt_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
+kernel/src/boot/sync/mod.rs	install_futex_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
+kernel/src/boot/sync/mod.rs	install_lockdep_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
+kernel/src/boot/sync/mod.rs	install_waitgraph_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
+kernel/src/boot/sync/mod.rs	install_waitqueue_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam

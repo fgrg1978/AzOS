@@ -11,3 +11,4 @@ azos_micro	azos_libsys	micro shares the ring-3 trap ABI crate with user space
 azos_syscall	azos_linux_rt	optional personality-linux: the userspace Linux runtime body
 azos_syscall	azos_robot	optional use-robot; the robot should come through ext-api
 azos_time	azos_drvkit	the clock still sits on the drvkit Ticks type
+azos_devhost_api	azos_libsys	optional ring3 feature: the ring-3 endpoint loop links libsys; the kernel build leaves it off
