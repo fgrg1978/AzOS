@@ -760,7 +760,6 @@ dependencies = [
  "azos_sync",
  "azos_time",
  "azos_trace",
- "azos_wcet",
  "wcet-macro",
 ]
 
