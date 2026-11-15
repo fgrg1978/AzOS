@@ -545,6 +545,10 @@ pub(crate) fn install_sched_hooks() {
     // controller steps of its own transaction (DesignWare, K1).
     #[cfg(any(feature = "i2c-dw", feature = "k1"))]
     azos_drv_bus::i2c::set_sleep_hook(i2c_sleep_us);
+    // A SPI transfer sleeps for the wire between its steps, the lock released
+    // (Kconfig SPI_CLOCK_FLOOR).
+    #[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
+    azos_drv_bus::spi::set_sleep_hook(i2c_sleep_us);
     // The flight recorder asks the same question: an RT caller of
     // `logger_flush` hands the flush to the `log-flush` task.
     azos_actuation::logger::logger_set_rt_probe(current_task_is_rt);
@@ -1176,11 +1180,11 @@ fn rt_console_wire_check() {
     }
 }
 
-/// A synchronous I2C transfer's wait between controller steps: sleep `us`
+/// A synchronous I2C or SPI transfer's wait between controller steps: sleep `us`
 /// if this context may sleep (a task, preemption on, interrupts on), else
 /// return `false` and the caller steps again at once (early boot, a caller
 /// under a spinlock).
-#[cfg(any(feature = "i2c-dw", feature = "k1"))]
+#[cfg(any(feature = "i2c-dw", feature = "k1", feature = "spi-pl022", feature = "spi-dw"))]
 fn i2c_sleep_us(us: u64) -> bool {
     use azos_arch::Interrupts;
     if azos_sched::current_task_tid() == 0

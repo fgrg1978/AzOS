@@ -13,6 +13,24 @@
 //! (`hold_cs`). While one chip select is held, the bus is its own: another
 //! chip select is refused ([`SpiError::Held`]) until it is given back.
 //!
+//! # Bounded holds
+//!
+//! The controller is polled, and a spinlock (preemption off) guards it. A
+//! transfer is therefore a sequence of bounded steps ([`Master::step`]): a
+//! step moves what the FIFOs can move now, stops once `hold_us` of the
+//! timebase have passed in it ([`Policy`]), and the caller takes the lock
+//! again for the next ([`transfer_stepped`]). Between steps the lock is free
+//! and the caller sleeps or polls with preemption on, so the time preemption
+//! is off no longer depends on the SCLK. A transfer in flight owns the bus
+//! (a session): every other call is refused [`SpiError::Busy`], never held
+//! up. A stall (no byte moved for the wire time of one byte) times out the
+//! transfer, whoever was descheduled meanwhile.
+//!
+//! With a floor ([`Policy::floor_hz`]) a setup whose rate is below it is
+//! refused ([`SpiError::BelowFloor`]): the floor bounds how long one transfer
+//! keeps the bus (a session) from other chip selects, not the preemption-off
+//! time.
+//!
 //! ISA-neutral and free of MMIO: `tests/host/drivers-tests` runs it.
 
 /// Chip selects one controller serves.
@@ -58,6 +76,60 @@ pub enum SpiError {
     CsFault,
     /// `tx` and `rx` differ in length, or are empty.
     Length,
+    /// The rate the controller would clock is below [`Policy::floor_hz`].
+    BelowFloor,
+    /// A transfer in flight owns the bus.
+    Busy,
+}
+
+/// What bounds a transfer's hold of the bus; `0` switches a bound off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy {
+    /// The slowest rate a setup may clock, Hz.
+    pub floor_hz: u32,
+    /// The longest one step holds the controller's lock, microseconds.
+    pub hold_us: u64,
+}
+
+impl Policy {
+    /// No floor, and a transfer is one hold of the lock.
+    pub const OFF: Policy = Policy { floor_hz: 0, hold_us: 0 };
+
+    pub const fn new(floor_hz: u32, hold_us: u64) -> Policy {
+        Policy { floor_hz, hold_us }
+    }
+
+    /// What the build asks: with Kconfig `SPI_CLOCK_FLOOR` (cargo feature
+    /// `spi-clock-floor`) the floor `SPI_MIN_SCLK_HZ` and the hold bound
+    /// `SPI_MAX_HOLD_US`, else [`Policy::OFF`].
+    pub const CONFIGURED: Policy = if cfg!(feature = "spi-clock-floor") && !cfg!(feature = "spi-floor-policy-canary") {
+        Policy::new(azos_limits::SPI_MIN_SCLK_HZ as u32, azos_limits::SPI_MAX_HOLD_US as u64)
+    } else {
+        Policy::OFF
+    };
+}
+
+/// How far a transfer got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cursor {
+    pub sent: usize,
+    pub got: usize,
+    /// Timebase count of the last byte moved (or of the start).
+    pub mark: u64,
+    /// Ticks without a byte moved that fail the transfer.
+    pub stall: u64,
+}
+
+impl Cursor {
+    pub const fn new(now: u64, stall: u64) -> Cursor {
+        Cursor { sent: 0, got: 0, mark: now, stall }
+    }
+
+    /// Canary `spi-stall-wall-clock-canary`: the stall is judged before the
+    /// block is read, so a caller descheduled while the wire ran times out.
+    pub fn judged_early(&self, now: u64) -> bool {
+        cfg!(feature = "spi-stall-wall-clock-canary") && now.wrapping_sub(self.mark) >= self.stall
+    }
 }
 
 /// The bound of a wait for `bytes` on the wire at `hz`: twice the wire time
@@ -207,24 +279,84 @@ pub trait Master {
     /// The rate the controller clocks for `hz`: the fastest it can make at
     /// or below it. `None` below its slowest.
     fn rate(&self, hz: u32) -> Option<u32>;
-    /// One transfer on `cs`: `tx` out, `rx` (as long) in. The chip select
-    /// stays asserted afterwards when `keep`; on an error it is released.
-    fn xfer(&mut self, cs: Cs, s: Setup, tx: &[u8], rx: &mut [u8], keep: bool) -> Result<(), SpiError>;
     /// Bytes one native chip select frames.
     fn native_frame(&self) -> usize;
+    /// `us` microseconds in timebase ticks.
+    fn ticks_for_us(&self, us: u64) -> u64;
+    /// Program the block for `s`, assert `cs` and start `tx`. The block and
+    /// the chip select are left as they were on an error.
+    fn begin(&mut self, cs: Cs, s: Setup, tx: &[u8]) -> Result<Cursor, SpiError>;
+    /// Move what the FIFOs can move now, on the way to `rx` filled. True when
+    /// the transfer is over. With `hold_ticks` not 0 it returns false as soon
+    /// as nothing moved, or when that many ticks have passed in it; with 0 it
+    /// runs to the end. [`SpiError::Timeout`] after `Cursor::stall` ticks
+    /// without a byte moved, judged after the block's own state is read.
+    fn step(&mut self, c: &mut Cursor, tx: &[u8], rx: &mut [u8], hold_ticks: u64) -> Result<bool, SpiError>;
+    /// Stop the block. The chip select stays asserted when `keep` and the
+    /// transfer did not `failed`.
+    fn end(&mut self, cs: Cs, failed: bool, keep: bool);
+    /// One transfer on `cs` in one go: `tx` out, `rx` (as long) in.
+    fn xfer(&mut self, cs: Cs, s: Setup, tx: &[u8], rx: &mut [u8], keep: bool) -> Result<(), SpiError> {
+        let mut c = self.begin(cs, s, tx)?;
+        let r = loop {
+            match self.step(&mut c, tx, rx, 0) {
+                Ok(true) => break Ok(()),
+                Ok(false) => {}
+                Err(e) => break Err(e),
+            }
+        };
+        self.end(cs, r.is_err(), keep);
+        r
+    }
+}
+
+/// A transfer in flight, in the bus that owns it.
+struct Session {
+    id: u32,
+    line: Cs,
+    s: Setup,
+    cur: Cursor,
+    keep: bool,
+}
+
+/// What one step of a stepped transfer left to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Done,
+    /// Not over: wait about `wait_us` (a byte's wire time) with the lock
+    /// released, then step again.
+    Pending { wait_us: u64 },
+}
+
+/// A bus as [`transfer_stepped`] drives it, whatever its controller.
+pub trait Stepper {
+    /// Start `tx`/`rx` on `cs` and own the bus until the transfer ends; the
+    /// session's id.
+    fn open(&mut self, cs: u8, tx: &[u8], rx: &mut [u8]) -> Result<u32, SpiError>;
+    /// One bounded step of session `id`; the session ends with `Done` or an
+    /// error.
+    fn step(&mut self, id: u32, tx: &[u8], rx: &mut [u8]) -> Result<Step, SpiError>;
 }
 
 /// The bus rules over one controller: the setup the last chip select
 /// programmed, and the one chip select that holds the bus.
 pub struct Bus<M: Master> {
     pub m: M,
-    setup: Option<(u8, Setup)>,
+    setups: [Option<Setup>; MAX_CS],
+    last: Option<(u8, Setup)>,
     held: Option<u8>,
+    policy: Policy,
+    session: Option<Session>,
+    next_id: u32,
 }
 
 impl<M: Master> Bus<M> {
     pub const fn new(m: M) -> Self {
-        Bus { m, setup: None, held: None }
+        Self::with_policy(m, Policy::OFF)
+    }
+
+    pub const fn with_policy(m: M, policy: Policy) -> Self {
+        Bus { m, setups: [None; MAX_CS], last: None, held: None, policy, session: None, next_id: 1 }
     }
 
     /// The chip select holding the bus, if one does.
@@ -232,19 +364,28 @@ impl<M: Master> Bus<M> {
         self.held
     }
 
-    /// The setup the bus runs at, and for which chip select.
+    /// The setup last applied, and for which chip select.
     pub fn programmed(&self) -> Option<(u8, Setup)> {
-        self.setup
+        self.last
     }
 
     /// Program `cs`'s setup: its mode, rate and hold. Nothing changes on a
     /// refusal.
     pub fn apply(&mut self, cs: u8, mode: u8, hz: u32, hold: bool) -> Result<(), SpiError> {
+        if self.session.is_some() && !cfg!(feature = "spi-session-canary") {
+            return Err(SpiError::Busy);
+        }
         let line = self.m.lines().get(cs).ok_or(SpiError::NoChipSelect)?;
         if mode > 3 {
             return Err(SpiError::Mode);
         }
-        self.m.rate(hz).ok_or(SpiError::Clock)?;
+        if hz < self.policy.floor_hz && !cfg!(feature = "spi-floor-canary") {
+            return Err(SpiError::BelowFloor);
+        }
+        let rate = self.m.rate(hz).ok_or(SpiError::Clock)?;
+        if rate < self.policy.floor_hz && !cfg!(feature = "spi-floor-achieved-canary") && !cfg!(feature = "spi-floor-canary") {
+            return Err(SpiError::BelowFloor);
+        }
         if hold && matches!(line, Cs::Native(_)) {
             return Err(SpiError::CannotHold);
         }
@@ -261,31 +402,114 @@ impl<M: Master> Bus<M> {
         if hold {
             self.held = Some(cs);
         }
-        self.setup = Some((cs, Setup { mode, hz }));
+        let s = Setup { mode, hz };
+        self.setups[cs as usize] = Some(s);
+        self.last = Some((cs, s));
         Ok(())
     }
 
-    /// One transfer on `cs` at the setup it applied.
-    pub fn transfer(&mut self, cs: u8, tx: &[u8], rx: &mut [u8]) -> Result<(), SpiError> {
+    /// What a transfer on `cs` needs before it starts: the line, the setup it
+    /// applied, whether its chip select stays asserted afterwards.
+    fn ready(&self, cs: u8, tx: &[u8], rx: &[u8]) -> Result<(Cs, Setup, bool), SpiError> {
         if tx.is_empty() || tx.len() != rx.len() {
             return Err(SpiError::Length);
+        }
+        if self.session.is_some() && !cfg!(feature = "spi-session-canary") {
+            return Err(SpiError::Busy);
         }
         let line = self.m.lines().get(cs).ok_or(SpiError::NoChipSelect)?;
         if matches!(self.held, Some(h) if h != cs) {
             return Err(SpiError::Held);
         }
-        let s = match self.setup {
-            Some((c, s)) if c == cs => s,
-            _ => return Err(SpiError::NoChipSelect),
-        };
+        let s = self.setups[cs as usize].ok_or(SpiError::NoChipSelect)?;
         if !cfg!(feature = "spi-native-frame-canary") && matches!(line, Cs::Native(_)) && tx.len() > self.m.native_frame() {
             return Err(SpiError::TooLong);
         }
-        let keep = self.held == Some(cs);
+        Ok((line, s, self.held == Some(cs)))
+    }
+
+    /// One transfer on `cs` at the setup it applied, in one go: the caller's
+    /// lock is held for all of it.
+    pub fn transfer(&mut self, cs: u8, tx: &[u8], rx: &mut [u8]) -> Result<(), SpiError> {
+        let (line, s, keep) = self.ready(cs, tx, rx)?;
         let r = self.m.xfer(line, s, tx, rx, keep);
         if r.is_err() {
             self.held = None;
         }
         r
+    }
+}
+
+impl<M: Master> Stepper for Bus<M> {
+    fn open(&mut self, cs: u8, tx: &[u8], rx: &mut [u8]) -> Result<u32, SpiError> {
+        let (line, s, keep) = self.ready(cs, tx, rx)?;
+        let cur = match self.m.begin(line, s, tx) {
+            Ok(c) => c,
+            Err(e) => {
+                self.held = None;
+                return Err(e);
+            }
+        };
+        let id = self.next_id;
+        self.next_id = id.wrapping_add(1).max(1);
+        self.session = Some(Session { id, line, s, cur, keep });
+        Ok(id)
+    }
+
+    fn step(&mut self, id: u32, tx: &[u8], rx: &mut [u8]) -> Result<Step, SpiError> {
+        let ses = self.session.as_mut().filter(|s| s.id == id).ok_or(SpiError::Busy)?;
+        let hold = if cfg!(feature = "spi-step-hold-canary") { 0 } else { self.m.ticks_for_us(self.policy.hold_us) };
+        match self.m.step(&mut ses.cur, tx, rx, hold) {
+            Ok(true) => {
+                self.m.end(ses.line, false, ses.keep);
+                self.session = None;
+                Ok(Step::Done)
+            }
+            Ok(false) => Ok(Step::Pending { wait_us: byte_us(ses.s.hz) }),
+            Err(e) => {
+                self.m.end(ses.line, true, ses.keep);
+                self.held = None;
+                self.session = None;
+                Err(e)
+            }
+        }
+    }
+}
+
+/// The wire time of one byte at `hz`, microseconds, rounded up.
+pub fn byte_us(hz: u32) -> u64 {
+    (8u64 * 1_000_000).div_ceil(u64::from(hz.max(1)))
+}
+
+/// One transfer on `cs` as a session of bounded steps. `with` runs its
+/// argument on the bus with the caller's lock taken (and releases it after),
+/// `pause` waits for the wire (lock released) before the next step.
+pub fn transfer_stepped(
+    with: &mut dyn FnMut(&mut dyn FnMut(&mut dyn Stepper)),
+    pause: &mut dyn FnMut(u64),
+    cs: u8,
+    tx: &[u8],
+    rx: &mut [u8],
+) -> Result<(), SpiError> {
+    fn at<R>(with: &mut dyn FnMut(&mut dyn FnMut(&mut dyn Stepper)), mut f: impl FnMut(&mut dyn Stepper) -> R) -> Result<R, SpiError> {
+        let mut out = None;
+        with(&mut |b| out = Some(f(b)));
+        out.ok_or(SpiError::NoChipSelect)
+    }
+    let id = at(with, |b| b.open(cs, tx, rx))??;
+    if cfg!(feature = "spi-step-single-hold-canary") {
+        return at(with, |b| loop {
+            match b.step(id, tx, rx) {
+                Ok(Step::Done) => break Ok(()),
+                Ok(Step::Pending { .. }) => {}
+                Err(e) => break Err(e),
+            }
+        })?;
+    }
+    loop {
+        match at(with, |b| b.step(id, tx, rx))?? {
+            Step::Done => return Ok(()),
+            Step::Pending { wait_us } => pause(wait_us),
+        }
     }
 }

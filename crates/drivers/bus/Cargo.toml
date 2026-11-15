@@ -21,6 +21,9 @@ i2c-dw = []
 # instead of the simulation (src/spi.rs).
 spi-pl022 = ["dep:azos_drvkit"]
 spi-dw = ["dep:azos_drvkit"]
+# Kconfig SPI_CLOCK_FLOOR: a clock floor and bounded holds of the SPI
+# controller's lock (src/spi_ctl.rs, src/spi.rs).
+spi-clock-floor = []
 # Canaries of src/spi_ctl.rs, src/spi_pl022.rs and src/spi_dw.rs
 # (tests/host/drivers-tests turns each red); never enabled in a build.
 spi-cs-polarity-canary = []
@@ -35,6 +38,14 @@ spi-dw-odd-divider-canary = []
 spi-dw-native-cs-canary = []
 spi-dw-overrun-canary = []
 spi-dw-timeout-canary = []
+spi-floor-canary = []
+spi-floor-achieved-canary = []
+spi-session-canary = []
+spi-step-hold-canary = []
+spi-step-single-hold-canary = []
+spi-stall-wall-clock-canary = []
+spi-floor-fallback-canary = []
+spi-floor-policy-canary = []
 # Kconfig CAN_LOOPBACK: the CAN controller with no wire (src/can.rs).
 can-loopback = []
 # Kconfig CAN_MCP2515: the MCP2515 on SPI behind the CAN controller

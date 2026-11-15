@@ -9,8 +9,8 @@
 //! `drivers/spi/spi-pl022.c` (cited `pl022.c:NNN`) and u-boot 2025.07
 //! `drivers/spi/pl022_spi.c` (`u-boot:NNN`), read for facts; nothing copied.
 //!
-//! PIO only, polled, every wait bounded by the wire time of the transfer
-//! ([`crate::spi_ctl::wire_budget_us`]). The SSP is enabled for one transfer
+//! PIO only, polled, in steps (`Master::step`, bounded by `spi_ctl::Policy`);
+//! a transfer that moves no byte for a byte's wire time fails. The SSP is enabled for one transfer
 //! and disabled after it, so a new mode or divider is always written to a
 //! disabled block, and the receive FIFO is drained before the first byte.
 //! The bytes in flight (sent, not yet received) never exceed the FIFO depth,
@@ -27,7 +27,7 @@
 //! Generic over `azos_drvkit::{Mmio, Ticks}`: `tests/host/drivers-tests` runs
 //! it against a model of the block.
 
-use crate::spi_ctl::{wire_budget_us, Cs, CsGpios, Lines, Master, Setup, SpiError};
+use crate::spi_ctl::{wire_budget_us, Cs, CsGpios, Cursor, Lines, Master, Setup, SpiError};
 use azos_drvkit::{Mmio, Ticks};
 
 /// The register map and the fields: the one table every access goes through.
@@ -192,36 +192,6 @@ impl<M: Mmio, T: Ticks> Pl022<M, T> {
         }
         self.regs.write32(CR1, 0);
     }
-
-    fn run(&mut self, s: Setup, tx: &[u8], rx: &mut [u8]) -> Result<(), SpiError> {
-        let (start, span) = (self.ticks.now(), self.ticks.ticks_for_us(wire_budget_us(tx.len(), s.hz)));
-        let late = |t: &T| t.now().wrapping_sub(start) >= span;
-        let (mut sent, mut got) = (0usize, 0usize);
-        while got < rx.len() {
-            let room = if cfg!(feature = "spi-pl022-inflight-canary") { FIFO_DEPTH + 1 } else { FIFO_DEPTH };
-            while sent < tx.len() && sent - got < room && self.sr() & SR_TNF != 0 {
-                self.regs.write32(DR, u32::from(tx[sent]));
-                sent += 1;
-            }
-            while got < sent && self.sr() & SR_RNE != 0 {
-                rx[got] = self.regs.read32(DR) as u8;
-                got += 1;
-            }
-            if !cfg!(feature = "spi-pl022-overrun-canary") && self.regs.read32(RIS) & RIS_ROR != 0 {
-                self.regs.write32(ICR, ICR_ROR);
-                return Err(SpiError::Overrun);
-            }
-            if got < rx.len() && late(&self.ticks) {
-                return if cfg!(feature = "spi-pl022-timeout-canary") { Ok(()) } else { Err(SpiError::Timeout) };
-            }
-        }
-        while self.sr() & (SR_BSY | SR_TFE) != SR_TFE {
-            if late(&self.ticks) {
-                return Err(SpiError::Timeout);
-            }
-        }
-        Ok(())
-    }
 }
 
 impl<M: Mmio, T: Ticks> Master for Pl022<M, T> {
@@ -237,7 +207,11 @@ impl<M: Mmio, T: Ticks> Master for Pl022<M, T> {
         FIFO_DEPTH
     }
 
-    fn xfer(&mut self, cs: Cs, s: Setup, tx: &[u8], rx: &mut [u8], keep: bool) -> Result<(), SpiError> {
+    fn ticks_for_us(&self, us: u64) -> u64 {
+        self.ticks.ticks_for_us(us)
+    }
+
+    fn begin(&mut self, cs: Cs, s: Setup, _tx: &[u8]) -> Result<Cursor, SpiError> {
         let (cps, scr, _) = divider(self.clk_hz, s.hz).ok_or(SpiError::Clock)?;
         let mut cr0 = CR0_DSS_8 | CR0_FRF_MOTOROLA | scr << CR0_SCR_SHIFT;
         if s.cpol() {
@@ -261,8 +235,47 @@ impl<M: Mmio, T: Ticks> Master for Pl022<M, T> {
             self.stop(cs, true);
             return Err(SpiError::CsFault);
         }
-        let r = self.run(s, tx, rx);
-        self.stop(cs, r.is_err() || !keep);
-        r
+        Ok(Cursor::new(self.ticks.now(), self.ticks.ticks_for_us(wire_budget_us(1, s.hz))))
+    }
+
+    fn step(&mut self, c: &mut Cursor, tx: &[u8], rx: &mut [u8], hold_ticks: u64) -> Result<bool, SpiError> {
+        let began = self.ticks.now();
+        if c.judged_early(began) {
+            return Err(SpiError::Timeout);
+        }
+        loop {
+            let moved = (c.sent, c.got);
+            if c.got < rx.len() {
+                let room = if cfg!(feature = "spi-pl022-inflight-canary") { FIFO_DEPTH + 1 } else { FIFO_DEPTH };
+                while c.sent < tx.len() && c.sent - c.got < room && self.sr() & SR_TNF != 0 {
+                    self.regs.write32(DR, u32::from(tx[c.sent]));
+                    c.sent += 1;
+                }
+                while c.got < c.sent && self.sr() & SR_RNE != 0 {
+                    rx[c.got] = self.regs.read32(DR) as u8;
+                    c.got += 1;
+                }
+                if !cfg!(feature = "spi-pl022-overrun-canary") && self.regs.read32(RIS) & RIS_ROR != 0 {
+                    self.regs.write32(ICR, ICR_ROR);
+                    return Err(SpiError::Overrun);
+                }
+            } else if self.sr() & (SR_BSY | SR_TFE) == SR_TFE {
+                return Ok(true);
+            }
+            let now = self.ticks.now();
+            let progressed = moved != (c.sent, c.got);
+            if progressed {
+                c.mark = now;
+            } else if now.wrapping_sub(c.mark) >= c.stall {
+                return if c.got < rx.len() && cfg!(feature = "spi-pl022-timeout-canary") { Ok(true) } else { Err(SpiError::Timeout) };
+            }
+            if hold_ticks != 0 && (!progressed || now.wrapping_sub(began) >= hold_ticks) {
+                return Ok(false);
+            }
+        }
+    }
+
+    fn end(&mut self, cs: Cs, failed: bool, keep: bool) {
+        self.stop(cs, failed || !keep);
     }
 }

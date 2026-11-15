@@ -1233,6 +1233,9 @@ rtc-pcf8563 = ["rtc"]
 # node's clock and cs-gpios through the SoC frameworks).
 spi-pl022 = ["azos_drv_bus/spi-pl022"]
 spi-dw = ["azos_drv_bus/spi-dw"]
+# Kconfig SPI_CLOCK_FLOOR: a floor under the SPI clock and bounded holds of
+# the controller's lock.
+spi-clock-floor = ["azos_drv_bus/spi-clock-floor"]
 # Kconfig CAN_LOOPBACK: the `Can` interface's loopback controller (no wire).
 can-loopback = ["azos_drv_bus/can-loopback"]
 # Kconfig CAN_MCP2515: the MCP2515 on SPI (crates/drivers/bus/src/mcp2515.rs),

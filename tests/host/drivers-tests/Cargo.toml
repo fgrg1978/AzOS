@@ -76,6 +76,9 @@ can-mcp2515 = []
 # The SPI master drivers (crates/drivers/bus/src/spi_ctl.rs, spi_pl022.rs,
 # spi_dw.rs; Kconfig SPI_PL022, SPI_DESIGNWARE) and their tests.
 spi-masters = []
+# Kconfig SPI_CLOCK_FLOOR: the build's own policy (`Policy::CONFIGURED`) is
+# the floor and the hold bound of the Kconfig limits, not off.
+spi-clock-floor = []
 # Their canaries: each turns its test in spi_ctl_tests.rs, spi_pl022_tests.rs
 # or spi_dw_tests.rs red.
 spi-cs-polarity-canary = []
@@ -90,6 +93,14 @@ spi-dw-odd-divider-canary = []
 spi-dw-native-cs-canary = []
 spi-dw-overrun-canary = []
 spi-dw-timeout-canary = []
+spi-floor-canary = []
+spi-floor-achieved-canary = []
+spi-session-canary = []
+spi-step-hold-canary = []
+spi-step-single-hold-canary = []
+spi-stall-wall-clock-canary = []
+spi-floor-fallback-canary = []
+spi-floor-policy-canary = []
 # mcp2515.rs and can.rs canaries: each turns its test in mcp2515_tests.rs red.
 mcp2515-timing-canary = []
 mcp2515-tx-priority-canary = []

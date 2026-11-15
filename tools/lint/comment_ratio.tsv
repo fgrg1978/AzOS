@@ -67,7 +67,7 @@ crates/drivers/api	1067	372	65	36	443
 crates/drivers/baro	296	43	12	9	216
 crates/drivers/base	1337	342	65	159	423
 crates/drivers/block	10004	1537	539	752	283
-crates/drivers/bus	5853	934	298	267	256
+crates/drivers/bus	6191	991	316	270	255
 crates/drivers/buzzer	231	33	17	4	234
 crates/drivers/cam-ring	553	35	17	31	150
 crates/drivers/camera	183	21	18	34	399
@@ -113,7 +113,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	17731	3789	336	2255	360
 crates/net/tftp	878	197	73	113	436
-kernel	76849	8126	4060	8398	268
+kernel	76866	8128	4060	8402	268
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8540	1447	90	816	276
 userspace/bench/vssrv	45	3	16	2	467

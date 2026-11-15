@@ -13,8 +13,8 @@
 //! (`dw.h:NNN`), `spi-dw-core.c` (`dw-core.c:NNN`) and `spi-dw-mmio.c`
 //! (`dw-mmio.c:NNN`), read for facts; nothing copied.
 //!
-//! PIO only, polled, every wait bounded by the wire time of the transfer
-//! ([`crate::spi_ctl::wire_budget_us`]). The block is disabled (`SSIENR` 0)
+//! PIO only, polled, in steps (`Master::step`, bounded by `spi_ctl::Policy`);
+//! a transfer that moves no byte for a byte's wire time fails. The block is disabled (`SSIENR` 0)
 //! whenever the frame format or the divider is written, which also empties
 //! both FIFOs (`dw.h:267-279`).
 //!
@@ -29,7 +29,7 @@
 //! Generic over `azos_drvkit::{Mmio, Ticks}`: `tests/host/drivers-tests` runs
 //! it against a model of the block.
 
-use crate::spi_ctl::{wire_budget_us, Cs, CsGpios, Lines, Master, Setup, SpiError};
+use crate::spi_ctl::{wire_budget_us, Cs, CsGpios, Cursor, Lines, Master, Setup, SpiError};
 use azos_drvkit::{Mmio, Ticks};
 
 /// The register map and the fields: the one table every access goes through.
@@ -220,41 +220,6 @@ impl<M: Mmio, T: Ticks> DwSsi<M, T> {
         }
         Ok(())
     }
-
-    fn run(&mut self, ser: u32, native: bool, s: Setup, tx: &[u8], rx: &mut [u8]) -> Result<(), SpiError> {
-        let fifo = self.found.fifo;
-        let (start, span) = (self.ticks.now(), self.ticks.ticks_for_us(wire_budget_us(tx.len(), s.hz)));
-        let late = |t: &T| t.now().wrapping_sub(start) >= span;
-        let (mut sent, mut got) = (0usize, 0usize);
-        if native && !cfg!(feature = "spi-dw-native-cs-canary") {
-            for &b in tx {
-                self.regs.write32(DR, u32::from(b));
-            }
-            sent = tx.len();
-        }
-        self.regs.write32(SER, ser);
-        while got < rx.len() {
-            while sent < tx.len() && sent - got < fifo {
-                self.regs.write32(DR, u32::from(tx[sent]));
-                sent += 1;
-            }
-            let ready = (self.regs.read32(RXFLR) as usize).min(sent - got);
-            for _ in 0..ready {
-                rx[got] = self.regs.read32(DR) as u8;
-                got += 1;
-            }
-            self.errors()?;
-            if got < rx.len() && late(&self.ticks) {
-                return if cfg!(feature = "spi-dw-timeout-canary") { Ok(()) } else { Err(SpiError::Timeout) };
-            }
-        }
-        while self.regs.read32(SR) & (SR_BUSY | SR_TFE) != SR_TFE {
-            if late(&self.ticks) {
-                return Err(SpiError::Timeout);
-            }
-        }
-        Ok(())
-    }
 }
 
 impl<M: Mmio, T: Ticks> Master for DwSsi<M, T> {
@@ -270,7 +235,11 @@ impl<M: Mmio, T: Ticks> Master for DwSsi<M, T> {
         self.found.fifo
     }
 
-    fn xfer(&mut self, cs: Cs, s: Setup, tx: &[u8], rx: &mut [u8], keep: bool) -> Result<(), SpiError> {
+    fn ticks_for_us(&self, us: u64) -> u64 {
+        self.ticks.ticks_for_us(us)
+    }
+
+    fn begin(&mut self, cs: Cs, s: Setup, tx: &[u8]) -> Result<Cursor, SpiError> {
         let (div, _) = divider(self.clk_hz, s.hz).ok_or(SpiError::Clock)?;
         let dfs_shift = if self.found.dfs32 { CTRLR0_DFS32_SHIFT } else { CTRLR0_DFS_SHIFT };
         let mut cr0 = (8 - 1) << dfs_shift | CTRLR0_FRF_MOTOROLA | CTRLR0_TMOD_TR;
@@ -294,8 +263,53 @@ impl<M: Mmio, T: Ticks> Master for DwSsi<M, T> {
             self.stop(cs, true);
             return Err(SpiError::CsFault);
         }
-        let r = self.run(ser, native, s, tx, rx);
-        self.stop(cs, r.is_err() || !keep);
-        r
+        let mut c = Cursor::new(self.ticks.now(), self.ticks.ticks_for_us(wire_budget_us(1, s.hz)));
+        if native && !cfg!(feature = "spi-dw-native-cs-canary") {
+            for &b in tx {
+                self.regs.write32(DR, u32::from(b));
+            }
+            c.sent = tx.len();
+        }
+        self.regs.write32(SER, ser);
+        Ok(c)
+    }
+
+    fn step(&mut self, c: &mut Cursor, tx: &[u8], rx: &mut [u8], hold_ticks: u64) -> Result<bool, SpiError> {
+        let fifo = self.found.fifo;
+        let began = self.ticks.now();
+        if c.judged_early(began) {
+            return Err(SpiError::Timeout);
+        }
+        loop {
+            let moved = (c.sent, c.got);
+            if c.got < rx.len() {
+                while c.sent < tx.len() && c.sent - c.got < fifo {
+                    self.regs.write32(DR, u32::from(tx[c.sent]));
+                    c.sent += 1;
+                }
+                let ready = (self.regs.read32(RXFLR) as usize).min(c.sent - c.got);
+                for _ in 0..ready {
+                    rx[c.got] = self.regs.read32(DR) as u8;
+                    c.got += 1;
+                }
+                self.errors()?;
+            } else if self.regs.read32(SR) & (SR_BUSY | SR_TFE) == SR_TFE {
+                return Ok(true);
+            }
+            let now = self.ticks.now();
+            let progressed = moved != (c.sent, c.got);
+            if progressed {
+                c.mark = now;
+            } else if now.wrapping_sub(c.mark) >= c.stall {
+                return if c.got < rx.len() && cfg!(feature = "spi-dw-timeout-canary") { Ok(true) } else { Err(SpiError::Timeout) };
+            }
+            if hold_ticks != 0 && (!progressed || now.wrapping_sub(began) >= hold_ticks) {
+                return Ok(false);
+            }
+        }
+    }
+
+    fn end(&mut self, cs: Cs, failed: bool, keep: bool) {
+        self.stop(cs, failed || !keep);
     }
 }

@@ -92,8 +92,14 @@ pub(crate) fn probe_mcp2515(dtb_ptr: usize) {
         azos_drv_sys::kwarn!("[CAN] spi.{}.{}: the controller refused mode 0: MCP2515 not started", bus, cs);
         return;
     }
-    // A controller that cannot take the part's clock keeps the one it has.
-    let _ = port.set_speed(b.spi_hz.clamp(azos_devif::spi::SPEED_MIN_HZ, azos_devif::spi::SPEED_MAX_HZ));
+    // A controller that cannot take the part's clock keeps the one it has; a
+    // clock below the SPI floor (Kconfig SPI_MIN_SCLK_HZ) is final: the part
+    // may not take the default.
+    let speed = port.set_speed(b.spi_hz.clamp(azos_devif::spi::SPEED_MIN_HZ, azos_devif::spi::SPEED_MAX_HZ));
+    if azos_drv_bus::spi::clock_refusal_is_final(speed.code) {
+        azos_drv_sys::kwarn!("[CAN] spi.{}.{}: {} Hz is below the SPI clock floor: MCP2515 not started", bus, cs, b.spi_hz);
+        return;
+    }
     let bitrate = azos_limits::CAN_MCP2515_BITRATE as u32;
     match Mcp2515::probe(azos_devif::spi::SpiDirect(port), Timebase, b.osc_hz, bitrate) {
         Ok(chip) => {

@@ -12,8 +12,8 @@
 //! each way, and a ninth received byte is an overrun (RIS bit 0) and is
 //! lost. Not modelled: how SSPFSSOUT frames the words of a transfer.
 
-use super::spi_ctl_tests::pins;
-use crate::spi_ctl::{Bus, CsEntry, CsGpios, SpiError};
+use super::spi_ctl_tests::{pins, run_stepped, Clock};
+use crate::spi_ctl::{Bus, CsEntry, CsGpios, Policy, SpiError};
 use crate::spi_pl022::{divider, Config, Pl022, ProbeError};
 use azos_drvkit::fake::FakeTicks;
 use azos_drvkit::{Mmio, Width};
@@ -354,4 +354,63 @@ fn pl022_an_overrun_fails_the_transfer() {
     let r = b.transfer(0, &[1, 2, 3], &mut [0; 3]);
     assert_eq!(r, Err(SpiError::Overrun));
     assert_eq!(m.st().ris & 1, 0, "the overrun is cleared");
+}
+
+#[test]
+fn pl022_no_floor_keeps_setup() {
+    let m = Model::new();
+    let mut b = Bus::new(Pl022::probe(&m, ticks(), &gpio_cfg(5)).unwrap());
+    assert_eq!(b.apply(0, 0, 1_000, false), Ok(()));
+}
+
+/// **Canary** `spi-floor-canary`: a setup below the floor is programmed.
+#[test]
+fn pl022_below_floor_refused() {
+    let m = Model::new();
+    let mut b = Bus::with_policy(Pl022::probe(&m, ticks(), &gpio_cfg(5)).unwrap(), Policy::new(10_000, 0));
+    assert_eq!(b.apply(0, 0, 9_999, false), Err(SpiError::BelowFloor));
+    assert_eq!(b.apply(0, 0, 10_000, false), Ok(()));
+    assert_eq!(b.transfer(0, &[1], &mut [0]), Ok(()));
+}
+
+/// **Canary** `spi-step-hold-canary`: a step runs to the end of the
+/// transfer, whatever the bound.
+#[test]
+fn pl022_step_hold_is_bounded() {
+    let (m, clock) = (Model::new(), Clock::new());
+    let bus = RefCell::new(Bus::with_policy(Pl022::probe(&m, clock.clone(), &gpio_cfg(5)).unwrap(), Policy::new(0, 4)));
+    bus.borrow_mut().apply(0, 0, 10_000_000, false).unwrap();
+    let tx: Vec<u8> = (0..200u8).collect();
+    let h = run_stepped(&bus, &clock, 0, &tx, Some(1));
+    assert_eq!(h.result, Ok(()));
+    assert!(h.rx.iter().zip(&tx).all(|(r, t)| *r == !*t), "every byte back, in order");
+    assert!(h.locks > 4, "split into steps: {}", h.locks);
+    assert!(h.longest <= 4 + 4, "a step held {} ticks of a 4 tick bound", h.longest);
+    assert!(m.st().violations.is_empty(), "{:?}", m.st().violations);
+}
+
+/// **Canary** `spi-stall-wall-clock-canary`: the stall is judged before the
+/// block is read.
+#[test]
+fn pl022_descheduled_is_no_stall() {
+    let (m, clock) = (Model::new(), Clock::new());
+    let bus = RefCell::new(Bus::with_policy(Pl022::probe(&m, clock.clone(), &gpio_cfg(5)).unwrap(), Policy::new(0, 4)));
+    bus.borrow_mut().apply(0, 0, 1_000_000, false).unwrap();
+    let tx: Vec<u8> = (0..64u8).collect();
+    let h = run_stepped(&bus, &clock, 0, &tx, Some(10_000_000));
+    assert_eq!(h.result, Ok(()), "ten seconds between two steps, and the bytes are in the FIFO");
+    assert!(h.rx.iter().zip(&tx).all(|(r, t)| *r == !*t));
+}
+
+#[test]
+fn pl022_a_stall_times_out() {
+    let (m, clock) = (Model::new(), Clock::new());
+    let bus = RefCell::new(Bus::with_policy(Pl022::probe(&m, clock.clone(), &gpio_cfg(5)).unwrap(), Policy::new(0, 4)));
+    bus.borrow_mut().apply(0, 0, 1_000_000, false).unwrap();
+    m.0.borrow_mut().stuck = true;
+    let h = run_stepped(&bus, &clock, 0, &[1, 2, 3], None);
+    assert_eq!(h.result, Err(SpiError::Timeout));
+    assert!(clock.peek() < crate::spi_ctl::wire_budget_us(3, 1_000_000) + 10, "within the budget of the whole transfer");
+    assert!(pins::high(5), "released");
+    assert!(bus.borrow_mut().apply(0, 0, 1_000_000, false).is_ok(), "the session ended");
 }

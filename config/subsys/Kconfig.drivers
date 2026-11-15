@@ -615,6 +615,54 @@ config SPI_DESIGNWARE
       repository does). Written from the Linux driver (the databook is not
       in the tree); board validation pending.
 
+config SPI_CLOCK_FLOOR
+    # cargo-feature: spi-clock-floor
+    bool "SPI: a clock floor, and the controller lock held in bounded steps"
+    depends on SPI_PL022 || SPI_DESIGNWARE
+    default y if (USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE) && (SPI_PL022 || SPI_DESIGNWARE)
+    default n
+    help
+      Kernel feature `spi-clock-floor` (crates/drivers/bus/src/spi_ctl.rs,
+      spi.rs). The SPI masters are polled. Off, a transfer runs under the
+      controller's spinlock (preemption off) from the first byte to the
+      last, as long as its wire time: 33 bytes at 1 kHz hold a CPU for
+      264 ms, more with a stuck controller (the wait is bounded by twice the
+      wire time). On, a transfer is a session of steps: each step moves what
+      the FIFOs hold and gives the lock back after SPI_MAX_HOLD_US at most,
+      and the caller sleeps (or polls with preemption on) for the wire
+      between steps, so how long preemption is off no longer depends on the
+      clock. A transfer in flight owns its bus: any other call to it answers
+      BUSY, never waits. A stalled transfer (no byte moved for a byte's wire
+      time) fails with a timeout; a caller descheduled while the wire ran is
+      not mistaken for one. SPI_MIN_SCLK_HZ is refused below: a setup whose
+      rate (the one the divider makes, not the one asked) is lower fails
+      (BAD_ARGUMENT on `set_speed`), it is never raised to the floor. On by
+      default on the robot, industrial and automotive domains, which run a
+      real-time scheduler. A chip whose slowest rate is below the floor
+      (boot code for the MCP2515 and the TPM) is not started.
+
+config SPI_MIN_SCLK_HZ
+    int "SPI: the slowest clock a setup may run at (Hz)"
+    range 1000 1000000
+    default 10000
+    help
+      The floor of SPI_CLOCK_FLOOR; ignored without it. It bounds how long
+      one transfer keeps its bus from the other chip selects (those calls
+      answer BUSY meanwhile): 33 bytes (the longest `read`) at the default
+      take 26 ms. The `Spi` interface's own slowest clock is 1 kHz and its
+      default 1 MHz; the floor may lie between.
+
+config SPI_MAX_HOLD_US
+    int "SPI: the longest one step holds the controller's lock (us)"
+    range 5 10000
+    default 50
+    help
+      The bound of SPI_CLOCK_FLOOR's steps, measured on the platform timer;
+      ignored without it. Keep it at or below LOCK_MAX_HOLD_US, the longest
+      any SpinLock may be held (lockdep reports more). A wait for the wire of
+      at least this long (a byte at the slowest clocks) is slept when the
+      caller may sleep, a shorter one is polled with the lock released.
+
 config SPI_CONTROLLER_DRIVEN
     bool
     default y if SPI_PL022 || SPI_DESIGNWARE

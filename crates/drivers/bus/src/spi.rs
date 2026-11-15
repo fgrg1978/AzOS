@@ -13,6 +13,28 @@
 /// - Everywhere else: an in-memory simulation with two devices (`sim`).
 pub const SPI_MAX_DEVICES: usize = 8;
 
+/// What the data calls (`spi_transfer`, `spi_write`, `spi_read`) return when a
+/// transfer in flight owns the bus: not a fault, the caller may retry.
+pub const SPI_BUSY: i32 = -2;
+
+/// Whether a refused clock request (`set_speed`) is final: a rate below the
+/// floor is not retried at the port's default clock, which the part may not
+/// take. Any other refusal keeps the clock the port has.
+pub fn clock_refusal_is_final(code: u32) -> bool {
+    code == azos_devif::outcome::BAD_ARGUMENT && !cfg!(feature = "spi-floor-fallback-canary")
+}
+
+/// Why `spi_apply` did not program a setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The rate is below the Kconfig `SPI_MIN_SCLK_HZ` floor.
+    Floor,
+    /// A transfer in flight owns the bus.
+    Busy,
+    /// The controller cannot (or no controller).
+    Other,
+}
+
 #[derive(Clone, Copy)]
 pub struct SpiDevice {
     pub bus:  u8,
@@ -174,12 +196,12 @@ mod sim {
     /// hold. The simulation has no wire to retime: it remembers the setup (what
     /// `spi_info` and `spi_programmed` report) and refuses a clock above
     /// [`SIM_SPEED_CEILING_HZ`], leaving the setup it had.
-    pub fn spi_apply(bus: u8, cs: u8, mode: u8, hz: u32, held: bool) -> bool {
+    pub fn spi_apply(bus: u8, cs: u8, mode: u8, hz: u32, held: bool) -> Result<(), Refusal> {
         if hz > SIM_SPEED_CEILING_HZ {
-            return false;
+            return Err(Refusal::Other);
         }
         SPI.lock().programmed = Some(Programmed { bus, cs, mode, hz, held });
-        true
+        Ok(())
     }
 
     /// The setup the controller holds now; `None` before anything was
@@ -228,7 +250,9 @@ mod none {
 
     pub fn spi_detect(_bus: u8, _cs: u8) -> bool { false }
 
-    pub fn spi_apply(_bus: u8, _cs: u8, _mode: u8, _hz: u32, _held: bool) -> bool { false }
+    pub fn spi_apply(_bus: u8, _cs: u8, _mode: u8, _hz: u32, _held: bool) -> Result<(), super::Refusal> {
+        Err(super::Refusal::Other)
+    }
 
     pub fn spi_frame_max(_bus: u8, _cs: u8) -> Option<usize> { Some(0) }
 }
@@ -241,12 +265,16 @@ pub use none::*;
 // `kernel/src/boot/hwbus.rs` maps a node's window, reads its clock and chip
 // selects from the tree and attaches it: the first is bus 0. Each bus is its
 // controller behind the rules of `spi_ctl::Bus` (one held chip select owns the
-// bus; a native chip select frames one FIFO), under a spinlock held for one
-// transfer, which `spi_ctl::wire_budget_us` bounds.
+// bus; a native chip select frames one FIFO). With Kconfig `SPI_CLOCK_FLOOR` a
+// transfer is a session of steps, each under the controller's spinlock for at
+// most `SPI_MAX_HOLD_US` (the lock is free between steps), and a setup below
+// `SPI_MIN_SCLK_HZ` is refused; without it a transfer is one hold of the lock,
+// as long as the wire time `spi_ctl::wire_budget_us` bounds.
 
 #[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
 mod board {
-    use crate::spi_ctl::{Bus, SpiError};
+    use super::{Refusal, SPI_BUSY};
+    use crate::spi_ctl::{transfer_stepped, Bus, Policy, SpiError, Stepper};
     use azos_drvkit::Window;
     use azos_sync::SpinLock;
     use core::sync::atomic::{AtomicUsize, Ordering};
@@ -255,6 +283,33 @@ mod board {
     pub const SPI_CONTROLLER_DRIVEN: bool = true;
     /// Controllers one image drives.
     pub const SPI_BUS_COUNT: usize = 4;
+
+    const POLICY: Policy = Policy::CONFIGURED;
+    const _: () = assert!(
+        POLICY.floor_hz == 0
+            || (POLICY.floor_hz >= azos_devif::spi::SPEED_MIN_HZ && POLICY.floor_hz <= azos_devif::spi::SPEED_DEFAULT_HZ),
+        "SPI_MIN_SCLK_HZ must lie between the interface's slowest clock and the default clock"
+    );
+
+    azos_common::ro_hook! {
+        /// The kernel's "sleep `us` if this context may sleep" (registered at
+        /// boot); returns whether it slept. Unset: a transfer polls.
+        static SLEEP_HOOK: fn(u64) -> bool;
+    }
+
+    /// Register the sleep a transfer waits for the wire with.
+    pub fn set_sleep_hook(f: fn(u64) -> bool) {
+        SLEEP_HOOK.set(f);
+    }
+
+    /// Wait for the wire with the controller's lock released: sleep when the
+    /// wait is at least a hold long and the context may, else poll.
+    fn pause(wait_us: u64) {
+        if wait_us >= POLICY.hold_us && matches!(SLEEP_HOOK.get(), Some(f) if f(wait_us)) {
+            return;
+        }
+        core::hint::spin_loop();
+    }
 
     /// The kernel's timebase, for the bounded waits.
     #[derive(Clone, Copy)]
@@ -332,7 +387,9 @@ mod board {
     #[cfg(feature = "spi-pl022")]
     pub fn spi_attach_pl022(base: usize, cfg: &crate::spi_pl022::Config) -> Result<u8, AttachError> {
         attach(base, |w| {
-            crate::spi_pl022::Pl022::probe(w, KTicks, cfg).map(|c| Ctl::Pl022(Bus::new(c))).map_err(AttachError::Pl022)
+            crate::spi_pl022::Pl022::probe(w, KTicks, cfg)
+                .map(|c| Ctl::Pl022(Bus::with_policy(c, POLICY)))
+                .map_err(AttachError::Pl022)
         })
     }
 
@@ -344,7 +401,7 @@ mod board {
         let bus = attach(base, |w| {
             let c = crate::spi_dw::DwSsi::probe(w, KTicks, cfg).map_err(AttachError::Dw)?;
             found = Some(c.found());
-            Ok(Ctl::Dw(Bus::new(c)))
+            Ok(Ctl::Dw(Bus::with_policy(c, POLICY)))
         })?;
         found.map(|f| (bus, f)).ok_or(AttachError::Taken)
     }
@@ -359,13 +416,23 @@ mod board {
     }
 
     fn code(r: Option<Result<(), SpiError>>) -> i32 {
-        if matches!(r, Some(Ok(()))) { 0 } else { -1 }
+        match r {
+            Some(Ok(())) => 0,
+            Some(Err(SpiError::Busy)) => SPI_BUSY,
+            _ => -1,
+        }
     }
 
     /// Full duplex on `cs`: `tx` out, `rx` (as long) in, one chip-select
     /// assertion.
     pub fn spi_transfer(bus: u8, cs: u8, tx: &[u8], rx: &mut [u8]) -> i32 {
-        code(on(bus, |c| with_bus!(c, b => b.transfer(cs, tx, rx))))
+        if POLICY.hold_us == 0 {
+            return code(on(bus, |c| with_bus!(c, b => b.transfer(cs, tx, rx))));
+        }
+        let mut at_bus = |f: &mut dyn FnMut(&mut dyn Stepper)| {
+            let _ = on(bus, |c| with_bus!(c, b => f(b)));
+        };
+        code(Some(transfer_stepped(&mut at_bus, &mut pause, cs, tx, rx)))
     }
 
     /// `data` out, what comes in dropped.
@@ -386,8 +453,9 @@ mod board {
         }
         let (mut tx, mut rx) = ([0u8; N], [0u8; N]);
         tx[0] = reg;
-        if spi_transfer(bus, cs, &tx[..n], &mut rx[..n]) != 0 {
-            return -1;
+        let r = spi_transfer(bus, cs, &tx[..n], &mut rx[..n]);
+        if r != 0 {
+            return r;
         }
         buf.copy_from_slice(&rx[1..n]);
         buf.len() as i32
@@ -413,9 +481,14 @@ mod board {
         .flatten()
     }
 
-    /// Program `cs`'s mode, clock and hold; false when the controller cannot.
-    pub fn spi_apply(bus: u8, cs: u8, mode: u8, hz: u32, held: bool) -> bool {
-        code(on(bus, |c| with_bus!(c, b => b.apply(cs, mode, hz, held)))) == 0
+    /// Program `cs`'s mode, clock and hold.
+    pub fn spi_apply(bus: u8, cs: u8, mode: u8, hz: u32, held: bool) -> Result<(), Refusal> {
+        match on(bus, |c| with_bus!(c, b => b.apply(cs, mode, hz, held))) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(SpiError::BelowFloor)) => Err(Refusal::Floor),
+            Some(Err(SpiError::Busy)) => Err(Refusal::Busy),
+            _ => Err(Refusal::Other),
+        }
     }
 
     pub fn spi_info() {
@@ -507,24 +580,28 @@ impl SpiPort {
             .unwrap_or(Setup { used: true, bus: self.bus, cs: self.cs, ..Setup::empty() })
     }
 
-    /// Run one bus operation for this chip select. The controller is shared by
-    /// every chip select of the bus, so the setup of this one (mode, clock,
-    /// hold) is programmed first, and the table lock is held until the
-    /// operation ends so no other chip select retimes the bus under it.
-    /// `FAULT` when the controller refuses a setup it accepted before.
+    /// Run one bus operation for this chip select: its setup (mode, clock,
+    /// hold) is programmed first. The controller keeps a setup per chip
+    /// select, so no table lock is held while the operation runs: another
+    /// chip select cannot retime this one's transfer, and the bus is not held
+    /// off other tasks for the table's sake. `BUSY` while a transfer in
+    /// flight owns the bus; `FAULT` when the controller refuses a setup it
+    /// accepted before.
     fn on_bus<T>(&self, op: impl FnOnce() -> Result<T, u32>) -> Result<T, u32> {
         self.present()?;
-        let table = SETUPS.lock();
-        let s = self.setup_in(&table);
-        if !spi_apply(self.bus, self.cs, s.mode, s.hz, s.held) {
-            return Err(outcome::FAULT);
+        let s = self.setup_in(&SETUPS.lock());
+        match spi_apply(self.bus, self.cs, s.mode, s.hz, s.held) {
+            Ok(()) => {}
+            Err(Refusal::Busy) => return Err(outcome::BUSY),
+            Err(_) => return Err(outcome::FAULT),
         }
         op()
     }
 
     /// Change this port's setup with `edit` and program the controller with
     /// the result; the setup is kept only when the controller took it, and a
-    /// refused one leaves nothing behind.
+    /// refused one leaves nothing behind. A rate below the floor is
+    /// `BAD_ARGUMENT`, a bus owned by a transfer `BUSY`.
     fn reconfigure(&self, edit: impl FnOnce(&mut Setup)) -> Out<()> {
         if let Err(c) = self.present() {
             return Out::err(c);
@@ -539,12 +616,20 @@ impl SpiPort {
         };
         let mut next = self.setup_in(&table);
         edit(&mut next);
-        if !spi_apply(self.bus, self.cs, next.mode, next.hz, next.held) {
-            return Out::err(outcome::UNSUPPORTED);
+        match spi_apply(self.bus, self.cs, next.mode, next.hz, next.held) {
+            Ok(()) => {}
+            Err(Refusal::Floor) => return Out::err(outcome::BAD_ARGUMENT),
+            Err(Refusal::Busy) => return Out::err(outcome::BUSY),
+            Err(Refusal::Other) => return Out::err(outcome::UNSUPPORTED),
         }
         table[at] = next;
         Out::ok(())
     }
+}
+
+/// The interface's code for a data call that failed.
+fn failed(n: i32) -> u32 {
+    if n == SPI_BUSY { outcome::BUSY } else { outcome::FAULT }
 }
 
 /// Up to [`MAX_BYTES`] bytes of a request, or the refusal.
@@ -566,10 +651,9 @@ impl azos_devif::Spi for SpiPort {
         };
         let r = self.on_bus(|| {
             let mut rx = [0u8; MAX_BYTES];
-            if spi_transfer(self.bus, self.cs, &tx[..n], &mut rx[..n]) == 0 {
-                Ok(Bytes::from_slice(&rx[..n]))
-            } else {
-                Err(outcome::FAULT)
+            match spi_transfer(self.bus, self.cs, &tx[..n], &mut rx[..n]) {
+                0 => Ok(Bytes::from_slice(&rx[..n])),
+                e => Err(failed(e)),
             }
         });
         match r {
@@ -584,7 +668,10 @@ impl azos_devif::Spi for SpiPort {
             Ok(n) => n,
             Err(c) => return Out::err(c),
         };
-        let r = self.on_bus(|| if spi_write(self.bus, self.cs, &tx[..n]) == 0 { Ok(()) } else { Err(outcome::FAULT) });
+        let r = self.on_bus(|| match spi_write(self.bus, self.cs, &tx[..n]) {
+            0 => Ok(()),
+            e => Err(failed(e)),
+        });
         match r {
             Ok(()) => Out::ok(()),
             Err(c) => Out::err(c),
@@ -600,7 +687,7 @@ impl azos_devif::Spi for SpiPort {
             let mut buf = [0u8; MAX_BYTES];
             let n = spi_read(self.bus, self.cs, reg as u8, &mut buf[..len]);
             if n < 0 {
-                return Err(outcome::FAULT);
+                return Err(failed(n));
             }
             Ok(Bytes::from_slice(&buf[..(n as usize).min(len)]))
         });

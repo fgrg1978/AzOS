@@ -300,7 +300,10 @@ fn probe(dtb_ptr: usize) -> Option<(Iface, &'static str)> {
     }
     if node.max_hz != 0 {
         let hz = node.max_hz.clamp(azos_devif::spi::SPEED_MIN_HZ, azos_devif::spi::SPEED_MAX_HZ);
-        let _ = port.set_speed(hz);
+        if azos_drv_bus::spi::clock_refusal_is_final(port.set_speed(hz).code) {
+            azos_drv_sys::kwarn!("[TPM] spi.{}.{}: {} Hz is below the SPI clock floor: TPM not used", bus, cs, hz);
+            return None;
+        }
     }
     let regs = azos_tpm::spi::SpiTis::new(azos_devif::spi::SpiDirect(port));
     Some((Tis::new(regs, KClock, 0), "device tree tcg,tpm_tis-spi"))

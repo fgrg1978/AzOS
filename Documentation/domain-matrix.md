@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 926. Domains: 11.
+Options and choices: 927. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 889 | 245 | 37 | 0 |
-| robot | 922 | 283 | 4 | 32 |
-| industrial | 890 | 268 | 36 | 0 |
-| automotive | 889 | 268 | 37 | 0 |
-| firmware | 853 | 195 | 73 | 0 |
-| iot-hmi | 889 | 267 | 37 | 0 |
-| wearable | 853 | 207 | 73 | 0 |
-| gateway | 889 | 262 | 37 | 0 |
-| desktop | 889 | 278 | 37 | 0 |
-| server | 889 | 274 | 37 | 0 |
-| microvm | 889 | 229 | 37 | 0 |
+| generic | 890 | 245 | 37 | 0 |
+| robot | 923 | 283 | 4 | 32 |
+| industrial | 891 | 268 | 36 | 0 |
+| automotive | 890 | 268 | 37 | 0 |
+| firmware | 853 | 195 | 74 | 0 |
+| iot-hmi | 890 | 267 | 37 | 0 |
+| wearable | 853 | 207 | 74 | 0 |
+| gateway | 890 | 262 | 37 | 0 |
+| desktop | 890 | 278 | 37 | 0 |
+| server | 890 | 274 | 37 | 0 |
+| microvm | 890 | 229 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -1194,6 +1194,7 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `SPI_CLOCK_FLOOR` | SPI: a clock floor, and the controller lock held in bounded steps | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `SPI_DESIGNWARE` | SPI: Synopsys DesignWare APB SSI masters (Raspberry Pi 5 RP1) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `SPI_PL022` | SPI: ARM PL022 masters (VisionFive 2) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 
