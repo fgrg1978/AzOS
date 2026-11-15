@@ -199,9 +199,7 @@ impl Ring {
             return Err(RingError::Fault);
         }
         let ring = Ring { cap, va };
-        // SAFETY: `va` is the ring page, mapped user RW while the handle
-        // lives, and `HEADER` is its first, 8-aligned word.
-        let w = unsafe { &*((ring.va + HEADER) as *const AtomicU64) }.load(Ordering::Acquire);
+        let w = ring.word64(HEADER).load(Ordering::Acquire);
         let h = azos_abi::version::Header::from_word(w);
         match azos_abi::version::check(h, IO_RING_MAJOR, IO_RING_MIN_MINOR, IO_RING_MIN_SIZE) {
             Ok(()) => Ok(ring),
@@ -222,6 +220,12 @@ impl Ring {
         unsafe { &*((self.va + off) as *const AtomicU32) }
     }
 
+    #[inline(always)]
+    fn word64(&self, off: usize) -> &AtomicU64 {
+        // SAFETY: as `word`; `HEADER` and `DEADLINE` are 8-aligned.
+        unsafe { &*((self.va + off) as *const AtomicU64) }
+    }
+
     /// Hold the entries of the next pass to the absolute deadline `ns`
     /// (nanoseconds on `ClockId::MONO`; 0 = none): the page's `DEADLINE` word,
     /// which the kernel reads once per pass. Write it before the entries are
@@ -229,9 +233,7 @@ impl Ring {
     /// the entry is never refused for it.
     #[inline(always)]
     pub fn set_deadline(&self, ns: u64) {
-        // SAFETY: `va` is the ring page, mapped user RW while the handle
-        // lives, and `DEADLINE` is an 8-aligned word of it.
-        unsafe { &*((self.va + DEADLINE) as *const AtomicU64) }.store(ns, Ordering::Release);
+        self.word64(DEADLINE).store(ns, Ordering::Release);
     }
 
     /// Queue an entry that does nothing and completes 0. Every builder answers

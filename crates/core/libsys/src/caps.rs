@@ -19,7 +19,7 @@ use super::{cap_info, CapInfo};
 /// word, so a program looks a capability up once and keeps the `Cap`.
 #[inline(always)]
 pub fn lookup<T: CapTarget>(resource: u32) -> Result<Cap<T>, TableError> {
-    handle(unsafe { syscall4(SYS_CAP_INFO, 0, CAP_INFO_LOOKUP, T::TYPE.raw() as u64, resource as u64) })
+    handle(cap_info_word(0, CAP_INFO_LOOKUP, T::TYPE.raw() as u64, resource as u64))
 }
 
 /// The caller's capability on the endpoint called `endpoint.<name>` holding
@@ -28,15 +28,21 @@ pub fn lookup<T: CapTarget>(resource: u32) -> Result<Cap<T>, TableError> {
 #[inline(always)]
 pub fn lookup_endpoint(name: &[u8], need: CapPerms, deny: CapPerms) -> Result<Cap<Endpoint>, TableError> {
     let masks = need.bits() as u64 | (deny.bits() as u64) << 8;
-    handle(unsafe { syscall4(SYS_CAP_INFO, name.as_ptr() as u64, CAP_INFO_ENDPOINT, name.len() as u64, masks) })
+    handle(cap_info_word(name.as_ptr() as u64, CAP_INFO_ENDPOINT, name.len() as u64, masks))
 }
 
 /// The caller's launch grant on `target` (`TOOLBOX.ELF`, or `pkg.` and a
 /// package id), which `domain::spawn` takes: a view, never closed.
 #[inline(always)]
 pub fn launch(target: &[u8]) -> Result<CapRef<'static, Launch>, TableError> {
-    handle(unsafe { syscall4(SYS_CAP_INFO, target.as_ptr() as u64, CAP_INFO_LAUNCH, target.len() as u64, 0) })
-        .map(Cap::<Launch>::leak)
+    handle(cap_info_word(target.as_ptr() as u64, CAP_INFO_LAUNCH, target.len() as u64, 0)).map(Cap::<Launch>::leak)
+}
+
+/// `SYS_CAP_INFO`'s lookup queries: they read what the caller holds and
+/// change nothing; a name they take is only read.
+#[inline(always)]
+fn cap_info_word(a0: u64, query: u64, a2: u64, a3: u64) -> isize {
+    unsafe { syscall4(SYS_CAP_INFO, a0, query, a2, a3) }
 }
 
 /// A copy of the unbadged endpoint capability `ep` carrying `badge`, with
