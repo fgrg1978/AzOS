@@ -74,6 +74,9 @@ impl UserFp for Hw {
         self.enabled[self.at.get()].set(false);
         self.disabled_for[self.at.get()].set(frame);
     }
+    fn fp_scrub(&self) {
+        self.regs[self.at.get()].set(0);
+    }
     fn fp_dirty(&self, _frame: usize) -> bool {
         self.dirty.get()
     }
@@ -349,4 +352,30 @@ fn the_next_task_s_state_is_loaded_before_it_runs() {
     unsafe { fp.install(B.0, B.1, &444) };
     unsafe { fp.acquire(&hw, 0, B) };
     assert_eq!(hw.reg(0), 333, "an installed state has no frame yet: its first use loads it");
+}
+
+/// Whatever way a state stops being live (a switch, an exited owner, an exec), the registers hold no task's values afterwards,
+/// so a task whose first use traps, or that never uses the file, cannot read
+/// them.
+#[test]
+fn a_released_state_is_scrubbed() {
+    let (fp, hw) = (Fp::new(), Hw::new());
+    assert!(first_use(&fp, &hw, 0, A));
+    hw.regs[0].set(111);
+    switch_out(&fp, &hw, 0);
+    assert_eq!(hw.reg(0), 0, "switch-out: A's values are gone");
+    unsafe { fp.acquire(&hw, 0, B) };
+    assert_eq!(hw.reg(0), 0, "B never used the file: it finds no one's values");
+
+    assert!(first_use(&fp, &hw, 0, A));
+    hw.regs[0].set(111);
+    hw.at.set(0);
+    unsafe { fp.release(&hw, 0, false) };
+    assert_eq!(hw.reg(0), 0, "an exited owner's values are gone too");
+
+    assert!(first_use(&fp, &hw, 0, A));
+    hw.regs[0].set(111);
+    hw.at.set(0);
+    unsafe { fp.discard(&hw, 0, Some(A)) };
+    assert_eq!(hw.reg(0), 0, "an exec drops the values, not only the live word");
 }

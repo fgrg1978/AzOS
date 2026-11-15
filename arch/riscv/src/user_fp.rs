@@ -134,6 +134,8 @@ pub const SSTATUS_FS_MASK: u64 = 3 << 13;
 pub const SSTATUS_FS_CLEAN: u64 = 2 << 13;
 pub const SSTATUS_FS_DIRTY: u64 = 3 << 13;
 
+static ZERO: FdState = FdState([0; 33]);
+
 /// Per hart: the address of the area whose F/D state the registers hold, or 0.
 static FP_LIVE: [AtomicUsize; azos_percpu::NR_CPUS] = [const { AtomicUsize::new(0) }; azos_percpu::NR_CPUS];
 
@@ -183,6 +185,13 @@ impl UserFp for Riscv64 {
     /// before it next runs (`LazyFp::acquire`).
     #[inline]
     fn fp_user_disable(&self, _frame: usize) {}
+    /// A task that has not used the file runs with `FS = Off` on whatever the
+    /// leaver left, so the registers are zeroed.
+    #[inline]
+    fn fp_scrub(&self) {
+        // SAFETY: `ZERO` is 33 readable, aligned words.
+        unsafe { fd_load(ZERO.0.as_ptr()) }
+    }
     /// The hardware sets `FS = Dirty` on a write; the trap entry stored it in the frame.
     #[inline]
     fn fp_dirty(&self, frame: usize) -> bool {

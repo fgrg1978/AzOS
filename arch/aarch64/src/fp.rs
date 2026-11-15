@@ -142,12 +142,62 @@ pub unsafe fn restore_fp_state(area: &FpState) {
     }
 }
 
+/// Zero V0-V31, FPSR and FPCR: the registers hold no task's values.
+#[cfg(target_arch = "aarch64")]
+#[inline(never)] // its own symbol: `tools/lint/aarch64_fp_free_check.sh` allows it by name
+pub fn zero_fp_state() {
+    // SAFETY: registers only; the kernel holds nothing in them.
+    unsafe {
+        core::arch::asm!(
+            ".arch_extension fp",
+            ".arch_extension simd",
+            "movi v0.2d, #0",
+            "movi v1.2d, #0",
+            "movi v2.2d, #0",
+            "movi v3.2d, #0",
+            "movi v4.2d, #0",
+            "movi v5.2d, #0",
+            "movi v6.2d, #0",
+            "movi v7.2d, #0",
+            "movi v8.2d, #0",
+            "movi v9.2d, #0",
+            "movi v10.2d, #0",
+            "movi v11.2d, #0",
+            "movi v12.2d, #0",
+            "movi v13.2d, #0",
+            "movi v14.2d, #0",
+            "movi v15.2d, #0",
+            "movi v16.2d, #0",
+            "movi v17.2d, #0",
+            "movi v18.2d, #0",
+            "movi v19.2d, #0",
+            "movi v20.2d, #0",
+            "movi v21.2d, #0",
+            "movi v22.2d, #0",
+            "movi v23.2d, #0",
+            "movi v24.2d, #0",
+            "movi v25.2d, #0",
+            "movi v26.2d, #0",
+            "movi v27.2d, #0",
+            "movi v28.2d, #0",
+            "movi v29.2d, #0",
+            "movi v30.2d, #0",
+            "movi v31.2d, #0",
+            "msr FPSR, xzr",
+            "msr FPCR, xzr",
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
 // ── Host-build stubs ────────────────────────────────────────
 
 #[cfg(not(target_arch = "aarch64"))]
 pub unsafe fn save_fp_state(_area: &mut FpState) {}
 #[cfg(not(target_arch = "aarch64"))]
 pub unsafe fn restore_fp_state(_area: &FpState) {}
+#[cfg(not(target_arch = "aarch64"))]
+pub fn zero_fp_state() {}
 
 // ── Compile-time sanity ─────────────────────────────────────
 

@@ -4,7 +4,9 @@
 //! is `0b01` as a hart rests (EL1 may use FP for the save and load below,
 //! EL0 traps on its first FP instruction) and `0b11` while the registers hold
 //! the running task's state. `context_switch.S` reads [`AARCH64_FP_LIVE`] to
-//! save a live state before it releases the outgoing slot.
+//! save a live state before it releases the outgoing slot, and zeroes the
+//! registers after it: EL0 only traps, and a core that speculates past the
+//! trap could read the previous task's values (LazyFP).
 //!
 //! The kernel is soft-float: nothing but `fp::save_fp_state`/`restore_fp_state`
 //! and the switch asm names a V register
@@ -13,7 +15,7 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::api_impl::Aarch64;
-use crate::fp::{restore_fp_state, save_fp_state, FpState};
+use crate::fp::{restore_fp_state, save_fp_state, zero_fp_state, FpState};
 use azos_arch_api::lazy_fp::Area;
 use azos_arch_api::{FpFirstUse, UserFp};
 
@@ -85,6 +87,10 @@ impl UserFp for Aarch64 {
     #[inline]
     fn fp_user_disable(&self, _frame: usize) {
         write_cpacr(CPACR_EL0_TRAPS);
+    }
+    #[inline]
+    fn fp_scrub(&self) {
+        zero_fp_state();
     }
     /// No hardware dirty bit: a live state is always saved.
     #[inline]

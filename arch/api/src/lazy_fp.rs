@@ -10,6 +10,10 @@
 //! each, the hand-off when a task makes its state live, the fork snapshot,
 //! the exec discard and the fork child's adoption.
 //!
+//! A second one: once a state stops being live the registers are scrubbed
+//! ([`UserFp::fp_scrub`]), so no task's values wait in them for a speculative
+//! read past the disabled-FP check (LazyFP, CVE-2018-3665).
+//!
 //! One invariant, per CPU: the live word is non-zero if and only if the
 //! registers hold the user state of the area it names, which belongs to the
 //! task running here. The switch-out side is [`LazyFp::release`]; aarch64 and
@@ -92,6 +96,13 @@ pub trait UserFp {
     /// ask (aarch64: EL0 FP traps; riscv64: `FS = Off` in `frame`, 0: no
     /// frame left to change).
     fn fp_user_disable(&self, frame: usize);
+
+    /// Leave the registers holding no task's values (zeroes): a state that
+    /// stops being live must not stay in them while the next user FP
+    /// instruction is disabled or trapped, because a core that speculates past
+    /// that check could read it (LazyFP). Where ring 3 never runs before its
+    /// own state is loaded, nothing.
+    fn fp_scrub(&self);
 
     /// The task wrote the registers since they were loaded or last saved
     /// (riscv64: `FS = Dirty` in `frame`). Where the hardware cannot say,
@@ -242,8 +253,9 @@ impl<H: UserFp, const N: usize> LazyFp<H, N> {
 
     /// The task whose state is live on `cpu` stops using the registers (a
     /// switch away from it, or the kernel needing them): its state is saved
-    /// into its area if it wrote the registers since they were loaded, and the
-    /// next user FP instruction asks again. `exists`: the task and its slot
+    /// into its area if it wrote the registers since they were loaded, the
+    /// registers are scrubbed ([`UserFp::fp_scrub`]) and the next user FP
+    /// instruction asks again. `exists`: the task and its slot
     /// are still there; a task that has exited cannot be written to, so its
     /// state is dropped (`context_switch.S` does the same with a NULL old).
     ///
@@ -258,6 +270,7 @@ impl<H: UserFp, const N: usize> LazyFp<H, N> {
         let area = live as *mut Area<H::State>;
         if !exists && !cfg!(feature = "lazy-fp-freed-canary") {
             hw.fp_user_disable(0);
+            Self::scrub(hw);
             return;
         }
         // SAFETY: `live` is the area of the task running here (the
@@ -275,6 +288,14 @@ impl<H: UserFp, const N: usize> LazyFp<H, N> {
             if !cfg!(feature = "lazy-fp-keep-enabled-canary") {
                 hw.fp_user_disable((*area).frame);
             }
+        }
+        Self::scrub(hw);
+    }
+
+    /// Gate canary `lazy-fp-scrub-canary`: the leaver's values stay in the registers.
+    fn scrub(hw: &H) {
+        if !cfg!(feature = "lazy-fp-scrub-canary") {
+            hw.fp_scrub();
         }
     }
 
@@ -346,6 +367,7 @@ impl<H: UserFp, const N: usize> LazyFp<H, N> {
             hw.fp_set_live(cpu, 0);
             // SAFETY: as `make_live`.
             hw.fp_user_disable(unsafe { (*area).frame });
+            Self::scrub(hw);
         }
     }
 }

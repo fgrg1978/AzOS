@@ -79,6 +79,10 @@ impl UserFp for X86_64 {
     fn fp_user_enable(&self, _frame: usize) {}
     #[inline]
     fn fp_user_disable(&self, _frame: usize) {}
+    /// Nothing: no trap guards the registers, and every return to ring 3 loads
+    /// the task's state or the initial image first.
+    #[inline]
+    fn fp_scrub(&self) {}
     /// `xsaveopt` leaves out what is unmodified, so the save is always asked.
     #[inline]
     fn fp_dirty(&self, _frame: usize) -> bool {
