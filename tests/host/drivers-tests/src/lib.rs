@@ -96,6 +96,11 @@ pub fn deadline_after_ns(ns: u64) -> u64 {
     time_source::deadline_after_ns(&HostClock, ns)
 }
 
+/// The kernel's `azos_drvkit::Irq` over a message-signalled vector
+/// (`azos_drv_sys::kit_irq`), the real file.
+#[path = "../../../../crates/drivers/sys/src/kit_irq.rs"]
+pub mod kit_irq;
+
 /// Stand-in for the console RX ring's second producer, which
 /// `virtio/input.rs` and `azos_drv_input::ps2` feed key bytes (`azos_drv_sys::uart::rx_push`). The host
 /// has no UART; the keymap and config tests below do not reach the handler.
@@ -291,6 +296,10 @@ mod pci_nic;
 
 #[cfg(test)]
 mod pci_nic_tests;
+
+// The kit's interrupt and DMA contracts, held by each host's implementation.
+#[cfg(test)]
+mod kit_tests;
 
 // The input crate's pure modules (`azos_drv_input`), at the root as the
 // `extern crate self` alias above names them: `virtio/input.rs` reaches the
