@@ -201,6 +201,10 @@ const XFER_TIMEOUT_US: u64 = 4_000_000;
 const BUSY_TIMEOUT_US: u64 = 4_000_000;
 /// ACMD41 until the card says it is powered up: the SD spec allows one second.
 const POWER_UP_TIMEOUT_US: u64 = 1_000_000;
+/// After CMD0, which has no response: the card resets before CMD8.
+const IDLE_SETTLE_US: u64 = 1_000;
+/// Between ACMD41 polls, well inside the power-up second.
+const POWER_UP_POLL_GAP_US: u64 = 100;
 /// The pause between the CMD13 polls of `mmc_flush` when completions are polled.
 const STATUS_POLL_GAP_US: u64 = 200;
 /// `mmc_flush` waiting for the card to leave `prg`: sized for an SD card's
@@ -330,6 +334,14 @@ fn now() -> u64 {
 
 fn deadline_after_us(us: u64) -> u64 {
     now().saturating_add(us.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000)
+}
+
+/// A polled pause: on the paths that use it there is nothing to sleep on.
+fn pause_us(us: u64) {
+    let until = deadline_after_us(us);
+    while now() < until {
+        core::hint::spin_loop();
+    }
 }
 
 // ── Completion events and the interrupt ──────────────────────────────────────
@@ -970,7 +982,7 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
 
     // ── 6. CMD0 — GO_IDLE_STATE ───────────────────────────────────────────────
     send_cmd(r, idx, CMD_GO_IDLE, 0, RESP_NONE);
-    for _ in 0..10_000u32 { core::hint::spin_loop(); }
+    pause_us(IDLE_SETTLE_US);
 
     // ── 7. CMD8 — SEND_IF_COND (VHS=1 → 2.7-3.6 V, check pattern=0xAA) ───────
     // A valid echo-back (pattern matches) means the card supports SDHC/SDXC.
@@ -1001,7 +1013,7 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
         }
         tries += 1;
         if if checked { now() >= deadline } else { tries >= 1_000 } { break; }
-        for _ in 0..5_000u32 { core::hint::spin_loop(); }
+        pause_us(POWER_UP_POLL_GAP_US);
     }
     if ocr >> 31 == 0 {
         azos_drv_sys::kerr!("[MMC] slot {}: ACMD41 timeout (OCR={:#x})", idx, ocr);
@@ -1229,10 +1241,7 @@ fn wait_card_ready<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>, rca: u32, extra_
         // Polled: not back to back for seconds (a command's own time is the pause
         // in interrupt mode).
         if !irq_mode(idx) && !cfg!(feature = "mmc-no-poll-pause-canary") {
-            let until = deadline_after_us(STATUS_POLL_GAP_US);
-            while now() < until {
-                core::hint::spin_loop();
-            }
+            pause_us(STATUS_POLL_GAP_US);
         }
     }
 }

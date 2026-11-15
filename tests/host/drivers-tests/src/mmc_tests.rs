@@ -892,7 +892,7 @@ fn the_capacity_is_the_cards_csd_and_a_request_past_it_is_refused() {
 
 /// **Discriminates.** The ACMD41 loop is bounded by time, not by a count of
 /// iterations, on virtual time the model's commands advance: a card that powers
-/// up after 1500 polls (0.75 s) is initialised, and one that never does is
+/// up after 1200 polls (0.73 s) is initialised, and one that never does is
 /// given up on at the SD spec's second. Canary `mmc-init-unchecked-canary`
 /// (1000 iterations).
 #[test]
@@ -900,7 +900,7 @@ fn a_card_that_powers_up_late_is_initialised_and_the_loop_is_bounded_by_time() {
     let _t = crate::clint::VirtualTime::start();
     {
         let (_g, m) = fresh(true);
-        m.with(|i| i.acmd41_after = 1500);
+        m.with(|i| i.acmd41_after = 1200);
         assert!(mmc::init_on(&*m, SLOT), "ACMD41 was given up on after a count of iterations");
         clean(&m);
     }
