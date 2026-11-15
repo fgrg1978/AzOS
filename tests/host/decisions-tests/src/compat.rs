@@ -50,8 +50,8 @@ fn slices(v: &[[u8; COMPACT_BYTES]]) -> Vec<&[u8]> {
 fn compat_a_later_minor_of_either_form_decodes_what_it_knows() {
     let p = rec();
     let mut b = p.to_bytes();
-    assert_eq!(b[PROVENANCE_OFF_VERSION], 2, "the full form is 2.0");
-    b[PROVENANCE_OFF_VERSION] = 1 << 4 | 2;
+    assert_eq!(b[PROVENANCE_OFF_VERSION], 1, "the full form is 1.0");
+    b[PROVENANCE_OFF_VERSION] = 1 << 4 | 1;
     b[102] = 0x55;
     assert_eq!(ProvenanceRecord::from_bytes(&b), Ok(p));
     let later = later_compact(&p, 1, 5);
@@ -94,14 +94,14 @@ fn compat_a_later_major_is_refused_by_name() {
     let p = rec();
     let mut b = p.to_bytes();
     b[PROVENANCE_OFF_VERSION] = 3;
-    assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Version { form: "decision/full", reader: (2, 0), record: (3, 0) }));
+    assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Version { form: "decision/full", reader: (1, 0), record: (3, 0) }));
     let mut parts: Vec<[u8; COMPACT_BYTES]> = p.to_compact().as_slice().to_vec();
     for x in &mut parts {
         x[3] = 3 << 4 | (x[3] & 0xF);
     }
     assert_eq!(
         ProvenanceRecord::from_compact(&slices(&parts)),
-        Err(ProvError::Version { form: "decision/compact", reader: (2, 0), record: (3, 0) })
+        Err(ProvError::Version { form: "decision/compact", reader: (1, 0), record: (3, 0) })
     );
     assert_eq!(compact_key(&parts[0]), None);
     let mut both = p.to_bytes().to_vec();
