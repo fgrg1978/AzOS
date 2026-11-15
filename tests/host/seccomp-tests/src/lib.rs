@@ -3386,7 +3386,7 @@ mod image_profiles {
         );
 
         let at = code
-            .find("unsafe fn set_current_task(cpu: usize, next_idx: usize)")
+            .find("unsafe fn set_current_task(cpu: usize, next_idx: usize")
             .expect("set_current_task moved or changed signature");
         let body = &code[at..close_of(&code, at + code[at..].find('{').unwrap(), b'{', b'}')];
         assert!(body.contains("current_idx.store(next_idx"), "the one write is not the setter's: {body}");
