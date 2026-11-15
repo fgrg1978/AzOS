@@ -100,9 +100,9 @@ crates/drivers/input	3	1	0	0	0	33
 crates/drivers/input/wire	3	2	2	0	0	80
 crates/drivers/iommu	0	0	0	0	1	0
 crates/drivers/kill-switch	0	0	0	0	1	0
-crates/drivers/kit	2	1	0	0	0	13
+crates/drivers/kit	4	7	0	0	0	75
 crates/drivers/lx/emul	18	12	0	6	0	-
-crates/drivers/net	24	4	6	0	0	62
+crates/drivers/net	24	4	5	0	0	62
 crates/drivers/nvme	0	0	0	0	1	0
 crates/drivers/pci	0	0	0	0	1	0
 crates/drivers/power	0	0	0	0	1	0
@@ -111,14 +111,14 @@ crates/drivers/rtc	0	0	0	0	1	0
 crates/drivers/scsi	0	0	0	0	1	0
 crates/drivers/sensor	2	2	0	0	0	16
 crates/drivers/soc	0	0	0	0	1	0
-crates/drivers/sys	32	2	3	0	0	53
+crates/drivers/sys	32	2	3	0	0	52
 crates/drivers/thermal	0	0	0	0	1	0
 crates/drivers/tpm	0	0	0	0	1	0
 crates/drivers/usb	19	1	1	0	0	33
 crates/drivers/usb-hid	0	0	0	0	1	0
 crates/drivers/usb-msc	1	0	0	0	0	99
 crates/drivers/usb-net	0	0	0	0	1	0
-crates/drivers/virtio	151	45	8	0	0	90
+crates/drivers/virtio	154	47	9	0	0	90
 crates/drivers/virtio-proto	0	0	0	0	1	0
 crates/drivers/virtio-rng	0	0	0	0	1	-
 crates/fs	30	3	5	0	0	54
@@ -189,4 +189,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	491
+@unsafe-share	492
