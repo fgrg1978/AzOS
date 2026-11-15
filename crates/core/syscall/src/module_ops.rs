@@ -365,7 +365,7 @@ pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i6
                     tid, core::str::from_utf8(name).unwrap_or("?"), why.text(), prior + 1
                 );
             }
-            return err(Errno::EPERM);
+            return err(Status::Refused);
         }
     }
 
