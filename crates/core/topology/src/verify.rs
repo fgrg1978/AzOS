@@ -123,8 +123,11 @@ fn verify_raw(message: &[u8], signature: &[u8], trusted_pubkey: &[u8]) -> Result
 
 /// Magic of a `CONFIG.SIG` v2 sidecar.
 pub const CONFIG_SIG_MAGIC: [u8; 4] = *b"KCFG";
-/// Version byte of the only sidecar format this kernel accepts.
+/// Version byte of the only sidecar format this kernel accepts: its major.
 pub const CONFIG_SIG_VERSION: u8 = 2;
+/// The sidecar format's minor: the additions since its major (the sidecar
+/// carries the major only).
+pub const CONFIG_SIG_MINOR: u8 = 0;
 /// Bytes of a v2 sidecar: magic, version, a zero byte, the algorithm id (2),
 /// device id, counter, signature (the configured algorithm's length).
 pub const CONFIG_SIG_V2_LEN: usize = 4 + 1 + 1 + 2 + crate::device_record::DEVICE_ID_LEN + 8 + SIG_LEN;

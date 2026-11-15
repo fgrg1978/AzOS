@@ -15,7 +15,11 @@ use azos_crypto::hkdf::hmac_sha256;
 use azos_crypto::sha256::sha256;
 
 pub const MAGIC: [u8; 2] = *b"AE";
+/// The frame format's major, its version byte.
 pub const VERSION: u8 = 1;
+/// The frame format's minor: the additions since its major (a frame carries
+/// the major only).
+pub const VERSION_MINOR: u8 = 0;
 pub const KIND_STOP: u8 = 1;
 pub const KIND_HEARTBEAT: u8 = 2;
 pub const KIND_RELEASE: u8 = 3;

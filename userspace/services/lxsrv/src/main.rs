@@ -397,6 +397,8 @@ extern "C" {
 
 /// The major of the lx host ABI ([`host_abi`]).
 pub const HOST_ABI_VERSION: u32 = 1;
+/// Its minor: the symbols added since the major.
+pub const HOST_ABI_MINOR: u32 = 0;
 
 /// The host ABI (`crates/drivers/lx/HOST_ABI`): all a module may import from this
 /// server. Linux symbols come from `LXBASE.KO`'s exports, never from here.

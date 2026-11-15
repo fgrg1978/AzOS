@@ -65,10 +65,14 @@ use crate::verify::{authenticate, AuthError};
 
 /// `AZIX`.
 pub const MAGIC: [u8; 4] = *b"AZIX";
-/// The only container format.
+/// The only container format: its major.
 pub const FORMAT: u16 = 1;
-/// The only body format.
+/// The container format's minor: the additions since its major.
+pub const FORMAT_MINOR: u16 = 0;
+/// The only body format: its major.
 pub const BODY_FORMAT: u32 = 1;
+/// The body format's minor: the additions since its major.
+pub const BODY_FORMAT_MINOR: u32 = 0;
 /// Bytes before the key.
 pub const HEADER_LEN: usize = 16;
 /// The domain tag of the signed message.
