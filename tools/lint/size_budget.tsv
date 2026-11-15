@@ -6,18 +6,18 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	3005200
-aarch64-microvm	.rodata	371888
-aarch64-microvm	.data	504904
+aarch64-microvm	.text	3014736
+aarch64-microvm	.rodata	376080
+aarch64-microvm	.data	506952
 aarch64-microvm	.bss	1079344
-aarch64-microvm	reason	rebase over main: f/klog-sec
-riscv64-qemu	.text	3041112
-riscv64-qemu	.rodata	518400
-riscv64-qemu	.data	561456
+aarch64-microvm	reason	rebase over main: f/rd-r1-deadline-chain
+riscv64-qemu	.text	3052872
+riscv64-qemu	.rodata	518496
+riscv64-qemu	.data	563504
 riscv64-qemu	.bss	2289896
-riscv64-qemu	reason	lx module map, night-merge fixes, rederivable decisions and klog.sec over the native stack: riscv64 .rodata +4.3 KB, one more page of read-only data
-x86_64-microvm	.text	2865465
+riscv64-qemu	reason	rebase over main: f/rd-r1-deadline-chain
+x86_64-microvm	.text	2877529
 x86_64-microvm	.rodata	188704
-x86_64-microvm	.data	671432
+x86_64-microvm	.data	673928
 x86_64-microvm	.bss	1065552
-x86_64-microvm	reason	rebase over main: f/klog-sec
+x86_64-microvm	reason	rebase over main: f/rd-r1-deadline-chain
