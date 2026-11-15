@@ -42,10 +42,13 @@ CHECK_APPEND ?=
 # `make check0 COMPILE_ONLY=1` and `make check-compile` use. Neither emits code.
 CHECK_PROFILE ?= release
 CHECK_PROFILE_FLAG = $(if $(filter release,$(CHECK_PROFILE)),--release,--profile $(CHECK_PROFILE))
-# The target dir of the type-check: the output root's, or one per ISA under
-# AZOS_SHARED_TARGET (tools/gate/validate_env.sh) so that build-std and the
-# crates.io dependencies are built once for every checkout.
-CHECK_TARGET_DIR ?= $(if $(AZOS_SHARED_TARGET),$(AZOS_SHARED_TARGET)/check-$(ARCH),$(OUT_TARGET))
+# The target dir of the type-check: one per preset under the output root, or
+# one per ISA and preset under AZOS_SHARED_TARGET (tools/gate/validate_env.sh) so
+# that build-std and the crates.io dependencies are built once for every checkout.
+# One per preset because a target dir keeps one run of each build script: the
+# cells (and `make build`) give azos_limits different KCONFIG_CONFIGs, and in one
+# dir each cell reran it and rebuilt every crate above it.
+CHECK_TARGET_DIR ?= $(if $(AZOS_SHARED_TARGET),$(AZOS_SHARED_TARGET)/check-$(ARCH)-$(CHECK_PRESET),$(OUT_TARGET)/check-$(CHECK_PRESET))
 # With a shared target dir the units of this checkout's packages are tagged, so no two checkouts share one.
 CHECK_CARGO_CONFIG = $(if $(and $(AZOS_SHARED_TARGET),$(filter validate,$(CHECK_PROFILE))),-Zprofile-rustflags --config 'profile.validate.rustflags=["--cfg"$(comma)"azos_wt=\"$(AZOS_WT_TAG)\""]' --config 'profile.validate.package."*".rustflags=[]')
 check: | $(CHECK_TABLE_$(ARCH))
