@@ -18,7 +18,7 @@
 use crate::consumer::{self, Sel};
 use crate::effect::{self, issue, Class, Effect, EffectSink, Op};
 use crate::fdt::{cell, strings, Fdt, NodeId};
-use crate::{Bus, Error, Result};
+use crate::{Error, Result};
 
 pub const MAX_PROVIDERS: usize = 2;
 
@@ -59,10 +59,10 @@ pub trait PinctrlOps {
     /// The pad a `pinmux` word names.
     fn pin_of(&self, word: u32) -> u32;
     /// Route the pad and function the word names.
-    fn set_mux(&mut self, bus: &mut dyn Bus, word: u32) -> Result<()>;
-    fn set_bias(&mut self, bus: &mut dyn Bus, pin: u32, bias: Bias) -> Result<()>;
+    fn set_mux(&mut self, word: u32) -> Result<()>;
+    fn set_bias(&mut self, pin: u32, bias: Bias) -> Result<()>;
     /// Set one pad property. A controller without it says `Unsupported`.
-    fn set_conf(&mut self, _bus: &mut dyn Bus, _pin: u32, _conf: Conf) -> Result<()> {
+    fn set_conf(&mut self, _pin: u32, _conf: Conf) -> Result<()> {
         Err(Error::Unsupported)
     }
 }
@@ -138,7 +138,7 @@ impl<'p> Pinctrl<'p> {
             .ok_or(Error::NoProvider)
     }
 
-    fn apply_group(&mut self, bus: &mut dyn Bus, fx: &mut dyn EffectSink, fdt: &Fdt<'_>, prov: usize, g: NodeId) -> Result<()> {
+    fn apply_group(&mut self, fx: &mut dyn EffectSink, fdt: &Fdt<'_>, prov: usize, g: NodeId) -> Result<()> {
         let words = match fdt.prop(g, "pinmux") {
             Some(w) => w,
             None => return Ok(()),
@@ -149,16 +149,16 @@ impl<'p> Pinctrl<'p> {
             let word = cell(words, i).ok_or(Error::BadSpec)?;
             let ops = &mut *self.slots[prov].as_mut().ok_or(Error::NoProvider)?.ops;
             let e = Effect { kind: effect::KIND_PINCTRL, op: Op::SetMux, class: Class::Reversible, provider: prov as u8, id: word, value: 0 };
-            issue(fx, e, || ops.set_mux(bus, word))?;
+            issue(fx, e, || ops.set_mux(word))?;
             if let Some(b) = bias {
                 let pin = ops.pin_of(word);
                 let e = Effect { kind: effect::KIND_PINCTRL, op: Op::SetBias, class: Class::Reversible, provider: prov as u8, id: pin, value: b as u64 };
-                issue(fx, e, || ops.set_bias(bus, pin, b))?;
+                issue(fx, e, || ops.set_bias(pin, b))?;
             }
             for c in confs.into_iter().flatten() {
                 let pin = ops.pin_of(word);
                 let e = Effect { kind: effect::KIND_PINCTRL, op: Op::SetConf, class: Class::Reversible, provider: prov as u8, id: pin, value: c.wire() };
-                issue(fx, e, || ops.set_conf(bus, pin, c))?;
+                issue(fx, e, || ops.set_conf(pin, c))?;
             }
         }
         Ok(())
@@ -166,7 +166,7 @@ impl<'p> Pinctrl<'p> {
 
     /// Apply the pin state `sel` of `consumer` (`Sel::Name("default")` for
     /// the state a driver sets before it touches its device).
-    pub fn select(&mut self, bus: &mut dyn Bus, fx: &mut dyn EffectSink, fdt: &Fdt<'_>, consumer: NodeId, sel: Sel<'_>) -> Result<()> {
+    pub fn select(&mut self, fx: &mut dyn EffectSink, fdt: &Fdt<'_>, consumer: NodeId, sel: Sel<'_>) -> Result<()> {
         let index = match sel {
             Sel::Index(i) => i,
             Sel::Name(n) => {
@@ -199,10 +199,10 @@ impl<'p> Pinctrl<'p> {
             let cfg = cfg?;
             let prov = self.controller(fdt, cfg)?;
             if fdt.has_prop(cfg, "pinmux") {
-                self.apply_group(bus, fx, fdt, prov, cfg)?;
+                self.apply_group(fx, fdt, prov, cfg)?;
             } else {
                 for g in fdt.children(cfg) {
-                    self.apply_group(bus, fx, fdt, prov, g)?;
+                    self.apply_group(fx, fdt, prov, g)?;
                 }
             }
         }

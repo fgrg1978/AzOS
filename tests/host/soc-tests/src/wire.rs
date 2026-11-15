@@ -133,11 +133,11 @@ fn vf2(extra: u32) -> Vec<u8> {
 const AON: u32 = 40;
 const STG: u32 = 41;
 
-fn soc_over<'p>(st: &'p mut Storage, fdt: &Fdt<'_>, log: &Rc<Log>, fam: Families) -> (Soc<'p>, TraceBus, Sink) {
-    st.scan(fdt, fam);
-    let mut bus = TraceBus::new(log);
+fn soc_over<'p>(st: &'p mut Storage<Win>, fdt: &Fdt<'_>, log: &Rc<Log>, fam: Families) -> (Soc<'p>, TraceBus, Sink) {
+    let bus = TraceBus::new(log);
+    st.scan(fdt, fam, bus.windows());
     let mut fx = Sink::new(log);
-    let soc = Soc::build(st, fdt, &mut Io { bus: &mut bus, i2c: None }, &mut fx);
+    let soc = Soc::build(st, fdt, &mut Io { i2c: None }, &mut fx);
     (soc, bus, fx)
 }
 
@@ -147,7 +147,7 @@ fn the_boot_builder_registers_every_framework_the_tree_describes() {
     let fdt = Fdt::parse(&blob).unwrap();
     let log = Log::new();
     let mut st = Storage::new();
-    let (mut soc, mut bus, _fx) = soc_over(&mut st, &fdt, &log, JH);
+    let (mut soc, _bus, _fx) = soc_over(&mut st, &fdt, &log, JH);
     let r = soc.report;
     // osc, pll0, pll2 and the system controller; the three reset banks; the
     // PMU; the one fixed rail, switched on because its node says always-on.
@@ -158,9 +158,9 @@ fn the_boot_builder_registers_every_framework_the_tree_describes() {
     let u = uart(&fdt);
     let clk = soc.clocks.get(&fdt, u, Sel::Name("baudclk")).unwrap();
     assert_eq!((clk.prov, clk.id), (0, 146), "the system controller is first in the tree, its inputs follow");
-    assert_eq!(soc.clocks.rate(&mut bus, azos_soc::clk::Clk { prov: 1, id: 0 }).unwrap(), 24_000_000);
+    assert_eq!(soc.clocks.rate(azos_soc::clk::Clk { prov: 1, id: 0 }).unwrap(), 24_000_000);
     // And the UART's own clock gets its rate through the resolved input.
-    assert_eq!(soc.clocks.rate(&mut bus, clk).unwrap(), 24_000_000);
+    assert_eq!(soc.clocks.rate(clk).unwrap(), 24_000_000);
     let apb = soc.resets.get(&fdt, u, Sel::Name("apb")).unwrap();
     let core = soc.resets.get(&fdt, u, Sel::Name("core")).unwrap();
     assert_ne!(apb.prov, core.prov, "the second line is the always-on block's bank");
@@ -194,12 +194,12 @@ fn the_inputs_of_a_controller_get_slots_before_unrelated_fixed_clocks() {
     let fdt = Fdt::parse(&blob).unwrap();
     let log = Log::new();
     let mut st = Storage::new();
-    let (mut soc, mut bus, _fx) = soc_over(&mut st, &fdt, &log, JH);
+    let (mut soc, _bus, _fx) = soc_over(&mut st, &fdt, &log, JH);
     assert_eq!(soc.report.clocks as usize, azos_soc::clk::MAX_PROVIDERS);
     assert_eq!(soc.report.dropped, 6, "{:?}", soc.report);
     let clk = soc.clocks.get(&fdt, uart(&fdt), Sel::Name("baudclk")).unwrap();
     // The gate's parent chain reaches the oscillator through the resolved input.
-    assert!(soc.clocks.rate(&mut bus, clk).is_ok());
+    assert!(soc.clocks.rate(clk).is_ok());
 }
 
 #[test]
@@ -207,19 +207,41 @@ fn the_register_windows_are_mapped_once_each_and_a_generic_image_maps_none() {
     let blob = vf2(0);
     let fdt = Fdt::parse(&blob).unwrap();
     let mut st = Storage::new();
-    st.scan(&fdt, JH);
     let mut asked = Vec::new();
-    let w = st.map_windows(&fdt, |base, size| {
+    let log = Log::new();
+    let bus = TraceBus::new(&log);
+    let w = st.scan(&fdt, JH, |base, size| {
         asked.push((base, size));
-        true
+        Some(win_at(&bus, base))
     });
     // The system controller serves clocks and resets and appears once.
     assert_eq!(asked, [(0x1302_0000, 0x1_0000), (0x1700_0000, 0x1_0000), (0x1023_0000, 0x1_0000), (0x1703_0000, 0x1_0000)]);
     assert_eq!(w, Windows { mapped: 4, failed: 0 });
     assert!(asked.len() <= azos_soc::boot::MAX_WINDOWS);
-    let mut none = Storage::new();
-    none.scan(&fdt, GENERIC);
-    assert_eq!(none.map_windows(&fdt, |_, _| panic!("a generic image has no register window")), Windows { mapped: 0, failed: 0 });
+    let mut none = Storage::<Win>::new();
+    assert_eq!(none.scan(&fdt, GENERIC, |_, _| panic!("a generic image has no register window")), Windows { mapped: 0, failed: 0 });
+}
+
+#[test]
+fn providers_stay_in_their_windows() {
+    let blob = vf2(0);
+    let fdt = Fdt::parse(&blob).unwrap();
+    let log = Log::new();
+    let mut st = Storage::new();
+    let (mut soc, _bus, mut fx) = soc_over(&mut st, &fdt, &log, JH);
+    let u = uart(&fdt);
+    // A window is the block's `reg`: an access past its size panics in the
+    // model, so every register these calls reach is inside its provider's own.
+    let clk = soc.clocks.get(&fdt, u, Sel::Name("apb_pclk")).unwrap();
+    soc.clocks.enable(&mut fx, clk).unwrap();
+    assert!(soc.clocks.is_enabled(clk).unwrap());
+    soc.clocks.rate(clk).unwrap();
+    soc.clocks.disable(&mut fx, clk).unwrap();
+    let rst = soc.resets.get(&fdt, u, Sel::Name("apb")).unwrap();
+    soc.resets.is_asserted(rst).unwrap();
+    let pd = soc.domains.get(&fdt, u, Sel::Index(0)).unwrap();
+    soc.domains.is_on(pd).unwrap();
+    assert!(!log.reads().is_empty());
 }
 
 #[test]
@@ -228,15 +250,14 @@ fn a_provider_whose_window_was_refused_is_dropped_and_no_register_of_it_is_touch
     let fdt = Fdt::parse(&blob).unwrap();
     let log = Log::new();
     let mut st = Storage::new();
-    st.scan(&fdt, JH);
+    let bus = TraceBus::new(&log);
     // The system controller's window is refused: it is both a clock and a
     // reset provider, so two providers go; the always-on block, the storage
     // block and the PMU keep theirs.
-    let w = st.map_windows(&fdt, |base, _| base != 0x1302_0000);
+    let w = st.scan(&fdt, JH, bus.windows_refusing(|base| base == 0x1302_0000));
     assert_eq!(w, Windows { mapped: 3, failed: 1 });
-    let mut bus = TraceBus::new(&log);
     let mut fx = Sink::new(&log);
-    let soc = Soc::build(&mut st, &fdt, &mut Io { bus: &mut bus, i2c: None }, &mut fx);
+    let soc = Soc::build(&mut st, &fdt, &mut Io { i2c: None }, &mut fx);
     let r = soc.report;
     assert_eq!((r.clocks, r.resets, r.regulators, r.domains, r.dropped), (3, 2, 1, 1, 2), "{r:?}");
     log.clear();
@@ -271,7 +292,7 @@ fn a_consumer_change_after_boot_is_recorded_before_the_register_write() {
     let fdt = Fdt::parse(&blob).unwrap();
     let log = Log::new();
     let mut st = Storage::new();
-    let (mut soc, mut bus, mut fx) = soc_over(&mut st, &fdt, &log, JH);
+    let (mut soc, bus, mut fx) = soc_over(&mut st, &fdt, &log, JH);
     let u = uart(&fdt);
     // Every register write is preceded by a record made since the previous
     // write (reads of the state may come between), and the change's first
@@ -297,15 +318,15 @@ fn a_consumer_change_after_boot_is_recorded_before_the_register_write() {
     };
     log.clear();
     let clk = soc.clocks.get(&fdt, u, Sel::Name("apb_pclk")).unwrap();
-    soc.clocks.enable(&mut bus, &mut fx, clk).unwrap();
+    soc.clocks.enable(&mut fx, clk).unwrap();
     check("clock enable", KIND_CLOCK);
     let rst = soc.resets.get(&fdt, u, Sel::Name("apb")).unwrap();
-    soc.resets.assert(&mut bus, &mut fx, rst).unwrap();
+    soc.resets.assert(&mut fx, rst).unwrap();
     check("reset assert", KIND_RESET);
     let pd = soc.domains.get(&fdt, u, Sel::Index(0)).unwrap();
     // The sequencer reports done.
-    bus.regs.insert(0x1703_0000 + 0x8c, 1);
-    soc.domains.on(&mut bus, &mut fx, pd).unwrap();
+    bus.set(0x1703_0000 + 0x8c, 1);
+    soc.domains.on(&mut fx, pd).unwrap();
     // The PMU reads the domain's state before it switches; the record comes
     // before the first register WRITE, and the sink is asked first.
     let ev = log.all();
@@ -320,13 +341,13 @@ fn a_refused_effect_leaves_the_hardware_alone() {
     let fdt = Fdt::parse(&blob).unwrap();
     let log = Log::new();
     let mut st = Storage::new();
-    st.scan(&fdt, JH);
-    let mut bus = TraceBus::new(&log);
+    let bus = TraceBus::new(&log);
+    st.scan(&fdt, JH, bus.windows());
     let mut fx = Sink::new(&log).refusing(|e| e.kind == KIND_CLOCK);
-    let mut soc = Soc::build(&mut st, &fdt, &mut Io { bus: &mut bus, i2c: None }, &mut fx);
+    let mut soc = Soc::build(&mut st, &fdt, &mut Io { i2c: None }, &mut fx);
     log.clear();
     let clk = soc.clocks.get(&fdt, uart(&fdt), Sel::Name("apb_pclk")).unwrap();
-    assert_eq!(soc.clocks.enable(&mut bus, &mut fx, clk).unwrap_err(), Error::Refused(77));
+    assert_eq!(soc.clocks.enable(&mut fx, clk).unwrap_err(), Error::Refused(77));
     assert!(log.writes().is_empty(), "no register was written for a refused enable");
 }
 
@@ -403,9 +424,9 @@ mod thermal {
     }
 
     /// `cpu_root` selects PLL0 (1.5 GHz in the fixture), `cpu_core` divides by 1.
-    fn running_at_the_top(bus: &mut TraceBus) {
-        bus.regs.insert(SYS, 1 << 24);
-        bus.regs.insert(SYS + 4, 1);
+    fn running_at_the_top(bus: &TraceBus) {
+        bus.set(SYS, 1 << 24);
+        bus.set(SYS + 4, 1);
     }
 
     #[test]
@@ -424,8 +445,8 @@ mod thermal {
         let fdt = Fdt::parse(&blob).unwrap();
         let log = Log::new();
         let mut st = Storage::new();
-        let (mut soc, mut bus, mut fx) = soc_over(&mut st, &fdt, &log, JH);
-        running_at_the_top(&mut bus);
+        let (mut soc, bus, mut fx) = soc_over(&mut st, &fdt, &log, JH);
+        running_at_the_top(&bus);
         log.clear();
         let m = model();
         let mut rt = runtime(&m);
@@ -433,7 +454,6 @@ mod thermal {
             temp: Temp(PASSIVE + 1_000),
             clock: SocCpuClock {
                 tree: &mut soc.clocks,
-                bus: &mut bus,
                 fx: &mut fx,
                 clk: CPU_CORE,
                 ceiling_khz: 1_500_000,
@@ -470,8 +490,8 @@ mod thermal {
         let fdt = Fdt::parse(&blob).unwrap();
         let log = Log::new();
         let mut st = Storage::new();
-        let (mut soc, mut bus, _fx) = soc_over(&mut st, &fdt, &log, JH);
-        running_at_the_top(&mut bus);
+        let (mut soc, bus, _fx) = soc_over(&mut st, &fdt, &log, JH);
+        running_at_the_top(&bus);
         let mut fx = Sink::new(&log).refusing(|e| e.kind == KIND_CLOCK);
         log.clear();
         let m = model();
@@ -480,7 +500,6 @@ mod thermal {
             temp: Temp(PASSIVE + 1_000),
             clock: SocCpuClock {
                 tree: &mut soc.clocks,
-                bus: &mut bus,
                 fx: &mut fx,
                 clk: CPU_CORE,
                 ceiling_khz: 1_500_000,
@@ -498,11 +517,10 @@ mod thermal {
         let fdt = Fdt::parse(&blob).unwrap();
         let log = Log::new();
         let mut st = Storage::new();
-        let (mut soc, mut bus, mut fx) = soc_over(&mut st, &fdt, &log, JH);
-        running_at_the_top(&mut bus);
+        let (mut soc, bus, mut fx) = soc_over(&mut st, &fdt, &log, JH);
+        running_at_the_top(&bus);
         let mut c = SocCpuClock {
             tree: &mut soc.clocks,
-            bus: &mut bus,
             fx: &mut fx,
             clk: CPU_CORE,
             ceiling_khz: 750_000,
@@ -645,9 +663,9 @@ mod k1 {
         let cpu_fdt = Fdt::parse(&cpu_blob).unwrap();
         let log = Log::new();
         let mut st = Storage::new();
-        let (mut soc, mut bus, mut fx) = soc_over(&mut st, &cpu_fdt, &log, JH);
-        bus.regs.insert(SYS, 1 << 24);
-        bus.regs.insert(SYS + 4, 1); // 1.5 GHz
+        let (mut soc, bus, mut fx) = soc_over(&mut st, &cpu_fdt, &log, JH);
+        bus.set(SYS, 1 << 24);
+        bus.set(SYS + 4, 1); // 1.5 GHz
         let mut chip = chip(&log, 1_100_000);
         let mut rail_fx = Sink::new(&log);
         let t = table(1_200_000, &ROWS);
@@ -655,7 +673,7 @@ mod k1 {
         WAITED_US.with(|w| w.set(0));
 
         let hw = SocK1Hw {
-            clocks: ExactDiv(Direct { tree: &mut soc.clocks, bus: &mut bus, fx: &mut fx }),
+            clocks: ExactDiv(Direct { tree: &mut soc.clocks, fx: &mut fx }),
             i2c: &mut chip,
             fx: &mut rail_fx,
             wires: wires(1_200_000),
@@ -703,9 +721,9 @@ mod k1 {
         let cpu_fdt = Fdt::parse(&cpu_blob).unwrap();
         let log = Log::new();
         let mut st = Storage::new();
-        let (mut soc, mut bus, mut fx) = soc_over(&mut st, &cpu_fdt, &log, JH);
-        bus.regs.insert(SYS, 1 << 24);
-        bus.regs.insert(SYS + 4, 4); // 375 MHz
+        let (mut soc, bus, mut fx) = soc_over(&mut st, &cpu_fdt, &log, JH);
+        bus.set(SYS, 1 << 24);
+        bus.set(SYS + 4, 4); // 375 MHz
         let mut chip = chip(&log, 800_000);
         let mut rail_fx = Sink::new(&log);
         // A table built against a ceiling the rail does not have (a wrong
@@ -714,7 +732,7 @@ mod k1 {
         let t = table(1_300_000, &[(375_000_000, 800_000), (1_500_000_000, 1_250_000)]);
         log.clear();
         let hw = SocK1Hw {
-            clocks: ExactDiv(Direct { tree: &mut soc.clocks, bus: &mut bus, fx: &mut fx }),
+            clocks: ExactDiv(Direct { tree: &mut soc.clocks, fx: &mut fx }),
             i2c: &mut chip,
             fx: &mut rail_fx,
             wires: wires(1_200_000),
@@ -734,15 +752,15 @@ mod k1 {
         let cpu_fdt = Fdt::parse(&cpu_blob).unwrap();
         let log = Log::new();
         let mut st = Storage::new();
-        let (mut soc, mut bus, mut fx) = soc_over(&mut st, &cpu_fdt, &log, JH);
+        let (mut soc, bus, mut fx) = soc_over(&mut st, &cpu_fdt, &log, JH);
         let mut rail_fx = Sink::new(&log).refusing(|e| e.kind == KIND_REGULATOR);
-        bus.regs.insert(SYS, 1 << 24);
-        bus.regs.insert(SYS + 4, 4);
+        bus.set(SYS, 1 << 24);
+        bus.set(SYS + 4, 4);
         let mut chip = chip(&log, 800_000);
         let t = table(1_200_000, &[(375_000_000, 800_000), (1_500_000_000, 1_100_000)]);
         log.clear();
         let hw = SocK1Hw {
-            clocks: ExactDiv(Direct { tree: &mut soc.clocks, bus: &mut bus, fx: &mut fx }),
+            clocks: ExactDiv(Direct { tree: &mut soc.clocks, fx: &mut fx }),
             i2c: &mut chip,
             fx: &mut rail_fx,
             wires: wires(1_200_000),

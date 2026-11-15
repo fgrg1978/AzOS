@@ -9,7 +9,7 @@
 use crate::consumer::{self, Entry, Sel};
 use crate::effect::{self, issue, Class, Effect, EffectSink, Op};
 use crate::fdt::{Fdt, NodeId};
-use crate::{Bus, Error, Result};
+use crate::{Error, Result};
 
 pub const MAX_PROVIDERS: usize = 2;
 pub const MAX_DOMAINS: usize = 16;
@@ -24,9 +24,9 @@ pub struct Pd {
 pub trait PowerDomainOps {
     /// Domain ids are `0..count()`.
     fn count(&self) -> u32;
-    fn power_on(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()>;
-    fn power_off(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()>;
-    fn is_on(&mut self, bus: &mut dyn Bus, id: u32) -> Result<bool>;
+    fn power_on(&mut self, id: u32) -> Result<()>;
+    fn power_off(&mut self, id: u32) -> Result<()>;
+    fn is_on(&mut self, id: u32) -> Result<bool>;
 }
 
 struct Slot<'p> {
@@ -95,32 +95,32 @@ impl<'p> PowerDomains<'p> {
     }
 
     /// Take a reference; the first one powers the domain on.
-    pub fn on(&mut self, bus: &mut dyn Bus, fx: &mut dyn EffectSink, d: Pd) -> Result<()> {
+    pub fn on(&mut self, fx: &mut dyn EffectSink, d: Pd) -> Result<()> {
         let refs = self.refs(d);
         if refs == 0 {
             let s = self.slot(d)?;
-            issue(fx, fx_of(d, Op::PowerOn, Class::Reversible), || s.ops.power_on(bus, d.id as u32))?;
+            issue(fx, fx_of(d, Op::PowerOn, Class::Reversible), || s.ops.power_on(d.id as u32))?;
         }
         self.slot(d)?.refs[d.id as usize] = refs + 1;
         Ok(())
     }
 
     /// Drop a reference; the last one powers the domain off.
-    pub fn off(&mut self, bus: &mut dyn Bus, fx: &mut dyn EffectSink, d: Pd) -> Result<()> {
+    pub fn off(&mut self, fx: &mut dyn EffectSink, d: Pd) -> Result<()> {
         let refs = self.refs(d);
         if refs == 0 {
             return Err(Error::Unbalanced);
         }
         if refs == 1 {
             let s = self.slot(d)?;
-            issue(fx, fx_of(d, Op::PowerOff, Class::Safe), || s.ops.power_off(bus, d.id as u32))?;
+            issue(fx, fx_of(d, Op::PowerOff, Class::Safe), || s.ops.power_off(d.id as u32))?;
         }
         self.slot(d)?.refs[d.id as usize] = refs - 1;
         Ok(())
     }
 
-    pub fn is_on(&mut self, bus: &mut dyn Bus, d: Pd) -> Result<bool> {
-        self.slot(d)?.ops.is_on(bus, d.id as u32)
+    pub fn is_on(&mut self, d: Pd) -> Result<bool> {
+        self.slot(d)?.ops.is_on(d.id as u32)
     }
 }
 

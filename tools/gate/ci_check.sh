@@ -14500,6 +14500,11 @@ host_job host_canary_row "board: field falls to a literal canary" board-tests bo
     the_vf2_console_takes_its_stride_from_the_node
 host_job host_canary_row "soc: bind skips the pin state canary" soc-tests bind-skip-pinctrl-canary \
     bind_applies_the_default_pin_state_after_the_resets
+# A provider owns its register window and reaches nothing past it: the model
+# window panics on an access past the block's `reg` size. window-escape-canary
+# addresses the system clock controller's registers past its window.
+host_job host_canary_row "soc: provider leaves its window canary" soc-tests window-escape-canary \
+    providers_stay_in_their_windows
 host_job host_canary_row "cfi: missing landing pad canary" cfi-tests pad-canary \
     entry_asm_has_a_pad_at_every_global_entry
 host_job host_canary_row "cfi: key mix canary" cfi-tests key-canary \

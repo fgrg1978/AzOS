@@ -73,7 +73,8 @@
 //! (T2-651) prints the last row as `01` again, an evident typo.
 
 use crate::pinctrl::{Bias, Conf, PinctrlOps};
-use crate::{Bus, Error, Result};
+use crate::{Error, Open, Result};
+use azos_drvkit::Mmio;
 
 pub const SYS_IOMUX_COMPATIBLE: &str = "starfive,jh7110-sys-pinctrl";
 pub const AON_IOMUX_COMPATIBLE: &str = "starfive,jh7110-aon-pinctrl";
@@ -119,7 +120,7 @@ impl Fld {
 /// The pad-configuration fields a pad has.
 #[derive(Clone, Copy)]
 struct Pad {
-    off: u64,
+    off: usize,
     ie: Option<Fld>,
     ds: Option<Fld>,
     pu: Option<Fld>,
@@ -143,17 +144,17 @@ const NONE: Pad = Pad { off: 0, ie: None, ds: None, pu: None, pd: None, smt: Non
 struct Layout {
     doen: Fld,
     doen_max: u32,
-    dout_off: u64,
+    dout_off: usize,
     dout: Fld,
     dout_max: u32,
-    sig_in_off: u64,
+    sig_in_off: usize,
     sig_in: Fld,
     gpi_max: u32,
     /// First muxable pin and how many.
     mux_first: u32,
     mux_count: u32,
     /// Register of pin 0 of the pad-configuration bank.
-    pad_base: u64,
+    pad_base: usize,
     /// `(pin, register offset, shift, width)` of the function selects.
     func_sel: &'static [(u32, u16, u8, u8)],
 }
@@ -252,35 +253,37 @@ const SYS_FUNC_SEL: &[(u32, u16, u8, u8)] = &[
 ];
 
 /// The JH7110 pad controller of one block.
-pub struct Jh7110Iomux {
-    base: u64,
+pub struct Jh7110Iomux<M> {
+    win: M,
     block: Block,
 }
 
-impl Jh7110Iomux {
-    /// The SYS block whose registers start at `base` (`0x1304_0000`).
-    pub const fn sys(base: u64) -> Self {
-        Jh7110Iomux { base, block: Block::Sys }
+impl<M: Mmio> Jh7110Iomux<M> {
+    /// The SYS block whose registers start at the window's base (`0x1304_0000`).
+    pub const fn sys(win: M) -> Self {
+        Jh7110Iomux { win, block: Block::Sys }
     }
 
-    /// The AON block whose registers start at `base` (`0x1702_0000`).
-    pub const fn aon(base: u64) -> Self {
-        Jh7110Iomux { base, block: Block::Aon }
+    /// The AON block whose registers start at the window's base (`0x1702_0000`).
+    pub const fn aon(win: M) -> Self {
+        Jh7110Iomux { win, block: Block::Aon }
     }
 
-    /// From `node`: the pad controller its `compatible` names, at its `reg`.
-    pub fn from_dt(fdt: &crate::Fdt<'_>, node: crate::NodeId) -> Option<Self> {
+    /// From `node`: the pad controller its `compatible` names, over the window
+    /// `open` gives for its `reg`.
+    pub fn from_dt(fdt: &crate::Fdt<'_>, node: crate::NodeId, open: &mut impl Open<M>) -> Option<Self> {
         if !fdt.is_available(node) {
             return None;
         }
-        let (base, _) = fdt.reg(node)?;
-        if fdt.is_compatible(node, SYS_IOMUX_COMPATIBLE) {
-            Some(Self::sys(base))
+        let make: fn(M) -> Self = if fdt.is_compatible(node, SYS_IOMUX_COMPATIBLE) {
+            Self::sys
         } else if fdt.is_compatible(node, AON_IOMUX_COMPATIBLE) {
-            Some(Self::aon(base))
+            Self::aon
         } else {
-            None
-        }
+            return None;
+        };
+        let (base, size) = fdt.reg(node)?;
+        open.open(base, size).map(make)
     }
 
     fn layout(&self) -> &'static Layout {
@@ -290,15 +293,14 @@ impl Jh7110Iomux {
         }
     }
 
-    fn rmw(&self, bus: &mut dyn Bus, addr: u64, f: Fld, val: u32) {
-        let a = self.base + addr;
-        let v = bus.read32(a);
-        bus.write32(a, (v & !f.mask()) | ((val << f.shift) & f.mask()));
+    fn rmw(&self, a: usize, f: Fld, val: u32) {
+        let v = self.win.read32(a);
+        self.win.write32(a, (v & !f.mask()) | ((val << f.shift) & f.mask()));
     }
 
     /// The byte lane of entry `i` (four per register) of a bank at `off`.
-    fn lane(off: u64, i: u32, f: Fld) -> (u64, Fld) {
-        (off + 4 * (i / 4) as u64, Fld { shift: 8 * (i % 4) + f.shift, width: f.width })
+    fn lane(off: usize, i: u32, f: Fld) -> (usize, Fld) {
+        (off + 4 * (i / 4) as usize, Fld { shift: 8 * (i % 4) + f.shift, width: f.width })
     }
 
     /// The pad-configuration register layout of `pin`, `Unsupported` for a
@@ -306,7 +308,7 @@ impl Jh7110Iomux {
     /// TRM does not name.
     fn pad(&self, pin: u32) -> Result<Pad> {
         let l = self.layout();
-        let at = |p: Pad| Pad { off: l.pad_base + 4 * pin as u64, ..p };
+        let at = |p: Pad| Pad { off: l.pad_base + 4 * pin as usize, ..p };
         match (self.block, pin) {
             (Block::Sys, 0..=74) | (Block::Sys, 89..=94) => Ok(at(FULL)),
             (Block::Sys, 75..=88) => Err(Error::Unsupported),
@@ -321,7 +323,7 @@ impl Jh7110Iomux {
 
     /// Route a muxable pin: output data (unless input-only), input mapping
     /// (unless output-only), output enable.
-    fn gpiomux(&self, bus: &mut dyn Bus, word: u32) -> Result<()> {
+    fn gpiomux(&self, word: u32) -> Result<()> {
         let l = self.layout();
         let pin = word & 0xff;
         let dout = (word >> 8) & 0xff;
@@ -340,43 +342,43 @@ impl Jh7110Iomux {
         let n = pin - l.mux_first;
         if dout != DOUT_NONE {
             let (a, f) = Self::lane(l.dout_off, n, l.dout);
-            self.rmw(bus, a, f, dout);
+            self.rmw(a, f, dout);
         }
         if gpi != GPI_NONE {
             let (a, f) = Self::lane(l.sig_in_off, gpi, l.sig_in);
-            self.rmw(bus, a, f, n + 2);
+            self.rmw(a, f, n + 2);
         }
         let (a, f) = Self::lane(0, n, l.doen);
-        self.rmw(bus, a, f, doen);
+        self.rmw(a, f, doen);
         Ok(())
     }
 
-    fn funcsel(&self, bus: &mut dyn Bus, word: u32) -> Result<()> {
+    fn funcsel(&self, word: u32) -> Result<()> {
         let pin = word & 0xff;
         let func = (word >> 8) & 0xff;
         let &(_, off, shift, width) = self.layout().func_sel.iter().find(|e| e.0 == pin).ok_or(Error::BadSpec)?;
         if func > 3 {
             return Err(Error::BadSpec);
         }
-        self.rmw(bus, off as u64, Fld { shift: shift as u32, width: width as u32 }, func);
+        self.rmw(off as usize, Fld { shift: shift as u32, width: width as u32 }, func);
         Ok(())
     }
 }
 
-impl PinctrlOps for Jh7110Iomux {
+impl<M: Mmio> PinctrlOps for Jh7110Iomux<M> {
     fn pin_of(&self, word: u32) -> u32 {
         word & 0xff
     }
 
-    fn set_mux(&mut self, bus: &mut dyn Bus, word: u32) -> Result<()> {
+    fn set_mux(&mut self, word: u32) -> Result<()> {
         if word & FUNCSEL != 0 {
-            self.funcsel(bus, word)
+            self.funcsel(word)
         } else {
-            self.gpiomux(bus, word)
+            self.gpiomux(word)
         }
     }
 
-    fn set_bias(&mut self, bus: &mut dyn Bus, pin: u32, bias: Bias) -> Result<()> {
+    fn set_bias(&mut self, pin: u32, bias: Bias) -> Result<()> {
         let p = self.pad(pin)?;
         let (pu, pd) = p.pu.zip(p.pd).ok_or(Error::Unsupported)?;
         let (up, down) = match bias {
@@ -387,13 +389,13 @@ impl PinctrlOps for Jh7110Iomux {
         };
         // One read-modify-write of the whole register: the pad is never
         // seen with both pulls on.
-        let a = self.base + p.off;
-        let v = bus.read32(a);
-        bus.write32(a, (v & !(pu.mask() | pd.mask())) | up << pu.shift | down << pd.shift);
+        let a = p.off;
+        let v = self.win.read32(a);
+        self.win.write32(a, (v & !(pu.mask() | pd.mask())) | up << pu.shift | down << pd.shift);
         Ok(())
     }
 
-    fn set_conf(&mut self, bus: &mut dyn Bus, pin: u32, conf: Conf) -> Result<()> {
+    fn set_conf(&mut self, pin: u32, conf: Conf) -> Result<()> {
         let p = self.pad(pin)?;
         match conf {
             Conf::DriveStrength(ma) => {
@@ -404,10 +406,10 @@ impl PinctrlOps for Jh7110Iomux {
                     12 => 3,
                     _ => return Err(Error::BadSpec),
                 };
-                self.rmw(bus, p.off, p.ds.ok_or(Error::Unsupported)?, code);
+                self.rmw(p.off, p.ds.ok_or(Error::Unsupported)?, code);
             }
-            Conf::InputEnable(on) => self.rmw(bus, p.off, p.ie.ok_or(Error::Unsupported)?, on as u32),
-            Conf::Schmitt(on) => self.rmw(bus, p.off, p.smt.ok_or(Error::Unsupported)?, on as u32),
+            Conf::InputEnable(on) => self.rmw(p.off, p.ie.ok_or(Error::Unsupported)?, on as u32),
+            Conf::Schmitt(on) => self.rmw(p.off, p.smt.ok_or(Error::Unsupported)?, on as u32),
         }
         Ok(())
     }

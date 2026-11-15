@@ -13,11 +13,12 @@ the StarFive JH7110 (VisionFive 2) system clock and reset controller, its PLLs, 
 management unit, and the SpacemiT K1 CPU cluster clocks (PLL tree included) and P1
 PMIC bucks (regulators over an I2C transport, not MMIO). Every clock, reset, rail, pin-mux and power-domain change is
 committed to an effect sink before the register write. no_std, no allocator,
-register access through one `Bus` trait, host-tested via tests/host/soc-tests.
+register windows owned by the providers (azos_drvkit::Mmio), host-tested via tests/host/soc-tests.
 """
 
 [dependencies]
 azos_devif = { workspace = true }
+azos_drvkit = { workspace = true }
 
 [features]
 # Gate canary only: every manager does the register write first and commits
@@ -28,3 +29,8 @@ effect-after-write-canary = []
 # Bind canary only: `bind::bind` leaves out the pin state. The row that says
 # the `default` state is applied after the resets must fail with this on.
 bind-skip-pinctrl-canary = []
+
+# Window canary only: the system clock controller addresses its registers past
+# the end of its own window. The row that holds every provider to its window
+# must fail with this on.
+window-escape-canary = []

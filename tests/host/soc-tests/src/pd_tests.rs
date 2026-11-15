@@ -52,9 +52,9 @@ macro_rules! rig {
         let $blob = board();
         let $fdt = Fdt::parse(&$blob).unwrap();
         let $log = Log::new();
-        let mut $bus = TraceBus::new(&$log).hook(sequencer($fail));
+        let $bus = TraceBus::new(&$log).hook(sequencer($fail));
         let mut $fx = Sink::new(&$log);
-        let mut pmu = Jh7110Pmu::from_dt(&$fdt, $fdt.by_phandle(PMU).unwrap()).unwrap();
+        let mut pmu = Jh7110Pmu::from_dt(&$fdt, $fdt.by_phandle(PMU).unwrap(), &mut $bus.windows()).unwrap();
         let mut $pds = PowerDomains::new();
         $pds.add($fdt.by_phandle(PMU).unwrap(), &mut pmu).unwrap();
         let $u = uart(&$fdt);
@@ -67,7 +67,7 @@ fn the_gpu_domain_comes_from_the_consumer_and_powers_on_with_the_pmu_sequence() 
     let d = pds.get(&fdt, u, Sel::Name("gpu")).unwrap();
     assert_eq!(d, Pd { prov: 0, id: 2 });
     assert_eq!(pds.get(&fdt, u, Sel::Index(0)).unwrap(), d);
-    pds.on(&mut bus, &mut fx, d).unwrap();
+    pds.on(&mut fx, d).unwrap();
     assert_eq!(
         log.all(),
         [
@@ -81,16 +81,16 @@ fn the_gpu_domain_comes_from_the_consumer_and_powers_on_with_the_pmu_sequence() 
             Ev::W(INT, 0x1),
         ]
     );
-    assert!(pds.is_on(&mut bus, d).unwrap());
+    assert!(pds.is_on(d).unwrap());
 }
 
 #[test]
 fn powering_off_uses_the_disable_words_and_the_turn_off_register() {
     rig!(blob, fdt, log, bus, fx, pds, u, 0);
     let d = pds.get(&fdt, u, Sel::Index(0)).unwrap();
-    pds.on(&mut bus, &mut fx, d).unwrap();
+    pds.on(&mut fx, d).unwrap();
     log.clear();
-    pds.off(&mut bus, &mut fx, d).unwrap();
+    pds.off(&mut fx, d).unwrap();
     assert_eq!(
         log.all(),
         [
@@ -104,32 +104,32 @@ fn powering_off_uses_the_disable_words_and_the_turn_off_register() {
             Ev::W(INT, 0x1),
         ]
     );
-    assert!(!pds.is_on(&mut bus, d).unwrap());
+    assert!(!pds.is_on(d).unwrap());
 }
 
 #[test]
 fn users_are_counted_the_first_powers_on_and_the_last_powers_off() {
     rig!(blob, fdt, log, bus, fx, pds, u, 0);
     let d = pds.get(&fdt, u, Sel::Index(0)).unwrap();
-    pds.on(&mut bus, &mut fx, d).unwrap();
+    pds.on(&mut fx, d).unwrap();
     log.clear();
-    pds.on(&mut bus, &mut fx, d).unwrap();
+    pds.on(&mut fx, d).unwrap();
     assert!(log.all().is_empty());
     assert_eq!(pds.refs(d), 2);
-    pds.off(&mut bus, &mut fx, d).unwrap();
+    pds.off(&mut fx, d).unwrap();
     assert!(log.all().is_empty());
     assert_eq!(pds.refs(d), 1);
-    pds.off(&mut bus, &mut fx, d).unwrap();
+    pds.off(&mut fx, d).unwrap();
     assert_eq!(log.writes().iter().filter(|(a, _)| *a == TURN_OFF).count(), 1);
-    assert_eq!(pds.off(&mut bus, &mut fx, d), Err(Error::Unbalanced));
+    assert_eq!(pds.off(&mut fx, d), Err(Error::Unbalanced));
 }
 
 #[test]
 fn a_domain_already_in_the_wanted_state_is_not_touched() {
     rig!(blob, fdt, log, bus, fx, pds, u, 0);
-    bus.regs.insert(CURR, 0x4);
+    bus.set(CURR, 0x4);
     let d = pds.get(&fdt, u, Sel::Index(0)).unwrap();
-    pds.on(&mut bus, &mut fx, d).unwrap();
+    pds.on(&mut fx, d).unwrap();
     assert!(log.writes().is_empty());
     assert_eq!(pds.refs(d), 1);
 }
@@ -138,7 +138,7 @@ fn a_domain_already_in_the_wanted_state_is_not_touched() {
 fn a_sequencer_failure_is_reported_and_not_counted() {
     rig!(blob, fdt, log, bus, fx, pds, u, 0x4);
     let d = pds.get(&fdt, u, Sel::Index(0)).unwrap();
-    assert_eq!(pds.on(&mut bus, &mut fx, d), Err(Error::Hardware));
+    assert_eq!(pds.on(&mut fx, d), Err(Error::Hardware));
     assert_eq!(pds.refs(d), 0);
     // The failure bit was acknowledged.
     assert_eq!(log.writes().last(), Some(&(INT, 0x4)));
@@ -149,13 +149,13 @@ fn a_sequencer_that_never_answers_times_out() {
     let blob = board();
     let fdt = Fdt::parse(&blob).unwrap();
     let log = Log::new();
-    let mut bus = TraceBus::new(&log);
+    let bus = TraceBus::new(&log);
     let mut fx = Sink::new(&log);
-    let mut pmu = Jh7110Pmu::from_dt(&fdt, fdt.by_phandle(PMU).unwrap()).unwrap();
+    let mut pmu = Jh7110Pmu::from_dt(&fdt, fdt.by_phandle(PMU).unwrap(), &mut bus.windows()).unwrap();
     let mut pds = PowerDomains::new();
     pds.add(fdt.by_phandle(PMU).unwrap(), &mut pmu).unwrap();
     let d = pds.get(&fdt, uart(&fdt), Sel::Index(0)).unwrap();
-    assert_eq!(pds.on(&mut bus, &mut fx, d), Err(Error::Timeout));
+    assert_eq!(pds.on(&mut fx, d), Err(Error::Timeout));
     assert_eq!(log.reads().iter().filter(|a| **a == INT).count(), POLL_BUDGET as usize);
     assert_eq!(pds.refs(d), 0);
 }
@@ -166,22 +166,22 @@ fn refusals_and_bad_domains() {
     let _ = &mut fx;
     let d = pds.get(&fdt, u, Sel::Index(0)).unwrap();
     let mut deny = Sink::new(&log).refusing(|_| true);
-    assert_eq!(pds.on(&mut bus, &mut deny, d), Err(Error::Refused(77)));
+    assert_eq!(pds.on(&mut deny, d), Err(Error::Refused(77)));
     assert!(log.all().is_empty());
     assert_eq!(pds.refs(d), 0);
     // Seven domains: 0..=6.
-    assert_eq!(pds.on(&mut bus, &mut deny, Pd { prov: 0, id: 9 }), Err(Error::BadSpec));
+    assert_eq!(pds.on(&mut deny, Pd { prov: 0, id: 9 }), Err(Error::BadSpec));
     assert_eq!(pds.get(&fdt, u, Sel::Name("nope")).unwrap_err(), Error::NotFound);
-    assert!(Jh7110Pmu::from_dt(&fdt, fdt.by_phandle(SYSCRG).unwrap()).is_none());
+    assert!(Jh7110Pmu::from_dt(&fdt, fdt.by_phandle(SYSCRG).unwrap(), &mut scratch()).is_none());
 }
 
 #[test]
 fn powering_off_is_never_refused() {
     rig!(blob, fdt, log, bus, fx, pds, u, 0);
     let d = pds.get(&fdt, u, Sel::Index(0)).unwrap();
-    pds.on(&mut bus, &mut fx, d).unwrap();
+    pds.on(&mut fx, d).unwrap();
     log.clear();
     let mut deny = Sink::new(&log).refusing(|_| true);
-    pds.off(&mut bus, &mut deny, d).unwrap();
+    pds.off(&mut deny, d).unwrap();
     assert!(log.writes().contains(&(TURN_OFF, 0x4)));
 }

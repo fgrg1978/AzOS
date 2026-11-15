@@ -25,7 +25,8 @@
 //! kernel only reads them, so the model has no `set_rate`.
 
 use crate::clk::{ClockOps, Parent};
-use crate::{Bus, Error, Result};
+use crate::{Error, Open, Result};
+use azos_drvkit::Mmio;
 
 pub const PLL_COMPATIBLE: &str = "starfive,jh7110-pll";
 
@@ -44,15 +45,15 @@ const PREDIV_MASK: u32 = 0x3f;
 /// Where one PLL's fields sit (offsets from the syscon base).
 struct Layout {
     /// The word with `dacpd` and `dsmpd`, and their bits.
-    dsm: u64,
+    dsm: usize,
     dacpd: u32,
     dsmpd: u32,
     /// The word with `fbdiv`, and the field's shift (12 bits wide).
-    fbdiv: u64,
+    fbdiv: usize,
     fbdiv_shift: u32,
     /// The word with `frac`, `pd` and `postdiv1`.
-    frac: u64,
-    prediv: u64,
+    frac: usize,
+    prediv: usize,
 }
 
 const FBDIV_MASK: u32 = 0xfff;
@@ -63,30 +64,25 @@ const LAYOUT: [Layout; PLLS as usize] = [
     Layout { dsm: 0x2c, dacpd: 15, dsmpd: 16, fbdiv: 0x2c, fbdiv_shift: 17, frac: 0x30, prediv: 0x34 },
 ];
 
-/// The PLL register model of the syscon at `base`.
-pub struct Jh7110Pll {
-    base: u64,
-    size: u64,
+/// The PLL register model of the syscon behind `win`.
+pub struct Jh7110Pll<M> {
+    win: M,
 }
 
-impl Jh7110Pll {
-    /// The PLLs whose registers start at `base`, a window of `size` bytes.
-    pub const fn new(base: u64, size: u64) -> Self {
-        Jh7110Pll { base, size }
+impl<M: Mmio> Jh7110Pll<M> {
+    /// The PLLs whose registers start at the window's base.
+    pub const fn new(win: M) -> Self {
+        Jh7110Pll { win }
     }
 
-    /// From a `starfive,jh7110-pll` node: its parent's `reg`.
-    pub fn from_dt(fdt: &crate::Fdt<'_>, node: crate::NodeId) -> Option<Self> {
+    /// From a `starfive,jh7110-pll` node: the window of its parent's `reg`.
+    pub fn from_dt(fdt: &crate::Fdt<'_>, node: crate::NodeId, open: &mut impl Open<M>) -> Option<Self> {
         if !fdt.is_available(node) || !fdt.is_compatible(node, PLL_COMPATIBLE) {
             return None;
         }
         let parent = fdt.ancestors(node)?.parent()?;
-        fdt.reg(parent).map(|(base, size)| Jh7110Pll::new(base, size))
-    }
-
-    /// The register window the model reads (the syscon's).
-    pub const fn window(&self) -> (u64, u64) {
-        (self.base, self.size)
+        let (base, size) = fdt.reg(parent)?;
+        open.open(base, size).map(Jh7110Pll::new)
     }
 
     fn layout(id: u32) -> Result<&'static Layout> {
@@ -94,7 +90,7 @@ impl Jh7110Pll {
     }
 }
 
-impl ClockOps for Jh7110Pll {
+impl<M: Mmio> ClockOps for Jh7110Pll<M> {
     fn count(&self) -> u32 {
         PLLS
     }
@@ -103,7 +99,7 @@ impl ClockOps for Jh7110Pll {
         INPUTS
     }
 
-    fn parent(&mut self, _: &mut dyn Bus, id: u32) -> Result<Parent> {
+    fn parent(&mut self, id: u32) -> Result<Parent> {
         Self::layout(id)?;
         Ok(Parent::Input(0))
     }
@@ -113,34 +109,34 @@ impl ClockOps for Jh7110Pll {
         false
     }
 
-    fn enable(&mut self, _: &mut dyn Bus, _: u32) -> Result<()> {
+    fn enable(&mut self, _: u32) -> Result<()> {
         Err(Error::Unsupported)
     }
 
-    fn disable(&mut self, _: &mut dyn Bus, _: u32) -> Result<()> {
+    fn disable(&mut self, _: u32) -> Result<()> {
         Err(Error::Unsupported)
     }
 
-    fn is_enabled(&mut self, bus: &mut dyn Bus, id: u32) -> Result<bool> {
+    fn is_enabled(&mut self, id: u32) -> Result<bool> {
         let l = Self::layout(id)?;
-        Ok(bus.read32(self.base + l.frac) & PD == 0)
+        Ok(self.win.read32(l.frac) & PD == 0)
     }
 
-    fn rate(&mut self, bus: &mut dyn Bus, id: u32, parent_rate: u64) -> Result<u64> {
+    fn rate(&mut self, id: u32, parent_rate: u64) -> Result<u64> {
         let l = Self::layout(id)?;
-        let fw = bus.read32(self.base + l.frac);
+        let fw = self.win.read32(l.frac);
         // A powered-down PLL is a stopped clock.
         if fw & PD != 0 {
             return Ok(0);
         }
-        let dsm = bus.read32(self.base + l.dsm);
-        let fbdiv = (bus.read32(self.base + l.fbdiv) >> l.fbdiv_shift) & FBDIV_MASK;
+        let dsm = self.win.read32(l.dsm);
+        let fbdiv = (self.win.read32(l.fbdiv) >> l.fbdiv_shift) & FBDIV_MASK;
         let frac = match ((dsm >> l.dacpd) & 1, (dsm >> l.dsmpd) & 1) {
             (1, 1) => 0,
             (0, 0) => fw & FRAC_MASK,
             _ => return Err(Error::Hardware),
         };
-        let prediv = bus.read32(self.base + l.prediv) & PREDIV_MASK;
+        let prediv = self.win.read32(l.prediv) & PREDIV_MASK;
         if prediv == 0 {
             // M is 1..63: 0 is a state the formula has no rate for.
             return Err(Error::Hardware);
@@ -153,7 +149,7 @@ impl ClockOps for Jh7110Pll {
         Ok((parent_rate as u128 * mult / div) as u64)
     }
 
-    fn set_rate(&mut self, _: &mut dyn Bus, id: u32, _: u64, _: u64) -> Result<u64> {
+    fn set_rate(&mut self, id: u32, _: u64, _: u64) -> Result<u64> {
         Self::layout(id)?;
         Err(Error::Unsupported)
     }

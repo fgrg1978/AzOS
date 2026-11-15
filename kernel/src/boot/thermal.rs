@@ -466,13 +466,13 @@ struct LockedClocks;
 #[cfg(all(feature = "soc-k1", feature = "spacemit"))]
 impl azos_thermal::k1_soc::K1Clocks for LockedClocks {
     fn rate(&mut self, clk: azos_soc::clk::Clk) -> Result<u64, azos_soc::Error> {
-        super::soc::with(|_fdt, soc, bus, _fx| soc.clocks.rate(bus, clk)).unwrap_or(Err(azos_soc::Error::NoProvider))
+        super::soc::with(|_fdt, soc, _fx| soc.clocks.rate(clk)).unwrap_or(Err(azos_soc::Error::NoProvider))
     }
     fn round_rate(&mut self, clk: azos_soc::clk::Clk, hz: u64) -> Result<u64, azos_soc::Error> {
-        super::soc::with(|_fdt, soc, bus, _fx| soc.clocks.round_rate(bus, clk, hz)).unwrap_or(Err(azos_soc::Error::NoProvider))
+        super::soc::with(|_fdt, soc, _fx| soc.clocks.round_rate(clk, hz)).unwrap_or(Err(azos_soc::Error::NoProvider))
     }
     fn set_rate(&mut self, clk: azos_soc::clk::Clk, hz: u64) -> Result<u64, azos_soc::Error> {
-        super::soc::with(|_fdt, soc, bus, fx| soc.clocks.set_rate(bus, fx, clk, hz)).unwrap_or(Err(azos_soc::Error::NoProvider))
+        super::soc::with(|_fdt, soc, fx| soc.clocks.set_rate(fx, clk, hz)).unwrap_or(Err(azos_soc::Error::NoProvider))
     }
 }
 
@@ -788,9 +788,9 @@ fn board_runtime(
         let sensed = false;
         // The cluster clock and the rate it runs at: the ceiling the unmoved
         // supply carries, and the OPP the heat restores.
-        let clock = super::soc::with(|fdt, soc, bus, _fx| {
+        let clock = super::soc::with(|fdt, soc, _fx| {
             let clk = azos_thermal::soc::cpu_clock(fdt, &soc.clocks)?;
-            let khz = u32::try_from(soc.clocks.rate(bus, clk).ok()? / 1000).ok()?;
+            let khz = u32::try_from(soc.clocks.rate(clk).ok()? / 1000).ok()?;
             Some((clk, khz))
         })
         .flatten();
@@ -880,11 +880,11 @@ fn k1_plan(dtb_ptr: usize, model: &azos_energy::EnergyModel) -> Option<(azos_the
             "[THERMAL] k1: no energy model (the tree gives no usable one and the topology no rows): no cluster to move, the sensor still guards the critical trip"
         );
     }
-    super::soc::with(|fdt, soc, bus, _fx| {
+    super::soc::with(|fdt, soc, _fx| {
         let plan = azos_thermal::k1_soc::k1_plan(fdt, &energy, model, &soc.clocks, &soc.regulators);
         let mut boot = [None; azos_thermal::k1::MAX_K1_DOMAINS];
         for (d, w) in plan.wires.iter().enumerate() {
-            boot[d] = w.and_then(|w| soc.clocks.rate(bus, w.clk).ok()).and_then(|hz| u32::try_from(hz / 1000).ok());
+            boot[d] = w.and_then(|w| soc.clocks.rate(w.clk).ok()).and_then(|hz| u32::try_from(hz / 1000).ok());
         }
         if plan.left_out != 0 {
             azos_drv_sys::kwarn!(
@@ -970,8 +970,8 @@ fn tick_board(st: &mut State, model: &azos_energy::EnergyModel, now: u64, inp: &
             #[cfg(feature = "thermal")]
             let sensor = ClassSensors { base: SFCTEMP_INSTANCE.load(core::sync::atomic::Ordering::Acquire) };
             match *clock {
-                Some((clk, ceiling_khz)) => super::soc::with(|_fdt, soc, bus, fx| {
-                    let clock = azos_thermal::soc::SocCpuClock { tree: &mut soc.clocks, bus, fx, clk, ceiling_khz };
+                Some((clk, ceiling_khz)) => super::soc::with(|_fdt, soc, fx| {
+                    let clock = azos_thermal::soc::SocCpuClock { tree: &mut soc.clocks, fx, clk, ceiling_khz };
                     #[cfg(feature = "thermal")]
                     let settled = tick_with(rt, fans, &mut Joined { sensor, actuator: azos_thermal::jh7110::Cluster(clock) }, model, now, inp);
                     #[cfg(not(feature = "thermal"))]

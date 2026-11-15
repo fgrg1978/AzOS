@@ -39,9 +39,10 @@
 use crate::kprintln;
 use alloc::boxed::Box;
 use azos_actuation::effect_gate as gate;
+use azos_drvkit::Window;
 use azos_soc::boot::{Families, Soc, Storage};
 use azos_soc::regulator::Io;
-use azos_soc::{effect, Bus, Effect, EffectSink, Fdt, Refused};
+use azos_soc::{effect, Effect, EffectSink, Fdt, Refused};
 
 // The numbers the gate reserves are the ones the frameworks put on the wire.
 const _: () = {
@@ -54,22 +55,6 @@ const _: () = {
 
 /// The largest device tree the kernel reads (`azos_dtb`'s own bound).
 const MAX_DTB: usize = 4 * 1024 * 1024;
-
-/// Register access at a physical address. The provider windows are mapped
-/// 1:1 by [`install`], as every device window is.
-struct Mmio;
-
-impl Bus for Mmio {
-    fn read32(&mut self, addr: u64) -> u32 {
-        // SAFETY: `addr` is inside a provider window `install` mapped as
-        // device memory; the providers keep their offsets word-aligned.
-        unsafe { azos_arch_api::mmio::read32(addr as usize) }
-    }
-    fn write32(&mut self, addr: u64, val: u32) {
-        // SAFETY: as `read32`.
-        unsafe { azos_arch_api::mmio::write32(addr as usize, val) }
-    }
-}
 
 /// The managers' effect sink: the write-ahead gate, on behalf of the kernel
 /// (task 0). Also the sink of the K1's rail steps, which are made outside the
@@ -124,11 +109,16 @@ pub(crate) fn install(dtb_ptr: usize) {
         azos_drv_sys::kwarn!("[SOC] the device tree is not readable: no frameworks");
         return;
     };
-    let storage: &'static mut Storage = Box::leak(Box::new(Storage::new()));
-    storage.scan(&fdt, Families { jh7110: cfg!(feature = "soc-jh7110"), k1: cfg!(feature = "soc-k1") });
+    let storage: &'static mut Storage<Window> = Box::leak(Box::new(Storage::new()));
     // A provider whose window is not mapped is dropped: reading its registers
     // would be a kernel fault.
-    let win = storage.map_windows(&fdt, |base, size| crate::boot::map_mmio_region(base as usize, size as usize));
+    let win = storage.scan(&fdt, Families { jh7110: cfg!(feature = "soc-jh7110"), k1: cfg!(feature = "soc-k1") }, |base, size| {
+        crate::boot::map_mmio_region(base as usize, size as usize).then(|| {
+            // SAFETY: the block is mapped as device memory, 1:1, just above;
+            // the providers keep their offsets inside it, word-aligned.
+            unsafe { Window::new(base as usize) }
+        })
+    });
     if win.failed != 0 {
         azos_drv_sys::kwarn!("[SOC] {} register window(s) not mapped: their providers are not used", win.failed);
     }
@@ -144,7 +134,7 @@ pub(crate) fn install(dtb_ptr: usize) {
     let i2c: Option<&mut dyn azos_soc::I2cMasters> = Some(&mut pmic);
     #[cfg(not(all(feature = "spacemit", feature = "soc-k1")))]
     let i2c: Option<&mut dyn azos_soc::I2cMasters> = None;
-    let soc = Soc::build(storage, &fdt, &mut Io { bus: &mut Mmio, i2c }, &mut GateSink);
+    let soc = Soc::build(storage, &fdt, &mut Io { i2c }, &mut GateSink);
     let r = soc.report;
     match r.always_on {
         Ok(n) => kprintln!(
@@ -170,7 +160,7 @@ pub(crate) fn pin_pmic_always_on() {
     let Some(mut st) = SOC.lock().take() else { return };
     if st.soc.report.always_on_pending != 0 {
         let mut pmic = super::hwbus::PmicI2c::new();
-        st.soc.retry_always_on(&mut Io { bus: &mut Mmio, i2c: Some(&mut pmic) }, &mut GateSink);
+        st.soc.retry_always_on(&mut Io { i2c: Some(&mut pmic) }, &mut GateSink);
         let r = st.soc.report;
         match r.always_on {
             Ok(n) => kprintln!("[SOC] always-on={} always-on-pending={} (PMIC rails pinned)", n, r.always_on_pending),
@@ -181,15 +171,15 @@ pub(crate) fn pin_pmic_always_on() {
     *SOC.lock() = Some(st);
 }
 
-/// Run `f` on the managers, the device tree, the register bus and the effect
-/// sink, under the lock. `None` before [`install`] or when it found no tree.
+/// Run `f` on the managers, the device tree and the effect sink, under the
+/// lock. `None` before [`install`] or when it found no tree.
 pub(crate) fn with<R>(
-    f: impl FnOnce(&Fdt<'_>, &mut Soc<'static>, &mut dyn Bus, &mut dyn EffectSink) -> R,
+    f: impl FnOnce(&Fdt<'_>, &mut Soc<'static>, &mut dyn EffectSink) -> R,
 ) -> Option<R> {
     let mut g = SOC.lock();
     let st = g.as_mut()?;
     let fdt = Fdt::parse(st.blob)?;
-    Some(f(&fdt, &mut st.soc, &mut Mmio, &mut GateSink))
+    Some(f(&fdt, &mut st.soc, &mut GateSink))
 }
 
 /// Give the device whose tree node is `node` its power domains, clock rates,
@@ -197,13 +187,13 @@ pub(crate) fn with<R>(
 /// Without frameworks (before [`install`], or no tree) there is nothing to
 /// give and the device binds as it always did.
 pub(crate) fn bind(node: u32) -> Result<azos_soc::bind::Applied, azos_soc::Error> {
-    with(|fdt, soc, bus, fx| azos_soc::bind::bind(soc, fdt, bus, fx, azos_soc::NodeId(node)))
+    with(|fdt, soc, fx| azos_soc::bind::bind(soc, fdt, fx, azos_soc::NodeId(node)))
         .unwrap_or(Ok(azos_soc::bind::Applied::default()))
 }
 
 /// Take back what [`bind`] gave `node`.
 pub(crate) fn unbind(node: u32) -> Result<(), azos_soc::Error> {
-    with(|fdt, soc, bus, fx| azos_soc::bind::unbind(soc, fdt, bus, fx, azos_soc::NodeId(node))).unwrap_or(Ok(()))
+    with(|fdt, soc, fx| azos_soc::bind::unbind(soc, fdt, fx, azos_soc::NodeId(node))).unwrap_or(Ok(()))
 }
 
 /// The report's words, in the order of [`report_words`].
@@ -220,7 +210,7 @@ static TREE: azos_sync::SpinLock<Option<(azos_inspect::NodeId, [azos_inspect::No
 /// What the boot step registered, as the tree's words; `None` before it ran.
 #[cfg(feature = "inspect")]
 fn report_words() -> Option<[u64; REPORT.len()]> {
-    with(|_fdt, soc, _bus, _fx| {
+    with(|_fdt, soc, _fx| {
         let r = soc.report;
         [
             r.clocks, r.resets, r.regulators, r.domains, r.pin_controllers, r.dropped, r.no_transport,

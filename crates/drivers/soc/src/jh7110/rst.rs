@@ -30,7 +30,8 @@
 //! bit).
 
 use crate::reset::ResetOps;
-use crate::{Bus, Error, Result};
+use crate::{Error, Open, Result};
+use azos_drvkit::Mmio;
 
 /// Status polls before a release reports `Timeout`.
 pub const POLL_BUDGET: u32 = 1000;
@@ -43,19 +44,19 @@ pub const STGCRG_COMPATIBLE: &str = "starfive,jh7110-stgcrg";
 /// Banks of a block, at most.
 const BANKS: usize = 4;
 
-pub struct Jh7110Reset {
-    base: u64,
-    assert_off: u64,
-    status_off: u64,
+pub struct Jh7110Reset<M> {
+    win: M,
+    assert_off: usize,
+    status_off: usize,
     /// Bits that are lines, per bank (TRM tables above).
     lines: [u32; BANKS],
 }
 
-impl Jh7110Reset {
+impl<M: Mmio> Jh7110Reset<M> {
     /// SYSCRG: assert bank at 0x2f8, status bank at 0x308, 4 banks.
-    pub const fn sys(base: u64) -> Self {
+    pub const fn sys(win: M) -> Self {
         Jh7110Reset {
-            base,
+            win,
             assert_off: 0x2f8,
             status_off: 0x308,
             lines: [0xacff_ffff, 0xffff_f7ff, 0xffff_ffff, 0x3fff_ffff],
@@ -63,39 +64,41 @@ impl Jh7110Reset {
     }
 
     /// AONCRG: assert 0x38, status 0x3c, 1 bank of 8 lines.
-    pub const fn aon(base: u64) -> Self {
-        Jh7110Reset { base, assert_off: 0x38, status_off: 0x3c, lines: [0xff, 0, 0, 0] }
+    pub const fn aon(win: M) -> Self {
+        Jh7110Reset { win, assert_off: 0x38, status_off: 0x3c, lines: [0xff, 0, 0, 0] }
     }
 
     /// STGCRG: assert 0x74, status 0x78, 1 bank of 23 lines.
-    pub const fn stg(base: u64) -> Self {
-        Jh7110Reset { base, assert_off: 0x74, status_off: 0x78, lines: [0x007f_ffff, 0, 0, 0] }
+    pub const fn stg(win: M) -> Self {
+        Jh7110Reset { win, assert_off: 0x74, status_off: 0x78, lines: [0x007f_ffff, 0, 0, 0] }
     }
 
     /// From `node`: the reset bank of the block its `compatible` names (the
-    /// system, always-on or storage clock-and-reset block), at its `reg`.
-    pub fn from_dt(fdt: &crate::Fdt<'_>, node: crate::NodeId) -> Option<Self> {
+    /// system, always-on or storage clock-and-reset block), over the window
+    /// `open` gives for its `reg`.
+    pub fn from_dt(fdt: &crate::Fdt<'_>, node: crate::NodeId, open: &mut impl Open<M>) -> Option<Self> {
         if !fdt.is_available(node) {
             return None;
         }
-        let (base, _) = fdt.reg(node)?;
-        if fdt.is_compatible(node, super::SYSCRG_COMPATIBLE) {
-            Some(Self::sys(base))
+        let make: fn(M) -> Self = if fdt.is_compatible(node, super::SYSCRG_COMPATIBLE) {
+            Self::sys
         } else if fdt.is_compatible(node, AONCRG_COMPATIBLE) {
-            Some(Self::aon(base))
+            Self::aon
         } else if fdt.is_compatible(node, STGCRG_COMPATIBLE) {
-            Some(Self::stg(base))
+            Self::stg
         } else {
-            None
-        }
+            return None;
+        };
+        let (base, size) = fdt.reg(node)?;
+        open.open(base, size).map(make)
     }
 
-    fn assert_reg(&self, id: u32) -> u64 {
-        self.base + self.assert_off + 4 * (id / 32) as u64
+    fn assert_reg(&self, id: u32) -> usize {
+        self.assert_off + 4 * (id / 32) as usize
     }
 
-    fn status_reg(&self, id: u32) -> u64 {
-        self.base + self.status_off + 4 * (id / 32) as u64
+    fn status_reg(&self, id: u32) -> usize {
+        self.status_off + 4 * (id / 32) as usize
     }
 
     /// The bit of `id` in its bank, if `id` is a line.
@@ -109,7 +112,7 @@ impl Jh7110Reset {
     }
 }
 
-impl ResetOps for Jh7110Reset {
+impl<M: Mmio> ResetOps for Jh7110Reset<M> {
     fn count(&self) -> u32 {
         // One past the highest line.
         self.lines
@@ -120,29 +123,29 @@ impl ResetOps for Jh7110Reset {
             .map_or(0, |(bank, m)| bank as u32 * 32 + (32 - m.leading_zeros()))
     }
 
-    fn assert(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()> {
+    fn assert(&mut self, id: u32) -> Result<()> {
         let bit = self.check(id)?;
         let a = self.assert_reg(id);
-        let v = bus.read32(a);
-        bus.write32(a, v | bit);
+        let v = self.win.read32(a);
+        self.win.write32(a, v | bit);
         Ok(())
     }
 
-    fn deassert(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()> {
+    fn deassert(&mut self, id: u32) -> Result<()> {
         let bit = self.check(id)?;
         let a = self.assert_reg(id);
-        let v = bus.read32(a);
-        bus.write32(a, v & !bit);
+        let v = self.win.read32(a);
+        self.win.write32(a, v & !bit);
         for _ in 0..POLL_BUDGET {
-            if bus.read32(self.status_reg(id)) & bit != 0 {
+            if self.win.read32(self.status_reg(id)) & bit != 0 {
                 return Ok(());
             }
         }
         Err(Error::Timeout)
     }
 
-    fn is_asserted(&mut self, bus: &mut dyn Bus, id: u32) -> Result<bool> {
+    fn is_asserted(&mut self, id: u32) -> Result<bool> {
         let bit = self.check(id)?;
-        Ok(bus.read32(self.status_reg(id)) & bit == 0)
+        Ok(self.win.read32(self.status_reg(id)) & bit == 0)
     }
 }

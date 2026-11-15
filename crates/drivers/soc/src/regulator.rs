@@ -13,7 +13,7 @@
 
 use crate::effect::{self, issue, Class, Effect, EffectSink, Op};
 use crate::fdt::{Fdt, NodeId};
-use crate::{consumer, Bus, Error, I2cMasters, Result};
+use crate::{consumer, Error, I2cMasters, Result};
 
 pub const MAX_REGULATORS: usize = 16;
 
@@ -32,12 +32,10 @@ pub struct Constraints {
     pub always_on: bool,
 }
 
-/// What a rail's registers are reached through: the SoC's 32-bit register
-/// space, and (when the image has a master for it) the serial bus a PMIC
-/// sits on.
+/// What a rail's registers are reached through: the serial bus a PMIC sits
+/// on, when the image has a master for it. A rail the SoC maps in its own
+/// address space would own its window, as the other providers do.
 pub struct Io<'a> {
-    /// Register access in the SoC's address space.
-    pub bus: &'a mut dyn Bus,
     /// The I2C master PMIC rails go through; `None` when the image has none.
     pub i2c: Option<&'a mut dyn I2cMasters>,
 }

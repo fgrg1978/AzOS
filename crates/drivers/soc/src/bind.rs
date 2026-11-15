@@ -56,7 +56,7 @@ use crate::effect::EffectSink;
 use crate::fdt::{cell, Fdt, NodeId};
 use crate::pd::Pd;
 use crate::reset::Rst;
-use crate::{Bus, Error, Result};
+use crate::{Error, Result};
 
 /// Entries one list can hold; a longer list is [`Error::Full`].
 pub const MAX_ENTRIES: usize = 16;
@@ -188,7 +188,6 @@ impl Plan {
 pub fn bind(
     soc: &mut Soc<'_>,
     fdt: &Fdt<'_>,
-    bus: &mut dyn Bus,
     fx: &mut dyn EffectSink,
     node: NodeId,
 ) -> Result<Applied> {
@@ -198,52 +197,52 @@ pub fn bind(
         ..Applied::default()
     };
 
-    a.domains = up(&plan.domains, |d, on| if on { soc.domains.on(bus, fx, d) } else { soc.domains.off(bus, fx, d) })?;
+    a.domains = up(&plan.domains, |d, on| if on { soc.domains.on(fx, d) } else { soc.domains.off(fx, d) })?;
 
     // Rates before the gates open: the clock changes speed while nothing
     // runs from it. Not undone (module doc).
     let mut rates = 0u8;
     let mut r = Ok(());
     for (c, hz) in plan.assigned.items() {
-        r = soc.clocks.set_rate(bus, fx, c, hz).map(|_| ());
+        r = soc.clocks.set_rate(fx, c, hz).map(|_| ());
         if r.is_err() {
             break;
         }
         rates += 1;
     }
     if let Err(e) = r {
-        let _ = down(&plan.domains, |d, _| soc.domains.off(bus, fx, d));
+        let _ = down(&plan.domains, |d, _| soc.domains.off(fx, d));
         return Err(e);
     }
     a.rates = rates;
 
-    match up(&plan.clocks, |c, on| if on { soc.clocks.enable(bus, fx, c) } else { soc.clocks.disable(bus, fx, c) }) {
+    match up(&plan.clocks, |c, on| if on { soc.clocks.enable(fx, c) } else { soc.clocks.disable(fx, c) }) {
         Ok(n) => a.clocks = n,
         Err(e) => {
-            let _ = down(&plan.domains, |d, _| soc.domains.off(bus, fx, d));
+            let _ = down(&plan.domains, |d, _| soc.domains.off(fx, d));
             return Err(e);
         }
     }
 
-    match up(&plan.resets, |r, release| if release { soc.resets.deassert(bus, fx, r) } else { soc.resets.assert(bus, fx, r) }) {
+    match up(&plan.resets, |r, release| if release { soc.resets.deassert(fx, r) } else { soc.resets.assert(fx, r) }) {
         Ok(n) => a.resets = n,
         Err(e) => {
-            let _ = down(&plan.clocks, |c, _| soc.clocks.disable(bus, fx, c));
-            let _ = down(&plan.domains, |d, _| soc.domains.off(bus, fx, d));
+            let _ = down(&plan.clocks, |c, _| soc.clocks.disable(fx, c));
+            let _ = down(&plan.domains, |d, _| soc.domains.off(fx, d));
             return Err(e);
         }
     }
 
     #[cfg(not(feature = "bind-skip-pinctrl-canary"))]
     if plan.default_pins {
-        match soc.pins.select(bus, fx, fdt, node, Sel::Name("default")) {
+        match soc.pins.select(fx, fdt, node, Sel::Name("default")) {
             Ok(()) => a.pins = true,
             // The pad controller is not one the image has a provider for.
             Err(Error::NoProvider) => a.unmodelled += 1,
             Err(e) => {
-                let _ = down(&plan.resets, |r, _| soc.resets.assert(bus, fx, r));
-                let _ = down(&plan.clocks, |c, _| soc.clocks.disable(bus, fx, c));
-                let _ = down(&plan.domains, |d, _| soc.domains.off(bus, fx, d));
+                let _ = down(&plan.resets, |r, _| soc.resets.assert(fx, r));
+                let _ = down(&plan.clocks, |c, _| soc.clocks.disable(fx, c));
+                let _ = down(&plan.domains, |d, _| soc.domains.off(fx, d));
                 return Err(e);
             }
         }
@@ -255,7 +254,6 @@ pub fn bind(
 pub fn unbind(
     soc: &mut Soc<'_>,
     fdt: &Fdt<'_>,
-    bus: &mut dyn Bus,
     fx: &mut dyn EffectSink,
     node: NodeId,
 ) -> Result<()> {
@@ -267,13 +265,13 @@ pub fn unbind(
         }
     };
     if plan.sleep_pins {
-        note(match soc.pins.select(bus, fx, fdt, node, Sel::Name("sleep")) {
+        note(match soc.pins.select(fx, fdt, node, Sel::Name("sleep")) {
             Err(Error::NoProvider) => Ok(()),
             r => r,
         });
     }
-    note(down(&plan.resets, |r, _| soc.resets.assert(bus, fx, r)));
-    note(down(&plan.clocks, |c, _| soc.clocks.disable(bus, fx, c)));
-    note(down(&plan.domains, |d, _| soc.domains.off(bus, fx, d)));
+    note(down(&plan.resets, |r, _| soc.resets.assert(fx, r)));
+    note(down(&plan.clocks, |c, _| soc.clocks.disable(fx, c)));
+    note(down(&plan.domains, |d, _| soc.domains.off(fx, d)));
     first
 }

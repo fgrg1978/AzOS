@@ -7,7 +7,8 @@ use azos_soc::consumer::Sel;
 use azos_soc::effect::{Class, Effect, Op, KIND_PINCTRL};
 use azos_soc::fdt::Fdt;
 use azos_soc::pinctrl::{Bias, Pinctrl, PinctrlOps};
-use azos_soc::{Bus, Error, Result};
+use azos_drvkit::Mmio;
+use azos_soc::{Error, Result};
 
 /// Word layout of this mock pad controller: `xxPPFF..` is pad `PP`
 /// (bits 15:8), function `FF` (bits 7:0). Mux registers at 0x2000 + 4 * pad,
@@ -15,22 +16,23 @@ use azos_soc::{Bus, Error, Result};
 struct Pads {
     fail_mux_after: Option<usize>,
     muxes: usize,
+    win: Win,
 }
 
 impl PinctrlOps for Pads {
     fn pin_of(&self, word: u32) -> u32 {
         (word >> 8) & 0xff
     }
-    fn set_mux(&mut self, bus: &mut dyn Bus, word: u32) -> Result<()> {
+    fn set_mux(&mut self, word: u32) -> Result<()> {
         if self.fail_mux_after.is_some_and(|n| self.muxes >= n) {
             return Err(Error::Hardware);
         }
         self.muxes += 1;
-        bus.write32(0x2000 + 4 * self.pin_of(word) as u64, word & 0xff);
+        self.win.write32(0x2000 + 4 * self.pin_of(word) as usize, word & 0xff);
         Ok(())
     }
-    fn set_bias(&mut self, bus: &mut dyn Bus, pin: u32, bias: Bias) -> Result<()> {
-        bus.write32(0x3000 + 4 * pin as u64, bias as u32);
+    fn set_bias(&mut self, pin: u32, bias: Bias) -> Result<()> {
+        self.win.write32(0x3000 + 4 * pin as usize, bias as u32);
         Ok(())
     }
 }
@@ -47,9 +49,9 @@ macro_rules! rig {
         let $blob = board();
         let $fdt = Fdt::parse(&$blob).unwrap();
         let $log = Log::new();
-        let mut $bus = TraceBus::new(&$log);
+        let $bus = TraceBus::new(&$log);
         let mut $fx = Sink::new(&$log);
-        let mut $pads = Pads { fail_mux_after: None, muxes: 0 };
+        let mut $pads = Pads { fail_mux_after: None, muxes: 0, win: win_at(&$bus, 0) };
         let mut $pc = Pinctrl::new();
         let $u = uart(&$fdt);
     };
@@ -65,7 +67,7 @@ macro_rules! register {
 fn the_default_state_programs_each_group_mux_then_bias_in_tree_order() {
     rig!(blob, fdt, log, bus, fx, pc, u, pads);
     register!(pc, fdt, pads);
-    pc.select(&mut bus, &mut fx, &fdt, u, Sel::Name("default")).unwrap();
+    pc.select(&mut fx, &fdt, u, Sel::Name("default")).unwrap();
     assert_eq!(
         log.all(),
         [
@@ -92,14 +94,14 @@ fn a_configuration_node_may_be_a_group_itself_and_an_empty_state_is_fine() {
     rig!(blob, fdt, log, bus, fx, pc, u, pads);
     register!(pc, fdt, pads);
     // "flat" -> flat-0: pinmux on the node, no bias property: only the mux.
-    pc.select(&mut bus, &mut fx, &fdt, u, Sel::Name("flat")).unwrap();
+    pc.select(&mut fx, &fdt, u, Sel::Name("flat")).unwrap();
     assert_eq!(log.all(), [mux(0x0000_0501), Ev::W(0x2000 + 4 * 5, 0x01)]);
     log.clear();
     // "sleep" -> pinctrl-1 = <>: nothing to do.
-    pc.select(&mut bus, &mut fx, &fdt, u, Sel::Name("sleep")).unwrap();
+    pc.select(&mut fx, &fdt, u, Sel::Name("sleep")).unwrap();
     assert!(log.all().is_empty());
     // Selecting by index is the same state.
-    pc.select(&mut bus, &mut fx, &fdt, u, Sel::Index(2)).unwrap();
+    pc.select(&mut fx, &fdt, u, Sel::Index(2)).unwrap();
     assert_eq!(log.writes(), [(0x2000 + 4 * 5, 0x01)]);
 }
 
@@ -107,9 +109,9 @@ fn a_configuration_node_may_be_a_group_itself_and_an_empty_state_is_fine() {
 fn a_state_that_is_not_there_is_not_found() {
     rig!(blob, fdt, log, bus, fx, pc, u, pads);
     register!(pc, fdt, pads);
-    assert_eq!(pc.select(&mut bus, &mut fx, &fdt, u, Sel::Name("idle")), Err(Error::NotFound));
+    assert_eq!(pc.select(&mut fx, &fdt, u, Sel::Name("idle")), Err(Error::NotFound));
     // Index 7 has no pinctrl-7 property.
-    assert_eq!(pc.select(&mut bus, &mut fx, &fdt, u, Sel::Index(7)), Err(Error::NotFound));
+    assert_eq!(pc.select(&mut fx, &fdt, u, Sel::Index(7)), Err(Error::NotFound));
     assert!(log.all().is_empty());
 }
 
@@ -117,7 +119,7 @@ fn a_state_that_is_not_there_is_not_found() {
 fn without_a_registered_pad_controller_nothing_is_programmed() {
     rig!(blob, fdt, log, bus, fx, pc, u, pads);
     let _ = &mut pads;
-    assert_eq!(pc.select(&mut bus, &mut fx, &fdt, u, Sel::Name("default")), Err(Error::NoProvider));
+    assert_eq!(pc.select(&mut fx, &fdt, u, Sel::Name("default")), Err(Error::NoProvider));
     assert!(log.all().is_empty());
 }
 
@@ -126,7 +128,7 @@ fn a_failure_stops_the_walk_where_it_happened() {
     rig!(blob, fdt, log, bus, fx, pc, u, pads);
     pads.fail_mux_after = Some(1); // the second mux fails
     register!(pc, fdt, pads);
-    assert_eq!(pc.select(&mut bus, &mut fx, &fdt, u, Sel::Name("default")), Err(Error::Hardware));
+    assert_eq!(pc.select(&mut fx, &fdt, u, Sel::Name("default")), Err(Error::Hardware));
     // tx group done (mux + bias); rx group's first mux was recorded and failed.
     assert_eq!(log.writes(), [(0x2000 + 4 * 3, 4), (0x3000 + 4 * 3, 0)]);
     assert_eq!(log.effects().len(), 3);
@@ -137,6 +139,6 @@ fn a_refused_mux_writes_nothing() {
     rig!(blob, fdt, log, bus, _fx, pc, u, pads);
     register!(pc, fdt, pads);
     let mut fx = Sink::new(&log).refusing(|e| e.op == Op::SetMux);
-    assert_eq!(pc.select(&mut bus, &mut fx, &fdt, u, Sel::Name("default")), Err(Error::Refused(77)));
+    assert_eq!(pc.select(&mut fx, &fdt, u, Sel::Name("default")), Err(Error::Refused(77)));
     assert!(log.writes().is_empty());
 }

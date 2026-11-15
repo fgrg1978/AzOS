@@ -31,17 +31,15 @@ use azos_energy::opp::ActuateError;
 use azos_soc::clk::{Clk, ClockTree};
 use azos_soc::consumer::Sel;
 use azos_soc::fdt::{Fdt, NodeId};
-use azos_soc::{Bus, EffectSink, Error};
+use azos_soc::{EffectSink, Error};
 
 use crate::jh7110::CpuClock;
 
 /// The CPU clock of a board that has the SoC frameworks. Built for one tick
-/// from the kernel's clock tree, bus and effect sink.
+/// from the kernel's clock tree and effect sink.
 pub struct SocCpuClock<'a, 'p> {
     /// The clock tree.
     pub tree: &'a mut ClockTree<'p>,
-    /// Register access.
-    pub bus: &'a mut dyn Bus,
     /// Where the effects are recorded.
     pub fx: &'a mut dyn EffectSink,
     /// The clock the cluster runs from (a divider of the CPU root).
@@ -76,7 +74,7 @@ pub fn cpu_clock(fdt: &Fdt<'_>, tree: &ClockTree<'_>) -> Option<Clk> {
 impl SocCpuClock<'_, '_> {
     fn set_clock(&mut self, khz: u32) -> Result<(), ActuateError> {
         let hz = u64::from(khz) * 1000;
-        self.tree.set_rate(self.bus, self.fx, self.clk, hz).map(|_| ()).map_err(actuate)
+        self.tree.set_rate(self.fx, self.clk, hz).map(|_| ()).map_err(actuate)
     }
 }
 

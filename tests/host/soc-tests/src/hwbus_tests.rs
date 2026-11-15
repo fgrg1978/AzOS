@@ -22,7 +22,7 @@ fn a_device_carries_the_tree_node_its_resources_are_looked_up_from() {
     let mut osc = FixedClock::from_dt(&fdt, fdt.by_phandle(OSC).unwrap()).unwrap();
     let mut pll0 = FixedClock::from_dt(&fdt, fdt.by_phandle(PLL0).unwrap()).unwrap();
     let mut pll2 = FixedClock::from_dt(&fdt, fdt.by_phandle(PLL2).unwrap()).unwrap();
-    let mut sys = Jh7110Clk::from_dt(&fdt, fdt.by_phandle(SYSCRG).unwrap()).unwrap();
+    let mut sys = Jh7110Clk::from_dt(&fdt, fdt.by_phandle(SYSCRG).unwrap(), &mut scratch()).unwrap();
     let mut tree = ClockTree::new();
     tree.add(fdt.by_phandle(OSC).unwrap(), &mut osc).unwrap();
     tree.add(fdt.by_phandle(PLL0).unwrap(), &mut pll0).unwrap();

@@ -57,7 +57,7 @@
 //! it looks at the parents' current rates and changes no parent.
 //!
 //! The window of a cluster clock is three register blocks, so the provider
-//! owns three windows ([`K1Clk::windows`]): the APMU (the node itself), the
+//! owns three windows: the APMU (the node itself), the
 //! PLL block (the node `spacemit,k1-pll`) and the MPMU (the node the PLL
 //! node's `spacemit,mpmu` names; `ccu_common.c`, `spacemit_ccu_probe`).
 //!
@@ -69,7 +69,8 @@
 
 use crate::clk::{ClockOps, Parent};
 use crate::fdt::{Fdt, NodeId};
-use crate::{Bus, Error, Result};
+use crate::{Error, Open, Result};
+use azos_drvkit::Mmio;
 
 /// The clock controller whose node holds the CPU cluster clocks.
 pub const APMU_COMPATIBLE: &str = "spacemit,k1-syscon-apmu";
@@ -106,8 +107,8 @@ const G_409: u32 = INTERNAL + 16;
 const COUNT: u32 = INTERNAL + 17;
 
 // APMU (the node itself): `k1-syscon.h`.
-const APMU_CPU_C0_CLK_CTRL: u64 = 0x38c;
-const APMU_CPU_C1_CLK_CTRL: u64 = 0x390;
+const APMU_CPU_C0_CLK_CTRL: usize = 0x38c;
+const APMU_CPU_C1_CLK_CTRL: usize = 0x390;
 /// `[2:0]` of `APMU_CPU_Cn_CLK_CTRL`: the core mux (`ccu-k1.c`).
 const CORE_SEL_MASK: u32 = 0x7;
 /// Bit 12: frequency change, cleared by the hardware (`ccu-k1.c`, `BIT(12)`).
@@ -116,19 +117,19 @@ const CORE_FC: u32 = 1 << 12;
 const HI_SEL: u32 = 1 << 13;
 
 // PLL block (`spacemit,k1-pll`): `k1-syscon.h` APBS offsets.
-const APBS_PLL1_SWCR1: u64 = 0x100;
-const APBS_PLL2_SWCR1: u64 = 0x118;
-const APBS_PLL3_SWCR1: u64 = 0x124;
+const APBS_PLL1_SWCR1: usize = 0x100;
+const APBS_PLL2_SWCR1: usize = 0x118;
+const APBS_PLL3_SWCR1: usize = 0x124;
 /// `SWCR2` is `SWCR1 + 4`, `SWCR3` is `SWCR1 + 8` (`k1-syscon.h`, all three PLLs).
-const SWCR2: u64 = 4;
-const SWCR3: u64 = 8;
+const SWCR2: usize = 4;
+const SWCR3: usize = 8;
 /// `ccu_pll.c`: `PLL_SWCR3_EN` and `PLL_SWCR3_MASK`.
 const PLL_EN: u32 = 1 << 31;
 const PLL_SWCR3_MASK: u32 = 0x7fff_ffff;
 
 // MPMU: `k1-syscon.h`.
-const MPMU_POSR: u64 = 0x0010;
-const MPMU_ACGR: u64 = 0x1024;
+const MPMU_POSR: usize = 0x0010;
+const MPMU_ACGR: usize = 0x1024;
 
 /// Status reads before an FC switch or a PLL lock reports [`Error::Timeout`]:
 /// Linux polls 5 us apart for 10 ms (`MIX_FC_TIMEOUT_US`) and 3 ms
@@ -221,23 +222,22 @@ fn hi_of(c: u8) -> u32 {
 }
 
 /// The K1 CPU clock complex: the three register blocks.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct K1Clk {
-    apmu: (u64, u64),
-    pll: (u64, u64),
-    mpmu: (u64, u64),
+pub struct K1Clk<M> {
+    apmu: M,
+    pll: M,
+    mpmu: M,
 }
 
-impl K1Clk {
-    /// A complex with the given `(base, size)` windows.
-    pub const fn new(apmu: (u64, u64), pll: (u64, u64), mpmu: (u64, u64)) -> Self {
+impl<M: Mmio> K1Clk<M> {
+    /// A complex over the three windows.
+    pub const fn new(apmu: M, pll: M, mpmu: M) -> Self {
         K1Clk { apmu, pll, mpmu }
     }
 
     /// From `node` if it is the (available) APMU controller: the PLL block
     /// is the first `spacemit,k1-pll` node, the MPMU the node its
     /// `spacemit,mpmu` names. All three must have a `reg`.
-    pub fn from_dt(fdt: &Fdt<'_>, node: NodeId) -> Option<Self> {
+    pub fn from_dt(fdt: &Fdt<'_>, node: NodeId, open: &mut impl Open<M>) -> Option<Self> {
         // Only the first APMU node of the tree is the complex: the window
         // bound of the boot step counts on one.
         if !fdt.is_available(node)
@@ -250,20 +250,19 @@ impl K1Clk {
         let pll_node: NodeId = fdt.find_compatible(PLL_COMPATIBLE)?;
         let pll = fdt.reg(pll_node)?;
         let mpmu = fdt.reg(fdt.by_phandle(fdt.u32_prop(pll_node, "spacemit,mpmu")?)?)?;
+        // Every window is asked for, so a refusal of one does not hide the
+        // others from the mapping count.
+        let wins = [apmu, pll, mpmu].map(|(base, size)| open.open(base, size));
+        let [Some(apmu), Some(pll), Some(mpmu)] = wins else { return None };
         Some(K1Clk { apmu, pll, mpmu })
     }
 
-    /// The register windows the provider reads and writes: APMU, PLL, MPMU.
-    pub fn windows(&self) -> [(u64, u64); 3] {
-        [self.apmu, self.pll, self.mpmu]
+    fn ctrl(c: u8) -> usize {
+        if c == 0 { APMU_CPU_C0_CLK_CTRL } else { APMU_CPU_C1_CLK_CTRL }
     }
 
-    fn ctrl(&self, c: u8) -> u64 {
-        self.apmu.0 + if c == 0 { APMU_CPU_C0_CLK_CTRL } else { APMU_CPU_C1_CLK_CTRL }
-    }
-
-    fn pll_regs(&self, n: u8) -> u64 {
-        self.pll.0 + [APBS_PLL1_SWCR1, APBS_PLL2_SWCR1, APBS_PLL3_SWCR1][(n - 1) as usize]
+    fn pll_regs(n: u8) -> usize {
+        [APBS_PLL1_SWCR1, APBS_PLL2_SWCR1, APBS_PLL3_SWCR1][(n - 1) as usize]
     }
 
     fn pll_rates(n: u8) -> &'static [PllRate] {
@@ -271,35 +270,35 @@ impl K1Clk {
     }
 
     /// `POSR_PLLn_LOCK` is bit 26 + n (`k1-syscon.h`: 27, 28, 29).
-    fn locked(&self, bus: &mut dyn Bus, n: u8) -> bool {
-        bus.read32(self.mpmu.0 + MPMU_POSR) & (1 << (26 + n as u32)) != 0
+    fn locked(&self, n: u8) -> bool {
+        self.mpmu.read32(MPMU_POSR) & (1 << (26 + n as u32)) != 0
     }
 
-    fn pll_rate(&self, bus: &mut dyn Bus, n: u8) -> u64 {
-        let r = self.pll_regs(n);
-        let swcr1 = bus.read32(r);
-        let swcr3 = bus.read32(r + SWCR3) & PLL_SWCR3_MASK;
+    fn pll_rate(&self, n: u8) -> u64 {
+        let r = Self::pll_regs(n);
+        let swcr1 = self.pll.read32(r);
+        let swcr3 = self.pll.read32(r + SWCR3) & PLL_SWCR3_MASK;
         Self::pll_rates(n).iter().find(|e| e.swcr1 == swcr1 && e.swcr3 == swcr3).map_or(0, |e| e.hz)
     }
 
-    fn gate_enabled(&self, bus: &mut dyn Bus, d: &Desc) -> bool {
+    fn gate_enabled(&self, d: &Desc) -> bool {
         match d.kind {
-            Kind::Pll(n) => bus.read32(self.pll_regs(n) + SWCR3) & PLL_EN != 0,
-            Kind::Div { n, bit, .. } => bus.read32(self.pll_regs(n) + SWCR2) & (1 << bit) != 0,
-            Kind::Gate { bit } => bus.read32(self.mpmu.0 + MPMU_ACGR) & (1 << bit) != 0,
+            Kind::Pll(n) => self.pll.read32(Self::pll_regs(n) + SWCR3) & PLL_EN != 0,
+            Kind::Div { n, bit, .. } => self.pll.read32(Self::pll_regs(n) + SWCR2) & (1 << bit) != 0,
+            Kind::Gate { bit } => self.mpmu.read32(MPMU_ACGR) & (1 << bit) != 0,
             Kind::Hi(_) | Kind::Core(_) => true,
         }
     }
 
-    fn rmw(bus: &mut dyn Bus, addr: u64, mask: u32, val: u32) {
-        let v = bus.read32(addr);
-        bus.write32(addr, (v & !mask) | (val & mask));
+    fn rmw(win: &M, off: usize, mask: u32, val: u32) {
+        let v = win.read32(off);
+        win.write32(off, (v & !mask) | (val & mask));
     }
 
     /// The rate an input of a core mux makes right now and whether its chain
     /// is running (every gate open, the PLL enabled and locked). Rate 0 and
     /// "not running" are both unusable.
-    fn source(&self, bus: &mut dyn Bus, c: u8, sel: usize) -> Result<(u64, bool)> {
+    fn source(&self, c: u8, sel: usize) -> Result<(u64, bool)> {
         let mut cur = match CORE_INPUTS[sel] {
             Some(id) => id,
             None => hi_of(c),
@@ -310,21 +309,21 @@ impl K1Clk {
             let d = desc(cur)?;
             match d.kind {
                 Kind::Pll(n) => {
-                    running &= self.gate_enabled(bus, d) && self.locked(bus, n);
-                    let hz = self.pll_rate(bus, n);
+                    running &= self.gate_enabled(d) && self.locked(n);
+                    let hz = self.pll_rate(n);
                     return Ok((hz / div, running && hz != 0));
                 }
                 Kind::Div { div: dv, .. } => {
-                    running &= self.gate_enabled(bus, d);
+                    running &= self.gate_enabled(d);
                     div *= dv as u64;
                     cur = local(d.parent)?;
                 }
                 Kind::Gate { .. } => {
-                    running &= self.gate_enabled(bus, d);
+                    running &= self.gate_enabled(d);
                     cur = local(d.parent)?;
                 }
                 Kind::Hi(_) => {
-                    let sel = bus.read32(self.ctrl(c)) & HI_SEL != 0;
+                    let sel = self.apmu.read32(Self::ctrl(c)) & HI_SEL != 0;
                     cur = if sel { P3_D1 } else { P3_D2 };
                 }
                 Kind::Core(_) => return Err(Error::Hardware),
@@ -335,10 +334,10 @@ impl K1Clk {
 
     /// The select value whose input is running and closest to `rate`, with
     /// the rate it makes.
-    fn best(&self, bus: &mut dyn Bus, c: u8, rate: u64) -> Result<(usize, u64)> {
+    fn best(&self, c: u8, rate: u64) -> Result<(usize, u64)> {
         let mut best: Option<(usize, u64)> = None;
         for sel in 0..CORE_INPUTS.len() {
-            let (hz, running) = self.source(bus, c, sel)?;
+            let (hz, running) = self.source(c, sel)?;
             if !running {
                 continue;
             }
@@ -364,7 +363,7 @@ fn local(p: Parent) -> Result<u32> {
     }
 }
 
-impl ClockOps for K1Clk {
+impl<M: Mmio> ClockOps for K1Clk<M> {
     fn count(&self) -> u32 {
         COUNT
     }
@@ -377,17 +376,17 @@ impl ClockOps for K1Clk {
         INPUTS
     }
 
-    fn parent(&mut self, bus: &mut dyn Bus, id: u32) -> Result<Parent> {
+    fn parent(&mut self, id: u32) -> Result<Parent> {
         let d = desc(id)?;
         match d.kind {
             Kind::Core(c) => {
-                let sel = (bus.read32(self.ctrl(c)) & CORE_SEL_MASK) as usize;
+                let sel = (self.apmu.read32(Self::ctrl(c)) & CORE_SEL_MASK) as usize;
                 Ok(match CORE_INPUTS[sel] {
                     Some(src) => Parent::Local(src),
                     None => Parent::Local(hi_of(c)),
                 })
             }
-            Kind::Hi(c) => Ok(Parent::Local(if bus.read32(self.ctrl(c)) & HI_SEL != 0 { P3_D1 } else { P3_D2 })),
+            Kind::Hi(c) => Ok(Parent::Local(if self.apmu.read32(Self::ctrl(c)) & HI_SEL != 0 { P3_D1 } else { P3_D2 })),
             _ => Ok(d.parent),
         }
     }
@@ -396,75 +395,75 @@ impl ClockOps for K1Clk {
         desc(id).is_ok_and(|d| matches!(d.kind, Kind::Pll(_) | Kind::Div { .. } | Kind::Gate { .. }))
     }
 
-    fn enable(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()> {
+    fn enable(&mut self, id: u32) -> Result<()> {
         let d = *desc(id)?;
         match d.kind {
             Kind::Pll(n) => {
-                Self::rmw(bus, self.pll_regs(n) + SWCR3, PLL_EN, PLL_EN);
+                Self::rmw(&self.pll, Self::pll_regs(n) + SWCR3, PLL_EN, PLL_EN);
                 for _ in 0..POLL_BUDGET {
-                    if self.locked(bus, n) {
+                    if self.locked(n) {
                         return Ok(());
                     }
                 }
                 Err(Error::Timeout)
             }
             Kind::Div { n, bit, .. } => {
-                Self::rmw(bus, self.pll_regs(n) + SWCR2, 1 << bit, 1 << bit);
+                Self::rmw(&self.pll, Self::pll_regs(n) + SWCR2, 1 << bit, 1 << bit);
                 Ok(())
             }
             Kind::Gate { bit } => {
-                Self::rmw(bus, self.mpmu.0 + MPMU_ACGR, 1 << bit, 1 << bit);
+                Self::rmw(&self.mpmu, MPMU_ACGR, 1 << bit, 1 << bit);
                 Ok(())
             }
             Kind::Hi(_) | Kind::Core(_) => Err(Error::Unsupported),
         }
     }
 
-    fn disable(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()> {
+    fn disable(&mut self, id: u32) -> Result<()> {
         let d = *desc(id)?;
         match d.kind {
-            Kind::Pll(n) => Self::rmw(bus, self.pll_regs(n) + SWCR3, PLL_EN, 0),
-            Kind::Div { n, bit, .. } => Self::rmw(bus, self.pll_regs(n) + SWCR2, 1 << bit, 0),
-            Kind::Gate { bit } => Self::rmw(bus, self.mpmu.0 + MPMU_ACGR, 1 << bit, 0),
+            Kind::Pll(n) => Self::rmw(&self.pll, Self::pll_regs(n) + SWCR3, PLL_EN, 0),
+            Kind::Div { n, bit, .. } => Self::rmw(&self.pll, Self::pll_regs(n) + SWCR2, 1 << bit, 0),
+            Kind::Gate { bit } => Self::rmw(&self.mpmu, MPMU_ACGR, 1 << bit, 0),
             Kind::Hi(_) | Kind::Core(_) => return Err(Error::Unsupported),
         }
         Ok(())
     }
 
-    fn is_enabled(&mut self, bus: &mut dyn Bus, id: u32) -> Result<bool> {
+    fn is_enabled(&mut self, id: u32) -> Result<bool> {
         let d = *desc(id)?;
-        Ok(self.gate_enabled(bus, &d))
+        Ok(self.gate_enabled(&d))
     }
 
-    fn rate(&mut self, bus: &mut dyn Bus, id: u32, parent_rate: u64) -> Result<u64> {
+    fn rate(&mut self, id: u32, parent_rate: u64) -> Result<u64> {
         let d = *desc(id)?;
         match d.kind {
-            Kind::Pll(n) => Ok(self.pll_rate(bus, n)),
+            Kind::Pll(n) => Ok(self.pll_rate(n)),
             Kind::Div { div, .. } => Ok(parent_rate / div as u64),
             Kind::Gate { .. } | Kind::Hi(_) | Kind::Core(_) => Ok(parent_rate),
         }
     }
 
-    fn round_rate(&mut self, bus: &mut dyn Bus, id: u32, rate: u64, _parent_rate: u64) -> Result<u64> {
+    fn round_rate(&mut self, id: u32, rate: u64, _parent_rate: u64) -> Result<u64> {
         match desc(id)?.kind {
-            Kind::Core(c) => self.best(bus, c, rate).map(|(_, hz)| hz),
+            Kind::Core(c) => self.best(c, rate).map(|(_, hz)| hz),
             _ => Err(Error::Unsupported),
         }
     }
 
-    fn set_rate(&mut self, bus: &mut dyn Bus, id: u32, rate: u64, _parent_rate: u64) -> Result<u64> {
+    fn set_rate(&mut self, id: u32, rate: u64, _parent_rate: u64) -> Result<u64> {
         let Kind::Core(c) = desc(id)?.kind else { return Err(Error::Unsupported) };
-        let (sel, hz) = self.best(bus, c, rate)?;
-        let ctrl = self.ctrl(c);
-        if (bus.read32(ctrl) & CORE_SEL_MASK) as usize == sel {
+        let (sel, hz) = self.best(c, rate)?;
+        let ctrl = Self::ctrl(c);
+        if (self.apmu.read32(ctrl) & CORE_SEL_MASK) as usize == sel {
             return Ok(hz);
         }
         // `ccu_mux_set_parent`: the select field, then the FC bit, then wait
         // for the hardware to clear it.
-        Self::rmw(bus, ctrl, CORE_SEL_MASK, sel as u32);
-        Self::rmw(bus, ctrl, CORE_FC, CORE_FC);
+        Self::rmw(&self.apmu, ctrl, CORE_SEL_MASK, sel as u32);
+        Self::rmw(&self.apmu, ctrl, CORE_FC, CORE_FC);
         for _ in 0..POLL_BUDGET {
-            if bus.read32(ctrl) & CORE_FC == 0 {
+            if self.apmu.read32(ctrl) & CORE_FC == 0 {
                 return Ok(hz);
             }
         }

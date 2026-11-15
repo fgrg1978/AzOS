@@ -73,28 +73,28 @@ fn rig() -> (std::rc::Rc<Log>, TraceBus) {
 fn the_dt_nodes_become_the_blocks_their_compatible_names() {
     let blob = blob();
     let fdt = Fdt::parse(&blob).unwrap();
-    assert!(Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(SYS_PH).unwrap()).is_some());
-    assert!(Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(AON_PH).unwrap()).is_some());
+    assert!(Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(SYS_PH).unwrap(), &mut scratch()).is_some());
+    assert!(Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(AON_PH).unwrap(), &mut scratch()).is_some());
     // Only the pad-controller compatibles.
-    assert!(Jh7110Iomux::from_dt(&fdt, by_path(&fdt, "/soc/serial@10000000").unwrap()).is_none());
+    assert!(Jh7110Iomux::from_dt(&fdt, by_path(&fdt, "/soc/serial@10000000").unwrap(), &mut scratch()).is_none());
 }
 
 #[test]
 fn the_default_state_programs_both_blocks_in_the_trace_the_tables_give() {
     let blob = blob();
     let fdt = Fdt::parse(&blob).unwrap();
-    let (log, mut bus) = rig();
+    let (log, bus) = rig();
     let mut fx = Sink::new(&log);
     // Registers as the hardware leaves them: the TX pad's doen field is set,
     // GPIO5 pad config is the reset value of GPIO1..3-like pads (IE, PU).
-    bus.regs.insert(SYS + 0x04, 0x0000_3f00);
-    bus.regs.insert(SYS + 0x120 + 4 * 5, 0x0000_0009);
-    let mut sys = Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(SYS_PH).unwrap()).unwrap();
-    let mut aon = Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(AON_PH).unwrap()).unwrap();
+    bus.set(SYS + 0x04, 0x0000_3f00);
+    bus.set(SYS + 0x120 + 4 * 5, 0x0000_0009);
+    let mut sys = Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(SYS_PH).unwrap(), &mut bus.windows()).unwrap();
+    let mut aon = Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(AON_PH).unwrap(), &mut bus.windows()).unwrap();
     let mut pc = Pinctrl::new();
     pc.add(fdt.by_phandle(SYS_PH).unwrap(), &mut sys).unwrap();
     pc.add(fdt.by_phandle(AON_PH).unwrap(), &mut aon).unwrap();
-    pc.select(&mut bus, &mut fx, &fdt, by_path(&fdt, "/soc/serial@10000000").unwrap(), Sel::Name("default")).unwrap();
+    pc.select(&mut fx, &fdt, by_path(&fdt, "/soc/serial@10000000").unwrap(), Sel::Name("default")).unwrap();
     let tx = gpiomux(5, 20, 0, GPI_NONE);
     let rx = gpiomux(11, DOUT_NONE, 1, 14);
     let rg = gpiomux(3, 4, 5, 1);
@@ -154,9 +154,9 @@ fn the_default_state_programs_both_blocks_in_the_trace_the_tables_give() {
 #[test]
 fn the_sdio_example_of_the_trm_lands_in_the_registers_it_names() {
     // GPIO12 as SDIO1 data 0: GPI 45, GPO 58, GPEN 20.
-    let (log, mut bus) = rig();
-    let mut sys = Jh7110Iomux::sys(SYS);
-    sys.set_mux(&mut bus, gpiomux(12, 58, 20, 45)).unwrap();
+    let (log, bus) = rig();
+    let mut sys = Jh7110Iomux::sys(win_at(&bus, SYS));
+    sys.set_mux(gpiomux(12, 58, 20, 45)).unwrap();
     assert_eq!(
         log.writes(),
         [
@@ -166,135 +166,135 @@ fn the_sdio_example_of_the_trm_lands_in_the_registers_it_names() {
         ]
     );
     // The other lanes of a shared register survive.
-    let (log, mut bus) = rig();
-    bus.regs.insert(SYS + 0x4c, 0x7f7f_7f00);
-    sys.set_mux(&mut bus, gpiomux(12, 58, 20, GPI_NONE)).unwrap();
+    log.clear();
+    bus.set(SYS + 0x4c, 0x7f7f_7f00);
+    sys.set_mux(gpiomux(12, 58, 20, GPI_NONE)).unwrap();
     assert_eq!(log.writes()[0], (SYS + 0x4c, 0x7f7f_7f00 | 58));
 }
 
 #[test]
 fn a_word_the_blocks_do_not_have_is_a_bad_spec_and_writes_nothing() {
-    let (log, mut bus) = rig();
-    let mut sys = Jh7110Iomux::sys(SYS);
-    let mut aon = Jh7110Iomux::aon(AON);
+    let (log, bus) = rig();
+    let mut sys = Jh7110Iomux::sys(win_at(&bus, SYS));
+    let mut aon = Jh7110Iomux::aon(win_at(&bus, AON));
     // Pin 64 is an SD0 pad: it has a pad register but no mux.
-    assert_eq!(sys.set_mux(&mut bus, gpiomux(64, 0, 0, GPI_NONE)), Err(Error::BadSpec));
-    assert_eq!(sys.set_mux(&mut bus, gpiomux(5, 108, 0, GPI_NONE)), Err(Error::BadSpec)); // GPO 0..=107
-    assert_eq!(sys.set_mux(&mut bus, gpiomux(5, 0, 50, GPI_NONE)), Err(Error::BadSpec)); // GPEN 0..=49
-    assert_eq!(sys.set_mux(&mut bus, gpiomux(5, 0, 0, 91)), Err(Error::BadSpec)); // GPI 0..=90
+    assert_eq!(sys.set_mux(gpiomux(64, 0, 0, GPI_NONE)), Err(Error::BadSpec));
+    assert_eq!(sys.set_mux(gpiomux(5, 108, 0, GPI_NONE)), Err(Error::BadSpec)); // GPO 0..=107
+    assert_eq!(sys.set_mux(gpiomux(5, 0, 50, GPI_NONE)), Err(Error::BadSpec)); // GPEN 0..=49
+    assert_eq!(sys.set_mux(gpiomux(5, 0, 0, 91)), Err(Error::BadSpec)); // GPI 0..=90
     // AON: pins 1..=4 are muxable, TESTEN (0) and RSTN (5) are not.
-    assert_eq!(aon.set_mux(&mut bus, gpiomux(0, 0, 0, GPI_NONE)), Err(Error::BadSpec));
-    assert_eq!(aon.set_mux(&mut bus, gpiomux(5, 0, 0, GPI_NONE)), Err(Error::BadSpec));
-    assert_eq!(aon.set_mux(&mut bus, gpiomux(1, 10, 0, GPI_NONE)), Err(Error::BadSpec)); // GPO 0..=9
-    assert_eq!(aon.set_mux(&mut bus, gpiomux(1, 0, 6, GPI_NONE)), Err(Error::BadSpec)); // GPEN 0..=5
-    assert_eq!(aon.set_mux(&mut bus, gpiomux(1, 0, 0, 4)), Err(Error::BadSpec)); // GPI 0..=3
+    assert_eq!(aon.set_mux(gpiomux(0, 0, 0, GPI_NONE)), Err(Error::BadSpec));
+    assert_eq!(aon.set_mux(gpiomux(5, 0, 0, GPI_NONE)), Err(Error::BadSpec));
+    assert_eq!(aon.set_mux(gpiomux(1, 10, 0, GPI_NONE)), Err(Error::BadSpec)); // GPO 0..=9
+    assert_eq!(aon.set_mux(gpiomux(1, 0, 6, GPI_NONE)), Err(Error::BadSpec)); // GPEN 0..=5
+    assert_eq!(aon.set_mux(gpiomux(1, 0, 0, 4)), Err(Error::BadSpec)); // GPI 0..=3
     assert!(log.all().is_empty());
 }
 
 #[test]
 fn bias_is_one_write_that_never_has_both_pulls_on() {
-    let (log, mut bus) = rig();
-    let mut sys = Jh7110Iomux::sys(SYS);
+    let (log, bus) = rig();
+    let mut sys = Jh7110Iomux::sys(win_at(&bus, SYS));
     let pad = SYS + 0x120; // GPIO0, reset value 0x11: IE and PD
-    bus.regs.insert(pad, 0x11);
-    sys.set_bias(&mut bus, 0, Bias::PullUp).unwrap();
-    assert_eq!(bus.regs[&pad], 0x09);
-    sys.set_bias(&mut bus, 0, Bias::PullDown).unwrap();
-    assert_eq!(bus.regs[&pad], 0x11);
-    sys.set_bias(&mut bus, 0, Bias::Disable).unwrap();
-    assert_eq!(bus.regs[&pad], 0x01);
+    bus.set(pad, 0x11);
+    sys.set_bias(0, Bias::PullUp).unwrap();
+    assert_eq!(bus.reg(pad), 0x09);
+    sys.set_bias(0, Bias::PullDown).unwrap();
+    assert_eq!(bus.reg(pad), 0x11);
+    sys.set_bias(0, Bias::Disable).unwrap();
+    assert_eq!(bus.reg(pad), 0x01);
     // Every change is one write of the register.
     assert_eq!(log.writes().len(), 3);
     // The pad has no bus-hold.
-    assert_eq!(sys.set_bias(&mut bus, 0, Bias::BusHold), Err(Error::Unsupported));
+    assert_eq!(sys.set_bias(0, Bias::BusHold), Err(Error::Unsupported));
     assert_eq!(log.writes().len(), 3);
 }
 
 #[test]
 fn drive_strength_input_enable_and_schmitt_are_their_own_fields() {
-    let (_log, mut bus) = rig();
-    let mut sys = Jh7110Iomux::sys(SYS);
+    let (_log, bus) = rig();
+    let mut sys = Jh7110Iomux::sys(win_at(&bus, SYS));
     let pad = SYS + 0x120 + 4 * 20; // GPIO20
-    bus.regs.insert(pad, 0xff); // everything on, DS = 0b11
+    bus.set(pad, 0xff); // everything on, DS = 0b11
     for (ma, ds) in [(2u32, 0u32), (4, 1), (8, 2), (12, 3)] {
-        sys.set_conf(&mut bus, 20, Conf::DriveStrength(ma)).unwrap();
-        assert_eq!(bus.regs[&pad], (0xff & !0x6) | ds << 1, "{ma} mA");
+        sys.set_conf(20, Conf::DriveStrength(ma)).unwrap();
+        assert_eq!(bus.reg(pad), (0xff & !0x6) | ds << 1, "{ma} mA");
     }
     // Only the four values of Table 2-651 exist.
-    assert_eq!(sys.set_conf(&mut bus, 20, Conf::DriveStrength(6)), Err(Error::BadSpec));
-    sys.set_conf(&mut bus, 20, Conf::InputEnable(false)).unwrap();
-    assert_eq!(bus.regs[&pad] & 1, 0);
-    sys.set_conf(&mut bus, 20, Conf::Schmitt(false)).unwrap();
-    assert_eq!(bus.regs[&pad] & 0x40, 0);
-    sys.set_conf(&mut bus, 20, Conf::Schmitt(true)).unwrap();
-    assert_eq!(bus.regs[&pad] & 0x40, 0x40);
+    assert_eq!(sys.set_conf(20, Conf::DriveStrength(6)), Err(Error::BadSpec));
+    sys.set_conf(20, Conf::InputEnable(false)).unwrap();
+    assert_eq!(bus.reg(pad) & 1, 0);
+    sys.set_conf(20, Conf::Schmitt(false)).unwrap();
+    assert_eq!(bus.reg(pad) & 0x40, 0);
+    sys.set_conf(20, Conf::Schmitt(true)).unwrap();
+    assert_eq!(bus.reg(pad) & 0x40, 0x40);
     // The SLEW (bit 5) and POS (bit 7) bits are not touched.
-    assert_eq!(bus.regs[&pad] & 0xa0, 0xa0);
+    assert_eq!(bus.reg(pad) & 0xa0, 0xa0);
 }
 
 #[test]
 fn pads_that_are_not_full_pads_take_only_what_their_register_has() {
-    let (log, mut bus) = rig();
-    let mut sys = Jh7110Iomux::sys(SYS);
-    let mut aon = Jh7110Iomux::aon(AON);
+    let (log, bus) = rig();
+    let mut sys = Jh7110Iomux::sys(win_at(&bus, SYS));
+    let mut aon = Jh7110Iomux::aon(win_at(&bus, AON));
     // SD0 (64..=74) and QSPI (89..=94) have the full register.
-    sys.set_conf(&mut bus, 64, Conf::InputEnable(true)).unwrap();
-    sys.set_conf(&mut bus, 94, Conf::InputEnable(true)).unwrap();
+    sys.set_conf(64, Conf::InputEnable(true)).unwrap();
+    sys.set_conf(94, Conf::InputEnable(true)).unwrap();
     assert_eq!(log.writes(), [(SYS + 0x120 + 4 * 64, 1), (SYS + 0x120 + 4 * 94, 1)]);
     // GMAC1 (75..=88) only has an IO-voltage select: no pad properties.
-    assert_eq!(sys.set_bias(&mut bus, 80, Bias::PullUp), Err(Error::Unsupported));
-    assert_eq!(sys.set_conf(&mut bus, 80, Conf::Schmitt(true)), Err(Error::Unsupported));
+    assert_eq!(sys.set_bias(80, Bias::PullUp), Err(Error::Unsupported));
+    assert_eq!(sys.set_conf(80, Conf::Schmitt(true)), Err(Error::Unsupported));
     // Past the last pad of the table.
-    assert_eq!(sys.set_bias(&mut bus, 95, Bias::PullUp), Err(Error::BadSpec));
+    assert_eq!(sys.set_bias(95, Bias::PullUp), Err(Error::BadSpec));
     log.clear();
     // AON RSTN (5): SMT is bit 0 (T2-770), nothing else.
-    aon.set_conf(&mut bus, 5, Conf::Schmitt(true)).unwrap();
+    aon.set_conf(5, Conf::Schmitt(true)).unwrap();
     assert_eq!(log.writes(), [(AON + 0x44, 1)]);
-    assert_eq!(aon.set_conf(&mut bus, 5, Conf::InputEnable(true)), Err(Error::Unsupported));
-    assert_eq!(aon.set_bias(&mut bus, 5, Bias::PullUp), Err(Error::Unsupported));
+    assert_eq!(aon.set_conf(5, Conf::InputEnable(true)), Err(Error::Unsupported));
+    assert_eq!(aon.set_bias(5, Bias::PullUp), Err(Error::Unsupported));
     // AON RTC (7) and OSC (9): DS is [1:0] (T2-771, T2-772), nothing else.
     log.clear();
-    aon.set_conf(&mut bus, 7, Conf::DriveStrength(12)).unwrap();
-    aon.set_conf(&mut bus, 9, Conf::DriveStrength(4)).unwrap();
+    aon.set_conf(7, Conf::DriveStrength(12)).unwrap();
+    aon.set_conf(9, Conf::DriveStrength(4)).unwrap();
     assert_eq!(log.writes(), [(AON + 0x4c, 3), (AON + 0x54, 1)]);
-    assert_eq!(aon.set_conf(&mut bus, 7, Conf::Schmitt(true)), Err(Error::Unsupported));
+    assert_eq!(aon.set_conf(7, Conf::Schmitt(true)), Err(Error::Unsupported));
     // TESTEN (0) has only POS; the gaps at 6 and 8 are not in the TRM.
-    assert_eq!(aon.set_conf(&mut bus, 0, Conf::Schmitt(true)), Err(Error::Unsupported));
-    assert_eq!(aon.set_conf(&mut bus, 6, Conf::Schmitt(true)), Err(Error::BadSpec));
-    assert_eq!(aon.set_conf(&mut bus, 8, Conf::Schmitt(true)), Err(Error::BadSpec));
+    assert_eq!(aon.set_conf(0, Conf::Schmitt(true)), Err(Error::Unsupported));
+    assert_eq!(aon.set_conf(6, Conf::Schmitt(true)), Err(Error::BadSpec));
+    assert_eq!(aon.set_conf(8, Conf::Schmitt(true)), Err(Error::BadSpec));
     // GMAC0 (10..=23) only has the voltage select.
-    assert_eq!(aon.set_bias(&mut bus, 12, Bias::PullUp), Err(Error::Unsupported));
+    assert_eq!(aon.set_bias(12, Bias::PullUp), Err(Error::Unsupported));
 }
 
 #[test]
 fn function_select_is_a_field_at_the_place_the_tables_give() {
-    let (log, mut bus) = rig();
-    let mut sys = Jh7110Iomux::sys(SYS);
+    let (log, bus) = rig();
+    let mut sys = Jh7110Iomux::sys(win_at(&bus, SYS));
     // GPIO10 is [4:2] of 0x29c; bits [1:0] there are GMAC1_RXC's (pin 82).
-    bus.regs.insert(SYS + 0x29c, 0xffff_ffff);
-    sys.set_mux(&mut bus, funcsel(10, 2)).unwrap();
-    assert_eq!(bus.regs[&(SYS + 0x29c)], 0xffff_ffe3 | 2 << 2);
-    sys.set_mux(&mut bus, funcsel(82, 1)).unwrap();
-    assert_eq!(bus.regs[&(SYS + 0x29c)] & 3, 1);
+    bus.set(SYS + 0x29c, 0xffff_ffff);
+    sys.set_mux(funcsel(10, 2)).unwrap();
+    assert_eq!(bus.reg(SYS + 0x29c), 0xffff_ffe3 | 2 << 2);
+    sys.set_mux(funcsel(82, 1)).unwrap();
+    assert_eq!(bus.reg(SYS + 0x29c) & 3, 1);
     // GPIO35 is a 2-bit field at [16:15] of 0x2a4 (T2-748).
-    bus.regs.insert(SYS + 0x2a4, 0);
-    sys.set_mux(&mut bus, funcsel(35, 3)).unwrap();
-    assert_eq!(bus.regs[&(SYS + 0x2a4)], 3 << 15);
+    bus.set(SYS + 0x2a4, 0);
+    sys.set_mux(funcsel(35, 3)).unwrap();
+    assert_eq!(bus.reg(SYS + 0x2a4), 3 << 15);
     // GPIO6 is [1:0] of 0x2b0, GPIO7 [4:2] (T2-751).
-    bus.regs.insert(SYS + 0x2b0, 0);
-    sys.set_mux(&mut bus, funcsel(7, 3)).unwrap();
-    sys.set_mux(&mut bus, funcsel(6, 2)).unwrap();
-    assert_eq!(bus.regs[&(SYS + 0x2b0)], 3 << 2 | 2);
+    bus.set(SYS + 0x2b0, 0);
+    sys.set_mux(funcsel(7, 3)).unwrap();
+    sys.set_mux(funcsel(6, 2)).unwrap();
+    assert_eq!(bus.reg(SYS + 0x2b0), 3 << 2 | 2);
     // AON GMAC0_RXC (pin 17): [1:0] of 0x90 (T2-787).
-    let mut aon = Jh7110Iomux::aon(AON);
+    let mut aon = Jh7110Iomux::aon(win_at(&bus, AON));
     log.clear();
-    aon.set_mux(&mut bus, funcsel(17, 1)).unwrap();
+    aon.set_mux(funcsel(17, 1)).unwrap();
     assert_eq!(log.writes(), [(AON + 0x90, 1)]);
     // GPIO0..5 have none; "Function 4" does not exist; neither does a pin past the table.
     log.clear();
-    assert_eq!(sys.set_mux(&mut bus, funcsel(3, 1)), Err(Error::BadSpec));
-    assert_eq!(sys.set_mux(&mut bus, funcsel(10, 4)), Err(Error::BadSpec));
-    assert_eq!(sys.set_mux(&mut bus, funcsel(90, 1)), Err(Error::BadSpec));
+    assert_eq!(sys.set_mux(funcsel(3, 1)), Err(Error::BadSpec));
+    assert_eq!(sys.set_mux(funcsel(10, 4)), Err(Error::BadSpec));
+    assert_eq!(sys.set_mux(funcsel(90, 1)), Err(Error::BadSpec));
     assert!(log.writes().is_empty());
 }
 
@@ -304,10 +304,10 @@ impl PinctrlOps for Bare {
     fn pin_of(&self, word: u32) -> u32 {
         word & 0xff
     }
-    fn set_mux(&mut self, _bus: &mut dyn azos_soc::Bus, _word: u32) -> azos_soc::Result<()> {
+    fn set_mux(&mut self, _word: u32) -> azos_soc::Result<()> {
         Ok(())
     }
-    fn set_bias(&mut self, _bus: &mut dyn azos_soc::Bus, _pin: u32, _bias: Bias) -> azos_soc::Result<()> {
+    fn set_bias(&mut self, _pin: u32, _bias: Bias) -> azos_soc::Result<()> {
         Ok(())
     }
 }
@@ -316,12 +316,12 @@ impl PinctrlOps for Bare {
 fn a_controller_without_the_property_stops_the_walk_after_the_record() {
     let blob = blob();
     let fdt = Fdt::parse(&blob).unwrap();
-    let (log, mut bus) = rig();
+    let (log, _bus) = rig();
     let mut fx = Sink::new(&log);
     let mut bare = Bare;
     let mut pc = Pinctrl::new();
     pc.add(fdt.by_phandle(SYS_PH).unwrap(), &mut bare).unwrap();
-    let r = pc.select(&mut bus, &mut fx, &fdt, by_path(&fdt, "/soc/serial@10000000").unwrap(), Sel::Name("default"));
+    let r = pc.select(&mut fx, &fdt, by_path(&fdt, "/soc/serial@10000000").unwrap(), Sel::Name("default"));
     // The TX group's drive-strength is the first property the controller lacks.
     assert_eq!(r, Err(Error::Unsupported));
     assert_eq!(log.effects().last().unwrap().op, Op::SetConf);
@@ -332,12 +332,12 @@ fn a_controller_without_the_property_stops_the_walk_after_the_record() {
 fn a_refused_configuration_writes_nothing() {
     let blob = blob();
     let fdt = Fdt::parse(&blob).unwrap();
-    let (log, mut bus) = rig();
+    let (log, bus) = rig();
     let mut fx = Sink::new(&log).refusing(|e| e.op == Op::SetConf);
-    let mut sys = Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(SYS_PH).unwrap()).unwrap();
+    let mut sys = Jh7110Iomux::from_dt(&fdt, fdt.by_phandle(SYS_PH).unwrap(), &mut bus.windows()).unwrap();
     let mut pc = Pinctrl::new();
     pc.add(fdt.by_phandle(SYS_PH).unwrap(), &mut sys).unwrap();
-    let r = pc.select(&mut bus, &mut fx, &fdt, by_path(&fdt, "/soc/serial@10000000").unwrap(), Sel::Index(0));
+    let r = pc.select(&mut fx, &fdt, by_path(&fdt, "/soc/serial@10000000").unwrap(), Sel::Index(0));
     assert_eq!(r, Err(Error::Refused(77)));
     // The mux (dout, doen) and the bias of the TX pad went ahead; nothing
     // was written for the refused drive strength or anything after it.
@@ -355,43 +355,41 @@ mod boot {
         let blob = blob();
         let fdt = Fdt::parse(&blob).unwrap();
         let u = by_path(&fdt, "/soc/serial@10000000").unwrap();
-        let (log, mut bus) = rig();
+        let (log, bus) = rig();
         let mut fx = Sink::new(&log);
 
         let mut st = Storage::new();
-        st.scan(&fdt, Families { jh7110: true, k1: false });
         let mut windows = Vec::new();
-        let w = st.map_windows(&fdt, |base, _| {
+        let w = st.scan(&fdt, Families { jh7110: true, k1: false }, |base, _| {
             windows.push(base);
-            true
+            Some(win_at(&bus, base))
         });
         assert_eq!((w.mapped, w.failed), (2, 0));
         assert_eq!(windows, [SYS, AON]);
-        let mut soc = Soc::build(&mut st, &fdt, &mut azos_soc::regulator::Io { bus: &mut bus, i2c: None }, &mut fx);
+        let mut soc = Soc::build(&mut st, &fdt, &mut azos_soc::regulator::Io { i2c: None }, &mut fx);
         assert_eq!((soc.report.pin_controllers, soc.report.dropped), (2, 0), "{:?}", soc.report);
         // The manager the boot step built selects the consumer's state.
-        soc.pins.select(&mut bus, &mut fx, &fdt, u, Sel::Name("default")).unwrap();
+        soc.pins.select(&mut fx, &fdt, u, Sel::Name("default")).unwrap();
         assert!(log.writes().contains(&(SYS + 0x44, 20 << 8)));
         assert!(log.writes().contains(&(AON + 0x0, 5 << 16)));
 
         // The always-on window refused: that controller is dropped, and the
         // state that needs it no longer resolves.
+        let (log, bus) = rig();
         let mut st = Storage::new();
-        st.scan(&fdt, Families { jh7110: true, k1: false });
-        let w = st.map_windows(&fdt, |base, _| base != AON);
+        let w = st.scan(&fdt, Families { jh7110: true, k1: false }, bus.windows_refusing(|base| base == AON));
         assert_eq!((w.mapped, w.failed), (1, 1));
-        let (log, mut bus) = rig();
         let mut fx = Sink::new(&log);
-        let mut soc = Soc::build(&mut st, &fdt, &mut azos_soc::regulator::Io { bus: &mut bus, i2c: None }, &mut fx);
+        let mut soc = Soc::build(&mut st, &fdt, &mut azos_soc::regulator::Io { i2c: None }, &mut fx);
         assert_eq!((soc.report.pin_controllers, soc.report.dropped), (1, 1), "{:?}", soc.report);
-        assert_eq!(soc.pins.select(&mut bus, &mut fx, &fdt, u, Sel::Name("default")), Err(Error::NoProvider));
+        assert_eq!(soc.pins.select(&mut fx, &fdt, u, Sel::Name("default")), Err(Error::NoProvider));
 
         // An image without the family has no pad controller.
+        let (log, bus) = rig();
         let mut st = Storage::new();
-        st.scan(&fdt, Families { jh7110: false, k1: false });
-        let (log, mut bus) = rig();
+        st.scan(&fdt, Families { jh7110: false, k1: false }, bus.windows());
         let mut fx = Sink::new(&log);
-        let soc = Soc::build(&mut st, &fdt, &mut azos_soc::regulator::Io { bus: &mut bus, i2c: None }, &mut fx);
+        let soc = Soc::build(&mut st, &fdt, &mut azos_soc::regulator::Io { i2c: None }, &mut fx);
         assert_eq!(soc.report.pin_controllers, 0);
     }
 }

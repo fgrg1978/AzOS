@@ -39,7 +39,8 @@ use crate::pd::{self, PowerDomains};
 use crate::pinctrl::{self, Pinctrl};
 use crate::regulator::{self, Io, RegulatorOps, Regulators};
 use crate::reset::{self, Resets};
-use crate::{Bus, Error, Result};
+use crate::{Error, Open, Result};
+use azos_drvkit::Mmio;
 
 /// The hardware families this image compiles providers for (Kconfig
 /// `SOC_JH7110`, `SOC_K1`). The generic providers, `fixed-clock` and
@@ -55,14 +56,14 @@ pub struct Families {
 }
 
 /// One clock controller of any family, so the tree's slots share a type.
-pub enum ClkProvider {
+pub enum ClkProvider<M> {
     Fixed(FixedClock),
-    Jh7110(Jh7110Clk),
-    Jh7110Pll(Jh7110Pll),
-    K1(K1Clk),
+    Jh7110(Jh7110Clk<M>),
+    Jh7110Pll(Jh7110Pll<M>),
+    K1(K1Clk<M>),
 }
 
-impl ClkProvider {
+impl<M: Mmio> ClkProvider<M> {
     fn ops(&self) -> &dyn ClockOps {
         match self {
             ClkProvider::Fixed(c) => c,
@@ -81,7 +82,7 @@ impl ClkProvider {
     }
 }
 
-impl ClockOps for ClkProvider {
+impl<M: Mmio> ClockOps for ClkProvider<M> {
     fn count(&self) -> u32 {
         self.ops().count()
     }
@@ -91,29 +92,29 @@ impl ClockOps for ClkProvider {
     fn input_names(&self) -> &'static [&'static str] {
         self.ops().input_names()
     }
-    fn parent(&mut self, bus: &mut dyn Bus, id: u32) -> Result<Parent> {
-        self.ops_mut().parent(bus, id)
+    fn parent(&mut self, id: u32) -> Result<Parent> {
+        self.ops_mut().parent(id)
     }
     fn gated(&self, id: u32) -> bool {
         self.ops().gated(id)
     }
-    fn enable(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()> {
-        self.ops_mut().enable(bus, id)
+    fn enable(&mut self, id: u32) -> Result<()> {
+        self.ops_mut().enable(id)
     }
-    fn disable(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()> {
-        self.ops_mut().disable(bus, id)
+    fn disable(&mut self, id: u32) -> Result<()> {
+        self.ops_mut().disable(id)
     }
-    fn is_enabled(&mut self, bus: &mut dyn Bus, id: u32) -> Result<bool> {
-        self.ops_mut().is_enabled(bus, id)
+    fn is_enabled(&mut self, id: u32) -> Result<bool> {
+        self.ops_mut().is_enabled(id)
     }
-    fn rate(&mut self, bus: &mut dyn Bus, id: u32, parent_rate: u64) -> Result<u64> {
-        self.ops_mut().rate(bus, id, parent_rate)
+    fn rate(&mut self, id: u32, parent_rate: u64) -> Result<u64> {
+        self.ops_mut().rate(id, parent_rate)
     }
-    fn set_rate(&mut self, bus: &mut dyn Bus, id: u32, rate: u64, parent_rate: u64) -> Result<u64> {
-        self.ops_mut().set_rate(bus, id, rate, parent_rate)
+    fn set_rate(&mut self, id: u32, rate: u64, parent_rate: u64) -> Result<u64> {
+        self.ops_mut().set_rate(id, rate, parent_rate)
     }
-    fn round_rate(&mut self, bus: &mut dyn Bus, id: u32, rate: u64, parent_rate: u64) -> Result<u64> {
-        self.ops_mut().round_rate(bus, id, rate, parent_rate)
+    fn round_rate(&mut self, id: u32, rate: u64, parent_rate: u64) -> Result<u64> {
+        self.ops_mut().round_rate(id, rate, parent_rate)
     }
 }
 
@@ -160,16 +161,16 @@ impl RegulatorOps for RegProvider {
 }
 
 /// The providers a tree describes, each with the node it is.
-pub struct Storage {
-    clk: [Option<(NodeId, ClkProvider)>; clk::MAX_PROVIDERS],
-    rst: [Option<(NodeId, Jh7110Reset)>; reset::MAX_PROVIDERS],
-    pd: [Option<(NodeId, Jh7110Pmu)>; pd::MAX_PROVIDERS],
-    pin: [Option<(NodeId, Jh7110Iomux)>; pinctrl::MAX_PROVIDERS],
+pub struct Storage<M> {
+    clk: [Option<(NodeId, ClkProvider<M>)>; clk::MAX_PROVIDERS],
+    rst: [Option<(NodeId, Jh7110Reset<M>)>; reset::MAX_PROVIDERS],
+    pd: [Option<(NodeId, Jh7110Pmu<M>)>; pd::MAX_PROVIDERS],
+    pin: [Option<(NodeId, Jh7110Iomux<M>)>; pinctrl::MAX_PROVIDERS],
     reg: [Option<(NodeId, RegProvider)>; regulator::MAX_REGULATORS],
     dropped: u8,
 }
 
-impl Default for Storage {
+impl<M> Default for Storage<M> {
     fn default() -> Self {
         Self::new()
     }
@@ -187,7 +188,7 @@ fn put<T>(slots: &mut [Option<(NodeId, T)>], dropped: &mut u8, node: NodeId, v: 
     }
 }
 
-impl Storage {
+impl<M> Storage<M> {
     pub const fn new() -> Self {
         Storage {
             clk: [const { None }; clk::MAX_PROVIDERS],
@@ -198,31 +199,39 @@ impl Storage {
             dropped: 0,
         }
     }
+}
 
-    /// Fill the slots from `fdt`. Call once, on an empty storage.
-    pub fn scan(&mut self, fdt: &Fdt<'_>, fam: Families) {
+impl<M: Mmio + Clone> Storage<M> {
+    /// Fill the slots from `fdt`. Call once, on an empty storage. A provider
+    /// that has registers gets its window from `map`, called with the `(base,
+    /// size)` of each distinct block once (the kernel's device mapping, `None`
+    /// when it was refused); a provider whose window was not given is not
+    /// built, because a manager must never touch a register nobody mapped. It
+    /// is counted in [`Report::dropped`], and so is one whose window is past
+    /// [`MAX_WINDOWS`] (no tree the families describe has one).
+    pub fn scan(&mut self, fdt: &Fdt<'_>, fam: Families, map: impl FnMut(u64, u64) -> Option<M>) -> Windows {
+        let mut open = Opener::new(map);
+        // A provider built, or one that matched but got no window.
+        macro_rules! provider {
+            ($slots:expr, $node:expr, $make:expr, $wrap:expr) => {{
+                let before = open.refused;
+                match $make {
+                    Some(p) => put(&mut $slots, &mut self.dropped, $node, $wrap(p)),
+                    None if open.refused != before => self.dropped = self.dropped.saturating_add(1),
+                    None => {}
+                }
+            }};
+        }
         fdt.walk(|n| {
             if fam.jh7110 {
-                if let Some(c) = Jh7110Clk::from_dt(fdt, n) {
-                    put(&mut self.clk, &mut self.dropped, n, ClkProvider::Jh7110(c));
-                }
-                if let Some(c) = Jh7110Pll::from_dt(fdt, n) {
-                    put(&mut self.clk, &mut self.dropped, n, ClkProvider::Jh7110Pll(c));
-                }
-                if let Some(r) = Jh7110Reset::from_dt(fdt, n) {
-                    put(&mut self.rst, &mut self.dropped, n, r);
-                }
-                if let Some(p) = Jh7110Pmu::from_dt(fdt, n) {
-                    put(&mut self.pd, &mut self.dropped, n, p);
-                }
-                if let Some(p) = Jh7110Iomux::from_dt(fdt, n) {
-                    put(&mut self.pin, &mut self.dropped, n, p);
-                }
+                provider!(self.clk, n, Jh7110Clk::from_dt(fdt, n, &mut open), ClkProvider::Jh7110);
+                provider!(self.clk, n, Jh7110Pll::from_dt(fdt, n, &mut open), ClkProvider::Jh7110Pll);
+                provider!(self.rst, n, Jh7110Reset::from_dt(fdt, n, &mut open), |r| r);
+                provider!(self.pd, n, Jh7110Pmu::from_dt(fdt, n, &mut open), |p| p);
+                provider!(self.pin, n, Jh7110Iomux::from_dt(fdt, n, &mut open), |p| p);
             }
             if fam.k1 {
-                if let Some(c) = K1Clk::from_dt(fdt, n) {
-                    put(&mut self.clk, &mut self.dropped, n, ClkProvider::K1(c));
-                }
+                provider!(self.clk, n, K1Clk::from_dt(fdt, n, &mut open), ClkProvider::K1);
                 if let Some(b) = P1Buck::from_dt(fdt, n) {
                     put(&mut self.reg, &mut self.dropped, n, RegProvider::P1(b));
                 }
@@ -246,119 +255,52 @@ impl Storage {
                 put(&mut self.clk, &mut self.dropped, n, ClkProvider::Fixed(c));
             }
         });
-    }
-
-    /// Map the register windows `(base, size)` of the providers that have
-    /// registers, each once, through `map` (the kernel's device mapping,
-    /// `false` when it was refused), and drop every provider whose window was
-    /// not mapped: a manager must never touch a register nobody mapped. A
-    /// provider dropped here is counted in [`Report::dropped`]. A
-    /// window past [`MAX_WINDOWS`] (no tree the families describe has one) is
-    /// not mapped and drops its provider the same way.
-    pub fn map_windows(&mut self, fdt: &Fdt<'_>, mut map: impl FnMut(u64, u64) -> bool) -> Windows {
-        let mut seen = Seen { seen: [(0, 0); MAX_WINDOWS], n: 0, failed: [(0, 0); MAX_WINDOWS], nfailed: 0 };
-        for (node, p) in self.clk.iter().flatten() {
-            let (ws, k) = clk_windows(fdt, *node, p);
-            for w in &ws[..k] {
-                seen.want(*w, &mut map);
-            }
-        }
-        for node in self
-            .rst
-            .iter()
-            .flatten()
-            .map(|(node, _)| *node)
-            .chain(self.pd.iter().flatten().map(|(node, _)| *node))
-            .chain(self.pin.iter().flatten().map(|(node, _)| *node))
-        {
-            if let Some(w) = fdt.reg(node) {
-                seen.want(w, &mut map);
-            }
-        }
-        let any_unmapped = seen.nfailed > 0 || seen.n == MAX_WINDOWS;
-        if any_unmapped {
-            let lost = |node: NodeId| fdt.reg(node).is_some_and(|w| seen.unmapped(&w));
-            let mut gone = 0u8;
-            for s in self.clk.iter_mut() {
-                if matches!(s, Some((node, p)) if { let (ws, k) = clk_windows(fdt, *node, p); ws[..k].iter().any(|w| seen.unmapped(w)) }) {
-                    *s = None;
-                    gone += 1;
-                }
-            }
-            for s in self.rst.iter_mut() {
-                if matches!(s, Some((node, _)) if lost(*node)) {
-                    *s = None;
-                    gone += 1;
-                }
-            }
-            for s in self.pd.iter_mut() {
-                if matches!(s, Some((node, _)) if lost(*node)) {
-                    *s = None;
-                    gone += 1;
-                }
-            }
-            for s in self.pin.iter_mut() {
-                if matches!(s, Some((node, _)) if lost(*node)) {
-                    *s = None;
-                    gone += 1;
-                }
-            }
-            self.dropped = self.dropped.saturating_add(gone);
-        }
-        Windows { mapped: (seen.n - seen.nfailed) as u8, failed: seen.nfailed as u8 }
+        Windows { mapped: open.mapped, failed: open.failed }
     }
 }
 
-/// The register windows of a clock provider: the node's own for a JH7110
-/// controller, its parent syscon's for the JH7110 PLLs, the three blocks of
-/// a K1 complex, none for a fixed clock.
-fn clk_windows(fdt: &Fdt<'_>, node: NodeId, p: &ClkProvider) -> ([(u64, u64); 3], usize) {
-    let mut ws = [(0, 0); 3];
-    match p {
-        ClkProvider::Fixed(_) => (ws, 0),
-        ClkProvider::Jh7110(_) => match fdt.reg(node) {
-            Some(w) => {
-                ws[0] = w;
-                (ws, 1)
-            }
-            None => (ws, 0),
-        },
-        ClkProvider::Jh7110Pll(c) => {
-            ws[0] = c.window();
-            (ws, 1)
-        }
-        ClkProvider::K1(c) => (c.windows(), 3),
-    }
-}
-
-/// The windows seen so far, each mapped once.
-struct Seen {
-    seen: [(u64, u64); MAX_WINDOWS],
+/// The windows asked for so far, each mapped once and shared by the providers
+/// that sit in it (the system clock and reset controller, the K1's blocks).
+struct Opener<M, F> {
+    map: F,
+    seen: [Option<((u64, u64), Option<M>)>; MAX_WINDOWS],
     n: usize,
-    failed: [(u64, u64); MAX_WINDOWS],
-    nfailed: usize,
+    mapped: u8,
+    failed: u8,
+    /// Requests answered `None`, repeats included.
+    refused: u32,
 }
 
-impl Seen {
-    /// Was `w` left unmapped: refused by the mapping, or past the room?
-    fn unmapped(&self, w: &(u64, u64)) -> bool {
-        self.failed[..self.nfailed].contains(w) || !self.seen[..self.n].contains(w)
+impl<M, F> Opener<M, F> {
+    fn new(map: F) -> Self {
+        Opener { map, seen: [const { None }; MAX_WINDOWS], n: 0, mapped: 0, failed: 0, refused: 0 }
     }
+}
 
-    fn want(&mut self, w: (u64, u64), map: &mut impl FnMut(u64, u64) -> bool) {
-        if self.seen[..self.n].contains(&w) {
-            return;
+impl<M: Clone, F: FnMut(u64, u64) -> Option<M>> Open<M> for Opener<M, F> {
+    fn open(&mut self, base: u64, size: u64) -> Option<M> {
+        let w = (base, size);
+        let known = self.seen[..self.n].iter().flatten().find(|(k, _)| *k == w).map(|(_, m)| m.clone());
+        let got = match known {
+            Some(m) => m,
+            // No room to track it: it is not mapped.
+            None if self.n == MAX_WINDOWS => None,
+            None => {
+                let m = (self.map)(base, size);
+                if m.is_some() {
+                    self.mapped += 1;
+                } else {
+                    self.failed += 1;
+                }
+                self.seen[self.n] = Some((w, m.clone()));
+                self.n += 1;
+                m
+            }
+        };
+        if got.is_none() {
+            self.refused += 1;
         }
-        if self.n == MAX_WINDOWS {
-            // No room to track it: it is not mapped (see `Seen::unmapped`).
-            return;
-        }
-        self.seen[self.n] = w;
-        self.n += 1;
-        if !map(w.0, w.1) {
-            self.failed[self.nfailed] = w;
-            self.nfailed += 1;
-        }
+        got
     }
 }
 
@@ -373,13 +315,13 @@ pub const MAX_CLK_WINDOWS: usize = 3;
 /// 2 is checked against it (`board_drivers_tests`).
 pub const MAX_WINDOWS_JH7110: usize = 4 + reset::MAX_PROVIDERS + pd::MAX_PROVIDERS + pinctrl::MAX_PROVIDERS;
 
-/// The most register windows [`Storage::map_windows`] tracks: the JH7110's
+/// The most register windows [`Storage::scan`] tracks: the JH7110's
 /// and the two a K1 complex adds to its one clock controller (a tree has one
 /// K1 complex: only its first APMU node is read, see `K1Clk::from_dt`). A
 /// window past it is not mapped, and its provider is dropped.
 pub const MAX_WINDOWS: usize = MAX_WINDOWS_JH7110 + MAX_CLK_WINDOWS - 1;
 
-/// What [`Storage::map_windows`] did.
+/// What [`Storage::scan`] did with the windows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Windows {
     /// Windows the mapping accepted.
@@ -423,7 +365,7 @@ pub struct Soc<'p> {
 impl<'p> Soc<'p> {
     /// Register `storage`'s providers, resolve the clock inputs against
     /// `fdt` and switch on the always-on rails through `fx`.
-    pub fn build(storage: &'p mut Storage, fdt: &Fdt<'_>, io: &mut Io<'_>, fx: &mut dyn EffectSink) -> Soc<'p> {
+    pub fn build<M: Mmio + 'p>(storage: &'p mut Storage<M>, fdt: &Fdt<'_>, io: &mut Io<'_>, fx: &mut dyn EffectSink) -> Soc<'p> {
         let Storage { clk, rst, pd, pin, reg, dropped } = storage;
         let mut clocks = ClockTree::new();
         let mut resets = Resets::new();

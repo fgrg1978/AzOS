@@ -149,17 +149,17 @@ fn pll(off: u64) -> u64 {
 /// axi_cfg0 /3, stg_axiahb /2, apb_bus /4. PLL1's prediv and PLL2's
 /// fbdiv share the word at 0x2c, PLL0's prediv and PLL1's fbdiv the one at
 /// 0x24.
-fn seed_firmware(bus: &mut TraceBus) {
+fn seed_firmware(bus: &TraceBus) {
     const INT: u32 = (1 << 15) | (1 << 16); // dacpd, dsmpd of PLL1/PLL2
-    bus.regs.insert(pll(0x18), (1 << 24) | (1 << 25));
-    bus.regs.insert(pll(0x1c), 125);
-    bus.regs.insert(pll(0x24), 3 | INT | (533 << 17));
-    bus.regs.insert(pll(0x2c), 12 | INT | (99 << 17));
-    bus.regs.insert(pll(0x34), 2);
-    bus.regs.insert(sys(5), 1 << 24);
-    bus.regs.insert(sys(7), 3);
-    bus.regs.insert(sys(8), 2);
-    bus.regs.insert(sys(11), 4);
+    bus.set(pll(0x18), (1 << 24) | (1 << 25));
+    bus.set(pll(0x1c), 125);
+    bus.set(pll(0x24), 3 | INT | (533 << 17));
+    bus.set(pll(0x2c), 12 | INT | (99 << 17));
+    bus.set(pll(0x34), 2);
+    bus.set(sys(5), 1 << 24);
+    bus.set(sys(7), 3);
+    bus.set(sys(8), 2);
+    bus.set(sys(11), 4);
 }
 
 struct Rig<'p> {
@@ -169,17 +169,16 @@ struct Rig<'p> {
     log: std::rc::Rc<Log>,
 }
 
-fn rig<'p>(st: &'p mut Storage, fdt: &Fdt<'_>) -> Rig<'p> {
-    st.scan(fdt, Families { jh7110: true, k1: false });
-    let w = st.map_windows(fdt, |_, _| true);
-    assert_eq!(w.failed, 0);
+fn rig<'p>(st: &'p mut Storage<Win>, fdt: &Fdt<'_>) -> Rig<'p> {
     let log = Log::new();
-    let mut bus = TraceBus::new(&log).hook(model());
+    let bus = TraceBus::new(&log).hook(model());
+    let w = st.scan(fdt, Families { jh7110: true, k1: false }, bus.windows());
+    assert_eq!(w.failed, 0);
     let mut fx = Sink::new(&log);
-    let soc = Soc::build(st, fdt, &mut Io { bus: &mut bus, i2c: None }, &mut fx);
+    let soc = Soc::build(st, fdt, &mut Io { i2c: None }, &mut fx);
     // syscrg, the PLLs, the two fixed clocks: inside the six clock slots.
     assert_eq!((soc.report.clocks, soc.report.dropped), (4, 0));
-    seed_firmware(&mut bus);
+    seed_firmware(&bus);
     log.clear();
     Rig { soc, bus, fx, log }
 }
@@ -193,7 +192,7 @@ fn the_plls_read_what_the_firmware_programmed() {
     let crg = fdt.by_phandle(SYSCRG).unwrap();
     for (name, hz) in [("pll0_out", 1_000_000_000), ("pll1_out", 1_066_000_000), ("pll2_out", 1_188_000_000)] {
         let c = r.soc.clocks.get(&fdt, crg, Sel::Name(name)).unwrap();
-        assert_eq!(r.soc.clocks.rate(&mut r.bus, c).unwrap(), hz, "{name}");
+        assert_eq!(r.soc.clocks.rate(c).unwrap(), hz, "{name}");
     }
     // The block is read, never written.
     assert!(r.log.writes().is_empty());
@@ -208,23 +207,23 @@ fn a_pll_in_fractional_mode_powered_down_or_unknown() {
     let crg = fdt.by_phandle(SYSCRG).unwrap();
     let pll2 = r.soc.clocks.get(&fdt, crg, Sel::Name("pll2_out")).unwrap();
     // dacpd = dsmpd = 0: fbdiv 99 + frac 0.5 (0x80_0000 / 2^24), prediv 2.
-    r.bus.regs.insert(pll(0x2c), 12 | (99 << 17));
-    r.bus.regs.insert(pll(0x30), 0x80_0000);
-    assert_eq!(r.soc.clocks.rate(&mut r.bus, pll2).unwrap(), 1_194_000_000);
+    r.bus.set(pll(0x2c), 12 | (99 << 17));
+    r.bus.set(pll(0x30), 0x80_0000);
+    assert_eq!(r.soc.clocks.rate(pll2).unwrap(), 1_194_000_000);
     // postdiv1 (bits 29:28) divides by 2^n.
-    r.bus.regs.insert(pll(0x30), 0x80_0000 | (1 << 28));
-    assert_eq!(r.soc.clocks.rate(&mut r.bus, pll2).unwrap(), 597_000_000);
+    r.bus.set(pll(0x30), 0x80_0000 | (1 << 28));
+    assert_eq!(r.soc.clocks.rate(pll2).unwrap(), 597_000_000);
     // pd (bit 27) set: stopped.
-    r.bus.regs.insert(pll(0x30), 1 << 27);
-    assert_eq!(r.soc.clocks.rate(&mut r.bus, pll2).unwrap(), 0);
+    r.bus.set(pll(0x30), 1 << 27);
+    assert_eq!(r.soc.clocks.rate(pll2).unwrap(), 0);
     // dacpd without dsmpd: no mode the formula covers.
-    r.bus.regs.insert(pll(0x30), 0);
-    r.bus.regs.insert(pll(0x2c), 12 | (1 << 15) | (99 << 17));
-    assert_eq!(r.soc.clocks.rate(&mut r.bus, pll2), Err(Error::Hardware));
+    r.bus.set(pll(0x30), 0);
+    r.bus.set(pll(0x2c), 12 | (1 << 15) | (99 << 17));
+    assert_eq!(r.soc.clocks.rate(pll2), Err(Error::Hardware));
     // prediv 0 (M is 1..63).
-    r.bus.regs.insert(pll(0x2c), 12 | (3 << 15) | (99 << 17));
-    r.bus.regs.insert(pll(0x34), 0);
-    assert_eq!(r.soc.clocks.rate(&mut r.bus, pll2), Err(Error::Hardware));
+    r.bus.set(pll(0x2c), 12 | (3 << 15) | (99 << 17));
+    r.bus.set(pll(0x34), 0);
+    assert_eq!(r.soc.clocks.rate(pll2), Err(Error::Hardware));
 }
 
 #[test]
@@ -237,9 +236,9 @@ fn the_vf2_i2c_node_resolves_a_rate_and_binds() {
     let c = r.soc.clocks.get(&fdt, i2c, Sel::Index(0)).unwrap();
     assert_eq!(c.id as u32, I2C0_APB);
     // 1188 MHz / 3 / 2 / 4.
-    assert_eq!(r.soc.clocks.rate(&mut r.bus, c).unwrap(), 49_500_000);
+    assert_eq!(r.soc.clocks.rate(c).unwrap(), 49_500_000);
 
-    let a = bind::bind(&mut r.soc, &fdt, &mut r.bus, &mut r.fx, i2c).unwrap();
+    let a = bind::bind(&mut r.soc, &fdt, &mut r.fx, i2c).unwrap();
     assert_eq!(a, Applied { domains: 0, rates: 0, clocks: 1, resets: 1, pins: false, unmodelled: 0 });
     // apb0 then the I2C's own gate, root first; nothing written in the PLLs.
     let gates: Vec<_> = r.log.writes().into_iter().filter(|(a, v)| *a < SYSCON_BASE && v & (1 << 31) != 0).collect();
@@ -288,7 +287,7 @@ impl Dw {
 /// hold times.
 fn timing(r: &mut Rig<'_>, fdt: &Fdt<'_>, n: azos_soc::NodeId) -> Timing {
     let cell = |name: &str| fdt.u32_prop(n, name);
-    let live = r.soc.clocks.get(fdt, n, Sel::Index(0)).ok().and_then(|c| r.soc.clocks.rate(&mut r.bus, c).ok());
+    let live = r.soc.clocks.get(fdt, n, Sel::Index(0)).ok().and_then(|c| r.soc.clocks.rate(c).ok());
     Timing {
         ic_clk_hz: live.filter(|&hz| hz != 0),
         bus_hz: cell("clock-frequency").unwrap(),
@@ -306,7 +305,7 @@ fn the_designware_driver_computes_its_counts_from_that_rate() {
     let mut st = Storage::new();
     let mut r = rig(&mut st, &fdt);
     let i2c = by_path(&fdt, I2C0).unwrap();
-    bind::bind(&mut r.soc, &fdt, &mut r.bus, &mut r.fx, i2c).unwrap();
+    bind::bind(&mut r.soc, &fdt, &mut r.fx, i2c).unwrap();
     let t = timing(&mut r, &fdt, i2c);
     assert_eq!(t.ic_clk_hz, Some(49_500_000));
 
@@ -330,14 +329,14 @@ fn bind_on_board(path: &str) -> (Applied, Vec<(u64, u32)>, u64) {
     let mut st = Storage::new();
     let mut r = rig(&mut st, &fdt);
     let n = by_path(&fdt, path).unwrap();
-    let a = bind::bind(&mut r.soc, &fdt, &mut r.bus, &mut r.fx, n).unwrap_or_else(|e| panic!("{path}: bind refused: {e:?}"));
+    let a = bind::bind(&mut r.soc, &fdt, &mut r.fx, n).unwrap_or_else(|e| panic!("{path}: bind refused: {e:?}"));
     let writes = r.log.writes();
     assert!(writes.iter().all(|(a, _)| !(SYSCON_BASE..SYSCON_BASE + 0x1000).contains(a)), "{path} wrote a PLL");
     let gates = writes.iter().copied().filter(|(a, v)| (SYSCRG_BASE..SYSCRG_BASE + 0x2f8).contains(a) && v & (1 << 31) != 0).collect();
     // The rate of the node's last clock, as a driver would read it.
     let last = consumer_count(&fdt, n) - 1;
     let c = r.soc.clocks.get(&fdt, n, Sel::Index(last)).unwrap();
-    let hz = r.soc.clocks.rate(&mut r.bus, c).unwrap();
+    let hz = r.soc.clocks.rate(c).unwrap();
     (a, gates, hz)
 }
 
@@ -403,11 +402,11 @@ fn every_table_clock_resolves_within_the_depth_limit() {
     // The dividers the firmware seed leaves alone read 0 (stopped): the CPU
     // ones, the card clocks, the sensing clock.
     for id in [1u32, 2, 93, 94, 130] {
-        r.bus.regs.insert(sys(id), 1);
+        r.bus.set(sys(id), 1);
     }
     for d in azos_soc::jh7110::clk::SYS_CLOCKS {
         let c = Clk { prov, id: d.id as u16 };
-        let hz = r.soc.clocks.rate(&mut r.bus, c).unwrap_or_else(|e| panic!("{} ({}): {e:?}", d.name, d.id));
+        let hz = r.soc.clocks.rate(c).unwrap_or_else(|e| panic!("{} ({}): {e:?}", d.name, d.id));
         assert!(hz > 0, "{} ({})", d.name, d.id);
     }
 }

@@ -129,12 +129,12 @@ pub(crate) struct Rig<'p> {
 }
 
 impl<'p> Rig<'p> {
-    pub(crate) fn new(st: &'p mut Storage, fdt: &Fdt<'_>, fam: Families) -> Self {
-        st.scan(fdt, fam);
+    pub(crate) fn new(st: &'p mut Storage<Win>, fdt: &Fdt<'_>, fam: Families) -> Self {
         let log = Log::new();
-        let mut bus = TraceBus::new(&log).hook(model());
+        let bus = TraceBus::new(&log).hook(model());
+        st.scan(fdt, fam, bus.windows());
         let mut fx = Sink::new(&log);
-        let soc = Soc::build(st, fdt, &mut Io { bus: &mut bus, i2c: None }, &mut fx);
+        let soc = Soc::build(st, fdt, &mut Io { i2c: None }, &mut fx);
         Rig { soc, bus, fx, log }
     }
 
@@ -144,11 +144,11 @@ impl<'p> Rig<'p> {
     }
 
     pub(crate) fn bind(&mut self, fdt: &Fdt<'_>, node: NodeId) -> azos_soc::Result<Applied> {
-        bind::bind(&mut self.soc, fdt, &mut self.bus, &mut self.fx, node)
+        bind::bind(&mut self.soc, fdt, &mut self.fx, node)
     }
 
     pub(crate) fn unbind(&mut self, fdt: &Fdt<'_>, node: NodeId) -> azos_soc::Result<()> {
-        bind::unbind(&mut self.soc, fdt, &mut self.bus, &mut self.fx, node)
+        bind::unbind(&mut self.soc, fdt, &mut self.fx, node)
     }
 
     /// The effects so far as `(kind, op, id)`.
@@ -157,7 +157,7 @@ impl<'p> Rig<'p> {
     }
 
     fn mode(&self) -> u32 {
-        self.bus.regs.get(&(PMU_BASE + 0x80)).copied().unwrap_or(0)
+        self.bus.peek(PMU_BASE + 0x80).unwrap_or(0)
     }
 }
 
@@ -194,9 +194,9 @@ fn bind_gives_the_domain_the_clocks_and_the_resets_in_that_order() {
     assert_eq!(rig.mode() & (1 << 2), 1 << 2, "the domain is on");
     let uart_core = rig.soc.clocks.get(&fdt, node, Sel::Index(0)).unwrap();
     assert_eq!(rig.soc.clocks.refs(uart_core), 1);
-    assert!(rig.soc.clocks.is_enabled(&mut rig.bus, uart_core).unwrap());
+    assert!(rig.soc.clocks.is_enabled(uart_core).unwrap());
     let r = rig.soc.resets.get(&fdt, node, Sel::Index(0)).unwrap();
-    assert!(!rig.soc.resets.is_asserted(&mut rig.bus, r).unwrap());
+    assert!(!rig.soc.resets.is_asserted(r).unwrap());
 }
 
 #[test]
@@ -264,7 +264,7 @@ fn a_refused_clock_unwinds_the_earlier_ones_and_the_domain() {
     assert!(!ops.iter().any(|o| o.0 == RESET || o.0 == PIN), "{ops:?}");
     let c = rig.soc.clocks.get(&fdt, node, Sel::Index(0)).unwrap();
     assert_eq!(rig.soc.clocks.refs(c), 0);
-    assert!(!rig.soc.clocks.is_enabled(&mut rig.bus, c).unwrap());
+    assert!(!rig.soc.clocks.is_enabled(c).unwrap());
 }
 
 #[test]
@@ -392,7 +392,7 @@ fn assigned_clock_rates_are_set_before_the_clocks_open_and_a_zero_rate_is_left_a
     assert_eq!(fx.iter().filter(|e| e.op == Op::SetRate).count(), 1, "the 0 Hz entry is not applied");
     assert_eq!(fx[1].op, Op::Enable, "then the gate");
     // 24 MHz oscillator / 2 in the divider register.
-    assert_eq!(rig.bus.regs.get(&(SYSCRG_BASE + 4 * 7)).map(|v| v & 0xff_ffff), Some(2));
+    assert_eq!(rig.bus.peek(SYSCRG_BASE + 4 * 7).map(|v| v & 0xff_ffff), Some(2));
     // The placeholder kept its index: the one clock is entry 1.
     assert!(rig.soc.clocks.get(&fdt, node, Sel::Index(0)).is_err());
     let c: Clk = rig.soc.clocks.get(&fdt, node, Sel::Index(1)).unwrap();

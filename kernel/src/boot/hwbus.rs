@@ -298,12 +298,12 @@ fn dw_i2c_timing(dev: &Device) -> azos_drv_bus::i2c_dw::Timing {
     use azos_drv_bus::i2c_dw::Timing;
     #[cfg(feature = "soc")]
     if let Some(node) = dev.dt_node {
-        let facts = super::soc::with(|fdt, soc, bus, _| {
+        let facts = super::soc::with(|fdt, soc, _| {
             use azos_drv_bus::i2c_dw::DEFAULT_BUS_HZ;
             use azos_soc::consumer::Sel;
             let n = azos_soc::NodeId(node);
             let cell = |name: &str| fdt.prop(n, name).and_then(|v| azos_soc::fdt::cell(v, 0));
-            let live = soc.clocks.get(fdt, n, Sel::Index(0)).ok().and_then(|c| soc.clocks.rate(bus, c).ok()).filter(|&hz| hz != 0);
+            let live = soc.clocks.get(fdt, n, Sel::Index(0)).ok().and_then(|c| soc.clocks.rate(c).ok()).filter(|&hz| hz != 0);
             Timing {
                 ic_clk_hz: live.or_else(|| tree_clock_rate(fdt, n, Sel::Index(0))),
                 bus_hz: cell("clock-frequency").unwrap_or(DEFAULT_BUS_HZ),
@@ -414,9 +414,9 @@ enum CsFact {
 fn spi_facts(dev: &Device, clock: azos_soc::consumer::Sel<'_>) -> Option<SpiFacts> {
     use azos_drv_bus::spi_ctl::{decode_cs_gpios, MAX_CS};
     let node = dev.dt_node?;
-    super::soc::with(|fdt, soc, bus, _| {
+    super::soc::with(|fdt, soc, _| {
         let n = azos_soc::NodeId(node);
-        let live = soc.clocks.get(fdt, n, clock).ok().and_then(|c| soc.clocks.rate(bus, c).ok()).filter(|&hz| hz != 0);
+        let live = soc.clocks.get(fdt, n, clock).ok().and_then(|c| soc.clocks.rate(c).ok()).filter(|&hz| hz != 0);
         let clk_hz = live.or_else(|| tree_clock_rate(fdt, n, clock)).map_or(0, |hz| u32::try_from(hz).unwrap_or(0));
         let mut cs = [None; MAX_CS];
         let decoded = fdt.prop(n, "cs-gpios").map(|v| {
@@ -621,10 +621,10 @@ pub(super) fn attach_dwmshc(dev: &Device) -> Result<(), hwbus::ProbeError> {
     use azos_drv_block::dwmshc;
     let Some(node) = dev.dt_node else { return Err(hwbus::ProbeError::NoSuchDriver) };
     #[cfg(feature = "soc")]
-    let facts = super::soc::with(|fdt, soc, bus, _| {
+    let facts = super::soc::with(|fdt, soc, _| {
         let n = azos_soc::NodeId(node);
         let cell = |name: &str| fdt.prop(n, name).and_then(|v| azos_soc::fdt::cell(v, 0));
-        let live = soc.clocks.get(fdt, n, azos_soc::consumer::Sel::Name("ciu")).ok().and_then(|c| soc.clocks.rate(bus, c).ok());
+        let live = soc.clocks.get(fdt, n, azos_soc::consumer::Sel::Name("ciu")).ok().and_then(|c| soc.clocks.rate(c).ok());
         (fdt.prop(n, "non-removable").is_some(), cell("fifo-depth"), live.or_else(|| tree_clock_rate(fdt, n, azos_soc::consumer::Sel::Name("ciu"))))
     });
     // Without the SoC frameworks (Kconfig SOC_FRAMEWORKS, on by default for
@@ -687,7 +687,7 @@ pub(super) fn attach_gpio(dev: &Device) -> Result<(), hwbus::ProbeError> {
 fn describe_gpio_keys(node: u32) {
     use azos_drv_gpio::gpio::{self, KeyLine};
     let mut described = 0u32;
-    super::soc::with(|fdt, _, _, _| {
+    super::soc::with(|fdt, _, _| {
         let ctrl = azos_soc::NodeId(node);
         let Some(ncells) = fdt.u32_prop(ctrl, "#gpio-cells").map(|n| n as usize) else { return };
         if ncells == 0 || ncells > 4 {

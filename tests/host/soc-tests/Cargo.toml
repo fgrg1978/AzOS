@@ -9,6 +9,7 @@ description = "Host-side tests for crates/drivers/soc (device-tree reader, consu
 # Run with:  cd tests/host/soc-tests && cargo test
 #            cargo test --features effect-after-write-canary   (the ordering rows must FAIL)
 #            cargo test --features bind-skip-pinctrl-canary   (the default-pin-state row must FAIL)
+#            cargo test --features window-escape-canary   (the window-bound row must FAIL)
 
 [dependencies]
 azos_soc = { path = "../../../crates/drivers/soc" }
@@ -26,6 +27,8 @@ azos_energy = { path = "../../../crates/core/energy" }
 effect-after-write-canary = ["azos_soc/effect-after-write-canary"]
 # Mirrors azos_soc's bind canary: `bind` leaves out the pin state.
 bind-skip-pinctrl-canary = ["azos_soc/bind-skip-pinctrl-canary"]
+# Mirrors azos_soc's window canary: the system clock controller leaves its window.
+window-escape-canary = ["azos_soc/window-escape-canary"]
 
 [profile.release]
 overflow-checks = true

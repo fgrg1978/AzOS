@@ -19,7 +19,7 @@
 use crate::consumer::{self, Entry, Sel};
 use crate::effect::{self, issue, Class, Effect, EffectSink, Op};
 use crate::fdt::{Fdt, NodeId};
-use crate::{Bus, Error, Result};
+use crate::{Error, Result};
 
 /// Controllers a tree holds.
 pub const MAX_PROVIDERS: usize = 6;
@@ -67,29 +67,29 @@ pub trait ClockOps {
         &[]
     }
     /// Where `id` gets its input now (a mux reads its select field).
-    fn parent(&mut self, bus: &mut dyn Bus, id: u32) -> Result<Parent>;
+    fn parent(&mut self, id: u32) -> Result<Parent>;
     /// Does `id` have a gate. A clock without one (a divider, a mux, a
     /// fixed clock) is counted but never switched: `enable` and `disable`
     /// are not called for it and it produces no effect record.
     fn gated(&self, id: u32) -> bool;
     /// Open the gate of `id`.
-    fn enable(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()>;
+    fn enable(&mut self, id: u32) -> Result<()>;
     /// Close the gate of `id`.
-    fn disable(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()>;
+    fn disable(&mut self, id: u32) -> Result<()>;
     /// Is the gate of `id` open.
-    fn is_enabled(&mut self, bus: &mut dyn Bus, id: u32) -> Result<bool>;
+    fn is_enabled(&mut self, id: u32) -> Result<bool>;
     /// The rate of `id` given its parent's (0 for a root that has no rate of
     /// its own to report is a provider bug: a fixed clock reports its rate).
-    fn rate(&mut self, bus: &mut dyn Bus, id: u32, parent_rate: u64) -> Result<u64>;
+    fn rate(&mut self, id: u32, parent_rate: u64) -> Result<u64>;
     /// Set `id` to the closest rate it can make and return that rate.
-    fn set_rate(&mut self, bus: &mut dyn Bus, id: u32, rate: u64, parent_rate: u64) -> Result<u64>;
+    fn set_rate(&mut self, id: u32, rate: u64, parent_rate: u64) -> Result<u64>;
     /// The rate [`ClockOps::set_rate`] would reach for `rate`, writing
     /// nothing. A consumer that must know the real frequency before it moves
     /// (the K1's rail has to carry the clock that results, not the one that
     /// was asked for) uses it. A provider that cannot tell answers
     /// `Unsupported`.
-    fn round_rate(&mut self, bus: &mut dyn Bus, id: u32, rate: u64, parent_rate: u64) -> Result<u64> {
-        let _ = (bus, id, rate, parent_rate);
+    fn round_rate(&mut self, id: u32, rate: u64, parent_rate: u64) -> Result<u64> {
+        let _ = (id, rate, parent_rate);
         Err(Error::Unsupported)
     }
 }
@@ -198,9 +198,9 @@ impl<'p> ClockTree<'p> {
     }
 
     /// The parent of `clk` now, `None` for a root.
-    pub fn parent(&mut self, bus: &mut dyn Bus, clk: Clk) -> Result<Option<Clk>> {
+    pub fn parent(&mut self, clk: Clk) -> Result<Option<Clk>> {
         let s = self.slot(clk)?;
-        match s.ops.parent(bus, clk.id as u32)? {
+        match s.ops.parent(clk.id as u32)? {
             Parent::None => Ok(None),
             Parent::Local(id) => {
                 if id >= s.ops.count() {
@@ -216,10 +216,10 @@ impl<'p> ClockTree<'p> {
     }
 
     /// `clk` and its ancestors, `clk` first; the count.
-    fn chain(&mut self, bus: &mut dyn Bus, clk: Clk) -> Result<([Clk; MAX_DEPTH], usize)> {
+    fn chain(&mut self, clk: Clk) -> Result<([Clk; MAX_DEPTH], usize)> {
         let mut out = [clk; MAX_DEPTH];
         let mut n = 1;
-        while let Some(p) = self.parent(bus, out[n - 1])? {
+        while let Some(p) = self.parent(out[n - 1])? {
             if n == MAX_DEPTH || out[..n].contains(&p) {
                 return Err(Error::Depth);
             }
@@ -239,20 +239,20 @@ impl<'p> ClockTree<'p> {
     }
 
     /// Is `clk` running: its gate is open, or it has none.
-    pub fn is_enabled(&mut self, bus: &mut dyn Bus, clk: Clk) -> Result<bool> {
+    pub fn is_enabled(&mut self, clk: Clk) -> Result<bool> {
         let s = self.slot(clk)?;
         if !s.ops.gated(clk.id as u32) {
             return Ok(true);
         }
-        s.ops.is_enabled(bus, clk.id as u32)
+        s.ops.is_enabled(clk.id as u32)
     }
 
     /// The rate of `clk`, computed from the root down.
-    pub fn rate(&mut self, bus: &mut dyn Bus, clk: Clk) -> Result<u64> {
-        let (chain, n) = self.chain(bus, clk)?;
+    pub fn rate(&mut self, clk: Clk) -> Result<u64> {
+        let (chain, n) = self.chain(clk)?;
         let mut rate = 0u64;
         for c in chain[..n].iter().rev() {
-            rate = self.slot(*c)?.ops.rate(bus, c.id as u32, rate)?;
+            rate = self.slot(*c)?.ops.rate(c.id as u32, rate)?;
         }
         Ok(rate)
     }
@@ -261,32 +261,32 @@ impl<'p> ClockTree<'p> {
     /// reached. A change of rate does not change the clock's children's
     /// dividers: their rates follow, which the consumers see on the next
     /// [`ClockTree::rate`].
-    pub fn set_rate(&mut self, bus: &mut dyn Bus, fx: &mut dyn EffectSink, clk: Clk, hz: u64) -> Result<u64> {
-        let (chain, n) = self.chain(bus, clk)?;
+    pub fn set_rate(&mut self, fx: &mut dyn EffectSink, clk: Clk, hz: u64) -> Result<u64> {
+        let (chain, n) = self.chain(clk)?;
         let mut parent_rate = 0u64;
         for c in chain[1..n].iter().rev() {
-            parent_rate = self.slot(*c)?.ops.rate(bus, c.id as u32, parent_rate)?;
+            parent_rate = self.slot(*c)?.ops.rate(c.id as u32, parent_rate)?;
         }
         let s = self.slot(clk)?;
-        issue(fx, fx_of(clk, Op::SetRate, Class::Reversible, hz), || s.ops.set_rate(bus, clk.id as u32, hz, parent_rate))
+        issue(fx, fx_of(clk, Op::SetRate, Class::Reversible, hz), || s.ops.set_rate(clk.id as u32, hz, parent_rate))
     }
 
     /// The rate [`ClockTree::set_rate`] would reach for `hz`, computed from the
     /// registers as they are now; nothing is written and nothing is recorded.
-    pub fn round_rate(&mut self, bus: &mut dyn Bus, clk: Clk, hz: u64) -> Result<u64> {
-        let (chain, n) = self.chain(bus, clk)?;
+    pub fn round_rate(&mut self, clk: Clk, hz: u64) -> Result<u64> {
+        let (chain, n) = self.chain(clk)?;
         let mut parent_rate = 0u64;
         for c in chain[1..n].iter().rev() {
-            parent_rate = self.slot(*c)?.ops.rate(bus, c.id as u32, parent_rate)?;
+            parent_rate = self.slot(*c)?.ops.rate(c.id as u32, parent_rate)?;
         }
-        self.slot(clk)?.ops.round_rate(bus, clk.id as u32, hz, parent_rate)
+        self.slot(clk)?.ops.round_rate(clk.id as u32, hz, parent_rate)
     }
 
     /// Take a reference on `clk`. The first one opens the gates up the chain,
     /// root first; if one step fails (the hardware or a refused effect), the
     /// gates already opened are closed again and nothing is counted.
-    pub fn enable(&mut self, bus: &mut dyn Bus, fx: &mut dyn EffectSink, clk: Clk) -> Result<()> {
-        let (chain, n) = self.chain(bus, clk)?;
+    pub fn enable(&mut self, fx: &mut dyn EffectSink, clk: Clk) -> Result<()> {
+        let (chain, n) = self.chain(clk)?;
         // The clocks that go 0 -> 1: from `clk` up to (not including) the
         // first ancestor that is already held.
         let mut first_held = n;
@@ -302,7 +302,7 @@ impl<'p> ClockTree<'p> {
                 if !s.ops.gated(c.id as u32) {
                     return Ok(());
                 }
-                issue(fx, fx_of(c, Op::Enable, Class::Reversible, 1), || s.ops.enable(bus, c.id as u32))
+                issue(fx, fx_of(c, Op::Enable, Class::Reversible, 1), || s.ops.enable(c.id as u32))
             });
             if let Err(e) = res {
                 for u in chain[k + 1..first_held].iter() {
@@ -310,7 +310,7 @@ impl<'p> ClockTree<'p> {
                         if !s.ops.gated(u.id as u32) {
                             return Ok(());
                         }
-                        issue(fx, fx_of(*u, Op::Disable, Class::Safe, 0), || s.ops.disable(bus, u.id as u32))
+                        issue(fx, fx_of(*u, Op::Disable, Class::Safe, 0), || s.ops.disable(u.id as u32))
                     });
                 }
                 return Err(e);
@@ -333,8 +333,8 @@ impl<'p> ClockTree<'p> {
 
     /// Drop a reference on `clk`. The last one closes its gate, and each
     /// ancestor whose last holder this was.
-    pub fn disable(&mut self, bus: &mut dyn Bus, fx: &mut dyn EffectSink, clk: Clk) -> Result<()> {
-        let (chain, n) = self.chain(bus, clk)?;
+    pub fn disable(&mut self, fx: &mut dyn EffectSink, clk: Clk) -> Result<()> {
+        let (chain, n) = self.chain(clk)?;
         for c in chain[..n].iter() {
             let refs = self.refs(*c);
             if refs == 0 {
@@ -346,7 +346,7 @@ impl<'p> ClockTree<'p> {
             }
             let s = self.slot(*c)?;
             if s.ops.gated(c.id as u32) {
-                issue(fx, fx_of(*c, Op::Disable, Class::Safe, 0), || s.ops.disable(bus, c.id as u32))?;
+                issue(fx, fx_of(*c, Op::Disable, Class::Safe, 0), || s.ops.disable(c.id as u32))?;
             }
             s.refs[c.id as usize] = 0;
         }

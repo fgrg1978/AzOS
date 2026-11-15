@@ -4,7 +4,7 @@
 //! recording effect sink that share one ordered log.
 
 use azos_soc::clk::{Clk, ClockTree};
-use azos_soc::{Bus, Effect, EffectSink, Error, Refused};
+use azos_soc::{Effect, EffectSink, Error, Refused};
 use azos_thermal::k1_soc::K1Clocks;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -141,40 +141,103 @@ impl Log {
 
 pub type Hook = Box<dyn FnMut(&mut HashMap<u64, u32>, u64, u32)>;
 
-pub struct TraceBus {
-    pub regs: HashMap<u64, u32>,
-    pub log: Rc<Log>,
+struct Space {
+    regs: HashMap<u64, u32>,
     hook: Option<Hook>,
+}
+
+/// One register space every window of a test is a view of, so a hook sees the
+/// whole of it (the K1's PLL lock is in another block than the write that
+/// starts it) and the log orders every access with the effects.
+#[derive(Clone)]
+pub struct TraceBus {
+    space: Rc<RefCell<Space>>,
+    pub log: Rc<Log>,
 }
 
 impl TraceBus {
     pub fn new(log: &Rc<Log>) -> Self {
-        TraceBus { regs: HashMap::new(), log: log.clone(), hook: None }
+        TraceBus { space: Rc::new(RefCell::new(Space { regs: HashMap::new(), hook: None })), log: log.clone() }
     }
-    pub fn with(mut self, addr: u64, val: u32) -> Self {
-        self.regs.insert(addr, val);
+    pub fn with(self, addr: u64, val: u32) -> Self {
+        self.set(addr, val);
         self
     }
     /// A model of the hardware: called after every write is stored.
-    pub fn hook(mut self, h: Hook) -> Self {
-        self.hook = Some(h);
+    pub fn hook(self, h: Hook) -> Self {
+        self.space.borrow_mut().hook = Some(h);
         self
+    }
+    /// The test's side of a register: no log.
+    pub fn set(&self, addr: u64, val: u32) {
+        self.space.borrow_mut().regs.insert(addr, val);
+    }
+    pub fn reg(&self, addr: u64) -> u32 {
+        self.space.borrow().regs[&addr]
+    }
+    pub fn peek(&self, addr: u64) -> Option<u32> {
+        self.space.borrow().regs.get(&addr).copied()
+    }
+    fn read32(&self, addr: u64) -> u32 {
+        self.log.0.borrow_mut().push(Ev::R(addr));
+        self.space.borrow().regs.get(&addr).copied().unwrap_or(0)
+    }
+    fn write32(&self, addr: u64, val: u32) {
+        self.log.0.borrow_mut().push(Ev::W(addr, val));
+        let mut sp = self.space.borrow_mut();
+        sp.regs.insert(addr, val);
+        let Space { regs, hook } = &mut *sp;
+        if let Some(h) = hook.as_mut() {
+            h(regs, addr, val);
+        }
+    }
+    /// What the providers are given for a window: a view of this space at the
+    /// block's base.
+    pub fn windows(&self) -> impl FnMut(u64, u64) -> Option<Win> {
+        let bus = self.clone();
+        move |base, size| Some(Win { bus: bus.clone(), base, size })
+    }
+    /// The same, refusing the blocks `refuse` names.
+    pub fn windows_refusing(&self, refuse: impl Fn(u64) -> bool) -> impl FnMut(u64, u64) -> Option<Win> {
+        let bus = self.clone();
+        move |base, size| (!refuse(base)).then(|| Win { bus: bus.clone(), base, size })
     }
 }
 
-impl Bus for TraceBus {
-    fn read32(&mut self, addr: u64) -> u32 {
-        self.log.0.borrow_mut().push(Ev::R(addr));
-        self.regs.get(&addr).copied().unwrap_or(0)
+/// Windows over a space nobody looks at: for a test that only asks whether a
+/// node is a provider.
+pub fn scratch() -> impl FnMut(u64, u64) -> Option<Win> {
+    TraceBus::new(&Log::new()).windows()
+}
+
+/// A window of a [`TraceBus`]: every access is the space's at `base + offset`,
+/// and one past the block's size is the provider reaching into a neighbour.
+#[derive(Clone)]
+pub struct Win {
+    bus: TraceBus,
+    base: u64,
+    size: u64,
+}
+
+/// A window of unbounded size, for a test that builds a provider by hand.
+pub fn win_at(bus: &TraceBus, base: u64) -> Win {
+    Win { bus: bus.clone(), base, size: u64::MAX }
+}
+
+impl Win {
+    fn inside(&self, off: usize) -> u64 {
+        assert!(off as u64 + 4 <= self.size, "{off:#x} is past the {:#x}-byte window at {:#x}", self.size, self.base);
+        self.base + off as u64
     }
-    fn write32(&mut self, addr: u64, val: u32) {
-        self.log.0.borrow_mut().push(Ev::W(addr, val));
-        self.regs.insert(addr, val);
-        if let Some(h) = self.hook.as_mut() {
-            h(&mut self.regs, addr, val);
-        }
+    fn rd(&self, off: usize) -> u32 {
+        self.bus.read32(self.inside(off))
+    }
+    fn wr(&self, off: usize, val: u32) {
+        self.bus.write32(self.inside(off), val)
     }
 }
+
+azos_drvkit::model32!(Win);
 
 /// Records each effect in the shared log; `refuse` says which ones it would
 /// not take.
@@ -310,25 +373,22 @@ pub fn by_path(fdt: &azos_soc::Fdt<'_>, path: &str) -> Option<azos_soc::NodeId> 
 
 // ---- the K1 clock access the tests own ----
 
-/// `K1Clocks` over a clock tree, bus and effect sink the caller already
-/// holds.
+/// `K1Clocks` over a clock tree and effect sink the caller already holds.
 pub struct Direct<'a, 'p> {
     /// The clock tree.
     pub tree: &'a mut ClockTree<'p>,
-    /// Register access.
-    pub bus: &'a mut dyn Bus,
     /// Where the effects are recorded.
     pub fx: &'a mut dyn EffectSink,
 }
 
 impl K1Clocks for Direct<'_, '_> {
     fn rate(&mut self, clk: Clk) -> Result<u64, Error> {
-        self.tree.rate(self.bus, clk)
+        self.tree.rate(clk)
     }
     fn round_rate(&mut self, clk: Clk, hz: u64) -> Result<u64, Error> {
-        self.tree.round_rate(self.bus, clk, hz)
+        self.tree.round_rate(clk, hz)
     }
     fn set_rate(&mut self, clk: Clk, hz: u64) -> Result<u64, Error> {
-        self.tree.set_rate(self.bus, self.fx, clk, hz)
+        self.tree.set_rate(self.fx, clk, hz)
     }
 }

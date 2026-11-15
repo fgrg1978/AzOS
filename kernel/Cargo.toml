@@ -1279,7 +1279,7 @@ estop-legacy-uart = ["use-robot", "azos_safety_core?/estop-legacy-uart"]
 # Kconfig SOC_FRAMEWORKS: the clock, reset, regulator and power-domain managers
 # built from the device tree at boot (kernel/src/boot/soc.rs). Every change is
 # an effect of the write-ahead gate, so it needs `effect-gate`.
-soc = ["effect-gate", "dep:azos_soc"]
+soc = ["effect-gate", "dep:azos_soc", "dep:azos_drvkit"]
 # Kconfig SOC_JH7110: the StarFive JH7110 providers.
 soc-jh7110 = ["soc"]
 # Kconfig SOC_K1: the SpacemiT K1 providers (CPU cluster clocks and PLL tree).

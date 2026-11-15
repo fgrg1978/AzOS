@@ -9,7 +9,7 @@
 use crate::clk::{ClockOps, Parent};
 use crate::fdt::{Fdt, NodeId};
 use crate::regulator::{Io, RegulatorOps};
-use crate::{Bus, Error, Result};
+use crate::{Error, Result};
 
 /// `compatible = "fixed-clock"`: one clock, always running, one rate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,7 +38,7 @@ impl ClockOps for FixedClock {
     fn count(&self) -> u32 {
         1
     }
-    fn parent(&mut self, _: &mut dyn Bus, id: u32) -> Result<Parent> {
+    fn parent(&mut self, id: u32) -> Result<Parent> {
         if id != 0 {
             return Err(Error::BadSpec);
         }
@@ -47,19 +47,19 @@ impl ClockOps for FixedClock {
     fn gated(&self, _: u32) -> bool {
         false
     }
-    fn enable(&mut self, _: &mut dyn Bus, _: u32) -> Result<()> {
+    fn enable(&mut self, _: u32) -> Result<()> {
         Err(Error::Unsupported)
     }
-    fn disable(&mut self, _: &mut dyn Bus, _: u32) -> Result<()> {
+    fn disable(&mut self, _: u32) -> Result<()> {
         Err(Error::Unsupported)
     }
-    fn is_enabled(&mut self, _: &mut dyn Bus, _: u32) -> Result<bool> {
+    fn is_enabled(&mut self, _: u32) -> Result<bool> {
         Ok(true)
     }
-    fn rate(&mut self, _: &mut dyn Bus, _: u32, _: u64) -> Result<u64> {
+    fn rate(&mut self, _: u32, _: u64) -> Result<u64> {
         Ok(self.hz)
     }
-    fn set_rate(&mut self, _: &mut dyn Bus, _: u32, _: u64, _: u64) -> Result<u64> {
+    fn set_rate(&mut self, _: u32, _: u64, _: u64) -> Result<u64> {
         Err(Error::Unsupported)
     }
 }

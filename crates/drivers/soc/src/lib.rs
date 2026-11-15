@@ -22,10 +22,13 @@
 //! unit and system/always-on pad controllers, and the SpacemiT [`k1`] CPU
 //! cluster clocks (with the PLL tree under them) and P1 PMIC bucks.
 //!
-//! Register access is one trait, [`Bus`], over physical addresses; the
-//! kernel implements it with volatile accesses, the tests with a trace. A
-//! rail behind a PMIC is reached over [`I2cMasters`] instead, through the
-//! regulator framework's [`regulator::Io`].
+//! A provider owns the register windows it reads and writes, as
+//! [`azos_drvkit::Mmio`] values of one type `M` the image chooses (the
+//! kernel's `Window` over the device mapping, a trace in the tests): the call
+//! down to a register is static and inlines to the access itself. The boot
+//! step ([`boot::Storage::scan`]) asks the caller for each window through
+//! [`Open`]. A rail behind a PMIC is reached over [`I2cMasters`] instead,
+//! through the regulator framework's [`regulator::Io`].
 //!
 //! No allocator, no locks, no statics: the caller owns the providers and the
 //! managers and serialises access to them (every operation takes `&mut`).
@@ -50,16 +53,24 @@ pub mod reset;
 pub use effect::{Class, Effect, EffectSink, Op, Refused};
 pub use fdt::{Fdt, NodeId};
 
-/// 32-bit register access at a physical address.
-pub trait Bus {
-    fn read32(&mut self, addr: u64) -> u32;
-    fn write32(&mut self, addr: u64, val: u32);
+/// Where a provider gets its register window: `open(base, size)` is the
+/// device-tree `reg` of a block, and the answer is the window over it, or
+/// `None` when the block could not be mapped (the provider is then not
+/// built). A closure of that shape is one.
+pub trait Open<M> {
+    fn open(&mut self, base: u64, size: u64) -> Option<M>;
+}
+
+impl<M, F: FnMut(u64, u64) -> Option<M>> Open<M> for F {
+    fn open(&mut self, base: u64, size: u64) -> Option<M> {
+        self(base, size)
+    }
 }
 
 /// The I2C devices the providers that are not memory-mapped (a PMIC) reach:
 /// a device is found by its master and its address, and the chip logic talks
 /// to the [`azos_devif::I2cCall`] it gets, one-byte registers at one-byte
-/// addresses. The frameworks do not fake it as a [`Bus`] word at some address,
+/// addresses. The frameworks do not fake it as a register word at some address,
 /// because a transfer can fail (no acknowledge, a wedged bus, a timeout) and
 /// takes time.
 ///

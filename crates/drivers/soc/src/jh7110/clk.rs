@@ -40,7 +40,8 @@
 //! copy of it here.
 
 use crate::clk::{ClockOps, Parent};
-use crate::{Bus, Error, Result};
+use crate::{Error, Open, Result};
+use azos_drvkit::Mmio;
 
 pub const SYSCRG_COMPATIBLE: &str = "starfive,jh7110-syscrg";
 
@@ -147,43 +148,45 @@ pub const SYS_CLOCKS: &[Desc] = &[
     clk!(150, "uart2_core", Kind::Gate, [OSC]),
 ];
 
-/// The SYSCRG clock register model at `base`.
-pub struct Jh7110Clk {
-    base: u64,
+/// The SYSCRG clock register model over the window `win`.
+pub struct Jh7110Clk<M> {
+    win: M,
 }
 
-impl Jh7110Clk {
-    /// The controller whose registers start at `base` (`0x1302_0000` on the
-    /// VisionFive 2, TRM Table 2-4 "System CRG"; the device tree's `reg` is
-    /// the authority).
-    pub const fn new(base: u64) -> Self {
-        Jh7110Clk { base }
+impl<M: Mmio> Jh7110Clk<M> {
+    /// The controller whose registers start at the window's base (`0x1302_0000`
+    /// on the VisionFive 2, TRM Table 2-4 "System CRG"; the device tree's
+    /// `reg` is the authority).
+    pub const fn new(win: M) -> Self {
+        Jh7110Clk { win }
     }
 
     /// From the node's `reg`, if it is a `starfive,jh7110-syscrg`.
-    pub fn from_dt(fdt: &crate::Fdt<'_>, node: crate::NodeId) -> Option<Self> {
+    pub fn from_dt(fdt: &crate::Fdt<'_>, node: crate::NodeId, open: &mut impl Open<M>) -> Option<Self> {
         if !fdt.is_available(node) || !fdt.is_compatible(node, SYSCRG_COMPATIBLE) {
             return None;
         }
-        fdt.reg(node).map(|(base, _)| Jh7110Clk::new(base))
+        let (base, size) = fdt.reg(node)?;
+        open.open(base, size).map(Jh7110Clk::new)
     }
 
     fn desc(id: u32) -> Result<&'static Desc> {
         SYS_CLOCKS.iter().find(|d| d.id == id).ok_or(Error::BadSpec)
     }
 
-    fn reg(&self, id: u32) -> u64 {
-        self.base + 4 * id as u64
+    fn reg(&self, id: u32) -> usize {
+        let past = if cfg!(feature = "window-escape-canary") { 0x1_0000 } else { 0 };
+        past + 4 * id as usize
     }
 
-    fn rmw(&self, bus: &mut dyn Bus, id: u32, mask: u32, val: u32) {
+    fn rmw(&self, id: u32, mask: u32, val: u32) {
         let a = self.reg(id);
-        let v = bus.read32(a);
-        bus.write32(a, (v & !mask) | (val & mask));
+        let v = self.win.read32(a);
+        self.win.write32(a, (v & !mask) | (val & mask));
     }
 }
 
-impl ClockOps for Jh7110Clk {
+impl<M: Mmio> ClockOps for Jh7110Clk<M> {
     fn count(&self) -> u32 {
         SYS_CLOCKS.iter().map(|d| d.id).max().map_or(0, |m| m + 1)
     }
@@ -192,10 +195,10 @@ impl ClockOps for Jh7110Clk {
         INPUTS
     }
 
-    fn parent(&mut self, bus: &mut dyn Bus, id: u32) -> Result<Parent> {
+    fn parent(&mut self, id: u32) -> Result<Parent> {
         let d = Self::desc(id)?;
         if d.kind == Kind::Mux {
-            let sel = ((bus.read32(self.reg(id)) & MUX_MASK) >> MUX_SHIFT) as usize;
+            let sel = ((self.win.read32(self.reg(id)) & MUX_MASK) >> MUX_SHIFT) as usize;
             return d.parents.get(sel).copied().ok_or(Error::Hardware);
         }
         Ok(d.parents[0])
@@ -205,34 +208,34 @@ impl ClockOps for Jh7110Clk {
         Self::desc(id).is_ok_and(|d| matches!(d.kind, Kind::Gate | Kind::GateDiv { .. }))
     }
 
-    fn enable(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()> {
+    fn enable(&mut self, id: u32) -> Result<()> {
         Self::desc(id)?;
-        self.rmw(bus, id, ENABLE, ENABLE);
+        self.rmw(id, ENABLE, ENABLE);
         Ok(())
     }
 
-    fn disable(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()> {
+    fn disable(&mut self, id: u32) -> Result<()> {
         Self::desc(id)?;
-        self.rmw(bus, id, ENABLE, 0);
+        self.rmw(id, ENABLE, 0);
         Ok(())
     }
 
-    fn is_enabled(&mut self, bus: &mut dyn Bus, id: u32) -> Result<bool> {
+    fn is_enabled(&mut self, id: u32) -> Result<bool> {
         Self::desc(id)?;
-        Ok(bus.read32(self.reg(id)) & ENABLE != 0)
+        Ok(self.win.read32(self.reg(id)) & ENABLE != 0)
     }
 
-    fn rate(&mut self, bus: &mut dyn Bus, id: u32, parent_rate: u64) -> Result<u64> {
+    fn rate(&mut self, id: u32, parent_rate: u64) -> Result<u64> {
         match Self::desc(id)?.kind {
             Kind::Gate | Kind::Mux => Ok(parent_rate),
             Kind::Div { .. } | Kind::GateDiv { .. } => {
-                let div = (bus.read32(self.reg(id)) & DIV_MASK) as u64;
+                let div = (self.win.read32(self.reg(id)) & DIV_MASK) as u64;
                 Ok(if div == 0 { 0 } else { parent_rate / div })
             }
         }
     }
 
-    fn set_rate(&mut self, bus: &mut dyn Bus, id: u32, rate: u64, parent_rate: u64) -> Result<u64> {
+    fn set_rate(&mut self, id: u32, rate: u64, parent_rate: u64) -> Result<u64> {
         match Self::desc(id)?.kind {
             Kind::Div { max } | Kind::GateDiv { max } => {
                 if rate == 0 || parent_rate == 0 {
@@ -240,7 +243,7 @@ impl ClockOps for Jh7110Clk {
                 }
                 // Closest divider, 1..=max.
                 let div = ((parent_rate + rate / 2) / rate).clamp(1, max as u64) as u32;
-                self.rmw(bus, id, DIV_MASK, div);
+                self.rmw(id, DIV_MASK, div);
                 Ok(parent_rate / div as u64)
             }
             Kind::Gate | Kind::Mux => {

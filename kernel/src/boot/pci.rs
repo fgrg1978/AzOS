@@ -459,7 +459,7 @@ mod soc {
         }
         let mut described = [false; MAX_BRIDGES];
         for (d, f) in described.iter_mut().zip(found[..n].iter().flatten()) {
-            *d = socfw::with(|fdt, _soc, _bus, _fx| fdt.children(NodeId(f.1)).next().is_some()) == Some(true);
+            *d = socfw::with(|fdt, _soc, _fx| fdt.children(NodeId(f.1)).next().is_some()) == Some(true);
         }
         let (order, k) = dt::bring_up_order(&described, n);
         for &i in &order[..k] {
@@ -476,7 +476,7 @@ mod soc {
     /// come up, its resources released again.
     fn try_bridge(controller: Controller, node: u32) -> Option<SocHost> {
         let name = controller.name();
-        let read = socfw::with(|fdt, _soc, _bus, _fx| read_dt(fdt, controller, node));
+        let read = socfw::with(|fdt, _soc, _fx| read_dt(fdt, controller, node));
         let d = match read {
             Some(Ok(d)) => d,
             Some(Err(why)) => {

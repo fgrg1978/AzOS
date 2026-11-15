@@ -25,15 +25,16 @@
 //! on hardware.
 
 use crate::pd::PowerDomainOps;
-use crate::{Bus, Error, Result};
+use crate::{Error, Open, Result};
+use azos_drvkit::Mmio;
 
 pub const PMU_COMPATIBLE: &str = "starfive,jh7110-pmu";
 
-const SW_TURN_ON_POWER: u64 = 0x0c;
-const SW_TURN_OFF_POWER: u64 = 0x10;
-const SW_ENCOURAGE: u64 = 0x44;
-const CURR_POWER_MODE: u64 = 0x80;
-const INT_STATUS: u64 = 0x8c;
+const SW_TURN_ON_POWER: usize = 0x0c;
+const SW_TURN_OFF_POWER: usize = 0x10;
+const SW_ENCOURAGE: usize = 0x44;
+const CURR_POWER_MODE: usize = 0x80;
+const INT_STATUS: usize = 0x8c;
 
 /// First word of both software sequences.
 const ENCOURAGE_START: u32 = 0xff;
@@ -49,40 +50,41 @@ pub const DOMAINS: u32 = 7;
 /// Status polls before a switch reports `Timeout`.
 pub const POLL_BUDGET: u32 = 1000;
 
-pub struct Jh7110Pmu {
-    base: u64,
+pub struct Jh7110Pmu<M> {
+    win: M,
 }
 
-impl Jh7110Pmu {
-    pub const fn new(base: u64) -> Self {
-        Jh7110Pmu { base }
+impl<M: Mmio> Jh7110Pmu<M> {
+    pub const fn new(win: M) -> Self {
+        Jh7110Pmu { win }
     }
 
-    pub fn from_dt(fdt: &crate::Fdt<'_>, node: crate::NodeId) -> Option<Self> {
+    pub fn from_dt(fdt: &crate::Fdt<'_>, node: crate::NodeId, open: &mut impl Open<M>) -> Option<Self> {
         if !fdt.is_available(node) || !fdt.is_compatible(node, PMU_COMPATIBLE) {
             return None;
         }
-        fdt.reg(node).map(|(base, _)| Jh7110Pmu::new(base))
+        let (base, size) = fdt.reg(node)?;
+        open.open(base, size).map(Jh7110Pmu::new)
     }
 
-    fn switch(&mut self, bus: &mut dyn Bus, id: u32, on: bool) -> Result<()> {
+    fn switch(&mut self, id: u32, on: bool) -> Result<()> {
         if id >= DOMAINS {
             return Err(Error::BadSpec);
         }
         let mask = 1u32 << id;
-        if (bus.read32(self.base + CURR_POWER_MODE) & mask != 0) == on {
+        if (self.win.read32(CURR_POWER_MODE) & mask != 0) == on {
             return Ok(());
         }
-        bus.write32(self.base + if on { SW_TURN_ON_POWER } else { SW_TURN_OFF_POWER }, mask);
+        self.win.write32(if on { SW_TURN_ON_POWER } else { SW_TURN_OFF_POWER }, mask);
         let [lo, hi] = if on { ENCOURAGE_ON } else { ENCOURAGE_OFF };
-        bus.write32(self.base + SW_ENCOURAGE, ENCOURAGE_START);
-        bus.write32(self.base + SW_ENCOURAGE, lo);
-        bus.write32(self.base + SW_ENCOURAGE, hi);
+        self.win.write32(SW_ENCOURAGE, ENCOURAGE_START);
+        self.win.write32(SW_ENCOURAGE, lo);
+        self.win.write32(SW_ENCOURAGE, hi);
         for _ in 0..POLL_BUDGET {
-            let st = bus.read32(self.base + INT_STATUS);
+            let st = self.win.read32(INT_STATUS);
             if st & (INT_SEQ_DONE | INT_FAIL) != 0 {
                 // Acknowledge what was read.
-                bus.write32(self.base + INT_STATUS, st);
+                self.win.write32(INT_STATUS, st);
                 return if st & INT_FAIL != 0 { Err(Error::Hardware) } else { Ok(()) };
             }
         }
@@ -90,20 +92,20 @@ impl Jh7110Pmu {
     }
 }
 
-impl PowerDomainOps for Jh7110Pmu {
+impl<M: Mmio> PowerDomainOps for Jh7110Pmu<M> {
     fn count(&self) -> u32 {
         DOMAINS
     }
-    fn power_on(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()> {
-        self.switch(bus, id, true)
+    fn power_on(&mut self, id: u32) -> Result<()> {
+        self.switch(id, true)
     }
-    fn power_off(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()> {
-        self.switch(bus, id, false)
+    fn power_off(&mut self, id: u32) -> Result<()> {
+        self.switch(id, false)
     }
-    fn is_on(&mut self, bus: &mut dyn Bus, id: u32) -> Result<bool> {
+    fn is_on(&mut self, id: u32) -> Result<bool> {
         if id >= DOMAINS {
             return Err(Error::BadSpec);
         }
-        Ok(bus.read32(self.base + CURR_POWER_MODE) & (1 << id) != 0)
+        Ok(self.win.read32(CURR_POWER_MODE) & (1 << id) != 0)
     }
 }

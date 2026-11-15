@@ -178,12 +178,12 @@ macro_rules! rig {
         let $fdt = Fdt::parse(&$blob).unwrap();
         let $log = Log::new();
         let mut $st = Storage::new();
-        $st.scan(&$fdt, K1);
-        let mut $bus = booted(&$log);
+        let $bus = booted(&$log);
+        $st.scan(&$fdt, K1, $bus.windows());
         let mut $fx = Sink::new(&$log);
         let mut $chip = P1Chip::booted(&$log);
         #[allow(unused_mut)]
-        let mut $soc = Soc::build(&mut $st, &$fdt, &mut Io { bus: &mut $bus, i2c: Some(&mut $chip) }, &mut $fx);
+        let mut $soc = Soc::build(&mut $st, &$fdt, &mut Io { i2c: Some(&mut $chip) }, &mut $fx);
     };
 }
 
@@ -194,11 +194,12 @@ fn the_tree_gives_one_clock_complex_with_three_windows_and_the_pmic_bucks() {
     let blob = jupiter();
     let fdt = Fdt::parse(&blob).unwrap();
     let mut st = Storage::new();
-    st.scan(&fdt, K1);
+    let log = Log::new();
+    let bus = booted(&log);
     let mut mapped = Vec::new();
-    let w = st.map_windows(&fdt, |base, size| {
+    let w = st.scan(&fdt, K1, |base, size| {
         mapped.push((base, size));
-        true
+        Some(win_at(&bus, base))
     });
     // APMU (the node), the PLL block and the MPMU the PLL node names: every
     // register the CPU clock path touches, and nothing else (the I2C master's
@@ -206,11 +207,9 @@ fn the_tree_gives_one_clock_complex_with_three_windows_and_the_pmic_bucks() {
     assert_eq!(mapped, [(APMU, 0x400), (PLL, 0x1000), (MPMU, 0x209c)]);
     assert_eq!(w.failed, 0);
 
-    let log = Log::new();
-    let mut bus = booted(&log);
     let mut fx = Sink::new(&log);
     let mut chip = P1Chip::booted(&log);
-    let soc = Soc::build(&mut st, &fdt, &mut Io { bus: &mut bus, i2c: Some(&mut chip) }, &mut fx);
+    let soc = Soc::build(&mut st, &fdt, &mut Io { i2c: Some(&mut chip) }, &mut fx);
     let r = soc.report;
     // K1 complex + the four board crystals; two fixed rails + six bucks (the
     // LDO is not a provider).
@@ -223,14 +222,13 @@ fn a_provider_whose_window_is_refused_takes_the_whole_complex_with_it() {
     let blob = jupiter();
     let fdt = Fdt::parse(&blob).unwrap();
     let mut st = Storage::new();
-    st.scan(&fdt, K1);
-    // The MPMU (the lock register) is the third window.
-    let w = st.map_windows(&fdt, |base, _| base != MPMU);
-    assert_eq!(w.failed, 1);
     let log = Log::new();
-    let mut bus = booted(&log);
+    let bus = booted(&log);
+    // The MPMU (the lock register) is the third window.
+    let w = st.scan(&fdt, K1, bus.windows_refusing(|base| base == MPMU));
+    assert_eq!(w.failed, 1);
     let mut fx = Sink::new(&log);
-    let soc = Soc::build(&mut st, &fdt, &mut Io { bus: &mut bus, i2c: None }, &mut fx);
+    let soc = Soc::build(&mut st, &fdt, &mut Io { i2c: None }, &mut fx);
     // The four crystals stay; the complex does not.
     assert_eq!(soc.report.clocks, 4);
     assert_eq!(soc.report.dropped, 1);
@@ -242,10 +240,10 @@ fn without_an_i2c_master_the_pmic_rails_are_not_providers() {
     let fdt = Fdt::parse(&blob).unwrap();
     let log = Log::new();
     let mut st = Storage::new();
-    st.scan(&fdt, K1);
-    let mut bus = booted(&log);
+    let bus = booted(&log);
+    st.scan(&fdt, K1, bus.windows());
     let mut fx = Sink::new(&log);
-    let mut soc = Soc::build(&mut st, &fdt, &mut Io { bus: &mut bus, i2c: None }, &mut fx);
+    let mut soc = Soc::build(&mut st, &fdt, &mut Io { i2c: None }, &mut fx);
     let r = soc.report;
     // Only the two fixed rails; the six bucks are counted, and the
     // always-on pass did not trip on them.
@@ -265,17 +263,17 @@ fn the_cluster_clocks_read_back_what_the_registers_select() {
     let c1 = cpu_core(&fdt, &soc, 4);
     // Device-tree ids 2 and 6 (`CLK_CPU_C0_CORE`, `CLK_CPU_C1_CORE`), provider 1... whichever slot:
     assert_eq!((c0.id, c1.id), (2, 6));
-    assert_eq!(soc.clocks.rate(&mut bus, c0), Ok(1_228_800_000), "pll1_d2_1228p8");
-    assert_eq!(soc.clocks.rate(&mut bus, c1), Ok(1_600_000_000), "HI = pll3_d2 of 3.2 GHz");
+    assert_eq!(soc.clocks.rate(c0), Ok(1_228_800_000), "pll1_d2_1228p8");
+    assert_eq!(soc.clocks.rate(c1), Ok(1_600_000_000), "HI = pll3_d2 of 3.2 GHz");
     // The chain, leaf to root: core, gate, factor-gate, PLL, crystal.
-    let g = soc.clocks.parent(&mut bus, c0).unwrap().unwrap();
-    let d = soc.clocks.parent(&mut bus, g).unwrap().unwrap();
-    let p = soc.clocks.parent(&mut bus, d).unwrap().unwrap();
-    let x = soc.clocks.parent(&mut bus, p).unwrap().unwrap();
+    let g = soc.clocks.parent(c0).unwrap().unwrap();
+    let d = soc.clocks.parent(g).unwrap().unwrap();
+    let p = soc.clocks.parent(d).unwrap().unwrap();
+    let x = soc.clocks.parent(p).unwrap().unwrap();
     assert_eq!((g.id, d.id, p.id), (64 + 12, 64 + 3, 64), "pll1_d2_1228p8 <- pll1_d2 <- pll1");
-    assert_eq!(soc.clocks.rate(&mut bus, x), Ok(24_000_000), "the crystal");
+    assert_eq!(soc.clocks.rate(x), Ok(24_000_000), "the crystal");
     // HI is a clock of its own with its own select.
-    let hi = soc.clocks.parent(&mut bus, c1).unwrap().unwrap();
+    let hi = soc.clocks.parent(c1).unwrap().unwrap();
     assert_eq!(hi.id, 5);
     let _ = (&mut fx, &log);
 }
@@ -283,9 +281,9 @@ fn the_cluster_clocks_read_back_what_the_registers_select() {
 #[test]
 fn a_pll_that_matches_no_table_row_reports_rate_zero() {
     rig!(blob, fdt, log, st, bus, fx, chip, soc);
-    bus.regs.insert(PLL + 0x124, 0x1234_5678);
+    bus.set(PLL + 0x124, 0x1234_5678);
     let c1 = cpu_core(&fdt, &soc, 4);
-    assert_eq!(soc.clocks.rate(&mut bus, c1), Ok(0));
+    assert_eq!(soc.clocks.rate(c1), Ok(0));
     let _ = (&mut fx, &log);
 }
 
@@ -295,7 +293,7 @@ fn a_cluster_switch_selects_then_triggers_the_frequency_change() {
     let c0 = cpu_core(&fdt, &soc, 0);
     log.clear();
     // 1 GHz is exactly `pll2_d3` (select 6).
-    assert_eq!(soc.clocks.set_rate(&mut bus, &mut fx, c0, 1_000_000_000), Ok(1_000_000_000));
+    assert_eq!(soc.clocks.set_rate(&mut fx, c0, 1_000_000_000), Ok(1_000_000_000));
     let writes = log.writes();
     assert_eq!(writes, [(C0_CTRL, 6), (C0_CTRL, 6 | FC)], "the select field first, then FC");
     // The record is on the ring before the first register write.
@@ -304,8 +302,8 @@ fn a_cluster_switch_selects_then_triggers_the_frequency_change() {
     let rec = all.iter().position(|e| matches!(e, Ev::E(x) if x.kind == KIND_CLOCK)).unwrap();
     assert!(rec < first_w, "{all:?}");
     // The hardware cleared FC; the clock now reads 1 GHz.
-    assert_eq!(bus.regs[&C0_CTRL], 6);
-    assert_eq!(soc.clocks.rate(&mut bus, c0), Ok(1_000_000_000));
+    assert_eq!(bus.reg(C0_CTRL), 6);
+    assert_eq!(soc.clocks.rate(c0), Ok(1_000_000_000));
 }
 
 #[test]
@@ -313,15 +311,15 @@ fn the_request_goes_to_the_closest_running_input_and_ties_go_low() {
     rig!(blob, fdt, log, st, bus, fx, chip, soc);
     let c0 = cpu_core(&fdt, &soc, 0);
     // 819 MHz (the DT's number) is `pll1_d3_819p2`: 0.2 MHz away.
-    assert_eq!(soc.clocks.round_rate(&mut bus, c0, 819_000_000), Ok(819_200_000));
-    assert_eq!(soc.clocks.set_rate(&mut bus, &mut fx, c0, 819_000_000), Ok(819_200_000));
-    assert_eq!(soc.clocks.rate(&mut bus, c0), Ok(819_200_000));
+    assert_eq!(soc.clocks.round_rate(c0, 819_000_000), Ok(819_200_000));
+    assert_eq!(soc.clocks.set_rate(&mut fx, c0, 819_000_000), Ok(819_200_000));
+    assert_eq!(soc.clocks.rate(c0), Ok(819_200_000));
     // 1.6 GHz: HI.
-    assert_eq!(soc.clocks.set_rate(&mut bus, &mut fx, c0, 1_600_000_000), Ok(1_600_000_000));
-    assert_eq!(bus.regs[&C0_CTRL] & 7, 7);
+    assert_eq!(soc.clocks.set_rate(&mut fx, c0, 1_600_000_000), Ok(1_600_000_000));
+    assert_eq!(bus.reg(C0_CTRL) & 7, 7);
     // Exactly between 491.52 (sel 3) and 614.4 (sel 0) is not in the table,
     // but 552.96 MHz is: the lower one wins.
-    assert_eq!(soc.clocks.round_rate(&mut bus, c0, 552_960_000), Ok(491_520_000));
+    assert_eq!(soc.clocks.round_rate(c0, 552_960_000), Ok(491_520_000));
     let _ = &chip;
 }
 
@@ -330,11 +328,11 @@ fn a_rate_already_selected_writes_nothing() {
     rig!(blob, fdt, log, st, bus, fx, chip, soc);
     let c0 = cpu_core(&fdt, &soc, 0);
     log.clear();
-    assert_eq!(soc.clocks.set_rate(&mut bus, &mut fx, c0, 1_228_800_000), Ok(1_228_800_000));
+    assert_eq!(soc.clocks.set_rate(&mut fx, c0, 1_228_800_000), Ok(1_228_800_000));
     assert!(log.writes().is_empty(), "{:?}", log.writes());
     // Rounding writes nothing either, and records nothing.
     log.clear();
-    assert_eq!(soc.clocks.round_rate(&mut bus, c0, 614_400_000), Ok(614_400_000));
+    assert_eq!(soc.clocks.round_rate(c0, 614_400_000), Ok(614_400_000));
     assert!(log.writes().is_empty() && log.effects().is_empty());
     let _ = &chip;
 }
@@ -344,15 +342,15 @@ fn an_input_that_is_not_running_is_never_selected() {
     rig!(blob, fdt, log, st, bus, fx, chip, soc);
     let c0 = cpu_core(&fdt, &soc, 0);
     // The 819.2 MHz gate closes: 819 MHz is now 1 GHz (181 MHz) not 614.4 (204.6).
-    bus.regs.insert(ACGR, bus.regs[&ACGR] & !(1 << 14));
-    assert_eq!(soc.clocks.round_rate(&mut bus, c0, 819_000_000), Ok(1_000_000_000));
+    bus.set(ACGR, bus.reg(ACGR) & !(1 << 14));
+    assert_eq!(soc.clocks.round_rate(c0, 819_000_000), Ok(1_000_000_000));
     // PLL2 goes unlocked: 1 GHz is gone with it, 614.4 is next.
-    bus.regs.insert(POSR, bus.regs[&POSR] & !(1 << 28));
-    assert_eq!(soc.clocks.round_rate(&mut bus, c0, 819_000_000), Ok(614_400_000));
+    bus.set(POSR, bus.reg(POSR) & !(1 << 28));
+    assert_eq!(soc.clocks.round_rate(c0, 819_000_000), Ok(614_400_000));
     // The factor-gate of PLL1's /4 closes under the MPMU gate: 614.4 is gone,
     // and `pll3_d3` (3.2 GHz / 3) is the nearest that runs.
-    bus.regs.insert(PLL + 0x104, bus.regs[&(PLL + 0x104)] & !(1 << 3));
-    assert_eq!(soc.clocks.round_rate(&mut bus, c0, 819_000_000), Ok(1_066_666_666));
+    bus.set(PLL + 0x104, bus.reg(PLL + 0x104) & !(1 << 3));
+    assert_eq!(soc.clocks.round_rate(c0, 819_000_000), Ok(1_066_666_666));
     let _ = (&mut fx, &chip, &log);
 }
 
@@ -361,10 +359,10 @@ fn with_no_input_running_the_request_is_refused_and_nothing_is_written() {
     rig!(blob, fdt, log, st, bus, fx, chip, soc);
     let c0 = cpu_core(&fdt, &soc, 0);
     for off in [0x108u64, 0x120, 0x12c] {
-        bus.regs.insert(PLL + off, bus.regs[&(PLL + off)] & !(1 << 31));
+        bus.set(PLL + off, bus.reg(PLL + off) & !(1 << 31));
     }
     log.clear();
-    assert_eq!(soc.clocks.set_rate(&mut bus, &mut fx, c0, 1_000_000_000), Err(Error::Constraint));
+    assert_eq!(soc.clocks.set_rate(&mut fx, c0, 1_000_000_000), Err(Error::Constraint));
     assert!(log.writes().is_empty());
     let _ = &chip;
 }
@@ -373,38 +371,37 @@ fn with_no_input_running_the_request_is_refused_and_nothing_is_written() {
 fn a_frequency_change_that_never_completes_times_out() {
     rig!(blob, fdt, log, st, bus, fx, chip, soc);
     // A bus whose FC bit never clears.
-    let mut stuck = booted(&log).hook(Box::new(|_, _, _| {}));
+    let _ = bus.clone().hook(Box::new(|_, _, _| {}));
     let c0 = cpu_core(&fdt, &soc, 0);
-    assert_eq!(soc.clocks.set_rate(&mut stuck, &mut fx, c0, 1_000_000_000), Err(Error::Timeout));
-    let _ = (&mut bus, &chip);
+    assert_eq!(soc.clocks.set_rate(&mut fx, c0, 1_000_000_000), Err(Error::Timeout));
+    let _ = &chip;
 }
 
 #[test]
 fn a_pll_enable_waits_for_the_lock_bit_in_the_other_block() {
     rig!(blob, fdt, log, st, bus, fx, chip, soc);
     // PLL2 off and unlocked; the lock bit comes up when the enable bit is set.
-    let mut b = booted(&log).hook(Box::new(|regs, addr, val| {
+    let b = bus.clone().hook(Box::new(|regs, addr, val| {
         if addr == PLL + 0x120 && val & (1 << 31) != 0 {
             let p = regs[&POSR];
             regs.insert(POSR, p | 1 << 28);
         }
     }));
-    b.regs.insert(PLL + 0x120, 0x3fe0_0000);
-    b.regs.insert(POSR, (1 << 27) | (1 << 29));
+    b.set(PLL + 0x120, 0x3fe0_0000);
+    b.set(POSR, (1 << 27) | (1 << 29));
     let c0 = cpu_core(&fdt, &soc, 0);
     let pll2 = Clk { prov: c0.prov, id: 65 };
-    assert_eq!(soc.clocks.is_enabled(&mut b, pll2), Ok(false));
-    soc.clocks.enable(&mut b, &mut fx, pll2).unwrap();
-    assert_eq!(soc.clocks.is_enabled(&mut b, pll2), Ok(true));
-    assert!(b.regs[&POSR] & (1 << 28) != 0);
+    assert_eq!(soc.clocks.is_enabled(pll2), Ok(false));
+    soc.clocks.enable(&mut fx, pll2).unwrap();
+    assert_eq!(soc.clocks.is_enabled(pll2), Ok(true));
+    assert!(b.reg(POSR) & (1 << 28) != 0);
     // A PLL that never locks is a timeout and nothing is counted.
     let pll3 = Clk { prov: c0.prov, id: 66 };
-    let mut dead = booted(&log);
-    dead.regs.insert(PLL + 0x12c, 0x43ea_aaab);
-    dead.regs.insert(POSR, 0);
-    assert_eq!(soc.clocks.enable(&mut dead, &mut fx, pll3), Err(Error::Timeout));
+    b.set(PLL + 0x12c, 0x43ea_aaab);
+    b.set(POSR, 0);
+    assert_eq!(soc.clocks.enable(&mut fx, pll3), Err(Error::Timeout));
     assert_eq!(soc.clocks.refs(pll3), 0);
-    let _ = (&mut bus, &chip);
+    let _ = &chip;
 }
 
 #[test]
@@ -413,7 +410,7 @@ fn a_consumer_of_a_clock_the_provider_does_not_model_is_skipped_not_failed() {
     let usb = by_path(&fdt, "/soc/usb@c0a00000").unwrap();
     // `clocks = <&syscon_apmu 16>` (CLK_USB30): the controller is a provider,
     // the clock is not modelled.
-    let a = bind::bind(&mut soc, &fdt, &mut bus, &mut fx, usb).unwrap();
+    let a = bind::bind(&mut soc, &fdt, &mut fx, usb).unwrap();
     assert_eq!((a.clocks, a.unmodelled), (0, 1));
     let _ = (&chip, &log);
 }
@@ -428,7 +425,7 @@ fn the_tsensor_binds_with_its_apbc_resources_left_to_the_firmware() {
     // firmware's, Documentation/energy.md).
     let node = by_path(&fdt, "/soc/thermal@d4018000").unwrap();
     log.clear();
-    let a = bind::bind(&mut soc, &fdt, &mut bus, &mut fx, node).unwrap();
+    let a = bind::bind(&mut soc, &fdt, &mut fx, node).unwrap();
     assert_eq!(a, bind::Applied { unmodelled: 3, ..Default::default() });
     assert!(log.all().is_empty(), "{:?}", log.all());
     let _ = &chip;
@@ -462,7 +459,7 @@ fn a_buck_reads_its_selector_and_its_ramp_comes_from_the_node() {
     let c = soc.regulators.constraints(rail).unwrap();
     assert_eq!((c.min_uv, c.max_uv, c.ramp_uv_per_us, c.always_on), (500_000, 1_050_000, 5_000, true));
     log.clear();
-    let mut io = Io { bus: &mut bus, i2c: Some(&mut chip) };
+    let mut io = Io { i2c: Some(&mut chip) };
     assert_eq!(soc.regulators.voltage(&mut io, rail), Ok(1_050_000));
     assert_eq!(log.all(), [Ev::R(I2C_TAG | 0x41 << 8 | 0x48)], "one register read at 0x48");
     // The selector 255 is not a voltage.
@@ -478,7 +475,7 @@ fn a_voltage_is_written_to_the_selector_and_read_back() {
     let cpu = by_path(&fdt, "/cpus/cpu@0").unwrap();
     let rail = soc.regulators.get_supply(&fdt, cpu, "cpu").unwrap();
     log.clear();
-    let mut io = Io { bus: &mut bus, i2c: Some(&mut chip) };
+    let mut io = Io { i2c: Some(&mut chip) };
     assert_eq!(soc.regulators.set_voltage(&mut io, &mut fx, rail, 950_000, 950_000), Ok(950_000));
     let all = log.all();
     // Record, selector write, readback.
@@ -500,7 +497,7 @@ fn a_buck_that_ignores_the_write_is_a_hardware_error() {
     let cpu = by_path(&fdt, "/cpus/cpu@0").unwrap();
     let rail = soc.regulators.get_supply(&fdt, cpu, "cpu").unwrap();
     chip.deaf = true;
-    let mut io = Io { bus: &mut bus, i2c: Some(&mut chip) };
+    let mut io = Io { i2c: Some(&mut chip) };
     assert_eq!(soc.regulators.set_voltage(&mut io, &mut fx, rail, 950_000, 950_000), Err(Error::Hardware));
     let _ = &log;
 }
@@ -511,7 +508,7 @@ fn a_pmic_that_does_not_answer_is_a_hardware_error_and_nothing_else_moves() {
     let cpu = by_path(&fdt, "/cpus/cpu@0").unwrap();
     let rail = soc.regulators.get_supply(&fdt, cpu, "cpu").unwrap();
     chip.nak = true;
-    let mut io = Io { bus: &mut bus, i2c: Some(&mut chip) };
+    let mut io = Io { i2c: Some(&mut chip) };
     assert_eq!(soc.regulators.voltage(&mut io, rail), Err(Error::Hardware));
     assert_eq!(soc.regulators.is_enabled(&mut io, rail), Err(Error::Hardware));
     let _ = (&mut fx, &log);
@@ -523,23 +520,23 @@ fn the_always_on_pass_does_not_write_a_buck_the_firmware_left_on() {
     let fdt = Fdt::parse(&blob).unwrap();
     let log = Log::new();
     let mut st = Storage::new();
-    st.scan(&fdt, K1);
-    let mut bus = booted(&log);
+    let bus = booted(&log);
+    st.scan(&fdt, K1, bus.windows());
     let mut fx = Sink::new(&log);
     let mut chip = P1Chip::booted(&log);
     log.clear();
-    let soc = Soc::build(&mut st, &fdt, &mut Io { bus: &mut bus, i2c: Some(&mut chip) }, &mut fx);
+    let soc = Soc::build(&mut st, &fdt, &mut Io { i2c: Some(&mut chip) }, &mut fx);
     assert_eq!(soc.report.always_on, Ok(8));
     // Six bucks read, none written (the enable bit is already set).
     assert!(log.writes().is_empty(), "{:?}", log.writes());
     assert_eq!(log.reads().len(), 6);
     // And one that was off is switched on with one read-modify-write.
     let mut st = Storage::new();
-    st.scan(&fdt, K1);
+    st.scan(&fdt, K1, bus.windows());
     let mut chip = P1Chip::booted(&log);
     chip.regs[0x47] = 0;
     log.clear();
-    let soc = Soc::build(&mut st, &fdt, &mut Io { bus: &mut bus, i2c: Some(&mut chip) }, &mut fx);
+    let soc = Soc::build(&mut st, &fdt, &mut Io { i2c: Some(&mut chip) }, &mut fx);
     assert_eq!(soc.report.always_on, Ok(8));
     assert_eq!(log.writes(), [(I2C_TAG | 0x41 << 8 | 0x47, 1)]);
 }
@@ -550,12 +547,12 @@ fn one_dead_rail_does_not_keep_the_others_off() {
     let fdt = Fdt::parse(&blob).unwrap();
     let log = Log::new();
     let mut st = Storage::new();
-    st.scan(&fdt, K1);
-    let mut bus = booted(&log);
+    let bus = booted(&log);
+    st.scan(&fdt, K1, bus.windows());
     let mut fx = Sink::new(&log);
     let mut chip = P1Chip::booted(&log);
     chip.nak = true;
-    let soc = Soc::build(&mut st, &fdt, &mut Io { bus: &mut bus, i2c: Some(&mut chip) }, &mut fx);
+    let soc = Soc::build(&mut st, &fdt, &mut Io { i2c: Some(&mut chip) }, &mut fx);
     // The six bucks fail; the two fixed rails still came on, and the first
     // error is what the report says.
     assert_eq!(soc.report.always_on, Err(Error::Hardware));
@@ -569,13 +566,13 @@ fn rails_behind_a_master_not_attached_yet_are_deferred_not_failed_and_pinned_lat
     let fdt = Fdt::parse(&blob).unwrap();
     let log = Log::new();
     let mut st = Storage::new();
-    st.scan(&fdt, K1);
-    let mut bus = booted(&log);
+    let bus = booted(&log);
+    st.scan(&fdt, K1, bus.windows());
     let mut fx = Sink::new(&log);
     let mut chip = P1Chip::booted(&log);
     chip.unattached = true;
     log.clear();
-    let mut soc = Soc::build(&mut st, &fdt, &mut Io { bus: &mut bus, i2c: Some(&mut chip) }, &mut fx);
+    let mut soc = Soc::build(&mut st, &fdt, &mut Io { i2c: Some(&mut chip) }, &mut fx);
     let r = soc.report;
     // The bucks are providers (a consumer finds `cpu-supply`), the always-on
     // pass did not try them, and no transfer was made or recorded as an effect.
@@ -589,7 +586,7 @@ fn rails_behind_a_master_not_attached_yet_are_deferred_not_failed_and_pinned_lat
     // are on), and a second pass has nothing left.
     chip.unattached = false;
     log.clear();
-    let mut io = Io { bus: &mut bus, i2c: Some(&mut chip) };
+    let mut io = Io { i2c: Some(&mut chip) };
     soc.retry_always_on(&mut io, &mut fx);
     assert_eq!((soc.report.always_on, soc.report.always_on_pending), (Ok(8), 0), "{:?}", soc.report);
     assert_eq!(soc.regulators.refs(buck1), 1);
@@ -687,7 +684,7 @@ fn the_plan_reads_two_clusters_one_rail_and_the_real_opp_table() {
     // one behind `cpu-supply`, on the master the bus binds.
     assert_eq!(plan.unmatched, [0, 0]);
     assert_eq!((w0.buck.ctrl(), w0.min_uv, w0.max_uv), (I2C8, 500_000, 1_050_000));
-    let _ = (&mut bus, &mut fx, &chip, &log);
+    let _ = (&mut fx, &chip, &log);
 }
 
 #[test]
@@ -711,7 +708,7 @@ fn a_model_whose_frequencies_are_not_the_trees_is_counted_not_silently_refused()
     let none = EnergyModel::from_source(ModelSource::Topology);
     let plan = k1_plan(&fdt, &dt, &none, &soc.clocks, &soc.regulators);
     assert_eq!((plan.left_out, plan.wires.iter().flatten().count()), (0, 0));
-    let _ = (&mut bus, &mut fx, &chip, &log);
+    let _ = (&mut fx, &chip, &log);
 }
 
 #[test]
@@ -722,10 +719,10 @@ fn a_cluster_with_no_rail_is_left_out_and_untouched() {
     let fdt = Fdt::parse(&blob).unwrap();
     let log = Log::new();
     let mut st = Storage::new();
-    st.scan(&fdt, K1);
-    let mut bus = booted(&log);
+    let bus = booted(&log);
+    st.scan(&fdt, K1, bus.windows());
     let mut fx = Sink::new(&log);
-    let soc = Soc::build(&mut st, &fdt, &mut Io { bus: &mut bus, i2c: None }, &mut fx);
+    let soc = Soc::build(&mut st, &fdt, &mut Io { i2c: None }, &mut fx);
     let plan = k1_plan(&fdt, &energy(&blob), &model(&energy(&blob)), &soc.clocks, &soc.regulators);
     assert_eq!(plan.left_out, 2);
     assert!(plan.wires.iter().all(Option::is_none) && plan.tables.iter().all(Option::is_none));
@@ -738,7 +735,7 @@ fn the_shared_buck_holds_the_higher_clusters_voltage_and_the_order_is_rail_then_
     let plan = k1_plan(&fdt, &dt, &model(&dt), &soc.clocks, &soc.regulators);
     let mut fx_rail = Sink::new(&log);
     let hw = SocK1Hw {
-        clocks: Direct { tree: &mut soc.clocks, bus: &mut bus, fx: &mut fx },
+        clocks: Direct { tree: &mut soc.clocks, fx: &mut fx },
         i2c: &mut chip,
         fx: &mut fx_rail,
         wires: plan.wires,
@@ -803,7 +800,7 @@ fn a_dt_frequency_the_clock_rounds_up_does_not_repeat_forever() {
     let plan = k1_plan(&fdt, &dt, &model(&dt), &soc.clocks, &soc.regulators);
     let mut fx_rail = Sink::new(&log);
     let hw = SocK1Hw {
-        clocks: Direct { tree: &mut soc.clocks, bus: &mut bus, fx: &mut fx },
+        clocks: Direct { tree: &mut soc.clocks, fx: &mut fx },
         i2c: &mut chip,
         fx: &mut fx_rail,
         wires: plan.wires,
@@ -831,7 +828,7 @@ fn a_pmic_that_stops_answering_leaves_the_clock_where_it_was() {
     chip.nak = true;
     let mut fx_rail = Sink::new(&log);
     let hw = SocK1Hw {
-        clocks: Direct { tree: &mut soc.clocks, bus: &mut bus, fx: &mut fx },
+        clocks: Direct { tree: &mut soc.clocks, fx: &mut fx },
         i2c: &mut chip,
         fx: &mut fx_rail,
         wires: plan.wires,
@@ -856,12 +853,12 @@ fn a_clock_that_will_not_switch_puts_the_raised_rail_back() {
     let plan = k1_plan(&fdt, &dt, &model(&dt), &soc.clocks, &soc.regulators);
     // The rail sits at 0.95 V (cluster 1 was parked low by an earlier move).
     chip.regs[0x48] = 90;
-    bus.regs.insert(C1_CTRL, 6);
+    bus.set(C1_CTRL, 6);
     // The sink refuses the clock record: the switch never happens.
     let mut deny = Sink::new(&log).refusing(|e| e.kind == KIND_CLOCK);
     let mut fx_rail = Sink::new(&log);
     let hw = SocK1Hw {
-        clocks: Direct { tree: &mut soc.clocks, bus: &mut bus, fx: &mut deny },
+        clocks: Direct { tree: &mut soc.clocks, fx: &mut deny },
         i2c: &mut chip,
         fx: &mut fx_rail,
         wires: plan.wires,
@@ -885,7 +882,7 @@ fn without_a_master_a_voltage_move_is_refused_and_the_clock_stays() {
     chip.unattached = true;
     let mut fx_rail = Sink::new(&log);
     let hw = SocK1Hw {
-        clocks: Direct { tree: &mut soc.clocks, bus: &mut bus, fx: &mut fx },
+        clocks: Direct { tree: &mut soc.clocks, fx: &mut fx },
         i2c: &mut chip,
         fx: &mut fx_rail,
         wires: plan.wires,
@@ -914,11 +911,11 @@ fn the_gpio_and_pwm_nodes_bind_with_their_apbc_resources_left_to_the_firmware() 
         let _ = &chip;
         let node = by_path(&fdt, path).unwrap();
         log.clear();
-        let a = bind::bind(&mut soc, &fdt, &mut bus, &mut fx, node).unwrap();
+        let a = bind::bind(&mut soc, &fdt, &mut fx, node).unwrap();
         assert_eq!(a, bind::Applied { unmodelled, ..Default::default() }, "{path}");
         assert!(log.all().is_empty(), "{path}: {:?}", log.all());
         // And the release the bus runs when a probe fails balances it.
-        bind::unbind(&mut soc, &fdt, &mut bus, &mut fx, node).unwrap();
+        bind::unbind(&mut soc, &fdt, &mut fx, node).unwrap();
         assert!(log.all().is_empty(), "{path} unbind: {:?}", log.all());
     }
 }

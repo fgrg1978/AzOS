@@ -10,7 +10,7 @@
 use crate::consumer::{self, Entry, Sel};
 use crate::effect::{self, issue, Class, Effect, EffectSink, Op};
 use crate::fdt::{Fdt, NodeId};
-use crate::{Bus, Error, Result};
+use crate::{Error, Result};
 
 pub const MAX_PROVIDERS: usize = 4;
 
@@ -25,11 +25,11 @@ pub trait ResetOps {
     /// Line ids are `0..count()`.
     fn count(&self) -> u32;
     /// Hold `id` in reset.
-    fn assert(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()>;
+    fn assert(&mut self, id: u32) -> Result<()>;
     /// Release `id`, and return once the controller reports it released.
-    fn deassert(&mut self, bus: &mut dyn Bus, id: u32) -> Result<()>;
+    fn deassert(&mut self, id: u32) -> Result<()>;
     /// Is `id` held in reset now.
-    fn is_asserted(&mut self, bus: &mut dyn Bus, id: u32) -> Result<bool>;
+    fn is_asserted(&mut self, id: u32) -> Result<bool>;
 }
 
 struct Slot<'p> {
@@ -86,24 +86,24 @@ impl<'p> Resets<'p> {
         Ok(s)
     }
 
-    pub fn assert(&mut self, bus: &mut dyn Bus, fx: &mut dyn EffectSink, r: Rst) -> Result<()> {
+    pub fn assert(&mut self, fx: &mut dyn EffectSink, r: Rst) -> Result<()> {
         let s = self.slot(r)?;
-        issue(fx, fx_of(r, Op::Assert, Class::Safe), || s.ops.assert(bus, r.id as u32))
+        issue(fx, fx_of(r, Op::Assert, Class::Safe), || s.ops.assert(r.id as u32))
     }
 
-    pub fn deassert(&mut self, bus: &mut dyn Bus, fx: &mut dyn EffectSink, r: Rst) -> Result<()> {
+    pub fn deassert(&mut self, fx: &mut dyn EffectSink, r: Rst) -> Result<()> {
         let s = self.slot(r)?;
-        issue(fx, fx_of(r, Op::Deassert, Class::Reversible), || s.ops.deassert(bus, r.id as u32))
+        issue(fx, fx_of(r, Op::Deassert, Class::Reversible), || s.ops.deassert(r.id as u32))
     }
 
     /// Assert, then release: a reset pulse.
-    pub fn pulse(&mut self, bus: &mut dyn Bus, fx: &mut dyn EffectSink, r: Rst) -> Result<()> {
-        self.assert(bus, fx, r)?;
-        self.deassert(bus, fx, r)
+    pub fn pulse(&mut self, fx: &mut dyn EffectSink, r: Rst) -> Result<()> {
+        self.assert(fx, r)?;
+        self.deassert(fx, r)
     }
 
-    pub fn is_asserted(&mut self, bus: &mut dyn Bus, r: Rst) -> Result<bool> {
-        self.slot(r)?.ops.is_asserted(bus, r.id as u32)
+    pub fn is_asserted(&mut self, r: Rst) -> Result<bool> {
+        self.slot(r)?.ops.is_asserted(r.id as u32)
     }
 }
 
