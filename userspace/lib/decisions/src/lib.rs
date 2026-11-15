@@ -38,15 +38,12 @@
 //! `get` request: the id, the part. Part 0 is the first seven words of
 //! [`ProvenanceRecord::to_words`]; its word 1 is the id again, and 0 there
 //! means the decision is not held (gone from the journal, or never made).
-//! Part 1 is the id, then the next six words; part 2 the id, then the last
-//! word. A client that reads a part and finds another id than part 0's had the
-//! slot rewritten in between and asks again ([`fetch`]).
-//!
-//! `sealed` request: the id. The reply is a [`Mark`] ([`Mark::pack`]); all
-//! zero is [`Mark::Unavailable`], what a server without the log answers.
 //! Parts 1 and 2 are the id, then the next six words each. A client that reads
 //! a later part and finds another id than part 0's had the slot rewritten in
 //! between and asks again ([`fetch`]).
+//!
+//! `sealed` request: the id. The reply is a [`Mark`] ([`Mark::pack`]); all
+//! zero is [`Mark::Unavailable`], what a server without the log answers.
 #![no_std]
 #![forbid(unsafe_code)]
 
