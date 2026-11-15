@@ -404,6 +404,22 @@ pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i6
 /// payload is parsed here; the host parses it after this call.
 #[cfg(feature = "az-modules")]
 fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
+    // A Linux class server's executable text is bound by the digest table
+    // (and, with LX_MODULE_POSTRELOC_DIGEST, by its relocated digest): it
+    // hosts no native module, whose text is bound by its file alone.
+    let tid = azos_sched::current_task_tid();
+    let lx_server = crate::seed_row::row_of(tid)
+        .zip(azos_topology::get())
+        .and_then(|(r, t)| t.tasks().get(r))
+        .is_some_and(|t| !t.lx_class.is_empty());
+    if lx_server {
+        let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
+        crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleUnlisted, 0);
+        if prior < 8 {
+            azos_drv_sys::kwarn!("[AZ] module verify REFUSED: tid {} is a Linux class server (refusal {} RECORDED)", tid, prior + 1);
+        }
+        return err(Status::Refused);
+    }
     let mut head = [0u8; azos_crypto::sig::RSIG_FILE_MAX];
     let head_len = (len as usize).min(head.len());
     if azos_sched::UserSlice::<u8>::new(buf, head_len).read_into(&mut head[..head_len]).is_err() {
@@ -422,7 +438,6 @@ fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
         done += n as u64;
     }
     let digest = h.finalize();
-    let tid = azos_sched::current_task_tid();
     if let Err(why) = azos_azmod::kernel_verdict(&head[..head_len], len, &digest, &azos_topology::verify::TRUSTED_PUBKEY) {
         let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
         crate::exec_grant::record_module_refusal(
