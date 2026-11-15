@@ -316,6 +316,8 @@ dependencies = [
  "azos_buzzer",
  "azos_devif",
  "azos_hwbus",
+ "azos_libsys",
+ "azos_rtc",
  "azos_safety_list",
 ]
 

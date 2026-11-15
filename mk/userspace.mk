@@ -296,6 +296,21 @@ $(RNG_DRV_ELF): $(RNG_DRV_SRC) $(LIBSYS_SRC) $(OUT_BUILD)/rng_drv.features
 	cp $(RNG_DRV_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
+# The ring-3 RTC driver and the chip logic it hosts, with the host and the
+# endpoint loop it shares with the kernel's contract test.
+RTC_DRV_SRC := $(RTC_DRV_DIR)/src/main.rs $(RTC_DRV_DIR)/Cargo.toml \
+               $(wildcard crates/drivers/rtc/src/*.rs) crates/drivers/rtc/Cargo.toml crates/drivers/rtc/build.rs \
+               $(CHIP_SRC_COMMON) $(wildcard crates/core/devhost-api/src/*.rs) crates/core/devhost-api/Cargo.toml \
+               $(wildcard crates/drivers/kit/src/*.rs) $(wildcard userspace/lib/inspect/src/*.rs) \
+               $(wildcard crates/core/devif/src/*.rs)
+
+$(RTC_DRV_ELF): $(RTC_DRV_SRC) $(LIBSYS_SRC)
+	@mkdir -p $(OUT_BUILD)
+	cd $(RTC_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
+	python3 tools/lint/chip_source_check.py rtc $(RTC_DRV_BUILT)
+	cp $(RTC_DRV_BUILT) $@
+	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
+
 # The user shell and its tool image.
 $(SH_ELF): $(SH_SRC) $(LIBSYS_SRC)
 	@mkdir -p $(OUT_BUILD)
@@ -967,6 +982,13 @@ $(RNG_DRV_ELF_AARCH64): $(RNG_DRV_SRC) $(LIBSYS_SRC) $(OUT_BUILD)/rng_drv.featur
 	@mkdir -p $(AARCH64_DIR)
 	cd $(RNG_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) $(RNG_DRV_FEATURES_ARG)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/rng_drv $@
+	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
+
+$(RTC_DRV_ELF_AARCH64): $(RTC_DRV_SRC) $(LIBSYS_SRC)
+	@mkdir -p $(AARCH64_DIR)
+	cd $(RTC_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
+	python3 tools/lint/chip_source_check.py rtc $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/rtc_drv
+	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/rtc_drv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
 $(TERMD_ELF_AARCH64): $(TERMD_SRC) $(LIBSYS_SRC) $(OUT_BUILD)/termd.features

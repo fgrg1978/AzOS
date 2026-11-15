@@ -16,3 +16,8 @@ pub use host::{DeviceHost, HostError, HostLock, Who};
 
 /// The buzzer as a `DeviceHost`, over any PWM channel and any lock.
 pub mod buzzer;
+/// The real-time clock chip as a `DeviceHost`, over any chip driver and any lock.
+pub mod rtc;
+/// The endpoint loop every ring-3 host runs (feature `ring3`).
+#[cfg(feature = "ring3")]
+pub mod ring3;

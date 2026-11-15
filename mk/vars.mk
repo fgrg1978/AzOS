@@ -115,6 +115,10 @@ INA_DRV_ELF   := $(OUT_BUILD)/ina_drv.elf
 RNG_DRV_DIR   := userspace/drivers/rng_drv
 RNG_DRV_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/rng_drv
 RNG_DRV_ELF   := $(OUT_BUILD)/rng_drv.elf
+# The ring-3 RTC driver (Kconfig DRV_RTC_PLACEMENT = ring3; riscv64 and aarch64).
+RTC_DRV_DIR   := userspace/drivers/rtc_drv
+RTC_DRV_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/rtc_drv
+RTC_DRV_ELF   := $(OUT_BUILD)/rtc_drv.elf
 # The user shell and its multicall tool image.
 SH_DIR        := userspace/services/sh
 SH_BUILT      := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/sh
@@ -461,6 +465,7 @@ MLSRV_ELF_AARCH64     := $(AARCH64_DIR)/mlsrv.elf
 BUZZ_DRV_ELF_AARCH64  := $(AARCH64_DIR)/buzz_drv.elf
 INA_DRV_ELF_AARCH64   := $(AARCH64_DIR)/ina_drv.elf
 RNG_DRV_ELF_AARCH64   := $(AARCH64_DIR)/rng_drv.elf
+RTC_DRV_ELF_AARCH64   := $(AARCH64_DIR)/rtc_drv.elf
 SH_ELF_AARCH64        := $(AARCH64_DIR)/sh.elf
 TERMD_ELF_AARCH64     := $(AARCH64_DIR)/termd.elf
 NAMESD_ELF_AARCH64    := $(AARCH64_DIR)/namesd.elf
@@ -716,7 +721,7 @@ IMAGE_ELFS := HELLO.ELF=$(HELLO_ELF) SYSTEST.ELF=$(SYSTEST_ELF) \
               CAPTEST.ELF=$(CAPTEST_ELF) LATBENCH.ELF=$(LATBENCH_ELF) \
               ABITEST.ELF=$(ABITEST_ELF) IPCTEST.ELF=$(IPCTEST_ELF) MEMPRESS.ELF=$(MEMPRESS_ELF) \
               VSBENCH.ELF=$(VSBENCH_ELF) \
-              BUZZDRV.ELF=$(BUZZ_DRV_ELF) INADRV.ELF=$(INA_DRV_ELF) RNGDRV.ELF=$(RNG_DRV_ELF) \
+              BUZZDRV.ELF=$(BUZZ_DRV_ELF) INADRV.ELF=$(INA_DRV_ELF) RNGDRV.ELF=$(RNG_DRV_ELF) RTCDRV.ELF=$(RTC_DRV_ELF) \
               COMPMGR.ELF=$(COMPMGR_ELF) SH.ELF=$(SH_ELF) TERMD.ELF=$(TERMD_ELF) NAMESD.ELF=$(NAMESD_ELF) TOOLBOX.ELF=$(TOOLBOX_ELF) COREUTIL.ELF=$(COREUTIL_ELF) EXT4D.ELF=$(EXT4D_ELF) POWER.ELF=$(POWER_ELF) \
               FLIGHT.ELF=$(FLIGHT_ELF) BEHAVIOR.ELF=$(BEHAVIOR_ELF) \
               CONFIG.ELF=$(CONFIG_ELF) OTA.ELF=$(OTA_ELF) \
@@ -742,8 +747,9 @@ TOPO_EMIT_DEPS := tests/host/topology-tests/src/bin/topo_emit.rs tests/host/topo
 	$(shell find crates/core/topology/src -maxdepth 1 -name '*.rs' -not -name '* [0-9]*')
 MLSRV_ELF_BOARD := $(BOARD_DIR)/mlsrv.elf
 PKGD_ELF_BOARD := $(BOARD_DIR)/pkgd.elf
-# A board has no virtio device: the ring-3 virtio-rng driver is not on its volume.
-IMAGE_ELFS_BOARD := $(filter-out RNGDRV.ELF=%,$(patsubst PKGD.ELF=%,PKGD.ELF=$(PKGD_ELF_BOARD),$(patsubst MLSRV.ELF=%,MLSRV.ELF=$(MLSRV_ELF_BOARD),$(IMAGE_ELFS))))
+# A board has no virtio device: the ring-3 virtio-rng driver is not on its volume. Nor is the
+# ring-3 RTC driver, which drives the QEMU `virt` chips only.
+IMAGE_ELFS_BOARD := $(filter-out RNGDRV.ELF=% RTCDRV.ELF=%,$(patsubst PKGD.ELF=%,PKGD.ELF=$(PKGD_ELF_BOARD),$(patsubst MLSRV.ELF=%,MLSRV.ELF=$(MLSRV_ELF_BOARD),$(IMAGE_ELFS))))
 # The riscv64 user images, whose flags (RV_USER_ISA) are read from RV_USER_KCONFIG
 # when their recipe runs: it is made first, but is not what rebuilds them.
 RV_USER_ELFS := $(foreach e,$(IMAGE_ELFS_BOARD) $(IMAGE_ELFS),$(word 2,$(subst =, ,$(e))))
@@ -889,7 +895,7 @@ IMAGE_ELFS_AARCH64 := HELLO.ELF=$(HELLO_ELF_AARCH64) SYSTEST.ELF=$(SYSTEST_ELF_A
               CAPTEST.ELF=$(CAPTEST_ELF_AARCH64) LATBENCH.ELF=$(LATBENCH_ELF_AARCH64) \
               ABITEST.ELF=$(ABITEST_ELF_AARCH64) IPCTEST.ELF=$(IPCTEST_ELF_AARCH64) MEMPRESS.ELF=$(MEMPRESS_ELF_AARCH64) \
               VSBENCH.ELF=$(VSBENCH_ELF_AARCH64) \
-              BUZZDRV.ELF=$(BUZZ_DRV_ELF_AARCH64) INADRV.ELF=$(INA_DRV_ELF_AARCH64) RNGDRV.ELF=$(RNG_DRV_ELF_AARCH64) \
+              BUZZDRV.ELF=$(BUZZ_DRV_ELF_AARCH64) INADRV.ELF=$(INA_DRV_ELF_AARCH64) RNGDRV.ELF=$(RNG_DRV_ELF_AARCH64) RTCDRV.ELF=$(RTC_DRV_ELF_AARCH64) \
               COMPMGR.ELF=$(COMPMGR_ELF_AARCH64) SH.ELF=$(SH_ELF_AARCH64) TERMD.ELF=$(TERMD_ELF_AARCH64) NAMESD.ELF=$(NAMESD_ELF_AARCH64) TOOLBOX.ELF=$(TOOLBOX_ELF_AARCH64) COREUTIL.ELF=$(COREUTIL_ELF_AARCH64) EXT4D.ELF=$(EXT4D_ELF_AARCH64) POWER.ELF=$(POWER_ELF_AARCH64) \
               FLIGHT.ELF=$(FLIGHT_ELF_AARCH64) BEHAVIOR.ELF=$(BEHAVIOR_ELF_AARCH64) \
               CONFIG.ELF=$(CONFIG_ELF_AARCH64) OTA.ELF=$(OTA_ELF_AARCH64) \

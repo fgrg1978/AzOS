@@ -52,6 +52,9 @@ pub struct DriverRow {
 /// The piezo buzzer (`DRV_BUZZER_PLACEMENT`).
 pub const BUZZER: DriverRow = DriverRow { driver: "BUZZER", row: b"BUZZDRV.ELF" };
 
+/// The real-time clock (`DRV_RTC_PLACEMENT`).
+pub const RTC: DriverRow = DriverRow { driver: "RTC", row: b"RTCDRV.ELF" };
+
 /// Where a driver runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]

@@ -123,6 +123,23 @@ and the placement record, with no dependency): not `azos_topology`, its trust
 anchor or any key crate, and no
 `azos_devhost`, `azos_ipc`, `azos_sched` or `azos_sync`.
 
+The real-time clock is the second implementation (`devhost-api/src/rtc.rs`,
+`RtcChipHost` over any `azos_rtc::Rtc` and any lock), served on `endpoint.rtc`
+(the `RtcChip` interface, task-hosted, `azos_devif::rtc`). Its placement is
+static, Kconfig `DRV_RTC_PLACEMENT` (kernel feature `rtc-ring3`, default
+`kernel`); the row `RTCDRV.ELF` exists only for `ring3`. The kernel hosts the
+`Clock` interface's `rtc_read`/`rtc_set`, the write-ahead record of a set and
+the seeding of the wall clock in both placements: with the chip in ring 3 it
+calls the endpoint through a call task (`kernel/src/boot/rtc/ring3.rs`), so a
+set's effect record is written before the driver is asked, and only the
+kernel holds a capability on the endpoint. The ring-3 program shares the
+endpoint loop with `buzz_drv` (`devhost-api/src/ring3.rs`, feature `ring3`).
+With the chip in ring 3 the wall clock starts **unset**, as for a machine with
+no RTC, and is seeded when the driver first answers (asked every 100 ms for
+`RTC_RING3_WAIT_S` seconds; `seed_wall` never overwrites a clock a reference
+stepped); the records before that carry no date. The kernel placement is the
+code it was before: `make size-check` and the instruction comparison below.
+
 `tests/host/devhost-tests` is the contract test: the buzzer's host under a
 kernel-shaped harness (shared behind a function pointer, served on the
 caller's thread, several callers at once) and a ring-3-shaped one (an

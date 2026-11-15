@@ -42,6 +42,11 @@ pub mod caller {
 pub mod host;
 #[path = "../../../../crates/core/devhost-api/src/buzzer.rs"]
 pub mod buzzer;
+#[path = "../../../../crates/core/devhost-api/src/rtc.rs"]
+pub mod rtc;
+
+#[cfg(test)]
+mod rtc_tests;
 
 use std::sync::mpsc::{channel, Sender};
 use std::thread::{self, JoinHandle, ThreadId};

@@ -547,6 +547,11 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
         kprintln!("[BUZZER] placement: kernel (host task created)");
     }
 
+    // Kconfig DRV_RTC_PLACEMENT = ring3: the task that makes the calls to the
+    // RTC driver, and the one that seeds the wall clock once it answers.
+    #[cfg(feature = "rtc-ring3")]
+    crate::boot::rtc::start();
+
     // The boot launcher: the component manager (which starts the other
     // `start = true` rows) and the rows that move between hosts. A task of
     // its own, like autorun: spawning reads each ELF off the volume.

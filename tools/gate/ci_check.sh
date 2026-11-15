@@ -7368,6 +7368,97 @@ par "riscv64 ring-3 virtio-rng" rng3_row rv "riscv64 ring-3 virtio-rng" "" fed
 par "riscv64 ring-3 virtio-rng, ACK canary" rng3_row rv "riscv64 ring-3 virtio-rng, ACK canary" irq-ack-canary silent
 par "riscv64 ring-3 virtio-rng, refused" rng3_row rv "riscv64 ring-3 virtio-rng, refused" "" refused
 par "riscv64 ring-3 virtio-rng, refused, window canary" rng3_row rv "riscv64 ring-3 virtio-rng, refused, window canary" "" map-refused
+# ── the real-time clock in ring 3 (Kconfig DRV_RTC_PLACEMENT, both QEMU `virt` ISAs) ────────
+#
+# The chip is RTCDRV.ELF's (userspace/drivers/rtc_drv, over the same crates/drivers/rtc
+# source the kernel placement compiles); the kernel hosts the Clock interface's RTC ops over
+# a call to endpoint.rtc and seeds the wall clock from the driver's first answer
+# (kernel/src/boot/rtc/ring3.rs). Verdicts: `fed` = the driver serves, the kernel asks it and
+# seeds the wall clock, and the kernel never read the chip itself; `absent` = no driver image
+# is started, so the kernel gives up after RTC_RING3_WAIT_S with the wall clock unset (the
+# fallback: nothing seeded, nothing hung, no date until a reference sets it).
+rtc3_config() { # rtc3_config <base> <out> <wait_s> <y|n: the driver's image is started>
+    { grep -vE '^(# )?CONFIG_(DRV_RTC_PLACEMENT_(KERNEL|RING3)|RTC_RING3_WAIT_S|USERSPACE_RTCDRV)[= ]' "$1"
+      printf '%s\n' CONFIG_DRV_RTC_PLACEMENT_RING3=y "CONFIG_RTC_RING3_WAIT_S=$3"
+      [ "$4" = n ] && printf '%s\n' '# CONFIG_USERSPACE_RTCDRV is not set'
+    } >"$2" \
+        && KCONFIG_CONFIG="$2" python3 -m olddefconfig Kconfig >/dev/null 2>&1 \
+        && KCONFIG_CONFIG="$2" python3 -m olddefconfig Kconfig >/dev/null 2>&1 \
+        && grep -q '^CONFIG_DRV_RTC_PLACEMENT_RING3=y$' "$2" \
+        && grep -q "^CONFIG_RTC_RING3_WAIT_S=$3\$" "$2" \
+        && { [ "$4" = n ] || grep -q '^CONFIG_USERSPACE_RTCDRV=y$' "$2"; }
+}
+# rtc3_verdict <log> fed|absent: the row's reason to fail, "" for none.
+rtc3_verdict() {
+    local log="$1" want="$2" why=""
+    grep -aqE '\[RTC\] (goldfish-rtc|pl031) \(' "$log" && why="the kernel read the chip itself"
+    case "$want" in
+        fed)
+            [ -z "$why" ] && ! grep -aqE '\[rtcdrv\] (goldfish-rtc|pl031): serving the RtcChip interface' "$log" && why="the driver never served"
+            [ -z "$why" ] && ! grep -aqE '\[RTC\] ring 3: [0-9T:Z-]+, the wall clock starts there' "$log" && why="the wall clock was not seeded from the driver"
+            [ -z "$why" ] && grep -aqF 'wall clock stays unset' "$log" && why="the kernel gave up on a driver that served" ;;
+        absent)
+            [ -z "$why" ] && grep -aqF '[rtcdrv]' "$log" && why="a driver ran that the row did not start"
+            [ -z "$why" ] && grep -aqF 'the wall clock starts there' "$log" && why="the wall clock was seeded with no driver"
+            [ -z "$why" ] && ! grep -aqE '\[RTC\] ring 3: no answer from the driver in 2 s' "$log" \
+                && why="the kernel did not give up on a driver that never came" ;;
+    esac
+    printf '%s' "$why"
+}
+rtc3_row() { # rtc3_row rv|a64 <label> fed|absent
+    local isa="$1" label="$2" want="$3" why="" wait=30 image=y
+    [ "$want" = absent ] && { wait=2; image=n; }
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    local slug; slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
+    local log="$CI_LOG_DIR/${slug}.log" kimg="$CI_LOG_DIR/kernel-${slug}" disk="$CI_LOG_DIR/disk-${slug}.img"
+    local cfg disk_target
+    rm -f "$log"
+    case "$isa" in
+        rv)  cfg="${PRIMARY_DIR}/rtc3.config"; disk_target=$AZOS_OUT/build/disk-drv.img
+             rtc3_config "$PRIMARY_CONFIG" "$cfg" "$wait" "$image" || { bad; echo "      no ring-3 RTC configuration from $PRIMARY_CONFIG"; return; }
+             KCONFIG_CONFIG="$cfg" kbuild "qemu" || { bad; echo "      riscv64 kernel (--features qemu) did not build"; return; }
+             cp "$KERNEL" "$kimg" ;;
+        a64) cfg="${AARCH64_DIR}/rtc3.config"; disk_target=$AZOS_OUT/build/disk-aarch64-drv.img
+             rtc3_config "$AARCH64_CONFIG" "$cfg" "$wait" "$image" || { bad; echo "      no ring-3 RTC configuration from $AARCH64_CONFIG"; return; }
+             AARCH64_CONFIG="$cfg" a64_kbuild "qemu" || { bad; echo "      aarch64 kernel (--features qemu) did not build"; return; }
+             cp "$A64_IMG" "$kimg" ;;
+    esac
+    rm -f "$disk_target"
+    KCONFIG_CONFIG="$cfg" make "$disk_target" >/dev/null 2>&1 \
+        || { bad; echo "      make $disk_target did not build"; rm -f "$kimg"; return; }
+    cp "$disk_target" "$disk"
+    par_ready
+    while [ "$(par_qemu_count)" -ge 4 ]; do sleep 2; done
+    case "$isa" in
+        rv)  "$QEMU" -machine virt -nographic -bios default -smp 2 -kernel "$kimg" \
+                 -global virtio-mmio.force-legacy=false \
+                 -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 & ;;
+        a64) "$QEMU_A64" -M virt,gic-version=3 -cpu max -smp 2 -nographic -kernel "$kimg" \
+                 -global virtio-mmio.force-legacy=false \
+                 -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 & ;;
+    esac
+    local pid=$! i=0
+    while [ "$i" -lt 120 ]; do
+        grep -aqE '\[RTC\] ring 3: (.*the wall clock starts there|.*no answer from the driver|.*stays unset)' "$log" 2>/dev/null && break
+        grep -aqiE 'panic|\[FATAL\]|TRAP\] unhandled' "$log" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        i=$((i + 1)); sleep 1
+    done
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    rm -f "$kimg" "$kimg.features" "$disk" "$cfg"
+    if grep -aqiE 'panic|\[FATAL\]|TRAP\] unhandled' "$log"; then
+        why="the kernel crashed"
+    else
+        why="$(rtc3_verdict "$log" "$want")"
+    fi
+    if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
+    bad; echo "      $why"; echo "      log kept: $log"
+}
+par "riscv64 ring-3 RTC" rtc3_row rv "riscv64 ring-3 RTC" fed
+par "riscv64 ring-3 RTC, driver absent" rtc3_row rv "riscv64 ring-3 RTC, driver absent" absent
+par "aarch64 ring-3 RTC" rtc3_row a64 "aarch64 ring-3 RTC" fed
+par "aarch64 ring-3 RTC, driver absent" rtc3_row a64 "aarch64 ring-3 RTC, driver absent" absent
 a64_kbuild "qemu" || true
 kbuild "qemu" || true
 
@@ -13779,6 +13870,7 @@ host_job host_canary_row "call task: a joiner of a posted call does not wake the
 host_job host_canary_row "devhost: quiesce keeps the sound canary" devhost-tests quiesce-keeps-sound-canary quiesce_drops_the_pending_steps_under_both_harnesses
 host_job host_canary_row "devhost: bind keeps the channel canary" devhost-tests bind-keeps-channel-canary bind_silences_the_channel_under_both_harnesses
 host_job host_canary_row "devhost: reset hides a refusal canary" devhost-tests reset-refusal-hidden-canary a_refused_write_fails_the_step_under_both_harnesses
+host_job host_canary_row "devhost: RTC lost time canary" devhost-tests rtc-lost-as-zero-canary a_lost_time_is_refused
 host_job host_canary_row "call task: a wake after the commit names another park canary (sched-wake)" sched-wake-tests call-slot-park-canary a_wake_after_the_commit_finds_the_task_parked_on_the_reason_it_names
 # A kernel call task's wait for a ring-3 server ends at the call's deadline: the
 # wait that never ends keeps the slot busy; a reply that lands as the timer fires

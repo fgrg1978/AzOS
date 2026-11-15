@@ -29,7 +29,7 @@
 
 use azos_abi::cap::CapPerms;
 use azos_drvkit::Window;
-use azos_inspect_lib::{str_in, u64_in, Inspector, Source};
+use azos_inspect_lib::Inspector;
 use azos_libsys as sys;
 use azos_virtio_rng::{Layout, Rng, BUF_BYTES, QUEUE_ENTRIES};
 
@@ -57,24 +57,7 @@ fn find_device() -> Option<(u32, u32)> {
     // SAFETY: the mapping lives as long as the task, read-only, and the kernel
     // writes it only with aligned 64-bit stores.
     let mut tree = unsafe { Inspector::from_mapped(m, None) }.ok()?;
-    tree.with(Source::Public, |r| {
-        let mut found = None;
-        let Some(dir) = r.lookup("devices")? else { return Ok(None) };
-        r.children(dir, &mut |info, _| {
-            if found.is_some() {
-                return;
-            }
-            let Ok(Some(id)) = str_in(r, info.id, "identity") else { return };
-            if id.as_bytes() != IDENTITY {
-                return;
-            }
-            let (Ok(handle), Ok(Some(line))) = (info.name.as_str().parse::<u32>(), u64_in(r, info.id, "irq")) else { return };
-            found = Some((handle, line as u32));
-        })?;
-        Ok(found)
-    })
-    .ok()
-    .flatten()
+    tree.device(IDENTITY)
 }
 
 /// One read: the request, then its interrupt (an event on the port: one

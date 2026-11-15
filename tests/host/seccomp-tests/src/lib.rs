@@ -1506,6 +1506,8 @@ mod image_profiles {
         ]),
         ("BUZZDRV.ELF", Lang::Rust, &[
             src!("userspace/drivers/buzz_drv/src/main.rs"),
+            // The endpoint loop, shared with every ring-3 host.
+            src!("crates/core/devhost-api/src/ring3.rs"),
             // The chip logic, a crate of its own
             // (shared with the kernel host): no syscalls.
             src!("crates/drivers/buzzer/src/lib.rs"),
@@ -1517,6 +1519,13 @@ mod image_profiles {
             // (shared with the kernel host): no syscalls.
             src!("crates/drivers/ina219/src/lib.rs"),
             src!("crates/drivers/ina219/src/chip.rs"),
+        ]),
+        ("RTCDRV.ELF", Lang::Rust, &[
+            src!("userspace/drivers/rtc_drv/src/main.rs"),
+            // The host both placements share, and the endpoint loop of a
+            // ring-3 one; the chip logic is a crate of its own: no syscalls.
+            src!("crates/core/devhost-api/src/ring3.rs"),
+            src!("crates/drivers/rtc/src/lib.rs"),
         ]),
         ("RNGDRV.ELF", Lang::Rust, &[
             src!("userspace/drivers/rng_drv/src/main.rs"),
@@ -4071,13 +4080,15 @@ mod image_profiles {
         // +4 on x86_64 with SYSTEST.ELF, CAPTEST.ELF, LATBENCH.ELF and LXSRV.ELF.
         // +1 on each of aarch64 and x86_64 with the ring-3 virtio-rng driver
         // (RNGDRV.ELF; riscv64's is in `rust_images`).
+        // +1 on each of riscv64 (in `rust_images`) and aarch64 with the ring-3 RTC
+        // driver (RTCDRV.ELF; not on x86_64, whose CMOS clock stays the kernel's).
         // +1 on each of riscv64 (in `rust_images`), aarch64 and x86_64 with the
         // basic utilities' image (COREUTIL.ELF), and again with the ring-3 ext4
         // server (EXT4D.ELF), and again with the reference auditor (AUDREF.ELF).
         assert_eq!(
             recipes,
-            rust_images + 47 + 1 + 47 + 3,
-            "expected {rust_images} riscv64 + 47 aarch64 + 1 board + 47 x86_64 + 3 runtime $(USPACE_BUILD) recipes",
+            rust_images + 48 + 1 + 47 + 3,
+            "expected {rust_images} riscv64 + 48 aarch64 + 1 board + 47 x86_64 + 3 runtime $(USPACE_BUILD) recipes",
         );
         // The SDK's recipes: WHY.ELF on three ISAs and the SDK's own test, sdktest,
         // on three.

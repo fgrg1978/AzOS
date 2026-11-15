@@ -89,6 +89,9 @@ pub use vmctl::{VmCtl, VmCtlCall, VmCtlClient, VmCtlIdl, VMCTL_ID};
 pub mod buzzer;
 pub use buzzer::{Buzzer, BuzzerCall, BuzzerClient, BuzzerDirect, BuzzerIdl, BuzzerPlaced, BUZZER_ID};
 
+pub mod rtc;
+pub use rtc::{RtcChip, RtcChipCall, RtcChipClient, RtcChipDirect, RtcChipIdl, RTC_CHIP_ID};
+
 pub mod powermon;
 pub use powermon::{PowerMon, PowerMonCall, PowerMonClient, PowerMonDirect, PowerMonIdl, PowerMonPlaced, PowerStats, POWERMON_ID};
 

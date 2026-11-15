@@ -26,6 +26,13 @@
 //!   `RTC_PCF8563_I2C_BUS`, looked for by [`install_i2c`] once the I2C
 //!   controllers are up.
 //!
+//! # In ring 3
+//!
+//! With Kconfig `DRV_RTC_PLACEMENT = ring3` (`rtc-ring3`) none of the above is
+//! the kernel's: the chip is `RTCDRV.ELF`'s, and [`ring3`] is this file's
+//! other half, the same `RtcHost` over a call to its endpoint, with the same
+//! seeding and the same write-ahead record of a set.
+//!
 //! # Seeding
 //!
 //! [`install`] reads the chip once. A time that fails the chip's own integrity
@@ -45,14 +52,26 @@
 //! theirs. `a0` is the clock (`ClockId::REAL`) and `a1` the seconds, saturated
 //! to 32 bits like every effect's value.
 
-use azos_rtc::civil::{year_start, DateTime};
+use azos_rtc::civil::DateTime;
+#[cfg(not(feature = "rtc-ring3"))]
+use azos_rtc::civil::year_start;
+#[cfg(not(feature = "rtc-ring3"))]
 use azos_rtc::{Error, Rtc};
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(not(target_arch = "x86_64"), not(feature = "rtc-ring3")))]
 use azos_drvkit::Window;
+#[cfg(not(feature = "rtc-ring3"))]
 use azos_sync::SpinLock;
-use azos_syscall::clock::{RtcFault, RtcHost};
+use azos_syscall::clock::RtcFault;
+#[cfg(not(feature = "rtc-ring3"))]
+use azos_syscall::clock::RtcHost;
 
+#[cfg(not(feature = "rtc-ring3"))]
 use crate::kprintln;
+
+#[cfg(feature = "rtc-ring3")]
+mod ring3;
+#[cfg(feature = "rtc-ring3")]
+pub(crate) use ring3::{install, start};
 
 /// The gate's subject for the RTC (see the module doc).
 #[cfg(feature = "effect-gate")]
@@ -62,11 +81,11 @@ pub(crate) const SUBJECT_RTC: u16 = 0xff00;
 
 // arch-only: port I/O exists only on x86_64.
 /// The PC's I/O ports.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(feature = "rtc-ring3")))]
 struct PcPorts;
 
 // arch-only: port I/O exists only on x86_64.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(feature = "rtc-ring3")))]
 impl azos_drvkit::PortIo for PcPorts {
     fn inb(&self, port: u16) -> u8 {
         azos_arch::cpu::inb(port)
@@ -77,11 +96,12 @@ impl azos_drvkit::PortIo for PcPorts {
 }
 
 /// The PCF8563 over the kernel's I2C master.
-#[cfg(feature = "rtc-pcf8563")]
+#[cfg(all(feature = "rtc-pcf8563", not(feature = "rtc-ring3")))]
 type KernelI2c = azos_devif::i2c::I2cDirect<azos_drv_bus::i2c_port::I2cPort>;
 
 // ── The one chip ─────────────────────────────────────────────────────────────
 
+#[cfg(not(feature = "rtc-ring3"))]
 enum Chip {
     #[cfg(not(target_arch = "x86_64"))]
     Goldfish(azos_rtc::goldfish::Goldfish<Window>),
@@ -93,6 +113,7 @@ enum Chip {
     Pcf8563(azos_rtc::pcf8563::Pcf8563<KernelI2c>),
 }
 
+#[cfg(not(feature = "rtc-ring3"))]
 impl Chip {
     fn rtc(&mut self) -> &mut dyn Rtc {
         match self {
@@ -108,6 +129,7 @@ impl Chip {
     }
 }
 
+#[cfg(not(feature = "rtc-ring3"))]
 fn fault(e: Error) -> RtcFault {
     match e {
         Error::Lost => RtcFault::Lost,
@@ -119,10 +141,13 @@ fn fault(e: Error) -> RtcFault {
 /// The board's RTC. Interrupts off while it is held: the chip is reached from
 /// the boot, from the discipline's write-back (a task) and from the `Clock`
 /// op, and a CMOS read or an I2C transfer must not be interleaved with another.
+#[cfg(not(feature = "rtc-ring3"))]
 struct Host(SpinLock<Option<Chip>>);
 
+#[cfg(not(feature = "rtc-ring3"))]
 static HOST: Host = Host(SpinLock::new(None));
 
+#[cfg(not(feature = "rtc-ring3"))]
 impl RtcHost for Host {
     fn read(&self) -> Result<u64, RtcFault> {
         match self.0.lock_irqsave().as_mut() {
@@ -132,33 +157,41 @@ impl RtcHost for Host {
     }
 
     fn set(&self, unix_secs: u64, tid: u32) -> Result<(), RtcFault> {
-        let write = || match self.0.lock_irqsave().as_mut() {
+        gated_set(unix_secs, tid, || match self.0.lock_irqsave().as_mut() {
             Some(chip) => chip.rtc().set(unix_secs).map_err(fault),
             None => Err(RtcFault::Bus),
+        })
+    }
+}
+
+/// A set of the chip as an effect of kind `KIND_CLOCK`: `write` runs after the
+/// effect's record is committed (with Kconfig `EFFECT_WRITE_AHEAD`), and not at
+/// all when the gate refuses it. The same record whichever placement holds
+/// the chip.
+#[inline]
+fn gated_set(unix_secs: u64, tid: u32, write: impl FnOnce() -> Result<(), RtcFault>) -> Result<(), RtcFault> {
+    #[cfg(feature = "effect-gate")]
+    {
+        use azos_actuation::effect_gate::{self as gate, Class, Effect, Timing, KIND_CLOCK};
+        let e = Effect {
+            kind: KIND_CLOCK,
+            class: Class::Reversible,
+            subject: SUBJECT_RTC,
+            tid,
+            a0: azos_abi::time::ClockId::REAL.raw(),
+            a1: unix_secs.min(u32::MAX as u64) as u32,
         };
-        #[cfg(feature = "effect-gate")]
-        {
-            use azos_actuation::effect_gate::{self as gate, Class, Effect, Timing, KIND_CLOCK};
-            let e = Effect {
-                kind: KIND_CLOCK,
-                class: Class::Reversible,
-                subject: SUBJECT_RTC,
-                tid,
-                a0: azos_abi::time::ClockId::REAL.raw(),
-                a1: unix_secs.min(u32::MAX as u64) as u32,
-            };
-            gate::issue(&e, &Timing::NONE, || {
-                let r = write();
-                let ok = r.is_ok();
-                (r, ok)
-            })
-            .map_err(|_| RtcFault::Refused)?
-        }
-        #[cfg(not(feature = "effect-gate"))]
-        {
-            let _ = tid;
-            write()
-        }
+        gate::issue(&e, &Timing::NONE, || {
+            let r = write();
+            let ok = r.is_ok();
+            (r, ok)
+        })
+        .map_err(|_| RtcFault::Refused)?
+    }
+    #[cfg(not(feature = "effect-gate"))]
+    {
+        let _ = (unix_secs, tid);
+        write()
     }
 }
 
@@ -166,7 +199,7 @@ impl RtcHost for Host {
 
 /// The first hardware-bus device `selector` names, and its window mapped for
 /// the kernel (identity: VA = PA).
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(not(target_arch = "x86_64"), not(feature = "rtc-ring3")))]
 fn probe_mmio(selector: &str) -> Option<Window> {
     use azos_drv_bus::hwbus::{self, Handle};
     let h = hwbus::resolve(selector)?;
@@ -180,6 +213,7 @@ fn probe_mmio(selector: &str) -> Option<Window> {
 }
 
 /// The chip this machine has, if any, and how it was found.
+#[cfg(not(feature = "rtc-ring3"))]
 fn probe() -> Option<(Chip, &'static str)> {
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -236,6 +270,7 @@ impl core::fmt::Display for Utc {
 }
 
 /// Install `chip`, read it, and seed the wall clock from it. One boot line.
+#[cfg(not(feature = "rtc-ring3"))]
 fn bring_up(chip: Chip, via: &str) {
     *HOST.0.lock_irqsave() = Some(chip);
     azos_syscall::clock::install_rtc(&HOST);
@@ -261,6 +296,7 @@ fn bring_up(chip: Chip, via: &str) {
 /// it, and host the `Clock` interface's RTC ops. After the hardware bus
 /// enumerated the machine and the boot's device windows can be mapped, before
 /// the network (a reference that steps the clock writes the chip back).
+#[cfg(not(feature = "rtc-ring3"))]
 pub(crate) fn install() {
     match probe() {
         Some((chip, via)) => bring_up(chip, via),
@@ -273,7 +309,7 @@ pub(crate) fn install() {
 /// The PCF8563 on `RTC_PCF8563_I2C_BUS`, for a board without a memory-mapped
 /// RTC. After the I2C controllers are initialised (`install_board_hw`). A
 /// board that already has an RTC keeps it.
-#[cfg(feature = "rtc-pcf8563")]
+#[cfg(all(feature = "rtc-pcf8563", not(feature = "rtc-ring3")))]
 pub(crate) fn install_i2c() {
     if HOST.0.lock_irqsave().is_some() {
         return;

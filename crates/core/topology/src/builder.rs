@@ -214,6 +214,21 @@ pub const RNGDRV_RT: crate::deadline::SchedProfile =
 /// The device `RNGDRV.ELF` drives: its registers and its line, by what it is.
 const RESOURCE_MMIO_RNG: &[u8] = b"mmio.virtio:4";
 const RESOURCE_IRQ_RNG: &[u8] = b"irq.virtio:4";
+/// The ring-3 RTC driver's image, the name of its row.
+pub const TASK_RTCDRV_IMAGE: &[u8] = azos_safety_list::RTC.row;
+/// Does this topology declare the ring-3 RTC driver? Only when the chip is
+/// placed in ring 3 (Kconfig `DRV_RTC_PLACEMENT`, the kernel's `rtc-ring3`) and
+/// the volume carries the image (Kconfig `USERSPACE_RTCDRV`).
+pub const RTCDRV_ROW: bool = cfg!(feature = "rtc-ring3") && azos_limits::USERSPACE_RTCDRV;
+/// The endpoint `RTCDRV.ELF` serves the `RtcChip` interface on, and the
+/// kernel's RTC host calls it through (`azos_devif::rtc::ENDPOINT`).
+const RESOURCE_ENDPOINT_RTC: &[u8] = b"endpoint.rtc";
+/// The chip `RTCDRV.ELF` drives, by what the bus says it is: the PL031 on
+/// aarch64 `virt`, the goldfish RTC elsewhere (riscv64 `virt`).
+#[cfg(topo_arch_aarch64)]
+const RESOURCE_MMIO_RTC_CHIP: &[u8] = b"mmio.dt:arm,pl031";
+#[cfg(not(topo_arch_aarch64))]
+const RESOURCE_MMIO_RTC_CHIP: &[u8] = b"mmio.dt:google,goldfish-rtc";
 /// `INADRV.ELF`'s EDF + CBS reservation. The period is the chip's sample
 /// period, `1 / azos_ina219::INA219_POLL_HZ` (this crate does not depend on
 /// the chip crate; `tests/host/topology-tests` asserts the two agree). The
@@ -1667,6 +1682,38 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             RNGDRV_RT,
         )
         .expect("default_minimal_topology: RNGDRV.ELF push failed");
+        topo.set_last_task_mem_pages(RING3_DRIVER_MEM_PAGES);
+        #[cfg(feature = "ring3-driver-start")]
+        topo.set_last_task_start(true);
+    }
+
+    // The ring-3 RTC driver ([`RTCDRV_ROW`]): the chip's registers by what the
+    // chip is, the `rtc` endpoint it serves (`READ`: serving; the kernel's RTC
+    // host holds the `WRITE` side) and the public introspection region it finds
+    // the chip's handle in. `best_effort` at [`SERVICE_PRIORITY`], like the
+    // buzzer: a call donates its caller's priority, and the clock is read once
+    // at boot and written back after a reference's step. Started at boot,
+    // restarted by the component manager.
+    if RTCDRV_ROW {
+        topo.push_task(
+            MaybeStr::from_bytes(TASK_RTCDRV_IMAGE),
+            MaybeStr::from_bytes(NAME_BEST_EFFORT),
+            SERVICE_PRIORITY,
+            &[
+                CapSpec {
+                    kind: CapKind::Device,
+                    perms: CapPerms::RW,
+                    target: MaybeStr::from_bytes(RESOURCE_MMIO_RTC_CHIP), transfer: false, ops: 0,
+                },
+                CapSpec {
+                    kind: CapKind::Endpoint,
+                    perms: CapPerms::READ,
+                    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_RTC), transfer: false, ops: 0,
+                },
+                INSPECT_PUBLIC_CAP,
+            ],
+        )
+        .expect("default_minimal_topology: RTCDRV.ELF push failed");
         topo.set_last_task_mem_pages(RING3_DRIVER_MEM_PAGES);
         #[cfg(feature = "ring3-driver-start")]
         topo.set_last_task_start(true);

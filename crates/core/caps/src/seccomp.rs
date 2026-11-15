@@ -786,6 +786,23 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ops: inv_ops![LOG_CONSOLE_WRITE, MEMOBJ_ACQUIRE, DOMAIN_UPTIME, DOMAIN_MMIO_MAP, DEVICE_DMA_MAP, DOMAIN_CREATE_PORT, PORT_BIND, DEVICE_IRQ_ACK],
         ifaces: &[azos_devif::key::ENTROPY],
     },
+    // The ring-3 RTC driver. Finds its chip in the public introspection
+    // region (`SYS_CAP_INFO` finds the region and the device, `MEMOBJ_ACQUIRE`
+    // and `SYS_MO_MAP` map it), maps the chip's registers (`DOMAIN_MMIO_MAP`)
+    // and serves the `RtcChip` interface on its endpoint (the v2 accept and
+    // reply, `SYS_YIELD` while nothing arrives). No device interface of the
+    // kernel's: the chip is read and written through its own registers.
+    ImageProfile {
+        image: "RTCDRV.ELF",
+        syscalls: sys_nrs![
+            SYS_EXIT, SYS_INVOKE, SYS_YIELD,
+            SYS_CAP_INFO, SYS_MO_MAP,
+            SYS_IPC_ACCEPT, SYS_IPC_REPLY,
+        ],
+        audit: false,
+        ops: inv_ops![LOG_CONSOLE_WRITE, MEMOBJ_ACQUIRE, DOMAIN_MMIO_MAP],
+        ifaces: NO_IFACES,
+    },
     // The component manager. Reads its plan from its view region of the
     // introspection tree (`SYS_CAP_INFO` finds it and the console and domain
     // handles, `MEMOBJ_ACQUIRE` reads its size, `SYS_MO_MAP` maps it), starts the rows with `SYS_SPAWN_EX` (no request block, so no

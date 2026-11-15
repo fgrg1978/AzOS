@@ -112,6 +112,30 @@ impl<'a> Inspector<'a> {
         })
     }
 
+    /// The bus handle and interrupt line of the first device in the public
+    /// region's `devices/` whose `identity` is `identity` (`virtio:4`,
+    /// `dt:arm,pl031`): how a ring-3 driver finds the device its row grants.
+    pub fn device(&mut self, identity: &[u8]) -> Option<(u32, u32)> {
+        self.with(Source::Public, |r| {
+            let mut found = None;
+            let Some(dir) = r.lookup("devices")? else { return Ok(None) };
+            r.children(dir, &mut |info, _| {
+                if found.is_some() {
+                    return;
+                }
+                let Ok(Some(id)) = str_in(r, info.id, "identity") else { return };
+                if id.as_bytes() != identity {
+                    return;
+                }
+                let (Ok(handle), Ok(Some(line))) = (info.name.as_str().parse::<u32>(), u64_in(r, info.id, "irq")) else { return };
+                found = Some((handle, line as u32));
+            })?;
+            Ok(found)
+        })
+        .ok()
+        .flatten()
+    }
+
     /// Visit every node of the public region, then every node of the admin
     /// one. A region rebuilt meanwhile is walked again from its root, so the
     /// callback can see the nodes of the old tree first.

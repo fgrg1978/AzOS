@@ -1,0 +1,32 @@
+[package]
+name = "rtc_drv"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "Ring-3 host of crates/drivers/rtc (the QEMU goldfish RTC and the PL031). Maps the chip's registers from the capability its row grants and serves the RtcChip interface on endpoint.rtc to the kernel's RTC host. Excluded from workspace; built standalone like rng_drv."
+
+[dependencies]
+azos_libsys = { path = "../../../crates/core/libsys" }
+azos_abi = { path = "../../../crates/core/abi" }
+azos_rtc = { path = "../../../crates/drivers/rtc" }
+# The host the kernel's contract test runs too (DeviceHost over the chip driver)
+# and the endpoint loop every ring-3 host shares.
+azos_devhost_api = { path = "../../../crates/core/devhost-api", features = ["ring3"] }
+azos_safety_list = { path = "../../../crates/core/safety-list" }
+azos_drvkit = { path = "../../../crates/drivers/kit", features = ["window"] }
+azos_inspect_lib = { path = "../../lib/inspect" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+# Standalone, as rng_drv: see gpio_drv's Cargo.toml.
+[workspace]
+
+# The FAT32 image this crate builds and its board-volume default
+# (tools/build/gen_userspace_kconfig.py -> make config, "Userspace programs").
+[package.metadata.azos]
+topology = true
+depends = "DRV_RTC_PLACEMENT_RING3"

@@ -192,6 +192,8 @@ ina219-kernel = []
 # The kernel's `virtio-rng-ring3`: the RNGDRV.ELF row (the ring-3 virtio-rng
 # driver's grants) exists only with it.
 virtio-rng-ring3 = []
+# The kernel's `rtc-ring3`: the RTCDRV.ELF row (the ring-3 RTC driver's grants).
+rtc-ring3 = []
 # Kconfig DRV_BUZZER_PLACEMENT = kernel, forwarded by the
 # kernel's `buzzer-kernel`. The built-in BUZZDRV.ELF row says `place =
 # "kernel"` (`builder::BUZZER_START_HOST`); its ring-3 host is started at boot
