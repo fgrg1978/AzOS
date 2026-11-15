@@ -25,7 +25,7 @@
 # COMPILE_ONLY=1 (n0, n1): the cheap form. The kernel cells are type-checked in the
 # `validate` profile (incremental, 16 codegen units) and the host suites are built in it;
 # the size budget still builds the one full release kernel, and the lints run. AZOS_SHARED_TARGET
-# and AZOS_SCCACHE (tools/gate/validate_env.sh) apply to those type-checks.
+# (tools/gate/validate_env.sh) applies to those type-checks.
 # n0 and n1 queue for a host-wide build slot (tools/dev/buildq; BUILDQ=0 skips it).
 # GATE_FAILFAST=1 stops at the first red step; the size budget runs right after the cells.
 # GATE_DRY=1 prints what would run and runs nothing.
@@ -44,6 +44,8 @@ cprofile=release; [ "$compile_only" = 1 ] && cprofile=validate
 # Outputs live under $AZOS_OUT (tools/lib/out_dir.py), never in the checkout.
 AZOS_OUT="${AZOS_OUT:-$(python3 tools/lib/out_dir.py)}"; export AZOS_OUT
 export TOPOLOGY_PUBKEY_PATH="${TOPOLOGY_PUBKEY_PATH:-$PWD/tools/keys/test_pub.bin}"
+. tools/lib/rustc_cache.sh
+rustc_cache_setup
 
 # seed_config <defconfig> <out>: the expanded defconfig, rewritten only when its
 # bytes change. Build scripts (azos_limits) watch it by mtime, and a fresh copy

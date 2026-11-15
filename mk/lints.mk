@@ -99,7 +99,7 @@ check0-nocompanion:
 # budgets, nothing boots. `make check0 COMPILE_ONLY=1` is the batch form: check0's
 # lints and host suites with the type-checks and the suites' builds in the validate
 # profile. AZOS_SHARED_TARGET=<dir> shares build-std and the dependencies between
-# checkouts, AZOS_SCCACHE=1 wraps rustc in sccache (tools/gate/validate_env.sh).
+# checkouts (tools/gate/validate_env.sh).
 # Both profiles are for validation only: the size budget, vsbench and every
 # measurement row stay on `release`.
 .PHONY: check-compile

@@ -14,20 +14,9 @@
 #                            members', not build-std's or crates.io's), so two checkouts' crates never
 #                            share a cargo unit: cargo's staleness check compares file mtimes,
 #                            and would take another checkout's older artifact for fresh.
-#   AZOS_SCCACHE=1           opt-in: RUSTC_WRAPPER=sccache for those type-checks
-#                            (SCCACHE_DIR defaults to $HOME/azos-out/sccache, 4G). Ring-3 builds
-#                            set their own wrapper on the command line and are not affected.
 export CHECK_PROFILE=validate
 if [ -n "${AZOS_SHARED_TARGET:-}" ]; then
     mkdir -p "$AZOS_SHARED_TARGET"
     export AZOS_SHARED_TARGET
     export AZOS_WT_TAG="$(basename "$PWD")-$(printf %s "$(pwd -P)" | shasum | cut -c1-8)"
-fi
-if [ "${AZOS_SCCACHE:-0}" = 1 ]; then
-    if command -v sccache >/dev/null 2>&1; then
-        export RUSTC_WRAPPER="$(command -v sccache)"
-        export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/azos-out/sccache}" SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-4G}"
-    else
-        echo "validate_env: AZOS_SCCACHE=1 but sccache is not on PATH; building without it" >&2
-    fi
 fi
