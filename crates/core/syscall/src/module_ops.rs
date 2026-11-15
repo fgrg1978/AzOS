@@ -187,7 +187,7 @@ pub fn caller_holds_token() -> bool {
 /// names no class is justified for nothing.
 #[cfg(feature = "lx-map-per-id")]
 fn device_justifies(tid: u32, name: &[u8]) -> Result<(), module_map::PinRefusal> {
-    let row = crate::natfork::row_of(tid);
+    let row = crate::seed_row::row_of(tid);
     let class = row.zip(azos_topology::get()).and_then(|(r, t)| t.tasks().get(r)).map_or("", |t| t.lx_class.as_str());
     let name = core::str::from_utf8(name).map_err(|_| module_map::PinRefusal::Unjustified)?;
     if class.is_empty() {
