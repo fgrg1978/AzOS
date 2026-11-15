@@ -590,7 +590,7 @@ tests/host/syscall-tests/src/futex_shm_race.rs	2
 tests/host/syscall-tests/src/futex_under_table.rs	2
 tests/host/syscall-tests/src/fuzz_invoke.rs	2
 tests/host/syscall-tests/src/h3_hosts.rs	34
-tests/host/syscall-tests/src/harness.rs	1
+tests/host/syscall-tests/src/harness.rs	2
 tests/host/syscall-tests/src/hw_cap_guards.rs	6
 tests/host/syscall-tests/src/image_binding.rs	4
 tests/host/syscall-tests/src/image_cache_tests.rs	9
