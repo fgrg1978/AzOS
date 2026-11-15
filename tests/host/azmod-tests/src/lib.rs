@@ -196,7 +196,7 @@ fn a_tampered_module_is_refused() {
 /// The kernel's check takes a module signature only: the same bytes signed
 /// as a livepatch are refused.
 #[test]
-fn another_kind_of_signature_is_refused() {
+fn a_livepatch_signature_is_refused() {
     let p = payload(&module("riscv64"));
     assert!(azos_azmod::verify(&sign(&p, RsigKind::Module, 0), &public()).is_ok());
     assert_eq!(azos_azmod::verify(&sign(&p, RsigKind::Livepatch, 0), &public()).err(), Some(Refusal::BadSignature));
@@ -218,7 +218,7 @@ fn an_unknown_import_is_refused() {
 
 /// **Canary** `kit-major-ignored-canary`: the major is not compared.
 #[test]
-fn a_newer_kit_major_is_refused() {
+fn newer_kit_major_is_refused() {
     for (name, isa) in ISAS {
         let mut p = payload(&module(name));
         let d = note_desc(&p);
@@ -233,7 +233,7 @@ fn a_newer_kit_major_is_refused() {
 }
 
 #[test]
-fn a_newer_kit_minor_is_refused() {
+fn newer_kit_minor_is_refused() {
     let mut p = payload(&module("aarch64"));
     let d = note_desc(&p);
     p[d + 2..d + 4].copy_from_slice(&(az::ABI_MINOR + 1).to_le_bytes());
@@ -301,7 +301,7 @@ fn a_second_load_is_busy() {
 /// **Canary** `replace-unloads-first-canary`: the old module is gone before
 /// the new one is judged.
 #[test]
-fn a_bad_replace_keeps_the_old() {
+fn a_bad_replace_keeps_old() {
     for (name, isa) in ISAS {
         let mut h = host(isa);
         let good = module(name);

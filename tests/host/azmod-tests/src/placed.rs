@@ -127,7 +127,7 @@ fn a_dead_chip_reads_nothing() {
 }
 
 #[test]
-fn an_entry_without_i2c_is_refused() {
+fn entry_without_i2c_is_refused() {
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let g = [Grant { kind: grant::MMIO, handle: 1 }];
     // SAFETY: one grant.

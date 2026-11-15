@@ -21,9 +21,9 @@ azos_ina219_az = { path = "../../../crates/drivers/ina219/az" }
 # Host canaries (crates/core/azmod), never in a real build; each turns the
 # test named beside it red.
 unload-keeps-data-canary = ["azos_azmod/unload-keeps-data-canary"]          # unload_frees_every_region
-replace-unloads-first-canary = ["azos_azmod/replace-unloads-first-canary"]  # a_bad_replace_keeps_the_old
+replace-unloads-first-canary = ["azos_azmod/replace-unloads-first-canary"]  # a_bad_replace_keeps_old
 import-any-canary = ["azos_azmod/import-any-canary"]                        # an_unknown_import_is_refused
-kit-major-ignored-canary = ["azos_azmod/kit-major-ignored-canary"]          # a_newer_kit_major_is_refused
+kit-major-ignored-canary = ["azos_azmod/kit-major-ignored-canary"]          # newer_kit_major_is_refused
 
 [profile.release]
 overflow-checks = true

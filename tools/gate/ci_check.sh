@@ -17811,11 +17811,11 @@ elif make az MOD=ina219 >/dev/null 2>&1; then
     host_canary_row "az: unload keeps data canary (host)" azmod-tests unload-keeps-data-canary \
         unload_frees_every_region
     host_canary_row "az: replace unloads first canary (host)" azmod-tests replace-unloads-first-canary \
-        a_bad_replace_keeps_the_old
+        a_bad_replace_keeps_old
     host_canary_row "az: import outside the kit canary (host)" azmod-tests import-any-canary \
         an_unknown_import_is_refused
     host_canary_row "az: kit major ignored canary (host)" azmod-tests kit-major-ignored-canary \
-        a_newer_kit_major_is_refused
+        newer_kit_major_is_refused
 else
     printf "  %-26s" "azmod-tests..."; bad; echo "      make az MOD=ina219 failed"
 fi
