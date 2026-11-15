@@ -805,9 +805,11 @@ unsafe fn set_current_task(cpu: usize, next_idx: usize, prev_gone: bool) {
         // port space; two loads and a test between port-less tasks).
         crate::ioport::switch(cpu, next_idx);
         // riscv64: a Linux task's F/D state, if live on this hart, is saved
-        // as the task leaves; the next task loads its own on its first use.
-        // A hart with none live pays one load and a test.
-        crate::fp::switch_out(cpu, !prev_gone);
+        // (if written) as the task leaves, and the arriving task's is loaded
+        // if it has used the file: a load, a compare and a branch otherwise.
+        if crate::fp::SWITCH_STATE && next_idx < MAX_TASKS {
+            crate::fp::switch(cpu, !prev_gone, next_idx, TASKS[next_idx].tid);
+        }
         // The SC's `on_cpu` follows the switch.
         classes::on_switch(cpu, prev, next_idx);
         // EEVDF: the task that stops is charged for its run, the one that

@@ -146,7 +146,7 @@ fn frame_sstatus(frame: usize) -> *mut u64 {
 impl UserFp for Riscv64 {
     type State = FdState;
     const ZERO_STATE: FdState = FdState([0; 33]);
-    const FIRST_USE: FpFirstUse = FpFirstUse::Trap;
+    const FIRST_USE: FpFirstUse = FpFirstUse::BeforeUserReturn;
 
     #[inline]
     fn fp_init(&self, s: &mut FdState) {
@@ -171,6 +171,7 @@ impl UserFp for Riscv64 {
         }
     }
     /// `FS = Clean` in the frame: the registers equal the area just loaded.
+    /// The frame is the task's, parked or trapped in the kernel.
     #[inline]
     fn fp_user_enable(&self, frame: usize) {
         if frame != 0 {
@@ -178,20 +179,15 @@ impl UserFp for Riscv64 {
             unsafe { *frame_sstatus(frame) = *frame_sstatus(frame) & !SSTATUS_FS_MASK | SSTATUS_FS_CLEAN };
         }
     }
-    /// `FS = Off` in the frame: the task's next F/D instruction traps and
-    /// loads its state again.
+    /// Nothing: the frame keeps FS on, and the task's state is loaded again
+    /// before it next runs (`LazyFp::acquire`).
     #[inline]
-    fn fp_user_disable(&self, frame: usize) {
-        if frame != 0 && !cfg!(feature = "riscv-fp-rearm-canary") {
-            // SAFETY: the user trap frame of the task being switched away
-            // from, which is still on its stack.
-            unsafe { *frame_sstatus(frame) &= !SSTATUS_FS_MASK };
-        }
-    }
+    fn fp_user_disable(&self, _frame: usize) {}
     /// The hardware sets `FS = Dirty` on a write; the trap entry stored it in the frame.
     #[inline]
     fn fp_dirty(&self, frame: usize) -> bool {
-        // SAFETY: as `fp_user_disable`.
+        // SAFETY: the user trap frame of the task being switched away from,
+        // which is still on its stack.
         frame == 0 || !cfg!(feature = "riscv-fp-clean-canary") && unsafe { *frame_sstatus(frame) } & SSTATUS_FS_MASK == SSTATUS_FS_DIRTY
     }
     #[inline]

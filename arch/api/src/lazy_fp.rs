@@ -36,8 +36,11 @@ pub enum FpFirstUse {
     /// The first user FP instruction after a switch traps and the handler
     /// makes the state live (aarch64 `CPACR_EL1.FPEN`).
     Trap,
-    /// No trap: the return to user mode makes it live when the CPU holds
-    /// none (x86_64, which never arms `#NM`: LazyFP, CVE-2018-3665).
+    /// No trap: the state is loaded before the task runs in user mode (x86_64
+    /// on its way back to ring 3; riscv64 at the switch-in), because a trap on
+    /// first use leaves the previous task's values in the registers
+    /// meanwhile (LazyFP, CVE-2018-3665). A task's very first use is the
+    /// exception where the ISA has no frame to enable yet.
     BeforeUserReturn,
 }
 
@@ -272,6 +275,30 @@ impl<H: UserFp, const N: usize> LazyFp<H, N> {
             if !cfg!(feature = "lazy-fp-keep-enabled-canary") {
                 hw.fp_user_disable((*area).frame);
             }
+        }
+    }
+
+    /// The task about to run on `cpu` has used the file before: its state goes
+    /// into the registers now, before it can run in user mode, and
+    /// the frame it returns through is marked unwritten (eager ISAs; a task
+    /// that has not used the file, or whose first use has not named a frame,
+    /// is left to its first use). The CPU holds none live at this point: the
+    /// task that left it was released.
+    ///
+    /// # Safety
+    /// Interrupts masked; `next` is parked, about to run on `cpu`.
+    #[inline]
+    pub unsafe fn acquire(&self, hw: &H, cpu: usize, next: (usize, u32)) {
+        let Some((area, tid)) = self.of(Some(next)) else { return };
+        // SAFETY: the parked task's area.
+        unsafe {
+            // Gate canary `lazy-fp-acquire-canary`: the task runs on the registers it finds.
+            if (*area).tid != tid || (*area).frame == 0 || cfg!(feature = "lazy-fp-acquire-canary") {
+                return;
+            }
+            hw.fp_load(&(*area).state);
+            hw.fp_set_live(cpu, area as usize);
+            hw.fp_user_enable((*area).frame);
         }
     }
 

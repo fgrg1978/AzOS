@@ -303,10 +303,8 @@ fd-private-offset-busybox-canary = ["azos_fs/fd-private-offset-canary", "linux-b
 linux-stream-tamper-test = ["linux-busybox-test", "azos_syscall/stream-hash-flip-canary"]
 linux-stream-tamper-canary = ["linux-busybox-test", "azos_syscall/stream-hash-nocheck-canary"]
 linux-abi-fp-canary = ["azos_sched/linux-abi-fp-canary", "azos_topology/linux-abi-test"]
-# Gate canaries (riscv64): a Linux task's F/D state is never saved at a switch /
-# its frame keeps FS on after it left the hart.
+# Gate canary (riscv64): a Linux task's F/D state is never saved at a switch.
 riscv-fp-clean-canary = ["azos_arch/riscv-fp-clean-canary", "azos_topology/linux-abi-test"]
-riscv-fp-rearm-canary = ["azos_arch/riscv-fp-rearm-canary", "azos_topology/linux-abi-test"]
 # Gate canary (ktest build): aarch64 TPIDR_EL0 is kept per task only for a
 # Linux task, not a native one; ktests `native_tasks_keep_tpidr_el0` and
 # `new_task_starts_with_tpidr_el0_zero` are `not ok`.

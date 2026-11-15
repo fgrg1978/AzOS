@@ -266,7 +266,6 @@ restart-canary	pending
 restart-smoke	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 restore-flip-canary	hot	crates/core/mm/src/pager.rs: the restore half of the page fault, in a crate `canary!` does not reach
 riscv-fp-clean-canary	hot	arch/riscv/src/user_fp.rs: `fp_dirty`, in the context-switch release (`set_current_task`), in a crate `canary!` does not reach
-riscv-fp-rearm-canary	hot	arch/riscv/src/user_fp.rs: `fp_user_disable`, in the context-switch release (`set_current_task`), in a crate `canary!` does not reach
 ring3-drv-smoke	pending	
 ring3-drv-start-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 robust-list-canary	pending	

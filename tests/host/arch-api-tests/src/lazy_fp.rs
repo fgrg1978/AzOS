@@ -321,3 +321,32 @@ fn no_current_task_is_the_isas_call() {
     assert!(unsafe { fp.make_live(&hw, 0, None, 0) });
     assert_eq!(hw.live[0].get(), 0);
 }
+
+/// An eager ISA loads the arriving task's state at the switch-in, for the
+/// frame its first use named, and only if it has used the file: any other
+/// task is left to its first use.
+#[test]
+fn the_next_task_s_state_is_loaded_before_it_runs() {
+    let (fp, hw) = (Fp::new(), Hw::new());
+    assert!(first_use(&fp, &hw, 0, A));
+    hw.regs[0].set(111);
+    switch_out(&fp, &hw, 0);
+    hw.regs[0].set(222);
+    hw.at.set(0);
+    unsafe { fp.acquire(&hw, 0, A) };
+    assert_eq!(hw.reg(0), 111, "A's state is back before A runs");
+    assert_ne!(hw.live[0].get(), 0);
+    assert_eq!(hw.enabled_for[0].get(), frame_of(A), "enabled for A's frame");
+
+    switch_out(&fp, &hw, 0);
+    hw.regs[0].set(333);
+    unsafe { fp.acquire(&hw, 0, B) };
+    assert_eq!(hw.reg(0), 333, "B never used the file: nothing loaded");
+    assert_eq!(hw.live[0].get(), 0);
+    unsafe { fp.acquire(&hw, 0, (A.0, 9)) };
+    assert_eq!(hw.reg(0), 333, "a new task in A's slot has no state");
+
+    unsafe { fp.install(B.0, B.1, &444) };
+    unsafe { fp.acquire(&hw, 0, B) };
+    assert_eq!(hw.reg(0), 333, "an installed state has no frame yet: its first use loads it");
+}

@@ -13108,6 +13108,7 @@ host_job host_canary_row "lazy fp: adopt load canary" arch-api-tests lazy-fp-ado
 host_job host_canary_row "lazy fp: user enable canary" arch-api-tests lazy-fp-keep-enabled-canary the_switch_out_disables_the_frame_of_the_first_use
 host_job host_canary_row "lazy fp: clean state save canary" arch-api-tests lazy-fp-clean-save-canary a_state_nobody_wrote_is_not_saved
 host_job host_canary_row "lazy fp: exited task canary" arch-api-tests lazy-fp-freed-canary a_task_that_has_exited_is_not_written
+host_job host_canary_row "lazy fp: acquire canary" arch-api-tests lazy-fp-acquire-canary the_next_task_s_state_is_loaded_before_it_runs
 host_job host_canary_row "lazy fp: replace area canary" arch-api-tests lazy-fp-replace-area-canary a_replaced_state_reaches_the_area_and_the_live_registers
 host_job host_generic_row "sensor: vdso bind, board-io image without the robot extension" a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain
 host_job host_generic_row "sensor: vdso bind, image with neither robot nor board I/O" a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain virtio-snd,personality-linux
@@ -30800,16 +30801,10 @@ echo after-lx" 150 \
                 "lxhello
 echo after-lx" 150 \
                 "lx: fp state kept across switches ok"
-            # The lazy F/D state (arch/riscv/src/user_fp.rs): the trap frame's
-            # FS says whether a state was written (`riscv-fp-clean-canary`
-            # reads every state as unwritten, so none is saved) and whether
-            # it is the hart's (`riscv-fp-rearm-canary` leaves FS on for a
-            # task that left the hart).
+            # The F/D state (arch/riscv/src/user_fp.rs): the trap frame's FS
+            # says whether a state was written (`riscv-fp-clean-canary` reads
+            # every state as unwritten, so none is saved).
             USH_SMP=1 USH_DISK=lxabi USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "linux: fp dirty canary, written state not saved (rv)" rv "$ush_feat,riscv-fp-clean-canary" FAIL \
-                "lxhello
-echo after-lx" 150 \
-                "lx: fp state kept across switches ok"
-            USH_SMP=1 USH_DISK=lxabi USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "linux: fp rearm canary, file kept by a task that left (rv)" rv "$ush_feat,riscv-fp-rearm-canary" FAIL \
                 "lxhello
 echo after-lx" 150 \
                 "lx: fp state kept across switches ok"

@@ -18,11 +18,8 @@ rvv = []
 # tree's context map is dropped, every hart resolves to QEMU virt's layout or none.
 plic-context-map-canary = []
 # Canaries of `src/user_fp.rs` (the lxhello row `fp state kept across switches`):
-# `riscv-fp-clean-canary` reads every state as unwritten, so none is saved;
-# `riscv-fp-rearm-canary` leaves FS on in the frame of a task that left the
-# hart, so it runs on the registers of whoever ran after it.
+# `riscv-fp-clean-canary` reads every state as unwritten, so none is saved.
 riscv-fp-clean-canary = []
-riscv-fp-rearm-canary = []
 # Gate canary for the TLB shootdown (`src/tlb.rs`): skip the remote fence.
 # Never part of a real build; see the `tlb-smoke` rows in tools/gate/ci_check.sh.
 tlb-local-only = []

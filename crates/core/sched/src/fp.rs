@@ -6,19 +6,22 @@
 //! The kernel and every native image are `rv64imac`: none touches `f0..f31`,
 //! and a native task runs with `sstatus.FS = Off`. A Linux image is usually
 //! `rv64gc`/`lp64d` (musl's `setjmp` alone saves `fs0..fs11`), so a Linux
-//! task gets the F/D file lazily, by the state machine every ISA shares
+//! task gets the F/D file through the state machine every ISA shares
 //! (`azos_arch_api::lazy_fp`) over riscv64's primitives
 //! (`arch/riscv/src/user_fp.rs`):
 //!
-//! - A Linux task's first F/D instruction since it last left a hart traps
+//! - A Linux task's first F/D instruction ever (or since an exec) traps
 //!   (illegal instruction, `FS = Off` in its trap frame). [`first_use`] loads
-//!   its saved state (zeroes for a task that never used the file), marks it
-//!   live on this hart and sets `FS = Clean` in the frame; the instruction is
-//!   retried.
-//! - [`switch_out`] (called by `set_current_task`, the one place a hart
-//!   changes task) saves a live state only if the task wrote it (`FS = Dirty`
-//!   in its frame) and turns `FS = Off` in the frame again. A hart that holds
-//!   no live state pays one load and a test per switch.
+//!   its state (zeroes for a task that never used the file), marks it live on
+//!   this hart and sets `FS = Clean` in the frame; the instruction is retried.
+//!   After that the state is loaded eagerly, so no trap and no stale register
+//!   is visible to a task (a trap on first use after each switch would leave
+//!   the previous task's values in the registers meanwhile: LazyFP,
+//!   CVE-2018-3665).
+//! - [`switch`] (called by `set_current_task`, the one place a hart changes
+//!   task) saves a live state only if the task wrote it (`FS = Dirty` in its
+//!   frame), and loads the arriving task's state if it has used the file,
+//!   marking its frame `FS = Clean`.
 //! - A fork child gets the parent's state installed ([`fork_copy`]); an exec
 //!   starts clean ([`exec_reset`]).
 //!
@@ -66,18 +69,25 @@ pub fn reset(idx: usize) {
 const TLS_SLOTS: usize = if matches!(TP, ThreadPointer::InFrame) { 0 } else { MAX_TASKS };
 static TLS: [AtomicU64; TLS_SLOTS] = [const { AtomicU64::new(0) }; TLS_SLOTS];
 
-/// riscv64: the task `set_current_task` switches away from stops using the
-/// F/D file, if its state is live on this hart: saved if it wrote it, `FS =
-/// Off` in its frame again. `exists`: its slot is still its own (a zombie's
-/// freed slot may already belong to a new task, so nothing is written to it).
-/// The kernel never touches the F/D file in between. Out of line on purpose:
-/// the two 32-register blocks inlined into `do_schedule` cost every native
-/// switch; the check that nothing is live here stays inline.
+/// riscv64: `set_current_task` switches `cpu` to slot `next` (TID `next_tid`).
+/// The task it leaves, if its state is live on this hart, is saved only if it
+/// wrote it (`FS = Dirty` in its frame); the task that arrives gets its own
+/// state back before it can run in user mode, if it has used the file. The
+/// kernel never touches the F/D file in between. `exists`: the leaving task's
+/// slot is still its own (a zombie's freed slot may belong to a new task, so
+/// nothing is written to it). The two 32-register blocks are out of line, so
+/// `do_schedule` keeps only the check that nothing is live and the arrival's
+/// TID tag.
 #[inline]
-pub fn switch_out(cpu: usize, exists: bool) {
+pub fn switch(cpu: usize, exists: bool, next: usize, next_tid: u32) {
     // Gate canary only (`linux-abi-fp-canary`): nothing follows the task.
-    if SWITCH_STATE && !cfg!(feature = "linux-abi-fp-canary") && ARCH.fp_live(cpu) != 0 {
-        release_live(cpu, exists);
+    if SWITCH_STATE && !cfg!(feature = "linux-abi-fp-canary") {
+        if ARCH.fp_live(cpu) != 0 {
+            release_live(cpu, exists);
+        }
+        // SAFETY: interrupts are off in the scheduler's switch; `next` is
+        // parked, about to run here.
+        unsafe { USER_FP.acquire(&ARCH, cpu, (next, next_tid)) };
     }
 }
 
