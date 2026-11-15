@@ -1545,7 +1545,8 @@ pub fn sys_subdir_typed(dir_raw: u64, name_ptr: u64, rights: u64) -> i64 {
 fn write_tree_covers_open(root: &[u8], rel: &[u8]) -> Result<(), i64> {
     let mut joined = [0u8; azos_common::path::MAX_PATH];
     let Ok(n) = azos_common::path::join_beneath(root, rel, &mut joined) else { return Ok(()) };
-    match held_tree_for(&joined[..n], true, azos_abi::cap::CapPerms::WRITE, azos_abi::invoke::NODE_OPENAT) {
+    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
+    match held_tree_for(&joined[..n], true, azos_abi::cap::CapPerms::WRITE, azos_abi::invoke::NODE_OPENAT, &mut root) {
         Some(Ok(_)) => Ok(()),
         Some(Err(e)) => Err(errno_for_file_err(e)),
         None => Err(errno_for_file_err(azos_caps::cap::CapError::MissingPerms)),
@@ -1558,18 +1559,24 @@ fn write_tree_covers_open(root: &[u8], rel: &[u8]) -> Result<(), i64> {
 /// a quota, a receipt), and the resource it names. Every covering tree is
 /// tried in turn, so a masked one does not hide an unmasked one; `Some(Err)`
 /// is the refusal of the last that was tried. `None`: no held tree covers the
-/// path with the right.
+/// path with the right. The tree's root path is written to `root`, and its
+/// length is the answer.
 fn held_tree_for(
     path: &[u8],
     strict: bool,
     need: azos_abi::cap::CapPerms,
     op: u16,
-) -> Option<Result<u32, azos_caps::cap::CapError>> {
+    root: &mut [u8; azos_caps::file_cap::TREE_PATH_MAX],
+) -> Option<Result<usize, azos_caps::cap::CapError>> {
     use azos_abi::cap::ty;
     use azos_caps::cap::{targets::File, Cap};
-    // The covering trees first, under the tree table's lock alone; then the
-    // caller's capability table, under its own. Never both at once.
-    let mask = if need.contains(azos_abi::cap::CapPerms::WRITE) {
+    use azos_caps::file_cap::{still_covers, tree_in, tree_path};
+    let write = need.contains(azos_abi::cap::CapPerms::WRITE);
+    // The covering trees first, by index, under the tree table's lock alone;
+    // then the caller's capability table, under its own. Its handles pin the
+    // trees they name, so a minted tree's cover is checked again there and
+    // its root read there: its index may name another path by now.
+    let mask = if write {
         azos_caps::file_cap::trees_covering_for_write(path, strict)
     } else {
         azos_caps::file_cap::trees_covering(path, strict)
@@ -1580,9 +1587,13 @@ fn held_tree_for(
     let tid = azos_sched::current_task_tid();
     azos_caps::cap_store::with_table(tid, |t| {
         let mut last = None;
-        for h in t.handles_where(ty::FILE, |r, _, p| azos_caps::file_cap::tree_in(r, mask) && p.contains(need)) {
+        let covering = |r: u32, p: azos_abi::cap::CapPerms| tree_in(r, mask) && p.contains(need) && still_covers(r, path, strict, write);
+        for h in t.handles_where(ty::FILE, |r, _, p| covering(r, p)) {
             match t.get_op(Cap::<File>::from_raw(h), need, op) {
-                Ok(r) => return Some(Ok(r)),
+                Ok(r) => match tree_path(r, root) {
+                    Some(n) => return Some(Ok(n)),
+                    None => continue,
+                },
                 Err(e) => last = Some(Err(e)),
             }
         }
@@ -1607,11 +1618,17 @@ fn dir_root_for(
 
     let cap: Cap<File> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     let tid = azos_sched::current_task_tid();
-    match azos_caps::cap_store::with_table(tid, |t| t.get_op(cap, need, op)) {
-        Some(Ok(res)) if azos_caps::file_cap::is_tree_resource(res) => {
-            azos_caps::file_cap::tree_path(res, root).ok_or_else(|| Status::CapStale.to_syscall_ret())
-        }
-        Some(Ok(_)) => Err(errno_for_file_err(azos_caps::cap::CapError::WrongKind)),
+    // The root is read under the table's lock: the handle pins its tree, so a
+    // close racing this call cannot free the entry and give it to another path.
+    let found = azos_caps::cap_store::with_table(tid, |t| {
+        t.get_op(cap, need, op).map(|res| {
+            azos_caps::file_cap::is_tree_resource(res).then(|| azos_caps::file_cap::tree_path(res, root))
+        })
+    });
+    match found {
+        Some(Ok(Some(Some(n)))) => Ok(n),
+        Some(Ok(Some(None))) => Err(Status::CapStale.to_syscall_ret()),
+        Some(Ok(None)) => Err(errno_for_file_err(azos_caps::cap::CapError::WrongKind)),
         Some(Err(e)) => Err(errno_for_file_err(e)),
         None => Err(Status::Invalid.to_syscall_ret()),
     }
@@ -1668,8 +1685,8 @@ pub(crate) fn file_open_typed_kpath(path: &[u8], flags: OpenFlags) -> i64 {
         azos_abi::cap::CapPerms::READ
     };
     let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
-    let root_len = match held_tree_for(path, true, need, azos_abi::invoke::NODE_OPENAT) {
-        Some(Ok(res)) => azos_caps::file_cap::tree_path(res, &mut root),
+    let root_len = match held_tree_for(path, true, need, azos_abi::invoke::NODE_OPENAT, &mut root) {
+        Some(Ok(n)) => Some(n),
         // A holder while degraded mode is armed: a WRITE through a
         // capability is contained as the others are.
         Some(Err(e)) => return errno_for_file_err(e),
@@ -1718,8 +1735,8 @@ impl KpathRoot {
         if !azos_caps::file_cap::path_is_plain(path) {
             return Err(Status::Invalid.to_syscall_ret());
         }
-        let len = match held_tree_for(path, false, azos_abi::cap::CapPerms::READ, op) {
-            Some(Ok(res)) => azos_caps::file_cap::tree_path(res, &mut root.buf),
+        let len = match held_tree_for(path, false, azos_abi::cap::CapPerms::READ, op, &mut root.buf) {
+            Some(Ok(n)) => Some(n),
             Some(Err(e)) => return Err(errno_for_file_err(e)),
             None => None,
         };
@@ -2193,7 +2210,8 @@ fn fs_tree_gate(path: &[u8], strict: bool, op: u16) -> Result<(), i64> {
     if !azos_caps::file_cap::path_is_plain(path) {
         return Err(Status::Invalid.to_syscall_ret());
     }
-    match held_tree_for(path, strict, CapPerms::WRITE, op) {
+    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
+    match held_tree_for(path, strict, CapPerms::WRITE, op, &mut root) {
         Some(Ok(_)) => {}
         // A holder while degraded mode is armed is contained (`Again`, not
         // recorded); a caveat that refuses `op` is that refusal, recorded.
@@ -2380,11 +2398,14 @@ pub(crate) fn entry_rights(path: &[u8], kind: azos_abi::fs::NodeKind) -> azos_ab
     if cfg!(feature = "rights-always-rw-canary") {
         return CapPerms::RW;
     }
-    let mask = azos_caps::file_cap::trees_covering(path, kind != azos_abi::fs::NodeKind::Dir);
+    let strict = kind != azos_abi::fs::NodeKind::Dir;
+    let mask = azos_caps::file_cap::trees_covering(path, strict);
     let tid = azos_sched::current_task_tid();
     let write = mask != 0
         && azos_caps::cap_store::with_table(tid, |t| {
-            t.holds_kind_where(ty::FILE, CapPerms::WRITE, |r| azos_caps::file_cap::tree_in(r, mask))
+            t.holds_kind_where(ty::FILE, CapPerms::WRITE, |r| {
+                azos_caps::file_cap::tree_in(r, mask) && azos_caps::file_cap::still_covers(r, path, strict, false)
+            })
         })
         .unwrap_or(false);
     if write { CapPerms::RW } else { CapPerms::READ }

@@ -343,25 +343,53 @@ pub fn mint_may_write(path: &[u8]) -> bool {
 /// whatever it is started by. Reads are not restricted.
 pub fn trees_covering_for_write(path: &[u8], strict: bool) -> u64 {
     let mut mask = trees_covering(path, strict);
-    if !azos_limits::FS_PKG_DIR_RESERVED
-        || cfg!(feature = "reserved-subtree-canary")
-        || !fat_tree_covers_path(PKG_STAGE_ROOT, path)
-    {
+    if !reserved_change(path) {
         return mask;
     }
     let t = TREES.lock();
     for i in t.live() {
         let n = t.lens[i] as usize;
-        // A minted tree is the installer's by no row: it never covers a
-        // change there, whatever its path. Canary `minted-pkg-write-canary`:
-        // it covers as a topology tree at that path does.
-        let installers = fat_tree_covers_path(PKG_STAGE_ROOT, &t.paths[i][..n])
-            && (i < MINTED_BASE || cfg!(feature = "minted-pkg-write-canary"));
-        if !installers {
+        if !installers(i, &t.paths[i][..n]) {
             mask &= !(1 << i);
         }
     }
     mask
+}
+
+/// Is a change at `path` one only the installer's trees cover
+/// ([`trees_covering_for_write`])?
+fn reserved_change(path: &[u8]) -> bool {
+    azos_limits::FS_PKG_DIR_RESERVED
+        && !cfg!(feature = "reserved-subtree-canary")
+        && fat_tree_covers_path(PKG_STAGE_ROOT, path)
+}
+
+/// Is entry `i`, rooted at `root`, one of the installer's trees? A minted
+/// tree is the installer's by no row: it never covers a change there,
+/// whatever its path. Canary `minted-pkg-write-canary`: it covers as a
+/// topology tree at that path does.
+fn installers(i: usize, root: &[u8]) -> bool {
+    fat_tree_covers_path(PKG_STAGE_ROOT, root) && (i < MINTED_BASE || cfg!(feature = "minted-pkg-write-canary"))
+}
+
+/// Does the tree `resource` still cover `path`, as the mask of
+/// [`trees_covering`] (`write`: [`trees_covering_for_write`]) said by index?
+/// A topology tree's entry is never freed, so its bit stands. A minted tree's
+/// entry may have been freed and given to another path since the mask was
+/// taken, so it is asked again, by a caller whose capability table's lock
+/// pins the entry (a handle there names it). Canary `stale-mask-canary`: the
+/// bit stands for a minted tree too.
+pub fn still_covers(resource: u32, path: &[u8], strict: bool, write: bool) -> bool {
+    if !is_minted_resource(resource) || cfg!(feature = "stale-mask-canary") {
+        return true;
+    }
+    let i = (resource - TREE_RESOURCE_BASE) as usize;
+    let t = TREES.lock();
+    if t.minted >> (i - MINTED_BASE) & 1 == 0 {
+        return false;
+    }
+    let root = &t.paths[i][..t.lens[i] as usize];
+    tree_covers_path(root, path, strict) && !(write && reserved_change(path) && !installers(i, root))
 }
 
 /// Is `resource` a tree whose bit is set in `mask` (from [`trees_covering`])?

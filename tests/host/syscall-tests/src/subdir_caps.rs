@@ -473,6 +473,39 @@ fn exit_frees_minted_trees() {
     }
 }
 
+/// **A covering mask's bit for a minted tree is checked again.** The mask
+/// names trees by entry index; a minted entry freed after it was taken and
+/// minted again for another path keeps the index, so the stale bit names the
+/// new tree. `still_covers` asks the entry itself: the new tree does not cover
+/// the old path, for a read or a change, and a topology tree's bit stands.
+///
+/// **Canary.** `stale-mask-canary`: the bit stands for a minted tree too.
+#[test]
+fn stale_mask_is_rechecked() {
+    let _g = serial();
+    let _u = Uninstall;
+    let page = scene();
+    if !ON {
+        return;
+    }
+    use azos_caps::file_cap::{still_covers, tree_in, trees_covering};
+    let fat = grant(PARENT, "/fat", CapPerms::RW);
+    let a = sub(page, fat, b"A\0", CapPerms::READ) as u64;
+    let ra = resource_of(PARENT, a).expect("minted");
+    let mask = trees_covering(b"/fat/A/x", true);
+    assert!(tree_in(ra, mask) && still_covers(ra, b"/fat/A/x", true, false));
+    assert_eq!(sys_close_typed(a), 0);
+    let c = sub(page, fat, b"C\0", CapPerms::RW) as u64;
+    let rc = resource_of(PARENT, c).expect("minted");
+    assert_eq!(rc, ra, "the freed entry is the next one minted");
+    assert!(tree_in(rc, mask), "the stale bit names the new tree");
+    assert!(!still_covers(rc, b"/fat/A/x", true, false), "a read");
+    assert!(!still_covers(rc, b"/fat/A/x", true, true), "a change");
+    assert!(still_covers(rc, b"/fat/C/x", true, true), "its own path");
+    let rfat = resource_of(PARENT, fat).expect("granted");
+    assert!(still_covers(rfat, b"/fat/A/x", true, false), "a topology tree's bit stands");
+}
+
 /// The index of the row `name` in the installed topology.
 fn row(name: &[u8]) -> Option<usize> {
     azos_topology::get()?.tasks().iter().position(|r| r.name.as_bytes() == name)
