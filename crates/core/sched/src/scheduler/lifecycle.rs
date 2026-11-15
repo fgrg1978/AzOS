@@ -994,7 +994,7 @@ pub fn tid_holds_address_space(tid: u32) -> bool {
 /// before the boot install, so a host test or an early-boot fork never fails
 /// for lacking a capability subsystem it never asked for.
 pub(crate) fn invoke_task_fork_hook(parent_tid: u32, child_tid: u32) {
-    crate::task_hooks::fork(parent_tid, child_tid);
+    crate::task_hooks::forked(parent_tid, child_tid);
 }
 
 /// K-C22(C): tear down the exiting task's address space on its own exit path.

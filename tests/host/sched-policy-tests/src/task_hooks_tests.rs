@@ -34,7 +34,7 @@ fn fire() {
     task_hooks::identity(1, 2, 10);
     task_hooks::view(14);
     task_hooks::exit_late(15);
-    task_hooks::fork(1, 6);
+    task_hooks::forked(1, 6);
 }
 
 // One test owns the hooks: they are one process-wide static.

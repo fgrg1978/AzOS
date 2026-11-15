@@ -121,10 +121,10 @@ config PLIC_MAX_SOURCES
     default 128
     help
       The size of the PLIC tables of arch/riscv/src/irq/plic.rs and of the
-      ring-3 line tables (crates/drivers/irqchip/src/user_irq.rs): sources
+      ring-3 line tables (crates/core/irq/src/user_irq.rs): sources
       1 to this number less one can be enabled, claimed and handed to ring 3.
       Which of them exist is probed at boot (a source whose priority
-      register reads back 0 is not implemented). The window and every
+      register reads back 0 is absent). The window and every
       hart's context come from the device tree; the count of sources a
       controller has (`riscv,ndev`: 95 on QEMU virt, 136 on the JH7110, 159
       on the K1) is a ceiling no table can be sized from at run time.

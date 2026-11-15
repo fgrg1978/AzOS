@@ -27,7 +27,7 @@ use azos_decision::{ProvError, ProvenanceRecord, Rule, Slack, Verdict, PRESENT_S
 
 // The scheduler's arithmetic, the file `sched-policy-tests` pulls in too.
 #[allow(dead_code)]
-#[path = "../../../../crates/core/sched/src/rt_core.rs"]
+#[path = "../../../../crates/core/sched-core/src/rt_core.rs"]
 pub mod rt_core;
 
 /// What replaying one record found.

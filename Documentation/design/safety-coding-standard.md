@@ -96,7 +96,7 @@ and counted, not measured.
 
 ## SC-5: every `unsafe` has a `// SAFETY:` comment
 
-Source: `crates/core/ipc/src/cap_store.rs`, `crates/core/ota/src/lib.rs`,
+Source: `crates/core/caps/src/cap_store.rs`, `crates/core/ota/src/lib.rs`,
 `crates/core/abi/src/lib.rs`, `tools/lint/unsafe_budget.py`.
 
 **Rule.** Every `unsafe` block and every `unsafe fn` body carries a

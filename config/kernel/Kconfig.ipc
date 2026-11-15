@@ -111,7 +111,7 @@ config IPC_CALL_BUDGET_ENFORCE
     default y
     help
       crates/core/sched/src/rt.rs (the dispatch tail and the proxy walk),
-      crates/core/sched/src/rt_core.rs (CallMeter). A passive server declares
+      crates/core/sched-core/src/rt_core.rs (CallMeter). A passive server declares
       the time one call may spend on a borrowed reservation (donate_budget_us of its
       topology row; call_budget_us stays the budget admission and placement read) and, while
       it works on a call with a deadline, runs on its caller's reservation

@@ -82,7 +82,7 @@ takes `now_mono_ns`; the two syscall sites read `timebase::now()` and call
 no scheduler state and takes ticks as a parameter. These two files are the
 existing examples of the constraint below.
 
-Source: `crates/core/syscall/src/ipc_deadline.rs`, `crates/core/sched/src/rt_core.rs`,
+Source: `crates/core/syscall/src/ipc_deadline.rs`, `crates/core/sched-core/src/rt_core.rs`,
 `crates/core/sched/src/rt_receipt.rs`, `crates/core/topology/src/memory.rs`,
 `crates/core/mm/src/budget.rs`, `crates/core/actuation/src/effect_gate.rs`.
 

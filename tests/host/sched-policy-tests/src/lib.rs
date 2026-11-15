@@ -400,7 +400,7 @@ mod class_name_tests {
 }
 
 /// The arithmetic `scheduler::rt` applies per hart and per
-/// reservation (`crates/core/sched/src/rt_core.rs`). The kernel side only stores
+/// reservation (`crates/core/sched-core/src/rt_core.rs`). The kernel side only stores
 /// these values and calls them at the dispatch, tick and switch points; the
 /// QEMU rows (`sched-rt:` in `tools/gate/ci_check.sh`) prove the wiring.
 #[cfg(test)]

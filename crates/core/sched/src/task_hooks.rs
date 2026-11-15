@@ -117,7 +117,7 @@ pub(crate) fn exit_late(tid: u32) {
 }
 
 #[inline]
-pub(crate) fn fork(parent: u32, child: u32) {
+pub(crate) fn forked(parent: u32, child: u32) {
     if let Some(f) = SLOTS.fork.get() {
         f(parent, child);
     }
