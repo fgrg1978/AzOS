@@ -52,3 +52,4 @@ azos_topology     = { workspace = true }
 # Host-built proc-macro; Cargo resolves it correctly for cross-compilation
 # because proc-macros are always built for the host (build target).
 wcet-macro = { path = "../../../../crates/core/wcet-macro" }
+azos_wcet = { workspace = true }

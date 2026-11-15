@@ -58,7 +58,7 @@ pub fn init(ncpu: usize, ts_hz: u64, text: (usize, usize)) {
         entries /= 2;
     }
     if entries != azos_trace::RING_ENTRIES {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[TRACE] {} CPUs x {} records do not fit one {} KiB region: {} records per CPU",
             ncpu, azos_trace::RING_ENTRIES, cap_bytes / 1024, entries
         );
@@ -66,7 +66,7 @@ pub fn init(ncpu: usize, ts_hz: u64, text: (usize, usize)) {
     let bytes = azos_rings::region::trace::region_bytes(ncpu, entries);
     let pages = bytes.div_ceil(page);
     let Some((region, phys)) = memobj::memobj_create_kernel(pages, &MemSpec::contig(MemPerms::ReadWrite, false)) else {
-        azos_drv_sys::kerr!("[TRACE] no region ({} pages): the tracer stays off", pages);
+        azos_records::kerr!("[TRACE] no region ({} pages): the tracer stays off", pages);
         return;
     };
     let base = azos_mm::addr::phys_to_virt(phys);
@@ -76,7 +76,7 @@ pub fn init(ncpu: usize, ts_hz: u64, text: (usize, usize)) {
     if azos_trace::STATIC_KEYS {
         keys_init(text);
     }
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[TRACE] tracer on: {} CPUs x {} records ({} KiB), classes {:#x}, mask {:#x}, {}, timestamps {}",
         ncpu, entries, pages * page / 1024, azos_trace::CLASSES, azos_trace::mask(),
         if azos_trace::OVERWRITE { "overwrite" } else { "drop newest" },
@@ -117,16 +117,16 @@ pub fn trace_event(category: u8, d0: u32, d1: u32, d2: u32, d3: u32) {
 pub fn trace_dump(last_n: usize) {
     let region = if azos_trace::ENABLED { azos_trace::region() } else { None };
     let Some((_, ncpu, entries)) = region else {
-        azos_drv_sys::kconsoleln!("[TRACE] no trace rings (KTRACE off, or no region)");
+        azos_records::kconsoleln!("[TRACE] no trace rings (KTRACE off, or no region)");
         return;
     };
     let n = (last_n as u32).min(entries);
-    azos_drv_sys::kconsoleln!("[TRACE] last {} records per CPU, mask {:#x}", n, azos_trace::mask());
+    azos_records::kconsoleln!("[TRACE] last {} records per CPU, mask {:#x}", n, azos_trace::mask());
     for cpu in 0..ncpu as usize {
         let (written, drops) = azos_trace::cpu_stats(cpu);
-        azos_drv_sys::kconsoleln!("[TRACE] cpu{}: {} written, {} dropped", cpu, written, drops);
+        azos_records::kconsoleln!("[TRACE] cpu{}: {} written, {} dropped", cpu, written, drops);
         azos_trace::for_each_recent(cpu, n, |r| {
-            azos_drv_sys::kconsoleln!(
+            azos_records::kconsoleln!(
                 "  t={} cpu={} {} [{:#x}, {:#x}, {:#x}, {:#x}]",
                 r.ts, r.cpu, azos_abi::trace::trace_event_name(r.event),
                 r.args[0], r.args[1], r.args[2], r.args[3],
@@ -252,7 +252,7 @@ fn apply(classes: u32) -> (usize, usize) {
         // pending beside it.
         if let Some(e) = x86_refused {
             drop(_g);
-            azos_drv_sys::kerr!("[TRACE] static keys: text write refused ({:?})", e);
+            azos_records::kerr!("[TRACE] static keys: text write refused ({:?})", e);
             continue;
         }
         if n == 0 {
@@ -262,7 +262,7 @@ fn apply(classes: u32) -> (usize, usize) {
         {
             // Gate canary: the write through the EXECUTABLE mapping, which
             // W^X must refuse with a store fault.
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[TRACE] static-key W^X canary: writing {:#x} through the executable mapping", batch[0].0);
             // SAFETY: none; this is the fault the canary exists to take.
             unsafe { core::ptr::write_volatile(batch[0].0 as *mut u32, batch[0].1) };
@@ -272,7 +272,7 @@ fn apply(classes: u32) -> (usize, usize) {
             Err(e) => {
                 refused += n;
                 drop(_g);
-                azos_drv_sys::kerr!("[TRACE] static keys: text write refused ({:?})", e);
+                azos_records::kerr!("[TRACE] static keys: text write refused ({:?})", e);
             }
         }
     }
@@ -285,7 +285,7 @@ fn keys_init(text: (usize, usize)) {
     // (aarch64 PAN, `azos_trace::jump::KEY_A64_PAN`) with their own census.
     let sites = || azos_trace::key_sites().iter().filter(|s| s.key < 32);
     let Some(alias) = azos_mm::text_poke::init(text.0, text.1) else {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[TRACE] static keys: no text alias, {} sites stay branches (the mask test)", sites().count());
         return;
     };
@@ -304,7 +304,7 @@ fn keys_init(text: (usize, usize)) {
             rx += 1;
         }
     }
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[TRACE] static keys: {} sites, {} rewritten, {} refused; now {} nop, {} branch; text RX at {}/{} sites; alias {:#x} mapped={}",
         sites().count(), done, refused, nop, branch, rx, sites().count(), alias,
         azos_mm::text_poke::alias_mapped(),

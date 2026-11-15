@@ -101,13 +101,13 @@ fn run_tick_sweep_probe(on_timer: bool) {
             filled_count += 1;
         }
 
-        let before = azos_drv_sys::timebase::now();
+        let before = azos_time::now();
         crate::wait::wake_expired_timers(before);
-        let mid = azos_drv_sys::timebase::now();
+        let mid = azos_time::now();
         reap_stamped_sleepers();
-        let after = azos_drv_sys::timebase::now();
+        let after = azos_time::now();
         let _ = nearest_timer_deadline();
-        let near_ticks = azos_drv_sys::timebase::now().saturating_sub(after);
+        let near_ticks = azos_time::now().saturating_sub(after);
 
         for i in 0..MAX_TASKS {
             if filled[i] {
@@ -126,14 +126,14 @@ fn run_tick_sweep_probe(on_timer: bool) {
         // instruction (vsbench's own convention); `TIMER_FREQ` converts
         // this device's ticks to real time. instr ≈ ticks * (1e9 / freq).
         let instr = ticks.saturating_mul(1_000_000_000)
-            / (azos_drv_sys::timebase::TIMER_FREQ as u64).max(1);
+            / (azos_time::TIMER_FREQ as u64).max(1);
         let per = |t: u64| t.saturating_mul(1_000_000_000)
-            / (azos_drv_sys::timebase::TIMER_FREQ as u64).max(1);
-        azos_drv_sys::kprintln!(
+            / (azos_time::TIMER_FREQ as u64).max(1);
+        azos_records::kprintln!(
             "[SCHED] tick{} instr={} (ticks={} at {} filled slots, TIMER_FREQ={}) \
              wake_expired_timers={} reap_stamped_sleepers={} nearest_timer_deadline={}",
             if on_timer { "-timer" } else { "" },
-            instr, ticks, filled_count, azos_drv_sys::timebase::TIMER_FREQ,
+            instr, ticks, filled_count, azos_time::TIMER_FREQ,
             per(mid.saturating_sub(before)), per(after.saturating_sub(mid)),
             per(near_ticks),
         );
@@ -195,11 +195,11 @@ fn run_placement_probe(fill: usize) {
 
         // `exclude = MAX_TASKS` matches no slot (a creation-time query);
         // prio 16 so a meaningful share of the residents outrank it.
-        let t0 = azos_drv_sys::timebase::now();
+        let t0 = azos_time::now();
         let pick = find_best_cpu(16, MAX_TASKS);
-        let t1 = azos_drv_sys::timebase::now();
+        let t1 = azos_time::now();
         let scan = find_best_cpu_scan(16, MAX_TASKS, MAX_CPUS);
-        let t2 = azos_drv_sys::timebase::now();
+        let t2 = azos_time::now();
         let scan_pick = pick_cpu_by_load(&scan[..MAX_CPUS]);
 
         for i in 0..MAX_TASKS {
@@ -216,8 +216,8 @@ fn run_placement_probe(fill: usize) {
         azos_arch::ARCH.restore(sstatus);
 
         let per = |ticks: u64| ticks.saturating_mul(1_000_000_000)
-            / (azos_drv_sys::timebase::TIMER_FREQ as u64).max(1);
-        azos_drv_sys::kprintln!(
+            / (azos_time::TIMER_FREQ as u64).max(1);
+        azos_records::kprintln!(
             "[SCHED] placement fill={} find_best_cpu instr={} scan-only instr={} pick={} scan_pick={} o1={}",
             filled_count,
             per(t1.saturating_sub(t0)),
@@ -313,7 +313,7 @@ pub fn task_create_affinity(
     let affinity = if affinity >= 0 && affinity as usize >= ncpu() {
         // SAFETY: a racy load scan, as at every other call site.
         let to = unsafe { find_best_cpu(priority, MAX_TASKS) }.min(ncpu() - 1);
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[SMP] task '{}' pinned to CPU {}, which this boot does not have (nr_cpu_ids {}) — pinned to CPU {} instead",
             name, affinity, ncpu(), to
         );
@@ -361,7 +361,7 @@ pub fn task_create_affinity(
         // read as a 5x regression. The script matches the text exactly
         // (`BENCH_MINIMAL_BANNER`): change both together.
         if !BENCH_MINIMAL_ANNOUNCED.swap(true, Ordering::Relaxed) {
-            azos_drv_sys::kwarn!("[BENCH] bench-minimal: only idle+autorun run; all other tasks parked");
+            azos_records::kwarn!("[BENCH] bench-minimal: only idle+autorun run; all other tasks parked");
         }
         bench_minimal_park as fn(usize)
     };
@@ -482,7 +482,7 @@ pub fn try_task_create_init(
             // contract's bound (Kconfig LOCK_MAX_HOLD_US). Never in a real build.
             #[cfg(feature = "pool-lock-spin-canary")]
             {
-                use azos_drv_sys::timebase::{now, TIMER_FREQ};
+                use azos_time::{now, TIMER_FREQ};
                 let end = now() + TIMER_FREQ * 2 * azos_limits::LOCK_MAX_HOLD_US / 1_000_000;
                 while now() < end {
                     core::hint::spin_loop();
@@ -1170,8 +1170,8 @@ pub fn exec_end_other_threads() -> Result<u32, ExecDethreadError> {
                 stop_slot(i);
             }
         }
-        let deadline = azos_drv_sys::timebase::now()
-            .saturating_add(azos_drv_sys::timebase::TIMER_FREQ / 100);
+        let deadline = azos_time::now()
+            .saturating_add(azos_time::TIMER_FREQ / 100);
         crate::task_block(WaitReason::Timer(deadline));
     }
     Ok(ended)
@@ -1316,8 +1316,8 @@ unsafe fn group_exit(idx: usize, tid: u32, code: i32) -> i32 {
         if let Some(t) = unsafe { exec_take_over(idx, lead) } {
             member_exit(idx, t, lead, code);
         }
-        let deadline = azos_drv_sys::timebase::now()
-            .saturating_add(azos_drv_sys::timebase::TIMER_FREQ / 100);
+        let deadline = azos_time::now()
+            .saturating_add(azos_time::TIMER_FREQ / 100);
         crate::task_block(WaitReason::Timer(deadline));
     }
     let code = crate::group::exiting(lead).unwrap_or(code);
@@ -1909,7 +1909,7 @@ pub fn rebalance_from_offline_cpus(online: usize, _total: usize) -> usize {
                     // forever, so move it anyway and make that visible.
                     let len = task.name.iter().position(|&b| b == 0).unwrap_or(TASK_NAME_MAX_LEN);
                     let name = core::str::from_utf8(&task.name[..len]).unwrap_or("<?>");
-                    azos_drv_sys::kwarn!(
+                    azos_records::kwarn!(
                         "[SMP] task '{}' (tid {}) was pinned to dead hart {} — \
                          reassigning to hart {} (affinity broken: hart never started)",
                         name, task.tid, dead_cpu, target_cpu
@@ -1941,13 +1941,13 @@ pub fn rebalance_from_offline_cpus(online: usize, _total: usize) -> usize {
     if moved > 0 {
         for dead_cpu in online..total {
             if moved_per_dead[dead_cpu] > 0 {
-                azos_drv_sys::kprintln!(
+                azos_records::kprintln!(
                     "[SMP] rebalanced {} boot task(s) off dead hart {}",
                     moved_per_dead[dead_cpu], dead_cpu
                 );
             }
         }
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[SMP] rebalance summary: {} task(s) moved off {} dead hart(s) onto {} online hart(s)",
             moved, total - online, online
         );
@@ -2591,9 +2591,9 @@ fn late_adopter_delay(child_tid: u32) {
     if child_tid == 0 || LATE_ADOPTER_TID.compare_exchange(child_tid, 0, Ordering::AcqRel, Ordering::Relaxed).is_err() {
         return;
     }
-    let until = azos_drv_sys::timebase::now()
-        .saturating_add(azos_drv_sys::timebase::TIMER_FREQ * 3 / 2);
-    while azos_drv_sys::timebase::now() < until {
+    let until = azos_time::now()
+        .saturating_add(azos_time::TIMER_FREQ * 3 / 2);
+    while azos_time::now() < until {
         crate::task_block(WaitReason::Timer(until));
     }
 }
@@ -2912,7 +2912,7 @@ pub fn exit_if_forced() {
         // A thread group's member stopped because its group is
         // ending (`exit_group`, a fault) is not news.
         if !crate::group::current_group_ending() {
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[KILL] tid={} stopped by an ancestor: reason {:#x} exit {:#x}", current_task_tid(), reason.unwrap_or(0), code,
             );
         }
@@ -3164,7 +3164,7 @@ pub fn ktest_unswitched_block(h: usize, tid: u32) -> Result<(), &'static str> {
             return Err("this hart has no idle task in its queue");
         }
 
-        block_current(cpu, WaitReason::Timer(azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ));
+        block_current(cpu, WaitReason::Timer(azos_time::now() + azos_time::TIMER_FREQ));
         let irq = azos_arch::ARCH.disable_all();
         let blocked_word = task.state_word.load(Ordering::Acquire);
         let blocked_saving = task.context_saving.load(Ordering::Acquire);
@@ -3357,7 +3357,7 @@ pub(super) unsafe fn tickless_rearm_if_idle(cpu: usize) {
     if ci < MAX_TASKS
         && task_ref(ci).priority.load(Ordering::Relaxed) == crate::task::IDLE_PRIORITY
     {
-        azos_drv_sys::timebase::set_next_tick_tickless(
+        azos_time::set_next_tick_tickless(
             cpu as u32, nearest_timer_deadline(), true,
         );
         // A throttled reservation or an exhausted band window on this hart
@@ -3374,15 +3374,15 @@ pub(super) unsafe fn tickless_rearm_if_idle(cpu: usize) {
 pub(super) fn wait_context_saved(next: &Task) -> bool {
     // Kconfig SCHED_SAVING_GATE_US (1000) and SCHED_SAVING_GATE_CLOCK_EVERY
     // (256): the bound and how often the clock is read while waiting.
-    let deadline = azos_drv_sys::timebase::now()
-        + (azos_drv_sys::timebase::TIMER_FREQ as u64)
+    let deadline = azos_time::now()
+        + (azos_time::TIMER_FREQ as u64)
             * azos_limits::SCHED_SAVING_GATE_US as u64 / 1_000_000;
     let every = (azos_limits::SCHED_SAVING_GATE_CLOCK_EVERY as u32).max(1);
     let mut spins: u32 = 0;
     while next.context_saving.load(Ordering::Acquire) {
         core::hint::spin_loop();
         spins = spins.wrapping_add(1);
-        if spins % every == 0 && azos_drv_sys::timebase::now() >= deadline {
+        if spins % every == 0 && azos_time::now() >= deadline {
             return false;
         }
     }
@@ -3570,7 +3570,7 @@ pub(super) unsafe fn reap_zombie_on_switch(old_idx: usize) {
     // own scenarios' exit-code checks.
     // arch-only: an aarch64 bring-up trace line.
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[SCHED] aarch64 reaped tid={} slot={}", old.tid, old_idx);
     // TTBR1 split proof, second half (aarch64 parity program): the
     // boot-time marker in `kernel_main` (`[AARCH64-TTBR1]`) proves
@@ -3609,11 +3609,11 @@ pub(super) unsafe fn reap_zombie_on_switch(old_idx: usize) {
             if kpt != 0 {
                 let now = azos_arch::ARCH.kernel_root_live();
                 if now == kpt {
-                    azos_drv_sys::kprintln!(
+                    azos_records::kprintln!(
                         "[AARCH64-TTBR1-POST] after a user task's own TTBR0_EL1 \
                          switches: TTBR1_EL1 still the kernel table on hart 0 ({:#x})", now);
                 } else {
-                    azos_drv_sys::kerr!(
+                    azos_records::kerr!(
                         "[AARCH64-TTBR1-POST] FAILED: hart 0's TTBR1_EL1 is not the \
                          kernel table after user activity — kernel PT {:#x}, TTBR1 {:#x}",
                         kpt, now);

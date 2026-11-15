@@ -145,6 +145,7 @@ dependencies = [
  "azos_robot_sensors",
  "azos_sync",
  "azos_topology",
+ "azos_wcet",
  "wcet-macro",
 ]
 
@@ -209,11 +210,11 @@ dependencies = [
  "azos_crypto",
  "azos_decision",
  "azos_devif",
- "azos_drv_sys",
  "azos_limits",
  "azos_mm",
  "azos_sched",
  "azos_sync",
+ "azos_wcet",
  "wcet-macro",
 ]
 
@@ -744,14 +745,16 @@ dependencies = [
  "azos_drv_base",
  "azos_drv_block",
  "azos_drv_bus",
- "azos_drv_sys",
  "azos_irq",
  "azos_limits",
  "azos_mm",
+ "azos_records",
  "azos_rings",
  "azos_sched",
  "azos_sync",
+ "azos_time",
  "azos_trace",
+ "azos_wcet",
  "wcet-macro",
 ]
 
@@ -970,6 +973,7 @@ dependencies = [
  "azos_rings",
  "azos_sync",
  "azos_time",
+ "azos_wcet",
  "wcet-macro",
 ]
 
@@ -1170,7 +1174,6 @@ dependencies = [
  "azos_decision",
  "azos_devif",
  "azos_drv_base",
- "azos_drv_sys",
  "azos_energy",
  "azos_image",
  "azos_irq",
@@ -1178,10 +1181,13 @@ dependencies = [
  "azos_linux_abi",
  "azos_mm",
  "azos_percpu",
+ "azos_records",
  "azos_sched_core",
  "azos_sync",
+ "azos_time",
  "azos_topology",
  "azos_trace",
+ "azos_wcet",
  "wcet-macro",
 ]
 

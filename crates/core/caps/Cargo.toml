@@ -84,6 +84,6 @@ azos_mm = { workspace = true }
 # A capability table per task-pool slot; the current task's syscall filter.
 azos_sched = { workspace = true }
 azos_sync = { workspace = true }
-# `#[wcet]` expands to `azos_drv_sys::wcet`.
-azos_drv_sys = { workspace = true }
+# `#[wcet]` expands to `azos_wcet`.
+azos_wcet = { workspace = true }
 wcet-macro = { path = "../wcet-macro" }

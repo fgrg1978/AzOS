@@ -331,7 +331,7 @@ pub fn spawn_prepare(
     #[cfg(not(feature = "personality-linux"))]
     let (lx_runs, lx_native) = (false, false);
     if linux && !lx_runs {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[SPAWN] REFUSED: {} -- a Linux row this kernel cannot run (PERSONALITY_LINUX={}, PERSONALITY_LINUX_RUNTIME={}, in-kernel table: {})",
             name, azos_limits::PERSONALITY_LINUX as u8, azos_limits::PERSONALITY_LINUX_RUNTIME as u8, lx_native as u8,
         );
@@ -341,7 +341,7 @@ pub fn spawn_prepare(
     // exec, on the task that will own it. Spawning such a row would start it without the region it was
     // admitted with, so it is refused.
     if mem.huge_mib != 0 {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[MEM] spawn REFUSED: {} -- its row has a 2 MiB-leaf region, which only exec installs",
             name,
         );
@@ -384,7 +384,7 @@ pub fn spawn_prepare(
                 Some(a.entry)
             }
             None => {
-                azos_drv_sys::kwarn!("[SPAWN] REFUSED: {} -- the Linux runtime could not be mapped", name);
+                azos_records::kwarn!("[SPAWN] REFUSED: {} -- the Linux runtime could not be mapped", name);
                 vmm::destroy_user_pagetable(user_pt);
                 return Err(SpawnError::BadImage);
             }
@@ -400,7 +400,7 @@ pub fn spawn_prepare(
     // The address space exists from here: what the loader left out of the page
     // table (the vDSO) is recorded in it, and every refusal below ends it.
     let Some(space) = azos_mm::aspace::create(user_pt) else {
-        azos_drv_sys::kwarn!("[SPAWN] REFUSED: {} -- no memory for its address space object", name);
+        azos_records::kwarn!("[SPAWN] REFUSED: {} -- no memory for its address space object", name);
         vmm::destroy_user_pagetable(user_pt);
         return Err(SpawnError::NoMemory);
     };
@@ -408,7 +408,7 @@ pub fn spawn_prepare(
     // An image that does not fit its row's budget is refused
     // before any task exists for it.
     if mem.limit != 0 && ctx.frames > mem.limit {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[MEM] spawn REFUSED: {} needs {} pages, its budget is {}",
             name, ctx.frames, mem.limit,
         );
@@ -424,7 +424,7 @@ pub fn spawn_prepare(
     if !crate::scheduler::row_claim(mem.row, mem.instances) {
         let live = crate::scheduler::row_live(mem.row);
         let n = crate::scheduler::note_mm_instance_refusal();
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[MEM] spawn REFUSED: {} -- its row already has {} of {} live instance(s) (instance refusals: {})",
             name, live, mem.instances, n,
         );

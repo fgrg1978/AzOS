@@ -17,7 +17,7 @@ pub(super) fn record(target_cpu: usize) {
     };
     let n = s.wrapping_add(o);
     if n >= 64 && n.is_power_of_two() {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[SCHED] ipc-placement wakes={} same_hart={} other_hart={} affinity={}",
             n, s, o, cfg!(feature = "sched-ipc-affinity"),
         );

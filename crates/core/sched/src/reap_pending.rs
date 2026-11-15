@@ -63,7 +63,7 @@ fn census_sweep() {
     use crate::task::sched_word::{state_of, WAKE_STAMP};
     let n = PASSES.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     if n >= 1024 && n.is_power_of_two() {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[SCHED] reap-check ticks={} marked_reaped={} unmarked={}",
             n, MARKED_REAPED.load(Ordering::Relaxed), UNMARKED.load(Ordering::Relaxed),
         );
@@ -86,7 +86,7 @@ fn census_sweep() {
             Reap::Again | Reap::Done => {}
             Reap::Reaped => {
                 if UNMARKED.fetch_add(1, Ordering::Relaxed) == 0 {
-                    azos_drv_sys::kprintln!("[SCHED] REAP_UNMARKED first: slot={}", i);
+                    azos_records::kprintln!("[SCHED] REAP_UNMARKED first: slot={}", i);
                 }
             }
         }

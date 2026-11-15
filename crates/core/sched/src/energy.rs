@@ -46,7 +46,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_time::{now, TIMER_FREQ};
 use azos_energy::util::{UtilState, UtilTracker};
 use azos_energy::model::invariant_util;
 use azos_energy::policy::{BatteryLimits, DegradeRow};
@@ -901,7 +901,7 @@ pub fn idle_wait(cpu: usize, enter: impl Fn(u8) -> u64) {
     };
     // `programmed()` reads 0 (`timer_arm::NOT_ARMED`) before the hart's
     // first arm: no bound from it then.
-    let armed = match azos_drv_sys::timebase::programmed() {
+    let armed = match azos_time::programmed() {
         0 => u64::MAX,
         p => p,
     };
@@ -966,7 +966,7 @@ fn with_assertions<R>(f: impl FnOnce(&mut Ledger, u64) -> R) -> R {
         f(&mut l, at)
     };
     for a in lapsed.iter().flatten() {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[POWER] assertion {} of tid {} (reason {}) released at its timeout of {} ms (recorded)",
             a.id, a.owner, a.reason, a.ttl_ms,
         );
