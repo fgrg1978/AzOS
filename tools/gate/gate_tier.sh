@@ -391,6 +391,18 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
+# Every tracked file has exactly one owning subsystem (tools/lint/maintainers_lint.py, table in MAINTAINERS.tsv).
+if [ "$lints" = 1 ]; then
+    printf "  %-26s" "maintainers lint..."
+    if out="$(python3 tools/lint/maintainers_lint.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/maintainers_lint.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,8p | sed 's/^/      /'
+    fi
+fi
+
 # The trap layer is written once (tools/lint/trap_lint.py): no dispatch logic in entry/<isa>/, a case for every syscall number.
 [ "$lints" = 1 ] && { printf "  %-26s" "trap layer lint..."; if out="$(python3 tools/lint/trap_lint.py --self-test 2>&1 && python3 tools/lint/trap_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 
