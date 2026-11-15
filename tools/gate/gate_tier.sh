@@ -62,6 +62,11 @@ elif [ "$tier" != lints ]; then
 fi
 fail=0
 t0=$SECONDS
+# GATE_FAILFAST=1: stop at the first red step and report; the default runs every step for the full report.
+failfast() {
+    [ "${GATE_FAILFAST:-0}" = 1 ] && [ "$fail" != 0 ] || return 0
+    echo "gate_tier ${tier}: $((SECONDS - t0)) s, RED"; exit 1
+}
 
 if [ "${GATE_DRY:-0}" = 1 ]; then
     [ "$tier" = compile ] && { echo "cells: ${cells:-none}" | tr '\n' ' '; echo; }
@@ -89,6 +94,7 @@ if [ "$tier" = n0 ] || [ "$tier" = compile ]; then
             echo FAIL; fail=1
             printf '%s\n' "$out" | grep -E '^(error|warning)' | sed -n 1,5p | sed 's/^/      /'
         fi
+        failfast
     done
 
     # AzOS-micro (riscv32imac, no 64-bit atomics) links the main kernel's pure
@@ -140,6 +146,23 @@ if [ "$tier" = n0 ] || [ "$tier" = compile ]; then
         printf '%s\n' "${sf:-}" "$out" | grep -E '^error' | sed -n 1,5p | sed 's/^/      /'
     fi
 fi
+failfast
+
+# The size budget (tools/lint/size_budget.py): the riscv64 QEMU defconfig kernel
+# (`make size-check`) and the x86_64 and aarch64 microvm kernels
+# (`make size-check-microvm`), build only, have the .text/.rodata/.data/.bss
+# tools/lint/size_budget.tsv says, within its tolerance.
+if [ "$tier" = n0 ]; then
+    printf "  %-26s" "size budget..."
+    if out="$(make -s size-check 2>&1 && make -s size-check-microvm 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | grep -E '^(FAIL|error|size_budget|update)' | sed -n 1,6p | sed 's/^/      /'
+    fi
+fi
+failfast
+
 
 # No host's install paths in the tree (tools/lint/host_paths_lint.py): canary, then the tree.
 if [ "$lints" = 1 ]; then
@@ -424,20 +447,6 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
-# The size budget (tools/lint/size_budget.py): the riscv64 QEMU defconfig kernel
-# (`make size-check`) and the x86_64 and aarch64 microvm kernels
-# (`make size-check-microvm`), build only, have the .text/.rodata/.data/.bss
-# tools/lint/size_budget.tsv says, within its tolerance.
-if [ "$tier" = n0 ]; then
-    printf "  %-26s" "size budget..."
-    if out="$(make -s size-check 2>&1 && make -s size-check-microvm 2>&1)"; then
-        echo ok
-    else
-        echo FAIL; fail=1
-        printf '%s\n' "$out" | grep -E '^(FAIL|error|size_budget|update)' | sed -n 1,6p | sed 's/^/      /'
-    fi
-fi
-
 # Every preset expands on every ISA (tools/lint/check_presets.py, about 3 s).
 if [ "$lints" = 1 ]; then
     printf "  %-26s" "presets..."
@@ -626,6 +635,7 @@ for s in $suites; do
         echo FAIL; fail=1
         printf '%s\n' "$out" | grep -E '^(error|warning)|test result|panicked' | sed -n 1,5p | sed 's/^/      /'
     fi
+    failfast
 done
 
 if [ "$tier" = n1 ]; then
