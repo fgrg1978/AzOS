@@ -11,6 +11,8 @@ azos_abi    = { workspace = true }
 azos_arch   = { workspace = true }
 azos_arch_api = { workspace = true }
 azos_common = { workspace = true }
+# The clock a kit driver bounds its waits by (`Timebase`, `azos_drvkit::Ticks`).
+azos_drvkit = { workspace = true }
 azos_limits = { workspace = true }
 
 [features]

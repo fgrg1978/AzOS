@@ -7,4 +7,4 @@
 
 pub mod usb_msc;
 
-pub use usb_msc::{set_hooks, DiskClass, Event, UsbDisk};
+pub use usb_msc::{enable_sleep, DiskClass, Event, UsbDisk};
