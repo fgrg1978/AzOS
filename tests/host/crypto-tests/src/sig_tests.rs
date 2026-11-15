@@ -180,16 +180,16 @@ fn the_manifest_message_lays_out_domain_algorithm_version_size_hash() {
     // signature cannot be replayed under another id.
 }
 
-/// One key signs three kinds of payload; each kind has its own domain tag, so
-/// a signature made for one is refused as the other two. **Canary:**
+/// One key signs four kinds of payload; each kind has its own domain tag, so
+/// a signature made for one is refused as the other three. **Canary:**
 /// `rsig-canary-kind-ignored` checks every kind as a kernel image, and the
 /// cross-kind rows go red.
 #[test]
 fn a_signature_is_good_for_its_own_payload_kind_only() {
-    let payload = b"one payload, three kinds of signature";
+    let payload = b"one payload, four kinds of signature";
     let digest = sha256(payload);
     let key = public();
-    let kinds = [RsigKind::Kernel, RsigKind::Livepatch, RsigKind::Microcode];
+    let kinds = [RsigKind::Kernel, RsigKind::Livepatch, RsigKind::Microcode, RsigKind::Module];
     for signed_as in kinds {
         let file = rsig_file_of(signed_as, 1, 64, 7, payload);
         let r = Rsig::parse(&file).unwrap();
@@ -198,7 +198,9 @@ fn a_signature_is_good_for_its_own_payload_kind_only() {
         }
     }
     let tags: Vec<_> = kinds.iter().map(|k| k.domain()).collect();
-    assert!(tags[0] != tags[1] && tags[1] != tags[2] && tags[0] != tags[2], "one tag per kind");
+    for (i, a) in tags.iter().enumerate() {
+        assert!(tags[i + 1..].iter().all(|b| a != b), "one tag per kind");
+    }
 }
 
 #[test]

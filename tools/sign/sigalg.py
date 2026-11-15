@@ -32,7 +32,8 @@ ALGS = {"ed25519": (1, 32, 64)}
 RSIG_MAGIC = b"RSIG"
 RSIG_FIXED_LEN = 48
 # RsigKind::domain: one tag per payload kind, so a signature made for one is no signature for another.
-RSIG_DOMAINS = {"kernel": b"azos-rsig-kern-1", "livepatch": b"azos-rsig-lpat-1", "microcode": b"azos-rsig-ucod-1"}
+RSIG_DOMAINS = {"kernel": b"azos-rsig-kern-1", "livepatch": b"azos-rsig-lpat-1", "microcode": b"azos-rsig-ucod-1",
+                "module": b"azos-rsig-amod-1"}
 DSIG_MAGIC = b"DSIG"
 
 
@@ -85,7 +86,7 @@ def manifest_message(kind: str, alg_id: int, fw_version: int, payload_size: int,
 
 
 def rsig(s: Signer, payload: bytes, fw_version: int, kind: str = "kernel") -> bytes:
-    """The `RSIG` file of `payload` of `kind` ("kernel", "livepatch", "microcode"):
+    """The `RSIG` file of `payload` of `kind` ("kernel", "livepatch", "microcode", "module"):
     what the device reads as KERN_x.SIG."""
     alg_id, key_len, sig_len = info(s.alg)
     assert len(s.public) == key_len
