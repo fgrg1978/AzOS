@@ -20,6 +20,8 @@ default = ["host"]
 # the signed container and its verdict, what the kernel links.
 host = ["dep:azos_lx_loader", "dep:azos_drvkit"]
 # Host canaries, never in a real build (tests/host/azmod-tests):
+# the kernel's verdict takes any framed module, signed or not;
+signature-unchecked-canary = []
 # an unload leaves the data region mapped;
 unload-keeps-data-canary = ["host"]
 # a replace unloads the running module before the new one is verified;

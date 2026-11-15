@@ -17800,7 +17800,8 @@ fi
 #   tampered, another signature kind, an import outside the kit's table, a
 #   newer kit major or minor, a placement the note forbids, a grant the host
 #   lacks), and the module's code run on the host next to the linked-in chip.
-#   One canary per lifecycle and admission rule, each failing its test alone.
+#   One canary per lifecycle and admission rule and one for the kernel's
+#   signature check, each failing its test alone.
 # * `seccomp-tests (az-modules)`: with Kconfig AZ_MODULES only the module hosts
 #   (LXSRV.ELF, INADRV.ELF) list the module calls; without it LXSRV.ELF alone
 #   (the suite's default run).
@@ -17808,6 +17809,8 @@ if ! ci_wants "azmod-tests"; then
     ci_skip_rows "azmod-tests"
 elif make az MOD=ina219 >/dev/null 2>&1; then
     test_host "azmod-tests" "${REPO_ROOT}/tests/host/azmod-tests"
+    host_canary_row "az: signature unchecked canary (host)" azmod-tests signature-unchecked-canary \
+        a_tampered_module_is_refused
     host_canary_row "az: unload keeps data canary (host)" azmod-tests unload-keeps-data-canary \
         unload_frees_every_region
     host_canary_row "az: replace unloads first canary (host)" azmod-tests replace-unloads-first-canary \
