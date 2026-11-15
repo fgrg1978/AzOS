@@ -4189,6 +4189,7 @@ mod metadata_wrapper {
     fn run(args: &[&str], cwd: &str, version: Option<&str>) -> (i32, String, String) {
         let mut c = Command::new("python3");
         c.arg(WRAPPER).arg("/bin/echo").args(args).current_dir(cwd).env_remove("CARGO_PKG_VERSION");
+        c.env_remove("AZOS_RUSTC_CACHE");
         if let Some(v) = version {
             c.env("CARGO_PKG_VERSION", v);
         }
@@ -4205,6 +4206,26 @@ mod metadata_wrapper {
             .split_whitespace()
             .find(|a| a.starts_with("metadata="))
             .unwrap_or_else(|| panic!("no metadata argument in {stdout:?}"))
+    }
+
+    /// **The cache chain.** With AZOS_RUSTC_CACHE set the rewritten command
+    /// runs as `<cache> <rustc> <args>` (sccache keys on the stable metadata);
+    /// without it rustc runs directly.
+    ///
+    /// **Canary.** Ignore AZOS_RUSTC_CACHE in the wrapper's `run`: the cached
+    /// call reaches rustc without the cache in front.
+    #[test]
+    fn cache_wraps_the_rewritten_call() {
+        let a = unit("/src/lib.rs", "metadata=1111111111111111");
+        let mut c = Command::new("python3");
+        c.arg(WRAPPER).arg("/bin/echo").args(&a).env("CARGO_PKG_VERSION", "0.1.0");
+        let cached = c.env("AZOS_RUSTC_CACHE", "/bin/echo").output().expect("python3 must run the wrapper");
+        let (rc, direct, err) = run(&a, "/", Some("0.1.0"));
+        assert!(cached.status.success() && rc == 0, "{err}");
+        let cached = String::from_utf8_lossy(&cached.stdout);
+        assert!(cached.starts_with("/bin/echo --crate-name azos_libsys "), "the cache is not in front: {cached}");
+        assert!(direct.starts_with("--crate-name azos_libsys "), "rustc does not run directly: {direct}");
+        assert_eq!(metadata(&cached), metadata(&direct), "the cache changed the arguments");
     }
 
     /// **Path-independent.** One unit compiled from two checkouts, each with the

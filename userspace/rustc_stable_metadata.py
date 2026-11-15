@@ -30,6 +30,8 @@ cargo's path-derived value: when a compilation (`--crate-name` given, not a
 `--print` probe) carries no `-C metadata`, or carries more than one. An
 invocation with neither a crate name nor a metadata argument (cargo's
 `rustc -vV` probe) or a `--print` probe is passed through as is.
+The rewritten command runs under AZOS_RUSTC_CACHE when it is set (sccache,
+tools/lib/rustc_cache.sh), so the cache keys on the stable metadata.
 `tests/host/seccomp-tests` runs this script with a stand-in rustc and checks all of
 the above.
 """
@@ -84,6 +86,12 @@ def is_metadata(args, i):
     )
 
 
+def run(rustc, args):
+    cache = os.environ.get("AZOS_RUSTC_CACHE")
+    argv = [cache, rustc] + args if cache else [rustc] + args
+    os.execv(argv[0], argv)
+
+
 def main():
     rustc, args = sys.argv[1], sys.argv[2:]
     name, ctype, target, cfgs, printing = unit_facts(args)
@@ -96,7 +104,7 @@ def main():
                 f"cargo compiles crate {name} without -C metadata, so its path-independent metadata "
                 "cannot be applied and rustc would fall back to a value of its own"
             )
-        os.execv(rustc, [rustc] + args)
+        run(rustc, args)
 
     version = os.environ.get("CARGO_PKG_VERSION", "")
     key = "\n".join([name, version, ctype, target] + sorted(cfgs))
@@ -115,7 +123,7 @@ def main():
             continue
         out.append(a)
         i += 1
-    os.execv(rustc, [rustc] + out)
+    run(rustc, out)
 
 
 if __name__ == "__main__":
