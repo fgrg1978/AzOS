@@ -1,3 +1,6 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # The seclog format test's vectors, computed apart from the crate with hashlib
 # (genesis, fold, seal data, extend), from the formulas of chain.rs. With
 # version 6 it reproduces the old vectors byte for byte; with 1 it gives v1's.
