@@ -28,17 +28,13 @@
 mod sink;
 
 use azos_libsys as sys;
+use sys::targets::Dir;
+use sys::CapRef;
 use azos_logstore::store::Vol;
 use sink::{Sink, BATCH};
 
 /// The period's lines, in `.bss`.
 static LINES: sys::Lock<[u8; BATCH]> = sys::Lock::new([0; BATCH]);
-
-/// `O_WRONLY`, `O_CREAT`, `O_TRUNC`, `O_APPEND` (`azos_fs` values).
-const O_WRONLY: u64 = 0x1;
-const O_CREAT: u64 = 0x40;
-const O_TRUNC: u64 = 0x200;
-const O_APPEND: u64 = 0x400;
 
 /// The tree the row grants, beneath the root directory.
 const DIR: &[u8] = b"fat/AUDIT/";
@@ -46,7 +42,7 @@ const DIR: &[u8] = b"fat/AUDIT/";
 /// The volume, over libsys: opens are beneath the root `Cap<Dir>`, and the
 /// write authority is the row's `/fat/AUDIT` tree.
 struct SysVol {
-    root: u32,
+    root: CapRef<'static, Dir>,
 }
 
 impl SysVol {
@@ -62,41 +58,30 @@ impl SysVol {
 impl Vol for SysVol {
     fn read_file(&mut self, name: &[u8], f: &mut dyn FnMut(&[u8])) -> bool {
         let (p, n) = Self::path(name);
-        let h = sys::open_at(self.root, &p[..n], 0);
-        if h < 0 {
+        let Ok(file) = sys::fs::open_at(self.root, &p[..n], sys::OpenFlags::READ) else {
             return false;
-        }
+        };
         let mut buf = [0u8; 512];
-        loop {
-            let r = sys::file_read_typed(h as u32, &mut buf);
-            if r <= 0 {
-                break;
-            }
-            f(&buf[..r as usize]);
+        while let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut buf) {
+            f(&buf[..r]);
         }
-        let _ = sys::close_typed(h as u32);
         true
     }
 
     fn append(&mut self, name: &[u8], truncate: bool, data: &[u8]) -> bool {
         let (p, n) = Self::path(name);
-        let flags = O_WRONLY | O_CREAT | if truncate { O_TRUNC } else { O_APPEND };
-        let h = sys::open_at(self.root, &p[..n], flags);
-        if h < 0 {
+        let flags = sys::OpenFlags::WRITE | sys::OpenFlags::CREATE | if truncate { sys::OpenFlags::TRUNCATE } else { sys::OpenFlags::APPEND };
+        let Ok(file) = sys::fs::open_at(self.root, &p[..n], flags) else {
             return false;
-        }
+        };
         let mut done = 0;
         while done < data.len() {
-            let r = sys::file_write_typed(h as u32, &data[done..]);
-            if r <= 0 {
-                let _ = sys::close_typed(h as u32);
-                return false;
+            match sys::fs::write(file.as_ref(), &data[done..]) {
+                Ok(r @ 1..) => done += r,
+                _ => return false,
             }
-            done += r as usize;
         }
-        let ok = sys::fsync_typed(h as u32) >= 0;
-        let _ = sys::close_typed(h as u32) >= 0;
-        ok
+        sys::fs::fsync(file.as_ref()).is_ok()
     }
 }
 
@@ -122,16 +107,15 @@ fn run() -> i32 {
             return 0;
         }
     };
-    let root = sys::root_dir();
-    if root < 0 {
+    let Ok(root) = sys::fs::root() else {
         say(b"audref: no root directory granted\n");
         return 0;
-    }
+    };
     let hz = region.ts_hz();
     let limit = azos_limits::AUDREF_FILE_KB as u64 * 1024;
     // The one reference, for the life of the program.
     let lines = LINES.lock().leak();
-    let (mut sink, _) = Sink::open(SysVol { root: root as u32 }, rd, lines, hz, azos_limits::AUDREF_FILES_KEEP as u8, limit, ticks(hz));
+    let (mut sink, _) = Sink::open(SysVol { root }, rd, lines, hz, azos_limits::AUDREF_FILES_KEEP as u8, limit, ticks(hz));
     say(b"[audref] AzOS reference auditor (klog.sec to SECn.TXT)\n");
     let period_ns = azos_limits::AUDREF_PERIOD_MS as u64 * 1_000_000;
     let mut next = sys::vdso_now_ns() + period_ns;
@@ -148,7 +132,7 @@ fn run() -> i32 {
             refused = true;
             say(b"audref: the volume refused a write under /fat/AUDIT; the ring is the buffer until it takes one\n");
         }
-        let _ = sys::sleep_until_ns(next);
+        let _ = sys::time::sleep_until(next);
         next = next.max(sys::vdso_now_ns()) + period_ns;
     }
 }
