@@ -205,7 +205,7 @@ fn a_pin_the_block_does_not_have_is_refused_without_a_write() {
 /// stays unmasked, so the next edge raises the line again with no rearm.
 #[test]
 fn a_counted_pin_is_acknowledged_and_stays_unmasked() {
-    let (b, mut c) = part();
+    let (b, c) = part();
     c.init();
     assert!(c.set_both_edges(40) && c.set_unmasked(40, true));
     for k in 0..4 {
