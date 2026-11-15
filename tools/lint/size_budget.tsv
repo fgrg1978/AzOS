@@ -6,18 +6,18 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	3014736
-aarch64-microvm	.rodata	376080
-aarch64-microvm	.data	506952
+aarch64-microvm	.text	3017648
+aarch64-microvm	.rodata	376112
+aarch64-microvm	.data	507336
 aarch64-microvm	.bss	1079344
-aarch64-microvm	reason	rebase over main: f/rd-r1-deadline-chain
+aarch64-microvm	reason	rebase over main: f/spi-clock-floor
 riscv64-qemu	.text	3042604
 riscv64-qemu	.rodata	522776
 riscv64-qemu	.data	564016
 riscv64-qemu	.bss	2298088
 riscv64-qemu	reason	block b164-b251 (17 reviewed fronts: P4 B/E, e-stop v3, seclog v6 + AUDREF, CAN, SPI masters + clock floor, keyrot, x86 PIE, topology format): .rodata +4280, .bss +8192, .text -10268 on riscv64-qemu
-x86_64-microvm	.text	2877529
-x86_64-microvm	.rodata	188704
-x86_64-microvm	.data	673928
+x86_64-microvm	.text	2743801
+x86_64-microvm	.rodata	188736
+x86_64-microvm	.data	676016
 x86_64-microvm	.bss	1065552
-x86_64-microvm	reason	rebase over main: f/rd-r1-deadline-chain
+x86_64-microvm	reason	rebase over main: f/spi-clock-floor
