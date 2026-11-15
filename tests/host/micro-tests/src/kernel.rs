@@ -4,7 +4,7 @@
 //! ships (`micro/topology`), parsed and admitted by the same code the image
 //! runs.
 
-use azos_abi::cap::{ty, CapHandle};
+use azos_abi::cap::{ty, CapHandle, CapKind};
 use azos_abi::error::Status;
 use azos_abi::invoke::{join_words, split_words, uptime_words, DOMAIN_SELF, DOMAIN_UPTIME, INVOKE_REGS, LOG_CONSOLE_WRITE};
 use azos_abi::syscall_nr::*;
@@ -238,6 +238,12 @@ fn a_task_cannot_reach_the_kernel_or_the_grants_but_reaches_what_it_was_given() 
         Some(-(Status::Invalid as isize)),
         "the register form only"
     );
+    let missing = |kind| (INVOKE_REGS | azos_abi::invoke::op(kind, azos_abi::invoke::CLASS_CTL, 0xEE) as u64) as usize;
+    let unsupported = Some(-(Status::Unsupported as isize));
+    assert_eq!(s.sys(cap, SYS_INVOKE, [console, missing(CapKind::Log), 0, 0, 0, 0]), unsupported, "a console op this kernel lacks");
+    let own = DOMAIN_SELF.as_raw() as usize;
+    assert_eq!(s.sys(cap, SYS_INVOKE, [own, missing(CapKind::Domain), 0, 0, 0, 0]), unsupported, "a domain op this kernel lacks");
+    assert_eq!(s.sys(cap, SYS_INVOKE, [own, missing(CapKind::Log), 0, 0, 0, 0]), Some(-(Status::Invalid as isize)), "another kind's op");
 }
 
 // ── refusals at boot ────────────────────────────────────────────────────

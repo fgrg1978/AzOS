@@ -26,7 +26,7 @@ use core::fmt::Write;
 
 use azos_abi::cap::{launch_name, ty, CapHandle, CapKind, CapPerms, CapType};
 use azos_abi::error::Status;
-use azos_abi::invoke::{is_domain_self, op_of, uptime_words, DOMAIN_UPTIME, LOG_CONSOLE_WRITE, INVOKE_FLAGS_KNOWN, INVOKE_OP_MASK, INVOKE_REGS};
+use azos_abi::invoke::{is_domain_self, op_kind, op_of, uptime_words, DOMAIN_UPTIME, LOG_CONSOLE_WRITE, INVOKE_FLAGS_KNOWN, INVOKE_OP_MASK, INVOKE_REGS};
 use azos_abi::syscall_nr::*;
 use azos_topology::types::{CapSpec, TaskSpec};
 use azos_topology::{RowSched, Topology};
@@ -978,8 +978,9 @@ impl<'t> Kernel<'t> {
 
     /// `SYS_INVOKE` (`azos_abi::invoke`): the register form only, on the
     /// console, whose one op is `WRITE`, and on the task's own domain, whose
-    /// one op is the uptime. Any other type of handle has no ops
-    /// here, an unknown op is `Invalid`.
+    /// one op is the uptime. Any other type of handle has no ops here; an op
+    /// of the handle's kind that is not here is `Unsupported`, one of another
+    /// kind `Invalid`, as on the full kernel.
     fn sys_invoke<H: Hw>(&mut self, hw: &mut H, s: usize, a: [usize; 6], now: u64) -> isize {
         let opw = a[1] as u64;
         if opw & !(INVOKE_OP_MASK | INVOKE_FLAGS_KNOWN) != 0 || opw & INVOKE_REGS == 0 {
@@ -994,7 +995,7 @@ impl<'t> Kernel<'t> {
                     self.tasks[s].frame.x[A0 + 1] = hi;
                     lo as isize
                 }
-                _ => -(Status::Invalid as isize),
+                op => unknown_op(op, CapKind::Domain),
             };
         }
         match self.caps(s).resolve_any(CapHandle::from_raw(a[0] as u32)) {
@@ -1005,7 +1006,7 @@ impl<'t> Kernel<'t> {
                     }
                     self.console_write(hw, s, a[2], a[3])
                 }
-                _ => -(Status::Invalid as isize),
+                op => unknown_op(op, CapKind::Log),
             },
             Ok(_) => -(Status::CapKind as isize),
             Err(_) => -(Status::CapStale as isize),
@@ -1263,3 +1264,13 @@ const _: () = assert!(
     (ty::ENDPOINT.raw() as u32) < 32 && (ty::MMIO.raw() as u32) < 32 && (ty::SHM.raw() as u32) < 32 && (ty::LAUNCH.raw() as u32) < 32,
     "a handle would read as a negative syscall result on rv32"
 );
+
+/// An op this kernel does not serve on a handle of `kind`: `Unsupported` for
+/// one of that kind (a newer minor's, or none), `Invalid` for another kind's.
+fn unknown_op(op: u16, kind: CapKind) -> isize {
+    if op_kind(op) == kind as u8 {
+        -(Status::Unsupported as isize)
+    } else {
+        -(Status::Invalid as isize)
+    }
+}
