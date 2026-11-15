@@ -11,11 +11,11 @@ aarch64-microvm	.rodata	371656
 aarch64-microvm	.data	504904
 aarch64-microvm	.bss	1079344
 aarch64-microvm	reason	rebase over main: f/lx-module-map
-riscv64-qemu	.text	3038704
-riscv64-qemu	.rodata	514104
+riscv64-qemu	.text	3041112
+riscv64-qemu	.rodata	518400
 riscv64-qemu	.data	561456
 riscv64-qemu	.bss	2289896
-riscv64-qemu	reason	rebase over main: f/lx-module-map
+riscv64-qemu	reason	lx module map, night-merge fixes, rederivable decisions and klog.sec over the native stack: riscv64 .rodata +4.3 KB, one more page of read-only data
 x86_64-microvm	.text	2862969
 x86_64-microvm	.rodata	184576
 x86_64-microvm	.data	670600
