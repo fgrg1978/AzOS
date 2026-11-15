@@ -21,6 +21,7 @@ azos_ina219_az = { path = "../../../crates/drivers/ina219/az" }
 # Host canaries (crates/core/azmod), never in a real build; each turns the
 # test named beside it red.
 signature-unchecked-canary = ["azos_azmod/signature-unchecked-canary"]      # a_tampered_module_is_refused
+key-role-canary = ["azos_azmod/key-role-canary"]                            # a_topology_signed_module_is_refused
 unload-keeps-data-canary = ["azos_azmod/unload-keeps-data-canary"]          # unload_frees_every_region
 replace-unloads-first-canary = ["azos_azmod/replace-unloads-first-canary"]  # a_bad_replace_keeps_old
 import-any-canary = ["azos_azmod/import-any-canary"]                        # an_unknown_import_is_refused

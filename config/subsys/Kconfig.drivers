@@ -994,7 +994,8 @@ config AZ_MODULES
     help
       Kernel feature `az-modules`: DOMAIN_MODULE_VERIFY admits a native
       driver module (NAME.AZ, Documentation/design/az-modules.md) by its
-      signature (an RSIG of kind module, by the topology key), and
+      signature (an RSIG of kind module, by a module key: the embedded one,
+      or with KEY_ROTATION the module keys of the key set), and
       DOMAIN_MODULE_MAP_X makes its relocated text executable in the ring-3
       host that verified it. A driver whose placement is `module` is then
       built on its own (`make az MOD=<name>`, signed) and loaded, unloaded

@@ -1055,6 +1055,18 @@ pub(crate) fn install_ring3_seams() {
             crate::boot::entropy_seed_refresh_at_power_off();
         }
         azos_syscall::handlers::set_orderly_power_hook(orderly_power_off);
+        // Native modules (Kconfig AZ_MODULES) are signed by a module key of
+        // their own; the topology and the update key never sign one.
+        #[cfg(feature = "az-modules")]
+        {
+            fn az_verdict(head: &[u8], len: u64, digest: &azos_crypto::sha256::Digest) -> Result<u32, azos_azmod::Refusal> {
+                let modules = azos_ota::module_keys();
+                let others = [&azos_topology::verify::TRUSTED_PUBKEY, &azos_ota::secure_boot::SECURE_BOOT_PUBKEY];
+                azos_azmod::kernel_verdict(head, len, digest, &azos_azmod::Trust { modules: &modules, others })
+            }
+            static AZ_TRUST: azos_syscall::module_ops::AzTrust = azos_syscall::module_ops::AzTrust { verdict: az_verdict };
+            azos_syscall::module_ops::set_az_trust(&AZ_TRUST);
+        }
         #[cfg(feature = "lat-fat")]
         FD_TABLE_ADDR.store(&KERNEL_FD_TABLE as *const _ as usize,
             core::sync::atomic::Ordering::Relaxed);

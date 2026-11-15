@@ -61,8 +61,10 @@ The object carries one non-allocated note, `.note.azos.module` (owner
 `make az MOD=<driver>` builds `crates/drivers/<driver>/az` for each ISA (or
 `AZ_ISA=`), takes the one object of its staticlib that is not
 `compiler_builtins`, and signs it with the test key into
-`$AZOS_OUT/az/<isa>/<NAME>.AZ`. The production key signs only through the
-release flow (the tool refuses `prod_priv.bin`).
+`$AZOS_OUT/az/<isa>/<NAME>.AZ`, with the test module key
+(`tools/keys/test_module_priv.bin`, `tools/sign/gen_test_key.py`). The fleet's
+module key signs only through the release flow: the tool refuses it and every
+key of another role (update, topology, root), by name and by public half.
 
 Source: `tools/build/az_module.py`, `tools/sign/sigalg.py`,
 `crates/drivers/kit/src/az.rs`.
@@ -194,9 +196,23 @@ Source: `crates/core/azmod/src/host.rs`, `crates/core/azmod/src/admit.rs`.
 With Kconfig `AZ_MODULES` (kernel feature `az-modules`, no Linux code
 needed) `DOMAIN_MODULE_VERIFY` takes a name ending in `.AZ` as a native
 module: it reads the `RSIG`, hashes the payload from the caller's memory and
-grants the one-shot token when the signature verifies under the topology key
-(`azos_topology::verify::TRUSTED_PUBKEY`); a refusal is recorded like a
-digest mismatch. `DOMAIN_MODULE_MAP_X` then works as for a Linux module:
+grants the one-shot token when the signature verifies under a **module key**
+(`azos_azmod::kernel_verdict`, installed by the boot); a refusal is recorded
+like a digest mismatch.
+
+The module key is a key of its own. Its anchor is embedded beside the update
+key (`azos_ota::secure_boot::MODULE_PUBKEY`: `MODULE_PUBKEY_PATH`, else the
+fleet's `tools/keys/module_pub.bin`, else in a QEMU kernel the test module
+key); none embedded, no module verifies. With Kconfig `KEY_ROTATION` it is the
+genesis entry of the key set's **module role**
+(`Documentation/design/key-rotation.md`): records add, rotate, revoke and
+raise the module keys with their own floor (BOOTMETA `min_mod_key_epoch`)
+exactly as they do the update keys, and a record of one role retires no key of
+the other. A module signed with the topology or the update key is refused
+(`Refusal::KeyRole`), even when the module keys hold its bytes, and the build
+refuses a module anchor with the bytes of either; a module key verifies no
+kernel, manifest or livepatch. Compromise of one key gives nothing of the
+other. `DOMAIN_MODULE_MAP_X` then works as for a Linux module:
 the range inside the module window, the caller's own private memory, frozen
 read-only before it is made read-execute, never writable and executable at
 once. No syscall number, capability kind or verdict is new. `INADRV.ELF`'s
@@ -250,6 +266,13 @@ as `extern "C"` functions, the note's `KERNEL` bit, and a refusal of every
   surface would be every symbol, unversioned.
 
 ## Testing
+
+Key roles: `azmod-tests` `a_topology_signed_module_is_refused`
+(canary `key-role-canary`), `crypto-tests` `each_role_verifies_its_own`,
+`a_rotation_keeps_the_other_role`, `roles_do_not_share_keys` (canary
+`keyset-canary-role-ignored`), `ota-tests` `a_module_rotation_spares_recovery`;
+QEMU `drivers: topology-signed .az refused`.
+
 
 `tests/host/azmod-tests`: the signed `INA219.AZ` of each ISA through a fake
 host that keeps every mapping and grant. Load; refusals (unsigned, tampered,

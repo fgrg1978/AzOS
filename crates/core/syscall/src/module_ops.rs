@@ -398,10 +398,31 @@ pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i6
     ((((slot as u64) + 1) << 32) | nonce as u64) as i64
 }
 
+/// What the kernel trusts a native module by (Kconfig AZ_MODULES), installed
+/// by the boot ([`set_az_trust`]): nothing verifies until it is.
+#[cfg(feature = "az-modules")]
+pub struct AzTrust {
+    /// `azos_azmod::kernel_verdict` with this device's module keys and the
+    /// keys of the other roles (topology, update) a module may never be
+    /// signed by: `(head, length, payload digest) -> epoch`.
+    pub verdict: fn(&[u8], u64, &azos_crypto::sha256::Digest) -> Result<u32, azos_azmod::Refusal>,
+}
+
+#[cfg(feature = "az-modules")]
+azos_common::ro_hook! {
+    static AZ_TRUST: &'static AzTrust;
+}
+
+/// Install what native modules are trusted by. Called once at boot.
+#[cfg(feature = "az-modules")]
+pub fn set_az_trust(t: &'static AzTrust) {
+    AZ_TRUST.set(t);
+}
+
 /// `DOMAIN_MODULE_VERIFY` of a native module (Kconfig AZ_MODULES): the file
-/// is an `RSIG` of kind module and its payload, and the signature by the
-/// topology key over the payload is what grants the token. Nothing of the
-/// payload is parsed here; the host parses it after this call.
+/// is an `RSIG` of kind module and its payload, and the signature by a module
+/// key over the payload is what grants the token ([`AzTrust`]). Nothing of
+/// the payload is parsed here; the host parses it after this call.
 #[cfg(feature = "az-modules")]
 fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
     // A Linux class server's executable text is bound by the digest table
@@ -438,7 +459,8 @@ fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
         done += n as u64;
     }
     let digest = h.finalize();
-    if let Err(why) = azos_azmod::kernel_verdict(&head[..head_len], len, &digest, &azos_topology::verify::TRUSTED_PUBKEY) {
+    let verdict = AZ_TRUST.get().map_or(Err(azos_azmod::Refusal::BadSignature), |t| (t.verdict)(&head[..head_len], len, &digest));
+    if let Err(why) = verdict {
         let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
         crate::exec_grant::record_module_refusal(
             tid,

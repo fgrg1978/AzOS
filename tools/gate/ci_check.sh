@@ -7829,7 +7829,9 @@ drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
 #   tamper   the same disk with the last byte of INA219.AZ flipped: the kernel
 #            refuses it (`[AZ] module verify REFUSED`), the host ends
 #            (`[inadrv] FAILED: INA219.AZ refused`) and no reading passes.
-drvaz_row() { # drvaz_row <label> <kind: load|tamper>
+#   topokey  the same payload signed with the topology key (test_priv.bin):
+#            refused as a key of another role (`KeyRole`), and no reading.
+drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey>
     local label="$1" kind="$2"
     printf "  %-26s" "${label}..."
     local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -7851,6 +7853,17 @@ drvaz_row() { # drvaz_row <label> <kind: load|tamper>
                  "$sub/build/INA219.AZ.orig" "$sub/build/INA219.AZ.bad" \
             && mcopy -o -i "$img" "$sub/build/INA219.AZ.bad" ::INA219.AZ \
             || { bad; echo "      could not tamper INA219.AZ on the disk"; return; }
+    fi
+    if [ "$kind" = topokey ]; then
+        mcopy -o -i "$img" ::INA219.AZ "$sub/build/INA219.AZ.orig" \
+            && python3 -c 'import sys; sys.path[:0] = [sys.argv[1] + "/tools/lib", sys.argv[1] + "/tools/sign"]; import sigalg
+from pathlib import Path
+f = Path(sys.argv[2]).read_bytes(); payload = f[48 + int.from_bytes(f[6:8], "little"):]
+s = sigalg.signer(Path(sys.argv[1]) / "tools/keys/test_priv.bin")
+Path(sys.argv[3]).write_bytes(sigalg.rsig(s, payload, 0, kind="module") + payload)' \
+                 "$REPO_ROOT" "$sub/build/INA219.AZ.orig" "$sub/build/INA219.AZ.topo" \
+            && mcopy -o -i "$img" "$sub/build/INA219.AZ.topo" ::INA219.AZ \
+            || { bad; echo "      could not re-sign INA219.AZ with the topology key"; return; }
     fi
     par_ready
     "$QEMU" -machine virt -nographic -bios default -kernel "$sub/target/riscv64imac-unknown-none-elf/release/kernel" -smp 4 \
@@ -7879,6 +7892,11 @@ drvaz_row() { # drvaz_row <label> <kind: load|tamper>
             grep -aqF "[AZ] module verify REFUSED" "$log" || why="the kernel did not refuse the tampered module"
             grep -aqF "[inadrv] FAILED: INA219.AZ refused" "$log" || why="the host did not end on the refusal"
             grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with a tampered module"
+            ;;
+        topokey)
+            grep -aqE "\[AZ\] module verify REFUSED.*KeyRole" "$log" || why="the kernel did not refuse a module signed with the topology key"
+            grep -aqF "[inadrv] FAILED: INA219.AZ refused" "$log" || why="the host did not end on the refusal"
+            grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with a topology-signed module"
             ;;
     esac
     if [ -z "$why" ]; then ok; rm -f "$log"
@@ -14392,6 +14410,7 @@ host_job host_canary_row "keyset: rotate order canary" crypto-tests keyset-canar
 host_job host_canary_row "keyset: spliced record canary" crypto-tests keyset-canary-prev-ignored a_record_spliced_from_another_chain_is_refused
 host_job host_canary_row "keyset: reordered chain canary" crypto-tests keyset-canary-prev-ignored a_reordered_chain_is_refused
 host_job host_canary_row "keyset: chain file splice canary" ota-tests key-rotation,keyset-canary-prev-ignored a_record_from_another_chain_in_the_file_is_not_applied
+host_job host_canary_row "keyset: key role canary" crypto-tests keyset-canary-role-ignored each_role_verifies_its_own
 host_job host_feature_row "ota: chain file splice refused" ota-tests key-rotation a_record_from_another_chain_in_the_file_is_not_applied
 # The record tool writes the layout the device reads, the hash link included (it checks the fixture crypto-tests reads).
 if ci_row_begin "keyset: record tool layout"; then
@@ -17811,6 +17830,8 @@ elif make az MOD=ina219 >/dev/null 2>&1; then
     test_host "azmod-tests" "${REPO_ROOT}/tests/host/azmod-tests"
     host_canary_row "az: signature unchecked canary (host)" azmod-tests signature-unchecked-canary \
         a_tampered_module_is_refused
+    host_canary_row "az: key role canary (host)" azmod-tests key-role-canary \
+        a_topology_signed_module_is_refused
     host_canary_row "az: unload keeps data canary (host)" azmod-tests unload-keeps-data-canary \
         unload_frees_every_region
     host_canary_row "az: replace unloads first canary (host)" azmod-tests replace-unloads-first-canary \
@@ -27903,6 +27924,7 @@ PYEOF
     # kernel's refusal of a tampered one (`drvaz_row`, beside the aarch64 rows).
     par_row drvaz_row "drivers: INA219 as a .az module" load
     par_row drvaz_row "drivers: tampered INA219.AZ refused" tamper
+    par_row drvaz_row "drivers: topology-signed .az refused" topokey
 
     # ── Seccomp image binding ───────────────────────────────────────────
     #

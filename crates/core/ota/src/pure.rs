@@ -338,6 +338,10 @@ pub struct BootMeta {
     /// The sequence number of the last record of the update key set the device accepted, raise-only: a
     /// record chain that replays to less than this was cut (a revoke lost), and no record is applied to it.
     pub min_key_seq: u32,
+    /// The key epoch floor of the set's module keys (Kconfig `KEY_ROTATION`), raise-only like
+    /// `min_key_epoch`, of which it is the module role's twin. Zero, and not written, until a
+    /// record raises it.
+    pub min_mod_key_epoch: u32,
     /// Slots that failed **secure-boot
     /// verification** and must therefore never be *selected*. One bit per
     /// slot, `1 << SLOT_x`.
@@ -390,6 +394,7 @@ impl BootMeta {
             min_sec_epoch: 0,
             min_key_epoch: 0,
             min_key_seq: 0,
+            min_mod_key_epoch: 0,
             bad_slots:    0,
         }
     }
@@ -1389,6 +1394,8 @@ pub fn parse_boot_meta(data: &[u8]) -> BootMeta {
             meta.min_key_epoch = parse_u32_simple(val);
         } else if key == b"min_key_seq" {
             meta.min_key_seq = parse_u32_simple(val);
+        } else if key == b"min_mod_key_epoch" {
+            meta.min_mod_key_epoch = parse_u32_simple(val);
         } else if key == b"bad_slots" {
             // `parse_u32_simple` saturates at u32::MAX rather than rejecting,
             // so truncate to the low byte instead of `as u8` on a saturated
@@ -1430,6 +1437,9 @@ pub fn serialize_boot_meta(meta: &BootMeta, buf: &mut [u8]) -> usize {
     }
     if meta.min_key_seq != 0 {
         pos += write_kv_u32(buf, pos, b"min_key_seq=", meta.min_key_seq);
+    }
+    if meta.min_mod_key_epoch != 0 {
+        pos += write_kv_u32(buf, pos, b"min_mod_key_epoch=", meta.min_mod_key_epoch);
     }
     pos += write_kv_u32(buf, pos, b"bad_slots=", u32::from(meta.bad_slots));
 

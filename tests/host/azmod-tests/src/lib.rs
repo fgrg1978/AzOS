@@ -5,9 +5,10 @@
 //! and grant, so a test can say what stays mapped after each step.
 //!
 //! The kernel's half is the fake's `verify`: it calls `azos_azmod::verify`
-//! with the test key, the check `DOMAIN_MODULE_VERIFY` makes. A modified
-//! module is re-signed with `tools/keys/test_priv.bin` where the test is
-//! about what the signature does not cover.
+//! with the test module key as the module key and the test topology key as
+//! another role's, the check `DOMAIN_MODULE_VERIFY` makes. A modified module
+//! is re-signed with `tools/keys/test_module_priv.bin` where the test is about
+//! what the signature does not cover.
 
 #![cfg(test)]
 
@@ -27,12 +28,28 @@ fn keys_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../tools/keys")
 }
 
+fn key(name: &str) -> [u8; 32] {
+    std::fs::read(keys_dir().join(name)).unwrap_or_else(|e| panic!("tools/keys/{name}: {e} (tools/sign/gen_test_key.py)")).try_into().unwrap()
+}
+
+/// The test module key.
 fn public() -> [u8; 32] {
-    std::fs::read(keys_dir().join("test_pub.bin")).expect("tools/keys/test_pub.bin").try_into().unwrap()
+    key("test_module_pub.bin")
 }
 
 fn seed() -> [u8; 32] {
-    std::fs::read(keys_dir().join("test_priv.bin")).expect("tools/keys/test_priv.bin").try_into().unwrap()
+    key("test_module_priv.bin")
+}
+
+/// The test topology key: another role's, which never signs a module.
+fn topology() -> [u8; 32] {
+    key("test_pub.bin")
+}
+
+/// What the kernel trusts a module by: the module key, never the topology key.
+fn verdict(file: &[u8]) -> Result<u32, Refusal> {
+    let (modules, topo) = (public(), topology());
+    azos_azmod::verify(file, &azos_azmod::Trust { modules: &modules, others: [&topo, &[0; 32]] }).map(|v| v.0)
 }
 
 const ISAS: [(&str, Isa); 3] = [("riscv64", Isa::Riscv64), ("aarch64", Isa::Aarch64), ("x86_64", Isa::X86_64)];
@@ -47,16 +64,20 @@ fn payload(file: &[u8]) -> Vec<u8> {
     azos_azmod::split(file).expect("framing").1.to_vec()
 }
 
-/// `payload` signed with the test key as `kind`, epoch `epoch`.
+/// `payload` signed with the test module key as `kind`, epoch `epoch`.
 fn sign(payload: &[u8], kind: RsigKind, epoch: u32) -> Vec<u8> {
+    sign_with(&seed(), &public(), payload, kind, epoch)
+}
+
+fn sign_with(seed: &[u8; 32], public: &[u8; 32], payload: &[u8], kind: RsigKind, epoch: u32) -> Vec<u8> {
     let alg = SigAlg::CONFIGURED;
     let digest = azos_crypto::sha256::sha256(payload);
     let msg = manifest_message(kind, alg, epoch, payload.len() as u32, &digest);
-    let sig = azos_crypto::ed25519::sign_message(&seed(), &msg);
+    let sig = azos_crypto::ed25519::sign_message(seed, &msg);
     let mut f = b"RSIG".to_vec();
     f.extend_from_slice(&alg.id().to_le_bytes());
     f.extend_from_slice(&(sig.len() as u16).to_le_bytes());
-    f.extend_from_slice(&key_id(alg.id(), &public()));
+    f.extend_from_slice(&key_id(alg.id(), public));
     f.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     f.extend_from_slice(&epoch.to_le_bytes());
     f.extend_from_slice(&sig);
@@ -91,7 +112,7 @@ impl Fake {
 impl Platform for Fake {
     fn verify(&mut self, file: &[u8], name: &[u8]) -> Option<u64> {
         assert!(azos_azmod::is_module_name(name));
-        azos_azmod::verify(file, &public()).ok()?;
+        verdict(file).ok()?;
         self.tokens += 1;
         Some(self.tokens)
     }
@@ -198,8 +219,24 @@ fn a_tampered_module_is_refused() {
 #[test]
 fn a_livepatch_signature_is_refused() {
     let p = payload(&module("riscv64"));
-    assert!(azos_azmod::verify(&sign(&p, RsigKind::Module, 0), &public()).is_ok());
-    assert_eq!(azos_azmod::verify(&sign(&p, RsigKind::Livepatch, 0), &public()).err(), Some(Refusal::BadSignature));
+    assert!(verdict(&sign(&p, RsigKind::Module, 0)).is_ok());
+    assert_eq!(verdict(&sign(&p, RsigKind::Livepatch, 0)).err(), Some(Refusal::BadSignature));
+}
+
+/// A module key is a key of its own: the same bytes signed with the topology
+/// key are refused, and so are they when the module keys hold the topology
+/// key's bytes. **Canary** `key-role-canary`.
+#[test]
+fn a_topology_signed_module_is_refused() {
+    let p = payload(&module("riscv64"));
+    let topo_seed = key("test_priv.bin");
+    let by_topology = sign_with(&topo_seed, &topology(), &p, RsigKind::Module, 0);
+    assert_eq!(verdict(&by_topology).err(), Some(Refusal::KeyRole));
+    let topo = topology();
+    let misplaced = azos_azmod::Trust { modules: &topo, others: [&topo, &[0; 32]] };
+    assert_eq!(azos_azmod::verify(&by_topology, &misplaced).err(), Some(Refusal::KeyRole));
+    let mut h = host(Isa::Riscv64);
+    assert_eq!(h.load(&by_topology, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::KernelRefused));
 }
 
 /// **Canary** `import-any-canary`: the host resolves a name outside the

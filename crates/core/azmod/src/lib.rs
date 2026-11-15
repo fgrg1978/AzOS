@@ -17,8 +17,9 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use azos_crypto::ct::ct_eq;
 use azos_crypto::sha256::Digest;
-use azos_crypto::sig::{Rsig, RsigKind, TrustedKeys};
+use azos_crypto::sig::{Rsig, RsigKind, TrustedKeys, KEY_LEN};
 
 #[cfg(feature = "host")]
 mod admit;
@@ -44,6 +45,9 @@ pub enum Refusal {
     Unsigned,
     /// The signature does not verify as a module's under a trusted key.
     BadSignature,
+    /// The signer is a key of another role (the topology or the update key): a module key is a key
+    /// of its own, and a module signed with any other key is refused.
+    KeyRole,
     /// The kernel refused the module (`DOMAIN_MODULE_VERIFY`).
     KernelRefused,
     /// The payload is not a relocatable object for this ISA, or the loader
@@ -90,29 +94,63 @@ pub fn split(file: &[u8]) -> Result<(Rsig<'_>, &[u8]), Refusal> {
     Ok((sig, payload))
 }
 
+/// Who may sign a module: the module keys of this device, and never a key of
+/// another role (`others`: the topology key, the update key), even when the
+/// module keys hold its bytes.
+pub struct Trust<'a, K: TrustedKeys + ?Sized> {
+    pub modules: &'a K,
+    pub others: [&'a [u8; KEY_LEN]; 2],
+}
+
+impl<K: TrustedKeys + ?Sized> Trust<'_, K> {
+    /// The key whose id `sig` names, among the other roles' keys.
+    fn other_role(&self, sig: &Rsig<'_>) -> Option<&[u8; KEY_LEN]> {
+        let mut found = None;
+        for k in self.others {
+            if k.key_by_id(sig.key_id).is_some() && found.is_none() {
+                found = Some(k);
+            }
+        }
+        found
+    }
+}
+
 /// The kernel's verdict on a module whose first bytes are `head` (at least
 /// the `RSIG`), `len` bytes in all, and whose payload hashes to `digest`:
-/// is it a module signed by a key in `keys`? The kernel hashes the payload
+/// is it a module signed by a module key of `trust`, and by no key of another
+/// role? Its epoch (`fw_version`) when it is. The kernel hashes the payload
 /// from the caller's memory itself, so it never holds the whole file.
-pub fn kernel_verdict<K: TrustedKeys + ?Sized>(head: &[u8], len: u64, digest: &Digest, keys: &K) -> Result<(), Refusal> {
+pub fn kernel_verdict<K: TrustedKeys + ?Sized>(head: &[u8], len: u64, digest: &Digest, trust: &Trust<'_, K>) -> Result<u32, Refusal> {
     let sig = Rsig::parse(head).ok_or(Refusal::Unsigned)?;
     if (sig.wire_len() as u64).checked_add(sig.payload_size as u64) != Some(len) {
         return Err(Refusal::Unsigned);
     }
+    // Canary: the other roles' keys sign modules too.
+    if cfg!(feature = "key-role-canary") {
+        if let Some(k) = trust.other_role(&sig) {
+            return if sig.verify(k, RsigKind::Module, digest) { Ok(sig.fw_version) } else { Err(Refusal::BadSignature) };
+        }
+    } else if trust.other_role(&sig).is_some() {
+        return Err(Refusal::KeyRole);
+    }
     let checked = !cfg!(feature = "signature-unchecked-canary");
-    if keys.is_empty() || (checked && !sig.verify(keys, RsigKind::Module, digest)) {
+    if trust.modules.is_empty() || (checked && !sig.verify(trust.modules, RsigKind::Module, digest)) {
         return Err(Refusal::BadSignature);
     }
-    Ok(())
+    let signer = trust.modules.key_by_id(sig.key_id);
+    if checked && signer.is_some_and(|k| trust.others.iter().any(|o| ct_eq(k, *o))) {
+        return Err(Refusal::KeyRole);
+    }
+    Ok(sig.fw_version)
 }
 
-/// [`kernel_verdict`] over a whole file in memory: the payload, when the
-/// file is a module signed by a key in `keys`. What a host test and a tool
-/// check a module with.
-pub fn verify<'a, K: TrustedKeys + ?Sized>(file: &'a [u8], keys: &K) -> Result<&'a [u8], Refusal> {
+/// [`kernel_verdict`] over a whole file in memory: the epoch and the payload,
+/// when the file is a module signed by a module key of `trust`. What a host
+/// test and a tool check a module with.
+pub fn verify<'a, K: TrustedKeys + ?Sized>(file: &'a [u8], trust: &Trust<'_, K>) -> Result<(u32, &'a [u8]), Refusal> {
     let (sig, payload) = split(file)?;
-    kernel_verdict(&file[..sig.wire_len()], file.len() as u64, &azos_crypto::sha256::sha256(payload), keys)?;
-    Ok(payload)
+    let epoch = kernel_verdict(&file[..sig.wire_len()], file.len() as u64, &azos_crypto::sha256::sha256(payload), trust)?;
+    Ok((epoch, payload))
 }
 
 /// Is `name` a module's file name (non-empty stem, [`SUFFIX`])?

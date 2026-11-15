@@ -828,11 +828,14 @@ $(OUT_BUILD)/disk-compcli-linkkey.img: $(OUT_BUILD)/disk-compcli.img $(LINK_KEY_
 # shipping a fixed pair. `tools/keys/.gitignore` already excludes both halves.
 TEST_PRIV_KEY := tools/keys/test_priv.bin
 TEST_PUB_KEY  := tools/keys/test_pub.bin
+# The test module key (native .az modules), made by the same run.
+TEST_MODULE_PRIV_KEY := tools/keys/test_module_priv.bin
+TEST_MODULE_PUB_KEY  := tools/keys/test_module_pub.bin
 
 # One recipe, two outputs. gen_test_key.py is idempotent (keeps an intact
 # private key, always re-derives the public half), so make invoking it once per
 # target is harmless.
-$(TEST_PRIV_KEY) $(TEST_PUB_KEY): tools/sign/gen_test_key.py
+$(TEST_PRIV_KEY) $(TEST_PUB_KEY) $(TEST_MODULE_PRIV_KEY) $(TEST_MODULE_PUB_KEY): tools/sign/gen_test_key.py
 	python3 tools/sign/gen_test_key.py
 
 # The GGUF policy file's Ed25519 sidecar: a bare 64-byte signature over the

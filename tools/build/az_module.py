@@ -4,7 +4,7 @@
 """az_module.py: build a native driver module (`.az`) and sign it.
 
     az_module.py MOD [--isa riscv64|aarch64|x86_64|all] [--out DIR]
-                     [--key tools/keys/test_priv.bin] [--epoch N]
+                     [--key tools/keys/test_module_priv.bin] [--epoch N]
 
 MOD names the driver crate whose module glue is `crates/drivers/MOD/az`. For
 each ISA the glue is built for ring 3 (the SDK target of that ISA, static
@@ -14,6 +14,10 @@ staticlib that is not `compiler_builtins` is taken out, and the result is the
 `DIR/ISA/NAME.AZ`, where NAME is MOD upper-cased (an 8.3 stem). The kernel is
 not rebuilt and does not change: the signature is what admits the module
 (Documentation/design/az-modules.md).
+
+The key is a module key: the TEST one by default (tools/sign/gen_test_key.py).
+A key of another role (the update, topology or root key, test or fleet) and
+the fleet's module key are refused: the fleet signs through its release flow.
 
 Cargo runs with CARGO_TARGET_DIR (default: the output root's, tools/lib/out_dir.py).
 """
@@ -99,16 +103,31 @@ def check_object(obj, isa):
         sys.exit(f"az_module: e_machine is not {isa}'s")
 
 
+# Public halves the tool never signs with: other roles' keys and the fleet's own module key.
+NOT_MODULE_KEYS = ("prod_pub.bin", "module_pub.bin", "root_pub.bin", "test_pub.bin", "dev_pub.bin", "test_root_pub.bin")
+
+
+def refuse_key(key):
+    if key.name in ("prod_priv.bin", "module_priv.bin"):
+        sys.exit("az_module: a fleet key signs only through the release flow")
+    if not key.is_file():
+        sys.exit(f"az_module: no key {key} (tools/sign/gen_test_key.py makes test_module_priv.bin)")
+    public = sigalg.signer(key).public
+    for name in NOT_MODULE_KEYS:
+        other = ROOT / "tools/keys" / name
+        if other.is_file() and other.read_bytes() == public:
+            sys.exit(f"az_module: {key} is the private half of tools/keys/{name}, not a test module key")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mod")
     ap.add_argument("--isa", default="all", choices=["all", *TARGETS])
     ap.add_argument("--out", default=os.path.join(out_dir.out_root(), "az"))
-    ap.add_argument("--key", default=str(ROOT / "tools/keys/test_priv.bin"))
+    ap.add_argument("--key", default=str(ROOT / "tools/keys/test_module_priv.bin"))
     ap.add_argument("--epoch", type=int, default=0, help="the module's rollback epoch (RSIG fw_version)")
     a = ap.parse_args()
-    if Path(a.key).name == "prod_priv.bin":
-        sys.exit("az_module: the production key signs only through the release flow")
+    refuse_key(Path(a.key))
     crate = ROOT / "crates/drivers" / a.mod / "az"
     if not (crate / "Cargo.toml").is_file():
         sys.exit(f"az_module: no module glue at {crate}")
