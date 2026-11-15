@@ -44,14 +44,21 @@
 //! in `tests/host/rings-tests` prove it (they cannot live here: this crate
 //! builds only for the bare-metal targets).
 
+// The rings need 64-bit atomics; a target without them (AzOS-micro's rv32)
+// takes only the format versions, which its topology parser reads.
+#[cfg(target_has_atomic = "64")]
 mod log;
+#[cfg(target_has_atomic = "64")]
 mod queue;
+#[cfg(target_has_atomic = "64")]
 pub mod region;
 #[cfg(feature = "stamp")]
 mod stamp;
 pub mod version;
 
+#[cfg(target_has_atomic = "64")]
 pub use log::{Log, Next, Reader, Writer};
+#[cfg(target_has_atomic = "64")]
 pub use queue::{Consumer, Full, Producer, Push, Queue};
 #[cfg(feature = "stamp")]
 pub use stamp::{GenCounter, Stamp, StampBook};
@@ -80,5 +87,7 @@ impl Doorbell for fn(u64) {
 #[repr(C, align(64))]
 pub struct Pad<T>(pub T);
 
+#[cfg(target_has_atomic = "64")]
 pub(crate) const CLAIM_PRODUCER: u32 = 1;
+#[cfg(target_has_atomic = "64")]
 pub(crate) const CLAIM_CONSUMER: u32 = 2;
