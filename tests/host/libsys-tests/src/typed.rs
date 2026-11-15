@@ -130,6 +130,16 @@ pub(crate) unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u
 
 pub(crate) const FAST_ACCEPT_SENTINEL: u64 = u64::MAX;
 
+/// The root items `device`'s kit glue names (`azos_libsys`'s own).
+pub(crate) const PAGE_SIZE: usize = 4096;
+pub(crate) const SHM_RW: u64 = 1;
+pub(crate) fn vdso_now_ns() -> u64 {
+    0
+}
+pub(crate) fn shm_release_typed(cap: u32) -> isize {
+    unsafe { syscall3(azos_abi::syscall_nr::SYS_MO_UNMAP, cap as u64, 0, 0) }
+}
+
 pub(crate) fn fast_call_regs(endpoint: u32, w: [u64; 4]) -> (isize, [u64; 4]) {
     let r = trap(SYS_IPC_CALL, [endpoint as u64, 0, w[0], w[1], w[2], w[3]]);
     let (_, words, _) = K.with(|k| k.borrow().regs);
@@ -1263,6 +1273,35 @@ mod devices {
         assert_eq!(c[1].1[..3], [dw as u64, DEVICE_DMA_UNMAP as u64, shm.raw() as u64]);
         assert_eq!(c[3].1[3], DMA_TO_DEVICE);
         let _ = shm.into_raw();
+    }
+
+    /// The kit's ring-3 DMA calls (`KitDma`, under `azos_drvkit::ring3::Ring3Dma`):
+    /// one contiguous read-write object, mapped, bound to the device; a
+    /// device that does not snoop is refused and its object goes back
+    /// (unbound, then released with its mapping); a free does the same.
+    #[test]
+    fn kit_dma_binds_one_object() {
+        use azos_drvkit::{Direction, Dma, DmaBuf, DmaError};
+        let dw = word::<targets::Mmio>(4);
+        let ow = word::<targets::Shm>(9) as isize;
+        kernel(&[dw as isize, ow, 0x4000_0000, 0, 0, 0, ow, 0x4000_8000, 0, 0, 0]);
+        let dev = device::open(0x21).expect("granted");
+        let dma = azos_drvkit::ring3::Ring3Dma::new(device::KitDma { dev: &dev });
+        reply([0x8000_0000, 0x2000, 1, 0]);
+        let b = dma.alloc(5000, Direction::FromDevice).expect("bound");
+        assert_eq!((b.cpu() as usize, b.bus(), b.len()), (0x4000_0000, 0x8000_0000, 5000));
+        assert_eq!(dma.free(b), Ok(()));
+        reply([0x8000_0000, 0x1000, 0, 0]);
+        assert_eq!(dma.alloc(100, Direction::ToDevice).err(), Some(DmaError::NonCoherent));
+        let c = calls();
+        assert_eq!(c[1], (SYS_MO_CREATE, [2, 1 | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT, 0, 0, 0, 0]));
+        assert_eq!(c[2].0, SYS_MO_MAP);
+        assert_eq!(c[3].1[..4], [dw as u64, DEVICE_DMA_MAP as u64, ow as u64, DMA_FROM_DEVICE]);
+        assert_eq!(c[4].1[..3], [dw as u64, DEVICE_DMA_UNMAP as u64, ow as u64]);
+        assert_eq!(c[5], (SYS_MO_UNMAP, [ow as u64, 0, 0, 0, 0, 0]));
+        assert_eq!(c[9].1[1], DEVICE_DMA_UNMAP as u64, "the refused object is unbound");
+        assert_eq!(c[10].0, SYS_MO_UNMAP, "and released");
+        assert!(closed().is_empty());
     }
 
     /// A port range is looked up by its range, then opened; an empty range
