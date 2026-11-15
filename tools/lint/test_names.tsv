@@ -665,7 +665,7 @@ tests/host/tls-tests/tests/tls.rs	9
 tests/host/topology-tests/src/boot_admission_tests.rs	9
 tests/host/topology-tests/src/input_trusted_tests.rs	2
 tests/host/topology-tests/src/launch_grants.rs	6
-tests/host/topology-tests/src/lib.rs	215
+tests/host/topology-tests/src/lib.rs	216
 tests/host/topology-tests/src/placement_tests.rs	9
 tests/host/topology-tests/src/pm_endpoint_tests.rs	3
 tests/host/topology-tests/src/principal_session.rs	5
