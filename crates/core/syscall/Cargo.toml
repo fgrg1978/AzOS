@@ -357,7 +357,7 @@ stream-hash-nocheck-canary = ["stream-hash-flip-canary"]
 # L0b: `DOMAIN_MODULE_VERIFY` and `DOMAIN_MODULE_MAP_X`, and
 # the module digest table `$AZOS_OUT/build/module_hashes*.rs`. Off by default: without
 # it both numbers are unassigned and the default kernel cannot make ring-3
-# memory executable at all. On with Kconfig LINUX_DRIVERS + LX_SERVER_SKELETON
+# memory executable at all. On with Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON
 # (kernel feature `lx-server`).
 lx-loader = []
 # Gate canary only (kernel `lx-verify-canary`): skip the digest compare, so a

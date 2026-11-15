@@ -79,7 +79,7 @@ choice HWBUS_AUTOBIND
         help
           The native table is consulted first, then the Linux table (large
           boards only: HWBUS binds a Linux class only when the image has
-          LINUX_DRIVERS); the first match is bound. A `[device.*]` row of
+          FOREIGN_DRIVERS_LX); the first match is bound. A `[device.*]` row of
           the topology may still name another native driver or refuse a
           device.
 

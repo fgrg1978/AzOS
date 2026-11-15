@@ -744,7 +744,7 @@ personality-foreign = ["azos_syscall/personality-foreign", "azos_sched/personali
 # (`userspace/lib/linux_rt`, built to $AZOS_OUT/build/linux_rt.elf) is embedded in the
 # kernel image and mapped into every Linux process at spawn.
 personality-linux-runtime = ["azos_sched/personality-runtime"]
-# The Linux driver layer (Kconfig LINUX_DRIVERS + LX_SERVER_SKELETON): the
+# The Linux driver layer (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON): the
 # module loader's two syscalls and digest table (`azos_syscall/lx-loader`)
 # and `LXSRV.ELF`'s topology row with `start = true`
 # (`azos_topology/lx-server`). The server is the

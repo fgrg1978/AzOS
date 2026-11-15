@@ -319,14 +319,14 @@ fn run_validations(cfg: &ConfigMap) {
     }
     // -----------------------------------------------------------------------
     // L0/L0b landed the module loader and the empty server only.
-    // `LINUX_DRIVERS` alone would be a menu with nothing behind it, so it
+    // `FOREIGN_DRIVERS_LX` alone would be a menu with nothing behind it, so it
     // builds only together with the dev option that says what it builds: the
     // server skeleton (`LX_SERVER_SKELETON`, no Linux object). A driver class
     // adds its own option in the change that lands it.
     // -----------------------------------------------------------------------
-    if get_bool(cfg, "LINUX_DRIVERS") && !get_bool(cfg, "LX_SERVER_SKELETON") {
+    if get_bool(cfg, "FOREIGN_DRIVERS_LX") && !get_bool(cfg, "LX_SERVER_SKELETON") {
         panic!(
-            "validation FAIL: CONFIG_LINUX_DRIVERS=y without CONFIG_LX_SERVER_SKELETON=y: only \
+            "validation FAIL: CONFIG_FOREIGN_DRIVERS_LX=y without CONFIG_LX_SERVER_SKELETON=y: only \
              the empty server skeleton exists; the first Linux module is stage L1.\n\
              Fix: turn it off or enable the skeleton (`make menuconfig`, \"Linux compatibility\"). \
              An image with a Linux module will also ship as GPL-2.0-only."

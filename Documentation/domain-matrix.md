@@ -670,7 +670,7 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `BUSYBOX` | BusyBox (static, run through the Linux personality) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LINUX_DRIVERS` | Linux driver support (ring-3 servers) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `FOREIGN_DRIVERS_LX` | Linux driver support (ring-3 servers) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `LX_MODULE_MAP_PER_ID` | A Linux class server loads only what its admitted devices need | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `LX_MODULE_POSTRELOC_DIGEST` | MAP_X binds the relocated module text to a build-time digest | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `LX_SERVER_PER_DEVICE` | One Linux server per device, not one per driver class | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |

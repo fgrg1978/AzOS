@@ -650,6 +650,7 @@ The index lists every declared option: 1440.
 | `FIREWALL_TCP_TIMEOUT_S` | `config/subsys/Kconfig.net` | Firewall: idle timeout of an established TCP flow (s) |
 | `FIREWALL_UDP_TIMEOUT_S` | `config/subsys/Kconfig.net` | Firewall: idle timeout of a tracked UDP flow (s) |
 | `FLIGHT_TOOL_DRIVETRAIN` | `config/axes/Kconfig.build` | Gate kernel: the drivetrain belongs to FLIGHT.ELF |
+| `FOREIGN_DRIVERS_LX` | `config/axes/Kconfig.personality` | Linux driver support (ring-3 servers) |
 | `FP_HARDFLOAT_D` | `config/arch/Kconfig.isa` | RISC-V D extension (32 × f64 = 256 B, default rv64) |
 | `FP_NEON` | `config/arch/Kconfig.isa` | Aarch64 NEON (32 × 128-bit q-regs = 512 B) |
 | `FP_RVV` | `config/arch/Kconfig.isa` | RISC-V V extension (32 × vlen-bit + control regs) |
@@ -846,7 +847,6 @@ The index lists every declared option: 1440.
 | `LAT_FAT_SMOKE` | `config/axes/Kconfig.build` | Gate kernel: the latency smoke with its disk load through FAT32 |
 | `LAT_TRACE` | `config/kernel/Kconfig.trace` | Interrupts-masked / preemption-disabled window tracer |
 | `LINK_PROVISIONING_ENFORCED` | `config/subsys/Kconfig.secure-boot` | Companion link provisioning: no boot without a link key |
-| `LINUX_DRIVERS` | `config/axes/Kconfig.personality` | Linux driver support (ring-3 servers) |
 | `LINUX_IO_MAX` | `config/axes/Kconfig.personality` | Linux personality: bytes one read/write/readv/writev moves at most |
 | `LINUX_ROBUST_LIST_LIMIT` | `config/axes/Kconfig.personality` | Linux personality: robust futex list entries walked at a thread's exit |
 | `LINUX_RT_CHILD_HANDLES` | `config/axes/Kconfig.personality` | Linux runtime: children one process may have unreaped at once |

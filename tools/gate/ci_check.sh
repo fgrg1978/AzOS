@@ -17687,7 +17687,7 @@ test_host_features "topology(lx-server)" \
 #   patches; relibc's MIT notice
 #   travels (LICENSES/MIT.txt, NOTICE). A fresh clone fetches a tree with
 #   `tools/build/third_party_fetch.sh <name>`: nothing fetches one by accident.
-# * `Kconfig gates`: azos_limits refuses LINUX_DRIVERS without
+# * `Kconfig gates`: azos_limits refuses FOREIGN_DRIVERS_LX without
 #   LX_SERVER_SKELETON, and builds with the pair. Its
 #   own target dir: a different KCONFIG_CONFIG must not leave a stale
 #   azos_limits in the shared one.
@@ -17766,8 +17766,8 @@ lx_kconfig_row() {
     local tdir="$AZOS_OUT/target/lx-kconfig" cfg="$AZOS_OUT/target/lx-kconfig/lx.config" out
     mkdir -p "$tdir"
     local case lines want got
-    for case in "LINUX_DRIVERS alone|CONFIG_LINUX_DRIVERS=y|refuse" \
-                "skeleton|CONFIG_LINUX_DRIVERS=y CONFIG_LX_SERVER_SKELETON=y|build"; do
+    for case in "FOREIGN_DRIVERS_LX alone|CONFIG_FOREIGN_DRIVERS_LX=y|refuse" \
+                "skeleton|CONFIG_FOREIGN_DRIVERS_LX=y CONFIG_LX_SERVER_SKELETON=y|build"; do
         lines="$(printf '%s' "$case" | cut -d'|' -f2)"; want="$(printf '%s' "$case" | cut -d'|' -f3)"
         cp "$PRIMARY_CONFIG" "$cfg"
         printf '%s\n' $lines >> "$cfg"
@@ -33366,7 +33366,7 @@ par -h -s "hv: riscv64 guest enters (h=on)" hv_guest_enter_rv
 
 # ── The module loader end to end (both ISAs) ────
 #
-# `lx-server` kernels (Kconfig LINUX_DRIVERS + LX_SERVER_SKELETON) start the
+# `lx-server` kernels (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON) start the
 # empty Linux driver server LXSRV.ELF from its topology row; only
 # `build/disk-lx.img` / `build/disk-aarch64-lx.img` carry it and the test
 # module LXTEST.KO (our own C, compiled to an ET_REL `.ko` by `make
@@ -33675,59 +33675,59 @@ PY
         grep -aE "\[LXSRV\]|\[LX\]" "$log" | tr -d '\r' | sed -n '1,8p' | sed 's/^/        /'
     fi
 }
-par_row lx_module_row "lx: module loads and runs"        rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        load   PASS
-par_row lx_module_row "lx: module tamper refused"        rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        tamper PASS
-par_row lx_module_row "lx: tamper canary (no digest)"    rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-verify-canary" tamper FAIL
-par_row lx_module_row "lx: W^X canary (text writable)"   rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-wx-canary"     load   FAIL
+par_row lx_module_row "lx: module loads and runs"        rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        load   PASS
+par_row lx_module_row "lx: module tamper refused"        rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        tamper PASS
+par_row lx_module_row "lx: tamper canary (no digest)"    rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-verify-canary" tamper FAIL
+par_row lx_module_row "lx: W^X canary (text writable)"   rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-wx-canary"     load   FAIL
 par_row lx_module_row "lx: default kernel, no server"    rv  "qemu"                  off    PASS
-par_row lx_module_row "lx: default-off canary"           rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        off    FAIL
-par_row lx_module_row "lx: post-relocation tamper refused"     rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
-par_row lx_module_row "lx: post-relocation canary (no digest)" rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
-par_row lx_module_row "lx: post-relocation commit-first canary"  rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-commit-first
-par_row lx_module_row "lx: post-relocation option off loads"   rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
-par_row lx_module_row "lx: post-relocation option-off canary"  rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
+par_row lx_module_row "lx: default-off canary"           rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        off    FAIL
+par_row lx_module_row "lx: post-relocation tamper refused"     rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
+par_row lx_module_row "lx: post-relocation canary (no digest)" rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
+par_row lx_module_row "lx: post-relocation commit-first canary"  rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-commit-first
+par_row lx_module_row "lx: post-relocation option off loads"   rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
+par_row lx_module_row "lx: post-relocation option-off canary"  rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
 # Device-justified loading (Kconfig LX_MODULE_MAP_PER_ID, on by default with
-# LINUX_DRIVERS): with the second test node absent only the test leaf is listed,
+# FOREIGN_DRIVERS_LX): with the second test node absent only the test leaf is listed,
 # loaded and admitted; the option off lists the whole class; one server per
 # device (LX_SERVER_PER_DEVICE) lists the first device's leaf. The canary admits
 # what the map lists, so the probe gets a token. Rows that need the Kbuild
 # modules skip without them.
-par_row lx_module_row "lx: unlisted module refused (rv)"          rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" unlisted PASS lx-skel-xz-absent
-par_row lx_module_row "lx: unlisted module canary (rv)"           rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" unlisted FAIL lx-skel-xz-absent,lx-unjustified
-par_row lx_module_row "lx: option off lists the whole class (rv)" rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" whole-class PASS lx-skel-xz-absent
-par_row lx_module_row "lx: option-off canary (rv)"                rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server,lx-map-per-id" whole-class FAIL lx-skel-xz-absent
-par_row lx_module_row "lx: one server per device (rv)"            rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_SERVER_PER_DEVICE=y,lx-server" per-device PASS
-par_row lx_module_row "lx: per-id off loads (rv)"                 rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" load PASS
-par_row lx_module_row "aarch64 lx: unlisted module refused"       arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" unlisted PASS lx-skel-xz-absent
-par_row lx_module_row "aarch64 lx: unlisted module canary"        arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" unlisted FAIL lx-skel-xz-absent,lx-unjustified
-par_row lx_module_row "aarch64 lx: one server per device"         arm "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_SERVER_PER_DEVICE=y,lx-server" per-device PASS
-par_row lx_module_row "aarch64 lx: option off lists the whole class" arm "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" whole-class PASS lx-skel-xz-absent
-par_row lx_module_row "aarch64 lx: module loads and runs"     arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        load   PASS
-par_row lx_module_row "aarch64 lx: module tamper refused"     arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        tamper PASS
-par_row lx_module_row "aarch64 lx: tamper canary"             arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-verify-canary" tamper FAIL
-par_row lx_module_row "aarch64 lx: W^X canary"                arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-wx-canary"     load   FAIL
-par_row lx_module_row "aarch64 lx: post-relocation tamper refused"     arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
-par_row lx_module_row "aarch64 lx: post-relocation canary (no digest)" arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
-par_row lx_module_row "aarch64 lx: post-relocation commit-first canary"  arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-commit-first
-par_row lx_module_row "aarch64 lx: post-relocation option off loads"   arm "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
-par_row lx_module_row "aarch64 lx: post-relocation option-off canary"  arm "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
-par_row lx_module_row "aarch64 lx: cooperative tasks"         arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        tasks        PASS
-par_row lx_module_row "aarch64 lx: tasks clock canary"        arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        tasks-canary FAIL
-par_row lx_module_row "lx: Kbuild xz_dec.ko runs (rv)"         rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        linux        PASS
-par_row lx_module_row "lx: Kbuild module tamper refused (rv)"  rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        linux-tamper PASS
-par_row lx_module_row "lx: Kbuild fixture canary (rv)"         rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        linux-other  FAIL
-par_row lx_module_row "lx: Kbuild xz_dec.ko runs (arm)"        arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        linux        PASS
-par_row lx_module_row "lx: Kbuild module tamper refused (arm)" arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        linux-tamper PASS
-par_row lx_module_row "lx: Kbuild fixture canary (arm)"        arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        linux-other  FAIL
+par_row lx_module_row "lx: unlisted module refused (rv)"          rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" unlisted PASS lx-skel-xz-absent
+par_row lx_module_row "lx: unlisted module canary (rv)"           rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" unlisted FAIL lx-skel-xz-absent,lx-unjustified
+par_row lx_module_row "lx: option off lists the whole class (rv)" rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" whole-class PASS lx-skel-xz-absent
+par_row lx_module_row "lx: option-off canary (rv)"                rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server,lx-map-per-id" whole-class FAIL lx-skel-xz-absent
+par_row lx_module_row "lx: one server per device (rv)"            rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_SERVER_PER_DEVICE=y,lx-server" per-device PASS
+par_row lx_module_row "lx: per-id off loads (rv)"                 rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" load PASS
+par_row lx_module_row "aarch64 lx: unlisted module refused"       arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" unlisted PASS lx-skel-xz-absent
+par_row lx_module_row "aarch64 lx: unlisted module canary"        arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" unlisted FAIL lx-skel-xz-absent,lx-unjustified
+par_row lx_module_row "aarch64 lx: one server per device"         arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_SERVER_PER_DEVICE=y,lx-server" per-device PASS
+par_row lx_module_row "aarch64 lx: option off lists the whole class" arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" whole-class PASS lx-skel-xz-absent
+par_row lx_module_row "aarch64 lx: module loads and runs"     arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        load   PASS
+par_row lx_module_row "aarch64 lx: module tamper refused"     arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        tamper PASS
+par_row lx_module_row "aarch64 lx: tamper canary"             arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-verify-canary" tamper FAIL
+par_row lx_module_row "aarch64 lx: W^X canary"                arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-wx-canary"     load   FAIL
+par_row lx_module_row "aarch64 lx: post-relocation tamper refused"     arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
+par_row lx_module_row "aarch64 lx: post-relocation canary (no digest)" arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
+par_row lx_module_row "aarch64 lx: post-relocation commit-first canary"  arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-commit-first
+par_row lx_module_row "aarch64 lx: post-relocation option off loads"   arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
+par_row lx_module_row "aarch64 lx: post-relocation option-off canary"  arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
+par_row lx_module_row "aarch64 lx: cooperative tasks"         arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        tasks        PASS
+par_row lx_module_row "aarch64 lx: tasks clock canary"        arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        tasks-canary FAIL
+par_row lx_module_row "lx: Kbuild xz_dec.ko runs (rv)"         rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux        PASS
+par_row lx_module_row "lx: Kbuild module tamper refused (rv)"  rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux-tamper PASS
+par_row lx_module_row "lx: Kbuild fixture canary (rv)"         rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux-other  FAIL
+par_row lx_module_row "lx: Kbuild xz_dec.ko runs (arm)"        arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux        PASS
+par_row lx_module_row "lx: Kbuild module tamper refused (arm)" arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux-tamper PASS
+par_row lx_module_row "lx: Kbuild fixture canary (arm)"        arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux-other  FAIL
 # The vDSO hwcap word (ID registers / device tree), lxbase's CRC
 # path chosen from it, the kernel SHA-256 path, and lxsrv's counter frequency
 # equal to the kernel's. The canary clears the CRC32 bit: lxbase must fall
 # back to its tables (and still decode correctly), so the row goes red.
-par_row lx_module_row "lx: hwcap (rv)"                         rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        hwcap        PASS
-par_row lx_module_row "lx: hwcap + zknh SHA-256 (rv)"          rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        zknh         PASS
-par_row lx_module_row "lx: hwcap (arm)"                        arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        hwcap        PASS
-par_row lx_module_row "lx: hwcap canary, CRC32 bit cleared (arm)" arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server,hwcap-clear-canary" hwcap-canary FAIL
-par_row lx_module_row "lx: hwcap canary, Zbc bit cleared (rv)"    rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server,hwcap-clear-canary" hwcap-canary FAIL
+par_row lx_module_row "lx: hwcap (rv)"                         rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        hwcap        PASS
+par_row lx_module_row "lx: hwcap + zknh SHA-256 (rv)"          rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        zknh         PASS
+par_row lx_module_row "lx: hwcap (arm)"                        arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        hwcap        PASS
+par_row lx_module_row "lx: hwcap canary, CRC32 bit cleared (arm)" arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server,hwcap-clear-canary" hwcap-canary FAIL
+par_row lx_module_row "lx: hwcap canary, Zbc bit cleared (rv)"    rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server,hwcap-clear-canary" hwcap-canary FAIL
 # ── RC input and geofence wired into the safety path ─────────────
 #
 # The RC receiver and the geofence were inert (no byte source

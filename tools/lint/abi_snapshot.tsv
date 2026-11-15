@@ -3480,7 +3480,7 @@ kconfig	KTRACE_TS_TIMEBASE	bool
 kconfig	LAT_FAT_SMOKE	bool
 kconfig	LAT_TRACE	bool
 kconfig	LINK_PROVISIONING_ENFORCED	bool
-kconfig	LINUX_DRIVERS	bool
+kconfig	FOREIGN_DRIVERS_LX	bool
 kconfig	LINUX_IO_MAX	int
 kconfig	LINUX_ROBUST_LIST_LIMIT	int
 kconfig	LINUX_RT_CHILD_HANDLES	int

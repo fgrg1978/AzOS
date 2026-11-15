@@ -3,7 +3,7 @@
 //! `DOMAIN_MODULE_VERIFY` and `DOMAIN_MODULE_MAP_X`: the kernel half of
 //! loading a relocatable module into a ring-3 server (stage
 //! L0b). Compiled only with the `lx-loader` feature (Kconfig
-//! `LINUX_DRIVERS` + `LX_SERVER_SKELETON`); without it both numbers are
+//! `FOREIGN_DRIVERS_LX` + `LX_SERVER_SKELETON`); without it both numbers are
 //! unassigned.
 //!
 //! Two rules in this tree forbid the obvious loader: `sys_mmap` refuses
