@@ -455,6 +455,7 @@ tests/host/pkg-tests/src/fuzz_entry.rs	2
 tests/host/pkg-tests/src/index.rs	23
 tests/host/pkg-tests/src/loader_admit.rs	10
 tests/host/pkg-tests/src/python.rs	6
+tests/host/pkg-tests/src/rows_version.rs	2
 tests/host/pkg-tests/src/service.rs	17
 tests/host/pkg-tests/src/tftp_source.rs	16
 tests/host/pkg-tests/src/tool.rs	9
@@ -666,6 +667,7 @@ tests/host/tls-tests/tests/remote.rs	10
 tests/host/tls-tests/tests/rsa.rs	2
 tests/host/tls-tests/tests/tls.rs	9
 tests/host/topology-tests/src/boot_admission_tests.rs	9
+tests/host/topology-tests/src/format_version.rs	7
 tests/host/topology-tests/src/input_trusted_tests.rs	2
 tests/host/topology-tests/src/launch_grants.rs	6
 tests/host/topology-tests/src/lib.rs	220
