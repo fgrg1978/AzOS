@@ -994,7 +994,7 @@ mod sealmark {
     }
 
     fn event(id: u64, rule: Rule) -> Vec<u8> {
-        let e = Event { id, subject: 7, rule: rule as u8, verdict: Verdict::Admit as u8, class: azos_seclog::EventClass::Known(Class::Microphone), n: [1, 2, 3], image_hash_prefix: 0, topology_row_id: 0 };
+        let e = Event::of(id, 7, rule as u8, Verdict::Admit as u8, Class::Microphone, [1, 2, 3]);
         e.encode().to_vec()
     }
 
