@@ -102,12 +102,12 @@ const fn wdt_lock_value() -> u32 {
 
 // ── MMIO helpers ──────────────────────────────────────────────────────────────
 
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 use azos_drvkit::Mmio;
 
 /// The watchdog's registers at `base`.
 #[inline(always)]
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 fn regs(base: usize) -> azos_drvkit::Window {
     // SAFETY: `base` is the watchdog window the board maps, and every offset
     // used is one of its word registers.

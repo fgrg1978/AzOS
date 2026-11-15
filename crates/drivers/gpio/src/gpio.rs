@@ -145,7 +145,7 @@ fn count_slot_new(pin: u32) -> Option<usize> {
 
 /// The counted pins and their slots, for the interrupt handler (the
 /// simulation counts in its injector instead).
-#[cfg_attr(not(any(feature = "vf2", feature = "k1")), allow(dead_code))]
+#[cfg_attr(not(any(feature = "starfive", feature = "spacemit")), allow(dead_code))]
 fn counted() -> impl Iterator<Item = (usize, u32)> {
     COUNT_PIN.iter().enumerate().filter_map(|(i, p)| match p.load(EdgeOrdering::Acquire) {
         NO_PIN => None,

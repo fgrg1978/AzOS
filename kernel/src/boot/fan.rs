@@ -35,13 +35,13 @@ static PWM_BASE: AtomicU64 = AtomicU64::new(0);
 static GPIO_BASE: AtomicU64 = AtomicU64::new(0);
 
 /// The bus bound the PWM controller at `base` (its first `reg` window).
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub(crate) fn note_pwm(base: u64) {
     PWM_BASE.store(base, Ordering::Release);
 }
 
 /// The bus bound the board's GPIO controller at `base`.
-#[cfg(any(feature = "vf2", feature = "k1"))]
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
 pub(crate) fn note_gpio(base: u64) {
     GPIO_BASE.store(base, Ordering::Release);
 }
@@ -149,7 +149,7 @@ fn start(w: &Wired) {
 }
 
 /// The kernel's channel for `pwms`.
-#[cfg(feature = "vf2")]
+#[cfg(feature = "starfive")]
 fn pwm_channel(f: &azos_dtb::DtFan) -> Option<u32> {
     let bound = PWM_BASE.load(Ordering::Acquire);
     (f.pwm_base != 0 && f.pwm_base == bound).then_some(f.pwm_channel)
@@ -157,14 +157,14 @@ fn pwm_channel(f: &azos_dtb::DtFan) -> Option<u32> {
 
 /// The kernel's channel for `pwms`: the K1 has one controller per channel,
 /// numbered by its window.
-#[cfg(feature = "k1")]
+#[cfg(feature = "spacemit")]
 fn pwm_channel(f: &azos_dtb::DtFan) -> Option<u32> {
     let _ = &PWM_BASE;
     azos_drv_actuator::pwm_k1::channel_of(usize::try_from(f.pwm_base).ok()?).map(|c| c as u32)
 }
 
 /// The simulation has no tree node for its channels.
-#[cfg(not(any(feature = "vf2", feature = "k1")))]
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 fn pwm_channel(_f: &azos_dtb::DtFan) -> Option<u32> {
     let _ = &PWM_BASE;
     None
