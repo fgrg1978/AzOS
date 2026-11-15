@@ -55,6 +55,9 @@ SURFACE = {
     "crates/core/abi", "crates/core/actuation", "crates/core/caps", "crates/core/channel", "crates/core/common",
     "crates/core/config", "crates/core/crypto", "crates/core/ipc", "crates/core/limits", "crates/core/percpu", "crates/core/rings",
     "crates/core/sched", "crates/core/sync", "crates/core/syscall", "crates/core/topology", "crates/core/wcet-macro",
+    # The log macros, the clock and the WCET points, which robot crates used
+    # to reach through the system-devices driver crate.
+    "crates/core/records", "crates/core/time", "crates/core/wcet",
 }
 EXTENSION_OPEN = ("crates/core/ext-api", "crates/drivers", "crates/lib")
 # crates/lib crates whose own dependencies the closure check skips. The bench
