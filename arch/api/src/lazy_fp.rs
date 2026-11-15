@@ -12,9 +12,17 @@
 //!
 //! One invariant, per CPU: the live word is non-zero if and only if the
 //! registers hold the user state of the area it names, which belongs to the
-//! task running here. The switch-out side stays in each ISA's
-//! `context_switch.S`, which must save before it releases the outgoing
-//! slot; it reads the live word and calls the ISA's own save.
+//! task running here. The switch-out side is [`LazyFp::release`]; aarch64 and
+//! x86_64 do the same in `context_switch.S`, which must save before it
+//! releases the outgoing slot (it reads the live word and calls the ISA's own
+//! save), riscv64 in the scheduler's `set_current_task`.
+//!
+//! A state that is live was made so by a first use, which also names the
+//! user trap frame the task's next return to user mode reloads (`frame`, an
+//! address; 0 where the ISA keeps no per-frame state). The ISA may keep the
+//! file's enable and dirty state in that frame (riscv64 `sstatus.FS`): the
+//! area records it, so the switch-out finds it again, and a state the task
+//! did not write since it was loaded ([`UserFp::fp_dirty`]) is not saved.
 //!
 //! Every method runs with interrupts masked on the calling CPU (a switch
 //! between "is it live here" and the register access would act on another
@@ -71,13 +79,21 @@ pub trait UserFp {
     /// Set that word.
     fn fp_set_live(&self, cpu: usize, area: usize);
 
-    /// The registers belong to the task running here: let it use them
-    /// (aarch64: EL0 FP untrapped). Nothing where [`FpFirstUse::BeforeUserReturn`].
-    fn fp_user_enable(&self);
+    /// The registers belong to the task running here, whose next return to
+    /// user mode reloads `frame`: let it use them (aarch64: EL0 FP untrapped;
+    /// riscv64: `FS = Clean` in the frame, the registers equal the area).
+    /// Nothing where [`FpFirstUse::BeforeUserReturn`].
+    fn fp_user_enable(&self, frame: usize);
 
-    /// The registers belong to no one here: the next user FP instruction
-    /// must ask (aarch64: EL0 FP traps).
-    fn fp_user_disable(&self);
+    /// The registers belong to no one here: the next user FP instruction must
+    /// ask (aarch64: EL0 FP traps; riscv64: `FS = Off` in `frame`, 0: no
+    /// frame left to change).
+    fn fp_user_disable(&self, frame: usize);
+
+    /// The task wrote the registers since they were loaded or last saved
+    /// (riscv64: `FS = Dirty` in `frame`). Where the hardware cannot say,
+    /// always `true`: the state is saved whenever it is live.
+    fn fp_dirty(&self, frame: usize) -> bool;
 
     /// The state is wanted with no current task to charge it to: `true`
     /// when the CPU was given a state anyway (x86_64 loads the initial image
@@ -93,6 +109,8 @@ pub struct Area<S> {
     pub state: S,
     /// 0: none (TID 0 never names a task).
     tid: u32,
+    /// The user trap frame of the first use that made this state live.
+    frame: usize,
 }
 
 /// The save areas of `N` task slots and the moves between them and the
@@ -114,7 +132,7 @@ impl<H: UserFp, const N: usize> Default for LazyFp<H, N> {
 
 impl<H: UserFp, const N: usize> LazyFp<H, N> {
     pub const fn new() -> Self {
-        LazyFp { areas: UnsafeCell::new([const { Area { state: H::ZERO_STATE, tid: 0 } }; N]) }
+        LazyFp { areas: UnsafeCell::new([const { Area { state: H::ZERO_STATE, tid: 0, frame: 0 } }; N]) }
     }
 
     /// The area of slot `slot` (a CPU's live word names one of these).
@@ -135,11 +153,12 @@ impl<H: UserFp, const N: usize> LazyFp<H, N> {
     /// it as live: aarch64's FP trap handler, x86_64's return to ring 3 with
     /// nothing live. A slot whose tag is another TID (a new task in a reused
     /// slot) starts from the initial state, so none crosses from a dead task.
-    /// `false`: no current task and the ISA does not accept that.
+    /// `false`: no current task and the ISA does not accept that. `frame` is
+    /// the user trap frame the task returns through next.
     ///
     /// # Safety
     /// Interrupts masked; `cur` is the task running on `cpu`.
-    pub unsafe fn make_live(&self, hw: &H, cpu: usize, cur: Option<(usize, u32)>) -> bool {
+    pub unsafe fn make_live(&self, hw: &H, cpu: usize, cur: Option<(usize, u32)>, frame: usize) -> bool {
         let Some((area, tid)) = self.of(cur) else { return hw.fp_without_task() };
         // SAFETY: the area of the task running here, per the `Sync` contract.
         unsafe {
@@ -149,9 +168,10 @@ impl<H: UserFp, const N: usize> LazyFp<H, N> {
                 (*area).tid = tid;
             }
             hw.fp_load(&(*area).state);
+            (*area).frame = frame;
         }
         hw.fp_set_live(cpu, area as usize);
-        hw.fp_user_enable();
+        hw.fp_user_enable(frame);
         true
     }
 
@@ -193,7 +213,7 @@ impl<H: UserFp, const N: usize> LazyFp<H, N> {
         if cfg!(feature = "lazy-fp-discard-canary") {
             return;
         }
-        self.drop_live_if(hw, cpu, area as usize);
+        self.drop_live_if(hw, cpu, area);
         // SAFETY: as `make_live`.
         unsafe { (*area).tid = 0 };
     }
@@ -205,7 +225,7 @@ impl<H: UserFp, const N: usize> LazyFp<H, N> {
     /// Interrupts masked; `cur` is the child, running on `cpu`.
     pub unsafe fn adopt(&self, hw: &H, cpu: usize, cur: Option<(usize, u32)>, state: &H::State) {
         let Some((area, tid)) = self.of(cur) else { return };
-        self.drop_live_if(hw, cpu, area as usize);
+        self.drop_live_if(hw, cpu, area);
         // SAFETY: as `make_live`.
         unsafe {
             (*area).state = *state;
@@ -217,33 +237,88 @@ impl<H: UserFp, const N: usize> LazyFp<H, N> {
         }
     }
 
-    /// The registers are needed for kernel use: a user state live on `cpu`
-    /// is saved into its area and the next user FP instruction asks again.
+    /// The task whose state is live on `cpu` stops using the registers (a
+    /// switch away from it, or the kernel needing them): its state is saved
+    /// into its area if it wrote the registers since they were loaded, and the
+    /// next user FP instruction asks again. `exists`: the task and its slot
+    /// are still there; a task that has exited cannot be written to, so its
+    /// state is dropped (`context_switch.S` does the same with a NULL old).
     ///
     /// # Safety
     /// Interrupts masked.
-    pub unsafe fn take_live(&self, hw: &H, cpu: usize) {
+    pub unsafe fn release(&self, hw: &H, cpu: usize, exists: bool) {
         let live = hw.fp_live(cpu);
-        if live != 0 {
-            hw.fp_set_live(cpu, 0);
+        if live == 0 {
+            return;
+        }
+        hw.fp_set_live(cpu, 0);
+        let area = live as *mut Area<H::State>;
+        if !exists && !cfg!(feature = "lazy-fp-freed-canary") {
+            hw.fp_user_disable(0);
+            return;
+        }
+        // SAFETY: `live` is the area of the task running here (the
+        // invariant), which `Area` starts with the state.
+        unsafe {
+            // Gate canary `lazy-fp-clean-save-canary`: a state nobody wrote is saved too.
             // Gate canary `lazy-fp-drop-canary`: the live state is dropped, not saved.
-            // SAFETY: `live` is the area of the task running here (the
-            // invariant), which `Area` starts with the state.
-            if !cfg!(feature = "lazy-fp-drop-canary") {
-                unsafe { hw.fp_save(live as *mut H::State) };
+            if (hw.fp_dirty((*area).frame) || cfg!(feature = "lazy-fp-clean-save-canary"))
+                && !cfg!(feature = "lazy-fp-drop-canary")
+            {
+                hw.fp_save(&mut (*area).state);
             }
             // Gate canary `lazy-fp-keep-enabled-canary`: user FP stays enabled for
             // whoever runs next.
             if !cfg!(feature = "lazy-fp-keep-enabled-canary") {
-                hw.fp_user_disable();
+                hw.fp_user_disable((*area).frame);
             }
         }
     }
 
-    fn drop_live_if(&self, hw: &H, cpu: usize, area: usize) {
-        if hw.fp_live(cpu) == area {
+    /// A forked child's state, written by its parent while the child is not
+    /// runnable: `state` is what the child's first use loads. The child's
+    /// slot is live on no CPU (its previous task left it at its last switch).
+    ///
+    /// # Safety
+    /// Interrupts masked; the slot is parked, as a new child's is.
+    pub unsafe fn install(&self, slot: usize, tid: u32, state: &H::State) {
+        let Some((area, tid)) = self.of(Some((slot, tid))) else { return };
+        // SAFETY: as `make_live`; the slot belongs to the caller until its hand-off.
+        unsafe {
+            (*area).state = *state;
+            (*area).tid = tid;
+            (*area).frame = 0;
+        }
+    }
+
+    /// The current task's state is replaced by `state` (a sigreturn), when it
+    /// has one: the area takes it and, if it is live here, the registers too,
+    /// so the two stay equal and a clean state stays clean.
+    ///
+    /// # Safety
+    /// Interrupts masked; `cur` is the task running on `cpu`.
+    pub unsafe fn replace(&self, hw: &H, cpu: usize, cur: Option<(usize, u32)>, state: &H::State) {
+        let Some((area, tid)) = self.of(cur) else { return };
+        // SAFETY: as `make_live`.
+        unsafe {
+            if (*area).tid != tid {
+                return;
+            }
+            // Gate canary `lazy-fp-replace-area-canary`: the area keeps the old state.
+            if !cfg!(feature = "lazy-fp-replace-area-canary") {
+                (*area).state = *state;
+            }
+            if hw.fp_live(cpu) == area as usize {
+                hw.fp_load(&(*area).state);
+            }
+        }
+    }
+
+    fn drop_live_if(&self, hw: &H, cpu: usize, area: *mut Area<H::State>) {
+        if hw.fp_live(cpu) == area as usize {
             hw.fp_set_live(cpu, 0);
-            hw.fp_user_disable();
+            // SAFETY: as `make_live`.
+            hw.fp_user_disable(unsafe { (*area).frame });
         }
     }
 }

@@ -2417,7 +2417,7 @@ fn fork_hooked_inner(
     crate::prof::add(6, t_ph);
     let t_ph = crate::prof::t();
 
-    crate::fp::fork_copy(child_idx);
+    crate::fp::fork_copy(child_idx, child_tid);
     // The child returns through frames its parent signed: same PAC keys.
     crate::pac::inherit_from_current(child_idx);
 
@@ -2547,7 +2547,7 @@ pub fn thread_create_impl(
     if refused {
         crate::scheduler::task_stop(child, true, azos_abi::ushell::StopReason::RESOURCE);
     }
-    crate::fp::fork_copy(child_idx);
+    crate::fp::fork_copy(child_idx, child);
     #[cfg(feature = "personality-foreign")]
     crate::foreign::inherit_from_current(child_idx);
     // A thread shares its process's address space, so its PAC keys.

@@ -89,7 +89,7 @@ pub unsafe extern "C" fn x86_64_fp_save(area: *mut u8) {
 #[unsafe(no_mangle)]
 pub extern "C" fn x86_64_fp_restore() {
     // SAFETY: the caller's `cli`; the task running on this CPU.
-    if unsafe { USER_FP.make_live(&ARCH, cpu(), current()) } {
+    if unsafe { USER_FP.make_live(&ARCH, cpu(), current(), 0) } {
         RESTORES.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -106,6 +106,7 @@ pub fn discard_current() {
 /// live, else from its area, else the initial image.
 pub fn snapshot_current(out: &mut [u8; AREA_BYTES]) {
     // `ForkRegs::fp` sits at offset 0 of an align(64) struct.
+    debug_assert!(out.as_ptr() as usize % 64 == 0);
     // SAFETY: `XsaveImage` is `[u8; AREA_BYTES]` at 64-byte alignment, which
     // `out` has there.
     let img = unsafe { &mut *(out.as_mut_ptr() as *mut XsaveImage) };
@@ -123,6 +124,7 @@ pub fn snapshot_current(out: &mut [u8; AREA_BYTES]) {
 /// on the way to ring 3.
 pub fn adopt(state: &[u8; AREA_BYTES]) {
     let _m = IrqMask::new();
+    debug_assert!(state.as_ptr() as usize % 64 == 0);
     // SAFETY: as `snapshot_current`: the same layout, read.
     let img = unsafe { &*(state.as_ptr() as *const XsaveImage) };
     // SAFETY: IRQs masked.

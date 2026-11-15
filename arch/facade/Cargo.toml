@@ -33,6 +33,8 @@ hv = ["azos_arch_aarch64/hv"]
 hyp-monitor = ["azos_arch_aarch64/hyp-monitor"]
 # Masked-window tracer (Kconfig `LAT_TRACE`): hooks in every ISA crate.
 lat-trace = ["azos_arch_riscv64/lat-trace", "azos_arch_aarch64/lat-trace", "azos_arch_x86_64?/lat-trace"]
+riscv-fp-clean-canary = ["azos_arch_riscv64/riscv-fp-clean-canary"]
+riscv-fp-rearm-canary = ["azos_arch_riscv64/riscv-fp-rearm-canary"]
 irq-nomem-canary = ["azos_arch_riscv64/irq-nomem-canary", "azos_arch_aarch64/irq-nomem-canary", "azos_arch_x86_64?/irq-nomem-canary"]
 # The x86_64 crate as the host-side fake ISA (off x86_64 its contract
 # methods are todo!()): host checks only, never a kernel build. On a

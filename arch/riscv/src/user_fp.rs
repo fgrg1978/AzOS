@@ -2,10 +2,14 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The riscv64 F/D register file, `f0..f31` then `fcsr`, moved to and from a
 //! 33-word area. Each routine turns `sstatus.FS` to Dirty for its own
-//! instructions and puts the caller's value back, so the kernel's own
-//! `FS = Off` is never visible to the instructions and the file's dirty
-//! state is left as the user's code made it.
+//! instructions and puts the caller's `sstatus` back, so the kernel's own
+//! `FS = Off` is never visible to the instructions.
 
+/// Store `f0..f31` and `fcsr` into the 33 words at `a`.
+///
+/// # Safety
+/// `a` is writable and 8-byte aligned.
+#[inline(never)]
 pub unsafe fn fd_save(a: *mut u64) {
     unsafe {
         core::arch::asm!(
@@ -56,6 +60,11 @@ pub unsafe fn fd_save(a: *mut u64) {
     }
 }
 
+/// Load `f0..f31` and `fcsr` from the 33 words at `a`.
+///
+/// # Safety
+/// `a` is readable, 8-byte aligned and holds a state `fd_save` wrote or zeroes.
+#[inline(never)]
 pub unsafe fn fd_load(a: *const u64) {
     unsafe {
         core::arch::asm!(
@@ -106,58 +115,11 @@ pub unsafe fn fd_load(a: *const u64) {
     }
 }
 
-pub unsafe fn fd_zero() {
-    unsafe {
-        core::arch::asm!(
-        ".option push",
-        ".option arch, +d",
-        "csrr {t}, sstatus",
-        "li {m}, 0x6000",
-        "or {u}, {t}, {m}",
-        "csrw sstatus, {u}",
-        "fmv.d.x f0, zero",
-        "fmv.d.x f1, zero",
-        "fmv.d.x f2, zero",
-        "fmv.d.x f3, zero",
-        "fmv.d.x f4, zero",
-        "fmv.d.x f5, zero",
-        "fmv.d.x f6, zero",
-        "fmv.d.x f7, zero",
-        "fmv.d.x f8, zero",
-        "fmv.d.x f9, zero",
-        "fmv.d.x f10, zero",
-        "fmv.d.x f11, zero",
-        "fmv.d.x f12, zero",
-        "fmv.d.x f13, zero",
-        "fmv.d.x f14, zero",
-        "fmv.d.x f15, zero",
-        "fmv.d.x f16, zero",
-        "fmv.d.x f17, zero",
-        "fmv.d.x f18, zero",
-        "fmv.d.x f19, zero",
-        "fmv.d.x f20, zero",
-        "fmv.d.x f21, zero",
-        "fmv.d.x f22, zero",
-        "fmv.d.x f23, zero",
-        "fmv.d.x f24, zero",
-        "fmv.d.x f25, zero",
-        "fmv.d.x f26, zero",
-        "fmv.d.x f27, zero",
-        "fmv.d.x f28, zero",
-        "fmv.d.x f29, zero",
-        "fmv.d.x f30, zero",
-        "fmv.d.x f31, zero",
-        "fscsr zero",
-        "csrw sstatus, {t}",
-        ".option pop",
-        t = out(reg) _, m = out(reg) _, u = out(reg) _,
-        );
-    }
-}
-
+use core::mem::offset_of;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::api_impl::Riscv64;
+use crate::trap::TrapFrame;
 use azos_arch_api::{FpFirstUse, UserFp};
 
 /// `f0..f31` then `fcsr`.
@@ -165,8 +127,21 @@ use azos_arch_api::{FpFirstUse, UserFp};
 #[derive(Clone, Copy)]
 pub struct FdState(pub [u64; 33]);
 
+/// The `sstatus.FS` field and its values: Off (the first F/D instruction is an
+/// illegal-instruction trap), Clean (the registers equal the saved state),
+/// Dirty (user code wrote them; the hardware sets it).
+pub const SSTATUS_FS_MASK: u64 = 3 << 13;
+pub const SSTATUS_FS_CLEAN: u64 = 2 << 13;
+pub const SSTATUS_FS_DIRTY: u64 = 3 << 13;
+
 /// Per hart: the address of the area whose F/D state the registers hold, or 0.
 static FP_LIVE: [AtomicUsize; azos_percpu::NR_CPUS] = [const { AtomicUsize::new(0) }; azos_percpu::NR_CPUS];
+
+/// The `sstatus` word of the user trap frame at `frame`: what the return to
+/// user mode loads, so the FS state a task runs with is decided there.
+fn frame_sstatus(frame: usize) -> *mut u64 {
+    (frame + offset_of!(TrapFrame, sstatus)) as *mut u64
+}
 
 impl UserFp for Riscv64 {
     type State = FdState;
@@ -195,10 +170,30 @@ impl UserFp for Riscv64 {
             w.store(area, Ordering::Relaxed);
         }
     }
+    /// `FS = Clean` in the frame: the registers equal the area just loaded.
     #[inline]
-    fn fp_user_enable(&self) {}
+    fn fp_user_enable(&self, frame: usize) {
+        if frame != 0 {
+            // SAFETY: the user trap frame of the task running here.
+            unsafe { *frame_sstatus(frame) = *frame_sstatus(frame) & !SSTATUS_FS_MASK | SSTATUS_FS_CLEAN };
+        }
+    }
+    /// `FS = Off` in the frame: the task's next F/D instruction traps and
+    /// loads its state again.
     #[inline]
-    fn fp_user_disable(&self) {}
+    fn fp_user_disable(&self, frame: usize) {
+        if frame != 0 && !cfg!(feature = "riscv-fp-rearm-canary") {
+            // SAFETY: the user trap frame of the task being switched away
+            // from, which is still on its stack.
+            unsafe { *frame_sstatus(frame) &= !SSTATUS_FS_MASK };
+        }
+    }
+    /// The hardware sets `FS = Dirty` on a write; the trap entry stored it in the frame.
+    #[inline]
+    fn fp_dirty(&self, frame: usize) -> bool {
+        // SAFETY: as `fp_user_disable`.
+        frame == 0 || !cfg!(feature = "riscv-fp-clean-canary") && unsafe { *frame_sstatus(frame) } & SSTATUS_FS_MASK == SSTATUS_FS_DIRTY
+    }
     #[inline]
     fn fp_without_task(&self) -> bool {
         false

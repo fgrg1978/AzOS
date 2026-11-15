@@ -741,11 +741,6 @@ struct PerCpuSched {
     /// running here, with interrupts off, and writes the slot's own word the
     /// same way: the pair stays one value.
     current_filter: AtomicUsize,
-    /// Does the task this CPU runs carry per-thread CPU state a switch must
-    /// move (`SLOW_SWITCH`)? The previous task's answer, so a switch away
-    /// from such a task takes the out-of-line path. Written only by
-    /// [`set_current_task`].
-    cur_slow: core::sync::atomic::AtomicBool,
 }
 
 /// Const initializer for PerCpuSched.
@@ -753,7 +748,6 @@ const EMPTY_CPU: PerCpuSched = PerCpuSched {
     current_idx:  AtomicUsize::new(usize::MAX),
     ready_bitmap: AtomicU32::new(0),
     current_filter: AtomicUsize::new(0),
-    cur_slow: core::sync::atomic::AtomicBool::new(false),
 };
 
 /// The ONLY way to change which task a CPU is running.
@@ -778,28 +772,28 @@ const EMPTY_CPU: PerCpuSched = PerCpuSched {
 ///    would be writing a containment-critical field from off-hart, which is
 ///    reason enough to stop and think rather than to reach for `SeqCst`.
 ///
+/// `prev_gone`: the task this CPU leaves has exited and its slot is already
+/// free (`do_schedule`'s NULL old), so nothing of it may be written.
+///
 /// # Safety
 /// Caller holds whatever the scheduler's own invariants require for touching
 /// `PER_CPU[cpu]`, and `cpu` is a real hart index.
 #[inline]
-unsafe fn set_current_task(cpu: usize, next_idx: usize) {
+unsafe fn set_current_task(cpu: usize, next_idx: usize, prev_gone: bool) {
     unsafe {
-        let (filter, slow) = if next_idx < MAX_TASKS {
+        let filter = if next_idx < MAX_TASKS {
             if azos_limits::PERSONALITY_LINUX {
                 // The word published at the slot's creation
                 // (`publish_filter_word`) and flipped by the foreign-ABI
                 // mode (`set_current_foreign_mode`): its filter's address, or
                 // 0 for a task whose traps are foreign. One load in place of
                 // the address arithmetic.
-                (
-                    FILTER_WORD[next_idx].load(Ordering::Relaxed),
-                    crate::fp::SWITCH_STATE && SLOW_SWITCH[next_idx].load(Ordering::Relaxed),
-                )
+                FILTER_WORD[next_idx].load(Ordering::Relaxed)
             } else {
-                (core::ptr::addr_of!(TASKS[next_idx].syscall_filter) as usize, false)
+                core::ptr::addr_of!(TASKS[next_idx].syscall_filter) as usize
             }
         } else {
-            (0, false)
+            0
         };
         // Written only here, by this hart: one load serves every hook below.
         let prev = PER_CPU[cpu].current_idx.load(Ordering::Relaxed);
@@ -810,12 +804,10 @@ unsafe fn set_current_task(cpu: usize, next_idx: usize) {
         // The incoming thread's open I/O ports (nothing where the ISA has no
         // port space; two loads and a test between port-less tasks).
         crate::ioport::switch(cpu, next_idx);
-        // A foreign task's riscv64 F/D file follows it, whichever mode it is
-        // in. Only a switch from or to such a task takes the out-of-line
-        // path; a native switch pays two loads and two tests.
-        if crate::fp::SWITCH_STATE && (slow || PER_CPU[cpu].cur_slow.load(Ordering::Relaxed)) {
-            crate::fp::switch_slow(prev, next_idx);
-        }
+        // riscv64: a Linux task's F/D state, if live on this hart, is saved
+        // as the task leaves; the next task loads its own on its first use.
+        // A hart with none live pays one load and a test.
+        crate::fp::switch_out(cpu, !prev_gone);
         // The SC's `on_cpu` follows the switch.
         classes::on_switch(cpu, prev, next_idx);
         // EEVDF: the task that stops is charged for its run, the one that
@@ -824,9 +816,6 @@ unsafe fn set_current_task(cpu: usize, next_idx: usize) {
         fairq::on_switch(prev, next_idx);
         PER_CPU[cpu].current_idx.store(next_idx, Ordering::Relaxed);
         PER_CPU[cpu].current_filter.store(filter, Ordering::Relaxed);
-        if crate::fp::SWITCH_STATE {
-            PER_CPU[cpu].cur_slow.store(slow, Ordering::Relaxed);
-        }
     }
 }
 
@@ -897,12 +886,6 @@ pub(crate) fn my_idx() -> usize {
 /// time, never containment.
 static FILTER_WORD: [AtomicUsize; MAX_TASKS] = [const { AtomicUsize::new(0) }; MAX_TASKS];
 
-/// Per slot: does the task carry per-thread CPU state a context switch must
-/// move (`fp::switch_slow`)? True for every task whose `abi` is not native,
-/// in either mode. Written with [`FILTER_WORD`].
-static SLOW_SWITCH: [core::sync::atomic::AtomicBool; MAX_TASKS] =
-    [const { core::sync::atomic::AtomicBool::new(false) }; MAX_TASKS];
-
 /// Slot `idx`'s syscall word: 0 for a task whose calls go to its personality
 /// (in-kernel, or a hosted program in foreign mode).
 pub(crate) fn filter_word_of(idx: usize) -> usize {
@@ -923,20 +906,12 @@ fn publish_filter_word(idx: usize) {
     crate::foreign::clear_slot(idx);
     // The slot is being filled under POOL_LOCK (or restored before it is
     // published); only its address and one byte are read.
-    let (word, slow) = {
-        let abi = TASKS[idx].abi;
-        let w = if abi == crate::task::ABI_LINUX && !cfg!(feature = "linux-abi-tag-canary") {
-            0
-        } else {
-            core::ptr::addr_of!(TASKS[idx].syscall_filter) as usize
-        };
-        (w, abi != crate::task::ABI_NATIVE)
+    let word = if TASKS[idx].abi == crate::task::ABI_LINUX && !cfg!(feature = "linux-abi-tag-canary") {
+        0
+    } else {
+        core::ptr::addr_of!(TASKS[idx].syscall_filter) as usize
     };
     FILTER_WORD[idx].store(word, Ordering::Relaxed);
-    // Read only where the out-of-line path exists (`fp::SWITCH_STATE`).
-    if crate::fp::SWITCH_STATE {
-        SLOW_SWITCH[idx].store(slow, Ordering::Relaxed);
-    }
 }
 
 /// Put the current task's traps in foreign mode (`foreign`: its syscall word
@@ -2886,7 +2861,7 @@ unsafe fn do_schedule(why: SwitchReason) {
     #[cfg(feature = "ipc-census")]
     wakelat::measure(next_idx);
     next.set_state(TaskState::Running);
-    set_current_task(cpu, next_idx);
+    set_current_task(cpu, next_idx, old_slot_freed);
     // The hart that dispatches a task records itself in the task's saved
     // `tp`, the CPU the task last ran on, which the wake and
     // balance paths read as its home. Every enqueue path is meant to have set

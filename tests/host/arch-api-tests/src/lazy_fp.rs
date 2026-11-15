@@ -18,6 +18,11 @@ struct Hw {
     regs: [Cell<u32>; CPUS],
     live: [Cell<usize>; CPUS],
     enabled: [Cell<bool>; CPUS],
+    /// The frame each CPU's last enable and disable were given.
+    enabled_for: [Cell<usize>; CPUS],
+    disabled_for: [Cell<usize>; CPUS],
+    /// Whether the registers were written since they were loaded.
+    dirty: Cell<bool>,
     saves: Cell<u32>,
     accept_no_task: bool,
 }
@@ -29,6 +34,9 @@ impl Hw {
             regs: [const { Cell::new(0) }; CPUS],
             live: [const { Cell::new(0) }; CPUS],
             enabled: [const { Cell::new(false) }; CPUS],
+            enabled_for: [const { Cell::new(0) }; CPUS],
+            disabled_for: [const { Cell::new(0) }; CPUS],
+            dirty: Cell::new(true),
             saves: Cell::new(0),
             accept_no_task: false,
         }
@@ -58,11 +66,16 @@ impl UserFp for Hw {
     fn fp_set_live(&self, cpu: usize, area: usize) {
         self.live[cpu].set(area);
     }
-    fn fp_user_enable(&self) {
+    fn fp_user_enable(&self, frame: usize) {
         self.enabled[self.at.get()].set(true);
+        self.enabled_for[self.at.get()].set(frame);
     }
-    fn fp_user_disable(&self) {
+    fn fp_user_disable(&self, frame: usize) {
         self.enabled[self.at.get()].set(false);
+        self.disabled_for[self.at.get()].set(frame);
+    }
+    fn fp_dirty(&self, _frame: usize) -> bool {
+        self.dirty.get()
     }
     fn fp_without_task(&self) -> bool {
         self.accept_no_task
@@ -74,13 +87,18 @@ type Fp = LazyFp<Hw, 4>;
 /// `task`'s first FP instruction on `cpu`: the state becomes live there.
 fn first_use(fp: &Fp, hw: &Hw, cpu: usize, task: (usize, u32)) -> bool {
     hw.at.set(cpu);
-    unsafe { fp.make_live(hw, cpu, Some(task)) }
+    unsafe { fp.make_live(hw, cpu, Some(task), frame_of(task)) }
+}
+
+/// The user trap frame of `task`: one address per task, as a real one is.
+fn frame_of(task: (usize, u32)) -> usize {
+    0x1000 + task.0 * 0x100
 }
 
 /// The task running on `cpu` leaves it with its state live.
 fn switch_out(fp: &Fp, hw: &Hw, cpu: usize) {
     hw.at.set(cpu);
-    unsafe { fp.take_live(hw, cpu) }
+    unsafe { fp.release(hw, cpu, true) }
 }
 
 const A: (usize, u32) = (0, 1);
@@ -105,6 +123,91 @@ fn the_owner_hands_off_at_a_switch() {
     assert!(first_use(&fp, &hw, 0, A));
     assert_eq!(hw.reg(0), 111, "A gets back what it left");
     assert!(hw.enabled[0].get());
+    assert_eq!(hw.enabled_for[0].get(), frame_of(A), "enabled for the frame the first use named");
+}
+
+/// The frame a first use named is the one the switch-out disables, whichever
+/// task's trap made the state live since.
+#[test]
+fn the_switch_out_disables_the_frame_of_the_first_use() {
+    let (fp, hw) = (Fp::new(), Hw::new());
+    assert!(first_use(&fp, &hw, 0, A));
+    switch_out(&fp, &hw, 0);
+    assert_eq!(hw.disabled_for[0].get(), frame_of(A));
+    assert!(first_use(&fp, &hw, 0, B));
+    switch_out(&fp, &hw, 0);
+    assert_eq!(hw.disabled_for[0].get(), frame_of(B));
+}
+
+/// A state the task did not write since it was loaded is not saved: the area
+/// already holds it.
+#[test]
+fn a_state_nobody_wrote_is_not_saved() {
+    let (fp, hw) = (Fp::new(), Hw::new());
+    hw.dirty.set(false);
+    assert!(first_use(&fp, &hw, 0, A));
+    switch_out(&fp, &hw, 0);
+    assert_eq!(hw.saves.get(), 0, "clean: nothing saved");
+    assert_eq!(hw.live[0].get(), 0);
+    assert!(!hw.enabled[0].get(), "a clean state is still released");
+    hw.dirty.set(true);
+    assert!(first_use(&fp, &hw, 0, A));
+    switch_out(&fp, &hw, 0);
+    assert_eq!(hw.saves.get(), 1, "dirty: saved");
+}
+
+/// A task that has exited is not written to: its slot may be someone else's.
+#[test]
+fn a_task_that_has_exited_is_not_written() {
+    let (fp, hw) = (Fp::new(), Hw::new());
+    assert!(first_use(&fp, &hw, 0, A));
+    hw.regs[0].set(111);
+    hw.at.set(0);
+    unsafe { fp.release(&hw, 0, false) };
+    assert_eq!(hw.saves.get(), 0);
+    assert_eq!(hw.live[0].get(), 0);
+    assert_eq!(hw.disabled_for[0].get(), 0, "no frame of it is touched");
+    assert!(!hw.enabled[0].get());
+}
+
+/// A fork child's state is installed by its parent, and loaded by the
+/// child's first use.
+#[test]
+fn an_installed_state_is_loaded_by_the_childs_first_use() {
+    let (fp, hw) = (Fp::new(), Hw::new());
+    hw.regs[0].set(222);
+    unsafe { fp.install(B.0, B.1, &111) };
+    assert_eq!(hw.reg(0), 222, "installing loads nothing");
+    assert_eq!(hw.live[0].get(), 0);
+    assert!(first_use(&fp, &hw, 0, B));
+    assert_eq!(hw.reg(0), 111);
+}
+
+/// A sigreturn's state goes into the area and, when live here, the registers,
+/// so a clean state stays clean; a task without a state is left alone.
+#[test]
+fn a_replaced_state_reaches_the_area_and_the_live_registers() {
+    let (fp, hw) = (Fp::new(), Hw::new());
+    hw.dirty.set(false);
+    assert!(first_use(&fp, &hw, 0, A));
+    hw.at.set(0);
+    unsafe { fp.replace(&hw, 0, Some(A), &444) };
+    assert_eq!(hw.reg(0), 444, "live: the registers take it");
+    switch_out(&fp, &hw, 0);
+    assert_eq!(hw.saves.get(), 0, "clean: the area took it too");
+    assert!(first_use(&fp, &hw, 0, A));
+    assert_eq!(hw.reg(0), 444);
+
+    switch_out(&fp, &hw, 0);
+    hw.regs[0].set(5);
+    unsafe { fp.replace(&hw, 0, Some(A), &666) };
+    assert_eq!(hw.reg(0), 5, "not live: the registers are another task's");
+    assert!(first_use(&fp, &hw, 0, A));
+    assert_eq!(hw.reg(0), 666);
+
+    unsafe { fp.replace(&hw, 0, Some(B), &777) };
+    assert!(first_use(&fp, &hw, 0, B));
+    assert_eq!(hw.reg(0), INIT, "B never used the file: nothing to replace");
 }
 
 /// A new task in a slot another task used does not see that task's state.
@@ -212,9 +315,9 @@ fn no_current_task_is_the_isas_call() {
     let fp = Fp::new();
     let mut hw = Hw::new();
     hw.at.set(0);
-    assert!(!unsafe { fp.make_live(&hw, 0, None) });
-    assert!(!unsafe { fp.make_live(&hw, 0, Some((4, 1))) }, "a slot past the table is no task");
+    assert!(!unsafe { fp.make_live(&hw, 0, None, 0) });
+    assert!(!unsafe { fp.make_live(&hw, 0, Some((4, 1)), 0) }, "a slot past the table is no task");
     hw.accept_no_task = true;
-    assert!(unsafe { fp.make_live(&hw, 0, None) });
+    assert!(unsafe { fp.make_live(&hw, 0, None, 0) });
     assert_eq!(hw.live[0].get(), 0);
 }

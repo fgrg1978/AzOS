@@ -1904,7 +1904,7 @@ pub fn start() -> ! {
         };
         let next = task_mut(next_idx);
         next.set_state(TaskState::Running);
-        set_current_task(cpu, next_idx);
+        set_current_task(cpu, next_idx, true);
         core_started(cpu, next_idx);
         // A band task dispatched first is charged from here (SCHED-RT).
         rt::on_switch(cpu, next_idx);

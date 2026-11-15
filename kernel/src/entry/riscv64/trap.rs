@@ -284,7 +284,7 @@ impl ArchFrame for TrapFrame {
             self.sepc = pc as _;
             return Disposition::Resume;
         }
-        if cause == 2 && self.came_from_user() && azos_sched::fp::first_use(&mut self.sstatus) {
+        if cause == 2 && self.came_from_user() && azos_sched::fp::first_use(self as *mut Self as usize, self.sstatus as u64) {
             return Disposition::Resume;
         }
         Disposition::Default

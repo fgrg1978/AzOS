@@ -79,12 +79,17 @@ impl UserFp for Aarch64 {
         }
     }
     #[inline]
-    fn fp_user_enable(&self) {
+    fn fp_user_enable(&self, _frame: usize) {
         write_cpacr(CPACR_NO_TRAP);
     }
     #[inline]
-    fn fp_user_disable(&self) {
+    fn fp_user_disable(&self, _frame: usize) {
         write_cpacr(CPACR_EL0_TRAPS);
+    }
+    /// No hardware dirty bit: a live state is always saved.
+    #[inline]
+    fn fp_dirty(&self, _frame: usize) -> bool {
+        true
     }
     #[inline]
     fn fp_without_task(&self) -> bool {

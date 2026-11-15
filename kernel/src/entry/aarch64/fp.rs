@@ -99,7 +99,7 @@ fn hart() -> usize {
 /// to: the caller treats that trap as unhandled.
 pub fn first_use() -> bool {
     // SAFETY: IRQs masked, the task running on this hart.
-    let ok = unsafe { USER_FP.make_live(&ARCH, hart(), current()) };
+    let ok = unsafe { USER_FP.make_live(&ARCH, hart(), current(), 0) };
     if ok {
         FIRST_USE_TRAPS.fetch_add(1, Ordering::Relaxed);
     }
@@ -115,7 +115,7 @@ pub fn first_use() -> bool {
 pub fn with_kernel_simd<R>(f: impl FnOnce() -> R) -> R {
     let _m = IrqMask::new();
     // SAFETY: IRQs masked.
-    unsafe { USER_FP.take_live(&ARCH, hart()) };
+    unsafe { USER_FP.release(&ARCH, hart(), true) };
     f()
 }
 

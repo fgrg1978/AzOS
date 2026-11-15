@@ -6,7 +6,6 @@
 
 use core::cell::UnsafeCell;
 
-use crate::cpu::percpu_area;
 use crate::fp;
 use crate::X86_64;
 use azos_arch_api::lazy_fp::Area;
@@ -58,18 +57,33 @@ impl UserFp for X86_64 {
     }
     #[inline]
     fn fp_live(&self, cpu: usize) -> usize {
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: that CPU's own area; a plain word.
-        unsafe { (&raw const (*percpu_area(cpu)).fp_live).read_volatile() as usize }
+        unsafe {
+            (&raw const (*crate::cpu::percpu_area(cpu)).fp_live).read_volatile() as usize
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        todo!("x86_64: PerCpu::fp_live of CPU {cpu}")
     }
     #[inline]
     fn fp_set_live(&self, cpu: usize, area: usize) {
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: as `fp_live`.
-        unsafe { (&raw mut (*percpu_area(cpu)).fp_live).write_volatile(area as u64) }
+        unsafe {
+            (&raw mut (*crate::cpu::percpu_area(cpu)).fp_live).write_volatile(area as u64)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        todo!("x86_64: PerCpu::fp_live of CPU {cpu} = {area}")
     }
     #[inline]
-    fn fp_user_enable(&self) {}
+    fn fp_user_enable(&self, _frame: usize) {}
     #[inline]
-    fn fp_user_disable(&self) {}
+    fn fp_user_disable(&self, _frame: usize) {}
+    /// `xsaveopt` leaves out what is unmodified, so the save is always asked.
+    #[inline]
+    fn fp_dirty(&self, _frame: usize) -> bool {
+        true
+    }
     /// Ring 3 must not run on the registers the previous task left (the
     /// switch saves them, it does not scrub them): load the initial image.
     /// Nothing is marked live, so the next return to ring 3 asks again.

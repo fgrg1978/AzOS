@@ -514,7 +514,7 @@ unsafe fn direct_switch_block<const FAST: bool>(cpu: usize, ti: usize, reason: W
         // commit above, the claimed task's `Running` here): on a same-hart,
         // same-bucket hand-off they cancel and the histogram is not touched.
         hist_reaccount_pair(cur, ti);
-        set_current_task(cpu, ti);
+        set_current_task(cpu, ti, false);
         // As in `do_schedule`: the switching hart's id is the last `tp` store.
         next.context.tp = cpu as CtxReg;
         if azos_sync::preempt::disabled() {
