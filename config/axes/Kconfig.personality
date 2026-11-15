@@ -502,3 +502,26 @@ config LINUX_IO_MAX
       RAM; the gather is one memcpy per segment instead of one syscall
       path per segment. Lower it only on a task stack too small for 4 KiB
       of bounce; the same on every ISA. Unused without PERSONALITY_LINUX.
+
+config LINUX_RT_CHILD_HANDLES
+    int "Linux runtime: children one process may have unreaped at once"
+    range 2 64
+    default 16
+    help
+      userspace/lib/linux_rt, CHILDREN, and userspace/services/lxrt, the
+      pid to Domain handle table. A forked child is waited on and stopped
+      through its Domain handle, which the runtime keeps in a table of this
+      many slots until wait4 reaps the child. fork reserves a slot first
+      and fails with EAGAIN (Linux's answer to a process limit) when none
+      is free, so no live child is ever left that a later wait4 or kill
+      cannot name.
+
+      16 (default) is the native limit on threads per group and what the
+      runtime's tables held before this was a symbol: a shell pipeline or a
+      make -j16 fits, and the table is 12 bytes a slot in the runtime's
+      state and the image's, no kernel RAM. Raise it for a build server
+      that forks wider than 16 at once; lower it on a small profile that
+      forks a few helpers.
+
+      Surfaces as `azos_limits::LINUX_RT_CHILD_HANDLES`. The same on every
+      ISA. Unused without PERSONALITY_LINUX_RUNTIME.

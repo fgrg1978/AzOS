@@ -3431,6 +3431,7 @@ kconfig	LINK_PROVISIONING_ENFORCED	bool
 kconfig	LINUX_DRIVERS	bool
 kconfig	LINUX_IO_MAX	int
 kconfig	LINUX_ROBUST_LIST_LIMIT	int
+kconfig	LINUX_RT_CHILD_HANDLES	int
 kconfig	LIVEPATCH	bool
 kconfig	LIVEPATCH_ENTRY_NOPS	int
 kconfig	LIVEPATCH_FP	bool

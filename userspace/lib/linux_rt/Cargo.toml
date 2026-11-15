@@ -28,6 +28,9 @@ canary-ppid-fixed = []
 canary-pi-unnamed = []
 # A pipe call waits whatever the descriptor's `O_NONBLOCK` says.
 canary-pipe-always-waits = []
+# `fork` takes no children slot first: it succeeds past the table, leaving a
+# child no wait4 can name.
+canary-fork-unbounded = []
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }

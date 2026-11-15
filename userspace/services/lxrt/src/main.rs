@@ -225,6 +225,8 @@ impl Native for Sys {
         let r = domain_wait(tid, code, 0);
         if r > 0 {
             forget_child(r as u32);
+        } else if r < 0 && tid != 0 && r != azos_abi::error::Status::TimedOut.to_syscall_ret() as isize {
+            forget_child(tid);
         }
         r as i64
     }
@@ -535,9 +537,9 @@ fn status_word(r: Result<(), azos_abi::error::Status>) -> i64 {
 
 /// The Domain handle of each child this process spawned or forked and has not
 /// reaped, by TID: a stop (`SYS_STOP`) and a wait name a Domain. A forked
-/// child's is asked for at the first stop or wait. A full table remembers
-/// none, and the next call asks again.
-static CHILDREN: sys::Lock<[(u32, u32); 16]> = sys::Lock::new([(0, 0); 16]);
+/// child's is asked for at the first stop or wait. The runtime refuses a fork
+/// while the table's slots are all taken, so a live child always has one.
+static CHILDREN: sys::Lock<[(u32, u32); azos_linux_rt::CHILDREN]> = sys::Lock::new([(0, 0); azos_linux_rt::CHILDREN]);
 
 /// Remember the handle of the child `tid`; `false` when the table is full
 /// and the handle stays the caller's.

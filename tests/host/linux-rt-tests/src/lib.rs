@@ -1112,6 +1112,56 @@ mod tests {
         assert_eq!(call(&r, nr::WAIT4, [u64::MAX, &mut st as *mut i32 as u64, 0, 0, 0, 0]), -le::ECHILD);
     }
 
+    /// Fills the children table: one fork per slot, ids 100 and up.
+    fn fork_children(r: &Runtime<Mock>) -> u32 {
+        let n = azos_linux_rt::CHILDREN as u32;
+        for i in 0..n {
+            r.native().0.borrow_mut().fork_result = i64::from(100 + i);
+            assert_eq!(call(r, nr::CLONE, [17, 0, 0, 0, 0, 0]), i64::from(100 + i));
+        }
+        n
+    }
+
+    /// **Canary** `canary-fork-unbounded`: fork takes no slot first, so the
+    /// one past the table succeeds, red.
+    #[test]
+    fn fork_when_full_is_eagain() {
+        let r = rt();
+        let n = fork_children(&r);
+        r.native().0.borrow_mut().fork_result = 900;
+        assert_eq!(call(&r, nr::CLONE, [17, 0, 0, 0, 0, 0]), -le::EAGAIN);
+        assert!(!r.native().0.borrow().kids.contains(&900), "no child was left behind");
+        // One child reaped, one slot free: the next fork is served.
+        r.native().0.borrow_mut().ended.insert(100, 0);
+        let mut st = -1i32;
+        assert_eq!(call(&r, nr::WAIT4, [100, &mut st as *mut i32 as u64, 0, 0, 0, 0]), 100);
+        r.native().0.borrow_mut().fork_result = i64::from(100 + n);
+        assert_eq!(call(&r, nr::CLONE, [17, 0, 0, 0, 0, 0]), i64::from(100 + n));
+    }
+
+    #[test]
+    fn table_children_are_waited_on() {
+        let r = rt();
+        let n = fork_children(&r);
+        let mut st = -1i32;
+        for i in (0..n).rev() {
+            r.native().0.borrow_mut().ended.insert(100 + i, i as i32);
+            assert_eq!(call(&r, nr::WAIT4, [u64::from(100 + i), &mut st as *mut i32 as u64, 0, 0, 0, 0]), i64::from(100 + i));
+            assert_eq!(st, (i as i32) << 8);
+        }
+        assert_eq!(call(&r, nr::WAIT4, [u64::MAX, 0, 1, 0, 0, 0]), -le::ECHILD);
+    }
+
+    #[test]
+    fn failed_fork_keeps_no_slot() {
+        let r = rt();
+        r.native().0.borrow_mut().fork_result = -1;
+        for _ in 0..=azos_linux_rt::CHILDREN {
+            assert_eq!(call(&r, nr::CLONE, [17, 0, 0, 0, 0, 0]), -le::EAGAIN);
+        }
+        fork_children(&r);
+    }
+
     #[test]
     fn a_vfork_with_no_new_stack_is_a_fork_and_one_with_a_stack_is_not_answered() {
         use lx::clone::*;

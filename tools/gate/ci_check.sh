@@ -13282,6 +13282,12 @@ micro_canary_row() { (export KCONFIG_CONFIG="$AZOS_OUT/build/micro.config"; host
 host_job host_canary_row "spawn: launch word not resolved canary" syscall-tests spawn-launch-unchecked-canary a_spawn_names_its_grant
 host_job host_canary_row "spawn: any grant any image canary" syscall-tests spawn-launch-any-grant-canary a_grant_names_one_image
 host_job micro_canary_row "micro: spawn by any held grant canary" micro-tests spawn-launch-unchecked-canary spawn_names_its_launch_handle
+# The children table is a Kconfig size (LINUX_RT_CHILD_HANDLES): fork past it is EAGAIN
+# and every child in it is waited on, at the default and at a small table. The canary
+# takes no slot first, so the fork past the table succeeds.
+host_job host_value_row "linux-rt: children table of 2" linux-rt-tests LINUX_RT_CHILD_HANDLES=2
+host_job host_value_row "linux-rt: children table of 2 canary" linux-rt-tests LINUX_RT_CHILD_HANDLES=2 canary-fork-unbounded fork_when_full_is_eagain
+host_job host_canary_row "linux-rt: fork past the table canary" linux-rt-tests canary-fork-unbounded fork_when_full_is_eagain
 host_job host_canary_row "linux-rt: a pipe call waits by its descriptor canary" linux-rt-tests canary-pipe-always-waits setfl_on_a_pipe_end_makes_its_calls_not_wait
 host_job host_canary_row "libsys: a placed anonymous map is exact canary" libsys-tests anon-exact-dropped-canary a_placed_anonymous_map_is_exact
 host_job host_canary_row "libsys: a place names / as its directory canary" libsys-tests place-root-unnamed-canary a_place_names_paths_beneath_its_directory
@@ -13353,6 +13359,36 @@ host_group_row() { # <label> <suite> <filter>
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "      $suite: the tests named $filter did not all pass"
+        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+# A host suite built with one Kconfig symbol at another value than the gate's: the
+# config is the robot cell's with that line changed, so the limit under test is the
+# one set here. With a feature and a test the row is a canary (that test must fail
+# alone), else the whole suite must pass.
+host_value_row() { # <label> <suite> <SYMBOL=value> [<feature> <test>]
+    local label="$1" suite="$2" sym="${3%%=*}" val="${3#*=}" feat="${4:-}" test="${5:-}" out cfg
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    cfg="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}.config"
+    mkdir -p "${cfg%/*}"
+    { grep -v "^CONFIG_${sym}=" "$ROBOT_PRIMARY_CONFIG"; echo "CONFIG_${sym}=${val}"; } >"$cfg"
+    if [ -z "$feat" ]; then
+        CARGO_TARGET_DIR="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}" KCONFIG_CONFIG="$cfg" \
+            host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release
+        if echo "$out" | qgrep -qE "^test result: ok\. [1-9][0-9]* passed" && ! echo "$out" | qgrep -qE "^test result: FAILED"; then ok
+        else
+            bad; echo "$out" | grep -m4 -E "^error|^warning|panicked at|FAILED" | sed 's/^/      /'
+        fi
+        return
+    fi
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}-canary" KCONFIG_CONFIG="$cfg" \
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feat" -- "$test"
+    if echo "$out" | qgrep -qE "(test |::)${test} \.\.\. FAILED" \
+       && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then
+        ok; echo "$out" | grep -m1 -A1 "panicked at" | sed -n 2p | cut -c1-200 | sed 's/^/      canary caught: /'
+    else
+        bad; echo "      $suite ${sym}=${val} --features $feat: $test did not fail alone"
         echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
     fi
 }

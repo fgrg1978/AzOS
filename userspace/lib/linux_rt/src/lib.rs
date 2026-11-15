@@ -517,7 +517,8 @@ const STATE_ZERO: State = State { umask: 0, ..STATE_INIT };
 pub const THREADS: usize = 16;
 
 /// Children one process may have unreaped at once.
-pub const CHILDREN: usize = 16;
+pub const CHILDREN: usize = azos_limits::LINUX_RT_CHILD_HANDLES;
+const RESERVED: u32 = u32::MAX;
 
 const STATE_INIT: State = State {
     fds: [FD_CLOSED; FDS],
@@ -938,8 +939,18 @@ impl<N: Native> Runtime<N> {
         if !(rest == 0 || (rest == (CLONE_VM | CLONE_VFORK) && newsp == 0)) {
             return self.unanswered(nr::CLONE);
         }
+        // The slot is taken first: a child past the table could not be named later.
+        let slot = self.locked(|s| {
+            let i = s.children.iter().position(|&c| c == 0)?;
+            s.children[i] = RESERVED;
+            Some(i)
+        });
+        if slot.is_none() && !cfg!(feature = "canary-fork-unbounded") {
+            return neg(le::EAGAIN);
+        }
         let r = self.native.fork();
         if r < 0 {
+            self.locked(|s| slot.map(|i| s.children[i] = 0));
             return neg(le::EAGAIN);
         }
         if r == 0 {
@@ -955,16 +966,7 @@ impl<N: Native> Runtime<N> {
             });
             return 0;
         }
-        let kept = self.locked(|s| match s.children.iter().position(|&c| c == 0) {
-            Some(i) => {
-                s.children[i] = r as u32;
-                true
-            }
-            None => false,
-        });
-        // Past the table the child still runs; it is just not waitable by
-        // `wait4(-1)` (a native waiter can still take it by id).
-        let _ = kept;
+        self.locked(|s| slot.map(|i| s.children[i] = r as u32));
         r
     }
 
@@ -1168,7 +1170,7 @@ impl<N: Native> Runtime<N> {
             let kids = self.locked(|s| s.children);
             let mut found: Option<(u32, i32)> = None;
             let mut any = false;
-            for &k in kids.iter().filter(|&&k| k != 0) {
+            for &k in kids.iter().filter(|&&k| k != 0 && k != RESERVED) {
                 if pid > 0 && k as i64 != pid {
                     continue;
                 }
