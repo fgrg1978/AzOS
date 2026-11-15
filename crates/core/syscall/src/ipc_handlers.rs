@@ -605,7 +605,7 @@ pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64) -> i64 {
         return Status::Invalid.to_syscall_ret();
     }
     let Some(h) = crate::invoke::handle_word(cap_raw) else {
-        return errno_for_port_err(PortCapError::Cap(azos_ipc::cap::CapError::Stale));
+        return errno_for_port_err(PortCapError::Cap(azos_caps::cap::CapError::Stale));
     };
     let cap: Cap<Port> = Cap::from_raw(h);
     let tid = azos_sched::current_task_tid();

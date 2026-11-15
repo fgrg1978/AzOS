@@ -308,7 +308,7 @@ fn a_read_watcher_is_refused_a_read_write_handle() {
     let child = child_in(cd);
     azos_sched::scheduler::shim_set_parent(child, me);
     let spawned = crate::domain_cap::mint(me, child).unwrap();
-    let watcher: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::READ, cd).unwrap();
+    let watcher: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::READ, cd).unwrap();
     assert_eq!(crate::domain_cap::close(spawned), 0);
     assert_eq!(ask_child_cap(child), errno(Status::Denied));
     assert_eq!(
@@ -453,7 +453,7 @@ fn a_parent_waits_on_one_child_by_its_handle() {
     // A stranger holding a handle to A's Domain is not A's parent.
     let xd = domain::create().unwrap();
     let stranger = task_in(SLOT_OTHER, xd);
-    let theirs: Cap<DomainTarget> = azos_ipc::cap_store::grant(stranger, CapPerms::READ, ad).unwrap();
+    let theirs: Cap<DomainTarget> = azos_caps::cap_store::grant(stranger, CapPerms::READ, ad).unwrap();
     azos_sched::shim_program_exit_notes(&[exit_note(me, a, 7, ad)], &[]);
     assert_eq!(wait_on(theirs.raw().as_raw()).0, errno(Status::NotChild), "a holder that is not the parent");
     let (left, _) = azos_sched::shim_take_exit_table().unwrap();
@@ -481,7 +481,7 @@ fn a_task_id_or_a_closed_handle_reaches_no_child() {
     };
     refused(b, "B's task id");
     refused(CapHandle::pack(ty::DOMAIN, 1, 900).as_raw(), "a forged Domain word");
-    let write_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::WRITE, bd).unwrap();
+    let write_only: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::WRITE, bd).unwrap();
     assert_eq!(wait_on(write_only.raw().as_raw()).0, errno(Status::CapPerms), "a wait needs READ");
     let mut out = SyscallOut::new();
     let rc = sys_invoke(u64::from(hb.as_raw()), INVOKE_REGS | u64::from(DOMAIN_WAIT), 0, u64::from(b), 0, 0, &mut out);
@@ -521,7 +521,7 @@ fn a_give_up_names_the_dead_childs_domain_by_its_handle() {
     };
     assert_eq!(give_up(u64::from(b)).1, None, "B's task id");
     assert_eq!(give_up(u64::from(CapHandle::pack(ty::DOMAIN, 1, 900).as_raw())).1, None, "a forged word");
-    let read_only: Cap<DomainTarget> = azos_ipc::cap_store::grant(me, CapPerms::READ, bd).unwrap();
+    let read_only: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::READ, bd).unwrap();
     assert_eq!(give_up(u64::from(read_only.raw().as_raw())), (errno(Status::CapPerms), None), "READ gives nothing up");
     assert!(domain::leave(bd), "B ended");
     assert_eq!(give_up(u64::from(hb.as_raw())), (crate::ushell::REACHED, Some((me, bd))), "B's Domain, by the handle");
