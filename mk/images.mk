@@ -274,10 +274,11 @@ $(OUT_BUILD)/disk-envelope.img $(OUT_BUILD)/disk-companionlies.img \
 # (through COMPMGR.ELF, the component manager, which carries the rows since
 # the kernel stopped starting them), so this is the one gate disk that starts
 # BUZZDRV.ELF and INADRV.ELF; no other scenario gains their tasks.
-$(OUT_BUILD)/disk-drv.img: $(OUT_BUILD)/disk-drvbase.img $(BUZZ_DRV_ELF) $(INA_DRV_ELF) $(RNG_DRV_ELF) $(RTC_DRV_ELF) $(COMPMGR_ELF)
+$(OUT_BUILD)/disk-drv.img: $(OUT_BUILD)/disk-drvbase.img $(BUZZ_DRV_ELF) $(INA_DRV_ELF) $(RNG_DRV_ELF) $(RTC_DRV_ELF) $(COMPMGR_ELF) $(INA219_AZ_RV64)
 	cp $(OUT_BUILD)/disk-drvbase.img $@
 	mcopy -i $@ $(BUZZ_DRV_ELF) ::BUZZDRV.ELF
 	mcopy -i $@ $(INA_DRV_ELF) ::INADRV.ELF
+	$(if $(INA219_AZ_RV64),mcopy -i $@ $(INA219_AZ_RV64) ::INA219.AZ)
 	mcopy -i $@ $(RNG_DRV_ELF) ::RNGDRV.ELF
 	mcopy -i $@ $(RTC_DRV_ELF) ::RTCDRV.ELF
 	mcopy -i $@ $(COMPMGR_ELF) ::COMPMGR.ELF
@@ -580,10 +581,11 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(OUT_BUILD)/disk-aarc
 	@echo "[DISK] aarch64 FAT32 image: $@ (autorun=$(AUTORUN_ELF_AARCH64))"
 
 # See `build/disk-drv.img`.
-$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drv.img: $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(BUZZ_DRV_ELF_AARCH64) $(INA_DRV_ELF_AARCH64) $(RNG_DRV_ELF_AARCH64) $(RTC_DRV_ELF_AARCH64) $(COMPMGR_ELF_AARCH64)
+$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drv.img: $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(BUZZ_DRV_ELF_AARCH64) $(INA_DRV_ELF_AARCH64) $(RNG_DRV_ELF_AARCH64) $(RTC_DRV_ELF_AARCH64) $(COMPMGR_ELF_AARCH64) $(INA219_AZ_AARCH64)
 	cp $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $@
 	mcopy -i $@ $(BUZZ_DRV_ELF_AARCH64) ::BUZZDRV.ELF
 	mcopy -i $@ $(INA_DRV_ELF_AARCH64) ::INADRV.ELF
+	$(if $(INA219_AZ_AARCH64),mcopy -i $@ $(INA219_AZ_AARCH64) ::INA219.AZ)
 	mcopy -i $@ $(RNG_DRV_ELF_AARCH64) ::RNGDRV.ELF
 	mcopy -i $@ $(RTC_DRV_ELF_AARCH64) ::RTCDRV.ELF
 	mcopy -i $@ $(COMPMGR_ELF_AARCH64) ::COMPMGR.ELF
@@ -1000,7 +1002,7 @@ $(OUT_BUILD)/disk-x86_64-vsbench.img: AUTORUN_ELF_X86_64 := /fat/VSBENCH.ELF
 $(OUT_BUILD)/disk-x86_64.img $(OUT_BUILD)/disk-x86_64-abitest.img $(OUT_BUILD)/disk-x86_64-ipctest.img $(OUT_BUILD)/disk-x86_64-vsbench.img \
 $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_BUILD)/disk-x86_64-captest.img $(OUT_BUILD)/disk-x86_64-latbench.img $(OUT_BUILD)/disk-x86_64-sdktestbase.img: \
 		$(IMAGE_ELF_PATHS_X86_64) $(OUT_BUILD)/policy.gguf $(OUT_BUILD)/policy.sig $(OUT_BUILD)/behavior.mbl \
-		tools/keys/test_priv.bin $(CONFIG_SIG_TOOLS)
+		tools/keys/test_priv.bin $(CONFIG_SIG_TOOLS) $(INA219_AZ_X86_64)
 	@mkdir -p $(OUT_BUILD)
 	dd if=/dev/zero of=$@ bs=1M count=32
 	dd if=/dev/zero of=$@ bs=512 count=8 seek=65536 conv=notrunc
@@ -1024,6 +1026,7 @@ $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_BUILD)/disk-x86_64-captest.img $(OUT_
 	mcopy -i $@ $(GPIO_DRV_ELF_X86_64) ::GPIODRV.ELF
 	mcopy -i $@ $(BUZZ_DRV_ELF_X86_64) ::BUZZDRV.ELF
 	mcopy -i $@ $(INA_DRV_ELF_X86_64) ::INADRV.ELF
+	$(if $(INA219_AZ_X86_64),mcopy -i $@ $(INA219_AZ_X86_64) ::INA219.AZ)
 	mcopy -i $@ $(RNG_DRV_ELF_X86_64) ::RNGDRV.ELF
 	mcopy -i $@ $(MLSRV_ELF_X86_64) ::MLSRV.ELF
 	mmd -i $@ ::PKG
