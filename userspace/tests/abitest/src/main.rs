@@ -785,7 +785,7 @@ fn check_endpoint_exchange() {
         return;
     }
 
-    let srv = sys::spawn_ex(sys::cstr!(b"/fat/EPSRV.ELF"), None);
+    let srv = spawn_under(b"EPSRV.ELF", sys::cstr!(b"/fat/EPSRV.ELF"));
     expect_pos(b"spawn_ex(/fat/EPSRV.ELF) returns the server TID", srv);
     if srv <= 0 {
         return;
@@ -796,7 +796,7 @@ fn check_endpoint_exchange() {
     // spawned is alive until it has served the call below. A second spawn of
     // the same image now must be refused (`-1`, not `Denied`: the image is
     // bound, its row is full). The kernel prints the refusal with its count.
-    let again = sys::spawn_ex(sys::cstr!(b"/fat/EPSRV.ELF"), None);
+    let again = spawn_under(b"EPSRV.ELF", sys::cstr!(b"/fat/EPSRV.ELF"));
     report(
         b"spawn_ex(/fat/EPSRV.ELF) again while it lives -> refused (row instances = 1)",
         again < 0 && again != E_ACCES,
@@ -3221,12 +3221,21 @@ fn check_entropy_read() {
 /// the native entries' IPC branch (Chain E cut 7), so this is that branch's
 /// filter check on every ISA.
 ///
+/// `spawn_ex` of `path` under this row's launch grant on image `grant` (the
+/// grant the bytes are checked against, whatever the path names).
+fn spawn_under(grant: &[u8], path: &[u8]) -> isize {
+    match sys::caps::launch(grant) {
+        Ok(l) => sys::spawn_ex(l, path, None),
+        Err(e) => e.word(),
+    }
+}
+
 /// CONFIG.INI is a file the image carries that no profile is bound to, so
 /// spawning it is refused with `Denied` rather than loaded and rejected as a
 /// bad ELF. A missing path fails on the read, with something other than
 /// `Denied`.
 fn check_spawn() {
-    let child = sys::spawn_ex(sys::cstr!(b"/fat/UHELLO.ELF"), None);
+    let child = spawn_under(b"UHELLO.ELF", sys::cstr!(b"/fat/UHELLO.ELF"));
     expect_pos(b"spawn_ex(/fat/UHELLO.ELF) returns the child TID", child);
     if child > 0 {
         let mut status: i32 = -12345;
@@ -3252,7 +3261,7 @@ fn check_spawn() {
 
     expect_eq(
         b"spawn_ex(/fat/CONFIG.INI, no image profile) -> EACCES",
-        sys::spawn_ex(sys::cstr!(b"/fat/CONFIG.INI"), None),
+        spawn_under(b"ABICHILD.ELF", sys::cstr!(b"/fat/CONFIG.INI")),
         E_ACCES,
     );
     // HELLO.ELF IS bound to an image profile, and
@@ -3261,14 +3270,14 @@ fn check_spawn() {
     // row`). A bound image is refused with Denied on no other path.
     expect_eq(
         b"spawn_ex(/fat/HELLO.ELF, bound but no topology row) -> EACCES",
-        sys::spawn_ex(sys::cstr!(b"/fat/HELLO.ELF"), None),
+        spawn_under(b"ABICHILD.ELF", sys::cstr!(b"/fat/HELLO.ELF")),
         E_ACCES,
     );
-    let rc = sys::spawn_ex(sys::cstr!(b"/no/such/binary"), None);
+    let rc = spawn_under(b"ABICHILD.ELF", sys::cstr!(b"/no/such/binary"));
     report(b"spawn_ex(missing path) -> negative, not EACCES", rc < 0 && rc != E_ACCES, rc);
     expect_eq(
         b"spawn_ex(unterminated) -> E_INVAL from libsys",
-        sys::spawn_ex(b"/fat/UHELLO.ELF", None),
+        spawn_under(b"UHELLO.ELF", b"/fat/UHELLO.ELF"),
         sys::E_INVAL,
     );
 }
@@ -3312,21 +3321,35 @@ fn check_user_shell_calls_refuse() {
     expect_eq(b"stop(reason=0) -> EINVAL", issue_nr4(9, 1, 1, 0, 0), INVALID);
     expect_eq(b"stop(a reason above the table) -> EINVAL",
               issue_nr4(9, 1, 1, u64::from(sys::StopReason::LAST) + 1, 0), INVALID);
-    // 608: a request block of an unknown version, and an image this task holds
-    // no launch grant for.
+    // 608: the launch grant comes first, as a handle (`a0`): none, or the
+    // grant of another image, is refused; with the grant of its own image a
+    // request block of an unknown major is refused next.
     let mut req = [0u8; core::mem::size_of::<sys::SpawnReq>()];
     let mut other = sys::SPAWN_REQ_VERSION;
     other.major += 1;
     req[..8].copy_from_slice(&other.to_word().to_le_bytes());
     let path = sys::cstr!(b"/fat/REFLEX.ELF");
+    let child = sys::cstr!(b"/fat/ABICHILD.ELF");
+    let own = sys::caps::launch(b"ABICHILD.ELF").map_or(0, |l| u64::from(l.raw()));
+    expect_true(b"launch(ABICHILD.ELF) -> this row's grant", own != 0);
     expect_eq(
-        b"spawn_ex(an unknown request version) -> EINVAL",
-        issue_nr4(5, path.as_ptr() as u64, req.as_ptr() as u64, 0, 0),
+        b"launch(REFLEX.ELF) -> NotFound: the row grants none",
+        sys::caps::launch(b"REFLEX.ELF").map_or_else(|e| e.word(), |l| l.raw() as isize),
+        -(sys::Status::NotFound as isize),
+    );
+    expect_eq(
+        b"spawn_ex(no handle) -> CapStale",
+        issue_nr4(5, 0, 0, child.as_ptr() as u64, 0),
+        -(sys::Status::CapStale as isize),
+    );
+    expect_eq(
+        b"spawn_ex(an unknown request major) -> EINVAL",
+        issue_nr4(5, own, req.as_ptr() as u64, child.as_ptr() as u64, 0),
         INVALID,
     );
     expect_eq(
-        b"spawn_ex(REFLEX.ELF, no launch grant) -> EACCES",
-        issue_nr4(5, path.as_ptr() as u64, 0, 0, 0),
+        b"spawn_ex(REFLEX.ELF under the ABICHILD.ELF grant) -> EACCES",
+        issue_nr4(5, own, 0, path.as_ptr() as u64, 0),
         E_ACCES,
     );
 }

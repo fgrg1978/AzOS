@@ -621,7 +621,10 @@ impl Runner for Spawner {
             flags |= azos_abi::ushell::SPAWN_F_USER;
         }
         let mut r = rb.finish(flags);
-        let tid = sys::spawn_ex(&image[..il + 1], Some(&mut r));
+        let tid = match sys::domain::launch_for(&image[..il]) {
+            Ok(launch) => sys::spawn_ex(launch, &image[..il + 1], Some(&mut r)),
+            Err(e) => e.word(),
+        };
         if tid <= 0 {
             if user_session {
                 // The grant is spent only once the spawn gets that far.

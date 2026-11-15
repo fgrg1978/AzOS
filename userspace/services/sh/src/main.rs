@@ -1146,7 +1146,10 @@ impl Shell {
             let mut r = rb.finish(
                 sys::SPAWN_F_DIE_WITH_PARENT | sys::SPAWN_F_DOMAIN_CAP | if console_in { sys::SPAWN_F_CONSOLE_IN } else { 0 },
             );
-            let tid = sys::spawn_ex(&image[..il + 1], Some(&mut r));
+            let tid = match sys::domain::launch_for(&image[..il]) {
+                Ok(launch) => sys::spawn_ex(launch, &image[..il + 1], Some(&mut r)),
+                Err(e) => e.word(),
+            };
             if tid <= 0 {
                 spawn_error(name, tid);
                 failure = match tid {

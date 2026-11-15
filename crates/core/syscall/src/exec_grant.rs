@@ -7,6 +7,13 @@
 //! whether the caller holds `EXEC` on a launch grant (`ty::LAUNCH`) for that
 //! image, or for the signed package that carries it. The path the caller typed
 //! is never consulted. Every answer, admitted or refused, is one
+//! to load to an image (`azos_sched::seccomp::image_for_digest`) and ask here
+//! whether the launch grant (`ty::LAUNCH`, `EXEC`) the exec names covers that
+//! image, or the signed package that carries it. The native caller names it by
+//! handle ([`launch_grant`]); the Linux `execve`, whose ABI has no handle, by
+//! the grant its task holds on the image ([`held_grant`]). Both then take the
+//! one decision, [`decide`]. The path the caller typed is never consulted.
+//! Every answer, admitted or refused, is one
 //! [`Rule::ExecGrant`] record: the digest prefix, the [`Basis`] that decided
 //! and the [`Site`]. A program of a package below its security floor
 //! (`azos_caps::seccomp::package_below_floor`, set by the boot-time apply when
@@ -15,8 +22,12 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use azos_abi::cap::{ty, CapPerms};
+use azos_abi::cap::{ty, CapHandle, CapPerms};
+use azos_abi::invoke::CLASS_CTL;
 use azos_decision::{Rule, Verdict};
+use azos_ipc::cap::{targets, Cap, CapError};
+
+use crate::invoke::{class_op, errno_cap};
 
 /// Where the exec was asked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,7 +53,8 @@ pub enum Basis {
     Package = 2,
     /// Admitted: an `execve` into the image of the caller's own row.
     OwnRow = 3,
-    /// Refused: no launch grant on the image or on its package.
+    /// Refused: the grant the exec names (or, for an `execve`, any the task
+    /// holds) is on neither the image nor its package.
     NoGrant = 4,
     /// Refused: the bytes are bound to no image.
     Unbound = 5,
@@ -92,19 +104,80 @@ fn holds(tid: u32, resource: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// The launch grant `raw` names in task `tid`'s table: its resource, or the
+/// typed refusal of a word that is no `Cap<Launch>` with `EXEC` (`CapStale`
+/// for 0, a word past 32 bits or a handle the task does not hold, `CapKind`,
+/// `CapPerms`). Canary `spawn-launch-unchecked-canary`: the word is not
+/// resolved, and any word passes.
+pub fn launch_grant(tid: u32, raw: u64) -> Result<u32, i64> {
+    if cfg!(feature = "spawn-launch-unchecked-canary") {
+        return Ok(u32::MAX);
+    }
+    let r = match u32::try_from(raw) {
+        Ok(w) => {
+            let cap: Cap<targets::Launch> = Cap::from_raw(CapHandle::from_raw(w));
+            azos_ipc::cap_store::read_table(tid, |t| t.get_op(cap, CapPerms::EXEC, class_op(ty::LAUNCH, CLASS_CTL)))
+                .unwrap_or(Err(CapError::Stale))
+        }
+        Err(_) => Err(CapError::Stale),
+    };
+    r.map_err(|e| {
+        crate::handlers::note_typed_denial_for(tid, ty::LAUNCH, e);
+        errno_cap(e)
+    })
+}
+
 /// The grant task `tid` holds that covers `image`, whose bytes hash to
-/// `digest`.
-pub fn grant_for(tid: u32, image: &str, digest: &[u8; 32]) -> Option<Basis> {
-    if SKIP_CHECK.load(Ordering::Relaxed) {
+/// `digest`: on the image, else on its package. What the Linux `execve`
+/// names, having no handle to name one by.
+pub fn held_grant(tid: u32, image: &str, digest: &[u8; 32]) -> Option<u32> {
+    let on_image = azos_ipc::launch_cap::launch_resource_of(image.as_bytes()).filter(|&r| holds(tid, r));
+    on_image.or_else(|| {
+        azos_sched::seccomp::package_of_digest(digest)
+            .and_then(|id| azos_ipc::launch_cap::package_resource_of(&id))
+            .filter(|&r| holds(tid, r))
+    })
+}
+
+/// What grant `grant` admits of `image`, whose bytes hash to `digest`.
+/// Canary `spawn-launch-any-grant-canary`: any grant admits any image.
+fn covers(grant: u32, image: &str, digest: &[u8; 32]) -> Option<Basis> {
+    if cfg!(feature = "spawn-launch-any-grant-canary") {
         return Some(Basis::Image);
     }
-    if azos_ipc::launch_cap::launch_resource_of(image.as_bytes()).is_some_and(|r| holds(tid, r)) {
+    if azos_ipc::launch_cap::launch_resource_of(image.as_bytes()) == Some(grant) {
         return Some(Basis::Image);
     }
     azos_caps::seccomp::package_of_digest(digest)
         .and_then(|id| azos_ipc::launch_cap::package_resource_of(&id))
-        .filter(|&r| holds(tid, r))
+        .filter(|&r| r == grant)
         .map(|_| Basis::Package)
+}
+
+/// `SYS_CAP_INFO` with `CAP_INFO_LAUNCH`: the caller's handle on the launch
+/// grant of the target named at `name_ptr` (`len` bytes: an image name, or
+/// `pkg.` and a package id; `launch_name::parse`). `NotFound` when it holds
+/// none, `Invalid` for a spelling that names no target, `Fault`.
+pub fn sys_lookup(name_ptr: u64, len: u64) -> i64 {
+    use azos_abi::cap::launch_name::{parse, Target, TARGET_MAX};
+    use azos_abi::error::Status;
+    if len == 0 || len > TARGET_MAX as u64 {
+        return Status::Invalid.to_syscall_ret();
+    }
+    let mut buf = [0u8; TARGET_MAX];
+    let name = &mut buf[..len as usize];
+    if azos_sched::UserSlice::<u8>::new(name_ptr, name.len()).read_into(name).is_err() {
+        return Status::Fault.to_syscall_ret();
+    }
+    let resource = match parse(name) {
+        Some(Target::Image(image)) => azos_ipc::launch_cap::launch_resource_of(image),
+        Some(Target::Package(id)) => azos_ipc::launch_cap::package_resource_of(&id),
+        None => return Status::Invalid.to_syscall_ret(),
+    };
+    match resource {
+        Some(r) => crate::handlers::cap_lookup_in_own_table(ty::LAUNCH, r),
+        None => Status::NotFound.to_syscall_ret(),
+    }
 }
 
 /// The topology row (1-based, 0 for none) of the image whose bytes hash to
@@ -198,11 +271,13 @@ pub fn floor_check(tid: u32, site: Site, digest: &[u8; 32]) -> Result<(), Refuse
     Ok(())
 }
 
-/// The check and the record: `Ok` with the basis that admits `tid`'s exec of
-/// `image`, `Err` with the refusal.
-pub fn decide(tid: u32, site: Site, image: &str, digest: &[u8; 32]) -> Result<Basis, Refused> {
+/// The check and the record: `Ok` with the basis on which the grant `grant`
+/// (`None`: the exec names none) admits `tid`'s exec of `image`, `Err` with
+/// the refusal.
+pub fn decide(tid: u32, site: Site, grant: Option<u32>, image: &str, digest: &[u8; 32]) -> Result<Basis, Refused> {
     floor_check(tid, site, digest)?;
-    match grant_for(tid, image, digest) {
+    let basis = if SKIP_CHECK.load(Ordering::Relaxed) { Some(Basis::Image) } else { grant.and_then(|g| covers(g, image, digest)) };
+    match basis {
         Some(basis) => {
             record(tid, site, basis, digest);
             Ok(basis)

@@ -7,7 +7,7 @@
 //! and the contiguous block its capabilities map, a spawn under a launch
 //! capability, and a task refused by the PMP.
 
-use azos_abi::syscall_nr::{CAP_INFO_LOOKUP, SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_IPC_CALL, SYS_IPC_REPLY, SYS_SPAWN_EX};
+use azos_abi::syscall_nr::{CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_IPC_CALL, SYS_IPC_REPLY, SYS_SPAWN_EX};
 use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_UPTIME};
 use azos_micro::kernel::{StartInfo, REGION_CONTIG, REGION_PHYS};
 
@@ -127,14 +127,18 @@ pub extern "C" fn main(_region: usize, info: usize) -> ! {
         None => check(b"micro: contiguous block holds a pattern", false, -1),
     }
 
-    // Spawn under the launch capabilities of the row: one task that works,
-    // one that is refused by the PMP. A name no capability covers is refused.
-    let rc = sys::syscall(SYS_SPAWN_EX, [b"SPAWNEE.ELF\0".as_ptr() as usize, 0, 0, 0, 0, 0]);
+    // Spawn under the launch capabilities of the row, named by handle: one
+    // task that works, one that is refused by the PMP. A row no capability
+    // covers has no handle to name, and a spawn naming none is refused.
+    let launch = |name: &[u8]| sys::syscall(SYS_CAP_INFO, [name.as_ptr() as usize, CAP_INFO_LAUNCH as usize, name.len(), 0, 0, 0]);
+    let rc = sys::syscall(SYS_SPAWN_EX, [launch(b"SPAWNEE.ELF").max(0) as usize, 0, 0, 0, 0, 0]);
     check(b"micro: spawn_ex(SPAWNEE.ELF) [launch granted]", rc > 0, rc);
-    let rc = sys::syscall(SYS_SPAWN_EX, [b"FAULTER.ELF\0".as_ptr() as usize, 0, 0, 0, 0, 0]);
+    let rc = sys::syscall(SYS_SPAWN_EX, [launch(b"FAULTER.ELF").max(0) as usize, 0, 0, 0, 0, 0]);
     check(b"micro: spawn_ex(FAULTER.ELF) [launch granted]", rc > 0, rc);
-    let rc = sys::syscall(SYS_SPAWN_EX, [b"ECHO.ELF\0".as_ptr() as usize, 0, 0, 0, 0, 0]);
-    check(b"micro: spawn_ex(ECHO.ELF) [no launch grant] -> -EACCES", rc == -(azos_abi::error::Status::Denied as isize), rc);
+    let rc = launch(b"ECHO.ELF");
+    check(b"micro: launch(ECHO.ELF) [no launch grant] -> NotFound", rc == -(azos_abi::error::Status::NotFound as isize), rc);
+    let rc = sys::syscall(SYS_SPAWN_EX, [0, 0, 0, 0, 0, 0]);
+    check(b"micro: spawn_ex(no handle) -> CapStale", rc == -(azos_abi::error::Status::CapStale as isize), rc);
     sys::sleep(50);
 
     let failed = run.failures;

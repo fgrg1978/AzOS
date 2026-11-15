@@ -196,7 +196,7 @@ mod tests {
     use super::*;
     use azos_abi::error::Status;
     use azos_abi::call_error::{DomainError, FsError, IoError, MemError, SchedError, SleepError, SpawnError, StopError, TableError, WaitError};
-    use azos_abi::cap::{targets, Cap, CapHandle, CapPerms, CapTarget, CapError};
+    use azos_abi::cap::{targets, Cap, CapHandle, CapPerms, CapRef, CapTarget, CapError};
     use azos_abi::invoke::{DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_WAIT};
     use azos_abi::syscall_nr::*;
     use azos_abi::ushell::{KILL_FORCE, KILL_REQUEST, KILL_SUBTREE};
@@ -235,7 +235,7 @@ mod tests {
         kernel(&[7]);
         set(|k| k.domain_cap = dom);
         let mut req = SpawnReq { version: azos_abi::ushell::SPAWN_REQ_VERSION, ..SpawnReq::default() };
-        let child = domain::spawn(b"/fat/CAT.ELF\0", Some(&mut req)).expect("spawned");
+        let child = domain::spawn(grant(), b"/fat/CAT.ELF\0", Some(&mut req)).expect("spawned");
         assert_eq!(child.id, 7);
         let task = child.task.expect("a Domain handle");
         assert_eq!(task.raw(), dom, "the handle the kernel wrote, not the call's value");
@@ -244,6 +244,29 @@ mod tests {
         let c = calls();
         assert_eq!(c.len(), 1, "one trap");
         assert_eq!(c[0].0, SYS_SPAWN_EX);
+        assert_eq!(c[0].1[0], u64::from(grant().raw()), "the launch grant is the first word");
+        // SAFETY: the third word is the path the wrapper passed, 13 bytes.
+        let path = unsafe { core::slice::from_raw_parts(c[0].1[2] as *const u8, 13) };
+        assert_eq!(path, b"/fat/CAT.ELF\0", "the path is the third");
+    }
+
+    fn grant() -> CapRef<'static, targets::Launch> {
+        CapRef::from_raw(word::<targets::Launch>(6)).unwrap()
+    }
+
+    /// **A launch grant is found by the name of the file it starts**: the last
+    /// component of the path, its NUL dropped; a grant the caller does not hold
+    /// is `NoGrant`, as the spawn answers it.
+    #[test]
+    fn launch_for_names_the_file() {
+        let w = word::<targets::Launch>(3);
+        kernel(&[w as isize, -(Status::NotFound as isize)]);
+        assert_eq!(domain::launch_for(b"/fat/TOOLBOX.ELF\0").map(|l| l.raw()), Ok(w));
+        assert_eq!(domain::launch_for(b"SH.ELF").err(), Some(SpawnError::NoGrant));
+        let c = calls();
+        assert_eq!((c[0].0, c[0].1[1], c[0].1[2]), (SYS_CAP_INFO, CAP_INFO_LAUNCH, 11), "TOOLBOX.ELF, no slash, no NUL");
+        assert_eq!(c[1].1[2], 6, "a bare name is its own");
+        assert!(closed().is_empty(), "a looked-up grant is never closed");
     }
 
     /// No request is a request of no arguments: the handle is still asked
@@ -253,17 +276,17 @@ mod tests {
     fn a_spawn_without_a_request_or_a_handle() {
         kernel(&[9]);
         set(|k| k.domain_cap = word::<targets::Domain>(2));
-        let child = domain::spawn(b"/fat/HELLO.ELF\0", None).expect("spawned");
+        let child = domain::spawn(grant(), b"/fat/HELLO.ELF\0", None).expect("spawned");
         assert_eq!(child.task.as_ref().map(|t| t.raw()), Some(word::<targets::Domain>(2)));
         drop(child);
         assert_eq!(closed(), vec![word::<targets::Domain>(2)], "the dropped child closes its handle once");
         kernel(&[9]);
-        let child = domain::spawn(b"/fat/HELLO.ELF\0", None).expect("spawned");
+        let child = domain::spawn(grant(), b"/fat/HELLO.ELF\0", None).expect("spawned");
         assert!(child.task.is_none(), "no handle written: none held");
         drop(child);
         assert!(closed().is_empty(), "nothing to close");
         kernel(&[]);
-        assert_eq!(domain::spawn(b"/fat/HELLO.ELF", None).err(), Some(SpawnError::Invalid));
+        assert_eq!(domain::spawn(grant(), b"/fat/HELLO.ELF", None).err(), Some(SpawnError::Invalid));
         assert!(calls().is_empty(), "refused before the trap");
     }
 
@@ -271,7 +294,7 @@ mod tests {
     fn a_refused_spawn_decodes_to_its_family() {
         for (w, e) in [(-1, SpawnError::Refused), (-(Status::Denied as isize), SpawnError::NoGrant), (-(Status::Busy as isize), SpawnError::Busy), (-(Status::TableFull as isize), SpawnError::Cap(CapError::NoSpace))] {
             kernel(&[w]);
-            assert_eq!(domain::spawn(b"/fat/X.ELF\0", None).err(), Some(e), "word {w}");
+            assert_eq!(domain::spawn(grant(), b"/fat/X.ELF\0", None).err(), Some(e), "word {w}");
         }
         assert!(closed().is_empty(), "a refused spawn holds nothing");
     }

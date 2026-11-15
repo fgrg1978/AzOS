@@ -372,7 +372,10 @@ impl Native for Sys {
             req.moves[n] = Move::console();
             req.nmoves += 1;
         }
-        let tid = sys::spawn_ex(img.path, Some(&mut req));
+        let tid = match sys::domain::launch_for(img.path) {
+            Ok(launch) => sys::spawn_ex(launch, img.path, Some(&mut req)),
+            Err(e) => e.word(),
+        };
         if tid > 0 && req.domain_cap != 0 && !hold_child(tid as u32, req.domain_cap) {
             let _ = sys::close_typed(req.domain_cap);
         }

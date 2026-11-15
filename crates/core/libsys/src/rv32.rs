@@ -291,7 +291,3 @@ pub(crate) fn invoke_desc(handle: u32, op: u16, desc: &mut azos_abi::ipc_msg::Ms
     let d = desc as *mut azos_abi::ipc_msg::MsgDesc as usize;
     syscall(SYS_INVOKE, [handle as usize, op as usize, d, 0, 0, 0])
 }
-
-pub(crate) fn has_nul(s: &[u8]) -> bool {
-    s.contains(&0)
-}

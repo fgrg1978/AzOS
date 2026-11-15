@@ -323,7 +323,8 @@ pub(crate) unsafe fn spawn(
         req.nmoves += 1;
     }
 
-    let tid = check(azos_libsys::spawn_ex(&image, Some(&mut req)))?;
+    let launch = azos_libsys::domain::launch_for(&image).map_err(|e| errno_of(e.word()))?;
+    let tid = check(azos_libsys::spawn_ex(launch, &image, Some(&mut req)))?;
     // The child's Domain handle is what `kill` stops it with (0: a build
     // with no Domain handles, where nothing can).
     if req.domain_cap != 0 {

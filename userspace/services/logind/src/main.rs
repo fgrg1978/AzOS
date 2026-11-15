@@ -111,7 +111,8 @@ impl Kernel for Sys {
             ..SpawnReq::default()
         };
         req.moves[0] = Move::console();
-        match sys::domain::spawn(SHELL, Some(&mut req)) {
+        let launch = sys::domain::launch_for(SHELL).map_err(|e| -(e.code() as isize))?;
+        match sys::domain::spawn(launch, SHELL, Some(&mut req)) {
             Ok(shell) => {
                 let id = shell.id;
                 self.session = Some(shell);

@@ -2865,7 +2865,10 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
         return Err(neg(le::EACCES));
     }
     let verdict = if cross {
-        crate::exec_grant::decide(me, crate::exec_grant::Site::Execve, profile.image, &img.digest).map(|_| ())
+        // The Linux ABI names no grant: the personality names the one the task
+        // holds on the image, and the exec takes the native decision on it.
+        let grant = crate::exec_grant::held_grant(me, profile.image, &img.digest);
+        crate::exec_grant::decide(me, crate::exec_grant::Site::Execve, grant, profile.image, &img.digest).map(|_| ())
     } else {
         // An exec into the caller's own image needs no grant, and still not a
         // program of a package below its security floor.

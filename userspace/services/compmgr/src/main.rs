@@ -302,7 +302,8 @@ impl Host for Kernel {
                 request::argv_block(image, args, &mut argv).ok_or(-(sys::Status::Invalid as i32))?;
             (req.argv_ptr, req.argv_bytes, req.argc) = (argv.as_ptr() as u64, bytes, argc);
         }
-        match sys::domain::spawn(&path[..n + 1], Some(&mut req)) {
+        let launch = sys::domain::launch_for(image).map_err(|e| -i32::from(e.code()))?;
+        match sys::domain::spawn(launch, &path[..n + 1], Some(&mut req)) {
             Ok(child) => {
                 self.hold(child.id, image, child.task);
                 Ok(child.id)

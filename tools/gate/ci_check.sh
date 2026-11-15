@@ -13273,6 +13273,14 @@ host_job host_canary_row "version: ring page of another major canary" libsys-tes
 host_job host_canary_row "version: newer ring page refused canary" libsys-tests version-exact-canary a_newer_ring_page_is_read
 host_job host_canary_row "version: kernel takes another major canary" syscall-tests version-major-ignored-canary a_descriptor_must_be_readable_well_formed_and_carry_no_capability
 host_job host_canary_row "version: kernel refuses a newer minor canary" syscall-tests version-exact-canary a_descriptor_must_be_readable_well_formed_and_carry_no_capability
+# The launch authority is a Cap<Launch> handle (SYS_SPAWN_EX a0): only a launch grant with EXEC
+# resolves, and the grant a spawn names admits its own image or package only, whatever else the
+# caller holds; AzOS-micro starts the row its handle names. micro-tests read the micro kernel's
+# Kconfig, set in a subshell so no row after it inherits it.
+micro_canary_row() { (export KCONFIG_CONFIG="$AZOS_OUT/build/micro.config"; host_canary_row "$@"); }
+host_job host_canary_row "spawn: launch word not resolved canary" syscall-tests spawn-launch-unchecked-canary a_spawn_names_its_grant
+host_job host_canary_row "spawn: any grant any image canary" syscall-tests spawn-launch-any-grant-canary a_grant_names_one_image
+host_job micro_canary_row "micro: spawn by any held grant canary" micro-tests spawn-launch-unchecked-canary spawn_names_its_launch_handle
 host_job host_canary_row "linux-rt: a pipe call waits by its descriptor canary" linux-rt-tests canary-pipe-always-waits setfl_on_a_pipe_end_makes_its_calls_not_wait
 host_job host_canary_row "libsys: a placed anonymous map is exact canary" libsys-tests anon-exact-dropped-canary a_placed_anonymous_map_is_exact
 host_job host_canary_row "libsys: a place names / as its directory canary" libsys-tests place-root-unnamed-canary a_place_names_paths_beneath_its_directory
@@ -31381,9 +31389,9 @@ echo after-prod \$?" 150 \
     # would rebuild every crate twice per gate), booted with the shell volume.
     # Needs: no kernel console task (its line), the user shell answering, the
     # console's `pm suspend` absent from it (`command not found`), and the
-    # privileged tools REFUSED at `SYS_SPAWN_EX` — the lockdown shell row holds
-    # no launch grant on `POWER.ELF` nor on `FLIGHT.ELF` — with the
-    # refusal recorded. Forbidden: anything only the kernel console prints
+    # privileged tools refused — the lockdown shell row holds no launch grant
+    # on `POWER.ELF` nor on `FLIGHT.ELF`, so the shell has no `Cap<Launch>` to
+    # name in a `SYS_SPAWN_EX` and refuses each itself (`not permitted`). Forbidden: anything only the kernel console prints
     # (the recovery prompt, `user shell pending`; the row waits past
     # `SH_START_TIMEOUT_S` first), and any of the three having run.
     # Canaries (by hand, rv): the lockdown row with `SH_CAPS` (the
@@ -31432,8 +31440,8 @@ pm suspend
 power sched_hz 200
 power suspend" 150 \
             "[CONSOLE] lockdown: no kernel console task" "locked-ok" \
-            "holds no launch grant for FLIGHT.ELF (exec-grant record)" "sh: pm: command not found" \
-            "holds no launch grant for POWER.ELF (exec-grant record)" "not permitted"
+            "sh: flight: not permitted" "sh: pm: command not found" \
+            "sh: power: not permitted"
     done
 
     # ── prof: PMU overflow sampling (Kconfig PROFILER_PMU) ─────────────────

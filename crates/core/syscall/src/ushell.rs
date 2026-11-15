@@ -226,7 +226,14 @@ const CONSOLE_CWD: &[u8] = b"/fat";
 /// exit releases input, which is what tells the console mode it is gone); a
 /// native row claims input itself (`LOG_CONSOLE_WAIT`), and with arguments
 /// also gets the startup block carrying them and the console lent.
-pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
+pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
+    let me = azos_sched::current_task_tid();
+    // The authority first: a word that is no launch grant is refused before
+    // anything of the caller's is read.
+    let grant = match crate::exec_grant::launch_grant(me, launch) {
+        Ok(g) => g,
+        Err(e) => return e,
+    };
     if path_ptr == 0 {
         return err(Status::Fault);
     }
@@ -288,7 +295,6 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
     // handle once, a File descriptor, a Pipe end or a pipe's region (shared,
     // not moved), rights kept or lowered; or an endpoint call capability
     // (`crate::spawn_handoff`), whose row check waits for the child's row.
-    let me = azos_sched::current_task_tid();
     let console_args = {
         let hook = *CONSOLE_START_HOOK.lock();
         hook.and_then(|f| f(&path_buf[..path_len], me))
@@ -321,11 +327,11 @@ pub fn sys_spawn_ex(path_ptr: u64, req_ptr: u64) -> i64 {
     let rc = crate::spawn::spawn_path_ex(
         &path_buf[..path_len],
         &mut |image: &str, digest: &[u8; 32]| {
-            // The launch grant is checked against the image the BYTES are,
-            // not the path typed.
+            // The launch grant the caller named is checked against the
+            // image the BYTES are, not the path typed.
             // The refusal is the `exec-grant` record (under the console
             // lockdown this is how a privileged tool is refused).
-            let refused = match crate::exec_grant::decide(me, crate::exec_grant::Site::SpawnEx, image, digest) {
+            let refused = match crate::exec_grant::decide(me, crate::exec_grant::Site::SpawnEx, Some(grant), image, digest) {
                 Ok(_) => return true,
                 Err(r) => r,
             };

@@ -183,6 +183,10 @@ pkg-sec-floor = []
 # Host canary (syscall-tests exec_grant_tests), never in a real build: the exec
 # check does not look at the security floor of a package program.
 exec-floor-canary = []
+# Host canaries (syscall-tests exec_grant_tests), never in a real build: the
+# spawn's `Cap<Launch>` word is not resolved; any launch grant admits any image.
+spawn-launch-unchecked-canary = []
+spawn-launch-any-grant-canary = []
 # Canary: a forked Linux child is also granted `/fat` read-write,
 # which its row does not declare. The gate's fork row must fail with it.
 linux-abi-fork-canary = []

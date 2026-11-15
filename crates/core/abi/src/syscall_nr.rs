@@ -234,6 +234,10 @@ pub const SYSCALL_ABI_CANARY_A1: u64 = 0x0CA1_1EE5;
 ///     `a2` (a `CapType` raw value) that names resource `a3` (for a kernel-hosted
 ///     `Endpoint`: `host_key << 32 | badge`); `NotFound` if it holds none,
 ///     `Invalid` for a type that does not exist.
+///   * [`CAP_INFO_LAUNCH`]: the caller's `Cap<Launch>` on the target named at
+///     `a0` (`a2` bytes, `cap::launch_name::parse`: an image name or `pkg.`
+///     and a package id); `NotFound` if it holds none, `Invalid` for a
+///     spelling that names no target.
 ///   * [`CAP_INFO_QUERY`]: of the handle `a0`: the type raw value in bits 0..8 and
 ///     the rights (`CapPerms`, six bits) in bits 8..14 of the result; the badge in `a1` and the
 ///     expiry (absolute ns on the MONO clock, 0 none) in `a2` of the reply.
@@ -293,15 +297,25 @@ pub const CAP_INFO_QUERY: u64 = 2;
 /// Told apart by the endpoint, not by its rights or the row's order.
 pub const CAP_INFO_ENDPOINT: u64 = 3;
 
+/// [`SYS_CAP_INFO`] query: the caller's launch grant on the target NAMED at
+/// `a0`, `a2` its length (1 to `launch_name::TARGET_MAX` bytes). Returns the
+/// lowest-slot such handle, which [`SYS_SPAWN_EX`] takes; `NotFound` when the
+/// caller holds none, `Invalid` for a name that is no target, `Fault`.
+pub const CAP_INFO_LAUNCH: u64 = 4;
+
 
 // ── Domain and threads ────────────────────────────────────────────────
 
-/// `SYS_SPAWN_EX` — `a0 = path`, `a1 = *const SpawnReq` (0: no request). The
-/// native process creation call: it starts the image at the path under the
-/// seccomp profile bound to the image's SHA-256, with the capabilities of the
-/// topology row named after it (digest-bound profile, row, class, budget),
-/// and the caller must hold a `Cap<Launch>` with `EXEC` for the image the
-/// digest resolves to. A request block adds: argv, environment and a working
+/// `SYS_SPAWN_EX` — `a0` = a `Cap<Launch>` handle with `EXEC`, `a1 = *const
+/// SpawnReq` (0: no request), `a2` = the path of the image's bytes. The native
+/// process creation call: it starts the bytes at the path under the seccomp
+/// profile bound to their SHA-256, with the capabilities of the topology row
+/// named after the image (digest-bound profile, row, class, budget), when the
+/// grant `a0` names is on the image the digest resolves to or on the signed
+/// package that carries it. The grant is the authority and the record names
+/// its decision; the path only says where the bytes are. A caller finds its
+/// grants with [`CAP_INFO_LAUNCH`]. AzOS-micro starts the row the grant names:
+/// it has no path, and `a2` is 0. A request block adds: argv, environment and a working
 /// directory written into the child as a `StartupBlock` whose address the
 /// child receives in `a1` (`x1`) — not `a0`, which the spawn hand-off zeroes
 /// as fork's does; a lend list (at most 8 entries, one per `Role`) that
@@ -318,9 +332,10 @@ pub const CAP_INFO_ENDPOINT: u64 = 3;
 /// skipped when `MOVE_F_OFFER` is set); `SPAWN_F_DIE_WITH_PARENT`. The child
 /// reads a role by its name; only the Linux personality numbers them
 /// (`Role::linux_fd`). Returns the
-/// child's TID, or `Denied` (no profile, no row, no launch grant, a required
-/// endpoint the row does not receive),
-/// `CapKind`, `CapPerms`, `CapStale`, `TableFull`, `Invalid` (version,
+/// child's TID, or `CapStale`, `CapKind`, `CapPerms` for an `a0` that is no
+/// `Cap<Launch>` with `EXEC` (checked first, before anything is read),
+/// `Denied` (no profile, no row, a grant on another image, a required
+/// endpoint the row does not receive), `TableFull`, `Invalid` (version,
 /// limits, unknown flag, a role twice), `Fault`, `-1` for an unreadable
 /// path. Nothing moves unless the child is released: a spawn refused after
 /// the moves puts the descriptors back and destroys a handed endpoint copy

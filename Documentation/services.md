@@ -107,8 +107,8 @@ kernel starts no ring-3 row). It reads the signed topology's startable rows from
 volume is listed with `start` 0, a Linux class server's row only once the bus has bound a
 device of its class), starts each with `SYS_SPAWN_EX` in dependency order, supervises them, and
 writes one console line for every start, restart, clean end, give-up and refusal. Its row
-holds `EXEC` on each image it starts, because `SYS_SPAWN_EX` checks a launch grant on the
-image whoever the caller is (for a row an applied package brought, the boot adds that grant
+holds `EXEC` on each image it starts and names that grant by handle (`domain::launch_for` on the
+row's image), because `SYS_SPAWN_EX` takes a launch grant on the image whoever the caller is (for a row an applied package brought, the boot adds that grant
 to the manager's row once the package is admitted, and records it as a decision); a child holds what its own row grants: the manager lends it
 no handle or environment, only the console on descriptors 1 and 2 (`request.rs`), and a
 child dies with the manager. The kernel gives

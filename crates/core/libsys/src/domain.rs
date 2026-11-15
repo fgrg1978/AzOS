@@ -11,7 +11,7 @@ use azos_abi::call_error::{DomainError, SpawnError, WaitError};
 #[cfg(not(target_arch = "riscv32"))]
 use azos_abi::call_error::StopError;
 use azos_abi::exit_note::ExitNote;
-use azos_abi::cap::{targets::Domain, Cap, CapRef};
+use azos_abi::cap::{targets::{Domain, Launch}, Cap, CapRef};
 use azos_abi::invoke::{DOMAIN_EXIT_STATS, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_SUBREAPER, DOMAIN_WAIT};
 use azos_abi::syscall_nr::{SUBREAPER_CLEAR, SUBREAPER_GET, SUBREAPER_SET, SYS_SPAWN_EX};
 #[cfg(not(target_arch = "riscv32"))]
@@ -23,7 +23,9 @@ use azos_abi::{
     ushell::{StopReason, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION},
 };
 
-use super::{has_nul, invoke, syscall2};
+use super::{invoke, syscall3};
+#[cfg(not(target_arch = "riscv32"))]
+use super::has_nul;
 #[cfg(not(target_arch = "riscv32"))]
 use super::{syscall0, syscall5};
 
@@ -69,33 +71,44 @@ pub struct Spawned {
     pub id: u32,
 }
 
-/// Start the image at `path` (NUL-terminated) with `req` (arguments,
-/// environment, working directory, move list; `None`: none). The child's
-/// Domain handle is always asked for, so `req.flags` gains
+/// The launch grant on the image `path`'s last component names
+/// (`/fat/TOOLBOX.ELF`: `TOOLBOX.ELF`); `NoGrant` when the caller holds none.
+/// The kernel checks it against what the bytes are, not their name.
+pub fn launch_for(path: &[u8]) -> Result<CapRef<'static, Launch>, SpawnError> {
+    let path = path.split(|&b| b == 0).next().unwrap_or(path);
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+    match super::caps::launch(name) {
+        Ok(l) => Ok(l),
+        Err(azos_abi::call_error::TableError::NotFound) => Err(SpawnError::NoGrant),
+        Err(e) => Err(spawn_error(e.word())),
+    }
+}
+
+/// Start the bytes at `path` (NUL-terminated) under the launch grant `launch`
+/// with `req` (arguments, environment, working directory, move list; `None`:
+/// none). The child's Domain handle is always asked for, so `req.flags` gains
 /// `SPAWN_F_DOMAIN_CAP` and `req.domain_cap` is the kernel's to write.
-/// On riscv32 (AzOS-micro) there are no Domain handles: `req` goes as given
-/// (micro takes none) and `task` is `None`.
+/// On riscv32 (AzOS-micro) the grant names the row: `path` is not passed,
+/// `req` goes as given (micro takes none) and `task` is `None`.
 #[inline(always)]
-pub fn spawn(path: &[u8], req: Option<&mut SpawnReq>) -> Result<Spawned, SpawnError> {
+pub fn spawn(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut SpawnReq>) -> Result<Spawned, SpawnError> {
     #[cfg(target_arch = "riscv32")]
     {
-        if !has_nul(path) {
-            return Err(SpawnError::Invalid);
-        }
+        let _ = path;
         let block = req.map_or(0, |r| r as *mut SpawnReq as u64);
-        let r = unsafe { syscall2(SYS_SPAWN_EX, path.as_ptr() as u64, block) };
+        let r = unsafe { syscall3(SYS_SPAWN_EX, launch.raw() as u64, block, 0) };
         if r <= 0 {
             return Err(spawn_error(r));
         }
         return Ok(Spawned { task: None, id: r as u32 });
     }
     #[cfg(not(target_arch = "riscv32"))]
-    spawn_with_domain(path, req)
+    spawn_with_domain(launch, path, req)
 }
 
 #[cfg(not(target_arch = "riscv32"))]
 #[inline(always)]
-fn spawn_with_domain(path: &[u8], req: Option<&mut SpawnReq>) -> Result<Spawned, SpawnError> {
+fn spawn_with_domain(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut SpawnReq>) -> Result<Spawned, SpawnError> {
     if !has_nul(path) {
         return Err(SpawnError::Invalid);
     }
@@ -106,7 +119,7 @@ fn spawn_with_domain(path: &[u8], req: Option<&mut SpawnReq>) -> Result<Spawned,
     };
     req.flags |= SPAWN_F_DOMAIN_CAP;
     req.domain_cap = 0;
-    let r = unsafe { syscall2(SYS_SPAWN_EX, path.as_ptr() as u64, req as *mut SpawnReq as u64) };
+    let r = unsafe { syscall3(SYS_SPAWN_EX, launch.raw() as u64, req as *mut SpawnReq as u64, path.as_ptr() as u64) };
     if r <= 0 {
         return Err(spawn_error(r));
     }

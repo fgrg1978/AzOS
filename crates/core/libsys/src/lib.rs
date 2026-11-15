@@ -53,7 +53,7 @@ mod rv32;
 #[cfg(target_arch = "riscv32")]
 pub use rv32::*;
 #[cfg(target_arch = "riscv32")]
-use rv32::{has_nul, invoke_desc, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
+use rv32::{invoke_desc, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6};
 
 macro_rules! word64 {
     ($($item:item)*) => { $( #[cfg(not(target_arch = "riscv32"))] $item )* };
@@ -2380,18 +2380,19 @@ pub(crate) fn startup_roles() -> Option<&'static [RoleEntry; azos_abi::ushell::S
     proc_state().startup.as_ref().map(|b| &b.roles)
 }
 
-/// Start the image at `path` (`SYS_SPAWN_EX`). `req`: arguments,
+/// Start the bytes at `path` under the launch grant `launch`
+/// (`SYS_SPAWN_EX`). `req`: arguments,
 /// environment, working directory and move list, or `None` for none. The
 /// pointers in `req` must stay valid for the call. The block is in/out: with
 /// `SPAWN_F_DOMAIN_CAP` the kernel writes the child's Domain handle into
 /// `req.domain_cap` (the caller closes it with `close_typed` when it is done
 /// with the child). Returns the child's TID or a negative errno.
-pub fn spawn_ex(path: &[u8], req: Option<&mut SpawnReq>) -> isize {
+pub fn spawn_ex(launch: azos_abi::cap::CapRef<'_, azos_abi::cap::targets::Launch>, path: &[u8], req: Option<&mut SpawnReq>) -> isize {
     if !has_nul(path) {
         return E_INVAL;
     }
     let r = req.map_or(0, |r| r as *mut SpawnReq as u64);
-    unsafe { syscall2(SYS_SPAWN_EX, path.as_ptr() as u64, r) }
+    unsafe { syscall3(SYS_SPAWN_EX, launch.raw() as u64, r, path.as_ptr() as u64) }
 }
 
 /// Wait for console input or a child's exit (the console's `WAIT` op): bytes

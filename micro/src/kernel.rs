@@ -945,7 +945,7 @@ impl<'t> Kernel<'t> {
                 }
             }
             SYS_INVOKE => Some(self.sys_invoke(hw, s, a, now)),
-            SYS_CAP_INFO => Some(self.sys_cap_info(s, a[0], a[1], a[2], a[3])),
+            SYS_CAP_INFO => Some(self.sys_cap_info(hw, s, a[0], a[1], a[2], a[3])),
             SYS_CAP_CLOSE => Some(self.sys_close_typed(s, a[0])),
             // The register form only (`a1 == 0`; the accept's `a0 == 0`): this
             // kernel has no descriptor form.
@@ -960,7 +960,7 @@ impl<'t> Kernel<'t> {
                 Err(e) if e == OVER => Some(OVER),
                 Err(_) => Some(-(Status::NotOwner as isize)),
             },
-            SYS_SPAWN_EX => Some(self.sys_spawn_ex(hw, s, a[0], a[1])),
+            SYS_SPAWN_EX => Some(self.sys_spawn_ex(s, a[0], a[1], a[2])),
             _ => Some(-1),
         };
         if let Some(v) = ret {
@@ -1028,9 +1028,13 @@ impl<'t> Kernel<'t> {
         len as isize
     }
 
-    /// `SYS_CAP_INFO`, the lookup query only (`CAP_INFO_LOOKUP`): the other
-    /// queries read what this kernel's slots do not keep.
-    fn sys_cap_info(&mut self, s: usize, _handle: usize, query: usize, kind: usize, resource: usize) -> isize {
+    /// `SYS_CAP_INFO`, the lookup queries only (`CAP_INFO_LOOKUP`, and
+    /// `CAP_INFO_LAUNCH`: a launch grant by its image's name, `a0`/`a2`): the
+    /// other queries read what this kernel's slots do not keep.
+    fn sys_cap_info<H: Hw>(&mut self, hw: &mut H, s: usize, handle: usize, query: usize, kind: usize, resource: usize) -> isize {
+        if query as u64 == CAP_INFO_LAUNCH {
+            return self.launch_lookup(hw, s, handle, kind);
+        }
         if query as u64 != CAP_INFO_LOOKUP {
             return -(Status::Invalid as isize);
         }
@@ -1181,47 +1185,51 @@ impl<'t> Kernel<'t> {
 
     // ── spawn ───────────────────────────────────────────────────────────
 
-    /// `SYS_SPAWN_EX` with no `SpawnReq` (a1 = 0): a0 = the image's name (a
-    /// NUL-terminated string, `launch_name::is_valid`). The caller must hold a
-    /// launch capability with `EXEC` on the row; the first slot of the row
-    /// that is not running starts with the row's capabilities. Returns its
-    /// TID. Denied: no row, no capability, nothing free to start.
-    fn sys_spawn_ex<H: Hw>(&mut self, hw: &mut H, s: usize, path: usize, req: usize) -> isize {
-        if req != 0 {
+    /// `CAP_INFO_LAUNCH`: the caller's launch grant on the row named at
+    /// `ptr` (`len` bytes, `launch_name::is_valid`). `NotFound` for a name no
+    /// row has or a row the caller holds no grant on; `Invalid`, `Fault`.
+    fn launch_lookup<H: Hw>(&mut self, hw: &mut H, s: usize, ptr: usize, len: usize) -> isize {
+        if len == 0 || len > launch_name::MAX {
             return -(Status::Invalid as isize);
         }
-        let mut name = [0u8; launch_name::MAX + 1];
-        let mut n = 0;
-        while n < name.len() {
-            if !self.user_can_read(s, path.wrapping_add(n), 1) {
-                return -(Status::Fault as isize);
-            }
-            let mut b = [0u8; 1];
-            hw.read_user(path + n, &mut b);
-            if b[0] == 0 {
-                break;
-            }
-            name[n] = b[0];
-            n += 1;
+        if !self.user_can_read(s, ptr, len) {
+            return -(Status::Fault as isize);
         }
-        // No NUL within the longest name and its terminator.
-        if n == name.len() {
-            return -(Status::Invalid as isize);
-        }
-        let name = &name[..n];
+        let mut name = [0u8; launch_name::MAX];
+        hw.read_user(ptr, &mut name[..len]);
+        let name = &name[..len];
         if !launch_name::is_valid(name) {
             return -(Status::Invalid as isize);
         }
-        let topo = self.topo();
-        let Some(row) = topo.tasks().iter().position(|t| t.name.as_bytes() == name) else {
-            return -(Status::Denied as isize);
-        };
-        let Some(h) = self.caps(s).lookup(ty::LAUNCH, row as u32) else {
-            return -(Status::Denied as isize);
-        };
-        if let Err(e) = self.caps(s).resolve(h, ty::LAUNCH, CapPerms::EXEC) {
-            return cap_errno(e);
+        let row = self.topo().tasks().iter().position(|t| t.name.as_bytes() == name);
+        match row.and_then(|r| self.caps(s).lookup(ty::LAUNCH, r as u32)) {
+            Some(h) => h.as_raw() as isize,
+            None => -(Status::NotFound as isize),
         }
+    }
+
+    /// `SYS_SPAWN_EX` with no `SpawnReq` and no path (`a1 = a2 = 0`): `a0` =
+    /// a launch capability with `EXEC`, which names its row; the first slot
+    /// of that row that is not running starts with the row's capabilities.
+    /// Returns its TID. `CapStale`, `CapKind`, `CapPerms` for an `a0` that is
+    /// no such capability; `Again`: nothing of the row is free to start.
+    fn sys_spawn_ex(&mut self, s: usize, launch: usize, req: usize, path: usize) -> isize {
+        if req != 0 || path != 0 {
+            return -(Status::Invalid as isize);
+        }
+        let Ok(raw) = u32::try_from(launch) else { return -(Status::CapStale as isize) };
+        // Canary `spawn-launch-unchecked-canary`: the word is not the authority;
+        // the first launch grant the caller holds is taken.
+        let raw = if cfg!(feature = "spawn-launch-unchecked-canary") {
+            let rows = self.topo().tasks().len() as u32;
+            (0..rows).find_map(|r| self.caps(s).lookup(ty::LAUNCH, r)).map_or(raw, |h| h.as_raw())
+        } else {
+            raw
+        };
+        let row = match self.caps(s).resolve(CapHandle::from_raw(raw), ty::LAUNCH, CapPerms::EXEC) {
+            Ok(r) => r as usize,
+            Err(e) => return cap_errno(e),
+        };
         let Some(slot) = (0..self.n_tasks).find(|&k| {
             self.tasks[k].row == row && matches!(self.tasks[k].state, State::Unborn | State::Dead)
         }) else {

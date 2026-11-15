@@ -6,9 +6,10 @@
 syscall	@status	report
 syscall	const ABI_NOTE_NAME	&[u8;5]=b"AZOS\0"
 syscall	const ABI_NOTE_TYPE	u32=1
-syscall	const ABI_VERSION	u32=9
+syscall	const ABI_VERSION	u32=10
 syscall	const CALL_NOTICE_BUDGET	u16=0x8000|110
 syscall	const CAP_INFO_ENDPOINT	u64=3
+syscall	const CAP_INFO_LAUNCH	u64=4
 syscall	const CAP_INFO_LOOKUP	u64=0
 syscall	const CAP_INFO_QUERY	u64=2
 syscall	const CAP_TYPED_SYSCALLS	&[u64]=&[SYS_PORT_WAIT,SYS_MO_CREATE,SYS_MO_UNMAP,SYS_RING_SETUP,SYS_RING_ENTER,SYS_MO_MAP,SYS_IPC_CALL,SYS_SCHEDCTL,SYS_STOP,SYS_THREAD_CREATE,SYS_SPAWN_EX,SYS_IPC_REPLY_DELEGATE,]
@@ -316,6 +317,7 @@ cap	const SHM_KLOG_RING	u32=0x5354_0006
 cap	const SHM_KLOG_SEC	u32=0x5354_0011
 cap	const launch_name::MAX	usize=12
 cap	const launch_name::PACKAGE_PREFIX	&[u8]=b"pkg."
+cap	const launch_name::TARGET_MAX	usize=PACKAGE_PREFIX.len()+64
 cap	const reserved_kind::VCPU	u8=11
 cap	const reserved_kind::VM	u8=10
 cap	const slot_word::EXPIRES	u64=1<<14
@@ -1328,6 +1330,8 @@ libsys	fn keys_login_drop	pub fn keys_login_drop(ep:u32,end_session:bool)->Resul
 libsys	fn keys_login_grant	pub fn keys_login_grant(ep:u32,user:&[u8])->Result<u32,u32>
 libsys	fn keys_login_report	pub fn keys_login_report(ep:u32,kind:u32,admitted:bool,attempt:u32,reason:u32,user:&[u8])->Result<(),u32>
 libsys	fn keys_sign	pub fn keys_sign(ep:u32,key:u32,msg:&[u8])->Result<[u8;keys::SIG_BYTES],u32>
+libsys	fn launch	pub fn launch(target:&[u8])->Result<CapRef<'static,Launch>,TableError>
+libsys	fn launch_for	pub fn launch_for(path:&[u8])->Result<CapRef<'static,Launch>,SpawnError>
 libsys	fn link_statics_read	pub fn link_statics_read(ep:u32,kernel_sk:&mut[u8;linkkey::KEY_WORDS*8],companion_xx_pk:&mut[u8;linkkey::KEY_WORDS*8])->Result<(),u32>
 libsys	fn listen_typed	pub fn listen_typed(cap:u32)->isize
 libsys	fn lookup	pub fn lookup(key:u16,badge:u32)->Option<u32> | pub fn lookup<T:CapTarget>(resource:u32)->Result<Cap<T>,TableError>
@@ -1400,8 +1404,8 @@ libsys	fn sleep_until	pub fn sleep_until(deadline_ns:u64)->Result<Sleep,SleepErr
 libsys	fn slots_pop	pub fn slots_pop<const W:usize>(r:&SpscSlots<W>,out:&mut[u64;W],stats:&mut RingStats)
 libsys	fn slots_push	pub fn slots_push<const W:usize>(r:&SpscSlots<W>,item:&[u64;W],stats:&mut RingStats)
 libsys	fn socket_typed	pub fn socket_typed(kind:SocketKind,bind:Option<&SockAddr>)->isize
-libsys	fn spawn	pub fn spawn(path:&[u8],req:Option<&mut SpawnReq>)->Result<Spawned,SpawnError>
-libsys	fn spawn_ex	pub fn spawn_ex(path:&[u8],req:Option<&mut SpawnReq>)->isize
+libsys	fn spawn	pub fn spawn(launch:CapRef<'_,Launch>,path:&[u8],req:Option<&mut SpawnReq>)->Result<Spawned,SpawnError>
+libsys	fn spawn_ex	pub fn spawn_ex(launch:azos_abi::cap::CapRef<'_,azos_abi::cap::targets::Launch>,path:&[u8],req:Option<&mut SpawnReq>)->isize
 libsys	fn startup_init	pub fn startup_init(a1:usize)->bool
 libsys	fn stat_at	pub fn stat_at(dir:CapRef<'_,Dir>,name:&[u8])->Result<Stat,FsError> | pub fn stat_at(dir:u32,name:&[u8])->Result<Stat,Status>
 libsys	fn statfs_at	pub fn statfs_at(dir:CapRef<'_,Dir>,name:&[u8],out:&mut[u8])->Result<(),FsError> | pub fn statfs_at(dir:u32,name:&[u8],out:&mut[u8])->Result<(),Status>

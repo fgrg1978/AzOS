@@ -180,7 +180,9 @@ impl Ipc for AzosAbi {
     /// The returned `u64` is a capability HANDLE, not a TID. `round_trip`
     /// below is the only reader and passes it to `SYS_IPC_CALL`.
     fn spawn_peer(&self) -> Option<Role> {
-        if sys::spawn_ex(sys::cstr!(b"/fat/VSSRV.ELF"), None) <= 0 {
+        let path = sys::cstr!(b"/fat/VSSRV.ELF");
+        let launch = sys::domain::launch_for(path).ok()?;
+        if sys::spawn_ex(launch, path, None) <= 0 {
             return None;
         }
         // Pool index 1 is `endpoint.bench`; 0 is `endpoint.demo`. Ring 3 has
@@ -323,6 +325,19 @@ const SPAWN_IMAGE: &[u8] = b"/fat/TOOLBOX.ELF\0";
 /// argv: the applet that exits 0 at once.
 const SPAWN_ARGV: &[u8] = b"true\0";
 
+/// The lane's launch grant on [`SPAWN_IMAGE`], looked up once and held, as a
+/// native spawner holds its grants: the lookup is not what the lane measures.
+static SPAWN_LAUNCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+fn spawn_launch() -> Result<sys::CapRef<'static, sys::targets::Launch>, i64> {
+    if let Some(l) = sys::CapRef::from_raw(SPAWN_LAUNCH.load(core::sync::atomic::Ordering::Relaxed)) {
+        return Ok(l);
+    }
+    let l = sys::domain::launch_for(SPAWN_IMAGE).map_err(|e| -i64::from(e.code()))?;
+    SPAWN_LAUNCH.store(l.raw(), core::sync::atomic::Ordering::Relaxed);
+    Ok(l)
+}
+
 /// The trap entry this program registers to be allowed to fork. The copy of
 /// an address space is the foreign-ABI family's (`SYS_FOREIGN_FORK`): only a
 /// thread that registered an entry may ask, and a native program creates a
@@ -364,7 +379,7 @@ impl Shell for AzosAbi {
         // The native idiom: the spawn mints the child's `Cap<Domain>`, the
         // wait takes it, and the handle is closed after (the Linux side's pid
         // is freed by its `waitpid`).
-        let child = match sys::domain::spawn(SPAWN_IMAGE, Some(&mut req)) {
+        let child = match sys::domain::spawn(spawn_launch()?, SPAWN_IMAGE, Some(&mut req)) {
             Ok(c) => c,
             Err(e) => return Err(-i64::from(e.code())),
         };

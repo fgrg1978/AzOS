@@ -2,7 +2,7 @@
 
 Changes to the ABI crate (`crates/core/abi`), in the format of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no tagged
-releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 9, and the four
+releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 10, and the four
 structs that cross the boundary whole carry a `version::Header`: `SpawnReq`
 5.0, `StartupBlock` 3.0, `MsgDesc` 2.0, the io_ring page 7.0. The tree-wide
 changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
@@ -11,6 +11,10 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Added
 
+- `CAP_INFO_LAUNCH` (4), a `SYS_CAP_INFO` query:
+  the caller's `Cap<Launch>` on the target named at `a0` (`a2` bytes, an image
+  name or `pkg.` and a package id, at most `cap::launch_name::TARGET_MAX`);
+  `NotFound` when it holds none. No syscall number or capability kind is new.
 - `version`: `Header { major: u16, minor: u16, size: u32 }`, the first 8 bytes
   of `SpawnReq`, `StartupBlock`, `MsgDesc` and the io_ring page, and `check`,
   the one reader's rule: the major must match, the minor be at least the
@@ -104,6 +108,14 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ### Changed
 
+- `ABI_VERSION` is 10: `SYS_SPAWN_EX` takes the launch authority as a handle.
+  `a0` is a `Cap<Launch>` with `EXEC`, resolved before anything is read (a
+  word that is none is `CapStale`, `CapKind` or `CapPerms`); `a1` the
+  request block; `a2` the path of the bytes, which carries no authority. The
+  grant must be on the image the digest resolves to or its package, else
+  `Denied` with an `exec-grant` record, whatever else the caller holds. The
+  Linux `execve` names the grant its task holds on the image and takes the
+  same decision. AzOS-micro starts the row its grant names, `a1 = a2 = 0`.
 - `ABI_VERSION` is 9: the four structs below start with the version header,
   and an image of version 8 is refused by the loader.
 - `MsgDesc` is 2.0, 232 bytes: the header at 0, `n_words` at 8, `n_caps` at 9,

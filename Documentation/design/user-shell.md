@@ -65,11 +65,12 @@ Source: `crates/core/syscall/src/ushell.rs` (`sys_spawn_ex`),
 
 ## 3. Starting a program: `SYS_SPAWN_EX`
 
-`SYS_SPAWN_EX` (syscall number 5) takes a path and an optional request block.
-With no block it starts the image with its row's capabilities, class, priority
-and memory budget. A caller needs three things: its seccomp profile lists the
-call, the file's digest resolves to an image profile, and the caller holds a
-launch grant (section 4) for that image. The image also needs a topology row;
+`SYS_SPAWN_EX` (syscall number 5) takes a launch grant's handle (`a0`), an
+optional request block (`a1`) and the path of the bytes (`a2`). With no block
+it starts the image with its row's capabilities, class, priority and memory
+budget. A caller needs three things: its seccomp profile lists the call, the
+file's digest resolves to an image profile, and the handle names a launch
+grant (section 4) on that image. The path only says where the bytes are. The image also needs a topology row;
 without one the call is refused with `-EACCES`.
 
 ### 3.1 The request block
@@ -195,10 +196,17 @@ caps = [ { kind = "node", target = "TOOLBOX.ELF", perm = "x" },
          { kind = "node", target = "pkg.00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff", perm = "x" } ]
 ```
 
-`SYS_SPAWN_EX` and the Linux `execve` (the ring-3 runtime's goes through
-`SYS_SPAWN_EX`) resolve the file's digest to an image name, and for an image
-of an applied package to the package's id, and check the caller holds `EXEC`
-on the image or on the package (`exec_grant::decide`). The check is against
+A spawn names the grant it exercises: `SYS_SPAWN_EX` takes its handle, which
+a program finds with `SYS_CAP_INFO` `CAP_INFO_LAUNCH` by the target's name
+(`libsys::caps::launch`, or `domain::launch_for` with the file's name); a word
+that is no `Cap<Launch>` with `EXEC` is refused with its typed status
+(`CapStale`, `CapKind`, `CapPerms`) before anything is read. The kernel then
+resolves the file's digest to an image name, and for an image of an applied
+package to the package's id, and checks the grant the handle names is on the
+image or on the package (`exec_grant::decide`); a grant on another image is
+`-EACCES`, whatever else the caller holds. The Linux `execve`, whose ABI has
+no handle, names the grant its task holds on the image (`held_grant`) and
+takes the same decision; the ring-3 runtime's goes through `SYS_SPAWN_EX`. The check is against
 what the bytes are, not what the path says. A refusal is `-EACCES` and is logged as a refused spawn
 with a distinct action code. Admitted or refused, the exec is one `exec-grant`
 decision record (a refusal is no `cap-denial` record as well): the digest prefix, the basis (an image grant, a package

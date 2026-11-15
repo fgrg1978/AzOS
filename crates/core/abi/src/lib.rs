@@ -105,7 +105,9 @@ pub mod version;
 /// for any child) with the note in its reply word, `DOMAIN_SUP_GIVE_UP`'s
 /// `w0` and `SYS_SCHEDCTL`'s `a0`. Version 9 starts `SpawnReq`,
 /// `StartupBlock`, `MsgDesc` and the io_ring page with a
-/// [`version::Header`] each. It versions the
+/// [`version::Header`] each. Version 10 makes the launch authority a handle:
+/// `SYS_SPAWN_EX` takes the `Cap<Launch>` in `a0` and the path in `a2`, and
+/// `CAP_INFO_LAUNCH` finds a grant by its target's name. It versions the
 /// syscall surface; the result codes are versioned by
 /// `error::STATUS_VERSION` alone. Three places read it, and a mismatch is
 /// refused at each:
@@ -119,7 +121,7 @@ pub mod version;
 ///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` compares it with
 ///    the version the program was built against.
 ///  * **`RobotInfo`.** The firmware version in `types::RobotInfo`.
-pub const ABI_VERSION: u32 = 9;
+pub const ABI_VERSION: u32 = 10;
 
 /// The note type of the `.note.azos.abi` ELF note (name `AZOS`).
 pub const ABI_NOTE_TYPE: u32 = 1;

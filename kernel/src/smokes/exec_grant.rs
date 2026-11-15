@@ -2,9 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The launch check of an exec, in a running kernel.
 //!
-//! * `exec_with_a_launch_grant_is_admitted_with_a_record`: a task holding a
-//!   launch grant on an image is admitted, and the admission is one
-//!   `exec-grant` record naming the basis and the site.
+//! * `exec_with_a_launch_grant_is_admitted_with_a_record`: a spawn naming the
+//!   handle of a launch grant on an image is admitted, and the admission is
+//!   one `exec-grant` record naming the basis and the site; the same grant
+//!   does not admit another image.
 //! * `exec_without_a_launch_grant_is_refused_with_a_record`: a task holding
 //!   none is refused for an image no grant names and for one the table knows,
 //!   each with one `exec-grant` refusal. Canary `canary=exec-grant-skip`: the
@@ -13,7 +14,7 @@
 use azos_abi::cap::CapPerms;
 use azos_decision::{Rule, Verdict};
 use azos_sync::SpinLock;
-use azos_syscall::exec_grant::{decide, Basis, Site};
+use azos_syscall::exec_grant::{decide, held_grant, launch_grant, Basis, Site};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 const PRIO: u32 = 5;
@@ -42,13 +43,18 @@ fn recorded(tid: u32, since: u64, verdict: Verdict, basis: Basis, site: Site) ->
 }
 
 fn admitted(tid: u32) -> Verdict_ {
-    azos_ipc::launch_cap::launch_grant_cap(tid, GRANTED, CapPerms::EXEC).ok_or("the launch grant was not minted")?;
+    let cap = azos_ipc::launch_cap::launch_grant_cap(tid, GRANTED, CapPerms::EXEC).ok_or("the launch grant was not minted")?;
+    let grant = launch_grant(tid, cap.raw().as_raw() as u64).map_err(|_| "the minted handle did not resolve")?;
     let since = azos_decision::total();
-    if decide(tid, Site::SpawnEx, GRANTED, &DIGEST) != Ok(Basis::Image) {
-        return Err("a task holding the grant was refused");
+    if decide(tid, Site::SpawnEx, Some(grant), GRANTED, &DIGEST) != Ok(Basis::Image) {
+        return Err("a spawn naming the grant was refused");
     }
     if !recorded(tid, since, Verdict::Admit, Basis::Image, Site::SpawnEx) {
         return Err("the admission left no exec-grant record");
+    }
+    azos_ipc::launch_cap::launch_resource(KNOWN.as_bytes()).ok_or("the launch table refused a name")?;
+    if decide(tid, Site::SpawnEx, Some(grant), KNOWN, &DIGEST).is_ok() {
+        return Err("a grant on one image admitted another");
     }
     Ok(())
 }
@@ -57,7 +63,7 @@ fn refused(tid: u32) -> Verdict_ {
     azos_ipc::launch_cap::launch_resource(KNOWN.as_bytes()).ok_or("the launch table refused a name")?;
     for image in [KNOWN, UNKNOWN] {
         let since = azos_decision::total();
-        if decide(tid, Site::Execve, image, &DIGEST).is_ok() {
+        if decide(tid, Site::Execve, held_grant(tid, image, &DIGEST), image, &DIGEST).is_ok() {
             return Err("a task holding no grant was admitted");
         }
         if !recorded(tid, since, Verdict::Refuse, Basis::NoGrant, Site::Execve) {

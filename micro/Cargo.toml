@@ -22,6 +22,24 @@ ipc-budget-canary = ["azos_sched_core/ipc-budget-canary"]
 # The topology verifies against the test key (tools/keys/test_pub.bin).
 # Without it, TOPOLOGY_PUBKEY_PATH names the fleet's key.
 dev-key = ["azos_topology/dev-key"]
+# The shared sc.rs (crates/core/sched) names the main kernel's QoS canary in a
+# `cfg!`; micro compiles that file by path, so the feature exists here to keep
+# the name declared. It is never enabled (micro has no timer slack).
+qos-rt-slack-canary = []
+# The shared rt_core.rs names ipc-deadline-budget's proxy canary in a
+# `cfg!`; declared for the same reason, never enabled (micro has no IPC proxy).
+rt-proxy-canary = []
+# The shared rt_core.rs names the CPU-mask canary in a `cfg!`; declared, never enabled.
+rt-mask32-canary = []
+# Gate canary of `rt_core.rs`, never in a build: a throttled reservation is
+# exhausted again by each accounting point (`cbs_overrun_is_counted_once`).
+cbs-recount-canary = []
+# Gate canary of `rt_core.rs`, never in a build: admission ignores
+# `RT_DL_CAP_PCT` (`admission_stops_at_the_dl_cap`).
+rt-dl-cap-canary = []
+# Gate canary of `sys_spawn_ex`, never in a build: the launch handle in `a0`
+# is not the authority, the first launch grant the caller holds is.
+spawn-launch-unchecked-canary = []
 
 [dependencies]
 azos_abi = { path = "../crates/core/abi" }

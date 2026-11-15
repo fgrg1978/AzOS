@@ -14,3 +14,7 @@ azos_micro = { path = "../../../micro" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_topology = { path = "../../../crates/core/topology", features = ["dev-key"] }
 azos_limits = { path = "../../../crates/core/limits" }
+
+[features]
+# The micro kernel's spawn canary (`spawn_names_its_launch_handle` goes red).
+spawn-launch-unchecked-canary = ["azos_micro/spawn-launch-unchecked-canary"]

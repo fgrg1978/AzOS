@@ -323,7 +323,10 @@ fn spawn_with(args: &[&[u8]], held: bool) -> isize {
         argc: (args.len() + 1) as u32,
         ..sys::SpawnReq::default()
     };
-    let tid = sys::spawn_ex(CHILD_IMAGE, Some(&mut req));
+    let tid = match sys::domain::launch_for(CHILD_IMAGE) {
+        Ok(launch) => sys::spawn_ex(launch, CHILD_IMAGE, Some(&mut req)),
+        Err(e) => e.word(),
+    };
     if tid > 0 && held {
         match kids().0.iter_mut().find(|k| k.0 == 0) {
             Some(k) => *k = (tid as u32, req.domain_cap),

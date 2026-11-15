@@ -161,6 +161,10 @@ hv = []
 # `exec-floor-canary`, for the pulled-in exec_grant.rs.
 pkg-sec-floor = []
 exec-floor-canary = []
+# `spawn-launch-unchecked-canary` (`a_spawn_names_its_grant`) and
+# `spawn-launch-any-grant-canary` (`a_grant_names_one_image`), for the pulled-in exec_grant.rs.
+spawn-launch-unchecked-canary = []
+spawn-launch-any-grant-canary = []
 # Mirrors azos_syscall's gate canary: `cfg!(feature =
 # "mmap-prot-canary")` in the pulled-in handlers.rs. Off: the real behaviour.
 mmap-prot-canary = []

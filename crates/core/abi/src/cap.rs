@@ -843,6 +843,9 @@ pub mod launch_name {
     /// digits of the package's id.
     pub const PACKAGE_PREFIX: &[u8] = b"pkg.";
 
+    /// Longest target, a package's.
+    pub const TARGET_MAX: usize = PACKAGE_PREFIX.len() + 64;
+
     /// What a launch grant's target names: one image, or every image of one
     /// signed package.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]

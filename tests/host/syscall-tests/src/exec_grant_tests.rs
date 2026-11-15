@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // The launch check of an exec (`exec_grant.rs`), the one `SYS_SPAWN_EX` and the
-// Linux `execve` share: what a task's launch grants admit, and the one
-// `exec-grant` record every answer leaves. The spawn and execve call sites are
-// not compiled here; what they ask is `decide`.
+// Linux `execve` share: the grant a spawn names by handle (`launch_grant`) or
+// the personality names for an `execve` (`held_grant`), what it admits, and
+// the one `exec-grant` record every answer leaves. The spawn and execve call
+// sites are not compiled here; what they ask is `decide`.
 
 use super::harness::serial;
-use crate::exec_grant::{decide, floor_check, grant_for, record, Basis, Site, SKIP_CHECK};
+use crate::exec_grant::{decide, floor_check, held_grant, launch_grant, record, Basis, Refused, Site, SKIP_CHECK};
+use azos_abi::error::Status;
+use azos_ipc::cap::targets;
 use azos_abi::cap::CapPerms;
 use azos_decision::{Rule, Verdict};
 use azos_caps::seccomp::{package_profile, register_package_images, PackageImage};
@@ -69,28 +72,44 @@ fn prefix(d: &[u8; 32]) -> u64 {
     u64::from_be_bytes(d[..8].try_into().unwrap())
 }
 
+/// A launch grant on `target` minted into `tid`, as the handle word a spawn passes.
+fn mint(tid: u32, target: &str) -> u64 {
+    azos_ipc::launch_cap::launch_grant_cap(tid, target, CapPerms::EXEC).unwrap().raw().as_raw() as u64
+}
+
+/// `SYS_SPAWN_EX`'s check: the grant `handle` names, then the decision on it.
+fn spawn(tid: u32, handle: u64, image: &str, digest: &[u8; 32]) -> Result<Basis, Refused> {
+    let grant = launch_grant(tid, handle).expect("the handle resolves");
+    decide(tid, Site::SpawnEx, Some(grant), image, digest)
+}
+
+/// The Linux `execve`'s check: the grant the task holds on the image, if any.
+fn execve(tid: u32, image: &str, digest: &[u8; 32]) -> Result<Basis, Refused> {
+    decide(tid, Site::Execve, held_grant(tid, image, digest), image, digest)
+}
+
 /// **A grant on the image admits it, and any other image is refused**; each
 /// answer is one record naming the task, the digest, the basis and the site.
 ///
-/// **Canary.** Make `grant_for` answer `Some(Basis::Image)` always (or arm
+/// **Canary.** Make `covers` answer `Some(Basis::Image)` always (or arm
 /// `SKIP_CHECK`): the refusal assertions go red.
 #[test]
 fn an_image_grant_admits_that_image_only() {
     let _g = serial();
     let tid = caller();
     let img = "XGRANT01.ELF";
-    azos_ipc::launch_cap::launch_grant_cap(tid, img, CapPerms::EXEC).unwrap();
+    let h = mint(tid, img);
     let digest = [0x33; 32];
 
     let since = azos_decision::total();
-    assert_eq!(decide(tid, Site::SpawnEx, img, &digest), Ok(Basis::Image));
+    assert_eq!(spawn(tid, h, img, &digest), Ok(Basis::Image));
     assert_eq!(records(since), vec![(Verdict::Admit as u8, tid, [prefix(&digest), Basis::Image as u64, Site::SpawnEx as u64])]);
 
     // An image another task holds a grant on is not this task's.
     azos_ipc::launch_cap::launch_resource(b"XGRANT02.ELF").unwrap();
     let since = azos_decision::total();
-    assert!(decide(tid, Site::Execve, "XGRANT02.ELF", &digest).is_err());
-    assert!(decide(tid, Site::Execve, "XNOGRANT.ELF", &digest).is_err(), "an image no grant names");
+    assert!(execve(tid, "XGRANT02.ELF", &digest).is_err());
+    assert!(execve(tid, "XNOGRANT.ELF", &digest).is_err(), "an image no grant names");
     assert_eq!(
         records(since),
         vec![(Verdict::Refuse as u8, tid, [prefix(&digest), Basis::NoGrant as u64, Site::Execve as u64]); 2]
@@ -105,7 +124,77 @@ fn a_task_with_no_grant_is_refused() {
     let _g = serial();
     let tid = caller();
     azos_ipc::launch_cap::launch_resource(b"XGRANT03.ELF").unwrap();
-    assert_eq!(grant_for(tid, "XGRANT03.ELF", &[0x44; 32]), None);
+    assert_eq!(held_grant(tid, "XGRANT03.ELF", &[0x44; 32]), None);
+    assert!(execve(tid, "XGRANT03.ELF", &[0x44; 32]).is_err());
+}
+
+/// **A spawn names its grant by handle, and only a `Cap<Launch>` with `EXEC`
+/// is one**: 0, a word past 32 bits, a closed handle, a handle of another kind
+/// and a launch handle without `EXEC` are refused with their typed status.
+///
+/// **Canary.** `spawn-launch-unchecked-canary`: the word is not resolved.
+#[test]
+fn a_spawn_names_its_grant() {
+    let _g = serial();
+    let tid = caller();
+    let h = mint(tid, "XGRANT05.ELF");
+    assert_eq!(launch_grant(tid, h), Ok(azos_ipc::launch_cap::launch_resource_of(b"XGRANT05.ELF").unwrap()));
+    let stale = Status::CapStale.to_syscall_ret();
+    assert_eq!(launch_grant(tid, 0), Err(stale), "no handle");
+    assert_eq!(launch_grant(tid, h | 1 << 32), Err(stale), "a word past 32 bits");
+    let other = azos_ipc::cap_store::grant::<targets::Port>(tid, CapPerms::READ, 1).unwrap().raw().as_raw() as u64;
+    assert_eq!(launch_grant(tid, other), Err(Status::CapKind.to_syscall_ret()), "another kind");
+    let unrighted = azos_ipc::cap_store::grant::<targets::Launch>(tid, CapPerms::READ, 0).unwrap().raw().as_raw() as u64;
+    assert_eq!(launch_grant(tid, unrighted), Err(Status::CapPerms.to_syscall_ret()), "no EXEC");
+    azos_ipc::cap_store::with_table(tid, |t| t.delete_where(|_, _| true));
+    assert_eq!(launch_grant(tid, h), Err(stale), "a handle the task no longer holds");
+    assert_eq!(launch_grant(caller_in(50), h), Err(stale), "another task's handle");
+}
+
+/// **A grant admits its own image only**: a spawn that names the grant of one
+/// image for the bytes of another is refused, with a record, whatever else
+/// the task holds.
+///
+/// **Canary.** `spawn-launch-any-grant-canary`: any grant admits any image.
+#[test]
+fn a_grant_names_one_image() {
+    let _g = serial();
+    let tid = caller();
+    let mine = mint(tid, "XGRANT06.ELF");
+    let _also = mint(tid, "XGRANT07.ELF");
+    let digest = [0x68; 32];
+    let since = azos_decision::total();
+    let refused = spawn(tid, mine, "XGRANT07.ELF", &digest).unwrap_err();
+    assert_eq!(refused.basis, Basis::NoGrant);
+    assert_eq!(records(since), vec![(Verdict::Refuse as u8, tid, [prefix(&digest), Basis::NoGrant as u64, Site::SpawnEx as u64])]);
+    assert_eq!(spawn(tid, mine, "XGRANT06.ELF", &digest), Ok(Basis::Image));
+}
+
+/// **`CAP_INFO_LAUNCH` answers the caller's handle on a target it names**, the
+/// word a spawn takes; a target it holds no grant on is `NotFound`, a name that
+/// is no target `Invalid`, an unmapped name `Fault`.
+#[test]
+fn grants_are_found_by_name() {
+    use super::invoke_guards::{ring3, SCRATCH};
+    let _g = serial();
+    let (tid, page) = ring3();
+    let h = mint(tid, "XGRANT08.ELF");
+    let put = |name: &[u8]| {
+        // SAFETY: `page` is the host's view of the mapped scratch page; the
+        // names are far shorter than it.
+        unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), page, name.len()) };
+        crate::exec_grant::sys_lookup(SCRATCH as u64, name.len() as u64)
+    };
+    assert_eq!(put(b"XGRANT08.ELF"), h as i64);
+    azos_ipc::launch_cap::launch_resource(b"XGRANT09.ELF").unwrap();
+    assert_eq!(put(b"XGRANT09.ELF"), Status::NotFound.to_syscall_ret(), "a target it holds no grant on");
+    assert_eq!(put(b"XNOROW00.ELF"), Status::NotFound.to_syscall_ret(), "a target no grant names");
+    assert_eq!(put(b"xgrant08.elf"), Status::Invalid.to_syscall_ret(), "no image name");
+    assert_eq!(put(b""), Status::Invalid.to_syscall_ret());
+    assert_eq!(crate::exec_grant::sys_lookup(0x10, 12), Status::Fault.to_syscall_ret());
+    let pkg = pkg_target(&PKG_B);
+    let hp = mint(tid, &pkg);
+    assert_eq!(put(pkg.as_bytes()), hp as i64, "a package grant, by its target");
 }
 
 /// **A package grant admits the images the package carries, and no others**:
@@ -113,7 +202,7 @@ fn a_task_with_no_grant_is_refused() {
 /// grant on another package are refused.
 ///
 /// **Canary.** Resolve `package_of_digest` to `None`, or skip the `filter`
-/// over `holds` in `grant_for`: the admission or a refusal goes red.
+/// over `holds` in `held_grant`: the admission or a refusal goes red.
 #[test]
 fn a_package_grant_admits_the_packages_images_only() {
     let _g = serial();
@@ -125,12 +214,15 @@ fn a_package_grant_admits_the_packages_images_only() {
     let none = caller_in(45);
 
     let since = azos_decision::total();
-    assert_eq!(decide(holder, Site::Execve, "MEMBER.ELF", &MEMBER), Ok(Basis::Package));
+    assert_eq!(execve(holder, "MEMBER.ELF", &MEMBER), Ok(Basis::Package));
     assert_eq!(records(since), vec![(Verdict::Admit as u8, holder, [prefix(&MEMBER), Basis::Package as u64, Site::Execve as u64])]);
 
-    assert!(decide(holder, Site::Execve, "MEMBER.ELF", &STRANGER).is_err(), "bytes no package carries");
-    assert!(decide(other, Site::Execve, "MEMBER.ELF", &MEMBER).is_err(), "a grant on another package");
-    assert!(decide(none, Site::Execve, "MEMBER.ELF", &MEMBER).is_err(), "no grant at all");
+    assert!(execve(holder, "MEMBER.ELF", &STRANGER).is_err(), "bytes no package carries");
+    assert!(execve(other, "MEMBER.ELF", &MEMBER).is_err(), "a grant on another package");
+    assert!(execve(none, "MEMBER.ELF", &MEMBER).is_err(), "no grant at all");
+    // A spawn naming the package's handle is admitted as the package's.
+    let h = azos_ipc::launch_cap::launch_grant_cap(holder, &pkg_target(&PKG_A), CapPerms::EXEC).unwrap();
+    assert_eq!(spawn(holder, h.raw().as_raw() as u64, "MEMBER.ELF", &MEMBER), Ok(Basis::Package));
 }
 
 /// **An image grant and a package grant are independent**: the image's own
@@ -141,7 +233,7 @@ fn an_image_grant_wins_over_an_ungranted_package() {
     applied();
     let tid = caller();
     azos_ipc::launch_cap::launch_grant_cap(tid, "MEMBER.ELF", CapPerms::EXEC).unwrap();
-    assert_eq!(grant_for(tid, "MEMBER.ELF", &MEMBER), Some(Basis::Image));
+    assert_eq!(execve(tid, "MEMBER.ELF", &MEMBER), Ok(Basis::Image));
 }
 
 /// **The refusals the callers write themselves** (bytes bound to no image,
@@ -170,18 +262,18 @@ fn the_skip_switch_is_the_only_way_past_the_check() {
     let _g = serial();
     let tid = caller();
     azos_ipc::launch_cap::launch_resource(b"XGRANT04.ELF").unwrap();
-    assert_eq!(grant_for(tid, "XGRANT04.ELF", &[0x66; 32]), None);
+    assert!(execve(tid, "XGRANT04.ELF", &[0x66; 32]).is_err());
     SKIP_CHECK.store(true, Ordering::Relaxed);
-    let skipped = grant_for(tid, "XGRANT04.ELF", &[0x66; 32]);
+    let skipped = execve(tid, "XGRANT04.ELF", &[0x66; 32]);
     SKIP_CHECK.store(false, Ordering::Relaxed);
-    assert_eq!(skipped, Some(Basis::Image));
-    assert_eq!(grant_for(tid, "XGRANT04.ELF", &[0x66; 32]), None);
+    assert_eq!(skipped, Ok(Basis::Image));
+    assert!(execve(tid, "XGRANT04.ELF", &[0x66; 32]).is_err());
 }
 
 /// **A program of a package below its security floor is refused whatever the
 /// caller holds**: a grant on the image and a grant on the package both admit
 /// every other program, and this one is refused with the basis that says why,
-/// at both sites. The grant check itself is untouched (`grant_for` still finds
+/// at both sites. The grant check itself is untouched (`held_grant` still finds
 /// the grant): the floor is policy, written as its own record.
 ///
 /// **Canary** `exec-floor-canary`: `decide` does not look at the floor and the
@@ -194,11 +286,12 @@ fn a_package_below_its_security_floor_is_refused_whatever_the_grants() {
     let tid = caller();
     azos_ipc::launch_cap::launch_grant_cap(tid, &pkg_target(&PKG_LOW), CapPerms::EXEC).unwrap();
     azos_ipc::launch_cap::launch_grant_cap(tid, "LOWPKG.ELF", CapPerms::EXEC).unwrap();
-    assert_eq!(grant_for(tid, "LOWPKG.ELF", &LOW), Some(Basis::Image), "the caller holds the grants");
+    let grant = held_grant(tid, "LOWPKG.ELF", &LOW);
+    assert!(grant.is_some(), "the caller holds the grants");
 
     for site in [Site::SpawnEx, Site::Execve] {
         let since = azos_decision::total();
-        let refused = decide(tid, site, "LOWPKG.ELF", &LOW).unwrap_err();
+        let refused = decide(tid, site, grant, "LOWPKG.ELF", &LOW).unwrap_err();
         assert_eq!(refused.basis, Basis::BelowSecFloor, "{site:?}");
         assert!(refused.why().contains("security floor"), "the log line names the floor, not a missing grant");
         assert_eq!(refused.action(), crate::exec_grant::ACTION_BELOW_FLOOR, "and so does the counter");
@@ -211,8 +304,8 @@ fn a_package_below_its_security_floor_is_refused_whatever_the_grants() {
     assert!(!Basis::BelowSecFloor.admitted());
 
     // The same caller launches a package program that is not below its floor.
-    azos_ipc::launch_cap::launch_grant_cap(tid, &pkg_target(&PKG_A), CapPerms::EXEC).unwrap();
-    assert_eq!(decide(tid, Site::SpawnEx, "MEMBER.ELF", &MEMBER), Ok(Basis::Package));
+    let h = mint(tid, &pkg_target(&PKG_A));
+    assert_eq!(spawn(tid, h, "MEMBER.ELF", &MEMBER), Ok(Basis::Package));
 }
 
 /// **An exec into the caller's own image is judged by the floor too**: the
@@ -237,8 +330,8 @@ fn without_the_policy_a_package_below_its_floor_starts() {
     let _g = serial();
     applied();
     let tid = caller();
-    azos_ipc::launch_cap::launch_grant_cap(tid, &pkg_target(&PKG_LOW), CapPerms::EXEC).unwrap();
-    assert_eq!(decide(tid, Site::SpawnEx, "LOWPKG.ELF", &LOW), Ok(Basis::Package));
+    let h = mint(tid, &pkg_target(&PKG_LOW));
+    assert_eq!(spawn(tid, h, "LOWPKG.ELF", &LOW), Ok(Basis::Package));
 }
 
 /// **A refused Linux module is a decision record.** Each way `DOMAIN_MODULE_VERIFY`

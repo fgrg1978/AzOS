@@ -492,34 +492,54 @@ fn sleep_blocks_until_the_tick_after_the_deadline_and_uptime_is_the_timebase() {
     assert_eq!(s.k.schedule(&mut s.hw), cap);
 }
 
+/// `CAP_INFO_LAUNCH` from `task` for the row `name`, the name written at `at`
+/// in the task's own part.
+fn launch(s: &mut Sim, task: usize, at: usize, name: &[u8]) -> Option<isize> {
+    // SAFETY: inside the task's own part.
+    unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), at as *mut u8, name.len()) };
+    s.sys(task, SYS_CAP_INFO, [at, CAP_INFO_LAUNCH as usize, name.len(), 0, 0, 0])
+}
+
 #[test]
 fn spawn_ex_starts_a_row_under_a_launch_capability_and_only_then() {
     let mut s = Sim::shipped();
     let echo = s.run("ECHO.ELF");
     s.sys(echo, SYS_IPC_ACCEPT, [0; 6]);
     let cap = s.run("CAPTEST.ELF");
-    let info = s.info(cap);
-    let at = info.regions[0].base as usize;
-    let put = |name: &[u8]| {
-        // SAFETY: inside the task's own part.
-        unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), at as *mut u8, name.len()) };
-    };
-    put(b"SPAWNEE.ELF\0");
-    let tid = s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]).unwrap();
+    let at = s.info(cap).regions[0].base as usize;
+    let h = launch(&mut s, cap, at, b"SPAWNEE.ELF").unwrap();
+    assert!(h > 0, "the row's launch grant, by its name");
+    let tid = s.sys(cap, SYS_SPAWN_EX, [h as usize, 0, 0, 0, 0, 0]).unwrap();
     assert_eq!(tid, s.slot("SPAWNEE.ELF") as isize + 1);
     assert_eq!(s.k.state(s.slot("SPAWNEE.ELF")), State::Ready);
     // No free slot of the row left.
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]), Some(-(Status::Again as isize)));
-    // A row the caller holds no launch capability for.
-    put(b"ECHO.ELF\0");
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]), Some(-(Status::Denied as isize)));
-    // A name that is no row; a request block (not supported: no arguments).
-    put(b"NOSUCH.ELF\0");
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]), Some(-(Status::Denied as isize)));
-    put(b"SPAWNEE.ELF\0");
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, at, 0, 0, 0, 0]), Some(-(Status::Invalid as isize)));
-    // A path outside the caller's memory.
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [0x10, 0, 0, 0, 0, 0]), Some(-(Status::Fault as isize)));
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [h as usize, 0, 0, 0, 0, 0]), Some(-(Status::Again as isize)));
+    // A row the caller holds no launch capability for, and a name that is no
+    // row: no handle names either.
+    assert_eq!(launch(&mut s, cap, at, b"ECHO.ELF"), Some(-(Status::NotFound as isize)));
+    assert_eq!(launch(&mut s, cap, at, b"NOSUCH.ELF"), Some(-(Status::NotFound as isize)));
+    assert_eq!(s.sys(cap, SYS_CAP_INFO, [0x10, CAP_INFO_LAUNCH as usize, 11, 0, 0, 0]), Some(-(Status::Fault as isize)));
+}
+
+/// **The launch capability is the authority**: a spawn naming no handle, a
+/// handle of another kind or one past 32 bits is refused with its typed
+/// status, and micro takes no request block and no path.
+#[test]
+fn spawn_names_its_launch_handle() {
+    let mut s = Sim::shipped();
+    let echo = s.run("ECHO.ELF");
+    s.sys(echo, SYS_IPC_ACCEPT, [0; 6]);
+    let cap = s.run("CAPTEST.ELF");
+    let at = s.info(cap).regions[0].base as usize;
+    let h = launch(&mut s, cap, at, b"SPAWNEE.ELF").unwrap() as usize;
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [0, 0, 0, 0, 0, 0]), Some(-(Status::CapStale as isize)));
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [h | 1 << 32, 0, 0, 0, 0, 0]), Some(-(Status::CapStale as isize)));
+    let ep = s.sys(cap, SYS_CAP_INFO, [0, CAP_INFO_LOOKUP as usize, ty::ENDPOINT.raw() as usize, 0, 0, 0]).unwrap();
+    assert!(ep > 0);
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [ep as usize, 0, 0, 0, 0, 0]), Some(-(Status::CapKind as isize)));
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [h, at, 0, 0, 0, 0]), Some(-(Status::Invalid as isize)), "a request block");
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [h, 0, at, 0, 0, 0]), Some(-(Status::Invalid as isize)), "a path");
+    assert_eq!(s.k.state(s.slot("SPAWNEE.ELF")), State::Unborn, "nothing started");
 }
 
 #[test]
@@ -530,15 +550,10 @@ fn spawn_ex_takes_the_longest_image_name_and_refuses_one_byte_more() {
     let mut s = Sim::boot(SCHED, with_header(caps)).unwrap();
     let cap = s.run("CAPTEST.ELF");
     let at = s.info(cap).regions[0].base as usize;
-    let put = |name: &[u8]| {
-        // SAFETY: inside the task's own part.
-        unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), at as *mut u8, name.len()) };
-    };
-    put(b"ABCDEFGHI.ELF\0");
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]), Some(-(Status::Invalid as isize)));
-    put(b"ABCDEFGH.ELF\0");
+    assert_eq!(launch(&mut s, cap, at, b"ABCDEFGHI.ELF"), Some(-(Status::Invalid as isize)));
     assert_eq!(b"ABCDEFGH.ELF".len(), azos_abi::cap::launch_name::MAX);
-    let tid = s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]).unwrap();
+    let h = launch(&mut s, cap, at, b"ABCDEFGH.ELF").unwrap();
+    let tid = s.sys(cap, SYS_SPAWN_EX, [h as usize, 0, 0, 0, 0, 0]).unwrap();
     assert_eq!(tid, s.slot("ABCDEFGH.ELF") as isize + 1);
     assert_eq!(s.k.state(s.slot("ABCDEFGH.ELF")), State::Ready);
 }
@@ -550,9 +565,8 @@ fn a_spawned_task_has_the_capabilities_of_its_row_and_a_dead_slot_starts_again()
     s.sys(echo, SYS_IPC_ACCEPT, [0; 6]);
     let cap = s.run("CAPTEST.ELF");
     let at = s.info(cap).regions[0].base as usize;
-    // SAFETY: inside the task's own part.
-    unsafe { core::ptr::copy_nonoverlapping(b"SPAWNEE.ELF\0".as_ptr(), at as *mut u8, 12) };
-    s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]).unwrap();
+    let h = launch(&mut s, cap, at, b"SPAWNEE.ELF").unwrap() as usize;
+    s.sys(cap, SYS_SPAWN_EX, [h, 0, 0, 0, 0, 0]).unwrap();
     // CAPTEST (12) is more urgent than SPAWNEE (14): block it to run the child.
     s.sys(cap, SYS_SLEEP_UNTIL, [100000000, SLEEP_RELATIVE as usize, 0, 0, 0, 0]);
     let kid = s.run("SPAWNEE.ELF");
@@ -573,7 +587,7 @@ fn a_spawned_task_has_the_capabilities_of_its_row_and_a_dead_slot_starts_again()
     s.hw.now += TIMEBASE_HZ as u64;
     s.k.on_tick(&mut s.hw);
     let cap = s.run("CAPTEST.ELF");
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [at, 0, 0, 0, 0, 0]), Some(kid as isize + 1));
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [h, 0, 0, 0, 0, 0]), Some(kid as isize + 1));
     assert_eq!(s.k.state(kid), State::Ready);
     // The new incarnation's endpoint capability is a later generation of the
     // same slot: the first incarnation's handle names nothing.
@@ -784,19 +798,18 @@ fn a_server_started_again_serves_again() {
     let (echo, cap) = (s.slot("ECHO.ELF"), s.slot("CAPTEST.ELF"));
     let cap_ = s.run("CAPTEST.ELF");
     assert_eq!(cap_, cap);
-    let name = s.reg(cap, 0);
-    // SAFETY: the first bytes of the task's own part.
-    unsafe { core::ptr::copy_nonoverlapping(b"ECHO.ELF\0".as_ptr(), name as *mut u8, 9) };
+    let at = s.reg(cap, 0);
+    let grant = launch(&mut s, cap, at, b"ECHO.ELF").unwrap() as usize;
     let h = s.ep(cap);
     assert_eq!(s.sys(cap, SYS_IPC_CALL, [h, 0, 1, 2, 3, 4]), Some(-1), "nobody serves it before the launch");
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [name, 0, 0, 0, 0, 0]), Some(echo as isize + 1));
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [grant, 0, 0, 0, 0, 0]), Some(echo as isize + 1));
     s.run("ECHO.ELF");
     let ep = s.ep(echo);
     assert_eq!(s.sys(echo, SYS_CAP_CLOSE, [ep, 0, 0, 0, 0, 0]), Some(0));
     assert_eq!(s.sys(echo, SYS_EXIT, [0; 6]), None);
     s.run("CAPTEST.ELF");
     assert_eq!(s.sys(cap, SYS_IPC_CALL, [h, 0, 1, 2, 3, 4]), Some(-1), "its server ended");
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [name, 0, 0, 0, 0, 0]), Some(echo as isize + 1));
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [grant, 0, 0, 0, 0, 0]), Some(echo as isize + 1));
     s.run("ECHO.ELF");
     assert_eq!(s.sys(echo, SYS_IPC_ACCEPT, [0; 6]), None, "it serves again, so it waits");
     let cap_ = s.run("CAPTEST.ELF");

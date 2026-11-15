@@ -5,12 +5,10 @@
 //! close one.
 
 use azos_abi::call_error::{is_error_word, TableError};
-use azos_abi::cap::{targets::Endpoint, Cap, CapPerms, CapTarget};
-#[cfg(not(target_arch = "riscv32"))]
-use azos_abi::cap::CapRef;
+use azos_abi::cap::{targets::{Endpoint, Launch}, Cap, CapPerms, CapRef, CapTarget};
 use azos_abi::invoke::{ENDPOINT_DERIVE, ENDPOINT_DERIVE_CAVEATS_MAX};
 use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
-use azos_abi::syscall_nr::{CAP_INFO_ENDPOINT, CAP_INFO_LOOKUP, SYS_CAP_CLOSE, SYS_CAP_DERIVE, SYS_CAP_REVOKE, SYS_CAP_INFO};
+use azos_abi::syscall_nr::{CAP_INFO_ENDPOINT, CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, SYS_CAP_CLOSE, SYS_CAP_DERIVE, SYS_CAP_REVOKE, SYS_CAP_INFO};
 
 use super::{invoke_desc, syscall1, syscall4};
 #[cfg(not(target_arch = "riscv32"))]
@@ -31,6 +29,14 @@ pub fn lookup<T: CapTarget>(resource: u32) -> Result<Cap<T>, TableError> {
 pub fn lookup_endpoint(name: &[u8], need: CapPerms, deny: CapPerms) -> Result<Cap<Endpoint>, TableError> {
     let masks = need.bits() as u64 | (deny.bits() as u64) << 8;
     handle(unsafe { syscall4(SYS_CAP_INFO, name.as_ptr() as u64, CAP_INFO_ENDPOINT, name.len() as u64, masks) })
+}
+
+/// The caller's launch grant on `target` (`TOOLBOX.ELF`, or `pkg.` and a
+/// package id), which `domain::spawn` takes: a view, never closed.
+#[inline(always)]
+pub fn launch(target: &[u8]) -> Result<CapRef<'static, Launch>, TableError> {
+    handle(unsafe { syscall4(SYS_CAP_INFO, target.as_ptr() as u64, CAP_INFO_LAUNCH, target.len() as u64, 0) })
+        .map(Cap::<Launch>::leak)
 }
 
 /// A copy of the unbadged endpoint capability `ep` carrying `badge`, with

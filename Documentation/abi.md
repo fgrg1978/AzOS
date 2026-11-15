@@ -93,11 +93,11 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 
 | Nr | Name | Family | Case | Summary |
 |---:|---|---|:-:|---|
-| 1 | `SYS_CAP_INFO` | handles | A | Query what the caller holds without using it: `CAP_INFO_LOOKUP` (find a handle by type and resource), `CAP_INFO_QUERY` (type, rights, badge, expiry of a handle), `CAP_INFO_ENDPOINT` (the handle on the endpoint named `endpoint.<name>` holding the rights asked for and none of those refused; `NotFound` no such grant in the caller's row, `CapStale` granted and not held). |
+| 1 | `SYS_CAP_INFO` | handles | A | Query what the caller holds without using it: `CAP_INFO_LOOKUP` (find a handle by type and resource), `CAP_INFO_QUERY` (type, rights, badge, expiry of a handle), `CAP_INFO_ENDPOINT` (the handle on the endpoint named `endpoint.<name>` holding the rights asked for and none of those refused; `NotFound` no such grant in the caller's row, `CapStale` granted and not held), `CAP_INFO_LAUNCH` (the caller's `Cap<Launch>` on a target named by its image name or `pkg.` and a package id; `NotFound` none held). |
 | 2 | `SYS_CAP_CLOSE` | handles | A | Delete a handle and release what it names, by type. Only the caller's own slot goes: copies made from it stay alive (`SYS_CAP_REVOKE` takes them back). A second close is `CapStale`. |
 | 3 | `SYS_CAP_DERIVE` | handles | A | From an endpoint handle with `DUP`: mint a child with a subset of the rights, a non-zero badge and an expiry. A kernel-hosted endpoint refuses. |
 | 4 | `SYS_CAP_REVOKE` | handles | A | Revoke everything derived from a handle and keep it; returns the replacement handle (the old value is stale). |
-| 5 | `SYS_SPAWN_EX` | domain | A | Start the image at a path under the profile and topology row bound to its digest. Needs a `ty::LAUNCH` capability with `EXEC` for the image, or for the signed package that carries it; the answer is one `exec-grant` decision record. Optional `SpawnReq` block (`crates/core/abi/src/ushell.rs`): argv, environment, working directory, a move list of up to 8 entries (file handles, a pipe's region, the console, or a badged endpoint call capability moved with the call right alone into a row whose `receives` names the endpoint: `Move::kind`, version 2), and the flags `SPAWN_F_DIE_WITH_PARENT`, `SPAWN_F_CONSOLE_IN` (lend console input to a Linux child) and `SPAWN_F_USER` (the child is a logged-in user's session; spends the caller's login grant). The block is in/out (version 3): the kernel writes a `ty::DOMAIN` handle to the child's Domain (`READ \| WRITE`) into `SpawnReq::domain_cap` before the child runs, so the block must be writable memory (`-EFAULT` otherwise, nothing created). Returns the child's TID. |
+| 5 | `SYS_SPAWN_EX` | domain | A | Start the bytes at a path (`a2`) under the profile and topology row bound to their digest, by the `Cap<Launch>` handle in `a0` (`EXEC`; found with `CAP_INFO_LAUNCH`): a word that is no such handle is `CapStale`, `CapKind` or `CapPerms`, and the grant must be on the image or on the signed package that carries it; the answer is one `exec-grant` decision record. AzOS-micro starts the row the grant names (`a1 = a2 = 0`). Optional `SpawnReq` block (`crates/core/abi/src/ushell.rs`): argv, environment, working directory, a move list of up to 8 entries (file handles, a pipe's region, the console, or a badged endpoint call capability moved with the call right alone into a row whose `receives` names the endpoint: `Move::kind`, version 2), and the flags `SPAWN_F_DIE_WITH_PARENT`, `SPAWN_F_CONSOLE_IN` (lend console input to a Linux child) and `SPAWN_F_USER` (the child is a logged-in user's session; spends the caller's login grant). The block is in/out (version 3): the kernel writes a `ty::DOMAIN` handle to the child's Domain (`READ \| WRITE`) into `SpawnReq::domain_cap` before the child runs, so the block must be writable memory (`-EFAULT` otherwise, nothing created). Returns the child's TID. |
 | 6 | `SYS_THREAD_CREATE` | domain | A | New thread of the calling process: entry, stack top, argument, clear-tid word address, thread pointer (0 starts the thread with a zero one, on every ISA). Returns its `Cap<Thread>` (no number names a thread; `TableFull` and the thread is not started when no slot is free). At most `GROUP_THREADS_MAX` (16) threads per process and `GROUPS_MAX` (8) multi-thread processes. |
 | 7 | `SYS_THREAD_EXIT` | domain | A | End only the calling thread. Does not return. |
 | 8 | `SYS_EXIT` | domain | A | End the whole process with the code in `a0`, masked to 16 bits: its exit note is `Exited(a0 & 0xffff)` (`exit_note`). Does not return. |
@@ -718,7 +718,7 @@ constants (the minor's is `>= 0` and folds away).
 
 ## ABI version
 
-`ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 9: version 3's table (version
+`ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 10: version 3's table (version
 2's, with the descriptor-form `SYS_IPC_ACCEPT` reading `a1` as flags) with the
 native statuses (4), native sockets (5), the typed native calls (6: the stop
 reason, the exit note, the startup roles, the native file and memory words,
@@ -729,7 +729,9 @@ the tolerant exit note and stat record) and the handles where task ids were
 (8: `DOMAIN_WAIT` on a child's `Cap<Domain>` or `DOMAIN_SELF` with the note in
 its reply word, `DOMAIN_SUP_GIVE_UP`'s and `SYS_SCHEDCTL`'s handle) and the
 [version header](#the-version-header) at the start of the four structs that
-cross the boundary whole (9). It versions the syscall surface; the statuses
+cross the boundary whole (9), and the launch grant named by handle (10:
+`SYS_SPAWN_EX` takes the `Cap<Launch>` in `a0` and the path in `a2`,
+`CAP_INFO_LAUNCH` finds a grant by name). It versions the syscall surface; the statuses
 have their own `STATUS_VERSION`, and each of the four structs its header (the
 io_ring page's major 7: the header at the page's start; an entry with an
 unnamed flag bit or a field its opcode does not read is refused). A program and a kernel compare it at two places:

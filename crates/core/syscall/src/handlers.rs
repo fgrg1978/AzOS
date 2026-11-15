@@ -4023,7 +4023,7 @@ fn cap_lookup_shm(resource: u32) -> i64 {
 }
 
 #[inline(always)]
-fn cap_lookup_in_own_table(kind: azos_abi::cap::CapType, resource: u32) -> i64 {
+pub(crate) fn cap_lookup_in_own_table(kind: azos_abi::cap::CapType, resource: u32) -> i64 {
     use azos_abi::error::Status;
     // lock-free with Kconfig RCU_QSBR (`cap_store::read_own_table`).
     match azos_caps::cap_store::read_own_table(|t| t.lookup(kind, resource)) {
