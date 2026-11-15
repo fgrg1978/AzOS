@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""The WCET point index, crates/drivers/sys/wcet_points.json, from the
+"""The WCET point index, crates/core/wcet/wcet_points.json, from the
 `#[wcet(...)]` annotations under crates/, tests/host/ and tests/qemu/.
 
-azos_drv_sys's build script turns the committed index into its POINT_* consts
+azos_wcet's build script turns the committed index into its POINT_* consts
 and watches nothing else: a scan of the tree from the build script made every
-`.rs` edit anywhere rebuild azos_drv_sys and every crate above it.
+`.rs` edit anywhere rebuild azos_wcet and every crate above it.
 
   wcet_points.py --write      rewrite the index (after adding or removing an annotation)
   wcet_points.py --check      exit 1 when the index is not what the tree says
@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import azos_tools  # noqa: E402
 
 ROOT = os.path.realpath(azos_tools.ROOT)
-INDEX = os.path.join("crates", "drivers", "sys", "wcet_points.json")
+INDEX = os.path.join("crates", "core", "wcet", "wcet_points.json")
 SCAN_ROOTS = ("crates", "tests/host", "tests/qemu")
 FIXED = ["pid_loop", "sensor_read", "ctx_switch", "timer_isr", "actuator_write",
          "net_send", "cnn_infer", "lidar_scan", "path_plan"]

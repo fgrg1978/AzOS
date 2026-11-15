@@ -68,15 +68,15 @@ impl Default for MsiIrq {
 
 impl Irq for MsiIrq {
     fn wait(&self, timeout_us: u64) -> bool {
-        let f = crate::timebase::TIMER_FREQ;
-        let deadline = crate::timebase::now()
+        let f = azos_time::TIMER_FREQ;
+        let deadline = azos_time::now()
             .saturating_add((timeout_us / 1_000_000).saturating_mul(f).saturating_add(timeout_us % 1_000_000 * f / 1_000_000));
         let tid = azos_sync::wait_seam::current();
         loop {
             if self.fired.swap(false, Ordering::SeqCst) {
                 return true;
             }
-            if crate::timebase::now() >= deadline {
+            if azos_time::now() >= deadline {
                 return false;
             }
             if tid == 0 {

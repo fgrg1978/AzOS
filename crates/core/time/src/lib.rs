@@ -63,6 +63,10 @@ pub mod nohz;
 pub mod source;
 pub mod timer_arm;
 
+/// The clock discipline (PLL/FLL on the wall clock's offset), with no hardware
+/// in it (host-tested in `tests/host/drivers-tests`).
+pub mod clockdisc;
+
 pub use source::TimeSource;
 
 /// The kernel's clock: the ISA's counter and comparator behind

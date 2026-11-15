@@ -77,7 +77,15 @@
 //!                  between an unlock and a lock.
 //! ```
 
+
+#![no_std]
 #![allow(dead_code)]
+
+// The register logic of the watchdogs this crate drives as found backends.
+#[cfg(feature = "wdt-sbsa")]
+pub mod wdt_sbsa;
+#[cfg(feature = "wdt-sp5100")]
+pub mod wdt_sp5100;
 
 const WDT_LOAD:    usize = 0x000;
 const WDT_VALUE:   usize = 0x004;
@@ -227,7 +235,7 @@ mod sbsa {
     fn arm(ms: u32) -> u32 {
         let Some(f) = frames() else { return 0 };
         let v = VERSION.load(Ordering::Relaxed);
-        let (wor, armed) = g::wor_for_ms(ms, crate::timebase::counter_freq(), v);
+        let (wor, armed) = g::wor_for_ms(ms, azos_time::counter_freq(), v);
         g::arm(&f, wor, v);
         armed
     }
@@ -416,9 +424,9 @@ pub fn pm_reset(halt: bool) {
     use azos_drv_power::bcm2835_pm as p;
     let Some(base) = pm::WINDOW.base() else { return };
     p::restart(&pm::regs(base), if halt { p::PARTITION_HALT } else { 0 });
-    let start = crate::timebase::now();
-    let wait = crate::timebase::freq() / 1000;
-    while crate::timebase::now().wrapping_sub(start) < wait {
+    let start = azos_time::now();
+    let wait = azos_time::freq() / 1000;
+    while azos_time::now().wrapping_sub(start) < wait {
         core::hint::spin_loop();
     }
 }

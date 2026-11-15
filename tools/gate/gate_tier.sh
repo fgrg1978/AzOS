@@ -187,7 +187,7 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
-# The WCET point index azos_drv_sys builds from is what the #[wcet(...)]
+# The WCET point index azos_wcet builds from is what the #[wcet(...)]
 # annotations say (tools/build/wcet_points.py; `--write` after adding or removing one).
 if [ "$lints" = 1 ]; then
     printf "  %-26s" "wcet point index..."

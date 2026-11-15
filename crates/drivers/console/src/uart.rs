@@ -148,7 +148,7 @@ pub fn acquire() -> UartGuard {
     UartGuard {
         prev_sstatus,
         #[cfg(feature = "console-splice-smoke")]
-        t0: crate::timebase::now(),
+        t0: azos_time::now(),
     }
 }
 
@@ -172,7 +172,7 @@ pub fn try_acquire() -> Option<UartGuard> {
     Some(UartGuard {
         prev_sstatus,
         #[cfg(feature = "console-splice-smoke")]
-        t0: crate::timebase::now(),
+        t0: azos_time::now(),
     })
 }
 
@@ -856,7 +856,7 @@ pub fn console_defer_stats() -> (usize, u32, u64) {
 
 /// Gate-only measurement for the `console-splice-smoke` reproducer: how long
 /// [`console_write_ring3`] holds the UART lock (interrupts masked) per hold,
-/// and how long one call takes end to end. Units are [`crate::timebase::now`]
+/// and how long one call takes end to end. Units are [`azos_time::now`]
 /// ticks (10 MHz on QEMU `virt` riscv64; the generic counter's frequency on
 /// aarch64). Compiled out of every other build.
 #[cfg(feature = "console-splice-smoke")]
@@ -872,12 +872,12 @@ pub mod ring3_probe {
 
     #[inline]
     pub(super) fn start() -> u64 {
-        crate::timebase::now()
+        azos_time::now()
     }
 
     #[inline]
     pub(super) fn end_hold(t0: u64) {
-        let d = crate::timebase::now().wrapping_sub(t0);
+        let d = azos_time::now().wrapping_sub(t0);
         MAX_HOLD.fetch_max(d, Ordering::Relaxed);
         HOLDS.fetch_add(1, Ordering::Relaxed);
         TOTAL_HOLD.fetch_add(d, Ordering::Relaxed);
@@ -885,7 +885,7 @@ pub mod ring3_probe {
 
     #[inline]
     pub(super) fn end_call(t0: u64) {
-        let d = crate::timebase::now().wrapping_sub(t0);
+        let d = azos_time::now().wrapping_sub(t0);
         MAX_CALL.fetch_max(d, Ordering::Relaxed);
         CALLS.fetch_add(1, Ordering::Relaxed);
         TOTAL_CALL.fetch_add(d, Ordering::Relaxed);
@@ -978,7 +978,7 @@ pub mod lock_probe {
 
     #[inline]
     pub(super) fn end_hold(t0: u64) {
-        let d = crate::timebase::now().wrapping_sub(t0);
+        let d = azos_time::now().wrapping_sub(t0);
         MAX_HOLD.fetch_max(d, Ordering::Relaxed);
         HOLDS.fetch_add(1, Ordering::Relaxed);
         TOTAL_HOLD.fetch_add(d, Ordering::Relaxed);

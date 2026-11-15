@@ -44,9 +44,9 @@ pub fn record(level: usize, module: &'static str, msg: &[u8], partial: bool, tru
     if truncated {
         flags |= wire::FLAG_TRUNC;
     }
-    let (len, flags) = wire::encoded(msg, flags | crate::timebase::stamp_flags());
+    let (len, flags) = wire::encoded(msg, flags | stamp_flags());
     let h = azos_records::Head {
-        ts: crate::timebase::now(),
+        ts: azos_time::now(),
         clock: azos_records::CLOCK_TIMEBASE,
         kind: level as u16,
         len,
@@ -81,4 +81,11 @@ pub fn arm_stale_canary() {
     if STALE_ASKED.load(core::sync::atomic::Ordering::Relaxed) {
         STALE_CANARY.store(true, core::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// The `flags` a record stamped now carries: [`azos_records::FLAG_CLOCK_UNCALIBRATED`]
+/// while [`azos_time::now`] does not yet run at `TIMER_FREQ` (x86_64 before `timer_probe`).
+#[inline]
+pub fn stamp_flags() -> u8 {
+    if azos_time::calibrated() { 0 } else { azos_records::FLAG_CLOCK_UNCALIBRATED }
 }
