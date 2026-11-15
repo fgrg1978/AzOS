@@ -126,9 +126,14 @@ pub fn esc_disarm_panic() {
         // lock-free (see that function's doc in `pwm.rs`). `pwm_disable`
         // takes the PWM lock; calling it here could spin forever in the
         // panic handler exactly like the lock this whole class of `_panic`
-        // function exists to avoid. Zero duty is "motor stop" regardless
-        // of the enable bit.
+        // function exists to avoid. The output is then disabled through the
+        // lock-free `pwm_disable_panic`, so it ends off and not only at 0 %.
+        // A wheel's channel stays enabled: the motor layer owns its enable.
         let _ = azos_drv_actuator::pwm::pwm_set_duty_pct_panic(i as u32, 0);
+        #[cfg(not(feature = "esc-disarm-panic-enabled-canary"))]
+        if !is_wheel_channel(i as u32) {
+            let _ = azos_drv_actuator::pwm::pwm_disable_panic(i as u32);
+        }
     }
     ESC_ARMED.store(false, Ordering::Release);
 }

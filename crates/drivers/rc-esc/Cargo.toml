@@ -16,6 +16,8 @@ rpi5 = []
 esc-wheel-channel-canary = []
 # Host-suite canaries: arm/disarm touch a wheel's channel; a refused throttle reports success.
 esc-disarm-wheel-canary = []
+# Host-suite canary (tests/host/behavior-tests): the panic disarm leaves the outputs enabled.
+esc-disarm-panic-enabled-canary = []
 esc-refusal-silent-canary = []
 # Host-suite canary (tests/host/behavior-tests): the disarm prints a console line.
 esc-disarm-print-canary = []

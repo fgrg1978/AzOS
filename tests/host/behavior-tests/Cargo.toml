@@ -56,6 +56,8 @@ esc-arm-unconditional-canary = []
 # esc_rule.rs: the latch is not read again after the ESCs arm.
 esc-arm-recheck-canary = []
 esc-disarm-wheel-canary = []
+# esc.rs: the panic disarm leaves the outputs enabled.
+esc-disarm-panic-enabled-canary = []
 esc-refusal-silent-canary = []
 # estop.rs: the release stamps after the latch bit drops; a raced release has the refused-clear code.
 estop-stamp-after-canary = []

@@ -15,6 +15,8 @@ spacemit = []
 pid-no-rebaseline-canary = []
 # MAX_DT_MS is the default's literal, not the Kconfig value.
 pid-max-dt-fixed-canary = []
+# The simulated panic disable takes the channel's configuration lock.
+pwm-disable-panic-lock-canary = []
 
 [dependencies]
 azos_drvkit = { workspace = true, features = ["window"] }

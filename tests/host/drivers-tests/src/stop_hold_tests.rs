@@ -219,3 +219,49 @@ fn the_simulated_pwm_refuses_a_period_shorter_than_its_duty() {
     assert_eq!(pwm::pwm_set_period(C, 600_000), 0, "a period equal to the duty");
     assert_eq!(pwm::pwm_set_duty(C, 0), 0);
 }
+
+/// **The panic disable takes no lock.** A writer stalled inside the channel's
+/// configuration lock must not hold the panic path: the disable, called from
+/// another thread while the lock is held, finishes, and the channel is off.
+///
+/// **Canary** (`pwm-disable-panic-lock-canary`): the simulated panic disable
+/// takes the lock, so the call is still waiting when the test gives up.
+#[test]
+fn panic_disable_takes_no_lock() {
+    const C: u32 = 7;
+    assert_eq!(pwm::pwm_enable(C), 0);
+    let stalled = pwm::config_lock_for_test(C);
+    let done = Arc::new(AtomicBool::new(false));
+    let t = {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            assert_eq!(pwm::pwm_disable_panic(C), 0);
+            done.store(true, SeqCst);
+        })
+    };
+    let mut spins = 0u64;
+    while !done.load(SeqCst) && spins < 200_000 {
+        std::thread::yield_now();
+        spins += 1;
+    }
+    let finished = done.load(SeqCst);
+    drop(stalled);
+    t.join().unwrap();
+    assert!(finished, "the panic disable waited on the configuration lock");
+    assert_eq!(pwm::pwm_get(C).map(|c| c.enabled), Some(false));
+}
+
+/// The panic disable switches the output off and leaves the duty and period
+/// alone; an unknown channel is refused.
+#[test]
+fn panic_disable_switches_output_off() {
+    const C: u32 = 5;
+    assert_eq!(pwm::pwm_set_period(C, 1_000_000), 0);
+    assert_eq!(pwm::pwm_set_duty_pct(C, 40), 0);
+    assert_eq!(pwm::pwm_enable(C), 0);
+    assert_eq!(pwm::pwm_disable_panic(C), 0);
+    let c = pwm::pwm_get(C).unwrap();
+    assert!(!c.enabled);
+    assert_eq!((c.period_ns, c.duty_ns), (1_000_000, 400_000));
+    assert_eq!(pwm::pwm_disable_panic(99), -1);
+}
