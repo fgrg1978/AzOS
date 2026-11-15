@@ -13272,6 +13272,7 @@ host_job host_canary_row "version: an older minor taken canary" abi-tests versio
 host_job host_canary_row "version: a short struct taken canary" abi-tests version-size-unchecked-canary a_short_struct_is_refused
 host_job host_canary_row "version: a newer minor refused canary" abi-tests version-exact-canary a_newer_minor_is_read
 host_job host_canary_row "version: a newer consumer served canary" abi-tests version-newer-served-canary a_newer_consumer_is_refused
+host_job host_canary_row "descriptor: write-back past the declared size canary" abi-tests msg-write-back-whole-canary write_back_stops_at_size
 host_job host_canary_row "version: ring page of another major canary" libsys-tests version-major-ignored-canary a_setup_checks_the_page_and_closes_what_it_refuses
 host_job host_canary_row "version: newer ring page refused canary" libsys-tests version-exact-canary a_newer_ring_page_is_read
 host_job host_canary_row "version: kernel takes another major canary" syscall-tests version-major-ignored-canary a_descriptor_must_be_readable_well_formed_and_carry_no_capability

@@ -104,7 +104,7 @@ fn server(rig: usize) {
     }
     let mut first = true;
     loop {
-        let mut req = MsgDesc::default();
+        let mut req = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
         let h = dispatch(SYS_IPC_ACCEPT, [&mut req as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut SyscallOut::new());
         if h < 0 {
             continue;

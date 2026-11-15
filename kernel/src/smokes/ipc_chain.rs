@@ -114,7 +114,7 @@ fn ch_server(k: usize) {
         return;
     }
     CH_READY[k].store(true, Ordering::Release);
-    let mut m = MsgDesc::default();
+    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
     let mut out = SyscallOut::new();
     let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
     if h < 0 {
@@ -246,7 +246,7 @@ fn late_server(_: usize) {
     LATE_READY.store(true, Ordering::Release);
     let mut out = SyscallOut::new();
     for n in 0..2 {
-        let mut m = MsgDesc::default();
+        let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
         let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
         if h < 0 {
             return;
@@ -344,7 +344,7 @@ fn die_server(_: usize) {
         return;
     }
     DIE_READY.store(true, Ordering::Release);
-    let mut m = MsgDesc::default();
+    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
     let mut out = SyscallOut::new();
     let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
     if h < 0 {
@@ -424,7 +424,7 @@ fn bud_server(_: usize) {
         return;
     }
     BUD_READY.store(true, Ordering::Release);
-    let mut m = MsgDesc::default();
+    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
     let mut out = SyscallOut::new();
     let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
     if h < 0 {
@@ -603,7 +603,7 @@ fn dm_act(_: usize) {
     DM_ACT_READY.store(true, Ordering::Release);
     let mut out = SyscallOut::new();
     while !DM_STOP.load(Ordering::Acquire) {
-        let mut m = MsgDesc::default();
+        let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
         let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
         if h < 0 {
             continue;
@@ -625,7 +625,7 @@ fn dm_filter(_: usize) {
     DM_FILTER_READY.store(true, Ordering::Release);
     let mut out = SyscallOut::new();
     while !DM_STOP.load(Ordering::Acquire) {
-        let mut m = MsgDesc::default();
+        let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
         let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
         if h < 0 {
             continue;
@@ -773,7 +773,7 @@ fn rr_server(_: usize) {
         return;
     }
     RR_READY.store(true, Ordering::Release);
-    let mut m = MsgDesc::default();
+    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
     let mut out = SyscallOut::new();
     let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
     if h < 0 {
@@ -834,7 +834,7 @@ fn cn_server(_: usize) {
         return;
     }
     CN_READY.store(true, Ordering::Release);
-    let mut m = MsgDesc::default();
+    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
     let mut out = SyscallOut::new();
     let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
     if h < 0 {
@@ -925,7 +925,7 @@ fn sl_server(_: usize) {
         return;
     }
     SL_READY.store(true, Ordering::Release);
-    let mut m = MsgDesc::default();
+    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
     let mut out = SyscallOut::new();
     let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
     if h < 0 {

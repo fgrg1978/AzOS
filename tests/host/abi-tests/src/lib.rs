@@ -2118,6 +2118,19 @@ mod version_header {
         assert!(startup(STARTUP_VERSION, 0));
     }
 
+    /// **The kernel writes no more of a descriptor than its writer declared**,
+    /// and never more than its own struct.
+    ///
+    /// **Canary.** `msg-write-back-whole-canary`: the whole struct is written.
+    #[test]
+    fn write_back_stops_at_size() {
+        use azos_abi::ipc_msg::MsgDesc;
+        let own = core::mem::size_of::<MsgDesc>();
+        assert_eq!(MsgDesc::write_back_len(Header::new(MSG_MAJOR, 0, 100)), 100);
+        assert_eq!(MsgDesc::write_back_len(Header::new(MSG_MAJOR, 1, own as u32 + 64)), own);
+        assert_eq!(MsgDesc::write_back_len(MSG_VERSION), own);
+    }
+
     #[test]
     fn a_version_is_one_word() {
         use azos_abi::version::{Version, ABI_V1};

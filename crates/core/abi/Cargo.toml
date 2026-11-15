@@ -64,3 +64,6 @@ version-minor-unchecked-canary = []
 version-size-unchecked-canary = []
 version-exact-canary = []
 version-newer-served-canary = []
+# Canary of `MsgDesc::write_back_len` (`abi-tests`): the kernel writes its whole
+# descriptor back, past the size the caller declared.
+msg-write-back-whole-canary = []

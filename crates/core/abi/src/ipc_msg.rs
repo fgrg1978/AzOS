@@ -213,6 +213,18 @@ impl MsgDesc {
             && self.label & !LABEL_KNOWN == 0
     }
 
+    /// The bytes the kernel writes back into a descriptor whose header is
+    /// `declared`: its own struct, never past the size the caller declared.
+    #[inline(always)]
+    pub const fn write_back_len(declared: Header) -> usize {
+        let own = core::mem::size_of::<MsgDesc>();
+        if (declared.size as usize) < own && !cfg!(feature = "msg-write-back-whole-canary") {
+            declared.size as usize
+        } else {
+            own
+        }
+    }
+
     /// The header names this major, a minor this ABI takes and at least the
     /// bytes of [`MSG_MIN_SIZE`]. A newer minor's tail past them is not read.
     #[inline(always)]

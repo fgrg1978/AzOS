@@ -20,7 +20,11 @@
 
 use azos_abi::cap::{CapHandle, CapPerms};
 use azos_abi::error::Status;
-use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, LABEL_KNOWN, MSG_BADGED, MSG_KEEP, MSG_LATE, MSG_VERSION};
+use azos_abi::ipc_msg::{
+    CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, LABEL_KNOWN, MSG_BADGED, MSG_KEEP, MSG_LATE, MSG_MAJOR, MSG_MIN_MINOR,
+    MSG_MIN_SIZE, MSG_VERSION,
+};
+use azos_abi::version::{check, Header};
 use azos_caps::cap_store::{self, CapXfer};
 use azos_ipc::fastcall::{self, Collected, Held, Payload, V2_CAPS, V2_WORDS, WORDS};
 use crate::ipc_deadline::Chain;
@@ -59,9 +63,10 @@ fn read_desc(ptr: u64) -> Option<MsgDesc> {
     azos_sched::UserPtr::<MsgDesc>::new(ptr).read().ok()
 }
 
-/// Write `d` at `ptr`.
-fn write_desc(ptr: u64, d: &MsgDesc) -> bool {
-    azos_sched::UserPtr::<MsgDesc>::new(ptr).write(d).is_ok()
+/// Write `d` at `ptr`, into a descriptor whose header is `declared`: never
+/// past the size its writer declared (`MsgDesc::write_back_len`).
+fn write_desc(ptr: u64, d: &MsgDesc, declared: Header) -> bool {
+    azos_sched::UserPtr::<MsgDesc>::new(ptr).write_prefix(d, MsgDesc::write_back_len(declared)).is_ok()
 }
 
 const NO_XFER: CapXfer = CapXfer::new(CapHandle(0), false);
@@ -194,9 +199,9 @@ pub fn sys_ipc_call_v2(ep_raw: u64, msg_ptr: u64) -> i64 {
     let Some(d) = read_desc(msg_ptr) else { return efault() };
     let mut out = MsgDesc::default();
     match call_v2(ep_raw, &d, &mut out) {
-        0 => if write_desc(msg_ptr, &out) { 0 } else { efault() },
+        0 => if write_desc(msg_ptr, &out, d.version) { 0 } else { efault() },
         // The counter-offer of a refused admission goes back the same way.
-        e if e == ADMISSION => if write_desc(msg_ptr, &out) { e } else { efault() },
+        e if e == ADMISSION => if write_desc(msg_ptr, &out, d.version) { e } else { efault() },
         e => e,
     }
 }
@@ -697,8 +702,14 @@ pub fn sys_ipc_accept_v2(msg_ptr: u64, flags: u64) -> i64 {
         return einval();
     }
     // The buffer is checked before a call is taken, so an unwritable one
-    // never strands an accepted call.
-    if !write_desc(msg_ptr, &MsgDesc::default()) {
+    // never strands an accepted call: its header (one 8-byte read) names a
+    // descriptor of this ABI and the bytes the server laid out, and those are
+    // writable.
+    let Ok(declared) = azos_sched::UserPtr::<Header>::new(msg_ptr).read() else { return efault() };
+    if check(declared, MSG_MAJOR, MSG_MIN_MINOR, MSG_MIN_SIZE).is_err() {
+        return einval();
+    }
+    if !write_desc(msg_ptr, &MsgDesc::default(), declared) {
         return efault();
     }
     let (idx, tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
@@ -736,7 +747,7 @@ pub fn sys_ipc_accept_v2(msg_ptr: u64, flags: u64) -> i64 {
     let d = if fastcall::more_queued(idx) { MsgDesc { flags: d.flags | azos_abi::ipc_msg::MSG_MORE, ..d } } else { d };
     // The server works on this request's data until it replies.
     azos_ipc::endpoint::label::enter(tid, d.label);
-    if write_desc(msg_ptr, &d) { h } else { efault() }
+    if write_desc(msg_ptr, &d, declared) { h } else { efault() }
 }
 
 /// `SYS_IPC_REPLY` — `a0` = call handle, `a1 = *const MsgDesc`. See the
