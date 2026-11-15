@@ -58,6 +58,10 @@ const ERR_DATA_CRC: u32 = 1 << 21;
 const ERR_ADMA: u32 = 1 << 25;
 
 const CARD_SECTORS: usize = 8192;
+/// A 48-bit command and its 48-bit response at the 400 kHz identification clock.
+const CMD_BUS_US: u64 = 250;
+/// An upper bound on one register read over the controller's bus.
+const STATUS_READ_US: u64 = 1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Fault {
@@ -195,6 +199,7 @@ impl Inner {
         let trnmod = self.get16(R_TRNMOD);
         let blkcnt = self.get16(R_BLKCNT);
         self.cmds.push(cmd);
+        crate::clint::advance_us(CMD_BUS_US);
 
         if self.fault == Fault::CmdTimeout || self.mute.contains(&cmd) {
             if self.fault == Fault::CmdTimeout {
@@ -222,6 +227,11 @@ impl Inner {
             (true, 41) => {
                 // Powered up after a few polls, like a real card.
                 self.acmd41_polls += 1;
+                if self.acmd41_polls > 10_000 {
+                    self.violation("ACMD41 polled past any bound by time");
+                    self.stages.push_back(ERR_CMD_TIMEOUT);
+                    return;
+                }
                 let up = if self.acmd41_polls >= self.acmd41_after { 1u32 << 31 } else { 0 };
                 resp[0] = up | 0x00FF_8000 | if self.sdhc { 1 << 30 } else { 0 };
                 if up != 0 { self.state = ST_READY; }
@@ -469,6 +479,7 @@ impl Mock {
         self.with(|i| match off {
             R_INT_STATUS => {
                 i.status_reads += 1;
+                crate::clint::advance_us(STATUS_READ_US);
                 if i.get32(R_SIGNAL) == 0 {
                     i.poll_reads += 1;
                     if i.poll_reads >= i.latency { i.release_one(); }
@@ -596,6 +607,10 @@ fn pattern(sectors: usize, seed: u8) -> Vec<u8> {
 fn counts() -> (u32, u32, u32, u32) {
     let (taken, slept) = mmc::mmc_irq_counts(SLOT);
     (BLOCKS.load(Ordering::SeqCst), WAKES.load(Ordering::SeqCst), taken, slept)
+}
+
+fn us_since(t0: u64) -> u64 {
+    (crate::now() - t0) * 1_000_000 / crate::TIMER_FREQ
 }
 
 fn clean(m: &Mock) {
@@ -876,14 +891,25 @@ fn the_capacity_is_the_cards_csd_and_a_request_past_it_is_refused() {
 }
 
 /// **Discriminates.** The ACMD41 loop is bounded by time, not by a count of
-/// iterations: a card that powers up only after thousands of polls (still well
-/// inside the SD spec's second on this model) is initialised. Canary
-/// `mmc-init-unchecked-canary` (1000 iterations).
+/// iterations, on virtual time the model's commands advance: a card that powers
+/// up after 1200 polls (0.73 s) is initialised, and one that never does is
+/// given up on at the SD spec's second. Canary `mmc-init-unchecked-canary`
+/// (1000 iterations).
 #[test]
 fn a_card_that_powers_up_late_is_initialised_and_the_loop_is_bounded_by_time() {
+    let _t = crate::clint::VirtualTime::start();
+    {
+        let (_g, m) = fresh(true);
+        m.with(|i| i.acmd41_after = 1200);
+        assert!(mmc::init_on(&*m, SLOT), "ACMD41 was given up on after a count of iterations");
+        clean(&m);
+    }
     let (_g, m) = fresh(true);
-    m.with(|i| i.acmd41_after = 4000);
-    assert!(mmc::init_on(&*m, SLOT), "ACMD41 was given up on after a count of iterations");
+    m.with(|i| i.acmd41_after = u32::MAX);
+    let t0 = crate::now();
+    assert!(!mmc::init_on(&*m, SLOT));
+    let waited_us = us_since(t0);
+    assert!((1_000_000..1_010_000).contains(&waited_us), "gave up after {waited_us} us");
     clean(&m);
 }
 
@@ -894,11 +920,12 @@ fn a_card_that_powers_up_late_is_initialised_and_the_loop_is_bounded_by_time() {
 /// `mmc-init-unchecked-canary`.
 #[test]
 fn init_gives_up_at_the_first_command_the_controller_does_not_complete() {
+    let _t = crate::clint::VirtualTime::start();
     let (_g, m) = fresh(true);
     m.with(|i| i.mute = vec![55]);
-    let t = std::time::Instant::now();
+    let t0 = crate::now();
     assert!(!mmc::init_on(&*m, SLOT));
-    assert!(t.elapsed() < std::time::Duration::from_secs(1), "init took {:?}", t.elapsed());
+    assert!(us_since(t0) < 10_000, "init took {} us", us_since(t0));
     m.with(|i| assert_eq!(i.cmds.iter().filter(|&&c| c == 55).count(), 1, "{:?}", i.cmds.len()));
 }
 
@@ -962,21 +989,22 @@ fn a_read_the_card_could_not_correct_is_an_error_and_a_refused_one_does_not_wait
 }
 
 /// **Discriminates.** `mmc_flush` does not hammer the card with CMD13 while
-/// it programs when completions are polled: the polls are spaced (200 us), so
-/// 30 of them take at least 4 ms (back to back they take a few tens of
-/// microseconds on the model). Canary `mmc-no-poll-pause-canary`.
+/// it programs when completions are polled: the 30 polls in prg are each
+/// followed by a 200 us pause, on top of the 31 commands' bus time. Canary
+/// `mmc-no-poll-pause-canary`.
 #[test]
 fn flush_polls_the_card_status_with_a_pause_between_the_polls() {
+    let _t = crate::clint::VirtualTime::start();
     let (_g, m) = setup(true);
     mmc::write_on(&*m, SLOT, 2, 4, &pattern(4, 0x01)).unwrap();
     m.with(|i| { i.prg_polls = 30; i.cmds.clear(); });
     mmc::write_on(&*m, SLOT, 2, 4, &pattern(4, 0x02)).unwrap();
     m.with(|i| i.cmds.clear());
-    let t = std::time::Instant::now();
+    let t0 = crate::now();
     mmc::flush_on(&*m, SLOT).expect("flush");
-    let took = t.elapsed();
+    let took_us = us_since(t0);
     m.with(|i| assert_eq!(i.cmds.len(), 31, "30 polls in prg, one in tran"));
-    assert!(took >= std::time::Duration::from_millis(4), "30 polls in {took:?}: back to back");
+    assert!(took_us >= 31 * CMD_BUS_US + 30 * 200, "30 polls in {took_us} us: back to back");
     clean(&m);
 }
 
@@ -994,12 +1022,14 @@ fn a_data_error_fails_a_read_and_a_dead_command_times_out() {
 
 #[test]
 fn a_command_that_never_completes_gives_up_at_its_deadline() {
+    let _t = crate::clint::VirtualTime::start();
     let (_g, m) = setup(true);
     m.with(|i| { i.latency = u32::MAX; i.line_resets = 0; });
     let mut buf = vec![0u8; 512];
-    let t = std::time::Instant::now();
+    let t0 = crate::now();
     assert!(mmc::read_on(&*m, SLOT, 3, 1, &mut buf).is_err());
-    assert!(t.elapsed() < std::time::Duration::from_secs(2), "the command deadline (100 ms), not the transfer's");
+    let waited_us = us_since(t0);
+    assert!((100_000..110_000).contains(&waited_us), "{waited_us} us: the command deadline (100 ms), not the transfer's");
     m.with(|i| assert!(i.line_resets >= 1));
 }
 
