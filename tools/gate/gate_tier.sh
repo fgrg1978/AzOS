@@ -45,12 +45,21 @@ cprofile=release; [ "$compile_only" = 1 ] && cprofile=validate
 AZOS_OUT="${AZOS_OUT:-$(python3 tools/lib/out_dir.py)}"; export AZOS_OUT
 export TOPOLOGY_PUBKEY_PATH="${TOPOLOGY_PUBKEY_PATH:-$PWD/tools/keys/test_pub.bin}"
 
+# seed_config <defconfig> <out>: the expanded defconfig, rewritten only when its
+# bytes change. Build scripts (azos_limits) watch it by mtime, and a fresh copy
+# of the same bytes would rebuild every crate above them on every run.
+seed_config() {
+    cp "$1" "$2.new" && KCONFIG_CONFIG="$2.new" python3 -m olddefconfig >/dev/null 2>&1 || return 1
+    rm -f "$2.new.old"
+    if cmp -s "$2.new" "$2"; then rm -f "$2.new"; else mv -f "$2.new" "$2"; fi
+}
+
 # Host suites build azos_limits from a config: a clean checkout has none, and must
 # not fail for that.
 if [ -z "${KCONFIG_CONFIG:-}" ] && [ ! -f .config ]; then
     KCONFIG_CONFIG="${AZOS_OUT:-out}/gate-tier.config"; export KCONFIG_CONFIG
     mkdir -p "$(dirname "$KCONFIG_CONFIG")"
-    cp config/defconfigs/generic-sbc-riscv64-dev+qemu+linux+gui.config "$KCONFIG_CONFIG" && python3 -m olddefconfig >/dev/null 2>&1 || exit 2
+    seed_config config/defconfigs/generic-sbc-riscv64-dev+qemu+linux+gui.config "$KCONFIG_CONFIG" || exit 2
 fi
 suites=""
 cells="riscv64 aarch64 x86_64 riscv64:robot aarch64:robot x86_64:robot riscv64:microvm aarch64:microvm x86_64:microvm"
@@ -131,8 +140,7 @@ if [ "$tier" = n0 ] || [ "$tier" = compile ]; then
     # worktrees misses a symbol another tree added.
     splitcfg="$AZOS_OUT/cfg/a64-split.config"
     mkdir -p "$(dirname "$splitcfg")"
-    cp config/defconfigs/generic-sbc-aarch64-dev+qemu+linux+gui.config "$splitcfg.base"
-    KCONFIG_CONFIG="$splitcfg.base" python3 -m olddefconfig >/dev/null 2>&1
+    seed_config config/defconfigs/generic-sbc-aarch64-dev+qemu+linux+gui.config "$splitcfg.base"
     if sf="$(KCONFIG_CONFIG="$splitcfg.base" python3 tools/build/kconfig_to_cargo.py \
                 --select hyp-monitor-row --out "$splitcfg" "$splitcfg.base" 2>&1)" \
        && make ARCH=aarch64 CHECK_PRESET=generic "$AZOS_OUT/build/image_hashes_aarch64.rs" >/dev/null 2>&1 \
