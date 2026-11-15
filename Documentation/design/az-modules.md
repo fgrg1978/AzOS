@@ -1,0 +1,275 @@
+# Native driver modules (`.az`)
+
+> **Status:** draft (the ring-3 placement `m` and the linked placement `y`
+> are implemented for the INA219; the in-kernel placement `d`, the automatic
+> choice in `azos_topology::placement`, run-time load triggers and the
+> vsbench lane are proposed)
+> **Supersedes:** none
+> **Superseded by:** none
+
+## Summary
+
+A driver of this tree is one source written against the driver kit
+(`azos_drvkit`). Kconfig places each driver: `y` links it into the kernel
+(monomorphised, the code it has today), `m` builds it on its own as a signed
+module (`NAME.AZ`) that a ring-3 host loads, unloads and replaces while the
+system runs, and `d` (proposed) loads the same file into the kernel. A module
+is admitted by its signature, never by a table compiled into the kernel, so a
+changed driver is rebuilt and shipped alone. The module declares what it is
+and where it may run; Kconfig decides within that.
+
+Source: `crates/core/azmod`, `crates/drivers/kit/src/az.rs`,
+`crates/drivers/kit/src/module.rs`, `crates/drivers/ina219/az`,
+`userspace/drivers/ina_drv/src/az.rs`, `tools/build/az_module.py`.
+
+## Motivation
+
+A driver linked into the kernel is rebuilt with every kernel cell that
+contains it, and its ring-3 host program is bound by digest in the kernel's
+image table (`IMAGE_SHA256`), so a one-line change to a chip's logic relinks
+the kernel and every image built with it. Linux modules solve the shipping
+half by running module code in ring 0 with the whole kernel symbol table in
+reach. A module here runs in ring 3 by default, imports a small versioned
+table and nothing else, and cannot make a byte executable without the
+kernel's signature check.
+
+Source: `crates/core/caps/src/seccomp.rs` (`IMAGE_SHA256`),
+`crates/core/syscall/src/module_ops.rs`.
+
+## Detailed design
+
+### The file
+
+`NAME.AZ` is an `RSIG` (`azos_crypto::sig`, kind `RsigKind::Module`, domain
+tag `azos-rsig-amod-1`, its `fw_version` the module's rollback epoch)
+followed by its payload: one ELF64 `ET_REL` object for one ISA, built for
+ring 3 (the SDK target of the ISA, `-C relocation-model=static`, fat LTO into
+one codegen unit). The signature covers the domain, the algorithm, the epoch,
+the payload size and the payload's SHA-256. Nothing of the payload is parsed
+before the kernel has checked it (`azos_azmod::kernel_verdict`).
+
+The object carries one non-allocated note, `.note.azos.module` (owner
+`AzOS`, type `0x415a0001`, `azos_drvkit::az::Note`), written by
+`azos_drvkit::az_note!`:
+
+| Field | Meaning |
+|---|---|
+| `kit_major`, `kit_minor` | The kit ABI the module was built against |
+| `caps` | The grants it asks for (`az::grant`: `I2C`, `MMIO`, `IRQ`, `DMA`) |
+| `class` | `NORMAL`, `RT`, `BEFORE_DEVHOST`, `SAFETY_READ` (`az::class`) |
+| `placements` | The placements it allows: `STATIC` (`y`), `KERNEL` (`d`), `RING3` (`m`) |
+| `latency_budget_us`, `irq_rate_hz`, `ops_per_period` | What the automatic choice weighs |
+| `name` | Up to 16 printable bytes |
+
+`make az MOD=<driver>` builds `crates/drivers/<driver>/az` for each ISA (or
+`AZ_ISA=`), takes the one object of its staticlib that is not
+`compiler_builtins`, and signs it with the test key into
+`$AZOS_OUT/az/<isa>/<NAME>.AZ`. The production key signs only through the
+release flow (the tool refuses `prod_priv.bin`).
+
+Source: `tools/build/az_module.py`, `tools/sign/sigalg.py`,
+`crates/drivers/kit/src/az.rs`.
+
+### The kit contract
+
+The kit is a layer contract like those of `Documentation/contracts/`: one
+set of traits a driver is written over, two implementations, and a table of
+what crosses the boundary. Once the layer files land it takes its rows in
+`tools/lint/layers.tsv` and `tools/lint/hooks.tsv` and one owner in
+`MAINTAINERS.tsv`, and the contract lints check both backends.
+
+- **Traits** (`azos_drvkit`): `Mmio`, `PortIo`, `I2cDev`, `Ticks`.
+- **In-kernel backend** (`y`): the kernel's types implement the traits and
+  the driver is monomorphised over them. No call crosses a table; with the
+  INA219's `Bus` moved onto `I2cDev` the kernel's code for the driver is the
+  same as before.
+- **Ring-3 backend** (`m`, feature `az-module`, `azos_drvkit::module`): the
+  same traits over the imported kit functions.
+- **Import table** (`azos_drvkit::az::SYMBOLS`), versioned `ABI_MAJOR`.
+  `ABI_MINOR` (`0.1`), a surface of its own outside the ABI v1 freeze. A
+  symbol is only added, with the minor that added it; changing one is a new
+  major.
+
+| Symbol | Signature | Grant |
+|---|---|---|
+| `azk_i2c_write` | `(dev: u32, data: *const u8, len: usize) -> bool` | `I2C` |
+| `azk_i2c_read` | `(dev: u32, reg: u8, buf: *mut u8, len: usize) -> bool` | `I2C` |
+| `azk_now_us` | `() -> u64` | none |
+| `azk_log` | `(msg: *const u8, len: usize)` | none |
+| `azk_abort` | `(code: u32) -> !` | none |
+| `memcpy`, `memmove`, `memset`, `memcmp` | the C library's | none |
+
+A module exports `azmod_entry(grants: *const Grant, n: usize) -> i32` and the
+exports of its device class; the power monitor's are
+`azos_devif::powermon::module::EXPORTS` (`azmod_init`, `azmod_poll`,
+`azmod_read`, `azmod_stats`).
+
+What a driver needs in ring 3 that the kit does not give yet: an interrupt
+notification (`IRQ`: a port bound to the line, `DEVICE_IRQ_ACK`), a register
+window mapped into the host (`MMIO`: the grant carries the base the host
+mapped with `DOMAIN_MMIO_MAP`, and the module's `Mmio` is a `Window` over it,
+so register access is an inline load or store, never a call), DMA buffers
+(`DMA`: a memory object bound with `DEVICE_DMA_MAP`, with its device address),
+and bus handles other than I2C (SPI, UART, CAN). Each is a new minor with its
+grant bit; the bits are reserved and a host refuses a module that asks for
+one it does not serve (`az::grant::SERVED`).
+
+Source: `crates/drivers/kit/src/lib.rs`, `crates/drivers/kit/src/az.rs`,
+`crates/drivers/kit/src/module.rs`, `crates/drivers/ina219/src/chip.rs`,
+`crates/core/devif/src/powermon.rs`.
+
+### Who decides the placement
+
+The module declares, Kconfig decides. The note's `class` and `placements`
+bound the choice; each driver's Kconfig placement choice
+(`DRV_<NAME>_PLACEMENT_{KERNEL,RING3,MODULE}`) picks inside it, a preset's
+default first and a hand choice in `make config` over it; every loader refuses
+a placement the note does not allow (`Note::allows`,
+`Refusal::Placement`).
+
+- `SAFETY_READ` (the drivers of `azos_safety_list`) and `BEFORE_DEVHOST`
+  (what must run before the ring-3 host exists: the boot console, the root
+  volume, the interrupt controller) are linked only (`y`); no loader admits
+  them. The three existing ring-3 checks still apply to a module's host
+  (`kconfig_to_cargo.py`, the neverallow `safety-read-device-not-ring3`,
+  `azos_topology::placement::Elastic`).
+- `RT` drivers on a control path default to `y`.
+- `auto` (proposed): `azos_azmod::auto` puts a module in ring 0 when the
+  ring-3 cost of one budget period, `(irq_rate_hz x latency_budget_us +
+  ops_per_period) x` the p99.9 of one ring-3 event (an interrupt woken to
+  user space, or one ring round trip) on that board, exceeds a Kconfig
+  threshold percentage of `latency_budget_us`; it never falls back to ring 3
+  when ring 0 is needed. The choice, its inputs and the threshold go into the
+  placement table so that `why` explains it. Extending
+  `azos_topology::placement::Elastic` with it is the next step.
+
+The INA219 declares `NORMAL`, every placement, a budget of one sample period
+and two ops a period; its Kconfig default stays `RING3` (linked into
+`INADRV.ELF`), and `MODULE` (with `AZ_MODULES`) is the `.az`.
+
+Source: `crates/core/azmod/src/placement.rs`, `config/subsys/Kconfig.drivers`.
+
+### The vsbench lane the automatic choice reads (proposed)
+
+`drv-event-ring3`: per ISA and board, the p50, p99 and p99.9 of (a) a device
+interrupt to the first instruction of the ring-3 host's handler (a port wait
+woken by `PORT_BIND`), and (b) one call from a ring-3 client through the
+host's endpoint and back, both under `-icount` in QEMU and on the board's
+counter. Its Linux twin: a UIO device's `read()` on `/dev/uioN` woken by its
+interrupt, and a `ioctl` round trip on a misc device. The lane writes the
+p99.9 of (a) and (b) into the board's placement inputs.
+
+### Load, unload, replace
+
+`azos_azmod::Host` is the host's half; the host process supplies the kernel
+calls, its memory, its kit functions and its row's grants
+(`azos_azmod::Platform`). The module window (`LX_MODULE_WINDOW_*`) is split
+into two slots: the running module's and its replacement's.
+
+- **Load**: `DOMAIN_MODULE_VERIFY` first (the kernel's verdict on the file
+  bytes; a refusal is recorded), then the framing, the note, the kit major
+  (equal) and minor (not later), the placement, the grants (the note's must be
+  held and served), every import (in the table, of the declared minor, its
+  grant declared), the layout in the slot, the regions mapped read-write at
+  exact addresses, the relocation against the host's kit addresses only
+  (`lx_loader::Module::load_native`: no ring-0 rewrite), every class export
+  found, `DOMAIN_MODULE_MAP_X` on the text, the grants bound, the entry
+  called. Any refusal before the entry leaves nothing mapped and nothing
+  bound; an entry that refuses is unloaded the same way.
+- **Unload**: the grants are taken back first (the device is quiesced and
+  no handle reaches it), then the text and data are unmapped and freed.
+- **Replace**: the new module is verified, admitted, relocated and made
+  executable in the other slot while the old one runs; only then is the old
+  one unloaded and the new one entered. A refusal up to that point (a bad
+  signature, another kit major) leaves the old module running untouched.
+
+The triggers (proposed): the host loads a module when its device is
+admitted (a hot-plug, a topology bind) or on an administrator's request
+through an endpoint the host serves, unloads it when the device goes or on
+request, and replaces it on request; the ring-3 INA219 host loads it once at
+start. A host that ends takes its module with it: its tokens are dropped at
+its exit and its memory is the process's.
+
+Source: `crates/core/azmod/src/host.rs`, `crates/core/azmod/src/admit.rs`.
+
+### The kernel's part
+
+With Kconfig `AZ_MODULES` (kernel feature `az-modules`, no Linux code
+needed) `DOMAIN_MODULE_VERIFY` takes a name ending in `.AZ` as a native
+module: it reads the `RSIG`, hashes the payload from the caller's memory and
+grants the one-shot token when the signature verifies under the topology key
+(`azos_topology::verify::TRUSTED_PUBKEY`); a refusal is recorded like a
+digest mismatch. `DOMAIN_MODULE_MAP_X` then works as for a Linux module:
+the range inside the module window, the caller's own private memory, frozen
+read-only before it is made read-execute, never writable and executable at
+once. No syscall number, capability kind or verdict is new. `INADRV.ELF`'s
+image profile lists the module calls, the file read and the window mapping
+only with `AZ_MODULES`.
+
+The signature is a second root of trust beside the digest table: a key, not
+a kernel rebuild, admits a module. That is the point of the format, and it
+is the kernel's decision, not the host's: a host alone cannot make anything
+executable.
+
+**Residual risk.** A Linux module with `LX_MODULE_POSTRELOC_DIGEST` is bound
+to the text the build computed for its address; a `.az` is bound to its file
+bytes only, as a Linux module without that option is: a compromised host can
+write other code into the verified range between relocation and the flip,
+bounded to the verified length. Closing it means signing the relocated
+text's digest for a fixed slot, which ties a module to the host's kit
+addresses (a fixed kit table address would remove that tie).
+
+Source: `crates/core/syscall/src/module_ops.rs` (`verify_az`),
+`crates/core/caps/src/seccomp.rs`.
+
+### Why ring 3
+
+A module is code that changes without a kernel rebuild, signed by a key the
+fleet holds. In ring 3 a fault in it is a fault of its host, which the
+supervisor restarts; the kernel never parses its object, and its imports are
+the kit's table, not the kernel's symbols. What it may reach is its row's
+grants. Its cost is one ring crossing per event, which is what the automatic
+placement weighs.
+
+### `d`: the same file in ring 0 (proposed)
+
+The in-kernel loader takes the same `.az`: the kernel verifies it as above,
+relocates it into kernel text with the kit imports resolved to the kernel
+backend's functions as direct calls (as Linux resolves a `.ko`), and reaches
+it through one indirect call per event (its entry, its interrupt handler, its
+class ops), each target a landing pad (`BTI` on aarch64, `endbr64` on x86_64,
+`Zicfilp` on riscv64). It needs: a kernel module window within branch reach of
+the kernel text, W^X kernel mappings made at load, the kit's kernel backend
+as `extern "C"` functions, the note's `KERNEL` bit, and a refusal of every
+`SAFETY_READ` or `BEFORE_DEVHOST` module. It is the next front.
+
+## Alternatives considered
+
+- **A digest row per module in the kernel's table**: every driver change
+  relinks the kernel, which is what the format removes.
+- **The host checks the signature and the kernel trusts it**: a compromised
+  host could then make anything executable.
+- **The module imports the host's or the kernel's symbols**: the import
+  surface would be every symbol, unversioned.
+
+## Testing
+
+`tests/host/azmod-tests`: the signed `INA219.AZ` of each ISA through a fake
+host that keeps every mapping and grant. Load; refusals (unsigned, tampered,
+a livepatch signature, an import outside the table, a newer kit major and
+minor, a forbidden placement, a grant not held, a missing export); unload
+frees every region; a second load is busy; a bad replace keeps the old
+module; a good replace swaps slots; the automatic choice; and the module's
+code run on the host against a fake chip next to the linked chip logic (the
+same records and the same register writes). Canaries:
+`unload-keeps-data-canary`, `replace-unloads-first-canary`,
+`import-any-canary`, `kit-major-ignored-canary`. `tests/host/seccomp-tests`
+with and without `az-modules`. QEMU (`tools/gate/ci_check.sh`, `drvaz_row`):
+the INA219 served from the module, and a tampered module refused.
+
+## Open questions
+
+- The rollback floor for a module's epoch, and where it lives.
+- Signing the relocated text (above).
+- Whether the RING3 placement of a driver with a module glue becomes the
+  module placement, once the QEMU rows hold.
