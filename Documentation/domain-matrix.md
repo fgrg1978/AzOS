@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 924. Domains: 11.
+Options and choices: 926. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 887 | 245 | 37 | 0 |
-| robot | 920 | 283 | 4 | 32 |
-| industrial | 888 | 268 | 36 | 0 |
-| automotive | 887 | 268 | 37 | 0 |
-| firmware | 853 | 195 | 71 | 0 |
-| iot-hmi | 887 | 267 | 37 | 0 |
-| wearable | 853 | 207 | 71 | 0 |
-| gateway | 887 | 262 | 37 | 0 |
-| desktop | 887 | 278 | 37 | 0 |
-| server | 887 | 274 | 37 | 0 |
-| microvm | 887 | 229 | 37 | 0 |
+| generic | 889 | 245 | 37 | 0 |
+| robot | 922 | 283 | 4 | 32 |
+| industrial | 890 | 268 | 36 | 0 |
+| automotive | 889 | 268 | 37 | 0 |
+| firmware | 853 | 195 | 73 | 0 |
+| iot-hmi | 889 | 267 | 37 | 0 |
+| wearable | 853 | 207 | 73 | 0 |
+| gateway | 889 | 262 | 37 | 0 |
+| desktop | 889 | 278 | 37 | 0 |
+| server | 889 | 274 | 37 | 0 |
+| microvm | 889 | 229 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -1189,6 +1189,13 @@ On by default in exactly one domain, available in others:
 | `IMU_SAMPLE_POLLED` | Synchronous read in the task | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IMU_SAMPLE_QUEUED` | Queued read, re-armed from the task's tick (no wait) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | choice | IMU sample source | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED | ● QUEUED |
+
+### Drivers / SPI bus
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `SPI_DESIGNWARE` | SPI: Synopsys DesignWare APB SSI masters (Raspberry Pi 5 RP1) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `SPI_PL022` | SPI: ARM PL022 masters (VisionFive 2) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.entropy
 
