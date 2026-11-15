@@ -271,7 +271,7 @@ const KERNEL_HALF_IN_ROOT: bool = <azos_arch::ArchImpl as ArchPlatform>::KERNEL_
 
 /// aarch64: the kernel's table is `TTBR1_EL1`'s, which a task's root never
 /// reaches; a task's root receives only the device windows, page by page.
-const KERNEL_ROOT_SEPARATE: bool = <azos_arch::ArchImpl as ArchPlatform>::KERNEL_ROOT_SEPARATE;
+pub(super) const KERNEL_ROOT_SEPARATE: bool = <azos_arch::ArchImpl as ArchPlatform>::KERNEL_ROOT_SEPARATE;
 
 /// Record where the user address space ends (`USER_STACK_TOP`, from the
 /// board's layout): the slots at and above the one holding `ceiling`'s
