@@ -100,7 +100,7 @@ azos_ktest::ktest_late! {
             return Err("the server never took the call");
         }
         if DIE_RC.load(Ordering::Acquire) != Status::PeerDied.to_syscall_ret() {
-            return Err("the call returned something other than -EPEERDIED");
+            return Err("the call returned something other than PeerDied");
         }
         Ok(())
     }

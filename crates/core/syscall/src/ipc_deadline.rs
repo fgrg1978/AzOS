@@ -42,9 +42,9 @@
 //! (`azos_ipc::ep_queue`, [`chain`]). A call it makes meanwhile is held to
 //! it: with no deadline it takes the ceiling (and so lends the caller's
 //! reservation on, `ipc_v2::call_task_served`), with a later one it is refused
-//! (`-EADMIT`, [`ALT_CEILING`], the ceiling as the counter-offer), with an
+//! (`Admission`, [`ALT_CEILING`], the ceiling as the counter-offer), with an
 //! earlier one it keeps its own. A ceiling already at or before `now` is
-//! `-EDEADLINE`: the chain is over for this hop and no offer could fit.
+//! `Deadline`: the chain is over for this hop and no offer could fit.
 //! Canary `ipc-chain-canary`: the ceiling is ignored.
 //!
 //! The only after-the-fact signal is on the answer: a reply given after the
@@ -329,9 +329,9 @@ pub const fn effective(asked: u64, ceiling: u64) -> Result<u64, Alt> {
 /// Why a call made under a ceiling went no further.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chain {
-    /// The ceiling is at or before `now`: `-EDEADLINE`, one record.
+    /// The ceiling is at or before `now`: `Deadline`, one record.
     Expired,
-    /// The call asks a deadline past the ceiling: `-EADMIT`, the ceiling as
+    /// The call asks a deadline past the ceiling: `Admission`, the ceiling as
     /// the counter-offer, one record.
     Over(Refused),
 }
@@ -449,7 +449,7 @@ pub fn hosted_left(slot: usize, now: u64) -> Option<u64> {
 
 /// Runtime canary `ipc-hosted-chain-canary`: a hosted or kernel-origin call goes back to
 /// the refusing chain rule (`ipc_v2`), and an io_ring entry under an expired pass
-/// deadline is refused `-EDEADLINE` before the gate (`ioring_ops::idl_call`). Here and
+/// deadline is refused `Deadline` before the gate (`ioring_ops::idl_call`). Here and
 /// not in `ipc_v2` because the syscall host suite compiles this file and `idl_call`.
 static CANARY_HOSTED_REFUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -471,7 +471,7 @@ pub fn hosted_refuse() -> bool {
 /// and refuses an effect that needs time while a stop lands; a call by name binds
 /// to a ceiling that has not passed and to none that has (the kernel's work is not
 /// the chain's). Canary `ipc-hosted-chain-canary`: both go through [`chain`], so a
-/// stop under an expired ceiling is refused `-EDEADLINE` before the gate.
+/// stop under an expired ceiling is refused `Deadline` before the gate.
 pub fn for_hosted(now: u64, asked: u64, ceiling: u64, caller_tid: u32, server_tid: u32) -> Result<u64, Chain> {
     if cfg!(feature = "ipc-hosted-chain-canary") {
         return chain(now, asked, ceiling, caller_tid, server_tid);

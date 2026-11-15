@@ -115,16 +115,10 @@ Errors of `SYS_IPC_CALL`:
 | `PeerDied`, `Revoked` | the call completed without an answer |
 | `MsgForm` | the server took the call with a register-form accept and the call carried more than it names; the server sees nothing and every capability the call carried is back in the caller's table |
 | `Invalid` | a descriptor the kernel refuses: unknown version, counts above its limits, a mode other than MOVE/DUP, flag bits other than `MSG_KEEP`, a reserved label bit, or a `clock_id` other than `ClockId::MONO` |
-| `Deadline` | the descriptor's deadline is at or before now; refused before queueing, nothing moved |
+| `Deadline` | the descriptor's deadline is at or before now, or, for a call a server makes while it works on a call with a deadline, the deadline of that call is; refused before queueing, nothing moved |
+| `Admission` | the server's scheduling context cannot meet the deadline, or a server asked a deadline later than the call it works on; the descriptor read back holds a receipt and a counter-offer ([Deadline chains](#deadline-chains)). Refused before queueing, nothing moved |
 | `RtProxy` | the caller is a real-time task and the endpoint is a proxy |
 | `Fault` | the descriptor is unreadable |
-| `-EPEERDIED`, `-EREVOKED` | the call completed without an answer |
-| `-EMSGFORM` | the server took the call with a register-form accept and the call carried more than it names; the server sees nothing and every capability the call carried is back in the caller's table |
-| `-EINVAL` | a descriptor the kernel refuses: unknown version, counts above its limits, a mode other than MOVE/DUP, flag bits other than `MSG_KEEP`, a reserved label bit, or a `clock_id` other than `ClockId::MONO` |
-| `-EDEADLINE` | the descriptor's deadline is at or before now, or, for a call a server makes while it works on a call with a deadline, the deadline of that call is; refused before queueing, nothing moved |
-| `-EADMIT` | the server's scheduling context cannot meet the deadline, or a server asked a deadline later than the call it works on; the descriptor read back holds a receipt and a counter-offer ([Deadline chains](#deadline-chains)). Refused before queueing, nothing moved |
-| `-ERTPROXY` | the caller is a real-time task and the endpoint is a proxy |
-| `-EFAULT` | the descriptor is unreadable |
 | `-1` | the capability or a transfer is refused (one code on purpose, so the refusal does not reveal which); also when the wait ran out and the call was withdrawn |
 
 The descriptor-form `SYS_IPC_REPLY` answers once, as the holder of the call's
@@ -184,7 +178,7 @@ the caller nothing but the answer.
 can finish in the time left: a server with its own reservation by its relative
 deadline, a passive server (one with a per-call budget, `call_budget_us` of its
 topology row) by that budget against the budget the caller's reservation has
-left. A refused call returns `-EADMIT` with a receipt (the id of the
+left. A refused call returns `Admission` with a receipt (the id of the
 `call-admission` decision record, which `why` resolves) and a counter-offer in
 the descriptor it reads back: word 0 the receipt, word 1 the kind of the offer,
 word 2 its value, and `deadline` the deadline offered. A caller that takes the
@@ -208,11 +202,11 @@ meanwhile is held to it:
   scheduled by the one deadline;
 * with a deadline at or before the ceiling it keeps its own: a server may be
   tighter than the call it works on;
-* with a later one it is refused, `-EADMIT` with kind 3 and the ceiling as the
+* with a later one it is refused, `Admission` with kind 3 and the ceiling as the
   offer. A server that takes the offer calls again; one that cannot answers
-  its own caller with its own `-EADMIT`, carrying the receipt it was given, so
+  its own caller with its own `Admission`, carrying the receipt it was given, so
   the chain ends at the first hop that cannot finish;
-* if the ceiling itself is at or before now, the call is `-EDEADLINE`: the
+* if the ceiling itself is at or before now, the call is `Deadline`: the
   chain is over for this hop and no offer could fit.
 
 A server forgetting to pass the deadline on is therefore safe, and one that
@@ -249,14 +243,14 @@ used its budget:
   `CALL_NOTICE_BUDGET`, and one `call-admission` record (verdict Admit, kind 2,
   numbers budget and time spent in microseconds, server) is written.
 
-The holder stays blocked until the answer, the cancel or `-EPEERDIED`: what the
+The holder stays blocked until the answer, the cancel or `PeerDied`: what the
 kernel keeps is the holder's budget, not its deadline. If the ceiling has passed
 when the answer comes, the answer carries `MSG_LATE`. The protection of a root
 against a server that hoards is therefore the server's row (the budget it
 declares, and `on_failure`), the notice and the record, and the bound: a server
 cannot drain more than the one call's budget from a reservation.
 
-A server that dies holding the warrant completes the call `-EPEERDIED` as
+A server that dies holding the warrant completes the call `PeerDied` as
 before, and the ceiling dies with the call record; a thread the warrant is
 delegated to works under it from then on, and the thread that gave it away no
 longer does.
@@ -272,7 +266,7 @@ id, word 1 its kind, word 2 its value, `CALL_REFUSED_WORDS`); one with none leav
 the window as ring 3 wrote it. Nothing is summed over the batch and the kernel
 keeps no batch state: how many of N entries fit is read off the completions in
 user space, "k of N" (without `SQE_F_LINK` every entry is answered; with it the
-chain stops at the first refusal and the rest complete `-ECANCELED`). For effects
+chain stops at the first refusal and the rest complete `Canceled`). For effects
 a client can ask before it submits: the dry run of the effect gate (the
 speculation interface's, where a build provides it) gives the gate's real answer
 for each of N effects with nothing changed. The ring serves kernel-hosted
@@ -288,7 +282,7 @@ ns, never to "none"). The gate is unchanged: an effect whose placement and
 commit no longer fit is refused with `Rule::EffectDeadline` and the numbers
 `[effect, the deadline it was held to, needed]`, so the end-to-end contract
 reaches the wheel. A stop is never refused: a stop under an expired ceiling
-still lands. A call to a kernel-hosted interface, and the kernel's own call by name, is never refused by the chain (`-EDEADLINE` and `-EADMIT` are for task-served endpoints): it carries the deadline, even a passed one, to the gate.
+still lands. A call to a kernel-hosted interface, and the kernel's own call by name, is never refused by the chain (`Deadline` and `Admission` are for task-served endpoints): it carries the deadline, even a passed one, to the gate.
 
 The ceiling and the warrant a task works under are kernel state in `.bss`
 (`crates/core/ipc/src/ep_queue.rs`), valid by the generation of the call

@@ -353,7 +353,7 @@ fn a_zero_ceiling_holds_nothing() {
     assert_eq!(effective(7 * MS, 0), Ok(7 * MS));
 }
 
-/// **A ceiling at or before now ends the chain with `-EDEADLINE`, not with a
+/// **A ceiling at or before now ends the chain with `Deadline`, not with a
 /// counter-offer**: no offer could fit, and checking the ceiling first means a
 /// hop that asks nothing (and would inherit a past deadline) and one that asks
 /// too much both get the same answer in one call, instead of an offer that

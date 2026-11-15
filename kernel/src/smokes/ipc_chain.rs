@@ -5,7 +5,7 @@
 //!
 //! * `ipc_chain_holds_a_nested_call_to_the_ceiling`: a client calls S1 with a
 //!   deadline, S1 calls S2 and S2 calls S3. Each server first asks its callee
-//!   for a deadline later than the one it was given: refused `-EADMIT`, the
+//!   for a deadline later than the one it was given: refused `Admission`, the
 //!   counter-offer kind says ceiling, the offered deadline is the client's, and
 //!   the receipt names a `call-admission` record with the numbers. Then it
 //!   calls with no deadline: the callee reads the client's deadline in the
@@ -40,9 +40,9 @@
 //!   ceiling has passed calls the motor interface through `SYS_IPC_CALL` and through
 //!   an io_ring `OP_CALL`: a stop lands, a drive is refused by the gate with a
 //!   `Rule::EffectDeadline` record. Canary `canary=ipc-hosted-chain-canary`: the
-//!   stop is refused `-EDEADLINE` before the gate, `not ok`.
+//!   stop is refused `Deadline` before the gate, `not ok`.
 //! * `ipc_chain_server_death_ends_the_warrant`: a server dies holding the
-//!   warrant of a deadline call: the caller gets `-EPEERDIED` and the dead
+//!   warrant of a deadline call: the caller gets `PeerDied` and the dead
 //!   server holds no live warrant.
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -187,7 +187,7 @@ azos_ktest::ktest_late! {
         }
         for k in 0..HOPS - 1 {
             if CH_INFL_RC[k].load(Ordering::Acquire) != Errno::EADMIT.to_syscall_ret() {
-                return Err("a nested call past the ceiling was not refused with -EADMIT");
+                return Err("a nested call past the ceiling was not refused with Admission");
             }
             if CH_INFL_KIND[k].load(Ordering::Relaxed) != azos_syscall::ipc_deadline::ALT_CEILING
                 || CH_INFL_DL[k].load(Ordering::Relaxed) != d
@@ -370,7 +370,7 @@ azos_ktest::ktest_late! {
         azos_sched::task_create_affinity("r1-die-cli", die_client, 0, PRIO, -1);
         crate::ktest::wait("the call was never completed", || DIE_RC.load(Ordering::Acquire) != NOT_YET)?;
         if DIE_RC.load(Ordering::Acquire) != Errno::EPEERDIED.to_syscall_ret() {
-            return Err("the caller of a server that died did not get -EPEERDIED");
+            return Err("the caller of a server that died did not get PeerDied");
         }
         if !DIE_HELD.load(Ordering::Acquire) {
             return Err("the server did not work under its warrant while it held it");

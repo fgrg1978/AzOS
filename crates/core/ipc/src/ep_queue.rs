@@ -2762,7 +2762,7 @@ mod tests {
     }
 
     /// **A holder that dies releases the warrant**: its caller is completed
-    /// `-EPEERDIED` and no live warrant is left for a task that reuses the slot.
+    /// `PeerDied` and no live warrant is left for a task that reuses the slot.
     #[test]
     fn a_dead_holders_warrant_is_not_live() {
         let _e = env();

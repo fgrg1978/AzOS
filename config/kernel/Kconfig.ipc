@@ -91,9 +91,9 @@ config IPC_DEADLINE_CHAIN
       meanwhile is held to the warrant's ceiling, the deadline the kernel keeps
       for it: with no deadline it takes the ceiling (and lends the first
       caller's reservation on to the next server), with a later one it is
-      refused -EADMIT with the ceiling as the counter-offer and a decision
+      refused Admission with the ceiling as the counter-offer and a decision
       record, with an earlier one it keeps its own. A ceiling already past is
-      -EDEADLINE. A task that holds several live warrants at once, or none, is
+      Deadline. A task that holds several live warrants at once, or none, is
       treated as the first caller of a chain: its own deadline, as before.
       An answer given after the ceiling carries MSG_LATE in the descriptor its
       caller reads and writes one decision record.

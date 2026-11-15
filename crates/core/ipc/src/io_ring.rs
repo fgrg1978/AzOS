@@ -6581,7 +6581,7 @@ mod tests {
     /// read, and a refusal the endpoint makes with a receipt (here the test
     /// endpoint stands in for one that finds the deadline spent; the kernel's
     /// own refuses nothing for it) lands in the entry's window**: 8 entries under one deadline, the test clock
-    /// lets 5 start in time, so 3 complete `-EDEADLINE` with `CQE_F_REFUSED`, the
+    /// lets 5 start in time, so 3 complete `Deadline` with `CQE_F_REFUSED`, the
     /// receipt, kind 0 and the deadline in their windows (the replies of the
     /// other 5 are in theirs). Each entry is one compare of the pass's word; the
     /// kernel keeps no batch state, so how many fit is the client's to read off
@@ -6620,7 +6620,7 @@ mod tests {
     }
 
     /// **`SQE_F_LINK` stops the chain at the first refusal**: the entries after
-    /// it complete `-ECANCELED` and never reach the endpoint, so a linked batch
+    /// it complete `Canceled` and never reach the endpoint, so a linked batch
     /// is "all or nothing, in order" while an unlinked one is "as many as fit".
     ///
     /// **Canary** `ring-deadline-canary`: no entry is refused, so the chain runs
