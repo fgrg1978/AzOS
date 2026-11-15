@@ -45,8 +45,8 @@ impl ModuleWindow {
         self.base + self.size
     }
 
-    /// Does `[start, end)` lie inside the window?
-    #[inline(always)]
+    /// Does `[start, end)` lie inside the window? Never for an empty one.
+    #[inline]
     pub const fn contains(&self, start: usize, end: usize) -> bool {
         start < end && start >= self.base && end <= self.end()
     }
@@ -108,17 +108,32 @@ const fn rows(envs: &[&ForeignDriverEnv]) -> usize {
     }
 }
 
-/// Does `[start, end)` lie inside the module window of a row of `envs`?
-#[inline(always)]
-pub const fn in_a_window(envs: &[&ForeignDriverEnv], start: usize, end: usize) -> bool {
+/// The module windows of `N` rows of `envs`, as values: a reader holds no
+/// pointer into the table, so its check folds to the constants.
+pub const fn windows<const N: usize>(envs: &[&ForeignDriverEnv]) -> [ModuleWindow; N] {
+    let mut out = [ModuleWindow { base: 0, size: 0 }; N];
     let mut i = 0;
-    while i < rows(envs) {
-        if envs[i].window.contains(start, end) {
-            return true;
-        }
+    while i < N && i < rows(envs) {
+        out[i] = envs[i].window;
         i += 1;
     }
-    false
+    out
+}
+
+/// Does `[start, end)` lie inside one of `windows`?
+#[inline]
+pub fn in_a_window(windows: &[ModuleWindow], start: usize, end: usize) -> bool {
+    windows.iter().any(|w| w.contains(start, end))
+}
+
+/// The window of a table that has one: checked as a value it folds to the
+/// bare compare, where [`in_a_window`] walks memory even for one.
+pub const fn single<const N: usize>(windows: [ModuleWindow; N]) -> Option<ModuleWindow> {
+    if N == 1 {
+        Some(windows[0])
+    } else {
+        None
+    }
 }
 
 /// Tokens the kernel keeps for `envs`: each row's, side by side.

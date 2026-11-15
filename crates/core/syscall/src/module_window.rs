@@ -25,11 +25,18 @@ use azos_abi::error::Status;
 
 pub use crate::handlers::MMAP_MAP_EXACT;
 
+use azos_personality::driver_env::{self, ModuleWindow, FOREIGN_DRIVER_ENVS};
+
+const WINDOWS: [ModuleWindow; FOREIGN_DRIVER_ENVS.len()] = driver_env::windows(FOREIGN_DRIVER_ENVS);
+const SINGLE: Option<ModuleWindow> = driver_env::single(WINDOWS);
+
 /// Does `[start, end)` lie inside the window of an environment this build
 /// serves? None with no environment built.
-#[inline(always)]
 pub fn contains(start: usize, end: usize) -> bool {
-    azos_personality::driver_env::in_a_window(azos_personality::driver_env::FOREIGN_DRIVER_ENVS, start, end)
+    match SINGLE {
+        Some(w) => w.contains(start, end),
+        None => driver_env::in_a_window(&WINDOWS, start, end),
+    }
 }
 
 /// May the calling task place memory in the window? Only with the module
