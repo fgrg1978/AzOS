@@ -621,8 +621,8 @@ pub mod mmio {
         if gpio_set_direction(pin, GpioDir::Input) != 0 || super::count_slot_new(pin).is_none() {
             return false;
         }
+        let Some(c) = irq() else { return false };
         let _g = IRQ_LOCK.lock_irqsave();
-        let mut c = Jh7110Irq::new(Mmio);
         c.set_both_edges(pin) && c.ack(pin) && c.set_unmasked(pin, true)
     }
 
@@ -922,7 +922,7 @@ pub mod k1 {
         if gpio_set_direction(pin, GpioDir::Input) != 0 || super::count_slot_new(pin).is_none() {
             return false;
         }
-        let Some(mut c) = controller() else { return false };
+        let Some(c) = controller() else { return false };
         let _g = IRQ_LOCK.lock_irqsave();
         c.set_both_edges(pin, true) && c.ack(pin) && c.set_unmasked(pin, true)
     }

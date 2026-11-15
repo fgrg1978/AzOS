@@ -63,10 +63,7 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     // The companion's UART bridge, before the actuation install claims it for
     // the e-stop channel.
     #[cfg(feature = "starfive")]
-    {
-        boot::hwbus::attach_uart_bridge();
-        boot::hwbus::attach_spi();
-    }
+    boot::hwbus::attach_uart_bridge();
     // The K1's SD hosts, before the block device is brought up.
     #[cfg(feature = "spacemit")]
     boot::hwbus::attach_k1_sdhci();

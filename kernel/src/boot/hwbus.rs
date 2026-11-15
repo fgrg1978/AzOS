@@ -218,17 +218,6 @@ pub(crate) fn attach_uart_bridge() {
     azos_drv_sys::kwarn!("[BRIDGE] no DesignWare UART at {:#x} (Kconfig UART_BRIDGE_BASE) in the device tree", want);
 }
 
-/// The JH7110's SPI master (`arm,pl022`, the first such node), its window
-/// mapped.
-#[cfg(feature = "starfive")]
-pub(crate) fn attach_spi() {
-    if let Some(dev) = dt_device("dt:arm,pl022", 0) {
-        if let Ok(base) = map_window(&dev) {
-            azos_drv_bus::spi::spi_attach(base);
-        }
-    }
-}
-
 /// The K1's SD hosts (`spacemit,k1-sdhci`): the first node of the tree is the
 /// eMMC slot, the second the microSD one, each window mapped, its first
 /// interrupt the line its completions arrive on.
