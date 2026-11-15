@@ -378,6 +378,19 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
+# A crate depends on its own layer or a lower one (tools/lint/dep_direction_lint.py, ranks in
+# tools/lint/layers.tsv); the upward edges left are ratcheted in tools/lint/dep_direction.baseline.
+if [ "$lints" = 1 ]; then
+    printf "  %-26s" "dep direction lint..."
+    if out="$(python3 tools/lint/dep_direction_lint.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/dep_direction_lint.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,8p | sed 's/^/      /'
+    fi
+fi
+
 # The trap layer is written once (tools/lint/trap_lint.py): no dispatch logic in entry/<isa>/, a case for every syscall number.
 [ "$lints" = 1 ] && { printf "  %-26s" "trap layer lint..."; if out="$(python3 tools/lint/trap_lint.py --self-test 2>&1 && python3 tools/lint/trap_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 
