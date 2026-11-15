@@ -498,6 +498,29 @@ pub fn abandon(handle: u64, caller_tid: u32) -> Abandoned {
     Abandoned { was_queued: a.was_queued }
 }
 
+/// `caller_tid`'s wait for call `handle` ran out its deadline: the call is
+/// withdrawn as by [`abandon`], unless an answer already published, which
+/// [`collect`] then delivers (`ep_queue::abandon_unanswered`).
+pub fn abandon_unanswered(handle: u64, caller_tid: u32) -> Settled {
+    let served = ep_queue::handle_rec(handle).and_then(ep_queue::in_service_call).filter(|&(_, h)| h == handle);
+    let s = ep_queue::abandon_unanswered(handle, caller_tid);
+    let ep_queue::Settled::Abandoned(a) = s else { return Settled::Answered };
+    if let Some((ep, h)) = served {
+        post_canceled(ep, h);
+    }
+    if let Some(idx) = azos_sched::idx_for_tid(caller_tid) {
+        Edge::leave(idx);
+    }
+    Settled::Abandoned(Abandoned { was_queued: a.was_queued })
+}
+
+/// What [`abandon_unanswered`] found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    Answered,
+    Abandoned(Abandoned),
+}
+
 /// The task-exit hook's caller half: withdraw `tid`'s own call. (Its server
 /// half is the endpoint's: `endpoint_release_all` / `endpoint_orphan_all`
 /// complete every call on the endpoints `tid` served with `PeerDied`.)

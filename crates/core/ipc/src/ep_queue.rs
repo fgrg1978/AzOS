@@ -1448,22 +1448,52 @@ pub struct Abandoned {
 /// caller's next call has it. A server that accepted it gets `Stale` when it
 /// replies.
 pub fn abandon(handle: u64, caller: u32) -> Abandoned {
+    withdraw(handle, caller, false).1
+}
+
+/// What [`abandon_unanswered`] found under the record's lock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Settled {
+    /// An answer (a reply, or the call's completion) is already published: the
+    /// record is left for [`collect`], so the answer and whatever it moved into
+    /// the caller's table are delivered, never lost.
+    Answered,
+    /// Withdrawn as by [`abandon`].
+    Abandoned(Abandoned),
+}
+
+/// [`abandon`] for a caller whose wait ran out its deadline: decided by the
+/// record's state under its lock, not by the clock, so a reply that lands as
+/// the timer fires is either collected (it published first) or answered `Stale`
+/// (the withdrawal did), once either way.
+pub fn abandon_unanswered(handle: u64, caller: u32) -> Settled {
+    match withdraw(handle, caller, true) {
+        (true, _) => Settled::Answered,
+        (false, a) => Settled::Abandoned(a),
+    }
+}
+
+fn withdraw(handle: u64, caller: u32, keep_answered: bool) -> (bool, Abandoned) {
     let none = Abandoned { donee: NO_DONEE, was_queued: false };
-    let Some(i) = handle_rec(handle) else { return none };
+    let Some(i) = handle_rec(handle) else { return (false, none) };
     let r = rec(i);
-    let Some((_, t, mut q)) = lock_rec(i) else { return none };
+    let Some((_, t, mut q)) = lock_rec(i) else { return (false, none) };
     if tag_gen(t) != handle_gen(handle) || r.caller.load(Ordering::Relaxed) != caller {
-        return none;
+        return (false, none);
     }
     let st = tag_state(t);
     match st {
         S_PENDING => unlink_send(&mut q, i),
+        S_REPLIED | S_DONE if keep_answered && !cfg!(feature = "call-abandon-answered-canary") => {
+            return (true, none);
+        }
+        S_ACCEPTED if keep_answered && cfg!(feature = "call-abandon-keeps-served-canary") => return (false, none),
         S_ACCEPTED | S_REPLIED | S_DONE => {}
-        _ => return none,
+        _ => return (false, none),
     }
     let donee = r.donee.swap(NO_DONEE, Ordering::Relaxed);
     free(i, tag_gen(t));
-    Abandoned { donee, was_queued: st == S_PENDING }
+    (false, Abandoned { donee, was_queued: st == S_PENDING })
 }
 
 /// The endpoint slot and handle of the call the task in slot `caller_idx`
@@ -2486,6 +2516,51 @@ mod tests {
         let _ = accept(SERVER_IDX, SERVER).unwrap();
         assert_eq!(reply(h2, SERVER, false, RSP), Reply::Stale);
         assert!(matches!(reply(h3, SERVER, false, RSP), Reply::Woke { .. }));
+    }
+
+    #[test]
+    fn a_late_reply_is_dropped() {
+        let _e = env();
+        let (idx, tid) = client(0);
+        let h = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, SERVER).unwrap();
+        let _ = accept(SERVER_IDX, SERVER).unwrap();
+        assert_eq!(abandon_unanswered(h, tid), Settled::Abandoned(Abandoned { donee: SERVER, was_queued: false }));
+        assert_eq!(reply(h, SERVER, false, RSP), Reply::Refused, "a late reply to the withdrawn call is dropped");
+        assert_eq!(reply(h, SERVER, false, RSP), Reply::Refused, "and again, the same");
+        assert_eq!(collect(h, tid), Collected::Nothing, "nothing of it reaches the caller");
+        let h2 = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).expect("the caller's next call has its record");
+        let _ = accept(SERVER_IDX, SERVER).unwrap();
+        assert_eq!(reply(h, SERVER, false, RSP), Reply::Stale, "the old handle never answers the new call");
+        assert_eq!(collect(h2, tid), Collected::Nothing);
+        assert!(matches!(reply(h2, SERVER, false, RSP), Reply::Woke { .. }));
+        assert_eq!(collect(h2, tid), Collected::Reply(RSP, NO_DONEE));
+    }
+
+    #[test]
+    fn a_timeout_withdraws_queued_call() {
+        let _e = env();
+        let (idx, tid) = client(0);
+        let h = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, SERVER).unwrap();
+        assert_eq!(abandon_unanswered(h, tid), Settled::Abandoned(Abandoned { donee: SERVER, was_queued: true }));
+        assert_eq!(accept(SERVER_IDX, SERVER), None, "nothing left to serve");
+    }
+
+    #[test]
+    fn a_first_answer_beats_timeout() {
+        let _e = env();
+        let (idx, tid) = client(0);
+        let h = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).unwrap();
+        let _ = accept(SERVER_IDX, SERVER).unwrap();
+        assert!(matches!(reply(h, SERVER, false, RSP), Reply::Woke { .. }));
+        assert_eq!(abandon_unanswered(h, tid), Settled::Answered, "the reply won the race");
+        assert_eq!(collect(h, tid), Collected::Reply(RSP, NO_DONEE), "delivered once");
+        assert_eq!(collect(h, tid), Collected::Nothing, "and not twice");
+        // A call the endpoint completed (its server died) is an answer too.
+        let h = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).unwrap();
+        set_owner(EP, GEN, UNCLAIMED);
+        assert_eq!(drain(EP, PEER_DIED, SERVER, |_| {}), 1);
+        assert_eq!(abandon_unanswered(h, tid), Settled::Answered);
+        assert_eq!(collect(h, tid), Collected::Done(PEER_DIED, NO_DONEE));
     }
 
     #[test]

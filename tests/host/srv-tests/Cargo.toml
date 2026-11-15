@@ -35,6 +35,10 @@ reply-error-ignored-canary = ["azos_srv/reply-error-ignored-canary"]
 # Pulled in by #[path] from crates/core/ipc/src/ep_queue.rs.
 ipc-ceiling-stale-canary = []
 ipc-flag-drop-canary = []
+# `ep_queue.rs` `abandon_unanswered`: a call whose reply already published is freed with the answer in it, so the wait that timed out loses what the reply moved (`a_first_answer_beats_timeout` goes red).
+call-abandon-answered-canary = []
+# `ep_queue.rs` `abandon_unanswered`: a call a server holds is left in place, so its late reply is delivered to the caller that left (`a_late_reply_is_dropped` goes red).
+call-abandon-keeps-served-canary = []
 ipc-hold-count-canary = []
 
 [workspace]

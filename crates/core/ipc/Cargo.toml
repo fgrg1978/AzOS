@@ -114,6 +114,10 @@ ipc-hold-count-canary = []
 # stored with it (`a_flag_on_the_answer_reaches_the_caller_and_not_the_next_request`
 # goes red).
 ipc-flag-drop-canary = []
+# `ep_queue.rs` `abandon_unanswered`: a call whose reply already published is freed with the answer in it, so the wait that timed out loses what the reply moved (`a_first_answer_beats_timeout` goes red).
+call-abandon-answered-canary = []
+# `ep_queue.rs` `abandon_unanswered`: a call a server holds is left in place, so its late reply is delivered to the caller that left (`a_late_reply_is_dropped` goes red).
+call-abandon-keeps-served-canary = []
 # `io_ring.rs` pass deadline (`IoRing::deadline`): the pass reads none, so no
 # `OP_CALL` entry finds it expired (`a_header_deadline_refuses_the_entries_that_find_it_expired_with_a_receipt`
 # and `a_linked_batch_stops_at_the_first_entry_that_finds_the_deadline_expired` go red).
