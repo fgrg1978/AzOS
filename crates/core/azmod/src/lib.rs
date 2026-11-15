@@ -51,8 +51,7 @@ pub enum Refusal {
     Object,
     /// No `.note.azos.module`, or a malformed one.
     Note,
-    /// The file's name is not the note's name with [`SUFFIX`]: a module
-    /// signed for one driver, renamed to stand in for another.
+    /// The file's name is not the note's name with [`SUFFIX`].
     Name,
     /// The note does not allow this placement: `(class, placements)`.
     Placement(u8, u8),
