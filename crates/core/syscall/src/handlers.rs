@@ -1905,8 +1905,16 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
 /// Serving is stamped on one thread (the image's main one): a close from
 /// another thread of the image releases the slot and leaves the role.
 fn close_endpoint(raw: azos_abi::cap::CapHandle) -> i64 {
+    close_endpoint_of(azos_sched::current_task_tid(), raw)
+}
+
+/// [`close_endpoint`] for a capability of the table of task `tid`, from any
+/// task: a kernel component gives back what a task of its own holds without
+/// waiting for that task to run (it may be inside a call to a server that does
+/// not answer). `CapStale` when `tid` holds no live `Endpoint` capability of
+/// that handle.
+pub fn close_endpoint_of(tid: u32, raw: azos_abi::cap::CapHandle) -> i64 {
     use azos_abi::error::Status;
-    let tid = azos_sched::current_task_tid();
     // The slot is read, and removed, under the one table lock; the endpoint
     // pool is touched after it (`endpoint_create_cap`: never under a table
     // lock).

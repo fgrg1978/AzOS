@@ -16430,6 +16430,12 @@ host_job host_canary_row "fs: an overwrite holds the claim over its data canary"
     an_overwrite_writes_its_data_before_it_takes_the_volume_claim
 host_job host_canary_row "call task: no deadline to the server canary (devif)" devif-tests call-deadline-canary \
     a_call_through_the_task_carries_the_clients_deadline_to_the_server
+host_job host_canary_row "call task: a sharing slot that lends capabilities canary (devif)" devif-tests call-slot-share-lends-canary \
+    a_slot_that_shares_cannot_lend_capabilities
+host_job host_canary_row "call task: a sharing slot hands capabilities to every joiner canary (devif)" devif-tests call-slot-share-caps-canary \
+    a_sharing_slot_hands_no_capability_to_any_joiner
+host_job host_canary_row "call task: closes held back by a stuck server canary (devif)" devif-tests call-close-held-canary \
+    a_call_task_stuck_past_the_deadline_still_lets_closes_go
 host_job host_canary_row "ring-3: dt inherited coherence canary" hwbus-tests dt-inherited-coherent-canary \
     a_dma_coherent_inherited_from_a_bus_makes_no_master
 host_job host_canary_row "ring-3: line grant record silent canary (ipc)" ipc-tests line-grant-silent-canary \

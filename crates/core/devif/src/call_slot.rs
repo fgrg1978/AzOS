@@ -10,7 +10,7 @@
 //! call in flight, who joins it, what an abandoned call costs, how long an
 //! idle task may sleep) are checked on the host.
 
-use azos_abi::ipc_msg::MsgDesc;
+use azos_abi::ipc_msg::{MsgDesc, MSG_CAPS_MAX};
 use azos_idl::{IdlError, Result as IdlResult};
 
 /// The `Timer` value a call task with nothing posted sleeps on, and that a
@@ -72,11 +72,47 @@ pub enum Poll {
     Expired,
 }
 
+/// Capabilities of the call task's table that nobody is left to keep: the
+/// task's owner closes each once, at once, from any task (nothing queues, so
+/// no server that is slow to answer holds a close back and none can be lost).
+#[derive(Clone, Copy)]
+pub struct Caps {
+    handles: [u32; MSG_CAPS_MAX],
+    n: usize,
+}
+
+impl Caps {
+    const NONE: Caps = Caps { handles: [0; MSG_CAPS_MAX], n: 0 };
+
+    fn of(m: &MsgDesc) -> Caps {
+        let mut c = Caps::NONE;
+        c.n = (m.n_caps as usize).min(m.caps.len());
+        for (h, d) in c.handles.iter_mut().zip(&m.caps[..c.n]) {
+            *h = d.handle;
+        }
+        c
+    }
+
+    pub fn as_slice(&self) -> &[u32] {
+        &self.handles[..self.n]
+    }
+}
+
 /// Clients to wake once a call is answered: `(tid, deadline)` of each.
 pub struct Woken<const W: usize> {
     pub waiters: [(u32, u64); W],
     /// Nobody was waiting: the answer's capabilities have no taker.
     pub orphan: bool,
+    /// The answer's capabilities to close: all of them when nobody waits, and
+    /// in a slot that lends none, where no waiter is given any.
+    pub close: Caps,
+}
+
+/// May a slot that shares its answer be one that lends capabilities? A
+/// capability is one grant, so an answer given to every joiner would have each
+/// close it: a double close. Never both.
+pub const fn composes(share: bool, lends: bool) -> bool {
+    !(share && lends) || cfg!(feature = "call-slot-share-lends-canary")
 }
 
 #[derive(Clone, Copy)]
@@ -96,25 +132,28 @@ struct Waiter {
     answer: Option<(MsgDesc, IdlResult)>,
 }
 
-/// One call at a time, at most `W` clients waiting for it, and at most `C`
-/// capabilities of the call task's table to close.
-pub struct CallSlot<const C: usize, const W: usize> {
+/// One call at a time and at most `W` clients waiting for it.
+///
+/// `SHARE`: a request equal to the one under way joins it and shares its
+/// answer. `LENDS`: the answer carries a capability the client keeps. A slot
+/// is not both (`composes`, checked when it is built), and a slot that does not
+/// lend delivers no capability to any waiter, whatever the server sent.
+pub struct CallSlot<const W: usize, const SHARE: bool, const LENDS: bool> {
     job: Option<Job>,
     last: u32,
     waiters: [Option<Waiter>; W],
-    closes: [u32; C],
-    n_closes: usize,
-    /// A request equal to the one under way joins it and shares its answer.
-    share: bool,
 }
 
 /// The refusal of a call that cannot be posted now: another is under way, or
 /// no place is left to wait.
 pub const BUSY: IdlError = IdlError::Transport(azos_abi::error::Status::Busy.to_syscall_ret() as isize);
 
-impl<const C: usize, const W: usize> CallSlot<C, W> {
-    pub const fn new(share: bool) -> Self {
-        Self { job: None, last: 0, waiters: [None; W], closes: [0; C], n_closes: 0, share }
+impl<const W: usize, const SHARE: bool, const LENDS: bool> CallSlot<W, SHARE, LENDS> {
+    const COMPOSES: () = assert!(composes(SHARE, LENDS), "a slot that shares its answer cannot lend capabilities");
+
+    pub const fn new() -> Self {
+        let () = Self::COMPOSES;
+        Self { job: None, last: 0, waiters: [None; W] }
     }
 
     /// Post `msg` (to `node`: `None` is the server's directory), or join the
@@ -122,7 +161,7 @@ impl<const C: usize, const W: usize> CallSlot<C, W> {
     pub fn post(&mut self, tid: u32, deadline: u64, node: Option<u32>, msg: &MsgDesc) -> Result<Posted, IdlError> {
         let Some(waiter) = self.waiters.iter().position(Option::is_none) else { return Err(BUSY) };
         let (seq, wake) = match self.job {
-            Some(j) if self.share && j.node == node && j.req == *msg => {
+            Some(j) if SHARE && j.node == node && j.req == *msg => {
                 (j.seq, !j.taken && !cfg!(feature = "call-slot-joiner-canary"))
             }
             Some(_) => return Err(BUSY),
@@ -136,20 +175,6 @@ impl<const C: usize, const W: usize> CallSlot<C, W> {
         Ok(Posted { waiter, wake })
     }
 
-    /// Queue a capability of the call task's table to close; `false`: the
-    /// queue is full.
-    pub fn queue_close(&mut self, handle: u32) -> bool {
-        let Some(at) = self.closes.get_mut(self.n_closes) else { return false };
-        *at = handle;
-        self.n_closes += 1;
-        true
-    }
-
-    /// The capabilities queued to close, taken.
-    pub fn take_closes(&mut self) -> ([u32; C], usize) {
-        (self.closes, core::mem::take(&mut self.n_closes))
-    }
-
     /// The call posted and not yet taken, now taken.
     pub fn take(&mut self) -> Option<Take> {
         let j = self.job.as_mut().filter(|j| !j.taken)?;
@@ -159,43 +184,51 @@ impl<const C: usize, const W: usize> CallSlot<C, W> {
 
     /// The call `seq` is answered: every client waiting for it has the answer.
     pub fn finish(&mut self, seq: u32, msg: &MsgDesc, res: IdlResult) -> Woken<W> {
-        let mut out = Woken { waiters: [(0, 0); W], orphan: true };
+        let mut out = Woken { waiters: [(0, 0); W], orphan: true, close: Caps::NONE };
         self.job = None;
+        let mut given = *msg;
+        if !LENDS && !cfg!(feature = "call-slot-share-caps-canary") {
+            out.close = Caps::of(msg);
+            given.n_caps = 0;
+        }
         for (w, o) in self.waiters.iter_mut().flatten().filter(|w| w.seq == seq).zip(out.waiters.iter_mut()) {
-            w.answer = Some((*msg, res));
+            w.answer = Some((given, res));
             *o = (w.tid, w.deadline);
             out.orphan = false;
+        }
+        if out.orphan {
+            out.close = Caps::of(msg);
         }
         out
     }
 
-    /// A client's look at its wait.
-    pub fn poll(&mut self, waiter: usize, now: u64) -> Poll {
-        let Some(w) = self.waiters[waiter].as_mut() else { return Poll::Expired };
+    /// A client's look at its wait. `Expired` is a wait that ended, so a
+    /// capability of an answer the client did not read comes back as `Caps`.
+    pub fn poll(&mut self, waiter: usize, now: u64) -> (Poll, Caps) {
+        let Some(w) = self.waiters[waiter].as_mut() else { return (Poll::Expired, Caps::NONE) };
         if let Some((msg, res)) = w.answer.take() {
             self.waiters[waiter] = None;
-            return Poll::Answer(msg, res);
+            return (Poll::Answer(msg, res), Caps::NONE);
         }
         if now >= w.deadline {
-            self.leave(waiter);
-            return Poll::Expired;
+            return (Poll::Expired, self.leave(waiter));
         }
-        Poll::Pending
+        (Poll::Pending, Caps::NONE)
     }
 
     /// A client stops waiting. The call it posted, if nobody took it and
     /// nobody else waits for it, is withdrawn. The capabilities of an answer
-    /// that had come and that the client did not read are queued to close
-    /// (they are in the call task's table); `false`: the queue was full and
-    /// some stay there.
-    pub fn leave(&mut self, waiter: usize) -> bool {
-        let Some(w) = self.waiters[waiter].take() else { return true };
+    /// that had come and that the client did not read are the caller's to close
+    /// (they are in the call task's table).
+    pub fn leave(&mut self, waiter: usize) -> Caps {
+        let Some(w) = self.waiters[waiter].take() else { return Caps::NONE };
         let others = self.waiters.iter().flatten().any(|o| o.seq == w.seq);
         if !others && self.job.is_some_and(|j| j.seq == w.seq && !j.taken) {
             self.job = None;
         }
-        let Some((m, _)) = w.answer else { return true };
-        let n = (m.n_caps as usize).min(m.caps.len());
-        m.caps[..n].iter().fold(true, |all, c| self.queue_close(c.handle) && all)
+        match w.answer {
+            Some((m, _)) if !cfg!(feature = "call-close-held-canary") => Caps::of(&m),
+            _ => Caps::NONE,
+        }
     }
 }

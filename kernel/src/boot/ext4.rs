@@ -39,15 +39,11 @@ use crate::call_task::CallTask;
 const ENDPOINT: &[u8] = b"ext4";
 /// How long a client waits for the server: Kconfig `FS_EXT4_RING3_REPLY_MS`.
 const REPLY_MS: u64 = azos_limits::FS_EXT4_RING3_REPLY_MS as u64;
-/// Lent capabilities the mount gave back, which the call task closes (they
-/// are in its table): the mount keeps 8 open files and gives back at most
-/// all of them, and one more, between two calls.
-const CLOSES: usize = 16;
 
 static FS: EndpointFs = EndpointFs::new(azos_fs::vfs::FS_TYPE_EXT4);
 static LINK: KernelLink = KernelLink;
 static REGION: AtomicUsize = AtomicUsize::new(0);
-static CALLS: CallTask<CLOSES, 1> = CallTask::new("ext4-call", false, serve, close);
+static CALLS: CallTask<1, false, true> = CallTask::new("ext4-call", serve, close_in);
 
 /// Close the capabilities an answer carries beyond the `keep` its request
 /// expects (an open lends one, nothing else lends any), and take them off the
@@ -55,7 +51,7 @@ static CALLS: CallTask<CLOSES, 1> = CallTask::new("ext4-call", false, serve, clo
 fn close_extra(msg: &mut MsgDesc, keep: usize) {
     let n = (msg.n_caps as usize).min(msg.caps.len());
     for c in &msg.caps[keep.min(n)..n] {
-        close(c.handle);
+        close_in(azos_sched::current_task_tid(), c.handle);
     }
     msg.n_caps = keep.min(n) as u8;
 }
@@ -74,13 +70,30 @@ fn serve(node: Option<u32>, msg: &mut MsgDesc) -> IdlResult {
         Some(h) => KernelEndpoint(h).call(msg),
         None => Err(IdlError::Transport(-1)),
     };
-    close_extra(msg, usize::from(opens && res.is_ok()));
+    // A file the server lends is an endpoint capability: anything else is not
+    // kept, so a mount never holds what only the call task could close.
+    let lent = opens && res.is_ok() && msg.n_caps > 0 && is_endpoint(&msg.caps[0]);
+    close_extra(msg, usize::from(lent));
+    if opens && res.is_ok() && !lent {
+        return Err(IdlError::Transport(-1));
+    }
     res
 }
 
-/// Give back a capability of the call task's table.
-fn close(h: u32) {
-    let _ = azos_syscall::handlers::sys_close_typed(h as u64);
+/// Give back capability `h` of task `tid`'s table, the call task's. In its own
+/// table whatever the kind; from another task only an endpoint, which is all
+/// `serve` lets an answer keep.
+fn close_in(tid: u32, h: u32) {
+    if tid == azos_sched::current_task_tid() {
+        let _ = azos_syscall::handlers::sys_close_typed(h as u64);
+    } else {
+        let _ = azos_syscall::handlers::close_endpoint_of(tid, azos_abi::cap::CapHandle::from_raw(h));
+    }
+}
+
+/// Is `c` a capability on an endpoint, the one kind a lent file is?
+fn is_endpoint(c: &azos_abi::ipc_msg::CapDesc) -> bool {
+    azos_abi::cap::CapType::from_raw(azos_abi::cap::CapHandle::from_raw(c.handle).kind()) == Some(azos_abi::cap::ty::ENDPOINT)
 }
 
 struct KernelLink;

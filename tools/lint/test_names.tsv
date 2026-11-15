@@ -180,7 +180,7 @@ tests/host/decisions-tests/src/receipt.rs	6
 tests/host/decisions-tests/src/seclog.rs	18
 tests/host/devif-tests/tests/block_request.rs	4
 tests/host/devif-tests/tests/buzzer.rs	4
-tests/host/devif-tests/tests/call_slot.rs	12
+tests/host/devif-tests/tests/call_slot.rs	14
 tests/host/devif-tests/tests/chip_helpers.rs	4
 tests/host/devif-tests/tests/display.rs	10
 tests/host/devif-tests/tests/frame.rs	3

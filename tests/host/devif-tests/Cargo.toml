@@ -18,6 +18,9 @@ azos_ina219 = { path = "../../../crates/drivers/ina219" }
 call-slot-park-canary = ["azos_devif/call-slot-park-canary"]
 call-deadline-canary = ["azos_devif/call-deadline-canary"]
 call-slot-joiner-canary = ["azos_devif/call-slot-joiner-canary"]
+call-slot-share-lends-canary = ["azos_devif/call-slot-share-lends-canary"]
+call-slot-share-caps-canary = ["azos_devif/call-slot-share-caps-canary"]
+call-close-held-canary = ["azos_devif/call-close-held-canary"]
 badge-without-controller-canary = ["azos_devif/badge-without-controller-canary"]
 
 [profile.release]

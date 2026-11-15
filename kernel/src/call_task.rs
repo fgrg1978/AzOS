@@ -17,22 +17,24 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use azos_abi::ipc_msg::MsgDesc;
-use azos_devif::call_slot::{carried_deadline_ns, deadline_in, park_reason, CallSlot, Poll};
+use azos_devif::call_slot::{carried_deadline_ns, deadline_in, park_reason, CallSlot, Caps, Poll};
 use azos_devif::{IdlError, IdlResult};
-use azos_drv_sys::kwarn;
 use azos_sched::{BlockOutcome, WaitReason};
 use azos_sync::SpinLock;
 use azos_syscall::kcall;
 
-pub(crate) struct CallTask<const C: usize, const W: usize> {
+/// `SHARE`: a request equal to the one under way joins it. `LENDS`: an answer
+/// carries a capability the caller keeps. Not both (`azos_devif::call_slot::composes`).
+pub(crate) struct CallTask<const W: usize, const SHARE: bool, const LENDS: bool> {
     name: &'static str,
     /// Makes one call (to the node it names, or the server's directory) in the
     /// task's own table, and closes any capability the answer carries beyond
     /// what the caller keeps.
     run: fn(Option<u32>, &mut MsgDesc) -> IdlResult,
-    /// Gives back a capability of the task's table.
-    close: fn(u32),
-    slot: SpinLock<CallSlot<C, W>>,
+    /// Gives back capability `handle` of task `tid`'s table (the call task's):
+    /// callable from any task, never waiting for the call task.
+    close: fn(u32, u32),
+    slot: SpinLock<CallSlot<W, SHARE, LENDS>>,
     started: AtomicBool,
     tid: AtomicU32,
 }
@@ -43,19 +45,17 @@ fn wake(tid: u32, deadline: u64) {
     }
 }
 
-impl<const C: usize, const W: usize> CallTask<C, W> {
-    /// `share`: a request equal to the one under way joins it.
+impl<const W: usize, const SHARE: bool, const LENDS: bool> CallTask<W, SHARE, LENDS> {
     pub(crate) const fn new(
         name: &'static str,
-        share: bool,
         run: fn(Option<u32>, &mut MsgDesc) -> IdlResult,
-        close: fn(u32),
+        close: fn(u32, u32),
     ) -> Self {
         Self {
             name,
             run,
             close,
-            slot: SpinLock::new(CallSlot::new(share)),
+            slot: SpinLock::new(CallSlot::new()),
             started: AtomicBool::new(false),
             tid: AtomicU32::new(0),
         }
@@ -82,29 +82,18 @@ impl<const C: usize, const W: usize> CallTask<C, W> {
         let this = unsafe { &*(arg as *const Self) };
         this.tid.store(azos_sched::current_task_tid(), Ordering::Release);
         loop {
-            let (closes, n, job) = {
-                let mut s = this.slot.lock();
-                let (closes, n) = s.take_closes();
-                (closes, n, s.take())
-            };
-            for &h in &closes[..n] {
-                (this.close)(h);
-            }
+            let job = this.slot.lock().take();
             let Some(job) = job else {
-                if n == 0 {
-                    let _ = azos_sched::task_block_outcome(WaitReason::Timer(park_reason(azos_drv_sys::timebase::now())));
-                }
+                let _ = azos_sched::task_block_outcome(WaitReason::Timer(park_reason(azos_drv_sys::timebase::now())));
                 continue;
             };
             let mut msg = job.msg;
             msg.deadline = carried_deadline_ns(msg.deadline, job.until, azos_drv_sys::timebase::freq());
             let res = (this.run)(job.node, &mut msg);
             let woken = this.slot.lock().finish(job.seq, &msg, res);
-            if woken.orphan {
-                let n = (msg.n_caps as usize).min(msg.caps.len());
-                for c in &msg.caps[..n] {
-                    (this.close)(c.handle);
-                }
+            let me = azos_sched::current_task_tid();
+            for &h in woken.close.as_slice() {
+                (this.close)(me, h);
             }
             for &(tid, deadline) in &woken.waiters {
                 wake(tid, deadline);
@@ -132,7 +121,9 @@ impl<const C: usize, const W: usize> CallTask<C, W> {
             self.kick();
         }
         loop {
-            match self.slot.lock().poll(posted.waiter, azos_drv_sys::timebase::now()) {
+            let (polled, unread) = self.slot.lock().poll(posted.waiter, azos_drv_sys::timebase::now());
+            self.give_back(unread);
+            match polled {
                 Poll::Answer(m, res) => {
                     *msg = m;
                     return res;
@@ -141,24 +132,30 @@ impl<const C: usize, const W: usize> CallTask<C, W> {
                 Poll::Pending => {}
             }
             if azos_sched::task_block_killable(WaitReason::Timer(deadline)) == BlockOutcome::Refused {
-                if !self.slot.lock().leave(posted.waiter) {
-                    kwarn!("[{}] close queue full: a lent capability stays in the call task's table", self.name);
-                }
-                self.kick();
+                let unread = self.slot.lock().leave(posted.waiter);
+                self.give_back(unread);
                 return Err(BUSY);
             }
         }
     }
 
-    /// A capability of the task's table the caller is done with: the task
-    /// closes it before its next call.
+    /// Closes, in the call task's table, what an answer left that nobody kept.
+    fn give_back(&self, caps: Caps) {
+        for &h in caps.as_slice() {
+            (self.close)(self.tid(), h);
+        }
+    }
+
+    /// A capability of the task's table the caller is done with, closed at
+    /// once whatever the task is doing; `false`: the task never ran, so it
+    /// holds none.
     #[cfg(feature = "fs-ext4-ring3")]
     pub(crate) fn close(&self, handle: u32) -> bool {
-        let queued = self.slot.lock().queue_close(handle);
-        if queued {
-            self.kick();
+        let task = self.tid();
+        if task != 0 {
+            (self.close)(task, handle);
         }
-        queued
+        task != 0
     }
 }
 

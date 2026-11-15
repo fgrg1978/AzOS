@@ -68,7 +68,7 @@ const REPLY_TIMEOUT_MS: u64 = azos_limits::PROXY_REPLY_TIMEOUT_MS;
 /// Readers that can wait at once.
 const READERS: usize = 8;
 
-static CALLS: CallTask<0, READERS> = CallTask::new("powermon-call", true, serve, |_| {});
+static CALLS: CallTask<READERS, true, false> = CallTask::new("powermon-call", serve, |_, _| {});
 /// Reads that ended at `REPLY_TIMEOUT_MS` with no answer.
 static TIMED_OUT: AtomicU32 = AtomicU32::new(0);
 

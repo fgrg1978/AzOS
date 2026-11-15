@@ -28,3 +28,12 @@ call-slot-park-canary = []
 call-slot-joiner-canary = []
 # Canary: a call made through the call task carries no deadline, so it lends nothing to the server.
 call-deadline-canary = []
+# Canary: `call_slot::composes` lets a slot both share its answer and lend
+# capabilities (`a_slot_that_shares_cannot_lend_capabilities` goes red).
+call-slot-share-lends-canary = []
+# Canary: a slot that lends nothing still hands an answer's capabilities to its
+# waiters (`a_sharing_slot_hands_no_capability_to_any_joiner` goes red).
+call-slot-share-caps-canary = []
+# Canary: the capabilities of an answer a client left unread are not given back
+# to close (`a_call_task_stuck_past_the_deadline_still_lets_closes_go` goes red).
+call-close-held-canary = []
