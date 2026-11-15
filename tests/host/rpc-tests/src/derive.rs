@@ -294,7 +294,7 @@ fn the_warrant_record_names_the_call_that_minted_it() {
         .rpc
         .journal()
         .iter()
-        .filter(|r| r.rule == Rule::CapDerive as u8 && r.n[1] == 1 && r.cap_slot[0] != 0 && r.parent_cap[0] != 0)
+        .filter(|r| r.rule == Rule::CapDerive as u8 && r.n[1] == 1 && r.warrant != 0 && r.parent != 0)
         .map(|r| r.seq)
         .collect();
     assert_eq!(derives, vec![42]);

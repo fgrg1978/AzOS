@@ -265,6 +265,9 @@ mod tests {
             fn get(&self, _id: u64, part: u32) -> azos_idl::Result<[u64; REPLY_WORDS]> {
                 Ok(pack_part(&self.0[(part == 2) as usize], part).unwrap())
             }
+            fn sealed(&self, _id: u64) -> azos_idl::Result<[u64; REPLY_WORDS]> {
+                Ok([0; REPLY_WORDS])
+            }
         }
         let c = Late(vec![rec(5, Rule::CapDenial, Verdict::Deny, 1, [1, 1, 1]), rec(6, Rule::CapDenial, Verdict::Deny, 2, [2, 2, 2])]);
         assert_eq!(fetch(&c, 5).unwrap(), None);
