@@ -25,9 +25,9 @@ crates/core/idl/tests/roundtrip.rs	17
 crates/core/ipc/src/cap.rs	18
 crates/core/ipc/src/cap_seed.rs	13
 crates/core/ipc/src/endpoint.rs	49
-crates/core/ipc/src/ep_queue.rs	64
+crates/core/ipc/src/ep_queue.rs	72
 crates/core/ipc/src/inspect_region.rs	5
-crates/core/ipc/src/io_ring.rs	79
+crates/core/ipc/src/io_ring.rs	82
 crates/core/ipc/src/irq_bind.rs	29
 crates/core/ipc/src/kregion.rs	6
 crates/core/ipc/src/objref.rs	6
@@ -67,8 +67,9 @@ crates/drivers/net/src/net_queue.rs	5
 crates/drivers/virtio/src/virtio/gpu.rs	7
 crates/drivers/virtio/src/virtio/snd.rs	27
 crates/drivers/virtio/src/virtio/snd_proto.rs	6
-tests/host/abi-tests/src/lib.rs	66
+tests/host/abi-tests/src/lib.rs	67
 tests/host/actuation-tests/src/b4.rs	7
+tests/host/actuation-tests/src/chain_deadline.rs	1
 tests/host/actuation-tests/src/deadline.rs	9
 tests/host/actuation-tests/src/decision_sink.rs	4
 tests/host/actuation-tests/src/envelope.rs	17
@@ -346,7 +347,7 @@ tests/host/libsys-tests/src/logd_keep.rs	6
 tests/host/libsys-tests/src/logd_stall.rs	4
 tests/host/libsys-tests/src/logd_store.rs	11
 tests/host/libsys-tests/src/trace_ring.rs	9
-tests/host/libsys-tests/src/typed.rs	44
+tests/host/libsys-tests/src/typed.rs	45
 tests/host/linux-abi-tests/src/lib.rs	66
 tests/host/linux-abi-tests/tests/image_aux_top.rs	1
 tests/host/linux-rt-tests/src/lib.rs	58
@@ -491,7 +492,7 @@ tests/host/sched-policy-tests/src/core_sched.rs	19
 tests/host/sched-policy-tests/src/cpu_power.rs	15
 tests/host/sched-policy-tests/src/eevdf_tests.rs	17
 tests/host/sched-policy-tests/src/eevdf_tree_tests.rs	10
-tests/host/sched-policy-tests/src/lib.rs	89
+tests/host/sched-policy-tests/src/lib.rs	91
 tests/host/sched-policy-tests/src/nohz.rs	12
 tests/host/sched-policy-tests/src/row_gate_tests.rs	4
 tests/host/sched-policy-tests/src/rt_exactness.rs	10
@@ -596,7 +597,7 @@ tests/host/syscall-tests/src/image_frames_tests.rs	5
 tests/host/syscall-tests/src/info_forwarders.rs	3
 tests/host/syscall-tests/src/invoke_guards.rs	16
 tests/host/syscall-tests/src/ioring_ops_guards.rs	46
-tests/host/syscall-tests/src/ipc_deadline_tests.rs	13
+tests/host/syscall-tests/src/ipc_deadline_tests.rs	22
 tests/host/syscall-tests/src/irq_route.rs	2
 tests/host/syscall-tests/src/keys_guards.rs	30
 tests/host/syscall-tests/src/khost_table.rs	3
@@ -662,7 +663,7 @@ tests/host/topology-tests/src/boot_admission_tests.rs	9
 tests/host/topology-tests/src/input_trusted_tests.rs	2
 tests/host/topology-tests/src/launch_grants.rs	6
 tests/host/topology-tests/src/lib.rs	215
-tests/host/topology-tests/src/placement_tests.rs	8
+tests/host/topology-tests/src/placement_tests.rs	9
 tests/host/topology-tests/src/pm_endpoint_tests.rs	3
 tests/host/topology-tests/src/principal_session.rs	5
 tests/host/topology-tests/src/ring3_priority_order.rs	6
