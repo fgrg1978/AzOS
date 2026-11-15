@@ -28,7 +28,12 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use azos_arch::{ArchImpl, ArchPlatform, ThreadPointer, ARCH};
+use azos_arch_api::LazyFp;
 use crate::task::MAX_TASKS;
+
+/// Every task slot's saved user FP/SIMD state ([`azos_arch_api::lazy_fp`]).
+/// aarch64 and x86_64 drive it from `kernel/src/entry/<isa>/fp.rs`.
+pub static USER_FP: LazyFp<ArchImpl, MAX_TASKS> = LazyFp::new();
 
 const TP: ThreadPointer = <ArchImpl as ArchPlatform>::THREAD_POINTER;
 

@@ -154,3 +154,53 @@ pub unsafe fn fd_zero() {
         );
     }
 }
+
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::api_impl::Riscv64;
+use azos_arch_api::{FpFirstUse, UserFp};
+
+/// `f0..f31` then `fcsr`.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+pub struct FdState(pub [u64; 33]);
+
+/// Per hart: the address of the area whose F/D state the registers hold, or 0.
+static FP_LIVE: [AtomicUsize; azos_percpu::NR_CPUS] = [const { AtomicUsize::new(0) }; azos_percpu::NR_CPUS];
+
+impl UserFp for Riscv64 {
+    type State = FdState;
+    const ZERO_STATE: FdState = FdState([0; 33]);
+    const FIRST_USE: FpFirstUse = FpFirstUse::Trap;
+
+    #[inline]
+    fn fp_init(&self, s: &mut FdState) {
+        *s = FdState([0; 33]);
+    }
+    #[inline]
+    unsafe fn fp_save(&self, s: *mut FdState) {
+        unsafe { fd_save(s as *mut u64) }
+    }
+    #[inline]
+    unsafe fn fp_load(&self, s: *const FdState) {
+        unsafe { fd_load(s as *const u64) }
+    }
+    #[inline]
+    fn fp_live(&self, cpu: usize) -> usize {
+        FP_LIVE.get(cpu).map_or(0, |w| w.load(Ordering::Relaxed))
+    }
+    #[inline]
+    fn fp_set_live(&self, cpu: usize, area: usize) {
+        if let Some(w) = FP_LIVE.get(cpu) {
+            w.store(area, Ordering::Relaxed);
+        }
+    }
+    #[inline]
+    fn fp_user_enable(&self) {}
+    #[inline]
+    fn fp_user_disable(&self) {}
+    #[inline]
+    fn fp_without_task(&self) -> bool {
+        false
+    }
+}

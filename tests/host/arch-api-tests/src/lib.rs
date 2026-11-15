@@ -142,6 +142,10 @@ mod pmu;
 #[cfg(test)]
 mod ioport;
 
+// The user FP state machine every ISA shares (`azos_arch_api::lazy_fp`).
+#[cfg(test)]
+mod lazy_fp;
+
 // System suspend on aarch64 (PSCI SYSTEM_SUSPEND): when the kernel may call it.
 #[cfg(test)]
 mod suspend;

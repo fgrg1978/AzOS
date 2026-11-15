@@ -13098,6 +13098,14 @@ host_generic_row() { # <label> <test fn> [features, default the board I/O's]
         echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
+# The user FP state machine every ISA shares (arch/api/src/lazy_fp.rs): each
+# canary puts back the hole one test of arch-api-tests `lazy_fp` closes.
+host_job host_canary_row "lazy fp: stale slot tag canary" arch-api-tests lazy-fp-stale-tag-canary a_reused_slot_starts_from_the_initial_state
+host_job host_canary_row "lazy fp: snapshot registers canary" arch-api-tests lazy-fp-snapshot-regs-canary a_snapshot_reads_the_registers_only_where_the_state_is_live
+host_job host_canary_row "lazy fp: exec discard canary" arch-api-tests lazy-fp-discard-canary an_exec_discards_the_state
+host_job host_canary_row "lazy fp: kernel take drop canary" arch-api-tests lazy-fp-drop-canary the_kernel_takes_a_live_state_only_after_saving_it
+host_job host_canary_row "lazy fp: adopt load canary" arch-api-tests lazy-fp-adopt-load-canary a_fork_child_adopts_without_loading
+host_job host_canary_row "lazy fp: user enable canary" arch-api-tests lazy-fp-keep-enabled-canary live_is_per_cpu
 host_job host_generic_row "sensor: vdso bind, board-io image without the robot extension" a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain
 host_job host_generic_row "sensor: vdso bind, image with neither robot nor board I/O" a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain virtio-snd,personality-linux
 host_job host_canary_row "sensor: vdso bind canary" syscall-tests virtio-snd,personality-linux,board-io,vdso-bind-canary \

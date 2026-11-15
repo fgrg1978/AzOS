@@ -26,7 +26,7 @@
 // `tools/lint/aarch64_fp_free_check.sh` proves it on the linked ELF. The one FP
 // thing this file does is the lazy-FP block at the top of `context_switch`:
 // the outgoing task's USER FP state, saved into its per-task area
-// (`kernel/src/entry/aarch64/fp.rs`) only if it is live on this hart.
+// (`azos_arch_api::lazy_fp`, kernel/src/entry/aarch64/fp.rs) only if it is live on this hart.
 // `TaskContext` has no d8..d15 words for the same reason.
 //
 // `tp` is not a literal GPR on this ISA, and — closed hazard, found during
@@ -107,7 +107,7 @@ context_switch:
     hint #38                     // bti jc: CFI landing pad (Kconfig A64_BTI), a no-op without FEAT_BTI
     // ── Lazy FP: the outgoing task's user FP state, if live here ────────
     //
-    // `AARCH64_FP_LIVE[hart]` (kernel/src/entry/aarch64/fp.rs) is the
+    // `AARCH64_FP_LIVE[hart]` (arch/aarch64/src/user_fp.rs) is the
     // save area of the task whose user FP state is in this hart's V
     // registers with EL0 FP enabled, or 0 — always 0 for a task that has
     // not executed an FP instruction since it was switched in, which then

@@ -19,7 +19,7 @@
 //!   block with a `compile_error!` for any other ISA.
 
 /// ISA primitives shared crates call instead of reaching into an ISA module.
-pub trait ArchPlatform: Send + Sync {
+pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
     /// `true` when instruction fetch observes a data write only after the
     /// written D-cache lines are cleaned to the point of unification (aarch64);
     /// `false` when an instruction-fetch fence alone suffices (riscv64).

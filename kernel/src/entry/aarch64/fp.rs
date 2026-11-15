@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Lazy user FP/SIMD state on aarch64.
+//! Lazy user FP/SIMD state on aarch64: the trap arm, the boot's resting state
+//! and the fork/exec hooks, over the state machine every ISA shares
+//! (`azos_arch_api::lazy_fp`) and this ISA's primitives
+//! (`arch/aarch64/src/user_fp.rs`, which also holds `AARCH64_FP_LIVE`).
 //!
 //! The kernel is built for `aarch64-unknown-none-softfloat` and never holds
 //! a value in V0-V31/FPSR/FPCR (`tools/lint/aarch64_fp_free_check.sh` proves it
@@ -12,9 +15,9 @@
 //!   (the save/restore below runs at EL1), EL0 traps with ESR EC `0x07`.
 //! * [`first_use`] (the EC `0x07` arm of `aarch64_trap_entry`) loads the
 //!   current task's saved state — zeroes for a task that never used FP —
-//!   records the task's save area in [`AARCH64_FP_LIVE`] for this hart, and
+//!   records the task's save area in `AARCH64_FP_LIVE` for this hart, and
 //!   sets `FPEN = 0b11`. The faulting instruction re-executes on `eret`.
-//! * `context_switch` (`asm/context_switch.S`) reads [`AARCH64_FP_LIVE`] for
+//! * `context_switch` (`asm/context_switch.S`) reads `AARCH64_FP_LIVE` for
 //!   this hart before anything else: if a user state is live it is saved
 //!   into that area (not saved at all when the outgoing slot was already
 //!   freed), the entry is cleared and `FPEN` goes back to `0b01`.
@@ -33,46 +36,13 @@
 #![cfg(target_arch = "aarch64")]
 
 use core::sync::atomic::{AtomicUsize, Ordering};
-use azos_arch::fp::{restore_fp_state, save_fp_state, FpState};
 
-const SLOTS: usize = azos_sched::MAX_TASKS;
+use azos_arch::user_fp::{read_cpacr, write_cpacr, CPACR_EL0_TRAPS, CPACR_NO_TRAP};
+use azos_arch::fp::FpState;
+use azos_arch::ARCH;
+use azos_arch_api::UserFp;
+use azos_sched::fp::USER_FP;
 
-/// One task's saved FP/SIMD state plus the TID it belongs to.
-#[repr(C, align(16))]
-struct FpArea {
-    state: FpState,
-    /// TID that owns `state`; 0 = none (TID 0 never names a task).
-    tid: u32,
-    _pad: [u32; 3],
-}
-
-// `context_switch.S` stores through the `FpArea` address with the
-// `save_fp_state` layout at offset 0.
-const _: () = assert!(core::mem::offset_of!(FpArea, state) == 0);
-const _: () = assert!(core::mem::size_of::<FpArea>() % 16 == 0);
-
-struct Areas(core::cell::UnsafeCell<[FpArea; SLOTS]>);
-// SAFETY: an area is touched only by the hart running its task (trap arm,
-// fork snapshot, exec discard — all with IRQs masked) or by the
-// `context_switch` of that task on that hart, which ends before the task can
-// run anywhere else (`context_saving`, crates/core/sched).
-unsafe impl Sync for Areas {}
-
-static AREAS: Areas = Areas(core::cell::UnsafeCell::new(
-    [const { FpArea { state: FpState::zero(), tid: 0, _pad: [0; 3] } }; SLOTS],
-));
-
-/// Per hart: address of the [`FpArea`] whose state is live in this hart's
-/// V registers with EL0 FP enabled, or 0. Written here with IRQs masked;
-/// read and cleared by `context_switch.S` (indexed by `TPIDR_EL1`, the hart
-/// id `boot.S` publishes and range-checks against `MAX_HARTS`).
-#[unsafe(no_mangle)]
-pub static AARCH64_FP_LIVE: [AtomicUsize; crate::MAX_HARTS] =
-    [const { AtomicUsize::new(0) }; crate::MAX_HARTS];
-
-/// `CPACR_EL1` values. FPEN is bits [21:20]; ZEN/SMEN stay 0 (SVE/SME trap).
-pub const CPACR_EL0_TRAPS: u64 = 0b01 << 20;
-const CPACR_NO_TRAP: u64 = 0b11 << 20;
 /// `CPACR_EL1.ZEN` [17:16]: `0b11` = SVE untrapped at EL0 and EL1.
 const CPACR_ZEN: u64 = 0b11 << 16;
 /// Whether ring 3 runs with SVE untrapped (ZEN in the value EL0 FP gets):
@@ -81,20 +51,6 @@ pub const EL0_SVE_UNTRAPPED: bool = CPACR_NO_TRAP & CPACR_ZEN == CPACR_ZEN;
 
 /// Number of EC 0x07 traps taken from EL0 (first FP use after a switch-in).
 pub static FIRST_USE_TRAPS: AtomicUsize = AtomicUsize::new(0);
-
-#[inline(always)]
-fn write_cpacr(v: u64) {
-    // No `isb`: EL1 is not trapped in either state, and `eret` to EL0 is a
-    // context synchronization event.
-    unsafe { core::arch::asm!("msr CPACR_EL1, {0}", in(reg) v, options(nomem, nostack, preserves_flags)) };
-}
-
-#[inline(always)]
-pub fn read_cpacr() -> u64 {
-    let v: u64;
-    unsafe { core::arch::asm!("mrs {0}, CPACR_EL1", out(reg) v, options(nomem, nostack, preserves_flags)) };
-    v
-}
 
 /// Boot, on every hart, after the last `CPACR_EL1` writer that grants EL0
 /// FP (`mmu::setup::enable_identity_map`/`enable_kernel_map`): enter the
@@ -127,15 +83,10 @@ impl Drop for IrqMask {
     }
 }
 
-/// The current task's area and TID, or `None` for "no current task".
-fn current_area() -> Option<(*mut FpArea, u32)> {
+/// The current task's slot and TID, or `None` for "no current task".
+fn current() -> Option<(usize, u32)> {
     let tid = azos_sched::current_task_tid();
-    let idx = azos_sched::idx_for_tid(tid)?;
-    if idx >= SLOTS {
-        return None;
-    }
-    // SAFETY: in bounds; exclusive per the `Areas` contract.
-    Some((unsafe { (*AREAS.0.get()).as_mut_ptr().add(idx) }, tid))
+    Some((azos_sched::idx_for_tid(tid)?, tid))
 }
 
 #[inline(always)]
@@ -145,23 +96,14 @@ fn hart() -> usize {
 
 /// EC 0x07 from EL0. Caller runs with IRQs masked (the trap arm never
 /// unmasks). Returns `false` if there is no current task to charge the state
-/// to — the caller treats that trap as unhandled.
+/// to: the caller treats that trap as unhandled.
 pub fn first_use() -> bool {
-    let Some((area, tid)) = current_area() else { return false };
-    let h = hart();
-    unsafe {
-        if (*area).tid != tid {
-            (*area).state = FpState::zero();
-            (*area).tid = tid;
-        }
-        restore_fp_state(&(*area).state);
+    // SAFETY: IRQs masked, the task running on this hart.
+    let ok = unsafe { USER_FP.make_live(&ARCH, hart(), current()) };
+    if ok {
+        FIRST_USE_TRAPS.fetch_add(1, Ordering::Relaxed);
     }
-    if let Some(slot) = AARCH64_FP_LIVE.get(h) {
-        slot.store(area as usize, Ordering::Relaxed);
-    }
-    write_cpacr(CPACR_NO_TRAP);
-    FIRST_USE_TRAPS.fetch_add(1, Ordering::Relaxed);
-    true
+    ok
 }
 
 /// Run `f` with the SIMD registers free for kernel use (the SHA-256
@@ -172,15 +114,8 @@ pub fn first_use() -> bool {
 /// the user's never get lost. Keep `f` short; the caller bounds its work.
 pub fn with_kernel_simd<R>(f: impl FnOnce() -> R) -> R {
     let _m = IrqMask::new();
-    if let Some(slot) = AARCH64_FP_LIVE.get(hart()) {
-        let live = slot.swap(0, Ordering::Relaxed);
-        if live != 0 {
-            // SAFETY: `live` is the area of the task running here (the
-            // module invariant), and IRQs are masked.
-            unsafe { save_fp_state(&mut (*(live as *mut FpArea)).state) };
-            write_cpacr(CPACR_EL0_TRAPS);
-        }
-    }
+    // SAFETY: IRQs masked.
+    unsafe { USER_FP.take_live(&ARCH, hart()) };
     f()
 }
 
@@ -190,16 +125,9 @@ pub fn with_kernel_simd<R>(f: impl FnOnce() -> R) -> R {
 /// task's registers (or none) on another hart.
 pub fn snapshot_current() -> FpState {
     let _m = IrqMask::new();
-    let mut out = FpState::zero();
-    let Some((area, tid)) = current_area() else { return out };
-    let live = AARCH64_FP_LIVE.get(hart()).map_or(0, |s| s.load(Ordering::Relaxed));
-    unsafe {
-        if live == area as usize {
-            save_fp_state(&mut out);
-        } else if (*area).tid == tid {
-            out = (*area).state;
-        }
-    }
+    let mut out = <azos_arch::ArchImpl as UserFp>::ZERO_STATE;
+    // SAFETY: IRQs masked.
+    unsafe { USER_FP.snapshot(&ARCH, hart(), current(), false, &mut out) };
     out
 }
 
@@ -208,33 +136,17 @@ pub fn snapshot_current() -> FpState {
 #[cfg(feature = "personality-linux")]
 pub fn snapshot_current_if_used() -> Option<FpState> {
     let _m = IrqMask::new();
-    let (area, tid) = current_area()?;
-    let live = AARCH64_FP_LIVE.get(hart()).map_or(0, |s| s.load(Ordering::Relaxed));
-    let mut out = FpState::zero();
-    unsafe {
-        if live == area as usize {
-            save_fp_state(&mut out);
-        } else if (*area).tid == tid {
-            out = (*area).state;
-        } else {
-            return None;
-        }
-    }
-    Some(out)
+    let mut out = <azos_arch::ArchImpl as UserFp>::ZERO_STATE;
+    // SAFETY: IRQs masked.
+    unsafe { USER_FP.snapshot(&ARCH, hart(), current(), true, &mut out) }.then_some(out)
 }
 
 /// `exec`: the new image starts with zeroed FP state. Drops the live state
 /// (without saving it) and the area's tag.
 pub fn discard_current() {
     let _m = IrqMask::new();
-    let Some((area, _tid)) = current_area() else { return };
-    if let Some(slot) = AARCH64_FP_LIVE.get(hart()) {
-        if slot.load(Ordering::Relaxed) == area as usize {
-            slot.store(0, Ordering::Relaxed);
-            write_cpacr(CPACR_EL0_TRAPS);
-        }
-    }
-    unsafe { (*area).tid = 0 };
+    // SAFETY: IRQs masked.
+    unsafe { USER_FP.discard(&ARCH, hart(), current()) };
 }
 
 /// Fork child, on its own kernel stack before its first return to EL0
@@ -246,9 +158,6 @@ pub fn discard_current() {
 /// replace the parent's state with zeroes.
 pub fn adopt(state: &FpState) {
     let _m = IrqMask::new();
-    let Some((area, tid)) = current_area() else { return };
-    unsafe {
-        (*area).state = *state;
-        (*area).tid = tid;
-    }
+    // SAFETY: IRQs masked.
+    unsafe { USER_FP.adopt(&ARCH, hart(), current(), state) };
 }

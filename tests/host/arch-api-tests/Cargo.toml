@@ -31,3 +31,12 @@ irq-nomem-canary = []
 el0-state-canary = []
 # Same for `cpu/features.rs` (pulled with `cpu/mod.rs`): the gate's ID-register canary.
 a64-id-canary = []
+
+# `azos_arch_api::lazy_fp` canaries (the `lazy_fp` tests): the gate builds the
+# suite with one and requires its test to fail.
+lazy-fp-stale-tag-canary = ["azos_arch_api/lazy-fp-stale-tag-canary"]
+lazy-fp-snapshot-regs-canary = ["azos_arch_api/lazy-fp-snapshot-regs-canary"]
+lazy-fp-discard-canary = ["azos_arch_api/lazy-fp-discard-canary"]
+lazy-fp-drop-canary = ["azos_arch_api/lazy-fp-drop-canary"]
+lazy-fp-adopt-load-canary = ["azos_arch_api/lazy-fp-adopt-load-canary"]
+lazy-fp-keep-enabled-canary = ["azos_arch_api/lazy-fp-keep-enabled-canary"]

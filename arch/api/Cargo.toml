@@ -29,3 +29,11 @@ page-64k = []
 # waits for (tests/host/arch-tests `shootdown_wait`, ktest
 # `shootdown_reaches_a_masked_lock_waiter`: the run hangs).
 spin-service-canary = []
+# Canaries of `src/lazy_fp.rs` (tests/host/arch-api-tests `lazy_fp`): each puts
+# back the hole one of its tests closes.
+lazy-fp-stale-tag-canary = []
+lazy-fp-snapshot-regs-canary = []
+lazy-fp-discard-canary = []
+lazy-fp-drop-canary = []
+lazy-fp-adopt-load-canary = []
+lazy-fp-keep-enabled-canary = []

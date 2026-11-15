@@ -333,6 +333,21 @@ impl Interrupts for Arch {
 pub use azos_arch_api::ArchPlatform;
 pub use mmu::{PAGE_SHIFT, PAGE_SIZE};
 
+/// No user FP file on the host.
+impl azos_arch_api::UserFp for Arch {
+    type State = ();
+    const ZERO_STATE: () = ();
+    const FIRST_USE: azos_arch_api::FpFirstUse = azos_arch_api::FpFirstUse::Trap;
+    fn fp_init(&self, _s: &mut ()) {}
+    unsafe fn fp_save(&self, _s: *mut ()) {}
+    unsafe fn fp_load(&self, _s: *const ()) {}
+    fn fp_live(&self, _cpu: usize) -> usize { 0 }
+    fn fp_set_live(&self, _cpu: usize, _area: usize) {}
+    fn fp_user_enable(&self) {}
+    fn fp_user_disable(&self) {}
+    fn fp_without_task(&self) -> bool { false }
+}
+
 /// The arch contract's `ArchPlatform`, host bodies: plain stores for zeroing,
 /// no caches or TLBs to maintain. Shared files call these through `ARCH`
 /// rather than an ISA module, so this stand-in implements the contract.

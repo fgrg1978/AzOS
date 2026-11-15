@@ -78,6 +78,8 @@ pub mod firmware;
 pub mod fork_regs;
 /// The FP/SIMD register file's save and restore, and the NEON kernels.
 pub mod fp;
+/// [`azos_arch_api::UserFp`]: the lazy user FP/SIMD state.
+pub mod user_fp;
 /// The interrupt controller: GICv3 and its ITS.
 pub mod irq;
 pub mod mmu;

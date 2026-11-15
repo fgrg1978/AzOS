@@ -52,6 +52,8 @@ pub use hv::HvImpl;
 pub mod fork_regs;
 /// FP save at a switch, restore on the way to ring 3: never a #NM trap.
 pub mod fp;
+/// [`azos_arch_api::UserFp`]: the ring-3 FP/SIMD state.
+pub mod user_fp;
 pub mod mmu;
 /// The Intel and AMD counters behind `Pmu` (Kconfig `X86_PMU`).
 pub mod pmu;
