@@ -830,6 +830,7 @@ pub fn set_command_bits<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, bits: u16) {
 }
 
 /// [`set_command_bits`] on the function a driver holds.
+#[inline(always)]
 pub fn set_command_bits_on<P: PciConfig>(f: &mut P, bits: u16) {
     let cur = f.read16(OFF_COMMAND);
     let merged = (cur | bits) as u32; // high 16 (Status) left 0 — see doc above.
