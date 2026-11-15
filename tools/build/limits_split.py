@@ -27,11 +27,13 @@ configuration, and refreshes a stale split before it fails the build.
 """
 
 import os
-import re
 import sys
 import tempfile
 
-ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+import azos_tools  # noqa: E402
+
+ROOT = azos_tools.ROOT
 SPLIT_SUFFIX = ".limits"
 
 # (group, Kconfig files, symbols): a symbol goes to the first group naming it

@@ -897,7 +897,6 @@ def main() -> int:
             return 1
         dot_config_path = sel_out
         # The constants by group beside it, which crates/core/limits/<group> build from.
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import limits_split
         try:
             limits_split.write(REPO_ROOT, sel_out)
