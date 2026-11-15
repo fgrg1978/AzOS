@@ -13,7 +13,7 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_coreutils = { path = "../../../userspace/lib/coreutils" }
 
 [features]
-# `jail.rs`: a jail without `-w` is writable (`a_jail_is_read_only_unless_asked_otherwise` goes red).
+# `jail.rs`: a jail without `-w` is writable (`jail_defaults_to_read_only` goes red).
 jail-writable-canary = []
 
 [profile.release]

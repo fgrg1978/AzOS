@@ -689,7 +689,7 @@ mod streams {
     /// A directory lent as `Role::Dir` is that role's handle and nothing else
     /// is: the console, another role's handle and no block at all lead to none.
     #[test]
-    fn a_lent_directory_is_the_dir_roles_handle_only() {
+    fn lent_dir_is_role_only() {
         let mut roles = [RoleEntry::default(); STARTUP_ROLES];
         roles[0] = RoleEntry::new(Role::Console, 0);
         roles[1] = RoleEntry::new(Role::Grant(0), 0x66);

@@ -588,7 +588,7 @@ mod tests {
     ///
     /// **Canary.** `startup-dir-ignored-canary`: the row's root wins.
     #[test]
-    fn a_lent_directory_is_the_root() {
+    fn lent_directory_is_the_root() {
         let lent = azos_abi::cap::CapRef::<targets::Dir>::from_raw(word::<targets::Dir>(8)).unwrap();
         let row = azos_abi::cap::CapRef::<targets::Dir>::from_raw(word::<targets::Dir>(1)).unwrap();
         assert_eq!(fs::pick_root(Some(lent), || Ok(row)).map(|r| r.raw()), Ok(lent.raw()));

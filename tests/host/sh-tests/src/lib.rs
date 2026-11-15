@@ -493,7 +493,7 @@ mod jails {
     ///
     /// **Canary.** `jail-writable-canary`: the default is writable.
     #[test]
-    fn a_jail_is_read_only_unless_asked_otherwise() {
+    fn jail_defaults_to_read_only() {
         let j = split(&w(&["jail", "/fat/job", "ls", "-l"])).unwrap();
         assert_eq!((j.dir, j.rights, j.skip), (&b"/fat/job"[..], CapPerms::READ, 2));
         let j = split(&w(&["jail", "-w", "job", "cp", "a", "b"])).unwrap();
@@ -509,7 +509,7 @@ mod jails {
     /// kernel accepts.** The lend list holds the one role with the handle the
     /// shell minted, beside the console, and passes `SpawnReq::check_shape`.
     #[test]
-    fn the_minted_directory_is_lent_as_the_dir_role() {
+    fn jail_lends_the_dir_role() {
         let mut rb = ReqBuilder::new();
         assert!(rb.arg(b"ls"));
         assert!(rb.role(Role::Dir, Lend::Handle(0x77)));

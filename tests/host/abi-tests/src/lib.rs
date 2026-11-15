@@ -1038,7 +1038,7 @@ mod ushell_blocks {
     /// **Canary.** `role-dir-unknown-canary`: the word is not one this ABI
     /// names, so the entry is refused and the block does not validate.
     #[test]
-    fn a_dir_role_carries_one_directory_and_no_delegation() {
+    fn dir_role_carries_one_directory() {
         let mut r = req();
         r.nmoves = 1;
         r.moves[0] = Move { perms: CapPerms::RW.bits() as u32, ..Move::handle(Role::Dir, 9) };

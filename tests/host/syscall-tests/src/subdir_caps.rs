@@ -157,7 +157,7 @@ fn unsupported() -> i64 { Status::Unsupported.to_syscall_ret() }
 /// **Canary.** `subdir-option-ignored-canary`: the call runs without the option
 /// (the off cell's request is no longer `Unsupported`).
 #[test]
-fn the_call_exists_only_with_the_option() {
+fn subdir_needs_the_option() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -178,7 +178,7 @@ fn the_call_exists_only_with_the_option() {
 /// handle opens beneath itself: the recorded root of an open through it is the
 /// subdirectory.
 #[test]
-fn a_subdirectory_is_minted_and_opens_beneath_itself() {
+fn subdir_mints_and_opens_beneath() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -204,7 +204,7 @@ fn a_subdirectory_is_minted_and_opens_beneath_itself() {
 /// `subdir-naive-join-canary` (the name is appended as written, so `..` and an
 /// absolute name are not refused as escapes).
 #[test]
-fn no_name_escapes_the_directory_or_is_the_directory() {
+fn names_stay_strictly_beneath() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -290,7 +290,7 @@ fn rights_never_widen() {
 /// **Canary.** `subtree-root-warrant-canary`: the minted handle is a root of
 /// its own, and survives.
 #[test]
-fn a_minted_handle_follows_its_parents_revocation() {
+fn minted_follows_parent_revocation() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -319,7 +319,7 @@ fn a_minted_handle_follows_its_parents_revocation() {
 /// **Canary.** `minted-pkg-write-canary`: the `WRITE` mint is allowed and the
 /// minted tree covers the installer's subtree.
 #[test]
-fn a_minted_tree_never_writes_the_installers_subtree() {
+fn minted_never_writes_installer() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -359,7 +359,7 @@ fn a_minted_tree_never_writes_the_installers_subtree() {
 /// closed); a tree the row granted still answers `CapKind`. The same directory
 /// minted twice is the same tree.
 #[test]
-fn minted_handles_close_and_one_path_is_one_tree() {
+fn one_path_is_one_tree() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -390,7 +390,7 @@ fn minted_handles_close_and_one_path_is_one_tree() {
 /// **Canary.** `minted-tree-never-freed-canary`: a count that reaches zero
 /// frees nothing, so the new path is `TableFull`.
 #[test]
-fn a_full_table_of_minted_trees_frees_a_slot_when_its_last_handle_closes() {
+fn last_close_frees_the_slot() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -447,7 +447,7 @@ fn a_full_table_of_minted_trees_frees_a_slot_when_its_last_handle_closes() {
 /// **Canary.** `minted-exit-kept-canary`: the wipe does not count the
 /// handles out, so the new path is `TableFull`.
 #[test]
-fn an_exit_frees_its_minted_trees() {
+fn exit_frees_minted_trees() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -518,7 +518,7 @@ fn spawn_with(moves: &[Move], to: Option<usize>) -> Result<[RoleEntry; STARTUP_R
 /// `subtree-root-warrant-canary`'s: the lend keeps the warrant place, so the
 /// parent's revocation reaches the child's directory.
 #[test]
-fn a_child_sees_exactly_the_directory_passed() {
+fn child_sees_only_lent_dir() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -566,9 +566,9 @@ fn a_child_sees_exactly_the_directory_passed() {
 /// **Canary.** `lend-seeded-dir-canary` is not this; the canary of this row is
 /// the plan layer's: a plan that lends the parent's directories whatever the
 /// list says would leave the child holding them (see
-/// `a_directory_a_row_granted_is_not_lent`).
+/// `granted_dir_is_not_lent`).
 #[test]
-fn a_child_without_the_role_gets_nothing() {
+fn child_without_role_gets_nothing() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -601,7 +601,7 @@ fn a_child_without_the_role_gets_nothing() {
 /// plan's `held.contains(want)` is the check, and the canary of the role rows
 /// is `lend-seeded-dir-canary`.
 #[test]
-fn the_lend_keeps_or_lowers_rights_and_only_as_the_dir_role() {
+fn lend_keeps_or_lowers_rights() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -649,7 +649,7 @@ fn the_lend_keeps_or_lowers_rights_and_only_as_the_dir_role() {
 ///
 /// **Canary.** `lend-seeded-dir-canary`: the root tree goes to the child.
 #[test]
-fn a_directory_a_row_granted_is_not_lent() {
+fn granted_dir_is_not_lent() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -671,7 +671,7 @@ fn a_directory_a_row_granted_is_not_lent() {
 /// **A spawn that does not go ahead gives the directory back.** `undo` puts the
 /// moved handle back in the spawner's table.
 #[test]
-fn an_undone_spawn_returns_the_directory() {
+fn undone_spawn_returns_the_dir() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -696,7 +696,7 @@ fn an_undone_spawn_returns_the_directory() {
 ///
 /// **Canary.** `lend-without-row-optin-canary`: any row is lent one.
 #[test]
-fn a_directory_is_lent_only_to_a_row_that_declares_it() {
+fn lent_only_to_declaring_row() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
