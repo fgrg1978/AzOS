@@ -377,7 +377,9 @@ pub use device::*;
 mod device {
     use super::*;
     use crate::e1000e::{RCTL_RUN, REG_CTRL, REG_RCTL, REG_RXCSUM, REG_STATUS, REG_TCTL, TCTL_RUN};
-    use crate::pci_nic::{wait_for, Chip, IrqRegs, Mem, Nic, NicError, Regs, Wire};
+    use crate::pci_nic::{storage_for, wait_for, Chip, IrqRegs, Nic, NicError, Regs, Wire};
+    use azos_drv_sys::kit_irq::MsiIrq;
+    use azos_drv_virtio::virtio::kit_dma::{KernelBuf, Storage};
     use azos_drv_api::net::{NetError, NetQueue};
     use azos_drv_sys::kwarn;
     use azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute;
@@ -421,8 +423,8 @@ mod device {
         mdic_run(r, mdic(MDIC_OP_WRITE, phy, PHY_CONTROL, phy_ctrl_autoneg(ctrl as u16))).is_some()
     }
 
-    static MEM: Mem<RX_N, TX_N> = Mem::new();
-    static NIC: Nic<IgcWire, RX_N, TX_N> = Nic::new(&MEM);
+    static MEM: Storage<{ storage_for(RX_N, TX_N) }> = Storage::new();
+    static NIC: Nic<IgcWire, KernelBuf, MsiIrq, RX_N, TX_N> = Nic::new(KernelBuf::IDLE, MsiIrq::new());
 
     impl Chip for IgcWire {
         type Model = Model;
@@ -501,7 +503,7 @@ mod device {
         C: ConfigSpace,
         R: MsiRoute,
     {
-        NIC.init_pci(cfg, info, window, route)
+        NIC.init_pci(cfg, info, window, route, &MEM)
     }
 
     /// Interrupt-path hook: `true` when `token` is this NIC's vector (see

@@ -28,9 +28,11 @@
 //! descriptor (`E1000E_RX_DESCS`, `E1000E_TX_DESCS`). The device is never
 //! handed a caller's memory: `send` copies the frame into the descriptor's
 //! staging buffer and returns, `recv` copies the frame out of the receive
-//! buffer and re-posts it. Everything is mapped through the function's DMA
-//! domain (`azos_drv_virtio::virtio::Dma`) before the controller is started,
-//! the same way the virtio NIC's buffers are.
+//! buffer and re-posts it. The rings and buffers are `azos_drvkit::Dma`
+//! buffers, carved from the driver's `.bss` storage and mapped through the
+//! function's DMA domain (`azos_drv_virtio::virtio::kit_dma`) before the
+//! controller is started; the interrupt is an `azos_drvkit::Irq`
+//! (`azos_drv_sys::kit_irq::MsiIrq`).
 //!
 //! The receive and transmit sides have a lock each, so a frame the stack
 //! answers from inside the receive path can be sent without waiting for the
@@ -480,7 +482,9 @@ pub use device::*;
 #[cfg(feature = "e1000e")]
 mod device {
     use super::*;
-    use crate::pci_nic::{Chip, IrqRegs, Mem, Nic, NicError, Regs, Wire};
+    use crate::pci_nic::{storage_for, Chip, IrqRegs, Nic, NicError, Regs, Wire};
+    use azos_drv_sys::kit_irq::MsiIrq;
+    use azos_drv_virtio::virtio::kit_dma::{KernelBuf, Storage};
     use azos_drv_api::net::{NetError, NetQueue};
     use azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute;
     use azos_pci::{BarWindow, ConfigSpace, FunctionInfo};
@@ -489,8 +493,8 @@ mod device {
     const RX_N: usize = azos_limits::E1000E_RX_DESCS as usize;
     const TX_N: usize = azos_limits::E1000E_TX_DESCS as usize;
 
-    static MEM: Mem<RX_N, TX_N> = Mem::new();
-    static NIC: Nic<E1000eWire, RX_N, TX_N> = Nic::new(&MEM);
+    static MEM: Storage<{ storage_for(RX_N, TX_N) }> = Storage::new();
+    static NIC: Nic<E1000eWire, KernelBuf, MsiIrq, RX_N, TX_N> = Nic::new(KernelBuf::IDLE, MsiIrq::new());
 
     impl Chip for E1000eWire {
         type Model = ();
@@ -557,7 +561,7 @@ mod device {
         C: ConfigSpace,
         R: MsiRoute,
     {
-        NIC.init_pci(cfg, info, window, route)
+        NIC.init_pci(cfg, info, window, route, &MEM)
     }
 
     /// Interrupt-path hook: `true` when `token` is this NIC's vector (see

@@ -18,9 +18,11 @@ use super::e1000e::{
     STATUS_LU,
 };
 use super::igc::{family, IgcWire, Model};
-use super::pci_nic::{rings_drivable, IrqRegs, Mem, Nic, Wire};
-use azos_dma::Direction;
+use super::pci_nic::{rings_drivable, storage_for, IrqRegs, Nic, Rings, Wire};
 use azos_drv_api::net::NetError;
+use azos_drv_sys::kit_irq::MsiIrq;
+use azos_drvkit::{DmaBuf, Irq};
+use azos_drv_virtio::virtio::kit_dma::{KernelBuf, KernelDma, Storage};
 
 /// A frame sent the way the table sends one outside a batch: posted, then the
 /// doorbell; and the one-frame receive the older tests are written in.
@@ -29,7 +31,7 @@ trait PostRing {
     fn recv(&self, buf: &mut [u8]) -> Result<usize, NetError>;
 }
 
-impl<W: Wire, const R: usize, const T: usize> PostRing for Nic<W, R, T> {
+impl<W: Wire, B: DmaBuf, I: Irq, const R: usize, const T: usize> PostRing for Nic<W, B, I, R, T> {
     fn send(&self, frame: &[u8]) -> Result<usize, NetError> {
         let r = self.post(frame);
         self.ring();
@@ -48,6 +50,10 @@ impl<W: Wire, const R: usize, const T: usize> PostRing for Nic<W, R, T> {
 use azos_drv_virtio::virtio::Dma;
 
 const N: usize = 8;
+/// The storage a test NIC's rings are carved from.
+type Mem = Storage<{ storage_for(N, N) }>;
+/// A NIC of the kernel host: its DMA reach and its message-signalled vector.
+type KNic<W> = Nic<W, KernelBuf, MsiIrq, N, N>;
 const BUF: usize = 2048;
 const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
 const TOKEN: u32 = 7;
@@ -86,34 +92,41 @@ fn writeback_for<W: Wire>(len: u16) -> u64 {
     }
 }
 
-struct Rig<W: Wire> {
-    nic: &'static Nic<W, N, N>,
-    mem: &'static Mem<N, N>,
+struct Rig<W: Wire, B: DmaBuf + 'static, I: Irq + 'static> {
+    nic: &'static Nic<W, B, I, N, N>,
+    mem: Rings<B>,
     regs: Regs,
     tx_buf_bus: u64,
     rx_buf_bus: u64,
 }
 
-fn bring_up<W: Wire>(
-    nic: &'static Nic<W, N, N>,
-    mem: &'static Mem<N, N>,
-    msi_token: Option<u32>,
+/// `nic` brought up over `dma`'s buffers, its interrupt unmasked when `irq_on`.
+fn bring_up_over<W: Wire, D: azos_drvkit::Dma<Buf: 'static>, I: Irq + 'static>(
+    nic: &'static Nic<W, D::Buf, I, N, N>,
+    dma: &D,
+    irq_on: bool,
     irq: IrqRegs,
-) -> Rig<W> {
+) -> Rig<W, D::Buf, I> {
     let regs = Regs::new();
     // The link is up, so the link wait ends at once.
     regs.set(REG_STATUS, STATUS_LU);
     nic.set_bar(regs.addr(), irq);
-    let dma = Dma::fallback();
-    let rx_buf_bus = dma.map(mem.rx_buf(0) as *const u8, N * BUF, Direction::FromDevice).unwrap();
-    let tx_buf_bus = dma.map(mem.tx_buf(0) as *const u8, N * BUF, Direction::ToDevice).unwrap();
-    nic.prime(&dma, rx_buf_bus);
-    nic.go_live(dma, rx_buf_bus, tx_buf_bus, MAC, 0, msi_token);
-    Rig { nic, mem, regs, tx_buf_bus, rx_buf_bus }
+    let mem = Rings::alloc(dma, N, N).unwrap();
+    nic.prime(&mem);
+    nic.go_live(mem, MAC, 0, irq_on);
+    Rig { nic, mem, regs, tx_buf_bus: mem.tx_bufs.bus(), rx_buf_bus: mem.rx_bufs.bus() }
+}
+
+/// A kernel NIC brought up over `mem`, its vector `msi_token` when `Some`.
+fn bring_up<W: Wire>(nic: &'static KNic<W>, mem: &'static Mem, msi_token: Option<u32>, irq: IrqRegs) -> Rig<W, KernelBuf, MsiIrq> {
+    if let Some(t) = msi_token {
+        nic.irq().bind(t);
+    }
+    bring_up_over(nic, &KernelDma::new(Dma::fallback(), mem), msi_token.is_some(), irq)
 }
 
 /// The controller delivers one frame in receive descriptor `i`.
-fn deliver<W: Wire>(rig: &Rig<W>, i: usize, payload: &[u8]) {
+fn deliver<W: Wire, B: DmaBuf + 'static, I: Irq + 'static>(rig: &Rig<W, B, I>, i: usize, payload: &[u8]) {
     // SAFETY: the test is the controller; slot `i` is posted and idle.
     unsafe {
         core::ptr::copy_nonoverlapping(payload.as_ptr(), rig.mem.rx_buf(i), payload.len());
@@ -121,7 +134,7 @@ fn deliver<W: Wire>(rig: &Rig<W>, i: usize, payload: &[u8]) {
     }
 }
 
-fn scenario<W: Wire>(rig: &Rig<W>) {
+fn scenario<W: Wire, B: DmaBuf + 'static, I: Irq + 'static>(rig: &Rig<W, B, I>) {
     // go_live: ready, the station address published, and the first tail
     // write handed the controller every receive descriptor but one -- at
     // THIS driver's RDT.
@@ -193,8 +206,8 @@ fn scenario<W: Wire>(rig: &Rig<W>) {
 /// and the tail assertions of the first block fail.
 #[test]
 fn e1000e_wire_runs_through_the_shared_rings() {
-    static MEM: Mem<N, N> = Mem::new();
-    static NIC: Nic<E1000eWire, N, N> = Nic::new(&MEM);
+    static MEM: Mem = Mem::new();
+    static NIC: KNic<E1000eWire> = Nic::new(KernelBuf::IDLE, MsiIrq::new());
     let rig = bring_up(&NIC, &MEM, None, E1000eWire::IRQ);
     scenario(&rig);
     // Only e1000e's registers were written: igc's queue block is untouched.
@@ -208,8 +221,8 @@ fn e1000e_wire_runs_through_the_shared_rings() {
 /// descriptors, the queue block at 0xc000/0xe000.
 #[test]
 fn igc_wire_runs_through_the_shared_rings() {
-    static MEM: Mem<N, N> = Mem::new();
-    static NIC: Nic<IgcWire, N, N> = Nic::new(&MEM);
+    static MEM: Mem = Mem::new();
+    static NIC: KNic<IgcWire> = Nic::new(KernelBuf::IDLE, MsiIrq::new());
     let rig = bring_up(&NIC, &MEM, None, IgcWire::IRQ);
     scenario(&rig);
     assert_eq!(rig.regs.get(E1000eWire::RX.tail), 0);
@@ -221,7 +234,7 @@ fn igc_wire_runs_through_the_shared_rings() {
 /// cached link on a link-change cause; before `go_live` armed it, it
 /// answers nothing. `other` is the interrupt block of the other family:
 /// nothing is unmasked there.
-fn irq_scenario<W: Wire>(nic: &'static Nic<W, N, N>, mem: &'static Mem<N, N>, irq: IrqRegs, other: IrqRegs) {
+fn irq_scenario<W: Wire>(nic: &'static KNic<W>, mem: &'static Mem, irq: IrqRegs, other: IrqRegs) {
     assert!(!nic.irq_driven());
     let rig = bring_up(nic, mem, Some(TOKEN), irq);
     assert!(nic.irq_driven());
@@ -249,15 +262,15 @@ fn irq_scenario<W: Wire>(nic: &'static Nic<W, N, N>, mem: &'static Mem<N, N>, ir
 
 #[test]
 fn e1000e_interrupt_hook_uses_its_own_icr() {
-    static MEM: Mem<N, N> = Mem::new();
-    static NIC: Nic<E1000eWire, N, N> = Nic::new(&MEM);
+    static MEM: Mem = Mem::new();
+    static NIC: KNic<E1000eWire> = Nic::new(KernelBuf::IDLE, MsiIrq::new());
     irq_scenario(&NIC, &MEM, E1000eWire::IRQ, family(Model::I225).irq);
 }
 
 #[test]
 fn igc_interrupt_hook_uses_its_own_icr() {
-    static MEM: Mem<N, N> = Mem::new();
-    static NIC: Nic<IgcWire, N, N> = Nic::new(&MEM);
+    static MEM: Mem = Mem::new();
+    static NIC: KNic<IgcWire> = Nic::new(KernelBuf::IDLE, MsiIrq::new());
     irq_scenario(&NIC, &MEM, family(Model::I225).irq, family(Model::Igb).irq);
 }
 
@@ -268,8 +281,8 @@ fn igc_interrupt_hook_uses_its_own_icr() {
 /// counts no receive interrupt and the assertion on `rx_irq_count` fails.
 #[test]
 fn igc_on_an_82576_uses_the_igb_interrupt_block() {
-    static MEM: Mem<N, N> = Mem::new();
-    static NIC: Nic<IgcWire, N, N> = Nic::new(&MEM);
+    static MEM: Mem = Mem::new();
+    static NIC: KNic<IgcWire> = Nic::new(KernelBuf::IDLE, MsiIrq::new());
     irq_scenario(&NIC, &MEM, family(Model::Igb).irq, family(Model::I225).irq);
 }
 
@@ -281,19 +294,17 @@ const TX_BUDGET_MS: u64 = 30;
 /// What `restart` does on real hardware after `C::reset`, done by the test
 /// as the controller: the rings primed again over the same buffers and the
 /// NIC live again (`go_live`). Counts the restarts.
-fn relive<W: Wire>(nic: &Nic<W, N, N>, mem: &'static Mem<N, N>, count: &core::sync::atomic::AtomicU32) -> bool {
+fn relive<W: Wire>(nic: &KNic<W>, mem: &'static Mem, count: &core::sync::atomic::AtomicU32) -> bool {
     count.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-    let dma = Dma::fallback();
-    let rx_buf_bus = dma.map(mem.rx_buf(0) as *const u8, N * BUF, Direction::FromDevice).unwrap();
-    let tx_buf_bus = dma.map(mem.tx_buf(0) as *const u8, N * BUF, Direction::ToDevice).unwrap();
-    nic.prime(&dma, rx_buf_bus);
-    nic.go_live(dma, rx_buf_bus, tx_buf_bus, MAC, 0, None);
+    let rings = Rings::alloc(&KernelDma::new(Dma::fallback(), mem), N, N).unwrap();
+    nic.prime(&rings);
+    nic.go_live(rings, MAC, 0, false);
     true
 }
 
 /// Send until the watch fires (the controller never takes a frame): looks
 /// 5 ms apart, well under the stall gap, so the guest is seen running.
-fn send_until_wedged<W: Wire>(nic: &Nic<W, N, N>) -> std::time::Duration {
+fn send_until_wedged<W: Wire>(nic: &KNic<W>) -> std::time::Duration {
     let t0 = std::time::Instant::now();
     loop {
         match nic.send(&[0u8; 60]) {
@@ -314,7 +325,7 @@ fn send_until_wedged<W: Wire>(nic: &Nic<W, N, N>) -> std::time::Duration {
 /// keeps draining never fires. Canary: drop the `expired` check in `send`
 /// (the first loop's 5-second bound fires), or call `restart` again in the
 /// `Latch` arm (the restart count is 2).
-fn tx_timeout_scenario<W: Wire>(nic: &'static Nic<W, N, N>, mem: &'static Mem<N, N>, restart: fn(&Nic<W, N, N>) -> bool, count: &core::sync::atomic::AtomicU32) {
+fn tx_timeout_scenario<W: Wire>(nic: &'static KNic<W>, mem: &'static Mem, restart: fn(&KNic<W>) -> bool, count: &core::sync::atomic::AtomicU32) {
     use azos_drv_api::recovery::{Action, Class};
     crate::recovery_records::listen();
     let rig = bring_up(nic, mem, None, W::IRQ);
@@ -324,7 +335,7 @@ fn tx_timeout_scenario<W: Wire>(nic: &'static Nic<W, N, N>, mem: &'static Mem<N,
     for i in 0..12 {
         assert_eq!(nic.send(&[0u8; 60]), Ok(60));
         // SAFETY: the test is the controller: it marks the frame sent.
-        unsafe { (*mem.tx_desc(i % N)).hi |= (crate::e1000e::TXD_STAT_DD as u64) << 32 };
+        unsafe { (*rig.mem.tx_desc(i % N)).hi |= (crate::e1000e::TXD_STAT_DD as u64) << 32 };
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(count.load(core::sync::atomic::Ordering::SeqCst), 0, "a moving ring was reset");
@@ -353,8 +364,8 @@ fn tx_timeout_scenario<W: Wire>(nic: &'static Nic<W, N, N>, mem: &'static Mem<N,
 /// clearing the pending count and `ring` not checking `ready`.
 #[test]
 fn e1000e_a_ring_during_the_restart_writes_no_tail() {
-    static MEM: Mem<N, N> = Mem::new();
-    static NIC: Nic<E1000eWire, N, N> = Nic::new(&MEM);
+    static MEM: Mem = Mem::new();
+    static NIC: KNic<E1000eWire> = Nic::new(KernelBuf::IDLE, MsiIrq::new());
     let rig = bring_up(&NIC, &MEM, None, E1000eWire::IRQ);
     assert_eq!(NIC.post(&[0u8; 60]), Ok(60));
     NIC.quiesce_paths();
@@ -369,8 +380,8 @@ fn e1000e_a_ring_during_the_restart_writes_no_tail() {
 /// `quiesce_paths` clearing the pending count as well).
 #[test]
 fn e1000e_a_ring_on_a_stopped_nic_writes_no_tail() {
-    static MEM: Mem<N, N> = Mem::new();
-    static NIC: Nic<E1000eWire, N, N> = Nic::new(&MEM);
+    static MEM: Mem = Mem::new();
+    static NIC: KNic<E1000eWire> = Nic::new(KernelBuf::IDLE, MsiIrq::new());
     let rig = bring_up(&NIC, &MEM, None, E1000eWire::IRQ);
     assert_eq!(NIC.post(&[0u8; 60]), Ok(60));
     NIC.stop();
@@ -380,10 +391,10 @@ fn e1000e_a_ring_on_a_stopped_nic_writes_no_tail() {
 
 #[test]
 fn e1000e_wedged_transmit_ring_is_reset_once_then_latched() {
-    static MEM: Mem<N, N> = Mem::new();
-    static NIC: Nic<E1000eWire, N, N> = Nic::with_tx_budget(&MEM, TX_BUDGET_MS);
+    static MEM: Mem = Mem::new();
+    static NIC: KNic<E1000eWire> = Nic::with_tx_budget(KernelBuf::IDLE, MsiIrq::new(), TX_BUDGET_MS);
     static COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    fn restart(nic: &Nic<E1000eWire, N, N>) -> bool {
+    fn restart(nic: &KNic<E1000eWire>) -> bool {
         relive(nic, &MEM, &COUNT)
     }
     tx_timeout_scenario(&NIC, &MEM, restart, &COUNT);
@@ -391,10 +402,10 @@ fn e1000e_wedged_transmit_ring_is_reset_once_then_latched() {
 
 #[test]
 fn igc_wedged_transmit_ring_is_reset_once_then_latched() {
-    static MEM: Mem<N, N> = Mem::new();
-    static NIC: Nic<IgcWire, N, N> = Nic::with_tx_budget(&MEM, TX_BUDGET_MS);
+    static MEM: Mem = Mem::new();
+    static NIC: KNic<IgcWire> = Nic::with_tx_budget(KernelBuf::IDLE, MsiIrq::new(), TX_BUDGET_MS);
     static COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    fn restart(nic: &Nic<IgcWire, N, N>) -> bool {
+    fn restart(nic: &KNic<IgcWire>) -> bool {
         relive(nic, &MEM, &COUNT)
     }
     tx_timeout_scenario(&NIC, &MEM, restart, &COUNT);
@@ -410,10 +421,10 @@ fn igc_wedged_transmit_ring_is_reset_once_then_latched() {
 /// fires: the sends alone never reset it).
 #[test]
 fn e1000e_a_seldom_sender_is_found_wedged_by_the_poller() {
-    static MEM: Mem<N, N> = Mem::new();
-    static NIC: Nic<E1000eWire, N, N> = Nic::with_tx_budget(&MEM, TX_BUDGET_MS);
+    static MEM: Mem = Mem::new();
+    static NIC: KNic<E1000eWire> = Nic::with_tx_budget(KernelBuf::IDLE, MsiIrq::new(), TX_BUDGET_MS);
     static COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    fn restart(nic: &Nic<E1000eWire, N, N>) -> bool {
+    fn restart(nic: &KNic<E1000eWire>) -> bool {
         relive(nic, &MEM, &COUNT)
     }
     crate::recovery_records::listen();
@@ -441,8 +452,48 @@ fn e1000e_a_seldom_sender_is_found_wedged_by_the_poller() {
 /// driven.
 #[test]
 fn the_rings_are_refused_behind_a_master_that_does_not_snoop() {
-    assert!(rings_drivable(&Dma::fallback()), "a coherent domain is driven");
+    static MEM: Mem = Mem::new();
+    assert!(rings_drivable(&KernelDma::new(Dma::fallback(), &MEM)), "a coherent domain is driven");
     const BASE: u64 = 0xD00D_2000;
     azos_dma::registry::declare_mmio(BASE, BASE, azos_dma::registry::MmioView::coherent(false)).expect("declare once");
-    assert!(!rings_drivable(&Dma::mmio(BASE as usize)), "a non-coherent domain must be refused");
+    assert!(!rings_drivable(&KernelDma::new(Dma::mmio(BASE as usize), &MEM)), "a non-coherent domain must be refused");
+    assert!(!rings_drivable(azos_drvkit::fake::FakeDma::new(0, 1 << 20, false)), "the kit's fake reach too");
+}
+
+/// **Discriminates.** The same driver over the kit's fakes, as a ring-3 host
+/// would run it: its buffers from a DMA reach that logs every sync, its
+/// interrupt one the test delivers. A post hands the frame's bytes and then
+/// its descriptor to the device; a delivered interrupt is waited for, the
+/// handler reads the cause and acks once; masked (`stop`), nothing is
+/// reported. A driver that bypassed the kit (its own syncs, its own
+/// interrupt state) shows no syncs here and no ack.
+#[test]
+fn nic_runs_over_kit_fakes() {
+    use azos_drvkit::fake::{FakeDma, FakeIrq, Sync};
+    let dma = FakeDma::new(0x4000_0000, 1 << 20, true);
+    let nic: &'static Nic<E1000eWire, azos_drvkit::fake::FakeBuf, FakeIrq, N, N> =
+        Box::leak(Box::new(Nic::new(azos_drvkit::fake::FakeBuf::IDLE, FakeIrq::new())));
+    let rig = bring_up_over(nic, dma, true, E1000eWire::IRQ);
+    assert_eq!(rig.rx_buf_bus, 0x4000_0000, "the receive buffers are the first buffer");
+    let _ = dma.take_syncs();
+
+    assert_eq!(nic.send(&[7u8; 60]), Ok(60));
+    let ring = rig.mem.tx_ring.bus();
+    assert_eq!(
+        dma.take_syncs(),
+        vec![
+            Sync::ForDevice { bus: rig.tx_buf_bus, off: 0, len: 60 },
+            Sync::ForDevice { bus: ring, off: 0, len: 16 },
+        ],
+        "the frame, then its descriptor, handed to the device"
+    );
+
+    rig.regs.set(E1000eWire::IRQ.icr, ICR_RXT0);
+    nic.irq().deliver();
+    assert!(nic.irq().wait(1000));
+    nic.on_irq();
+    assert_eq!((nic.rx_irq_count(), nic.irq().acks()), (1, 1));
+    nic.stop();
+    nic.irq().deliver();
+    assert!(!nic.irq().wait(1000), "a stopped NIC's interrupt is masked");
 }
