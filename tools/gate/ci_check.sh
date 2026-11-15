@@ -13483,6 +13483,15 @@ host_job host_canary_row "fs: a directory opens as a file canary" fs-tests dir-o
 # badge): the canary seeds it with a constant, as a task id would.
 host_job host_canary_row "rpc: boot epoch from entropy canary" rpc-tests badge-from-pid-canary a_reboot_draws_its_epoch_from_its_entropy
 host_job host_canary_row "beep: stream badge not a task id canary" drivers-tests badge-from-pid-canary two_streams_never_share_a_badge
+# The driver kit's interrupt and DMA traits (crates/drivers/kit): one contract
+# per trait, held by the kernel host (kit_irq.rs, virtio/kit_dma.rs) and the
+# ring-3 host (kit ring3.rs) alike (drivers-tests kit_tests.rs); each canary
+# turns its host's test red.
+host_job host_canary_row "kit: masked vector not claimed canary" drivers-tests kit-irq-claims-masked-canary kernel_msi_holds_the_contract
+host_job host_canary_row "kit: notify wakes the sleeper canary" drivers-tests kit-irq-notify-no-wake-canary kernel_msi_wait_is_woken
+host_job host_canary_row "kit: kernel buffer zeroed canary" drivers-tests kit-dma-no-zero-canary kernel_dma_holds_the_contract
+host_job host_canary_row "kit: ring-3 masked delivery canary" drivers-tests ring3-masked-reported-canary ring3_irq_holds_the_contract
+host_job host_canary_row "kit: ring-3 non-coherent refused canary" drivers-tests ring3-noncoherent-canary ring3_dma_refuses_noncoherent
 host_job host_canary_row "telemetry: encoders canary" behavior-tests telemetry-ring-canary each_encoder_lands_its_fields_in_the_telemetry_ring
 host_job host_canary_row "telemetry: flood canary" behavior-tests telemetry-ring-canary a_telemetry_flood_leaves_the_flight_recorders_ring_alone
 # The host dry boot (tools/gate/azos_sim, `make sim`): its suite, and its canary
@@ -14721,6 +14730,9 @@ host_job host_canary_row "usb: arena clean canary" usb-tests canary-arena-clean 
 # every ISA; the mock holds the controller's side of it.
 host_job host_canary_row "iommu: vt-d registers past the window canary" iommu-tests vtd-window-canary \
     a_vtd_unit_whose_registers_leave_the_window_is_refused
+# A driver's own PCI function (`azos_pci::Function`, the kit's PciConfig):
+# its MSI programmed through it lands on that function, as over the kit's fake.
+host_job host_canary_row "pci: function view reaches its device canary" pci-tests function-is-dev0-canary function_view_matches_fake
 host_job host_canary_row "virtio-pci: capability bounds canary" pci-tests virtio-cap-bounds-canary \
     a_capability_outside_its_bar_refuses_the_device
 host_job host_canary_row "virtio-pci: 64-bit queue address in one access canary" pci-tests virtio-64-whole-canary \
@@ -22303,9 +22315,12 @@ CPU 5 lacks hwcap bits"
     # leave the mask clear and the cause unread, and neither line comes. Canary: the same
     # kernel with QEMU's
     # `-device e1000e` (an 82574L, the e1000e driver's id): igc must not bind it, and the
-    # e1000e driver must (so the NIC was present and the PCI stage ran).
-    x86_igc_row() { # x86_igc_row <label> <QEMU NIC device> <PASS|FAIL>
-        local label="$1" nic="$2" expect="$3" why="" w port=47125 stop='\[NET\] (igc|e1000e): MAC|KERNEL PANIC' fwd=""
+    # e1000e driver must (so the NIC was present and the PCI stage ran). With driver
+    # `e1000e` the same PASS row runs the e1000e driver on its 82574L: its rings and
+    # buffers carved from its storage through the driver kit's DMA reach, its MSI the
+    # kit's `MsiIrq` (crates/drivers/net/src/pci_nic.rs).
+    x86_igc_row() { # x86_igc_row <label> <QEMU NIC device> <PASS|FAIL> [driver: igc]
+        local label="$1" nic="$2" expect="$3" drv="${4:-igc}" why="" w port=47125 stop='\[NET\] (igc|e1000e): MAC|KERNEL PANIC' fwd=""
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -22360,22 +22375,25 @@ CPU 5 lacks hwcap bits"
             return
         fi
         if [ -z "$why" ]; then
-            for w in ' 8086:10c9 ' '[NET] igc ' ' mode=irq ' ' model=Igb ' '[NET] igc link up ' '[NET] igc: MAC 52:54:00:12:34:56'; do
+            local words=(' 8086:10c9 ' '[NET] igc ' ' mode=irq ' ' model=Igb ' '[NET] igc link up ' '[NET] igc: MAC 52:54:00:12:34:56')
+            [ "$drv" = e1000e ] && words=(' 8086:10d3 ' '[NET] e1000e ' ' mode=irq ' '[NET] e1000e link up ' '[NET] e1000e: MAC 52:54:00:12:34:56')
+            for w in "${words[@]}"; do
                 grep -aqF -- "$w" "$log" || { why="missing: $w"; break; }
             done
         fi
         [ -z "$why" ] && ! grep -aqE '\[NET-POLL\] RX MSI (woke this task|taken but no ISR wake dispatched): rx [0-9]+ -> [0-9]+' "$log" \
             && why="no RX MSI from the datagrams: the receive cause was not read"
-        [ -z "$why" ] && grep -aqE '\[NET\] igc .* not used' "$log" && why="$(grep -aE '\[NET\] igc .* not used' "$log" | sed -n 1p)"
+        [ -z "$why" ] && grep -aqE "\\[NET\\] $drv .* not used" "$log" && why="$(grep -aE "\\[NET\\] $drv .* not used" "$log" | sed -n 1p)"
         grep -aqE 'KERNEL PANIC|\[X86-TRAP\]|FAILED' "$log" && why="$(grep -aE 'KERNEL PANIC|\[X86-TRAP\]|FAILED' "$log" | sed -n 1p)"
         if [ -z "$why" ]; then
-            ok; echo "      $(grep -aE '\[NET\] igc .*mode=' "$log" | sed -n 1p)"
+            ok; echo "      $(grep -aE "\\[NET\\] $drv .*mode=" "$log" | sed -n 1p)"
             echo "      $(grep -aE '\[NET-POLL\] RX MSI' "$log" | sed -n 1p)"; rm -f "$log"; return
         fi
         bad; echo "      $why"; echo "      log kept: $log"
     }
     par "x86_64: igc binds QEMU igb" x86_igc_row "x86_64: igc binds QEMU igb" igb PASS
     par "x86_64: igc leaves e1000e canary" x86_igc_row "x86_64: igc leaves e1000e canary" e1000e FAIL
+    par "x86_64: e1000e takes an RX MSI" x86_igc_row "x86_64: e1000e takes an RX MSI" e1000e PASS e1000e
     # The x86 PC on QEMU q35, under OVMF and Limine (Kconfig X86_BOOT_LIMINE,
     # `make run-x86-pc`), once per CPU model: the speculation mitigations
     # (Kconfig X86_MIT_*, arch/x86_64/src/mitigations.rs) are chosen
