@@ -34,6 +34,8 @@ pub use ext::hv::HvImpl;
 pub mod firmware;
 /// The V-extension kernels and their context state.
 pub mod fp;
+/// The F/D register file of a task: the save, load and zero routines.
+pub mod user_fp;
 /// The interrupt controllers: PLIC, APLIC, IMSIC.
 pub mod irq;
 pub mod mmu;
