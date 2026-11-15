@@ -2110,4 +2110,27 @@ mod version_header {
         assert!(desc(MSG_VERSION).well_formed() && req(SPAWN_REQ_VERSION).check_shape().is_ok());
         assert!(startup(STARTUP_VERSION, 0));
     }
+
+    #[test]
+    fn a_version_is_one_word() {
+        use azos_abi::version::{Version, ABI_V1};
+        assert_eq!(Version::new(0x1234, 0x5678).to_word(), 0x5678_1234);
+        assert_eq!(Version::from_word(0x5678_1234), Version::new(0x1234, 0x5678));
+        assert_eq!(ABI_V1, Version::new(1, 0));
+        assert_eq!(format!("{}", Version::new(1, 3)), "1.3");
+    }
+
+    /// **A provider serves an older or equal minor of its major, never a newer
+    /// one nor another major** (`Version::serves`: the kernel and a program).
+    ///
+    /// **Canary.** `version-newer-served-canary`: a newer minor is served.
+    #[test]
+    fn a_newer_consumer_is_refused() {
+        use azos_abi::version::Version;
+        let kernel = Version::new(1, 2);
+        assert_eq!(kernel.serves(Version::new(1, 3)), Err(VersionError::Newer));
+        assert_eq!(kernel.serves(Version::new(2, 0)), Err(VersionError::Major));
+        assert_eq!(kernel.serves(Version::new(1, 0)), Ok(()));
+        assert_eq!(kernel.serves(kernel), Ok(()));
+    }
 }
