@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# crate<TAB>api_level<TAB>reason; appended by api_surface.py --update
+arch_api	1	initial snapshot (+914 -0 ~0)
+devif	1	initial snapshot (+1189 -0 ~0)
+drv_api	1	initial snapshot (+224 -0 ~0)
+drvkit	1	initial snapshot (+145 -0 ~0)
+hwbus	1	initial snapshot (+250 -0 ~0)
+idl	1	initial snapshot (+109 -0 ~0)
+sched_core	1	initial snapshot (+183 -0 ~0)
+time	1	initial snapshot (+72 -0 ~0)
+topology	1	initial snapshot (+1153 -0 ~0)

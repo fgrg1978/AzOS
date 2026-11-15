@@ -115,6 +115,11 @@ check-compile:
 lint:
 	@env -u CARGO_TARGET_DIR bash tools/gate/gate_tier.sh lints
 
+# The contract tier: the API surface lint and the contract tests (tools/gate/gate_tier.sh).
+.PHONY: check-contracts
+check-contracts:
+	@env -u CARGO_TARGET_DIR bash tools/gate/gate_tier.sh contracts
+
 check1:
 	@env -u CARGO_TARGET_DIR bash tools/gate/gate_tier.sh n1
 

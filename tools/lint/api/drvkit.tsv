@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# drvkit: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
+# api_level 1
+crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::enum Width	enum Width
+crate::enum Width/W16	
+crate::enum Width/W32	
+crate::enum Width/W64	
+crate::enum Width/W8	
+crate::fn Width::bytes	const fn bytes(self) -> usize
+crate::impl impl<T: Mmio + ?Sized> Mmio for &T	
+crate::impl impl<T: PortIo + ?Sized> PortIo for &T	
+crate::impl impl<T: Ticks + ?Sized> Ticks for &T	
+crate::mod fake	#[cfg(feature = "fake")]
+crate::mod ring3	#[cfg(feature = "ring3")]
+crate::trait Mmio	trait Mmio
+crate::trait Mmio/fn base	fn base(&self) -> usize @req
+crate::trait Mmio/fn load	fn load(&self, off: usize, w: Width) -> u64 @req
+crate::trait Mmio/fn read64_lo_hi	fn read64_lo_hi(&self, off: usize) -> u64 @dflt
+crate::trait Mmio/fn store	fn store(&self, off: usize, w: Width, v: u64) @req
+crate::trait Mmio/fn write64_lo_hi	fn write64_lo_hi(&self, off: usize, v: u64) @dflt
+crate::trait PortIo	trait PortIo
+crate::trait PortIo/fn inb	fn inb(&self, port: u16) -> u8 @req
+crate::trait PortIo/fn outb	fn outb(&self, port: u16, v: u8) @req
+crate::trait Ticks	trait Ticks
+crate::trait Ticks/fn freq_hz	fn freq_hz(&self) -> u64 @req
+crate::trait Ticks/fn now	fn now(&self) -> u64 @req
+crate::trait Ticks/fn now_us	fn now_us(&self) -> u64 @dflt
+crate::trait Ticks/fn ticks_for_us	fn ticks_for_us(&self, us: u64) -> u64 @dflt
+crate::trait Ticks/fn wait_us	fn wait_us(&self, us: u64, mut done: impl FnMut() -> bool) -> bool @dflt
+crate::use dma::{Direction, Dma, DmaBuf, DmaError}	
+crate::use irq::{Ack, Irq}	
+crate::use pci::PciConfig	
+crate::use window::Window	#[cfg(feature = "window")]
+fake::const FakeBuf::IDLE	const IDLE: FakeBuf = FakeBuf { cpu: core::ptr::null_mut(), bus: 0, len: 0, log: core::ptr::null() }
+fake::enum Access	enum Access
+fake::enum Access/Read { off: usize, width: u8, val: u64 }	
+fake::enum Access/Write { off: usize, width: u8, val: u64 }	
+fake::enum PortAccess	enum PortAccess
+fake::enum PortAccess/In { port: u16, val: u8 }	
+fake::enum PortAccess/Out { port: u16, val: u8 }	
+fake::enum Sync	enum Sync
+fake::enum Sync/ForCpu { bus: u64, off: usize, len: usize }	
+fake::enum Sync/ForDevice { bus: u64, off: usize, len: usize }	
+fake::fn FakeDma::freed	fn freed(&self) -> Vec<u64>
+fake::fn FakeDma::new	fn new(bus_base: u64, cap: usize, coherent: bool) -> &'static FakeDma
+fake::fn FakeDma::take_syncs	fn take_syncs(&self) -> Vec<Sync>
+fake::fn FakeIrq::acks	fn acks(&self) -> u32
+fake::fn FakeIrq::deliver	fn deliver(&self)
+fake::fn FakeIrq::hold	fn hold(&self, held: bool)
+fake::fn FakeIrq::is_masked	fn is_masked(&self) -> bool
+fake::fn FakeIrq::new	fn new() -> Self
+fake::fn FakeMmio::at	fn at(base: usize) -> Self
+fake::fn FakeMmio::new	fn new() -> Self
+fake::fn FakeMmio::peek32	fn peek32(&self, off: usize) -> u32
+fake::fn FakeMmio::peek8	fn peek8(&self, off: usize) -> u8
+fake::fn FakeMmio::poke32	fn poke32(&self, off: usize, v: u32)
+fake::fn FakeMmio::poke8	fn poke8(&self, off: usize, v: u8)
+fake::fn FakeMmio::take_log	fn take_log(&self) -> Vec<Access>
+fake::fn FakeMmio::take_writes	fn take_writes(&self) -> Vec<(usize, u64)>
+fake::fn FakePci::new	fn new() -> Self
+fake::fn FakePci::peek32	fn peek32(&self, off: u16) -> u32
+fake::fn FakePci::poke32	fn poke32(&self, off: u16, v: u32)
+fake::fn FakePci::take_writes	fn take_writes(&self) -> Vec<(u16, u32)>
+fake::fn FakePorts::new	fn new() -> Self
+fake::fn FakePorts::queue	fn queue(&self, port: u16, bytes: &[u8])
+fake::fn FakePorts::take_log	fn take_log(&self) -> Vec<PortAccess>
+fake::fn FakeTicks::advance	fn advance(&self, ticks: u64)
+fake::fn FakeTicks::new	fn new(freq_hz: u64, step: u64) -> Self
+fake::impl impl Default for FakeIrq	
+fake::impl impl Default for FakePci	
+fake::impl impl Default for FakePorts	
+fake::impl impl PortIo for FakePorts	
+fake::impl impl Ticks for FakeTicks	
+fake::impl impl crate::Dma for FakeDma	
+fake::impl impl crate::DmaBuf for FakeBuf	
+fake::impl impl crate::Irq for FakeIrq	
+fake::impl impl crate::PciConfig for FakePci	
+fake::impl impl<const N: usize> Default for FakeMmio<N>	
+fake::impl impl<const N: usize> Mmio for FakeMmio<N>	
+fake::macro model32	
+fake::struct FakeBuf	struct FakeBuf @opaque
+fake::struct FakeDma	struct FakeDma @opaque
+fake::struct FakeIrq	struct FakeIrq @opaque
+fake::struct FakeMmio	struct FakeMmio<const N: usize> @opaque
+fake::struct FakePci	struct FakePci @opaque
+fake::struct FakePorts	struct FakePorts @opaque
+fake::struct FakeTicks	struct FakeTicks @opaque
+ring3::enum Event	enum Event
+ring3::enum Event/Irq	
+ring3::enum Event/Other	
+ring3::field Bound.bus	u64
+ring3::field Bound.coherent	bool
+ring3::field Bound.cpu	*mut u8
+ring3::field Bound.handle	u32
+ring3::field Bound.len	usize
+ring3::fn PortIrq::new	const fn new(sys: S) -> Self
+ring3::fn Ring3Dma::new	const fn new(sys: S) -> Self
+ring3::impl impl DmaBuf for Ring3Buf	
+ring3::impl impl<S: DmaSys> Dma for Ring3Dma<S>	
+ring3::impl impl<S: IrqSys> Irq for PortIrq<S>	
+ring3::struct Bound	struct Bound
+ring3::struct PortIrq	struct PortIrq<S: IrqSys> @opaque
+ring3::struct Ring3Buf	struct Ring3Buf @opaque
+ring3::struct Ring3Dma	struct Ring3Dma<S: DmaSys> @opaque
+ring3::trait DmaSys	trait DmaSys
+ring3::trait DmaSys/fn bind	fn bind(&self, pages: usize, dir: Direction) -> Result<Bound, DmaError> @req
+ring3::trait DmaSys/fn page	fn page(&self) -> usize @req
+ring3::trait DmaSys/fn unbind	fn unbind(&self, handle: u32) -> Result<(), DmaError> @req
+ring3::trait IrqSys	trait IrqSys
+ring3::trait IrqSys/fn ack	fn ack(&self) -> Result<Ack, ()> @req
+ring3::trait IrqSys/fn next	fn next(&self, deadline_ns: u64) -> Option<Event> @req
+ring3::trait IrqSys/fn now_ns	fn now_ns(&self) -> u64 @req
+~dma::enum DmaError	enum DmaError
+~dma::enum DmaError/NoMemory	
+~dma::enum DmaError/NonCoherent	
+~dma::enum DmaError/Refused	
+~dma::impl impl<T: Dma + ?Sized> Dma for &T	
+~dma::trait Dma	trait Dma
+~dma::trait Dma/fn alloc	fn alloc(&self, len: usize, dir: Direction) -> Result<Self::Buf, DmaError> @req
+~dma::trait Dma/fn coherent	fn coherent(&self) -> bool @req
+~dma::trait Dma/fn free	fn free(&self, buf: Self::Buf) -> Result<(), DmaError> @req
+~dma::trait Dma/type Buf	type Buf: DmaBuf @req
+~dma::trait DmaBuf	trait DmaBuf: Copy
+~dma::trait DmaBuf/fn bus	fn bus(&self) -> u64 @req
+~dma::trait DmaBuf/fn cpu	fn cpu(&self) -> *mut u8 @req
+~dma::trait DmaBuf/fn len	fn len(&self) -> usize @req
+~dma::trait DmaBuf/fn sync_for_cpu	unsafe fn sync_for_cpu(&self, off: usize, len: usize, dir: Direction) @req
+~dma::trait DmaBuf/fn sync_for_device	unsafe fn sync_for_device(&self, off: usize, len: usize, dir: Direction) @req
+~dma::use azos_dma::Direction	
+~irq::enum Ack	enum Ack
+~irq::enum Ack/Held	
+~irq::enum Ack/Live	
+~irq::impl impl<T: Irq + ?Sized> Irq for &T	
+~irq::trait Irq	trait Irq
+~irq::trait Irq/fn ack	fn ack(&self) -> Ack @req
+~irq::trait Irq/fn mask	fn mask(&self) @req
+~irq::trait Irq/fn unmask	fn unmask(&self) @req
+~irq::trait Irq/fn wait	fn wait(&self, timeout_us: u64) -> bool @req
+~pci::impl impl<T: PciConfig + ?Sized> PciConfig for &mut T	
+~pci::trait PciConfig	trait PciConfig
+~pci::trait PciConfig/fn read16	fn read16(&self, off: u16) -> u16 @dflt
+~pci::trait PciConfig/fn read32	fn read32(&self, off: u16) -> u32 @req
+~pci::trait PciConfig/fn read8	fn read8(&self, off: u16) -> u8 @dflt
+~pci::trait PciConfig/fn write32	fn write32(&mut self, off: u16, val: u32) @req
+~window::fn Window::new	const unsafe fn new(base: usize) -> Self
+~window::impl impl Mmio for Window	
+~window::struct Window	struct Window @opaque

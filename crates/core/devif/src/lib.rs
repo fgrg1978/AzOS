@@ -25,6 +25,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub const API_LEVEL: u16 = 1;
+
 pub use azos_idl::{Cap, IdlError, Lent, MsgDesc, Reader, Result as IdlResult, Transport, Wire, Writer};
 
 pub mod call_slot;
