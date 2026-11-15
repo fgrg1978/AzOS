@@ -4,7 +4,6 @@
 # that read and write by offset, per file: <file><TAB><trait><TAB><why it is
 # not azos_drvkit::Mmio>. Edited by hand: a driver's registers go through
 # azos_drvkit::Mmio, and a typed layer of its own is built on it.
-crates/core/mm/src/memobj.rs	Host	not MMIO: the Domain frame accounting the IPC layer installs
 crates/core/mm/src/ptprot.rs	Window	not MMIO: the write window on a protected page-table word
 crates/core/syscall/src/fastpath.rs	IpcRegs	not MMIO: the trapping task's saved registers
 crates/drivers/soc/src/lib.rs	Bus	not yet the kit: clock and reset providers by physical address

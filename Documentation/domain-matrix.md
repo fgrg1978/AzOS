@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 927. Domains: 11.
+Options and choices: 930. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 890 | 245 | 37 | 0 |
-| robot | 923 | 283 | 4 | 32 |
-| industrial | 891 | 268 | 36 | 0 |
-| automotive | 890 | 268 | 37 | 0 |
-| firmware | 853 | 195 | 74 | 0 |
-| iot-hmi | 890 | 267 | 37 | 0 |
-| wearable | 853 | 207 | 74 | 0 |
-| gateway | 890 | 262 | 37 | 0 |
-| desktop | 890 | 278 | 37 | 0 |
-| server | 890 | 274 | 37 | 0 |
-| microvm | 890 | 229 | 37 | 0 |
+| generic | 893 | 245 | 37 | 0 |
+| robot | 926 | 283 | 4 | 32 |
+| industrial | 894 | 268 | 36 | 0 |
+| automotive | 893 | 268 | 37 | 0 |
+| firmware | 856 | 195 | 74 | 0 |
+| iot-hmi | 893 | 267 | 37 | 0 |
+| wearable | 856 | 207 | 74 | 0 |
+| gateway | 893 | 262 | 37 | 0 |
+| desktop | 893 | 278 | 37 | 0 |
+| server | 893 | 274 | 37 | 0 |
+| microvm | 893 | 229 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -312,6 +312,7 @@ On by default in exactly one domain, available in others:
 | `RV_H_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RV_H_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RV_KERNEL_GLOBAL` | Global (G) bit on the kernel half's leaves | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_NO_BITMANIP` | No bit-manipulation instruction anywhere in the kernel image | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RV_PMU_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RV_PMU_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `RV_PMU_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -604,6 +605,8 @@ On by default in exactly one domain, available in others:
 | `SOC_FRAMEWORKS` | SoC resource frameworks: clocks, resets, regulators, power domains from the device tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `SOC_JH7110` | StarFive JH7110 providers: clock and reset controllers, power management unit, pad controllers | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `SOC_K1` | SpacemiT K1 providers: CPU cluster clocks with their PLL tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `SOC_SPACEMIT` | SpacemiT SoC drivers (K1) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SOC_STARFIVE` | StarFive SoC drivers (JH7110) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SYSTEM_SUSPEND` | System suspend to RAM | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
 | choice | Target board | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU |
 

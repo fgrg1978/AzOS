@@ -6,18 +6,18 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	2993392
-aarch64-microvm	.rodata	375344
-aarch64-microvm	.data	507336
+aarch64-microvm	.text	3011456
+aarch64-microvm	.rodata	378336
+aarch64-microvm	.data	507408
 aarch64-microvm	.bss	1079344
-aarch64-microvm	reason	native follow-up rows over main (devfs gone, fd-numbered libsys calls gone)
-riscv64-qemu	.text	3053064
-riscv64-qemu	.rodata	527080
-riscv64-qemu	.data	541488
-riscv64-qemu	.bss	2355432
-riscv64-qemu	reason	native follow-up rows over main (wait by handle, personality hooks, linux_native instances in .bss, PI owner names, call-task timed wait)
-x86_64-microvm	.text	2741209
-x86_64-microvm	.rodata	188736
-x86_64-microvm	.data	675616
-x86_64-microvm	.bss	1065552
-x86_64-microvm	reason	native follow-up rows over main (devfs gone, fd-numbered libsys calls gone)
+aarch64-microvm	reason	contracts chain over main: riscv64-qemu .text +31 KB measured row by row on the chain (f12 console hooks and actuation's own claim slow path +5.9 KB, f10/f10b device hosts +3.5 KB, f13 IrqChip +0.6 KB, f14 Board from the device tree and both SoC driver sets +8.7 KB text/+2 KB data, f16 one block request engine per bound driver +8.4 KB, f9 azos_caps accessors inline across the crate line +3.9 KB; the splits move nothing); microvm: the same device-host, IrqChip, block-engine and caps moves on x86_64 and aarch64, the UserFp machine on aarch64
+riscv64-qemu	.text	3084158
+riscv64-qemu	.rodata	527368
+riscv64-qemu	.data	543480
+riscv64-qemu	.bss	2359024
+riscv64-qemu	reason	contracts chain over main: riscv64-qemu .text +31 KB measured row by row on the chain (f12 console hooks and actuation's own claim slow path +5.9 KB, f10/f10b device hosts +3.5 KB, f13 IrqChip +0.6 KB, f14 Board from the device tree and both SoC driver sets +8.7 KB text/+2 KB data, f16 one block request engine per bound driver +8.4 KB, f9 azos_caps accessors inline across the crate line +3.9 KB; the splits move nothing); microvm: the same device-host, IrqChip, block-engine and caps moves on x86_64 and aarch64, the UserFp machine on aarch64
+x86_64-microvm	.text	2751753
+x86_64-microvm	.rodata	187904
+x86_64-microvm	.data	676272
+x86_64-microvm	.bss	1066608
+x86_64-microvm	reason	contracts chain over main: riscv64-qemu .text +31 KB measured row by row on the chain (f12 console hooks and actuation's own claim slow path +5.9 KB, f10/f10b device hosts +3.5 KB, f13 IrqChip +0.6 KB, f14 Board from the device tree and both SoC driver sets +8.7 KB text/+2 KB data, f16 one block request engine per bound driver +8.4 KB, f9 azos_caps accessors inline across the crate line +3.9 KB; the splits move nothing); microvm: the same device-host, IrqChip, block-engine and caps moves on x86_64 and aarch64, the UserFp machine on aarch64
