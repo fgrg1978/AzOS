@@ -140,6 +140,7 @@ const NTP_SERVER_MAC: [u8; 6] = [0x02, 0x12, 0x33, 0x44, 0x55, 0x66];
 fn unanswered_nonce() -> [u8; 8] {
     inbound::reset();
     raw::reset();
+    ntp::reset_for_tests();
     azos_drv_irqchip::clint::set_test_time(500_000);
     arp::insert(NTP_SERVER_IP, NTP_SERVER_MAC);
     ntp::set_ntp_server(NTP_SERVER_IP);

@@ -889,6 +889,7 @@ mod ntpfz {
     fn sync_with(pkt: Vec<u8>, patch: bool) -> u32 {
         inbound::reset();
         raw::reset();
+        ntp::reset_for_tests();
         azos_drv_irqchip::clint::set_test_time(500_000);
         arp::insert(SERVER_IP, SERVER_MAC);
         ntp::set_ntp_server(SERVER_IP);

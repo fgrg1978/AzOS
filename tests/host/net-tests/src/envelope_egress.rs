@@ -13,7 +13,7 @@
 #![cfg(test)]
 
 use crate::socket::{self, SockAddr, EGRESS_REFUSED};
-use crate::{arp, igmp, tcp, udp, wire, NET_SERIAL};
+use crate::{arp, igmp, ip, tcp, udp, wire, NET_SERIAL};
 use azos_common::envelope::DestClass;
 use std::sync::Mutex;
 
@@ -46,6 +46,7 @@ impl Drop for Session {
         socket::clear_egress_gate_for_test();
         socket::clear_egress_level_probe_for_test();
         socket::clear_egress_exempt_probe_for_test();
+        ip::arp_txq_reset_for_test();
     }
 }
 
@@ -63,6 +64,10 @@ fn begin(level: u8) -> Session {
     }
     igmp::clear();
     wire::reset();
+    // A send to an off-link address waits for its gateway's MAC in the stack's
+    // four-slot ARP queue, and nothing here answers: left over from earlier
+    // tests it is full, and the next send answers -1.
+    ip::arp_txq_reset_for_test();
     azos_drv_irqchip::clint::set_test_time(520_000);
     for ip in [PUBLIC, PRIVATE, LINK] {
         arp::insert(ip, MAC);

@@ -7733,6 +7733,8 @@ mod ntp_client {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         inbound::reset();
         raw::reset();
+        // NTP state an earlier test left (a leased server beats the configured one) must not answer here.
+        ntp::reset_for_tests();
         azos_drv_irqchip::clint::set_test_time(500_000);
         arp::insert(SERVER_IP, SERVER_MAC);
         arp::insert(ATTACKER_IP, SERVER_MAC);
