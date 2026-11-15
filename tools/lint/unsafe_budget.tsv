@@ -20,7 +20,7 @@ crates/core/abi	3	2	0	0	0	17
 crates/core/actuation	0	0	0	0	1	0
 crates/core/azos-config	0	0	0	0	1	-
 crates/core/bytepipe	4	4	0	0	0	100
-crates/core/caps	5	0	1	0	0	45
+crates/core/caps	5	0	1	0	0	44
 crates/core/channel	0	0	0	0	1	0
 crates/core/chaos	0	0	0	0	1	0
 crates/core/common	4	0	0	0	0	32
@@ -62,7 +62,7 @@ crates/core/sched-core	0	0	0	0	1	0
 crates/core/seclog	0	0	0	0	1	0
 crates/core/stdrt	49	1	5	0	0	-
 crates/core/sync	47	9	20	0	0	79
-crates/core/syscall	35	2	1	0	0	39
+crates/core/syscall	35	2	1	0	0	40
 crates/core/time	0	0	0	0	1	0
 crates/core/topology	4	0	1	0	0	1
 crates/core/trace	26	0	1	0	0	30

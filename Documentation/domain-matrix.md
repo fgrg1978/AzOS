@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 930. Domains: 11.
+Options and choices: 931. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 893 | 245 | 37 | 0 |
-| robot | 926 | 283 | 4 | 32 |
-| industrial | 894 | 268 | 36 | 0 |
-| automotive | 893 | 268 | 37 | 0 |
-| firmware | 856 | 195 | 74 | 0 |
-| iot-hmi | 893 | 267 | 37 | 0 |
-| wearable | 856 | 207 | 74 | 0 |
-| gateway | 893 | 262 | 37 | 0 |
-| desktop | 893 | 278 | 37 | 0 |
-| server | 893 | 274 | 37 | 0 |
-| microvm | 893 | 229 | 37 | 0 |
+| generic | 894 | 246 | 37 | 0 |
+| robot | 927 | 284 | 4 | 32 |
+| industrial | 895 | 269 | 36 | 0 |
+| automotive | 894 | 269 | 37 | 0 |
+| firmware | 857 | 195 | 74 | 0 |
+| iot-hmi | 894 | 268 | 37 | 0 |
+| wearable | 857 | 207 | 74 | 0 |
+| gateway | 894 | 263 | 37 | 0 |
+| desktop | 894 | 279 | 37 | 0 |
+| server | 894 | 275 | 37 | 0 |
+| microvm | 894 | 230 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -1249,6 +1249,7 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `FS_DEFERRED_FREE` | FAT32 write-back: free a truncated or replaced chain once its unlinking entry is durable | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `FS_EXT4_RING3` | ext4 volumes, read-only, parsed and served in ring 3 (EXT4D.ELF) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
+| `FS_SUBDIR_CAPS` | A task mints a Cap&lt;Dir&gt; for a subdirectory it holds and lends it to a child | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `FS_WRITEBACK` | FAT32 write-back block cache (writes queue in RAM; fsync/sync make them durable) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
 ## config/subsys/Kconfig.keystore
