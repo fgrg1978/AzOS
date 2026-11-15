@@ -71,4 +71,4 @@ src	userspace/tests/captest/src/main.rs	errno	20
 src	userspace/tests/captest/src/main.rs	status_lit	3
 src	userspace/tests/ipctest/src/main.rs	errno	9
 src	userspace/tests/ipctest/src/main.rs	status_lit	2
-isize	libsys	46
+isize	libsys	42

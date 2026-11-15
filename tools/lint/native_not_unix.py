@@ -22,7 +22,9 @@ asks for `--update`.
   doc    docs that say the native SDK has "no file descriptor numbers" or "no
          errno, no signals" while KILL_SIGNO_MAX or FD_TABLE_LEN exist in the
          tree (they count under `src`, rule doc_claim).
-  isize  `pub fn ... -> isize` in libsys: the errno-as-return-value shape.
+  isize  `pub fn ... -> isize` in libsys: the errno-as-return-value shape
+         (`libsys/src/posix.rs`, where the POSIX layers' handle-as-integer calls
+         live, is not counted).
   native lines of the native crates, services, tests and kernel (comments
          stripped; paths that name linux, lxrt, relibc or lx/emul exempt) that
          spell an errno (`errno` rule: the `Errno` type or an `E*` errno name),
@@ -31,7 +33,15 @@ asks for `--update`.
          its number instead of its `Status` name (`status_lit`: a negative
          literal other than -1 compared, matched, a match arm or returned), or
          a descriptor taken for the console (`stdio_fd`: `fd == 1`, `fd == 2`,
-         `matches!(fd, 1 | 2)`; a line that tests a canary feature is exempt).
+         `matches!(fd, 1 | 2)`; a line that tests a canary feature is exempt),
+         the POSIX module of libsys (`posix_import`: any `::posix` path or
+         `posix` inside a `use path::{...}` list, whatever the crate is renamed
+         to). Only the exempt compatibility crates (relibc, lxrt, linux_rt)
+         and POSIX_ALLOW, the four ABI conformance and benchmark programs that
+         drive raw handle words (forged and stale ones no `Cap` can express),
+         may name it; any other native program that does is a rise. `posix_control` fails when the
+         compatibility crates themselves show no such import, so a pattern
+         that matches nothing cannot read as a clean tree.
   posix  lines of the POSIX side that read a native word (relibc's azos
          platform, the ring-3 Linux runtime) which turn it into an errno by
          negating it instead of through the status table (`raw_native`:
@@ -53,6 +63,7 @@ ROOT = azos_tools.ROOT
 BASELINE = os.path.join(ROOT, "tools/lint/native_not_unix.tsv")
 CRATES = ["crates/core/abi/src", "crates/core/libsys/src", "crates/core/stdrt/src"]
 LIBSYS = "crates/core/libsys/src"
+POSIX_MODULE = "crates/core/libsys/src/posix.rs"
 
 SYM_DENY = {
     "signal_state": r"signal_state|lifecycle::signal::",
@@ -93,6 +104,10 @@ NATIVE_RULES = {
     "status_lit": r"(?:==|!=|=>|\breturn|\bErr\()\s*-\(?(?!1\b)\d+\b|(?<![\w)\]])-(?!1\b)\d+\s*=>",
     "stdio_fd": r"\bfd\s*==\s*[12]\b|\bmatches!\(\s*fd\s*,\s*[12]\s*\|\s*[12]\s*\)",
 }
+POSIX_IMPORT = re.compile(r"::posix\b|::\{[^{}]*\bposix\b")
+POSIX_ALLOW = (
+    "userspace/tests/abitest/", "userspace/tests/captest/", "userspace/tests/abichild/", "userspace/bench/vsbench/",
+)
 CANARY_LINE = re.compile(r'feature\s*=\s*"[\w-]+-canary"')
 NATIVE_RE = {k: re.compile(v) for k, v in NATIVE_RULES.items()}
 POSIX_ROOTS = ["userspace/lib/relibc-azos/overlay", "userspace/lib/linux_rt/src"]
@@ -250,14 +265,30 @@ def native_counts(root, roots=NATIVE_ROOTS):
                 if not f.endswith(".rs") or NATIVE_EXEMPT.search("/" + rel.lower()):
                     continue
                 with open(p, encoding="utf-8", errors="replace") as fh:
-                    for line in fh:
-                        code = strip_comment(line)
-                        for k, rx in NATIVE_RE.items():
-                            if k == "stdio_fd" and CANARY_LINE.search(code):
-                                continue
-                            if rx.search(code):
-                                out[(rel, k)] = out.get((rel, k), 0) + 1
+                    code_lines = [strip_comment(line) for line in fh]
+                for code in code_lines:
+                    for k, rx in NATIVE_RE.items():
+                        if k == "stdio_fd" and CANARY_LINE.search(code):
+                            continue
+                        if rx.search(code):
+                            out[(rel, k)] = out.get((rel, k), 0) + 1
+                n = 0 if rel.startswith(POSIX_ALLOW) else len(POSIX_IMPORT.findall("".join(code_lines)))
+                if n:
+                    out[(rel, "posix_import")] = n
     return out
+
+
+def posix_control(root, roots=POSIX_ROOTS + ["userspace/services/lxrt"]):
+    """Imports of the POSIX module the compatibility crates make: the control of
+    `posix_import`, which has to find them where they are."""
+    n = 0
+    for c in roots:
+        for d, _, files in os.walk(os.path.join(root, c)):
+            for f in files:
+                if f.endswith(".rs"):
+                    with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
+                        n += len(POSIX_IMPORT.findall("".join(strip_comment(l) for l in fh)))
+    return n
 
 
 def doc_counts(root, doc_roots=DOC_ROOTS, facts=DOC_FACTS):
@@ -286,7 +317,7 @@ def isize_count(root, libsys=LIBSYS):
     n = 0
     for d, _, files in os.walk(os.path.join(root, libsys)):
         for f in files:
-            if f.endswith(".rs"):
+            if f.endswith(".rs") and os.path.relpath(os.path.join(d, f), root) != POSIX_MODULE:
                 with open(os.path.join(d, f), encoding="utf-8", errors="replace") as fh:
                     text = "".join(strip_comment(l) + "\n" for l in fh.read().splitlines())
                 n += len(ISIZE_RE.findall(text))
@@ -427,15 +458,32 @@ def self_test():
             "userspace/services/lxrt/src/main.rs": "Errno::EPERM\n",
             "userspace/tests/t/src/main.rs": "if rc != -13 { }\nmatch r { -22 => 0, -1 => 1, x => x - 2 }\n",
             "crates/core/idl/tests/roundtrip.rs": "Errno::EPERM\n",
+            "userspace/services/y/src/main.rs":
+                "use azos_libsys::posix;\nlet r = sys::posix::stat_at(d, n);\nuse azos_libsys::{\n    self as sys,\n    posix,\n};\n"
+                "use azos_libsys as azos;\nlet q = azos::posix::file_read_typed(h, b);\n"
+                "// sys::posix::file_read_typed\nlet fine = sys::fs::stat_at(d, n);\n",
+            "userspace/services/lxrt/src/posix.rs": "sys::posix::file_read_typed(h, b);\n",
+            "userspace/lib/relibc-azos/overlay/src/a.rs": "azos_libsys::posix::mkdir_at(d, n);\n",
+            "userspace/tests/captest/src/main.rs": "sys::posix::mkdir_at(root, n);\n",
         }.items():
             os.makedirs(os.path.dirname(os.path.join(t, rel)), exist_ok=True)
             open(os.path.join(t, rel), "w").write(text)
         n = native_counts(t)
         want = {("crates/core/syscall/src/a.rs", "errno"): 1, ("crates/core/syscall/src/a.rs", "status_lit"): 1,
                 ("crates/core/syscall/src/w.rs", "stdio_fd"): 2,
-                ("crates/core/libsys/src/m.rs", "unix_verb"): 2, ("userspace/tests/t/src/main.rs", "status_lit"): 2}
+                ("crates/core/libsys/src/m.rs", "unix_verb"): 2, ("userspace/tests/t/src/main.rs", "status_lit"): 2,
+                ("userspace/services/y/src/main.rs", "posix_import"): 4}
         if n != want:
             bad.append(f"native lint: {n} != {want}")
+        if not compare(n, {k: v for k, v in n.items() if k[1] != "posix_import"}, "src")[0]:
+            bad.append("posix import: a native program naming libsys::posix did not rise")
+        if posix_control(t) != 2:
+            bad.append(f"posix control: {posix_control(t)} != 2 (lxrt and relibc imports)")
+    with tempfile.TemporaryDirectory() as t:
+        os.makedirs(os.path.join(t, "userspace/lib/relibc-azos/overlay/src"))
+        open(os.path.join(t, "userspace/lib/relibc-azos/overlay/src/a.rs"), "w").write("let r = azos_libsys::stat_at(d, n);\n")
+        if posix_control(t) != 0:
+            bad.append("posix control: a compatibility crate with no posix import counted one")
     with tempfile.TemporaryDirectory() as t:
         for rel, text in {
             "userspace/lib/relibc-azos/overlay/src/platform/azos/a.rs":
@@ -485,6 +533,9 @@ def main(argv):
     cur_src.update(native_counts(ROOT))
     cur_src.update(posix_counts(ROOT))
     cur_isz = isize_count(ROOT)
+    if not update and posix_control(ROOT) == 0:
+        print("native_not_unix: posix_control: no compatibility crate imports libsys::posix; the posix_import pattern matches nothing")
+        return 1
     if update:
         sym = {k: v for k, v in bsym.items() if k[0] in missing}
         sym.update(cur_sym)
