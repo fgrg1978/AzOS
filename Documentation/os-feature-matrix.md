@@ -1231,6 +1231,7 @@ Options and choices: 947. Defconfigs: 27.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `FS_DEFERRED_FREE` | FAT32 write-back: free a truncated or replaced chain once its unlinking entry is durable | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
 | `FS_EXT4_RING3` | ext4 volumes, read-only, parsed and served in ring 3 (EXT4D.ELF) | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
+| `FS_SUBDIR_CAPS` | A task mints a Cap&lt;Dir&gt; for a subdirectory it holds and lends it to a child | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `FS_WRITEBACK` | FAT32 write-back block cache (writes queue in RAM; fsync/sync make them durable) | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
 
 ## config/subsys/Kconfig.keystore

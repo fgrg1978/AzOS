@@ -15,6 +15,10 @@ stamped-move-canary = []
 # Host canary (tests/host/syscall-tests): a tree wider than the installer's subtree covers it
 # although FS_PKG_DIR_RESERVED reserves it.
 reserved-subtree-canary = []
+# Gate canary: a WRITE tree minted at or beneath /fat/PKG covers a change there as the installer's own does.
+minted-pkg-write-canary = []
+# Gate canary: a minted directory handle is a warrant root (sheds its parent's caveats and revocation).
+subtree-root-warrant-canary = []
 # Host canary (tests/host/ipc-tests): a device capability may arrive in a table that holds an msi slot.
 msi-arrival-canary = []
 # Host canary (tests/host/ipc-tests): a domain with a live msi binding and no slot capability may take device registers.

@@ -1438,6 +1438,97 @@ pub fn sys_file_openat_typed(dir_raw: u64, rel_ptr: u64, flags: u64) -> i64 {
     open_beneath(&root[..root_len], rel, flags, perms)
 }
 
+/// `NODE_SUBDIR`: a0 = the directory (a `Cap<Dir>`), a1 = a NUL-terminated
+/// name beneath it, a2 = the rights (`READ` and/or `WRITE`, a subset of the
+/// directory's). Mints, into the caller's own table, a `Cap<Dir>` for that
+/// subdirectory: a child of the directory's capability in the warrant tree
+/// (its caveats, deadline and revocation), a tree of its own in the region
+/// reserved for minted ones. Returns the raw handle; `Unsupported` without
+/// Kconfig `FS_SUBDIR_CAPS`, `Invalid` for rights outside `READ | WRITE`, none,
+/// or a name that is not strictly beneath the directory (`.`, `a/..`, an
+/// escape), `NameTooLong`, the filesystem's answer for a missing name
+/// (`NotFound`) and `NotDir` for one that is not a directory, `CapPerms` for
+/// rights the directory lacks or a `WRITE` tree in the installer's subtree
+/// ([`azos_caps::file_cap::mint_may_write`]), `TableFull` when no handle or no
+/// minted tree is left. Needs `READ` on the directory.
+///
+/// The name is asked of the filesystem beneath the DIRECTORY's root, as a
+/// stat is: a backend that follows links keeps the lookup beneath it.
+pub fn sys_subdir_typed(dir_raw: u64, name_ptr: u64, rights: u64) -> i64 {
+    use azos_abi::cap::{CapHandle, CapPerms};
+    use azos_abi::error::Status;
+    let want = match u8::try_from(rights).ok().map(CapPerms::from_bits_truncate) {
+        Some(p) if p.bits() as u64 == rights && p.bits() != 0 && CapPerms::RW.contains(p) => p,
+        _ => return Status::Invalid.to_syscall_ret(),
+    };
+    let mut path = [0u8; azos_common::path::MAX_PATH];
+    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
+    #[cfg_attr(feature = "subdir-naive-join-canary", allow(unused_variables))]
+    let (n, root_len) = match name_in_root(dir_raw, azos_abi::invoke::NODE_SUBDIR, name_ptr, false, &mut path, &mut root) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    // After the handle is resolved, so a stale one answers as it does for every
+    // op of the table whether or not the option is built.
+    if !azos_limits::FS_SUBDIR_CAPS && !cfg!(feature = "subdir-option-ignored-canary") {
+        return Status::Unsupported.to_syscall_ret();
+    }
+    // Canary `subdir-naive-join-canary`: the name is appended to the root as
+    // written, `..` and an absolute name included.
+    #[cfg(feature = "subdir-naive-join-canary")]
+    let n = {
+        let mut name = [0u8; azos_common::path::MAX_PATH];
+        let len = copy_path_from_user(&mut name, name_ptr).map_or(0, |p| p.len());
+        let mut at = root_len;
+        path[..root_len].copy_from_slice(&root[..root_len]);
+        if root_len > 1 {
+            path[at] = b'/';
+            at += 1;
+        }
+        let len = len.min(path.len() - at);
+        path[at..at + len].copy_from_slice(&name[..len]);
+        at + len
+    };
+    // The directory itself is no subdirectory of it: lending the root of a
+    // tree would be lending the tree.
+    if path[..n] == root[..root_len] && !cfg!(feature = "subdir-self-canary") {
+        return Status::Invalid.to_syscall_ret();
+    }
+    if n > azos_caps::file_cap::TREE_PATH_MAX {
+        return Status::NameTooLong.to_syscall_ret();
+    }
+    if want.contains(CapPerms::WRITE) && !azos_caps::file_cap::mint_may_write(&path[..n]) {
+        return errno_for_file_err(azos_caps::cap::CapError::MissingPerms);
+    }
+    let ops = match fs_or_nosys() { Ok(o) => o, Err(e) => return e };
+    match ops.stat_beneath(caller_root(&root[..root_len]), &path[..n]) {
+        Ok(st) if st.kind == azos_abi::fs::NodeKind::Dir => {}
+        Ok(_) => return Status::NotDir.to_syscall_ret(),
+        Err(e) => return e,
+    }
+    let tid = azos_sched::current_task_tid();
+    // Looked at before a tree is interned, so a refused request never uses up
+    // an entry of the minted region; `mint_subtree` decides under the lock.
+    let held = azos_caps::cap_store::with_table(tid, |t| t.peek_raw(CapHandle::from_raw(dir_raw as u32)).map(|(_, p, _)| p))
+        .flatten();
+    // Canary `subdir-rights-kept-canary`: the handle gets the directory's
+    // rights whatever was asked.
+    let want = match held {
+        Some(p) if cfg!(feature = "subdir-rights-kept-canary") => p,
+        _ => want,
+    };
+    if held.is_some_and(|p| !p.contains(want)) {
+        return errno_for_file_err(azos_caps::cap::CapError::MissingPerms);
+    }
+    let Some(resource) = azos_caps::file_cap::mint_tree(&path[..n]) else {
+        return Status::TableFull.to_syscall_ret();
+    };
+    match azos_caps::cap_store::mint_subtree(tid, CapHandle::from_raw(dir_raw as u32), resource, want) {
+        Ok(h) => h.as_raw() as i64,
+        Err(e) => errno_for_file_err(e),
+    }
+}
+
 /// Write authority for an open that changes the tree: a held tree
 /// `Cap<File>` with `WRITE` that covers the path the join of `root` and `rel`
 /// names, whichever directory the open was made through. This is the
@@ -1775,8 +1866,9 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
             let fd = match azos_caps::cap_store::with_table(tid, |t| {
                 let fd = t.get_op(cap, CapPerms::NONE, crate::invoke::class_op(ty::FILE, CLASS_CTL))?;
                 // A directory-tree `Cap<File>` has no descriptor to close
-                // Refused, and the grant stays.
-                if azos_caps::file_cap::is_tree_resource(fd) {
+                // Refused, and the grant stays; a tree the task minted is its
+                // own handle and goes.
+                if azos_caps::file_cap::is_tree_resource(fd) && !azos_caps::file_cap::is_minted_resource(fd) {
                     return Err(azos_caps::cap::CapError::WrongKind);
                 }
                 t.delete(cap);
@@ -1786,6 +1878,9 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
                 Some(Err(e)) => return errno_for_file_err(e),
                 None => return Status::Invalid.to_syscall_ret(),
             };
+            if azos_caps::file_cap::is_tree_resource(fd) {
+                return 0;
+            }
             match file_ops() { Some(o) => o.close(fd as i32), None => -1 }
         }
         Some(ty::SOCKET) => {

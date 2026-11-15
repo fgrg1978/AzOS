@@ -133,12 +133,34 @@ pub struct Moving {
     pub skipped: bool,
     /// Every step of its move landed (for a file, its owner too).
     pub landed: bool,
+    /// A directory the spawner minted (`Role::Dir`): moved by the kernel, no
+    /// descriptor and no owner.
+    pub tree: bool,
 }
 
 const NOT_MOVING: Moving = Moving {
     handle: 0, kind: CapType::NULL, rights: CapPerms::NONE, resource: 0, moved: 0, ends: 0, offered: false,
-    skipped: false, landed: false,
+    skipped: false, landed: false, tree: false,
 };
+
+/// The entry of a directory handle: only `Role::Dir` lends one, and only a
+/// directory the spawner minted (`NODE_SUBDIR`): a tree its row granted is the
+/// row's, so a spawner narrows it first. `CapKind` for any other role,
+/// `CapPerms` for a tree its row granted or rights the handle lacks. The
+/// child's rights are kept or lowered, and carry no `DUP` or `TRANSFER`.
+fn dir_entry(role: Role, handle: u32, held: CapPerms, resource: u32, perms: u32) -> Result<Moving, Status> {
+    if role != Role::Dir {
+        return Err(Status::CapKind);
+    }
+    if !azos_caps::file_cap::is_minted_resource(resource) && !cfg!(feature = "lend-seeded-dir-canary") {
+        return Err(Status::CapPerms);
+    }
+    let want = if perms == 0 { held } else { CapPerms::from_bits_truncate(perms as u8) };
+    if !held.contains(want) {
+        return Err(Status::CapPerms);
+    }
+    Ok(Moving { handle, kind: ty::FILE, rights: want, resource, tree: true, ..NOT_MOVING })
+}
 
 /// One role of the lend list: the entry it names, with its shape.
 #[derive(Clone, Copy)]
@@ -175,7 +197,7 @@ pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Status> {
         }
         let slot = |moving: usize| Slot { role, shape: m.shape, moving };
         if let Some(i) = p.moving[..p.n].iter().position(|x| x.handle == m.handle) {
-            if m.is_endpoint() || p.moving[i].kind == ty::ENDPOINT {
+            if m.is_endpoint() || p.moving[i].kind == ty::ENDPOINT || p.moving[i].tree {
                 return Err(Status::Invalid);
             }
             let want = if m.perms == 0 {
@@ -202,11 +224,16 @@ pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Status> {
             .unwrap_or((0, true));
             check_held(kind, held, badge, stamped)?;
             Moving { handle: m.handle, kind, rights: HANDED_RIGHTS, resource, offered: m.offered(), ..NOT_MOVING }
+        } else if kind == ty::FILE && azos_caps::file_cap::is_tree_resource(resource) {
+            dir_entry(role, m.handle, held, resource, m.perms)?
         } else {
             match kind {
                 ty::SHM => {}
-                ty::FILE if !azos_caps::file_cap::is_tree_resource(resource) => {}
+                ty::FILE => {}
                 _ => return Err(Status::CapKind),
+            }
+            if role == Role::Dir {
+                return Err(Status::CapKind);
             }
             let want = if m.perms == 0 {
                 held
@@ -275,6 +302,10 @@ impl Plan {
                     let _ = azos_caps::cap_store::with_table(ctid, |t| t.delete_raw(h));
                     azos_ipc::memobj::memobj_pipe_drop_all_ref(ctid, m.resource);
                     let _ = azos_ipc::memobj::memobj_release_ref(ctid, m.resource);
+                }
+                _ if m.tree => {
+                    let mut out = [CapHandle::from_raw(0); 1];
+                    let _ = azos_caps::cap_store::move_kernel(ctid, me, &[azos_caps::cap_store::CapXfer::new(h, false)], &mut out);
                 }
                 _ => {
                     if m.landed {

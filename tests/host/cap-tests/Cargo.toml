@@ -36,6 +36,8 @@ azos_sched = { path = "shims/sched", package = "cap_test_sched" }
 [features]
 # Declared for the pulled file_cap.rs (`trees_covering_for_write`); its canary runs in syscall-tests.
 reserved-subtree-canary = []
+minted-pkg-write-canary = []
+subtree-root-warrant-canary = []
 # Pulled-in source declares it (cap_store.rs `cell_source`); the cfg is kernel-only.
 cap-table-cross-type-canary = []
 # Gate canary (ipc-tests `port`): SYS_CAP_CLOSE of the last READ handle raises no capability event (`cap_store::close`), so a port binding made through it stays.

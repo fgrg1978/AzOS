@@ -670,6 +670,8 @@ The index lists every declared option: 1432.
 | `FS_EXT4_RING3_REPLY_MS` | `config/subsys/Kconfig.fs` | ext4 in ring 3: longest wait for one answer of the server (ms) |
 | `FS_MAX_HOLE_KB` | `config/subsys/Kconfig.storage` | Largest hole a FAT32 write zero-fills (KiB; 0 = none) |
 | `FS_PKG_DIR_RESERVED` | `config/subsys/Kconfig.packages` | Only the package installer's own tree may change /fat/PKG |
+| `FS_SUBDIR_CAPS` | `config/subsys/Kconfig.fs` | A task mints a Cap<Dir> for a subdirectory it holds and lends it to a child |
+| `FS_SUBDIR_CAP_SLOTS` | `config/subsys/Kconfig.fs` | Distinct directories tasks can mint a Cap<Dir> for, across the system |
 | `FS_WRITEBACK` | `config/subsys/Kconfig.fs` | FAT32 write-back block cache (writes queue in RAM; fsync/sync make them durable) |
 | `FS_WRITEBACK_MAX_AGE_MS` | `config/subsys/Kconfig.fs` | FAT32 write-back: oldest unsynced write before the fs-wb task writes it (ms) |
 | `FS_WRITEBACK_PRIORITY` | `config/kernel/Kconfig.tasks` | FAT32 write-back task priority (outside the RT band: 12..30) |

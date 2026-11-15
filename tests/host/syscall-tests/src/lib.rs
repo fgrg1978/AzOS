@@ -1138,6 +1138,14 @@ mod handlers {
         include!("fs_tree_caps.rs");
     }
 
+    // `NODE_SUBDIR` and `Role::Dir`: a subdirectory handle minted beneath a
+    // directory held, lent to a child at spawn.
+    #[cfg(test)]
+    mod subdir_caps {
+        use super::*;
+        include!("subdir_caps.rs");
+    }
+
     // `sys_accept` waits on the counter, not on a count
     // of yields.
     #[cfg(test)]

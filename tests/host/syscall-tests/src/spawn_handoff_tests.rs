@@ -325,7 +325,7 @@ fn the_spawn_plan_checks_entries_asks_the_row_and_leaves_a_skipped_role_empty() 
 fn the_endpoints_move_after_every_other_entry() {
     let _g = serial();
     let mut p = plan(SHELL, &[]).unwrap();
-    let one = |kind: CapType| Moving { handle: 1, kind, rights: CapPerms::WRITE, resource: 0, moved: 0, ends: 0, offered: false, skipped: false, landed: false };
+    let one = |kind: CapType| Moving { handle: 1, kind, rights: CapPerms::WRITE, resource: 0, moved: 0, ends: 0, offered: false, skipped: false, landed: false, tree: false };
     p.moving[0] = one(ty::ENDPOINT);
     p.moving[1] = one(ty::FILE);
     p.moving[2] = one(ty::SHM);

@@ -22,7 +22,7 @@ use azos_abi::invoke::{
     DOMAIN_MEMINFO, DOMAIN_NET_GETIP, DOMAIN_SOCKET, DOMAIN_TASKINFO,
     NODE_MKDIRAT, NODE_READDIR, NODE_RENAMEAT, NODE_STATAT, NODE_STATFS, NODE_TRUNCATEAT, NODE_UNLINKAT,
     NODE_ACCEPT, NODE_BIND, NODE_CONNECT, NODE_FSYNC, NODE_LISTEN, NODE_MCAST_JOIN, NODE_MCAST_LEAVE, NODE_READ, NODE_RECV, NODE_RECVFROM, NODE_SEND,
-    NODE_MMAP, NODE_OPENAT, NODE_SEEK, NODE_SENDTO, NODE_WRITE,
+    NODE_MMAP, NODE_OPENAT, NODE_SEEK, NODE_SUBDIR, NODE_SENDTO, NODE_WRITE,
     DOMAIN_MMIO_MAP, DOMAIN_SUP_GIVE_UP,
     DEVICE_IRQ_ACK, ENDPOINT_DERIVE, EndpointDerive,
     DOMAIN_MPROTECT, DOMAIN_SET_CLEAR_TID, DOMAIN_UPTIME, DOMAIN_VDSO_MAP, DOMAIN_WAIT,
@@ -489,6 +489,7 @@ fn node_op(c: &mut Call) -> i64 {
         NODE_LISTEN => h::sys_listen_typed(hd),
         NODE_ACCEPT => h::sys_accept_typed(hd),
         NODE_OPENAT => h::sys_file_openat_typed(hd, w[0], w[1]),
+        NODE_SUBDIR => h::sys_subdir_typed(hd, w[0], w[1]),
         NODE_MMAP => crate::file_map::sys_file_mmap(hd, w[0], w[1], w[2], w[3]),
         NODE_STATAT => h::sys_statat(hd, w[0], w[1]),
         NODE_READDIR => match h::sys_readdirat(hd, w[0], w[1], w[2], w[3]) {

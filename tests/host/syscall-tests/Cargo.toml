@@ -46,6 +46,19 @@ login-session-canary = []
 # Gate canary (syscall-tests `fs_tree_caps`): a stat, listing or statfs through a directory
 # capability does not tell the filesystem the directory's root.
 beneath-root-canary = []
+# Mirrors azos_syscall's (`subdir_caps`): `NODE_SUBDIR` mints the directory itself.
+subdir-self-canary = []
+# Gate canary (syscall-tests `subdir_caps`): `NODE_SUBDIR` joins the name to the root as written.
+subdir-naive-join-canary = []
+# Gate canary (syscall-tests `subdir_caps`): the minted handle has the directory's rights, whatever was asked.
+subdir-rights-kept-canary = []
+# Gate canary (syscall-tests `subdir_caps`): `NODE_SUBDIR` answers without Kconfig FS_SUBDIR_CAPS.
+subdir-option-ignored-canary = []
+# Mirrors azos_syscall's (`subdir_caps`): a directory a row granted is lent at spawn as `Role::Dir`.
+lend-seeded-dir-canary = []
+# `file_cap.rs` (`subdir_caps`): a WRITE tree minted at or beneath /fat/PKG covers a change there.
+minted-pkg-write-canary = ["azos_ipc/minted-pkg-write-canary"]
+subtree-root-warrant-canary = ["azos_ipc/subtree-root-warrant-canary"]
 # Mirrors azos_syscall's: the `*_beneath` defaults of the pulled-in file_ops.rs
 # drop the root (`a_seam_without_the_root_serves_only_a_caller_rooted_at_slash` goes red).
 beneath-default-open-canary = []

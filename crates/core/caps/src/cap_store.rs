@@ -1806,6 +1806,28 @@ pub fn mint_badged_issued(
     }
 }
 
+/// Mint, in `tid`'s table, the capability for the subtree `resource` of its
+/// tree capability `handle` (`CapTable::mint_subtree`'s rules): a derive, the
+/// copy a child of the source in the warrant tree.
+pub fn mint_subtree(tid: u32, handle: CapHandle, resource: u32, rights: CapPerms) -> Result<CapHandle, CapError> {
+    loop {
+        let Some((idx, owner)) = slot_owner(tid) else { return Err(CapError::Stale) };
+        let table = CAP_TABLES[idx].lock();
+        if !still_owned(idx, owner) {
+            continue;
+        }
+        let r = table.mint_subtree(owner, handle, resource, rights);
+        if let Ok(h) = r {
+            if let Some(w) = table.warrant_of(h) {
+                azos_decision::record(Rule::CapDerive, Verdict::Admit, owner, [wref(owner, h), w.parent, w.expiry_ns]);
+            }
+        }
+        drop(table);
+        notices();
+        return r;
+    }
+}
+
 /// Revoke everything derived from `handle` (a badged copy, a copy lent or
 /// moved to another task, theirs in turn) and keep the capability itself.
 ///
@@ -2183,11 +2205,30 @@ pub fn undo_move_caps(sender: u32, holder: u32, xs: &[CapXfer], got: &[CapHandle
 /// entry went from `from_tid` to `to_tid`.
 fn move_back(from_tid: u32, to_tid: u32, xs: &[CapXfer]) -> bool {
     let mut out = [CapHandle(0); MSG_MAX_CAPS];
+    if xs.len() > MSG_MAX_CAPS {
+        return false;
+    }
+    move_kernel(from_tid, to_tid, xs, &mut out[..xs.len()]).is_ok()
+}
+
+/// A move the KERNEL makes between two tasks' tables, not one a task asked
+/// for: no `TRANSFER` is needed on the entries, and the sender is not
+/// consumed when it is refused. The spawn hand-off lends a directory this
+/// way (`Role::Dir`: its handle is the spawner's by `NODE_SUBDIR` and was
+/// never sendable, so it has no `TRANSFER`; the lend is authorised by the
+/// move list, which `spawn_handoff::plan` checked). Every other rule of
+/// [`move_caps`] holds: rights kept or lowered, the warrant place kept, one
+/// entry per slot, a free slot in the receiver. `out[k]` is the handle
+/// `xs[k]` took in `to_tid`'s table.
+pub fn move_kernel(from_tid: u32, to_tid: u32, xs: &[CapXfer], out: &mut [CapHandle]) -> Result<usize, CapError> {
+    if xs.len() > MSG_MAX_CAPS || out.len() < xs.len() {
+        return Err(CapError::MissingPerms);
+    }
     loop {
-        let Some((from_idx, from_owner)) = slot_owner(from_tid) else { return false };
-        let Some((to_idx, to_owner)) = slot_owner(to_tid) else { return false };
+        let Some((from_idx, from_owner)) = slot_owner(from_tid) else { return Err(CapError::Stale) };
+        let Some((to_idx, to_owner)) = slot_owner(to_tid) else { return Err(CapError::Stale) };
         if from_idx == to_idx {
-            return false;
+            return Err(CapError::MissingPerms);
         }
         let (lo, hi) = if from_idx < to_idx { (from_idx, to_idx) } else { (to_idx, from_idx) };
         let lo_tab = CAP_TABLES[lo].lock();
@@ -2198,25 +2239,24 @@ fn move_back(from_tid: u32, to_tid: u32, xs: &[CapXfer]) -> bool {
         let (sender, receiver) = if from_idx == lo { (&*lo_tab, &*hi_tab) } else { (&*hi_tab, &*lo_tab) };
         let mut moved = MovedSet::new();
         let mut receiver_fault = false;
-        let ok = move_caps_locked(
+        let r = move_caps_locked(
             sender,
             receiver,
             (from_idx, from_owner),
             (to_idx, to_owner),
             to_tid,
             xs,
-            &mut out[..xs.len()],
+            out,
             false,
             &mut moved,
             &mut receiver_fault,
-        )
-        .is_ok();
+        );
         drop(lo_tab);
         drop(hi_tab);
         notices();
-        if ok {
+        if r.is_ok() {
             moved.run(from_tid, to_tid);
         }
-        return ok;
+        return r;
     }
 }

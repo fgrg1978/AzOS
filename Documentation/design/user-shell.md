@@ -95,7 +95,7 @@ handle.
 
 The lend list is what replaces `dup2` for a child: nothing in it is a
 descriptor number. An entry names the **role** the child reads the handle by
-(`Role`: `In`, `Out`, `Log`, `Console`, `Grant(n)` for n below 8), the
+(`Role`: `In`, `Out`, `Log`, `Console`, `Dir`, `Grant(n)` for n below 8), the
 `shape` of what flows through it (`Bytes`, or `Records` for a record ring),
 a `handle` the caller holds and the `perms` the child gets (0 keeps the
 caller's). Three kinds of entry are accepted:
@@ -112,6 +112,16 @@ caller's). Three kinds of entry are accepted:
 - The **console** (`Role::Console`, `Move::console()`): no handle, no rights.
   The child's `Out` and `Log` go to the console where no handle took the role;
   a spawner withholds the console by leaving the entry out.
+
+A **directory** (`Role::Dir`, Kconfig `FS_SUBDIR_CAPS`) is a `Cap<Dir>` the
+spawner minted with `NODE_SUBDIR` for a strict subdirectory of one it holds.
+It is **moved** by the kernel (no `TRANSFER` on it: a minted directory is
+never sent, only lent here), its place in the warrant tree kept, with rights
+kept or lowered to `READ` and/or `WRITE`. A directory a topology row granted is
+not lent (`CapPerms`): the spawner narrows it first, so what a child can be
+given is always strictly less than what its spawner holds. The child reads it
+from its startup block (`fs::startup_dir`) and opens beneath it; a child lent
+none holds none.
 
 An endpoint entry (`MOVE_KIND_ENDPOINT`) hands a badged call right under a
 role (the shell lends a job its terminal as `In`), moved only into a row that

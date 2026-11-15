@@ -366,6 +366,14 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
                 let mv = plan.moving[i];
                 let res = if mv.kind == ty::ENDPOINT {
                     crate::spawn_handoff::hand(me, ctid, CapHandle::from_raw(mv.handle))
+                } else if mv.tree {
+                    // A directory the spawner minted: the kernel moves it, its
+                    // place in the warrant tree kept, and the lend list was
+                    // its authority (`spawn_handoff::dir_entry`).
+                    let mut out = [CapHandle::from_raw(0); 1];
+                    let mut x = azos_caps::cap_store::CapXfer::new(CapHandle::from_raw(mv.handle), false);
+                    x.rights = Some(mv.rights);
+                    azos_caps::cap_store::move_kernel(me, ctid, &[x], &mut out).map(|_| out[0])
                 } else if mv.kind == ty::SHM {
                     // Shared: the child gets a derived copy and the caller
                     // keeps its handle and its mapping.
@@ -383,6 +391,7 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
                     Ok(h) => {
                         plan.moving[i].moved = h.as_raw();
                         match mv.kind {
+                            ty::FILE if mv.tree => true,
                             ty::FILE => crate::file_ops::file_ops()
                                 .is_some_and(|o| o.set_owner(mv.resource as i32, me, ctid) == 0),
                             // The child holds a reference to the region from

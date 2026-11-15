@@ -3732,6 +3732,52 @@ impl CapTable {
         Ok(h)
     }
 
+    /// Mint, in this table, the capability for a subtree of the tree `handle`
+    /// names: `resource` is the new tree (`azos_caps::file_cap::mint_tree`),
+    /// `rights` a subset of the source's (`MissingPerms` otherwise, never
+    /// masked), and the source its warrant parent ([`derive_warrant`]: its
+    /// caveats and deadline are the copy's, its revocation reaches it).
+    /// Neither `DUP` nor `TRANSFER` can be asked for. A quota is shared out
+    /// as a copy's is (`MissingPerms` for a rate). Refused: a stale handle
+    /// (`Stale`), one past its deadline (`Revoked`), one that is not a tree
+    /// (`WrongKind`), a chain at its depth limit or no free slot (`NoSpace`).
+    /// Caller holds the table's lock.
+    pub fn mint_subtree(
+        &self,
+        owner_key: u32,
+        handle: CapHandle,
+        resource: u32,
+        rights: CapPerms,
+    ) -> Result<CapHandle, CapError> {
+        let (kind, perms, src_resource) = self.peek_raw(handle).ok_or(CapError::Stale)?;
+        if kind != ty::FILE || !crate::file_cap::is_tree_resource(src_resource) {
+            return Err(CapError::WrongKind);
+        }
+        if self.is_void(handle) {
+            return Err(CapError::Revoked);
+        }
+        if rights.bits() & !CapPerms::RW.bits() != 0 {
+            return Err(CapError::MissingPerms);
+        }
+        let sw = self.warrant_of(handle).ok_or(CapError::Stale)?;
+        let src_ref = azos_decision::warrant_ref(owner_key, handle.slot(), handle.generation());
+        let spec = DeriveSpec { rights: Some(rights), ..DeriveSpec::SAME };
+        let (granted, mut w) = derive_warrant(src_ref, perms, &sw, &spec)?;
+        // Canary `subtree-root-warrant-canary`: the minted handle is a root of
+        // its own, shedding the parent's caveats, deadline and revocation.
+        if cfg!(feature = "subtree-root-warrant-canary") {
+            w = Warrant::ROOT;
+        }
+        let (caveats, taken) = self.split_quota_for_copy(handle, w.caveats)?;
+        w.caveats = caveats;
+        let Some(h) = self.grant_warranted(kind, granted, resource, CapExt::NONE, w) else {
+            self.refund_quota_copy(handle, &taken);
+            return Err(CapError::NoSpace);
+        };
+        self.note_child(handle);
+        Ok(h)
+    }
+
     /// The warrant of the capability `handle` names, or `None` when the handle
     /// is stale. Lock-free, as [`ext_of`](Self::ext_of) is: the hot word is
     /// read before and after the warrant, and a slot's generation never

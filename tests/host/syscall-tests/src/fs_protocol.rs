@@ -12,7 +12,7 @@ use crate::dispatch::SyscallOut;
 use crate::invoke::sys_invoke;
 use azos_abi::cap::{ty, CapHandle, CapKind};
 use azos_abi::error::Status;
-use azos_abi::invoke::{op, op_class, op_kind, CLASSES, CLASS_NET, INVOKE_REGS, NODE_MMAP};
+use azos_abi::invoke::{op, op_class, op_kind, CLASSES, CLASS_NET, INVOKE_REGS, NODE_MMAP, NODE_SUBDIR};
 use azos_arch_api::PagePerms;
 use azos_devif::fs::{DirIdl, NodeIdl};
 use azos_sched::filter::SyscallFilter;
@@ -64,7 +64,9 @@ fn kernel_file_ops() -> BTreeSet<u16> {
 /// **The kernel's file ops and the protocol's are one table.** Every op the
 /// two interfaces declare is a `Node` op the kernel serves, and every `Node`
 /// op the kernel serves on a file handle is one of theirs, but for the socket
-/// class and the mapping of a file.
+/// class, the mapping of a file and the minting of a directory handle for a
+/// subdirectory (`NODE_SUBDIR`: a tree capability is the kernel's object, no
+/// filesystem server serves it).
 ///
 /// **Canary.** Delete the `NODE_TRUNCATEAT` arm of `node_op` in
 /// `crates/core/syscall/src/invoke.rs`: the protocol declares an op the
@@ -79,8 +81,8 @@ fn the_kernel_serves_exactly_the_file_protocols_ops() {
         assert_eq!(op_kind(*o), CapKind::Node as u8, "op {o:#x} is not a Node op");
     }
     let kernel: BTreeSet<u16> =
-        kernel_file_ops().into_iter().filter(|&o| op_class(o) != CLASS_NET && o != NODE_MMAP).collect();
-    assert!(!idl.contains(&NODE_MMAP));
+        kernel_file_ops().into_iter().filter(|&o| op_class(o) != CLASS_NET && o != NODE_MMAP && o != NODE_SUBDIR).collect();
+    assert!(!idl.contains(&NODE_MMAP) && !idl.contains(&NODE_SUBDIR));
     assert_eq!(kernel, idl, "the kernel's file ops and the file protocol's differ");
 }
 
