@@ -227,6 +227,9 @@ tests/host/drivers-tests/src/pcspk_tests.rs	3
 tests/host/drivers-tests/src/pwm_k1_tests.rs	23
 tests/host/drivers-tests/src/rtc.rs	16
 tests/host/drivers-tests/src/sensor_class_tests.rs	7
+tests/host/drivers-tests/src/spi_ctl_tests.rs	6
+tests/host/drivers-tests/src/spi_dw_tests.rs	7
+tests/host/drivers-tests/src/spi_pl022_tests.rs	9
 tests/host/drivers-tests/src/stop_hold_tests.rs	6
 tests/host/drivers-tests/src/virtio_proto_tests.rs	9
 tests/host/drivers-tests/src/virtio_rng_tests.rs	3
@@ -682,6 +685,7 @@ tests/host/topology-tests/src/subtree_policy.rs	2
 tests/host/topology-tests/src/topo_rows.rs	70
 tests/host/topology-tests/src/topo_rows_c.rs	20
 tests/host/topology-tests/src/usb_volume_grant.rs	2
+tests/host/tpm-tests/src/proto.rs	1
 tests/host/trace-tests/src/prof.rs	24
 tests/host/trap-tests/src/case_tests.rs	6
 tests/host/trap-tests/src/crashdump_tests.rs	4

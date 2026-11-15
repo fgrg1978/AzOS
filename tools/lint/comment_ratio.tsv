@@ -5,7 +5,7 @@
 # 150 per mille target; `--write` records a drop in the same commit.
 # crate	lines	doc	inner	plain	permille
 arch/aarch64	16962	3248	1244	1232	337
-arch/api	5548	1870	357	163	431
+arch/api	5547	1870	357	162	431
 arch/facade	97	23	18	17	598
 arch/riscv	10364	1803	824	801	331
 arch/x86_64	19850	3186	1372	985	279
@@ -65,9 +65,9 @@ crates/drivers	73	1	0	15	219
 crates/drivers/actuator	2123	473	163	247	416
 crates/drivers/api	1067	372	65	36	443
 crates/drivers/baro	296	43	12	9	216
-crates/drivers/base	1353	352	65	160	426
+crates/drivers/base	1337	342	65	159	423
 crates/drivers/block	10004	1537	539	752	283
-crates/drivers/bus	4948	815	230	274	267
+crates/drivers/bus	5853	934	298	267	256
 crates/drivers/buzzer	231	33	17	4	234
 crates/drivers/cam-ring	553	35	17	31	150
 crates/drivers/camera	183	21	18	34	399
@@ -100,7 +100,7 @@ crates/drivers/sensor	2066	346	56	197	290
 crates/drivers/soc	4525	472	503	109	240
 crates/drivers/sys	7735	1706	465	698	371
 crates/drivers/thermal	3079	590	485	72	373
-crates/drivers/tpm	1833	148	80	36	144
+crates/drivers/tpm	1856	155	80	36	146
 crates/drivers/usb	13755	1459	724	447	191
 crates/drivers/usb-hid	1486	89	59	51	134
 crates/drivers/virtio	10342	1578	275	752	252
@@ -113,7 +113,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	17731	3789	336	2255	360
 crates/net/tftp	878	197	73	113	436
-kernel	76649	8106	4058	8394	268
+kernel	76849	8126	4060	8398	268
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8540	1447	90	816	276
 userspace/bench/vssrv	45	3	16	2	467
