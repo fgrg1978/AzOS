@@ -185,6 +185,41 @@ impl ArchPlatform for X86_64 {
         r.gpr[crate::fork_regs::gpr::RSI] = arg1;
     }
 
+    /// `rsp`, the FS base, and the `(0, stack, arg)` a native entry is
+    /// promised in `rdi`, `rsi`, `rdx`. A native entry is a System V function
+    /// entered as if called: `rsp + 8` is the 16-byte-aligned `stack` (the
+    /// slot below it stands for a return address the `-> !` entry never
+    /// uses). A Linux clone resumes after its `syscall` on `stack` itself.
+    #[inline(always)]
+    fn fork_regs_thread_start(&self, r: &mut crate::fork_regs::TaskForkRegs, stack: u64, tls: Option<u64>, arg: Option<u64>) {
+        use crate::fork_regs::gpr;
+        r.rsp = stack;
+        if let Some(t) = tls {
+            r.fs_base = t;
+        }
+        if let Some(a) = arg {
+            r.rsp = stack - 8;
+            r.gpr[gpr::RSI] = stack;
+            r.gpr[gpr::RDX] = a;
+        }
+    }
+
+    const TASK_ENTRY_SP_BIAS: usize = 8;
+    const KERNEL_BELOW_USER_CEILING: bool = false;
+    const USER_FRAME_TAG_OFF: isize = 0;
+
+    /// The kernel's PML4 word (PCID 0), so a kernel task does not keep the
+    /// last user root live in CR3 (published, that root could never be torn
+    /// down: `root_holders` would refuse it while this CPU names it); 0
+    /// before the kernel table exists (`context_switch.S` keeps the live root).
+    #[inline]
+    fn kernel_task_root(&self, kernel_pt: usize) -> u64 {
+        if kernel_pt == 0 {
+            return 0;
+        }
+        self.user_root_word(kernel_pt, 0) as u64
+    }
+
     /// The FS base. Ring 3 cannot write it (FSGSBASE is not enabled), only
     /// zero it with a selector load.
     const THREAD_POINTER: ThreadPointer = ThreadPointer::KernelWritten;

@@ -7,6 +7,18 @@
 use crate::api_impl::Aarch64;
 use azos_arch_api::{ArchPlatform, Mmu, ThreadPointer};
 
+/// The device-only low-half root `context_switch.S` installs for a task with
+/// no user table, published by the kernel's boot (`kernel/src/entry/aarch64/mod.rs`);
+/// 0 until then.
+#[inline]
+fn kernel_ttbr0() -> u64 {
+    unsafe extern "C" {
+        static AARCH64_KERNEL_TTBR0: core::sync::atomic::AtomicU64;
+    }
+    // SAFETY: a static the kernel defines, read-only here.
+    unsafe { AARCH64_KERNEL_TTBR0.load(core::sync::atomic::Ordering::Acquire) }
+}
+
 impl ArchPlatform for Aarch64 {
     const KERNEL_PHYS_TO_VIRT_OFFSET: usize = crate::mmu::KERNEL_VA_OFFSET as usize;
     const KERNEL_IMAGE_OFFSET: usize = Self::KERNEL_PHYS_TO_VIRT_OFFSET;
@@ -218,6 +230,54 @@ impl ArchPlatform for Aarch64 {
     fn fork_regs_spawn_start(&self, r: &mut crate::fork_regs::ForkRegs, user_sp: u64, arg1: u64) {
         r.sp_el0 = user_sp;
         r.gpr[1] = arg1;
+    }
+
+    /// `SP_EL0`, `TPIDR_EL0` and the third argument `x2`.
+    #[inline(always)]
+    fn fork_regs_thread_start(&self, r: &mut crate::fork_regs::ForkRegs, stack: u64, tls: Option<u64>, arg: Option<u64>) {
+        r.sp_el0 = stack;
+        if let Some(t) = tls {
+            r.tpidr_el0 = t;
+        }
+        if let Some(a) = arg {
+            r.gpr[2] = a;
+        }
+    }
+
+    /// The sentinel: `context_switch.S` resolves 0 to `AARCH64_KERNEL_TTBR0`.
+    #[inline(always)]
+    fn kernel_task_root(&self, _kernel_pt: usize) -> u64 {
+        0
+    }
+
+    const TASK_ENTRY_SP_BIAS: usize = 0;
+    const KERNEL_BELOW_USER_CEILING: bool = false;
+    const USER_FRAME_TAG_OFF: isize = 0;
+
+    #[inline]
+    fn exit_root_published(&self) -> Option<usize> {
+        match kernel_ttbr0() {
+            0 => None,
+            root => Some(root as usize),
+        }
+    }
+
+    /// The device-only low-half root, published for the shootdown record and
+    /// installed with this CPU's stale entries flushed. Unlike
+    /// `install_user_root_local`, no generation mark: the next user switch
+    /// flushes.
+    #[inline]
+    fn leave_user_root_local(&self, _word: usize, published: usize) {
+        if published != 0 {
+            // percpu-hint: the arch contract: called on the exit path with interrupts off
+            crate::tlb::publish(crate::cpu::hart_id(), published);
+            crate::sysregs::install_ttbr0_flush_local(published);
+        }
+    }
+
+    #[inline]
+    fn kernel_root_live(&self) -> usize {
+        crate::sysregs::read_ttbr1_el1() as usize & !0xFFF
     }
 
     /// `TPIDR_EL0`: EL0 writes it without a call (relibc's `activate_tls`,

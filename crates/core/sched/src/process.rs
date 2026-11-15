@@ -1186,49 +1186,10 @@ fn finish_user_space(user_pt: usize, e_entry: u64, brk_va: usize, mut frames: u3
 
 // ── SRET to user mode ─────────────────────────────────────────────────────────
 
-/// Publish `satp` as this hart's translation root (`tlb::AZOS_HART_SATP`)
-/// before an `sret_to_user*` installs it. Both used to write `satp` without
-/// publishing, so a forked child ran ring 3 on a hart whose record still
-/// named the kernel root: a shootdown of the child's table skipped that hart,
-/// and the free-time check (`Mmu::root_holders`) could not see it either.
-///
-/// Interrupts go off first, and the asm that follows keeps them off until the
-/// `sret`: published but not yet installed, a switch away from this task
-/// compares the incoming root with the LIVE `satp`, skips when they match
-/// (idle after a kernel task), and would leave this hart publishing a root it
-/// never ran — a table the free check then refuses to release.
+/// The tag slot of a user trap frame ([`ArchPlatform::user_frame_tag`]), for
+/// the `tag_off` asm operands below.
 #[cfg(target_arch = "riscv64")]
-#[inline(always)]
-fn publish_user_root(satp: usize) {
-    use azos_arch::cpu;
-    cpu::write_sstatus(cpu::read_sstatus() & !cpu::SSTATUS_SIE);
-    azos_arch::tlb::publish(azos_arch::Cpu::hart_id(&ARCH), satp);
-}
-
-/// Chain E commit 8 (Kconfig `SYSCALL_LEAN_ENTRY`): the tag word of the
-/// current task's U-mode trap frames. Every trap from U-mode builds its frame
-/// at `sscratch - size_of::<TrapFrame>()`, the same address each time (the
-/// entries below and `trap_return` all set `sscratch` to that frame's top),
-/// and no trap writes its `regs[0]` slot, so writing the tag there once, at
-/// the first entry, tags them all. A native task's syscall then takes
-/// `trap_entry.S`'s lean path; a Linux task's frame says "full save", the
-/// Linux ABI preserving every register. A task's ABI is fixed at its slot's
-/// creation, so the tag never changes under it.
-#[cfg(target_arch = "riscv64")]
-#[inline(always)]
-fn user_frame_tag() -> u64 {
-    if crate::scheduler::current_is_foreign() {
-        azos_arch::trap::FRAME_TAG_FULL
-    } else {
-        azos_arch::trap::FRAME_TAG_NATIVE
-    }
-}
-
-/// Where [`user_frame_tag`] goes, relative to the `sscratch` the first entry
-/// sets: the frame's `regs[0]`.
-#[cfg(target_arch = "riscv64")]
-const USER_FRAME_TAG_OFF: isize = core::mem::offset_of!(azos_arch::trap::TrapFrame, regs) as isize
-    - core::mem::size_of::<azos_arch::trap::TrapFrame>() as isize;
+const USER_FRAME_TAG_OFF: isize = <azos_arch::ArchImpl as ArchPlatform>::USER_FRAME_TAG_OFF;
 
 /// Switch from kernel S-mode to user U-mode.  Never returns.
 ///
@@ -1239,8 +1200,8 @@ const USER_FRAME_TAG_OFF: isize = core::mem::offset_of!(azos_arch::trap::TrapFra
 /// Caller must guarantee `entry` and `user_sp` are valid user-space addresses.
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize) -> ! {
-    let tag = user_frame_tag();
-    publish_user_root(satp);
+    let tag = ARCH.user_frame_tag(crate::scheduler::current_is_foreign());
+    ARCH.user_entry_prepare(satp);
     let sspie: usize = 1 << 5; // SPIE bit — interrupts enabled in U-mode
     core::arch::asm!(
         // `sstatus` first: it clears SIE, and an interrupt taken after `sepc`
@@ -1255,7 +1216,7 @@ pub unsafe fn sret_to_user(entry: usize, user_sp: usize, satp: usize) -> ! {
         "csrw  sscratch, sp",       // sscratch = kernel SP (for re-entry)
         // Chain E commit 8: the tag of every U-mode trap frame this task
         // will have (they all sit at sscratch - frame size): see
-        // `user_frame_tag`. Below sp, dead stack, interrupts off.
+        // `ArchPlatform::user_frame_tag`. Below sp, dead stack, interrupts off.
         "sd    {tag}, {tag_off}(sp)",
         "csrw  satp, {satp}",       // switch page table
         "sfence.vma zero, zero",
@@ -1373,8 +1334,8 @@ pub unsafe fn sret_to_user(_entry: usize, _user_sp: usize, _satp: usize) -> ! {
 /// describe the same, fully-published child context.
 #[cfg(target_arch = "riscv64")]
 pub unsafe fn sret_to_user_forked(entry: usize, satp: usize, regs: &crate::task::UserRegs) -> ! {
-    let tag = user_frame_tag();
-    publish_user_root(satp);
+    let tag = ARCH.user_frame_tag(crate::scheduler::current_is_foreign());
+    ARCH.user_entry_prepare(satp);
     let sspie: usize = 1 << 5; // SPIE — interrupts enabled in U-mode, SPP=0
     let base = regs.as_ptr();
     core::arch::asm!(
@@ -1535,7 +1496,7 @@ pub unsafe fn sret_to_user_forked(_entry: usize, _satp: usize, _regs: &crate::ta
 /// K1 (riscv64 with RAM at 0) is the one layout with kernel memory below the
 /// ceiling (see [`USER_STACK_TOP`]); it keeps the old, unchecked behaviour,
 /// which is no worse than it was.
-const KERNEL_CTX_FLOOR: usize = kernel_ctx::floor(RAM_BASE, USER_STACK_TOP, cfg!(target_arch = "riscv64"));
+const KERNEL_CTX_FLOOR: usize = kernel_ctx::floor(RAM_BASE, USER_STACK_TOP, <azos_arch::ArchImpl as ArchPlatform>::KERNEL_BELOW_USER_CEILING);
 
 /// The pure half of the rule (floor and test), in its own file so the host
 /// tests (`tests/host/sched-wake-tests`) compile it as it is.
@@ -2564,50 +2525,7 @@ pub fn thread_create_impl(
     // zeroed, the FP file clean. Gate canary `thread-regs-canary` leaves it
     // out (the argument then reads 0 on aarch64).
     let arg = if cfg!(feature = "thread-regs-canary") { None } else { arg };
-    #[cfg(target_arch = "riscv64")]
-    {
-        r[2] = stack;
-        if let Some(t) = tls {
-            r[4] = t;
-        }
-        if let Some(a) = arg {
-            r[12] = a;
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    {
-        r.sp_el0 = stack;
-        if let Some(t) = tls {
-            r.tpidr_el0 = t;
-        }
-        if let Some(a) = arg {
-            r.gpr[2] = a;
-        }
-    }
-    // x86_64: like aarch64, the native call arrives with no snapshot (the
-    // trap path builds one only for fork and clone), so the stack, the
-    // thread pointer (FS base) and the `(0, stack, arg)` the entry is
-    // promised (rdi, rsi, rdx) are written here; everything else starts
-    // zeroed. Without them the thread entered ring 3 with rsp = 0. A native
-    // entry is a System V function entered as if called: rsp + 8 is the
-    // 16-byte-aligned `stack` (the slot below it stands for a return
-    // address the `-> !` entry never uses). A Linux clone resumes after its
-    // `syscall` on `stack` itself, as Linux does.
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    {
-        use azos_arch::fork_regs::gpr;
-        r.rsp = stack;
-        if let Some(t) = tls {
-            r.fs_base = t;
-        }
-        if let Some(a) = arg {
-            r.rsp = stack - 8;
-            r.gpr[gpr::RSI] = stack;
-            r.gpr[gpr::RDX] = a;
-        }
-    }
-    #[cfg(not(any(target_arch = "riscv64", all(any(target_arch = "aarch64", target_arch = "x86_64"), target_os = "none"))))]
-    let _ = (&mut r, tls);
+    ARCH.fork_regs_thread_start(&mut r, stack, tls, arg);
     if !crate::scheduler::set_task_fork_ctx(child_idx, child, entry, stack, satp, &r) {
         return AGAIN;
     }

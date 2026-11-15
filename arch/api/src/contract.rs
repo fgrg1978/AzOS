@@ -231,6 +231,50 @@ pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
     /// windows, page by page, and no kernel entries are merged into it.
     const KERNEL_ROOT_SEPARATE: bool;
 
+    /// Bytes below the aligned end of its stack slice that a kernel task
+    /// enters: x86_64's SysV entry has `rsp` 8 mod 16, as after a `call`.
+    const TASK_ENTRY_SP_BIAS: usize;
+
+    /// Kernel memory can sit below the user ceiling: riscv64 with RAM at 0
+    /// (K1), whose identity map owns the low addresses a user image would use.
+    const KERNEL_BELOW_USER_CEILING: bool;
+
+    /// The root word of a kernel task (`task_satp` with no user table), from
+    /// the kernel's page table `kernel_pt` (0 before it exists). aarch64: 0,
+    /// the sentinel the switch resolves ([`Self::KERNEL_ROOT_SEPARATE`]).
+    fn kernel_task_root(&self, kernel_pt: usize) -> u64;
+
+    /// The root boot publishes late for a CPU to leave a dying user table
+    /// for (aarch64's device-only low-half root): `None` while unpublished,
+    /// and the exit then leaves both tables to the reuse fallback. `Some(0)`
+    /// where there is none to wait for.
+    fn exit_root_published(&self) -> Option<usize> { Some(0) }
+
+    /// Move this CPU off its user root before that table is torn down: onto
+    /// `word`, the kernel task root, as [`Self::install_user_root_local`]
+    /// does; aarch64 onto `published` ([`Self::exit_root_published`]) with no
+    /// generation mark, and not at all while that is 0.
+    fn leave_user_root_local(&self, word: usize, _published: usize) { self.install_user_root_local(word) }
+
+    /// The root the CPU translates the kernel half through now (aarch64
+    /// `TTBR1_EL1`); 0 where it is in the user roots.
+    fn kernel_root_live(&self) -> usize { 0 }
+
+    /// Before a task's first entry to user mode with root `word`: riscv64
+    /// masks `sstatus.SIE` and publishes `word`, so the install the entry
+    /// asm does next is one step with nothing between. A no-op elsewhere.
+    fn user_entry_prepare(&self, _word: usize) {}
+
+    /// The tag the riscv64 lean trap entry (Kconfig `SYSCALL_LEAN_ENTRY`)
+    /// reads in the `regs[0]` slot of a user trap frame: "full save" for a
+    /// task whose ABI preserves every register (`foreign`), else the lean
+    /// path. 0 where there is none.
+    fn user_frame_tag(&self, _foreign: bool) -> u64 { 0 }
+
+    /// Where [`Self::user_frame_tag`]'s word goes, in bytes from the kernel
+    /// stack pointer the first entry sets (riscv64 `sscratch`).
+    const USER_FRAME_TAG_OFF: isize;
+
     /// The callee-saved integer registers a task's switch context keeps
     /// between its `sp` and `pc` words (`azos_sched::task::TaskContext`):
     /// riscv64 `s0..s11`, aarch64 `x19..x29`, x86_64 `rbx`, `rbp`,
@@ -250,6 +294,12 @@ pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
     /// A spawned image's start in `r`: its stack pointer and, in the second
     /// argument register, `arg1`.
     fn fork_regs_spawn_start(&self, r: &mut Self::ForkRegs, user_sp: u64, arg1: u64);
+
+    /// A new thread's first user register file in `r`: its `stack`, the
+    /// thread pointer `tls` when given (`None` keeps `r`'s), and `arg`, when
+    /// given, in the third argument register. x86_64 enters a native thread
+    /// as if called: with `arg`, `rsp` is `stack - 8` and `rsi` holds `stack`.
+    fn fork_regs_thread_start(&self, r: &mut Self::ForkRegs, stack: u64, tls: Option<u64>, arg: Option<u64>);
 
     /// Where a task's user thread pointer lives, which decides how the
     /// scheduler keeps one per task (`azos_sched::fp`).

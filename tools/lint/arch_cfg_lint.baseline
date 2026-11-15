@@ -21,8 +21,6 @@
 1	crates/core/irq/src/chip/x86_64.rs
 17	crates/core/irq/src/irqchip.rs
 16	crates/core/irq/src/user_irq.rs
-5	crates/core/sched/src/process.rs
-3	crates/core/sched/src/scheduler/lifecycle.rs
 3	crates/core/sched/src/smp.rs
 4	crates/drivers/base/src/platform.rs
 4	crates/drivers/virtio/src/virtio/pci.rs

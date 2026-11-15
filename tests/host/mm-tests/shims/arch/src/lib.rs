@@ -107,6 +107,19 @@ impl azos_arch_api::ArchPlatform for Arch {
         r[2] = user_sp;
         r[11] = arg1;
     }
+    fn fork_regs_thread_start(&self, r: &mut [u64; 32], stack: u64, tls: Option<u64>, arg: Option<u64>) {
+        r[2] = stack;
+        if let Some(t) = tls {
+            r[4] = t;
+        }
+        if let Some(a) = arg {
+            r[12] = a;
+        }
+    }
+    fn kernel_task_root(&self, _kernel_pt: usize) -> u64 { 0 }
+    const TASK_ENTRY_SP_BIAS: usize = 0;
+    const KERNEL_BELOW_USER_CEILING: bool = false;
+    const USER_FRAME_TAG_OFF: isize = 0;
     // No thread pointer to switch: the host runs no task.
     const THREAD_POINTER: azos_arch_api::ThreadPointer = azos_arch_api::ThreadPointer::InFrame;
     fn user_tp_read(&self) -> u64 { 0 }

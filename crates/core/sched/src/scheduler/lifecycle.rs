@@ -7,6 +7,7 @@
 
 use super::*;
 pub use azos_abi::ushell::StopReason;
+use azos_arch::ArchPlatform;
 
 // ---- Public API ----
 
@@ -392,61 +393,33 @@ pub fn try_task_create_affinity(
 }
 
 /// The address-space value (`Task::task_satp`) of a task that has no user
-/// address space: the kernel's own root.
+/// address space: the kernel's own root (`ArchPlatform::kernel_task_root`),
+/// the value every boot-created kernel task already carries, so
+/// `context_switch.S`'s "same root, skip the switch" test keeps working
+/// between kernel tasks.
 ///
-/// **riscv64**: the `satp` word `vmm::enable_paging` installed
-/// (`switch_kernel_pt` = `make_satp(kernel_pagetable(), 0)`), i.e. the value
-/// every boot-created kernel task already carries, so `context_switch.S`'s
-/// "same satp, skip the switch" test keeps working between kernel tasks.
-/// Cached: `kernel_pagetable()` takes a lock, and this runs under `POOL_LOCK`
-/// on every task creation. With no kernel root built (before
-/// `vmm::init`) it is the live `satp`, what the creator's read gave before.
-///
-/// **aarch64**: `0`, the sentinel `context_switch.S` resolves to
-/// `AARCH64_KERNEL_TTBR0` (the device-only low-half root); the kernel itself
-/// lives in `TTBR1_EL1`.
-///
-/// **x86_64**: the CR3 word of the kernel's PML4 (PCID 0), cached as on
-/// riscv64; 0 before `vmm::init` (`context_switch.S` keeps the live root).
+/// Cached once the kernel table exists: `kernel_pagetable()` takes a lock,
+/// and this runs under `POOL_LOCK` on every task creation. Before
+/// `vmm::init` it is the ISA's answer for no table, and not cached. Where
+/// the kernel root is separate ([`ArchPlatform::KERNEL_ROOT_SEPARATE`]) it
+/// is the 0 sentinel with no lookup.
 #[inline]
 pub fn kernel_task_satp() -> u64 {
-    #[cfg(target_arch = "riscv64")]
-    {
-        static KERNEL_SATP: core::sync::atomic::AtomicU64 =
-            core::sync::atomic::AtomicU64::new(0);
-        let cached = KERNEL_SATP.load(Ordering::Relaxed);
-        if cached != 0 {
-            return cached;
-        }
-        let kpt = azos_mm::vmm::kernel_pagetable();
-        if kpt == 0 {
-            return azos_arch::cpu::read_satp() as u64;
-        }
-        let satp = azos_arch::mmu::make_satp(kpt, 0) as u64;
-        KERNEL_SATP.store(satp, Ordering::Relaxed);
-        satp
+    // aarch64: the sentinel, with no table to look up.
+    if <azos_arch::ArchImpl as ArchPlatform>::KERNEL_ROOT_SEPARATE {
+        return 0;
     }
-    // x86_64: the kernel's PML4 word, so a kernel task does not keep the
-    // last user root live in CR3 (published, that root could never be torn
-    // down: `root_holders` would refuse it while this CPU names it).
-    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-    {
-        use azos_arch::ArchPlatform;
-        static KERNEL_CR3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-        let cached = KERNEL_CR3.load(Ordering::Relaxed);
-        if cached != 0 {
-            return cached;
-        }
-        let kpt = azos_mm::vmm::kernel_pagetable();
-        if kpt == 0 {
-            return 0;
-        }
-        let w = azos_arch::ARCH.user_root_word(kpt, 0) as u64;
-        KERNEL_CR3.store(w, Ordering::Relaxed);
-        w
+    static KERNEL_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let cached = KERNEL_ROOT.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
     }
-    #[cfg(not(any(target_arch = "riscv64", all(target_arch = "x86_64", target_os = "none"))))]
-    { 0 }
+    let kpt = azos_mm::vmm::kernel_pagetable();
+    let root = azos_arch::ARCH.kernel_task_root(kpt);
+    if kpt != 0 {
+        KERNEL_ROOT.store(root, Ordering::Relaxed);
+    }
+    root
 }
 
 /// Create a task with its security and scheduling identity already installed.
@@ -672,11 +645,7 @@ pub fn try_task_create_init(
 
                     // Stack grows down; top is the (ABI-aligned) end of the slice.
                     let stack_top = task_stack_top(idx);
-                    // x86_64: `context_switch` jumps to the entry, which the
-                    // SysV ABI enters with RSP = 8 mod 16, as after a `call`.
-                    // arch-only: the other ISAs enter at the slice's aligned end.
-                    #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-                    let stack_top = stack_top - 8;
+                    let stack_top = stack_top - <azos_arch::ArchImpl as ArchPlatform>::TASK_ENTRY_SP_BIAS;
 
                     let entry_addr = task_entry_wrapper as *const () as usize as CtxReg;
                     let target_cpu = pick_target_cpu(affinity, priority, idx);
@@ -1047,21 +1016,11 @@ unsafe fn release_address_space_at_exit(idx: usize) {
         return; // a kernel task: nothing to release, nothing to switch
     }
 
-    // arch-only: aarch64's device-only low-half root (TTBR0); riscv64 and an
-    // x86_64 port keep the kernel in every user table and switch to the
-    // kernel task's own root below.
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    let kernel_root = {
-        unsafe extern "C" {
-            // `kernel/src/entry/aarch64/mod.rs`: the device-only low-half root
-            // `context_switch.S` installs for `task_satp == 0`.
-            static AARCH64_KERNEL_TTBR0: core::sync::atomic::AtomicU64;
-        }
-        let root = unsafe { AARCH64_KERNEL_TTBR0.load(Ordering::Acquire) };
-        if root == 0 {
-            return; // not published: leave both tables to the reuse fallback
-        }
-        root
+    // Where the kernel root is published late (aarch64's device-only
+    // low-half root), a task that left before it keeps both tables for the
+    // reuse fallback.
+    let Some(kernel_root) = azos_arch::ARCH.exit_root_published() else {
+        return;
     };
 
     // Step 1.
@@ -1081,19 +1040,10 @@ unsafe fn release_address_space_at_exit(idx: usize) {
 
     // Step 2. `exit-satp-canary` (gate canary) skips it: the teardown then
     // finds this hart still on the table and must refuse it (see step 3).
-    #[cfg(all(target_arch = "riscv64", not(feature = "exit-satp-canary")))]
-    azos_arch::cpu::write_satp(task.task_satp as usize);
-    #[cfg(all(target_arch = "aarch64", target_os = "none", not(feature = "exit-satp-canary")))]
-    {
-        azos_arch::tlb::publish(azos_arch::cpu::hart_id(), kernel_root as usize);
-        azos_arch::sysregs::install_ttbr0_flush_local(kernel_root as usize);
-    }
-    #[cfg(all(target_arch = "aarch64", target_os = "none", feature = "exit-satp-canary"))]
+    #[cfg(not(feature = "exit-satp-canary"))]
+    azos_arch::ARCH.leave_user_root_local(task.task_satp as usize, kernel_root);
+    #[cfg(feature = "exit-satp-canary")]
     let _ = kernel_root;
-    // Any other ISA (the x86_64 skeleton): the contract's local root install
-    // (riscv64's arm above is that same call: `write_satp`).
-    #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64")), not(feature = "exit-satp-canary")))]
-    azos_arch::ArchPlatform::install_user_root_local(&azos_arch::ARCH, task.task_satp as usize);
 
     // Step 3.
     EXIT_TEARDOWNS.fetch_add(1, Ordering::Relaxed);
@@ -1450,29 +1400,13 @@ unsafe fn member_exit(idx: usize, tid: u32, lead: u32, code: i32) -> ! {
     // (K-C22(B)).
     {
         let task = task_mut(idx);
-        // arch-only: aarch64's device-only low-half root (see
-        // release_address_space_at_exit).
-        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-        let kernel_root = {
-            unsafe extern "C" {
-                static AARCH64_KERNEL_TTBR0: core::sync::atomic::AtomicU64;
-            }
-            unsafe { AARCH64_KERNEL_TTBR0.load(Ordering::Acquire) }
-        };
         task.task_satp = kernel_task_satp();
+        let kernel_root = azos_arch::ARCH.exit_root_published().unwrap_or(0);
         task.aspace.set(None);
         task.user_brk = 0;
         task.user_mmap_low = 0;
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        #[cfg(target_arch = "riscv64")]
-        azos_arch::cpu::write_satp(task.task_satp as usize);
-        #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-        if kernel_root != 0 {
-            azos_arch::tlb::publish(azos_arch::cpu::hart_id(), kernel_root as usize);
-            azos_arch::sysregs::install_ttbr0_flush_local(kernel_root as usize);
-        }
-        #[cfg(all(target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64"))))]
-        azos_arch::ArchPlatform::install_user_root_local(&azos_arch::ARCH, task.task_satp as usize);
+        azos_arch::ARCH.leave_user_root_local(task.task_satp as usize, kernel_root);
     }
     // D2: out of the domain BEFORE the leader can learn it is alone, so its
     // exit finds the domain unshared and takes the capability table with it.
@@ -3660,9 +3594,8 @@ pub(super) unsafe fn reap_zombie_on_switch(old_idx: usize) {
     // still fires reliably without needing every secondary to
     // also run the alias setup (out of scope for this wave — see
     // `enable_ttbr1_alias`'s own doc).
-    // arch-only: the TTBR1 split proof; no other ISA splits its tables so.
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    if crate::smp::current_cpu_id() == 0 {
+    // Only where the kernel has a root of its own to prove still installed.
+    if <azos_arch::ArchImpl as ArchPlatform>::KERNEL_ROOT_SEPARATE && crate::smp::current_cpu_id() == 0 {
         static CHECKED: AtomicBool = AtomicBool::new(false);
         if !CHECKED.swap(true, Ordering::AcqRel) {
             // What this asserts changed when the kernel moved into the
@@ -3674,7 +3607,7 @@ pub(super) unsafe fn reap_zombie_on_switch(old_idx: usize) {
             // would now fail on a correct kernel.
             let kpt = azos_mm::vmm::kernel_pagetable();
             if kpt != 0 {
-                let now = azos_arch::sysregs::read_ttbr1_el1() as usize & !0xFFF;
+                let now = azos_arch::ARCH.kernel_root_live();
                 if now == kpt {
                     azos_drv_sys::kprintln!(
                         "[AARCH64-TTBR1-POST] after a user task's own TTBR0_EL1 \

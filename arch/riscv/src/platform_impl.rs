@@ -208,6 +208,56 @@ impl ArchPlatform for Riscv64 {
         r[11] = arg1;
     }
 
+    /// `sp` (`x2`), `tp` (`x4`) and the third argument `a2` (`x12`).
+    #[inline(always)]
+    fn fork_regs_thread_start(&self, r: &mut [u64; 32], stack: u64, tls: Option<u64>, arg: Option<u64>) {
+        r[2] = stack;
+        if let Some(t) = tls {
+            r[4] = t;
+        }
+        if let Some(a) = arg {
+            r[12] = a;
+        }
+    }
+
+    const TASK_ENTRY_SP_BIAS: usize = 0;
+    const KERNEL_BELOW_USER_CEILING: bool = true;
+
+    /// The kernel table's `satp` (ASID 0); the live `satp` until it exists.
+    #[inline]
+    fn kernel_task_root(&self, kernel_pt: usize) -> u64 {
+        if kernel_pt == 0 {
+            return crate::cpu::read_satp() as u64;
+        }
+        crate::mmu::make_satp(kernel_pt, 0) as u64
+    }
+
+    /// Interrupts off first, then the root published: the asm that follows
+    /// keeps them off until the `sret`. Published but not yet installed, a
+    /// switch away from this task would skip the install (idle after a kernel
+    /// task compares equal to the live `satp`) and leave this hart naming a
+    /// root it never ran.
+    #[inline(always)]
+    fn user_entry_prepare(&self, word: usize) {
+        crate::cpu::write_sstatus(crate::cpu::read_sstatus() & !crate::cpu::SSTATUS_SIE);
+        // percpu-hint: SIE was cleared on the line above, so the id cannot go stale
+        crate::tlb::publish(crate::cpu::hart_id(), word);
+    }
+
+    /// Every trap from U-mode builds its frame at the same address
+    /// (`sscratch` less the frame size) and none writes its `regs[0]`, so the
+    /// tag written there once, at the first entry, tags them all; a task's ABI
+    /// is fixed at its slot's creation.
+    #[inline(always)]
+    fn user_frame_tag(&self, foreign: bool) -> u64 {
+        if foreign { crate::trap::FRAME_TAG_FULL } else { crate::trap::FRAME_TAG_NATIVE }
+    }
+
+    /// The frame's `regs[0]`, relative to the `sscratch` the first entry sets
+    /// (the frame's top).
+    const USER_FRAME_TAG_OFF: isize = core::mem::offset_of!(crate::trap::TrapFrame, regs) as isize
+        - core::mem::size_of::<crate::trap::TrapFrame>() as isize;
+
     /// `tp` is a general register: every trap frame saves it and every
     /// syscall preserves it (`azos_abi::syscall_nr`).
     const THREAD_POINTER: ThreadPointer = ThreadPointer::InFrame;
