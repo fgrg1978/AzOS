@@ -20,7 +20,10 @@
 //! * `context_switch` (`asm/context_switch.S`) reads `AARCH64_FP_LIVE` for
 //!   this hart before anything else: if a user state is live it is saved
 //!   into that area (not saved at all when the outgoing slot was already
-//!   freed), the entry is cleared and `FPEN` goes back to `0b01`.
+//!   freed), the registers are zeroed (EL0 only traps on the next FP
+//!   instruction, and a core that speculates past the trap could read the
+//!   previous task's values: LazyFP), the entry is cleared and `FPEN` goes
+//!   back to `0b01`.
 //!
 //! A task that never executes an FP instruction never takes the trap and
 //! never has anything saved. Invariant, per hart: `FPEN == 0b11` if and
@@ -110,13 +113,15 @@ pub fn first_use() -> bool {
 /// Cryptographic Extension path, `azos_arch::ext::sha2_ce`). IRQs are masked
 /// for the call. A user state live on this hart is saved into its area first
 /// and EL0 FP goes back to trapping, so that task's next FP instruction
-/// reloads it ([`first_use`]): the kernel's values never reach ring 3, and
-/// the user's never get lost. Keep `f` short; the caller bounds its work.
+/// reloads it ([`first_use`]): the kernel's values never reach ring 3 (they are zeroed before EL0 can
+/// speculate on them), and the user's never get lost. Keep `f` short; the caller bounds its work.
 pub fn with_kernel_simd<R>(f: impl FnOnce() -> R) -> R {
     let _m = IrqMask::new();
     // SAFETY: IRQs masked.
     unsafe { USER_FP.release(&ARCH, hart(), true) };
-    f()
+    let r = f();
+    ARCH.fp_scrub();
+    r
 }
 
 /// `fork()`: the calling task's current user FP state, for the child.
