@@ -15236,6 +15236,11 @@ host_job subdir_host_canary_row "fs: subdirectory warrant root canary" y subtree
 host_job subdir_host_canary_row "fs: minted tree under /fat/PKG canary" y minted-pkg-write-canary a_minted_tree_never_writes_the_installers_subtree
 host_job subdir_host_canary_row "fs: seeded directory lent canary" y lend-seeded-dir-canary a_directory_a_row_granted_is_not_lent
 host_job subdir_host_canary_row "fs: subdirectory asked beneath the root canary" y beneath-root-canary a_subdirectory_is_minted_and_opens_beneath_itself
+host_job subdir_host_canary_row "fs: minted tree never freed canary" y minted-tree-never-freed-canary a_full_table_of_minted_trees_frees_a_slot_when_its_last_handle_closes
+host_job subdir_host_canary_row "fs: directory lent to any row canary" y lend-without-row-optin-canary a_directory_is_lent_only_to_a_row_that_declares_it
+host_job host_canary_row "topology: receives_dir skipped canary" topology-tests receives-dir-skipped-canary receives_dir_parses_in_format_8_per_row_and_grants_nothing
+host_job host_canary_row "sh: jail writable by default canary" sh-tests jail-writable-canary a_jail_is_read_only_unless_asked_otherwise
+host_job host_canary_row "libsys: lent directory ignored as root canary" libsys-tests startup-dir-ignored-canary a_lent_directory_is_the_root
 host_job host_canary_row "roles: dir role word unknown canary" abi-tests role-dir-unknown-canary a_dir_role_carries_one_directory_and_no_delegation
 # canary-tls12: a client asked for TLS 1.3 only speaks 1.2 to a server that has no 1.3.
 host_job host_canary_row "tls: 1.3 only canary" tls-tests canary-tls12 a_client_limited_to_tls13_refuses_a_tls12_only_server
