@@ -154,7 +154,7 @@ pub(crate) fn sys_invoke(
             desc.version = MSG_VERSION;
             desc.n_words = c.nrep as u8;
             desc.words[..c.nrep].copy_from_slice(&c.rep[..c.nrep]);
-            if azos_sched::UserPtr::<MsgDesc>::new(a2).write(&desc).is_err() {
+            if azos_sched::UserPtr::<MsgDesc>::new(a2).write_prefix(&desc, MsgDesc::write_back_len(declared)).is_err() {
                 return Status::Fault.to_syscall_ret();
             }
         }
