@@ -26,7 +26,7 @@ use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_MOVE, MSG_VERSION};
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY};
 use azos_caps::cap::targets::Shm;
 use azos_caps::cap::CapPerms;
-use azos_ipc::cap_store;
+use azos_caps::cap_store;
 use azos_syscall::SyscallOut;
 
 const PRIO: u32 = 12;
