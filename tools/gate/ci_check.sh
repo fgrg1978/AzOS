@@ -13177,6 +13177,7 @@ lease_off_row() { # <label>
 host_job lease_off_row "effect lease: build with it off"
 host_job host_canary_row "effect gate: stop fence canary" actuation-tests effect-wmb-canary a_safe_op_runs_after_the_gate_fenced_its_record
 host_job host_canary_row "esc: halt rule canary" behavior-tests esc-halt-canary a_halted_throttle_is_zero_and_the_envelope_caps_the_rest
+host_job host_canary_row "esc: arm follows flight canary" behavior-tests esc-arm-unconditional-canary arm_under_latch_is_refused
 host_job host_canary_row "esc: record step canary" behavior-tests esc-record-canary a_move_past_the_record_step_is_recorded_and_a_flutter_is_not
 host_job host_canary_row "motor: drivetrain half canary" syscall-tests drivetrain-half-canary a_stop_half_is_applied_when_its_partner_is_refused
 host_job host_canary_row "engine: refusal passes as a class canary" behavior-tests infer-refusal-canary a_refusal_is_never_a_class

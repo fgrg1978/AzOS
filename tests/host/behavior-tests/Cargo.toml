@@ -51,6 +51,8 @@ geofence-latch-only-canary = []
 esc-wheel-channel-canary = []
 # esc_rule.rs: the ESC clamp ignores the halt rule.
 esc-halt-canary = []
+# esc_rule.rs: the ESCs arm even when the flight controller refused the arm.
+esc-arm-unconditional-canary = []
 esc-disarm-wheel-canary = []
 esc-refusal-silent-canary = []
 # estop.rs: the release stamps after the latch bit drops; a raced release has the refused-clear code.

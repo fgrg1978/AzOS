@@ -35,3 +35,16 @@ pub const fn esc_needs_record(last: u16, now: u16) -> bool {
         false
     }
 }
+
+/// The ESCs follow the flight controller: `arm_escs` runs only when the
+/// controller accepted the arm, so a refusal (the e-stop latch) leaves the
+/// outputs as they were.
+pub fn arm_escs_if_accepted(accepted: bool, arm_escs: fn()) {
+    #[cfg(not(feature = "esc-arm-unconditional-canary"))]
+    if !accepted {
+        return;
+    }
+    #[cfg(feature = "esc-arm-unconditional-canary")]
+    let _ = accepted;
+    arm_escs();
+}

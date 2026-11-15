@@ -113,6 +113,10 @@ pub(crate) fn rc_failsafe_smoke_task(_arg: usize) {
     // The latch must run the actuator domain's stop hooks too, as the companion's
     // e-stop does: only they disarm the ESC armed here (the motors' gated
     // writes drop to 0 on the latch alone, so they cannot tell).
+    if !azos_flight::flight_arm() {
+        kprintln!("[RCSMOKE] FAIL failsafe: the flight controller refused the arm");
+        return;
+    }
     azos_robot_drivers::esc::esc_arm();
     if !azos_robot_drivers::esc::esc_is_armed() {
         kprintln!("[RCSMOKE] FAIL failsafe: the ESC did not arm");

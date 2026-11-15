@@ -3551,6 +3551,69 @@ mod esc;
 mod esc_rule;
 
 #[cfg(test)]
+mod esc_arm_follows_flight {
+    //! The console arms the ESCs only when the flight controller accepted the
+    //! arm; the controller refuses while the e-stop latch holds.
+    use super::esc::*;
+    use super::esc_rule::arm_escs_if_accepted;
+    use super::safety::*;
+
+    fn outputs_on() -> usize {
+        (0..4).filter(|&c| azos_drv_actuator::pwm::pwm_enabled(c)).count()
+    }
+
+    fn console_arm() -> bool {
+        let accepted = !estop_is_active();
+        arm_escs_if_accepted(accepted, esc_arm);
+        accepted
+    }
+
+    fn start() {
+        estop_release(ReleaseAuthority::for_test());
+        esc_init(4);
+        esc_disarm();
+    }
+
+    /// **Canary** (`esc-arm-unconditional-canary`): the ESCs arm whatever the
+    /// controller answered.
+    #[test]
+    fn arm_under_latch_is_refused() {
+        let _g = super::envelope::serial();
+        start();
+        estop_activate();
+        assert!(!console_arm(), "the controller must refuse under the latch");
+        assert_eq!(outputs_on(), 0, "no PWM output may be enabled");
+        assert!(!esc_is_armed());
+        let shell = include_str!("../../../../crates/domains/robot/safety-core/src/console.rs");
+        assert!(!shell.contains("esc::esc_arm();"), "the console arms the ESCs unconditionally");
+        estop_release(ReleaseAuthority::for_test());
+    }
+
+    #[test]
+    fn arm_enables_outputs_at_zero() {
+        let _g = super::envelope::serial();
+        start();
+        assert!(console_arm());
+        assert_eq!(outputs_on(), 4);
+        assert!((0..4).all(|c| azos_drv_actuator::pwm::pwm_duty_pct(c) == Some(0)));
+        assert!(esc_is_armed());
+        esc_disarm();
+    }
+
+    #[test]
+    fn disarm_disables_outputs() {
+        let _g = super::envelope::serial();
+        start();
+        assert!(console_arm());
+        esc_disarm();
+        assert_eq!(outputs_on(), 0);
+        assert!(!esc_is_armed());
+        esc_disarm();
+        assert_eq!(outputs_on(), 0, "and a second disarm changes nothing");
+    }
+}
+
+#[cfg(test)]
 mod esc_guards {
     //! The flight mixer's ESC writes: a channel a wheel owns is refused, the
     //! installed gate chooses the throttle, the halt rule and the envelope
