@@ -50,7 +50,7 @@ crates/core/personality	0	0	0	0	1	0
 crates/core/pkg	0	0	0	0	1	0
 crates/core/records	8	1	1	0	0	100
 crates/core/recovery	5	0	0	0	0	56
-crates/core/rings	48	15	8	0	0	95
+crates/core/rings	48	15	8	0	0	93
 crates/core/sched	424	160	14	3	0	68
 crates/core/seclog	0	0	0	0	1	0
 crates/core/stdrt	49	1	5	0	0	-
