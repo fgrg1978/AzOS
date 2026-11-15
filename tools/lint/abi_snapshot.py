@@ -733,6 +733,36 @@ def iface_parts(v):
     return dict(p.split("=", 1) for p in (v or "").split(",") if "=" in p)
 
 
+# Facts an addition moves: a bound, a mask or a list of what is known. With
+# the surface's minor raised, such a fact may only extend.
+GROWS = re.compile(r"const (?:\w+::)*\w*(?:_KNOWN|_ALL|RESERVED_UPPER|LAST|_COUNT|CAP_TYPED_SYSCALLS)$")
+
+
+def grows(key, a, b):
+    """Does fact `key` only extend from `a` to `b`: a struct with more fields
+    at the end, a larger size, or a bound, mask or list of `GROWS` that keeps
+    every old value?"""
+    if key.startswith("struct "):
+        fa, fb = re.search(r"fields=(\d+)", a), re.search(r"fields=(\d+)", b)
+        return bool(fa and fb) and int(fb.group(1)) > int(fa.group(1)) and \
+            re.sub(r"fields=\d+", "", a) == re.sub(r"fields=\d+", "", b)
+    if key.startswith("size "):
+        return a.isdigit() and b.isdigit() and int(b) > int(a)
+    if not GROWS.match(key) or "=" not in a or "=" not in b:
+        return False
+    (ta, va), (tb, vb) = a.split("=", 1), b.split("=", 1)
+    if ta != tb:
+        return False
+    if va.isdigit() and vb.isdigit():
+        return int(vb) > int(va)
+    la, lb = re.fullmatch(r"&\[(.*?),?\]", va), re.fullmatch(r"&\[(.*?),?\]", vb)
+    if la and lb:
+        xa, xb = la.group(1).split(","), lb.group(1).split(",")
+        return len(xb) > len(xa) and xb[:len(xa)] == xa
+    terms = lambda v: set(v.split("|"))  # noqa: E731
+    return "|" in vb and terms(va) < terms(vb)
+
+
 def compare(old, new, status, only=None):
     """[(surface, status, adds, dels, chgs, breaking)]: `breaking` lists, as
     (key, why), what a frozen surface does not take. A frozen surface only
@@ -773,7 +803,8 @@ def compare(old, new, status, only=None):
                 if {x: y for x, y in a.items() if x != "level"} != {x: y for x, y in b.items() if x != "level"} or lb < la:
                     breaking.append((k, "changed"))
                 continue
-            breaking.append((k, "changed"))
+            if not (raised and grows(k, o[k], n[k])):
+                breaking.append((k, "changed"))
         for k in adds:
             if k in own:
                 continue
@@ -1000,6 +1031,35 @@ def self_test():
     renumbered["rpc"]["const VERSION"] = "u8=9"
     ok("const VERSION+const VERSION_MINOR" in breaks(bare, renumbered), "canary: a renumbered major whose minor appears passed")
     ok(not breaks(bare, ex), "a minor constant that appears at 0 is no change")
+    # What an addition moves: a struct's field count, a size, a bound, a mask, a list.
+    ipo = {"ipc_msg": {"const MSG_MAJOR": "u16=1", "const MSG_MINOR": "u16=0", "struct MsgDesc": "repr(C) fields=2",
+                       "field MsgDesc.a": "#0 u32", "field MsgDesc.b": "#1 u32", "size MsgDesc": "8",
+                       "const LABEL_KNOWN": "u32=LABEL_A|LABEL_B"}}
+    ipn = copy(ipo)
+    ipn["ipc_msg"].update({"struct MsgDesc": "repr(C) fields=3", "field MsgDesc.c": "#2 u32", "size MsgDesc": "12",
+                           "const LABEL_C": "u32=4", "const LABEL_KNOWN": "u32=LABEL_A|LABEL_B|LABEL_C"})
+    ok(sorted(breaks(ipo, ipn, {n: "frozen" for n in SURFACE_NAMES}, ["ipc_msg"])) ==
+       sorted(["const LABEL_C", "const LABEL_KNOWN", "field MsgDesc.c", "size MsgDesc", "struct MsgDesc"]),
+       "canary: a field appended with the minor unchanged passed")
+    ipn["ipc_msg"]["const MSG_MINOR"] = "u16=1"
+    ok(not breaks(ipo, ipn, {n: "frozen" for n in SURFACE_NAMES}, ["ipc_msg"]), "a field appended with the minor raised is taken")
+    ipr = copy(ipn)
+    ipr["ipc_msg"]["const LABEL_KNOWN"] = "u32=LABEL_A|LABEL_C"
+    ok(breaks(ipo, ipr, {n: "frozen" for n in SURFACE_NAMES}, ["ipc_msg"]) == ["const LABEL_KNOWN"],
+       "canary: a mask that lost a bit passed")
+    ips = copy(ipn)
+    ips["ipc_msg"]["size MsgDesc"] = "4"
+    ok(breaks(ipo, ips, {n: "frozen" for n in SURFACE_NAMES}, ["ipc_msg"]) == ["size MsgDesc"], "canary: a struct that shrank passed")
+    sco = {"syscall": {"const ABI": "version::Version=version::Version::new(1,0)", "const SYS_NR_RESERVED_UPPER": "u64=31",
+                       "const CAP_TYPED_SYSCALLS": "&[u64]=&[SYS_A,SYS_B,]"}}
+    scn = copy(sco)
+    scn["syscall"].update({"const ABI": "version::Version=version::Version::new(1,1)", "const SYS_C": "u64=31",
+                           "const SYS_NR_RESERVED_UPPER": "u64=32", "const CAP_TYPED_SYSCALLS": "&[u64]=&[SYS_A,SYS_B,SYS_C,]"})
+    ok(not breaks(sco, scn, {n: "frozen" for n in SURFACE_NAMES}, ["syscall"]), "a syscall appended with the ABI minor raised is taken")
+    scr = copy(scn)
+    scr["syscall"]["const CAP_TYPED_SYSCALLS"] = "&[u64]=&[SYS_C,SYS_A,SYS_B,]"
+    ok(breaks(sco, scr, {n: "frozen" for n in SURFACE_NAMES}, ["syscall"]) == ["const CAP_TYPED_SYSCALLS"],
+       "canary: a list reordered passed")
     rep = copy(ex)
     rep["syscall"]["const SYS_INVOKE"] = "u64=21"
     ok(run(rep) == 0, "a report surface fails nothing")
