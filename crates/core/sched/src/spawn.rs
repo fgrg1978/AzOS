@@ -285,6 +285,9 @@ pub fn capture_image(
 pub enum SpawnError {
     /// `load_elf` refused the image or could not build its address space.
     BadImage,
+    /// The image was built for an ABI this kernel does not serve (`load_elf`
+    /// names which).
+    Abi,
     /// The task pool is full.
     NoTask,
     /// The image's address space exceeds its row's budget.
@@ -294,6 +297,15 @@ pub enum SpawnError {
     Instances,
     /// No memory for the address space object.
     NoMemory,
+}
+
+impl From<crate::process::LoadError> for SpawnError {
+    fn from(e: crate::process::LoadError) -> Self {
+        match e {
+            crate::process::LoadError::Abi(_) => SpawnError::Abi,
+            crate::process::LoadError::Image => SpawnError::BadImage,
+        }
+    }
 }
 
 /// Load `elf` into a new address space and create its task, parked, under
@@ -356,9 +368,9 @@ pub fn spawn_prepare(
         azos_image::image_aux(hdr, azos_arch::PAGE_SIZE as u64).unwrap_or_default()
     };
     let (mut ctx, aux) = match elf {
-        ElfImage::Bytes(b) => (load_elf(b).ok_or(SpawnError::BadImage)?, aux_of(b)),
+        ElfImage::Bytes(b) => (load_elf(b).map_err(SpawnError::from)?, aux_of(b)),
         ElfImage::Streamed { hdr, len, fill } => {
-            let ctx = crate::process::load_elf_hdr(hdr, len).ok_or(SpawnError::BadImage)?;
+            let ctx = crate::process::load_elf_hdr(hdr, len).map_err(SpawnError::from)?;
             if !fill(ctx.user_pt as usize) {
                 vmm::destroy_user_pagetable(ctx.user_pt as usize);
                 return Err(SpawnError::BadImage);

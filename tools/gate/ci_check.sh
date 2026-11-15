@@ -16744,6 +16744,11 @@ host_job host_canary_row "elf: mid-page copy canary (host)" sched-wake-tests elf
 # its file bytes.
 host_job host_canary_row "elf: fill without memory canary (host)" sched-wake-tests elf-fill-canary \
     a_segment_without_memory_receives_no_file_bytes
+# The ABI note (`elf_bounds::abi_served`): an image built before the ABI froze
+# (note type 1) is refused by name. `abi-pre-v1-loaded-canary` reads its note
+# as one of this ABI's.
+host_job host_canary_row "elf: pre-freeze image loaded canary (host)" sched-wake-tests abi-pre-v1-loaded-canary \
+    a_pre_freeze_image_is_refused
 # QoS timer tolerance: `qos-rt-slack-canary` gives the stop, deadline and
 # real-time classes the fair class's timer slack: the policy test in
 # sched-policy-tests (`sc::timer_slack_us`) must fail. Its in-kernel twin is

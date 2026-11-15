@@ -178,8 +178,18 @@ fn image_params() -> elf_bounds::ImageParams {
         limits: seg_limits(),
         refuse_exec_headers: azos_limits::ELF_REFUSE_EXEC_HEADERS,
         abi_note_type: azos_abi::ABI_NOTE_TYPE,
-        abi_version: azos_abi::ABI_VERSION,
+        abi_note_type_pre_v1: azos_abi::ABI_NOTE_TYPE_PRE_V1,
+        abi: azos_abi::ABI,
     }
+}
+
+/// Why an image did not load. Nothing it allocated is left behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadError {
+    /// Its ABI note names an ABI this kernel does not serve.
+    Abi(elf_bounds::AbiRefusal),
+    /// Any other refusal of its headers, or no memory for its address space.
+    Image,
 }
 
 // ── ExecContext ────────────────────────────────────────────────────────────────
@@ -291,7 +301,7 @@ pub fn exec_user(elf: &[u8]) -> i64 {
 /// gives up the image it is running: the new address space is torn down and
 /// `-1` returned, and the refusal is counted with every other budget refusal.
 pub fn exec_user_mem(elf: &[u8], mem: Option<MemSpec>) -> i64 {
-    exec_install(load_elf(elf), mem, None)
+    exec_install(load_elf(elf).ok(), mem, None)
 }
 
 /// Linux `execve`: exec `img` (a whole image, or one too large for
@@ -312,18 +322,18 @@ pub fn exec_user_image(
 fn load_image(img: crate::spawn::ElfImage<'_>) -> (Option<ExecContext>, azos_image::ImageAux) {
     let aux_of = |hdr: &[u8]| azos_image::image_aux(hdr, PAGE_SIZE as u64).unwrap_or_default();
     match img {
-        crate::spawn::ElfImage::Bytes(b) => (load_elf(b), aux_of(b)),
+        crate::spawn::ElfImage::Bytes(b) => (load_elf(b).ok(), aux_of(b)),
         crate::spawn::ElfImage::Streamed { hdr, len, fill } => {
             let ctx = match load_elf_hdr(hdr, len) {
-                Some(c) if fill(c.user_pt as usize) => {
+                Ok(c) if fill(c.user_pt as usize) => {
                     sync_loaded_text(&c, hdr);
                     Some(c)
                 }
-                Some(c) => {
+                Ok(c) => {
                     vmm::destroy_user_pagetable(c.user_pt as usize);
                     None
                 }
-                None => None,
+                Err(_) => None,
             };
             (ctx, aux_of(hdr))
         }
@@ -373,7 +383,7 @@ pub struct PreparedExec {
 /// [`exec_user_mem`] up to the commit: `None` when the image does not load or
 /// is refused (nothing is left behind).
 pub fn exec_prepare_mem(elf: &[u8], mem: Option<MemSpec>) -> Option<PreparedExec> {
-    exec_admit(load_elf(elf), mem, None)
+    exec_admit(load_elf(elf).ok(), mem, None)
 }
 
 /// [`exec_user_image`] up to the commit.
@@ -710,10 +720,10 @@ pub fn fill_elf_segments(
     true
 }
 
-pub(crate) fn load_elf(elf: &[u8]) -> Option<ExecContext> {
+pub(crate) fn load_elf(elf: &[u8]) -> Result<ExecContext, LoadError> {
     let ctx = load_elf_impl(elf, elf.len(), true)?;
     sync_loaded_text(&ctx, elf);
-    Some(ctx)
+    Ok(ctx)
 }
 
 /// [`sync_image_text`] over the image range of the headers `hdr`.
@@ -729,7 +739,7 @@ pub(crate) fn sync_loaded_text(ctx: &ExecContext, hdr: &[u8]) {
 /// past it); `file_len` is the whole file's length, which every `PT_LOAD`
 /// is bounded by. The segments' pages are mapped and left zeroed: the caller
 /// fills them with [`fill_elf_segments`], hashing the bytes it copies.
-pub(crate) fn load_elf_hdr(hdr: &[u8], file_len: usize) -> Option<ExecContext> {
+pub(crate) fn load_elf_hdr(hdr: &[u8], file_len: usize) -> Result<ExecContext, LoadError> {
     load_elf_impl(hdr, file_len, false)
 }
 
@@ -827,13 +837,13 @@ pub(crate) fn sync_image_text(user_pt: usize, lo: usize, hi: usize) {
 
 /// The loader behind [`load_elf`] and [`load_elf_hdr`]: `elf` is the whole
 /// image when `copy`, else its header bytes, and `file_len` the image length.
-fn load_elf_impl(elf: &[u8], file_len: usize, copy: bool) -> Option<ExecContext> {
-    let hdr = elf_bounds::parse_header(elf, EXPECTED_MACHINE)?;
+fn load_elf_impl(elf: &[u8], file_len: usize, copy: bool) -> Result<ExecContext, LoadError> {
+    let hdr = elf_bounds::parse_header(elf, EXPECTED_MACHINE).ok_or(LoadError::Image)?;
 
     // Tables this task allocated for some earlier, abandoned
     // build are not this address space's; start the count clean.
     let _ = crate::scheduler::take_current_pt_build();
-    let user_pt = vmm::create_pagetable().ok()?;
+    let user_pt = vmm::create_pagetable().map_err(|_| LoadError::Image)?;
 
     // Every failure inside `load_elf_into` leaves behind a root page table,
     // the L1/L0 tables built for it, and every data page copied so far.
@@ -842,7 +852,8 @@ fn load_elf_impl(elf: &[u8], file_len: usize, copy: bool) -> Option<ExecContext>
     // allocate anything — a slow, silent death rather than a rejected exec.
     // Funnelling the whole build through one call gives a single teardown
     // point that covers all of them.
-    match load_elf_into(elf, file_len, copy, user_pt, hdr) {
+    let mut abi = None;
+    match load_elf_into(elf, file_len, copy, user_pt, hdr, &mut abi) {
         Some(mut ctx) => {
             // The root, plus every table `vmm::walk` hung under it while the
             // image, the stack and the vDSO were mapped (counted by the
@@ -850,12 +861,12 @@ fn load_elf_impl(elf: &[u8], file_len: usize, copy: bool) -> Option<ExecContext>
             ctx.frames = ctx.frames
                 .saturating_add(1)
                 .saturating_add(crate::scheduler::take_current_pt_build());
-            Some(ctx)
+            Ok(ctx)
         }
         None => {
             let _ = crate::scheduler::take_current_pt_build();
             vmm::destroy_user_pagetable(user_pt);
-            None
+            Err(abi.map_or(LoadError::Image, LoadError::Abi))
         }
     }
 }
@@ -875,6 +886,7 @@ fn load_elf_into(
     copy: bool,
     user_pt: usize,
     hdr: elf_bounds::ElfHeader,
+    abi: &mut Option<elf_bounds::AbiRefusal>,
 ) -> Option<ExecContext> {
     // Track the highest mapped virtual address for initial brk.
     let mut brk_va: usize = 0;
@@ -898,9 +910,14 @@ fn load_elf_into(
     //     rewritten over an earlier segment's already-mapped page
     let mut walk = elf_bounds::SegWalk::new(elf, file_len, hdr, image_params());
     for seg in &mut walk {
-        let Ok(elf_bounds::Segment { flags: p_flags, offset: p_offset, vaddr: p_vaddr, filesz: p_filesz, range }) = seg
-        else {
-            return None;
+        let elf_bounds::Segment { flags: p_flags, offset: p_offset, vaddr: p_vaddr, filesz: p_filesz, range } = match seg {
+            Ok(s) => s,
+            Err(elf_bounds::WalkReject::Abi(r)) => {
+                azos_drv_sys::kwarn!("[EXEC] image REFUSED: {} (this kernel serves ABI {})", r, azos_abi::ABI);
+                *abi = Some(r);
+                return None;
+            }
+            Err(_) => return None,
         };
         let (va_start, va_end) = (range.va_start, range.va_end);
 

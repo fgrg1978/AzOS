@@ -1644,7 +1644,7 @@ mod errors {
         }));
         add(family!(DomainError { Refused => Refused, NotFound => NoProfile, Denied => Denied, }));
         add(family!(ThreadError { Refused => Refused, Again => Again, }));
-        add(family!(SpawnError { Refused => Refused, Denied => NoGrant, Busy => Busy, }));
+        add(family!(SpawnError { Refused => Refused, Denied => NoGrant, Busy => Busy, AbiVersion => Abi, }));
         add(family!(StopError { Refused => Refused, NoTask => NoTask, Again => Contained, Denied => Denied, }));
         add(family!(WaitError { TimedOut => Pending, NotChild => NotHeld, Interrupted => Interrupted, Denied => Denied, }));
         add(family!(SleepError { Refused => Refused, Denied => Denied, }));

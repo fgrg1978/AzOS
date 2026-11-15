@@ -392,6 +392,9 @@ pub fn spawn_path_ex(
         cs.add(census::ELF_AS, t_elf, census::now());
         let child = match prepared {
             Ok(child) => child,
+            Err(azos_sched::spawn::SpawnError::Abi) => {
+                return SpawnEx::Failed(azos_abi::error::Status::AbiVersion.to_syscall_ret())
+            }
             Err(_) => return SpawnEx::Failed(-1),
         };
         // Keep what was just loaded from bytes verified under a stamp that

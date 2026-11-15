@@ -5,8 +5,9 @@
 //! of all three ISAs. Canaries: `elf-machine-canary`, `elf-entry-align-canary`,
 //! `elf-page-copy-canary` (gate rows).
 
+use azos_abi::version::Version;
 use super::elf_bounds::{
-    entry_align, fill_runs, page_copy, parse_header, ImageParams, PageCopy, SegLimits, SegReject, SegWalk, WalkReject,
+    AbiRefusal, entry_align, fill_runs, page_copy, parse_header, ImageParams, PageCopy, SegLimits, SegReject, SegWalk, WalkReject,
     EM_AARCH64, EM_RISCV, EM_X86_64, PT_GNU_STACK, PT_LOAD, PT_NOTE,
 };
 
@@ -15,7 +16,8 @@ const R: u32 = 4;
 const RX: u32 = 5;
 const RW: u32 = 6;
 const ABI_TYPE: u32 = 0x4157;
-const ABI_VER: u32 = 7;
+const ABI_TYPE_PRE_V1: u32 = 0x4156;
+const ABI: Version = Version::new(1, 2);
 
 fn params(machine: u16, refuse_exec_headers: bool) -> ImageParams {
     ImageParams {
@@ -23,7 +25,8 @@ fn params(machine: u16, refuse_exec_headers: bool) -> ImageParams {
         limits: SegLimits { guard_limit: 0x1_0000, low_max: 0x0200_0000, page_size: 4096 },
         refuse_exec_headers,
         abi_note_type: ABI_TYPE,
-        abi_version: ABI_VER,
+        abi_note_type_pre_v1: ABI_TYPE_PRE_V1,
+        abi: ABI,
     }
 }
 
@@ -135,7 +138,7 @@ fn the_walk_stops_at_its_first_refusal() {
 #[test]
 fn the_abi_note_and_the_stack_request_are_read_from_the_headers() {
     let m = EM_AARCH64;
-    let note = |ver: u32| {
+    let note = |ty: u32, ver: u32| {
         // One note segment at 0x1800: name "AZOS\0", a 4-byte descriptor.
         let mut img = image(m, 0x20_0000, &[
             (PT_LOAD, RX, 0x1000, 0x20_0000, 0x100, 0x100),
@@ -145,18 +148,43 @@ fn the_abi_note_and_the_stack_request_are_read_from_the_headers() {
         let at = 0x1800;
         img[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
         img[at + 4..at + 8].copy_from_slice(&4u32.to_le_bytes());
-        img[at + 8..at + 12].copy_from_slice(&ABI_TYPE.to_le_bytes());
+        img[at + 8..at + 12].copy_from_slice(&ty.to_le_bytes());
         img[at + 12..at + 17].copy_from_slice(b"AZOS\0");
         img[at + 20..at + 24].copy_from_slice(&ver.to_le_bytes());
         img
     };
-    let (segs, end) = walk(&note(ABI_VER), m, true);
+    let (segs, end) = walk(&note(ABI_TYPE, ABI.to_word()), m, true);
     assert!(segs.iter().all(|s| s.is_ok()));
     assert!(end.native && end.stack_req == 0x8000 && end.entry_ok);
-    assert_eq!(walk(&note(ABI_VER + 1), m, true).0.last(), Some(&Err(WalkReject::AbiVersion)));
+    let older = walk(&note(ABI_TYPE, Version::new(1, 0).to_word()), m, true);
+    assert!(older.0.iter().all(|s| s.is_ok()) && older.1.native, "an older minor is served");
+    let refused = |ty: u32, w: u32| walk(&note(ty, w), m, true).0.last().copied();
+    let v = |a, b| Version::new(a, b);
+    assert_eq!(refused(ABI_TYPE, v(1, 3).to_word()), Some(Err(WalkReject::Abi(AbiRefusal::Newer(v(1, 3))))));
+    assert_eq!(refused(ABI_TYPE, v(2, 0).to_word()), Some(Err(WalkReject::Abi(AbiRefusal::Major(v(2, 0))))));
+    assert_eq!(refused(ABI_TYPE, v(0, 2).to_word()), Some(Err(WalkReject::Abi(AbiRefusal::Major(v(0, 2))))));
     // No note is no refusal, and not native.
     let (_, none) = walk(&text(m, 0x20_0000), m, true);
     assert!(!none.native && none.stack_req == 0);
+}
+
+/// **An image built before the freeze is refused by name**, whatever number
+/// its note names (one equal to this ABI's word included).
+///
+/// **Canary.** `abi-pre-v1-loaded-canary`: its note is read as this ABI's.
+#[test]
+fn a_pre_freeze_image_is_refused() {
+    let m = EM_AARCH64;
+    for n in [ABI.to_word(), 1, 10] {
+        let mut img = image(m, 0x20_0000, &[(PT_LOAD, RX, 0x1000, 0x20_0000, 0x100, 0x100), (PT_NOTE, R, 0x1800, 0, 24, 24)], 0x2000);
+        let at = 0x1800;
+        img[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+        img[at + 4..at + 8].copy_from_slice(&4u32.to_le_bytes());
+        img[at + 8..at + 12].copy_from_slice(&ABI_TYPE_PRE_V1.to_le_bytes());
+        img[at + 12..at + 17].copy_from_slice(b"AZOS\0");
+        img[at + 20..at + 24].copy_from_slice(&n.to_le_bytes());
+        assert_eq!(walk(&img, m, true).0.last(), Some(&Err(WalkReject::Abi(AbiRefusal::PreFreeze(n)))), "{n}");
+    }
 }
 
 #[test]

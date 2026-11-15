@@ -10,6 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+azos_abi = { path = "../../../crates/core/abi" }
 
 # `elf_bounds.rs` (pulled by path) reads this kernel canary through `cfg!`;
 # declared so the build knows it, never enabled here: the fuzzer drives the
@@ -17,6 +18,7 @@ libfuzzer-sys = "0.4"
 [features]
 elf-mixed-page-canary = []
 elf-machine-canary = []
+abi-pre-v1-loaded-canary = []
 elf-entry-align-canary = []
 elf-page-copy-canary = []
 elf-fill-canary = []
