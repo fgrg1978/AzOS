@@ -15,8 +15,9 @@
 # symbol outside ALLOWED does so.
 #
 # ALLOWED is the complete list of places that legitimately touch FP state:
-# `context_switch` (lazy save of the outgoing task's live user state), the
-# two `fp` helpers (lazy load on first use; fork snapshot), and two
+# `context_switch` (lazy save of the outgoing task's live user state, then
+# zeroing the registers), the
+# three `fp` helpers (lazy load on first use; fork snapshot), and two
 # boot-only probes that run before any user task exists, and the
 # FEAT_SHA256 block function `azos_sha256_ce_blocks`, plain assembly the
 # kernel reaches only through `fp::with_kernel_simd`, and the two halves of the
@@ -42,6 +43,7 @@ ALLOWED='
 context_switch
 azos_arch_aarch64::fp::save_fp_state
 azos_arch_aarch64::fp::restore_fp_state
+azos_arch_aarch64::fp::zero_fp_state
 kernel::entry::aarch64::irq::fp_survives_interrupt_probe
 kernel::entry::aarch64::ext::selftests::fp_self_check
 azos_sha256_ce_blocks
@@ -94,6 +96,13 @@ if [ -n "$bad" ]; then
     printf '%s' "$bad" | cut -f1 | sort | uniq -c | sort -rn | sed 's/^/    /'
     echo "  first instruction per function:"
     printf '%s' "$bad" | awk -F '\t' '!seen[$1]++ { print "    " $1 ": " $2 }'
+    exit 1
+fi
+# A live state that leaves a hart must leave the registers zero (LazyFP):
+# `context_switch` zeroes V31 and FPCR on that path.
+cs="$(printf '%s\n' "$dis" | awk '/^[0-9a-f]+ <context_switch>:$/ { f = 1; next } /^[0-9a-f]+ <.*>:$/ { f = 0 } f')"
+if ! printf '%s\n' "$cs" | grep -q 'movi.*v31' || ! printf '%s\n' "$cs" | grep -qi 'msr.*fpcr, xzr'; then
+    echo "aarch64_fp_free_check: context_switch does not zero the FP registers of a leaving task"
     exit 1
 fi
 nallowed="$(printf '%s\n' "$hits" | cut -f1 | sort -u | grep -c .)"

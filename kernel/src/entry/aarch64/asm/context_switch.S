@@ -112,8 +112,8 @@ context_switch:
     // registers with EL0 FP enabled, or 0 — always 0 for a task that has
     // not executed an FP instruction since it was switched in, which then
     // pays five instructions here and nothing else. When it is live: save
-    // it, clear the entry and put CPACR_EL1.FPEN back to 0b01 (EL0 traps),
-    // so the next user FP instruction on this hart — whoever runs it —
+    // it, zero V0-V31/FPSR/FPCR, clear the entry and put CPACR_EL1.FPEN back
+    // to 0b01 (EL0 traps), so the next user FP instruction on this hart — whoever runs it —
     // traps into `fp::first_use` and loads its own state. This runs
     // first, before the `context_saving` release below: that store is what
     // lets another hart reuse old's slot, and the area belongs to the slot.
@@ -150,6 +150,43 @@ context_switch:
     str  w13, [x12, #512]
     str  w14, [x12, #516]
 .Lfp_drop:
+    // The registers still hold the outgoing task's values, and EL0 only
+    // traps on the next FP instruction: a core that speculates past that
+    // check could read them (LazyFP). Leave them zero.
+    movi v0.2d, #0
+    movi v1.2d, #0
+    movi v2.2d, #0
+    movi v3.2d, #0
+    movi v4.2d, #0
+    movi v5.2d, #0
+    movi v6.2d, #0
+    movi v7.2d, #0
+    movi v8.2d, #0
+    movi v9.2d, #0
+    movi v10.2d, #0
+    movi v11.2d, #0
+    movi v12.2d, #0
+    movi v13.2d, #0
+    movi v14.2d, #0
+    movi v15.2d, #0
+    movi v16.2d, #0
+    movi v17.2d, #0
+    movi v18.2d, #0
+    movi v19.2d, #0
+    movi v20.2d, #0
+    movi v21.2d, #0
+    movi v22.2d, #0
+    movi v23.2d, #0
+    movi v24.2d, #0
+    movi v25.2d, #0
+    movi v26.2d, #0
+    movi v27.2d, #0
+    movi v28.2d, #0
+    movi v29.2d, #0
+    movi v30.2d, #0
+    movi v31.2d, #0
+    msr  FPSR, xzr
+    msr  FPCR, xzr
     str  xzr, [x11]
     mov  x13, #0x100000        // CPACR_EL1.FPEN = 0b01 (bits [21:20])
     msr  CPACR_EL1, x13
