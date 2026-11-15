@@ -31476,10 +31476,10 @@ echo after-x \$?" 180 \
 echo after-x \$?"
                 USH_DISK=busybox USH_FORBID="$RECOVERY_PROMPT_RE|lx: hello" par_row ushell_row "linux: execve into a row, no grant ($ush_isa)" "$ush_isa" "$ush_feat,linux-busybox-test" PASS \
                     "$exec_refused_script" 150 \
-                    "execve REFUSED: row BUSYBOX.ELF holds no launch grant for LXHELLO.ELF (exec-grant record)" "LXHELLO.ELF: Permission denied"
+                    "execve REFUSED: row BUSYBOX.ELF for LXHELLO.ELF: no launch grant (exec-grant record)" "LXHELLO.ELF: Permission denied"
                 USH_DISK=busybox USH_FORBID="$RECOVERY_PROMPT_RE" USH_QEMU_EXTRA="-append canary=exec-grant-skip" par_row ushell_row "linux: execve launch canary ($ush_isa)" "$ush_isa" "$ush_feat,linux-busybox-test" FAIL \
                     "$exec_refused_script" 150 \
-                    "execve REFUSED: row BUSYBOX.ELF holds no launch grant for LXHELLO.ELF (exec-grant record)"
+                    "execve REFUSED: row BUSYBOX.ELF for LXHELLO.ELF: no launch grant (exec-grant record)"
                 # A fork child counts against its row's `instances`
                 # (BUSYBOX.ELF declares 4): the shell and three background
                 # children fit, the fourth fork is refused and the shell says
