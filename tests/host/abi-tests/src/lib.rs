@@ -2127,7 +2127,7 @@ mod version_header {
         use azos_abi::ipc_msg::MsgDesc;
         let own = core::mem::size_of::<MsgDesc>();
         assert_eq!(MsgDesc::write_back_len(Header::new(MSG_MAJOR, 0, 100)), 100);
-        assert_eq!(MsgDesc::write_back_len(Header::new(MSG_MAJOR, 1, own as u32 + 64)), own);
+        assert_eq!(MsgDesc::write_back_len(Header::new(MSG_MAJOR, 1, own + 64)), own);
         assert_eq!(MsgDesc::write_back_len(MSG_VERSION), own);
     }
 
