@@ -15860,6 +15860,12 @@ host_job host_canary_row "decisions: seal mark canary" decisions-tests canary-se
 # DECISION_SLACK on (`slack`) the sites store their margin and the replay holds
 # it to the recomputed one (canary-slack-dropped: the journal drops it). The
 # suite's own row is DECISION_SLACK off.
+# The fixture log is written from the configured admission cap (RT_DL_CAP_PCT), never
+# recorded at one value: the suite passes at two caps other than the default, and the
+# canary that expects the default cap's headroom goes red at one of them.
+host_job host_value_row "rederive: admission cap 100" decision-replay-tests RT_DL_CAP_PCT=100
+host_job host_value_row "rederive: admission cap 60" decision-replay-tests RT_DL_CAP_PCT=60
+host_job host_value_row "rederive: pinned cap canary" decision-replay-tests RT_DL_CAP_PCT=100 canary-cap-pinned the_recorded_fixture_replays_with_no_mismatch
 host_job host_canary_row "rederive: mutated record canary" decision-replay-tests canary-trust-verdict \
     a_mutated_record_is_a_mismatch
 host_job host_canary_row "rederive: missing input canary" decision-replay-tests canary-guess-missing \

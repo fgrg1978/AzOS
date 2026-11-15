@@ -173,7 +173,7 @@ tests/host/crypto-tests/tests/noise_handshakes.rs	8
 tests/host/crypto-tests/tests/sha256_paths.rs	1
 tests/host/crypto-tests/tests/sha256_select.rs	1
 tests/host/crypto-tests/tests/wkdm_pages.rs	5
-tests/host/decision-replay-tests/src/lib.rs	10
+tests/host/decision-replay-tests/src/lib.rs	9
 tests/host/decisions-tests/src/b3.rs	3
 tests/host/decisions-tests/src/compact.rs	2
 tests/host/decisions-tests/src/compat.rs	4

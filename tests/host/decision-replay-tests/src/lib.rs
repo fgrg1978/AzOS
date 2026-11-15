@@ -36,8 +36,11 @@ fn rt_no_room() -> [u64; 3] {
 
 /// What [`rt_no_room`]'s hart has left of the 10 ms period under the
 /// admission cap (Kconfig `RT_DL_CAP_PCT`): the cap less its 80 % load.
+/// **Canary** `canary-cap-pinned`: the cap is the default's, as when the
+/// expectation was a literal, so it is wrong at any other value.
 fn rt_no_room_available_us() -> u64 {
-    10_000 * (azos_limits::RT_DL_CAP_PCT as u64).saturating_sub(80) / 100
+    let cap = if cfg!(feature = "canary-cap-pinned") { 95 } else { azos_limits::RT_DL_CAP_PCT as u64 };
+    10_000 * cap.saturating_sub(80) / 100
 }
 
 /// How far [`rt_no_room`]'s 5 ms ask is past what is available.
@@ -86,21 +89,20 @@ fn is_mismatch(p: &ProvenanceRecord) -> bool {
     matches!(outcome(p), Outcome::Mismatch(_))
 }
 
-/// The committed log is what the writer serializes; to regenerate it after a
-/// change of the format, run with `REGENERATE_FIXTURE=1`.
-#[test]
-fn the_fixture_file_is_what_the_writer_serializes() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/decisions.log");
-    if std::env::var_os("REGENERATE_FIXTURE").is_some() {
-        std::fs::write(path, log(&fixture())).unwrap();
-    }
-    assert_eq!(std::fs::read(path).unwrap(), log(&fixture()), "fixtures/decisions.log is stale");
+/// The log as a file, written from [`fixture`] on every run: its refusal
+/// numbers and slack depend on the admission cap (Kconfig `RT_DL_CAP_PCT`), so
+/// a committed copy would go stale with the symbol.
+fn fixture_file() -> Vec<u8> {
+    let path = std::env::temp_dir().join(format!("azos_decisions_{}.log", std::process::id()));
+    std::fs::write(&path, log(&fixture())).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    bytes
 }
 
 #[test]
 fn the_recorded_fixture_replays_with_no_mismatch() {
-    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/decisions.log")).unwrap();
-    let rs = replay_log(&bytes).unwrap();
+    let rs = replay_log(&fixture_file()).unwrap();
     let mut text = String::new();
     rs.iter().for_each(|r| render(r, &mut text));
     let s = summarize(&rs);

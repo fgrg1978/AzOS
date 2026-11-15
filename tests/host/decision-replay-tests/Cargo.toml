@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "Host-side tests for the decision replay tool (tools/forensic/decision_replay) and the decision layer's stored slack: a recorded fixture log, mutated records, records that lack an input, and the slack a decision site stores with Kconfig DECISION_SLACK on and off. Excluded from workspace."
+description = "Host-side tests for the decision replay tool (tools/forensic/decision_replay) and the decision layer's stored slack: a fixture log regenerated from the configured admission cap, mutated records, records that lack an input, and the slack a decision site stores with Kconfig DECISION_SLACK on and off. Excluded from workspace."
 
 # Run with:  cd tests/host/decision-replay-tests && cargo test --release [--features slack]
 
@@ -24,6 +24,8 @@ canary-guess-missing = ["decision_replay/canary-guess-missing"]
 canary-slack-dropped = ["azos_decision/canary-slack-dropped"]
 rt-mask32-canary = ["decision_replay/rt-mask32-canary"]
 rt-proxy-canary = ["decision_replay/rt-proxy-canary"]
+# The expected refusal headroom is the default cap's whatever RT_DL_CAP_PCT is.
+canary-cap-pinned = []
 
 [profile.release]
 overflow-checks = true
