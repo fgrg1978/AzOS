@@ -353,6 +353,7 @@ N0 runs each lint after its own self-test, so a lint that went blind fails.
 | Crypto source | `python3 tools/lint/crypto_source_lint.py` | no crate outside `crates/core/crypto` declares, names or `#[path]`-includes a RustCrypto or dalek crate; the sites left are ratcheted in `tools/lint/crypto_source_lint.baseline` |
 | Dep direction | `python3 tools/lint/dep_direction_lint.py` | a crate depends on its own layer or a lower one (ranks in `tools/lint/layers.tsv`); the upward edges left are ratcheted in `tools/lint/dep_direction.baseline` |
 | Maintainers | `python3 tools/lint/maintainers_lint.py` | every tracked file has exactly one owning subsystem in `MAINTAINERS.tsv`; the most specific glob decides, a tie or no match fails |
+| Hooks | `python3 tools/lint/hooks_lint.py` | every runtime hook (`set_*hook`, `set_*sink`, `install_*hooks`, a `ro_hook!` static) is in `tools/lint/hooks.tsv` with its installer files and what it becomes |
 | Arch layout | `python3 tools/lint/arch_layout_lint.py` | the three ISAs share one file layout; ISA-only code is under `ext/` |
 | Kconfig | `python3 tools/lint/kconfig_lint.py` | Kconfig is the only source of the feature set ([config.md](config.md)) |
 | Unsafe budget | `make unsafe-budget` (`python3 tools/lint/unsafe_budget.py`) | a crate carries no more `unsafe` than `tools/lint/unsafe_budget.tsv` says, keeps its `#![forbid(unsafe_code)]`, and a kernel crate's share of code lines in files with `unsafe` (and the kernel's total) does not rise; `--report` prints the shares |

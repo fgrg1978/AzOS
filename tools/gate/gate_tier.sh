@@ -403,6 +403,19 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
+# Every runtime hook (set_*hook, set_*sink, install_*hooks, a ro_hook! static) is in tools/lint/hooks.tsv with its
+# installer files and kind (tools/lint/hooks_lint.py).
+if [ "$lints" = 1 ]; then
+    printf "  %-26s" "hooks lint..."
+    if out="$(python3 tools/lint/hooks_lint.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/hooks_lint.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,8p | sed 's/^/      /'
+    fi
+fi
+
 # The trap layer is written once (tools/lint/trap_lint.py): no dispatch logic in entry/<isa>/, a case for every syscall number.
 [ "$lints" = 1 ] && { printf "  %-26s" "trap layer lint..."; if out="$(python3 tools/lint/trap_lint.py --self-test 2>&1 && python3 tools/lint/trap_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 

@@ -88,7 +88,7 @@ ROLES = {
         "aarch64_fp_free_check.sh", "advisories.sh", "arch_cfg_lint.baseline", "arch_cfg_lint.py",
         "arch_layout_lint.py", "boot_seq_lint.baseline", "boot_seq_lint.py",
         "check_livepatch_layout.py", "check_make_help.sh", "check_neverallow.py", "check_presets.py",
-        "crypto_source_lint.baseline", "crypto_source_lint.py", "dep_direction.baseline", "dep_direction_lint.py", "layers.tsv", "maintainers_lint.py",
+        "crypto_source_lint.baseline", "crypto_source_lint.py", "dep_direction.baseline", "dep_direction_lint.py", "hooks.tsv", "hooks_lint.py", "layers.tsv", "maintainers_lint.py",
         "mmio_accessors.py", "qemu_accel_lint.py", "mmio_accessors.tsv", "mmio_register_traits.tsv", "mmio_direct.tsv", "net_batch_bound_check.py", "pt_writes_lint.py", "pt_writes.tsv", "bti_pads_lint.py", "bti_pads.tsv",
         "chip_source_check.py", "claims_check.sh", "doc_lint.py", "elf_page_perms.py", "extension_lint.py", "kconfig_lint.py",
         "host_paths_lint.py", "hwbus_id_files.py", "lx_license_lint.py", "lx_limits.py", "lx_limits.tsv", "out_dir_lint.py", "req_trace.py", "size_budget.py", "size_budget.tsv", "public_docs_lint.py", "public_docs_lint.tsv", "safety_core_trace.py", "safety_core.tsv", "safety_core_reviews.tsv", "host_cfg_features.py", "native_not_unix.py", "native_not_unix.tsv",
