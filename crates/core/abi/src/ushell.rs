@@ -86,6 +86,8 @@ pub const ROLE_OUT: u16 = 2;
 pub const ROLE_LOG: u16 = 3;
 /// `Role` word of [`Role::Console`].
 pub const ROLE_CONSOLE: u16 = 4;
+/// `Role` word of [`Role::Dir`].
+pub const ROLE_DIR: u16 = 5;
 /// `Role` word of [`Role::Grant`]`(0)`; `Grant(n)` is `ROLE_GRANT + n`.
 pub const ROLE_GRANT: u16 = 0x10;
 /// How many [`Role::Grant`] roles there are: `Grant(0)..Grant(ROLE_GRANTS)`.
@@ -109,6 +111,11 @@ pub enum Role {
     /// A further handle, numbered by the spawner (`Grant(n)`, `n` below
     /// [`ROLE_GRANTS`]): a tree, an endpoint, a file the child knows to ask for.
     Grant(u8),
+    /// A directory the child works beneath: a `Cap<Dir>` the spawner minted
+    /// for it (`NODE_SUBDIR`), lent with the rights it holds or fewer. The
+    /// child reads it from its startup block; it is no descriptor and the
+    /// Linux personality does not number it.
+    Dir,
 }
 
 impl Role {
@@ -120,6 +127,7 @@ impl Role {
             Role::Out => ROLE_OUT,
             Role::Log => ROLE_LOG,
             Role::Console => ROLE_CONSOLE,
+            Role::Dir => ROLE_DIR,
             Role::Grant(n) => ROLE_GRANT + n as u16,
         }
     }
@@ -132,6 +140,8 @@ impl Role {
             ROLE_OUT => Some(Role::Out),
             ROLE_LOG => Some(Role::Log),
             ROLE_CONSOLE => Some(Role::Console),
+            #[cfg(not(feature = "role-dir-unknown-canary"))]
+            ROLE_DIR => Some(Role::Dir),
             _ if w >= ROLE_GRANT && w < ROLE_GRANT + ROLE_GRANTS as u16 => Some(Role::Grant((w - ROLE_GRANT) as u8)),
             _ => None,
         }
@@ -145,7 +155,7 @@ impl Role {
             Role::In => Some(0),
             Role::Out => Some(1),
             Role::Log => Some(2),
-            Role::Console => None,
+            Role::Console | Role::Dir => None,
             Role::Grant(n) => Some(3 + n as usize),
         }
     }
@@ -395,6 +405,9 @@ impl SpawnReq {
                 return e;
             }
             if m.is_endpoint() && m.perms != 0 && m.perms != crate::cap::CapPerms::WRITE.bits() as u32 {
+                return e;
+            }
+            if role == Role::Dir && (m.is_endpoint() || m.perms & !(crate::cap::CapPerms::RW.bits() as u32) != 0) {
                 return e;
             }
             if self.moves[..i].iter().any(|o| o.role == m.role) {

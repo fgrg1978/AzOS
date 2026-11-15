@@ -351,6 +351,7 @@ where the source states them.
 | `NODE_UNLINKAT` | 0x6615 | FS_MUTATE | Remove a file; with `UNLINK_DIR`, an empty directory (`NotEmpty`). |
 | `NODE_RENAMEAT` | 0x6616 | FS_MUTATE | Rename, both names beneath one directory handle, within one filesystem. |
 | `NODE_TRUNCATEAT` | 0x6617 | FS_MUTATE | Truncate or extend a file. |
+| `NODE_SUBDIR` | 0x6518 | FS_OPEN | Mint a `Cap<Dir>` for a strict subdirectory of the directory handle (`w0` the NUL-terminated name, `w1` the rights, `READ` and/or `WRITE`, a subset of the handle's): a child of the handle in the warrant tree (its caveats, deadline and revocation), with neither `DUP` nor `TRANSFER`; it leaves its holder only as a child's `Role::Dir`. `Invalid` for a name that is not strictly beneath the directory or rights outside `READ \| WRITE`, `NotDir`, `NotFound`, `CapPerms` for rights the handle lacks or a `WRITE` tree at or beneath `/fat/PKG` (`FS_PKG_DIR_RESERVED`), `TableFull`, `Unsupported` without Kconfig `FS_SUBDIR_CAPS`. |
 
 Every name of an `*at` op (and of `NODE_OPENAT`) is relative to the directory
 handle and stays beneath it (`RESOLVE_BENEATH`): an absolute name, or a `..`
@@ -762,6 +763,8 @@ ring-3 users share:
 | `ushell` | The `SYS_SPAWN_EX` request block (`SpawnReq` major 5, 192 bytes, `SPAWN_F_*`, the lend list: one entry per `Role` (`In`, `Out`, `Log`, `Console`, `Grant(n)`) with its `Shape` and its entry kind `MOVE_KIND_HANDLE`, `MOVE_KIND_ENDPOINT`, `MOVE_F_OFFER`), the `StartupBlock` (128 bytes, major 3: the roles lent, found by word, never by slot) a spawned child receives in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
 | `io_ring` | The io_ring page as ring 3 sees it: the version header at 0, offsets, ring sizes, opcodes and flags; the kernel's `IoRing` asserts its layout against them. |
 | `version` | The version header of the four structs that cross the boundary whole, and `check`. |
+| `ushell` | The `SYS_SPAWN_EX` request block (`SpawnReq` version 4, 184 bytes, `SPAWN_F_*`, the lend list: one entry per `Role` (`In`, `Out`, `Log`, `Console`, `Dir`, `Grant(n)`) with its `Shape` and its entry kind `MOVE_KIND_HANDLE`, `MOVE_KIND_ENDPOINT`, `MOVE_F_OFFER`), the `StartupBlock` (120 bytes, version 2: the roles lent, found by word, never by slot) a spawned child receives in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
+| `io_ring` | The io_ring page as ring 3 sees it: offsets, ring sizes, opcodes and flags; the kernel's `IoRing` asserts its layout against them. |
 | `foreign` | `ForeignFrame`, its alignment and red zone, the user flags mask, and the window the ring-3 runtime is mapped in (`RUNTIME_BASE`..`RUNTIME_LIMIT`, above the vDSO). |
 | `exit_note` | How a task ended (`ExitNote`, one 32-bit word: `Exited(code)` · `Stopped { forced, reason }` · `Faulted(kind)` · `Breach { kind, what }` · `Limit(what)`), the word `DOMAIN_WAIT`'s status, the death notice's `source_id` and the exit record carry; `Exited(0)` is 0. The Linux faces of a note (`128 + n`, the `wait4` status) are `azos_linux_abi::exit_status`'s. |
 | `trace` | The tracer's event classes and event ids, used with the `LOG_TRACE_*` ops. |

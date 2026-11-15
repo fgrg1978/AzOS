@@ -32,6 +32,16 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   may name (`abi = "native" | "linux"`), with `by_name`, `name` and
   `is_known`. It replaces the topology crate's `TaskAbi`. No wire word
   changes.
+- `invoke::NODE_SUBDIR` (0x6518, class `FS_OPEN`): mint a `Cap<Dir>` for a
+  strict subdirectory of a directory held, rights a subset of its own, a child
+  of it in the warrant tree, neither `DUP` nor `TRANSFER` (Kconfig
+  `FS_SUBDIR_CAPS`; `Unsupported` without it).
+- `ushell::Role::Dir` (`ROLE_DIR` 5): a directory the spawner minted, lent to a
+  child as a named role and read from its startup block. No layout grows:
+  `SpawnReq` stays version 4 and `StartupBlock` version 2. A reader built
+  before the word refuses a block that carries it (it names an unknown role);
+  a block without it reads as before.
+
 - `cap`: `CapKind::Thread` (9) and `ty::THREAD` (class 0): a thread of the
   holder's process, named by its handle and by no number. `call_error::ThreadError`
   (`Refused`, `Again`) is what `SYS_THREAD_CREATE` answers.

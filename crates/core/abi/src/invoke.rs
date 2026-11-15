@@ -557,6 +557,22 @@ pub const NODE_ACCEPT: u16 = op(CapKind::Node, CLASS_NET, 15);
 /// another tree of the task's row (`CapPerms` when none does). Returns `-1`
 /// when the open fails, `CapKind` for a handle that is not a directory.
 pub const NODE_OPENAT: u16 = op(CapKind::Node, CLASS_FS_OPEN, 12);
+/// Mint a `Cap<Dir>` for the directory `w0` (a NUL-terminated name beneath
+/// the directory the handle names, as [`NODE_OPENAT`]'s) with the rights `w1`
+/// (`CapPerms` bits, `READ` and/or `WRITE`, at least one; a bit the handle
+/// lacks is `CapPerms`, a bit beyond those two `Invalid`): returns the new
+/// handle. The new directory is a strict subdirectory: the name must lie
+/// beneath the handle's own and name an existing directory (`.`, `a/..` and
+/// a name that climbs out are `Invalid`). The handle is a child of the one it
+/// came from in the warrant tree, so its caveats, deadline and revocation
+/// are the parent's. It carries neither `DUP` nor `TRANSFER`: it is lent to a
+/// child only at spawn (`Role::Dir`), never sent. Needs `READ` on the
+/// directory. A `WRITE` handle at or beneath the package installer's subtree
+/// is `CapPerms` (`FS_PKG_DIR_RESERVED`). `NotFound` for no such directory,
+/// `NotDir` for a name that is a file, `NameTooLong` for a name whose join does not fit a tree's path,
+/// `TableFull` when the handle table or the table of minted directories is
+/// full, `Unsupported` without Kconfig `FS_SUBDIR_CAPS`.
+pub const NODE_SUBDIR: u16 = op(CapKind::Node, CLASS_FS_OPEN, 24);
 /// Map the file the handle names into the caller: `w0` the length, `w1` the
 /// byte offset into the file (a multiple of the page), `w2` the protection
 /// ([`crate::mem::Prot`], not `NONE`), `w3` the flags (exactly one of

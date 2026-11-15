@@ -1004,28 +1004,68 @@ mod ushell_blocks {
     /// (the one place a role is a number).
     #[test]
     fn the_role_words_and_the_linux_numbering() {
-        let all = [Role::In, Role::Out, Role::Log, Role::Console, Role::Grant(0), Role::Grant(7)];
+        let all = [Role::In, Role::Out, Role::Log, Role::Console, Role::Dir, Role::Grant(0), Role::Grant(7)];
         for r in all {
             assert_eq!(Role::from_word(r.word()), Some(r));
         }
-        assert_eq!((ROLE_IN, ROLE_OUT, ROLE_LOG, ROLE_CONSOLE, ROLE_GRANT, ROLE_GRANTS), (1, 2, 3, 4, 0x10, 8));
+        assert_eq!((ROLE_IN, ROLE_OUT, ROLE_LOG, ROLE_CONSOLE, ROLE_DIR, ROLE_GRANT, ROLE_GRANTS), (1, 2, 3, 4, 5, 0x10, 8));
         assert_eq!(Role::Grant(3).word(), 0x13);
-        for bad in [ROLE_NONE, 5, 0xf, 0x18, u16::MAX] {
+        for bad in [ROLE_NONE, 6, 0xf, 0x18, u16::MAX] {
             assert_eq!(Role::from_word(bad), None, "{bad:#x}");
         }
         assert_eq!(Role::In.linux_fd(), Some(0));
         assert_eq!(Role::Out.linux_fd(), Some(1));
         assert_eq!(Role::Log.linux_fd(), Some(2));
         assert_eq!(Role::Console.linux_fd(), None);
+        assert_eq!(Role::Dir.linux_fd(), None, "a directory is no descriptor");
         assert_eq!(Role::Grant(4).linux_fd(), Some(7));
         for fd in 0..11 {
             assert_eq!(Role::from_linux_fd(fd).and_then(Role::linux_fd), Some(fd).filter(|&f| f < 11));
         }
         assert_eq!(Role::from_linux_fd(11), None);
-        assert!(Role::In.reads() && !Role::Out.reads() && !Role::Log.reads() && !Role::Grant(0).reads());
+        assert!(Role::In.reads() && !Role::Out.reads() && !Role::Log.reads() && !Role::Grant(0).reads() && !Role::Dir.reads());
         assert_eq!((Shape::Bytes.word(), Shape::Records.word()), (SHAPE_BYTES, SHAPE_RECORDS));
         assert_eq!(Shape::from_word(2), None);
         assert_eq!(Shape::default(), Shape::Bytes);
+    }
+
+    /// **A directory is lent as `Role::Dir`, one, with rights of `READ | WRITE`
+    /// at most, and it reaches the child's block under that word.** A `Dir`
+    /// entry that names an endpoint, or asks for `DUP` or `TRANSFER`, is
+    /// malformed; the block a child reads carries the entry and finds it by its
+    /// word.
+    ///
+    /// **Canary.** `role-dir-unknown-canary`: the word is not one this ABI
+    /// names, so the entry is refused and the block does not validate.
+    #[test]
+    fn a_dir_role_carries_one_directory_and_no_delegation() {
+        let mut r = req();
+        r.nmoves = 1;
+        r.moves[0] = Move { perms: CapPerms::RW.bits() as u32, ..Move::handle(Role::Dir, 9) };
+        assert_eq!(r.check_shape(), Ok(()));
+        for bad in [
+            Move { perms: CapPerms::TRANSFER.bits() as u32, ..Move::handle(Role::Dir, 9) },
+            Move { perms: CapPerms::DUP.bits() as u32, ..Move::handle(Role::Dir, 9) },
+            Move::endpoint(Role::Dir, 9, false),
+            Move::handle(Role::Dir, 0),
+        ] {
+            r.moves[0] = bad;
+            assert!(r.check_shape().is_err(), "{bad:?}");
+        }
+        r.nmoves = 2;
+        r.moves[0] = Move::handle(Role::Dir, 9);
+        r.moves[1] = Move::handle(Role::Dir, 10);
+        assert!(r.check_shape().is_err(), "a role twice");
+
+        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        roles[2] = RoleEntry::new(Role::Dir, 0x55);
+        let mut out = [0u8; 256];
+        let n = layout_startup(&mut out, 0x1000, b"", 0, b"", 0, b"", 0, &roles).unwrap();
+        let b = StartupBlock::from_bytes(&out[..n]).unwrap();
+        assert!(b.validate());
+        assert_eq!(b.role(Role::Dir), Some(roles[2]));
+        assert_eq!(b.role(Role::Grant(0)), None);
+        assert_eq!(b.role(Role::Console), None);
     }
 
     fn req() -> SpawnReq {
