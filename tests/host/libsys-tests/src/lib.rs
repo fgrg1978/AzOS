@@ -1181,7 +1181,7 @@ mod abi_match {
     use azos_abi::version::Version;
 
     #[test]
-    fn the_kernel_must_serve_the_program() {
+    fn kernel_serves_the_program() {
         let serves = super::libsys::kernel_serves;
         let abi = azos_abi::ABI;
         assert!(serves(abi), "the same version");

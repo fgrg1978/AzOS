@@ -14754,8 +14754,8 @@ host_job host_canary_row "cap info: unknown query invalid canary" syscall-tests 
 host_job host_canary_row "futex: unknown op invalid canary" syscall-tests futex-unknown-op-invalid-canary expected_is_the_low_32_bits_and_the_high_ones_are_the_operation
 host_job host_canary_row "io_ring: unknown opcode invalid canary" ipc-tests ioring-unknown-op-invalid-canary an_unimplemented_opcode_refuses_instead_of_reporting_success
 # A package of a newer ABI minor, and a program whose kernel is of an older one, are refused.
-host_job host_canary_row "pkg: newer minor package admitted canary" pkg-tests version-newer-served-canary a_newer_minor_package_is_refused
-host_job host_canary_row "libsys: older kernel serves canary" libsys-tests version-newer-served-canary the_kernel_must_serve_the_program
+host_job host_canary_row "pkg: newer minor package admitted canary" pkg-tests version-newer-served-canary newer_minor_package_refused
+host_job host_canary_row "libsys: older kernel serves canary" libsys-tests version-newer-served-canary kernel_serves_the_program
 host_job host_canary_row "invoke: descriptor unread fields canary" syscall-tests invoke-desc-unused-canary \
     a_descriptor_sets_none_of_the_fields_an_op_does_not_read
 host_job host_canary_row "ipc: a sent badge canary" syscall-tests ipc-send-badge-canary \

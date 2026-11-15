@@ -372,7 +372,7 @@ tests/host/mcp-tests/src/json.rs	1
 tests/host/mcp-tests/src/jsonrpc.rs	3
 tests/host/mcp-tests/src/mcp.rs	1
 tests/host/mcpd-tests/src/tests.rs	31
-tests/host/micro-tests/src/kernel.rs	35
+tests/host/micro-tests/src/kernel.rs	34
 tests/host/micro-tests/src/lib.rs	32
 tests/host/mm-tests/src/aging.rs	18
 tests/host/mm-tests/src/buddy_tests.rs	19

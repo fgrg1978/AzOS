@@ -294,7 +294,7 @@ fn a_package_runs_only_where_its_manifest_says() {
 ///
 /// **Canary** `version-newer-served-canary`: the newer package is admitted.
 #[test]
-fn a_newer_minor_package_is_refused() {
+fn newer_minor_package_refused() {
     use azos_abi::version::Version;
     let d = dev();
     let newer = Version::new(azos_abi::ABI.major, azos_abi::ABI.minor + 1).to_word();
