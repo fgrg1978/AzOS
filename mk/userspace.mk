@@ -268,8 +268,11 @@ INA_DRV_FEATURES ?=
 INA219_AS_MODULE = $(shell grep -qs '^CONFIG_DRV_INA219_PLACEMENT_MODULE=y' $(or $(KCONFIG_CONFIG),.config) </dev/null && echo yes)
 INA_DRV_ALL_FEATURES = $(strip $(INA_DRV_FEATURES) $(if $(INA219_AS_MODULE),az))
 INA_DRV_FEATURES_ARG = $(if $(INA219_AS_MODULE),--no-default-features) $(if $(INA_DRV_ALL_FEATURES),--features '$(INA_DRV_ALL_FEATURES)')
-# What INADRV.ELF is built from: the chip's source, or (as a module host) not.
-INA_DRV_CHIP = $(if $(INA219_AS_MODULE),,$(INA219_CHIP_SRC))
+# What INADRV.ELF is built from besides its main.rs: the chip's source, or
+# (as a module host) the board constants, the host and the module loader.
+INA_DRV_AZ_SRC := crates/drivers/ina219/src/board.rs $(INA_DRV_DIR)/src/az.rs $(wildcard crates/core/azmod/src/*.rs) \
+                  $(wildcard crates/core/lx-loader/src/*.rs) crates/drivers/kit/src/az.rs
+INA_DRV_CHIP = $(if $(INA219_AS_MODULE),$(INA_DRV_AZ_SRC),$(INA219_CHIP_SRC))
 INA_DRV_SOURCE_CHECK = $(if $(INA219_AS_MODULE),@true,python3 tools/lint/chip_source_check.py ina219)
 $(OUT_BUILD)/ina_drv.features: FORCE
 	@mkdir -p $(OUT_BUILD)
