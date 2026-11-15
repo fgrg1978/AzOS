@@ -452,7 +452,7 @@ tests/host/pkg-tests/src/api.rs	2
 tests/host/pkg-tests/src/apply.rs	41
 tests/host/pkg-tests/src/auditor.rs	2
 tests/host/pkg-tests/src/azvol_mount.rs	10
-tests/host/pkg-tests/src/cases.rs	19
+tests/host/pkg-tests/src/cases.rs	20
 tests/host/pkg-tests/src/format.rs	2
 tests/host/pkg-tests/src/fuzz_entry.rs	2
 tests/host/pkg-tests/src/index.rs	23
