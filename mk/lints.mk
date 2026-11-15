@@ -157,6 +157,14 @@ SIZE_KCONFIG    := $(OUT_BUILD)/size-riscv64.config
 SIZE_TARGET_DIR := $(AZOS_OUT)/target/size
 SIZE_ELF        := $(SIZE_TARGET_DIR)/$(RISCV64_TARGET)/release/kernel
 SIZE_LABEL      := riscv64-qemu
+# The size kernels (and the native riscv64 one below) build their ring-3 images,
+# SDK and image table from a configuration other than the gate's, each in an
+# output root of its own: in $(AZOS_OUT) they rewrote the shared ELFs and
+# tables, and the cells, the split kernel and host-image-table rebuilt azos_caps,
+# the kernel and the SDK programs after them on every check0, and the next
+# check0's size step rebuilt them back.
+SIZE_OUT        := $(AZOS_OUT)/sel-size
+SIZE_MV_OUT     := $(AZOS_OUT)/sel-size-microvm
 .PHONY: size-kernel size-check size-update
 $(SIZE_KCONFIG): $(SIZE_DEFCONFIG) FORCE
 	@mkdir -p $(dir $@)
@@ -165,10 +173,10 @@ $(SIZE_KCONFIG): $(SIZE_DEFCONFIG) FORCE
 	@if cmp -s $@.new $@; then rm -f $@.new; else mv $@.new $@; fi
 
 size-kernel: $(SIZE_KCONFIG)
-	KCONFIG_CONFIG="$(SIZE_KCONFIG)" $(MAKE) --no-print-directory $(IMAGE_HASHES)
+	KCONFIG_CONFIG="$(SIZE_KCONFIG)" $(MAKE) --no-print-directory AZOS_OUT=$(SIZE_OUT) $(SIZE_OUT)/build/image_hashes.rs
 	rf="$$(python3 tools/build/kconfig_to_cargo.py --rustflags --toml --skip-base $(SIZE_KCONFIG))"; \
 	isa=""; [ -z "$$rf" ] || isa="target.$(RISCV64_TARGET).rustflags=[$$rf]"; \
-	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(SIZE_KCONFIG)" \
+	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(SIZE_KCONFIG)" AZOS_OUT=$(SIZE_OUT) \
 	    $(BUILDQ_BIN) $(CARGO) build --release --target-dir $(SIZE_TARGET_DIR) -p azos_kernel \
 	    $${isa:+--config "$$isa"} $$(python3 tools/build/kconfig_to_cargo.py $(SIZE_KCONFIG))
 	@$(MAKE) --no-print-directory prune
@@ -201,12 +209,12 @@ size-kernel-microvm:
 	    KCONFIG_CONFIG="$$k.new" $(PYTHON) -m olddefconfig >/dev/null; \
 	    if cmp -s "$$k.new" "$$k"; then rm -f "$$k.new"; else mv "$$k.new" "$$k"; fi; \
 	done
-	KCONFIG_CONFIG="$(OUT_BUILD)/size-x86_64-microvm.config" $(MAKE) --no-print-directory x86_64 \
+	KCONFIG_CONFIG="$(OUT_BUILD)/size-x86_64-microvm.config" $(MAKE) --no-print-directory AZOS_OUT=$(SIZE_MV_OUT) x86_64 \
 	    X86_64_DEFCONFIG=config/defconfigs/microvm-sbc-x86_64-dev+qemu.config \
 	    X86_64_KCONFIG=$(OUT_BUILD)/size-x86_64-microvm.config X86_64_TARGET_DIR=$(SIZE_MV_DIR)/x86_64 \
 	    X86_64_IMG=$(OUT_BUILD)/size-kernel-x86_64-microvm.elf \
 	    SDK_DIR_x86_64=$(AZOS_OUT)/sdk/x86_64-microvm
-	KCONFIG_CONFIG="$(OUT_BUILD)/size-aarch64-microvm.config" $(MAKE) --no-print-directory aarch64 \
+	KCONFIG_CONFIG="$(OUT_BUILD)/size-aarch64-microvm.config" $(MAKE) --no-print-directory AZOS_OUT=$(SIZE_MV_OUT) aarch64 \
 	    AARCH64_DEFCONFIG=config/defconfigs/microvm-sbc-aarch64-dev+qemu.config \
 	    AARCH64_KCONFIG=$(OUT_BUILD)/size-aarch64-microvm.config AARCH64_USER_KCONFIG=$(OUT_BUILD)/size-aarch64-microvm.config \
 	    AARCH64_KTARGET_ENV='CARGO_TARGET_DIR=$(SIZE_MV_DIR)/aarch64' AARCH64_ELF=$(SIZE_MV_ELF_aarch64) \
@@ -230,6 +238,7 @@ NATIVE_RV_DEFCONFIG := config/defconfigs/microvm-sbc-riscv64-dev+qemu.config
 NATIVE_RV_KCONFIG   := $(OUT_BUILD)/native-riscv64.config
 NATIVE_RV_DIR       := $(AZOS_OUT)/target/native-riscv64
 NATIVE_RV_ELF       := $(NATIVE_RV_DIR)/$(RISCV64_TARGET)/release/kernel
+NATIVE_RV_OUT       := $(AZOS_OUT)/sel-native
 .PHONY: native-kernel-riscv64 native-not-unix
 $(NATIVE_RV_KCONFIG): $(NATIVE_RV_DEFCONFIG) FORCE
 	@mkdir -p $(dir $@)
@@ -238,10 +247,10 @@ $(NATIVE_RV_KCONFIG): $(NATIVE_RV_DEFCONFIG) FORCE
 	@if cmp -s $@.new $@; then $(RM) $@.new; else mv $@.new $@; fi
 
 native-kernel-riscv64: $(NATIVE_RV_KCONFIG)
-	KCONFIG_CONFIG="$(NATIVE_RV_KCONFIG)" $(MAKE) --no-print-directory $(IMAGE_HASHES)
+	KCONFIG_CONFIG="$(NATIVE_RV_KCONFIG)" $(MAKE) --no-print-directory AZOS_OUT=$(NATIVE_RV_OUT) $(NATIVE_RV_OUT)/build/image_hashes.rs
 	rf="$$(python3 tools/build/kconfig_to_cargo.py --rustflags --toml --skip-base $(NATIVE_RV_KCONFIG))"; \
 	isa=""; [ -z "$$rf" ] || isa="target.$(RISCV64_TARGET).rustflags=[$$rf]"; \
-	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(NATIVE_RV_KCONFIG)" \
+	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(NATIVE_RV_KCONFIG)" AZOS_OUT=$(NATIVE_RV_OUT) \
 	    $(BUILDQ_BIN) $(CARGO) build --release --target-dir $(NATIVE_RV_DIR) -p azos_kernel \
 	    $${isa:+--config "$$isa"} $$(python3 tools/build/kconfig_to_cargo.py $(NATIVE_RV_KCONFIG))
 	@$(MAKE) --no-print-directory prune
