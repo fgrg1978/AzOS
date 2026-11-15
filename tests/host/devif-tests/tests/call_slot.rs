@@ -4,7 +4,7 @@
 //! who joins it, what an abandoned call leaves behind, and how long an idle
 //! task may sleep through a wake that came too early.
 
-use azos_devif::call_slot::{carried_deadline_ns, composes, park_reason, timed_wait_step, CallSlot, Poll, TimedWait, BUSY};
+use azos_devif::call_slot::{call_wait_for, carried_deadline_ns, composes, CallWait, park_reason, timed_wait_step, CallSlot, Poll, TimedWait, BUSY};
 use azos_idl::{IdlError, MsgDesc};
 
 fn req(word: u64) -> MsgDesc {
@@ -246,4 +246,29 @@ fn a_hung_server_frees_slot() {
     s.post(2, 300, None, &req(2)).expect("the slot is free for the next call");
     let next = s.take().unwrap();
     assert_eq!(next.msg.words[0], 2, "the next call is the one served");
+}
+
+const TIMER_HZ: u64 = 10_000_000;
+
+/// **A call with a deadline waits on the timer, to that deadline** (a user call
+/// as a kernel one: one rule), on the tick the deadline falls on, rounded up so
+/// it is never reached early.
+///
+/// **Canary.** `call-deadline-handoff-canary`: it takes the direct hand-off, and
+/// a server that never answers keeps the caller.
+#[test]
+fn a_deadline_waits_on_timer() {
+    assert_eq!(call_wait_for(2_000_000_000, 0, TIMER_HZ), CallWait::Timer(20_000_000));
+    assert_eq!(call_wait_for(150, 0, TIMER_HZ), CallWait::Timer(2), "rounded up: 1.5 ticks end at the second");
+}
+
+/// **A call without a deadline takes the direct hand-off, as before:** no timer
+/// is armed for a wait that only the answer ends. A deadline on a clock the
+/// timer does not read is not waited on either.
+///
+/// **Canary.** `call-wait-always-timed-canary`: the call sleeps on a timer of its own.
+#[test]
+fn no_deadline_takes_handoff() {
+    assert_eq!(call_wait_for(0, 0, TIMER_HZ), CallWait::Handoff);
+    assert_eq!(call_wait_for(2_000_000_000, 1, TIMER_HZ), CallWait::Handoff);
 }

@@ -65,6 +65,33 @@ pub fn timed_wait_step(now: u64, until: u64) -> TimedWait {
     }
 }
 
+/// How a task that called a ring-3 server waits for the answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CallWait {
+    /// Blocked on the reply, the server handed the cpu directly: a call with no
+    /// deadline, which nothing ends but the answer.
+    Handoff,
+    /// Asleep on a timer that the reply also ends, until this tick.
+    Timer(u64),
+}
+
+/// The wait of a call that carries deadline `eff_ns` on clock `clock_id`
+/// (0: none), for a timer of `freq` ticks per second. Only a deadline on the
+/// monotonic clock can be waited on by the timer; the descriptor checks have
+/// refused any other clock by now. Gate canaries `call-deadline-handoff-canary`
+/// (never in a build: a call with a deadline takes the hand-off, so a hung
+/// server keeps its caller) and `call-wait-always-timed-canary` (a call with no
+/// deadline sleeps on a timer of its own).
+pub fn call_wait_for(eff_ns: u64, clock_id: u32, freq: u64) -> CallWait {
+    if cfg!(feature = "call-wait-always-timed-canary") {
+        return CallWait::Timer(u64::MAX);
+    }
+    if eff_ns == 0 || clock_id != 0 || cfg!(feature = "call-deadline-handoff-canary") {
+        return CallWait::Handoff;
+    }
+    CallWait::Timer(azos_abi::time::ns_to_ticks_ceil(eff_ns, freq))
+}
+
 /// The call a client posted, or joined.
 #[derive(Clone, Copy)]
 pub struct Posted {

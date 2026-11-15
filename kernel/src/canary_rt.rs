@@ -509,6 +509,10 @@ pub(crate) const NAMES: &[&str] = &[
     // ipc_v2.rs `kernel_call_admitted`: a call by name that acts is made under
     // containment (ktest `kernel_named_act_call_is_refused_under_containment`).
     "kcall-contain-skip",
+    // ipc_v2.rs `call_task_served`: a call that times out in the queue does not
+    // give its capabilities back (ktest
+    // `a_user_call_that_times_out_in_the_queue_gets_its_capability_back`).
+    "call-timeout-strands-caps",
     // crates/core/ipc/src/ep_queue.rs `take_locked`: the v1 accept takes a
     // v2 call (four words, first capability) instead of refusing it (ktest
     // `ipc_v2_call_refused_by_v1_accept`).

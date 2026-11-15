@@ -210,6 +210,11 @@ hosted-startup-canary = []
 # refuse a call made where it may not block (under a spinlock). The ktest
 # `kernel_endpoint_call_is_refused_under_a_spinlock` must go red.
 kcall-atomic-canary = []
+# Canaries, never in a real build (ktests `a_user_call_with_a_deadline_to_a_hung_server_ends_at_it`,
+# `a_user_call_without_a_deadline_takes_the_handoff`): see `azos_devif::call_slot::call_wait_for`.
+call-deadline-handoff-canary = ["azos_devif/call-deadline-handoff-canary"]
+call-wait-always-timed-canary = ["azos_devif/call-wait-always-timed-canary"]
+call-abandon-answered-canary = ["azos_ipc/call-abandon-answered-canary"]
 # Host canary (syscall-tests futex_one_look.rs), never in a real build: a futex
 # wait takes its key from a lookup before the table's section and its value from
 # the look inside it, and a PI step uses its shm word whatever region it now is.

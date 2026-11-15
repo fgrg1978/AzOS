@@ -212,22 +212,10 @@ const ADMISSION: i64 = Status::Admission.to_syscall_ret();
 ///
 /// The caller is the running task, whatever its ring: it needs a `WRITE`
 /// capability on the endpoint in its own table, blocks until the server
-/// replies, and must not hold a spinlock while it does
-/// (`crate::kcall::call` checks that before it gets here).
+/// replies or, when the call carries a deadline, until it passes (`Deadline`:
+/// the call is withdrawn unless an answer published first), and must not hold a
+/// spinlock while it does (`crate::kcall::call` checks that before it gets here).
 pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
-    call_v2_in::<false>(ep_raw, d, out)
-}
-
-/// [`call_v2`] for the kernel's own caller (`crate::kcall::call`), which bounds
-/// its wait by the call's deadline: past it the call is withdrawn and the answer
-/// is `Deadline`. The syscall's body is the other instance, so its code is the
-/// one without the timer.
-pub(crate) fn call_v2_timed(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
-    call_v2_in::<true>(ep_raw, d, out)
-}
-
-#[inline(always)]
-fn call_v2_in<const TIMED: bool>(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
     let (caller_idx, caller_tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
     // A deadline already past (or a clock this kernel does not serve), or a
     // capability entry born expired, is refused before anything moves or is
@@ -299,7 +287,7 @@ fn call_v2_in<const TIMED: bool>(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) ->
     if let Some(key) = azos_ipc::endpoint::host_key(dest.owner) {
         return call_kernel_hosted(key, caller_tid, ep_raw, d, eff, label, nx, out);
     }
-    call_task_served::<TIMED>(caller_idx, caller_tid, dest, &xs[..nx], badge, label, d, eff, out)
+    call_task_served(caller_idx, caller_tid, dest, &xs[..nx], badge, label, d, eff, out)
 }
 
 /// The kernel's own call to the task-served endpoint `r` (a packed
@@ -354,7 +342,7 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
         }
     }
     let label = azos_ipc::endpoint::label::outgoing(caller_tid, d.label);
-    call_task_served::<true>(caller_idx, caller_tid, dest, &[], 0, label, d, eff, out)
+    call_task_served(caller_idx, caller_tid, dest, &[], 0, label, d, eff, out)
 }
 
 /// May the kernel make a call by name while containment is `contained`? Only
@@ -372,12 +360,22 @@ pub fn canary_contain_skip() {
     CANARY_CONTAIN_SKIP.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Runtime canary `call-timeout-strands-caps`: a call that times out in the
+/// queue does not give its capabilities back (the ktest
+/// `a_user_call_that_times_out_in_the_queue_gets_its_capability_back` goes red).
+static CANARY_TIMEOUT_STRANDS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the `call-timeout-strands-caps` canary (boot only).
+pub fn canary_timeout_strands() {
+    CANARY_TIMEOUT_STRANDS.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// [`call_v2`] past the resolution: queue the call on the task serving
 /// `dest`, moving `xs`, and wait for the answer. `eff` is the deadline the
 /// call carries: the caller's own, or the ceiling it inherits
 /// ([`chain_deadline`]).
 #[allow(clippy::too_many_arguments)]
-fn call_task_served<const TIMED: bool>(
+fn call_task_served(
     caller_idx: usize, caller_tid: u32, dest: azos_ipc::endpoint::Dest, xs: &[CapXfer], badge: u32, label: u32,
     d: &MsgDesc, eff: u64, out: &mut MsgDesc,
 ) -> i64 {
@@ -435,11 +433,15 @@ fn call_task_served<const TIMED: bool>(
     let mut answer: Option<[u64; WORDS]> = None;
     let mut result = REFUSED;
     let mut completed = false;
-    // A kernel caller with a deadline sleeps on a timer, which the reply ends
-    // as it ends the untimed wait (`azos_sched::wait::client_waits_on`); the
-    // syscall's instance has none of this.
-    let until = (TIMED && eff != 0 && d.clock_id == 0)
-        .then(|| azos_abi::time::ns_to_ticks_ceil(eff, azos_drv_sys::timebase::TIMER_FREQ));
+    // A call with a deadline sleeps on a timer, which the reply ends as it ends
+    // the untimed wait (`azos_sched::wait::client_waits_on`); one without takes
+    // the direct hand-off to the server, as before.
+    let until = match azos_devif::call_slot::call_wait_for(eff, d.clock_id, azos_drv_sys::timebase::TIMER_FREQ) {
+        azos_devif::call_slot::CallWait::Timer(t) => Some(t),
+        azos_devif::call_slot::CallWait::Handoff => None,
+    };
+    #[cfg(feature = "ktest")]
+    wait_hit(caller_idx, until.is_some());
     let mut timed_out = false;
     for turn in 0..azos_limits::IPC_CALL_WAKE_RETRIES as u32 {
         match until {
@@ -481,7 +483,7 @@ fn call_task_served<const TIMED: bool>(
                             // The reply published first: the next turn collects it.
                             fastcall::Settled::Answered => continue,
                             fastcall::Settled::Abandoned(a) => {
-                                if a.was_queued {
+                                if a.was_queued && !CANARY_TIMEOUT_STRANDS.load(core::sync::atomic::Ordering::Relaxed) {
                                     give_back(server, caller_tid, &xs[..nx], got);
                                 }
                                 timed_out = true;
@@ -517,6 +519,28 @@ fn call_task_served<const TIMED: bool>(
         }
     }
     result
+}
+
+/// Per caller task slot: the waits of its calls to a task-served endpoint that
+/// slept on a timer (`.0`) and that took the direct hand-off (`.1`); ktest
+/// builds only, read by the ktests of the call's wait (`wait_hits_of`).
+#[cfg(feature = "ktest")]
+static WAIT_HITS: [[core::sync::atomic::AtomicU32; 2]; azos_limits::MAX_TASKS] =
+    [const { [core::sync::atomic::AtomicU32::new(0), core::sync::atomic::AtomicU32::new(0)] }; azos_limits::MAX_TASKS];
+
+#[cfg(feature = "ktest")]
+fn wait_hit(slot: usize, timed: bool) {
+    if let Some(w) = WAIT_HITS.get(slot) {
+        w[usize::from(!timed)].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The (timer, hand-off) waits slot `slot` made; ktest builds only.
+#[cfg(feature = "ktest")]
+pub fn wait_hits_of(slot: usize) -> (u32, u32) {
+    WAIT_HITS.get(slot).map_or((0, 0), |w| {
+        (w[0].load(core::sync::atomic::Ordering::Relaxed), w[1].load(core::sync::atomic::Ordering::Relaxed))
+    })
 }
 
 /// Has the clock reached `until`, the tick a timed wait ends at

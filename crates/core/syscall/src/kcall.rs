@@ -80,7 +80,7 @@ pub fn admit_blocking() -> Result<(), i64> {
 pub fn call(ep: u32, msg: &mut MsgDesc) -> Result<(), i64> {
     admit_blocking()?;
     let req = *msg;
-    match crate::ipc_v2::call_v2_timed(ep as u64, &req, msg) {
+    match crate::ipc_v2::call_v2(ep as u64, &req, msg) {
         0 => Ok(()),
         e => Err(e),
     }

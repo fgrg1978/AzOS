@@ -25,6 +25,10 @@ badge-without-controller-canary = []
 call-slot-park-canary = []
 # Canary: `call_slot::timed_wait_step` never ends the wait of a call at its deadline (the host test `a_wait_ends_at_deadline` goes red).
 call-wait-untimed-canary = []
+# Canary: a call with a deadline takes the direct hand-off and so waits for ever on a hung server (the host test `a_deadline_waits_on_timer` goes red).
+call-deadline-handoff-canary = []
+# Canary: a call with no deadline waits on a timer, not on the direct hand-off (the host test `no_deadline_takes_handoff` goes red).
+call-wait-always-timed-canary = []
 # Canary: a client that joins a call posted and not yet taken does not wake the
 # call task (`a_client_that_joins_a_posted_call_wakes_the_task` goes red).
 call-slot-joiner-canary = []

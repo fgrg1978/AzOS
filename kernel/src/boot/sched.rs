@@ -322,6 +322,10 @@ pub(crate) fn install_sched_hooks() {
     if canary!("kcall-contain-skip") {
         azos_syscall::ipc_v2::canary_contain_skip();
     }
+    // A call that times out in the queue strands what it moved.
+    if canary!("call-timeout-strands-caps") {
+        azos_syscall::ipc_v2::canary_timeout_strands();
+    }
     // Runtime canary: the v1 accept takes a v2 call.
     if canary!("ipc-v1-takes-v2") {
         azos_ipc::ep_queue::canary_v1_takes_v2();
