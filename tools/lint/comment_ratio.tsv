@@ -10,7 +10,7 @@ arch/facade	97	23	18	17	598
 arch/riscv	10364	1803	824	801	331
 arch/x86_64	19850	3186	1372	985	279
 crates/core/abi	8117	3128	697	274	505
-crates/core/actuation	10241	2626	532	926	399
+crates/core/actuation	10612	2708	533	929	393
 crates/core/azos-config	783	90	19	56	211
 crates/core/bytepipe	398	36	18	13	168
 crates/core/channel	171	58	34	6	573
@@ -18,7 +18,7 @@ crates/core/chaos	346	56	34	5	275
 crates/core/common	1514	325	162	54	357
 crates/core/config	1022	235	108	78	412
 crates/core/crypto	4298	713	426	223	317
-crates/core/decision	4694	750	219	413	294
+crates/core/decision	4702	752	219	419	296
 crates/core/devif	7036	1826	1032	92	419
 crates/core/energy	4423	911	396	78	313
 crates/core/ext-api	131	58	13	2	557
@@ -36,7 +36,7 @@ crates/core/libsys-macros	272	3	32	7	154
 crates/core/limits	1168	18	67	301	330
 crates/core/linux-abi	2481	466	154	58	273
 crates/core/lx-loader	1932	293	102	66	239
-crates/core/mm	33173	7133	1615	2012	324
+crates/core/mm	33172	7132	1615	2012	324
 crates/core/ota	5318	1232	292	395	361
 crates/core/percpu	743	141	66	15	299
 crates/core/personality	111	29	12	2	387
@@ -49,16 +49,16 @@ crates/core/seclog	2825	357	147	55	198
 crates/core/stdrt	2713	350	201	120	247
 crates/core/sync	9417	2145	721	501	358
 crates/core/syscall	31179	5298	1791	2290	301
-crates/core/topology	18117	3698	493	1417	310
+crates/core/topology	18216	3713	493	1417	309
 crates/core/trace	2443	326	89	64	196
 crates/core/wcet-macro	239	9	41	42	385
-crates/domains/robot/behavior	2883	679	170	290	395
+crates/domains/robot/behavior	3035	706	170	290	384
 crates/domains/robot/bench	111	10	7	5	198
 crates/domains/robot/degrade-policy	180	30	21	54	583
 crates/domains/robot/flight	2146	477	140	205	383
 crates/domains/robot/nav	979	116	15	74	209
 crates/domains/robot/robot	1315	390	42	106	409
-crates/domains/robot/safety-core	2783	389	68	323	280
+crates/domains/robot/safety-core	2919	403	72	323	273
 crates/domains/robot/sensors	129	17	6	4	209
 crates/domains/robot/telemetry	369	53	30	12	257
 crates/drivers	73	1	0	15	219
@@ -76,7 +76,7 @@ crates/drivers/dma	1528	319	185	60	369
 crates/drivers/dtb	4976	980	8	334	266
 crates/drivers/fb	1769	195	128	75	225
 crates/drivers/firmware	625	165	48	17	368
-crates/drivers/gpio	1913	365	147	107	324
+crates/drivers/gpio	1918	366	147	107	323
 crates/drivers/gps	563	74	11	54	247
 crates/drivers/hwbus	2279	397	178	54	276
 crates/drivers/imu	274	51	11	6	248
@@ -85,7 +85,7 @@ crates/drivers/input	1356	179	208	41	316
 crates/drivers/input/wire	559	107	46	16	302
 crates/drivers/iommu	2839	317	140	113	201
 crates/drivers/irqchip	1020	211	96	25	325
-crates/drivers/kill-switch	229	22	37	32	397
+crates/drivers/kill-switch	231	22	37	33	398
 crates/drivers/kit	420	43	22	8	174
 crates/drivers/lx/emul	9025	928	407	187	169
 crates/drivers/net	5121	875	315	219	275
@@ -113,9 +113,9 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	17731	3789	336	2255	360
 crates/net/tftp	878	197	73	113	436
-kernel	76435	8091	4034	8383	268
+kernel	76441	8091	4034	8383	268
 userspace/bench/latbench	226	17	31	33	358
-userspace/bench/vsbench	8506	1441	90	816	276
+userspace/bench/vsbench	8541	1447	90	816	275
 userspace/bench/vssrv	45	3	16	2	467
 userspace/drivers/buzz_drv	299	28	40	16	281
 userspace/drivers/gpio_drv	127	13	15	5	260

@@ -73,7 +73,7 @@ tests/host/actuation-tests/src/chain_deadline.rs	1
 tests/host/actuation-tests/src/deadline.rs	9
 tests/host/actuation-tests/src/decision_sink.rs	4
 tests/host/actuation-tests/src/envelope.rs	17
-tests/host/actuation-tests/src/estop_ingress_tests.rs	52
+tests/host/actuation-tests/src/estop_ingress_tests.rs	63
 tests/host/actuation-tests/src/estop_refusal.rs	1
 tests/host/actuation-tests/src/ext_conformance.rs	5
 tests/host/actuation-tests/src/freshness_tests.rs	12
@@ -126,7 +126,7 @@ tests/host/behavior-tests/src/camera_tests.rs	6
 tests/host/behavior-tests/src/containment_tests.rs	11
 tests/host/behavior-tests/src/durable_queues.rs	11
 tests/host/behavior-tests/src/estop_release_authority.rs	27
-tests/host/behavior-tests/src/lib.rs	148
+tests/host/behavior-tests/src/lib.rs	150
 tests/host/behavior-tests/src/ml_tests.rs	21
 tests/host/behavior-tests/src/motor_stop_latch.rs	9
 tests/host/behavior-tests/src/operator_key_source.rs	3
@@ -210,7 +210,7 @@ tests/host/drivers-tests/src/dwmac_tests.rs	21
 tests/host/drivers-tests/src/dwmshc_tests.rs	30
 tests/host/drivers-tests/src/gpio_chips_tests.rs	6
 tests/host/drivers-tests/src/gpio_count_tests.rs	1
-tests/host/drivers-tests/src/gpio_debounce_tests.rs	10
+tests/host/drivers-tests/src/gpio_debounce_tests.rs	11
 tests/host/drivers-tests/src/gpio_edge_path_tests.rs	6
 tests/host/drivers-tests/src/gpio_jh7110_irq_tests.rs	5
 tests/host/drivers-tests/src/gpio_k1_tests.rs	13
@@ -340,7 +340,7 @@ tests/host/ipc-tests/src/refcount_wrap.rs	2
 tests/host/ipc-tests/tests/pipe_ends.rs	15
 tests/host/kaslr-tests/src/elf.rs	5
 tests/host/kaslr-tests/src/lib.rs	37
-tests/host/latch-proof/src/bounded.rs	5
+tests/host/latch-proof/src/bounded.rs	8
 tests/host/libsys-tests/src/capdir.rs	3
 tests/host/libsys-tests/src/jump_sites.rs	7
 tests/host/libsys-tests/src/lib.rs	44
@@ -674,7 +674,7 @@ tests/host/topology-tests/src/principal_session.rs	5
 tests/host/topology-tests/src/ring3_priority_order.rs	6
 tests/host/topology-tests/src/subtree_policy.rs	2
 tests/host/topology-tests/src/topo_rows.rs	70
-tests/host/topology-tests/src/topo_rows_c.rs	19
+tests/host/topology-tests/src/topo_rows_c.rs	20
 tests/host/topology-tests/src/usb_volume_grant.rs	2
 tests/host/tpm-tests/src/adapters.rs	11
 tests/host/tpm-tests/src/banks.rs	3
