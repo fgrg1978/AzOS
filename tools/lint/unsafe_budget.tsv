@@ -111,7 +111,7 @@ crates/drivers/rtc	0	0	0	0	1	0
 crates/drivers/scsi	0	0	0	0	1	0
 crates/drivers/sensor	2	2	0	0	0	16
 crates/drivers/soc	0	0	0	0	1	0
-crates/drivers/sys	32	2	3	0	0	53
+crates/drivers/sys	32	2	3	0	0	55
 crates/drivers/thermal	0	0	0	0	1	0
 crates/drivers/tpm	0	0	0	0	1	0
 crates/drivers/usb	19	1	1	0	0	33
@@ -189,4 +189,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	491
+@unsafe-share	492
