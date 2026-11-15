@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 923. Domains: 11.
+Options and choices: 924. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 886 | 245 | 37 | 0 |
-| robot | 919 | 282 | 4 | 32 |
-| industrial | 887 | 267 | 36 | 0 |
-| automotive | 886 | 267 | 37 | 0 |
-| firmware | 852 | 195 | 71 | 0 |
-| iot-hmi | 886 | 266 | 37 | 0 |
-| wearable | 852 | 206 | 71 | 0 |
-| gateway | 886 | 261 | 37 | 0 |
-| desktop | 886 | 278 | 37 | 0 |
-| server | 886 | 274 | 37 | 0 |
-| microvm | 886 | 229 | 37 | 0 |
+| generic | 887 | 245 | 37 | 0 |
+| robot | 920 | 283 | 4 | 32 |
+| industrial | 888 | 268 | 36 | 0 |
+| automotive | 887 | 268 | 37 | 0 |
+| firmware | 853 | 195 | 71 | 0 |
+| iot-hmi | 887 | 267 | 37 | 0 |
+| wearable | 853 | 207 | 71 | 0 |
+| gateway | 887 | 262 | 37 | 0 |
+| desktop | 887 | 278 | 37 | 0 |
+| server | 887 | 274 | 37 | 0 |
+| microvm | 887 | 229 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -1292,6 +1292,7 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `BOOT_SLOTS` | A/B boot slots: slot validation, boot counter, recovery mode, boot confirmation | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
 | `IMAGE_TRUST_LOADER` | The loader vouches for the kernel image (no slot image check) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● |
+| `KEY_ROTATION` | Update key rotation and revocation (a key set with a key epoch) | ○ | ● | ● | ● | ○ | ● | ● | ● | ○ | ○ | ○ |
 | `OTA_FLOOR_BOOTMETA` | BOOTMETA: the FAT volume's boot record only | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `OTA_FLOOR_TPM_NV` | TPM NV: BOOTMETA and a TPM NV index, the higher wins | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `OTA_LOADER_ATTESTS_SLOT` | The loader always names the slot it loaded (azos.slot=) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
