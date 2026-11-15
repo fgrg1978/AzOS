@@ -73,7 +73,7 @@ crates/drivers/api	0	0	0	0	1	0
 crates/drivers/baro	0	0	0	0	1	0
 crates/drivers/base	0	0	0	0	1	0
 crates/drivers/block	87	7	1	0	0	91
-crates/drivers/bus	11	1	1	0	0	61
+crates/drivers/bus	11	1	1	0	0	45
 crates/drivers/buzzer	0	0	0	0	1	0
 crates/drivers/cam-ring	5	0	1	0	0	78
 crates/drivers/camera	0	0	0	0	1	0
@@ -176,4 +176,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	496
+@unsafe-share	494
