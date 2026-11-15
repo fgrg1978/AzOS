@@ -1,9 +1,6 @@
 # Native driver modules (`.az`)
 
-> **Status:** draft (the ring-3 placement `m` and the linked placement `y`
-> are implemented for the INA219; the in-kernel placement `d`, the automatic
-> choice in `azos_topology::placement`, run-time load triggers and the
-> vsbench lane are proposed)
+> **Status:** draft
 > **Supersedes:** none
 > **Superseded by:** none
 
@@ -13,7 +10,7 @@ A driver of this tree is one source written against the driver kit
 (`azos_drvkit`). Kconfig places each driver: `y` links it into the kernel
 (monomorphised, the code it has today), `m` builds it on its own as a signed
 module (`NAME.AZ`) that a ring-3 host loads, unloads and replaces while the
-system runs, and `d` (proposed) loads the same file into the kernel. A module
+system runs, and `d` loads the same file into the kernel (designed here, not built). A module
 is admitted by its signature, never by a table compiled into the kernel, so a
 changed driver is rebuilt and shipped alone. The module declares what it is
 and where it may run; Kconfig decides within that.
@@ -134,7 +131,7 @@ a placement the note does not allow (`Note::allows`,
   (`kconfig_to_cargo.py`, the neverallow `safety-read-device-not-ring3`,
   `azos_topology::placement::Elastic`).
 - `RT` drivers on a control path default to `y`.
-- `auto` (proposed): `azos_azmod::auto` puts a module in ring 0 when the
+- `auto`: `azos_azmod::auto` puts a module in ring 0 when the
   ring-3 cost of one budget period, `(irq_rate_hz x latency_budget_us +
   ops_per_period) x` the p99.9 of one ring-3 event (an interrupt woken to
   user space, or one ring round trip) on that board, exceeds a Kconfig
@@ -149,7 +146,7 @@ and two ops a period; its Kconfig default stays `RING3` (linked into
 
 Source: `crates/core/azmod/src/placement.rs`, `config/subsys/Kconfig.drivers`.
 
-### The vsbench lane the automatic choice reads (proposed)
+### The vsbench lane the automatic choice reads
 
 `drv-event-ring3`: per ISA and board, the p50, p99 and p99.9 of (a) a device
 interrupt to the first instruction of the ring-3 host's handler (a port wait
@@ -183,7 +180,7 @@ into two slots: the running module's and its replacement's.
   one unloaded and the new one entered. A refusal up to that point (a bad
   signature, another kit major) leaves the old module running untouched.
 
-The triggers (proposed): the host loads a module when its device is
+The triggers: the host loads a module when its device is
 admitted (a hot-plug, a topology bind) or on an administrator's request
 through an endpoint the host serves, unloads it when the device goes or on
 request, and replaces it on request; the ring-3 INA219 host loads it once at
@@ -231,7 +228,7 @@ the kit's table, not the kernel's symbols. What it may reach is its row's
 grants. Its cost is one ring crossing per event, which is what the automatic
 placement weighs.
 
-### `d`: the same file in ring 0 (proposed)
+### `d`: the same file in ring 0
 
 The in-kernel loader takes the same `.az`: the kernel verifies it as above,
 relocates it into kernel text with the kit imports resolved to the kernel
@@ -241,7 +238,7 @@ class ops), each target a landing pad (`BTI` on aarch64, `endbr64` on x86_64,
 `Zicfilp` on riscv64). It needs: a kernel module window within branch reach of
 the kernel text, W^X kernel mappings made at load, the kit's kernel backend
 as `extern "C"` functions, the note's `KERNEL` bit, and a refusal of every
-`SAFETY_READ` or `BEFORE_DEVHOST` module. It is the next front.
+`SAFETY_READ` or `BEFORE_DEVHOST` module. It is not built yet.
 
 ## Alternatives considered
 
