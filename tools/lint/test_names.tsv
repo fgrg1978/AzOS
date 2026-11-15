@@ -668,8 +668,8 @@ tests/host/tls-tests/tests/tls.rs	9
 tests/host/topology-tests/src/boot_admission_tests.rs	9
 tests/host/topology-tests/src/input_trusted_tests.rs	2
 tests/host/topology-tests/src/launch_grants.rs	6
-tests/host/topology-tests/src/lib.rs	219
-tests/host/topology-tests/src/placement_tests.rs	9
+tests/host/topology-tests/src/lib.rs	220
+tests/host/topology-tests/src/placement_tests.rs	10
 tests/host/topology-tests/src/pm_endpoint_tests.rs	3
 tests/host/topology-tests/src/principal_session.rs	5
 tests/host/topology-tests/src/ring3_priority_order.rs	6
