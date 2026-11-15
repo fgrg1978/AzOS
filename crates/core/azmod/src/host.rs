@@ -129,6 +129,9 @@ impl<P: Platform> Host<P> {
         let token = self.platform.verify(file, name).ok_or(Refusal::KernelRefused)?;
         let (_, payload) = split(file)?;
         let adm = admit(payload, self.isa, az::place::RING3, self.held)?;
+        if name.strip_suffix(crate::SUFFIX) != Some(adm.note.name()) {
+            return Err(Refusal::Name);
+        }
         let (base, size, page) = self.window;
         let part = size / SLOTS as u64 / page * page;
         let place = Window::new(base + slot as u64 * part, part, page)

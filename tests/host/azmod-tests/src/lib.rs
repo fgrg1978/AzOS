@@ -260,6 +260,13 @@ fn a_forbidden_placement_is_refused() {
 }
 
 #[test]
+fn a_renamed_module_is_refused() {
+    let mut h = host(Isa::X86_64);
+    assert_eq!(h.load(&module("x86_64"), b"BUZZER.AZ", &EXPORTS).err(), Some(Refusal::Name));
+    assert!(h.platform.maps.is_empty());
+}
+
+#[test]
 fn an_ungranted_capability_is_refused() {
     let mut h = Host::new(Fake::default(), Isa::Riscv64, 0, WINDOW.0, WINDOW.1, WINDOW.2);
     assert_eq!(h.load(&module("riscv64"), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::NotGranted(grant::I2C)));
