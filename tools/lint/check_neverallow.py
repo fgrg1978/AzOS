@@ -233,8 +233,10 @@ def relax_sizes(cfg_path, why):
 
 
 def target_dir(key):
-    """One target dir per distinct topology key, so a differing feature set never rebuilds another's."""
-    if key is None:
+    """With NEVERALLOW_PER_KEY_TARGETS=1, one target dir per distinct topology key: a persistent output
+    dir then reruns nothing for an unchanged topology. A cold dir builds the checker once per key, so
+    the default is the one shared dir."""
+    if key is None or os.environ.get("NEVERALLOW_PER_KEY_TARGETS") != "1":
         return TARGET_DIR
     return os.path.join(TARGET_DIR, hashlib.sha1(repr(key).encode()).hexdigest()[:12])
 
