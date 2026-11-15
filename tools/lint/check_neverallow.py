@@ -37,12 +37,12 @@ it would be one that checks nothing. Three outcomes, never conflated: refused
     python3 tools/lint/check_neverallow.py [--list] [--canary] [--only SUBSTRING]
 """
 
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
@@ -56,6 +56,9 @@ TOPOLOGY_SRC = os.path.join(ROOT, "crates", "core", "topology", "src")
 DEFCONFIGS = os.path.join(ROOT, "config", "defconfigs")
 MICRO_DEFCONFIG = "generic-embedded-riscv64-dev+board-generic+micro.config"
 TARGET_DIR = os.path.join(out_root(), "target", "neverallow-check")
+# Configurations live at stable paths: a build script that watches its config by path (azos_limits)
+# reruns for every new path, and the same content at the same path is a cache hit.
+CONFIG_DIR = os.path.join(out_root(), "build", "neverallow")
 
 # Configurations (by name) that may fail azos_limits validation even with the
 # size symbols relaxed, and be left unchecked. Empty: a configuration that
@@ -140,28 +143,41 @@ class Config:
 def expand(kconf, text, path):
     """Write `text` as a config, expand it as `olddefconfig` does, return the
     parsed result and the warnings the expansion raised."""
-    with open(path, "w", encoding="utf-8") as fh:
+    scratch = path + ".new"
+    with open(scratch, "w", encoding="utf-8") as fh:
         fh.write(text)
     before = len(kconf.warnings)
-    kconf.load_config(path)
-    kconf.write_config(path)
+    kconf.load_config(scratch)
+    kconf.write_config(scratch)
+    replace_if_changed(scratch, path)
     return k2c.read_dot_config(path), list(kconf.warnings[before:])
 
 
-def configs(tmp, only):
+def replace_if_changed(scratch, path):
+    """Move `scratch` over `path` unless the content is the same (keeps the mtime cargo watches)."""
+    try:
+        with open(scratch, "rb") as a, open(path, "rb") as b:
+            same = a.read() == b.read()
+    except OSError:
+        same = False
+    if same:
+        os.unlink(scratch)
+    else:
+        os.replace(scratch, path)
+
+
+def configs(only):
     from kconfiglib import Kconfig
 
     os.chdir(ROOT)
     kconf = Kconfig("Kconfig", warn_to_stderr=False)
     out = []
-    n = 0
+    os.makedirs(CONFIG_DIR, exist_ok=True)
 
     def add(name, text, micro=False):
-        nonlocal n
         if only and only not in name:
             return
-        n += 1
-        path = os.path.join(tmp, f"c{n}.config")
+        path = os.path.join(CONFIG_DIR, re.sub(r"[^A-Za-z0-9_.+-]", "_", name) + ".config")
         cfg, warns = expand(kconf, text, path)
         if warns:
             raise RuntimeError(f"{name}: the expansion warns: {warns[0]}")
@@ -210,14 +226,22 @@ def relax_sizes(cfg_path, why):
         else:
             text += line + "\n"
     out = cfg_path + ".relaxed"
-    with open(out, "w", encoding="utf-8") as fh:
+    with open(out + ".new", "w", encoding="utf-8") as fh:
         fh.write(text)
+    replace_if_changed(out + ".new", out)
     return out
 
 
-def run_checker(cfg_path, features, files=()):
+def target_dir(key):
+    """One target dir per distinct topology key, so a differing feature set never rebuilds another's."""
+    if key is None:
+        return TARGET_DIR
+    return os.path.join(TARGET_DIR, hashlib.sha1(repr(key).encode()).hexdigest()[:12])
+
+
+def run_checker(cfg_path, features, files=(), key=None):
     """`(returncode, output)` of topo_neverallow built for this configuration."""
-    env = dict(os.environ, KCONFIG_CONFIG=os.path.abspath(cfg_path), CARGO_TARGET_DIR=TARGET_DIR)
+    env = dict(os.environ, KCONFIG_CONFIG=os.path.abspath(cfg_path), CARGO_TARGET_DIR=target_dir(key))
     feats = " ".join(f if f in ("dev-key",) or f.startswith("emit-target-") else f"azos_topology/{f}"
                      for f in features)
     cmd = [cargo(), "run", "-q", "--release", "--bin", "topo_neverallow", "--features", feats]
@@ -233,7 +257,7 @@ def canary(cs):
     feats = c.features + ["neverallow-row-canary"]
     if c.isa_feature:
         feats.append(c.isa_feature)
-    rc, out = run_checker(c.path, feats)
+    rc, out = run_checker(c.path, feats, key=c.key + ("canary",))
     if rc == 1 and "REFUSED rule 0 (actuation-outside-actuation-row)" in out and "NEVERALLOW.ELF" in out:
         print(f"check-neverallow: canary refused: {out.splitlines()[-1][:160]}")
         return 0
@@ -248,8 +272,8 @@ def canary(cs):
 def main():
     argv = sys.argv[1:]
     only = argv[argv.index("--only") + 1] if "--only" in argv else None
-    with tempfile.TemporaryDirectory() as tmp:
-        cs = configs(tmp, only)
+    if True:
+        cs = configs(only)
         if "--list" in argv:
             for c in cs:
                 print(f"{c.name}: {' '.join(c.features)} {c.isa_feature or ''}".rstrip())
@@ -259,7 +283,7 @@ def main():
         groups = {}
         for c in cs:
             groups.setdefault(c.key, []).append(c)
-        micro_dir = os.path.join(tmp, "micro-topology")
+        micro_dir = os.path.join(CONFIG_DIR, "micro-topology")
         failures, unbuildable = [], []
         for key, members in groups.items():
             c = members[0]
@@ -269,7 +293,7 @@ def main():
                 subprocess.run([sys.executable, os.path.join(ROOT, "tools/build/micro_topology.py"), micro_dir],
                                check=True, capture_output=True)
                 files = (os.path.join(micro_dir, "CAPS.TOM"), os.path.join(micro_dir, "SCHED.TOM"))
-            rc, out = run_checker(c.path, feats, files)
+            rc, out = run_checker(c.path, feats, files, c.key)
             names = ", ".join(m.name for m in members)
             # `azos_limits` refuses a configuration whose sizes no kernel
             # could be built from (a heap as large as the RAM, say). That is
@@ -281,7 +305,7 @@ def main():
                 relaxed = relax_sizes(c.path, why.group(1))
                 if relaxed:
                     print(f"check-neverallow: {names}: sizes relaxed ({why.group(1)[:90]}...)")
-                    rc, out = run_checker(relaxed, feats, files)
+                    rc, out = run_checker(relaxed, feats, files, c.key)
                     why = re.search(r"validation FAIL: (.*)", out)
             if rc != 0 and why and "neverallow: REFUSED" not in out:
                 unbuildable.append((names, why.group(1)[:140], all(m.name in UNBUILDABLE_OK for m in members)))
