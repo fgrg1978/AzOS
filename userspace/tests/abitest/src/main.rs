@@ -3314,8 +3314,10 @@ fn check_user_shell_calls_refuse() {
               issue_nr4(9, 1, 1, u64::from(sys::StopReason::LAST) + 1, 0), INVALID);
     // 608: a request block of an unknown version, and an image this task holds
     // no launch grant for.
-    let mut req = [0u8; 184];
-    req[0] = (sys::SPAWN_REQ_VERSION + 1) as u8;
+    let mut req = [0u8; core::mem::size_of::<sys::SpawnReq>()];
+    let mut other = sys::SPAWN_REQ_VERSION;
+    other.major += 1;
+    req[..8].copy_from_slice(&other.to_word().to_le_bytes());
     let path = sys::cstr!(b"/fat/REFLEX.ELF");
     expect_eq(
         b"spawn_ex(an unknown request version) -> EINVAL",

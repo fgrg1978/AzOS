@@ -264,6 +264,7 @@ pub const CQE_F_HANDLE: u32 = 1 << 3;
 const _: () = {
     assert!(core::mem::size_of::<SqEntry>() == 32);
     assert!(core::mem::size_of::<CqEntry>() == 16);
+    assert!(core::mem::offset_of!(IoRing, header) == azos_abi::io_ring::HEADER);
     assert!(core::mem::offset_of!(IoRing, sq_head) == azos_abi::io_ring::SQ_HEAD);
     assert!(core::mem::offset_of!(IoRing, sq_tail) == azos_abi::io_ring::SQ_TAIL);
     assert!(core::mem::offset_of!(IoRing, sq_entries) == azos_abi::io_ring::SQ_ENTRIES);
@@ -272,11 +273,10 @@ const _: () = {
     assert!(core::mem::offset_of!(IoRing, cq_entries) == azos_abi::io_ring::CQ_ENTRIES);
     assert!(core::mem::offset_of!(IoRing, data_buf) == azos_abi::io_ring::DATA);
     assert!(core::mem::offset_of!(IoRing, sq_flags) == azos_abi::io_ring::SQ_FLAGS);
-    assert!(core::mem::offset_of!(IoRing, version) == azos_abi::io_ring::VERSION);
     assert!(core::mem::offset_of!(IoRing, deadline) == azos_abi::io_ring::DEADLINE);
     // The deadline word is the structure's last field and fills its tail: no
-    // hidden padding after it.
-    assert!(core::mem::size_of::<IoRing>() == azos_abi::io_ring::DEADLINE + 8);
+    // hidden padding after it, so the header's size is the structure's.
+    assert!(core::mem::size_of::<IoRing>() == azos_abi::io_ring::RING_LAYOUT_SIZE);
     // Opcodes, flags and sizes ring 3 compiles against (`azos_abi::io_ring`).
     assert!(OP_NOP == azos_abi::io_ring::OP_NOP);
     assert!(OP_NET_SEND == azos_abi::io_ring::OP_NET_SEND);
@@ -312,6 +312,10 @@ const _: () = {
 /// The shared ring structure (fits in ~4 KiB page).
 #[repr(C)]
 pub struct IoRing {
+    /// `azos_abi::io_ring::IO_RING_VERSION` as its word, written by the kernel
+    /// at setup and never again.
+    pub header: AtomicU64,
+
     // Submission queue
     pub sq_head: AtomicU32,          // kernel consumes from here
     pub sq_tail: AtomicU32,          // userspace produces to here
@@ -329,11 +333,6 @@ pub struct IoRing {
     /// [`SQ_F_NEED_WAKEUP`] while that poller is parked. Written by the
     /// kernel only; ring 3 reads it after publishing `sq_tail`.
     pub sq_flags: AtomicU32,
-
-    /// `azos_abi::io_ring::IO_RING_VERSION`, written by the kernel at setup
-    /// and never again. It occupies what was the page structure's tail
-    /// padding, so the size is unchanged.
-    pub version: AtomicU32,
 
     /// `azos_abi::io_ring::DEADLINE`: the deadline the entries of a pass are
     /// held to, absolute ns on `MONO`, 0 = none. Written by ring 3, read once
@@ -883,8 +882,7 @@ fn create_core(owner_task: usize) -> Option<(u32, usize)> {
                     (*ring).cq_head.store(0, Ordering::Relaxed);
                     (*ring).cq_tail.store(0, Ordering::Relaxed);
                     (*ring).sq_flags.store(0, Ordering::Relaxed);
-                    // The layout word.
-                    (*ring).version.store(azos_abi::io_ring::IO_RING_VERSION, Ordering::Release);
+                    (*ring).header.store(azos_abi::io_ring::IO_RING_VERSION.to_word(), Ordering::Release);
                 }
                 return Some((LAYOUT.pack(i as u32, gen), phys));
             }

@@ -40,11 +40,11 @@ fn the_six_rights_are_distinct_bits_and_all_is_their_union() {
 
 /// An entry carries every right the receiver can be given, in either mode,
 /// through a copy of the descriptor, and the entry stays 16 bytes (the
-/// descriptor 224).
+/// descriptor 232).
 #[test]
 fn an_entry_carries_all_six_rights_in_either_mode() {
     assert_eq!(core::mem::size_of::<CapDesc>(), 16);
-    assert_eq!(core::mem::size_of::<MsgDesc>(), 224);
+    assert_eq!(core::mem::size_of::<MsgDesc>(), 232);
     let mut d = MsgDesc { version: MSG_VERSION, n_caps: 2, ..MsgDesc::default() };
     let kept = CapPerms::TRANSFER.union(CapPerms::MAP).union(CapPerms::READ);
     d.caps[0] = CapDesc { handle: 7, mode: CAP_MODE_MOVE, _pad: 0, rights: u16::from(CapPerms::ALL.bits()), expiry_ns: 0 };

@@ -10,12 +10,23 @@
 //! [`layout_startup`], `libsys` reads it back with [`StartupBlock::validate`],
 //! and `tests/host/abi-tests` checks both against each other.
 
+use crate::version::{check, Header};
+
 // ── SYS_SPAWN_EX ──────────────────────────────────────────────────────
 
-/// The one `SpawnReq` version this kernel accepts. Version 4: an entry of
-/// the lend list names the ROLE the child reads the handle by ([`Role`]),
-/// never a descriptor number, and carries the [`Shape`] of what it lends.
-pub const SPAWN_REQ_VERSION: u32 = 4;
+/// `SpawnReq`'s major ([`crate::version`]). Major 5 starts the block with the
+/// version header; since 4 an entry of the lend list names the ROLE the child
+/// reads the handle by ([`Role`]), never a descriptor number, and carries the
+/// [`Shape`] of what it lends.
+pub const SPAWN_REQ_MAJOR: u16 = 5;
+/// `SpawnReq`'s minor.
+pub const SPAWN_REQ_MINOR: u16 = 0;
+/// The oldest minor the kernel takes.
+pub const SPAWN_REQ_MIN_MINOR: u16 = 0;
+/// The bytes of the fields of [`SPAWN_REQ_MIN_MINOR`].
+pub const SPAWN_REQ_MIN_SIZE: usize = SPAWN_REQ_SIZE;
+/// The header a writer of this ABI fills in [`SpawnReq::version`].
+pub const SPAWN_REQ_VERSION: Header = Header::new(SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR, SPAWN_REQ_SIZE);
 
 /// `SpawnReq::flags`: when the caller exits, the kernel force-stops this child
 /// ([`StopReason::PARENT_ENDED`]) by the same path `SYS_STOP` takes.
@@ -283,57 +294,62 @@ impl Move {
     }
 }
 
-/// The `SYS_SPAWN_EX` request block (version 4).
+/// The `SYS_SPAWN_EX` request block.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpawnReq {
-    /// [`SPAWN_REQ_VERSION`].
-    pub version: u32,
+    /// [`SPAWN_REQ_VERSION`]; the kernel checks it against
+    /// [`SPAWN_REQ_MAJOR`], [`SPAWN_REQ_MIN_MINOR`] and [`SPAWN_REQ_MIN_SIZE`].
+    pub version: Header,
     /// `SPAWN_F_*`.
     pub flags: u32,
+    /// Strings at `argv_ptr`, at most [`SPAWN_ARGC_MAX`]; must match.
+    pub argc: u32,
     /// NUL-separated argv strings (each ends with a NUL), or 0.
     pub argv_ptr: u64,
     /// Bytes at `argv_ptr`, at most [`SPAWN_ARGV_MAX`].
     pub argv_bytes: u32,
-    /// Strings at `argv_ptr`, at most [`SPAWN_ARGC_MAX`]; must match.
-    pub argc: u32,
+    /// Strings at `env_ptr`, at most [`SPAWN_ENVC_MAX`]; must match.
+    pub envc: u32,
     /// NUL-separated `KEY=VALUE` strings, or 0.
     pub env_ptr: u64,
     /// Bytes at `env_ptr`, at most [`SPAWN_ENV_MAX`].
     pub env_bytes: u32,
-    /// Strings at `env_ptr`, at most [`SPAWN_ENVC_MAX`]; must match.
-    pub envc: u32,
-    /// NUL-terminated working directory, or 0.
-    pub cwd_ptr: u64,
     /// Entries used in `moves`.
     pub nmoves: u32,
+    /// NUL-terminated working directory, or 0.
+    pub cwd_ptr: u64,
     /// Zero in. With [`SPAWN_F_DOMAIN_CAP`], out: the handle of the child's
     /// Domain (`ty::DOMAIN`, `READ | WRITE`) when the spawn started a child,
     /// else 0. The kernel writes it
     /// before the child runs, so a block that asks must be writable memory: a
     /// read-only one is `Fault` and nothing is created.
     pub domain_cap: u32,
+    /// Zero: a block that sets it is refused.
+    pub reserved: u32,
     /// The lend list: at most one entry per role.
     pub moves: [Move; SPAWN_MAX_MOVES],
 }
 
 /// Size of [`SpawnReq`] in bytes.
-pub const SPAWN_REQ_SIZE: usize = 184;
+pub const SPAWN_REQ_SIZE: usize = 192;
 const _: () = assert!(core::mem::size_of::<Move>() == 16);
 const _: () = assert!(core::mem::size_of::<SpawnReq>() == SPAWN_REQ_SIZE);
-const _: () = assert!(core::mem::offset_of!(SpawnReq, argv_ptr) == 8);
-const _: () = assert!(core::mem::offset_of!(SpawnReq, env_ptr) == 24);
-const _: () = assert!(core::mem::offset_of!(SpawnReq, cwd_ptr) == 40);
-const _: () = assert!(core::mem::offset_of!(SpawnReq, nmoves) == 48);
+const _: () = assert!(core::mem::offset_of!(SpawnReq, flags) == 8);
+const _: () = assert!(core::mem::offset_of!(SpawnReq, argv_ptr) == 16);
+const _: () = assert!(core::mem::offset_of!(SpawnReq, env_ptr) == 32);
+const _: () = assert!(core::mem::offset_of!(SpawnReq, cwd_ptr) == 48);
+const _: () = assert!(core::mem::offset_of!(SpawnReq, nmoves) == 44);
 /// Byte offset of [`SpawnReq::domain_cap`], the one word the kernel writes back.
-pub const SPAWN_REQ_DOMAIN_CAP_OFFSET: usize = 52;
+pub const SPAWN_REQ_DOMAIN_CAP_OFFSET: usize = 56;
 const _: () = assert!(core::mem::offset_of!(SpawnReq, domain_cap) == SPAWN_REQ_DOMAIN_CAP_OFFSET);
-const _: () = assert!(core::mem::offset_of!(SpawnReq, moves) == 56);
+const _: () = assert!(core::mem::offset_of!(SpawnReq, moves) == 64);
 
 /// Why a [`SpawnReq`] is malformed, before any handle or file is looked at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpawnReqError {
-    /// Version, flags, a count over its limit, a role this ABI does not
+    /// A version header this ABI does not read, the reserved word set,
+    /// flags, a count over its limit, a role this ABI does not
     /// have, a role named twice, a shape it does not have, padding not zero,
     /// an entry kind this version does not have (or an endpoint entry
     /// lending the console or asking for more than the call right), a
@@ -346,7 +362,10 @@ impl SpawnReq {
     /// Check everything that does not need user memory or a capability table.
     pub fn check_shape(&self) -> Result<(), SpawnReqError> {
         let e = Err(SpawnReqError::Invalid);
-        if self.version != SPAWN_REQ_VERSION || self.domain_cap != 0 {
+        if check(self.version, SPAWN_REQ_MAJOR, SPAWN_REQ_MIN_MINOR, SPAWN_REQ_MIN_SIZE).is_err()
+            || self.domain_cap != 0
+            || self.reserved != 0
+        {
             return e;
         }
         if self.flags & !SPAWN_F_KNOWN != 0 {
@@ -424,10 +443,19 @@ pub fn console_argv(path: &[u8], args: &[u8]) -> ([u8; SPAWN_ARGV_MAX], usize, u
 
 // ── The startup block ───────────────────────────────────────────────────────
 
-/// `StartupBlock::magic`: `"KSB2"` read as a little-endian `u32`.
+/// `StartupBlock::magic`: `"KSB2"` read as a little-endian `u32`. It tells a
+/// block from whatever else `a1` could point at; the header versions it.
 pub const STARTUP_MAGIC: u32 = u32::from_le_bytes(*b"KSB2");
-/// `StartupBlock::version`.
-pub const STARTUP_VERSION: u32 = 2;
+/// `StartupBlock`'s major ([`crate::version`]).
+pub const STARTUP_MAJOR: u16 = 3;
+/// `StartupBlock`'s minor.
+pub const STARTUP_MINOR: u16 = 0;
+/// The oldest minor a reader of this ABI takes.
+pub const STARTUP_MIN_MINOR: u16 = 0;
+/// The bytes of the fields of [`STARTUP_MIN_MINOR`].
+pub const STARTUP_MIN_SIZE: usize = STARTUP_BLOCK_SIZE;
+/// The header the kernel writes in [`StartupBlock::version`].
+pub const STARTUP_VERSION: Header = Header::new(STARTUP_MAJOR, STARTUP_MINOR, STARTUP_BLOCK_SIZE);
 
 /// One role of a startup block: what the spawner lent the child as `role`.
 /// A slot's POSITION means nothing; the child finds a role by its word.
@@ -502,10 +530,13 @@ pub fn role_set(roles: &mut [RoleEntry; STARTUP_ROLES], entry: RoleEntry) -> boo
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StartupBlock {
+    /// [`STARTUP_VERSION`]; a reader checks it against [`STARTUP_MAJOR`],
+    /// [`STARTUP_MIN_MINOR`] and [`STARTUP_MIN_SIZE`].
+    pub version: Header,
     /// [`STARTUP_MAGIC`].
     pub magic: u32,
-    /// [`STARTUP_VERSION`].
-    pub version: u32,
+    /// The request's `SPAWN_F_*` flags.
+    pub flags: u32,
     /// argv strings.
     pub argc: u32,
     /// Environment strings.
@@ -522,27 +553,34 @@ pub struct StartupBlock {
     pub cwd: u64,
     /// Bytes of the working directory, NUL excluded.
     pub cwd_bytes: u32,
-    /// The request's `SPAWN_F_*` flags.
-    pub flags: u32,
+    /// Zero.
+    pub reserved: u32,
     /// The roles lent, in no promised order; empty slots are [`ROLE_NONE`].
     pub roles: [RoleEntry; STARTUP_ROLES],
 }
 
 /// Size of [`StartupBlock`] in bytes.
-pub const STARTUP_BLOCK_SIZE: usize = 120;
+pub const STARTUP_BLOCK_SIZE: usize = 128;
 const _: () = assert!(core::mem::size_of::<RoleEntry>() == 8);
 const _: () = assert!(core::mem::size_of::<StartupBlock>() == STARTUP_BLOCK_SIZE);
-const _: () = assert!(core::mem::offset_of!(StartupBlock, argv) == 16);
-const _: () = assert!(core::mem::offset_of!(StartupBlock, env) == 32);
-const _: () = assert!(core::mem::offset_of!(StartupBlock, cwd) == 40);
-const _: () = assert!(core::mem::offset_of!(StartupBlock, roles) == 56);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, magic) == 8);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, flags) == 12);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, argc) == 16);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, argv) == 24);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, argv_bytes) == 32);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, env) == 40);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, cwd) == 48);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, cwd_bytes) == 56);
+const _: () = assert!(core::mem::offset_of!(StartupBlock, roles) == 64);
 
 impl StartupBlock {
-    /// Is this a block this ABI version wrote? Checks magic, version, the
-    /// roles and the limits; the pointers are the kernel's to have made right.
+    /// Is this a block this ABI reads? Checks the header (a newer minor's tail
+    /// is not read), the magic, the roles and the limits; the pointers are the
+    /// kernel's to have made right.
     pub fn validate(&self) -> bool {
-        self.magic == STARTUP_MAGIC
-            && self.version == STARTUP_VERSION
+        check(self.version, STARTUP_MAJOR, STARTUP_MIN_MINOR, STARTUP_MIN_SIZE).is_ok()
+            && self.magic == STARTUP_MAGIC
+            && self.reserved == 0
             && self.argc as usize <= SPAWN_ARGC_MAX
             && self.envc as usize <= SPAWN_ENVC_MAX
             && self.argv_bytes as usize <= SPAWN_ARGV_MAX
@@ -560,27 +598,29 @@ impl StartupBlock {
     fn to_bytes(self) -> [u8; STARTUP_BLOCK_SIZE] {
         let mut o = [0u8; STARTUP_BLOCK_SIZE];
         let mut put = |at: usize, b: &[u8]| o[at..at + b.len()].copy_from_slice(b);
-        put(0, &self.magic.to_le_bytes());
-        put(4, &self.version.to_le_bytes());
-        put(8, &self.argc.to_le_bytes());
-        put(12, &self.envc.to_le_bytes());
-        put(16, &self.argv.to_le_bytes());
-        put(24, &self.argv_bytes.to_le_bytes());
-        put(28, &self.env_bytes.to_le_bytes());
-        put(32, &self.env.to_le_bytes());
-        put(40, &self.cwd.to_le_bytes());
-        put(48, &self.cwd_bytes.to_le_bytes());
-        put(52, &self.flags.to_le_bytes());
+        put(0, &self.version.to_word().to_le_bytes());
+        put(8, &self.magic.to_le_bytes());
+        put(12, &self.flags.to_le_bytes());
+        put(16, &self.argc.to_le_bytes());
+        put(20, &self.envc.to_le_bytes());
+        put(24, &self.argv.to_le_bytes());
+        put(32, &self.argv_bytes.to_le_bytes());
+        put(36, &self.env_bytes.to_le_bytes());
+        put(40, &self.env.to_le_bytes());
+        put(48, &self.cwd.to_le_bytes());
+        put(56, &self.cwd_bytes.to_le_bytes());
+        put(60, &self.reserved.to_le_bytes());
         for (i, r) in self.roles.iter().enumerate() {
-            put(56 + 8 * i, &r.role.to_le_bytes());
-            put(58 + 8 * i, &[r.shape, r.pad]);
-            put(60 + 8 * i, &r.handle.to_le_bytes());
+            put(64 + 8 * i, &r.role.to_le_bytes());
+            put(66 + 8 * i, &[r.shape, r.pad]);
+            put(68 + 8 * i, &r.handle.to_le_bytes());
         }
         o
     }
 
     /// Decode a block from its bytes (the inverse of what [`layout_startup`]
-    /// writes). `None` if `b` is too short.
+    /// writes): the fields this ABI knows, whatever a newer minor adds after
+    /// them. `None` if `b` is shorter than they are.
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
         if b.len() < STARTUP_BLOCK_SIZE {
             return None;
@@ -589,21 +629,22 @@ impl StartupBlock {
         let u64_at = |at: usize| (u32_at(at) as u64) | ((u32_at(at + 4) as u64) << 32);
         let mut roles = [RoleEntry::default(); STARTUP_ROLES];
         for (i, r) in roles.iter_mut().enumerate() {
-            let at = 56 + 8 * i;
+            let at = 64 + 8 * i;
             *r = RoleEntry { role: u16::from_le_bytes([b[at], b[at + 1]]), shape: b[at + 2], pad: b[at + 3], handle: u32_at(at + 4) };
         }
         Some(Self {
-            magic: u32_at(0),
-            version: u32_at(4),
-            argc: u32_at(8),
-            envc: u32_at(12),
-            argv: u64_at(16),
-            argv_bytes: u32_at(24),
-            env_bytes: u32_at(28),
-            env: u64_at(32),
-            cwd: u64_at(40),
-            cwd_bytes: u32_at(48),
-            flags: u32_at(52),
+            version: Header::from_word(u64_at(0)),
+            magic: u32_at(8),
+            flags: u32_at(12),
+            argc: u32_at(16),
+            envc: u32_at(20),
+            argv: u64_at(24),
+            argv_bytes: u32_at(32),
+            env_bytes: u32_at(36),
+            env: u64_at(40),
+            cwd: u64_at(48),
+            cwd_bytes: u32_at(56),
+            reserved: u32_at(60),
             roles,
         })
     }
@@ -642,8 +683,9 @@ pub fn layout_startup(
     }
     let ptr = |at: usize, len: usize| if len == 0 { 0 } else { base + at as u64 };
     let block = StartupBlock {
-        magic: STARTUP_MAGIC,
         version: STARTUP_VERSION,
+        magic: STARTUP_MAGIC,
+        reserved: 0,
         argc,
         envc,
         argv: ptr(argv_at, argv.len()),

@@ -13262,6 +13262,17 @@ host_job host_canary_row "stat: unnamed kind or right canary" abi-tests stat-unk
 # Linux personality's numbering) go red.
 host_job host_canary_row "roles: slot index as the role canary" abi-tests role-index-as-fd-canary a_role_is_found_by_its_word_wherever_it_sits
 host_job host_canary_row "roles: libsys streams by slot canary" libsys-tests role-index-as-fd-canary the_streams_follow_the_roles_not_the_slots
+# The version header (azos_abi::version) of SpawnReq, StartupBlock, MsgDesc and the io_ring
+# page: one check, four rules; each canary breaks one and every reader applying it goes red
+# (the ABI's own readers, libsys's ring page, the kernel's descriptor entry).
+host_job host_canary_row "version: another major taken canary" abi-tests version-major-ignored-canary another_major_is_refused
+host_job host_canary_row "version: an older minor taken canary" abi-tests version-minor-unchecked-canary an_older_minor_is_refused
+host_job host_canary_row "version: a short struct taken canary" abi-tests version-size-unchecked-canary a_short_struct_is_refused
+host_job host_canary_row "version: a newer minor refused canary" abi-tests version-exact-canary a_newer_minor_is_read
+host_job host_canary_row "version: ring page of another major canary" libsys-tests version-major-ignored-canary a_setup_checks_the_page_and_closes_what_it_refuses
+host_job host_canary_row "version: newer ring page refused canary" libsys-tests version-exact-canary a_newer_ring_page_is_read
+host_job host_canary_row "version: kernel takes another major canary" syscall-tests version-major-ignored-canary a_descriptor_must_be_readable_well_formed_and_carry_no_capability
+host_job host_canary_row "version: kernel refuses a newer minor canary" syscall-tests version-exact-canary a_descriptor_must_be_readable_well_formed_and_carry_no_capability
 host_job host_canary_row "linux-rt: a pipe call waits by its descriptor canary" linux-rt-tests canary-pipe-always-waits setfl_on_a_pipe_end_makes_its_calls_not_wait
 host_job host_canary_row "libsys: a placed anonymous map is exact canary" libsys-tests anon-exact-dropped-canary a_placed_anonymous_map_is_exact
 host_job host_canary_row "libsys: a place names / as its directory canary" libsys-tests place-root-unnamed-canary a_place_names_paths_beneath_its_directory

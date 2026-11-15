@@ -38,7 +38,7 @@ fn a_value_goes_out_and_comes_back() {
     assert_eq!(p.write(&0x1122_3344_5566_7788), Ok(()));
     assert_eq!(unsafe { *((fr + 8) as *const u64) }, 0x1122_3344_5566_7788);
     assert_eq!(p.read(), Ok(0x1122_3344_5566_7788));
-    let d = azos_abi::ipc_msg::MsgDesc { version: 3, n_words: 2, badge: 9, ..Default::default() };
+    let d = azos_abi::ipc_msg::MsgDesc { version: azos_abi::version::Header::new(3, 1, 7), n_words: 2, badge: 9, ..Default::default() };
     let q = UserPtr::<azos_abi::ipc_msg::MsgDesc>::new(VA as u64 + 64);
     assert_eq!(q.write(&d), Ok(()));
     assert_eq!(q.read(), Ok(d));

@@ -7,38 +7,49 @@
 //! that its `#[repr(C)]` layout and its opcode/flag constants equal these, and
 //! `crates/core/libsys/src/ioring.rs` re-exports them.
 
+use crate::version::Header;
+
+/// The version header ([`crate::version`]), written by the kernel at ring
+/// setup as one little-endian word ([`Header::to_word`]) and never again.
+pub const HEADER: usize = 0;
 /// `sq_head` (kernel consumes from here).
-pub const SQ_HEAD: usize = 0;
+pub const SQ_HEAD: usize = 8;
 /// `sq_tail` (ring 3 produces to here).
-pub const SQ_TAIL: usize = 4;
+pub const SQ_TAIL: usize = 12;
 /// The SQ: `SQ_SIZE` entries of 32 bytes.
-pub const SQ_ENTRIES: usize = 8;
+pub const SQ_ENTRIES: usize = 16;
 /// `cq_head` (ring 3 consumes from here).
-pub const CQ_HEAD: usize = 1032;
+pub const CQ_HEAD: usize = 1040;
 /// `cq_tail` (kernel produces to here).
-pub const CQ_TAIL: usize = 1036;
+pub const CQ_TAIL: usize = 1044;
 /// The CQ: `CQ_SIZE` entries of 16 bytes.
-pub const CQ_ENTRIES: usize = 1040;
+pub const CQ_ENTRIES: usize = 1048;
 /// The shared data buffer, `DATA_SIZE` bytes.
-pub const DATA: usize = 1552;
+pub const DATA: usize = 1560;
 /// Length of the data buffer.
 pub const DATA_SIZE: usize = 2048;
 /// `sq_flags`: `SQ_F_*`, written by the kernel.
-pub const SQ_FLAGS: usize = 3600;
-/// `version`: `IO_RING_VERSION`, written by the kernel at ring setup, in
-/// the 4 bytes that were tail padding of the page.
-pub const VERSION: usize = 3604;
+pub const SQ_FLAGS: usize = 3608;
 /// `deadline`: the absolute deadline, nanoseconds on `ClockId::MONO`, that the
 /// entries of a pass are held to (0 = none). Ring 3 writes it before it
 /// publishes `sq_tail`; the kernel reads it once per pass. An `OP_CALL` entry
 /// carries it in the descriptor its interface reads, so the effect it causes is
-/// held to what is left of it; the entry is never refused for it. In the 8 bytes
-/// after `version` (offset 3608), which the data buffer did not use.
-pub const DEADLINE: usize = 3608;
-/// The layout word the kernel writes at setup. Bump it with any change to
-/// an offset, to the SQE/CQE layout or to what an opcode means. Ring 3
-/// refuses a page that carries another one (`libsys::ioring::Ring::open`).
-pub const IO_RING_VERSION: u32 = 6;
+/// held to what is left of it; the entry is never refused for it.
+pub const DEADLINE: usize = 3616;
+/// The bytes of the page's layout, header included: what the header's `size` says.
+pub const RING_LAYOUT_SIZE: usize = DEADLINE + 8;
+/// The page's major. Bump it with any change to an offset, to the SQE/CQE
+/// layout or to what an opcode means; a field added after `DEADLINE` is a
+/// minor. Ring 3 refuses a page of another major (`libsys::ring::Ring::adopt`).
+pub const IO_RING_MAJOR: u16 = 7;
+/// The page's minor.
+pub const IO_RING_MINOR: u16 = 0;
+/// The oldest minor ring 3 of this ABI takes.
+pub const IO_RING_MIN_MINOR: u16 = 0;
+/// The bytes of the fields of [`IO_RING_MIN_MINOR`].
+pub const IO_RING_MIN_SIZE: usize = RING_LAYOUT_SIZE;
+/// The header the kernel writes at [`HEADER`].
+pub const IO_RING_VERSION: Header = Header::new(IO_RING_MAJOR, IO_RING_MINOR, RING_LAYOUT_SIZE);
 /// SQ entries.
 pub const SQ_SIZE: u32 = 32;
 /// CQ entries.

@@ -149,6 +149,7 @@ impl ReqBuilder {
             cwd_ptr: if self.cwd_len == 0 { 0 } else { self.cwd.as_ptr() as u64 },
             nmoves: n as u32,
             domain_cap: 0,
+            reserved: 0,
             moves,
         }
     }

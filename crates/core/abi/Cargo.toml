@@ -52,3 +52,11 @@ sockaddr-v4-scope-canary = []
 # Canary of `ipc_msg::effect_deadline_ns`, never in a build (host suite
 # `actuation-tests`): the call's deadline is ignored, the op's own is used.
 chain-deadline-canary = []
+# Canaries of `version::check`, never in a build (`abi-tests`, `libsys-tests`
+# and `syscall-tests` enable them): another major is taken, an older minor
+# than the reader's oldest is taken, a struct shorter than the reader's is
+# taken, a newer minor or a larger struct is refused.
+version-major-ignored-canary = []
+version-minor-unchecked-canary = []
+version-size-unchecked-canary = []
+version-exact-canary = []

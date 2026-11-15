@@ -715,7 +715,8 @@ mod rings_ports_calls {
     use azos_abi::cap::{targets, Cap, CapError, CapHandle, CapRef, CapTarget};
     use azos_abi::invoke::{DOMAIN_CREATE_ENDPOINT, DOMAIN_CREATE_PORT, PORT_BIND, PORT_DESTROY};
     use azos_abi::syscall_nr::*;
-    use ring::{Buf, Ring, CALL_WINDOW, CALL_WORDS, CQ_ENTRIES, CQ_TAIL, DATA, DATA_SIZE, IO_RING_VERSION, SQ_ENTRIES, SQ_SIZE, VERSION};
+    use azos_abi::version::Header;
+    use ring::{Buf, Ring, CALL_WINDOW, CALL_WORDS, CQ_ENTRIES, CQ_TAIL, DATA, DATA_SIZE, HEADER, IO_RING_VERSION, SQ_ENTRIES, SQ_SIZE};
 
     fn word<T: CapTarget>(slot: u16) -> u32 {
         CapHandle::pack(T::TYPE, 3, slot).as_raw()
@@ -740,9 +741,9 @@ mod rings_ports_calls {
     #[repr(align(4096))]
     struct Page([u8; 4096]);
 
-    fn page(version: u32) -> Box<Page> {
+    fn page(version: Header) -> Box<Page> {
         let mut p = Box::new(Page([0; 4096]));
-        p.0[VERSION..VERSION + 4].copy_from_slice(&version.to_ne_bytes());
+        p.0[HEADER..HEADER + 8].copy_from_slice(&version.to_word().to_le_bytes());
         p
     }
 
@@ -798,19 +799,19 @@ mod rings_ports_calls {
     }
 
     /// **`set_deadline` writes the page's deadline word and nothing else**: the
-    /// 8 bytes at `DEADLINE`, after the version, and no neighbour.
-    /// Canary: write at `VERSION` instead: the version word is overwritten and
-    /// the first assertion goes red.
+    /// 8 bytes at `DEADLINE`, the last of the layout, and no neighbour.
+    /// Canary: write at `HEADER` instead: the header is overwritten and the
+    /// first assertion goes red.
     #[test]
-    fn the_deadline_word_follows_the_version() {
-        use ring::DEADLINE;
+    fn set_deadline_writes_one_word() {
+        use ring::{DEADLINE, RING_LAYOUT_SIZE};
         let mut p = page(IO_RING_VERSION);
         let r = ring_over(&mut p);
         r.set_deadline(0x1122_3344_5566_7788);
-        assert_eq!(DEADLINE, VERSION + 4, "right after the version word");
+        assert_eq!(DEADLINE + 8, RING_LAYOUT_SIZE, "the layout's last word");
         assert_eq!(DEADLINE % 8, 0, "8-aligned");
         assert_eq!(&p.0[DEADLINE..DEADLINE + 8], &0x1122_3344_5566_7788u64.to_ne_bytes());
-        assert_eq!(&p.0[VERSION..VERSION + 4], &IO_RING_VERSION.to_ne_bytes(), "the version is untouched");
+        assert_eq!(&p.0[HEADER..HEADER + 8], &IO_RING_VERSION.to_word().to_le_bytes(), "the header is untouched");
         assert!(p.0[DEADLINE + 8..].iter().all(|b| *b == 0), "nothing past the word");
         r.set_deadline(0);
         assert_eq!(&p.0[DEADLINE..DEADLINE + 8], &[0u8; 8], "0 is no deadline");
@@ -858,11 +859,14 @@ mod rings_ports_calls {
         drop(r);
         assert_eq!(closed(), vec![w]);
 
-        let mut old = page(2);
-        kernel(&[w as isize]);
-        set(|k| k.ring_va = old.0.as_mut_ptr() as u64);
-        assert_eq!(ring::setup().err(), Some(RingError::Abi));
-        assert_eq!(closed(), vec![w], "the handle of a ring it cannot read is closed");
+        use ring::{IO_RING_MAJOR, RING_LAYOUT_SIZE};
+        for h in [Header::new(IO_RING_MAJOR - 1, 0, RING_LAYOUT_SIZE), Header::new(IO_RING_MAJOR, 0, RING_LAYOUT_SIZE - 8)] {
+            let mut old = page(h);
+            kernel(&[w as isize]);
+            set(|k| k.ring_va = old.0.as_mut_ptr() as u64);
+            assert_eq!(ring::setup().err(), Some(RingError::Abi), "{h:?}");
+            assert_eq!(closed(), vec![w], "the handle of a ring it cannot read is closed");
+        }
         for va in [0u64, 4100] {
             kernel(&[w as isize]);
             set(|k| k.ring_va = va);
@@ -872,6 +876,20 @@ mod rings_ports_calls {
         kernel(&[-(Status::NoMemory as isize)]);
         assert_eq!(ring::setup().err(), Some(RingError::NoMemory));
         assert!(closed().is_empty());
+    }
+
+    /// **A page of a newer minor, with a longer layout, is read**: ring 3 uses
+    /// the fields it knows.
+    ///
+    /// **Canary.** `version-exact-canary`: only its own minor and size pass.
+    #[test]
+    fn a_newer_ring_page_is_read() {
+        use ring::{IO_RING_MAJOR, IO_RING_MINOR, RING_LAYOUT_SIZE};
+        let mut p = page(Header::new(IO_RING_MAJOR, IO_RING_MINOR + 1, RING_LAYOUT_SIZE + 16));
+        let w = word::<targets::IoRing>(2);
+        kernel(&[w as isize]);
+        set(|k| k.ring_va = p.0.as_mut_ptr() as u64);
+        assert!(ring::setup().is_ok(), "a newer minor is this layout and more");
     }
 
     /// `enter` is the one trap of a batch: how many completed, or `Full`; the
@@ -974,7 +992,7 @@ mod rings_ports_calls {
         assert!(!r.call(ep, 0, &[0; CALL_WORDS + 1], 0));
         assert!(!r.call(ep, 4, &[1], 0));
         assert!(!r.call(ep, last + 8, &[1], 0));
-        assert_eq!(p.0[4..8], [0; 4], "sq_tail moved");
+        assert_eq!(p.0[ring::SQ_TAIL..ring::SQ_TAIL + 4], [0; 4], "sq_tail moved");
         assert!(r.call(ep, last, &[1; CALL_WORDS], 0));
     }
 

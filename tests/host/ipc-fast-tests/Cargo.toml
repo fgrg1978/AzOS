@@ -42,3 +42,8 @@ call-abandon-keeps-served-canary = []
 call-link-drop-canary = []
 # Pulled in by #[path] from crates/core/abi/src/ipc_msg.rs.
 chain-deadline-canary = []
+# Pulled in by #[path] from crates/core/abi/src/version.rs.
+version-exact-canary = []
+version-major-ignored-canary = []
+version-minor-unchecked-canary = []
+version-size-unchecked-canary = []

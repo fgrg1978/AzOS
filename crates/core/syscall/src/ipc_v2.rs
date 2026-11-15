@@ -74,12 +74,15 @@ fn label_mask() -> u32 {
     if azos_ipc::endpoint::label::ENABLED { LABEL_KNOWN } else { 0 }
 }
 
-/// The kernel's checks of a descriptor a task sends: its version, counts
+/// The kernel's checks of a descriptor a task sends: its version header
+/// (`MsgDesc::version_ok`: two compares against constants) and reserved
+/// half-word, counts
 /// within the Kconfig limits, none of the words the kernel writes
 /// (`ipc_handlers::sent_desc_kernel_words_clear`), no reserved label bit, and
 /// each capability entry well formed. The entries go to `xs`; how many.
 fn xfers(d: &MsgDesc, now_ns: u64, sender_tid: u32, xs: &mut [CapXfer; V2_CAPS]) -> Result<usize, i64> {
-    if d.version != MSG_VERSION
+    if !d.version_ok()
+        || d.reserved != 0
         || d.n_words as usize > V2_WORDS
         || d.n_caps as usize > V2_CAPS
         || !crate::ipc_handlers::sent_desc_kernel_words_clear(d)

@@ -411,7 +411,7 @@ fn an_op_that_declares_nothing_crosses_no_link() {
     let mut m = raw_req(ProbeIdl::ID, 99, &[]);
     w.borrow_mut().call_a(&mut m);
     assert_eq!(m.words[0], IdlError::BadOp.status());
-    let mut m = MsgDesc { version: 1, ..MsgDesc::default() };
+    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
     w.borrow_mut().call_a(&mut m);
     assert_eq!(m.words[0], IdlError::Malformed.status(), "an empty message has no header");
     assert_eq!(w.borrow().sent(A, Kind::Req), 0);

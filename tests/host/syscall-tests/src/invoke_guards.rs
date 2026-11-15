@@ -168,10 +168,17 @@ fn a_descriptor_must_be_readable_well_formed_and_carry_no_capability() {
     assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "the control call");
     put_desc(page, &desc(1, 1));
     assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "n_caps = 1");
-    let mut d = desc(1, 0);
-    d.version = MSG_VERSION + 1;
-    put_desc(page, &d);
-    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "an unknown version");
+    use azos_abi::ipc_msg::{MSG_MAJOR, MSG_MINOR, MSG_MIN_SIZE};
+    use azos_abi::version::Header;
+    let with = |h: Header| MsgDesc { version: h, ..desc(1, 0) };
+    put_desc(page, &with(Header::new(MSG_MAJOR + 1, MSG_MINOR, MSG_MIN_SIZE)));
+    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "another major");
+    put_desc(page, &with(Header::new(MSG_MAJOR, MSG_MINOR, MSG_MIN_SIZE - 8)));
+    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "a short descriptor");
+    put_desc(page, &MsgDesc { reserved: 1, ..desc(1, 0) });
+    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "the reserved half-word");
+    put_desc(page, &with(Header::new(MSG_MAJOR, MSG_MINOR + 1, MSG_MIN_SIZE + 8)));
+    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "a newer minor is read");
     put_desc(page, &desc(255, 0));
     assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "more words than the ABI has");
     assert_eq!(

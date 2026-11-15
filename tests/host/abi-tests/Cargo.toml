@@ -25,3 +25,8 @@ stop-a4-ignored-canary = ["azos_abi/stop-a4-ignored-canary"]
 kind-reserved-bits-canary = ["azos_abi/kind-reserved-bits-canary"]
 sockaddr-v4-tail-canary = ["azos_abi/sockaddr-v4-tail-canary"]
 sockaddr-v4-scope-canary = ["azos_abi/sockaddr-v4-scope-canary"]
+# `version_header`: one canary per rule of `version::check`.
+version-major-ignored-canary = ["azos_abi/version-major-ignored-canary"]
+version-minor-unchecked-canary = ["azos_abi/version-minor-unchecked-canary"]
+version-size-unchecked-canary = ["azos_abi/version-size-unchecked-canary"]
+version-exact-canary = ["azos_abi/version-exact-canary"]

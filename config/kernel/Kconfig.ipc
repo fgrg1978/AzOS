@@ -273,7 +273,7 @@ config DOMAIN_CAP
     default n
     help
       Every kernel that spawns mints a handle to the child's Domain
-      (ty::DOMAIN, READ | WRITE) for SYS_SPAWN_EX (SpawnReq version 4) and
+      (ty::DOMAIN, READ | WRITE) for SYS_SPAWN_EX (SpawnReq major 5) and
       writes it to SpawnReq::domain_cap before the child runs, and SYS_STOP
       stops a Domain through it (WRITE): the handle is the authority, the
       caller's ancestry is not the proof. That part has no option, so a

@@ -659,18 +659,16 @@ submission entries, advances `sq_tail`, and calls `SYS_RING_ENTER(a0 = handle)`
 
 | Offset | Size | Field |
 |---:|---:|---|
-| `SQ_HEAD` 0 | 4 | kernel consumes from here |
-| `SQ_TAIL` 4 | 4 | ring 3 produces to here |
-| `SQ_ENTRIES` 8 | 32 x 32 | submission queue (`SQ_SIZE` = 32 entries) |
-| `CQ_HEAD` 1032 | 4 | ring 3 consumes from here |
-| `CQ_TAIL` 1036 | 4 | kernel produces to here |
-| `CQ_ENTRIES` 1040 | 32 x 16 | completion queue (`CQ_SIZE` = 32 entries) |
-| `DATA` 1552 | 2048 | shared data buffer (`DATA_SIZE`) |
-| `SQ_FLAGS` 3600 | 4 | `SQ_F_SQPOLL` (1): a poller runs the ring; `SQ_F_NEED_WAKEUP` (2): the poller parked, publish `sq_tail` then kick |
-| `VERSION` 3604 | 4 | `IO_RING_VERSION` (3), written at setup; `libsys::ring::setup` refuses a page that carries another (`RingError::Abi`) |
-| `VERSION` 3604 | 4 | `IO_RING_VERSION` (4), written at setup; `libsys::ioring::Ring::open` refuses a page that carries another |
-| `DEADLINE` 3608 | 8 | the absolute deadline (`ClockId::MONO` nanoseconds, 0 = none) the entries of a pass are held to; ring 3 writes it (`Ring::set_deadline`) before it publishes `sq_tail`, the kernel reads it once per pass |
-| `VERSION` 3604 | 4 | `IO_RING_VERSION` (6), written at setup; `libsys::ring::setup` refuses a page that carries another (`RingError::Abi`) |
+| `HEADER` 0 | 8 | the version header (`IO_RING_VERSION`, major 7, size `RING_LAYOUT_SIZE` 3624), one word written at setup; `libsys::ring::setup` refuses a page whose header `azos_abi::version::check` refuses (`RingError::Abi`) |
+| `SQ_HEAD` 8 | 4 | kernel consumes from here |
+| `SQ_TAIL` 12 | 4 | ring 3 produces to here |
+| `SQ_ENTRIES` 16 | 32 x 32 | submission queue (`SQ_SIZE` = 32 entries) |
+| `CQ_HEAD` 1040 | 4 | ring 3 consumes from here |
+| `CQ_TAIL` 1044 | 4 | kernel produces to here |
+| `CQ_ENTRIES` 1048 | 32 x 16 | completion queue (`CQ_SIZE` = 32 entries) |
+| `DATA` 1560 | 2048 | shared data buffer (`DATA_SIZE`) |
+| `SQ_FLAGS` 3608 | 4 | `SQ_F_SQPOLL` (1): a poller runs the ring; `SQ_F_NEED_WAKEUP` (2): the poller parked, publish `sq_tail` then kick |
+| `DEADLINE` 3616 | 8 | the absolute deadline (`ClockId::MONO` nanoseconds, 0 = none) the entries of a pass are held to; ring 3 writes it (`Ring::set_deadline`) before it publishes `sq_tail`, the kernel reads it once per pass |
 
 **Submission entry (32 bytes):** `opcode` u16 at 0, `flags` u16 at 2,
 `param0` u32 at 4, `param1` u32 at 8, `param2` u32 at 12, `addr` u16 at 16,

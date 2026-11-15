@@ -23,6 +23,7 @@ Contents:
 - [Error model](#error-model)
 - [Clocks](#clocks)
 - [The vDSO](#the-vdso)
+- [The version header](#the-version-header)
 - [ABI version](#abi-version)
 - [Other shared definitions](#other-shared-definitions)
 
@@ -398,21 +399,22 @@ Source: `crates/core/abi/src/invoke.rs`, `crates/core/abi/src/syscall_nr.rs`
 ## The message descriptor
 
 `MsgDesc` is one `repr(C)` layout used by the v2 IPC calls, by their replies
-and by the descriptor form of `SYS_INVOKE`. The kernel always copies the whole
-struct. Size 224 bytes, alignment 8, asserted at compile time.
+and by the descriptor form of `SYS_INVOKE`. The kernel copies the whole
+struct as it knows it. Size 232 bytes, alignment 8, asserted at compile time.
 
 | Offset | Size | Field | Meaning |
 |---:|---:|---|---|
-| 0 | 2 | `version` | `MSG_VERSION` (1); a version the kernel does not know is refused. |
-| 2 | 1 | `n_words` | Inline words used, at most `MSG_WORDS_MAX` (8) and the kernel's Kconfig `IPC_MSG_INLINE_WORDS` (4 to 8, default 8 on every ISA). |
-| 3 | 1 | `n_caps` | Capability entries used, at most `MSG_CAPS_MAX` (8) and Kconfig `IPC_MSG_MAX_CAPS` (default 4, 2 with `PROFILE_EMBEDDED`). |
-| 4 | 4 | `flags` | `MSG_KEEP` (bit 0) on send; `MSG_BADGED` (bit 31) set by the kernel on receive; `MSG_MORE` (bit 30) set by an accept when another call is queued for the server; `MSG_LATE` (bit 29) set on the answer of a call that carried a deadline when the answer came after it. |
-| 8 | 8 | `badge` | Set by the kernel on receive: the badge of the endpoint capability the call came through. Not written by a caller. |
-| 16 | 64 | `words` | Eight inline `u64` words. |
-| 80 | 128 | `caps` | Eight `CapDesc` entries. |
-| 208 | 8 | `deadline` | Absolute nanoseconds on the clock `clock_id` names; 0 means none. |
-| 216 | 4 | `clock_id` | A `ClockId` raw value; 0 is `MONO`. Any other clock is refused. |
-| 220 | 4 | `label` | Provenance label, see below. Bits outside `LABEL_KNOWN` must be 0. |
+| 0 | 8 | `version` | The [version header](#the-version-header): `MSG_VERSION`, major `MSG_MAJOR` (2), minor `MSG_MINOR` (0), size 232. |
+| 8 | 1 | `n_words` | Inline words used, at most `MSG_WORDS_MAX` (8) and the kernel's Kconfig `IPC_MSG_INLINE_WORDS` (4 to 8, default 8 on every ISA). |
+| 9 | 1 | `n_caps` | Capability entries used, at most `MSG_CAPS_MAX` (8) and Kconfig `IPC_MSG_MAX_CAPS` (default 4, 2 with `PROFILE_EMBEDDED`). |
+| 10 | 2 | `reserved` | Zero; a descriptor that sets it is refused. |
+| 12 | 4 | `flags` | `MSG_KEEP` (bit 0) on send; `MSG_BADGED` (bit 31) set by the kernel on receive; `MSG_MORE` (bit 30) set by an accept when another call is queued for the server; `MSG_LATE` (bit 29) set on the answer of a call that carried a deadline when the answer came after it. |
+| 16 | 8 | `badge` | Set by the kernel on receive: the badge of the endpoint capability the call came through. Not written by a caller. |
+| 24 | 64 | `words` | Eight inline `u64` words. |
+| 88 | 128 | `caps` | Eight `CapDesc` entries. |
+| 216 | 8 | `deadline` | Absolute nanoseconds on the clock `clock_id` names; 0 means none. |
+| 224 | 4 | `clock_id` | A `ClockId` raw value; 0 is `MONO`. Any other clock is refused. |
+| 228 | 4 | `label` | Provenance label, see below. Bits outside `LABEL_KNOWN` must be 0. |
 
 `CapDesc` is 16 bytes: `handle` u32 at 0 (the sender's handle; the
 receiver's on receive), `mode` u8 at 4 (`CAP_MODE_MOVE` = 1, `CAP_MODE_DUP` =
@@ -423,8 +425,8 @@ A MOVE needs `TRANSFER` on the capability and makes the sender's handle stale;
 a DUP needs `TRANSFER` and `DUP`, derives an attenuated child and leaves the
 sender's handle in place. All entries move to the receiver or none does.
 With `MSG_KEEP`, a refused transfer leaves the sender's MOVE entries in place;
-without it they are consumed. `MsgDesc::well_formed()` checks version, counts
-and label bits.
+without it they are consumed. `MsgDesc::well_formed()` checks the header,
+the reserved half-word, counts and label bits.
 
 **Deadline.** A call whose `deadline` is at or before the kernel's clock is
 refused with `Deadline` before it is queued and nothing moves. The server
@@ -685,9 +687,38 @@ in what was padding. `azos_libsys::vdso_task_counters()` and
 Source: `crates/core/abi/src/vdso.rs`, `crates/core/mm/src/vdso.rs`,
 `crates/core/abi/src/time.rs` (`ClockWords`), `crates/core/libsys/src/lib.rs`.
 
+## The version header
+
+`SpawnReq`, `StartupBlock`, `MsgDesc` and the io_ring page start with one
+8-byte header (`crates/core/abi/src/version.rs`): `major` u16 at 0, `minor`
+u16 at 2, `size` u32 at 4 (the bytes the writer laid out, header included).
+One function, `version::check(header, MAJOR, MIN_MINOR, MIN_SIZE)`, is every
+reader's check:
+
+- another `major` is refused (`VersionError::Major`): a field moved, changed
+  meaning or went away;
+- a `minor` below the reader's oldest (`*_MIN_MINOR`) is refused (`Minor`);
+  fields are only ever added at the end, and each addition is a minor;
+- a `size` below the fields of that oldest minor (`*_MIN_SIZE`) is refused
+  (`Short`). A reader never copies more than its own struct, so a newer
+  minor's larger struct is read for the fields the reader knows.
+
+A writer fills the size of what it wrote. The constants of each surface sit
+next to its struct:
+
+| Surface | Major | Minor | Size | Written by | Read by |
+|---|---:|---:|---:|---|---|
+| `SpawnReq` (`SPAWN_REQ_*`) | 5 | 0 | 192 | the spawner | the kernel (`check_shape`) |
+| `StartupBlock` (`STARTUP_*`) | 3 | 0 | 128 | the kernel | `libsys`, `stdrt` (`validate`) |
+| `MsgDesc` (`MSG_*`) | 2 | 0 | 232 | both | the kernel (`version_ok`), servers |
+| io_ring page (`IO_RING_*`) | 7 | 0 | 3624 | the kernel, as one word at offset 0 | `libsys` (`Ring::adopt`) |
+
+Every minor taken today is 0, so each check is two compares against
+constants (the minor's is `>= 0` and folds away).
+
 ## ABI version
 
-`ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 8: version 3's table (version
+`ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 9: version 3's table (version
 2's, with the descriptor-form `SYS_IPC_ACCEPT` reading `a1` as flags) with the
 native statuses (4), native sockets (5), the typed native calls (6: the stop
 reason, the exit note, the startup roles, the native file and memory words,
@@ -696,11 +727,12 @@ of `SYS_INVOKE`, a sent badge, a handle word past 32 bits, `DOMAIN_WAIT`'s
 `TimedOut`, `DOMAIN_CHILD_CAP` and `DOMAIN_SUP_GIVE_UP` in `CLASS_ADMIN`, and
 the tolerant exit note and stat record) and the handles where task ids were
 (8: `DOMAIN_WAIT` on a child's `Cap<Domain>` or `DOMAIN_SELF` with the note in
-its reply word, `DOMAIN_SUP_GIVE_UP`'s and `SYS_SCHEDCTL`'s handle). It
-versions the syscall surface; the
-statuses have their own `STATUS_VERSION`, and the io_ring page its
-`IO_RING_VERSION` (6: an entry with an unnamed flag bit or a field its opcode
-does not read is refused). A program and a kernel compare it at two places:
+its reply word, `DOMAIN_SUP_GIVE_UP`'s and `SYS_SCHEDCTL`'s handle) and the
+[version header](#the-version-header) at the start of the four structs that
+cross the boundary whole (9). It versions the syscall surface; the statuses
+have their own `STATUS_VERSION`, and each of the four structs its header (the
+io_ring page's major 7: the header at the page's start; an entry with an
+unnamed flag bit or a field its opcode does not read is refused). A program and a kernel compare it at two places:
 
 - **The loader.** `libsys` embeds an ELF note `.note.azos.abi` (name `AZOS`,
   type `ABI_NOTE_TYPE` = 1, the version as a 4-byte descriptor). The kernel's
@@ -725,8 +757,9 @@ ring-3 users share:
 
 | Module | What it defines |
 |---|---|
-| `ushell` | The `SYS_SPAWN_EX` request block (`SpawnReq` version 4, 184 bytes, `SPAWN_F_*`, the lend list: one entry per `Role` (`In`, `Out`, `Log`, `Console`, `Grant(n)`) with its `Shape` and its entry kind `MOVE_KIND_HANDLE`, `MOVE_KIND_ENDPOINT`, `MOVE_F_OFFER`), the `StartupBlock` (120 bytes, version 2: the roles lent, found by word, never by slot) a spawned child receives in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
-| `io_ring` | The io_ring page as ring 3 sees it: offsets, ring sizes, opcodes and flags; the kernel's `IoRing` asserts its layout against them. |
+| `ushell` | The `SYS_SPAWN_EX` request block (`SpawnReq` major 5, 192 bytes, `SPAWN_F_*`, the lend list: one entry per `Role` (`In`, `Out`, `Log`, `Console`, `Grant(n)`) with its `Shape` and its entry kind `MOVE_KIND_HANDLE`, `MOVE_KIND_ENDPOINT`, `MOVE_F_OFFER`), the `StartupBlock` (128 bytes, major 3: the roles lent, found by word, never by slot) a spawned child receives in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
+| `io_ring` | The io_ring page as ring 3 sees it: the version header at 0, offsets, ring sizes, opcodes and flags; the kernel's `IoRing` asserts its layout against them. |
+| `version` | The version header of the four structs that cross the boundary whole, and `check`. |
 | `foreign` | `ForeignFrame`, its alignment and red zone, the user flags mask, and the window the ring-3 runtime is mapped in (`RUNTIME_BASE`..`RUNTIME_LIMIT`, above the vDSO). |
 | `exit_note` | How a task ended (`ExitNote`, one 32-bit word: `Exited(code)` · `Stopped { forced, reason }` · `Faulted(kind)` · `Breach { kind, what }` · `Limit(what)`), the word `DOMAIN_WAIT`'s status, the death notice's `source_id` and the exit record carry; `Exited(0)` is 0. The Linux faces of a note (`128 + n`, the `wait4` status) are `azos_linux_abi::exit_status`'s. |
 | `trace` | The tracer's event classes and event ids, used with the `LOG_TRACE_*` ops. |

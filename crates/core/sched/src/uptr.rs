@@ -56,7 +56,7 @@ const _: () = assert!(size_of::<azos_abi::ipc_msg::CapDesc>() == 4 + 1 + 1 + 2 +
 unsafe impl Pod for azos_abi::ipc_msg::CapDesc {}
 const _: () = assert!(
     size_of::<azos_abi::ipc_msg::MsgDesc>()
-        == 2 + 1 + 1 + 4 + 8 + 8 * azos_abi::ipc_msg::MSG_WORDS_MAX
+        == 8 + 1 + 1 + 2 + 4 + 8 + 8 * azos_abi::ipc_msg::MSG_WORDS_MAX
             + size_of::<azos_abi::ipc_msg::CapDesc>() * azos_abi::ipc_msg::MSG_CAPS_MAX + 8 + 4 + 4
 );
 // SAFETY: see above.
@@ -69,7 +69,7 @@ const _: () = assert!(size_of::<azos_abi::ushell::Move>() == 4 * 4);
 unsafe impl Pod for azos_abi::ushell::Move {}
 const _: () = assert!(
     size_of::<azos_abi::ushell::SpawnReq>()
-        == 4 + 4 + 8 + 4 + 4 + 8 + 4 + 4 + 8 + 4 + 4 + size_of::<azos_abi::ushell::Move>() * azos_abi::ushell::SPAWN_MAX_MOVES
+        == 8 + 4 + 4 + 8 + 4 + 4 + 8 + 4 + 4 + 8 + 4 + 4 + size_of::<azos_abi::ushell::Move>() * azos_abi::ushell::SPAWN_MAX_MOVES
 );
 // SAFETY: see above.
 unsafe impl Pod for azos_abi::ushell::SpawnReq {}

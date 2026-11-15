@@ -25,7 +25,8 @@ use super::syscall1;
 // kernel's `IoRing` is asserted against at compile time.
 pub use azos_abi::io_ring::{
     CALL_REFUSED_WORDS, CALL_WINDOW, CALL_WORDS, CQ_ENTRIES, CQ_HEAD, CQ_SIZE, CQ_TAIL, CQE_F_DURABLE, CQE_F_HANDLE,
-    CQE_F_QUEUED, CQE_F_REFUSED, DATA, DATA_SIZE, DEADLINE, IO_RING_VERSION, VERSION,
+    CQE_F_QUEUED, CQE_F_REFUSED, DATA, DATA_SIZE, DEADLINE, HEADER, IO_RING_MAJOR, IO_RING_MIN_MINOR, IO_RING_MIN_SIZE,
+    IO_RING_MINOR, IO_RING_VERSION, RING_LAYOUT_SIZE,
     OP_BLOCK_READ, OP_BLOCK_WRITE, OP_BUF_REGISTER, OP_BUF_UNREGISTER, OP_CALL, OP_FILE_READ, OP_FILE_WRITE, OP_FSYNC,
     OP_NET_ACCEPT, OP_NET_CONNECT, OP_NET_RECV, OP_NET_SEND, OP_NOP, OP_NOTIFY_WAIT, OP_SQPOLL_START, OP_TIMER, SQ_ENTRIES, SQ_FLAGS,
     SQE_F_FIXED, SQE_F_LINK, SQ_F_NEED_WAKEUP, SQ_F_SQPOLL, SQ_HEAD, SQ_SIZE, SQ_TAIL,
@@ -191,15 +192,20 @@ impl azos_idl::RingTransport for CallSlot<'_> {
 
 impl Ring {
     /// The ring `cap` names, whose page is mapped at `va`: refused (and `cap`
-    /// closed) for an address that is no page or a page of another layout.
+    /// closed) for an address that is no page or a page whose header this ABI
+    /// does not read (`azos_abi::version::check`).
     pub(crate) fn adopt(cap: Cap<IoRing>, va: usize) -> Result<Ring, RingError> {
         if va == 0 || va % 4096 != 0 {
             return Err(RingError::Fault);
         }
         let ring = Ring { cap, va };
-        match ring.word(VERSION).load(Ordering::Acquire) {
-            IO_RING_VERSION => Ok(ring),
-            _ => Err(RingError::Abi),
+        // SAFETY: `va` is the ring page, mapped user RW while the handle
+        // lives, and `HEADER` is its first, 8-aligned word.
+        let w = unsafe { &*((ring.va + HEADER) as *const AtomicU64) }.load(Ordering::Acquire);
+        let h = azos_abi::version::Header::from_word(w);
+        match azos_abi::version::check(h, IO_RING_MAJOR, IO_RING_MIN_MINOR, IO_RING_MIN_SIZE) {
+            Ok(()) => Ok(ring),
+            Err(_) => Err(RingError::Abi),
         }
     }
 
@@ -224,7 +230,7 @@ impl Ring {
     #[inline(always)]
     pub fn set_deadline(&self, ns: u64) {
         // SAFETY: `va` is the ring page, mapped user RW while the handle
-        // lives, and `DEADLINE` is the 8-aligned word after `VERSION`.
+        // lives, and `DEADLINE` is an 8-aligned word of it.
         unsafe { &*((self.va + DEADLINE) as *const AtomicU64) }.store(ns, Ordering::Release);
     }
 

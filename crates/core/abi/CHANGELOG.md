@@ -2,13 +2,22 @@
 
 Changes to the ABI crate (`crates/core/abi`), in the format of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no tagged
-releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 8 and
-`IO_RING_VERSION` (`crates/core/abi/src/io_ring.rs`) is 6. The tree-wide
+releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 9, and the four
+structs that cross the boundary whole carry a `version::Header`: `SpawnReq`
+5.0, `StartupBlock` 3.0, `MsgDesc` 2.0, the io_ring page 7.0. The tree-wide
 changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ## [Unreleased]
 
 ### Added
+
+- `version`: `Header { major: u16, minor: u16, size: u32 }`, the first 8 bytes
+  of `SpawnReq`, `StartupBlock`, `MsgDesc` and the io_ring page, and `check`,
+  the one reader's rule: the major must match, the minor be at least the
+  reader's oldest (`*_MIN_MINOR`), the size at least the fields of that minor
+  (`*_MIN_SIZE`); a newer minor's larger struct is read for the fields the
+  reader knows. Each surface has `*_MAJOR`, `*_MINOR`, `*_MIN_MINOR`,
+  `*_MIN_SIZE`, and its `*_VERSION` is now the header a writer fills.
 
 - `DOMAIN_TASKINFO` writes a sixth `u64`, the caller's process's parent
   (`syscall_nr::TASKINFO_PARENT`; 0 for none): `TASKINFO_BYTES` is 48. An id
@@ -94,6 +103,28 @@ changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
   `-ECAPSTALE` when it grants one the caller does not hold.
 
 ### Changed
+
+- `ABI_VERSION` is 9: the four structs below start with the version header,
+  and an image of version 8 is refused by the loader.
+- `MsgDesc` is 2.0, 232 bytes: the header at 0, `n_words` at 8, `n_caps` at 9,
+  `reserved` (u16, zero, refused when set) at 10, `flags` at 12, `badge` at 16,
+  the words at 24, the entries at 88, `deadline` at 216, `clock_id` at 224,
+  `label` at 228. `MsgDesc::version_ok` is its check; `well_formed` also
+  refuses the reserved half-word.
+- `SpawnReq` is 5.0, 192 bytes: the header at 0, `flags` at 8, `argc` at 12,
+  `argv_ptr` at 16, `argv_bytes` at 24, `envc` at 28, `env_ptr` at 32,
+  `env_bytes` at 40, `nmoves` at 44, `cwd_ptr` at 48, `domain_cap` at 56
+  (`SPAWN_REQ_DOMAIN_CAP_OFFSET`), `reserved` (u32, zero) at 60, the lend
+  list at 64.
+- `StartupBlock` is 3.0, 128 bytes: the header at 0, `magic` (`KSB2`) at 8,
+  `flags` at 12, `argc` at 16, `envc` at 20, `argv` at 24, `argv_bytes` at 32,
+  `env_bytes` at 36, `env` at 40, `cwd` at 48, `cwd_bytes` at 56, `reserved`
+  at 60, the roles at 64.
+- `io_ring`: the page is 7.0. The header is the word at `HEADER` (0); every
+  other offset moves by 8 (`SQ_HEAD` 8, `SQ_TAIL` 12, `SQ_ENTRIES` 16,
+  `CQ_HEAD` 1040, `CQ_TAIL` 1044, `CQ_ENTRIES` 1048, `DATA` 1560, `SQ_FLAGS`
+  3608, `DEADLINE` 3616), `RING_LAYOUT_SIZE` (3624) is the header's size, and
+  the version word at 3604 (`VERSION`) is gone.
 
 - `DOMAIN_WAIT`, `DOMAIN_SUP_GIVE_UP` and `SYS_SCHEDCTL` take a handle, never
   a task id. `DOMAIN_WAIT` on a child's `Cap<Domain>` (`READ`) reaps that

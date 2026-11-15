@@ -33,8 +33,18 @@
 //! lowers it. The effect gate holds a physical effect to the most restrictive
 //! envelope among the kinds in the label of the request that caused it.
 
-/// The descriptor's version: a kernel refuses a version it does not know.
-pub const MSG_VERSION: u16 = 1;
+use crate::version::{check, Header};
+
+/// The descriptor's major ([`crate::version`]).
+pub const MSG_MAJOR: u16 = 2;
+/// The descriptor's minor.
+pub const MSG_MINOR: u16 = 0;
+/// The oldest minor a reader of this ABI takes.
+pub const MSG_MIN_MINOR: u16 = 0;
+/// The bytes of the fields of [`MSG_MIN_MINOR`]: a shorter descriptor is refused.
+pub const MSG_MIN_SIZE: usize = core::mem::size_of::<MsgDesc>();
+/// The header a writer of this ABI fills in [`MsgDesc::version`].
+pub const MSG_VERSION: Header = Header::new(MSG_MAJOR, MSG_MINOR, core::mem::size_of::<MsgDesc>());
 /// ABI ceiling on inline words (the kernel's Kconfig value is at most this).
 pub const MSG_WORDS_MAX: usize = 8;
 /// ABI ceiling on capability entries.
@@ -152,12 +162,15 @@ pub struct CapDesc {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MsgDesc {
-    /// [`MSG_VERSION`].
-    pub version: u16,
+    /// [`MSG_VERSION`] from a writer of this ABI; a reader checks it against
+    /// [`MSG_MAJOR`], [`MSG_MIN_MINOR`] and [`MSG_MIN_SIZE`].
+    pub version: Header,
     /// Inline words used, `0..=` the kernel's `IPC_MSG_INLINE_WORDS`.
     pub n_words: u8,
     /// Capability entries used, `0..=` the kernel's `IPC_MSG_MAX_CAPS`.
     pub n_caps: u8,
+    /// Zero: a descriptor that sets it is refused.
+    pub reserved: u16,
     /// [`MSG_KEEP`] on send; [`MSG_BADGED`], [`MSG_MORE`] and [`MSG_LATE`] on receive.
     pub flags: u32,
     /// Kernel-set on receive: the badge of the caller's endpoint capability.
@@ -182,17 +195,28 @@ pub struct MsgDesc {
 }
 
 const _: () = assert!(core::mem::size_of::<CapDesc>() == 16);
-const _: () = assert!(core::mem::offset_of!(MsgDesc, label) == 220);
-const _: () = assert!(core::mem::size_of::<MsgDesc>() == 16 + 8 * MSG_WORDS_MAX + core::mem::size_of::<CapDesc>() * MSG_CAPS_MAX + 16);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, n_words) == 8);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, badge) == 16);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, label) == 228);
+const _: () = assert!(core::mem::size_of::<MsgDesc>() == 24 + 8 * MSG_WORDS_MAX + core::mem::size_of::<CapDesc>() * MSG_CAPS_MAX + 16);
 const _: () = assert!(core::mem::align_of::<MsgDesc>() == 8);
 
 impl MsgDesc {
-    /// The counts are within the ABI ceilings, the version is known and the
-    /// label sets no reserved bit.
+    /// The header is one this ABI reads ([`version_ok`](Self::version_ok)),
+    /// the counts are within the ABI ceilings, and neither the reserved
+    /// half-word nor a reserved label bit is set.
     pub const fn well_formed(&self) -> bool {
-        self.version == MSG_VERSION
+        self.version_ok()
+            && self.reserved == 0
             && (self.n_words as usize) <= MSG_WORDS_MAX
             && (self.n_caps as usize) <= MSG_CAPS_MAX
             && self.label & !LABEL_KNOWN == 0
+    }
+
+    /// The header names this major, a minor this ABI takes and at least the
+    /// bytes of [`MSG_MIN_SIZE`]. A newer minor's tail past them is not read.
+    #[inline(always)]
+    pub const fn version_ok(&self) -> bool {
+        check(self.version, MSG_MAJOR, MSG_MIN_MINOR, MSG_MIN_SIZE).is_ok()
     }
 }

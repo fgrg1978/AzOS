@@ -18,6 +18,10 @@ driver-swap = ["azos_sched/driver-swap", "azos_ipc/driver-swap"]
 # flags, a badge, a deadline or a clock; an IPC send's badge passes.
 invoke-desc-unused-canary = []
 ipc-send-badge-canary = []
+# `azos_abi::version::check` as the descriptor entry reads it: another major
+# is served, a newer minor is refused.
+version-major-ignored-canary = ["azos_abi/version-major-ignored-canary"]
+version-exact-canary = ["azos_abi/version-exact-canary"]
 # Gate canary: a handle word past 32 bits is cut to its low half.
 handle-word-truncates-canary = []
 # Gate canary: `DOMAIN_WAIT` answers -1 for a child that has not ended.

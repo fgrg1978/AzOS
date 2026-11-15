@@ -745,8 +745,8 @@ mod abi_version_tests {
     use azos_abi::ABI_VERSION;
 
     #[test]
-    fn abi_version_is_v8() {
-        assert_eq!(ABI_VERSION, 8);
+    fn abi_version_is_v9() {
+        assert_eq!(ABI_VERSION, 9);
     }
 
     /// The vDSO word sits after the layout version, 4-aligned, inside the
@@ -955,7 +955,8 @@ mod ushell_blocks {
         assert!(bad(&|b| b.roles[3].handle = 1), "an empty slot is all zero");
         assert!(!bad(&|b| b.roles[3] = RoleEntry::new(Role::In, 0x11)));
         assert_eq!(STARTUP_MAGIC.to_le_bytes(), *b"KSB2");
-        assert_eq!(STARTUP_VERSION, 2);
+        assert_eq!((STARTUP_MAJOR, STARTUP_MINOR, STARTUP_VERSION.size as usize), (3, 0, STARTUP_BLOCK_SIZE));
+        assert!(bad(&|b| b.reserved = 1), "the reserved word");
     }
 
     /// **A role is found by its word, wherever the slot sits.** The kernel
@@ -1039,10 +1040,8 @@ mod ushell_blocks {
             f(&mut r);
             r.check_shape().is_err()
         };
-        assert!(bad(&|r| r.version = 1), "version 1 had no entry kind");
-        assert!(bad(&|r| r.version = 2), "version 2 had no out word");
-        assert!(bad(&|r| r.version = 3), "version 3 numbered the child's descriptors");
-        assert!(bad(&|r| r.version = 5));
+        assert!(bad(&|r| r.version = azos_abi::version::Header::new(4, 0, SPAWN_REQ_SIZE)), "major 4 had no header");
+        assert!(bad(&|r| r.reserved = 1), "the reserved word");
         assert!(bad(&|r| r.domain_cap = 1), "the out word is zero on the way in");
         assert!(bad(&|r| r.flags = 2), "the retired flag bit is refused");
         assert!(!bad(&|r| r.flags = SPAWN_F_CONSOLE_IN), "wave 13: the console lend is a known flag");
@@ -1114,11 +1113,11 @@ mod ushell_blocks {
         assert_eq!((offset_of!(Move, role), offset_of!(Move, shape), offset_of!(Move, pad)), (0, 2, 3));
         assert_eq!((offset_of!(Move, handle), offset_of!(Move, perms), offset_of!(Move, kind)), (4, 8, 12));
         assert_eq!(size_of::<SpawnReq>(), SPAWN_REQ_SIZE);
-        assert_eq!((SPAWN_REQ_SIZE, SPAWN_REQ_DOMAIN_CAP_OFFSET, offset_of!(SpawnReq, moves)), (184, 52, 56));
+        assert_eq!((SPAWN_REQ_SIZE, SPAWN_REQ_DOMAIN_CAP_OFFSET, offset_of!(SpawnReq, moves)), (192, 56, 64));
         assert_eq!(size_of::<RoleEntry>(), 8);
         assert_eq!((offset_of!(RoleEntry, role), offset_of!(RoleEntry, shape), offset_of!(RoleEntry, pad), offset_of!(RoleEntry, handle)), (0, 2, 3, 4));
         assert_eq!(size_of::<StartupBlock>(), STARTUP_BLOCK_SIZE);
-        assert_eq!((STARTUP_BLOCK_SIZE, offset_of!(StartupBlock, flags), offset_of!(StartupBlock, roles)), (120, 52, 56));
+        assert_eq!((STARTUP_BLOCK_SIZE, offset_of!(StartupBlock, flags), offset_of!(StartupBlock, roles)), (128, 12, 64));
         assert_eq!(STARTUP_ROLES, SPAWN_MAX_MOVES);
     }
 
@@ -1193,7 +1192,8 @@ mod ushell_blocks {
 
     #[test]
     fn flag_and_limit_values() {
-        assert_eq!((MOVE_KIND_HANDLE, MOVE_KIND_ENDPOINT, MOVE_F_OFFER, SPAWN_REQ_VERSION), (0, 1, 0x100, 4));
+        assert_eq!((MOVE_KIND_HANDLE, MOVE_KIND_ENDPOINT, MOVE_F_OFFER), (0, 1, 0x100));
+        assert_eq!((SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR, SPAWN_REQ_SIZE), (5, 0, 192));
         assert_eq!((KILL_REQUEST, KILL_FORCE, KILL_SUBTREE), (1, 2, 1));
         assert_eq!(KILL_MAX_ANCESTRY, 8);
         assert_eq!((SPAWN_F_DIE_WITH_PARENT, SPAWN_F_USER), (1, 8));
@@ -1242,15 +1242,18 @@ mod ipc_msg_tests {
 
     #[test]
     fn the_descriptor_layout_is_frozen() {
-        assert_eq!(core::mem::size_of::<MsgDesc>(), 224);
+        assert_eq!(core::mem::size_of::<MsgDesc>(), 232);
         assert_eq!(core::mem::size_of::<CapDesc>(), 16);
         assert_eq!(core::mem::offset_of!(CapDesc, expiry_ns), 8);
-        assert_eq!(core::mem::offset_of!(MsgDesc, badge), 8);
-        assert_eq!(core::mem::offset_of!(MsgDesc, words), 16);
-        assert_eq!(core::mem::offset_of!(MsgDesc, caps), 80);
-        assert_eq!(core::mem::offset_of!(MsgDesc, deadline), 208);
-        assert_eq!(core::mem::offset_of!(MsgDesc, clock_id), 216);
-        assert_eq!((MSG_VERSION, MSG_WORDS_MAX, MSG_CAPS_MAX), (1, 8, 8));
+        assert_eq!(core::mem::offset_of!(MsgDesc, n_words), 8);
+        assert_eq!(core::mem::offset_of!(MsgDesc, flags), 12);
+        assert_eq!(core::mem::offset_of!(MsgDesc, badge), 16);
+        assert_eq!(core::mem::offset_of!(MsgDesc, words), 24);
+        assert_eq!(core::mem::offset_of!(MsgDesc, caps), 88);
+        assert_eq!(core::mem::offset_of!(MsgDesc, deadline), 216);
+        assert_eq!(core::mem::offset_of!(MsgDesc, clock_id), 224);
+        assert_eq!((MSG_MAJOR, MSG_MINOR, MSG_VERSION.size as usize), (2, 0, 232));
+        assert_eq!((MSG_WORDS_MAX, MSG_CAPS_MAX), (8, 8));
         assert_eq!((CAP_MODE_MOVE, CAP_MODE_DUP, MSG_KEEP, MSG_BADGED), (1, 2, 1, 1 << 31));
         assert_eq!((MSG_MORE, MSG_LATE), (1 << 30, 1 << 29));
         assert_eq!((MSG_KEEP | MSG_BADGED | MSG_MORE | MSG_LATE).count_ones(), 4, "four distinct bits");
@@ -1273,16 +1276,15 @@ mod ipc_msg_tests {
     }
 
     #[test]
-    fn only_the_one_version_is_accepted() {
+    fn a_descriptor_checks_its_header() {
         let mut d = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
         assert!(d.well_formed());
         d.n_caps = 9;
         assert!(!d.well_formed(), "past the ceiling");
         d.n_caps = 0;
-        for v in [0u16, 2, 0x8001] {
-            d.version = v;
-            assert!(!d.well_formed(), "version {v}");
-        }
+        d.reserved = 1;
+        assert!(!d.well_formed(), "the reserved half-word");
+        assert!(!MsgDesc::default().well_formed(), "a zero header");
     }
 
     #[test]
@@ -1384,11 +1386,11 @@ mod word_width_tests {
 
     #[test]
     fn msg_desc_is_summed_from_fixed_width_fields() {
-        // version 2 + n_words 1 + n_caps 1 + flags 4 + badge 8, the words,
-        // the cap entries, deadline 8 + clock_id 4 + _pad 4.
-        let sum = 2 + 1 + 1 + 4 + 8 + 8 * MSG_WORDS_MAX + size_of::<CapDesc>() * MSG_CAPS_MAX + 8 + 4 + 4;
+        // header 8 + n_words 1 + n_caps 1 + reserved 2 + flags 4 + badge 8,
+        // the words, the cap entries, deadline 8 + clock_id 4 + label 4.
+        let sum = 8 + 1 + 1 + 2 + 4 + 8 + 8 * MSG_WORDS_MAX + size_of::<CapDesc>() * MSG_CAPS_MAX + 8 + 4 + 4;
         assert_eq!(size_of::<MsgDesc>(), sum);
-        assert_eq!(size_of::<MsgDesc>(), 224);
+        assert_eq!(size_of::<MsgDesc>(), 232);
         // 8 on every target that has a 64-bit integer with 8-byte alignment:
         // the u64 words sit at multiples of 8 in the message, so a 32-bit
         // reader that aligns them to 4 still finds the same offsets.
@@ -1983,5 +1985,89 @@ mod net_words {
         let mut bad = b;
         bad[1] = 1;
         assert_eq!(ConnectReq::from_bytes(&bad), Err(Status::Invalid), "a bad peer");
+    }
+}
+
+/// The version header of `SpawnReq`, `StartupBlock`, `MsgDesc` and the io_ring
+/// page (`azos_abi::version`): one check, the same four answers on each reader.
+#[cfg(test)]
+mod version_header {
+    use azos_abi::ipc_msg::{MsgDesc, MSG_MAJOR, MSG_MINOR, MSG_MIN_SIZE, MSG_VERSION};
+    use azos_abi::ushell::*;
+    use azos_abi::version::{check, Header, VersionError};
+
+    fn req(version: Header) -> SpawnReq {
+        SpawnReq { version, ..SpawnReq::default() }
+    }
+
+    fn desc(version: Header) -> MsgDesc {
+        MsgDesc { version, ..MsgDesc::default() }
+    }
+
+    /// A startup block written with `version`, `extra` bytes of a newer minor
+    /// after it, read back the way libsys reads it.
+    fn startup(version: Header, extra: usize) -> bool {
+        let mut out = vec![0u8; 512 + extra];
+        layout_startup(&mut out, 0x1000, b"", 0, b"", 0, b"", 0, &[RoleEntry::default(); STARTUP_ROLES]).unwrap();
+        out[..8].copy_from_slice(&version.to_word().to_le_bytes());
+        StartupBlock::from_bytes(&out[..STARTUP_BLOCK_SIZE + extra]).is_some_and(|b| b.validate())
+    }
+
+    #[test]
+    fn the_header_is_one_word() {
+        let h = Header::new(0x1234, 0x5678, 0x9abc_def0);
+        assert_eq!(h.to_word(), 0x9abc_def0_5678_1234);
+        assert_eq!(Header::from_word(h.to_word()), h);
+        assert_eq!(core::mem::offset_of!(Header, size), 4);
+    }
+
+    /// **Another major is refused**, by the check and by every reader.
+    ///
+    /// **Canary.** `version-major-ignored-canary`: the major is not compared.
+    #[test]
+    fn another_major_is_refused() {
+        assert_eq!(check(Header::new(3, 0, 64), 2, 0, 64), Err(VersionError::Major));
+        assert_eq!(check(Header::new(1, 0, 64), 2, 0, 64), Err(VersionError::Major));
+        assert!(!desc(Header::new(MSG_MAJOR + 1, MSG_MINOR, MSG_MIN_SIZE)).well_formed());
+        assert!(req(Header::new(SPAWN_REQ_MAJOR - 1, 0, SPAWN_REQ_SIZE)).check_shape().is_err());
+        assert!(!startup(Header::new(STARTUP_MAJOR + 1, 0, STARTUP_BLOCK_SIZE), 0));
+    }
+
+    /// **A minor older than the reader's oldest is refused.** Every surface
+    /// takes minor 0 today, so the check itself carries the case.
+    ///
+    /// **Canary.** `version-minor-unchecked-canary`: the minor is not compared.
+    #[test]
+    fn an_older_minor_is_refused() {
+        assert_eq!(check(Header::new(2, 0, 64), 2, 1, 64), Err(VersionError::Minor));
+        assert_eq!(check(Header::new(2, 2, 64), 2, 3, 64), Err(VersionError::Minor));
+        assert_eq!(check(Header::new(2, 3, 64), 2, 3, 64), Ok(()));
+    }
+
+    /// **A struct shorter than the reader's oldest minor is refused.**
+    ///
+    /// **Canary.** `version-size-unchecked-canary`: the size is not compared.
+    #[test]
+    fn a_short_struct_is_refused() {
+        assert_eq!(check(Header::new(2, 0, 63), 2, 0, 64), Err(VersionError::Short));
+        assert_eq!(check(Header::new(2, 0, 0), 2, 0, 64), Err(VersionError::Short));
+        assert!(!desc(Header::new(MSG_MAJOR, MSG_MINOR, MSG_MIN_SIZE - 1)).well_formed());
+        assert!(req(Header::new(SPAWN_REQ_MAJOR, 0, SPAWN_REQ_SIZE - 8)).check_shape().is_err());
+        assert!(!startup(Header::new(STARTUP_MAJOR, 0, STARTUP_BLOCK_SIZE - 4), 0));
+        assert!(StartupBlock::from_bytes(&[0u8; STARTUP_BLOCK_SIZE - 1]).is_none(), "fewer bytes than its fields");
+    }
+
+    /// **A newer minor with a larger struct is read**: the reader takes the
+    /// fields it knows and leaves the tail.
+    ///
+    /// **Canary.** `version-exact-canary`: only the reader's own minor and size pass.
+    #[test]
+    fn a_newer_minor_is_read() {
+        assert_eq!(check(Header::new(2, 7, 96), 2, 0, 64), Ok(()));
+        assert!(desc(Header::new(MSG_MAJOR, MSG_MINOR + 1, MSG_MIN_SIZE + 8)).well_formed());
+        assert!(req(Header::new(SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR + 1, SPAWN_REQ_SIZE + 16)).check_shape().is_ok());
+        assert!(startup(Header::new(STARTUP_MAJOR, STARTUP_MINOR + 1, STARTUP_BLOCK_SIZE + 8), 8));
+        assert!(desc(MSG_VERSION).well_formed() && req(SPAWN_REQ_VERSION).check_shape().is_ok());
+        assert!(startup(STARTUP_VERSION, 0));
     }
 }

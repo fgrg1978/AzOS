@@ -18,6 +18,9 @@
 //!
 //! - [`ABI_VERSION`] (below): the loader, the vDSO and `RobotInfo` refuse a
 //!   program built against another version.
+//! - The structs that cross the boundary whole (`SpawnReq`, `StartupBlock`,
+//!   `MsgDesc`, the io_ring page) start with one [`version::Header`] (major,
+//!   minor, size), which every reader checks with [`version::check`].
 //! - Sizes of `#[repr(C)]` types: `const` asserts next to the type where a
 //!   layout is load-bearing (`ipc_msg`, `ushell`), and the host-side
 //!   `abi-tests` crate checks the rest.
@@ -75,6 +78,8 @@ pub mod trace;
 pub mod types;
 pub mod ushell;
 pub mod vdso;
+/// The version header of the structs that cross the boundary whole.
+pub mod version;
 
 /// AZOS ABI version. Bumps on **major** breaking change only.
 ///
@@ -98,7 +103,9 @@ pub mod vdso;
 /// every exit note and stat record (`Other`). Version 8 takes a handle where
 /// a task id was: `DOMAIN_WAIT` on a child's `Cap<Domain>` (or `DOMAIN_SELF`
 /// for any child) with the note in its reply word, `DOMAIN_SUP_GIVE_UP`'s
-/// `w0` and `SYS_SCHEDCTL`'s `a0`. It versions the
+/// `w0` and `SYS_SCHEDCTL`'s `a0`. Version 9 starts `SpawnReq`,
+/// `StartupBlock`, `MsgDesc` and the io_ring page with a
+/// [`version::Header`] each. It versions the
 /// syscall surface; the result codes are versioned by
 /// `error::STATUS_VERSION` alone. Three places read it, and a mismatch is
 /// refused at each:
@@ -112,7 +119,7 @@ pub mod vdso;
 ///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` compares it with
 ///    the version the program was built against.
 ///  * **`RobotInfo`.** The firmware version in `types::RobotInfo`.
-pub const ABI_VERSION: u32 = 8;
+pub const ABI_VERSION: u32 = 9;
 
 /// The note type of the `.note.azos.abi` ELF note (name `AZOS`).
 pub const ABI_NOTE_TYPE: u32 = 1;

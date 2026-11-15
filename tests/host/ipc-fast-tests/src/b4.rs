@@ -12,15 +12,15 @@ use crate::ipc_msg::{
 };
 
 /// The reserved word became the label without growing the descriptor: the
-/// size is still 224 bytes and the label is the last word, at 220.
+/// size is 232 bytes (the version header took 8) and the label is the last word, at 228.
 /// **Canary.** Add a field to `MsgDesc`: the compile-time asserts in
 /// `ipc_msg.rs` (and the size here) go red.
 #[test]
 fn the_label_is_the_reserved_word_and_the_size_is_unchanged() {
-    assert_eq!(core::mem::size_of::<MsgDesc>(), 224);
+    assert_eq!(core::mem::size_of::<MsgDesc>(), 232);
     assert_eq!(core::mem::size_of::<CapDesc>(), 16);
-    assert_eq!(core::mem::offset_of!(MsgDesc, label), 220);
-    assert_eq!(core::mem::offset_of!(MsgDesc, clock_id), 216);
+    assert_eq!(core::mem::offset_of!(MsgDesc, label), 228);
+    assert_eq!(core::mem::offset_of!(MsgDesc, clock_id), 224);
     assert_eq!(MsgDesc::default().label, 0, "an old sender's zero means no upstream provenance");
 }
 
@@ -34,10 +34,10 @@ fn a_kind_is_one_bit_and_the_rest_of_the_word_is_reserved() {
     assert_eq!(principal_bit(4), 0);
     assert_eq!(principal_bit(255), 0);
     assert_eq!(LABEL_KNOWN, 0b1111);
-    let ok = MsgDesc { version: 1, label: LABEL_AGENT | LABEL_USER, ..MsgDesc::default() };
+    let ok = MsgDesc { version: crate::ipc_msg::MSG_VERSION, label: LABEL_AGENT | LABEL_USER, ..MsgDesc::default() };
     assert!(ok.well_formed());
     for bit in 4..32 {
-        let bad = MsgDesc { version: 1, label: 1 << bit, ..MsgDesc::default() };
+        let bad = MsgDesc { version: crate::ipc_msg::MSG_VERSION, label: 1 << bit, ..MsgDesc::default() };
         assert!(!bad.well_formed(), "reserved bit {bit}");
     }
 }
