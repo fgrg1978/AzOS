@@ -618,7 +618,7 @@ tests/host/syscall-tests/src/image_binding.rs	4
 tests/host/syscall-tests/src/image_cache_tests.rs	9
 tests/host/syscall-tests/src/image_frames_tests.rs	5
 tests/host/syscall-tests/src/info_forwarders.rs	3
-tests/host/syscall-tests/src/invoke_guards.rs	17
+tests/host/syscall-tests/src/invoke_guards.rs	16
 tests/host/syscall-tests/src/ioring_ops_guards.rs	46
 tests/host/syscall-tests/src/ipc_deadline_tests.rs	22
 tests/host/syscall-tests/src/irq_route.rs	2
