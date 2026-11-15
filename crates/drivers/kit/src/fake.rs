@@ -213,3 +213,215 @@ impl Ticks for FakeTicks {
         self.freq
     }
 }
+
+/// An interrupt the test delivers ([`FakeIrq::deliver`]), with the [`Irq`]
+/// contract: deliveries coalesce until the next wait reports them, one while
+/// masked is dropped, and a wait with none pending answers at once (the test
+/// has no time to wait out).
+pub struct FakeIrq {
+    pending: Cell<bool>,
+    masked: Cell<bool>,
+    acks: Cell<u32>,
+    held: Cell<bool>,
+}
+
+impl FakeIrq {
+    pub fn new() -> Self {
+        FakeIrq { pending: Cell::new(false), masked: Cell::new(false), acks: Cell::new(0), held: Cell::new(false) }
+    }
+
+    /// The device raises the interrupt.
+    pub fn deliver(&self) {
+        if !self.masked.get() {
+            self.pending.set(true);
+        }
+    }
+
+    /// The next acks answer [`Ack::Held`] (a spent budget) or [`Ack::Live`].
+    pub fn hold(&self, held: bool) {
+        self.held.set(held);
+    }
+
+    pub fn acks(&self) -> u32 {
+        self.acks.get()
+    }
+
+    pub fn is_masked(&self) -> bool {
+        self.masked.get()
+    }
+}
+
+impl Default for FakeIrq {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl crate::Irq for FakeIrq {
+    fn wait(&self, _timeout_us: u64) -> bool {
+        self.pending.replace(false)
+    }
+    fn ack(&self) -> crate::Ack {
+        self.acks.set(self.acks.get() + 1);
+        if self.held.get() { crate::Ack::Held } else { crate::Ack::Live }
+    }
+    fn mask(&self) {
+        self.masked.set(true);
+        self.pending.set(false);
+    }
+    fn unmask(&self) {
+        self.masked.set(false);
+    }
+}
+
+/// One sync a driver made on a [`FakeDma`] buffer: which way, the buffer's
+/// bus address, the offset and the length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sync {
+    ForDevice { bus: u64, off: usize, len: usize },
+    ForCpu { bus: u64, off: usize, len: usize },
+}
+
+/// A buffer of a [`FakeDma`].
+#[derive(Clone, Copy, Debug)]
+pub struct FakeBuf {
+    cpu: *mut u8,
+    bus: u64,
+    len: usize,
+    log: *const RefCell<Vec<Sync>>,
+}
+
+impl FakeBuf {
+    /// No buffer: a driver's state before bring-up.
+    pub const IDLE: FakeBuf = FakeBuf { cpu: core::ptr::null_mut(), bus: 0, len: 0, log: core::ptr::null() };
+}
+
+impl crate::DmaBuf for FakeBuf {
+    fn cpu(&self) -> *mut u8 {
+        self.cpu
+    }
+    fn bus(&self) -> u64 {
+        self.bus
+    }
+    fn len(&self) -> usize {
+        self.len
+    }
+    unsafe fn sync_for_device(&self, off: usize, len: usize, _dir: crate::Direction) {
+        assert!(off + len <= self.len, "sync of {off:#x}+{len:#x} past the {:#x}-byte buffer", self.len);
+        // SAFETY: the log outlives every buffer (`FakeDma` is leaked by `new`).
+        unsafe { &*self.log }.borrow_mut().push(Sync::ForDevice { bus: self.bus, off, len });
+    }
+    unsafe fn sync_for_cpu(&self, off: usize, len: usize, _dir: crate::Direction) {
+        assert!(off + len <= self.len, "sync of {off:#x}+{len:#x} past the {:#x}-byte buffer", self.len);
+        // SAFETY: as `sync_for_device`.
+        unsafe { &*self.log }.borrow_mut().push(Sync::ForCpu { bus: self.bus, off, len });
+    }
+}
+
+/// Host memory as a device's DMA reach: buffers from the heap, bus addresses
+/// counted up from `bus_base` a page apart per buffer, every sync logged, and
+/// at most `cap` bytes out at a time.
+pub struct FakeDma {
+    bus_base: u64,
+    next: Cell<u64>,
+    out: Cell<usize>,
+    cap: usize,
+    coherent: bool,
+    log: RefCell<Vec<Sync>>,
+    freed: RefCell<Vec<u64>>,
+}
+
+impl FakeDma {
+    /// Leaked, so the buffers' views of the log stay valid for the test.
+    pub fn new(bus_base: u64, cap: usize, coherent: bool) -> &'static FakeDma {
+        alloc::boxed::Box::leak(alloc::boxed::Box::new(FakeDma {
+            bus_base,
+            next: Cell::new(0),
+            out: Cell::new(0),
+            cap,
+            coherent,
+            log: RefCell::new(Vec::new()),
+            freed: RefCell::new(Vec::new()),
+        }))
+    }
+
+    pub fn take_syncs(&self) -> Vec<Sync> {
+        core::mem::take(&mut *self.log.borrow_mut())
+    }
+
+    /// The bus addresses of the buffers freed so far.
+    pub fn freed(&self) -> Vec<u64> {
+        self.freed.borrow().clone()
+    }
+}
+
+impl crate::Dma for FakeDma {
+    type Buf = FakeBuf;
+    fn coherent(&self) -> bool {
+        self.coherent
+    }
+    fn alloc(&self, len: usize, _dir: crate::Direction) -> Result<FakeBuf, crate::DmaError> {
+        let pages = len.div_ceil(4096).max(1);
+        if self.out.get() + pages * 4096 > self.cap {
+            return Err(crate::DmaError::NoMemory);
+        }
+        let mem: &'static mut [u8] = alloc::vec![0u8; pages * 4096 + 4096].leak();
+        let off = (4096 - (mem.as_ptr() as usize & 4095)) & 4095;
+        let bus = self.bus_base + self.next.get();
+        self.next.set(self.next.get() + (pages * 4096) as u64);
+        self.out.set(self.out.get() + pages * 4096);
+        Ok(FakeBuf { cpu: mem[off..].as_mut_ptr(), bus, len, log: &self.log })
+    }
+    fn free(&self, buf: FakeBuf) -> Result<(), crate::DmaError> {
+        let mut freed = self.freed.borrow_mut();
+        if freed.contains(&buf.bus) {
+            return Err(crate::DmaError::Refused);
+        }
+        freed.push(buf.bus);
+        self.out.set(self.out.get() - buf.len.div_ceil(4096).max(1) * 4096);
+        Ok(())
+    }
+}
+
+/// One function's 4 KiB configuration space, holding what is written to it;
+/// every write is logged as (offset, value).
+pub struct FakePci {
+    dwords: [Cell<u32>; 1024],
+    writes: RefCell<Vec<(u16, u32)>>,
+}
+
+impl FakePci {
+    pub fn new() -> Self {
+        FakePci { dwords: [const { Cell::new(0) }; 1024], writes: RefCell::new(Vec::new()) }
+    }
+
+    pub fn poke32(&self, off: u16, v: u32) {
+        self.dwords[off as usize / 4].set(v)
+    }
+
+    pub fn peek32(&self, off: u16) -> u32 {
+        self.dwords[off as usize / 4].get()
+    }
+
+    pub fn take_writes(&self) -> Vec<(u16, u32)> {
+        core::mem::take(&mut *self.writes.borrow_mut())
+    }
+}
+
+impl Default for FakePci {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl crate::PciConfig for FakePci {
+    fn read32(&self, off: u16) -> u32 {
+        assert!(off % 4 == 0 && off < 4096, "config read at {off:#x}");
+        self.dwords[off as usize / 4].get()
+    }
+    fn write32(&mut self, off: u16, val: u32) {
+        assert!(off % 4 == 0 && off < 4096, "config write at {off:#x}");
+        self.writes.borrow_mut().push((off, val));
+        self.dwords[off as usize / 4].set(val)
+    }
+}
