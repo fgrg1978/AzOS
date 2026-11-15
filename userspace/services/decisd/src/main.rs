@@ -79,7 +79,7 @@ fn map_records() -> Option<sys::record::Region> {
     }
     // SAFETY: a read-only mapping of the kernel's region, held for the life of
     // the program; `open` checks it is one.
-    unsafe { sys::record::Region::open(va as usize as *const u8, pages * sys::PAGE_SIZE) }
+    unsafe { sys::record::Region::open(va as usize as *const u8, pages * sys::PAGE_SIZE) }.ok()
 }
 
 /// The admin region's records back to back into `buf`, in slot order (the

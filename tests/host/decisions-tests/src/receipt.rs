@@ -105,7 +105,7 @@ fn receipt_decoder_refuses_another_version_and_reserved_bytes() {
     for v in [0u8, 1, 3, 255] {
         let mut b = good;
         b[2] = v;
-        assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Version(v)), "version {v}");
+        assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Version { form: "decision/full", reader: (2, 0), record: (v & 0xF, v >> 4) }), "version {v}");
     }
     for at in [102usize, 103] {
         let mut b = good;

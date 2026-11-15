@@ -226,7 +226,7 @@ fn a_log_of_another_version_or_length_is_refused() {
     let mut other = log(&fixture()[..2]);
     other[PROVENANCE_SIZE + 2] = 9;
     let e = parse(&other).unwrap_err();
-    assert_eq!((e.index, e.why), (1, azos_decision::ProvError::Version(9)));
+    assert_eq!((e.index, e.why), (1, azos_decision::ProvError::Version { form: "decision/full", reader: (2, 0), record: (9, 0) }));
     let mut cut = log(&fixture()[..2]);
     cut.pop();
     assert_eq!(parse(&cut).unwrap_err().index, 1);

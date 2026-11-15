@@ -50,9 +50,6 @@ use core::fmt;
 /// Size of the full form. Asserted.
 pub const SIZE: usize = 152;
 
-/// The layout this build writes and reads (byte 2 of the full form).
-pub const FULL_VERSION: u8 = 2;
-
 /// `present` bits: which groups of fields the writer captured.
 pub const PRESENT_CLOCK: u16 = 1 << 0;
 /// `slack`, `slack_unit`.
@@ -419,7 +416,9 @@ impl ProvenanceRecord {
         for (k, v) in w.iter().enumerate() {
             put64(&mut b, 8 * k, *v);
         }
-        Self::decode(&b)
+        let mut p = Self::decode(&b);
+        p.reserved = 0;
+        p
     }
 
     fn decode(b: &[u8]) -> Self {
@@ -459,10 +458,13 @@ impl ProvenanceRecord {
         if !cfg!(feature = "provenance-version-skip-canary") {
             check_version(FULL_FORM, (FULL_MAJOR, FULL_MINOR), (v & 0xF, v >> 4))?;
         }
-        let p = Self::decode(b);
+        let mut p = Self::decode(b);
         if p.reserved != 0 && v >> 4 == FULL_MINOR {
             return Err(ProvError::Reserved);
         }
+        // A later minor decodes to this layout: its minor and reserved bytes are not kept.
+        p.version = FULL_VERSION;
+        p.reserved = 0;
         Ok(p)
     }
 

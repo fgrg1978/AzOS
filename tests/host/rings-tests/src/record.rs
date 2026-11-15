@@ -264,6 +264,7 @@ fn a_split_regions_segment_opens_alone_and_shows_the_writers_records() {
     assert_eq!(ring.read(&mut c, &mut env, &mut buf), Read::Empty, "only its own ring");
     assert!(seg.ring_of(KLOG).is_none());
     assert_eq!(region_bytes(&specs), Layout::flat(&specs).bytes(), "a flat layout is the sequential one");
+}
 
 /// A region of a later minor (what a newer kernel maps for an older sink):
 /// its version word's high half, the header's and the ring table's reserved

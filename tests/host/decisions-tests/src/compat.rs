@@ -41,7 +41,7 @@ fn slices(v: &[[u8; COMPACT_BYTES]]) -> Vec<&[u8]> {
 }
 
 /// A later minor of both forms decodes to what this format knows: the full
-/// form's minor nibble and reserved byte are not read, a receipt's part of a
+/// form's minor nibble and reserved bytes are not read, a receipt's part of a
 /// number this reader does not know is left out, and the word form's reserved
 /// bits (where a later interface level carries a field) are not read either.
 /// **Canary** `canary-decision-exact-version`: the later minor is refused,
@@ -50,9 +50,9 @@ fn slices(v: &[[u8; COMPACT_BYTES]]) -> Vec<&[u8]> {
 fn compat_a_later_minor_of_either_form_decodes_what_it_knows() {
     let p = rec();
     let mut b = p.to_bytes();
-    assert_eq!(b[PROVENANCE_OFF_VERSION], 0, "the full form is 0.0, as its byte 2 always was");
-    b[PROVENANCE_OFF_VERSION] = 1 << 4;
-    b[3] = 0x55;
+    assert_eq!(b[PROVENANCE_OFF_VERSION], 2, "the full form is 2.0");
+    b[PROVENANCE_OFF_VERSION] = 1 << 4 | 2;
+    b[102] = 0x55;
     assert_eq!(ProvenanceRecord::from_bytes(&b), Ok(p));
     let later = later_compact(&p, 1, 5);
     let q = ProvenanceRecord::from_compact(&slices(&later)).expect("a later minor's receipt");
@@ -60,7 +60,7 @@ fn compat_a_later_minor_of_either_form_decodes_what_it_knows() {
     assert_eq!(compact_key(&later[4]), Some(((p.rule, p.verdict, p.seq as u32), 5)));
     let mut w = p.to_words();
     assert_eq!(PROVENANCE_WORDS, w.len());
-    w[0] |= 0xBEEF << 16;
+    w[12] |= 0xBEEF << 48;
     assert_eq!(ProvenanceRecord::from_words(&w), p);
 }
 
@@ -93,8 +93,8 @@ fn compat_an_unknown_critical_part_refuses_the_receipt() {
 fn compat_a_later_major_is_refused_by_name() {
     let p = rec();
     let mut b = p.to_bytes();
-    b[PROVENANCE_OFF_VERSION] = 1;
-    assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Version { form: "decision/full", reader: (0, 0), record: (1, 0) }));
+    b[PROVENANCE_OFF_VERSION] = 3;
+    assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Version { form: "decision/full", reader: (2, 0), record: (3, 0) }));
     let mut parts: Vec<[u8; COMPACT_BYTES]> = p.to_compact().as_slice().to_vec();
     for x in &mut parts {
         x[3] = 3 << 4 | (x[3] & 0xF);
@@ -106,6 +106,6 @@ fn compat_a_later_major_is_refused_by_name() {
     assert_eq!(compact_key(&parts[0]), None);
     let mut both = p.to_bytes().to_vec();
     both.extend_from_slice(&b);
-    assert_eq!(BinSource::new().load(&both), 1);
+    assert_eq!(BinSource::<crate::Ring>::new().load(&both), 1);
     assert_eq!(both.len(), 2 * PROVENANCE_SIZE);
 }
