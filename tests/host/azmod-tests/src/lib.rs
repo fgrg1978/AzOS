@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! Native driver modules on the host: the real `INA219.AZ` of every ISA
+//! through `azos_azmod::Host` over a fake platform that keeps every mapping
+//! and grant, so a test can say what stays mapped after each step.
+//!
+//! The kernel's half is the fake's `verify`: it calls `azos_azmod::verify`
+//! with the test key, the check `DOMAIN_MODULE_VERIFY` makes. A modified
+//! module is re-signed with `tools/keys/test_priv.bin` where the test is
+//! about what the signature does not cover.
+
+#![cfg(test)]
+
+mod placed;
+
+use azos_azmod::{Host, Platform, Refusal};
+use azos_crypto::sig::{key_id, manifest_message, RsigKind, SigAlg};
+use azos_drvkit::az::{self, grant, Grant};
+use azos_lx_loader::Isa;
+use std::path::PathBuf;
+
+const WINDOW: (u64, u64, u64) = (0x4000_0000, 16 << 20, 4096);
+const KIT_BASE: u64 = 0x3fff_0000;
+const EXPORTS: [&[u8]; 4] = azos_devif::powermon::module::EXPORTS;
+
+fn keys_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../tools/keys")
+}
+
+fn public() -> [u8; 32] {
+    std::fs::read(keys_dir().join("test_pub.bin")).expect("tools/keys/test_pub.bin").try_into().unwrap()
+}
+
+fn seed() -> [u8; 32] {
+    std::fs::read(keys_dir().join("test_priv.bin")).expect("tools/keys/test_priv.bin").try_into().unwrap()
+}
+
+const ISAS: [(&str, Isa); 3] = [("riscv64", Isa::Riscv64), ("aarch64", Isa::Aarch64), ("x86_64", Isa::X86_64)];
+
+fn module(isa: &str) -> Vec<u8> {
+    let out = std::env::var("AZOS_OUT").expect("AZOS_OUT (the build output of `make az MOD=ina219`)");
+    let p = PathBuf::from(out).join("az").join(isa).join("INA219.AZ");
+    std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e} (run `make az MOD=ina219`)", p.display()))
+}
+
+fn payload(file: &[u8]) -> Vec<u8> {
+    azos_azmod::split(file).expect("framing").1.to_vec()
+}
+
+/// `payload` signed with the test key as `kind`, epoch `epoch`.
+fn sign(payload: &[u8], kind: RsigKind, epoch: u32) -> Vec<u8> {
+    let alg = SigAlg::CONFIGURED;
+    let digest = azos_crypto::sha256::sha256(payload);
+    let msg = manifest_message(kind, alg, epoch, payload.len() as u32, &digest);
+    let sig = azos_crypto::ed25519::sign_message(&seed(), &msg);
+    let mut f = b"RSIG".to_vec();
+    f.extend_from_slice(&alg.id().to_le_bytes());
+    f.extend_from_slice(&(sig.len() as u16).to_le_bytes());
+    f.extend_from_slice(&key_id(alg.id(), &public()));
+    f.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    f.extend_from_slice(&epoch.to_le_bytes());
+    f.extend_from_slice(&sig);
+    f.extend_from_slice(payload);
+    f
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> usize {
+    hay.windows(needle.len()).position(|w| w == needle).expect("pattern in the object")
+}
+
+/// The note's descriptor offset in `obj`.
+fn note_desc(obj: &[u8]) -> usize {
+    find(obj, b"AzOS\0") + 8
+}
+
+#[derive(Default)]
+struct Fake {
+    maps: Vec<(u64, Vec<u8>)>,
+    exec: Vec<(u64, u64)>,
+    bound: u32,
+    entered: Vec<(u64, Vec<Grant>)>,
+    tokens: u64,
+}
+
+impl Fake {
+    fn mapped(&self) -> Vec<u64> {
+        self.maps.iter().map(|m| m.0).collect()
+    }
+}
+
+impl Platform for Fake {
+    fn verify(&mut self, file: &[u8], name: &[u8]) -> Option<u64> {
+        assert!(azos_azmod::is_module_name(name));
+        azos_azmod::verify(file, &public()).ok()?;
+        self.tokens += 1;
+        Some(self.tokens)
+    }
+    fn map(&mut self, at: u64, len: u64) -> bool {
+        assert!(self.maps.iter().all(|(a, b)| at + len <= *a || at >= a + b.len() as u64), "overlapping map");
+        self.maps.push((at, vec![0xa5; len as usize]));
+        true
+    }
+    fn regions(&mut self, text: (u64, u64), data: (u64, u64)) -> Option<(&mut [u8], &mut [u8])> {
+        let i = self.maps.iter().position(|m| m.0 == text.0)?;
+        let j = self.maps.iter().position(|m| m.0 == data.0)?;
+        let (lo, hi) = self.maps.split_at_mut(i.max(j));
+        let (a, b) = (&mut lo[i.min(j)].1, &mut hi[0].1);
+        Some(if i < j { (a.as_mut_slice(), b.as_mut_slice()) } else { (b.as_mut_slice(), a.as_mut_slice()) })
+    }
+    fn map_x(&mut self, token: u64, at: u64, len: u64) -> bool {
+        assert_eq!(token, self.tokens, "the token of the last verify");
+        self.exec.push((at, len));
+        true
+    }
+    fn unmap(&mut self, at: u64, len: u64) {
+        let i = self.maps.iter().position(|m| m.0 == at).expect("unmap of a mapped region");
+        assert_eq!(self.maps[i].1.len() as u64, len);
+        self.maps.remove(i);
+        self.exec.retain(|e| e.0 != at);
+    }
+    fn kit(&mut self, name: &[u8]) -> Option<u64> {
+        az::SYMBOLS.iter().position(|s| s.name.as_bytes() == name).map(|i| KIT_BASE + 16 * i as u64)
+    }
+    fn bind(&mut self, caps: u32, out: &mut [Grant; 4]) -> Option<usize> {
+        self.bound |= caps;
+        out[0] = Grant { kind: grant::I2C, handle: 7 };
+        Some(1)
+    }
+    fn revoke(&mut self, caps: u32) {
+        self.bound &= !caps;
+    }
+    fn enter(&mut self, addr: u64, grants: &[Grant]) -> i32 {
+        self.entered.push((addr, grants.to_vec()));
+        0
+    }
+}
+
+fn host(isa: Isa) -> Host<Fake> {
+    Host::new(Fake::default(), isa, grant::I2C, WINDOW.0, WINDOW.1, WINDOW.2)
+}
+
+#[test]
+fn a_signed_module_loads() {
+    for (name, isa) in ISAS {
+        let mut h = host(isa);
+        let r = *h.load(&module(name), b"INA219.AZ", &EXPORTS).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(r.note.name(), b"INA219");
+        assert_eq!((r.note.kit_major, r.note.caps), (az::ABI_MAJOR, grant::I2C));
+        assert!((0..EXPORTS.len()).all(|i| r.export(i).is_some()), "{name}: every class export found");
+        let f = &h.platform;
+        assert_eq!(f.exec, vec![r.text], "{name}: the text, and only it, executable");
+        assert!(f.mapped().contains(&r.data.0) && r.data.0 >= r.text.0 + r.text.1, "{name}: data after text");
+        assert_eq!(f.entered, vec![(r.entry, vec![Grant { kind: grant::I2C, handle: 7 }])]);
+        assert_eq!(f.bound, grant::I2C);
+    }
+}
+
+/// A call into the kit lands on the host's address of that function. The
+/// first instruction of `azmod_init` reaches `azk_i2c_write` through the
+/// relocation the loader applied; checked here on x86_64, where the call is
+/// one `call rel32` per transfer.
+#[test]
+fn kit_calls_reach_the_kit() {
+    let mut h = host(Isa::X86_64);
+    let r = *h.load(&module("x86_64"), b"INA219.AZ", &EXPORTS).unwrap();
+    let text = &h.platform.maps.iter().find(|m| m.0 == r.text.0).unwrap().1;
+    let write = KIT_BASE + 16 * az::SYMBOLS.iter().position(|s| s.name == "azk_i2c_write").unwrap() as u64;
+    let hits = (0..text.len() - 5).filter(|&i| {
+        let rel = i32::from_le_bytes(text[i + 1..i + 5].try_into().unwrap()) as i64;
+        matches!(text[i], 0xe8 | 0xe9) && (r.text.0 as i64 + i as i64 + 5 + rel) as u64 == write
+    });
+    assert!(hits.count() >= 1, "no call or jump reaches azk_i2c_write");
+}
+
+#[test]
+fn an_unsigned_module_is_refused() {
+    for (name, isa) in ISAS {
+        let mut h = host(isa);
+        assert_eq!(h.load(&payload(&module(name)), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::KernelRefused));
+        assert!(h.platform.maps.is_empty() && h.platform.bound == 0, "{name}: nothing mapped or bound");
+    }
+}
+
+#[test]
+fn a_tampered_module_is_refused() {
+    for (name, isa) in ISAS {
+        let mut f = module(name);
+        let last = f.len() - 1;
+        f[last] ^= 1;
+        let mut h = host(isa);
+        assert_eq!(h.load(&f, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::KernelRefused));
+        assert!(h.platform.maps.is_empty(), "{name}: nothing mapped");
+    }
+}
+
+/// The kernel's check takes a module signature only: the same bytes signed
+/// as a livepatch are refused.
+#[test]
+fn another_kind_of_signature_is_refused() {
+    let p = payload(&module("riscv64"));
+    assert!(azos_azmod::verify(&sign(&p, RsigKind::Module, 0), &public()).is_ok());
+    assert_eq!(azos_azmod::verify(&sign(&p, RsigKind::Livepatch, 0), &public()).err(), Some(Refusal::BadSignature));
+}
+
+/// **Canary** `import-any-canary`: the host resolves a name outside the
+/// kit's table, and the module loads.
+#[test]
+fn an_unknown_import_is_refused() {
+    for (name, isa) in ISAS {
+        let mut p = payload(&module(name));
+        let at = find(&p, b"azk_i2c_read\0");
+        p[at + 11] = b'x';
+        let mut h = host(isa);
+        assert_eq!(h.load(&sign(&p, RsigKind::Module, 0), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::UnknownImport), "{name}");
+        assert!(h.platform.maps.is_empty(), "{name}: nothing mapped");
+    }
+}
+
+/// **Canary** `kit-major-ignored-canary`: the major is not compared.
+#[test]
+fn a_newer_kit_major_is_refused() {
+    for (name, isa) in ISAS {
+        let mut p = payload(&module(name));
+        let d = note_desc(&p);
+        p[d..d + 2].copy_from_slice(&(az::ABI_MAJOR + 1).to_le_bytes());
+        let mut h = host(isa);
+        assert_eq!(
+            h.load(&sign(&p, RsigKind::Module, 0), b"INA219.AZ", &EXPORTS).err(),
+            Some(Refusal::KitMajor(az::ABI_MAJOR + 1, az::ABI_MAJOR)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_newer_kit_minor_is_refused() {
+    let mut p = payload(&module("aarch64"));
+    let d = note_desc(&p);
+    p[d + 2..d + 4].copy_from_slice(&(az::ABI_MINOR + 1).to_le_bytes());
+    let mut h = host(Isa::Aarch64);
+    assert_eq!(
+        h.load(&sign(&p, RsigKind::Module, 0), b"INA219.AZ", &EXPORTS).err(),
+        Some(Refusal::KitMinor(az::ABI_MINOR + 1, az::ABI_MINOR))
+    );
+}
+
+#[test]
+fn a_forbidden_placement_is_refused() {
+    let mut p = payload(&module("riscv64"));
+    let d = note_desc(&p);
+    p[d + 9] = az::place::STATIC;
+    let mut h = host(Isa::Riscv64);
+    let f = sign(&p, RsigKind::Module, 0);
+    assert_eq!(h.load(&f, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Placement(az::class::NORMAL, az::place::STATIC)));
+    p[d + 9] = az::place::RING3;
+    p[d + 8] = az::class::SAFETY_READ;
+    let f = sign(&p, RsigKind::Module, 0);
+    assert!(matches!(h.load(&f, b"INA219.AZ", &EXPORTS), Err(Refusal::Placement(..))), "safety-read never loads");
+    assert!(h.platform.maps.is_empty());
+}
+
+#[test]
+fn an_ungranted_capability_is_refused() {
+    let mut h = Host::new(Fake::default(), Isa::Riscv64, 0, WINDOW.0, WINDOW.1, WINDOW.2);
+    assert_eq!(h.load(&module("riscv64"), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::NotGranted(grant::I2C)));
+    assert!(h.platform.maps.is_empty());
+}
+
+#[test]
+fn a_missing_export_is_refused() {
+    let mut h = host(Isa::Riscv64);
+    let wanted: [&[u8]; 2] = [b"azmod_poll", b"azmod_absent"];
+    assert_eq!(h.load(&module("riscv64"), b"INA219.AZ", &wanted).err(), Some(Refusal::Entry));
+    assert!(h.platform.maps.is_empty() && h.platform.exec.is_empty(), "nothing mapped or executable");
+}
+
+/// **Canary** `unload-keeps-data-canary`: the data region stays mapped.
+#[test]
+fn unload_frees_every_region() {
+    for (name, isa) in ISAS {
+        let mut h = host(isa);
+        h.load(&module(name), b"INA219.AZ", &EXPORTS).unwrap();
+        h.unload().unwrap();
+        let f = &h.platform;
+        assert!(f.maps.is_empty() && f.exec.is_empty(), "{name}: still mapped {:x?}", f.mapped());
+        assert_eq!(f.bound, 0, "{name}: grants taken back");
+        assert!(h.running().is_none());
+        assert_eq!(h.unload().err(), Some(Refusal::Idle));
+    }
+}
+
+#[test]
+fn a_second_load_is_busy() {
+    let mut h = host(Isa::Aarch64);
+    let f = module("aarch64");
+    h.load(&f, b"INA219.AZ", &EXPORTS).unwrap();
+    assert_eq!(h.load(&f, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Busy));
+    assert_eq!(h.platform.maps.len(), 2, "the first module's text and data only");
+}
+
+/// **Canary** `replace-unloads-first-canary`: the old module is gone before
+/// the new one is judged.
+#[test]
+fn a_bad_replace_keeps_the_old() {
+    for (name, isa) in ISAS {
+        let mut h = host(isa);
+        let good = module(name);
+        let old = *h.load(&good, b"INA219.AZ", &EXPORTS).unwrap();
+        let mut bad = good.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert_eq!(h.replace(&bad, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::KernelRefused), "{name}");
+        let mut major = payload(&good);
+        let d = note_desc(&major);
+        major[d] ^= 1;
+        assert!(matches!(h.replace(&sign(&major, RsigKind::Module, 1), b"INA219.AZ", &EXPORTS), Err(Refusal::KitMajor(..))));
+        assert_eq!(h.running(), Some(&old), "{name}: the old module still runs");
+        let f = &h.platform;
+        assert_eq!(f.mapped(), vec![old.text.0, old.data.0], "{name}: only the old module mapped");
+        assert_eq!((f.exec.clone(), f.bound), (vec![old.text], grant::I2C), "{name}");
+    }
+}
+
+#[test]
+fn a_good_replace_swaps_slots() {
+    for (name, isa) in ISAS {
+        let mut h = host(isa);
+        let old = *h.load(&module(name), b"INA219.AZ", &EXPORTS).unwrap();
+        let newer = sign(&payload(&module(name)), RsigKind::Module, 1);
+        let new = *h.replace(&newer, b"INA219.AZ", &EXPORTS).unwrap();
+        assert_ne!(new.slot, old.slot, "{name}");
+        assert_eq!(h.platform.mapped(), vec![new.text.0, new.data.0], "{name}: the old slot is free");
+        assert_eq!(h.platform.entered.len(), 2, "{name}: entered once each");
+        let back = *h.replace(&module(name), b"INA219.AZ", &EXPORTS).unwrap();
+        assert_eq!(back.slot, old.slot, "{name}: and back");
+    }
+}
+
+#[test]
+fn auto_placement_follows_the_budget() {
+    let p = payload(&module("riscv64"));
+    let d = note_desc(&p);
+    let note = az::Note::decode(&p[d..d + az::NOTE_DESC_LEN]).unwrap();
+    // 100 ms budget, two ops: ring 3 unless an event costs over 5 ms at 10 %.
+    assert_eq!(azos_azmod::auto(&note, 20_000, 10), Some(az::place::RING3));
+    assert_eq!(azos_azmod::auto(&note, 6_000_000, 10), Some(az::place::KERNEL));
+    let mut rt = note;
+    rt.placements = az::place::RING3;
+    assert_eq!(azos_azmod::auto(&rt, 6_000_000, 10), None, "a ring-0 need never falls back to ring 3");
+}
