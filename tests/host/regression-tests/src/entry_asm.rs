@@ -247,7 +247,7 @@ fn x86_64_secondary_gs_is_its_percpu_first() {
 fn aarch64_tick_returns_after_its_eoi() {
     let t = between("kernel/src/entry/aarch64/irq.rs", "//", "if intid == INTID_EL1_VIRT_TIMER", "LPI_INTID_BASE {");
     let n = t.len();
-    assert_eq!(t[n - 3..], ["azos_arch::irq::gic::eoir1(intid);".to_string(), "return;".to_string(), "}".to_string()],
+    assert_eq!(t[n - 3..], ["CHIP.complete(cpu as u32, intid);".to_string(), "return;".to_string(), "}".to_string()],
         "the timer arm falls through to the device ladder: {:?}", &t[n - 6..]);
     assert!(t.iter().any(|l| l.contains("vdso_hz >= 1000")), "uptime divides by vdso_hz / 1000 without the 1 kHz guard");
 }
