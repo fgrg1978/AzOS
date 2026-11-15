@@ -174,6 +174,7 @@ tests/host/crypto-tests/tests/wkdm_pages.rs	5
 tests/host/decision-replay-tests/src/lib.rs	10
 tests/host/decisions-tests/src/b3.rs	3
 tests/host/decisions-tests/src/compact.rs	2
+tests/host/decisions-tests/src/compat.rs	4
 tests/host/decisions-tests/src/lib.rs	32
 tests/host/decisions-tests/src/receipt.rs	6
 tests/host/decisions-tests/src/seclog.rs	14
@@ -479,7 +480,7 @@ tests/host/regression-tests/src/lib.rs	4
 tests/host/regression-tests/src/property.rs	2
 tests/host/relibc-azos-tests/src/lib.rs	12
 tests/host/rings-tests/src/lib.rs	14
-tests/host/rings-tests/src/record.rs	10
+tests/host/rings-tests/src/record.rs	12
 tests/host/rings-tests/src/stamp.rs	6
 tests/host/rpc-tests/src/codec.rs	9
 tests/host/rpc-tests/src/cookie.rs	20
@@ -513,6 +514,7 @@ tests/host/sched-wake-tests/src/wake_attrib_tests.rs	17
 tests/host/sched-wake-tests/src/wake_preempt_tests.rs	10
 tests/host/scsi-tests/src/lib.rs	9
 tests/host/seccomp-tests/src/lib.rs	88
+tests/host/seclog-tests/src/compat.rs	3
 tests/host/seclog-tests/src/fuzz_entry.rs	2
 tests/host/seclog-tests/src/lib.rs	37
 tests/host/seclog-tests/src/pass.rs	10

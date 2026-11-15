@@ -18,7 +18,7 @@ crates/core/chaos	346	56	34	5	275
 crates/core/common	1514	325	162	54	357
 crates/core/config	1022	235	108	78	412
 crates/core/crypto	4298	713	426	223	317
-crates/core/decision	4641	738	212	412	293
+crates/core/decision	4694	750	219	413	294
 crates/core/devif	7036	1826	1032	92	419
 crates/core/energy	4423	911	396	78	313
 crates/core/ext-api	131	58	13	2	557
@@ -43,9 +43,9 @@ crates/core/personality	111	29	12	2	387
 crates/core/pkg	2939	584	298	56	319
 crates/core/records	320	50	29	13	288
 crates/core/recovery	2677	277	128	313	268
-crates/core/rings	3128	536	310	165	323
+crates/core/rings	3223	550	321	167	322
 crates/core/sched	44813	10205	1725	4934	376
-crates/core/seclog	2674	329	131	55	193
+crates/core/seclog	2825	357	147	55	198
 crates/core/stdrt	2713	350	201	120	247
 crates/core/sync	9417	2145	721	501	358
 crates/core/syscall	31179	5298	1791	2290	301
@@ -148,7 +148,7 @@ userspace/services/companion_client	3019	425	121	197	246
 userspace/services/compmgr	1210	158	135	61	293
 userspace/services/compositor	1461	153	108	71	227
 userspace/services/coreutil	319	6	13	16	110
-userspace/services/decisd	231	18	34	16	294
+userspace/services/decisd	233	18	34	18	300
 userspace/services/ext4d	817	70	45	26	173
 userspace/services/famtools	389	10	38	10	149
 userspace/services/infsrv	2341	322	258	106	293
