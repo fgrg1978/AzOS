@@ -20,6 +20,10 @@ azos_hwbus_match = { workspace = true }
 azos_rings = { workspace = true }
 azos_energy = { workspace = true, optional = true }
 
+[build-dependencies]
+# limits::lookup: the build type from the configuration's group files.
+azos-config = { path = "../azos-config" }
+
 [features]
 # Host canaries (tests/host/topology-tests `format_version`), one per rule of
 # the CAPS.TOML version: a newer major is read; a newer minor is read exactly
