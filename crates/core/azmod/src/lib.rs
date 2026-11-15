@@ -80,6 +80,12 @@ pub enum Refusal {
     /// No binding record, or one that does not name this slot's placement
     /// and page size, or text that does not hash to the record's digest.
     Binding,
+    /// The module's epoch is below the rollback floor of its name:
+    /// `(epoch, floor)`.
+    Rollback(u32, u32),
+    /// No rollback floor can be kept for the module's name (the store is
+    /// full), so a module above epoch 0 is not loaded under it.
+    FloorsFull,
     /// A module is already running where a load wants one (replace instead).
     Busy,
     /// No module is running where an unload or replace wants one.
@@ -159,6 +165,12 @@ pub fn verify<'a, K: TrustedKeys + ?Sized>(file: &'a [u8], trust: &Trust<'_, K>)
     let (sig, payload) = split(file)?;
     let epoch = kernel_verdict(&file[..sig.wire_len()], file.len() as u64, &azos_crypto::sha256::sha256(payload), trust)?;
     Ok((epoch, payload))
+}
+
+/// May a module of `epoch` run under a name whose rollback floor is `floor`?
+/// Only at or above it. **Canary:** `floor-ignored-canary` lets any epoch run.
+pub fn floor_admits(floor: u32, epoch: u32) -> bool {
+    epoch >= floor || cfg!(feature = "floor-ignored-canary")
 }
 
 /// The binding record and the object of a module's payload.

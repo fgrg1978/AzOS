@@ -139,7 +139,7 @@ static TOKENS: azos_sync::SpinLock<crate::module_tokens::Tokens<SLOTS>> =
 /// token slot: copied from the bytes VERIFY hashed, never read again from
 /// the caller's memory.
 #[cfg(feature = "az-modules")]
-static AZ_BOUND: azos_sync::SpinLock<[Option<azos_azmod::binding::Binding>; SLOTS]> = azos_sync::SpinLock::new([None; SLOTS]);
+static AZ_BOUND: azos_sync::SpinLock<[Option<(azos_azmod::binding::Binding, u32)>; SLOTS]> = azos_sync::SpinLock::new([None; SLOTS]);
 /// The leaf each server has verified first (Kconfig `LX_SERVER_PER_DEVICE`).
 #[cfg(feature = "lx-server-per-device")]
 static PINS: azos_sync::SpinLock<module_map::Pins<SLOTS>> = azos_sync::SpinLock::new(module_map::Pins::new());
@@ -423,6 +423,11 @@ pub struct AzTrust {
     /// keys of the other roles (topology, update) a module may never be
     /// signed by: `(head, length, payload digest) -> epoch`.
     pub verdict: fn(&[u8], u64, &azos_crypto::sha256::Digest) -> Result<u32, azos_azmod::Refusal>,
+    /// The rollback floor of a module name (BOOTMETA's, Kconfig BOOT_SLOTS):
+    /// `None` when none can be kept for it.
+    pub floor: fn(&[u8]) -> Option<u32>,
+    /// Raise a module name's floor to an epoch that is now running.
+    pub raise_floor: fn(&[u8], u32) -> bool,
 }
 
 #[cfg(feature = "az-modules")]
@@ -485,12 +490,18 @@ fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
     let digest = h.finalize();
     let verdict = AZ_TRUST.get().map_or(Err(azos_azmod::Refusal::BadSignature), |t| (t.verdict)(&head[..head_len], len, &digest));
     let stem = name.strip_suffix(azos_azmod::SUFFIX);
-    let bound = verdict.and_then(|_| {
+    let bound = verdict.and_then(|epoch| {
         let b = (len - wire >= bind.len() as u64).then(|| azos_azmod::binding::Binding::decode(&bind)).flatten();
-        match b {
-            None => Err(azos_azmod::Refusal::Binding),
-            Some(b) if stem != Some(b.name()) => Err(azos_azmod::Refusal::Name),
-            Some(b) => Ok(b),
+        let b = match b {
+            None => return Err(azos_azmod::Refusal::Binding),
+            Some(b) if stem != Some(b.name()) => return Err(azos_azmod::Refusal::Name),
+            Some(b) => b,
+        };
+        // The floor of the signed name: the file's name only says which one.
+        match AZ_TRUST.get().map_or(Some(0), |t| (t.floor)(b.name())) {
+            None if epoch > 0 => Err(azos_azmod::Refusal::FloorsFull),
+            Some(floor) if !azos_azmod::floor_admits(floor, epoch) => Err(azos_azmod::Refusal::Rollback(epoch, floor)),
+            _ => Ok((b, epoch)),
         }
     });
     if let Err(why) = bound {
@@ -531,7 +542,9 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
         return err(Status::Refused);
     };
     #[cfg(feature = "az-modules")]
-    let az_bound = if row == AZ_ROW { AZ_BOUND.lock().get_mut(slot).and_then(Option::take) } else { None };
+    let az_granted = if row == AZ_ROW { AZ_BOUND.lock().get_mut(slot).and_then(Option::take) } else { None };
+    #[cfg(feature = "az-modules")]
+    let az_bound = az_granted.map(|g| g.0);
     #[cfg(not(feature = "az-modules"))]
     let az_bound: Option<()> = None;
     let module = if row == AZ_ROW { "az-module" } else { MODULE_SHA256.get(row).map_or("?", |r| r.0) };
@@ -651,6 +664,15 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     }
     sync_icache(pt, addr as usize, end as usize);
     kprintln!("[LX] module text mapped RX: tid {} {:#x}..{:#x} ({} pages, W^X read back)", tid, addr, end, pages);
+    // A native module that is now executable raises its name's rollback
+    // floor; the store is written outside the address-space lock.
+    drop(_mm);
+    #[cfg(feature = "az-modules")]
+    if let (Some((b, epoch)), Some(t)) = (az_granted, AZ_TRUST.get()) {
+        if !(t.raise_floor)(b.name(), epoch) {
+            azos_drv_sys::kwarn!("[AZ] module {} epoch {}: its rollback floor was not kept", core::str::from_utf8(b.name()).unwrap_or("?"), epoch);
+        }
+    }
     0
 }
 

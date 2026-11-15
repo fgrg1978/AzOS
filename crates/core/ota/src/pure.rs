@@ -260,6 +260,48 @@ pub fn ota_encode_header(h: &OtaHeader, out: &mut [u8]) {
 
 // ── Boot metadata struct + serialize/parse ─────────────────────────────────
 
+/// Module names BOOTMETA keeps a rollback floor for: the format's capacity,
+/// one `azfloor.<NAME>=<epoch>` line each.
+pub const MOD_FLOORS_MAX: usize = 8;
+/// Longest module name a floor is kept for: an 8.3 stem.
+pub const MOD_FLOOR_NAME_MAX: usize = 8;
+/// Bytes of the largest BOOTMETA record: the fields' 512 and a line per
+/// module floor.
+pub const META_RECORD_MAX_BYTES: usize = 512 + MOD_FLOORS_MAX * ("azfloor.=4294967295\n".len() + MOD_FLOOR_NAME_MAX);
+
+/// The rollback floor of one native driver module (`.az`, Kconfig
+/// `AZ_MODULES`): the highest epoch that ran under its name. A free entry
+/// has an empty name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModFloor {
+    name: [u8; MOD_FLOOR_NAME_MAX],
+    pub epoch: u32,
+}
+
+impl ModFloor {
+    pub const FREE: ModFloor = ModFloor { name: [0; MOD_FLOOR_NAME_MAX], epoch: 0 };
+
+    /// The module's name; empty for a free entry.
+    pub fn name(&self) -> &[u8] {
+        let len = self.name.iter().position(|&b| b == 0).unwrap_or(MOD_FLOOR_NAME_MAX);
+        &self.name[..len]
+    }
+}
+
+/// Every entry of [`BootMeta::mod_floors`] holds a name: a module never seen
+/// before has no floor that can be kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModFloorsFull;
+
+fn mod_floor_name(name: &[u8]) -> Option<[u8; MOD_FLOOR_NAME_MAX]> {
+    let mut n = [0u8; MOD_FLOOR_NAME_MAX];
+    if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) || name.contains(&b'=') {
+        return None;
+    }
+    n.get_mut(..name.len())?.copy_from_slice(name);
+    Some(n)
+}
+
 /// Parsed boot metadata from `/fat/BOOTMETA`.
 ///
 /// Contains slot selection + per-slot CRC/size/version for verification.
@@ -342,6 +384,11 @@ pub struct BootMeta {
     /// `min_key_epoch`, of which it is the module role's twin. Zero, and not written, until a
     /// record raises it.
     pub min_mod_key_epoch: u32,
+    /// The rollback floors of native driver modules, by name (`azfloor.<NAME>=`
+    /// lines, written only when set): a module whose epoch is below its
+    /// name's floor is refused, and one that runs raises it. Advisory like
+    /// the rest of BOOTMETA: whoever can write the volume can lower it.
+    pub mod_floors: [ModFloor; MOD_FLOORS_MAX],
     /// Slots that failed **secure-boot
     /// verification** and must therefore never be *selected*. One bit per
     /// slot, `1 << SLOT_x`.
@@ -395,8 +442,41 @@ impl BootMeta {
             min_key_epoch: 0,
             min_key_seq: 0,
             min_mod_key_epoch: 0,
+            mod_floors:   [ModFloor::FREE; MOD_FLOORS_MAX],
             bad_slots:    0,
         }
+    }
+
+    /// The rollback floor of the module `name`: 0 when none is kept and one
+    /// could be, `None` when none could (a name that is not one, or every
+    /// entry taken by another).
+    #[must_use]
+    pub fn mod_floor(&self, name: &[u8]) -> Option<u32> {
+        let n = mod_floor_name(name)?;
+        match self.mod_floors.iter().find(|f| f.name == n) {
+            Some(f) => Some(f.epoch),
+            None => self.mod_floors.iter().any(|f| f.name().is_empty()).then_some(0),
+        }
+    }
+
+    /// Raise the floor of `name` to `epoch`: whether it rose. **Canary:**
+    /// `update-canary-mod-floor` keeps it where it was.
+    pub fn raise_mod_floor(&mut self, name: &[u8], epoch: u32) -> Result<bool, ModFloorsFull> {
+        let n = mod_floor_name(name).ok_or(ModFloorsFull)?;
+        if cfg!(feature = "update-canary-mod-floor") {
+            return Ok(false);
+        }
+        if let Some(f) = self.mod_floors.iter_mut().find(|f| f.name == n) {
+            let rose = epoch > f.epoch;
+            f.epoch = f.epoch.max(epoch);
+            return Ok(rose);
+        }
+        if epoch == 0 {
+            return Ok(false);
+        }
+        let free = self.mod_floors.iter_mut().find(|f| f.name().is_empty()).ok_or(ModFloorsFull)?;
+        *free = ModFloor { name: n, epoch };
+        Ok(true)
     }
 
     /// Bit position of `slot` in [`BootMeta::bad_slots`].
@@ -1396,6 +1476,8 @@ pub fn parse_boot_meta(data: &[u8]) -> BootMeta {
             meta.min_key_seq = parse_u32_simple(val);
         } else if key == b"min_mod_key_epoch" {
             meta.min_mod_key_epoch = parse_u32_simple(val);
+        } else if let Some(name) = key.strip_prefix(b"azfloor.") {
+            let _ = meta.raise_mod_floor(name, parse_u32_simple(val));
         } else if key == b"bad_slots" {
             // `parse_u32_simple` saturates at u32::MAX rather than rejecting,
             // so truncate to the low byte instead of `as u8` on a saturated
@@ -1440,6 +1522,14 @@ pub fn serialize_boot_meta(meta: &BootMeta, buf: &mut [u8]) -> usize {
     }
     if meta.min_mod_key_epoch != 0 {
         pos += write_kv_u32(buf, pos, b"min_mod_key_epoch=", meta.min_mod_key_epoch);
+    }
+    for f in meta.mod_floors.iter().filter(|f| !f.name().is_empty()) {
+        let mut key = [0u8; 8 + MOD_FLOOR_NAME_MAX + 1];
+        let n = f.name().len();
+        key[..8].copy_from_slice(b"azfloor.");
+        key[8..8 + n].copy_from_slice(f.name());
+        key[8 + n] = b'=';
+        pos += write_kv_u32(buf, pos, &key[..9 + n], f.epoch);
     }
     pos += write_kv_u32(buf, pos, b"bad_slots=", u32::from(meta.bad_slots));
 

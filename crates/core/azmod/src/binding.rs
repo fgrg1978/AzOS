@@ -6,11 +6,7 @@
 //! SHA-256 of the text once relocated there. The kernel makes executable only
 //! a range that is one of those texts, and only when its bytes hash to that
 //! slot's digest: a module relocated anywhere else, or patched after its
-//! relocation, never runs.
-//!
-//! Imports go through stubs at the end of the text that jump through a table
-//! at the end of the data (`admit.rs`), so the relocated text depends on the
-//! slot alone, never on where the host's kit functions are.
+//! relocation, never runs. The text depends on the slot alone (`stubs.rs`).
 //!
 //! ```text
 //!  0   4  magic "AZBD"

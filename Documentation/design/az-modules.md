@@ -254,6 +254,21 @@ the bound one.
 Source: `crates/core/syscall/src/module_ops.rs` (`verify_az`),
 `crates/core/caps/src/seccomp.rs`.
 
+**Rollback.** The `RSIG`'s `fw_version` is the module's epoch, and each
+module name has a rollback floor in BOOTMETA, the store of the update's
+floors (`azfloor.<NAME>=<epoch>`, one line per name, at most
+`MOD_FLOORS_MAX` names, `ota_mod_floor` / `ota_raise_mod_floor`). VERIFY
+refuses a module whose epoch is below the floor of its signed name
+(`Refusal::Rollback(epoch, floor)`), and a module above epoch 0 under a new
+name when every entry is taken (`FloorsFull`). The floor rises when the
+module's text is made executable (MAP_X, after the address-space lock is
+released), not when its entry returns: a module that verified, was bound
+and became executable pins its epoch even if its entry then fails. The
+OTA floor waits for a confirmed boot; a module has no such confirmation yet.
+Without Kconfig `BOOT_SLOTS` there is no BOOTMETA and no floor is kept: the
+boot says so (`[AZ] no BOOT_SLOTS`). BOOTMETA is advisory against whoever
+can write the volume, as it is for the update's floors.
+
 ### Why ring 3
 
 A module is code that changes without a kernel rebuild, signed by a key the
@@ -286,15 +301,19 @@ as `extern "C"` functions, the note's `KERNEL` bit, and a refusal of every
 
 ## Testing
 
-Key roles: `azmod-tests` `a_topology_signed_module_is_refused`
+Key roles: `azmod-tests` `topology_signed_module_refused`
 (canary `key-role-canary`), `crypto-tests` `each_role_verifies_its_own`,
-`a_rotation_keeps_the_other_role`, `roles_do_not_share_keys` (canary
+`rotation_keeps_the_other_role`, `roles_do_not_share_keys` (canary
 `keyset-canary-role-ignored`), `ota-tests` `a_module_rotation_spares_recovery`;
 QEMU `drivers: topology-signed .az refused`. Text binding:
-`azmod-tests` `the_text_is_the_bound_one`, `kit_calls_reach_the_kit` (the
+`azmod-tests` `text_is_the_bound_one`, `kit_calls_reach_the_kit` (the
 stubs decoded on every ISA), `unbound_text_is_refused` (canary
 `text-unbound-canary`); QEMU `drivers: .az text changed refused` (runtime
-canary `lx-postreloc-tamper` flips a bit after relocation).
+canary `lx-postreloc-tamper` flips a bit after relocation). Rollback:
+`azmod-tests` `rolled_back_module_is_refused` (canary
+`floor-ignored-canary`), `ota-tests` `a_module_floor_only_rises` (canary
+`update-canary-mod-floor`), `a_full_floor_store_refuses`; QEMU `drivers: .az
+below its floor refused` (two boots of one disk with BOOT_SLOTS).
 
 
 `tests/host/azmod-tests`: the signed `INA219.AZ` of each ISA through a fake
@@ -312,6 +331,7 @@ the INA219 served from the module, and a tampered module refused.
 
 ## Open questions
 
-- The rollback floor for a module's epoch, and where it lives.
+- A hardware home for the module floors (the TPM NV floor backend carries
+  the update's epoch only).
 - Whether the RING3 placement of a driver with a module glue becomes the
   module placement, once the QEMU rows hold.

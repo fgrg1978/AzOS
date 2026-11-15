@@ -7834,7 +7834,36 @@ drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
 #   retext   the module's text changed after relocation (runtime canary
 #            `lx-postreloc-tamper` flips a bit of it): MAP_X hashes it against
 #            the binding record, unmaps it and ends the host, and no reading.
-drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey|retext>
+#   rollback with BOOT_SLOTS, two boots of one disk: the module re-signed at
+#            epoch 2 loads and raises its floor in BOOTMETA; the same module
+#            at epoch 1 is then refused (`Rollback(1, 2)`), and no reading.
+drvaz_resign() { # drvaz_resign <img> <work> <key file> <epoch>: INA219.AZ on <img> re-signed
+    mcopy -o -i "$1" ::INA219.AZ "$2/INA219.AZ.orig" \
+        && python3 -c 'import sys; sys.path[:0] = [sys.argv[1] + "/tools/lib", sys.argv[1] + "/tools/sign"]; import sigalg
+from pathlib import Path
+f = Path(sys.argv[2]).read_bytes(); payload = f[48 + int.from_bytes(f[6:8], "little"):]
+s = sigalg.signer(Path(sys.argv[3]))
+Path(sys.argv[4]).write_bytes(sigalg.rsig(s, payload, int(sys.argv[5]), kind="module") + payload)' \
+             "$REPO_ROOT" "$2/INA219.AZ.orig" "$3" "$2/INA219.AZ.new" "$4" \
+        && mcopy -o -i "$1" "$2/INA219.AZ.new" ::INA219.AZ
+}
+drvaz_boot() { # drvaz_boot <kernel> <img> <log> <append>: one boot, until a reading or a refusal
+    "$QEMU" -machine virt -nographic -bios default -kernel "$1" -smp 4 \
+        ${4:+-append "$4"} \
+        -global virtio-mmio.force-legacy=false \
+        -drive file="$2",if=none,format=raw,id=hd0 \
+        -device virtio-blk-device,drive=hd0 >"$3" 2>&1 &
+    local pid=$! i=0 until="DRV1\] ina219 (PASS|FAIL)|\[inadrv\] FAILED|TERMINATED the server"
+    while [ "$i" -lt 480 ]; do
+        grep -aqE "$until" "$3" 2>/dev/null && break
+        grep -aqiE "panic|\[FATAL\]" "$3" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        i=$((i + 1)); sleep 0.5
+    done
+    sleep 1
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+}
+drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey|retext|rollback>
     local label="$1" kind="$2"
     printf "  %-26s" "${label}..."
     local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -7845,6 +7874,7 @@ drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey|retext>
     printf 'CONFIG_AZ_MODULES=y\nCONFIG_BOARD_IO=y\nCONFIG_DRV_INA219_PLACEMENT_MODULE=y\n' >>"$cfg"
     local append=""
     [ "$kind" = retext ] && { printf 'CONFIG_CANARY_RUNTIME=y\n' >>"$cfg"; append="canary=lx-postreloc-tamper"; }
+    [ "$kind" = rollback ] && printf 'CONFIG_BOOT_SLOTS=y\n' >>"$cfg"
     if ! (KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1 \
           && grep -qs '^CONFIG_DRV_INA219_PLACEMENT_MODULE=y' "$cfg" \
           && AZOS_OUT="$sub" KCONFIG_CONFIG="$cfg" make "$sub/build/disk-drv.img" "$sub/build/image_hashes.rs" >/dev/null 2>&1 \
@@ -7860,31 +7890,23 @@ drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey|retext>
             || { bad; echo "      could not tamper INA219.AZ on the disk"; return; }
     fi
     if [ "$kind" = topokey ]; then
-        mcopy -o -i "$img" ::INA219.AZ "$sub/build/INA219.AZ.orig" \
-            && python3 -c 'import sys; sys.path[:0] = [sys.argv[1] + "/tools/lib", sys.argv[1] + "/tools/sign"]; import sigalg
-from pathlib import Path
-f = Path(sys.argv[2]).read_bytes(); payload = f[48 + int.from_bytes(f[6:8], "little"):]
-s = sigalg.signer(Path(sys.argv[1]) / "tools/keys/test_priv.bin")
-Path(sys.argv[3]).write_bytes(sigalg.rsig(s, payload, 0, kind="module") + payload)' \
-                 "$REPO_ROOT" "$sub/build/INA219.AZ.orig" "$sub/build/INA219.AZ.topo" \
-            && mcopy -o -i "$img" "$sub/build/INA219.AZ.topo" ::INA219.AZ \
+        drvaz_resign "$img" "$sub/build" "$REPO_ROOT/tools/keys/test_priv.bin" 0 \
             || { bad; echo "      could not re-sign INA219.AZ with the topology key"; return; }
     fi
+    local kernel="$sub/target/riscv64imac-unknown-none-elf/release/kernel"
     par_ready
-    "$QEMU" -machine virt -nographic -bios default -kernel "$sub/target/riscv64imac-unknown-none-elf/release/kernel" -smp 4 \
-        ${append:+-append "$append"} \
-        -global virtio-mmio.force-legacy=false \
-        -drive file="$img",if=none,format=raw,id=hd0 \
-        -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
-    local pid=$! i=0 until="DRV1\] ina219 (PASS|FAIL)|\[inadrv\] FAILED|TERMINATED the server"
-    while [ "$i" -lt 480 ]; do
-        grep -aqE "$until" "$log" 2>/dev/null && break
-        grep -aqiE "panic|\[FATAL\]" "$log" 2>/dev/null && break
-        kill -0 "$pid" 2>/dev/null || break
-        i=$((i + 1)); sleep 0.5
-    done
-    sleep 1
-    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    if [ "$kind" = rollback ]; then
+        drvaz_resign "$img" "$sub/build" "$REPO_ROOT/tools/keys/test_module_priv.bin" 2 \
+            || { bad; echo "      could not re-sign INA219.AZ at epoch 2"; rm -f "$img"; return; }
+        drvaz_boot "$kernel" "$img" "$log.first" ""
+        if ! grep -aqE "\[DRV1\] ina219 PASS" "$log.first"; then
+            bad; echo "      the epoch-2 module did not load on the first boot (log $log.first)"; rm -f "$img"; return
+        fi
+        drvaz_resign "$img" "$sub/build" "$REPO_ROOT/tools/keys/test_module_priv.bin" 1 \
+            || { bad; echo "      could not re-sign INA219.AZ at epoch 1"; rm -f "$img"; return; }
+        rm -f "$log.first"
+    fi
+    drvaz_boot "$kernel" "$img" "$log" "$append"
     rm -f "$img"
     local why=""
     grep -aqiE "panic|\[FATAL\]" "$log" && why="kernel panic or fatal exception"
@@ -7902,6 +7924,10 @@ Path(sys.argv[3]).write_bytes(sigalg.rsig(s, payload, 0, kind="module") + payloa
         retext)
             grep -aqF "module map_x TERMINATED the server" "$log" || why="MAP_X did not end the host over text that is not the bound one"
             grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with text that is not the bound one"
+            ;;
+        rollback)
+            grep -aqE "\[AZ\] module verify REFUSED.*Rollback\(1, 2\)" "$log" || why="the kernel did not refuse the module below its floor"
+            grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with a rolled-back module"
             ;;
         topokey)
             grep -aqE "\[AZ\] module verify REFUSED.*KeyRole" "$log" || why="the kernel did not refuse a module signed with the topology key"
@@ -14421,6 +14447,7 @@ host_job host_canary_row "keyset: spliced record canary" crypto-tests keyset-can
 host_job host_canary_row "keyset: reordered chain canary" crypto-tests keyset-canary-prev-ignored a_reordered_chain_is_refused
 host_job host_canary_row "keyset: chain file splice canary" ota-tests key-rotation,keyset-canary-prev-ignored a_record_from_another_chain_in_the_file_is_not_applied
 host_job host_canary_row "keyset: key role canary" crypto-tests keyset-canary-role-ignored each_role_verifies_its_own
+host_job host_canary_row "ota: module floor canary" ota-tests update-canary-mod-floor a_module_floor_only_rises
 host_job host_feature_row "ota: chain file splice refused" ota-tests key-rotation a_record_from_another_chain_in_the_file_is_not_applied
 # The record tool writes the layout the device reads, the hash link included (it checks the fixture crypto-tests reads).
 if ci_row_begin "keyset: record tool layout"; then
@@ -17841,9 +17868,11 @@ elif make az MOD=ina219 >/dev/null 2>&1; then
     host_canary_row "az: signature unchecked canary (host)" azmod-tests signature-unchecked-canary \
         a_tampered_module_is_refused
     host_canary_row "az: key role canary (host)" azmod-tests key-role-canary \
-        a_topology_signed_module_is_refused
+        topology_signed_module_refused
     host_canary_row "az: text unbound canary (host)" azmod-tests text-unbound-canary \
         unbound_text_is_refused
+    host_canary_row "az: floor ignored canary (host)" azmod-tests floor-ignored-canary \
+        rolled_back_module_is_refused
     host_canary_row "az: unload keeps data canary (host)" azmod-tests unload-keeps-data-canary \
         unload_frees_every_region
     host_canary_row "az: replace unloads first canary (host)" azmod-tests replace-unloads-first-canary \
@@ -27938,6 +27967,7 @@ PYEOF
     par_row drvaz_row "drivers: tampered INA219.AZ refused" tamper
     par_row drvaz_row "drivers: topology-signed .az refused" topokey
     par_row drvaz_row "drivers: .az text changed refused" retext
+    par_row drvaz_row "drivers: .az below its floor refused" rollback
 
     # ── Seccomp image binding ───────────────────────────────────────────
     #

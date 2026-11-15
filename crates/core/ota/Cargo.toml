@@ -6,6 +6,9 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
+# Canary of tests/host/ota-tests (`mod_floors_tests`): a module's rollback
+# floor in BOOTMETA is never raised.
+update-canary-mod-floor = []
 # The QEMU kernel's module key: tools/keys/test_module_pub.bin when the fleet's
 # module_pub.bin and MODULE_PUBKEY_PATH are absent (build.rs).
 dev-module-key = []

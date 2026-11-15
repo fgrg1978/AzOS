@@ -252,8 +252,8 @@ pub const OTA_META_PATH:   &[u8] = b"/fat/BOOTMETA";
 /// Maximum size of one BOOTMETA record on disk.
 ///
 /// Our serialized records are ~260 bytes (OT04 added the `_r` fields);
-/// 512 keeps generous headroom and matches the FAT32 sector size.
-pub const OTA_META_RECORD_MAX_BYTES: usize = 512;
+/// 512 keeps generous headroom, and each module rollback floor adds its line.
+pub const OTA_META_RECORD_MAX_BYTES: usize = pure::META_RECORD_MAX_BYTES;
 
 // ── Boot metadata read/write — OT02.B dual-file power-loss-safe ────────────
 

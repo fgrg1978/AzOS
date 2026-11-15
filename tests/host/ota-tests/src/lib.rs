@@ -48,6 +48,9 @@ pub mod trust;
 #[cfg(test)]
 mod trust_tests;
 
+#[cfg(test)]
+mod mod_floors_tests;
+
 // The hardware floor backend (Kconfig OTA_FLOOR_TPM_NV): pure, same pattern.
 #[path = "../../../../crates/core/ota/src/floor.rs"]
 pub mod floor;
@@ -440,6 +443,7 @@ mod tests {
             min_key_epoch: 3,
             min_key_seq: 2,
             min_mod_key_epoch: 4,
+            mod_floors: [crate::pure::ModFloor::FREE; crate::pure::MOD_FLOORS_MAX],
             bad_slots:    1 << SLOT_R,
         };
 
@@ -566,6 +570,7 @@ mod tests {
                 authenticated_fw_version_a: 1,
                 authenticated_fw_version_b: 0,
                 sec_epoch_a: 8, sec_epoch_b: 9, min_sec_epoch: 8, min_key_epoch: 0, min_key_seq: 0, min_mod_key_epoch: 0,
+                mod_floors: [crate::pure::ModFloor::FREE; crate::pure::MOD_FLOORS_MAX],
                 bad_slots: 1 << SLOT_B,
             },
             seq: 42,

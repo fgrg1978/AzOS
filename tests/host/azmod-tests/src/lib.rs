@@ -103,6 +103,10 @@ struct Fake {
     bound: u32,
     entered: Vec<(u64, Vec<Grant>)>,
     tokens: u64,
+    /// The kernel's rollback floors by module name, and the epoch the last
+    /// verify admitted, raised into them when its text is made executable.
+    floors: std::collections::HashMap<Vec<u8>, u32>,
+    verified: Option<(Vec<u8>, u32)>,
 }
 
 impl Fake {
@@ -114,7 +118,12 @@ impl Fake {
 impl Platform for Fake {
     fn verify(&mut self, file: &[u8], name: &[u8]) -> Option<u64> {
         assert!(azos_azmod::is_module_name(name));
-        verdict(file).ok()?;
+        let epoch = verdict(file).ok()?;
+        let stem = name.strip_suffix(azos_azmod::SUFFIX)?.to_vec();
+        if !azos_azmod::floor_admits(self.floors.get(&stem).copied().unwrap_or(0), epoch) {
+            return None;
+        }
+        self.verified = Some((stem, epoch));
         self.tokens += 1;
         Some(self.tokens)
     }
@@ -133,6 +142,10 @@ impl Platform for Fake {
     fn map_x(&mut self, token: u64, at: u64, len: u64) -> bool {
         assert_eq!(token, self.tokens, "the token of the last verify");
         self.exec.push((at, len));
+        if let Some((name, epoch)) = self.verified.take() {
+            let f = self.floors.entry(name).or_insert(0);
+            *f = (*f).max(epoch);
+        }
         true
     }
     fn unmap(&mut self, at: u64, len: u64) {
@@ -233,7 +246,7 @@ fn kit_calls_reach_the_kit() {
 /// The text the host made executable is the one the signed binding record
 /// names for its slot, whatever the host's kit addresses are.
 #[test]
-fn the_text_is_the_bound_one() {
+fn text_is_the_bound_one() {
     for (name, isa) in ISAS {
         let file = module(name);
         let (b, _) = azos_azmod::bound(&payload(&file)).unwrap();
@@ -298,7 +311,7 @@ fn a_livepatch_signature_is_refused() {
 /// key are refused, and so are they when the module keys hold the topology
 /// key's bytes. **Canary** `key-role-canary`.
 #[test]
-fn a_topology_signed_module_is_refused() {
+fn topology_signed_module_refused() {
     let p = payload(&module("riscv64"));
     let topo_seed = key("test_priv.bin");
     let by_topology = sign_with(&topo_seed, &topology(), &p, RsigKind::Module, 0);
@@ -446,8 +459,8 @@ fn a_good_replace_swaps_slots() {
         assert_ne!(new.slot, old.slot, "{name}");
         assert_eq!(h.platform.mapped(), vec![new.text.0, new.data.0], "{name}: the old slot is free");
         assert_eq!(h.platform.entered.len(), 2, "{name}: entered once each");
-        let back = *h.replace(&module(name), b"INA219.AZ", &EXPORTS).unwrap();
-        assert_eq!(back.slot, old.slot, "{name}: and back");
+        let back = *h.replace(&newer, b"INA219.AZ", &EXPORTS).unwrap();
+        assert_eq!(back.slot, old.slot, "{name}: and back, at the same epoch");
     }
 }
 
@@ -464,3 +477,21 @@ fn auto_placement_follows_the_budget() {
     assert_eq!(azos_azmod::auto(&rt, 6_000_000, 10), None, "a ring-0 need never falls back to ring 3");
 }
 
+/// A module's epoch may not go below the highest one that ran under its
+/// name: a newer epoch raises the floor, an older one is refused by the
+/// kernel and the running module stays. **Canary** `floor-ignored-canary`.
+#[test]
+fn rolled_back_module_is_refused() {
+    for (name, isa) in ISAS {
+        let p = payload(&module(name));
+        let mut h = host(isa);
+        let first = *h.load(&sign(&p, RsigKind::Module, 2), b"INA219.AZ", &EXPORTS).unwrap();
+        assert_eq!(h.platform.floors.get(&b"INA219".to_vec()), Some(&2), "{name}");
+        assert_eq!(h.replace(&sign(&p, RsigKind::Module, 1), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::KernelRefused), "{name}");
+        assert_eq!(h.running(), Some(&first), "{name}: the newer module still runs");
+        assert!(h.replace(&sign(&p, RsigKind::Module, 2), b"INA219.AZ", &EXPORTS).is_ok(), "{name}: the same epoch again");
+        assert!(h.replace(&sign(&p, RsigKind::Module, 5), b"INA219.AZ", &EXPORTS).is_ok());
+        assert_eq!(h.platform.floors.get(&b"INA219".to_vec()), Some(&5), "{name}: raised by the newer one");
+        assert!(!azos_azmod::floor_admits(5, 4) && azos_azmod::floor_admits(0, 0));
+    }
+}

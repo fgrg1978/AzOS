@@ -26,6 +26,8 @@ signature-unchecked-canary = []
 key-role-canary = []
 # text that does not hash to its binding record's digest is made executable;
 text-unbound-canary = []
+# a module below its name's rollback floor is admitted;
+floor-ignored-canary = []
 # an unload leaves the data region mapped;
 unload-keeps-data-canary = ["host"]
 # a replace unloads the running module before the new one is verified;

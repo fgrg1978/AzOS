@@ -165,6 +165,30 @@ pub(crate) fn ota_raise_key_floors(epoch: u32, mod_epoch: u32, seq: u32) -> (u32
     (meta.min_key_epoch, meta.min_key_seq)
 }
 
+/// The rollback floor BOOTMETA keeps for the native module `name`: 0 when
+/// none is kept yet, `None` when none could be (every entry taken by another
+/// name).
+#[must_use]
+pub fn ota_mod_floor(name: &[u8]) -> Option<u32> {
+    ota_read_boot_meta().mod_floor(name)
+}
+
+/// Raise BOOTMETA's rollback floor of the native module `name` to `epoch`,
+/// read, raised and written as one step under the lock the confirmation
+/// takes, and written only when it rose. `false` when it could not be kept.
+pub fn ota_raise_mod_floor(name: &[u8], epoch: u32) -> bool {
+    let _g = MetaRmw::take();
+    let mut meta = ota_read_boot_meta();
+    match meta.raise_mod_floor(name, epoch) {
+        Ok(true) => {
+            ota_write_boot_meta(&meta);
+            true
+        }
+        Ok(false) => true,
+        Err(_) => false,
+    }
+}
+
 /// What [`ota_void_unconfirmed_boot`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoidOutcome {
