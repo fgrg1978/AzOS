@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The message descriptor of ABI v2 of the call.
+//! The message descriptor of the descriptor form of the call.
 //!
 //! One `repr(C)` layout, the same in a v2 call, its reply, and (later) on
 //! the wire to another node: a version, inline words, and capability
@@ -36,7 +36,7 @@
 use crate::version::{check, Header};
 
 /// The descriptor's major ([`crate::version`]).
-pub const MSG_MAJOR: u16 = 2;
+pub const MSG_MAJOR: u16 = 1;
 /// The descriptor's minor.
 pub const MSG_MINOR: u16 = 0;
 /// The oldest minor a reader of this ABI takes.

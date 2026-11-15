@@ -504,6 +504,33 @@ pub(crate) fn umask(mask: mode_t) -> mode_t {
     UMASK.swap(mask & 0o777, Ordering::Relaxed) as mode_t
 }
 
+/// `abi-MAJOR.MINOR` of the native ABI this program was built against, into
+/// `out`; its length.
+fn abi_release(out: &mut [u8; 16]) -> usize {
+    fn num(out: &mut [u8; 16], mut at: usize, v: u16) -> usize {
+        let mut d = [0u8; 5];
+        let (mut n, mut v) = (0, v);
+        loop {
+            d[n] = b'0' + (v % 10) as u8;
+            n += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        while n > 0 {
+            n -= 1;
+            out[at] = d[n];
+            at += 1;
+        }
+        at
+    }
+    out[..4].copy_from_slice(b"abi-");
+    let at = num(out, 4, azos_abi::ABI.major);
+    out[at] = b'.';
+    num(out, at + 1, azos_abi::ABI.minor)
+}
+
 pub(crate) fn uname(mut out: Out<utsname>) -> Result<()> {
     fn put(dst: &mut [c_char], s: &[u8]) {
         for (d, &b) in dst.iter_mut().zip(s.iter().chain(core::iter::once(&0))) {
@@ -514,9 +541,9 @@ pub(crate) fn uname(mut out: Out<utsname>) -> Result<()> {
     let mut u: utsname = unsafe { core::mem::zeroed() };
     put(&mut u.sysname, b"AzOS");
     put(&mut u.nodename, b"azos");
-    let mut rel = *b"abi-0";
-    rel[4] = b'0' + (azos_abi::ABI_VERSION % 10) as u8;
-    put(&mut u.release, &rel);
+    let mut rel = [0u8; 16];
+    let n = abi_release(&mut rel);
+    put(&mut u.release, &rel[..n]);
     put(&mut u.version, b"native");
     put(
         &mut u.machine,

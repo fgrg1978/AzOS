@@ -9,7 +9,7 @@
 //! format = 1
 //! name = "acme-vision"
 //! version = "1.2.0"
-//! abi = 7                              # azos_abi::ABI_VERSION it was built for
+//! abi = 1                              # azos_abi::ABI_VERSION (major.minor word) it was built for
 //! sec_epoch = 3                        # the system security epoch it was signed against
 //! hardware = ["sbc", "desktop"]        # embedded | sbc | desktop | server
 //! sbom_sha256 = "<64 hex>"             # the SPDX document that travels beside the package

@@ -28,7 +28,7 @@ package.toml (TOML; paths relative to the file):
     hardware = ["sbc", "desktop"]       # embedded | sbc | desktop | server
     licence = "Apache-2.0"              # SPDX expression of the package itself
     rows = "rows.toml"                  # [task.NAME] sections, CAPS.TOM syntax
-    abi = 4                             # default: ABI_VERSION of crates/core/abi
+    abi = 1                             # default: ABI_VERSION (major | minor << 16) of crates/core/abi
     sec_epoch = 0                       # default 0: the system security epoch it is signed against
     supplier = "Organization: Acme"     # optional
     sources = ["src"]                   # optional: trees whose SPDX tags are linted
@@ -250,10 +250,12 @@ def lint_items(items, allowed) -> list:
 
 # ── package.toml ─────────────────────────────────────────────────────────────
 def abi_version() -> int:
-    m = re.search(r"pub const ABI_VERSION: u32 = (\d+);", (ROOT / "crates/core/abi/src/lib.rs").read_text())
+    """`azos_abi::ABI` as its word: major in bits 0..16, minor in 16..32."""
+    m = re.search(r"pub const ABI: version::Version = version::Version::new\((\d+), (\d+)\);",
+                  (ROOT / "crates/core/abi/src/lib.rs").read_text())
     if not m:
-        raise Refused("cannot read ABI_VERSION from crates/core/abi/src/lib.rs; set abi in [package]")
-    return int(m.group(1))
+        raise Refused("cannot read ABI from crates/core/abi/src/lib.rs; set abi in [package]")
+    return int(m.group(1)) | int(m.group(2)) << 16
 
 
 def rows_ok(rows: bytes) -> list:

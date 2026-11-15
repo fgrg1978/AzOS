@@ -411,19 +411,20 @@ pub fn vdso_layout_version() -> u32 {
 }
 
 /// The version of the native ABI the running kernel implements
-/// (`azos_abi::ABI_VERSION`), as it publishes it in the vDSO page. 0 when no
-/// page is mapped. Written once before any user task runs: no seqlock.
-pub fn vdso_abi_version() -> u32 {
+/// (`azos_abi::ABI`), as it publishes it in the vDSO page. 0.0 when no page is
+/// mapped. Written once before any user task runs: no seqlock.
+pub fn vdso_abi_version() -> azos_abi::version::Version {
     // SAFETY: the page is mapped at VDSO_USER_BASE (or zero-filled); the offset
     // is inside it.
-    unsafe { vdso_read_u32(azos_abi::vdso::VDSO_ABI_VERSION_OFFSET) }
+    azos_abi::version::Version::from_word(unsafe { vdso_read_u32(azos_abi::vdso::VDSO_ABI_VERSION_OFFSET) })
 }
 
-/// Does the running kernel implement the ABI version this program was built
-/// against? `false` is the answer a program refuses to continue on: its calls
-/// would mean something else.
+/// Does the running kernel serve the ABI this program was built against: the
+/// same major, and a minor at least the program's? `false` is the answer a
+/// program refuses to continue on: its calls would mean something else, or
+/// name what this kernel does not have.
 pub fn abi_matches() -> bool {
-    vdso_abi_version() == azos_abi::ABI_VERSION
+    vdso_abi_version().serves(azos_abi::ABI).is_ok()
 }
 
 /// The ELF note that names the ABI version this program was built against. The
@@ -661,9 +662,10 @@ pub fn vdso_sensor_read(sensor_type: u32, out: &mut [u8]) -> Option<VdsoSensorVa
         for (i, x) in w.iter_mut().enumerate() {
             *x = core::ptr::read_volatile((b + slot + VTP_SENSOR_DATA + i * 8) as *const u64);
         }
-        // Inside the seqlock with the payload it stamps. A version-1 page
-        // keeps padding there, which the kernel zeroed: read as "unknown".
-        let acq = if core::ptr::read_volatile((b + VTP_VERSION) as *const u32) >= 2 {
+        // Inside the seqlock with the payload it stamps; a page of another
+        // layout major reads as "unknown".
+        let page = azos_abi::version::Version::from_word(core::ptr::read_volatile((b + VTP_VERSION) as *const u32));
+        let acq = if page.major == azos_abi::vdso::VDSO_TASK.major {
             core::ptr::read_volatile((b + slot + VTP_SENSOR_ACQ_NS) as *const u64)
         } else {
             0

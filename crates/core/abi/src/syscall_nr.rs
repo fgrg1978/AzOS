@@ -28,7 +28,7 @@
 //! | generic     | [`SYS_INVOKE`] |
 //!
 //! A number keeps its meaning once assigned: a retired call or query leaves
-//! its number unused rather than renumbering the table, and [`crate::ABI_VERSION`]
+//! its number unused rather than renumbering the table, and [`crate::ABI`]
 //! (carried in every `libsys` image as an ELF note, published by the kernel in
 //! the vDSO) is what a program and a kernel compare. Linux programs use the
 //! Linux numbers, which the in-kernel personality or the ring-3 runtime

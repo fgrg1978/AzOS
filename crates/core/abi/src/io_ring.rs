@@ -38,10 +38,10 @@ pub const SQ_FLAGS: usize = 3608;
 pub const DEADLINE: usize = 3616;
 /// The bytes of the page's layout, header included: what the header's `size` says.
 pub const RING_LAYOUT_SIZE: usize = DEADLINE + 8;
-/// The page's major. Bump it with any change to an offset, to the SQE/CQE
-/// layout or to what an opcode means; a field added after `DEADLINE` is a
-/// minor. Ring 3 refuses a page of another major (`libsys::ring::Ring::adopt`).
-pub const IO_RING_MAJOR: u16 = 7;
+/// The page's major. A field added after `DEADLINE`, an opcode or a flag is a
+/// minor; nothing that is there moves or changes meaning. Ring 3 refuses a
+/// page of another major (`libsys::ring::Ring::adopt`).
+pub const IO_RING_MAJOR: u16 = 1;
 /// The page's minor.
 pub const IO_RING_MINOR: u16 = 0;
 /// The oldest minor ring 3 of this ABI takes.

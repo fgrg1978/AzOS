@@ -305,7 +305,7 @@ mod error_tests {
 
     #[test]
     fn the_numbers_are_the_native_abis() {
-        // The frozen wire numbers, every one written out (STATUS_VERSION 1):
+        // The frozen wire numbers, every one written out (STATUS_VERSION 1.0):
         // two statuses swapped in the list stay dense and pass every other
         // check, and only this table sees it. A new status is appended here.
         const GOLDEN: [(&str, i64); 49] = [
@@ -359,7 +359,7 @@ mod error_tests {
             ("Signature", 48),
             ("Rollback", 49),
         ];
-        assert_eq!(azos_abi::error::STATUS_VERSION, 1);
+        assert_eq!(azos_abi::error::STATUS_VERSION, azos_abi::version::Version::new(1, 0));
         assert_eq!(Status::ALL.len(), GOLDEN.len(), "a status was added or removed: append it to GOLDEN");
         for (s, (name, code)) in Status::ALL.into_iter().zip(GOLDEN) {
             assert_eq!((format!("{s:?}").as_str(), s as i64), (name, code));
@@ -742,11 +742,18 @@ mod time_tests {
 
 #[cfg(test)]
 mod abi_version_tests {
-    use azos_abi::ABI_VERSION;
+    use azos_abi::version::{Version, ABI_V1};
+    use azos_abi::{ABI, ABI_NOTE_TYPE, ABI_NOTE_TYPE_PRE_V1, ABI_VERSION};
 
+    /// Every surface froze at 1.0; the note and the vDSO carry it as one word,
+    /// and the note's type tells an image built before the freeze apart.
     #[test]
-    fn abi_version_is_v10() {
-        assert_eq!(ABI_VERSION, 10);
+    fn the_abi_is_v1() {
+        assert_eq!((ABI_V1, ABI), (Version::new(1, 0), Version::new(1, 0)));
+        assert_eq!(ABI_VERSION, 1);
+        assert_eq!((ABI_NOTE_TYPE, ABI_NOTE_TYPE_PRE_V1), (2, 1));
+        assert_eq!(azos_abi::error::STATUS_VERSION, ABI_V1);
+        assert_eq!((azos_abi::vdso::VDSO_LAYOUT, azos_abi::vdso::VDSO_TASK), (ABI_V1, ABI_V1));
     }
 
     /// The vDSO word sits after the layout version, 4-aligned, inside the
@@ -758,11 +765,12 @@ mod abi_version_tests {
         assert_eq!(VDSO_ABI_VERSION_OFFSET % 4, 0);
     }
 
-    /// The note libsys embeds: name `AZOS` and its NUL, type 1.
+    /// The note libsys embeds: name `AZOS` and its NUL, type 2 (1 was the
+    /// type before the freeze).
     #[test]
     fn the_abi_note_names_azos() {
         assert_eq!(azos_abi::ABI_NOTE_NAME, b"AZOS\0");
-        assert_eq!(azos_abi::ABI_NOTE_TYPE, 1);
+        assert_eq!(azos_abi::ABI_NOTE_TYPE, 2);
     }
 }
 
@@ -858,11 +866,10 @@ mod sensor_sample_tests {
         assert!(!sample_is_fresh_ns(10, 110, 100));
     }
 
-    /// Version 2 of the per-task page puts `acq_ns` in what was the slot's
-    /// padding: every version-1 offset is unchanged.
+    /// The per-task page keeps `acq_ns` in the slot after the payload.
     #[test]
-    fn the_task_page_v2_adds_acq_ns_without_moving_v1() {
-        assert_eq!(VDSO_TASK_VERSION, 2);
+    fn the_task_page_holds_acq_ns_in_its_slot() {
+        assert_eq!(VDSO_TASK_VERSION, 1);
         assert_eq!(VTP_VERSION, 4);
         assert_eq!(VTP_SENSOR_ACQ_NS, 48);
         assert!(VTP_SENSOR_ACQ_NS >= VTP_SENSOR_DATA + VTP_SENSOR_DATA_MAX);
@@ -955,7 +962,7 @@ mod ushell_blocks {
         assert!(bad(&|b| b.roles[3].handle = 1), "an empty slot is all zero");
         assert!(!bad(&|b| b.roles[3] = RoleEntry::new(Role::In, 0x11)));
         assert_eq!(STARTUP_MAGIC.to_le_bytes(), *b"KSB2");
-        assert_eq!((STARTUP_MAJOR, STARTUP_MINOR, STARTUP_VERSION.size as usize), (3, 0, STARTUP_BLOCK_SIZE));
+        assert_eq!((STARTUP_MAJOR, STARTUP_MINOR, STARTUP_VERSION.size as usize), (1, 0, STARTUP_BLOCK_SIZE));
         assert!(bad(&|b| b.reserved = 1), "the reserved word");
     }
 
@@ -1233,7 +1240,7 @@ mod ushell_blocks {
     #[test]
     fn flag_and_limit_values() {
         assert_eq!((MOVE_KIND_HANDLE, MOVE_KIND_ENDPOINT, MOVE_F_OFFER), (0, 1, 0x100));
-        assert_eq!((SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR, SPAWN_REQ_SIZE), (5, 0, 192));
+        assert_eq!((SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR, SPAWN_REQ_SIZE), (1, 0, 192));
         assert_eq!((KILL_REQUEST, KILL_FORCE, KILL_SUBTREE), (1, 2, 1));
         assert_eq!(KILL_MAX_ANCESTRY, 8);
         assert_eq!((SPAWN_F_DIE_WITH_PARENT, SPAWN_F_USER), (1, 8));
@@ -1292,7 +1299,7 @@ mod ipc_msg_tests {
         assert_eq!(core::mem::offset_of!(MsgDesc, caps), 88);
         assert_eq!(core::mem::offset_of!(MsgDesc, deadline), 216);
         assert_eq!(core::mem::offset_of!(MsgDesc, clock_id), 224);
-        assert_eq!((MSG_MAJOR, MSG_MINOR, MSG_VERSION.size as usize), (2, 0, 232));
+        assert_eq!((MSG_MAJOR, MSG_MINOR, MSG_VERSION.size as usize), (1, 0, 232));
         assert_eq!((MSG_WORDS_MAX, MSG_CAPS_MAX), (8, 8));
         assert_eq!((CAP_MODE_MOVE, CAP_MODE_DUP, MSG_KEEP, MSG_BADGED), (1, 2, 1, 1 << 31));
         assert_eq!((MSG_MORE, MSG_LATE), (1 << 30, 1 << 29));
