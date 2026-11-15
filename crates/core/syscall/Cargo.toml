@@ -154,6 +154,8 @@ subdir-rights-kept-canary = []
 subdir-option-ignored-canary = []
 # Gate canary (syscall-tests `subdir_caps`): a directory a row granted is lent at spawn as `Role::Dir`.
 lend-seeded-dir-canary = []
+# Gate canary (syscall-tests `subdir_caps`): a directory is lent to a row that does not declare `receives_dir`.
+lend-without-row-optin-canary = []
 # Host canary (syscall-tests `fs_tree_caps`): the `*_beneath` defaults of `FileOps`
 # drop the root and serve a confined caller from `/`.
 beneath-default-open-canary = []

@@ -80,6 +80,17 @@ pub fn row_receives(row: Option<usize>, resource: u32) -> bool {
     topo.receives_of(task).iter().any(|n| azos_ipc::endpoint::ref_is_named(resource, n.as_bytes()))
 }
 
+/// May topology row `row` be lent a directory (`receives_dir = true`)? `false`
+/// without a row or a topology: a directory goes only where a signed row says
+/// it may. Canary `lend-without-row-optin-canary`: any row.
+pub fn row_receives_dir(row: Option<usize>) -> bool {
+    if cfg!(feature = "lend-without-row-optin-canary") {
+        return true;
+    }
+    let Some(topo) = azos_topology::get() else { return false };
+    row.and_then(|r| topo.tasks().get(r)).is_some_and(|t| t.receives_dir)
+}
+
 /// Move the caller's `handle` into `child`'s table with [`HANDED_RIGHTS`]:
 /// the child's handle. The badge travels with it, and so does its place in
 /// the warrant tree. A refusal leaves the caller's table as it was.
@@ -259,6 +270,11 @@ impl Plan {
     /// endpoint entry ([`row_receives`], [`row_decision`]): an offered one it
     /// does not receive is skipped, a required one refuses the spawn.
     pub fn decide_rows(&mut self, row: Option<usize>) -> Result<(), Status> {
+        // A directory is lent only to a row that declares it receives one;
+        // never offered, so a refusal is the spawn's.
+        if self.moving[..self.n].iter().any(|m| m.tree) && !row_receives_dir(row) {
+            return Err(Status::Denied);
+        }
         for mv in self.moving[..self.n].iter_mut().filter(|m| m.kind == ty::ENDPOINT) {
             mv.skipped = !row_decision(row_receives(row, mv.resource), mv.offered)?;
         }

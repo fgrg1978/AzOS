@@ -86,6 +86,7 @@ impl Drop for Uninstall {
 /// recording filesystem installed, the tree table empty. Returns the page the
 /// names are written to (user VA `SCRATCH`).
 fn scene() -> *mut u8 {
+    super::subtree_policy::topology();
     ipc_task_pool::shim_bind(CHILD, SLOT_CHILD);
     cap_store::reset(CHILD);
     ipc_task_pool::shim_bind(PARENT, SLOT_PARENT);
@@ -353,15 +354,12 @@ fn a_minted_tree_never_writes_the_installers_subtree() {
     assert_eq!(r == ecapperms(), reserved, "the installer's subtree: {r}");
 }
 
-/// **A minted handle closes, a granted one does not; one path is one tree; the
-/// table of minted trees is bounded and apart from the topology's.** Closing a
-/// minted handle frees its slot and answers 0 (no descriptor is closed); a
-/// tree the row granted still answers `CapKind`. The same directory minted
-/// twice is the same tree. After `FS_SUBDIR_CAP_SLOTS` distinct directories the
-/// next is `TableFull`, an already-minted one still works, and the topology can
-/// still intern its trees.
+/// **A minted handle closes, a granted one does not; one path is one tree.**
+/// Closing a minted handle frees its slot and answers 0 (no descriptor is
+/// closed); a tree the row granted still answers `CapKind`. The same directory
+/// minted twice is the same tree.
 #[test]
-fn minted_trees_close_are_interned_once_and_are_bounded_apart_from_the_topologys() {
+fn minted_handles_close_and_one_path_is_one_tree() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
@@ -379,23 +377,72 @@ fn minted_trees_close_are_interned_once_and_are_bounded_apart_from_the_topologys
     assert_eq!(perms_of(PARENT, a as u64), None, "the slot is free");
     assert_eq!(sys_close_typed(fat), Status::CapKind.to_syscall_ret(), "a granted tree stays");
     assert!(perms_of(PARENT, fat).is_some());
+}
 
-    let slots = azos_caps::file_cap::MINT_SLOTS;
-    let mut minted = 1; // "/fat/A"
-    for i in 0.. {
-        let n = format!("D{i}\0");
-        let r = sub(page, fat, n.as_bytes(), CapPerms::READ);
-        if r < 0 {
-            assert_eq!(r, Status::TableFull.to_syscall_ret(), "the table of minted trees is full");
-            break;
-        }
-        minted += 1;
-        assert!(minted <= slots, "past the table");
-        sys_close_typed(r as u64);
+/// **The table of minted trees is bounded, apart from the topology's, and a
+/// slot is free once no handle names it.** `FS_SUBDIR_CAP_SLOTS` distinct
+/// directories held fill it: the next is `TableFull`, an interned one still
+/// mints, and the topology can still intern its trees. Closing one handle
+/// frees its slot for a new path; a handle lent to a child still counts, and
+/// frees its slot when the child closes it.
+///
+/// **Canary.** `minted-tree-never-freed-canary`: a closed mint frees nothing,
+/// so the new path is `TableFull`.
+#[test]
+fn a_full_table_of_minted_trees_frees_a_slot_when_its_last_handle_closes() {
+    let _g = serial();
+    let _u = Uninstall;
+    let page = scene();
+    if !ON {
+        return;
     }
-    assert_eq!(minted, slots);
-    assert!(sub(page, fat, b"A\0", CapPerms::READ) > 0, "an interned directory still mints");
+    let fat = grant(PARENT, "/fat", CapPerms::RW);
+    let slots = azos_caps::file_cap::MINT_SLOTS;
+    let mut held = Vec::new();
+    for i in 0..slots {
+        let r = sub(page, fat, format!("D{i}\0").as_bytes(), CapPerms::READ);
+        assert!(r > 0, "slot {i}: {r}");
+        held.push(r as u64);
+    }
+    let full = Status::TableFull.to_syscall_ret();
+    assert_eq!(sub(page, fat, b"NEW\0", CapPerms::READ), full, "every slot is live");
+    assert!(sub(page, fat, b"D0\0", CapPerms::READ) > 0, "an interned directory still mints");
     assert!(azos_caps::file_cap::file_tree_grant_cap(PARENT, "/dev", CapPerms::READ).is_some(), "the topology's table is its own");
+
+    // Close both handles of D0: its slot is free for another path.
+    assert_eq!(sys_close_typed(held[0]), 0);
+    let dup = cap_store::read_table(PARENT, |t| {
+        t.handles_where(ty::FILE, |r, _, _| azos_caps::file_cap::is_minted_resource(r)).collect::<Vec<_>>()
+    })
+    .unwrap();
+    for h in dup {
+        let w = h.as_raw() as u64;
+        if path_of(PARENT, w) == "/fat/D0" {
+            assert_eq!(sys_close_typed(w), 0);
+        }
+    }
+    let new = sub(page, fat, b"NEW\0", CapPerms::READ);
+    assert!(new > 0, "a closed mint frees its slot: {new}");
+    assert_eq!(sub(page, fat, b"NEW2\0", CapPerms::READ), full, "and the table is full again");
+
+    // A handle lent to a child still counts; its close frees the slot.
+    let e = spawn_with(&[lend(held[1], Role::Dir, 0)], dir_row()).expect("lent");
+    let lent = azos_abi::ushell::role_entry(&e, Role::Dir).unwrap().handle as u64;
+    assert_eq!(sub(page, fat, b"NEW2\0", CapPerms::READ), full, "the child's handle names it");
+    azos_sched::set_current_task_tid(CHILD);
+    assert_eq!(sys_close_typed(lent), 0);
+    azos_sched::set_current_task_tid(PARENT);
+    assert!(sub(page, fat, b"NEW2\0", CapPerms::READ) > 0, "the child closed it");
+}
+
+/// The index of the row `name` in the installed topology.
+fn row(name: &[u8]) -> Option<usize> {
+    azos_topology::get()?.tasks().iter().position(|r| r.name.as_bytes() == name)
+}
+
+/// The row that declares it receives a directory.
+fn dir_row() -> Option<usize> {
+    row(b"HODIR.ELF")
 }
 
 fn lend(h: u64, role: Role, perms: u32) -> Move {
@@ -404,9 +451,9 @@ fn lend(h: u64, role: Role, perms: u32) -> Move {
 
 /// Plan `moves` of the parent's, move what the plan moves to the child as
 /// `ushell.rs` does for a directory, and return the child's roles.
-fn spawn_with(moves: &[Move]) -> Result<[RoleEntry; STARTUP_ROLES], Status> {
+fn spawn_with(moves: &[Move], to: Option<usize>) -> Result<[RoleEntry; STARTUP_ROLES], Status> {
     let mut p = plan(PARENT, moves)?;
-    p.decide_rows(None)?;
+    p.decide_rows(to)?;
     let (order, n) = p.order();
     for &i in &order[..n] {
         let mv = p.moving[i];
@@ -444,7 +491,7 @@ fn a_child_sees_exactly_the_directory_passed() {
     let fat = grant(PARENT, "/fat", CapPerms::RW);
     let job = sub(page, fat, b"JOB\0", CapPerms::RW);
     assert!(job > 0);
-    let roles = spawn_with(&[lend(job as u64, Role::Dir, 0)]).expect("lent");
+    let roles = spawn_with(&[lend(job as u64, Role::Dir, 0)], dir_row()).expect("lent");
 
     let e = azos_abi::ushell::role_entry(&roles, Role::Dir).expect("the role");
     assert_eq!(roles.iter().filter(|r| r.role != 0).count(), 1, "only that role");
@@ -549,7 +596,7 @@ fn the_lend_keeps_or_lowers_rights_and_only_as_the_dir_role() {
     .check_shape()
     .is_err());
 
-    let roles = spawn_with(&[lend(rw, Role::Dir, read)]).expect("lent");
+    let roles = spawn_with(&[lend(rw, Role::Dir, read)], dir_row()).expect("lent");
     let e = azos_abi::ushell::role_entry(&roles, Role::Dir).unwrap();
     assert_eq!(perms_of(CHILD, e.handle as u64), Some(CapPerms::READ), "lowered at the lend");
     let p = plan(PARENT, &[lend(ro, Role::Dir, 0)]).expect("kept");
@@ -602,4 +649,28 @@ fn an_undone_spawn_returns_the_directory() {
     assert_eq!((trees(PARENT), trees(CHILD)), (1, 1));
     p.undo(PARENT, CHILD);
     assert_eq!((trees(PARENT), trees(CHILD)), (2, 0), "back with the spawner");
+}
+
+/// **A directory is lent only to a row that declares it receives one.** The row
+/// of `HODIR.ELF` (`receives_dir = true`) is lent it; `PLAIN.ELF`, which does
+/// not, a row that is not there and a build with no topology refuse the spawn
+/// (`Denied`) with the directory still the spawner's. Fail closed.
+///
+/// **Canary.** `lend-without-row-optin-canary`: any row is lent one.
+#[test]
+fn a_directory_is_lent_only_to_a_row_that_declares_it() {
+    let _g = serial();
+    let _u = Uninstall;
+    let page = scene();
+    if !ON {
+        return;
+    }
+    let fat = grant(PARENT, "/fat", CapPerms::RW);
+    let job = sub(page, fat, b"JOB\0", CapPerms::RW) as u64;
+    for to in [row(b"PLAIN.ELF"), row(b"HOJOB.ELF"), None, Some(usize::MAX)] {
+        assert!(matches!(spawn_with(&[lend(job, Role::Dir, 0)], to), Err(Status::Denied)), "{to:?}");
+    }
+    assert_eq!((trees(PARENT), trees(CHILD)), (2, 0), "nothing moved");
+    assert!(spawn_with(&[lend(job, Role::Dir, 0)], dir_row()).is_ok());
+    assert_eq!(trees(CHILD), 1);
 }

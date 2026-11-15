@@ -1520,7 +1520,13 @@ pub fn sys_subdir_typed(dir_raw: u64, name_ptr: u64, rights: u64) -> i64 {
     if held.is_some_and(|p| !p.contains(want)) {
         return errno_for_file_err(azos_caps::cap::CapError::MissingPerms);
     }
-    let Some(resource) = azos_caps::file_cap::mint_tree(&path[..n]) else {
+    // From the interning of the path to the grant of the handle: a sweep of
+    // the region never frees an entry between the two.
+    let _mint = azos_caps::file_cap::mint_guard();
+    let resource = azos_caps::file_cap::mint_tree(&path[..n]).or_else(|| {
+        (azos_caps::cap_store::reclaim_unheld_minted() != 0).then(|| azos_caps::file_cap::mint_tree(&path[..n])).flatten()
+    });
+    let Some(resource) = resource else {
         return Status::TableFull.to_syscall_ret();
     };
     match azos_caps::cap_store::mint_subtree(tid, CapHandle::from_raw(dir_raw as u32), resource, want) {

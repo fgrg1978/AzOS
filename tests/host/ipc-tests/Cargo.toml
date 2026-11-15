@@ -50,6 +50,7 @@ ring-deadline-canary = []
 # Kconfig DRIVER_SWAP (pulled-in memobj.rs): `memobj_rekey`, `memobj_domains_share` and their test.
 driver-swap = []
 minted-pkg-write-canary = []
+minted-tree-never-freed-canary = []
 subtree-root-warrant-canary = []
 # Declared for the pulled endpoint.rs's `calls_set_link` canary (syscall-tests runs it).
 calls-any-binder-canary = []

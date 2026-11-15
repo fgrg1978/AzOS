@@ -52,8 +52,8 @@
 //! region of the table reserved for them ([`MINTED_BASE`]..), so minting can
 //! never starve the topology's. The derive is `azos_caps::cap_store::
 //! mint_subtree`'s: rights a subset of the parent's, its warrant a child of
-//! the parent's. A minted tree is interned once per path and never freed, and
-//! carries neither `DUP` nor `TRANSFER`: it is lent only at spawn
+//! the parent's. A minted tree is interned once per path and freed when no handle
+//! names it (the region is swept when it is full), and carries neither `DUP` nor `TRANSFER`: it is lent only at spawn
 //! (`Role::Dir`).
 
 use crate::cap::{targets, Cap, CapPerms};
@@ -94,8 +94,8 @@ struct Trees {
     lens:  [u8; TABLE],
     /// Topology trees interned, at the start of the table.
     count: usize,
-    /// Minted trees interned, from [`MINTED_BASE`].
-    minted: usize,
+    /// The minted entries in use, a bit per slot from [`MINTED_BASE`].
+    minted: u64,
 }
 
 static TREES: SpinLock<Trees> = SpinLock::new(Trees::with_root());
@@ -112,8 +112,8 @@ impl Trees {
     }
 
     /// The indices of the interned trees: the topology's, then the minted.
-    fn live(&self) -> impl Iterator<Item = usize> {
-        (0..self.count).chain(MINTED_BASE..MINTED_BASE + self.minted)
+    fn live(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.count).chain((0..MINT_SLOTS).filter(|k| self.minted >> k & 1 != 0).map(|k| MINTED_BASE + k))
     }
 }
 
@@ -185,7 +185,8 @@ pub fn tree_path(resource: u32, out: &mut [u8; TREE_PATH_MAX]) -> Option<usize> 
     if !is_tree_resource(resource) { return None; }
     let i = (resource - TREE_RESOURCE_BASE) as usize;
     let t = TREES.lock();
-    if i >= t.count && !(MINTED_BASE..MINTED_BASE + t.minted).contains(&i) { return None; }
+    let live = i < t.count || (i >= MINTED_BASE && i < TABLE && t.minted >> (i - MINTED_BASE) & 1 != 0);
+    if !live { return None; }
     let n = t.lens[i] as usize;
     out[..n].copy_from_slice(&t.paths[i][..n]);
     Some(n)
@@ -224,12 +225,42 @@ pub fn mint_tree(path: &[u8]) -> Option<u32> {
             return Some(TREE_RESOURCE_BASE + i as u32);
         }
     }
-    if t.minted >= MINT_SLOTS { return None; }
-    let i = MINTED_BASE + t.minted;
+    let k = (0..MINT_SLOTS).find(|k| t.minted >> k & 1 == 0)?;
+    let i = MINTED_BASE + k;
     t.paths[i] = norm;
     t.lens[i] = n as u8;
-    t.minted += 1;
+    t.minted |= 1 << k;
     Some(TREE_RESOURCE_BASE + i as u32)
+}
+
+/// Free every minted entry whose resource is not in `held` (a bit per table
+/// index, as [`trees_covering`]'s): the entries no handle names, which
+/// [`mint_tree`] may then give to another path. The caller has built `held`
+/// from every capability table, under [`mint_guard`], so no entry is freed
+/// that a handle names or is about to name. Returns how many were freed.
+/// Canary `minted-tree-never-freed-canary`: none is.
+pub fn reclaim_minted(held: u64) -> usize {
+    if cfg!(feature = "minted-tree-never-freed-canary") {
+        return 0;
+    }
+    let mut t = TREES.lock();
+    let mut freed = 0;
+    for k in 0..MINT_SLOTS {
+        if t.minted >> k & 1 != 0 && held >> (MINTED_BASE + k) & 1 == 0 {
+            t.minted &= !(1 << k);
+            freed += 1;
+        }
+    }
+    freed
+}
+
+static MINT: SpinLock<()> = SpinLock::new(());
+
+/// The lock a mint holds from the interning of its path to the grant of its
+/// handle, and a reclaim holds while it counts the handles: an entry is never
+/// freed between the two. Taken before any capability table's, never inside one.
+pub fn mint_guard() -> azos_sync::SpinLockGuard<'static, ()> {
+    MINT.lock()
 }
 
 /// Does `resource` name a tree a task minted, not one the topology granted?

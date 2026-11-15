@@ -50,13 +50,14 @@ const SCHED: &str = "[class.best_effort]\ncpu_budget_min_pct = 5\npolicy = \"fai
 ///
 /// And the spawn hand-off's (`spawn_handoff_tests`): `HOSRV.ELF` serves
 /// `endpoint.ho_term`, `HOJOB.ELF` receives it, and `HOOTHER.ELF` serves
-/// `endpoint.ho_other`, which nobody receives. And the lookup by name's
+/// `endpoint.ho_other`, which nobody receives; `HODIR.ELF` may be lent a directory
+/// (`receives_dir`, `subdir_caps`). And the lookup by name's
 /// (`named_cap_tests`): `HOGATE` grants call rights with the same rights on
 /// `endpoint.ho_login` and `endpoint.ho_term`. `HOGATE` is a kernel row (no
 /// `.ELF` name) on purpose: it holds `transfer` on endpoints it does not serve,
 /// which the neverallow rule `endpoint-grant-transfer-server-only` refuses a
 /// ring-3 row, and the lookup under test does not depend on the row's ring.
-const CAPS: &str = "format = 8\n\
+const CAPS: &str = "format = 9\nformat_minor = 1\n\
 [task.JOBS.ELF]\ncaps = []\n\
 [task.CAPPED.ELF]\ncaps = []\n\
 [task.PLAIN.ELF]\ncaps = []\n\
@@ -64,6 +65,7 @@ const CAPS: &str = "format = 8\n\
 [task.HOSRV.ELF]\ncaps = [\n  { kind = \"endpoint\", target = \"endpoint.ho_term\", perm = \"rw\", transfer = true },\n]\n\
 [task.HOOTHER.ELF]\ncaps = [\n  { kind = \"endpoint\", target = \"endpoint.ho_other\", perm = \"r\" },\n]\n\
 [task.HOJOB.ELF]\nreceives = [\"ho_term\"]\ncaps = []\n\
+[task.HODIR.ELF]\nreceives_dir = true\ncaps = []\n\
 [task.HOGATE]\ncaps = [\n  { kind = \"endpoint\", target = \"endpoint.ho_login\", perm = \"w\", transfer = true },\n  { kind = \"endpoint\", target = \"endpoint.ho_term\", perm = \"w\", transfer = true },\n]\n\
 [device.motor.0]\nmatch = \"dt:azos,motor0\"\ndriver = \"MOTORDRV.ELF\"\nsafe_state = \"brake\"\ncommit_ns = 400000\ncompensate = \"stop\"\n\
 [policy.jobsself]\ndomain = \"JOBS.ELF\"\ncreate_ports = false\n\

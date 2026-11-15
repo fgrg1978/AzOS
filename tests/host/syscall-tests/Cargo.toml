@@ -56,9 +56,12 @@ subdir-rights-kept-canary = []
 subdir-option-ignored-canary = []
 # Mirrors azos_syscall's (`subdir_caps`): a directory a row granted is lent at spawn as `Role::Dir`.
 lend-seeded-dir-canary = []
+# Gate canary (syscall-tests `subdir_caps`): a directory is lent to a row that does not declare `receives_dir`.
+lend-without-row-optin-canary = []
 # `file_cap.rs` (`subdir_caps`): a WRITE tree minted at or beneath /fat/PKG covers a change there.
 minted-pkg-write-canary = ["azos_ipc/minted-pkg-write-canary"]
 subtree-root-warrant-canary = ["azos_ipc/subtree-root-warrant-canary"]
+minted-tree-never-freed-canary = ["azos_ipc/minted-tree-never-freed-canary"]
 # Mirrors azos_syscall's: the `*_beneath` defaults of the pulled-in file_ops.rs
 # drop the root (`a_seam_without_the_root_serves_only_a_caller_rooted_at_slash` goes red).
 beneath-default-open-canary = []
