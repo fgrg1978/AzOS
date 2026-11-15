@@ -335,12 +335,12 @@ fn repo_file(rel: &str) -> String {
 /// - the console UART and the PLIC (`early_main`), plus the windows the
 ///   StarFive drivers brought up outside the bus's stages map from their
 ///   nodes with every optional feature on (`map_window(&..)`/`map_reg(&..)`
-///   under a `starfive` or `hdmi` cfg: the MAC, the UART bridge, the SPI
-///   master, the display's two);
+///   under a `starfive` or `hdmi` cfg: the MAC, the UART bridge, the
+///   display's two);
 /// - the SoC frameworks' register windows, at most `MAX_WINDOWS_JH7110` (a CRG that
 ///   is clock and reset provider shares one, so the bound is loose);
 /// - one window per `map_window` probe of the driver records that a `vf2` image
-///   compiles (the pad
+///   compiles (the PL022 SPI master, `spi-pl022`, among them; the pad
 ///   controller's own, even though the framework maps it too: the record
 ///   de-duplicates, but the bound assumes the frameworks failed), and the I2C
 ///   arm once per bus it can attach.
@@ -352,8 +352,8 @@ fn vf2_window_bound() -> usize {
         + &repo_file("kernel/src/boot/driver_records.rs")
         + &repo_file("kernel/src/boot/net.rs");
     // Only what a VisionFive 2 image compiles: the `#[cfg(..)]` line above
-    // names `starfive` (or `hdmi`, which needs it), or `i2c-dw`, which
-    // BOARD_VF2 defaults on (the Raspberry Pi mailbox and the K1's sensor and
+    // names `starfive` (or `hdmi`, which needs it), or `i2c-dw` or
+    // `spi-pl022`, which BOARD_VF2 defaults on (the Raspberry Pi mailbox and the K1's sensor and
     // SD hosts are other boards' windows).
     let mut cfg = "";
     let (mut arms, mut fixed) = (0, 0);
@@ -363,7 +363,7 @@ fn vf2_window_bound() -> usize {
             continue;
         }
         let vf2 = cfg.contains("\"starfive\"") || cfg.contains("\"hdmi\"");
-        if l.contains("map_window(dev)?") && (vf2 || cfg.contains("\"i2c-dw\"")) {
+        if l.contains("map_window(dev)?") && (vf2 || cfg.contains("\"i2c-dw\"") || cfg.contains("\"spi-pl022\"")) {
             arms += 1;
         } else if vf2 && !cfg.contains("\"spacemit\"") {
             fixed += l.matches("map_window(&").count() + l.matches("map_reg(&").count();
@@ -376,7 +376,7 @@ fn vf2_window_bound() -> usize {
         .and_then(|l| l.split('=').nth(1))
         .map(|v| v.trim().trim_end_matches(';').trim().parse().expect("a number"))
         .expect("I2C_BUS_COUNT");
-    assert!(fixed >= 5 && arms >= 5 && buses >= 2, "the parse found fixed={fixed} arms={arms} buses={buses}");
+    assert!(fixed >= 4 && arms >= 6 && buses >= 2, "the parse found fixed={fixed} arms={arms} buses={buses}");
     2 + fixed + azos_soc::boot::MAX_WINDOWS_JH7110 + arms + (buses - 1)
 }
 
