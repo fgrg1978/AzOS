@@ -705,15 +705,15 @@ pub extern "C" fn _start() -> ! {
         if f >= 0 {
             let c = f as u32;
             let mut buf = [0u8; 64];
-            let n = sys::file_read_typed(c, &mut buf);
+            let n = sys::posix::file_read_typed(c, &mut buf);
             report(b"file_read_typed returns the file's own bytes",
                    n == HELLO.len() as isize && &buf[..HELLO.len()] == HELLO, n);
             expect_errno(b"file_write_typed on a READ-only cap",
-                         sys::file_write_typed(c, b"x"), E_CAPPERMS);
+                         sys::posix::file_write_typed(c, b"x"), E_CAPPERMS);
 
             expect_errno(b"close_typed(file cap)", sys::close_typed(c), 0);
             expect_errno(b"file_read_typed after close_typed [stale]",
-                         sys::file_read_typed(c, &mut buf), E_CAPSTALE);
+                         sys::posix::file_read_typed(c, &mut buf), E_CAPSTALE);
             expect_errno(b"close_typed twice [stale]", sys::close_typed(c), E_CAPSTALE);
         }
         expect_errno(b"file_open_typed with neither READ nor WRITE",
@@ -722,7 +722,7 @@ pub extern "C" fn _start() -> ! {
         // Handle 0 names no kind at all: `SYS_INVOKE` refuses it as a malformed
         // call (Invalid, as `send_typed(0)` in abitest), not as a stale slot.
         expect_errno(b"file_read_typed(0) [forged cap]",
-                     sys::file_read_typed(0, &mut scratch), E_INVAL);
+                     sys::posix::file_read_typed(0, &mut scratch), E_INVAL);
     }
 
     // ── The owner-round-23 file calls (597-601), from ring 3 ────────────
@@ -739,7 +739,7 @@ pub extern "C" fn _start() -> ! {
         let root = root_dir();
         let rc = |r: Result<(), sys::Status>| match r { Ok(()) => 0, Err(e) => e.to_syscall_ret() as isize };
         let mut st = [0u8; 48];
-        let r = rc(sys::statfs_at(root, sys::cstr!(b"fat"), &mut st));
+        let r = rc(sys::posix::statfs_at(root, sys::cstr!(b"fat"), &mut st));
         report(b"statfs(/fat) -> 0", r == 0, r);
         let u32_at = |o: usize| u32::from_le_bytes([st[o], st[o + 1], st[o + 2], st[o + 3]]);
         let u64_at = |o: usize| {
@@ -751,16 +751,16 @@ pub extern "C" fn _start() -> ! {
         report(b"statfs(/fat) has blocks, free <= total",
                u64_at(8) > 0 && u64_at(16) <= u64_at(8), u64_at(16) as isize);
         let mut short = [0u8; 47];
-        expect_errno(b"statfs(short buffer) -> -EINVAL", rc(sys::statfs_at(root, sys::cstr!(b"fat"), &mut short)), E_INVAL);
+        expect_errno(b"statfs(short buffer) -> -EINVAL", rc(sys::posix::statfs_at(root, sys::cstr!(b"fat"), &mut short)), E_INVAL);
 
         let f = open_root(sys::cstr!(b"/fat/HELLO.TXT"), sys::OpenFlags::READ);
         if f >= 0 {
-            expect_errno(b"fsync_typed(READ-only file cap) -> 0", sys::fsync_typed(f as u32), 0);
+            expect_errno(b"fsync_typed(READ-only file cap) -> 0", sys::posix::fsync_typed(f as u32), 0);
             let _ = sys::close_typed(f as u32);
         } else {
             report(b"file_open_typed(HELLO.TXT) for fsync", false, f);
         }
-        expect_errno(b"fsync_typed(0) [forged cap]", sys::fsync_typed(0), -(sys::Status::Invalid as isize));
+        expect_errno(b"fsync_typed(0) [forged cap]", sys::posix::fsync_typed(0), -(sys::Status::Invalid as isize));
 
         // These five need a `Cap<File>` WRITE tree covering the
         // path. The QEMU topology grants autorun `/fat` and `/tmp` (a tmpfs
@@ -768,39 +768,39 @@ pub extern "C" fn _start() -> ! {
         // filesystem is asked, so the refusal says nothing about existence.
         const E_ACCES: isize = -(sys::Status::Denied as isize);
         expect_errno(b"truncate(/fat/NOSUCH.TXT) -> -ENOENT [tree /fat]",
-                     rc(sys::truncate_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), 0)), E_NOENT);
+                     rc(sys::posix::truncate_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), 0)), E_NOENT);
         // Admitted, and answered by FAT32 itself: the target is no 8.3 name.
         // (Not a missing source: that is NotFound now, asserted below, but
         // this one names the FAT32 name check itself.)
         expect_errno(b"rename(/fat/NOSUCH.TXT -> /fat/not-an-8.3-name) -> -EINVAL [tree /fat]",
-                     rc(sys::rename_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), sys::cstr!(b"fat/not-an-8.3-name"))), E_INVAL);
+                     rc(sys::posix::rename_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), sys::cstr!(b"fat/not-an-8.3-name"))), E_INVAL);
         expect_errno(b"rename(/fat/HELLO.TXT -> /nomount/X) -> -EACCES [no tree on /nomount]",
-                     rc(sys::rename_at(root, sys::cstr!(b"fat/HELLO.TXT"), sys::cstr!(b"nomount/X"))), E_ACCES);
-        expect_errno(b"rmdir(/tmp/nosuchdir) -> -ENOENT", rc(sys::rmdir_at(root, sys::cstr!(b"tmp/nosuchdir"))), E_NOENT);
-        expect_errno(b"rmdir(/nosuch) -> -EACCES [no tree on /]", rc(sys::rmdir_at(root, sys::cstr!(b"nosuch"))), E_ACCES);
+                     rc(sys::posix::rename_at(root, sys::cstr!(b"fat/HELLO.TXT"), sys::cstr!(b"nomount/X"))), E_ACCES);
+        expect_errno(b"rmdir(/tmp/nosuchdir) -> -ENOENT", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/nosuchdir"))), E_NOENT);
+        expect_errno(b"rmdir(/nosuch) -> -EACCES [no tree on /]", rc(sys::posix::rmdir_at(root, sys::cstr!(b"nosuch"))), E_ACCES);
         expect_errno(b"unlink(/nosuch/x) -> -EACCES [no tree on /nosuch]",
-                     rc(sys::unlink_at(root, sys::cstr!(b"nosuch/x"))), E_ACCES);
+                     rc(sys::posix::unlink_at(root, sys::cstr!(b"nosuch/x"))), E_ACCES);
         expect_errno(b"mkdir(/captest.d) -> -EACCES [no tree on /]",
-                     rc(sys::mkdir_at(root, sys::cstr!(b"captest.d"))), E_ACCES);
+                     rc(sys::posix::mkdir_at(root, sys::cstr!(b"captest.d"))), E_ACCES);
         // RESOLVE_BENEATH: a `..` stays beneath the directory. `tmp/../nosuch`
         // is `/nosuch` (no tree: refused as a name there); a `..` above the root
         // and an absolute name are refused before any filesystem is asked.
         expect_errno(b"rmdir_at(root, tmp/../nosuch) -> -EACCES [no tree on /nosuch]",
-                     rc(sys::rmdir_at(root, sys::cstr!(b"tmp/../nosuch"))), E_ACCES);
+                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/../nosuch"))), E_ACCES);
         expect_errno(b"mkdir_at(root, ../tmp/x) -> -EINVAL [.. above the directory]",
-                     rc(sys::mkdir_at(root, sys::cstr!(b"../tmp/x"))), E_INVAL);
+                     rc(sys::posix::mkdir_at(root, sys::cstr!(b"../tmp/x"))), E_INVAL);
         expect_errno(b"mkdir_at(root, tmp/../../tmp/x) -> -EINVAL [.. above the directory]",
-                     rc(sys::mkdir_at(root, sys::cstr!(b"tmp/../../tmp/x"))), E_INVAL);
+                     rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/../../tmp/x"))), E_INVAL);
         expect_errno(b"mkdir_at(root, /tmp/x) -> -EINVAL [an absolute name]",
-                     rc(sys::mkdir_at(root, sys::cstr!(b"/tmp/x"))), E_INVAL);
-        expect_errno(b"mkdir(/tmp/captest.d)", rc(sys::mkdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
-        expect_errno(b"mkdir(/tmp/captest.d/x)", rc(sys::mkdir_at(root, sys::cstr!(b"tmp/captest.d/x"))), 0);
+                     rc(sys::posix::mkdir_at(root, sys::cstr!(b"/tmp/x"))), E_INVAL);
+        expect_errno(b"mkdir(/tmp/captest.d)", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
+        expect_errno(b"mkdir(/tmp/captest.d/x)", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d/x"))), 0);
         expect_errno(b"rmdir(/tmp/captest.d) [not empty] -> -ENOTEMPTY",
-                     rc(sys::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), E_NOTEMPTY);
-        expect_errno(b"rmdir(/tmp/captest.d/x) -> 0", rc(sys::rmdir_at(root, sys::cstr!(b"tmp/captest.d/x"))), 0);
-        expect_errno(b"rmdir(/tmp/captest.d) -> 0", rc(sys::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
+                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), E_NOTEMPTY);
+        expect_errno(b"rmdir(/tmp/captest.d/x) -> 0", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d/x"))), 0);
+        expect_errno(b"rmdir(/tmp/captest.d) -> 0", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
         expect_errno(b"rmdir(/tmp/captest.d) again -> -ENOENT",
-                     rc(sys::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), E_NOENT);
+                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), E_NOENT);
 
         // `mkdir` and `unlink` reach FAT32 under `/fat` (they
         // used to know only the ramfs, so `mkdir /fat/X` answered -1), and
@@ -809,27 +809,27 @@ pub extern "C" fn _start() -> ! {
         const E_EXIST: isize = -(sys::Status::Exists as isize);
         const E_ISDIR: isize = -(sys::Status::IsDir as isize);
         expect_errno(b"mkdir(/fat/HERMD) -> 0 [FAT32]",
-                     rc(sys::mkdir_at(root, sys::cstr!(b"fat/HERMD"))), 0);
+                     rc(sys::posix::mkdir_at(root, sys::cstr!(b"fat/HERMD"))), 0);
         expect_errno(b"mkdir(/fat/HERMD) again -> -EEXIST",
-                     rc(sys::mkdir_at(root, sys::cstr!(b"fat/HERMD"))), E_EXIST);
+                     rc(sys::posix::mkdir_at(root, sys::cstr!(b"fat/HERMD"))), E_EXIST);
         expect_errno(b"unlink(/fat/HERMD) [a directory] -> -EISDIR",
-                     rc(sys::unlink_at(root, sys::cstr!(b"fat/HERMD"))), E_ISDIR);
+                     rc(sys::posix::unlink_at(root, sys::cstr!(b"fat/HERMD"))), E_ISDIR);
         expect_errno(b"unlink(/fat/NOSUCH.TXT) -> -ENOENT [FAT32]",
-                     rc(sys::unlink_at(root, sys::cstr!(b"fat/NOSUCH.TXT"))), E_NOENT);
+                     rc(sys::posix::unlink_at(root, sys::cstr!(b"fat/NOSUCH.TXT"))), E_NOENT);
         expect_errno(b"rename(/fat/NOSUCH.TXT -> /fat/NEWNAME.TXT) -> -ENOENT [real errno]",
-                     rc(sys::rename_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), sys::cstr!(b"fat/NEWNAME.TXT"))), E_NOENT);
+                     rc(sys::posix::rename_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), sys::cstr!(b"fat/NEWNAME.TXT"))), E_NOENT);
         let hf = open_root(sys::cstr!(b"/fat/HERMF.TXT"), sys::OpenFlags::WRITE | sys::OpenFlags::CREATE);
         report(b"file_open_typed(/fat/HERMF.TXT, CREATE) [tree /fat]", hf >= 0, hf);
         if hf >= 0 {
-            expect_errno(b"file_write_typed(HERMF.TXT, 1 byte)", sys::file_write_typed(hf as u32, b"x"), 1);
+            expect_errno(b"file_write_typed(HERMF.TXT, 1 byte)", sys::posix::file_write_typed(hf as u32, b"x"), 1);
             expect_errno(b"close_typed(HERMF.TXT)", sys::close_typed(hf as u32), 0);
         }
         expect_errno(b"unlink(/fat/HERMF.TXT) -> 0 [FAT32]",
-                     rc(sys::unlink_at(root, sys::cstr!(b"fat/HERMF.TXT"))), 0);
+                     rc(sys::posix::unlink_at(root, sys::cstr!(b"fat/HERMF.TXT"))), 0);
         expect_errno(b"unlink(/fat/HERMF.TXT) again -> -ENOENT",
-                     rc(sys::unlink_at(root, sys::cstr!(b"fat/HERMF.TXT"))), E_NOENT);
+                     rc(sys::posix::unlink_at(root, sys::cstr!(b"fat/HERMF.TXT"))), E_NOENT);
         expect_errno(b"rmdir(/fat/HERMD) -> 0 [FAT32]",
-                     rc(sys::rmdir_at(root, sys::cstr!(b"fat/HERMD"))), 0);
+                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"fat/HERMD"))), 0);
     }
 
     // ── THE THREE HARDWARE FAMILIES, from ring 3 ────────────────────

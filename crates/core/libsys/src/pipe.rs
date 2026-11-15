@@ -17,8 +17,8 @@
 //! A token is a `u32` that is never a capability handle (its kind field is
 //! zero, which no capability has), so it travels where a handle did: in a
 //! startup block's role, in a relibc `OpenFile`, in a Linux runtime's
-//! descriptor entry. [`file_read_typed`](crate::file_read_typed),
-//! [`file_write_typed`](crate::file_write_typed) and
+//! descriptor entry. [`file_read_typed`](crate::posix::file_read_typed),
+//! [`file_write_typed`](crate::posix::file_write_typed) and
 //! [`close_typed`](crate::close_typed) answer for a token through this
 //! module, so a program that reads a descriptor needs no pipe-specific code.
 //!

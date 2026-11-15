@@ -126,6 +126,8 @@ pub mod domain;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod fs;
 #[cfg(not(target_arch = "riscv32"))]
+pub mod posix;
+#[cfg(not(target_arch = "riscv32"))]
 pub mod ipc;
 pub mod mem;
 #[cfg(not(target_arch = "riscv32"))]
@@ -1443,19 +1445,9 @@ const fn parse_page_size(s: &[u8]) -> usize {
 //  File I/O
 // ---------------------------------------------------------------------------
 
-/// Largest single transfer honoured by [`file_read_typed`] / [`file_write_typed`]: the kernel
+/// Largest single transfer honoured by [`posix::file_read_typed`] / [`posix::file_write_typed`]: the kernel
 /// clamps anything longer, so a short count is normal, not an error.
 pub use azos_abi::syscall_nr::IO_MAX_BYTES;
-
-/// This task's root directory ([`fs::root`]) and the name of the absolute,
-/// NUL-terminated `path` beneath it (`.` for `/` itself): what a program given
-/// an absolute path passes to the `*at` ops. The kernel takes no absolute
-/// path; this resolves nothing either, so a `..` that would climb above the
-/// root is still the kernel's to refuse. The refusal of the root's lookup
-/// when there is none (`NotFound`: the task's row grants no root).
-pub fn beneath_root(path: &[u8]) -> Result<(u32, &[u8]), Status> {
-    fs::beneath_root(path).map(|(d, name)| (d.raw(), name)).map_err(errno_of_fs)
-}
 
 /// Write `buf` to the console: [`STDOUT`] or [`STDERR`], through the console handle's `WRITE` op.
 ///
@@ -1477,28 +1469,8 @@ pub fn console_write(stream: u64, buf: &[u8]) -> isize {
 }
 
 /// The word of a typed pipe answer, as the handle calls below answer.
-fn pipe_word<T>(r: Result<T, call_error::IoError>, ok: impl FnOnce(T) -> isize) -> isize {
+pub(crate) fn pipe_word<T>(r: Result<T, call_error::IoError>, ok: impl FnOnce(T) -> isize) -> isize {
     r.map_or_else(|e| -(e.code() as isize), ok)
-}
-
-/// Read through a `Cap<File>`. Needs `READ`. At most [`IO_MAX_BYTES`]. A
-/// pipe token ([`pipe::is_token`]) is read through the pipe, waiting for a
-/// byte, with no clamp.
-pub fn file_read_typed(cap: u32, buf: &mut [u8]) -> isize {
-    if pipe::is_token(cap) {
-        return pipe_word(pipe::read(cap, buf), |n| n as isize);
-    }
-    invoke(cap, invoke_abi::NODE_READ, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]).0
-}
-
-/// Write through a `Cap<File>`. Needs `WRITE`; refused with `Again` while
-/// degraded mode is armed. At most [`IO_MAX_BYTES`]. A pipe token is
-/// written through the pipe, waiting for room.
-pub fn file_write_typed(cap: u32, buf: &[u8]) -> isize {
-    if pipe::is_token(cap) {
-        return pipe_word(pipe::write(cap, buf), |n| n as isize);
-    }
-    invoke(cap, invoke_abi::NODE_WRITE, [buf.as_ptr() as u64, buf.len() as u64, 0, 0]).0
 }
 
 /// Revoke a capability and release what it names. Handles `Cap<File>`,
@@ -1532,88 +1504,12 @@ pub extern "Rust" fn azos_cap_close(raw: u32) {
 //  Filesystem
 // ---------------------------------------------------------------------------
 
-// The ops of [`fs`] on a directory word, answering a [`Status`]: for the
-// POSIX layers (relibc, the Linux runtime) that keep handles as integers. A
-// native program calls `fs::` with its `Cap<Dir>`.
-
 pub use azos_abi::error::Status;
 
-pub use fs::DirEntry;
-
-/// The [`Status`] of a typed refusal, for the POSIX layers that answer one.
-fn errno_of_fs(e: call_error::FsError) -> Status {
-    errno_of(-(e.code() as isize))
-}
-
-/// The [`Status`] a negative answer names (`Io` for a code the ABI does not
-/// define: the filesystem failed in a way it did not say).
-fn errno_of(rc: isize) -> Status {
-    Status::from_syscall_ret(rc as i64).unwrap_or(Status::Io)
-}
-
-/// `dir` as the directory a typed call takes: a word with the file type tag,
-/// borrowed (it is not closed here). Any other word is `CapKind`, the
-/// kernel's answer, without the call.
-fn dir_of(dir: u32) -> Result<CapRef<'static, targets::Dir>, Status> {
-    Cap::<targets::Dir>::from_raw(dir).map(Cap::leak).ok_or(Status::CapKind)
-}
-
-/// [`fs::stat_at`] for a directory word: the record of `name` beneath `dir`.
-pub fn stat_at(dir: u32, name: &[u8]) -> Result<Stat, Status> {
-    fs::stat_at(dir_of(dir)?, name).map_err(errno_of_fs)
-}
-
-/// Size of the name buffer [`readdir_at`] must be given. The kernel writes
+/// Size of the name buffer [`posix::readdir_at`] must be given. The kernel writes
 /// **exactly** this many bytes, always — including on a short name, where the
 /// tail is zero-padded.
 pub use azos_abi::syscall_nr::READDIR_NAME_BYTES;
-
-/// [`fs::readdir_at`] for a directory word.
-pub fn readdir_at(
-    dir: u32,
-    name: &[u8],
-    index: u32,
-    name_out: &mut [u8; READDIR_NAME_BYTES],
-) -> Result<Option<DirEntry>, Status> {
-    fs::readdir_at(dir_of(dir)?, name, index, name_out).map_err(errno_of_fs)
-}
-
-/// [`fs::mkdir_at`] for a directory word.
-pub fn mkdir_at(dir: u32, name: &[u8]) -> Result<(), Status> {
-    fs::mkdir_at(dir_of(dir)?, name).map_err(errno_of_fs)
-}
-
-/// [`fs::unlink_at`] for a directory word.
-pub fn unlink_at(dir: u32, name: &[u8]) -> Result<(), Status> {
-    fs::unlink_at(dir_of(dir)?, name).map_err(errno_of_fs)
-}
-
-/// [`fs::rmdir_at`] for a directory word.
-pub fn rmdir_at(dir: u32, name: &[u8]) -> Result<(), Status> {
-    fs::rmdir_at(dir_of(dir)?, name).map_err(errno_of_fs)
-}
-
-/// [`fs::rename_at`] for a directory word.
-pub fn rename_at(dir: u32, from: &[u8], to: &[u8]) -> Result<(), Status> {
-    fs::rename_at(dir_of(dir)?, from, to).map_err(errno_of_fs)
-}
-
-/// [`fs::truncate_at`] for a directory word.
-pub fn truncate_at(dir: u32, name: &[u8], len: u64) -> Result<(), Status> {
-    fs::truncate_at(dir_of(dir)?, name, len).map_err(errno_of_fs)
-}
-
-/// Make the writes through a `Cap<File>` durable (any permission).
-/// `CapStale`/`CapKind` for a bad handle.
-pub fn fsync_typed(cap: u32) -> isize {
-    invoke(cap, invoke_abi::NODE_FSYNC, [0; 4]).0
-}
-
-/// Reposition a `Cap<File>` (`NODE_SEEK`, any permission): the new offset, or
-/// a negative errno.
-pub fn file_seek_typed(cap: u32, offset: i64, whence: u64) -> isize {
-    invoke(cap, invoke_abi::NODE_SEEK, [offset as u64, whence, 0, 0]).0
-}
 
 /// Change the protection of this task's own pages (`DOMAIN_MPROTECT`).
 pub fn mprotect(addr: u64, len: u64, prot: Prot) -> isize {
@@ -1625,12 +1521,6 @@ pub fn mprotect(addr: u64, len: u64, prot: Prot) -> isize {
 pub fn set_clear_tid(addr: u64) -> isize {
     domain_op(invoke_abi::DOMAIN_SET_CLEAR_TID, [addr, 0, 0, 0])
 }
-
-/// [`fs::statfs_at`] for a directory word.
-pub fn statfs_at(dir: u32, name: &[u8], out: &mut [u8]) -> Result<(), Status> {
-    fs::statfs_at(dir_of(dir)?, name, out).map_err(errno_of_fs)
-}
-
 // ---------------------------------------------------------------------------
 //  System info
 // ---------------------------------------------------------------------------

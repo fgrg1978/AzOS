@@ -178,7 +178,7 @@ programs enter at `_azos_entry`, which aligns the stack and calls `_start`.
 | Memory | `shm_create_typed`, `shm_map_typed`, `shm_release_typed`, `shm_acquire_typed` |
 | Capabilities | `cap_info`, `cap_lookup`, `cap_derive`, `endpoint_derive`, `close_typed`; `Cap`, `CapRef`, `CapInfo`, `ty`, `targets` |
 | IPC | `invoke`, `invoke_desc`; the calls through endpoints are the typed `ipc` module's |
-| Files, for the POSIX layers (relibc, the Linux runtime) that hold handles as integers | `beneath_root`, `file_read_typed`, `file_write_typed`, `file_seek_typed`, `stat_at`, `statfs_at`, `readdir_at`, `mkdir_at`, `unlink_at`, `rmdir_at`, `rename_at`, `truncate_at`, `fsync_typed`, `close_typed` (the descriptor numbers are theirs; libsys has none); the console: `console_write`, `print`, `println` |
+| Files, for the POSIX layers (relibc, the Linux runtime) that hold handles as integers: module `libsys::posix` | `beneath_root`, `file_read_typed`, `file_write_typed`, `file_seek_typed`, `stat_at`, `statfs_at`, `readdir_at`, `mkdir_at`, `unlink_at`, `rmdir_at`, `rename_at`, `truncate_at`, `fsync_typed`; `close_typed` stays at the root (the descriptor numbers are theirs; libsys has none); the console: `console_write`, `print`, `println` |
 | Sockets | `socket_typed`, `connect_typed`, `send_typed`, `recv_typed`, `bind_typed`, `listen_typed`, `accept_typed`, `sendto_typed`, `recvfrom_typed`, `mcast_join_typed`, `mcast_leave_typed` |
 | Devices | the typed `device` module (below) |
 | Foreign ABI | `foreign_entry`, `foreign_resume`, `foreign_fork` (for a ring-3 runtime that hosts another system-call ABI) |

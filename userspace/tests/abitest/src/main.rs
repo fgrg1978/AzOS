@@ -943,7 +943,7 @@ fn check_paths_and_nul() {
     );
     expect_eq(
         b"mkdir_at(unterminated) -> EINVAL from libsys",
-        sys::mkdir_at(root_dir(), b"nope").err().map_or(0, |e| e.to_syscall_ret() as isize),
+        sys::posix::mkdir_at(root_dir(), b"nope").err().map_or(0, |e| e.to_syscall_ret() as isize),
         sys::E_INVAL,
     );
 
@@ -2379,7 +2379,7 @@ extern "C" fn t_contend(_z: u64, _stack: u64, _arg: u64) -> ! {
 extern "C" fn t_tables(_z: u64, _stack: u64, _arg: u64) -> ! {
     let mut b = [0u8; 1];
     let h = T_HANDLE.load(AO::Acquire);
-    if sys::file_read_typed(h as u32, &mut b) == 1 {
+    if sys::posix::file_read_typed(h as u32, &mut b) == 1 {
         T_READ_OK.store(1, AO::Release);
     }
     let f = open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
@@ -2588,7 +2588,7 @@ fn check_threads() {
     let opened = T_OPENED.load(AO::Acquire);
     let mut b = [0u8; 1];
     expect_true(b"threads: the creator reads through the thread's handle",
-                opened != 0 && opened != u32::MAX && sys::file_read_typed(opened as u32, &mut b) == 1);
+                opened != 0 && opened != u32::MAX && sys::posix::file_read_typed(opened as u32, &mut b) == 1);
     // 4. The task list shows the thread: a task nobody is the parent of
     // (a thread is nobody's child) that was not there before it was made.
     let mut rows = [(0u32, 0u32, 0u8); 64];
@@ -3010,7 +3010,7 @@ fn check_mmap_prot() {
     expect_eq(b"mprot: PROT_READ memory reads zero", unsafe { core::ptr::read_volatile(ro as *const u8) } as isize, 0);
     let f = open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ);
     let r = if f >= 0 {
-        sys::file_read_typed(f as u32, unsafe { core::slice::from_raw_parts_mut(ro as *mut u8, 4) })
+        sys::posix::file_read_typed(f as u32, unsafe { core::slice::from_raw_parts_mut(ro as *mut u8, 4) })
     } else { 0 };
     if f >= 0 { sys::close_typed(f as u32); }
     expect_true(b"mprot: a read() into PROT_READ memory is refused", f >= 0 && r < 0);
@@ -3827,14 +3827,14 @@ fn check_close_names_one_object() {
         out(b"\n");
         expect_true(b"the two handles differ where the indices collide", sock != file);
         expect_eq(b"close(socket at index n) -> 0", sys::close_typed(sock as u32), 0);
-        let got = sys::file_read_typed(file as u32, &mut buf);
+        let got = sys::posix::file_read_typed(file as u32, &mut buf);
         report(b"the file at index n still reads after close(socket)", got > 0, got);
         expect_eq(b"cap_lookup(File, n) still names the file",
                   sys::cap_lookup(sys::ty::FILE.raw(), n as u32), file);
         expect_eq(b"close(socket) again -> ECAPSTALE (it was the socket that closed)",
                   sys::close_typed(sock as u32), E_CAPSTALE);
         expect_eq(b"write() to a READ-only file handle -> ECAPPERMS",
-                  sys::file_write_typed(file as u32, b"x"), E_CAPPERMS);
+                  sys::posix::file_write_typed(file as u32, b"x"), E_CAPPERMS);
     }
 
     for &(s, _) in socks.iter() {
@@ -3850,7 +3850,7 @@ fn check_close_names_one_object() {
     if file >= 0 {
         expect_eq(b"close(file) -> 0", sys::close_typed(file as u32), 0);
         expect_eq(b"read() after close(file) -> ECAPSTALE",
-                  sys::file_read_typed(file as u32, &mut buf), E_CAPSTALE);
+                  sys::posix::file_read_typed(file as u32, &mut buf), E_CAPSTALE);
     }
 }
 
@@ -3906,10 +3906,10 @@ fn check_kernel_stubs() {
     // here as one): the root is a directory.
     let root = root_dir();
     let stat_rc = |r: &Result<sys::Stat, sys::Status>| match r { Ok(_) => 0, Err(e) => e.to_syscall_ret() as isize };
-    let st = sys::stat_at(root, sys::cstr!(b"."));
+    let st = sys::posix::stat_at(root, sys::cstr!(b"."));
     expect_eq(b"stat_at(root, .) -> 0", stat_rc(&st), 0);
     expect_true(b"stat_at(root, .) is a directory", st.is_ok_and(|s| s.is_dir()));
-    expect_err(b"stat_at(root, no/such) -> negative", stat_rc(&sys::stat_at(root, sys::cstr!(b"no/such"))));
+    expect_err(b"stat_at(root, no/such) -> negative", stat_rc(&sys::posix::stat_at(root, sys::cstr!(b"no/such"))));
 
     // sys_taskinfo is `{ 0 }` too — it reports nothing but is not an error.
     // `taskinfo` was a stub returning 0 with an untouched buffer; it reports

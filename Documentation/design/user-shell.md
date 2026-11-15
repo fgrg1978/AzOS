@@ -241,7 +241,7 @@ and wake, and to give an end up.
   owner's process id so the kernel can open a lock a dying holder owned.
 - A process holds at most eight pipe regions (`MAX_PIPES`). A pipe end in a
   program is a *token*, a `u32` whose kind field is zero so it can never be
-  mistaken for a capability; `file_read_typed`, `file_write_typed` and
+  mistaken for a capability; `posix::file_read_typed`, `posix::file_write_typed` and
   `close_typed` answer for a token, so a program that reads a descriptor needs no
   pipe-specific code.
 

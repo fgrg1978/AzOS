@@ -3471,7 +3471,7 @@ fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
     let _ = ring.push_raw(sys::ring::OP_FILE_READ, 0, [0, 0, 16], 0, 0x0F);
     if kick() { syscalls += 1; }
     match wait_one(&mut syscalls) {
-        Some(c) if c.tag() == 0x0F && c.refused() && cqe_word(&c) as isize == sys::file_read_typed(0, &mut [0u8; 16]) => {
+        Some(c) if c.tag() == 0x0F && c.refused() && cqe_word(&c) as isize == sys::posix::file_read_typed(0, &mut [0u8; 16]) => {
             abi.write(b"[VSBENCH] sqpoll: forged Cap<File> read refused by the poller, rc=");
             put_i(abi, cqe_word(&c));
             abi.write(b" (the syscall's answer)\n");

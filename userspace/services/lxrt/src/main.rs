@@ -149,10 +149,10 @@ impl Native for Sys {
         }
     }
     fn handle_read(&self, h: u32, buf: &mut [u8]) -> i64 {
-        sys::file_read_typed(h, buf) as i64
+        sys::posix::file_read_typed(h, buf) as i64
     }
     fn handle_write(&self, h: u32, buf: &[u8]) -> i64 {
-        sys::file_write_typed(h, buf) as i64
+        sys::posix::file_write_typed(h, buf) as i64
     }
     fn handle_close(&self, h: u32) -> i64 {
         sys::close_typed(h) as i64
@@ -182,12 +182,12 @@ impl Native for Sys {
         sys::pipe::ready(h).map(|r| PipeReady { write_end: r.end == sys::pipe::End::Write, ready: r.ready, hup: r.hup })
     }
     fn stat(&self, path: &[u8]) -> Result<sys::Stat, i64> {
-        let (root, name) = sys::beneath_root(path).map_err(|e| e.to_syscall_ret())?;
-        sys::stat_at(root, name).map_err(|e| e.to_syscall_ret())
+        let (root, name) = sys::posix::beneath_root(path).map_err(|e| e.to_syscall_ret())?;
+        sys::posix::stat_at(root, name).map_err(|e| e.to_syscall_ret())
     }
     fn readdir(&self, dir: &[u8], idx: u32, name: &mut [u8; NAME_BYTES]) -> Result<Option<(u32, bool)>, i64> {
-        let (root, dir) = sys::beneath_root(dir).map_err(|e| e.to_syscall_ret())?;
-        match sys::readdir_at(root, dir, idx, name) {
+        let (root, dir) = sys::posix::beneath_root(dir).map_err(|e| e.to_syscall_ret())?;
+        match sys::posix::readdir_at(root, dir, idx, name) {
             Ok(e) => Ok(e.map(|e| (e.size, e.is_dir))),
             Err(e) => Err(e.to_syscall_ret()),
         }
@@ -240,7 +240,7 @@ impl Native for Sys {
     }
     // x86-64 `arch_prctl(ARCH_SET_FS)`, the only caller: `successor` below.
     fn handle_seek(&self, h: u32, offset: i64, whence: u32) -> i64 {
-        sys::file_seek_typed(h, offset, u64::from(whence)) as i64
+        sys::posix::file_seek_typed(h, offset, u64::from(whence)) as i64
     }
     fn mprotect(&self, addr: u64, len: u64, prot: sys::Prot) -> i64 {
         sys::mprotect(addr, len, prot) as i64

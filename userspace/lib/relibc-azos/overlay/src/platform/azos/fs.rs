@@ -121,7 +121,7 @@ fn resolve(dirfd: c_int, path: &[u8]) -> Result<Vec<u8>> {
 /// The task's root `Cap<Dir>` and the name of the absolute, NUL-terminated
 /// `abs` beneath it.
 fn beneath_root(abs: &[u8]) -> Result<(u32, &[u8])> {
-    azos_libsys::beneath_root(abs).map_err(|e| errno_of(e.to_syscall_ret() as isize))
+    azos_libsys::posix::beneath_root(abs).map_err(|e| errno_of(e.to_syscall_ret() as isize))
 }
 
 /// A native refusal as relibc's errno.
@@ -134,7 +134,7 @@ type Native = azos_abi::fs::Stat;
 
 fn native_stat(path: &[u8]) -> Result<Native> {
     let (root, name) = beneath_root(path)?;
-    azos_libsys::stat_at(root, name).map_err(|e| errno_of(e.to_syscall_ret() as isize))
+    azos_libsys::posix::stat_at(root, name).map_err(|e| errno_of(e.to_syscall_ret() as isize))
 }
 
 fn is_dir(n: &Native) -> bool {
@@ -276,7 +276,7 @@ pub(crate) fn read(fd: c_int, buf: &mut [u8]) -> Result<usize> {
         Kind::Console if f.handle == STDIN_STREAM => {
             check(azos_libsys::console_wait(n, azos_libsys::CONSOLE_WAIT_FOREVER))
         }
-        Kind::File => read_check(azos_libsys::file_read_typed(f.handle, n)),
+        Kind::File => read_check(azos_libsys::posix::file_read_typed(f.handle, n)),
         Kind::Pipe if f.nonblocking() => io_check(azos_libsys::pipe::try_read(f.handle, n)),
         Kind::Pipe => io_check(azos_libsys::pipe::read(f.handle, n)),
         Kind::Dir => Err(Errno(EISDIR)),
@@ -294,7 +294,7 @@ pub(crate) fn write(fd: c_int, buf: &[u8]) -> Result<usize> {
         let chunk = &buf[done..buf.len().min(done + CHUNK)];
         let r = match f.kind {
             Kind::Console if f.handle != STDIN_STREAM => check(azos_libsys::console_write(f.handle as u64, chunk)),
-            Kind::File => check(azos_libsys::file_write_typed(f.handle, chunk)),
+            Kind::File => check(azos_libsys::posix::file_write_typed(f.handle, chunk)),
             Kind::Pipe if f.nonblocking() => io_check(azos_libsys::pipe::try_write(f.handle, chunk)),
             Kind::Pipe => io_check(azos_libsys::pipe::write(f.handle, chunk)),
             Kind::Dir => return Err(Errno(EISDIR)),
@@ -359,7 +359,7 @@ pub(crate) fn lseek(fd: c_int, _offset: off_t, _whence: c_int) -> Result<off_t> 
 pub(crate) fn fsync(fd: c_int) -> Result<()> {
     let f = fdtab::get(fd)?;
     match f.kind {
-        Kind::File => check(azos_libsys::fsync_typed(f.handle)).map(|_| ()),
+        Kind::File => check(azos_libsys::posix::fsync_typed(f.handle)).map(|_| ()),
         _ => Err(Errno(EINVAL)),
     }
 }
@@ -387,7 +387,7 @@ pub(crate) fn fpath(fd: c_int, out: &mut [u8]) -> Result<usize> {
 pub(crate) fn mkdirat(dirfd: c_int, path: CStr) -> Result<()> {
     let abs = resolve(dirfd, path.to_bytes())?;
     let (root, name) = beneath_root(&abs)?;
-    native(azos_libsys::mkdir_at(root, name))
+    native(azos_libsys::posix::mkdir_at(root, name))
 }
 
 pub(crate) fn unlinkat(dirfd: c_int, path: CStr, flags: c_int) -> Result<()> {
@@ -398,13 +398,13 @@ pub(crate) fn unlinkat(dirfd: c_int, path: CStr, flags: c_int) -> Result<()> {
             return Err(Errno(ENOTDIR));
         }
         let (root, name) = beneath_root(&abs)?;
-        native(azos_libsys::rmdir_at(root, name))
+        native(azos_libsys::posix::rmdir_at(root, name))
     } else if dir {
         // The native unlink takes a directory away too; POSIX unlink does not.
         Err(Errno(EISDIR))
     } else {
         let (root, name) = beneath_root(&abs)?;
-        native(azos_libsys::unlink_at(root, name))
+        native(azos_libsys::posix::unlink_at(root, name))
     }
 }
 
@@ -413,7 +413,7 @@ pub(crate) fn renameat(old_dir: c_int, old: CStr, new_dir: c_int, new: CStr) -> 
     let to = resolve(new_dir, new.to_bytes())?;
     let (root, from) = beneath_root(&from)?;
     let (_, to) = beneath_root(&to)?;
-    native(azos_libsys::rename_at(root, from, to))
+    native(azos_libsys::posix::rename_at(root, from, to))
 }
 
 /// The native statfs takes a path and a file handle has no such op (relibc's
@@ -445,7 +445,7 @@ fn snapshot(abs: &[u8]) -> Box<[DirEntry]> {
     let Ok((root, dir)) = beneath_root(abs) else { return entries.into() };
     let mut name = [0u8; azos_libsys::READDIR_NAME_BYTES];
     let mut index = 0u32;
-    while let Ok(Some(e)) = azos_libsys::readdir_at(root, dir, index, &mut name) {
+    while let Ok(Some(e)) = azos_libsys::posix::readdir_at(root, dir, index, &mut name) {
         index += 1;
         if e.cut {
             continue;

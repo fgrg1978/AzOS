@@ -154,7 +154,7 @@ impl Abi for AzosAbi {
         let h = open_root(b"/fat/VSBLANES.TXT\0", sys::OpenFlags::READ);
         if h < 0 { return super::bench_core::Lanes::all(); }
         let mut buf = [0u8; super::bench_core::LANES_MAX];
-        let n = sys::file_read_typed(h as u32, &mut buf);
+        let n = sys::posix::file_read_typed(h as u32, &mut buf);
         let _ = sys::close_typed(h as u32);
         if n <= 0 { return super::bench_core::Lanes::all(); }
         super::bench_core::Lanes::from_bytes(&buf[..n as usize])
@@ -421,7 +421,7 @@ impl Shell for AzosAbi {
         if h < 0 {
             return Err(h as i64);
         }
-        let n = sys::file_read_typed(h as u32, buf);
+        let n = sys::posix::file_read_typed(h as u32, buf);
         let _ = sys::close_typed(h as u32);
         if n != buf.len() as isize {
             return Err(n as i64);
@@ -454,7 +454,7 @@ impl Shell for AzosAbi {
         if h < 0 {
             return Err(h as i64);
         }
-        let n = sys::file_write_typed(h as u32, &[0x5Au8; 64]);
+        let n = sys::posix::file_write_typed(h as u32, &[0x5Au8; 64]);
         let _ = sys::close_typed(h as u32);
         if n != 64 {
             return Err(n as i64);
@@ -469,8 +469,8 @@ impl Shell for AzosAbi {
         if h < 0 {
             return Err(h as i64);
         }
-        let n = sys::file_write_typed(h as u32, data);
-        let s = if fsync { sys::fsync_typed(h as u32) } else { 0 };
+        let n = sys::posix::file_write_typed(h as u32, data);
+        let s = if fsync { sys::posix::fsync_typed(h as u32) } else { 0 };
         let c = sys::close_typed(h as u32);
         if n != data.len() as isize { return Err(n as i64); }
         if s != 0 { return Err(s as i64); }
@@ -483,7 +483,7 @@ impl Shell for AzosAbi {
         if h < 0 {
             return Err(h as i64);
         }
-        let n = sys::file_read_typed(h as u32, buf);
+        let n = sys::posix::file_read_typed(h as u32, buf);
         let _ = sys::close_typed(h as u32);
         if n != buf.len() as isize {
             return Err(n as i64);
@@ -506,7 +506,7 @@ impl super::bench_core::Uaccess for AzosAbi {
         sys::futex_wait(w, wrong, 0) as i64
     }
 
-    /// `NODE_STATAT` beneath the root directory, straight: `sys::stat_at`
+    /// `NODE_STATAT` beneath the root directory, straight: `sys::posix::stat_at`
     /// first scans the name for its NUL in ring 3, which the Linux side
     /// (`newfstatat(AT_FDCWD, ..)`) does not do. The kernel copies the whole
     /// name before it resolves it.
@@ -528,7 +528,7 @@ impl super::bench_core::Uaccess for AzosAbi {
         let chunk = [0x5Au8; UA_CALL_MAX];
         let mut done = 0;
         while done < super::bench_core::UA_FILE_BYTES {
-            let n = sys::file_write_typed(h as u32, &chunk);
+            let n = sys::posix::file_write_typed(h as u32, &chunk);
             if n != UA_CALL_MAX as isize {
                 let _ = sys::close_typed(h as u32);
                 return Err(n as i64);
@@ -546,7 +546,7 @@ impl super::bench_core::Uaccess for AzosAbi {
         }
         let mut done = 0;
         while done < buf.len() {
-            let n = sys::file_read_typed(h as u32, &mut buf[done..]);
+            let n = sys::posix::file_read_typed(h as u32, &mut buf[done..]);
             if n <= 0 {
                 let _ = sys::close_typed(h as u32);
                 return Err(if n < 0 { n as i64 } else { -(sys::Status::Io as i64) });
@@ -694,7 +694,7 @@ impl Net for AzosAbi {
         let h = open_root(b"/fat/VSBTCP.TXT\0", sys::OpenFlags::READ);
         if h < 0 { return None; }
         let mut buf = [0u8; 8];
-        let n = sys::file_read_typed(h as u32, &mut buf);
+        let n = sys::posix::file_read_typed(h as u32, &mut buf);
         let _ = sys::close_typed(h as u32);
         if n <= 0 { return None; }
         super::bench_core::parse_port(&buf[..n as usize])
