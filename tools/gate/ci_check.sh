@@ -13652,6 +13652,15 @@ host_job host_canary_row "gpio: badge controller canary (devif)" devif-tests bad
 host_job host_canary_row "call task: an idle park on a value of its own time canary (devif)" devif-tests call-slot-park-canary every_park_is_on_the_one_reason_a_wake_names
 host_job host_canary_row "call task: a joiner of a posted call does not wake the task canary" devif-tests call-slot-joiner-canary a_client_that_joins_a_posted_call_wakes_the_task
 host_job host_canary_row "call task: a wake after the commit names another park canary (sched-wake)" sched-wake-tests call-slot-park-canary a_wake_after_the_commit_finds_the_task_parked_on_the_reason_it_names
+# A kernel call task's wait for a ring-3 server ends at the call's deadline: the
+# wait that never ends keeps the slot busy; a reply that lands as the timer fires
+# is collected, not lost; the withdrawn call's late reply is dropped; a reply
+# wakes a caller that sleeps on its deadline.
+host_job host_canary_row "call task: a wait that never ends at the deadline canary (devif)" devif-tests call-wait-untimed-canary a_hung_server_frees_slot
+host_job host_canary_row "call task: a wait that never ends at the deadline canary (step)" devif-tests call-wait-untimed-canary a_wait_ends_at_deadline
+host_job host_canary_row "call task: a timed-out wait loses an answer that published first canary" ipc-fast-tests call-abandon-answered-canary a_first_answer_beats_timeout
+host_job host_canary_row "call task: a withdrawn call a server holds keeps its record canary" ipc-fast-tests call-abandon-keeps-served-canary a_late_reply_is_dropped
+host_job host_canary_row "call task: a reply does not wake a caller bounded by a timer canary (sched-wake)" sched-wake-tests call-timed-wake-canary a_reply_wakes_timed_caller
 host_job host_canary_row "gpio: badge controller canary (endpoint)" syscall-tests gpio-badge-canary a_capability_on_controller_1_never_reaches_controller_0
 # The GPIO controller registry: a freed number goes to another device; an
 # unbind does not wait for the op inside the controller; a controller that is

@@ -16,6 +16,7 @@ azos_ina219 = { path = "../../../crates/drivers/ina219" }
 
 [features]
 call-slot-park-canary = ["azos_devif/call-slot-park-canary"]
+call-wait-untimed-canary = ["azos_devif/call-wait-untimed-canary"]
 call-deadline-canary = ["azos_devif/call-deadline-canary"]
 call-slot-joiner-canary = ["azos_devif/call-slot-joiner-canary"]
 call-slot-share-lends-canary = ["azos_devif/call-slot-share-lends-canary"]

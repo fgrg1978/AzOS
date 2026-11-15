@@ -44,6 +44,27 @@ pub fn carried_deadline_ns(own_ns: u64, until: u64, freq: u64) -> u64 {
     azos_abi::time::ticks_to_ns(until, freq).max(1)
 }
 
+/// What the task that called a ring-3 server does at a wake with no answer yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TimedWait {
+    /// Back to sleep: the call's deadline is ahead.
+    Sleep,
+    /// The deadline passed: the call is withdrawn unless an answer published
+    /// first (`azos_ipc::ep_queue::abandon_unanswered`), and the task is free.
+    Settle,
+}
+
+/// The step of a wait bounded by the call's deadline `until`, in timer ticks,
+/// read at `now`. Gate canary `call-wait-untimed-canary` (never in a build): the
+/// wait is never bounded, so a hung server keeps the task inside its call.
+pub fn timed_wait_step(now: u64, until: u64) -> TimedWait {
+    if now >= until && !cfg!(feature = "call-wait-untimed-canary") {
+        TimedWait::Settle
+    } else {
+        TimedWait::Sleep
+    }
+}
+
 /// The call a client posted, or joined.
 #[derive(Clone, Copy)]
 pub struct Posted {

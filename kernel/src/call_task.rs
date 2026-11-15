@@ -39,6 +39,15 @@ pub(crate) struct CallTask<const W: usize, const SHARE: bool, const LENDS: bool>
     tid: AtomicU32,
 }
 
+/// The call's own deadline, which its wait ends at (`azos_syscall::kcall`), as
+/// the error a client that waits past it gets.
+fn deadline_error(e: IdlError) -> IdlError {
+    match e {
+        IdlError::Transport(c) if c as i64 == azos_abi::error::Status::Deadline.to_syscall_ret() => IdlError::DeadlineExpired,
+        e => e,
+    }
+}
+
 fn wake(tid: u32, deadline: u64) {
     if tid != 0 {
         let _ = azos_sched::scheduler::wake_task_by_tid(tid, &|r| matches!(r, WaitReason::Timer(d) if *d == deadline));
@@ -89,7 +98,7 @@ impl<const W: usize, const SHARE: bool, const LENDS: bool> CallTask<W, SHARE, LE
             };
             let mut msg = job.msg;
             msg.deadline = carried_deadline_ns(msg.deadline, job.until, azos_drv_sys::timebase::freq());
-            let res = (this.run)(job.node, &mut msg);
+            let res = (this.run)(job.node, &mut msg).map_err(deadline_error);
             let woken = this.slot.lock().finish(job.seq, &msg, res);
             let me = azos_sched::current_task_tid();
             for &h in woken.close.as_slice() {

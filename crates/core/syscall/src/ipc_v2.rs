@@ -215,6 +215,19 @@ const ADMISSION: i64 = Status::Admission.to_syscall_ret();
 /// replies, and must not hold a spinlock while it does
 /// (`crate::kcall::call` checks that before it gets here).
 pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
+    call_v2_in::<false>(ep_raw, d, out)
+}
+
+/// [`call_v2`] for the kernel's own caller (`crate::kcall::call`), which bounds
+/// its wait by the call's deadline: past it the call is withdrawn and the answer
+/// is `Deadline`. The syscall's body is the other instance, so its code is the
+/// one without the timer.
+pub(crate) fn call_v2_timed(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
+    call_v2_in::<true>(ep_raw, d, out)
+}
+
+#[inline(always)]
+fn call_v2_in<const TIMED: bool>(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
     let (caller_idx, caller_tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
     // A deadline already past (or a clock this kernel does not serve), or a
     // capability entry born expired, is refused before anything moves or is
@@ -286,7 +299,7 @@ pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
     if let Some(key) = azos_ipc::endpoint::host_key(dest.owner) {
         return call_kernel_hosted(key, caller_tid, ep_raw, d, eff, label, nx, out);
     }
-    call_task_served(caller_idx, caller_tid, dest, &xs[..nx], badge, label, d, eff, out)
+    call_task_served::<TIMED>(caller_idx, caller_tid, dest, &xs[..nx], badge, label, d, eff, out)
 }
 
 /// The kernel's own call to the task-served endpoint `r` (a packed
@@ -341,7 +354,7 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
         }
     }
     let label = azos_ipc::endpoint::label::outgoing(caller_tid, d.label);
-    call_task_served(caller_idx, caller_tid, dest, &[], 0, label, d, eff, out)
+    call_task_served::<true>(caller_idx, caller_tid, dest, &[], 0, label, d, eff, out)
 }
 
 /// May the kernel make a call by name while containment is `contained`? Only
@@ -364,7 +377,7 @@ pub fn canary_contain_skip() {
 /// call carries: the caller's own, or the ceiling it inherits
 /// ([`chain_deadline`]).
 #[allow(clippy::too_many_arguments)]
-fn call_task_served(
+fn call_task_served<const TIMED: bool>(
     caller_idx: usize, caller_tid: u32, dest: azos_ipc::endpoint::Dest, xs: &[CapXfer], badge: u32, label: u32,
     d: &MsgDesc, eff: u64, out: &mut MsgDesc,
 ) -> i64 {
@@ -422,11 +435,25 @@ fn call_task_served(
     let mut answer: Option<[u64; WORDS]> = None;
     let mut result = REFUSED;
     let mut completed = false;
+    // A kernel caller with a deadline sleeps on a timer, which the reply ends
+    // as it ends the untimed wait (`azos_sched::wait::client_waits_on`); the
+    // syscall's instance has none of this.
+    let until = (TIMED && eff != 0 && d.clock_id == 0)
+        .then(|| azos_abi::time::ns_to_ticks_ceil(eff, azos_drv_sys::timebase::TIMER_FREQ));
+    let mut timed_out = false;
     for turn in 0..azos_limits::IPC_CALL_WAKE_RETRIES as u32 {
-        if turn == 0 {
-            azos_sched::scheduler::fast_ipc_call_handoff(server, handle);
-        } else {
-            azos_sched::task_block_unless_killed(azos_sched::WaitReason::FastIpcClient(handle));
+        match until {
+            // Not the direct hand-off: a timer sleeper is armed by the ordinary block.
+            Some(t) => {
+                if turn == 0 {
+                    azos_sched::wait::wake_fast_ipc_server(server);
+                }
+                if turn == 0 || !timed_expired(t) {
+                    azos_sched::task_block_unless_killed(azos_sched::WaitReason::Timer(t));
+                }
+            }
+            None if turn == 0 => azos_sched::scheduler::fast_ipc_call_handoff(server, handle),
+            None => azos_sched::task_block_unless_killed(azos_sched::WaitReason::FastIpcClient(handle)),
         }
         match fastcall::collect(handle, caller_tid) {
             Collected::Reply(w) => {
@@ -448,10 +475,28 @@ fn call_task_served(
                 break;
             }
             Collected::Nothing => match fastcall::wait_state(handle, caller_tid) {
-                azos_ipc::FastIpcWait::Waiting | azos_ipc::FastIpcWait::Ready => continue,
+                azos_ipc::FastIpcWait::Waiting | azos_ipc::FastIpcWait::Ready => {
+                    if until.is_some_and(timed_expired) {
+                        match fastcall::abandon_unanswered(handle, caller_tid) {
+                            // The reply published first: the next turn collects it.
+                            fastcall::Settled::Answered => continue,
+                            fastcall::Settled::Abandoned(a) => {
+                                if a.was_queued {
+                                    give_back(server, caller_tid, &xs[..nx], got);
+                                }
+                                timed_out = true;
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 azos_ipc::FastIpcWait::Gone => break,
             },
         }
+    }
+    if timed_out {
+        return Status::Deadline.to_syscall_ret();
     }
     if let Some(w) = answer {
         *out = match fastcall::take_reply(caller_idx, handle) {
@@ -472,6 +517,13 @@ fn call_task_served(
         }
     }
     result
+}
+
+/// Has the clock reached `until`, the tick a timed wait ends at
+/// (`azos_devif::call_slot::timed_wait_step`)?
+#[inline(always)]
+fn timed_expired(until: u64) -> bool {
+    azos_devif::call_slot::timed_wait_step(azos_drv_sys::timebase::now(), until) == azos_devif::call_slot::TimedWait::Settle
 }
 
 /// The deadline the call `caller_tid` (slot `caller_idx`) makes at `now` to the

@@ -4,7 +4,7 @@
 //! who joins it, what an abandoned call leaves behind, and how long an idle
 //! task may sleep through a wake that came too early.
 
-use azos_devif::call_slot::{carried_deadline_ns, composes, park_reason, CallSlot, Poll, BUSY};
+use azos_devif::call_slot::{carried_deadline_ns, composes, park_reason, timed_wait_step, CallSlot, Poll, TimedWait, BUSY};
 use azos_idl::{IdlError, MsgDesc};
 
 fn req(word: u64) -> MsgDesc {
@@ -210,4 +210,40 @@ fn a_call_task_stuck_past_the_deadline_still_lets_closes_go() {
         full.finish(t.seq, &answer_with_caps(&h), Ok(()));
         assert_eq!(full.leave(p.waiter).as_slice(), &h, "none lost, none left to a queue");
     }
+}
+
+/// The tick the call task's wait for a server ends at: the first tick whose
+/// step is `Settle`, within `limit`.
+fn settles_at(until: u64, limit: u64) -> Option<u64> {
+    (0..limit).find(|&now| timed_wait_step(now, until) == TimedWait::Settle)
+}
+
+/// **The wait ends at the deadline the call carries.**
+///
+/// **Canary.** `call-wait-untimed-canary`: it never does.
+#[test]
+fn a_wait_ends_at_deadline() {
+    assert_eq!(timed_wait_step(99, 100), TimedWait::Sleep);
+    assert_eq!(timed_wait_step(100, 100), TimedWait::Settle);
+    assert_eq!(timed_wait_step(101, 100), TimedWait::Settle);
+}
+
+/// **A server that is alive and never answers frees the slot at the deadline,
+/// and the next call is served:** the call task leaves the call when its wait
+/// ends, so the slot's job is finished then, not when the server answers.
+///
+/// **Canary.** `call-wait-untimed-canary`.
+#[test]
+fn a_hung_server_frees_slot() {
+    let mut s = CallSlot::<2, false, false>::new();
+    let first = s.post(1, 100, None, &req(1)).unwrap();
+    let t = s.take().unwrap();
+    let freed_at = settles_at(t.until, 1_000).expect("the wait never ends: the slot stays busy and every later call is Busy");
+    assert_eq!(freed_at, 100);
+    assert!(matches!(s.poll(first.waiter, freed_at).0, Poll::Expired));
+    let woken = s.finish(t.seq, &req(1), Err(IdlError::DeadlineExpired));
+    assert!(woken.orphan && woken.close.as_slice().is_empty());
+    s.post(2, 300, None, &req(2)).expect("the slot is free for the next call");
+    let next = s.take().unwrap();
+    assert_eq!(next.msg.words[0], 2, "the next call is the one served");
 }
