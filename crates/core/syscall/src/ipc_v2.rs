@@ -709,7 +709,7 @@ pub fn sys_ipc_accept_v2(msg_ptr: u64, flags: u64) -> i64 {
     if check(declared, MSG_MAJOR, MSG_MIN_MINOR, MSG_MIN_SIZE).is_err() {
         return einval();
     }
-    if !write_desc(msg_ptr, &MsgDesc::default(), declared) {
+    if !write_desc(msg_ptr, &MsgDesc { version: declared, ..MsgDesc::default() }, declared) {
         return efault();
     }
     let (idx, tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
