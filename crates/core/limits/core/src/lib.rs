@@ -4,5 +4,4 @@
 
 include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 
-#[path = "../../src/nospec.rs"]
 pub mod nospec;

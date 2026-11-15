@@ -45,7 +45,16 @@ crates/core/irq	0	0	0	0	1	0
 crates/core/ktest	3	0	0	0	0	66
 crates/core/libsys	125	16	2	0	0	94
 crates/core/libsys-macros	0	0	0	0	1	-
-crates/core/limits	4	0	0	0	0	10
+crates/core/limits	0	0	0	0	1	0
+crates/core/limits/core	4	0	0	0	0	95
+crates/core/limits/drivers	0	0	0	0	1	0
+crates/core/limits/drivers-sys	0	0	0	0	1	0
+crates/core/limits/io	0	0	0	0	1	0
+crates/core/limits/net	0	0	0	0	1	0
+crates/core/limits/netdev	0	0	0	0	1	0
+crates/core/limits/robot	0	0	0	0	1	0
+crates/core/limits/storage	0	0	0	0	1	0
+crates/core/limits/sys	0	0	0	0	1	0
 crates/core/linux-abi	0	0	0	0	1	0
 crates/core/lx-loader	0	0	0	0	1	-
 crates/core/mm	324	50	13	0	0	82

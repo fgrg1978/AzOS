@@ -34,6 +34,7 @@
 //! `crates/core/limits/build.rs` does not (yet) refuse an unimported symbol.
 
 #![no_std]
+#![forbid(unsafe_code)]
 // reason: generated; every Kconfig symbol is a const here, and each consumer
 // crate imports the ones it reads.
 #![allow(unused)]
