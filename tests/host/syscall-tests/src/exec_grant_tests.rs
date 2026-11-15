@@ -9,7 +9,7 @@
 use super::harness::serial;
 use crate::exec_grant::{decide, floor_check, held_grant, launch_grant, record, Basis, Refused, Site, SKIP_CHECK};
 use azos_abi::error::Status;
-use azos_ipc::cap::targets;
+use azos_caps::cap::targets;
 use azos_abi::cap::CapPerms;
 use azos_decision::{Rule, Verdict};
 use azos_caps::seccomp::{package_profile, register_package_images, PackageImage};
@@ -142,11 +142,11 @@ fn a_spawn_names_its_grant() {
     let stale = Status::CapStale.to_syscall_ret();
     assert_eq!(launch_grant(tid, 0), Err(stale), "no handle");
     assert_eq!(launch_grant(tid, h | 1 << 32), Err(stale), "a word past 32 bits");
-    let other = azos_ipc::cap_store::grant::<targets::Port>(tid, CapPerms::READ, 1).unwrap().raw().as_raw() as u64;
+    let other = azos_caps::cap_store::grant::<targets::Port>(tid, CapPerms::READ, 1).unwrap().raw().as_raw() as u64;
     assert_eq!(launch_grant(tid, other), Err(Status::CapKind.to_syscall_ret()), "another kind");
-    let unrighted = azos_ipc::cap_store::grant::<targets::Launch>(tid, CapPerms::READ, 0).unwrap().raw().as_raw() as u64;
+    let unrighted = azos_caps::cap_store::grant::<targets::Launch>(tid, CapPerms::READ, 0).unwrap().raw().as_raw() as u64;
     assert_eq!(launch_grant(tid, unrighted), Err(Status::CapPerms.to_syscall_ret()), "no EXEC");
-    azos_ipc::cap_store::with_table(tid, |t| t.delete_where(|_, _| true));
+    azos_caps::cap_store::with_table(tid, |t| t.delete_where(|_, _| true));
     assert_eq!(launch_grant(tid, h), Err(stale), "a handle the task no longer holds");
     assert_eq!(launch_grant(caller_in(50), h), Err(stale), "another task's handle");
 }

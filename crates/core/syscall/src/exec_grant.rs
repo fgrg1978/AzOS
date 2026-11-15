@@ -7,7 +7,7 @@
 //! whether the caller holds `EXEC` on a launch grant (`ty::LAUNCH`) for that
 //! image, or for the signed package that carries it. The path the caller typed
 //! is never consulted. Every answer, admitted or refused, is one
-//! to load to an image (`azos_sched::seccomp::image_for_digest`) and ask here
+//! to load to an image (`azos_caps::seccomp::image_for_digest`) and ask here
 //! whether the launch grant (`ty::LAUNCH`, `EXEC`) the exec names covers that
 //! image, or the signed package that carries it. The native caller names it by
 //! handle ([`launch_grant`]); the Linux `execve`, whose ABI has no handle, by
@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::invoke::CLASS_CTL;
 use azos_decision::{Rule, Verdict};
-use azos_ipc::cap::{targets, Cap, CapError};
+use azos_caps::cap::{targets, Cap, CapError};
 
 use crate::invoke::{class_op, errno_cap};
 
@@ -116,7 +116,7 @@ pub fn launch_grant(tid: u32, raw: u64) -> Result<u32, i64> {
     let r = match u32::try_from(raw) {
         Ok(w) => {
             let cap: Cap<targets::Launch> = Cap::from_raw(CapHandle::from_raw(w));
-            azos_ipc::cap_store::read_table(tid, |t| t.get_op(cap, CapPerms::EXEC, class_op(ty::LAUNCH, CLASS_CTL)))
+            azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, CapPerms::EXEC, class_op(ty::LAUNCH, CLASS_CTL)))
                 .unwrap_or(Err(CapError::Stale))
         }
         Err(_) => Err(CapError::Stale),
@@ -133,7 +133,7 @@ pub fn launch_grant(tid: u32, raw: u64) -> Result<u32, i64> {
 pub fn held_grant(tid: u32, image: &str, digest: &[u8; 32]) -> Option<u32> {
     let on_image = azos_ipc::launch_cap::launch_resource_of(image.as_bytes()).filter(|&r| holds(tid, r));
     on_image.or_else(|| {
-        azos_sched::seccomp::package_of_digest(digest)
+        azos_caps::seccomp::package_of_digest(digest)
             .and_then(|id| azos_ipc::launch_cap::package_resource_of(&id))
             .filter(|&r| holds(tid, r))
     })
