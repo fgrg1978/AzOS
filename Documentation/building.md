@@ -80,7 +80,7 @@ tools/lib/out_dir.py` prints it; the `AZOS_OUT` environment variable overrides i
 | Path | Holds |
 |---|---|
 | `$AZOS_OUT/build/` | Generated configs, hash tables, ELFs, disk images, kernel images |
-| `$AZOS_OUT/target/` | The cargo target directory of the root workspace (`CARGO_TARGET_DIR`) |
+| `$AZOS_OUT/target/` | The cargo target directory of the root workspace (`CARGO_TARGET_DIR`); `make check` uses `target/check-<preset>/`, one per preset, so the cells do not rebuild each other |
 | `$AZOS_OUT/tgt/user-<isa>/` | The one cargo target directory of every ring-3 image of that ISA (`user-aarch64` carries the granule suffix, `-16k`, `-64k`): `core`, `alloc` and the shared crates are built once per ISA and profile, and each ELF is at `<triple>/release/<bin>` |
 | `$AZOS_OUT/tgt/<dir>/` | The cargo target directory of the standalone crate at `<dir>` (every suite under `tests/host/`) |
 
