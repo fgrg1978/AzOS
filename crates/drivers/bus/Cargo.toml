@@ -19,8 +19,8 @@ i2c-dw = []
 # Kconfig SPI_PL022 / SPI_DESIGNWARE: the ARM PL022 and the DesignWare APB
 # SSI SPI masters the hardware bus binds (src/spi_pl022.rs, src/spi_dw.rs)
 # instead of the simulation (src/spi.rs).
-spi-pl022 = ["dep:azos_drvkit"]
-spi-dw = ["dep:azos_drvkit"]
+spi-pl022 = []
+spi-dw = []
 # Kconfig SPI_CLOCK_FLOOR: a clock floor and bounded holds of the SPI
 # controller's lock (src/spi_ctl.rs, src/spi.rs).
 spi-clock-floor = []
@@ -81,4 +81,3 @@ azos_drv_api  = { workspace = true }
 azos_drv_base = { workspace = true }
 azos_drv_sys  = { workspace = true }
 azos_hwbus    = { workspace = true }
-azos_drvkit   = { workspace = true, optional = true, features = ["window"] }
