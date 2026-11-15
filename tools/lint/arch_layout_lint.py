@@ -54,7 +54,7 @@ REQUIRED = {
     "arch": (
         "api_impl", "cache", "cpu", "ext", "firmware", "fork_regs", "fp", "irq",
         "lat_hook", "mmu", "platform_impl", "pmu", "seed", "smp", "spin", "timer", "tlb",
-        "trap",
+        "trap", "user_fp",
     ),
     "entry": (
         "arch_entry", "asm", "board_map", "boot_hooks", "ext", "fp", "irq", "resume",
@@ -83,7 +83,7 @@ ALLOW_MISSING = {
     ("entry", "x86_64", "board_map"):
         "the memory map comes from Limine (entry/x86_64/ext/limine.rs) and ACPI, not a board table",
     ("entry", "riscv64", "fp"):
-        "the FP state is saved by arch-riscv64 fp and context_switch.S, no entry hook",
+        "the F/D state is moved by azos_sched::fp over arch-riscv64 user_fp from set_current_task, no entry hook",
 }
 
 # (group, isa, module) -> why a module outside REQUIRED sits outside ext/.
