@@ -1793,6 +1793,8 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         )
             .expect("default_minimal_topology: TOOLBOX.ELF push failed");
         topo.set_last_task_mem_pages(TOOLBOX_MEM_PAGES);
+        // The shell's `jail` lends it a directory to work beneath.
+        topo.set_last_task_receives_dir(azos_limits::FS_SUBDIR_CAPS);
         // The `vm` command (Kconfig HV) launches a guest through the monitor's
         // `VmCtl`: the row imports `vmctl`, and the name server lends the call
         // right on `endpoint.vmctl`. Not under `CONSOLE_LOCKDOWN`, which withholds
@@ -1815,6 +1817,8 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         )
             .expect("default_minimal_topology: COREUTIL.ELF push failed");
         topo.set_last_task_mem_pages(COREUTIL_MEM_PAGES);
+        // The shell's `jail` lends it a directory to work beneath.
+        topo.set_last_task_receives_dir(azos_limits::FS_SUBDIR_CAPS);
         topo.set_last_task_instances(COREUTIL_INSTANCES);
     }
     // The first privileged family: `POWER.ELF` (`power suspend`,

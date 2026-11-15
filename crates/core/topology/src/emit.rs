@@ -201,6 +201,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
             }
             writeln!(out, "]")?;
         }
+        if t.receives_dir { writeln!(out, "receives_dir = true")?; }
         let exports = topo.exports_of(t);
         if !exports.is_empty() {
             write!(out, "export = [")?;
@@ -486,6 +487,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if x.auditor != y.auditor { return Some("task auditor"); }
         if topo_imports_differ(a, b, x, y) { return Some("task imports"); }
         if topo_receives_differ(a, b, x, y) { return Some("task receives"); }
+        if x.receives_dir != y.receives_dir { return Some("task receives_dir"); }
         if topo_exports_differ(a, b, x, y) { return Some("task exports"); }
         let (cx, cy) = (a.caps_of(x), b.caps_of(y));
         if cx.len() != cy.len() { return Some("task grant count"); }

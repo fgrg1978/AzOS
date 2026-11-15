@@ -20,9 +20,12 @@ description = "Host-side tests for the W2 topology parser and the P1 topology->c
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 
 [features]
+# Host canary (tests/host/topology-tests): `receives_dir` never reaches the row.
+receives-dir-skipped-canary = ["azos_topology/receives-dir-skipped-canary"]
 # Declared for the pulled file_cap.rs (`trees_covering_for_write`); its canary runs in syscall-tests.
 reserved-subtree-canary = []
 minted-pkg-write-canary = []
+minted-tree-never-freed-canary = []
 subtree-root-warrant-canary = []
 # The pulled mmio_cap.rs's canary: a writable window on a bus master is granted
 # whatever the policy (`a_writable_window_on_a_bus_master_needs_the_policy` goes red).

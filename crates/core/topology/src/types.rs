@@ -479,6 +479,11 @@ pub struct TaskSpec<'a> {
     /// capability the row does not name is refused. 0 unless the row declares
     /// them.
     pub receives_count: u32,
+    /// `receives_dir = true` in the row (CAPS.TOML format 9.1): the row may be
+    /// lent a directory (`Role::Dir`, Kconfig `FS_SUBDIR_CAPS`) by its
+    /// spawner. **A flag is never authority**: the directory is the one its
+    /// spawner minted and chose. A lend to a row without it is refused.
+    pub receives_dir: bool,
     /// `place`, `stateless` and `call_budget_us` in the row (CAPS.TOML format
     /// 6): the host the driver starts in, whether it may move between hosts
     /// at run time and the call budget a move to the kernel is admitted
@@ -670,6 +675,7 @@ impl<'a> TaskSpec<'a> {
             imports_count: 0,
             receives_start: 0,
             receives_count: 0,
+            receives_dir: false,
             place: PlaceSpec::DEFAULT,
             exports_start: 0,
             exports_count: 0,
@@ -4304,6 +4310,9 @@ impl<'a> Topology<'a> {
             // (`set_last_task_receives`).
             receives_start: 0,
             receives_count: 0,
+            // No directory lent unless the row declares it
+            // (`set_last_task_receives_dir`).
+            receives_dir: false,
             // Ring 3, fixed there, unless the row declares a placement
             // (`set_last_task_place`).
             place: PlaceSpec::DEFAULT,
@@ -4564,6 +4573,16 @@ impl<'a> Topology<'a> {
             return false;
         }
         self.tasks[self.tasks_len as usize - 1].shadow = on;
+        true
+    }
+
+    /// Let the most recently pushed task be lent a directory
+    /// ([`TaskSpec::receives_dir`]). `false` when no task has been pushed.
+    pub fn set_last_task_receives_dir(&mut self, on: bool) -> bool {
+        if self.tasks_len == 0 {
+            return false;
+        }
+        self.tasks[self.tasks_len as usize - 1].receives_dir = on;
         true
     }
 

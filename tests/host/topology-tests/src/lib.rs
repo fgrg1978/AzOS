@@ -5895,6 +5895,33 @@ mod receives_tests {
         assert_eq!(r, Err(ParseError::BadValue), "a second list would silently win");
     }
 
+    /// **`receives_dir` is a format-9.1 key** saying the row may be lent a
+    /// directory by its spawner (`Role::Dir`). It is per row (the next does not
+    /// inherit it), grants nothing, and is refused below format 9.1.
+    ///
+    /// **Canary.** `receives-dir-skipped-canary`: `TaskExt::commit` skips
+    /// `set_last_task_receives_dir`, so the flag never reaches the row.
+    #[test]
+    fn receives_dir_is_per_row() {
+        let v91 = |extra: &str| -> &'static str {
+            Box::leak(file(9, extra).replacen("format = 9\n", "format = 9\nformat_minor = 1\n", 1).into_boxed_str())
+        };
+        let (t, r) = parse(v91("receives_dir = true\n"));
+        assert_eq!(r, Ok(()));
+        assert!(t.tasks()[2].receives_dir);
+        assert!(t.caps_of(&t.tasks()[2]).is_empty(), "receiving a directory is not a grant");
+        assert!(!t.tasks()[0].receives_dir && !t.tasks()[1].receives_dir);
+        let text = format!("{}[task.NEXT.ELF]\ncaps = []\n", v91("receives_dir = true\n")).leak();
+        let (t, _) = parse(text);
+        assert!(!t.tasks()[3].receives_dir, "the next row does not inherit it");
+        let (t, r) = parse(v91("receives_dir = false\n"));
+        assert_eq!((r, t.tasks()[2].receives_dir), (Ok(()), false));
+        for f in 1..=9u8 {
+            let (_, r) = parse(file(f, "receives_dir = true\n"));
+            assert_eq!(r, Err(ParseError::FieldNeedsFormat), "format {f}.0");
+        }
+    }
+
     /// **A received name is an endpoint some row serves, and a row never both
     /// receives and imports one, or holds a grant on it**: the import or the
     /// grant would reach the same server without the spawner's badge. A malformed name

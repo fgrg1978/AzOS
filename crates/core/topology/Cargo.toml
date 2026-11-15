@@ -31,6 +31,8 @@ topo-minor-exact-canary = []
 topo-minor-unmarked-canary = []
 topo-opt-nonscalar-canary = []
 topo-same-lax-canary = []
+# Host canary (tests/host/topology-tests): `receives_dir` never reaches the row.
+receives-dir-skipped-canary = []
 # Host canary (tests/host/topology-tests): writing the device record wipes the boot counter beside it.
 boot-count-wipe-canary = []
 # Host canary: a torn boot counter starts again at 1.

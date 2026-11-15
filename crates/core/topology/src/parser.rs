@@ -161,7 +161,8 @@ impl ParseError {
 /// `partition_id` and `mem_pages_max`, the guest keys `passthrough`, `static`, `pcpus` and
 /// `mem_base`, and the sections of [`Kind8`]. Format 9 adds the task key
 /// `auditor` and the signer key `auditor` (Kconfig `AUDIT`; without it
-/// both are refused, `ParseError::Unsupported`). The new
+/// both are refused, `ParseError::Unsupported`); its minor 1 adds the task key
+/// `receives_dir`. The new
 /// SCHED.TOML keys (`isolcpus`, a class's `envelope` and `principal`) carry no
 /// format: that file has none, and its hash is bound by the signed CAPS.TOM.
 ///
@@ -176,7 +177,7 @@ pub const CAPS_FORMAT_MAX: u8 = 9;
 /// like any other, unless its name starts with [`OPT_PREFIX`] and its value is
 /// one plain scalar: then it is skipped. Unknown sections, enum values and cap
 /// kinds stay refused.
-pub const CAPS_FORMAT_MINOR: u16 = 0;
+pub const CAPS_FORMAT_MINOR: u16 = 1;
 
 /// The mark of a key a writer lets an older reader of the same major drop:
 /// one that grants, limits and trusts nothing, so a row means the same
@@ -1075,6 +1076,7 @@ struct TaskExt<'a> {
     auditor: bool,
     receives: [MaybeStr<'a>; crate::types::MAX_IMPORTS],
     receives_len: usize,
+    receives_dir: bool,
 }
 
 impl Default for TaskExt<'_> {
@@ -1090,6 +1092,7 @@ impl Default for TaskExt<'_> {
             auditor: false,
             receives: [MaybeStr::from_bytes(&[]); crate::types::MAX_IMPORTS],
             receives_len: 0,
+            receives_dir: false,
         }
     }
 }
@@ -1097,6 +1100,9 @@ impl Default for TaskExt<'_> {
 impl<'a> TaskExt<'a> {
     fn commit(self, topology: &mut Topology<'a>) -> Result<(), ParseError> {
         topology.set_last_task_receives(&self.receives[..self.receives_len]).map_err(ParseError::Admission)?;
+        if !cfg!(feature = "receives-dir-skipped-canary") {
+            topology.set_last_task_receives_dir(self.receives_dir);
+        }
         topology.set_last_task_shadow(self.shadow);
         topology.set_last_task_isolated(self.isolated);
         topology.set_last_task_kmem_kib(self.kmem_kib);
@@ -1354,6 +1360,7 @@ pub fn parse_caps<'a>(
                 &mut current_task_exports_len,
                 &mut current_task_ext,
                 binding.format,
+                binding.minor,
             ),
             Some(Section::Operator) => handle_operator_kv(effective, topology),
             Some(Section::Pipeline(_)) => match current_pipeline.as_mut() {
@@ -1578,6 +1585,7 @@ fn handle_task_kv<'a>(
     exports_len: &mut usize,
     ext: &mut TaskExt<'a>,
     format: u8,
+    minor: u16,
 ) -> Result<(), ParseError> {
     let (key, after) = take_ident(line)?;
     let after = skip_inline_ws(after);
@@ -1997,6 +2005,15 @@ fn handle_task_kv<'a>(
                 &mut ext.receives,
                 ParseError::Admission(AdmissionError::TooManyImports),
             )?;
+            Ok(())
+        }
+        // Format 9.1: the row may be lent a directory by its spawner
+        // (`TaskSpec::receives_dir`).
+        "receives_dir" => {
+            if (format, minor) < (9, 1) {
+                return Err(ParseError::FieldNeedsFormat);
+            }
+            ext.receives_dir = bool_only(after)?;
             Ok(())
         }
         // Real-time profile, checked for feasibility by `Topology::deadline_admission`.
