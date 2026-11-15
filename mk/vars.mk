@@ -53,8 +53,8 @@ ARCH ?= $(KCONFIG_ISA)
 QEMU  := qemu-system-riscv64
 QEMU_FLAGS := -machine virt -nographic -bios default
 CARGO := $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
-# sccache in front of every rustc when it is on PATH (tools/lib/rustc_cache.sh);
-# `make AZOS_SCCACHE=0 ...` builds without it.
+# `make AZOS_SCCACHE=1 ...`: sccache in front of every rustc when it is on PATH
+# (tools/lib/rustc_cache.sh).
 RUSTC_CACHE_ENV := $(shell AZOS_SCCACHE='$(AZOS_SCCACHE)' sh -c '. "$(CURDIR)/tools/lib/rustc_cache.sh" && rustc_cache_env')
 $(foreach kv,$(RUSTC_CACHE_ENV),$(eval export $(kv)))
 # The heavy builds (kernels, images, ring-3 ELFs) wait for a host-wide build slot
