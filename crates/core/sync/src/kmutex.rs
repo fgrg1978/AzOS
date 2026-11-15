@@ -436,7 +436,7 @@ impl Core {
     /// The lockdep notes of a take and the held-table entry; the data type
     /// plays no part.
     #[inline]
-    #[track_caller]
+    #[cfg_attr(feature = "lockdep", track_caller)]
     fn taken(&self, me: u32) {
         #[cfg(feature = "lockdep")]
         {
@@ -448,8 +448,8 @@ impl Core {
     }
 
     /// The acquire of [`Mutex::lock_checked`], whatever the data.
-    #[inline]
-    #[track_caller]
+    #[inline(always)]
+    #[cfg_attr(feature = "lockdep", track_caller)]
     fn acquire(&self) -> Result<(), WaitError> {
         #[cfg(feature = "lockdep")]
         {
@@ -475,7 +475,7 @@ impl Core {
 
     #[cold]
     #[inline(never)]
-    #[track_caller]
+    #[cfg_attr(feature = "lockdep", track_caller)]
     fn lock_slow(&self, me: u32) -> Result<(), WaitError> {
         let mut w = self.owner.load(Ordering::Relaxed);
         debug_assert!(
