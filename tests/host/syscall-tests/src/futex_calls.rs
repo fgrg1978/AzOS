@@ -83,8 +83,10 @@ fn a_wait_on_a_word_that_differs_is_eagain_and_a_timeout_makes_a_deadline() {
 }
 
 /// `expected` is the low 32 bits of `a1`; the high 32 bits are the operation
-/// (`FUTEX_OP_*`): 0 is the plain wait, an unknown one is refused before the
-/// word is read.
+/// (`FUTEX_OP_*`): 0 is the plain wait, an unknown one is `Unsupported` before
+/// the word is read.
+///
+/// **Canary.** `futex-unknown-op-invalid-canary`: the unknown one is `Invalid`.
 #[test]
 fn expected_is_the_low_32_bits_and_the_high_ones_are_the_operation() {
     let _g = serial();
@@ -93,8 +95,8 @@ fn expected_is_the_low_32_bits_and_the_high_ones_are_the_operation() {
     let a = w as *const AtomicU32 as u64;
     assert_eq!(crate::vdso_notify::sys_futex_wait(a, 7, 0), 0);
     assert_eq!(shim_take_calls()[0].arg, 7);
-    assert_eq!(crate::vdso_notify::sys_futex_wait(a, (9u64 << 32) | 7, 0), -(azos_abi::error::Status::Invalid as i64));
-    assert_eq!(crate::vdso_notify::sys_futex_wake(a, 9u64 << 32), -(azos_abi::error::Status::Invalid as i64));
+    assert_eq!(crate::vdso_notify::sys_futex_wait(a, (9u64 << 32) | 7, 0), -(azos_abi::error::Status::Unsupported as i64));
+    assert_eq!(crate::vdso_notify::sys_futex_wake(a, 9u64 << 32), -(azos_abi::error::Status::Unsupported as i64));
     assert!(shim_take_calls().is_empty(), "an unknown operation reached the table");
 }
 

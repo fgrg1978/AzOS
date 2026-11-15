@@ -555,6 +555,21 @@ fn unknown_ops_answer_unsupported() {
     assert_eq!(regs(SELF, ENDPOINT_DERIVE), Status::Invalid.to_syscall_ret(), "an op of another kind");
 }
 
+/// **A `SYS_CAP_INFO` query this kernel does not have is `Unsupported`**; a
+/// known one on a handle the caller does not hold answers its own refusal.
+///
+/// **Canary.** `cap-info-unknown-invalid-canary`: the unknown query is `Invalid`.
+#[test]
+fn unknown_queries_answer_unsupported() {
+    let _g = serial();
+    ring3();
+    let mut out = SyscallOut::new();
+    assert_eq!(crate::caps::sys_cap_info(0, 0xEE, 0, 0, &mut out), Status::Unsupported.to_syscall_ret());
+    let stale = CapHandle::pack(azos_abi::cap::ty::PORT, 3, 9).as_raw() as u64;
+    let q = azos_abi::syscall_nr::CAP_INFO_QUERY;
+    assert_eq!(crate::caps::sys_cap_info(stale, q, 0, 0, &mut out), Status::CapStale.to_syscall_ret());
+}
+
 #[test]
 fn an_endpoint_derive_is_an_endpoint_op_and_a_profile_class() {
     use azos_abi::invoke::{op, ENDPOINT_DERIVE, CLASS_CTL};

@@ -736,12 +736,16 @@ fn the_descriptor_form_is_refused_and_the_register_form_still_works() {
 }
 
 #[test]
-fn unknown_numbers_and_unsupported_calls_answer_minus_one_like_the_main_kernel() {
+fn unknown_numbers_answer_unsupported() {
     let mut s = Sim::shipped();
     let echo = s.run("ECHO.ELF");
+    let unsupported = Some(-(Status::Unsupported as isize));
     for nr in [0, 34, 401, 0x7fff, 116] {
-        assert_eq!(s.sys(echo, nr, [0; 6]), Some(-1), "syscall {nr}");
+        assert_eq!(s.sys(echo, nr, [0; 6]), unsupported, "syscall {nr}");
     }
+    let query = azos_abi::syscall_nr::CAP_INFO_QUERY as usize;
+    assert_eq!(s.sys(echo, SYS_CAP_INFO, [0, query, 0, 0, 0, 0]), unsupported, "a query this kernel does not have");
+    assert_eq!(s.sys(echo, SYS_CAP_INFO, [0, 0xEE, 0, 0, 0, 0]), unsupported, "a query no kernel has");
 }
 
 #[test]

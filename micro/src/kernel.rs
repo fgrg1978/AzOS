@@ -961,7 +961,7 @@ impl<'t> Kernel<'t> {
                 Err(_) => Some(-(Status::NotOwner as isize)),
             },
             SYS_SPAWN_EX => Some(self.sys_spawn_ex(s, a[0], a[1], a[2])),
-            _ => Some(-1),
+            _ => Some(-(Status::Unsupported as isize)),
         };
         if let Some(v) = ret {
             self.tasks[s].frame.x[A0] = v as usize;
@@ -1037,7 +1037,7 @@ impl<'t> Kernel<'t> {
             return self.launch_lookup(hw, s, handle, kind);
         }
         if query as u64 != CAP_INFO_LOOKUP {
-            return -(Status::Invalid as isize);
+            return -(Status::Unsupported as isize);
         }
         let Some(kind) = u8::try_from(kind).ok().and_then(CapType::from_raw) else {
             return -(Status::Invalid as isize);

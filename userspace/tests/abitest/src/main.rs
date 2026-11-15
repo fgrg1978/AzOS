@@ -3957,8 +3957,9 @@ fn check_kernel_stubs() {
 
 fn check_missing_dispatch_arms() {
     // An unclaimed syscall number falls through to the default arm: the ABI
-    // has a defined answer for a number it does not know.
-    expect_err(b"unknown syscall number -> -1", unknown_syscall());
+    // has a defined answer for a number it does not know, `Unsupported`.
+    let rc = unknown_syscall();
+    report(b"unknown syscall number -> Unsupported", rc == -(sys::Status::Unsupported as isize), rc);
 }
 
 /// Issue a syscall number no arm claims (999 is above every number in

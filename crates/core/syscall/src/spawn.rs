@@ -392,10 +392,7 @@ pub fn spawn_path_ex(
         cs.add(census::ELF_AS, t_elf, census::now());
         let child = match prepared {
             Ok(child) => child,
-            Err(azos_sched::spawn::SpawnError::Abi) => {
-                return SpawnEx::Failed(azos_abi::error::Status::AbiVersion.to_syscall_ret())
-            }
-            Err(_) => return SpawnEx::Failed(-1),
+            Err(e) => return SpawnEx::Failed(refusal(e)),
         };
         // Keep what was just loaded from bytes verified under a stamp that
         // held, before anything writes into the child.
@@ -773,4 +770,14 @@ pub(crate) fn seed_row(tid: u32, row: usize) -> Seeded {
 /// The `inspect.names` view lists that row's imports under the same number.
 pub fn names_badge(row: usize) -> u32 {
     row as u32 + 1
+}
+
+/// What `SYS_SPAWN_EX` answers for an image the scheduler did not prepare:
+/// `AbiVersion` for one built for an ABI this kernel does not serve, `-1` for
+/// any other.
+pub fn refusal(e: azos_sched::spawn::SpawnError) -> i64 {
+    match e {
+        azos_sched::spawn::SpawnError::Abi => azos_abi::error::Status::AbiVersion.to_syscall_ret(),
+        _ => -1,
+    }
 }
