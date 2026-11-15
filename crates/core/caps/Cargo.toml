@@ -70,6 +70,9 @@ page-64k = []
 # Board images: `seccomp.rs` reads the board volume's image table,
 # `$AZOS_OUT/build/board/image_hashes.rs`.
 board-image = []
+# Kconfig AZ_MODULES: INADRV.ELF's row adds what hosting INA219.AZ needs (the
+# module pair, the file read, the window mapping).
+az-modules = []
 
 [dependencies]
 azos_abi = { workspace = true }
