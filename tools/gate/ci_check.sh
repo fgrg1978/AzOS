@@ -15196,6 +15196,47 @@ host_job opt_host_row "sh: launch grants with RG on" topology-tests CONFIG_USERS
 host_job opt_host_row "fs: /fat/PKG not reserved" syscall-tests CONFIG_FS_PKG_DIR_RESERVED=n only_a_tree_rooted_at_the_installers_subtree_changes_it
 host_job host_canary_row "fs: /fat/PKG reserved canary" syscall-tests reserved-subtree-canary \
     only_a_tree_rooted_at_the_installers_subtree_changes_it
+# A directory minted for a subdirectory and lent to a child (Kconfig FS_SUBDIR_CAPS):
+# the host suite's own cell has the option off, so the rows below set it, on and off.
+# Off, `NODE_SUBDIR` is `Unsupported` and nothing is minted; on, a name cannot leave or
+# be the directory, rights never widen, the handle follows its parent's revocation, no
+# tree minted under /fat/PKG is writable, and a child sees exactly the directory lent.
+subdir_host_cfg() { # subdir_host_cfg <file> <y|n>
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$1"
+    if [ "$2" = y ]; then echo 'CONFIG_FS_SUBDIR_CAPS=y' >>"$1"; else echo '# CONFIG_FS_SUBDIR_CAPS is not set' >>"$1"; fi
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) \
+        && if [ "$2" = y ]; then grep -qxF 'CONFIG_FS_SUBDIR_CAPS=y' "$1"; else grep -qxF '# CONFIG_FS_SUBDIR_CAPS is not set' "$1"; fi
+}
+# Each row has its own config file and target dir: the rows run in parallel.
+subdir_host_row() { # <label> <y|n> <test filter>
+    local label="$1" out cfg="$AZOS_OUT/build/subdir-host-row-$2.config"
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    subdir_host_cfg "$cfg" "$2" || { bad; echo "      $cfg lost FS_SUBDIR_CAPS=$2"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/syscall-tests-subdir-$2" \
+        host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- "$3"
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+subdir_host_canary_row() { # <label> <y|n> <feature> <test fn>
+    local cfg="$AZOS_OUT/build/subdir-host-$2-$3.config"
+    ci_tier_skips "$1" && return 0
+    subdir_host_cfg "$cfg" "$2" || { printf "  %-26s" "${1}..."; bad; echo "      $cfg lost FS_SUBDIR_CAPS=$2"; return; }
+    KCONFIG_CONFIG="$cfg" host_canary_row "$1" syscall-tests "$3" "$4"
+}
+host_job subdir_host_row "fs: subdirectory handles, option on" y subdir_caps
+host_job subdir_host_row "fs: subdirectory handles, option off" n subdir_caps
+host_job subdir_host_canary_row "fs: subdirectory call without the option canary" n subdir-option-ignored-canary the_call_exists_only_with_the_option
+host_job subdir_host_canary_row "fs: subdirectory self name canary" y subdir-self-canary no_name_escapes_the_directory_or_is_the_directory
+host_job subdir_host_canary_row "fs: subdirectory name joined naively canary" y subdir-naive-join-canary no_name_escapes_the_directory_or_is_the_directory
+host_job subdir_host_canary_row "fs: subdirectory rights kept canary" y subdir-rights-kept-canary rights_never_widen
+host_job subdir_host_canary_row "fs: subdirectory warrant root canary" y subtree-root-warrant-canary a_minted_handle_follows_its_parents_revocation
+host_job subdir_host_canary_row "fs: minted tree under /fat/PKG canary" y minted-pkg-write-canary a_minted_tree_never_writes_the_installers_subtree
+host_job subdir_host_canary_row "fs: seeded directory lent canary" y lend-seeded-dir-canary a_directory_a_row_granted_is_not_lent
+host_job subdir_host_canary_row "fs: subdirectory asked beneath the root canary" y beneath-root-canary a_subdirectory_is_minted_and_opens_beneath_itself
+host_job host_canary_row "roles: dir role word unknown canary" abi-tests role-dir-unknown-canary a_dir_role_carries_one_directory_and_no_delegation
 # canary-tls12: a client asked for TLS 1.3 only speaks 1.2 to a server that has no 1.3.
 host_job host_canary_row "tls: 1.3 only canary" tls-tests canary-tls12 a_client_limited_to_tls13_refuses_a_tls12_only_server
 host_job host_canary_row "tls: package source 1.3 only canary" tls-tests canary-tls12 the_package_source_speaks_tls13_only_when_asked_to
