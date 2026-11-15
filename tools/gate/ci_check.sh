@@ -13427,6 +13427,23 @@ host_job host_canary_row "dw ssi: even divider canary" drivers-tests spi-dw-odd-
 host_job host_canary_row "dw ssi: native cs canary" drivers-tests spi-dw-native-cs-canary dw_a_native_chip_select_is_one_assertion_per_transfer
 host_job host_canary_row "dw ssi: overrun canary" drivers-tests spi-dw-overrun-canary dw_an_overrun_fails_the_transfer
 host_job host_canary_row "dw ssi: timeout canary" drivers-tests spi-dw-timeout-canary dw_a_stuck_controller_times_out_within_the_wire_budget
+# SPI clock floor and bounded holds (Kconfig SPI_CLOCK_FLOOR, SPI_MIN_SCLK_HZ,
+# SPI_MAX_HOLD_US): the same models behind a bus whose policy is the floor and
+# the hold bound. The suite passes with the option on (the build's policy is the
+# Kconfig limits) as it does off (the rows above: no floor, one hold).
+host_job host_features_row "spi: clock floor on" drivers-tests spi-clock-floor
+host_job host_canary_row "spi: floor policy canary" drivers-tests spi-clock-floor,spi-floor-policy-canary policy_follows_the_option
+host_job host_canary_row "spi: floor canary" drivers-tests spi-floor-canary below_the_floor_is_refused
+host_job host_canary_row "pl022: floor canary" drivers-tests spi-floor-canary pl022_below_floor_refused
+host_job host_canary_row "dw ssi: floor canary" drivers-tests spi-floor-canary dw_below_floor_refused
+host_job host_canary_row "spi: achieved rate canary" drivers-tests spi-floor-achieved-canary floor_judges_the_achieved_rate
+host_job host_canary_row "spi: session canary" drivers-tests spi-session-canary a_session_owns_the_bus
+host_job host_canary_row "spi: lock release canary" drivers-tests spi-step-single-hold-canary steps_release_the_lock_between
+host_job host_canary_row "pl022: step hold canary" drivers-tests spi-step-hold-canary pl022_step_hold_is_bounded
+host_job host_canary_row "dw ssi: step hold canary" drivers-tests spi-step-hold-canary dw_step_hold_is_bounded
+host_job host_canary_row "pl022: stall canary" drivers-tests spi-stall-wall-clock-canary pl022_descheduled_is_no_stall
+host_job host_canary_row "dw ssi: stall canary" drivers-tests spi-stall-wall-clock-canary dw_descheduled_is_no_stall
+host_job host_canary_row "spi: floor refusal canary" drivers-tests spi-floor-fallback-canary floor_refusal_is_final
 # kernel/src/boot/tpm.rs: a SPI TPM is probed only behind a driven controller
 # (SPI_CONTROLLER_DRIVEN), and the chip select is not looked at otherwise.
 host_job host_canary_row "tpm: SPI gate canary" tpm-tests canary-spi-gate a_tpm_on_spi_is_probed_only_behind_a_driven_controller
@@ -16539,6 +16556,30 @@ spi_board_row "config: vf2 PL022 type-checks" riscv64 config/defconfigs/robot-sb
 spi_board_row "config: vf2 no PL022 type-checks" riscv64 config/defconfigs/robot-sbc-riscv64+vf2.config spi-vf2-off n '# CONFIG_SPI_PL022 is not set'
 spi_board_row "config: rpi5 DW SSI type-checks" aarch64 config/defconfigs/robot-sbc-aarch64+rpi5.config spi-rpi5 y
 spi_board_row "config: rpi5 no DW SSI type-checks" aarch64 config/defconfigs/robot-sbc-aarch64+rpi5.config spi-rpi5-off n '# CONFIG_SPI_DESIGNWARE is not set'
+
+# SPI_CLOCK_FLOOR on the same cells: on for the robot domain (the stepped
+# transfer type-checks in the controller glue, the boot code that refuses a
+# clock below the floor) and off with the option unset (one hold of the lock).
+spi_floor_row() { # <label> <arch> <defconfig> <tag> <want: y|n> [line]
+    local label="$1" arch="$2" def="$3" tag="$4" want="$5" sb_out cfg cell got=n
+    ci_row_begin "$label" || return 0
+    printf "  %-26s" "${label}..."
+    cfg="$AZOS_OUT/build/check-${arch}-${tag}.config"
+    cell="$AZOS_OUT/build/${tag}-def.config"
+    mkdir -p "$AZOS_OUT/build"
+    { cat "$def"; echo "CONFIG_BUILD_TYPE_DEV=y"; [ -n "${6:-}" ] && echo "$6"; } >"$cell"
+    if sb_out="$(make -s ARCH="$arch" "CHECK_DEFCONFIG_${arch}=${cell}" CHECK_PRESET="$tag" check 2>&1)"; then
+        grep -q '^CONFIG_SPI_CLOCK_FLOOR=y' "$cfg" && got=y
+    else got=build
+    fi
+    if [ "$got" = "$want" ]; then ok
+    else bad; printf '%s\n' "${sb_out:-SPI_CLOCK_FLOOR is not ${want}}" | grep -E "^error" -A4 | sed -n 1,8p | sed 's/^/      /'; fi
+    ci_row_end
+}
+spi_floor_row "config: vf2 SPI floor on" riscv64 config/defconfigs/robot-sbc-riscv64+vf2.config spi-floor-vf2 y
+spi_floor_row "config: vf2 SPI floor off" riscv64 config/defconfigs/robot-sbc-riscv64+vf2.config spi-floor-vf2-off n '# CONFIG_SPI_CLOCK_FLOOR is not set'
+spi_floor_row "config: rpi5 SPI floor on" aarch64 config/defconfigs/robot-sbc-aarch64+rpi5.config spi-floor-rpi5 y
+spi_floor_row "config: rpi5 SPI floor off" aarch64 config/defconfigs/robot-sbc-aarch64+rpi5.config spi-floor-rpi5-off n '# CONFIG_SPI_CLOCK_FLOOR is not set'
 
 # aead-link-tests asserts the LINK_PROVISIONING_ENFORCED const in BOTH
 # feature states, and the enforced arm only compiles under the feature —
