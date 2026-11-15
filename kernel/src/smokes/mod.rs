@@ -191,6 +191,9 @@ pub(crate) mod kcall;
 // lost.
 #[cfg(feature = "ktest")]
 pub(crate) mod ipc_handover;
+// A descriptor-form call that carries a deadline waits on the timer.
+#[cfg(feature = "ktest")]
+pub(crate) mod ipc_user_deadline;
 // Chain E stage a (Kconfig IPC_FASTPATH): the fast path is taken for a
 // parked peer and not with calls queued.
 #[cfg(feature = "ktest")]

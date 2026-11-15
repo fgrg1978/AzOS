@@ -13715,6 +13715,11 @@ host_job host_canary_row "call task: a wait that never ends at the deadline cana
 host_job host_canary_row "call task: a timed-out wait loses an answer that published first canary" ipc-fast-tests call-abandon-answered-canary a_first_answer_beats_timeout
 host_job host_canary_row "call task: a withdrawn call a server holds keeps its record canary" ipc-fast-tests call-abandon-keeps-served-canary a_late_reply_is_dropped
 host_job host_canary_row "call task: a reply does not wake a caller bounded by a timer canary (sched-wake)" sched-wake-tests call-timed-wake-canary a_reply_wakes_timed_caller
+# A ring-3 caller's call with a deadline sleeps on the timer, one without it takes
+# the direct hand-off: the wait's choice is one rule for the kernel's own caller
+# and the syscall (`azos_devif::call_slot::call_wait_for`).
+host_job host_canary_row "call wait: a call with a deadline takes the hand-off canary (devif)" devif-tests call-deadline-handoff-canary a_deadline_waits_on_timer
+host_job host_canary_row "call wait: a call without a deadline sleeps on a timer canary (devif)" devif-tests call-wait-always-timed-canary no_deadline_takes_handoff
 host_job host_canary_row "gpio: badge controller canary (endpoint)" syscall-tests gpio-badge-canary a_capability_on_controller_1_never_reaches_controller_0
 # The GPIO controller registry: a freed number goes to another device; an
 # unbind does not wait for the op inside the controller; a controller that is
@@ -20743,6 +20748,16 @@ CPU 5 lacks hwcap bits"
     par "ktest kcall atomic canary (arm)" ktest_row "ktest kcall atomic canary (arm)" arm ",kcall-atomic-canary" "kernel_endpoint_call_is_refused_under_a_spinlock a_power_read_under_a_spinlock_is_refused"
     par "ktest kcall contain canary (rv)" ktest_row "ktest kcall contain canary (rv)" rv "" "kernel_named_act_call_is_refused_under_containment" "canary=kcall-contain-skip"
     par "ktest kcall contain canary (arm)" ktest_row "ktest kcall contain canary (arm)" arm "" "kernel_named_act_call_is_refused_under_containment" "canary=kcall-contain-skip"
+    # A descriptor-form call that carries a deadline waits on the timer
+    # (kernel/src/smokes/ipc_user_deadline.rs).
+    par "ktest user call deadline handoff canary (rv)" ktest_row "ktest user call deadline handoff canary (rv)" rv ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it"
+    par "ktest user call deadline handoff canary (arm)" ktest_row "ktest user call deadline handoff canary (arm)" arm ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it"
+    par "ktest user call settle once canary (rv)" ktest_row "ktest user call settle once canary (rv)" rv ",call-abandon-answered-canary" "a_user_call_and_its_deadline_settle_once"
+    par "ktest user call settle once canary (arm)" ktest_row "ktest user call settle once canary (arm)" arm ",call-abandon-answered-canary" "a_user_call_and_its_deadline_settle_once"
+    par "ktest user call queued caps canary (rv)" ktest_row "ktest user call queued caps canary (rv)" rv "" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back" "canary=call-timeout-strands-caps"
+    par "ktest user call queued caps canary (arm)" ktest_row "ktest user call queued caps canary (arm)" arm "" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back" "canary=call-timeout-strands-caps"
+    par "ktest user call direct handoff canary (rv)" ktest_row "ktest user call direct handoff canary (rv)" rv ",call-wait-always-timed-canary" "a_user_call_without_a_deadline_takes_the_handoff"
+    par "ktest user call direct handoff canary (arm)" ktest_row "ktest user call direct handoff canary (arm)" arm ",call-wait-always-timed-canary" "a_user_call_without_a_deadline_takes_the_handoff"
     # powermon-mint: the power read's call to the ring-3 INA219 host goes
     # through a capability minted into the reader's own table.
     par "ktest powermon mint canary (rv)" ktest_row "ktest powermon mint canary (rv)" rv "" "a_power_read_leaves_no_capability_with_the_reader" "canary=powermon-mint"
