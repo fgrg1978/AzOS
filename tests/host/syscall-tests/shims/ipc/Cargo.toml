@@ -168,6 +168,8 @@ stamped-move-canary = []
 ring-deadline-canary = []
 ioring-sqe-flags-unchecked-canary = []
 ioring-sqe-params-unchecked-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap.rs.
+cap-close-no-gen-canary = []
 
 [dependencies]
 azos_common = { path = "../../../../../crates/core/common" }

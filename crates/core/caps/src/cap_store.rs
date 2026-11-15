@@ -1688,7 +1688,12 @@ pub struct Closed {
 /// object (a port's source) goes with it. `None`, nothing changed, for a slot
 /// that is not live or not of `kind`.
 ///
+/// A close compares the handle's generation (`peek_stored`, `delete_raw`), so a
+/// late close of a handle whose slot was freed and granted again is refused and
+/// the new capability stays.
+///
 /// Canary `cap-close-no-event-canary`: no event, the bindings stay.
+/// Canary `cap-close-no-gen-canary`: the close names the slot, whoever holds it now.
 pub fn close(tid: u32, handle: CapHandle, kind: crate::cap::CapType) -> Option<Closed> {
     let (idx, table) = loop {
         let (idx, owner) = slot_owner(tid)?;
@@ -1697,6 +1702,8 @@ pub fn close(tid: u32, handle: CapHandle, kind: crate::cap::CapType) -> Option<C
             break (idx, table);
         }
     };
+    #[cfg(feature = "cap-close-no-gen-canary")]
+    let handle = table.at_current_generation(handle);
     let (k, perms, resource) = table.peek_stored(handle)?;
     if k != kind || !table.delete_raw(handle) {
         return None;

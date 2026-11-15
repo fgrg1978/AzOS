@@ -218,5 +218,7 @@ move-lifts-depth-canary = []
 # `mmu::PAGE_SIZE` follows), as an aarch64 16 KiB-granule kernel splits shm
 # offsets. `cargo test --release --features page-16k shm::`.
 page-16k = ["azos_mm/page-16k"]
+# Pulled in by #[path] from crates/core/caps/src/cap.rs.
+cap-close-no-gen-canary = []
 
 [dev-dependencies]

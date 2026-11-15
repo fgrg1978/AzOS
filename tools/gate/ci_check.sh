@@ -15581,6 +15581,8 @@ host_job domain_host_canary_row "domain death: queued notice canary" ipc-tests d
     a_domains_end_is_one_event_in_the_bindings_slot_that_a_full_queue_cannot_drop
 host_job domain_host_canary_row "domain death: binding survives revoke canary" ipc-tests port-revoke-canary \
     a_domain_binding_dies_with_the_handle_that_bound_it
+host_job host_canary_row "cap: late close canary" cap-tests cap-close-no-gen-canary \
+    late_close_spares_reused_slot
 host_job domain_host_canary_row "domain death: binding survives close canary" ipc-tests cap-close-no-event-canary \
     closing_the_last_read_handle_drops_the_binding_made_through_it
 host_job domain_host_row "domain death: PORT_BIND source, DOMAIN_DEATH_NOTICE on" syscall-tests on a_domain_bind_reports

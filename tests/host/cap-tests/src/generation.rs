@@ -212,3 +212,24 @@ fn a_revoke_of_children_keeps_the_callers_capability_when_its_slot_would_park() 
     assert_eq!(cap_store::revoke_derived(t.tid, c.raw()), Err(CapError::NoSpace));
     assert_eq!(cap_store::get(t.tid, c, CapPerms::READ), Ok(i), "still held, same handle");
 }
+
+/// A client's late close of a handle whose slot was freed and granted again is
+/// refused as stale and the new capability stays: every close compares the
+/// generation, whichever task made the close.
+///
+/// **Canary** `cap-close-no-gen-canary`: the close names the slot, so the late
+/// close deletes the new occupant.
+#[test]
+fn late_close_spares_reused_slot() {
+    let _g = wguard();
+    let t = wtask(WARRANT_SLOT0);
+    one_free_slot(&t);
+    let old = open(&t, 1);
+    assert!(cap_store::close(t.tid, old.raw(), ty::PORT).is_some());
+    let new = open(&t, 2);
+    assert_eq!(new.raw().slot(), old.raw().slot(), "the freed slot is the one reused");
+    assert_ne!(new.raw().generation(), old.raw().generation());
+    assert_eq!(cap_store::close(t.tid, old.raw(), ty::PORT), None, "the old handle is stale");
+    assert_eq!(cap_store::get(t.tid, new, CapPerms::READ), Ok(2), "the new capability is intact");
+    assert!(cap_store::close(t.tid, new.raw(), ty::PORT).is_some());
+}

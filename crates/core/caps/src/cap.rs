@@ -3307,6 +3307,16 @@ impl CapTable {
         Some((slot_word::ty(w), CapSlotCell::w_perms_raw(w), CapSlotCell::w_resource(w)))
     }
 
+    /// `handle` renamed to the generation its slot holds now (canary
+    /// `cap-close-no-gen-canary`).
+    #[cfg(feature = "cap-close-no-gen-canary")]
+    pub(crate) fn at_current_generation(&self, handle: CapHandle) -> CapHandle {
+        match (azos_limits::nospec::get(&self.slots, handle.slot() as usize), CapType::from_raw(handle.kind())) {
+            (Some(c), Some(kind)) => CapHandle::pack(kind, CapSlotCell::w_generation(c.word()), handle.slot()),
+            _ => handle,
+        }
+    }
+
     /// The word of the occupied slot `handle` names, if its generation is current.
     #[inline(always)]
     fn peek_word(&self, handle: CapHandle) -> Option<u64> {

@@ -24,6 +24,8 @@ msi-bound-canary = []
 cap-table-cross-type-canary = []
 # Gate canary (ipc-tests `port`): SYS_CAP_CLOSE of the last READ handle raises no capability event (`cap_store::close`), so a port binding made through it stays.
 cap-close-no-event-canary = []
+# Host canary (tests/host/cap-tests): `cap_store::close` names the slot and ignores the handle's generation, so a late close deletes the capability that reused the slot.
+cap-close-no-gen-canary = []
 # Gate canary (D3/L4 lazy revocation, `cap.rs` `revocation_in_flight`): a
 # capability derived from a revoked one is not refused before the sweep frees
 # it. Never in a real build.
