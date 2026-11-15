@@ -68,7 +68,7 @@ crates/domains/robot/robot	1	0	0	0	0	48
 crates/domains/robot/safety-core	0	0	0	0	1	0
 crates/domains/robot/sensors	0	0	0	0	1	0
 crates/domains/robot/telemetry	0	0	0	0	1	0
-crates/drivers/actuator	5	0	0	0	0	48
+crates/drivers/actuator	5	0	0	0	0	47
 crates/drivers/api	0	0	0	0	1	0
 crates/drivers/baro	0	0	0	0	1	0
 crates/drivers/base	0	0	0	0	1	0
@@ -118,7 +118,7 @@ crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
 crates/net/stack	20	0	2	0	0	57
 crates/net/tftp	0	0	0	0	1	-
-kernel	419	15	13	53	0	62
+kernel	419	15	13	53	0	61
 micro	20	4	0	0	0	67
 tools/bench/linux_seccomp_launch	11	2	0	2	0	-
 tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-
@@ -176,4 +176,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	496
+@unsafe-share	497
