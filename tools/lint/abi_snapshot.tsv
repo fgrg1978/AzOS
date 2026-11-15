@@ -3,10 +3,12 @@
 # tools/lint/abi_snapshot.py: the ABI facts of every surface, <surface><TAB><key><TAB><value>.
 # `@status` is report (a difference is printed) or frozen (removal or change only with a version bump).
 # Regenerate with `python3 tools/lint/abi_snapshot.py --write`; flipping a status is a reviewed edit.
-syscall	@status	report
+syscall	@status	frozen
+syscall	const ABI	version::Version=version::Version::new(1,0)
 syscall	const ABI_NOTE_NAME	&[u8;5]=b"AZOS\0"
-syscall	const ABI_NOTE_TYPE	u32=1
-syscall	const ABI_VERSION	u32=10
+syscall	const ABI_NOTE_TYPE	u32=2
+syscall	const ABI_NOTE_TYPE_PRE_V1	u32=1
+syscall	const ABI_VERSION	u32=ABI.to_word()
 syscall	const CALL_NOTICE_BUDGET	u16=0x8000|110
 syscall	const CAP_INFO_ENDPOINT	u64=3
 syscall	const CAP_INFO_LAUNCH	u64=4
@@ -148,7 +150,7 @@ syscall	fn futex_op	pub const fn futex_op(a1:u64)->(u64,u32)
 syscall	fn port_event_decode	pub fn port_event_decode(b:&[u8;16])->PortEventInfo
 syscall	fn syscall_case	pub const fn syscall_case(nr:u64)->u8
 syscall	struct PortEventInfo	repr(Rust) fields=5
-invoke	@status	report
+invoke	@status	frozen
 invoke	body op	49c7998662db8377
 invoke	body op_class	eb341b1ff36d2783
 invoke	body op_kind	353777aab1bec2d0
@@ -236,6 +238,7 @@ invoke	const NODE_SEND	u16=op(CapKind::Node,CLASS_NET,6)
 invoke	const NODE_SENDTO	u16=op(CapKind::Node,CLASS_NET,8)
 invoke	const NODE_STATAT	u16=op(CapKind::Node,CLASS_READ,17)
 invoke	const NODE_STATFS	u16=op(CapKind::Node,CLASS_READ,19)
+invoke	const NODE_SUBDIR	u16=op(CapKind::Node,CLASS_FS_OPEN,24)
 invoke	const NODE_TRUNCATEAT	u16=op(CapKind::Node,CLASS_FS_MUTATE,23)
 invoke	const NODE_UNLINKAT	u16=op(CapKind::Node,CLASS_FS_MUTATE,21)
 invoke	const NODE_WRITE	u16=op(CapKind::Node,CLASS_WRITE,2)
@@ -273,7 +276,7 @@ invoke	fn pledge_class	pub const fn pledge_class(c:u8)->u32
 invoke	fn split_words	pub const fn split_words(now:u64,bits:u32)->(u64,u64)
 invoke	fn uptime_words	pub fn uptime_words(now:u64)->(usize,usize)
 invoke	struct EndpointDerive	repr(Rust) fields=6
-cap	@status	report
+cap	@status	frozen
 cap	const CAP_NULL	CapHandle=CapHandle(0)
 cap	const CapHandle::GEN_BITS	u32=16
 cap	const CapHandle::GEN_MASK	u32=(1<<Self::GEN_BITS)-1
@@ -420,7 +423,7 @@ cap	variant Refusal::Stale	#0
 cap	variant Refusal::WrongKind	#1
 cap	variant Target::Image	#0 (&'a[u8])
 cap	variant Target::Package	#1 ([u8;32])
-errors	@status	report
+errors	@status	frozen
 errors	const BEHAVIOR_LAYERS	u64=4
 errors	const BEHAVIOR_OP_DISABLE	u64=2
 errors	const BEHAVIOR_OP_ENABLE	u64=1
@@ -434,7 +437,7 @@ errors	const FLIGHT_OP_DISARM	u64=2
 errors	const OTA_OP_ROLLBACK	u64=2
 errors	const OTA_OP_STATUS	u64=1
 errors	const OTA_OP_SWITCH	u64=3
-errors	const STATUS_VERSION	u32=1
+errors	const STATUS_VERSION	crate::version::Version=crate::version::Version::new(1,0)
 errors	const Status::LAST	u16=Status::ALL.len()as u16
 errors	const Status::RESERVED_MAX	u16=4095
 errors	enum Access	repr(Rust)
@@ -448,7 +451,7 @@ errors	fn ota_status_unpack	pub const fn ota_status_unpack(w:u64)->(u8,u8,u16,u8
 errors	variant Access::Fetch	#2
 errors	variant Access::Read	#0
 errors	variant Access::Write	#1
-spawn	@status	report
+spawn	@status	frozen
 spawn	const CONSOLE_WAIT_FOREVER	u64=u64::MAX
 spawn	const KILL_FORCE	u64=2
 spawn	const KILL_MAX_ANCESTRY	usize=8
@@ -459,6 +462,7 @@ spawn	const MOVE_KIND_ENDPOINT	u32=1
 spawn	const MOVE_KIND_HANDLE	u32=0
 spawn	const MOVE_KIND_MASK	u32=0xFF
 spawn	const ROLE_CONSOLE	u16=4
+spawn	const ROLE_DIR	u16=5
 spawn	const ROLE_GRANT	u16=0x10
 spawn	const ROLE_GRANTS	u8=8
 spawn	const ROLE_IN	u16=1
@@ -479,7 +483,7 @@ spawn	const SPAWN_F_KNOWN	u32=SPAWN_F_DIE_WITH_PARENT|SPAWN_F_CONSOLE_IN|SPAWN_F
 spawn	const SPAWN_F_USER	u32=8
 spawn	const SPAWN_MAX_MOVES	usize=8
 spawn	const SPAWN_REQ_DOMAIN_CAP_OFFSET	usize=56
-spawn	const SPAWN_REQ_MAJOR	u16=5
+spawn	const SPAWN_REQ_MAJOR	u16=1
 spawn	const SPAWN_REQ_MINOR	u16=0
 spawn	const SPAWN_REQ_MIN_MINOR	u16=0
 spawn	const SPAWN_REQ_MIN_SIZE	usize=SPAWN_REQ_SIZE
@@ -487,7 +491,7 @@ spawn	const SPAWN_REQ_SIZE	usize=192
 spawn	const SPAWN_REQ_VERSION	Header=Header::new(SPAWN_REQ_MAJOR,SPAWN_REQ_MINOR,SPAWN_REQ_SIZE)
 spawn	const STARTUP_BLOCK_SIZE	usize=128
 spawn	const STARTUP_MAGIC	u32=u32::from_le_bytes(*b"KSB2")
-spawn	const STARTUP_MAJOR	u16=3
+spawn	const STARTUP_MAJOR	u16=1
 spawn	const STARTUP_MINOR	u16=0
 spawn	const STARTUP_MIN_MINOR	u16=0
 spawn	const STARTUP_MIN_SIZE	usize=STARTUP_BLOCK_SIZE
@@ -596,6 +600,7 @@ spawn	struct SpawnReq	repr(C) fields=13
 spawn	struct StartupBlock	repr(C) fields=13
 spawn	struct StopReason	repr(transparent) tuple(u32)
 spawn	variant Role::Console	#3
+spawn	variant Role::Dir	#5
 spawn	variant Role::Grant	#4 (u8)
 spawn	variant Role::In	#0
 spawn	variant Role::Log	#2
@@ -603,7 +608,7 @@ spawn	variant Role::Out	#1
 spawn	variant Shape::Bytes	#0
 spawn	variant Shape::Records	#1
 spawn	variant SpawnReqError::Invalid	#0
-io_ring	@status	report
+io_ring	@status	frozen
 io_ring	const CALL_REFUSED_WORDS	usize=3
 io_ring	const CALL_WINDOW	usize=CALL_WORDS*8
 io_ring	const CALL_WORDS	usize=crate::ipc_msg::MSG_WORDS_MAX
@@ -619,7 +624,7 @@ io_ring	const DATA	usize=1560
 io_ring	const DATA_SIZE	usize=2048
 io_ring	const DEADLINE	usize=3616
 io_ring	const HEADER	usize=0
-io_ring	const IO_RING_MAJOR	u16=7
+io_ring	const IO_RING_MAJOR	u16=1
 io_ring	const IO_RING_MINOR	u16=0
 io_ring	const IO_RING_MIN_MINOR	u16=0
 io_ring	const IO_RING_MIN_SIZE	usize=RING_LAYOUT_SIZE
@@ -658,7 +663,7 @@ io_ring	const SQ_HEAD	usize=8
 io_ring	const SQ_SIZE	u32=32
 io_ring	const SQ_TAIL	usize=12
 io_ring	fn sqe_fields	pub const fn sqe_fields(op:u16,fixed:bool)->u8
-ipc_msg	@status	report
+ipc_msg	@status	frozen
 ipc_msg	align MsgDesc	8
 ipc_msg	const CAP_MODE_DUP	u8=2
 ipc_msg	const CAP_MODE_MOVE	u8=1
@@ -671,7 +676,7 @@ ipc_msg	const MSG_BADGED	u32=1<<31
 ipc_msg	const MSG_CAPS_MAX	usize=8
 ipc_msg	const MSG_KEEP	u32=1<<0
 ipc_msg	const MSG_LATE	u32=1<<29
-ipc_msg	const MSG_MAJOR	u16=2
+ipc_msg	const MSG_MAJOR	u16=1
 ipc_msg	const MSG_MINOR	u16=0
 ipc_msg	const MSG_MIN_MINOR	u16=0
 ipc_msg	const MSG_MIN_SIZE	usize=core::mem::size_of::<MsgDesc>()
@@ -696,6 +701,7 @@ ipc_msg	field MsgDesc.version	#0 Header
 ipc_msg	field MsgDesc.words	#6 [u64;MSG_WORDS_MAX]
 ipc_msg	fn MsgDesc::version_ok	pub const fn version_ok(&self)->bool
 ipc_msg	fn MsgDesc::well_formed	pub const fn well_formed(&self)->bool
+ipc_msg	fn MsgDesc::write_back_len	pub const fn write_back_len(declared:Header)->usize
 ipc_msg	fn effect_deadline_ns	pub const fn effect_deadline_ns(op_deadline_ns:u64,left_ns:Option<u64>)->u64
 ipc_msg	fn inherited_principal	pub const fn inherited_principal(bits:u32)->Option<u8>
 ipc_msg	fn principal_bit	pub const fn principal_bit(kind:u8)->u32
@@ -707,7 +713,7 @@ ipc_msg	size CapDesc	16
 ipc_msg	size MsgDesc	24+8*MSG_WORDS_MAX+core::mem::size_of::<CapDesc>()*MSG_CAPS_MAX+16
 ipc_msg	struct CapDesc	repr(C) fields=5
 ipc_msg	struct MsgDesc	repr(C) fields=11
-vdso	@status	report
+vdso	@status	frozen
 vdso	const HWCAP_A64_AES	u64=1<<1
 vdso	const HWCAP_A64_ALL	u64=union(&A64_BITS)
 vdso	const HWCAP_A64_ATOMICS	u64=1<<4
@@ -756,10 +762,12 @@ vdso	const VDSO_COUNTER_BASE_OFFSET	usize=48
 vdso	const VDSO_COUNTER_MULT_OFFSET	usize=64
 vdso	const VDSO_HWCAP2_OFFSET	usize=72
 vdso	const VDSO_HWCAP_OFFSET	usize=40
-vdso	const VDSO_LAYOUT_VERSION	u32=2
+vdso	const VDSO_LAYOUT	crate::version::Version=crate::version::Version::new(1,0)
+vdso	const VDSO_LAYOUT_VERSION	u32=VDSO_LAYOUT.to_word()
 vdso	const VDSO_LAYOUT_VERSION_OFFSET	usize=80
+vdso	const VDSO_TASK	crate::version::Version=crate::version::Version::new(1,0)
 vdso	const VDSO_TASK_MAGIC	u32=0x5654_534B
-vdso	const VDSO_TASK_VERSION	u32=2
+vdso	const VDSO_TASK_VERSION	u32=VDSO_TASK.to_word()
 vdso	const VDSO_TICKS_BASE_OFFSET	usize=56
 vdso	const VDSO_USER_BASE	usize=0x2000_0000
 vdso	const VTP_CPU_TIME	usize=16
@@ -782,8 +790,9 @@ vdso	const VTP_VERSION	usize=4
 vdso	fn ranges_share_a_2mib_slot	pub const fn ranges_share_a_2mib_slot(a_base:usize,a_size:usize,b_base:usize,b_size:usize,)->bool
 vdso	fn vdso_is_below_ram	pub const fn vdso_is_below_ram(ram_base:usize)->bool
 vdso	fn vdso_shares_a_2mib_slot_with	pub const fn vdso_shares_a_2mib_slot_with(device_base:usize,device_size:usize)->bool
-abi_types	@status	report
+abi_types	@status	frozen
 abi_types	align Header	4
+abi_types	const ABI_V1	Version=Version::new(1,0)
 abi_types	const ClockId::BOOT	ClockId=ClockId::new(Self::KIND_BOOT,0)
 abi_types	const ClockId::INDEX_BITS	u32=24
 abi_types	const ClockId::INDEX_MASK	u32=(1<<Self::INDEX_BITS)-1
@@ -960,6 +969,9 @@ abi_types	field Desc.tx_seq	#2 u32
 abi_types	field ForeignFrame.flags	#2 u64
 abi_types	field ForeignFrame.gpr	#0 [u64;32]
 abi_types	field ForeignFrame.pc	#1 u64
+abi_types	field FormatError.reader	#1 Version
+abi_types	field FormatError.record	#2 Version
+abi_types	field FormatError.surface	#0 &'static str
 abi_types	field Header.major	#0 u16
 abi_types	field Header.minor	#1 u16
 abi_types	field Header.size	#2 u32
@@ -989,6 +1001,8 @@ abi_types	field SensorState.range_front_mm	#4 u32
 abi_types	field SensorState.range_rear_mm	#5 u32
 abi_types	field SensorState.safety_supervisor_tid	#6 u32
 abi_types	field SensorState.timestamp_us	#0 u64
+abi_types	field Version.major	#0 u16
+abi_types	field Version.minor	#1 u16
 abi_types	fn ClockId::from_posix	pub const fn from_posix(id:u64)->Option<ClockId>
 abi_types	fn ClockId::index	pub const fn index(self)->u32
 abi_types	fn ClockId::is_mono	pub const fn is_mono(self)->bool
@@ -1004,9 +1018,15 @@ abi_types	fn ClockWords::read	pub fn read(&self)->ClockOffsets
 abi_types	fn ClockWords::update	pub fn update(&self,f:impl FnOnce(ClockOffsets)->ClockOffsets)
 abi_types	fn Desc::decode	pub fn decode(b:&[u8])->Option<Desc>
 abi_types	fn Desc::encode	pub const fn encode(&self)->[u8;DESC_BYTES]
+abi_types	fn FormatError::newer	pub const fn newer(&self)->bool
 abi_types	fn Header::from_word	pub const fn from_word(w:u64)->Self
 abi_types	fn Header::new	pub const fn new(major:u16,minor:u16,size:usize)->Self
 abi_types	fn Header::to_word	pub const fn to_word(self)->u64
+abi_types	fn Version::from_word	pub const fn from_word(w:u32)->Version
+abi_types	fn Version::new	pub const fn new(major:u16,minor:u16)->Version
+abi_types	fn Version::reads	pub const fn reads(self,surface:&'static str,record:Version)->Result<(),FormatError>
+abi_types	fn Version::serves	pub const fn serves(self,wanted:Version)->Result<(),VersionError>
+abi_types	fn Version::to_word	pub const fn to_word(self)->u32
 abi_types	fn check	pub const fn check(h:Header,major:u16,min_minor:u16,min_size:usize)->Result<(),VersionError>
 abi_types	fn clock_now_with	pub fn clock_now_with(id:ClockId,mono:impl FnOnce()->u64,offsets:impl FnOnce()->ClockOffsets,)->Result<u64,ClockError>
 abi_types	fn frame_base	pub const fn frame_base(sp:u64)->Option<u64>
@@ -1036,16 +1056,19 @@ abi_types	struct ClockOffsets	repr(Rust) fields=3
 abi_types	struct ClockWords	repr(C,align(8)) fields=5
 abi_types	struct Desc	repr(Rust) fields=3
 abi_types	struct ForeignFrame	repr(C) fields=3
+abi_types	struct FormatError	repr(Rust) fields=3
 abi_types	struct Header	repr(C) fields=3
 abi_types	struct MotorOutput	repr(C) fields=6
 abi_types	struct RobotInfo	repr(C) fields=5
 abi_types	struct SafetyProfile	repr(C) fields=7
 abi_types	struct SensorState	repr(C) fields=8
+abi_types	struct Version	repr(Rust) fields=2
 abi_types	variant ClockError::Unsupported	#0
 abi_types	variant LevelOrder::Edf	#0
 abi_types	variant LevelOrder::Fixed	#1
 abi_types	variant VersionError::Major	#0
 abi_types	variant VersionError::Minor	#1
+abi_types	variant VersionError::Newer	#3
 abi_types	variant VersionError::Short	#2
 libsys	@status	report
 libsys	const E_BADF	isize=azos_abi::error::Status::BadHandle.to_syscall_ret()as isize
@@ -1406,12 +1429,14 @@ libsys	fn slots_push	pub fn slots_push<const W:usize>(r:&SpscSlots<W>,item:&[u64
 libsys	fn socket_typed	pub fn socket_typed(kind:SocketKind,bind:Option<&SockAddr>)->isize
 libsys	fn spawn	pub fn spawn(launch:CapRef<'_,Launch>,path:&[u8],req:Option<&mut SpawnReq>)->Result<Spawned,SpawnError>
 libsys	fn spawn_ex	pub fn spawn_ex(launch:azos_abi::cap::CapRef<'_,azos_abi::cap::targets::Launch>,path:&[u8],req:Option<&mut SpawnReq>)->isize
+libsys	fn startup_dir	pub fn startup_dir()->Option<CapRef<'static,Dir>>
 libsys	fn startup_init	pub fn startup_init(a1:usize)->bool
 libsys	fn stat_at	pub fn stat_at(dir:CapRef<'_,Dir>,name:&[u8])->Result<Stat,FsError> | pub fn stat_at(dir:u32,name:&[u8])->Result<Stat,Status>
 libsys	fn statfs_at	pub fn statfs_at(dir:CapRef<'_,Dir>,name:&[u8],out:&mut[u8])->Result<(),FsError> | pub fn statfs_at(dir:u32,name:&[u8],out:&mut[u8])->Result<(),Status>
 libsys	fn stop	pub fn stop(task:&Cap<Domain>,how:Stop)->Result<u32,StopError>
 libsys	fn stream	pub fn stream(role:Role)->Stream
 libsys	fn stream_of	pub fn stream_of(roles:Option<&[azos_abi::ushell::RoleEntry;azos_abi::ushell::STARTUP_ROLES]>,role:azos_abi::ushell::Role,)->Stream
+libsys	fn subdir	pub fn subdir(dir:CapRef<'_,Dir>,name:&[u8],rights:CapPerms)->Result<Cap<Dir>,FsError>
 libsys	fn subreaper	pub fn subreaper(op:Subreaper)->Result<bool,DomainError>
 libsys	fn succeeded	pub fn succeeded<T>(r:azos_idl::Result<Out<T>>)->bool
 libsys	fn sup_give_up	pub fn sup_give_up(dead:CapRef<'_,targets::Domain>)->isize
@@ -1429,7 +1454,7 @@ libsys	fn uptime	pub fn uptime()->isize
 libsys	fn uptime_counter	pub fn uptime_counter()->u64
 libsys	fn uptime_ecall	pub fn uptime_ecall()->isize
 libsys	fn value	pub fn value<T>(r:azos_idl::Result<Out<T>>)->Result<T,u32>
-libsys	fn vdso_abi_version	pub fn vdso_abi_version()->u32
+libsys	fn vdso_abi_version	pub fn vdso_abi_version()->azos_abi::version::Version
 libsys	fn vdso_clock_offsets	pub fn vdso_clock_offsets()->ClockOffsets
 libsys	fn vdso_hwcap	pub fn vdso_hwcap()->u64
 libsys	fn vdso_hwcap2	pub fn vdso_hwcap2()->u64
@@ -1691,7 +1716,7 @@ libsys	variant Stream::Unlent	#0
 libsys	variant Subreaper::Clear	#2
 libsys	variant Subreaper::Get	#0
 libsys	variant Subreaper::Set	#1
-idl	@status	report
+idl	@status	frozen
 idl	const CAPS_MAX	usize=MSG_CAPS_MAX
 idl	const INLINE_WORDS_MAX	usize=MSG_WORDS_MAX
 idl	const OP_AT_MOST_ONCE	u8=2
@@ -1978,7 +2003,7 @@ idl	method VmCtl.resume	fn resume(&mut self,id:u32)->Out<Receipt>
 idl	method VmCtl.start	fn start(&mut self,id:u32)->Out<Receipt>
 idl	method VmCtl.stop	fn stop(&mut self,id:u32)->Out<Receipt>
 idl	method Volume.check	#[idempotent]fn check(&mut self,scrub:bool)->Out<Report>
-records	@status	report
+records	@status	frozen
 records	const record::CLOCK_TIMEBASE	u8=0
 records	const record::ENV_BYTES	usize=32
 records	const record::FLAG_CLOCK_UNCALIBRATED	u8=0x80
@@ -2026,7 +2051,7 @@ records	field record::RingSpec.slot_bytes	#2 u32
 records	field record::RingSpec.source	#0 u8
 records	struct record::Envelope	repr(Rust) fields=8
 records	struct record::RingSpec	repr(Rust) fields=4
-seclog	@status	report
+seclog	@status	frozen
 seclog	body canon	1f8313543bceca24
 seclog	const Anchor::LEN	usize=56
 seclog	const CANON_MAX	usize=CANON_HDR+PAYLOAD
@@ -2122,19 +2147,19 @@ seclog	variant Reason::Hardware	=0
 seclog	variant Reason::IndexUnusable	=3
 seclog	variant Reason::NoTpm	=2
 seclog	variant Reason::ReadFailed	=4
-decision	@status	report
+decision	@status	frozen
 decision	align ProvenanceRecord	8
 decision	const CITE_SIZE	usize=24
 decision	const COMPACT_BASE_CODE	u8=0x1B
 decision	const COMPACT_BYTES	usize=20
 decision	const COMPACT_EXT_CODE	u8=0x1C
 decision	const COMPACT_FORM	&str="decision/compact"
-decision	const COMPACT_MAJOR	u8=2
+decision	const COMPACT_MAJOR	u8=1
 decision	const COMPACT_MINOR	u8=0
 decision	const COMPACT_PARTS_MAX	usize=5
 decision	const COMPACT_VERSION	u8=COMPACT_MINOR<<2|COMPACT_MAJOR
 decision	const FULL_FORM	&str="decision/full"
-decision	const FULL_MAJOR	u8=2
+decision	const FULL_MAJOR	u8=1
 decision	const FULL_MINOR	u8=0
 decision	const FULL_VERSION	u8=FULL_MINOR<<4|FULL_MAJOR
 decision	const OFF_CITES	usize=104
@@ -2226,7 +2251,8 @@ rpc	const MSG_CAP	usize=16*1024+1024
 rpc	const SIG_BYTES	usize=32
 rpc	const TAG_BYTES	usize=16
 rpc	const TOKEN_MAX	usize=10+CAVEATS_MAX*9+SIG_BYTES
-rpc	const VERSION	u8=5
+rpc	const VERSION	u8=1
+rpc	const VERSION_MINOR	u8=0
 rpc	const cav::DECLASSIFY	u8=6
 rpc	const cav::EXPIRY	u8=1
 rpc	const cav::NODE	u8=3
@@ -2270,7 +2296,7 @@ rpc	variant Kind::Revoke	=8
 rpc	variant Kind::RevokeAck	=9
 rpc	variant TokenError::Full	#0
 rpc	variant TokenError::UnknownKind	#1
-estop	@status	report
+estop	@status	frozen
 estop	const DEVICE_ID_BYTES	usize=16
 estop	const Inbox::FRAMES_PER_PASS	usize=N+1
 estop	const KEY_BYTES	usize=32
@@ -2290,6 +2316,7 @@ estop	const STATUS_LEN	usize=56
 estop	const TAG_CONTEXT	&[u8]=b"AZOS-ESTOP-v1"
 estop	const TAG_LEN	usize=16
 estop	const VERSION	u8=1
+estop	const VERSION_MINOR	u8=0
 estop	const refusal::CODES	usize=25
 estop	const refusal::NO_ENTROPY	u8=21
 estop	const refusal::NO_KEY	u8=19
@@ -2334,15 +2361,17 @@ estop	variant Why::Reserved	#4
 estop	variant Why::StaleArming	#11
 estop	variant Why::StaleChallenge	#10
 estop	variant Why::Version	#1
-pkg	@status	report
+pkg	@status	frozen
 pkg	const idx::BANK_SECTORS_MAX	usize=2
 pkg	const idx::BODY_FORMAT	u32=1
+pkg	const idx::BODY_FORMAT_MINOR	u32=0
 pkg	const idx::BODY_MAX	usize=64+MAX_ENTRIES*ENTRY_MAX
 pkg	const idx::DOMAIN	[u8;12]=*b"azos-idx-v1\0"
 pkg	const idx::ENTRY_LEN	usize=36
 pkg	const idx::ENTRY_MAX	usize=256
 pkg	const idx::FILE_MAX	usize=HEADER_LEN+KEY_LEN_MAX+SIG_LEN_MAX+BODY_MAX
 pkg	const idx::FORMAT	u16=1
+pkg	const idx::FORMAT_MINOR	u16=0
 pkg	const idx::HEADER_LEN	usize=16
 pkg	const idx::MAGIC	[u8;4]=*b"AZIX"
 pkg	const idx::MAX_ENTRIES	usize=azos_limits::PKG_INDEX_MAX_ENTRIES as usize
@@ -2351,6 +2380,7 @@ pkg	const idx::NAME_FILE_MAX	usize=32
 pkg	const idx::SECTOR_ENTRIES	usize=(SECTOR-HEAD-BANK_DIGEST-TAG)/ENTRY_LEN
 pkg	const pkg::DOMAIN	[u8;12]=*b"azos-pkg-v1\0"
 pkg	const pkg::FORMAT	u16=1
+pkg	const pkg::FORMAT_MINOR	u16=0
 pkg	const pkg::HEADER_LEN	usize=24
 pkg	const pkg::MAGIC	[u8;4]=*b"AZPK"
 pkg	const pkg::MESSAGE_LEN	usize=DOMAIN.len()+2+32+32
@@ -2426,9 +2456,10 @@ pkg	variant pkg::ParseError::Format	#2 (u16)
 pkg	variant pkg::ParseError::Length	#3
 pkg	variant pkg::ParseError::Magic	#1
 pkg	variant pkg::ParseError::Short	#0
-image	@status	report
+image	@status	frozen
 image	const DELTA_COPY_LEN	usize=9
 image	const DELTA_FORMAT	u16=1
+image	const DELTA_FORMAT_MINOR	u16=0
 image	const DELTA_HEAD_LEN	usize=80
 image	const DELTA_INSERT_LEN	usize=5
 image	const DELTA_MAGIC	[u8;4]=*b"AZDL"
@@ -2443,6 +2474,7 @@ image	const MANIFEST_MESSAGE_LEN	usize=RSIG_DOMAIN_LEN+2+4+4+32
 image	const OTA_DEFAULT_MAX_BOOT_ATTEMPTS	u32=3
 image	const OTA_FLAG_COMPRESSED	u8=0x01
 image	const OTA_FLAG_SIGNED	u8=0x02
+image	const OTA_HEADER_MINOR	u32=0
 image	const OTA_HEADER_SIZE	usize=24
 image	const OTA_HEADER_VERSION	u32=1
 image	const OTA_MAGIC	[u8;4]=*b"ROTA"
@@ -2481,18 +2513,24 @@ image	tag azos-rsig-kern-1	domain
 image	tag azos-rsig-lpat-1	domain
 image	tag azos-rsig-ucod-1	domain
 image	tag azos.slot=	domain
-topology	@status	report
+topology	@status	frozen
+topology	const CAPS_FORMAT_MAX	u8=9
+topology	const CAPS_FORMAT_MINOR	u16=1
 topology	const CONFIG_SIG_DOMAIN	[u8;16]=*b"AZOS-CFG-SIG-v02"
 topology	const CONFIG_SIG_MAGIC	[u8;4]=*b"KCFG"
 topology	const CONFIG_SIG_MESSAGE_LEN	usize=16+crate::device_record::DEVICE_ID_LEN+8+32
+topology	const CONFIG_SIG_MINOR	u8=0
 topology	const CONFIG_SIG_V2_LEN	usize=4+1+1+2+crate::device_record::DEVICE_ID_LEN+8+SIG_LEN
 topology	const CONFIG_SIG_VERSION	u8=2
+topology	const OPT_PREFIX	&[u8]=b"opt_"
 topology	const SIDECAR_MAX	usize=DSIG_FILE_MAX
+topology	const SURFACE	&str="topology"
 topology	const SourcePolicy::KCONFIG	SourcePolicy=if azos_limits::TOPOLOGY_SOURCE_SIGNED_REQUIRED{SourcePolicy::SignedRequired}else if azos_limits::TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN{SourcePolicy::SignedOrBuiltin{invalid_halts:azos_limits::TOPOLOGY_INVALID_HALT}}else{SourcePolicy::Builtin}
 topology	const TRUSTED_PUBKEY	[u8;KEY_LEN]=key_array(generated_pubkey::TRUSTED_PUBKEY_BYTES)
 topology	const UNBOUND_COUNTER	u8=2
 topology	const UNBOUND_DEVICE	u8=1
 topology	const UNBOUND_SCHED	u8=4
+topology	const VERSION_OF	Version=Version::new(CAPS_FORMAT_MAX as u16,CAPS_FORMAT_MINOR)
 topology	enum Candidate	repr(Rust)
 topology	enum SignedFile	repr(Rust)
 topology	enum SignedRefusal	repr(Rust)
@@ -2615,6 +2653,7 @@ topology	kw purpose	key
 topology	kw rate_hz	key
 topology	kw read_only	key
 topology	kw receives	key
+topology	kw receives_dir	key
 topology	kw required	key
 topology	kw reserve_mj	key
 topology	kw resource	key
@@ -2678,8 +2717,9 @@ topology	variant SourceAction::Signed	#0
 topology	variant SourcePolicy::Builtin	#0
 topology	variant SourcePolicy::SignedOrBuiltin	#1 {invalid_halts:bool,}
 topology	variant SourcePolicy::SignedRequired	#2
-ext_api	@status	report
-ext_api	const API_LEVEL	u16=5
+ext_api	@status	frozen
+ext_api	const API_LEVEL	u16=1
+ext_api	const API_MINOR	u16=0
 ext_api	enum BootHook	repr(Rust)
 ext_api	field EffectLoop.body	#1 fn(usize)
 ext_api	field EffectLoop.name	#0 &'static str
@@ -2697,20 +2737,27 @@ ext_api	field Provider.on_latch	#4 Option<fn()>
 ext_api	field Provider.panic_stop	#3 fn()
 ext_api	field Provider.ready	#5 Option<fn()->bool>
 ext_api	field Provider.stop	#2 fn()
+ext_api	field RecoveryCommand.name	#0 &'static str
+ext_api	field RecoveryCommand.run	#1 fn(args:&[&[u8]])
 ext_api	fn enforcers_in	pub const fn enforcers_in(hooks:&[BootHook])->usize
 ext_api	struct EffectLoop	repr(Rust) fields=3
 ext_api	struct Enforcer	repr(Rust) fields=3
 ext_api	struct Manifest	repr(Rust) fields=4
 ext_api	struct Provider	repr(Rust) fields=6
+ext_api	struct RecoveryCommand	repr(Rust) fields=2
 ext_api	type EnableLine	fn(line:u32)->bool
 ext_api	type SpawnLoop	fn(&'static EffectLoop)
+ext_api	variant BootHook::ConfigChanged	#6 (fn())
 ext_api	variant BootHook::ConfigLoaded	#0 (fn())
 ext_api	variant BootHook::Devices	#2 (fn())
 ext_api	variant BootHook::EffectLoop	#4 (&'static EffectLoop)
 ext_api	variant BootHook::Effects	#1 (fn())
 ext_api	variant BootHook::Enforcer	#5 (&'static Enforcer)
+ext_api	variant BootHook::RecoveryCommand	#8 (&'static RecoveryCommand)
+ext_api	variant BootHook::SecurityReport	#7 (fn())
 ext_api	variant BootHook::Tasks	#3 (fn(EnableLine))
-lx_host	@status	report
+lx_host	@status	frozen
+lx_host	const HOST_ABI_MINOR	u32=0
 lx_host	const HOST_ABI_VERSION	u32=1
 lx_host	sig lxh_alloc	extern "C" fn(usize,usize)->*mut u8
 lx_host	sig lxh_free	extern "C" fn(*const u8)
@@ -2726,7 +2773,8 @@ lx_host	sym memcmp	export
 lx_host	sym memcpy	export
 lx_host	sym memmove	export
 lx_host	sym memset	export
-hyp	@status	report
+hyp	@status	frozen
+hyp	const hyp::ABI_MINOR	u64=0
 hyp	const hyp::ABI_VERSION	u64=1
 hyp	const hyp::CALL_BASE	u64=0xC600_0000
 hyp	const hyp::CALL_GUARD_PAGES	u64=CALL_BASE+5
@@ -2889,7 +2937,8 @@ hyp	variant hyp::Kind::SetupFailed	=8
 hyp	variant hyp::Kind::Stage2Fault	=1
 hyp	variant hyp::Kind::SysregRefused	=5
 hyp	variant hyp::Kind::UnexpectedTrap	=4
-audit	@status	report
+audit	@status	frozen
+audit	const CONTRACT_MINOR	u32=0
 audit	const CONTRACT_VERSION	u32=1
 audit	const FORMAT	Version=azos_seclog::VERSION_OF
 audit	enum OpenError	repr(Rust)
@@ -3256,6 +3305,8 @@ kconfig	FS_EXT4_RING3_PARTITION	int
 kconfig	FS_EXT4_RING3_REPLY_MS	int
 kconfig	FS_MAX_HOLE_KB	int
 kconfig	FS_PKG_DIR_RESERVED	bool
+kconfig	FS_SUBDIR_CAPS	bool
+kconfig	FS_SUBDIR_CAP_SLOTS	int
 kconfig	FS_WRITEBACK	bool
 kconfig	FS_WRITEBACK_MAX_AGE_MS	int
 kconfig	FS_WRITEBACK_PRIORITY	int
@@ -3610,6 +3661,7 @@ kconfig	OTA_FLOOR_BOOTMETA	bool
 kconfig	OTA_FLOOR_TPM_NV	bool
 kconfig	OTA_LOADER_ATTESTS_SLOT	bool
 kconfig	OTA_MAX_IMAGE_SIZE_MB	int
+kconfig	OTA_PLATFORM	int
 kconfig	OTA_SIG_MANDATORY	bool
 kconfig	PAGE_SHIFT	int
 kconfig	PANIC_CONTAIN_LAND_MS	int
@@ -3641,6 +3693,7 @@ kconfig	PKG_SNAPSHOTS_KEPT	int
 kconfig	PKG_TLS13_ONLY	bool
 kconfig	PLACEMENT_HOLDOFF_S	int
 kconfig	PLACEMENT_PROMOTE_MISSES	int
+kconfig	PLIC_MAX_SOURCES	int
 kconfig	PMM_MAX_ORDER	int
 kconfig	PMM_PCP_BATCH	int
 kconfig	PMM_PCP_HIGH	int
@@ -3708,6 +3761,7 @@ kconfig	RING3_MEM_PAGES_DEFAULT	int
 kconfig	RISCV64_LEVEL_RV64GC	bool
 kconfig	RISCV64_LEVEL_RV64GCV	bool
 kconfig	RISCV64_LEVEL_RV64IMAC	bool
+kconfig	RISCV_DRAM_BASE	hex
 kconfig	ROBOT_ACKERMANN	bool
 kconfig	ROBOT_DRONE	bool
 kconfig	ROBOT_HUMANOID	bool
@@ -3752,6 +3806,7 @@ kconfig	RV_H_NEVER	bool
 kconfig	RV_H_PROBE	bool
 kconfig	RV_H_REQUIRE	bool
 kconfig	RV_KERNEL_GLOBAL	bool
+kconfig	RV_NO_BITMANIP	bool
 kconfig	RV_PMU_NEVER	bool
 kconfig	RV_PMU_PROBE	bool
 kconfig	RV_PMU_REQUIRE	bool
@@ -3882,12 +3937,16 @@ kconfig	SLAB_HARDENED	bool
 kconfig	SOC_FRAMEWORKS	bool
 kconfig	SOC_JH7110	bool
 kconfig	SOC_K1	bool
+kconfig	SOC_SPACEMIT	bool
+kconfig	SOC_STARFIVE	bool
 kconfig	SPAWN_LOG	bool
 kconfig	SPINLOCK_IMPL_MCS	bool
 kconfig	SPINLOCK_IMPL_TTAS	bool
 kconfig	SPINLOCK_MCS_NODES	int
 kconfig	SPINLOCK_MCS_PENDING	bool
 kconfig	SPIN_WAIT_RELAX_SPINS	int
+kconfig	SPI_BUS_WAIT	bool
+kconfig	SPI_BUS_WAIT_US	int
 kconfig	SPI_CLOCK_FLOOR	bool
 kconfig	SPI_CONTROLLER_DRIVEN	bool
 kconfig	SPI_DESIGNWARE	bool
@@ -4012,6 +4071,8 @@ kconfig	TPM_CREATE_UNDELETABLE	bool
 kconfig	TPM_PCR_BASE	int
 kconfig	TPM_SPI_BUS	int
 kconfig	UART_16550_TX_FIFO_DEPTH	int
+kconfig	UART_BRIDGE_BASE	hex
+kconfig	UART_CONSOLE_DIVISOR	int
 kconfig	UDP_MAX_SOCKETS	int
 kconfig	UDP_RX_SLOTS	int
 kconfig	USB_ADMIT_WITHOUT_ROWS	bool
@@ -4095,6 +4156,7 @@ kconfig	WCET	bool
 kconfig	WCET_MAX_POINTS	int
 kconfig	WDT_BCM2835_PM	bool
 kconfig	WDT_BCM2835_PM_ARM	bool
+kconfig	WDT_JH7110_CLK_HZ	int
 kconfig	WDT_SBSA	bool
 kconfig	WDT_SP5100_TCO	bool
 kconfig	X86_64_LEVEL_V1	bool
