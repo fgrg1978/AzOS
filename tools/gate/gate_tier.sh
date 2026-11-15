@@ -27,6 +27,7 @@
 # the size budget still builds the one full release kernel, and the lints run. AZOS_SHARED_TARGET
 # and AZOS_SCCACHE (tools/gate/validate_env.sh) apply to those type-checks.
 # n0 and n1 queue for a host-wide build slot (tools/dev/buildq; BUILDQ=0 skips it).
+# GATE_FAILFAST=1 stops at the first red step; the size budget runs right after the cells.
 # GATE_DRY=1 prints what would run and runs nothing.
 set -uo pipefail
 # qgrep: grep -q at the end of a pipe, safe under pipefail (see tools/gate/ci_check.sh).
