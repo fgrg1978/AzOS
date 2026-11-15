@@ -43,13 +43,13 @@ crates/core/personality	111	29	12	2	387
 crates/core/pkg	2950	586	299	59	320
 crates/core/records	323	51	30	13	291
 crates/core/recovery	2706	283	131	315	269
-crates/core/rings	3243	554	322	169	322
+crates/core/rings	3252	554	322	171	322
 crates/core/sched	44877	10212	1725	4946	376
 crates/core/seclog	2929	379	155	55	201
 crates/core/stdrt	2713	350	201	120	247
 crates/core/sync	9417	2145	721	501	358
 crates/core/syscall	31194	5302	1791	2290	301
-crates/core/topology	18606	3803	502	1420	308
+crates/core/topology	18720	3838	501	1422	308
 crates/core/trace	2443	326	89	64	196
 crates/core/wcet-macro	239	9	41	42	385
 crates/domains/robot/behavior	3035	706	170	290	384
