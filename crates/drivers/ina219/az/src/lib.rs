@@ -26,6 +26,11 @@ azos_drvkit::az_note!(
     ops: 2,
 );
 
+/// The chip-logic source this module was built from
+/// (`tools/lint/chip_source_check.py` reads it in the object).
+#[no_mangle]
+pub static AZMOD_SOURCE: [u8; azos_ina219::SOURCE_MARKER.len()] = azos_ina219::SOURCE_MARKER;
+
 struct Chip {
     chip: Ina219,
     bus: Option<KitI2c>,
