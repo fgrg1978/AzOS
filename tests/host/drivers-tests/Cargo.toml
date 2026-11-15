@@ -83,6 +83,7 @@ spi-clock-floor = []
 # or spi_dw_tests.rs red.
 spi-cs-polarity-canary = []
 spi-hold-canary = []
+pwm-disable-panic-lock-canary = []
 spi-native-frame-canary = []
 spi-pl022-divider-canary = []
 spi-pl022-identity-canary = []

@@ -103,6 +103,20 @@ mod sim {
         CHANNELS[ch as usize].enabled.store(false, Ordering::Release); 0
     }
 
+    /// `pwm_disable` for the panic handler: one atomic store, no lock.
+    pub fn pwm_disable_panic(ch: u32) -> i32 {
+        if ch as usize >= PWM_MAX_CHANNELS { return -1; }
+        #[cfg(feature = "pwm-disable-panic-lock-canary")]
+        let _guard = CONFIG_LOCKS[ch as usize].lock();
+        CHANNELS[ch as usize].enabled.store(false, Ordering::Release);
+        0
+    }
+
+    #[cfg(test)]
+    pub fn config_lock_for_test(ch: u32) -> impl Sized {
+        CONFIG_LOCKS[ch as usize].lock()
+    }
+
     /// A held channel keeps its duty percentage across the new period; any
     /// other refuses a period shorter than its duty (`OUT_OF_RANGE`).
     pub fn pwm_set_period(ch: u32, period_ns: u32) -> i32 {
@@ -413,6 +427,22 @@ pub mod mmio {
         0
     }
 
+    /// `pwm_disable` for the panic handler: a read of `PWMCFG` and a write
+    /// of it with the enable bit clear, no lock.
+    ///
+    /// The enable bit is shared, so this also switches off a wheel's channel.
+    /// Acceptable in a panic: the stop already wrote that compare register to
+    /// 0 % and a disabled output stays stopped.
+    ///
+    /// A `PWMCFG` writer on another hart that read before this write and
+    /// stores after it puts the enable bit back; the compare registers are at
+    /// 0 % regardless.
+    pub fn pwm_disable_panic(ch: u32) -> i32 {
+        if ch as usize >= PWM_MMIO_CHANNELS || !bound() { return -1; }
+        reg_write(PWMCFG, reg_read(PWMCFG) & !CFG_EN_ALWAYS);
+        0
+    }
+
     /// Set the SHARED period (nanoseconds) for the whole PWM instance —
     /// programs PWMCFG's scale bitfield. `ch` is accepted for API
     /// compatibility with the per-channel call sites in motor.rs but is
@@ -649,6 +679,14 @@ pub mod k1 {
         CHANNELS[ch as usize].disable(&pwm)
     }
 
+    /// `pwm_disable` for the panic handler: `ChanState::disable` without the
+    /// configuration lock (one atomic store, one register store); `stop_to`
+    /// tolerates a racing disable.
+    pub fn pwm_disable_panic(ch: u32) -> i32 {
+        let Some(pwm) = controller(ch) else { return -1 };
+        CHANNELS[ch as usize].disable(&pwm)
+    }
+
     /// Set the channel's period. Refused (-1) when it needs a prescale past
     /// the 6-bit field: the range is 78 ns..5.12 ms at the 12.8 MHz function
     /// clock (`pwm_k1`).
@@ -747,6 +785,7 @@ mod either {
     route! {
         pwm_enable(ch: u32) -> i32;
         pwm_disable(ch: u32) -> i32;
+        pwm_disable_panic(ch: u32) -> i32;
         pwm_set_period(ch: u32, period_ns: u32) -> i32;
         pwm_set_duty(ch: u32, duty_ns: u32) -> i32;
         pwm_set_duty_pct(ch: u32, pct: u32) -> i32;

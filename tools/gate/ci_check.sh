@@ -13145,6 +13145,8 @@ host_job host_canary_row "estop: standing command canary" behavior-tests cleared
 host_job host_canary_row "estop: stack canary once canary" behavior-tests stack-latch-once-canary an_overwritten_stack_canary_latches_once_and_a_failsafe_record_latches
 host_job host_canary_row "estop: unrecorded release canary" behavior-tests estop-unrecorded-canary a_release_build_with_no_recorder_refuses_and_keeps_the_latch
 host_job host_canary_row "payload: stop under latch canary" behavior-tests payload-latch-blocks-safe-canary a_payload_command_toward_safe_runs_under_the_latch
+host_job host_canary_row "esc: panic disarm enabled canary" behavior-tests esc-disarm-panic-enabled-canary panic_disarm_disables_outputs
+host_job host_canary_row "pwm: panic disable lock canary" drivers-tests pwm-disable-panic-lock-canary panic_disable_takes_no_lock
 host_job host_canary_row "esc: disarm wheel channel canary" behavior-tests esc-disarm-wheel-canary a_disarm_leaves_a_wheels_pwm_channel_enabled
 host_job host_canary_row "esc: refusal reported canary" behavior-tests esc-refusal-silent-canary a_refused_throttle_reports_the_refusal
 host_job host_canary_row "estop: release stamp order canary" behavior-tests estop-stamp-after-canary a_release_is_stamped_before_the_latch_reads_clear

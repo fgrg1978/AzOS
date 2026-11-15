@@ -3618,6 +3618,31 @@ mod esc_guards {
         clear_hooks_for_test();
     }
 
+    /// **The panic disarm leaves every ESC output disabled at 0 %, and a
+    /// wheel's channel as it was.** Not only the duty: a zero duty with the
+    /// enable still set restarts on the next configuration write.
+    /// Canary `esc-disarm-panic-enabled-canary`: the panic disarm skips the disable.
+    #[test]
+    fn panic_disarm_disables_outputs() {
+        let _g = super::envelope::serial();
+        wheels_on_0_and_1();
+        let pwm = |c| azos_drv_actuator::pwm::pwm_enabled(c);
+        azos_drv_actuator::pwm::pwm_enable(0);
+        azos_drv_actuator::pwm::pwm_enable(1);
+        armed();
+        esc_set_throttle(2, 500);
+        esc_set_throttle(3, 700);
+        assert!(pwm(2) && pwm(3) && pwm_pct(3) == Some(70), "armed and driving");
+        esc_disarm_panic();
+        for ch in [2, 3] {
+            assert!(!pwm(ch), "channel {ch} still enabled after the panic disarm");
+            assert_eq!(pwm_pct(ch), Some(0), "channel {ch} duty");
+        }
+        assert!(pwm(0) && pwm(1), "a wheel's channel keeps its enable");
+        assert!(!esc_is_armed());
+        clear_hooks_for_test();
+    }
+
     /// **A refused throttle is reported, not swallowed.** The mixer flies on
     /// this answer. Canary `esc-refusal-silent-canary`: every write reports
     /// success.

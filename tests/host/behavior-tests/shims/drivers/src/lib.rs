@@ -187,6 +187,8 @@ pub mod pwm {
     static ENABLED: AtomicU32 = AtomicU32::new(0);
     pub fn pwm_enable(ch: u32) -> i32 { ENABLED.fetch_or(1 << (ch & 31), Ordering::SeqCst); 0 }
     pub fn pwm_disable(ch: u32) -> i32 { ENABLED.fetch_and(!(1 << (ch & 31)), Ordering::SeqCst); 0 }
+    /// `pwm_disable_panic`: the real one is lock-free, and this one has no lock.
+    pub fn pwm_disable_panic(ch: u32) -> i32 { pwm_disable(ch) }
     pub fn pwm_enabled(ch: u32) -> bool { ENABLED.load(Ordering::SeqCst) & (1 << (ch & 31)) != 0 }
     pub fn pwm_set_period(_ch: u32, ns: u32) -> i32 {
         PERIOD.store(ns, Ordering::Relaxed); 0

@@ -52,6 +52,8 @@ esc-wheel-channel-canary = []
 # esc_rule.rs: the ESC clamp ignores the halt rule.
 esc-halt-canary = []
 esc-disarm-wheel-canary = []
+# esc.rs: the panic disarm leaves the outputs enabled.
+esc-disarm-panic-enabled-canary = []
 esc-refusal-silent-canary = []
 # estop.rs: the release stamps after the latch bit drops; a raced release has the refused-clear code.
 estop-stamp-after-canary = []
