@@ -6,18 +6,18 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	3023024
-aarch64-microvm	.rodata	378664
+aarch64-microvm	.text	2945216
+aarch64-microvm	.rodata	377200
 aarch64-microvm	.data	509648
 aarch64-microvm	.bss	1079344
-aarch64-microvm	reason	FS_SUBDIR_CAPS on with the shell: NODE_SUBDIR, the mint, the lend through move_kernel, the minted trees' handle count at the slot writes and clears, and the tree reads under the table lock (.text); the table of minted trees and their counts, 32 slots of 69 B (.data)
-riscv64-qemu	.text	3092330
-riscv64-qemu	.rodata	527656
+aarch64-microvm	reason	next next-b274-b277: accumulated growth of its reviewed fronts
+riscv64-qemu	.text	3015550
+riscv64-qemu	.rodata	528080
 riscv64-qemu	.data	545720
 riscv64-qemu	.bss	2359024
-riscv64-qemu	reason	FS_SUBDIR_CAPS on with the shell: NODE_SUBDIR, the mint, the lend through move_kernel, the minted trees' handle count at the slot writes and clears, and the tree reads under the table lock (.text); the table of minted trees and their counts, 32 slots of 69 B (.data)
-x86_64-microvm	.text	2761865
-x86_64-microvm	.rodata	187888
-x86_64-microvm	.data	678640
+riscv64-qemu	reason	next next-b274-b277: accumulated growth of its reviewed fronts
+x86_64-microvm	.text	2713929
+x86_64-microvm	.rodata	187904
+x86_64-microvm	.data	678832
 x86_64-microvm	.bss	1066608
-x86_64-microvm	reason	FS_SUBDIR_CAPS on with the shell: NODE_SUBDIR, the mint, the lend through move_kernel, the minted trees' handle count at the slot writes and clears, and the tree reads under the table lock (.text); the table of minted trees and their counts, 32 slots of 69 B (.data)
+x86_64-microvm	reason	next next-b274-b277: accumulated growth of its reviewed fronts
