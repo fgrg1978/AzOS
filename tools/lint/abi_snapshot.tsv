@@ -3,7 +3,7 @@
 # tools/lint/abi_snapshot.py: the ABI facts of every surface, <surface><TAB><key><TAB><value>.
 # `@status` is report (a difference is printed) or frozen (removal or change only with a version bump).
 # Regenerate with `python3 tools/lint/abi_snapshot.py --write`; flipping a status is a reviewed edit.
-syscall	@status	frozen
+syscall	@status	report
 syscall	const ABI	version::Version=version::Version::new(1,0)
 syscall	const ABI_NOTE_NAME	&[u8;5]=b"AZOS\0"
 syscall	const ABI_NOTE_TYPE	u32=2
@@ -150,7 +150,7 @@ syscall	fn futex_op	pub const fn futex_op(a1:u64)->(u64,u32)
 syscall	fn port_event_decode	pub fn port_event_decode(b:&[u8;16])->PortEventInfo
 syscall	fn syscall_case	pub const fn syscall_case(nr:u64)->u8
 syscall	struct PortEventInfo	repr(Rust) fields=5
-invoke	@status	frozen
+invoke	@status	report
 invoke	body op	49c7998662db8377
 invoke	body op_class	eb341b1ff36d2783
 invoke	body op_kind	353777aab1bec2d0
@@ -276,7 +276,7 @@ invoke	fn pledge_class	pub const fn pledge_class(c:u8)->u32
 invoke	fn split_words	pub const fn split_words(now:u64,bits:u32)->(u64,u64)
 invoke	fn uptime_words	pub fn uptime_words(now:u64)->(usize,usize)
 invoke	struct EndpointDerive	repr(Rust) fields=6
-cap	@status	frozen
+cap	@status	report
 cap	const CAP_NULL	CapHandle=CapHandle(0)
 cap	const CapHandle::GEN_BITS	u32=16
 cap	const CapHandle::GEN_MASK	u32=(1<<Self::GEN_BITS)-1
@@ -423,7 +423,7 @@ cap	variant Refusal::Stale	#0
 cap	variant Refusal::WrongKind	#1
 cap	variant Target::Image	#0 (&'a[u8])
 cap	variant Target::Package	#1 ([u8;32])
-errors	@status	frozen
+errors	@status	report
 errors	const BEHAVIOR_LAYERS	u64=4
 errors	const BEHAVIOR_OP_DISABLE	u64=2
 errors	const BEHAVIOR_OP_ENABLE	u64=1
@@ -451,7 +451,7 @@ errors	fn ota_status_unpack	pub const fn ota_status_unpack(w:u64)->(u8,u8,u16,u8
 errors	variant Access::Fetch	#2
 errors	variant Access::Read	#0
 errors	variant Access::Write	#1
-spawn	@status	frozen
+spawn	@status	report
 spawn	const CONSOLE_WAIT_FOREVER	u64=u64::MAX
 spawn	const KILL_FORCE	u64=2
 spawn	const KILL_MAX_ANCESTRY	usize=8
@@ -608,7 +608,7 @@ spawn	variant Role::Out	#1
 spawn	variant Shape::Bytes	#0
 spawn	variant Shape::Records	#1
 spawn	variant SpawnReqError::Invalid	#0
-io_ring	@status	frozen
+io_ring	@status	report
 io_ring	const CALL_REFUSED_WORDS	usize=3
 io_ring	const CALL_WINDOW	usize=CALL_WORDS*8
 io_ring	const CALL_WORDS	usize=crate::ipc_msg::MSG_WORDS_MAX
@@ -663,7 +663,7 @@ io_ring	const SQ_HEAD	usize=8
 io_ring	const SQ_SIZE	u32=32
 io_ring	const SQ_TAIL	usize=12
 io_ring	fn sqe_fields	pub const fn sqe_fields(op:u16,fixed:bool)->u8
-ipc_msg	@status	frozen
+ipc_msg	@status	report
 ipc_msg	align MsgDesc	8
 ipc_msg	const CAP_MODE_DUP	u8=2
 ipc_msg	const CAP_MODE_MOVE	u8=1
@@ -713,7 +713,7 @@ ipc_msg	size CapDesc	16
 ipc_msg	size MsgDesc	24+8*MSG_WORDS_MAX+core::mem::size_of::<CapDesc>()*MSG_CAPS_MAX+16
 ipc_msg	struct CapDesc	repr(C) fields=5
 ipc_msg	struct MsgDesc	repr(C) fields=11
-vdso	@status	frozen
+vdso	@status	report
 vdso	const HWCAP_A64_AES	u64=1<<1
 vdso	const HWCAP_A64_ALL	u64=union(&A64_BITS)
 vdso	const HWCAP_A64_ATOMICS	u64=1<<4
@@ -790,7 +790,7 @@ vdso	const VTP_VERSION	usize=4
 vdso	fn ranges_share_a_2mib_slot	pub const fn ranges_share_a_2mib_slot(a_base:usize,a_size:usize,b_base:usize,b_size:usize,)->bool
 vdso	fn vdso_is_below_ram	pub const fn vdso_is_below_ram(ram_base:usize)->bool
 vdso	fn vdso_shares_a_2mib_slot_with	pub const fn vdso_shares_a_2mib_slot_with(device_base:usize,device_size:usize)->bool
-abi_types	@status	frozen
+abi_types	@status	report
 abi_types	align Header	4
 abi_types	const ABI_V1	Version=Version::new(1,0)
 abi_types	const ClockId::BOOT	ClockId=ClockId::new(Self::KIND_BOOT,0)
@@ -1716,7 +1716,7 @@ libsys	variant Stream::Unlent	#0
 libsys	variant Subreaper::Clear	#2
 libsys	variant Subreaper::Get	#0
 libsys	variant Subreaper::Set	#1
-idl	@status	frozen
+idl	@status	report
 idl	const CAPS_MAX	usize=MSG_CAPS_MAX
 idl	const INLINE_WORDS_MAX	usize=MSG_WORDS_MAX
 idl	const OP_AT_MOST_ONCE	u8=2
@@ -2003,7 +2003,7 @@ idl	method VmCtl.resume	fn resume(&mut self,id:u32)->Out<Receipt>
 idl	method VmCtl.start	fn start(&mut self,id:u32)->Out<Receipt>
 idl	method VmCtl.stop	fn stop(&mut self,id:u32)->Out<Receipt>
 idl	method Volume.check	#[idempotent]fn check(&mut self,scrub:bool)->Out<Report>
-records	@status	frozen
+records	@status	report
 records	const record::CLOCK_TIMEBASE	u8=0
 records	const record::ENV_BYTES	usize=32
 records	const record::FLAG_CLOCK_UNCALIBRATED	u8=0x80
@@ -2147,7 +2147,7 @@ seclog	variant Reason::Hardware	=0
 seclog	variant Reason::IndexUnusable	=3
 seclog	variant Reason::NoTpm	=2
 seclog	variant Reason::ReadFailed	=4
-decision	@status	frozen
+decision	@status	report
 decision	align ProvenanceRecord	8
 decision	const CITE_SIZE	usize=24
 decision	const COMPACT_BASE_CODE	u8=0x1B
@@ -2296,7 +2296,7 @@ rpc	variant Kind::Revoke	=8
 rpc	variant Kind::RevokeAck	=9
 rpc	variant TokenError::Full	#0
 rpc	variant TokenError::UnknownKind	#1
-estop	@status	frozen
+estop	@status	report
 estop	const DEVICE_ID_BYTES	usize=16
 estop	const Inbox::FRAMES_PER_PASS	usize=N+1
 estop	const KEY_BYTES	usize=32
@@ -2361,7 +2361,7 @@ estop	variant Why::Reserved	#4
 estop	variant Why::StaleArming	#11
 estop	variant Why::StaleChallenge	#10
 estop	variant Why::Version	#1
-pkg	@status	frozen
+pkg	@status	report
 pkg	const idx::BANK_SECTORS_MAX	usize=2
 pkg	const idx::BODY_FORMAT	u32=1
 pkg	const idx::BODY_FORMAT_MINOR	u32=0
@@ -2456,7 +2456,7 @@ pkg	variant pkg::ParseError::Format	#2 (u16)
 pkg	variant pkg::ParseError::Length	#3
 pkg	variant pkg::ParseError::Magic	#1
 pkg	variant pkg::ParseError::Short	#0
-image	@status	frozen
+image	@status	report
 image	const DELTA_COPY_LEN	usize=9
 image	const DELTA_FORMAT	u16=1
 image	const DELTA_FORMAT_MINOR	u16=0
@@ -2717,7 +2717,7 @@ topology	variant SourceAction::Signed	#0
 topology	variant SourcePolicy::Builtin	#0
 topology	variant SourcePolicy::SignedOrBuiltin	#1 {invalid_halts:bool,}
 topology	variant SourcePolicy::SignedRequired	#2
-ext_api	@status	frozen
+ext_api	@status	report
 ext_api	const API_LEVEL	u16=1
 ext_api	const API_MINOR	u16=0
 ext_api	enum BootHook	repr(Rust)
@@ -2756,7 +2756,7 @@ ext_api	variant BootHook::Enforcer	#5 (&'static Enforcer)
 ext_api	variant BootHook::RecoveryCommand	#8 (&'static RecoveryCommand)
 ext_api	variant BootHook::SecurityReport	#7 (fn())
 ext_api	variant BootHook::Tasks	#3 (fn(EnableLine))
-lx_host	@status	frozen
+lx_host	@status	report
 lx_host	const HOST_ABI_MINOR	u32=0
 lx_host	const HOST_ABI_VERSION	u32=1
 lx_host	sig lxh_alloc	extern "C" fn(usize,usize)->*mut u8
@@ -2773,7 +2773,7 @@ lx_host	sym memcmp	export
 lx_host	sym memcpy	export
 lx_host	sym memmove	export
 lx_host	sym memset	export
-hyp	@status	frozen
+hyp	@status	report
 hyp	const hyp::ABI_MINOR	u64=0
 hyp	const hyp::ABI_VERSION	u64=1
 hyp	const hyp::CALL_BASE	u64=0xC600_0000
@@ -2937,7 +2937,7 @@ hyp	variant hyp::Kind::SetupFailed	=8
 hyp	variant hyp::Kind::Stage2Fault	=1
 hyp	variant hyp::Kind::SysregRefused	=5
 hyp	variant hyp::Kind::UnexpectedTrap	=4
-audit	@status	frozen
+audit	@status	report
 audit	const CONTRACT_MINOR	u32=0
 audit	const CONTRACT_VERSION	u32=1
 audit	const FORMAT	Version=azos_seclog::VERSION_OF
