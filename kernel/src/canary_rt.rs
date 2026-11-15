@@ -193,7 +193,7 @@ pub(crate) const NAMES: &[&str] = &[
     // cap.rs `note_no_slot`: a grant into a full table is refused without a
     // record (ktest `cap_table_full_refuses_with_a_record`).
     "cap-full-silent",
-    // syscall/src/exec_grant.rs `grant_for`: every image counts as granted
+    // syscall/src/exec_grant.rs `decide`: every image counts as granted
     // (ktest `exec_without_a_grant_is_refused_with_a_record`; gate rows
     // `linux: execve launch canary`).
     "exec-grant-skip",

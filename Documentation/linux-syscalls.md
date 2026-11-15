@@ -57,7 +57,7 @@ Class: `needed` is answered in full for what the measured binaries ask of it; `d
 | 214 | `brk` | needed | `SYS_INVOKE` | Personality-only: no native entry point moves the break; the native handler is reached through `SYS_INVOKE`. |
 | 215 | `munmap` | needed | `SYS_MO_UNMAP` |  |
 | 220 | `clone` | deferred | `SYS_FOREIGN_FORK`, `SYS_CAP_CLOSE`, `SYS_THREAD_CREATE` | Fork shape: a copy-on-write child reseeded from its row, counted against the row's `instances`; or a thread sharing the process's space, capabilities and descriptors. |
-| 221 | `execve` | deferred | `SYS_INVOKE`, `SYS_CAP_CLOSE`, `SYS_SPAWN_EX` | Into the caller's own row, or another Linux row the caller holds a launch grant for; the target row's scheduling applies. |
+| 221 | `execve` | deferred | `SYS_INVOKE`, `SYS_CAP_CLOSE`, `SYS_SPAWN_EX`, `SYS_CAP_INFO` | Into the caller's own row, or another Linux row the caller holds a launch grant for; the target row's scheduling applies. |
 | 222 | `mmap` | deferred | `SYS_MO_MAP`, `SYS_INVOKE` | Anonymous private maps through the memory-object calls; a file map through `SYS_INVOKE`. Never executable, never `MAP_FIXED`. |
 | 226 | `mprotect` | needed | `SYS_INVOKE` | The pages' read and write permissions, exactly, through `SYS_INVOKE`/`DOMAIN_MPROTECT`; never execute. |
 | 260 | `wait4` | needed | `SYS_INVOKE` | Reaps a child of the process. |

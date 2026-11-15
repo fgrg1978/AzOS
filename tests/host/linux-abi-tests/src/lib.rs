@@ -1655,6 +1655,7 @@ mod table_drift {
             ("clone", "SYS_CAP_CLOSE", "the failed child's descriptors are closed after the fork, no reach"),
             ("execve", "SYS_CAP_CLOSE", "the close-on-exec descriptors close through sys_close's own reach"),
             ("execve", "SYS_SPAWN_EX", "the exec hands the image to the scheduler, no native entry"),
+            ("execve", "SYS_CAP_INFO", "the ring-3 runtime finds the image's launch grant; the in-kernel exec names it itself"),
         ];
         let mut checked = 0;
         for e in TABLE {

@@ -129,7 +129,7 @@ syscalls! {
     BRK = 214, "brk", Needed, [SYS_INVOKE], ["arm:BRK"], "Personality-only: no native entry point moves the break; the native handler is reached through `SYS_INVOKE`.";
     MUNMAP = 215, "munmap", Needed, [SYS_MO_UNMAP], ["arm:MUNMAP"], "";
     CLONE = 220, "clone", Deferred, [SYS_FOREIGN_FORK, SYS_CAP_CLOSE, SYS_THREAD_CREATE], ["sys_clone", "clone_thread"], "Fork shape: a copy-on-write child reseeded from its row, counted against the row's `instances`; or a thread sharing the process's space, capabilities and descriptors.";
-    EXECVE = 221, "execve", Deferred, [SYS_INVOKE, SYS_CAP_CLOSE, SYS_SPAWN_EX], ["exec_image"], "Into the caller's own row, or another Linux row the caller holds a launch grant for; the target row's scheduling applies.";
+    EXECVE = 221, "execve", Deferred, [SYS_INVOKE, SYS_CAP_CLOSE, SYS_SPAWN_EX, SYS_CAP_INFO], ["exec_image"], "Into the caller's own row, or another Linux row the caller holds a launch grant for; the target row's scheduling applies.";
     MMAP = 222, "mmap", Deferred, [SYS_MO_MAP, SYS_INVOKE], ["sys_mmap", "sys_mmap_file"], "Anonymous private maps through the memory-object calls; a file map through `SYS_INVOKE`. Never executable, never `MAP_FIXED`.";
     MPROTECT = 226, "mprotect", Needed, [SYS_INVOKE], ["arm:MPROTECT"], "The pages' read and write permissions, exactly, through `SYS_INVOKE`/`DOMAIN_MPROTECT`; never execute.";
     WAIT4 = 260, "wait4", Needed, [SYS_INVOKE], ["sys_wait4"], "Reaps a child of the process.";
