@@ -16,6 +16,9 @@
 //! through [`civil`]. A sub-second part is dropped on a read and zero on a set:
 //! an RTC is the clock the machine had before any reference, good for seconds.
 //!
+//! One source for both placements (Kconfig `DRV_RTC_PLACEMENT`); the ring-3
+//! host carries [`SOURCE_MARKER`].
+//!
 //! The crate is pure: no unsafe, no statics, no allocation, no clock. The
 //! environment hands each chip what it reaches the hardware through: an
 //! [`Mmio`](azos_drvkit::Mmio) window (goldfish, PL031), the
@@ -31,6 +34,8 @@
 //! battery that reset it to 2000, a clock nobody ever set) is read as it is:
 //! the floor under which the kernel does not believe it is Kconfig
 //! `RTC_FLOOR_YEAR`, applied by the boot step, not here.
+
+include!(concat!(env!("OUT_DIR"), "/chip_source.rs"));
 
 pub mod civil;
 pub mod goldfish;

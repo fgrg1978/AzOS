@@ -13,6 +13,8 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_buzzer = { path = "../../../crates/drivers/buzzer" }
 azos_hwbus = { path = "../../../crates/drivers/hwbus" }
+azos_rtc = { path = "../../../crates/drivers/rtc" }
+azos_drvkit = { path = "../../../crates/drivers/kit", features = ["fake"] }
 # `PlaceSpec`, the row a host binds for; `dev-key` embeds the test key its build asks for.
 azos_topology = { path = "../../../crates/core/topology", features = ["dev-key"] }
 # The safety-read list the pulled-in host.rs and the ring-3 entry name.
@@ -29,6 +31,10 @@ bind-keeps-channel-canary = []
 # Canary: `reset` answers Ok though the device refused the write
 # (`a_refused_write_fails_the_step_under_both_harnesses` goes red).
 reset-refusal-hidden-canary = []
+
+# Canary: the RTC host serves a time the chip says is lost as the epoch
+# (`a_lost_time_is_refused` goes red).
+rtc-lost-as-zero-canary = []
 
 [profile.release]
 overflow-checks = true

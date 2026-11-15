@@ -614,6 +614,60 @@ config RTC_PCF8563_I2C_BUS
       the chip's fixed 0x51, the bus number is the I2C driver's own
       numbering (crates/drivers/bus/src/i2c.rs).
 
+choice DRV_RTC_PLACEMENT
+    prompt "Real-time clock: placement"
+    depends on DRV_RTC
+    default DRV_RTC_PLACEMENT_RING3 if DRV_RING3_DEFAULT
+    default DRV_RTC_PLACEMENT_KERNEL
+    help
+      Who drives the real-time clock chip (crates/drivers/rtc). One source
+      either way; the kernel hosts the `Clock` interface's RTC ops, the
+      write-ahead record of a set and the seeding of the wall clock in both,
+      and only the chip's registers are on the other side. Not read by any
+      safety decision.
+
+    config DRV_RTC_PLACEMENT_KERNEL
+        bool "kernel"
+        help
+          The kernel reads the chip once at boot, before the network, and
+          seeds the wall clock from it (kernel/src/boot/rtc.rs): the records
+          of the boot carry a date. No call, no task.
+
+    config DRV_RTC_PLACEMENT_RING3
+        # cargo-feature: rtc-ring3
+        bool "ring3"
+        depends on INSPECT
+        # The CMOS index port (0x70) also masks the NMI: the kernel keeps the
+        # pair, and no ring-3 grant may open it. The PCF8563 is a device of
+        # the kernel's I2C driver, which no ring-3 driver replaces.
+        depends on !ARCH_X86_64 && !DRV_RTC_PCF8563
+        help
+          Kernel feature `rtc-ring3`: the kernel leaves the chip's window
+          (the goldfish RTC or the PL031, found on the hardware bus) to the
+          ring-3 driver RTCDRV.ELF (userspace/drivers/rtc_drv), started from
+          its topology row and restarted by the component manager. It maps
+          the registers, finds the chip in the introspection tree (Kconfig
+          INSPECT) and serves the RtcChip interface on `endpoint.rtc`, which
+          only the kernel may call. The wall clock starts unset and is
+          seeded when the driver first answers (RTC_RING3_WAIT_S): the
+          records before that carry no date. A reference's step still
+          writes the chip back, through the driver.
+
+endchoice
+
+config RTC_RING3_WAIT_S
+    int "RTC in ring 3: seconds the kernel asks for the first time"
+    depends on DRV_RTC_PLACEMENT_RING3
+    range 1 600
+    default 30
+    help
+      The kernel asks the ring-3 RTC driver for the time every 100 ms from
+      boot, and seeds the wall clock from the first answer. A driver that
+      has not answered after this long is given up on with a warning and the
+      wall clock stays unset until a reference sets it. Too small gives up
+      on a driver the component manager starts late; too large only delays
+      the warning on a machine whose driver never comes up. Costs no RAM.
+
 menu "SPI bus"
 
 config SPI_PL022

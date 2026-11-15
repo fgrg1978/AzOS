@@ -11,9 +11,14 @@ azos_abi = { path = "../abi" }
 azos_buzzer = { path = "../../drivers/buzzer" }
 azos_devif = { path = "../devif" }
 azos_hwbus = { path = "../../drivers/hwbus" }
+azos_rtc = { path = "../../drivers/rtc" }
+azos_libsys = { path = "../libsys", optional = true }
 azos_safety_list = { path = "../safety-list" }
 
 [features]
+# The ring-3 endpoint loop (`ring3.rs`), which links libsys: a ring-3 host's
+# build turns it on, the kernel's does not.
+ring3 = ["dep:azos_libsys"]
 # Canary (tests/host/devhost-tests): the buzzer host's `quiesce` keeps the sound
 # it was playing, so a timed step still reaches the channel.
 quiesce-keeps-sound-canary = []
@@ -23,3 +28,6 @@ bind-keeps-channel-canary = []
 # Canary: `reset` answers Ok though the device refused the write
 # (`a_refused_write_fails_the_step_under_both_harnesses` goes red).
 reset-refusal-hidden-canary = []
+# Canary (tests/host/devhost-tests): the RTC host serves a time the chip says is
+# lost as the epoch (`a_lost_time_is_refused` goes red).
+rtc-lost-as-zero-canary = []

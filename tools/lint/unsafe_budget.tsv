@@ -135,6 +135,7 @@ tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-
 userspace/bench/latbench	3	0	0	0	0	-
 userspace/bench/vsbench	202	12	7	3	0	-
 userspace/drivers/rng_drv	3	0	0	0	0	-
+userspace/drivers/rtc_drv	2	0	0	0	0	-
 userspace/lib/audit	1	0	0	0	0	-
 userspace/lib/compose	0	0	0	0	1	-
 userspace/lib/compositor	1	0	0	0	0	-

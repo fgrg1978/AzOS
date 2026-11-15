@@ -1222,6 +1222,11 @@ rtc = ["dep:azos_rtc", "dep:azos_drvkit"]
 # Kconfig DRV_RTC_PCF8563: the PCF8563 on I2C, for a board without a
 # memory-mapped RTC.
 rtc-pcf8563 = ["rtc"]
+# Kconfig DRV_RTC_PLACEMENT = ring3: the chip is the ring-3 driver RTCDRV.ELF's,
+# whose topology row it adds; the kernel hosts the `Clock` interface's RTC ops
+# over a call to it (kernel/src/boot/rtc/ring3.rs). Without it (the default)
+# the kernel drives the chip itself.
+rtc-ring3 = ["rtc", "azos_topology/rtc-ring3"]
 # Kconfig SPI_PL022 / SPI_DESIGNWARE: the PL022 and DesignWare APB SSI SPI
 # masters, bound from the device tree (kernel/src/boot/hwbus.rs reads each
 # node's clock and cs-gpios through the SoC frameworks).

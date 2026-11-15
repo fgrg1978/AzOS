@@ -52,8 +52,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use azos_buzzer::{Pwm, BUZZER_PWM_CHANNEL, SOURCE_MARKER};
 use azos_devhost_api::buzzer::{BuzzerHost, Played};
-use azos_devhost_api::{DeviceHost, HostLock, Who};
-use azos_devif::MsgDesc;
+use azos_devhost_api::ring3::serve;
+use azos_devhost_api::{DeviceHost, HostLock};
 use azos_safety_list::PlaceSpec;
 use azos_libsys as sys;
 use azos_drvkit::PortIo;
@@ -290,35 +290,6 @@ pub extern "C" fn _start() -> ! {
             let _ = sys::futex_wake(&CHANGED, 1);
         },
     )
-}
-
-/// What a ring-3 host is told of its caller: the badge the call came with.
-struct Badge(u32);
-
-impl Who for Badge {
-    fn badge(&self) -> u32 {
-        self.0
-    }
-}
-
-/// The endpoint loop of a ring-3 host: each call, `before` it is served and
-/// `after`, answered. A driver a safety decision reads has no ring-3 host, so
-/// this does not build for one.
-fn serve<H: DeviceHost>(host: &H, before: impl Fn(), after: impl Fn()) -> ! {
-    const { assert!(!azos_safety_list::safety_read(H::DRIVER), "a driver a safety decision reads has no ring-3 host") };
-    loop {
-        let mut req = MsgDesc::default();
-        let Ok(Some(call)) = sys::ipc::accept_msg(&mut req) else {
-            // Nothing arrived (a spurious wake): wait again.
-            sys::yield_now();
-            continue;
-        };
-        let mut rep = MsgDesc::default();
-        before();
-        host.serve(&Badge(req.badge as u32), &req, &mut rep);
-        after();
-        let _ = sys::ipc::reply_msg(call, &rep);
-    }
 }
 
 #[panic_handler]

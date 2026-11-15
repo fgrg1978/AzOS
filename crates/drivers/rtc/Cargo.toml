@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
+build = "build.rs"
 description = """
 Real-time clock drivers: the `Rtc` trait and four chips behind it, the QEMU
 goldfish RTC (riscv64), the PL031 (aarch64 `virt`), the MC146818 CMOS clock
@@ -14,5 +15,6 @@ that behaves like it.
 """
 
 [dependencies]
-azos_drvkit = { workspace = true }
-azos_devif = { workspace = true }
+# Paths, not `workspace = true`: userspace/drivers/rtc_drv builds standalone.
+azos_drvkit = { path = "../kit" }
+azos_devif = { path = "../../core/devif" }
