@@ -383,7 +383,6 @@ pub fn kmem_charge(key: u32, class: u8, bytes: u64) -> bool {
 
 /// Give `bytes` of `class` back to the Domain `key` names. Atomic
 /// subtractions only: safe under any lock.
-#[inline]
 pub fn kmem_discharge(key: u32, class: u8, bytes: u64) {
     if let Some(f) = KMEM_DISCHARGE_HOOK.get() {
         f(key, class, bytes);
@@ -1496,7 +1495,6 @@ fn move_cap_once(
 /// `perms` there and `granted` here. A move that drops `READ` is, for a port
 /// binding, the revoke of the capability the binding was made through (every
 /// bind takes `READ`): the arriving capability could not have made it.
-#[inline]
 fn moved_event(from: usize, to: usize, kind: crate::cap::CapType, perms: CapPerms, granted: CapPerms, resource: u32) {
     if perms.contains(CapPerms::READ) && !granted.contains(CapPerms::READ) {
         cap_event(CapEvent::Revoked { slot: from, kind, perms, resource });
@@ -1514,7 +1512,6 @@ fn moved_event(from: usize, to: usize, kind: crate::cap::CapType, perms: CapPerm
 static MSI_BOUND: [core::sync::atomic::AtomicBool; MAX_TASKS] = [const { core::sync::atomic::AtomicBool::new(false) }; MAX_TASKS];
 
 /// The domain of `tid` bound a message-signalled slot.
-#[inline]
 pub fn note_msi_bound(tid: u32) {
     if let Some(i) = slot_for(tid) {
         MSI_BOUND[i].store(true, Ordering::Release);
@@ -1523,7 +1520,6 @@ pub fn note_msi_bound(tid: u32) {
 
 /// The domain of `tid` holds no message-signalled binding any more (they were
 /// all released).
-#[inline]
 pub fn forget_msi_bound(tid: u32) {
     if let Some(i) = slot_for(tid) {
         MSI_BOUND[i].store(false, Ordering::Release);
