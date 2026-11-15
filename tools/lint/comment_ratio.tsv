@@ -4,11 +4,11 @@
 # `///`, `//!` and `//` lines. A crate may not rise above both this and the
 # 150 per mille target; `--write` records a drop in the same commit.
 # crate	lines	doc	inner	plain	permille
-arch/aarch64	17235	3271	1255	1250	335
-arch/api	6099	2080	387	191	436
+arch/aarch64	17291	3272	1257	1251	334
+arch/api	6121	2087	391	191	436
 arch/facade	97	23	18	17	598
-arch/riscv	10856	1841	832	809	321
-arch/x86_64	20105	3213	1379	998	278
+arch/riscv	10865	1843	832	810	321
+arch/x86_64	20109	3215	1379	998	278
 crates/core/abi	8335	3220	706	280	505
 crates/core/actuation	10681	2729	533	927	392
 crates/core/azos-config	783	90	19	56	211
@@ -123,7 +123,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	17718	3790	336	2254	360
 crates/net/tftp	878	197	73	113	436
-kernel	77020	8159	4076	8392	268
+kernel	77025	8159	4079	8392	268
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8543	1450	90	810	275
 userspace/bench/vssrv	45	3	16	2	467
