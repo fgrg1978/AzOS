@@ -103,7 +103,7 @@ pub use fastcall::{FastIpcReply, FastIpcWait};
 /// Release **every** per-task resource `tid` holds. This is the function the
 /// scheduler's task-exit hook must call.
 ///
-/// **WHY it exists (W3-F7):** the exit hook registered in `kernel/src/boot/sched.rs`
+/// **WHY it exists (W3-F7):** the exit hook registered in `kernel/src/boot/sched/task.rs`
 /// was `handle_revoke_all`, which cleans only the *legacy* global handle
 /// table. Two other per-task resource classes were never reclaimed:
 ///
@@ -210,7 +210,7 @@ fn release_all<C: azos_irq::IrqChip>(chip: &C, tid: u32, keep_named_endpoints: b
 /// This is `azos_sched::TaskHooks::fork` — the fork-time mirror of the exit
 /// hook that reaches [`task_release_all`], installed with it for the same
 /// reason: `crates/core/ipc` depends on `crates/core/sched`, so `sched`
-/// cannot call into `ipc` directly (`kernel/src/boot/sched.rs`, `TASK_HOOKS`).
+/// cannot call into `ipc` directly (`kernel/src/boot/sched/task.rs`, `TASK_HOOKS`).
 ///
 /// Called from `sys_fork_impl`, still running as the PARENT (no context
 /// switch has happened), so `parent_tid` is exactly `current_task_tid()` at

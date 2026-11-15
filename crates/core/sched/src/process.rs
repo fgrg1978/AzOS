@@ -2372,7 +2372,7 @@ fn fork_hooked_inner(
     // grant is in the child's cap table before the child can ever run a
     // single user instruction. Through `TaskHooks::fork` (`crates/core/ipc`
     // depends on `crates/core/sched`, so this crate cannot call `azos_ipc`
-    // directly): `kernel/src/boot/sched.rs` installs `azos_ipc::task_fork_grant`.
+    // directly): `kernel/src/boot/sched/task.rs` installs `azos_ipc::task_fork_grant`.
     // Before the install it is a silent no-grant, never a failed fork.
     crate::scheduler::invoke_task_fork_hook(crate::current_task_tid(), child_tid);
     crate::prof::add(6, t_ph);

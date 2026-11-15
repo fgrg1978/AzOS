@@ -611,7 +611,7 @@ Source: `crates/core/actuation/src/logger.rs` (`receipt_ages`,
 `commit_effect_record`, `NO_RECEIPT_AGE`), `crates/core/caps/src/cap.rs`
 (`caveat::RECEIPT`, `caveat::receipt`, `ReceiptProbe`, `set_receipt_probe`,
 `CapTable::receipt_refusal`), `crates/core/decision/src/receipt.rs`
-(`MISSING`, `OLD`, `CONTRADICTED`, `word`, `Refusal`), `kernel/src/boot/sched.rs`.
+(`MISSING`, `OLD`, `CONTRADICTED`, `word`, `Refusal`), `kernel/src/boot/caps/mod.rs`.
 
 ## Storage and network envelopes
 

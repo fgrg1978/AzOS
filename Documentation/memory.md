@@ -769,7 +769,7 @@ is refused. Paged objects are kernel-owned and charged to no Domain.
 Source: `crates/core/mm/src/budget.rs`, `crates/core/sched/src/domain.rs`,
 `crates/core/sched/src/scheduler/budget.rs`,
 `crates/core/mm/src/memobj.rs`, `crates/core/caps/src/cap_store.rs`,
-`kernel/src/boot/sched.rs`.
+`kernel/src/boot/ipc/mod.rs`, `kernel/src/boot/caps/mod.rs`.
 
 ## Reclaim order
 

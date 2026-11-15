@@ -9673,7 +9673,7 @@ rt_io_canary_row() { # <label> <isa: rv|arm>
     kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
     rm -f "$img" "$kimg"
     # Anchored on what only the check's panic prints: its site and the task.
-    if tr -d '\r' <"$log" | grep -a -A3 'KERNEL PANIC' | qgrep -q '^  at kernel/src/boot/sched\.rs:' \
+    if tr -d '\r' <"$log" | grep -a -A3 'KERNEL PANIC' | qgrep -q '^  at kernel/src/boot/rt/mod\.rs:' \
        && tr -d '\r' <"$log" | grep -a -A3 'KERNEL PANIC' | qgrep -q 'task=rt-motor$'; then
         ok; echo "      rt-motor's own flush stopped the kernel at the block layer (canary)"; rm -f "$log"
     else
@@ -20432,10 +20432,10 @@ PY
     # FAT32 writes and an fsync through the io_ring worker and never enters
     # the block layer. Its canary `ioring-rt-inline` runs them inline on the
     # RT task: the check panics and the run bails out in that test.
-    # The panic line names the file only: boot/sched.rs's one panic on a
+    # The panic line names the file only: boot/rt/mod.rs's one panic on a
     # block-layer path is `rt_block_io_check` ("[RT-IO] ... entered the block
     # layer").
-    KTEST_RT_IO_PANIC='^not ok [0-9]+ - ioring_fsync_completes_after_flush # panic at kernel/src/boot/sched\.rs:'
+    KTEST_RT_IO_PANIC='^not ok [0-9]+ - ioring_fsync_completes_after_flush # panic at kernel/src/boot/rt/mod\.rs:'
     par "ktest disk (rv)" ktest_row "ktest disk (rv)" rv "" "" "" "" $AZOS_OUT/build/disk.img
     par "ktest disk (arm)" ktest_row "ktest disk (arm)" arm "" "" "" "" $AZOS_OUT/build/disk-aarch64.img
     par "ktest disk RT-inline canary (rv)" ktest_row "ktest disk RT-inline canary (rv)" rv "" \
@@ -20882,7 +20882,7 @@ CPU 5 lacks hwcap bits"
     par "ktest why durable-off canary (arm)" ktest_row_nodur "ktest why durable-off canary (arm)" arm "" "why_resolves_a_refused_reservation"
     # A real CPU stop and start, on a kernel with CPU_HOTPLUG (off in the robot cell
     # `ktest_row` builds): the ERE proves the stops happened, the canaries that each
-    # hotplug_* test sees its race (`hotplug_ktests`, kernel/src/boot/sched.rs).
+    # hotplug_* test sees its race (`hotplug_ktests`, kernel/src/boot/sched/ktests/hotplug.rs).
     ktest_row_hotplug() {
         local isa="$2" defc cfg
         defc="$(gate_defc "$([ "$isa" = arm ] && echo a64 || echo rv)" "$KTEST_FEATS")"
@@ -20976,7 +20976,7 @@ CPU 5 lacks hwcap bits"
     # QoS timer tolerance: `sc::timer_slack_us` gives the stop, deadline and
     # real-time classes the fair class's window (`qos-rt-slack-canary`, a
     # cargo feature: the arm path takes no runtime canary).
-    # The fair tree against the ready lists (`kernel/src/boot/sched.rs`, `fair_tree_ktests`).
+    # The fair tree against the ready lists (`kernel/src/boot/sched/ktests/fair_tree.rs`, `fair_tree_ktests`).
     par "ktest fair late unlink canary (rv)" ktest_row "ktest fair late unlink canary (rv)" rv ",eevdf-late-unlink-canary" "fair_unlink_keeps_the_claim zz_no_tree_refusal_since_boot"
     par "ktest fair late unlink canary (arm)" ktest_row "ktest fair late unlink canary (arm)" arm ",eevdf-late-unlink-canary" "fair_unlink_keeps_the_claim zz_no_tree_refusal_since_boot"
     par "ktest fair enqueue priority canary (rv)" ktest_row "ktest fair enqueue priority canary (rv)" rv ",eevdf-place-reread-canary" "fair_enqueue_reads_one_priority"

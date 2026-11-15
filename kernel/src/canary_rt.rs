@@ -224,7 +224,7 @@ pub(crate) const NAMES: &[&str] = &[
     // the bound or the next pass (gate row `net queue: lane gate canary`: the
     // vsbench TCP bulk lanes move).
     "net-no-end-ring",
-    // boot/sched.rs `rt_console_caller`: a real-time task's console output
+    // boot/rt/mod.rs `rt_console_caller`: a real-time task's console output
     // waits for the wire (ktest `console_rt_lines_only_append`).
     "rt-console-own",
     // The same for the probe's ring-3 console writes only
@@ -267,7 +267,7 @@ pub(crate) const NAMES: &[&str] = &[
     // frame of zeros, so what reaches a reader is not what the camera
     // produced (gate row `frame reaches ring 3` and its canary).
     "frame-blank",
-    // boot/sched.rs `create_ioring_worker_task`: an RT submitter's io_ring
+    // boot/ipc/mod.rs `create_ioring_worker_task`: an RT submitter's io_ring
     // file entries run inline again, so a disk boot's RT block-I/O check
     // panics (ktest `ioring_rt_file_entries_never_block`).
     "ioring-rt-inline",
@@ -370,7 +370,7 @@ pub(crate) const NAMES: &[&str] = &[
     // ring-3 INA219 host through its quiet window (rows `... INA219 idle
     // wake-up canary`).
     "ina219-idle-busy",
-    // boot/sched.rs task-exit hook: the named endpoints of a component
+    // boot/sched/exit.rs task-exit hook: the named endpoints of a component
     // manager child it restarts are freed, not held (rows `userspace: a
     // crashed ring-3 driver is restarted ... hold canary`).
     "manager-hold-skip",
@@ -378,7 +378,7 @@ pub(crate) const NAMES: &[&str] = &[
     "hung-cpu-blind",
     "rcu-idle-qs-skip",
     "rcu-free-no-grace",
-    // boot/sched.rs `create_rcu_callback_task`: the callback task ignores the RT mask and
+    // boot/sched/kthreads.rs `create_rcu_callback_task`: the callback task ignores the RT mask and
     // takes CPU 0 (ktest `rcu_callbacks_stay_off_the_rt_cpus`).
     "rcu-nocbs-off",
     "lockdep-rcu-sleep",
@@ -583,11 +583,11 @@ pub(crate) const NAMES: &[&str] = &[
     // boosted while they sleep (ktest `futex_requeue_pi_hands_the_mutex_over`
     // under FUTEX_PI).
     "futex-requeue-pi-no-proxy",
-    // boot/sched.rs `console_drop_veto`: the ktest's probe task may not wait
+    // boot/rt/mod.rs `console_drop_veto`: the ktest's probe task may not wait
     // for the console, so its line is dropped into the full deferred buffer
     // as before XC (ktest `console_task_line_waits_never_drops`).
     "console-drop",
-    // boot/sched.rs `install_sched_hooks`: the flight recorder's RT-caller
+    // boot/rt/mod.rs `install_rt_hooks`: the flight recorder's RT-caller
     // probe is never installed, so an RT caller of `logger_flush` flushes
     // itself (ktest `logger_rt_probe_installed`).
     "rt-probe-skip",
@@ -696,7 +696,7 @@ pub(crate) const NAMES: &[&str] = &[
     // user page table is no longer refused a user-range VA by the copy
     // helpers (ktest `copyout_refused_in_kernel_context`).
     "copyout-raw-kernel-ctx",
-    // boot/sched.rs `task_release_all_resources`: a dying commander's wheels
+    // boot/sched/exit.rs `task_release_all_resources`: a dying commander's wheels
     // are stopped after its writeback and device releases, not first (ktest
     // `motor_commander_exit_stops_its_wheels`).
     "commander-exit-late",

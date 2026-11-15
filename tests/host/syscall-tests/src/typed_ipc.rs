@@ -1045,7 +1045,7 @@ fn a_typed_wait_checks_capability_and_out_pointer_before_it_dequeues() {
     become_task(a, pt);
 }
 
-/// The protect hook the kernel registers (`kernel/src/boot/sched.rs`), over the
+/// The protect hook the kernel registers (`kernel/src/boot/ipc/mod.rs`), over the
 /// real `vmm` this crate runs on the host.
 fn host_protect(root: usize, va: usize, pages: usize, write: bool) -> usize {
     let end = va + pages * azos_arch::mmu::PAGE_SIZE;
@@ -2002,7 +2002,7 @@ fn a_munmap_over_more_records_than_one_pass_cuts_takes_them_all() {
     assert!(azos_mm::vmm::user_range_vacant(pt, first as usize, first as usize + n * page));
 }
 
-/// The take's halves as the kernel registers them (`kernel/src/boot/sched.rs`),
+/// The take's halves as the kernel registers them (`kernel/src/boot/ipc/mod.rs`),
 /// each shootdown recorded with whether the object table was held.
 fn take_clear(root: usize, va: usize) -> azos_ipc::memobj::LeafClear {
     azos_mm::vmm::clear_user_leaf_unflushed(root, va)

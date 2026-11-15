@@ -164,7 +164,7 @@ pub fn arm_postreloc_canaries(tamper: bool, skip: bool, commit_first: bool, unju
 }
 
 /// Task `tid` has exited: its unused tokens go with it (the exit hook,
-/// `kernel/src/boot/sched.rs`). Returns how many were dropped.
+/// `kernel/src/boot/sched/exit.rs`). Returns how many were dropped.
 pub fn module_tokens_release(tid: u32) -> usize {
     #[cfg(feature = "lx-server-per-device")]
     PINS.lock().release(tid);

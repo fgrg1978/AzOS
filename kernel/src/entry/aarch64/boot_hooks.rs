@@ -1201,7 +1201,7 @@ pub fn install_resume() {
     crate::entry::aarch64::resume::install();
 }
 
-/// ktest `user_visible_state_is_set_on_every_cpu` (`boot/sched.rs`): the
+/// ktest `user_visible_state_is_set_on_every_cpu` (`boot/sched/ktests/user_state.rs`): the
 /// registers [`user_visible_state_wrong`] reads, by its `bad` index.
 #[cfg(feature = "ktest")]
 pub(crate) const USER_STATE: &[&str] = &["TPIDRRO_EL0", "CNTKCTL_EL1", "SCTLR_EL1", "MDSCR_EL1", "AMUSERENR_EL0"];

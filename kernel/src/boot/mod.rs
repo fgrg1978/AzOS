@@ -90,7 +90,17 @@ pub(crate) fn inspect_num(n: u64) -> inspect_metrics::Num {
     inspect_metrics::Num::name("", n)
 }
 mod sched;
-pub(crate) use sched::*;
+pub(crate) use sched::kthreads::{create_rcu_callback_task, create_sys_wdt_task};
+// The scheduler hook table's owners: each subsystem's hooks, tasks and tests under its own directory.
+mod sync;
+mod ipc;
+pub(crate) use ipc::create_ioring_worker_task;
+mod caps;
+mod fs;
+#[cfg(any(feature = "system-suspend", feature = "ktest"))]
+pub(crate) use fs::fs_wb_hold;
+pub(crate) use fs::{create_fs_writeback_task, fs_wb_now_ms, fs_wb_wake};
+mod rt;
 // kernel_main's Phase 5: the topology and what it declares, then the scheduler.
 mod sched_init;
 pub(crate) use sched_init::init_scheduler;
@@ -258,3 +268,22 @@ pub(crate) use percpu::*;
 pub(crate) mod fb;
 // Entered from `boot.S` by symbol (`#[no_mangle]`); nothing in Rust names them.
 pub(crate) mod smp;
+
+/// The scheduler's hook installation, in the order it has always run. Each step is the
+/// stretch of the one old body that its subsystem owns (`sched/`, `sync/`, `ipc/`,
+/// `caps/`, `rt/`), inlined back into the one frame `kernel_main` runs on the boot stack.
+#[inline(always)]
+pub(crate) fn install_sched_hooks() {
+    sync::install_lockdep_hooks();
+    sched::install_task_hooks();
+    sched::install_ushell_hooks();
+    ipc::install_memobj_hooks();
+    caps::install_cap_hooks();
+    sched::install_ipc_runtime();
+    sync::install_waitgraph_hooks();
+    sched::install_sched_runtime();
+    sync::install_futex_hooks();
+    sync::install_waitqueue_hooks();
+    rt::install_rt_hooks();
+    rt::install_decision_hooks();
+}

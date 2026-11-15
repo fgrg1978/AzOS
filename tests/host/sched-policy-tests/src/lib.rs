@@ -1037,7 +1037,7 @@ mod rt_exemption {
     #[test]
     fn only_the_kernel_safety_loops_are_exempted() {
         const TASKS: &str = include_str!("../../../../kernel/src/tasks/create.rs");
-        const BOOT_SCHED: &str = include_str!("../../../../kernel/src/boot/sched.rs");
+        const BOOT_SCHED: &str = include_str!("../../../../kernel/src/boot/sched/kthreads.rs");
         const KILL_SWITCH: &str = include_str!("../../../../crates/drivers/kill-switch/src/lib.rs");
         const ROBOT_LOOPS: &str = include_str!("../../../../crates/domains/robot/safety-core/src/actuation.rs");
         const ROBOT_SENSORS: &str = include_str!("../../../../crates/domains/robot/safety-core/src/sensor_tasks.rs");
@@ -2272,7 +2272,7 @@ mod exec_hook {
             at("set_current_user_info(") < at("invoke_task_exec_hook(") && at("invoke_task_exec_hook(") < at("set_current_task_exec_slots("),
             "the exec hook must run after the new space is current and before the old one is handed over"
         );
-        let boot = code(include_str!("../../../../kernel/src/boot/sched.rs"));
+        let boot = code(include_str!("../../../../kernel/src/boot/sched/task.rs"));
         assert!(
             boot.contains("exec: azos_ipc::memobj::memobj_exec,") && boot.contains("azos_sched::install_task_hooks(&TASK_HOOKS)"),
             "the kernel no longer installs memobj_exec as the exec hook"
