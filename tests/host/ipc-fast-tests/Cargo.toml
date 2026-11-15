@@ -47,3 +47,7 @@ version-exact-canary = []
 version-major-ignored-canary = []
 version-minor-unchecked-canary = []
 version-size-unchecked-canary = []
+# Pulled in by #[path] from crates/core/abi/src/ipc_msg.rs.
+msg-write-back-whole-canary = []
+# Pulled in by #[path] from crates/core/abi/src/version.rs.
+version-newer-served-canary = []
