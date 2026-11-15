@@ -64,29 +64,29 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 895. Domains: 11.
+Options and choices: 920. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 859 | 241 | 36 | 0 |
-| robot | 891 | 273 | 4 | 31 |
-| industrial | 860 | 257 | 35 | 0 |
-| automotive | 859 | 260 | 36 | 0 |
-| firmware | 832 | 193 | 63 | 0 |
-| iot-hmi | 859 | 265 | 36 | 0 |
-| wearable | 832 | 208 | 63 | 0 |
-| gateway | 859 | 256 | 36 | 0 |
-| desktop | 859 | 268 | 36 | 0 |
-| server | 859 | 264 | 36 | 0 |
-| microvm | 859 | 224 | 36 | 0 |
+| generic | 874 | 245 | 46 | 0 |
+| robot | 916 | 281 | 4 | 41 |
+| industrial | 875 | 264 | 45 | 0 |
+| automotive | 874 | 267 | 46 | 0 |
+| firmware | 844 | 195 | 76 | 0 |
+| iot-hmi | 874 | 266 | 46 | 0 |
+| wearable | 844 | 206 | 76 | 0 |
+| gateway | 874 | 261 | 46 | 0 |
+| desktop | 874 | 276 | 46 | 0 |
+| server | 874 | 272 | 46 | 0 |
+| microvm | 874 | 229 | 46 | 0 |
 
 ### Domain-specific features
 
 Available in exactly one domain:
 
-- robot (31): `EFFECT_FRESHNESS`, `EFFECT_IRREVERSIBLE_DURABLE`, `EFFECT_LEASES`, `EFFECT_SPECULATION`, `EFFECT_WRITE_AHEAD`, `EXT_ROBOT`, `FLIGHT_TOOL_DRIVETRAIN`, `FRAME_POOL_BACKPRESSURE`, `FRAME_POOL_OVERWRITE_OLDEST`, `GEOFENCE`, `LINK_PROVISIONING_ENFORCED`, `MOTOR_COMMANDER_EXIT_STOP`, `PCI_SOC_HOST`, `RC_FAILSAFE_ESTOP`, `RC_INPUT`, `ROBOT_ACKERMANN`, `ROBOT_DRONE`, `ROBOT_HUMANOID`, `ROBOT_NONE`, `ROBOT_WHEELED`, `SOC_FRAMEWORKS`, `SOC_JH7110`, `SOC_K1`, `TOPOLOGY_DRIVETRAIN`, `USB_UVC`, `USERSPACE_BEHAVIOR`, `USERSPACE_COMPCLI`, `USERSPACE_FLIGHT`, `USERSPACE_REFLEX`, choice FRAME_POOL_POLICY, choice Robot type
+- robot (41): `EFFECT_FRESHNESS`, `EFFECT_IRREVERSIBLE_DURABLE`, `EFFECT_LEASES`, `EFFECT_SPECULATION`, `EFFECT_WRITE_AHEAD`, `ESTOP_DEADMAN_CONTAIN`, `ESTOP_DEADMAN_LATCH`, `ESTOP_DEADMAN_OFF`, `ESTOP_INGRESS`, `ESTOP_INGRESS_ETH`, `ESTOP_INGRESS_RELEASE`, `ESTOP_INGRESS_UART`, `ESTOP_INGRESS_UDP`, `ESTOP_LEGACY_UART`, `EXT_ROBOT`, `FLIGHT_TOOL_DRIVETRAIN`, `FRAME_POOL_BACKPRESSURE`, `FRAME_POOL_OVERWRITE_OLDEST`, `GEOFENCE`, `LINK_PROVISIONING_ENFORCED`, `MOTOR_COMMANDER_EXIT_STOP`, `PCI_SOC_HOST`, `RC_FAILSAFE_ESTOP`, `RC_INPUT`, `ROBOT_ACKERMANN`, `ROBOT_DRONE`, `ROBOT_HUMANOID`, `ROBOT_NONE`, `ROBOT_WHEELED`, `SOC_FRAMEWORKS`, `SOC_JH7110`, `SOC_K1`, `TOPOLOGY_DRIVETRAIN`, `USB_UVC`, `USERSPACE_BEHAVIOR`, `USERSPACE_COMPCLI`, `USERSPACE_FLIGHT`, `USERSPACE_REFLEX`, choice Dead-man: what silence of the operator does, choice FRAME_POOL_POLICY, choice Robot type
 
 On by default in exactly one domain, available in others:
 
@@ -668,8 +668,11 @@ On by default in exactly one domain, available in others:
 | `LINUX_ABI` | Linux syscall personality (static Linux binaries) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `LINUX_DRIVERS` | Linux driver support (ring-3 servers) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `LINUX_RUNTIME` | Host the Linux personality in a ring-3 runtime (trap reflect) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `LX_MODULE_MAP_PER_ID` | A Linux class server loads only what its admitted devices need | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `LX_MODULE_POSTRELOC_DIGEST` | MAP_X binds the relocated module text to a build-time digest | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `LX_SERVER_PER_DEVICE` | One Linux server per device, not one per driver class | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `LX_SERVER_SKELETON` | Server skeleton only (development) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `PERSONALITY_FOREIGN` | Foreign-ABI family: a ring-3 runtime hosts another system's calls (provisional) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
 | `USERLAND_BOTH` | Both: native userland plus a Linux box | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
 | `USERLAND_LINUX` | Linux: BusyBox through the Linux personality | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USERLAND_NATIVE` | Native: our shell and tools, no Linux personality | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ● |
@@ -809,6 +812,8 @@ On by default in exactly one domain, available in others:
 | `DECISION_RECORDS_CONSOLE` | Print every decision record on the console | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `DECISION_RECORDS_DEV` | Explainable decision records: the ring, every rule | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `DECISION_REFUSALS_DURABLE` | Explainable decision records: durable receipt of every refusal | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DECISION_SLACK` | Explainable decision records: the slack of a refusal | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RECEIPT_PROVENANCE` | Decision receipts: who held the authority, which row signed, which writer | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/kernel/Kconfig.energy
 
@@ -819,6 +824,8 @@ On by default in exactly one domain, available in others:
 | `ENERGY` | Energy-aware scheduling: utilisation tracking and the energy model | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ● | ○ |
 | `ENERGY_UTIL_PELT` | PELT-like geometric decay, half-life 32 periods | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ENERGY_UTIL_WINDOW` | Window (WALT-like): max(last window, mean of the last four) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `FAN` | Thermal framework: fans as cooling devices (pwm-fan) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
+| `FAN_TACH` | Fans: tachometer speed and stall detection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `THERMAL` | Thermal framework: zones, trips and cooling by OPP capping | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ● | ● | ○ |
 | choice | Utilisation tracker (with ENERGY) | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW | ● WINDOW |
 
@@ -848,8 +855,10 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `CAP_SLOT_EXT` | Capability slots are 128 bits: badge and rights width | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `CAP_WEAK` | Weak (transitively read-only) capabilities for shadow rows | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `DOMAIN_CAP` | A spawn mints a Cap&lt;Domain&gt; for the child: alert and narrow by handle | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| `DOMAIN_DEATH_NOTICE` | A Domain's end is a port source (PORT_SRC_DOMAIN) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DOMAIN_CAP` | A Cap&lt;Domain&gt; also describes and narrows the child (DOMAIN_INFO, DOMAIN_NARROW) | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ● |
+| `DOMAIN_DEATH_NOTICE` | A Domain's end is a port source (PORT_SRC_DOMAIN) | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ● |
+| `IPC_CALL_BUDGET_ENFORCE` | IPC: a server's budget per call bounds the reservation it runs on | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ● |
+| `IPC_DEADLINE_CHAIN` | IPC: a call made while serving a call with a deadline is held to that deadline | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ● |
 | `IPC_FASTPATH` | IPC fast path: a call or reply to a parked peer skips the dispatch | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `IPC_FASTPATH_RESUME` | IPC fast path: finish a parked peer's syscall and start it at its exit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `IPC_LABELS` | IPC: provenance labels, and the effect gate's meet over them | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
@@ -1003,6 +1012,7 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `CONSOLE_RT_APPEND_ONLY` | Real-time callers of the kernel log only append to the console | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `DECISD_SEAL_MARK` | Sealed security log: why says whether a decision is sealed | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `DOMAIN_ENTRY_COUNTERS` | Count kernel entries per Domain by foundational case | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `INSPECT` | Introspection tree: kernel state as read-only memory (no /proc, no system call) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `KLOG` | Structured kernel log: every log line as a record in a ring ring 3 reads | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
@@ -1062,6 +1072,7 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `CONSOLE_LOGIN` | Console login: the native shell starts only after a secure-attention login | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRIVER_SWAP` | Live update of a supervised server: the recovery console's swap command | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KERNEL_CMDLINE_INIT` | Honour init=/fat/NAME.ELF on the kernel command line (development, secure boot off) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `RECOVERY_CONSOLE` | Recovery console: a kernel console task for when ring 3 cannot start | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
 
@@ -1115,6 +1126,13 @@ On by default in exactly one domain, available in others:
 | choice `DRV_BUZZER_PLACEMENT` | Piezo buzzer: starting placement | ○ | ● RING3 | ● RING3 | ● RING3 | ○ | ● RING3 | ● RING3 | ○ | ○ | ○ | ○ |
 | choice `DRV_INA219_PLACEMENT` | INA219 power monitor: placement | ○ | ● RING3 | ● RING3 | ● RING3 | ○ | ● RING3 | ● RING3 | ○ | ○ | ○ | ○ |
 | choice `HWBUS_AUTOBIND` | Hardware bus: which detected devices get a driver (HWBUS_AUTOBIND) | ● AUTO | ● TOPOLOGY | ● TOPOLOGY | ● TOPOLOGY | ● TOPOLOGY | ● AUTO | ● TOPOLOGY | ● AUTO | ● AUTO | ● AUTO | ● AUTO |
+
+### Drivers / CAN bus
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `CAN_LOOPBACK` | CAN: loopback controller (no wire) | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `CAN_MCP2515` | CAN: Microchip MCP2515 on SPI | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ### Drivers / DMA and IOMMU
 
@@ -1172,6 +1190,23 @@ On by default in exactly one domain, available in others:
 | choice `DRV_VIRTIO_RNG_PLACEMENT` | virtio entropy device (virtio-rng): placement | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL |
 | choice `ENTROPY_RING3_FEED` | Entropy fed by a ring-3 driver: credit | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX |
 | choice | TPM random bytes as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ○ | ● CREDIT | ○ | ● CREDIT | ● CREDIT | ● CREDIT | ○ |
+
+## config/subsys/Kconfig.estop
+
+### Remote e-stop
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ESTOP_DEADMAN_CONTAIN` | Arm the robot type's containment | — | ○ | — | — | — | — | — | — | — | — | — |
+| `ESTOP_DEADMAN_LATCH` | Latch the e-stop | — | ○ | — | — | — | — | — | — | — | — | — |
+| `ESTOP_DEADMAN_OFF` | Off: silence does nothing | — | ○ | — | — | — | — | — | — | — | — | — |
+| `ESTOP_INGRESS` | Remote e-stop ingress: authenticated AZES stop frames, not through TCP | — | ○ | — | — | — | — | — | — | — | — | — |
+| `ESTOP_INGRESS_ETH` | Transport: raw Ethernet frames (EtherType 0x88B5) | — | ○ | — | — | — | — | — | — | — | — | — |
+| `ESTOP_INGRESS_RELEASE` | Release over AZES: the operator's signed warrant in a RELEASE frame | — | ○ | — | — | — | — | — | — | — | — | — |
+| `ESTOP_INGRESS_UART` | Transport: the UART e-stop line | — | ○ | — | — | — | — | — | — | — | — | — |
+| `ESTOP_INGRESS_UDP` | Transport: UDP datagrams to ESTOP_INGRESS_UDP_PORT | — | ○ | — | — | — | — | — | — | — | — | — |
+| `ESTOP_LEGACY_UART` | UART e-stop line: the CRC8 PKT_ESTOP frame latches | — | ● | — | — | — | — | — | — | — | — | — |
+| choice | Dead-man: what silence of the operator does | — | ○ | — | — | — | — | — | — | — | — | — |
 
 ## config/subsys/Kconfig.fs
 
@@ -1301,6 +1336,8 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `RPC_COOKIE` | Answer Hellos with a cookie under load, not a key agreement | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `RPC_HELLO_MAC1` | Check the mac of every Hello and HelloAck before any key agreement | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `RPC_QUIC` | Carry the RPC link over QUIC (through the rpcquic relay) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.secure-boot
