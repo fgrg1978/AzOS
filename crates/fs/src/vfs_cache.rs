@@ -10,7 +10,7 @@ use super::*;
 // (`azos_ipc::memobj`), filled and written back through `FsPageBacking`
 // (`pagecache.rs`) over the backend's `read_at`/`write_at`. This crate does not
 // depend on the object table, so the kernel installs the cache as a table of
-// function pointers ([`PageCacheHooks`], the idiom of `ClaimPiHooks`), and with
+// function pointers ([`PageCacheHooks`], the idiom of `pi_owner::set_graph_id`), and with
 // none installed every path below is the one this file had before: `read_at` /
 // `write_at` on the backend.
 //

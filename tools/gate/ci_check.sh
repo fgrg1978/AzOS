@@ -15460,6 +15460,28 @@ host_job host_canary_row "pi lock: fast path canary" libsys-tests pi-lock-no-fas
 # (linux-rt-tests). canary-pi-unnamed: every thread is named 0.
 host_job host_canary_row "linux rt: pi thread names canary" linux-rt-tests azos_linux_rt/canary-pi-unnamed \
     every_thread_is_named_for_pi_words_by_its_gettid
+# A bus (a claim kept across device waits) waited for with a bound, lending the
+# owner the waiter's priority (sync-tests tests/pi_owner.rs, the whole suite is
+# a row of its own). pi-owner-no-wake-canary: a release wakes nobody.
+# pi-owner-no-lend-canary: the waiter lends nothing. pi-owner-no-leave-canary: a
+# waiter that gave up stays behind the owner. pi-owner-timeout-as-busy-canary:
+# past its bound a waiter is told Busy. pi-owner-zero-bound-waits-canary: a zero
+# bound waits. pi-owner-atomic-sleeps-canary: a caller that cannot sleep sleeps.
+# pi-owner-lost-wake-canary: the wake is sampled after the failed attempt.
+host_job host_canary_row "pi owner: release wakes canary" sync-tests pi-owner-no-wake-canary \
+    a_waiter_gets_the_bus_when_the_session_ends --test=pi_owner
+host_job host_canary_row "pi owner: lend canary" sync-tests pi-owner-no-lend-canary \
+    the_owner_runs_at_the_waiters_priority_for_the_wait_and_not_after_it --test=pi_owner
+host_job host_canary_row "pi owner: leave on timeout canary" sync-tests pi-owner-no-leave-canary \
+    a_waiter_that_gives_up_takes_its_boost_back --test=pi_owner
+host_job host_canary_row "pi owner: typed timeout canary" sync-tests pi-owner-timeout-as-busy-canary \
+    a_waiter_past_its_bound_gets_the_timeout --test=pi_owner
+host_job host_canary_row "pi owner: zero bound canary" sync-tests pi-owner-zero-bound-waits-canary \
+    a_zero_bound_is_busy_and_never_sleeps --test=pi_owner
+host_job host_canary_row "pi owner: atomic caller canary" sync-tests pi-owner-atomic-sleeps-canary \
+    a_caller_that_cannot_sleep_is_busy_at_once --test=pi_owner
+host_job host_canary_row "pi owner: lost wake canary" sync-tests pi-owner-lost-wake-canary \
+    a_release_between_the_failed_attempt_and_the_sleep_is_not_lost --test=pi_owner
 # An address space that ends takes its records with it, and a reference kept
 # past the end reaches nothing of the next space made from the object
 # (azos_mm::aspace, syscall-tests aspace_life.rs). as-stale-root-canary: the

@@ -291,9 +291,6 @@ pub mod waitqueue {
     pub fn set_caller_tid(tid: u32) { TID.with(|t| t.set(tid)) }
 }
 
-/// The real `waitgraph` surface FAT32's claim donation names (FX12). The host
-/// registers no claim hooks, so no graph call is reached: the items exist to
-/// type-check and answer as an empty graph.
 /// The PI futex entry the native futex calls reach (`vdso_notify::futex_pi`):
 /// no PI futexes on the host, so every call answers `Unsupported` as the kernel
 /// does with nothing registered.
@@ -347,24 +344,48 @@ pub mod pi_names {
     }
 }
 
-pub mod waitgraph {
-    pub type TaskId = u32;
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub enum EdgeKind { Claim }
-    pub struct PiWaiters;
-    impl PiWaiters {
-        pub const fn new(_: EdgeKind) -> Self { PiWaiters }
-        pub fn owner(&self) -> Option<TaskId> { None }
-        pub fn set_owner(&self, _: Option<TaskId>) {}
+/// The surface of `pi_owner` the claims and the SPI buses name. The host has no
+/// wait graph: a claim takes and gives its busy bit and nobody lends anything;
+/// `PiOwner` is one owner word with no wait (a caller that finds it owned is
+/// answered `Busy`).
+pub mod pi_owner {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[derive(Clone, Copy, Default)]
+    pub struct ClaimWait;
+
+    pub struct ClaimPi;
+
+    impl ClaimPi {
+        pub const fn new() -> Self { ClaimPi }
+        pub fn has_waiters(&self) -> bool { false }
+        pub fn try_take(&self, take: impl FnOnce() -> bool, owner: &AtomicU32, me: u32, _w: &mut ClaimWait) -> bool {
+            if !take() { return false; }
+            owner.store(me, Ordering::SeqCst);
+            true
+        }
+        pub fn lend(&self, _owner: &AtomicU32, _me: u32, _w: &mut ClaimWait) {}
+        pub fn leave(&self, _w: &mut ClaimWait) {}
+        pub fn release(&self, owner: &AtomicU32, free: impl FnOnce()) {
+            owner.store(0, Ordering::SeqCst);
+            free();
+        }
     }
-    pub struct PendingBlock;
-    #[derive(Debug)]
-    pub enum WaitError { NoOwner }
-    pub enum UnblockReason { Acquired }
-    pub fn block_prepare(_: TaskId, _: &PiWaiters) -> Result<PendingBlock, WaitError> { Err(WaitError::NoOwner) }
-    pub fn block_commit(_: PendingBlock) -> Result<(), WaitError> { Err(WaitError::NoOwner) }
-    pub fn unblock(_: TaskId, _: &PiWaiters, _: UnblockReason) {}
-    pub fn release(_: TaskId, _: &PiWaiters) -> Option<TaskId> { None }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum OwnError { Busy, TimedOut }
+
+    pub struct PiOwner(AtomicU32);
+
+    impl PiOwner {
+        pub const fn new() -> Self { PiOwner(AtomicU32::new(0)) }
+        pub fn owner(&self) -> u32 { self.0.load(Ordering::SeqCst) }
+        pub fn has_waiters(&self) -> bool { false }
+        pub fn own(&self, _bound_ns: u64, _may_sleep: bool, _now_ns: &dyn Fn() -> u64) -> Result<(), OwnError> {
+            self.0.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).map(|_| ()).map_err(|_| OwnError::Busy)
+        }
+        pub fn disown(&self) { self.0.store(0, Ordering::SeqCst); }
+    }
 }
 
 /// The real `preempt::critical_section` surface. The host has no preemption

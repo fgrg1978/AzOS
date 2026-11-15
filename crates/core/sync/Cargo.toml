@@ -54,6 +54,17 @@ pi-tid-any-process-canary = []
 pi-name-first-for-all-canary = []
 pi-foreign-as-native-canary = []
 pi-keep-edge-canary = []
+# `pi_owner::PiOwner` canaries (tests/pi_owner.rs): a waiter lends the owner no
+# priority; a waiter that gives up stays in the graph; the wake is sampled after
+# the failed attempt; a timeout answers Busy; a zero bound waits; a caller that
+# cannot sleep sleeps; a release wakes nobody.
+pi-owner-no-lend-canary = []
+pi-owner-no-leave-canary = []
+pi-owner-lost-wake-canary = []
+pi-owner-timeout-as-busy-canary = []
+pi-owner-zero-bound-waits-canary = []
+pi-owner-atomic-sleeps-canary = []
+pi-owner-no-wake-canary = []
 
 # `wait_seam.rs` builds its test reset off `target_os = "none"` and `"azos"`,
 # as `azos_common::hook` does.

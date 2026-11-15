@@ -57,10 +57,13 @@ pub enum Site {
     PagerStore,
     /// A fault waiting for a swap step to end (`pager::SWAP_WAIT`).
     PagerSwap,
+    /// A caller waiting for a bus another task's session owns
+    /// (`pi_owner::PiOwner`, the SPI masters).
+    SpiBus,
 }
 
 /// How many sites there are.
-pub const SITES: usize = 10;
+pub const SITES: usize = 11;
 
 impl Site {
     /// Every site, in the order of the counters.
@@ -75,6 +78,7 @@ impl Site {
         Site::Ads1115,
         Site::PagerStore,
         Site::PagerSwap,
+        Site::SpiBus,
     ];
 
     /// The node name under `metrics/sync/`.
@@ -90,6 +94,7 @@ impl Site {
             Site::Ads1115 => "ads1115",
             Site::PagerStore => "pager_store",
             Site::PagerSwap => "pager_swap",
+            Site::SpiBus => "spi_bus",
         }
     }
 }

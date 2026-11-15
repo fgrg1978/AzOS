@@ -660,7 +660,7 @@ pub(crate) const NAMES: &[&str] = &[
     // answers as if it took the record and keeps nothing (ktest
     // `logger_a_full_queue_refuses_an_effect_and_keeps_the_reserve`).
     "log-queue-full-drops",
-    // crates/fs/src/fat32.rs `ClaimPi::donate`: a FAT32 claim waiter
+    // crates/core/sync/src/pi_owner.rs `ClaimPi::lend`: a FAT32 claim waiter
     // lends its priority to nobody, so the claim owner keeps its own while
     // the waiter blocks (ktest `fat_claim_waiter_donates_to_owner`).
     "claim-no-donate",

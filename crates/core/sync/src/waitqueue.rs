@@ -316,6 +316,15 @@ impl WaitQueue {
     /// lock with preemption off, so a cheap atomic predicate.
     #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn wait_if_for(&self, site: Site, should_sleep: impl Fn() -> bool) {
+        self.wait_if_for_ns(site, waitstat::SLICE_NS, should_sleep)
+    }
+
+    /// [`wait_if_for`](Self::wait_if_for) with the sleep cut to `max_ns` when
+    /// that is shorter than a slice: a caller whose own deadline falls inside
+    /// the slice is back at it, not a slice late. An expiry before a full slice
+    /// is the caller's deadline, not a missing wake, and is not counted.
+    #[cfg_attr(feature = "lockdep", track_caller)]
+    pub fn wait_if_for_ns(&self, site: Site, max_ns: u64, should_sleep: impl Fn() -> bool) {
         let (Some(block_for), Some(_)) = (WQ_BLOCK_FOR_FN.get(), WQ_WAKE_TIMED_FN.get()) else {
             return self.wait_if(should_sleep);
         };
@@ -340,9 +349,10 @@ impl WaitQueue {
             inner.count = slot + 1;
         }
 
-        let slept = block_for(waitstat::SLICE_NS);
+        let slice = max_ns.min(waitstat::SLICE_NS);
+        let slept = block_for(slice);
         let listed = self.leave(tid);
-        if slept == Slept::Expired && listed {
+        if slept == Slept::Expired && listed && slice == waitstat::SLICE_NS {
             let lost = {
                 let _g = self.inner.lock_irqsave();
                 !should_sleep()

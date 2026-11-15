@@ -30,6 +30,7 @@ pub use azos_sched_core::pi_attr;
 pub mod pi_heap;
 pub mod waitgraph;
 pub mod kmutex;
+pub mod pi_owner;
 pub mod pi_futex;
 /// The names a PI futex word gives its owner, looked up in the caller's process.
 pub mod pi_names;

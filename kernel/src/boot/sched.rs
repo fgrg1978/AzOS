@@ -122,10 +122,10 @@ static TASK_HOOKS: azos_sched::TaskHooks = azos_sched::TaskHooks {
 pub(crate) fn install_sched_hooks() {
     // A deferred TICK preemption, paid at the guard drop: counted as one.
     azos_sync::preempt::set_resched_callback(preempt_deferred);
-    // FX12: a FAT32 claim waiter (log-flush in fat32_fsync) lends its
-    // priority to the claim's owner (fs-wb), so prio 13..19 load cannot
-    // starve the owner while the waiter waits.
-    azos_fs::fat32_claim_pi_hooks(&FAT_CLAIM_PI_HOOKS);
+    // FX12: a claim waiter (log-flush in fat32_fsync, a SPI bus caller) lends
+    // its priority to the claim's owner (fs-wb, the bus session), so prio
+    // 13..19 load cannot starve the owner while the waiter waits.
+    azos_sync::pi_owner::set_graph_id(kmutex_graph_id);
     // Kconfig LOCKDEP: which task is real-time, by its base
     // priority (its class, not a donation). With LOCKDEP=y outside ktest
     // the `log-flush` task prints lockdep's reports (never a lock path).
@@ -579,9 +579,6 @@ pub(crate) fn install_sched_hooks() {
     crate::boot::isa::record_fallbacks();
 }
 
-/// `azos_fs::ClaimPiHooks` (FX12): the graph id of a claim's owner and waiters.
-static FAT_CLAIM_PI_HOOKS: azos_fs::ClaimPiHooks = azos_fs::ClaimPiHooks { graph_id: kmutex_graph_id };
-
 /// `azos_sync::kmutex::Probes`. All lock-free: the TID's
 /// published slot (`idx_for_tid`, O(1) on its hint) and the per-CPU current
 /// task (O(NR_CPUS)).
@@ -918,10 +915,10 @@ pub(crate) fn create_sys_wdt_task(hart: i8) {
     if canary!("log-queue-full-drops") {
         azos_actuation::logger::logger_canary_full_drops();
     }
-    // Runtime canary: FAT32 claim waiters lend no priority (fat32.rs
+    // Runtime canary: FAT32 claim waiters lend no priority (pi_owner.rs
     // `ClaimPi`; ktest `fat_claim_waiter_donates_to_owner`).
     if canary!("claim-no-donate") {
-        azos_fs::fat32_canary_claim_no_donate();
+        azos_sync::pi_owner::canary_no_donate();
     }
 }
 

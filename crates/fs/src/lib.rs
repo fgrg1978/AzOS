@@ -57,8 +57,6 @@ pub use fat32::{
     fat32_locks_available, fat32_write_epoch,
     // Write-back: the `fs-wb` task's pass, its hooks and gauges.
     fat32_writeback_tick, fat32_writeback_hooks, fat32_writeback_period_ms, fat32_wb_pass_here,
-    // Claim priority donation (FX12): the scheduler's hooks and the canary.
-    fat32_claim_pi_hooks, fat32_canary_claim_no_donate, ClaimPiHooks,
     fat32_writeback_dirty, fat32_set_writeback, fat32_writeback_now,
     // io_ring OP_FSYNC (K1): flush tickets served by the `fs-wb` task.
     fat32_flush_request, fat32_flush_done, fat32_flush_service,

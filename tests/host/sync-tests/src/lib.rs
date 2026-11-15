@@ -125,6 +125,9 @@ pub mod pi_heap;
 pub mod waitgraph;
 #[path = "../../../../crates/core/sync/src/kmutex.rs"]
 pub mod kmutex;
+// Priority inheritance across a device wait, and the bounded bus wait.
+#[path = "../../../../crates/core/sync/src/pi_owner.rs"]
+pub mod pi_owner;
 #[path = "../../../../crates/core/sync/src/pi_futex.rs"]
 pub mod pi_futex;
 #[path = "../../../../crates/core/sync/src/pi_names.rs"]

@@ -10,6 +10,7 @@
 /// earlier state of this file; roughly 1,400 lines of write path have been
 /// added since.
 
+use azos_sync::pi_owner::{ClaimPi, ClaimWait};
 use azos_sync::SpinLock;
 
 // The boot volume's knobs and its device: the `fat32_dev` module next to this
@@ -878,136 +879,6 @@ const FAT_SECTOR_SLOTS: u32 = {
 static FAT_MUTATE_CANARY: SpinLock<()> = SpinLock::new(());
 #[cfg(feature = "fat-mutate-pi-canary")]
 static FAT_MUTATE_CANARY: azos_sync::kmutex::Mutex<()> = azos_sync::kmutex::Mutex::new(());
-
-/// Priority inheritance from a claim waiter to the claim's owner (FX12),
-/// through the wait graph: the claim is an `EdgeKind::Claim` object (`st`
-/// being its lock), and a waiter blocks on it behind the owner, so the owner
-/// runs at its most urgent waiter's attribute (a fair waiter lends its level,
-/// so `log-flush` lends its weight), with the graph's cycle check and
-/// owner-exit detach.
-///
-/// * **Take:** the busy bit and the owner change together under `st`, so a
-///   waiter that sees the claim taken sees who took it, and the node's owner
-///   is set in the same section; a waiter that takes it leaves its edge.
-/// * **Wait:** before its first sleep a waiter enters the graph behind the
-///   owner, once (the graph follows a change of owner itself).
-/// * **Release:** under `st` the owner is cleared, the graph's boost released
-///   and the claim freed.
-/// * **Owner exit:** a task cannot exit holding a claim: the claim is RAII,
-///   and a task that panics holding one is not contained
-///   ([`fat32_claims_held_by`], the panic policy's check 4: reset).
-///
-/// `st` is held for a few stores and the graph calls, never across a sleep
-/// or device I/O; claims are task context only, so it needs no interrupt
-/// masking. Without hooks (host tests, before boot) a waiter only sleeps.
-///
-/// Runtime canary `canary=claim-no-donate` ([`fat32_canary_claim_no_donate`]):
-/// no waiter enters the graph (ktest `fat_claim_waiter_donates_to_owner` goes red).
-struct ClaimPi {
-    st: SpinLock<()>,
-    /// The claim's wait-graph node.
-    node: azos_sync::waitgraph::PiWaiters,
-}
-
-/// The scheduler side of [`ClaimPi`], registered by the kernel at boot
-/// ([`fat32_claim_pi_hooks`]). This crate does not depend on the scheduler.
-pub struct ClaimPiHooks {
-    /// The wait-graph id (the scheduler slot) of a TID.
-    pub graph_id: fn(tid: u32) -> Option<azos_sync::waitgraph::TaskId>,
-}
-
-azos_common::ro_hook! {
-    static CLAIM_PI_HOOKS: &'static ClaimPiHooks;
-}
-
-/// Install the claim hooks (kernel boot, once, before any task takes a claim).
-pub fn fat32_claim_pi_hooks(h: &'static ClaimPiHooks) {
-    CLAIM_PI_HOOKS.set(h);
-}
-
-fn claim_pi_hooks() -> Option<&'static ClaimPiHooks> {
-    CLAIM_PI_HOOKS.get()
-}
-
-static CANARY_CLAIM_NO_DONATE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-/// Arm `canary=claim-no-donate` (boot, once): claim waiters lend nothing.
-pub fn fat32_canary_claim_no_donate() {
-    CANARY_CLAIM_NO_DONATE.store(true, core::sync::atomic::Ordering::Relaxed);
-}
-
-/// What a waiter carries between its sleeps: its graph id while it sits in
-/// the wait graph.
-#[derive(Clone, Copy, Default)]
-struct ClaimWait {
-    graph: Option<azos_sync::waitgraph::TaskId>,
-}
-
-impl ClaimPi {
-    const fn new() -> Self {
-        ClaimPi {
-            st: SpinLock::new(()),
-            node: azos_sync::waitgraph::PiWaiters::new(azos_sync::waitgraph::EdgeKind::Claim),
-        }
-    }
-
-    /// Take the claim if `take()` succeeds, recording `me` as its owner in
-    /// the same section. A waiter in the graph leaves its edge here.
-    fn try_take(&self, take: impl FnOnce() -> bool, owner: &core::sync::atomic::AtomicU32, me: u32, w: &mut ClaimWait) -> bool {
-        use core::sync::atomic::Ordering::SeqCst;
-        let _g = self.st.lock();
-        if !take() {
-            return false;
-        }
-        owner.store(me, SeqCst);
-        if let Some(id) = w.graph.take() {
-            azos_sync::waitgraph::unblock(id, &self.node, azos_sync::waitgraph::UnblockReason::Acquired);
-        }
-        self.node.set_owner(claim_pi_hooks().and_then(|h| (h.graph_id)(me)));
-        true
-    }
-
-    /// Before a sleep: enter the graph behind the current owner, once.
-    fn lend(&self, owner: &core::sync::atomic::AtomicU32, me: u32, w: &mut ClaimWait) {
-        use core::sync::atomic::Ordering::SeqCst;
-        if CANARY_CLAIM_NO_DONATE.load(core::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        if me == u32::MAX || w.graph.is_some() {
-            return; // no scheduler yet, or already behind the owner
-        }
-        let Some(id) = claim_pi_hooks().and_then(|h| (h.graph_id)(me)) else { return };
-        let n = &self.node;
-        let pending = {
-            let _g = self.st.lock();
-            let o = owner.load(SeqCst);
-            if o == 0 || o == u32::MAX || o == me || n.owner().is_none() {
-                None
-            } else {
-                azos_sync::waitgraph::block_prepare(id, n).ok()
-            }
-        };
-        if let Some(p) = pending {
-            if azos_sync::waitgraph::block_commit(p).is_ok() {
-                w.graph = Some(id);
-            }
-        }
-    }
-
-    /// Release: clear the owner, release the graph's boost and run `free`
-    /// (the busy bit) under `st`.
-    fn release(&self, owner: &core::sync::atomic::AtomicU32, free: impl FnOnce()) {
-        use core::sync::atomic::Ordering::SeqCst;
-        let _g = self.st.lock();
-        owner.store(0, SeqCst);
-        let n = &self.node;
-        if let Some(id) = n.owner() {
-            let _ = azos_sync::waitgraph::release(id, n);
-            n.set_owner(None);
-        }
-        free();
-    }
-}
 
 /// A claim on one FAT sector's slot; released (published) on drop.
 struct FatSectorClaim {
