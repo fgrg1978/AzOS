@@ -139,7 +139,7 @@ fn registered_console() -> Option<&'static dyn Console> {
 /// else QEMU `virt`'s external interrupt 10 (`hw/riscv/virt.c`
 /// `VIRT_UART0_IRQ`).
 #[cfg(target_arch = "riscv64")]
-static CONSOLE_IRQ: AtomicU32 = AtomicU32::new(10);
+pub(super) static CONSOLE_IRQ: AtomicU32 = AtomicU32::new(10);
 
 /// The console UART's interrupt line.
 #[cfg(target_arch = "riscv64")]
