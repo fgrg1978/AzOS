@@ -79,7 +79,7 @@ pub fn serve_loop(bound: u64) -> ! {
             continue;
         }
         if w == v2::V2_SETUP {
-            sys::fast_ipc_reply(req.handle, [w.wrapping_add(1), 0, 0, 0]);
+            let _ = sys::ipc::reply(req.handle, [w.wrapping_add(1), 0, 0, 0]);
             v2_serve();
             continue;
         }
@@ -113,15 +113,14 @@ fn v2_serve() {
     use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
     loop {
         let mut m = MsgDesc::default();
-        let h = sys::ipc_accept_v2(&mut m);
-        if h < 0 {
+        let Ok(Some(h)) = sys::ipc::accept_msg_poll(&mut m) else {
             sys::yield_now();
             continue;
-        }
+        };
         let w = m.words[0];
         let mut r = MsgDesc { version: MSG_VERSION, n_words: 1, ..MsgDesc::default() };
         r.words[0] = w.wrapping_add(1);
-        sys::ipc_reply_v2(h as u64, &r);
+        let _ = sys::ipc::reply_msg(h, &r);
         if w == v2::V2_END {
             return;
         }
