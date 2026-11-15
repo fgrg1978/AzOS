@@ -49,7 +49,7 @@ crates/core/pkg	2951	587	299	59	320
 crates/core/records	323	51	30	13	291
 crates/core/recovery	2692	269	131	325	269
 crates/core/rings	3252	554	322	171	322
-crates/core/safety-list	242	41	7	4	215
+crates/core/safety-list	234	38	7	4	209
 crates/core/sched	40694	9499	1675	3909	371
 crates/core/sched-core	1328	388	44	28	346
 crates/core/seclog	2929	379	155	55	201
@@ -87,7 +87,7 @@ crates/drivers/fb	1769	195	128	75	225
 crates/drivers/firmware	630	163	48	15	359
 crates/drivers/gpio	1943	360	147	112	319
 crates/drivers/gps	563	74	11	54	247
-crates/drivers/hwbus	2119	377	160	52	278
+crates/drivers/hwbus	2150	380	162	54	277
 crates/drivers/imu	274	51	11	6	248
 crates/drivers/ina219	292	65	21	11	332
 crates/drivers/input	1356	179	208	41	316
@@ -106,7 +106,7 @@ crates/drivers/rtc	604	57	91	22	281
 crates/drivers/scsi	709	125	51	41	306
 crates/drivers/sensor	2025	341	56	188	289
 crates/drivers/soc	4525	472	503	109	240
-crates/drivers/sys	7008	1490	391	593	353
+crates/drivers/sys	6690	1468	369	505	350
 crates/drivers/thermal	3069	584	485	72	372
 crates/drivers/tpm	1863	157	83	36	148
 crates/drivers/usb	13746	1458	725	447	191

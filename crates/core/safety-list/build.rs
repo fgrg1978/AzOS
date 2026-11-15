@@ -15,14 +15,11 @@ fn main() {
     emit_safety_read(&out_dir);
 }
 
-/// `OUT_DIR/safety_read.rs`: the `DRV_<NAME>` names of the `# safety-read:`
-/// lines of `config/subsys/Kconfig.drivers`, the closed list of drivers a
-/// safety decision reads (`tools/build/kconfig_to_cargo.py` reads the same
-/// lines), and the ids their hardware-bus drivers answer to: every line of
-/// every hwbus.ids (`crates/drivers/hwbus/ID_FILES`) whose driver a tag names with
-/// `hwbus=<driver>,...`, whatever its `if=` says, so the list is the same in
-/// every configuration. No file, no line, or a `hwbus=` name no id file
-/// knows fails the build.
+/// `OUT_DIR/safety_read.rs`: the `DRV_<NAME>` names of the `# safety-read:` lines of
+/// `config/subsys/Kconfig.drivers` (the drivers a safety decision reads; kconfig_to_cargo.py
+/// reads them too), and the ids their drivers answer to: every line of every listed hwbus.ids
+/// whose driver a tag names with `hwbus=<driver>,...`, whatever its `if=`, so the list is the
+/// same in every configuration. No file, no line, or an unknown `hwbus=` name fails the build.
 fn emit_safety_read(out_dir: &std::path::Path) {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
     let root = manifest.join("../../..");
