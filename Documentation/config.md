@@ -1310,6 +1310,8 @@ The index lists every declared option: 1432.
 | `SPINLOCK_MCS_NODES` | `config/kernel/Kconfig.sync` | Queued SpinLock: nesting levels per CPU |
 | `SPINLOCK_MCS_PENDING` | `config/kernel/Kconfig.sync` | Queued SpinLock: pending bit |
 | `SPIN_WAIT_RELAX_SPINS` | `config/kernel/Kconfig.sync` | Spin-wait: relax polls before the wait hint |
+| `SPI_BUS_WAIT` | `config/subsys/Kconfig.drivers` | SPI: a bounded wait, with priority inheritance, for a bus another transfer owns |
+| `SPI_BUS_WAIT_US` | `config/subsys/Kconfig.drivers` | SPI: the longest a caller waits for a bus another transfer owns (us) |
 | `SPI_CLOCK_FLOOR` | `config/subsys/Kconfig.drivers` | SPI: a clock floor, and the controller lock held in bounded steps |
 | `SPI_CONTROLLER_DRIVEN` | `config/subsys/Kconfig.drivers` | (no prompt — internal/derived) |
 | `SPI_DESIGNWARE` | `config/subsys/Kconfig.drivers` | SPI: Synopsys DesignWare APB SSI masters (Raspberry Pi 5 RP1) |
