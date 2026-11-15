@@ -359,7 +359,7 @@ stream-hash-nocheck-canary = ["stream-hash-flip-canary"]
 # it both numbers are unassigned and the default kernel cannot make ring-3
 # memory executable at all. On with Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON
 # (kernel feature `lx-server`).
-lx-loader = []
+lx-loader = ["azos_personality/foreign-drivers-lx"]
 # Gate canary only (kernel `lx-verify-canary`): skip the digest compare, so a
 # tampered module under a listed name is granted. Never in a real build.
 lx-verify-canary = ["lx-loader"]

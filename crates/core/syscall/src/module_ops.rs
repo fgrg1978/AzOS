@@ -67,6 +67,8 @@ use azos_abi::syscall_nr::{MODULE_ARG_MAX, MODULE_MAX_BYTES};
 use azos_drv_sys::kprintln;
 use azos_arch::{ArchPlatform, ARCH};
 
+use azos_personality::driver_env::{self, ForeignDriverEnv, FOREIGN_DRIVER_ENVS};
+
 use crate::module_map;
 use crate::module_postreloc::{self, Outcome, Verdict as Reloc};
 use crate::module_tokens::Verdict;
@@ -87,10 +89,15 @@ include!(concat!(env!("AZOS_OUT"), "/build/module_hashes.rs"));
 
 // `MODULE_POSTRELOC: &[module_postreloc::Row]`, in the same generated file.
 
-/// Most modules one class server is handed (Kconfig `LX_MODULES_PER_SERVER`),
-/// and so most leaves its admitted devices may want at once: the build refuses
-/// a class whose whole list is longer (`tools/build/lx_module_map.py`).
-pub const PER_SERVER: usize = azos_limits::LX_MODULES_PER_SERVER;
+/// The environment whose digest, map and slot tables are generated into this
+/// kernel (`tools/build/module_hashes.py`, `tools/build/lx_module_map.py`).
+const ENV: &ForeignDriverEnv = &driver_env::LX;
+
+/// Most modules one class server is handed (its row's, Kconfig
+/// `LX_MODULES_PER_SERVER`), and so most leaves its admitted devices may want
+/// at once: the build refuses a class whose whole list is longer
+/// (`tools/build/lx_module_map.py`).
+pub const PER_SERVER: usize = ENV.modules_per_server;
 const _: () = assert!(PER_SERVER >= 1 && PER_SERVER < azos_abi::ushell::SPAWN_ARGC_MAX);
 #[cfg(feature = "lx-map-per-id")]
 const MAX_LEAVES: usize = PER_SERVER;
@@ -100,10 +107,10 @@ const POSTRELOC: bool = cfg!(feature = "lx-postreloc");
 
 /// Longest 8.3 module name (`NAME1234.KO` is 11; one spare).
 const NAME_MAX: usize = 12;
-/// Live tokens at once (Kconfig `LX_MODULE_TOKENS`). A server verifies and
-/// maps one module at a time; the default four lets a few servers start in
-/// parallel without one evicting another's.
-const SLOTS: usize = azos_limits::LX_MODULE_TOKENS;
+/// Live tokens at once: every environment's (lx: Kconfig `LX_MODULE_TOKENS`).
+/// A server verifies and maps one module at a time; the default four lets a
+/// few servers start in parallel without one evicting another's.
+const SLOTS: usize = driver_env::token_slots(FOREIGN_DRIVER_ENVS);
 
 static TOKENS: azos_sync::SpinLock<crate::module_tokens::Tokens<SLOTS>> =
     azos_sync::SpinLock::new(crate::module_tokens::Tokens::new());
@@ -253,7 +260,7 @@ pub fn class_list(class: &str, out: &mut ModuleList) -> bool {
     });
     #[cfg(not(feature = "lx-map-per-id"))]
     let n = module_map::load_order(MODULE_MAP, class, None, &mut mods);
-    let (base, shift) = (azos_limits::LX_MODULE_WINDOW_BASE as u64, azos_limits::PAGE_SHIFT);
+    let (base, shift) = (ENV.window.base as u64, azos_limits::PAGE_SHIFT);
     let fits = n.is_some_and(|n| {
         mods[..n].iter().zip(out.toks.iter_mut().zip(out.lens.iter_mut())).all(|(name, (tok, len))| {
             let mut w = Tok { b: tok, n: 0 };
@@ -403,8 +410,8 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
         crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleWindow, addr);
         return err(Status::Invalid);
     }
-    // Module text lives in the module window, where every relocation of
-    // it was checked to reach (Kconfig LX_MODULE_WINDOW_*).
+    // Module text lives in a module window, where every relocation of it
+    // was checked to reach (the environment's row).
     if !crate::module_window::contains(addr as usize, end as usize) {
         azos_drv_sys::kwarn!("[LX] module map_x REFUSED: tid {} range {:#x}+{:#x} is outside the module window", tid, addr, len);
         crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleWindow, addr);

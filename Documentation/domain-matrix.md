@@ -670,11 +670,6 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `BUSYBOX` | BusyBox (static, run through the Linux personality) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `FOREIGN_DRIVERS_LX` | Linux driver support (ring-3 servers) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `LX_MODULE_MAP_PER_ID` | A Linux class server loads only what its admitted devices need | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `LX_MODULE_POSTRELOC_DIGEST` | MAP_X binds the relocated module text to a build-time digest | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `LX_SERVER_PER_DEVICE` | One Linux server per device, not one per driver class | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `LX_SERVER_SKELETON` | Server skeleton only (development) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `PERSONALITY_FOREIGN` | Foreign-ABI family: a ring-3 runtime hosts another system's calls (provisional) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
 | `PERSONALITY_LINUX` | Linux syscall personality (static Linux binaries) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `PERSONALITY_LINUX_RUNTIME` | Host the Linux personality in a ring-3 runtime (trap reflect) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
@@ -683,6 +678,16 @@ On by default in exactly one domain, available in others:
 | `USERLAND_NATIVE` | Native: our shell and tools, no Linux personality | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ● |
 | `USERSPACE_GPL` | Allow third-party GPL userspace programs (e.g. BusyBox) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Userland (the programs a user finds in the image) | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● BOTH | ● BOTH | ● NATIVE |
+
+### Linux compatibility / Foreign driver environments
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FOREIGN_DRIVERS_LX` | Linux drivers: the lx environment (ring-3 servers) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `LX_MODULE_MAP_PER_ID` | A Linux class server loads only what its admitted devices need | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `LX_MODULE_POSTRELOC_DIGEST` | MAP_X binds the relocated module text to a build-time digest | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `LX_SERVER_PER_DEVICE` | One Linux server per device, not one per driver class | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `LX_SERVER_SKELETON` | Server skeleton only (development) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 
 ## config/axes/Kconfig.rt
 

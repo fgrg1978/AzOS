@@ -2,7 +2,11 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # config/axes/Kconfig.personality — Linux compatibility
 #
-# The menu of the Linux driver layer: unmodified Linux modules run in
+# The FOREIGN_DRIVERS axis: one FOREIGN_DRIVERS_<ENV> symbol per foreign driver
+# environment, each the row of FOREIGN_DRIVER_ENVS
+# (crates/core/personality/src/driver_env.rs) that its server and the kernel's
+# module loader read; the <ENV>_* symbols are that row's values. lx is the
+# first: unmodified Linux modules run in
 # ring-3 servers (lxsrv-<class>), built from a pinned Linux tree
 # (third_party/linux/) against a compatibility layer (crates/drivers/lx/).
 # What exists is the pinned submodule, the crates/drivers/lx/ base skeleton,
@@ -17,14 +21,20 @@
 # native drivers its board topology names: nothing in this file can be on
 # there (`make check-presets` asserts it for every preset on every ISA).
 
+menu "Foreign driver environments"
+
 config FOREIGN_DRIVERS_LX
-    bool "Linux driver support (ring-3 servers)"
+    bool "Linux drivers: the lx environment (ring-3 servers)"
     default n
     depends on !HWCLASS_EMBEDDED
     help
       Implemented: the module loader and an
       empty server. On its own it fails the build; it builds only with
-      LX_SERVER_SKELETON (below).
+      LX_SERVER_SKELETON (below), which puts the lx row in
+      FOREIGN_DRIVER_ENVS (crates/core/personality/src/driver_env.rs): its
+      module window, token count and list length (the LX_* values below) are
+      what the server places modules by and the kernel's module loader
+      admits; the tools read its host ABI list from it.
 
       Runs validated, unmodified Linux modules in ring-3 server processes,
       one process per driver class, through a compatibility layer (crates/drivers/lx/)
@@ -231,6 +241,8 @@ config LX_MODULE_WINDOW_SIZE
       guard page; the ext4 set (ext4, jbd2, mbcache, crc16) with lxbase.ko
       takes under 2 MiB. Address space only: nothing is reserved or
       committed until a module is placed.
+
+endmenu # Foreign driver environments
 
 # USERLAND is one choice of the image's user-visible programs; it acts only
 # through the defaults of the symbols below and of CONSOLE_PROGRAM

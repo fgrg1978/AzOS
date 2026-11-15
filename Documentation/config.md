@@ -650,7 +650,7 @@ The index lists every declared option: 1440.
 | `FIREWALL_TCP_TIMEOUT_S` | `config/subsys/Kconfig.net` | Firewall: idle timeout of an established TCP flow (s) |
 | `FIREWALL_UDP_TIMEOUT_S` | `config/subsys/Kconfig.net` | Firewall: idle timeout of a tracked UDP flow (s) |
 | `FLIGHT_TOOL_DRIVETRAIN` | `config/axes/Kconfig.build` | Gate kernel: the drivetrain belongs to FLIGHT.ELF |
-| `FOREIGN_DRIVERS_LX` | `config/axes/Kconfig.personality` | Linux driver support (ring-3 servers) |
+| `FOREIGN_DRIVERS_LX` | `config/axes/Kconfig.personality` | Linux drivers: the lx environment (ring-3 servers) |
 | `FP_HARDFLOAT_D` | `config/arch/Kconfig.isa` | RISC-V D extension (32 × f64 = 256 B, default rv64) |
 | `FP_NEON` | `config/arch/Kconfig.isa` | Aarch64 NEON (32 × 128-bit q-regs = 512 B) |
 | `FP_RVV` | `config/arch/Kconfig.isa` | RISC-V V extension (32 × vlen-bit + control regs) |

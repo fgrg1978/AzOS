@@ -501,6 +501,8 @@ azos_cam_ring = { path = "../../../crates/drivers/cam-ring" }
 # `image_cache.rs` sizes its kept frames by Kconfig
 # `EXEC_IMAGE_CACHE_KB` (generated from the tree's .config, as the mm shim's).
 azos_limits = { path = "../../../crates/core/limits" }
+# The pulled-in `module_window.rs` reads the environments' windows; the lx row is the one tested.
+azos_personality = { path = "../../../crates/core/personality", features = ["foreign-drivers-lx"] }
 # The real tracer (host-buildable: abi, rings and limits only), for
 # the pulled-in `trace_ctl.rs`.
 azos_trace = { path = "../../../crates/core/trace" }

@@ -13513,6 +13513,14 @@ host_job host_group_row "personality: native arm, a disabled one compiled out" p
 host_job host_feature_row "personality: an enabled personality's arm" personality-tests fake each_id_takes_its_own_arm
 host_job host_canary_row "personality: every id takes the first arm canary" personality-tests fake,personality-first-arm-canary \
     each_id_takes_its_own_arm
+# The foreign-driver contract (crates/core/personality/src/driver_env.rs): a second
+# environment's row is served with no other change; with no environment built the
+# table is empty, with lx built it is the lx row and names real files. The canary
+# reads only the first row.
+host_job host_group_row "foreign drivers: a second row, no lx" personality-tests driver_env_tests::
+host_job host_feature_row "foreign drivers: the lx row" personality-tests foreign-drivers-lx lx_row_names_real_files
+host_job host_canary_row "foreign drivers: first row only canary" personality-tests driver-env-first-row-canary \
+    a_second_row_is_served
 host_job host_group_row "trap: a refusal in the personality's words" trap-tests a_refused_personality_call_answers_in_its_words
 host_job host_canary_row "trap: refusal in the native word canary" trap-tests personality-refusal-native-word-canary \
     a_refused_personality_call_answers_in_its_words
@@ -17738,6 +17746,16 @@ lx_limits_row() { # <label> <args>
 # Documentation/lx-limits.md: line and symbol ceilings of the leaf-driver layer; the canary lowers each once.
 ci_row "lx: limits lint" lx_limits_row "lx: limits lint" ""
 ci_row "lx: limits lint canary" lx_limits_row "lx: limits lint canary" "--self-test"
+driver_env_row() { # <label> <args>
+    local label="$1" args="$2" out
+    printf "  %-26s" "${label}..."
+    if out="$(python3 "${REPO_ROOT}/tools/lint/driver_env_lint.py" $args 2>&1)"; then ok
+    else bad; printf '%s\n' "$out" | sed -n '1,6p' | sed 's/^/      /'; fi
+}
+# tools/lint/driver_env_lint.py: each foreign driver environment is its crates and one
+# row, and nothing outside the row reads its facts; the canary adds a second row alone.
+ci_row "foreign drivers: env lint" driver_env_row "foreign drivers: env lint" ""
+ci_row "foreign drivers: env lint canary" driver_env_row "foreign drivers: env lint canary" "--self-test"
 abi_snapshot_row() { # <label> <args>
     local label="$1" args="$2" out
     printf "  %-26s" "${label}..."

@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The module window of a Linux driver server: `SYS_MO_MAP` with
+//! The module windows of the foreign driver servers: `SYS_MO_MAP` with
 //! [`MMAP_MAP_EXACT`] places anonymous memory at an exact address
-//! inside it, and `DOMAIN_MODULE_MAP_X` refuses module text outside it.
+//! inside one, and `DOMAIN_MODULE_MAP_X` refuses module text outside them.
 //!
-//! Kconfig `LX_MODULE_WINDOW_BASE` and `LX_MODULE_WINDOW_SIZE` say where it
-//! is; `crates/core/sched/src/process.rs` checks at build time that it is
-//! page-aligned, clear of the break and of the vDSO, and within an aarch64
-//! direct branch of the lowest user address, which keeps every relocation of
-//! a module placed in it within reach on all three ISAs.
+//! Each environment's row of `azos_personality::driver_env::FOREIGN_DRIVER_ENVS`
+//! says where its window is (lx: Kconfig `LX_MODULE_WINDOW_BASE`,
+//! `LX_MODULE_WINDOW_SIZE`); `crates/core/sched/src/process.rs` checks at build
+//! time that every window is page-aligned, clear of the break, of the vDSO and
+//! of the others, and within an aarch64 direct branch of the lowest user
+//! address, which keeps every relocation of a module placed in it within reach
+//! on all three ISAs.
 //!
 //! The placement is honoured only for a task that holds a live module token
 //! (it called `DOMAIN_MODULE_VERIFY` and has not mapped that module yet), so
@@ -23,15 +25,11 @@ use azos_abi::error::Status;
 
 pub use crate::handlers::MMAP_MAP_EXACT;
 
-/// `[base, end)` of the window.
-pub const fn window() -> (usize, usize) {
-    (azos_limits::LX_MODULE_WINDOW_BASE, azos_limits::LX_MODULE_WINDOW_BASE + azos_limits::LX_MODULE_WINDOW_SIZE)
-}
-
-/// Does `[start, end)` lie inside the window?
+/// Does `[start, end)` lie inside the window of an environment this build
+/// serves? None with no environment built.
+#[inline(always)]
 pub fn contains(start: usize, end: usize) -> bool {
-    let (lo, hi) = window();
-    start < end && start >= lo && end <= hi
+    azos_personality::driver_env::in_a_window(azos_personality::driver_env::FOREIGN_DRIVER_ENVS, start, end)
 }
 
 /// May the calling task place memory in the window? Only with the module
@@ -49,7 +47,7 @@ pub fn caller_may_place() -> bool {
 
 /// `SYS_MO_MAP` with [`MMAP_MAP_EXACT`] in `user_pt`: `addr`, or
 /// `Refused` (`allowed` is false: the caller holds no module token),
-/// `Invalid` (not page-aligned, outside the window, `PROT_NONE`, or a page
+/// `Invalid` (not page-aligned, outside a window, `PROT_NONE`, or a page
 /// the kernel maps), `Exists` (a page of the range is mapped or held by a
 /// mapping's record), `NoMemory`
 /// (the frame budget or the frames ran out; nothing stays mapped). The caller
