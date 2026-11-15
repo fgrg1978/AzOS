@@ -33,7 +33,7 @@ azos_ina219 = { path = "../../../crates/drivers/ina219" }
 # The real-time clock drivers (Kconfig DRV_RTC), against a model of each chip.
 azos_rtc = { path = "../../../crates/drivers/rtc" }
 # The driver environment: the traits the drivers above are written over and their fakes.
-azos_drvkit = { path = "../../../crates/drivers/kit", features = ["fake", "window"] }
+azos_drvkit = { path = "../../../crates/drivers/kit", features = ["fake", "window", "ring3"] }
 azos_buzzer = { path = "../../../crates/drivers/buzzer" }
 # The PC speaker as the buzzer's channel (buzz_drv on x86_64).
 azos_pcspk = { path = "../../../crates/drivers/pcspk" }
@@ -65,6 +65,15 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("starfive"
 overflow-checks = true
 
 [features]
+# kit_irq.rs and virtio/kit_dma.rs (pulled via #[path]) and the kit's ring-3
+# host (kit_tests.rs): a masked vector is claimed; a notify wakes nobody; a
+# buffer handed out again keeps its old bytes; ring 3 reports a masked
+# delivery; ring 3 hands out a buffer of a device that does not snoop.
+kit-irq-claims-masked-canary = []
+kit-irq-notify-no-wake-canary = []
+kit-dma-no-zero-canary = []
+ring3-masked-reported-canary = ["azos_drvkit/ring3-masked-reported-canary"]
+ring3-noncoherent-canary = ["azos_drvkit/ring3-noncoherent-canary"]
 # beep.rs (pulled via #[path]): a stream's badge repeats from run to run
 # (`two_streams_never_share_a_badge` goes red).
 badge-from-pid-canary = []

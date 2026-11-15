@@ -336,6 +336,15 @@ pub fn dma_unmap(mapping: DmaMapping<'_>) -> Result<(), DeviceError> {
     done(r)
 }
 
+/// End the binding [`dma_map`] made of `region` for `dev`, named by the two
+/// handles: for a host that keeps the binding past its [`DmaMapping`] (which it
+/// forgot), as `azos_drvkit::ring3` does for a buffer it hands out. The same
+/// answers as [`dma_unmap`].
+#[inline(always)]
+pub fn dma_unbind(dev: &Device, region: CapRef<'_, Shm>) -> Result<(), DeviceError> {
+    done(unmap_word(dev.cap, region))
+}
+
 #[inline(always)]
 fn unmap_word(device: CapRef<'_, Mmio>, region: CapRef<'_, Shm>) -> isize {
     invoke(device.raw(), DEVICE_DMA_UNMAP, [region.raw() as u64, 0, 0, 0]).0
@@ -458,4 +467,82 @@ fn done(r: isize) -> Result<(), DeviceError> {
 #[inline(never)]
 fn device_error(w: isize) -> DeviceError {
     DeviceError::from_word(w)
+}
+
+/// The line (or slot) `line`, bound to `port` with event key `key`
+/// ([`irq_bind`]), as the calls `azos_drvkit::ring3::PortIrq` makes.
+#[cfg(feature = "drvkit")]
+pub struct KitIrq<'p> {
+    pub line: CapRef<'static, Irq>,
+    pub port: CapRef<'p, Port>,
+    pub key: u64,
+}
+
+#[cfg(feature = "drvkit")]
+impl azos_drvkit::ring3::IrqSys for KitIrq<'_> {
+    #[inline(always)]
+    fn now_ns(&self) -> u64 {
+        super::vdso_now_ns()
+    }
+    fn next(&self, deadline_ns: u64) -> Option<azos_drvkit::ring3::Event> {
+        use azos_drvkit::ring3::Event;
+        match super::port::wait(self.port, deadline_ns) {
+            Ok(Some(ev)) if ev.source_type == azos_abi::syscall_nr::PORT_EVENT_IRQ && ev.key == self.key => Some(Event::Irq),
+            Ok(Some(_)) => Some(Event::Other),
+            _ => None,
+        }
+    }
+    fn ack(&self) -> Result<azos_drvkit::Ack, ()> {
+        match irq_ack(self.line) {
+            Ok(Ack::Live) => Ok(azos_drvkit::Ack::Live),
+            Ok(Ack::Held) => Ok(azos_drvkit::Ack::Held),
+            Err(_) => Err(()),
+        }
+    }
+}
+
+/// The device `dev` of this task's row, as the calls
+/// `azos_drvkit::ring3::Ring3Dma` makes: one contiguous object per buffer.
+#[cfg(feature = "drvkit")]
+pub struct KitDma<'d> {
+    pub dev: &'d Device,
+}
+
+#[cfg(feature = "drvkit")]
+impl azos_drvkit::ring3::DmaSys for KitDma<'_> {
+    fn page(&self) -> usize {
+        super::PAGE_SIZE
+    }
+
+    fn bind(&self, pages: usize, dir: azos_drvkit::Direction) -> Result<azos_drvkit::ring3::Bound, azos_drvkit::DmaError> {
+        use azos_abi::syscall_nr::{SHM_CREATE_KIND_SHIFT, SHM_KIND_CONTIG};
+        use azos_drvkit::{Direction, DmaError};
+        let obj = super::mem::create(pages as u64, super::SHM_RW | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT)
+            .map_err(|_| DmaError::NoMemory)?;
+        let cpu = super::mem::map(&obj).map_err(|_| DmaError::NoMemory)?;
+        let dir = match dir {
+            Direction::ToDevice => DmaDir::ToDevice,
+            Direction::FromDevice => DmaDir::FromDevice,
+            Direction::Bidirectional => DmaDir::Bidirectional,
+        };
+        // From here the object is mapped: the mapping and the handle go
+        // together (`SYS_MO_UNMAP`), on a refusal here or in `unbind`.
+        let obj = core::mem::ManuallyDrop::new(obj);
+        let handle = obj.raw();
+        let Ok(m) = dma_map(self.dev, &obj, dir) else {
+            let _ = super::shm_release_typed(handle);
+            return Err(DmaError::Refused);
+        };
+        let b = azos_drvkit::ring3::Bound { handle, cpu: cpu.as_ptr(), bus: m.bus(), len: m.len() as usize, coherent: m.coherent() };
+        // The binding outlives this call: `unbind` ends it.
+        core::mem::forget(m);
+        Ok(b)
+    }
+
+    fn unbind(&self, handle: u32) -> Result<(), azos_drvkit::DmaError> {
+        let region = CapRef::<Shm>::from_raw(handle).ok_or(azos_drvkit::DmaError::Refused)?;
+        let r = dma_unbind(self.dev, region).map_err(|_| azos_drvkit::DmaError::Refused);
+        let _ = super::shm_release_typed(handle);
+        r
+    }
 }

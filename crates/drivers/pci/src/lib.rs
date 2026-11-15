@@ -87,6 +87,34 @@ pub const fn ecam_address(ecam_base: usize, bdf: Bdf, offset: u16) -> usize {
 // ConfigSpace — the seam that makes this crate host-testable
 // ---------------------------------------------------------------------
 
+pub use azos_drvkit::PciConfig;
+
+/// One function of a bus, as the [`PciConfig`] its driver is given: every
+/// access is the bus's at `bdf`.
+pub struct Function<'a, C: ConfigSpace + ?Sized> {
+    cfg: &'a mut C,
+    bdf: Bdf,
+}
+
+impl<'a, C: ConfigSpace + ?Sized> Function<'a, C> {
+    #[inline(always)]
+    pub fn new(cfg: &'a mut C, bdf: Bdf) -> Self {
+        let bdf = if cfg!(feature = "function-is-dev0-canary") { Bdf::new(bdf.bus, 0, bdf.function) } else { bdf };
+        Function { cfg, bdf }
+    }
+}
+
+impl<C: ConfigSpace + ?Sized> PciConfig for Function<'_, C> {
+    #[inline(always)]
+    fn read32(&self, off: u16) -> u32 {
+        self.cfg.read32(self.bdf, off)
+    }
+    #[inline(always)]
+    fn write32(&mut self, off: u16, val: u32) {
+        self.cfg.write32(self.bdf, off, val)
+    }
+}
+
 /// Config-space access, 32-bit granularity (PCIe config space is only
 /// guaranteed safe to access as 8/16/32-bit naturally-aligned reads —
 /// this crate only ever does 32-bit, matching every ECAM implementation
@@ -798,9 +826,15 @@ pub const CMD_INTX_DISABLE: u16 = 1 << 10;
 /// Writing 0 for the whole Status half instead is always safe — RW1C bits
 /// ignore a 0, by definition — so that is what this function does.
 pub fn set_command_bits<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, bits: u16) {
-    let cur = cfg.read16(bdf, OFF_COMMAND);
+    set_command_bits_on(&mut Function::new(cfg, bdf), bits)
+}
+
+/// [`set_command_bits`] on the function a driver holds.
+#[inline(always)]
+pub fn set_command_bits_on<P: PciConfig>(f: &mut P, bits: u16) {
+    let cur = f.read16(OFF_COMMAND);
     let merged = (cur | bits) as u32; // high 16 (Status) left 0 — see doc above.
-    cfg.write32(bdf, OFF_COMMAND, merged);
+    f.write32(OFF_COMMAND, merged);
 }
 
 /// Clear `bits` in the Command register, leaving every other Command bit
@@ -896,42 +930,52 @@ pub const MSGCTRL_MSI_MME_MASK: u16 = 0x7 << 4;
 /// wider than the 16-bit register, or an `addr` above 4 GiB on a function
 /// that only has the low half.
 pub fn program_msi<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, msi: &MsiInfo, addr: u64, data: u32) -> bool {
+    program_msi_on(&mut Function::new(cfg, bdf), msi, addr, data)
+}
+
+/// [`program_msi`] on the function a driver holds.
+pub fn program_msi_on<P: PciConfig>(f: &mut P, msi: &MsiInfo, addr: u64, data: u32) -> bool {
     if data > 0xffff || (!msi.addr64_capable && addr > u32::MAX as u64) {
         return false;
     }
     let base = msi.cap_offset;
     // Message Control is the upper half of the capability's first dword; the
     // lower half (id, next pointer) is written back as read.
-    let set_ctrl = |cfg: &mut C, f: &dyn Fn(u16) -> u16| {
-        let dword = cfg.read32(bdf, base);
-        let ctrl = f((dword >> 16) as u16);
-        cfg.write32(bdf, base, (ctrl as u32) << 16 | (dword & 0xffff));
+    let set_ctrl = |f: &mut P, g: &dyn Fn(u16) -> u16| {
+        let dword = f.read32(base);
+        let ctrl = g((dword >> 16) as u16);
+        f.write32(base, (ctrl as u32) << 16 | (dword & 0xffff));
     };
     // Quiesce first: a half-written message must not be deliverable.
-    set_ctrl(cfg, &|c| c & !MSGCTRL_MSI_ENABLE);
-    cfg.write32(bdf, base + 4, addr as u32);
+    set_ctrl(f, &|c| c & !MSGCTRL_MSI_ENABLE);
+    f.write32(base + 4, addr as u32);
     let (data_off, mask_off) = if msi.addr64_capable {
-        cfg.write32(bdf, base + 8, (addr >> 32) as u32);
+        f.write32(base + 8, (addr >> 32) as u32);
         (base + 12, base + 16)
     } else {
         (base + 8, base + 12)
     };
     // The register is 16 bits; the half above it is reserved.
-    cfg.write32(bdf, data_off, data);
+    f.write32(data_off, data);
     if msi.per_vector_masking {
-        cfg.write32(bdf, mask_off, 0);
+        f.write32(mask_off, 0);
     }
     // INTx off before the message path is on ([`CMD_INTX_DISABLE`]).
-    set_command_bits(cfg, bdf, CMD_INTX_DISABLE);
+    set_command_bits_on(f, CMD_INTX_DISABLE);
     // One vector: Multiple Message Enable (bits 6:4) = 0.
-    set_ctrl(cfg, &|c| c & !MSGCTRL_MSI_MME_MASK | MSGCTRL_MSI_ENABLE);
+    set_ctrl(f, &|c| c & !MSGCTRL_MSI_MME_MASK | MSGCTRL_MSI_ENABLE);
     true
 }
 
 /// Is MSI Enable currently set? Re-reads the hardware, as
 /// [`msix_is_enabled`] does.
-pub fn msi_is_enabled<C: ConfigSpace>(cfg: &C, bdf: Bdf, msi: &MsiInfo) -> bool {
-    cfg.read16(bdf, msi.cap_offset + 2) & MSGCTRL_MSI_ENABLE != 0
+pub fn msi_is_enabled<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, msi: &MsiInfo) -> bool {
+    msi_is_enabled_on(&Function::new(cfg, bdf), msi)
+}
+
+/// [`msi_is_enabled`] on the function a driver holds.
+pub fn msi_is_enabled_on<P: PciConfig>(f: &P, msi: &MsiInfo) -> bool {
+    f.read16(msi.cap_offset + 2) & MSGCTRL_MSI_ENABLE != 0
 }
 
 /// Program MSI-X table entry `index` of `msix`'s table: message address

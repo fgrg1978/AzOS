@@ -547,6 +547,7 @@ name = "azos_drvkit"
 version = "0.1.0"
 dependencies = [
  "azos_arch_api",
+ "azos_dma",
 ]
 
 [[package]]
@@ -869,6 +870,7 @@ dependencies = [
  "azos_abi",
  "azos_bytepipe",
  "azos_devif",
+ "azos_drvkit",
  "azos_idl",
  "azos_ktest",
  "azos_libsys_macros",

@@ -11,6 +11,7 @@ pub mod gpu;
 pub mod gpu_proto;
 pub mod input;
 pub mod input_cfg;
+pub mod kit_dma;
 pub mod net;
 #[cfg(feature = "pci")]
 pub mod pci;

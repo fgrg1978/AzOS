@@ -14,15 +14,18 @@
 //!   The interrupt registers are per function, not per driver ([`IrqRegs`]):
 //!   igc drives two families that keep them in different places, so
 //!   [`Chip::irq_regs`] picks them for the identified part.
-//! * [`Mem`] is the rings and buffers, alone in `.bss` (a [`Nic`] is
-//!   initialised data: it holds the DMA domain's fat pointer).
-//! * [`Nic`] is the driver state and every path over it. A driver is one
-//!   `static` of each plus thin free functions the NIC table calls.
+//! * [`Rings`] is the memory the controller sees: both rings and their
+//!   buffers, `azos_drvkit::DmaBuf`s of the host's DMA reach.
+//! * [`Nic`] is the driver state and every path over it, generic over the
+//!   buffers and the interrupt (`azos_drvkit::{DmaBuf, Irq}`). A driver is
+//!   one `static` of it, the storage its buffers are carved from, and thin
+//!   free functions the NIC table calls.
 //!
-//! The ring paths and [`Nic::go_live`] touch no PCI type, so
-//! `tests/host/drivers-tests` runs both drivers' [`Wire`]s through them over
-//! a register file in host memory. The PCI bring-up ([`Nic::init_pci`]) is
-//! behind the `e1000e` / `igc` features, as the drivers' device halves are.
+//! The ring paths, the interrupt handler and [`Nic::go_live`] reach the
+//! machine only through the kit's traits, so `tests/host/drivers-tests` runs
+//! both drivers' [`Wire`]s through them over a register file and the kit's
+//! fakes. The PCI bring-up ([`Nic::init_pci`]) is the kernel host's, behind
+//! the `e1000e` / `igc` features.
 //!
 //! # A wedged transmit ring (`net-timeout`)
 //!
@@ -39,13 +42,11 @@ use crate::e1000e::{
     icr_wakes_rx, rx_accept, rx_post, tx_done, Desc, Link, RxCursor, RxStatus, TxCursor, BUF_SIZE,
     DESC_BYTES, ICR_LSC, IMS_RUN, REG_STATUS, RING_MULTIPLE, STATUS_LU, TX_FRAME_MAX,
 };
-use azos_dma::Direction;
 use azos_drv_api::net::{NetError, ETH_FRAME_MAX};
 use azos_drv_api::recovery::{Class, Recovery, StallClock, TxWatch, Verdict, STALL_GAP_US, TX_LOOK_US};
-use azos_drvkit::Mmio;
-use azos_drv_virtio::virtio::Dma;
+use azos_drv_sys::kit_irq::MsiIrq;
+use azos_drvkit::{Direction, Dma, DmaBuf, DmaError, Irq, Mmio};
 use azos_sync::SpinLock;
-use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -191,66 +192,71 @@ pub fn wait_for(us: u64, mut cond: impl FnMut() -> bool) -> bool {
 // Memory the controller sees
 // ---------------------------------------------------------------------
 
-/// A descriptor ring, alone in its pages: a translating domain maps whole
-/// pages, and what the device writes must not share one with the driver's
-/// state.
-#[repr(C, align(4096))]
-struct Ring<const N: usize>(UnsafeCell<[Desc; N]>);
-
-/// The buffers of one ring, one per descriptor, `BUF_SIZE` apart.
-#[repr(C, align(4096))]
-struct Bufs<const N: usize>(UnsafeCell<[[u8; BUF_SIZE]; N]>);
-
-/// The rings and buffers of one NIC, all zero: they live in `.bss`.
-pub struct Mem<const RX_N: usize, const TX_N: usize> {
-    rx_ring: Ring<RX_N>,
-    tx_ring: Ring<TX_N>,
-    rx_bufs: Bufs<RX_N>,
-    tx_bufs: Bufs<TX_N>,
+/// The rings and their buffers, one `BUF_SIZE` buffer per descriptor, each
+/// in pages of its own (a translating domain maps whole pages).
+#[derive(Clone, Copy)]
+pub struct Rings<B> {
+    pub rx_ring: B,
+    pub tx_ring: B,
+    pub rx_bufs: B,
+    pub tx_bufs: B,
 }
 
-// SAFETY: a ring is touched only under the lock of its side (`Nic::rx`,
-// `Nic::tx`) or by the device, which owns the descriptors the cursors say it
-// owns. Buffer `i` belongs to descriptor `i`: written by the device while the
-// receive descriptor is posted, read by the one caller that consumed it
-// (under the receive lock) until it is posted again; the transmit buffer is
-// written by `send` (under the transmit lock) only while its descriptor is
-// not in flight.
-unsafe impl<const RX_N: usize, const TX_N: usize> Sync for Mem<RX_N, TX_N> {}
-
-impl<const RX_N: usize, const TX_N: usize> Mem<RX_N, TX_N> {
-    pub const fn new() -> Self {
-        Mem {
-            rx_ring: Ring(UnsafeCell::new([Desc { lo: 0, hi: 0 }; RX_N])),
-            tx_ring: Ring(UnsafeCell::new([Desc { lo: 0, hi: 0 }; TX_N])),
-            rx_bufs: Bufs(UnsafeCell::new([[0u8; BUF_SIZE]; RX_N])),
-            tx_bufs: Bufs(UnsafeCell::new([[0u8; BUF_SIZE]; TX_N])),
-        }
+impl<B: DmaBuf> Rings<B> {
+    /// `b` for all four: the state before bring-up.
+    pub const fn idle(b: B) -> Self {
+        Rings { rx_ring: b, tx_ring: b, rx_bufs: b, tx_bufs: b }
     }
 
-    // The pointers below are in bounds for `i` below the ring length, which
-    // every caller keeps (`wrapping_add` makes forming one safe; using it is
-    // the callers' unsafe).
+    /// The four from `dma`, buffers first.
+    pub fn alloc<D: Dma<Buf = B>>(dma: &D, rx_n: usize, tx_n: usize) -> Result<Self, DmaError> {
+        Ok(Rings {
+            rx_bufs: dma.alloc(rx_n * BUF_SIZE, Direction::FromDevice)?,
+            tx_bufs: dma.alloc(tx_n * BUF_SIZE, Direction::ToDevice)?,
+            rx_ring: dma.alloc(rx_n * DESC_BYTES, Direction::Bidirectional)?,
+            tx_ring: dma.alloc(tx_n * DESC_BYTES, Direction::Bidirectional)?,
+        })
+    }
 
     #[inline(always)]
     pub fn rx_desc(&self, i: usize) -> *mut Desc {
-        (self.rx_ring.0.get() as *mut Desc).wrapping_add(i)
+        desc(&self.rx_ring, i)
     }
 
     #[inline(always)]
     pub fn tx_desc(&self, i: usize) -> *mut Desc {
-        (self.tx_ring.0.get() as *mut Desc).wrapping_add(i)
+        desc(&self.tx_ring, i)
     }
 
     #[inline(always)]
     pub fn rx_buf(&self, i: usize) -> *mut u8 {
-        (self.rx_bufs.0.get() as *mut [u8; BUF_SIZE]).wrapping_add(i) as *mut u8
+        buf(&self.rx_bufs, i)
     }
 
     #[inline(always)]
     pub fn tx_buf(&self, i: usize) -> *mut u8 {
-        (self.tx_bufs.0.get() as *mut [u8; BUF_SIZE]).wrapping_add(i) as *mut u8
+        buf(&self.tx_bufs, i)
     }
+}
+
+/// Bytes of the kernel storage a NIC of `rx_n` and `tx_n` descriptors carves
+/// its [`Rings`] from (`azos_drv_virtio::virtio::kit_dma::Storage`).
+pub const fn storage_for(rx_n: usize, tx_n: usize) -> usize {
+    azos_drv_virtio::virtio::kit_dma::storage_bytes(&[rx_n * BUF_SIZE, tx_n * BUF_SIZE, rx_n * DESC_BYTES, tx_n * DESC_BYTES])
+}
+
+// The pointers below are in bounds for `i` below the ring length, which
+// every caller keeps (`wrapping_add` makes forming one safe; using it is
+// the callers' unsafe).
+
+#[inline(always)]
+fn desc<B: DmaBuf>(ring: &B, i: usize) -> *mut Desc {
+    (ring.cpu() as *mut Desc).wrapping_add(i)
+}
+
+#[inline(always)]
+fn buf<B: DmaBuf>(bufs: &B, i: usize) -> *mut u8 {
+    bufs.cpu().wrapping_add(i * BUF_SIZE)
 }
 
 /// Whether the rings can be driven behind `dma`: only where the controller
@@ -262,7 +268,7 @@ impl<const RX_N: usize, const TX_N: usize> Mem<RX_N, TX_N> {
 /// controller stored in them, and the ring stops. Linux gives these rings
 /// uncached memory (`dma_alloc_coherent`); there is none here, so the
 /// function is refused instead.
-pub fn rings_drivable(dma: &Dma) -> bool {
+pub fn rings_drivable<D: Dma>(dma: &D) -> bool {
     dma.coherent()
 }
 
@@ -270,16 +276,22 @@ pub fn rings_drivable(dma: &Dma) -> bool {
 // State
 // ---------------------------------------------------------------------
 
-struct RxState {
-    dma: Dma,
-    /// Bus address of receive buffer 0 (buffers are `BUF_SIZE` apart).
-    buf_bus: u64,
+// Descriptor `i` of a ring and buffer `i` of its buffers belong together: a
+// ring is touched only under the lock of its side (`Nic::rx`, `Nic::tx`) or
+// by the device, which owns the descriptors the cursors say it owns. Buffer
+// `i` is written by the device while its receive descriptor is posted and
+// read by the one caller that consumed it (under the receive lock) until it
+// is posted again; a transmit buffer is written by `post` (under the transmit
+// lock) only while its descriptor is not in flight.
+struct RxState<B> {
+    ring: B,
+    bufs: B,
     cur: RxCursor,
 }
 
-struct TxState {
-    dma: Dma,
-    buf_bus: u64,
+struct TxState<B> {
+    ring: B,
+    bufs: B,
     cur: TxCursor,
     /// Frames published since the last doorbell.
     pending: u16,
@@ -287,17 +299,18 @@ struct TxState {
     watch: TxWatch,
 }
 
-// SAFETY: the `Dma` holds a `&'static dyn DmaDomain`, immutable once the
-// driver is up; the rest is plain data.
-unsafe impl Send for RxState {}
-unsafe impl Send for TxState {}
+// SAFETY: a buffer is memory the device reaches, used under the rule above;
+// its view is plain data.
+unsafe impl<B: DmaBuf> Send for RxState<B> {}
+unsafe impl<B: DmaBuf> Send for TxState<B> {}
 
 /// One PCI NIC: its state and the paths over `mem`. Everything is atomics or
 /// behind the lock of its side, so a `static` of it is `Sync`.
-pub struct Nic<W: Wire, const RX_N: usize, const TX_N: usize> {
-    mem: &'static Mem<RX_N, TX_N>,
-    rx: SpinLock<RxState>,
-    tx: SpinLock<TxState>,
+pub struct Nic<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> {
+    rx: SpinLock<RxState<B>>,
+    tx: SpinLock<TxState<B>>,
+    /// The controller's interrupt.
+    intr: I,
     /// CPU address of BAR 0; 0 until [`Nic::set_bar`]. Read by the
     /// interrupt path without a lock.
     bar: AtomicUsize,
@@ -307,12 +320,9 @@ pub struct Nic<W: Wire, const RX_N: usize, const TX_N: usize> {
     /// `STATUS.LU` as last read: at bring-up, by the link-change interrupt,
     /// and (polled mode) by the receive path when it finds the ring empty.
     link_up: AtomicBool,
-    /// MSI is armed: [`Nic::msi_irq`] matches `msi_token`.
-    msi_armed: AtomicBool,
-    /// What the kernel's interrupt path passes to [`Nic::msi_irq`] for the
-    /// vector (`MsiRoute::isr_token`): an IMSIC identity, an LPI slot, a
-    /// vector.
-    msi_token: AtomicU32,
+    /// The interrupt drives the receive path (and the link): it is bound
+    /// and unmasked.
+    irq_on: AtomicBool,
     /// Receive interrupts taken (`ICR` carried a receive cause).
     rx_irqs: AtomicU32,
     /// The transmit ring holds announced frames (`TxState::watch` runs):
@@ -329,13 +339,13 @@ pub struct Nic<W: Wire, const RX_N: usize, const TX_N: usize> {
     restart: SpinLock<Option<fn(&Self) -> bool>>,
     /// What `init_pci` gave the controller, for [`Nic::restart`].
     #[cfg(any(feature = "e1000e", feature = "igc"))]
-    saved: SpinLock<Option<bring_up::Saved>>,
+    saved: SpinLock<Option<bring_up::Saved<B>>>,
     _wire: PhantomData<fn() -> W>,
     /// The function's [`IrqRegs`], packed; `W::IRQ` until [`Nic::set_bar`].
     irq: AtomicU64,
 }
 
-impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
+impl<W: Wire, B: DmaBuf, I: Irq, const RX_N: usize, const TX_N: usize> Nic<W, B, I, RX_N, TX_N> {
     /// Consumed receive descriptors held back before `RDT` is written: an
     /// eighth of the ring, so the controller never runs short while a
     /// batch is being read, and one write covers many frames.
@@ -347,20 +357,21 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
         assert!(TX_FRAME_MAX <= BUF_SIZE);
     };
 
-    pub const fn new(mem: &'static Mem<RX_N, TX_N>) -> Self {
-        Self::with_tx_budget(mem, azos_limits::NET_TX_TIMEOUT_MS as u64)
+    /// A NIC whose buffers are `idle` until [`Nic::go_live`] and whose
+    /// interrupt is `irq`.
+    pub const fn new(idle: B, irq: I) -> Self {
+        Self::with_tx_budget(idle, irq, azos_limits::NET_TX_TIMEOUT_MS as u64)
     }
 
     /// [`Nic::new`] with a transmit budget of `tx_budget_ms` instead of
     /// Kconfig's (the host tests, whose time is short).
-    pub const fn with_tx_budget(mem: &'static Mem<RX_N, TX_N>, tx_budget_ms: u64) -> Self {
+    pub const fn with_tx_budget(idle: B, irq: I, tx_budget_ms: u64) -> Self {
         let () = Self::CHECK;
         Nic {
-            mem,
-            rx: SpinLock::new(RxState { dma: Dma::fallback(), buf_bus: 0, cur: RxCursor::new() }),
+            rx: SpinLock::new(RxState { ring: idle, bufs: idle, cur: RxCursor::new() }),
             tx: SpinLock::new(TxState {
-                dma: Dma::fallback(),
-                buf_bus: 0,
+                ring: idle,
+                bufs: idle,
                 cur: TxCursor::new(),
                 pending: 0,
                 watch: TxWatch::new(),
@@ -368,9 +379,9 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
             bar: AtomicUsize::new(0),
             ready: AtomicBool::new(false),
             mac: AtomicU64::new(0),
+            intr: irq,
             link_up: AtomicBool::new(false),
-            msi_armed: AtomicBool::new(false),
-            msi_token: AtomicU32::new(0),
+            irq_on: AtomicBool::new(false),
             rx_irqs: AtomicU32::new(0),
             tx_watched: AtomicBool::new(false),
             recovery: Recovery::new(Class::Net, W::NAME, azos_limits::DEVICE_TIMEOUT_RESETS as u8),
@@ -420,37 +431,38 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
     /// Descriptors: receive ones carry their buffer, transmit ones are idle;
     /// then both rings are made visible to the device. Bring-up, with the
     /// device stopped.
-    pub fn prime(&self, dma: &Dma, rx_buf_bus: u64) {
+    pub fn prime(&self, rings: &Rings<B>) {
+        let rx_buf_bus = rings.rx_bufs.bus();
         for i in 0..RX_N {
             // SAFETY: bring-up is single-threaded and the device is stopped.
-            unsafe { self.mem.rx_desc(i).write_volatile(rx_post(rx_buf_bus + (i * BUF_SIZE) as u64)) };
+            unsafe { rings.rx_desc(i).write_volatile(rx_post(rx_buf_bus + (i * BUF_SIZE) as u64)) };
         }
         for i in 0..TX_N {
             // SAFETY: as above.
-            unsafe { self.mem.tx_desc(i).write_volatile(Desc { lo: 0, hi: 0 }) };
+            unsafe { rings.tx_desc(i).write_volatile(Desc { lo: 0, hi: 0 }) };
         }
-        // SAFETY: both rings are mapped kernel memory.
+        // SAFETY: each sync is the whole of its ring.
         unsafe {
-            dma.sync_for_device(self.mem.rx_ring.0.get() as *const u8, RX_N * DESC_BYTES, Direction::Bidirectional);
-            dma.sync_for_device(self.mem.tx_ring.0.get() as *const u8, TX_N * DESC_BYTES, Direction::Bidirectional);
+            rings.rx_ring.sync_for_device(0, RX_N * DESC_BYTES, Direction::Bidirectional);
+            rings.tx_ring.sync_for_device(0, TX_N * DESC_BYTES, Direction::Bidirectional);
         }
     }
 
     /// The last bring-up step, once the controller runs: install the state
     /// the paths below read, give the controller every receive descriptor
     /// but one (the first tail write), wait up to `link_wait_us` for the
-    /// link once, arm the interrupt when `msi_token` is `Some`, and publish
+    /// link once, unmask the interrupt when `irq` (it is bound), and publish
     /// the station address and readiness.
-    pub fn go_live(&self, dma: Dma, rx_buf_bus: u64, tx_buf_bus: u64, mac: [u8; 6], link_wait_us: u64, msi_token: Option<u32>) {
+    pub fn go_live(&self, rings: Rings<B>, mac: [u8; 6], link_wait_us: u64, irq: bool) {
         let r = self.regs();
         let rx_cur = RxCursor::new();
         {
             let mut rx = self.rx.lock();
-            *rx = RxState { dma, buf_bus: rx_buf_bus, cur: rx_cur };
+            *rx = RxState { ring: rings.rx_ring, bufs: rings.rx_bufs, cur: rx_cur };
         }
         {
             let mut tx = self.tx.lock();
-            *tx = TxState { dma, buf_bus: tx_buf_bus, cur: TxCursor::new(), pending: 0, watch: TxWatch::new() };
+            *tx = TxState { ring: rings.tx_ring, bufs: rings.tx_bufs, cur: TxCursor::new(), pending: 0, watch: TxWatch::new() };
             self.tx_watched.store(false, Ordering::Relaxed);
         }
         azos_dma::order::io_wmb();
@@ -461,10 +473,10 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
         self.link_up.store(up, Ordering::Release);
 
         // Interrupts last: everything they touch is in place.
-        if let Some(token) = msi_token {
-            self.msi_token.store(token, Ordering::Relaxed);
+        if irq {
             self.rx_irqs.store(0, Ordering::Relaxed);
-            self.msi_armed.store(true, Ordering::Release);
+            self.irq_on.store(true, Ordering::Release);
+            self.intr.unmask();
             r.irq_unmask(IMS_RUN);
         }
 
@@ -475,16 +487,17 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
 
     // ---- Interrupt path ----
 
-    /// Interrupt-path hook: `token` is the number the interrupt controller
-    /// reported. Returns `true` when it is this NIC's vector: `ICR` is read
-    /// (which clears it), a link change refreshes the cached link, a receive
-    /// cause is counted. The caller then wakes whatever drains the ring.
-    /// Lock-free and bounded: callable from an ISR.
-    #[inline]
-    pub fn msi_irq(&self, token: u32) -> bool {
-        if !self.msi_armed.load(Ordering::Acquire) || self.msi_token.load(Ordering::Relaxed) != token {
-            return false;
-        }
+    /// The controller's interrupt.
+    #[inline(always)]
+    pub fn irq(&self) -> &I {
+        &self.intr
+    }
+
+    /// The handler, once the interrupt was delivered: `ICR` is read (which
+    /// clears it), a link change refreshes the cached link, a receive cause is
+    /// counted, the interrupt is acknowledged. Lock-free and bounded.
+    #[inline(always)]
+    pub fn on_irq(&self) {
         let r = self.regs();
         let icr = r.irq_cause();
         if icr & ICR_LSC != 0 {
@@ -493,13 +506,14 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
         if icr_wakes_rx(icr) {
             self.rx_irqs.fetch_add(1, Ordering::Relaxed);
         }
-        true
+        let _ = self.intr.ack();
     }
 
-    /// `true` once the NIC's MSI is programmed: the receive ring is read
-    /// after an interrupt, so whatever calls `net_poll` is woken by one.
+    /// `true` once the NIC's interrupt is programmed and unmasked: the
+    /// receive ring is read after an interrupt, so whatever calls `net_poll`
+    /// is woken by one.
     pub fn irq_driven(&self) -> bool {
-        self.msi_armed.load(Ordering::Acquire)
+        self.irq_on.load(Ordering::Acquire)
     }
 
     /// Receive interrupts taken so far.
@@ -521,7 +535,7 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
     // ---- Receive ----
 
     /// Write `RDT` for every consumed descriptor re-posted so far.
-    fn flush_tail(&self, rx: &mut RxState) {
+    fn flush_tail(&self, rx: &mut RxState<B>) {
         if rx.cur.unposted == 0 {
             return;
         }
@@ -554,11 +568,10 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
     /// `RDT` is written once per eighth of the ring and when the ring is found
     /// empty.
     #[inline]
-    fn take_rx(&self, buf: &mut [u8]) -> usize {
+    fn take_rx(&self, out: &mut [u8]) -> usize {
         if !self.ready.load(Ordering::Acquire) {
             return 0;
         }
-        let mem = self.mem;
         let mut rx = self.rx.lock();
         if !self.ready.load(Ordering::Acquire) {
             // Being reset: the ring is the restart's until it is live again.
@@ -569,12 +582,12 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
             // SAFETY: descriptor `i` is in the mapped ring; the controller
             // owns it until it writes DD, and reads of it are volatile.
             let st = unsafe {
-                rx.dma.sync_for_cpu(mem.rx_desc(i) as *const u8, DESC_BYTES, Direction::Bidirectional);
-                W::rx_status(core::ptr::read_volatile(&(*mem.rx_desc(i)).hi))
+                rx.ring.sync_for_cpu(i * DESC_BYTES, DESC_BYTES, Direction::Bidirectional);
+                W::rx_status(core::ptr::read_volatile(&(*desc(&rx.ring, i)).hi))
             };
             if !st.done {
                 self.flush_tail(&mut rx);
-                if !self.msi_armed.load(Ordering::Relaxed) {
+                if !self.irq_on.load(Ordering::Relaxed) {
                     // Polled mode has no link-change interrupt.
                     self.link_up.store(self.regs().link_is_up(), Ordering::Relaxed);
                 }
@@ -583,26 +596,26 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
             // The write-back is visible: the frame it describes is too.
             azos_dma::order::dma_rmb();
             let len = st.len as usize;
-            let accept = rx_accept(&st, rx.cur.discarding, buf.len().min(BUF_SIZE));
+            let accept = rx_accept(&st, rx.cur.discarding, out.len().min(BUF_SIZE));
             if accept {
                 // SAFETY: buffer `i` holds `len <= BUF_SIZE` bytes the
-                // controller wrote; `buf` has room for them.
+                // controller wrote; `out` has room for them.
                 unsafe {
-                    rx.dma.sync_for_cpu(mem.rx_buf(i) as *const u8, len, Direction::FromDevice);
-                    core::ptr::copy_nonoverlapping(mem.rx_buf(i) as *const u8, buf.as_mut_ptr(), len);
+                    rx.bufs.sync_for_cpu(i * BUF_SIZE, len, Direction::FromDevice);
+                    core::ptr::copy_nonoverlapping(buf(&rx.bufs, i) as *const u8, out.as_mut_ptr(), len);
                 }
             }
             rx.cur.discarding = !st.eop;
             let taken = rx.cur.take(RX_N) as usize;
-            let bus = rx.buf_bus + (taken * BUF_SIZE) as u64;
+            let bus = rx.bufs.bus() + (taken * BUF_SIZE) as u64;
             // SAFETY: the descriptor and its buffer are ours again; the new
             // `RDT` is written only after this store (see `flush_tail`). The
             // write-back may have overwritten the buffer address: the
             // descriptor is posted whole.
             unsafe {
-                rx.dma.sync_for_device(mem.rx_buf(taken) as *const u8, BUF_SIZE, Direction::FromDevice);
-                mem.rx_desc(taken).write_volatile(rx_post(bus));
-                rx.dma.sync_for_device(mem.rx_desc(taken) as *const u8, DESC_BYTES, Direction::Bidirectional);
+                rx.bufs.sync_for_device(taken * BUF_SIZE, BUF_SIZE, Direction::FromDevice);
+                desc(&rx.ring, taken).write_volatile(rx_post(bus));
+                rx.ring.sync_for_device(taken * DESC_BYTES, DESC_BYTES, Direction::Bidirectional);
             }
             if rx.cur.flush_due(Self::RX_RDT_BATCH) {
                 self.flush_tail(&mut rx);
@@ -622,15 +635,14 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
         (t, self.stall.credit())
     }
 
-    fn reclaim(&self, tx: &mut TxState) {
-        let dma = tx.dma;
-        let mem = self.mem;
+    fn reclaim(&self, tx: &mut TxState<B>) {
+        let ring = tx.ring;
         let freed = tx.cur.reclaim(TX_N, |i| {
             // SAFETY: descriptor `i` is in the mapped ring; the controller
             // writes DD and then leaves it alone.
             unsafe {
-                dma.sync_for_cpu(mem.tx_desc(i as usize) as *const u8, DESC_BYTES, Direction::Bidirectional);
-                tx_done(core::ptr::read_volatile(&(*mem.tx_desc(i as usize)).hi))
+                ring.sync_for_cpu(i as usize * DESC_BYTES, DESC_BYTES, Direction::Bidirectional);
+                tx_done(core::ptr::read_volatile(&(*desc(&ring, i as usize)).hi))
             }
         });
         // Frames announced and not yet taken back (the ones of an open batch
@@ -644,7 +656,7 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
     /// [`reclaim`](Self::reclaim), then look at the ring's budget:
     /// `Some((held, waited))` when its announced frames sat past it, for the
     /// caller to drop the lock and call [`tx_timed_out`](Self::tx_timed_out).
-    fn reclaim_and_watch(&self, tx: &mut TxState) -> Option<(u64, u64)> {
+    fn reclaim_and_watch(&self, tx: &mut TxState<B>) -> Option<(u64, u64)> {
         self.reclaim(tx);
         let (t, _) = self.look();
         let budget = self.tx_budget_ms.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1000;
@@ -720,7 +732,8 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
     /// driver's, never reused).
     pub(crate) fn stop(&self) {
         self.ready.store(false, Ordering::Release);
-        self.msi_armed.store(false, Ordering::Release);
+        self.irq_on.store(false, Ordering::Release);
+        self.intr.mask();
         let r = self.regs();
         r.irq_mask_all();
         r.wr(crate::e1000e::REG_RCTL, 0);
@@ -749,12 +762,11 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
             // The MAC would hold the frame until the link comes: refuse it
             // instead of filling the ring. Polled mode learns of the link
             // here; with the interrupt it is the link-change cause.
-            if self.msi_armed.load(Ordering::Relaxed) || !self.regs().link_is_up() {
+            if self.irq_on.load(Ordering::Relaxed) || !self.regs().link_is_up() {
                 return Err(NetError::NotReady);
             }
             self.link_up.store(true, Ordering::Release);
         }
-        let mem = self.mem;
         let mut tx = self.tx.lock();
         if !self.ready.load(Ordering::Acquire) {
             // Being reset: the ring is the restart's until it is live again.
@@ -769,17 +781,30 @@ impl<W: Wire, const RX_N: usize, const TX_N: usize> Nic<W, RX_N, TX_N> {
             return Err(NetError::QueueFull);
         };
         let i = i as usize;
-        let bus = tx.buf_bus + (i * BUF_SIZE) as u64;
+        let bus = tx.bufs.bus() + (i * BUF_SIZE) as u64;
         // SAFETY: slot `i` is ours (not in flight); the buffer holds
         // `frame.len() <= BUF_SIZE` bytes after the copy.
         unsafe {
-            core::ptr::copy_nonoverlapping(frame.as_ptr(), mem.tx_buf(i), frame.len());
-            tx.dma.sync_for_device(mem.tx_buf(i) as *const u8, frame.len(), Direction::ToDevice);
-            mem.tx_desc(i).write_volatile(W::tx_frame(bus, frame.len()));
-            tx.dma.sync_for_device(mem.tx_desc(i) as *const u8, DESC_BYTES, Direction::Bidirectional);
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), buf(&tx.bufs, i), frame.len());
+            tx.bufs.sync_for_device(i * BUF_SIZE, frame.len(), Direction::ToDevice);
+            desc(&tx.ring, i).write_volatile(W::tx_frame(bus, frame.len()));
+            tx.ring.sync_for_device(i * DESC_BYTES, DESC_BYTES, Direction::Bidirectional);
         }
         tx.pending = tx.pending.saturating_add(1);
         Ok(frame.len())
+    }
+}
+
+impl<W: Wire, B: DmaBuf, const RX_N: usize, const TX_N: usize> Nic<W, B, MsiIrq, RX_N, TX_N> {
+    /// Interrupt-path hook: `true` when `token` is this NIC's vector,
+    /// unmasked; [`Nic::on_irq`] has then run.
+    #[inline]
+    pub fn msi_irq(&self, token: u32) -> bool {
+        if !self.intr.claim(token) {
+            return false;
+        }
+        self.on_irq();
+        true
     }
 }
 
@@ -798,8 +823,11 @@ mod bring_up {
         REG_MTA, REG_RAH0, REG_RAL0, REG_RCTL, REG_TCTL, TCTL_PSP, XDCTL_QUEUE_ENABLE,
     };
     use azos_drv_sys::{kprintln, kwarn};
+    use azos_drv_virtio::virtio::kit_dma::{KernelBuf, KernelDma, Storage};
     use azos_drv_virtio::virtio::pci::msix_selftest::{map_bars, MsiRoute, SelftestError};
-    use azos_pci::{BarWindow, ConfigSpace, FunctionInfo};
+    use azos_drv_virtio::virtio::Dma as Domain;
+    use azos_pci::{BarWindow, ConfigSpace, Function, FunctionInfo};
+
 
     /// Why [`Nic::init_pci`] did not bring the controller up.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -847,19 +875,15 @@ mod bring_up {
     /// What [`Nic::init_pci`] gave the controller: [`Nic::restart`] brings
     /// it up again with the same function, rings, buffers and interrupt.
     #[derive(Clone, Copy)]
-    pub struct Saved {
+    pub struct Saved<B> {
         info: FunctionInfo,
-        dma: Dma,
-        rx_ring_bus: u64,
-        tx_ring_bus: u64,
-        rx_buf_bus: u64,
-        tx_buf_bus: u64,
-        token: Option<u32>,
+        rings: Rings<B>,
+        /// The interrupt is bound.
+        irq: bool,
     }
 
-    // SAFETY: as `RxState`: the `Dma` holds a `&'static dyn DmaDomain`,
-    // immutable once the driver is up; the rest is plain data.
-    unsafe impl Send for Saved {}
+    // SAFETY: as `RxState`: the buffers' views are plain data.
+    unsafe impl<B: DmaBuf> Send for Saved<B> {}
 
     struct Detail<C: Chip>(C::Model);
 
@@ -944,21 +968,22 @@ mod bring_up {
         }
     }
 
-    impl<C: Chip, const RX_N: usize, const TX_N: usize> Nic<C, RX_N, TX_N> {
+    impl<C: Chip, const RX_N: usize, const TX_N: usize> Nic<C, KernelBuf, MsiIrq, RX_N, TX_N> {
         /// Bring up the function `info` as a NIC of the table.
         ///
         /// Its BAR 0 is assigned from `window` and mapped, the buffers and
-        /// rings are mapped through the function's DMA domain, the
-        /// controller is reset, its link set up and its rings started.
-        /// Interrupt mode is chosen when `info` has an MSI capability and
-        /// `route.prepare` provides a target for it; otherwise the receive
+        /// rings are carved from `storage` and mapped through the function's
+        /// DMA domain, the controller is reset, its link set up and its rings
+        /// started. Interrupt mode is chosen when `info` has an MSI capability
+        /// and `route.prepare` provides a target for it; otherwise the receive
         /// path is polled.
-        pub fn init_pci<Cfg, R>(
+        pub fn init_pci<Cfg, R, const N: usize>(
             &self,
             cfg: &mut Cfg,
             info: &FunctionInfo,
             window: &mut BarWindow,
             route: &mut R,
+            storage: &'static Storage<N>,
         ) -> Result<(), NicError>
         where
             Cfg: ConfigSpace,
@@ -968,7 +993,8 @@ mod bring_up {
                 return Err(NicError::AlreadyUp);
             }
             let model = C::identify(info)?;
-            if !rings_drivable(&Dma::pci(info.bdf.requester_id())) {
+            let dma = KernelDma::new(Domain::pci(info.bdf.requester_id()), storage);
+            if !rings_drivable(&dma) {
                 return Err(NicError::NonCoherent);
             }
             let bar_base = map_bars(cfg, info, window).map_err(NicError::Bars)?;
@@ -977,14 +1003,15 @@ mod bring_up {
                 return Err(NicError::NoRegisters);
             }
             self.set_bar(bar, C::irq_regs(model));
-            let r = self.bring_up(cfg, info, route, model);
+            let r = self.bring_up(cfg, info, route, model, &dma);
             if r.is_err() {
                 // Stop the DMA and the interrupts before the error is reported.
                 let r = self.regs();
                 r.irq_mask_all();
                 r.wr(REG_RCTL, 0);
                 r.wr(REG_TCTL, 0);
-                self.msi_armed.store(false, Ordering::Release);
+                self.irq_on.store(false, Ordering::Release);
+                self.intr.mask();
             }
             r
         }
@@ -995,45 +1022,42 @@ mod bring_up {
             info: &FunctionInfo,
             route: &mut R,
             model: C::Model,
+            dma: &KernelDma,
         ) -> Result<(), NicError> {
-            let mem = self.mem;
             let r = self.regs();
-            // The buffers and rings, through the function's DMA domain.
-            let dma = Dma::pci(info.bdf.requester_id());
-            let map = |ptr: *const u8, len: usize, dir| dma.map(ptr, len, dir).map_err(|_| NicError::Dma);
-            let rx_buf_bus = map(mem.rx_bufs.0.get() as *const u8, RX_N * BUF_SIZE, Direction::FromDevice)?;
-            let tx_buf_bus = map(mem.tx_bufs.0.get() as *const u8, TX_N * BUF_SIZE, Direction::ToDevice)?;
-            let rx_ring_bus = map(mem.rx_ring.0.get() as *const u8, RX_N * DESC_BYTES, Direction::Bidirectional)?;
-            let tx_ring_bus = map(mem.tx_ring.0.get() as *const u8, TX_N * DESC_BYTES, Direction::Bidirectional)?;
+            let rings = Rings::alloc(dma, RX_N, TX_N).map_err(|_| NicError::Dma)?;
 
             C::reset(&r, info, model)?;
             let mac = r.program_mac()?;
-            self.prime(&dma, rx_buf_bus);
+            self.prime(&rings);
 
-            // MSI: programmed before the interrupts are unmasked.
+            // MSI: programmed through the function's own configuration space
+            // before the interrupts are unmasked.
             let mut token = None;
             if let Some(msi) = info.msi {
                 if route.prepare(1) {
                     let (addr, data) = route.target(0);
                     // The message is a DMA write to the doorbell: a
                     // translating domain must let it through.
-                    dma.allow_msi(addr).map_err(|_| NicError::Dma)?;
-                    if azos_pci::program_msi(cfg, info.bdf, &msi, addr, data)
-                        && azos_pci::msi_is_enabled(cfg, info.bdf, &msi)
-                    {
+                    dma.domain().allow_msi(addr).map_err(|_| NicError::Dma)?;
+                    let mut f = Function::new(cfg, info.bdf);
+                    if azos_pci::program_msi_on(&mut f, &msi, addr, data) && azos_pci::msi_is_enabled_on(&f, &msi) {
                         token = Some(route.isr_token(0));
                     }
                 }
             }
+            if let Some(t) = token {
+                self.intr.bind(t);
+            }
 
             // Every buffer is mapped: from here a translating domain refuses
             // the controller anything else.
-            dma.enable().map_err(|_| NicError::Dma)?;
+            dma.domain().enable().map_err(|_| NicError::Dma)?;
 
-            C::start_queues(&r, rx_ring_bus, tx_ring_bus, RX_N, TX_N);
-            *self.saved.lock() = Some(Saved { info: *info, dma, rx_ring_bus, tx_ring_bus, rx_buf_bus, tx_buf_bus, token });
+            C::start_queues(&r, rings.rx_ring.bus(), rings.tx_ring.bus(), RX_N, TX_N);
+            *self.saved.lock() = Some(Saved { info: *info, rings, irq: token.is_some() });
             self.set_restart(Self::restart);
-            self.go_live(dma, rx_buf_bus, tx_buf_bus, mac, C::LINK_WAIT_US, token);
+            self.go_live(rings, mac, C::LINK_WAIT_US, token.is_some());
 
             let link = C::link(r.rd(REG_STATUS));
             if let Some(token) = token {
@@ -1076,9 +1100,9 @@ mod bring_up {
                     return false;
                 }
             }
-            self.prime(&sv.dma, sv.rx_buf_bus);
-            C::start_queues(&r, sv.rx_ring_bus, sv.tx_ring_bus, RX_N, TX_N);
-            self.go_live(sv.dma, sv.rx_buf_bus, sv.tx_buf_bus, self.mac(), C::LINK_WAIT_US, sv.token);
+            self.prime(&sv.rings);
+            C::start_queues(&r, sv.rings.rx_ring.bus(), sv.rings.tx_ring.bus(), RX_N, TX_N);
+            self.go_live(sv.rings, self.mac(), C::LINK_WAIT_US, sv.irq);
             kprintln!("[NET] {} {}: controller reset and brought up again", C::NAME, sv.info.bdf);
             true
         }

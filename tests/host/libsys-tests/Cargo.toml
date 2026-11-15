@@ -12,6 +12,7 @@ description = "Host-side tests for the pure helpers in crates/core/libsys. The s
 # pulled in below needs it too.
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
+azos_drvkit = { path = "../../../crates/drivers/kit", features = ["ring3"], optional = true }
 azos_rings = { path = "../../../crates/core/rings" }
 # The ring transport the generated `<Name>Ring` stubs queue through (`ring.rs`).
 azos_idl = { path = "../../../crates/core/idl" }
@@ -19,6 +20,9 @@ azos_idl = { path = "../../../crates/core/idl" }
 azos_ktest = { path = "../../../crates/core/ktest" }
 
 [features]
+default = ["drvkit"]
+# device.rs's glue for the driver kit's ring-3 host (`KitIrq`, `KitDma`).
+drvkit = ["dep:azos_drvkit"]
 # Gate canary (libsys-tests `pi_lock_tests`): the PI lock enters the kernel
 # for every lock and unlock.
 pi-lock-no-fast-path-canary = []

@@ -103,6 +103,7 @@ name = "azos_drvkit"
 version = "0.1.0"
 dependencies = [
  "azos_arch_api",
+ "azos_dma",
 ]
 
 [[package]]

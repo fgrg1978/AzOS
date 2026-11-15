@@ -49,6 +49,9 @@ pub mod timebase {
 
 pub use azos_time::timer_arm;
 
+/// `azos_drvkit::Irq` over a message-signalled vector.
+pub mod kit_irq;
+
 /// Rate limit for a console report (`printk_ratelimit`'s shape), with no
 /// hardware in it (host-tested in `tests/host/drivers-tests`).
 pub mod ratelimit;

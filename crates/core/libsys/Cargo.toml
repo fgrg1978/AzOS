@@ -18,11 +18,16 @@ azos_idl = { workspace = true }
 azos_devif = { workspace = true }
 azos_ktest = { workspace = true }
 azos_libsys_macros = { path = "../libsys-macros" }
+# `device::{KitIrq, KitDma}`: the calls the driver kit's ring-3 host makes.
+azos_drvkit = { path = "../../drivers/kit", features = ["ring3"], optional = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))', 'cfg(azos_std)'] }
 
 [features]
+# `device::{KitIrq, KitDma}` (azos_drvkit::ring3's IrqSys and DmaSys): for a
+# ring-3 driver written over the kit.
+drvkit = ["dep:azos_drvkit"]
 # Gate canary (libsys-tests `pi_lock_tests`): the PI lock enters the kernel
 # for every lock and unlock.
 pi-lock-no-fast-path-canary = []

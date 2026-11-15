@@ -25,6 +25,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_common"
+version = "0.1.0"
+
+[[package]]
 name = "azos_devhost_api"
 version = "0.1.0"
 dependencies = [
@@ -47,8 +51,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_dma"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+]
+
+[[package]]
 name = "azos_drvkit"
 version = "0.1.0"
+dependencies = [
+ "azos_dma",
+]
 
 [[package]]
 name = "azos_hwbus"

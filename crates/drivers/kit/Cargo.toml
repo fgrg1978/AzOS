@@ -6,8 +6,9 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = """
 The driver environment: the register window (`Mmio`), the x86 port space
-(`PortIo`) and the time a driver waits by (`Ticks`), as the traits a driver is
-written over, with the kernel and ring-3 window over `azos_arch_api::mmio`
+(`PortIo`), the time a driver waits by (`Ticks`), its interrupt (`Irq`), the
+memory its device reaches (`Dma`) and its PCI function (`PciConfig`), as the
+traits a driver is written over, with the kernel and ring-3 window over `azos_arch_api::mmio`
 (feature `window`) and the fakes the host tests drive a driver through
 (feature `fake`).
 """
@@ -18,9 +19,19 @@ name = "azos_drvkit"
 [features]
 # `Window`: the register block at a mapped address, in the kernel or in ring 3.
 window = ["dep:azos_arch_api"]
-# `FakeMmio`, `FakePorts`, `FakeTicks`: host tests only.
+# `FakeMmio`, `FakePorts`, `FakeTicks`, `FakeIrq`, `FakeDma`, `FakePci`: host tests only.
 fake = []
+# The ring-3 `Irq` and `Dma` (`ring3`), over the calls a `ring3::IrqSys` /
+# `ring3::DmaSys` makes (azos_libsys's feature `drvkit` makes them).
+ring3 = []
+# Host canaries (tests/host/drivers-tests): `PortIrq` reports a delivery that
+# came while masked; `Ring3Dma` hands out a buffer of a device that does not
+# snoop the CPU's caches.
+ring3-masked-reported-canary = []
+ring3-noncoherent-canary = []
 
 [dependencies]
 # Path, not `workspace = true`: userspace/drivers/buzz_drv builds standalone.
 azos_arch_api = { path = "../../../arch/api", optional = true }
+# `Direction`, shared with the kernel's DMA domains.
+azos_dma = { path = "../dma" }
