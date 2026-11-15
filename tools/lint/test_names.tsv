@@ -67,7 +67,7 @@ crates/drivers/net/src/net_queue.rs	5
 crates/drivers/virtio/src/virtio/gpu.rs	7
 crates/drivers/virtio/src/virtio/snd.rs	27
 crates/drivers/virtio/src/virtio/snd_proto.rs	6
-tests/host/abi-tests/src/lib.rs	68
+tests/host/abi-tests/src/lib.rs	67
 tests/host/actuation-tests/src/b4.rs	7
 tests/host/actuation-tests/src/chain_deadline.rs	1
 tests/host/actuation-tests/src/deadline.rs	9
