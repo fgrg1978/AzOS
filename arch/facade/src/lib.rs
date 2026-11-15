@@ -10,12 +10,12 @@
 //! implements the `arch-api` contract, and this facade selects one by
 //! `target_arch` and names its implementation [`ARCH`] / [`ArchImpl`].
 //!
-//! What is still open is the routing, not the ports. Much of the tree reaches
-//! the ISA modules this facade re-exports (`cpu::`, `mmu::`, ...) directly
-//! instead of going through the `arch-api` traits: 1,011 `azos_arch::`
-//! references in 128 files outside the arch crates, measured. Each
-//! of those is a place that has to be checked by hand on every ISA. The
-//! cleanup is planned; the count may only go down.
+//! What is still open is the routing, not the ports. Some of the tree reaches
+//! the ISA-specific modules this facade re-exports (`csr`, `sbi`, `irq::<chip>`)
+//! instead of the `arch-api` traits: at most 99 `azos_arch::` references in 21
+//! files outside the arch crates name one (`arch_cfg_lint.py --facade` counts
+//! them). Each is a place to check by hand on every ISA; the count may only go
+//! down.
 //!
 //! Feature `stub` selects `azos_arch_x86_64` on any target (host checks,
 //! `tests/host/arch-stub-tests`): off x86_64 its contract methods are the

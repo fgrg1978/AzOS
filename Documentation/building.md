@@ -348,7 +348,7 @@ N0 runs each lint after its own self-test, so a lint that went blind fails.
 |---|---|---|
 | Output directory | `python3 tools/lint/out_dir_lint.py` | nothing writes into the checkout |
 | Boot sequence | `python3 tools/lint/boot_seq_lint.py` | the order of boot steps |
-| Facade bypass | `python3 tools/lint/arch_cfg_lint.py --facade` | shared code does not reach ISA-specific modules; per-file counts are ratcheted in `tools/lint/arch_cfg_lint.baseline` |
+| Facade bypass | `python3 tools/lint/arch_cfg_lint.py --facade` | shared code does not reach ISA-specific modules, and its `target_arch` sites only fall; per-file counts are ratcheted in `tools/lint/arch_cfg_lint.baseline` |
 | Trap layer | `python3 tools/lint/trap_lint.py` | the trap layer is written once: no dispatch logic in `entry/<isa>/`, a case for every system-call number |
 | Crypto source | `python3 tools/lint/crypto_source_lint.py` | no crate outside `crates/core/crypto` declares, names or `#[path]`-includes a RustCrypto or dalek crate; the sites left are ratcheted in `tools/lint/crypto_source_lint.baseline` |
 | Dep direction | `python3 tools/lint/dep_direction_lint.py` | a crate depends on its own layer or a lower one (ranks in `tools/lint/layers.tsv`); the upward edges left are ratcheted in `tools/lint/dep_direction.baseline` |

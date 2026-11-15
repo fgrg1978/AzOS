@@ -353,7 +353,8 @@ fi
 
 # Facade bypass ratchet (tools/lint/arch_cfg_lint.py --facade): shared code may not
 # reach ISA-specific azos_arch modules (csr, sbi, sysregs, irq::<chip>, ...);
-# per-file counts in the [facade] section of tools/lint/arch_cfg_lint.baseline.
+# per-file counts in the [facade] section of tools/lint/arch_cfg_lint.baseline; the same row ratchets every
+# target_arch site of shared code ([sites]) and the ceiling the facade doc states.
 if [ "$lints" = 1 ]; then
     printf "  %-26s" "facade bypass..."
     if out="$(python3 tools/lint/arch_cfg_lint.py --self-test 2>&1)" \
