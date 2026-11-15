@@ -133,9 +133,6 @@ tests/host/behavior-tests/src/operator_key_source.rs	3
 tests/host/behavior-tests/src/robot_sensor_tests.rs	3
 tests/host/behavior-tests/src/telemetry_ring.rs	5
 tests/host/bytepipe-tests/src/lib.rs	1
-tests/host/cam-ring-tests/src/pixel_tests.rs	5
-tests/host/cam-ring-tests/src/pool_tests.rs	19
-tests/host/cam-ring-tests/src/race_tests.rs	2
 tests/host/cap-tests/src/b3.rs	13
 tests/host/cap-tests/src/b4.rs	5
 tests/host/cap-tests/src/devgen.rs	2
@@ -419,7 +416,7 @@ tests/host/net-tests/src/tcp_throughput.rs	2
 tests/host/net-tests/src/tcp_timestamps.rs	7
 tests/host/net-tests/src/tcp_two_flow.rs	1
 tests/host/net-tests/src/toolbox_views.rs	4
-tests/host/nvme-tests/src/lib.rs	18
+tests/host/nvme-tests/src/lib.rs	4
 tests/host/ota-tests/src/boot_trust_tests.rs	13
 tests/host/ota-tests/src/delta_tests.rs	11
 tests/host/ota-tests/src/lib.rs	69

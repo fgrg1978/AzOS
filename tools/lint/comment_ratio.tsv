@@ -89,7 +89,7 @@ crates/drivers/kill-switch	231	22	37	33	398
 crates/drivers/kit	420	43	22	8	174
 crates/drivers/lx/emul	9025	928	407	187	169
 crates/drivers/net	5121	875	315	219	275
-crates/drivers/nvme	624	140	12	32	295
+crates/drivers/nvme	509	60	5	13	153
 crates/drivers/pci	2898	542	116	126	271
 crates/drivers/pcspk	131	19	19	2	305
 crates/drivers/power	539	128	61	17	382
@@ -100,9 +100,9 @@ crates/drivers/sensor	2066	346	56	197	290
 crates/drivers/soc	4525	472	503	109	240
 crates/drivers/sys	7735	1706	465	698	371
 crates/drivers/thermal	3079	590	485	72	373
-crates/drivers/tpm	2109	307	180	39	249
+crates/drivers/tpm	1833	148	80	36	144
 crates/drivers/usb	13755	1459	724	447	191
-crates/drivers/usb-hid	1651	164	122	52	205
+crates/drivers/usb-hid	1486	89	59	51	134
 crates/drivers/virtio	10342	1578	275	752	252
 crates/drivers/virtio-proto	257	59	22	12	362
 crates/drivers/virtio-rng	265	39	12	7	219
