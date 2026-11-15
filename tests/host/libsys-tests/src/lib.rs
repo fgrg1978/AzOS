@@ -686,6 +686,20 @@ mod streams {
         assert_eq!(stream_of(None, Role::Grant(0)), Stream::Unlent);
     }
 
+    /// A directory lent as `Role::Dir` is that role's handle and nothing else
+    /// is: the console, another role's handle and no block at all lead to none.
+    #[test]
+    fn a_lent_directory_is_the_dir_roles_handle_only() {
+        let mut roles = [RoleEntry::default(); STARTUP_ROLES];
+        roles[0] = RoleEntry::new(Role::Console, 0);
+        roles[1] = RoleEntry::new(Role::Grant(0), 0x66);
+        assert_eq!(stream_of(Some(&roles), Role::Dir), Stream::Unlent, "the console and a grant are no directory");
+        assert_eq!(stream_of(None, Role::Dir), Stream::Unlent);
+        roles[2] = RoleEntry::new(Role::Dir, 0x44);
+        assert_eq!(stream_of(Some(&roles), Role::Dir), Stream::Handle(0x44));
+        assert_eq!(stream_of(Some(&roles), Role::Grant(0)), Stream::Handle(0x66));
+    }
+
     /// A lent handle is what its role leads to; the console takes `Out` and
     /// `Log` only where it was lent and no handle took the role; one handle
     /// under two roles (`2>&1`) is the same for both.

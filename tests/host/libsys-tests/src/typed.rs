@@ -12,7 +12,12 @@ use azos_abi::ipc_msg::MsgDesc;
 use azos_abi::syscall_nr::{SYS_INVOKE, SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY_ACCEPT, SYS_RING_SETUP, SYS_SPAWN_EX};
 use azos_abi::ushell::{SpawnReq, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_DOMAIN_CAP_OFFSET};
 
-pub(crate) use crate::libsys::{below_root, has_nul};
+pub(crate) use crate::libsys::{below_root, has_nul, stream_of, Stream};
+
+/// The roles of a process without a startup block: none.
+pub(crate) fn startup_roles() -> Option<&'static [azos_abi::ushell::RoleEntry; azos_abi::ushell::STARTUP_ROLES]> {
+    None
+}
 
 /// The place a process without a startup block starts at.
 pub(crate) fn start_place() -> &'static [u8] {
@@ -713,8 +718,24 @@ mod tests {
         assert_eq!(c[5].1[2], from.as_ptr() as u64);
         assert!(c.iter().all(|c| c.1[0] == d.raw() as u64), "every op names the directory");
 
+        // A subdirectory handle: the rights go as the bits, the answer is the
+        // handle, and a refusal decodes in the tree's family.
+        let minted = word::<targets::Dir>(6);
+        kernel(&[minted as isize, errno(Invalid), errno(azos_abi::error::Status::CapPerms), errno(Unsupported)]);
+        let sub = fs::subdir(d.as_ref(), b"a/b\0", CapPerms::READ).expect("minted");
+        assert_eq!(sub.raw(), minted);
+        assert_eq!(fs::subdir(d.as_ref(), b"..\0", CapPerms::READ).err(), Some(FsError::Invalid));
+        assert!(matches!(fs::subdir(d.as_ref(), b"a\0", CapPerms::RW).err(), Some(FsError::Cap(_))));
+        assert_eq!(fs::subdir(d.as_ref(), b"a\0", CapPerms::READ).err(), Some(FsError::Unsupported));
+        let c = calls();
+        let ops: Vec<(u64, u64)> = c.iter().map(|c| (c.1[1], c.1[3])).collect();
+        assert_eq!(ops, [(NODE_SUBDIR as u64, 1), (NODE_SUBDIR as u64, 1), (NODE_SUBDIR as u64, 3), (NODE_SUBDIR as u64, 1)]);
+        assert!(c.iter().all(|c| c.1[0] == d.raw() as u64), "named the directory");
+        drop(sub);
+
         kernel(&[]);
         for r in [
+            fs::subdir(d.as_ref(), b"a", CapPerms::READ).err(),
             fs::stat_at(d.as_ref(), b"a").err(),
             fs::mkdir_at(d.as_ref(), b"a").err(),
             fs::rename_at(d.as_ref(), b"a\0", b"b").err(),

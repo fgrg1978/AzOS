@@ -20,11 +20,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use azos_abi::call_error::{FsError, IoError, TableError};
 use azos_abi::cap::{
     targets::{Dir, File},
-    Cap, CapRef,
+    Cap, CapPerms, CapRef,
 };
 use azos_abi::invoke::{
     NODE_FSYNC, NODE_MKDIRAT, NODE_OPENAT, NODE_READ, NODE_READDIR, NODE_RENAMEAT, NODE_STATAT, NODE_STATFS,
-    NODE_TRUNCATEAT, NODE_UNLINKAT, NODE_WRITE, ROOT_DIR_RESOURCE, UNLINK_DIR,
+    NODE_SUBDIR, NODE_TRUNCATEAT, NODE_UNLINKAT, NODE_WRITE, ROOT_DIR_RESOURCE, UNLINK_DIR,
 };
 use azos_abi::syscall_nr::{READDIR_NAME_BYTES, STAT_BYTES};
 
@@ -117,6 +117,43 @@ pub fn open_at(dir: CapRef<'_, Dir>, name: &[u8], flags: OpenFlags) -> Result<Ca
         Ok(unsafe { Cap::from_raw_unchecked(r as u32) })
     } else {
         Err(fs_error(r))
+    }
+}
+
+/// Mint a `Cap<Dir>` for the strict subdirectory `name` of `dir`
+/// (`NODE_SUBDIR`), with `rights` (`READ`, `WRITE` or both, a subset of
+/// `dir`'s). The new handle names that directory and nothing above it, a
+/// name that does not lie beneath `dir`, or names `dir` itself, is `Invalid`,
+/// a name that is no directory `NotDir`, and its caveats, deadline and revocation are
+/// `dir`'s. It closes when dropped. It leaves this task only as a child's
+/// `Role::Dir` (it carries neither `DUP` nor `TRANSFER`): put
+/// `Move::handle(Role::Dir, d.raw())` in the spawn request, keep `d` until the
+/// spawn answers, and on success give it up with `d.into_raw()`, the handle
+/// being the child's by then (a drop would close a stale word); on a refused
+/// spawn the handle is still this task's and the drop closes it.
+/// `Unsupported` without Kconfig `FS_SUBDIR_CAPS`.
+#[inline(always)]
+pub fn subdir(dir: CapRef<'_, Dir>, name: &[u8], rights: CapPerms) -> Result<Cap<Dir>, FsError> {
+    if !has_nul(name) {
+        return Err(FsError::Invalid);
+    }
+    let r = invoke(dir.raw(), NODE_SUBDIR, [name.as_ptr() as u64, u64::from(rights.bits()), 0, 0]).0;
+    if r > 0 {
+        Cap::from_raw(r as u32).ok_or(FsError::Invalid)
+    } else {
+        Err(fs_error(r))
+    }
+}
+
+/// The directory the spawner lent this program as `Role::Dir`: the one
+/// directory it was started to work beneath, `None` when it was lent none
+/// (or no startup block reached it). A view of the handle in its own table,
+/// held for the program's life.
+#[inline]
+pub fn startup_dir() -> Option<CapRef<'static, Dir>> {
+    match super::stream_of(super::startup_roles(), azos_abi::ushell::Role::Dir) {
+        super::Stream::Handle(h) => CapRef::from_raw(h),
+        _ => None,
     }
 }
 
