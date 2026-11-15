@@ -277,9 +277,9 @@ static GRAPH_LOCK: [SpinLock<()>; PARK_BUCKETS] = [GRAPH_LOCK_INIT; PARK_BUCKETS
 
 /// Offset of a Mutex's graph node from its owner word (the same for every
 /// `T`: `repr(C)` and both fields precede everything `T`-dependent).
-const WAITERS_OFFSET: usize = core::mem::offset_of!(Mutex<()>, waiters);
+const WAITERS_OFFSET: usize = core::mem::offset_of!(Core, waiters);
 /// Offset of a Mutex's owner-died flag (same argument as `WAITERS_OFFSET`).
-const DIED_OFFSET: usize = core::mem::offset_of!(Mutex<()>, died);
+const DIED_OFFSET: usize = core::mem::offset_of!(Core, died);
 
 /// Mutexes whose owner exited holding them with sleepers queued.
 static OWNER_DIED: AtomicU32 = AtomicU32::new(0);
@@ -356,14 +356,15 @@ fn me() -> u32 {
     word::owned_by(crate::waitqueue::caller_tid())
 }
 
-/// A sleeping, priority-inheriting, adaptive mutual-exclusion lock.
+/// Everything a [`Mutex`] holds that does not depend on its data type, so the
+/// slow paths below are compiled once, not once per `T`.
 ///
 /// `repr(C)`: `owner` at offset 0 and `waiters` at [`WAITERS_OFFSET`] for
 /// every `T`, so the owner-died hook finds the word from the graph node.
 #[repr(C)]
-pub struct Mutex<T: ?Sized> {
+struct Core {
     /// [`word`]: owner TID | WAITERS. The fast path's one CAS.
-    pub(crate) owner: AtomicU32,
+    owner: AtomicU32,
     /// The previous owner exited holding it (owner-died hook); cleared by
     /// the next owner's unlock ([`MutexGuard::owner_died`]). Sits in the
     /// padding before `waiters`.
@@ -376,6 +377,12 @@ pub struct Mutex<T: ?Sized> {
     /// Lockdep (rule F7): the holder's CPU and RT-ness, `lockdep::holder_word`.
     #[cfg(feature = "lockdep")]
     ld_holder: AtomicU32,
+}
+
+/// A sleeping, priority-inheriting, adaptive mutual-exclusion lock.
+#[repr(C)]
+pub struct Mutex<T: ?Sized> {
+    core: Core,
     data: UnsafeCell<T>,
 }
 
@@ -383,12 +390,10 @@ pub struct Mutex<T: ?Sized> {
 unsafe impl<T: ?Sized + Send> Send for Mutex<T> {}
 unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
 
-impl<T> Mutex<T> {
-    /// An unlocked mutex holding `v`. `const`, so a `static` needs no init.
-    /// The lockdep class is the caller's site.
+impl Core {
     #[track_caller]
-    pub const fn new(v: T) -> Self {
-        Mutex {
+    const fn new() -> Self {
+        Core {
             owner: AtomicU32::new(word::FREE),
             died: AtomicBool::new(false),
             waiters: PiWaiters::new(EdgeKind::Mutex),
@@ -396,8 +401,16 @@ impl<T> Mutex<T> {
             class: crate::lockdep::LockClass::here(crate::lockdep::Kind::Mutex),
             #[cfg(feature = "lockdep")]
             ld_holder: AtomicU32::new(0),
-            data: UnsafeCell::new(v),
         }
+    }
+}
+
+impl<T> Mutex<T> {
+    /// An unlocked mutex holding `v`. `const`, so a `static` needs no init.
+    /// The lockdep class is the caller's site.
+    #[track_caller]
+    pub const fn new(v: T) -> Self {
+        Mutex { core: Core::new(), data: UnsafeCell::new(v) }
     }
 
     pub fn into_inner(self) -> T {
@@ -414,23 +427,17 @@ fn refused_panic(e: WaitError) -> ! {
     panic!("kmutex: Mutex::lock wait refused by the wait graph: {:?} (Deadlock)", e)
 }
 
-impl<T: ?Sized> Mutex<T> {
+impl Core {
     #[inline]
     fn addr(&self) -> usize {
         self as *const Self as *const u8 as usize
     }
 
-    /// One CAS FREE -> `me`. The fast path, `try_lock` and the spin.
-    #[inline]
-    fn try_take(&self, me: u32) -> bool {
-        self.owner
-            .compare_exchange(word::FREE, me, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-    }
-
+    /// The lockdep notes of a take and the held-table entry; the data type
+    /// plays no part.
     #[inline]
     #[track_caller]
-    fn guard(&self, me: u32) -> MutexGuard<'_, T> {
+    fn taken(&self, me: u32) {
         #[cfg(feature = "lockdep")]
         {
             crate::lockdep::acquired(&self.class, self.addr(), crate::lockdep::Kind::Mutex, false,
@@ -438,36 +445,12 @@ impl<T: ?Sized> Mutex<T> {
             self.ld_holder.store(crate::lockdep::holder_word(), Ordering::Relaxed);
         }
         crate::held::held_raise(word::held_key(me), self.addr());
-        MutexGuard { lock: self, _not_send: core::marker::PhantomData }
     }
 
-    /// Acquire, sleeping if needed (fast path, adaptive spin, slow path as
-    /// in the module doc). Task context, no SpinLock held. Cost: fast path
-    /// one CAS; slow path one graph block, O(PI_MAX_DEPTH).
-    ///
-    /// A wait the graph refuses (it would close a cycle of owners, or the
-    /// caller already owns the mutex) is a kernel bug on this infallible
-    /// entry: the `wait-cycle` decision record is already written, and the
-    /// task panics (the panic policy sees it). A
-    /// caller that can answer a refused wait takes [`Mutex::lock_checked`].
+    /// The acquire of [`Mutex::lock_checked`], whatever the data.
+    #[inline]
     #[track_caller]
-    pub fn lock(&self) -> MutexGuard<'_, T> {
-        match self.lock_checked() {
-            Ok(g) => g,
-            Err(e) => refused_panic(e),
-        }
-    }
-
-    /// [`Mutex::lock`] that returns a refused wait to the caller instead of
-    /// panicking: [`WaitError::Deadlock`] when sleeping behind the owner
-    /// would close a cycle of owners (`EDEADLK`; the same in every build,
-    /// with a `wait-cycle` decision record), [`WaitError::SelfOwned`] for a
-    /// recursive acquire. The refused wait is undone and holds nothing; the
-    /// caller releases what it holds and retries or fails its operation.
-    /// Never returns `NoOwner` (the acquire retries). Same contexts and cost
-    /// as `lock`.
-    #[track_caller]
-    pub fn lock_checked(&self) -> Result<MutexGuard<'_, T>, WaitError> {
+    fn acquire(&self) -> Result<(), WaitError> {
         #[cfg(feature = "lockdep")]
         {
             crate::lockdep::might_sleep("Mutex::lock");
@@ -478,7 +461,16 @@ impl<T: ?Sized> Mutex<T> {
         if !self.try_take(me) {
             self.lock_slow(me)?;
         }
-        Ok(self.guard(me))
+        self.taken(me);
+        Ok(())
+    }
+
+    /// One CAS FREE -> `me`. The fast path, `try_lock` and the spin.
+    #[inline]
+    fn try_take(&self, me: u32) -> bool {
+        self.owner
+            .compare_exchange(word::FREE, me, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
     }
 
     #[cold]
@@ -696,31 +688,6 @@ impl<T: ?Sized> Mutex<T> {
         }
     }
 
-    /// Acquire only if free right now; never spins or sleeps. Fails while
-    /// the steal rule holds a released mutex for its queued top waiter. Any context
-    /// but an interrupt handler. One CAS.
-    #[track_caller]
-    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        let me = me();
-        if self.try_take(me) { Some(self.guard(me)) } else { None }
-    }
-
-    /// Owned by someone right now (racy hint; diagnostics and asserts).
-    pub fn is_locked(&self) -> bool {
-        word::owner(self.owner.load(Ordering::Relaxed)).is_some()
-    }
-
-    /// The wait-graph node, for clients that name this mutex in a
-    /// `blocked_on` report or a trace.
-    pub fn wait_node(&self) -> &PiWaiters {
-        &self.waiters
-    }
-
-    /// Exclusive access without locking (the borrow proves no guard exists).
-    pub fn get_mut(&mut self) -> &mut T {
-        self.data.get_mut()
-    }
-
     /// Release: one CAS while no waiter is marked, else the slow unlock.
     #[inline]
     fn unlock(&self) {
@@ -774,6 +741,84 @@ impl<T: ?Sized> Mutex<T> {
     }
 }
 
+impl<T: ?Sized> Mutex<T> {
+    #[inline]
+    fn guard(&self) -> MutexGuard<'_, T> {
+        MutexGuard { lock: self, _not_send: core::marker::PhantomData }
+    }
+
+    #[inline]
+    fn addr(&self) -> usize {
+        self.core.addr()
+    }
+
+    /// Acquire, sleeping if needed (fast path, adaptive spin, slow path as
+    /// in the module doc). Task context, no SpinLock held. Cost: fast path
+    /// one CAS; slow path one graph block, O(PI_MAX_DEPTH).
+    ///
+    /// A wait the graph refuses (it would close a cycle of owners, or the
+    /// caller already owns the mutex) is a kernel bug on this infallible
+    /// entry: the `wait-cycle` decision record is already written, and the
+    /// task panics (the panic policy sees it). A
+    /// caller that can answer a refused wait takes [`Mutex::lock_checked`].
+    #[track_caller]
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        match self.lock_checked() {
+            Ok(g) => g,
+            Err(e) => refused_panic(e),
+        }
+    }
+
+    /// [`Mutex::lock`] that returns a refused wait to the caller instead of
+    /// panicking: [`WaitError::Deadlock`] when sleeping behind the owner
+    /// would close a cycle of owners (`EDEADLK`; the same in every build,
+    /// with a `wait-cycle` decision record), [`WaitError::SelfOwned`] for a
+    /// recursive acquire. The refused wait is undone and holds nothing; the
+    /// caller releases what it holds and retries or fails its operation.
+    /// Never returns `NoOwner` (the acquire retries). Same contexts and cost
+    /// as `lock`.
+    #[track_caller]
+    pub fn lock_checked(&self) -> Result<MutexGuard<'_, T>, WaitError> {
+        self.core.acquire()?;
+        Ok(self.guard())
+    }
+
+    /// Acquire only if free right now; never spins or sleeps. Fails while
+    /// the steal rule holds a released mutex for its queued top waiter. Any context
+    /// but an interrupt handler. One CAS.
+    #[track_caller]
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        let me = me();
+        if self.core.try_take(me) {
+            self.core.taken(me);
+            Some(self.guard())
+        } else {
+            None
+        }
+    }
+
+    /// Owned by someone right now (racy hint; diagnostics and asserts).
+    pub fn is_locked(&self) -> bool {
+        word::owner(self.core.owner.load(Ordering::Relaxed)).is_some()
+    }
+
+    /// The wait-graph node, for clients that name this mutex in a
+    /// `blocked_on` report or a trace.
+    pub fn wait_node(&self) -> &PiWaiters {
+        &self.core.waiters
+    }
+
+    /// Exclusive access without locking (the borrow proves no guard exists).
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
+    }
+
+    #[inline]
+    fn unlock(&self) {
+        self.core.unlock();
+    }
+}
+
 /// The free-word branch's outcome ([`Mutex::take_free`]).
 enum Take {
     /// The caller owns the mutex.
@@ -798,7 +843,7 @@ impl<'a, T: ?Sized> MutexGuard<'a, T> {
     /// and the caller should revalidate it. Cleared by this owner's unlock.
     /// One load.
     pub fn owner_died(&self) -> bool {
-        self.lock.died.load(Ordering::Relaxed)
+        self.lock.core.died.load(Ordering::Relaxed)
     }
 
     /// F1: release the mutex, run `wait` (a device wait: block I/O

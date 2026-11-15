@@ -117,49 +117,37 @@ struct State {
     owner: u32,
 }
 
-/// One resource, `T`, owned by one task at a time (see the module docs).
+/// What a [`Claim`] holds besides its data, so the exchange is compiled once
+/// whatever the resource's type.
 ///
 /// `repr(C)` with the exchange mutex first: the claim's address is its
 /// mutex's, so a canary report naming the held `Mutex` names the claim.
 #[repr(C)]
-pub struct Claim<T> {
-    st:   Mutex<State>,
+struct Core {
+    st:  Mutex<State>,
     /// Bumped at every release, under the mutex; a contender sleeps while it
     /// is the value it saw when it found the claim taken (no lost wakeup:
     /// the queue re-checks it under its own lock).
-    gen:  AtomicU32,
-    wq:   WaitQueue,
-    data: UnsafeCell<T>,
+    gen: AtomicU32,
+    wq:  WaitQueue,
 }
 
-// SAFETY: `data` is only reached through a `ClaimGuard`, and `State::busy`
-// admits one guard at a time.
-unsafe impl<T: Send> Sync for Claim<T> {}
+/// The exchange mutex a claim keeps held while it is owned: only the
+/// `claim-mutex-held` canary does.
+type Held<'a> = Option<MutexGuard<'a, State>>;
 
-/// The owner's access to a [`Claim`]; dropping it gives the claim back.
-pub struct ClaimGuard<'a, T> {
-    claim: &'a Claim<T>,
-    /// The exchange mutex, kept only by the `claim-mutex-held` canary.
-    held:  Option<MutexGuard<'a, State>>,
-}
-
-impl<T> Claim<T> {
-    /// An unowned claim of `v`. The exchange mutex's lockdep class is the
-    /// caller's site.
+impl Core {
     #[track_caller]
-    pub const fn new(v: T) -> Self {
+    const fn new() -> Self {
         Self {
-            st:   Mutex::new(State { busy: false, owner: 0 }),
-            gen:  AtomicU32::new(0),
-            wq:   WaitQueue::new(),
-            data: UnsafeCell::new(v),
+            st:  Mutex::new(State { busy: false, owner: 0 }),
+            gen: AtomicU32::new(0),
+            wq:  WaitQueue::new(),
         }
     }
 
-    /// Take the claim, sleeping (no boost to the owner, the exchange mutex
-    /// released while asleep) until it is free.
     #[track_caller]
-    pub fn acquire(&self) -> ClaimGuard<'_, T> {
+    fn acquire(&self) -> Held<'_> {
         let mut g = self.st.lock();
         while g.busy && CANARY_NO_EXCLUDE.load(Ordering::Relaxed) != self as *const Self as usize {
             let seen = self.gen.load(Ordering::SeqCst);
@@ -171,16 +159,8 @@ impl<T> Claim<T> {
         self.own(g)
     }
 
-    /// How many tasks sleep on the claim.
-    pub fn waiters(&self) -> usize {
-        self.wq.len()
-    }
-
-    /// Take the claim if it is free; `None`, without waiting, if it is owned.
-    /// For a resource whose contender is refused rather than queued (the OTA
-    /// switch's manifest buffers: a second switch is answered busy).
     #[track_caller]
-    pub fn try_acquire(&self) -> Option<ClaimGuard<'_, T>> {
+    fn try_acquire(&self) -> Option<Held<'_>> {
         let g = self.st.lock();
         if g.busy {
             return None;
@@ -190,16 +170,80 @@ impl<T> Claim<T> {
 
     /// Mark the claim owned by the caller; `g` is the exchange mutex, held,
     /// with the claim free.
-    fn own<'a>(&'a self, mut g: MutexGuard<'a, State>) -> ClaimGuard<'a, T> {
+    fn own<'a>(&'a self, mut g: MutexGuard<'a, State>) -> Held<'a> {
         let tid = crate::waitqueue::caller_tid();
         g.busy = true;
         g.owner = tid;
         if tid != 0 { let _ = CLAIM_HELD.raise(tid); }
         if CANARY_MUTEX_HELD.load(Ordering::Relaxed) == self as *const Self as usize {
-            return ClaimGuard { claim: self, held: Some(g) };
+            return Some(g);
         }
         drop(g);
-        ClaimGuard { claim: self, held: None }
+        None
+    }
+
+    #[track_caller]
+    fn release(&self, held: Held<'_>) {
+        let mut g = match held {
+            Some(g) => g,
+            None => self.st.lock(),
+        };
+        let tid = g.owner;
+        g.busy = false;
+        g.owner = 0;
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        drop(g);
+        if tid != 0 { CLAIM_HELD.lower(tid); }
+        if CANARY_RELEASE_SILENT.load(Ordering::Relaxed) != self as *const Self as usize {
+            self.wq.wake_all();
+        }
+    }
+}
+
+/// One resource, `T`, owned by one task at a time (see the module docs).
+#[repr(C)]
+pub struct Claim<T> {
+    core: Core,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: `data` is only reached through a `ClaimGuard`, and `State::busy`
+// admits one guard at a time.
+unsafe impl<T: Send> Sync for Claim<T> {}
+
+/// The owner's access to a [`Claim`]; dropping it gives the claim back.
+pub struct ClaimGuard<'a, T> {
+    claim: &'a Claim<T>,
+    held:  Held<'a>,
+}
+
+impl<T> Claim<T> {
+    /// An unowned claim of `v`. The exchange mutex's lockdep class is the
+    /// caller's site.
+    #[track_caller]
+    pub const fn new(v: T) -> Self {
+        Self { core: Core::new(), data: UnsafeCell::new(v) }
+    }
+
+    /// Take the claim, sleeping (no boost to the owner, the exchange mutex
+    /// released while asleep) until it is free.
+    #[track_caller]
+    pub fn acquire(&self) -> ClaimGuard<'_, T> {
+        ClaimGuard { claim: self, held: self.core.acquire() }
+    }
+
+    /// How many tasks sleep on the claim.
+    pub fn waiters(&self) -> usize {
+        self.core.wq.len()
+    }
+
+    /// Take the claim if it is free; `None`, without waiting, if it is owned.
+    /// For a resource whose contender is refused rather than queued (the OTA
+    /// switch's manifest buffers: a second switch is answered busy).
+    #[track_caller]
+    pub fn try_acquire(&self) -> Option<ClaimGuard<'_, T>> {
+        let held = self.core.try_acquire()?;
+        Some(ClaimGuard { claim: self, held })
     }
 }
 
@@ -220,19 +264,6 @@ impl<T> core::ops::DerefMut for ClaimGuard<'_, T> {
 
 impl<T> Drop for ClaimGuard<'_, T> {
     fn drop(&mut self) {
-        let c = self.claim;
-        let mut g = match self.held.take() {
-            Some(g) => g,
-            None => c.st.lock(),
-        };
-        let tid = g.owner;
-        g.busy = false;
-        g.owner = 0;
-        c.gen.fetch_add(1, Ordering::SeqCst);
-        drop(g);
-        if tid != 0 { CLAIM_HELD.lower(tid); }
-        if CANARY_RELEASE_SILENT.load(Ordering::Relaxed) != c as *const Claim<T> as usize {
-            c.wq.wake_all();
-        }
+        self.claim.core.release(self.held.take());
     }
 }
