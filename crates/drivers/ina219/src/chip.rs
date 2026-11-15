@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! INA219 current/voltage monitor: the chip logic, for either placement.
 //!
-//! No syscalls and no statics: the bus is a trait and the time is an
-//! argument. The ring-3 host (`userspace/drivers/ina_drv`) implements [`Bus`]
+//! No syscalls and no statics: the bus is the kit's I2C device trait and the
+//! time is an argument. The ring-3 host (`userspace/drivers/ina_drv`) implements [`Bus`]
 //! over the `i2c` endpoint; the in-kernel host (`crates/drivers/sensor/src/ina219/`)
 //! over `azos_drv_bus::i2c` directly.
 //! `tests/host/drivers-tests` drives it with a fake bus. Each host owns the
@@ -53,13 +53,10 @@ pub const FAILSAFE_KILL_PCT: u8 = 5;
 /// mah_used u32, capacity_pct u8, sag u8, failsafe u8, pad u8 (all LE).
 pub const POWER_DATA_SIZE: usize = 12;
 
-/// The two transfers the chip needs.
-pub trait Bus {
-    /// Write `data` (register address first). `true` when it was accepted.
-    fn write(&mut self, data: &[u8]) -> bool;
-    /// Read `buf.len()` bytes from `reg`. `true` only for a whole transfer.
-    fn read(&mut self, reg: u8, buf: &mut [u8]) -> bool;
-}
+/// The two transfers the chip needs: the kit's I2C device, which each
+/// placement implements (the kernel's bus, the ring-3 `i2c` endpoint, the
+/// `.az` module's kit imports).
+pub use azos_drvkit::I2cDev as Bus;
 
 /// One monitor's state. `Copy`: the in-kernel host publishes it whole, as
 /// a snapshot its readers copy (no lock held across a device access).
