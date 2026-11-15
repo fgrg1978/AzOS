@@ -62,7 +62,7 @@ The object carries one non-allocated note, `.note.azos.module` (owner
 `AZ_ISA=`), takes the one object of its staticlib that is not
 `compiler_builtins`, and signs it with the test key into
 `$AZOS_OUT/az/<isa>/<NAME>.AZ`, with the test module key
-(`tools/keys/test_module_priv.bin`, `tools/sign/gen_test_key.py`). The fleet's
+(test_module_priv.bin, which `tools/sign/gen_test_key.py` makes). The fleet's
 module key signs only through the release flow: the tool refuses it and every
 key of another role (update, topology, root), by name and by public half.
 
@@ -202,7 +202,7 @@ like a digest mismatch.
 
 The module key is a key of its own. Its anchor is embedded beside the update
 key (`azos_ota::secure_boot::MODULE_PUBKEY`: `MODULE_PUBKEY_PATH`, else the
-fleet's `tools/keys/module_pub.bin`, else in a QEMU kernel the test module
+fleet's module_pub.bin in the keys directory, else in a QEMU kernel the test module
 key); none embedded, no module verifies. With Kconfig `KEY_ROTATION` it is the
 genesis entry of the key set's **module role**
 (`Documentation/design/key-rotation.md`): records add, rotate, revoke and
