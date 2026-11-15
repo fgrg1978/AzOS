@@ -15,7 +15,7 @@ staticlib that is not `compiler_builtins` is taken out, and the result is the
 not rebuilt and does not change: the signature is what admits the module
 (Documentation/design/az-modules.md).
 
-Cargo runs with CARGO_TARGET_DIR (default DIR/target).
+Cargo runs with CARGO_TARGET_DIR (default: the output root's, tools/lib/out_dir.py).
 """
 
 import argparse
@@ -28,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import out_dir  # noqa: E402
 import sigalg  # noqa: E402
 
 ROOT = Path(azos_tools.ROOT)
@@ -102,7 +103,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mod")
     ap.add_argument("--isa", default="all", choices=["all", *TARGETS])
-    ap.add_argument("--out", default=os.path.join(os.environ.get("AZOS_OUT", str(ROOT / "out")), "az"))
+    ap.add_argument("--out", default=os.path.join(out_dir.out_root(), "az"))
     ap.add_argument("--key", default=str(ROOT / "tools/keys/test_priv.bin"))
     ap.add_argument("--epoch", type=int, default=0, help="the module's rollback epoch (RSIG fw_version)")
     a = ap.parse_args()
@@ -113,7 +114,7 @@ def main():
         sys.exit(f"az_module: no module glue at {crate}")
     name = a.mod.upper().replace("-", "")[:8] + ".AZ"
     out = Path(a.out)
-    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", str(out / "target")))
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or out_dir.target_dir())
     ch = channel()
     ar = llvm_ar(ch)
     signer = sigalg.signer(Path(a.key))
