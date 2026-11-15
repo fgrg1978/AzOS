@@ -33,7 +33,7 @@ crates/core/ipc/src/kregion.rs	6
 crates/core/ipc/src/objref.rs	6
 crates/core/ipc/src/port.rs	48
 crates/core/libsys-macros/src/tests.rs	3
-crates/core/mm/src/memobj.rs	70
+crates/core/mm/src/memobj.rs	82
 crates/core/ota/src/recovery.rs	1
 crates/core/sched/src/donation.rs	4
 crates/core/sched/src/exit_note.rs	10
@@ -478,6 +478,7 @@ tests/host/regression-tests/src/entry_asm.rs	15
 tests/host/regression-tests/src/host_microbench.rs	1
 tests/host/regression-tests/src/lib.rs	4
 tests/host/regression-tests/src/property.rs	2
+tests/host/regression-tests/src/unbuilt.rs	3
 tests/host/relibc-azos-tests/src/lib.rs	12
 tests/host/rings-tests/src/lib.rs	14
 tests/host/rings-tests/src/record.rs	12
