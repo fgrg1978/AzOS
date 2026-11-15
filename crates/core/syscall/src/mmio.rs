@@ -75,7 +75,7 @@ pub(crate) fn device_op(c: &mut crate::invoke::Call) -> i64 {
     let map = match c.op {
         DEVICE_DMA_MAP => true,
         DEVICE_DMA_UNMAP => false,
-        _ => return Status::Invalid.to_syscall_ret(),
+        _ => return crate::invoke::UNKNOWN_OP,
     };
     let dir = match (map, c.w[1]) {
         (false, _) => Direction::Bidirectional,

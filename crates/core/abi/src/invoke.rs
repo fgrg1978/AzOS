@@ -17,8 +17,9 @@
 //! op 1 of a console is not op 1 of a tracer. A handle is the only address:
 //! there is no path, no task id and no integer descriptor in the call. The
 //! kernel resolves the handle in the caller's own table, checks the right the
-//! op needs, then runs the op; an unknown op is `Invalid`, a handle of a type
-//! that has no ops `CapKind`.
+//! op needs, then runs the op; an op the handle's kind does not have in this
+//! kernel is `Unsupported` (a newer minor's op, or none), an op word of
+//! another kind `Invalid`, a handle of a type that has no ops `CapKind`.
 //!
 //! **Self handle.** A task acts on its own domain without holding a slot for
 //! it: [`DOMAIN_SELF`] names the calling domain, always valid, never stored,

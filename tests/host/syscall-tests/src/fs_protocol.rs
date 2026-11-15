@@ -4,8 +4,8 @@
 // interfaces name the kernel's own op numbers, and the kernel's `SYS_INVOKE`
 // dispatch of a file handle is their fast form. Driven through the real
 // entry (`invoke::sys_invoke`) with a file handle the caller does not hold:
-// an op the kernel serves answers the capability refusal (`CapStale`), an
-// op it does not have answers `Invalid` from the dispatch, before any body.
+// an op the kernel serves answers its capability or argument refusal, an op
+// it does not have answers `Unsupported` from the dispatch, before any body.
 
 use super::harness::serial;
 use crate::dispatch::SyscallOut;
@@ -50,10 +50,8 @@ fn kernel_file_ops() -> BTreeSet<u16> {
                 let mut out = SyscallOut::new();
                 sys_invoke(stale, INVOKE_REGS | o as u64, a, b, c, d, &mut out)
             });
-            if rcs.contains(&Status::CapStale.to_syscall_ret()) {
+            if rcs.iter().any(|&rc| rc != Status::Unsupported.to_syscall_ret()) {
                 served.insert(o);
-            } else {
-                assert!(rcs.iter().all(|&rc| rc == Status::Invalid.to_syscall_ret()), "op {o:#x} answered {rcs:?}");
             }
         }
     }

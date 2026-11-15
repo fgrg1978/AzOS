@@ -17,6 +17,7 @@ driver-swap = ["azos_sched/driver-swap", "azos_ipc/driver-swap"]
 # Gate canaries: `SYS_INVOKE`'s descriptor form serves a descriptor with
 # flags, a badge, a deadline or a clock; an IPC send's badge passes.
 invoke-desc-unused-canary = []
+invoke-unknown-op-invalid-canary = []
 ipc-send-badge-canary = []
 # `azos_abi::version::check` as the descriptor entry reads it: another major
 # is served, a newer minor is refused.

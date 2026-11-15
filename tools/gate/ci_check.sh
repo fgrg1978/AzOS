@@ -14744,6 +14744,9 @@ host_job host_canary_row "fuzz: invoke replay caps canary" syscall-tests invoke-
     the_seeds_split_refused_descriptors_from_served_ones
 host_job host_canary_row "fuzz: invoke replay unread fields canary" syscall-tests invoke-desc-unused-canary \
     the_seeds_split_refused_descriptors_from_served_ones
+# An op the handle's kind does not have answers `Unsupported` (a newer minor's
+# op on an older kernel); the canary answers `Invalid`.
+host_job host_canary_row "invoke: unknown op invalid canary" syscall-tests invoke-unknown-op-invalid-canary unknown_ops_answer_unsupported
 host_job host_canary_row "invoke: descriptor unread fields canary" syscall-tests invoke-desc-unused-canary \
     a_descriptor_sets_none_of_the_fields_an_op_does_not_read
 host_job host_canary_row "ipc: a sent badge canary" syscall-tests ipc-send-badge-canary \
