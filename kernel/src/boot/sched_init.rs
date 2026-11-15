@@ -52,6 +52,10 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
         boot::ext4::install_region();
         boot::ext4::install_mounts();
     }
+    // Kconfig DRV_USB_HID_PLACEMENT = ring3: the region the USB HID driver is
+    // granted (before any task is seeded).
+    #[cfg(feature = "usb-hid-ring3")]
+    boot::usb_hid::install_region();
     // Kconfig MM_SWAP_BACKEND_FILE: the swap file, on whichever volume
     // holds its path (FAT32 was mounted above, azvol just now), before the
     // first task. A no-op for the other backends.

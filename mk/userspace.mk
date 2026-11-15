@@ -340,6 +340,17 @@ $(RTC_DRV_ELF): $(RTC_DRV_SRC) $(LIBSYS_SRC)
 	cd $(RTC_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
 	python3 tools/lint/chip_source_check.py rtc $(RTC_DRV_BUILT)
 	cp $(RTC_DRV_BUILT) $@
+
+# The ring-3 USB HID driver and the class logic and boundary it hosts.
+HID_DRV_SRC := $(HID_DRV_DIR)/src/main.rs $(HID_DRV_DIR)/Cargo.toml \
+               $(wildcard crates/drivers/usb-hid/src/*.rs) crates/drivers/usb-hid/Cargo.toml \
+               $(wildcard crates/drivers/usb/src/*.rs) $(wildcard crates/drivers/usb/src/*/*.rs) crates/drivers/usb/Cargo.toml \
+               $(wildcard crates/core/rings/src/*.rs) $(wildcard crates/core/rings/src/*/*.rs)
+
+$(HID_DRV_ELF): $(HID_DRV_SRC) $(LIBSYS_SRC)
+	@mkdir -p $(OUT_BUILD)
+	cd $(HID_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS)
+	cp $(HID_DRV_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
 # The user shell and its tool image.
@@ -1020,6 +1031,11 @@ $(RTC_DRV_ELF_AARCH64): $(RTC_DRV_SRC) $(LIBSYS_SRC)
 	cd $(RTC_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
 	python3 tools/lint/chip_source_check.py rtc $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/rtc_drv
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/rtc_drv $@
+
+$(HID_DRV_ELF_AARCH64): $(HID_DRV_SRC) $(LIBSYS_SRC)
+	@mkdir -p $(AARCH64_DIR)
+	cd $(HID_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS)
+	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/hid_drv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
 $(TERMD_ELF_AARCH64): $(TERMD_SRC) $(LIBSYS_SRC) $(OUT_BUILD)/termd.features
@@ -1410,6 +1426,11 @@ $(RNG_DRV_ELF_X86_64): $(RNG_DRV_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG) $(OUT_BUIL
 	@mkdir -p $(X86_64_DIR)
 	cd $(RNG_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) $(RNG_DRV_FEATURES_ARG)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/rng_drv $@
+
+$(HID_DRV_ELF_X86_64): $(HID_DRV_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
+	@mkdir -p $(X86_64_DIR)
+	cd $(HID_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
+	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/hid_drv $@
 
 $(MLSRV_ELF_X86_64): $(MLSRV_DEPS) $(TOPOLOGY_KEY_STAMP) $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)

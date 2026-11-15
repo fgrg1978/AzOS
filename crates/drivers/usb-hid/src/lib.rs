@@ -4,7 +4,8 @@
 //! report descriptor, [`decode`] turns reports into events (with the autorepeat a USB keyboard
 //! lacks), [`boot`] is the fallback for a device whose descriptor cannot be had, [`authorize`]
 //! decides whether a device may bind at all, and [`driver`] is [`HidClass`], whose [`Sink`] ends
-//! where the PS/2 and virtio-input drivers do. The kernel half is kernel/src/boot/usb_hid.rs.
+//! where the PS/2 and virtio-input drivers do. [`ring3`] is what a placement in ring 3 adds. The
+//! kernel half is kernel/src/boot/usb_hid.rs.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -13,6 +14,7 @@ pub mod boot;
 pub mod decode;
 pub mod driver;
 pub mod report;
+pub mod ring3;
 pub mod usage;
 
 pub use authorize::{Facts, Policy, Reason};

@@ -15057,6 +15057,12 @@ host_job host_canary_row "usb: ring-3 claim unchecked canary" usb-tests canary-c
     unoffered_claim_is_denied
 host_job host_canary_row "usb: ring-3 no cache sync canary" usb-tests canary-bridge-no-sync \
     noncoherent_sync_by_bridge
+# The HID driver's two ring-3 halves: the kernel's proxy admits nothing the
+# policy refused, and an event word naming no interface is a strike.
+host_job host_canary_row "usb-hid: ring-3 no admission canary" usb-hid-tests canary-ring3-no-admission \
+    ring3::unadmitted_not_bound
+host_job host_canary_row "usb-hid: ring-3 event device canary" usb-hid-tests canary-ring3-event-dev \
+    forged_events_cut_the_driver_off
 # USB HID (azos_usb_hid): each canary puts one report-decoding or authorization
 # bug back (a phantom report taken for keys, a report ID not skipped, an unsigned
 # axis, modifiers after their report's keys, a hub tier not compared, a keyboard
@@ -27558,6 +27564,43 @@ PYEOF
         dev_reset_verdict "$mode" "$log" USB xhci '\[USB\] xhci timed out after [0-9]* ms: device reset' \
             'USB\] (mass storage sector 0 read: boot signature present|volume mounted at /usb: FAT32)'
     }
+    # The USB HID class driver placed in ring 3 (Kconfig DRV_USB_HID_PLACEMENT =
+    # ring3): HIDDRV.ELF is started from its row, says hello, is offered the
+    # keyboard's interface after the kernel's admission (`usb-authorize`), and
+    # the keyboard's interface is reported as offered. Written for the test
+    # phase; not run yet.
+    usb_hid3_row() { # usb_hid3_row <riscv64|aarch64>
+        local isa="$1" cfg dsrc
+        printf "  %-26s" "usb: HID driver in ring 3 (${isa})..."
+        mkdir -p "$CI_LOG_DIR"
+        local log="$CI_LOG_DIR/usb-hid3-$isa.log" kcopy="$CI_LOG_DIR/kernel-usb-hid3-$isa"
+        cfg="$CI_LOG_DIR/usb-hid3-$isa.config"
+        { grep -vE '^(# )?CONFIG_DRV_USB_HID_PLACEMENT_(KERNEL|RING3)[= ]' "$KCONFIG_CONFIG"
+          printf '%s\n' CONFIG_DRV_USB_HID_PLACEMENT_RING3=y
+        } >"$cfg" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig Kconfig >/dev/null 2>&1 \
+            && grep -q '^CONFIG_USERSPACE_HIDDRV=y$' "$cfg" || { bad; echo "      the ring-3 HID configuration did not expand"; return; }
+        if [ "$isa" = riscv64 ]; then
+            dsrc=$AZOS_OUT/build/disk.img
+            KCONFIG_CONFIG="$cfg" kbuild "qemu,pci,usb-xhci" || return; ci_kernel_check || return; cp "$KERNEL" "$kcopy"
+        else
+            dsrc=$AZOS_OUT/build/disk-aarch64.img
+            KCONFIG_CONFIG="$cfg" a64_kbuild "qemu,pci,usb-xhci" || return; a64_kernel_check || return; cp "$A64_IMG" "$kcopy"
+        fi
+        fresh_disk "$dsrc" || return
+        rm -f "$log"
+        par_ready
+        local dev=(-m 256M -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0)
+        if [ "$isa" = riscv64 ]; then
+            "$QEMU" -machine virt -nographic -bios default -smp 2 -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
+        else
+            "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
+        fi
+        dev_boot_wait $! "$log" 90 "interface\\(s\\) offered to the ring-3 driver"
+        rm -f "$kcopy"
+        if grep -q 'HIDDRV\] serving' "$log" && grep -q 'USB-HID\] 1 interface(s) offered to the ring-3 driver' "$log"; then ok
+        else bad; grep -m3 -E 'HIDDRV|USB-HID|panic' "$log" | sed 's/^/      /'; fi
+    }
+    par "usb: HID driver in ring 3 (riscv64)" usb_hid3_row riscv64
     par "usb: timeout resets once (riscv64)" usb_reset_row riscv64 once
     par "usb: second timeout latches (riscv64)" usb_reset_row riscv64 twice
     kbuild "qemu"
