@@ -50,6 +50,7 @@ Phase C4 changes vs C1:
     kernel build against.
 """
 
+import filecmp
 import sys
 import os
 import re
@@ -739,7 +740,12 @@ def select(base: str, tokens: list[str], out: str) -> list[str]:
         os.unlink(tmp)
         raise SelectError(f"a test hook turns on the feature of {', '.join(off)}, which this configuration "
                           f"does not set: the hook would build against constants that say otherwise")
-    os.replace(tmp, out)
+    # The same bytes keep the old mtime: every build script that watches this
+    # file (azos_limits and the crates above it) would rerun otherwise.
+    if os.path.exists(out) and filecmp.cmp(tmp, out, shallow=False):
+        os.unlink(tmp)
+    else:
+        os.replace(tmp, out)
     return hooks
 
 # ---------------------------------------------------------------------------
