@@ -19,7 +19,9 @@ and no code outside the row reads what the row holds:
   R5  no Rust names azos_limits::<NAME>_MODULE_WINDOW_BASE, _SIZE,
       <NAME>_MODULE_TOKENS or <NAME>_MODULES_PER_SERVER, and no Rust or
       Python string names the row's host ABI path, except the files in
-      LX_WIRED (each with why).
+      LX_WIRED (each with why);
+  R6  no kernel code (crates/, kernel/) names a row (driver_env::<ROW>) but
+      through FOREIGN_DRIVER_ENVS, except the files in KERNEL_NAMES_ROW.
 
 Usage: driver_env_lint.py [--self-test]
 """
@@ -50,6 +52,12 @@ LX_WIRED = {
     "tests/host/compmgr-tests/src/lib.rs": "the class servers' argument block (LX_MODULES_PER_SERVER)",
     "tests/host/syscall-tests/src/module_window_tests.rs": "asserts the row's window is Kconfig's",
     "tools/lint/driver_env_lint.py": "this lint",
+}
+
+# Kernel files that name a row, and why.
+KERNEL_NAMES_ROW = {
+    driver_envs.ROWS: "the row itself",
+    "crates/core/syscall/src/module_ops.rs": "the digest, map and slot tables generated into the kernel are lx's",
 }
 
 
@@ -120,11 +128,23 @@ def wired_errors(repo, rows, wired):
     return errs
 
 
-def check(repo, wired=None):
+def named_errors(repo, rows, allowed):
+    named = re.compile(r"\bdriver_env::(" + "|".join(re.escape(r["const"]) for r in rows.values()) + r")\b")
+    errs = []
+    for rel in code_files(repo):
+        if rel in allowed or not rel.endswith(".rs") or not rel.startswith(("crates/", "kernel/")):
+            continue
+        for m in named.finditer(strip_rust(read(os.path.join(repo, rel)))):
+            errs.append(f"R6 {rel}: names driver_env::{m.group(1)}; reach the rows through FOREIGN_DRIVER_ENVS")
+    return errs
+
+
+def check(repo, wired=None, named=None):
     rows = driver_envs.rows(repo)
     if not rows:
         return [f"{driver_envs.ROWS}: no ForeignDriverEnv row"]
-    return row_errors(repo, rows) + wired_errors(repo, rows, LX_WIRED if wired is None else wired)
+    return (row_errors(repo, rows) + wired_errors(repo, rows, LX_WIRED if wired is None else wired)
+            + named_errors(repo, rows, KERNEL_NAMES_ROW if named is None else named))
 
 
 SECOND = '''
@@ -172,7 +192,7 @@ def self_test():
         files["userspace/services/zzsrv/src/main.rs"] = "const ENV: &ForeignDriverEnv = &azos_personality::driver_env::ZZ;\n"
         for rel, text in files.items():
             put(rel, text)
-        base = check(t, wired={driver_envs.ROWS})
+        base = check(t, wired={driver_envs.ROWS}, named={driver_envs.ROWS})
         if base:
             failures.append(f"a second row with its crates was refused: {base}")
         if sorted(driver_envs.rows(t)) != ["lx", "zz"]:
@@ -180,7 +200,7 @@ def self_test():
 
         def bites(rule, mutate, restore):
             mutate()
-            if not any(e.startswith(rule) for e in check(t, wired={driver_envs.ROWS})):
+            if not any(e.startswith(rule) for e in check(t, wired={driver_envs.ROWS}, named={driver_envs.ROWS})):
                 failures.append(f"rule {rule} did not bite")
             restore()
 
@@ -196,6 +216,8 @@ def self_test():
         bites("R5", lambda: put(srv, "const B: usize = azos_limits::ZZ_MODULE_WINDOW_BASE;\n"),
               lambda: put(srv, files[srv]))
         bites("R5", lambda: put(srv, 'let p = "crates/drivers/zz/HOST_ABI";\n'), lambda: put(srv, files[srv]))
+        bites("R6", lambda: put("kernel/src/x.rs", "let e = &azos_personality::driver_env::ZZ;\n"),
+              lambda: os.remove(os.path.join(t, "kernel/src/x.rs")))
         bites("R5", lambda: put("tools/x.py", 'P = os.path.join(REPO, "crates", "drivers", "zz", "HOST_ABI")\n'),
               lambda: os.remove(os.path.join(t, "tools/x.py")))
     return failures
@@ -206,14 +228,15 @@ def main(argv):
         f = self_test()
         for x in f:
             print("driver_env_lint self-test:", x)
-        print("driver_env_lint self-test:", "FAIL" if f else "a second row passes alone; every rule bites (R1-R5)")
+        print("driver_env_lint self-test:", "FAIL" if f else "a second row passes alone; every rule bites (R1-R6)")
         return 1 if f else 0
     errs = check(REPO)
     for e in errs:
         print("driver_env_lint:", e)
     if not errs:
         print(f"driver_env_lint: {len(driver_envs.rows(REPO))} foreign driver environment row(s) whole; "
-              f"no code outside the rows reads their facts ({len(LX_WIRED) - 2} lx-wired file(s) listed)")
+              f"no listed fact (window, counts, host ABI path) read outside them ({len(LX_WIRED) - 2} lx-wired "
+              f"file(s)); kernel code names a row only in {len(KERNEL_NAMES_ROW) - 1} listed file(s)")
     return 1 if errs else 0
 
 
