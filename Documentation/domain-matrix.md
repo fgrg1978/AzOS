@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 930. Domains: 11.
+Options and choices: 934. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 893 | 245 | 37 | 0 |
-| robot | 926 | 283 | 4 | 32 |
-| industrial | 894 | 268 | 36 | 0 |
-| automotive | 893 | 268 | 37 | 0 |
-| firmware | 856 | 195 | 74 | 0 |
-| iot-hmi | 893 | 267 | 37 | 0 |
-| wearable | 856 | 207 | 74 | 0 |
-| gateway | 893 | 262 | 37 | 0 |
-| desktop | 893 | 278 | 37 | 0 |
-| server | 893 | 274 | 37 | 0 |
-| microvm | 893 | 229 | 37 | 0 |
+| generic | 897 | 247 | 37 | 0 |
+| robot | 930 | 285 | 4 | 32 |
+| industrial | 898 | 270 | 36 | 0 |
+| automotive | 897 | 270 | 37 | 0 |
+| firmware | 860 | 195 | 74 | 0 |
+| iot-hmi | 897 | 269 | 37 | 0 |
+| wearable | 860 | 207 | 74 | 0 |
+| gateway | 897 | 264 | 37 | 0 |
+| desktop | 897 | 280 | 37 | 0 |
+| server | 897 | 276 | 37 | 0 |
+| microvm | 897 | 231 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -124,6 +124,7 @@ On by default in exactly one domain, available in others:
 | `USERSPACE_GPIODRV` | GPIODRV.ELF (userspace/drivers/gpio_drv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `USERSPACE_INADRV` | INADRV.ELF (userspace/drivers/ina_drv) | ○ | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_RNGDRV` | RNGDRV.ELF (userspace/drivers/rng_drv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_RTCDRV` | RTCDRV.ELF (userspace/drivers/rtc_drv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ### Userspace programs / services
 
@@ -1136,6 +1137,8 @@ On by default in exactly one domain, available in others:
 | `DRV_RING3_DEFAULT` | Place drivers that support it in ring 3 by default | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `DRV_RTC` | Real-time clock (seeds the wall clock at boot, written back by a reference) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `DRV_RTC_PCF8563` | RTC: NXP PCF8563 on I2C (boards) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_RTC_PLACEMENT_KERNEL` | kernel | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `DRV_RTC_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `DRV_VIRTIO_INPUT` | virtio-input keyboards and mice (QEMU) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
 | `DRV_VIRTIO_SND` | virtio-sound audio device (QEMU) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ○ |
 | `E1000E_EXT_DESC` | e1000e extended descriptors (RFCTL.EXTEN receive, DEXT transmit) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
@@ -1150,6 +1153,7 @@ On by default in exactly one domain, available in others:
 | `WDT_SP5100_TCO` | AMD FCH watchdog (SP5100 TCO) on Zen chipsets | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice `DRV_BUZZER_PLACEMENT` | Piezo buzzer: starting placement | ○ | ● RING3 | ● RING3 | ● RING3 | ○ | ● RING3 | ● RING3 | ○ | ○ | ○ | ○ |
 | choice `DRV_INA219_PLACEMENT` | INA219 power monitor: placement | ○ | ● RING3 | ● RING3 | ● RING3 | ○ | ● RING3 | ● RING3 | ○ | ○ | ○ | ○ |
+| choice `DRV_RTC_PLACEMENT` | Real-time clock: placement | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL | ○ | ● KERNEL | ○ | ● KERNEL | ● KERNEL | ● KERNEL | ● KERNEL |
 | choice `HWBUS_AUTOBIND` | Hardware bus: which detected devices get a driver (HWBUS_AUTOBIND) | ● AUTO | ● TOPOLOGY | ● TOPOLOGY | ● TOPOLOGY | ● TOPOLOGY | ● AUTO | ● TOPOLOGY | ● AUTO | ● AUTO | ● AUTO | ● AUTO |
 
 ### Drivers / CAN bus
