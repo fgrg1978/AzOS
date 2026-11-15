@@ -236,7 +236,8 @@ fn the_creator_of_a_socket_may_give_it_away() {
 /// region is `READ|MAP` and nothing else (the tool maps it, and cannot write it
 /// or hand it on), and the terminal server's two (`input.events`,
 /// `console.screen`) are `READ|WRITE|MAP`, its alone but for the input server's
-/// `input.events` (its own ring of the same object); nothing else in a built-in
+/// `input.events` (its own ring of the same object), and so is the log sink's page
+/// (`klog.ack`: the sink writes which records it lost); nothing else in a built-in
 /// row says `TRANSFER`, `DUP` or `MAP`.
 ///
 /// **Canary.** Make `CapSpec::grant_perms` ignore `transfer`: the lend rows (when
@@ -280,16 +281,21 @@ fn the_default_topology_hands_each_row_the_rights_its_flows_need() {
             }
             if c.kind == CapKind::MemObj {
                 regions += 1;
-                // The terminal server's two regions and the input server's
-                // focus word are the only ones a task writes (the ring's tail,
-                // the screen's overlay words, who holds the keyboard).
-                let rw = matches!(c.target.as_bytes(), b"input.events" | b"console.screen" | b"input.focus");
+                // The terminal server's two regions, the input server's
+                // focus word and the log sink's page are the only ones a task
+                // writes (the ring's tail, the screen's overlay words, who
+                // holds the keyboard, which security records the sink lost).
+                let rw = matches!(c.target.as_bytes(), b"input.events" | b"console.screen" | b"input.focus" | b"klog.ack");
                 let want = if rw { VIEW.union(CapPerms::WRITE) } else { VIEW };
                 assert_eq!((given, c.transfer), (want, false), "{who:?}: a region is mapped and read (and written only by the terminal server's two), nothing more");
                 // The input server writes the tail of its own ring of the events region.
                 assert!(
-                    !rw || matches!(task.name.as_str(), "TERMD.ELF" | "INPUTD.ELF"),
-                    "{who:?}: only the terminal server and the input server hold a writable region"
+                    !rw || matches!(task.name.as_str(), "TERMD.ELF" | "INPUTD.ELF" | "LOGD.ELF"),
+                    "{who:?}: only the terminal, input and log servers hold a writable region"
+                );
+                assert!(
+                    c.target.as_bytes() != b"klog.ack" || task.name.as_str() == "LOGD.ELF",
+                    "{who:?}: the sink's page is the log sink's alone"
                 );
                 // The focus word is the input server's alone: the console must
                 // not be able to name itself the holder of the keyboard.
