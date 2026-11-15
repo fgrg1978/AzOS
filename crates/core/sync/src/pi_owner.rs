@@ -142,6 +142,7 @@ impl ClaimPi {
 
     /// A waiter that gave up: leave the graph, so the owner drops what this
     /// waiter lent it.
+    #[inline]
     pub fn leave(&self, w: &mut ClaimWait) {
         if cfg!(feature = "pi-owner-no-leave-canary") {
             return;
@@ -210,6 +211,9 @@ impl PiOwner {
     /// bound is in) while the owner runs at the waiter's priority. Never
     /// sleeps when `may_sleep` is false or `bound_ns` is 0: `Busy`. Task
     /// context, no `SpinLock` held when it may sleep.
+    // #[inline] on own, disown and leave: the crates build without LTO, and a
+    // non-generic function nobody calls would still be linked into every image.
+    #[inline]
     pub fn own(&self, bound_ns: u64, may_sleep: bool, now_ns: &dyn Fn() -> u64) -> Result<(), OwnError> {
         let caller = caller_tid();
         let me = if caller == 0 { u32::MAX } else { caller };
@@ -239,6 +243,7 @@ impl PiOwner {
     }
 
     /// Give the ownership back and wake the waiters.
+    #[inline]
     pub fn disown(&self) {
         self.pi.release(&self.owner, || {});
         self.gen.fetch_add(1, Ordering::SeqCst);
