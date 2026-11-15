@@ -11,11 +11,11 @@ aarch64-microvm	.rodata	376080
 aarch64-microvm	.data	506952
 aarch64-microvm	.bss	1079344
 aarch64-microvm	reason	rebase over main: f/rd-r1-deadline-chain
-riscv64-qemu	.text	3052872
-riscv64-qemu	.rodata	518496
-riscv64-qemu	.data	563504
-riscv64-qemu	.bss	2289896
-riscv64-qemu	reason	rebase over main: f/rd-r1-deadline-chain
+riscv64-qemu	.text	3042604
+riscv64-qemu	.rodata	522776
+riscv64-qemu	.data	564016
+riscv64-qemu	.bss	2298088
+riscv64-qemu	reason	block b164-b251 (17 reviewed fronts: P4 B/E, e-stop v3, seclog v6 + AUDREF, CAN, SPI masters + clock floor, keyrot, x86 PIE, topology format): .rodata +4280, .bss +8192, .text -10268 on riscv64-qemu
 x86_64-microvm	.text	2877529
 x86_64-microvm	.rodata	188704
 x86_64-microvm	.data	673928
