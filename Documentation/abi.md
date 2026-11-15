@@ -762,7 +762,7 @@ Source: `crates/core/abi/src/lib.rs`, `crates/core/abi/src/version.rs`,
 
 ## The v1 freeze
 
-The ABI surfaces froze at 1.0 (`version::ABI_V1`), all but `CAPS.TOML` (9.1),
+The ABI surfaces froze at 1.0 (`version::ABI_V1`), all but `CAPS.TOML` (1.0, was 9.1),
 which is tracked and not yet frozen. From the freeze a surface only grows by adding: a new
 number, op, field at the end, variant, record kind or key, with the surface's
 minor raised in the same change. Nothing that is there is renumbered, moved,
@@ -794,7 +794,7 @@ major.
 | e-stop frame | 1.0 | `azos_actuation::estop_ingress` |
 | package container, index, index body | 1.0, 1.0, 1.0 | `azos_pkg` |
 | OTA header, delta | 1.0, 1.0 | `azos_ota` |
-| `CAPS.TOML` | 9.1 (`format`, `format_minor`) | `azos_topology::parser` |
+| `CAPS.TOML` | 1.0 (`format`, `format_minor`) | `azos_topology::parser` |
 | `CONFIG.SIG` sidecar | 1.0 | `azos_topology::verify` |
 | extension contract | `API_LEVEL` 1, `API_MINOR` 0 | `azos_ext_api` |
 | lx host ABI | 1.0 | `lxsrv`, `crates/drivers/lx/HOST_ABI` |
@@ -813,7 +813,7 @@ an unassigned syscall number, a `SYS_INVOKE` op of the handle's kind, a
 `SYS_CAP_INFO` query, a futex operation, an io_ring opcode. A program built
 against a newer minor tells it from a malformed call (`Invalid`).
 
-Besides the topology formats, two tracked surfaces are not frozen. `libsys`'s Rust signatures are the
+Besides `CAPS.TOML`, two tracked surfaces are not frozen. `libsys`'s Rust signatures are the
 source library a program links; its binary contract with the kernel is the
 frozen syscall, vDSO and note surfaces. The Kconfig symbol names choose what
 a build contains; a running program sees a build's choices only through the

@@ -694,7 +694,7 @@ def cmd_selftest(_):
         d = Path(d)
         (d / "a.elf").write_bytes(bytes(range(200)))
         (d / "rows.toml").write_text(
-            'format = 5\n[task.ACME.ELF]\nclass = "best_effort"\npriority = 20\nmem_pages = 32\n'
+            'format = 1\n[task.ACME.ELF]\nclass = "best_effort"\npriority = 20\nmem_pages = 32\n'
             'caps = [\n    { kind = "endpoint", target = "endpoint.acme", perm = "rw" },\n]\n')
         (d / "package.toml").write_text(
             '[package]\nname = "acme"\nversion = "1"\nhardware = ["sbc"]\nlicence = "Apache-2.0"\nrows = "rows.toml"\nabi = 2\n'

@@ -9,8 +9,9 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ### Changed
 
-- The ABI froze at v1. Every surface is 1.0 but `CAPS.TOML` (9.1), which is
-  tracked and not yet frozen (the security log is 1.0, was 6; the
+- The ABI froze at v1. Every surface is 1.0, `CAPS.TOML` included (was 9.1; its parser
+  reads only 1.0 and refuses an older format with one error), though
+  `CAPS.TOML` is tracked and not yet frozen (the security log is 1.0, was 6; the
   `CONFIG.SIG` sidecar 1.0, was 2); an unknown syscall number, op, query,
   futex operation or io_ring opcode answers `Unsupported`; from here a frozen surface only grows by adding, each addition
   raising its minor
@@ -36,7 +37,7 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 - The auditor contract (Kconfig `AUDIT`, `userspace/lib/audit`, contract version 1): the
   sealed security log's ring alone (`MemObj klog.sec`) for rows of the auditor role,
   certified by the topology's signer (`auditor = true` on a row and on a `[signer.NAME]`,
-  CAPS.TOML format 9), read with a cursor of the reader's own; seclog 6 only, another major
+  CAPS.TOML), read with a cursor of the reader's own; seclog 6 only, another major
   refused by name; records of a later minor kept (`Other`, `Opaque`), an unknown trust claim
   refused. The reference auditor `AUDREF.ELF`
   (Kconfig `USERSPACE_AUDREF`) keeps the security records in `SECn.TXT` files of its own, in

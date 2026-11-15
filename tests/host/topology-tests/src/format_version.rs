@@ -47,10 +47,7 @@ fn a_newer_major_is_refused_by_name() {
         let r = SignedRefusal::Parse(SignedFile::Caps, ParseError::FormatTooNew(e));
         assert_eq!(r.code(), 4 << 28 | 1 << 24 | major as u32);
     }
-    // Every major up to the reader's is read.
-    for f in 1..=CAPS_FORMAT_MAX {
-        assert_eq!(parsed(&format!("format = {f}\n[task.A.ELF]\ncaps = []\n")), Ok(vec!["A.ELF".into()]), "format {f}");
-    }
+    assert_eq!(parsed(&format!("format = {CAPS_FORMAT_MAX}\n[task.A.ELF]\ncaps = []\n")), Ok(vec!["A.ELF".into()]));
 }
 
 /// **Canary** `topo-minor-exact-canary`: a later minor is read as the
@@ -148,21 +145,27 @@ fn the_same_version_is_read_exactly() {
     }
     // Nothing comes before the version line of the reader's major.
     assert_eq!(parsed(&format!("colour = 1\nformat = {CAPS_FORMAT_MAX}\n")), Err(ParseError::UnknownField));
-    // An older major is served as it was: its top-level keys are ignored.
-    let older = CAPS_FORMAT_MAX - 1;
-    assert_eq!(parsed(&format!("colour = 1\nformat = {older}\n[task.A.ELF]\ncaps = []\n")), Ok(vec!["A.ELF".into()]));
+    // A file with no version line is the reader's own version.
+    assert_eq!(parsed("colour = 1\n[task.A.ELF]\ncaps = []\n"), Err(ParseError::UnknownField));
     assert_eq!(parsed("[task.A.ELF]\nlabel = \"x\"\n"), Err(ParseError::UnknownField));
 }
 
-/// `format_minor` is one line after `format`, an unsigned number, and only
-/// the reader's major has minors.
+/// A format older than 1.0 is refused with one error, whatever the file holds.
+#[test]
+fn an_older_format_is_refused() {
+    for caps in ["format = 0\n[task.A.ELF]\ncaps = []\n", "format = 0\nformat_minor = 1\n", "format = 0\ncolour = 1\n"] {
+        assert_eq!(parsed(caps), Err(ParseError::UnsupportedFormat), "{caps}");
+        assert_eq!(parse_binding(caps.as_bytes()), Err(ParseError::UnsupportedFormat), "{caps}");
+    }
+}
+
+/// `format_minor` is one line after `format` and an unsigned number.
 #[test]
 fn the_minor_follows_the_major() {
     let max = CAPS_FORMAT_MAX;
     for (caps, want) in [
         (format!("format_minor = 0\nformat = {max}\n"), ParseError::UnsupportedFormat),
         (format!("format = {max}\nformat_minor = 0\nformat_minor = 0\n"), ParseError::UnsupportedFormat),
-        (format!("format = {}\nformat_minor = 1\n", max - 1), ParseError::UnsupportedFormat),
         ("format_minor = 1\n".to_string(), ParseError::UnsupportedFormat),
         (format!("format = {max}\nformat_minor = one\n"), ParseError::BadValue),
         (format!("format = {max}\nformat_minor = 70000\n"), ParseError::BadValue),
@@ -171,8 +174,6 @@ fn the_minor_follows_the_major() {
         assert_eq!(parsed(&caps), Err(want), "{caps}");
         assert_eq!(parse_binding(caps.as_bytes()), Err(want), "{caps}");
     }
-    let caps = format!("format = {}\nformat_minor = 0\n[task.A.ELF]\ncaps = []\n", max - 1);
-    assert_eq!(parsed(&caps), Ok(vec!["A.ELF".into()]));
     assert_eq!(parse_binding(b"").map(|b| (b.format, b.minor)), Ok((1, 0)));
 }
 

@@ -6,7 +6,7 @@
 //! **A name is never authority; the handle is.** Nothing here lets a task
 //! reach a service because it knows a string. The signed topology says which
 //! rows may ask for which names (`imports = [...]` in a `[task.NAME]` row,
-//! CAPS.TOML format 5) and which row holds the endpoint behind each name; the
+//! CAPS.TOML) and which row holds the endpoint behind each name; the
 //! kernel hands an importing row one capability, the call right on
 //! `endpoint.names`, stamped with the row's identity (the badge). The name
 //! server (`userspace/services/namesd`) holds, from ITS row, the endpoint

@@ -73,7 +73,7 @@ fn topology(sched: &'static str, caps: &'static str) -> &'static Topology<'stati
 }
 
 fn with_header(body: &str) -> &'static str {
-    Box::leak(format!("format = 5\n{body}").into_boxed_str())
+    Box::leak(format!("format = 1\n{body}").into_boxed_str())
 }
 
 struct Sim {

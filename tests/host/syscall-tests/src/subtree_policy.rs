@@ -57,7 +57,7 @@ const SCHED: &str = "[class.best_effort]\ncpu_budget_min_pct = 5\npolicy = \"fai
 /// `.ELF` name) on purpose: it holds `transfer` on endpoints it does not serve,
 /// which the neverallow rule `endpoint-grant-transfer-server-only` refuses a
 /// ring-3 row, and the lookup under test does not depend on the row's ring.
-const CAPS: &str = "format = 9\nformat_minor = 1\n\
+const CAPS: &str = "format = 1\n\
 [task.JOBS.ELF]\ncaps = []\n\
 [task.CAPPED.ELF]\ncaps = []\n\
 [task.PLAIN.ELF]\ncaps = []\n\

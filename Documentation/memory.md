@@ -701,7 +701,7 @@ security boundary (`crates/core/sched/src/domain.rs`). Three ledgers hang off it
 A request (`mmap`, a `brk` growth) is charged whole by
 `PageBudget::charge_request`. Past the limit, a Domain that may grow (not
 `mem = "locked"`, not real time) has its limit grown by exactly the request, up
-to its ceiling, the row's `mem_pages_max` (CAPS.TOML format 8, in 4 KiB pages,
+to its ceiling, the row's `mem_pages_max` (CAPS.TOML, in 4 KiB pages,
 set with the limit at exec and spawn). Admitted bases are guaranteed: admission
 counts the bases (with their copy-on-write copies and the kernel reserve), and
 what that leaves of the free pages is the **growth pool**

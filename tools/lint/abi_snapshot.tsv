@@ -2515,8 +2515,8 @@ image	tag azos-rsig-lpat-1	domain
 image	tag azos-rsig-ucod-1	domain
 image	tag azos.slot=	domain
 topology	@status	report
-topology	const CAPS_FORMAT_MAX	u8=9
-topology	const CAPS_FORMAT_MINOR	u16=1
+topology	const CAPS_FORMAT_MAX	u8=1
+topology	const CAPS_FORMAT_MINOR	u16=0
 topology	const CONFIG_SIG_DOMAIN	[u8;16]=*b"AZOS-CFG-SIG-v02"
 topology	const CONFIG_SIG_LEN	usize=4+1+1+2+crate::device_record::DEVICE_ID_LEN+8+SIG_LEN
 topology	const CONFIG_SIG_MAGIC	[u8;4]=*b"KCFG"

@@ -197,9 +197,7 @@ fn a_row_outside_the_signers_ceiling_is_refused() {
 fn a_row_that_imports_a_name_outside_the_signers_ceiling_is_refused() {
     let imports = |names: &str| {
         let mut s = Spec::acme();
-        // `imports` is a format-5 key and the rows text may say its own
-        // format before its first section, so the key is reachable.
-        s.rows = format!("format = 6\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nimports = [{names}]\ncaps = []\n");
+        s.rows = format!("format = 1\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nimports = [{names}]\ncaps = []\n");
         build(&s, &author())
     };
     // The fixture's ceiling holds `endpoint:endpoint.acme` and no `term`.
@@ -223,8 +221,7 @@ fn a_row_that_imports_a_name_outside_the_signers_ceiling_is_refused() {
 fn a_row_that_receives_a_name_outside_the_signers_ceiling_is_refused() {
     let receives = |names: &str| {
         let mut s = Spec::acme();
-        // `receives` is a format-8 key.
-        s.rows = format!("format = 8\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nreceives = [{names}]\ncaps = []\n");
+        s.rows = format!("format = 1\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nreceives = [{names}]\ncaps = []\n");
         build(&s, &author())
     };
     let d = dev();
@@ -255,9 +252,9 @@ fn real_time_and_frames_are_the_signers_to_allow() {
     assert!(install(&build(&s, &author()), &d).is_ok(), "2 x 32 = 64");
     // So is how far requests may grow it (`mem_pages_max`): the signer's max
     // bounds the ceiling, not only the base.
-    s.rows = "format = 8\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nmem_pages_max = 65\ncaps = []\n".into();
+    s.rows = "format = 1\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nmem_pages_max = 65\ncaps = []\n".into();
     assert_eq!(install(&build(&s, &author()), &d), Err(Refusal::Frames(0)), "a ceiling past the signer's max");
-    s.rows = "format = 8\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nmem_pages_max = 64\ncaps = []\n".into();
+    s.rows = "format = 1\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nmem_pages_max = 64\ncaps = []\n".into();
     assert!(install(&build(&s, &author()), &d).is_ok(), "a ceiling at the signer's max");
     // Memory pinned for the task's life, a huge region and a ring poller are
     // real-time features: the owner gives them with `rt = true`, or not.
@@ -355,7 +352,7 @@ fn a_package_cannot_carry_policy() {
         "  [sched]\n".to_string(),
     ] {
         let mut s = Spec::acme();
-        s.rows = format!("format = 6\n{}\n{extra}", s.rows);
+        s.rows = format!("format = 1\n{}\n{extra}", s.rows);
         assert_eq!(install(&build(&s, &author()), &d), Err(Refusal::ForeignSection), "{extra}");
     }
 }
@@ -388,7 +385,7 @@ fn a_refusal_at_the_rows_carries_the_parse_error() {
         E::UnknownField, E::UnterminatedString, E::UnterminatedInlineTable, E::UnterminatedArray,
         E::MissingField, E::TooManyInlineFields, E::TooManyCapsPerTask, E::UnknownEnumValue, E::NameTooLong,
         E::Unsupported, E::Admission(AdmissionError::DuplicateTask), E::MotorWriteConflict,
-        E::UnsupportedFormat, E::FieldNeedsFormat, E::LeaseKeysOff, E::TooManyEnergyEntries,
+        E::UnsupportedFormat, E::LeaseKeysOff, E::TooManyEnergyEntries,
         E::FormatTooNew(azos_topology::parser::FormatError {
             surface: azos_topology::parser::SURFACE,
             reader: azos_topology::parser::VERSION_OF,

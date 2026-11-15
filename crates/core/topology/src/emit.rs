@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A [`Topology`] written back out as the two signed formats: `SCHED.TOML`
 //! (classes, `[sched]`) and `CAPS.TOML` (`format`, `[task.*]`, `[pipeline.*]`,
-//! `[device.*]`, `[signer.*]`, `[peer.*]`, the format-7 sections, `[operator]`),
+//! `[device.*]`, `[signer.*]`, `[peer.*]`, the later sections, `[operator]`),
 //! the text [`crate::parser`] reads.
 //!
 //! The build uses it to ship the built-in topology as signed files
@@ -26,7 +26,7 @@ use crate::parser::Binding;
 use crate::placement::Host;
 use crate::types::{Envelope, FwProto, MaybeStr, PolicyScope, PrincipalKind, RestartPolicy, Topology};
 
-/// The `format` the emitter writes: the newest the parser reads
+/// The `format` the emitter writes: the one the parser reads
 /// ([`crate::parser::CAPS_FORMAT_MAX`]), so every key it may write is legal.
 pub const EMIT_FORMAT: u8 = crate::parser::CAPS_FORMAT_MAX;
 
@@ -674,7 +674,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
     None
 }
 
-/// The format-8 rows, in the order the parser's table lists them. Each key
+/// The `Kind8` rows, in the order the parser's table lists them. Each key
 /// that has a default is written only when it differs from it.
 fn emit_format8<W: Write>(topo: &Topology<'_>, out: &mut W) -> Result<(), EmitError> {
     for r in topo.tsns() {
