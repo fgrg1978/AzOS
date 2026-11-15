@@ -167,7 +167,9 @@ impl Chip {
         BUS.store(bus, Ordering::Release);
         let r = chip.host.load(&file[..len], NAME, &class::EXPORTS).map(|_| ());
         BUS.store(core::ptr::null_mut(), Ordering::Release);
-        r.map(|()| chip)
+        r?;
+        chip.refresh();
+        Ok(chip)
     }
 
     fn export(&self, i: usize) -> usize {
