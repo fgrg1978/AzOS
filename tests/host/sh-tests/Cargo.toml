@@ -12,6 +12,10 @@ description = "Host-side tests for the user shell's pure modules (userspace/serv
 azos_abi = { path = "../../../crates/core/abi" }
 azos_coreutils = { path = "../../../userspace/lib/coreutils" }
 
+[features]
+# `jail.rs`: a jail without `-w` is writable (`a_jail_is_read_only_unless_asked_otherwise` goes red).
+jail-writable-canary = []
+
 [profile.release]
 overflow-checks = true
 

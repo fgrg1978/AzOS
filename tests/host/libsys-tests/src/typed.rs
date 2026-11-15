@@ -583,6 +583,19 @@ mod tests {
         let _ = d.into_raw();
     }
 
+    /// **A directory the spawner lent is the root; without one the row's is.**
+    /// The lookup is not even made when a directory was lent.
+    ///
+    /// **Canary.** `startup-dir-ignored-canary`: the row's root wins.
+    #[test]
+    fn a_lent_directory_is_the_root() {
+        let lent = azos_abi::cap::CapRef::<targets::Dir>::from_raw(word::<targets::Dir>(8)).unwrap();
+        let row = azos_abi::cap::CapRef::<targets::Dir>::from_raw(word::<targets::Dir>(1)).unwrap();
+        assert_eq!(fs::pick_root(Some(lent), || Ok(row)).map(|r| r.raw()), Ok(lent.raw()));
+        assert_eq!(fs::pick_root(None, || Ok(row)).map(|r| r.raw()), Ok(row.raw()), "no directory lent");
+        assert_eq!(fs::pick_root(None, || Err(FsError::NotFound)).err(), Some(FsError::NotFound));
+    }
+
     /// **The root directory is looked up once and never closed.** The first
     /// call asks the table for the `Dir` on `ROOT_DIR_RESOURCE`; later calls
     /// answer the same word without a trap, and no view of it closes it. A

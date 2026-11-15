@@ -11,6 +11,9 @@
 #[path = "../../../../userspace/services/sh/src/parse.rs"]
 pub mod parse;
 #[allow(dead_code)]
+#[path = "../../../../userspace/services/sh/src/jail.rs"]
+pub mod jail;
+#[allow(dead_code)]
 #[path = "../../../../userspace/services/sh/src/ident.rs"]
 pub mod ident;
 #[allow(dead_code)]
@@ -467,5 +470,54 @@ mod ps {
         let mut t = Table::new();
         task(&mut t, 0, 5, 0, 1, "R", "0123456789abcdefXYZ");
         assert!(text(&t).ends_with(" R 0123456789abcdef\n"));
+    }
+}
+
+/// `jail [-w] DIR command`: what the stage asks for, and the request the shell
+/// builds from it.
+#[cfg(test)]
+mod jails {
+    use crate::jail::{split, JailError};
+    use crate::req::{Lend, ReqBuilder};
+    use azos_abi::cap::CapPerms;
+    use azos_abi::ushell::{Role, SPAWN_MAX_MOVES};
+
+    fn w(s: &[&'static str]) -> Vec<&'static [u8]> {
+        s.iter().map(|x| x.as_bytes()).collect()
+    }
+
+    /// **A jail is read-only unless asked otherwise.** `jail DIR cmd` mints
+    /// `READ`, `jail -w DIR cmd` `READ | WRITE`; the command starts at the word
+    /// after the directory; a missing directory, a missing command and another
+    /// option are refused before anything is minted.
+    ///
+    /// **Canary.** `jail-writable-canary`: the default is writable.
+    #[test]
+    fn a_jail_is_read_only_unless_asked_otherwise() {
+        let j = split(&w(&["jail", "/fat/job", "ls", "-l"])).unwrap();
+        assert_eq!((j.dir, j.rights, j.skip), (&b"/fat/job"[..], CapPerms::READ, 2));
+        let j = split(&w(&["jail", "-w", "job", "cp", "a", "b"])).unwrap();
+        assert_eq!((j.dir, j.rights, j.skip), (&b"job"[..], CapPerms::RW, 3));
+        assert_eq!(split(&w(&["jail"])), Err(JailError::NoDir));
+        assert_eq!(split(&w(&["jail", "-w"])), Err(JailError::NoDir));
+        assert_eq!(split(&w(&["jail", "d"])), Err(JailError::NoCommand));
+        assert_eq!(split(&w(&["jail", "-w", "d"])), Err(JailError::NoCommand));
+        assert_eq!(split(&w(&["jail", "-x", "d", "ls"])), Err(JailError::BadOption));
+    }
+
+    /// **The directory travels as `Role::Dir`, and the block is one the
+    /// kernel accepts.** The lend list holds the one role with the handle the
+    /// shell minted, beside the console, and passes `SpawnReq::check_shape`.
+    #[test]
+    fn the_minted_directory_is_lent_as_the_dir_role() {
+        let mut rb = ReqBuilder::new();
+        assert!(rb.arg(b"ls"));
+        assert!(rb.role(Role::Dir, Lend::Handle(0x77)));
+        assert!(rb.console());
+        let r = rb.finish(0);
+        assert_eq!(r.check_shape(), Ok(()));
+        let moves = &r.moves[..r.nmoves as usize];
+        assert!(moves.iter().any(|m| m.role() == Some(Role::Dir) && m.handle == 0x77 && !m.is_endpoint()));
+        assert!(moves.len() <= SPAWN_MAX_MOVES);
     }
 }

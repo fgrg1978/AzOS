@@ -26,6 +26,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))
 # Gate canary (libsys-tests `pi_lock_tests`): the PI lock enters the kernel
 # for every lock and unlock.
 pi-lock-no-fast-path-canary = []
+# Canary of the root (`libsys-tests` enables it): a directory lent as `Role::Dir` is not the root.
+startup-dir-ignored-canary = []
 # Canary of the typed spawn, never in a build (`libsys-tests` enables it): the
 # child's handle is the task id the call returns, not the Domain handle the
 # kernel wrote into the request.

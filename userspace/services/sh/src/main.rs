@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 mod ident;
+mod jail;
 mod parse;
 mod path;
 #[allow(dead_code)]
@@ -938,6 +939,18 @@ impl Shell {
 
     /// Spawn every stage, connected by pipes; wait for a foreground job.
     /// A fresh job id.
+    /// The subdirectory `dir` (resolved against the working directory) of the
+    /// shell's root, as a `Cap<Dir>` with `rights`.
+    fn mint_jail(&self, dir: &[u8], rights: sys::CapPerms) -> Result<sys::Cap<sys::targets::Dir>, FsError> {
+        let mut abs = [0u8; path::PATH_MAX + 1];
+        let mut tmp = [0u8; path::PATH_MAX];
+        let n = self.absolute(dir, &mut tmp).ok_or(FsError::Invalid)?;
+        abs[..n].copy_from_slice(&tmp[..n]);
+        abs[n] = 0;
+        let root = self.root.ok_or(FsError::NotFound)?;
+        sys::fs::subdir(root, sys::below_root(&abs[..n + 1]), rights)
+    }
+
     fn job_id(&mut self) -> u32 {
         let id = self.next_job;
         self.next_job = self.next_job.checked_add(1).unwrap_or(1);
@@ -955,7 +968,36 @@ impl Shell {
         let mut failure = 0i32;
         for s in 0..n {
             let c = self.line.cmds[s];
-            let name = self.line.arg(s, 0);
+            // `jail [-w] DIR command`: the command runs with the minted
+            // directory as its root (`Role::Dir`).
+            let mut words = [&b""[..]; parse::MAX_ARGS];
+            let nwords = c.argc.min(words.len());
+            for (i, w) in words.iter_mut().enumerate().take(nwords) {
+                *w = self.line.arg(s, i);
+            }
+            let mut skip = 0;
+            let mut jailed: Option<sys::Cap<sys::targets::Dir>> = None;
+            if words[0] == b"jail" {
+                match jail::split(&words[..nwords]) {
+                    Ok(j) => match self.mint_jail(j.dir, j.rights) {
+                        Ok(d) => {
+                            skip = j.skip;
+                            jailed = Some(d);
+                        }
+                        Err(e) => {
+                            err_line(j.dir, if e == FsError::Denied || matches!(e, FsError::Cap(_)) { b"not permitted" } else if e == FsError::Unsupported { b"not supported by this build" } else { b"cannot make a root of it" });
+                            failure = 1;
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        err_line(b"jail", e.message());
+                        failure = 2;
+                        break;
+                    }
+                }
+            }
+            let name = self.line.arg(s, skip);
             // The image and its argv[0].
             let mut image = [0u8; path::PATH_MAX + 1];
             let il;
@@ -983,7 +1025,7 @@ impl Shell {
             image[il] = 0;
 
             let mut rb = ReqBuilder::new();
-            for i in 0..c.argc {
+            for i in skip..c.argc {
                 if !rb.arg(self.line.arg(s, i)) {
                     err_line(name, b"arguments too long");
                     failure = 2;
@@ -996,7 +1038,12 @@ impl Shell {
             for kv in self.env.entries() {
                 let _ = rb.env(kv);
             }
-            rb.cwd(self.cwd());
+            // A jailed command starts at its root; the shell's place names
+            // nothing there.
+            rb.cwd(if jailed.is_some() { b"/" } else { self.cwd() });
+            if let Some(d) = &jailed {
+                rb.role(Role::Dir, Lend::Handle(d.raw()));
+            }
 
             // `In`: the previous stage's pipe, `< f`, or nothing.
             let mut opened: [Option<u32>; 3] = [None; 3];
@@ -1150,6 +1197,14 @@ impl Shell {
                 Ok(launch) => sys::spawn_ex(launch, &image[..il + 1], Some(&mut r)),
                 Err(e) => e.word(),
             };
+            // On success the directory is the child's: this shell's handle is
+            // stale, and a drop would close a stale word. A refused spawn
+            // leaves it ours, and the drop closes it.
+            if tid > 0 {
+                if let Some(d) = jailed.take() {
+                    let _ = d.into_raw();
+                }
+            }
             if tid <= 0 {
                 spawn_error(name, tid);
                 failure = match tid {

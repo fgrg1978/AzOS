@@ -34,7 +34,8 @@ use azos_abi::fs::{OpenFlags, Stat};
 
 static ROOT: AtomicU32 = AtomicU32::new(0);
 
-/// This task's root directory: the `Cap<Dir>` its signed row granted on `/`,
+/// This task's root directory: the directory its spawner lent as `Role::Dir`
+/// if it was lent one, else the `Cap<Dir>` its signed row granted on `/`,
 /// looked up once and held for the task's life. `NotFound` when the row
 /// grants none: the task then opens only through a directory it holds some
 /// other way. A native program should hold a narrower directory and open
@@ -46,13 +47,24 @@ pub fn root() -> Result<CapRef<'static, Dir>, FsError> {
         // SAFETY: a word the lookup below minted for a `Dir`, never closed.
         return Ok(unsafe { Cap::<Dir>::from_raw_unchecked(h) }.leak());
     }
-    let found: Result<Cap<Dir>, TableError> = caps::lookup(ROOT_DIR_RESOURCE);
-    match found {
-        Ok(d) => {
-            ROOT.store(d.raw(), Ordering::Relaxed);
-            Ok(d.leak())
-        }
-        Err(e) => Err(fs_error(-(e.code() as isize))),
+    let root = pick_root(startup_dir(), || {
+        let found: Result<Cap<Dir>, TableError> = caps::lookup(ROOT_DIR_RESOURCE);
+        found.map(Cap::leak).map_err(|e| fs_error(-(e.code() as isize)))
+    })?;
+    ROOT.store(root.raw(), Ordering::Relaxed);
+    Ok(root)
+}
+
+/// The lent directory, if any, else what `row` looks up. Canary
+/// `startup-dir-ignored-canary`: the lent one is not looked at.
+#[inline(always)]
+pub(crate) fn pick_root(
+    lent: Option<CapRef<'static, Dir>>,
+    row: impl FnOnce() -> Result<CapRef<'static, Dir>, FsError>,
+) -> Result<CapRef<'static, Dir>, FsError> {
+    match lent {
+        Some(d) if !cfg!(feature = "startup-dir-ignored-canary") => Ok(d),
+        _ => row(),
     }
 }
 
@@ -121,17 +133,10 @@ pub fn open_at(dir: CapRef<'_, Dir>, name: &[u8], flags: OpenFlags) -> Result<Ca
 }
 
 /// Mint a `Cap<Dir>` for the strict subdirectory `name` of `dir`
-/// (`NODE_SUBDIR`), with `rights` (`READ`, `WRITE` or both, a subset of
-/// `dir`'s). The new handle names that directory and nothing above it, a
-/// name that does not lie beneath `dir`, or names `dir` itself, is `Invalid`,
-/// a name that is no directory `NotDir`, and its caveats, deadline and revocation are
-/// `dir`'s. It closes when dropped. It leaves this task only as a child's
-/// `Role::Dir` (it carries neither `DUP` nor `TRANSFER`): put
-/// `Move::handle(Role::Dir, d.raw())` in the spawn request, keep `d` until the
-/// spawn answers, and on success give it up with `d.into_raw()`, the handle
-/// being the child's by then (a drop would close a stale word); on a refused
-/// spawn the handle is still this task's and the drop closes it.
-/// `Unsupported` without Kconfig `FS_SUBDIR_CAPS`.
+/// (`NODE_SUBDIR`) with `rights`, a subset of `dir`'s; its caveats, deadline
+/// and revocation are `dir`'s. It leaves this task only as a child's
+/// `Role::Dir`: keep `d` until the spawn answers, then `d.into_raw()` on
+/// success (the handle is the child's) or drop it on a refusal.
 #[inline(always)]
 pub fn subdir(dir: CapRef<'_, Dir>, name: &[u8], rights: CapPerms) -> Result<Cap<Dir>, FsError> {
     if !has_nul(name) {
@@ -145,10 +150,8 @@ pub fn subdir(dir: CapRef<'_, Dir>, name: &[u8], rights: CapPerms) -> Result<Cap
     }
 }
 
-/// The directory the spawner lent this program as `Role::Dir`: the one
-/// directory it was started to work beneath, `None` when it was lent none
-/// (or no startup block reached it). A view of the handle in its own table,
-/// held for the program's life.
+/// The directory the spawner lent this program as `Role::Dir`, `None` when
+/// it was lent none.
 #[inline]
 pub fn startup_dir() -> Option<CapRef<'static, Dir>> {
     match super::stream_of(super::startup_roles(), azos_abi::ushell::Role::Dir) {

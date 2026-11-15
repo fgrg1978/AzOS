@@ -841,7 +841,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP,
         ],
         audit: false,
-        ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_SUBREAPER, NODE_OPENAT, NODE_READ, NODE_WRITE, DOMAIN_WAIT, MEMOBJ_END_DROP],
+        ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_SUBREAPER, NODE_OPENAT, NODE_SUBDIR, NODE_READ, NODE_WRITE, DOMAIN_WAIT, MEMOBJ_END_DROP],
         ifaces: NO_IFACES,
     },
     // The Terminal object's server. The ONLY profile that lists the console

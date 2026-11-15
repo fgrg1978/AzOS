@@ -145,7 +145,7 @@ config FS_EXT4_RING3_MEM_PAGES
 
 config FS_SUBDIR_CAPS
     bool "A task mints a Cap<Dir> for a subdirectory it holds and lends it to a child"
-    default n
+    default y if USERSPACE_SH
     help
       crates/core/caps/src/file_cap.rs, `NODE_SUBDIR` and `Role::Dir`: a task
       that holds a directory (`Cap<Dir>`) can mint a handle for a STRICT
@@ -160,14 +160,20 @@ config FS_SUBDIR_CAPS
       first. n: `NODE_SUBDIR` answers Unsupported, no minted tree exists, and
       a spawn that lends a directory is refused.
 
-      Off in every preset: no shipped image's profile lists NODE_SUBDIR
-      yet (a profile grants ops one by one), so nothing would call it. A
-      preset turns it on with the image that does (a shell handing each
-      job the place it works in).
+      A directory is lent only to a row that declares `receives_dir = true`
+      (the built-in tool rows, TOOLBOX.ELF and COREUTIL.ELF, do when this is
+      on); to any other row the spawn is refused. A tree nothing holds a
+      handle to any more is freed, so a full table answers TableFull only
+      while every slot is in use.
+
+      On whenever the shell is built (USERSPACE_SH): its `jail [-w] DIR
+      command` runs a command with only that subdirectory as its root, and
+      without this the command is `Unsupported`. SH.ELF's image profile lists
+      NODE_SUBDIR.
 
       Cost: FS_SUBDIR_CAP_SLOTS x 65 B of kernel RAM for the table of minted
-      trees; one stat and one derive per mint. Minted trees are never freed
-      (the table is bounded, see FS_SUBDIR_CAP_SLOTS).
+      trees; one stat and one derive per mint, and, when the table is full,
+      one pass over every capability table.
 
 config FS_SUBDIR_CAP_SLOTS
     int "Distinct directories tasks can mint a Cap<Dir> for, across the system"
@@ -177,8 +183,8 @@ config FS_SUBDIR_CAP_SLOTS
     help
       The size of the table of minted trees, kept apart from the 16 the
       topology grants so that minting can never starve a row's seeding. A
-      directory minted twice (by anyone) is one entry; an entry is never
-      reused, so a mint that finds the table full answers TableFull until
-      the next boot.
+      directory minted twice (by anyone) is one entry, and an entry no
+      handle names is reused; a mint that finds every slot in use answers
+      TableFull.
 
       Cost: 65 B of RAM per slot.

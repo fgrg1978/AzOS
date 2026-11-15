@@ -14,6 +14,10 @@ azos_term = { path = "../../lib/term" }
 azos_names = { path = "../../lib/names" }
 azos_coreutils = { path = "../../lib/coreutils" }
 
+[features]
+# Host canary (tests/host/sh-tests): `jail` mints a writable directory without `-w`.
+jail-writable-canary = []
+
 [profile.release]
 opt-level = "s"
 lto = true

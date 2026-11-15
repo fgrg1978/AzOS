@@ -1531,6 +1531,7 @@ mod image_profiles {
             src!("userspace/services/sh/src/parse.rs"),
             src!("userspace/services/sh/src/path.rs"),
             src!("userspace/services/sh/src/req.rs"),
+            src!("userspace/services/sh/src/jail.rs"),
             src!("userspace/services/sh/src/ident.rs"),
         ]),
         // The Terminal object's server: the loop, and the pure modules (the

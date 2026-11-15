@@ -119,9 +119,13 @@ It is **moved** by the kernel (no `TRANSFER` on it: a minted directory is
 never sent, only lent here), its place in the warrant tree kept, with rights
 kept or lowered to `READ` and/or `WRITE`. A directory a topology row granted is
 not lent (`CapPerms`): the spawner narrows it first, so what a child can be
-given is always strictly less than what its spawner holds. The child reads it
-from its startup block (`fs::startup_dir`) and opens beneath it; a child lent
-none holds none.
+given is always strictly less than what its spawner holds. It goes only into a
+row that says `receives_dir = true` (CAPS.TOML format 9.1; any other row, or no
+row, is `Denied`). The child reads it from its startup block
+(`fs::startup_dir`), and `fs::root()` is that directory: the child's absolute
+names are beneath it. A child lent none holds none and keeps its row's root.
+The shell's `jail [-w] DIR command` mints `DIR` with `READ` (and `WRITE` with
+`-w`) and lends it.
 
 An endpoint entry (`MOVE_KIND_ENDPOINT`) hands a badged call right under a
 role (the shell lends a job its terminal as `In`), moved only into a row that
