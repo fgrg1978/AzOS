@@ -249,7 +249,7 @@ fn idl_call(owner_tid: u32, ep: u32, req: &[u64; CALL_WORDS], n: usize, deadline
     if deadline != 0 && crate::ipc_deadline::hosted_refuse() {
         let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
         if deadline <= now {
-            return Err(errno(Errno::EDEADLINE));
+            return Err(errno(Status::Deadline));
         }
     }
     let mut d = MsgDesc { version: MSG_VERSION, n_words: n as u8, deadline, ..MsgDesc::default() };

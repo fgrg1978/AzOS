@@ -188,6 +188,10 @@ pub mod fastcall {
         }
     }
 
+    /// Stand-in for the deadline hold's move (`ep_queue::move_hold`, tested in
+    /// `tests/host/ipc-fast-tests`): the shim keeps no ceilings.
+    pub fn move_hold(_from: usize, _to: usize, _to_tid: u32, _handle: u64) {}
+
     /// Test-only: every call is answered.
     pub fn shim_answer_all() {
         SERVING.lock().unwrap_or_else(|e| e.into_inner()).clear();

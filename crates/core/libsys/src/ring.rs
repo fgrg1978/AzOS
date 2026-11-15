@@ -12,7 +12,7 @@
 //! (`tests/host/seccomp-tests`); the entry builders and [`Ring::pop`] trap
 //! nothing.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use azos_abi::call_error::{IoError, RingError};
 use azos_abi::cap::targets::{Endpoint, File, IoRing, Shm, Socket};

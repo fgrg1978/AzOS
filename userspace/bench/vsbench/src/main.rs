@@ -304,17 +304,20 @@ fn v2_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
         abi.write(b"[VSBENCH] ipc-call-v2: the server took no V2_SETUP, no number\n");
         return;
     }
-    let ep = peer as u32;
+    let Some(ep) = sys::CapRef::<sys::targets::Endpoint>::from_raw(peer as u32) else {
+        abi.write(b"[VSBENCH] ipc-call-v2: no endpoint handle, no number\n");
+        return;
+    };
     let call = |val: u64, window_ns: u64| -> Result<(), i64> {
         let mut m = sys::MsgDesc { version: sys::ipc_msg_abi::MSG_VERSION, n_words: 1, ..sys::MsgDesc::default() };
         m.words[0] = val;
         if window_ns != 0 {
             m.deadline = sys::vdso_now_ns() + window_ns;
         }
-        match sys::ipc_call_v2(ep, &mut m) {
-            0 if m.words[0] == val.wrapping_add(1) => Ok(()),
-            0 => Err(-1),
-            e => Err(e as i64),
+        match sys::ipc::call_msg(ep, &mut m) {
+            Ok(()) if m.words[0] == val.wrapping_add(1) => Ok(()),
+            Ok(()) => Err(-1),
+            Err(e) => Err(-i64::from(e.code())),
         }
     };
     for (name, window_ns) in [(&b"ipc-call-v2"[..], 0u64), (&b"ipc-call-v2-dl"[..], 1_000_000u64)] {
