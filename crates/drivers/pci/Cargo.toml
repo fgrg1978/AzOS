@@ -20,3 +20,6 @@ azos_drvkit = { workspace = true }
 # a device falls back to INTx and no MSI reaches the interrupt controller.
 # The AIA MSI-X row must fail with this on. Never enabled in a shipping build.
 msix-enable-canary = []
+# Host canary (tests/host/pci-tests): a `Function` reaches device 0 of its
+# bus whatever device it was made for.
+function-is-dev0-canary = []

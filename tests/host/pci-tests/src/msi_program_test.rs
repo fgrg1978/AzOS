@@ -16,6 +16,11 @@ const CAP: u16 = 0x50;
 /// A function with an MSI capability at `CAP`; `ctrl` is the Message Control
 /// the device resets to (capability bits: 7 = 64-bit, 8 = per-vector masking).
 fn bus_with_msi(ctrl: u16) -> (FakeBus, Bdf, MsiInfo) {
+    bus_with_msi_at(0, ctrl)
+}
+
+/// [`bus_with_msi`] with the function at device `dev`.
+fn bus_with_msi_at(dev: u8, ctrl: u16) -> (FakeBus, Bdf, MsiInfo) {
     let mut bus = FakeBus::new();
     let mut f = FakeFunction::new();
     f.set_header(0x8086, 0x10d3);
@@ -27,8 +32,8 @@ fn bus_with_msi(ctrl: u16) -> (FakeBus, Bdf, MsiInfo) {
         f.write_u32(off, 0xdead_beef);
     }
     f.set_cap_list(CAP as u8);
-    bus.put(0, f);
-    let bdf = Bdf::new(0, 0, 0);
+    bus.put(dev, f);
+    let bdf = Bdf::new(0, dev, 0);
     let cap = walk_capabilities(&bus, bdf).find(CAP_ID_MSI).expect("MSI cap");
     let msi = parse_msi(&bus, bdf, cap);
     (bus, bdf, msi)
@@ -51,7 +56,7 @@ fn msi_64bit_layout_lands_and_enables_one_vector() {
     assert_eq!(ctrl & MSGCTRL_MSI_ENABLE, 1);
     assert_eq!(ctrl & MSGCTRL_MSI_MME_MASK, 0, "one vector");
     assert_eq!(ctrl & 1 << 7, 1 << 7, "capability bits survive");
-    assert!(msi_is_enabled(&bus, bdf, &msi));
+    assert!(msi_is_enabled(&mut bus, bdf, &msi));
 }
 
 /// **Discriminates.** 32-bit layout: data at +8, no high half. The same
@@ -64,7 +69,7 @@ fn msi_32bit_layout_puts_data_at_offset_8() {
     assert_eq!(bus.read32(bdf, CAP + 4), 0xfee0_1000);
     assert_eq!(bus.read32(bdf, CAP + 8) & 0xffff, 0x41);
     assert_eq!(bus.read32(bdf, CAP + 12), 0xdead_beef, "+12 is not ours in this layout");
-    assert!(msi_is_enabled(&bus, bdf, &msi));
+    assert!(msi_is_enabled(&mut bus, bdf, &msi));
 }
 
 /// **Discriminates.** Per-vector masking: the mask register (+16 in the
@@ -100,5 +105,33 @@ fn msi_message_that_does_not_fit_is_refused_untouched() {
     assert!(!program_msi(&mut bus, bdf, &msi, 1 << 32, 1));
     assert!(!program_msi(&mut bus, bdf, &msi, 0xfee0_0000, 0x1_0000));
     assert_eq!(bus.read32(bdf, CAP + 4), 0xdead_beef);
-    assert!(!msi_is_enabled(&bus, bdf, &msi));
+    assert!(!msi_is_enabled(&mut bus, bdf, &msi));
+}
+
+/// **Discriminates.** The function a driver holds (`Function`, the kernel's
+/// `azos_drvkit::PciConfig`) programs its own message exactly as the bus call
+/// does, and the kit's fake of one function agrees with it register for
+/// register: the driver code is the same over either. Canary
+/// `function-is-dev0-canary`: the view reaches device 0, so device 3's
+/// capability is never written.
+#[test]
+fn function_view_matches_fake() {
+    use azos_drvkit::fake::FakePci;
+    use azos_drvkit::PciConfig as _;
+    let (mut bus, bdf, msi) = bus_with_msi_at(3, 1 << 7 | 1 << 8);
+    let mut fake = FakePci::new();
+    for off in (0..CAP + 0x18).step_by(4) {
+        fake.poke32(off, bus.read32(bdf, off));
+    }
+    let (addr, data) = (0x0000_0001_fee0_0000, 0x41);
+    assert!(program_msi_on(&mut Function::new(&mut bus, bdf), &msi, addr, data));
+    assert!(program_msi_on(&mut fake, &msi, addr, data));
+    for off in (0..CAP + 0x18).step_by(4) {
+        // Status (the high half at 0x04) is RW1C on the bus model, plain in the fake.
+        let m = if off == OFF_COMMAND { 0xffff } else { !0 };
+        assert_eq!(bus.read32(bdf, off) & m, fake.read32(off) & m, "config dword {off:#x}");
+    }
+    assert_eq!(bus.read32(bdf, CAP + 12) & 0xffff, data, "the message reached device 3");
+    assert!(msi_is_enabled_on(&Function::new(&mut bus, bdf), &msi));
+    assert!(msi_is_enabled_on(&fake, &msi));
 }
