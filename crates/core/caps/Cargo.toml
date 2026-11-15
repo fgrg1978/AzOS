@@ -17,8 +17,10 @@ stamped-move-canary = []
 reserved-subtree-canary = []
 # Gate canary: a WRITE tree minted at or beneath /fat/PKG covers a change there as the installer's own does.
 minted-pkg-write-canary = []
-# Gate canary: a closed minted tree's slot is never freed.
+# Gate canary: a minted tree's entry is never freed when its last reference goes.
 minted-tree-never-freed-canary = []
+# Gate canary: a table wiped at a task's exit does not count its minted trees' handles out.
+minted-exit-kept-canary = []
 # Gate canary: a minted directory handle is a warrant root (sheds its parent's caveats and revocation).
 subtree-root-warrant-canary = []
 # Host canary (tests/host/ipc-tests): a device capability may arrive in a table that holds an msi slot.

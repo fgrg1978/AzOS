@@ -162,18 +162,22 @@ config FS_SUBDIR_CAPS
 
       A directory is lent only to a row that declares `receives_dir = true`
       (the built-in tool rows, TOOLBOX.ELF and COREUTIL.ELF, do when this is
-      on); to any other row the spawn is refused. A tree nothing holds a
-      handle to any more is freed, so a full table answers TableFull only
-      while every slot is in use.
+      on); to any other row the spawn is refused. Each minted tree counts the
+      handles that name it, in every task's table, and is freed when the
+      last one is closed, swept after a revoke, or wiped with its task's
+      table at exit, so a full table answers TableFull only while every
+      slot is in use.
 
       On whenever the shell is built (USERSPACE_SH): its `jail [-w] DIR
       command` runs a command with only that subdirectory as its root, and
       without this the command is `Unsupported`. SH.ELF's image profile lists
       NODE_SUBDIR.
 
-      Cost: FS_SUBDIR_CAP_SLOTS x 65 B of kernel RAM for the table of minted
-      trees; one stat and one derive per mint, and, when the table is full,
-      one pass over every capability table.
+      Cost: FS_SUBDIR_CAP_SLOTS x 69 B of kernel RAM for the table of minted
+      trees and their counts; one stat and one derive per mint; a type and
+      range test on every slot write and clear, and for a minted tree's slot
+      one count under the table of trees' lock (O(1)); at a task's exit, one
+      pass over that task's own table.
 
 config FS_SUBDIR_CAP_SLOTS
     int "Distinct directories tasks can mint a Cap<Dir> for, across the system"
@@ -183,8 +187,8 @@ config FS_SUBDIR_CAP_SLOTS
     help
       The size of the table of minted trees, kept apart from the 16 the
       topology grants so that minting can never starve a row's seeding. A
-      directory minted twice (by anyone) is one entry, and an entry no
-      handle names is reused; a mint that finds every slot in use answers
-      TableFull.
+      directory minted twice (by anyone) is one entry, and an entry whose
+      last handle went is reused; a mint that finds every slot in use
+      answers TableFull.
 
-      Cost: 65 B of RAM per slot.
+      Cost: 69 B of RAM per slot.

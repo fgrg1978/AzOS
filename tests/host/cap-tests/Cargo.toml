@@ -38,6 +38,7 @@ azos_sched = { path = "shims/sched", package = "cap_test_sched" }
 reserved-subtree-canary = []
 minted-pkg-write-canary = []
 minted-tree-never-freed-canary = []
+minted-exit-kept-canary = []
 subtree-root-warrant-canary = []
 # Pulled-in source declares it (cap_store.rs `cell_source`); the cfg is kernel-only.
 cap-table-cross-type-canary = []

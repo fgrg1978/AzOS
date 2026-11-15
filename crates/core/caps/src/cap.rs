@@ -2007,6 +2007,20 @@ impl CapTable {
         self.senders.load(core::sync::atomic::Ordering::Relaxed) as usize
     }
 
+    /// A slot holding word `w` was just written (`d = 1`) or cleared
+    /// (`d = -1`): a handle to a minted tree is counted in or out
+    /// (`file_cap::tree_delta`). Nothing without Kconfig `FS_SUBDIR_CAPS`.
+    #[inline(always)]
+    fn note_minted(w: u64, d: i32) {
+        let r = CapSlotCell::w_resource(w);
+        if crate::file_cap::MINT_SLOTS != 0
+            && CapSlotCell::w_ty_is(w, ty::FILE)
+            && crate::file_cap::is_minted_resource(r)
+        {
+            crate::file_cap::tree_delta(r, d);
+        }
+    }
+
     /// Free slot `i` (keeping its generation) as `mode` says, and let the next
     /// grant's search start at it if it is the lowest free one.
     #[inline(always)]
@@ -2016,6 +2030,7 @@ impl CapTable {
         let handed = mode == Free::Delete && self.hand_on(i, w);
         cell.clear();
         self.note_sender(w, -1);
+        Self::note_minted(w, -1);
         self.release_warrant(i, w, mode, handed);
         if CapSlotCell::w_generation(w) == CapHandle::MAX_GENERATION {
             self.parked.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2153,6 +2168,16 @@ impl CapTable {
             }
         }
         self.senders.store(0, core::sync::atomic::Ordering::Relaxed);
+        // So do the handles to minted trees, each its tree's reference.
+        // Canary `minted-exit-kept-canary`: they are not counted out.
+        if crate::file_cap::MINT_SLOTS != 0 && !cfg!(feature = "minted-exit-kept-canary") {
+            for cell in self.live() {
+                let w = cell.word();
+                if CapSlotCell::w_occupied(w) {
+                    Self::note_minted(w, -1);
+                }
+            }
+        }
         // What was derived from a slot here stays (delete is not revoke): each
         // slot with children hands them on to its own parent, by a pending row
         // pushed while the slot is alive and committed once the wipe is
@@ -2309,6 +2334,7 @@ impl CapTable {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         self.slots[slot_idx].0.store(CapSlotCell::encode(s) | flag, core::sync::atomic::Ordering::Release);
         self.note_sender(self.slots[slot_idx].word(), 1);
+        Self::note_minted(self.slots[slot_idx].word(), 1);
         self.note_used(slot_idx);
         // Every slot below this one was occupied or parked (the search
         // started at `free_from` and took the first free one).
@@ -3449,6 +3475,7 @@ impl CapTable {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         cell.0.store(CapSlotCell::encode(s) | flag, core::sync::atomic::Ordering::Release);
         self.note_sender(cell.word(), 1);
+        Self::note_minted(cell.word(), 1);
         self.note_used(handle.slot() as usize);
         self.uncache(kind, resource);
         true

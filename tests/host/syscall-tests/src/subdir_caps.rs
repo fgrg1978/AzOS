@@ -382,12 +382,13 @@ fn minted_handles_close_and_one_path_is_one_tree() {
 /// **The table of minted trees is bounded, apart from the topology's, and a
 /// slot is free once no handle names it.** `FS_SUBDIR_CAP_SLOTS` distinct
 /// directories held fill it: the next is `TableFull`, an interned one still
-/// mints, and the topology can still intern its trees. Closing one handle
-/// frees its slot for a new path; a handle lent to a child still counts, and
-/// frees its slot when the child closes it.
+/// mints (a second reference), and the topology can still intern its trees.
+/// Closing one of two handles keeps the slot; closing the last frees it for
+/// a new path. A handle lent to a child still counts, and frees its slot
+/// when the child closes it.
 ///
-/// **Canary.** `minted-tree-never-freed-canary`: a closed mint frees nothing,
-/// so the new path is `TableFull`.
+/// **Canary.** `minted-tree-never-freed-canary`: a count that reaches zero
+/// frees nothing, so the new path is `TableFull`.
 #[test]
 fn a_full_table_of_minted_trees_frees_a_slot_when_its_last_handle_closes() {
     let _g = serial();
@@ -409,8 +410,10 @@ fn a_full_table_of_minted_trees_frees_a_slot_when_its_last_handle_closes() {
     assert!(sub(page, fat, b"D0\0", CapPerms::READ) > 0, "an interned directory still mints");
     assert!(azos_caps::file_cap::file_tree_grant_cap(PARENT, "/dev", CapPerms::READ).is_some(), "the topology's table is its own");
 
-    // Close both handles of D0: its slot is free for another path.
+    // Close both handles of D0: the first leaves the slot in use, the last
+    // frees it for another path.
     assert_eq!(sys_close_typed(held[0]), 0);
+    assert_eq!(sub(page, fat, b"NEW\0", CapPerms::READ), full, "a handle still names D0");
     let dup = cap_store::read_table(PARENT, |t| {
         t.handles_where(ty::FILE, |r, _, _| azos_caps::file_cap::is_minted_resource(r)).collect::<Vec<_>>()
     })
@@ -433,6 +436,41 @@ fn a_full_table_of_minted_trees_frees_a_slot_when_its_last_handle_closes() {
     assert_eq!(sys_close_typed(lent), 0);
     azos_sched::set_current_task_tid(PARENT);
     assert!(sub(page, fat, b"NEW2\0", CapPerms::READ) > 0, "the child closed it");
+}
+
+/// **A task's exit gives back the minted trees its table held.** With the
+/// table full, a directory lent to the child keeps its slot in use until the
+/// child exits: the wipe of its table counts the handle out and the slot is
+/// free. The parent's exit does the same for every slot it held: after it,
+/// `FS_SUBDIR_CAP_SLOTS` new directories mint again.
+///
+/// **Canary.** `minted-exit-kept-canary`: the wipe does not count the
+/// handles out, so the new path is `TableFull`.
+#[test]
+fn an_exit_frees_its_minted_trees() {
+    let _g = serial();
+    let _u = Uninstall;
+    let page = scene();
+    if !ON {
+        return;
+    }
+    let fat = grant(PARENT, "/fat", CapPerms::RW);
+    let slots = azos_caps::file_cap::MINT_SLOTS;
+    let held: Vec<u64> = (0..slots).map(|i| sub(page, fat, format!("D{i}\0").as_bytes(), CapPerms::READ) as u64).collect();
+    assert!(held.iter().all(|&h| (h as i64) > 0), "{held:?}");
+    let full = Status::TableFull.to_syscall_ret();
+    spawn_with(&[lend(held[0], Role::Dir, 0)], dir_row()).expect("lent");
+    assert_eq!(sub(page, fat, b"NEW\0", CapPerms::READ), full, "the child's handle names D0");
+    cap_store::reset(CHILD);
+    assert!(sub(page, fat, b"NEW\0", CapPerms::READ) > 0, "the child's exit freed D0");
+
+    cap_store::reset(PARENT);
+    ipc_task_pool::shim_bind(PARENT, SLOT_PARENT);
+    let fat = grant(PARENT, "/fat", CapPerms::RW);
+    for i in 0..slots {
+        let r = sub(page, fat, format!("E{i}\0").as_bytes(), CapPerms::READ);
+        assert!(r > 0, "the parent's exit freed slot {i}: {r}");
+    }
 }
 
 /// The index of the row `name` in the installed topology.

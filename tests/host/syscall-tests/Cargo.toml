@@ -62,6 +62,7 @@ lend-without-row-optin-canary = []
 minted-pkg-write-canary = ["azos_ipc/minted-pkg-write-canary"]
 subtree-root-warrant-canary = ["azos_ipc/subtree-root-warrant-canary"]
 minted-tree-never-freed-canary = ["azos_ipc/minted-tree-never-freed-canary"]
+minted-exit-kept-canary = ["azos_ipc/minted-exit-kept-canary"]
 # Mirrors azos_syscall's: the `*_beneath` defaults of the pulled-in file_ops.rs
 # drop the root (`a_seam_without_the_root_serves_only_a_caller_rooted_at_slash` goes red).
 beneath-default-open-canary = []

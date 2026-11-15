@@ -26,6 +26,7 @@ receives-dir-skipped-canary = ["azos_topology/receives-dir-skipped-canary"]
 reserved-subtree-canary = []
 minted-pkg-write-canary = []
 minted-tree-never-freed-canary = []
+minted-exit-kept-canary = []
 subtree-root-warrant-canary = []
 # The pulled mmio_cap.rs's canary: a writable window on a bus master is granted
 # whatever the policy (`a_writable_window_on_a_bus_master_needs_the_policy` goes red).

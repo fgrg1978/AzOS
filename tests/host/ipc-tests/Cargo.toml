@@ -51,6 +51,7 @@ ring-deadline-canary = []
 driver-swap = []
 minted-pkg-write-canary = []
 minted-tree-never-freed-canary = []
+minted-exit-kept-canary = []
 subtree-root-warrant-canary = []
 # Declared for the pulled endpoint.rs's `calls_set_link` canary (syscall-tests runs it).
 calls-any-binder-canary = []

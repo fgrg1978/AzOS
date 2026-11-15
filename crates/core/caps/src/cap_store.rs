@@ -2211,65 +2211,6 @@ fn move_back(from_tid: u32, to_tid: u32, xs: &[CapXfer]) -> bool {
     move_kernel(from_tid, to_tid, xs, &mut out[..xs.len()]).is_ok()
 }
 
-/// Moves in flight and moves completed: what [`held_minted_mask`] reads to know
-/// that no handle changed table while it counted. A minted tree's handle moves
-/// only through [`move_kernel`].
-static MOVES_IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
-static MOVES_DONE: AtomicU32 = AtomicU32::new(0);
-
-struct MovingGuard;
-
-impl MovingGuard {
-    fn enter() -> Self {
-        MOVES_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
-        MovingGuard
-    }
-}
-
-impl Drop for MovingGuard {
-    fn drop(&mut self) {
-        MOVES_DONE.fetch_add(1, Ordering::AcqRel);
-        MOVES_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// The minted trees some capability table holds a handle to, a bit per table
-/// index (`file_cap::tree_in`'s). Every slot counts, a revoked one too, until
-/// its table sweeps it. A move between two tables while the tables are read
-/// would hide a handle, so the count is repeated until none happened
-/// (`MOVES_*`); the caller holds `file_cap::mint_guard`, so no new handle
-/// is made meanwhile.
-pub fn held_minted_mask() -> u64 {
-    loop {
-        if MOVES_IN_FLIGHT.load(Ordering::Acquire) != 0 {
-            core::hint::spin_loop();
-            continue;
-        }
-        let done = MOVES_DONE.load(Ordering::Acquire);
-        let mut mask = 0u64;
-        for (_, table) in CAP_TABLES.made() {
-            let t = table.lock();
-            let _ = t
-                .handles_where(crate::cap::ty::FILE, |r, _, _| {
-                    if crate::file_cap::is_minted_resource(r) {
-                        mask |= 1 << (r - crate::file_cap::TREE_RESOURCE_BASE);
-                    }
-                    false
-                })
-                .count();
-        }
-        if MOVES_IN_FLIGHT.load(Ordering::Acquire) == 0 && MOVES_DONE.load(Ordering::Acquire) == done {
-            return mask;
-        }
-    }
-}
-
-/// Free the minted trees no handle names (`file_cap::reclaim_minted`), for a
-/// mint that found the region full. Under `file_cap::mint_guard`.
-pub fn reclaim_unheld_minted() -> usize {
-    crate::file_cap::reclaim_minted(held_minted_mask())
-}
-
 /// A move the KERNEL makes between two tasks' tables, not one a task asked
 /// for: no `TRANSFER` is needed on the entries, and the sender is not
 /// consumed when it is refused. The spawn hand-off lends a directory this
@@ -2283,7 +2224,6 @@ pub fn move_kernel(from_tid: u32, to_tid: u32, xs: &[CapXfer], out: &mut [CapHan
     if xs.len() > MSG_MAX_CAPS || out.len() < xs.len() {
         return Err(CapError::MissingPerms);
     }
-    let _moving = MovingGuard::enter();
     loop {
         let Some((from_idx, from_owner)) = slot_owner(from_tid) else { return Err(CapError::Stale) };
         let Some((to_idx, to_owner)) = slot_owner(to_tid) else { return Err(CapError::Stale) };

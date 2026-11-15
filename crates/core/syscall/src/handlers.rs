@@ -1520,16 +1520,13 @@ pub fn sys_subdir_typed(dir_raw: u64, name_ptr: u64, rights: u64) -> i64 {
     if held.is_some_and(|p| !p.contains(want)) {
         return errno_for_file_err(azos_caps::cap::CapError::MissingPerms);
     }
-    // From the interning of the path to the grant of the handle: a sweep of
-    // the region never frees an entry between the two.
-    let _mint = azos_caps::file_cap::mint_guard();
-    let resource = azos_caps::file_cap::mint_tree(&path[..n]).or_else(|| {
-        (azos_caps::cap_store::reclaim_unheld_minted() != 0).then(|| azos_caps::file_cap::mint_tree(&path[..n])).flatten()
-    });
-    let Some(resource) = resource else {
+    let Some(resource) = azos_caps::file_cap::mint_tree(&path[..n]) else {
         return Status::TableFull.to_syscall_ret();
     };
-    match azos_caps::cap_store::mint_subtree(tid, CapHandle::from_raw(dir_raw as u32), resource, want) {
+    let r = azos_caps::cap_store::mint_subtree(tid, CapHandle::from_raw(dir_raw as u32), resource, want);
+    // The new handle holds its own reference (or there is none): the mint's goes.
+    azos_caps::file_cap::tree_put(resource);
+    match r {
         Ok(h) => h.as_raw() as i64,
         Err(e) => errno_for_file_err(e),
     }
