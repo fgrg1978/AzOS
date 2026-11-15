@@ -33,6 +33,7 @@ description = "Host-side tests for signed application packages (crates/core/pkg)
 #   cargo test --offline --features update-canary-hash
 
 [features]
+version-newer-served-canary = ["azos_abi/version-newer-served-canary"]
 default = ["dev-key"]
 dev-key = ["azos_topology/dev-key"]
 pkg-verify-skip-canary = ["azos_pkg/pkg-verify-skip-canary"]

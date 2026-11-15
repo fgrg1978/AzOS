@@ -48,6 +48,7 @@ startup-dir-ignored-canary = []
 role-index-as-fd-canary = ["azos_abi/role-index-as-fd-canary"]
 # `Ring::adopt` reads the page header with `azos_abi::version::check`.
 version-major-ignored-canary = ["azos_abi/version-major-ignored-canary"]
+version-newer-served-canary = ["azos_abi/version-newer-served-canary"]
 version-exact-canary = ["azos_abi/version-exact-canary"]
 
 # Reproduce the kernel's release profile: overflow-checks is what turns a

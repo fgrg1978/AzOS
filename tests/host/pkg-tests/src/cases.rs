@@ -289,6 +289,25 @@ fn a_package_runs_only_where_its_manifest_says() {
     );
 }
 
+/// **A package of a newer ABI minor than the device serves is refused**; a
+/// device of a newer minor admits an older package.
+///
+/// **Canary** `version-newer-served-canary`: the newer package is admitted.
+#[test]
+fn a_newer_minor_package_is_refused() {
+    use azos_abi::version::Version;
+    let d = dev();
+    let newer = Version::new(azos_abi::ABI.major, azos_abi::ABI.minor + 1).to_word();
+    let mut s = Spec::acme();
+    s.abi = newer;
+    assert_eq!(install(&build(&s, &author()), &d), Err(Refusal::Abi { wanted: newer, have: azos_abi::ABI_VERSION }));
+    let bytes = build(&Spec::acme(), &author());
+    let mut topo = d.topology();
+    let v = verify(&bytes, &topo).expect("the package verifies");
+    let later = Device { abi: newer, ..device() };
+    assert!(admit(&v, v.pkg.rows, &mut topo, &later).is_ok(), "an older package on a newer minor");
+}
+
 /// **Canary** `pkg-epoch-canary`: a package signed against an epoch the
 /// device has already moved past is admitted.
 #[test]

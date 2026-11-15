@@ -424,7 +424,7 @@ pub fn vdso_abi_version() -> azos_abi::version::Version {
 /// program refuses to continue on: its calls would mean something else, or
 /// name what this kernel does not have.
 pub fn abi_matches() -> bool {
-    vdso_abi_version().serves(azos_abi::ABI).is_ok()
+    kernel_serves(vdso_abi_version())
 }
 
 /// The ELF note that names the ABI version this program was built against. The

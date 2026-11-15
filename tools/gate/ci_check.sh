@@ -14747,6 +14747,15 @@ host_job host_canary_row "fuzz: invoke replay unread fields canary" syscall-test
 # An op the handle's kind does not have answers `Unsupported` (a newer minor's
 # op on an older kernel); the canary answers `Invalid`.
 host_job host_canary_row "invoke: unknown op invalid canary" syscall-tests invoke-unknown-op-invalid-canary unknown_ops_answer_unsupported
+# The other selector spaces answer an unknown value `Unsupported` too: an unassigned
+# syscall number, a SYS_CAP_INFO query, a futex operation, an io_ring opcode.
+host_job host_canary_row "syscall: unknown number -1 canary" syscall-tests syscall-unknown-number-canary unknown_numbers_answer_unsupported
+host_job host_canary_row "cap info: unknown query invalid canary" syscall-tests cap-info-unknown-invalid-canary unknown_queries_answer_unsupported
+host_job host_canary_row "futex: unknown op invalid canary" syscall-tests futex-unknown-op-invalid-canary expected_is_the_low_32_bits_and_the_high_ones_are_the_operation
+host_job host_canary_row "io_ring: unknown opcode invalid canary" ipc-tests ioring-unknown-op-invalid-canary an_unimplemented_opcode_refuses_instead_of_reporting_success
+# A package of a newer ABI minor, and a program whose kernel is of an older one, are refused.
+host_job host_canary_row "pkg: newer minor package admitted canary" pkg-tests version-newer-served-canary a_newer_minor_package_is_refused
+host_job host_canary_row "libsys: older kernel serves canary" libsys-tests version-newer-served-canary the_kernel_must_serve_the_program
 host_job host_canary_row "invoke: descriptor unread fields canary" syscall-tests invoke-desc-unused-canary \
     a_descriptor_sets_none_of_the_fields_an_op_does_not_read
 host_job host_canary_row "ipc: a sent badge canary" syscall-tests ipc-send-badge-canary \
@@ -20778,12 +20787,14 @@ CPU 5 lacks hwcap bits"
     par "ktest cap generation canary (rv)" ktest_row "ktest cap generation canary (rv)" rv "" "cap_slot_restarts_past_its_last_generation" "canary=cap-gen-retire"
     par "ktest cap full record canary (rv)" ktest_row "ktest cap full record canary (rv)" rv "" "cap_table_full_refuses_with_a_record" "canary=cap-full-silent"
     par "ktest exec grant canary (rv)" ktest_row "ktest exec grant canary (rv)" rv "" "exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
+    par "ktest pre-freeze image at spawn (rv)" ktest_row "ktest pre-freeze image at spawn (rv)" rv "" "a_pre_freeze_image_is_refused_at_spawn"
     par "ktest unswitched block canary (arm)" ktest_row "ktest unswitched block canary (arm)" arm "" "unswitched_block_returns_running" "canary=unswitched-block-stays"
     par "ktest ttbr0 holders canary (arm)" ktest_row "ktest ttbr0 holders canary (arm)" arm "" "tlb_shootdown_cross_cpu" "canary=ttbr0-holders-self" "root_holders did not name exactly"
     par "ktest save gate redraw canary (arm)" ktest_row "ktest save gate redraw canary (arm)" arm "" "save_gate_stuck_top_lets_lower_run" "canary=save-gate-no-redraw"
     par "ktest cap generation canary (arm)" ktest_row "ktest cap generation canary (arm)" arm "" "cap_slot_restarts_past_its_last_generation" "canary=cap-gen-retire"
     par "ktest cap full record canary (arm)" ktest_row "ktest cap full record canary (arm)" arm "" "cap_table_full_refuses_with_a_record" "canary=cap-full-silent"
     par "ktest exec grant canary (arm)" ktest_row "ktest exec grant canary (arm)" arm "" "exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
+    par "ktest pre-freeze image at spawn (arm)" ktest_row "ktest pre-freeze image at spawn (arm)" arm "" "a_pre_freeze_image_is_refused_at_spawn"
     par "ktest pi boost racing wake canary (rv)" ktest_row "ktest pi boost racing wake canary (rv)" rv "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
     par "ktest pi boost racing wake canary (arm)" ktest_row "ktest pi boost racing wake canary (arm)" arm "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
     ktest_17cpu_row() { KTEST_SMP=17 ktest_row "$@"; }
@@ -22935,6 +22946,7 @@ CPU 5 lacks hwcap bits"
     par "ktest cap generation canary (x86)" x86_ktest_row "ktest cap generation canary (x86)" "" "cap_slot_restarts_past_its_last_generation" "canary=cap-gen-retire"
     par "ktest cap full record canary (x86)" x86_ktest_row "ktest cap full record canary (x86)" "" "cap_table_full_refuses_with_a_record" "canary=cap-full-silent"
     par "ktest exec grant canary (x86)" x86_ktest_row "ktest exec grant canary (x86)" "" "exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
+    par "ktest pre-freeze image at spawn (x86)" x86_ktest_row "ktest pre-freeze image at spawn (x86)" "" "a_pre_freeze_image_is_refused_at_spawn"
     par "ktest pi boost racing wake canary (x86)" x86_ktest_row "ktest pi boost racing wake canary (x86)" "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
     x86_ktest_17cpu_row() { KTEST_SMP=17 x86_ktest_row "$@"; }
     par "ktest 17 cpus (x86)" x86_ktest_17cpu_row "ktest 17 cpus (x86)" "" ""
