@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 936. Domains: 11.
+Options and choices: 938. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 899 | 248 | 37 | 0 |
-| robot | 932 | 286 | 4 | 32 |
-| industrial | 900 | 271 | 36 | 0 |
-| automotive | 899 | 271 | 37 | 0 |
-| firmware | 861 | 195 | 75 | 0 |
-| iot-hmi | 899 | 270 | 37 | 0 |
-| wearable | 861 | 207 | 75 | 0 |
-| gateway | 899 | 265 | 37 | 0 |
-| desktop | 899 | 281 | 37 | 0 |
-| server | 899 | 277 | 37 | 0 |
-| microvm | 899 | 232 | 37 | 0 |
+| generic | 901 | 248 | 37 | 0 |
+| robot | 934 | 286 | 4 | 32 |
+| industrial | 902 | 271 | 36 | 0 |
+| automotive | 901 | 271 | 37 | 0 |
+| firmware | 861 | 195 | 77 | 0 |
+| iot-hmi | 901 | 270 | 37 | 0 |
+| wearable | 861 | 207 | 77 | 0 |
+| gateway | 901 | 265 | 37 | 0 |
+| desktop | 901 | 281 | 37 | 0 |
+| server | 901 | 277 | 37 | 0 |
+| microvm | 901 | 232 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -1123,6 +1123,7 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `ADS1115_PIPELINE` | ADS1115 ADC: pipelined battery reading (no conversion polling) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `AZ_MODULES` | Native driver modules (.az) in ring-3 hosts | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `BOARD_IO` | Board I/O: sensors, PWM, motor PID loop, buzzer | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
 | `DRV_AHCI` | SATA disk over PCIe (native AHCI 1.3 host) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `DRV_BUZZER_PLACEMENT_KERNEL` | kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1130,6 +1131,7 @@ On by default in exactly one domain, available in others:
 | `DRV_E1000E` | Intel e1000e Ethernet (82574L, I217/I218/I219) over PCIe | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `DRV_IGC` | Intel I225/I226 2.5 GbE Ethernet (igc) over PCIe | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `DRV_INA219_PLACEMENT_KERNEL` | kernel | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `DRV_INA219_PLACEMENT_MODULE` | module (INA219.AZ in ring 3) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `DRV_INA219_PLACEMENT_RING3` | ring3 | ○ | ● | ● | ● | ○ | ● | ● | ○ | ○ | ○ | ○ |
 | `DRV_NVME` | NVMe SSD over PCIe (native driver, admin + an I/O queue pair per CPU) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `DRV_PCI` | PCI bus: ECAM enumeration, MSI-X, virtio-pci transport | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
