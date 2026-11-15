@@ -18,7 +18,7 @@ crates/core/chaos	346	56	34	5	275
 crates/core/common	1514	325	162	54	357
 crates/core/config	1022	235	108	78	412
 crates/core/crypto	4298	713	426	223	317
-crates/core/decision	4702	752	219	419	296
+crates/core/decision	4810	773	219	419	293
 crates/core/devif	7046	1836	1032	92	420
 crates/core/energy	4423	911	396	78	313
 crates/core/ext-api	131	58	13	2	557
@@ -45,10 +45,10 @@ crates/core/records	320	50	29	13	288
 crates/core/recovery	2706	283	131	315	269
 crates/core/rings	3223	550	321	167	322
 crates/core/sched	44861	10212	1725	4937	376
-crates/core/seclog	2825	357	147	55	198
+crates/core/seclog	2929	379	155	55	201
 crates/core/stdrt	2713	350	201	120	247
 crates/core/sync	9417	2145	721	501	358
-crates/core/syscall	31179	5298	1791	2290	301
+crates/core/syscall	31194	5302	1791	2290	301
 crates/core/topology	18247	3737	493	1409	309
 crates/core/trace	2443	326	89	64	196
 crates/core/wcet-macro	239	9	41	42	385
@@ -113,7 +113,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	17731	3789	336	2255	360
 crates/net/tftp	878	197	73	113	436
-kernel	76588	8099	4057	8390	268
+kernel	76602	8100	4057	8392	268
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8540	1447	90	816	276
 userspace/bench/vssrv	45	3	16	2	467

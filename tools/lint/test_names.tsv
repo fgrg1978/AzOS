@@ -174,7 +174,7 @@ tests/host/decisions-tests/src/compact.rs	2
 tests/host/decisions-tests/src/compat.rs	4
 tests/host/decisions-tests/src/lib.rs	32
 tests/host/decisions-tests/src/receipt.rs	6
-tests/host/decisions-tests/src/seclog.rs	14
+tests/host/decisions-tests/src/seclog.rs	18
 tests/host/devif-tests/tests/block_request.rs	4
 tests/host/devif-tests/tests/buzzer.rs	4
 tests/host/devif-tests/tests/call_slot.rs	12
