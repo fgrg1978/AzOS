@@ -7,6 +7,9 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
+# Host canary (tests/host/drivers-tests, which pulls kit_dma.rs): a buffer
+# handed out again keeps the bytes its last holder left.
+kit-dma-no-zero-canary = []
 # Canary: the block device stays polled (its waiters spin) even
 # where the kernel wires its interrupt line.
 blk-poll-canary = []
