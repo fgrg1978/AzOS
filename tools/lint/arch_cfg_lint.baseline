@@ -47,10 +47,10 @@
 7	crates/core/irq/src/chip/mod.rs
 1	crates/core/irq/src/lib.rs
 14	crates/core/irq/src/user_irq.rs
-3	crates/core/libsys/src/caps.rs
+2	crates/core/libsys/src/caps.rs
 4	crates/core/libsys/src/device.rs
-12	crates/core/libsys/src/domain.rs
-67	crates/core/libsys/src/lib.rs
+13	crates/core/libsys/src/domain.rs
+68	crates/core/libsys/src/lib.rs
 3	crates/core/limits/src/nospec.rs
 2	crates/core/linux-abi/src/lib.rs
 3	crates/core/lx-loader/src/lib.rs
@@ -63,8 +63,8 @@
 4	crates/core/sched/src/foreign.rs
 9	crates/core/sched/src/fp.rs
 2	crates/core/sched/src/pac.rs
-17	crates/core/sched/src/process.rs
-15	crates/core/sched/src/scheduler/lifecycle.rs
+10	crates/core/sched/src/process.rs
+1	crates/core/sched/src/scheduler/lifecycle.rs
 2	crates/core/sched/src/scheduler/mod.rs
 7	crates/core/sched/src/smp.rs
 5	crates/core/sched/src/swcensus.rs
@@ -102,7 +102,7 @@
 2	kernel/src/boot/percpu.rs
 3	kernel/src/boot/ps2_irq.rs
 12	kernel/src/boot/rtc.rs
-1	kernel/src/boot/sched.rs
+1	kernel/src/boot/sched/ktests/mod.rs
 1	kernel/src/boot/sched_init.rs
 38	kernel/src/boot/seams.rs
 4	kernel/src/boot/security.rs
