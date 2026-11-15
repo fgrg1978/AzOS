@@ -70,27 +70,27 @@ Options and choices: 920. Domains: 11.
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 874 | 245 | 46 | 0 |
-| robot | 916 | 281 | 4 | 41 |
-| industrial | 875 | 264 | 45 | 0 |
-| automotive | 874 | 267 | 46 | 0 |
-| firmware | 844 | 195 | 76 | 0 |
-| iot-hmi | 874 | 266 | 46 | 0 |
-| wearable | 844 | 206 | 76 | 0 |
-| gateway | 874 | 261 | 46 | 0 |
-| desktop | 874 | 276 | 46 | 0 |
-| server | 874 | 272 | 46 | 0 |
-| microvm | 874 | 229 | 46 | 0 |
+| generic | 883 | 245 | 37 | 0 |
+| robot | 916 | 281 | 4 | 32 |
+| industrial | 884 | 264 | 36 | 0 |
+| automotive | 883 | 267 | 37 | 0 |
+| firmware | 849 | 195 | 71 | 0 |
+| iot-hmi | 883 | 266 | 37 | 0 |
+| wearable | 849 | 206 | 71 | 0 |
+| gateway | 883 | 261 | 37 | 0 |
+| desktop | 883 | 276 | 37 | 0 |
+| server | 883 | 272 | 37 | 0 |
+| microvm | 883 | 229 | 37 | 0 |
 
 ### Domain-specific features
 
 Available in exactly one domain:
 
-- robot (41): `EFFECT_FRESHNESS`, `EFFECT_IRREVERSIBLE_DURABLE`, `EFFECT_LEASES`, `EFFECT_SPECULATION`, `EFFECT_WRITE_AHEAD`, `ESTOP_DEADMAN_CONTAIN`, `ESTOP_DEADMAN_LATCH`, `ESTOP_DEADMAN_OFF`, `ESTOP_INGRESS`, `ESTOP_INGRESS_ETH`, `ESTOP_INGRESS_RELEASE`, `ESTOP_INGRESS_UART`, `ESTOP_INGRESS_UDP`, `ESTOP_LEGACY_UART`, `EXT_ROBOT`, `FLIGHT_TOOL_DRIVETRAIN`, `FRAME_POOL_BACKPRESSURE`, `FRAME_POOL_OVERWRITE_OLDEST`, `GEOFENCE`, `LINK_PROVISIONING_ENFORCED`, `MOTOR_COMMANDER_EXIT_STOP`, `PCI_SOC_HOST`, `RC_FAILSAFE_ESTOP`, `RC_INPUT`, `ROBOT_ACKERMANN`, `ROBOT_DRONE`, `ROBOT_HUMANOID`, `ROBOT_NONE`, `ROBOT_WHEELED`, `SOC_FRAMEWORKS`, `SOC_JH7110`, `SOC_K1`, `TOPOLOGY_DRIVETRAIN`, `USB_UVC`, `USERSPACE_BEHAVIOR`, `USERSPACE_COMPCLI`, `USERSPACE_FLIGHT`, `USERSPACE_REFLEX`, choice Dead-man: what silence of the operator does, choice FRAME_POOL_POLICY, choice Robot type
+- robot (32): `ESTOP_DEADMAN_CONTAIN`, `ESTOP_DEADMAN_LATCH`, `ESTOP_DEADMAN_OFF`, `ESTOP_INGRESS`, `ESTOP_INGRESS_ETH`, `ESTOP_INGRESS_RELEASE`, `ESTOP_INGRESS_UART`, `ESTOP_INGRESS_UDP`, `ESTOP_LEGACY_UART`, `EXT_ROBOT`, `FLIGHT_TOOL_DRIVETRAIN`, `FRAME_POOL_BACKPRESSURE`, `FRAME_POOL_OVERWRITE_OLDEST`, `GEOFENCE`, `LINK_PROVISIONING_ENFORCED`, `MOTOR_COMMANDER_EXIT_STOP`, `RC_FAILSAFE_ESTOP`, `RC_INPUT`, `ROBOT_ACKERMANN`, `ROBOT_DRONE`, `ROBOT_HUMANOID`, `ROBOT_NONE`, `ROBOT_WHEELED`, `TOPOLOGY_DRIVETRAIN`, `USB_UVC`, `USERSPACE_BEHAVIOR`, `USERSPACE_COMPCLI`, `USERSPACE_FLIGHT`, `USERSPACE_REFLEX`, choice Dead-man: what silence of the operator does, choice FRAME_POOL_POLICY, choice Robot type
 
 On by default in exactly one domain, available in others:
 
-- robot (1): `KILL_SWITCH`
+- robot (3): `EFFECT_IRREVERSIBLE_DURABLE`, `EFFECT_WRITE_AHEAD`, `KILL_SWITCH`
 - iot-hmi (2): `DRV_DISPLAY_RAMFB`, `FB_GENERIC`
 - wearable (1): `USERSPACE_MEMPRESS`
 - gateway (3): `FIREWALL_INBOUND_DROP`, `NET_IP_FORWARD`, `NET_NAT`
@@ -600,9 +600,9 @@ On by default in exactly one domain, available in others:
 | `BOARD_VF2` | StarFive VisionFive 2 (JH7110, RISC-V) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `CPU_HOTPLUG` | CPU hotplug: take a CPU offline and bring it back at run time | ● | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ● | ○ |
 | `CPU_IDLE_POWERDOWN` | Non-retentive CPU idle states (power-down) with a resume entry | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ● | ○ |
-| `SOC_FRAMEWORKS` | SoC resource frameworks: clocks, resets, regulators, power domains from the device tree | — | ○ | — | — | — | — | — | — | — | — | — |
-| `SOC_JH7110` | StarFive JH7110 providers: clock and reset controllers, power management unit, pad controllers | — | ○ | — | — | — | — | — | — | — | — | — |
-| `SOC_K1` | SpacemiT K1 providers: CPU cluster clocks with their PLL tree | — | ○ | — | — | — | — | — | — | — | — | — |
+| `SOC_FRAMEWORKS` | SoC resource frameworks: clocks, resets, regulators, power domains from the device tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `SOC_JH7110` | StarFive JH7110 providers: clock and reset controllers, power management unit, pad controllers | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `SOC_K1` | SpacemiT K1 providers: CPU cluster clocks with their PLL tree | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `SYSTEM_SUSPEND` | System suspend to RAM | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ● | ○ | ○ |
 | choice | Target board | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU | ● QEMU |
 
@@ -814,6 +814,18 @@ On by default in exactly one domain, available in others:
 | `DECISION_REFUSALS_DURABLE` | Explainable decision records: durable receipt of every refusal | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `DECISION_SLACK` | Explainable decision records: the slack of a refusal | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RECEIPT_PROVENANCE` | Decision receipts: who held the authority, which row signed, which writer | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
+## config/kernel/Kconfig.effects
+
+### Effect gate and receipts
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `EFFECT_FRESHNESS` | Freshness at actuation: refuse an effect that cites a stale or reset sensor's sample | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_IRREVERSIBLE_DURABLE` | Durable record before an irreversible effect (unlink, truncate, replace, snapshot drop, OTA switch) | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_LEASES` | Effect leases: a non-Safe effect falls back to a Safe op when its holder stops renewing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_SPECULATION` | Speculative effects: ask the gate first, hold a chain, commit or abort | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_WRITE_AHEAD` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/kernel/Kconfig.energy
 
@@ -1117,7 +1129,7 @@ On by default in exactly one domain, available in others:
 | `GPIO_SOFT_EXPANDER` | GPIO: a soft 16-line expander as a second controller (test) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `HWBUS_AUTOBIND_AUTO` | Auto: bind every device a driver table matches | ● | ○ | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● |
 | `HWBUS_AUTOBIND_TOPOLOGY` | Topology only: bind what the signed topology admits | ○ | ● | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ |
-| `PCI_SOC_HOST` | SoC PCIe host controllers: JH7110 (PLDA) and BCM2712 (brcmstb) | — | ○ | — | — | — | — | — | — | — | — | — |
+| `PCI_SOC_HOST` | SoC PCIe host controllers: JH7110 (PLDA) and BCM2712 (brcmstb) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `RPI_FIRMWARE` | Raspberry Pi VideoCore firmware mailbox (power domains, and thermal) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `WDT_BCM2835_PM` | Raspberry Pi PM block: hardware watchdog, reboot and power-off (BCM2835/6/7) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `WDT_BCM2835_PM_ARM` | Raspberry Pi PM block: arm it as the hardware watchdog | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1323,11 +1335,6 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `EFFECT_FRESHNESS` | Freshness at actuation: refuse an effect that cites a stale or reset sensor's sample | — | ○ | — | — | — | — | — | — | — | — | — |
-| `EFFECT_IRREVERSIBLE_DURABLE` | Durable record before an irreversible effect (unlink, truncate, replace, snapshot drop, OTA switch) | — | ● | — | — | — | — | — | — | — | — | — |
-| `EFFECT_LEASES` | Effect leases: a non-Safe effect falls back to a Safe op when its holder stops renewing | — | ○ | — | — | — | — | — | — | — | — | — |
-| `EFFECT_SPECULATION` | Speculative effects: ask the gate first, hold a chain, commit or abort | — | ○ | — | — | — | — | — | — | — | — | — |
-| `EFFECT_WRITE_AHEAD` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel | — | ● | — | — | — | — | — | — | — | — | — |
 | `MOTOR_COMMANDER_EXIT_STOP` | A dead motor commander's wheels go to a safe stop | — | ● | — | — | — | — | — | — | — | — | — |
 
 ## config/subsys/Kconfig.rpc
