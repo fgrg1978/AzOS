@@ -180,7 +180,8 @@ size-update: size-kernel
 # tools/lint/size_budget.tsv): each ISA's kernel as `make x86_64` / `make
 # aarch64` builds it from config/defconfigs/microvm-sbc-<isa>-dev+qemu.config,
 # with the image table of that configuration, into target dirs of their own.
-# `make size-update-microvm REASON=".."` moves both lines.
+# `make size-update-microvm REASON=".."` moves both lines. Each microvm sub-make has an SDK directory of its
+# own: its ring-3 allocator knobs differ from the generic cell's, and one shared SDK would flip its key.
 SIZE_MV_DIR := $(AZOS_OUT)/target/size-microvm
 SIZE_MV_ELF_x86_64  := $(SIZE_MV_DIR)/x86_64/$(X86_64_TARGET)/release/kernel
 SIZE_MV_ELF_aarch64 := $(SIZE_MV_DIR)/aarch64/$(AARCH64_TARGET)/release/kernel
@@ -197,12 +198,14 @@ size-kernel-microvm:
 	KCONFIG_CONFIG="$(OUT_BUILD)/size-x86_64-microvm.config" $(MAKE) --no-print-directory x86_64 \
 	    X86_64_DEFCONFIG=config/defconfigs/microvm-sbc-x86_64-dev+qemu.config \
 	    X86_64_KCONFIG=$(OUT_BUILD)/size-x86_64-microvm.config X86_64_TARGET_DIR=$(SIZE_MV_DIR)/x86_64 \
-	    X86_64_IMG=$(OUT_BUILD)/size-kernel-x86_64-microvm.elf
+	    X86_64_IMG=$(OUT_BUILD)/size-kernel-x86_64-microvm.elf \
+	    SDK_DIR_x86_64=$(AZOS_OUT)/sdk/x86_64-microvm
 	KCONFIG_CONFIG="$(OUT_BUILD)/size-aarch64-microvm.config" $(MAKE) --no-print-directory aarch64 \
 	    AARCH64_DEFCONFIG=config/defconfigs/microvm-sbc-aarch64-dev+qemu.config \
 	    AARCH64_KCONFIG=$(OUT_BUILD)/size-aarch64-microvm.config AARCH64_USER_KCONFIG=$(OUT_BUILD)/size-aarch64-microvm.config \
 	    AARCH64_KTARGET_ENV='CARGO_TARGET_DIR=$(SIZE_MV_DIR)/aarch64' AARCH64_ELF=$(SIZE_MV_ELF_aarch64) \
-	    AARCH64_IMG=$(OUT_BUILD)/size-kernel-aarch64-microvm.img
+	    AARCH64_IMG=$(OUT_BUILD)/size-kernel-aarch64-microvm.img \
+	    SDK_DIR_aarch64=$(AZOS_OUT)/sdk/aarch64-microvm
 
 size-check-microvm: size-kernel-microvm
 	@$(PYTHON) tools/lint/size_budget.py $(SIZE_MV_LABELS)
