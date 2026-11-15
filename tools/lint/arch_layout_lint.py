@@ -76,8 +76,6 @@ ALLOW_MISSING = {
         "the timer is the CLINT/ACLINT in irq/clint.rs",
     ("arch", "aarch64", "trap"):
         "the TrapFrame lives in kernel/src/entry/aarch64/mod.rs",
-    ("arch", "x86_64", "api_impl"):
-        "the Cpu, Interrupts and Mmu impls are inline in lib.rs",
     ("arch", "x86_64", "cache"):
         "x86 DMA is cache-coherent: no maintenance operations to host",
     ("entry", "x86_64", "board_map"):

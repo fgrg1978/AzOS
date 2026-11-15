@@ -1095,5 +1095,5 @@ Source: `arch/api/src/lib.rs`,
 `arch/riscv/src/api_impl.rs`,
 `arch/riscv/src/tlb.rs`,
 `arch/aarch64/src/api_impl.rs`,
-`arch/x86_64/src/lib.rs`,
+`arch/x86_64/src/api_impl.rs`,
 `arch/x86_64/src/tlb.rs`, `config/arch/Kconfig.isa`.

@@ -252,7 +252,7 @@ the CPU may raise a TLB conflict abort.
 
 Source: `arch/api/src/lib.rs`, `arch/aarch64/src/cpu/features.rs`,
 `arch/aarch64/src/api_impl.rs`, `arch/riscv/src/api_impl.rs`,
-`arch/x86_64/src/lib.rs`, `crates/core/mm/src/vmm.rs`,
+`arch/x86_64/src/api_impl.rs`, `crates/core/mm/src/vmm.rs`,
 `kernel/src/entry/aarch64/smp.rs`.
 
 ## 7. Limits

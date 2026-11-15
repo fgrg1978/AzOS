@@ -360,7 +360,7 @@ mod cpu;
 #[path = "../../../../arch/x86_64/src/trap/mod.rs"]
 mod trap;
 /// The x86_64 singleton type, which `trap::iomap` implements `IoPorts` for
-/// (`arch/x86_64/src/lib.rs` is not included here).
+/// (`arch/x86_64/src/api_impl.rs` is not included here).
 struct X86_64;
 #[allow(dead_code)]
 #[path = "../../../../arch/x86_64/src/ext/mod.rs"]

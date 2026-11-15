@@ -51,7 +51,7 @@ ARCH_TABLES = (
 )
 # The trait's declaration and the ISAs' definitions of the word builders.
 DEFINES = ("arch/api/src/lib.rs", "arch/aarch64/src/api_impl.rs", "arch/riscv*/src/api_impl.rs",
-           "arch/aarch64/src/mmu/mod.rs", "arch/x86_64/src/lib.rs", "arch/x86_64/src/mmu.rs")
+           "arch/aarch64/src/mmu/mod.rs", "arch/x86_64/src/api_impl.rs", "arch/x86_64/src/mmu.rs")
 SCAN_ROOTS = ("crates", "kernel", "arch", "userspace")
 SKIP_DIRS = {"target", "build", ".git", "third_party", "tests"}
 MIN_SCANNED = 3
