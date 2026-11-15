@@ -448,6 +448,24 @@ impl Entry {
 }
 
 /// `a` arrived before `b` (wrapping order).
+fn outcome_of(status: HwStatus) -> Outcome {
+    match status {
+        HwStatus::Ok => Outcome::Ok,
+        HwStatus::Unsupported => Outcome::Unsupported,
+        HwStatus::Io | HwStatus::Timeout => Outcome::Io,
+        HwStatus::Reset => Outcome::Reset,
+    }
+}
+
+fn hw_op(kind: Kind) -> HwOp {
+    match kind {
+        Kind::Read => HwOp::Read,
+        Kind::Write => HwOp::Write,
+        Kind::Discard => HwOp::Discard,
+        Kind::Flush | Kind::PreFlush { .. } => HwOp::Flush,
+    }
+}
+
 fn older(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
 }
@@ -644,8 +662,23 @@ impl ReqQueue {
     /// Put `req` in a slot of `hart`'s queue. With no free slot: sleep for one
     /// (`block`, the caller holds no ticket) or answer [`Failure::Full`].
     fn enqueue<H: HwQueue + ?Sized>(&self, hw: &H, hart: usize, req: &BlockRequest, buf: *mut u8, plug: u32, block: bool) -> Result<Ticket, Failure> {
+        let due_ns = self.admit(&hw.caps(), req, buf)?;
+        loop {
+            match self.place(hart, req, buf, plug, due_ns) {
+                Ok(t) => return Ok(t),
+                // Full: the slots are held by submitters who have not collected.
+                Err(_) if !block => return Err(Failure::Full),
+                Err(seen) => {
+                    self.pump(hw);
+                    self.space.sleep(SPACE_SLICE_NS, || self.space_epoch.load(Ordering::SeqCst) != seen);
+                }
+            }
+        }
+    }
+
+    /// What `caps` lets through; the request's due time on the clock.
+    fn admit(&self, caps: &HwCaps, req: &BlockRequest, buf: *mut u8) -> Result<u64, Failure> {
         req.check().map_err(Failure::Refused)?;
-        let caps = hw.caps();
         if req.mem != 0 {
             return Err(Failure::Refused(outcome::UNSUPPORTED));
         }
@@ -667,48 +700,42 @@ impl ReqQueue {
         if req.count != 0 && req.sector.checked_add(req.count as u64).map_or(true, |end| end > caps.sectors) {
             return Err(Failure::Refused(outcome::BAD_ARGUMENT));
         }
-        let due_ns = if req.deadline_ns == 0 { u64::MAX } else { now_ns().saturating_add(req.deadline_ns) };
-        loop {
-            let seen = self.space_epoch.load(Ordering::SeqCst);
-            // Asked again after every sleep: a durable record may have come
-            // to wait meanwhile.
-            let rt = self.is_rt();
-            // Free slots an ordinary request leaves for the real-time class.
-            let keep = if self.sched == Sched::RtDeadline && !rt { RT_RESERVE } else { 0 };
-            {
-                let mut q = self.harts[hart].lock();
-                let (mut free, mut first) = (0usize, None);
-                for (i, e) in q.iter().enumerate() {
-                    if e.st == St::Free {
-                        free += 1;
-                        first.get_or_insert(i);
-                    }
-                }
-                if let Some(idx) = first.filter(|_| free > keep) {
-                    let gen = self.gen.fetch_add(1, Ordering::Relaxed);
-                    q[idx] = Entry {
-                        st: St::Queued,
-                        gen,
-                        seq: self.seq.fetch_add(1, Ordering::Relaxed),
-                        due_ns,
-                        plug,
-                        preflushed: false,
-                        rt,
-                        out: Outcome::Ok,
-                        req: *req,
-                        buf: BufPtr(buf),
-                    };
-                    self.used[hart].fetch_add(1, Ordering::Release);
-                    return Ok(Ticket { hart: hart as u8, idx: idx as u8, gen });
-                }
+        Ok(if req.deadline_ns == 0 { u64::MAX } else { now_ns().saturating_add(req.deadline_ns) })
+    }
+
+    /// One try at a slot of `hart`'s queue; `Err` carries the `space_epoch`
+    /// seen before the try, for the sleep when every slot is taken.
+    fn place(&self, hart: usize, req: &BlockRequest, buf: *mut u8, plug: u32, due_ns: u64) -> Result<Ticket, u32> {
+        let seen = self.space_epoch.load(Ordering::SeqCst);
+        // Asked again after every sleep: a durable record may have come
+        // to wait meanwhile.
+        let rt = self.is_rt();
+        // Free slots an ordinary request leaves for the real-time class.
+        let keep = if self.sched == Sched::RtDeadline && !rt { RT_RESERVE } else { 0 };
+        let mut q = self.harts[hart].lock();
+        let (mut free, mut first) = (0usize, None);
+        for (i, e) in q.iter().enumerate() {
+            if e.st == St::Free {
+                free += 1;
+                first.get_or_insert(i);
             }
-            // Full: the slots are held by submitters who have not collected.
-            if !block {
-                return Err(Failure::Full);
-            }
-            self.pump(hw);
-            self.space.sleep(SPACE_SLICE_NS, || self.space_epoch.load(Ordering::SeqCst) != seen);
         }
+        let Some(idx) = first.filter(|_| free > keep) else { return Err(seen) };
+        let gen = self.gen.fetch_add(1, Ordering::Relaxed);
+        q[idx] = Entry {
+            st: St::Queued,
+            gen,
+            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            due_ns,
+            plug,
+            preflushed: false,
+            rt,
+            out: Outcome::Ok,
+            req: *req,
+            buf: BufPtr(buf),
+        };
+        self.used[hart].fetch_add(1, Ordering::Release);
+        Ok(Ticket { hart: hart as u8, idx: idx as u8, gen })
     }
 
     /// Release the requests plug `token` holds back on `hart`.
@@ -823,22 +850,12 @@ impl ReqQueue {
     }
 
     fn complete<H: HwQueue + ?Sized>(&self, hw: &H, tag: u8, g: Group, status: HwStatus) {
-        let out = match status {
-            HwStatus::Ok => Outcome::Ok,
-            HwStatus::Unsupported => Outcome::Unsupported,
-            HwStatus::Io | HwStatus::Timeout => Outcome::Io,
-            HwStatus::Reset => Outcome::Reset,
-        };
         match g.kind {
             Kind::Read if status == HwStatus::Ok => {
                 let mut off = 0usize;
                 for m in &g.m[..g.n as usize] {
-                    let Some((count, buf)) = self.member(m) else { continue };
-                    let len = count as usize * SECTOR;
-                    // SAFETY: the member's submitter waits for this request
-                    // (`BufPtr`), and `submit` checked the buffer is `count *
-                    // 512` bytes.
-                    let dst = unsafe { core::slice::from_raw_parts_mut(buf.0, len) };
+                    let Some(dst) = self.read_dst(m) else { continue };
+                    let len = dst.len();
                     hw.copy_out(tag, off, dst);
                     off += len;
                 }
@@ -847,18 +864,11 @@ impl ReqQueue {
             }
             Kind::PreFlush { before } => {
                 hw.release(tag);
-                self.preflush_busy.store(false, Ordering::SeqCst);
-                // A device that has nothing to flush (`Unsupported`) has
-                // nothing to order either.
-                self.cover(before, match status {
-                    HwStatus::Io | HwStatus::Timeout => Outcome::Io,
-                    HwStatus::Reset => Outcome::Reset,
-                    HwStatus::Ok | HwStatus::Unsupported => Outcome::Ok,
-                });
+                self.preflush_over(before, status);
             }
             _ => {
                 hw.release(tag);
-                self.finish(&g, out);
+                self.finish(&g, outcome_of(status));
             }
         }
         if status == HwStatus::Timeout {
@@ -866,6 +876,27 @@ impl ReqQueue {
             let ms = waited.saturating_mul(1000) / azos_time::TIMER_FREQ.max(1);
             report(TimeoutAction::Failed, g.lba, ms);
         }
+    }
+
+    /// Where a live read member's sectors go.
+    fn read_dst(&self, m: &Member) -> Option<&mut [u8]> {
+        let (count, buf) = self.member(m)?;
+        // SAFETY: the member's submitter waits for this request
+        // (`BufPtr`), and `submit` checked the buffer is `count * 512`
+        // bytes.
+        Some(unsafe { core::slice::from_raw_parts_mut(buf.0, count as usize * SECTOR) })
+    }
+
+    /// The pre-flush ended with `status`.
+    fn preflush_over(&self, before: u32, status: HwStatus) {
+        self.preflush_busy.store(false, Ordering::SeqCst);
+        // A device that has nothing to flush (`Unsupported`) has
+        // nothing to order either.
+        self.cover(before, match status {
+            HwStatus::Io | HwStatus::Timeout => Outcome::Io,
+            HwStatus::Reset => Outcome::Reset,
+            HwStatus::Ok | HwStatus::Unsupported => Outcome::Ok,
+        });
     }
 
     /// Sector count and buffer of a live member.
@@ -919,26 +950,11 @@ impl ReqQueue {
         let caps = hw.caps();
         loop {
             let Pick::Group(mut g) = self.pick(&caps) else { return };
-            let tag = match if self.broken.load(Ordering::SeqCst) { Claim::Dead } else { hw.claim() } {
-                Claim::Tag(t) if (t as usize) < HW_TAGS_MAX => t,
-                Claim::Tag(_) => {
-                    // A device offering more tags than the layer tracks
-                    // breaks the `HwQueue` contract; nothing can be started
-                    // on it.
-                    self.fail(&g, Outcome::Io);
-                    continue;
-                }
-                Claim::Busy => {
-                    self.give_back(&g);
-                    return;
-                }
-                Claim::Dead => {
-                    self.fail(&g, Outcome::Io);
-                    if !self.offline.swap(true, Ordering::SeqCst) {
-                        report(TimeoutAction::Offline, g.lba, 0);
-                    }
-                    continue;
-                }
+            let claim = if self.broken.load(Ordering::SeqCst) { Claim::Dead } else { hw.claim() };
+            let tag = match self.tag_of(&g, claim) {
+                Ok(tag) => tag,
+                Err(true) => continue,
+                Err(false) => return,
             };
             g.started = azos_time::now();
             self.inflight.lock()[tag as usize] = Some(g);
@@ -951,6 +967,32 @@ impl ReqQueue {
                     return;
                 }
                 self.fail(&g, Outcome::Io);
+            }
+        }
+    }
+
+    /// The tag `claim` gives `g`; `Err(true)`: `g` is over, pick the next;
+    /// `Err(false)`: `g` is back in the queue, the device cannot take more.
+    fn tag_of(&self, g: &Group, claim: Claim) -> Result<u8, bool> {
+        match claim {
+            Claim::Tag(t) if (t as usize) < HW_TAGS_MAX => Ok(t),
+            Claim::Tag(_) => {
+                // A device offering more tags than the layer tracks
+                // breaks the `HwQueue` contract; nothing can be started
+                // on it.
+                self.fail(g, Outcome::Io);
+                Err(true)
+            }
+            Claim::Busy => {
+                self.give_back(g);
+                Err(false)
+            }
+            Claim::Dead => {
+                self.fail(g, Outcome::Io);
+                if !self.offline.swap(true, Ordering::SeqCst) {
+                    report(TimeoutAction::Offline, g.lba, 0);
+                }
+                Err(true)
             }
         }
     }
@@ -980,18 +1022,19 @@ impl ReqQueue {
     }
 
     fn start<H: HwQueue + ?Sized>(&self, hw: &H, tag: u8, g: &Group) -> bool {
-        let op = match g.kind {
-            Kind::Read => HwOp::Read,
-            Kind::Write => HwOp::Write,
-            Kind::Discard => HwOp::Discard,
-            Kind::Flush | Kind::PreFlush { .. } => HwOp::Flush,
-        };
         let empty: &[u8] = &[];
         let mut segs = [empty; MERGE_MAX];
+        let Some(n) = self.segments(g, &mut segs) else { return false };
+        let cmd = HwCmd { op: hw_op(g.kind), lba: g.lba, sectors: g.sectors, fua: g.fua, segs: &segs[..n] };
+        hw.start(tag, &cmd).is_ok()
+    }
+
+    /// The buffers of a write group, in order; `None` if a member is gone.
+    fn segments<'a>(&self, g: &Group, segs: &mut [&'a [u8]; MERGE_MAX]) -> Option<usize> {
         let mut n = 0;
         if g.kind == Kind::Write {
             for m in &g.m[..g.n as usize] {
-                let Some((count, buf)) = self.member(m) else { return false };
+                let (count, buf) = self.member(m)?;
                 // SAFETY: the submitter waits for this request (`BufPtr`); the
                 // buffer holds `count * 512` bytes (checked at submit) and a
                 // write's is not modified while the request is queued.
@@ -999,8 +1042,7 @@ impl ReqQueue {
                 n += 1;
             }
         }
-        let cmd = HwCmd { op, lba: g.lba, sectors: g.sectors, fua: g.fua, segs: &segs[..n] };
-        hw.start(tag, &cmd).is_ok()
+        Some(n)
     }
 
     /// Where a queued request stands in the scheduler's order: smaller goes
