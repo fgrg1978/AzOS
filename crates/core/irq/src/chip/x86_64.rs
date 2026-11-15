@@ -39,7 +39,7 @@ impl crate::IrqChip for Apic {
     /// Every GSI may be asked for: the route answers for it
     /// ([`route_user`](crate::IrqChip::route_user) refuses a GSI the IOAPIC
     /// lacks and one the kernel took for itself, and the bind then answers
-    /// `-ENODEV`, as captest's absent line expects on this ISA).
+    /// `NoDevice`, as captest's absent line expects on this ISA).
     #[inline(always)]
     fn bindable(&self, _line: u32) -> bool {
         true
