@@ -25,7 +25,7 @@
 # COMPILE_ONLY=1 (n0, n1): the cheap form. The kernel cells are type-checked in the
 # `validate` profile (incremental, 16 codegen units) and the host suites are built in it;
 # the size budget still builds the one full release kernel, and the lints run. AZOS_SHARED_TARGET
-# and AZOS_SCCACHE (tools/gate/validate_env.sh) apply to those type-checks.
+# (tools/gate/validate_env.sh) applies to those type-checks.
 # n0 and n1 queue for a host-wide build slot (tools/dev/buildq; BUILDQ=0 skips it).
 # GATE_FAILFAST=1 stops at the first red step; the size budget runs right after the cells.
 # GATE_DRY=1 prints what would run and runs nothing.
@@ -44,13 +44,24 @@ cprofile=release; [ "$compile_only" = 1 ] && cprofile=validate
 # Outputs live under $AZOS_OUT (tools/lib/out_dir.py), never in the checkout.
 AZOS_OUT="${AZOS_OUT:-$(python3 tools/lib/out_dir.py)}"; export AZOS_OUT
 export TOPOLOGY_PUBKEY_PATH="${TOPOLOGY_PUBKEY_PATH:-$PWD/tools/keys/test_pub.bin}"
+. tools/lib/rustc_cache.sh
+rustc_cache_setup
+
+# seed_config <defconfig> <out>: the expanded defconfig, rewritten only when its
+# bytes change. Build scripts (azos_limits) watch it by mtime, and a fresh copy
+# of the same bytes would rebuild every crate above them on every run.
+seed_config() {
+    cp "$1" "$2.new" && KCONFIG_CONFIG="$2.new" python3 -m olddefconfig >/dev/null 2>&1 || return 1
+    rm -f "$2.new.old"
+    if cmp -s "$2.new" "$2"; then rm -f "$2.new"; else mv -f "$2.new" "$2"; fi
+}
 
 # Host suites build azos_limits from a config: a clean checkout has none, and must
 # not fail for that.
 if [ -z "${KCONFIG_CONFIG:-}" ] && [ ! -f .config ]; then
     KCONFIG_CONFIG="${AZOS_OUT:-out}/gate-tier.config"; export KCONFIG_CONFIG
     mkdir -p "$(dirname "$KCONFIG_CONFIG")"
-    cp config/defconfigs/generic-sbc-riscv64-dev+qemu+linux+gui.config "$KCONFIG_CONFIG" && python3 -m olddefconfig >/dev/null 2>&1 || exit 2
+    seed_config config/defconfigs/generic-sbc-riscv64-dev+qemu+linux+gui.config "$KCONFIG_CONFIG" || exit 2
 fi
 suites=""
 cells="riscv64 aarch64 x86_64 riscv64:robot aarch64:robot x86_64:robot riscv64:microvm aarch64:microvm x86_64:microvm"
@@ -131,8 +142,7 @@ if [ "$tier" = n0 ] || [ "$tier" = compile ]; then
     # worktrees misses a symbol another tree added.
     splitcfg="$AZOS_OUT/cfg/a64-split.config"
     mkdir -p "$(dirname "$splitcfg")"
-    cp config/defconfigs/generic-sbc-aarch64-dev+qemu+linux+gui.config "$splitcfg.base"
-    KCONFIG_CONFIG="$splitcfg.base" python3 -m olddefconfig >/dev/null 2>&1
+    seed_config config/defconfigs/generic-sbc-aarch64-dev+qemu+linux+gui.config "$splitcfg.base"
     if sf="$(KCONFIG_CONFIG="$splitcfg.base" python3 tools/build/kconfig_to_cargo.py \
                 --select hyp-monitor-row --out "$splitcfg" "$splitcfg.base" 2>&1)" \
        && make ARCH=aarch64 CHECK_PRESET=generic "$AZOS_OUT/build/image_hashes_aarch64.rs" >/dev/null 2>&1 \
@@ -170,6 +180,29 @@ if [ "$lints" = 1 ]; then
     printf "  %-26s" "host paths lint..."
     if out="$(python3 tools/lint/host_paths_lint.py --self-test 2>&1)" \
        && out="$(python3 tools/lint/host_paths_lint.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'
+    fi
+fi
+
+# The WCET point index azos_drv_sys builds from is what the #[wcet(...)]
+# annotations say (tools/build/wcet_points.py; `--write` after adding or removing one).
+if [ "$lints" = 1 ]; then
+    printf "  %-26s" "wcet point index..."
+    if out="$(python3 tools/build/wcet_points.py --self-test 2>&1 && python3 tools/build/wcet_points.py --check 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'
+    fi
+fi
+
+# Every hwbus.ids is in the list azos_hwbus and azos_safety_list watch (tools/lint/hwbus_id_files.py).
+if [ "$lints" = 1 ]; then
+    printf "  %-26s" "hwbus id file list..."
+    if out="$(python3 tools/lint/hwbus_id_files.py --self-test 2>&1 && python3 tools/lint/hwbus_id_files.py 2>&1)"; then
         echo ok
     else
         echo FAIL; fail=1

@@ -68,6 +68,8 @@ CARGO="$CI_CHECK_DIR/gate/ci_cargo.py"
 QEMU="${QEMU:-qemu-system-riscv64}"
 REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$REPO_ROOT/tools/lib/qemu_count.sh"
+. "$REPO_ROOT/tools/lib/rustc_cache.sh"
+rustc_cache_setup
 # Every aarch64 row starts QEMU through $QEMU_A64, which picks the accelerator
 # (tools/gate/qemu_a64.py: HVF where the host has it, TCG where the row needs it).
 # One probe here; the helper and the rows below read the answer. ACCEL=tcg|hvf overrides.

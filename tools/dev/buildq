@@ -6,13 +6,17 @@
 #   tools/dev/buildq <cmd> [args...]     wait for a slot, run the command, release it
 #   tools/dev/buildq --self-test         canaries for the queue
 #
-# At most BUILDQ_SLOTS (default 2) heavy builds run at once on the host, from
-# any checkout. A slot is a directory $BUILDQ_DIR/slot.<n> (default
-# $HOME/azos-out/buildq), taken with mkdir (atomic) and holding the owner's PID
-# in `pid`; a slot whose PID is dead is reclaimed. No daemon: the waiters poll.
-# The command runs with CARGO_BUILD_JOBS = host cores / slots (BUILDQ_JOBS
-# overrides it), so two builds together fill the host and no more. The slot is
-# released when the command exits and on INT, TERM and HUP.
+# Two classes of slot. BUILDQ_CLASS=land (the landing queue) has one slot of its
+# own, land.1, with CARGO_BUILD_JOBS = cores / 2 (BUILDQ_LAND_JOBS): a landing run
+# holds it for its whole n0 and never takes a front's slot. Every other build is
+# a front's: BUILDQ_SLOTS slots slot.<n> (default: the cores the landing slot
+# leaves, in BUILDQ_FRONT_JOBS = 2 jobs each, rounded up: 3 on 10 cores), each
+# with CARGO_BUILD_JOBS = BUILDQ_FRONT_JOBS. BUILDQ_JOBS overrides either count.
+# A slot is a directory under $BUILDQ_DIR (default $HOME/azos-out/buildq), taken
+# with mkdir (atomic) and holding the owner's PID in `pid`; a slot whose PID is
+# dead is reclaimed. No daemon: the waiters poll. Every grant is logged to
+# $BUILDQ_DIR/waits.tsv (time, class, slot, seconds waited, command). The slot
+# is released when the command exits and on INT, TERM and HUP.
 #
 # Used by: `make check0|check1` (tools/gate/gate_tier.sh), `make build`-class kernel
 # builds and image builds when BUILDQ is not 0. The fast per-front check
@@ -21,16 +25,24 @@
 # the queue does not wait on itself.
 set -uo pipefail
 
-SLOTS="${BUILDQ_SLOTS:-2}"
 DIR="${BUILDQ_DIR:-$HOME/azos-out/buildq}"
+cores="${BUILDQ_CORES:-$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)}"
+LAND_JOBS="${BUILDQ_LAND_JOBS:-$((cores / 2))}"; [ "$LAND_JOBS" -ge 1 ] || LAND_JOBS=1
+FRONT_JOBS="${BUILDQ_FRONT_JOBS:-2}"
+SLOTS="${BUILDQ_SLOTS:-$(( (cores - LAND_JOBS + FRONT_JOBS - 1) / FRONT_JOBS ))}"; [ "$SLOTS" -ge 1 ] || SLOTS=1
+if [ "${BUILDQ_CLASS:-front}" = land ]; then
+    CLASS=land; NAMES="land.1"; jobs="${BUILDQ_JOBS:-$LAND_JOBS}"
+else
+    CLASS=front; NAMES="$(seq -f 'slot.%g' 1 "$SLOTS")"; jobs="${BUILDQ_JOBS:-$FRONT_JOBS}"
+fi
 
 alive() { kill -0 "$1" 2>/dev/null; }
 
 # take: print the slot dir taken, or nothing when all are busy.
 take() {
     local n s p
-    for n in $(seq 1 "$SLOTS"); do
-        s="$DIR/slot.$n"
+    for n in $NAMES; do
+        s="$DIR/$n"
         if mkdir "$s" 2>/dev/null; then
             echo $$ >"$s/pid"; echo "$s"; return 0
         fi
@@ -51,7 +63,7 @@ if [ "${1:-}" = --self-test ]; then
     t="$(mktemp -d)"; bad=0
     me="$0"
     export BUILDQ_DIR="$t/q" BUILDQ_SLOTS=2 BUILDQ_QUIET=1
-    unset BUILDQ_HELD BUILDQ_JOBS
+    unset BUILDQ_HELD BUILDQ_JOBS BUILDQ_CLASS BUILDQ_FRONT_JOBS BUILDQ_LAND_JOBS BUILDQ_CORES
     # Two long jobs fill the slots; a third must wait for one of them.
     bash "$me" sleep 3 & a=$!
     bash "$me" sleep 3 & b=$!
@@ -59,6 +71,15 @@ if [ "${1:-}" = --self-test ]; then
     t0=$SECONDS; bash "$me" true; w=$((SECONDS - t0))
     [ "$w" -ge 1 ] || { echo "buildq self-test: FAIL third job did not wait ($w s)"; bad=1; }
     wait "$a" "$b"
+    # On 10 cores the fronts get 3 slots: a fourth waits, and the landing
+    # queue's own slot does not wait behind them.
+    for i in 1 2 3; do BUILDQ_SLOTS= BUILDQ_CORES=10 bash "$me" sleep 3 & done
+    sleep 1
+    t0=$SECONDS; BUILDQ_SLOTS= BUILDQ_CORES=10 BUILDQ_CLASS=land bash "$me" true; w=$((SECONDS - t0))
+    [ "$w" -le 1 ] || { echo "buildq self-test: FAIL the landing job waited for a front slot ($w s)"; bad=1; }
+    t0=$SECONDS; BUILDQ_SLOTS= BUILDQ_CORES=10 bash "$me" true; w=$((SECONDS - t0))
+    [ "$w" -ge 1 ] || { echo "buildq self-test: FAIL a fourth front job on 10 cores did not wait ($w s)"; bad=1; }
+    wait
     # A dead owner's slot is reclaimed.
     mkdir -p "$t/q/slot.1" "$t/q/slot.2"; echo 999999 >"$t/q/slot.1/pid"; echo 999999 >"$t/q/slot.2/pid"
     t0=$SECONDS; bash "$me" true; [ $((SECONDS - t0)) -le 2 ] || { echo "buildq self-test: FAIL stale slot kept"; bad=1; }
@@ -68,11 +89,13 @@ if [ "${1:-}" = --self-test ]; then
     sleep 1; kill -TERM "$a"; wait "$a" 2>/dev/null; sleep 1
     n="$(ls "$t/q" | grep -c '^slot\.[0-9]*$')"
     [ "$n" = 0 ] || { echo "buildq self-test: FAIL $n slot(s) left after TERM"; bad=1; }
-    # The exit status is the command's, and the jobs count is cores / slots.
+    # The exit status is the command's; a front builds with 2 jobs, the landing queue with cores / 2.
     bash "$me" sh -c 'exit 7'; [ $? = 7 ] || { echo "buildq self-test: FAIL exit status"; bad=1; }
     j="$(bash "$me" sh -c 'echo $CARGO_BUILD_JOBS')"
-    want=$(( $(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN) / 2 )); [ "$want" -ge 1 ] || want=1
-    [ "$j" = "$want" ] || { echo "buildq self-test: FAIL jobs $j, want $want"; bad=1; }
+    [ "$j" = 2 ] || { echo "buildq self-test: FAIL front jobs $j, want 2"; bad=1; }
+    j="$(BUILDQ_CORES=10 BUILDQ_CLASS=land bash "$me" sh -c 'echo $CARGO_BUILD_JOBS')"
+    [ "$j" = 5 ] || { echo "buildq self-test: FAIL landing jobs $j on 10 cores, want 5"; bad=1; }
+    grep -q "	land	land.1	" "$t/q/waits.tsv" || { echo "buildq self-test: FAIL no landing grant in waits.tsv"; bad=1; }
     rm -rf "$t"
     [ "$bad" = 0 ] && echo "buildq self-test: ok"
     exit "$bad"
@@ -82,8 +105,6 @@ fi
 if [ -n "${BUILDQ_HELD:-}" ]; then exec "$@"; fi
 
 mkdir -p "$DIR" || exit 2
-cores="$(sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
-jobs="${BUILDQ_JOBS:-$((cores / SLOTS))}"; [ "$jobs" -ge 1 ] || jobs=1
 
 slot=""
 release() { [ -n "$slot" ] && rm -rf "$slot"; slot=""; }
@@ -95,9 +116,11 @@ trap release EXIT
 w0=$SECONDS; said=0
 until slot="$(take)"; do
     slot=""
-    if [ "$said" = 0 ] && [ -z "${BUILDQ_QUIET:-}" ]; then echo "buildq: all $SLOTS slots busy, waiting" >&2; said=1; fi
+    if [ "$said" = 0 ] && [ -z "${BUILDQ_QUIET:-}" ]; then echo "buildq: every $CLASS slot is busy, waiting" >&2; said=1; fi
     sleep 2
 done
+printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%Y-%m-%dT%H:%M:%S)" "$CLASS" "$(basename "$slot")" "$((SECONDS - w0))" "$*" \
+    | cut -c1-300 >>"$DIR/waits.tsv"
 [ -z "${BUILDQ_QUIET:-}" ] && echo "buildq: slot $(basename "$slot") after $((SECONDS - w0)) s, CARGO_BUILD_JOBS=$jobs" >&2
 
 # Not exec: the shell stays to release the slot. A signal reaches the child

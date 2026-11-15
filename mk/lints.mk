@@ -22,9 +22,12 @@ CHECK_DEFCONFIG_riscv64 = config/defconfigs/$(CHECK_PRESET)-sbc-riscv64-dev+$(CH
 CHECK_DEFCONFIG_aarch64 = config/defconfigs/$(CHECK_PRESET)-sbc-aarch64-dev+$(CHECK_OVERLAYS).config
 CHECK_DEFCONFIG_x86_64  = config/defconfigs/$(CHECK_PRESET)-sbc-x86_64-dev+$(CHECK_OVERLAYS).config
 CHECK_KCONFIG := $(OUT_BUILD)/check-$(ARCH)-$(CHECK_PRESET).config
-# The image table the kernel `include!`s, made when missing (order-only: a
-# type-check never waits for a userspace rebuild; `make` refreshes the table).
-# Without it a fresh worktree's `make check0` failed in azos_sched.
+# The image table the kernel `include!`s, made only when missing: a type-check
+# never waits for a userspace rebuild (`make` refreshes the table). An order-only
+# prerequisite alone is still remade when out of date, which rebuilt the ring-3
+# images and SDK programs for the cell's selection on every check, and the next
+# host-image-table rebuilt them back. Without it a fresh worktree's `make check0`
+# failed in azos_sched.
 CHECK_TABLE_riscv64 := $(IMAGE_HASHES)
 CHECK_TABLE_aarch64 := $(IMAGE_HASHES_AARCH64)
 CHECK_TABLE_x86_64  := $(OUT_BUILD)/image_hashes_x86_64.rs $(THIRDPARTY_HASHES_X86_64)
@@ -42,13 +45,16 @@ CHECK_APPEND ?=
 # `make check0 COMPILE_ONLY=1` and `make check-compile` use. Neither emits code.
 CHECK_PROFILE ?= release
 CHECK_PROFILE_FLAG = $(if $(filter release,$(CHECK_PROFILE)),--release,--profile $(CHECK_PROFILE))
-# The target dir of the type-check: the output root's, or one per ISA under
-# AZOS_SHARED_TARGET (tools/gate/validate_env.sh) so that build-std and the
-# crates.io dependencies are built once for every checkout.
-CHECK_TARGET_DIR ?= $(if $(AZOS_SHARED_TARGET),$(AZOS_SHARED_TARGET)/check-$(ARCH),$(OUT_TARGET))
+# The target dir of the type-check: one per preset under the output root, or
+# one per ISA and preset under AZOS_SHARED_TARGET (tools/gate/validate_env.sh) so
+# that build-std and the crates.io dependencies are built once for every checkout.
+# One per preset because a target dir keeps one run of each build script: the
+# cells (and `make build`) give azos_limits different KCONFIG_CONFIGs, and in one
+# dir each cell reran it and rebuilt every crate above it.
+CHECK_TARGET_DIR ?= $(if $(AZOS_SHARED_TARGET),$(AZOS_SHARED_TARGET)/check-$(ARCH)-$(CHECK_PRESET),$(OUT_TARGET)/check-$(CHECK_PRESET))
 # With a shared target dir the units of this checkout's packages are tagged, so no two checkouts share one.
 CHECK_CARGO_CONFIG = $(if $(and $(AZOS_SHARED_TARGET),$(filter validate,$(CHECK_PROFILE))),-Zprofile-rustflags --config 'profile.validate.rustflags=["--cfg"$(comma)"azos_wt=\"$(AZOS_WT_TAG)\""]' --config 'profile.validate.package."*".rustflags=[]')
-check: | $(CHECK_TABLE_$(ARCH))
+check: | $(filter-out $(wildcard $(CHECK_TABLE_$(ARCH))),$(CHECK_TABLE_$(ARCH)))
 	@test -n "$(CHECK_DEFCONFIG_$(ARCH))" || { echo "[CHECK] unknown ARCH=$(ARCH) (riscv64, aarch64, x86_64)"; exit 1; }
 	@mkdir -p $(OUT_BUILD)
 	cp "$(CHECK_DEFCONFIG_$(ARCH))" "$(CHECK_KCONFIG)"
@@ -96,7 +102,7 @@ check0-nocompanion:
 # budgets, nothing boots. `make check0 COMPILE_ONLY=1` is the batch form: check0's
 # lints and host suites with the type-checks and the suites' builds in the validate
 # profile. AZOS_SHARED_TARGET=<dir> shares build-std and the dependencies between
-# checkouts, AZOS_SCCACHE=1 wraps rustc in sccache (tools/gate/validate_env.sh).
+# checkouts (tools/gate/validate_env.sh).
 # Both profiles are for validation only: the size budget, vsbench and every
 # measurement row stay on `release`.
 .PHONY: check-compile
@@ -151,6 +157,14 @@ SIZE_KCONFIG    := $(OUT_BUILD)/size-riscv64.config
 SIZE_TARGET_DIR := $(AZOS_OUT)/target/size
 SIZE_ELF        := $(SIZE_TARGET_DIR)/$(RISCV64_TARGET)/release/kernel
 SIZE_LABEL      := riscv64-qemu
+# The size kernels (and the native riscv64 one below) build their ring-3 images,
+# SDK and image table from a configuration other than the gate's, each in an
+# output root of its own: in $(AZOS_OUT) they rewrote the shared ELFs and
+# tables, and the cells, the split kernel and host-image-table rebuilt azos_caps,
+# the kernel and the SDK programs after them on every check0, and the next
+# check0's size step rebuilt them back.
+SIZE_OUT        := $(AZOS_OUT)/sel-size
+SIZE_MV_OUT     := $(AZOS_OUT)/sel-size-microvm
 .PHONY: size-kernel size-check size-update
 $(SIZE_KCONFIG): $(SIZE_DEFCONFIG) FORCE
 	@mkdir -p $(dir $@)
@@ -159,10 +173,10 @@ $(SIZE_KCONFIG): $(SIZE_DEFCONFIG) FORCE
 	@if cmp -s $@.new $@; then rm -f $@.new; else mv $@.new $@; fi
 
 size-kernel: $(SIZE_KCONFIG)
-	KCONFIG_CONFIG="$(SIZE_KCONFIG)" $(MAKE) --no-print-directory $(IMAGE_HASHES)
+	KCONFIG_CONFIG="$(SIZE_KCONFIG)" $(MAKE) --no-print-directory AZOS_OUT=$(SIZE_OUT) $(SIZE_OUT)/build/image_hashes.rs
 	rf="$$(python3 tools/build/kconfig_to_cargo.py --rustflags --toml --skip-base $(SIZE_KCONFIG))"; \
 	isa=""; [ -z "$$rf" ] || isa="target.$(RISCV64_TARGET).rustflags=[$$rf]"; \
-	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(SIZE_KCONFIG)" \
+	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(SIZE_KCONFIG)" AZOS_OUT=$(SIZE_OUT) \
 	    $(BUILDQ_BIN) $(CARGO) build --release --target-dir $(SIZE_TARGET_DIR) -p azos_kernel \
 	    $${isa:+--config "$$isa"} $$(python3 tools/build/kconfig_to_cargo.py $(SIZE_KCONFIG))
 	@$(MAKE) --no-print-directory prune
@@ -195,12 +209,12 @@ size-kernel-microvm:
 	    KCONFIG_CONFIG="$$k.new" $(PYTHON) -m olddefconfig >/dev/null; \
 	    if cmp -s "$$k.new" "$$k"; then rm -f "$$k.new"; else mv "$$k.new" "$$k"; fi; \
 	done
-	KCONFIG_CONFIG="$(OUT_BUILD)/size-x86_64-microvm.config" $(MAKE) --no-print-directory x86_64 \
+	KCONFIG_CONFIG="$(OUT_BUILD)/size-x86_64-microvm.config" $(MAKE) --no-print-directory AZOS_OUT=$(SIZE_MV_OUT) x86_64 \
 	    X86_64_DEFCONFIG=config/defconfigs/microvm-sbc-x86_64-dev+qemu.config \
 	    X86_64_KCONFIG=$(OUT_BUILD)/size-x86_64-microvm.config X86_64_TARGET_DIR=$(SIZE_MV_DIR)/x86_64 \
 	    X86_64_IMG=$(OUT_BUILD)/size-kernel-x86_64-microvm.elf \
 	    SDK_DIR_x86_64=$(AZOS_OUT)/sdk/x86_64-microvm
-	KCONFIG_CONFIG="$(OUT_BUILD)/size-aarch64-microvm.config" $(MAKE) --no-print-directory aarch64 \
+	KCONFIG_CONFIG="$(OUT_BUILD)/size-aarch64-microvm.config" $(MAKE) --no-print-directory AZOS_OUT=$(SIZE_MV_OUT) aarch64 \
 	    AARCH64_DEFCONFIG=config/defconfigs/microvm-sbc-aarch64-dev+qemu.config \
 	    AARCH64_KCONFIG=$(OUT_BUILD)/size-aarch64-microvm.config AARCH64_USER_KCONFIG=$(OUT_BUILD)/size-aarch64-microvm.config \
 	    AARCH64_KTARGET_ENV='CARGO_TARGET_DIR=$(SIZE_MV_DIR)/aarch64' AARCH64_ELF=$(SIZE_MV_ELF_aarch64) \
@@ -224,6 +238,7 @@ NATIVE_RV_DEFCONFIG := config/defconfigs/microvm-sbc-riscv64-dev+qemu.config
 NATIVE_RV_KCONFIG   := $(OUT_BUILD)/native-riscv64.config
 NATIVE_RV_DIR       := $(AZOS_OUT)/target/native-riscv64
 NATIVE_RV_ELF       := $(NATIVE_RV_DIR)/$(RISCV64_TARGET)/release/kernel
+NATIVE_RV_OUT       := $(AZOS_OUT)/sel-native
 .PHONY: native-kernel-riscv64 native-not-unix
 $(NATIVE_RV_KCONFIG): $(NATIVE_RV_DEFCONFIG) FORCE
 	@mkdir -p $(dir $@)
@@ -232,10 +247,10 @@ $(NATIVE_RV_KCONFIG): $(NATIVE_RV_DEFCONFIG) FORCE
 	@if cmp -s $@.new $@; then $(RM) $@.new; else mv $@.new $@; fi
 
 native-kernel-riscv64: $(NATIVE_RV_KCONFIG)
-	KCONFIG_CONFIG="$(NATIVE_RV_KCONFIG)" $(MAKE) --no-print-directory $(IMAGE_HASHES)
+	KCONFIG_CONFIG="$(NATIVE_RV_KCONFIG)" $(MAKE) --no-print-directory AZOS_OUT=$(NATIVE_RV_OUT) $(NATIVE_RV_OUT)/build/image_hashes.rs
 	rf="$$(python3 tools/build/kconfig_to_cargo.py --rustflags --toml --skip-base $(NATIVE_RV_KCONFIG))"; \
 	isa=""; [ -z "$$rf" ] || isa="target.$(RISCV64_TARGET).rustflags=[$$rf]"; \
-	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(NATIVE_RV_KCONFIG)" \
+	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$(NATIVE_RV_KCONFIG)" AZOS_OUT=$(NATIVE_RV_OUT) \
 	    $(BUILDQ_BIN) $(CARGO) build --release --target-dir $(NATIVE_RV_DIR) -p azos_kernel \
 	    $${isa:+--config "$$isa"} $$(python3 tools/build/kconfig_to_cargo.py $(NATIVE_RV_KCONFIG))
 	@$(MAKE) --no-print-directory prune

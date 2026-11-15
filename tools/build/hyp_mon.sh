@@ -58,5 +58,7 @@ if "$SR/llvm-readobj" --dynamic-table "$ELF" 2>/dev/null | grep -q 'DynamicSecti
 fi
 
 mkdir -p "$(dirname "$OUT")"
-"$OBJCOPY" -O binary --set-section-flags .bss=alloc,load,contents "$ELF" "$OUT"
+# The same bytes keep their mtime: the split kernel tracks the blob and would relink.
+"$OBJCOPY" -O binary --set-section-flags .bss=alloc,load,contents "$ELF" "$OUT.new"
+if cmp -s "$OUT.new" "$OUT"; then rm -f "$OUT.new"; else mv -f "$OUT.new" "$OUT"; fi
 echo "hyp-mon ($ISA${FEATS:+, $FEATS}): $(wc -c < "$OUT") bytes -> $OUT"

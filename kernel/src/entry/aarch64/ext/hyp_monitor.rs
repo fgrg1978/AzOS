@@ -17,9 +17,12 @@ use azos_hyp_api::{
 
 // The blob, placed in `.hyp` (a non-exec `alloc` section the linker keeps out
 // of the kernel's text/rodata ranges). `_hyp_blob_start` is the monitor's
-// entry; the trampoline branches to it. One `.incbin` per build variant.
+// entry; the trampoline branches to it. One `.incbin` per build variant. The
+// unused `include_bytes!` puts the blob in rustc's dep-info, which an `.incbin`
+// does not, so cargo relinks the kernel when the monitor changes.
 macro_rules! hyp_blob {
     ($file:literal) => {
+        const _: &[u8] = include_bytes!(concat!(env!("AZOS_OUT"), $file));
         core::arch::global_asm!(
             concat!(
                 ".section .hyp, \"a\"\n",
