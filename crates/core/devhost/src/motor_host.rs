@@ -383,7 +383,7 @@ fn timing_of(toward_safe: bool, wheel: u32, op: u16) -> MotorTiming {
     // what is left of it.
     let left = azos_sched::current_task_slot().and_then(|(slot, _)| {
         let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
-        crate::ipc_deadline::hosted_left(slot, now)
+        crate::hosted_deadline::hosted_left(slot, now)
     });
     timing_of_op(wheel, op).under_chain(left)
 }

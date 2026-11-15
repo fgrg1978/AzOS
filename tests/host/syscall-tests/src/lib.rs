@@ -142,6 +142,8 @@ extern crate self as azos_devhost;
 pub mod caller;
 #[path = "../../../../crates/core/devhost/src/row.rs"]
 pub mod row;
+#[path = "../../../../crates/core/devhost/src/hosted_deadline.rs"]
+pub mod hosted_deadline;
 // The kernel installs the dispatcher's recorder as the device hosts' denial
 // sink at boot (`kernel/src/boot/seams.rs`); here the sink is that call, and
 // the real sink is `devhost_denial`, tested on its own.

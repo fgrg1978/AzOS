@@ -15,6 +15,7 @@ extern crate alloc;
 
 pub mod caller;
 pub mod denial;
+pub mod hosted_deadline;
 pub mod row;
 
 /// `DeviceHost`: what the host of a device interface provides, in the kernel
