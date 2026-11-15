@@ -675,7 +675,7 @@ config SPI_CLOCK_FLOOR
       and the caller sleeps (or polls with preemption on) for the wire
       between steps, so how long preemption is off no longer depends on the
       clock. A transfer in flight owns its bus: any other call to it answers
-      BUSY, never waits. A stalled transfer (no byte moved for a byte's wire
+      BUSY, unless SPI_BUS_WAIT makes it wait. A stalled transfer (no byte moved for a byte's wire
       time) fails with a timeout; a caller descheduled while the wire ran is
       not mistaken for one. SPI_MIN_SCLK_HZ is refused below: a setup whose
       rate (the one the divider makes, not the one asked) is lower fails
@@ -691,7 +691,7 @@ config SPI_MIN_SCLK_HZ
     help
       The floor of SPI_CLOCK_FLOOR; ignored without it. It bounds how long
       one transfer keeps its bus from the other chip selects (those calls
-      answer BUSY meanwhile): 33 bytes (the longest `read`) at the default
+      answer BUSY, or wait for it with SPI_BUS_WAIT): 33 bytes (the longest `read`) at the default
       take 26 ms. The `Spi` interface's own slowest clock is 1 kHz and its
       default 1 MHz; the floor may lie between.
 
@@ -705,6 +705,43 @@ config SPI_MAX_HOLD_US
       any SpinLock may be held (lockdep reports more). A wait for the wire of
       at least this long (a byte at the slowest clocks) is slept when the
       caller may sleep, a shorter one is polled with the lock released.
+
+config SPI_BUS_WAIT
+    # cargo-feature: spi-bus-wait
+    bool "SPI: a bounded wait, with priority inheritance, for a bus another transfer owns"
+    depends on SPI_CLOCK_FLOOR
+    default y if (USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE) && SPI_CLOCK_FLOOR
+    default n
+    help
+      Kernel feature `spi-bus-wait` (crates/drivers/bus/src/spi_ctl.rs,
+      spi.rs, crates/core/sync/src/pi_owner.rs). Needs SPI_CLOCK_FLOOR: only
+      its stepped transfers own a bus across a sleep. Off, a call that finds a
+      transfer in flight on its bus answers BUSY and the caller retries. On, a
+      caller that may sleep waits for the session to end or for its own bound
+      (SPI_BUS_WAIT_US, or a shorter one the caller passes) and the session's
+      owner runs at least at the waiter's priority meanwhile (the wait graph's
+      claim donation, the FAT32 claims' mechanism), so a real-time caller is
+      not inverted behind a slow transfer of a lower priority. Past the bound
+      the caller gets a timeout, never a silent drop. A caller that cannot
+      sleep (atomic context) or whose bound is 0 still gets BUSY; a chip select
+      held between transfers (`hold_cs`) stays a refusal. Boot code (the
+      MCP2515 and TPM probes) runs where nothing else owns the bus and is
+      unchanged. On by default on the robot, industrial and automotive
+      domains, which run a real-time scheduler and SPI_CLOCK_FLOOR.
+
+config SPI_BUS_WAIT_US
+    int "SPI: the longest a caller waits for a bus another transfer owns (us)"
+    range 100 1000000
+    default 60000
+    help
+      The bound of SPI_BUS_WAIT; ignored without it. It must cover the
+      session in flight: the longest transfer is 33 bytes (a register byte and
+      the 32 the `Spi` interface carries), which at SPI_MIN_SCLK_HZ takes
+      33 * 8 / SPI_MIN_SCLK_HZ seconds, 26.4 ms at its default of 10 kHz. The
+      default, 60 ms, is that wire time twice (the session in flight and one
+      queued ahead of the caller) with a margin. The build refuses a bound
+      shorter than one longest transfer at SPI_MIN_SCLK_HZ. A caller may pass
+      a shorter bound of its own, never a longer one.
 
 config SPI_CONTROLLER_DRIVEN
     bool

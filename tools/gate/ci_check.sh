@@ -13701,6 +13701,21 @@ host_job host_canary_row "pl022: floor canary" drivers-tests spi-floor-canary pl
 host_job host_canary_row "dw ssi: floor canary" drivers-tests spi-floor-canary dw_below_floor_refused
 host_job host_canary_row "spi: achieved rate canary" drivers-tests spi-floor-achieved-canary floor_judges_the_achieved_rate
 host_job host_canary_row "spi: session canary" drivers-tests spi-session-canary a_session_owns_the_bus
+# SPI_BUS_WAIT (spi_ctl.rs `owned`, `Policy::wait_us`; the ownership a waiter
+# sleeps on, with its priority inheritance, is pi_owner.rs, tested in sync-tests):
+# a bus another transfer owns is waited for, bounded, in place of BUSY. The suite
+# passes with the option on (the build's policy is the Kconfig bound) as it does
+# off (the rows above: no wait, BUSY). spi-wait-policy-canary: the build's policy
+# ignores the option. spi-wait-release-canary: the ownership is kept when the
+# transfer fails. spi-wait-error-canary: a wait that ran out is answered BUSY.
+# spi-wait-caller-bound-canary: a caller's shorter bound is ignored.
+# spi-wait-gate-canary: a policy that does not wait still goes through the gate.
+host_job host_features_row "spi: bus wait on" drivers-tests spi-clock-floor,spi-bus-wait
+host_job host_canary_row "spi: wait policy canary" drivers-tests spi-clock-floor,spi-bus-wait,spi-wait-policy-canary the_build_waits_exactly_when_the_option_is_on
+host_job host_canary_row "spi: wait release canary" drivers-tests spi-clock-floor,spi-bus-wait,spi-wait-release-canary a_waiter_gets_the_bus_when_the_session_ends
+host_job host_canary_row "spi: wait timeout canary" drivers-tests spi-clock-floor,spi-bus-wait,spi-wait-error-canary a_waiter_past_its_bound_gets_the_timeout
+host_job host_canary_row "spi: wait caller bound canary" drivers-tests spi-clock-floor,spi-bus-wait,spi-wait-caller-bound-canary a_caller_may_pass_a_shorter_bound_never_a_longer_one
+host_job host_canary_row "spi: wait off gate canary" drivers-tests spi-clock-floor,spi-wait-gate-canary the_option_off_answers_busy_and_never_touches_the_gate
 host_job host_canary_row "spi: lock release canary" drivers-tests spi-step-single-hold-canary steps_release_the_lock_between
 host_job host_canary_row "pl022: step hold canary" drivers-tests spi-step-hold-canary pl022_step_hold_is_bounded
 host_job host_canary_row "dw ssi: step hold canary" drivers-tests spi-step-hold-canary dw_step_hold_is_bounded
@@ -17054,8 +17069,8 @@ spi_board_row "config: rpi5 no DW SSI type-checks" aarch64 config/defconfigs/rob
 # SPI_CLOCK_FLOOR on the same cells: on for the robot domain (the stepped
 # transfer type-checks in the controller glue, the boot code that refuses a
 # clock below the floor) and off with the option unset (one hold of the lock).
-spi_floor_row() { # <label> <arch> <defconfig> <tag> <want: y|n> [line]
-    local label="$1" arch="$2" def="$3" tag="$4" want="$5" sb_out cfg cell got=n
+spi_floor_row() { # <label> <arch> <defconfig> <tag> <want: y|n> [line] [symbol, default SPI_CLOCK_FLOOR]
+    local label="$1" arch="$2" def="$3" tag="$4" want="$5" sym="${7:-SPI_CLOCK_FLOOR}" sb_out cfg cell got=n
     ci_row_begin "$label" || return 0
     printf "  %-26s" "${label}..."
     cfg="$AZOS_OUT/build/check-${arch}-${tag}.config"
@@ -17063,17 +17078,24 @@ spi_floor_row() { # <label> <arch> <defconfig> <tag> <want: y|n> [line]
     mkdir -p "$AZOS_OUT/build"
     { cat "$def"; echo "CONFIG_BUILD_TYPE_DEV=y"; [ -n "${6:-}" ] && echo "$6"; } >"$cell"
     if sb_out="$(make -s ARCH="$arch" "CHECK_DEFCONFIG_${arch}=${cell}" CHECK_PRESET="$tag" check 2>&1)"; then
-        grep -q '^CONFIG_SPI_CLOCK_FLOOR=y' "$cfg" && got=y
+        grep -q "^CONFIG_${sym}=y" "$cfg" && got=y
     else got=build
     fi
     if [ "$got" = "$want" ]; then ok
-    else bad; printf '%s\n' "${sb_out:-SPI_CLOCK_FLOOR is not ${want}}" | grep -E "^error" -A4 | sed -n 1,8p | sed 's/^/      /'; fi
+    else bad; printf '%s\n' "${sb_out:-${sym} is not ${want}}" | grep -E "^error" -A4 | sed -n 1,8p | sed 's/^/      /'; fi
     ci_row_end
 }
 spi_floor_row "config: vf2 SPI floor on" riscv64 config/defconfigs/robot-sbc-riscv64+vf2.config spi-floor-vf2 y
 spi_floor_row "config: vf2 SPI floor off" riscv64 config/defconfigs/robot-sbc-riscv64+vf2.config spi-floor-vf2-off n '# CONFIG_SPI_CLOCK_FLOOR is not set'
 spi_floor_row "config: rpi5 SPI floor on" aarch64 config/defconfigs/robot-sbc-aarch64+rpi5.config spi-floor-rpi5 y
 spi_floor_row "config: rpi5 SPI floor off" aarch64 config/defconfigs/robot-sbc-aarch64+rpi5.config spi-floor-rpi5-off n '# CONFIG_SPI_CLOCK_FLOOR is not set'
+# SPI_BUS_WAIT (a bounded, priority-lending wait for a bus another transfer owns,
+# in place of BUSY) on the same cells: on for the robot domain, which has the
+# stepped transfers it needs, and off by its own line.
+spi_floor_row "config: vf2 SPI bus wait on" riscv64 config/defconfigs/robot-sbc-riscv64+vf2.config spi-wait-vf2 y '' SPI_BUS_WAIT
+spi_floor_row "config: vf2 SPI bus wait off" riscv64 config/defconfigs/robot-sbc-riscv64+vf2.config spi-wait-vf2-off n '# CONFIG_SPI_BUS_WAIT is not set' SPI_BUS_WAIT
+spi_floor_row "config: rpi5 SPI bus wait on" aarch64 config/defconfigs/robot-sbc-aarch64+rpi5.config spi-wait-rpi5 y '' SPI_BUS_WAIT
+spi_floor_row "config: rpi5 SPI bus wait off" aarch64 config/defconfigs/robot-sbc-aarch64+rpi5.config spi-wait-rpi5-off n '# CONFIG_SPI_BUS_WAIT is not set' SPI_BUS_WAIT
 
 # aead-link-tests asserts the LINK_PROVISIONING_ENFORCED const in BOTH
 # feature states, and the enforced arm only compiles under the feature —

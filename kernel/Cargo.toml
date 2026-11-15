@@ -1233,6 +1233,9 @@ spi-dw = ["azos_drv_bus/spi-dw"]
 # Kconfig SPI_CLOCK_FLOOR: a floor under the SPI clock and bounded holds of
 # the controller's lock.
 spi-clock-floor = ["azos_drv_bus/spi-clock-floor"]
+# Kconfig SPI_BUS_WAIT: a bounded wait with priority inheritance for a bus
+# another transfer owns, in place of BUSY.
+spi-bus-wait = ["azos_drv_bus/spi-bus-wait"]
 # Kconfig CAN_LOOPBACK: the `Can` interface's loopback controller (no wire).
 can-loopback = ["azos_drv_bus/can-loopback"]
 # Kconfig CAN_MCP2515: the MCP2515 on SPI (crates/drivers/bus/src/mcp2515.rs),

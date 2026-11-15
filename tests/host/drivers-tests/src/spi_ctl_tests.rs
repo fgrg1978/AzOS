@@ -5,8 +5,8 @@
 //! both drivers read (`pins`).
 
 use crate::spi_ctl::{
-    byte_us, decode_cs_gpios, transfer_stepped, wire_budget_us, Bus, Cs, CsEntry, CsGpioSpec, CsGpios, Cursor, Lines,
-    Master, Policy, Setup, SpiError, Step, Stepper, MAX_CS,
+    byte_us, decode_cs_gpios, gate_for, owned, transfer_stepped, wire_budget_us, wire_us, Bus, BusOwner, Cs, CsEntry,
+    CsGpioSpec, CsGpios, Cursor, Lines, Master, Policy, Setup, SpiError, Step, Stepper, MAX_CS,
 };
 use azos_drvkit::Ticks;
 use std::cell::{Cell, RefCell};
@@ -381,9 +381,203 @@ fn floor_refusal_is_final() {
 fn policy_follows_the_option() {
     if cfg!(feature = "spi-clock-floor") {
         let p = Policy::CONFIGURED;
-        assert_eq!(p, Policy::new(azos_limits::SPI_MIN_SCLK_HZ as u32, azos_limits::SPI_MAX_HOLD_US as u64));
+        let wait = if cfg!(feature = "spi-bus-wait") { azos_limits::SPI_BUS_WAIT_US as u64 } else { 0 };
+        assert_eq!(p, Policy::new(azos_limits::SPI_MIN_SCLK_HZ as u32, azos_limits::SPI_MAX_HOLD_US as u64).with_wait(wait));
         assert!(p.floor_hz > 0 && p.hold_us > 0);
     } else {
         assert_eq!(Policy::CONFIGURED, Policy::OFF, "no floor, a transfer is one hold of the lock");
     }
+}
+
+// ── Waiting for a bus (Kconfig SPI_BUS_WAIT) ─────────────────────────────────
+//
+// The ownership a waiter sleeps on is `azos_sync::pi_owner::PiOwner` (its tests
+// run against the real wait graph in sync-tests); here the bus rules around it:
+// who is let wait, for how long, what each answer is, and that the bus's own
+// session check no longer fires for a caller that waited.
+
+/// A model of the ownership over a real bus: the session in flight (the
+/// `foreign` id, opened by another task) ends `busy_for_us` after a waiter
+/// starts waiting, as that task's own steps would run it.
+struct ModelOwner<'a> {
+    bus: &'a RefCell<Bus<Fake>>,
+    clock: &'a Clock,
+    taken: Cell<bool>,
+    foreign: Cell<Option<(u32, [u8; 3])>>,
+    busy_for_us: u64,
+    may_sleep: bool,
+    bounds: RefCell<Vec<u64>>,
+    disowned: Cell<u32>,
+}
+
+impl BusOwner for ModelOwner<'_> {
+    fn own(&self, bound_us: u64) -> Result<(), SpiError> {
+        self.bounds.borrow_mut().push(bound_us);
+        if !self.taken.get() {
+            self.taken.set(true);
+            return Ok(());
+        }
+        if bound_us == 0 || !self.may_sleep {
+            return Err(SpiError::Busy);
+        }
+        if self.busy_for_us > bound_us {
+            self.clock.wait(bound_us);
+            return Err(SpiError::WaitTimeout);
+        }
+        self.clock.wait(self.busy_for_us);
+        if let Some((id, tx)) = self.foreign.take() {
+            let mut rx = [0u8; 3];
+            while matches!(self.bus.borrow_mut().step(id, &tx, &mut rx), Ok(Step::Pending { .. })) {}
+        }
+        Ok(())
+    }
+    fn disown(&self) {
+        self.disowned.set(self.disowned.get() + 1);
+        self.taken.set(false);
+    }
+}
+
+const WAITING: Policy = Policy::new(10_000, 50).with_wait(1_000);
+
+/// A bus with the setup of chip select 1 programmed and another task's
+/// transfer in flight on it.
+fn busy_bus<'a>(bus: &'a RefCell<Bus<Fake>>, clock: &'a Clock, busy_for_us: u64, may_sleep: bool) -> ModelOwner<'a> {
+    bus.borrow_mut().apply(1, 0, 1_000_000, false).unwrap();
+    let tx = [1u8, 2, 3];
+    let id = bus.borrow_mut().open(1, &tx, &mut [0u8; 3]).unwrap();
+    ModelOwner {
+        bus,
+        clock,
+        taken: Cell::new(true),
+        foreign: Cell::new(Some((id, tx))),
+        busy_for_us,
+        may_sleep,
+        bounds: RefCell::new(Vec::new()),
+        disowned: Cell::new(0),
+    }
+}
+
+fn transfer_on(bus: &RefCell<Bus<Fake>>, clock: &Clock, tx: &[u8]) -> Result<Vec<u8>, SpiError> {
+    let mut rx = vec![0u8; tx.len()];
+    let mut with = |f: &mut dyn FnMut(&mut dyn Stepper)| f(&mut *bus.borrow_mut());
+    let mut pause = |us: u64| clock.wait(us);
+    transfer_stepped(&mut with, &mut pause, 1, tx, &mut rx).map(|()| rx)
+}
+
+/// **Canary** `spi-wait-release-canary`: the ownership is kept when the
+/// transfer fails.
+#[test]
+fn a_waiter_gets_the_bus_when_the_session_ends() {
+    let clock = Clock::new();
+    let bus = RefCell::new(Bus::with_policy(fake(bus().m.lines), Policy::new(0, 10)));
+    let gate = busy_bus(&bus, &clock, 300, true);
+    let r = owned(gate_for(&WAITING, &gate), WAITING.wait_bound_us(u64::MAX), || transfer_on(&bus, &clock, &[7, 8, 9]));
+    assert_eq!(r, Ok(vec![7, 8, 9]), "the transfer ran once the session in flight ended");
+    assert!(clock.peek() >= 300, "after its wire time");
+    assert_eq!(*gate.bounds.borrow(), [1_000], "the caller waited at most the build's bound");
+    assert_eq!(gate.disowned.get(), 1, "and gave the bus back");
+    let failed = owned(gate_for(&WAITING, &gate), 1_000, || transfer_on(&bus, &clock, &[]).map(|_| ()));
+    assert_eq!(failed, Err(SpiError::Length));
+    assert_eq!(gate.disowned.get(), 2, "also when its transfer failed");
+}
+
+/// **Canary** `spi-wait-error-canary`: a wait that ran out is answered BUSY.
+#[test]
+fn a_waiter_past_its_bound_gets_the_timeout() {
+    use azos_devif::outcome;
+    let clock = Clock::new();
+    let bus = RefCell::new(Bus::with_policy(fake(bus().m.lines), Policy::new(0, 10)));
+    let gate = busy_bus(&bus, &clock, 5_000, true);
+    let r = owned(gate_for(&WAITING, &gate), WAITING.wait_bound_us(u64::MAX), || transfer_on(&bus, &clock, &[7]));
+    assert_eq!(r, Err(SpiError::WaitTimeout), "typed, not Busy and not dropped");
+    assert_eq!(gate.disowned.get(), 0, "a caller that never owned it gives nothing back");
+    assert!(gate.foreign.get().is_some(), "the session in flight is untouched");
+    assert_eq!(crate::spi::failed(crate::spi::SPI_WAIT_TIMEOUT), outcome::TIMEOUT, "the interface says so too");
+    assert_eq!(crate::spi::failed(crate::spi::SPI_BUSY), outcome::BUSY);
+}
+
+#[test]
+fn a_zero_bound_or_an_atomic_caller_gets_busy() {
+    let clock = Clock::new();
+    let bus = RefCell::new(Bus::with_policy(fake(bus().m.lines), Policy::new(0, 10)));
+    let zero = busy_bus(&bus, &clock, 300, true);
+    let r = owned(gate_for(&WAITING, &zero), WAITING.wait_bound_us(0), || transfer_on(&bus, &clock, &[7]));
+    assert_eq!(r, Err(SpiError::Busy), "a caller that passes no time is not made to wait");
+    assert_eq!(clock.peek(), 0, "and does not");
+    let bus2 = RefCell::new(Bus::with_policy(fake(crate::spi_ctl_tests::bus().m.lines), Policy::new(0, 10)));
+    let atomic = busy_bus(&bus2, &clock, 300, false);
+    let r = owned(gate_for(&WAITING, &atomic), WAITING.wait_bound_us(u64::MAX), || transfer_on(&bus2, &clock, &[7]));
+    assert_eq!(r, Err(SpiError::Busy), "a caller that cannot sleep is answered at once");
+    assert_eq!(clock.peek(), 0);
+}
+
+/// **Canary** `spi-wait-caller-bound-canary`: the caller's own bound is
+/// ignored.
+#[test]
+fn a_caller_may_pass_a_shorter_bound_never_a_longer_one() {
+    assert_eq!(WAITING.wait_bound_us(200), 200);
+    assert_eq!(WAITING.wait_bound_us(u64::MAX), 1_000, "no longer than the build's");
+    assert_eq!(WAITING.wait_bound_us(0), 0);
+    let clock = Clock::new();
+    let bus = RefCell::new(Bus::with_policy(fake(bus().m.lines), Policy::new(0, 10)));
+    let gate = busy_bus(&bus, &clock, 500, true);
+    let r = owned(gate_for(&WAITING, &gate), WAITING.wait_bound_us(200), || transfer_on(&bus, &clock, &[7]));
+    assert_eq!(r, Err(SpiError::WaitTimeout), "a session of 500 us outlasts a bound of 200");
+}
+
+/// **Canary** `spi-wait-gate-canary`: a policy that does not wait still goes
+/// through the gate.
+#[test]
+fn the_option_off_answers_busy_and_never_touches_the_gate() {
+    let clock = Clock::new();
+    let bus = RefCell::new(Bus::with_policy(fake(bus().m.lines), Policy::new(0, 10)));
+    let gate = busy_bus(&bus, &clock, 300, true);
+    let off = Policy::new(10_000, 50);
+    assert_eq!(off.wait_us, 0);
+    assert!(gate_for(&off, &gate).is_none(), "no wait bound, no gate");
+    let r = owned(gate_for(&off, &gate), off.wait_bound_us(u64::MAX), || transfer_on(&bus, &clock, &[7]));
+    assert_eq!(r, Err(SpiError::Busy), "the bus itself refuses a call that finds its session");
+    assert!(gate.bounds.borrow().is_empty());
+    assert_eq!(clock.peek(), 0);
+    assert!(gate.foreign.get().is_some());
+}
+
+/// **Canary** `spi-wait-policy-canary`: the build's policy ignores the option.
+#[test]
+fn the_build_waits_exactly_when_the_option_is_on() {
+    let p = Policy::CONFIGURED;
+    if cfg!(feature = "spi-clock-floor") && cfg!(feature = "spi-bus-wait") {
+        assert_eq!(p.wait_us, azos_limits::SPI_BUS_WAIT_US as u64);
+        assert!(p.wait_us >= wire_us(azos_devif::spi::MAX_BYTES + 1, p.floor_hz), "it covers the longest transfer at the floor");
+        assert!(gate_for(&p, &Unused).is_some());
+    } else {
+        assert_eq!(p.wait_us, 0, "no bound, no wait");
+        assert!(gate_for(&p, &Unused).is_none());
+    }
+}
+
+struct Unused;
+impl BusOwner for Unused {
+    fn own(&self, _: u64) -> Result<(), SpiError> {
+        Ok(())
+    }
+    fn disown(&self) {}
+}
+
+#[test]
+fn the_longest_transfer_at_the_floor_is_what_the_default_bound_covers() {
+    assert_eq!(wire_us(33, 10_000), 26_400, "33 bytes at the default floor of 10 kHz");
+    assert_eq!(wire_us(33, 1_000), 264_000);
+    assert_eq!(wire_us(1, 0), 8_000_000, "a zero rate counts as 1 Hz, not a division by zero");
+}
+
+#[test]
+fn a_port_takes_the_builds_wait_bound_unless_it_sets_its_own() {
+    use crate::spi::{SpiPort, SPI_WAIT_BUILD};
+    assert_eq!(SpiPort::new(0, 1).wait_us, SPI_WAIT_BUILD);
+    assert_eq!(SpiPort::from_badge(1 << 8 | 2).wait_us, SPI_WAIT_BUILD, "a badge names no bound");
+    assert_eq!(SpiPort::new(0, 1).waiting(500).wait_us, 500);
+    assert_eq!((SpiPort::new(0, 1).waiting(0).bus, SpiPort::new(3, 1).waiting(0).bus), (0, 3));
+    let p = Policy::new(10_000, 50).with_wait(60_000);
+    assert_eq!(p.wait_bound_us(u64::from(SPI_WAIT_BUILD)), 60_000, "the build's bound is the longest a port may wait");
 }

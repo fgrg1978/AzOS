@@ -549,6 +549,10 @@ pub(crate) fn install_sched_hooks() {
     if canary!("console-drop") {
         azos_drv_sys::uart::set_console_wait_veto(console_drop_veto);
     }
+    // A caller that finds a SPI bus owned waits for it only where it may sleep
+    // (Kconfig SPI_BUS_WAIT); elsewhere it is answered BUSY.
+    #[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
+    azos_drv_bus::spi::set_can_sleep_hook(task_may_sleep);
     // The flight recorder asks the same question: an RT caller of
     // `logger_flush` hands the flush to the `log-flush` task. Runtime gate
     // canary `canary=rt-probe-skip`: the probe is never installed (ktest
@@ -1162,6 +1166,14 @@ fn rt_console_wire_check() {
             azos_sched::current_task_tid(), azos_sched::current_task_name(),
             azos_sched::scheduler::current_task_base_priority());
     }
+}
+
+/// This context may sleep: a task, preemption on, interrupts on (the
+/// `WaitSeam` refuses a sleep elsewhere, but a bus owner's wait must know
+/// before it queues).
+#[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
+fn task_may_sleep() -> bool {
+    azos_sched::current_task_tid() != 0 && azos_sync::preempt::irqs_enabled() && !azos_sync::preempt::disabled()
 }
 
 /// Kconfig `RT_BLOCK_IO_CHECK`: the block layer's entry check. A task whose

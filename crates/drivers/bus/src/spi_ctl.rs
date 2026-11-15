@@ -23,8 +23,23 @@
 //! and the caller sleeps or polls with preemption on, so the time preemption
 //! is off no longer depends on the SCLK. A transfer in flight owns the bus
 //! (a session): every other call is refused [`SpiError::Busy`], never held
-//! up. A stall (no byte moved for the wire time of one byte) times out the
+//! up, unless the build waits for the bus ([`Policy::wait_us`], below). A
+//! stall (no byte moved for the wire time of one byte) times out the
 //! transfer, whoever was descheduled meanwhile.
+//!
+//! # Waiting for a bus
+//!
+//! With a wait bound ([`Policy::wait_us`], Kconfig `SPI_BUS_WAIT_US`) a caller
+//! that finds the bus owned sleeps until the session ends or its own bound
+//! passes ([`owned`]); the session's owner runs at the waiter's priority
+//! meanwhile (`azos_sync::pi_owner::PiOwner`, the wait graph's claim donation:
+//! no priority inversion behind a slow transfer). Past the bound the caller is
+//! answered [`SpiError::WaitTimeout`], never dropped. A caller that cannot
+//! sleep (atomic context) or passes a zero bound is answered
+//! [`SpiError::Busy`] as without the option, and a chip select held between
+//! transfers ([`SpiError::Held`]) stays a refusal: its owner is not a session.
+//! The ownership is taken before the bus is touched and given back after, so
+//! the bus's own session check never fires for a caller that waited.
 //!
 //! With a floor ([`Policy::floor_hz`]) a setup whose rate is below it is
 //! refused ([`SpiError::BelowFloor`]): the floor bounds how long one transfer
@@ -78,8 +93,10 @@ pub enum SpiError {
     Length,
     /// The rate the controller would clock is below [`Policy::floor_hz`].
     BelowFloor,
-    /// A transfer in flight owns the bus.
+    /// A transfer in flight owns the bus, and the caller does not wait for it.
     Busy,
+    /// A transfer in flight owned the bus past the caller's wait bound.
+    WaitTimeout,
 }
 
 /// What bounds a transfer's hold of the bus; `0` switches a bound off.
@@ -89,24 +106,45 @@ pub struct Policy {
     pub floor_hz: u32,
     /// The longest one step holds the controller's lock, microseconds.
     pub hold_us: u64,
+    /// The longest a caller waits for a bus another's session owns,
+    /// microseconds; 0 answers [`SpiError::Busy`] at once.
+    pub wait_us: u64,
 }
 
 impl Policy {
     /// No floor, and a transfer is one hold of the lock.
-    pub const OFF: Policy = Policy { floor_hz: 0, hold_us: 0 };
+    pub const OFF: Policy = Policy { floor_hz: 0, hold_us: 0, wait_us: 0 };
 
     pub const fn new(floor_hz: u32, hold_us: u64) -> Policy {
-        Policy { floor_hz, hold_us }
+        Policy { floor_hz, hold_us, wait_us: 0 }
+    }
+
+    /// The same with a wait bound for a bus another's session owns.
+    pub const fn with_wait(self, wait_us: u64) -> Policy {
+        Policy { wait_us, ..self }
     }
 
     /// What the build asks: with Kconfig `SPI_CLOCK_FLOOR` (cargo feature
     /// `spi-clock-floor`) the floor `SPI_MIN_SCLK_HZ` and the hold bound
-    /// `SPI_MAX_HOLD_US`, else [`Policy::OFF`].
+    /// `SPI_MAX_HOLD_US`, else [`Policy::OFF`]; with `SPI_BUS_WAIT` (feature
+    /// `spi-bus-wait`, which needs the steps) also the wait bound
+    /// `SPI_BUS_WAIT_US`.
     pub const CONFIGURED: Policy = if cfg!(feature = "spi-clock-floor") && !cfg!(feature = "spi-floor-policy-canary") {
-        Policy::new(azos_limits::SPI_MIN_SCLK_HZ as u32, azos_limits::SPI_MAX_HOLD_US as u64)
+        let p = Policy::new(azos_limits::SPI_MIN_SCLK_HZ as u32, azos_limits::SPI_MAX_HOLD_US as u64);
+        if cfg!(feature = "spi-bus-wait") && !cfg!(feature = "spi-wait-policy-canary") {
+            p.with_wait(azos_limits::SPI_BUS_WAIT_US as u64)
+        } else {
+            p
+        }
     } else {
         Policy::OFF
     };
+
+    /// The bound of one caller's wait: the build's, or the caller's own when
+    /// that is shorter (`caller_us`: how long it is willing to wait).
+    pub fn wait_bound_us(&self, caller_us: u64) -> u64 {
+        if cfg!(feature = "spi-wait-caller-bound-canary") { self.wait_us } else { self.wait_us.min(caller_us) }
+    }
 }
 
 /// How far a transfer got.
@@ -131,6 +169,21 @@ impl Cursor {
         cfg!(feature = "spi-stall-wall-clock-canary") && now.wrapping_sub(self.mark) >= self.stall
     }
 }
+
+/// The wire time of `bytes` at `hz`, microseconds, rounded up.
+pub const fn wire_us(bytes: usize, hz: u32) -> u64 {
+    (bytes as u64 * 8 * 1_000_000).div_ceil(if hz == 0 { 1 } else { hz as u64 })
+}
+
+/// The wait for a bus covers the longest session in flight: a register byte
+/// and the longest `Spi` request at the floor (Kconfig `SPI_BUS_WAIT_US`).
+const _: () = {
+    let p = Policy::CONFIGURED;
+    assert!(
+        p.wait_us == 0 || p.wait_us >= wire_us(azos_devif::spi::MAX_BYTES + 1, p.floor_hz),
+        "SPI_BUS_WAIT_US must cover one longest transfer at SPI_MIN_SCLK_HZ"
+    );
+};
 
 /// The bound of a wait for `bytes` on the wire at `hz`: twice the wire time
 /// plus [`WAIT_SLACK_US`].
@@ -308,6 +361,39 @@ pub trait Master {
         self.end(cs, r.is_err(), keep);
         r
     }
+}
+
+/// Who decides which caller owns a bus while it works on it: the ownership a
+/// waiting caller sleeps on (`azos_sync::pi_owner::PiOwner` in the kernel).
+pub trait BusOwner {
+    /// Own the bus for the caller, waiting at most `bound_us` while the owner
+    /// runs at the caller's priority: [`SpiError::Busy`] at once for a zero
+    /// bound or a caller that cannot sleep, [`SpiError::WaitTimeout`] past
+    /// the bound.
+    fn own(&self, bound_us: u64) -> Result<(), SpiError>;
+    /// Give the bus back and wake its waiters.
+    fn disown(&self);
+}
+
+/// `gate` when the policy waits for a bus, else none: the bus then answers
+/// [`SpiError::Busy`] to a caller that finds a session in flight.
+pub fn gate_for<'a>(policy: &Policy, gate: &'a dyn BusOwner) -> Option<&'a dyn BusOwner> {
+    if policy.wait_us > 0 || cfg!(feature = "spi-wait-gate-canary") { Some(gate) } else { None }
+}
+
+/// Run `f` (apply a setup, or a whole transfer) with the bus owned, waiting at
+/// most `bound_us` for it ([`Policy::wait_bound_us`]); `f` alone without a
+/// gate. The ownership is given back whatever `f` answers.
+pub fn owned<R>(
+    gate: Option<&dyn BusOwner>, bound_us: u64, f: impl FnOnce() -> Result<R, SpiError>,
+) -> Result<R, SpiError> {
+    let Some(g) = gate else { return f() };
+    g.own(bound_us)?;
+    let r = f();
+    if r.is_ok() || !cfg!(feature = "spi-wait-release-canary") {
+        g.disown();
+    }
+    r
 }
 
 /// A transfer in flight, in the bus that owns it.

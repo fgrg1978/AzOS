@@ -17,6 +17,15 @@ pub const SPI_MAX_DEVICES: usize = 8;
 /// transfer in flight owns the bus: not a fault, the caller may retry.
 pub const SPI_BUSY: i32 = -2;
 
+/// What the data calls return when the caller waited for a bus another
+/// transfer owned and its bound passed (Kconfig `SPI_BUS_WAIT`): the caller
+/// may retry, the transfer was not started.
+pub const SPI_WAIT_TIMEOUT: i32 = -3;
+
+/// The `wait_us` of a caller that takes the build's own bound
+/// (`SPI_BUS_WAIT_US`, `spi_ctl::Policy::wait_bound_us`).
+pub const SPI_WAIT_BUILD: u32 = u32::MAX;
+
 /// Whether a refused clock request (`set_speed`) is final: a rate below the
 /// floor is not retried at the port's default clock, which the part may not
 /// take. Any other refusal keeps the clock the port has.
@@ -31,6 +40,8 @@ pub enum Refusal {
     Floor,
     /// A transfer in flight owns the bus.
     Busy,
+    /// A transfer in flight owned the bus past the caller's wait bound.
+    Timeout,
     /// The controller cannot (or no controller).
     Other,
 }
@@ -134,7 +145,7 @@ mod sim {
     ///
     /// Simulation: writes tx bytes to device register file starting at offset 0,
     /// then copies from register file into rx.
-    pub fn spi_transfer(bus: u8, cs: u8, tx: &[u8], rx: &mut [u8]) -> i32 {
+    pub fn spi_transfer(bus: u8, cs: u8, tx: &[u8], rx: &mut [u8], _wait_us: u32) -> i32 {
         let mut state = SPI.lock();
         match state.find(bus, cs) {
             Some(i) => {
@@ -153,7 +164,7 @@ mod sim {
     }
 
     /// Write-only SPI transaction.
-    pub fn spi_write(bus: u8, cs: u8, data: &[u8]) -> i32 {
+    pub fn spi_write(bus: u8, cs: u8, data: &[u8], _wait_us: u32) -> i32 {
         let mut state = SPI.lock();
         match state.find(bus, cs) {
             Some(i) => {
@@ -169,7 +180,7 @@ mod sim {
     /// Read from a device register via SPI.
     ///
     /// Sends register address, then reads `buf.len()` bytes starting from that register.
-    pub fn spi_read(bus: u8, cs: u8, reg: u8, buf: &mut [u8]) -> i32 {
+    pub fn spi_read(bus: u8, cs: u8, reg: u8, buf: &mut [u8], _wait_us: u32) -> i32 {
         let state = SPI.lock();
         match state.find(bus, cs) {
             Some(i) => {
@@ -196,7 +207,7 @@ mod sim {
     /// hold. The simulation has no wire to retime: it remembers the setup (what
     /// `spi_info` and `spi_programmed` report) and refuses a clock above
     /// [`SIM_SPEED_CEILING_HZ`], leaving the setup it had.
-    pub fn spi_apply(bus: u8, cs: u8, mode: u8, hz: u32, held: bool) -> Result<(), Refusal> {
+    pub fn spi_apply(bus: u8, cs: u8, mode: u8, hz: u32, held: bool, _wait_us: u32) -> Result<(), Refusal> {
         if hz > SIM_SPEED_CEILING_HZ {
             return Err(Refusal::Other);
         }
@@ -242,15 +253,15 @@ mod none {
     /// No controller is driven: every call fails.
     pub const SPI_CONTROLLER_DRIVEN: bool = false;
 
-    pub fn spi_transfer(_bus: u8, _cs: u8, _tx: &[u8], _rx: &mut [u8]) -> i32 { -1 }
+    pub fn spi_transfer(_bus: u8, _cs: u8, _tx: &[u8], _rx: &mut [u8], _wait_us: u32) -> i32 { -1 }
 
-    pub fn spi_write(_bus: u8, _cs: u8, _data: &[u8]) -> i32 { -1 }
+    pub fn spi_write(_bus: u8, _cs: u8, _data: &[u8], _wait_us: u32) -> i32 { -1 }
 
-    pub fn spi_read(_bus: u8, _cs: u8, _reg: u8, _buf: &mut [u8]) -> i32 { -1 }
+    pub fn spi_read(_bus: u8, _cs: u8, _reg: u8, _buf: &mut [u8], _wait_us: u32) -> i32 { -1 }
 
     pub fn spi_detect(_bus: u8, _cs: u8) -> bool { false }
 
-    pub fn spi_apply(_bus: u8, _cs: u8, _mode: u8, _hz: u32, _held: bool) -> Result<(), super::Refusal> {
+    pub fn spi_apply(_bus: u8, _cs: u8, _mode: u8, _hz: u32, _held: bool, _wait_us: u32) -> Result<(), super::Refusal> {
         Err(super::Refusal::Other)
     }
 
@@ -269,13 +280,16 @@ pub use none::*;
 // transfer is a session of steps, each under the controller's spinlock for at
 // most `SPI_MAX_HOLD_US` (the lock is free between steps), and a setup below
 // `SPI_MIN_SCLK_HZ` is refused; without it a transfer is one hold of the lock,
-// as long as the wire time `spi_ctl::wire_budget_us` bounds.
+// as long as the wire time `spi_ctl::wire_budget_us` bounds. With Kconfig
+// `SPI_BUS_WAIT` a caller that finds a bus owned waits for it, bounded, the
+// owner running at the waiter's priority (`spi_ctl::owned`).
 
 #[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
 mod board {
-    use super::{Refusal, SPI_BUSY};
-    use crate::spi_ctl::{transfer_stepped, Bus, Policy, SpiError, Stepper};
+    use super::{Refusal, SPI_BUSY, SPI_WAIT_TIMEOUT};
+    use crate::spi_ctl::{gate_for, owned, transfer_stepped, Bus, BusOwner, Policy, SpiError, Stepper};
     use azos_drvkit::Window;
+    use azos_sync::pi_owner::{OwnError, PiOwner};
     use azos_sync::SpinLock;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -290,6 +304,48 @@ mod board {
             || (POLICY.floor_hz >= azos_devif::spi::SPEED_MIN_HZ && POLICY.floor_hz <= azos_devif::spi::SPEED_DEFAULT_HZ),
         "SPI_MIN_SCLK_HZ must lie between the interface's slowest clock and the default clock"
     );
+
+    azos_common::ro_hook! {
+        /// The kernel's "this context may sleep" (registered at boot). Unset:
+        /// no caller may, and a bus another transfer owns answers BUSY.
+        static CAN_SLEEP: fn() -> bool;
+    }
+
+    /// Register the test for a context that may sleep.
+    pub fn set_can_sleep_hook(f: fn() -> bool) {
+        CAN_SLEEP.set(f);
+    }
+
+    /// A bus's ownership, which a caller that finds it owned waits on.
+    static OWNERS: [PiOwner; SPI_BUS_COUNT] = [const { PiOwner::new() }; SPI_BUS_COUNT];
+
+    /// `OWNERS[.0]` as [`BusOwner`], with the kernel's clock and its test for a context that may sleep.
+    struct Gate(usize);
+
+    static GATES: [Gate; SPI_BUS_COUNT] = [Gate(0), Gate(1), Gate(2), Gate(3)];
+    const _: () = assert!(SPI_BUS_COUNT == 4, "GATES lists one gate per bus");
+
+    fn now_ns() -> u64 {
+        (azos_time::now() as u128 * 1_000_000_000 / azos_time::freq().max(1) as u128) as u64
+    }
+
+    impl BusOwner for Gate {
+        fn own(&self, bound_us: u64) -> Result<(), SpiError> {
+            let may_sleep = matches!(CAN_SLEEP.get(), Some(f) if f());
+            OWNERS[self.0].own(bound_us.saturating_mul(1_000), may_sleep, &now_ns).map_err(|e| match e {
+                OwnError::Busy => SpiError::Busy,
+                OwnError::TimedOut => SpiError::WaitTimeout,
+            })
+        }
+        fn disown(&self) {
+            OWNERS[self.0].disown();
+        }
+    }
+
+    /// The gate of `bus` when the build waits for a bus.
+    fn gate(bus: u8) -> Option<&'static dyn BusOwner> {
+        GATES.get(bus as usize).and_then(|g| gate_for(&POLICY, g))
+    }
 
     /// Wait for the wire with the controller's lock released: sleep when the
     /// wait is at least a hold long and the context may, else poll.
@@ -410,33 +466,41 @@ mod board {
         match r {
             Some(Ok(())) => 0,
             Some(Err(SpiError::Busy)) => SPI_BUSY,
+            Some(Err(SpiError::WaitTimeout)) => SPI_WAIT_TIMEOUT,
             _ => -1,
         }
     }
 
     /// Full duplex on `cs`: `tx` out, `rx` (as long) in, one chip-select
     /// assertion.
-    pub fn spi_transfer(bus: u8, cs: u8, tx: &[u8], rx: &mut [u8]) -> i32 {
+    ///
+    /// A bus another transfer owns answers BUSY, or (Kconfig `SPI_BUS_WAIT`)
+    /// is waited for at most `wait_us` (the build's bound when longer):
+    /// `SPI_WAIT_TIMEOUT` past it.
+    pub fn spi_transfer(bus: u8, cs: u8, tx: &[u8], rx: &mut [u8], wait_us: u32) -> i32 {
         if POLICY.hold_us == 0 {
             return code(on(bus, |c| with_bus!(c, b => b.transfer(cs, tx, rx))));
         }
         let mut at_bus = |f: &mut dyn FnMut(&mut dyn Stepper)| {
             let _ = on(bus, |c| with_bus!(c, b => f(b)));
         };
-        code(Some(transfer_stepped(&mut at_bus, &mut pause, cs, tx, rx)))
+        let r = owned(gate(bus), POLICY.wait_bound_us(u64::from(wait_us)), || {
+            transfer_stepped(&mut at_bus, &mut pause, cs, tx, rx)
+        });
+        code(Some(r))
     }
 
     /// `data` out, what comes in dropped.
-    pub fn spi_write(bus: u8, cs: u8, data: &[u8]) -> i32 {
+    pub fn spi_write(bus: u8, cs: u8, data: &[u8], wait_us: u32) -> i32 {
         let mut sink = [0u8; azos_devif::spi::MAX_BYTES];
         match sink.get_mut(..data.len()) {
-            Some(rx) => spi_transfer(bus, cs, data, rx),
+            Some(rx) => spi_transfer(bus, cs, data, rx, wait_us),
             None => -1,
         }
     }
 
     /// `reg`, then `buf.len()` bytes clocked in after it; the count read.
-    pub fn spi_read(bus: u8, cs: u8, reg: u8, buf: &mut [u8]) -> i32 {
+    pub fn spi_read(bus: u8, cs: u8, reg: u8, buf: &mut [u8], wait_us: u32) -> i32 {
         const N: usize = azos_devif::spi::MAX_BYTES + 1;
         let n = buf.len() + 1;
         if n > N {
@@ -444,7 +508,7 @@ mod board {
         }
         let (mut tx, mut rx) = ([0u8; N], [0u8; N]);
         tx[0] = reg;
-        let r = spi_transfer(bus, cs, &tx[..n], &mut rx[..n]);
+        let r = spi_transfer(bus, cs, &tx[..n], &mut rx[..n], wait_us);
         if r != 0 {
             return r;
         }
@@ -473,12 +537,18 @@ mod board {
     }
 
     /// Program `cs`'s mode, clock and hold.
-    pub fn spi_apply(bus: u8, cs: u8, mode: u8, hz: u32, held: bool) -> Result<(), Refusal> {
-        match on(bus, |c| with_bus!(c, b => b.apply(cs, mode, hz, held))) {
-            Some(Ok(())) => Ok(()),
-            Some(Err(SpiError::BelowFloor)) => Err(Refusal::Floor),
-            Some(Err(SpiError::Busy)) => Err(Refusal::Busy),
-            _ => Err(Refusal::Other),
+    ///
+    /// Waits for a bus another transfer owns as `spi_transfer` does.
+    pub fn spi_apply(bus: u8, cs: u8, mode: u8, hz: u32, held: bool, wait_us: u32) -> Result<(), Refusal> {
+        let r = owned(gate(bus), POLICY.wait_bound_us(u64::from(wait_us)), || {
+            on(bus, |c| with_bus!(c, b => b.apply(cs, mode, hz, held))).unwrap_or(Err(SpiError::NoChipSelect))
+        });
+        match r {
+            Ok(()) => Ok(()),
+            Err(SpiError::BelowFloor) => Err(Refusal::Floor),
+            Err(SpiError::Busy) => Err(Refusal::Busy),
+            Err(SpiError::WaitTimeout) => Err(Refusal::Timeout),
+            Err(_) => Err(Refusal::Other),
         }
     }
 
@@ -544,17 +614,26 @@ static SETUPS: azos_sync::SpinLock<[Setup; SPI_MAX_DEVICES]> =
 pub struct SpiPort {
     pub bus: u8,
     pub cs:  u8,
+    /// The longest this port waits for a bus another transfer owns,
+    /// microseconds; the build's bound (`SPI_BUS_WAIT_US`) when that is
+    /// shorter, 0 never waits.
+    pub wait_us: u32,
 }
 
 impl SpiPort {
     pub const fn new(bus: u8, cs: u8) -> Self {
-        SpiPort { bus, cs }
+        SpiPort { bus, cs, wait_us: SPI_WAIT_BUILD }
+    }
+
+    /// This port waiting at most `us` microseconds for a busy bus.
+    pub const fn waiting(self, us: u32) -> Self {
+        SpiPort { wait_us: us, ..self }
     }
 
     /// The port an endpoint badge names (`bus << 8 | cs`).
     pub const fn from_badge(badge: u32) -> Self {
         let (bus, cs) = spi::unbadge(badge);
-        SpiPort { bus, cs }
+        SpiPort::new(bus, cs)
     }
 
     /// `NO_RESOURCE` unless a device answers the chip select.
@@ -571,19 +650,30 @@ impl SpiPort {
             .unwrap_or(Setup { used: true, bus: self.bus, cs: self.cs, ..Setup::empty() })
     }
 
+    /// Where this chip select's setup lives in `table`: its entry, else a free
+    /// one; `None` when the table is full.
+    fn slot_in(&self, table: &[Setup; SPI_MAX_DEVICES]) -> Option<usize> {
+        table
+            .iter()
+            .position(|s| s.used && s.bus == self.bus && s.cs == self.cs)
+            .or_else(|| table.iter().position(|s| !s.used))
+    }
+
     /// Run one bus operation for this chip select: its setup (mode, clock,
     /// hold) is programmed first. The controller keeps a setup per chip
     /// select, so no table lock is held while the operation runs: another
     /// chip select cannot retime this one's transfer, and the bus is not held
     /// off other tasks for the table's sake. `BUSY` while a transfer in
-    /// flight owns the bus; `FAULT` when the controller refuses a setup it
-    /// accepted before.
+    /// flight owns the bus and this port does not wait for it, `TIMEOUT` when
+    /// it waited and its bound passed; `FAULT` when the controller refuses a
+    /// setup it accepted before.
     fn on_bus<T>(&self, op: impl FnOnce() -> Result<T, u32>) -> Result<T, u32> {
         self.present()?;
         let s = self.setup_in(&SETUPS.lock());
-        match spi_apply(self.bus, self.cs, s.mode, s.hz, s.held) {
+        match spi_apply(self.bus, self.cs, s.mode, s.hz, s.held, self.wait_us) {
             Ok(()) => {}
             Err(Refusal::Busy) => return Err(outcome::BUSY),
+            Err(Refusal::Timeout) => return Err(outcome::TIMEOUT),
             Err(_) => return Err(outcome::FAULT),
         }
         op()
@@ -597,30 +687,40 @@ impl SpiPort {
         if let Err(c) = self.present() {
             return Out::err(c);
         }
-        let mut table = SETUPS.lock();
-        let at = match table.iter().position(|s| s.used && s.bus == self.bus && s.cs == self.cs) {
-            Some(i) => i,
-            None => match table.iter().position(|s| !s.used) {
-                Some(i) => i,
-                None => return Out::err(outcome::BUSY),
-            },
+        let next = {
+            let table = SETUPS.lock();
+            if self.slot_in(&table).is_none() {
+                return Out::err(outcome::BUSY);
+            }
+            let mut next = self.setup_in(&table);
+            edit(&mut next);
+            next
         };
-        let mut next = self.setup_in(&table);
-        edit(&mut next);
-        match spi_apply(self.bus, self.cs, next.mode, next.hz, next.held) {
+        // The table lock is not held here: the call may wait for the bus.
+        match spi_apply(self.bus, self.cs, next.mode, next.hz, next.held, self.wait_us) {
             Ok(()) => {}
             Err(Refusal::Floor) => return Out::err(outcome::BAD_ARGUMENT),
             Err(Refusal::Busy) => return Out::err(outcome::BUSY),
+            Err(Refusal::Timeout) => return Out::err(outcome::TIMEOUT),
             Err(Refusal::Other) => return Out::err(outcome::UNSUPPORTED),
         }
-        table[at] = next;
+        let mut table = SETUPS.lock();
+        match self.slot_in(&table) {
+            Some(at) => table[at] = next,
+            None => return Out::err(outcome::BUSY),
+        }
         Out::ok(())
     }
 }
 
 /// The interface's code for a data call that failed.
-fn failed(n: i32) -> u32 {
-    if n == SPI_BUSY { outcome::BUSY } else { outcome::FAULT }
+pub fn failed(n: i32) -> u32 {
+    match n {
+        SPI_BUSY => outcome::BUSY,
+        SPI_WAIT_TIMEOUT if !cfg!(feature = "spi-wait-error-canary") => outcome::TIMEOUT,
+        SPI_WAIT_TIMEOUT => outcome::BUSY,
+        _ => outcome::FAULT,
+    }
 }
 
 /// Up to [`MAX_BYTES`] bytes of a request, or the refusal.
@@ -642,7 +742,7 @@ impl azos_devif::Spi for SpiPort {
         };
         let r = self.on_bus(|| {
             let mut rx = [0u8; MAX_BYTES];
-            match spi_transfer(self.bus, self.cs, &tx[..n], &mut rx[..n]) {
+            match spi_transfer(self.bus, self.cs, &tx[..n], &mut rx[..n], self.wait_us) {
                 0 => Ok(Bytes::from_slice(&rx[..n])),
                 e => Err(failed(e)),
             }
@@ -659,7 +759,7 @@ impl azos_devif::Spi for SpiPort {
             Ok(n) => n,
             Err(c) => return Out::err(c),
         };
-        let r = self.on_bus(|| match spi_write(self.bus, self.cs, &tx[..n]) {
+        let r = self.on_bus(|| match spi_write(self.bus, self.cs, &tx[..n], self.wait_us) {
             0 => Ok(()),
             e => Err(failed(e)),
         });
@@ -676,7 +776,7 @@ impl azos_devif::Spi for SpiPort {
         }
         let r = self.on_bus(|| {
             let mut buf = [0u8; MAX_BYTES];
-            let n = spi_read(self.bus, self.cs, reg as u8, &mut buf[..len]);
+            let n = spi_read(self.bus, self.cs, reg as u8, &mut buf[..len], self.wait_us);
             if n < 0 {
                 return Err(failed(n));
             }

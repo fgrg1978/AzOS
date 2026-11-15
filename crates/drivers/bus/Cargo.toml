@@ -24,10 +24,18 @@ spi-dw = []
 # Kconfig SPI_CLOCK_FLOOR: a clock floor and bounded holds of the SPI
 # controller's lock (src/spi_ctl.rs, src/spi.rs).
 spi-clock-floor = []
+# Kconfig SPI_BUS_WAIT: a caller waits for a bus another transfer owns, the
+# owner running at the waiter's priority (src/spi_ctl.rs, src/spi.rs).
+spi-bus-wait = []
 # Canaries of src/spi_ctl.rs, src/spi_pl022.rs and src/spi_dw.rs
 # (tests/host/drivers-tests turns each red); never enabled in a build.
 spi-cs-polarity-canary = []
 spi-hold-canary = []
+spi-wait-policy-canary = []
+spi-wait-caller-bound-canary = []
+spi-wait-gate-canary = []
+spi-wait-release-canary = []
+spi-wait-error-canary = []
 spi-native-frame-canary = []
 spi-pl022-divider-canary = []
 spi-pl022-identity-canary = []

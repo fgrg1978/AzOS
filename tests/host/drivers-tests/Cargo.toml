@@ -79,10 +79,18 @@ spi-masters = []
 # Kconfig SPI_CLOCK_FLOOR: the build's own policy (`Policy::CONFIGURED`) is
 # the floor and the hold bound of the Kconfig limits, not off.
 spi-clock-floor = []
+# Kconfig SPI_BUS_WAIT: the build's policy waits for a bus another transfer owns
+# (`Policy::CONFIGURED.wait_us` is the Kconfig bound, not 0).
+spi-bus-wait = []
 # Their canaries: each turns its test in spi_ctl_tests.rs, spi_pl022_tests.rs
 # or spi_dw_tests.rs red.
 spi-cs-polarity-canary = []
 spi-hold-canary = []
+spi-wait-policy-canary = []
+spi-wait-caller-bound-canary = []
+spi-wait-gate-canary = []
+spi-wait-release-canary = []
+spi-wait-error-canary = []
 spi-native-frame-canary = []
 spi-pl022-divider-canary = []
 spi-pl022-identity-canary = []

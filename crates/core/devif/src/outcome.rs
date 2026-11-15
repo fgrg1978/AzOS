@@ -33,6 +33,9 @@ pub const REFUSED: u32 = 8;
 /// server (a capability that does not resolve, an endpoint nobody serves, a
 /// reply that was not the interface's).
 pub const NO_SERVER: u32 = 9;
+/// A bounded wait for a resource another holds ran past its bound (the caller
+/// may retry; nothing was started).
+pub const TIMEOUT: u32 = 10;
 
 /// An op's answer: the outcome code and the value that goes with a served
 /// read (zero otherwise). One word for the code and the value's words.
