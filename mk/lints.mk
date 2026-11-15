@@ -22,9 +22,12 @@ CHECK_DEFCONFIG_riscv64 = config/defconfigs/$(CHECK_PRESET)-sbc-riscv64-dev+$(CH
 CHECK_DEFCONFIG_aarch64 = config/defconfigs/$(CHECK_PRESET)-sbc-aarch64-dev+$(CHECK_OVERLAYS).config
 CHECK_DEFCONFIG_x86_64  = config/defconfigs/$(CHECK_PRESET)-sbc-x86_64-dev+$(CHECK_OVERLAYS).config
 CHECK_KCONFIG := $(OUT_BUILD)/check-$(ARCH)-$(CHECK_PRESET).config
-# The image table the kernel `include!`s, made when missing (order-only: a
-# type-check never waits for a userspace rebuild; `make` refreshes the table).
-# Without it a fresh worktree's `make check0` failed in azos_sched.
+# The image table the kernel `include!`s, made only when missing: a type-check
+# never waits for a userspace rebuild (`make` refreshes the table). An order-only
+# prerequisite alone is still remade when out of date, which rebuilt the ring-3
+# images and SDK programs for the cell's selection on every check, and the next
+# host-image-table rebuilt them back. Without it a fresh worktree's `make check0`
+# failed in azos_sched.
 CHECK_TABLE_riscv64 := $(IMAGE_HASHES)
 CHECK_TABLE_aarch64 := $(IMAGE_HASHES_AARCH64)
 CHECK_TABLE_x86_64  := $(OUT_BUILD)/image_hashes_x86_64.rs $(THIRDPARTY_HASHES_X86_64)
@@ -51,7 +54,7 @@ CHECK_PROFILE_FLAG = $(if $(filter release,$(CHECK_PROFILE)),--release,--profile
 CHECK_TARGET_DIR ?= $(if $(AZOS_SHARED_TARGET),$(AZOS_SHARED_TARGET)/check-$(ARCH)-$(CHECK_PRESET),$(OUT_TARGET)/check-$(CHECK_PRESET))
 # With a shared target dir the units of this checkout's packages are tagged, so no two checkouts share one.
 CHECK_CARGO_CONFIG = $(if $(and $(AZOS_SHARED_TARGET),$(filter validate,$(CHECK_PROFILE))),-Zprofile-rustflags --config 'profile.validate.rustflags=["--cfg"$(comma)"azos_wt=\"$(AZOS_WT_TAG)\""]' --config 'profile.validate.package."*".rustflags=[]')
-check: | $(CHECK_TABLE_$(ARCH))
+check: | $(filter-out $(wildcard $(CHECK_TABLE_$(ARCH))),$(CHECK_TABLE_$(ARCH)))
 	@test -n "$(CHECK_DEFCONFIG_$(ARCH))" || { echo "[CHECK] unknown ARCH=$(ARCH) (riscv64, aarch64, x86_64)"; exit 1; }
 	@mkdir -p $(OUT_BUILD)
 	cp "$(CHECK_DEFCONFIG_$(ARCH))" "$(CHECK_KCONFIG)"
