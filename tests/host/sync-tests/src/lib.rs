@@ -887,7 +887,7 @@ mod kmutex_tests {
         }
         assert!(!M.is_locked());
         assert_eq!(*M.try_lock().expect("free after drop"), 1);
-        assert_eq!(M.owner.load(Ordering::Relaxed), word::FREE);
+        assert_eq!(M.core.owner.load(Ordering::Relaxed), word::FREE);
     }
 
     #[test]
@@ -896,15 +896,15 @@ mod kmutex_tests {
         static M: Mutex<u32> = Mutex::new(0);
         let g = M.lock();
         // A sleeper marked the word: the one-CAS unlock must not apply.
-        M.owner.fetch_or(word::WAITERS, Ordering::Relaxed);
+        M.core.owner.fetch_or(word::WAITERS, Ordering::Relaxed);
         drop(g);
-        assert_eq!(M.owner.load(Ordering::Relaxed), word::FREE);
+        assert_eq!(M.core.owner.load(Ordering::Relaxed), word::FREE);
         // A lingering mark on a free word is kept by the next owner.
-        M.owner.store(word::WAITERS, Ordering::Relaxed);
+        M.core.owner.store(word::WAITERS, Ordering::Relaxed);
         let g = M.lock();
-        assert!(word::sleep_on(M.owner.load(Ordering::Relaxed)));
+        assert!(word::sleep_on(M.core.owner.load(Ordering::Relaxed)));
         drop(g);
-        assert_eq!(M.owner.load(Ordering::Relaxed), word::FREE);
+        assert_eq!(M.core.owner.load(Ordering::Relaxed), word::FREE);
     }
 
     #[test]
@@ -975,9 +975,9 @@ mod kmutex_tests {
         let _held = crate::held_table_lock();
         static M: Mutex<u32> = Mutex::new(0);
         let g = M.lock();
-        M.owner.fetch_or(word::WAITERS, Ordering::Relaxed);
+        M.core.owner.fetch_or(word::WAITERS, Ordering::Relaxed);
         drop(g);
-        assert_eq!(M.owner.load(Ordering::Relaxed), word::FREE);
+        assert_eq!(M.core.owner.load(Ordering::Relaxed), word::FREE);
         assert!(M.try_lock().is_some(), "the fast path could not take a released mutex");
     }
 
@@ -992,19 +992,19 @@ mod kmutex_tests {
         assert!(!M.lock().owner_died(), "a normal hand-over reads owner-died");
         // The owner exits holding it with a sleeper marked.
         let g = M.lock();
-        M.owner.fetch_or(word::WAITERS, Ordering::Relaxed);
+        M.core.owner.fetch_or(word::WAITERS, Ordering::Relaxed);
         core::mem::forget(g);
         let before = owner_died_count();
         // No probes on the host: the hook takes the word as the dead task's.
         OWNER_DIED_HOOK.owner_died(M.wait_node(), 0);
         assert_eq!(owner_died_count(), before + 1);
         // Marked and ownerless: the next owner's unlock must be the slow one.
-        assert_eq!(M.owner.load(Ordering::Relaxed), word::WAITERS);
+        assert_eq!(M.core.owner.load(Ordering::Relaxed), word::WAITERS);
         let g = M.lock();
         assert!(g.owner_died(), "the next owner was not told its owner died");
-        assert!(word::sleep_on(M.owner.load(Ordering::Relaxed)), "the mark was lost");
+        assert!(word::sleep_on(M.core.owner.load(Ordering::Relaxed)), "the mark was lost");
         drop(g);
-        assert_eq!(M.owner.load(Ordering::Relaxed), word::FREE);
+        assert_eq!(M.core.owner.load(Ordering::Relaxed), word::FREE);
         assert!(!M.lock().owner_died(), "the flag survived the next normal unlock");
         assert!(!M.try_lock().expect("free").owner_died());
     }

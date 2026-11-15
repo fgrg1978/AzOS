@@ -362,9 +362,9 @@ fn me() -> u32 {
 /// `repr(C)`: `owner` at offset 0 and `waiters` at [`WAITERS_OFFSET`] for
 /// every `T`, so the owner-died hook finds the word from the graph node.
 #[repr(C)]
-struct Core {
+pub(crate) struct Core {
     /// [`word`]: owner TID | WAITERS. The fast path's one CAS.
-    owner: AtomicU32,
+    pub(crate) owner: AtomicU32,
     /// The previous owner exited holding it (owner-died hook); cleared by
     /// the next owner's unlock ([`MutexGuard::owner_died`]). Sits in the
     /// padding before `waiters`.
@@ -382,7 +382,7 @@ struct Core {
 /// A sleeping, priority-inheriting, adaptive mutual-exclusion lock.
 #[repr(C)]
 pub struct Mutex<T: ?Sized> {
-    core: Core,
+    pub(crate) core: Core,
     data: UnsafeCell<T>,
 }
 
