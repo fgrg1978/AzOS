@@ -95,7 +95,7 @@ tests/host/arch-api-tests/src/bbm.rs	10
 tests/host/arch-api-tests/src/cpu_power.rs	7
 tests/host/arch-api-tests/src/idle_deep.rs	10
 tests/host/arch-api-tests/src/ioport.rs	4
-tests/host/arch-api-tests/src/lazy_fp.rs	13
+tests/host/arch-api-tests/src/lazy_fp.rs	12
 tests/host/arch-api-tests/src/lib.rs	110
 tests/host/arch-api-tests/src/pmu.rs	19
 tests/host/arch-api-tests/src/suspend.rs	5

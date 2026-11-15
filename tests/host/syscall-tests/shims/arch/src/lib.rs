@@ -345,6 +345,7 @@ impl azos_arch_api::UserFp for Arch {
     fn fp_set_live(&self, _cpu: usize, _area: usize) {}
     fn fp_user_enable(&self, _frame: usize) {}
     fn fp_user_disable(&self, _frame: usize) {}
+    fn fp_scrub(&self) {}
     fn fp_dirty(&self, _frame: usize) -> bool { true }
     fn fp_without_task(&self) -> bool { false }
 }
