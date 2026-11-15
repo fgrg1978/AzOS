@@ -106,7 +106,7 @@ impl<P: Pwm> Timed for BuzzerHost<P> {
 }
 
 /// The row both harnesses bind for: the buzzer's, moving.
-const PLACE: PlaceSpec = PlaceSpec { host: Host::Kernel, stateless: true, call_budget_us: 0 };
+const PLACE: PlaceSpec = PlaceSpec { host: Host::Kernel, stateless: true, call_budget_us: 0, donate_budget_us: 0 };
 
 /// The caller a request comes from (an endpoint capability that may act).
 const WHO: Caller = Caller { tid: 7, badge: 0, rights: CapPerms::RW, ep: 3 };
