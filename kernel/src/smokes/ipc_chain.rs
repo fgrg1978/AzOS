@@ -35,7 +35,7 @@
 //!   reply answers it, `not ok`.
 //! * `ipc_chain_cancel_notice_reaches_the_server`: a caller whose call a server holds
 //!   is withdrawn (its exit hook) and the server's port gets a call notice with code
-//!   ECANCELED.
+//!   Canceled.
 //! * `ipc_chain_stop_lands_under_an_expired_ceiling`: a server holding a call whose
 //!   ceiling has passed calls the motor interface through `SYS_IPC_CALL` and through
 //!   an io_ring `OP_CALL`: a stop lands, a drive is refused by the gate with a
@@ -47,7 +47,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
-use azos_abi::error::Errno;
+use azos_abi::error::Status;
 use azos_abi::ipc_msg::{MsgDesc, MSG_LATE, MSG_VERSION};
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY};
 use azos_ipc::cap::CapPerms;
@@ -55,6 +55,10 @@ use azos_syscall::SyscallOut;
 
 const PRIO: u32 = 12;
 const NOT_YET: i64 = i64::MIN;
+/// A result word a task has not written yet.
+const UNSET: i64 = -12345;
+/// The task's reservation was refused.
+const NO_RESERVATION: i64 = -12346;
 
 fn dispatch(num: u64, a: [u64; 6], out: &mut SyscallOut) -> i64 {
     let regs = azos_sched::UserRegs::default();
@@ -120,7 +124,7 @@ fn ch_server(k: usize) {
     if k + 1 < HOPS {
         match client_cap(CH_EPS[k + 1]) {
             None => {
-                CH_INFL_RC[k].store(-12345, Ordering::Release);
+                CH_INFL_RC[k].store(UNSET, Ordering::Release);
             }
             Some(ep) => {
                 let mut n = desc(0xBAD, m.deadline + INFLATE_NS);
@@ -143,7 +147,7 @@ fn ch_server(k: usize) {
 
 fn ch_client(_: usize) {
     let Some(ep) = client_cap(CH_EPS[0]) else {
-        CH_CLIENT_RC.store(-12345, Ordering::Release);
+        CH_CLIENT_RC.store(UNSET, Ordering::Release);
         return;
     };
     let d = now_ns() + 2_000_000_000;
@@ -186,7 +190,7 @@ azos_ktest::ktest_late! {
             }
         }
         for k in 0..HOPS - 1 {
-            if CH_INFL_RC[k].load(Ordering::Acquire) != Errno::EADMIT.to_syscall_ret() {
+            if CH_INFL_RC[k].load(Ordering::Acquire) != Status::Admission.to_syscall_ret() {
                 return Err("a nested call past the ceiling was not refused with Admission");
             }
             if CH_INFL_KIND[k].load(Ordering::Relaxed) != azos_syscall::ipc_deadline::ALT_CEILING
@@ -258,7 +262,7 @@ fn late_server(_: usize) {
 
 fn late_client(_: usize) {
     let Some(ep) = client_cap(LATE_EP) else {
-        LATE_RC[0].store(-12345, Ordering::Release);
+        LATE_RC[0].store(UNSET, Ordering::Release);
         return;
     };
     LATE_CALLER.store(azos_sched::current_task_tid() as u64, Ordering::Release);
@@ -354,7 +358,7 @@ fn die_server(_: usize) {
 
 fn die_client(_: usize) {
     let Some(ep) = client_cap(DIE_EP) else {
-        DIE_RC.store(-12345, Ordering::Release);
+        DIE_RC.store(UNSET, Ordering::Release);
         return;
     };
     let mut m = desc(1, now_ns() + 2_000_000_000);
@@ -369,7 +373,7 @@ azos_ktest::ktest_late! {
         crate::ktest::wait("the server never claimed its endpoint", || DIE_READY.load(Ordering::Acquire))?;
         azos_sched::task_create_affinity("r1-die-cli", die_client, 0, PRIO, -1);
         crate::ktest::wait("the call was never completed", || DIE_RC.load(Ordering::Acquire) != NOT_YET)?;
-        if DIE_RC.load(Ordering::Acquire) != Errno::EPEERDIED.to_syscall_ret() {
+        if DIE_RC.load(Ordering::Acquire) != Status::PeerDied.to_syscall_ret() {
             return Err("the caller of a server that died did not get PeerDied");
         }
         if !DIE_HELD.load(Ordering::Acquire) {
@@ -448,11 +452,11 @@ fn bud_root(_: usize) {
     let me = azos_sched::idx_for_tid(azos_sched::current_task_tid()).unwrap_or(usize::MAX);
     let r = Reservation { runtime_us: 8_000, period_us: 40_000, deadline_us: 0, hard: true, cpu_mask: 1, band: false, level: PRIO };
     if rt::reserve(me, r).is_err() {
-        BUD_RC.store(-12346, Ordering::Release);
+        BUD_RC.store(NO_RESERVATION, Ordering::Release);
         return;
     }
     let Some(ep) = client_cap(BUD_EP) else {
-        BUD_RC.store(-12345, Ordering::Release);
+        BUD_RC.store(UNSET, Ordering::Release);
         return;
     };
     // A reservation is refreshed at a wake only when its period has passed (or
@@ -489,7 +493,7 @@ azos_ktest::ktest_late! {
         crate::ktest::wait("the call was never answered", || BUD_RC.load(Ordering::Acquire) != NOT_YET)?;
         match BUD_RC.load(Ordering::Acquire) {
             0 => {}
-            -12346 => return Err("the root's reservation was refused"),
+            NO_RESERVATION => return Err("the root's reservation was refused"),
             rc => {
                 azos_drv_sys::kprintln!("# r1-budget: the root's call returned {} (offer kind/value {:#x})", rc, BUD_REFUSAL.load(Ordering::Relaxed));
                 return Err("the call was not answered");
@@ -644,7 +648,7 @@ fn dm_flood(_: usize) {
         let asked_at = now_ns();
         let mut m = desc(1, asked_at + DM_FLOOD_NS);
         let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
-        if rc == Errno::EADMIT.to_syscall_ret() {
+        if rc == Status::Admission.to_syscall_ret() {
             DM_REFUSED.fetch_add(1, Ordering::Relaxed);
             if azos_decision::get(m.words[0]).is_some_and(|r| r.rule == azos_decision::Rule::CallAdmission as u8) {
                 DM_RECEIPTS.fetch_add(1, Ordering::Relaxed);
@@ -674,12 +678,12 @@ fn dm_loop(_: usize) {
     // before its reservation's is refused (the budget is promised only by then).
     let r = Reservation { runtime_us: 6_000, period_us: DM_PERIOD_MS * 1_000, deadline_us: 10_000, hard: true, cpu_mask: 1, band: false, level: PRIO };
     if rt::reserve(me, r).is_err() {
-        DM_LOOP_RC.store(-12346, Ordering::Release);
+        DM_LOOP_RC.store(NO_RESERVATION, Ordering::Release);
         DM_LOOP_DONE.store(true, Ordering::Release);
         return;
     }
     let Some(ep) = client_cap(DM_FILTER) else {
-        DM_LOOP_RC.store(-12345, Ordering::Release);
+        DM_LOOP_RC.store(UNSET, Ordering::Release);
         DM_LOOP_DONE.store(true, Ordering::Release);
         return;
     };
@@ -724,7 +728,7 @@ azos_ktest::ktest_late! {
         DM_STOP.store(true, Ordering::Release);
         match DM_LOOP_RC.load(Ordering::Acquire) {
             0 => {}
-            -12346 => return Err("the loop's reservation was refused"),
+            NO_RESERVATION => return Err("the loop's reservation was refused"),
             rc => {
                 azos_drv_sys::kprintln!("# r1-demo: a period's call returned {}", rc);
                 return Err("a period's call was refused or failed");
@@ -783,7 +787,7 @@ fn rr_server(_: usize) {
 
 fn rr_client(_: usize) {
     let Some(ep) = client_cap(RR_EP) else {
-        RR_CLIENT.store(-12345, Ordering::Release);
+        RR_CLIENT.store(UNSET, Ordering::Release);
         return;
     };
     let mut m = desc(1, now_ns() + 2_000_000_000);
@@ -867,8 +871,8 @@ azos_ktest::ktest_late! {
         CN_RELEASED.store(true, Ordering::Release);
         crate::ktest::wait("the server never finished", || CN_DONE.load(Ordering::Acquire))?;
         let e = CN_EVENT.load(Ordering::Acquire);
-        let want = CN_KEY << 32 | (azos_abi::syscall_nr::PORT_EVENT_CALL_NOTICE as u64) << 16 | Errno::ECANCELED as u64;
-        if e == want { Ok(()) } else { Err("no call notice with code ECANCELED reached the server's port") }
+        let want = CN_KEY << 32 | (azos_abi::syscall_nr::PORT_EVENT_CALL_NOTICE as u64) << 16 | Status::Canceled as u64;
+        if e == want { Ok(()) } else { Err("no call notice with code Canceled reached the server's port") }
     }
 }
 
