@@ -10,7 +10,7 @@ A driver of this tree is one source written against the driver kit
 (`azos_drvkit`). Kconfig places each driver: `y` links it into the kernel
 (monomorphised, the code it has today), `m` builds it on its own as a signed
 module (`NAME.AZ`) that a ring-3 host loads, unloads and replaces while the
-system runs, and `d` loads the same file into the kernel (designed here, not built). A module
+system runs, and `d` (designed below) loads the same file into the kernel. A module
 is admitted by its signature, never by a table compiled into the kernel, so a
 changed driver is rebuilt and shipped alone. The module declares what it is
 and where it may run; Kconfig decides within that.
@@ -71,9 +71,9 @@ Source: `tools/build/az_module.py`, `tools/sign/sigalg.py`,
 
 The kit is a layer contract like those of `Documentation/contracts/`: one
 set of traits a driver is written over, two implementations, and a table of
-what crosses the boundary. Once the layer files land it takes its rows in
-`tools/lint/layers.tsv` and `tools/lint/hooks.tsv` and one owner in
-`MAINTAINERS.tsv`, and the contract lints check both backends.
+what crosses the boundary. It takes its rows in the layer and hook tables of
+the layer contracts and one owner in the maintainers table, as each contract
+does, and the contract lints check both backends.
 
 - **Traits** (`azos_drvkit`): `Mmio`, `PortIo`, `I2cDev`, `Ticks`.
 - **In-kernel backend** (`y`): the kernel's types implement the traits and
@@ -238,7 +238,7 @@ class ops), each target a landing pad (`BTI` on aarch64, `endbr64` on x86_64,
 `Zicfilp` on riscv64). It needs: a kernel module window within branch reach of
 the kernel text, W^X kernel mappings made at load, the kit's kernel backend
 as `extern "C"` functions, the note's `KERNEL` bit, and a refusal of every
-`SAFETY_READ` or `BEFORE_DEVHOST` module. It is not built yet.
+`SAFETY_READ` or `BEFORE_DEVHOST` module. 
 
 ## Alternatives considered
 

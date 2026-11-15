@@ -90,6 +90,7 @@ and its limits. Authors start from the two templates.
 | [design/rederivable-decisions.md](design/rederivable-decisions.md) | Replaying the decision log on the host, and the slack of a refusal. |
 | [design/trap-and-switch-cost.md](design/trap-and-switch-cost.md) | The cost of traps and address-space switches and how it is kept small. |
 | [design/page-size.md](design/page-size.md) | The base page per ISA and the larger-translation mechanisms. |
+| [design/az-modules.md](design/az-modules.md) | Native driver modules (`.az`): one driver source, placed linked, loaded in ring 3 or in the kernel; the signed format, the kit contract and the lifecycle. |
 | [design/lx-driver-slices.md](design/lx-driver-slices.md) | Linux driver slices in ring 3: the module sources each needs and what running the ext4 module set in a ring-3 server requires. |
 | [design/arch/aarch64-trap-return-windows.md](design/arch/aarch64-trap-return-windows.md) | Masking interrupts across the aarch64 trap return. |
 | [design/forward-secret-link.md](design/forward-secret-link.md) | The forward-secret encrypted companion link. |
