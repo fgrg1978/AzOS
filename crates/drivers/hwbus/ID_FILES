@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+#
+# The drivers with a hwbus.ids file (crates/drivers/<name>/hwbus.ids), one per
+# line. azos_hwbus and azos_safety_list read the files listed here and watch
+# only them and this list: a watch on crates/drivers would rerun both build
+# scripts after any edit under it. A hwbus.ids that is not listed, or a listed
+# one that is missing, fails both builds and the lints tier.
+actuator
+block
+bus
+display
+dma
+fb
+firmware
+gpio
+iommu
+irqchip
+net
+pci
+soc
+sys
+thermal
+usb
+virtio

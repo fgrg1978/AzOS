@@ -197,6 +197,17 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
+# Every hwbus.ids is in the list azos_hwbus and azos_safety_list watch (tools/lint/hwbus_id_files.py).
+if [ "$lints" = 1 ]; then
+    printf "  %-26s" "hwbus id file list..."
+    if out="$(python3 tools/lint/hwbus_id_files.py --self-test 2>&1 && python3 tools/lint/hwbus_id_files.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'
+    fi
+fi
+
 # The committed domain matrix is what the Kconfig tree yields
 # (tools/build/gen_domain_matrix.py; regenerate with it when a symbol, a dependency or a preset changes).
 # The scope lint (tools/lint/domain_scope_lint.py, data tools/lint/domain_scope.tsv) runs its canaries here;

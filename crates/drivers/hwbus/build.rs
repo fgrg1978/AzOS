@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The two match tables of `azos_hwbus` (see `src/tables.rs`).
 //!
-//! Native: every `crates/drivers/*/hwbus.ids`, one `<driver> <selector>
+//! Native: every hwbus.ids `ID_FILES` lists, one `<driver> <selector>
 //! [boot] [if=<KCONFIG_SYMBOL>]` per line. A line whose symbol is not `y` in
 //! `.config` is left out (no `.config`: every line is kept); `if=A|B` keeps it
 //! when either is. Linux:
@@ -21,6 +21,7 @@ use std::process::Command;
 #[allow(dead_code)]
 #[path = "../../core/hwbus-match/src/pattern.rs"]
 mod pattern;
+mod id_files;
 use pattern::{first_overlap, Pattern, ANY};
 
 struct Native {
@@ -70,18 +71,9 @@ fn main() {
     let cfg = config(&root);
 
     // ── Native ──────────────────────────────────────────────────────────
-    let drivers_dir = root.join("crates/drivers");
-    println!("cargo:rerun-if-changed={}", drivers_dir.display());
-    let mut files: Vec<PathBuf> = fs::read_dir(&drivers_dir)
-        .expect("crates/drivers")
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join("hwbus.ids"))
-        .filter(|p| p.is_file())
-        .collect();
-    files.sort();
+    let files = id_files::id_files(&root).unwrap_or_else(|e| panic!("azos_hwbus: {e}"));
     let mut native: Vec<Native> = Vec::new();
     for f in &files {
-        println!("cargo:rerun-if-changed={}", f.display());
         let text = fs::read_to_string(f).unwrap();
         for (n, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap().trim();

@@ -7,6 +7,9 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+#[path = "../../drivers/hwbus/id_files.rs"]
+mod id_files;
+
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     emit_safety_read(&out_dir);
@@ -16,7 +19,7 @@ fn main() {
 /// lines of `config/subsys/Kconfig.drivers`, the closed list of drivers a
 /// safety decision reads (`tools/build/kconfig_to_cargo.py` reads the same
 /// lines), and the ids their hardware-bus drivers answer to: every line of
-/// every `crates/drivers/*/hwbus.ids` whose driver a tag names with
+/// every hwbus.ids (`crates/drivers/hwbus/ID_FILES`) whose driver a tag names with
 /// `hwbus=<driver>,...`, whatever its `if=` says, so the list is the same in
 /// every configuration. No file, no line, or a `hwbus=` name no id file
 /// knows fails the build.
@@ -55,18 +58,10 @@ fn emit_safety_read(out_dir: &std::path::Path) {
     if names.is_empty() {
         fail(&format!("{} lists no safety-read driver", path.display()));
     }
-    let drivers_dir = root.join("crates/drivers");
-    println!("cargo:rerun-if-changed={}", drivers_dir.display());
-    let mut files: Vec<PathBuf> = fs::read_dir(&drivers_dir)
-        .unwrap_or_else(|e| fail(&format!("{} cannot be read ({e})", drivers_dir.display())))
-        .filter_map(|e| e.ok().map(|e| e.path().join("hwbus.ids")))
-        .filter(|p| p.is_file())
-        .collect();
-    files.sort();
+    let files = id_files::id_files(&root).unwrap_or_else(|e| fail(&e));
     let mut ids: Vec<(String, &str)> = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
     for f in &files {
-        println!("cargo:rerun-if-changed={}", f.display());
         let text = fs::read_to_string(f).unwrap_or_else(|e| fail(&format!("{} cannot be read ({e})", f.display())));
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             let mut w = line.split_whitespace();
