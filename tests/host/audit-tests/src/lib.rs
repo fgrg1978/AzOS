@@ -120,14 +120,14 @@ fn a_lapped_reader_is_told_where_and_how_many() {
 /// without a security ring gives none either.
 #[test]
 fn a_ring_of_another_major_is_refused_by_name() {
-    assert_eq!(FORMAT, Version::new(6, 0));
+    assert_eq!(FORMAT, Version::new(1, 0));
     let refused = |major: u16| Some(OpenError::Format(FormatError { surface: "seclog", reader: FORMAT, record: Version::new(major, 0) }));
     let s = segment(MAJOR + 1, 8);
-    assert_eq!(Reader::open(&s.region).err(), refused(7));
+    assert_eq!(Reader::open(&s.region).err(), refused(2));
     let Some(OpenError::Format(e)) = Reader::open(&s.region).err() else { unreachable!() };
-    assert_eq!(e.to_string(), "seclog format 7.0 is newer than this reader's 6.0");
+    assert_eq!(e.to_string(), "seclog format 2.0 is newer than this reader's 1.0");
     let s = segment(MAJOR - 1, 8);
-    assert_eq!(Reader::open(&s.region).err(), refused(5), "no reader of 5 is kept");
+    assert_eq!(Reader::open(&s.region).err(), refused(0), "no reader of 0 is kept");
     let s = segment(0, 8);
     assert_eq!(Reader::open(&s.region).err(), refused(0), "an unversioned ring is no security ring of this format");
     let specs = [RingSpec { source: KLOG, format: 0, slot_bytes: 64, entries: 4 }];
@@ -226,7 +226,7 @@ fn an_unknown_trust_claim_is_refused_not_skipped() {
 #[test]
 fn the_contracts_numbers_are_frozen() {
     assert_eq!(CONTRACT_VERSION, 1);
-    assert_eq!(FORMAT, Version::new(6, 0));
+    assert_eq!(FORMAT, Version::new(1, 0));
     assert_eq!(azos_abi::cap::SHM_KLOG_SEC, 0x5354_0011);
     assert_eq!((SECURITY, ENV_BYTES, HDR_BYTES, PAYLOAD), (4, 32, 192, 208));
     assert_eq!(
@@ -250,11 +250,11 @@ const FROZEN: &[(usize, &[u8])] = &[
     (4, &[1]),
     (8, &[1]),
     (16, &[0xe8, 0x03]),
-    // The ring's descriptor: offset 192, slot 240 bytes, 4 entries, source 4, format 6.
+    // The ring's descriptor: offset 192, slot 240 bytes, 4 entries, source 4, format 1.
     (64, &[0xc0]),
     (68, &[0xf0]),
     (72, &[4]),
-    (76, &[4, 6]),
+    (76, &[4, 1]),
     // The ring: one record claimed.
     (192, &[1]),
     // Slot 0: stamp 2 (record 0, whole), seq 0, ts 7, clock 0, source 4, kind 1, len 60, cpu 1.

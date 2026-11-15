@@ -630,9 +630,9 @@ fn lines_round_trip_and_bad_lines_are_refused() {
     }
     assert_eq!(text::parse(&seam()), Some(Parsed::Seam));
     let other = |major| Some(Parsed::Unsupported(FormatError { surface: "seclog", reader: VERSION_OF, record: Version::new(major, 0) }));
-    assert_eq!(text::parse(b"v1 1 2 0 1 0 0 00"), other(1), "another version is named, not read");
+    assert_eq!(text::parse(b"v2 1 2 0 1 0 0 00"), other(2), "another version is named, not read");
     assert_eq!(text::parse(b"v4 seam"), other(4));
-    for bad in ["v6 1 2 0 1 0 0 0", "v6 1 2 0 1 0 0 0g", "v6 1 2 300 1 0 0 00", "v6 x 2 0 1 0 0 00", "v6 1 2 0 1 0", "vx 1 2 0 1 0 0 00"] {
+    for bad in ["v1 1 2 0 1 0 0 0", "v1 1 2 0 1 0 0 0g", "v1 1 2 300 1 0 0 00", "v1 x 2 0 1 0 0 00", "v1 1 2 0 1 0", "vx 1 2 0 1 0 0 00"] {
         assert_eq!(text::parse(bad.as_bytes()), None, "{bad}");
     }
     let mut r = b.recs[0].clone();
@@ -658,7 +658,7 @@ fn unhex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
 }
 
-/// Format version 6, byte for byte: the payloads (an event with its
+/// Format version 1, byte for byte: the payloads (an event with its
 /// lineage, an image, the 32-slot loss and held counts, class 31's slot
 /// too), the canonical bytes, the genesis head, one fold, one seal's data
 /// and extend, a declaration and the line. The vectors were computed apart
@@ -666,7 +666,7 @@ fn unhex(s: &str) -> Vec<u8> {
 /// version, never an edit of these. **Canary** `canary-classes-known-only`:
 /// slot 31's count is not written, red.
 #[test]
-fn format_v6_is_frozen() {
+fn format_v1_is_frozen() {
     let e = Event {
         image_hash_prefix: 0xab_cdef,
         topology_row_id: 7,
@@ -718,20 +718,20 @@ fn format_v6_is_frozen() {
     payload[..Event::LEN].copy_from_slice(&e.encode());
     let mut c = [0u8; azos_seclog::CANON_MAX];
     let n = azos_seclog::canon(&env, &payload, &mut c);
-    assert_eq!(c[..n].to_vec(), unhex("060400000000000000e80300000000000000010002013c000807060504030201443322113b010101010000000000000002000000000000000300000000000000efcdab0000000000070000005500000009000300"));
+    assert_eq!(c[..n].to_vec(), unhex("010400000000000000e80300000000000000010002013c000807060504030201443322113b010101010000000000000002000000000000000300000000000000efcdab0000000000070000005500000009000300"));
     let genesis = azos_seclog::chain::genesis(&[0xdd; 32], 0x99);
-    assert_eq!(genesis.to_vec(), unhex("63668e022175a3f7843089c2a4043264575140a5d136d08d0c305b3f0b5c9a1d"));
+    assert_eq!(genesis.to_vec(), unhex("98415fc3fedeee5fd641ca597778fd2414e80c752edfd6ba27e6f7d9ed53086e"));
     let head = azos_seclog::chain::fold(&genesis, &env, &payload);
-    assert_eq!(head.to_vec(), unhex("5462fba5adbb027fa5597ce53b36058936c3fa93b4b8851dec63503d4d7a5372"));
+    assert_eq!(head.to_vec(), unhex("b4bfaec59605338b631f3348bea859a4a2854aaa643a939a50d12f825b16798c"));
     let n = azos_seclog::chain::SealNumbers { count: 1, counter: 8, through: 5, sink_lost: 0, sink_start: 0, sink_digest: [0; 32] };
     let data = azos_seclog::chain::seal_data(&[0xdd; 32], 0x99, &n, &head);
-    assert_eq!(data.to_vec(), unhex("b9168141f9c5842cf9f63d0cf0de0f66e48f8005aa6b78dc2f9bbd75435556ff"));
-    assert_eq!(extend(&[0xdd; 32], &data).to_vec(), unhex("b088e604fc1e6fb24a6064c6e9e1ec8b04cab4d3704457a8ed41b1ce551688bc"));
+    assert_eq!(data.to_vec(), unhex("4d93a07934f10d54090a4b32378c680a06b935ded15d2de1bd8927698073de58"));
+    assert_eq!(extend(&[0xdd; 32], &data).to_vec(), unhex("2dbd2150be94b79d1c4fa73555a6262482fe2f7508caf43fec728d06049cdf7c"));
     let mut by_class = [0u32; CLASSES];
     by_class[Class::Egress as usize] = 2;
     assert_eq!(azos_seclog::chain::declaration(&[0; 32], 5, 2, &by_class, false).to_vec(), unhex("83207541275befc117142529ecbb4f31a55efb7fcdd11295c0610c5694b35164"));
     let r = Rec { env, payload };
-    assert_eq!(String::from_utf8(line(&r)).unwrap(), format!("v6 4 1000 0 1 2 1 {ev} event microphone rule=59 verdict=1"));
+    assert_eq!(String::from_utf8(line(&r)).unwrap(), format!("v1 4 1000 0 1 2 1 {ev} event microphone rule=59 verdict=1"));
 }
 
 // Proofs of the review of the sealed security log: each asserts the right
@@ -911,7 +911,7 @@ fn a_forged_sink_loss_a_seal_does_not_count_is_evidence() {
 /// lost (honest, counted by the seals). A volume writer deletes a microphone
 /// record and moves the honest declaration's range onto it, count kept.
 #[test]
-fn verify_v6_a_rewritten_honest_declaration_hides_a_record() {
+fn verify_a_rewritten_honest_declaration_hides_a_record() {
     let b1 = tpm_boot([0; 32], 2);
     let mut b2 = Boot::new(Backend::TpmNv, b1.tpm);
     let start = b2.recs.len() as u64;

@@ -7,7 +7,7 @@ use crate::{canon, kind, Backend, Envelope, Hash, Seal, CANON_MAX, CLASSES, FLAG
 use azos_crypto::sha256::Sha256;
 
 /// The chain's domain: the format's major.
-const TAG: &[u8] = b"azos/seclog/v6";
+const TAG: &[u8] = b"azos/seclog/v1";
 const _: () = assert!(TAG[TAG.len() - 1] == b'0' + crate::VERSION && crate::VERSION < 10);
 
 const TAG_FOLD: u8 = 1;
