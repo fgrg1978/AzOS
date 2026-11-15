@@ -4,16 +4,16 @@
 # `///`, `//!` and `//` lines. A crate may not rise above both this and the
 # 150 per mille target; `--write` records a drop in the same commit.
 # crate	lines	doc	inner	plain	permille
-arch/aarch64	17291	3272	1257	1251	334
-arch/api	6121	2087	391	191	436
+arch/aarch64	17351	3281	1257	1253	334
+arch/api	6171	2117	391	191	437
 arch/facade	97	23	18	17	598
-arch/riscv	10865	1843	832	810	321
-arch/x86_64	20109	3215	1379	998	278
-crates/core/abi	8524	3284	728	282	504
+arch/riscv	10915	1856	832	811	321
+arch/x86_64	20158	3224	1382	1000	278
+crates/core/abi	8553	3304	728	282	504
 crates/core/actuation	10681	2729	533	927	392
 crates/core/azos-config	783	90	19	56	211
 crates/core/bytepipe	398	36	18	13	168
-crates/core/caps	10053	2144	385	1428	394
+crates/core/caps	10306	2213	396	1432	392
 crates/core/channel	171	58	34	6	573
 crates/core/chaos	346	56	34	5	275
 crates/core/common	1514	325	162	54	357
@@ -22,7 +22,7 @@ crates/core/crypto	4906	801	459	231	304
 crates/core/decision	4826	776	219	423	294
 crates/core/devhost	5889	932	453	209	271
 crates/core/devhost-api	200	47	33	6	430
-crates/core/devif	7127	1862	1032	92	419
+crates/core/devif	7130	1864	1032	92	419
 crates/core/energy	4423	911	396	78	313
 crates/core/ext-api	147	66	13	2	551
 crates/core/hv	3732	581	317	84	263
@@ -36,7 +36,7 @@ crates/core/inspect	994	126	70	19	216
 crates/core/ipc	23640	5333	589	1406	310
 crates/core/irq	1968	375	144	56	292
 crates/core/ktest	305	49	51	11	364
-crates/core/libsys	6583	1401	234	404	310
+crates/core/libsys	6623	1411	234	404	309
 crates/core/libsys-macros	272	3	32	7	154
 crates/core/limits	1135	18	67	286	327
 crates/core/linux-abi	2499	471	154	59	274
@@ -50,14 +50,14 @@ crates/core/records	323	51	30	13	291
 crates/core/recovery	2692	269	131	325	269
 crates/core/rings	3252	554	322	171	322
 crates/core/safety-list	242	41	7	4	215
-crates/core/sched	40694	9499	1675	3909	371
+crates/core/sched	40546	9474	1675	3889	371
 crates/core/sched-core	1328	388	44	28	346
 crates/core/seclog	2929	379	155	55	201
 crates/core/stdrt	2713	350	201	120	247
-crates/core/sync	9756	2201	765	512	356
-crates/core/syscall	26331	4566	1446	2104	308
+crates/core/sync	10026	2240	808	516	355
+crates/core/syscall	26507	4593	1446	2125	308
 crates/core/time	931	261	98	93	485
-crates/core/topology	18524	3800	501	1422	309
+crates/core/topology	18566	3807	501	1428	309
 crates/core/trace	2446	327	89	64	196
 crates/core/wcet-macro	239	9	41	42	385
 crates/domains/robot/behavior	3035	706	170	290	384
@@ -66,7 +66,7 @@ crates/domains/robot/degrade-policy	180	30	21	54	583
 crates/domains/robot/flight	2146	477	140	205	383
 crates/domains/robot/nav	979	116	15	74	209
 crates/domains/robot/robot	1315	390	42	106	409
-crates/domains/robot/safety-core	3018	414	80	325	271
+crates/domains/robot/safety-core	3048	420	80	325	271
 crates/domains/robot/sensors	129	17	6	4	209
 crates/domains/robot/telemetry	369	53	30	12	257
 crates/drivers	73	1	0	15	219
@@ -76,7 +76,7 @@ crates/drivers/baro	296	43	12	9	216
 crates/drivers/base	1025	221	65	91	368
 crates/drivers/block	9359	1438	504	731	286
 crates/drivers/board	277	37	8	21	238
-crates/drivers/bus	6162	990	316	269	256
+crates/drivers/bus	6348	1038	331	272	259
 crates/drivers/buzzer	231	33	17	4	234
 crates/drivers/cam-ring	553	35	17	31	150
 crates/drivers/camera	183	21	18	34	399
@@ -105,9 +105,9 @@ crates/drivers/rc-esc	787	265	2	59	414
 crates/drivers/rtc	604	57	91	22	281
 crates/drivers/scsi	709	125	51	41	306
 crates/drivers/sensor	2025	341	56	188	289
-crates/drivers/soc	4525	472	503	109	240
+crates/drivers/soc	4479	471	506	112	243
 crates/drivers/sys	7008	1490	391	593	353
-crates/drivers/thermal	3069	584	485	72	372
+crates/drivers/thermal	3067	583	485	72	372
 crates/drivers/tpm	1863	157	83	36	148
 crates/drivers/usb	13746	1458	725	447	191
 crates/drivers/usb-hid	1486	89	59	51	134
@@ -116,14 +116,14 @@ crates/drivers/usb-net	196	22	42	4	347
 crates/drivers/virtio	10275	1575	275	745	253
 crates/drivers/virtio-proto	257	59	22	12	362
 crates/drivers/virtio-rng	265	39	12	7	219
-crates/fs	20829	3547	784	1646	287
+crates/fs	20698	3510	784	1645	287
 crates/lib/bench	1404	204	231	83	369
 crates/lib/control/ahrs	336	52	24	39	342
 crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	17718	3790	336	2254	360
 crates/net/tftp	878	197	73	113	436
-kernel	77409	8165	4098	8404	267
+kernel	77408	8165	4098	8405	267
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8558	1452	90	810	275
 userspace/bench/vssrv	45	3	16	2	467
@@ -179,7 +179,7 @@ userspace/services/ptpd	1398	188	131	45	260
 userspace/services/reflex	339	39	16	60	339
 userspace/services/rpcquic	88	5	11	3	216
 userspace/services/rpcsrv	465	22	41	41	224
-userspace/services/sh	2304	170	64	67	131
+userspace/services/sh	2425	183	72	76	136
 userspace/services/sshd	3425	323	167	123	179
 userspace/services/termd	3112	312	240	100	210
 userspace/services/toolbox	3004	226	226	78	176
