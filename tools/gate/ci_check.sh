@@ -15048,6 +15048,15 @@ host_job host_canary_row "power: PM halt partition canary" power-tests pm-partit
     a_power_off_resets_into_the_halt_partition
 host_job host_canary_row "usb: arena clean canary" usb-tests canary-arena-clean \
     a_noncoherent_controller_enumerates_through_a_hub_and_reuses_its_pages
+# A class driver in ring 3 (azos_usb::ring3, tests/host/usb-tests `ring3`): the
+# bridge hands the controller only buffers inside the driver's window, serves
+# only claims it offered, and cleans the caches around a transfer.
+host_job host_canary_row "usb: ring-3 window unchecked canary" usb-tests canary-window-unchecked \
+    transfer_outside_window_refused
+host_job host_canary_row "usb: ring-3 claim unchecked canary" usb-tests canary-claim-unchecked \
+    unoffered_claim_is_denied
+host_job host_canary_row "usb: ring-3 no cache sync canary" usb-tests canary-bridge-no-sync \
+    noncoherent_sync_by_bridge
 # USB HID (azos_usb_hid): each canary puts one report-decoding or authorization
 # bug back (a phantom report taken for keys, a report ID not skipped, an unsigned
 # axis, modifiers after their report's keys, a hub tier not compared, a keyboard
