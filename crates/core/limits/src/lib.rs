@@ -42,4 +42,4 @@
 // build.rs writes `generated.rs` during `cargo build -p azos_limits`.
 include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 
-pub mod nospec;
+pub use azos_limits_core::nospec;

@@ -226,6 +226,7 @@ and needs the selected shell to answer on a clean console; the file says why eac
 ## From Kconfig to the build
 
 Source: `tools/build/kconfig_to_cargo.py`, `crates/core/azos-config/src/lib.rs`,
+`crates/core/azos-config/src/limits.rs`, `tools/build/limits_split.py`,
 `crates/core/limits/build.rs`, `crates/core/limits/src/lib.rs`,
 `tools/build/gen_userspace_kconfig.py`, `tools/lib/out_dir.py`.
 
@@ -246,10 +247,25 @@ stripped. Code reads it as `azos_limits::NAME`.
 
 A few keys also get an extra `_BYTES` constant (`KERNEL_HEAP_SIZE`, the `*_STACK_SIZE_KB`
 keys, `OTA_MAX_IMAGE_SIZE_MB`). A bool that a valid `.config` leaves out because its menu
-is hidden is filled in as `n`, so code compiled into every image can read it. The build
+is hidden is filled in as `n`, so code compiled into every image can read it
+(`tools/build/limits_split.py resolve`). The build
 fails with the option names when a combination is invalid, for example an ISA
 level that disagrees with its extensions, or a console program path that is not an 8.3 image
 directly under `/fat`.
+
+**By group.** The same constants, with the same names and values, also come split into
+groups (`GROUPS` in `tools/build/limits_split.py`: core, sys, net, netdev, storage,
+drivers, robot), one crate each under `crates/core/limits/<group>`, each over the groups
+below it. A crate that reads only some groups takes `azos_limits` from one of them
+(`azos_limits = { package = "azos_limits_net", path = ... }`) and keeps reading
+`azos_limits::NAME`. `kconfig_to_cargo.py --select --out PATH` (every `make` kernel build)
+writes `PATH.limits/<group>.config`, each file rewritten only when its bytes change, and a
+group crate built with that configuration watches its own file alone: a change to a net
+option rebuilds the net group and the crates above it, not the scheduler. Without that
+directory a group crate resolves its group from the whole configuration. `azos_limits`
+still reads the whole configuration, and fails the build (after rewriting the files) when
+they no longer match it. `tools/lint/limits_presence_lint.py` checks that every constant a
+crate reads is in the groups its crate reaches.
 
 **As a cargo feature.** A symbol that owns a kernel cargo feature says so inside its own
 block with a tag (below). `tools/build/kconfig_to_cargo.py` reads the tags from the Kconfig files

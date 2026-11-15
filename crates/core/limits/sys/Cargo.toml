@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+[package]
+name = "azos_limits_sys"
+version = "0.1.0"
+edition = "2021"
+description = "The `sys` group of the Kconfig constants: system composition: topology, OTA, packages, ports, keystore, network services, RPC, userspace programs, over `azos_limits_core`"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+build = "../group_build.rs"
+
+[lib]
+name = "azos_limits_sys"
+
+[dependencies]
+azos_limits_core = { path = "../core" }
+
+[build-dependencies]
+azos-config = { path = "../../azos-config" }

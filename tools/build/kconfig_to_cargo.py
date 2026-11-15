@@ -896,6 +896,14 @@ def main() -> int:
             print(f"kconfig_to_cargo: --select {','.join(sel_tokens)}: {e}", file=sys.stderr)
             return 1
         dot_config_path = sel_out
+        # The constants by group beside it, which crates/core/limits/<group> build from.
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import limits_split
+        try:
+            limits_split.write(REPO_ROOT, sel_out)
+        except (limits_split.SplitError, OSError) as e:
+            print(f"kconfig_to_cargo: {sel_out}: {e}", file=sys.stderr)
+            return 1
 
     cfg = read_dot_config(dot_config_path)
     if cfg is None:

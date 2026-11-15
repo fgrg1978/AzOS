@@ -15,13 +15,9 @@ build = "build.rs"
 name = "azos_limits"
 
 [dependencies]
-# No runtime dependencies — this crate only exposes `pub const` values.
+azos_limits_core = { path = "core" }
 
 [build-dependencies]
 # azos-config is host-only (std); used here only during build.rs execution.
 azos-config = { path = "../azos-config" }
 sha2 = "0.10"
-
-# `nospec.rs` takes the arithmetic mask under `cfg(kani)` (Kani cannot model inline asm).
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

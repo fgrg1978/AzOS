@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+[package]
+name = "azos_limits_io"
+version = "0.1.0"
+edition = "2021"
+description = "The Kconfig constants of `azos_limits_netdev`, `azos_limits_storage`: the network device and storage groups together (virtio)"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+
+[lib]
+name = "azos_limits_io"
+
+[dependencies]
+azos_limits_netdev = { path = "../netdev" }
+azos_limits_storage = { path = "../storage" }

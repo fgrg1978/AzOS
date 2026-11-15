@@ -2,32 +2,25 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! build.rs for `azos_limits`
 //!
-//! Reads the workspace `.config` file, emits `generated.rs` into OUT_DIR,
-//! and runs a set of compile-time validation invariants that reject nonsense
-//! configuration combinations before any code is compiled.
+//! Resolves the whole configuration (tools/build/limits_split.py), emits
+//! `generated.rs` into OUT_DIR with every constant, and runs a set of
+//! compile-time validation invariants that reject nonsense configuration
+//! combinations before any code is compiled. The group crates under this
+//! directory build from one group each; this crate also fails the build when
+//! the per-group files the build wrote beside the configuration are stale.
 //!
 //! **Validation failures are hard errors** — the build aborts with a clear
 //! message naming the option pair that violated the invariant.
 //!
 //! To change a value: `make menuconfig` or `make defconfig-<profile>`.
 
-use azos_config::{parse_config, ConfigMap};
+use azos_config::ConfigMap;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
 fn main() {
-    // -----------------------------------------------------------------------
-    // Locate .config relative to the workspace root.
-    //
-    // CARGO_MANIFEST_DIR is `crates/core/limits/`, so go up three levels.
-    // A Makefile wrapper can override with KCONFIG_CONFIG env var.
-    // Read at run time, not with `env!`: cargo keeps a build-script binary
-    // that another checkout compiled into a shared target dir (its fingerprint
-    // names sources relative to the package), and a path baked in at compile
-    // time would read that checkout's Kconfig tree.
-    // -----------------------------------------------------------------------
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR")
         .expect("cargo sets CARGO_MANIFEST_DIR for a build script"));
     let workspace_root = manifest_dir
@@ -36,21 +29,12 @@ fn main() {
         .and_then(|p| p.parent())  // workspace root
         .expect("could not determine workspace root from CARGO_MANIFEST_DIR");
 
-    let config_path_env = env::var("KCONFIG_CONFIG")
-        .unwrap_or_else(|_| workspace_root.join(".config").to_string_lossy().to_string());
+    let config_path = azos_config::limits::config_path(workspace_root);
 
-    let config_path = PathBuf::from(&config_path_env);
-
-    // Emit rerun directive regardless of whether .config exists so changes
-    // to the file trigger a rebuild.
-    println!("cargo:rerun-if-changed={}", config_path.display());
-    println!("cargo:rerun-if-env-changed=KCONFIG_CONFIG");
-
-    // -----------------------------------------------------------------------
-    // If .config is missing, skip generation (do not block `cargo check`).
-    // The Makefile rule `$(KCONFIG_CONFIG):` creates it automatically.
-    // -----------------------------------------------------------------------
+    // A missing configuration does not block `cargo check`; the Makefile
+    // rule `$(KCONFIG_CONFIG):` creates it.
     if !config_path.exists() {
+        println!("cargo:rerun-if-changed={}", config_path.display());
         eprintln!(
             "cargo:warning=azos_limits: .config not found at {} — \
              run `make defconfig-generic-sbc-riscv64-dev` to generate it.  \
@@ -67,77 +51,24 @@ fn main() {
         return;
     }
 
-    // -----------------------------------------------------------------------
-    // Compute SHA-256 of .config for the header comment.
-    // -----------------------------------------------------------------------
+    // SHA-256 of .config for the header comment.
     let config_bytes = fs::read(&config_path)
         .unwrap_or_else(|e| panic!("could not read {}: {e}", config_path.display()));
     let digest = Sha256::digest(&config_bytes);
     let sha_hex = format!("{digest:x}");
     let sha12 = &sha_hex[..12];
 
-    // -----------------------------------------------------------------------
-    // Parse .config.
-    // -----------------------------------------------------------------------
-    let mut cfg = parse_config(config_path.to_str().unwrap())
-        .unwrap_or_else(|e| panic!("azos-config: parse error in {}: {e}", config_path.display()));
+    let cfg = azos_config::limits::resolve(workspace_root, &config_path);
 
-    // -----------------------------------------------------------------------
-    // Bools a valid .config leaves out. kconfiglib writes nothing
-    // for a bool that is n and hidden: a `visible if` menu (the Robot menu
-    // outside USE_ROBOT), an `if` block, a `depends on`. The value is n
-    // all the same, and code that is compiled into every image may still read
-    // one, so each one the Kconfig tree declares as hideable is filled in as n.
-    // A bool that is always written is not filled: a .config without one
-    // predates the Kconfig tree, and its consumer fails to compile instead
-    // of reading a silent `false` (regenerate with `make olddefconfig`).
-    // -----------------------------------------------------------------------
-    // `config/Kconfig.userspace` is generated (not committed) from the
-    // directories under userspace/; kconfiglib regenerates it at every parse
-    // (the root Kconfig's `$(shell,...)` line, which this reader does not
-    // evaluate), so run the generator here too before the tree is read. No
-    // `rerun-if-changed` on userspace/: a userspace build would rebuild the
-    // kernel, and nothing compiled reads a program's own symbol; the
-    // `.config` (regenerated by every make entry point) carries the rest.
-    let gen = workspace_root.join("tools/build/gen_userspace_kconfig.py");
-    println!("cargo:rerun-if-changed={}", gen.display());
-    let st = std::process::Command::new("python3")
-        .arg(&gen).arg("--root").arg(workspace_root)
-        .status()
-        .unwrap_or_else(|e| panic!("azos_limits: cannot run python3 {}: {e}", gen.display()));
-    if !st.success() {
-        panic!("azos_limits: {} failed (see the line above)", gen.display());
-    }
-    let (kconfig_syms, kconfig_files) =
-        azos_config::read_kconfig_tree(workspace_root, "Kconfig")
-            .unwrap_or_else(|e| panic!("azos-config: cannot read the Kconfig tree under {}: {e}",
-                                       workspace_root.display()));
-    for f in &kconfig_files {
-        println!("cargo:rerun-if-changed={}", f.display());
-    }
-    for name in azos_config::hidden_bools(&kconfig_syms) {
-        cfg.entry(name).or_insert_with(|| "n".to_string());
-    }
-    // An int, hex or string that something hid keeps its literal default: a
-    // crate that is compiled either way still reads its const.
-    for (name, default) in azos_config::hidden_value_defaults(&kconfig_syms) {
-        cfg.entry(name).or_insert(default);
-    }
-
-    // -----------------------------------------------------------------------
     // Run validation invariants BEFORE emitting Rust source.
-    // A failed invariant panics the build with a clear error message.
-    // -----------------------------------------------------------------------
     run_validations(&cfg);
     check_target_features(workspace_root, &config_path);
+    azos_config::limits::check_split(workspace_root, &config_path);
 
-    // -----------------------------------------------------------------------
-    // Emit generated.rs into OUT_DIR.
-    // -----------------------------------------------------------------------
     let mut out = String::new();
     azos_config::emit_rust(&cfg, &mut out, sha12);
-    emit_kheap_slab_classes(&cfg, &mut out);
-    emit_preset_prompt(&cfg, &mut out);
+    azos_config::limits::emit_kheap_slab_classes(&cfg, &mut out);
+    azos_config::limits::emit_preset_prompt(&cfg, &mut out);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let dest = out_dir.join("generated.rs");
@@ -917,66 +848,4 @@ fn run_validations(cfg: &ConfigMap) {
             }
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// KHEAP_SLAB_CLASSES is a string ("16 32 64 ..."); the kernel
-// heap's size-class cache (crates/core/mm/src/slab.rs) needs it as a slice,
-// trimmed to KHEAP_SLAB_MAX_CLASS. Checked here because a Kconfig `string`
-// has no range: every size a multiple of 8 from 8 to 4096, strictly
-// ascending, 1 to 16 of them after the trim; KHEAP_SLAB_BYTES a power of two.
-// Absent keys (an older .config) emit nothing, and the kernel
-// then fails to compile rather than run on silent defaults.
-// ---------------------------------------------------------------------------
-fn emit_kheap_slab_classes(cfg: &ConfigMap, out: &mut String) {
-    let Some(raw) = cfg.get("KHEAP_SLAB_CLASSES") else { return };
-    let raw = raw.trim_matches('"');
-    let max = get_u64(cfg, "KHEAP_SLAB_MAX_CLASS").unwrap_or(4096);
-    let mut list: Vec<u64> = Vec::new();
-    for tok in raw.split(|c: char| c == ' ' || c == ',').filter(|t| !t.is_empty()) {
-        let v: u64 = tok.parse().unwrap_or_else(|_| {
-            panic!("validation FAIL: KHEAP_SLAB_CLASSES: '{tok}' is not a number (\"{raw}\").")
-        });
-        if v < 8 || v > 4096 || v % 8 != 0 {
-            panic!("validation FAIL: KHEAP_SLAB_CLASSES: {v} is not a multiple of 8 in 8..=4096.");
-        }
-        if list.last().is_some_and(|&p| v <= p) {
-            panic!("validation FAIL: KHEAP_SLAB_CLASSES must ascend strictly (\"{raw}\").");
-        }
-        list.push(v);
-    }
-    list.retain(|&v| v <= max);
-    if list.is_empty() || list.len() > 16 {
-        panic!("validation FAIL: KHEAP_SLAB_CLASSES (\"{raw}\") leaves {} classes at or under \
-                KHEAP_SLAB_MAX_CLASS ({max}); 1 to 16 are allowed.", list.len());
-    }
-    if let Some(sb) = get_u64(cfg, "KHEAP_SLAB_BYTES") {
-        if !sb.is_power_of_two() {
-            panic!("validation FAIL: KHEAP_SLAB_BYTES ({sb}) is not a power of two.");
-        }
-    }
-    let items: Vec<String> = list.iter().map(|v| v.to_string()).collect();
-    out.push_str(&format!(
-        "/// KHEAP_SLAB_CLASSES at or under KHEAP_SLAB_MAX_CLASS (limits build.rs).\n\
-         pub const KHEAP_SLAB_CLASS_LIST: &[usize] = &[{}];\n",
-        items.join(", ")
-    ));
-}
-
-// The PRESET choice (config/axes/Kconfig.preset) as the name its fragment has
-// (config/fragments/presets/<name>.frag), then a `> `: the recovery console's prompt.
-fn emit_preset_prompt(cfg: &ConfigMap, out: &mut String) {
-    let on: Vec<String> = cfg
-        .iter()
-        .filter(|(k, v)| k.starts_with("PRESET_") && v.as_str() == "y")
-        .map(|(k, _)| k["PRESET_".len()..].to_lowercase())
-        .collect();
-    let [name] = on.as_slice() else {
-        panic!("validation FAIL: exactly one PRESET_* must be y, found {on:?}. \
-                Fix: `python3 -m olddefconfig`.");
-    };
-    out.push_str(&format!(
-        "/// The recovery console's prompt: the PRESET choice in lower case, then `> ` (limits build.rs).\n\
-         pub const PRESET_PROMPT: &str = \"{name}> \";\n"
-    ));
 }
