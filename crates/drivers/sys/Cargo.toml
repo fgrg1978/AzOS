@@ -72,6 +72,5 @@ azos_drv_base      = { workspace = true }
 azos_drv_power     = { workspace = true, optional = true }
 
 [build-dependencies]
-# No external deps — build.rs uses only std (fs, env, path).
-# The scanner that discovers #[wcet(...)] annotations is intentionally
-# dependency-free to keep incremental rebuild cost near zero.
+# No external deps — build.rs uses only std: it reads wcet_points.json
+# (tools/build/wcet_points.py writes it from the #[wcet(...)] annotations).

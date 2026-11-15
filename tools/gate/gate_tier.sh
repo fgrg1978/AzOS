@@ -185,6 +185,18 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
+# The WCET point index azos_drv_sys builds from is what the #[wcet(...)]
+# annotations say (tools/build/wcet_points.py; `--write` after adding or removing one).
+if [ "$lints" = 1 ]; then
+    printf "  %-26s" "wcet point index..."
+    if out="$(python3 tools/build/wcet_points.py --self-test 2>&1 && python3 tools/build/wcet_points.py --check 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'
+    fi
+fi
+
 # The committed domain matrix is what the Kconfig tree yields
 # (tools/build/gen_domain_matrix.py; regenerate with it when a symbol, a dependency or a preset changes).
 # The scope lint (tools/lint/domain_scope_lint.py, data tools/lint/domain_scope.tsv) runs its canaries here;
