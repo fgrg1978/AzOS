@@ -1357,7 +1357,7 @@ pub fn memobj_create_kernel_view(r: u32, first: usize, count: usize, perms: MemP
             *p = o.frame(first + k)?;
         }
     }
-    claim_slot(MEMOBJ_KERNEL_OWNER, MEMOBJ_KERNEL_OWNER, &pages[..count], &MemSpec::contig(perms, false), charge_key_of(MEMOBJ_KERNEL_OWNER))
+    claim_slot(MEMOBJ_KERNEL_OWNER, &pages[..count], &MemSpec::contig(perms, false), charge_key_of(MEMOBJ_KERNEL_OWNER))
 }
 
 /// Would `owner_key` get a slot right now: under its quota, and a free slot
