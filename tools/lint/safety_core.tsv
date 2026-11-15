@@ -77,10 +77,9 @@ depends	crates/drivers/kill-switch/src/lib.rs	the physical kill switch
 test	tests/host/actuation-tests/src/lib.rs	gate order, write-ahead records, reserve, power-cut model
 test	tests/host/actuation-tests/src/b4.rs	provenance meet
 test	tests/host/actuation-tests/src/deadline.rs	deadline admission and safe-state drive
-test	tests/host/actuation-tests/src/estop_ingress_tests.rs	the AZES v1 parser and step
+test	tests/host/actuation-tests/src/estop_ingress_tests.rs	the AZES v1 parser and step, the release over AZES and a release past a held source
 test	tests/host/actuation-tests/src/envelope.rs	envelope rows
 test	tests/host/actuation-tests/src/held.rs	hold and release of a held device
 test	tests/host/actuation-tests/src/ext_conformance.rs	the latch runs the providers after the latch store
-test	tests/host/actuation-tests/src/estop_ingress_tests.rs	the release over AZES and a release past a held source
 test	tests/host/behavior-tests/src/estop_release_authority.rs	the release authority: key, nonce, durability, target
 test	tests/host/behavior-tests/src/lib.rs	the release against a racing arming
