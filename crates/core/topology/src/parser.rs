@@ -134,6 +134,8 @@ impl ParseError {
             ParseError::FieldNeedsFormat => (19, 0),
             ParseError::LeaseKeysOff => (20, 0),
             ParseError::TooManyEnergyEntries => (21, 0),
+            ParseError::FormatTooNew(e) => (22, e.record.major as u32),
+            ParseError::OptNotScalar => (23, 0),
         };
         error << 16 | value
     }

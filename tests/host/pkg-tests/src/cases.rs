@@ -370,6 +370,12 @@ fn a_refusal_at_the_rows_carries_the_parse_error() {
         E::MissingField, E::TooManyInlineFields, E::TooManyCapsPerTask, E::UnknownEnumValue, E::NameTooLong,
         E::Unsupported, E::Admission(AdmissionError::DuplicateTask), E::MotorWriteConflict,
         E::UnsupportedFormat, E::FieldNeedsFormat, E::LeaseKeysOff, E::TooManyEnergyEntries,
+        E::FormatTooNew(azos_topology::parser::FormatError {
+            surface: azos_topology::parser::SURFACE,
+            reader: azos_topology::parser::VERSION_OF,
+            record: azos_topology::parser::Version::new(azos_topology::parser::CAPS_FORMAT_MAX as u16 + 1, 0),
+        }),
+        E::OptNotScalar,
     ];
     let codes: Vec<u64> = all.iter().map(|&e| Refusal::Rows(e).code()).collect();
     for (e, c) in all.iter().zip(&codes) {
@@ -384,9 +390,10 @@ fn a_refusal_at_the_rows_carries_the_parse_error() {
     let d = dev();
     let mut s = Spec::acme();
     s.rows = format!("format = {}\n{}", azos_topology::parser::CAPS_FORMAT_MAX + 1, s.rows);
-    let newer = install(&build(&s, &author()), &d);
-    assert_eq!(newer, Err(Refusal::Rows(E::UnsupportedFormat)));
-    assert_eq!(newer.unwrap_err().code(), 11 << 24 | E::UnsupportedFormat.code() as u64);
+    let newer = install(&build(&s, &author()), &d).unwrap_err();
+    let Refusal::Rows(e @ E::FormatTooNew(_)) = newer else { panic!("a newer format: {newer:?}") };
+    assert_eq!(newer.code(), 11 << 24 | e.code() as u64);
+    assert_eq!(e.code() & 0xFFFF, u32::from(azos_topology::parser::CAPS_FORMAT_MAX) + 1, "the code names the newer major");
 }
 
 /// A package cannot replace a row of the device, nor install twice.
