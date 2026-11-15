@@ -88,6 +88,7 @@ Rust sources `include!` generated tables from `$AZOS_OUT/build`, so `AZOS_OUT` i
 to every command. To run a bare `cargo` command, export `AZOS_OUT` and point
 `CARGO_TARGET_DIR` under it. `python3 tools/lint/out_dir_lint.py` fails when a tool writes into
 the checkout. `make clean` removes `$AZOS_OUT`; `make prune` deletes stale build variants.
+When `sccache` is on PATH, `make` and the gate scripts put it in front of rustc (`tools/lib/rustc_cache.sh`, cache under `$HOME/azos-out/sccache`); `AZOS_SCCACHE=0` builds without it.
 
 Keys: a development build embeds the test signing key (the pair is generated in
 the `keys` directory beside `tools/sign/gen_test_key.py` and is not committed; the `dev-key` feature). A release build refuses
