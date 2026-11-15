@@ -688,13 +688,13 @@ tests/host/topology-tests/src/boot_admission_tests.rs	9
 tests/host/topology-tests/src/format_version.rs	7
 tests/host/topology-tests/src/input_trusted_tests.rs	2
 tests/host/topology-tests/src/launch_grants.rs	6
-tests/host/topology-tests/src/lib.rs	220
+tests/host/topology-tests/src/lib.rs	216
 tests/host/topology-tests/src/placement_tests.rs	10
 tests/host/topology-tests/src/pm_endpoint_tests.rs	3
 tests/host/topology-tests/src/principal_session.rs	5
 tests/host/topology-tests/src/ring3_priority_order.rs	6
 tests/host/topology-tests/src/subtree_policy.rs	2
-tests/host/topology-tests/src/topo_rows.rs	70
+tests/host/topology-tests/src/topo_rows.rs	56
 tests/host/topology-tests/src/topo_rows_c.rs	20
 tests/host/topology-tests/src/usb_volume_grant.rs	2
 tests/host/tpm-tests/src/proto.rs	1

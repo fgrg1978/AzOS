@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! TOPO-ROWS-A and TOPO-ROWS-B (CAPS.TOML format 7): every row and field the
+//! TOPO-ROWS-A and TOPO-ROWS-B: every row and field the
 //! later fronts consume, parsed, verified, emitted and signed before any of
 //! them exists. Each row has a valid case, the malformed cases it must refuse,
-//! the format-6 refusal, a duplicate where the row has a name, and the
+//! a duplicate where the row has a name, and the
 //! parse -> emit -> parse round trip (`first_difference`), so an emitter or
 //! comparison that forgets a field turns a test red.
 //!
@@ -39,24 +39,17 @@ fn parse(caps: &str) -> (Box<Topology<'_>>, Result<(), ParseError>) {
     parse_with(SCHED, caps)
 }
 
-/// Parse a format-7 body that must be accepted.
+/// Parse a body that must be accepted.
 fn ok(body: &str) -> Box<Topology<'static>> {
-    let caps: &'static str = Box::leak(format!("format = 7\n{body}").into_boxed_str());
+    let caps: &'static str = Box::leak(format!("format = 1\n{body}").into_boxed_str());
     let (t, r) = parse(caps);
     assert_eq!(r, Ok(()), "{body}");
     t
 }
 
-/// The error a format-7 body must be refused with.
+/// The error a body must be refused with.
 fn refused(body: &str) -> ParseError {
-    let caps = format!("format = 7\n{body}");
-    let (_, r) = parse(&caps);
-    r.expect_err(body)
-}
-
-/// What a format-6 file that carries `body` is refused with.
-fn refused_in_6(body: &str) -> ParseError {
-    let caps = format!("format = 6\n{body}");
+    let caps = format!("format = 1\n{body}");
     let (_, r) = parse(&caps);
     r.expect_err(body)
 }
@@ -74,11 +67,11 @@ pub(crate) fn round_trip(t: &Topology<'_>) -> Option<&'static str> {
 }
 
 #[test]
-fn the_caps_format_is_nine() {
-    assert_eq!(EMIT_FORMAT, 9);
-    assert_eq!(azos_topology::parser::CAPS_FORMAT_MAX, 9);
-    let (_, r) = parse("format = 10\n");
-    assert!(matches!(r, Err(ParseError::FormatTooNew(e)) if e.record.major == 10), "{r:?}");
+fn the_caps_format_is_one() {
+    assert_eq!(EMIT_FORMAT, 1);
+    assert_eq!(azos_topology::parser::CAPS_FORMAT_MAX, 1);
+    let (_, r) = parse("format = 2\n");
+    assert!(matches!(r, Err(ParseError::FormatTooNew(e)) if e.record.major == 2), "{r:?}");
 }
 
 // ── device: safe_state, commit_ns, compensate ──────────────────────────────
@@ -102,17 +95,6 @@ fn a_device_row_declares_its_failure_contract() {
     // The largest commit time is accepted, not truncated.
     let t = ok("[device.m]\nmatch = \"virtio:2\"\ncommit_ns = 18446744073709551615\n");
     assert_eq!(t.devices()[0].commit_ns, u64::MAX);
-}
-
-#[test]
-fn a_device_failure_contract_is_refused_below_format_7() {
-    for key in ["safe_state = \"off\"", "commit_ns = 5", "compensate = \"undo\""] {
-        assert_eq!(
-            refused_in_6(&format!("[device.m]\nmatch = \"virtio:2\"\n{key}\n")),
-            ParseError::FieldNeedsFormat,
-            "{key}"
-        );
-    }
 }
 
 #[test]
@@ -227,18 +209,6 @@ fn a_citation_requirement_needs_a_bound_and_a_device_that_is_bound() {
     assert!(!ok("[device.m]\nmatch = \"virtio:2\"\nmax_age_us = 5\ncite = \"optional\"\n").devices()[0].cite_required);
 }
 
-#[cfg(feature = "effect-freshness")]
-#[test]
-fn a_freshness_bound_is_refused_below_format_7() {
-    for line in ["max_age_us = 5", "cite = \"required\""] {
-        assert_eq!(
-            refused_in_6(&format!("[device.m]\nmatch = \"virtio:2\"\n{line}\n")),
-            ParseError::FieldNeedsFormat,
-            "{line}"
-        );
-    }
-}
-
 /// **Canary.** `freshness-emit-canary`: the emitter drops both keys.
 #[cfg(feature = "effect-freshness")]
 #[test]
@@ -260,11 +230,11 @@ fn sched_class(extra: &str) -> String {
 #[test]
 fn a_class_declares_its_envelope_and_principal() {
     let sched = sched_class("envelope = \"slow\"\nprincipal = \"agent\"\n");
-    let (t, _) = parse_with(&sched, "format = 7\n");
+    let (t, _) = parse_with(&sched, "format = 1\n");
     let c = &t.classes()[0];
     assert_eq!((c.envelope, c.principal), (Envelope::Slow, PrincipalKind::Agent));
     // The defaults are the unrestricted platform.
-    let (t, _) = parse_with(leak(sched_class("")), "format = 7\n");
+    let (t, _) = parse_with(leak(sched_class("")), "format = 1\n");
     let c = &t.classes()[0];
     assert_eq!((c.envelope, c.principal), (Envelope::Full, PrincipalKind::System));
     for (word, want) in [
@@ -322,11 +292,11 @@ fn a_malformed_class_envelope_or_principal_is_refused() {
 #[test]
 fn a_class_envelope_and_principal_round_trip() {
     let sched = sched_class("envelope = \"contained\"\nprincipal = \"service\"\n");
-    let (t, _) = parse_with(&sched, "format = 7\n");
+    let (t, _) = parse_with(&sched, "format = 1\n");
     assert_eq!(round_trip(&t), None);
-    let (u, _) = parse_with(leak(sched_class("envelope = \"slow\"\nprincipal = \"service\"\n")), "format = 7\n");
+    let (u, _) = parse_with(leak(sched_class("envelope = \"slow\"\nprincipal = \"service\"\n")), "format = 1\n");
     assert_eq!(first_difference(&t, &u), Some("class envelope"));
-    let (u, _) = parse_with(leak(sched_class("envelope = \"contained\"\nprincipal = \"agent\"\n")), "format = 7\n");
+    let (u, _) = parse_with(leak(sched_class("envelope = \"contained\"\nprincipal = \"agent\"\n")), "format = 1\n");
     assert_eq!(first_difference(&t, &u), Some("class principal"));
 }
 
@@ -354,7 +324,7 @@ fn a_task_row_declares_shadow_and_kmem_kib() {
 fn a_task_rows_growth_ceiling_round_trips() {
     let row = |n: u32| -> Box<Topology<'static>> {
         let caps: &'static str =
-            Box::leak(format!("format = 8\n[task.A.ELF]\nmem_pages = 8\nmem_pages_max = {n}\ncaps = []\n[task.B.ELF]\ncaps = []\n").into_boxed_str());
+            Box::leak(format!("format = 1\n[task.A.ELF]\nmem_pages = 8\nmem_pages_max = {n}\ncaps = []\n[task.B.ELF]\ncaps = []\n").into_boxed_str());
         let (t, r) = parse(caps);
         assert_eq!(r, Ok(()));
         t
@@ -363,17 +333,6 @@ fn a_task_rows_growth_ceiling_round_trips() {
     assert_eq!((t.tasks()[0].mem_pages_max, t.tasks()[1].mem_pages_max), (32, 0), "the next row inherits nothing");
     assert_eq!(round_trip(&t), None);
     assert_eq!(first_difference(&t, &row(33)), Some("task mem_pages_max"));
-}
-
-#[test]
-fn task_shadow_isolated_and_kmem_kib_are_refused_below_format_7() {
-    for line in ["shadow = true", "isolated = true", "kmem_kib = 4"] {
-        assert_eq!(
-            refused_in_6(&format!("[task.A.ELF]\n{line}\ncaps = []\n")),
-            ParseError::FieldNeedsFormat,
-            "{line}"
-        );
-    }
 }
 
 #[test]
@@ -408,7 +367,7 @@ mem = \"locked\"\nmem_pages = 16\nisolated = true\n{extra}caps = []\n"
 }
 
 fn iso_admit(rows: &str) -> Result<(), AdmissionError> {
-    let caps = format!("format = 7\n{rows}");
+    let caps = format!("format = 1\n{rows}");
     let (t, r) = parse_with(ISO_SCHED, &caps);
     assert_eq!(r, Ok(()), "{rows}");
     t.admission_check()
@@ -418,7 +377,7 @@ fn iso_admit(rows: &str) -> Result<(), AdmissionError> {
 fn an_isolated_row_owns_one_cpu_of_isolcpus() {
     assert_eq!(iso_admit(&iso_row("rt1", "cpu_mask = 4\n")), Ok(()));
     assert_eq!(iso_admit(&format!("{}{}", iso_row("rt1", "cpu_mask = 4\n"), iso_row("rt2", "cpu_mask = 8\n"))), Ok(()));
-    let (t, _) = parse_with(ISO_SCHED, leak(format!("format = 7\n{}", iso_row("rt1", "cpu_mask = 4\n"))));
+    let (t, _) = parse_with(ISO_SCHED, leak(format!("format = 1\n{}", iso_row("rt1", "cpu_mask = 4\n"))));
     assert_eq!(t.sched_config().isolcpus, 12);
     assert!(t.tasks()[0].isolated);
     assert_eq!(round_trip(&t), None);
@@ -460,7 +419,7 @@ fn an_isolated_row_that_cannot_have_its_cpu_is_refused() {
     // Off the isolated CPUs it is fine.
     assert_eq!(iso_admit(&format!("{}{}", iso_row("rt1", "cpu_mask = 4\n"), plain("rt2", 3))), Ok(()));
     // No isolcpus at all.
-    let caps = format!("format = 7\n{}", iso_row("rt1", "cpu_mask = 4\n"));
+    let caps = format!("format = 1\n{}", iso_row("rt1", "cpu_mask = 4\n"));
     let sched = ISO_SCHED.replace("isolcpus = 12\n", "");
     let (t, r) = parse_with(&sched, &caps);
     assert_eq!(r, Ok(()));
@@ -484,7 +443,7 @@ fn an_isolated_row_with_no_cpu_mask_is_refused_naming_its_row() {
     assert_eq!(iso_admit(&rows), refused(1));
     // Each stage that admits a topology refuses it: the install-time check and
     // the boot admission with the board's CPU count.
-    let (t, r) = parse_with(ISO_SCHED, leak(format!("format = 7\n{}", iso_row("rt1", ""))));
+    let (t, r) = parse_with(ISO_SCHED, leak(format!("format = 1\n{}", iso_row("rt1", ""))));
     assert_eq!(r, Ok(()), "the parser takes the row; admission refuses it");
     assert_eq!(t.deadline_admission(4, LevelOrder::Edf).err(), refused(0).err());
     assert_eq!(t.deadline_admission(2, LevelOrder::Edf).err(), refused(0).err(), "whatever the CPU count");
@@ -493,7 +452,7 @@ fn an_isolated_row_with_no_cpu_mask_is_refused_naming_its_row() {
     // With a mask the row is admitted and placed on that CPU, however the
     // rows are ordered.
     let rows = format!("{}{}", iso_row("a", "cpu_mask = 8\n"), iso_row("b", "cpu_mask = 4\n"));
-    let (t, r) = parse_with(ISO_SCHED, leak(format!("format = 7\n{rows}")));
+    let (t, r) = parse_with(ISO_SCHED, leak(format!("format = 1\n{rows}")));
     assert_eq!(r, Ok(()));
     assert_eq!(t.admission_check(), Ok(()));
     let rep = t.deadline_admission(4, LevelOrder::Edf).unwrap();
@@ -509,7 +468,7 @@ fn an_isolated_row_with_no_cpu_mask_is_refused_naming_its_row() {
 fn a_row_that_is_not_isolated_is_never_placed_on_an_isolated_cpu() {
     let sched = ISO_SCHED.replace("isolcpus = 12", "isolcpus = 3");
     let plain = iso_row("rt1", "").replace("isolated = true\n", "");
-    let (t, r) = parse_with(&sched, leak(format!("format = 7\n{plain}")));
+    let (t, r) = parse_with(&sched, leak(format!("format = 1\n{plain}")));
     assert_eq!(r, Ok(()));
     assert_eq!(t.admission_check(), Ok(()));
     assert_eq!(t.deadline_admission(4, LevelOrder::Edf).unwrap().cpu_of(0), Some(2));
@@ -520,17 +479,17 @@ fn a_row_that_is_not_isolated_is_never_placed_on_an_isolated_cpu() {
 
 #[test]
 fn isolcpus_must_leave_a_cpu_for_everything_else() {
-    let (mut t, _) = parse_with(ISO_SCHED, "format = 7\n");
+    let (mut t, _) = parse_with(ISO_SCHED, "format = 1\n");
     assert!(t.deadline_admission(4, LevelOrder::Edf).is_ok(), "2 of 4 CPUs isolated");
     // Every CPU of a 4-CPU machine is isolated.
     let sched = ISO_SCHED.replace("isolcpus = 12", "isolcpus = 15");
-    let (u, _) = parse_with(&sched, "format = 7\n");
+    let (u, _) = parse_with(&sched, "format = 1\n");
     assert_eq!(u.deadline_admission(4, LevelOrder::Edf).err(), Some(AdmissionError::BadRow(RowKind::Sched)));
     assert!(u.deadline_admission(8, LevelOrder::Edf).is_ok(), "but not a machine with 8");
     // And a mask that names all 64 is refused at topology admission, before
     // the CPU count is known.
     let sched = ISO_SCHED.replace("isolcpus = 12", "isolcpus = 18446744073709551615");
-    let (u, _) = parse_with(&sched, "format = 7\n");
+    let (u, _) = parse_with(&sched, "format = 1\n");
     assert_eq!(u.admission_check(), Err(AdmissionError::BadRow(RowKind::Sched)));
     t.set_sched_config(azos_topology::SchedConfig::DEFAULT);
     assert_eq!(t.sched_config().isolcpus, 0);
@@ -551,9 +510,9 @@ fn a_malformed_isolcpus_is_refused() {
 
 #[test]
 fn isolcpus_round_trips() {
-    let (t, _) = parse_with(ISO_SCHED, "format = 7\n");
+    let (t, _) = parse_with(ISO_SCHED, "format = 1\n");
     assert_eq!(round_trip(&t), None);
-    let (u, _) = parse_with(leak(ISO_SCHED.replace("isolcpus = 12", "isolcpus = 8")), "format = 7\n");
+    let (u, _) = parse_with(leak(ISO_SCHED.replace("isolcpus = 12", "isolcpus = 8")), "format = 1\n");
     assert_eq!(first_difference(&t, &u), Some("sched isolcpus"));
 }
 
@@ -614,12 +573,6 @@ fn the_companion_link_reads_the_first_key_of_peer_companion() {
 }
 
 #[test]
-fn a_peer_pin_is_refused_below_format_7() {
-    assert_eq!(refused_in_6(&peer(&format!("noise_pk = [\"{PK1}\", \"{PK2}\"]\n"))), ParseError::FieldNeedsFormat);
-    assert_eq!(refused_in_6(&peer(&format!("measurement = \"{MEAS}\"\n"))), ParseError::FieldNeedsFormat);
-}
-
-#[test]
 fn a_malformed_peer_pin_is_refused() {
     let bad_peer = ParseError::Admission(AdmissionError::BadPeer);
     let one = &PK1[..63];
@@ -676,7 +629,7 @@ fn a_peer_pin_round_trips() {
 #[test]
 fn an_export_carries_no_zenoh_key() {
     let row = |export: &str| format!(
-        "format = 7\n[task.RPCSRV.ELF]\nexport = [{export}]\ncaps = [\n\
+        "format = 1\n[task.RPCSRV.ELF]\nexport = [{export}]\ncaps = [\n\
   {{ kind = \"endpoint\", target = \"endpoint.decisions\", perm = \"w\", transfer = true }},\n\
 ]\n[peer.fleet]\nnodes = [2, 3]\n"
     );
@@ -721,11 +674,6 @@ fn a_policy_row_limits_a_domain_and_its_subtree() {
     );
     assert_eq!(ok(&both).policies().len(), 2);
     assert_eq!(round_trip(&ok(&both)), None);
-}
-
-#[test]
-fn a_policy_row_is_refused_below_format_7() {
-    assert_eq!(refused_in_6(&with_sh(POLICY)), ParseError::FieldNeedsFormat);
 }
 
 #[test]
@@ -832,11 +780,6 @@ fn a_livepatch_row_admits_one_blob_for_one_kernel_build() {
 }
 
 #[test]
-fn a_livepatch_row_is_refused_below_format_7() {
-    assert_eq!(refused_in_6(&patch("a", "riscv64", BLOB)), ParseError::FieldNeedsFormat);
-}
-
-#[test]
 fn a_malformed_livepatch_row_is_refused() {
     let bad_row = ParseError::Admission(AdmissionError::BadRow(RowKind::Livepatch));
     let dup_row = ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Livepatch));
@@ -913,11 +856,6 @@ fn degrade_rows_declare_battery_thresholds_per_level() {
     // The ends of the range.
     assert_eq!(ok("[degrade.a]\nlevel = \"slow\"\nbattery_pct = 100\nclear_pct = 100\n").degrades()[0].battery_pct, 100);
     assert_eq!(ok("[degrade.a]\nlevel = \"slow\"\nbattery_pct = 1\n").degrades()[0].battery_pct, 1);
-}
-
-#[test]
-fn a_degrade_row_is_refused_below_format_7() {
-    assert_eq!(refused_in_6(DEGRADE), ParseError::FieldNeedsFormat);
 }
 
 #[test]
@@ -1019,11 +957,6 @@ fn a_clock_row_declares_the_ptp_domain_and_the_tai_table() {
 }
 
 #[test]
-fn a_clock_row_is_refused_below_format_7() {
-    assert_eq!(refused_in_6(CLOCK), ParseError::FieldNeedsFormat);
-}
-
-#[test]
 fn a_malformed_clock_row_is_refused() {
     let bad_row = ParseError::Admission(AdmissionError::BadRow(RowKind::Clock));
     let dup_row = ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Clock));
@@ -1106,12 +1039,6 @@ fn a_volume_row_declares_its_mount_and_integrity() {
     let rw = "[volume.d]\npartition = 2\nmount = \"/d\"\n";
     let ro = "[volume.d]\npartition = 2\nmount = \"/d\"\nread_only = true\n";
     assert_eq!(first_difference(&ok(rw), &ok(ro)), Some("volume"));
-}
-
-#[test]
-fn swap_and_volume_rows_are_refused_below_format_7() {
-    assert_eq!(refused_in_6(SWAP), ParseError::FieldNeedsFormat);
-    assert_eq!(refused_in_6(VOLUME), ParseError::FieldNeedsFormat);
 }
 
 #[test]
@@ -1247,11 +1174,6 @@ fn a_guest_row_declares_cpus_memory_devices_and_envelope() {
 }
 
 #[test]
-fn a_guest_row_is_refused_below_format_7() {
-    assert_eq!(refused_in_6(GUEST), ParseError::FieldNeedsFormat);
-}
-
-#[test]
 fn a_malformed_guest_row_is_refused() {
     let bad_row = ParseError::Admission(AdmissionError::BadRow(RowKind::Guest));
     let dup_row = ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Guest));
@@ -1375,11 +1297,6 @@ fn route_rows_declare_static_routes_for_both_families() {
 }
 
 #[test]
-fn a_route_row_is_refused_below_format_7() {
-    assert_eq!(refused_in_6(ROUTES), ParseError::FieldNeedsFormat);
-}
-
-#[test]
 fn a_malformed_route_row_is_refused() {
     let bad_row = ParseError::Admission(AdmissionError::BadRow(RowKind::Route));
     let dup_row = ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Route));
@@ -1449,11 +1366,6 @@ fn firewall_rows_declare_ordered_packet_filter_rules() {
     let two = "[firewall.a]\ndir = \"in\"\nproto = \"tcp\"\nport = 22\naction = \"allow\"\n\
 [firewall.b]\ndir = \"in\"\nproto = \"tcp\"\nport = 22\naddr = \"10.0.0.0/8\"\naction = \"drop\"\n";
     assert_eq!(ok(two).firewalls().len(), 2);
-}
-
-#[test]
-fn a_firewall_row_is_refused_below_format_7() {
-    assert_eq!(refused_in_6(FIREWALL), ParseError::FieldNeedsFormat);
 }
 
 #[test]
@@ -1551,7 +1463,7 @@ fn signed_pair(mutate_caps: impl Fn(String) -> String, mutate_sched: impl Fn(Str
     -> Result<Option<u64>, SignedRefusal>
 {
     let (sched, body) = kitchen_sink();
-    let caps = format!("format = 7\n{body}");
+    let caps = format!("format = 1\n{body}");
     let (t, r) = parse_with(&sched, &caps);
     assert_eq!(r, Ok(()));
     assert_eq!(t.admission_check(), Ok(()));
@@ -1651,11 +1563,6 @@ fn a_login_row_lists_the_keys_of_one_ssh_account() {
 }
 
 #[test]
-fn a_login_row_is_refused_below_format_7() {
-    assert_eq!(refused_in_6(&format!("[login.alice]\nssh_key = [\"{}\"]\n", hex_key(1))), ParseError::FieldNeedsFormat);
-}
-
-#[test]
 fn a_malformed_login_row_is_refused() {
     let bad_row = ParseError::Admission(AdmissionError::BadRow(RowKind::Login));
     let dup_row = ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Login));
@@ -1717,8 +1624,7 @@ fn a_task_row_declares_the_principal_it_acts_as() {
 }
 
 #[test]
-fn a_task_principal_is_refused_below_format_7_and_when_malformed() {
-    assert_eq!(refused_in_6("[task.A.ELF]\nprincipal = \"user\"\ncaps = []\n"), ParseError::FieldNeedsFormat);
+fn a_malformed_task_principal_is_refused() {
     for (line, want) in [
         ("principal = \"root\"", ParseError::UnknownEnumValue),
         ("principal = user", ParseError::BadValue),
@@ -1810,13 +1716,6 @@ mod leases {
             refused(&format!("{M}admit = false\nlease_period_us = 5\nfallback = \"brake\"\naxis = \"linear\"\n")),
             ParseError::Admission(AdmissionError::BadDevice)
         );
-    }
-
-    #[test]
-    fn the_lease_keys_need_format_7() {
-        for key in ["lease_period_us = 5", "fallback = \"brake\"", "axis = \"linear\""] {
-            assert_eq!(refused_in_6(&format!("{M}{key}\n")), ParseError::FieldNeedsFormat, "{key}");
-        }
     }
 
     #[test]

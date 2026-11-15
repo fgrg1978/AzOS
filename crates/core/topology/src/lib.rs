@@ -192,7 +192,7 @@ pub enum AdmissionError {
     /// Two `[peer.NAME]` sections share a name, or there are more than
     /// `MAX_PEERS`.
     DuplicatePeer,
-    /// A row of a kind CAPS.TOML format 7 or 8 added (see [`RowKind`]) holds a
+    /// A row of a later kind (see [`RowKind`]) holds a
     /// value that cannot be admitted: out of range, malformed, naming
     /// something that does not exist, or contradicting another row.
     BadRow(RowKind),

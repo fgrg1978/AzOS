@@ -336,7 +336,7 @@ fn the_perm_letters_of_transfer_and_map_survive_parse_and_emit() {
     use azos_topology::emit::{emit_caps, emit_sched};
     use azos_topology::{parse_caps, parse_sched, Binding, Topology};
     let sched = "[class.best_effort]\ncpu_budget_min_pct = 5\npolicy = \"fair\"\n";
-    let caps = "format = 7\n[task.T.ELF]\ncaps = [\n\
+    let caps = "format = 1\n[task.T.ELF]\ncaps = [\n\
         { kind = \"memobj\", target = \"inspect.public\", perm = \"rm\" },\n\
         { kind = \"endpoint\", target = \"endpoint.x\", perm = \"wdt\" },\n\
         { kind = \"endpoint\", target = \"endpoint.y\", perm = \"w\", transfer = true },\n]\n";

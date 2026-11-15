@@ -83,9 +83,8 @@ pub enum ParseError {
     Admission(AdmissionError),
     /// Two tasks declare WRITE on the same motor — see [`motor_write_conflict`].
     MotorWriteConflict,
-    /// `format = 0`, a second `format` or `format_minor` line, a
-    /// `format_minor` before `format`, or a nonzero minor of a major older
-    /// than [`CAPS_FORMAT_MAX`] (those have none).
+    /// `format = 0` (a file older than 1.0), a second `format` or
+    /// `format_minor` line, or a `format_minor` before `format`.
     UnsupportedFormat,
     /// `format = N` with N above [`CAPS_FORMAT_MAX`]: a major this reader
     /// does not read, refused at its line, before any row is decoded.
@@ -94,10 +93,6 @@ pub enum ParseError {
     /// file of a newer minor, whose value is not one plain scalar: a reader
     /// that drops it cannot tell what it held.
     OptNotScalar,
-    /// A key that exists only from a later format (see
-    /// [`CAPS_FORMAT_MAX`]) in a file that did not declare it: the writer
-    /// and this reader would not agree on what the file says.
-    FieldNeedsFormat,
     /// A `[device.NAME]` key of the effect lease (`lease_period_us`,
     /// `fallback`, `axis`) in a build without Kconfig `EFFECT_LEASES`: the
     /// kernel would ignore the row's lease, so the file is refused instead.
@@ -131,7 +126,6 @@ impl ParseError {
             ParseError::Admission(_) => (16, 0),
             ParseError::MotorWriteConflict => (17, 0),
             ParseError::UnsupportedFormat => (18, 0),
-            ParseError::FieldNeedsFormat => (19, 0),
             ParseError::LeaseKeysOff => (20, 0),
             ParseError::TooManyEnergyEntries => (21, 0),
             ParseError::FormatTooNew(e) => (22, e.record.major as u32),
@@ -141,35 +135,14 @@ impl ParseError {
     }
 }
 
-/// The CAPS.TOML formats this parser reads. A file with no `format = N`
-/// line before its first section is format 1 (every older topology).
-/// Format 2 adds the task key `restart`; format 3
-/// adds the task key `abi`; format 4 adds the
-/// top-level binding keys `device`, `counter` and `sched_sha256` ([`Binding`]);
-/// format 6 adds the `[device.NAME]` sections (what the hardware bus does with
-/// the devices they select); format 5 adds the task keys `imports`, the endpoint names the name server
-/// may hand the row, and `timer_slack`, whether the row's task may have its
-/// timers coalesced by its QoS tier; format 6 also adds the placement keys
-/// `place`, `stateless` and `call_budget_us` ([`crate::placement::PlaceSpec`]),
-/// the `[signer.NAME]` sections, the package signers the device admits, the
-/// `[peer.NAME]` sections (classes of remote nodes) and the task key `export`,
-/// the endpoints the RPC server's row may lend to a class. Format 7 (TOPO-ROWS-A
-/// and B) adds the task keys `shadow`, `isolated` and `kmem_kib`, the
-/// device keys `safe_state`, `commit_ns` and `compensate`, the peer keys
-/// `noise_pk` and `measurement` and the sections the `Section` enum lists.
-/// Format 8 (TOPO-ROWS-C) adds the task keys `security_boundary`,
-/// `partition_id` and `mem_pages_max`, the guest keys `passthrough`, `static`, `pcpus` and
-/// `mem_base`, and the sections of [`Kind8`]. Format 9 adds the task key
-/// `auditor` and the signer key `auditor` (Kconfig `AUDIT`; without it
-/// both are refused, `ParseError::Unsupported`); its minor 1 adds the task key
-/// `receives_dir`. The new
-/// SCHED.TOML keys (`isolcpus`, a class's `envelope` and `principal`) carry no
-/// format: that file has none, and its hash is bound by the signed CAPS.TOM.
+/// The major of the CAPS.TOML this parser reads: 1. The only format is 1.0;
+/// a file with no `format = N` line is read as 1.0, `format = 0` is refused
+/// as older ([`ParseError::UnsupportedFormat`]) and a later major by name
+/// ([`ParseError::FormatTooNew`]). The SCHED.TOML keys carry no format: that
+/// file has none, and its hash is bound by the signed CAPS.TOML.
 ///
-/// `format` is the major of the `topology` surface ([`SURFACE`]); every
-/// major up to this one is read. A later major is refused by name
-/// ([`ParseError::FormatTooNew`]).
-pub const CAPS_FORMAT_MAX: u8 = 9;
+/// `format` is the major of the `topology` surface ([`SURFACE`]).
+pub const CAPS_FORMAT_MAX: u8 = 1;
 
 /// The minor of [`CAPS_FORMAT_MAX`] this parser reads: `format_minor = N`
 /// after the `format` line, 0 when absent. A minor adds keys only (a section
@@ -177,7 +150,7 @@ pub const CAPS_FORMAT_MAX: u8 = 9;
 /// like any other, unless its name starts with [`OPT_PREFIX`] and its value is
 /// one plain scalar: then it is skipped. Unknown sections, enum values and cap
 /// kinds stay refused.
-pub const CAPS_FORMAT_MINOR: u16 = 1;
+pub const CAPS_FORMAT_MINOR: u16 = 0;
 
 /// The mark of a key a writer lets an older reader of the same major drop:
 /// one that grants, limits and trusts nothing, so a row means the same
@@ -190,13 +163,13 @@ pub const SURFACE: &str = "topology";
 /// `major.minor` of the CAPS.TOML this parser writes and reads.
 pub const VERSION_OF: Version = Version::new(CAPS_FORMAT_MAX as u16, CAPS_FORMAT_MINOR);
 
-/// The top-level keys of a format-4 CAPS.TOML that bind the signed file to one
+/// The top-level keys of a CAPS.TOML that bind the signed file to one
 /// device, to a counter the device never lets go backwards, and to the exact
 /// SCHED.TOML it was signed with (TOPOSIGN). They sit inside the
 /// signed bytes, so CAPS.SIG covers them; the sidecar format is unchanged.
 ///
 /// ```toml
-/// format = 4
+/// format = 1
 /// device = "1b5a0a5b3f7d6a54263091faf0027124"   # 16 bytes, hex
 /// counter = 2                                     # >= 1
 /// sched_sha256 = "<64 hex>"                       # SHA-256 of SCHED.TOML
@@ -250,16 +223,12 @@ pub fn parse_binding(input: &[u8]) -> Result<Binding, ParseError> {
 struct Declared {
     format: bool,
     minor: bool,
-    /// A key other than `format` came first (read as format 1 so far).
-    stray: bool,
 }
 
-/// One line before the first section of a CAPS.TOML: `format = N` (once, a
+/// One line before the first section of a CAPS.TOML: `format = N` (once, the
 /// major this parser reads), `format_minor = N` (once, after it), or a
-/// [`Binding`] key (once, format 4 or later). In a file of an older major any
-/// other key is ignored, as every key outside a section was before format 2;
-/// in one of [`CAPS_FORMAT_MAX`] it is a key like any other (`unknown_key`),
-/// and nothing may come before the `format` line.
+/// [`Binding`] key (once). Any other key is an unknown key, and nothing may
+/// come before the `format` line.
 fn top_level_line(line: &[u8], b: &mut Binding, declared: &mut Declared) -> Result<(), ParseError> {
     if let Some(n) = parse_version_line(line, b"format")? {
         if declared.format || n == 0 {
@@ -269,15 +238,12 @@ fn top_level_line(line: &[u8], b: &mut Binding, declared: &mut Declared) -> Resu
             let major = u16::try_from(n).unwrap_or(u16::MAX);
             return Err(ParseError::FormatTooNew(FormatError { surface: SURFACE, reader: VERSION_OF, record: Version::new(major, 0) }));
         }
-        if n >= CAPS_FORMAT_MAX as u64 && declared.stray {
-            return Err(ParseError::UnknownField);
-        }
         b.format = n.min(u8::MAX as u64) as u8;
         declared.format = true;
         return Ok(());
     }
     if let Some(n) = parse_version_line(line, b"format_minor")? {
-        if !declared.format || declared.minor || (b.format < CAPS_FORMAT_MAX && n != 0) {
+        if !declared.format || declared.minor {
             return Err(ParseError::UnsupportedFormat);
         }
         b.minor = u16::try_from(n).map_err(|_| ParseError::BadValue)?;
@@ -285,17 +251,10 @@ fn top_level_line(line: &[u8], b: &mut Binding, declared: &mut Declared) -> Resu
         return Ok(());
     }
     let Ok((key, after)) = take_ident(line) else {
-        return if b.format < CAPS_FORMAT_MAX { Ok(()) } else { Err(ParseError::UnknownField) };
+        return Err(ParseError::UnknownField);
     };
     if key != b"device" && key != b"counter" && key != b"sched_sha256" {
-        if b.format < CAPS_FORMAT_MAX {
-            declared.stray |= !declared.format;
-            return Ok(());
-        }
         return unknown_key(line, b);
-    }
-    if b.format < 4 {
-        return Err(ParseError::FieldNeedsFormat);
     }
     let after = skip_inline_ws(after);
     if !after.starts_with(b"=") {
@@ -596,47 +555,47 @@ enum Section<'a> {
     /// `[pipeline.NAME]` — a data path and the DMA pool it
     /// needs (`dma_kb`). CAPS.TOML owns it; `parse_sched` skips it.
     Pipeline(&'a [u8]),
-    /// `[device.NAME]` — format 6: what the hardware bus does with the
+    /// `[device.NAME]` — what the hardware bus does with the
     /// devices `match` selects. CAPS.TOML owns it; `parse_sched` skips it.
     Device(&'a [u8]),
-    /// `[signer.NAME]` — format 6: a package author the device admits and the
+    /// `[signer.NAME]` — a package author the device admits and the
     /// ceiling of what the author's packages may ask for. CAPS.TOML owns it;
     /// `parse_sched` skips it.
     Signer(&'a [u8]),
-    /// `[peer.NAME]` — format 6: a class of remote nodes (`nodes = [2, 3]`).
+    /// `[peer.NAME]` — a class of remote nodes (`nodes = [2, 3]`).
     /// CAPS.TOML owns it; `parse_sched` skips it.
     Peer(&'a [u8]),
-    /// `[policy.NAME]` — format 7: a limit on a Domain and, with `scope =
+    /// `[policy.NAME]` — a limit on a Domain and, with `scope =
     /// "subtree"`, its descendants. CAPS.TOML owns it; `parse_sched` skips it.
     Policy(&'a [u8]),
-    /// `[livepatch.NAME]` — format 7: the admission of one signed kernel
+    /// `[livepatch.NAME]` — the admission of one signed kernel
     /// patch blob. CAPS.TOML owns it; `parse_sched` skips it.
     Livepatch(&'a [u8]),
-    /// `[degrade.NAME]` — format 7: a battery threshold and the degrade level
+    /// `[degrade.NAME]` — a battery threshold and the degrade level
     /// it enters. CAPS.TOML owns it; `parse_sched` skips it.
     Degrade(&'a [u8]),
-    /// `[clock]` — format 7: the PTP domain and the TAI-UTC table. CAPS.TOML
+    /// `[clock]` — the PTP domain and the TAI-UTC table. CAPS.TOML
     /// owns it; `parse_sched` skips it.
     Clock,
-    /// `[swap.NAME]` — format 7: a swap area on a partition. CAPS.TOML owns
+    /// `[swap.NAME]` — a swap area on a partition. CAPS.TOML owns
     /// it; `parse_sched` skips it.
     Swap(&'a [u8]),
-    /// `[login.NAME]` — format 7: an SSH account and its public keys. CAPS.TOML
+    /// `[login.NAME]` — an SSH account and its public keys. CAPS.TOML
     /// owns it; `parse_sched` skips it.
     Login(&'a [u8]),
-    /// `[volume.NAME]` — format 7: an azvol native volume and its mount point.
+    /// `[volume.NAME]` — an azvol native volume and its mount point.
     /// CAPS.TOML owns it; `parse_sched` skips it.
     Volume(&'a [u8]),
-    /// `[guest.NAME]` — format 7: a virtual machine. CAPS.TOML owns it;
+    /// `[guest.NAME]` — a virtual machine. CAPS.TOML owns it;
     /// `parse_sched` skips it.
     Guest(&'a [u8]),
-    /// `[route.NAME]` — format 7: a static route. CAPS.TOML owns it;
+    /// `[route.NAME]` — a static route. CAPS.TOML owns it;
     /// `parse_sched` skips it.
     Route(&'a [u8]),
-    /// `[firewall.NAME]` — format 7: a packet filter rule. CAPS.TOML owns it;
+    /// `[firewall.NAME]` — a packet filter rule. CAPS.TOML owns it;
     /// `parse_sched` skips it.
     Firewall(&'a [u8]),
-    /// A format-8 section ([`Kind8`]), named or (`mission`, `rtc`) not.
+    /// A [`Kind8`] section, named or (`mission`, `rtc`) not.
     /// CAPS.TOML owns it; `parse_sched` skips it.
     V8(Kind8, &'a [u8]),
     /// `[energy]` — the energy mode. SCHED.TOML owns it
@@ -647,7 +606,7 @@ enum Section<'a> {
     EnergyDomain,
 }
 
-/// The sections CAPS.TOML format 8 adds. `mission` and `rtc` are written alone;
+/// The sections of [`Kind8`]. `mission` and `rtc` are written alone;
 /// the others as `[kind.NAME]`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind8 {
@@ -795,7 +754,7 @@ fn parse_section_line(line: &[u8]) -> Result<Option<Section<'_>>, ParseError> {
     }
 }
 
-/// The NAME of a format-7 `[kind.NAME]` section: not empty, at most
+/// The NAME of a `[kind.NAME]` section: not empty, at most
 /// `MAX_TASK_NAME_LEN` bytes. Its alphabet is the row's to check
 /// (`Topology::push_*`).
 fn row_name(name: &[u8]) -> Result<&[u8], ParseError> {
@@ -1062,7 +1021,7 @@ fn parse_cap_perms(s: &[u8]) -> Result<CapPerms, ParseError> {
 /// joins them.
 const MAX_CAPS_PER_TASK_BUF: usize = azos_limits::MAX_CAPS_PER_TASK;
 
-/// The format-7, format-8 and format-9 keys of the `[task.NAME]` row being read;
+/// The later keys of the `[task.NAME]` row being read;
 /// applied to the row when it is committed.
 #[derive(Clone, Copy)]
 struct TaskExt<'a> {
@@ -1152,8 +1111,7 @@ pub fn parse_caps<'a>(
     let mut current_task_exports_len: usize = 0;
     // An open `[peer.NAME]`.
     let mut current_peer: Option<PeerStage<'a>> = None;
-    // Format 1 until a `format = N` line before the first section says
-    // otherwise. The binding keys are checked here as well (a malformed or
+    // The binding keys are checked here as well (a malformed or
     // repeated one fails the parse) and read by the loader with
     // `parse_binding`.
     let mut binding = Binding { format: 1, ..Binding::default() };
@@ -1164,7 +1122,7 @@ pub fn parse_caps<'a>(
     let mut current_device: Option<(DeviceSpec<'a>, bool)> = None;
     // An open `[signer.NAME]`.
     let mut current_signer: Option<SignerStage<'a>> = None;
-    // An open section of the kinds format 7 added.
+    // An open section of the later kinds.
     let mut current_row: Option<RowStage<'a>> = None;
     let mut current_task_profile = crate::deadline::SchedProfile::NONE;
     let mut current_task_name: Option<MaybeStr<'a>> = None;
@@ -1268,23 +1226,14 @@ pub fn parse_caps<'a>(
                 | Section::Guest(_)
                 | Section::Route(_)
                 | Section::Firewall(_) => {
-                    if binding.format < 7 {
-                        return Err(ParseError::FieldNeedsFormat);
-                    }
                     current_task_name = None;
                     current_row = RowStage::open(section);
                 }
                 Section::V8(..) => {
-                    if binding.format < 8 {
-                        return Err(ParseError::FieldNeedsFormat);
-                    }
                     current_task_name = None;
                     current_row = RowStage::open(section);
                 }
                 Section::Peer(name) => {
-                    if binding.format < 6 {
-                        return Err(ParseError::FieldNeedsFormat);
-                    }
                     current_task_name = None;
                     current_peer = Some(PeerStage::new(MaybeStr::from_bytes(name)));
                 }
@@ -1293,11 +1242,6 @@ pub fn parse_caps<'a>(
                     current_pipeline = Some((MaybeStr::from_bytes(name), 0));
                 }
                 Section::Device(name) => {
-                    // A format-6 section: in an earlier file the writer did
-                    // not mean it.
-                    if binding.format < 6 {
-                        return Err(ParseError::FieldNeedsFormat);
-                    }
                     current_task_name = None;
                     current_device = Some((
                         DeviceSpec { name: MaybeStr::from_bytes(name), ..DeviceSpec::empty() },
@@ -1308,9 +1252,6 @@ pub fn parse_caps<'a>(
                     current_task_name = Some(MaybeStr::from_bytes(name));
                 }
                 Section::Signer(name) => {
-                    if binding.format < 6 {
-                        return Err(ParseError::FieldNeedsFormat);
-                    }
                     current_task_name = None;
                     current_signer = Some(SignerStage::new(MaybeStr::from_bytes(name)));
                 }
@@ -1359,8 +1300,6 @@ pub fn parse_caps<'a>(
                 &mut current_task_exports,
                 &mut current_task_exports_len,
                 &mut current_task_ext,
-                binding.format,
-                binding.minor,
             ),
             Some(Section::Operator) => handle_operator_kv(effective, topology),
             Some(Section::Pipeline(_)) => match current_pipeline.as_mut() {
@@ -1368,15 +1307,15 @@ pub fn parse_caps<'a>(
                 None => Ok(()),
             },
             Some(Section::Device(_)) => match current_device.as_mut() {
-                Some((spec, has_match)) => handle_device_kv(effective, spec, has_match, binding.format),
+                Some((spec, has_match)) => handle_device_kv(effective, spec, has_match),
                 None => Ok(()),
             },
             Some(Section::Signer(_)) => match current_signer.as_mut() {
-                Some(st) => st.kv(effective, binding.format),
+                Some(st) => st.kv(effective),
                 None => Ok(()),
             },
             Some(Section::Peer(_)) => match current_peer.as_mut() {
-                Some(st) => st.kv(effective, binding.format),
+                Some(st) => st.kv(effective),
                 None => Ok(()),
             },
             Some(
@@ -1392,11 +1331,11 @@ pub fn parse_caps<'a>(
                 | Section::Firewall(_)
                 | Section::V8(..),
             ) => match current_row.as_mut() {
-                Some(r) => r.kv(effective, binding.format),
+                Some(r) => r.kv(effective),
                 None => Ok(()),
             },
-            // `format = N` before the first section. Once, and only
-            // a format this parser knows.
+            // `format = N` before the first section: once, and only the
+            // major this parser reads.
             None => top_level_line(effective, &mut binding, &mut declared),
             // KV outside a recognised section is ignored.
             _ => Ok(()),
@@ -1584,8 +1523,6 @@ fn handle_task_kv<'a>(
     exports: &mut [crate::types::ExportSpec<'a>; crate::types::EXPORTS_TOTAL],
     exports_len: &mut usize,
     ext: &mut TaskExt<'a>,
-    format: u8,
-    minor: u16,
 ) -> Result<(), ParseError> {
     let (key, after) = take_ident(line)?;
     let after = skip_inline_ws(after);
@@ -1747,12 +1684,8 @@ fn handle_task_kv<'a>(
         }
         // What the supervisor does when a supervised task
         // of this row ends: "always", "on-failure" (the default) or "no".
-        // In a format-1 file the key is refused, not read: that file's
-        // writer did not mean it. Nothing may follow the value.
+        // Nothing may follow the value.
         "restart" => {
-            if format < 2 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             let (v, tail) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
             if !skip_inline_ws(tail).is_empty() {
                 return Err(ParseError::BadValue);
@@ -1761,12 +1694,8 @@ fn handle_task_kv<'a>(
             Ok(())
         }
         // The syscall table the image is run
-        // against, "native" (the default) or "linux". Refused in a file of
-        // an earlier format, as `restart` is in format 1.
+        // against, "native" (the default) or "linux".
         "abi" => {
-            if format < 3 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             let (v, tail) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
             if !skip_inline_ws(tail).is_empty() {
                 return Err(ParseError::BadValue);
@@ -1774,14 +1703,10 @@ fn handle_task_kv<'a>(
             *abi = PersonalityId::by_name(v).ok_or(ParseError::UnknownEnumValue)?;
             Ok(())
         }
-        // Format 5: this row's task may have its timers coalesced by its QoS
+        // This row's task may have its timers coalesced by its QoS
         // tier (`QOS_TIMER_TOLERANCE_ROWS_ONLY`). `true` or `false` only, as
-        // `start`; refused in an earlier format like every key a later
-        // format added.
+        // `start`.
         "timer_slack" => {
-            if format < 5 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             let (b, tail) = parse_bool(after)?;
             if !skip_inline_ws(tail).is_empty() {
                 return Err(ParseError::BadValue);
@@ -1789,14 +1714,10 @@ fn handle_task_kv<'a>(
             *timer_slack = b;
             Ok(())
         }
-        // Format 6: this row serves a Linux driver class; the kernel starts it
+        // This row serves a Linux driver class; the kernel starts it
         // only when an id of that class matched a device the hardware bus
-        // admitted. A quoted word, nothing after it, refused in an earlier
-        // format like every key a later format added.
+        // admitted. A quoted word, nothing after it.
         "lx_class" => {
-            if format < 6 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             let (v, tail) = parse_quoted_string(after, crate::types::DEVICE_DRIVER_MAX)?;
             if !skip_inline_ws(tail).is_empty() {
                 return Err(ParseError::BadValue);
@@ -1807,13 +1728,9 @@ fn handle_task_kv<'a>(
             *lx_class = MaybeStr::from_bytes(v);
             Ok(())
         }
-        // Format 6: the placement of a driver row (`crate::placement`). Refused
-        // in an earlier format like every key a later format added.
+        // The placement of a driver row (`crate::placement`).
         // `stateless`: `true` or `false` only.
         "stateless" => {
-            if format < 6 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             let (b, tail) = parse_bool(after)?;
             if !skip_inline_ws(tail).is_empty() {
                 return Err(ParseError::BadValue);
@@ -1823,9 +1740,6 @@ fn handle_task_kv<'a>(
         }
         // `place`: the host the driver starts in, "kernel" or "ring3".
         "place" => {
-            if format < 6 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             let (v, tail) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
             if !skip_inline_ws(tail).is_empty() {
                 return Err(ParseError::BadValue);
@@ -1836,9 +1750,6 @@ fn handle_task_kv<'a>(
         // `call_budget_us`: a decimal `u32`; one that does not fit is rejected,
         // never truncated (a budget that wrapped admits a different move).
         "call_budget_us" => {
-            if format < 6 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             let (n, tail) = parse_unsigned_int(after)?;
             if !skip_inline_ws(tail).is_empty() {
                 return Err(ParseError::BadValue);
@@ -1847,9 +1758,6 @@ fn handle_task_kv<'a>(
             Ok(())
         }
         "donate_budget_us" => {
-            if format < 6 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             let (n, tail) = parse_unsigned_int(after)?;
             if !skip_inline_ws(tail).is_empty() {
                 return Err(ParseError::BadValue);
@@ -1857,18 +1765,14 @@ fn handle_task_kv<'a>(
             place.donate_budget_us = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
             Ok(())
         }
-        // Format 5: the endpoint names the name server may hand this row,
+        // The endpoint names the name server may hand this row,
         // `imports = ["term", "log"]` on one line. A name is never authority:
         // the list says what the row may ASK for, and the name server answers
-        // it with a derived capability or a recorded refusal. Refused in an
-        // earlier format, like every key a later format added. Each name's
+        // it with a derived capability or a recorded refusal. Each name's
         // shape is checked when the row is committed
         // (`Topology::set_last_task_imports`); whether the server holds it,
         // at admission.
         "imports" => {
-            if format < 5 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             *imports_len = 0;
             *imports_len = parse_string_array(
                 after,
@@ -1878,7 +1782,7 @@ fn handle_task_kv<'a>(
             )?;
             Ok(())
         }
-        // Format 6: the endpoints this row may lend to remote nodes,
+        // The endpoints this row may lend to remote nodes,
         // `export = ["decisions@fleet"]` on one line: the endpoint it holds
         // the lend right on (`WRITE` + `transfer`) and the peer class
         // (`[peer.fleet]`) whose nodes may ask for it. Refused in an earlier
@@ -1886,9 +1790,6 @@ fn handle_task_kv<'a>(
         // (`Topology::set_last_task_exports`); that the row holds the endpoint
         // and the class exists, at admission.
         "export" => {
-            if format < 6 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             if !after.starts_with(b"[") {
                 return Err(ParseError::BadValue);
             }
@@ -1917,15 +1818,12 @@ fn handle_task_kv<'a>(
                 }
             }
         }
-        // Format 7: observe-only admission (`TaskSpec::shadow`), a CPU of its
+        // Observe-only admission (`TaskSpec::shadow`), a CPU of its
         // own (`TaskSpec::isolated`, checked at admission against `isolcpus`
         // and the profile) and a kernel-memory ceiling in KiB
         // (`TaskSpec::kmem_kib`, a `u32`, refused rather than truncated), and
         // the principal the row acts as over its class's (`TaskSpec::principal`).
         "shadow" | "isolated" | "kmem_kib" | "principal" => {
-            if format < 7 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             match key_str {
                 "shadow" => ext.shadow = bool_only(after)?,
                 "isolated" => ext.isolated = bool_only(after)?,
@@ -1939,18 +1837,15 @@ fn handle_task_kv<'a>(
             }
             Ok(())
         }
-        // Format 8: the row's Domain is a security boundary
+        // The row's Domain is a security boundary
         // (`TaskSpec::security_boundary`), in a hardware partition
         // (`TaskSpec::partition_id`, 1 to 65535; refused rather than
         // truncated, and only with the boundary).
-        // Format 8: how far requests may grow the row's budget
+        // How far requests may grow the row's budget
         // (`TaskSpec::mem_pages_max`, a `u32`, refused rather than truncated;
         // 0 is no growth, said by leaving the key out). Admission checks it
         // against the base and the memory.
         "security_boundary" | "partition_id" | "mem_pages_max" => {
-            if format < 8 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             match key_str {
                 "security_boundary" => ext.security_boundary = bool_only(after)?,
                 // Once per row: a second one would silently win.
@@ -1975,27 +1870,21 @@ fn handle_task_kv<'a>(
             }
             Ok(())
         }
-        // Format 9: the auditor role (`TaskSpec::auditor`), which only a
+        // The auditor role (`TaskSpec::auditor`), which only a
         // kernel built with the auditor contract knows.
         "auditor" => {
-            if format < 9 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             if !azos_limits::AUDIT {
                 return Err(ParseError::Unsupported);
             }
             ext.auditor = bool_only(after)?;
             Ok(())
         }
-        // Format 8: the endpoint names the row may be handed a call
+        // The endpoint names the row may be handed a call
         // capability on by its spawner (`receives = ["term"]`, the
         // `TaskSpec::receives_count` list). Once per row; the names' shape is
         // checked when the row is committed, that a row serves each one at
         // admission.
         "receives" => {
-            if format < 8 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             if ext.receives_len != 0 {
                 return Err(ParseError::BadValue);
             }
@@ -2007,12 +1896,9 @@ fn handle_task_kv<'a>(
             )?;
             Ok(())
         }
-        // Format 9.1: the row may be lent a directory by its spawner
+        // The row may be lent a directory by its spawner
         // (`TaskSpec::receives_dir`).
         "receives_dir" => {
-            if (format, minor) < (9, 1) {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             ext.receives_dir = bool_only(after)?;
             Ok(())
         }
@@ -2098,11 +1984,11 @@ impl<'a> PeerStage<'a> {
     }
 
     /// One kv line: `nodes = [2, 3]` (decimal `u32`s on one line; a value that
-    /// does not fit is refused, never truncated), and from format 7
+    /// does not fit is refused, never truncated), and
     /// `noise_pk = ["<64 hex>", ...]` (one key per node, in order) and
     /// `measurement = "<64 hex>"`, each at most once. Everything is checked
     /// when the section is committed ([`Topology::push_peer`]).
-    fn kv(&mut self, line: &'a [u8], format: u8) -> Result<(), ParseError> {
+    fn kv(&mut self, line: &'a [u8]) -> Result<(), ParseError> {
         let (key, after) = split_kv(line)?;
         match key {
             b"nodes" => {
@@ -2132,9 +2018,6 @@ impl<'a> PeerStage<'a> {
                 }
             }
             b"noise_pk" | b"measurement" => {
-                if format < 7 {
-                    return Err(ParseError::FieldNeedsFormat);
-                }
                 if key == b"measurement" {
                     if self.measurement.is_some() {
                         return Err(ParseError::BadValue);
@@ -2165,7 +2048,7 @@ impl<'a> PeerStage<'a> {
     }
 }
 
-/// A section of one of the kinds format 7 added while it is being read:
+/// A section of one of the later kinds while it is being read:
 /// committed to the topology when the next section (or the end of the file)
 /// closes it. Every kind has the same shape: a `kv` per line, a `commit` that
 /// checks what only the whole section can be checked for.
@@ -2202,7 +2085,7 @@ impl<'a> RowStage<'a> {
         }
     }
 
-    fn kv(&mut self, line: &'a [u8], format: u8) -> Result<(), ParseError> {
+    fn kv(&mut self, line: &'a [u8]) -> Result<(), ParseError> {
         match self {
             RowStage::Policy(st) => st.kv(line),
             RowStage::Livepatch(st) => st.kv(line),
@@ -2211,7 +2094,7 @@ impl<'a> RowStage<'a> {
             RowStage::Swap(st) => st.kv(line),
             RowStage::Login(st) => st.kv(line),
             RowStage::Volume(st) => st.kv(line),
-            RowStage::Guest(st) => st.kv(line, format),
+            RowStage::Guest(st) => st.kv(line),
             RowStage::Route(st) => st.kv(line),
             RowStage::Firewall(st) => st.kv(line),
             RowStage::V8(st) => st.kv(line),
@@ -2235,7 +2118,7 @@ impl<'a> RowStage<'a> {
     }
 }
 
-/// The stage of a format-8 section: one variant per [`Kind8`].
+/// The stage of a [`Kind8`] section: one variant per [`Kind8`].
 enum Stage8<'a> {
     Tsn(TsnStage<'a>),
     Fieldbus(FieldbusStage<'a>),
@@ -2324,7 +2207,7 @@ impl<'a> Stage8<'a> {
     }
 }
 
-// ── CAPS.TOML format 8 rows (TOPO-ROWS-C) ──────────────────────────────────
+// ── TOPO-ROWS-C rows ──────────────────────────────────
 
 /// Take `bit` of `seen`: a key may appear once.
 fn claim(seen: &mut u16, bit: u16) -> Result<(), ParseError> {
@@ -3324,7 +3207,7 @@ impl<'a> VolumeStage<'a> {
 }
 
 /// A `[guest.NAME]` section: `cpus`, `mem_mib` and `envelope` (required),
-/// `devices` (default none), each at most once; and, from format 8,
+/// `devices` (default none), each at most once; and
 /// `passthrough`, `static`, `pcpus` and `mem_base`.
 struct GuestStage<'a> {
     spec: GuestSpec<'a>,
@@ -3336,7 +3219,7 @@ impl<'a> GuestStage<'a> {
         Self { spec: GuestSpec { name, ..GuestSpec::empty() }, seen: 0 }
     }
 
-    fn kv(&mut self, line: &'a [u8], format: u8) -> Result<(), ParseError> {
+    fn kv(&mut self, line: &'a [u8]) -> Result<(), ParseError> {
         let (key, after) = split_kv(line)?;
         let bit = match key {
             b"cpus" => 1,
@@ -3349,9 +3232,6 @@ impl<'a> GuestStage<'a> {
             b"mem_base" => 128,
             _ => return Err(ParseError::UnknownField),
         };
-        if bit >= 16 && format < 8 {
-            return Err(ParseError::FieldNeedsFormat);
-        }
         if self.seen & bit != 0 {
             return Err(ParseError::BadValue);
         }
@@ -3526,9 +3406,9 @@ impl<'a> SignerStage<'a> {
     }
 
     /// One kv line: `key_id = "<64 hex>"`, `rt = bool`, `mem_pages_max = N`,
-    /// `warrants = ["kind:prefix", ...]`, `auditor = bool` (format 9, Kconfig
+    /// `warrants = ["kind:prefix", ...]`, `auditor = bool` (Kconfig
     /// `AUDIT`), each at most once.
-    fn kv(&mut self, line: &'a [u8], format: u8) -> Result<(), ParseError> {
+    fn kv(&mut self, line: &'a [u8]) -> Result<(), ParseError> {
         let (key, after) = take_ident(line)?;
         let after = skip_inline_ws(after);
         if !after.starts_with(b"=") {
@@ -3558,9 +3438,6 @@ impl<'a> SignerStage<'a> {
                 self.mem_pages_max = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
             }
             b"auditor" => {
-                if format < 9 {
-                    return Err(ParseError::FieldNeedsFormat);
-                }
                 if !azos_limits::AUDIT {
                     return Err(ParseError::Unsupported);
                 }
@@ -3636,7 +3513,6 @@ fn handle_device_kv<'a>(
     line: &'a [u8],
     spec: &mut DeviceSpec<'a>,
     has_match: &mut bool,
-    format: u8,
 ) -> Result<(), ParseError> {
     let (key, after) = take_ident(line)?;
     let after = skip_inline_ws(after);
@@ -3672,13 +3548,10 @@ fn handle_device_kv<'a>(
             spec.admit = b;
             Ok(())
         }
-        // Format 7: the failure contract of the device (innovation B2). The
+        // The failure contract of the device (innovation B2). The
         // operation names are checked when the row is committed
         // (`Topology::push_device`); `commit_ns` is a `u64`.
         b"safe_state" | b"compensate" | b"commit_ns" => {
-            if format < 7 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             if key == b"commit_ns" {
                 spec.commit_ns = uint_only(after, u64::MAX)?;
                 return Ok(());
@@ -3696,11 +3569,8 @@ fn handle_device_kv<'a>(
             }
             Ok(())
         }
-        // Effect leases (format 7, Kconfig `EFFECT_LEASES`).
+        // Effect leases (Kconfig `EFFECT_LEASES`).
         b"lease_period_us" | b"fallback" | b"axis" => {
-            if format < 7 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             if !cfg!(feature = "effect-leases") {
                 return Err(ParseError::LeaseKeysOff);
             }
@@ -3719,15 +3589,12 @@ fn handle_device_kv<'a>(
             }
             Ok(())
         }
-        // Format 7, a build with Kconfig `EFFECT_FRESHNESS` only: without it
+        // A build with Kconfig `EFFECT_FRESHNESS` only: without it
         // the effect gate checks no citation, and a row that declares a bound
         // would be one nothing holds, so the file is refused (`UnknownField`)
         // as for any key this build does not have.
         #[cfg(any(feature = "effect-freshness", feature = "freshness-off-accepts-canary"))]
         b"max_age_us" | b"cite" => {
-            if format < 7 {
-                return Err(ParseError::FieldNeedsFormat);
-            }
             if key == b"max_age_us" {
                 // A present bound is a bound: 0 would read as "none" and mean "always stale".
                 let us = uint_only(after, u64::MAX)?;

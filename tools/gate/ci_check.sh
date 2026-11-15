@@ -6291,7 +6291,7 @@ pkgup_volume() { # <isa> <disk> <work>
     for v in 1.0.0 2.0.0; do
         mkdir -p "$work/p$v"
         { cat "$elf"; printf 'pkg-hello %s' "$v"; } >"$work/p$v/pkghello.elf"
-        printf 'format = 5\n[task.PKGHELLO.ELF]\nclass = "best_effort"\npriority = 20\nmem_pages = 32\nstart = true\ncaps = [\n    { kind = "endpoint", target = "endpoint.acme", perm = "rw" },\n]\n' >"$work/p$v/rows.toml"
+        printf 'format = 1\n[task.PKGHELLO.ELF]\nclass = "best_effort"\npriority = 20\nmem_pages = 32\nstart = true\ncaps = [\n    { kind = "endpoint", target = "endpoint.acme", perm = "rw" },\n]\n' >"$work/p$v/rows.toml"
         printf '[package]\nname = "pkg-hello"\nversion = "%s"\nhardware = ["sbc"]\nlicence = "Apache-2.0"\nrows = "rows.toml"\n[image."PKGHELLO.ELF"]\npath = "pkghello.elf"\nlicence = "Apache-2.0"\n' "$v" >"$work/p$v/package.toml"
         python3 tools/image/azpkg.py build "$work/p$v/package.toml" -o "$work/p$v/p.azpkg" >/dev/null 2>&1 \
           && python3 tools/image/azpkg.py sign "$work/p$v/p.azpkg" --key "$work/author.priv" >/dev/null 2>&1 || return 1

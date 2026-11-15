@@ -15,7 +15,7 @@ use azos_topology::{AdmissionError, ParseError};
 
 /// What a vendor's auditor asks for: the same grants as AUDREF.ELF's row, in
 /// a tree of its own.
-const ROWS: &str = "format = 9\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nauditor = true\ncaps = [\n    \
+const ROWS: &str = "format = 1\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nauditor = true\ncaps = [\n    \
                     { kind = \"memobj\", target = \"klog.sec\", perm = \"rm\" },\n    \
                     { kind = \"node\", target = \"/fat/ACME\", perm = \"rw\" },\n    \
                     { kind = \"node\", target = \"/\", perm = \"r\" },\n]\n";
@@ -38,7 +38,7 @@ fn a_certified_vendors_auditor_row_is_admitted_and_no_other() {
     if !azos_limits::AUDIT {
         // Off: no signer can be certified, and no row can take the role.
         let mut t = Box::new(azos_topology::Topology::empty());
-        let caps = format!("format = 9\n{}", signer_text("acme", &author(), &format!("{WARRANTS}auditor = true\n")));
+        let caps = format!("format = 1\n{}", signer_text("acme", &author(), &format!("{WARRANTS}auditor = true\n")));
         assert_eq!(azos_topology::parse_caps(caps.as_bytes(), &mut t).err(), Some(ParseError::Unsupported));
         assert_eq!(install(&vendor(ROWS), &device(false)).err(), Some(Refusal::Rows(ParseError::Unsupported)));
         return;

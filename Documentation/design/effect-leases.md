@@ -156,7 +156,7 @@ t, last command seq n, fallback=brake". The cause says why it fired:
 
 ## Row syntax and admission
 
-Lease keys sit on the `[device.NAME]` row (CAPS.TOML format 7, with
+Lease keys sit on the `[device.NAME]` row (CAPS.TOML, with
 `safe_state` and `commit_ns`), next to the device's other failure contract:
 
 ```toml

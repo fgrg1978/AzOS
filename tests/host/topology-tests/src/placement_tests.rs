@@ -246,7 +246,7 @@ fn a_promotion_that_failed_is_not_asked_for_again_at_once() {
 fn the_donation_budget_is_a_key_of_its_own_and_placement_ignores_it() {
     use azos_topology::{parse_caps, Topology};
     let mut topo = Topology::empty();
-    parse_caps(b"format = 6\n[task.A.ELF]\nstateless = true\ncall_budget_us = 250\ndonate_budget_us = 90\ncaps = []\n[task.B.ELF]\ndonate_budget_us = 40\ncaps = []\n", &mut topo).unwrap();
+    parse_caps(b"format = 1\n[task.A.ELF]\nstateless = true\ncall_budget_us = 250\ndonate_budget_us = 90\ncaps = []\n[task.B.ELF]\ndonate_budget_us = 40\ncaps = []\n", &mut topo).unwrap();
     assert_eq!(topo.row_place(b"A.ELF").map(|p| (p.call_budget_us, p.donate_budget_us)), Some((250, 90)));
     assert_eq!(topo.row_place(b"B.ELF").map(|p| (p.call_budget_us, p.donate_budget_us)), Some((0, 40)));
     let mut text = String::new();
