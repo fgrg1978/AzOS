@@ -50,7 +50,7 @@ crates/core/personality	0	0	0	0	1	0
 crates/core/pkg	0	0	0	0	1	0
 crates/core/records	8	1	1	0	0	100
 crates/core/recovery	5	0	0	0	0	55
-crates/core/rings	48	15	8	0	0	93
+crates/core/rings	48	15	10	0	0	93
 crates/core/sched	425	160	14	3	0	68
 crates/core/seclog	0	0	0	0	1	0
 crates/core/stdrt	49	1	5	0	0	-
@@ -125,6 +125,7 @@ tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-
 userspace/bench/latbench	3	0	0	0	0	-
 userspace/bench/vsbench	202	12	7	3	0	-
 userspace/drivers/rng_drv	3	0	0	0	0	-
+userspace/lib/audit	1	0	0	0	0	-
 userspace/lib/compose	0	0	0	0	1	-
 userspace/lib/compositor	1	0	0	0	0	-
 userspace/lib/decisions	0	0	0	0	1	-
@@ -148,11 +149,12 @@ userspace/lib/tls-probe	0	1	0	0	0	-
 userspace/lib/ualloc	10	5	2	0	0	-
 userspace/lib/zenoh	0	0	0	0	1	-
 userspace/services/audiod	4	0	1	0	0	-
+userspace/services/audref	0	0	0	0	1	-
 userspace/services/companion_client	34	0	0	0	0	-
 userspace/services/compmgr	1	0	0	0	0	-
 userspace/services/compositor	4	0	2	0	0	-
 userspace/services/coreutil	1	0	0	0	0	-
-userspace/services/decisd	2	0	0	0	0	-
+userspace/services/decisd	1	0	0	0	0	-
 userspace/services/ext4d	2	0	0	0	0	-
 userspace/services/infsrv	11	2	0	0	0	-
 userspace/services/inputd	2	0	0	0	0	-

@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 921. Domains: 11.
+Options and choices: 923. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 884 | 245 | 37 | 0 |
-| robot | 917 | 282 | 4 | 32 |
-| industrial | 885 | 265 | 36 | 0 |
-| automotive | 884 | 267 | 37 | 0 |
-| firmware | 850 | 195 | 71 | 0 |
-| iot-hmi | 884 | 266 | 37 | 0 |
-| wearable | 850 | 206 | 71 | 0 |
-| gateway | 884 | 261 | 37 | 0 |
-| desktop | 884 | 276 | 37 | 0 |
-| server | 884 | 272 | 37 | 0 |
-| microvm | 884 | 229 | 37 | 0 |
+| generic | 886 | 245 | 37 | 0 |
+| robot | 919 | 282 | 4 | 32 |
+| industrial | 887 | 267 | 36 | 0 |
+| automotive | 886 | 267 | 37 | 0 |
+| firmware | 852 | 195 | 71 | 0 |
+| iot-hmi | 886 | 266 | 37 | 0 |
+| wearable | 852 | 206 | 71 | 0 |
+| gateway | 886 | 261 | 37 | 0 |
+| desktop | 886 | 278 | 37 | 0 |
+| server | 886 | 274 | 37 | 0 |
+| microvm | 886 | 229 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -130,6 +130,7 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `USERSPACE_AUDIOD` | AUDIOD.ELF (userspace/services/audiod) | ● | ○ | ○ | ● | ○ | ● | ○ | ● | ● | ● | ○ |
+| `USERSPACE_AUDREF` | AUDREF.ELF (userspace/services/audref) | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `USERSPACE_BEHAVIOR` | BEHAVIOR.ELF (userspace/services/famtools) | — | ● | — | — | — | — | — | — | — | — | — |
 | `USERSPACE_COMPCLI` | COMPCLI.ELF (userspace/services/companion_client) | — | ● | — | — | — | — | — | — | — | — | — |
 | `USERSPACE_COMPMGR` | COMPMGR.ELF (userspace/services/compmgr) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
@@ -1077,6 +1078,14 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `AUDIOD` | Audio server (AUDIOD.ELF): mixes the clients' streams into the one device stream | ● | ○ | ○ | ● | ○ | ● | ○ | ● | ● | ● | ○ |
 | `AUDIO_CAPTURE` | Audio server: capture streams (the microphone) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+
+## config/subsys/Kconfig.audit
+
+### Security auditors
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `AUDIT` | Auditor contract: rows with the auditor role read the sealed security log | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 
 ## config/subsys/Kconfig.console
 
