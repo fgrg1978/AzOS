@@ -22321,6 +22321,8 @@ CPU 5 lacks hwcap bits"
     # kit's `MsiIrq` (crates/drivers/net/src/pci_nic.rs).
     x86_igc_row() { # x86_igc_row <label> <QEMU NIC device> <PASS|FAIL> [driver: igc]
         local label="$1" nic="$2" expect="$3" drv="${4:-igc}" why="" w port=47125 stop='\[NET\] (igc|e1000e): MAC|KERNEL PANIC' fwd=""
+        # Its own host port: the igc and e1000e PASS rows run side by side.
+        [ "$drv" = e1000e ] && port=47126
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
