@@ -208,10 +208,11 @@ tests/host/drivers-tests/src/drvkit_tests.rs	6
 tests/host/drivers-tests/src/dwmac_tests.rs	21
 tests/host/drivers-tests/src/dwmshc_tests.rs	30
 tests/host/drivers-tests/src/gpio_chips_tests.rs	6
+tests/host/drivers-tests/src/gpio_count_tests.rs	1
 tests/host/drivers-tests/src/gpio_debounce_tests.rs	10
 tests/host/drivers-tests/src/gpio_edge_path_tests.rs	6
-tests/host/drivers-tests/src/gpio_jh7110_irq_tests.rs	4
-tests/host/drivers-tests/src/gpio_k1_tests.rs	12
+tests/host/drivers-tests/src/gpio_jh7110_irq_tests.rs	5
+tests/host/drivers-tests/src/gpio_k1_tests.rs	13
 tests/host/drivers-tests/src/i2c_k1_tests.rs	20
 tests/host/drivers-tests/src/imu_tests.rs	5
 tests/host/drivers-tests/src/klog.rs	6
@@ -565,7 +566,7 @@ tests/host/syscall-tests/src/cap_denial_record.rs	10
 tests/host/syscall-tests/src/clock_guards.rs	9
 tests/host/syscall-tests/src/connect_guards.rs	4
 tests/host/syscall-tests/src/demand_paging.rs	10
-tests/host/syscall-tests/src/device_guards.rs	20
+tests/host/syscall-tests/src/device_guards.rs	21
 tests/host/syscall-tests/src/dispatch_table.rs	2
 tests/host/syscall-tests/src/display_guards.rs	3
 tests/host/syscall-tests/src/domain_cap.rs	8
@@ -652,7 +653,8 @@ tests/host/term-tests/src/lib.rs	51
 tests/host/term-tests/src/login_tests.rs	21
 tests/host/tftp-tests/src/conformance.rs	18
 tests/host/tftp-tests/src/lib.rs	12
-tests/host/thermal-tests/src/lib.rs	143
+tests/host/thermal-tests/src/fan.rs	16
+tests/host/thermal-tests/src/lib.rs	144
 tests/host/thermal-tests/src/x86_pc.rs	26
 tests/host/tls-tests/tests/data.rs	8
 tests/host/tls-tests/tests/installer.rs	3
