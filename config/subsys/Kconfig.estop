@@ -5,7 +5,6 @@
 # Robot domain only: every symbol here depends on USE_ROBOT (the ingress
 # and the line's old reader live in the robot extension,
 # crates/domains/robot/safety-core).
-# Design: rfcs/design-estop-without-tcp.md.
 
 config ESTOP_INGRESS
     # cargo-feature: estop-ingress
@@ -42,7 +41,7 @@ config ESTOP_INGRESS
       link's key and of every key the keystore keeps for this board, so a
       station whose store leaks gives away the link as well, not just the
       ability to stop the robot. A stop key of its own, provisioned with the
-      signed topology, would keep the two apart; it is not built.
+      signed topology, would keep the two apart; there is no such key.
 
       Pick at least one transport below; the robot sends its STATUS frame
       (boot id, challenge, arming) on each one it has.

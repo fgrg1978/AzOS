@@ -256,7 +256,7 @@ config EFFECT_IRREVERSIBLE_DURABLE
     help
       An effect whose record is only queued is lost with RAM when the power
       goes or the hardware watchdog bites before the flusher's next pass
-      (the flush interval; Documentation/effects.md, D1). That is fine for a
+      (the flush interval; Documentation/effects.md). That is fine for a
       motor duty, which a later effect undoes, and not for an effect nothing
       undoes. With this option an unlink, a truncate to below a file's size,
       a rename over an existing file, a snapshot drop and the OTA slot switch are `Class::Irreversible`

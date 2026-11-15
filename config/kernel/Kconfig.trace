@@ -965,7 +965,7 @@ config DECISD_SEAL_MARK
       loads, no system call per record: the security record of the decision
       and the first seal that covers it. `why ID` then ends its
       chain with `sealed`: in which seal of this boot and to which backend
-      (or advisory), not yet, never (a rule the log does not carry), or
+      (or advisory), pending (in the chain, no seal over it), never (a rule the log does not carry), or
       unknown (the ring no longer holds the record; the exported log does).
       Needs INSPECT: the server reads the decisions it marks from the
       introspection tree's admin region. Off: the record region keeps its
