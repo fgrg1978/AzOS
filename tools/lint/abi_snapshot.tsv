@@ -1349,6 +1349,7 @@ libsys	fn irq_ack	pub fn irq_ack(line:CapRef<'_,Irq>)->Result<Ack,DeviceError>
 libsys	fn irq_bind	pub fn irq_bind(line:CapRef<'_,Irq>,port:CapRef<'_,Port>,key:u64,cpu:Option<u32>)->Result<u32,DeviceError>
 libsys	fn irq_unbind	pub fn irq_unbind(line:CapRef<'_,Irq>,port:CapRef<'_,Port>)->Result<(),DeviceError>
 libsys	fn is_token	pub const fn is_token(h:u32)->bool
+libsys	fn kernel_serves	pub fn kernel_serves(kernel:azos_abi::version::Version)->bool
 libsys	fn keys_login_drop	pub fn keys_login_drop(ep:u32,end_session:bool)->Result<(),u32>
 libsys	fn keys_login_grant	pub fn keys_login_grant(ep:u32,user:&[u8])->Result<u32,u32>
 libsys	fn keys_login_report	pub fn keys_login_report(ep:u32,kind:u32,admitted:bool,attempt:u32,reason:u32,user:&[u8])->Result<(),u32>
@@ -2071,7 +2072,7 @@ seclog	const MSG_MAX	usize=3+6*21+2*PAYLOAD+1+64
 seclog	const PAYLOAD	usize=208
 seclog	const SURFACE	&str="seclog"
 seclog	const Seal::LEN	usize=208
-seclog	const VERSION	u8=6
+seclog	const VERSION	u8=1
 seclog	const VERSION_OF	Version=Version::new(VERSION as u16,0)
 seclog	const kind::ANCHOR	u16=2
 seclog	const kind::CRITICAL	u16=0x8000
@@ -2126,7 +2127,7 @@ seclog	struct Event	repr(Rust) fields=11
 seclog	struct Held	repr(Rust) fields=2
 seclog	struct Loss	repr(Rust) fields=4
 seclog	struct Seal	repr(Rust) fields=13
-seclog	tag azos/seclog/v6	domain
+seclog	tag azos/seclog/v1	domain
 seclog	variant Backend::Forward	=1
 seclog	variant Backend::TpmNv	=2
 seclog	variant Class::Camera	=2
@@ -2517,11 +2518,11 @@ topology	@status	report
 topology	const CAPS_FORMAT_MAX	u8=9
 topology	const CAPS_FORMAT_MINOR	u16=1
 topology	const CONFIG_SIG_DOMAIN	[u8;16]=*b"AZOS-CFG-SIG-v02"
+topology	const CONFIG_SIG_LEN	usize=4+1+1+2+crate::device_record::DEVICE_ID_LEN+8+SIG_LEN
 topology	const CONFIG_SIG_MAGIC	[u8;4]=*b"KCFG"
 topology	const CONFIG_SIG_MESSAGE_LEN	usize=16+crate::device_record::DEVICE_ID_LEN+8+32
 topology	const CONFIG_SIG_MINOR	u8=0
-topology	const CONFIG_SIG_V2_LEN	usize=4+1+1+2+crate::device_record::DEVICE_ID_LEN+8+SIG_LEN
-topology	const CONFIG_SIG_VERSION	u8=2
+topology	const CONFIG_SIG_VERSION	u8=1
 topology	const OPT_PREFIX	&[u8]=b"opt_"
 topology	const SIDECAR_MAX	usize=DSIG_FILE_MAX
 topology	const SURFACE	&str="topology"

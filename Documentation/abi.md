@@ -762,9 +762,8 @@ Source: `crates/core/abi/src/lib.rs`, `crates/core/abi/src/version.rs`,
 
 ## The v1 freeze
 
-The ABI surfaces froze at 1.0 (`version::ABI_V1`), all but the security log
-(6.0), `CAPS.TOML` (9.1) and the `CONFIG.SIG` sidecar (2.0), which are tracked
-and not yet frozen. From the freeze a surface only grows by adding: a new
+The ABI surfaces froze at 1.0 (`version::ABI_V1`), all but `CAPS.TOML` (9.1),
+which is tracked and not yet frozen. From the freeze a surface only grows by adding: a new
 number, op, field at the end, variant, record kind or key, with the surface's
 minor raised in the same change. Nothing that is there is renumbered, moved,
 changes meaning or goes away; such a change is a new major, which a reader
@@ -789,14 +788,14 @@ major.
 | ELF note | type 2, the `ABI` word | `abi` |
 | IDL interfaces | each its `level` (the minor of its methods) | `#[azos_interface]` |
 | record region | 1.0 | `azos_rings::region::record` |
-| security log | 6.0 (the `v6` line tag and the hash-chain tag carry it) | `azos_seclog` |
+| security log | 1.0 (the `v1` line tag and the hash-chain tag carry it) | `azos_seclog` |
 | decision records, full and compact | 1.0, 1.0 | `azos_decision::prov` |
 | node RPC frame | 1.0 | `userspace/lib/rpc` |
 | e-stop frame | 1.0 | `azos_actuation::estop_ingress` |
 | package container, index, index body | 1.0, 1.0, 1.0 | `azos_pkg` |
 | OTA header, delta | 1.0, 1.0 | `azos_ota` |
 | `CAPS.TOML` | 9.1 (`format`, `format_minor`) | `azos_topology::parser` |
-| `CONFIG.SIG` sidecar | 2.0 | `azos_topology::verify` |
+| `CONFIG.SIG` sidecar | 1.0 | `azos_topology::verify` |
 | extension contract | `API_LEVEL` 1, `API_MINOR` 0 | `azos_ext_api` |
 | lx host ABI | 1.0 | `lxsrv`, `crates/drivers/lx/HOST_ABI` |
 | monitor ABI | 1.0 | `azos_hyp_api` |
@@ -809,8 +808,12 @@ On a frozen surface it refuses a removal, a change, another major, a lower
 minor and an addition with no minor raised, and asks for `--write` on an
 addition with its minor raised.
 
-Besides the security log and the topology formats, two tracked surfaces are
-not frozen. `libsys`'s Rust signatures are the
+A value a kernel does not have answers `Unsupported` in every selector space:
+an unassigned syscall number, a `SYS_INVOKE` op of the handle's kind, a
+`SYS_CAP_INFO` query, a futex operation, an io_ring opcode. A program built
+against a newer minor tells it from a malformed call (`Invalid`).
+
+Besides the topology formats, two tracked surfaces are not frozen. `libsys`'s Rust signatures are the
 source library a program links; its binary contract with the kernel is the
 frozen syscall, vDSO and note surfaces. The Kconfig symbol names choose what
 a build contains; a running program sees a build's choices only through the

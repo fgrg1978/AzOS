@@ -9,9 +9,10 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ### Changed
 
-- The ABI froze at v1. Every surface is 1.0 but the security log (6.0),
-  `CAPS.TOML` (9.1) and `CONFIG.SIG` (2.0), which are tracked and not yet
-  frozen; from here a frozen surface only grows by adding, each addition
+- The ABI froze at v1. Every surface is 1.0 but `CAPS.TOML` (9.1), which is
+  tracked and not yet frozen (the security log is 1.0, was 6; the
+  `CONFIG.SIG` sidecar 1.0, was 2); an unknown syscall number, op, query,
+  futex operation or io_ring opcode answers `Unsupported`; from here a frozen surface only grows by adding, each addition
   raising its minor
   ([Documentation/abi.md](Documentation/abi.md#the-v1-freeze)). The node RPC
   frame is 1 (was 5), the extension contract's `API_LEVEL` 1 (was 6), the
