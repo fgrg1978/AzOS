@@ -800,3 +800,8 @@ pub use vmm_fault::*;
 #[path = "vmm_user.rs"]
 mod vmm_user;
 pub use vmm_user::*;
+#[cfg(feature = "kmod")]
+#[path = "vmm_kmod.rs"]
+mod vmm_kmod;
+#[cfg(feature = "kmod")]
+pub use vmm_kmod::*;
