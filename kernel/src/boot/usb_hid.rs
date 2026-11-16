@@ -214,7 +214,7 @@ impl Hid {
             azos_ipc::port::notify_wake_kernel(p.obj, (addr - p.view.base) as u32, 1);
         }
         if turn.cut_off {
-            azos_drv_sys::kwarn!("[USB-HID] the ring-3 driver broke its region's contract: its pipes are closed and it is offered nothing more");
+            azos_records::kwarn!("[USB-HID] the ring-3 driver broke its region's contract: its pipes are closed and it is offered nothing more");
         }
         let running = self.class.0.offered();
         if running != self.running {

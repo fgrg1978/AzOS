@@ -25,7 +25,7 @@ use azos_rings::region::atomic_at;
 use azos_sched::futex::Key;
 use azos_usb::ring3::{DoorSleep, Layout, View, Window};
 
-use azos_drv_sys::kwarn;
+use azos_records::kwarn;
 
 /// A class driver's region, as the kernel made it.
 #[derive(Clone, Copy)]
@@ -111,7 +111,7 @@ impl Door {
                 let off = (addr - base) as u32;
                 let word = atomic_at::<AtomicU32>(addr, 0);
                 let look = || Some((Key::Shared { obj, offset: off }, word.load(Ordering::Acquire)));
-                let deadline = azos_drv_sys::timebase::now().saturating_add(azos_syscall::sleep::ms_to_ticks(DOOR_PERIOD_MS));
+                let deadline = azos_time::now().saturating_add(azos_syscall::sleep::ms_to_ticks(DOOR_PERIOD_MS));
                 let _ = azos_sched::futex::wait(&look, &|| true, expected, Some(deadline));
             }
             view.woke_kernel();
