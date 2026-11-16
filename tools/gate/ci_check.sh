@@ -7972,7 +7972,7 @@ drvkaz_row() { # drvkaz_row <label> <kind: load|tamper>
     if ! (KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1 \
           && grep -qs '^CONFIG_DRV_INA219_PLACEMENT_KMODULE=y' "$cfg" \
           && AZOS_OUT="$sub" KCONFIG_CONFIG="$cfg" make "$sub/build/disk-drv.img" "$sub/build/image_hashes.rs" >/dev/null 2>&1 \
-          && AZOS_OUT="$sub" KCONFIG_CONFIG="$cfg" "$CARGO" build --release --select "qemu,ring3-drv-smoke,ina219-kmodule" >/dev/null 2>&1); then
+          && AZOS_OUT="$sub" KCONFIG_CONFIG="$cfg" "$CARGO" build --release --select "qemu,ring3-drv-smoke,az-modules,az-kernel,ina219-kmodule" >/dev/null 2>&1); then
         bad; echo "      the kmodule placement did not build (config, disk, image table or kernel)"; return
     fi
     cp "$sub/build/disk-drv.img" "$img"
