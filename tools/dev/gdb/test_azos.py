@@ -16,7 +16,9 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../lib"))
+import azos_tools  # noqa: E402,F401
+
 import azos_core as core  # noqa: E402
 
 TASK = {"size": 1664, "members": {"tid": 120, "state_word": 124, "priority": 128, "base_priority": 132, "cpu_affinity": 136,

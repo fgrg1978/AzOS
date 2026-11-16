@@ -15,7 +15,9 @@ import sys
 
 import gdb
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../lib"))
+import azos_tools  # noqa: E402,F401
+
 import azos_core  # noqa: E402
 
 

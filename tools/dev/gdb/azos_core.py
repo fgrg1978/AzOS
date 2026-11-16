@@ -21,7 +21,6 @@ this file. What the kernel does not expose by symbol is said, not guessed:
 import glob
 import os
 import struct
-import sys
 import types
 
 STATE_MASK = 7
@@ -329,8 +328,6 @@ def az_config(path, pattern=""):
 def elf_target(elf_path, runtime_text_start, read):
     """A Target over the kernel ELF: statics by `nm`, layouts by DWARF, both through stall_attach. The slide is
     the runtime address of `_text_start` less the ELF's."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    sys.path.insert(0, os.path.join(here, ".."))
     import stall_attach
 
     elf = stall_attach.Elf(elf_path)

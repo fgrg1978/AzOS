@@ -113,7 +113,7 @@ ROLES = {
     ],
     "dev": [
         "buildq", "debug_script.py", "dev_dfu_recovery.sh", "dev_uart.py", "esp32_bridge/", "farm/",
-        "install_merge_drivers.sh", "merge_gate_rows.py", "merge_generated.py", "ota_send.py", "perfetto_export.py", "qemu.sh", "qemu_hvf.sh",
+        "gdb/", "install_merge_drivers.sh", "merge_gate_rows.py", "merge_generated.py", "ota_send.py", "perfetto_export.py", "qemu.sh", "qemu_hvf.sh",
         "rename_tests.py", "rr_qemu.py", "rr_replay.sh", "rr_row.sh", "run_guest.sh", "split_proof.py", "stall_attach.py",
         "symbolize_bt.py", "test_debug.py", "test_farm.py", "test_merge_tools.py", "test_rr.py", "test_stall_attach.py",
         "tftp_serve.py", "worktree_seed.py",
