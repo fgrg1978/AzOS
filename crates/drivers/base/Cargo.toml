@@ -29,7 +29,7 @@ sensor-drop-canary = []
 azos_abi     = { workspace = true }
 azos_arch    = { workspace = true }
 azos_sync    = { workspace = true }
-azos_limits  = { workspace = true }
+azos_limits  = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }
 azos_drv_api = { workspace = true }
 azos_drvkit  = { workspace = true }
 azos_time    = { workspace = true }

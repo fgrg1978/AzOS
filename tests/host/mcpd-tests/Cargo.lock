@@ -67,7 +67,7 @@ name = "azos_decision"
 version = "0.1.0"
 dependencies = [
  "azos_common",
- "azos_limits",
+ "azos_limits_core",
  "azos_records",
  "azos_seclog",
 ]
@@ -100,11 +100,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "azos_limits"
+name = "azos_limits_core"
 version = "0.1.0"
 dependencies = [
  "azos-config",
- "sha2",
 ]
 
 [[package]]
@@ -128,7 +127,7 @@ dependencies = [
 name = "azos_records"
 version = "0.1.0"
 dependencies = [
- "azos_limits",
+ "azos_limits_core",
  "azos_rings",
  "azos_seclog",
 ]

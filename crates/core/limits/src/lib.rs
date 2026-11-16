@@ -34,6 +34,7 @@
 //! `crates/core/limits/build.rs` does not (yet) refuse an unimported symbol.
 
 #![no_std]
+#![forbid(unsafe_code)]
 // reason: generated; every Kconfig symbol is a const here, and each consumer
 // crate imports the ones it reads.
 #![allow(unused)]
@@ -42,4 +43,4 @@
 // build.rs writes `generated.rs` during `cargo build -p azos_limits`.
 include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 
-pub mod nospec;
+pub use azos_limits_core::nospec;

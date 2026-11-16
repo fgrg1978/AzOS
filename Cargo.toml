@@ -508,6 +508,8 @@ members = [
     "crates/drivers/pcspk",
     # The driver environment (register window, ports, ticks) and its host fakes.
     "crates/drivers/kit",
+    # Native driver modules (.az): the signed container and its ring-3 host.
+    "crates/core/azmod",
     # RFC 1350 TFTP client: the package installer's development package source
     # (userspace/services/pkgd) and the host suites build it by path.
     "crates/net/tftp",
@@ -533,6 +535,17 @@ members = [
     # Generated compile-time constants from .config.
     # no_std; build.rs reads .config via azos-config and emits generated.rs.
     "crates/core/limits",
+    # The same constants by group (tools/build/limits_split.py): a crate that
+    # reads one group rebuilds only when that group changes.
+    "crates/core/limits/core",
+    "crates/core/limits/sys",
+    "crates/core/limits/net",
+    "crates/core/limits/netdev",
+    "crates/core/limits/storage",
+    "crates/core/limits/drivers",
+    "crates/core/limits/robot",
+    "crates/core/limits/io",
+    "crates/core/limits/drivers-sys",
     # Degrade taxonomy + speed-ceiling mapping. Dep-free leaf crate;
     # owned here so both ipc (TCB) and behavior (safety domain) can depend on it
     # without putting motor policy in the TCB.
@@ -678,6 +691,7 @@ azos_iommu  = { path = "crates/drivers/iommu" }
 azos_tpm    = { path = "crates/drivers/tpm" }
 azos_rtc    = { path = "crates/drivers/rtc" }
 azos_drvkit = { path = "crates/drivers/kit" }
+azos_azmod  = { path = "crates/core/azmod", default-features = false }
 azos_usb    = { path = "crates/drivers/usb" }
 azos_usb_hid = { path = "crates/drivers/usb-hid" }
 azos_usb_msc = { path = "crates/drivers/usb-msc" }

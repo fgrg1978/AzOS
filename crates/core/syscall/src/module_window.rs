@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The module window of a Linux driver server: `SYS_MO_MAP` with
+//! The module window of a module host (a Linux driver server, or the ring-3
+//! host of a native `.az` module): `SYS_MO_MAP` with
 //! [`MMAP_MAP_EXACT`] places anonymous memory at an exact address
 //! inside it, and `DOMAIN_MODULE_MAP_X` refuses module text outside it.
 //!
@@ -37,11 +38,11 @@ pub fn contains(start: usize, end: usize) -> bool {
 /// May the calling task place memory in the window? Only with the module
 /// loader, and only while it holds a live module token.
 pub fn caller_may_place() -> bool {
-    #[cfg(feature = "lx-loader")]
+    #[cfg(any(feature = "lx-loader", feature = "az-modules"))]
     {
         crate::module_ops::caller_holds_token()
     }
-    #[cfg(not(feature = "lx-loader"))]
+    #[cfg(not(any(feature = "lx-loader", feature = "az-modules")))]
     {
         false
     }

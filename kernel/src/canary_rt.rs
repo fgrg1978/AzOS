@@ -817,7 +817,7 @@ macro_rules! canary {
 pub(crate) fn arm_from_cmdline(read: impl FnOnce(&mut [u8]) -> Option<usize>) {
     if ON {
         arm(read);
-        #[cfg(all(feature = "lx-server", feature = "canary-runtime"))]
+        #[cfg(all(any(feature = "lx-server", feature = "az-modules"), feature = "canary-runtime"))]
         azos_syscall::module_ops::arm_postreloc_canaries(
             canary!("lx-postreloc-tamper"),
             canary!("lx-postreloc-skip"),

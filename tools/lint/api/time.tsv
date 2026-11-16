@@ -2,6 +2,50 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # time: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
 # api_level 1
+clockdisc::const ACQUIRE_SAMPLES	const ACQUIRE_SAMPLES: u32 = 8
+clockdisc::const DELAYS	const DELAYS: usize = 8
+clockdisc::const DELAY_SLACK_NS	const DELAY_SLACK_NS: u64 = 1_000_000
+clockdisc::const FREQ_SHIFT_ACQUIRE	const FREQ_SHIFT_ACQUIRE: u32 = 2
+clockdisc::const FREQ_SHIFT_TRACK	const FREQ_SHIFT_TRACK: u32 = 3
+clockdisc::const MIN_FREQ_INTERVAL_NS	const MIN_FREQ_INTERVAL_NS: u64 = 4_000_000_000
+clockdisc::const PLL_GAIN	const PLL_GAIN: u64 = 4
+clockdisc::const Params::DEFAULT	const DEFAULT: Params = Params { step_ns: 128_000_000, panic_ns: 1_000_000_000_000, max_freq_ppb: 50...#4a4b860fc3
+clockdisc::enum State	#[repr(u8)] enum State
+clockdisc::enum State/Synced = 1	
+clockdisc::enum State/Unset = 0	
+clockdisc::enum Verdict	enum Verdict
+clockdisc::enum Verdict/Filtered	
+clockdisc::enum Verdict/Refused { delta_ns: i64, limit_ns: i64 }	
+clockdisc::enum Verdict/Slewed	
+clockdisc::enum Verdict/Stepped { delta_ns: i64, limit_ns: i64 }	
+clockdisc::field Params.confirm	u8
+clockdisc::field Params.max_delay_ns	u64
+clockdisc::field Params.max_freq_ppb	i64
+clockdisc::field Params.max_slew_ppb	i64
+clockdisc::field Params.panic_ns	i64
+clockdisc::field Params.step_ns	i64
+clockdisc::field Params.tc_ns	u64
+clockdisc::field Snapshot.freq_ppb	i64
+clockdisc::field Snapshot.phase_ns	i64
+clockdisc::field Snapshot.rejected	u32
+clockdisc::field Snapshot.source	u32
+clockdisc::field Snapshot.state	State
+clockdisc::field Snapshot.steps	u32
+clockdisc::fn Discipline::active	fn active(&self) -> bool
+clockdisc::fn Discipline::freq_ppb	fn freq_ppb(&self) -> i64
+clockdisc::fn Discipline::new	const fn new(p: Params) -> Discipline
+clockdisc::fn Discipline::params	fn params(&self) -> &Params
+clockdisc::fn Discipline::sample	fn sample(&mut self, now_ns: u64, offset_ns: i64, delay_ns: u64, source: u32) -> Verdict
+clockdisc::fn Discipline::snapshot	fn snapshot(&self) -> Snapshot
+clockdisc::fn Discipline::state	fn state(&self) -> State
+clockdisc::fn Discipline::tick	fn tick(&mut self, now_ns: u64) -> i64
+clockdisc::mod source	
+clockdisc::source::const MAX	const MAX: u32 = PTP
+clockdisc::source::const NTP	const NTP: u32 = 1
+clockdisc::source::const PTP	const PTP: u32 = 2
+clockdisc::struct Discipline	struct Discipline @opaque
+clockdisc::struct Params	struct Params
+clockdisc::struct Snapshot	struct Snapshot
 crate::const API_LEVEL	const API_LEVEL: u16 = 1
 crate::const IDLE_POLL_US	const IDLE_POLL_US: u64 = 100_000
 crate::const SOURCE	const SOURCE: ArchTime = ArchTime
@@ -34,6 +78,7 @@ crate::fn vdso_ns	const fn vdso_ns(ticks: u64) -> u64
 crate::fn watchdog_armed_ms	fn watchdog_armed_ms() -> u32
 crate::impl impl TimeSource for ArchTime	
 crate::impl impl azos_drvkit::Ticks for Timebase	
+crate::mod clockdisc	
 crate::mod nohz	
 crate::mod source	
 crate::mod timer_arm	

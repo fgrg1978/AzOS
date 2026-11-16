@@ -1055,6 +1055,39 @@ pub(crate) fn install_ring3_seams() {
             crate::boot::entropy_seed_refresh_at_power_off();
         }
         azos_syscall::handlers::set_orderly_power_hook(orderly_power_off);
+        // Native modules (Kconfig AZ_MODULES) are signed by a module key of
+        // their own; the topology and the update key never sign one.
+        #[cfg(feature = "az-modules")]
+        {
+            fn az_verdict(head: &[u8], len: u64, digest: &azos_crypto::sha256::Digest) -> Result<u32, azos_azmod::Refusal> {
+                let modules = azos_ota::module_keys();
+                let others = [&azos_topology::verify::TRUSTED_PUBKEY, &azos_ota::secure_boot::SECURE_BOOT_PUBKEY];
+                azos_azmod::kernel_verdict(head, len, digest, &azos_azmod::Trust { modules: &modules, others })
+            }
+            // The rollback floors live in BOOTMETA, beside the update's: without
+            // the A/B slots there is no BOOTMETA to keep them, and none is kept.
+            #[cfg(feature = "boot-slots")]
+            fn az_floor(name: &[u8]) -> Option<u32> {
+                azos_ota::ota_mod_floor(name)
+            }
+            #[cfg(feature = "boot-slots")]
+            fn az_raise_floor(name: &[u8], epoch: u32) -> bool {
+                azos_ota::ota_raise_mod_floor(name, epoch)
+            }
+            #[cfg(not(feature = "boot-slots"))]
+            fn az_floor(_: &[u8]) -> Option<u32> {
+                Some(0)
+            }
+            #[cfg(not(feature = "boot-slots"))]
+            fn az_raise_floor(_: &[u8], _: u32) -> bool {
+                true
+            }
+            #[cfg(not(feature = "boot-slots"))]
+            azos_records::kwarn!("[AZ] no BOOT_SLOTS: native modules have no rollback floor");
+            static AZ_TRUST: azos_syscall::module_ops::AzTrust =
+                azos_syscall::module_ops::AzTrust { verdict: az_verdict, floor: az_floor, raise_floor: az_raise_floor };
+            azos_syscall::module_ops::set_az_trust(&AZ_TRUST);
+        }
         #[cfg(feature = "lat-fat")]
         FD_TABLE_ADDR.store(&KERNEL_FD_TABLE as *const _ as usize,
             core::sync::atomic::Ordering::Relaxed);

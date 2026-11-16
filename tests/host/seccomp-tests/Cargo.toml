@@ -40,6 +40,8 @@ scan-shapes-narrow-canary = []
 # `filter.rs` (pulled in) carries the task's personality state word only with
 # a stateful personality built (azos_sched's `personality-state`); never on here.
 personality-state = []
+# Pulled in by #[path] from crates/core/caps/src/seccomp.rs.
+az-modules = []
 
 # Reproduce the kernel's release profile: a suite that does not is testing a
 # different program.

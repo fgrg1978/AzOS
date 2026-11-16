@@ -12,6 +12,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod board;
 pub mod chip;
 
 pub use chip::{Bus, Ina219, INA219_ADDR, INA219_BUS, INA219_POLL_HZ, POWER_DATA_SIZE};

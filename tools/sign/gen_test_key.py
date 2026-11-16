@@ -7,6 +7,7 @@ Writes:
   tools/keys/test_priv.bin   (32-byte raw seed — gitignored, NEVER committed)
   tools/keys/test_pub.bin    (32-byte raw public key — also gitignored)
   tools/keys/test_root_priv.bin, test_root_pub.bin   (the test root key of the key set)
+  tools/keys/test_module_priv.bin, test_module_pub.bin   (the test module key: native .az modules)
 
 # Why this exists at all, and why it generates instead of shipping a key
 
@@ -114,6 +115,10 @@ def main() -> None:
     # A production root is never made here: its public half goes to tools/keys/root_pub.bin
     # (or ROOT_PUBKEY_PATH) and its private half stays with the fleet's owner, offline.
     make("test_root", "TESTROOT")
+    # The TEST module key: it signs native driver modules (tools/build/az_module.py) and a QEMU
+    # kernel embeds its public half (azos_ota feature dev-module-key). A key of its own, so a
+    # module signed with the topology or the update key is refused.
+    make("test_module", "TESTMOD")
 
 
 if __name__ == "__main__":

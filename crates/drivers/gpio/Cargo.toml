@@ -28,4 +28,4 @@ azos_time = { workspace = true }
 # The board controller's pin space (`azos_devif::gpio::BOARD_PINS`).
 azos_devif         = { workspace = true }
 # Kconfig GPIO_CONTROLLERS: the controllers `chips` keeps.
-azos_limits        = { workspace = true }
+azos_limits        = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }

@@ -53,25 +53,32 @@ fn sel(p: &str) -> Pattern<'_> {
     Pattern::parse(p).unwrap()
 }
 
-fn config(root: &Path) -> Option<BTreeMap<String, String>> {
-    let path = env::var("KCONFIG_CONFIG").map(PathBuf::from).unwrap_or_else(|_| root.join(".config"));
-    println!("cargo:rerun-if-env-changed=KCONFIG_CONFIG");
-    println!("cargo:rerun-if-changed={}", path.display());
-    if !path.exists() {
-        return None;
+/// The `if=` symbols of the id files, as the configuration sets them: only
+/// these, so a change to any other option leaves the tables fresh.
+fn config(root: &Path, files: &[PathBuf]) -> Option<BTreeMap<String, String>> {
+    let mut names: Vec<String> = Vec::new();
+    for f in files {
+        for line in fs::read_to_string(f).unwrap().lines() {
+            for tok in line.split('#').next().unwrap().split_whitespace() {
+                if let Some(syms) = tok.strip_prefix("if=") {
+                    names.extend(syms.split('|').map(str::to_string));
+                }
+            }
+        }
     }
-    let map = azos_config::parse_config(path.to_str().unwrap())
-        .unwrap_or_else(|e| panic!("azos_hwbus: cannot read {}: {e}", path.display()));
-    Some(map.into_iter().collect())
+    names.sort();
+    names.dedup();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    azos_config::limits::lookup(root, &names).map(|m| m.into_iter().collect())
 }
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest.ancestors().nth(3).expect("workspace root").to_path_buf();
-    let cfg = config(&root);
 
     // ── Native ──────────────────────────────────────────────────────────
     let files = id_files::id_files(&root).unwrap_or_else(|e| panic!("azos_hwbus: {e}"));
+    let cfg = config(&root, &files);
     let mut native: Vec<Native> = Vec::new();
     for f in &files {
         let text = fs::read_to_string(f).unwrap();

@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The update key set (Kconfig `KEY_ROTATION`): the embedded key plus keys added
-//! by signed records, with a key epoch floor and revocation.
+//! The device's key set (Kconfig `KEY_ROTATION`): the embedded keys plus keys added
+//! by signed records, with a key epoch floor and revocation. Each key has a
+//! [`Role`]: the update key (kernels, manifests, livepatches) or the module key
+//! (native `.az` modules). A role's keys never verify for the other, each role
+//! has its own floor, and a record changes the keys of the one role it names.
 //!
 //! Records are signed by the **root key** alone: an offline key embedded in the
 //! build beside the update key and never used to sign an update. A verifying
 //! key cannot change the set; a build with no root key accepts no record.
 //!
-//! A key verifies when it is not revoked and its epoch is at or above the
-//! floor. A record (`KSET`) adds a key, adds one and raises the floor (the
+//! A key verifies when it is not revoked and its epoch is at or above its
+//! role's floor. A record (`KSET`) adds a key, adds one and raises the floor (the
 //! rotation), revokes one by id, or raises the floor; it is signed by a key
 //! that verifies in the set it changes, carries the next sequence number, and
 //! can never leave the set with no verifying key. The design is
@@ -27,8 +30,9 @@
 //!  8  32  signer: the key id of the root key
 //! 40   4  seq     previous + 1
 //! 44   1  op      1 ADD, 2 ROTATE, 3 REVOKE, 4 RAISE
-//! 45   3  zero
-//! 48   4  epoch   ADD: the key's; ROTATE, RAISE: the new floor; REVOKE: 0
+//! 45   1  role    0 update, 1 module
+//! 46   2  zero
+//! 48   4  epoch   ADD: the key's; ROTATE, RAISE: the role's new floor; REVOKE: 0
 //! 52  32  prev    hash of the previous record, or the genesis value
 //! 84   n  operand ADD, ROTATE: the public key; REVOKE: a key id; RAISE: none
 //! 84+n sig_len  signature over RECORD_DOMAIN || bytes 0 .. 84+n
@@ -50,6 +54,30 @@ pub const GENESIS_DOMAIN: [u8; 16] = *b"azos-kset-gen-v1";
 pub const RECORD_MAX_LEN: usize = RECORD_FIXED_LEN + KEY_LEN + SIG_LEN;
 /// Entries a set may hold at most (Kconfig `KEY_SET_MAX` ranges up to it).
 pub const KEY_SET_HARD_MAX: usize = 8;
+
+/// What a key signs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Role {
+    /// Kernel images, update manifests, livepatches, microcode.
+    Update = 0,
+    /// Native driver modules (`.az`).
+    Module = 1,
+}
+
+/// Roles a set holds keys of.
+pub const ROLES: usize = 2;
+
+impl Role {
+    /// The role a record's byte names.
+    pub const fn from_u8(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Role::Update),
+            1 => Some(Role::Module),
+            _ => None,
+        }
+    }
+}
 
 /// What a record does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -141,6 +169,7 @@ struct Entry {
     id: Digest,
     epoch: u32,
     revoked: bool,
+    role: Role,
 }
 
 /// What a record did, or why it did not: one decision record's worth.
@@ -168,6 +197,7 @@ impl Outcome {
 /// A parsed record, borrowed.
 struct Record<'a> {
     op: Op,
+    role: Role,
     signer: &'a [u8; 32],
     seq: u32,
     epoch: u32,
@@ -187,9 +217,11 @@ impl<'a> Record<'a> {
             return Err(Refusal::Format);
         }
         let op = Op::from_u8(b[44]).ok_or(Refusal::Format)?;
+        let role = Role::from_u8(b[45]).ok_or(Refusal::Format)?;
         let body = RECORD_FIXED_LEN + op.operand_len();
         Ok(Record {
             op,
+            role,
             signer: b[8..40].try_into().map_err(|_| Refusal::Format)?,
             seq: u32::from_le_bytes([b[40], b[41], b[42], b[43]]),
             epoch: u32::from_le_bytes([b[48], b[49], b[50], b[51]]),
@@ -223,7 +255,7 @@ pub fn wire_len(head: &[u8]) -> Result<usize, Refusal> {
     if head.len() < RECORD_FIXED_LEN {
         return Err(Refusal::Truncated);
     }
-    if head[..4] != RECORD_MAGIC || head[45..48] != [0, 0, 0] {
+    if head[..4] != RECORD_MAGIC || Role::from_u8(head[45]).is_none() || head[46..48] != [0, 0] {
         return Err(Refusal::Format);
     }
     let alg = SigAlg::accepted(u16::from_le_bytes([head[4], head[5]])).ok_or(Refusal::Algorithm)?;
@@ -234,12 +266,12 @@ pub fn wire_len(head: &[u8]) -> Result<usize, Refusal> {
     Ok(RECORD_FIXED_LEN + op.operand_len() + alg.sig_len())
 }
 
-/// The keys of a device that can rotate: at most `N` entries (live and revoked), the floor and the
-/// sequence number of the last record applied.
+/// The keys of a device that can rotate: at most `N` entries (live and revoked) of every role, the
+/// floor of each role and the sequence number of the last record applied.
 #[derive(Clone, Copy)]
 pub struct KeySet<const N: usize> {
     slots: [Option<Entry>; N],
-    floor: u32,
+    floors: [u32; ROLES],
     seq: u32,
     /// What the next record's `prev` must be: the hash of the last record applied, the genesis value before any.
     head: Digest,
@@ -253,23 +285,40 @@ impl<const N: usize> KeySet<N> {
     /// A set that trusts nothing.
     pub const fn empty() -> Self {
         let () = Self::_CAP;
-        KeySet { slots: [None; N], floor: 0, seq: 0, head: [0; 32], root: [0; KEY_LEN] }
+        KeySet { slots: [None; N], floors: [0; ROLES], seq: 0, head: [0; 32], root: [0; KEY_LEN] }
     }
 
-    /// The set of a device that has applied no record: the embedded key at epoch 0 (none, when it is all zero).
+    /// The set of a device that has applied no record: the embedded update key at epoch 0 (none, when
+    /// it is all zero).
     pub fn anchor(key: &[u8; KEY_LEN], root: &[u8; KEY_LEN]) -> Self {
         let mut s = Self::empty();
         s.root = *root;
         s.head = genesis(key, root);
         if !TrustedKeys::is_empty(key) {
-            s.slots[0] = Some(Entry { key: *key, id: key_id(SigAlg::CONFIGURED.id(), key), epoch: 0, revoked: false });
+            s.slots[0] = Some(Entry { key: *key, id: key_id(SigAlg::CONFIGURED.id(), key), epoch: 0, revoked: false, role: Role::Update });
         }
         s
     }
 
-    /// The key epoch floor.
+    /// [`KeySet::anchor`] with the embedded module key beside it, at epoch 0. A module key that is
+    /// all zero, or the update key's bytes, is none: no key serves two roles. The genesis value
+    /// binds the update key and the root, as the chain's first record always has.
+    pub fn anchors(update: &[u8; KEY_LEN], module: &[u8; KEY_LEN], root: &[u8; KEY_LEN]) -> Self {
+        let mut s = Self::anchor(update, root);
+        if !TrustedKeys::is_empty(module) && !ct_eq(module, update) && N > 1 {
+            s.slots[1] = Some(Entry { key: *module, id: key_id(SigAlg::CONFIGURED.id(), module), epoch: 0, revoked: false, role: Role::Module });
+        }
+        s
+    }
+
+    /// The update keys' epoch floor.
     pub const fn floor(&self) -> u32 {
-        self.floor
+        self.floors[Role::Update as usize]
+    }
+
+    /// The epoch floor of `role`'s keys.
+    pub const fn floor_of(&self, role: Role) -> u32 {
+        self.floors[role as usize]
     }
 
     /// The sequence number of the last record applied.
@@ -284,29 +333,51 @@ impl<const N: usize> KeySet<N> {
 
     fn verifies(&self, e: &Entry) -> bool {
         (!e.revoked || cfg!(feature = "keyset-canary-revoked-accepted"))
-            && (e.epoch >= self.floor || cfg!(feature = "keyset-canary-epoch-ignored"))
+            && (e.epoch >= self.floors[e.role as usize] || cfg!(feature = "keyset-canary-epoch-ignored"))
     }
 
-    /// Keys that verify now.
+    /// Does `e` verify for `role`? **Canary:** `keyset-canary-role-ignored` lets a key of either role
+    /// verify for both.
+    fn verifies_as(&self, e: &Entry, role: Role) -> bool {
+        (e.role == role || cfg!(feature = "keyset-canary-role-ignored")) && self.verifies(e)
+    }
+
+    /// Update keys that verify now.
     pub fn verifying(&self) -> usize {
-        self.slots.iter().flatten().filter(|e| self.verifies(e)).count()
+        self.verifying_of(Role::Update)
     }
 
-    fn raise(&mut self, to: u32) {
-        self.floor = to;
+    /// Keys of `role` that verify now.
+    pub fn verifying_of(&self, role: Role) -> usize {
+        self.slots.iter().flatten().filter(|e| e.role == role && self.verifies(e)).count()
+    }
+
+    fn raise(&mut self, role: Role, to: u32) {
+        self.floors[role as usize] = to;
         for s in &mut self.slots {
-            if s.is_some_and(|e| e.epoch < to) && !cfg!(feature = "keyset-canary-epoch-ignored") {
+            if s.is_some_and(|e| e.role == role && e.epoch < to) && !cfg!(feature = "keyset-canary-epoch-ignored") {
                 *s = None;
             }
         }
     }
 
-    /// Hold the floor at least at `stored`, the volume's raise-only `min_key_epoch`: a chain that was
-    /// cut cannot bring a retired key back. A key added at or above the floor before the cut still verifies.
+    /// Hold the update keys' floor at least at `stored`, the volume's raise-only `min_key_epoch`: a
+    /// chain that was cut cannot bring a retired key back. A key added at or above the floor before
+    /// the cut still verifies.
     pub fn lift_floor(&mut self, stored: u32) {
-        if stored > self.floor && !cfg!(feature = "keyset-canary-bootmeta-floor") {
-            self.raise(stored);
+        self.lift_floor_of(Role::Update, stored);
+    }
+
+    /// [`KeySet::lift_floor`] for the keys of `role`.
+    pub fn lift_floor_of(&mut self, role: Role, stored: u32) {
+        if stored > self.floors[role as usize] && !cfg!(feature = "keyset-canary-bootmeta-floor") {
+            self.raise(role, stored);
         }
+    }
+
+    /// The keys of `role`, as a trust anchor: what a verifier of that role's signatures is handed.
+    pub const fn of(self, role: Role) -> RoleKeys<N> {
+        RoleKeys { set: self, role }
     }
 
     fn find(&self, id: &[u8; 32]) -> Option<usize> {
@@ -319,10 +390,10 @@ impl<const N: usize> KeySet<N> {
         at
     }
 
-    fn insert(&mut self, key: &[u8; KEY_LEN], epoch: u32) -> Result<(), Refusal> {
+    fn insert(&mut self, key: &[u8; KEY_LEN], epoch: u32, role: Role) -> Result<(), Refusal> {
         let id = key_id(SigAlg::CONFIGURED.id(), key);
         let free = self.slots.iter().position(Option::is_none).ok_or(Refusal::Full)?;
-        self.slots[free] = Some(Entry { key: *key, id, epoch, revoked: false });
+        self.slots[free] = Some(Entry { key: *key, id, epoch, revoked: false, role });
         Ok(())
     }
 
@@ -334,9 +405,10 @@ impl<const N: usize> KeySet<N> {
     /// Apply one record that `admit` also accepts: it sees the set before and the set the record
     /// leads to, once every rule of the set holds, and its refusal is the record's.
     pub fn apply_admitting(&mut self, rec: &[u8], admit: impl FnMut(&Self, &Self) -> Result<(), Refusal>) -> Outcome {
-        let mut out = Outcome { op: 0, seq: 0, key8: 0, floor: self.floor, result: Ok(()) };
+        let mut out = Outcome { op: 0, seq: 0, key8: 0, floor: self.floor(), result: Ok(()) };
+        let role = rec.get(45).copied().and_then(Role::from_u8).unwrap_or(Role::Update);
         out.result = self.apply_inner(rec, &mut out, admit);
-        out.floor = self.floor;
+        out.floor = self.floor_of(role);
         out
     }
 
@@ -374,25 +446,27 @@ impl<const N: usize> KeySet<N> {
 
         let mut next = *self;
         let key = |o: &[u8]| -> Result<[u8; KEY_LEN], Refusal> { o.try_into().map_err(|_| Refusal::Format) };
+        let floor = next.floor_of(r.role);
         match r.op {
             Op::Add | Op::Rotate => {
                 let k = key(r.operand)?;
-                let ok_epoch = if r.op == Op::Add { r.epoch >= next.floor } else { r.epoch > next.floor };
+                let ok_epoch = if r.op == Op::Add { r.epoch >= floor } else { r.epoch > floor };
                 if !ok_epoch {
                     return Err(Refusal::Epoch);
                 }
                 // A rotation raises first: a tombstone the new floor drops no longer
                 // makes its key a duplicate.
                 if r.op == Op::Rotate && !cfg!(feature = "keyset-canary-rotate-order") {
-                    next.raise(r.epoch);
+                    next.raise(r.role, r.epoch);
                 }
+                // Across roles: one key's bytes serve one role.
                 if next.find(&key_id(SigAlg::CONFIGURED.id(), &k)).is_some() {
                     return Err(Refusal::Duplicate);
                 }
                 if r.op == Op::Rotate && cfg!(feature = "keyset-canary-rotate-order") {
-                    next.raise(r.epoch);
+                    next.raise(r.role, r.epoch);
                 }
-                next.insert(&k, r.epoch)?;
+                next.insert(&k, r.epoch, r.role)?;
             }
             Op::Revoke => {
                 let id: [u8; 32] = r.operand.try_into().map_err(|_| Refusal::Format)?;
@@ -401,17 +475,18 @@ impl<const N: usize> KeySet<N> {
                 }
                 let at = next.find(&id).ok_or(Refusal::Unknown)?;
                 match next.slots[at].as_mut() {
-                    Some(e) if !e.revoked => e.revoked = true,
+                    Some(e) if !e.revoked && e.role == r.role => e.revoked = true,
                     _ => return Err(Refusal::Unknown),
                 }
             }
             Op::Raise => {
-                if r.epoch <= next.floor {
+                if r.epoch <= floor {
                     return Err(Refusal::Epoch);
                 }
-                next.raise(r.epoch);
+                next.raise(r.role, r.epoch);
             }
         }
+        // The device must stay updatable; a module role with no key admits no module, the safe side.
         if next.verifying() == 0 && !cfg!(feature = "keyset-canary-last-key") {
             return Err(Refusal::LastKey);
         }
@@ -422,9 +497,9 @@ impl<const N: usize> KeySet<N> {
         Ok(())
     }
 
-    /// Does every key that verifies in `before` still verify here?
+    /// Does every update key that verifies in `before` still verify here?
     pub fn keeps_every_key_of(&self, before: &Self) -> bool {
-        before.slots.iter().flatten().filter(|e| before.verifies(e)).all(|e| self.find_verifying(&e.id).is_some())
+        before.slots.iter().flatten().filter(|e| before.verifies_as(e, Role::Update)).all(|e| self.find_verifying(&e.id).is_some())
     }
 
     fn find_verifying(&self, id: &[u8; 32]) -> Option<[u8; KEY_LEN]> {
@@ -444,23 +519,34 @@ impl<const N: usize> KeySet<N> {
         root: &[u8; KEY_LEN],
         chain: &[u8],
         stored_floor: u32,
+        admit: impl FnMut(&Self, &Self) -> Result<(), Refusal>,
+        each: impl FnMut(&Outcome),
+    ) -> Replay<N> {
+        Self::replay_from(Self::anchor(anchor, root), chain, stored_floor, admit, each)
+    }
+
+    /// [`KeySet::replay_admitting`] from the set `start` (the embedded keys, [`KeySet::anchors`]).
+    pub fn replay_from(
+        start: Self,
+        chain: &[u8],
+        stored_floor: u32,
         mut admit: impl FnMut(&Self, &Self) -> Result<(), Refusal>,
         mut each: impl FnMut(&Outcome),
     ) -> Replay<N> {
-        let mut set = Self::anchor(anchor, root);
+        let mut set = start;
         let (mut at, mut applied) = (0usize, 0u32);
         let mut stopped = None;
         while at < chain.len() {
             let len = match wire_len(&chain[at..]) {
                 Ok(l) if at + l <= chain.len() => l,
                 Ok(_) | Err(Refusal::Truncated) => {
-                    let o = Outcome { op: 0, seq: 0, key8: 0, floor: set.floor, result: Err(Refusal::Truncated) };
+                    let o = Outcome { op: 0, seq: 0, key8: 0, floor: set.floor(), result: Err(Refusal::Truncated) };
                     each(&o);
                     stopped = Some((at, Refusal::Truncated));
                     break;
                 }
                 Err(why) => {
-                    let o = Outcome { op: 0, seq: 0, key8: 0, floor: set.floor, result: Err(why) };
+                    let o = Outcome { op: 0, seq: 0, key8: 0, floor: set.floor(), result: Err(why) };
                     each(&o);
                     stopped = Some((at, why));
                     break;
@@ -498,12 +584,12 @@ fn id8(id: &[u8]) -> u64 {
     u64::from_le_bytes(b)
 }
 
-impl<const N: usize> TrustedKeys for KeySet<N> {
-    fn key_by_id(&self, id: &[u8; 32]) -> Option<&[u8; KEY_LEN]> {
+impl<const N: usize> KeySet<N> {
+    fn key_by_id_as(&self, role: Role, id: &[u8; 32]) -> Option<&[u8; KEY_LEN]> {
         let mut found = None;
         for s in &self.slots {
             if let Some(e) = s {
-                let hit = ct_eq(id, &e.id) & self.verifies(e);
+                let hit = ct_eq(id, &e.id) & self.verifies_as(e, role);
                 if hit && found.is_none() {
                     found = Some(&e.key);
                 }
@@ -512,15 +598,47 @@ impl<const N: usize> TrustedKeys for KeySet<N> {
         found
     }
 
-    fn verify_any(&self, alg: SigAlg, msg: &[u8], sig: &[u8]) -> bool {
+    fn verify_any_as(&self, role: Role, alg: SigAlg, msg: &[u8], sig: &[u8]) -> bool {
         let mut ok = false;
         for e in self.slots.iter().flatten() {
-            ok |= self.verifies(e) & alg.verify(&e.key, msg, sig);
+            ok |= self.verifies_as(e, role) & alg.verify(&e.key, msg, sig);
         }
         ok
+    }
+}
+
+/// The set as a trust anchor is its update keys: a module key verifies no kernel, manifest or livepatch.
+impl<const N: usize> TrustedKeys for KeySet<N> {
+    fn key_by_id(&self, id: &[u8; 32]) -> Option<&[u8; KEY_LEN]> {
+        self.key_by_id_as(Role::Update, id)
+    }
+
+    fn verify_any(&self, alg: SigAlg, msg: &[u8], sig: &[u8]) -> bool {
+        self.verify_any_as(Role::Update, alg, msg, sig)
     }
 
     fn is_empty(&self) -> bool {
         self.verifying() == 0
+    }
+}
+
+/// The keys of one role of a set ([`KeySet::of`]).
+#[derive(Clone, Copy)]
+pub struct RoleKeys<const N: usize> {
+    set: KeySet<N>,
+    role: Role,
+}
+
+impl<const N: usize> TrustedKeys for RoleKeys<N> {
+    fn key_by_id(&self, id: &[u8; 32]) -> Option<&[u8; KEY_LEN]> {
+        self.set.key_by_id_as(self.role, id)
+    }
+
+    fn verify_any(&self, alg: SigAlg, msg: &[u8], sig: &[u8]) -> bool {
+        self.set.verify_any_as(self.role, alg, msg, sig)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.set.verifying_of(self.role) == 0
     }
 }

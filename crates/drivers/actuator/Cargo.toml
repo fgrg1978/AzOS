@@ -22,7 +22,7 @@ pwm-disable-panic-lock-canary = []
 azos_drvkit = { workspace = true, features = ["window"] }
 azos_abi           = { workspace = true }
 azos_sync          = { workspace = true }
-azos_limits        = { workspace = true }
+azos_limits        = { package = "azos_limits_robot", path = "../../core/limits/robot" }
 azos_buzzer        = { workspace = true }
 azos_devif         = { workspace = true }
 azos_drv_api       = { workspace = true }

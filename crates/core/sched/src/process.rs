@@ -913,7 +913,7 @@ fn load_elf_into(
         let elf_bounds::Segment { flags: p_flags, offset: p_offset, vaddr: p_vaddr, filesz: p_filesz, range } = match seg {
             Ok(s) => s,
             Err(elf_bounds::WalkReject::Abi(r)) => {
-                azos_drv_sys::kwarn!("[EXEC] image REFUSED: {} (this kernel serves ABI {})", r, azos_abi::ABI);
+                azos_records::kwarn!("[EXEC] image REFUSED: {} (this kernel serves ABI {})", r, azos_abi::ABI);
                 *abi = Some(r);
                 return None;
             }

@@ -27,7 +27,7 @@ wdt-bcm2835-pm-arm = ["wdt-bcm2835-pm"]
 
 [dependencies]
 azos_drvkit    = { workspace = true, features = ["window"] }
-azos_limits    = { workspace = true }
+azos_limits    = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }
 azos_time      = { workspace = true }
 azos_drv_base  = { workspace = true }
 azos_drv_power = { workspace = true, optional = true }

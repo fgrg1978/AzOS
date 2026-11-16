@@ -118,7 +118,15 @@ name = "azos_limits"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+ "azos_limits_core",
  "sha2",
+]
+
+[[package]]
+name = "azos_limits_core"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
 ]
 
 [[package]]

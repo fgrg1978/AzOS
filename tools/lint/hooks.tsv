@@ -220,3 +220,4 @@ kernel/src/boot/sync/mod.rs	install_futex_hooks	kernel/src/boot/mod.rs	const	the
 kernel/src/boot/sync/mod.rs	install_lockdep_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
 kernel/src/boot/sync/mod.rs	install_waitgraph_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
 kernel/src/boot/sync/mod.rs	install_waitqueue_hooks	kernel/src/boot/mod.rs	const	the kernel's own installer: the one composition point, not a seam
+crates/core/syscall/src/module_ops.rs	AZ_TRUST	-	const	the .az trust (verdict, rollback floors): a table the boot fills once from the key set and BOOTMETA, read on the module load path only

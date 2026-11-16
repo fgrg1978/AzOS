@@ -148,19 +148,45 @@ impl Drop for MetaRmw {
     }
 }
 
-/// Hold BOOTMETA's raise-only `min_key_epoch` and `min_key_seq` (the floor and the last record of the
-/// update key set) at least at `epoch` and `seq`, and return what it holds. Under the lock the
+/// Hold BOOTMETA's raise-only `min_key_epoch`, `min_mod_key_epoch` and `min_key_seq` (the floors of
+/// the update and module keys and the last record of the key set) at least at `epoch`, `mod_epoch`
+/// and `seq`, and return the update floor and the sequence number it holds. Under the lock the
 /// confirmation takes: the record is read, raised and written as one step, once, and only when something rose.
 #[cfg(feature = "key-rotation")]
-pub(crate) fn ota_raise_key_floors(epoch: u32, seq: u32) -> (u32, u32) {
+pub(crate) fn ota_raise_key_floors(epoch: u32, mod_epoch: u32, seq: u32) -> (u32, u32) {
     let _g = MetaRmw::take();
     let mut meta = ota_read_boot_meta();
-    if epoch > meta.min_key_epoch || seq > meta.min_key_seq {
+    if epoch > meta.min_key_epoch || mod_epoch > meta.min_mod_key_epoch || seq > meta.min_key_seq {
         meta.min_key_epoch = meta.min_key_epoch.max(epoch);
+        meta.min_mod_key_epoch = meta.min_mod_key_epoch.max(mod_epoch);
         meta.min_key_seq = meta.min_key_seq.max(seq);
         ota_write_boot_meta(&meta);
     }
     (meta.min_key_epoch, meta.min_key_seq)
+}
+
+/// The rollback floor BOOTMETA keeps for the native module `name`: 0 when
+/// none is kept yet, `None` when none could be (every entry taken by another
+/// name).
+#[must_use]
+pub fn ota_mod_floor(name: &[u8]) -> Option<u32> {
+    ota_read_boot_meta().mod_floor(name)
+}
+
+/// Raise BOOTMETA's rollback floor of the native module `name` to `epoch`,
+/// read, raised and written as one step under the lock the confirmation
+/// takes, and written only when it rose. `false` when it could not be kept.
+pub fn ota_raise_mod_floor(name: &[u8], epoch: u32) -> bool {
+    let _g = MetaRmw::take();
+    let mut meta = ota_read_boot_meta();
+    match meta.raise_mod_floor(name, epoch) {
+        Ok(true) => {
+            ota_write_boot_meta(&meta);
+            true
+        }
+        Ok(false) => true,
+        Err(_) => false,
+    }
 }
 
 /// What [`ota_void_unconfirmed_boot`] did.

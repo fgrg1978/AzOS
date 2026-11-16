@@ -12,5 +12,5 @@ robot-sensors-swap-canary = []
 
 [dependencies]
 azos_abi     = { workspace = true }
-azos_limits  = { workspace = true }
+azos_limits  = { package = "azos_limits_drivers", path = "../../../core/limits/drivers" }
 azos_drv_base = { workspace = true }

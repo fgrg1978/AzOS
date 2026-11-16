@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+[package]
+name = "azos_limits_robot"
+version = "0.1.0"
+edition = "2021"
+description = "The `robot` group of the Kconfig constants: the robot domain and the e-stop, over `azos_limits_drivers`"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+build = "../group_build.rs"
+
+[lib]
+name = "azos_limits_robot"
+
+[dependencies]
+azos_limits_drivers = { path = "../drivers" }
+
+[build-dependencies]
+azos-config = { path = "../../azos-config" }

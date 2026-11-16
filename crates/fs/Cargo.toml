@@ -285,7 +285,7 @@ azos_records = { workspace = true }
 azos_time = { workspace = true }
 azos_drv_api   = { workspace = true }
 azos_common = { workspace = true }
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_storage", path = "../core/limits/storage" }
 # azvol: per-block ChaCha20-Poly1305 (azvol/seal.rs).
 azos_crypto = { workspace = true }
 # The native open flags (`vfs::open_word`); endpoint: the file protocol and its records.

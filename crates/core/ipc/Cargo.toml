@@ -211,7 +211,7 @@ azos_drv_api      = { workspace = true }
 azos_arch = { workspace = true }
 # `ioport_cap`: the ISA's port space (`azos_arch_api::ioport::PORTS`).
 azos_arch_api = { workspace = true }
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_core", path = "../limits/core" }
 azos_chaos = { workspace = true }
 azos_rings = { workspace = true }
 azos_bytepipe = { workspace = true }

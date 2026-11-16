@@ -643,7 +643,8 @@ mod profiles {
         }
     }
 
-    /// The module ops are `LXSRV.ELF`'s alone, and
+    /// The module ops are `LXSRV.ELF`'s alone (and, with Kconfig
+    /// AZ_MODULES, `INADRV.ELF`'s, the host of `INA219.AZ`), and
     /// the Linux server's profile holds no actuator, device, fork/exec
     /// or untyped power call: a Linux server never holds an
     /// actuator), by profile as well as by topology row. It lists
@@ -661,8 +662,9 @@ mod profiles {
         for op in [DOMAIN_MODULE_VERIFY, DOMAIN_MODULE_MAP_X] {
             let (k, c) = (op_kind(op), op_class(op));
             for ip in IMAGE_PROFILES {
-                assert_eq!(image_filter(ip).op_listed(k, c), ip.image == "LXSRV.ELF",
-                           "image profile {} and module op {op:#06x}: only LXSRV.ELF may list it", ip.image);
+                let host = ip.image == "LXSRV.ELF" || (cfg!(feature = "az-modules") && ip.image == "INADRV.ELF");
+                assert_eq!(image_filter(ip).op_listed(k, c), host,
+                           "image profile {} and module op {op:#06x}: only a module host may list it", ip.image);
             }
             for p in RESTRICTED {
                 assert!(!profile_to_filter(p).expect("known profile").op_listed(k, c),
@@ -1330,6 +1332,24 @@ mod image_profiles {
     }
 
     /// Every image and the sources its `Makefile` rule compiles into it.
+    /// INADRV.ELF: the chip logic, a crate of its own (shared with the
+    /// kernel host, no syscalls), and with Kconfig AZ_MODULES the host of
+    /// INA219.AZ (`az.rs`), whose calls the row lists only then.
+    const INADRV_COMMON: [(&str, &str); 5] = [
+        src!("userspace/drivers/ina_drv/src/main.rs"),
+        src!("userspace/drivers/ina_drv/src/request.rs"),
+        src!("crates/drivers/ina219/src/lib.rs"),
+        src!("crates/drivers/ina219/src/chip.rs"),
+        src!("crates/drivers/ina219/src/board.rs"),
+    ];
+    #[cfg(not(feature = "az-modules"))]
+    const INADRV_SOURCES: &[(&str, &str)] = &INADRV_COMMON;
+    #[cfg(feature = "az-modules")]
+    const INADRV_SOURCES: &[(&str, &str)] = &[
+        INADRV_COMMON[0], INADRV_COMMON[1], INADRV_COMMON[2], INADRV_COMMON[3], INADRV_COMMON[4],
+        src!("userspace/drivers/ina_drv/src/az.rs"),
+    ];
+
     const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         ("HELLO.ELF", Lang::Asm, &[src!("userspace/tests/hello/hello.S")]),
         // The kernel tracer's reader.
@@ -1512,14 +1532,7 @@ mod image_profiles {
             // (shared with the kernel host): no syscalls.
             src!("crates/drivers/buzzer/src/lib.rs"),
         ]),
-        ("INADRV.ELF", Lang::Rust, &[
-            src!("userspace/drivers/ina_drv/src/main.rs"),
-            src!("userspace/drivers/ina_drv/src/request.rs"),
-            // The chip logic, a crate of its own
-            // (shared with the kernel host): no syscalls.
-            src!("crates/drivers/ina219/src/lib.rs"),
-            src!("crates/drivers/ina219/src/chip.rs"),
-        ]),
+        ("INADRV.ELF", Lang::Rust, INADRV_SOURCES),
         ("RTCDRV.ELF", Lang::Rust, &[
             src!("userspace/drivers/rtc_drv/src/main.rs"),
             // The host both placements share, and the endpoint loop of a
@@ -1714,6 +1727,8 @@ mod image_profiles {
     /// Modules a binary declares that its image does not compile.
     const MODULES_NOT_IN_THE_IMAGE: &[(&str, &str, &str)] = &[
         ("VSBENCH.ELF", "abi_linux", "`#[cfg(feature = \"linux\")]`; the image is the azos build"),
+        #[cfg(not(feature = "az-modules"))]
+        ("INADRV.ELF", "az", "`#[cfg(feature = \"az\")]`: the host of INA219.AZ, built only with Kconfig AZ_MODULES"),
     ];
 
     /// Syscalls a binary's source names that the binary never issues.

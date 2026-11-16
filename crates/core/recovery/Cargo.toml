@@ -37,7 +37,7 @@ azos_caps      = { workspace = true }
 azos_ipc       = { workspace = true }
 azos_abi       = { workspace = true }
 # `CONSOLE_LOCKDOWN` (config/axes/Kconfig.security), read by `authority.rs`.
-azos_limits    = { workspace = true }
+azos_limits    = { package = "azos_limits_sys", path = "../limits/sys" }
 azos_actuation = { workspace = true }
 # `why`: the decision query.
 azos_decision  = { workspace = true }

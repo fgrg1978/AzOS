@@ -68,6 +68,8 @@ trust-canary-unchecked-unrecorded = []
 keyset-canary-bootmeta-floor = ["azos_crypto/keyset-canary-bootmeta-floor"]
 keyset-canary-prev-ignored = ["azos_crypto/keyset-canary-prev-ignored"]
 update-canary-apply-gate = []
+# A native module's rollback floor in BOOTMETA is never raised (`src/pure.rs`).
+update-canary-mod-floor = []
 # Boot confirmation, the kernel-only receive's guards, the loader's slot attestation and
 # the boot's anti-rollback floors (`src/pure.rs`).
 update-canary-confirm-slot = []

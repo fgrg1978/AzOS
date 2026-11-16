@@ -38,6 +38,22 @@ find the verifying key by id, or try each) implemented by the array and by the
 set. On, the anchor is `KeySet<KEY_SET_MAX>` in `azos_ota`. The set, the replay
 and the record parser are compiled only with the feature.
 
+## Roles
+
+Each entry has a role: **update** (everything above) or **module**, the keys
+that sign native driver modules (`Documentation/design/az-modules.md`). The
+module role's genesis entry is the embedded module key
+(`azos_ota::secure_boot::MODULE_PUBKEY`). A role's keys verify for that role
+only (the set as a `TrustedKeys` is its update keys; `KeySet::of(Role::Module)`
+its module keys), each role has its own floor (BOOTMETA `min_key_epoch` and
+`min_mod_key_epoch`), one key's bytes serve one role (`Duplicate`), and a
+record changes the keys of the role it names: an update rotation retires no
+module key and a module rotation none of the update keys, so the recovery
+slot's rule never stops a module record. The last-key rule is the update
+role's: a module role left with no key admits no module, the safe side. The
+genesis value binds the embedded update key and the root as before; the
+module anchor rides on the same root.
+
 ## The records
 
 A record is a signed change of the set. All integers are little endian.
@@ -49,7 +65,8 @@ A record is a signed change of the set. All integers are little endian.
  8  32  signer: the key id of the root key
 40   4  seq     previous record's + 1 (the first is 1)
 44   1  op      1 ADD, 2 ROTATE, 3 REVOKE, 4 RAISE
-45   3  zero
+45   1  role    0 update, 1 module
+46   2  zero
 48   4  epoch   ADD: the new key's epoch, at or above the floor
                 ROTATE, RAISE: the new floor, above the current one
                 REVOKE: zero

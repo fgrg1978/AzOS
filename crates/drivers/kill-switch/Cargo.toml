@@ -13,6 +13,6 @@ azos_drv_gpio  = { workspace = true }
 azos_records = { workspace = true }
 azos_time = { workspace = true }
 azos_ext_api   = { workspace = true }
-azos_limits    = { workspace = true }
+azos_limits    = { package = "azos_limits_core", path = "../../core/limits/core" }
 azos_sched     = { workspace = true }
 azos_sync      = { workspace = true }

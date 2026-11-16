@@ -12,7 +12,7 @@ name = "azos_arch_api"
 
 [dependencies]
 azos_common = { workspace = true }
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_core", path = "../../crates/core/limits/core" }
 # `FirmwareMemory::cpu_map`: the logical-CPU <-> hardware-id map each ISA's
 # boot hook builds from its firmware table. Pure no_std, depends on limits only.
 azos_percpu = { workspace = true }

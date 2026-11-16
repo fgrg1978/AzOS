@@ -9,7 +9,7 @@ description = "The interrupt controller contract (IrqChip, MsiDomain), its zero-
 [dependencies]
 # The controllers' register code and the line counts.
 azos_arch     = { workspace = true }
-azos_limits   = { workspace = true }
+azos_limits   = { package = "azos_limits_core", path = "../limits/core" }
 # `lines`: the table's lock and its overrun record.
 azos_sync     = { workspace = true }
 azos_decision = { workspace = true }

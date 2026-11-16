@@ -16,7 +16,7 @@ arch/x86_64/src/ext/mitigations.rs	14
 crates/core/abi/src/cap.rs	4
 crates/core/abi/src/error.rs	1
 crates/core/actuation/src/logger.rs	3
-crates/core/azos-config/src/lib.rs	9
+crates/core/azos-config/src/lib.rs	6
 crates/core/caps/src/cap.rs	18
 crates/core/caps/src/objref.rs	6
 crates/core/decision/src/deny.rs	7

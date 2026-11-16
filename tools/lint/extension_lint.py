@@ -58,6 +58,8 @@ SURFACE = {
     # The log macros, the clock and the WCET points, which robot crates used
     # to reach through the system-devices driver crate.
     "crates/core/records", "crates/core/time", "crates/core/wcet",
+    # The constants of crates/core/limits by group (an extension reads the groups its crates reach).
+    "crates/core/limits/core", "crates/core/limits/drivers", "crates/core/limits/robot",
 }
 EXTENSION_OPEN = ("crates/core/ext-api", "crates/drivers", "crates/lib")
 # crates/lib crates whose own dependencies the closure check skips. The bench

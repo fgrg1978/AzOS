@@ -653,6 +653,33 @@ impl<'a> Module<'a> {
         data_base: u64,
         resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
     ) -> Result<Loaded<'a>, Error<'a>> {
+        self.load_with(text, text_base, data, data_base, resolve, true)
+    }
+
+    /// [`Module::load`] for a module built for ring 3 (a native `.az`): no
+    /// ring-3 rewrite of its text, which holds no ring-0 instruction to
+    /// stand in for. A privileged instruction in it faults like any other
+    /// ring-3 code.
+    pub fn load_native(
+        &self,
+        text: &mut [u8],
+        text_base: u64,
+        data: &mut [u8],
+        data_base: u64,
+        resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
+    ) -> Result<Loaded<'a>, Error<'a>> {
+        self.load_with(text, text_base, data, data_base, resolve, false)
+    }
+
+    fn load_with(
+        &self,
+        text: &mut [u8],
+        text_base: u64,
+        data: &mut [u8],
+        data_base: u64,
+        resolve: &mut dyn FnMut(&[u8]) -> Option<u64>,
+        ring0_text: bool,
+    ) -> Result<Loaded<'a>, Error<'a>> {
         let l = self.layout()?;
         if (text.len() as u64) < l.text_size || (data.len() as u64) < l.data_size
             || text_base % l.text_align != 0 || data_base % l.data_align != 0
@@ -687,7 +714,7 @@ impl<'a> Module<'a> {
             let dst = if r == Region::Text { &mut *text } else { &mut *data };
             dst[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
         }
-        let rewrites = self.rewrite(text)?;
+        let rewrites = if ring0_text { self.rewrite(text)? } else { Rewrites::default() };
         // Symbols are refused or resolved before any relocation is applied,
         // so a module with one bad import changes no byte of the regions
         // beyond the copy above.
