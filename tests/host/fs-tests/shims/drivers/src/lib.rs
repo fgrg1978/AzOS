@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host stand-in for the driver class crates `crates/fs` names
-//! (`azos_drv_block`, `azos_drv_sys`, `azos_drv_base`), reduced to the things
+//! (`azos_drv_block`, `azos_records`, `azos_time`, `azos_drv_base`), reduced to the things
 //! `crates/fs/src/fat32.rs` actually calls: `blkdev::{read,write,flush}` and
 //! `kprintln!`. The suite aliases each of those crate names to this one.
 //!
@@ -468,7 +468,7 @@ macro_rules! kprintln {
     ($($arg:tt)*) => { println!($($arg)*) };
 }
 
-/// The leveled forms (`crates/drivers/sys/src/uart.rs`): every level prints
+/// The leveled forms (`crates/drivers/console/src/uart.rs`): every level prints
 /// on the host.
 #[macro_export]
 macro_rules! kerr {

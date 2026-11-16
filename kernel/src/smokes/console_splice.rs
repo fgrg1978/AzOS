@@ -64,8 +64,8 @@ pub(crate) fn console_splice_writer_task(_arg: usize) {
     // Let boot finish printing, so the count is not mixed with boot lines.
     sleep_ms(SPLICE_BOOT_SETTLE_MS);
     kprintln!("[SPLICE] START lines={}", SPLICE_LINES);
-    azos_drv_sys::uart::ring3_probe::reset();
-    azos_drv_sys::uart::lock_probe::reset();
+    azos_console::uart::ring3_probe::reset();
+    azos_console::uart::lock_probe::reset();
     SPLICE_ACTIVE.store(true, Ordering::SeqCst);
     if !wait_until_ms(SPLICE_WAIT_MS, 1, || SPLICE_K_RUNNING.load(Ordering::SeqCst)) {
         SPLICE_ACTIVE.store(false, Ordering::SeqCst);
@@ -79,7 +79,7 @@ pub(crate) fn console_splice_writer_task(_arg: usize) {
             line[k] = b'0' + (v % 10) as u8;
             v /= 10;
         }
-        azos_drv_sys::uart::console_write_ring3(&line);
+        azos_console::uart::console_write_ring3(&line);
     }
     SPLICE_ACTIVE.store(false, Ordering::SeqCst);
     // Every kernel line of the window must be out (or reported dropped)
@@ -97,16 +97,16 @@ pub(crate) fn console_splice_writer_task(_arg: usize) {
         return;
     }
     let (max_hold, holds, total_hold, max_call, calls, total_call) =
-        azos_drv_sys::uart::ring3_probe::read();
-    let (lk_max, lk_holds, lk_total, lk_bytes, lk_idle) = azos_drv_sys::uart::lock_probe::read();
-    let (hwm, dropped_lines, deferred) = azos_drv_sys::uart::console_defer_stats();
-    let (tx_async, tx_hwm, tx_irqs) = azos_drv_sys::uart::console_tx_stats();
+        azos_console::uart::ring3_probe::read();
+    let (lk_max, lk_holds, lk_total, lk_bytes, lk_idle) = azos_console::uart::lock_probe::read();
+    let (hwm, dropped_lines, deferred) = azos_console::uart::console_defer_stats();
+    let (tx_async, tx_hwm, tx_irqs) = azos_console::uart::console_tx_stats();
     kprintln!("[SPLICE] DONE lines={} klines={} isr_lines={} defer_hwm={} defer_dropped_lines={} deferred_bytes={} ring3 holds={} max_hold_ticks={} total_hold_ticks={} calls={} max_call_ticks={} total_call_ticks={} uart_lock holds={} max_masked_ticks={} total_masked_ticks={} max_masked_wire_bytes={} idle_drains={} tick_hz={} tx_async={} tx_hwm={} tx_irqs={} max_masked_fill_bytes={}",
         SPLICE_LINES, k_lines, SPLICE_ISR_LINES.load(Ordering::Relaxed),
         hwm, dropped_lines, deferred,
         holds, max_hold, total_hold, calls, max_call, total_call,
-        lk_holds, lk_max, lk_total, lk_bytes, lk_idle, azos_drv_sys::timebase::TIMER_FREQ,
-        tx_async as u8, tx_hwm, tx_irqs, azos_drv_sys::uart::lock_probe::max_fill());
+        lk_holds, lk_max, lk_total, lk_bytes, lk_idle, azos_time::TIMER_FREQ,
+        tx_async as u8, tx_hwm, tx_irqs, azos_console::uart::lock_probe::max_fill());
 }
 
 #[cfg(feature = "console-splice-smoke")]
@@ -134,9 +134,9 @@ pub(crate) fn console_splice_kprint_task(_arg: usize) {
         // 200 µs pacing, ≈ 2x the wire for 60 s: 2000/2000 ring-3 lines,
         // every kernel line on the wire whole, every missing one covered by a
         // `[CONSOLE] dropped` report), but a gate row should see no drops.
-        let until = azos_drv_sys::timebase::now()
-            + azos_drv_sys::timebase::TIMER_FREQ / 1_000;
-        while azos_drv_sys::timebase::now() < until { core::hint::spin_loop(); }
+        let until = azos_time::now()
+            + azos_time::TIMER_FREQ / 1_000;
+        while azos_time::now() < until { core::hint::spin_loop(); }
     }
     SPLICE_K_DONE.store(n, Ordering::SeqCst);
 }

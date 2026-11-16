@@ -22,6 +22,8 @@ azos_decision = { path = "../../../crates/core/decision", features = ["on"] }
 
 [features]
 canary-admit-all = ["azos_usb/canary-admit-all"]
+canary-ring3-no-admission = ["azos_usb_hid/canary-ring3-no-admission"]
+canary-ring3-event-dev = ["azos_usb_hid/canary-ring3-event-dev"]
 canary-ep0-close-no-abort = ["azos_usb/canary-ep0-close-no-abort"]
 
 [profile.release]

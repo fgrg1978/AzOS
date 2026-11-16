@@ -101,7 +101,7 @@ pub(crate) fn ipc_census_task(_arg: usize) {
         }
         // Same timer-block idiom as the sensor tasks: a yield loop would spin
         // hot and compete with the very race this is measuring.
-        let dl = azos_drv_sys::timebase::now() + IPC_CENSUS_INTERVAL;
+        let dl = azos_time::now() + IPC_CENSUS_INTERVAL;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
     }
 }

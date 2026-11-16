@@ -195,7 +195,7 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
-# The WCET point index azos_drv_sys builds from is what the #[wcet(...)]
+# The WCET point index azos_wcet builds from is what the #[wcet(...)]
 # annotations say (tools/build/wcet_points.py; `--write` after adding or removing one).
 if [ "$lints" = 1 ]; then
     printf "  %-26s" "wcet point index..."
@@ -281,6 +281,18 @@ if [ "$lints" = 1 ]; then
     printf "  %-26s" "lx limits lint..."
     if out="$(python3 tools/lint/lx_limits.py --self-test 2>&1)" \
        && out="$(python3 tools/lint/lx_limits.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'
+    fi
+fi
+
+# The foreign driver environment lint (tools/lint/driver_env_lint.py), as the gate's rows do.
+if [ "$lints" = 1 ]; then
+    printf "  %-26s" "driver env lint..."
+    if out="$(python3 tools/lint/driver_env_lint.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/driver_env_lint.py 2>&1)"; then
         echo ok
     else
         echo FAIL; fail=1

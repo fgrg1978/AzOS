@@ -4,12 +4,21 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "The personality contract: a personality's id and its status encoding, and the macro that turns the list of the personalities a build enables into static dispatch (one generated match per call, native first, no fn pointer and no dyn)."
+description = "The personality contract: a personality's id and its status encoding, and the macro that turns the list of the personalities a build enables into static dispatch (one generated match per call, native first, no fn pointer and no dyn). Also the foreign-driver contract: one const ForeignDriverEnv row per foreign driver environment (lx first), read by constant evaluation."
 
 [dependencies]
 azos_abi = { path = "../abi" }
+# The lx row's window and counts (Kconfig LX_*), only with that row.
+azos_limits = { path = "../limits", optional = true }
 
 [features]
 # Gate canary (personality-tests): every id takes the list's first arm, so a
 # Linux row runs the native arm; `each_id_takes_its_own_arm` fails.
 personality-first-arm-canary = []
+# The lx row of FOREIGN_DRIVER_ENVS (Kconfig FOREIGN_DRIVERS_LX, through the
+# kernel's module loader, `azos_syscall/lx-loader`).
+foreign-drivers-lx = ["dep:azos_limits"]
+# Gate canary (personality-tests): the table functions read only the first
+# row, so a second environment's window and tokens are not served;
+# `a_second_row_is_served` fails.
+driver-env-first-row-canary = []

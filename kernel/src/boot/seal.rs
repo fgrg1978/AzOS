@@ -11,7 +11,7 @@
 //! alias of the image where there is one (x86_64). A kernel write that used
 //! to turn a hook into an arbitrary call now faults.
 
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// PT_PROTECTION: tag the page-table pool with the supervisor key and deny
 /// writes to it on this CPU; say which. Right after the seal, one CPU up.
@@ -25,8 +25,8 @@ pub(crate) fn lock_pt_pool() {
             "[MM] page tables: kernel-root tables read-only behind a software window ({} pool pages in use; {}; bug hardening, user roots and DMA not covered)",
             pages, if remote { "every CPU flushed at close" } else { "holds on the writing CPU only on SMP" }),
         Engaged::NoKey => kprintln!("[MM] page tables: kernel-root tables in use, not protected (no supervisor key on this CPU, software window off)"),
-        Engaged::LockFailed => azos_drv_sys::kerr!("[MM] page tables: kernel-root tables NOT protected: the CPU has the supervisor key but denying writes to it did not take"),
-        Engaged::Untaggable => azos_drv_sys::kerr!("[MM] page tables: kernel-root tables NOT protected: a pool page is not a 4 KiB leaf of the direct map"),
+        Engaged::LockFailed => azos_records::kerr!("[MM] page tables: kernel-root tables NOT protected: the CPU has the supervisor key but denying writes to it did not take"),
+        Engaged::Untaggable => azos_records::kerr!("[MM] page tables: kernel-root tables NOT protected: a pool page is not a 4 KiB leaf of the direct map"),
     }
 }
 
@@ -41,7 +41,7 @@ pub(crate) fn seal_ro_after_init() {
         // MARKER, asserted by the gate's `ro_after_init sealed` rows (S6).
         kprintln!("[MM] ro_after_init sealed: {} pages read-only (hooks, IDT)", pages);
     } else {
-        azos_drv_sys::kerr!(
+        azos_records::kerr!(
             "[MM] ro_after_init FAILED: {} pages remapped, {} checked, {} writable, \
              {} wrong-flags, {} unmapped, {} unsplit-mega, first bad {:#x}",
             pages, rep.checked, rep.write_exec, rep.wrong_flags, rep.unmapped,

@@ -797,11 +797,11 @@ pub mod msix_selftest {
         }
 
         // Wait for the completion, then give its MSI time to be claimed.
-        let hz = azos_drv_sys::timebase::TIMER_FREQ;
-        let start = azos_drv_sys::timebase::now();
+        let hz = azos_time::TIMER_FREQ;
+        let start = azos_time::now();
         let mut done_at = 0u64;
         let used_idx = loop {
-            let now = azos_drv_sys::timebase::now();
+            let now = azos_time::now();
             // SAFETY: `used` is this function's page; the device writes it.
             let used_idx = unsafe { ((used + 2) as *const u16).read_volatile() };
             if used_idx != 0 && done_at == 0 {

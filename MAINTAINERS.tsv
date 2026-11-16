@@ -62,7 +62,8 @@ kernel/src/boot/{blk_irq,input_irq,ps2_irq,snd_irq}.rs	irq
 tests/host/irq-tests/**	irq
 # time
 crates/core/time/**	time
-crates/drivers/sys/**	time
+crates/drivers/{console,wdt}/**	time
+crates/core/wcet/**	time
 crates/drivers/rtc/**	time
 kernel/src/boot/rtc.rs	time
 kernel/src/boot/rtc/**	time

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "Host-side tests for the personality contract (crates/core/personality): the generated dispatch takes each enabled personality's arm and compiles a disabled one out. Excluded from workspace."
+description = "Host-side tests for the personality contract (crates/core/personality): the generated dispatch takes each enabled personality's arm and compiles a disabled one out; a second foreign driver environment is served by its row alone. Excluded from workspace."
 
 # Run with:  cd tests/host/personality-tests && cargo test --release
 
@@ -19,5 +19,9 @@ azos_abi = { path = "../../../crates/core/abi" }
 fake = []
 # Gate canary: every id takes the list's first arm.
 personality-first-arm-canary = ["azos_personality/personality-first-arm-canary"]
+# The lx row of the foreign driver environments (needs a Kconfig: azos_limits).
+foreign-drivers-lx = ["azos_personality/foreign-drivers-lx"]
+# Gate canary: the table functions read only the first row.
+driver-env-first-row-canary = ["azos_personality/driver-env-first-row-canary"]
 
 [workspace]

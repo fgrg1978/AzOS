@@ -70,8 +70,8 @@ use azos_actuation::logger::{
     log_safety_violation_durable, sup_record_detail, SAFETY_DRIVER_SUPERVISOR, SUP_ACTION_CHILD_DIED,
     SUP_ACTION_GAVE_UP, SUP_ACTION_NO_RESTART, SUP_ACTION_RESPAWN_FAILED, SUP_ACTION_RESTART,
 };
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{freq, now};
+use azos_records::kprintln;
+use azos_time::{freq, now};
 use azos_sched::supervisor::{
     sup_entry, sup_held, sup_mark_recorded, sup_next_due,
     sup_next_unrecorded, sup_note_started, sup_on_exit, sup_respawn_failed,
@@ -169,7 +169,7 @@ pub(crate) fn start_kernel_host(name: &'static str, entry: fn(usize), priority: 
             KERNEL_HOSTS.lock()[slot] = Some(KernelHost { name, entry, priority });
             kprintln!("[SUP] kernel host {} tid={} supervised (slot {})", name, tid, slot);
         }
-        None => azos_drv_sys::kwarn!("[SUP] kernel host {} tid={} NOT supervised: table full", name, tid),
+        None => azos_records::kwarn!("[SUP] kernel host {} tid={} NOT supervised: table full", name, tid),
     }
     Some(tid)
 }
@@ -194,7 +194,7 @@ pub(crate) fn spawn_supervised(path: &[u8]) -> i64 {
             Some(_) => kprintln!("[SUP] {} tid={} supervised from its start: restart = {} ({} \
                                   within {} s)", image_str(path), rc, restart_word(restart),
                                  RESTART_BURST, RESTART_INTERVAL_S),
-            None => azos_drv_sys::kwarn!("[SUP] {} tid={} NOT supervised: the table ({} entries) is full \
+            None => azos_records::kwarn!("[SUP] {} tid={} NOT supervised: the table ({} entries) is full \
                                or the path does not fit", image_str(path), rc, MAX_SUPERVISED),
         }
     }
@@ -286,11 +286,11 @@ pub(crate) fn exit_done(tid: u32, e: Exit) {
             // create it. Before, it would find no orphaned slot to adopt.
             let _ = sup_held(slot);
             let wait_ms = not_before.saturating_sub(now()) / ticks_per_ms();
-            azos_drv_sys::kwarn!("[SUP] supervised driver tid={} died: restart {}/{} within {} s due in {} ms",
+            azos_records::kwarn!("[SUP] supervised driver tid={} died: restart {}/{} within {} s due in {} ms",
                       tid, attempt, RESTART_BURST, RESTART_INTERVAL_S, wait_ms);
         }
         ExitVerdict::GiveUp { restarts, .. } => {
-            azos_drv_sys::kerr!("[SUP] supervised driver tid={} died with its budget spent ({} restarts \
+            azos_records::kerr!("[SUP] supervised driver tid={} died with its budget spent ({} restarts \
                        within {} s, {} in total): released, it stays down",
                       tid, RESTART_BURST, RESTART_INTERVAL_S, restarts);
         }
@@ -411,7 +411,7 @@ fn supervisor_task(_: usize) {
             match fall {
                 SupFall::GaveUp => {
                     record(SUP_ACTION_GAVE_UP, &e, e.restarts);
-                    azos_drv_sys::kerr!("[SUP] gave up on {} after {} restarts: recorded",
+                    azos_records::kerr!("[SUP] gave up on {} after {} restarts: recorded",
                               img, e.restarts);
                 }
                 SupFall::NoRestart => {
@@ -483,7 +483,7 @@ fn respawn_kernel_host(slot: usize, e: &SupEntry) {
             let _ = sup_respawn_failed(slot);
             record(SUP_ACTION_RESPAWN_FAILED, e, e.restarts);
             sup_mark_recorded(slot);
-            azos_drv_sys::kerr!("[SUP] restart {}/{} of kernel host {} REFUSED: no task; it stays down",
+            azos_records::kerr!("[SUP] restart {}/{} of kernel host {} REFUSED: no task; it stays down",
                       e.window_n, RESTART_BURST, image_str(e.image()));
         }
     }
@@ -527,14 +527,14 @@ fn respawn_spawned(slot: usize, e: &SupEntry) {
     record(SUP_ACTION_RESPAWN_FAILED, e, e.restarts);
     match sup_respawn_refused(slot, now(), policy()) {
         ExitVerdict::Restart { attempt, not_before, .. } => {
-            azos_drv_sys::kwarn!("[SUP] restart {}/{} of {} REFUSED ({}): attempt {}/{} due in {} ms",
+            azos_records::kwarn!("[SUP] restart {}/{} of {} REFUSED ({}): attempt {}/{} due in {} ms",
                       e.window_n, RESTART_BURST, image_str(e.image()),
                       refusal.unwrap_or("spawn refused"), attempt, RESTART_BURST,
                       not_before.saturating_sub(now()) / ticks_per_ms());
         }
         ExitVerdict::GiveUp { .. } => {
             // The give-up itself is recorded by the loop (`next_unrecorded`).
-            azos_drv_sys::kerr!("[SUP] restart {}/{} of {} REFUSED ({}): budget spent, released, it \
+            azos_records::kerr!("[SUP] restart {}/{} of {} REFUSED ({}): budget spent, released, it \
                        stays down", e.window_n, RESTART_BURST, image_str(e.image()),
                       refusal.unwrap_or("spawn refused"));
         }
@@ -583,7 +583,7 @@ fn swap(slot: usize) {
     };
     if let Some(why) = refusal {
         sup_swap_refused(slot);
-        azos_drv_sys::kwarn!("[SUP] swap of {} REFUSED: {}", image_str(e.image()), why);
+        azos_records::kwarn!("[SUP] swap of {} REFUSED: {}", image_str(e.image()), why);
         return;
     }
     let (mut new, mut begun, mut begin_err) = (0u32, false, None);
@@ -604,7 +604,7 @@ fn swap(slot: usize) {
         if new != 0 || succ != 0 {
             azos_sched::scheduler::task_stop(if new != 0 { new } else { succ }, true, azos_abi::ushell::StopReason::SUPERVISOR);
         }
-        azos_drv_sys::kerr!("[SUP] swap of {} (tid={}) given up: {}; the old server serves on",
+        azos_records::kerr!("[SUP] swap of {} (tid={}) given up: {}; the old server serves on",
                   image_str(e.image()), old, why);
     };
     if rc <= 0 || new == 0 || rc as u32 != new || !begun || begin_err.is_some() {
@@ -678,7 +678,7 @@ fn swap(slot: usize) {
             azos_sched::scheduler::task_stop(old, true, azos_abi::ushell::StopReason::SUPERVISOR);
         }
         Err(err) => {
-            azos_drv_sys::kerr!("[SUP] FAIL swap of {}: the rebind was refused after the successor joined the domain ({:?})",
+            azos_records::kerr!("[SUP] FAIL swap of {}: the rebind was refused after the successor joined the domain ({:?})",
                       image_str(e.image()), err);
             // The successor holds the old server's table now: stopped like
             // every other failure's, or it lives on, unsupervised, with the
@@ -750,7 +750,7 @@ fn flush_child_records() {
     }
     let lost = CHILD_RECORDS_LOST.swap(0, Ordering::Relaxed);
     if lost != 0 {
-        azos_drv_sys::kerr!("[SUP] {} record(s) of the manager's children lost: the queue was full", lost);
+        azos_records::kerr!("[SUP] {} record(s) of the manager's children lost: the queue was full", lost);
     }
 }
 
@@ -845,10 +845,10 @@ pub(crate) fn block_timeout_sink(action: azos_drv_block::queue::TimeoutAction, s
     );
     match action {
         azos_drv_block::queue::TimeoutAction::Failed => {
-            azos_drv_sys::kerr!("[BLK] command at sector {} timed out after {} ms: request failed", sector, waited_ms)
+            azos_records::kerr!("[BLK] command at sector {} timed out after {} ms: request failed", sector, waited_ms)
         }
         azos_drv_block::queue::TimeoutAction::Offline => {
-            azos_drv_sys::kerr!("[BLK] device is dead (found at sector {}): offline, every request fails", sector)
+            azos_records::kerr!("[BLK] device is dead (found at sector {}): offline, every request fails", sector)
         }
     }
 }
@@ -898,19 +898,19 @@ pub(crate) fn device_timeout_sink(
     };
     match (action, reported) {
         (Action::Reset, Some(e)) => {
-            azos_drv_sys::kerr!("[{}] {} reported {}: device reset, back in service", tag, device, e)
+            azos_records::kerr!("[{}] {} reported {}: device reset, back in service", tag, device, e)
         }
         (Action::Latched, Some(e)) => {
-            azos_drv_sys::kerr!("[{}] {} reported {} with its resets spent: latched dead until reboot", tag, device, e)
+            azos_records::kerr!("[{}] {} reported {} with its resets spent: latched dead until reboot", tag, device, e)
         }
         (Action::Reset, None) => {
-            azos_drv_sys::kerr!("[{}] {} timed out after {} ms: device reset, back in service", tag, device, waited_ms)
+            azos_records::kerr!("[{}] {} timed out after {} ms: device reset, back in service", tag, device, waited_ms)
         }
         (Action::Latched, None) => {
-            azos_drv_sys::kerr!("[{}] {} timed out again after {} ms with its resets spent: latched dead until reboot", tag, device, waited_ms)
+            azos_records::kerr!("[{}] {} timed out again after {} ms with its resets spent: latched dead until reboot", tag, device, waited_ms)
         }
         (Action::ResetFailed, _) => {
-            azos_drv_sys::kerr!("[{}] {}: the reset after a timeout did not bring it back: latched dead until reboot", tag, device)
+            azos_records::kerr!("[{}] {}: the reset after a timeout did not bring it back: latched dead until reboot", tag, device)
         }
     }
 }

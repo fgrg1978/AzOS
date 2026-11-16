@@ -23,7 +23,7 @@ const IDLE_PARK_MS: u64 = 1_000;
 pub(crate) fn buzzer_host_task(_: usize) {
     use crate::kprintln;
     use azos_devhost::buzzer_host::{host_step, SOURCE_MARKER};
-    use azos_drv_sys::timebase::{now, TIMER_FREQ};
+    use azos_time::{now, TIMER_FREQ};
     let tid = azos_sched::current_task_tid();
     let place = crate::buzzer::place();
     let mut park = host_step(tid, wake_host, &place);

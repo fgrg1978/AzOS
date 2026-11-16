@@ -39,7 +39,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use azos_decision::{Rule, Verdict};
-use azos_drv_sys::kwarn;
+use azos_records::kwarn;
 use azos_mm::swap::{Policy, Run, RunMap, SwapDev, SwapRecord, SECTOR};
 use azos_sync::SpinLock;
 

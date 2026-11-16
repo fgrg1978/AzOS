@@ -430,7 +430,7 @@ fn transfer(port: u16, peer_port: u16, peer_isn: u32, mtu: usize, report: bool,
     // back at T0, must find it fresh.
     azos_drv_irqchip::clint::set_test_time(T0 + 600_000 * TICKS_PER_MS);
     let (idx, ours, theirs) = open(port, peer_port, peer_isn, 1460, false);
-    let start = azos_drv_sys::timebase::now();
+    let start = azos_time::now();
     let mut now = start;
     let mut offered = 0usize;
     let mut p = Path { delivered: 0, largest: 0, corrupt: false, elapsed_ms: 0 };

@@ -117,14 +117,14 @@ pub(crate) fn install_energy_after_smp(num_cpus: usize, online: usize) {
     }
     let spec = topology_spec();
     if online < num_cpus {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[ENERGY] cpuid: {} of {} CPUs started; the model covers CPUs 0..{}",
             online, num_cpus, online,
         );
     }
     let reports = azos_energy::EnergyModel::from_core_reports(online, tsc_khz(), recorded_class);
     if reports.missing != 0 {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[ENERGY] cpuid: CPU mask {:#x} started but recorded no core type: no model (every CPU's type is needed)",
             reports.missing,
         );
@@ -147,22 +147,22 @@ fn install_model(
     num_cpus: usize,
 ) {
     if let Some(f) = r.topology_fault {
-        azos_drv_sys::kwarn!("[ENERGY] topology model REFUSED: {:?} — running with no model", f);
+        azos_records::kwarn!("[ENERGY] topology model REFUSED: {:?} — running with no model", f);
     }
     if let Some(f) = r.dtb_fault {
-        azos_drv_sys::kwarn!("[ENERGY] dtb model REFUSED: {:?} — running with no model", f);
+        azos_records::kwarn!("[ENERGY] dtb model REFUSED: {:?} — running with no model", f);
     }
     if let Some(f) = r.cpuid_fault {
-        azos_drv_sys::kwarn!("[ENERGY] cpuid model REFUSED: {:?} — running with no model", f);
+        azos_records::kwarn!("[ENERGY] cpuid model REFUSED: {:?} — running with no model", f);
     }
     if let Some(f) = r.firmware_fault {
-        azos_drv_sys::kwarn!("[ENERGY] firmware model REFUSED: {:?} — running with no model", f);
+        azos_records::kwarn!("[ENERGY] firmware model REFUSED: {:?} — running with no model", f);
     }
     if let (azos_energy::ModelSource::Dtb, Some(d)) = (model.source, dt) {
         // The model raised these residencies to the exit latency; the DTB is
         // wrong, and the log line is the record of it.
         for r in azos_energy::dt::residencies_raised(d) {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[ENERGY] dtb idle state '{}' (phandle {:#x}): min-residency-us {} is below its exit latency {} us, raised to it",
                 core::str::from_utf8(r.name()).unwrap_or("?"), r.phandle, r.min_residency_us, r.exit_latency_us,
             );
@@ -326,7 +326,7 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
 
     fn clocks(&self) -> azos_drv_power::pm::suspend::Clocks {
         azos_drv_power::pm::suspend::Clocks {
-            mono_ns: azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ),
+            mono_ns: azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ),
             persistent_ns: None,
         }
     }
@@ -489,7 +489,7 @@ fn report_idle_ladder(
         }
         let ok = ladder.depth_within_claims(&claims[..listed]);
         if (ok as usize) < listed {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[ENERGY] domain {} idle depth {} claims exit {} us, the {} state it enters needs more (I3): depth capped at {}",
                 i, ok + 1, claims[ok as usize], ladder.pick(ok + 1).map_or("?", |s| s.name), ok,
             );
@@ -534,7 +534,7 @@ fn seed_idle_from_ladder(
             seeded
         }
         Err(f) => {
-            azos_drv_sys::kwarn!("[ENERGY] x86 idle list from the ladder REFUSED: {:?} — idle stays as the topology declared it", f);
+            azos_records::kwarn!("[ENERGY] x86 idle list from the ladder REFUSED: {:?} — idle stays as the topology declared it", f);
             model
         }
     }

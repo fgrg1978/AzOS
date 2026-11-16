@@ -9,13 +9,6 @@
 # `target/` there; keep it out of a commit.
 **/target/
 
-# WCET: crates/drivers/sys/build.rs generates wcet_points_generated.rs
-# into OUT_DIR, and crates/drivers/sys/src/wcet.rs includes it from there. A
-# checkout built before 2026-09-14 can still hold a copy in src/; nothing
-# includes it, and this entry keeps it out of a commit. The committed index
-# is crates/drivers/sys/wcet_points.json.
-crates/drivers/sys/src/wcet_points_generated.rs
-
 # Disk images
 *.img
 

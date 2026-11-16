@@ -127,21 +127,18 @@ use elf_bounds::PT_LOAD;
 /// [`vmm::kernel_entry_collision`] is the platform-independent backstop for
 /// this constant: if some board maps something lower, exec fails loudly
 /// instead of silently losing a kernel mapping.
-const USER_LOW_MAX: usize = 0x0200_0000; // 32 MiB — CLINT base
+pub const USER_LOW_MAX: usize = 0x0200_0000; // 32 MiB — CLINT base
 
-/// The module window of a Linux driver server (Kconfig
-/// `LX_MODULE_WINDOW_BASE`, `LX_MODULE_WINDOW_SIZE`;
-/// `crates/core/syscall/src/module_window.rs`), checked against the layout
-/// here: page-aligned; above [`USER_LOW_MAX`], so the break, which stops
-/// there, never grows into it; below the vDSO page; and ending within an
-/// aarch64 direct branch (128 MiB, the shortest reach of the three ISAs'
-/// relocations) of the lowest user address, so a module's branch to the
-/// server image or to another module always reaches.
-const LX_WINDOW_END: usize = azos_limits::LX_MODULE_WINDOW_BASE + azos_limits::LX_MODULE_WINDOW_SIZE;
-const _: () = assert!(azos_limits::LX_MODULE_WINDOW_BASE % PAGE_SIZE == 0 && azos_limits::LX_MODULE_WINDOW_SIZE % PAGE_SIZE == 0);
-const _: () = assert!(azos_limits::LX_MODULE_WINDOW_SIZE > 0 && azos_limits::LX_MODULE_WINDOW_BASE >= USER_LOW_MAX);
-const _: () = assert!(LX_WINDOW_END <= vdso::VDSO_USER_BASE);
-const _: () = assert!(LX_WINDOW_END - vmm::USER_GUARD_LIMIT <= 1 << 27);
+/// The highest end a foreign driver server's module window may have: below
+/// the vDSO page and within an aarch64 direct branch (128 MiB, the shortest
+/// reach of the three ISAs' relocations) of the lowest user address, so a
+/// module's branch to the server image or to another module always reaches.
+/// `crates/core/syscall/src/module_window.rs` checks every window against it
+/// and [`USER_LOW_MAX`] (the break stops there, so it never grows into one).
+pub const MODULE_WINDOW_CEILING: usize = {
+    let reach = vmm::USER_GUARD_LIMIT + (1 << 27);
+    if reach < vdso::VDSO_USER_BASE { reach } else { vdso::VDSO_USER_BASE }
+};
 
 /// Pure `PT_LOAD` bounds checks: the loader's facts crate, which the host
 /// suites and the fuzz target build as is; the rest of this module cannot
@@ -417,7 +414,7 @@ fn exec_admit(
     // table (the vDSO, a locked row's region) is recorded in it, and every
     // refusal below ends it with its records.
     let Some(space) = azos_mm::aspace::create(ctx.user_pt as usize) else {
-        azos_drv_sys::kwarn!("[MEM] exec REFUSED: no memory for its address space object");
+        azos_records::kwarn!("[MEM] exec REFUSED: no memory for its address space object");
         vmm::destroy_user_pagetable(ctx.user_pt as usize);
         return None;
     };
@@ -435,7 +432,7 @@ fn exec_admit(
             }
             Err(why) => {
                 let _ = crate::scheduler::take_current_pt_build();
-                azos_drv_sys::kwarn!("[MEM] exec REFUSED: the row's 2 MiB-leaf region: {}", why);
+                azos_records::kwarn!("[MEM] exec REFUSED: the row's 2 MiB-leaf region: {}", why);
                 azos_mm::aspace::destroy(space);
                 return None;
             }
@@ -450,7 +447,7 @@ fn exec_admit(
         None => spec.limit == 0 || ctx.frames <= spec.limit,
     };
     if !fits {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[MEM] exec REFUSED: the image needs {} pages beside the {} its objects hold, its budget is {}",
             ctx.frames, held, spec.limit,
         );
@@ -475,7 +472,7 @@ fn exec_admit(
     if row_change && !crate::scheduler::row_claim(spec.row, spec.instances) {
         let live = crate::scheduler::row_live(spec.row);
         let n = crate::scheduler::note_mm_instance_refusal();
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[MEM] exec REFUSED: its row already has {} of {} live instance(s) (instance refusals: {})",
             live, spec.instances, n,
         );
@@ -488,7 +485,7 @@ fn exec_admit(
     }
     let locked_domain = spec.locked && !cur_locked;
     if locked_domain && !admit_domain_lock() {
-        azos_drv_sys::kwarn!("[MEM] exec REFUSED: its Domain's pages out could not come back for the locked row");
+        azos_records::kwarn!("[MEM] exec REFUSED: its Domain's pages out could not come back for the locked row");
         if row_change {
             crate::scheduler::row_release(spec.row);
         }
@@ -661,7 +658,7 @@ fn take_current_task_exec_ctx_slow() -> Option<ExecHandoff> {
 pub fn destroy_user_address_space(space: azos_mm::aspace::SpaceRef) {
     let holders = azos_mm::aspace::destroy(space);
     if holders != 0 {
-        azos_drv_sys::kerr!(
+        azos_records::kerr!(
             "[MM] page-table root {:#x} still live on hart mask {:#x}: teardown refused, address space leaked (refusals: {})",
             space.root(), holders,
             vmm::LIVE_ROOT_REFUSALS.load(core::sync::atomic::Ordering::Relaxed),
@@ -913,7 +910,7 @@ fn load_elf_into(
         let elf_bounds::Segment { flags: p_flags, offset: p_offset, vaddr: p_vaddr, filesz: p_filesz, range } = match seg {
             Ok(s) => s,
             Err(elf_bounds::WalkReject::Abi(r)) => {
-                azos_drv_sys::kwarn!("[EXEC] image REFUSED: {} (this kernel serves ABI {})", r, azos_abi::ABI);
+                azos_records::kwarn!("[EXEC] image REFUSED: {} (this kernel serves ABI {})", r, azos_abi::ABI);
                 *abi = Some(r);
                 return None;
             }
@@ -1091,7 +1088,7 @@ fn load_elf_into(
             // The ceiling is the build's (Kconfig USER_STACK_MAX_KB): an image
             // that needs more is built for another configuration, and a
             // smaller stack than it asked for would be a fault at run time.
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[LOAD] REFUSED: the image asks for a {} KiB stack, the build allows {} KiB (USER_STACK_MAX_KB)",
                 bytes / 1024, USER_STACK_MAX / 1024,
             );
@@ -1171,7 +1168,7 @@ fn finish_user_space(user_pt: usize, e_entry: u64, brk_va: usize, mut frames: u3
     // the copy also keeps the teardown above valid — it must never see a page
     // table holding pointers into the kernel's own tables.
     if let Some((vpn2, vpn1)) = vmm::kernel_entry_collision(user_pt) {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[EXEC] refused: image occupies kernel slot VPN2={} VPN1={}",
             vpn2, vpn1,
         );
@@ -1575,7 +1572,7 @@ fn kernel_ctx_refuse(addr: usize, len: usize, op: &'static str) -> bool {
     // percpu-hint: the cpu in the refusal log line is display only
     // Not from inside a critical section: the console lock is not ours to take there.
     if n < KERNEL_CTX_REFUSALS_LOGGED && !azos_sync::preempt::disabled() {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[COPYOUT] {} refused: user-range VA {:#x}+{} from a task with no user page table \
              (cpu {}, tid {} \"{}\", proc {}, satp {:#x}, kernel root {:#x}, user_pt now {:#x})",
             op, addr, len,
@@ -2082,7 +2079,7 @@ fn fork_refusal_site_name(site: ForkRefusalSite) -> &'static str {
 /// Prints a ONE-SHOT `[FORK]` line the first time a given site is EVER hit
 /// (the 0 -> 1 transition), so the next real occurrence names itself in the
 /// serial log without a `kprintln!` on every fork failure. This is the
-/// both-ISA reader: `kprintln!` via `azos_drv_sys` builds for riscv64
+/// both-ISA reader: `kprintln!` via `azos_records` builds for riscv64
 /// and aarch64 alike, unlike `kernel/src/entry/riscv64/irq.rs`'s periodic census dump,
 /// which is riscv64-only and `ipc-census`-gated (see that file's own
 /// `#[cfg(target_arch = "riscv64")]` note on `dump_sched_counters`). The
@@ -2095,7 +2092,7 @@ fn note_fork_refusal(site: ForkRefusalSite) -> i64 {
     let prev = c.load(core::sync::atomic::Ordering::Relaxed);
     c.store(prev.saturating_add(1), core::sync::atomic::Ordering::Relaxed);
     if prev == 0 {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[FORK] refusal site first hit: {}",
             fork_refusal_site_name(site),
         );
@@ -2113,7 +2110,7 @@ const CLONE_INVARIANT_WARNINGS: u32 = 4;
 pub fn note_clone_invariant() {
     let seen = FORK_REFUSAL_COUNTS[ForkRefusalSite::CloneInvariant as usize].load(core::sync::atomic::Ordering::Relaxed);
     if seen < CLONE_INVARIANT_WARNINGS {
-        azos_drv_sys::kwarn!("[FORK] refused: the parent's records and leaves disagree");
+        azos_records::kwarn!("[FORK] refused: the parent's records and leaves disagree");
     }
     note_fork_refusal(ForkRefusalSite::CloneInvariant);
 }
@@ -2241,7 +2238,7 @@ fn fork_hooked_inner(
     // fork is recoverable where a child with no CLINT is not.
     let t_ph = crate::prof::t();
     if let Some((vpn2, vpn1)) = vmm::kernel_entry_collision(child_pt) {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[FORK] refused: child occupies kernel slot VPN2={} VPN1={}",
             vpn2, vpn1,
         );
@@ -2289,7 +2286,7 @@ fn fork_hooked_inner(
     if !crate::scheduler::row_claim_for_fork(parent_row) {
         let live = crate::scheduler::row_live(parent_row);
         let n = crate::scheduler::note_mm_instance_refusal();
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[MEM] fork REFUSED: its row already has {} of {} live instance(s) (instance refusals: {})",
             live, crate::scheduler::row_cap(parent_row), n,
         );
@@ -2584,8 +2581,8 @@ pub(crate) fn fork_child_entry(_arg: usize) {
     // identity-checked publish is guaranteed to reach us. Yielding keeps the
     // hart available to other work in the meantime.
     let t_entry = crate::prof::t();
-    let started = azos_drv_sys::timebase::now();
-    let diag_after = azos_drv_sys::timebase::TIMER_FREQ * FORK_CTX_WAIT_DIAG_MS / 1000;
+    let started = azos_time::now();
+    let diag_after = azos_time::TIMER_FREQ * FORK_CTX_WAIT_DIAG_MS / 1000;
     let mut said = false;
     loop {
         if let Some((entry, _user_sp, satp, regs)) =
@@ -2597,8 +2594,8 @@ pub(crate) fn fork_child_entry(_arg: usize) {
             // Yields, so the rest of the machine runs on.
             #[cfg(feature = "threads-late-start-canary")]
             if crate::domain_shared(crate::current_task_tid()) {
-                let late = azos_drv_sys::timebase::TIMER_FREQ / 10;
-                while azos_drv_sys::timebase::now().wrapping_sub(started) < late {
+                let late = azos_time::TIMER_FREQ / 10;
+                while azos_time::now().wrapping_sub(started) < late {
                     crate::task_yield();
                 }
             }
@@ -2618,9 +2615,9 @@ pub(crate) fn fork_child_entry(_arg: usize) {
             // independent source is how the two quietly drift apart.
             unsafe { sret_to_user_forked(entry as usize, satp as usize, &regs); }
         }
-        if !said && azos_drv_sys::timebase::now().wrapping_sub(started) > diag_after {
+        if !said && azos_time::now().wrapping_sub(started) > diag_after {
             said = true;
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[FORK] child tid {} still waiting for fork ctx after {} ms (parent hart stalled?)",
                 crate::current_task_tid(), FORK_CTX_WAIT_DIAG_MS,
             );
@@ -2686,11 +2683,11 @@ pub(crate) fn map_vdso(space: azos_mm::aspace::SpaceRef) -> u32 {
     let built = crate::scheduler::take_current_pt_build();
     if mapped && vmm::translate(root, va) == Some(vdso_phys) {
         if cfg!(feature = "spawn-log") {
-            azos_drv_sys::kprintln!("[VDSO] mapped: user VA {:#x} -> PA {:#x} (readback OK)", va, vdso_phys);
+            azos_records::kprintln!("[VDSO] mapped: user VA {:#x} -> PA {:#x} (readback OK)", va, vdso_phys);
         }
         return built;
     }
-    azos_drv_sys::kwarn!(
+    azos_records::kwarn!(
         "[VDSO] not mapped at user VA {:#x} (record {:?}, readback {:?}) -- falling back to the ecall path",
         va, recorded, vmm::translate(root, va),
     );
@@ -2805,7 +2802,7 @@ fn report_locked_arena(user_pt: usize, row: u16, va: usize, bytes: usize) {
     let walk_ok = [0, bytes / 2 + PAGE_SIZE + 8, bytes - 8]
         .iter()
         .all(|&k| vmm::translate_user(user_pt, va + k, true) == Some(pa + k));
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[HUGE] row {} region {:#x}+{} MiB at pa {:#x}: {} of {} 2 MiB slots are level-1 leaves, {} page-mapped, {} unmapped; user walk {}",
         row.saturating_sub(1), va, bytes >> 20, pa, leaves, bytes / vmm::MEGA_SIZE, paged, other,
         if walk_ok { "ok" } else { "MISMATCH" },

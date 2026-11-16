@@ -238,8 +238,8 @@ fn remote(cpu: usize, write: bool, msr: u32, value: u64) -> Option<u64> {
         CALL.state.store(FREE, Ordering::Release);
         return None;
     }
-    let end = azos_drv_sys::timebase::now()
-        .saturating_add(CALL_TIMEOUT_US * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000);
+    let end = azos_time::now()
+        .saturating_add(CALL_TIMEOUT_US * azos_time::TIMER_FREQ / 1_000_000);
     loop {
         match phase(CALL.state.load(Ordering::Acquire)) {
             DONE => {
@@ -249,7 +249,7 @@ fn remote(cpu: usize, write: bool, msr: u32, value: u64) -> Option<u64> {
             }
             // Past the deadline, withdraw a request nobody took. One that is
             // being run is waited for: it is on its way out.
-            POSTED if azos_drv_sys::timebase::now() >= end => {
+            POSTED if azos_time::now() >= end => {
                 if CALL.state.compare_exchange(word(POSTED, cpu), FREE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                     return None;
                 }

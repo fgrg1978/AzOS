@@ -93,7 +93,7 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
     #[cfg(feature = "use-robot")]
     kprintln!("========================================");
     #[cfg(feature = "use-robot")]
-    kprintln!(" Phase E1: Scheduler {} Hz", azos_drv_sys::timebase::sched_hz_get());
+    kprintln!(" Phase E1: Scheduler {} Hz", azos_time::sched_hz_get());
     #[cfg(feature = "use-robot")]
     kprintln!(" Phase E2: IMU driver (MPU-6050)");
     #[cfg(feature = "use-robot")]

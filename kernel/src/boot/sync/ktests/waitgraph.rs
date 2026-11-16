@@ -259,7 +259,7 @@ azos_ktest::ktest_late! {
             while !ok(idx) {
                 tries += 1;
                 if tries > 3 {
-                    azos_drv_sys::kprintln!(
+                    azos_records::kprintln!(
                         "[KTEST] quiet key of slot {} is {:#x}, its base attribute's is {:#x}",
                         idx, azos_sched::classes::quiet_key(idx),
                         pi.base_attr(idx as TaskId).quiet_key());

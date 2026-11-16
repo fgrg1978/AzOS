@@ -135,7 +135,7 @@ unsafe fn tree(cpu: usize) -> &'static mut Tree {
 }
 
 /// The fair slice in timer counts (`FAIR_SLICE_US`).
-const SLICE: u64 = azos_drv_sys::timebase::TIMER_FREQ * azos_limits::FAIR_SLICE_US / 1_000_000;
+const SLICE: u64 = azos_time::TIMER_FREQ * azos_limits::FAIR_SLICE_US / 1_000_000;
 
 /// Is priority `prio` a fair level? The band is below, idle is above.
 #[inline(always)]
@@ -150,13 +150,13 @@ fn prio_of(idx: usize) -> u32 {
 
 #[inline(always)]
 fn now() -> u64 {
-    azos_drv_sys::timebase::now() | 1
+    azos_time::now() | 1
 }
 
 /// The scheduler tick in timer counts: the floor of the lag limit.
 #[inline]
 fn tick_len() -> u64 {
-    azos_drv_sys::timebase::TIMER_FREQ / azos_drv_sys::timebase::sched_hz_get().max(1)
+    azos_time::TIMER_FREQ / azos_time::sched_hz_get().max(1)
 }
 
 /// The `qos_id` hook: a weight and slice (timer counts) the QoS class of
@@ -530,7 +530,7 @@ static TREE_RECOVERED: AtomicU32 = AtomicU32::new(0);
 #[inline(never)]
 fn tree_refusal(cpu: usize, idx: usize) {
     TREE_REFUSED.fetch_add(1, Relaxed);
-    azos_drv_sys::kerr!("[SCHED] WARNING: cpu{} refused a node held elsewhere, slot {}", cpu, idx);
+    azos_records::kerr!("[SCHED] WARNING: cpu{} refused a node held elsewhere, slot {}", cpu, idx);
 }
 
 /// The fair trees' disagreements with the lists, since boot.
@@ -645,7 +645,7 @@ pub fn balance_cpu_moves(cpu: usize) -> (u32, u32) {
 /// The push interval and the failed-pull retry in timer counts.
 #[inline]
 fn balance_interval() -> u64 {
-    azos_drv_sys::timebase::TIMER_FREQ * azos_limits::SCHED_BALANCE_INTERVAL_MS as u64 / 1000
+    azos_time::TIMER_FREQ * azos_limits::SCHED_BALANCE_INTERVAL_MS as u64 / 1000
 }
 
 /// The CPUs of `[sched] isolcpus`: kept for isolated real-time rows, so fair

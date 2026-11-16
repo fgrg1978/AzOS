@@ -208,27 +208,27 @@ pub(crate) fn attach_rp1<C: azos_pci::ConfigSpace>(
 ) -> Result<(), ()> {
     use azos_pci::rp1;
     let bars = azos_drv_virtio::virtio::pci::msix_selftest::map_bars(cfg, f, window).map_err(|e| {
-        azos_drv_sys::kwarn!("[RP1] {}: BARs not mapped: {:?}", f.bdf, e);
+        azos_records::kwarn!("[RP1] {}: BARs not mapped: {:?}", f.bdf, e);
     })?;
     let base = bars[rp1::PERIPHERAL_BAR];
     let len = f.bars[..f.bar_count].iter().flatten()
         .find(|b| b.index as usize == rp1::PERIPHERAL_BAR).map_or(0, |b| b.size as usize);
     if base == 0 || len < 4 {
-        azos_drv_sys::kwarn!("[RP1] {}: BAR {} is not a memory window", f.bdf, rp1::PERIPHERAL_BAR);
+        azos_records::kwarn!("[RP1] {}: BAR {} is not a memory window", f.bdf, rp1::PERIPHERAL_BAR);
         return Err(());
     }
     // SAFETY: BAR 1 was just assigned and mapped as device memory
     // (`map_bars`), and the word is inside it.
     let id = unsafe { azos_arch_api::mmio::read32(base + rp1::SYSINFO_CHIP_ID) };
     if id != rp1::CHIP_ID {
-        azos_drv_sys::kwarn!("[RP1] {}: chip id {:#x}, not the RP1's {:#x}: not used", f.bdf, id, rp1::CHIP_ID);
+        azos_records::kwarn!("[RP1] {}: chip id {:#x}, not the RP1's {:#x}: not used", f.bdf, id, rp1::CHIP_ID);
         return Err(());
     }
     crate::kprintln!("[RP1] {}: chip id {:#x}, peripherals at {:#x} (+{:#x})", f.bdf, id, base, len);
     for b in &rp1::BLOCKS {
         match rp1::block_at(base, len, b) {
             Some(at) => crate::kprintln!("[RP1]   {} at {:#x} (+{:#x}), no driver yet", b.name, at, b.size),
-            None => azos_drv_sys::kwarn!("[RP1]   {} past the end of BAR {}", b.name, rp1::PERIPHERAL_BAR),
+            None => azos_records::kwarn!("[RP1]   {} past the end of BAR {}", b.name, rp1::PERIPHERAL_BAR),
         }
     }
     Ok(())
@@ -310,9 +310,9 @@ mod soc {
         fn delay_us(&self, us: u32) {
             // The bring-up runs before the scheduler: a busy wait on the
             // timebase.
-            let ticks = azos_drv_sys::timebase::TIMER_FREQ.saturating_mul(us as u64) / 1_000_000;
-            let end = azos_drv_sys::timebase::now().saturating_add(ticks);
-            while azos_drv_sys::timebase::now() < end {
+            let ticks = azos_time::TIMER_FREQ.saturating_mul(us as u64) / 1_000_000;
+            let end = azos_time::now().saturating_add(ticks);
+            while azos_time::now() < end {
                 core::hint::spin_loop();
             }
         }
@@ -480,11 +480,11 @@ mod soc {
         let d = match read {
             Some(Ok(d)) => d,
             Some(Err(why)) => {
-                azos_drv_sys::kwarn!("[PCI] {}: {}: no enumeration", name, why);
+                azos_records::kwarn!("[PCI] {}: {}: no enumeration", name, why);
                 return None;
             }
             None => {
-                azos_drv_sys::kwarn!("[PCI] {}: the SoC frameworks have no device tree: no enumeration", name);
+                azos_records::kwarn!("[PCI] {}: the SoC frameworks have no device tree: no enumeration", name);
                 return None;
             }
         };
@@ -495,7 +495,7 @@ mod soc {
                 "[PCI] {} at {:#x}: soc bind domains={} clocks={} resets={} pins={} unmodelled={} (left as the firmware set them)",
                 name, d.apb.0, a.domains, a.clocks, a.resets, a.pins, a.unmodelled),
             Err(e) => {
-                azos_drv_sys::kwarn!("[PCI] {} at {:#x}: resources refused: {:?}: no enumeration", name, d.apb.0, e);
+                azos_records::kwarn!("[PCI] {} at {:#x}: resources refused: {:?}: no enumeration", name, d.apb.0, e);
                 return None;
             }
         }
@@ -503,7 +503,7 @@ mod soc {
         match bring_up(&d) {
             Ok(h) => Some(h),
             Err(why) => {
-                azos_drv_sys::kwarn!("[PCI] {} at {:#x}: {}: no enumeration", name, d.apb.0, why);
+                azos_records::kwarn!("[PCI] {} at {:#x}: {}: no enumeration", name, d.apb.0, why);
                 let _ = socfw::unbind(d.node);
                 None
             }
@@ -583,7 +583,7 @@ mod soc {
                 return Err("link down");
             }
             Err(e) => {
-                azos_drv_sys::kwarn!("[PCI] {} at {:#x}: init refused: {:?}", name, d.apb.0, e);
+                azos_records::kwarn!("[PCI] {} at {:#x}: init refused: {:?}", name, d.apb.0, e);
                 return Err("controller init refused");
             }
         };
@@ -760,7 +760,7 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
     >(&mut cfg, &mut |bus| buses.map(bus));
     kprintln!("[PCI] bus 0 enumeration: {} function(s) found", pci_n);
     if dropped != 0 {
-        azos_drv_sys::kwarn!("[PCI] dropped {} function(s) past PCI_MAX_FUNCTIONS ({}): no driver sees them",
+        azos_records::kwarn!("[PCI] dropped {} function(s) past PCI_MAX_FUNCTIONS ({}): no driver sees them",
                              dropped, azos_limits::PCI_MAX_FUNCTIONS);
     }
     let behind = funcs[..pci_n].iter().flatten().filter(|f| f.bdf.bus != 0).count();
@@ -820,11 +820,11 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
                     kprintln!("[PCI] msix {} vec0 id={} count={} vec1 id={} count={}",
                         net.bdf, r.ids[0], r.counts[0], r.ids[1], r.counts[1]);
                     if r.counts[1] == 0 {
-                        azos_drv_sys::kerr!("[PCI] msix {} delivery FAILED: used={} but vec1 count=0",
+                        azos_records::kerr!("[PCI] msix {} delivery FAILED: used={} but vec1 count=0",
                             net.bdf, r.used);
                     }
                 }
-                Err(e) => azos_drv_sys::kerr!("[PCI] msix {} selftest error: {:?}", net.bdf, e),
+                Err(e) => azos_records::kerr!("[PCI] msix {} selftest error: {:?}", net.bdf, e),
             }
         }
     }
@@ -856,11 +856,11 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
                     kprintln!("[PCI] msix {} vec0 event={} lpis={} vec1 event={} lpis={}",
                         net.bdf, r.ids[0], r.counts[0], r.ids[1], r.counts[1]);
                     if r.counts[1] == 0 {
-                        azos_drv_sys::kerr!("[PCI] msix {} delivery FAILED: used={} but vec1 lpis=0",
+                        azos_records::kerr!("[PCI] msix {} delivery FAILED: used={} but vec1 lpis=0",
                             net.bdf, r.used);
                     }
                 }
-                Err(e) => azos_drv_sys::kerr!("[PCI] msix {} selftest error: {:?}", net.bdf, e),
+                Err(e) => azos_records::kerr!("[PCI] msix {} selftest error: {:?}", net.bdf, e),
             }
         }
     }
@@ -881,11 +881,11 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize) {
                 kprintln!("[PCI] msix {} vec0 vector={} count={} vec1 vector={} count={}",
                     net.bdf, r.ids[0], r.counts[0], r.ids[1], r.counts[1]);
                 if r.counts[1] == 0 {
-                    azos_drv_sys::kerr!("[PCI] msix {} delivery FAILED: used={} but vec1 count=0",
+                    azos_records::kerr!("[PCI] msix {} delivery FAILED: used={} but vec1 count=0",
                         net.bdf, r.used);
                 }
             }
-            Err(e) => azos_drv_sys::kerr!("[PCI] msix {} selftest error: {:?}", net.bdf, e),
+            Err(e) => azos_records::kerr!("[PCI] msix {} selftest error: {:?}", net.bdf, e),
         }
     }
 

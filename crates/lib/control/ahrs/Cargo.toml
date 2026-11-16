@@ -10,4 +10,5 @@ azos_channel = { workspace = true }
 azos_imu     = { workspace = true }
 azos_baro    = { workspace = true }
 azos_gps     = { workspace = true }
-azos_drv_sys = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }

@@ -28,7 +28,7 @@ fn sleep_precheck(deadline: u64) -> Option<bool> {
     {
         return Some(false);
     }
-    if azos_drv_sys::timebase::now() >= deadline {
+    if azos_time::now() >= deadline {
         return Some(true);
     }
     None

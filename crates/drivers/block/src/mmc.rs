@@ -329,11 +329,11 @@ fn io_rmb() {
 }
 
 fn now() -> u64 {
-    azos_drv_sys::timebase::now()
+    azos_time::now()
 }
 
 fn deadline_after_us(us: u64) -> u64 {
-    now().saturating_add(us.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000)
+    now().saturating_add(us.saturating_mul(azos_time::TIMER_FREQ) / 1_000_000)
 }
 
 /// A polled pause: on the paths that use it there is nothing to sleep on.
@@ -442,7 +442,7 @@ fn sleep_for_event<R: Mmio>(r: &R, idx: usize, deadline: u64) -> bool {
         },
         || {
             let slice = azos_limits::VIRTIO_BLK_IRQ_SLICE_US as u64
-                * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000;
+                * azos_time::TIMER_FREQ / 1_000_000;
             let until = deadline.min(now().saturating_add(slice.max(1)));
             slept = (h.block_until)(until);
             if slept {
@@ -465,7 +465,7 @@ fn wait_events<R: Mmio>(r: &R, idx: usize, want: u32, timeout_us: u64) -> Result
         let ev = EVENTS[idx].load(Ordering::Acquire);
         if ev & INT_ERR_MASK != 0 {
             let adma = if ev & INT_ADMA_ERROR != 0 { r.read32(SDHCI_ADMA_ERROR) } else { 0 };
-            azos_drv_sys::kerr!("[MMC] slot {}: error interrupt {:#010x} (ADMA error {:#x}) waiting for {:#x}",
+            azos_records::kerr!("[MMC] slot {}: error interrupt {:#010x} (ADMA error {:#x}) waiting for {:#x}",
                 idx, ev & INT_ERR_MASK, adma, want);
             recover(r, idx);
             return Err(());
@@ -475,7 +475,7 @@ fn wait_events<R: Mmio>(r: &R, idx: usize, want: u32, timeout_us: u64) -> Result
             return Ok(());
         }
         if now() >= deadline {
-            azos_drv_sys::kerr!("[MMC] slot {}: timeout waiting for {:#x} ({} us)", idx, want, timeout_us);
+            azos_records::kerr!("[MMC] slot {}: timeout waiting for {:#x} ({} us)", idx, want, timeout_us);
             recover(r, idx);
             return Err(());
         }
@@ -492,7 +492,7 @@ fn recover<R: Mmio>(r: &R, idx: usize) {
     r.write8(SDHCI_SW_RESET, RESET_CMD | RESET_DAT);
     let done = (0..200_000u32).any(|_| r.read8(SDHCI_SW_RESET) & (RESET_CMD | RESET_DAT) == 0);
     if !done && !cfg!(feature = "mmc-reset-unchecked-canary") {
-        azos_drv_sys::kerr!("[MMC] slot {}: the command/data line reset never completed: slot disabled", idx);
+        azos_records::kerr!("[MMC] slot {}: the command/data line reset never completed: slot disabled", idx);
         WEDGED[idx].store(true, Ordering::Release);
     }
     clear_events(r, idx);
@@ -678,7 +678,7 @@ fn mmc_set_clock<R: Mmio>(r: &R, idx: usize, target_hz: u32) -> bool {
         // No 50 MHz guess: the divider would be wrong and so would every clock.
         _ if cfg!(feature = "mmc-base-clock-default-canary") => 50_000_000,
         _ => {
-            azos_drv_sys::kerr!("[MMC] slot {}: no base clock (CAPABILITIES say 0 and the platform gave none)", idx);
+            azos_records::kerr!("[MMC] slot {}: no base clock (CAPABILITIES say 0 and the platform gave none)", idx);
             return false;
         }
     };
@@ -830,7 +830,7 @@ fn xfer_chunk<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>, write: bool, addr: u3
         if r1 & R1_ERRORS != 0 && !cfg!(feature = "mmc-status-unchecked-canary") {
             // The card refused it: no data follows, and the wait for the end of
             // the transfer would be the 4 s data timeout.
-            azos_drv_sys::kerr!("[MMC] slot {}: CMD{} refused, status {:#010x} (error bits {:#010x})",
+            azos_records::kerr!("[MMC] slot {}: CMD{} refused, status {:#010x} (error bits {:#010x})",
                 idx, cmd, r1, r1 & R1_ERRORS);
             recover(r, idx);
             return Err(());
@@ -950,11 +950,11 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
 
     // The data path is ADMA2: a host without it cannot run this driver.
     if r.read32(SDHCI_CAPABILITIES) & CAP_ADMA2 == 0 {
-        azos_drv_sys::kerr!("[MMC] slot {}: controller does not advertise ADMA2", idx);
+        azos_records::kerr!("[MMC] slot {}: controller does not advertise ADMA2", idx);
         return false;
     }
     if !dma_prepare(idx) {
-        azos_drv_sys::kerr!("[MMC] slot {}: no DMA-reachable memory for the ADMA2 table", idx);
+        azos_records::kerr!("[MMC] slot {}: no DMA-reachable memory for the ADMA2 table", idx);
         return false;
     }
 
@@ -963,7 +963,7 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
 
     // ── 3. SD clock at 400 kHz (card identification frequency) ───────────────
     if !mmc_set_clock(r, idx, 400_000) {
-        azos_drv_sys::kerr!("[MMC] slot {}: clock setup failed", idx);
+        azos_records::kerr!("[MMC] slot {}: clock setup failed", idx);
         return false;
     }
 
@@ -976,7 +976,7 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
 
     // ── 5. Card presence ──────────────────────────────────────────────────────
     if r.read32(SDHCI_PRESENT_STATE) & STATE_CARD_PRESENT == 0 {
-        azos_drv_sys::kprintln!("[MMC] slot {}: no card present", idx);
+        azos_records::kprintln!("[MMC] slot {}: no card present", idx);
         return false;
     }
 
@@ -1004,7 +1004,7 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
         let prefix = send_cmd(r, idx, CMD_APP_CMD, 0, RESP_R1); // CMD55 prefix
         let op = send_cmd(r, idx, ACMD_SD_SEND_OP, acmd41_arg, RESP_R3);
         if checked && (prefix.is_none() || op.is_none()) {
-            azos_drv_sys::kerr!("[MMC] slot {}: ACMD41: the controller did not complete a command", idx);
+            azos_records::kerr!("[MMC] slot {}: ACMD41: the controller did not complete a command", idx);
             return false;
         }
         if let Some(resp) = op {
@@ -1016,14 +1016,14 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
         pause_us(POWER_UP_POLL_GAP_US);
     }
     if ocr >> 31 == 0 {
-        azos_drv_sys::kerr!("[MMC] slot {}: ACMD41 timeout (OCR={:#x})", idx, ocr);
+        azos_records::kerr!("[MMC] slot {}: ACMD41 timeout (OCR={:#x})", idx, ocr);
         return false;
     }
     let is_sdhc = (ocr >> 30) & 1 != 0; // CCS bit: 1 = SDHC/SDXC block-addressed
 
     // ── 9. CMD2 — ALL_SEND_CID ────────────────────────────────────────────────
     if send_cmd(r, idx, CMD_ALL_SEND_CID, 0, RESP_R2).is_none() && checked {
-        azos_drv_sys::kerr!("[MMC] slot {}: CMD2 (CID) failed", idx);
+        azos_records::kerr!("[MMC] slot {}: CMD2 (CID) failed", idx);
         return false;
     }
 
@@ -1031,7 +1031,7 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
     let rca = match send_cmd(r, idx, CMD_SEND_RCA, 0, RESP_R6) {
         Some(resp) => resp[0] >> 16,
         None => {
-            azos_drv_sys::kerr!("[MMC] slot {}: CMD3 (RCA) failed", idx);
+            azos_records::kerr!("[MMC] slot {}: CMD3 (RCA) failed", idx);
             return false;
         }
     };
@@ -1041,11 +1041,11 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
         if is_sdhc { 0x100_0000 } else { 0x40_0000 }
     } else {
         let Some(csd) = send_cmd(r, idx, CMD_SEND_CSD, rca << 16, RESP_R2) else {
-            azos_drv_sys::kerr!("[MMC] slot {}: CMD9 (CSD) failed", idx);
+            azos_records::kerr!("[MMC] slot {}: CMD9 (CSD) failed", idx);
             return false;
         };
         let Some(sectors) = csd_sectors(&csd_from_sdhci(&csd)) else {
-            azos_drv_sys::kerr!("[MMC] slot {}: CSD {:08x}{:08x}{:08x}{:08x}: structure not supported", idx, csd[3], csd[2], csd[1], csd[0]);
+            azos_records::kerr!("[MMC] slot {}: CSD {:08x}{:08x}{:08x}{:08x}: structure not supported", idx, csd[3], csd[2], csd[1], csd[0]);
             return false;
         };
         sectors
@@ -1053,13 +1053,13 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
 
     // ── 12. CMD7 — SELECT card (tran state); R1b: done when DAT0 is released ─
     if send_cmd(r, idx, CMD_SELECT, rca << 16, RESP_R1B).is_none() {
-        azos_drv_sys::kerr!("[MMC] slot {}: CMD7 (select) failed", idx);
+        azos_records::kerr!("[MMC] slot {}: CMD7 (select) failed", idx);
         return false;
     }
 
     // ── 13. CMD16 — SET_BLOCKLEN 512 B (SDSC only; SDHC ignores it) ──────────
     if !is_sdhc && send_cmd(r, idx, CMD_SET_BLOCKLEN, 512, RESP_R1).is_none() && checked {
-        azos_drv_sys::kerr!("[MMC] slot {}: CMD16 failed", idx);
+        azos_records::kerr!("[MMC] slot {}: CMD16 failed", idx);
         return false;
     }
 
@@ -1067,14 +1067,14 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
     let acmd6 = send_cmd(r, idx, CMD_APP_CMD, rca << 16, RESP_R1)
         .and_then(|_| send_cmd(r, idx, ACMD_SET_BUS_WIDTH, 2, RESP_R1)); // 2 = 4-bit
     if acmd6.is_none() && checked {
-        azos_drv_sys::kerr!("[MMC] slot {}: ACMD6 (bus width) failed", idx);
+        azos_records::kerr!("[MMC] slot {}: ACMD6 (bus width) failed", idx);
         return false;
     }
     r.write8(SDHCI_HOST_CONTROL, HC_4BIT_BUS | HC_DMA_ADMA2_32);
 
     // ── 15. Raise clock to 25 MHz (data transfer frequency) ──────────────────
     if !mmc_set_clock(r, idx, 25_000_000) && checked {
-        azos_drv_sys::kerr!("[MMC] slot {}: data clock setup failed", idx);
+        azos_records::kerr!("[MMC] slot {}: data clock setup failed", idx);
         return false;
     }
 
@@ -1086,7 +1086,7 @@ pub fn init_on<R: Mmio>(r: &R, slot: MmcSlot) -> bool {
     WRITE_FAULT[idx].store(false, Ordering::Release);
     WEDGED[idx].store(false, Ordering::Release);
 
-    azos_drv_sys::kprintln!("[MMC] slot {}: {} card ready  RCA={:#06x}  ~{} MiB",
+    azos_records::kprintln!("[MMC] slot {}: {} card ready  RCA={:#06x}  ~{} MiB",
         idx,
         if is_sdhc { "SDHC" } else { "SDSC" },
         rca,
@@ -1131,7 +1131,7 @@ pub fn read_on<R: Mmio>(r: &R, slot: MmcSlot, lba: u64, count: u32, buf: &mut [u
     if !usable(idx) { return Err(()); }
 
     if !in_range(&st, lba, count) {
-        azos_drv_sys::kerr!("[MMC] slot {}: read of {} sectors at {} is past the card's {} sectors", idx, count, lba, st.capacity);
+        azos_records::kerr!("[MMC] slot {}: read of {} sectors at {} is past the card's {} sectors", idx, count, lba, st.capacity);
         return Err(());
     }
     let mut done = 0u32;
@@ -1142,7 +1142,7 @@ pub fn read_on<R: Mmio>(r: &R, slot: MmcSlot, lba: u64, count: u32, buf: &mut [u
         // An error the card reported while it sent the data (an uncorrectable
         // block) is the read's: the data is not to be trusted.
         if r1 & R1_ERRORS != 0 && !cfg!(feature = "mmc-status-unchecked-canary") {
-            azos_drv_sys::kerr!("[MMC] slot {}: read lba {} status {:#010x} (error bits {:#010x})",
+            azos_records::kerr!("[MMC] slot {}: read lba {} status {:#010x} (error bits {:#010x})",
                 idx, lba + done as u64, r1, r1 & R1_ERRORS);
             return Err(());
         }
@@ -1179,7 +1179,7 @@ fn write_chunks<R: Mmio>(r: &R, slot: MmcSlot, turn: &Turn<'_>, lba: u64, count:
     if !usable(idx) { return Err(()); }
 
     if !in_range(&st, lba, count) {
-        azos_drv_sys::kerr!("[MMC] slot {}: write of {} sectors at {} is past the card's {} sectors", idx, count, lba, st.capacity);
+        azos_records::kerr!("[MMC] slot {}: write of {} sectors at {} is past the card's {} sectors", idx, count, lba, st.capacity);
         return Err(());
     }
     let mut done = 0u32;
@@ -1192,7 +1192,7 @@ fn write_chunks<R: Mmio>(r: &R, slot: MmcSlot, turn: &Turn<'_>, lba: u64, count:
         // abandoning it mid-way would leave DAT inhibit set for the next
         // command); the card's verdict decides the request.
         if r1 & R1_ERRORS != 0 {
-            azos_drv_sys::kerr!("[MMC] slot {}: write lba {} status {:#010x} (error bits {:#010x})",
+            azos_records::kerr!("[MMC] slot {}: write lba {} status {:#010x} (error bits {:#010x})",
                 idx, lba + done as u64, r1, r1 & R1_ERRORS);
             return Err(());
         }
@@ -1213,13 +1213,13 @@ fn wait_card_ready<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>, rca: u32, extra_
     let deadline = deadline_after_us(FLUSH_TIMEOUT_US);
     loop {
         let Some(resp) = send_cmd_on(r, idx, Some(turn), CMD_SEND_STATUS, rca << 16, RESP_R1) else {
-            azos_drv_sys::kprintln!("[MMC] slot {}: flush: CMD13 did not complete", idx);
+            azos_records::kprintln!("[MMC] slot {}: flush: CMD13 did not complete", idx);
             return Err(FlushError::Io);
         };
         let st = resp[0];
         FLUSH_STATUS_READS.fetch_add(1, Ordering::AcqRel);
         if st & (R1_ERRORS | extra_errors) != 0 {
-            azos_drv_sys::kerr!("[MMC] slot {}: flush: card status {:#010x} carries error bits {:#010x}",
+            azos_records::kerr!("[MMC] slot {}: flush: card status {:#010x} carries error bits {:#010x}",
                 idx, st, st & (R1_ERRORS | extra_errors));
             return Err(FlushError::Io);
         }
@@ -1228,13 +1228,13 @@ fn wait_card_ready<R: Mmio>(r: &R, idx: usize, turn: &Turn<'_>, rca: u32, extra_
             STATE_TRAN if st & R1_READY_FOR_DATA != 0 => return Ok(st),
             STATE_TRAN | STATE_PRG | STATE_RCV => {}
             _ => {
-                azos_drv_sys::kprintln!("[MMC] slot {}: flush: card in state {} (status {:#010x}), not tran",
+                azos_records::kprintln!("[MMC] slot {}: flush: card in state {} (status {:#010x}), not tran",
                     idx, state, st);
                 return Err(FlushError::Io);
             }
         }
         if now() >= deadline {
-            azos_drv_sys::kprintln!("[MMC] slot {}: flush: card still busy after {} us (last {:#010x})",
+            azos_records::kprintln!("[MMC] slot {}: flush: card still busy after {} us (last {:#010x})",
                 idx, FLUSH_TIMEOUT_US, st);
             return Err(FlushError::Io);
         }
@@ -1274,7 +1274,7 @@ pub fn flush_on<R: Mmio>(r: &R, slot: MmcSlot) -> Result<(), FlushError> {
     if !usable(idx) { return Err(FlushError::Io); }
     if cfg!(feature = "mmc-flush-canary") { return Ok(()); }
     if WRITE_FAULT[idx].swap(false, Ordering::AcqRel) {
-        azos_drv_sys::kerr!("[MMC] slot {}: flush: a write failed since the last flush", idx);
+        azos_records::kerr!("[MMC] slot {}: flush: a write failed since the last flush", idx);
         return Err(FlushError::Io);
     }
 
@@ -1286,11 +1286,11 @@ pub fn flush_on<R: Mmio>(r: &R, slot: MmcSlot) -> Result<(), FlushError> {
         // R1b: `send_cmd_on` returns once the card released DAT0, i.e. the
         // cache is written out.
         let Some(resp) = send_cmd_on(r, idx, Some(&turn), CMD_SWITCH, arg, RESP_R1B) else {
-            azos_drv_sys::kprintln!("[MMC] slot {}: flush: CMD6 FLUSH_CACHE did not complete", idx);
+            azos_records::kprintln!("[MMC] slot {}: flush: CMD6 FLUSH_CACHE did not complete", idx);
             return Err(FlushError::Io);
         };
         if resp[0] & (R1_ERRORS | R1_SWITCH_ERROR) != 0 {
-            azos_drv_sys::kprintln!("[MMC] slot {}: flush: CMD6 status {:#010x}", idx, resp[0]);
+            azos_records::kprintln!("[MMC] slot {}: flush: CMD6 status {:#010x}", idx, resp[0]);
             return Err(FlushError::Io);
         }
         status = wait_card_ready(r, idx, &turn, st.rca, R1_SWITCH_ERROR)?;

@@ -116,8 +116,7 @@ impl Cpu for Riscv64 {
     #[inline]
     fn now_ticks(&self) -> u64 {
         // `rdtime`, the unprivileged read of the `time` CSR. Same instruction
-        // `azos_drv_sys::timebase::now` issues — that module's name is
-        // historical, it does not touch the CLINT's MMIO for this.
+        // `azos_time::now` issues; it does not touch the CLINT's MMIO for this.
         //
         // Deliberately NOT a call into `azos_drv_*`: `arch` sits below
         // the driver crates, and an `arch -> drivers` edge to reach one

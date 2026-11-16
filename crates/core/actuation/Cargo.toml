@@ -226,7 +226,9 @@ azos_arch_api = { workspace = true }
 azos_common   = { workspace = true }
 azos_ext_api  = { workspace = true }
 azos_sync     = { workspace = true }
-azos_drv_sys  = { workspace = true }
+azos_time = { workspace = true }
+azos_console = { workspace = true }
+azos_wdt = { workspace = true }
 azos_sched    = { workspace = true }
 azos_ipc      = { workspace = true }
 azos_config   = { workspace = true }

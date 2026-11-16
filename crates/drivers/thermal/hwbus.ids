@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #
 # The ids this crate's native drivers answer to, for the hardware bus
-# (crates/drivers/hwbus; see crates/drivers/sys/hwbus.ids for the format).
+# (crates/drivers/hwbus; see crates/drivers/console/hwbus.ids for the format).
 #
 # JH7110 temperature sensor (`sfctemp@120e0000`). `boot`: the thermal
 # framework reads it from the kernel; ring 3 is never handed the window.

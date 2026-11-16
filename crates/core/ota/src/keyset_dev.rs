@@ -112,7 +112,7 @@ fn replay_both<T>(
     let out = with(m, &rule);
     if rule.passed_unprotected() {
         let why = if n == 0 { "KERN_R.SIG is missing" } else { "KERN_R.SIG names no key of the set" };
-        azos_drv_sys::kwarn!("[KEYS] no recovery signature to protect ({}): a record that retires a key was applied unchecked", why);
+        azos_records::kwarn!("[KEYS] no recovery signature to protect ({}): a record that retires a key was applied unchecked", why);
     }
     out
 }
@@ -175,7 +175,7 @@ pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Judged)) -> Outcome {
         let (epoch, seq) = trust::floors_to_hold(&set);
         let (held_epoch, held_seq) = crate::slots::ota_raise_key_floors(epoch, set.floor_of(Role::Module), seq);
         if held_epoch < epoch || held_seq < seq {
-            azos_drv_sys::kwarn!("[KEYS] BOOTMETA's key floors were not raised to {}/{}: the chain holds them", epoch, seq);
+            azos_records::kwarn!("[KEYS] BOOTMETA's key floors were not raised to {}/{}: the chain holds them", epoch, seq);
         }
     }
     o.floor = if o.result.is_ok() { set.floor() } else { o.floor };

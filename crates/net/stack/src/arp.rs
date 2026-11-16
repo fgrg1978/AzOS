@@ -728,7 +728,7 @@ fn send_reply(our_mac: &[u8; 6], our_ip: &[u8; 4], dst_mac: &[u8; 6], dst_ip: &[
 
 /// Print the ARP caches, one block per interface that has entries.
 pub fn dump() {
-    azos_drv_sys::kconsoleln!("[ARP] Cache:");
+    azos_records::kconsoleln!("[ARP] Cache:");
     for (n, t) in ARP_TABLES.iter().enumerate() {
         let t = t.lock();
         for i in 0..ARP_CACHE_SIZE {
@@ -736,7 +736,7 @@ pub fn dump() {
                 let ip  = &t.entries[i].ip;
                 let mac = &t.entries[i].mac;
                 let name = ip::iface_name(n as IfIndex + 1);
-                azos_drv_sys::kconsoleln!(
+                azos_records::kconsoleln!(
                     "[ARP]   {}{}  {}.{}.{}.{} -> {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                     core::str::from_utf8(&name[..3]).unwrap_or("?"), name[3] as char,
                     ip[0], ip[1], ip[2], ip[3],

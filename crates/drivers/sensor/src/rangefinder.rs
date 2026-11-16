@@ -3,7 +3,7 @@
 /// Rangefinder drivers — ultrasonic (HC-SR04) and ToF (VL53L0X).
 ///
 /// Phase M1: proximity sensors for obstacle avoidance.
-/// Under QEMU (`azos_drv_sys::ON_QEMU`), returns simulated distances.
+/// Under QEMU (`azos_drv_base::ON_QEMU`), returns simulated distances.
 /// There is no driver for the real sensors yet (ultrasonic: GPIO trigger +
 /// echo pulse timing; ToF: I2C VL53L0X), so on a real board `us_init` and
 /// `tof_init` refuse, with a `Rule::Rangefinder` record, and the sensors are
@@ -47,15 +47,15 @@ static US_DIST: [AtomicU16; US_MAX] = [
 /// In QEMU, just stores count and sets ready flag. `false` (nothing set up, a
 /// record on the console) on a real board, which has no driver for it.
 pub fn us_init(count: u8) -> bool {
-    if !azos_drv_sys::ON_QEMU {
-        azos_drv_sys::kwarn!("[RANGE] Ultrasonic: no driver for this board: not initialized, no simulated distances served");
+    if !azos_drv_base::ON_QEMU {
+        azos_records::kwarn!("[RANGE] Ultrasonic: no driver for this board: not initialized, no simulated distances served");
         record_refusal(0, count, US_MAX);
         return false;
     }
     let count = if count > US_MAX as u8 { US_MAX as u8 } else { count };
     US_COUNT.store(count, Ordering::Relaxed);
     US_READY.store(true, Ordering::Release);
-    azos_drv_sys::kprintln!("[RANGE] Ultrasonic: {} sensors initialized (simulated)", count);
+    azos_records::kprintln!("[RANGE] Ultrasonic: {} sensors initialized (simulated)", count);
     true
 }
 
@@ -105,15 +105,15 @@ pub const VL53L0X_ADDR: u8 = 0x29;
 /// `count`: number of sensors (1-2).
 /// In QEMU, just stores count. `false` on a real board, as [`us_init`].
 pub fn tof_init(count: u8) -> bool {
-    if !azos_drv_sys::ON_QEMU {
-        azos_drv_sys::kwarn!("[RANGE] ToF VL53L0X: no driver for this board: not initialized, no simulated distances served");
+    if !azos_drv_base::ON_QEMU {
+        azos_records::kwarn!("[RANGE] ToF VL53L0X: no driver for this board: not initialized, no simulated distances served");
         record_refusal(1, count, TOF_MAX);
         return false;
     }
     let count = if count > TOF_MAX as u8 { TOF_MAX as u8 } else { count };
     TOF_COUNT.store(count, Ordering::Relaxed);
     TOF_READY.store(true, Ordering::Release);
-    azos_drv_sys::kprintln!("[RANGE] ToF VL53L0X: {} sensors initialized (simulated)", count);
+    azos_records::kprintln!("[RANGE] ToF VL53L0X: {} sensors initialized (simulated)", count);
     true
 }
 
@@ -149,24 +149,24 @@ pub fn range_info() {
     let tof_n = TOF_COUNT.load(Ordering::Relaxed);
 
     if us_n > 0 {
-        azos_drv_sys::kconsoleln!("[RANGE] Ultrasonic: {} sensors", us_n);
+        azos_records::kconsoleln!("[RANGE] Ultrasonic: {} sensors", us_n);
         for i in 0..us_n {
             if let Some(d) = us_read_mm(i) {
-                azos_drv_sys::kconsoleln!("[RANGE]   US{}: {} mm", i, d);
+                azos_records::kconsoleln!("[RANGE]   US{}: {} mm", i, d);
             }
         }
     } else {
-        azos_drv_sys::kconsoleln!("[RANGE] Ultrasonic: not initialized");
+        azos_records::kconsoleln!("[RANGE] Ultrasonic: not initialized");
     }
 
     if tof_n > 0 {
-        azos_drv_sys::kconsoleln!("[RANGE] ToF VL53L0X: {} sensors", tof_n);
+        azos_records::kconsoleln!("[RANGE] ToF VL53L0X: {} sensors", tof_n);
         for i in 0..tof_n {
             if let Some(d) = tof_read_mm(i) {
-                azos_drv_sys::kconsoleln!("[RANGE]   ToF{}: {} mm", i, d);
+                azos_records::kconsoleln!("[RANGE]   ToF{}: {} mm", i, d);
             }
         }
     } else {
-        azos_drv_sys::kconsoleln!("[RANGE] ToF: not initialized");
+        azos_records::kconsoleln!("[RANGE] ToF: not initialized");
     }
 }

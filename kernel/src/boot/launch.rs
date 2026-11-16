@@ -99,7 +99,7 @@ fn is_console_row(r: &azos_topology::TaskSpec) -> bool {
 /// bound a device one of that class's ids matched.
 fn launch_row_wanted(r: &azos_topology::TaskSpec) -> bool {
     r.lx_class.is_empty()
-        || (azos_limits::LINUX_DRIVERS && azos_drv_bus::hwbus::with(|b| b.linux_class_wanted(r.lx_class.as_str())))
+        || (azos_limits::FOREIGN_DRIVERS_LX && azos_drv_bus::hwbus::with(|b| b.linux_class_wanted(r.lx_class.as_str())))
 }
 
 /// The rows to start at boot, in the order to start them, handed to `f` with
@@ -191,20 +191,20 @@ fn start_manager(row: &azos_topology::TaskSpec) {
 ///    supervises itself.
 pub(crate) fn boot_launch_task(_: usize) {
     if !azos_actuation::gate::gate_installed() {
-        azos_drv_sys::kwarn!("[DRVLAUNCH] REFUSED: actuation gate is not installed -- \
+        azos_records::kwarn!("[DRVLAUNCH] REFUSED: actuation gate is not installed -- \
                    refusing to start any ring-3 driver");
         return;
     }
     // Gate canary `safe-mode-launch-canary`: safe mode is ignored here, so
     // the `sh: safe mode` row's forbidden `[compmgr] start SH.ELF` binds.
     if azos_actuation::estop::safe_mode_active() && !cfg!(feature = "safe-mode-launch-canary") {
-        azos_drv_sys::kwarn!("[DRVLAUNCH] REFUSED: safe mode -- no ring-3 driver started");
+        azos_records::kwarn!("[DRVLAUNCH] REFUSED: safe mode -- no ring-3 driver started");
         return;
     }
     let Some(topo) = azos_topology::get() else { return };
     if let Some(c) = crate::console_mode::console_path() {
         if c.overridden && !topo.tasks().iter().any(|r| r.start && r.name.as_bytes() == c.name()) {
-            azos_drv_sys::kwarn!("[DRVLAUNCH] init={} has no topology row that starts it -- not started",
+            azos_records::kwarn!("[DRVLAUNCH] init={} has no topology row that starts it -- not started",
                 core::str::from_utf8(c.path()).unwrap_or("?"));
         }
     }
@@ -248,7 +248,7 @@ pub(crate) fn boot_launch_task(_: usize) {
         }
     });
     if !manager {
-        azos_drv_sys::kwarn!("[DRVLAUNCH] the topology has no {} row: no ring-3 row is started",
+        azos_records::kwarn!("[DRVLAUNCH] the topology has no {} row: no ring-3 row is started",
             core::str::from_utf8(azos_topology::builder::TASK_COMPMGR_IMAGE).unwrap_or("?"));
     }
     for_each_launch_row(topo, &mut |_, row| {

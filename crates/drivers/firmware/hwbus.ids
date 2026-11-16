@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #
 # The ids this crate's native drivers answer to, for the hardware bus
-# (crates/drivers/hwbus; see crates/drivers/sys/hwbus.ids for the format).
+# (crates/drivers/hwbus; see crates/drivers/console/hwbus.ids for the format).
 #
 # Raspberry Pi VideoCore mailbox (`mailbox@7e00b880`, `mailbox@7c013880` on the
 # Pi 5): the board's power domains (the USB host's), and with THERMAL the SoC

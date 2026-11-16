@@ -52,7 +52,7 @@ pub static MEASURED: AtomicU32 = AtomicU32::new(0);
 #[inline]
 pub fn arm(idx: usize) {
     if idx < MAX_TASKS {
-        READY_AT[idx].store(azos_drv_sys::timebase::now(), Ordering::Relaxed);
+        READY_AT[idx].store(azos_time::now(), Ordering::Relaxed);
         RANG[idx].store(false, Ordering::Relaxed);
     }
 }
@@ -69,7 +69,7 @@ pub fn measure(idx: usize) {
     if idx >= MAX_TASKS { return; }
     let armed = READY_AT[idx].swap(0, Ordering::Relaxed);
     if armed == 0 { return; }   // not armed, or already measured
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     let delay = now.saturating_sub(armed);
     MEASURED.fetch_add(1, Ordering::Relaxed);
     MAX_DELAY.fetch_max(delay, Ordering::Relaxed);

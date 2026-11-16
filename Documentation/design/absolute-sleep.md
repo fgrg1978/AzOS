@@ -37,7 +37,7 @@ Source: `crates/core/abi/src/time.rs`, `crates/core/time/src/lib.rs`,
 `crates/core/libsys/src/lib.rs` (`vdso_now_ns`, `vdso_timebase_hz`).
 
 - The clock is the architecture's free-running monotonic counter, read through
-  `azos_drv_sys::timebase::now`, which delegates to the `Cpu` trait of
+  `azos_time::now`, which delegates to the `Cpu` trait of
   `arch/api`. Its origin is the counter's zero (reset), and it is
   not wall-clock time.
 - The ABI unit is nanoseconds. The counter frequency is a per-board number

@@ -21,7 +21,7 @@ crates/core/actuation	0	0	0	0	1	0
 crates/core/azmod	0	0	0	0	1	0
 crates/core/azos-config	0	0	0	0	1	-
 crates/core/bytepipe	4	4	0	0	0	100
-crates/core/caps	5	0	1	0	0	44
+crates/core/caps	5	0	1	0	0	45
 crates/core/channel	0	0	0	0	1	0
 crates/core/chaos	0	0	0	0	1	0
 crates/core/common	4	0	0	0	0	32
@@ -63,7 +63,7 @@ crates/core/ota	0	0	0	0	0	0
 crates/core/percpu	2	4	1	0	0	74
 crates/core/personality	0	0	0	0	1	0
 crates/core/pkg	0	0	0	0	1	0
-crates/core/records	8	1	1	0	0	100
+crates/core/records	12	1	1	0	0	100
 crates/core/recovery	5	0	0	0	0	55
 crates/core/rings	48	15	10	0	0	94
 crates/core/safety-list	0	0	0	0	1	0
@@ -76,6 +76,7 @@ crates/core/syscall	35	2	1	0	0	40
 crates/core/time	0	0	0	0	1	0
 crates/core/topology	4	0	1	0	0	1
 crates/core/trace	26	0	1	0	0	30
+crates/core/wcet	0	0	0	0	1	0
 crates/core/wcet-macro	0	0	0	0	1	-
 crates/domains/robot/behavior	0	0	0	0	0	0
 crates/domains/robot/bench	0	0	0	0	1	0
@@ -96,6 +97,7 @@ crates/drivers/bus	8	1	1	0	0	38
 crates/drivers/buzzer	0	0	0	0	1	0
 crates/drivers/cam-ring	5	0	1	0	0	78
 crates/drivers/camera	0	0	0	0	1	0
+crates/drivers/console	27	2	3	0	0	64
 crates/drivers/display	7	0	0	0	0	100
 crates/drivers/dma	24	14	2	0	0	39
 crates/drivers/dtb	120	46	0	0	0	100
@@ -122,16 +124,16 @@ crates/drivers/rtc	0	0	0	0	1	0
 crates/drivers/scsi	0	0	0	0	1	0
 crates/drivers/sensor	2	2	0	0	0	15
 crates/drivers/soc	0	0	0	0	1	0
-crates/drivers/sys	32	2	3	0	0	54
 crates/drivers/thermal	0	0	0	0	1	0
 crates/drivers/tpm	0	0	0	0	1	0
-crates/drivers/usb	19	1	1	0	0	33
+crates/drivers/usb	24	4	3	0	0	38
 crates/drivers/usb-hid	0	0	0	0	1	0
 crates/drivers/usb-msc	1	0	0	0	0	99
 crates/drivers/usb-net	0	0	0	0	1	0
 crates/drivers/virtio	154	47	9	0	0	90
 crates/drivers/virtio-proto	0	0	0	0	1	0
 crates/drivers/virtio-rng	0	0	0	0	1	-
+crates/drivers/wdt	5	0	0	0	0	75
 crates/fs	30	3	5	0	0	54
 crates/lib/bench	0	0	0	0	1	0
 crates/lib/control/ahrs	0	0	0	0	1	0
@@ -139,12 +141,13 @@ crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
 crates/net/stack	20	0	2	0	0	57
 crates/net/tftp	0	0	0	0	1	-
-kernel	421	15	10	52	0	56
+kernel	422	15	10	52	0	56
 micro	20	4	0	0	0	67
 tools/bench/linux_seccomp_launch	11	2	0	2	0	-
 tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-
 userspace/bench/latbench	3	0	0	0	0	-
 userspace/bench/vsbench	202	12	7	3	0	-
+userspace/drivers/hid_drv	2	0	0	0	0	-
 userspace/drivers/ina_drv	14	0	1	0	0	-
 userspace/drivers/rng_drv	3	0	0	0	0	-
 userspace/drivers/rtc_drv	2	0	0	0	0	-

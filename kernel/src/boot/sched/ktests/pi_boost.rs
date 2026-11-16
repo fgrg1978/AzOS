@@ -41,7 +41,7 @@ fn driver(_: usize) {
             break t;
         }
         // Sleeping: a yield never hands the CPU to a worse priority.
-        let until = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ / 500;
+        let until = azos_time::now() + azos_time::TIMER_FREQ / 500;
         azos_sched::task_block(azos_sched::WaitReason::Timer(until));
     };
     GO.store(true, Ordering::Release);

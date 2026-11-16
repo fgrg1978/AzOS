@@ -126,7 +126,7 @@ fn brk_grow_refuse_shrink(pt: usize) {
 /// The module window: charged on a placement, refused outside the window or
 /// over the budget without a charge, and given back by `munmap`.
 fn module_window_place_refuse_unmap(pt: usize) {
-    let (lo, _) = crate::module_window::window();
+    let lo = azos_personality::driver_env::LX.window.base;
     azos_sched::shim_set_page_limit(4);
     let at = lo + 8 * PG;
     assert_eq!(crate::module_window::map_fixed(pt, at as u64, 3 * PG, RW, true), at as i64);

@@ -141,7 +141,7 @@ fn map_reg(dev: &Device, base: u64, size: u64) -> Result<usize, hwbus::ProbeErro
         return Err(hwbus::ProbeError::Failed);
     }
     if azos_abi::vdso::vdso_shares_a_2mib_slot_with(base, size) {
-        azos_drv_sys::kwarn!("[HWBUS] {} window {:#x} (+{:#x}) shares the vDSO page's 2 MiB slot: not mapped",
+        azos_records::kwarn!("[HWBUS] {} window {:#x} (+{:#x}) shares the vDSO page's 2 MiB slot: not mapped",
             dev.name.as_str(), base, size);
         return Err(hwbus::ProbeError::Failed);
     }
@@ -187,7 +187,7 @@ pub(crate) fn dt_device(pattern: &str, nth: usize) -> Option<Device> {
         });
     }
     if found.is_some() {
-        azos_drv_sys::kwarn!("[HWBUS] {} #{} is not on the bus ({} held): taken from the tree", want, nth, held.1);
+        azos_records::kwarn!("[HWBUS] {} #{} is not on the bus ({} held): taken from the tree", want, nth, held.1);
     }
     found
 }
@@ -215,7 +215,7 @@ pub(crate) fn attach_uart_bridge() {
         }
         n += 1;
     }
-    azos_drv_sys::kwarn!("[BRIDGE] no DesignWare UART at {:#x} (Kconfig UART_BRIDGE_BASE) in the device tree", want);
+    azos_records::kwarn!("[BRIDGE] no DesignWare UART at {:#x} (Kconfig UART_BRIDGE_BASE) in the device tree", want);
 }
 
 /// The K1's SD hosts (`spacemit,k1-sdhci`): the first node of the tree is the
@@ -238,7 +238,7 @@ pub(crate) fn attach_k1_sdhci() {
 #[cfg(feature = "hdmi")]
 pub(crate) fn attach_display() {
     let (Some(dc), Some(tx)) = (dt_device("dt:starfive,jh7110-dc8200", 0), dt_device("dt:starfive,jh7110-inno-hdmi", 0)) else {
-        azos_drv_sys::kwarn!("[DISPLAY] no DC8200 and HDMI transmitter nodes in the device tree: not driven");
+        azos_records::kwarn!("[DISPLAY] no DC8200 and HDMI transmitter nodes in the device tree: not driven");
         return;
     };
     let Some((main, main_size)) = dc.reg2 else { return };
@@ -368,7 +368,7 @@ fn attach_i2c(name: &str, phys: u64, base: usize, cfg: &azos_drv_bus::i2c::BusCo
         }
         Err(AttachError::Taken) => Err(hwbus::ProbeError::Busy),
         Err(AttachError::Refused(e)) => {
-            azos_drv_sys::kerr!("[I2C] {} ({:#x}) not driven: {:?}", name, phys, e);
+            azos_records::kerr!("[I2C] {} ({:#x}) not driven: {:?}", name, phys, e);
             Err(hwbus::ProbeError::Failed)
         }
     }
@@ -492,7 +492,7 @@ pub(super) fn attach_spi_node(dev: &Device, base: usize) -> Result<(), hwbus::Pr
         if dev.compatible().any(|c| azos_drv_bus::spi_pl022::COMPATIBLES.contains(&c)) {
             let Some(f) = spi_facts(dev, Sel::Name("sspclk")) else { return Err(hwbus::ProbeError::Failed) };
             if !f.cs_parses {
-                azos_drv_sys::kerr!("[SPI] {} ({:#x}) not driven: its cs-gpios does not parse", name, dev.base);
+                azos_records::kerr!("[SPI] {} ({:#x}) not driven: its cs-gpios does not parse", name, dev.base);
                 return Err(hwbus::ProbeError::Failed);
             }
             let cfg = azos_drv_bus::spi_pl022::Config { clk_hz: f.clk_hz, periph_id: f.periph_id, cs: spi_cs_gpios(&f) };
@@ -504,7 +504,7 @@ pub(super) fn attach_spi_node(dev: &Device, base: usize) -> Result<(), hwbus::Pr
                 }
                 Err(AttachError::Taken) => Err(hwbus::ProbeError::Busy),
                 Err(e) => {
-                    azos_drv_sys::kerr!("[SPI] {} ({:#x}) not driven: {:?}", name, dev.base, e);
+                    azos_records::kerr!("[SPI] {} ({:#x}) not driven: {:?}", name, dev.base, e);
                     Err(hwbus::ProbeError::Failed)
                 }
             };
@@ -513,7 +513,7 @@ pub(super) fn attach_spi_node(dev: &Device, base: usize) -> Result<(), hwbus::Pr
         if dev.compatible().any(|c| azos_drv_bus::spi_dw::COMPATIBLES.contains(&c)) {
             let Some(f) = spi_facts(dev, Sel::Index(0)) else { return Err(hwbus::ProbeError::Failed) };
             if !f.cs_parses {
-                azos_drv_sys::kerr!("[SPI] {} ({:#x}) not driven: its cs-gpios does not parse", name, dev.base);
+                azos_records::kerr!("[SPI] {} ({:#x}) not driven: its cs-gpios does not parse", name, dev.base);
                 return Err(hwbus::ProbeError::Failed);
             }
             let cfg = azos_drv_bus::spi_dw::Config {
@@ -528,14 +528,14 @@ pub(super) fn attach_spi_node(dev: &Device, base: usize) -> Result<(), hwbus::Pr
                 }
                 Err(AttachError::Taken) => Err(hwbus::ProbeError::Busy),
                 Err(e) => {
-                    azos_drv_sys::kerr!("[SPI] {} ({:#x}) not driven: {:?}", name, dev.base, e);
+                    azos_records::kerr!("[SPI] {} ({:#x}) not driven: {:?}", name, dev.base, e);
                     Err(hwbus::ProbeError::Failed)
                 }
             };
         }
     }
     let _ = base;
-    azos_drv_sys::kerr!("[SPI] {} ({:#x}) not driven: no SoC frameworks to read its clock", name, dev.base);
+    azos_records::kerr!("[SPI] {} ({:#x}) not driven: no SoC frameworks to read its clock", name, dev.base);
     Err(hwbus::ProbeError::Failed)
 }
 
@@ -546,20 +546,20 @@ pub(super) fn attach_spi_node(dev: &Device, base: usize) -> Result<(), hwbus::Pr
 pub(super) fn attach_wdt(dev: &Device) -> Result<(), hwbus::ProbeError> {
     #[cfg(feature = "starfive")]
     if dev.compatible().any(|c| c == "starfive,jh7110-wdt") {
-        return azos_drv_sys::wdt::wdt_attach(map_window(dev)?).map_err(|_| hwbus::ProbeError::Busy);
+        return azos_wdt::wdt_attach(map_window(dev)?).map_err(|_| hwbus::ProbeError::Busy);
     }
     #[cfg(feature = "wdt-sbsa")]
     if dev.compatible().any(|c| c == "arm,sbsa-gwdt") {
-        use azos_drv_sys::wdt_sbsa::FRAME_BYTES;
+        use azos_wdt::wdt_sbsa::FRAME_BYTES;
         let Some((rbase, rsize)) = dev.reg2 else {
-            azos_drv_sys::kerr!("[WDT] {}: arm,sbsa-gwdt without a refresh frame (second reg)", dev.name.as_str());
+            azos_records::kerr!("[WDT] {}: arm,sbsa-gwdt without a refresh frame (second reg)", dev.name.as_str());
             return Err(hwbus::ProbeError::Failed);
         };
         if dev.size < FRAME_BYTES || rsize < FRAME_BYTES {
             return Err(hwbus::ProbeError::Failed);
         }
         let (ctrl, refresh) = (map_window(dev)?, map_reg(dev, rbase, rsize)?);
-        let v = azos_drv_sys::wdt::sbsa_attach(ctrl, refresh).map_err(|_| hwbus::ProbeError::Busy)?;
+        let v = azos_wdt::sbsa_attach(ctrl, refresh).map_err(|_| hwbus::ProbeError::Busy)?;
         kprintln!("[WDT] SBSA generic watchdog: control {:#x}, refresh {:#x}, architecture version {}",
                   dev.base, rbase, v);
         return Ok(());
@@ -571,10 +571,10 @@ pub(super) fn attach_wdt(dev: &Device) -> Result<(), hwbus::ProbeError> {
 /// The AMD FCH watchdog behind the SMBus function `vendor:device` at
 /// `revision` (the PCI bring-up's `wdt` probe): a layout this driver knows,
 /// the PM window mapped and the watchdog's decode turned on, then its window
-/// mapped and handed over (`azos_drv_sys::wdt_sp5100`).
+/// mapped and handed over (`azos_wdt::wdt_sp5100`).
 #[cfg(feature = "wdt-sp5100")]
 pub(crate) fn attach_sp5100(vendor: u16, device: u16, revision: u8) -> Result<(), hwbus::ProbeError> {
-    use azos_drv_sys::wdt_sp5100 as t;
+    use azos_wdt::wdt_sp5100 as t;
     if !t::is_efch_mmio(vendor, device, revision) {
         kprintln!("[WDT] FCH {:04x}:{:04x} rev {:#04x}: not the Zen layout, watchdog not driven",
                   vendor, device, revision);
@@ -584,12 +584,12 @@ pub(crate) fn attach_sp5100(vendor: u16, device: u16, revision: u8) -> Result<()
         if super::map_mmio_region(phys as usize, len as usize) { Ok(phys as usize) } else { Err(hwbus::ProbeError::Failed) }
     };
     let pm = map(t::PM_PHYS, t::PM_BYTES)?;
-    if let Err(e) = azos_drv_sys::wdt::sp5100_decode(pm) {
-        azos_drv_sys::kerr!("[WDT] FCH watchdog: {:?}", e);
+    if let Err(e) = azos_wdt::sp5100_decode(pm) {
+        azos_records::kerr!("[WDT] FCH watchdog: {:?}", e);
         return Err(hwbus::ProbeError::Failed);
     }
     let wdt = map(t::WDT_PHYS, t::WDT_BYTES)?;
-    match azos_drv_sys::wdt::sp5100_attach(pm, wdt) {
+    match azos_wdt::sp5100_attach(pm, wdt) {
         Ok(fired) => {
             kprintln!("[WDT] AMD FCH watchdog at {:#x}{}", t::WDT_PHYS,
                       if fired { "; the last reset was the watchdog's" } else { "" });
@@ -597,7 +597,7 @@ pub(crate) fn attach_sp5100(vendor: u16, device: u16, revision: u8) -> Result<()
         }
         Err(t::Refused::Busy) => Err(hwbus::ProbeError::Busy),
         Err(e) => {
-            azos_drv_sys::kerr!("[WDT] FCH watchdog: {:?}", e);
+            azos_records::kerr!("[WDT] FCH watchdog: {:?}", e);
             Err(hwbus::ProbeError::Failed)
         }
     }
@@ -635,7 +635,7 @@ pub(super) fn attach_dwmshc(dev: &Device) -> Result<(), hwbus::ProbeError> {
     #[cfg(not(feature = "soc"))]
     let facts: Option<(bool, Option<u32>, Option<u64>)> = None;
     let Some((non_removable, fifo_depth, ciu_hz)) = facts else {
-        azos_drv_sys::kerr!("[SDMMC] {}: no SoC frameworks or no tree: the node's facts are unknown", dev.name.as_str());
+        azos_records::kerr!("[SDMMC] {}: no SoC frameworks or no tree: the node's facts are unknown", dev.name.as_str());
         return Err(hwbus::ProbeError::Failed);
     };
     if non_removable {
@@ -643,7 +643,7 @@ pub(super) fn attach_dwmshc(dev: &Device) -> Result<(), hwbus::ProbeError> {
         return Err(hwbus::ProbeError::NoSuchDriver);
     }
     let (Some(fifo_depth), Some(ciu_hz)) = (fifo_depth, ciu_hz.and_then(|hz| u32::try_from(hz).ok())) else {
-        azos_drv_sys::kerr!("[SDMMC] {}: no fifo-depth or no ciu clock rate in the tree", dev.name.as_str());
+        azos_records::kerr!("[SDMMC] {}: no fifo-depth or no ciu clock rate in the tree", dev.name.as_str());
         return Err(hwbus::ProbeError::Failed);
     };
     let base = map_window(dev)?;
@@ -798,16 +798,16 @@ pub(crate) fn attach_lpss_i2c<C: azos_pci::ConfigSpace>(
     use azos_drv_bus::i2c_dw::Timing;
     let Some(clk) = lpss_ic_clk_hz(driver) else { return Err(hwbus::ProbeError::NoSuchDriver) };
     let bars = azos_drv_virtio::virtio::pci::msix_selftest::map_bars(cfg, f, window).map_err(|e| {
-        azos_drv_sys::kerr!("[I2C] LPSS {} not driven: {:?}", f.bdf, e);
+        azos_records::kerr!("[I2C] LPSS {} not driven: {:?}", f.bdf, e);
         hwbus::ProbeError::Failed
     })?;
     let base = bars[0];
     if base == 0 {
-        azos_drv_sys::kerr!("[I2C] LPSS {} not driven: BAR 0 is not a memory BAR", f.bdf);
+        azos_records::kerr!("[I2C] LPSS {} not driven: BAR 0 is not a memory BAR", f.bdf);
         return Err(hwbus::ProbeError::Failed);
     }
     if let Err(ty) = azos_drv_bus::i2c::i2c_lpss_release(base) {
-        azos_drv_sys::kerr!("[I2C] LPSS {} not driven: its CAPS name type {}, not an I2C", f.bdf, ty);
+        azos_records::kerr!("[I2C] LPSS {} not driven: its CAPS name type {}, not an I2C", f.bdf, ty);
         return Err(hwbus::ProbeError::Failed);
     }
     attach_i2c(dev.name.as_str(), base as u64, base, &Timing::with_clock(Some(clk))).map(|_| ())
@@ -884,7 +884,7 @@ impl Sink for Console {
                     "[HWBUS] {} {} base={:#x} irq={} bound linux/{} ({})",
                     dev.name.as_str(), Ident(dev), dev.base, dev.irq, class, module),
             },
-            Event::ProbeFailed { dev, driver, err, .. } => azos_drv_sys::kwarn!(
+            Event::ProbeFailed { dev, driver, err, .. } => azos_records::kwarn!(
                 "[HWBUS] {} {} probe of {} failed: {:?}", dev.name.as_str(), Ident(dev), driver, err),
             Event::NotAdmitted { h, dev, natural, why } => {
                 let (what, who) = match natural {
@@ -909,11 +909,11 @@ impl Sink for Console {
                 "[HWBUS] {} {} unbound ({})", dev.name.as_str(), Ident(dev), BindingName(was)),
             Event::UnbindRefused { dev, driver, .. } => kprintln!(
                 "[HWBUS] {} {} stays bound: {} cannot release it", dev.name.as_str(), Ident(dev), driver),
-            Event::UnbindLeaked { dev, driver, held, .. } => azos_drv_sys::kerr!(
+            Event::UnbindLeaked { dev, driver, held, .. } => azos_records::kerr!(
                 "[HWBUS] {} {} stays bound: {} let go and still holds {:?}", dev.name.as_str(), Ident(dev), driver, held),
             Event::SuspendRefused { dev, driver, err, .. } => kprintln!(
                 "[HWBUS] {} {} not taken down: {} {:?}", dev.name.as_str(), Ident(dev), driver, err),
-            Event::ResumeFailed { dev, driver, err, .. } => azos_drv_sys::kerr!(
+            Event::ResumeFailed { dev, driver, err, .. } => azos_records::kerr!(
                 "[HWBUS] {} {} did not come back: {} {:?}", dev.name.as_str(), Ident(dev), driver, err),
         }
     }
@@ -970,8 +970,8 @@ fn current_rows() -> ([Row<'static>; MAX_ROWS], usize) {
 fn with_rules<R>(f: impl FnOnce(&Rules<'_>) -> R) -> R {
     let (rows, n) = current_rows();
     // The Linux table is consulted only on an image that carries Linux
-    // drivers at all (Kconfig LINUX_DRIVERS: never on a small board).
-    let linux: &[hwbus::LinuxEntry] = if azos_limits::LINUX_DRIVERS { LINUX } else { &[] };
+    // drivers at all (Kconfig FOREIGN_DRIVERS_LX: never on a small board).
+    let linux: &[hwbus::LinuxEntry] = if azos_limits::FOREIGN_DRIVERS_LX { LINUX } else { &[] };
     f(&Rules { native: NATIVE, linux, rows: &rows[..n], policy: Policy::BUILD, linux_per_device: cfg!(feature = "lx-server-per-device") })
 }
 
@@ -1033,7 +1033,7 @@ fn protect_memory_windows() {
             & b.protect(ram as u64, ram_len as u64, WindowRefusal::Ram)
     });
     if !ok {
-        azos_drv_sys::kwarn!("[HWBUS] the protected-range table is full: a device window is not checked against RAM");
+        azos_records::kwarn!("[HWBUS] the protected-range table is full: a device window is not checked against RAM");
     }
 }
 
@@ -1045,7 +1045,7 @@ fn report_refused_windows() {
             .filter_map(|(h, s)| b.window_refusal(h).map(|w| (s.dev.name, s.dev.base, s.dev.size, w)))
             .nth(n)
     }) {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[HWBUS] {} window {:#x}+{:#x} is refused to ring 3: it is or overlaps {:?}", name.as_str(), base, size, why);
         n += 1;
     }
@@ -1098,7 +1098,7 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
             })
         };
         if n.is_none() {
-            azos_drv_sys::kwarn!("[HWBUS] the device tree is malformed: its nodes up to the damage are listed");
+            azos_records::kwarn!("[HWBUS] the device tree is malformed: its nodes up to the damage are listed");
         }
     }
     #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
@@ -1270,11 +1270,11 @@ pub(crate) fn bind_safety() {
     #[cfg(any(feature = "starfive", feature = "spacemit"))]
     {
         if !azos_drv_gpio::gpio::gpio_has_hardware() {
-            azos_drv_sys::kerr!("[SAFETY] no GPIO controller bound: the e-stop line is NOT driven \
+            azos_records::kerr!("[SAFETY] no GPIO controller bound: the e-stop line is NOT driven \
                 (gpio_write_panic answers -1, nothing is set on a panic)");
         }
-        if !azos_drv_sys::wdt::wdt_has_hardware() {
-            azos_drv_sys::kerr!("[SAFETY] no hardware watchdog bound: only the software watchdog guards this boot");
+        if !azos_wdt::wdt_has_hardware() {
+            azos_records::kerr!("[SAFETY] no hardware watchdog bound: only the software watchdog guards this boot");
         }
     }
 }
@@ -1348,7 +1348,7 @@ pub(crate) fn reconcile() {
 /// dirty data in its cache, written after the resume.
 #[cfg(any(feature = "system-suspend", feature = "ktest"))]
 pub(crate) fn quiesce() -> Result<(), u32> {
-    use azos_drv_sys::timebase::{now, TIMER_FREQ};
+    use azos_time::{now, TIMER_FREQ};
     let step = azos_limits::POWER_OFF_STEP_TIMEOUT_MS as u64 * TIMER_FREQ / 1000;
     let deadline = now().saturating_add(step);
     let look = || {
@@ -1357,11 +1357,11 @@ pub(crate) fn quiesce() -> Result<(), u32> {
     };
     let r = azos_fs::vfs_sync_all(&|| now() >= deadline, &look);
     if r.failed != 0 || r.timed_out != 0 {
-        azos_drv_sys::kwarn!("[PM] suspend: {} of {} volume(s) did not sync ({} timed out): their dirty data waits in the cache",
+        azos_records::kwarn!("[PM] suspend: {} of {} volume(s) did not sync ({} timed out): their dirty data waits in the cache",
             r.failed + r.timed_out, r.volumes, r.timed_out);
     }
     if !super::fs_wb_hold(true) {
-        azos_drv_sys::kwarn!("[PM] suspend: the write-back pass did not end in time: its writes wait for the disk");
+        azos_records::kwarn!("[PM] suspend: the write-back pass did not end in time: its writes wait for the disk");
     }
     let mut env = KernelEnv::plain();
     let downed = hwbus::Locked.quiesce(&mut Records { records: &RECORDS, env: &mut env }, &mut Console);

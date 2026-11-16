@@ -100,7 +100,7 @@ pub(crate) fn narrow_hwcap_to_this_cpu(cpu: usize) {
         return;
     }
     let Some(shared) = azos_mm::vdso::vdso_narrow_hwcap(mine) else { return };
-    azos_drv_sys::kwarn!("[VDSO] CPU {} lacks hwcap bits the others have: the shared word is now {:#x}", cpu, shared);
+    azos_records::kwarn!("[VDSO] CPU {} lacks hwcap bits the others have: the shared word is now {:#x}", cpu, shared);
     sha256_after_narrowing(shared);
 }
 
@@ -963,7 +963,7 @@ pub(crate) fn install_ring3_seams() {
                 if canary!("power-off-sync-skip") {
                     return azos_syscall::file_ops::SyncAllOut::default();
                 }
-                use azos_drv_sys::timebase::{now, TIMER_FREQ};
+                use azos_time::{now, TIMER_FREQ};
                 let step = azos_limits::POWER_OFF_STEP_TIMEOUT_MS as u64 * TIMER_FREQ / 1000;
                 // A look every millisecond while FAT32's `fs-wb` task or the log
                 // flusher writes; the waiter sleeps, so they get the CPU.
@@ -975,7 +975,7 @@ pub(crate) fn install_ring3_seams() {
                 if !canary!("orderly-drain-skip")
                     && !azos_actuation::logger::logger_drain(&|| now() >= deadline, &|| look(deadline))
                 {
-                    azos_drv_sys::kwarn!("[ORDERLY] flight recorder: durable records still not on the medium after {} ms",
+                    azos_records::kwarn!("[ORDERLY] flight recorder: durable records still not on the medium after {} ms",
                         azos_limits::POWER_OFF_STEP_TIMEOUT_MS);
                 }
                 let deadline = now().saturating_add(step);
@@ -1083,7 +1083,7 @@ pub(crate) fn install_ring3_seams() {
                 true
             }
             #[cfg(not(feature = "boot-slots"))]
-            azos_drv_sys::kwarn!("[AZ] no BOOT_SLOTS: native modules have no rollback floor");
+            azos_records::kwarn!("[AZ] no BOOT_SLOTS: native modules have no rollback floor");
             static AZ_TRUST: azos_syscall::module_ops::AzTrust =
                 azos_syscall::module_ops::AzTrust { verdict: az_verdict, floor: az_floor, raise_floor: az_raise_floor };
             azos_syscall::module_ops::set_az_trust(&AZ_TRUST);

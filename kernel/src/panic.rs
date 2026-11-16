@@ -89,13 +89,13 @@ static NESTED: [AtomicBool; azos_sched::MAX_CPUS] =
 /// fail a boot whose log matches `panic` case-insensitively, and these print
 /// on every robot boot.
 pub fn register_safety_task(idx: usize, name: &str) {
-    use azos_drv_sys::kprintln;
+    use azos_records::kprintln;
     match azos_sched::tid_for_idx(idx) {
         Some(tid) if panic_policy::register_safety_task(tid) => {
             kprintln!("[SAFETY] {} (tid {}) is a safety task: a fault in it is never contained",
                 name, tid);
         }
-        _ => azos_drv_sys::kwarn!("[SAFETY] {} NOT registered as a safety task (slot {})", name, idx),
+        _ => azos_records::kwarn!("[SAFETY] {} NOT registered as a safety task (slot {})", name, idx),
     }
 }
 
@@ -159,7 +159,7 @@ fn capture(hart: usize, tid: u32) -> PanicContext {
 /// and, with Kconfig `FB_PANIC_SCREEN`, the framebuffer's panic screen.
 #[inline]
 fn out(s: &str) {
-    azos_drv_sys::uart::puts(s);
+    azos_console::uart::puts(s);
     #[cfg(feature = "fb-panic-screen")]
     azos_fb::panic::puts(s);
 }
@@ -201,7 +201,7 @@ fn panic(info: &PanicInfo) -> ! {
     // reach the wire even if the owner never runs again. It also puts the
     // TX ring on the wire first (older output, a parked CPU's partial line
     // included); the leading `\n` below ends that line.
-    azos_drv_sys::uart::console_enter_bypass();
+    azos_console::uart::console_enter_bypass();
     out("\n!!! KERNEL PANIC !!!\n");
     out(match POLICY {
         Policy::Contain => "[PANIC] policy=contain verdict=reset reason=",
@@ -258,14 +258,14 @@ fn panic(info: &PanicInfo) -> ! {
     let in_pstore = crate::pstore::panic_record(entry());
 
     // ── F11.3: Increment crash counter (boot-loop detection) ────────────
-    let crashes = azos_drv_sys::wdt::crash_counter_increment();
-    azos_drv_sys::uart::puts("[PANIC] Crash counter = ");
+    let crashes = azos_wdt::crash_counter_increment();
+    azos_console::uart::puts("[PANIC] Crash counter = ");
     let mut cbuf = [0u8; 10];
-    azos_drv_sys::uart::puts(fmt_u32(crashes, &mut cbuf));
-    if azos_drv_sys::wdt::crash_counter_is_boot_loop() {
-        azos_drv_sys::uart::puts(" [BOOT LOOP DETECTED — safe mode on next boot]\n");
+    azos_console::uart::puts(fmt_u32(crashes, &mut cbuf));
+    if azos_wdt::crash_counter_is_boot_loop() {
+        azos_console::uart::puts(" [BOOT LOOP DETECTED — safe mode on next boot]\n");
     } else {
-        azos_drv_sys::uart::puts("\n");
+        azos_console::uart::puts("\n");
     }
 
     // The call chain (Kconfig `PROFILER`; nothing otherwise), by the raw
@@ -276,7 +276,7 @@ fn panic(info: &PanicInfo) -> ! {
     // write: it takes FAT32/VFS locks blocking, and a CPU that did not park
     // may hold one while it waits for the console (see
     // `uart::console_release_panic_owner`). What follows is best-effort.
-    azos_drv_sys::uart::console_release_panic_owner();
+    azos_console::uart::console_release_panic_owner();
 
     // ── Persist crash log to FAT32 (best-effort) ────────────────────────
     write_crash_log(in_pstore);
@@ -287,20 +287,20 @@ fn panic(info: &PanicInfo) -> ! {
     // holding that lock can never wedge the panic handler.
     // The same peek also puts any kernel output that was deferred behind a
     // ring-3 console owner on the wire, under the lock it just took.
-    let uart_free_for_trace = azos_drv_sys::uart::flush_deferred_if_free();
+    let uart_free_for_trace = azos_console::uart::flush_deferred_if_free();
     if uart_free_for_trace {
         azos_ipc::trace::trace_dump(TRACE_DUMP_EVENTS);
     } else {
-        azos_drv_sys::uart::puts("[PANIC] UART lock busy — skipping trace dump\n");
+        azos_console::uart::puts("[PANIC] UART lock busy — skipping trace dump\n");
     }
 
     // ── Auto-reboot or halt ─────────────────────────────────────────────
     let delay_ms = azos_config::CFG_PANIC_REBOOT_DELAY_MS.load(Ordering::Relaxed);
     if delay_ms > 0 {
-        azos_drv_sys::uart::puts("[PANIC] Rebooting in ");
+        azos_console::uart::puts("[PANIC] Rebooting in ");
         let mut dbuf = [0u8; 10];
-        azos_drv_sys::uart::puts(fmt_u32(delay_ms, &mut dbuf));
-        azos_drv_sys::uart::puts(" ms...\n");
+        azos_console::uart::puts(fmt_u32(delay_ms, &mut dbuf));
+        azos_console::uart::puts(" ms...\n");
     }
     finish(delay_ms)
 }
@@ -310,10 +310,10 @@ fn panic(info: &PanicInfo) -> ! {
 fn finish(delay_ms: u32) -> ! {
     if delay_ms > 0 {
         // Busy-wait delay (no scheduler available during panic)
-        let start = azos_drv_sys::timebase::now();
-        let ticks_per_ms = azos_drv_sys::timebase::freq() / 1000;
+        let start = azos_time::now();
+        let ticks_per_ms = azos_time::freq() / 1000;
         let wait_ticks = delay_ms as u64 * ticks_per_ms;
-        while azos_drv_sys::timebase::now().wrapping_sub(start) < wait_ticks {
+        while azos_time::now().wrapping_sub(start) < wait_ticks {
             core::hint::spin_loop();
         }
 
@@ -382,19 +382,19 @@ fn nested(info: &PanicInfo, hart: usize) -> ! {
     freeze();
     let delay_ms = azos_config::CFG_PANIC_REBOOT_DELAY_MS.load(Ordering::Relaxed);
     let mut buf = [0u8; 10];
-    azos_drv_sys::uart::puts("\n[PANIC] panic inside the panic handler");
+    azos_console::uart::puts("\n[PANIC] panic inside the panic handler");
     if let Some(loc) = info.location() {
-        azos_drv_sys::uart::puts(" at ");
-        azos_drv_sys::uart::puts(loc.file());
-        azos_drv_sys::uart::puts(":");
-        azos_drv_sys::uart::puts(fmt_u32(loc.line(), &mut buf));
+        azos_console::uart::puts(" at ");
+        azos_console::uart::puts(loc.file());
+        azos_console::uart::puts(":");
+        azos_console::uart::puts(fmt_u32(loc.line(), &mut buf));
     }
     if delay_ms > 0 {
-        azos_drv_sys::uart::puts(": no second report; rebooting in ");
-        azos_drv_sys::uart::puts(fmt_u32(delay_ms, &mut buf));
-        azos_drv_sys::uart::puts(" ms\n");
+        azos_console::uart::puts(": no second report; rebooting in ");
+        azos_console::uart::puts(fmt_u32(delay_ms, &mut buf));
+        azos_console::uart::puts(" ms\n");
     } else {
-        azos_drv_sys::uart::puts(": no second report; halted\n");
+        azos_console::uart::puts(": no second report; halted\n");
     }
     finish(delay_ms)
 }
@@ -428,9 +428,9 @@ pub(crate) fn halt_begin() {
         HALT_STOP[1].store(stop.parked, Ordering::Relaxed);
         HALT_STOP[2].store(1, Ordering::Release);
     }
-    azos_drv_sys::uart::console_bypass_for_halt();
+    azos_console::uart::console_bypass_for_halt();
     // A fresh line: a parked CPU may have left a partial one on the wire.
-    azos_drv_sys::uart::puts("\n");
+    azos_console::uart::puts("\n");
 }
 
 /// [`halt_begin`]'s [`Stopped`]: `want`, `parked`, and 1 once set. Only the
@@ -465,22 +465,22 @@ impl Stopped {
     fn report(&self) {
         let mut nbuf = [0u8; 10];
         let mut buf = [0u8; 20];
-        azos_drv_sys::uart::puts("[PANIC] other CPUs parked: ");
-        azos_drv_sys::uart::puts(fmt_u32((self.parked & self.want).count_ones(), &mut nbuf));
-        azos_drv_sys::uart::puts("/");
-        azos_drv_sys::uart::puts(fmt_u32(self.want.count_ones(), &mut nbuf));
+        azos_console::uart::puts("[PANIC] other CPUs parked: ");
+        azos_console::uart::puts(fmt_u32((self.parked & self.want).count_ones(), &mut nbuf));
+        azos_console::uart::puts("/");
+        azos_console::uart::puts(fmt_u32(self.want.count_ones(), &mut nbuf));
         let late = self.want & !self.parked;
         if late != 0 {
-            azos_drv_sys::uart::puts(" (not parked: cpu");
+            azos_console::uart::puts(" (not parked: cpu");
             for cpu in 0..64 {
                 if late & (1 << cpu) != 0 {
-                    azos_drv_sys::uart::puts(" ");
-                    azos_drv_sys::uart::puts(fmt_usize(cpu, &mut buf));
+                    azos_console::uart::puts(" ");
+                    azos_console::uart::puts(fmt_usize(cpu, &mut buf));
                 }
             }
-            azos_drv_sys::uart::puts("; their console writes wait for this report)");
+            azos_console::uart::puts("; their console writes wait for this report)");
         }
-        azos_drv_sys::uart::puts("\n");
+        azos_console::uart::puts("\n");
     }
 }
 
@@ -506,7 +506,7 @@ fn quiesce(hart: usize) -> Option<Stopped> {
     if !azos_limits::PANIC_QUIESCE || canary!("panic-quiesce-skip") {
         return None;
     }
-    if !azos_drv_sys::uart::console_claim_for_panic() {
+    if !azos_console::uart::console_claim_for_panic() {
         azos_actuation::watchdog::halt_if_panicked();
     }
     let online = azos_sched::smp::NUM_ONLINE_CPUS.load(Ordering::Acquire)
@@ -526,12 +526,12 @@ fn quiesce(hart: usize) -> Option<Stopped> {
             azos_arch::ARCH.send_ipi(cpu);
         }
     }
-    let per_us = (azos_drv_sys::timebase::freq() / 1_000_000).max(1);
+    let per_us = (azos_time::freq() / 1_000_000).max(1);
     let budget = azos_limits::PANIC_STOP_WAIT_US as u64 * per_us;
-    let t0 = azos_drv_sys::timebase::now();
+    let t0 = azos_time::now();
     loop {
         let parked = azos_common::parked_mask();
-        if parked & want == want || azos_drv_sys::timebase::now().wrapping_sub(t0) >= budget {
+        if parked & want == want || azos_time::now().wrapping_sub(t0) >= budget {
             return Some(Stopped { want, parked });
         }
         core::hint::spin_loop();
@@ -549,13 +549,13 @@ fn quiesce(hart: usize) -> Option<Stopped> {
 /// detection counts resets only) and the trace dump.
 fn contain(info: &PanicInfo, hart: usize, tid: u32) -> ! {
     let task_name = azos_sched::current_task_name();
-    azos_drv_sys::kconsoleln!("[PANIC] policy=contain verdict=contain task={} tid={} hart={}",
+    azos_records::kconsoleln!("[PANIC] policy=contain verdict=contain task={} tid={} hart={}",
         task_name, tid, hart);
     if let Some(loc) = info.location() {
-        azos_drv_sys::kconsoleln!("[PANIC]   at {}:{}", loc.file(), loc.line());
+        azos_records::kconsoleln!("[PANIC]   at {}:{}", loc.file(), loc.line());
     }
     if let Some(msg) = info.message().as_str() {
-        azos_drv_sys::kconsoleln!("[PANIC]   {}", msg);
+        azos_records::kconsoleln!("[PANIC]   {}", msg);
     }
 
     // The record: built on this task's own stack (the reset path's static
@@ -571,17 +571,17 @@ fn contain(info: &PanicInfo, hart: usize, tid: u32) -> ! {
     let mut fds = azos_fs::ScratchFds::new();
     let outcome = azos_fs::record_entry(&mut fds, &buf[..n]);
     if outcome.write == azos_fs::WriteResult::Written {
-        azos_drv_sys::kconsoleln!("[PANIC] contained: crash log written to /fat/CRASH.LOG");
+        azos_records::kconsoleln!("[PANIC] contained: crash log written to /fat/CRASH.LOG");
         if in_pstore {
             crate::pstore::contained_record_persisted();
         }
     } else {
-        azos_drv_sys::kconsoleln!("[PANIC] contained: /fat/CRASH.LOG not written ({:?}){}",
+        azos_records::kconsoleln!("[PANIC] contained: /fat/CRASH.LOG not written ({:?}){}",
             outcome.write,
             if in_pstore { "; the RAM record stays for the next boot" } else { "" });
     }
 
-    azos_drv_sys::kconsoleln!("[PANIC] contained: task {} (tid {}) parked, exit status {:#x}; isolation #{}; \
+    azos_records::kconsoleln!("[PANIC] contained: task {} (tid {}) parked, exit status {:#x}; isolation #{}; \
                control loop untouched", task_name, tid,
         azos_abi::exit_note::code::FAULT_KERNEL, isolations);
 
@@ -621,12 +621,12 @@ fn contain(info: &PanicInfo, hart: usize, tid: u32) -> ! {
 /// throughout, which is out of scope here.
 fn write_crash_log(in_pstore: bool) {
     if !azos_fs::vfs_fs_lock_available() {
-        azos_drv_sys::uart::puts(
+        azos_console::uart::puts(
             "[PANIC] FS lock busy — skipping crash log dump to /fat/CRASH.LOG\n");
         return;
     }
     if !azos_fs::fat32_locks_available() {
-        azos_drv_sys::uart::puts(
+        azos_console::uart::puts(
             "[PANIC] FAT32 lock busy — skipping crash log dump to /fat/CRASH.LOG\n");
         return;
     }
@@ -667,24 +667,24 @@ fn write_crash_log(in_pstore: bool) {
     }
     match (outcome.write, outcome.rotated, outcome.old_copy_ok) {
         (WriteResult::Written, false, _) => {
-            azos_drv_sys::uart::puts("[PANIC] Crash log written to /fat/CRASH.LOG\n");
+            azos_console::uart::puts("[PANIC] Crash log written to /fat/CRASH.LOG\n");
         }
         (WriteResult::Written, true, true) => {
-            azos_drv_sys::uart::puts(
+            azos_console::uart::puts(
                 "[PANIC] Crash log ROTATED: /fat/CRASH.OLD holds the previous \
                  entries, new entry written to /fat/CRASH.LOG\n");
         }
         (WriteResult::Written, true, false) => {
-            azos_drv_sys::uart::puts(
+            azos_console::uart::puts(
                 "[PANIC] Crash log ROTATED but /fat/CRASH.OLD copy FAILED — \
                  new entry still written to /fat/CRASH.LOG\n");
         }
         (WriteResult::FlushFailed, _, _) => {
-            azos_drv_sys::uart::puts(
+            azos_console::uart::puts(
                 "[PANIC] Crash log FLUSH FAILED: /fat/CRASH.LOG not updated\n");
         }
         (WriteResult::NotWritten, _, _) => {
-            azos_drv_sys::uart::puts(
+            azos_console::uart::puts(
                 "[PANIC] Crash log NOT written: /fat/CRASH.LOG could not be opened\n");
         }
     }
@@ -707,7 +707,7 @@ fn build_entry(buf: &mut [u8; CRASH_ENTRY_MAX], info: &PanicInfo, hart: usize,
     let mut pos = 0usize;
 
     // Timestamp (CLINT ticks)
-    let ts = azos_drv_sys::timebase::now();
+    let ts = azos_time::now();
     pos += copy_str(buf, pos, b"[t=");
     pos += copy_u64(buf, pos, ts);
     pos += copy_str(buf, pos, b"] hart=");

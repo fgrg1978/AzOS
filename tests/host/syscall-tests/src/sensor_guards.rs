@@ -58,7 +58,7 @@ fn the_sample_carries_the_acquisition_stamp_and_the_sensors_record() {
     let s = out.value;
     assert_eq!(s.len, 16);
     assert_eq!(s.flags, 0, "a counter read is a measurement, not synthetic");
-    let want_ns = azos_abi::time::ticks_to_ns(2_500_000, azos_drv_sys::timebase::TIMER_FREQ);
+    let want_ns = azos_abi::time::ticks_to_ns(2_500_000, azos_time::TIMER_FREQ);
     assert_ne!(want_ns, 0);
     assert_eq!(s.acq_ns, want_ns);
     let mut rec = [0u8; 16];

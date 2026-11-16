@@ -134,7 +134,7 @@ PYEOF
 # The repository lives under iCloud Drive, which resolves a sync conflict by
 # writing a second copy named `<stem> <digit>.<ext>` (`build 2.rs`,
 # `Cargo 2.toml`) or `<name> <digit>`. Cargo and `include!` then pick the copy up
-# as a real module: gate 194 failed with E0428 in crates/drivers/sys/build.rs
+# as a real module: gate 194 failed with E0428 in crates/core/wcet/build.rs
 # because of one, and the rows after it reported verdicts about a tree nobody
 # wrote. Only UNTRACKED, non-ignored paths are considered, so a tracked file
 # that legitimately has such a name never trips this. Any path component counts
@@ -2660,7 +2660,7 @@ dry_boot_row() {
 # after the boot hook had enabled the RX interrupt; the 16550 re-init wrote
 # IER = 0 while `IRQ_MODE` stayed set, so `can_read()` polled a ring buffer the
 # ISR never filled again and typed bytes sat in the FIFO. `uart::init()` now
-# programs the device once. Canary: drop that guard in crates/drivers/sys/src/
+# programs the device once. Canary: drop that guard in crates/drivers/console/src/
 # uart.rs and the riscv64 row goes red with "echoed: no". The
 # aarch64 kernel calls `uart::enable_irq()` too (PL011 RX interrupt, INTID from
 # the DTB), so its shell reads the ring the RX ISR fills and that canary now
@@ -9632,7 +9632,7 @@ par_row orphan_row "aarch64 orphans late adopter"    arm qemu,orphan-late-adopte
 # ASKS-SCHED ...` — a timer-ISR `kprintln!` landed between two 16-byte pieces
 # of a ring-3 write. The ring-3 writer OWNS the console with
 # interrupts on, and kernel lines from any hart or interrupt handler wait in a
-# buffer it drains (`crates/drivers/sys/src/console_defer.rs`).
+# buffer it drains (`crates/drivers/console/src/console_defer.rs`).
 #
 # The `console-splice-smoke` kernel pushes 2000 known 84-byte lines through
 # `console_write_ring3` (the `sys_write` fd 1/2 function) while a task on
@@ -13711,6 +13711,14 @@ host_job host_group_row "personality: native arm, a disabled one compiled out" p
 host_job host_feature_row "personality: an enabled personality's arm" personality-tests fake each_id_takes_its_own_arm
 host_job host_canary_row "personality: every id takes the first arm canary" personality-tests fake,personality-first-arm-canary \
     each_id_takes_its_own_arm
+# The foreign-driver contract (crates/core/personality/src/driver_env.rs): a second
+# environment's row is served with no other change; with no environment built the
+# table is empty, with lx built it is the lx row and names real files. The canary
+# reads only the first row.
+host_job host_group_row "foreign drivers: a second row, no lx" personality-tests driver_env_tests::
+host_job host_feature_row "foreign drivers: the lx row" personality-tests foreign-drivers-lx lx_row_names_real_files
+host_job host_canary_row "foreign drivers: first row only canary" personality-tests driver-env-first-row-canary \
+    a_second_row_is_served
 host_job host_group_row "trap: a refusal in the personality's words" trap-tests a_refused_personality_call_answers_in_its_words
 host_job host_canary_row "trap: refusal in the native word canary" trap-tests personality-refusal-native-word-canary \
     a_refused_personality_call_answers_in_its_words
@@ -15119,6 +15127,21 @@ host_job host_canary_row "power: PM halt partition canary" power-tests pm-partit
     a_power_off_resets_into_the_halt_partition
 host_job host_canary_row "usb: arena clean canary" usb-tests canary-arena-clean \
     a_noncoherent_controller_enumerates_through_a_hub_and_reuses_its_pages
+# A class driver in ring 3 (azos_usb::ring3, tests/host/usb-tests `ring3`): the
+# bridge hands the controller only buffers inside the driver's window, serves
+# only claims it offered, and cleans the caches around a transfer.
+host_job host_canary_row "usb: ring-3 window unchecked canary" usb-tests canary-window-unchecked \
+    transfer_outside_window_refused
+host_job host_canary_row "usb: ring-3 claim unchecked canary" usb-tests canary-claim-unchecked \
+    unoffered_claim_is_denied
+host_job host_canary_row "usb: ring-3 no cache sync canary" usb-tests canary-bridge-no-sync \
+    noncoherent_sync_by_bridge
+# The HID driver's two ring-3 halves: the kernel's proxy admits nothing the
+# policy refused, and an event word naming no interface is a strike.
+host_job host_canary_row "usb-hid: ring-3 no admission canary" usb-hid-tests canary-ring3-no-admission \
+    ring3::unadmitted_not_bound
+host_job host_canary_row "usb-hid: ring-3 event device canary" usb-hid-tests canary-ring3-event-dev \
+    forged_events_cut_the_driver_off
 # USB HID (azos_usb_hid): each canary puts one report-decoding or authorization
 # bug back (a phantom report taken for keys, a report ID not skipped, an unsigned
 # axis, modifiers after their report's keys, a hub tier not compared, a keyboard
@@ -17098,7 +17121,7 @@ host_job host_canary_row "sched: fair wake lag canary (host)" sched-policy-tests
 host_job host_canary_row "sched: fair tree augmentation canary (host)" sched-policy-tests eevdf-tree-canary \
     the_tree_picks_what_the_list_picks_over_random_sequences
 # A real board has no rangefinder driver: the refusal must leave a record
-# (`drivers-tests` stands in for `azos_drv_sys` with `ON_QEMU` false; a QEMU
+# (`drivers-tests` stands in for `azos_drv_base` with `ON_QEMU` false; a QEMU
 # kernel never refuses).
 host_job host_canary_row "rangefinder: refusal record canary (host)" drivers-tests rangefinder-record-canary \
     a_board_with_no_driver_records_the_refusal
@@ -17901,7 +17924,7 @@ test_host_features "topology(lx-server)" \
 #   patches; relibc's MIT notice
 #   travels (LICENSES/MIT.txt, NOTICE). A fresh clone fetches a tree with
 #   `tools/build/third_party_fetch.sh <name>`: nothing fetches one by accident.
-# * `Kconfig gates`: azos_limits refuses LINUX_DRIVERS without
+# * `Kconfig gates`: azos_limits refuses FOREIGN_DRIVERS_LX without
 #   LX_SERVER_SKELETON, and builds with the pair. Its
 #   own target dir: a different KCONFIG_CONFIG must not leave a stale
 #   azos_limits in the shared one.
@@ -17998,6 +18021,16 @@ lx_limits_row() { # <label> <args>
 # Documentation/lx-limits.md: line and symbol ceilings of the leaf-driver layer; the canary lowers each once.
 ci_row "lx: limits lint" lx_limits_row "lx: limits lint" ""
 ci_row "lx: limits lint canary" lx_limits_row "lx: limits lint canary" "--self-test"
+driver_env_row() { # <label> <args>
+    local label="$1" args="$2" out
+    printf "  %-26s" "${label}..."
+    if out="$(python3 "${REPO_ROOT}/tools/lint/driver_env_lint.py" $args 2>&1)"; then ok
+    else bad; printf '%s\n' "$out" | sed -n '1,6p' | sed 's/^/      /'; fi
+}
+# tools/lint/driver_env_lint.py: each foreign driver environment is its crates and one
+# row, and nothing outside the row reads its facts; the canary adds a second row alone.
+ci_row "foreign drivers: env lint" driver_env_row "foreign drivers: env lint" ""
+ci_row "foreign drivers: env lint canary" driver_env_row "foreign drivers: env lint canary" "--self-test"
 abi_snapshot_row() { # <label> <args>
     local label="$1" args="$2" out
     printf "  %-26s" "${label}..."
@@ -18026,8 +18059,8 @@ lx_kconfig_row() {
     local tdir="$AZOS_OUT/target/lx-kconfig" cfg="$AZOS_OUT/target/lx-kconfig/lx.config" out
     mkdir -p "$tdir"
     local case lines want got
-    for case in "LINUX_DRIVERS alone|CONFIG_LINUX_DRIVERS=y|refuse" \
-                "skeleton|CONFIG_LINUX_DRIVERS=y CONFIG_LX_SERVER_SKELETON=y|build"; do
+    for case in "FOREIGN_DRIVERS_LX alone|CONFIG_FOREIGN_DRIVERS_LX=y|refuse" \
+                "skeleton|CONFIG_FOREIGN_DRIVERS_LX=y CONFIG_LX_SERVER_SKELETON=y|build"; do
         lines="$(printf '%s' "$case" | cut -d'|' -f2)"; want="$(printf '%s' "$case" | cut -d'|' -f3)"
         cp "$PRIMARY_CONFIG" "$cfg"
         printf '%s\n' $lines >> "$cfg"
@@ -27630,6 +27663,43 @@ PYEOF
         dev_reset_verdict "$mode" "$log" USB xhci '\[USB\] xhci timed out after [0-9]* ms: device reset' \
             'USB\] (mass storage sector 0 read: boot signature present|volume mounted at /usb: FAT32)'
     }
+    # The USB HID class driver placed in ring 3 (Kconfig DRV_USB_HID_PLACEMENT =
+    # ring3): HIDDRV.ELF is started from its row, says hello, is offered the
+    # keyboard's interface after the kernel's admission (`usb-authorize`), and
+    # the keyboard's interface is reported as offered. Written for the test
+    # phase; not run yet.
+    usb_hid3_row() { # usb_hid3_row <riscv64|aarch64>
+        local isa="$1" cfg dsrc
+        printf "  %-26s" "usb: HID driver in ring 3 (${isa})..."
+        mkdir -p "$CI_LOG_DIR"
+        local log="$CI_LOG_DIR/usb-hid3-$isa.log" kcopy="$CI_LOG_DIR/kernel-usb-hid3-$isa"
+        cfg="$CI_LOG_DIR/usb-hid3-$isa.config"
+        { grep -vE '^(# )?CONFIG_DRV_USB_HID_PLACEMENT_(KERNEL|RING3)[= ]' "$KCONFIG_CONFIG"
+          printf '%s\n' CONFIG_DRV_USB_HID_PLACEMENT_RING3=y
+        } >"$cfg" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig Kconfig >/dev/null 2>&1 \
+            && grep -q '^CONFIG_USERSPACE_HIDDRV=y$' "$cfg" || { bad; echo "      the ring-3 HID configuration did not expand"; return; }
+        if [ "$isa" = riscv64 ]; then
+            dsrc=$AZOS_OUT/build/disk.img
+            KCONFIG_CONFIG="$cfg" kbuild "qemu,pci,usb-xhci" || return; ci_kernel_check || return; cp "$KERNEL" "$kcopy"
+        else
+            dsrc=$AZOS_OUT/build/disk-aarch64.img
+            KCONFIG_CONFIG="$cfg" a64_kbuild "qemu,pci,usb-xhci" || return; a64_kernel_check || return; cp "$A64_IMG" "$kcopy"
+        fi
+        fresh_disk "$dsrc" || return
+        rm -f "$log"
+        par_ready
+        local dev=(-m 256M -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0)
+        if [ "$isa" = riscv64 ]; then
+            "$QEMU" -machine virt -nographic -bios default -smp 2 -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
+        else
+            "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
+        fi
+        dev_boot_wait $! "$log" 90 "interface\\(s\\) offered to the ring-3 driver"
+        rm -f "$kcopy"
+        if grep -q 'HIDDRV\] serving' "$log" && grep -q 'USB-HID\] 1 interface(s) offered to the ring-3 driver' "$log"; then ok
+        else bad; grep -m3 -E 'HIDDRV|USB-HID|panic' "$log" | sed 's/^/      /'; fi
+    }
+    par "usb: HID driver in ring 3 (riscv64)" usb_hid3_row riscv64
     par "usb: timeout resets once (riscv64)" usb_reset_row riscv64 once
     par "usb: second timeout latches (riscv64)" usb_reset_row riscv64 twice
     kbuild "qemu"
@@ -29041,7 +29111,7 @@ PYEOF
     # The console's interrupts-masked window: the lat smoke's
     # load prints a ~100-byte line every other period, and with `lat-trace`
     # the tracer names the worst masked windows by site. Every window at a
-    # console site (`crates/drivers/sys/src/uart.rs`) must be at most
+    # console site (`crates/drivers/console/src/uart.rs`) must be at most
     # 2,000 ns of -icount time. Kernel lines are formatted before the UART
     # lock (`kernel_print`) and copied into the TX ring in blocks
     # (`TxRing::put`): measured 1,800 ns riscv64, 1,935 ns aarch64, the same
@@ -29145,11 +29215,11 @@ PYEOF
             fi
             return
         fi
-        if ! printf '%s\n' "$sites" | qgrep -q 'site=crates/drivers/sys/src/uart.rs:'; then
+        if ! printf '%s\n' "$sites" | qgrep -q 'site=crates/drivers/console/src/uart.rs:'; then
             bad; echo "      no console window among the $(printf '%s\n' "$sites" | wc -l | tr -d ' ') traced sites (did the load print?); the worst five:"
             printf '%s\n' "$sites" | sed -n 1,5p | sed 's/^/      /'; echo "      log kept: $log"; return
         fi
-        worst="$(printf '%s\n' "$sites" | grep 'site=crates/drivers/sys/src/uart.rs:' \
+        worst="$(printf '%s\n' "$sites" | grep 'site=crates/drivers/console/src/uart.rs:' \
             | sed -n 's/.* max_ns=\([0-9]*\) .*/\1/p' | sort -n | sed -n '$p')"
         if [ -z "$worst" ] || [ "$worst" -gt 2000 ]; then
             bad; echo "      console masked window ${worst:-?} ns > 2000 ns:"
@@ -33636,7 +33706,7 @@ par -h -s "hv: riscv64 guest enters (h=on)" hv_guest_enter_rv
 
 # ── The module loader end to end (both ISAs) ────
 #
-# `lx-server` kernels (Kconfig LINUX_DRIVERS + LX_SERVER_SKELETON) start the
+# `lx-server` kernels (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON) start the
 # empty Linux driver server LXSRV.ELF from its topology row; only
 # `build/disk-lx.img` / `build/disk-aarch64-lx.img` carry it and the test
 # module LXTEST.KO (our own C, compiled to an ET_REL `.ko` by `make
@@ -33945,59 +34015,59 @@ PY
         grep -aE "\[LXSRV\]|\[LX\]" "$log" | tr -d '\r' | sed -n '1,8p' | sed 's/^/        /'
     fi
 }
-par_row lx_module_row "lx: module loads and runs"        rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        load   PASS
-par_row lx_module_row "lx: module tamper refused"        rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        tamper PASS
-par_row lx_module_row "lx: tamper canary (no digest)"    rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-verify-canary" tamper FAIL
-par_row lx_module_row "lx: W^X canary (text writable)"   rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-wx-canary"     load   FAIL
+par_row lx_module_row "lx: module loads and runs"        rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        load   PASS
+par_row lx_module_row "lx: module tamper refused"        rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        tamper PASS
+par_row lx_module_row "lx: tamper canary (no digest)"    rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-verify-canary" tamper FAIL
+par_row lx_module_row "lx: W^X canary (text writable)"   rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-wx-canary"     load   FAIL
 par_row lx_module_row "lx: default kernel, no server"    rv  "qemu"                  off    PASS
-par_row lx_module_row "lx: default-off canary"           rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        off    FAIL
-par_row lx_module_row "lx: post-relocation tamper refused"     rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
-par_row lx_module_row "lx: post-relocation canary (no digest)" rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
-par_row lx_module_row "lx: post-relocation commit-first canary"  rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-commit-first
-par_row lx_module_row "lx: post-relocation option off loads"   rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
-par_row lx_module_row "lx: post-relocation option-off canary"  rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
+par_row lx_module_row "lx: default-off canary"           rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        off    FAIL
+par_row lx_module_row "lx: post-relocation tamper refused"     rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
+par_row lx_module_row "lx: post-relocation canary (no digest)" rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
+par_row lx_module_row "lx: post-relocation commit-first canary"  rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-commit-first
+par_row lx_module_row "lx: post-relocation option off loads"   rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
+par_row lx_module_row "lx: post-relocation option-off canary"  rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
 # Device-justified loading (Kconfig LX_MODULE_MAP_PER_ID, on by default with
-# LINUX_DRIVERS): with the second test node absent only the test leaf is listed,
+# FOREIGN_DRIVERS_LX): with the second test node absent only the test leaf is listed,
 # loaded and admitted; the option off lists the whole class; one server per
 # device (LX_SERVER_PER_DEVICE) lists the first device's leaf. The canary admits
 # what the map lists, so the probe gets a token. Rows that need the Kbuild
 # modules skip without them.
-par_row lx_module_row "lx: unlisted module refused (rv)"          rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" unlisted PASS lx-skel-xz-absent
-par_row lx_module_row "lx: unlisted module canary (rv)"           rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" unlisted FAIL lx-skel-xz-absent,lx-unjustified
-par_row lx_module_row "lx: option off lists the whole class (rv)" rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" whole-class PASS lx-skel-xz-absent
-par_row lx_module_row "lx: option-off canary (rv)"                rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server,lx-map-per-id" whole-class FAIL lx-skel-xz-absent
-par_row lx_module_row "lx: one server per device (rv)"            rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_SERVER_PER_DEVICE=y,lx-server" per-device PASS
-par_row lx_module_row "lx: per-id off loads (rv)"                 rv  "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" load PASS
-par_row lx_module_row "aarch64 lx: unlisted module refused"       arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" unlisted PASS lx-skel-xz-absent
-par_row lx_module_row "aarch64 lx: unlisted module canary"        arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" unlisted FAIL lx-skel-xz-absent,lx-unjustified
-par_row lx_module_row "aarch64 lx: one server per device"         arm "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_SERVER_PER_DEVICE=y,lx-server" per-device PASS
-par_row lx_module_row "aarch64 lx: option off lists the whole class" arm "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" whole-class PASS lx-skel-xz-absent
-par_row lx_module_row "aarch64 lx: module loads and runs"     arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        load   PASS
-par_row lx_module_row "aarch64 lx: module tamper refused"     arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        tamper PASS
-par_row lx_module_row "aarch64 lx: tamper canary"             arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-verify-canary" tamper FAIL
-par_row lx_module_row "aarch64 lx: W^X canary"                arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-wx-canary"     load   FAIL
-par_row lx_module_row "aarch64 lx: post-relocation tamper refused"     arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
-par_row lx_module_row "aarch64 lx: post-relocation canary (no digest)" arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
-par_row lx_module_row "aarch64 lx: post-relocation commit-first canary"  arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-commit-first
-par_row lx_module_row "aarch64 lx: post-relocation option off loads"   arm "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
-par_row lx_module_row "aarch64 lx: post-relocation option-off canary"  arm "qemu,CONFIG_LINUX_DRIVERS=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
-par_row lx_module_row "aarch64 lx: cooperative tasks"         arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        tasks        PASS
-par_row lx_module_row "aarch64 lx: tasks clock canary"        arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        tasks-canary FAIL
-par_row lx_module_row "lx: Kbuild xz_dec.ko runs (rv)"         rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        linux        PASS
-par_row lx_module_row "lx: Kbuild module tamper refused (rv)"  rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        linux-tamper PASS
-par_row lx_module_row "lx: Kbuild fixture canary (rv)"         rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        linux-other  FAIL
-par_row lx_module_row "lx: Kbuild xz_dec.ko runs (arm)"        arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        linux        PASS
-par_row lx_module_row "lx: Kbuild module tamper refused (arm)" arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        linux-tamper PASS
-par_row lx_module_row "lx: Kbuild fixture canary (arm)"        arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        linux-other  FAIL
+par_row lx_module_row "lx: unlisted module refused (rv)"          rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" unlisted PASS lx-skel-xz-absent
+par_row lx_module_row "lx: unlisted module canary (rv)"           rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" unlisted FAIL lx-skel-xz-absent,lx-unjustified
+par_row lx_module_row "lx: option off lists the whole class (rv)" rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" whole-class PASS lx-skel-xz-absent
+par_row lx_module_row "lx: option-off canary (rv)"                rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server,lx-map-per-id" whole-class FAIL lx-skel-xz-absent
+par_row lx_module_row "lx: one server per device (rv)"            rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_SERVER_PER_DEVICE=y,lx-server" per-device PASS
+par_row lx_module_row "lx: per-id off loads (rv)"                 rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" load PASS
+par_row lx_module_row "aarch64 lx: unlisted module refused"       arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" unlisted PASS lx-skel-xz-absent
+par_row lx_module_row "aarch64 lx: unlisted module canary"        arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" unlisted FAIL lx-skel-xz-absent,lx-unjustified
+par_row lx_module_row "aarch64 lx: one server per device"         arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_SERVER_PER_DEVICE=y,lx-server" per-device PASS
+par_row lx_module_row "aarch64 lx: option off lists the whole class" arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" whole-class PASS lx-skel-xz-absent
+par_row lx_module_row "aarch64 lx: module loads and runs"     arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        load   PASS
+par_row lx_module_row "aarch64 lx: module tamper refused"     arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        tamper PASS
+par_row lx_module_row "aarch64 lx: tamper canary"             arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-verify-canary" tamper FAIL
+par_row lx_module_row "aarch64 lx: W^X canary"                arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-wx-canary"     load   FAIL
+par_row lx_module_row "aarch64 lx: post-relocation tamper refused"     arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
+par_row lx_module_row "aarch64 lx: post-relocation canary (no digest)" arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
+par_row lx_module_row "aarch64 lx: post-relocation commit-first canary"  arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-commit-first
+par_row lx_module_row "aarch64 lx: post-relocation option off loads"   arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
+par_row lx_module_row "aarch64 lx: post-relocation option-off canary"  arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
+par_row lx_module_row "aarch64 lx: cooperative tasks"         arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        tasks        PASS
+par_row lx_module_row "aarch64 lx: tasks clock canary"        arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        tasks-canary FAIL
+par_row lx_module_row "lx: Kbuild xz_dec.ko runs (rv)"         rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux        PASS
+par_row lx_module_row "lx: Kbuild module tamper refused (rv)"  rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux-tamper PASS
+par_row lx_module_row "lx: Kbuild fixture canary (rv)"         rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux-other  FAIL
+par_row lx_module_row "lx: Kbuild xz_dec.ko runs (arm)"        arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux        PASS
+par_row lx_module_row "lx: Kbuild module tamper refused (arm)" arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux-tamper PASS
+par_row lx_module_row "lx: Kbuild fixture canary (arm)"        arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux-other  FAIL
 # The vDSO hwcap word (ID registers / device tree), lxbase's CRC
 # path chosen from it, the kernel SHA-256 path, and lxsrv's counter frequency
 # equal to the kernel's. The canary clears the CRC32 bit: lxbase must fall
 # back to its tables (and still decode correctly), so the row goes red.
-par_row lx_module_row "lx: hwcap (rv)"                         rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        hwcap        PASS
-par_row lx_module_row "lx: hwcap + zknh SHA-256 (rv)"          rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        zknh         PASS
-par_row lx_module_row "lx: hwcap (arm)"                        arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server"        hwcap        PASS
-par_row lx_module_row "lx: hwcap canary, CRC32 bit cleared (arm)" arm "qemu,CONFIG_LINUX_DRIVERS=y,lx-server,hwcap-clear-canary" hwcap-canary FAIL
-par_row lx_module_row "lx: hwcap canary, Zbc bit cleared (rv)"    rv  "qemu,CONFIG_LINUX_DRIVERS=y,lx-server,hwcap-clear-canary" hwcap-canary FAIL
+par_row lx_module_row "lx: hwcap (rv)"                         rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        hwcap        PASS
+par_row lx_module_row "lx: hwcap + zknh SHA-256 (rv)"          rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        zknh         PASS
+par_row lx_module_row "lx: hwcap (arm)"                        arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        hwcap        PASS
+par_row lx_module_row "lx: hwcap canary, CRC32 bit cleared (arm)" arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server,hwcap-clear-canary" hwcap-canary FAIL
+par_row lx_module_row "lx: hwcap canary, Zbc bit cleared (rv)"    rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server,hwcap-clear-canary" hwcap-canary FAIL
 # ── RC input and geofence wired into the safety path ─────────────
 #
 # The RC receiver and the geofence were inert (no byte source

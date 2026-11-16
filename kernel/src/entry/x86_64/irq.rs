@@ -50,7 +50,7 @@ pub fn arm_periodic_timer(period: u64) {
     use azos_arch::{Cpu, ARCH};
     TICK_PERIOD.store(period, Ordering::Relaxed);
     let now = ARCH.now_ticks();
-    azos_drv_sys::timebase::program_at(0, now.wrapping_add(period));
+    azos_time::program_at(0, now.wrapping_add(period));
 }
 
 /// The interrupt arm of [`super::trap::x86_64_trap_entry`]: the generic bracket
@@ -218,7 +218,7 @@ fn device(cpu: u32, gsi: u32) -> bool {
     if gsi == COM1_GSI.load(Ordering::Relaxed) {
         let resched = Kernel::console_rx().1;
         // Edge-triggered: a cause still pending gets a fresh edge.
-        azos_drv_sys::uart::irq_rearm();
+        azos_console::uart::irq_rearm();
         CHIP.complete(cpu, gsi);
         return resched;
     }
@@ -276,7 +276,7 @@ fn timer_tick() {
     let period = TICK_PERIOD.load(Ordering::Relaxed);
     let now = ARCH.now_ticks();
     if period != 0 {
-        azos_drv_sys::timebase::program_at(0, now.wrapping_add(period));
+        azos_time::program_at(0, now.wrapping_add(period));
     }
     let ticks = TICK_COUNT.fetch_add(1, Ordering::Release) + 1;
     if let Some(slot) = TICK_PER_HART.get(azos_sched::smp::current_cpu_id()) {
@@ -289,7 +289,7 @@ fn timer_tick() {
 
     if period != 0 {
         if let Some(d) = azos_sched::nearest_timer_deadline() {
-            azos_drv_sys::timebase::arm_if_earlier(d);
+            azos_time::arm_if_earlier(d);
         }
     }
 }

@@ -94,7 +94,7 @@ pub(crate) fn report_refused_cpus() {
         if fact != 0 {
             let (i, value) = (fact as usize - 1, slot[1].load(Ordering::Relaxed));
             let boot = COMMITTED[i].load(Ordering::Acquire);
-            azos_drv_sys::kerr!("[SMP] CPU {} refused: {} differs from the boot CPU ({:#x}, boot {:#x}): it stays offline", cpu, FACTS[i], value, boot);
+            azos_records::kerr!("[SMP] CPU {} refused: {} differs from the boot CPU ({:#x}, boot {:#x}): it stays offline", cpu, FACTS[i], value, boot);
             azos_decision::record(azos_decision::Rule::CpuRefused, azos_decision::Verdict::Refuse, cpu as u32, [i as u64, boot, value]);
             refused += 1;
         }
@@ -220,7 +220,7 @@ pub(crate) fn report_core_classes(cpus: usize, classes: u64) {
     if topo::ASYM {
         kprintln!("[TOPO] {} core classes: the biggest is class 0", classes);
     } else if !canary!("asym-n-silent") {
-        azos_drv_sys::kwarn!("[TOPO] {} core classes but SCHED_ASYM_CPUS is off: every CPU counts as equal", classes);
+        azos_records::kwarn!("[TOPO] {} core classes but SCHED_ASYM_CPUS is off: every CPU counts as equal", classes);
         let _id = azos_decision::record_receipt(azos_decision::Rule::AsymCpus, azos_decision::Verdict::Place, cpus as u32, [classes, 0, 0]);
         #[cfg(feature = "ktest")]
         ASYM_OFF_RECEIPT.store(_id, Ordering::Relaxed);
@@ -265,7 +265,7 @@ pub(crate) fn install_topology(num_cpus: usize, dtb_ptr: usize) {
         }
     }
     if built.capacity_partial {
-        azos_drv_sys::kwarn!("[TOPO] only some CPUs state capacity-dmips-mhz: every CPU counts as equal");
+        azos_records::kwarn!("[TOPO] only some CPUs state capacity-dmips-mhz: every CPU counts as equal");
     }
     if !topo::ASYM {
         kprintln!("[TOPO] capacity {} on every CPU (SCHED_ASYM_CPUS off)", topo::CAPACITY_SCALE);
@@ -280,6 +280,6 @@ pub(crate) fn install_topology(num_cpus: usize, dtb_ptr: usize) {
         report_core_classes(n, built.class_count() as u64);
     }
     if topo::irregular() {
-        azos_drv_sys::kwarn!("[TOPO] the firmware's levels do not nest: groups merged until each holds the one inside it");
+        azos_records::kwarn!("[TOPO] the firmware's levels do not nest: groups merged until each holds the one inside it");
     }
 }

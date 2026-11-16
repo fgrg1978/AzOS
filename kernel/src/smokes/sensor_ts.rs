@@ -37,7 +37,7 @@ static STAMPS_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 static FRESH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn sleep_ms(ms: u64) {
-    let dl = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ * ms / 1000;
+    let dl = azos_time::now() + azos_time::TIMER_FREQ * ms / 1000;
     azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
 }
 
@@ -48,9 +48,9 @@ pub(crate) fn sensor_ts_smoke_task(_: usize) {
     use core::sync::atomic::Ordering as O;
 
     // The `imu` task's first publication, waited for on the clock (10 s).
-    let give_up = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ * 10;
+    let give_up = azos_time::now() + azos_time::TIMER_FREQ * 10;
     while IMU_SENSOR.published() == 0 {
-        if azos_drv_sys::timebase::now() >= give_up {
+        if azos_time::now() >= give_up {
             kprintln!("[SENSORTS] FAILED: no IMU sample reached the sensor bus in 10 s");
             return;
         }
@@ -65,9 +65,9 @@ pub(crate) fn sensor_ts_smoke_task(_: usize) {
     let (mut answered, mut inside, mut monotonic) = (0u32, true, true);
     let mut last = 0u64;
     for _ in 0..READS {
-        let before = azos_drv_sys::timebase::now();
+        let before = azos_time::now();
         let got = azos_imu::imu_read_scaled_stamped();
-        let after = azos_drv_sys::timebase::now();
+        let after = azos_time::now();
         if let Some((_, acq)) = got {
             answered += 1;
             inside &= acq >= before && acq <= after;
@@ -78,7 +78,7 @@ pub(crate) fn sensor_ts_smoke_task(_: usize) {
     }
 
     // 2. The bus, as the behaviour loop snapshots it.
-    let now = azos_drv_sys::timebase::vdso_ns(azos_drv_sys::timebase::now());
+    let now = azos_time::vdso_ns(azos_time::now());
     let mut s = SensorState::new();
     SENSOR_BUS.snapshot_at(&mut s, now);
     let age = now.saturating_sub(IMU_SENSOR.latest().map_or(0, |i| i.acq_ns));
@@ -87,9 +87,9 @@ pub(crate) fn sensor_ts_smoke_task(_: usize) {
     // A stale bus sample: give L0 its grace (1 s) and up to half a second
     // more to act on it, judging fresh snapshots, as the behaviour loop does.
     if !s.imu_valid {
-        let until = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ * 3 / 2;
+        let until = azos_time::now() + azos_time::TIMER_FREQ * 3 / 2;
         while verdict.violation == azos_behavior::safety::SafetyViolation::None
-            && azos_drv_sys::timebase::now() < until
+            && azos_time::now() < until
         {
             sleep_ms(100);
             let mut s2 = SensorState::new();

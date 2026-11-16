@@ -2046,7 +2046,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         }
     }
     // L0: the Linux driver server skeleton, only under `lx-server`
-    // (Kconfig LINUX_DRIVERS + LX_SERVER_SKELETON). One capability, READ on
+    // (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON). One capability, READ on
     // the entropy pool, for its allocator (`LXSRV_CAPS`); never an actuator
     // (`Motor`, `Pwm`, `Gpio`, `Estop`): a Linux server holds none, and the
     // skeleton needs nothing else (it opens its module read-only, which
@@ -2387,6 +2387,19 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             .expect("default_minimal_topology: EXT4D.ELF push failed");
         topo.set_last_task_mem_pages(EXT4D_MEM_PAGES);
         topo.set_last_task_start(true);
+    }
+    // The ring-3 USB HID driver ([`HIDDRV_ROW`], Kconfig
+    // DRV_USB_HID_PLACEMENT = ring3): its whole authority is the region the
+    // kernel shares with it (`MemObj usb.hid`). The controller, the core and
+    // the decision of which device binds stay in the kernel. Started at boot,
+    // restarted by the component manager; a restart says hello and finds its
+    // interfaces offered again.
+    if HIDDRV_ROW {
+        topo.push_task(MaybeStr::from_bytes(TASK_HIDDRV_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), SERVICE_PRIORITY, HIDDRV_CAPS)
+            .expect("default_minimal_topology: HIDDRV.ELF push failed");
+        topo.set_last_task_mem_pages(RING3_DRIVER_MEM_PAGES);
+        topo.set_last_task_start(true);
+        topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }
     // The reference auditor (`userspace/services/audref`, Kconfig USERSPACE_AUDREF):
     // the auditor role and the grant a certified vendor's row would ask for,
@@ -3148,6 +3161,19 @@ pub const EXT4D_CAPS: &[CapSpec] = &[
         target: MaybeStr::from_bytes(b"fs.share"), transfer: false, ops: 0,
     },
 ];
+/// The ring-3 USB HID driver's image, the name of its row.
+pub const TASK_HIDDRV_IMAGE: &[u8] = b"HIDDRV.ELF";
+/// Does this topology declare the ring-3 USB HID driver? Only when the class
+/// driver is placed in ring 3 (Kconfig `DRV_USB_HID_PLACEMENT`, the kernel's
+/// `usb-hid-ring3`) and the volume carries the image (Kconfig
+/// `USERSPACE_HIDDRV`).
+pub const HIDDRV_ROW: bool = cfg!(feature = "usb-hid-ring3") && azos_limits::USERSPACE_HIDDRV;
+/// `HIDDRV.ELF`'s one grant: the region it shares with the kernel.
+pub const HIDDRV_CAPS: &[CapSpec] = &[CapSpec {
+    kind: CapKind::MemObj,
+    perms: CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP),
+    target: MaybeStr::from_bytes(b"usb.hid"), transfer: false, ops: 0,
+}];
 /// The basic utilities' image (`userspace/lib/coreutils`): the file and text
 /// tools, with the write trees and nothing else.
 pub const TASK_COREUTIL_IMAGE: &[u8] = b"COREUTIL.ELF";

@@ -73,7 +73,7 @@ fn forget(fs: &'static dyn FileSystem, key: Option<&InodeKey>, from: u64) {
         // written back until a later call has forgotten it, so the file's
         // reads go to the backend and its writes and write-backs fail with
         // `Io` meanwhile; nothing old reaches whatever has the name now.
-        azos_drv_sys::kerr!("[FS] page cache: pages of a changed file are held; the file is unserved until they go");
+        azos_records::kerr!("[FS] page cache: pages of a changed file are held; the file is unserved until they go");
     }
 }
 
@@ -121,7 +121,7 @@ pub(crate) fn install_page_cache() {
     // carries the budget of the kernel's own Domain, which runs the
     // `limit == 0` arm of `domain_budget` that `fs-wb` takes every pass.
     if !azos_fs::page_cache_installed() {
-        azos_drv_sys::kerr!("[FS] page cache NOT installed: the file layer refused the hooks");
+        azos_records::kerr!("[FS] page cache NOT installed: the file layer refused the hooks");
         return;
     }
     kprintln!(

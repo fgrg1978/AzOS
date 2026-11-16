@@ -66,18 +66,18 @@ static HANDLED: AtomicU32 = AtomicU32::new(0);
 
 
 fn us_to_ticks(us: u64) -> u64 {
-    us * (azos_drv_sys::timebase::TIMER_FREQ / 1_000_000).max(1)
+    us * (azos_time::TIMER_FREQ / 1_000_000).max(1)
 }
 
 fn burn(us: u64) {
-    let until = azos_drv_sys::timebase::now() + us_to_ticks(us);
-    while azos_drv_sys::timebase::now() < until {
+    let until = azos_time::now() + us_to_ticks(us);
+    while azos_time::now() < until {
         core::hint::spin_loop();
     }
 }
 
 fn sleep_us(us: u64) {
-    let until = azos_drv_sys::timebase::now() + us_to_ticks(us);
+    let until = azos_time::now() + us_to_ticks(us);
     azos_sched::task_block(azos_sched::WaitReason::Timer(until));
 }
 
@@ -106,16 +106,16 @@ fn handler(cpu: usize) {
             tid,
             // Wake every few ms to look at STOP.
             azos_abi::time::ticks_to_ns(
-                azos_drv_sys::timebase::now() + us_to_ticks(5_000),
-                azos_drv_sys::timebase::TIMER_FREQ,
+                azos_time::now() + us_to_ticks(5_000),
+                azos_time::TIMER_FREQ,
             ),
-            || azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ),
+            || azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ),
             |until| {
                 let reason = match until {
                     None => azos_sched::WaitReason::Port(port),
                     Some(ns) => azos_sched::WaitReason::Timer(azos_abi::time::ns_to_ticks_ceil(
                         ns,
-                        azos_drv_sys::timebase::TIMER_FREQ,
+                        azos_time::TIMER_FREQ,
                     )),
                 };
                 azos_sched::task_block(reason);
@@ -215,14 +215,14 @@ azos_ktest::ktest_late! {
         azos_sched::task_create_affinity("irq-device", device, 0, DEVICE_PRIO, cpu as i8);
 
         // Let the storm run, then stop both.
-        let t0 = azos_drv_sys::timebase::now();
+        let t0 = azos_time::now();
         azos_syscall::sleep::sleep_ms(RUN_MS);
         crate::ktest::until(|| irq_bind::irq_overruns() != overruns0);
         STOP.store(true, Ordering::Release);
         crate::ktest::wait("the storm's tasks never ended", || {
             HANDLER_DONE.load(Ordering::Acquire) && DEVICE_DONE.load(Ordering::Acquire)
         })?;
-        let ran_us = azos_drv_sys::timebase::now().wrapping_sub(t0) / us_to_ticks(1);
+        let ran_us = azos_time::now().wrapping_sub(t0) / us_to_ticks(1);
 
         let (top, late, handled) = (
             TOP_HALVES.load(Ordering::Relaxed),
@@ -230,7 +230,7 @@ azos_ktest::ktest_late! {
             HANDLED.load(Ordering::Relaxed),
         );
         let overruns = irq_bind::irq_overruns() - overruns0;
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "# irq_storm_is_contained: {} deliveries, {} to a throttled handler, {} handled, {} overruns",
             top, late, handled, overruns
         );

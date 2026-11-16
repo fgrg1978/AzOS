@@ -26,7 +26,8 @@ ramfb-va-canary = ["qemu"]
 azos_drvkit = { workspace = true, features = ["window"] }
 azos_arch    = { workspace = true }
 azos_drv_base = { workspace = true }
-azos_drv_sys  = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
 azos_limits  = { package = "azos_limits_core", path = "../../core/limits/core" }
 azos_fb      = { workspace = true }
 azos_mm      = { workspace = true }

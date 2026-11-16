@@ -780,29 +780,29 @@ def test_no_defconfig_enables_unimplemented_options() -> None:
             cfg = Path(td) / d.name
             shutil.copyfile(d, cfg)
             out = _expand(cfg.read_text(encoding="utf-8").splitlines(), Path(td), d.name)
-            on = [l for l in out if (l.startswith("CONFIG_LX_") or l.startswith("CONFIG_LINUX_DRIVERS")
+            on = [l for l in out if (l.startswith("CONFIG_LX_") or l.startswith("CONFIG_FOREIGN_DRIVERS_LX")
                                      or l.startswith("CONFIG_USERSPACE_GPL")) and l.endswith("=y")]
             assert not on, f"{d.name} enables {on}"
 
 
 def test_lx_server_skeleton_reaches_the_build() -> None:
-    """LINUX_DRIVERS + LX_SERVER_SKELETON emits `lx-server`
+    """FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON emits `lx-server`
     (the module loader and the empty server); the skeleton cannot be chosen
-    without LINUX_DRIVERS (Kconfig `if`), and neither alone emits anything."""
+    without FOREIGN_DRIVERS_LX (Kconfig `if`), and neither alone emits anything."""
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
         t = Path(td)
-        _expand(["CONFIG_LINUX_DRIVERS=y", "CONFIG_LX_SERVER_SKELETON=y"], t, "lx.config")
+        _expand(["CONFIG_FOREIGN_DRIVERS_LX=y", "CONFIG_LX_SERVER_SKELETON=y"], t, "lx.config")
         _t, feats = parse_output(run_bridge(t / "lx.config"))
-        assert "lx-server" in feats, f"LINUX_DRIVERS+LX_SERVER_SKELETON: got {feats}"
+        assert "lx-server" in feats, f"FOREIGN_DRIVERS_LX+LX_SERVER_SKELETON: got {feats}"
         out = _expand(["CONFIG_LX_SERVER_SKELETON=y"], t, "sk.config")
-        assert "CONFIG_LX_SERVER_SKELETON=y" not in out, "the skeleton survived without LINUX_DRIVERS"
+        assert "CONFIG_LX_SERVER_SKELETON=y" not in out, "the skeleton survived without FOREIGN_DRIVERS_LX"
         _t, feats = parse_output(run_bridge(t / "sk.config"))
-        assert "lx-server" not in feats, f"skeleton without LINUX_DRIVERS emitted {feats}"
-        _expand(["CONFIG_LINUX_DRIVERS=y"], t, "ld.config")
+        assert "lx-server" not in feats, f"skeleton without FOREIGN_DRIVERS_LX emitted {feats}"
+        _expand(["CONFIG_FOREIGN_DRIVERS_LX=y"], t, "ld.config")
         _t, feats = parse_output(run_bridge(t / "ld.config"))
-        assert "lx-server" not in feats, f"LINUX_DRIVERS alone emitted {feats}"
+        assert "lx-server" not in feats, f"FOREIGN_DRIVERS_LX alone emitted {feats}"
 
 
 def _isa(cfg: Path, *flags: str) -> str:

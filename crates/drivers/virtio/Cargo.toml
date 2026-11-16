@@ -67,7 +67,9 @@ azos_sync        = { workspace = true }
 azos_drv_api     = { workspace = true }
 azos_drv_base    = { workspace = true }
 azos_drv_input   = { workspace = true }
-azos_drv_sys     = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
+azos_console = { workspace = true }
 azos_dma         = { workspace = true }
 azos_devif       = { workspace = true }
 azos_limits      = { package = "azos_limits_io", path = "../../core/limits/io" }

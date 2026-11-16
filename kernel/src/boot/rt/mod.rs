@@ -12,15 +12,15 @@ fn current_task_is_rt() -> bool {
 /// canary `rt-console-own`: the canary's task is told to wait for the wire.
 fn rt_console_caller() -> u8 {
     if !current_task_is_rt() {
-        return azos_drv_sys::uart::RT_CALLER_NONE;
+        return azos_console::uart::RT_CALLER_NONE;
     }
     if (canary!("rt-console-own") || canary!("rt-console-own-user"))
         && crate::canary_rt::RT_CONSOLE_TID.load(core::sync::atomic::Ordering::Relaxed)
             == azos_sched::current_task_tid()
     {
-        return azos_drv_sys::uart::RT_CALLER_CANARY;
+        return azos_console::uart::RT_CALLER_CANARY;
     }
-    azos_drv_sys::uart::RT_CALLER_RT
+    azos_console::uart::RT_CALLER_RT
 }
 
 /// Gate canary `console-drop`: is the caller the ktest probe it applies to?
@@ -97,11 +97,11 @@ pub(super) fn install_rt_hooks() {
     // Owner rule: an RT caller of the kernel log only appends
     // to the console (Kconfig CONSOLE_RT_APPEND_ONLY); dev builds (Kconfig
     // RT_CONSOLE_WIRE_CHECK) panic if one waits for the wire.
-    azos_drv_sys::uart::set_rt_console_hooks(rt_console_caller, rt_console_wire_check);
+    azos_console::uart::set_rt_console_hooks(rt_console_caller, rt_console_wire_check);
     // Gate canary `console-drop` (XC): the ktest probe's kernel line may not
     // wait for the console, and is dropped into the full deferred buffer.
     if canary!("console-drop") {
-        azos_drv_sys::uart::set_console_wait_veto(console_drop_veto);
+        azos_console::uart::set_console_wait_veto(console_drop_veto);
     }
     // A caller that finds a SPI bus owned waits for it only where it may sleep
     // (Kconfig SPI_BUS_WAIT); elsewhere it is answered BUSY.

@@ -14,7 +14,7 @@ const PAGE: u64 = 4096;
 const IMAGE: u64 = 0x1_0000;
 
 fn kconfig_window() -> Window {
-    Window::new(azos_limits::LX_MODULE_WINDOW_BASE as u64, azos_limits::LX_MODULE_WINDOW_SIZE as u64, PAGE).unwrap()
+    Window::new(azos_personality::driver_env::LX.window.base as u64, azos_personality::driver_env::LX.window.size as u64, PAGE).unwrap()
 }
 
 fn layout(text: u64, data: u64) -> Layout {

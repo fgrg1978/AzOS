@@ -11,7 +11,7 @@
 // The kernel's wire: the line format both ends share; this side writes and
 // reads text, so the producer half is unused here.
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/sys/src/klog/wire.rs"]
+#[path = "../../../../crates/drivers/console/src/klog/wire.rs"]
 pub mod wire;
 pub mod stall;
 pub mod store;

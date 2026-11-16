@@ -39,7 +39,7 @@ azos_ktest::ktest_late! {
         // runs without -icount) already holds the wheel: there is no free
         // write to compare, and the held one is still judged.
         if safe_state::held(KIND_MOTOR, HELD as u16) {
-            azos_drv_sys::kprintln!("# held wheel: wheel 1 was already held by an earlier miss; only its held write is judged");
+            azos_records::kprintln!("# held wheel: wheel 1 was already held by an earlier miss; only its held write is judged");
         } else if azos_safety_core::rt_motor::control_command(HELD, MotorDir::Forward, 40) != (MotorDir::Forward, 40) {
             return Err("the control loop's write for wheel 1 was changed before it was held");
         }
@@ -48,7 +48,7 @@ azos_ktest::ktest_late! {
         if safe_state::arm(&e, 0, azos_syscall::motor_host::OP_COAST).is_none() {
             return Err("the safe-state watch table is full");
         }
-        safe_state::sweep(azos_drv_sys::timebase::now().saturating_add(1));
+        safe_state::sweep(azos_time::now().saturating_add(1));
         crate::ktest::wait("the overdue watch never held wheel 1", || safe_state::held(KIND_MOTOR, HELD as u16))?;
 
         if azos_safety_core::rt_motor::control_command(HELD, MotorDir::Forward, 40) != (MotorDir::Coast, 0) {

@@ -6,7 +6,7 @@
 //! publish into the sensor class's streams and the channels the effect loops
 //! and the safety layer read, and choose nothing.
 
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_percpu::place::Place;
 
 /// IMU: inside the hard real-time band, with the control loops; L0 needs its
@@ -44,7 +44,7 @@ pub fn create(_: azos_ext_api::EnableLine) {
 fn imu_task(_: usize) {
     kprintln!("[IMU-TASK] Started ({} Hz, RT priority, {})", azos_limits::SENSOR_IMU_HZ,
               if azos_limits::IMU_SAMPLE_QUEUED { "queued reads" } else { "polled reads" });
-    let imu_interval: u64 = azos_drv_sys::timebase::freq() / azos_limits::SENSOR_IMU_HZ as u64;
+    let imu_interval: u64 = azos_time::freq() / azos_limits::SENSOR_IMU_HZ as u64;
     let mut pending: Option<u32> = None;
     let mut tx = ImuStreams::take();
     loop {
@@ -55,7 +55,7 @@ fn imu_task(_: usize) {
             // from its acquisition, not from this publication.
             tx.publish(&d, acq);
         }
-        let dl = azos_drv_sys::timebase::now() + imu_interval;
+        let dl = azos_time::now() + imu_interval;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
     }
 }
@@ -77,7 +77,7 @@ impl ImuStreams {
 
     fn publish(&mut self, d: &azos_imu::ImuData, acq: u64) {
         use azos_robot_sensors as board;
-        let ns = azos_drv_sys::timebase::vdso_ns(acq);
+        let ns = azos_time::vdso_ns(acq);
         let [ax, ay, az] = d.accel_mg.map(i64::from);
         let [gx, gy, gz] = d.gyro_mdps.map(i64::from);
         self.imu.publish(board::IMU_SENSOR.pack(&[ax, ay, az, gx, gy, gz], 0, ns));
@@ -101,7 +101,7 @@ fn imu_queued_tick(pending: &mut Option<u32>, tx: &mut ImuStreams) {
         collect(t, pending);
     }
     if pending.is_none() {
-        *pending = azos_imu::imu_submit(azos_drv_sys::timebase::now());
+        *pending = azos_imu::imu_submit(azos_time::now());
         if let Some(t) = *pending {
             collect(t, pending);
         }
@@ -112,17 +112,17 @@ fn imu_queued_tick(pending: &mut Option<u32>, tx: &mut ImuStreams) {
 fn odom_task(_: usize) {
     use azos_robot_sensors as board;
     kprintln!("[ODOM-TASK] Started ({} Hz)", azos_limits::SENSOR_ODOM_HZ);
-    let odom_interval: u64 = azos_drv_sys::timebase::freq() / azos_limits::SENSOR_ODOM_HZ as u64;
+    let odom_interval: u64 = azos_time::freq() / azos_limits::SENSOR_ODOM_HZ as u64;
     let mut odom_tx = board::ODOM_SENSOR.producer().expect("odometry stream: second producer");
     let mut enc_tx = board::ENCODER_SENSOR.producer().expect("encoder stream: second producer");
     loop {
         let ((el, er), acq) = azos_robot::encoder_read_stamped();
         azos_robot::odom_update_at(el, er, acq);
         let (d, h) = azos_robot::odom_get();
-        let ns = azos_drv_sys::timebase::vdso_ns(acq);
+        let ns = azos_time::vdso_ns(acq);
         odom_tx.publish(board::ODOM_SENSOR.pack(&[d, h], 0, ns));
         enc_tx.publish(board::ENCODER_SENSOR.pack(&[el, er], 0, ns));
-        let dl = azos_drv_sys::timebase::now() + odom_interval;
+        let dl = azos_time::now() + odom_interval;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
     }
 }
@@ -131,9 +131,9 @@ fn odom_task(_: usize) {
 /// `SENSOR_SLOW_HZ`.
 fn sensor_slow_task(_: usize) {
     use azos_robot_sensors as board;
-    use azos_drv_sys::timebase::{now, vdso_ns};
+    use azos_time::{now, vdso_ns};
     kprintln!("[SENSOR-SLOW] Started ({} Hz)", azos_limits::SENSOR_SLOW_HZ);
-    let slow_interval: u64 = azos_drv_sys::timebase::freq() / azos_limits::SENSOR_SLOW_HZ as u64;
+    let slow_interval: u64 = azos_time::freq() / azos_limits::SENSOR_SLOW_HZ as u64;
     let mut range_tx = board::RANGE_SENSOR.producer().expect("rangefinder stream: second producer");
     let mut battery_tx = board::BATTERY_SENSOR.producer().expect("battery stream: second producer");
     let mut flags_tx = board::FLAGS_SENSOR.producer().expect("digital-line stream: second producer");
@@ -163,7 +163,7 @@ fn sensor_slow_task(_: usize) {
             line(azos_limits::SENSOR_IR_GPIO as u8),
         );
         flags_tx.publish(board::flags_sample(pir, sound, ir, vdso_ns(now())));
-        let dl = azos_drv_sys::timebase::now() + slow_interval;
+        let dl = azos_time::now() + slow_interval;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
     }
 }
@@ -199,7 +199,7 @@ fn sensor_ahrs_task(_: usize) {
     let mut gps_stream = azos_robot_sensors::GPS_SENSOR.producer().expect("GPS stream: second producer");
 
     // Fusion period: the IMU's rate (Kconfig `SENSOR_IMU_HZ`).
-    let ahrs_interval: u64 = azos_drv_sys::timebase::freq() / azos_limits::SENSOR_IMU_HZ as u64;
+    let ahrs_interval: u64 = azos_time::freq() / azos_limits::SENSOR_IMU_HZ as u64;
     // The GPS is polled once per `SENSOR_SLOW_HZ` period.
     let gps_every = (azos_limits::SENSOR_IMU_HZ / azos_limits::SENSOR_SLOW_HZ).max(1) as u32;
 
@@ -211,21 +211,21 @@ fn sensor_ahrs_task(_: usize) {
         kprintln!("[AHRS] Reference pressure: {} Pa", baro.pressure_pa);
     }
 
-    let mut last_time = azos_drv_sys::timebase::now();
+    let mut last_time = azos_time::now();
     let mut gps_counter: u32 = 0;
     let mut prox_counter: u32 = 0;
 
     loop {
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
 
         // Compute dt in microseconds.
         let dt_ticks = now.wrapping_sub(last_time);
-        let dt_us = (dt_ticks * 1_000_000 / azos_drv_sys::timebase::freq()) as u32;
+        let dt_us = (dt_ticks * 1_000_000 / azos_time::freq()) as u32;
         last_time = now;
 
         // Skip if dt is unreasonable (first iteration or timer wrap).
         if dt_us == 0 || dt_us > 1_000_000 {
-            let dl = azos_drv_sys::timebase::now() + ahrs_interval;
+            let dl = azos_time::now() + ahrs_interval;
             azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
             continue;
         }
@@ -267,7 +267,7 @@ fn sensor_ahrs_task(_: usize) {
                 gps_stream.publish(GPS_SENSOR.pack(
                     &[pos.lat_deg7 as i64, pos.lon_deg7 as i64, pos.alt_mm as i64, pos.fix as i64, pos.sats as i64],
                     flags,
-                    azos_drv_sys::timebase::vdso_ns(fix.acq),
+                    azos_time::vdso_ns(fix.acq),
                 ));
             }
         }
@@ -298,7 +298,7 @@ fn sensor_ahrs_task(_: usize) {
 
         // Sleep to the next 100 Hz fusion tick (GPS divides this to ~10 Hz,
         // proximity to ~20 Hz via the counters above).
-        let dl = azos_drv_sys::timebase::now() + ahrs_interval;
+        let dl = azos_time::now() + ahrs_interval;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
     }
 }

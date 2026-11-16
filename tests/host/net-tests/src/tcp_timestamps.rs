@@ -166,7 +166,7 @@ fn the_echo_follows_the_segment_at_the_left_edge() {
 #[test]
 fn the_ack_of_a_retransmission_is_timed_from_the_transmission_it_echoes() {
     let _g = begin();
-    let t0 = azos_drv_sys::timebase::now();
+    let t0 = azos_time::now();
     let (idx, ours, theirs, _v) = open_ts(7805, 47810, 0x4600_0000, 9);
     assert_eq!(tcp::send_data(idx, &[7; 500]), 500);
     let first = ts_of(&last().opts).unwrap().0;

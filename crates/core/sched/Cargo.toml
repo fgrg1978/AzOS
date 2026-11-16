@@ -437,7 +437,11 @@ azos_image = { workspace = true }
 # PERSONALITY_LINUX only.
 azos_linux_abi = { workspace = true, optional = true }
 azos_drv_base = { workspace = true }
-azos_drv_sys  = { workspace = true }
+# The clock, the kernel log (no console named: `azos_records::log`) and the
+# WCET points `#[wcet]` expands to.
+azos_time    = { workspace = true }
+azos_records = { workspace = true }
+azos_wcet    = { workspace = true }
 # `rt.rs`' throttle edges and `smp.rs`' hotplug move: the ring-3 line table
 # on this build's interrupt controller.
 azos_irq = { workspace = true }

@@ -30,7 +30,7 @@ const ROUTER_MAC: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
 const FE80_ROUTER: [u8; 16] = addr(0xFE80, 0, 0, 0, 0, 0, 0, 1);
 const FE80_PEER: [u8; 16] = addr(0xFE80, 0, 0, 0, 0, 0, 0, 9);
 const GLOBAL_PREFIX: [u8; 8] = [0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 2];
-const TICKS_PER_S: u64 = azos_drv_sys::timebase::TIMER_FREQ;
+const TICKS_PER_S: u64 = azos_time::TIMER_FREQ;
 
 const fn addr(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> [u8; 16] {
     let w = [a, b, c, d, e, f, g, h];
@@ -521,7 +521,7 @@ fn ra_with_prefix(valid: u32, preferred: u32) -> Vec<u8> {
 /// where nobody else holds the address (the default RetransTimer, 1 s), and
 /// run the IPv6 timers as the poller does at that deadline.
 fn dad_passes() {
-    let t = azos_drv_sys::timebase::now();
+    let t = azos_time::now();
     azos_drv_irqchip::clint::set_test_time(t + TICKS_PER_S + 1);
     ipv6::ipv6_tick();
 }
@@ -699,7 +699,7 @@ fn a_refresh_cannot_shorten_a_long_lifetime_below_two_hours() {
     ipv6::ipv6_init(&OUR_MAC);
     azos_drv_irqchip::clint::set_test_time(10_000);
     inbound::push_frame(ra_with_prefix(100_000, 50_000));
-    let t0 = azos_drv_sys::timebase::now();
+    let t0 = azos_time::now();
     super::net_poll();
     dad_passes();
     assert_eq!(ipv6::ipv6_global(), Some(our_global()));
@@ -717,7 +717,7 @@ fn a_refresh_cannot_shorten_a_long_lifetime_below_two_hours() {
 fn a_refresh_over_two_hours_is_taken_as_it_is_even_when_it_lowers_what_remains() {
     let _g = begin();
     azos_drv_irqchip::clint::set_test_time(20_000);
-    let t0 = azos_drv_sys::timebase::now();
+    let t0 = azos_time::now();
     slaac_up(ra_with_prefix(100_000, 50_000));
     assert_eq!(ipv6::ipv6_global(), Some(our_global()));
     // RFC 4862 §5.5.3 (e): a valid lifetime over two hours is taken as it

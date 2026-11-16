@@ -38,7 +38,7 @@ use sys::roles::Role;
 // The kernel log's wire, the source `logd` writes the files with: `log` reads
 // its text lines, so the ring half is unused here.
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/sys/src/klog/wire.rs"]
+#[path = "../../../../crates/drivers/console/src/klog/wire.rs"]
 mod wire;
 
 mod beep;

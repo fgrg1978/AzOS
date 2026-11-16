@@ -22,7 +22,8 @@ azos_topology = { workspace = true }
 azos_common = { workspace = true }
 azos_decision = { workspace = true }
 azos_devif = { workspace = true }
-azos_drv_sys = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
 azos_idl = { workspace = true }
 azos_ipc = { workspace = true }
 azos_caps = { workspace = true }

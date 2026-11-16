@@ -78,6 +78,7 @@ const MODULE_NAME: &[u8] = b"LXTEST.KO";
 /// test module is about 3 KiB.
 const KO_MAX: usize = 64 * 1024;
 const PAGE: u64 = 1 << azos_limits::PAGE_SHIFT;
+const ENV: &azos_personality::driver_env::ForeignDriverEnv = &azos_personality::driver_env::LX;
 
 struct Buf(UnsafeCell<[u8; KO_MAX]>);
 // SAFETY: single-threaded process; the buffer is only touched from `run`.
@@ -224,13 +225,13 @@ fn plan_module(l: &Layout, slot: Option<(u64, u64)>) -> Option<Placement> {
     let w = unsafe { &mut *WINDOW.0.get() };
     let w = match w {
         Some(w) => w,
-        None => w.insert(Window::new(azos_limits::LX_MODULE_WINDOW_BASE as u64, azos_limits::LX_MODULE_WINDOW_SIZE as u64, PAGE).ok()?),
+        None => w.insert(Window::new(ENV.window.base as u64, ENV.window.size as u64, PAGE).ok()?),
     };
     match slot {
         // The slot's lengths are bounded by the data base and the window's end:
         // the module must fit before its data and inside the window.
         Some((text, data)) => {
-            let end = azos_limits::LX_MODULE_WINDOW_BASE as u64 + azos_limits::LX_MODULE_WINDOW_SIZE as u64;
+            let end = ENV.window.end() as u64;
             w.place_in(&Placement { text_base: text, text_len: data.saturating_sub(text), data_base: data, data_len: end.saturating_sub(data) }, l).ok()
         }
         None => w.place(l).ok(),
@@ -256,7 +257,7 @@ fn map_module(p: &Placement) -> bool {
 
 /// Modules a server is handed at most (Kconfig `LX_MODULES_PER_SERVER`, the
 /// kernel's and the manager's limit too).
-const MAX_LIST: usize = azos_limits::LX_MODULES_PER_SERVER;
+const MAX_LIST: usize = ENV.modules_per_server;
 /// A volume name (`NAME1234.KO`).
 const NAME_MAX: usize = 12;
 /// Modules one module may depend on (`depends=`): the others of the list.
@@ -294,7 +295,7 @@ fn parse_listed(tok: &[u8]) -> Option<Listed> {
     let slot = match (it.next(), it.next(), it.next()) {
         (None, ..) => None,
         (Some(t), Some(d), None) => {
-            let base = azos_limits::LX_MODULE_WINDOW_BASE as u64;
+            let base = ENV.window.base as u64;
             Some((base + (hex_pages(t)? << azos_limits::PAGE_SHIFT), base + (hex_pages(d)? << azos_limits::PAGE_SHIFT)))
         }
         _ => return None,

@@ -270,7 +270,7 @@ fn isqrt(n: u64) -> u64 {
 pub fn attitude_info() {
     let snap = CH_ATTITUDE.read();
     if snap.seq == 0 {
-        azos_drv_sys::kconsoleln!("[AHRS] No attitude data (sensor task not running)");
+        azos_records::kconsoleln!("[AHRS] No attitude data (sensor task not running)");
         return;
     }
     let att = snap.val;
@@ -282,13 +282,13 @@ pub fn attitude_info() {
     let p_abs = att.pitch_cdeg.unsigned_abs();
     let a_abs = att.alt_cm.unsigned_abs();
 
-    azos_drv_sys::kconsoleln!("[AHRS] roll={}{}.{:02} pitch={}{}.{:02} yaw={}.{:02} alt={}{}.{:02}m",
+    azos_records::kconsoleln!("[AHRS] roll={}{}.{:02} pitch={}{}.{:02} yaw={}.{:02} alt={}{}.{:02}m",
         r_sign, r_abs / 100, r_abs % 100,
         p_sign, p_abs / 100, p_abs % 100,
         att.yaw_cdeg / 100, (att.yaw_cdeg % 100) as u32,
         a_sign, a_abs / 100, a_abs % 100,
     );
-    azos_drv_sys::kconsoleln!("[AHRS] seq={} age={} ticks",
+    azos_records::kconsoleln!("[AHRS] seq={} age={} ticks",
         snap.seq,
-        CH_ATTITUDE.age(azos_drv_sys::timebase::now()));
+        CH_ATTITUDE.age(azos_time::now()));
 }

@@ -67,7 +67,9 @@
 3	azos_caps
 3	azos_channel
 3	azos_drv_base
-3	azos_drv_sys
+3	azos_console
+3	azos_wdt
+3	azos_wcet
 3	azos_ipc
 3	azos_sched
 4	path:crates/drivers/

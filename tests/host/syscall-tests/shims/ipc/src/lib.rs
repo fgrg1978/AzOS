@@ -121,7 +121,7 @@ pub mod launch_cap;
 // ── Hand-written stand-in: trace ring ───────────────────────────────
 //
 // The real `trace_event` (`crates/core/ipc/src/trace.rs`) reads
-// `azos_arch::cpu::hart_id()` and `azos_drv_sys::timebase::now()`;
+// `azos_arch::cpu::hart_id()` and `azos_time::now()`;
 // the former resolves to nothing on this host target at all
 // (`arch/facade/src/lib.rs`'s own `target_os = "none"` guard — see that
 // file's doc for why calling the real thing here would either fail to link

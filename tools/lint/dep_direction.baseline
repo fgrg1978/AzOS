@@ -3,7 +3,7 @@
 # tools/lint/dep_direction_lint.py ratchet: dependencies from a lower rank to a higher one.
 # Lines may only be removed. Drop fixed ones with --update-baseline.
 azos_devhost	azos_robot	optional use-robot feature: the robot device hosts live in devhost
-azos_drv_sys	azos_drv_power	optional wdt-bcm2835-pm: the watchdog reaches the PM driver
+azos_wdt	azos_drv_power	optional wdt-bcm2835-pm: the watchdog reaches the PM driver
 azos_ipc	azos_drv_block	badge decoding still reads the block driver partition table
 azos_ipc	azos_drv_bus	hwbus matching still comes from the bus driver
 azos_kill_switch	azos_actuation	the driver calls the effect gate; the gate should call the driver

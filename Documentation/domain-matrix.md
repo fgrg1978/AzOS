@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 941. Domains: 11.
+Options and choices: 945. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 904 | 248 | 37 | 0 |
-| robot | 937 | 286 | 4 | 32 |
-| industrial | 905 | 271 | 36 | 0 |
-| automotive | 904 | 271 | 37 | 0 |
-| firmware | 862 | 195 | 79 | 0 |
-| iot-hmi | 904 | 270 | 37 | 0 |
-| wearable | 862 | 207 | 79 | 0 |
-| gateway | 904 | 265 | 37 | 0 |
-| desktop | 904 | 281 | 37 | 0 |
-| server | 904 | 277 | 37 | 0 |
-| microvm | 904 | 232 | 37 | 0 |
+| generic | 908 | 250 | 37 | 0 |
+| robot | 941 | 286 | 4 | 32 |
+| industrial | 909 | 271 | 36 | 0 |
+| automotive | 908 | 273 | 37 | 0 |
+| firmware | 862 | 195 | 83 | 0 |
+| iot-hmi | 908 | 272 | 37 | 0 |
+| wearable | 862 | 207 | 83 | 0 |
+| gateway | 908 | 267 | 37 | 0 |
+| desktop | 908 | 283 | 37 | 0 |
+| server | 908 | 279 | 37 | 0 |
+| microvm | 908 | 232 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -122,6 +122,7 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `USERSPACE_BUZZDRV` | BUZZDRV.ELF (userspace/drivers/buzz_drv) | ○ | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_GPIODRV` | GPIODRV.ELF (userspace/drivers/gpio_drv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `USERSPACE_HIDDRV` | HIDDRV.ELF (userspace/drivers/hid_drv) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USERSPACE_INADRV` | INADRV.ELF (userspace/drivers/ina_drv) | ○ | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_RNGDRV` | RNGDRV.ELF (userspace/drivers/rng_drv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_RTCDRV` | RTCDRV.ELF (userspace/drivers/rtc_drv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -671,11 +672,6 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `BUSYBOX` | BusyBox (static, run through the Linux personality) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LINUX_DRIVERS` | Linux driver support (ring-3 servers) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `LX_MODULE_MAP_PER_ID` | A Linux class server loads only what its admitted devices need | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `LX_MODULE_POSTRELOC_DIGEST` | MAP_X binds the relocated module text to a build-time digest | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `LX_SERVER_PER_DEVICE` | One Linux server per device, not one per driver class | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
-| `LX_SERVER_SKELETON` | Server skeleton only (development) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `PERSONALITY_FOREIGN` | Foreign-ABI family: a ring-3 runtime hosts another system's calls (provisional) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ○ |
 | `PERSONALITY_LINUX` | Linux syscall personality (static Linux binaries) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `PERSONALITY_LINUX_RUNTIME` | Host the Linux personality in a ring-3 runtime (trap reflect) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
@@ -684,6 +680,16 @@ On by default in exactly one domain, available in others:
 | `USERLAND_NATIVE` | Native: our shell and tools, no Linux personality | ● | ● | ● | ● | ● | ● | ● | ● | ○ | ○ | ● |
 | `USERSPACE_GPL` | Allow third-party GPL userspace programs (e.g. BusyBox) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Userland (the programs a user finds in the image) | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● BOTH | ● BOTH | ● NATIVE |
+
+### Linux compatibility / Foreign driver environments
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `FOREIGN_DRIVERS_LX` | Linux drivers: the lx environment (ring-3 servers) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `LX_MODULE_MAP_PER_ID` | A Linux class server loads only what its admitted devices need | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `LX_MODULE_POSTRELOC_DIGEST` | MAP_X binds the relocated module text to a build-time digest | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `LX_SERVER_PER_DEVICE` | One Linux server per device, not one per driver class | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
+| `LX_SERVER_SKELETON` | Server skeleton only (development) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 
 ## config/axes/Kconfig.rt
 
@@ -1434,6 +1440,8 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_USB_HID_PLACEMENT_KERNEL` | kernel | ● | ○ | ○ | ● | — | ● | — | ● | ● | ● | ○ |
+| `DRV_USB_HID_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USB_ADMIT_WITHOUT_ROWS` | USB: devices bind class drivers when the topology has no \[usb.\*\] row | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USB_CDC` | USB CDC devices: network adapters (ECM, NCM) as NICs, serial devices (ACM) as Uart ports | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
 | `USB_CDC_CONSOLE` | USB serial console: the console on the first CDC-ACM device that comes up | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
@@ -1450,3 +1458,4 @@ On by default in exactly one domain, available in others:
 | `USB_UVC` | USB video class (UVC webcams) as the perception camera | — | ● | — | — | — | — | — | — | — | — | — |
 | `USB_VOLUME_REPAIR` | USB volume: repair a dirty stick at plug | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USB_XHCI` | xHCI host controller (USB 3.x/2.0/1.1, PCI class 0C0330 and device tree) | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
+| choice `DRV_USB_HID_PLACEMENT` | USB HID class driver: placement | ● KERNEL | ○ | ○ | ● KERNEL | — | ● KERNEL | — | ● KERNEL | ● KERNEL | ● KERNEL | ○ |

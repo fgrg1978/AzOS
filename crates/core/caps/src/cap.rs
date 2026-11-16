@@ -1036,7 +1036,7 @@ pub fn narrow_warrant(src_perms: CapPerms, src: &Warrant, spec: &DeriveSpec) -> 
 
 azos_common::ro_hook! {
     /// The monotonic clock a deadline is read against, in nanoseconds: the kernel
-    /// registers `azos_drv_sys::timebase::now()` converted (boot), a host test its
+    /// registers `azos_time::now()` converted (boot), a host test its
     /// own. Unset, it reads as the end of time, so a warrant WITH a deadline is
     /// expired (fail closed) and one without is unaffected.
     static CLOCK: fn() -> u64;

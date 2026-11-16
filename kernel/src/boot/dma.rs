@@ -162,7 +162,7 @@ mod ccache {
         });
         let Some((base, size)) = found else { return false };
         if size <= azos_dma::ccache::FLUSH64 + 8 || !crate::boot::map_mmio_region(base, size) {
-            azos_drv_sys::kwarn!("[DMA] cache controller at {:#x}: window not usable", base);
+            azos_records::kwarn!("[DMA] cache controller at {:#x}: window not usable", base);
             return false;
         }
         azos_arch::cache::ccache_select(base + azos_dma::ccache::FLUSH64);
@@ -258,7 +258,7 @@ pub(crate) fn dma_init(ram: (u64, u64)) {
         azos_dma::registry::install_default(&IDENTITY)
     };
     if installed.is_err() {
-        azos_drv_sys::kerr!("[DMA] a default domain was already installed");
+        azos_records::kerr!("[DMA] a default domain was already installed");
         return;
     }
     if azos_limits::DMA_DOMAIN_SOFT {
@@ -278,7 +278,7 @@ pub(crate) fn dma_init(ram: (u64, u64)) {
         report: ring3_report,
     });
     if unconfined {
-        azos_drv_sys::kwarn!("[DMA] ring 3 may master the bus without an IOMMU (DMA_RING3_WITHOUT_IOMMU): \
+        azos_records::kwarn!("[DMA] ring 3 may master the bus without an IOMMU (DMA_RING3_WITHOUT_IOMMU): \
                               a ring-3 driver of such a device is kernel-trust; each binding is recorded");
     } else {
         kprintln!("[DMA] ring 3 masters the bus only behind an IOMMU: memory for any other device is refused");
@@ -298,7 +298,7 @@ fn ring3_window_policy(dev: u32) -> bool {
     if RING3_UNCONFINED.load(core::sync::atomic::Ordering::Acquire) || ring3_confinable(dev) || canary!("dma-ring3-window-anyway") {
         return true;
     }
-    azos_drv_sys::kwarn!("[DMA] device {}: its registers refused to ring 3: it masters the bus and no IOMMU confines it", dev);
+    azos_records::kwarn!("[DMA] device {}: its registers refused to ring 3: it masters the bus and no IOMMU confines it", dev);
     false
 }
 
@@ -381,7 +381,7 @@ fn ring3_report(e: azos_ipc::dma_bind::Ended) {
     };
     match e.outcome {
         Outcome::Released => kprintln!("[DMA] device {}: {} of tid {} ended its binding, {} bytes back", e.dev, at, e.tid, e.bytes),
-        Outcome::NotStopped | Outcome::UnmapFailed | Outcome::MapUnconfirmed => azos_drv_sys::kerr!(
+        Outcome::NotStopped | Outcome::UnmapFailed | Outcome::MapUnconfirmed => azos_records::kerr!(
             "[DMA] device {}: {} of tid {}: {} bytes kept from the allocator ({}); no ring-3 memory for it until the next boot",
             e.dev, at, e.tid, e.bytes,
             match e.outcome {
@@ -585,7 +585,7 @@ mod hw {
 
     fn attached(rid: u32, how: Attached) {
         if !ATTACHED.lock().note(rid, how) {
-            azos_drv_sys::kwarn!("[IOMMU] {:#06x}: attach not recorded (PCI_MAX_FUNCTIONS): no writable window for ring 3", rid);
+            azos_records::kwarn!("[IOMMU] {:#06x}: attach not recorded (PCI_MAX_FUNCTIONS): no writable window for ring 3", rid);
         }
     }
 
@@ -666,13 +666,13 @@ mod hw {
         let slot = &POOL[i];
         let mut d = IoDomain::<ENTRIES>::new(rid, u.flavour, u.fmt, u.unit, &MEM, u.coherent).ok()?;
         if azos_iommu::enable_noting(&mut d, &mut |how| attached(rid, how)).is_err() {
-            azos_drv_sys::kerr!("[IOMMU] {:#06x}: ring-3 domain refused by the unit", rid);
+            azos_records::kerr!("[IOMMU] {:#06x}: ring-3 domain refused by the unit", rid);
             return None;
         }
         slot.set(d);
         RING3[i].store(true, Ordering::Release);
         if azos_dma::registry::install_for(rid, slot).is_err() {
-            azos_drv_sys::kerr!("[IOMMU] {:#06x}: ring-3 domain not recorded (registry full)", rid);
+            azos_records::kerr!("[IOMMU] {:#06x}: ring-3 domain not recorded (registry full)", rid);
         }
         kprintln!("[IOMMU] {:#06x}: translating for its ring-3 driver", rid);
         Some(slot)
@@ -805,13 +805,13 @@ mod hw {
             // The capability registers lie in the first page and say how many
             // the rest take.
             if !crate::boot::map_mmio_region(base, 0x1000) {
-                azos_drv_sys::kerr!("[IOMMU] vt-d at {:#x} not used: registers not mapped", base);
+                azos_records::kerr!("[IOMMU] vt-d at {:#x} not used: registers not mapped", base);
                 return None;
             }
             let mmio = registers(base);
             let span = azos_iommu::vtd::register_span(mmio.read64(azos_iommu::vtd::REG_CAP), mmio.read64(azos_iommu::vtd::REG_ECAP));
             if !crate::boot::map_mmio_region(base, span) {
-                azos_drv_sys::kerr!("[IOMMU] vt-d at {:#x} not used: {:#x} bytes of registers not mapped", base, span);
+                azos_records::kerr!("[IOMMU] vt-d at {:#x} not used: {:#x} bytes of registers not mapped", base, span);
                 return None;
             }
             return match azos_iommu::vtd::Vtd::new(mmio, &MEM, span) {
@@ -858,20 +858,20 @@ mod hw {
             let place = placement(rid, crate::boot::hwbus::driver_of(info), f.own);
             let mode = if matches!(place, Placement::Block) { DomainMode::Block } else { DomainMode::Bypass };
             if let Err(e) = azos_iommu::attach_noting(f.unit, rid, mode, &mut |how| attached(rid, how)) {
-                azos_drv_sys::kerr!("[IOMMU] {}: {:?} refused: {:?}", info.bdf, mode, e);
+                azos_records::kerr!("[IOMMU] {}: {:?} refused: {:?}", info.bdf, mode, e);
                 continue;
             }
             match place {
                 Placement::Translate(driver) => match install(&f, rid, pool.next()) {
                     Ok(()) => kprintln!("[IOMMU] {} {}: domain ready, pass-through until its driver enables it", info.bdf, driver),
                     Err(why) => {
-                        azos_drv_sys::kwarn!("[IOMMU] {} {}: DMA NOT translated (pass-through): {}",
+                        azos_records::kwarn!("[IOMMU] {} {}: DMA NOT translated (pass-through): {}",
                                              info.bdf, driver, why);
                     }
                 },
                 // Said per function, so the summary is not read as protection.
                 Placement::Bypass(why) => {
-                    azos_drv_sys::kwarn!("[IOMMU] {}: DMA NOT translated (pass-through): {}", info.bdf, why);
+                    azos_records::kwarn!("[IOMMU] {}: DMA NOT translated (pass-through): {}", info.bdf, why);
                 }
                 Placement::Block => {
                     kprintln!("[IOMMU] {}: DMA blocked (no kernel driver)", info.bdf);
@@ -921,7 +921,7 @@ mod hw {
                 (Settled::PassThrough, _) => {
                     passed += 1;
                     if matches!(place, Placement::Translate(_)) {
-                        azos_drv_sys::kwarn!("[IOMMU] {} {}: its driver did not enable its domain: DMA NOT translated (pass-through)",
+                        azos_records::kwarn!("[IOMMU] {} {}: its driver did not enable its domain: DMA NOT translated (pass-through)",
                                              info.bdf, driver.unwrap_or("?"));
                     }
                 }
@@ -931,7 +931,7 @@ mod hw {
                 }
                 (Settled::Blocked, Err(e)) => {
                     passed += 1;
-                    azos_drv_sys::kerr!("[IOMMU] {}: no driver, Block refused, DMA NOT confined: {:?}", info.bdf, e);
+                    azos_records::kerr!("[IOMMU] {}: no driver, Block refused, DMA NOT confined: {:?}", info.bdf, e);
                 }
             }
         }
@@ -955,11 +955,11 @@ mod hw {
     /// Drain the unit's fault log every `IOMMU_FAULT_POLL_MS` and print what
     /// it refused. The units' own interrupts stay off.
     pub(crate) fn fault_task(_arg: usize) {
-        let period = azos_drv_sys::timebase::TIMER_FREQ * azos_limits::IOMMU_FAULT_POLL_MS as u64 / 1000;
+        let period = azos_time::TIMER_FREQ * azos_limits::IOMMU_FAULT_POLL_MS as u64 / 1000;
         let mut total = 0u32;
         loop {
-            let end = azos_drv_sys::timebase::now() + period.max(1);
-            while azos_drv_sys::timebase::now() < end {
+            let end = azos_time::now() + period.max(1);
+            while azos_time::now() < end {
                 azos_sched::task_block(azos_sched::WaitReason::Timer(end));
             }
             let Some(unit) = *FAULTS.lock() else { continue };

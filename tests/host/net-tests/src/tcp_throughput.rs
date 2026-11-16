@@ -348,7 +348,7 @@ fn run(sc: &Scenario) -> Report {
     let ticks_per_byte = if sc.mbps == 0 {
         0
     } else {
-        8 * azos_drv_sys::timebase::TIMER_FREQ / (sc.mbps * 1_000_000)
+        8 * azos_time::TIMER_FREQ / (sc.mbps * 1_000_000)
     };
     let mut ab = Pipe::new(rtt / 2, ticks_per_byte, sc.queue);
     let mut ba = Pipe::new(rtt / 2, 0, 0);

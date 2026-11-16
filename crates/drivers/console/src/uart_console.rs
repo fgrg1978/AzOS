@@ -284,6 +284,7 @@ pub fn putc_locked(c: u8) {
 /// Print formatted kernel output that is not a log line: what `kconsole!`
 /// expands to (`newline` adds the `\n` inside the same line). A log line goes
 /// through [`kernel_log`]. See [`kernel_emit`].
+#[export_name = "azos_console_print"]
 pub fn kernel_print(args: fmt::Arguments<'_>, newline: bool) {
     print_line(args, newline, None);
 }
@@ -293,6 +294,7 @@ pub fn kernel_print(args: fmt::Arguments<'_>, newline: bool) {
 /// ([`klog`](crate::klog)) of `level` from `module`, the Rust module the macro
 /// was written in. The record is the formatted line without its newline; a
 /// line with no newline at all (`kprint!`) is a fragment, flagged so.
+#[export_name = "azos_console_log"]
 pub fn kernel_log(level: usize, module: &'static str, args: fmt::Arguments<'_>, newline: bool) {
     print_line(args, newline, Some((level, module)));
 }

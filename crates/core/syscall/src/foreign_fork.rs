@@ -418,7 +418,7 @@ fn template_get(row: usize) -> Option<Template> {
         g.t[i] = TEMPLATE_NONE;
         drop(g);
         if TEMPLATE_SEAL_FAILS.fetch_add(1, Ordering::Relaxed) == 0 {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[FORK] row {} capability template failed its seal: dropped, minted again", row);
         }
         return None;

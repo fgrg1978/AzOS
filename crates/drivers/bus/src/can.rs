@@ -130,8 +130,8 @@ mod hw {
 
     impl Clock for Timebase {
         fn now_us(&mut self) -> u64 {
-            let f = azos_drv_sys::timebase::freq().max(1);
-            let t = azos_drv_sys::timebase::now();
+            let f = azos_time::freq().max(1);
+            let t = azos_time::now();
             t / f * 1_000_000 + t % f * 1_000_000 / f
         }
     }
@@ -369,16 +369,16 @@ pub fn can_init() -> CanBackend {
 pub fn can_init_with_bitrate(bitrate: u32) -> CanBackend {
     let mut drv = CAN.lock();
     if hw_attached() {
-        azos_drv_sys::kprintln!("[CAN] MCP2515 at {} bps", drv.bitrate);
+        azos_records::kprintln!("[CAN] MCP2515 at {} bps", drv.bitrate);
         return CanBackend::Mcp2515;
     }
     if cfg!(feature = "can-loopback") {
         drv.bitrate = bitrate;
         drv.state = CanState::Active;
-        azos_drv_sys::kprintln!("[CAN] loopback at {} bps (no wire)", bitrate);
+        azos_records::kprintln!("[CAN] loopback at {} bps (no wire)", bitrate);
         CanBackend::Loopback
     } else {
-        azos_drv_sys::kprintln!("[CAN] no controller");
+        azos_records::kprintln!("[CAN] no controller");
         CanBackend::None
     }
 }
@@ -425,7 +425,7 @@ pub fn can_recv() -> Option<CanFrame> {
 pub fn can_inject(frame: &CanFrame) {
     let mut drv = CAN.lock();
     if !drv.rx.push(*frame) {
-        azos_drv_sys::kwarn!("[CAN] RX buffer full, frame dropped");
+        azos_records::kwarn!("[CAN] RX buffer full, frame dropped");
         drv.rx.err_count = drv.rx.err_count.wrapping_add(1);
     } else {
         drv.rx.count = drv.rx.count.wrapping_add(1);
@@ -528,7 +528,7 @@ pub fn can_service() -> bool {
                 if s.bus_off {
                     drv.state = CanState::BusOff;
                     drop(drv);
-                    azos_drv_sys::kwarn!("[CAN] MCP2515 bus-off: held off the bus until recover");
+                    azos_records::kwarn!("[CAN] MCP2515 bus-off: held off the bus until recover");
                 }
             }
             Err(_) => drv.rx.err_count = drv.rx.err_count.wrapping_add(1),
@@ -548,16 +548,16 @@ pub fn can_info() {
             CanState::Active => "Active",
             CanState::BusOff => "Bus-Off",
         };
-        azos_drv_sys::kconsoleln!("[CAN] {:?}: {} @ {} bps", drv.backend(), state_str, drv.bitrate);
-        azos_drv_sys::kconsoleln!("[CAN] RX: {} frames ({} buffered), TX: {}, ERR: {}",
+        azos_records::kconsoleln!("[CAN] {:?}: {} @ {} bps", drv.backend(), state_str, drv.bitrate);
+        azos_records::kconsoleln!("[CAN] RX: {} frames ({} buffered), TX: {}, ERR: {}",
                           drv.rx.count, drv.rx.available(), drv.tx_count, drv.rx.err_count);
-        azos_drv_sys::kconsoleln!("[CAN] Filters: {}/{}", drv.rx.filter_count, CAN_MAX_FILTERS);
+        azos_records::kconsoleln!("[CAN] Filters: {}/{}", drv.rx.filter_count, CAN_MAX_FILTERS);
     }
     #[cfg(feature = "can-mcp2515")]
     hw::with_chip(|a| {
         let s = a.chip.stats();
         let rxs = a.chip.rx_status().unwrap_or(0);
-        azos_drv_sys::kconsoleln!(
+        azos_records::kconsoleln!(
             "[CAN] MCP2515{}: TEC {} REC {} EFLG {:#04x}{}{} overflow {} bus-off {} RX STATUS {:#04x}",
             if a.chip.joined() { "" } else { " (listening)" }, s.tec, s.rec, s.eflg,
             if s.tx_passive() { " tx-passive" } else { "" },

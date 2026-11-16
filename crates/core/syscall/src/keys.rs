@@ -364,7 +364,7 @@ fn principal(tid: u32) -> Option<Principal> {
 
 /// The monotonic clock in whole seconds: a handle's time to live runs on it.
 fn now_s() -> u64 {
-    azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000_000
+    azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ) / 1_000_000_000
 }
 
 /// An image-bound key needs an image to be bound to: the all-zero measurement

@@ -83,8 +83,8 @@ impl Sys for Bell {
     fn wait(&self, addr: usize, expected: u32) -> Slept {
         // SAFETY: a word of the pinned region, 4-aligned (the header's words).
         let word = unsafe { &*(addr as *const AtomicU32) };
-        let deadline = azos_drv_sys::timebase::now()
-            .saturating_add(azos_abi::time::ns_to_ticks_ceil(RING_WAIT_NS, azos_drv_sys::timebase::TIMER_FREQ));
+        let deadline = azos_time::now()
+            .saturating_add(azos_abi::time::ns_to_ticks_ceil(RING_WAIT_NS, azos_time::TIMER_FREQ));
         let rc = futex::wait(&|| Some((self.key(addr), word.load(Ordering::Acquire))), &|| false, expected, Some(deadline));
         if rc == -futex::INTERRUPTED { Slept::Interrupted } else { Slept::Again }
     }

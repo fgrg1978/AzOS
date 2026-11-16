@@ -15,8 +15,8 @@
 use crate::az_ring0::{self, KernelHost, Request};
 use azos_devif::powermon::{module as class, PowerStats, RECORD_BYTES};
 use azos_drv_sensor::ina219::kernel_host::{publish_module, ModuleSample, SAMPLE_PERIOD_TICKS};
-use azos_drv_sys::{kprintln, kwarn};
-use azos_drv_sys::timebase::now;
+use azos_records::{kprintln, kwarn};
+use azos_time::now;
 
 const PATH: &[u8] = b"/fat/INA219.AZ";
 const NAME: &[u8] = b"INA219.AZ";
@@ -59,7 +59,7 @@ fn sample(host: &KernelHost, t: u64, tid: u32) {
         init();
     }
     az_ring0::stamp_clear();
-    poll(azos_abi::time::ticks_to_ns(t, azos_drv_sys::timebase::TIMER_FREQ) / 1000);
+    poll(azos_abi::time::ticks_to_ns(t, azos_time::TIMER_FREQ) / 1000);
     let mut s = ModuleSample { rec: [0; RECORD_BYTES], len: 0, stats: PowerStats::default(), acq_ns: az_ring0::stamp() };
     // SAFETY: `azmod_read` writes at most `len` bytes, `azmod_stats` four words.
     unsafe {

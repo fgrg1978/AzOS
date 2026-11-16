@@ -61,12 +61,12 @@ fn ioring_wk_wake() {
 fn ioring_worker_task(_: usize) {
     use core::sync::atomic::Ordering::SeqCst;
     IORING_WK_TID.store(azos_sync::waitqueue::caller_tid(), SeqCst);
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     loop {
         IORING_WK_KICK.store(false, SeqCst);
         azos_ipc::io_ring::io_ring_worker_pass();
-        let end = azos_drv_sys::timebase::now() + 100 * per_ms;
-        while azos_drv_sys::timebase::now() < end && !IORING_WK_KICK.load(SeqCst) {
+        let end = azos_time::now() + 100 * per_ms;
+        while azos_time::now() < end && !IORING_WK_KICK.load(SeqCst) {
             azos_sched::task_block(azos_sched::WaitReason::Timer(end));
         }
     }

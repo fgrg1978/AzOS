@@ -8,7 +8,7 @@
 //! its transport needs. It is a PTP *slave*: it follows the best master it
 //! hears, measures its wall clock against it and offers each measurement to
 //! the kernel's `Clock` interface (`Clock::sample`, source PTP). The kernel's
-//! discipline (`azos_drv_sys::clockdisc`) decides what to do with it: slew,
+//! discipline (`azos_time::clockdisc`) decides what to do with it: slew,
 //! step or filter. The protocol engine is `port.rs` over `wire.rs` and
 //! `bmc.rs`, tested on the host (`tests/host/ptpd-tests`); this file is the
 //! host it runs on and the loop around it.

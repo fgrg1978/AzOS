@@ -167,7 +167,7 @@ fn a_forged_cookie_is_reset_and_opens_nothing() {
 #[test]
 fn a_cookie_expires_after_two_periods() {
     let _g = begin();
-    let t0 = azos_drv_sys::timebase::now();
+    let t0 = azos_time::now();
     flood(7704, 41730);
     let first = syn(7704, 42704, 0x7300_0000, &mss(1460));
     let second = syn(7704, 42705, 0x7400_0000, &mss(1460));

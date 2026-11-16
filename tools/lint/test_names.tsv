@@ -712,6 +712,7 @@ tests/host/usb-cdc-tests/src/net.rs	35
 tests/host/usb-cdc-tests/src/nic.rs	8
 tests/host/usb-cdc-tests/src/ntb.rs	23
 tests/host/usb-cdc-tests/src/smsc.rs	13
+tests/host/usb-hid-tests/src/ring3.rs	1
 tests/host/usb-tests/src/abort.rs	6
 tests/host/usb-tests/src/admission.rs	6
 tests/host/usb-tests/src/dwc2.rs	16

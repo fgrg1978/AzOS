@@ -309,7 +309,7 @@ pub fn random16() -> [u8; 16] {
     if crate::entropy::fill_kernel(&mut b) {
         return b;
     }
-    let mut x = azos_drv_sys::timebase::now() ^ ((azos_sched::current_task_tid() as u64) << 32);
+    let mut x = azos_time::now() ^ ((azos_sched::current_task_tid() as u64) << 32);
     for chunk in b.chunks_mut(8) {
         // splitmix64
         x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -480,7 +480,7 @@ impl crate::personality::Hooks for Linux {
     fn on_spawn(child: &azos_sched::spawn::SpawnPrepared, row: &str, exe: &[u8]) -> bool {
         if child.is_hosted() {
             #[cfg(feature = "spawn-log")]
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[SPAWN] tid={} {} hosted by the ring-3 runtime (entry in {:#x}..{:#x})",
                 child.tid(), row, azos_abi::foreign::RUNTIME_BASE, azos_abi::foreign::RUNTIME_LIMIT,
             );
@@ -728,12 +728,12 @@ fn unanswered(num: u64) -> i64 {
     })
     .unwrap_or(false);
     if first {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[LINUX] tid={} syscall {} not answered by the personality: -ENOSYS",
             azos_sched::current_task_tid(), num,
         );
     } else if lx::tally::worth_a_line(n) {
-        azos_drv_sys::kprintln!("[LINUX] syscall {} answered -ENOSYS {} times, all tasks", num, n);
+        azos_records::kprintln!("[LINUX] syscall {} answered -ENOSYS {} times, all tasks", num, n);
     }
     neg(le::ENOSYS)
 }
@@ -815,7 +815,7 @@ static CONSOLE: SpinLock<Console> = SpinLock::new(Console { ld: sig::LineDisc::n
 /// May the current task read the console? Input is lent to it or to one of
 /// its ancestors (the shell's foreground job and what that job runs).
 fn console_lent_to_me() -> bool {
-    let lendee = azos_drv_sys::uart::CONSOLE_RX.lendee();
+    let lendee = azos_console::uart::CONSOLE_RX.lendee();
     let me = azos_sched::current_task_tid();
     lendee != 0 && (lendee == me || azos_sched::scheduler::task_is_ancestor(lendee, me))
 }
@@ -841,7 +841,7 @@ fn console_read_k(out: &mut [u8]) -> i64 {
         return 0;
     }
     reach(k::SYS_INVOKE);
-    use azos_drv_sys::uart;
+    use azos_console::uart;
     let me = azos_sched::current_task_tid();
     let want = out.len().min(sig::LINE_MAX);
     loop {
@@ -904,7 +904,7 @@ fn console_read_k(out: &mut [u8]) -> i64 {
         if !console_lent_to_me() {
             return 0;
         }
-        let t = azos_drv_sys::timebase::now();
+        let t = azos_time::now();
         if uart::rx_wake_wired() {
             uart::rx_waiter_arm(me);
             if uart::can_read() {
@@ -924,7 +924,7 @@ fn console_read_k(out: &mut [u8]) -> i64 {
 /// interrupt (`^C`), or from a reader that found the character itself.
 /// Lock-free: the posts are atomics and TID wakes.
 pub fn console_signal(s: u32) {
-    let lendee = azos_drv_sys::uart::CONSOLE_RX.lendee();
+    let lendee = azos_console::uart::CONSOLE_RX.lendee();
     if lendee == 0 {
         return;
     }
@@ -989,7 +989,7 @@ fn write_kbuf(e: &FdEnt, b: &[u8]) -> i64 {
     match e.kind {
         Kind::Console => {
             reach(k::SYS_INVOKE);
-            azos_drv_sys::uart::console_write_ring3(b);
+            azos_console::uart::console_write_ring3(b);
             b.len() as i64
         }
         Kind::Handle => {
@@ -1168,7 +1168,7 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64) -> i64 {
         if h == azos_abi::error::Status::Denied.to_syscall_ret() {
             let me = azos_sched::current_task_tid();
             let recorded = crate::handlers::take_denial_recorded_for(me);
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[LINUX] tid={} openat refused by the capability check: -EACCES{}",
                 me, if recorded { " (recorded)" } else { " (not recorded: recorder bound or absent)" },
             );
@@ -1654,7 +1654,7 @@ fn futex_answer(r: i64) -> i64 {
 /// real clock is the monotonic one plus the published real offset.
 fn abs_deadline_ticks(ns: u64, realtime: bool) -> u64 {
     let mono = if realtime { ns.saturating_sub(azos_mm::vdso::clock_offsets().real) } else { ns };
-    azos_abi::time::ns_to_ticks_ceil(mono, azos_drv_sys::timebase::TIMER_FREQ)
+    azos_abi::time::ns_to_ticks_ceil(mono, azos_time::TIMER_FREQ)
 }
 
 /// `futex(uaddr, op, val, timeout, uaddr2, val3)`:
@@ -1691,8 +1691,8 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
                 }
                 let Some(ns) = lx::timespec_ns(&b) else { return neg(le::EINVAL) };
                 Some(if cmd == FUTEX_WAIT {
-                    let freq = azos_drv_sys::timebase::TIMER_FREQ;
-                    azos_drv_sys::timebase::now().saturating_add(azos_abi::time::ns_to_ticks_ceil(ns, freq))
+                    let freq = azos_time::TIMER_FREQ;
+                    azos_time::now().saturating_add(azos_abi::time::ns_to_ticks_ceil(ns, freq))
                 } else {
                     abs_deadline_ticks(ns, op & FUTEX_CLOCK_REALTIME != 0)
                 })
@@ -1958,7 +1958,7 @@ fn sys_wait4(pid: u64, status_ptr: u64, options: u64, rusage: u64) -> i64 {
             return neg(le::EINTR);
         }
         azos_sched::scheduler::set_current_waits_child(true);
-        crate::ushell::park_until(azos_drv_sys::timebase::now().saturating_add(crate::ushell::ms_ticks(10)));
+        crate::ushell::park_until(azos_time::now().saturating_add(crate::ushell::ms_ticks(10)));
         azos_sched::scheduler::set_current_waits_child(false);
     }
 }
@@ -2016,7 +2016,7 @@ fn sys_mmap_file(len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64 {
 // ── Time ────────────────────────────────────────────────────────────────────
 
 fn now_ns() -> u64 {
-    azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ)
+    azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)
 }
 
 fn sys_clock_gettime(id: u64, ts: u64) -> i64 {
@@ -2040,8 +2040,8 @@ fn sys_nanosleep(req: u64, rem: u64) -> i64 {
     let Some(ns) = lx::timespec_ns(&b) else { return neg(le::EINVAL) };
     reach(k::SYS_SLEEP_UNTIL);
     let deadline = now_ns().saturating_add(ns);
-    let tick_deadline = azos_abi::time::ns_to_ticks_ceil(deadline, azos_drv_sys::timebase::TIMER_FREQ);
-    while azos_drv_sys::timebase::now() < tick_deadline {
+    let tick_deadline = azos_abi::time::ns_to_ticks_ceil(deadline, azos_time::TIMER_FREQ);
+    while azos_time::now() < tick_deadline {
         if crate::ushell::stop_requested() {
             let left = deadline.saturating_sub(now_ns());
             if rem != 0 {
@@ -2050,7 +2050,7 @@ fn sys_nanosleep(req: u64, rem: u64) -> i64 {
             return neg(le::EINTR);
         }
         // Wake at least every 10 ms to look at the stop request.
-        let step = azos_drv_sys::timebase::now().saturating_add(crate::ushell::ms_ticks(10));
+        let step = azos_time::now().saturating_add(crate::ushell::ms_ticks(10));
         crate::ushell::park_until(step.min(tick_deadline));
     }
     0
@@ -2186,7 +2186,7 @@ fn sys_rt_sigsuspend(mask_ptr: u64, size: u64) -> i64 {
     sigst::set_current_blocked(mask);
     while !crate::ushell::stop_requested() {
         // A clock ceiling bounds a lost wake; a post wakes the wait at once.
-        crate::ushell::park_until(azos_drv_sys::timebase::now().saturating_add(crate::ushell::ms_ticks(100)));
+        crate::ushell::park_until(azos_time::now().saturating_add(crate::ushell::ms_ticks(100)));
     }
     neg(le::EINTR)
 }
@@ -2239,7 +2239,7 @@ fn signal_one(me: u32, p: u32, thread: Option<u32>, s: u64) {
         let _ = azos_sched::scheduler::task_stop(thread.unwrap_or(p), force, lx::stop::reason_of(s));
     }
     if p != me {
-        azos_drv_sys::kprintln!("[SIGNAL] tid={} -> tid={} sig={} ({:?})", me, thread.unwrap_or(p), s, r);
+        azos_records::kprintln!("[SIGNAL] tid={} -> tid={} sig={} ({:?})", me, thread.unwrap_or(p), s, r);
     }
 }
 
@@ -2359,7 +2359,7 @@ fn die_by_signal(s: u32) -> ! {
     let me = azos_sched::current_task_tid();
     let proc_id = azos_sched::current_proc_tid();
     azos_ipc::trace::trace_event(azos_ipc::trace::TRACE_SIGNAL, me, s, 0, 2);
-    azos_drv_sys::kprintln!("[SIGNAL] tid={} ended by signal {}", me, s);
+    azos_records::kprintln!("[SIGNAL] tid={} ended by signal {}", me, s);
     // The entry is the process's: dropped by its last thread only, as
     // `exit_group` drops it.
     if azos_sched::group::live_members(proc_id) <= 1 {
@@ -2856,7 +2856,7 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
     let own = core::str::from_utf8(&row[..row_len as usize]).unwrap_or("?");
     let cross = profile.image.as_bytes() != &row[..row_len as usize];
     if !row_is_linux(profile.image) {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[LINUX] tid={} execve REFUSED: {} is not a Linux row (from row {})", me, profile.image, own,
         );
         let head = u32::from_be_bytes([img.digest[0], img.digest[1], img.digest[2], img.digest[3]]);
@@ -2879,14 +2879,14 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<[usize; FDS
     if let Err(refused) = verdict {
         let head = u32::from_be_bytes([img.digest[0], img.digest[1], img.digest[2], img.digest[3]]);
         crate::handlers::record_exec_refused(refused.action(), head);
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[LINUX] tid={} execve REFUSED: row {} for {}: {}{}",
             me, own, profile.image, refused.why(), if refused.receipt != 0 { " (exec-grant record)" } else { "" },
         );
         return Err(neg(le::EACCES));
     }
     if cross && !crate::topo_sched::exec_may_enter(profile.image) {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[LINUX] tid={} execve REFUSED: row {} declares a real-time reservation, which only a spawn admits", me, profile.image,
         );
         return Err(neg(le::EACCES));
@@ -2983,7 +2983,7 @@ fn enter_row(me: u32, profile: &'static azos_caps::seccomp::ImageProfile, own: &
     });
     crate::topo_sched::apply_exec_row(me, profile.image);
     let (prio, class) = azos_sched::current_sched_params();
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[LINUX] tid={} execve into row {} (from row {}): {} capabilities dropped, {:?}, class={} prio={}",
         me, profile.image, own, dropped, seeded, crate::topo_sched::class_name_of(class), prio,
     );

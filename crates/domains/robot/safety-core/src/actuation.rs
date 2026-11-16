@@ -3,7 +3,7 @@
 //! The actuation seams the kernel installs at boot: the motor gate, the halt
 //! query, the capability-denial recorders and the ring-3 emergency stop.
 
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use core::sync::atomic::{AtomicU32, Ordering};
 use azos_sync::SpinLock;
 
@@ -46,7 +46,7 @@ impl MotorRecordWindow {
 }
 
 /// At most this many change-triggered actuation records per motor per
-/// window (`azos_drv_sys::timebase::TIMER_FREQ` ticks, i.e. ~1 s) —
+/// window (`azos_time::TIMER_FREQ` ticks, i.e. ~1 s) —
 /// mirrors `DENIAL_RECORDS_PER_WINDOW` in `crates/core/syscall/src/handlers.rs`.
 const MOTOR_RECORD_BUDGET_PER_WINDOW: u32 = 4;
 
@@ -308,7 +308,7 @@ fn wire_speculative_effects() {
         if halted {
             return HoldReply::Halted;
         }
-        match effect_spec::hold(domain_of(e.tid), &effect, &t, azos_drv_sys::timebase::now()) {
+        match effect_spec::hold(domain_of(e.tid), &effect, &t, azos_time::now()) {
             Ok(n) => HoldReply::Held(n as u32),
             Err(HoldError::Straight) => HoldReply::Straight,
             Err(HoldError::Refused { id, .. }) => HoldReply::Refused(id),
@@ -331,7 +331,7 @@ fn wire_speculative_effects() {
         if !commit {
             return Ended { issued: 0, dropped: effect_spec::abort(domain), step: u32::MAX, expired: false, receipt: 0 };
         }
-        let r = effect_spec::commit(domain, azos_drv_sys::timebase::now(), |e, t| {
+        let r = effect_spec::commit(domain, azos_time::now(), |e, t| {
             match host::replay(&motor_of(e, t), tid, allowed) {
                 Replayed::Issued => Replay::Issued,
                 Replayed::Halted => Replay::Halted,
@@ -503,7 +503,7 @@ pub fn install() {
     azos_robot::motor::set_motor_gate(actuation_gate);
     // The safety layer's verdict on every write, aged: a stale one is a stop.
     fn l0_motor_cap() -> u32 {
-        crate::enforce::l0_cap(azos_drv_sys::timebase::now()).clamp(0, 100) as u32
+        crate::enforce::l0_cap(azos_time::now()).clamp(0, 100) as u32
     }
     azos_robot::motor::set_motor_cap(l0_motor_cap);
     #[cfg(feature = "gate-skip-smoke")]
@@ -543,11 +543,11 @@ pub fn install() {
     // no call), so the cost on `rt_motor`'s cadence is the unchanged case:
     // not measured beyond that.
     fn record_motor_change(id: u32, dir: azos_robot::motor::MotorDir, speed_pct: u32) {
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         let dir_code = dir as u8;
         let speed = speed_pct.min(100);
         let (admit, catch_up) = admit_motor_record(
-            id, dir_code, speed, now, azos_drv_sys::timebase::TIMER_FREQ);
+            id, dir_code, speed, now, azos_time::TIMER_FREQ);
 
         // A previous window closed with at least one change the budget
         // never let through — its LAST value, so the ring still reaches the

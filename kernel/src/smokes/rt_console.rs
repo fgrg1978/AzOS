@@ -49,10 +49,10 @@ static BASE_PRIO: AtomicU32 = AtomicU32::new(0);
 /// Let the console drain when the deferred buffer is three quarters full
 /// (see the module doc): sleep until half of it is free, at most a second.
 fn pace() {
-    let (free, _) = azos_drv_sys::uart::console_defer_room();
-    if free < azos_drv_sys::uart::DEFER_BYTES / 4 {
+    let (free, _) = azos_console::uart::console_defer_room();
+    if free < azos_console::uart::DEFER_BYTES / 4 {
         let _ = azos_syscall::sleep::wait_until_ms(1000, 2, || {
-            azos_drv_sys::uart::console_defer_room().0 >= azos_drv_sys::uart::DEFER_BYTES / 2
+            azos_console::uart::console_defer_room().0 >= azos_console::uart::DEFER_BYTES / 2
         });
     }
 }
@@ -62,10 +62,10 @@ fn rt_console_probe(_: usize) {
     if canary!("rt-console-own") {
         crate::canary_rt::RT_CONSOLE_TID.store(azos_sched::current_task_tid(), Ordering::SeqCst);
     }
-    let (lines0, user0, waits0) = azos_drv_sys::uart::rt_console_counts();
+    let (lines0, user0, waits0) = azos_console::uart::rt_console_counts();
     for i in 0..LINES {
         pace();
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[RT-CONSOLE] probe line {:03} from the RT band: appended, never waits for the wire",
             i
         );
@@ -80,9 +80,9 @@ fn rt_console_probe(_: usize) {
         line[27] = b'0' + (i / 10 % 10) as u8;
         line[28] = b'0' + (i % 10) as u8;
         pace();
-        azos_drv_sys::uart::console_write_ring3(&line);
+        azos_console::uart::console_write_ring3(&line);
     }
-    let (lines1, user1, waits1) = azos_drv_sys::uart::rt_console_counts();
+    let (lines1, user1, waits1) = azos_console::uart::rt_console_counts();
     APPENDED.store(lines1.wrapping_sub(lines0), Ordering::SeqCst);
     USER_APPENDED.store(user1.wrapping_sub(user0), Ordering::SeqCst);
     WAITS.store(waits1.wrapping_sub(waits0), Ordering::SeqCst);

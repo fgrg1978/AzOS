@@ -276,6 +276,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_personality"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_limits",
+]
+
+[[package]]
 name = "azos_records"
 version = "0.1.0"
 dependencies = [
@@ -336,6 +344,7 @@ dependencies = [
  "azos_fb",
  "azos_idl",
  "azos_limits",
+ "azos_personality",
  "azos_rings",
  "azos_topology",
  "azos_trace",

@@ -139,7 +139,7 @@ fn set_plane(main_base: usize, fb_addr: usize, width: u32, height: u32, stride: 
 /// boot, the same assumption every other driver in this kernel makes
 /// about not owning JH7110's clock tree.
 pub fn init(main_base: usize, fb_addr: usize, stride: u32) {
-    azos_drv_sys::kprintln!("[DC8200] init: 640x480@60, fb={:#x} stride={}", fb_addr, stride);
+    azos_records::kprintln!("[DC8200] init: 640x480@60, fb={:#x} stride={}", fb_addr, stride);
     set_timing(main_base, &MODE_640X480_60);
     set_plane(main_base, fb_addr, MODE_640X480_60.hdisplay, MODE_640X480_60.vdisplay, stride);
     let _ = reg_read(main_base, DISP_HSIZE); // readback, not yet used for verification

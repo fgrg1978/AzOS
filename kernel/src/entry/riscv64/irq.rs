@@ -45,7 +45,7 @@ pub(crate) fn irq_stack_probe(hart: usize) {
     if base != 0 && sp >= base && sp < base + IRQ_STACK_SIZE {
         kprintln!("[IRQSTACK] hart {} handles interrupts on its own stack", hart);
     } else {
-        azos_drv_sys::kerr!("[IRQSTACK] FAILED: hart {} handled an interrupt at sp {:#x}, \
+        azos_records::kerr!("[IRQSTACK] FAILED: hart {} handled an interrupt at sp {:#x}, \
                    outside its stack {:#x}..{:#x}", hart, sp, base, base + IRQ_STACK_SIZE);
     }
 }
@@ -162,9 +162,9 @@ fn dump_sched_counters() {
     // for want of room. Not asserted here; a drop prints its own
     // `[CONSOLE] dropped` line, which every gate row fails on.
     {
-        let (hwm, dropped, deferred) = azos_drv_sys::uart::console_defer_stats();
+        let (hwm, dropped, deferred) = azos_console::uart::console_defer_stats();
         kprintln!("[SCHED-DBG]   console defer hwm={}/{} dropped_lines={} deferred_bytes={}",
-            hwm, azos_drv_sys::uart::DEFER_BYTES, dropped, deferred);
+            hwm, azos_console::uart::DEFER_BYTES, dropped, deferred);
     }
     // `sys_fork_impl` collapses six distinct refusal reasons to the same
     // wire `-1` (ABI-frozen; see `process.rs`'s own note on why it stays).
@@ -216,7 +216,7 @@ fn dump_sched_counters() {
 /// ([`kernel_line_bottom_half`]); one body for both. `true` when a task was
 /// made ready (the interrupt path then raises the reschedule flag).
 fn kernel_line(irq: u32) -> bool {
-    if irq == azos_drv_sys::uart::console_irq() {
+    if irq == azos_console::uart::console_irq() {
         // A reader parked on console input (the user shell's
         // `LOG_CONSOLE_WAIT`, the recovery console's `readline`) is woken.
         Kernel::console_rx().1
@@ -350,9 +350,9 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
             #[cfg(feature = "console-splice-smoke")]
             console_splice_isr_print();
             // F16.2: measure timer ISR handler latency
-            let _isr_start = azos_drv_sys::wcet::wcet_begin();
+            let _isr_start = azos_wcet::wcet_begin();
             // F16.4: record jitter between successive timer ISR fires
-            azos_drv_sys::wcet::jitter_record(azos_drv_sys::wcet::JITTER_TIMER_ISR);
+            azos_wcet::jitter_record(azos_wcet::JITTER_TIMER_ISR);
 
             // The work every ISA's tick shares: the watchdog trio, the vDSO
             // pages (no ecall needed from user-space), the timers whose
@@ -360,15 +360,15 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
             // (K-C25: one-shot wakes have no second chance). The sleepers'
             // sweep is the long step of an overloaded tick; `ipc-census`
             // builds name it when it takes over a millisecond (E2E-WCET).
-            let now = azos_drv_sys::timebase::now();
+            let now = azos_time::now();
             #[cfg(feature = "ipc-census")]
-            let t0 = azos_drv_sys::timebase::now();
+            let t0 = azos_time::now();
             crate::trap::irq::tick_work::<Kernel, TrapFrame>(
-                now, None, Some(now / (azos_drv_sys::timebase::TIMER_FREQ / 1000)));
+                now, None, Some(now / (azos_time::TIMER_FREQ / 1000)));
             #[cfg(feature = "ipc-census")]
             {
-                let us = azos_drv_sys::timebase::now().wrapping_sub(t0) * 1_000_000
-                    / azos_drv_sys::timebase::TIMER_FREQ;
+                let us = azos_time::now().wrapping_sub(t0) * 1_000_000
+                    / azos_time::TIMER_FREQ;
                 if us > 1_000 {
                     kprintln!("[ISR-WCET] tick_work took {} us", us);
                 }
@@ -377,7 +377,7 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
             // Schedule next timer at the nearest deadline (tickless).
             // Falls back to periodic tick if no tasks are sleeping on a timer.
             let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH);
-            azos_drv_sys::timebase::set_next_tick_smart(
+            azos_time::set_next_tick_smart(
                 hart as u32,
                 azos_sched::nearest_timer_deadline(),
             );
@@ -387,8 +387,8 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
             // after it includes wall time of unrelated tasks and reports
             // bogus "1.2 second ISRs". The ISR's own work is the only
             // meaningful WCET data point here.
-            azos_drv_sys::wcet::wcet_end(
-                azos_drv_sys::wcet::WCET_TIMER_ISR, _isr_start);
+            azos_wcet::wcet_end(
+                azos_wcet::WCET_TIMER_ISR, _isr_start);
 
             // Let the scheduler preempt if the current task's time slice expired.
             // `hart` is this hart's id, read above for set_next_tick_smart.

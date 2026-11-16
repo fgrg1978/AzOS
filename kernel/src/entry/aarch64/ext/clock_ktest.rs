@@ -5,7 +5,7 @@
 //! gate rows `aarch64 clock: ...` at 24 MHz under HVF, 19.2 MHz under TCG).
 
 use azos_arch::{Cpu as _, ARCH};
-use azos_drv_sys::timebase::{counter_freq, TIMER_FREQ};
+use azos_time::{counter_freq, TIMER_FREQ};
 
 const TIMEOUT_MS: u64 = 50;
 /// Far above a loaded host's delay, far below the 40-fold of an unscaled clock.
@@ -26,7 +26,7 @@ azos_ktest::ktest_late! {
                 break;
             }
         }
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "# clock: counter {} Hz, clock {} Hz: a {} ms timeout took {} ms by the counter, {} ms by the clock",
             hz, TIMER_FREQ, TIMEOUT_MS, counter_ms, clock_ms
         );

@@ -29,8 +29,8 @@ use azos_rings::{Log, Writer};
 use azos_sync::SpinLock;
 
 #[cfg(not(feature = "kmodule"))]
-use azos_drv_sys::timebase::now;
-use azos_drv_sys::timebase::TIMER_FREQ;
+use azos_time::now;
+use azos_time::TIMER_FREQ;
 
 /// Time between chip samples, in timebase ticks: 1 / `INA219_POLL_HZ`.
 pub const SAMPLE_PERIOD_TICKS: u64 = TIMER_FREQ / INA219_POLL_HZ as u64;

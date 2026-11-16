@@ -24,7 +24,7 @@
 //!   switch and nothing but a boot-log line to say so.
 
 use azos_config::{ConfigDecision, ConfigSigCheck, DeviceFloor};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_topology::device_record::DeviceRecord;
 
 use super::topology::{read_whole, FileRead};
@@ -85,7 +85,7 @@ pub(crate) fn boot_count() -> u64 {
     }
     let Some(old) = read_device_sector() else { return 0 };
     let Some(n) = azos_topology::device_record::next_boot_count(&old) else {
-        azos_drv_sys::kwarn!("[CFG] boot counter in the device sector is torn: this boot keeps no count");
+        azos_records::kwarn!("[CFG] boot counter in the device sector is torn: this boot keeps no count");
         return 0;
     };
     let sector = azos_topology::device_record::bump_boot_count(&old, n);
@@ -122,7 +122,7 @@ const FLOOR_RECORD_CONFIG: u32 = 2;
 /// `azos_drv_api::block::Durability::Unconfirmed`). `what` names the floor in
 /// the console line.
 pub(crate) fn floor_unconfirmed(record: u32, what: &str, from: u64, to: u64) {
-    azos_drv_sys::kwarn!("{} counter floor written ({} -> {}) but NOT claimed raised: the device has no \
+    azos_records::kwarn!("{} counter floor written ({} -> {}) but NOT claimed raised: the device has no \
                cache control, durability unconfirmed; the floor stays {} for this boot (recorded)",
         what, from, to, from);
     azos_decision::record(azos_decision::Rule::Durability, azos_decision::Verdict::Refuse, record, [from, to, 1]);
@@ -147,7 +147,7 @@ fn write_floor(rec: DeviceRecord, counter: u64) {
             kprintln!("[CFG] config counter floor raised {} -> {}", rec.floor, counter);
         }
         Durability::Unconfirmed => floor_unconfirmed(FLOOR_RECORD_CONFIG, "[CFG] config", rec.floor, counter),
-        Durability::Failed => azos_drv_sys::kerr!("[CFG] WARNING: config counter floor NOT raised ({} -> {}): \
+        Durability::Failed => azos_records::kerr!("[CFG] WARNING: config counter floor NOT raised ({} -> {}): \
                    the device sector could not be read or written; an older signed CONFIG.INI stays acceptable", rec.floor, counter),
     }
 }
@@ -157,7 +157,7 @@ fn write_floor(rec: DeviceRecord, counter: u64) {
 /// (`install_flight_recorder`), so the record is written here, at once.
 fn latch_for_lost_authority(reason: azos_config::AuthorityLoss) {
     azos_actuation::estop::estop_activate();
-    azos_drv_sys::kerr!("[CFG] E-STOP LATCHED: config authority lost ({}) on a device that accepted a \
+    azos_records::kerr!("[CFG] E-STOP LATCHED: config authority lost ({}) on a device that accepted a \
                signed CONFIG.INI before — estop_is_active={}",
         reason.as_str(), azos_actuation::estop::estop_is_active() as u8);
     match azos_actuation::logger::log_safety_violation_durable(
@@ -165,8 +165,8 @@ fn latch_for_lost_authority(reason: azos_config::AuthorityLoss) {
         azos_actuation::estop::ESTOP_ACTION_CONFIG_AUTHORITY,
         reason.code(),
     ) {
-        Ok(n) => azos_drv_sys::kwarn!("[CFG] config-authority stop recorded ({} record(s) flushed)", n),
-        Err(_) => azos_drv_sys::kerr!("[CFG] config-authority stop NOT recorded: the flight recorder \
+        Ok(n) => azos_records::kwarn!("[CFG] config-authority stop recorded ({} record(s) flushed)", n),
+        Err(_) => azos_records::kerr!("[CFG] config-authority stop NOT recorded: the flight recorder \
                              is unavailable — this line is the only record"),
     }
 }
@@ -212,7 +212,7 @@ pub(crate) fn load_signed_config() {
     let ini = &buf[..n];
 
     let check = if ini_read == FileRead::TooLarge {
-        azos_drv_sys::kwarn!("[CFG] /fat/CONFIG.INI is larger than BOOT_INI_MAX_KB = {} KiB (make config): \
+        azos_records::kwarn!("[CFG] /fat/CONFIG.INI is larger than BOOT_INI_MAX_KB = {} KiB (make config): \
                    refused unread", azos_limits::BOOT_INI_MAX_KB);
         ConfigSigCheck::TooLarge
     } else if n == 0 {
@@ -247,7 +247,7 @@ pub(crate) fn load_signed_config() {
                     { measured = Some(ini); }
                 }
                 azos_config::ConfigTrust::Rejected(e) => {
-                    azos_drv_sys::kwarn!("[CFG] WARNING: /fat/CONFIG.INI repeats the key '{}' — \
+                    azos_records::kwarn!("[CFG] WARNING: /fat/CONFIG.INI repeats the key '{}' — \
                                refused as ambiguous, fell back to factory \
                                defaults (kill switch forced to pin {}, no OTA \
                                listener, no bench_boot, autorun refused)",
@@ -260,7 +260,7 @@ pub(crate) fn load_signed_config() {
                 azos_config::ConfigTrust::FailClosed => {
                     // Not reachable with non-empty verified bytes; said for
                     // completeness rather than left as a silent arm.
-                    azos_drv_sys::kwarn!("[CFG] WARNING: verified CONFIG.INI was empty — factory defaults");
+                    azos_records::kwarn!("[CFG] WARNING: verified CONFIG.INI was empty — factory defaults");
                 }
             }
         }
@@ -274,20 +274,20 @@ pub(crate) fn load_signed_config() {
         }
         ConfigDecision::Defaults(reason) => {
             azos_config::cfg_load_verified(&[], false);
-            azos_drv_sys::kwarn!("[CFG] WARNING: CONFIG.INI not trusted ({}) — fell back to factory \
+            azos_records::kwarn!("[CFG] WARNING: CONFIG.INI not trusted ({}) — fell back to factory \
                        defaults (kill switch forced to pin {}, no OTA listener, no \
                        bench_boot, autorun refused)",
                 reason.as_str(), azos_config::ESTOP_GPIO_PIN_FAIL_CLOSED);
         }
         ConfigDecision::LatchEstop(reason) => {
             azos_config::cfg_load_verified(&[], false);
-            azos_drv_sys::kwarn!("[CFG] REFUSED: CONFIG.INI not trusted ({}) — fell back to factory \
+            azos_records::kwarn!("[CFG] REFUSED: CONFIG.INI not trusted ({}) — fell back to factory \
                        defaults (kill switch forced to pin {}, no OTA listener, no \
                        bench_boot, autorun refused)",
                 reason.as_str(), azos_config::ESTOP_GPIO_PIN_FAIL_CLOSED);
             if let ConfigSigCheck::Valid(c) = check {
                 if let DeviceFloor::Provisioned(f) = floor {
-                    azos_drv_sys::kwarn!("[CFG] REPLAY: CONFIG.SIG counter {} is below the floor {}", c, f);
+                    azos_records::kwarn!("[CFG] REPLAY: CONFIG.SIG counter {} is below the floor {}", c, f);
                 }
             }
             latch_for_lost_authority(reason);

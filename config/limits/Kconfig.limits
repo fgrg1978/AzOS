@@ -1220,7 +1220,7 @@ config WCET_MAX_POINTS
       reserved for the existing fixed points (pid_loop, sensor_read,
       ctx_switch, timer_isr, actuator_write, net_send, cnn_infer,
       lidar_scan, path_plan); the rest are filled by `#[wcet(...)]`
-      attribute annotations enumerated by crates/drivers/sys/build.rs.
+      attribute annotations enumerated by crates/core/wcet/build.rs.
       Sized as a Kconfig option so each deployment
       profile can tune the budget without a source-code change.
 

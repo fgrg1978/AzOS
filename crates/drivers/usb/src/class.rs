@@ -31,6 +31,7 @@
 use azos_devif::Out;
 use azos_idl::azos_interface;
 
+use crate::hw::Memory;
 use crate::MAX_CLASS_DRIVERS;
 
 pub mod cdc;
@@ -120,6 +121,34 @@ pub trait UsbDevice {
     /// 0 when not (or when `USB_FAULT_BAN` is off). A device-scope claim is
     /// refused.
     fn misbehaved(&mut self) -> Out<u32>;
+}
+
+/// What the core says of a device when a driver asks before it binds: the
+/// facts an admission rule reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceFacts {
+    pub root_port: u8,
+    /// Hubs between the device and the root port.
+    pub tier: u8,
+    /// Another interface of the device has a class the caller listed as
+    /// conflicting.
+    pub composite_conflict: bool,
+}
+
+/// What a class driver needs of the core besides its pipes: a session per
+/// claim, DMA memory and admission facts. `Usb` hosts a driver in the kernel,
+/// `ring3::Port` one in ring 3.
+pub trait Host<'q> {
+    type Mem: Memory;
+    type Session<'a>: UsbDevice
+    where
+        Self: 'a;
+    fn session(&mut self, claim: Claim) -> Self::Session<'_>;
+    fn mem(&self) -> &Self::Mem;
+    /// The highest bus address the controller reaches.
+    fn dma_mask(&self) -> u64;
+    /// The device behind `claim`, if it is still the one the claim names.
+    fn facts(&self, claim: Claim, conflicting: fn(u8) -> bool) -> Option<DeviceFacts>;
 }
 
 /// The strike a class driver owes the port of a device it gave up on

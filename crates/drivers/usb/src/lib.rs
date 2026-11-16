@@ -25,6 +25,9 @@
 //! - [`class::smsc95xx`]: the SMSC LAN95xx Ethernet function (the Raspberry
 //!   Pi 3 B's) as a NIC; it and the CDC one are [`class::net::NetFunction`]s,
 //!   the one shape the kernel's NIC adapter takes.
+//! - [`ring3`]: the shared region and the two halves, the kernel's `Bridge` and
+//!   the driver's `Port`, that place a class driver in a ring-3 program with
+//!   the logic unchanged.
 //! - [`listing`]: the `lsusb`-style listing, a watcher class driver whose rows
 //!   the kernel publishes through the introspection tree.
 //!
@@ -44,6 +47,7 @@ pub mod usbcore;
 pub mod event;
 pub mod hw;
 pub mod listing;
+pub mod ring3;
 pub mod xhci;
 
 pub use class::{Claim, Match, Registry, Scope, UsbClass, UsbDevice};

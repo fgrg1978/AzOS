@@ -7,7 +7,7 @@
 //! (needs a server task already listening — depends on workload).
 
 use crate::{BenchResult, report, best_of};
-use azos_drv_sys::wcet::read_cycles;
+use azos_wcet::read_cycles;
 use azos_net::{arp, ip, ethernet};
 
 // RFC 5737 TEST-NET-1, which exists precisely so documentation and tests can

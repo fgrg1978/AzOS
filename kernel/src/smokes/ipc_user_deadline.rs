@@ -69,12 +69,12 @@ fn dispatch(num: u64, a: [u64; 6], out: &mut SyscallOut) -> i64 {
 }
 
 fn sleep_ms(ms: u64) {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    azos_sched::task_block(azos_sched::WaitReason::Timer(azos_drv_sys::timebase::now() + ms * per_ms));
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + ms * per_ms));
 }
 
 fn now_ns() -> u64 {
-    azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ)
+    azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)
 }
 
 fn may_carry_caps() -> bool {
@@ -271,7 +271,7 @@ azos_ktest::ktest_late! {
             13 => return Err("the caller timed out but the server's reply was taken"),
             _ => return Err("a round ended in neither an answer nor Deadline"),
         }
-        azos_drv_sys::kprintln!("# settle once: {} of {} calls were answered before their deadline", RACE_DELIVERED.load(Ordering::Acquire), ROUNDS);
+        azos_records::kprintln!("# settle once: {} of {} calls were answered before their deadline", RACE_DELIVERED.load(Ordering::Acquire), ROUNDS);
         Ok(())
     }
 }

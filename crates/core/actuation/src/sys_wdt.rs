@@ -3,7 +3,7 @@
 //! The system watchdog task (Phase 16).
 
 use core::sync::atomic::Ordering;
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 use crate::watchdog::TICK_COUNT;
 
@@ -65,7 +65,7 @@ static HUNG: azos_sched::hung::Hung = azos_sched::hung::Hung::new();
 /// the timeouts in ms and `action` to take. Each finding is warned, recorded
 /// (`Rule::Hang`) and acted on; returns how many there were.
 pub fn hung_pass(h: &azos_sched::hung::Hung, now: u64, task_ms: u64, cpu_ms: u64, action: HungAction) -> u32 {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     let mut found = 0;
     SCANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     h.scan(now, task_ms.saturating_mul(per_ms), cpu_ms.saturating_mul(per_ms), |f| {
@@ -95,7 +95,7 @@ fn hung_report(f: &azos_sched::hung::Finding, action: HungAction, per_ms: u64) {
         Kind::Owner => ("task blocked on an owner", 0),
         Kind::Cpu => ("cpu in the kernel with no progress", 1 << 31),
     };
-    azos_drv_sys::kwarn!(
+    azos_records::kwarn!(
         "[HUNG] {} {}: {} ms, culprit tid {}, detail {:#x}, action {:?}",
         what, f.subject, waited_ms, culprit.unwrap_or(0), f.detail, action
     );
@@ -218,7 +218,7 @@ pub fn system_wdt_task(_: usize) {
     // `CNTVCT_EL0` on aarch64 — and `TIMER_FREQ` is that counter's own
     // per-board rate, so the quotient is seconds on any board either ISA
     // boots on, with no per-hart term to multiply it.
-    let boot_start_count = azos_drv_sys::timebase::now();
+    let boot_start_count = azos_time::now();
 
     // Periodic auto-report of WCET stats so the bench harness
     // can collect per-function samples even when shell-injection of the
@@ -248,8 +248,8 @@ pub fn system_wdt_task(_: usize) {
         // real mtime interval makes a non-advancing TICK_COUNT mean what it
         // should: the timer ISR genuinely stopped firing.
         const WDT_CHECK_INTERVAL_DIV: u64 = 2; // TIMER_FREQ / 2 = 500 ms
-        let check_interval = azos_drv_sys::timebase::TIMER_FREQ / WDT_CHECK_INTERVAL_DIV;
-        let check_start = azos_drv_sys::timebase::now();
+        let check_interval = azos_time::TIMER_FREQ / WDT_CHECK_INTERVAL_DIV;
+        let check_start = azos_time::now();
         azos_sched::task_block(azos_sched::WaitReason::Timer(
             check_start + check_interval));
 
@@ -281,9 +281,9 @@ pub fn system_wdt_task(_: usize) {
         // First, before anything below that could take its time: the sweep
         // is lock-free and bounded by the watch table.
         #[cfg(feature = "effect-gate")]
-        crate::safe_state::sweep(azos_drv_sys::timebase::now());
+        crate::safe_state::sweep(azos_time::now());
         #[cfg(feature = "effect-spec")]
-        crate::effect_spec::sweep(azos_drv_sys::timebase::now());
+        crate::effect_spec::sweep(azos_time::now());
 
         // ── 1. Stack canary check ─────────────────────────────────────────
         let (ok, total) = azos_sched::stack_canary_check();
@@ -299,7 +299,7 @@ pub fn system_wdt_task(_: usize) {
             // trusted to any further command until an operator clears the
             // latch — see `actuation::latch_and_stop`'s own doc for why the
             // latch precedes the wheels. No record was written either.
-            azos_drv_sys::kerr!("[WDT] STACK OVERFLOW: {}/{} canaries intact — motors stopped, envelope latched",
+            azos_records::kerr!("[WDT] STACK OVERFLOW: {}/{} canaries intact — motors stopped, envelope latched",
                 ok, total);
             crate::gate::latch_and_stop();
             let _ = crate::logger::log_safety_violation_durable(
@@ -353,7 +353,7 @@ pub fn system_wdt_task(_: usize) {
         if now_tick == 0 {
             if !tick_source_reported {
                 tick_source_reported = true;
-                azos_drv_sys::kwarn!("[WDT] timer liveness INERT: watchdog::TICK_COUNT is \
+                azos_records::kwarn!("[WDT] timer liveness INERT: watchdog::TICK_COUNT is \
                            not being fed — the stall check is skipped, not passing");
             }
         } else {
@@ -373,7 +373,7 @@ pub fn system_wdt_task(_: usize) {
                 // UART with one line per polled-but-not-advanced check costs
                 // ~milliseconds per line and *worsens* the apparent stall.
                 if frozen_count == 1 {
-                    azos_drv_sys::kwarn!("[WDT] Timer stall starting (tick_count={})", now_tick);
+                    azos_records::kwarn!("[WDT] Timer stall starting (tick_count={})", now_tick);
                 }
                 if frozen_count == WDT_FROZEN_THRESHOLD {
                     // Same fix as the
@@ -383,7 +383,7 @@ pub fn system_wdt_task(_: usize) {
                     // for `WDT_FROZEN_THRESHOLD` consecutive 500 ms passes
                     // is not a state `rt_motor_task` should be trusted to
                     // drive out of on its own next tick.
-                    azos_drv_sys::kerr!("[WDT] Timer FROZEN after {} stalls — SAFE STOP, envelope latched",
+                    azos_records::kerr!("[WDT] Timer FROZEN after {} stalls — SAFE STOP, envelope latched",
                               frozen_count);
                     crate::gate::latch_and_stop();
                     let _ = crate::logger::log_safety_violation_durable(
@@ -393,7 +393,7 @@ pub fn system_wdt_task(_: usize) {
                 }
             } else {
                 if frozen_count > 0 {
-                    azos_drv_sys::kwarn!("[WDT] Timer resumed after {} stalls", frozen_count);
+                    azos_records::kwarn!("[WDT] Timer resumed after {} stalls", frozen_count);
                     frozen_count = 0;
                 }
                 last_tick = now_tick;
@@ -427,15 +427,15 @@ pub fn system_wdt_task(_: usize) {
         // the raw mtime counter to ms before passing. Was previously called
         // with raw ticks — latent today (no heartbeating drivers) but would
         // have crash-looped every registered driver the moment one shipped.
-        let now_ms = azos_drv_sys::timebase::now()
-            / (azos_drv_sys::timebase::TIMER_FREQ / 1000);
+        let now_ms = azos_time::now()
+            / (azos_time::TIMER_FREQ / 1000);
         azos_sched::driver_check_health(now_ms);
 
         // ── 4b. Hung tasks and stuck CPUs (Kconfig HUNG_DETECT) ───────────
         if azos_sched::hung::ON {
             hung_pass(
                 &HUNG,
-                azos_drv_sys::timebase::now(),
+                azos_time::now(),
                 azos_limits::HUNG_TASK_TIMEOUT_MS as u64,
                 azos_limits::HUNG_CPU_TIMEOUT_MS as u64,
                 HUNG_ACTION,
@@ -448,9 +448,9 @@ pub fn system_wdt_task(_: usize) {
             // Monotonic counter, not `TICK_COUNT` — see `boot_start_count`'s
             // own comment at the top of this function for the two defects
             // that reading the tick counter here carried.
-            let elapsed_s = azos_drv_sys::timebase::now()
+            let elapsed_s = azos_time::now()
                 .wrapping_sub(boot_start_count)
-                / azos_drv_sys::timebase::TIMER_FREQ;
+                / azos_time::TIMER_FREQ;
             if let Some(mark_boot_good) = BOOT_GOOD_HOOK.get() {
                 let boot_good_delay_s = BOOT_GOOD_DELAY_S.load(core::sync::atomic::Ordering::Relaxed);
                 // The mark writes BOOTMETA: block I/O, which this RT task

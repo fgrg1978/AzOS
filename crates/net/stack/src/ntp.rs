@@ -153,7 +153,7 @@ fn new_tx_nonce() -> [u8; NTP_TS_LEN] {
     if crate::net_random_fill(&mut pool) {
         return pool;
     }
-    let cycles = azos_drv_sys::wcet::read_cycles();
+    let cycles = azos_wcet::read_cycles();
     let mtime  = azos_time::now();
     let seq    = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
 
@@ -456,7 +456,7 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
                         t3_unix_ns: t3,
                     });
                 }
-                azos_drv_sys::kprintln!(
+                azos_records::kprintln!(
                     "[NTP] Synced — Unix time: {} (attempt {})",
                     unix_sec, attempt + 1
                 );
@@ -469,14 +469,14 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
         // disarm so a straggler cannot be matched against the next attempt.
         { NTP.lock().awaiting = false; }
 
-        azos_drv_sys::kprintln!("[NTP] Timeout (attempt {}), retrying...", attempt + 1);
+        azos_records::kprintln!("[NTP] Timeout (attempt {}), retrying...", attempt + 1);
     }
 
     {
         let mut ntp = NTP.lock();
         ntp.failures = ntp.failures.wrapping_add(1);
     }
-    azos_drv_sys::kwarn!("[NTP] Sync failed after {} attempts", NTP_MAX_RETRIES);
+    azos_records::kwarn!("[NTP] Sync failed after {} attempts", NTP_MAX_RETRIES);
     0
 }
 

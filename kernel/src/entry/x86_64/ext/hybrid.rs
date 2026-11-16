@@ -88,7 +88,7 @@ pub(crate) fn install_core_classes(online: usize) {
             |c| if flat { topo::CAPACITY_SCALE } else { l.capacity(c) },
             |c| l.rank(c),
         );
-        azos_drv_sys::kprintln!("[TOPO] performance levels: {} core class(es)", l.classes);
+        azos_records::kprintln!("[TOPO] performance levels: {} core class(es)", l.classes);
         if topo::differs() {
             crate::boot::smp::report_core_classes(online, l.classes as u64);
             crate::boot::late_core_class_check(online);
@@ -96,7 +96,7 @@ pub(crate) fn install_core_classes(online: usize) {
         return;
     }
     if (0..online).any(|c| recorded_class(c).is_none()) {
-        azos_drv_sys::kwarn!("[TOPO] a CPU recorded no core type: every CPU counts as equal");
+        azos_records::kwarn!("[TOPO] a CPU recorded no core type: every CPU counts as equal");
         return;
     }
     let small = |c: usize| !matches!(recorded_class(c), Some(CoreClass::Uniform | CoreClass::Performance));

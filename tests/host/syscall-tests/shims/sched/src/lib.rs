@@ -1486,6 +1486,16 @@ pub fn shim_take_blocks() -> Vec<WaitReason> {
 }
 
 pub mod process {
+    /// `process::USER_LOW_MAX`, restated: the break's ceiling.
+    pub const USER_LOW_MAX: usize = 0x0200_0000;
+    /// `process::MODULE_WINDOW_CEILING`, restated: an aarch64 direct branch
+    /// above the lowest user address (`vmm::USER_GUARD_LIMIT`, 64 KiB), or the
+    /// vDSO page if lower.
+    pub const MODULE_WINDOW_CEILING: usize = {
+        let reach = 0x1_0000 + (1 << 27);
+        if reach < azos_abi::vdso::VDSO_USER_BASE { reach } else { azos_abi::vdso::VDSO_USER_BASE }
+    };
+
     /// No test in this crate reaches a futex compare-and-swap; the typed
     /// `UserPtr<u32>::cas` (the real `uptr.rs`, pulled below) names it.
     pub fn user_cas_u32(_addr: usize, _old: u32, _new: u32) -> Result<(), Option<u32>> {

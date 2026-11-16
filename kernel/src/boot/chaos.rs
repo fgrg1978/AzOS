@@ -9,7 +9,7 @@
 //! empty and nothing here is linked.
 
 #[cfg(feature = "chaos")]
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 #[cfg(all(feature = "chaos", feature = "secure-boot-enforced"))]
 compile_error!("Kconfig CHAOS must not reach a signed image: a command line would fail its allocations");
@@ -36,16 +36,16 @@ pub(crate) fn arm_from_cmdline(read: impl FnOnce(&mut [u8]) -> Option<usize>) {
             use azos_chaos::CmdlineIssue;
             let n = n.min(line.len());
             let armed = azos_chaos::parse_cmdline(&line[..n], |i| match i {
-                CmdlineIssue::Malformed(w) => azos_drv_sys::kwarn!(
+                CmdlineIssue::Malformed(w) => azos_records::kwarn!(
                     "[CHAOS] {} ignored: not <point>:<rate>[:<times>] (points: {:?})",
                     core::str::from_utf8(w).unwrap_or("?"), azos_chaos::NAMES),
-                CmdlineIssue::HeapRefused => azos_drv_sys::kwarn!(
+                CmdlineIssue::HeapRefused => azos_records::kwarn!(
                     "[CHAOS] heap-alloc refused from the command line: the kernel's heap allocations are infallible"),
-                CmdlineIssue::BadSeed(w) => azos_drv_sys::kwarn!(
+                CmdlineIssue::BadSeed(w) => azos_records::kwarn!(
                     "[CHAOS] chaos_seed={} ignored: not a decimal number", core::str::from_utf8(w).unwrap_or("?")),
             });
             if armed != 0 {
-                azos_drv_sys::kwarn!("[CHAOS] {} point(s) armed from the command line, live after boot init (seed {})",
+                azos_records::kwarn!("[CHAOS] {} point(s) armed from the command line, live after boot init (seed {})",
                     armed, azos_chaos::seed());
             }
         }
@@ -60,7 +60,7 @@ pub(crate) fn arm_from_cmdline(read: impl FnOnce(&mut [u8]) -> Option<usize>) {
         azos_decision::set_pace_off();
     }
     if canary!("record-stale") {
-        azos_drv_sys::klog::set_stale_canary();
+        azos_console::klog::set_stale_canary();
     }
 }
 
@@ -238,7 +238,7 @@ mod chaos_ktests {
 
     azos_ktest::ktest_late! {
         fn chaos_timer_wake_late_not_lost() {
-            use azos_drv_sys::timebase::{now, TIMER_FREQ};
+            use azos_time::{now, TIMER_FREQ};
             const SLEEP_MS: u64 = 5;
             let per_us = (TIMER_FREQ / 1_000_000).max(1);
             let f0 = fired(Point::TimerWake);
@@ -258,7 +258,7 @@ mod chaos_ktests {
 
     azos_ktest::ktest_late! {
         fn chaos_timer_wake_late_is_not_a_storm() {
-            use azos_drv_sys::timebase::{now, TIMER_FREQ};
+            use azos_time::{now, TIMER_FREQ};
             // The delay makes the sleeper due later, not the timer fire at once
             // until it is: a storm of interrupts keeps every critical section on
             // the CPU open for the whole delay (the `ktest hold bound` rows).
@@ -410,10 +410,10 @@ mod refusal_limit_ktests {
             // A second of quiet: the log flusher's check runs the same call. The sleep can end
             // early, and the flusher may hold the run it took and not yet have written it, so the
             // count is read again until it is all there.
-            let until = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ * 5 / 4;
+            let until = azos_time::now() + azos_time::TIMER_FREQ * 5 / 4;
             let (mut flooded, mut quieted, mut held) = (0u64, 0u64, 0u64);
             for _ in 0..100 {
-                while azos_drv_sys::timebase::now() < until {
+                while azos_time::now() < until {
                     azos_sched::task_block(azos_sched::WaitReason::Timer(until));
                 }
                 azos_decision::flush_limited();

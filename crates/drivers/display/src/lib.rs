@@ -94,7 +94,7 @@ mod imp {
     /// init calls sit in `kernel_main`) — never call twice, this driver
     /// keeps no re-entrancy state.
     pub fn display_init(dc8200_main: usize, hdmi_tx: usize) {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[DISPLAY] init: {}x{}, {} bytes framebuffer, format UNCONFIRMED (see docs)",
             FB_WIDTH, FB_HEIGHT, FB_SIZE_BYTES
         );
@@ -106,7 +106,7 @@ mod imp {
         crate::dc8200::init(dc8200_main, fb_addr, STRIDE as u32);
         crate::hdmi::init(hdmi_tx);
 
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[DISPLAY] init complete — PHY calibration is unconfirmed, real \
              hardware may still show no signal (see hdmi::phy_init doc comment)"
         );

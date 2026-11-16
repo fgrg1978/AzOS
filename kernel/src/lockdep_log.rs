@@ -7,7 +7,7 @@
 //! ktest the `log-flush` task (`logger_set_pass_hook`). Never called from a
 //! lock path: the console takes locks.
 
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// Print the reports queued since the last call, one line each.
 pub(crate) fn reports(prefix: &str) {

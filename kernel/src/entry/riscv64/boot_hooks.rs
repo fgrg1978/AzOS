@@ -11,7 +11,7 @@
 //! steps (console, memory map, page tables, W^X/NX, guards, heap) are in
 //! `early_main` (`tools/lint/boot_seq_lint.py` keeps them there).
 
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_arch::cpu;
 use azos_arch::Interrupts;
 use azos_arch::FirmwareMemory;
@@ -74,14 +74,14 @@ pub fn pre_console(fw_table: usize, dt: Option<&azos_dtb::DtbInfo>) {
             ConsoleKind::Pl011 | ConsoleKind::Bcm2835Aux => return false,
         };
         !azos_abi::vdso::vdso_shares_a_2mib_slot_with(c.base as usize, 0x1000)
-            && azos_drv_sys::uart::select_console(c.base as usize, c.reg_shift, c.io_width == 4, dw, c.irq)
+            && azos_console::uart::select_console(c.base as usize, c.reg_shift, c.io_width == 4, dw, c.irq)
     });
     // QEMU virt's UART is only a fallback where it is not RAM (the K1's RAM
     // starts at 0).
     let m = board.memory;
     let uart = azos_drv_base::platform::hw::UART_BASE as u64;
     if !chosen && m.size != 0 && (m.base..m.base.saturating_add(m.size)).contains(&uart) {
-        azos_drv_sys::uart::select_no_console();
+        azos_console::uart::select_no_console();
     }
 }
 
@@ -135,7 +135,7 @@ pub fn firmware_table(hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbIn
             }
             kprintln!("[DTB] Compatible: {}", core::str::from_utf8(compat).unwrap_or("?"));
         }
-        None if dtb_ptr != 0 => azos_drv_sys::kerr!("[DTB] Parse failed (invalid or unsupported FDT)"),
+        None if dtb_ptr != 0 => azos_records::kerr!("[DTB] Parse failed (invalid or unsupported FDT)"),
         None => {}
     }
     let cpus = crate::boot::dtb_cpu_map(if dt.is_some() { dtb_ptr } else { 0 }, hart_id, |reg| reg as usize);
@@ -155,12 +155,12 @@ pub fn irqchip_probe(fw: &Firmware) {
     let b = azos_board::board();
     match b.plic {
         Some(p) if azos_abi::vdso::vdso_shares_a_2mib_slot_with(p.base as usize, 0x40_0000) => {
-            azos_drv_sys::kerr!("[DTB] PLIC {:#x} shares the vDSO page's 2 MiB slot: not used", p.base);
+            azos_records::kerr!("[DTB] PLIC {:#x} shares the vDSO page's 2 MiB slot: not used", p.base);
             azos_arch::irq::plic::configure(0, &[]);
         }
         Some(p) => {
             if p.harts == 0 {
-                azos_drv_sys::kerr!("[DTB] PLIC {:#x}: no hart context map read: no hart takes its interrupts", p.base);
+                azos_records::kerr!("[DTB] PLIC {:#x}: no hart context map read: no hart takes its interrupts", p.base);
             }
             azos_arch::irq::plic::configure(p.base as usize, &p.s_context[..p.harts as usize]);
         }
@@ -200,7 +200,7 @@ pub fn timer_probe(fw: &Firmware) {
     );
     let kernel_timer_hz = azos_limits::TIMER_FREQ as u64;
     if info.timer_freq != 0 && info.timer_freq != kernel_timer_hz {
-        azos_drv_sys::kwarn!("[DTB] WARNING: timer_freq mismatch — DTB={}Hz kernel={}Hz, \
+        azos_records::kwarn!("[DTB] WARNING: timer_freq mismatch — DTB={}Hz kernel={}Hz, \
             timing calculations will drift", info.timer_freq, kernel_timer_hz);
     }
 }
@@ -532,21 +532,21 @@ pub fn net_mmio_unmask(hart: usize, line: u32) {
 #[inline(always)]
 pub fn console_irq(hart_id: usize, _dtb_ptr: usize) {
     if let Some(cfg) = azos_irq::irqchip::wire_aia_source(
-        azos_drv_sys::uart::console_irq(), hart_id as u32)
+        azos_console::uart::console_irq(), hart_id as u32)
     {
         kprintln!("[IRQ] APLIC source {} -> hart {} sourcecfg={:#x}",
-            azos_drv_sys::uart::console_irq(), hart_id, cfg);
+            azos_console::uart::console_irq(), hart_id, cfg);
     }
-    azos_irq::irqchip::enable_irq(hart_id as u32, azos_drv_sys::uart::console_irq());
-    azos_drv_sys::uart::enable_irq();
+    azos_irq::irqchip::enable_irq(hart_id as u32, azos_console::uart::console_irq());
+    azos_console::uart::enable_irq();
     // The PLIC arm (`irq`) wakes a reader parked on
     // console input, as aarch64's PL011 arm does.
-    azos_drv_sys::uart::set_rx_wake_wired();
+    azos_console::uart::set_rx_wake_wired();
     kprintln!("[IRQ] UART IRQ enabled (ring buffer RX)");
     // The same line now feeds the UART from the console's TX ring.
-    azos_drv_sys::uart::enable_tx_irq();
+    azos_console::uart::enable_tx_irq();
     // Kconfig IRQ_THREADED: the line's handler may move to the IRQ thread.
-    crate::irq_thread::register(azos_drv_sys::uart::console_irq());
+    crate::irq_thread::register(azos_console::uart::console_irq());
 }
 
 /// The fixed `TIMER_FREQ`. `rdtime` from U-mode is enabled
@@ -555,7 +555,7 @@ pub fn console_irq(hart_id: usize, _dtb_ptr: usize) {
 /// trap-probe); `vdso-force-syscall` keeps the trap.
 #[inline(always)]
 pub fn timebase_hz() -> u64 {
-    azos_drv_sys::timebase::TIMER_FREQ
+    azos_time::TIMER_FREQ
 }
 
 /// MSI for ring 3 only with AIA: the IMSIC identity, enabled in the file of
@@ -627,7 +627,7 @@ pub fn arch_enter_scheduler(hart_id: usize) -> ! {
     // that finds a ready task on this hart), so a timer enabled too early can
     // also get here by luck; the check below turns that case red as well.
     if cpu::read_sie() & cpu::SIE_STIE != 0 {
-        azos_drv_sys::kerr!("[SCHED] Boot hart FAILED: timer interrupt enabled before the end of kernel_main");
+        azos_records::kerr!("[SCHED] Boot hart FAILED: timer interrupt enabled before the end of kernel_main");
     }
     kprintln!("[SCHED] Starting scheduler on boot CPU — tasks will now preempt...");
     kprintln!();
@@ -642,7 +642,7 @@ pub fn arch_enter_scheduler(hart_id: usize) -> ! {
     // called `sched::start()` yet.
     crate::trap::RESCHED.set_live();
 
-    azos_drv_sys::timebase::set_next_tick(hart_id as u32);
+    azos_time::set_next_tick(hart_id as u32);
     cpu::write_sie(cpu::read_sie() | cpu::SIE_STIE);
 
     // tp = this hart's logical id, restated before the scheduler takes over.

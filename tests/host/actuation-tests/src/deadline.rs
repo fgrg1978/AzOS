@@ -98,7 +98,7 @@ impl Scene {
         DEVICE_SAFE.store(false, Ordering::SeqCst);
         DRIVER_ASKED.store(0, Ordering::SeqCst);
         safe_state::register(KIND_MOTOR, mock_safe, mock_comp, |_| true);
-        azos_drv_sys::clint::set_test_time(T0);
+        beh_test_drivers::clint::set_test_time(T0);
         // Nothing held or watched from an earlier test.
         safe_state::clear_holds_for_test();
         assert_eq!(safe_state::watching(), 0, "an earlier test left a watch armed");
@@ -108,12 +108,12 @@ impl Scene {
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        azos_drv_sys::clint::clear_test_time();
+        beh_test_drivers::clint::clear_test_time();
     }
 }
 
 fn at(t: u64) {
-    azos_drv_sys::clint::set_test_time(t);
+    beh_test_drivers::clint::set_test_time(t);
 }
 
 /// Decision records of `rule` written after sequence `base`.

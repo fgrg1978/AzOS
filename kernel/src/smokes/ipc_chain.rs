@@ -66,7 +66,7 @@ fn dispatch(num: u64, a: [u64; 6], out: &mut SyscallOut) -> i64 {
 }
 
 fn now_ns() -> u64 {
-    azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ)
+    azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)
 }
 
 fn client_cap(name: &[u8]) -> Option<u64> {
@@ -232,8 +232,8 @@ static LATE_DEADLINE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static LATE_CALLER: AtomicU64 = AtomicU64::new(0);
 
 fn sleep_ms(ms: u64) {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    let due = azos_drv_sys::timebase::now() + ms * per_ms;
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    let due = azos_time::now() + ms * per_ms;
     azos_sched::task_block(azos_sched::WaitReason::Timer(due));
 }
 
@@ -431,9 +431,9 @@ fn bud_server(_: usize) {
         return;
     }
     BUD_T_ACCEPT.store(now_ns(), Ordering::Relaxed);
-    let per_us = (azos_drv_sys::timebase::TIMER_FREQ / 1_000_000).max(1);
-    let until = azos_drv_sys::timebase::now() + BUD_SPIN_US * per_us;
-    while azos_drv_sys::timebase::now() < until {
+    let per_us = (azos_time::TIMER_FREQ / 1_000_000).max(1);
+    let until = azos_time::now() + BUD_SPIN_US * per_us;
+    while azos_time::now() < until {
         core::hint::spin_loop();
     }
     BUD_T_SPUN.store(now_ns(), Ordering::Relaxed);
@@ -495,7 +495,7 @@ azos_ktest::ktest_late! {
             0 => {}
             NO_RESERVATION => return Err("the root's reservation was refused"),
             rc => {
-                azos_drv_sys::kprintln!("# r1-budget: the root's call returned {} (offer kind/value {:#x})", rc, BUD_REFUSAL.load(Ordering::Relaxed));
+                azos_records::kprintln!("# r1-budget: the root's call returned {} (offer kind/value {:#x})", rc, BUD_REFUSAL.load(Ordering::Relaxed));
                 return Err("the call was not answered");
             }
         }
@@ -506,7 +506,7 @@ azos_ktest::ktest_late! {
         let elapsed_ms = BUD_ELAPSED_NS.load(Ordering::Relaxed) / 1_000_000;
         if elapsed_ms >= 30 {
             let t0 = BUD_T0.load(Ordering::Relaxed);
-            azos_drv_sys::kprintln!("# r1-budget: the root's call took {} ms; budget left before {} after {} ticks; server accepted at {} us, spun until {} us",
+            azos_records::kprintln!("# r1-budget: the root's call took {} ms; budget left before {} after {} ticks; server accepted at {} us, spun until {} us",
                 elapsed_ms, BUD_LEFT_BEFORE.load(Ordering::Relaxed), BUD_LEFT_AFTER.load(Ordering::Relaxed),
                 BUD_T_ACCEPT.load(Ordering::Relaxed).saturating_sub(t0) / 1000, BUD_T_SPUN.load(Ordering::Relaxed).saturating_sub(t0) / 1000);
 
@@ -577,9 +577,9 @@ static DM_TAKEN: AtomicU64 = AtomicU64::new(0);
 static DM_OFFERS_OK: AtomicU64 = AtomicU64::new(0);
 
 fn spin_us(us: u64) {
-    let per_us = (azos_drv_sys::timebase::TIMER_FREQ / 1_000_000).max(1);
-    let until = azos_drv_sys::timebase::now() + us * per_us;
-    while azos_drv_sys::timebase::now() < until {
+    let per_us = (azos_time::TIMER_FREQ / 1_000_000).max(1);
+    let until = azos_time::now() + us * per_us;
+    while azos_time::now() < until {
         core::hint::spin_loop();
     }
 }
@@ -730,7 +730,7 @@ azos_ktest::ktest_late! {
             0 => {}
             NO_RESERVATION => return Err("the loop's reservation was refused"),
             rc => {
-                azos_drv_sys::kprintln!("# r1-demo: a period's call returned {}", rc);
+                azos_records::kprintln!("# r1-demo: a period's call returned {}", rc);
                 return Err("a period's call was refused or failed");
             }
         }
@@ -1002,7 +1002,7 @@ azos_ktest::ktest_late! {
             return Err("the server got no capability on the motor interface");
         }
         for (k, what) in ["SYS_IPC_CALL stop", "SYS_IPC_CALL drive", "ring stop", "ring drive"].iter().enumerate() {
-            azos_drv_sys::kprintln!("# r1-stop: {} rc={} status={:#x} effect-deadline records={}", what,
+            azos_records::kprintln!("# r1-stop: {} rc={} status={:#x} effect-deadline records={}", what,
                 SL_RC[k].load(Ordering::Relaxed), SL_STATUS[k].load(Ordering::Relaxed), SL_RECORDS[k].load(Ordering::Relaxed));
         }
         for k in [0, 2] {

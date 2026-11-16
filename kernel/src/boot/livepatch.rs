@@ -35,7 +35,7 @@
 
 use super::isa;
 use azos_decision::{Rule, Verdict};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_mm::text_poke::{self, patch, patch::Reason, patch::Redirect};
 use azos_sync::SpinLock;
 
@@ -100,7 +100,7 @@ fn record(row: u32, name: u64, va: u64, reason: Reason) {
     if reason.admitted() {
         kprintln!("[LIVEPATCH] {:016x} {} (row {}, entry {:#x})", name, reason.name(), row, va);
     } else {
-        azos_drv_sys::kwarn!("[LIVEPATCH] {:016x} refused: {} (row {})", name, reason.name(), row);
+        azos_records::kwarn!("[LIVEPATCH] {:016x} refused: {} (row {})", name, reason.name(), row);
     }
 }
 

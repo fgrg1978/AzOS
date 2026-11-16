@@ -99,19 +99,19 @@ crate_dir() {
 # Directory names under crates/ (group-qualified where a name is
 # in two groups). The Cargo *package* name is read from each Cargo.toml
 # (`pkg_name`): the driver class crates (w14) break the old `azos_<dir>`
-# rule — crates/drivers/sys is `azos_drv_sys`, crates/drivers/rc-esc is
+# rule — crates/drivers/console is `azos_console`, crates/drivers/rc-esc is
 # `azos_robot_drivers`.
 
 CORE_CRATES="
 abi arch/facade arch/api arch/riscv arch/aarch64 arch/x86_64 common sync mm limits
-api base irqchip sys gpio kill-switch bus virtio virtio-proto block net sensor actuator power
+api base irqchip console wdt gpio kill-switch bus virtio virtio-proto block net sensor actuator power
 ina219 buzzer rings records seclog pci dma iommu
 caps ipc sched syscall devhost devhost-api safety-list stack energy
 crypto
 actuation channel ext-api
 config topology dtb
 linux-abi personality
-percpu trace time
+percpu trace time wcet
 chaos decision
 hv
 hwbus input nvme bytepipe devif idl
@@ -163,7 +163,7 @@ kit image hyp-api
 # kernel publishes trace records through (crates/core/trace) and the channels
 # sit on; libsys re-exports its shared-memory forms.
 
-# `records` is CORE: the record substrate the kernel log (drivers/sys, CORE)
+# `records` is CORE: the record substrate the kernel log (drivers/console, CORE)
 # and the decision records write into; it depends on rings and limits only.
 # `seclog` is CORE by the same direction: `records` and `decision` take the
 # security records' layout from it; it depends on rings and crypto only.

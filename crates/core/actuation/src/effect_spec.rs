@@ -77,7 +77,7 @@ const FREE: Chain = Chain { domain: 0, n: 0, since: 0, items: [EMPTY; HELD_MAX] 
 static CHAINS: azos_sync::SpinLock<[Chain; DOMAINS]> = azos_sync::SpinLock::new([FREE; DOMAINS]);
 
 fn window_ticks() -> u64 {
-    WINDOW_MS.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1000
+    WINDOW_MS.saturating_mul(azos_time::TIMER_FREQ) / 1000
 }
 
 fn expired(c: &Chain, now: u64) -> bool {

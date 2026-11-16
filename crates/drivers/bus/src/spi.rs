@@ -138,7 +138,7 @@ mod sim {
         }
 
         state.init = true;
-        azos_drv_sys::kprintln!("[SPI] Initialized (simulated, {} devices)", state.count);
+        azos_records::kprintln!("[SPI] Initialized (simulated, {} devices)", state.count);
     }
 
     /// Full-duplex SPI transfer: write `tx` and simultaneously read into `rx`.
@@ -223,16 +223,16 @@ mod sim {
 
     pub fn spi_info() {
         let state = SPI.lock();
-        azos_drv_sys::kconsoleln!("[SPI] {} device(s) registered (simulated)", state.count);
+        azos_records::kconsoleln!("[SPI] {} device(s) registered (simulated)", state.count);
         for i in 0..state.count {
             let d = &state.devices[i];
             let jedec = (d.regs[0] as u32) << 16
                       | (d.regs[1] as u32) << 8
                       | d.regs[2] as u32;
-            azos_drv_sys::kconsoleln!("[SPI]   bus={} cs={} JEDEC={:#08x}", d.bus, d.cs, jedec);
+            azos_records::kconsoleln!("[SPI]   bus={} cs={} JEDEC={:#08x}", d.bus, d.cs, jedec);
         }
         if let Some(p) = state.programmed {
-            azos_drv_sys::kconsoleln!(
+            azos_records::kconsoleln!(
                 "[SPI]   programmed for bus={} cs={}: mode {} {} Hz{}",
                 p.bus, p.cs, p.mode, p.hz, if p.held { " (cs held)" } else { "" });
         }
@@ -365,11 +365,11 @@ mod board {
     impl azos_drvkit::Ticks for KTicks {
         #[inline]
         fn now(&self) -> u64 {
-            azos_drv_sys::timebase::now()
+            azos_time::now()
         }
         #[inline]
         fn freq_hz(&self) -> u64 {
-            azos_drv_sys::timebase::freq()
+            azos_time::freq()
         }
     }
 
@@ -562,10 +562,10 @@ mod board {
                     Ctl::Dw(b) => ("DesignWare SSI", b.m.clk_hz()),
                 };
                 let (prog, held) = with_bus!(c, b => (b.programmed(), b.held()));
-                azos_drv_sys::kconsoleln!("[SPI] bus {}: {} @ {:#x}, input clock {} Hz", bus, kind,
+                azos_records::kconsoleln!("[SPI] bus {}: {} @ {:#x}, input clock {} Hz", bus, kind,
                     BASES[bus as usize].load(Ordering::Acquire), clk);
                 if let Some((cs, s)) = prog {
-                    azos_drv_sys::kconsoleln!("[SPI]   cs {}: mode {} {} Hz{}", cs, s.mode, s.hz,
+                    azos_records::kconsoleln!("[SPI]   cs {}: mode {} {} Hz{}", cs, s.mode, s.hz,
                         if held == Some(cs) { " (held)" } else { "" });
                 }
             });

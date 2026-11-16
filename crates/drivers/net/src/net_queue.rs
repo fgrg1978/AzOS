@@ -388,7 +388,7 @@ pub fn set_kick_every_frame(on: bool) {
 /// How often, in ticks, a transmit ring that holds frames is looked at
 /// ([`reap_tx`], `recovery::TX_LOOK_US`); the stack's poller keeps to it.
 pub fn tx_look_ticks() -> u64 {
-    azos_drv_api::recovery::TX_LOOK_US * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000
+    azos_drv_api::recovery::TX_LOOK_US * azos_time::TIMER_FREQ / 1_000_000
 }
 
 /// Reap every NIC's transmit completions (`NetQueue::reap_tx`): take back what

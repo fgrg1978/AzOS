@@ -161,7 +161,7 @@ fn bind(line: u32) {
                 w.fetch_or(m, Ordering::AcqRel);
             }
         }
-        Err(e) => azos_drv_sys::kwarn!("[IRQ] kernel line {} stays in the interrupt handler: {:?}", line, e),
+        Err(e) => azos_records::kwarn!("[IRQ] kernel line {} stays in the interrupt handler: {:?}", line, e),
     }
 }
 
@@ -185,7 +185,7 @@ pub(crate) fn start(cpu: usize) {
 /// The nanoseconds the port wait reads its clock in.
 #[cfg(not(target_arch = "x86_64"))]
 fn now_ns() -> u64 {
-    azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::freq())
+    azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::freq())
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -204,14 +204,14 @@ fn thread_main(cpu: usize) {
     let tid = azos_sched::current_task_tid();
     let me = azos_sched::idx_for_tid(tid).unwrap_or(usize::MAX);
     if let Err(e) = rt::reserve(me, r) {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[IRQ] irq-thread reservation refused ({}): the kernel's lines stay in the interrupt handler",
             e.name()
         );
         azos_sched::task_exit();
     }
     let Ok(port) = azos_ipc::port::port_create_ref(tid as usize).ok_or(()) else {
-        azos_drv_sys::kwarn!("[IRQ] irq-thread has no port: the kernel's lines stay in the interrupt handler");
+        azos_records::kwarn!("[IRQ] irq-thread has no port: the kernel's lines stay in the interrupt handler");
         azos_sched::task_exit();
     };
     CPU.store(cpu as u32, Ordering::Relaxed);
@@ -226,7 +226,7 @@ fn thread_main(cpu: usize) {
             }
         }
     }
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[IRQ] irq-thread up on CPU {}: budget {} % of {} us, priority {}",
         cpu, azos_limits::IRQ_THREAD_BUDGET_PCT, azos_limits::IRQ_THREAD_PERIOD_US, azos_limits::IRQ_THREAD_PRIORITY
     );
@@ -237,7 +237,7 @@ fn thread_main(cpu: usize) {
                 None => azos_sched::WaitReason::Port(port),
                 Some(ns) => azos_sched::WaitReason::Timer(azos_abi::time::ns_to_ticks_ceil(
                     ns,
-                    azos_drv_sys::timebase::freq(),
+                    azos_time::freq(),
                 )),
             };
             azos_sched::task_block_killable(reason) == azos_sched::BlockOutcome::Refused

@@ -110,7 +110,7 @@ pub fn slack_ticks(idx: usize) -> u64 {
     }
     let Some(sc) = crate::classes::sc_of(idx) else { return 0 };
     let us = crate::sc::timer_slack_us(sc.class(), sc.qos(), sc.timer_slack_row(), MODE, &TIERS_US);
-    (us as u64 * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000).min(u32::MAX as u64)
+    (us as u64 * azos_time::TIMER_FREQ / 1_000_000).min(u32::MAX as u64)
 }
 
 /// The instant `slot`'s heap entry sits at when it sleeps on `deadline`.
@@ -418,7 +418,7 @@ pub fn ktest_coalescing() -> Result<(), &'static str> {
     });
 
     // Instants an hour away: no tick on any hart can find these due.
-    let base = azos_drv_sys::timebase::now() + 3600 * azos_drv_sys::timebase::TIMER_FREQ + 12_345;
+    let base = azos_time::now() + 3600 * azos_time::TIMER_FREQ + 12_345;
     const WINDOW: u64 = 1_000;
     const GAP: u64 = 400;
     let r = (|| {
@@ -556,7 +556,7 @@ pub(super) fn check_nearest(heap: Option<u64>, sweep: Option<u64>) {
         }
         MISMATCH_BY[class as usize].fetch_add(1, Ordering::Relaxed);
         if NEAREST_MISMATCH.fetch_add(1, Ordering::Relaxed) == 0 {
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[SCHED] TIMER_NEAREST_MISMATCH first: heap={:?} sweep={:?} class={}",
                 heap, sweep, class as usize,
             );
@@ -564,14 +564,14 @@ pub(super) fn check_nearest(heap: Option<u64>, sweep: Option<u64>) {
         if class == Mismatch::Unexplained
             && MISMATCH_BY[Mismatch::Unexplained as usize].load(Ordering::Relaxed) == 1
         {
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[SCHED] TIMER_NEAREST_UNEXPLAINED first: heap={:?} sweep={:?}", heap, sweep,
             );
         }
     }
     if n >= 64 && n.is_power_of_two() {
         let by = |c: Mismatch| MISMATCH_BY[c as usize].load(Ordering::Relaxed);
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[SCHED] timer-check nearest={} mismatches={} (early={} gone={} armed={} \
              pop_rearm={} commit_arm={} unexplained={}) ticks={} missed={} \
              (inflight={} saving={} current={} lost={})",
@@ -730,7 +730,7 @@ pub(super) fn check_tick(now: u64) {
     }
     drop(g);
     if let Some((i, d, since, why)) = first {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[SCHED] TIMER_MISSED first of class {}: slot={} deadline={} now={} since={}",
             why as usize, i, d, now, since,
         );
@@ -804,7 +804,7 @@ impl LostNote {
         }
         let end = self.name.iter().position(|&b| b == 0).unwrap_or(16);
         let name = core::str::from_utf8(&self.name[..end]).unwrap_or("?");
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[SCHED] {} slot={} name={} val={} now={} armed={:?} word={:#x} timer={:?} \
              ready_site={:#x} pops_since_open={}",
             what, self.slot, name, self.val, now, self.armed, self.word, self.reason,

@@ -12,7 +12,7 @@
 //! every 10th sample): delivered falls short of the ticks, `not ok`.
 
 use azos_drv_base::sensors::{stream, value, Channel, Quantity, Sensor, Source, Stream, Unit};
-use azos_drv_sys::timebase::{now, vdso_ns, TIMER_FREQ};
+use azos_time::{now, vdso_ns, TIMER_FREQ};
 
 /// A sensor of an IMU's shape (six axes at its rate) that only this test feeds.
 static SHAPE: [Channel; 6] =

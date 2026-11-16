@@ -52,20 +52,20 @@ unsafe fn retire(head: *mut RcuHead) {
 }
 
 fn now_ms() -> u64 {
-    azos_drv_sys::timebase::now() / (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1)
+    azos_time::now() / (azos_time::TIMER_FREQ / 1000).max(1)
 }
 
 fn spin_us(us: u64) {
-    let per_us = (azos_drv_sys::timebase::TIMER_FREQ / 1_000_000).max(1);
-    let end = azos_drv_sys::timebase::now() + us * per_us;
-    while azos_drv_sys::timebase::now() < end {
+    let per_us = (azos_time::TIMER_FREQ / 1_000_000).max(1);
+    let end = azos_time::now() + us * per_us;
+    while azos_time::now() < end {
         core::hint::spin_loop();
     }
 }
 
 fn sleep_ms(ms: u64) {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    let due = azos_drv_sys::timebase::now() + ms * per_ms;
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    let due = azos_time::now() + ms * per_ms;
     azos_sched::task_block(azos_sched::WaitReason::Timer(due));
 }
 

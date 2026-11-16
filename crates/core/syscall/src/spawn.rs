@@ -104,7 +104,7 @@ pub(crate) fn read_image(ops: &dyn crate::file_ops::FileOps, path: &[u8], buf: &
         return Ok(ImageRead { total: v.total, digest: v.digest, hit: v.hit, stamp: v.stamp, streamed: false, file });
     }
     if size > STREAM_MAX_BYTES {
-        azos_drv_sys::kwarn!("[SPAWN] REFUSED: image of {} bytes exceeds {}", size, STREAM_MAX_BYTES);
+        azos_records::kwarn!("[SPAWN] REFUSED: image of {} bytes exceeds {}", size, STREAM_MAX_BYTES);
         return Err(azos_abi::error::Status::NoMemory.to_syscall_ret());
     }
     let stamp = ops.content_stamp(path).filter(|s| s.size == size as u64);
@@ -175,7 +175,7 @@ pub(crate) fn with_elf<R>(
         }
         let head = u32::from_be_bytes([img.digest[0], img.digest[1], img.digest[2], img.digest[3]]);
         let recorded = crate::handlers::record_exec_refused_recorded(SPAWN_REFUSED_ACTION_STREAM_DIGEST, head);
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[SPAWN] REFUSED: {} changed between its hash and its load (digest mismatch){}",
             core::str::from_utf8(path).unwrap_or("?"),
             if recorded { " (recorded)" } else { "" },
@@ -300,7 +300,7 @@ pub fn spawn_path_ex(
         // are all looked up by.
         if !has_row(plan.topology_key) {
             let head = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[SPAWN] REFUSED: {} has no topology row -- a spawned image must have one",
                 plan.topology_key,
             );
@@ -323,7 +323,7 @@ pub fn spawn_path_ex(
         if crate::topo_sched::row_band_entry(plan.topology_key.as_bytes())
             == Some(azos_topology::BandEntry::NotLocked)
         {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[SPAWN][SCHED-RT] REFUSED {}: a real-time band row must be mem = \"locked\" -- errno -{}",
                 plan.topology_key, azos_abi::error::Status::Denied as i32,
             );
@@ -337,7 +337,7 @@ pub fn spawn_path_ex(
         // ring-3 floor and enters the band only once the reservation is its.
         if let crate::topo_sched::TopoSched::Apply { rt: Some(r), .. } = sched {
             if let Err(why) = azos_sched::rt::check(&r) {
-                azos_drv_sys::kwarn!(
+                azos_records::kwarn!(
                     "[SPAWN][SCHED-RT] REFUSED {}: reservation runtime_us={} period_us={} \
                      deadline_us={} band={} does not fit ({}) -- status -{}",
                     plan.topology_key, r.runtime_us, r.period_us, r.deadline_us, r.band,
@@ -361,7 +361,7 @@ pub fn spawn_path_ex(
         // row whose image could fork or demand-page is refused (P2).
         let (mem, _) = crate::topo_sched::resolve_mem(plan.profile.image, None);
         if !crate::topo_sched::mem_row_admissible(mem, plan.profile) {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[SPAWN][MEM] REFUSED {}: a locked row, but its profile can fork or demand-page",
                 plan.profile.image,
             );
@@ -373,7 +373,7 @@ pub fn spawn_path_ex(
         let personality = azos_topology::get()
             .map_or(azos_personality::PersonalityId::NATIVE, |t| t.abi_of(plan.topology_key.as_bytes()));
         if !crate::personality::built(personality) {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[SPAWN] REFUSED: {} is a row of the {} personality, which this kernel does not build",
                 plan.profile.image, personality.name(),
             );
@@ -460,7 +460,7 @@ pub fn spawn_path_ex(
             // ring-3 floor moved it) is never applied silently.
             if SPAWN_LOG || floored || declared as u32 != priority {
                 let t_p = census::now();
-                azos_drv_sys::kprintln!(
+                azos_records::kprintln!(
                     "[SPAWN][PRIO] tid={} row={} class={} declared={} applied={}{}",
                     tid, plan.topology_key, class.name(), declared, priority,
                     if floored { " RAISED to the ring-3 floor" } else { "" },
@@ -470,7 +470,7 @@ pub fn spawn_path_ex(
         }
         crate::topo_sched::TopoSched::Refused => {
             crate::topo_sched::record_refusal(crate::topo_sched::SITE_SPAWN, tid);
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[SPAWN][PRIO] REFUSED tid={} row={} names a class this build does not schedule \
                  — runs at the default priority",
                 tid, plan.topology_key,
@@ -482,7 +482,7 @@ pub fn spawn_path_ex(
     // The personality's state for the child, before the caller's hook lays
     // out the stack and the descriptors.
     if !crate::personality::on_spawn(child.personality(), &child, plan.topology_key, path) {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[SPAWN] REFUSED: {} -- its personality ({}) has no room for another task",
             plan.profile.image, child.personality().name(),
         );
@@ -491,7 +491,7 @@ pub fn spawn_path_ex(
     }
     if !before_release(&mut child) {
         let _ = azos_sched::spawn::spawn_abort(child);
-        azos_drv_sys::kprintln!("[SPAWN] tid={} {} aborted before its first instruction",
+        azos_records::kprintln!("[SPAWN] tid={} {} aborted before its first instruction",
             tid, plan.profile.image);
         return SpawnEx::Aborted;
     }
@@ -507,14 +507,14 @@ pub fn spawn_path_ex(
     let t_p = census::now();
     match seeded {
         Seeded::Caps { minted, skipped } => if SPAWN_LOG {
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[SPAWN] tid={} {} profile, caps minted={} (skipped {})",
                 tid, plan.profile.image, minted, skipped,
             )
         },
         // Unreachable since the row check above (the topology is installed
         // once at boot and never removed); said out loud if it ever is.
-        Seeded::NoRow | Seeded::NoTopology => azos_drv_sys::kprintln!(
+        Seeded::NoRow | Seeded::NoTopology => azos_records::kprintln!(
             "[SPAWN] tid={} {} profile, its topology row vanished after the check — \
              starts with no capabilities",
             tid, plan.profile.image,
@@ -552,7 +552,7 @@ pub mod census {
         static ACC: [[AtomicU64; 7]; 2] = [const { [const { AtomicU64::new(0) }; 7] }; 2];
         static N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
         const NAMES: [&str; 7] = ["read", "sha256", "policy", "elf+as", "post", "print", "total"];
-        pub fn now() -> u64 { azos_drv_sys::timebase::now() }
+        pub fn now() -> u64 { azos_time::now() }
         /// One spawn's phases, committed by [`Local::done`] under its kind.
         #[derive(Default)]
         pub struct Local([u64; 7]);
@@ -565,12 +565,12 @@ pub mod census {
                 let n = N[k].fetch_add(1, Ordering::Relaxed) + 1;
                 let every = if hit { super::EVERY } else { 1 };
                 if n % every != 0 { return; }
-                let f = azos_drv_sys::timebase::TIMER_FREQ;
+                let f = azos_time::TIMER_FREQ;
                 let mut line = [0u64; 7];
                 for (j, a) in ACC[k].iter().enumerate() {
                     line[j] = a.swap(0, Ordering::Relaxed).saturating_mul(1_000_000_000 / f) / every;
                 }
-                azos_drv_sys::kprintln!(
+                azos_records::kprintln!(
                     "[SPAWN-CENSUS] kind={} spawns={} hits={} misses={} avg_ns {}={} {}={} {}={} {}={} {}={} {}={} {}={}",
                     if hit { "hit" } else { "miss" }, n,
                     N[1].load(Ordering::Relaxed), N[0].load(Ordering::Relaxed),
@@ -691,7 +691,7 @@ pub(crate) fn seed_row(tid: u32, row: usize) -> Seeded {
     // Fail closed: a shadow task that cannot be made weak (Kconfig CAP_WEAK
     // off) is seeded with nothing.
     if task.shadow && !azos_caps::cap_store::mark_weak(tid) {
-        azos_drv_sys::kwarn!("[SPAWN][CAP-SEED] row {} is shadow but tid={} cannot be weak: no capabilities seeded", row, tid);
+        azos_records::kwarn!("[SPAWN][CAP-SEED] row {} is shadow but tid={} cannot be weak: no capabilities seeded", row, tid);
         return Seeded::Caps { minted: 0, skipped: 0 };
     }
     let mut minted = 0u32;
@@ -728,7 +728,7 @@ pub(crate) fn seed_row(tid: u32, row: usize) -> Seeded {
             // "no typed minter yet", which was not true.
             SeedOutcome::Refused => {
                 skipped = skipped.saturating_add(1);
-                azos_drv_sys::kwarn!(
+                azos_records::kwarn!(
                     "[SPAWN][CAP-SEED] REFUSED kind={:?} target={} perms={:?} tid={} \
                      — the task runs without a capability its topology declares",
                     cap.kind, cap.target.as_str(), cap.perms, tid,
@@ -745,7 +745,7 @@ pub(crate) fn seed_row(tid: u32, row: usize) -> Seeded {
             SeedOutcome::Minted(_) => minted = minted.saturating_add(1),
             _ => {
                 skipped = skipped.saturating_add(1);
-                azos_drv_sys::kwarn!(
+                azos_records::kwarn!(
                     "[SPAWN][CAP-SEED] REFUSED the name service for row {} tid={} \
                      — the task runs without a capability its imports declare",
                     row, tid,
@@ -759,7 +759,7 @@ pub(crate) fn seed_row(tid: u32, row: usize) -> Seeded {
         Some(_) => minted = minted.saturating_add(1),
         None => {
             skipped = skipped.saturating_add(1);
-            azos_drv_sys::kwarn!("[SPAWN][CAP-SEED] REFUSED the console for tid={}", tid);
+            azos_records::kwarn!("[SPAWN][CAP-SEED] REFUSED the console for tid={}", tid);
         }
     }
     Seeded::Caps { minted, skipped }

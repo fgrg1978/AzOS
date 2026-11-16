@@ -1271,7 +1271,7 @@ unsafe fn cpu_enqueue_as(cpu: usize, idx: usize, requeue: bool) -> bool {
 #[cold]
 #[inline(never)]
 fn enqueue_full_report(cpu: usize, prio: usize, count: usize, tid: u32) {
-    azos_drv_sys::kerr!(
+    azos_records::kerr!(
         "[SCHED] BUG: ready queue cpu{} prio{} full ({} entries) — task {} not enqueued",
         cpu, prio, count, tid,
     );
@@ -1382,12 +1382,12 @@ unsafe fn core_claim_of(cpu: usize, idx: usize) -> Claim {
 /// The scheduler clock of the core pick: nonzero, as `topo::CoreSched` needs.
 #[inline(always)]
 fn core_now() -> u64 {
-    azos_drv_sys::timebase::now() | 1
+    azos_time::now() | 1
 }
 
 /// `SCHED_CORE_PATIENCE_US` in timer counts.
 const CORE_PATIENCE: u64 =
-    azos_drv_sys::timebase::TIMER_FREQ * azos_limits::SCHED_CORE_PATIENCE_US / 1_000_000;
+    azos_time::TIMER_FREQ * azos_limits::SCHED_CORE_PATIENCE_US / 1_000_000;
 
 /// May the IPC hand-off switch `cpu` from `cur` straight to `ti`? On a
 /// core-scheduled hart only when both hold the same claim: the switch does
@@ -1476,7 +1476,7 @@ unsafe fn cpu_enqueue_locked(cpu: usize, idx: usize) -> bool {
     // stopped for want of one starts again. Another CPU's is restored by the
     // doorbell above: its interrupt arm calls `drain_remote_wakes`, which does.
     if azos_limits::NOHZ_FULL && appended && cpu == current_cpu_id() {
-        azos_drv_sys::timebase::tick_restart();
+        azos_time::tick_restart();
     }
     appended
 }
@@ -1497,7 +1497,7 @@ unsafe fn cpu_enqueue_locked(cpu: usize, idx: usize) -> bool {
 // (`timebase::arm_if_earlier`, the comparator's earlier-wins rule).
 //
 // The pure parts (what "lone" is, the second-tick rule, the bound) are
-// `azos_drv_sys::timebase::nohz`, host-tested; RCU's side is
+// `azos_time::nohz`, host-tested; RCU's side is
 // `azos_sync::qsbr::set_tickless_cpus`.
 
 /// The CPUs that may run tickless: `isolcpus` under NOHZ_FULL, a mask.
@@ -1518,14 +1518,14 @@ pub(crate) fn nohz_publish(mask: u64) {
     azos_sync::qsbr::set_tickless_cpus(mask);
     NOHZ_CPUS.store(mask, Ordering::Release);
     if mask != 0 {
-        azos_drv_sys::timebase::set_tick_stop_hook(nohz_tick_hook);
+        azos_time::set_tick_stop_hook(nohz_tick_hook);
     }
 }
 
 /// May the tick of the CPU this runs on stop now? Called from the tick
 /// handler, interrupts off, by `timebase`'s re-arm.
 fn nohz_tick_hook() -> bool {
-    use azos_drv_sys::timebase::nohz;
+    use azos_time::nohz;
     let cpu = current_cpu_id();
     if !nohz::in_mask(NOHZ_CPUS.load(Ordering::Acquire), cpu) {
         return false;
@@ -1730,7 +1730,7 @@ pub fn drain_remote_wakes() {
     // (the RT band's budget is charged only by a tick). A no-op when the tick
     // is running.
     if azos_limits::NOHZ_FULL {
-        azos_drv_sys::timebase::tick_restart();
+        azos_time::tick_restart();
     }
     unsafe { remote_wake_drain_on(current_cpu_id()) }
 }
@@ -2060,7 +2060,7 @@ pub fn ring_claim_audit() -> (u32, u32, u32, u32) {
                 let len = t.name.iter().position(|&b| b == 0)
                     .unwrap_or(TASK_NAME_MAX_LEN);
                 let name = core::str::from_utf8(&t.name[..len]).unwrap_or("<?>");
-                azos_drv_sys::kprintln!(
+                azos_records::kprintln!(
                     "[SCHED] CLAIM-NO-ENTRY tid={} name={} state={:?} prio={} \
                      — claims a queue slot that no ring holds, twice running",
                     t.tid, name, t.state(), t.priority.load(Ordering::Relaxed),
@@ -2349,7 +2349,7 @@ unsafe fn find_best_cpu(prio: u32, exclude: usize) -> usize {
             // an unbounded print would make the console the bottleneck).
             if m == 0 {
                 if let Some(c) = (0..num_online).find(|&c| scanned[c] != loads[c]) {
-                    azos_drv_sys::kprintln!(
+                    azos_records::kprintln!(
                         "[SCHED] HISTOGRAM_MISMATCH first: prio={} exclude={} xkey={:#x} \
                          cpu={} hist=({},{},{}) scan=({},{},{})",
                         prio, exclude, excluded_key, c,
@@ -2362,7 +2362,7 @@ unsafe fn find_best_cpu(prio: u32, exclude: usize) -> usize {
         // Running tally at powers of two from 64 on: a bounded number of
         // lines, and the rate is readable from any one of them.
         if n >= 64 && n.is_power_of_two() {
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[SCHED] hist-check checks={} mismatches={} pick_diff={} stale_key={} \
                  no_stale_key={} drift={} audits={}",
                 n, MISMATCH.load(Ordering::Relaxed), PICK_DIFF.load(Ordering::Relaxed),
@@ -2608,7 +2608,7 @@ unsafe fn do_schedule(why: SwitchReason) {
         // just proved nothing higher-priority was ready by finding idle
         // itself here; a second peek would be redundant, not more correct.
         if (*next_t).priority.load(Ordering::Relaxed) == crate::task::IDLE_PRIORITY {
-            azos_drv_sys::timebase::set_next_tick_tickless(
+            azos_time::set_next_tick_tickless(
                 cpu as u32, nearest_timer_deadline(), true,
             );
             rt::rearm(cpu);
@@ -2783,8 +2783,8 @@ unsafe fn do_schedule(why: SwitchReason) {
             // boots (gate 8cd61b5a).
             if cfg!(feature = "reap-window-canary") {
                 reap_zombie_on_switch(old_idx);
-                let until = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ / 500;
-                while azos_drv_sys::timebase::now() < until {
+                let until = azos_time::now() + azos_time::TIMER_FREQ / 500;
+                while azos_time::now() < until {
                     if TASK_VALID[old_idx].load(Ordering::Acquire) {
                         panic!("reap-window-canary: slot {} handed to a new task while its hart still runs on its stack", old_idx);
                     }
@@ -2965,9 +2965,9 @@ unsafe fn do_schedule(why: SwitchReason) {
         // NOHZ_FULL: the CPU leaves the task it stopped its tick for, so the
         // tick starts again (the next one may stop it for the next task).
         if next_is_idle || old_was_idle
-            || (azos_limits::NOHZ_FULL && azos_drv_sys::timebase::tick_stopped())
+            || (azos_limits::NOHZ_FULL && azos_time::tick_stopped())
         {
-            azos_drv_sys::timebase::set_next_tick_tickless(
+            azos_time::set_next_tick_tickless(
                 cpu as u32, nearest_timer_deadline(), next_is_idle,
             );
         }
@@ -3867,7 +3867,7 @@ pub(crate) fn chaos_sweep_now(now_ticks: u64) -> u64 {
         chaos_spurious_ipi();
     }
     if azos_chaos::fire(azos_chaos::Point::TimerWake) {
-        let per_us = (azos_drv_sys::timebase::TIMER_FREQ / 1_000_000).max(1);
+        let per_us = (azos_time::TIMER_FREQ / 1_000_000).max(1);
         let behind = azos_limits::CHAOS_TIMER_DELAY_US * per_us;
         set_chaos_behind(behind);
         now_ticks.saturating_sub(behind)

@@ -11,7 +11,7 @@
 //! registration of the robot's stop work into the tables below.
 
 use core::sync::atomic::{AtomicBool, Ordering};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// Run every effect provider's panic-path stop (`crate::providers`).
 /// Lock-free: the panic handler and the timer interrupt
@@ -139,8 +139,8 @@ pub fn install(seams: &Seams) {
         );
     }
     (seams.cap_deny_limiter)(
-        azos_drv_sys::timebase::now,
-        azos_drv_sys::timebase::TIMER_FREQ,
+        azos_time::now,
+        azos_time::TIMER_FREQ,
         record_cap_denials_suppressed,
     );
     crate::sys_wdt::set_denial_flush_hook(seams.cap_deny_flush);
@@ -210,7 +210,7 @@ pub fn install(seams: &Seams) {
         // and the reason the stop is never refused for it.
         let (action, detail) = crate::estop::ring3_estop_record(
             azos_sched::current_task_tid(), cleared_at,
-            azos_drv_sys::timebase::now());
+            azos_time::now());
         // The one stop rule (`estop_stop`). On a latch that already holds it
         // arms again and writes a ring record, never the durable one below: a
         // ring-3 loop must not evict the real e-stop record from the flight
@@ -218,7 +218,7 @@ pub fn install(seams: &Seams) {
         if !crate::estop::estop_stop(action, detail) {
             return;
         }
-        azos_drv_sys::kwarn!("[SAFETY] ESTOP from ring 3 — motors stopped, envelope latched");
+        azos_records::kwarn!("[SAFETY] ESTOP from ring 3 — motors stopped, envelope latched");
         // Durable, same rationale as the other three: an e-stop is the
         // event most likely to be followed by the reset that would erase
         // an unflushed record.

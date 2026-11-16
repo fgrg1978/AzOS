@@ -300,7 +300,7 @@ impl Dma {
     /// map must keep it then.
     pub fn map_phys(&self, pa: u64, len: usize, dir: Direction) -> Result<u64, DmaError> {
         self.domain.map(pa, len, dir).map(|b| b.0).inspect_err(|e| {
-            azos_drv_sys::kerr!("[VIRTIO] DMA map of {:#x}+{:#x} refused: {:?}", pa, len, e);
+            azos_records::kerr!("[VIRTIO] DMA map of {:#x}+{:#x} refused: {:?}", pa, len, e);
         })
     }
 
@@ -314,7 +314,7 @@ impl Dma {
     /// and was asked. A stream's arena is mapped for the stream's life.
     pub fn unmap(&self, bus: u64, len: usize) -> Result<(), ()> {
         self.domain.unmap(azos_dma::DmaAddr(bus), len).map_err(|e| {
-            azos_drv_sys::kerr!("[VIRTIO] DMA unmap of {:#x}+{:#x} failed: {:?}", bus, len, e);
+            azos_records::kerr!("[VIRTIO] DMA unmap of {:#x}+{:#x} failed: {:?}", bus, len, e);
         })
     }
 
@@ -323,7 +323,7 @@ impl Dma {
     /// before the device is started.
     pub fn enable(&self) -> Result<(), ()> {
         self.domain.enable().map_err(|e| {
-            azos_drv_sys::kerr!("[VIRTIO] DMA domain would not start: {:?}", e);
+            azos_records::kerr!("[VIRTIO] DMA domain would not start: {:?}", e);
         })
     }
 
@@ -331,7 +331,7 @@ impl Dma {
     /// message address): a translating domain refuses it otherwise.
     pub fn allow_msi(&self, doorbell: u64) -> Result<(), ()> {
         self.domain.allow_msi(doorbell).map_err(|e| {
-            azos_drv_sys::kerr!("[VIRTIO] DMA domain refused the interrupt doorbell {:#x}: {:?}", doorbell, e);
+            azos_records::kerr!("[VIRTIO] DMA domain refused the interrupt doorbell {:#x}: {:?}", doorbell, e);
         })
     }
 
@@ -694,13 +694,13 @@ pub const RESET_WAIT_US: u64 = 100_000;
 /// `base` is a mapped virtio-mmio window.
 pub unsafe fn reset_confirmed(base: *mut u32) -> bool {
     mmio_write(base, VIRTIO_MMIO_STATUS, 0);
-    let deadline = azos_drv_sys::timebase::now()
-        + RESET_WAIT_US * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000;
+    let deadline = azos_time::now()
+        + RESET_WAIT_US * azos_time::TIMER_FREQ / 1_000_000;
     loop {
         if mmio_read(base, VIRTIO_MMIO_STATUS) == 0 {
             return true;
         }
-        if azos_drv_sys::timebase::now() >= deadline {
+        if azos_time::now() >= deadline {
             return mmio_read(base, VIRTIO_MMIO_STATUS) == 0;
         }
         core::hint::spin_loop();

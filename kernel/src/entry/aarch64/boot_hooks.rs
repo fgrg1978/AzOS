@@ -16,7 +16,7 @@
 
 use azos_arch_api::isa::aarch64 as policy;
 use core::sync::atomic::{AtomicU64, Ordering};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_arch::FirmwareMemory;
 use azos_arch::irq::{bcm2836, gic, gicv2};
 use azos_arch::{timer as arch_timer, Interrupts, ARCH};
@@ -130,9 +130,9 @@ fn console_from_dt(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
             }
             let lists = |name: &[u8]| d.compatible.split(|&b| b == 0).any(|c| c == name);
             if lists(b"arm,pl011") {
-                found = Some((d.base as usize, azos_drv_sys::uart::ConsoleUart::Pl011));
+                found = Some((d.base as usize, azos_console::uart::ConsoleUart::Pl011));
             } else if lists(b"brcm,bcm2835-aux-uart") {
-                found = Some((d.base as usize, azos_drv_sys::uart::ConsoleUart::Bcm2835Aux));
+                found = Some((d.base as usize, azos_console::uart::ConsoleUart::Bcm2835Aux));
             }
         });
     }
@@ -140,9 +140,9 @@ fn console_from_dt(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
     // 5's, past 64 GiB) gets a Device block of its own first; one the map
     // cannot reach is not selected.
     if let Some((base, kind)) = found.filter(|&(base, _)| crate::entry::aarch64::early_map_device(base as u64)) {
-        azos_drv_sys::uart::select_console(base, kind);
+        azos_console::uart::select_console(base, kind);
         DT_CONSOLE.store(base as u64, Ordering::Relaxed);
-        DT_CONSOLE_AUX.store(kind == azos_drv_sys::uart::ConsoleUart::Bcm2835Aux, Ordering::Relaxed);
+        DT_CONSOLE_AUX.store(kind == azos_console::uart::ConsoleUart::Bcm2835Aux, Ordering::Relaxed);
     }
 }
 
@@ -257,7 +257,7 @@ pub fn firmware_table(_hart_id: usize, dtb_ptr: usize, dt: Option<azos_dtb::DtbI
                 info.mem_base, info.mem_size, info.num_cpus);
         }
         Some(_) => kprintln!("[DTB] Parsed FDT but no usable /memory node — falling back"),
-        None => azos_drv_sys::kerr!("[DTB] Parse failed (invalid or unsupported FDT)"),
+        None => azos_records::kerr!("[DTB] Parse failed (invalid or unsupported FDT)"),
     }
     let gic = if dt.is_some() { dtb_gic(dtb_ptr) } else { None };
     if dt.is_some() {
@@ -515,7 +515,7 @@ fn mitigations() {
         r.spectre_v2.label(), r.ssb.label(), r.bhb.label(), r.clear_ssbs, r.fw_ssbd);
     for (name, v) in r.rows() {
         if let m::Verdict::Vulnerable(why) = v {
-            azos_drv_sys::kwarn!("[MITIGATE] {} is vulnerable: {}", name, why);
+            azos_records::kwarn!("[MITIGATE] {} is vulnerable: {}", name, why);
         }
     }
 }
@@ -639,7 +639,7 @@ pub fn restrict_low_half() {
             crate::entry::aarch64::AARCH64_KERNEL_TTBR0.store(device_only_pa as u64, Ordering::Release);
         }
         Err(_) => {
-            azos_drv_sys::kerr!("[MM] FAILED: could not build the device-only TTBR0 table");
+            azos_records::kerr!("[MM] FAILED: could not build the device-only TTBR0 table");
             // Fall back to publishing the FULL kernel table rather than
             // leaving SECONDARY_TTBR0_PA/AARCH64_KERNEL_TTBR0 at their
             // zero-init value. `0` is not "keep whatever was there" the
@@ -704,13 +704,13 @@ pub fn verify_guards() {
         if azos_mm::vmm::translate(kpt, 0).is_none() {
             kprintln!("[MM] Null guard readback: page 0 unmapped");
         } else {
-            azos_drv_sys::kerr!("[MM] FAILED: null guard readback — page 0 still translates");
+            azos_records::kerr!("[MM] FAILED: null guard readback — page 0 still translates");
         }
         let (unmapped, total) = azos_sched::stack_guard_readback();
         if unmapped == total {
             kprintln!("[MM] Stack guard readback: {}/{} stack bottoms unmapped", unmapped, total);
         } else {
-            azos_drv_sys::kerr!("[MM] FAILED: stack guard readback — {}/{} stack bottoms unmapped",
+            azos_records::kerr!("[MM] FAILED: stack guard readback — {}/{} stack bottoms unmapped",
                 unmapped, total);
         }
     }
@@ -733,7 +733,7 @@ pub fn verify_guards() {
                         kprintln!("[MM] PAN PROBE: reading user page at {:#x} \
                                    from EL1 outside UserAccess (must fault)", PAN_PROBE_VA);
                         let v = unsafe { core::ptr::read_volatile(PAN_PROBE_VA as *const u8) };
-                        azos_drv_sys::kerr!("[MM] PAN PROBE FAILED: read {:#x} did not fault (byte={:#x})",
+                        azos_records::kerr!("[MM] PAN PROBE FAILED: read {:#x} did not fault (byte={:#x})",
                             PAN_PROBE_VA, v);
                     }
                     Err(e) => kprintln!("[MM] PAN PROBE: could not map scratch page: {:?}", e),
@@ -791,7 +791,7 @@ pub fn irqchip_init(_hart_id: usize, dtb_ptr: usize) {
         kprintln!("[GIC] GICv2 MMIO mapped: GICD={:#x} GICC={:#x}, GICD_PIDR2 architecture revision {}",
             gicd, gicc, rev);
         if rev != 2 {
-            azos_drv_sys::kerr!("[GIC] FAILED: the device tree names a GICv2 but GICD_PIDR2 says \
+            azos_records::kerr!("[GIC] FAILED: the device tree names a GICv2 but GICD_PIDR2 says \
                 architecture revision {}", rev);
         }
         gic::init_distributor();
@@ -931,16 +931,16 @@ pub fn console_irq(_hart_id: usize, dtb_ptr: usize) {
                 kprintln!("[IRQ] PL011 {:#x}: DTB INTID {} ({}) (platform const {}), \
                            IROUTER={:#x} (MPIDR {:#x}) enabled={}",
                     p.base, p.intid, if edge { "edge" } else { "level" },
-                    azos_drv_sys::uart::console_irq(), router, mpidr, enabled);
+                    azos_console::uart::console_irq(), router, mpidr, enabled);
                 #[cfg(not(feature = "pl011-rx-irq-canary"))]
                 {
-                    azos_drv_sys::uart::enable_irq();
-                    azos_drv_sys::uart::set_rx_wake_wired();
+                    azos_console::uart::enable_irq();
+                    azos_console::uart::set_rx_wake_wired();
                     kprintln!("[IRQ] PL011 RX interrupt enabled (ring buffer RX)");
                     // The same SPI now feeds the PL011 from the
                     // console's TX ring. Not under the RX canary: that
                     // row's console stays polled end to end.
-                    azos_drv_sys::uart::enable_tx_irq();
+                    azos_console::uart::enable_tx_irq();
                     // Kconfig IRQ_THREADED: the SPI's handler may move to the
                     // IRQ thread.
                     crate::irq_thread::register(p.intid);
@@ -1048,7 +1048,7 @@ pub fn irq_routing_init(hart_id: usize) {
             kprintln!("[ITS] enabled: base={:#x} rd_base(cpu0)={:#x}",
                 azos_arch::irq::its::ITS_BASE, its_rd_base);
         }
-        Err(e) => azos_drv_sys::kwarn!("[ITS] init failed: {:?} (PCI MSI-X stays unrouted)", e),
+        Err(e) => azos_records::kwarn!("[ITS] init failed: {:?} (PCI MSI-X stays unrouted)", e),
     }
 }
 
@@ -1135,7 +1135,7 @@ pub fn arch_map_late_mmio() {
     // Unmapped, the first virtio probe takes a kernel data abort (the fatal
     // path) with nothing to say why: name it here (K1 L8).
     if !crate::boot::map_mmio_region(hw::VIRTIO_MMIO_BASE, len) {
-        azos_drv_sys::kwarn!("[MM] virtio-mmio {:#x} (+{:#x}) not mapped", hw::VIRTIO_MMIO_BASE, len);
+        azos_records::kwarn!("[MM] virtio-mmio {:#x} (+{:#x}) not mapped", hw::VIRTIO_MMIO_BASE, len);
     }
     // This runs after `install_device_only_ttbr0`, writing new PTEs into the
     // table already live in `TTBR0_EL1`: `map_mmio_region` ends with the

@@ -10,7 +10,7 @@ use crate::*;
 /// otherwise until a submit wakes it. Not in the RT band: it sleeps.
 #[cfg(any(feature = "i2c-dw", feature = "spacemit"))]
 pub(crate) fn i2c_service_task(_: usize) {
-    use azos_drv_sys::timebase::{freq, now};
+    use azos_time::{freq, now};
     I2C_SVC_TID.store(azos_sched::current_task_tid(), Ordering::Release);
     kprintln!("[I2C] service task started (board validation pending)");
     loop {
@@ -63,14 +63,14 @@ pub(crate) fn telemetry_task(_: usize) {
     let mut udp_fd: i32 = -1;
 
     // Telemetry period: 10 Hz, the documented design rate.
-    let telem_interval: u64 = azos_drv_sys::timebase::freq() / 10;
+    let telem_interval: u64 = azos_time::freq() / 10;
 
     loop {
         // sleep to the 10 Hz design rate. The old "yield 10 times
         // (~100 ms)" assumed each yield waited a scheduler tick; a yield
         // with nothing outranking us returns immediately, so this loop was
         // a best-effort-band spinner.
-        let dl = azos_drv_sys::timebase::now() + telem_interval;
+        let dl = azos_time::now() + telem_interval;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
 
         if !azos_telemetry::telem_is_active() {

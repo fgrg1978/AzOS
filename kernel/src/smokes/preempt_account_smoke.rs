@@ -20,8 +20,8 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_records::kprintln;
+use azos_time::{now, TIMER_FREQ};
 
 const HART: i8 = 1;
 const SETTLE_MS: u64 = 1_500;

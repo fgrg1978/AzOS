@@ -829,7 +829,7 @@ pub fn cpu_on_checked(target_cpu: u64, entry_point_phys: u64, context_id: u64) -
 // through the VideoCore's spin table, and their tree has no `/psci` node)
 // resets through a device instead: the kernel installs that device's handler
 // here when the hardware bus binds it (the BCM2835 PM watchdog,
-// `azos_drv_sys::wdt::pm_reset`). [`system_reset`] and [`system_off`] call it
+// `azos_wdt::pm_reset`). [`system_reset`] and [`system_off`] call it
 // only when the tree named no PSCI conduit: where the firmware has PSCI, PSCI
 // answers, as on Linux, whose PSCI restart handler outranks the watchdog's.
 

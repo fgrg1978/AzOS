@@ -69,7 +69,7 @@ mod inner {
     /// the stamp is the timebase counter right after the two loads.
     pub fn encoder_read_stamped() -> ((i64, i64), u64) {
         let v = encoder_read();
-        (v, azos_drv_sys::timebase::now())
+        (v, azos_time::now())
     }
 
     pub fn encoder_reset() {

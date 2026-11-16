@@ -665,7 +665,7 @@ fn install_partition(d: crate::domain::Key, partition: u16) {
     let max = azos_arch::ARCH.qos_max_partition();
     let fitted = crate::qos::fit(partition, max);
     if fitted != partition {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[QOS] partition {} is above the {} this hart can tag: the Domain runs in partition 0",
             partition, max
         );

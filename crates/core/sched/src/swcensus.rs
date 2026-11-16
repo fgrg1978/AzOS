@@ -149,14 +149,14 @@ mod imp {
             line[i] = (acc[i] as u128 * num / den / hits[i].max(1) as u128) as u64;
             total += line[i];
         }
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[SW-CENSUS] switches={} yields={} instr/switch {}={} {}={} {}={} {}={} {}={} {}={} {}={} {}={} sum={} (hits pick={} trap={})",
             since, y, NAMES[0], line[0], NAMES[1], line[1], NAMES[2], line[2], NAMES[3], line[3],
             NAMES[4], line[4], NAMES[5], line[5], NAMES[6], line[6], NAMES[7], line[7], total,
             hits[PICK], hits[TRAP],
         );
         for (i, &n) in into.iter().enumerate() {
-            if n > 0 { azos_drv_sys::kprintln!("[SW-CENSUS] into slot {} = {}", i, n); }
+            if n > 0 { azos_records::kprintln!("[SW-CENSUS] into slot {} = {}", i, n); }
         }
     }
 }

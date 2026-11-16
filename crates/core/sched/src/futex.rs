@@ -38,7 +38,7 @@ struct KernelEnv;
 
 impl FutexEnv for KernelEnv {
     fn now(&self) -> u64 {
-        azos_drv_sys::timebase::now()
+        azos_time::now()
     }
     fn block(&self, deadline: u64) -> bool {
         crate::wait::task_block_outcome(WaitReason::Timer(deadline)) == crate::wait::BlockOutcome::Refused
@@ -378,7 +378,7 @@ fn pi_wake(t: TaskId) {
 
 /// Kconfig `FUTEX_PI_EXIT_RETRY_US` in timer ticks (at least one).
 const EXIT_RETRY_TICKS: u64 = {
-    let t = azos_drv_sys::timebase::TIMER_FREQ as u64 * azos_limits::FUTEX_PI_EXIT_RETRY_US as u64 / 1_000_000;
+    let t = azos_time::TIMER_FREQ as u64 * azos_limits::FUTEX_PI_EXIT_RETRY_US as u64 / 1_000_000;
     if t == 0 { 1 } else { t }
 };
 

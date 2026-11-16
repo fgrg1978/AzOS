@@ -102,12 +102,12 @@ pub(crate) fn install_firewall() {
     // clock otherwise.
     let mut key = [0u8; 8];
     if !azos_net::net_random_fill(&mut key) {
-        key = azos_drv_sys::timebase::now().to_le_bytes();
+        key = azos_time::now().to_le_bytes();
     }
     let inbound = if azos_limits::FIREWALL_INBOUND_DROP { Verdict::Drop } else { Verdict::Accept };
     // `rows` holds at most `MAX_FIREWALL_ROWS`, the size of the rule table.
     let Some(n) = FIREWALL.load(inbound, rules, u64::from_le_bytes(key)) else {
-        azos_drv_sys::kerr!("[FW] more rules than the table holds: no firewall installed");
+        azos_records::kerr!("[FW] more rules than the table holds: no firewall installed");
         return;
     };
     if FIREWALL.needed() {
@@ -271,12 +271,12 @@ fn net_tx_batch_selfcheck() {
 pub(crate) fn install_dwmac() {
     let Some(dev) = super::hwbus::dt_device("dt:starfive,jh7110-dwmac", 0) else { return };
     if (dev.size as usize) < azos_drv_net::dwmac::reg::WINDOW {
-        azos_drv_sys::kerr!("[NET] {}: a window of {:#x} bytes is not a dwmac core", dev.name.as_str(), dev.size);
+        azos_records::kerr!("[NET] {}: a window of {:#x} bytes is not a dwmac core", dev.name.as_str(), dev.size);
         return;
     }
     let Ok(base) = super::hwbus::map_window(&dev) else { return };
     if let Err(e) = azos_drv_net::dwmac::board::init(base, azos_drv_net::dwmac::Config::JH7110_GMAC0) {
-        azos_drv_sys::kerr!("[NET] gmac0 (DesignWare QoS) init failed: {:?}", e);
+        azos_records::kerr!("[NET] gmac0 (DesignWare QoS) init failed: {:?}", e);
         return;
     }
     if azos_limits::NET_RX_IRQ && dev.irq != 0 {

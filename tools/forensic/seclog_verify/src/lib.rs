@@ -32,7 +32,7 @@ use azos_seclog::{kind, Event, Hash, Seal};
 use std::fmt::Write as _;
 
 #[allow(dead_code)]
-#[path = "../../../../crates/drivers/sys/src/klog/wire.rs"]
+#[path = "../../../../crates/drivers/console/src/klog/wire.rs"]
 mod wire;
 
 /// What a reader off the device brings.

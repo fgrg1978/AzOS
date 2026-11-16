@@ -65,10 +65,10 @@ pub fn behavior(op: u64, layer: u64) -> i64 {
 /// The RT motor watchdog's line in the recovery console's `security`.
 pub fn security_report() {
     if azos_robot::motor_watchdog_fired() {
-        azos_drv_sys::kconsoleln!("[SEC]  RT watchdog:     FIRED   (motors stopped)");
+        azos_records::kconsoleln!("[SEC]  RT watchdog:     FIRED   (motors stopped)");
     } else {
-        let t = azos_robot::watchdog_timeout_ticks() / (azos_drv_sys::timebase::TIMER_FREQ / 1000);
-        azos_drv_sys::kconsoleln!("[SEC]  RT watchdog:     OK      (timeout={} ms)", t);
+        let t = azos_robot::watchdog_timeout_ticks() / (azos_time::TIMER_FREQ / 1000);
+        azos_records::kconsoleln!("[SEC]  RT watchdog:     OK      (timeout={} ms)", t);
     }
 }
 

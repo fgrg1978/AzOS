@@ -79,7 +79,7 @@ choice HWBUS_AUTOBIND
         help
           The native table is consulted first, then the Linux table (large
           boards only: HWBUS binds a Linux class only when the image has
-          LINUX_DRIVERS); the first match is bound. A `[device.*]` row of
+          FOREIGN_DRIVERS_LX); the first match is bound. A `[device.*]` row of
           the topology may still name another native driver or refuse a
           device.
 
@@ -105,7 +105,7 @@ config WDT_JH7110_CLK_HZ
     default 24000000
     help
       The rate the StarFive watchdog's counter runs at
-      (crates/drivers/sys/src/wdt.rs: the timeout in ticks is this times
+      (crates/drivers/wdt/src/lib.rs: the timeout in ticks is this times
       the seconds). The device tree names the clock (`wdt_core`, gated off
       the 24 MHz oscillator on the JH7110) but not its rate; the clock tree
       that would give it (SOC_JH7110) is not read for it yet.
@@ -132,7 +132,7 @@ config UART_CONSOLE_DIVISOR
     default 0 if BOARD_K1
     default 3
     help
-      The divisor latch value crates/drivers/sys/src/uart.rs writes when it
+      The divisor latch value crates/drivers/console/src/uart.rs writes when it
       brings up the riscv64 console 16550 (the device tree's
       `/chosen/stdout-path` UART). The device tree gives the UART's input
       clock only through the clock tree, so the divisor is the board's:
@@ -146,7 +146,7 @@ config UART_16550_TX_FIFO_DEPTH
     range 1 256
     default 16
     help
-      crates/drivers/sys/src/uart.rs, TX_FIFO_DEPTH of the MMIO 16550
+      crates/drivers/console/src/uart.rs, TX_FIFO_DEPTH of the MMIO 16550
       (riscv64 QEMU virt, VF2/K1) and of the x86_64 port-I/O COM1. With
       the FIFOs on, THR-empty means the whole FIFO is free, so this many
       bytes go out per line-status read on the synchronous path and per
@@ -305,8 +305,8 @@ config WDT_SBSA
     default n
     depends on ARCH_AARCH64
     help
-      Kernel feature `wdt-sbsa` (crates/drivers/sys/src/wdt_sbsa.rs,
-      crates/drivers/sys/src/wdt.rs). The watchdog of Arm server-class and
+      Kernel feature `wdt-sbsa` (crates/drivers/wdt/src/wdt_sbsa.rs,
+      crates/drivers/wdt/src/lib.rs). The watchdog of Arm server-class and
       BSA machines, found by the hardware bus as a device-tree node
       `arm,sbsa-gwdt` (two `reg` frames: control, then refresh): it becomes
       the hardware watchdog sys-wdt arms and the RT tick kicks. The counter
@@ -323,8 +323,8 @@ config WDT_SP5100_TCO
     default n
     depends on ARCH_X86_64 && DRV_PCI
     help
-      Kernel feature `wdt-sp5100` (crates/drivers/sys/src/wdt_sp5100.rs,
-      crates/drivers/sys/src/wdt.rs). The watchdog in the Fusion Controller
+      Kernel feature `wdt-sp5100` (crates/drivers/wdt/src/wdt_sp5100.rs,
+      crates/drivers/wdt/src/lib.rs). The watchdog in the Fusion Controller
       Hub of AMD Zen machines (the Ryzen boards), found by the hardware bus
       through the FCH's SMBus function (PCI 1022:790b, revision 0x51 or
       later; Hygon 1d94:790b): the PM registers turn on the decode of its
@@ -343,7 +343,7 @@ config WDT_BCM2835_PM
     depends on ARCH_AARCH64
     help
       Kernel feature `wdt-bcm2835-pm` (crates/drivers/power/src/bcm2835_pm.rs,
-      crates/drivers/sys/src/wdt.rs). The power-management block of the
+      crates/drivers/wdt/src/lib.rs). The power-management block of the
       32-bit-bus Raspberry Pis (the Pi 3 B's BCM2837 among them), found by
       the hardware bus as a device-tree node `brcm,bcm2835-pm` or
       `brcm,bcm2835-pm-wdt` (its first `reg`), or the Pi 5's
@@ -387,7 +387,7 @@ config WDT_BCM2835_PM_ARM
     default y
     depends on WDT_BCM2835_PM
     help
-      Kernel feature `wdt-bcm2835-pm-arm` (crates/drivers/sys/src/wdt.rs).
+      Kernel feature `wdt-bcm2835-pm-arm` (crates/drivers/wdt/src/lib.rs).
       y: the PM block bound by WDT_BCM2835_PM is the hardware watchdog
       sys-wdt arms and the RT tick kicks. n: it is only the reboot and
       power-off of a Pi without PSCI, and no hardware watchdog is armed (the
@@ -1001,13 +1001,13 @@ config AZ_MODULES
       built on its own (`make az MOD=<name>`, signed) and loaded, unloaded
       or replaced by its host while the system runs, without a kernel
       rebuild. Module code runs in the kernel only with AZ_MODULES_KERNEL.
-      Needs no Linux driver code (LINUX_DRIVERS), and the kernel holds no
+      Needs no Linux driver code (FOREIGN_DRIVERS_LX), and the kernel holds no
       digest table for it. A module's text is bound to its signed record
       for each slot, and its epoch to the rollback floor of its name, kept
       in BOOTMETA with BOOT_SLOTS (without it none is kept, and the boot
       says so). Cost: the two calls, the signature check and one hash of the
       text, on the load path only; nothing when off (both calls unassigned
-      unless LINUX_DRIVERS has them). Generic default n: no driver is a
+      unless FOREIGN_DRIVERS_LX has them). Generic default n: no driver is a
       module unless its placement says so.
 
 config AZ_MODULES_KERNEL

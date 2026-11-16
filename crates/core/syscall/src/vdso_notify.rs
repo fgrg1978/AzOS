@@ -50,7 +50,7 @@ fn sample_isr(t: u32, buf: &mut [u8; azos_mm::vdso::VDSO_SENSOR_DATA_MAX]) -> Op
     };
     buf[0..8].copy_from_slice(&a.to_le_bytes());
     buf[8..16].copy_from_slice(&b.to_le_bytes());
-    Some((16, azos_drv_sys::timebase::vdso_ns(acq)))
+    Some((16, azos_time::vdso_ns(acq)))
 }
 
 /// Refresh the per-task page of the task running on this hart, and give the
@@ -303,9 +303,9 @@ pub fn sys_futex_wait(uaddr: u64, a1: u64, timeout_ns: u64) -> i64 {
 /// The absolute deadline `timeout_ns` from now, in timer ticks (0: none).
 fn deadline_after(timeout_ns: u64) -> Option<u64> {
     (timeout_ns != 0).then(|| {
-        azos_drv_sys::timebase::now().saturating_add(azos_abi::time::ns_to_ticks_ceil(
+        azos_time::now().saturating_add(azos_abi::time::ns_to_ticks_ceil(
             timeout_ns,
-            azos_drv_sys::timebase::TIMER_FREQ,
+            azos_time::TIMER_FREQ,
         ))
     })
 }

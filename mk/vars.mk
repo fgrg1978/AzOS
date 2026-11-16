@@ -117,6 +117,10 @@ INA_DRV_DIR   := userspace/drivers/ina_drv
 INA_DRV_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/ina_drv
 INA_DRV_ELF   := $(OUT_BUILD)/ina_drv.elf
 # The ring-3 virtio-rng driver (Kconfig DRV_VIRTIO_RNG_PLACEMENT = ring3).
+HID_DRV_DIR   := userspace/drivers/hid_drv
+HID_DRV_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/hid_drv
+HID_DRV_ELF   := $(OUT_BUILD)/hid_drv.elf
+
 RNG_DRV_DIR   := userspace/drivers/rng_drv
 RNG_DRV_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/rng_drv
 RNG_DRV_ELF   := $(OUT_BUILD)/rng_drv.elf
@@ -157,7 +161,7 @@ COMPMGR_SRC   := $(COMPMGR_DIR)/src/main.rs $(COMPMGR_DIR)/src/tree.rs $(COMPMGR
 TOOLBOX_DIR   := userspace/services/toolbox
 TOOLBOX_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/toolbox
 TOOLBOX_ELF   := $(OUT_BUILD)/toolbox.elf
-TOOLBOX_SRC   := $(wildcard $(TOOLBOX_DIR)/src/*.rs) $(TOOLBOX_DIR)/Cargo.toml $(TOOLBOX_DIR)/build.rs crates/drivers/sys/src/klog/wire.rs $(COREUTILS_LIB_SRC)
+TOOLBOX_SRC   := $(wildcard $(TOOLBOX_DIR)/src/*.rs) $(TOOLBOX_DIR)/Cargo.toml $(TOOLBOX_DIR)/build.rs crates/drivers/console/src/klog/wire.rs $(COREUTILS_LIB_SRC)
 COREUTIL_DIR   := userspace/services/coreutil
 COREUTIL_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/coreutil
 COREUTIL_ELF   := $(OUT_BUILD)/coreutil.elf
@@ -204,7 +208,7 @@ COMPSRV_SRC := $(wildcard $(COMPSRV_DIR)/src/*.rs) $(COMPSRV_DIR)/Cargo.toml $(w
 LOGD_DIR   := userspace/services/logd
 LOGD_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/logd
 LOGD_ELF   := $(OUT_BUILD)/logd.elf
-LOGSTORE_LIB_SRC := $(wildcard userspace/lib/logstore/src/*.rs) userspace/lib/logstore/Cargo.toml crates/drivers/sys/src/klog/wire.rs crates/core/seclog/src/lib.rs crates/core/seclog/src/text.rs
+LOGSTORE_LIB_SRC := $(wildcard userspace/lib/logstore/src/*.rs) userspace/lib/logstore/Cargo.toml crates/drivers/console/src/klog/wire.rs crates/core/seclog/src/lib.rs crates/core/seclog/src/text.rs
 LOGD_SRC   := $(LOGD_DIR)/src/main.rs $(LOGD_DIR)/src/keep.rs $(LOGD_DIR)/Cargo.toml $(LOGD_DIR)/build.rs $(LOGSTORE_LIB_SRC)
 WHY_DIR       := userspace/services/why
 WHY_ELF       := $(OUT_BUILD)/why.elf
@@ -340,6 +344,7 @@ LXSRV_SRC     := $(wildcard $(LXSRV_DIR)/src/*.rs) $(LXSRV_DIR)/Cargo.toml \
                  $(wildcard crates/core/lx-loader/src/*.rs) crates/core/lx-loader/Cargo.toml \
                  $(wildcard crates/drivers/lx/emul/src/*.rs crates/drivers/lx/emul/src/switch/*.rs) \
                  crates/drivers/lx/emul/Cargo.toml \
+                 $(wildcard crates/core/personality/src/*.rs) crates/core/personality/Cargo.toml \
                  $(UALLOC_SRC)
 # Three more standalone Rust ring-3 ELFs. They compiled and were never once
 # executed: nothing built them (they are absent from the `userspace:` target
@@ -471,6 +476,7 @@ BUZZ_DRV_ELF_AARCH64  := $(AARCH64_DIR)/buzz_drv.elf
 INA_DRV_ELF_AARCH64   := $(AARCH64_DIR)/ina_drv.elf
 RNG_DRV_ELF_AARCH64   := $(AARCH64_DIR)/rng_drv.elf
 RTC_DRV_ELF_AARCH64   := $(AARCH64_DIR)/rtc_drv.elf
+HID_DRV_ELF_AARCH64   := $(AARCH64_DIR)/hid_drv.elf
 SH_ELF_AARCH64        := $(AARCH64_DIR)/sh.elf
 TERMD_ELF_AARCH64     := $(AARCH64_DIR)/termd.elf
 NAMESD_ELF_AARCH64    := $(AARCH64_DIR)/namesd.elf
@@ -726,7 +732,7 @@ IMAGE_ELFS := HELLO.ELF=$(HELLO_ELF) SYSTEST.ELF=$(SYSTEST_ELF) \
               CAPTEST.ELF=$(CAPTEST_ELF) LATBENCH.ELF=$(LATBENCH_ELF) \
               ABITEST.ELF=$(ABITEST_ELF) IPCTEST.ELF=$(IPCTEST_ELF) MEMPRESS.ELF=$(MEMPRESS_ELF) \
               VSBENCH.ELF=$(VSBENCH_ELF) \
-              BUZZDRV.ELF=$(BUZZ_DRV_ELF) INADRV.ELF=$(INA_DRV_ELF) RNGDRV.ELF=$(RNG_DRV_ELF) RTCDRV.ELF=$(RTC_DRV_ELF) \
+              BUZZDRV.ELF=$(BUZZ_DRV_ELF) INADRV.ELF=$(INA_DRV_ELF) RNGDRV.ELF=$(RNG_DRV_ELF) RTCDRV.ELF=$(RTC_DRV_ELF) HIDDRV.ELF=$(HID_DRV_ELF) \
               COMPMGR.ELF=$(COMPMGR_ELF) SH.ELF=$(SH_ELF) TERMD.ELF=$(TERMD_ELF) NAMESD.ELF=$(NAMESD_ELF) TOOLBOX.ELF=$(TOOLBOX_ELF) COREUTIL.ELF=$(COREUTIL_ELF) EXT4D.ELF=$(EXT4D_ELF) POWER.ELF=$(POWER_ELF) \
               FLIGHT.ELF=$(FLIGHT_ELF) BEHAVIOR.ELF=$(BEHAVIOR_ELF) \
               CONFIG.ELF=$(CONFIG_ELF) OTA.ELF=$(OTA_ELF) \
@@ -900,7 +906,7 @@ IMAGE_ELFS_AARCH64 := HELLO.ELF=$(HELLO_ELF_AARCH64) SYSTEST.ELF=$(SYSTEST_ELF_A
               CAPTEST.ELF=$(CAPTEST_ELF_AARCH64) LATBENCH.ELF=$(LATBENCH_ELF_AARCH64) \
               ABITEST.ELF=$(ABITEST_ELF_AARCH64) IPCTEST.ELF=$(IPCTEST_ELF_AARCH64) MEMPRESS.ELF=$(MEMPRESS_ELF_AARCH64) \
               VSBENCH.ELF=$(VSBENCH_ELF_AARCH64) \
-              BUZZDRV.ELF=$(BUZZ_DRV_ELF_AARCH64) INADRV.ELF=$(INA_DRV_ELF_AARCH64) RNGDRV.ELF=$(RNG_DRV_ELF_AARCH64) RTCDRV.ELF=$(RTC_DRV_ELF_AARCH64) \
+              BUZZDRV.ELF=$(BUZZ_DRV_ELF_AARCH64) INADRV.ELF=$(INA_DRV_ELF_AARCH64) RNGDRV.ELF=$(RNG_DRV_ELF_AARCH64) RTCDRV.ELF=$(RTC_DRV_ELF_AARCH64) HIDDRV.ELF=$(HID_DRV_ELF_AARCH64) \
               COMPMGR.ELF=$(COMPMGR_ELF_AARCH64) SH.ELF=$(SH_ELF_AARCH64) TERMD.ELF=$(TERMD_ELF_AARCH64) NAMESD.ELF=$(NAMESD_ELF_AARCH64) TOOLBOX.ELF=$(TOOLBOX_ELF_AARCH64) COREUTIL.ELF=$(COREUTIL_ELF_AARCH64) EXT4D.ELF=$(EXT4D_ELF_AARCH64) POWER.ELF=$(POWER_ELF_AARCH64) \
               FLIGHT.ELF=$(FLIGHT_ELF_AARCH64) BEHAVIOR.ELF=$(BEHAVIOR_ELF_AARCH64) \
               CONFIG.ELF=$(CONFIG_ELF_AARCH64) OTA.ELF=$(OTA_ELF_AARCH64) \
@@ -1038,6 +1044,7 @@ GPIO_DRV_ELF_X86_64  := $(X86_64_DIR)/gpio_drv.elf
 BUZZ_DRV_ELF_X86_64  := $(X86_64_DIR)/buzz_drv.elf
 INA_DRV_ELF_X86_64   := $(X86_64_DIR)/ina_drv.elf
 RNG_DRV_ELF_X86_64   := $(X86_64_DIR)/rng_drv.elf
+HID_DRV_ELF_X86_64   := $(X86_64_DIR)/hid_drv.elf
 MLSRV_ELF_X86_64     := $(X86_64_DIR)/mlsrv.elf
 SH_ELF_X86_64        := $(X86_64_DIR)/sh.elf
 TERMD_ELF_X86_64     := $(X86_64_DIR)/termd.elf
@@ -1086,7 +1093,7 @@ IMAGE_ELFS_X86_64 := HELLO.ELF=$(HELLO_ELF_X86_64) SYSTEST.ELF=$(SYSTEST_ELF_X86
               REFLEX.ELF=$(REFLEX_ELF_X86_64) COMPCLI.ELF=$(COMPCLI_ELF_X86_64) \
               ABITEST.ELF=$(ABITEST_ELF_X86_64) IPCTEST.ELF=$(IPCTEST_ELF_X86_64) MEMPRESS.ELF=$(MEMPRESS_ELF_X86_64) \
               CAPTEST.ELF=$(CAPTEST_ELF_X86_64) LATBENCH.ELF=$(LATBENCH_ELF_X86_64) \
-              GPIODRV.ELF=$(GPIO_DRV_ELF_X86_64) BUZZDRV.ELF=$(BUZZ_DRV_ELF_X86_64) INADRV.ELF=$(INA_DRV_ELF_X86_64) RNGDRV.ELF=$(RNG_DRV_ELF_X86_64) \
+              GPIODRV.ELF=$(GPIO_DRV_ELF_X86_64) BUZZDRV.ELF=$(BUZZ_DRV_ELF_X86_64) INADRV.ELF=$(INA_DRV_ELF_X86_64) RNGDRV.ELF=$(RNG_DRV_ELF_X86_64) HIDDRV.ELF=$(HID_DRV_ELF_X86_64) \
               MLSRV.ELF=$(MLSRV_ELF_X86_64) \
               SH.ELF=$(SH_ELF_X86_64) TERMD.ELF=$(TERMD_ELF_X86_64) NAMESD.ELF=$(NAMESD_ELF_X86_64) COMPMGR.ELF=$(COMPMGR_ELF_X86_64) TOOLBOX.ELF=$(TOOLBOX_ELF_X86_64) COREUTIL.ELF=$(COREUTIL_ELF_X86_64) EXT4D.ELF=$(EXT4D_ELF_X86_64) POWER.ELF=$(POWER_ELF_X86_64) \
               TRACECTL.ELF=$(TRACECTL_ELF_X86_64) DECISD.ELF=$(DECISD_ELF_X86_64) INPUTD.ELF=$(INPUTD_ELF_X86_64) COMPSRV.ELF=$(COMPSRV_ELF_X86_64) LOGD.ELF=$(LOGD_ELF_X86_64) WHY.ELF=$(WHY_ELF_X86_64) RG.ELF=$(RG_ELF_X86_64) FD.ELF=$(FD_ELF_X86_64) KIBI.ELF=$(KIBI_ELF_X86_64) \

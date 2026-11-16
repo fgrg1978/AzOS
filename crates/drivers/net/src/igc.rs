@@ -378,10 +378,10 @@ mod device {
     use super::*;
     use crate::e1000e::{RCTL_RUN, REG_CTRL, REG_RCTL, REG_RXCSUM, REG_STATUS, REG_TCTL, TCTL_RUN};
     use crate::pci_nic::{storage_for, wait_for, Chip, IrqRegs, Nic, NicError, Regs, Wire};
-    use azos_drv_sys::kit_irq::MsiIrq;
+    use azos_drv_base::kit_irq::MsiIrq;
     use azos_drv_virtio::virtio::kit_dma::{KernelBuf, Storage};
     use azos_drv_api::net::{NetError, NetQueue};
-    use azos_drv_sys::kwarn;
+    use azos_records::kwarn;
     use azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute;
     use azos_pci::{BarWindow, ConfigSpace, FunctionInfo};
 

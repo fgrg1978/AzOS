@@ -10,7 +10,7 @@
 #[cfg(not(feature = "hyp-monitor"))]
 use azos_arch::ext::hv::{self, Availability};
 #[cfg(not(feature = "hyp-monitor"))]
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// The EL2 lines of the boot banner. With EL2 kept it issues the probe `HVC`
 /// (EL1 to the stub and back: before the stub existed that call hung the PE),

@@ -614,7 +614,7 @@ fn start_error(e: StartError) -> u32 {
 fn start(idx: usize, k: usize, pc: u64, arg: u64) -> Result<(), u32> {
     let hart = with(|m| -> Result<u8, u32> {
         let can = m.hv.can_enter();
-        let hart = m.table.start(idx, k, can, m.online, m.rt, azos_drv_sys::timebase::now()).map_err(start_error)?;
+        let hart = m.table.start(idx, k, can, m.online, m.rt, azos_time::now()).map_err(start_error)?;
         let g = pool_index(m, idx, k).ok_or(outcome::NO_RESOURCE)?;
         m.pending[g] = Some((pc, arg));
         Ok(hart)
@@ -634,7 +634,7 @@ fn start(idx: usize, k: usize, pc: u64, arg: u64) -> Result<(), u32> {
             if let Some(g) = pool_index(m, idx, k) {
                 m.pending[g] = None;
             }
-            m.table.ended(idx, k, None, azos_drv_sys::timebase::now());
+            m.table.ended(idx, k, None, azos_time::now());
         });
         return Err(outcome::NO_RESOURCE);
     }
@@ -797,7 +797,7 @@ impl KHost {
     /// until a `kick`, an `inject` or a `stop` ends it. A timer already due
     /// does not shorten it: the guest has it asserted and chose to wait.
     fn nap(&self) {
-        use azos_drv_sys::timebase::{now, TIMER_FREQ};
+        use azos_time::{now, TIMER_FREQ};
         let t = now();
         let mut ticks = azos_abi::time::ns_to_ticks_ceil(WAIT_SLICE_NS, TIMER_FREQ).max(1);
         // The deadline is in the guest's ticks; a held guest has no timer.
@@ -834,11 +834,11 @@ impl RunHost for KHost {
         // The tick is read under the monitor's lock: two threads' ticks reach
         // the table in the order of their calls, so an interval never closes
         // before it opened.
-        with(|m| m.table.freeze(self.vm, self.k, azos_drv_sys::timebase::now()));
+        with(|m| m.table.freeze(self.vm, self.k, azos_time::now()));
     }
 
     fn thaw(&mut self) {
-        with(|m| m.table.thaw(self.vm, self.k, azos_drv_sys::timebase::now()));
+        with(|m| m.table.thaw(self.vm, self.k, azos_time::now()));
     }
 
     fn lost(&mut self) -> u64 {
@@ -849,7 +849,7 @@ impl RunHost for KHost {
         // The lines raised since the last entry, and the lines that are a
         // level the monitor derives (the guest's timer, once due) against the
         // guest's time ([`guest_now`]).
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         with(|m| {
             let external = m.held[self.vm].plic.as_ref().is_some_and(|p| p.line(self.k)) as u64;
             m.table.take_irqs(self.vm, self.k)
@@ -1021,7 +1021,7 @@ fn vcpu_main(arg: usize) {
     .flatten();
     let Some(Setup { mut ctx, view, hv, link }) = setup else {
         // Nothing to run (the VM was taken apart under the start): say so.
-        with(|m| m.table.ended(vm, k, Some(run::fault::MONITOR_GONE << 56), azos_drv_sys::timebase::now()));
+        with(|m| m.table.ended(vm, k, Some(run::fault::MONITOR_GONE << 56), azos_time::now()));
         azos_sched::task_exit()
     };
     let mut host = KHost { vm, k, link, gone: false, awaiting: 0 };
@@ -1035,7 +1035,7 @@ fn vcpu_main(arg: usize) {
             HOLDERS[g].store(0, Ordering::Release);
             TIDS[g].store(0, Ordering::Release);
         }
-        m.table.ended(vm, k, fault, azos_drv_sys::timebase::now());
+        m.table.ended(vm, k, fault, azos_time::now());
     });
     if fault.is_some_and(|code| code >> 56 == run::fault::SHUTDOWN) {
         // The guest ended the machine: its other vCPUs end with it.

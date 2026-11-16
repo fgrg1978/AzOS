@@ -24,7 +24,7 @@
 //! elsewhere (the companion link's `dhcp_start`) is picked up within it.
 
 use crate::*;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_time::{now, TIMER_FREQ};
 
 /// Longest a configured lease is waited for before the first exchange: the
 /// lease may name the time server, and it sets the address the exchange is
@@ -92,7 +92,7 @@ fn refresh_server() {
         .or_else(|| azos_net::dns::resolve_with_yield(name, azos_syscall::net_host::nap));
     match addr {
         Some(a) => azos_net::ntp::set_ntp_server(a),
-        None => azos_drv_sys::kwarn!("[NTP] cannot resolve {}", name),
+        None => azos_records::kwarn!("[NTP] cannot resolve {}", name),
     }
 }
 

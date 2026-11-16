@@ -46,7 +46,7 @@ fn kmem_discharge(key: u32, class: u8, bytes: u64) {
 /// The monotonic nanoseconds a capability's deadline is compared with
 /// (`azos_caps::cap::set_clock`).
 fn cap_clock_ns() -> u64 {
-    azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ)
+    azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)
 }
 
 #[inline(always)]

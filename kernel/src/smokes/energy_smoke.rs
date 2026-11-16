@@ -29,8 +29,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_records::kprintln;
+use azos_time::{now, TIMER_FREQ};
 use azos_energy::{EnergyMode, ModelFault, ModelSource, Seams};
 use azos_sched::{task_block_outcome, BlockOutcome, WaitReason};
 

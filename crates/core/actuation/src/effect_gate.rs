@@ -456,7 +456,7 @@ static UNRECORDED: AtomicU32 = AtomicU32::new(0);
 fn unrecorded(e: &Effect) {
     let n = UNRECORDED.fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_power_of_two() {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[SAFETY] effect gate: {} effect(s) issued without a record (last: kind {} wheel {} tid {})",
             n, e.kind, e.subject, e.tid);
     }

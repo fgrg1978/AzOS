@@ -3,7 +3,7 @@
 //! The kernel's RT motor control task and its wheel-write wrapper.
 
 use core::sync::atomic::Ordering;
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 use crate::txn::{txn_arm, txn_note_tick_complete};
 use crate::watchdog::CONTROL_HEARTBEAT;
@@ -17,7 +17,7 @@ use crate::watchdog::CONTROL_HEARTBEAT;
 /// this rate — and becomes *better*: ticks now accrue at a timer-driven
 /// cadence instead of at whatever speed the host happened to emulate the
 /// yield loop, which made every derived odometry figure host-dependent.
-const RT_MOTOR_TICK_INTERVAL: u64 = azos_drv_sys::timebase::TIMER_FREQ / 1000;
+const RT_MOTOR_TICK_INTERVAL: u64 = azos_time::TIMER_FREQ / 1000;
 
 /// One wheel write from the kernel's own control loop.
 ///
@@ -105,12 +105,12 @@ fn rt_watchdog_report(action: u8, detail: u32) {
     use azos_behavior::logger as log;
     match action {
         log::RTWD_ACTION_STOP =>
-            azos_drv_sys::kwarn!("[RT-MOTOR] Watchdog! No command >500 ms → SAFE STOP"),
+            azos_records::kwarn!("[RT-MOTOR] Watchdog! No command >500 ms → SAFE STOP"),
         log::RTWD_ACTION_CLEAR =>
-            azos_drv_sys::kwarn!("[RT-MOTOR] Watchdog cleared — resuming"),
+            azos_records::kwarn!("[RT-MOTOR] Watchdog cleared — resuming"),
         _ => {
             let (n, stopped) = log::rtwd_repeats_from_detail(detail);
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[RT-MOTOR] Watchdog: {} repeat(s) in the last {} s (SAFE STOP / cleared transitions); now {}",
                 n, RT_WD_WINDOW_S, if stopped { "SAFE STOP" } else { "running" });
         }
@@ -139,7 +139,7 @@ pub fn rt_motor_task(_: usize) {
     kprintln!("[RT-MOTOR] Starting (watchdog timeout=500 ms, PID velocity control)");
     let mut safe_mode = false;
     let mut wd_reports = azos_behavior::logger::RtWatchdogReports::new(
-        azos_drv_sys::timebase::now(), RT_WD_WINDOW_S * azos_drv_sys::timebase::TIMER_FREQ);
+        azos_time::now(), RT_WD_WINDOW_S * azos_time::TIMER_FREQ);
     // observability: edge-triggered, so a command that stays over the
     // cap logs once rather than every tick of this loop. Until the flight
     // recorder is wired, the console IS the audit trail, and a safety
@@ -154,7 +154,7 @@ pub fn rt_motor_task(_: usize) {
     loop {
         // The operator's RC override drives in place of the command channel,
         // and outside its watchdog (`enforce::rc_override`).
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         let rc = crate::enforce::rc_override(now);
         let fired = rc.is_none() && azos_robot::motor_watchdog_fired();
 
@@ -205,7 +205,7 @@ pub fn rt_motor_task(_: usize) {
                 // low-confidence cap or degrade level, whichever bound bit.
                 let clamped = env_l != cmd.speed_l || env_r != cmd.speed_r;
                 if clamped && !envelope_clamping {
-                    azos_drv_sys::kwarn!(
+                    azos_records::kwarn!(
                         "[ENVELOPE] refused: asked ({},{}) applied ({},{})",
                         cmd.speed_l, cmd.speed_r, env_l, env_r
                     );
@@ -220,7 +220,7 @@ pub fn rt_motor_task(_: usize) {
                         ((cmd.speed_l as u16 as u32) << 16) | (env_l as u16 as u32));
                     envelope_clamping = true;
                 } else if !clamped && envelope_clamping {
-                    azos_drv_sys::kwarn!("[ENVELOPE] within bounds again");
+                    azos_records::kwarn!("[ENVELOPE] within bounds again");
                     azos_behavior::logger::log_safety_violation(
                         azos_behavior::logger::SAFETY_ENVELOPE_REFUSED, 1,
                         ((cmd.speed_l as u16 as u32) << 16) | (env_l as u16 as u32));
@@ -254,7 +254,7 @@ pub fn rt_motor_task(_: usize) {
 
                     // Read encoders and run PID tick.
                     let (ticks_l, ticks_r) = azos_robot::encoder_read();
-                    let now = azos_drv_sys::timebase::now();
+                    let now = azos_time::now();
                     let (pwm_l, pwm_r) =
                         azos_drv_actuator::motor_pid::motor_pid_tick(ticks_l, ticks_r, now);
 
@@ -324,7 +324,7 @@ pub fn rt_motor_task(_: usize) {
         // busy hart saw it at the next tick, up to 10 ms later).
         // CONTROL_HEARTBEAT still advances every iteration, far inside the
         // feeder's stall grace (40 ticks and 400 ms, `watchdog.rs`).
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         if let Some((action, detail)) = wd_reports.tick(now, safe_mode) {
             rt_watchdog_report(action, detail);
         }

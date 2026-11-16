@@ -4,7 +4,7 @@
 // (`spacemit,k1-uart`).
 // A Banana Pi BPI-F3 (SpacemiT K1) device tree, trimmed to what the Board
 // reads, WRITTEN FROM THE FACTS THIS TREE'S OLD CONSTANTS CARRIED
-// (crates/drivers/base platform.rs and crates/drivers/sys/src/uart.rs, cited
+// (crates/drivers/base platform.rs and crates/drivers/console/src/uart.rs, cited
 // there to Linux's arch/riscv/boot/dts/spacemit/k1.dtsi) and from that file's
 // plic and uart0 nodes as recalled, not copied from a board's DTB. To be
 // confirmed against the DTB U-Boot hands the kernel; the console's interrupt

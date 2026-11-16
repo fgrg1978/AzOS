@@ -22,10 +22,11 @@
 //! documents at length.
 
 // The pulled `crates/fs` sources name the driver class crates directly
-// (`azos_drv_block::blkdev`, `azos_drv_sys::kprintln!`); both are the one
+// (`azos_drv_block::blkdev`, `azos_records::kprintln!`); both are the one
 // host shim.
 extern crate fs_test_drivers as azos_drv_block;
-extern crate fs_test_drivers as azos_drv_sys;
+extern crate fs_test_drivers as azos_records;
+extern crate fs_test_drivers as azos_time;
 
 // `dead_code` only, and only on the pulled module: this suite exercises the
 // mount and read paths, so the write/journal/iterator halves of `fat32.rs` are

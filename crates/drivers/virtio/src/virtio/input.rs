@@ -17,7 +17,7 @@
 //! server's decision, always the console without Kconfig `INPUTD`):
 //!
 //! * while the console holds it, a keyboard's key press becomes a console
-//!   byte in the UART's RX ring ([`azos_drv_sys::uart::rx_push`]): the same
+//!   byte in the UART's RX ring ([`azos_console::uart::rx_push`]): the same
 //!   ring, the same single owner of console input, so the shell reads a
 //!   virtio keyboard with no UART input at all; everything else (mouse
 //!   buttons, axes and wheel, tablet positions, the modifier keys, keys with
@@ -57,7 +57,7 @@ use super::{
     VIRTIO_MMIO_INTERRUPT_ACK, VIRTIO_MMIO_INTERRUPT_STATUS, VIRTIO_MMIO_STATUS,
     VIRTIO_MMIO_STRIDE, VIRTIO_QUEUE_SIZE, VIRTIO_STATUS_DRIVER_OK,
 };
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// Devices kept (a keyboard and a mouse are the usual pair).
 pub const MAX_DEVS: usize = 4;
@@ -363,7 +363,7 @@ pub fn irq(line: u32) -> Option<bool> {
             match r {
                 Route::Byte(b) => {
                     events::observe(pack(ty, code, value), true);
-                    if !cfg!(feature = "input-rx-canary") && azos_drv_sys::uart::rx_push(b) {
+                    if !cfg!(feature = "input-rx-canary") && azos_console::uart::rx_push(b) {
                         KEY_BYTES.fetch_add(1, Ordering::Relaxed);
                         wake = true;
                     } else {
@@ -397,7 +397,7 @@ pub fn irq(line: u32) -> Option<bool> {
                     // The terminal server slept on the ring: nudge its console
                     // wait and have the caller wake it.
                     if r.wake() {
-                        azos_drv_sys::uart::rx_nudge();
+                        azos_console::uart::rx_nudge();
                         wake = true;
                     }
                 }

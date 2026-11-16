@@ -21,7 +21,7 @@
 //! nanoseconds. Printed with two decimals.
 
 use azos_arch::Cpu as _;
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_rings::region::trace::{region_bytes, Pop, TraceConsumer, TraceGeometry};
 
 const N: u32 = 1 << 14;

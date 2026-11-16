@@ -42,7 +42,7 @@ fn log_wake(task: &Task, reason: attrib::Reason, via: attrib::Via, target_cpu: u
     let line = if isr { attrib::irq_line(here) } else { None };
     let src = attrib::source(via, reason, isr, line.is_some());
     let detail = attrib::detail(src, line, isr, current_task_tid);
-    attrib::RING.push(azos_drv_sys::timebase::now(), task.tid, task.domain(), detail, src, here as u8, target_cpu as u8);
+    attrib::RING.push(azos_time::now(), task.tid, task.domain(), detail, src, here as u8, target_cpu as u8);
 }
 
 /// [`note_wake`] for the paths that are not hot (a broadcast sweep, a wait
@@ -217,7 +217,7 @@ pub fn block_current(cpu: usize, reason: WaitReason) {
         // budget runs out.
         let n = preempt_audit::BLOCK_WHILE_ATOMIC.load(Ordering::Relaxed);
         if n <= preempt_audit::BLOCK_LOG_BUDGET {
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[K-C29] block_current refused: tid={} depth={} reason_tag={} (#{}/{})",
                 tid, depth, wait_reason_tag(reason), n,
                 preempt_audit::BLOCK_LOG_BUDGET
@@ -338,7 +338,7 @@ pub fn block_current(cpu: usize, reason: WaitReason) {
                 if let WaitReason::Timer(deadline) = reason {
                     let deadline = armed_at.unwrap_or(deadline);
                     if deadline != u64::MAX {
-                        azos_drv_sys::timebase::arm_if_earlier(deadline);
+                        azos_time::arm_if_earlier(deadline);
                     }
                 }
             }
@@ -377,8 +377,8 @@ pub fn set_wake_window(tid: u32, reason_first: bool) {
 
 #[cold]
 fn wake_window_hold(ms: u64) {
-    let until = azos_drv_sys::timebase::now() + azos_drv_sys::timebase::TIMER_FREQ / 1000 * ms;
-    while azos_drv_sys::timebase::now() < until {
+    let until = azos_time::now() + azos_time::TIMER_FREQ / 1000 * ms;
+    while azos_time::now() < until {
         core::hint::spin_loop();
     }
 }
@@ -972,7 +972,7 @@ pub fn reap_stamped_sleepers() {
         }
     }
     #[cfg(all(feature = "sched-o1-placement", feature = "ipc-census"))]
-    hist_check::audit_tick(azos_drv_sys::timebase::now());
+    hist_check::audit_tick(azos_time::now());
 }
 
 /// The walk of [`reap_stamped_sleepers`], out of line so the tick's common
@@ -1045,7 +1045,7 @@ fn reap_idle_walk(seen: u32) -> bool {
                 reaped = true;
                 #[cfg(feature = "ipc-census")]
                 if REAP_IDLE.fetch_add(1, Ordering::Relaxed) == 0 {
-                    azos_drv_sys::kprintln!("[SCHED] REAP_IDLE first: slot={}", i);
+                    azos_records::kprintln!("[SCHED] REAP_IDLE first: slot={}", i);
                 }
             }
         }

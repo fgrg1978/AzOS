@@ -11,7 +11,7 @@
 //! the kernel's side of the pass: the TPM, the clock, the ring, the
 //! producers' tallies, the console, and the orderly power-off's last seal.
 
-use azos_drv_sys::{kerr, kprintln, timebase};
+use azos_records::{kerr, kprintln};
 use azos_seclog::ack::Page;
 use azos_seclog::chain::Sealer;
 use azos_seclog::pass::{Config, Note, Pass};
@@ -79,7 +79,7 @@ impl core::fmt::Display for HexHash<'_> {
 fn publish(k: u16, payload: &[u8]) -> u64 {
     let Some(w) = azos_records::writer(azos_records::SOURCE_SECURITY) else { return 0 };
     let h = azos_records::Head {
-        ts: timebase::now(),
+        ts: azos_time::now(),
         clock: azos_records::CLOCK_TIMEBASE,
         kind: k,
         len: payload.len() as u16,
@@ -95,7 +95,7 @@ struct KHw(&'static Hw, Option<u64>);
 
 impl KHw {
     fn in_time(&self) -> bool {
-        self.1.is_none_or(|end| timebase::now() < end)
+        self.1.is_none_or(|end| azos_time::now() < end)
     }
 }
 
@@ -115,7 +115,7 @@ struct KHost;
 
 impl azos_seclog::pass::Host for KHost {
     fn now(&self) -> u64 {
-        timebase::now()
+        azos_time::now()
     }
     fn tally(&self) -> ([u32; CLASSES], [u32; CLASSES], [(u32, u32); azos_seclog::Held::SUBJECTS]) {
         azos_decision::security_tally()
@@ -147,7 +147,7 @@ impl azos_seclog::pass::Host for KHost {
 }
 
 const CONFIG: Config = Config {
-    hz: timebase::TIMER_FREQ,
+    hz: azos_time::TIMER_FREQ,
     seal_s: azos_limits::SEC_LOG_SEAL_S as u64,
     urgent_s: azos_limits::SEC_LOG_SEAL_URGENT_S as u64,
     urgent_per_day: azos_limits::SEC_LOG_URGENT_PER_DAY as u32,
@@ -171,7 +171,7 @@ fn nonce() -> u64 {
     // An unseeded pool leaves the nonce to the clock: unique, not secret,
     // which is all a boot's identity needs.
     if !azos_crypto::entropy::fill(&mut b) {
-        b = (timebase::now() ^ 0x9e37_79b9_7f4a_7c15).to_le_bytes();
+        b = (azos_time::now() ^ 0x9e37_79b9_7f4a_7c15).to_le_bytes();
     }
     u64::from_le_bytes(b)
 }
@@ -218,13 +218,13 @@ fn seclog_task(_: usize) {
     if hw.is_none() {
         kprintln!("[SECLOG] forward-only because: {}", reason.name());
     }
-    *STATE.lock() = Some(Pass::new(Sealer::new(backend, anchor, nonce), flags & FLAG_UNDELETABLE, timebase::now()));
+    *STATE.lock() = Some(Pass::new(Sealer::new(backend, anchor, nonce), flags & FLAG_UNDELETABLE, azos_time::now()));
     loop {
         if let Some(st) = STATE.lock().as_mut() {
             run(st, false, None);
         }
-        let end = timebase::now() + timebase::TIMER_FREQ;
-        while timebase::now() < end {
+        let end = azos_time::now() + azos_time::TIMER_FREQ;
+        while azos_time::now() < end {
             azos_sched::task_block(azos_sched::WaitReason::Timer(end));
         }
     }
@@ -247,25 +247,25 @@ pub(crate) fn seal_at_power_off() {
     if !azos_records::SECURITY || CRITICAL.load(Ordering::Relaxed) {
         return;
     }
-    let ms = |n: u64| n * timebase::TIMER_FREQ / 1000;
-    let start = timebase::now();
+    let ms = |n: u64| n * azos_time::TIMER_FREQ / 1000;
+    let start = azos_time::now();
     let budget_end = start + ms(azos_limits::POWER_OFF_STEP_TIMEOUT_MS as u64);
     // A pass in progress holds the state: wait for it within the budget.
     let mut g = loop {
         if let Some(g) = STATE.try_lock() {
             break g;
         }
-        if timebase::now() >= budget_end {
+        if azos_time::now() >= budget_end {
             kerr!("[SECLOG] the sealer was busy past the power-off step's budget: no last seal");
             return;
         }
-        azos_sched::task_block(azos_sched::WaitReason::Timer(timebase::now() + ms(1)));
+        azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + ms(1)));
     };
     let Some(st) = g.as_mut() else { return };
     // Each TPM command starts within the step's budget (the driver bounds
     // each one by its own timeout).
     let seq = run(st, true, Some(budget_end));
-    let alive = timebase::now().wrapping_sub(st.sink_alive_at()) <= ms(2 * azos_limits::LOGD_POLL_MS as u64);
+    let alive = azos_time::now().wrapping_sub(st.sink_alive_at()) <= ms(2 * azos_limits::LOGD_POLL_MS as u64);
     drop(g);
     let (Some(seq), Some(page)) = (seq, SINK.get()) else { return };
     if !alive {
@@ -273,8 +273,8 @@ pub(crate) fn seal_at_power_off() {
         return;
     }
     let end = budget_end.min(start + ms(2 * azos_limits::LOGD_POLL_MS as u64));
-    while page.next.load(Ordering::Acquire) <= seq && timebase::now() < end {
-        let at = (timebase::now() + ms(10)).min(end);
+    while page.next.load(Ordering::Acquire) <= seq && azos_time::now() < end {
+        let at = (azos_time::now() + ms(10)).min(end);
         azos_sched::task_block(azos_sched::WaitReason::Timer(at));
     }
     if page.next.load(Ordering::Acquire) <= seq {

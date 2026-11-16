@@ -52,7 +52,7 @@
 //! on the ring's consumer flag before it sleeps there
 //! (`SpscRing::consumer_sleep`) and withdraws it when the wait returns. The
 //! first push after the announcement says so ([`Pushed::Wake`]); the driver
-//! then nudges the console wait (`azos_drv_sys::uart::rx_nudge`) and wakes
+//! then nudges the console wait (`azos_console::uart::rx_nudge`) and wakes
 //! the parked reader like it does for a console byte. A push while the server
 //! is awake owes nothing, so an idle terminal is not woken by a timer.
 

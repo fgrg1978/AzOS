@@ -88,5 +88,5 @@ azos_limits   = { package = "azos_limits_drivers", path = "../../core/limits/dri
 azos_devif    = { workspace = true }
 azos_drv_api  = { workspace = true }
 azos_drv_base = { workspace = true }
-azos_drv_sys  = { workspace = true }
+azos_records = { workspace = true }
 azos_hwbus    = { workspace = true }

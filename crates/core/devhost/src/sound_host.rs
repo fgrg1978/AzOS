@@ -190,11 +190,11 @@ fn call_requester(server: u32, call: u64) -> Option<u32> {
 /// Tell the person a microphone is live. The console is the indicator every
 /// build has.
 fn indicator_on(tid: u32) {
-    azos_drv_sys::kwarn!("[AUDIO] microphone LIVE: capture stream opened by tid {}", tid);
+    azos_records::kwarn!("[AUDIO] microphone LIVE: capture stream opened by tid {}", tid);
 }
 
 fn indicator_off(tid: u32) {
-    azos_drv_sys::kwarn!("[AUDIO] microphone off: capture stream of tid {} ended", tid);
+    azos_records::kwarn!("[AUDIO] microphone off: capture stream of tid {} ended", tid);
 }
 
 /// Whether the indicator can be shown: always, the console being the channel.

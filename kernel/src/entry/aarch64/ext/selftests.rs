@@ -8,7 +8,7 @@
 //! and TCR are as built (every boot).
 
 use core::sync::atomic::Ordering as AOrdering;
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 #[cfg(feature = "boot-selftests")]
 use azos_arch::{timer as arch_timer, Cpu, ARCH};
 #[cfg(feature = "boot-selftests")]
@@ -45,7 +45,7 @@ fn interrupt_selftests() {
     if selftest_x0 == crate::entry::aarch64::SELFTEST_SVC_REPLY {
         kprintln!("[TRAP] svc #0 self-test: PASS (returned, x0={:#x})", selftest_x0);
     } else {
-        azos_drv_sys::kerr!("[TRAP] FAILED: svc #0 self-test — expected x0={:#x}, got {:#x}",
+        azos_records::kerr!("[TRAP] FAILED: svc #0 self-test — expected x0={:#x}, got {:#x}",
             crate::entry::aarch64::SELFTEST_SVC_REPLY, selftest_x0);
     }
 
@@ -92,10 +92,10 @@ fn interrupt_selftests() {
     // re-arm-after-EOI storm (2x too fast — see `handle_irq`'s own
     // comment on ordering) still falls outside it.
     if ticks_after < target {
-        azos_drv_sys::kerr!("[TIMER] FAILED: only {} of {} ticks arrived in {} ms (expected ~{} ms)",
+        azos_records::kerr!("[TIMER] FAILED: only {} of {} ticks arrived in {} ms (expected ~{} ms)",
             ticks_after - ticks_before, TICK_TARGET, elapsed_ms, EXPECTED_MS);
     } else if elapsed_ms < EXPECTED_MS / 4 || elapsed_ms > EXPECTED_MS * 4 {
-        azos_drv_sys::kerr!("[TIMER] FAILED: {} ticks arrived in {} ms, expected ~{} ms \
+        azos_records::kerr!("[TIMER] FAILED: {} ticks arrived in {} ms, expected ~{} ms \
                    (period computed wrong, or re-arming too fast/slow)",
             ticks_after - ticks_before, elapsed_ms, EXPECTED_MS);
     } else {
@@ -113,7 +113,7 @@ fn interrupt_selftests() {
     if v8_lo == pattern && v8_hi == pattern {
         kprintln!("[TRAP] FP/SIMD survives interrupt: PASS (v8=[{:#x},{:#x}])", v8_hi, v8_lo);
     } else {
-        azos_drv_sys::kerr!("[TRAP] FAILED: FP/SIMD did not survive interrupt — v8=[{:#x},{:#x}], \
+        azos_records::kerr!("[TRAP] FAILED: FP/SIMD did not survive interrupt — v8=[{:#x},{:#x}], \
                    expected [{:#x},{:#x}]", v8_hi, v8_lo, pattern, pattern);
     }
 
@@ -122,12 +122,12 @@ fn interrupt_selftests() {
     if probed && took_own_stack {
         kprintln!("[AARCH64-IRQSTACK] hart 0 handles interrupts on its own stack");
     } else if probed {
-        azos_drv_sys::kerr!("[AARCH64-IRQSTACK] FAILED: hart 0 handled an interrupt off its own IRQ stack");
+        azos_records::kerr!("[AARCH64-IRQSTACK] FAILED: hart 0 handled an interrupt off its own IRQ stack");
     } else {
-        azos_drv_sys::kerr!("[AARCH64-IRQSTACK] FAILED: no interrupt was observed to probe");
+        azos_records::kerr!("[AARCH64-IRQSTACK] FAILED: no interrupt was observed to probe");
     }
     if !crate::aarch64_irq_stack_intact() {
-        azos_drv_sys::kerr!("[AARCH64-IRQSTACK] FAILED: hart 0's IRQ-stack magic word was \
+        azos_records::kerr!("[AARCH64-IRQSTACK] FAILED: hart 0's IRQ-stack magic word was \
                    overwritten (overflow)");
     }
 }
@@ -159,13 +159,13 @@ fn translation_readbacks() {
     // the input range this build's granule walks in three levels.
     let want_tsz = azos_arch::mmu::GRANULE.tsz();
     if t0sz != want_tsz || t1sz != want_tsz {
-        azos_drv_sys::kerr!("[AARCH64-TTBR1] FAILED: expected T0SZ=T1SZ={} ({}-bit \
+        azos_records::kerr!("[AARCH64-TTBR1] FAILED: expected T0SZ=T1SZ={} ({}-bit \
                    halves), read T0SZ={} T1SZ={}", want_tsz, 64 - want_tsz, t0sz, t1sz);
     } else if ttbr1_boot == 0 {
-        azos_drv_sys::kerr!("[AARCH64-TTBR1] FAILED: TTBR1_EL1 read back 0 — \
+        azos_records::kerr!("[AARCH64-TTBR1] FAILED: TTBR1_EL1 read back 0 — \
                    enable_ttbr1_alias did not run or did not publish it");
     } else if !canary_match {
-        azos_drv_sys::kerr!("[AARCH64-TTBR1] FAILED: alias read mismatch — low={:#x} \
+        azos_records::kerr!("[AARCH64-TTBR1] FAILED: alias read mismatch — low={:#x} \
                    high={:#x}, expected both == {:#x}",
             canary_low, canary_high, crate::entry::aarch64::TTBR1_ALIAS_CANARY);
     } else if ttbr1_now as usize & !0xFFF != azos_mm::vmm::kernel_pagetable() {
@@ -176,7 +176,7 @@ fn translation_readbacks() {
         // none of those permissions — the exact silent hole this
         // migration exists to close, and the shape an earlier attempt
         // shipped before the guard-page probe caught it.
-        azos_drv_sys::kerr!("[AARCH64-TTBR1] FAILED: TTBR1_EL1 is not the kernel page table — \
+        azos_records::kerr!("[AARCH64-TTBR1] FAILED: TTBR1_EL1 is not the kernel page table — \
                    kernel PT {:#x}, TTBR1 {:#x} (boot alias was {:#x})",
                   azos_mm::vmm::kernel_pagetable(), ttbr1_now, ttbr1_boot);
     } else {
@@ -233,11 +233,11 @@ fn translation_readbacks() {
     let pa_range = mmfr0 & 0xF;
     let asid16 = (mmfr0 >> 4) & 0xF == 0b0010;
     if ips == 0 && pa_range != 0 {
-        azos_drv_sys::kerr!("[AARCH64-TCR] FAILED: IPS=0 but PARange={} — TCR_EL1 still describes \
+        azos_records::kerr!("[AARCH64-TCR] FAILED: IPS=0 but PARange={} — TCR_EL1 still describes \
                    32-bit physical addresses only", pa_range);
     }
     if as_bit == 0 && asid16 {
-        azos_drv_sys::kerr!("[AARCH64-TCR] FAILED: AS=0 on a CPU with 16-bit ASIDs — TCR_EL1 still \
+        azos_records::kerr!("[AARCH64-TCR] FAILED: AS=0 on a CPU with 16-bit ASIDs — TCR_EL1 still \
                    selects an 8-bit ASID");
     }
 }

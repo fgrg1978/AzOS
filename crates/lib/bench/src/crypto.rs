@@ -8,7 +8,7 @@
 //! hot loop.
 
 use crate::{BenchResult, report, best_of};
-use azos_drv_sys::wcet::read_cycles;
+use azos_wcet::read_cycles;
 use azos_crypto::{sha256, x25519, aes};
 use azos_crypto::noise::{CipherState, HandshakeState, Pattern};
 use azos_crypto::secure_channel::{

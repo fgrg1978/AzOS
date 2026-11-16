@@ -36,8 +36,8 @@
 //! `BOARD_QEMU`.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use azos_drv_sys::kprintln;
-use azos_drv_sys::uart;
+use azos_records::kprintln;
+use azos_console::uart;
 use azos_fs::pstore::{self as fmt, Record};
 
 /// Region size in bytes; 0 = off.
@@ -88,13 +88,13 @@ pub fn reserve(mem_start: usize, mem_size: usize, image: (usize, usize), dtb: Op
     }
     let base = end.saturating_sub(SIZE) & !(PAGE - 1);
     if base < mem_start || (base < image.1 && image.0 < end) {
-        azos_drv_sys::kwarn!("[PSTORE] off: region {:#x} would overlap the kernel image ({:#x} - {:#x})",
+        azos_records::kwarn!("[PSTORE] off: region {:#x} would overlap the kernel image ({:#x} - {:#x})",
             base, image.0, image.1);
         return;
     }
     if let Some((ds, de)) = dtb {
         if ds < end && base < de {
-            azos_drv_sys::kwarn!("[PSTORE] off: region {:#x}-{:#x} overlaps the DTB {:#x}-{:#x}",
+            azos_records::kwarn!("[PSTORE] off: region {:#x}-{:#x} overlaps the DTB {:#x}-{:#x}",
                 base, end, ds, de);
             return;
         }
@@ -106,7 +106,7 @@ pub fn reserve(mem_start: usize, mem_size: usize, image: (usize, usize), dtb: Op
     } else if azos_mm::pmm::range_is_free(base, SIZE) {
         azos_mm::pmm::reserve_range(base, SIZE);
     } else {
-        azos_drv_sys::kwarn!("[PSTORE] off: region {:#x}-{:#x} is not free in the page allocator",
+        azos_records::kwarn!("[PSTORE] off: region {:#x}-{:#x} is not free in the page allocator",
             base, end);
         return;
     }
@@ -181,10 +181,10 @@ pub fn panic_record(entry: &[u8]) -> bool {
         return false;
     }
     // A contained panic on another hart may be inside the region right now.
-    let start = azos_drv_sys::timebase::now();
-    let limit = BUSY_WAIT_MS * (azos_drv_sys::timebase::freq() / 1000);
+    let start = azos_time::now();
+    let limit = BUSY_WAIT_MS * (azos_time::freq() / 1000);
     while CONTAINED_BUSY.load(Ordering::SeqCst)
-        && azos_drv_sys::timebase::now().wrapping_sub(start) < limit
+        && azos_time::now().wrapping_sub(start) < limit
     {
         core::hint::spin_loop();
     }
@@ -228,7 +228,7 @@ pub fn contained_record(entry: &[u8]) -> bool {
         return false;
     }
     let Some(r) = (unsafe { region() }) else {
-        azos_drv_sys::kconsoleln!("[PANIC] pstore not armed yet — no RAM record");
+        azos_records::kconsoleln!("[PANIC] pstore not armed yet — no RAM record");
         return false;
     };
     let n = contained_section(|| {
@@ -244,11 +244,11 @@ pub fn contained_record(entry: &[u8]) -> bool {
     });
     match n {
         Some(n) => {
-            azos_drv_sys::kconsoleln!("[PANIC] pstore record written (contained): {} bytes", n);
+            azos_records::kconsoleln!("[PANIC] pstore record written (contained): {} bytes", n);
             true
         }
         None => {
-            azos_drv_sys::kconsoleln!("[PANIC] pstore holds an earlier record — contained record not stored in RAM");
+            azos_records::kconsoleln!("[PANIC] pstore holds an earlier record — contained record not stored in RAM");
             false
         }
     }
@@ -271,7 +271,7 @@ pub fn contained_record_persisted() {
         true
     });
     if cleared {
-        azos_drv_sys::kwarn!("[PANIC] pstore record cleared (CRASH.LOG has the entry); region free");
+        azos_records::kwarn!("[PANIC] pstore record cleared (CRASH.LOG has the entry); region free");
     }
 }
 
@@ -320,7 +320,7 @@ pub fn recover() {
         }
         Record::Rejected(_) => {
             FOUND.store(2, Ordering::Release);
-            azos_drv_sys::kwarn!("[PSTORE] record REJECTED: {}", text);
+            azos_records::kwarn!("[PSTORE] record REJECTED: {}", text);
         }
     }
     let mut fds = azos_fs::ScratchFds::new();
@@ -328,15 +328,15 @@ pub fn recover() {
     let written = out.write == azos_fs::WriteResult::Written;
     match (rec, written) {
         (Record::Valid(_), true) => {
-            azos_drv_sys::kwarn!("[PSTORE] recovered previous panic into /fat/CRASH.LOG: {}", text);
+            azos_records::kwarn!("[PSTORE] recovered previous panic into /fat/CRASH.LOG: {}", text);
         }
         (Record::Valid(_), false) => {
             // Kept for the next boot: the RAM copy is the only one.
-            azos_drv_sys::kerr!("[PSTORE] /fat/CRASH.LOG write failed ({:?}); record kept in RAM", out.write);
+            azos_records::kerr!("[PSTORE] /fat/CRASH.LOG write failed ({:?}); record kept in RAM", out.write);
             return;
         }
-        (_, true) => azos_drv_sys::kwarn!("[PSTORE] discarded; noted in /fat/CRASH.LOG"),
-        (_, false) => azos_drv_sys::kerr!("[PSTORE] discarded; /fat/CRASH.LOG note failed ({:?})", out.write),
+        (_, true) => azos_records::kwarn!("[PSTORE] discarded; noted in /fat/CRASH.LOG"),
+        (_, false) => azos_records::kerr!("[PSTORE] discarded; /fat/CRASH.LOG note failed ({:?})", out.write),
     }
     fmt::clear(r);
     make_durable(r);

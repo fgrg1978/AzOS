@@ -6,7 +6,7 @@
 //! FAT32 benches require disk.img setup and are deferred.
 
 use crate::{BenchResult, report, best_of};
-use azos_drv_sys::wcet::read_cycles;
+use azos_wcet::read_cycles;
 use azos_fs::{ScratchFds, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
 
 const BENCH_FILE: &[u8] = b"/tmp/_bench_scratch";

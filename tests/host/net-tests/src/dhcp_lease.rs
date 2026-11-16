@@ -110,7 +110,7 @@ fn bind(extra: &[u8]) -> u64 {
     opts.extend_from_slice(extra);
     opts.push(0xFF);
     assert!(dhcp::dhcp_handle_ack(&server_reply(xid, &opts)), "precondition: bound");
-    azos_drv_sys::timebase::now()
+    azos_time::now()
 }
 
 fn secs(code: u8, s: u32) -> Vec<u8> {
@@ -174,7 +174,7 @@ fn at_t1_the_lease_is_renewed_with_its_server_by_unicast() {
     assert!(dhcp::dhcp_state() == dhcp::DhcpState::Bound, "renewed");
     assert_eq!(netcfg::last().map(|c| c.0), Some(OFFERED));
     // The ACK was taken inside the last poll, which then moved the clock on.
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     let d = dhcp::lease_deadline().expect("a lease");
     assert!((now + 50 * TICKS_PER_S).abs_diff(d) <= inbound::TICKS_PER_POLL,
         "the new T1 counts from the renewal");
@@ -192,7 +192,7 @@ fn an_unanswered_renewal_retries_then_rebinds_by_broadcast_with_any_server() {
     at(t + 500 * TICKS_PER_S);
     dhcp::dhcp_maintain(nop);
     assert!(dhcp::dhcp_state() == dhcp::DhcpState::Renewing);
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     let t2 = t + 875 * TICKS_PER_S;
     assert_eq!(dhcp::lease_deadline(), Some(now + (t2 - now) / 2), "half the time left to T2");
 

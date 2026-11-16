@@ -150,7 +150,7 @@ fn new_xid() -> u32 {
 /// 2^32.  This raises the cost of blind forgery, it does not make it
 /// infeasible.  [`new_xid`] takes the pool instead whenever one is seeded.
 fn counter_xid() -> u32 {
-    let cycles = azos_drv_sys::wcet::read_cycles();
+    let cycles = azos_wcet::read_cycles();
     let mtime  = azos_time::now();
     let seq    = XID_SEQ.fetch_add(1, Ordering::Relaxed);
 
@@ -360,7 +360,7 @@ pub fn dhcp_discover() {
     // Send broadcast: src 0.0.0.0:68 → dst 255.255.255.255:67
     send_broadcast(&mac, &[0; 4], &msg);
     set_dhcp_state(DhcpState::Discovering);
-    azos_drv_sys::kprintln!("[DHCP] DISCOVER sent");
+    azos_records::kprintln!("[DHCP] DISCOVER sent");
 }
 
 /// Broadcast `msg` from `src_ip`:68 to 255.255.255.255:67, as a raw frame:
@@ -567,12 +567,12 @@ pub fn dhcp_handle_offer(data: &[u8]) -> Option<([u8; 4], [u8; 4])> {
     // is nothing to bind the later ACK to, so accepting the OFFER would leave
     // the exchange hijackable — reject instead.
     if !info.has_server_id {
-        azos_drv_sys::kwarn!("[DHCP] OFFER rejected: no server identifier (opt 54)");
+        azos_records::kwarn!("[DHCP] OFFER rejected: no server identifier (opt 54)");
         return None;
     }
     // Bind this exchange to the offering server; the ACK must match.
     set_server_id(&info.server_id);
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[DHCP] OFFER: {}.{}.{}.{} from server {}.{}.{}.{}",
         info.offered_ip[0], info.offered_ip[1], info.offered_ip[2], info.offered_ip[3],
         info.server_id[0], info.server_id[1], info.server_id[2], info.server_id[3],
@@ -609,7 +609,7 @@ pub fn dhcp_request(offered_ip: [u8; 4], server_ip: [u8; 4]) {
     // Send broadcast (still using 0.0.0.0 as src until ACK)
     send_broadcast(&mac, &[0; 4], &msg);
     set_dhcp_state(DhcpState::Requesting);
-    azos_drv_sys::kprintln!("[DHCP] REQUEST sent");
+    azos_records::kprintln!("[DHCP] REQUEST sent");
 }
 
 /// Handle a DHCP ACK: apply the IP configuration.  Returns true on success.
@@ -630,12 +630,12 @@ pub fn dhcp_handle_ack(data: &[u8]) -> bool {
         Some(id) => id,
         None if get_dhcp_state() == DhcpState::Rebinding && info.has_server_id => info.server_id,
         None => {
-            azos_drv_sys::kwarn!("[DHCP] ACK rejected: no accepted OFFER to match");
+            azos_records::kwarn!("[DHCP] ACK rejected: no accepted OFFER to match");
             return false;
         }
     };
     if !info.has_server_id || info.server_id != bound {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[DHCP] ACK rejected: server id {}.{}.{}.{} != accepted {}.{}.{}.{}",
             info.server_id[0], info.server_id[1], info.server_id[2], info.server_id[3],
             bound[0], bound[1], bound[2], bound[3],
@@ -647,7 +647,7 @@ pub fn dhcp_handle_ack(data: &[u8]) -> bool {
     // F05: Apply DNS server from DHCP lease
     if info.dns != [0, 0, 0, 0] {
         crate::dns::set_dns_server(info.dns);
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[DHCP] DNS server: {}.{}.{}.{}",
             info.dns[0], info.dns[1], info.dns[2], info.dns[3],
         );
@@ -657,7 +657,7 @@ pub fn dhcp_handle_ack(data: &[u8]) -> bool {
     // none takes back the one a previous lease named.
     crate::ntp::set_leased_server((info.ntp != [0, 0, 0, 0]).then_some(info.ntp));
     if info.ntp != [0, 0, 0, 0] {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[DHCP] NTP server: {}.{}.{}.{}",
             info.ntp[0], info.ntp[1], info.ntp[2], info.ntp[3],
         );
@@ -665,7 +665,7 @@ pub fn dhcp_handle_ack(data: &[u8]) -> bool {
     let lease = Lease::from_ack(&info, azos_time::now());
     *LEASE.lock() = Some(lease);
     set_dhcp_state(DhcpState::Bound);
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[DHCP] ACK: bound to {}.{}.{}.{}  mask {}.{}.{}.{}  gw {}.{}.{}.{}",
         info.offered_ip[0], info.offered_ip[1], info.offered_ip[2], info.offered_ip[3],
         info.subnet[0], info.subnet[1], info.subnet[2], info.subnet[3],
@@ -673,8 +673,8 @@ pub fn dhcp_handle_ack(data: &[u8]) -> bool {
     );
     match lease.secs {
         Some((l, t1, t2)) =>
-            azos_drv_sys::kprintln!("[DHCP] lease {} s: renew at {} s, rebind at {} s", l, t1, t2),
-        None => azos_drv_sys::kprintln!("[DHCP] lease without end: never renewed"),
+            azos_records::kprintln!("[DHCP] lease {} s: renew at {} s, rebind at {} s", l, t1, t2),
+        None => azos_records::kprintln!("[DHCP] lease without end: never renewed"),
     }
     true
 }
@@ -769,7 +769,7 @@ fn lease_exchange(l: &Lease, rebinding: bool, yield_fn: fn()) -> Reply {
     } else {
         let _ = udp::sendto(sock, &l.server, DHCP_SERVER_PORT, &msg);
     }
-    azos_drv_sys::kprintln!("[DHCP] {} REQUEST sent", if rebinding { "REBINDING" } else { "RENEWING" });
+    azos_records::kprintln!("[DHCP] {} REQUEST sent", if rebinding { "REBINDING" } else { "RENEWING" });
 
     let mut buf = [0u8; super::ip::ETH_MTU];
     let (mut src_ip, mut src_port) = ([0u8; 4], 0u16);
@@ -795,7 +795,7 @@ fn lease_exchange(l: &Lease, rebinding: bool, yield_fn: fn()) -> Reply {
 fn lease_lost(l: &Lease, why: &str, yield_fn: fn()) {
     *LEASE.lock() = None;
     set_dhcp_state(DhcpState::Idle);
-    azos_drv_sys::kwarn!("[DHCP] lease of {}.{}.{}.{} {}: address dropped, discovering again",
+    azos_records::kwarn!("[DHCP] lease of {}.{}.{}.{} {}: address dropped, discovering again",
                          l.ip[0], l.ip[1], l.ip[2], l.ip[3], why);
     crate::net_set_ip([0; 4], l.mask, [0; 4]);
     let _ = dhcp_start(yield_fn);
@@ -841,7 +841,7 @@ pub fn dhcp_start(yield_fn: fn()) -> bool {
     // Bind to port 68 (DHCP client)
     let sock = udp::bind(DHCP_CLIENT_PORT);
     if sock < 0 {
-        azos_drv_sys::kerr!("[DHCP] ERROR: cannot bind port 68");
+        azos_records::kerr!("[DHCP] ERROR: cannot bind port 68");
         return false;
     }
 
@@ -873,7 +873,7 @@ pub fn dhcp_start(yield_fn: fn()) -> bool {
     }
 
     if !got_offer {
-        azos_drv_sys::kwarn!("[DHCP] TIMEOUT: no OFFER received");
+        azos_records::kwarn!("[DHCP] TIMEOUT: no OFFER received");
         udp::close(sock);
         end_transaction();
         return false;
@@ -901,11 +901,11 @@ pub fn dhcp_start(yield_fn: fn()) -> bool {
     end_transaction();
 
     if !got_ack {
-        azos_drv_sys::kwarn!("[DHCP] TIMEOUT: no ACK received");
+        azos_records::kwarn!("[DHCP] TIMEOUT: no ACK received");
         return false;
     }
 
-    azos_drv_sys::kprintln!("[DHCP] Configuration complete");
+    azos_records::kprintln!("[DHCP] Configuration complete");
     true
 }
 

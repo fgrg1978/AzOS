@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use azos_azmod::binding::SLOTS;
 use azos_azmod::ring0::{Kernel, Ring0};
 use azos_azmod::{Host, Refusal};
-use azos_drv_sys::{kprintln, kwarn};
+use azos_records::{kprintln, kwarn};
 use azos_drvkit::az::{grant, place, Grant};
 
 /// The ISA a module of this kernel is built for: its own images'.
@@ -41,7 +41,7 @@ pub(crate) fn init_pool() {
 }
 
 fn clock_ns() -> u64 {
-    use azos_drv_sys::timebase::{now, TIMER_FREQ};
+    use azos_time::{now, TIMER_FREQ};
     azos_abi::time::ticks_to_ns(now(), TIMER_FREQ)
 }
 

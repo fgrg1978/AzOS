@@ -287,7 +287,7 @@ pub fn is_armed() -> bool {
 /// arming itself visibly fails rather than silently doing nothing useful.
 pub fn flight_arm() -> bool {
     if estop_latched() {
-        azos_drv_sys::kwarn!("[FLIGHT] ARM refused — e-stop latch holds");
+        azos_records::kwarn!("[FLIGHT] ARM refused — e-stop latch holds");
         return false;
     }
     if flight_mode() != FlightMode::Disarmed {
@@ -298,7 +298,7 @@ pub fn flight_arm() -> bool {
     // Transition from Disarmed → Stabilize by default.
     ARMED.store(true, Ordering::Release);
     set_flight_mode(FlightMode::Stabilize);
-    azos_drv_sys::kprintln!("[FLIGHT] ARMED — Stabilize mode");
+    azos_records::kprintln!("[FLIGHT] ARMED — Stabilize mode");
     true
 }
 
@@ -306,7 +306,7 @@ pub fn flight_arm() -> bool {
 pub fn flight_disarm() {
     ARMED.store(false, Ordering::Release);
     set_flight_mode(FlightMode::Disarmed);
-    azos_drv_sys::kprintln!("[FLIGHT] DISARMED");
+    azos_records::kprintln!("[FLIGHT] DISARMED");
 }
 
 /// Get current flight mode.
@@ -644,22 +644,22 @@ pub fn rc_to_target(rc: &RcInput) -> FlightTarget {
 pub fn flight_info() {
     let mode = flight_mode();
     let armed = is_armed();
-    azos_drv_sys::kconsoleln!("[FLIGHT] Mode: {} | Armed: {}", mode.name(), armed);
+    azos_records::kconsoleln!("[FLIGHT] Mode: {} | Armed: {}", mode.name(), armed);
 
     let target_snap = CH_FLIGHT_TARGET.read();
     if target_snap.seq > 0 {
         let t = target_snap.val;
-        azos_drv_sys::kconsoleln!("[FLIGHT] Target: roll={} pitch={} yaw_rate={} thr={}",
+        azos_records::kconsoleln!("[FLIGHT] Target: roll={} pitch={} yaw_rate={} thr={}",
             t.roll_cdeg, t.pitch_cdeg, t.yaw_rate_mdps, t.throttle);
     }
 
     let rc_snap = CH_RC_INPUT.read();
     if rc_snap.seq > 0 {
         let rc = rc_snap.val;
-        azos_drv_sys::kconsoleln!("[FLIGHT] RC: ch1={} ch2={} ch3={} ch4={} rssi={} fs={}",
+        azos_records::kconsoleln!("[FLIGHT] RC: ch1={} ch2={} ch3={} ch4={} rssi={} fs={}",
             rc.channels[0], rc.channels[1], rc.channels[2], rc.channels[3],
             rc.rssi, rc.failsafe);
     } else {
-        azos_drv_sys::kconsoleln!("[FLIGHT] RC: no data");
+        azos_records::kconsoleln!("[FLIGHT] RC: no data");
     }
 }

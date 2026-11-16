@@ -43,7 +43,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use azos_arch::cpu::ucode::{self, Choice};
 use azos_arch::firmware::platform::platform;
 use azos_decision::{Rule, Verdict};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_sync::SpinLock;
 
 /// Is the loader built in?
@@ -104,7 +104,7 @@ const IDENTITY_LIMIT: u64 = 1 << 32;
 fn find_image() -> Option<(u64, &'static [u8])> {
     platform().modules().iter().find_map(|&(pa, len)| {
         if pa.checked_add(len).is_none_or(|e| e > IDENTITY_LIMIT) {
-            azos_drv_sys::kwarn!("[UCODE] module at {:#x} ({} bytes) is above 4 GiB: not read", pa, len);
+            azos_records::kwarn!("[UCODE] module at {:#x} ({} bytes) is above 4 GiB: not read", pa, len);
             return None;
         }
         // SAFETY: a module the loader reported, in RAM below 4 GiB, which
@@ -150,7 +150,7 @@ pub(crate) fn boot_cpu() {
         }
     }
     let Some(payload) = verified(image) else {
-        azos_drv_sys::kwarn!("[UCODE] REFUSED: the image at {:#x} ({} bytes) does not verify against the update key{}",
+        azos_records::kwarn!("[UCODE] REFUSED: the image at {:#x} ({} bytes) does not verify against the update key{}",
             pa, image.len(),
             if azos_ota::SECURE_BOOT_PUBKEY.iter().all(|&b| b == 0) { " (none is installed)" } else { "" });
         record(Verdict::Refuse, 0, Outcome::BadSignature, 0, 0);
@@ -168,7 +168,7 @@ pub(crate) fn boot_cpu() {
               payload.len(), cpu.vendor.name(), cpu.sig, cpu.pf, cpu.rev);
     match ucode::select(payload, &cpu) {
         Err(e) => {
-            azos_drv_sys::kwarn!("[UCODE] REFUSED: {}", e.label());
+            azos_records::kwarn!("[UCODE] REFUSED: {}", e.label());
             record(Verdict::Refuse, 0, Outcome::Malformed, cpu.rev, cpu.rev);
         }
         Ok(Choice::None) => {
@@ -194,7 +194,7 @@ pub(crate) fn boot_cpu() {
                 KEPT_SIG.store(cpu.sig, Ordering::Relaxed);
                 KEPT_PF.store(cpu.pf, Ordering::Relaxed);
             } else {
-                azos_drv_sys::kwarn!("[UCODE] patch revision {:#x} written, not taken: revision {:#x} -> {:#x}",
+                azos_records::kwarn!("[UCODE] patch revision {:#x} written, not taken: revision {:#x} -> {:#x}",
                                      p.rev, cpu.rev, after);
                 record(Verdict::Refuse, 0, Outcome::NotTaken, cpu.rev, after);
             }
@@ -215,7 +215,7 @@ pub(crate) fn recheck_against_set() {
         c.copy_from_slice(&w.load(Ordering::Relaxed).to_le_bytes());
     }
     if azos_crypto::sig::TrustedKeys::key_by_id(&azos_ota::trusted_keys(), &id).is_none() {
-        azos_drv_sys::kwarn!("[UCODE] the applied image was signed by a key the update key set no longer trusts");
+        azos_records::kwarn!("[UCODE] the applied image was signed by a key the update key set no longer trusts");
         record(Verdict::Refuse, 0, Outcome::BadSignature, 0, 0);
     }
 }
@@ -245,7 +245,7 @@ pub(crate) fn this_cpu(cpu: usize) {
         return;
     }
     if me.sig != KEPT_SIG.load(Ordering::Relaxed) || me.pf != KEPT_PF.load(Ordering::Relaxed) {
-        azos_drv_sys::kwarn!("[UCODE] CPU {}: signature {:#x} flags {:#x} differ from the boot CPU's: revision {:#x} stays",
+        azos_records::kwarn!("[UCODE] CPU {}: signature {:#x} flags {:#x} differ from the boot CPU's: revision {:#x} stays",
                              cpu, me.sig, me.pf, me.rev);
         record(Verdict::Refuse, cpu, Outcome::OtherCpu, me.rev, me.rev);
         return;
@@ -258,7 +258,7 @@ pub(crate) fn this_cpu(cpu: usize) {
     if after == want {
         record(Verdict::Admit, cpu, Outcome::Applied, me.rev, after);
     } else {
-        azos_drv_sys::kwarn!("[UCODE] CPU {}: patch revision {:#x} written, not taken: revision {:#x}", cpu, want, after);
+        azos_records::kwarn!("[UCODE] CPU {}: patch revision {:#x} written, not taken: revision {:#x}", cpu, want, after);
         record(Verdict::Refuse, cpu, Outcome::NotTaken, me.rev, after);
     }
 }

@@ -94,7 +94,7 @@ use crate::queue::{Claim, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, HW_TAG
 use azos_drv_api::block::{DeviceWait, StallClock, STALL_GAP_US, STALL_SAY_EVERY_US};
 use azos_drv_api::recovery::{Class, Recovery, Verdict};
 use azos_drvkit::Mmio;
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_drv_virtio::virtio::blk_proto::queue_of;
 use azos_drv_virtio::virtio::pci::msix_selftest::{kernel_bar, map_bars, MsiRoute, SelftestError};
 use crate::nvme_route::{self as route_math, qid_of, CpuVectors, MAXQ, VEC_ADMIN};
@@ -384,7 +384,7 @@ fn wr64(bar: usize, off: usize, val: u64) {
 }
 
 fn now() -> u64 {
-    azos_drv_sys::timebase::now()
+    azos_time::now()
 }
 
 /// Is a command in the controller whose budget is running (started, not yet
@@ -398,17 +398,17 @@ fn waiting_on_controller() -> bool {
 /// read.
 fn watch() -> u64 {
     let t = now();
-    let ticks = |us: u64| us * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000;
+    let ticks = |us: u64| us * azos_time::TIMER_FREQ / 1_000_000;
     if let Some(n) = STALL.look(t, ticks(STALL_GAP_US), ticks(STALL_SAY_EVERY_US), waiting_on_controller()) {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[NVME] guest did not run for {} ms: command budgets extended by that time ({} more since the last line)",
-            n.ticks * 1000 / azos_drv_sys::timebase::TIMER_FREQ, n.held);
+            n.ticks * 1000 / azos_time::TIMER_FREQ, n.held);
     }
     t
 }
 
 fn deadline_after_us(us: u64) -> u64 {
-    now().saturating_add(us.saturating_mul(azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000)
+    now().saturating_add(us.saturating_mul(azos_time::TIMER_FREQ) / 1_000_000)
 }
 
 // ---- Queue memory ----
@@ -507,7 +507,7 @@ fn free_pages() {
     // (or was never enabled) before this runs.
     unsafe {
         if (*(&raw mut MAPS)).unmap_all(DEV.dma) != 0 {
-            azos_drv_sys::kerr!("[NVME] a DMA mapping was not taken back: the controller's pages are not given back");
+            azos_records::kerr!("[NVME] a DMA mapping was not taken back: the controller's pages are not given back");
             return;
         }
         for i in 0..ALLOCATED_N {
@@ -581,13 +581,13 @@ impl Dev {
                     return Err(NvmeError::Admin(what));
                 }
                 if !e.is_success() {
-                    azos_drv_sys::kerr!("[NVME] admin {} failed: status {:#x}", what, e.status());
+                    azos_records::kerr!("[NVME] admin {} failed: status {:#x}", what, e.status());
                     return Err(NvmeError::Admin(what));
                 }
                 return Ok(e);
             }
             if now() >= deadline || rd32(self.bar, proto::REG_CSTS) & proto::CSTS_CFS != 0 {
-                azos_drv_sys::kerr!("[NVME] admin {} timed out", what);
+                azos_records::kerr!("[NVME] admin {} timed out", what);
                 return Err(NvmeError::Admin(what));
             }
             core::hint::spin_loop();
@@ -827,7 +827,7 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
     unsafe { core::ptr::copy_nonoverlapping(scratch_va as *const u8, id.as_mut_ptr(), PAGE) };
     let ns = proto::decode_namespace(&id);
     if ns.blocks == 0 || ns.lba_shift != 9 || ns.metadata_bytes != 0 {
-        azos_drv_sys::kerr!("[NVME] namespace 1: {} blocks of 2^{} B + {} B metadata: not driven",
+        azos_records::kerr!("[NVME] namespace 1: {} blocks of 2^{} B + {} B metadata: not driven",
             ns.blocks, ns.lba_shift, ns.metadata_bytes);
         return Err(NvmeError::Format);
     }
@@ -930,7 +930,7 @@ pub fn msi_irq(token: u32) -> Option<bool> {
 
 /// Timebase ticks of `ns` nanoseconds.
 fn ns_to_ticks(ns: u64) -> u64 {
-    let f = azos_drv_sys::timebase::TIMER_FREQ;
+    let f = azos_time::TIMER_FREQ;
     (ns / 1_000_000_000).saturating_mul(f).saturating_add((ns % 1_000_000_000) * f / 1_000_000_000)
 }
 
@@ -980,7 +980,7 @@ fn latch_dead(dev: &Dev, reason: &str, latched: bool) {
     }
     wr32(dev.bar, proto::REG_CC, 0);
     READY.store(false, Ordering::Release);
-    azos_drv_sys::kerr!("[NVME] Error: {} - controller reset, block I/O disabled", reason);
+    azos_records::kerr!("[NVME] Error: {} - controller reset, block I/O disabled", reason);
 }
 
 /// Commands in `late` (a slot bitmap, every one in the controller) ran out of
@@ -993,10 +993,10 @@ fn timed_out(dev: &Dev, late: u32, t: u64) {
     let sector = SLOT_LBA[first].load(Ordering::Relaxed);
     let budget = if SLOT_OP[first].load(Ordering::Relaxed) == OP_FLUSH { FLUSH_TIMEOUT_US } else { IO_TIMEOUT_US };
     let waited_ms = budget / 1000
-        + t.saturating_sub(SLOT_DEADLINE[first].load(Ordering::Relaxed)) * 1000 / azos_drv_sys::timebase::TIMER_FREQ;
+        + t.saturating_sub(SLOT_DEADLINE[first].load(Ordering::Relaxed)) * 1000 / azos_time::TIMER_FREQ;
     match RECOVERY.timed_out(sector, waited_ms) {
         Verdict::Reset => {
-            azos_drv_sys::kerr!("[NVME] command timeout at sector {}: resetting the controller", sector);
+            azos_records::kerr!("[NVME] command timeout at sector {}: resetting the controller", sector);
             // Disable: the controller stops its DMA on every queue once
             // `CSTS.RDY` drops (section 7.6.1).
             wr32(dev.bar, proto::REG_CC, 0);
@@ -1007,7 +1007,7 @@ fn timed_out(dev: &Dev, late: u32, t: u64) {
             } else {
                 wr32(dev.bar, proto::REG_CC, 0);
                 READY.store(false, Ordering::Release);
-                azos_drv_sys::kerr!("[NVME] Error: {} - block I/O disabled",
+                azos_records::kerr!("[NVME] Error: {} - block I/O disabled",
                     if stopped { "the reset controller did not come back" } else { "the controller did not confirm its reset" });
             }
             RECOVERY.reset_done(ok, sector, waited_ms);
@@ -1239,7 +1239,7 @@ fn hw_status(op: u8, st: u16, vwc: bool) -> HwStatus {
         ST_TIMEOUT => HwStatus::Timeout,
         ST_RESET => HwStatus::Reset,
         _ => {
-            azos_drv_sys::kerr!("[NVME] command failed: status type {} code {:#x}",
+            azos_records::kerr!("[NVME] command failed: status type {} code {:#x}",
                 proto::status_type(st), proto::status_code(st));
             HwStatus::Io
         }

@@ -35,5 +35,6 @@ azos_ina219        = { workspace = true }
 azos_drv_api       = { workspace = true }
 azos_drv_bus       = { workspace = true }
 azos_drv_gpio      = { workspace = true }
-azos_drv_sys       = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
 azos_limits        = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }

@@ -36,7 +36,7 @@ pub(crate) fn install() {
     azos_ipc::cap_seed::set_shm_inspect_minter(azos_ipc::kregion::seed_mint_any);
     let pages = azos_records::REGION_BYTES.div_ceil(azos_arch::PAGE_SIZE);
     let Some((obj, phys)) = memobj_create_kernel(pages, &MemSpec::contig(MemPerms::ReadOnly, false)) else {
-        azos_drv_sys::kwarn!("[KLOG] no memory for the record region ({} pages): the records stay in the early region", pages);
+        azos_records::kwarn!("[KLOG] no memory for the record region ({} pages): the records stay in the early region", pages);
         return;
     };
     let base = azos_mm::addr::phys_to_virt(phys) as *mut u8;
@@ -45,22 +45,22 @@ pub(crate) fn install() {
         // SAFETY: a fresh, zeroed, page-aligned, kernel-owned object that is
         // never freed; called once, on the boot hart, with interrupts masked,
         // before the other harts start.
-        unsafe { azos_records::attach(base, pages * azos_arch::PAGE_SIZE, azos_drv_sys::timebase::TIMER_FREQ) }
+        unsafe { azos_records::attach(base, pages * azos_arch::PAGE_SIZE, azos_time::TIMER_FREQ) }
     };
     let Some(h) = h else {
-        azos_drv_sys::kwarn!("[KLOG] the record region did not take over from the early one");
+        azos_records::kwarn!("[KLOG] the record region did not take over from the early one");
         return;
     };
     azos_ipc::kregion::publish(azos_ipc::kregion::Region::KlogRing, obj);
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[KLOG] record region {} KiB, granted as MemObj klog.ring: kernel log {} records ({} lost before the handover), decisions {} lost, telemetry {} records",
         pages * azos_arch::PAGE_SIZE / 1024, ring_entries(azos_records::SOURCE_KLOG), h.klog_lost, h.decisions_lost,
         ring_entries(azos_records::SOURCE_TELEMETRY)
     );
     // After the line above, which the read-back row looks for.
-    azos_drv_sys::klog::arm_stale_canary();
+    azos_console::klog::arm_stale_canary();
     if azos_records::SECURITY {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[KLOG] security ring {} records ({} lost before the handover)",
             ring_entries(azos_records::SOURCE_SECURITY), h.security_lost
         );
@@ -77,7 +77,7 @@ pub(crate) fn install() {
 /// declares in the chain. A page of its own: the region stays read-only.
 fn install_ack() {
     let Some((obj, phys)) = memobj_create_kernel(1, &MemSpec::contig(MemPerms::ReadWrite, false)) else {
-        azos_drv_sys::kwarn!("[KLOG] no memory for logd's page: the sink's losses go undeclared");
+        azos_records::kwarn!("[KLOG] no memory for logd's page: the sink's losses go undeclared");
         return;
     };
     // SAFETY: a fresh, zeroed, page-aligned kernel-owned page that is never
@@ -86,7 +86,7 @@ fn install_ack() {
     let page = unsafe { &*(azos_mm::addr::phys_to_virt(phys) as *const azos_seclog::ack::Page) };
     crate::boot::seclog::install_sink(page);
     azos_ipc::kregion::publish(azos_ipc::kregion::Region::KlogAck, obj);
-    azos_drv_sys::kprintln!("[KLOG] logd's page, granted as MemObj klog.ack");
+    azos_records::kprintln!("[KLOG] logd's page, granted as MemObj klog.ack");
 }
 
 /// The security ring's segment as an object of its own (`MemObj klog.sec`),
@@ -100,11 +100,11 @@ fn install_sec(region: u32) {
     let Some(obj) =
         azos_ipc::memobj::memobj_create_kernel_view(region, first, azos_records::SECURITY_SEGMENT_PAGES, MemPerms::ReadOnly)
     else {
-        azos_drv_sys::kwarn!("[KLOG] no object for the security ring alone: klog.sec is not granted");
+        azos_records::kwarn!("[KLOG] no object for the security ring alone: klog.sec is not granted");
         return;
     };
     azos_ipc::kregion::publish(azos_ipc::kregion::Region::KlogSec, obj);
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[KLOG] security ring alone, granted as MemObj klog.sec: {} KiB from {} KiB in",
         azos_records::SECURITY_SEGMENT_PAGES * azos_arch::PAGE_SIZE / 1024, azos_records::SECURITY_SEGMENT_AT / 1024
     );

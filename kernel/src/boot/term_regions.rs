@@ -54,7 +54,7 @@ pub(crate) fn install() {
 
 fn install_input_ring() {
     let Some((obj, base, _)) = region(azos_drv_input::events::RING_BYTES) else {
-        azos_drv_sys::kwarn!("[INPUT] no memory for the event ring: keys with no byte and the mouse are not delivered");
+        azos_records::kwarn!("[INPUT] no memory for the event ring: keys with no byte and the mouse are not delivered");
         return;
     };
     // With the input server, the focus word: a page of its own, which only the
@@ -65,7 +65,7 @@ fn install_input_ring() {
         match region(azos_drv_input::events::FOCUS_BYTES) {
             Some((fobj, fbase, _)) => Some((fobj, fbase as usize)),
             None => {
-                azos_drv_sys::kwarn!("[INPUT] no memory for the focus word: the console keeps the keyboard");
+                azos_records::kwarn!("[INPUT] no memory for the focus word: the console keeps the keyboard");
                 None
             }
         }
@@ -79,10 +79,10 @@ fn install_input_ring() {
     let fbase = focus.map_or(0, |(_, b)| b);
     if unsafe { azos_drv_input::events::install(base as usize, fbase, obj, azos_syscall::vdso_notify::notify_wake_kernel) } {
         azos_ipc::kregion::publish(azos_ipc::kregion::Region::InputEvents, obj);
-        azos_drv_sys::kprintln!("[INPUT] event ring {} slots, granted as MemObj input.events", azos_input_wire::event::RING_CAP);
+        azos_records::kprintln!("[INPUT] event ring {} slots, granted as MemObj input.events", azos_input_wire::event::RING_CAP);
         if let Some((fobj, _)) = focus {
             azos_ipc::kregion::publish(azos_ipc::kregion::Region::InputFocus, fobj);
-            azos_drv_sys::kprintln!("[INPUT] focus word, granted as MemObj input.focus");
+            azos_records::kprintln!("[INPUT] focus word, granted as MemObj input.focus");
         }
     }
 }
@@ -96,7 +96,7 @@ fn install_screen() {
         sb_cap: azos_limits::FB_CONSOLE_SCROLLBACK as u32,
     };
     let Some((obj, base, len)) = region(l.bytes()) else {
-        azos_drv_sys::kwarn!("[FB] no memory for the screen region: no selection or scrollback");
+        azos_records::kwarn!("[FB] no memory for the screen region: no selection or scrollback");
         return;
     };
     // SAFETY: a fresh, zeroed, kernel-owned region that is never freed; every
@@ -106,7 +106,7 @@ fn install_screen() {
     // Without a framebuffer there is no grid to publish: the region stays
     // formatted at 0x0, which the server reads as "no screen".
     let live = azos_fb::console::attach_screen(p);
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[FB] screen region {} KiB ({} lines of scrollback), granted as MemObj console.screen{}",
         len / 1024,
         l.sb_cap,

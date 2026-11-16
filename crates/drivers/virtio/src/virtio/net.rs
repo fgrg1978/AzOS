@@ -227,8 +227,8 @@ static STALL: StallClock = StallClock::new();
 
 /// The stall clock looks at the device now: the tick, and its credit.
 fn look() -> (u64, u64) {
-    let t = azos_drv_sys::timebase::now();
-    STALL.observe(t, STALL_GAP_US * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000);
+    let t = azos_time::now();
+    STALL.observe(t, STALL_GAP_US * azos_time::TIMER_FREQ / 1_000_000);
     (t, STALL.credit())
 }
 
@@ -505,7 +505,7 @@ pub fn init_at(base: usize) -> Result<(), ()> {
         net.dev   = dev;
         net.ready = true;
 
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[NET] VirtIO net: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
             net.mac[0], net.mac[1], net.mac[2],
             net.mac[3], net.mac[4], net.mac[5]
@@ -715,7 +715,7 @@ fn tx_reclaim(net: &mut NetState) -> Option<(u64, u64)> {
     let announced = held.saturating_sub(net.tx_pending as usize);
     net.watch.reclaimed(t, credit, freed, announced);
     TX_WATCHED.store(net.watch.running(), Ordering::Relaxed);
-    let budget = azos_limits::NET_TX_TIMEOUT_MS as u64 * azos_drv_sys::timebase::TIMER_FREQ / 1000;
+    let budget = azos_limits::NET_TX_TIMEOUT_MS as u64 * azos_time::TIMER_FREQ / 1000;
     net.watch.expired(&STALL, t, budget).then(|| (held as u64, net.watch.waited(t)))
 }
 
@@ -739,7 +739,7 @@ pub fn reap_tx() -> Option<u64> {
         return None;
     }
     net.watch.running().then(|| {
-        azos_drv_sys::timebase::now() + TX_LOOK_US * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000
+        azos_time::now() + TX_LOOK_US * azos_time::TIMER_FREQ / 1_000_000
     })
 }
 
@@ -1047,10 +1047,10 @@ const RESET_WAIT_US: u64 = 100_000;
 /// the ring are dropped. Called by `post` with `NET` not held.
 #[cold]
 fn tx_timed_out(held: u64, waited: u64) {
-    let ms = waited.saturating_mul(1000) / azos_drv_sys::timebase::TIMER_FREQ.max(1);
+    let ms = waited.saturating_mul(1000) / azos_time::TIMER_FREQ.max(1);
     match RECOVERY.timed_out(held, ms) {
         Verdict::Reset => {
-            azos_drv_sys::kerr!("[NET] virtio-net: {} frames sat {} ms in the transmit ring: resetting the device", held, ms);
+            azos_records::kerr!("[NET] virtio-net: {} frames sat {} ms in the transmit ring: resetting the device", held, ms);
             let ok = {
                 let mut net = NET.lock();
                 let ok = reset_locked(&mut net);
@@ -1060,15 +1060,15 @@ fn tx_timed_out(held: u64, waited: u64) {
                 ok
             };
             if ok {
-                azos_drv_sys::kprintln!("[NET] virtio-net: device reset and programmed again");
+                azos_records::kprintln!("[NET] virtio-net: device reset and programmed again");
             } else {
-                azos_drv_sys::kerr!("[NET] virtio-net: the reset did not bring the device back: the NIC is down until reboot");
+                azos_records::kerr!("[NET] virtio-net: the reset did not bring the device back: the NIC is down until reboot");
             }
             RECOVERY.reset_done(ok, held, ms);
         }
         Verdict::Latch => {
             stop_locked(&mut NET.lock());
-            azos_drv_sys::kerr!("[NET] virtio-net: transmit ring wedged again with its resets spent: the NIC is down until reboot");
+            azos_records::kerr!("[NET] virtio-net: transmit ring wedged again with its resets spent: the NIC is down until reboot");
         }
         Verdict::Handled => {}
     }
@@ -1076,9 +1076,9 @@ fn tx_timed_out(held: u64, waited: u64) {
 
 /// Spin until `cond` holds or `us` microseconds passed.
 fn wait_us(us: u64, mut cond: impl FnMut() -> bool) -> bool {
-    let end = azos_drv_sys::timebase::now().saturating_add(us * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000);
+    let end = azos_time::now().saturating_add(us * azos_time::TIMER_FREQ / 1_000_000);
     while !cond() {
-        if azos_drv_sys::timebase::now() >= end {
+        if azos_time::now() >= end {
             return cond();
         }
         core::hint::spin_loop();
@@ -1289,10 +1289,10 @@ pub fn mmio_irq(line: u32) -> bool {
 pub fn info() {
     let net = NET.lock();
     if !net.ready {
-        azos_drv_sys::kprintln!("[NET] VirtIO net: not initialized");
+        azos_records::kprintln!("[NET] VirtIO net: not initialized");
         return;
     }
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[NET] VirtIO net ready — MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         net.mac[0], net.mac[1], net.mac[2],
         net.mac[3], net.mac[4], net.mac[5]
@@ -1545,17 +1545,17 @@ where
     let mac = net.mac;
     drop(net);
     if irq {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[NET] virtio-net-pci {} mode=irq msix={} vectors={} tokens={},{},{} tx-irq={}",
             info.bdf, if msix_on { "y" } else { "n" }, NUM_VECTORS,
             MSI_TOKEN[0].load(Ordering::Relaxed), MSI_TOKEN[1].load(Ordering::Relaxed),
             MSI_TOKEN[2].load(Ordering::Relaxed),
             if TX_IRQ_ALWAYS { "always" } else { "ring-full" });
     } else {
-        azos_drv_sys::kprintln!("[NET] virtio-net-pci {} mode=poll (no MSI route on this machine)",
+        azos_records::kprintln!("[NET] virtio-net-pci {} mode=poll (no MSI route on this machine)",
             info.bdf);
     }
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[NET] VirtIO net: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     );
@@ -1575,5 +1575,5 @@ pub fn print_msi_counts(tag: &str) {
         return;
     }
     let c = msi_counts();
-    azos_drv_sys::kprintln!("[NET] msix counts ({}): config={} rx={} tx={}", tag, c[0], c[1], c[2]);
+    azos_records::kprintln!("[NET] msix counts ({}): config={} rx={} tx={}", tag, c[0], c[1], c[2]);
 }

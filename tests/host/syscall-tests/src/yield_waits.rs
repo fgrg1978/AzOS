@@ -18,7 +18,7 @@
 // reads a clock that never moved.
 
 use azos_drv_irqchip::clint::{get_time, set_time};
-use azos_drv_sys::timebase::TIMER_FREQ;
+use azos_time::TIMER_FREQ;
 use azos_sched::{BlockOutcome, WaitReason};
 
 const TICKS_PER_MS: u64 = TIMER_FREQ / 1000;

@@ -20,7 +20,7 @@ use core::fmt::Write;
 
 use azos_arch::HvImpl;
 use azos_arch_api::{HvStatus, Hypervisor};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_hv::admit::{admit, HostFacts, VirtRole};
 
 static HV: HvImpl = HvImpl;

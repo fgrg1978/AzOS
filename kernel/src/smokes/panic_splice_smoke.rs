@@ -40,8 +40,8 @@
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_records::kprintln;
+use azos_time::{now, TIMER_FREQ};
 
 /// The culprit's CPU.
 const CULPRIT_HART: i8 = 0;
@@ -109,7 +109,7 @@ fn flood_task(_: usize) {
         } else {
             let mut line = Line { buf: [0; 96], len: 0 };
             let _ = writeln!(line, "[FLOOD] {:06} ring-3 line, the quick brown fox jumps over the lazy dog", n);
-            azos_drv_sys::uart::console_write_ring3(&line.buf[..line.len]);
+            azos_console::uart::console_write_ring3(&line.buf[..line.len]);
         }
         n = n.wrapping_add(1);
         FLOODED.store(n, Ordering::Release);

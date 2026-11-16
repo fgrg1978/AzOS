@@ -122,7 +122,7 @@ fn set_timing(base: usize) {
 /// with either the JH7110 TRM's PHY table or empirical values found by
 /// probing real hardware.
 fn phy_init(base: usize) {
-    azos_drv_sys::kwarn!("[HDMI] WARNING: PHY calibration is unconfirmed placeholder data — expect no signal until this is fixed with real hardware/TRM values");
+    azos_records::kwarn!("[HDMI] WARNING: PHY calibration is unconfirmed placeholder data — expect no signal until this is fixed with real hardware/TRM values");
     reg_write(base, PHY_PRE_DIV_RATIO, 0);
     reg_write(base, PHY_FEEDBACK_DIV_RATIO_LOW, 0);
     reg_write(base, PHY_FEEDBACK_DIV_RATIO_HIGH, 0);
@@ -137,7 +137,7 @@ fn phy_init(base: usize) {
 /// Must run after `dc8200::init()` has already started producing a pixel
 /// stream at the matching timing.
 pub fn init(base: usize) {
-    azos_drv_sys::kprintln!("[HDMI] init: 640x480@60 (fixed, no EDID)");
+    azos_records::kprintln!("[HDMI] init: 640x480@60 (fixed, no EDID)");
     set_timing(base);
     phy_init(base);
     // Un-blank: clear VIDEO_BLACK once timing + PHY are (attempted to be)

@@ -286,7 +286,7 @@ impl super::foreign::ForeignServices for Kernel {
 /// defaults). A program that faults in a loop would otherwise fill the
 /// console. Only the report: the kill, the exit status and every record
 /// still happen each time.
-static USER_FAULT_REPORTS: azos_drv_sys::ratelimit::RateLimit = azos_drv_sys::ratelimit::RateLimit::new(10, 5);
+static USER_FAULT_REPORTS: azos_console::ratelimit::RateLimit = azos_console::ratelimit::RateLimit::new(10, 5);
 
 /// End the running task with the exit note `note` (`azos_abi::exit_note`,
 /// as the exit path's `i32`); the one kill the trap layer has, for the policy
@@ -304,7 +304,7 @@ pub fn user_fault_report() -> bool {
     match USER_FAULT_REPORTS.check() {
         Some(0) => true,
         Some(k) => {
-            azos_drv_sys::kwarn!("[FAULT] {} user-task fault report(s) suppressed", k);
+            azos_records::kwarn!("[FAULT] {} user-task fault report(s) suppressed", k);
             true
         }
         None => false,
@@ -364,10 +364,10 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
 
     fn cow_oom(va: u64) {
         record_memory_kill(azos_decision::MemKillReason::CowOom);
-        azos_drv_sys::kerr!();
-        azos_drv_sys::kerr!("[PAGE FAULT] OUT OF MEMORY breaking copy-on-write at {:#x} - the task did nothing \
+        azos_records::kerr!();
+        azos_records::kerr!("[PAGE FAULT] OUT OF MEMORY breaking copy-on-write at {:#x} - the task did nothing \
                              wrong; the page allocator is empty", va);
-        azos_drv_sys::kerr!("  task: {} (tid {})", azos_sched::current_task_name(), azos_sched::current_task_tid());
+        azos_records::kerr!("  task: {} (tid {})", azos_sched::current_task_name(), azos_sched::current_task_tid());
         // Durable, like every other safety event: a console line is gone by
         // the time anyone asks why a task vanished. `action_code` names the
         // SITE: 0 = the page-fault arm of the trap policy.
@@ -380,10 +380,10 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
 
     fn mm_quota(va: u64) {
         record_memory_kill(azos_decision::MemKillReason::Quota);
-        azos_drv_sys::kerr!();
-        azos_drv_sys::kerr!("[PAGE FAULT] MEMORY LIMIT at {:#x}: the first touch of a reserved page needs \
+        azos_records::kerr!();
+        azos_records::kerr!("[PAGE FAULT] MEMORY LIMIT at {:#x}: the first touch of a reserved page needs \
                              kernel memory (its slot words) the task's Domain has no room for", va);
-        azos_drv_sys::kerr!("  task: {} (tid {})", azos_sched::current_task_name(), azos_sched::current_task_tid());
+        azos_records::kerr!("  task: {} (tid {})", azos_sched::current_task_name(), azos_sched::current_task_tid());
         // Durable, as the COW out-of-memory record: `action_code` 0 = the
         // page-fault arm of the trap policy.
         let _ = azos_actuation::logger::log_safety_violation_durable(
@@ -407,11 +407,11 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
     }
 
     fn warn(args: fmt::Arguments<'_>) {
-        azos_drv_sys::kwarn!("{}", args);
+        azos_records::kwarn!("{}", args);
     }
 
     fn error(args: fmt::Arguments<'_>) {
-        azos_drv_sys::kerr!("{}", args);
+        azos_records::kerr!("{}", args);
     }
 
     fn cpu() -> usize {
@@ -604,16 +604,16 @@ impl Kernel {
     /// wakeup window). `(rx, woke)`: whether the UART had receive work, and
     /// whether a task was made ready.
     pub fn console_rx() -> (bool, bool) {
-        if !azos_drv_sys::uart::irq_handler() {
+        if !azos_console::uart::irq_handler() {
             return (false, false);
         }
         #[cfg(feature = "personality-linux")]
         {
-            if azos_drv_sys::uart::take_intr() {
+            if azos_console::uart::take_intr() {
                 azos_syscall::linux::console_signal(2);
             }
         }
-        let tid = azos_drv_sys::uart::rx_waiter_take();
+        let tid = azos_console::uart::rx_waiter_take();
         let woke = tid != 0
             && azos_sched::scheduler::wake_task_by_tid(tid, &|r| matches!(r, azos_sched::WaitReason::Timer(_)));
         (true, woke)
