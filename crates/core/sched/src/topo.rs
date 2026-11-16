@@ -349,6 +349,7 @@ static MASKS: [AtomicU64; LEVELS * MAX_CPUS] = [const { AtomicU64::new(0) }; LEV
 static CAPS: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(CAPACITY_SCALE) }; MAX_CPUS];
 static SOURCE: AtomicU8 = AtomicU8::new(0);
 static CLASSES: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
+static RANKS: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
 static DIFFERS: AtomicBool = AtomicBool::new(false);
 static KNOWN: AtomicBool = AtomicBool::new(false);
 static IRREGULAR: AtomicBool = AtomicBool::new(false);
@@ -398,20 +399,122 @@ pub fn class(cpu: usize) -> u8 {
     if ASYM && cpu < installed() { CLASSES[cpu].load(Ordering::Relaxed) } else { 0 }
 }
 
+/// The installed preferred-core rank of `cpu` within its class (0 the most
+/// preferred); 0 without SCHED_ASYM_CPUS and before [`install`].
+pub fn rank(cpu: usize) -> u8 {
+    if ASYM && cpu < installed() { RANKS[cpu].load(Ordering::Relaxed) } else { 0 }
+}
+
 /// A machine whose CPUs state their core type only once each has run (x86
-/// CPUID) installs it here, after [`install`]: `class(cpu)` ranks the type
-/// (0 the biggest), `capacity(cpu)` is its capacity. Boot CPU, before the
-/// other CPUs enter the scheduler.
-pub fn install_core_types(class: impl Fn(usize) -> u8, capacity: impl Fn(usize) -> u16) {
+/// CPUID, CPPC) installs it here, after [`install`]: `class(cpu)` ranks the
+/// type (0 the biggest), `capacity(cpu)` is its capacity, `rank(cpu)` orders
+/// the CPUs of one class (0 first). Boot CPU, before the other CPUs enter the
+/// scheduler.
+pub fn install_core_types(class: impl Fn(usize) -> u8, capacity: impl Fn(usize) -> u16, rank: impl Fn(usize) -> u8) {
     let n = installed();
     DIFFERS.store((0..n).any(|c| class(c) != 0), Ordering::Relaxed);
     if ASYM {
         for c in 0..n {
             CAPS[c].store(capacity(c), Ordering::Relaxed);
             CLASSES[c].store(class(c), Ordering::Relaxed);
+            RANKS[c].store(rank(c), Ordering::Relaxed);
         }
         KNOWN.store(true, Ordering::Relaxed);
     }
+}
+
+/// Consecutive distinct performance levels that differ by at least this
+/// fraction of the higher one (1 / `CLASS_GAP_DIVISOR`) are different core
+/// types. Cores of one type spread over a narrower band (a preferred-core
+/// ordering), so no step inside a class reaches it.
+pub const CLASS_GAP_DIVISOR: u32 = 8;
+
+/// What per-CPU performance levels say about the machine's core types.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CoreLevels {
+    n: usize,
+    /// How many core types there are.
+    pub classes: u8,
+    class: [u8; MAX_CPUS],
+    capacity: [u16; MAX_CPUS],
+    rank: [u8; MAX_CPUS],
+}
+
+impl CoreLevels {
+    /// `cpu`'s core class, 0 the biggest.
+    pub fn class(&self, cpu: usize) -> u8 {
+        if cpu < self.n { self.class[cpu] } else { 0 }
+    }
+
+    /// `cpu`'s capacity: the best level of its class over the machine's best,
+    /// on [`CAPACITY_SCALE`].
+    pub fn capacity(&self, cpu: usize) -> u16 {
+        if cpu < self.n { self.capacity[cpu] } else { CAPACITY_SCALE }
+    }
+
+    /// `cpu`'s rank in its class: how many CPUs of the class have a higher
+    /// level (equal levels share a rank), so 0 is a preferred core.
+    pub fn rank(&self, cpu: usize) -> u8 {
+        if cpu < self.n { self.rank[cpu] } else { 0 }
+    }
+}
+
+/// Core classes, capacities and preferred-core ranks from the firmware's
+/// per-CPU highest performance level (AMD CPPC `highest_perf`, Intel HWP
+/// `highest_performance`); `levels[cpu]` is CPU `cpu`'s. `None` unless every
+/// CPU states a nonzero level: a partial table says nothing about the rest.
+///
+/// Distinct levels, biggest first, split into classes at every gap of
+/// [`CLASS_GAP_DIVISOR`]; a class's capacity is its best level scaled so the
+/// machine's best is [`CAPACITY_SCALE`].
+pub fn core_levels(levels: &[u16]) -> Option<CoreLevels> {
+    let n = levels.len();
+    if n == 0 || n > MAX_CPUS || levels.contains(&0) {
+        return None;
+    }
+    let mut distinct = [0u16; MAX_CPUS];
+    let mut d = 0;
+    for &v in levels {
+        if !distinct[..d].contains(&v) {
+            distinct[d] = v;
+            d += 1;
+        }
+    }
+    distinct[..d].sort_unstable_by(|a, b| b.cmp(a));
+    // Per distinct level (biggest first): its class. Per class: its best level.
+    let mut class_of_level = [0u8; MAX_CPUS];
+    let mut best = [0u16; MAX_CPUS];
+    let mut classes = 0usize;
+    for i in 0..d {
+        let gap = if i == 0 { 0 } else { (distinct[i - 1] - distinct[i]) as u32 };
+        let splits = !cfg!(feature = "cppc-class-canary") && gap * CLASS_GAP_DIVISOR >= distinct[i.saturating_sub(1)] as u32;
+        if i == 0 || splits {
+            best[classes] = distinct[i];
+            classes += 1;
+        }
+        class_of_level[i] = (classes - 1) as u8;
+    }
+    let class_at = |v: u16| class_of_level[distinct[..d].iter().position(|&x| x == v).unwrap_or(0)];
+    let machine_best = distinct[0] as u32;
+    let mut out = CoreLevels {
+        n,
+        classes: classes as u8,
+        class: [0; MAX_CPUS],
+        capacity: [CAPACITY_SCALE; MAX_CPUS],
+        rank: [0; MAX_CPUS],
+    };
+    for (cpu, &v) in levels.iter().enumerate() {
+        let k = class_at(v);
+        out.class[cpu] = k;
+        let top = best[k as usize] as u32;
+        let scaled = if cfg!(feature = "cppc-scale-canary") { top } else { top * CAPACITY_SCALE as u32 / machine_best };
+        out.capacity[cpu] = scaled.clamp(1, CAPACITY_SCALE as u32) as u16;
+        if !cfg!(feature = "cppc-rank-canary") {
+            let ahead = levels.iter().filter(|&&w| w > v && class_at(w) == k).count();
+            out.rank[cpu] = ahead.min(u8::MAX as usize) as u8;
+        }
+    }
+    Some(out)
 }
 
 /// The CPUs (of the first 64, a reservation's mask) of core class `k`.

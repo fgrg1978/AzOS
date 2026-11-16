@@ -39,6 +39,13 @@ task-hook-unset-canary = []
 # `the_view_hook_follows_the_admin_pages` must go red.
 view-hook-always-canary = []
 eevdf-nowake-canary = []
+# Canaries of `topo.rs` `core_levels`: classes never split on a gap
+# (`cppc_levels_split_into_classes`), capacity is not scaled to the machine's
+# best (`cppc_capacity_scales_to_best`), every rank is 0
+# (`cppc_rank_orders_one_class`).
+cppc-class-canary = []
+cppc-scale-canary = []
+cppc-rank-canary = []
 # Canary of `sc.rs`: the real-time classes get the fair class's timer slack;
 # `qos_timer_slack_is_fair_class_only` must go red.
 qos-rt-slack-canary = ["azos_sched_core/qos-rt-slack-canary"]

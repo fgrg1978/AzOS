@@ -198,6 +198,37 @@ fn classes_rank_the_distinct_capacities_biggest_first() {
     assert!(!t.differs);
 }
 
+/// Three core types, the biggest with a preferred-core spread.
+const THREE_TYPES: [u16; 8] = [236, 232, 228, 224, 140, 138, 60, 58];
+
+#[test]
+fn cppc_levels_split_into_classes() {
+    let l = core_levels(&THREE_TYPES).unwrap();
+    assert_eq!(l.classes, 3);
+    assert_eq!((0..8).map(|c| l.class(c)).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 2, 2]);
+    // One type with a spread, and a partial or empty table, are not asymmetric.
+    assert_eq!(core_levels(&[236, 232, 228, 224]).unwrap().classes, 1);
+    assert_eq!(core_levels(&[100, 100, 100]).unwrap().classes, 1);
+    assert!(core_levels(&[236, 0, 100]).is_none() && core_levels(&[]).is_none());
+}
+
+#[test]
+fn cppc_capacity_scales_to_best() {
+    let l = core_levels(&THREE_TYPES).unwrap();
+    let caps: Vec<u16> = (0..8).map(|c| l.capacity(c)).collect();
+    assert_eq!(caps, [1024, 1024, 1024, 1024, 607, 607, 260, 260]);
+    assert_eq!(l.capacity(64), CAPACITY_SCALE, "a CPU not described counts as the biggest");
+}
+
+#[test]
+fn cppc_rank_orders_one_class() {
+    let l = core_levels(&THREE_TYPES).unwrap();
+    assert_eq!((0..8).map(|c| l.rank(c)).collect::<Vec<_>>(), [0, 1, 2, 3, 0, 1, 0, 1]);
+    // Equal levels share a rank.
+    let l = core_levels(&[200, 200, 190]).unwrap();
+    assert_eq!((0..3).map(|c| l.rank(c)).collect::<Vec<_>>(), [0, 0, 2]);
+}
+
 #[test]
 fn cpus_past_the_ceiling_are_ignored() {
     let r = vec![CpuRaw::UNKNOWN; MAX_CPUS + 8];
