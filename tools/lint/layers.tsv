@@ -80,7 +80,6 @@
 5	azos_ota
 5	azos_pkg
 5	azos_tftp
-6	azos_azmod
 6	azos_bench
 6	azos_devhost
 6	azos_devhost_api
