@@ -17,16 +17,14 @@ use super::*;
 static POOL: AtomicUsize = AtomicUsize::new(0);
 static POOL_LEN: AtomicUsize = AtomicUsize::new(0);
 
-fn leaf_ptr(kpt: usize, va: usize) -> Option<*mut u64> {
-    if leaf_level(kpt, va) != Some(0) {
-        return None;
-    }
-    walk(kpt, va, false).ok()
+/// The level-0 leaf word that maps `va`.
+fn leaf0(kpt: usize, va: usize) -> Option<u64> {
+    leaf(kpt, va).and_then(|(level, w)| (level == 0).then_some(w))
 }
 
-/// Reserve the pool: `bytes` of contiguous RAM, every page a 4 KiB leaf of
-/// the RAM map, read-write, not executable and zeroed. Boot, once, before
-/// the secondaries. Its address and length.
+/// Reserve the pool: `bytes` of contiguous RAM (zeroed by the allocator),
+/// every page a 4 KiB leaf of the RAM map, read-write and not executable.
+/// Boot, once, before the secondaries. Its address and length.
 pub fn kmod_pool_init(bytes: usize) -> Option<(usize, usize)> {
     let pages = bytes.div_ceil(PAGE_SIZE);
     if pages == 0 || POOL.load(Ordering::Acquire) != 0 {
@@ -38,9 +36,8 @@ pub fn kmod_pool_init(bytes: usize) -> Option<(usize, usize)> {
     let kpt = kernel_pagetable();
     let ok = split_mega_range(va, va + len) == 0
         && (0..pages).all(|i| {
-            leaf_ptr(kpt, va + i * PAGE_SIZE).is_some_and(|p| {
-                // SAFETY: a valid level-0 leaf of the kernel's own table.
-                let perms = ARCH.pte_perms(unsafe { core::ptr::read_volatile(p) });
+            leaf0(kpt, va + i * PAGE_SIZE).is_some_and(|w| {
+                let perms = ARCH.pte_perms(w);
                 perms.write && !perms.exec && !perms.user
             })
         });
@@ -48,8 +45,6 @@ pub fn kmod_pool_init(bytes: usize) -> Option<(usize, usize)> {
         let _ = pmm::free_run(pa, pages);
         return None;
     }
-    // SAFETY: `len` bytes of RAM this call owns, mapped read-write above.
-    unsafe { core::ptr::write_bytes(va as *mut u8, 0, len) };
     ARCH.flush_tlb_all();
     POOL_LEN.store(len, Ordering::Relaxed);
     POOL.store(va, Ordering::Release);
@@ -76,9 +71,7 @@ pub fn kmod_set_exec(start: usize, end: usize, exec: bool) -> bool {
     let kpt = kernel_pagetable();
     let mut va = start;
     while va < end {
-        let Some(p) = leaf_ptr(kpt, va) else { return false };
-        // SAFETY: a valid level-0 leaf of the kernel's own table.
-        let old = unsafe { core::ptr::read_volatile(p) };
+        let (Some(old), Ok(p)) = (leaf0(kpt, va), walk(kpt, va, false)) else { return false };
         let mut perms = ARCH.pte_perms(old);
         perms.write = !exec;
         perms.exec = exec;
@@ -86,8 +79,7 @@ pub fn kmod_set_exec(start: usize, end: usize, exec: bool) -> bool {
         // SAFETY: the same leaf, its frame and memory type kept; a change of
         // permissions alone needs no break-before-make.
         unsafe { crate::pt::pt_set(p, new | keep_global(old)) };
-        // SAFETY: as above, read back.
-        let back = ARCH.pte_perms(unsafe { core::ptr::read_volatile(p) });
+        let Some(back) = leaf0(kpt, va).map(|w| ARCH.pte_perms(w)) else { return false };
         if back.exec != exec || back.write == exec {
             return false;
         }
