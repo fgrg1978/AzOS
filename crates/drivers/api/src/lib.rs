@@ -26,6 +26,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub const API_LEVEL: u16 = 1;
+
 pub mod block;
 pub mod console;
 pub mod net;

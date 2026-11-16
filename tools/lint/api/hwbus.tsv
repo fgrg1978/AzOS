@@ -1,0 +1,254 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# hwbus: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
+# api_level 1
+bus::const MAX_DEVICES	const MAX_DEVICES: usize = azos_limits::HWBUS_MAX_DEVICES
+bus::const PROTECTED_RANGES	const PROTECTED_RANGES: usize = 8
+bus::enum AddError	enum AddError
+bus::enum AddError/Full	
+bus::enum Binding	enum Binding
+bus::enum Binding/Linux { class: Name, module: Name }	
+bus::enum Binding/Native(Name)	
+bus::enum Binding/None	
+bus::enum Event	enum Event<'a>
+bus::enum Event/Added { h: Handle, dev: &'a Device }	
+bus::enum Event/Bound { h: Handle, dev: &'a Device, choice: Choice<'a> }	
+bus::enum Event/NotAdmitted { h: Handle, dev: &'a Device, natural: Option<Choice<'a>>, why: Refusal }	
+bus::enum Event/ProbeFailed { h: Handle, dev: &'a Device, driver: &'a str, err: ProbeError }	
+bus::enum Event/ResumeFailed { h: Handle, dev: &'a Device, driver: &'a str, err: ProbeError }	
+bus::enum Event/SuspendRefused { h: Handle, dev: &'a Device, driver: &'a str, err: ProbeError }	
+bus::enum Event/UnbindLeaked { h: Handle, dev: &'a Device, driver: &'a str, held: Held }	
+bus::enum Event/UnbindRefused { h: Handle, dev: &'a Device, driver: &'a str }	
+bus::enum Event/Unbound { h: Handle, dev: &'a Device, was: Binding }	
+bus::enum Event/Unmatched { h: Handle, dev: &'a Device }	
+bus::enum ProbeError	enum ProbeError
+bus::enum ProbeError/Busy	
+bus::enum ProbeError/Failed	
+bus::enum ProbeError/NoSuchDriver	
+bus::enum ProbeError/Pinned	
+bus::enum ProbeError/Resources	
+bus::enum ProbeError/Unsupported	
+bus::enum State	enum State
+bus::enum State/Bound	
+bus::enum State/Detected	
+bus::enum State/Free	
+bus::enum State/NotAdmitted	
+bus::enum State/ProbeFailed	
+bus::enum State/Probing	
+bus::enum State/Unbound	
+bus::enum State/Unmatched	
+bus::enum UnbindError	enum UnbindError
+bus::enum UnbindError/Leaked(Held)	
+bus::enum UnbindError/NotBound	
+bus::enum UnbindError/Refused	
+bus::enum WindowRefusal	enum WindowRefusal
+bus::enum WindowRefusal/InterruptController	
+bus::enum WindowRefusal/Iommu	
+bus::enum WindowRefusal/KernelImage	
+bus::enum WindowRefusal/Ram	
+bus::field Handle.0	u32
+bus::field Rules.linux	&'a [LinuxEntry]
+bus::field Rules.linux_per_device	bool
+bus::field Rules.native	&'a [NativeEntry]
+bus::field Rules.policy	Policy
+bus::field Rules.rows	&'a [Row<'a>]
+bus::field Slot.binding	Binding
+bus::field Slot.dev	Device
+bus::field Slot.state	State
+bus::fn Bus::claim_user_ports	fn claim_user_ports(&mut self, first: u16, last: u16) -> Result<(), Handle>
+bus::fn Bus::claim_user_window	fn claim_user_window(&mut self, h: Handle) -> Option<(u64, u64)>
+bus::fn Bus::find	fn find(&self, pattern: &Pattern<'_>, nth: usize) -> Option<Handle>
+bus::fn Bus::get	fn get(&self, h: Handle) -> Option<&Slot>
+bus::fn Bus::insert	fn insert(&mut self, dev: Device) -> Result<Handle, AddError>
+bus::fn Bus::iter	fn iter(&self) -> impl Iterator<Item = (Handle, &Slot)>
+bus::fn Bus::len	fn len(&self) -> usize
+bus::fn Bus::linux_class_wanted	fn linux_class_wanted(&self, class: &str) -> bool
+bus::fn Bus::linux_modules_wanted	fn linux_modules_wanted(&self, class: &str, out: &mut [Name]) -> usize
+bus::fn Bus::new	const fn new() -> Self
+bus::fn Bus::protect	fn protect(&mut self, base: u64, size: u64, why: WindowRefusal) -> bool
+bus::fn Bus::refused	fn refused(&self) -> u32
+bus::fn Bus::suspended	fn suspended(&self, h: Handle) -> bool
+bus::fn Bus::unclaim_user_ports	fn unclaim_user_ports(&mut self, first: u16, last: u16)
+bus::fn Bus::unclaim_user_window	fn unclaim_user_window(&mut self, h: Handle)
+bus::fn Bus::user_window	fn user_window(&self, h: Handle) -> Option<(u64, u64)>
+bus::fn Bus::window_refusal	fn window_refusal(&self, h: Handle) -> Option<WindowRefusal>
+bus::fn Handle::index	const fn index(self) -> usize
+bus::fn Slot::generation	fn generation(&self) -> u32
+bus::fn Slot::user_settled	fn user_settled(&self) -> bool
+bus::impl impl Access for Bus	
+bus::struct Bus	struct Bus @opaque
+bus::struct Handle	struct Handle
+bus::struct Rules	struct Rules<'a>
+bus::struct Slot	struct Slot @opaque
+bus::trait Access	trait Access
+bus::trait Access/fn add	fn add(&mut self, dev: Device, sink: &mut dyn Sink) -> Result<Handle, AddError> @dflt
+bus::trait Access/fn bind	fn bind(&mut self, h: Handle, rules: &Rules<'_>, drivers: &mut dyn Drivers, sink: &mut dyn Sink) @dflt
+bus::trait Access/fn bind_all	fn bind_all(&mut self, rules: &Rules<'_>, drivers: &mut dyn Drivers, sink: &mut dyn Sink) @dflt
+bus::trait Access/fn bind_where	fn bind_where(&mut self, rules: &Rules<'_>, drivers: &mut dyn Drivers, sink: &mut dyn Sink, accept: ...#804cbc5b53
+bus::trait Access/fn quiesce	fn quiesce(&mut self, drivers: &mut dyn Drivers, sink: &mut dyn Sink) -> Result<(), u32> @dflt
+bus::trait Access/fn rebind	fn rebind(&mut self, h: Handle, driver: &str, drivers: &mut dyn Drivers, sink: &mut dyn Sink) -> bool @dflt
+bus::trait Access/fn reconcile	fn reconcile(&mut self, rules: &Rules<'_>, drivers: &mut dyn Drivers, sink: &mut dyn Sink) @dflt
+bus::trait Access/fn refuse_linux_class	fn refuse_linux_class(&mut self, class: &str, rules: &Rules<'_>, sink: &mut dyn Sink) -> usize @dflt
+bus::trait Access/fn unbind	fn unbind(&mut self, h: Handle, drivers: &mut dyn Drivers, sink: &mut dyn Sink) -> Result<(), UnbindError> @dflt
+bus::trait Access/fn unquiesce	fn unquiesce(&mut self, drivers: &mut dyn Drivers, sink: &mut dyn Sink) -> u32 @dflt
+bus::trait Access/fn with	fn with<R>(&mut self, f: impl FnOnce(&mut Bus) -> R) -> R @req
+bus::trait Drivers	trait Drivers
+bus::trait Drivers/fn held	fn held(&mut self, _h: Handle, _dev: &Device) -> Held @dflt
+bus::trait Drivers/fn probe	fn probe(&mut self, driver: &str, h: Handle, dev: &Device) -> Result<(), ProbeError> @req
+bus::trait Drivers/fn release	fn release(&mut self, _driver: &str, _h: Handle, _dev: &Device) @dflt
+bus::trait Drivers/fn remove	fn remove(&mut self, driver: &str, h: Handle, dev: &Device) -> Result<(), ProbeError> @req
+bus::trait Drivers/fn resources	fn resources(&mut self, _driver: &str, _h: Handle, _dev: &Device) -> Result<(), ProbeError> @dflt
+bus::trait Drivers/fn resume	fn resume(&mut self, _driver: &str, _h: Handle, _dev: &Device) -> Result<(), ProbeError> @dflt
+bus::trait Drivers/fn suspend	fn suspend(&mut self, _driver: &str, _h: Handle, _dev: &Device) -> Result<(), ProbeError> @dflt
+bus::trait Sink	trait Sink
+bus::trait Sink/fn event	fn event(&mut self, ev: &Event<'_>) @req
+crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::mod bus	
+crate::mod device	
+crate::mod masters	
+crate::mod policy	
+crate::mod record	
+crate::mod tables	
+crate::use azos_hwbus_match::pattern	
+crate::use bus::{ Access, AddError, Binding, Bus, Drivers, Event, Handle, ProbeError, Rules, Sink, Slot, State, UnbindError, WindowRefusal, MAX_DEVICES, PROTECTED_RANGES}	
+crate::use device::{BusKind, Device, Name, PciId, COMPAT_LEN, IO_BARS, NAME_LEN}	
+crate::use masters::{dt_role, DtRole}	
+crate::use pattern::{Pattern, ANY}	
+crate::use policy::{decide, natural, Choice, Policy, Refusal, Row, Verdict}	
+crate::use record::{Env, Held, Host, Op, Ops, Power, Record, Records, Unbind}	
+crate::use tables::{first_conflict, DriverIds, LinuxEntry, NativeEntry, DRIVERS, LINUX, NATIVE}	
+device::const COMPAT_LEN	const COMPAT_LEN: usize = 96
+device::const Device::EMPTY	const EMPTY: Device = Device::blank(BusKind::Dt)
+device::const IO_BARS	const IO_BARS: usize = 6
+device::const NAME_LEN	const NAME_LEN: usize = 32
+device::const Name::EMPTY	const EMPTY: Name = Name { bytes: [0; NAME_LEN], len: 0 }
+device::enum BusKind	enum BusKind
+device::enum BusKind/Dt	
+device::enum BusKind/Pci	
+device::enum BusKind/VirtioMmio	
+device::field Device.base	u64
+device::field Device.dma_coherent	bool
+device::field Device.dma_coherent_own	bool
+device::field Device.dma_mask	u64
+device::field Device.dma_noncoherent	bool
+device::field Device.dma_offset	u64
+device::field Device.dt_node	Option<u32>
+device::field Device.has_iommu	bool
+device::field Device.io_bars	[Option<(u16, u16)>; IO_BARS]
+device::field Device.irq	u32
+device::field Device.kind	BusKind
+device::field Device.name	Name
+device::field Device.pci	PciId
+device::field Device.reg2	Option<(u64, u64)>
+device::field Device.size	u64
+device::field Device.virtio_id	u32
+device::field PciId.bus	u8
+device::field PciId.class	u32
+device::field PciId.device	u8
+device::field PciId.device_id	u16
+device::field PciId.function	u8
+device::field PciId.vendor	u16
+device::fn Device::compatible	fn compatible(&self) -> impl Iterator<Item = &str>
+device::fn Device::dt	fn dt(name: &str, compatible: &[u8], base: u64, size: u64, irq: u32) -> Self
+device::fn Device::io_bar_over	fn io_bar_over(&self, first: u16, last: u16) -> bool
+device::fn Device::matches	fn matches(&self, pattern: &Pattern<'_>) -> bool
+device::fn Device::may_master_bus	fn may_master_bus(&self) -> bool
+device::fn Device::pci	fn pci(pci: PciId) -> Self
+device::fn Device::virtio_mmio	fn virtio_mmio(base: u64, size: u64, irq: u32, virtio_id: u32) -> Self
+device::fn Device::with_dma_coherence	fn with_dma_coherence(mut self, coherent: bool, own: bool) -> Self
+device::fn Device::with_dma_coherent	fn with_dma_coherent(self, coherent: bool) -> Self
+device::fn Device::with_dma_declared	fn with_dma_declared(mut self, noncoherent: bool, has_iommu: bool) -> Self
+device::fn Device::with_dma_mask	fn with_dma_mask(mut self, mask: u64) -> Self
+device::fn Device::with_dma_offset	fn with_dma_offset(mut self, offset: u64) -> Self
+device::fn Device::with_dt_node	fn with_dt_node(mut self, node: u32) -> Self
+device::fn Device::with_io_bar	fn with_io_bar(mut self, address: u64, size: u64) -> Self
+device::fn Device::with_reg2	fn with_reg2(mut self, reg2: Option<(u64, u64)>) -> Self
+device::fn Device::with_window	fn with_window(mut self, base: u64, size: u64) -> Self
+device::fn Name::as_str	fn as_str(&self) -> &str
+device::fn Name::new	fn new(s: &str) -> Self
+device::impl impl core::fmt::Debug for Name	
+device::struct Device	struct Device @opaque
+device::struct Name	struct Name @opaque
+device::struct PciId	struct PciId
+masters::enum DtRole	enum DtRole
+masters::enum DtRole/Master	
+masters::enum DtRole/Peripheral	
+masters::enum DtRole/Unknown	
+masters::fn dt_role	fn dt_role<'a>(list: impl Iterator<Item = &'a str>) -> DtRole
+policy::const Policy::BUILD	const BUILD: Policy = if azos_limits::HWBUS_AUTOBIND_TOPOLOGY { Policy::TopologyOnly } else { Policy::Auto }
+policy::enum Choice	enum Choice<'a>
+policy::enum Choice/Linux { class: &'static str, module: &'static str }	
+policy::enum Choice/Native(&'a str)	
+policy::enum Policy	enum Policy
+policy::enum Policy/Auto	
+policy::enum Policy/TopologyOnly	
+policy::enum Refusal	enum Refusal
+policy::enum Refusal/ClassServed	
+policy::enum Refusal/LinuxBusMaster	
+policy::enum Refusal/ModuleList	
+policy::enum Refusal/NoRow	
+policy::enum Refusal/Row	
+policy::enum Verdict	enum Verdict<'a>
+policy::enum Verdict/Bind(Choice<'a>)	
+policy::enum Verdict/NotAdmitted { natural: Option<Choice<'a>>, why: Refusal }	
+policy::enum Verdict/Unmatched	
+policy::field Row.admit	bool
+policy::field Row.driver	Option<&'a str>
+policy::field Row.select	Pattern<'a>
+policy::fn Refusal::code	const fn code(self) -> u64
+policy::fn Refusal::text	const fn text(self) -> &'static str
+policy::fn decide	fn decide<'t>(dev: &Device, native: &'t [NativeEntry], linux: &'t [LinuxEntry], rows: &'t [Row<'t>], policy: Policy) -> Verdict<'t>
+policy::fn natural	fn natural<'t>(dev: &Device, native: &'t [NativeEntry], linux: &'t [LinuxEntry]) -> Option<Choice<'t>>
+policy::struct Row	struct Row<'a>
+record::const Held::NONE	const NONE: Held = Held { irq: None, dma: false, window: false }
+record::enum Power	enum Power<H: Host>
+record::enum Power/Op { suspend: Op<H>, resume: Op<H> }	
+record::enum Power/Stateless	
+record::enum Power/Unsupported	
+record::enum Unbind	enum Unbind<H: Host>
+record::enum Unbind/Op(Op<H>)	
+record::enum Unbind/Pinned	
+record::enum Unbind/Unsupported	
+record::field Held.dma	bool
+record::field Held.irq	Option<u32>
+record::field Held.window	bool
+record::field Ops.power	Power<H>
+record::field Ops.probe	Op<H>
+record::field Ops.unbind	Unbind<H>
+record::field Record.ids	&'static DriverIds
+record::field Record.ops	&'static Ops<H>
+record::field Records.env	&'r mut H::Env<'e>
+record::field Records.records	&'r [Record<H>]
+record::fn Held::is_empty	fn is_empty(&self) -> bool
+record::fn Record::name	fn name(&self) -> &'static str
+record::fn find	fn find<'r, H: Host>(records: &'r [Record<H>], name: &str) -> Option<&'r Record<H>>
+record::impl impl<H: Host> Clone for Power<H>	
+record::impl impl<H: Host> Clone for Unbind<H>	
+record::impl impl<H: Host> Copy for Power<H>	
+record::impl impl<H: Host> Copy for Unbind<H>	
+record::impl impl<H: Host> Drivers for Records<'_, '_, H>	
+record::struct Held	struct Held
+record::struct Ops	struct Ops<H: Host>
+record::struct Record	struct Record<H: Host>
+record::struct Records	struct Records<'r, 'e, H: Host>
+record::trait Env	trait Env
+record::trait Env/fn held	fn held(&mut self, h: Handle, dev: &Device) -> Held @req
+record::trait Env/fn release	fn release(&mut self, _driver: &str, _h: Handle, _dev: &Device) @dflt
+record::trait Env/fn resources	fn resources(&mut self, _driver: &str, _h: Handle, _dev: &Device) -> Result<(), ProbeError> @dflt
+record::trait Host	trait Host: 'static
+record::trait Host/type Env	type Env<'a>: Env @req
+record::type Op	type Op<H> = for<'a, 'b> fn(&'b mut <H as Host>::Env<'a>, Handle, &Device) -> Result<(), ProbeError>
+record::use crate::tables::DriverIds	
+tables::field DriverIds.boot	bool
+tables::field DriverIds.ids	&'static [Pattern<'static>]
+tables::field DriverIds.name	&'static str
+tables::field LinuxEntry.class	&'static str
+tables::field LinuxEntry.module	&'static str
+tables::field LinuxEntry.pattern	Pattern<'static>
+tables::field NativeEntry.boot	bool
+tables::field NativeEntry.driver	&'static str
+tables::field NativeEntry.pattern	Pattern<'static>
+tables::fn first_conflict	fn first_conflict(native: &[NativeEntry], linux: &[LinuxEntry]) -> Option<(usize, usize)>
+tables::struct DriverIds	struct DriverIds
+tables::struct LinuxEntry	struct LinuxEntry
+tables::struct NativeEntry	struct NativeEntry
