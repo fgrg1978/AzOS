@@ -955,6 +955,28 @@ config X86_XSAVE_AREA_BYTES
       proportional to the components in use, not to this size.  fleet
       defaults to AVX-512 (server parts have it); edge and embedded to AVX.
 
+config X86_CPPC_CAPACITY
+    bool "Core capacity from the firmware's performance levels (AMD CPPC, Intel HWP)"
+    depends on ENERGY && SCHED_ASYM_CPUS
+    default n
+    help
+      Each CPU reads its own highest performance level as it comes up (AMD
+      MSR_AMD_CPPC_CAP1 highest_perf, Intel IA32_HWP_CAPABILITIES
+      highest_performance, through the reader the thermal actuator uses).
+      The distinct levels form the scheduler's core classes (any number: a
+      part with three core types has three classes), a class's capacity is
+      its best level over the machine's best, and the cores of one class are
+      ranked by level so that, among equally loaded and equally big CPUs,
+      placement takes the preferred core first. Reading the control enables
+      it (HWP is one-way until reset, as with the thermal actuator); nothing
+      is read under a hypervisor or on a CPU without the control.
+
+      n: every CPU's class comes from the CPUID core types (leaves 0x1A and
+      0x80000026) with a fixed efficiency-core capacity, two classes at most,
+      and no preferred-core order (Linux amd_cppc=disable). A CPU that reads
+      no level also leaves the whole machine on the CPUID path.
+      Cost: a few MSR reads per CPU at boot; no RAM beyond 128 bytes.
+
 choice
     prompt "Split-lock detection (IA32_CORE_CAPABILITIES, MSR_TEST_CTRL)"
     default X86_SPLIT_LOCK_PROBE

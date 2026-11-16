@@ -87,6 +87,7 @@ pub extern "C" fn x86_64_secondary_entry(cpu: usize) -> ! {
     // scheduler's core classes and the energy model, which the boot CPU installs
     // once every CPU has recorded. Held here, interrupts off, until then: no CPU
     // enters the scheduler before they are in place.
+    super::ext::hybrid::record_level_this_cpu(cpu);
     azos_arch::ext::hybrid::record_this_cpu(cpu);
     while !CORE_TYPES_RELEASE.load(Ordering::Acquire) {
         core::hint::spin_loop();
@@ -186,6 +187,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
     azos_drv_sys::uart::enable_smp_lock();
     kprintln!("[SMP] UART lock enabled");
     kprintln!("[SMP] Starting {} secondary CPU(s) via INIT-SIPI-SIPI...", num_cpus.saturating_sub(1));
+    super::ext::hybrid::record_level_this_cpu(0);
     azos_arch::ext::hybrid::record_this_cpu(0);
     // SAFETY: boot CPU, once, after the per-CPU areas and stacks exist.
     let online = unsafe { azos_sched::smp::wake_harts(num_cpus) };

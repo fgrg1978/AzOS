@@ -1149,6 +1149,10 @@ libsys	field Here.dir	#0 CapRef<'static,Dir>
 libsys	field IoPorts.cap	#0 Cap<targets::IoPorts>
 libsys	field IoPorts.first	#1 u16
 libsys	field IoPorts.last	#2 u16
+libsys	field KitDma.dev	#0 &'d Device
+libsys	field KitIrq.key	#2 u64
+libsys	field KitIrq.line	#0 CapRef<'static,Irq>
+libsys	field KitIrq.port	#1 CapRef<'p,Port>
 libsys	field Lend.shape	#1 Shape
 libsys	field Lend.what	#0 Lent
 libsys	field Lock.data	#1 UnsafeCell<T>
@@ -1296,6 +1300,7 @@ libsys	fn derive	pub fn derive(ep:&Cap<Endpoint>,rights:CapPerms,badge:u32,expir
 libsys	fn derive_with	pub fn derive_with(ep:&Cap<Endpoint>,rights:CapPerms,badge:u32,expiry_ns:u64,caveats:&[(u8,u64)],)->Result<Cap<Endpoint>,TableError>
 libsys	fn destroy	pub fn destroy(port:CapRef<'_,Port>)->Result<(),PortError> | pub fn destroy(ring:Ring)->Result<(),(RingError,Ring)>
 libsys	fn dma_map	pub fn dma_map<'a>(dev:&'a Device,region:&'a Cap<Shm>,dir:DmaDir)->Result<DmaMapping<'a>,DeviceError>
+libsys	fn dma_unbind	pub fn dma_unbind(dev:&Device,region:CapRef<'_,Shm>)->Result<(),DeviceError>
 libsys	fn dma_unmap	pub fn dma_unmap(mapping:DmaMapping<'_>)->Result<(),DeviceError>
 libsys	fn domain_child_cap	pub fn domain_child_cap(tid:u32)->isize
 libsys	fn domain_stop	pub fn domain_stop(domain:u32,how:u64,reason:StopReason,flags:u64)->isize
@@ -1484,6 +1489,8 @@ libsys	struct FastRequest	repr(Rust) fields=2
 libsys	struct FrameBuffer	repr(Rust) fields=3
 libsys	struct Here	repr(Rust) fields=2
 libsys	struct IoPorts	repr(Rust) fields=3
+libsys	struct KitDma	repr(Rust) fields=1
+libsys	struct KitIrq	repr(Rust) fields=3
 libsys	struct Lend	repr(Rust) fields=2
 libsys	struct Lock	repr(Rust) fields=2
 libsys	struct LockGuard	repr(Rust) fields=2
@@ -1759,6 +1766,7 @@ idl	iface Power	id=0x504F_5752,level=1
 idl	iface PowerAssert	id=0x5041_5352,level=1
 idl	iface PowerMon	id=0x504D_4F4E,level=1
 idl	iface Pwm	id=0x5057_4D20,level=1,words=4
+idl	iface RtcChip	id=0x5254_4344,level=1,words=4
 idl	iface Sensor	id=0x5345_4E53,level=1
 idl	iface Sound	id=0x534F_554E,level=1
 idl	iface Spi	id=0x5350_4920,level=1
@@ -1939,6 +1947,8 @@ idl	method Pwm.enable	fn enable(&mut self)->Out<()>
 idl	method Pwm.set_duty	fn set_duty(&mut self,ns:u32)->Out<()>
 idl	method Pwm.set_duty_pct	fn set_duty_pct(&mut self,pct:u32)->Out<()>
 idl	method Pwm.set_period	fn set_period(&mut self,ns:u32)->Out<()>
+idl	method RtcChip.read	#[idempotent]fn read(&mut self)->Out<u64>
+idl	method RtcChip.set	#[idempotent]fn set(&mut self,unix_secs:u64)->Out<()>
 idl	method Sensor.bind_vdso	fn bind_vdso(&mut self)->Out<bool>
 idl	method Sensor.read	#[idempotent]fn read(&self)->Out<Sample>
 idl	method Sound.close	#[idempotent]fn close(&mut self)->Out<()>
@@ -3207,6 +3217,8 @@ kconfig	DRV_PS2	bool
 kconfig	DRV_RING3_DEFAULT	bool
 kconfig	DRV_RTC	bool
 kconfig	DRV_RTC_PCF8563	bool
+kconfig	DRV_RTC_PLACEMENT_KERNEL	bool
+kconfig	DRV_RTC_PLACEMENT_RING3	bool
 kconfig	DRV_VIRTIO_INPUT	bool
 kconfig	DRV_VIRTIO_RNG_FEED_S	int
 kconfig	DRV_VIRTIO_RNG_PLACEMENT_KERNEL	bool
@@ -3791,6 +3803,7 @@ kconfig	RPC_WARRANT_TTL_MS	int
 kconfig	RPI_FIRMWARE	bool
 kconfig	RTC_FLOOR_YEAR	int
 kconfig	RTC_PCF8563_I2C_BUS	int
+kconfig	RTC_RING3_WAIT_S	int
 kconfig	RTC_UIP_POLLS	int
 kconfig	RT_BAND_CAP_PCT	int
 kconfig	RT_BAND_WINDOW_MS	int
@@ -4210,6 +4223,7 @@ kconfig	X86_CET_SHSTK_NEVER	bool
 kconfig	X86_CET_SHSTK_PROBE	bool
 kconfig	X86_CET_SHSTK_REQUIRE	bool
 kconfig	X86_CMDLINE_MAX	int
+kconfig	X86_CPPC_CAPACITY	bool
 kconfig	X86_FMA_NEVER	bool
 kconfig	X86_FMA_PROBE	bool
 kconfig	X86_FMA_REQUIRE	bool

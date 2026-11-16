@@ -93,6 +93,12 @@ timer-wake-unbounded-canary = []
 timer-rank-canary = []
 eevdf-noclamp-canary = []
 eevdf-nowake-canary = []
+# Gate canaries, never in a real build (`topo::core_levels`, host suite
+# sched-policy-tests `topo`): classes never split on a gap; a class's capacity
+# is its raw level, not scaled to the machine's best; every rank is 0.
+cppc-class-canary = []
+cppc-scale-canary = []
+cppc-rank-canary = []
 # Gate canary, never in a real build: `sc::timer_slack_us` gives the stop,
 # deadline and real-time classes the fair class's timer slack. Host test
 # `qos_timer_slack_is_fair_class_only` (tests/host/sched-policy-tests) and
