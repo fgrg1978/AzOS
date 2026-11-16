@@ -9,7 +9,8 @@
 //! Between two samples the host takes a request ([`crate::az_ring0::request`]):
 //! a replace verifies and prepares the file now on the volume in the other
 //! slot while the old module runs, and keeps the old one on any refusal; an
-//! unload takes the grant back, seals nothing and frees both slots.
+//! unload takes the grant back, makes the text not executable and zeroes the
+//! module's slot.
 
 use crate::az_ring0::{self, KernelHost, Request};
 use azos_devif::powermon::{module as class, PowerStats, RECORD_BYTES};
@@ -40,19 +41,26 @@ fn load(host: &mut KernelHost, replace: bool) -> bool {
     }
 }
 
-/// One sample through the module's exports, published.
+/// One sample through the module's exports, published: the chip's
+/// configuration first while it has not accepted it, as the linked host does.
 fn sample(host: &KernelHost, t: u64, tid: u32) {
     let Some(m) = host.running() else { return };
-    let (Some(poll), Some(read), Some(stats)) = (m.export(1), m.export(2), m.export(3)) else { return };
+    let (Some(init), Some(poll), Some(read), Some(stats)) = (m.export(0), m.export(1), m.export(2), m.export(3)) else { return };
     // SAFETY: the class exports of a module the kernel admitted and sealed,
     // each a landing pad with the signature `azos_devif::powermon::module`
     // documents; this task is the module's only caller.
-    let (poll, read, stats): (extern "C" fn(u64), unsafe extern "C" fn(*mut u8, usize) -> usize, unsafe extern "C" fn(*mut u64)) =
-        unsafe { (core::mem::transmute(poll as usize), core::mem::transmute(read as usize), core::mem::transmute(stats as usize)) };
+    let (init, poll, read, stats): (extern "C" fn() -> bool, extern "C" fn(u64), unsafe extern "C" fn(*mut u8, usize) -> usize, unsafe extern "C" fn(*mut u64)) = unsafe {
+        (core::mem::transmute(init as usize), core::mem::transmute(poll as usize), core::mem::transmute(read as usize), core::mem::transmute(stats as usize))
+    };
+    let mut w = [0u64; 4];
+    // SAFETY: `azmod_stats` writes four words.
+    unsafe { stats(w.as_mut_ptr()) };
+    if w[2] == 0 {
+        init();
+    }
     az_ring0::stamp_clear();
     poll(azos_abi::time::ticks_to_ns(t, azos_drv_sys::timebase::TIMER_FREQ) / 1000);
     let mut s = ModuleSample { rec: [0; RECORD_BYTES], len: 0, stats: PowerStats::default(), acq_ns: az_ring0::stamp() };
-    let mut w = [0u64; 4];
     // SAFETY: `azmod_read` writes at most `len` bytes, `azmod_stats` four words.
     unsafe {
         s.len = read(s.rec.as_mut_ptr(), s.rec.len());
