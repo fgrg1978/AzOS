@@ -7847,13 +7847,13 @@ Path(sys.argv[4]).write_bytes(sigalg.rsig(s, payload, int(sys.argv[5]), kind="mo
              "$REPO_ROOT" "$2/INA219.AZ.orig" "$3" "$2/INA219.AZ.new" "$4" \
         && mcopy -o -i "$1" "$2/INA219.AZ.new" ::INA219.AZ
 }
-drvaz_boot() { # drvaz_boot <kernel> <img> <log> <append>: one boot, until a reading or a refusal
+drvaz_boot() { # drvaz_boot <kernel> <img> <log> <append> [until]: one boot, until a reading or a refusal
     "$QEMU" -machine virt -nographic -bios default -kernel "$1" -smp 4 \
         ${4:+-append "$4"} \
         -global virtio-mmio.force-legacy=false \
         -drive file="$2",if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0 >"$3" 2>&1 &
-    local pid=$! i=0 until="DRV1\] ina219 (PASS|FAIL)|\[inadrv\] FAILED|TERMINATED the server"
+    local pid=$! i=0 until="${5:-DRV1\] ina219 (PASS|FAIL)|\[inadrv\] FAILED|TERMINATED the server}"
     while [ "$i" -lt 480 ]; do
         grep -aqE "$until" "$3" 2>/dev/null && break
         grep -aqiE "panic|\[FATAL\]" "$3" 2>/dev/null && break
@@ -7939,6 +7939,77 @@ drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey|retext|rollback>
     else
         bad; echo "      $why"
         grep -aE "\[AZ\]|\[inadrv\]|\[DRV1\] ina219" "$log" | tr -d '\r' | sed -n '1,8p' | sed 's|^|        |'
+        echo "      log kept: $log"
+    fi
+}
+
+# ── The same INA219.AZ loaded into ring 0 (DRV_INA219_PLACEMENT_KMODULE) ──
+#
+# `drvkaz_row` builds, as `drvaz_row` does, the gate's configuration plus
+# AZ_MODULES_KERNEL, BOARD_IO and the kmodule placement: no chip logic in the
+# kernel, INA219.AZ on the disk, a kernel task that loads it into its pool.
+# Kinds:
+#   load     `[AZ] module verified for ring 0`, the text sealed read-execute
+#            (`[AZ] ring-0 module text sealed RX`), `[INA219] ring-0 module
+#            loaded` and the readings (`[DRV1] ina219 PASS 7400 mV 1500 mA`);
+#            then the drivers smoke's replace while the module runs (into slot
+#            1), unload (grant revoked, text and data freed) and load into the
+#            idle host, and no panic.
+#   tamper   the last byte of INA219.AZ flipped: the kernel refuses it before
+#            parsing it (`[AZ] module verify REFUSED`), nothing is sealed and
+#            no reading passes.
+drvkaz_row() { # drvkaz_row <label> <kind: load|tamper>
+    local label="$1" kind="$2"
+    printf "  %-26s" "${label}..."
+    local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
+    local sub="$AZOS_OUT/drvkaz-$kind" log="$CI_LOG_DIR/${tag}.log" img="$CI_LOG_DIR/${tag}.img"
+    mkdir -p "$sub/build" "$CI_LOG_DIR"; rm -f "$log" "$img"
+    local cfg="$sub/build/drvkaz.config"
+    cp "${KCONFIG_CONFIG:-$PRIMARY_CONFIG}" "$cfg"
+    printf 'CONFIG_AZ_MODULES=y\nCONFIG_AZ_MODULES_KERNEL=y\nCONFIG_BOARD_IO=y\nCONFIG_DRV_INA219_PLACEMENT_KMODULE=y\n' >>"$cfg"
+    local until=""
+    [ "$kind" = load ] && until="ring-0 replace smoke done|panic"
+    if ! (KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1 \
+          && grep -qs '^CONFIG_DRV_INA219_PLACEMENT_KMODULE=y' "$cfg" \
+          && AZOS_OUT="$sub" KCONFIG_CONFIG="$cfg" make "$sub/build/disk-drv.img" "$sub/build/image_hashes.rs" >/dev/null 2>&1 \
+          && AZOS_OUT="$sub" KCONFIG_CONFIG="$cfg" "$CARGO" build --release --select "qemu,ring3-drv-smoke,ina219-kmodule" >/dev/null 2>&1); then
+        bad; echo "      the kmodule placement did not build (config, disk, image table or kernel)"; return
+    fi
+    cp "$sub/build/disk-drv.img" "$img"
+    if [ "$kind" = tamper ]; then
+        mcopy -o -i "$img" ::INA219.AZ "$sub/build/INA219.AZ.orig" \
+            && python3 -c 'import sys; b=bytearray(open(sys.argv[1],"rb").read()); b[-1]^=1; open(sys.argv[2],"wb").write(b)' \
+                 "$sub/build/INA219.AZ.orig" "$sub/build/INA219.AZ.bad" \
+            && mcopy -o -i "$img" "$sub/build/INA219.AZ.bad" ::INA219.AZ \
+            || { bad; echo "      could not tamper INA219.AZ on the disk"; return; }
+    fi
+    local kernel="$sub/target/riscv64imac-unknown-none-elf/release/kernel"
+    par_ready
+    drvaz_boot "$kernel" "$img" "$log" "" "$until"
+    rm -f "$img"
+    local why=""
+    grep -aqiE "panic|\[FATAL\]" "$log" && why="kernel panic or fatal exception"
+    case "$kind" in
+        load)
+            grep -aqF "[AZ] module verified for ring 0" "$log" || why="no '[AZ] module verified for ring 0'"
+            grep -aqF "[AZ] ring-0 module text sealed RX" "$log" || why="the text was not sealed read-execute"
+            grep -aqF "[INA219] ring-0 module loaded" "$log" || why="no '[INA219] ring-0 module loaded'"
+            grep -aqE "\[DRV1\] ina219 PASS 7400 mV 1500 mA" "$log" || why="no '[DRV1] ina219 PASS 7400 mV 1500 mA'"
+            grep -aqF "[INA219] ring-0 module loaded: slot 1" "$log" || why="the replace did not load into the other slot"
+            grep -aqF "[INA219] ring-0 module unloaded" "$log" || why="no unload"
+            [ "$(grep -acF "[INA219] ring-0 module loaded" "$log")" -ge 3 ] || why="the idle host did not load again"
+            grep -aqF "ring-0 replace smoke done" "$log" || why="the smoke did not finish"
+            ;;
+        tamper)
+            grep -aqF "[AZ] module verify REFUSED" "$log" || why="the kernel did not refuse the tampered module"
+            grep -aqF "[AZ] ring-0 module text sealed RX" "$log" && why="text of a tampered module was sealed"
+            grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with a tampered module"
+            ;;
+    esac
+    if [ -z "$why" ]; then ok; rm -f "$log"
+    else
+        bad; echo "      $why"
+        grep -aE "\[AZ\]|\[INA219\]|\[DRV1\] ina219" "$log" | tr -d '\r' | sed -n '1,10p' | sed 's|^|        |'
         echo "      log kept: $log"
     fi
 }
@@ -27982,6 +28053,9 @@ PYEOF
     par_row drvaz_row "drivers: topology-signed .az refused" topokey
     par_row drvaz_row "drivers: .az text changed refused" retext
     par_row drvaz_row "drivers: .az below its floor refused" rollback
+    # The same INA219.AZ loaded into ring 0 (`drvkaz_row`).
+    par_row drvkaz_row "drivers: INA219.AZ in ring 0" load
+    par_row drvkaz_row "drivers: tampered .az refused in ring 0" tamper
 
     # ── Seccomp image binding ───────────────────────────────────────────
     #
