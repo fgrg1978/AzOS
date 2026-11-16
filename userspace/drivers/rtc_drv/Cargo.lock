@@ -60,10 +60,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_dma"
+version = "0.1.0"
+dependencies = [
+ "azos_common",
+]
+
+[[package]]
 name = "azos_drvkit"
 version = "0.1.0"
 dependencies = [
  "azos_arch_api",
+ "azos_dma",
 ]
 
 [[package]]
@@ -158,6 +166,9 @@ dependencies = [
 [[package]]
 name = "azos_rings"
 version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
 
 [[package]]
 name = "azos_rtc"
