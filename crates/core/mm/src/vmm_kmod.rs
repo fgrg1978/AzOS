@@ -93,3 +93,10 @@ pub fn kmod_set_exec(start: usize, end: usize, exec: bool) -> bool {
     }
     true
 }
+
+/// Pages of the pool executable now: the texts of the ring-0 modules loaded.
+pub fn kmod_exec_pages() -> usize {
+    let Some((pool, len)) = kmod_pool() else { return 0 };
+    let kpt = kernel_pagetable();
+    (0..len / PAGE_SIZE).filter(|i| leaf0(kpt, pool + i * PAGE_SIZE).is_some_and(|w| ARCH.pte_perms(w).exec)).count()
+}
