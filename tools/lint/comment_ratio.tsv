@@ -60,12 +60,12 @@ crates/core/records	323	51	30	13	291
 crates/core/recovery	2692	269	131	325	269
 crates/core/rings	3195	549	316	171	324
 crates/core/safety-list	237	39	7	4	211
-crates/core/sched	40581	9478	1675	3890	371
+crates/core/sched	40685	9501	1675	3891	370
 crates/core/sched-core	1330	388	44	28	346
 crates/core/seclog	2929	379	155	55	201
 crates/core/stdrt	2713	350	201	120	247
 crates/core/sync	10102	2248	808	516	354
-crates/core/syscall	27085	4673	1498	2152	307
+crates/core/syscall	26821	4645	1452	2138	307
 crates/core/time	933	261	98	93	484
 crates/core/topology	18480	3790	501	1426	309
 crates/core/trace	2446	327	89	64	196
@@ -118,7 +118,7 @@ crates/drivers/scsi	709	125	51	41	306
 crates/drivers/sensor	2025	341	56	188	289
 crates/drivers/soc	4479	471	506	112	243
 crates/drivers/sys	6801	1477	384	510	349
-crates/drivers/thermal	3067	583	485	72	372
+crates/drivers/thermal	3074	588	485	70	372
 crates/drivers/tpm	1863	157	83	36	148
 crates/drivers/usb	13746	1458	725	447	191
 crates/drivers/usb-hid	1486	89	59	51	134
@@ -134,7 +134,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	17718	3790	336	2254	360
 crates/net/tftp	878	197	73	113	436
-kernel	77854	8191	4140	8476	267
+kernel	77934	8201	4142	8476	267
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8558	1452	90	810	275
 userspace/bench/vssrv	45	3	16	2	467

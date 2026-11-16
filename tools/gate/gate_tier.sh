@@ -373,6 +373,11 @@ if [ "$tier" = n0 ]; then
     fi
 fi
 
+# The four contract lints below take `--strict` (CONTRACTS_STRICT=0 turns it off): a baseline
+# line, owner glob, hook row or per-file count above the tree fails too, so a branch brings its rewritten tables.
+contracts_strict="${CONTRACTS_STRICT:-1}"
+strict=""; [ "$contracts_strict" = 1 ] && strict="--strict"
+
 # Facade bypass ratchet (tools/lint/arch_cfg_lint.py --facade): shared code may not
 # reach ISA-specific azos_arch modules (csr, sbi, sysregs, irq::<chip>, ...);
 # per-file counts in the [facade] section of tools/lint/arch_cfg_lint.baseline; the same row ratchets every
@@ -380,7 +385,7 @@ fi
 if [ "$lints" = 1 ]; then
     printf "  %-26s" "facade bypass..."
     if out="$(python3 tools/lint/arch_cfg_lint.py --self-test 2>&1)" \
-       && out="$(python3 tools/lint/arch_cfg_lint.py --facade 2>&1)"; then
+       && out="$(python3 tools/lint/arch_cfg_lint.py --facade $strict 2>&1)"; then
         echo ok
     else
         echo FAIL; fail=1
@@ -406,7 +411,7 @@ fi
 if [ "$lints" = 1 ]; then
     printf "  %-26s" "dep direction lint..."
     if out="$(python3 tools/lint/dep_direction_lint.py --self-test 2>&1)" \
-       && out="$(python3 tools/lint/dep_direction_lint.py 2>&1)"; then
+       && out="$(python3 tools/lint/dep_direction_lint.py $strict 2>&1)"; then
         echo ok
     else
         echo FAIL; fail=1
@@ -418,7 +423,7 @@ fi
 if [ "$lints" = 1 ]; then
     printf "  %-26s" "maintainers lint..."
     if out="$(python3 tools/lint/maintainers_lint.py --self-test 2>&1)" \
-       && out="$(python3 tools/lint/maintainers_lint.py 2>&1)"; then
+       && out="$(python3 tools/lint/maintainers_lint.py $strict 2>&1)"; then
         echo ok
     else
         echo FAIL; fail=1
@@ -431,7 +436,7 @@ fi
 if [ "$lints" = 1 ]; then
     printf "  %-26s" "hooks lint..."
     if out="$(python3 tools/lint/hooks_lint.py --self-test 2>&1)" \
-       && out="$(python3 tools/lint/hooks_lint.py 2>&1)"; then
+       && out="$(python3 tools/lint/hooks_lint.py $strict 2>&1)"; then
         echo ok
     else
         echo FAIL; fail=1

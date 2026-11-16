@@ -132,7 +132,8 @@ starts the debugger: `riscv64-elf-gdb` on riscv64, lldb on aarch64 and x86_64 (a
 installed; nothing is downloaded). The script loads the ELF's symbols and connects. The kernel is slid by KASLR, so
 the ELF's addresses match the running image only after `azos-slide 0x<base>`, the base in the console's
 `[KASLR] image slid to 0x<base>` line. A panic's backtrace (Kconfig `PROFILER`) becomes function, file and line with
-`python3 tools/dev/symbolize_bt.py <kernel ELF> <console log>`.
+`python3 tools/dev/symbolize_bt.py <kernel ELF> <console log>`. `make qemu-gdb` is the same target;
+the `az-*` commands the script loads (task table, capabilities, kernel log) are in [debugging.md](debugging.md).
 A target of one ISA refuses when the
 configuration selects another. The internal per-ISA kernel targets (`riscv64`,
 `aarch64`, `x86_64`) are what `make build` and the gate call.

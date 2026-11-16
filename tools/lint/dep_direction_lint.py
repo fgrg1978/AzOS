@@ -16,6 +16,7 @@ one. A crate with no rank fails: layers.tsv must name every crate, or cover it
 with a `path:<prefix>` row (user space, tests and tools take rank 8 that way).
 
   python3 tools/lint/dep_direction_lint.py               check (the gate row)
+  python3 tools/lint/dep_direction_lint.py --strict      a baseline line whose edge is gone fails too
   python3 tools/lint/dep_direction_lint.py --list        every inversion
   python3 tools/lint/dep_direction_lint.py --self-test   the lint's own canaries
 """
@@ -170,19 +171,22 @@ def write_baseline(path, edges):
             f.write(f"{a}\t{b}\t{why}\n")
 
 
-def judge(unranked, bad, base):
-    """(errors, fixed): inversions outside the baseline, and baseline lines now gone."""
+def judge(unranked, bad, base, strict=False):
+    """(errors, fixed): inversions outside the baseline, and baseline lines now gone
+    (an error when strict: a stale line is room for the edge to come back)."""
     errors = [f"{c}: no rank in {LAYERS}" for c in unranked]
     errors += [f"{a} -> {b}: upward dependency (not in the baseline)" for a, b in bad if (a, b) not in base]
     fixed = sorted(set(base) - set(bad))
+    if strict:
+        errors += [f"{a} -> {b}: baseline line for a gone edge (strict: run --update-baseline)" for a, b in fixed]
     return errors, fixed
 
 
-def check(root, layers, baseline):
+def check(root, layers, baseline, strict=False):
     pkgs, edges = graph(root)
     names, prefixes = read_layers(layers)
     unranked, bad = inversions(pkgs, edges, names, prefixes)
-    return judge(unranked, bad, read_baseline(baseline)), bad, names, prefixes
+    return judge(unranked, bad, read_baseline(baseline), strict), bad, names, prefixes
 
 
 def self_test():
@@ -251,6 +255,9 @@ def self_test():
         crate(td, "crates/mid", "mid")
         (errs, fixed), *_ = check(td, layers, bl)
         report("a fixed inversion passes and is reported", not errs and fixed == [("mid", "high")])
+        (errs, _), *_ = check(td, layers, bl, strict=True)
+        report("strict: a baseline line for a gone edge goes red",
+               errs == ["mid -> high: baseline line for a gone edge (strict: run --update-baseline)"])
 
         crate(td, "crates/extra", "extra")
         (errs, _), *_ = check(td, layers, bl)
@@ -277,7 +284,7 @@ def main(argv):
         return 1 if n else 0
     layers, baseline = os.path.join(ROOT, LAYERS), os.path.join(ROOT, BASELINE)
     try:
-        (errors, fixed), bad, names, prefixes = check(ROOT, layers, baseline)
+        (errors, fixed), bad, names, prefixes = check(ROOT, layers, baseline, "--strict" in argv)
     except (ValueError, OSError) as e:
         print(f"dep_direction_lint: {e}")
         return 2

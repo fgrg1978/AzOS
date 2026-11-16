@@ -133,13 +133,17 @@ qemu-full-smp-rvv: build-rvv userspace $(OUT_BUILD)/disk.img
 # single-steps and stops at a breakpoint after `azos-slide`; the gate's
 # `debug: aarch64` row runs it). The debugger script of the kernel ELF
 # `make build` made (tools/dev/debug_script.py) is written first, and so is
-# the command of the debugger that serves this ISA.
+# the command of the debugger that serves this ISA. The script also loads the
+# `az-*` commands of tools/dev/gdb. `make qemu-gdb` is this target under its
+# Linux-kernel-debugging name.
 DEBUG_PORT ?= 1234
-.PHONY: debug
+.PHONY: debug qemu-gdb
+qemu-gdb: debug
 debug: build
-	@cmd="$$(python3 tools/dev/debug_script.py $(KCONFIG_ISA) $(KERNEL_ELF) --port $(DEBUG_PORT) --out-dir $(OUT_BUILD))" || exit 1; \
+	@cmd="$$(python3 tools/dev/debug_script.py $(KCONFIG_ISA) $(KERNEL_ELF) --port $(DEBUG_PORT) --out-dir $(OUT_BUILD) --config $(KCONFIG_CONFIG))" || exit 1; \
 	echo "[DEBUG] stopped at reset, gdbstub on 127.0.0.1:$(DEBUG_PORT); attach with:"; echo "[DEBUG]   $$cmd"; \
-	echo "[DEBUG] a slid kernel: azos-slide 0x<base> from the console's '[KASLR] image slid to 0x<base>'"
+	echo "[DEBUG] a slid kernel: azos-slide 0x<base> from the console's '[KASLR] image slid to 0x<base>'"; \
+	echo "[DEBUG] then: az-tasks, az-cpus, az-caps <tid>, az-dmesg [n], az-config [pattern] (Documentation/debugging.md)"
 	cp $(SYSTEM_VOLUME) $(QEMU_VOLUME)
 	$(QEMU_SYSTEM_$(KCONFIG_ISA)) -gdb tcp:127.0.0.1:$(DEBUG_PORT) -S
 
