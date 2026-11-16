@@ -958,7 +958,7 @@ config X86_XSAVE_AREA_BYTES
 config X86_CPPC_CAPACITY
     bool "Core capacity from the firmware's performance levels (AMD CPPC, Intel HWP)"
     depends on ENERGY && SCHED_ASYM_CPUS
-    default y
+    default n
     help
       Each CPU reads its own highest performance level as it comes up (AMD
       MSR_AMD_CPPC_CAP1 highest_perf, Intel IA32_HWP_CAPABILITIES
