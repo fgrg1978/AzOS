@@ -7,6 +7,10 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
+# Kconfig DRV_INA219_PLACEMENT_KMODULE: the kernel placement's reads come from
+# the ring-0 host of INA219.AZ (`kernel_host::publish_module`), not from the
+# linked chip logic.
+kmodule = []
 # The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` (Kconfig SOC_STARFIVE, SOC_SPACEMIT).
 starfive = []
 spacemit = []

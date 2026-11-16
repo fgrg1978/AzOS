@@ -988,7 +988,7 @@ config BOARD_IO
 
 config AZ_MODULES
     # cargo-feature: az-modules
-    bool "Native driver modules (.az) in ring-3 hosts"
+    bool "Native driver modules (.az)"
     depends on !HWCLASS_EMBEDDED
     default n
     help
@@ -1000,15 +1000,50 @@ config AZ_MODULES
       host that verified it. A driver whose placement is `module` is then
       built on its own (`make az MOD=<name>`, signed) and loaded, unloaded
       or replaced by its host while the system runs, without a kernel
-      rebuild; no module code ever runs in the kernel. Needs no Linux
-      driver code (LINUX_DRIVERS), and the kernel holds no digest table for
-      it. A module's text is bound to its signed record for each slot, and
-      its epoch to the rollback floor of its name, kept in BOOTMETA with
-      BOOT_SLOTS (without it none is kept, and the boot says so). Cost: the
-      two calls, the signature check and one hash of the text, on the load
-      path only; nothing when off (both calls unassigned unless LINUX_DRIVERS
-      has them). Generic default n: no driver is a module unless its
-      placement says so.
+      rebuild. Module code runs in the kernel only with AZ_MODULES_KERNEL.
+      Needs no Linux driver code (LINUX_DRIVERS), and the kernel holds no
+      digest table for it. A module's text is bound to its signed record
+      for each slot, and its epoch to the rollback floor of its name, kept
+      in BOOTMETA with BOOT_SLOTS (without it none is kept, and the boot
+      says so). Cost: the two calls, the signature check and one hash of the
+      text, on the load path only; nothing when off (both calls unassigned
+      unless LINUX_DRIVERS has them). Generic default n: no driver is a
+      module unless its placement says so.
+
+config AZ_MODULES_KERNEL
+    # cargo-feature: az-kernel
+    bool "Native driver modules loaded into the kernel (ring 0)"
+    depends on AZ_MODULES
+    default n
+    help
+      Kernel feature `az-kernel`: the kernel loads a signed native module
+      itself, into ring 0 (a driver's `kmodule` placement, `d`): the same
+      NAME.AZ a ring-3 host loads, verified the same way (module key, key
+      role, rollback floor) before any byte of it is parsed. A driver a
+      safety decision reads, or one whose note does not allow the kernel or
+      must be linked in, is refused. The module runs in a slot of RAM
+      reserved at boot (AZ_KMOD_POOL_KIB), its text and data as far apart as
+      its signed record binds them, so the relocated text is the bound one;
+      the slot is read-write and not executable while the text is written,
+      then the text is sealed read-execute, never writable and executable at
+      once. Its kit imports become direct branches to the kernel's kit
+      functions, and the kernel calls it only at its landing pads. Unload
+      takes its grants back, then unseals and zeroes its slot; replace
+      prepares the new module in the other slot while the old one runs. A
+      fault in it is a kernel fault. Cost: the pool's RAM and the load path;
+      a call into the module is one indirect call, a kit call one direct
+      branch. Nothing when off. Generic default n.
+
+config AZ_KMOD_POOL_KIB
+    int "Ring-0 module pool (KiB)"
+    depends on AZ_MODULES_KERNEL
+    range 16 4096
+    default 128
+    help
+      RAM the boot reserves for native modules loaded into the kernel,
+      split in two slots: the running module's and its replacement's. Each
+      slot holds one module's text and data, each rounded up to pages (the
+      INA219 takes three pages). Taken whole at boot and never returned.
 
 choice DRV_INA219_PLACEMENT
     prompt "INA219 power monitor: placement"
@@ -1046,6 +1081,21 @@ choice DRV_INA219_PLACEMENT
           `restart` key says (on failure by default); the kernel reaches
           it by an endpoint call (`endpoint.powermon`). Only images that carry INADRV.ELF and
           start its row have the driver (today: the QEMU drivers disks).
+
+    config DRV_INA219_PLACEMENT_KMODULE
+        # cargo-feature: ina219-kmodule
+        bool "kmodule (INA219.AZ in ring 0)"
+        depends on AZ_MODULES_KERNEL
+        help
+          Kernel feature `ina219-kmodule`: a kernel task loads the signed
+          module INA219.AZ (crates/drivers/ina219/az, `make az MOD=ina219`)
+          from the boot volume into the kernel (AZ_MODULES_KERNEL), and
+          samples the chip through its exports at 10 Hz; the kernel API
+          reads its last sample directly, as with `kernel`. The kernel image
+          holds no chip logic: a change to it rebuilds and re-signs
+          INA219.AZ alone, which a replace loads without a reboot. The
+          built-in topology declares no INADRV.ELF row. A chip or module
+          fault is a kernel fault.
 
     config DRV_INA219_PLACEMENT_MODULE
         bool "module (INA219.AZ in ring 3)"

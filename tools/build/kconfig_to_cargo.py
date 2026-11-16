@@ -565,15 +565,16 @@ def image_trust_violation(cfg: dict[str, str]) -> Optional[str]:
 
 
 def placement_violations(cfg: dict[str, str]) -> list[str]:
-    """The `CONFIG_DRV_<NAME>_PLACEMENT_RING3=y` and `..._PLACEMENT_MODULE=y`
-    lines (a ring-3 host, linked or loading a `.az`) naming a driver that a
-    safety decision reads."""
+    """The `CONFIG_DRV_<NAME>_PLACEMENT_RING3=y`, `..._PLACEMENT_MODULE=y` and
+    `..._PLACEMENT_KMODULE=y` lines (a ring-3 host, linked or loading a `.az`,
+    or a `.az` loaded into the kernel) naming a driver that a safety decision
+    reads: those are linked into the kernel only."""
     safe = safety_read_drivers()
     out = []
     for k, v in cfg.items():
         if v != "y" or not k.startswith("CONFIG_DRV_"):
             continue
-        for tail in ("_PLACEMENT_RING3", "_PLACEMENT_MODULE"):
+        for tail in ("_PLACEMENT_RING3", "_PLACEMENT_MODULE", "_PLACEMENT_KMODULE"):
             if k.endswith(tail) and k[len("CONFIG_DRV_"):-len(tail)] in safe:
                 out.append(k)
     return out

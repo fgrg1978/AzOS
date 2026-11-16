@@ -46,6 +46,9 @@ mod call_task;
 // Where the INA219 power monitor runs, read from its topology row.
 #[cfg(feature = "board-io")]
 mod powermon;
+// Kconfig AZ_MODULES_KERNEL: native modules loaded into ring 0.
+#[cfg(feature = "az-kernel")]
+mod az_ring0;
 
 // Who has the console, the ring-3 user shell or the recovery console.
 mod console_mode;
@@ -467,6 +470,10 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
         // its first poll, with or without the QSBR clock hooks. A build
         // without LIVEPATCH refuses each row on the record.
         boot::install_livepatch();
+        // Kconfig AZ_MODULES_KERNEL: the ring-0 module pool, its RAM map's
+        // megapages split while one CPU runs.
+        #[cfg(feature = "az-kernel")]
+        crate::az_ring0::init_pool();
         #[cfg(feature = "trace-cost-probe")]
         crate::smokes::trace_cost_probe(ts_hz);
         #[cfg(feature = "lat-trace")]

@@ -294,10 +294,14 @@ INA219_AZ_SRC := crates/drivers/ina219/az/src/lib.rs crates/drivers/ina219/az/Ca
 $(AZ_OUT)/%/INA219.AZ: $(INA219_AZ_SRC) tools/keys/test_module_priv.bin
 	CARGO_TARGET_DIR="$(AZ_TGT)" python3 tools/build/az_module.py ina219 --isa $* --out $(AZ_OUT)
 	python3 tools/lint/chip_source_check.py ina219 $(AZ_OUT)/work/$*/*.o
-# The module the drivers disks carry next to INADRV.ELF, when it is one.
-INA219_AZ_RV64    = $(if $(INA219_AS_MODULE),$(AZ_OUT)/riscv64/INA219.AZ)
-INA219_AZ_AARCH64 = $(if $(INA219_AS_MODULE),$(AZ_OUT)/aarch64/INA219.AZ)
-INA219_AZ_X86_64  = $(if $(INA219_AS_MODULE),$(AZ_OUT)/x86_64/INA219.AZ)
+# Kconfig DRV_INA219_PLACEMENT_KMODULE: the kernel loads the same INA219.AZ
+# into ring 0 from the volume.
+INA219_AS_KMODULE = $(shell grep -qs '^CONFIG_DRV_INA219_PLACEMENT_KMODULE=y' $(or $(KCONFIG_CONFIG),.config) </dev/null && echo yes)
+# The module the drivers disks carry, for INADRV.ELF or for the kernel.
+INA219_AZ_ON_DISK = $(or $(INA219_AS_MODULE),$(INA219_AS_KMODULE))
+INA219_AZ_RV64    = $(if $(INA219_AZ_ON_DISK),$(AZ_OUT)/riscv64/INA219.AZ)
+INA219_AZ_AARCH64 = $(if $(INA219_AZ_ON_DISK),$(AZ_OUT)/aarch64/INA219.AZ)
+INA219_AZ_X86_64  = $(if $(INA219_AZ_ON_DISK),$(AZ_OUT)/x86_64/INA219.AZ)
 
 $(INA_DRV_ELF): $(INA_DRV_DIR)/src/main.rs $(INA_DRV_CHIP) $(INA_DRV_DIR)/Cargo.toml \
                $(LIBSYS_SRC) $(OUT_BUILD)/ina_drv.features
