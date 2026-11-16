@@ -17940,9 +17940,11 @@ fi
 #   loaded, unloaded and replaced through a fake host, every refusal (unsigned,
 #   tampered, another signature kind, an import outside the kit's table, a
 #   newer kit major or minor, a placement the note forbids, a grant the host
-#   lacks), and the module's code run on the host next to the linked-in chip.
-#   One canary per lifecycle and admission rule and one for the kernel's
-#   signature check, each failing its test alone.
+#   lacks), and the module's code run on the host next to the linked-in chip;
+#   the same file through the ring-0 platform (in the kernel's pool, W^X,
+#   direct kit stubs, landing pads, revoke on unload). One canary per
+#   lifecycle and admission rule and one for the kernel's signature check,
+#   each failing its test alone.
 # * `seccomp-tests (az-modules)`: with Kconfig AZ_MODULES only the module hosts
 #   (LXSRV.ELF, INADRV.ELF) list the module calls; without it LXSRV.ELF alone
 #   (the suite's default run).
@@ -17966,6 +17968,14 @@ elif make az MOD=ina219 >/dev/null 2>&1; then
         an_unknown_import_is_refused
     host_canary_row "az: kit major ignored canary (host)" azmod-tests kit-major-ignored-canary \
         newer_kit_major_is_refused
+    host_canary_row "az: placement ignored canary (host)" azmod-tests placement-ignored-canary \
+        ring0_refuses_linked_only
+    host_canary_row "az: ring-0 bound base canary (host)" azmod-tests ring0-bound-base-canary \
+        ring0_runs_in_its_pool
+    host_canary_row "az: ring-0 exec early canary (host)" azmod-tests ring0-exec-early-canary \
+        ring0_text_never_wx
+    host_canary_row "az: ring-0 unload keeps grant canary (host)" azmod-tests ring0-unload-keeps-grant-canary \
+        ring0_unload_revokes_all
 else
     printf "  %-26s" "azmod-tests..."; bad; echo "      make az MOD=ina219 failed"
 fi
