@@ -58,7 +58,7 @@ crates/core/limits/storage	0	0	0	0	1	0
 crates/core/limits/sys	0	0	0	0	1	0
 crates/core/linux-abi	0	0	0	0	1	0
 crates/core/lx-loader	0	0	0	0	1	0
-crates/core/mm	324	50	13	0	0	82
+crates/core/mm	326	50	13	0	0	82
 crates/core/ota	0	0	0	0	0	0
 crates/core/percpu	2	4	1	0	0	74
 crates/core/personality	0	0	0	0	1	0
@@ -120,7 +120,7 @@ crates/drivers/power	0	0	0	0	1	0
 crates/drivers/rc-esc	0	0	0	0	1	0
 crates/drivers/rtc	0	0	0	0	1	0
 crates/drivers/scsi	0	0	0	0	1	0
-crates/drivers/sensor	2	2	0	0	0	16
+crates/drivers/sensor	2	2	0	0	0	15
 crates/drivers/soc	0	0	0	0	1	0
 crates/drivers/sys	32	2	3	0	0	54
 crates/drivers/thermal	0	0	0	0	1	0
@@ -139,7 +139,7 @@ crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
 crates/net/stack	20	0	2	0	0	57
 crates/net/tftp	0	0	0	0	1	-
-kernel	410	15	10	52	0	55
+kernel	421	15	10	52	0	56
 micro	20	4	0	0	0	67
 tools/bench/linux_seccomp_launch	11	2	0	2	0	-
 tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-
@@ -202,4 +202,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	479
+@unsafe-share	480
