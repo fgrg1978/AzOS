@@ -293,6 +293,7 @@ class Script(unittest.TestCase):
         self.assertIn("file %s\n" % self.elf, text)
         self.assertIn("target remote 127.0.0.1:4321\n", text)
         self.assertIn("define azos-slide", text)
+        self.assertIn("gdb/azos.py\n", text)
         self.assertIn("set $azos_slide = (unsigned long)$arg0 - (unsigned long)&_text_start\n", text)
         self.assertIn("symbol-file %s -o $azos_slide\n" % self.elf, text)
 
@@ -324,12 +325,14 @@ class Script(unittest.TestCase):
         sys.modules["lldb"] = types.ModuleType("lldb")
         try:
             exec(compile(text, script, "exec"), ns)
+            ns["__lldb_init_module"](dbg, {})
         finally:
             del sys.modules["lldb"]
-        ns["__lldb_init_module"](dbg, {})
+            sys.modules.pop("azos_lldb", None)
         self.assertEqual(calls[0], "target create " + self.elf)
-        self.assertIn("debug_aarch64.azos_slide azos-slide", calls[1])
-        self.assertEqual(calls[2], "gdb-remote 127.0.0.1:4321")
+        self.assertTrue(any(c.endswith("azos_lldb.cmd_az_tasks az-tasks") for c in calls))
+        self.assertTrue(any("debug_aarch64.azos_slide azos-slide" in c for c in calls))
+        self.assertEqual(calls[-1], "gdb-remote 127.0.0.1:4321")
         calls.clear()
         res = types.SimpleNamespace(SetError=lambda m: calls.append(m))
         ns["azos_slide"](dbg, "0xffffffff81200000", res, {})

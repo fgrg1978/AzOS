@@ -284,6 +284,8 @@ tools/forensic/decision_replay/**	records
 tests/host/decision-replay-tests/**	records
 Documentation/observability.md	records
 tools/dev/{perfetto_export,symbolize_bt}.py	records
+Documentation/debugging.md	records
+tools/dev/gdb/**	records
 tools/image/azos_records.py	records
 tools/gate/ktest_registry.py	records
 kernel/src/canary_rt.rs	records
