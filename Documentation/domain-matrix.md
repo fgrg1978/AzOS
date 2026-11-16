@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 939. Domains: 11.
+Options and choices: 943. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 902 | 248 | 37 | 0 |
-| robot | 935 | 286 | 4 | 32 |
-| industrial | 903 | 271 | 36 | 0 |
-| automotive | 902 | 271 | 37 | 0 |
-| firmware | 862 | 195 | 77 | 0 |
-| iot-hmi | 902 | 270 | 37 | 0 |
-| wearable | 862 | 207 | 77 | 0 |
-| gateway | 902 | 265 | 37 | 0 |
-| desktop | 902 | 281 | 37 | 0 |
-| server | 902 | 277 | 37 | 0 |
-| microvm | 902 | 232 | 37 | 0 |
+| generic | 906 | 250 | 37 | 0 |
+| robot | 939 | 286 | 4 | 32 |
+| industrial | 907 | 271 | 36 | 0 |
+| automotive | 906 | 273 | 37 | 0 |
+| firmware | 862 | 195 | 81 | 0 |
+| iot-hmi | 906 | 272 | 37 | 0 |
+| wearable | 862 | 207 | 81 | 0 |
+| gateway | 906 | 267 | 37 | 0 |
+| desktop | 906 | 283 | 37 | 0 |
+| server | 906 | 279 | 37 | 0 |
+| microvm | 906 | 232 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -122,6 +122,7 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `USERSPACE_BUZZDRV` | BUZZDRV.ELF (userspace/drivers/buzz_drv) | ○ | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_GPIODRV` | GPIODRV.ELF (userspace/drivers/gpio_drv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
+| `USERSPACE_HIDDRV` | HIDDRV.ELF (userspace/drivers/hid_drv) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USERSPACE_INADRV` | INADRV.ELF (userspace/drivers/ina_drv) | ○ | ● | ● | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_RNGDRV` | RNGDRV.ELF (userspace/drivers/rng_drv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_RTCDRV` | RTCDRV.ELF (userspace/drivers/rtc_drv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1432,6 +1433,8 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DRV_USB_HID_PLACEMENT_KERNEL` | kernel | ● | ○ | ○ | ● | — | ● | — | ● | ● | ● | ○ |
+| `DRV_USB_HID_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USB_ADMIT_WITHOUT_ROWS` | USB: devices bind class drivers when the topology has no \[usb.\*\] row | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USB_CDC` | USB CDC devices: network adapters (ECM, NCM) as NICs, serial devices (ACM) as Uart ports | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
 | `USB_CDC_CONSOLE` | USB serial console: the console on the first CDC-ACM device that comes up | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
@@ -1448,3 +1451,4 @@ On by default in exactly one domain, available in others:
 | `USB_UVC` | USB video class (UVC webcams) as the perception camera | — | ● | — | — | — | — | — | — | — | — | — |
 | `USB_VOLUME_REPAIR` | USB volume: repair a dirty stick at plug | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 | `USB_XHCI` | xHCI host controller (USB 3.x/2.0/1.1, PCI class 0C0330 and device tree) | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ○ |
+| choice `DRV_USB_HID_PLACEMENT` | USB HID class driver: placement | ● KERNEL | ○ | ○ | ● KERNEL | — | ● KERNEL | — | ● KERNEL | ● KERNEL | ● KERNEL | ○ |
