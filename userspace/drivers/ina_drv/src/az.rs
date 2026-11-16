@@ -32,6 +32,8 @@ const ISA: azos_lx_loader::Isa = azos_lx_loader::Isa::Riscv64;
 const ISA: azos_lx_loader::Isa = azos_lx_loader::Isa::Aarch64;
 #[cfg(target_arch = "x86_64")]
 const ISA: azos_lx_loader::Isa = azos_lx_loader::Isa::X86_64;
+#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
+compile_error!("ina_drv: a .az module host needs its ISA's relocation set");
 
 /// The bus a module call is made with: set for the length of one call into
 /// the module, which runs on the caller's thread under the caller's lock.
