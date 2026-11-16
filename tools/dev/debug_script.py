@@ -3,12 +3,13 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """debug_script.py — the debugger script of `make debug`.
 
-    debug_script.py <riscv64|aarch64|x86_64> <kernel ELF> [--port N] [--out-dir DIR]
+    debug_script.py <riscv64|aarch64|x86_64> <kernel ELF> [--port N] [--out-dir DIR] [--config KCONFIG]
 
 Writes DIR/debug_<isa>.gdb or DIR/debug_<isa>.py (an lldb module), picks the
 debugger that serves the ISA from what is installed, and prints the command
 that starts it. The script loads the ELF's symbols, connects to QEMU's gdbstub
-on 127.0.0.1:PORT, and defines `azos-slide`.
+on 127.0.0.1:PORT, and defines `azos-slide` and the `az-*` commands of gdb/
+(az-tasks, az-cpus, az-caps, az-dmesg, az-config).
 
 KASLR: the kernel runs at a random base, so the ELF's addresses do not match
 the running image until the debugger is told the base. The console prints it:
@@ -27,6 +28,8 @@ import shlex
 import shutil
 import sys
 
+HELPERS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gdb")
+
 # In preference order. A name ending in `lldb` is driven with the module,
 # every other with a gdb script.
 DEBUGGERS = {
@@ -39,6 +42,8 @@ GDB_SCRIPT = """\
 set pagination off
 set confirm off
 file {elf}
+set $azos_kconfig = "{config}"
+source {helpers}/azos.py
 define azos-slide
   symbol-file {elf}
   set $azos_slide = (unsigned long)$arg0 - (unsigned long)&_text_start
@@ -52,10 +57,14 @@ target remote 127.0.0.1:{port}
 """
 
 LLDB_MODULE = '''\
+import sys
+
 import lldb
 
 ELF = {elf!r}
 ADDR = "127.0.0.1:{port}"
+HELPERS = {helpers!r}
+CONFIG = {config!r}
 
 
 def azos_slide(debugger, command, result, internal_dict):
@@ -76,6 +85,10 @@ def azos_slide(debugger, command, result, internal_dict):
 
 def __lldb_init_module(debugger, internal_dict):
     debugger.HandleCommand("target create " + ELF)
+    sys.path.insert(0, HELPERS)
+    import azos_lldb
+    azos_lldb.KCONFIG = CONFIG
+    azos_lldb.__lldb_init_module(debugger, internal_dict)
     debugger.HandleCommand("command script add -f " + __name__ + ".azos_slide azos-slide")
     debugger.HandleCommand("gdb-remote " + ADDR)
 '''
@@ -90,18 +103,19 @@ def pick_debugger(isa, path=None):
     return None
 
 
-def write_script(isa, elf, port, out_dir, debugger):
+def write_script(isa, elf, port, out_dir, debugger, config=""):
     """Write the script for `debugger`; return the command line that starts it."""
     os.makedirs(out_dir, exist_ok=True)
     elf = os.path.abspath(elf)
+    config = os.path.abspath(config) if config else ""
     if os.path.basename(debugger) == "lldb":
         script = os.path.join(out_dir, "debug_%s.py" % isa)
         with open(script, "w") as f:
-            f.write(LLDB_MODULE.format(elf=elf, port=port))
+            f.write(LLDB_MODULE.format(elf=elf, port=port, helpers=HELPERS, config=config))
         return [debugger, "-o", "command script import " + script], script
     script = os.path.join(out_dir, "debug_%s.gdb" % isa)
     with open(script, "w") as f:
-        f.write(GDB_SCRIPT.format(elf=elf, port=port))
+        f.write(GDB_SCRIPT.format(elf=elf, port=port, helpers=HELPERS, config=config))
     return [debugger, "-q", "-x", script], script
 
 
@@ -118,6 +132,7 @@ def main(argv=None):
     ap.add_argument("elf")
     ap.add_argument("--port", type=int, default=1234)
     ap.add_argument("--out-dir", default=".")
+    ap.add_argument("--config", default="", help="the Kconfig file the build was made with (az-config reads it)")
     a = ap.parse_args(argv)
     if not os.path.isfile(a.elf):
         print("debug_script: no kernel ELF at %s (make build first)" % a.elf, file=sys.stderr)
@@ -127,7 +142,7 @@ def main(argv=None):
         print("debug_script: no debugger for %s on this host, looked for: %s"
               % (a.isa, " ".join(DEBUGGERS[a.isa])), file=sys.stderr)
         return 1
-    cmd, script = write_script(a.isa, a.elf, a.port, a.out_dir, debugger)
+    cmd, script = write_script(a.isa, a.elf, a.port, a.out_dir, debugger, a.config)
     print(" ".join(shlex.quote(c) for c in cmd))
     return 0
 

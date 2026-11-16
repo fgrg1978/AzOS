@@ -17132,6 +17132,14 @@ printf "  %-26s" "debug tools tests..."
 if dbgt_out="$(python3 "${REPO_ROOT}/tools/dev/test_debug.py" 2>&1)"; then ok
 else bad; printf '%s\n' "$dbgt_out" | grep -E "^(FAIL|ERROR)" | sed 's/^/      /'; fi
 fi; ci_row_end
+# The debugger commands of `make debug` (tools/dev/gdb): the task table, CPUs,
+# capability tables and kernel log decoded from a memory image laid out with a
+# captured DWARF layout, stale-stamp and reused-table canaries included. No debugger, no QEMU.
+if ci_row_begin "az debugger tests"; then
+printf "  %-26s" "az debugger tests..."
+if azd_out="$(python3 "${REPO_ROOT}/tools/dev/gdb/test_azos.py" 2>&1)"; then ok
+else bad; printf '%s\n' "$azd_out" | grep -E "^(FAIL|ERROR)" | sed 's/^/      /'; fi
+fi; ci_row_end
 # The stall attach tool (tools/dev/stall_attach.py): the stall decision, the watcher's
 # verdicts, a dump of a small ELF against a fake monitor, canaries included. No QEMU.
 if ci_row_begin "stall attach tests"; then
