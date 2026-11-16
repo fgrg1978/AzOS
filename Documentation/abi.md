@@ -25,6 +25,7 @@ Contents:
 - [The vDSO](#the-vdso)
 - [The version header](#the-version-header)
 - [ABI version](#abi-version)
+- [The v1 freeze](#the-v1-freeze)
 - [Other shared definitions](#other-shared-definitions)
 
 ## Entering the kernel
@@ -83,7 +84,7 @@ constants), `config/kernel/Kconfig.ipc` (`SYSCALL_LEAN_ENTRY`).
 
 There are 30 native calls, numbered densely from 1. Everything else is an op
 of `SYS_INVOKE`. A number at or above `SYS_NR_RESERVED_UPPER` (34) is
-unassigned and answers `-1`. A call added to the table takes the next number
+unassigned and answers `Unsupported`. A call added to the table takes the next number
 and raises that constant. The Linux personality and the ring-3 Linux runtime
 use the Linux numbers, which are translated; they are not in this table.
 
@@ -217,9 +218,10 @@ replies a1..a4 (register form) / MsgDesc.words (descriptor form)
 The op is read in the namespace of the handle's type. A handle is the only
 address: there is no path, task id or integer descriptor in the call. The
 kernel resolves the handle in the caller's table, checks the right the op
-needs, then runs the op. An unknown op is `Invalid`; a handle of a type with
-no ops is `CapKind`, and an op whose kind field is not the handle's kind is
-`Invalid`. A bit of the op word other than the op and `INVOKE_REGS`
+needs, then runs the op. An op of the handle's kind that this kernel does not
+have (one a newer minor of the ABI adds, a retired one, or none at all) is
+`Unsupported`; a handle of a type with no ops is `CapKind`, and an op whose
+kind field is not the handle's kind is `Invalid`. A bit of the op word other than the op and `INVOKE_REGS`
 (`INVOKE_FLAGS_KNOWN`) is `Invalid`. An op whose class the image profile does
 not grant is handled like an unlisted syscall number: the task is killed, or
 the use is recorded in audit mode.
@@ -475,9 +477,9 @@ status. A number is never renumbered or reused; a new status takes `LAST + 1`,
 so `LAST` tells which statuses a kernel names. The numbers overlap Linux's
 errnos and mean other things.
 
-The errors surface is versioned by `error::STATUS_VERSION` alone (1);
-`ABI_VERSION` versions the syscall surface. An added status needs no new
-version, and a renumbering or a removal is not allowed. The enum, `Status::ALL`
+The errors surface is versioned by `error::STATUS_VERSION` alone (1.0); `ABI`
+versions the syscall surface. An added status raises the minor, and a
+renumbering or a removal is not allowed. The enum, `Status::ALL`
 and the text come from one list in `error.rs`, and `tests/host/abi-tests` holds
 every (name, number) pair written out.
 
@@ -580,8 +582,8 @@ offsets both sides read; a field moved in one fails the build of the other.
 | 56 | u64 | `ticks_base` | `VDSO_TICKS_BASE_OFFSET` |
 | 64 | u64 | `counter_mult` | `VDSO_COUNTER_MULT_OFFSET`, 32.32 fixed point |
 | 72 | u64 | `hwcap2` | `VDSO_HWCAP2_OFFSET`, overflow word; no bit defined |
-| 80 | u32 | `layout_version` | `VDSO_LAYOUT_VERSION` (2) |
-| 84 | u32 | `abi_version` | `ABI_VERSION` |
+| 80 | u32 | `layout_version` | `VDSO_LAYOUT_VERSION` (1.0 as its word, major in bits 0..16, minor in 16..32) |
+| 84 | u32 | `abi_version` | `ABI_VERSION` (`ABI`, 1.0, as its word) |
 | 88 | 32 B | `clock` | `ClockWords`: generation u32, pad u32, `real`, `tai`, `boot` (u64 each) |
 
 `flags`, `timebase_hz`, `hwcap`, the counter scale, `hwcap2`, `layout_version`
@@ -678,11 +680,11 @@ asserts its struct against them with `offset_of!`):
 | 64 | 10 slots of 64 B | sensor slots (`VTP_SENSORS`, stride `VTP_SENSOR_STRIDE`) |
 
 A sensor slot: `seq` u32, `len` u32, `stamp` u64 (timebase counter at
-publication), `data` up to `VTP_SENSOR_DATA_MAX` (32) bytes at offset 16, and,
-from layout version 2, `acq_ns` u64 at offset 48 (when the value was acquired on
-the vDSO clock; 0 unknown). There are `VTP_SENSOR_SLOTS` (10) slots, sensor types
-0 to 9. A layout-version-1 reader keeps working: version 2 only adds `acq_ns`
-in what was padding. `azos_libsys::vdso_task_counters()` and
+publication), `data` up to `VTP_SENSOR_DATA_MAX` (32) bytes at offset 16, and
+`acq_ns` u64 at offset 48 (when the value was acquired on the vDSO clock; 0
+unknown). There are `VTP_SENSOR_SLOTS` (10) slots, sensor types 0 to 9. The
+page's layout version (`VDSO_TASK`, 1.0) is the `u32` at `VTP_VERSION` (4); a
+reader takes any minor of its major. `azos_libsys::vdso_task_counters()` and
 `vdso_sensor_read()` read the page.
 
 Source: `crates/core/abi/src/vdso.rs`, `crates/core/mm/src/vdso.rs`,
@@ -709,49 +711,115 @@ next to its struct:
 
 | Surface | Major | Minor | Size | Written by | Read by |
 |---|---:|---:|---:|---|---|
-| `SpawnReq` (`SPAWN_REQ_*`) | 5 | 0 | 192 | the spawner | the kernel (`check_shape`) |
-| `StartupBlock` (`STARTUP_*`) | 3 | 0 | 128 | the kernel | `libsys`, `stdrt` (`validate`) |
-| `MsgDesc` (`MSG_*`) | 2 | 0 | 232 | both | the kernel (`version_ok`), servers |
-| io_ring page (`IO_RING_*`) | 7 | 0 | 3624 | the kernel, as one word at offset 0 | `libsys` (`Ring::adopt`) |
+| `SpawnReq` (`SPAWN_REQ_*`) | 1 | 0 | 192 | the spawner | the kernel (`check_shape`) |
+| `StartupBlock` (`STARTUP_*`) | 1 | 0 | 128 | the kernel | `libsys`, `stdrt` (`validate`) |
+| `MsgDesc` (`MSG_*`) | 1 | 0 | 232 | both | the kernel (`version_ok`), servers |
+| io_ring page (`IO_RING_*`) | 1 | 0 | 3624 | the kernel, as one word at offset 0 | `libsys` (`Ring::adopt`) |
 
 Every minor taken today is 0, so each check is two compares against
 constants (the minor's is `>= 0` and folds away).
 
+When the kernel writes a descriptor back (the answer of a call, an accepted
+call, the reply words of `SYS_INVOKE`'s descriptor form), it writes no more
+than the size its writer declared in the header, and never more than its own
+struct (`MsgDesc::write_back_len`). An accept reads the server's header first:
+a buffer of another major, or shorter than the descriptor, is `Invalid` and
+nothing is written; `libsys::ipc::accept_msg` fills the header.
+
 ## ABI version
 
-`ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 10: version 3's table (version
-2's, with the descriptor-form `SYS_IPC_ACCEPT` reading `a1` as flags) with the
-native statuses (4), native sockets (5), the typed native calls (6: the stop
-reason, the exit note, the startup roles, the native file and memory words,
-`Cap<Thread>`), the refused unread words (7: the unused descriptor fields
-of `SYS_INVOKE`, a sent badge, a handle word past 32 bits, `DOMAIN_WAIT`'s
-`TimedOut`, `DOMAIN_CHILD_CAP` and `DOMAIN_SUP_GIVE_UP` in `CLASS_ADMIN`, and
-the tolerant exit note and stat record) and the handles where task ids were
-(8: `DOMAIN_WAIT` on a child's `Cap<Domain>` or `DOMAIN_SELF` with the note in
-its reply word, `DOMAIN_SUP_GIVE_UP`'s and `SYS_SCHEDCTL`'s handle) and the
-[version header](#the-version-header) at the start of the four structs that
-cross the boundary whole (9), and the launch grant named by handle (10:
-`SYS_SPAWN_EX` takes the `Cap<Launch>` in `a0` and the path in `a2`,
-`CAP_INFO_LAUNCH` finds a grant by name). It versions the syscall surface; the statuses
-have their own `STATUS_VERSION`, and each of the four structs its header (the
-io_ring page's major 7: the header at the page's start; an entry with an
-unnamed flag bit or a field its opcode does not read is refused). A program and a kernel compare it at two places:
+`ABI` (`crates/core/abi/src/lib.rs`) is the version of the native ABI: the
+syscall table, the `SYS_INVOKE` ops, the handle format and the shared
+definitions without a version of their own. It is a `version::Version`, 1.0,
+and `ABI_VERSION` is its word (major in bits 0..16, minor in 16..32: 1 for
+1.0). The statuses have their own `STATUS_VERSION`, and each of the four
+structs its header. A program and a kernel compare it at two places, by one
+rule (`Version::serves`): the kernel serves a program of its own major and a
+minor no newer than its own.
 
-- **The loader.** `libsys` embeds an ELF note `.note.azos.abi` (name `AZOS`,
-  type `ABI_NOTE_TYPE` = 1, the version as a 4-byte descriptor). The kernel's
-  ELF loader refuses an image whose note names another version. An image with
-  no note is not refused.
-- **The vDSO.** The kernel writes the version it implements at
-  `VDSO_ABI_VERSION_OFFSET` (84); `azos_libsys::abi_matches()` compares it with
-  the version the program was built against.
+- **The loader.** `libsys` and `stdrt` embed an ELF note `.note.azos.abi`
+  (name `AZOS`, type `ABI_NOTE_TYPE` = 2, `ABI_VERSION` as a 4-byte
+  descriptor). The kernel's ELF loader refuses, by name
+  (`elf_bounds::AbiRefusal`, logged with the kernel's version): an image of
+  another major (`Major`), of a newer minor (`Newer`), one built before the
+  freeze, whose note has type `ABI_NOTE_TYPE_PRE_V1` = 1 whatever number it
+  names (`PreFreeze`), and an `AZOS` note of either type whose descriptor is
+  not 4 bytes (`Malformed`). `SYS_SPAWN_EX` answers `AbiVersion` (14,
+  `SpawnError::Abi`); an exec answers its usual refusal. An image with no
+  note (a Linux program, a hand-assembled test) is not refused.
+- **The vDSO.** The kernel writes `ABI_VERSION` at `VDSO_ABI_VERSION_OFFSET`
+  (84); `azos_libsys::abi_matches()` asks it to serve the version the program
+  was built against.
 
-`Status::AbiVersion` (14) names a version mismatch; neither check above
-returns it (the loader refuses the image, and `abi_matches()` returns a bool).
+A package's `abi` (`crates/core/pkg`) is the same word, admitted by the same
+rule.
 
-The vDSO page has its own `layout_version` (`VDSO_LAYOUT_VERSION`), separate
-from `ABI_VERSION`.
+The vDSO page has its own layout version (`VDSO_LAYOUT`, 1.0), separate from
+`ABI`.
 
-Source: `crates/core/abi/src/lib.rs`, `crates/core/abi/src/vdso.rs`.
+Source: `crates/core/abi/src/lib.rs`, `crates/core/abi/src/version.rs`,
+`crates/core/abi/src/vdso.rs`, `crates/core/image/src/elf_bounds.rs`.
+
+## The v1 freeze
+
+The ABI surfaces froze at 1.0 (`version::ABI_V1`), all but `CAPS.TOML` (1.0, was 9.1),
+which is tracked and not yet frozen. From the freeze a surface only grows by adding: a new
+number, op, field at the end, variant, record kind or key, with the surface's
+minor raised in the same change. Nothing that is there is renumbered, moved,
+changes meaning or goes away; such a change is a new major, which a reader
+refuses.
+
+One scheme serves every surface: `major` and `minor` (`version::Version`, or
+the first four bytes of `version::Header`). A data reader takes any minor of
+its major and skips what it does not know (`Version::reads`, `version::check`
+with the struct's size); a provider serves a consumer of its major and a
+minor no newer than its own (`Version::serves`). A format whose wire carries
+the major alone keeps a `*_MINOR` constant beside it: the additions since the
+major.
+
+| Surface | Version | Where |
+|---|---|---|
+| syscall table, `SYS_INVOKE` ops, handles, shared types | `ABI` 1.0 | `crates/core/abi` |
+| statuses | `STATUS_VERSION` 1.0 | `abi::error` |
+| `SpawnReq`, `StartupBlock` | 1.0, 1.0 | `abi::ushell` |
+| io_ring page | 1.0 | `abi::io_ring` |
+| `MsgDesc` | 1.0 | `abi::ipc_msg` |
+| vDSO page, per-task page | `VDSO_LAYOUT` 1.0, `VDSO_TASK` 1.0 | `abi::vdso` |
+| ELF note | type 2, the `ABI` word | `abi` |
+| IDL interfaces | each its `level` (the minor of its methods) | `#[azos_interface]` |
+| record region | 1.0 | `azos_rings::region::record` |
+| security log | 1.0 (the `v1` line tag and the hash-chain tag carry it) | `azos_seclog` |
+| decision records, full and compact | 1.0, 1.0 | `azos_decision::prov` |
+| node RPC frame | 1.0 | `userspace/lib/rpc` |
+| e-stop frame | 1.0 | `azos_actuation::estop_ingress` |
+| package container, index, index body | 1.0, 1.0, 1.0 | `azos_pkg` |
+| OTA header, delta | 1.0, 1.0 | `azos_ota` |
+| `CAPS.TOML` | 1.0 (`format`, `format_minor`) | `azos_topology::parser` |
+| `CONFIG.SIG` sidecar | 1.0 | `azos_topology::verify` |
+| extension contract | `API_LEVEL` 1, `API_MINOR` 0 | `azos_ext_api` |
+| lx host ABI | 1.0 | `lxsrv`, `crates/drivers/lx/HOST_ABI` |
+| monitor ABI | 1.0 | `azos_hyp_api` |
+| audit contract | 1.0 | `userspace/lib/audit` |
+
+`tools/lint/abi_snapshot.py` holds the rule. It reads every surface's facts
+from the sources (numbers, op words, struct fields and their order, sizes,
+tags, interface methods) and compares them with `tools/lint/abi_snapshot.tsv`.
+On a frozen surface it refuses a removal, a change, another major, a lower
+minor and an addition with no minor raised, and asks for `--write` on an
+addition with its minor raised.
+
+A value a kernel does not have answers `Unsupported` in every selector space:
+an unassigned syscall number, a `SYS_INVOKE` op of the handle's kind, a
+`SYS_CAP_INFO` query, a futex operation, an io_ring opcode. A program built
+against a newer minor tells it from a malformed call (`Invalid`).
+
+Besides `CAPS.TOML`, two tracked surfaces are not frozen. `libsys`'s Rust signatures are the
+source library a program links; its binary contract with the kernel is the
+frozen syscall, vDSO and note surfaces. The Kconfig symbol names choose what
+a build contains; a running program sees a build's choices only through the
+frozen surfaces (an op that answers `Unsupported`, the vDSO's capability
+words, what `SYS_CAP_INFO` finds), never a symbol's name. Both are reported,
+not refused.
 
 ## Other shared definitions
 
@@ -760,11 +828,9 @@ ring-3 users share:
 
 | Module | What it defines |
 |---|---|
-| `ushell` | The `SYS_SPAWN_EX` request block (`SpawnReq` major 5, 192 bytes, `SPAWN_F_*`, the lend list: one entry per `Role` (`In`, `Out`, `Log`, `Console`, `Grant(n)`) with its `Shape` and its entry kind `MOVE_KIND_HANDLE`, `MOVE_KIND_ENDPOINT`, `MOVE_F_OFFER`), the `StartupBlock` (128 bytes, major 3: the roles lent, found by word, never by slot) a spawned child receives in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
+| `ushell` | The `SYS_SPAWN_EX` request block (`SpawnReq` 1.0, 192 bytes, `SPAWN_F_*`, the lend list: one entry per `Role` (`In`, `Out`, `Log`, `Console`, `Dir`, `Grant(n)`) with its `Shape` and its entry kind `MOVE_KIND_HANDLE`, `MOVE_KIND_ENDPOINT`, `MOVE_F_OFFER`), the `StartupBlock` (128 bytes, 1.0: the roles lent, found by word, never by slot) a spawned child receives in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
 | `io_ring` | The io_ring page as ring 3 sees it: the version header at 0, offsets, ring sizes, opcodes and flags; the kernel's `IoRing` asserts its layout against them. |
 | `version` | The version header of the four structs that cross the boundary whole, and `check`. |
-| `ushell` | The `SYS_SPAWN_EX` request block (`SpawnReq` version 4, 184 bytes, `SPAWN_F_*`, the lend list: one entry per `Role` (`In`, `Out`, `Log`, `Console`, `Dir`, `Grant(n)`) with its `Shape` and its entry kind `MOVE_KIND_HANDLE`, `MOVE_KIND_ENDPOINT`, `MOVE_F_OFFER`), the `StartupBlock` (120 bytes, version 2: the roles lent, found by word, never by slot) a spawned child receives in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
-| `io_ring` | The io_ring page as ring 3 sees it: offsets, ring sizes, opcodes and flags; the kernel's `IoRing` asserts its layout against them. |
 | `foreign` | `ForeignFrame`, its alignment and red zone, the user flags mask, and the window the ring-3 runtime is mapped in (`RUNTIME_BASE`..`RUNTIME_LIMIT`, above the vDSO). |
 | `exit_note` | How a task ended (`ExitNote`, one 32-bit word: `Exited(code)` · `Stopped { forced, reason }` · `Faulted(kind)` · `Breach { kind, what }` · `Limit(what)`), the word `DOMAIN_WAIT`'s status, the death notice's `source_id` and the exit record carry; `Exited(0)` is 0. The Linux faces of a note (`128 + n`, the `wait4` status) are `azos_linux_abi::exit_status`'s. |
 | `trace` | The tracer's event classes and event ids, used with the `LOG_TRACE_*` ops. |

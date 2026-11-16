@@ -142,13 +142,15 @@ pub const VTP_SENSOR_DATA: usize = 16;
 pub const VTP_SENSOR_DATA_MAX: usize = 32;
 /// Sensor types with a slot: `SENSOR_TYPE_IMU` (0) ..= `SENSOR_TYPE_POWER` (9).
 pub const VTP_SENSOR_SLOTS: usize = 10;
-/// `u32` at offset 4: the per-task page's layout version.
+/// `u32` at offset 4: the per-task page's layout version, [`VDSO_TASK`] as its
+/// word.
 pub const VTP_VERSION: usize = 4;
-/// Layout version the kernel writes. Version 2 adds
-/// [`VTP_SENSOR_ACQ_NS`] in what was the slot's padding; every version-1
-/// offset is unchanged, so a version-1 reader keeps working.
-pub const VDSO_TASK_VERSION: u32 = 2;
-/// `u64` inside a slot, version >= 2: when the published value was ACQUIRED,
+/// The per-task page's layout version ([`crate::version`]): a reader takes any
+/// minor of its major and reads the offsets it knows.
+pub const VDSO_TASK: crate::version::Version = crate::version::Version::new(1, 0);
+/// [`VDSO_TASK`] as the word the kernel writes at [`VTP_VERSION`].
+pub const VDSO_TASK_VERSION: u32 = VDSO_TASK.to_word();
+/// `u64` inside a slot: when the published value was ACQUIRED,
 /// on the vDSO clock in nanoseconds (`azos_abi::sensor_sample`); 0 =
 /// unknown. Written inside the page seqlock with the payload it stamps.
 /// `stamp` (offset 8) stays the timebase counter at PUBLICATION.
@@ -205,17 +207,22 @@ pub const VDSO_HWCAP2_OFFSET: usize = 72;
 /// boot, before the first user task, outside the seqlock (like `flags` and
 /// `hwcap`).
 pub const VDSO_LAYOUT_VERSION_OFFSET: usize = 80;
-/// Layout version the kernel writes.
-pub const VDSO_LAYOUT_VERSION: u32 = 2;
-/// Byte offset of the ABI version (`u32`): [`crate::ABI_VERSION`], the version
-/// of the native ABI this kernel implements. Written once by the kernel at boot,
-/// before the first user task, outside the seqlock. `libsys::abi_matches`
-/// compares it with the version the program was built against.
+/// The page's layout version ([`crate::version`]): a reader takes any minor
+/// of its major and reads the offsets it knows.
+pub const VDSO_LAYOUT: crate::version::Version = crate::version::Version::new(1, 0);
+/// [`VDSO_LAYOUT`] as the word the kernel writes at
+/// [`VDSO_LAYOUT_VERSION_OFFSET`].
+pub const VDSO_LAYOUT_VERSION: u32 = VDSO_LAYOUT.to_word();
+/// Byte offset of the ABI version (`u32`): [`crate::ABI_VERSION`], the
+/// `major.minor` word of the native ABI this kernel implements. Written once
+/// by the kernel at boot, before the first user task, outside the seqlock.
+/// `libsys::abi_matches` asks it to serve the version the program was built
+/// against.
 pub const VDSO_ABI_VERSION_OFFSET: usize = 84;
 /// Byte offset of the clock words ([`crate::time::ClockWords`], 32 bytes to the
 /// end of the page's data): the real, TAI and boot offsets that
 /// `libsys::clock_now` adds to the monotonic clock, under their own
-/// seqlock generation (not the page's `seq`). Layout version 2.
+/// seqlock generation (not the page's `seq`).
 pub const VDSO_CLOCK_WORDS_OFFSET: usize = 88;
 
 // ── aarch64 (ID registers, `arch/aarch64/src/features.rs`) ──────

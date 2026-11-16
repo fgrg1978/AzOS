@@ -272,8 +272,7 @@ fn a_ring_destroyed_after_an_exec_leaves_the_new_images_mapping() {
 /// `azos_abi::io_ring::HEADER` through the task's own mapping.
 ///
 /// **Canary.** Delete the `header.store(..)` in `io_ring_create`: this goes
-/// red (the page is zeroed, so the word reads 0). Store major 6, the layout
-/// with the version word at the tail: red.
+/// red (the page is zeroed, so the word reads 0). Store another major: red.
 #[test]
 fn the_kernel_writes_the_layout_version_at_setup() {
     let _g = serial();
@@ -283,7 +282,7 @@ fn the_kernel_writes_the_layout_version_at_setup() {
     assert!(azos_sched::copy_from_user(word.as_mut_ptr(), va + azos_abi::io_ring::HEADER, 8));
     let h = azos_abi::version::Header::from_word(u64::from_le_bytes(word));
     assert_eq!(h, azos_abi::io_ring::IO_RING_VERSION);
-    assert_eq!((h.major, h.minor, h.size as usize), (7, 0, azos_abi::io_ring::RING_LAYOUT_SIZE), "major 7: the header at the page's start");
+    assert_eq!((h.major, h.minor, h.size as usize), (1, 0, azos_abi::io_ring::RING_LAYOUT_SIZE), "1.0: the header at the page's start");
     // The kernel's own view of the same page agrees.
     assert_eq!(unsafe { (*ring).header.load(Ordering::Acquire) }, h.to_word());
     assert_eq!(unsafe { (*ring).deadline.load(Ordering::Acquire) }, 0, "no pass deadline until ring 3 writes one");

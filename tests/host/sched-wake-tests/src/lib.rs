@@ -2004,7 +2004,13 @@ mod ready_list_tests {
 
 #[cfg(test)]
 mod abi_note_tests {
-    use super::elf_bounds::abi_note_version;
+    use super::elf_bounds::{abi_note, AbiNote};
+    use azos_abi::version::Version;
+
+    /// The note as a kernel of note type 2 (pre-freeze type 1) reads it.
+    fn abi_note_version(elf: &[u8], ph: usize, _: u32) -> Option<AbiNote> {
+        abi_note(elf, ph, 2, 1)
+    }
 
     /// An ELF-shaped blob: a 56-byte program header at 0 naming the note
     /// segment at 64, `len` bytes long, followed by `notes`.
@@ -2034,17 +2040,19 @@ mod abi_note_tests {
     #[test]
     fn the_azos_note_is_found_among_others() {
         let mut notes = note(b"GNU\0", 3, &[1, 2, 3, 4, 5, 6, 7, 8]);
-        notes.extend(note(b"AZOS\0", 1, &2u32.to_le_bytes()));
-        assert_eq!(abi_note_version(&blob(&notes), 0, 1), Some(2));
-        assert_eq!(abi_note_version(&blob(&note(b"AZOS\0", 1, &7u32.to_le_bytes())), 0, 1), Some(7));
+        notes.extend(note(b"AZOS\0", 2, &0x0003_0001u32.to_le_bytes()));
+        assert_eq!(abi_note_version(&blob(&notes), 0, 1), Some(AbiNote::Built(Version::new(1, 3))));
+        assert_eq!(abi_note_version(&blob(&note(b"AZOS\0", 1, &7u32.to_le_bytes())), 0, 1), Some(AbiNote::PreV1(7)));
     }
 
-    /// A note of another name, type or size is not the ABI note.
+    /// A note of another name or type is not the ABI note; an AZOS note of
+    /// either type with another descriptor size is malformed, never foreign.
     #[test]
     fn another_note_is_not_the_abi_note() {
-        assert_eq!(abi_note_version(&blob(&note(b"GNU\0", 1, &2u32.to_le_bytes())), 0, 1), None);
-        assert_eq!(abi_note_version(&blob(&note(b"AZOS\0", 2, &2u32.to_le_bytes())), 0, 1), None);
-        assert_eq!(abi_note_version(&blob(&note(b"AZOS\0", 1, &[1, 2, 3])), 0, 1), None);
+        assert_eq!(abi_note_version(&blob(&note(b"GNU\0", 2, &2u32.to_le_bytes())), 0, 1), None);
+        assert_eq!(abi_note_version(&blob(&note(b"AZOS\0", 3, &2u32.to_le_bytes())), 0, 1), None);
+        assert_eq!(abi_note_version(&blob(&note(b"AZOS\0", 2, &[1, 2, 3])), 0, 1), Some(AbiNote::Malformed));
+        assert_eq!(abi_note_version(&blob(&note(b"AZOS\0", 1, &[0; 8])), 0, 1), Some(AbiNote::Malformed));
         assert_eq!(abi_note_version(&blob(&[]), 0, 1), None);
     }
 
@@ -2052,14 +2060,14 @@ mod abi_note_tests {
     /// is `None`, never a panic: the fields are an image's own.
     #[test]
     fn a_hostile_note_is_none_not_a_panic() {
-        let mut b = blob(&note(b"AZOS\0", 1, &2u32.to_le_bytes()));
+        let mut b = blob(&note(b"AZOS\0", 2, &1u32.to_le_bytes()));
         b[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(abi_note_version(&b, 0, 1), None);
-        let mut b = blob(&note(b"AZOS\0", 1, &2u32.to_le_bytes()));
+        let mut b = blob(&note(b"AZOS\0", 2, &1u32.to_le_bytes()));
         b[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(abi_note_version(&b, 0, 1), None);
         // A name size that runs past the segment.
-        let mut n = note(b"AZOS\0", 1, &2u32.to_le_bytes());
+        let mut n = note(b"AZOS\0", 2, &1u32.to_le_bytes());
         n[0..4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         assert_eq!(abi_note_version(&blob(&n), 0, 1), None);
         // A program header past the end of the blob.

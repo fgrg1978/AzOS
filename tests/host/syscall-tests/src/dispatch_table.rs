@@ -89,3 +89,13 @@ fn arguments_reach_the_names_the_arm_spells() {
     );
     assert_eq!(out.seen, vec![("args", 654_321), ("ctx", 11_005_037)], "`out` is the caller's");
 }
+
+/// **A syscall number this kernel does not serve answers `Unsupported`**: the
+/// table's default arm and a number past it (`dispatch.rs` names this constant
+/// for both).
+///
+/// **Canary.** `syscall-unknown-number-canary`: it answers -1.
+#[test]
+fn unknown_numbers_answer_unsupported() {
+    assert_eq!(crate::syscall_table::UNKNOWN_CALL, azos_abi::error::Status::Unsupported.to_syscall_ret());
+}

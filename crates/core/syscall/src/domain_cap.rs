@@ -268,7 +268,7 @@ pub(crate) fn domain_op(c: &mut Call) -> i64 {
     let need = match c.op {
         DOMAIN_INFO => CapPerms::READ,
         DOMAIN_NARROW => CapPerms::WRITE,
-        _ => return Status::Invalid.to_syscall_ret(),
+        _ => return crate::invoke::UNKNOWN_OP,
     };
     let key = match resolve(c.tid, c.handle, need, c.op) {
         Ok(k) => k,

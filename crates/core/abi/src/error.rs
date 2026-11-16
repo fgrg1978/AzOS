@@ -26,11 +26,10 @@
 
 use core::fmt;
 
-/// The version of the errors surface, which it versions alone (`ABI_VERSION`
-/// versions the syscall surface). Statuses are only added, at `LAST + 1`,
-/// which needs no new version; a renumbering or a removal is not allowed, so
-/// it stays 1.
-pub const STATUS_VERSION: u32 = 1;
+/// The version of the errors surface, which it versions alone (`ABI` versions
+/// the syscall surface). A status is only added, at `LAST + 1`, with the minor
+/// raised; a renumbering or a removal is not allowed.
+pub const STATUS_VERSION: crate::version::Version = crate::version::Version::new(1, 0);
 
 macro_rules! statuses {
     ($( $(#[$doc:meta])* $name:ident = $code:literal, $text:literal; )*) => {

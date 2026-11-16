@@ -7,9 +7,9 @@
 //! assembly), so these bounds could not be unit-tested there. Every rejection below fires only on
 //! a malformed or hostile image — exactly the class that a QEMU boot of a
 //! well-formed binary never exercises, so "it boots" was never evidence that
-//! any of them worked. This module has no dependencies at all, which is what
-//! lets `tests/host/sched-wake-tests` and the fuzz target build it as is and
-//! probe the edges directly.
+//! any of them worked. This module depends on nothing but `azos_abi`'s version
+//! rule, which is what lets `tests/host/sched-wake-tests` and the fuzz target
+//! build it as is and probe the edges directly.
 //!
 //! `process.rs` **calls** this; it does not keep a copy. The three limits
 //! arrive in [`SegLimits`] from their real single-source definitions
@@ -21,6 +21,8 @@
 //! with a fully attacker-chosen 64-bit `p_vaddr`/`p_memsz`/`p_offset`. So
 //! every addition here is `checked_`/`saturating_`: a rejected image must
 //! return `Reject`, never reset the robot.
+
+use azos_abi::version::{Version, VersionError};
 
 /// The three address limits the loader enforces, passed in so that this module
 /// owns no constant of its own.
@@ -208,11 +210,48 @@ pub fn foreign_stack_bytes(memsz: usize, page_size: usize, default: usize, max: 
     stack_bytes(memsz.min(max), page_size, default, max).unwrap_or(max)
 }
 
-/// The ABI version the `PT_NOTE` program header at byte `ph` of `elf` names, if
-/// its notes include the AZOS ABI note (name `AZOS`, type `note_type`, a 4-byte
-/// descriptor); `None` for a segment with no such note or one that does not
-/// parse. Every offset is checked: the header is attacker-chosen.
-pub fn abi_note_version(elf: &[u8], ph: usize, note_type: u32) -> Option<u32> {
+/// What an image's AZOS ABI note says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbiNote {
+    /// A note of this ABI's type: the `major.minor` it was built against.
+    Built(Version),
+    /// A note of the type an image built before the freeze carries, with the
+    /// plain number it names.
+    PreV1(u32),
+    /// A note named `AZOS` of either type whose descriptor is not 4 bytes.
+    Malformed,
+}
+
+/// Why the walk refused an image's ABI: each by its name, never a silent
+/// load as a foreign image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbiRefusal {
+    /// Built before the ABI froze at 1.0; its note names this number.
+    PreFreeze(u32),
+    /// Built against another major.
+    Major(Version),
+    /// Built against a newer minor than the kernel serves.
+    Newer(Version),
+    /// Its AZOS note does not have the note's shape.
+    Malformed,
+}
+
+impl core::fmt::Display for AbiRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            AbiRefusal::PreFreeze(n) => write!(f, "built before the ABI froze (its note names {n})"),
+            AbiRefusal::Major(v) => write!(f, "built for ABI {v}, another major"),
+            AbiRefusal::Newer(v) => write!(f, "built for ABI {v}, a newer minor"),
+            AbiRefusal::Malformed => write!(f, "its ABI note is malformed"),
+        }
+    }
+}
+
+/// The ABI note in the `PT_NOTE` program header at byte `ph` of `elf`, if its
+/// notes include one named `AZOS` of type `note_type` or `pre_v1_type`; `None`
+/// for a segment with no such note or one that does not parse. Every offset is
+/// checked: the header is attacker-chosen.
+pub fn abi_note(elf: &[u8], ph: usize, note_type: u32, pre_v1_type: u32) -> Option<AbiNote> {
     let rd64 = |at: usize| -> Option<u64> {
         let b = elf.get(at..at.checked_add(8)?)?;
         let mut a = [0u8; 8];
@@ -232,12 +271,34 @@ pub fn abi_note_version(elf: &[u8], ph: usize, note_type: u32) -> Option<u32> {
         if next > seg.len() {
             return None;
         }
-        if ty == note_type && descsz == 4 && seg.get(name_at..name_at + namesz) == Some(b"AZOS\0".as_slice()) {
-            return Some(u32::from_le_bytes([seg[desc_at], seg[desc_at + 1], seg[desc_at + 2], seg[desc_at + 3]]));
+        if (ty == note_type || ty == pre_v1_type) && seg.get(name_at..name_at + namesz) == Some(b"AZOS\0".as_slice()) {
+            if descsz != 4 {
+                return Some(AbiNote::Malformed);
+            }
+            let w = u32::from_le_bytes([seg[desc_at], seg[desc_at + 1], seg[desc_at + 2], seg[desc_at + 3]]);
+            return Some(if ty == note_type { AbiNote::Built(Version::from_word(w)) } else { AbiNote::PreV1(w) });
         }
         at = next;
     }
     None
+}
+
+/// Does a kernel serving `abi` run an image whose note is `note`?
+/// `Version::serves`: the same major, a minor no newer. Canary
+/// `abi-pre-v1-loaded-canary`: a note of the pre-freeze type is read as this
+/// ABI's.
+pub fn abi_served(note: AbiNote, abi: Version) -> Result<(), AbiRefusal> {
+    let built = match note {
+        AbiNote::Built(v) => v,
+        AbiNote::PreV1(n) if cfg!(feature = "abi-pre-v1-loaded-canary") => Version::from_word(n),
+        AbiNote::PreV1(n) => return Err(AbiRefusal::PreFreeze(n)),
+        AbiNote::Malformed => return Err(AbiRefusal::Malformed),
+    };
+    match abi.serves(built) {
+        Ok(()) => Ok(()),
+        Err(VersionError::Newer) => Err(AbiRefusal::Newer(built)),
+        Err(_) => Err(AbiRefusal::Major(built)),
+    }
 }
 
 /// Verdict for one `PT_LOAD` program header.
@@ -361,9 +422,11 @@ pub struct ImageParams {
     pub limits: SegLimits,
     /// Kconfig `ELF_REFUSE_EXEC_HEADERS` ([`check_exec_headers`]).
     pub refuse_exec_headers: bool,
-    /// The ABI note's type and the version this build speaks ([`abi_note_version`]).
+    /// The ABI note's type, the type of an image built before the freeze, and
+    /// the version this build serves ([`abi_note`]).
     pub abi_note_type: u32,
-    pub abi_version: u32,
+    pub abi_note_type_pre_v1: u32,
+    pub abi: Version,
 }
 
 /// The fields of the ELF header the loader reads.
@@ -432,8 +495,8 @@ pub enum WalkReject {
     /// the segments that happened to fit: a half-built address space is a far
     /// worse outcome than a failed exec.
     ProgramTable,
-    /// The ABI note names a version other than this build's.
-    AbiVersion,
+    /// The ABI note names a version this build does not serve.
+    Abi(AbiRefusal),
     Segment(SegReject),
 }
 
@@ -525,14 +588,14 @@ impl<'a> SegWalk<'a> {
                 return Err(WalkReject::ProgramTable);
             }
             let p_type = rd32(elf, ph);
-            // The ABI note: an image built for another version of the native
-            // ABI is refused (a mismatch would mean other calls). No note is
-            // no refusal: a Linux program or a hand-assembled test has none.
+            // The ABI note: an image of another major, of a newer minor, or
+            // built before the freeze is refused by name (its calls would mean
+            // something else). No note is no refusal: a Linux program or a
+            // hand-assembled test has none.
             if p_type == PT_NOTE {
-                if let Some(v) = abi_note_version(elf, ph, self.p.abi_note_type) {
-                    if v != self.p.abi_version {
-                        return Err(WalkReject::AbiVersion);
-                    }
+                let note = abi_note(elf, ph, self.p.abi_note_type, self.p.abi_note_type_pre_v1);
+                if let Some(n) = note {
+                    abi_served(n, self.p.abi).map_err(WalkReject::Abi)?;
                     self.native = true;
                 }
                 continue;

@@ -146,6 +146,9 @@ dependencies = [
 [[package]]
 name = "azos_rings"
 version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
 
 [[package]]
 name = "block-buffer"
@@ -160,6 +163,7 @@ dependencies = [
 name = "cap_test_sync"
 version = "0.1.0"
 dependencies = [
+ "azos_common",
  "azos_limits",
 ]
 

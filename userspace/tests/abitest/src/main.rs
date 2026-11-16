@@ -1080,9 +1080,9 @@ fn check_hwcap() {
     expect_true(b"hwcap: every set bit is one this ISA defines", h & !all == 0);
     #[cfg(not(target_arch = "x86_64"))]
     pmu_user_reads(h);
-    // 2: version 1 plus the clock words (`azos_abi::vdso::VDSO_LAYOUT_VERSION`); a literal so that a
-    // layout change must be made here on purpose.
-    expect_true(b"vdso layout version is 2", sys::vdso_layout_version() == 2);
+    // 1.0 as its word (`azos_abi::vdso::VDSO_LAYOUT`); a literal so that a layout change must be
+    // made here on purpose.
+    expect_true(b"vdso layout version is 1.0", sys::vdso_layout_version() == 1);
     expect_true(b"vdso publishes the ABI version this program was built against", sys::abi_matches());
     expect_true(b"vdso hwcap2 (reserved) reads 0", sys::vdso_hwcap2() == 0);
     // arch-only: x86_64 cross-checks hwcap against CPUID (legal in ring 3); aarch64's ID registers and riscv64's ISA string are not readable from ring 3.
@@ -3957,8 +3957,9 @@ fn check_kernel_stubs() {
 
 fn check_missing_dispatch_arms() {
     // An unclaimed syscall number falls through to the default arm: the ABI
-    // has a defined answer for a number it does not know.
-    expect_err(b"unknown syscall number -> -1", unknown_syscall());
+    // has a defined answer for a number it does not know, `Unsupported`.
+    let rc = unknown_syscall();
+    report(b"unknown syscall number -> Unsupported", rc == -(sys::Status::Unsupported as isize), rc);
 }
 
 /// Issue a syscall number no arm claims (999 is above every number in

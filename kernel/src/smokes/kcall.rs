@@ -92,7 +92,7 @@ fn server(_: usize) {
     let mut drv = Counting::default();
     let mut out = SyscallOut::new();
     while SERVER_SERVED.load(Ordering::Acquire) < CALLS {
-        let mut req = MsgDesc::default();
+        let mut req = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
         let h = dispatch(SYS_IPC_ACCEPT, [&mut req as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
         if h < 0 {
             continue;
@@ -229,7 +229,7 @@ fn named_server(_: usize) {
     let mut drv = Counting::default();
     let mut out = SyscallOut::new();
     while NAMED_SERVED.load(Ordering::Acquire) < 1 {
-        let mut req = MsgDesc::default();
+        let mut req = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
         let h = dispatch(SYS_IPC_ACCEPT, [&mut req as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
         if h < 0 {
             continue;
@@ -339,7 +339,7 @@ fn hung_host(_: usize) {
     HUNG_READY.store(true, Ordering::Release);
     let mut out = SyscallOut::new();
     let h = loop {
-        let mut req = MsgDesc::default();
+        let mut req = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
         let h = dispatch(SYS_IPC_ACCEPT, [&mut req as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
         if h >= 0 {
             HUNG_SERVER[1].store(u32::from(req.deadline != 0), Ordering::Release);
@@ -478,7 +478,7 @@ fn lend_host(_: usize) {
     LEND_READY.store(true, Ordering::Release);
     let mut out = SyscallOut::new();
     let h = loop {
-        let mut req = MsgDesc::default();
+        let mut req = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
         let h = dispatch(SYS_IPC_ACCEPT, [&mut req as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
         if h >= 0 {
             break h;
@@ -585,7 +585,7 @@ fn contain_server(_: usize) {
     let mut drv = Counting::default();
     let mut out = SyscallOut::new();
     loop {
-        let mut req = MsgDesc::default();
+        let mut req = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
         let h = dispatch(SYS_IPC_ACCEPT, [&mut req as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
         if h < 0 {
             continue;

@@ -3,8 +3,9 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """Lint: shared code must not vanish, or reach past the facade, on a new ISA.
 
-Two ratchets, one tool: (1) `cfg(target_arch)` branches that vanish on a new
-ISA, (2) facade bypasses: references to ISA-specific arch modules. Part (1):
+Three ratchets, one tool: (1) `cfg(target_arch)` branches that vanish on a new
+ISA, (2) facade bypasses: references to ISA-specific arch modules, (3) every
+`target_arch` site in shared code, covered or not. Part (1):
 
 A shared file that says
 
@@ -68,13 +69,26 @@ a file not in it fails. `--update` rewrites the section from the tree (it
 may raise a count: that is the explicit step after a rename) and prints the
 differences.
 
+Part (3), all sites (the `[sites]` section). Every `target_arch` guard of
+part (1), a covered one too, and every `cfg_attr` and `cfg!`, counted per
+shared file: the ISA facts that shared code still decides itself, each a place
+a fourth ISA must read. Same scope as part (1) (arch crates and `<isa>`-only
+files exempt), same per-file ratchet: a file above its count, or not in the
+baseline with any site, fails. `--update` rewrites this section with the
+facade one.
+
+The facade doc (arch/facade/src/lib.rs) states a ceiling, "at most N
+references in M files": the lint fails when the tree is above either number,
+so the sentence cannot go stale upward; lowering it is optional.
+
 Usage:
-    python3 tools/lint/arch_cfg_lint.py                 # both ratchets (ci_check row)
-    python3 tools/lint/arch_cfg_lint.py --facade        # facade ratchet only (n0 tier row)
+    python3 tools/lint/arch_cfg_lint.py                 # all ratchets (ci_check row)
+    python3 tools/lint/arch_cfg_lint.py --facade        # facade and sites ratchets (n0 tier row)
     python3 tools/lint/arch_cfg_lint.py --list [PATH]   # every cfg violation, with line
     python3 tools/lint/arch_cfg_lint.py --list-facade [PATH]  # every facade reference
     python3 tools/lint/arch_cfg_lint.py --update-baseline     # cfg part, lower only
-    python3 tools/lint/arch_cfg_lint.py --update              # facade part, rewrite
+    python3 tools/lint/arch_cfg_lint.py --list-sites [PATH]   # every target_arch site
+    python3 tools/lint/arch_cfg_lint.py --update              # facade and sites parts, rewrite
     python3 tools/lint/arch_cfg_lint.py --self-test     # canaries on built fixtures
 """
 
@@ -619,7 +633,7 @@ def facade(root=REPO):
     return out
 
 
-SECTIONS = ("cfg", "facade")
+SECTIONS = ("cfg", "facade", "sites")
 
 
 def read_baselines(path):
@@ -662,6 +676,11 @@ def write_baselines(path, base):
         f.write("# Counts may only go down. Rewrite with --update (a rename raises them).\n")
         for rel, n in sorted(base["facade"].items()):
             f.write(f"{n}\t{rel}\n")
+        f.write("[sites]\n")
+        f.write("# Every target_arch site (cfg, cfg_attr, cfg!) per shared file, covered or not.\n")
+        f.write("# Counts may only go down. Rewrite with --update (a split of a file raises it).\n")
+        for rel, n in sorted(base.get("sites", {}).items()):
+            f.write(f"{n}\t{rel}\n")
 
 
 def check_counts(counts, base, what):
@@ -683,8 +702,48 @@ def check_counts(counts, base, what):
     return errors, shrink
 
 
+def all_sites(root=REPO):
+    """{relpath: [Site, ...]} every target_arch site of every shared file."""
+    out = {}
+    for rel, path in iter_files(root):
+        if isa_owned(rel):
+            continue
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        if "target_arch" not in text:
+            continue
+        sites = scan_text(text)
+        if sites:
+            out[rel] = sites
+    return out
+
+
+FACADE_DOC = "arch/facade/src/lib.rs"
+DOC_CEILING = re.compile(r"at most ([\d,]+)\s+`azos_arch::`\s+references\s+in\s+(\d+)\s+files")
+
+
+def check_doc(nrefs, nfiles, root=REPO):
+    """Errors when the facade doc's ceiling is below the tree's count."""
+    path = os.path.join(root, FACADE_DOC)
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        text = re.sub(r"\s*\n\s*//[/!]\s*", " ", f.read())
+    m = DOC_CEILING.search(text)
+    if not m:
+        return [f"{FACADE_DOC}: the doc must say 'at most N `azos_arch::` references in M files'"]
+    n, k = int(m.group(1).replace(",", "")), int(m.group(2))
+    if nrefs > n or nfiles > k:
+        return [f"{FACADE_DOC}: says at most {n} references in {k} files, the tree has {nrefs} in {nfiles}"]
+    return []
+
+
 def check(viol, base):
     return check_counts(viol, base, "uncovered target_arch cfg")
+
+
+def check_sites(sites, base):
+    return check_counts(sites, base, "target_arch sites in shared code")
 
 
 def check_facade(refs, base):
@@ -761,7 +820,58 @@ def self_test():
                      ("ratchet: malformed baseline is an error, not a pass", r4)):
         fails += not ok
         print(f"  {'ok  ' if ok else 'FAIL'} {name}")
-    return fails + facade_self_test()
+    return fails + facade_self_test() + sites_self_test()
+
+
+def sites_self_test():
+    """Canaries for the all-sites ratchet and the facade doc ceiling."""
+    fails = 0
+
+    def report(name, ok):
+        nonlocal fails
+        fails += not ok
+        print(f"  {'ok  ' if ok else 'FAIL'} {name}")
+
+    covered = ('#[cfg(target_arch = "riscv64")]\nfn f() {}\n#[cfg(not(target_arch = "riscv64"))]\nfn f() {}\n'
+               '#[cfg_attr(target_arch = "aarch64", inline)]\nfn g() {}\nconst A: bool = cfg!(target_arch = "x86_64");\n')
+    with tempfile.TemporaryDirectory() as td:
+        def put(rel, text):
+            path = os.path.join(td, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as h:
+                h.write(text)
+
+        put("crates/x/src/lib.rs", covered)
+        put("arch/riscv/src/lib.rs", covered)
+        put("kernel/src/entry/riscv64/mod.rs", covered)
+        got = all_sites(td)
+        report("sites: covered, cfg_attr and cfg! all count, arch and entry code do not",
+               list(got) == ["crates/x/src/lib.rs"] and len(got["crates/x/src/lib.rs"]) == 4)
+        bl = os.path.join(td, "baseline")
+        write_baselines(bl, {"cfg": {}, "facade": {}, "sites": {r: len(v) for r, v in got.items()}})
+        base = lambda: read_baselines(bl)["sites"]  # noqa: E731
+        e, _ = check_sites(all_sites(td), base())
+        report("sites ratchet: baseline as recorded passes", not e)
+        put("crates/x/src/lib.rs", covered + '#[cfg(not(target_arch = "riscv64"))]\nfn h() {}\n')
+        e, _ = check_sites(all_sites(td), base())
+        report("sites ratchet: a covered site added to a file fails", len(e) == 1)
+        put("crates/x/src/lib.rs", covered)
+        put("crates/y/src/lib.rs", '#[cfg(not(target_arch = "riscv64"))]\nfn h() {}\n')
+        e, _ = check_sites(all_sites(td), base())
+        report("sites ratchet: a new file with a site fails", len(e) == 1 and "crates/y" in e[0])
+        os.unlink(os.path.join(td, "crates/y/src/lib.rs"))
+        put("crates/x/src/lib.rs", "fn f() {}\n")
+        e, sh = check_sites(all_sites(td), base())
+        report("sites ratchet: a FIXED file passes and is reported", not e and bool(sh))
+
+        doc = "//! tree.\n//! at most 10 `azos_arch::` references\n//! in 4 files name an ISA module.\n"
+        put(FACADE_DOC, doc)
+        report("doc ceiling: a count within it passes", not check_doc(10, 4, td))
+        report("doc ceiling: more references than it says fails", len(check_doc(11, 4, td)) == 1)
+        report("doc ceiling: more files than it says fails", len(check_doc(3, 5, td)) == 1)
+        put(FACADE_DOC, "//! no number here\n")
+        report("doc ceiling: a doc without the sentence fails", len(check_doc(1, 1, td)) == 1)
+    return fails
 
 
 def facade_self_test():
@@ -877,8 +987,10 @@ def main(argv):
         print(f"arch_cfg_lint: {e}")
         return 2
     viol = violations()
+    sites = all_sites()
     total = sum(len(v) for v in viol.values())
     nrefs = sum(len(v) for v in refs.values())
+    nsites = sum(len(v) for v in sites.values())
     if "--list" in argv:
         only = arg_path(argv, "--list")
         for rel, sites in sorted(viol.items()):
@@ -887,6 +999,15 @@ def main(argv):
             for x in sites:
                 print(f"{rel}:{x.line}: {x.kind}")
         print(f"total uncovered: {total} in {len(viol)} files")
+        return 0
+    if "--list-sites" in argv:
+        only = arg_path(argv, "--list-sites")
+        for rel, ss in sorted(sites.items()):
+            if only and not rel.startswith(only):
+                continue
+            for x in ss:
+                print(f"{rel}:{x.line}: {x.kind}")
+        print(f"total target_arch sites: {nsites} in {len(sites)} files")
         return 0
     if "--list-facade" in argv:
         only = arg_path(argv, "--list-facade")
@@ -901,6 +1022,8 @@ def main(argv):
     if "--facade" in argv:
         errors, shrink = [], []
     ferrors, fshrink = check_facade(refs, base["facade"])
+    serrors, sshrink = check_sites(sites, base["sites"])
+    ferrors += check_doc(nrefs, len(refs))
     if "--update-baseline" in argv:
         if errors and "--force" not in argv:
             print("refusing to raise the baseline:")
@@ -916,9 +1039,15 @@ def main(argv):
             print("raised: " + line.split(";")[0])
         for line in fshrink:
             print("lowered: " + line)
+        for line in serrors:
+            print("raised: " + line.split(";")[0])
+        for line in sshrink:
+            print("lowered: " + line)
         base["facade"] = {rel: len(v) for rel, v in refs.items()}
+        base["sites"] = {rel: len(v) for rel, v in sites.items()}
         write_baselines(BASELINE, base)
-        print(f"facade baseline written: {nrefs} references in {len(refs)} files")
+        print(f"facade baseline written: {nrefs} references in {len(refs)} files; "
+              f"sites baseline written: {nsites} in {len(sites)} files")
         return 0
     if errors:
         for e in errors:
@@ -931,13 +1060,20 @@ def main(argv):
         print("shared code reaches the ISA through the arch-api traits and azos_arch::ARCH, "
               "not through an ISA-specific module (csr, sbi, sysregs, irq::<chip>, ...); "
               "after an arch-crate rename run tools/lint/arch_cfg_lint.py --update")
-    if errors or ferrors:
+    if serrors:
+        for e in serrors:
+            print(e)
+        print("shared code decides an ISA fact itself: move it behind an arch-api method, "
+              "or after a split run tools/lint/arch_cfg_lint.py --update")
+    if errors or ferrors or serrors:
         return 1
     print((f"arch_cfg_lint: {total} uncovered (baseline {sum(base['cfg'].values())}); "
            if "--facade" not in argv else "arch_cfg_lint: ")
-          + f"{nrefs} facade references (baseline {sum(base['facade'].values())})"
+          + f"{nrefs} facade references (baseline {sum(base['facade'].values())}); "
+          + f"{nsites} target_arch sites (baseline {sum(base['sites'].values())})"
           + (f"; {len(shrink)} cfg files below baseline, run --update-baseline" if shrink else "")
-          + (f"; {len(fshrink)} facade files below baseline, run --update" if fshrink else ""))
+          + (f"; {len(fshrink)} facade files below baseline, run --update" if fshrink else "")
+          + (f"; {len(sshrink)} sites files below baseline, run --update" if sshrink else ""))
     return 0
 
 

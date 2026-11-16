@@ -9,6 +9,9 @@ publish = false
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 
 [features]
+# Gate canary (ipc-tests): an io_ring opcode this kernel does not execute
+# completes `Invalid`, not `Unsupported`.
+ioring-unknown-op-invalid-canary = []
 # Kconfig DRIVER_SWAP: the object table's half of the live update (`azos_mm::memobj`).
 driver-swap = ["azos_mm/driver-swap"]
 # Host canary (tests/host/topology-tests): a writable window is granted on a

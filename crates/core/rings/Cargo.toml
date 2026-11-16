@@ -7,6 +7,7 @@ publish = false
 description = "The ring shapes: Queue (SPSC, backpressured, every item consumed once) and Log (one writer, overwrite-oldest, any number of readers), as typed in-process values and as views over a shared-memory region (region). Pure no_std; the doorbell is a trait."
 
 [dependencies]
+azos_abi = { workspace = true }
 
 [features]
 # Kconfig EFFECT_FRESHNESS: the kernel's stamp on a published sample (`stamp.rs`,

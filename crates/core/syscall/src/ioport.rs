@@ -31,7 +31,7 @@ use crate::invoke::{class_op, errno_cap, Call};
 /// Ops on a range of I/O ports the caller holds.
 pub(crate) fn ioport_op(c: &mut Call) -> i64 {
     if c.op != DEVICE_IOPORT_ENABLE {
-        return Status::Invalid.to_syscall_ret();
+        return crate::invoke::UNKNOWN_OP;
     }
     if azos_arch_api::ioport::PORTS == 0 {
         return Status::NoDevice.to_syscall_ret();

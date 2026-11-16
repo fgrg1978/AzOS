@@ -698,6 +698,9 @@ dependencies = [
 [[package]]
 name = "azos_image"
 version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
 
 [[package]]
 name = "azos_imu"
@@ -1081,6 +1084,9 @@ dependencies = [
 [[package]]
 name = "azos_rings"
 version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
 
 [[package]]
 name = "azos_robot"

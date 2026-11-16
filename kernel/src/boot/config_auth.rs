@@ -6,7 +6,7 @@
 //! link is encrypted, whether an OTA listener spawns, whether the board halts
 //! into `bench_boot`, and which ELF `autorun` hands the drivetrain to — on a
 //! USB-exposed FAT volume. It is loaded only if `CONFIG.SIG` (format v2,
-//! `azos_topology::verify_config_sig_v2`) verifies against the embedded
+//! `azos_topology::verify_config_sig`) verifies against the embedded
 //! key for THIS device's id with a counter no lower than the floor in the
 //! device record (reserved tail sector `reserved_tail::DEVICE`).
 //!
@@ -35,7 +35,7 @@ const CFG_READ_MAX: usize = azos_limits::BOOT_INI_MAX_KB * 1024;
 
 /// Largest CONFIG.SIG read: a v2 sidecar and 32 bytes of slack, so anything
 /// longer reads as the wrong length and is refused as malformed.
-const SIG_READ_MAX: usize = azos_topology::CONFIG_SIG_V2_LEN + 32;
+const SIG_READ_MAX: usize = azos_topology::CONFIG_SIG_LEN + 32;
 
 /// Is the records store ours on this boot's medium: the reserved tail with no
 /// partition and no FAT32 volume reaching it, or a GPT medium's verified
@@ -176,7 +176,7 @@ fn check_of(r: Result<u64, azos_topology::ConfigSigError>) -> ConfigSigCheck {
     use azos_topology::ConfigSigError as E;
     match r {
         Ok(c) => ConfigSigCheck::Valid(c),
-        Err(E::V1Format) => ConfigSigCheck::V1,
+        Err(E::BareSignature) => ConfigSigCheck::V1,
         Err(E::BadFormat) => ConfigSigCheck::BadFormat,
         Err(E::WrongDevice) => ConfigSigCheck::WrongDevice,
         Err(E::InvalidSignature) => ConfigSigCheck::BadSignature,
@@ -224,7 +224,7 @@ pub(crate) fn load_signed_config() {
             FileRead::TooLarge => ConfigSigCheck::BadFormat,
             FileRead::Read(sn) => match rec {
                 None => ConfigSigCheck::NoDeviceId,
-                Some(r) => check_of(azos_topology::verify_config_sig_v2(
+                Some(r) => check_of(azos_topology::verify_config_sig(
                     ini, &sig_buf[..sn], &r.device_id, &azos_topology::TRUSTED_PUBKEY)),
             },
         }

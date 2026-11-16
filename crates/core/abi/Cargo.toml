@@ -57,8 +57,13 @@ chain-deadline-canary = []
 # Canaries of `version::check`, never in a build (`abi-tests`, `libsys-tests`
 # and `syscall-tests` enable them): another major is taken, an older minor
 # than the reader's oldest is taken, a struct shorter than the reader's is
-# taken, a newer minor or a larger struct is refused.
+# taken, a newer minor or a larger struct is refused; and of
+# `Version::serves`: a consumer of a newer minor is served.
 version-major-ignored-canary = []
 version-minor-unchecked-canary = []
 version-size-unchecked-canary = []
 version-exact-canary = []
+version-newer-served-canary = []
+# Canary of `MsgDesc::write_back_len` (`abi-tests`): the kernel writes its whole
+# descriptor back, past the size the caller declared.
+msg-write-back-whole-canary = []

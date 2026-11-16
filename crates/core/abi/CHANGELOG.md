@@ -2,14 +2,40 @@
 
 Changes to the ABI crate (`crates/core/abi`), in the format of
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no tagged
-releases. `ABI_VERSION` (`crates/core/abi/src/lib.rs`) is 10, and the four
-structs that cross the boundary whole carry a `version::Header`: `SpawnReq`
-5.0, `StartupBlock` 3.0, `MsgDesc` 2.0, the io_ring page 7.0. The tree-wide
-changelog is [`../../../CHANGELOG.md`](../../../CHANGELOG.md).
+releases. Every surface froze at 1.0 (`version::ABI_V1`): `ABI`
+(`crates/core/abi/src/lib.rs`, the word `ABI_VERSION`), `STATUS_VERSION`, the
+vDSO's `VDSO_LAYOUT` and `VDSO_TASK`, and the four structs that cross the
+boundary whole (`SpawnReq`, `StartupBlock`, `MsgDesc`, the io_ring page),
+each with a `version::Header`. From the freeze a surface only grows by adding,
+with its minor raised. The tree-wide changelog is
+[`../../../CHANGELOG.md`](../../../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- The v1 freeze. `ABI` is a `version::Version`, 1.0 (was `ABI_VERSION` 10);
+  `ABI_VERSION` is its word, the descriptor of the ELF note (type 2,
+  `ABI_NOTE_TYPE`; an image built before the freeze has type 1,
+  `ABI_NOTE_TYPE_PRE_V1`, and is refused by that name), the vDSO word and a
+  package's `abi`. `SpawnReq` 1.0 (was 5.0), `StartupBlock` 1.0 (3.0),
+  `MsgDesc` 1.0 (2.0), the io_ring page 1.0 (7.0), `STATUS_VERSION` 1.0, the
+  vDSO page and the per-task page 1.0 (layout versions 2). A program, a
+  package and an image are served when of the kernel's major and a minor no
+  newer (`Version::serves`).
+- An op of a handle's kind that the kernel does not have answers
+  `Unsupported`, not `Invalid`.
+- The kernel writes a descriptor back no further than the size its header
+  declares (`MsgDesc::write_back_len`); the descriptor-form accept reads the
+  server's header first and refuses one of another major or too short.
+
 ### Added
+
+- `version::Version` (`major.minor`, one word), `FormatError`, `ABI_V1`, and
+  `Version::serves`, the provider's rule beside the reader's
+  (`VersionError::Newer`). `azos_rings::version` re-exports them.
+- `call_error::SpawnError::Abi` (`AbiVersion`): the image was built for an
+  ABI the kernel does not serve.
 
 - `CAP_INFO_LAUNCH` (4), a `SYS_CAP_INFO` query:
   the caller's `Cap<Launch>` on the target named at `a0` (`a2` bytes, an image

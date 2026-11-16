@@ -2279,3 +2279,6 @@ mod exec_hook {
         );
     }
 }
+
+// The contract level this suite was reviewed against (tools/lint/api_surface.py).
+const _: () = assert!(azos_sched_core::API_LEVEL == 1);

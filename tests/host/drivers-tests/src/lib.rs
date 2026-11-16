@@ -6494,3 +6494,6 @@ mod sensors;
 
 #[cfg(test)]
 mod sensor_class_tests;
+
+// The contract level this suite was reviewed against (tools/lint/api_surface.py).
+const _: () = assert!(azos_drvkit::API_LEVEL == 1);

@@ -1146,7 +1146,7 @@ mod manager_authority {
     fn the_manager_does_not_start_a_fixed_driver_placed_in_the_kernel() {
         let mut topo = azos_topology::Topology::empty();
         azos_topology::parse_caps(
-            b"format = 6\n[task.INA.ELF]\nplace = \"kernel\"\nstart = true\ncaps = []\n\
+            b"format = 1\n[task.INA.ELF]\nplace = \"kernel\"\nstart = true\ncaps = []\n\
               [task.INAS.ELF]\nplace = \"kernel\"\nstateless = true\nstart = true\ncaps = []\n\
               [task.BUZZDRV.ELF]\nplace = \"kernel\"\nstateless = true\nstart = true\ncaps = []\n\
               [task.R3.ELF]\nstart = true\ncaps = []\n\
@@ -1233,21 +1233,19 @@ mod start_flag_tests {
 
     /// QoS timer tolerance: `timer_slack = true` in a row lets its task's
     /// timers be coalesced by its QoS tier. Per row, off by default, kept on
-    /// the last row, only the words `true`/`false`, a format-5 key (earlier
-    /// formats refuse it), and the emitter writes it back: a signed file
-    /// regenerated from the topology says the same thing.
+    /// the last row, only the words `true`/`false`, and the emitter writes it
+    /// back: a signed file regenerated from the topology says the same thing.
     ///
     /// **Canaries.** Drop the reset when a new `[task.*]` section starts: `B`
     /// inherits `A`'s `true`. Drop `set_last_task_timer_slack` from the final
-    /// commit: `C` reads `false`. Drop the `format < 5` refusal: the
-    /// format-4 file parses. Drop the `timer_slack` line from `emit_caps`: the
-    /// round trip differs in "task timer_slack".
+    /// commit: `C` reads `false`. Drop the `timer_slack` line from `emit_caps`:
+    /// the round trip differs in "task timer_slack".
     #[test]
     fn timer_slack_is_per_row_and_off_by_default() {
         use azos_topology::emit::{emit_caps, first_difference};
         use azos_topology::Binding;
         let mut topo = Topology::empty();
-        parse_caps(b"format = 5\n[task.A.ELF]\ntimer_slack = true\ncaps = []\n[task.B.ELF]\ncaps = []\n", &mut topo).unwrap();
+        parse_caps(b"format = 1\n[task.A.ELF]\ntimer_slack = true\ncaps = []\n[task.B.ELF]\ncaps = []\n", &mut topo).unwrap();
         assert!(topo.tasks()[0].timer_slack);
         assert!(!topo.tasks()[1].timer_slack, "B inherited A's timer_slack");
         assert!(topo.row_timer_slack(b"A.ELF"));
@@ -1255,25 +1253,19 @@ mod start_flag_tests {
         assert!(!topo.row_timer_slack(b"NONE.ELF"), "no row, no slack");
 
         let mut topo = Topology::empty();
-        parse_caps(b"format = 5\n[task.C.ELF]\ncaps = []\ntimer_slack = true   # housekeeping\n", &mut topo).unwrap();
+        parse_caps(b"format = 1\n[task.C.ELF]\ncaps = []\ntimer_slack = true   # housekeeping\n", &mut topo).unwrap();
         assert!(topo.tasks()[0].timer_slack, "the last row's value was dropped");
 
-        for bad in [&b"format = 5\n[task.E.ELF]\ntimer_slack = yes\n"[..],
-                    b"format = 5\n[task.E.ELF]\ntimer_slack = trueish\n",
-                    b"format = 5\n[task.E.ELF]\ntimer_slack = 1\n"] {
+        for bad in [&b"format = 1\n[task.E.ELF]\ntimer_slack = yes\n"[..],
+                    b"format = 1\n[task.E.ELF]\ntimer_slack = trueish\n",
+                    b"format = 1\n[task.E.ELF]\ntimer_slack = 1\n"] {
             let mut topo = Topology::empty();
             assert_eq!(parse_caps(bad, &mut topo), Err(ParseError::BadValue),
                 "{:?}", core::str::from_utf8(bad));
         }
-        for bad in [&b"[task.A.ELF]\ntimer_slack = true\ncaps = []\n"[..],
-                    b"format = 4\n[task.A.ELF]\ntimer_slack = false\n"] {
-            let mut topo = Topology::empty();
-            assert_eq!(parse_caps(bad, &mut topo), Err(ParseError::FieldNeedsFormat),
-                "{:?}", core::str::from_utf8(bad));
-        }
 
         let mut topo = Topology::empty();
-        parse_caps(b"format = 5\n[task.A.ELF]\ntimer_slack = true\ncaps = []\n[task.B.ELF]\ncaps = []\n", &mut topo).unwrap();
+        parse_caps(b"format = 1\n[task.A.ELF]\ntimer_slack = true\ncaps = []\n[task.B.ELF]\ncaps = []\n", &mut topo).unwrap();
         let mut caps = String::new();
         emit_caps(&topo, &Binding::default(), &mut caps).unwrap();
         assert_eq!(caps.matches("timer_slack = true").count(), 1, "{caps}");
@@ -1283,17 +1275,17 @@ mod start_flag_tests {
         assert!(back.row_timer_slack(b"A.ELF") && !back.row_timer_slack(b"B.ELF"));
     }
 
-    /// Format 6: the placement keys are per row, default to ring 3 fixed
-    /// there, are refused before format 6 and survive the emitter.
+    /// The placement keys are per row, default to ring 3 fixed there and
+    /// survive the emitter.
     /// **Canary.** Stop the parser committing `current_task_place` at the end
     /// of the file: the last-row assertion goes red.
     #[test]
-    fn placement_keys_are_per_row_format_six_and_round_trip() {
+    fn placement_keys_are_per_row_and_round_trip() {
         use azos_topology::emit::{emit_caps, first_difference};
         use azos_topology::placement::{Host, PlaceSpec};
         use azos_topology::Binding;
         let mut topo = Topology::empty();
-        parse_caps(b"format = 6\n[task.A.ELF]\nplace = \"kernel\"\nstateless = true\ncall_budget_us = 250\ncaps = []\n[task.B.ELF]\ncaps = []\n[task.C.ELF]\nstateless = true # last row\n", &mut topo).unwrap();
+        parse_caps(b"format = 1\n[task.A.ELF]\nplace = \"kernel\"\nstateless = true\ncall_budget_us = 250\ncaps = []\n[task.B.ELF]\ncaps = []\n[task.C.ELF]\nstateless = true # last row\n", &mut topo).unwrap();
         assert_eq!(topo.tasks()[0].place, PlaceSpec { host: Host::Kernel, stateless: true, call_budget_us: 250, donate_budget_us: 0 });
         assert_eq!(topo.tasks()[1].place, PlaceSpec::DEFAULT, "B inherited A's placement");
         assert_eq!(topo.row_place(b"C.ELF"), Some(PlaceSpec { host: Host::Ring3, stateless: true, call_budget_us: 0, donate_budget_us: 0 }), "the last row's value was dropped");
@@ -1301,24 +1293,19 @@ mod start_flag_tests {
         assert!(PlaceSpec::DEFAULT.is_default() && !PlaceSpec::DEFAULT.elastic());
         assert!(topo.tasks()[0].place.elastic() && !topo.tasks()[0].place.is_default());
 
-        for bad in [&b"format = 6\n[task.A.ELF]\nplace = \"cloud\"\n"[..], b"format = 6\n[task.A.ELF]\nplace = kernel\n"] {
+        for bad in [&b"format = 1\n[task.A.ELF]\nplace = \"cloud\"\n"[..], b"format = 1\n[task.A.ELF]\nplace = kernel\n"] {
             let mut topo = Topology::empty();
             assert!(parse_caps(bad, &mut topo).is_err(), "{:?}", core::str::from_utf8(bad));
         }
-        for bad in [&b"format = 6\n[task.A.ELF]\nstateless = 1\n"[..],
-                    b"format = 6\n[task.A.ELF]\ncall_budget_us = 4294967296\n",
-                    b"format = 6\n[task.A.ELF]\ncall_budget_us = 12 34\n"] {
+        for bad in [&b"format = 1\n[task.A.ELF]\nstateless = 1\n"[..],
+                    b"format = 1\n[task.A.ELF]\ncall_budget_us = 4294967296\n",
+                    b"format = 1\n[task.A.ELF]\ncall_budget_us = 12 34\n"] {
             let mut topo = Topology::empty();
             assert_eq!(parse_caps(bad, &mut topo), Err(ParseError::BadValue), "{:?}", core::str::from_utf8(bad));
         }
-        for bad in [&b"[task.A.ELF]\nstateless = true\n"[..], b"format = 5\n[task.A.ELF]\nplace = \"kernel\"\n",
-                    b"format = 5\n[task.A.ELF]\ncall_budget_us = 1\n"] {
-            let mut topo = Topology::empty();
-            assert_eq!(parse_caps(bad, &mut topo), Err(ParseError::FieldNeedsFormat), "{:?}", core::str::from_utf8(bad));
-        }
 
         let mut topo = Topology::empty();
-        parse_caps(b"format = 6\n[task.A.ELF]\nplace = \"kernel\"\nstateless = true\ncall_budget_us = 250\ncaps = []\n[task.B.ELF]\ncaps = []\n", &mut topo).unwrap();
+        parse_caps(b"format = 1\n[task.A.ELF]\nplace = \"kernel\"\nstateless = true\ncall_budget_us = 250\ncaps = []\n[task.B.ELF]\ncaps = []\n", &mut topo).unwrap();
         let mut caps = String::new();
         emit_caps(&topo, &Binding::default(), &mut caps).unwrap();
         assert_eq!(caps.matches("place = ").count() + caps.matches("stateless = ").count() + caps.matches("call_budget_us = ").count(), 3, "{caps}");
@@ -1327,7 +1314,7 @@ mod start_flag_tests {
         assert_eq!(first_difference(&topo, &back), None);
         // The comparison itself sees a placement.
         let mut other = Topology::empty();
-        parse_caps(b"format = 6\n[task.A.ELF]\nplace = \"ring3\"\nstateless = true\ncall_budget_us = 250\ncaps = []\n[task.B.ELF]\ncaps = []\n", &mut other).unwrap();
+        parse_caps(b"format = 1\n[task.A.ELF]\nplace = \"ring3\"\nstateless = true\ncall_budget_us = 250\ncaps = []\n[task.B.ELF]\ncaps = []\n", &mut other).unwrap();
         assert_eq!(first_difference(&topo, &other), Some("task placement"));
     }
 
@@ -1443,21 +1430,17 @@ mod start_flag_tests {
 mod restart_tests {
     use azos_topology::{default_minimal, parse_caps, ParseError, RestartPolicy, Topology};
 
-    /// `restart` is a format-2 key.** A topology written
-    /// before it (no `format` line: format 1) parses as it always did and
-    /// every row gets `on-failure`; a format-2 file sets it per row, reset
-    /// at each new row; a format-1 file that carries the key is refused
-    /// (its writer did not mean it), as is a format this parser does not
-    /// know, a second `format` line, a value outside the three words, and
-    /// anything after the value.
+    /// `restart` is per row, reset at each new row, and `on-failure` when the
+    /// row does not say. A file with no `format` line is read the same way.
+    /// Refused: a format older than 1.0, a second `format` line, a value
+    /// outside the three words, and anything after the value.
     ///
     /// **Canaries.** Drop the reset at a new `[task.*]` section: B inherits
     /// A's `always`. Drop `set_last_task_restart` from the final commit: C
-    /// reads `on-failure`. Accept the key in format 1: the `FieldNeedsFormat`
-    /// assertion goes red. Let a second `format` line through:
+    /// reads `on-failure`. Let a second `format` line through:
     /// `UnsupportedFormat` goes red.
     #[test]
-    fn restart_is_a_format_2_key_with_on_failure_by_default() {
+    fn restart_is_per_row_with_on_failure_by_default() {
         // Format 1 (no `format` line): the earlier file.
         let mut topo = Topology::empty();
         parse_caps(b"[task.A.ELF]\nstart = true\ncaps = []\n", &mut topo).unwrap();
@@ -1468,7 +1451,7 @@ mod restart_tests {
 
         // Format 2: per row, reset at each row, the last row committed.
         let mut topo = Topology::empty();
-        parse_caps(b"# a comment first\nformat = 2   # wave 11\n\
+        parse_caps(b"# a comment first\nformat = 1   # first line\n\
 [task.A.ELF]\nrestart = \"always\"\ncaps = []\n\
 [task.B.ELF]\ncaps = []\n\
 [task.N.ELF]\nrestart = \"no\"\n\
@@ -1480,17 +1463,10 @@ mod restart_tests {
         assert_eq!(topo.restart_of(b"N.ELF"), RestartPolicy::No);
         assert_eq!(topo.restart_of(b"NOROW.ELF"), RestartPolicy::OnFailure, "no row: the default");
 
-        // Format 1 with the key: refused, not read.
-        for bad in [&b"[task.A.ELF]\nrestart = \"always\"\n"[..],
-                    b"format = 1\n[task.A.ELF]\nrestart = \"no\"\n"] {
-            let mut topo = Topology::empty();
-            assert_eq!(parse_caps(bad, &mut topo), Err(ParseError::FieldNeedsFormat),
-                "{:?}", core::str::from_utf8(bad));
-        }
         // A format that never existed, and a second declaration (a later
         // major is `format_version`'s).
         for bad in [&b"format = 0\n[task.A.ELF]\n"[..],
-                    b"format = 2\nformat = 2\n[task.A.ELF]\n"] {
+                    b"format = 1\nformat = 1\n[task.A.ELF]\n"] {
             let mut topo = Topology::empty();
             assert_eq!(parse_caps(bad, &mut topo), Err(ParseError::UnsupportedFormat),
                 "{:?}", core::str::from_utf8(bad));
@@ -1503,16 +1479,16 @@ mod restart_tests {
         }
         // Values: the three words, quoted, nothing after.
         let mut topo = Topology::empty();
-        assert_eq!(parse_caps(b"format = 2\n[task.A.ELF]\nrestart = \"sometimes\"\n", &mut topo),
+        assert_eq!(parse_caps(b"format = 1\n[task.A.ELF]\nrestart = \"sometimes\"\n", &mut topo),
                    Err(ParseError::UnknownEnumValue));
-        for bad in [&b"format = 2\n[task.A.ELF]\nrestart = always\n"[..],
-                    b"format = 2\n[task.A.ELF]\nrestart = \"no\" extra\n"] {
+        for bad in [&b"format = 1\n[task.A.ELF]\nrestart = always\n"[..],
+                    b"format = 1\n[task.A.ELF]\nrestart = \"no\" extra\n"] {
             let mut topo = Topology::empty();
             assert!(parse_caps(bad, &mut topo).is_err(), "{:?}", core::str::from_utf8(bad));
         }
         // A `format` line inside a section is a task key, and not one.
         let mut topo = Topology::empty();
-        assert_eq!(parse_caps(b"[task.A.ELF]\nformat = 2\n", &mut topo), Err(ParseError::UnknownField));
+        assert_eq!(parse_caps(b"[task.A.ELF]\nformat = 1\n", &mut topo), Err(ParseError::UnknownField));
     }
 
     /// The built-in topology: every row restarts on failure, the user shell
@@ -1575,16 +1551,15 @@ mod restart_tests {
 mod abi_tests {
     use azos_topology::{default_minimal, foreign_row_may_hold, parse_caps, AdmissionError, ParseError, PersonalityId, Topology};
 
-    /// **`abi` is a format-3 key (Linux personality).** A row is native unless
-    /// it says `abi = "linux"`, reset at each new row; the key is refused in
-    /// a format-1 or format-2 file, and outside the two words.
+    /// **`abi` selects the Linux personality.** A row is native unless it says
+    /// `abi = "linux"`, reset at each new row; any other word is refused.
     ///
     /// **Canaries.** Drop the reset at a new `[task.*]` section: B inherits
     /// A's `linux`. Drop `set_last_task_abi` from the final commit: C stays
-    /// native. Accept the key below format 3: the format-2 row parses.
+    /// native.
     #[test]
-    fn abi_is_a_format_3_key_native_by_default() {
-        let caps = b"format = 3\n[task.A.ELF]\nabi = \"linux\"\n[task.B.ELF]\n[task.C.ELF]\nabi = \"linux\"\n";
+    fn abi_is_per_row_native_by_default() {
+        let caps = b"format = 1\n[task.A.ELF]\nabi = \"linux\"\n[task.B.ELF]\n[task.C.ELF]\nabi = \"linux\"\n";
         let mut topo = Topology::empty();
         parse_caps(caps, &mut topo).unwrap();
         let abis: Vec<_> = topo.tasks().iter().map(|t| t.abi).collect();
@@ -1592,17 +1567,11 @@ mod abi_tests {
         assert_eq!(topo.abi_of(b"B.ELF"), PersonalityId::NATIVE);
         assert_eq!(topo.abi_of(b"NOROW.ELF"), PersonalityId::NATIVE, "no row: native");
 
-        for bad in [&b"[task.A.ELF]\nabi = \"linux\"\n"[..],
-                    b"format = 2\n[task.A.ELF]\nabi = \"linux\"\n"] {
-            let mut topo = Topology::empty();
-            assert_eq!(parse_caps(bad, &mut topo), Err(ParseError::FieldNeedsFormat),
-                "{:?}", core::str::from_utf8(bad));
-        }
         let mut topo = Topology::empty();
-        assert_eq!(parse_caps(b"format = 3\n[task.A.ELF]\nabi = \"freebsd\"\n", &mut topo),
+        assert_eq!(parse_caps(b"format = 1\n[task.A.ELF]\nabi = \"freebsd\"\n", &mut topo),
                    Err(ParseError::UnknownEnumValue));
         let mut topo = Topology::empty();
-        assert!(parse_caps(b"format = 3\n[task.A.ELF]\nabi = linux\n", &mut topo).is_err());
+        assert!(parse_caps(b"format = 1\n[task.A.ELF]\nabi = linux\n", &mut topo).is_err());
     }
 
     /// **A Linux row holds no hardware capability.** Files,
@@ -1614,21 +1583,21 @@ mod abi_tests {
     /// kind: the GPIO row parses.
     #[test]
     fn a_linux_row_with_a_hardware_capability_is_refused() {
-        let ok = b"format = 3\n[task.L.ELF]\nabi = \"linux\"\ncaps = [ { kind = \"node\", target = \"/fat\", perm = \"rw\" }, { kind = \"node\", target = \"L.ELF\", perm = \"x\" } ]\n";
+        let ok = b"format = 1\n[task.L.ELF]\nabi = \"linux\"\ncaps = [ { kind = \"node\", target = \"/fat\", perm = \"rw\" }, { kind = \"node\", target = \"L.ELF\", perm = \"x\" } ]\n";
         let mut topo = Topology::empty();
         parse_caps(ok, &mut topo).unwrap();
         assert_eq!(topo.abi_of(b"L.ELF"), PersonalityId::LINUX);
 
-        let gpio_linux = b"format = 3\n[task.L.ELF]\nabi = \"linux\"\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"rw\" } ]\n[task.N.ELF]\n";
+        let gpio_linux = b"format = 1\n[task.L.ELF]\nabi = \"linux\"\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"rw\" } ]\n[task.N.ELF]\n";
         let mut topo = Topology::empty();
         assert_eq!(parse_caps(gpio_linux, &mut topo),
                    Err(ParseError::Admission(AdmissionError::ForeignRowHoldsHardware)));
         // Last row too (the final commit, not only the section switch).
-        let gpio_last = b"format = 3\n[task.N.ELF]\n[task.L.ELF]\nabi = \"linux\"\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"rw\" } ]\n";
+        let gpio_last = b"format = 1\n[task.N.ELF]\n[task.L.ELF]\nabi = \"linux\"\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"rw\" } ]\n";
         let mut topo = Topology::empty();
         assert_eq!(parse_caps(gpio_last, &mut topo),
                    Err(ParseError::Admission(AdmissionError::ForeignRowHoldsHardware)));
-        let gpio_native = b"format = 3\n[task.N.ELF]\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"rw\" } ]\n";
+        let gpio_native = b"format = 1\n[task.N.ELF]\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"rw\" } ]\n";
         let mut topo = Topology::empty();
         parse_caps(gpio_native, &mut topo).unwrap();
         for k in [
@@ -3949,7 +3918,7 @@ mod memory_admission_tests {
         t
     }
 
-    /// **A row's growth ceiling** (`mem_pages_max`, format 8): parsed onto the
+    /// **A row's growth ceiling** (`mem_pages_max`): parsed onto the
     /// row and handed to the kernel with its budget (`RowMem::ceiling`), not
     /// counted by admission (the base is). The growth the ceilings allow past
     /// the bases, over every row, must fit what the bases, their COW copies and
@@ -3960,7 +3929,7 @@ mod memory_admission_tests {
     /// `free` instead of `headroom`: red at "the bases leave 6".
     #[test]
     fn a_rows_growth_ceiling_is_parsed_bounded_and_not_counted() {
-        let t = topo(b"format = 8\n[task.A.ELF]\nmem_pages = 10\nmem_pages_max = 40\ncaps = []\n");
+        let t = topo(b"format = 1\n[task.A.ELF]\nmem_pages = 10\nmem_pages_max = 40\ncaps = []\n");
         assert_eq!(t.tasks()[0].mem_pages_max, 40);
         assert_eq!(t.row_mem(b"A.ELF", None, 64).map(|m| (m.limit, m.ceiling)), Some((10, 40)));
         let r = t.memory_admission(1 << 20, 0, 64, &FORKS).unwrap();
@@ -3968,29 +3937,29 @@ mod memory_admission_tests {
         assert_eq!(r.headroom, (1 << 20) - r.need);
         // Two rows: bases 10 + 20, each copied once (FORKS), reserve 4: 64
         // needed of 70, the bases leave 6; A's ceiling would grow 30.
-        let two = topo(b"format = 8\n[task.A.ELF]\nmem_pages = 10\nmem_pages_max = 40\ncaps = []\n[task.B.ELF]\nmem_pages = 20\ncaps = []\n");
+        let two = topo(b"format = 1\n[task.A.ELF]\nmem_pages = 10\nmem_pages_max = 40\ncaps = []\n[task.B.ELF]\nmem_pages = 20\ncaps = []\n");
         assert_eq!(
             two.memory_admission(70, 4, 64, &FORKS),
             Err(AdmissionError::Memory(MemoryRefusal::GrowthPastHeadroom { growth: 30, headroom: 6 })),
             "the bases leave 6"
         );
         assert_eq!(two.memory_admission(94, 4, 64, &FORKS).map(|r| r.headroom), Ok(30), "30 left: the growth fits");
-        let low = topo(b"format = 8\n[task.A.ELF]\nmem_pages = 10\nmem_pages_max = 9\ncaps = []\n");
+        let low = topo(b"format = 1\n[task.A.ELF]\nmem_pages = 10\nmem_pages_max = 9\ncaps = []\n");
         assert_eq!(
             low.memory_admission(1 << 20, 0, 64, &FORKS),
             Err(AdmissionError::Memory(MemoryRefusal::CeilingBelowBase { task: 0 })),
             "below the base"
         );
-        let dflt = topo(b"format = 8\n[task.A.ELF]\nmem_pages_max = 63\ncaps = []\n");
+        let dflt = topo(b"format = 1\n[task.A.ELF]\nmem_pages_max = 63\ncaps = []\n");
         assert_eq!(
             dflt.memory_admission(1 << 20, 0, 64, &FORKS),
             Err(AdmissionError::Memory(MemoryRefusal::CeilingBelowBase { task: 0 })),
             "the profile default is the base of a row that declares none"
         );
         let never = [
-            &b"format = 8\n[task.A.ELF]\nmem = \"locked\"\nmem_pages = 10\nmem_pages_max = 20\ncaps = []\n"[..],
-            b"format = 8\n[task.A.ELF]\nmem_pages = 10\nperiod_us = 10000\nruntime_us = 1000\nmem_pages_max = 20\ncaps = []\n",
-            b"format = 8\n[task.supervisor]\nmem_pages_max = 20\ncaps = []\n",
+            &b"format = 1\n[task.A.ELF]\nmem = \"locked\"\nmem_pages = 10\nmem_pages_max = 20\ncaps = []\n"[..],
+            b"format = 1\n[task.A.ELF]\nmem_pages = 10\nperiod_us = 10000\nruntime_us = 1000\nmem_pages_max = 20\ncaps = []\n",
+            b"format = 1\n[task.supervisor]\nmem_pages_max = 20\ncaps = []\n",
         ];
         for (k, caps) in never.iter().enumerate() {
             let mut t = Topology::empty();
@@ -4005,17 +3974,14 @@ mod memory_admission_tests {
             );
         }
         for bad in [
-            &b"format = 8\n[task.A.ELF]\nmem_pages_max = 0\ncaps = []\n"[..],
-            b"format = 8\n[task.A.ELF]\nmem_pages_max = 4294967296\ncaps = []\n",
-            b"format = 8\n[task.A.ELF]\nmem_pages_max = 20\nmem_pages_max = 30\ncaps = []\n",
+            &b"format = 1\n[task.A.ELF]\nmem_pages_max = 0\ncaps = []\n"[..],
+            b"format = 1\n[task.A.ELF]\nmem_pages_max = 4294967296\ncaps = []\n",
+            b"format = 1\n[task.A.ELF]\nmem_pages_max = 20\nmem_pages_max = 30\ncaps = []\n",
         ] {
             let mut t = Topology::empty();
             parse_sched(SCHED, &mut t).unwrap();
             assert_eq!(parse_caps(bad, &mut t), Err(ParseError::BadValue));
         }
-        let mut t = Topology::empty();
-        parse_sched(SCHED, &mut t).unwrap();
-        assert_eq!(parse_caps(b"format = 7\n[task.A.ELF]\nmem_pages_max = 20\ncaps = []\n", &mut t), Err(ParseError::FieldNeedsFormat));
     }
 
     #[test]
@@ -4346,14 +4312,14 @@ mod file_tree_cap_tests {
 // which is generated per clone and so cannot be a constant:
 //   printf 'sched_hz=42\nlink_encrypt=1\n' > fx.ini
 //   python3 -c "open('fx_priv.bin','wb').write(bytes([0x42])*32)"
-//   python3 tools/sign/gen_config_sig.py fx.ini --priv fx_priv.bin --config-v2 \
+//   python3 tools/sign/gen_config_sig.py fx.ini --priv fx_priv.bin --config-sidecar \
 //       --counter 3 --device-id 00112233445566778899aabbccddeeff --out fx.sig
 //   python3 -c "import device_provision as d; \
 //       print(d.record(bytes.fromhex('00112233445566778899aabbccddeeff'), 7).hex())"
 #[cfg(test)]
-mod config_sig_v2_tests {
+mod config_sig_tests {
     use azos_topology::device_record::{DeviceRecord, DEVICE_RECORD_LEN};
-    use azos_topology::{verify_config_sig_v2, ConfigSigError};
+    use azos_topology::{verify_config_sig, ConfigSigError};
 
     const FIXTURE_PUBKEY: [u8; 32] = [
         0x21, 0x52, 0xf8, 0xd1, 0x9b, 0x79, 0x1d, 0x24, 0x45, 0x32, 0x42, 0xe1, 0x5f, 0x2e, 0xab, 0x6c,
@@ -4364,7 +4330,7 @@ mod config_sig_v2_tests {
     const DEVICE: [u8; 16] = [
         0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
     ];
-    const SIDECAR_HEX: &str = "4b4346470200010000112233445566778899aabbccddeeff0300000000000000\
+    const SIDECAR_HEX: &str = "4b4346470100010000112233445566778899aabbccddeeff0300000000000000\
         7f4bf4d223ef284e4fe140be5feecb4123b8d0ac62f845a4b1ac79eb5fb07a39\
         8f6632c9b9e79e8eb4c84243903f1e02d30baf76acf72c177e94a059683d3604";
     const RECORD_HEX: &str = "4b4445560100112233445566778899aabbccddeeff07000000000000007fd24d44";
@@ -4379,7 +4345,7 @@ mod config_sig_v2_tests {
     fn a_tool_signed_v2_sidecar_verifies_and_yields_its_counter() {
         let sig = hex(SIDECAR_HEX);
         assert_eq!(sig.len(), 96);
-        assert_eq!(verify_config_sig_v2(INI, &sig, &DEVICE, &FIXTURE_PUBKEY), Ok(3));
+        assert_eq!(verify_config_sig(INI, &sig, &DEVICE, &FIXTURE_PUBKEY), Ok(3));
     }
 
     /// Another device's id is refused before the signature is checked, and the
@@ -4390,10 +4356,10 @@ mod config_sig_v2_tests {
         let sig = hex(SIDECAR_HEX);
         let mut other = DEVICE;
         other[15] ^= 1;
-        assert_eq!(verify_config_sig_v2(INI, &sig, &other, &FIXTURE_PUBKEY), Err(ConfigSigError::WrongDevice));
+        assert_eq!(verify_config_sig(INI, &sig, &other, &FIXTURE_PUBKEY), Err(ConfigSigError::WrongDevice));
         let mut forged = sig.clone();
         forged[8 + 15] ^= 1;
-        assert_eq!(verify_config_sig_v2(INI, &forged, &other, &FIXTURE_PUBKEY), Err(ConfigSigError::InvalidSignature));
+        assert_eq!(verify_config_sig(INI, &forged, &other, &FIXTURE_PUBKEY), Err(ConfigSigError::InvalidSignature));
     }
 
     /// The counter, the file and the signature are all covered: change any one
@@ -4404,13 +4370,13 @@ mod config_sig_v2_tests {
         let sig = hex(SIDECAR_HEX);
         let mut c = sig.clone();
         c[24] = 2;
-        assert_eq!(verify_config_sig_v2(INI, &c, &DEVICE, &FIXTURE_PUBKEY), Err(ConfigSigError::InvalidSignature));
+        assert_eq!(verify_config_sig(INI, &c, &DEVICE, &FIXTURE_PUBKEY), Err(ConfigSigError::InvalidSignature));
         let mut ini = INI.to_vec();
         ini[9] ^= 1;
-        assert_eq!(verify_config_sig_v2(&ini, &sig, &DEVICE, &FIXTURE_PUBKEY), Err(ConfigSigError::InvalidSignature));
+        assert_eq!(verify_config_sig(&ini, &sig, &DEVICE, &FIXTURE_PUBKEY), Err(ConfigSigError::InvalidSignature));
         let mut s = sig.clone();
         s[40] ^= 1;
-        assert_eq!(verify_config_sig_v2(INI, &s, &DEVICE, &FIXTURE_PUBKEY), Err(ConfigSigError::InvalidSignature));
+        assert_eq!(verify_config_sig(INI, &s, &DEVICE, &FIXTURE_PUBKEY), Err(ConfigSigError::InvalidSignature));
     }
 
     /// The v1 format (a bare 64-byte signature) is refused by its own error,
@@ -4418,17 +4384,17 @@ mod config_sig_v2_tests {
     #[test]
     fn v1_and_malformed_sidecars_are_refused() {
         let sig = hex(SIDECAR_HEX);
-        assert_eq!(verify_config_sig_v2(INI, &sig[32..], &DEVICE, &FIXTURE_PUBKEY), Err(ConfigSigError::V1Format));
-        assert_eq!(verify_config_sig_v2(INI, &sig[..95], &DEVICE, &FIXTURE_PUBKEY), Err(ConfigSigError::BadFormat));
+        assert_eq!(verify_config_sig(INI, &sig[32..], &DEVICE, &FIXTURE_PUBKEY), Err(ConfigSigError::BareSignature));
+        assert_eq!(verify_config_sig(INI, &sig[..95], &DEVICE, &FIXTURE_PUBKEY), Err(ConfigSigError::BadFormat));
         // Magic, version, padding, the algorithm id (ML-DSA-65's, none, one
         // that is two bytes wide), the counter.
-        for (at, v) in [(0usize, b'X'), (4, 1), (5, 1), (6, 2), (6, 0), (7, 1), (24, 0)] {
+        for (at, v) in [(0usize, b'X'), (4, 2), (5, 1), (6, 2), (6, 0), (7, 1), (24, 0)] {
             let mut m = sig.clone();
             m[at] = v;
             if at == 24 {
                 m[25..32].fill(0);
             }
-            assert_eq!(verify_config_sig_v2(INI, &m, &DEVICE, &FIXTURE_PUBKEY), Err(ConfigSigError::BadFormat), "byte {at}");
+            assert_eq!(verify_config_sig(INI, &m, &DEVICE, &FIXTURE_PUBKEY), Err(ConfigSigError::BadFormat), "byte {at}");
         }
     }
 
@@ -5264,7 +5230,7 @@ mod launch_cap_tests {
         use azos_topology::{parse_caps, AdmissionError, ParseError, Topology};
         let flies = |motors: &str, perm: &str| {
             format!(
-                "format = 3\n[task.F.ELF]\ncaps = [ {motors}{{ kind = \"endpoint\", target = \"flight\", perm = \"{perm}\" }} ]\n"
+                "format = 1\n[task.F.ELF]\ncaps = [ {motors}{{ kind = \"endpoint\", target = \"flight\", perm = \"{perm}\" }} ]\n"
             )
         };
         let m0 = "{ kind = \"endpoint\", target = \"motor.0\", perm = \"rw\" }, ";
@@ -5380,7 +5346,7 @@ mod launch_cap_tests {
 // and the QEMU one (`cap-refusal-canary,profile-actuation,...`), so both
 // shapes round-trip. `topo_emit` runs the same check on every file it writes.
 //
-// One signature (CAPS.SIG) covers both files: CAPS.TOM (format 4) binds the
+// One signature (CAPS.SIG) covers both files: CAPS.TOM binds the
 // SHA-256 of SCHED.TOM, the device id and a counter (`check_binding`).
 //
 // Canaries (host bucket), each must fail the named test:
@@ -5456,7 +5422,7 @@ mod signed_topology_tests {
         parsed.admission_check().expect("the parsed topology is admitted");
         assert_eq!(first_difference(&built, &parsed), None);
         let b = parse_binding(caps.as_bytes()).unwrap();
-        assert_eq!((b.format, b.device, b.counter), (9, Some(DEV), Some(1)));
+        assert_eq!((b.format, b.device, b.counter), (1, Some(DEV), Some(1)));
         assert_eq!(b.sched_sha256, Some(azos_crypto::sha256::sha256(sched.as_bytes())));
     }
 
@@ -5606,18 +5572,17 @@ mod signed_topology_tests {
     }
 
     #[test]
-    fn binding_keys_need_format_4_once_and_well_formed() {
+    fn binding_keys_are_once_and_well_formed() {
         let h = "0".repeat(64);
-        assert_eq!(parse_binding(b"format = 3\ncounter = 2\n"), Err(ParseError::FieldNeedsFormat));
-        assert_eq!(parse_binding(b"format = 4\ncounter = 2\ncounter = 3\n"), Err(ParseError::BadValue));
-        assert_eq!(parse_binding(b"format = 4\ncounter = 0\n"), Err(ParseError::BadValue));
-        assert_eq!(parse_binding(b"format = 4\ndevice = \"abcd\"\n"), Err(ParseError::BadValue));
-        let ok = format!("format = 4\ncounter = 7\nsched_sha256 = \"{h}\"\n[task.a]\ncounter = 9\n");
+        assert_eq!(parse_binding(b"format = 1\ncounter = 2\ncounter = 3\n"), Err(ParseError::BadValue));
+        assert_eq!(parse_binding(b"format = 1\ncounter = 0\n"), Err(ParseError::BadValue));
+        assert_eq!(parse_binding(b"format = 1\ndevice = \"abcd\"\n"), Err(ParseError::BadValue));
+        let ok = format!("format = 1\ncounter = 7\nsched_sha256 = \"{h}\"\n[task.a]\ncounter = 9\n");
         let b = parse_binding(ok.as_bytes()).unwrap();
         assert_eq!((b.counter, b.sched_sha256, b.device), (Some(7), Some([0u8; 32]), None));
         // A repeated key fails the full parse too, not only the binding read.
         let mut t = Box::new(Topology::empty());
-        assert_eq!(parse_caps(b"format = 4\ncounter = 2\ncounter = 3\n", &mut t), Err(ParseError::BadValue));
+        assert_eq!(parse_caps(b"format = 1\ncounter = 2\ncounter = 3\n", &mut t), Err(ParseError::BadValue));
     }
 
     #[test]
@@ -5676,9 +5641,9 @@ mod imports_tests {
 
     /// A name server row (serves `names`, holds `term` and `vmctl` lendable
     /// to others) and a client that imports from it.
-    fn file(format: u8, client_imports: &str) -> &'static str {
+    fn file(client_imports: &str) -> &'static str {
         Box::leak(format!(
-            "format = {format}\n\
+            "format = 1\n\
 [task.NAMESD.ELF]\ncaps = [\n\
   {{ kind = \"endpoint\", target = \"endpoint.names\", perm = \"r\" }},\n\
   {{ kind = \"endpoint\", target = \"endpoint.term\", perm = \"w\", transfer = true }},\n\
@@ -5696,16 +5661,15 @@ mod imports_tests {
         (t, r)
     }
 
-    /// **`imports` is a format-5 key** that lists, in a row, the endpoint
+    /// **`imports`** lists, in a row, the endpoint
     /// names the name server may hand it. The parser records them per row
     /// and resets at each new row.
     ///
     /// **Canaries.** Make the parser skip `set_last_task_imports`: the list
-    /// is empty and the first assertion goes red. Accept the key below
-    /// format 5: the `FieldNeedsFormat` assertion goes red.
+    /// is empty and the first assertion goes red.
     #[test]
-    fn imports_parse_in_format_5_per_row() {
-        let text = file(5, "imports = [\"term\", \"vmctl\"]\n");
+    fn imports_parse_per_row() {
+        let text = file("imports = [\"term\", \"vmctl\"]\n");
         let (t, r) = parse(&text);
         assert_eq!(r, Ok(()));
         assert_eq!(t.admission_check(), Ok(()));
@@ -5717,20 +5681,15 @@ mod imports_tests {
         assert_eq!(t.names_server_row(), Some(0));
 
         // A row after the client does not inherit its list.
-        let text = format!("{}[task.NEXT.ELF]\ncaps = []\n", file(5, "imports = [\"term\"]\n")).leak();
+        let text = format!("{}[task.NEXT.ELF]\ncaps = []\n", file("imports = [\"term\"]\n")).leak();
         let (t, r) = parse(text);
         assert_eq!(r, Ok(()));
         assert!(t.imports_of(&t.tasks()[2]).is_empty());
 
         // The last row's list is committed too, and an empty list is none.
-        let (t, _) = parse(&file(5, "imports = []\n"));
+        let (t, _) = parse(&file("imports = []\n"));
         assert!(t.imports_of(&t.tasks()[1]).is_empty());
 
-        // Below format 5 the key is refused, not read.
-        for f in 1..=4u8 {
-            let (_, r) = parse(&file(f, "imports = [\"term\"]\n"));
-            assert_eq!(r, Err(ParseError::FieldNeedsFormat), "format {f}");
-        }
     }
 
     /// **A name is never authority: an import must be something the name
@@ -5744,16 +5703,16 @@ mod imports_tests {
     #[test]
     fn an_import_the_server_cannot_lend_is_refused_at_admission() {
         for bad in ["typo", "kept", "names"] {
-            let (t, r) = parse(&file(5, &format!("imports = [\"{bad}\"]\n")));
+            let (t, r) = parse(&file(&format!("imports = [\"{bad}\"]\n")));
             assert_eq!(r, Ok(()), "{bad} parses; admission decides");
             assert_eq!(t.admission_check(), Err(AdmissionError::UnknownImport), "{bad}");
         }
         // No name server at all.
-        let (t, r) = parse("format = 5\n[task.SH.ELF]\nimports = [\"term\"]\ncaps = []\n");
+        let (t, r) = parse("format = 1\n[task.SH.ELF]\nimports = [\"term\"]\ncaps = []\n");
         assert_eq!(r, Ok(()));
         assert_eq!(t.admission_check(), Err(AdmissionError::UnknownImport));
         // A server whose `names` grant is also `READ` + `WRITE` is still the server.
-        let (t, _) = parse(&file(5, "imports = [\"term\"]\n"));
+        let (t, _) = parse(&file("imports = [\"term\"]\n"));
         assert!(t.names_server_exports(b"term"));
         assert!(!t.names_server_exports(b"kept"));
     }
@@ -5766,18 +5725,18 @@ mod imports_tests {
     #[test]
     fn a_malformed_import_is_refused_when_the_row_is_committed() {
         for bad in ["a.b", "", "x y", "/etc/passwd", "0123456789012345678901234"] {
-            let (_, r) = parse(&file(5, &format!("imports = [\"{bad}\"]\n")));
+            let (_, r) = parse(&file(&format!("imports = [\"{bad}\"]\n")));
             assert_eq!(r, Err(ParseError::Admission(AdmissionError::BadImport)), "{bad:?}");
         }
-        let (_, r) = parse(&file(5, "imports = [\"term\", \"term\"]\n"));
+        let (_, r) = parse(&file("imports = [\"term\", \"term\"]\n"));
         assert_eq!(r, Err(ParseError::Admission(AdmissionError::BadImport)), "a repeat");
         let many: Vec<String> = (0..azos_topology::MAX_IMPORTS + 1).map(|i| format!("\"n{i}\"")).collect();
-        let (_, r) = parse(&file(5, &format!("imports = [{}]\n", many.join(", "))));
+        let (_, r) = parse(&file(&format!("imports = [{}]\n", many.join(", "))));
         assert_eq!(r, Err(ParseError::Admission(AdmissionError::TooManyImports)));
         // Syntax: a list, closed, comma-separated.
         for bad in ["imports = \"term\"\n", "imports = [\"term\"\n", "imports = [\"term\" \"log\"]\n",
                     "imports = [\"term\"] x\n", "imports = [term]\n"] {
-            let (_, r) = parse(&file(5, bad));
+            let (_, r) = parse(&file(bad));
             assert!(r.is_err(), "{bad:?}");
         }
     }
@@ -5791,7 +5750,7 @@ mod imports_tests {
     fn the_emitter_round_trips_imports() {
         use azos_topology::emit::{emit_caps, emit_sched, first_difference};
         use azos_topology::Binding;
-        let (t, r) = parse(&file(5, "imports = [\"term\", \"vmctl\"]\n"));
+        let (t, r) = parse(&file("imports = [\"term\", \"vmctl\"]\n"));
         assert_eq!(r, Ok(()));
         let mut caps = String::new();
         emit_caps(&t, &Binding::default(), &mut caps).unwrap();
@@ -5821,7 +5780,7 @@ mod login_call_tests {
     fn a_login_call_right_with_transfer_is_refused() {
         let file = |transfer: bool| -> &'static str {
             Box::leak(format!(
-                "format = 8\n[task.LOGIND.ELF]\ncaps = [\n  {{ kind = \"endpoint\", target = \"endpoint.login\", perm = \"r\" }},\n]\n\
+                "format = 1\n[task.LOGIND.ELF]\ncaps = [\n  {{ kind = \"endpoint\", target = \"endpoint.login\", perm = \"r\" }},\n]\n\
 [task.TERMD.ELF]\ncaps = [\n  {{ kind = \"endpoint\", target = \"endpoint.login\", perm = \"w\", transfer = {transfer} }},\n]\n"
             ).into_boxed_str())
         };
@@ -5842,9 +5801,9 @@ mod receives_tests {
 
     /// A terminal server (serves `endpoint.term`), a name server that may
     /// lend `term`, and a program row with `extra` lines.
-    fn file(format: u8, extra: &str) -> &'static str {
+    fn file(extra: &str) -> &'static str {
         Box::leak(format!(
-            "format = {format}\n\
+            "format = 1\n\
 [task.TERMD.ELF]\ncaps = [\n\
   {{ kind = \"endpoint\", target = \"endpoint.term\", perm = \"rw\", transfer = true }},\n\
 ]\n\
@@ -5863,16 +5822,15 @@ mod receives_tests {
         (t, r)
     }
 
-    /// **`receives` is a format-8 key** listing the endpoint names a row may
+    /// **`receives`** lists the endpoint names a row may
     /// be handed a call capability on by its spawner. It grants nothing:
     /// the row holds no capability for it and imports nothing.
     ///
     /// **Canaries.** Make `TaskExt::commit` skip `set_last_task_receives`:
-    /// the list is empty and the first assertion goes red. Accept the key
-    /// below format 8: the `FieldNeedsFormat` assertion goes red.
+    /// the list is empty and the first assertion goes red.
     #[test]
-    fn receives_parse_in_format_8_per_row_and_grant_nothing() {
-        let (t, r) = parse(file(8, "receives = [\"term\"]\n"));
+    fn receives_parse_per_row_and_grant_nothing() {
+        let (t, r) = parse(file("receives = [\"term\"]\n"));
         assert_eq!(r, Ok(()));
         assert_eq!(t.admission_check(), Ok(()));
         let kibi = &t.tasks()[2];
@@ -5882,44 +5840,33 @@ mod receives_tests {
         assert!(t.imports_of(kibi).is_empty(), "nor an import");
         assert!(t.receives_of(&t.tasks()[0]).is_empty(), "the server's row receives nothing");
 
-        let text = format!("{}[task.NEXT.ELF]\ncaps = []\n", file(8, "receives = [\"term\"]\n")).leak();
+        let text = format!("{}[task.NEXT.ELF]\ncaps = []\n", file("receives = [\"term\"]\n")).leak();
         let (t, r) = parse(text);
         assert_eq!(r, Ok(()));
         assert!(t.receives_of(&t.tasks()[3]).is_empty(), "the next row does not inherit the list");
 
-        for f in 1..=7u8 {
-            let (_, r) = parse(file(f, "receives = [\"term\"]\n"));
-            assert_eq!(r, Err(ParseError::FieldNeedsFormat), "format {f}");
-        }
-        let (_, r) = parse(file(8, "receives = [\"term\"]\nreceives = [\"term\"]\n"));
+        let (_, r) = parse(file("receives = [\"term\"]\nreceives = [\"term\"]\n"));
         assert_eq!(r, Err(ParseError::BadValue), "a second list would silently win");
     }
 
-    /// **`receives_dir` is a format-9.1 key** saying the row may be lent a
+    /// **`receives_dir`** says the row may be lent a
     /// directory by its spawner (`Role::Dir`). It is per row (the next does not
-    /// inherit it), grants nothing, and is refused below format 9.1.
+    /// inherit it) and grants nothing.
     ///
     /// **Canary.** `receives-dir-skipped-canary`: `TaskExt::commit` skips
     /// `set_last_task_receives_dir`, so the flag never reaches the row.
     #[test]
     fn receives_dir_is_per_row() {
-        let v91 = |extra: &str| -> &'static str {
-            Box::leak(file(9, extra).replacen("format = 9\n", "format = 9\nformat_minor = 1\n", 1).into_boxed_str())
-        };
-        let (t, r) = parse(v91("receives_dir = true\n"));
+        let (t, r) = parse(file("receives_dir = true\n"));
         assert_eq!(r, Ok(()));
         assert!(t.tasks()[2].receives_dir);
         assert!(t.caps_of(&t.tasks()[2]).is_empty(), "receiving a directory is not a grant");
         assert!(!t.tasks()[0].receives_dir && !t.tasks()[1].receives_dir);
-        let text = format!("{}[task.NEXT.ELF]\ncaps = []\n", v91("receives_dir = true\n")).leak();
+        let text = format!("{}[task.NEXT.ELF]\ncaps = []\n", file("receives_dir = true\n")).leak();
         let (t, _) = parse(text);
         assert!(!t.tasks()[3].receives_dir, "the next row does not inherit it");
-        let (t, r) = parse(v91("receives_dir = false\n"));
+        let (t, r) = parse(file("receives_dir = false\n"));
         assert_eq!((r, t.tasks()[2].receives_dir), (Ok(()), false));
-        for f in 1..=9u8 {
-            let (_, r) = parse(file(f, "receives_dir = true\n"));
-            assert_eq!(r, Err(ParseError::FieldNeedsFormat), "format {f}.0");
-        }
     }
 
     /// **A received name is an endpoint some row serves, and a row never both
@@ -5933,19 +5880,19 @@ mod receives_tests {
     #[test]
     fn a_received_name_no_row_serves_or_also_imported_is_refused() {
         for bad in ["typo", "names2"] {
-            let (t, r) = parse(file(8, &format!("receives = [\"{bad}\"]\n")));
+            let (t, r) = parse(file(&format!("receives = [\"{bad}\"]\n")));
             assert_eq!(r, Ok(()), "{bad} parses; admission decides");
             assert_eq!(t.admission_check(), Err(AdmissionError::UnknownReceive), "{bad}");
         }
-        let (t, r) = parse(file(8, "receives = [\"term\"]\nimports = [\"term\"]\n"));
+        let (t, r) = parse(file("receives = [\"term\"]\nimports = [\"term\"]\n"));
         assert_eq!(r, Ok(()));
         assert_eq!(t.admission_check(), Err(AdmissionError::UnknownReceive), "received and imported");
         let granted = "receives = [\"term\"]\ncaps = [\n  { kind = \"endpoint\", target = \"endpoint.term\", perm = \"w\" },\n]\n[task.TAIL.ELF]\n";
-        let (t, r) = parse(file(8, granted));
+        let (t, r) = parse(file(granted));
         assert_eq!(r, Ok(()));
         assert_eq!(t.admission_check(), Err(AdmissionError::UnknownReceive), "received and granted");
         for bad in ["a.b", "", "endpoint.term"] {
-            let (_, r) = parse(file(8, &format!("receives = [\"{bad}\"]\n")));
+            let (_, r) = parse(file(&format!("receives = [\"{bad}\"]\n")));
             assert_eq!(r, Err(ParseError::Admission(AdmissionError::BadImport)), "{bad:?}");
         }
     }
@@ -5958,7 +5905,7 @@ mod receives_tests {
     fn the_emitter_round_trips_receives() {
         use azos_topology::emit::{emit_caps, first_difference};
         use azos_topology::Binding;
-        let (t, r) = parse(file(8, "receives = [\"term\"]\n"));
+        let (t, r) = parse(file("receives = [\"term\"]\n"));
         assert_eq!(r, Ok(()));
         let mut caps = String::new();
         emit_caps(&t, &Binding::default(), &mut caps).unwrap();
@@ -5967,7 +5914,7 @@ mod receives_tests {
         parse_sched(SCHED, &mut back).unwrap();
         parse_caps(caps.as_bytes(), &mut back).unwrap();
         assert_eq!(first_difference(&t, &back), None);
-        let (u, _) = parse(file(8, ""));
+        let (u, _) = parse(file(""));
         assert_eq!(first_difference(&t, &u), Some("task receives"));
     }
 }
@@ -6429,15 +6376,15 @@ mod device_rows_tests {
         (t, r)
     }
 
-    /// **`[device.NAME]` is a format-6 section**: what the hardware bus does
+    /// **`[device.NAME]`** is what the hardware bus does
     /// with the devices `match` selects. `admit` defaults to true; `driver`
     /// names another native driver for them.
     ///
     /// **Canary.** Make `commit_device` skip `push_device`: the rows are
     /// empty and the first assertion goes red.
     #[test]
-    fn device_rows_parse_in_format_6() {
-        let text = "format = 6\n\
+    fn device_rows_parse() {
+        let text = "format = 1\n\
 [device.nic]\nmatch = \"pci:1af4:1041\"\n\
 [device.disk]\nmatch = \"virtio:2\"\ndriver = \"virtio-blk\"\n\
 [device.uart]\nmatch = \"dt:ns16550a\"\nadmit = false\n\
@@ -6452,15 +6399,6 @@ mod device_rows_tests {
         assert!(!d[2].admit);
         // The task after the sections is still read.
         assert_eq!(t.tasks().len(), 1);
-    }
-
-    /// An earlier format's writer did not mean the section.
-    #[test]
-    fn a_device_section_below_format_6_is_refused() {
-        for f in 1..=5u8 {
-            let (_, r) = parse(&format!("format = {f}\n[device.nic]\nmatch = \"virtio:2\"\n"));
-            assert_eq!(r, Err(ParseError::FieldNeedsFormat), "format {f}");
-        }
     }
 
     /// A row that selects nothing, a selector the bus cannot read, a name
@@ -6480,13 +6418,13 @@ mod device_rows_tests {
             ("[device.a]\nmatch = \"virtio:2\"\nspeed = 3\n", ParseError::UnknownField),
         ];
         for (body, want) in cases {
-            let (_, r) = parse(&format!("format = 6\n{body}"));
+            let (_, r) = parse(&format!("format = 1\n{body}"));
             assert_eq!(r, Err(want), "{body:?}");
         }
         let many: String = (0..azos_topology::MAX_DEVICE_ROWS + 1)
             .map(|i| format!("[device.d{i}]\nmatch = \"virtio:{i}\"\n"))
             .collect();
-        let (_, r) = parse(&format!("format = 6\n{many}"));
+        let (_, r) = parse(&format!("format = 1\n{many}"));
         assert_eq!(r, Err(ParseError::Admission(AdmissionError::DuplicateDevice)), "one past the table");
     }
 
@@ -6494,7 +6432,7 @@ mod device_rows_tests {
     /// sees a changed one.
     #[test]
     fn device_rows_round_trip_through_the_emitter() {
-        let text = "format = 6\n[device.nic]\nmatch = \"pci:1af4:1041\"\n\
+        let text = "format = 1\n[device.nic]\nmatch = \"pci:1af4:1041\"\n\
 [device.uart]\nmatch = \"dt:ns16550a\"\nadmit = false\n[device.x]\nmatch = \"virtio:3\"\ndriver = \"other\"\n";
         let (t, r) = parse(text);
         assert_eq!(r, Ok(()));
@@ -6504,7 +6442,7 @@ mod device_rows_tests {
         let (back, r) = parse(out);
         assert_eq!(r, Ok(()));
         assert_eq!(first_difference(&t, &back), None);
-        let other = "format = 6\n[device.nic]\nmatch = \"pci:1af4:1042\"\n\
+        let other = "format = 1\n[device.nic]\nmatch = \"pci:1af4:1042\"\n\
 [device.uart]\nmatch = \"dt:ns16550a\"\nadmit = false\n[device.x]\nmatch = \"virtio:3\"\ndriver = \"other\"\n";
         let (changed, _) = parse(other);
         assert_eq!(first_difference(&t, &changed), Some("device row"));
@@ -6544,7 +6482,7 @@ mod device_rows_tests {
     /// is skipped and every refusal below parses.
     #[test]
     fn an_lx_class_row_holds_no_effect_capability() {
-        let row = |cap: &str| format!("format = 6\n[task.LXFS.ELF]\nlx_class = \"fs\"\ncaps = [ {cap} ]\n[task.N.ELF]\n");
+        let row = |cap: &str| format!("format = 1\n[task.LXFS.ELF]\nlx_class = \"fs\"\ncaps = [ {cap} ]\n[task.N.ELF]\n");
         let refused = [
             "{ kind = \"endpoint\", target = \"gpio.3\", perm = \"r\" }",
             "{ kind = \"endpoint\", target = \"pwm.5\", perm = \"w\" }",
@@ -6564,24 +6502,24 @@ mod device_rows_tests {
             assert_eq!(parse_caps(src.as_bytes(), &mut topo),
                        Err(ParseError::Admission(AdmissionError::LinuxServerRowHoldsEffect)), "{cap}");
             // As the last row too (the final commit, not only the section switch).
-            let last = format!("format = 6\n[task.N.ELF]\n[task.LXFS.ELF]\nlx_class = \"fs\"\ncaps = [ {cap} ]\n");
+            let last = format!("format = 1\n[task.N.ELF]\n[task.LXFS.ELF]\nlx_class = \"fs\"\ncaps = [ {cap} ]\n");
             let last: &str = Box::leak(last.into_boxed_str());
             let mut topo = Topology::empty();
             assert_eq!(parse_caps(last.as_bytes(), &mut topo),
                        Err(ParseError::Admission(AdmissionError::LinuxServerRowHoldsEffect)), "last {cap}");
             // The same grant on a row that serves no class is not this check's.
-            let plain = format!("format = 6\n[task.N.ELF]\ncaps = [ {cap} ]\n");
+            let plain = format!("format = 1\n[task.N.ELF]\ncaps = [ {cap} ]\n");
             let plain: &str = Box::leak(plain.into_boxed_str());
             let mut topo = Topology::empty();
             assert_ne!(parse_caps(plain.as_bytes(), &mut topo),
                        Err(ParseError::Admission(AdmissionError::LinuxServerRowHoldsEffect)), "plain {cap}");
         }
         // The key order does not matter: `lx_class` first, caps after.
-        let first = "format = 6\n[task.LXFS.ELF]\nlx_class = \"fs\"\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"r\" } ]\n";
+        let first = "format = 1\n[task.LXFS.ELF]\nlx_class = \"fs\"\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"r\" } ]\n";
         let mut topo = Topology::empty();
         assert_eq!(parse_caps(first.as_bytes(), &mut topo),
                    Err(ParseError::Admission(AdmissionError::LinuxServerRowHoldsEffect)));
-        let after = "format = 6\n[task.LXFS.ELF]\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"r\" } ]\nlx_class = \"fs\"\n";
+        let after = "format = 1\n[task.LXFS.ELF]\ncaps = [ { kind = \"endpoint\", target = \"gpio.3\", perm = \"r\" } ]\nlx_class = \"fs\"\n";
         let mut topo = Topology::empty();
         assert_eq!(parse_caps(after.as_bytes(), &mut topo),
                    Err(ParseError::Admission(AdmissionError::LinuxServerRowHoldsEffect)));
@@ -6613,11 +6551,11 @@ mod device_rows_tests {
         }
     }
 
-    /// `lx_class` marks a row as the server of a Linux driver class (format 6):
-    /// a lower-case word, once, in a file of format 6.
+    /// `lx_class` marks a row as the server of a Linux driver class:
+    /// a lower-case word, once.
     #[test]
     fn a_row_may_name_the_linux_class_it_serves() {
-        let ok = "format = 6\n[task.LXUSB.ELF]\nstart = true\nlx_class = \"usb\"\ncaps = []\n\
+        let ok = "format = 1\n[task.LXUSB.ELF]\nstart = true\nlx_class = \"usb\"\ncaps = []\n\
 [task.OTHER.ELF]\ncaps = []\n";
         let (t, r) = parse(ok);
         assert_eq!(r, Ok(()));
@@ -6631,14 +6569,9 @@ mod device_rows_tests {
         let (back, r) = parse(out);
         assert_eq!(r, Ok(()));
         assert_eq!(first_difference(&t, &back), None);
-        // Below format 6 the key is refused, not read.
-        for f in 1..=5u8 {
-            let (_, r) = parse(&format!("format = {f}\n[task.A.ELF]\nlx_class = \"usb\"\ncaps = []\n"));
-            assert_eq!(r, Err(ParseError::FieldNeedsFormat), "format {f}");
-        }
         // A class is a word.
         for bad in ["", "USB", "u sb", "usb/1", "0123456789012345678901234567890123"] {
-            let (_, r) = parse(&format!("format = 6\n[task.A.ELF]\nlx_class = \"{bad}\"\ncaps = []\n"));
+            let (_, r) = parse(&format!("format = 1\n[task.A.ELF]\nlx_class = \"{bad}\"\ncaps = []\n"));
             assert!(r.is_err(), "{bad:?} must not parse");
         }
     }
@@ -6681,7 +6614,7 @@ mod signer_tests {
     }
 
     fn signer(name: &str, extra: &str) -> String {
-        format!("format = 6\n[signer.{name}]\nkey_id = \"{KEY_A}\"\nmem_pages_max = 64\n{extra}")
+        format!("format = 1\n[signer.{name}]\nkey_id = \"{KEY_A}\"\nmem_pages_max = 64\n{extra}")
     }
 
     fn grant(kind: CapKind, target: &'static [u8]) -> CapSpec<'static> {
@@ -6734,22 +6667,16 @@ mod signer_tests {
     }
 
     #[test]
-    fn a_signer_needs_format_six() {
-        let (_, r) = parse(&signer("acme", "").replace("format = 6", "format = 5"));
-        assert_eq!(r, Err(ParseError::FieldNeedsFormat));
-    }
-
-    #[test]
     fn a_malformed_signer_is_refused() {
         // No key id.
-        let (_, r) = parse("format = 6\n[signer.acme]\nmem_pages_max = 4\n");
+        let (_, r) = parse("format = 1\n[signer.acme]\nmem_pages_max = 4\n");
         assert_eq!(r, Err(ParseError::MissingField));
         // No frame ceiling.
-        let (_, r) = parse(&format!("format = 6\n[signer.acme]\nkey_id = \"{KEY_A}\"\n"));
+        let (_, r) = parse(&format!("format = 1\n[signer.acme]\nkey_id = \"{KEY_A}\"\n"));
         assert_eq!(r, Err(ParseError::Admission(AdmissionError::BadSigner)));
         // Key id of the wrong length, an unknown key, a repeated key.
         for bad in ["key_id = \"abcd\"\nmem_pages_max = 4\n", "colour = 1\n"] {
-            let (_, r) = parse(&format!("format = 6\n[signer.acme]\n{bad}"));
+            let (_, r) = parse(&format!("format = 1\n[signer.acme]\n{bad}"));
             assert!(r.is_err(), "{bad:?}");
         }
         let (_, r) = parse(&signer("acme", &format!("key_id = \"{KEY_B}\"\n")));
@@ -6785,7 +6712,7 @@ mod signer_tests {
             .map(|i| format!("[signer.s{i}]\nkey_id = \"{:08x}{:056x}\"\nmem_pages_max = 1\n", (i + 1) << 4, 1))
             .collect();
         assert_eq!(
-            parse(&format!("format = 6\n{many}")).1,
+            parse(&format!("format = 1\n{many}")).1,
             Err(ParseError::Admission(AdmissionError::TooManySigners))
         );
     }
@@ -6795,7 +6722,7 @@ mod signer_tests {
     #[test]
     fn signers_and_rows_interleave() {
         let text = format!(
-            "format = 6\n[task.A.ELF]\ncaps = []\n[signer.acme]\nkey_id = \"{KEY_A}\"\nmem_pages_max = 4\n[task.B.ELF]\ncaps = []\n");
+            "format = 1\n[task.A.ELF]\ncaps = []\n[signer.acme]\nkey_id = \"{KEY_A}\"\nmem_pages_max = 4\n[task.B.ELF]\ncaps = []\n");
         let (t, r) = parse(&text);
         assert_eq!(r, Ok(()));
         assert_eq!((t.tasks().len(), t.signers().len()), (2, 1));
@@ -6815,12 +6742,12 @@ mod signer_tests {
         let (b, r) = parse(&out);
         assert_eq!(r, Ok(()), "{out}");
         assert_eq!(first_difference(&a, &b), None);
-        let (empty, _) = parse("format = 6\n");
+        let (empty, _) = parse("format = 1\n");
         assert_eq!(first_difference(&a, &empty), Some("signer count"));
     }
 }
 
-/// `export` and `[peer.NAME]` (CAPS.TOML format 6): the only way an endpoint
+/// `export` and `[peer.NAME]`: the only way an endpoint
 /// leaves the node, and the rules that bound it.
 #[cfg(test)]
 mod exports_tests {
@@ -6832,9 +6759,9 @@ mod exports_tests {
 
     /// The RPC server's row (serves a proxy endpoint, may lend `decisions`)
     /// with `extra` lines in it, then the peer sections `peers`.
-    fn file(format: u8, extra: &str, peers: &str) -> &'static str {
+    fn file(extra: &str, peers: &str) -> &'static str {
         Box::leak(format!(
-            "format = {format}\n\
+            "format = 1\n\
 [task.RPCSRV.ELF]\n{extra}caps = [\n\
   {{ kind = \"endpoint\", target = \"endpoint.rpc-decisions\", perm = \"r\" }},\n\
   {{ kind = \"endpoint\", target = \"endpoint.decisions\", perm = \"w\", transfer = true }},\n\
@@ -6852,15 +6779,13 @@ mod exports_tests {
         (t, r)
     }
 
-    /// **`export` and `[peer.NAME]` are format-6 syntax**, recorded per row and
-    /// per class, refused below format 6.
+    /// **`export` and `[peer.NAME]`** are recorded per row and per class.
     ///
     /// **Canaries.** Skip `set_last_task_exports` in the parser: the list is
-    /// empty and the first assertion goes red. Accept the key or the section
-    /// below format 6: the `FieldNeedsFormat` assertions go red.
+    /// empty and the first assertion goes red.
     #[test]
-    fn exports_and_peers_parse_in_format_6() {
-        let (t, r) = parse(&file(6, "export = [\"decisions@fleet\"]\n", FLEET));
+    fn exports_and_peers_parse() {
+        let (t, r) = parse(&file("export = [\"decisions@fleet\"]\n", FLEET));
         assert_eq!(r, Ok(()));
         assert_eq!(t.admission_check(), Ok(()));
         let e = t.exports_of(&t.tasks()[0]);
@@ -6868,17 +6793,11 @@ mod exports_tests {
         assert_eq!(t.peers().len(), 1);
         assert_eq!(t.find_peer(b"fleet").unwrap().nodes(), [2, 3]);
         // No export unless the row says so.
-        let (t, _) = parse(&file(6, "", FLEET));
+        let (t, _) = parse(&file("", FLEET));
         assert!(t.exports_of(&t.tasks()[0]).is_empty());
-        for f in 1..=5u8 {
-            let (_, r) = parse(&file(f, "export = [\"decisions@fleet\"]\n", ""));
-            assert_eq!(r, Err(ParseError::FieldNeedsFormat), "export, format {f}");
-            let (_, r) = parse(&file(f, "", FLEET));
-            assert_eq!(r, Err(ParseError::FieldNeedsFormat), "peer section, format {f}");
-        }
         // A peer section before the rows, and a second class.
         let text: &'static str = Box::leak(format!(
-            "format = 6\n[peer.a]\nnodes = [1]\n[peer.b]\nnodes = [4, 5]\n{}", file(6, "export = [\"decisions@b\"]\n", "").split_once('\n').unwrap().1
+            "format = 1\n[peer.a]\nnodes = [1]\n[peer.b]\nnodes = [4, 5]\n{}", file("export = [\"decisions@b\"]\n", "").split_once('\n').unwrap().1
         ).into_boxed_str());
         let (t, r) = parse(text);
         assert_eq!(r, Ok(()));
@@ -6897,7 +6816,7 @@ mod exports_tests {
     fn an_export_the_row_cannot_lend_or_no_class_receives_is_refused() {
         // A proxy endpoint is served, never lent: the row holds only its `READ`.
         for bad in ["nothere@fleet", "kept@fleet", "decisions@nobody", "rpc-decisions@fleet"] {
-            let (t, r) = parse(&file(6, &format!("export = [\"{bad}\"]\n"), FLEET));
+            let (t, r) = parse(&file(&format!("export = [\"{bad}\"]\n"), FLEET));
             assert_eq!(r, Ok(()), "{bad} parses; admission decides");
             assert_eq!(t.admission_check(), Err(AdmissionError::UnknownExport), "{bad}");
         }
@@ -6912,20 +6831,20 @@ mod exports_tests {
     #[test]
     fn a_malformed_export_or_peer_is_refused_when_it_is_committed() {
         for bad in ["decisions", "@fleet", "decisions@", "a.b@fleet", "decisions@fl eet", "rpc.decisions@fleet"] {
-            let (_, r) = parse(&file(6, &format!("export = [\"{bad}\"]\n"), FLEET));
+            let (_, r) = parse(&file(&format!("export = [\"{bad}\"]\n"), FLEET));
             assert!(r.is_err(), "{bad:?}");
         }
-        let (_, r) = parse(&file(6, "export = [\"decisions@fleet\", \"decisions@fleet\"]\n", FLEET));
+        let (_, r) = parse(&file("export = [\"decisions@fleet\", \"decisions@fleet\"]\n", FLEET));
         assert_eq!(r, Err(ParseError::Admission(AdmissionError::BadExport)), "a repeat");
         let many: Vec<String> = (0..azos_topology::EXPORTS_TOTAL + 1).map(|i| format!("\"n{i}@fleet\"")).collect();
-        let (_, r) = parse(&file(6, &format!("export = [{}]\n", many.join(", ")), FLEET));
+        let (_, r) = parse(&file(&format!("export = [{}]\n", many.join(", ")), FLEET));
         assert_eq!(r, Err(ParseError::Admission(AdmissionError::TooManyExports)));
         // Only the RPC server's row may export.
-        let text: &'static str = Box::leak(file(6, "export = [\"decisions@fleet\"]\n", FLEET).replace("RPCSRV.ELF", "STRANGER.ELF").into_boxed_str());
+        let text: &'static str = Box::leak(file("export = [\"decisions@fleet\"]\n", FLEET).replace("RPCSRV.ELF", "STRANGER.ELF").into_boxed_str());
         let (_, r) = parse(text);
         assert_eq!(r, Err(ParseError::Admission(AdmissionError::BadExport)));
         for bad in ["export = decisions@fleet\n", "export = [\"decisions@fleet\"\n", "export = [\"decisions@fleet\" \"x@fleet\"]\n"] {
-            let (_, r) = parse(&file(6, bad, FLEET));
+            let (_, r) = parse(&file(bad, FLEET));
             assert!(r.is_err(), "{bad:?}");
         }
         // Peers.
@@ -6937,12 +6856,12 @@ mod exports_tests {
             ("[peer.f]\nnodes = [2]\n[peer.f]\nnodes = [3]\n", AdmissionError::DuplicatePeer),
             ("[peer.a.b]\nnodes = [2]\n", AdmissionError::BadPeer),
         ] {
-            let (_, r) = parse(&file(6, "", bad));
+            let (_, r) = parse(&file("", bad));
             assert_eq!(r, Err(ParseError::Admission(want)), "{bad:?}");
         }
-        let (_, r) = parse(&file(6, "", "[peer.f]\nnodes = [4294967296]\n"));
+        let (_, r) = parse(&file("", "[peer.f]\nnodes = [4294967296]\n"));
         assert_eq!(r, Err(ParseError::BadValue), "a node that does not fit is refused, not truncated");
-        let (_, r) = parse(&file(6, "", "[peer.f]\nname = 1\n"));
+        let (_, r) = parse(&file("", "[peer.f]\nname = 1\n"));
         assert!(r.is_err());
     }
 
@@ -6954,7 +6873,7 @@ mod exports_tests {
     fn the_emitter_round_trips_exports_and_peers() {
         use azos_topology::emit::{emit_caps, first_difference};
         use azos_topology::Binding;
-        let (t, r) = parse(&file(6, "export = [\"decisions@fleet\"]\n", FLEET));
+        let (t, r) = parse(&file("export = [\"decisions@fleet\"]\n", FLEET));
         assert_eq!(r, Ok(()));
         let mut caps = String::new();
         emit_caps(&t, &Binding::default(), &mut caps).unwrap();
@@ -6964,9 +6883,9 @@ mod exports_tests {
         parse_caps(caps.as_bytes(), &mut back).unwrap();
         assert_eq!(first_difference(&t, &back), None);
         // And the comparison sees a difference when one is there.
-        let (u, _) = parse(&file(6, "export = [\"decisions@fleet\"]\n", "[peer.fleet]\nnodes = [2, 4]\n"));
+        let (u, _) = parse(&file("export = [\"decisions@fleet\"]\n", "[peer.fleet]\nnodes = [2, 4]\n"));
         assert_eq!(first_difference(&t, &u), Some("peer"));
-        let (u, _) = parse(&file(6, "", FLEET));
+        let (u, _) = parse(&file("", FLEET));
         assert_eq!(first_difference(&t, &u), Some("task exports"));
     }
 
@@ -7290,11 +7209,11 @@ mod proxy_endpoint_tests {
 #[cfg(test)]
 mod placement_tests;
 
-// TOPO-ROWS-A and TOPO-ROWS-B: the format-7 rows and fields.
+// TOPO-ROWS-A and TOPO-ROWS-B: the rows and fields.
 #[cfg(test)]
 mod topo_rows;
 
-// TOPO-ROWS-C: the format-8 rows and fields.
+// TOPO-ROWS-C: the rows and fields.
 #[cfg(test)]
 mod topo_rows_c;
 
@@ -7876,10 +7795,6 @@ mod mcp_row_tests {
     /// appends a `[login.alice]` row and signs it again; the kernel reads that
     /// file. The result must parse, enrol exactly that user and leave the rows
     /// alone.
-    ///
-    /// **Canary.** Append the row to a file whose `format` is below 7: the
-    /// parse is refused (`FieldNeedsFormat`), and the gate's rows would have
-    /// booted a volume that enrols nobody.
     #[test]
     fn a_login_row_appended_to_the_emitted_topology_parses_and_changes_only_the_logins() {
         use azos_topology::emit::emit_caps;
@@ -8182,18 +8097,15 @@ mod auditor_tests {
         assert_eq!(refused(&row(true, &[cap(b"klog.ack")])), r, "nor the sink's page");
     }
 
-    /// **The key is the parser's only with the kernel's support**: format 9,
-    /// and refused as unsupported when AUDIT is off; on, it survives the
-    /// emitter and the parser, for a row and for a signer.
+    /// **The key is the parser's only with the kernel's support**: refused as
+    /// unsupported when AUDIT is off; on, it survives the emitter and the
+    /// parser, for a row and for a signer.
     #[test]
-    fn the_auditor_keys_need_format_9_and_the_option() {
-        let row9 = b"format = 9\n[task.VENDOR.ELF]\nclass = \"best_effort\"\npriority = 20\nauditor = true\ncaps = []\n";
-        let row8 = b"format = 8\n[task.VENDOR.ELF]\nclass = \"best_effort\"\npriority = 20\nauditor = true\ncaps = []\n";
+    fn the_auditor_keys_need_the_option() {
+        let row = b"format = 1\n[task.VENDOR.ELF]\nclass = \"best_effort\"\npriority = 20\nauditor = true\ncaps = []\n";
         let mut t = Box::new(Topology::empty());
-        assert_eq!(parse_caps(row8, &mut t).err(), Some(ParseError::FieldNeedsFormat));
-        let mut t = Box::new(Topology::empty());
-        let r = parse_caps(row9, &mut t);
-        let signer = b"format = 9\n[signer.acme]\nkey_id = \"0101010101010101010101010101010101010101010101010101010101010101\"\nmem_pages_max = 64\nauditor = true\n";
+        let r = parse_caps(row, &mut t);
+        let signer = b"format = 1\n[signer.acme]\nkey_id = \"0101010101010101010101010101010101010101010101010101010101010101\"\nmem_pages_max = 64\nauditor = true\n";
         let mut u = Box::new(Topology::empty());
         let q = parse_caps(signer, &mut u);
         if !azos_limits::AUDIT {
@@ -8229,3 +8141,11 @@ mod auditor_tests {
         assert!(neverallow::check(&t, &SERVER).is_ok());
     }
 }
+
+// The contract levels this suite was reviewed against (tools/lint/api_surface.py).
+const _: () = assert!(azos_arch_api::API_LEVEL == 1);
+const _: () = assert!(azos_drv_api::API_LEVEL == 1);
+const _: () = assert!(azos_devif::API_LEVEL == 1);
+const _: () = assert!(azos_hwbus::API_LEVEL == 1);
+const _: () = assert!(azos_idl::API_LEVEL == 1);
+const _: () = assert!(azos_topology::API_LEVEL == 1);

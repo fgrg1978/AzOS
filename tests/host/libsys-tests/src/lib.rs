@@ -1170,3 +1170,28 @@ mod futex_op_word {
         assert_ne!(FUTEX_OP_PI_LOCK, FUTEX_OP_PI_TRYLOCK);
     }
 }
+
+/// **A program runs on a kernel of its ABI's major and a minor at least its
+/// own** (`libsys::abi_matches`, from the vDSO word).
+///
+/// **Canaries.** `version-newer-served-canary`: a kernel of an older minor
+/// serves it; `version-major-ignored-canary`: one of another major does.
+#[cfg(test)]
+mod abi_match {
+    use azos_abi::version::Version;
+
+    #[test]
+    fn kernel_serves_the_program() {
+        let serves = super::libsys::kernel_serves;
+        let abi = azos_abi::ABI;
+        assert!(serves(abi), "the same version");
+        assert!(serves(Version::new(abi.major, abi.minor + 1)), "a newer kernel minor");
+        assert!(!serves(Version::new(abi.major + 1, 0)), "another major");
+        assert!(!serves(Version::new(0, 0)), "no vDSO page");
+        if abi.minor > 0 {
+            assert!(!serves(Version::new(abi.major, abi.minor - 1)), "an older kernel minor");
+        }
+        let program_newer = Version::new(abi.major, abi.minor + 1);
+        assert!(abi.serves(program_newer).is_err(), "a kernel does not serve a newer program");
+    }
+}

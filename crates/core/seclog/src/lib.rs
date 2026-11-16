@@ -33,7 +33,7 @@
 //!
 //! # The chain
 //!
-//! Per boot, in sequence order: `head_0 = SHA-256("azos/seclog/v6" ||
+//! Per boot, in sequence order: `head_0 = SHA-256("azos/seclog/v1" ||
 //! boot_anchor || nonce)`, `head_i = SHA-256(0x01 || head_{i-1} || canon_i)`,
 //! `canon` the record's [canonical bytes](canon) (every envelope field but the
 //! source, and the payload). Seal `k` commits `data_k = SHA-256(0x02 ||
@@ -94,7 +94,7 @@ pub use azos_rings::version::{FormatError, Version};
 pub const VERSION_OF: Version = Version::new(VERSION as u16, 0);
 /// Its major: the first byte of every record's canonical bytes and the
 /// number of its line's tag.
-pub const VERSION: u8 = 6;
+pub const VERSION: u8 = 1;
 /// The surface a [`FormatError`] of the log names.
 pub const SURFACE: &str = "seclog";
 /// Payload bytes a security ring slot holds: the largest kind's, a seal's.

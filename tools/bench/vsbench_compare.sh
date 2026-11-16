@@ -655,7 +655,7 @@ boot_azos() { # boot_azos <kernel> <log> <disk copy>
             | awk -v kv="$BOOT_CONFIG_SET" 'BEGIN { split(kv, a, "=") } $0 ~ "^" a[1] "=" { print kv; next } { print }' \
             >"$3.ini" \
             && grep -qx "$BOOT_CONFIG_SET" "$3.ini" \
-            && python3 "$REPO_ROOT/tools/sign/gen_config_sig.py" "$3.ini" --config-v2 --counter 1 \
+            && python3 "$REPO_ROOT/tools/sign/gen_config_sig.py" "$3.ini" --config-sidecar --counter 1 \
                 --image "$3" --priv "$REPO_ROOT/tools/keys/test_priv.bin" --out "$3.sig" >/dev/null \
             && mcopy -o -i "$3" "$3.ini" ::CONFIG.INI && mcopy -o -i "$3" "$3.sig" ::CONFIG.SIG \
             || die "could not set $BOOT_CONFIG_SET in $3's CONFIG.INI"

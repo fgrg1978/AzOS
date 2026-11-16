@@ -100,6 +100,16 @@ fn desc_unused_zero(d: &MsgDesc) -> bool {
     cfg!(feature = "invoke-desc-unused-canary") || (d.flags == 0 && d.badge == 0 && d.deadline == 0 && d.clock_id == 0)
 }
 
+/// The answer to an op of the handle's kind that this kernel does not have:
+/// one of a newer minor of the ABI, or no op at all. `Unsupported`, so a
+/// program built against a newer minor tells it from a malformed call.
+/// Canary `invoke-unknown-op-invalid-canary`: `Invalid`.
+pub(crate) const UNKNOWN_OP: i64 = if cfg!(feature = "invoke-unknown-op-invalid-canary") {
+    Status::Invalid.to_syscall_ret()
+} else {
+    Status::Unsupported.to_syscall_ret()
+};
+
 /// `SYS_INVOKE`: `a0` handle, `a1` op word, `a2..a5` words or a descriptor.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sys_invoke(
@@ -151,10 +161,11 @@ pub(crate) fn sys_invoke(
             let r = &c.rep;
             out.set_no_cap([r[0], r[1], r[2], r[3], 0]);
         } else {
+            let declared = desc.version;
             desc.version = MSG_VERSION;
             desc.n_words = c.nrep as u8;
             desc.words[..c.nrep].copy_from_slice(&c.rep[..c.nrep]);
-            if azos_sched::UserPtr::<MsgDesc>::new(a2).write(&desc).is_err() {
+            if azos_sched::UserPtr::<MsgDesc>::new(a2).write_prefix(&desc, MsgDesc::write_back_len(declared)).is_err() {
                 return Status::Fault.to_syscall_ret();
             }
         }
@@ -221,7 +232,7 @@ fn console_op(c: &mut Call) -> i64 {
     let (need, contained_ok) = match c.op {
         LOG_CONSOLE_WRITE => (CapPerms::WRITE, true),
         LOG_CONSOLE_WAIT => (CapPerms::READ, false),
-        _ => return Status::Invalid.to_syscall_ret(),
+        _ => return UNKNOWN_OP,
     };
     let cap: Cap<targets::Console> = Cap::from_raw(CapHandle::from_raw(c.handle));
     // The console is where a contained program still reports: `WRITE` skips the
@@ -287,7 +298,7 @@ fn domain_self_op(c: &mut Call) -> i64 {
         DOMAIN_SUP_GIVE_UP => crate::domain_cap::give_up(c.tid, w[0]),
         #[cfg(any(feature = "personality-linux", feature = "domain-child-cap-canary"))]
         azos_abi::invoke::DOMAIN_CHILD_CAP => crate::domain_cap::child_cap(c.tid, w[0]),
-        _ => Status::Invalid.to_syscall_ret(),
+        _ => UNKNOWN_OP,
     }
 }
 
@@ -313,7 +324,7 @@ fn port_op(c: &mut Call) -> i64 {
         PORT_BIND if c.w[0] & 0xFF == azos_abi::syscall_nr::PORT_SRC_IRQ => port_bind_irq(c),
         PORT_BIND => crate::ipc_handlers::sys_port_bind_typed(h, c.w[0], c.w[1], c.w[2], c.w[3]),
         PORT_DESTROY => crate::ipc_handlers::sys_port_destroy_typed(h),
-        _ => Status::Invalid.to_syscall_ret(),
+        _ => UNKNOWN_OP,
     }
 }
 
@@ -322,7 +333,7 @@ fn port_op(c: &mut Call) -> i64 {
 /// port's side ([`port_bind_irq`]).
 fn irq_op(c: &mut Call) -> i64 {
     if c.op != DEVICE_IRQ_ACK {
-        return Status::Invalid.to_syscall_ret();
+        return UNKNOWN_OP;
     }
     let line: Cap<targets::Irq> = Cap::from_raw(CapHandle::from_raw(c.handle));
     // An ACK is not a write to anything outside: a contained program keeps
@@ -399,7 +410,7 @@ fn port_bind_irq(c: &mut Call) -> i64 {
 fn endpoint_op(c: &mut Call) -> i64 {
     match c.op {
         ENDPOINT_DERIVE => endpoint_derive(c),
-        _ => Status::Invalid.to_syscall_ret(),
+        _ => UNKNOWN_OP,
     }
 }
 
@@ -463,7 +474,7 @@ fn memobj_op(c: &mut Call) -> i64 {
         MEMOBJ_ACQUIRE => crate::ipc_handlers::sys_shm_acquire_typed(h, c.w[0]),
         MEMOBJ_END_DROP => crate::ipc_handlers::sys_shm_end_drop_typed(h, c.w[0]),
         MEMOBJ_RESTORE => crate::ipc_handlers::sys_shm_restore_typed(h),
-        _ => Status::Invalid.to_syscall_ret(),
+        _ => UNKNOWN_OP,
     }
 }
 
@@ -506,6 +517,6 @@ fn node_op(c: &mut Call) -> i64 {
         NODE_UNLINKAT => h::sys_unlinkat(hd, w[0], w[1]),
         NODE_RENAMEAT => h::sys_renameat(hd, w[0], w[1]),
         NODE_TRUNCATEAT => h::sys_truncateat(hd, w[0], w[1]),
-        _ => Status::Invalid.to_syscall_ret(),
+        _ => UNKNOWN_OP,
     }
 }

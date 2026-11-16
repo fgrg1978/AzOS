@@ -89,10 +89,10 @@ Rules that hold everywhere:
 
 - An unknown key inside a section, an unknown section header or a key of the
   wrong type is an error, never ignored. A value that does not fit its field is
-  refused, never truncated. (Lines before the first section are the exception:
-  an unknown key there is ignored.)
-- Text after a value is refused for the task keys added from format 2 on, for
-  `start`, for every key of the sections added in formats 6, 7 and 8, and for
+  refused, never truncated. (Lines before the first section of
+  `SCHED.TOML` are the exception: an unknown key there is ignored.)
+- Text after a value is refused for the task keys from `restart` on, for
+  `start`, for every key of the sections from `[device.NAME]` on, and for
   the binding keys. Three keys of `SCHED.TOML` also refuse it: `isolcpus`,
   and a class's `envelope` and `principal`. The oldest keys (in `[sched]`
   `partition_window_us`; in `[class.*]` `cpu_budget_min_pct`,
@@ -103,11 +103,10 @@ Rules that hold everywhere:
   `deadline_us`, `cpu_mask`) read the leading value and do not look at what
   follows it, so `period_us = 10_000` is read as 10. Write plain digits.
 - These keys are refused when repeated: `format`, the binding keys, the keys
-  of the format-7 and format-8 sections and of `[clock]`, a task's
+  of the sections from `[policy.NAME]` on and of `[clock]`, a task's
   `principal`, `key_id` and a non-empty
   `warrants` in `[signer.*]`, `match` in `[device.*]`, and `noise_pk` and
-  `measurement` in `[peer.*]` (the last two are format-7 keys of a format-6
-  section). For every other key the last occurrence wins.
+  `measurement` in `[peer.*]`. For every other key the last occurrence wins.
 - Whole sections that belong to the other file are skipped without being
   read: `SCHED.TOM` skips `[task.*]` and every row section, and `CAPS.TOM`
   skips `[class.*]`, `[sched]` and the energy sections. Keys outside any
@@ -252,58 +251,42 @@ Source: `crates/core/topology/src/parser.rs` (`parse_energy`),
 The lines before the first section are the top-level keys:
 
 ```toml
-format = 9
+format = 1
 format_minor = 0
 device = "00112233445566778899aabbccddeeff"
 counter = 3
 sched_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ```
 
-`format = N` may appear once and selects what the file may contain: it is
-the major of the `topology` surface. A file with no `format` line is format 1.
-The parser reads every major up to `CAPS_FORMAT_MAX`; a later one is refused at
-its line with `FormatTooNew`, which names the surface and both versions. A key
-or section that belongs to a later format than the file declares is refused
-with `FieldNeedsFormat`, so a writer and this reader cannot disagree about
-what a file means.
+`format = N` may appear once: it is the major of the `topology` surface, and
+the only major is 1 (`CAPS_FORMAT_MAX`). A file with no `format` line is read
+as 1.0. `format = 0` names a file older than 1.0 and is refused
+(`UnsupportedFormat`), as is a second `format` line or a `format_minor` before
+`format`; a later major is refused at its line with `FormatTooNew`, which names
+the surface and both versions. Every key and section below belongs to 1.0.
 
-`format_minor = N` may follow it once, in a file of `CAPS_FORMAT_MAX` only
-(0 when absent; an older major has none). A file of the parser's own version,
-or an older one, is read exactly: an unknown key is refused (`UnknownField`).
-A minor adds keys only; a new section needs a new major. In a file of a later
+`format_minor = N` may follow it once (0 when absent). A file of the parser's
+own version is read exactly: an unknown key is refused (`UnknownField`). A
+minor adds keys only; a new section needs a new major. In a file of a later
 minor an unknown key is refused as well, unless its name starts with the
 reserved prefix `opt_` (`OPT_PREFIX`): such a key is skipped when its value is
 one string, unsigned integer or boolean on the line, and refused
 (`OptNotScalar`) otherwise. A writer marks a key `opt_` only when it grants,
 limits and trusts nothing, so a row means the same to a reader that drops it;
 a reader that knows an `opt_` key reads it like any other. Unknown sections,
-enum values and capability kinds stay refused under any minor. In a file of
-`CAPS_FORMAT_MAX` nothing comes before the `format` line, and an unknown
-top-level key follows the same rules; an older major ignores unknown
-top-level keys, as it always did.
+enum values and capability kinds stay refused under any minor. Nothing comes
+before the `format` line except the binding keys, and any other top-level key
+is an unknown key.
 
 ```toml
-format = 9
+format = 1
 format_minor = 1
 [task.CAM.ELF]
-opt_note = "front camera"   # a 9.0 reader skips it; an unmarked key would be refused
+opt_note = "front camera"   # a 1.0 reader skips it; an unmarked key would be refused
 caps = []
 ```
 
-| Format | Adds |
-|--------|------|
-| 1 | The base: `[task.NAME]` rows with `caps`, `class`, `priority`, real-time profile keys, memory keys, `start`; `[pipeline.NAME]`; `[operator]`. |
-| 2 | Task key `restart`. |
-| 3 | Task key `abi`. |
-| 4 | Top-level binding keys `device`, `counter`, `sched_sha256`. |
-| 5 | Task keys `imports`, `timer_slack`. |
-| 6 | Sections `[device.NAME]`, `[signer.NAME]`, `[peer.NAME]`; task keys `export`, `place`, `stateless`, `call_budget_us`, `donate_budget_us`, `lx_class`. |
-| 7 | Task keys `shadow`, `isolated`, `kmem_kib`, `principal`; device keys `safe_state`, `commit_ns`, `compensate`; peer keys `noise_pk`, `measurement`; sections `[policy.NAME]`, `[livepatch.NAME]`, `[degrade.NAME]`, `[clock]`, `[swap.NAME]`, `[login.NAME]`, `[volume.NAME]`, `[guest.NAME]`, `[route.NAME]`, `[firewall.NAME]`. |
-| 8 | Task keys `security_boundary`, `partition_id`, `mem_pages_max`, `receives`; guest keys `passthrough`, `static`, `pcpus`, `mem_base`; the sections of "Format 8 rows" below. |
-| 9 | Task key `auditor`, signer key `auditor` (Kconfig `AUDIT`). |
-
-The three binding keys (format 4 or later, each at most once, before the
-first section) sit inside the signed bytes:
+The three binding keys (each at most once, before the first section) sit inside the signed bytes:
 
 | Key | Meaning |
 |-----|---------|
@@ -482,7 +465,7 @@ Source: `crates/core/topology/src/parser.rs` (`handle_pipeline_kv`,
 `handle_operator_kv`), `crates/core/topology/src/types.rs`
 (`Topology::operator_pubkey`).
 
-#### `[device.NAME]` (format 6, keys added in format 7)
+#### `[device.NAME]`
 
 What the hardware bus does with the devices a selector matches.
 
@@ -518,7 +501,7 @@ Source: `crates/core/topology/src/parser.rs` (`handle_device_kv`),
 `crates/core/hwbus-match/src/pattern.rs`, `kernel/src/boot/hwbus.rs`,
 `crates/core/devhost/src/motor_host.rs`.
 
-#### `[signer.NAME]` (format 6)
+#### `[signer.NAME]`
 
 A package author the device admits, and the ceiling of what that author's
 packages may ask for.
@@ -544,7 +527,7 @@ Source: `crates/core/topology/src/parser.rs` (`SignerStage`),
 `crates/core/topology/src/types.rs` (`SignerSpec`, `Topology::push_signer`,
 `Topology::signer_covers`), `crates/core/pkg/src/admit.rs`.
 
-#### `[peer.NAME]` (format 6, keys added in format 7)
+#### `[peer.NAME]`
 
 A class of remote nodes, used by `export` entries.
 
@@ -556,9 +539,9 @@ measurement = "3333333333333333333333333333333333333333333333333333333333333333"
 ```
 
 `nodes` is required: 1 to `TOPOLOGY_PEER_NODES` node ids, none zero (0 is this
-node), none repeated and none listed in another class. `noise_pk` (format 7)
+node), none repeated and none listed in another class. `noise_pk`
 holds one static public key per node, in the order of `nodes`, or is left
-out; no key is all-zero or shared by two nodes. `measurement` (format 7) is
+out; no key is all-zero or shared by two nodes. `measurement` is
 the image measurement every node of the class must attest; not all-zero.
 Class names are 1 to 24 bytes of `[A-Za-z0-9_-]` and unique, at most
 `TOPOLOGY_MAX_PEERS`. The RPC server's row can only lend an endpoint to a class
@@ -568,9 +551,9 @@ Source: `crates/core/topology/src/parser.rs` (`PeerStage`),
 `crates/core/topology/src/types.rs` (`PeerSpec`, `ExportSpec`,
 `Topology::push_peer`, `Topology::set_last_task_exports`).
 
-### Format 7 rows
+### Rows of the first group
 
-These sections need `format = 7`. Each section is committed when the next
+Each section is committed when the next
 section begins or the file ends. A key may appear once per section. Every
 name after the dot is 1 to 24 bytes of `[A-Za-z0-9_-]` and unique within its
 kind, and each kind except `[clock]` has a limit on the number of rows.
@@ -670,13 +653,11 @@ Source: `crates/core/topology/src/parser.rs` (`PolicyStage`, `LivepatchStage`,
 (`Topology::push_policy`, `push_livepatch`, `push_degrade`, `set_clock`,
 `push_swap`, `push_login`, `push_volume`, `push_guest`, `push_route`, `push_firewall`).
 
-### Format 8 rows
+### Rows of the second group
 
-Format 8 adds the rows and keys below. The rules of format
-7 hold: a section is committed when the next begins, a key appears once, a
-name is 1 to 24 bytes of `[A-Za-z0-9_-]` and unique within its kind, and a
-file that says `format = 7` and uses any of this is refused with
-`FieldNeedsFormat`. `dev` values are 1 to `TOPOLOGY_NAME_MAX` bytes of
+The rows and keys below follow the rules of the sections above: a section is
+committed when the next begins, a key appears once, and a name is 1 to 24
+bytes of `[A-Za-z0-9_-]` and unique within its kind. `dev` values are 1 to `TOPOLOGY_NAME_MAX` bytes of
 `[A-Za-z0-9_.-]`, not starting with a dot.
 
 ```toml
@@ -727,12 +708,12 @@ authorize = "allow"
 | `[model.NAME]` | `bundle` (64 hex digits, required); `variant` (a name). | Bundle not all-zero and in no other row. |
 | `[usb.NAME]` | `authorize` (`allow`, `deny`; required); `vid`, `pid` (4 hex digits each), `class` (0 to 255, the interface's class), `port` (1 to 255, the root port the device hangs below). | Rules are tried in file order, the first match decides, and an interface no rule matches is refused. A `pid` needs a `vid`. A row without `vid`, `class` or `port` matches every device and ends the list; a repeated selector is unreachable. |
 
-`verity_root` is the `[volume.NAME]` key above; format 8 adds no second one.
+`verity_root` is the `[volume.NAME]` key above; there is no second one.
 
 Outside the topology crate, code reads `partition_id` and the
 `[envelope.NAME]` rows (`crates/core/syscall/src/topo_sched.rs`,
 `crates/core/actuation/src/envelope.rs`, `crates/core/devhost/src/sound_host.rs`).
-Nothing outside it reads the other format-8 rows and keys (`security_boundary`,
+Nothing outside it reads the other rows of this group and keys (`security_boundary`,
 the guest keys `passthrough`, `static`, `pcpus`, `mem_base`, and the `tsn`,
 `fieldbus`, `audio`, `display`, `user`, `key`, `mission`, `boot_chain`,
 `island`, `activity`, `numa`, `rtc`, `nic`, `model` and `usb` rows): they are
@@ -835,7 +816,7 @@ known.
 | `isolated` rows name the one CPU of `isolcpus` they own; other rows avoid it. | `BadRow(Task)`, `Deadline(IsolatedWithoutCpu)` (no `cpu_mask`) |
 | Every `[policy.NAME]` names an existing row. | `BadRow(Policy)` |
 | A row in the real-time band with a reservation is `mem = "locked"`. | `Deadline(BandNotLocked)` |
-| The format-8 rows name what exists: the `[mission]` and `[activity.NAME]` tasks, a `[key.NAME]`'s user, an `[envelope.NAME]`'s class; the `[boot_chain.NAME]` stages run from 0 with no gap (`format8_admission`). | `BadRow(Mission)`, `BadRow(Activity)`, `BadRow(Key)`, `BadRow(Envelope)`, `BadRow(BootChain)` |
+| The rows of this group name what exists: the `[mission]` and `[activity.NAME]` tasks, a `[key.NAME]`'s user, an `[envelope.NAME]`'s class; the `[boot_chain.NAME]` stages run from 0 with no gap (`format8_admission`). | `BadRow(Mission)`, `BadRow(Activity)`, `BadRow(Key)`, `BadRow(Envelope)`, `BadRow(BootChain)` |
 
 Refused while the rows are read, before `admission_check` runs (the parser
 returns them as `ParseError::Admission`, and the host tools that build a

@@ -7,8 +7,12 @@ publish = false
 description = "The image loader's pure facts: the bounds of a static ELF image's headers and segments, where its program headers land and the System V initial stack (argc, argv, envp, auxv) its _start reads, for native and Linux images alike."
 
 [dependencies]
+azos_abi = { workspace = true }
 
 [features]
+# Canary of `elf_bounds::abi_served` (sched-wake-tests): an image built before
+# the ABI froze is loaded as one of this ABI.
+abi-pre-v1-loaded-canary = []
 # The ELF header walk's canaries (`elf_bounds`), host rows in sched-wake-tests,
 # never in a real build. `elf-mixed-page-canary` accepts a page shared by
 # segments mapped differently (their union); `elf-machine-canary` takes an image

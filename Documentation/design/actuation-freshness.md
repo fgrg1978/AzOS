@@ -116,7 +116,7 @@ cite changes. Those two edits are phase 2 and wait for the R1 front's change to
 
 ## The row
 
-A `[device.NAME]` row of CAPS.TOML (format 7, with `safe_state`, `commit_ns`,
+A `[device.NAME]` row of CAPS.TOML (with `safe_state`, `commit_ns`,
 `compensate`) gains two keys:
 
 ```toml
@@ -135,8 +135,7 @@ cite = "required"       # optional; "optional" is the default
 
 Without `EFFECT_FRESHNESS` the parser treats both keys as an unknown field and
 refuses the file: a bound the build does not hold would be one nothing enforces,
-so the operator is told at parse time. Before format 7 they are refused with
-`FieldNeedsFormat`, like the rest of the failure contract.
+so the operator is told at parse time.
 
 The bound sits on the actuator, not the sensor, because an effect is what the
 gate sees and a device row is what it already reads for `commit_ns`. The cost is

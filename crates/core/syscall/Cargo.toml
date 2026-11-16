@@ -72,6 +72,15 @@ invoke-desc-caps-canary = []
 # flags, a badge, a deadline or a clock; an IPC send's badge passes.
 invoke-desc-unused-canary = []
 ipc-send-badge-canary = []
+# Gate canary: an op the handle's kind does not have answers `Invalid`, not
+# `Unsupported`.
+invoke-unknown-op-invalid-canary = []
+# Gate canaries of the v1 rule that an unknown value is `Unsupported`: an
+# unassigned syscall number answers -1, an unknown `SYS_CAP_INFO` query and an
+# unknown futex operation `Invalid`.
+syscall-unknown-number-canary = []
+cap-info-unknown-invalid-canary = []
+futex-unknown-op-invalid-canary = []
 # Gate canary: a handle word past 32 bits is cut to its low half.
 handle-word-truncates-canary = []
 # Gate canary: `DOMAIN_WAIT` answers -1 for a child that has not ended.

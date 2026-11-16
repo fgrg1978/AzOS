@@ -438,24 +438,24 @@ pub struct TaskSpec<'a> {
     /// [`Topology::memory_admission`] as `N × 256` locked pages per instance.
     pub mem_huge_mib: u16,
     /// `restart = always | on-failure | no` in the row
-    /// (topology format 2), what the kernel's supervisor does when a
+    /// What the kernel's supervisor does when a
     /// supervised task of this row ends. [`RestartPolicy::OnFailure`] unless
-    /// declared, which is what every row of a format-1 topology gets.
+    /// declared, which is what every row gets without the key.
     pub restart: RestartPolicy,
-    /// `abi = "<name>"` in the row (topology format 3): the personality the
+    /// `abi = "<name>"` in the row: the personality the
     /// image's calls are read against, a name of `PersonalityId::KNOWN`.
     /// Native unless declared: no image is translated because it looks like
     /// a Linux binary. A non-native row holds no hardware capability
     /// ([`Topology::set_last_task_abi`]).
     pub abi: PersonalityId,
-    /// `timer_slack = true` in the row (CAPS.TOML format 5): the row's task may
+    /// `timer_slack = true` in the row: the row's task may
     /// have its timers coalesced by its QoS tier (Kconfig
     /// `QOS_TIMER_TOLERANCE_ROWS_ONLY`: only such a row gets slack; without
     /// that option every fair task does and the key changes nothing). Never
     /// extends to a real-time or deadline task: the scheduler gives those
     /// none whatever the row says. `false` unless declared.
     pub timer_slack: bool,
-    /// `lx_class = "<class>"` in the row (CAPS.TOML format 6): the row is the
+    /// `lx_class = "<class>"` in the row: the row is the
     /// server of a Linux driver class (`lxsrv-<class>`), and the kernel starts
     /// it only once the hardware bus has bound a device one of that class's
     /// ids matched (`azos_hwbus::Bus::linux_class_wanted`). Empty unless
@@ -463,7 +463,7 @@ pub struct TaskSpec<'a> {
     pub lx_class: MaybeStr<'a>,
     /// Start of this row's names in the imports pool.
     pub imports_start: u32,
-    /// `imports = [...]` (CAPS.TOML format 5): how many endpoint names the
+    /// `imports = [...]`: how many endpoint names the
     /// name server may hand this row. **A name is never authority; the list
     /// is what the signed row says it may ask for**, and the capability the
     /// server lends for one is a derived, attenuated link of the server's own.
@@ -471,7 +471,7 @@ pub struct TaskSpec<'a> {
     pub imports_count: u32,
     /// Start of this row's received names in the imports pool.
     pub receives_start: u32,
-    /// `receives = [...]` (CAPS.TOML format 8): how many endpoint names the
+    /// `receives = [...]`: how many endpoint names the
     /// row may be handed a call capability on by its spawner (`SYS_SPAWN_EX`,
     /// `MOVE_KIND_ENDPOINT`): the name `term` stands for `endpoint.term`. **A
     /// name is never authority**: the row is granted nothing, and the
@@ -479,7 +479,7 @@ pub struct TaskSpec<'a> {
     /// capability the row does not name is refused. 0 unless the row declares
     /// them.
     pub receives_count: u32,
-    /// `receives_dir = true` in the row (CAPS.TOML format 9.1): the row may be
+    /// `receives_dir = true` in the row: the row may be
     /// lent a directory (`Role::Dir`, Kconfig `FS_SUBDIR_CAPS`) by its
     /// spawner. **A flag is never authority**: the directory is the one its
     /// spawner minted and chose. A lend to a row without it is refused.
@@ -491,13 +491,13 @@ pub struct TaskSpec<'a> {
     pub place: PlaceSpec,
     /// Start of this row's entries in the exports pool.
     pub exports_start: u32,
-    /// `export = [...]` (CAPS.TOML format 6): how many `NAME@CLASS` entries
+    /// `export = [...]`: how many `NAME@CLASS` entries
     /// the RPC server's row declares, each the right to lend the endpoint
     /// `NAME` to the nodes of peer class `CLASS` ([`PeerSpec`]). **Nothing
     /// leaves the node except through one of these rows.** 0 unless declared;
     /// only the row of [`RPC_IMAGE`] may.
     pub exports_count: u32,
-    /// `shadow = true` in the row (CAPS.TOML format 7): the row's task is
+    /// `shadow = true` in the row: the row's task is
     /// admitted in observe-only mode. It spawns holding only weak
     /// (transitively read-only) capabilities, and each effect it asks for that
     /// a strong holder would have been refused is recorded as a would-be
@@ -505,7 +505,7 @@ pub struct TaskSpec<'a> {
     /// the signed row, with the records as evidence. `false` unless declared.
     /// Consumed by WEAK-CAPS (`crates/core/sched/src/spawn.rs`).
     pub shadow: bool,
-    /// `isolated = true` in the row (CAPS.TOML format 7): the row's real-time
+    /// `isolated = true` in the row: the row's real-time
     /// task owns one CPU of the `[sched] isolcpus` set alone, and that CPU may
     /// stop its periodic tick while the task runs (NOHZ-FULL: the CPU is in
     /// `isolcpus`, runs this one band task and nothing else, because fair
@@ -518,14 +518,14 @@ pub struct TaskSpec<'a> {
     /// boot): the topology never chooses the CPU for it. `false` unless
     /// declared.
     pub isolated: bool,
-    /// `kmem_kib = N` in the row (CAPS.TOML format 7): the kernel memory, in
+    /// `kmem_kib = N` in the row: the kernel memory, in
     /// KiB, that kernel allocations made on behalf of this row's Domain (cap
     /// tables, endpoint queues, page tables, ...) may hold at once. **`0`
     /// means no ceiling of its own**, which is what every row that does not
     /// declare one gets. Consumed by KMEM-CHARGE (
     /// `crates/core/mm/src/budget.rs`).
     pub kmem_kib: u32,
-    /// `principal = "user"` in the row (CAPS.TOML format 7): who this row's
+    /// `principal = "user"` in the row: who this row's
     /// task acts as, **over** what its class says. `None` (every row that
     /// does not declare one) is the class's. A class is a scheduling class, so
     /// it cannot tell one row of `best_effort` from another; this is how a row
@@ -533,25 +533,25 @@ pub struct TaskSpec<'a> {
     /// scheduling class of its own. Consumed by `apply_principal`
     /// (`crates/core/syscall/src/topo_sched.rs`), at the spawn of the row.
     pub principal: Option<PrincipalKind>,
-    /// `security_boundary = true` in the row (CAPS.TOML format 8): the row's
+    /// `security_boundary = true` in the row: the row's
     /// Domain is a security boundary, not only a grouping. Its memory and its
     /// authority are isolated from the other Domains by the hardware's
     /// partitioning, not by the kernel's bookkeeping alone. `false` unless
     /// declared.
     pub security_boundary: bool,
-    /// `partition_id = N` in the row (CAPS.TOML format 8): the hardware
+    /// `partition_id = N` in the row: the hardware
     /// resource partition (cache, memory-bandwidth and I/O partition id) the
     /// row's Domain runs in, 1 to 65535; 0 (absent) for none. Only a
     /// `security_boundary` row has one.
     pub partition_id: u16,
-    /// `mem_pages_max = N` in the row (CAPS.TOML format 8): how far a request
+    /// `mem_pages_max = N` in the row: how far a request
     /// (`mmap`, a `brk` growth) may grow the row's budget past its base
     /// (`mem_pages`, or the profile default), in 4 KiB pages; 0 (absent): it
     /// never grows. Admission counts the base; each growth leaves a record.
     /// At least the base, within the memory admission sees, and never on a
     /// locked row ([`Topology::memory_admission`]).
     pub mem_pages_max: u32,
-    /// `auditor = true` in the row (CAPS.TOML format 9, Kconfig `AUDIT`):
+    /// `auditor = true` in the row (Kconfig `AUDIT`):
     /// the row has the auditor role, which lets it hold the sealed security
     /// log's ring alone (`MemObj klog.sec`, the record objects' `neverallow`
     /// rule) and nothing more. A package's row may declare it only under a
@@ -772,11 +772,11 @@ pub struct Topology<'a> {
     /// and `receives_start`/`receives_count` slice it.
     imports_pool: [MaybeStr<'a>; IMPORTS_TOTAL],
     imports_pool_len: usize,
-    /// `[device.NAME]` rows of `CAPS.TOML` (format 6): what the hardware bus
+    /// `[device.NAME]` rows of `CAPS.TOML`: what the hardware bus
     /// does with the devices they select.
     devices: [DeviceSpec<'a>; MAX_DEVICE_ROWS],
     devices_len: u8,
-    /// The `[signer.NAME]` sections of `CAPS.TOML` (format 6): the device
+    /// The `[signer.NAME]` sections of `CAPS.TOML`: the device
     /// policy of signed application packages.
     signers: [SignerSpec<'a>; MAX_SIGNERS],
     signers_len: u8,
@@ -788,72 +788,72 @@ pub struct Topology<'a> {
     /// `exports_count` slice it.
     exports_pool: [ExportSpec<'a>; EXPORTS_TOTAL],
     exports_pool_len: usize,
-    /// `[peer.NAME]` sections of `CAPS.TOML` (format 6): the classes of remote
+    /// `[peer.NAME]` sections of `CAPS.TOML`: the classes of remote
     /// nodes an `export` may name.
     peers: [PeerSpec<'a>; MAX_PEERS],
     peers_len: u8,
-    /// `[policy.NAME]` rows of `CAPS.TOML` (format 7).
+    /// `[policy.NAME]` rows of `CAPS.TOML`.
     policies: [PolicySpec<'a>; MAX_POLICIES],
     policies_len: u8,
-    /// `[livepatch.NAME]` rows of `CAPS.TOML` (format 7).
+    /// `[livepatch.NAME]` rows of `CAPS.TOML`.
     livepatches: [LivepatchSpec<'a>; MAX_LIVEPATCHES],
     livepatches_len: u8,
-    /// `[degrade.NAME]` rows of `CAPS.TOML` (format 7).
+    /// `[degrade.NAME]` rows of `CAPS.TOML`.
     degrades: [DegradeSpec<'a>; MAX_DEGRADE_ROWS],
     degrades_len: u8,
-    /// The `[clock]` row of `CAPS.TOML` (format 7).
+    /// The `[clock]` row of `CAPS.TOML`.
     clock: ClockSpec,
-    /// `[swap.NAME]` rows of `CAPS.TOML` (format 7).
+    /// `[swap.NAME]` rows of `CAPS.TOML`.
     swaps: [SwapSpec<'a>; MAX_SWAPS],
     swaps_len: u8,
-    /// `[login.NAME]` rows of `CAPS.TOML` (format 7).
+    /// `[login.NAME]` rows of `CAPS.TOML`.
     logins: [LoginSpec<'a>; MAX_LOGINS],
     logins_len: u8,
-    /// `[volume.NAME]` rows of `CAPS.TOML` (format 7).
+    /// `[volume.NAME]` rows of `CAPS.TOML`.
     volumes: [VolumeSpec<'a>; MAX_VOLUMES],
     volumes_len: u8,
-    /// `[guest.NAME]` rows of `CAPS.TOML` (format 7).
+    /// `[guest.NAME]` rows of `CAPS.TOML`.
     guests: [GuestSpec<'a>; MAX_GUESTS],
     guests_len: u8,
-    /// `[route.NAME]` rows of `CAPS.TOML` (format 7).
+    /// `[route.NAME]` rows of `CAPS.TOML`.
     routes: [RouteSpec<'a>; MAX_ROUTES],
     routes_len: u8,
-    /// `[firewall.NAME]` rows of `CAPS.TOML` (format 7), in rule order.
+    /// `[firewall.NAME]` rows of `CAPS.TOML`, in rule order.
     firewalls: [FirewallSpec<'a>; MAX_FIREWALL_ROWS],
     firewalls_len: u8,
-    /// `[tsn.NAME]` rows of `CAPS.TOML` (format 8).
+    /// `[tsn.NAME]` rows of `CAPS.TOML`.
     tsns: Table<TsnSpec<'a>, MAX_TSN>,
-    /// `[fieldbus.NAME]` rows (format 8).
+    /// `[fieldbus.NAME]` rows.
     fieldbuses: Table<FieldbusSpec<'a>, MAX_FIELDBUS>,
-    /// `[audio.NAME]` rows (format 8).
+    /// `[audio.NAME]` rows.
     audios: Table<AudioSpec<'a>, MAX_AUDIO>,
-    /// `[display.NAME]` rows (format 8).
+    /// `[display.NAME]` rows.
     displays: Table<DisplaySpec<'a>, MAX_DISPLAYS>,
-    /// `[user.NAME]` rows (format 8).
+    /// `[user.NAME]` rows.
     users: Table<UserSpec<'a>, MAX_USERS>,
-    /// `[key.NAME]` rows (format 8).
+    /// `[key.NAME]` rows.
     keys: Table<KeySpec<'a>, MAX_KEYS>,
-    /// The `[mission]` row (format 8).
+    /// The `[mission]` row.
     mission: Option<MissionSpec<'a>>,
-    /// The `[geofence]` row (format 8).
+    /// The `[geofence]` row.
     geofence: Option<GeofenceSpec>,
-    /// `[boot_chain.NAME]` rows (format 8).
+    /// `[boot_chain.NAME]` rows.
     boot_chain: Table<BootChainSpec<'a>, MAX_BOOT_STAGES>,
-    /// `[island.NAME]` rows (format 8).
+    /// `[island.NAME]` rows.
     islands: Table<IslandSpec<'a>, MAX_ISLANDS>,
-    /// `[activity.NAME]` rows (format 8).
+    /// `[activity.NAME]` rows.
     activities: Table<ActivitySpec<'a>, MAX_ACTIVITIES>,
-    /// `[numa.NAME]` rows (format 8).
+    /// `[numa.NAME]` rows.
     numas: Table<NumaSpec<'a>, MAX_NUMA>,
-    /// `[envelope.NAME]` rows (format 8).
+    /// `[envelope.NAME]` rows.
     envelopes: Table<EnvelopeSpec<'a>, MAX_ENVELOPES>,
-    /// The `[rtc]` row (format 8).
+    /// The `[rtc]` row.
     rtc: Option<RtcSpec<'a>>,
-    /// `[nic.NAME]` rows (format 8).
+    /// `[nic.NAME]` rows.
     nics: Table<NicSpec<'a>, MAX_NICS>,
-    /// `[model.NAME]` rows (format 8).
+    /// `[model.NAME]` rows.
     models: Table<ModelSpec<'a>, MAX_MODELS>,
-    /// `[usb.NAME]` rows (format 8), in rule order.
+    /// `[usb.NAME]` rows, in rule order.
     usbs: Table<UsbSpec<'a>, MAX_USB_RULES>,
     /// The energy mode and model `SCHED.TOML` declares
     /// (`[energy]`, `[energy.domain.NAME]`). Only with the `energy` feature:
@@ -1009,7 +1009,7 @@ pub struct SignerSpec<'a> {
     /// The most frames one row of this signer's packages may declare, over
     /// all its instances (a huge region counts 256 a MiB).
     pub mem_pages_max: u32,
-    /// `auditor = true` (CAPS.TOML format 9, Kconfig `AUDIT`): the device's
+    /// `auditor = true` (Kconfig `AUDIT`): the device's
     /// owner certifies this signer's auditors, so a row of its packages may
     /// take the auditor role ([`TaskSpec::auditor`]). It grants nothing by
     /// itself: the row still asks, and its warrants still bound what.
@@ -1061,7 +1061,7 @@ pub struct PeerSpec<'a> {
     pub nodes: [u32; PEER_NODES],
     /// Entries of `nodes` in use.
     pub nodes_len: u8,
-    /// `noise_pk = ["<64 hex>", ...]` (format 7): the static Noise (X25519)
+    /// `noise_pk = ["<64 hex>", ...]`: the static Noise (X25519)
     /// public key of each node, in the order of `nodes`: `noise_pks[i]` is the
     /// key node `nodes[i]` proves at the link handshake. Either one key per
     /// node or none (`noise_pks_len == 0`: the class is not yet pinned to
@@ -1070,8 +1070,8 @@ pub struct PeerSpec<'a> {
     pub noise_pks: [[u8; 32]; PEER_NODES],
     /// Entries of `noise_pks` in use: 0 or `nodes_len`.
     pub noise_pks_len: u8,
-    /// `measurement = "<64 hex>"` (format 7): the image measurement (
-    /// the DICE layer's) every node of the class must attest at the
+    /// `measurement = "<64 hex>"`: the image measurement
+    /// (the DICE layer's) every node of the class must attest at the
     /// handshake. `None` when the class does not pin one. Never all-zero.
     /// Consumed by DICE-ID (W16).
     pub measurement: Option<[u8; 32]>,
@@ -1169,7 +1169,7 @@ pub const fn lease_fallback_ok(axis: Axis, fallback: LeaseFallback) -> bool {
     !matches!((axis, fallback), (Axis::Gravity, LeaseFallback::Coast))
 }
 
-/// One `[device.NAME]` row (CAPS.TOML format 6): a selector for hardware the
+/// One `[device.NAME]` row: a selector for hardware the
 /// bus detects and what the topology says about it.
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceSpec<'a> {
@@ -1182,23 +1182,23 @@ pub struct DeviceSpec<'a> {
     /// `driver`: the native driver to bind instead of the table's choice;
     /// empty for none.
     pub driver: MaybeStr<'a>,
-    /// `safe_state = "<op>"` (format 7): the operation of the device's
+    /// `safe_state = "<op>"`: the operation of the device's
     /// interface that drives it to its safe state (`brake`, `off`, `hold`, an
     /// IDL op name: 1 to 24 bytes of `[A-Za-z0-9_-]`). When a commit deadline
     /// passes the kernel, not the driver, issues it. Empty for none: the
     /// device has no declared safe state. Consumed by B2-SAFE-TIMER (W15).
     pub safe_state: MaybeStr<'a>,
-    /// `commit_ns = N` (format 7): the longest the device takes from an
+    /// `commit_ns = N`: the longest the device takes from an
     /// accepted command to the effect being committed, in nanoseconds. B2
     /// admission adds it to the driver's placement latency and refuses an
     /// effect whose deadline is shorter. `0`: none declared. Consumed by
     /// B2-DEADLINE (W13).
     pub commit_ns: u64,
-    /// `compensate = "<op>"` (format 7): the operation that undoes a
+    /// `compensate = "<op>"`: the operation that undoes a
     /// reversible effect (same alphabet as `safe_state`); a saga step is
     /// admitted together with it. Empty for none. Consumed by B2-SAGA (W17).
     pub compensate: MaybeStr<'a>,
-    /// `lease_period_us = N` (format 7, Kconfig `EFFECT_LEASES`): the effect
+    /// `lease_period_us = N` (Kconfig `EFFECT_LEASES`): the effect
     /// is a lease the holder renews every `N` microseconds. `0`: none.
     pub lease_period_us: u64,
     /// `fallback = "brake" | "hold" | "coast"`: the Safe op the kernel drives
@@ -1206,12 +1206,12 @@ pub struct DeviceSpec<'a> {
     pub lease_fallback: Option<LeaseFallback>,
     /// `axis = "linear" | "rotary" | "gravity"`. Present with the period.
     pub axis: Option<Axis>,
-    /// `max_age_us = N` (format 7, a build with Kconfig `EFFECT_FRESHNESS`
+    /// `max_age_us = N` (a build with Kconfig `EFFECT_FRESHNESS`
     /// only): the oldest a sample an effect on this device cites may be, in
     /// microseconds of the kernel's clock at its publication. `0`: none
     /// declared, the effect is not checked for freshness.
     pub max_age_us: u64,
-    /// `cite = "required"` (format 7, with `max_age_us`): an effect on this
+    /// `cite = "required"` (with `max_age_us`): an effect on this
     /// device that is not a stop and cites no sample is refused.
     pub cite_required: bool,
 }
@@ -1267,7 +1267,7 @@ impl PolicyScope {
     }
 }
 
-/// One `[policy.NAME]` row (CAPS.TOML format 7): a limit on what the Domain of
+/// One `[policy.NAME]` row: a limit on what the Domain of
 /// the task row `domain` (and, with [`PolicyScope::Subtree`], its descendants)
 /// may create. A limit only narrows: a row that restricts nothing is refused.
 ///
@@ -1374,7 +1374,7 @@ impl BuildId {
     }
 }
 
-/// One `[livepatch.NAME]` row (CAPS.TOML format 7): the signed topology's
+/// One `[livepatch.NAME]` row: the signed topology's
 /// admission of ONE kernel livepatch blob. The blob itself is signed apart
 /// (an RSIG); this row says which blob, for which kernel, may be applied at
 /// all. A blob no row names is refused, and so is a row's blob whose build-id
@@ -1413,7 +1413,7 @@ impl<'a> LivepatchSpec<'a> {
     }
 }
 
-/// One `[degrade.NAME]` row (CAPS.TOML format 7): the battery state of charge
+/// One `[degrade.NAME]` row: the battery state of charge
 /// at which the system enters a degrade level, declared in the signed topology
 /// so that entering it is a recorded decision and never a silent one.
 ///
@@ -1455,7 +1455,7 @@ pub struct LeapEntry {
     pub tai_offset: u16,
 }
 
-/// The `[clock]` row (CAPS.TOML format 7), at most one: how the node tells
+/// The `[clock]` row, at most one: how the node tells
 /// time, as the signed topology declares it.
 ///
 /// * `ptp_domain = N`: the IEEE 1588 `domainNumber` (0 to
@@ -1493,7 +1493,7 @@ impl ClockSpec {
     }
 }
 
-/// One `[swap.NAME]` row (CAPS.TOML format 7): the partition that holds a swap
+/// One `[swap.NAME]` row: the partition that holds a swap
 /// area. Consumed by SWAP-OUT (`kernel/src/boot/swap.rs`).
 #[derive(Clone, Copy, Debug)]
 pub struct SwapSpec<'a> {
@@ -1511,7 +1511,7 @@ impl<'a> SwapSpec<'a> {
     }
 }
 
-/// One `[login.NAME]` row (CAPS.TOML format 7): an account. Its keys are the
+/// One `[login.NAME]` row: an account. Its keys are the
 /// ssh-ed25519 public keys that log in over SSH and, with Kconfig
 /// `CONSOLE_LOGIN`, the verifiers of the console credential
 /// (`azos_crypto::keystore::login_public`, `tests/host/logind-tests`' `login_enroll`). The row's
@@ -1545,7 +1545,7 @@ impl<'a> LoginSpec<'a> {
     }
 }
 
-/// One `[volume.NAME]` row (CAPS.TOML format 7): a native azvol volume and
+/// One `[volume.NAME]` row: a native azvol volume and
 /// where it is mounted. Consumed by AZVOL-FORMAT (W21), AZVOL-AEAD (W23) and
 /// AZVOL-MOUNT (`kernel/src/boot/azvol.rs`).
 #[derive(Clone, Copy, Debug)]
@@ -1628,7 +1628,7 @@ fn paths_overlap(a: &[u8], b: &[u8]) -> bool {
     inside(a, b) || inside(b, a)
 }
 
-/// One `[guest.NAME]` row (CAPS.TOML format 7): a virtual machine the device
+/// One `[guest.NAME]` row: a virtual machine the device
 /// may run. The guest holds no warrant: the ring-3 backends that serve its
 /// devices do, so every effect from inside the guest passes the same envelope
 /// and leaves the same record as one from a native task.
@@ -1651,7 +1651,7 @@ pub struct GuestSpec<'a> {
     /// backends. **Required**: there is no default for a guest, which is
     /// untrusted code.
     pub envelope: Envelope,
-    /// `passthrough = [...]` (format 8): the physical devices handed to the
+    /// `passthrough = [...]`: the physical devices handed to the
     /// guest itself, each a name [`import_name_ok`] accepts, none twice and
     /// none also in `devices`; in `passthrough[..passthrough_len]`. Parsed,
     /// checked and emitted here; the hypervisor core and the monitor do not
@@ -1659,7 +1659,7 @@ pub struct GuestSpec<'a> {
     pub passthrough: [MaybeStr<'a>; GUEST_PASSTHROUGH],
     /// Entries of `passthrough` in use.
     pub passthrough_len: u8,
-    /// `static = true` (format 8): a static partition. The guest owns the
+    /// `static = true`: a static partition. The guest owns the
     /// physical CPUs `pcpus` and the memory at `mem_base` from boot, with no
     /// overcommit and no scheduling against other guests: the AzOS guest of a
     /// partitioning hypervisor. `false` unless declared.
@@ -1888,7 +1888,7 @@ pub fn ifname_ok(n: &[u8]) -> bool {
     !n.is_empty() && n.len() <= 15 && n.iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
 }
 
-/// One `[route.NAME]` row (CAPS.TOML format 7): a static route.
+/// One `[route.NAME]` row: a static route.
 ///
 /// Consumed by NET-IFS+RAW (W16: the routing table) and ROUTE-NAT (W24).
 #[derive(Clone, Copy, Debug)]
@@ -2025,7 +2025,7 @@ impl FwAction {
     }
 }
 
-/// One `[firewall.NAME]` row (CAPS.TOML format 7): a packet filter rule.
+/// One `[firewall.NAME]` row: a packet filter rule.
 /// Rules are tried in file order and the first that matches decides; a packet
 /// no rule matches is the filter's own default.
 ///
@@ -2080,7 +2080,7 @@ impl<'a> FirewallSpec<'a> {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// CAPS.TOML format 8: the rows later fronts consume (TOPO-ROWS-C)
+// The rows later fronts consume (TOPO-ROWS-C)
 // ──────────────────────────────────────────────────────────────────────────
 
 /// An enum read from and written as one lowercase word of a row. Generates the
@@ -2335,7 +2335,7 @@ pub fn dev_name_ok(n: &[u8]) -> bool {
         && n.iter().all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'_' | b'.' | b'-'))
 }
 
-/// One `[tsn.NAME]` row (CAPS.TOML format 8): a time-sensitive-networking
+/// One `[tsn.NAME]` row: a time-sensitive-networking
 /// admission for the link `dev`. A real-time caller of a proxy endpoint over
 /// that link is admitted only against a row: a Qbv gate window that repeats
 /// every `window_us`, and the share of the link the traffic may use.
@@ -2363,7 +2363,7 @@ impl<'a> TsnSpec<'a> {
     }
 }
 
-/// One `[fieldbus.NAME]` row (CAPS.TOML format 8): a fieldbus master on the
+/// One `[fieldbus.NAME]` row: a fieldbus master on the
 /// device `dev`. Process-data outputs are effects; the row says which bus and,
 /// for a cyclic one, how often it runs.
 ///
@@ -2388,7 +2388,7 @@ impl<'a> FieldbusSpec<'a> {
     }
 }
 
-/// One `[audio.NAME]` row (CAPS.TOML format 8): an audio stream the audio
+/// One `[audio.NAME]` row: an audio stream the audio
 /// server opens on `dev`.
 ///
 /// Consumed by the audio server.
@@ -2413,7 +2413,7 @@ impl<'a> AudioSpec<'a> {
     }
 }
 
-/// One `[display.NAME]` row (CAPS.TOML format 8): a panel the compositor
+/// One `[display.NAME]` row: a panel the compositor
 /// drives.
 ///
 /// Consumed by the compositor (`compmgr`) and the framebuffer console.
@@ -2441,7 +2441,7 @@ impl<'a> DisplaySpec<'a> {
     }
 }
 
-/// One `[user.NAME]` row (CAPS.TOML format 8): a human user. The user root
+/// One `[user.NAME]` row: a human user. The user root
 /// warrant is a `Cap<Dir>` on `root`; the user's keys live under `keystore`.
 ///
 /// Consumed by the login service and the identity model (single user in v1).
@@ -2464,7 +2464,7 @@ impl<'a> UserSpec<'a> {
     }
 }
 
-/// One `[key.NAME]` row (CAPS.TOML format 8): a key the system holds, by
+/// One `[key.NAME]` row: a key the system holds, by
 /// purpose and by where it comes from. The row never carries key material.
 ///
 /// Consumed by the key service (RPC links, volume encryption, signing).
@@ -2488,7 +2488,7 @@ impl<'a> KeySpec<'a> {
     }
 }
 
-/// The `[mission]` row (CAPS.TOML format 8), at most one: the energy the
+/// The `[mission]` row, at most one: the energy the
 /// machine keeps back so the mission can end safely (a return, a parking, a
 /// controlled stop). Energy admission and the degrade levels never spend it.
 ///
@@ -2502,7 +2502,7 @@ pub struct MissionSpec<'a> {
     pub task: Option<MaybeStr<'a>>,
 }
 
-/// The `[geofence]` row (CAPS.TOML format 8): the position sources this
+/// The `[geofence]` row: the position sources this
 /// deployment trusts, bit `i` the source `i` of
 /// `azos_behavior::safety::PositionSource` ([`GEOFENCE_SOURCE_NAMES`]).
 /// The geofence trusts the sources both it and Kconfig
@@ -2516,7 +2516,7 @@ pub struct GeofenceSpec {
 /// The names `[geofence] position_sources` takes, by bit.
 pub const GEOFENCE_SOURCE_NAMES: [&str; 4] = ["gnss", "uwb", "localizer", "external"];
 
-/// One `[boot_chain.NAME]` row (CAPS.TOML format 8): a stage of the boot
+/// One `[boot_chain.NAME]` row: a stage of the boot
 /// chain and the digest it must measure to. The digests are the first decision
 /// records of the boot.
 ///
@@ -2540,7 +2540,7 @@ impl<'a> BootChainSpec<'a> {
     }
 }
 
-/// One `[island.NAME]` row (CAPS.TOML format 8): a low-power island, a
+/// One `[island.NAME]` row: a low-power island, a
 /// co-processor that runs signed firmware over a mailbox queue and wakes the
 /// main kernel only on a declared event.
 ///
@@ -2582,7 +2582,7 @@ impl<'a> IslandSpec<'a> {
     }
 }
 
-/// One `[activity.NAME]` row (CAPS.TOML format 8): deferred work. The task
+/// One `[activity.NAME]` row: deferred work. The task
 /// row `task` is not started at boot; it runs when `trigger` says the machine
 /// can spare it.
 ///
@@ -2607,7 +2607,7 @@ impl<'a> ActivitySpec<'a> {
     }
 }
 
-/// One `[numa.NAME]` row (CAPS.TOML format 8): a memory node and the CPUs
+/// One `[numa.NAME]` row: a memory node and the CPUs
 /// attached to it. Where firmware describes the nodes (SRAT, devicetree) the
 /// rows are the signed expectation; where it does not they are the only
 /// source.
@@ -2630,7 +2630,7 @@ impl<'a> NumaSpec<'a> {
     }
 }
 
-/// One `[envelope.NAME]` row (CAPS.TOML format 8): the most an effect of
+/// One `[envelope.NAME]` row: the most an effect of
 /// `kind` may do on behalf of the tasks of class `class`, in the degrade
 /// vocabulary. The effect gate takes the meet of this and the class's own
 /// envelope; every refusal leaves a record.
@@ -2658,7 +2658,7 @@ impl<'a> EnvelopeSpec<'a> {
     }
 }
 
-/// The `[rtc]` row (CAPS.TOML format 8), at most one: the battery-backed
+/// The `[rtc]` row, at most one: the battery-backed
 /// clock that seeds wall time at boot.
 ///
 /// Consumed by the RTC driver and the clock service.
@@ -2670,7 +2670,7 @@ pub struct RtcSpec<'a> {
     pub utc: bool,
 }
 
-/// One `[nic.NAME]` row (CAPS.TOML format 8): what the stack configures a
+/// One `[nic.NAME]` row: what the stack configures a
 /// network device with.
 ///
 /// Consumed by the interface registry and the NIC drivers.
@@ -2694,7 +2694,7 @@ impl<'a> NicSpec<'a> {
     }
 }
 
-/// One `[model.NAME]` row (CAPS.TOML format 8): a model bundle the inference
+/// One `[model.NAME]` row: a model bundle the inference
 /// service may load. The effect record names the bundle hash and variant of
 /// the model that decided.
 ///
@@ -2716,7 +2716,7 @@ impl<'a> ModelSpec<'a> {
     }
 }
 
-/// One `[usb.NAME]` row (CAPS.TOML format 8): whether a USB interface may bind
+/// One `[usb.NAME]` row: whether a USB interface may bind
 /// a driver. Rows are tried in file order and the first match wins; a row with
 /// no selector matches every interface and ends the list. An interface no row
 /// matches is refused. `vid` and `pid` name the device, `port` the root port it
@@ -2764,7 +2764,7 @@ const fn mac_ok(m: &[u8; 6]) -> bool {
     m[0] & 1 == 0 && (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) != 0
 }
 
-/// The rows of CAPS.TOML format 8: tables, singletons and their admission.
+/// The later rows of CAPS.TOML: tables, singletons and their admission.
 impl<'a> Topology<'a> {
     /// Borrow the declared `[tsn.NAME]` rows, in file order.
     pub fn tsns(&self) -> &[TsnSpec<'a>] {
@@ -3194,7 +3194,7 @@ impl<'a> Topology<'a> {
         Ok(())
     }
 
-    /// The cross-row checks of format 8, once every row is known: the task,
+    /// The cross-row checks of those rows, once every row is known: the task,
     /// user and class rows that rows name exist, and the boot chain has no gap.
     fn format8_admission(&self) -> Result<(), AdmissionError> {
         if let Some(m) = &self.mission {
@@ -4818,7 +4818,7 @@ impl<'a> Topology<'a> {
                     crate::deadline::DeadlineRefusal::BandNotLocked { task: ti as u16 }));
             }
         }
-        // The rows of format 8 name tasks, users and classes that must exist.
+        // These rows name tasks, users and classes that must exist.
         self.format8_admission()?;
         Ok(())
     }

@@ -112,7 +112,7 @@ EFFECT_CLASSES = {0: "safe", 1: "reversible", 2: "irreversible"}
 LOG_HEADER = 16
 LOG_RECORD = 32
 PROV_SIZE = 152
-PROV_VERSION = 2
+PROV_VERSION = 1
 # rule u8, verdict u8, version u8, slack_unit u8, subject u32, seq u64, clock_ns u64,
 # n 3xu64, slack u64, warrant u64, parent u64, image_hash u64, session u64,
 # topology_row u32, node u32, signer u16, present u16, cite_count u8, site u8,
@@ -210,7 +210,7 @@ def decode_recorder(buf):
     return out
 
 
-COMPACT_VERSION = 2
+COMPACT_VERSION = 1
 
 
 def decode_part(payload):
@@ -437,8 +437,10 @@ def check_tables(root):
     assert int(flag, 16) == FLAG_EFFECT, f"effect flag: tool {FLAG_EFFECT:#x}, logger.rs {flag}"
     prov = open(os.path.join(root, "crates/core/decision/src/prov.rs")).read()
     assert f"pub const SIZE: usize = {PROV_SIZE};" in prov, "ProvenanceRecord size differs"
-    assert f"pub const FULL_VERSION: u8 = {PROV_VERSION};" in prov, "full-form version differs"
-    assert f"pub const COMPACT_VERSION: u8 = {COMPACT_VERSION};" in prov, "compact version differs"
+    major = {k: int(v) for k, v in re.findall(r"pub const (FULL|COMPACT)_MAJOR: u8 = (\d+);", prov)}
+    minor = {k: int(v) for k, v in re.findall(r"pub const (FULL|COMPACT)_MINOR: u8 = (\d+);", prov)}
+    assert minor["FULL"] << 4 | major["FULL"] == PROV_VERSION, "full-form version differs"
+    assert minor["COMPACT"] << 2 | major["COMPACT"] == COMPACT_VERSION, "compact version differs"
 
 
 def prov_bytes(rule, verdict, subject, seq, n, clock, **kw):
@@ -478,8 +480,8 @@ def self_test(root=None):
     assert (a["id"], a["runtime_us"], a["period_us"], a["available_us"], a["reason"]) == (12, 500, 1000, 40, "no-room"), a
     # A layout this tool does not know is refused, not decoded as the one it knows.
     try:
-        decode_provenance(prov_bytes(0, 1, 7, 12, (1, 2, 3), 5, version=1))
-        raise AssertionError("a version 1 record was decoded")
+        decode_provenance(prov_bytes(0, 1, 7, 12, (1, 2, 3), 5, version=2))
+        raise AssertionError("a version 2 record was decoded")
     except ExportError:
         pass
     # A boot admission keeps its own names.

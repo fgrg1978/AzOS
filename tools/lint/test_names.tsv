@@ -372,7 +372,7 @@ tests/host/mcp-tests/src/json.rs	1
 tests/host/mcp-tests/src/jsonrpc.rs	3
 tests/host/mcp-tests/src/mcp.rs	1
 tests/host/mcpd-tests/src/tests.rs	31
-tests/host/micro-tests/src/kernel.rs	35
+tests/host/micro-tests/src/kernel.rs	34
 tests/host/micro-tests/src/lib.rs	32
 tests/host/mm-tests/src/aging.rs	18
 tests/host/mm-tests/src/buddy_tests.rs	19
@@ -618,7 +618,7 @@ tests/host/syscall-tests/src/image_binding.rs	4
 tests/host/syscall-tests/src/image_cache_tests.rs	9
 tests/host/syscall-tests/src/image_frames_tests.rs	5
 tests/host/syscall-tests/src/info_forwarders.rs	3
-tests/host/syscall-tests/src/invoke_guards.rs	17
+tests/host/syscall-tests/src/invoke_guards.rs	16
 tests/host/syscall-tests/src/ioring_ops_guards.rs	46
 tests/host/syscall-tests/src/ipc_deadline_tests.rs	22
 tests/host/syscall-tests/src/irq_route.rs	2
@@ -688,13 +688,13 @@ tests/host/topology-tests/src/boot_admission_tests.rs	9
 tests/host/topology-tests/src/format_version.rs	7
 tests/host/topology-tests/src/input_trusted_tests.rs	2
 tests/host/topology-tests/src/launch_grants.rs	6
-tests/host/topology-tests/src/lib.rs	220
+tests/host/topology-tests/src/lib.rs	216
 tests/host/topology-tests/src/placement_tests.rs	10
 tests/host/topology-tests/src/pm_endpoint_tests.rs	3
 tests/host/topology-tests/src/principal_session.rs	5
 tests/host/topology-tests/src/ring3_priority_order.rs	6
 tests/host/topology-tests/src/subtree_policy.rs	2
-tests/host/topology-tests/src/topo_rows.rs	70
+tests/host/topology-tests/src/topo_rows.rs	56
 tests/host/topology-tests/src/topo_rows_c.rs	20
 tests/host/topology-tests/src/usb_volume_grant.rs	2
 tests/host/tpm-tests/src/proto.rs	1

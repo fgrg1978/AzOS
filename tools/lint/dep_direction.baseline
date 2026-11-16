@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# tools/lint/dep_direction_lint.py ratchet: dependencies from a lower rank to a higher one.
+# Lines may only be removed. Drop fixed ones with --update-baseline.
+azos_devhost	azos_robot	optional use-robot feature: the robot device hosts live in devhost
+azos_drv_sys	azos_drv_power	optional wdt-bcm2835-pm: the watchdog reaches the PM driver
+azos_ipc	azos_drv_block	badge decoding still reads the block driver partition table
+azos_ipc	azos_drv_bus	hwbus matching still comes from the bus driver
+azos_kill_switch	azos_actuation	the driver calls the effect gate; the gate should call the driver
+azos_micro	azos_libsys	micro shares the ring-3 trap ABI crate with user space
+azos_syscall	azos_linux_rt	optional personality-linux: the userspace Linux runtime body
+azos_syscall	azos_robot	optional use-robot; the robot should come through ext-api
+azos_time	azos_drvkit	the clock still sits on the drvkit Ticks type
+azos_devhost_api	azos_libsys	optional ring3 feature: the ring-3 endpoint loop links libsys; the kernel build leaves it off

@@ -161,3 +161,9 @@ pub fn env_lookup<'a>(blob: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
 }
 
 pub use azos_abi::syscall_nr::{port_event_decode, PortEventInfo};
+
+/// Does a kernel of ABI `kernel` serve this program (`abi_matches`'s rule): its
+/// major, and a minor at least the program's?
+pub fn kernel_serves(kernel: azos_abi::version::Version) -> bool {
+    kernel.serves(azos_abi::ABI).is_ok()
+}

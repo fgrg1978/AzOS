@@ -183,9 +183,11 @@ pub fn reply_accept(handle: u64, words: Words) -> Result<Option<Request>, IpcErr
 
 /// The descriptor-form accept: the next call on an endpoint this task serves,
 /// written into `*msg` (with the caller's badge), and its handle; `None` when
-/// the bounded wait ended with nothing.
+/// the bounded wait ended with nothing. `*msg`'s header is set to this ABI's
+/// first: the kernel writes no more than the size it names.
 #[inline(always)]
 pub fn accept_msg(msg: &mut MsgDesc) -> Result<Option<u64>, IpcError> {
+    msg.version = MSG_VERSION;
     match unsafe { syscall2(SYS_IPC_ACCEPT, msg as *mut MsgDesc as u64, 0) } {
         h if h >= 0 => Ok(Some(h as u64)),
         -1 => Ok(None),
@@ -197,6 +199,7 @@ pub fn accept_msg(msg: &mut MsgDesc) -> Result<Option<u64>, IpcError> {
 /// `MSG_MORE` in `msg.flags`: another call is queued behind this one.
 #[inline(always)]
 pub fn accept_msg_poll(msg: &mut MsgDesc) -> Result<Option<u64>, IpcError> {
+    msg.version = MSG_VERSION;
     match unsafe { syscall2(SYS_IPC_ACCEPT, msg as *mut MsgDesc as u64, IPC_ACCEPT_F_POLL) } {
         h if h >= 0 => Ok(Some(h as u64)),
         e if e == -(azos_abi::error::Status::Again as isize) => Ok(None),

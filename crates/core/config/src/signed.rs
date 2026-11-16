@@ -156,7 +156,7 @@ pub fn cfg_load_verified(ini_bytes: &[u8], sig_ok: bool) -> ConfigTrust {
 // replayed (an older, validly signed CONFIG.INI copied back), and deleting
 // CONFIG.SIG left the kill switch at the "unconfigured" sentinel with only a
 // boot-log line to say so. `CONFIG.SIG` is now format v2 (device id + a
-// counter, `azos_topology::verify_config_sig_v2`) and the device record in
+// counter, `azos_topology::verify_config_sig`) and the device record in
 // the reserved tail carries the lowest counter still accepted (the floor).
 // The decision below is the whole policy; the kernel (`kernel/src/boot/
 // config_auth.rs`) only gathers its two inputs and carries out the answer.

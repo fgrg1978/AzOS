@@ -75,8 +75,8 @@ without one the call is refused with `-EACCES`.
 
 ### 3.1 The request block
 
-`SpawnReq` is a little-endian `repr(C)` structure of 192 bytes (major 5,
-minor 0), starting with the version header (`azos_abi::version`).
+`SpawnReq` is a little-endian `repr(C)` structure of 192 bytes (version 1.0),
+starting with the version header (`azos_abi::version`).
 
 | Field | Meaning | Limit |
 |---|---|---|
@@ -120,7 +120,7 @@ never sent, only lent here), its place in the warrant tree kept, with rights
 kept or lowered to `READ` and/or `WRITE`. A directory a topology row granted is
 not lent (`CapPerms`): the spawner narrows it first, so what a child can be
 given is always strictly less than what its spawner holds. It goes only into a
-row that says `receives_dir = true` (CAPS.TOML format 9.1; any other row, or no
+row that says `receives_dir = true` (CAPS.TOML; any other row, or no
 row, is `Denied`). The child reads it from its startup block
 (`fs::startup_dir`), and `fs::root()` is that directory: the child's absolute
 names are beneath it. A child lent none holds none and keeps its row's root.
@@ -144,7 +144,7 @@ Before the child runs, the kernel writes a `StartupBlock` and the argument,
 environment and directory strings at the top of its user stack, and passes the
 block's address in the **second argument register** (`a1` on riscv64, `x1` on
 aarch64, `rsi` on x86_64); the first register is zeroed by the spawn hand-off.
-The block is 128 bytes, begins with the version header (major 3) and the
+The block is 128 bytes, begins with the version header (1.0) and the
 magic `"KSB2"`, and carries up to eight
 `RoleEntry` slots (`role`, `shape`, `handle`): the roles lent, in lend-list
 order, which the child never relies on. A role is found by its word

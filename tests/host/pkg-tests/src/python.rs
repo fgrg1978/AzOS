@@ -64,7 +64,7 @@ version = "1.0"
 licence = "MIT"
 "#;
 
-const ROWS: &str = "format = 5\n[task.PYVIS.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\n\
+const ROWS: &str = "format = 1\n[task.PYVIS.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\n\
 caps = [\n    { kind = \"endpoint\", target = \"endpoint.acme\", perm = \"rw\" },\n]\n";
 
 /// The package the tool built, signed by a key it generated; `None` to skip.

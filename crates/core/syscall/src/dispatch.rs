@@ -1138,12 +1138,12 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         SYS_RING_SETUP  => sys_ioring_create_typed(a0),
         SYS_RING_ENTER  => sys_ioring_submit_typed(a0),
 
-        _ => -1,
+        _ => crate::syscall_table::UNKNOWN_CALL,
     }
 );
 
 /// Everything that is not the fast path: [`SYSCALL_TABLE`]'s entry for `num`,
-/// or -1 (what `_` answers) for a number past the table.
+/// or `UNKNOWN_CALL` (what `_` answers) for a number past the table.
 ///
 /// `#[inline(never)]` is structural, not a performance hint: if this merges
 /// into `syscall_dispatch_out`, the fast path's `getpid` pays the context this
@@ -1160,6 +1160,6 @@ pub(crate) fn dispatch_slow(
     // call it speculatively (Spectre v1; `CONFIG_MITIGATION_SPECTRE_V1_INDEX`).
     match azos_limits::nospec::get(&SYSCALL_TABLE, num as usize) {
         Some(handler) => handler(num, a0, a1, a2, a3, a4, a5, &mut ctx),
-        None => -1,
+        None => crate::syscall_table::UNKNOWN_CALL,
     }
 }

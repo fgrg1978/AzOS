@@ -5,7 +5,7 @@
 
 Reads micro/topology/{CAPS.in,SCHED.TOM} and writes <out>/{CAPS.TOM,
 CAPS.SIG,SCHED.TOM}: CAPS.TOM is CAPS.in under the header the topology
-loader requires (`format = 5` and `sched_sha256`, the SHA-256 of SCHED.TOM
+loader requires (`format = 1` and `sched_sha256`, the SHA-256 of SCHED.TOM
 that binds the two files), and CAPS.SIG is the `DSIG` sidecar holding the
 signature over it (tools/sign/gen_config_sig.py), made with the TEST key unless
 --priv names another. The micro image carries these three files
@@ -37,7 +37,7 @@ def main() -> int:
     sched = open(os.path.join(SRC, "SCHED.TOM"), "rb").read()
     body = open(os.path.join(SRC, "CAPS.in"), "rb").read()
     digest = hashlib.sha256(sched).hexdigest()
-    caps = b'# CAPS.TOML of the micro kernel image.\nformat = 5\nsched_sha256 = "%s"\n\n' % digest.encode() + body
+    caps = b'# CAPS.TOML of the micro kernel image.\nformat = 1\nsched_sha256 = "%s"\n\n' % digest.encode() + body
     caps_path = os.path.join(args.out, "CAPS.TOM")
     open(caps_path, "wb").write(caps)
     open(os.path.join(args.out, "SCHED.TOM"), "wb").write(sched)

@@ -266,6 +266,15 @@ pub fn futex_precheck(uaddr: u64, expected: u32) -> Result<(), i64> {
 /// word did not hold `expected` (nothing blocked); `TimedOut`; `Interrupted` a
 /// stop, or the scheduler refused to block (preemption disabled);
 /// `Invalid` misaligned; `Fault` unreadable.
+/// The answer to a futex operation (the high half of `a1`) this kernel does
+/// not have: `Unsupported`. Canary `futex-unknown-op-invalid-canary`:
+/// `Invalid`.
+const UNKNOWN_FUTEX_OP: i64 = if cfg!(feature = "futex-unknown-op-invalid-canary") {
+    Status::Invalid.to_syscall_ret()
+} else {
+    Status::Unsupported.to_syscall_ret()
+};
+
 pub fn sys_futex_wait(uaddr: u64, a1: u64, timeout_ns: u64) -> i64 {
     use azos_abi::syscall_nr::{futex_op, FUTEX_OP_PI_LOCK, FUTEX_OP_PI_TRYLOCK};
     use azos_sync::pi_futex::PiCmd;
@@ -277,7 +286,7 @@ pub fn sys_futex_wait(uaddr: u64, a1: u64, timeout_ns: u64) -> i64 {
         0 => {}
         FUTEX_OP_PI_LOCK => return native_pi(uaddr, expected, PiCmd::Lock { deadline: deadline_after(timeout_ns) }),
         FUTEX_OP_PI_TRYLOCK => return native_pi(uaddr, expected, PiCmd::TryLock),
-        _ => return Status::Invalid.to_syscall_ret(),
+        _ => return UNKNOWN_FUTEX_OP,
     }
     if let Err(e) = futex_precheck(uaddr, expected) {
         return e;
@@ -410,8 +419,9 @@ pub fn sys_futex_wake(uaddr: u64, a1: u64) -> i64 {
     match op {
         0 => {}
         FUTEX_OP_PI_UNLOCK if uaddr & 3 == 0 => return native_pi(uaddr, n, azos_sync::pi_futex::PiCmd::Unlock),
+        FUTEX_OP_PI_UNLOCK => return Status::Invalid.to_syscall_ret(),
         FUTEX_OP_PI_NAME => return pi_name(uaddr, n),
-        _ => return Status::Invalid.to_syscall_ret(),
+        _ => return UNKNOWN_FUTEX_OP,
     }
     let (key, shm) = match futex_word(uaddr) {
         Ok(w) => w,

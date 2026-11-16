@@ -52,6 +52,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub const API_LEVEL: u16 = 1;
+
 use azos_arch::ARCH;
 use azos_arch_api::{Cpu, Interrupts};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

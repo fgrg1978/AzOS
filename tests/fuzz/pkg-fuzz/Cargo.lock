@@ -78,12 +78,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "azos_hwbus"
+name = "azos_hwbus_match"
 version = "0.1.0"
-dependencies = [
- "azos-config",
- "azos_limits",
-]
 
 [[package]]
 name = "azos_idl"
@@ -134,6 +130,9 @@ dependencies = [
 [[package]]
 name = "azos_rings"
 version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
 
 [[package]]
 name = "azos_safety_list"
@@ -146,7 +145,7 @@ dependencies = [
  "azos_abi",
  "azos_crypto",
  "azos_decision",
- "azos_hwbus",
+ "azos_hwbus_match",
  "azos_limits",
  "azos_rings",
  "azos_safety_list",

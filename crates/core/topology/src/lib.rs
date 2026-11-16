@@ -57,6 +57,9 @@
 #![no_std]
 #![deny(missing_docs)]
 
+/// The contract's API level: bumped with a removed or changed public item (tools/lint/api_surface.py).
+pub const API_LEVEL: u16 = 1;
+
 pub mod apply;
 pub mod boot_admission;
 pub mod builder;
@@ -96,7 +99,7 @@ pub use types::{
 };
 pub use deadline::{band_entry, BandEntry, DeadlineRefusal, ProfileFault, SchedProfile, RT_BAND_THRESHOLD};
 pub use paths::{CAPS_SIG_PATH, CAPS_TOML_PATH, SCHED_SIG_PATH, SCHED_TOML_PATH};
-pub use verify::{verify_config_sig_v2, verify_signature, ConfigSigError, VerifyError, CONFIG_SIG_V2_LEN, SIDECAR_MAX, TRUSTED_PUBKEY};
+pub use verify::{verify_config_sig, verify_signature, ConfigSigError, VerifyError, CONFIG_SIG_LEN, SIDECAR_MAX, TRUSTED_PUBKEY};
 
 /// Top-level errors a boot loader is expected to discriminate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -192,7 +195,7 @@ pub enum AdmissionError {
     /// Two `[peer.NAME]` sections share a name, or there are more than
     /// `MAX_PEERS`.
     DuplicatePeer,
-    /// A row of a kind CAPS.TOML format 7 or 8 added (see [`RowKind`]) holds a
+    /// A row of a later kind (see [`RowKind`]) holds a
     /// value that cannot be admitted: out of range, malformed, naming
     /// something that does not exist, or contradicting another row.
     BadRow(RowKind),

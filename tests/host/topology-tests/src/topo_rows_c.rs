@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! TOPO-ROWS-C (CAPS.TOML format 8): the rows and fields the later fronts
+//! TOPO-ROWS-C: the rows and fields the later fronts
 //! consume, parsed, verified, emitted and signed before any of them exists:
 //! `tsn`, `fieldbus`, `audio`, `display`, `user`, `key`, `mission`,
 //! `boot_chain`, `island`, `activity`, `numa`, `envelope`, `rtc`, `nic`,
@@ -8,8 +8,8 @@
 //! `partition_id`, and the guest keys `passthrough`, `static`, `pcpus` and
 //! `mem_base`. (`verity_root` is the existing `[volume.NAME]` key.)
 //!
-//! Each row has a valid case, the malformed cases it must refuse, the
-//! format-7 refusal, a duplicate where the row has a name, and the
+//! Each row has a valid case, the malformed cases it must refuse, a
+//! duplicate where the row has a name, and the
 //! parse -> emit -> parse round trip (`first_difference`), so an emitter or
 //! comparison that forgets a field turns a test red. The last test signs a
 //! topology that declares one of everything, flips one byte in each row and
@@ -30,11 +30,11 @@ const H2: &str = "22222222222222222222222222222222222222222222222222222222222222
 const ZERO: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 fn parse8(body: &str) -> (Box<Topology<'static>>, Result<(), ParseError>) {
-    let caps: &'static str = leak(format!("format = 8\n{body}"));
+    let caps: &'static str = leak(format!("format = 1\n{body}"));
     parse_with(SCHED, caps)
 }
 
-/// Parse a format-8 body that must be accepted and survive the round trip.
+/// Parse a body that must be accepted and survive the round trip.
 fn ok(body: &str) -> Box<Topology<'static>> {
     let (t, r) = parse8(body);
     assert_eq!(r, Ok(()), "{body}");
@@ -60,13 +60,6 @@ fn all_refused(cases: &[(String, ParseError)]) {
     for (body, want) in cases {
         assert_eq!(&refused(body), want, "{body}");
     }
-}
-
-/// `body` in a file that says `format = 7` is refused, not read.
-fn needs_8(body: &str) {
-    let caps: &'static str = leak(format!("format = 7\n{body}"));
-    let (_, r) = parse_with(SCHED, caps);
-    assert_eq!(r, Err(ParseError::FieldNeedsFormat), "{body}");
 }
 
 const TSN: &str = "[tsn.uplink]\ndev = \"eth0\"\nwindow_us = 1000\nlink_budget = 100000\n";
@@ -161,20 +154,6 @@ fn everything_together_is_admitted_and_round_trips() {
     assert_eq!((idx.security_boundary, idx.partition_id), (true, 7));
     let ret = t.tasks().iter().find(|t| t.name.as_bytes() == b"RETURN.ELF").unwrap();
     assert_eq!((ret.security_boundary, ret.partition_id), (false, 0));
-}
-
-#[test]
-fn the_rows_are_format_8() {
-    for body in [TSN, FIELDBUS, AUDIO, DISPLAY, USER, KEY, MISSION, GEOFENCE, BOOT, ISLAND, ACTIVITY, NUMA, ENVELOPE, RTC, NIC, MODEL, USB] {
-        needs_8(body);
-    }
-    needs_8("[task.A.ELF]\nsecurity_boundary = true\ncaps = []\n");
-    needs_8("[task.A.ELF]\npartition_id = 3\ncaps = []\n");
-    for key in ["passthrough = [\"a\"]", "static = true", "pcpus = 1", "mem_base = 4096"] {
-        needs_8(&format!("[guest.g]\ncpus = 1\nmem_mib = 1\nenvelope = \"full\"\n{key}\n"));
-    }
-    // The emitter writes what the parser reads.
-    assert!(EMIT_FORMAT >= 8);
 }
 
 #[test]
@@ -611,7 +590,7 @@ fn clearing_a_topology_forgets_the_rows() {
     assert!(t.mission().is_none() && t.rtc().is_none() && t.numa_nodes().is_empty());
     // The singletons can be declared again.
     let mut s = String::new();
-    s.push_str("format = 8\n[mission]\nreserve_mj = 5\n[rtc]\ndev = \"r\"\n");
+    s.push_str("format = 1\n[mission]\nreserve_mj = 5\n[rtc]\ndev = \"r\"\n");
     let s: &'static str = leak(s);
     assert_eq!(parse_caps(s.as_bytes(), &mut t), Ok(()));
 }
@@ -620,7 +599,7 @@ fn clearing_a_topology_forgets_the_rows() {
 
 /// Emit the everything topology as a bound pair, sign it, and load it.
 fn signed_pair(mutate: impl Fn(String) -> String) -> Result<Option<u64>, SignedRefusal> {
-    let caps = leak(format!("format = 8\n{}", everything()));
+    let caps = leak(format!("format = 1\n{}", everything()));
     let (t, r) = parse_with(SCHED, caps);
     assert_eq!(r, Ok(()));
     assert_eq!(t.admission_check(), Ok(()));

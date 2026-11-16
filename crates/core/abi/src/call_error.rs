@@ -210,6 +210,9 @@ family! {
         NoGrant = Denied,
         /// The image's real-time row does not fit what is admitted now (`Busy`).
         Busy = Busy,
+        /// The image was built for an ABI this kernel does not serve: another
+        /// major, a newer minor, or before the freeze (`AbiVersion`).
+        Abi = AbiVersion,
     }
 }
 

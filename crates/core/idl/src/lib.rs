@@ -93,6 +93,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub const API_LEVEL: u16 = 1;
+
 pub use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, MSG_CAPS_MAX, MSG_VERSION, MSG_WORDS_MAX};
 pub use azos_idl_macros::azos_interface;
 

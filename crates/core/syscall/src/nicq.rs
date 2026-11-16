@@ -209,7 +209,7 @@ pub(crate) fn nicq_op(c: &mut Call) -> i64 {
         QUEUE_NICQ_KICK => (CapPerms::WRITE, false),
         // Letting go is never an effect outside: a contained program may.
         QUEUE_NICQ_DETACH => (CapPerms::WRITE, true),
-        _ => return Status::Invalid.to_syscall_ret(),
+        _ => return crate::invoke::UNKNOWN_OP,
     };
     let cap: Cap<targets::NicQueue> = Cap::from_raw(CapHandle::from_raw(c.handle));
     let r = azos_caps::cap_store::read_table(c.tid, |t| {
