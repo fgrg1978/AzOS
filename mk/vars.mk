@@ -340,6 +340,7 @@ LXSRV_SRC     := $(wildcard $(LXSRV_DIR)/src/*.rs) $(LXSRV_DIR)/Cargo.toml \
                  $(wildcard crates/core/lx-loader/src/*.rs) crates/core/lx-loader/Cargo.toml \
                  $(wildcard crates/drivers/lx/emul/src/*.rs crates/drivers/lx/emul/src/switch/*.rs) \
                  crates/drivers/lx/emul/Cargo.toml \
+                 $(wildcard crates/core/personality/src/*.rs) crates/core/personality/Cargo.toml \
                  $(UALLOC_SRC)
 # Three more standalone Rust ring-3 ELFs. They compiled and were never once
 # executed: nothing built them (they are absent from the `userspace:` target

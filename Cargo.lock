@@ -1117,6 +1117,7 @@ name = "azos_personality"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_limits",
 ]
 
 [[package]]

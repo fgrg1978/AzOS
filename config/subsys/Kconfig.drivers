@@ -79,7 +79,7 @@ choice HWBUS_AUTOBIND
         help
           The native table is consulted first, then the Linux table (large
           boards only: HWBUS binds a Linux class only when the image has
-          LINUX_DRIVERS); the first match is bound. A `[device.*]` row of
+          FOREIGN_DRIVERS_LX); the first match is bound. A `[device.*]` row of
           the topology may still name another native driver or refuse a
           device.
 
@@ -1001,12 +1001,12 @@ config AZ_MODULES
       built on its own (`make az MOD=<name>`, signed) and loaded, unloaded
       or replaced by its host while the system runs, without a kernel
       rebuild; no module code ever runs in the kernel. Needs no Linux
-      driver code (LINUX_DRIVERS), and the kernel holds no digest table for
+      driver code (FOREIGN_DRIVERS_LX), and the kernel holds no digest table for
       it. A module's text is bound to its signed record for each slot, and
       its epoch to the rollback floor of its name, kept in BOOTMETA with
       BOOT_SLOTS (without it none is kept, and the boot says so). Cost: the
       two calls, the signature check and one hash of the text, on the load
-      path only; nothing when off (both calls unassigned unless LINUX_DRIVERS
+      path only; nothing when off (both calls unassigned unless FOREIGN_DRIVERS_LX
       has them). Generic default n: no driver is a module unless its
       placement says so.
 

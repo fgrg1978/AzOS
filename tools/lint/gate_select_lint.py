@@ -121,15 +121,15 @@ def judge(sels, work, extra, feats, show=False):
 
 
 def self_test(work, extra, feats):
-    found = selections('kbuild "qemu,lx-verify-canary" x\npar_row r "qemu,CONFIG_LINUX_DRIVERS=y,lx-verify-canary$x"\n'
+    found = selections('kbuild "qemu,lx-verify-canary" x\npar_row r "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-verify-canary$x"\n'
                        'echo "not a, selection"\nbuild "rvv" --select CONFIG_RV_V_PROBE=y\n', feats)
-    want = ["qemu,CONFIG_LINUX_DRIVERS=y,lx-verify-canary", "qemu,lx-verify-canary"]
+    want = ["qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-verify-canary", "qemu,lx-verify-canary"]
     if found != want:
         print(f"gate_select_lint self-test FAILED: found {found}, want {want}")
         return 1
     bad = [s for s, _ in judge(found, work, extra, feats)]
     if bad != ["qemu,lx-verify-canary"]:
-        print(f"gate_select_lint self-test FAILED: refused {bad}, want only the selection without LINUX_DRIVERS")
+        print(f"gate_select_lint self-test FAILED: refused {bad}, want only the selection without FOREIGN_DRIVERS_LX")
         return 1
     print("gate_select_lint self-test ok")
     return 0

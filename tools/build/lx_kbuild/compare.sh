@@ -32,7 +32,7 @@ bash "$here/run.sh" check || exit $?
 bash "$here/run.sh" linux $AZOS_OUT/build/lx/kbuild-linux >/dev/null
 make -s ALL_USER_IMAGES=1 lx-modules $AZOS_OUT/build/image_hashes.rs $AZOS_OUT/build/image_hashes_aarch64.rs >/dev/null
 # The gate's cells with the lx bench selection (tools/build/kconfig_to_cargo.py --select).
-sel=CONFIG_LINUX_DRIVERS=y,lx-server,bench-minimal
+sel=CONFIG_FOREIGN_DRIVERS_LX=y,lx-server,bench-minimal
 rv_cfg="$AZOS_OUT/target/primary/qemu.config" arm_cfg="$AZOS_OUT/target/primary-aarch64/qemu-aarch64.config"
 args="$(python3 tools/build/kconfig_to_cargo.py --select "$sel" --out "$rv_cfg.lxbench" "$rv_cfg")" || exit 1
 # shellcheck disable=SC2086

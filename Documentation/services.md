@@ -975,7 +975,7 @@ the NIC is a ring pair. It serves `VmCtl` on `endpoint.vmctl`, through which the
 Source: `userspace/services/lxsrv/src/main.rs`, `userspace/services/lxrt/src/main.rs`,
 `userspace/lib/linux_rt/src/lib.rs`, `crates/core/lx-loader`.
 
-`LXSRV.ELF` is the Linux driver server (Kconfig `LINUX_DRIVERS` with `LX_SERVER_SKELETON`).
+`LXSRV.ELF` is the Linux driver server (Kconfig `FOREIGN_DRIVERS_LX` with `LX_SERVER_SKELETON`).
 It reads a module from the volume, checks its `.modinfo`, asks the kernel to verify the file's
 hash against the digest table built into the kernel image (`DOMAIN_MODULE_VERIFY`, which
 grants a one-shot token), lays the module out in anonymous regions and relocates it

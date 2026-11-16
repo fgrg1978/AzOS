@@ -58,7 +58,8 @@ fn main() {
             (n.to_string(), rd(p))
         })
         .collect();
-    let (base, size) = (azos_limits::LX_MODULE_WINDOW_BASE as u64, azos_limits::LX_MODULE_WINDOW_SIZE as u64);
+    let w = azos_personality::driver_env::LX.window;
+    let (base, size) = (w.base as u64, w.size as u64);
     let planned = slots.then(|| postreloc::plan_slots(isa, base, size, &mods).unwrap_or_else(|e| fail(e)));
     let built = postreloc::build(isa, base, size, &mods, &server, &abi, planned.as_deref()).unwrap_or_else(|e| fail(e));
     for b in &built {
