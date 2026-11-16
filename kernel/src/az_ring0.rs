@@ -185,6 +185,8 @@ impl Kernel for KernelSide {
     fn seal(&mut self, at: u64, len: u64) -> bool {
         let Some(free) = self.sealed.iter().position(Option::is_none) else { return false };
         if !azos_mm::vmm::kmod_set_exec(at as usize, (at + len) as usize, true) {
+            // A seal that stopped part-way leaves no page executable.
+            let _ = azos_mm::vmm::kmod_set_exec(at as usize, (at + len) as usize, false);
             return false;
         }
         self.sealed[free] = Some((at, len));

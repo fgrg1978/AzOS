@@ -392,3 +392,14 @@ the INA219 served from the module, and a tampered module refused.
   the update's epoch only).
 - Whether the RING3 placement of a driver with a module glue becomes the
   module placement, once the QEMU rows hold.
+- `auto` as a Kconfig placement: the choice is made from the signed note at
+  load time, so both hosts must be present and agree (the kernel and the
+  ring-3 host compute `azos_azmod::auto` from the same note and Kconfig
+  numbers); and the per-board p99.9 it reads needs the `drv-event-ring3` lane.
+- The administrator's surface for a ring-0 replace or unload: an IDL op of an
+  endpoint the kernel serves (no new syscall number under the freeze).
+- Kit stubs out of reach of the image: on x86_64 (the image in the top 2 GiB,
+  the pool in the RAM map) a stub is `movabs r11; jmp r11`, an indirect
+  branch the kernel's retpoline setting does not cover; on riscv64 with a
+  slid image it stays indirect through the table word, a writable pointer on
+  the ring-0 path. A pool within ±2 GiB of the image would make both direct.
