@@ -25,7 +25,7 @@ version = "0.1.0"
 dependencies = [
  "azos_devif",
  "azos_input_wire",
- "azos_limits",
+ "azos_limits_drivers",
 ]
 
 [[package]]
@@ -63,7 +63,23 @@ name = "azos_limits"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+ "azos_limits_core",
  "sha2",
+]
+
+[[package]]
+name = "azos_limits_core"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+]
+
+[[package]]
+name = "azos_limits_drivers"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+ "azos_limits_core",
 ]
 
 [[package]]

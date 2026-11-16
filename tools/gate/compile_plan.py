@@ -42,7 +42,7 @@ import rows_for_diff  # noqa: E402
 ROOT = gate_rows.ROOT
 ISAS = {"riscv64": "riscv64", "aarch64": "aarch64", "x86_64": "x86_64"}
 BUILD_WIDE = ["Cargo.toml", "Cargo.lock", "Kconfig", "config/**", ".cargo/**", "rust-toolchain.toml",
-              "kernel/Cargo.toml", "kernel/build.rs", "kernel/linker-common.ld", "tools/build/kconfig_to_cargo.py"]
+              "kernel/Cargo.toml", "kernel/build.rs", "kernel/linker-common.ld", "tools/build/kconfig_to_cargo.py", "tools/build/limits_split.py"]
 ROBOT_RE = re.compile(r"use[-_]robot|domains/robot")
 MICROVM_RE = re.compile(r'microvm|boot[-_]slots|pkg[-_]boot[-_]apply|'
                         r'feature = "(tpm|usb-host|personality-linux|virtio-input|virtio-snd|ps2|wdt-sbsa|wdt-bcm2835-pm|rpi-firmware)"')

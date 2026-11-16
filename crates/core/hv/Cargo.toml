@@ -12,7 +12,7 @@ name = "azos_hv"
 [dependencies]
 azos_arch_api = { workspace = true }
 azos_decision = { workspace = true }
-azos_limits   = { workspace = true }
+azos_limits   = { package = "azos_limits_core", path = "../limits/core" }
 azos_topology = { workspace = true }
 
 [features]

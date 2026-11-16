@@ -31,4 +31,4 @@ ipc-budget-canary = []
 
 [dependencies]
 azos_abi = { workspace = true }
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_core", path = "../limits/core" }

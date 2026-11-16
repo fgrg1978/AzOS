@@ -238,8 +238,10 @@ def self_test():
     # Suites: an edge only `workspace = true` gives, and a module beside a
     # file a suite pulls in with `#[path]`.
     graph = gate_rows.crate_graph()
-    expect("canary: crates/core/sync -> crates/core/limits (workspace = true) lost",
-           "crates/core/limits" in graph.get("crates/core/sync", ()))
+    expect("canary: crates/core/syscall -> crates/core/limits (workspace = true) lost",
+           "crates/core/limits" in graph.get("crates/core/syscall", ()))
+    expect("canary: crates/core/sync -> crates/core/limits/core (a renamed path dependency) lost",
+           "crates/core/limits/core" in graph.get("crates/core/sync", ()))
     # arch-api-tests reaches crates/core/limits only through `azos_limits =
     # { workspace = true }`, its own and arch/api's.
     lim = "crates/core/limits/src/lib.rs"

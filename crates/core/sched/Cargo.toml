@@ -419,7 +419,7 @@ azos_arch = { workspace = true }
 azos_arch_api = { workspace = true }
 azos_sync = { workspace = true }
 azos_common = { workspace = true }
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_core", path = "../limits/core" }
 azos_chaos = { workspace = true }
 azos_decision = { workspace = true }
 # The tracer's sched and proc tracepoints (depends on abi, rings and

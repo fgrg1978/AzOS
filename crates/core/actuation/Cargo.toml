@@ -230,7 +230,7 @@ azos_drv_sys  = { workspace = true }
 azos_sched    = { workspace = true }
 azos_ipc      = { workspace = true }
 azos_config   = { workspace = true }
-azos_limits   = { workspace = true }
+azos_limits   = { package = "azos_limits_core", path = "../limits/core" }
 azos_decision = { workspace = true }
 azos_records  = { workspace = true }
 azos_rings    = { workspace = true }

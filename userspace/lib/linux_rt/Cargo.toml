@@ -35,7 +35,7 @@ canary-fork-unbounded = []
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
 azos_linux_abi = { path = "../../../crates/core/linux-abi" }
-azos_limits = { path = "../../../crates/core/limits" }
+azos_limits = { package = "azos_limits_core", path = "../../../crates/core/limits/core" }
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

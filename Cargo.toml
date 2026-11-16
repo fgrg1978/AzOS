@@ -531,6 +531,17 @@ members = [
     # Generated compile-time constants from .config.
     # no_std; build.rs reads .config via azos-config and emits generated.rs.
     "crates/core/limits",
+    # The same constants by group (tools/build/limits_split.py): a crate that
+    # reads one group rebuilds only when that group changes.
+    "crates/core/limits/core",
+    "crates/core/limits/sys",
+    "crates/core/limits/net",
+    "crates/core/limits/netdev",
+    "crates/core/limits/storage",
+    "crates/core/limits/drivers",
+    "crates/core/limits/robot",
+    "crates/core/limits/io",
+    "crates/core/limits/drivers-sys",
     # Degrade taxonomy + speed-ceiling mapping. Dep-free leaf crate;
     # owned here so both ipc (TCB) and behavior (safety domain) can depend on it
     # without putting motor policy in the TCB.

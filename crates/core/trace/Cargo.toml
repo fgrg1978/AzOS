@@ -9,7 +9,7 @@ description = "The kernel event tracer (Kconfig KTRACE): per-CPU lock-free recor
 [dependencies]
 azos_abi    = { workspace = true }
 azos_rings  = { workspace = true }
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_core", path = "../limits/core" }
 azos_percpu = { workspace = true }
 
 # x86_64's CPU id (`Cpu::hart_id`) and clock (`Cpu::now_ticks`, the TSC scaled

@@ -14,7 +14,7 @@ version = "1.0.0"
 name = "azos_chaos"
 version = "0.1.0"
 dependencies = [
- "azos_limits",
+ "azos_limits_core",
 ]
 
 [[package]]
@@ -26,7 +26,7 @@ name = "azos_decision"
 version = "0.1.0"
 dependencies = [
  "azos_common",
- "azos_limits",
+ "azos_limits_core",
 ]
 
 [[package]]
@@ -63,7 +63,7 @@ version = "0.1.0"
 dependencies = [
  "azos-config",
  "azos_hwbus_match",
- "azos_limits",
+ "azos_limits_drivers",
 ]
 
 [[package]]
@@ -96,7 +96,39 @@ name = "azos_limits"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+ "azos_limits_core",
  "sha2",
+]
+
+[[package]]
+name = "azos_limits_core"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+]
+
+[[package]]
+name = "azos_limits_drivers"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+ "azos_limits_core",
+]
+
+[[package]]
+name = "azos_limits_drivers_sys"
+version = "0.1.0"
+dependencies = [
+ "azos_limits_drivers",
+ "azos_limits_sys",
+]
+
+[[package]]
+name = "azos_limits_sys"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+ "azos_limits_core",
 ]
 
 [[package]]
@@ -125,7 +157,7 @@ dependencies = [
  "azos_drvkit",
  "azos_idl",
  "azos_inspect",
- "azos_limits",
+ "azos_limits_drivers_sys",
  "azos_rings",
  "azos_scsi",
 ]

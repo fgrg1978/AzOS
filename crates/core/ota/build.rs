@@ -94,14 +94,12 @@ include!("release_key.rs");
 fn refuse_unfit_key_in_release(manifest_dir: &str, key: &[u8]) {
     println!("cargo:rerun-if-env-changed=KCONFIG_CONFIG");
     let bare = env::var("CARGO_CFG_TARGET_OS").map(|o| o == "none" || o == "azos").unwrap_or(false);
-    let Ok(config) = env::var("KCONFIG_CONFIG").map(PathBuf::from) else { return };
-    println!("cargo:rerun-if-changed={}", config.display());
-    let release = fs::read_to_string(&config)
-        .map(|c| c.lines().any(|l| {
-            let l = l.trim();
-            l == "CONFIG_BUILD_TYPE_RELEASE=y" || l == "CONFIG_BUILD_TYPE_CERTIFIABLE=y"
-        }))
-        .unwrap_or(false);
+    if env::var_os("KCONFIG_CONFIG").is_none() {
+        return;
+    }
+    let release = azos_config::limits::lookup(&PathBuf::from(manifest_dir).join("../../.."),
+                                              &["BUILD_TYPE_RELEASE", "BUILD_TYPE_CERTIFIABLE"])
+        .is_some_and(|m| m.values().any(|v| v == "y"));
     if !(bare && release) {
         return;
     }

@@ -93,7 +93,7 @@ azos_drv_sys    = { workspace = true }
 azos_time    = { workspace = true }
 azos_drv_virtio = { workspace = true }
 azos_chaos      = { workspace = true }
-azos_limits     = { workspace = true }
+azos_limits     = { package = "azos_limits_storage", path = "../../core/limits/storage" }
 azos_devif      = { workspace = true }
 azos_pci        = { workspace = true, optional = true }
 azos_nvme       = { workspace = true, optional = true }

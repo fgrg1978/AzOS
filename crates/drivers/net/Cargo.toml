@@ -37,6 +37,6 @@ azos_drv_base   = { workspace = true }
 azos_drv_sys    = { workspace = true }
 azos_drv_virtio = { workspace = true }
 azos_dma        = { workspace = true }
-azos_limits     = { workspace = true }
+azos_limits     = { package = "azos_limits_netdev", path = "../../core/limits/netdev" }
 azos_pci        = { workspace = true, optional = true }
 azos_mm         = { workspace = true, optional = true }

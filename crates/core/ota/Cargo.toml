@@ -66,11 +66,15 @@ update-canary-boot-floor = []
 # The release-key policy of the build scripts (`release_key.rs`).
 update-canary-release-key = []
 
+[build-dependencies]
+# limits::lookup: the build type from the configuration's group files.
+azos-config = { path = "../azos-config" }
+
 [dependencies]
 azos_common = { workspace = true }
 azos_fs = { workspace = true }
 azos_config = { workspace = true }
 azos_drv_sys = { workspace = true }
 azos_crypto = { path = "../crypto" }
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_sys", path = "../limits/sys" }
 azos_sync = { workspace = true }
