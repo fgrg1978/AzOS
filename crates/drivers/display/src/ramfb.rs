@@ -179,15 +179,15 @@ fn dma_transfer(sel: u16, dma: *mut DmaAccess, payload_bus: u64, dma_bus: u64) -
     // The device clears `control` when it is done and leaves only the error
     // bit if it failed (Linux `fw_cfg_wait_for_control`). A volatile read:
     // the device writes the field behind the compiler's back.
-    let f = azos_drv_sys::timebase::TIMER_FREQ;
-    let end = azos_drv_sys::timebase::now().saturating_add(DMA_BUDGET_US.saturating_mul(f) / 1_000_000);
+    let f = azos_time::TIMER_FREQ;
+    let end = azos_time::now().saturating_add(DMA_BUDGET_US.saturating_mul(f) / 1_000_000);
     loop {
         // SAFETY: as above.
         let control = u32::from_be(unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*dma).control)) });
         if control & !FW_CFG_DMA_CTL_ERROR == 0 {
             return if control & FW_CFG_DMA_CTL_ERROR == 0 { Ok(()) } else { Err(DmaFail::Refused) };
         }
-        if azos_drv_sys::timebase::now() >= end {
+        if azos_time::now() >= end {
             return Err(DmaFail::NoAnswer);
         }
         core::hint::spin_loop();
@@ -236,7 +236,7 @@ fn find_ramfb_selector() -> Option<u16> {
 /// include; see the module doc comment.
 pub fn init(fb_addr: usize, width: u32, height: u32, stride: u32) -> bool {
     let Some(sel) = find_ramfb_selector() else {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[RAMFB] 'etc/ramfb' not found in fw_cfg directory — is \
              -device ramfb on the QEMU command line?"
         );
@@ -244,7 +244,7 @@ pub fn init(fb_addr: usize, width: u32, height: u32, stride: u32) -> bool {
     };
 
     if !has_dma() {
-        azos_drv_sys::kerr!("[RAMFB] fw_cfg has no DMA interface: 'etc/ramfb' cannot be written");
+        azos_records::kerr!("[RAMFB] fw_cfg has no DMA interface: 'etc/ramfb' cannot be written");
         return false;
     }
 
@@ -253,7 +253,7 @@ pub fn init(fb_addr: usize, width: u32, height: u32, stride: u32) -> bool {
     let fb_bytes = stride as usize * height as usize;
     let domain = azos_dma::registry::domain_for_mmio(FW_CFG_BASE as u64);
     let Ok(fb_bus) = domain.map(fb_addr as u64, fb_bytes, azos_dma::Direction::ToDevice) else {
-        azos_drv_sys::kerr!("[RAMFB] the framebuffer at {:#x} is not in fw_cfg's DMA domain", fb_addr);
+        azos_records::kerr!("[RAMFB] the framebuffer at {:#x} is not in fw_cfg's DMA domain", fb_addr);
         return false;
     };
 
@@ -271,12 +271,12 @@ pub fn init(fb_addr: usize, width: u32, height: u32, stride: u32) -> bool {
     unsafe { core::ptr::write_volatile(&raw mut CFG, payload) };
 
     if let Err(why) = dma_write_file(sel) {
-        azos_drv_sys::kerr!("[RAMFB] DMA write of 'etc/ramfb' failed: {:?}", why);
+        azos_records::kerr!("[RAMFB] DMA write of 'etc/ramfb' failed: {:?}", why);
         let _ = domain.unmap(fb_bus, fb_bytes);
         return false;
     }
 
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[RAMFB] configured: {}x{} @ {:#x}, stride={}", width, height, fb_addr, stride
     );
     true

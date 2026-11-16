@@ -116,7 +116,7 @@ fn psci_target(affinity: u32) -> u64 {
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub unsafe fn wake_hart(hart_id: usize) -> isize {
     let Some(affinity) = azos_percpu::hw_id(hart_id) else {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[SMP] hart {} has no MPIDR affinity (the CPU map is shorter than \
              expected) — not starting it", hart_id);
         return -1;
@@ -136,7 +136,7 @@ pub unsafe fn wake_hart(hart_id: usize) -> isize {
         azos_arch::smp::CpuOnOutcome::Success
         | azos_arch::smp::CpuOnOutcome::AlreadyOn => 0,
         outcome => {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[SMP] hart {} PSCI CPU_ON failed: {:?}", hart_id, outcome);
             -1
         }
@@ -159,7 +159,7 @@ pub unsafe fn wake_hart(hart_id: usize) -> isize {
     match azos_arch::Boot::hart_start(&azos_arch::ARCH, hart_id, entry, hart_id) {
         Ok(()) => 0,
         Err(e) => {
-            azos_drv_sys::kwarn!("[SMP] CPU {} INIT-SIPI-SIPI failed: {:?}", hart_id, e);
+            azos_records::kwarn!("[SMP] CPU {} INIT-SIPI-SIPI failed: {:?}", hart_id, e);
             -1
         }
     }
@@ -205,11 +205,11 @@ pub fn cpu_refused(cpu: usize) -> bool {
 /// CPU, and take the refused ones out. One that says nothing in time stays, as a
 /// CPU that started always has.
 fn drop_refused_cpus(mut alive: u64, boot: usize, num_cpus: usize) -> u64 {
-    let hz = azos_drv_sys::timebase::TIMER_FREQ;
-    let until = azos_drv_sys::timebase::now() + 5 * hz;
+    let hz = azos_time::TIMER_FREQ;
+    let until = azos_time::now() + 5 * hz;
     let started = alive;
     for cpu in (0..num_cpus).filter(|&c| c != boot && started >> c & 1 != 0) {
-        while CPU_CHECK[cpu].load(Ordering::Acquire) == 0 && azos_drv_sys::timebase::now() < until {
+        while CPU_CHECK[cpu].load(Ordering::Acquire) == 0 && azos_time::now() < until {
             core::hint::spin_loop();
         }
         if cpu_refused(cpu) {
@@ -243,7 +243,7 @@ pub unsafe fn wake_harts(num_cpus: usize) -> usize {
             alive = hart_set::mark_alive(alive, hart_id);
             azos_percpu::set_cpu_online(hart_id, true);
         } else {
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[SMP] hart {} failed to start (sbi hart_start error {})",
                 hart_id, ret
             );
@@ -260,7 +260,7 @@ pub unsafe fn wake_harts(num_cpus: usize) -> usize {
     // kind of thing that reads as "SMP is just slow" months later.
     let stranded = hart_set::stranded(alive, num_cpus);
     if stranded != 0 {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[SMP] harts alive past the first dead one (mask {:#x}) will stay idle: \
              NUM_ONLINE_CPUS is a prefix bound, not a set",
             stranded
@@ -372,7 +372,7 @@ fn move_interrupts(cpu: usize, to: usize, back: bool) {
     let op = if back { HotplugOp::IrqReturn } else { HotplugOp::IrqMove };
     let verdict = if failed == 0 { Verdict::Admit } else { Verdict::Refuse };
     azos_decision::record(Rule::CpuHotplug, verdict, cpu as u32, [op as u64, (lines + msis) as u64, failed as u64]);
-    azos_drv_sys::kprintln!("[HOTPLUG] cpu {} interrupts {} cpu {} ({} lines, {} msi, {} stayed)", cpu,
+    azos_records::kprintln!("[HOTPLUG] cpu {} interrupts {} cpu {} ({} lines, {} msi, {} stayed)", cpu,
         if back { "back to" } else { "moved to" }, if back { cpu } else { to }, lines, msis, failed);
 }
 
@@ -484,10 +484,10 @@ impl Drop for Busy {
 
 /// Wait up to `ms` milliseconds for `done`, giving the CPU away meanwhile.
 fn wait_ms(ms: u64, mut done: impl FnMut() -> bool) -> bool {
-    let end = azos_drv_sys::timebase::now()
-        .saturating_add(azos_drv_sys::timebase::TIMER_FREQ.saturating_mul(ms) / 1000);
+    let end = azos_time::now()
+        .saturating_add(azos_time::TIMER_FREQ.saturating_mul(ms) / 1000);
     while !done() {
-        if azos_drv_sys::timebase::now() >= end {
+        if azos_time::now() >= end {
             return false;
         }
         crate::task_yield();
@@ -523,12 +523,12 @@ fn record(op: HotplugOp, cpu: usize, result: Result<usize, Why>) {
     match result {
         Ok(load) => {
             azos_decision::record(Rule::CpuHotplug, Verdict::Admit, cpu as u32, [op as u64, load as u64, 0]);
-            azos_drv_sys::kprintln!("[HOTPLUG] cpu {} {} ({} {})", cpu, name,
+            azos_records::kprintln!("[HOTPLUG] cpu {} {} ({} {})", cpu, name,
                 if op == HotplugOp::Offline { "tasks moved" } else { "cpus online" }, load);
         }
         Err(why) => {
             azos_decision::record(Rule::CpuHotplug, Verdict::Refuse, cpu as u32, [op as u64, 0, why.code() as u64]);
-            azos_drv_sys::kwarn!("[HOTPLUG] cpu {} {} REFUSED: {} (reason {}, recorded)", cpu, name, why.name(), why.code());
+            azos_records::kwarn!("[HOTPLUG] cpu {} {} REFUSED: {} (reason {}, recorded)", cpu, name, why.name(), why.code());
         }
     }
 }
@@ -719,7 +719,7 @@ unsafe fn offline_here(cpu: usize) -> Result<(), Why> {
     STOPPED.fetch_and(!(1u64 << cpu), Ordering::AcqRel);
     ALIVE.store(alive, Ordering::Release);
     tlb_return(cpu, old_root);
-    azos_drv_sys::kwarn!("[HOTPLUG] cpu {}: the firmware refused the stop (code {})", cpu, r);
+    azos_records::kwarn!("[HOTPLUG] cpu {}: the firmware refused the stop (code {})", cpu, r);
     Err(Why::FirmwareRefused)
 }
 

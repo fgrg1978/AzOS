@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The kit's `Irq` and `Dma` contracts, run against every implementer: the
-//! fake the driver tests use, the kernel host (`azos_drv_sys::kit_irq::MsiIrq`,
+//! fake the driver tests use, the kernel host (`azos_drv_base::kit_irq::MsiIrq`,
 //! `azos_drv_virtio::virtio::kit_dma::KernelDma`) and the ring-3 host
 //! (`azos_drvkit::ring3`) over a model of the kernel's calls. One contract
 //! function per trait: a driver written against the trait sees the same
@@ -9,7 +9,7 @@
 //!
 //! Wired by `mod kit_tests;` in `lib.rs`.
 
-use azos_drv_sys::kit_irq::MsiIrq;
+use azos_drv_base::kit_irq::MsiIrq;
 use azos_drv_virtio::virtio::kit_dma::{KernelDma, Storage};
 use azos_drv_virtio::virtio::Dma as Domain;
 use azos_drvkit::fake::{FakeDma, FakeIrq};

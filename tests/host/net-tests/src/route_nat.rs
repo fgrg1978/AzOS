@@ -24,7 +24,7 @@ use crate::{arp, ip, raw};
 use std::sync::Mutex;
 
 const T0: u64 = 90_000;
-const SEC: u64 = azos_drv_sys::timebase::TIMER_FREQ;
+const SEC: u64 = azos_time::TIMER_FREQ;
 
 const MAC_L: [u8; 6] = [0x02, 0xAA, 0x00, 0x00, 0x00, 0x01];
 const IP_L: [u8; 4] = [10, 1, 0, 1];
@@ -92,7 +92,7 @@ fn at(secs: u64) {
 }
 
 fn now() -> u64 {
-    azos_drv_sys::timebase::now()
+    azos_time::now()
 }
 
 // ── Packets ─────────────────────────────────────────────────────────────────

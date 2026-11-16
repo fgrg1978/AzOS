@@ -215,7 +215,7 @@ fn end_reading(tid: u32) {
         })
     };
     if ended.is_some() {
-        azos_drv_sys::kwarn!("[CAMERA] frame reader of tid {} ended", tid);
+        azos_records::kwarn!("[CAMERA] frame reader of tid {} ended", tid);
     }
 }
 
@@ -290,7 +290,7 @@ impl azos_devif::Frame for Server {
         };
         if newcomer {
             record(Verdict::Admit, tid, 0, frame::reason::GRANTED);
-            azos_drv_sys::kwarn!("[CAMERA] frame reader opened by tid {}", tid);
+            azos_records::kwarn!("[CAMERA] frame reader opened by tid {}", tid);
         }
         if !attach(c) {
             return Out::err(outcome::NOT_READY);

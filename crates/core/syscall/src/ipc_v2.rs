@@ -189,7 +189,7 @@ fn give_back(from: u32, to: u32, xs: &[CapXfer], hs: &[CapHandle]) {
     }
     let lost = cap_store::undo_move_caps(to, from, xs, hs);
     if lost != 0 {
-        azos_drv_sys::kerr!("[SAFETY_CAP_STRANDED] v2: tid={} -> tid={} {} cap(s) not given back, revoked", from, to, lost);
+        azos_records::kerr!("[SAFETY_CAP_STRANDED] v2: tid={} -> tid={} {} cap(s) not given back, revoked", from, to, lost);
     }
 }
 
@@ -228,7 +228,7 @@ pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
     // A deadline already past (or a clock this kernel does not serve), or a
     // capability entry born expired, is refused before anything moves or is
     // queued: nothing to give back.
-    let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
+    let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
     let mut xs = [NO_XFER; V2_CAPS];
     let nx = match xfers(d, now, caller_tid, &mut xs) {
         Ok(n) => n,
@@ -321,7 +321,7 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
         return REFUSED;
     }
     let (caller_idx, caller_tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
-    let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
+    let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
     if let Err(e) = crate::ipc_deadline::check(d, now, caller_tid) {
         return e;
     }
@@ -444,7 +444,7 @@ fn call_task_served(
     // A call with a deadline sleeps on a timer, which the reply ends as it ends
     // the untimed wait (`azos_sched::wait::client_waits_on`); one without takes
     // the direct hand-off to the server, as before.
-    let until = match azos_devif::call_slot::call_wait_for(eff, d.clock_id, azos_drv_sys::timebase::TIMER_FREQ) {
+    let until = match azos_devif::call_slot::call_wait_for(eff, d.clock_id, azos_time::TIMER_FREQ) {
         azos_devif::call_slot::CallWait::Timer(t) => Some(t),
         azos_devif::call_slot::CallWait::Handoff => None,
     };
@@ -555,7 +555,7 @@ pub fn wait_hits_of(slot: usize) -> (u32, u32) {
 /// (`azos_devif::call_slot::timed_wait_step`)?
 #[inline(always)]
 fn timed_expired(until: u64) -> bool {
-    azos_devif::call_slot::timed_wait_step(azos_drv_sys::timebase::now(), until) == azos_devif::call_slot::TimedWait::Settle
+    azos_devif::call_slot::timed_wait_step(azos_time::now(), until) == azos_devif::call_slot::TimedWait::Settle
 }
 
 /// The deadline the call `caller_tid` (slot `caller_idx`) makes at `now` to the
@@ -626,7 +626,7 @@ pub fn canary_chain_off() {
 pub fn call_budget_spent(server_slot: usize, spent: u64, limit: u64) {
     let Some((ep, handle, caller)) = fastcall::in_service_of(server_slot) else { return };
     let server = azos_sched::tid_for_idx(server_slot).unwrap_or(0);
-    let us = |t: u64| azos_abi::time::ticks_to_ns(t, azos_drv_sys::timebase::TIMER_FREQ) / 1_000;
+    let us = |t: u64| azos_abi::time::ticks_to_ns(t, azos_time::TIMER_FREQ) / 1_000;
     crate::ipc_deadline::budget_record(caller, server, us(limit), us(spent));
     azos_ipc::endpoint::post_call_notice(ep, handle, azos_abi::syscall_nr::CALL_NOTICE_BUDGET);
 }
@@ -652,7 +652,7 @@ fn late_on() -> bool {
 #[inline(never)]
 fn admit_call(now: u64, deadline: u64, caller_idx: usize, caller_tid: u32, server: u32) -> Result<(), crate::ipc_deadline::Refused> {
     use crate::ipc_deadline::{Lent, ServerSc};
-    let ns = |t: u64| azos_abi::time::ticks_to_ns(t, azos_drv_sys::timebase::TIMER_FREQ);
+    let ns = |t: u64| azos_abi::time::ticks_to_ns(t, azos_time::TIMER_FREQ);
     let us = |u: u64| u.saturating_mul(1_000);
     let sc = match azos_sched::idx_for_tid(server).and_then(azos_sched::classes::sc_of) {
         Some(sc) if sc.class() == azos_sched::sc::Class::Dl => {
@@ -755,7 +755,7 @@ pub fn sys_ipc_accept_v2(msg_ptr: u64, flags: u64) -> i64 {
 pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
     let Some(d) = read_desc(msg_ptr) else { return efault() };
     let tid = azos_sched::current_task_tid();
-    let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
+    let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
     let mut xs = [NO_XFER; V2_CAPS];
     let nx = match xfers(&d, now, tid, &mut xs) {
         Ok(n) => n,

@@ -311,8 +311,8 @@ fn puts_hex(v: u64) {
         *c = b"0123456789abcdef"[(v >> (4 * k) & 15) as usize];
     }
     let first = d.iter().position(|&c| c != b'0').unwrap_or(15);
-    azos_drv_sys::uart::puts("0x");
-    azos_drv_sys::uart::puts(core::str::from_utf8(&d[first..]).unwrap_or("?"));
+    azos_console::uart::puts("0x");
+    azos_console::uart::puts(core::str::from_utf8(&d[first..]).unwrap_or("?"));
 }
 
 /// Words of stack [`scan_chain`] looks at.
@@ -365,13 +365,13 @@ pub(crate) fn backtrace() {
             Walk { depth: 1, stop: Stop::NoStack }
         }
     };
-    azos_drv_sys::uart::puts("[PANIC] backtrace:");
+    azos_console::uart::puts("[PANIC] backtrace:");
     // Frame 0 is this function; the report starts at its caller.
     for &f in &frames[1..w.depth] {
-        azos_drv_sys::uart::puts(" ");
+        azos_console::uart::puts(" ");
         puts_hex(f);
     }
-    azos_drv_sys::uart::puts(" (stopped: ");
-    azos_drv_sys::uart::puts(w.stop.name());
-    azos_drv_sys::uart::puts(")\n");
+    azos_console::uart::puts(" (stopped: ");
+    azos_console::uart::puts(w.stop.name());
+    azos_console::uart::puts(")\n");
 }

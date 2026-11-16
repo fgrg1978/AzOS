@@ -39,19 +39,19 @@ pub fn baro_init(bus: u8, addr: u8) -> bool {
     let (chip, id) = match Bmp280::probe(port(bus, addr)) {
         Ok(found) => found,
         Err(InitError::NotFound) => {
-            azos_drv_sys::kwarn!("[BARO] BMP280 @ bus={} addr=0x{:02x} — not found", bus, addr);
+            azos_records::kwarn!("[BARO] BMP280 @ bus={} addr=0x{:02x} — not found", bus, addr);
             return false;
         }
         Err(InitError::WrongId(id)) => {
-            azos_drv_sys::kwarn!("[BARO] chip_id mismatch: expected 0x58, got 0x{:02x}", id);
+            azos_records::kwarn!("[BARO] chip_id mismatch: expected 0x58, got 0x{:02x}", id);
             return false;
         }
         Err(InitError::Calibration) => {
-            azos_drv_sys::kerr!("[BARO] Failed to read calibration data");
+            azos_records::kerr!("[BARO] Failed to read calibration data");
             return false;
         }
         Err(InitError::Write(reg)) => {
-            azos_drv_sys::kerr!("[BARO] Failed to write {} register", reg);
+            azos_records::kerr!("[BARO] Failed to write {} register", reg);
             return false;
         }
     };
@@ -61,7 +61,7 @@ pub fn baro_init(bus: u8, addr: u8) -> bool {
     BARO_ADDR.store(addr, Ordering::Relaxed);
     BARO_READY.store(true, Ordering::Release);
 
-    azos_drv_sys::kprintln!("[BARO] BMP280 @ bus={} addr=0x{:02x} — initialized (id=0x{:02x})",
+    azos_records::kprintln!("[BARO] BMP280 @ bus={} addr=0x{:02x} — initialized (id=0x{:02x})",
         bus, addr, id);
     true
 }
@@ -88,7 +88,7 @@ pub fn baro_read_stamped() -> Option<(BaroData, u64)> {
     let cal = *BARO_CALIB.lock();
     let mut chip = Bmp280::with_calibration(port(bus, addr), cal);
     let raw = chip.read_raw().ok()?;
-    let acq = azos_drv_sys::timebase::now();
+    let acq = azos_time::now();
     Some((chip::compensate(&cal, &raw), acq))
 }
 
@@ -98,8 +98,8 @@ pub fn baro_info() {
     let addr  = BARO_ADDR.load(Ordering::Relaxed);
     let ready = BARO_READY.load(Ordering::Acquire);
     if ready {
-        azos_drv_sys::kconsoleln!("[BARO] BMP280 @ bus={} addr=0x{:02x} — ready", bus, addr);
+        azos_records::kconsoleln!("[BARO] BMP280 @ bus={} addr=0x{:02x} — ready", bus, addr);
     } else {
-        azos_drv_sys::kconsoleln!("[BARO] Not initialized");
+        azos_records::kconsoleln!("[BARO] Not initialized");
     }
 }

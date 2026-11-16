@@ -224,7 +224,7 @@ pub mod sensor_rig {
     impl SensorChip for Encoder {
         fn read(&self) -> Result<Sample, ReadError> {
             let ((l, r), acq) = azos_robot::encoder_read_stamped();
-            Ok(board::ENCODER_SENSOR.pack(&[l, r], 0, azos_drv_sys::timebase::vdso_ns(acq)))
+            Ok(board::ENCODER_SENSOR.pack(&[l, r], 0, azos_time::vdso_ns(acq)))
         }
         fn may_sleep(&self) -> bool {
             false

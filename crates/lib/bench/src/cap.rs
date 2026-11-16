@@ -11,7 +11,7 @@
 //! CAP_SLOT_EXT) is over 8 KiB, past the gate's 8192 B frame limit.
 
 use crate::{BenchResult, report, best_of};
-use azos_drv_sys::wcet::read_cycles;
+use azos_wcet::read_cycles;
 use azos_caps::cap::{CapTable, CapPerms};
 use azos_caps::cap::targets::Port;
 

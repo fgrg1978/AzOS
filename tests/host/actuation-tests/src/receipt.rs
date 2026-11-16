@@ -29,7 +29,7 @@ fn issue(e: &Effect) -> Result<(), effect_gate::Refusal> {
 
 /// The clock `ms` milliseconds after boot.
 fn at(ms: u64) {
-    azos_drv_sys::clint::set_test_time(ms * (azos_drv_sys::timebase::TIMER_FREQ / 1000));
+    beh_test_drivers::clint::set_test_time(ms * (azos_time::TIMER_FREQ / 1000));
 }
 
 /// An effect the gate let through left a receipt of its class on its device;
@@ -57,7 +57,7 @@ fn an_issued_effect_leaves_a_receipt_and_a_stop_contradicts_a_drive() {
     at(1_450);
     let (drive_age, stop_age) = receipt_ages(device(25), DRIVE);
     assert!(drive_age < stop_age, "driven again after the stop");
-    azos_drv_sys::clint::clear_test_time();
+    beh_test_drivers::clint::clear_test_time();
 }
 
 /// An effect the ring refuses never reached its device and left no receipt:
@@ -75,5 +75,5 @@ fn a_refused_effect_leaves_no_receipt() {
     assert!(issue(&wheel(28, Class::Reversible)).is_err(), "the ring is at its effect limit");
     assert_eq!(receipt_ages(device(28), DRIVE), (NO_RECEIPT_AGE, NO_RECEIPT_AGE));
     assert_eq!(receipt_ages(device(27), DRIVE).0, 0, "the wheel that did reach its device has one");
-    azos_drv_sys::clint::clear_test_time();
+    beh_test_drivers::clint::clear_test_time();
 }

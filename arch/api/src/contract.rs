@@ -423,7 +423,7 @@ pub trait ArchEntry {
     const PAGE_TABLES: &'static str;
 
     /// The console UART is a memory-mapped window at
-    /// `azos_drv_sys::uart::mmio_base()` (`platform::hw::UART_BASE`, or on
+    /// `azos_console::uart::mmio_base()` (`platform::hw::UART_BASE`, or on
     /// aarch64 the UART the device tree names), which `early_main` maps with
     /// the device windows. `false` where it is port I/O (x86_64's COM1 at 0x3F8): a
     /// "window" there would map physical page 0 and the RAM page after it

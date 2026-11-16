@@ -22,7 +22,7 @@
 // path is not taken there.
 #![cfg_attr(feature = "thermal-smoke", allow(dead_code))]
 
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_energy::fan::{FanOut, DUTY_FULL, MAX_FANS};
 use azos_energy::opp::ActuateError;
 use azos_thermal::runtime::FanActuator;

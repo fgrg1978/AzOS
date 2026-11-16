@@ -55,8 +55,8 @@ fn dispatch(num: u64, a: [u64; 6], out: &mut SyscallOut) -> i64 {
 }
 
 fn sleep_ms(ms: u64) {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    let due = azos_drv_sys::timebase::now() + ms * per_ms;
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    let due = azos_time::now() + ms * per_ms;
     azos_sched::task_block(azos_sched::WaitReason::Timer(due));
 }
 
@@ -163,11 +163,11 @@ azos_ktest::ktest_late! {
             let _ = endpoint_swap_cancel(old);
             return Err("the handover was refused");
         }
-        let t0 = azos_drv_sys::timebase::now();
-        let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
+        let t0 = azos_time::now();
+        let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
         let mut represented = false;
         while endpoint_handover_in_service(old) != 0 {
-            let waited = azos_drv_sys::timebase::now().saturating_sub(t0) / per_ms;
+            let waited = azos_time::now().saturating_sub(t0) / per_ms;
             if !represented && waited > 500 {
                 represented = true;
                 let _ = endpoint_handover_represent_all(old);
@@ -199,7 +199,7 @@ azos_ktest::ktest_late! {
         if OK.load(Ordering::Acquire) != CLIENTS * CALLS {
             return Err("a call was not answered with its own reply");
         }
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "# ipc_handover_under_load_loses_no_call: {} served by the old server, {} by the successor, {} retried",
             SERVED_A.load(Ordering::Acquire), SERVED_B.load(Ordering::Acquire), RETRIED.load(Ordering::Acquire)
         );

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The SBSA Generic Watchdog (`crates/drivers/sys/src/wdt_sbsa.rs`) and the
+//! The SBSA Generic Watchdog (`crates/drivers/wdt/src/wdt_sbsa.rs`) and the
 //! AMD FCH watchdog (`wdt_sp5100.rs`) against a model of each counter: a
 //! feed keeps the machine up, and a feed that stops lets the reset come
 //! within the armed timeout. QEMU's `virt` has no SBSA watchdog and no

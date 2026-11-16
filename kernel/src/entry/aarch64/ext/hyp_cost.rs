@@ -13,7 +13,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use azos_drv_sys::{kprintln, timebase};
+use azos_records::kprintln;
 
 /// Operations per lane per stage.
 const OPS: u64 = 256;
@@ -51,11 +51,11 @@ fn timed(mut op: impl FnMut()) -> u64 {
     for _ in 0..WARMUP {
         op();
     }
-    let t0 = timebase::now();
+    let t0 = azos_time::now();
     for _ in 0..OPS {
         op();
     }
-    timebase::now() - t0
+    azos_time::now() - t0
 }
 
 /// One lane's ticks now, `None` when it does not apply to this image or
@@ -143,7 +143,7 @@ pub(crate) fn before_lock() {
 pub(crate) fn after_lock() {
     let mode = mode();
     kprintln!("[HYP] cost: mode {}", mode);
-    kprintln!("[HYP] cost: timebase {} Hz", timebase::freq());
+    kprintln!("[HYP] cost: timebase {} Hz", azos_time::freq());
     for i in 0..LANES {
         let before = BEFORE[i].load(Ordering::Relaxed);
         match (before != u64::MAX).then(|| lane(i, mode == "split")).flatten() {

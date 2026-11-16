@@ -977,12 +977,12 @@ mod kernel {
         }
         let mut e = [wake_log::Entry::default(); WAKE_MAX];
         let n = wake_log::RING.snapshot(&mut e[..wake_log::ENTRIES]);
-        a.publish(w, ticks_to_us(azos_drv_sys::timebase::now()), e[..n].iter().map(|w| admin_wake_row(&wake_entry(w))))
+        a.publish(w, ticks_to_us(azos_time::now()), e[..n].iter().map(|w| admin_wake_row(&wake_entry(w))))
     }
 
     /// Ticks of the clock in microseconds.
     fn ticks_to_us(ticks: u64) -> u64 {
-        azos_abi::time::ticks_to_ns(ticks, azos_drv_sys::timebase::TIMER_FREQ) / 1000
+        azos_abi::time::ticks_to_ns(ticks, azos_time::TIMER_FREQ) / 1000
     }
 
     /// Add the subtree to the public tree being built and keep its ids.
@@ -1108,7 +1108,7 @@ mod kernel {
 
         if sh.wake > 0 {
             use azos_sched::wake_log;
-            let now = azos_drv_sys::timebase::now();
+            let now = azos_time::now();
             snap.wake_now_us = ticks_to_us(now);
             // The walk of the Domain table can miscount a slot being taken again:
             // a counter keeps the larger reading.

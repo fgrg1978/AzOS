@@ -142,9 +142,6 @@ usb-listed-test = ["azos_topology/usb-listed-test"]
 # Gate canary of the same row: every interface is admitted whatever the rows say.
 usb-admit-all-canary = ["azos_usb/canary-admit-all"]
 topo-replay-canary = ["azos_topology/topo-replay-canary"]
-# Per-function `#[wcet(...)]` runtime telemetry. Default OFF (CI gate
-# rejected, KILL2). Opt-in on real hardware (VF2/K1) where rdcycle is reliable.
-wcet = ["azos_drv_sys/wcet"]
 # F4: irq-in-syscall-probe -- a syscall the ecall arm intercepts
 # before normal dispatch, which spins ~50 ms reading `time` while the timer
 # fires (-smp 1), to prove the O3.1 nested-trap fix in
@@ -175,11 +172,6 @@ e1000e = ["pci", "azos_drv_net/e1000e"]
 igc = ["pci", "azos_drv_net/igc"]
 # Gate canary only: the PRP list pointer is wrong; `[NVME] prp selftest` must say FAIL.
 nvme-prp-canary = ["nvme", "azos_drv_block/nvme-prp-canary"]
-# Kconfig WDT_BCM2835_PM: the Raspberry Pi's PM block as the hardware watchdog
-# and the reset handler of a Pi without PSCI (`azos_drv_sys::wdt::pm_attach`,
-# kernel/src/boot/hwbus.rs).
-wdt-bcm2835-pm = ["azos_drv_sys/wdt-bcm2835-pm"]
-wdt-bcm2835-pm-arm = ["wdt-bcm2835-pm", "azos_drv_sys/wdt-bcm2835-pm-arm"]
 # Kconfig USB_HOST: the native USB host core (crates/drivers/usb): device
 # enumeration, hubs, pipes, the class-driver interface, the `usb` task.
 usb-host = ["dep:azos_usb", "dep:azos_drvkit"]
@@ -230,9 +222,6 @@ usb-cdc = ["usb-net"]
 # Kconfig USB_SMSC95XX: the SMSC LAN95xx USB Ethernet function as a NIC
 # (crates/drivers/usb/src/class/smsc95xx.rs; the Raspberry Pi 3 B's Ethernet).
 usb-smsc95xx = ["usb-net"]
-# Kconfig USB_CDC_CONSOLE: the console over the CDC-ACM function
-# (kernel/src/boot/usb/console.rs); taps the console through the drv_sys hook.
-usb-cdc-console = ["usb-cdc", "azos_drv_sys/console-mirror"]
 # Kconfig USB_UVC: the USB video class driver (crates/drivers/usb/src/class/uvc.rs)
 # as a producer of the frame class's pool of the camera pipeline
 # (kernel/src/tasks/cam_capture.rs, which `use-robot` compiles).
@@ -588,14 +577,14 @@ board-io = ["dep:azos_drv_sensor", "dep:azos_drv_actuator", "azos_syscall/board-
 # boards need besides (the ISA level, `rvv`, I2C_DESIGNWARE) is their own
 # Kconfig symbols, defaulted by BOARD_VF2 and BOARD_K1.
 starfive = [
-    "azos_drv_sys/starfive",
+    "azos_wdt/starfive",
     "azos_drv_gpio/starfive", "azos_drv_bus/starfive", "azos_drv_virtio/starfive",
     "azos_drv_block/starfive", "azos_drv_net/starfive", "azos_drv_sensor?/starfive",
     "azos_drv_actuator?/starfive",
     "azos_robot_drivers?/starfive",
 ]
 spacemit = [
-    "azos_drv_sys/spacemit",
+    "azos_wdt/spacemit",
     "azos_drv_gpio/spacemit", "azos_drv_bus/spacemit", "azos_drv_virtio/spacemit",
     "azos_drv_block/spacemit", "azos_drv_sensor?/spacemit", "azos_drv_actuator?/spacemit",
     "azos_robot_drivers?/spacemit",
@@ -615,6 +604,7 @@ rvv  = ["azos_arch/rvv", "azos_camera?/rvv"]
 dma-contig-canary = []
 # Per-function `#[wcet(...)]` runtime telemetry. Default OFF (CI gate
 # rejected, KILL2). Opt-in on real hardware (VF2/K1) where rdcycle is reliable.
+wcet = ["azos_wcet/wcet"]
 # Native PCI/ECAM enumeration + virtio-pci modern
 # transport. QEMU `virt` (both ISAs; the built-in ECAM constants of
 # `main.rs` apply to the `qemu` board only), any tree with a
@@ -700,7 +690,7 @@ gpio-soft-expander = ["azos_drv_gpio/soft-expander"]
 # Canary: a gpio badge is stamped without its controller (ktest
 # `gpio_two_controllers_serve_one_interface` goes red).
 gpio-badge-canary = ["azos_devif/badge-without-controller-canary"]
-wdt-sp5100 = ["pci", "azos_drv_sys/wdt-sp5100"]
+wdt-sp5100 = ["pci", "azos_wdt/wdt-sp5100"]
 energy-i1-canary = ["energy-gov-smoke", "azos_energy/i1-canary"]
 energy-i3-canary = ["energy-gov-smoke", "azos_energy/i3-canary"]
 energy-slack-canary = ["energy-gov-smoke", "azos_sched/energy-slack-canary"]
@@ -1186,7 +1176,7 @@ linux-signal-canary = ["azos_syscall/linux-signal-canary", "azos_topology/linux-
 linux-sigpipe-canary = ["azos_syscall/linux-sigpipe-canary", "azos_topology/linux-abi-test"]
 linux-sigchld-canary = ["azos_sched/linux-sigchld-canary", "azos_topology/linux-abi-test"]
 linux-console-eof-canary = ["azos_syscall/linux-console-eof-canary", "linux-busybox-test"]
-console-isig-canary = ["azos_drv_sys/console-isig-canary", "linux-busybox-test"]
+console-isig-canary = ["azos_console/console-isig-canary", "linux-busybox-test"]
 # Canaries, see `crates/core/syscall/Cargo.toml`.
 native-fork-no-inherit-canary = ["azos_syscall/native-fork-no-inherit-canary"]
 native-fork-copy-canary = ["azos_syscall/native-fork-copy-canary"]
@@ -1239,8 +1229,10 @@ fd-table-pi-canary = []
 # second admission (with the real hart count) when booted `-smp 1`.
 deadline-hart-canary = ["azos_topology/deadline-hart-canary"]
 # Kconfig WDT_BCM2835_PM: the Raspberry Pi's PM block as the hardware watchdog
-# and the reset handler of a Pi without PSCI (`azos_drv_sys::wdt::pm_attach`,
+# and the reset handler of a Pi without PSCI (`azos_wdt::pm_attach`,
 # kernel/src/boot/hwbus.rs).
+wdt-bcm2835-pm = ["azos_wdt/wdt-bcm2835-pm"]
+wdt-bcm2835-pm-arm = ["wdt-bcm2835-pm", "azos_wdt/wdt-bcm2835-pm-arm"]
 # Gate-only: makes early boot call `sys_fork_impl` from kernel context, so
 # fork-refusal site 1 (`KernelTask`) fires deterministically on BOTH ISAs and
 # the gate can observe the per-site diagnostic actually firing. A counter no
@@ -1281,10 +1273,10 @@ thermal-tick-canary = ["thermal-smoke"]
 # input reads "none" (`idle` must FAIL).
 # Gate row "idle keepalive (simulated WDT)": the watchdog timeout is recorded
 # as armed under QEMU, so hart 0's idle keepalive runs at the derived period.
-wdt-sim = ["azos_drv_sys/wdt-sim"]
+wdt-sim = ["azos_wdt/wdt-sim"]
 # Kconfig WDT_SBSA / WDT_SP5100_TCO: the SBSA Generic Watchdog (device tree)
 # and the AMD FCH watchdog (PCI) as the hardware watchdog.
-wdt-sbsa = ["azos_drv_sys/wdt-sbsa"]
+wdt-sbsa = ["azos_wdt/wdt-sbsa"]
 # U02-3 measurement: prints `[SCHED] tick instr=N` at boot under
 # `-icount shift=0,sleep=off`. See `azos_sched`'s own feature doc.
 sched-tick-probe = ["azos_sched/sched-tick-probe"]
@@ -1529,7 +1521,8 @@ ps2 = []
 # Kconfig USB_SMSC95XX: the SMSC LAN95xx USB Ethernet function as a NIC
 # (crates/drivers/usb/src/class/smsc95xx.rs; the Raspberry Pi 3 B's Ethernet).
 # Kconfig USB_CDC_CONSOLE: the console over the CDC-ACM function
-# (kernel/src/boot/usb/console.rs); taps the console through the drv_sys hook.
+# (kernel/src/boot/usb/console.rs); taps the console through its mirror hook.
+usb-cdc-console = ["usb-cdc", "azos_console/console-mirror"]
 # Kconfig USB_UVC: the USB video class driver (crates/drivers/usb/src/class/uvc.rs)
 # as a producer of the frame class's pool of the camera pipeline
 # (kernel/src/tasks/cam_capture.rs, which `use-robot` compiles).
@@ -1539,21 +1532,21 @@ decisions-console = ["decisions"]
 # other row (`console_mode::console_start` answers none), without argv, console
 # descriptors and console input: the BusyBox-console rows must fail.
 console-spawn-canary = []
-# Gate-only console-routing canary — see crates/drivers/sys/Cargo.toml for what it
+# Gate-only console-routing canary — see crates/drivers/console/Cargo.toml for what it
 # proves and why the property is untestable without it.
-console-route-canary = ["qemu", "azos_drv_sys/console-route-canary"]
+console-route-canary = ["qemu", "azos_console/console-route-canary"]
 # Gate canary only: kernel lines formatted inside the console lock.
-console-format-in-lock = ["qemu", "azos_drv_sys/console-format-in-lock"]
+console-format-in-lock = ["qemu", "azos_console/console-format-in-lock"]
 # Gate-only reproducer for the ring-3 / kernel console splice: one kernel task
 # pushes known lines through `uart::console_write_ring3` (the `sys_write` fd 1/2
 # path), another `kprintln!`s in a loop, and the timer ISR prints on every tick
 # while it runs. The host counts the ring-3 lines that came out intact. See
 # `console_splice_writer_task` in kernel/src/smokes/console_splice.rs.
-console-splice-smoke = ["qemu", "azos_drv_sys/console-splice-smoke"]
+console-splice-smoke = ["qemu", "azos_console/console-splice-smoke"]
 # Gate canary for the console TX ring: the console stays on the
 # synchronous FIFO-polling path. With `console-splice-smoke`, the
 # `[SPLICE] DONE` line's `max_masked_wire_bytes` goes back above a FIFO load.
-console-tx-sync = ["azos_drv_sys/console-tx-sync"]
+console-tx-sync = ["azos_console/console-tx-sync"]
 # QEMU-only ramfb framebuffer test (crates/drivers/display/src/ramfb.rs) — a
 # generic "can this kernel drive a framebuffer" check, unrelated to the
 # real VF2 DC8200/HDMI TX driver (`hdmi` above), which QEMU can't
@@ -1566,7 +1559,7 @@ ramfb = ["fb-generic", "azos_display", "azos_display/qemu"]
 fb-generic = ["azos_fb"]
 # Its text console, mirroring the UART console (FB_CONSOLE), and the panic
 # screen (FB_PANIC_SCREEN).
-fb-console = ["fb-generic", "azos_fb/console", "azos_drv_sys/console-mirror"]
+fb-console = ["fb-generic", "azos_fb/console", "azos_console/console-mirror"]
 fb-panic-screen = ["fb-generic", "azos_fb/panic-screen"]
 
 # ===== features: Virtualization and platforms =====
@@ -1579,7 +1572,7 @@ no-bitmanip = ["azos_crypto/no-bitmanip"]
 # here, so the `userspace: capabilities` scenario can hold the capability the
 # actuation guards refuse. A board build must not carry that grant — see
 # `crates/core/topology/src/builder.rs`.
-qemu = ["azos_drv_sys/qemu", "azos_net/qemu",
+qemu = ["azos_drv_base/qemu", "azos_wcet/qemu", "azos_net/qemu",
         # `qemu-devices`: the hardware bus rows that admit the QEMU machine's
         # devices (the disk the signed topology is read from, the NIC).
         "azos_topology/qemu-devices",
@@ -1698,7 +1691,9 @@ azos_time = { workspace = true }
 azos_percpu = { workspace = true }
 azos_drv_base      = { workspace = true }
 azos_irq           = { workspace = true }
-azos_drv_sys       = { workspace = true }
+azos_console = { workspace = true }
+azos_wdt = { workspace = true }
+azos_wcet = { workspace = true }
 azos_drv_gpio      = { workspace = true }
 azos_drv_bus       = { workspace = true }
 azos_drv_input     = { workspace = true }

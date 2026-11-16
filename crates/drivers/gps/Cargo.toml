@@ -7,7 +7,8 @@ publish = false
 
 [dependencies]
 azos_channel = { workspace = true }
-azos_drv_sys = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
 azos_rings   = { workspace = true }
 azos_sync    = { workspace = true }
 

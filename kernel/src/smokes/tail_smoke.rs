@@ -22,8 +22,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use alloc::vec::Vec;
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_records::kprintln;
+use azos_time::{now, TIMER_FREQ};
 use azos_sched::WaitReason;
 
 const HART: i8 = 0;

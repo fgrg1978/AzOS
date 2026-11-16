@@ -1099,7 +1099,7 @@ pub mod board {
         unsafe { Window::new(BASE.load(Ordering::Relaxed)) }
     }
 
-    use azos_drv_sys::timebase::Timebase as Clock;
+    use azos_time::Timebase as Clock;
 
     struct Mem(UnsafeCell<DmaMem>);
     // SAFETY: handed to exactly one `Dwmac` by `init`, under `STATE`'s lock.
@@ -1130,7 +1130,7 @@ pub mod board {
         let (mac, link) = (dev.mac(), dev.link());
         *st = Some(dev);
         READY.store(true, Ordering::Release);
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[ETH] dwmac gmac0 @ {:#x}: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, link {}",
             base, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], link_str(link)
         );
@@ -1204,7 +1204,7 @@ pub mod board {
 
     /// Log a link change and the counters.
     fn report(l: Link, s: Stats) {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[ETH] link {} (tx {} err {}, rx {} err {} drop {})",
             link_str(l), s.tx_frames, s.tx_errors, s.rx_frames, s.rx_errors, s.rx_dropped
         );
@@ -1272,7 +1272,7 @@ pub mod board {
                         report(l, d.stats());
                     }
                     if FATAL.swap(false, Ordering::Relaxed) {
-                        azos_drv_sys::kerr!("[ETH] DMA bus error: the channel has stopped");
+                        azos_records::kerr!("[ETH] DMA bus error: the channel has stopped");
                     }
                 }
                 (first, frames, used)

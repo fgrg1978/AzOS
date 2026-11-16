@@ -198,7 +198,9 @@ azos_sync = { workspace = true }
 azos_common = { workspace = true }
 azos_mm = { workspace = true }
 azos_drv_base     = { workspace = true }
-azos_drv_sys      = { workspace = true }
+# The clock and the kernel log (no console named: `azos_records::log`).
+azos_time    = { workspace = true }
+azos_records = { workspace = true }
 azos_drv_bus      = { workspace = true }
 azos_dma          = { workspace = true }
 azos_drv_block    = { workspace = true }

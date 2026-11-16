@@ -51,7 +51,7 @@ pub(crate) fn estop_gpio_smoke_task(_arg: usize) {
     // follows how much CPU the host happened to give this guest. If the
     // wheels never turned, the press still happens at the ceiling and the
     // row's "were the wheels turning" check fails loudly.
-    use azos_drv_sys::timebase::{now, TIMER_FREQ};
+    use azos_time::{now, TIMER_FREQ};
     let ceiling = now() + 40 * TIMER_FREQ;
     let mut driving_since: Option<u64> = None;
     loop {

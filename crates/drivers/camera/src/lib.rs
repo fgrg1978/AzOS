@@ -162,17 +162,17 @@ pub fn cam_extract_features(frame: &Frame) -> CamFeatures {
 
 /// Print camera driver info (used by the shell `cam info` command).
 pub fn cam_info() {
-    azos_drv_sys::kprintln!("[CAM] ========================================");
-    azos_drv_sys::kprintln!("[CAM]  Phase 14: Virtual Camera Driver");
-    azos_drv_sys::kprintln!("[CAM]  Resolution: {}x{} pixels (grayscale u8)", CAM_W, CAM_H);
-    azos_drv_sys::kprintln!("[CAM]  Patterns: CLEAR(0), RIGHT_WALL(1), OBSTACLE(2)");
-    azos_drv_sys::kprintln!("[CAM]  dist_front region: rows 1-2, cols 2-5  (8 px)");
-    azos_drv_sys::kprintln!("[CAM]  dist_right region: cols 6-7, all rows  (8 px)");
+    azos_records::kprintln!("[CAM] ========================================");
+    azos_records::kprintln!("[CAM]  Phase 14: Virtual Camera Driver");
+    azos_records::kprintln!("[CAM]  Resolution: {}x{} pixels (grayscale u8)", CAM_W, CAM_H);
+    azos_records::kprintln!("[CAM]  Patterns: CLEAR(0), RIGHT_WALL(1), OBSTACLE(2)");
+    azos_records::kprintln!("[CAM]  dist_front region: rows 1-2, cols 2-5  (8 px)");
+    azos_records::kprintln!("[CAM]  dist_right region: cols 6-7, all rows  (8 px)");
     #[cfg(feature = "rvv")]
-    azos_drv_sys::kprintln!("[CAM]  Feature extractor: RVV 1.0 dot_f32_rvv");
+    azos_records::kprintln!("[CAM]  Feature extractor: RVV 1.0 dot_f32_rvv");
     #[cfg(not(feature = "rvv"))]
-    azos_drv_sys::kprintln!("[CAM]  Feature extractor: scalar dot_f32_scalar");
-    azos_drv_sys::kprintln!("[CAM] ========================================");
+    azos_records::kprintln!("[CAM]  Feature extractor: scalar dot_f32_scalar");
+    azos_records::kprintln!("[CAM] ========================================");
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────────────

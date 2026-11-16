@@ -150,11 +150,11 @@ pub fn wake_expired_timers(now_ticks: u64) {
     // sweep runs at. Off: `now_ticks`, nothing compiled.
     let now_ticks = scheduler::chaos_sweep_now(now_ticks);
     #[cfg(feature = "ktest")]
-    let t0 = azos_drv_sys::timebase::now();
+    let t0 = azos_time::now();
     let _popped = scheduler::wake_expired_timers_heap(now_ticks);
     #[cfg(feature = "ktest")]
     {
-        TICK_PASS_MAX_TICKS.fetch_max(azos_drv_sys::timebase::now().wrapping_sub(t0), core::sync::atomic::Ordering::Relaxed);
+        TICK_PASS_MAX_TICKS.fetch_max(azos_time::now().wrapping_sub(t0), core::sync::atomic::Ordering::Relaxed);
         TICK_PASS_MAX_POPPED.fetch_max(_popped, core::sync::atomic::Ordering::Relaxed);
     }
 }

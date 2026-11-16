@@ -89,7 +89,7 @@ How the two builds differ and what is held equal:
 - **Path remapping.** Each run passes `--remap-path-prefix` for its source
   root, for `$HOME/.cargo` and for its own target directory, all mapped to
   shared fixed names. The target directory remap matters because the kernel
-  crates `crates/core/limits`, `crates/core/ota` and `crates/drivers/sys` each
+  crates `crates/core/limits`, `crates/core/ota` and `crates/core/wcet` each
   `include!` a file generated under `OUT_DIR`, which sits under the target
   directory, and the release profile keeps debug information.
 - **Existing rustflags are kept.** `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS`
@@ -127,7 +127,7 @@ needs re-checking.
 
 Source: `tools/gate/repro_check.sh`, `userspace/rustc_stable_metadata.py`,
 `Cargo.toml` (`[profile.release]`), `crates/core/limits/src/lib.rs`,
-`crates/core/ota/src/secure_boot.rs`, `crates/drivers/sys/src/wcet.rs`.
+`crates/core/ota/src/secure_boot.rs`, `crates/core/wcet/src/lib.rs`.
 
 ## Dependency policy: `deny.toml`
 

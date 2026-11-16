@@ -28,7 +28,7 @@
 //! is one nanosecond of virtual time, so the `ns` it prints ARE instructions.
 
 use azos_abi::nic_queue::{self as nq, Desc};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_ipc::memobj::{memobj_create_kernel, MemPerms, MemSpec};
 use azos_net::nic_queue::stamp_now;
 use azos_rings::region::{BytesProducer, RingStep, SpscBytes};

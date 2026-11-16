@@ -24,7 +24,11 @@ azos_fs = { workspace = true }
 azos_net = { workspace = true }
 azos_sched = { workspace = true }
 azos_mm = { workspace = true }
-azos_drv_sys       = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
+azos_console = { workspace = true }
+azos_wdt = { workspace = true }
+azos_wcet = { workspace = true }
 azos_arch = { workspace = true }
 azos_config = { workspace = true }
 azos_common = { workspace = true }

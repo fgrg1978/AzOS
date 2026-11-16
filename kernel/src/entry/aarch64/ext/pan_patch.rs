@@ -44,7 +44,7 @@ pub(crate) fn patch(text_start: usize, text_end: usize) {
     // Gate canary: no rewrite; every site stays the slow-path branch.
     let skip = canary!("pan-patch-skip");
     if !skip && azos_mm::text_poke::alias().is_none() && azos_mm::text_poke::init(text_start, text_end).is_none() {
-        azos_drv_sys::kwarn!("[PAN] boot patch ({}): no text alias, every site stays a branch", state);
+        azos_records::kwarn!("[PAN] boot patch ({}): no text alias, every site stays a branch", state);
     }
     let (mut total, mut done, mut refused) = (0usize, 0usize, 0usize);
     const BATCH: usize = 16;
@@ -58,7 +58,7 @@ pub(crate) fn patch(text_start: usize, text_end: usize) {
             Ok(k) => *done += k,
             Err(e) => {
                 *refused += b.len();
-                azos_drv_sys::kerr!("[PAN] boot patch: text write refused ({:?})", e);
+                azos_records::kerr!("[PAN] boot patch: text write refused ({:?})", e);
             }
         }
     };
@@ -91,11 +91,11 @@ pub(crate) fn patch(text_start: usize, text_end: usize) {
     }
     let form = if present { "msr" } else { "nop" };
     if total > 0 && patched == total {
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[PAN] boot patch ({}): every site {}; {} sites, {} rewritten, {} refused, 0 branch",
             state, form, total, done, refused);
     } else {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[PAN] boot patch ({}): {} of {} sites {}, {} still branch, {} refused",
             state, patched, total, form, branch, refused);
     }

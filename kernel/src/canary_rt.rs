@@ -841,7 +841,7 @@ fn arm(read: impl FnOnce(&mut [u8]) -> Option<usize>) {
     for name in list.split(|&b| b == b',').filter(|w| !w.is_empty()) {
         match NAMES.iter().position(|k| k.as_bytes() == name) {
             Some(i) => bits[i / 64] |= 1 << (i % 64),
-            None => azos_drv_sys::kwarn!(
+            None => azos_records::kwarn!(
                 "[CANARY] canary={} ignored: not a runtime canary",
                 core::str::from_utf8(name).unwrap_or("?")
             ),
@@ -852,7 +852,7 @@ fn arm(read: impl FnOnce(&mut [u8]) -> Option<usize>) {
     }
     for (i, k) in NAMES.iter().enumerate() {
         if bits[i / 64] & (1 << (i % 64)) != 0 {
-            azos_drv_sys::kwarn!("[CANARY] armed: {} (this boot breaks its property on purpose)", k);
+            azos_records::kwarn!("[CANARY] armed: {} (this boot breaks its property on purpose)", k);
         }
     }
 }

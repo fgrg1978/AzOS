@@ -239,7 +239,7 @@ fn teardown(st: &mut State, tid: u32) {
     if resumed {
         // The line is also what makes the console draw: its first output after
         // the handover redraws the whole grid.
-        azos_drv_sys::kprintln!("[DISPLAY] connector 0 released by tid {}: text console resumed", tid);
+        azos_records::kprintln!("[DISPLAY] connector 0 released by tid {}: text console resumed", tid);
     }
 }
 
@@ -315,7 +315,7 @@ impl azos_devif::Display for Server {
             Ok(true) => {
                 st.frames = 0;
                 sc.retire_console();
-                azos_drv_sys::kprintln!("[DISPLAY] connector 0 claimed by tid {}: text console retired", self.0.tid);
+                azos_records::kprintln!("[DISPLAY] connector 0 claimed by tid {}: text console retired", self.0.tid);
                 Out::ok(())
             }
             Ok(false) => Out::ok(()),

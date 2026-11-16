@@ -402,21 +402,21 @@ pub struct Ticket {
 
 #[inline]
 fn now() -> u64 {
-    azos_drv_sys::timebase::now()
+    azos_time::now()
 }
 
 /// Timer ticks as milliseconds, capped so it fits above the cause byte of a
 /// record's third number.
 fn ticks_to_ms(ticks: u64) -> u64 {
-    (ticks as u128 * 1000 / azos_drv_sys::timebase::TIMER_FREQ as u128).min(u64::MAX as u128 >> 8) as u64
+    (ticks as u128 * 1000 / azos_time::TIMER_FREQ as u128).min(u64::MAX as u128 >> 8) as u64
 }
 
 /// Nanoseconds as timer ticks, saturating (a deadline too far away to matter
 /// is never reached).
 fn ns_to_ticks(ns: u64) -> u64 {
-    match ns.checked_mul(azos_drv_sys::timebase::TIMER_FREQ) {
+    match ns.checked_mul(azos_time::TIMER_FREQ) {
         Some(v) => v / 1_000_000_000,
-        None => ((ns as u128 * azos_drv_sys::timebase::TIMER_FREQ as u128) / 1_000_000_000) as u64,
+        None => ((ns as u128 * azos_time::TIMER_FREQ as u128) / 1_000_000_000) as u64,
     }
 }
 

@@ -80,7 +80,8 @@ azos-config = { path = "../azos-config" }
 azos_common = { workspace = true }
 azos_fs = { workspace = true }
 azos_config = { workspace = true }
-azos_drv_sys = { workspace = true }
+azos_records = { workspace = true }
+azos_wdt = { workspace = true }
 azos_crypto = { path = "../crypto" }
 azos_limits = { package = "azos_limits_sys", path = "../limits/sys" }
 azos_sync = { workspace = true }

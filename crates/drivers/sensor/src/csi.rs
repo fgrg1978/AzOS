@@ -119,14 +119,14 @@ fn u8_to_fmt(v: u8) -> PixFmt {
 pub fn csi_power_on() {
     azos_drv_gpio::gpio::gpio_write(CAMERA_POWER_GPIO, 1);
     CSI_POWERED.store(true, Ordering::Release);
-    azos_drv_sys::kprintln!("[CSI] Camera power ON (GPIO {})", CAMERA_POWER_GPIO);
+    azos_records::kprintln!("[CSI] Camera power ON (GPIO {})", CAMERA_POWER_GPIO);
 }
 
 /// Power off the camera via GPIO MOSFET (zero draw in ECO mode).
 pub fn csi_power_off() {
     azos_drv_gpio::gpio::gpio_write(CAMERA_POWER_GPIO, 0);
     CSI_POWERED.store(false, Ordering::Release);
-    azos_drv_sys::kprintln!("[CSI] Camera power OFF");
+    azos_records::kprintln!("[CSI] Camera power OFF");
 }
 
 /// Check if camera is currently powered.
@@ -159,14 +159,14 @@ pub fn csi_init(width: u16, height: u16, fmt: PixFmt) {
     // driven: their register programming needs a board. Captures run the
     // simulation path.
     #[cfg(any(feature = "starfive", feature = "spacemit"))]
-    azos_drv_sys::kprintln!("[CSI] SoC ISP not driven: captures come from the simulation");
+    azos_records::kprintln!("[CSI] SoC ISP not driven: captures come from the simulation");
 
     // Power on camera by default at init
     csi_power_on();
 
     CSI_READY.store(true, Ordering::Release);
     let fmt_name = match fmt { PixFmt::Gray8 => "Gray8", PixFmt::Rgb565 => "RGB565" };
-    azos_drv_sys::kprintln!("[CSI] Initialized {}x{} {}", w, h, fmt_name);
+    azos_records::kprintln!("[CSI] Initialized {}x{} {}", w, h, fmt_name);
 }
 
 /// Check if CSI is initialized.
@@ -281,7 +281,7 @@ pub fn csi_capture_jpeg_stamped(jpeg_buf: &mut [u8]) -> (usize, u64) {
 
     // Generate raw grayscale at reduced resolution.
     generate_gray8(&mut raw[..], cap_w, cap_h, frame_id);
-    let acq = azos_drv_sys::timebase::now();
+    let acq = azos_time::now();
 
     // Encode to minimal JPEG.
     CSI_JPEG_ENCODES.fetch_add(1, Ordering::Relaxed);
@@ -346,7 +346,7 @@ pub fn csi_resolution() -> (u16, u16) {
 /// Print CSI camera status.
 pub fn csi_info() {
     if !CSI_READY.load(Ordering::Acquire) {
-        azos_drv_sys::kconsoleln!("[CSI] Not initialized");
+        azos_records::kconsoleln!("[CSI] Not initialized");
         return;
     }
     let w = CSI_WIDTH.load(Ordering::Relaxed);
@@ -357,10 +357,10 @@ pub fn csi_info() {
     let fmt_name = match fmt { PixFmt::Gray8 => "Gray8", PixFmt::Rgb565 => "RGB565" };
     let frame_bytes = w as u32 * h as u32 * fmt.bpp() as u32;
 
-    azos_drv_sys::kconsoleln!("[CSI] {}x{} {} ({} bytes/frame)", w, h, fmt_name, frame_bytes);
-    azos_drv_sys::kconsoleln!("[CSI] Power: {}, Frames: {}", if powered { "ON" } else { "OFF" }, frames);
+    azos_records::kconsoleln!("[CSI] {}x{} {} ({} bytes/frame)", w, h, fmt_name, frame_bytes);
+    azos_records::kconsoleln!("[CSI] Power: {}, Frames: {}", if powered { "ON" } else { "OFF" }, frames);
 
-    azos_drv_sys::kconsoleln!("[CSI] Hardware: simulated");
+    azos_records::kconsoleln!("[CSI] Hardware: simulated");
 }
 
 // ── Minimal JPEG encoder (grayscale baseline) ───────────────────────────────

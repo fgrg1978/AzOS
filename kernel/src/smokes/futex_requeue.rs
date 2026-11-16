@@ -30,14 +30,14 @@ static WORD: AtomicU32 = AtomicU32::new(0);
 static RAN: AtomicU32 = AtomicU32::new(0);
 
 fn sleep_ms(ms: u64) {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    let due = azos_drv_sys::timebase::now() + ms * per_ms;
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    let due = azos_time::now() + ms * per_ms;
     azos_sched::task_block(azos_sched::WaitReason::Timer(due));
 }
 
 fn waiter(_: usize) {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    let deadline = azos_drv_sys::timebase::now() + azos_limits::KTEST_LATE_TIMEOUT_MS as u64 * per_ms;
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    let deadline = azos_time::now() + azos_limits::KTEST_LATE_TIMEOUT_MS as u64 * per_ms;
     let rc = azos_sched::futex::wait(&|| Some((COND, WORD.load(Ordering::Acquire))), &|| false, 0, Some(deadline));
     if rc == 0 {
         RAN.fetch_add(1, Ordering::AcqRel);
@@ -66,7 +66,7 @@ azos_ktest::ktest_late! {
         sleep_ms(20);
         let ran = RAN.load(Ordering::Acquire);
         if woken != 1 || moved != HERD - 1 || ran != 1 {
-            azos_drv_sys::kprintln!("[futex] herd: woken={} moved={} ran={}", woken, moved, ran);
+            azos_records::kprintln!("[futex] herd: woken={} moved={} ran={}", woken, moved, ran);
             // Release whoever is still filed before failing.
             azos_sched::futex::wake_key(MUTEX, u32::MAX);
             return Err("the requeue woke the herd (herd counter != 1)");

@@ -35,8 +35,8 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_records::kprintln;
+use azos_time::{now, TIMER_FREQ};
 
 /// The control hart: rt-motor and flight-ctrl are pinned here.
 const CULPRIT_HART: i8 = 0;

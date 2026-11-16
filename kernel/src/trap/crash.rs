@@ -398,7 +398,7 @@ fn drain_cores() {
         let k = core_elf::slot_rel(CORE_SEQ.fetch_add(1, Ordering::Relaxed) as usize % FILES, &mut rel);
         let root = &c.root[..c.root_len];
         let wrote = azos_fs::crash_log::write_beneath(&mut table, root, &rel[..k], &c.bytes);
-        azos_drv_sys::kwarn!("[CRASHDUMP] core: {:?} as {}/{} ({} bytes)",
+        azos_records::kwarn!("[CRASHDUMP] core: {:?} as {}/{} ({} bytes)",
             wrote, core::str::from_utf8(root).unwrap_or("?"), core::str::from_utf8(&rel[..k]).unwrap_or("?"), c.bytes.len());
     }
 }
@@ -452,7 +452,7 @@ pub(super) fn capture<F: ArchFrame>(frame: &F, status: i32) {
         status,
         cause: frame.fault_cause(),
         cpu: azos_sched::smp::current_cpu_id() as u32,
-        ticks: azos_drv_sys::timebase::now(),
+        ticks: azos_time::now(),
         pc,
         sp,
         fault_addr: frame.fault_addr(),
@@ -520,7 +520,7 @@ fn write_file(slot: &Slot) {
     let bytes = unsafe { &mut (&mut *slot.bytes.get())[..slot.len.load(Ordering::Relaxed) as usize] };
     cd::set_serial(bytes, serial);
     let wrote = azos_fs::crash_log::write_beneath(&mut table, root, &rel[..k], bytes);
-    azos_drv_sys::kwarn!("[CRASHDUMP] tid {}: {:?} as {}/{} (dump {}, {} lost so far)",
+    azos_records::kwarn!("[CRASHDUMP] tid {}: {:?} as {}/{} (dump {}, {} lost so far)",
         tid, wrote, core::str::from_utf8(root).unwrap_or("?"), core::str::from_utf8(&rel[..k]).unwrap_or("?"), serial,
         DROPPED.load(Ordering::Relaxed));
 }

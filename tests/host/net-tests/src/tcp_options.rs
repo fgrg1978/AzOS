@@ -462,7 +462,7 @@ fn a_syn_ack_retransmission_repeats_exactly_the_options_first_sent() {
     deliver(&seg(45096, 7895, 0x1400_0000, 0, SYN, 4096, &mss(1460), &[]));
     wire::clear_sent();
 
-    azos_drv_irqchip::clint::set_test_time(10_000 + 2 * azos_drv_sys::timebase::TIMER_FREQ);
+    azos_drv_irqchip::clint::set_test_time(10_000 + 2 * azos_time::TIMER_FREQ);
     tcp::tcp_tick();
 
     let retries = sent();
@@ -579,7 +579,7 @@ fn control_segments_after_the_handshake_carry_the_scaled_window() {
     assert_eq!(last().window, want, "the duplicate ACK for an out-of-order segment");
 
     wire::clear_sent();
-    azos_drv_irqchip::clint::set_test_time(10_000 + 31 * azos_drv_sys::timebase::TIMER_FREQ);
+    azos_drv_irqchip::clint::set_test_time(10_000 + 31 * azos_time::TIMER_FREQ);
     tcp::tcp_tick();
     let probe = last();
     assert_eq!(probe.seq, ours.wrapping_sub(1), "precondition: that was the keep-alive probe");

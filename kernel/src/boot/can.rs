@@ -89,7 +89,7 @@ pub(crate) fn probe_mcp2515(dtb_ptr: usize) {
     }
     let mut port = azos_drv_bus::spi::SpiPort::new(bus, cs as u8);
     if !port.set_mode(0).is_ok() {
-        azos_drv_sys::kwarn!("[CAN] spi.{}.{}: the controller refused mode 0: MCP2515 not started", bus, cs);
+        azos_records::kwarn!("[CAN] spi.{}.{}: the controller refused mode 0: MCP2515 not started", bus, cs);
         return;
     }
     // A controller that cannot take the part's clock keeps the one it has; a
@@ -97,7 +97,7 @@ pub(crate) fn probe_mcp2515(dtb_ptr: usize) {
     // may not take the default.
     let speed = port.set_speed(b.spi_hz.clamp(azos_devif::spi::SPEED_MIN_HZ, azos_devif::spi::SPEED_MAX_HZ));
     if azos_drv_bus::spi::clock_refusal_is_final(speed.code) {
-        azos_drv_sys::kwarn!("[CAN] spi.{}.{}: {} Hz is below the SPI clock floor: MCP2515 not started", bus, cs, b.spi_hz);
+        azos_records::kwarn!("[CAN] spi.{}.{}: {} Hz is below the SPI clock floor: MCP2515 not started", bus, cs, b.spi_hz);
         return;
     }
     let bitrate = azos_limits::CAN_MCP2515_BITRATE as u32;
@@ -120,7 +120,7 @@ pub(crate) fn probe_mcp2515(dtb_ptr: usize) {
 /// The `can-svc` task: one service step of the chip every
 /// `CAN_MCP2515_POLL_US`.
 pub(crate) fn can_service_task(_: usize) {
-    use azos_drv_sys::timebase::{freq, now};
+    use azos_time::{freq, now};
     loop {
         let period = if can::can_service() {
             freq() * azos_limits::CAN_MCP2515_POLL_US as u64 / 1_000_000

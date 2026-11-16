@@ -733,5 +733,5 @@ pub fn shutdown() {
     };
     #[cfg(not(feature = "nvme"))]
     let ctl = "none";
-    azos_drv_sys::kprintln!("[ORDERLY] disk: flush {}, controller shutdown {}", flush, ctl);
+    azos_records::kprintln!("[ORDERLY] disk: flush {}, controller shutdown {}", flush, ctl);
 }

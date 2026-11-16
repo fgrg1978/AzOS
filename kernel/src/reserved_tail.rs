@@ -35,7 +35,7 @@
 //! its owner; this module only does the raw sector I/O.
 
 use azos_crypto::entropy::{seed_tail_check, SeedTail};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Sectors reserved at the tail of the medium: 8 (4 KiB), one per record
@@ -144,14 +144,14 @@ fn records_verdict(cap: u64, index: u32, start: u64, sectors: u64) -> SeedTail {
         return SeedTail::RecordsRefused;
     }
     if sectors < u64::from(TAIL_SECTORS) {
-        azos_drv_sys::kwarn!("[DISK] records partition {} refused: {} sectors, the records need {}",
+        azos_records::kwarn!("[DISK] records partition {} refused: {} sectors, the records need {}",
                              index, sectors, TAIL_SECTORS);
         REFUSED.store(true, Ordering::Release);
         return SeedTail::RecordsRefused;
     }
     let mut read = |lba: u64, buf: &mut [u8; SECTOR]| azos_drv_block::blkdev::read(lba, 1, buf);
     if let Err(e) = verify_backup(cap, &mut read) {
-        azos_drv_sys::kwarn!("[DISK] records partition {} refused: backup GPT {:?}", index, e);
+        azos_records::kwarn!("[DISK] records partition {} refused: backup GPT {:?}", index, e);
         // A failed read says nothing about the table: asked again next time.
         if e != azos_drv_block::partition::PartError::Io {
             REFUSED.store(true, Ordering::Release);

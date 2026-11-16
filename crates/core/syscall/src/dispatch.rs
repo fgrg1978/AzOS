@@ -105,7 +105,7 @@ macro_rules! fc_stat { ($c:ident) => { () }; }
 macro_rules! ipc_trace {
     ($($arg:tt)*) => {
         #[cfg(feature = "ipc-trace")]
-        { azos_drv_sys::kprintln!($($arg)*); }
+        { azos_records::kprintln!($($arg)*); }
     };
 }
 
@@ -258,7 +258,7 @@ pub(crate) fn fast_ipc_call_to(
                     #[cfg(feature = "ipc-census")]
                     {
                         let (t, r, w, g, e, ns, w0) = fast_call_stats::read();
-                        azos_drv_sys::kprintln!(
+                        azos_records::kprintln!(
                             "[FASTCALL-NOSLOT] tid={} srv={} turns={} ready={} waiting={} waiting_turn0={} gone={} exhausted={} no_slot={}",
                             caller_tid, server_tid, t, r, w, w0, g, e, ns);
                     }
@@ -334,7 +334,7 @@ pub(crate) fn fast_ipc_call_wait(
     // of ticks, but eight `task_block` calls that return
     // without ever descheduling can.
     #[cfg(feature = "ipc-census")]
-    let t0 = azos_drv_sys::timebase::now();
+    let t0 = azos_time::now();
     for _turn in 0..MAX_SPURIOUS_WAKES {
         fc_stat!(TURNS);
         ipc_trace!("[IPC] CALL  tid={} handle={:#x} blocking (turn {})",
@@ -456,8 +456,8 @@ pub(crate) fn fast_ipc_call_wait(
             // counters stay at zero.
             let (_rdy, _blk, _run, _pc, ready_unq, blk_q, _rsn) =
                 azos_sched::task_census();
-            let dt = azos_drv_sys::timebase::now().wrapping_sub(t0);
-            azos_drv_sys::kprintln!(
+            let dt = azos_time::now().wrapping_sub(t0);
+            azos_records::kprintln!(
                 "[FASTCALL-FAIL] canary={:#x} tid={} THIS_CALL wait={} ready={} ticks={} | slots_mine={} orphans={} live={} | WAKE-DELTA disp={} stamp={} mism={} absent={} enqref={} late={} | UNSWITCHED-blocked q={} self={} (ok q={} self={}) | BLOCK skipped={} slept={} | LOST ready_unq={} blocked_queued={} | TOTAL turns={} ready={} waiting={} w0={} gone={} exh={} noslot={}",
                 azos_sched::unswitched::CANARY,
                 caller_tid, c_wait, c_ready, dt, mine, mine_replied, ns_slots,

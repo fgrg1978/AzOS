@@ -12,7 +12,7 @@
 //!   per-iter timing would dominate the measurement.
 
 use crate::{BenchResult, report, best_of};
-use azos_drv_sys::wcet::read_cycles;
+use azos_wcet::read_cycles;
 use azos_ipc::{kpipe, port};
 
 /// Pipe write+read round-trip on the same pipe.  Per iter: 1 byte

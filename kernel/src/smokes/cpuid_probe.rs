@@ -12,7 +12,7 @@
 //! The iteration and reporting counts are instrument settings of a probe no
 //! product build compiles, not tunables, so they are not Kconfig symbols.
 
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// Boot-hart reads of `current_cpu_id()` + `current_user_pt()` at the old
 /// position (about 60 instructions each: 12 M under `-icount`).
@@ -28,7 +28,7 @@ fn ticks_per_second() -> u64 {
     #[cfg(target_arch = "aarch64")]
     return azos_arch::cpu::timer_freq_hw();
     #[cfg(not(target_arch = "aarch64"))]
-    return azos_drv_sys::timebase::TIMER_FREQ;
+    return azos_time::TIMER_FREQ;
 }
 
 fn print_totals(tag: &str) {
@@ -70,7 +70,7 @@ fn report_task(num_cpus: usize) {
     #[cfg(feature = "cpuid-probe-canary")]
     let mut forked = false;
     for n in 1..=REPORTS {
-        let dl = azos_drv_sys::timebase::now() + hz;
+        let dl = azos_time::now() + hz;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
         // A user task is current on another hart only part of the time: try
         // a burst of attempts per second until one lands.

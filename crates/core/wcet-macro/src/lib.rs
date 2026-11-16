@@ -22,10 +22,10 @@
 //!
 //! ```rust,ignore
 //! pub fn motor_pid_step(motor: &mut Motor, dt: u32) -> i16 {
-//!     let __wcet_start = ::azos_drv_sys::wcet::wcet_begin();
-//!     let __wcet_point = ::azos_drv_sys::wcet::POINT_MOTOR_PID_STEP;
+//!     let __wcet_start = ::azos_wcet::wcet_begin();
+//!     let __wcet_point = ::azos_wcet::POINT_MOTOR_PID_STEP;
 //!     let __wcet_result = (|| -> i16 { /* original body */ })();
-//!     ::azos_drv_sys::wcet::wcet_end(__wcet_point, __wcet_start);
+//!     ::azos_wcet::wcet_end(__wcet_point, __wcet_start);
 //!     __wcet_result
 //! }
 //! ```
@@ -39,7 +39,7 @@
 //! const to let the build script discover annotations. In practice, such
 //! constants live in compiled IR, not in `.rs` source text; a build script
 //! (host-only, runs before the crate compiles) cannot read compiled IR.
-//! Therefore `crates/drivers/sys/build.rs` scans the source text directly for
+//! Therefore `tools/build/wcet_points.py` scans the source text directly for
 //! `#[wcet(` patterns — no side-channel constant is needed or emitted.
 #![forbid(unsafe_code)]
 
@@ -106,7 +106,7 @@ impl Parse for WcetArg {
 
 /// `#[wcet(N_us)]` — wrap a function with WCET begin/end instrumentation.
 ///
-/// Emits a side-channel `__WCET_DECL_<name>` const so `crates/drivers/sys/build.rs`
+/// Emits a side-channel `__WCET_DECL_<name>` const so `tools/build/wcet_points.py`
 /// can discover all annotated functions and assign stable point IDs.
 #[proc_macro_attribute]
 pub fn wcet(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -155,27 +155,27 @@ pub fn wcet(attr: TokenStream, item: TokenStream) -> TokenStream {
     // `#[path = ...]` for property-based testing).  Host targets are macos
     // / linux; kernel targets are baremetal (`target_os = "none"`), so the
     // gate cleanly partitions the two cases.  On host the closure body
-    // runs unmeasured — the absolute path `::azos_drv_sys::wcet::*`
+    // runs unmeasured — the absolute path `::azos_wcet::*`
     // would otherwise fail to resolve in the host-compiled crate.
     let expanded = quote! {
         // Preserve all original attributes (e.g. #[inline(always)], #[cfg(...)]).
         #(#attrs)*
         #vis #sig {
             // Calls the feature-gated per-function wrappers. With
-            // `azos_drv_sys/wcet` OFF (default) these are no-ops the
+            // `azos_wcet/wcet` OFF (default) these are no-ops the
             // optimiser strips; the per-function WCET CI gate was rejected
             // (KILL2 — QEMU TCG rdcycle confound). Enable on real hardware.
             #[cfg(target_os = "none")]
-            let __wcet_start: u64 = ::azos_drv_sys::wcet::wcet_begin_fn();
+            let __wcet_start: u64 = ::azos_wcet::wcet_begin_fn();
             #[cfg(target_os = "none")]
-            let __wcet_point: u8 = ::azos_drv_sys::wcet::#point_const_name;
+            let __wcet_point: u8 = ::azos_wcet::#point_const_name;
             let __wcet_result = (|| -> #closure_ret { #body })();
             #[cfg(target_os = "none")]
-            ::azos_drv_sys::wcet::wcet_end_fn(__wcet_point, __wcet_start);
+            ::azos_wcet::wcet_end_fn(__wcet_point, __wcet_start);
             __wcet_result
         }
 
-        // Side-channel marker — discovered by crates/drivers/sys/build.rs
+        // Side-channel marker — indexed by tools/build/wcet_points.py
         // to enumerate annotated functions and assign stable point IDs.
         // Format: (fn_name_str, budget_us_u32).  Pure data — works on any
         // target, including host.

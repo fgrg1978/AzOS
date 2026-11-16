@@ -63,7 +63,7 @@ pub(crate) fn txn_arm(sp: usize, pc: usize) {
     }
     if TXN_RESTART_PENDING.swap(false, Ordering::Acquire) {
         let aborts = TXN_ABORTS.load(Ordering::Relaxed);
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[TXN] control task restarted at its entry after a rolled-back fault ({} so far)", aborts);
         let admitted = azos_actuation::logger::log_safety_violation_admitted(
             azos_actuation::logger::SAFETY_TXN_ROLLBACK, 0, aborts);

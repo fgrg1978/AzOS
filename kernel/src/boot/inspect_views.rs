@@ -482,11 +482,11 @@ pub(crate) fn install_views() {
             continue;
         }
         let Some(pages) = (0..=VIEW_PAGES_MAX.trailing_zeros()).map(|s| 1usize << s).find(|&p| fits(topo, v, p)) else {
-            azos_drv_sys::kwarn!("[INSPECT] the {} view does not fit {} pages: not published", v.target(), VIEW_PAGES_MAX);
+            azos_records::kwarn!("[INSPECT] the {} view does not fit {} pages: not published", v.target(), VIEW_PAGES_MAX);
             continue;
         };
         let Some((obj, phys)) = memobj::memobj_create_kernel(pages, &MemSpec::contig(MemPerms::ReadOnly, false)) else {
-            azos_drv_sys::kwarn!("[INSPECT] no memory object for the {} view: not published", v.target());
+            azos_records::kwarn!("[INSPECT] no memory object for the {} view: not published", v.target());
             continue;
         };
         let base = azos_mm::addr::phys_to_virt(phys) as *const u8;
@@ -499,17 +499,17 @@ pub(crate) fn install_views() {
         if w.rebuild(|b| build_view(b, topo, v, &mut ids)).is_err()
             || azos_inspect::Reader::open(region, Class::Public).is_err()
         {
-            azos_drv_sys::kwarn!("[INSPECT] the {} view does not build: not published", v.target());
+            azos_records::kwarn!("[INSPECT] the {} view does not build: not published", v.target());
             continue;
         }
         all.0[v as usize] = Some((w, ids));
         azos_ipc::inspect_region::publish_view(v, obj);
         let (nodes, _, words, _) = w.usage();
-        azos_drv_sys::kprintln!("[INSPECT] view {} published: {} KiB, {} nodes, {} value words",
+        azos_records::kprintln!("[INSPECT] view {} published: {} KiB, {} nodes, {} value words",
             v.target(), pages * azos_arch::PAGE_SIZE / 1024, nodes, words);
     }
     let made = all.0.iter().flatten().count();
-    azos_drv_sys::kprintln!("[INSPECT] views: {} of {} declared published", made, wanted);
+    azos_records::kprintln!("[INSPECT] views: {} of {} declared published", made, wanted);
     if made == 0 {
         return;
     }

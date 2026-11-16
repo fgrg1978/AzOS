@@ -41,7 +41,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use azos_drv_api::block::DeviceWait;
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_sync::kmutex::Mutex;
 use azos_usb::class::msc::{look, state_code, Fail, IoStatus, Look, Msc, State, Take};
 use azos_usb::class::{UsbClass, UsbDevice as _};
@@ -68,7 +68,7 @@ pub fn enable_sleep(kick: fn()) {
 }
 
 fn ns_to_ticks(ns: u64) -> u64 {
-    let f = azos_drv_sys::timebase::TIMER_FREQ;
+    let f = azos_time::TIMER_FREQ;
     (ns / 1_000_000_000).saturating_mul(f).saturating_add((ns % 1_000_000_000) * f / 1_000_000_000)
 }
 

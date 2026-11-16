@@ -6,10 +6,10 @@
 //! mmap path, PMP region updates as those primitives stabilise.
 
 use crate::{BenchResult, report, best_of};
-use azos_drv_sys::wcet::read_cycles;
+use azos_wcet::read_cycles;
 use azos_mm::kheap;
 
-/// `azos_drv_sys::timebase::now()` — bare mtime read.  This is the timing-resolution
+/// `azos_time::now()` — bare mtime read.  This is the timing-resolution
 /// floor: every bench above this is measuring genuine compute.
 pub fn bench_get_time(iters: u64) -> BenchResult {
     let start = read_cycles();
@@ -18,7 +18,7 @@ pub fn bench_get_time(iters: u64) -> BenchResult {
         // eliding the call entirely.  Since timebase::now has side
         // effects (CSR read), the optimiser usually keeps it, but be
         // defensive with the volatile compiler_fence pattern.
-        let t = azos_drv_sys::timebase::now();
+        let t = azos_time::now();
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         let _ = core::hint::black_box(t);
     }

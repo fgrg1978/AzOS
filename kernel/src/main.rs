@@ -109,7 +109,7 @@ use entry::riscv64::{irq::*, trap::*};
 
 use core::arch::global_asm;
 use core::sync::atomic::Ordering;
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 // NOT `#[cfg]`'d, unlike its three ex-neighbours above: `create_sys_wdt_task`
 // is shared by both `kernel_main`s now, so this name has to resolve on both
 // targets. A `use` left inside the riscv64 group is the exact shape that
@@ -449,7 +449,7 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     // created before any secondary can record; the timestamps are the raw
     // counter, unscaled, at its rate. Nothing with KTRACE off.
     {
-        let ts_hz = azos_drv_sys::timebase::counter_freq();
+        let ts_hz = azos_time::counter_freq();
         // SAFETY: linker-script symbols; only their addresses are taken.
         let text = unsafe { (&_text_start as *const u8 as usize, &_text_end as *const u8 as usize) };
         azos_ipc::trace::init(num_cpus, ts_hz, text);
@@ -481,7 +481,7 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     // The idle-poll hook (`timebase::set_idle_poll_hook`): a deadline only the
     // timer interrupt observes is pending. Installed here, with the last of
     // the boot's hooks, because the seal below makes it read-only.
-    azos_drv_sys::timebase::set_idle_poll_hook(idle_poll_wanted);
+    azos_time::set_idle_poll_hook(idle_poll_wanted);
     // The saved-context path of CPU hotplug and the power-down idle states.
     boot_hooks::install_resume();
 
@@ -587,7 +587,7 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
         fn probe(_: usize) {
             kprintln!("[KSTACK] PROBE: recursing until the stack runs out");
             let r = deep(0);
-            azos_drv_sys::kerr!("[KSTACK] PROBE FAILED: the recursion returned {}", r);
+            azos_records::kerr!("[KSTACK] PROBE FAILED: the recursion returned {}", r);
         }
         azos_sched::task_create("kstack-probe", probe, 0, azos_sched::DEFAULT_PRIORITY);
     }
@@ -615,8 +615,8 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     #[cfg(target_arch = "riscv64")]
     if azos_irq::irqchip::is_aia() {
         kprintln!("[IRQ] AIA identity {} (uart) delivered {} time(s)",
-            azos_drv_sys::uart::console_irq(),
-            azos_irq::irqchip::delivered(azos_drv_sys::uart::console_irq()));
+            azos_console::uart::console_irq(),
+            azos_irq::irqchip::delivered(azos_console::uart::console_irq()));
     }
     // aarch64 twin: PL011 RX interrupts taken since `boot_hooks::console_irq` wired
     // the line (nonzero only when the console received input). The INTID
@@ -641,10 +641,10 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     // while a watchdog is armed. What only a timer interrupt observes — the
     // K-C25 reaper — asks for a bounded idle sleep through the idle-poll hook
     // (installed before the seal above) instead (`timebase::IDLE_POLL_US`).
-    match azos_drv_sys::timebase::idle_keepalive_us() {
+    match azos_time::idle_keepalive_us() {
         Some(us) => kprintln!("[WDT] idle keepalive on hart 0 every {} us (timeout {} ms / {})",
-            us, azos_drv_sys::wdt::armed_timeout_ms(),
-            azos_drv_sys::timer_arm::KEEPALIVES_PER_TIMEOUT),
+            us, azos_wdt::armed_timeout_ms(),
+            azos_time::timer_arm::KEEPALIVES_PER_TIMEOUT),
         None => kprintln!("[WDT] no watchdog armed: no idle keepalive"),
     }
 

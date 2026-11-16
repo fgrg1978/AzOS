@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // A StarFive VisionFive 2 device tree, trimmed to what the Board reads, WRITTEN
 // FROM THE FACTS THIS TREE'S OLD CONSTANTS CARRIED (crates/drivers/base
-// platform.rs, arch/riscv/src/irq/plic.rs and crates/drivers/sys/src/uart.rs,
+// platform.rs, arch/riscv/src/irq/plic.rs and crates/drivers/console/src/uart.rs,
 // each cited there to Linux's arch/riscv/boot/dts/starfive/jh7110.dtsi), not
 // copied from a board's DTB. The S7 monitor core (hart 0) has an M-mode PLIC
 // context only. To be confirmed against the DTB U-Boot hands the kernel.

@@ -330,13 +330,13 @@ static TELEM_PACKETS_SENT: AtomicU32 = AtomicU32::new(0);
 pub fn telem_start(port: u16) {
     TELEM_PORT.store(port as u32, Ordering::Relaxed);
     TELEM_ACTIVE.store(true, Ordering::Release);
-    azos_drv_sys::kprintln!("[TELEM] Started on UDP port {}", port);
+    azos_records::kprintln!("[TELEM] Started on UDP port {}", port);
 }
 
 /// Stop telemetry transmission.
 pub fn telem_stop() {
     TELEM_ACTIVE.store(false, Ordering::Release);
-    azos_drv_sys::kprintln!("[TELEM] Stopped");
+    azos_records::kprintln!("[TELEM] Stopped");
 }
 
 /// Check if telemetry is active.
@@ -364,6 +364,6 @@ pub fn telem_info() {
     let active = TELEM_ACTIVE.load(Ordering::Acquire);
     let port = TELEM_PORT.load(Ordering::Relaxed);
     let sent = TELEM_PACKETS_SENT.load(Ordering::Relaxed);
-    azos_drv_sys::kconsoleln!("[TELEM] Active: {}  Port: {}  Packets sent: {}",
+    azos_records::kconsoleln!("[TELEM] Active: {}  Port: {}  Packets sent: {}",
         active, port, sent);
 }

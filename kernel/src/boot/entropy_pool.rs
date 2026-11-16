@@ -90,7 +90,7 @@ pub fn pool_next_seed_record() -> Option<[u8; SEED_FILE_BYTES]> {
 /// read) and the caller's TID as `detail`. Runs on the refused caller's syscall, like
 /// the ring-3 e-stop's durable record (`safety-core`'s `actuation.rs`).
 pub fn record_ring3_unseeded_refusal(tid: u32) {
-    azos_drv_sys::kwarn!(
+    azos_records::kwarn!(
         "[ENTROPY] REFUSED: ring-3 read tid={} — pool unseeded; no entropy \
          source fed it this boot", tid);
     let _ = azos_actuation::logger::log_safety_violation_durable(

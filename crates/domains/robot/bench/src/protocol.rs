@@ -8,7 +8,7 @@
 //! runtime distribution against.
 
 use azos_bench::{BenchResult, report, best_of};
-use azos_drv_sys::wcet::read_cycles;
+use azos_wcet::read_cycles;
 use azos_behavior::companion_protocol as bp;
 
 /// CRC-8/MAXIM (poly 0x31) over a 64-byte sensor payload.  Pure bit-twiddle

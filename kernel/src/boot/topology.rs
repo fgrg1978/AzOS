@@ -39,7 +39,7 @@ use crate::*;
 /// callers do not return past this on an error path.
 pub(crate) fn install_topology(num_cpus: usize) {
     use azos_topology::signed::{SourceAction, SourcePolicy};
-    let t0 = azos_drv_sys::timebase::now();
+    let t0 = azos_time::now();
     let policy = SourcePolicy::KCONFIG;
     let action = if policy == SourcePolicy::Builtin {
         SourceAction::Builtin
@@ -61,7 +61,7 @@ pub(crate) fn install_topology(num_cpus: usize) {
     }
     // The cost of the whole choice, file reads and verification included:
     // under `-icount shift=0` a nanosecond is one instruction.
-    let ticks = azos_drv_sys::timebase::now().wrapping_sub(t0);
+    let ticks = azos_time::now().wrapping_sub(t0);
     kprintln!(
         "[TOPO] Topology installed: {} classes, {} tasks, from the {} in {} ticks ({} ns)",
         azos_topology::get().map(|t| t.classes_len()).unwrap_or(0),
@@ -131,7 +131,7 @@ fn install_builtin(num_cpus: usize) {
             record_lease_refusal(a);
             record_isolated_without_cpu(a, num_cpus);
         }
-        azos_drv_sys::kerr!("[TOPO] Topology install FAILED: {:?} — halting", e);
+        azos_records::kerr!("[TOPO] Topology install FAILED: {:?} — halting", e);
         loop { azos_arch::ARCH.wait_for_interrupt(); }
     }
 }
@@ -145,7 +145,7 @@ fn record_neverallow(e: &azos_topology::AdmissionError) {
     if let Some(rc) = azos_topology::boot_admission::neverallow_receipt(e) {
         rc.record();
     }
-    azos_drv_sys::kerr!("[TOPO] neverallow rule {} ({}) refuses row {}, grant {}: {}",
+    azos_records::kerr!("[TOPO] neverallow rule {} ({}) refuses row {}, grant {}: {}",
         r.rule, r.rule().id, r.row, r.grant, r.rule().text);
 }
 
@@ -155,7 +155,7 @@ fn record_neverallow(e: &azos_topology::AdmissionError) {
 fn record_lease_refusal(e: &azos_topology::AdmissionError) {
     let Some(rc) = azos_topology::boot_admission::lease_receipt(e) else { return };
     rc.record();
-    azos_drv_sys::kerr!("[TOPO] a device row's effect lease is refused: {:?}", e);
+    azos_records::kerr!("[TOPO] a device row's effect lease is refused: {:?}", e);
 }
 
 /// A topology refused because a row with `isolated = true` names no CPU
@@ -171,14 +171,14 @@ fn record_isolated_without_cpu(e: &azos_topology::AdmissionError, num_cpus: usiz
     if let Some(rc) = azos_topology::boot_admission::isolated_without_cpu_receipt(e, num_cpus) {
         rc.record();
     }
-    azos_drv_sys::kerr!("[TOPO] row {} has isolated = true and no cpu_mask: an isolated row must name its CPU", task);
+    azos_records::kerr!("[TOPO] row {} has isolated = true and no cpu_mask: an isolated row must name its CPU", task);
 }
 
 /// Halt the boot hart with no topology installed: nothing the topology admits
 /// (no ring-3 row, no kernel task it places) has been created, and nothing is
 /// ever created. The `SAFETY_TOPO_SOURCE` record was written before this.
 fn halt_without_topology() -> ! {
-    azos_drv_sys::kerr!("[TOPO] HALTED: no capability topology installed — the boot stops here");
+    azos_records::kerr!("[TOPO] HALTED: no capability topology installed — the boot stops here");
     loop { azos_arch::ARCH.wait_for_interrupt(); }
 }
 
@@ -244,12 +244,12 @@ fn signed_source(
     num_cpus: usize,
 ) -> azos_topology::signed::SourceAction {
     use azos_topology::signed::{decide, SourceAction};
-    let t0 = azos_drv_sys::timebase::now();
+    let t0 = azos_time::now();
     let device = super::config_auth::read_device_record();
     let floor = read_topo_floor();
     let ctx = azos_topology::signed::DeviceContext::kconfig(device.map(|r| r.device_id), floor);
     let (candidate, caps_len, sched_len, counter) = signed_candidate(num_cpus, &ctx);
-    let ticks = azos_drv_sys::timebase::now().wrapping_sub(t0);
+    let ticks = azos_time::now().wrapping_sub(t0);
     let ns = ticks_to_ns(ticks);
     // A set that is judged by a floor nothing could read.
     if !matches!(candidate, azos_topology::signed::Candidate::Absent)
@@ -279,22 +279,22 @@ fn signed_source(
         }
         SourceAction::Builtin => {}
         SourceAction::FallbackMissing => {
-            azos_drv_sys::kwarn!("[TOPO] WARNING: no signed topology on the volume (CAPS.TOM/SCHED.TOM and \
+            azos_records::kwarn!("[TOPO] WARNING: no signed topology on the volume (CAPS.TOM/SCHED.TOM and \
                        their .SIG) — the built-in topology is installed ({} ticks, {} ns)", ticks, ns);
             record(azos_actuation::logger::TOPO_ACTION_FALLBACK_MISSING, 0);
         }
         SourceAction::FallbackInvalid(r) => {
-            azos_drv_sys::kerr!("[TOPO] REFUSED: the signed topology on the volume: {:?} — the built-in \
+            azos_records::kerr!("[TOPO] REFUSED: the signed topology on the volume: {:?} — the built-in \
                        topology is installed ({} ticks, {} ns){}", r, ticks, ns, tail_note(&r));
             record(azos_actuation::logger::TOPO_ACTION_FALLBACK_INVALID, r.code());
         }
         SourceAction::HaltMissing => {
-            azos_drv_sys::kerr!("[TOPO] REFUSED: no signed topology on the volume and \
+            azos_records::kerr!("[TOPO] REFUSED: no signed topology on the volume and \
                        TOPOLOGY_SOURCE_SIGNED_REQUIRED ({} ticks)", ticks);
             record(azos_actuation::logger::TOPO_ACTION_HALT_MISSING, 0);
         }
         SourceAction::HaltInvalid(r) => {
-            azos_drv_sys::kerr!("[TOPO] REFUSED: the signed topology on the volume: {:?} — the policy \
+            azos_records::kerr!("[TOPO] REFUSED: the signed topology on the volume: {:?} — the policy \
                        halts ({} ticks){}", r, ticks, tail_note(&r));
             record(azos_actuation::logger::TOPO_ACTION_HALT_INVALID, r.code());
         }
@@ -315,7 +315,7 @@ fn tail_note(r: &azos_topology::signed::SignedRefusal) -> alloc::string::String 
 
 /// Timebase ticks to nanoseconds (`TIMER_FREQ` is per board).
 fn ticks_to_ns(ticks: u64) -> u64 {
-    (ticks as u128 * 1_000_000_000 / (azos_drv_sys::timebase::TIMER_FREQ as u128).max(1)) as u64
+    (ticks as u128 * 1_000_000_000 / (azos_time::TIMER_FREQ as u128).max(1)) as u64
 }
 
 /// The durable `SAFETY_TOPO_SOURCE` record. The flight recorder is armed in
@@ -329,9 +329,9 @@ fn record(action: u8, detail: u32) {
         // No recorder at all (a boot without a FAT volume, where every file
         // is "missing" by construction): a warning, not an error, so a
         // diskless boot does not print an error line on every boot.
-        Err(_) if !azos_actuation::logger::logger_active() => azos_drv_sys::kwarn!(
+        Err(_) if !azos_actuation::logger::logger_active() => azos_records::kwarn!(
             "[TOPO] SAFETY_TOPO_SOURCE action {} not recorded: no flight recorder (no volume)", action),
-        Err(_) => azos_drv_sys::kerr!("[TOPO] SAFETY_TOPO_SOURCE action {} NOT recorded: the flight recorder \
+        Err(_) => azos_records::kerr!("[TOPO] SAFETY_TOPO_SOURCE action {} NOT recorded: the flight recorder \
                              is unavailable — this line is the only record", action),
     }
 }
@@ -360,7 +360,7 @@ const FLOOR_UNREADABLE: u64 = 2;
 /// is diagnosable.
 fn floor_unreadable() {
     let why = crate::reserved_tail::verdict();
-    azos_drv_sys::kwarn!("[TOPO] WARNING: topology counter floor unreadable (reserved tail: {:?}); \
+    azos_records::kwarn!("[TOPO] WARNING: topology counter floor unreadable (reserved tail: {:?}); \
                the floor is 0 for this boot: an older signed topology is accepted", why);
     azos_decision::record(
         azos_decision::Rule::Durability, azos_decision::Verdict::Refuse,
@@ -384,7 +384,7 @@ fn raise_topo_floor(old: u64, new: u64) {
         Durability::Durable => kprintln!("[TOPO] topology counter floor raised {} -> {}", old, new),
         Durability::Unconfirmed => super::config_auth::floor_unconfirmed(
             super::config_auth::FLOOR_RECORD_TOPOLOGY, "[TOPO] topology", old, new),
-        Durability::Failed => azos_drv_sys::kwarn!("[TOPO] WARNING: topology counter floor NOT raised ({} -> {}): \
+        Durability::Failed => azos_records::kwarn!("[TOPO] WARNING: topology counter floor NOT raised ({} -> {}): \
                    the reserved tail write failed; an older signed topology stays acceptable", old, new),
     }
 }
@@ -498,7 +498,7 @@ fn signed_candidate(
             Candidate::Refused(SignedRefusal::Admission(e))
         }
         Err(TryInitError::AlreadyInit) => {
-            azos_drv_sys::kerr!("[TOPO] Topology install FAILED: the slot was already taken — halting");
+            azos_records::kerr!("[TOPO] Topology install FAILED: the slot was already taken — halting");
             loop { azos_arch::ARCH.wait_for_interrupt(); }
         }
     };
@@ -776,7 +776,7 @@ pub(crate) fn late_core_class_check(num_cpus: usize) {
 
 /// A refusal of the topology that will run: the board stops here.
 fn halt_refused(what: core::fmt::Arguments<'_>) -> ! {
-    azos_drv_sys::kerr!("{} — halting", what);
+    azos_records::kerr!("{} — halting", what);
     loop { azos_arch::ARCH.wait_for_interrupt(); }
 }
 

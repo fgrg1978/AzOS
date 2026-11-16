@@ -418,7 +418,7 @@ pub extern "C" fn aarch64_secondary_stage1() {
     };
     let why = why.or_else(|| (pie_on && !pie::active_this_cpu()).then_some("TCR2_EL1.PIE / PIR_EL1 did not take"));
     if let Some(why) = why {
-        azos_drv_sys::kerr!("[SMP] FAILED: a CPU cannot follow the boot CPU's stage-1 controls ({}); halting it", why);
+        azos_records::kerr!("[SMP] FAILED: a CPU cannot follow the boot CPU's stage-1 controls ({}); halting it", why);
         loop {
             // SAFETY: parks this CPU.
             unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };

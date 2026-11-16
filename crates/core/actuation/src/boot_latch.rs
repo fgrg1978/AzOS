@@ -4,7 +4,7 @@
 //! `logger_init`; it calls `apply` before `logger_init` and `record` after.
 
 use crate::logger::{BootLatch, BootReplay};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// Report the replayed latch, activate the e-stop if it latches, seed the
 /// operator-release nonce floor and the pinned release key, and seed the serial the new session's
@@ -20,9 +20,9 @@ pub fn apply(replay: BootReplay) {
         BootLatch::Released =>
             kprintln!("[SAFETY] the last session ended released — booting released"),
         BootLatch::Armed(action) =>
-            azos_drv_sys::kwarn!("[SAFETY] ESTOP restored: the last session ended latched (action {})", action),
+            azos_records::kwarn!("[SAFETY] ESTOP restored: the last session ended latched (action {})", action),
         BootLatch::Unreadable =>
-            azos_drv_sys::kwarn!("[SAFETY] ESTOP restored: the flight recorder could not be read — failing safe"),
+            azos_records::kwarn!("[SAFETY] ESTOP restored: the flight recorder could not be read — failing safe"),
     }
     // A number read back, not just a claim: the gate row for "boot 2 resumes
     // the previous session's serial, not 0" greps this line, and the

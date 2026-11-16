@@ -30,7 +30,7 @@ const NO_CAP: i32 = i32::MAX;
 /// How long a published verdict holds: two enforcer periods. Past it the
 /// enforcer has stalled, and what it guards is stopped.
 fn fresh_ticks() -> u64 {
-    2 * PERIOD_MS as u64 * azos_drv_sys::timebase::freq() / 1000
+    2 * PERIOD_MS as u64 * azos_time::freq() / 1000
 }
 
 /// The safety layer's latest cap on a wheel's command, in percent: 0 stops,
@@ -115,7 +115,7 @@ fn tick(now: u64) {
 fn rc_verdict(now: u64) -> azos_behavior::rc_link::RcVerdict {
     use azos_behavior::rc_link::{rc_evaluate, RcPolicy};
     use azos_robot_drivers::rc;
-    const POLICY: RcPolicy = RcPolicy::from_limits(azos_drv_sys::timebase::TIMER_FREQ as u64);
+    const POLICY: RcPolicy = RcPolicy::from_limits(azos_time::TIMER_FREQ as u64);
     let verdict = rc_evaluate(&POLICY, rc::rc_frames_seen(), rc::rc_read(), rc::rc_last_update(), now);
     #[cfg(feature = "rc-failsafe-canary")]
     let verdict = match verdict {
@@ -133,7 +133,7 @@ fn rc_stop(src: azos_actuation::estop::Held, asserted: bool, detail: u32, what: 
     if src.stop(asserted, detail) == Some(true) {
         let _ = azos_behavior::logger::log_safety_violation_durable(
             azos_behavior::logger::SAFETY_ESTOP, src.action(), detail);
-        azos_drv_sys::kwarn!("[RC] {} — e-stop latched (SAFETY_ESTOP action {} detail {})", what, src.action(), detail);
+        azos_records::kwarn!("[RC] {} — e-stop latched (SAFETY_ESTOP action {} detail {})", what, src.action(), detail);
     }
 }
 
@@ -169,8 +169,8 @@ fn rc_sticks(now: u64, manual: &mut bool) -> Option<(i32, i32)> {
         _ => None,
     };
     match (*manual, sticks) {
-        (true, None) => azos_drv_sys::kwarn!("[RC] manual override off"),
-        (false, Some((l, r))) => azos_drv_sys::kwarn!("[RC] manual override on: sticks ask ({},{})", l, r),
+        (true, None) => azos_records::kwarn!("[RC] manual override off"),
+        (false, Some((l, r))) => azos_records::kwarn!("[RC] manual override on: sticks ask ({},{})", l, r),
         _ => {}
     }
     *manual = sticks.is_some();
@@ -184,12 +184,12 @@ fn rc_sticks(now: u64, manual: &mut bool) -> Option<(i32, i32)> {
 fn fence_tick(state: &SensorState) {
     #[cfg(not(feature = "fence-arm-canary"))]
     if let Some((lat, lon, radius)) = azos_behavior::safety::geofence_arm_home(state) {
-        azos_drv_sys::kprintln!("[GEOFENCE] armed at home fix ({},{}) udeg, radius {} m", lat, lon, radius);
+        azos_records::kprintln!("[GEOFENCE] armed at home fix ({},{}) udeg, radius {} m", lat, lon, radius);
     }
     if let Some(overshoot_m) = azos_behavior::safety::geofence_breach_latch(state) {
         let _ = azos_behavior::logger::log_safety_violation_durable(
             azos_behavior::logger::SAFETY_ESTOP, azos_behavior::safety::ESTOP_ACTION_GEOFENCE, overshoot_m);
-        azos_drv_sys::kwarn!("[SAFETY] geofence breach — motors stopped, envelope latched ({} m beyond the fence)",
+        azos_records::kwarn!("[SAFETY] geofence breach — motors stopped, envelope latched ({} m beyond the fence)",
                              overshoot_m);
     }
 }

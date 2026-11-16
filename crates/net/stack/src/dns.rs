@@ -248,7 +248,7 @@ fn runtime_entropy() -> u32 {
     if crate::net_random_fill(&mut pool) {
         return u32::from_le_bytes(pool);
     }
-    let cycles = azos_drv_sys::wcet::read_cycles();
+    let cycles = azos_wcet::read_cycles();
     let mtime  = azos_time::now();
     let seq    = DNS_TX_SEQ.fetch_add(1, Ordering::Relaxed);
 

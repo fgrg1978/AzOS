@@ -10,7 +10,7 @@
 //! at most for the tick already programmed.
 
 use azos_abi::time::ns_to_ticks_ceil;
-use azos_drv_sys::timebase::{now as get_time, TIMER_FREQ};
+use azos_time::{now as get_time, TIMER_FREQ};
 
 /// Block until the counter reaches `deadline`. A wake before it, stamped for
 /// another reason, blocks again.

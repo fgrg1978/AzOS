@@ -13,7 +13,7 @@
 pub(crate) fn ina219_host_task(_: usize) {
     use crate::kprintln;
     use azos_drv_sensor::ina219::kernel_host::{KernelHost, SAMPLE_PERIOD_TICKS};
-    use azos_drv_sys::timebase::now;
+    use azos_time::now;
     let tid = azos_sched::current_task_tid();
     let mut host = KernelHost::new();
     // The chip-logic source this host runs (`tools/lint/chip_source_check.py`).

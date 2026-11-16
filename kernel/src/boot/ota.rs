@@ -29,7 +29,7 @@ pub(crate) fn install_boot_set() {
         }
         BootSetOutcome::Refused { slot, why } => {
             BOOT_SET_REFUSED.store(true, core::sync::atomic::Ordering::Release);
-            azos_drv_sys::kerr!("[OTA] REFUSED: slot {} records a signed system set and the volume does not \
+            azos_records::kerr!("[OTA] REFUSED: slot {} records a signed system set and the volume does not \
                        hold it ({:?}): the root files are not this kernel's -- boot will not be confirmed",
                 azos_ota::ota_slot_char(slot), why);
         }
@@ -44,10 +44,10 @@ fn load_key_set() {
     kprintln!("[KEYS] update key set: {} record(s) applied, key epoch floor {}, {} verifying key(s)",
         s.applied, s.floor, s.verifying);
     if let Some((at, why)) = s.stopped {
-        azos_drv_sys::kwarn!("[KEYS] the record chain stops at byte {}: {:?}", at, why);
+        azos_records::kwarn!("[KEYS] the record chain stops at byte {}: {:?}", at, why);
     }
     if s.cut {
-        azos_drv_sys::kwarn!("[KEYS] the record chain is shorter than BOOTMETA remembers: no record is applied until it is restored");
+        azos_records::kwarn!("[KEYS] the record chain is shorter than BOOTMETA remembers: no record is applied until it is restored");
     }
     // arch-only: microcode is loaded on x86_64 alone.
     #[cfg(target_arch = "x86_64")]
@@ -71,7 +71,7 @@ pub(crate) fn note_loader_slot(read: impl FnOnce(&mut [u8]) -> Option<usize>) {
 /// `ota_mark_boot_good` (sys-wdt, after `OTA_BOOT_GOOD_DELAY_S`), which also
 /// clears the in-memory copy.
 fn boot_count_loaded(v: &azos_ota::BootValidation) {
-    azos_drv_sys::wdt::crash_counter_set(v.prior_unconfirmed);
+    azos_wdt::crash_counter_set(v.prior_unconfirmed);
     // The staged packages' trial is judged by the same counter, when the
     // topology is installed (`pkg_boot`).
     #[cfg(feature = "pkg-boot-apply")]
@@ -99,7 +99,7 @@ fn boot_count_loaded(v: &azos_ota::BootValidation) {
     // mismatch means a runtime `max_attempts` other than the default.
     let exhausted = azos_ota::ota_boot_exhausted(&v.meta, v.max_attempts);
     if reason.should_enter() != exhausted {
-        azos_drv_sys::kwarn!("[RECOVERY] WARNING: recovery decision {:?} disagrees with the OTA FSM \
+        azos_records::kwarn!("[RECOVERY] WARNING: recovery decision {:?} disagrees with the OTA FSM \
                    ({:?}, max {}); entering safe mode on either",
                   reason, v.outcome, v.max_attempts);
     }
@@ -113,7 +113,7 @@ fn boot_count_loaded(v: &azos_ota::BootValidation) {
         // unless an OTA install writes a new active slot. Console and OTA
         // stay alive. Nothing is energised yet at this point in boot.
         azos_actuation::estop::safe_mode_enter();
-        azos_drv_sys::kwarn!("[RECOVERY] armed: {:?} ({:?}, slot {} boot_count={}) -- SAFE MODE: actuators \
+        azos_records::kwarn!("[RECOVERY] armed: {:?} ({:?}, slot {} boot_count={}) -- SAFE MODE: actuators \
                    held, no ring-3 program started, console and OTA alive, boot not confirmed; \
                    waiting for a good image",
                   reason, v.outcome, azos_ota::ota_slot_char(v.meta.active_slot),
@@ -196,7 +196,7 @@ pub(crate) fn boot_validate_and_verify_slots() {
                 azos_ota::ota_slot_char(active_slot),
                 boot_meta.slot_version(active_slot), slot_size);
         } else {
-            azos_drv_sys::kerr!("[OTA] ERROR: Slot {} CRC MISMATCH",
+            azos_records::kerr!("[OTA] ERROR: Slot {} CRC MISMATCH",
                 azos_ota::ota_slot_char(active_slot));
 
             // ── Retrospective recovery: steer the NEXT boot away ────
@@ -215,7 +215,7 @@ pub(crate) fn boot_validate_and_verify_slots() {
                 new_meta.active_slot = last_good;
                 azos_ota::ota_write_boot_meta(&new_meta);
                 azos_ota::ota_apply_meta(&new_meta);
-                azos_drv_sys::kerr!("[OTA] ERROR: switching NEXT boot to slot {} \
+                azos_records::kerr!("[OTA] ERROR: switching NEXT boot to slot {} \
                            (last_good, CRC verified) — slot {} keeps \
                            running for the rest of this boot but will \
                            not be selected again",
@@ -243,7 +243,7 @@ pub(crate) fn boot_validate_and_verify_slots() {
                 new_meta.active_slot = azos_ota::SLOT_R;
                 azos_ota::ota_write_boot_meta(&new_meta);
                 azos_ota::ota_apply_meta(&new_meta);
-                azos_drv_sys::kerr!("[OTA] ERROR: switching NEXT boot to slot R \
+                azos_records::kerr!("[OTA] ERROR: switching NEXT boot to slot R \
                            (recovery, CRC verified) — slot {} keeps \
                            running for the rest of this boot but will \
                            not be selected again",
@@ -265,7 +265,7 @@ pub(crate) fn boot_validate_and_verify_slots() {
                 } else {
                     "CRC also failed"
                 };
-                azos_drv_sys::kerr!("[OTA] ERROR: no verified replacement slot \
+                azos_records::kerr!("[OTA] ERROR: no verified replacement slot \
                            available (last_good={} {}, R unverified or \
                            empty) — continuing boot on unverified slot \
                            {}; fix via OTA update or manual reflash",
@@ -315,7 +315,7 @@ pub(crate) fn boot_validate_and_verify_slots() {
         boot_trust_reason = azos_ota::BootTrustReason::LoaderSlot;
     }
     if let Some(why) = floor_refusal {
-        azos_drv_sys::kerr!("[SECURE-BOOT] slot {} is signed but refused: {:?}", slot_char, why);
+        azos_records::kerr!("[SECURE-BOOT] slot {} is signed but refused: {:?}", slot_char, why);
     }
     kprintln!("[SECURE-BOOT] Slot {} signature: {} ({})",
         slot_char, boot_trust.as_str(), boot_trust_reason.as_str());
@@ -323,7 +323,7 @@ pub(crate) fn boot_validate_and_verify_slots() {
     #[cfg(feature = "secure-boot-enforced")]
     {
         if boot_trust != azos_ota::BootTrust::Verified {
-            azos_drv_sys::kerr!("[SECURE-BOOT] FATAL: slot {} rejected — {} — \
+            azos_records::kerr!("[SECURE-BOOT] FATAL: slot {} rejected — {} — \
                        secure-boot-enforced is compiled in, refusing to boot",
                 slot_char, boot_trust_reason.as_str());
 
@@ -348,22 +348,22 @@ pub(crate) fn boot_validate_and_verify_slots() {
             // volume this function just flushed.
             match azos_ota::secure_boot_steer_to_recovery(active_slot) {
                 azos_ota::RecoverySteer::Steered => {
-                    azos_drv_sys::kerr!("[SECURE-BOOT] slot R verified — steering the \
+                    azos_records::kerr!("[SECURE-BOOT] slot R verified — steering the \
                                next boot to the recovery slot and resetting");
-                    azos_drv_sys::uart::console_flush_for_reboot();
+                    azos_console::uart::console_flush_for_reboot();
                     azos_arch::ARCH.reboot();
                 }
                 azos_ota::RecoverySteer::AlreadyRecovery => {
-                    azos_drv_sys::kerr!("[SECURE-BOOT] already running the recovery \
+                    azos_records::kerr!("[SECURE-BOOT] already running the recovery \
                                slot — nothing left to fall back to, halting");
                 }
                 azos_ota::RecoverySteer::RecoveryUnverified(r) => {
-                    azos_drv_sys::kerr!("[SECURE-BOOT] recovery slot R unusable — {} \
+                    azos_records::kerr!("[SECURE-BOOT] recovery slot R unusable — {} \
                                — halting instead of resetting into it",
                         r.as_str());
                 }
                 azos_ota::RecoverySteer::SteerDidNotPersist => {
-                    azos_drv_sys::kerr!("[SECURE-BOOT] recovery steer did not persist \
+                    azos_records::kerr!("[SECURE-BOOT] recovery steer did not persist \
                                to BOOTMETA — halting instead of resetting \
                                into the same failure");
                 }
@@ -426,7 +426,7 @@ pub(crate) fn boot_validate_and_verify_slots() {
                                a rollback will not select them",
                         stored);
                 } else {
-                    azos_drv_sys::kerr!("[SECURE-BOOT] FAILED: unfit mask {:#04x} did not \
+                    azos_records::kerr!("[SECURE-BOOT] FAILED: unfit mask {:#04x} did not \
                                reach the volume (read back {:#04x})",
                         meta.bad_slots, stored);
                 }
@@ -436,7 +436,7 @@ pub(crate) fn boot_validate_and_verify_slots() {
     #[cfg(not(feature = "secure-boot-enforced"))]
     {
         if boot_trust != azos_ota::BootTrust::Verified {
-            azos_drv_sys::kwarn!("[SECURE-BOOT] WARNING: slot {} not verified — {} \
+            azos_records::kwarn!("[SECURE-BOOT] WARNING: slot {} not verified — {} \
                        (secure-boot-enforced not compiled in — booting anyway)",
                 slot_char, boot_trust_reason.as_str());
         }
@@ -464,7 +464,7 @@ pub(crate) fn install_ota_boot_good_hook() {
     // normally and crash-loop again. The count stays raised; an OTA install
     // is what clears it.
     if azos_actuation::estop::safe_mode_active() {
-        azos_drv_sys::kwarn!("[SAFE-MODE] boot-good mark withheld: sys-wdt will not confirm this boot \
+        azos_records::kwarn!("[SAFE-MODE] boot-good mark withheld: sys-wdt will not confirm this boot \
                    (BOOTMETA boot_count stays raised until an OTA install)");
         return;
     }

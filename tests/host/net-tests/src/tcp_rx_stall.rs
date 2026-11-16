@@ -44,7 +44,7 @@ const PSH: u8 = 0x08;
 const ACK: u8 = 0x10;
 
 const MSS: usize = 1460;
-const TICKS_PER_MS: u64 = azos_drv_sys::timebase::TIMER_FREQ / 1000;
+const TICKS_PER_MS: u64 = azos_time::TIMER_FREQ / 1000;
 
 const PERSIST_MIN_MS: u64 = 5_000;
 const PERSIST_MAX_MS: u64 = 60_000;

@@ -45,8 +45,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_records::kprintln;
+use azos_time::{now, TIMER_FREQ};
 use azos_energy::governor::{deadline_floor_opp, safety_floor_opp};
 use azos_energy::model::MAX_DOMAINS;
 use azos_energy::thermal::{Event, LEVEL_CAUTIOUS, LEVEL_SLOW, LOG_LEN};

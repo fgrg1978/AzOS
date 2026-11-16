@@ -116,7 +116,7 @@ fn k1_fsync_done(ticket: u64) -> Option<i32> {
         (DONE.load(SeqCst) >= ticket).then_some(0)
     };
     if r.is_some() {
-        let _ = T_POSTED.compare_exchange(0, azos_drv_sys::timebase::now(), SeqCst, SeqCst);
+        let _ = T_POSTED.compare_exchange(0, azos_time::now(), SeqCst, SeqCst);
     }
     r
 }
@@ -153,9 +153,9 @@ fn k1_probe(_: usize) {
             };
             (*r).sq_tail.store((N_WRITES + 1) as u32, SeqCst);
         }
-        T_SUBMIT0.store(azos_drv_sys::timebase::now(), SeqCst);
+        T_SUBMIT0.store(azos_time::now(), SeqCst);
         let n = ring::io_ring_submit(id);
-        T_SUBMIT1.store(azos_drv_sys::timebase::now(), SeqCst);
+        T_SUBMIT1.store(azos_time::now(), SeqCst);
         SUBMIT_N.store(n, SeqCst);
     }
     SUBMITTED.store(true, SeqCst);
@@ -223,7 +223,7 @@ fn round(prio: u32) -> Result<Round, &'static str> {
         }
         crate::ktest::wait("the fsync CQE was never posted", || cqes().1.is_some())
     })();
-    let per_us = (azos_drv_sys::timebase::TIMER_FREQ / 1_000_000).max(1);
+    let per_us = (azos_time::TIMER_FREQ / 1_000_000).max(1);
     let t0 = T_SUBMIT0.load(SeqCst);
     r.submit_ns = T_SUBMIT1.load(SeqCst).saturating_sub(t0) * 1000 / per_us;
     r.posted_ns = T_POSTED.load(SeqCst).saturating_sub(t0) * 1000 / per_us;

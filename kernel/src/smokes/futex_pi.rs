@@ -51,8 +51,8 @@ fn word() -> KvaWord {
 }
 
 fn sleep_ms(ms: u64) {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    let due = azos_drv_sys::timebase::now() + ms * per_ms;
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    let due = azos_time::now() + ms * per_ms;
     azos_sched::task_block(azos_sched::WaitReason::Timer(due));
 }
 
@@ -86,8 +86,8 @@ fn waiter(_: usize) {
     let Some(me) = azos_sched::classes::current() else { return };
     WAITER_SLOT.store(me, Ordering::Release);
     WAITER_TID.store(azos_sched::scheduler::current_task_tid(), Ordering::Release);
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    let deadline = azos_drv_sys::timebase::now() + azos_limits::KTEST_LATE_TIMEOUT_MS as u64 * per_ms;
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    let deadline = azos_time::now() + azos_limits::KTEST_LATE_TIMEOUT_MS as u64 * per_ms;
     let rc = pi_call_key(KEY, &word(), Names::KernelTid, PiCmd::Lock { deadline: Some(deadline) });
     WAITER_SAW.store(WORD.load(Ordering::Acquire), Ordering::Release);
     WAITER_LOCK_RC.store(rc, Ordering::Release);
@@ -227,8 +227,8 @@ fn exit_waiter(_: usize) {
     let Some(me) = azos_sched::classes::current() else { return };
     EXIT_WAITER_SLOT.store(me, Ordering::Release);
     EXIT_WAITER_TID.store(azos_sched::scheduler::current_task_tid(), Ordering::Release);
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    let deadline = azos_drv_sys::timebase::now() + 10_000 * per_ms;
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    let deadline = azos_time::now() + 10_000 * per_ms;
     let rc = pi_call_key(EXIT_KEY, &exit_word(), Names::KernelTid, PiCmd::Lock { deadline: Some(deadline) });
     EXIT_SAW.store(EXIT_WORD.load(Ordering::Acquire), Ordering::Release);
     EXIT_LOCK_RC.store(rc, Ordering::Release);
@@ -355,8 +355,8 @@ fn rq_waiter(i: usize) {
     if let Some(slot) = azos_sched::classes::current() {
         RQ_SLOT[i].store(slot, Ordering::Release);
     }
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
-    let deadline = azos_drv_sys::timebase::now() + 10_000 * per_ms;
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
+    let deadline = azos_time::now() + 10_000 * per_ms;
     let look = || Some((RQ_COND_KEY, RQ_COND.load(Ordering::Acquire)));
     let rc = azos_sched::futex::wait_requeue_pi(&look, &|| false, RQ_MUTEX_KEY, 0, Some(deadline), &KvaWord(&RQ_MUTEX), Names::KernelTid);
     RQ_RC[i].store(rc, Ordering::Release);

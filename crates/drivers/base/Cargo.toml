@@ -7,6 +7,12 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
+# Host canaries (tests/host/drivers-tests, which pulls kit_irq.rs): `MsiIrq`
+# claims its vector while masked; its notify wakes no sleeper.
+kit-irq-claims-masked-canary = []
+kit-irq-notify-no-wake-canary = []
+# Kconfig BOARD_QEMU (the kernel's `qemu`): `ON_QEMU`.
+qemu = []
 # Canaries of `instances.rs` (built by tests/host/drivers-tests): a freed
 # instance number goes to another device; an unregistration does not wait for
 # the ops in flight.
@@ -25,5 +31,7 @@ azos_arch    = { workspace = true }
 azos_sync    = { workspace = true }
 azos_limits  = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }
 azos_drv_api = { workspace = true }
+azos_drvkit  = { workspace = true }
+azos_time    = { workspace = true }
 azos_devif   = { workspace = true }
 azos_rings   = { workspace = true }

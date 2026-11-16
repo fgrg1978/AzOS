@@ -17,7 +17,7 @@ fn commander_exit_stop(tid: u32) {
         let detail = estop::commander_lost_detail(tid, taken);
         let _ = logger::log_safety_violation_durable(
             logger::SAFETY_ESTOP, estop::ESTOP_ACTION_COMMANDER_LOST, detail);
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[MOTOR] commander tid {} exited: wheels {:#x} SAFE STOP (duty 0 on {:#x}; SAFETY_ESTOP action {} detail {:#x}, not latched)",
             tid, taken, stopped, estop::ESTOP_ACTION_COMMANDER_LOST, detail);
     }
@@ -106,12 +106,12 @@ pub(super) fn task_release_all_resources(tid: u32) {
     let keep_endpoints = held || manager_hold;
     // The console's input owner (the user shell) releases it here,
     // and the console mode learns whether a successor is coming.
-    if azos_drv_sys::uart::CONSOLE_RX.release(tid) {
+    if azos_console::uart::CONSOLE_RX.release(tid) {
         crate::console_mode::user_shell_exited(tid, held || crate::console_mode::restart_expected(tid, code));
     }
     // A job the input was lent to gives it back, and its signal
     // words go (nothing is delivered to a task that has exited).
-    let _ = azos_drv_sys::uart::CONSOLE_RX.end_lend(tid);
+    let _ = azos_console::uart::CONSOLE_RX.end_lend(tid);
     #[cfg(feature = "personality-linux")]
     azos_sched::scheduler::signal::detach(tid);
     // Children spawned with `SPAWN_F_DIE_WITH_PARENT` stop with

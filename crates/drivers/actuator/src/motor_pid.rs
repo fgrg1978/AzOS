@@ -284,7 +284,7 @@ pub fn motor_pid_init() {
 
     PID_ENABLED.store(true, Ordering::Release);
 
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[MOTOR-PID] Initialized: Kp={} Ki={} Kd={} dt={}ms windup_limit={}",
         DEFAULT_KP, DEFAULT_KI, DEFAULT_KD, PID_DT_MS, INTEGRAL_WINDUP_LIMIT
     );
@@ -336,7 +336,7 @@ pub fn motor_pid_tick(ticks_l: i64, ticks_r: i64, now: u64) -> (i32, i32) {
     // Saturating rather than rejecting: a saturated `dt_ms` yields a velocity
     // of ~0, which the PID treats as "no motion measured" — the safe reading.
     let elapsed_clint = now.wrapping_sub(ts.prev_time);
-    let timer_freq = azos_drv_sys::timebase::TIMER_FREQ;
+    let timer_freq = azos_time::TIMER_FREQ;
     let dt_ms = if timer_freq > 0 {
         (elapsed_clint.saturating_mul(1000) / timer_freq).min(u32::MAX as u64) as u32
     } else {
@@ -414,7 +414,7 @@ pub fn motor_pid_enable(en: bool) {
     }
     PID_ENABLED.store(en, Ordering::Release);
     if pid_note() {
-        azos_drv_sys::kprintln!("[MOTOR-PID] PID {}", if en { "ENABLED" } else { "DISABLED" });
+        azos_records::kprintln!("[MOTOR-PID] PID {}", if en { "ENABLED" } else { "DISABLED" });
     }
 }
 
@@ -429,7 +429,7 @@ const PID_NOTES_MAX: u32 = 8;
 pub(crate) fn pid_note() -> bool {
     let n = PID_NOTES.fetch_add(1, Ordering::Relaxed);
     if n + 1 == PID_NOTES_MAX {
-        azos_drv_sys::kprintln!("[MOTOR-PID] further configuration changes are not printed");
+        azos_records::kprintln!("[MOTOR-PID] further configuration changes are not printed");
     }
     n < PID_NOTES_MAX
 }
@@ -445,7 +445,7 @@ pub fn motor_pid_set_gains(kp: i32, ki: i32, kd: i32) {
     // Printed after the hold: `motor_pid_tick` (the RT motor task) takes
     // PID_CONTROLLERS every period, and a console line is not bounded.
     if pid_note() {
-        azos_drv_sys::kprintln!("[MOTOR-PID] Gains updated: Kp={} Ki={} Kd={}", kp, ki, kd);
+        azos_records::kprintln!("[MOTOR-PID] Gains updated: Kp={} Ki={} Kd={}", kp, ki, kd);
     }
 }
 

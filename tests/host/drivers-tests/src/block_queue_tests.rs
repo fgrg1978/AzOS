@@ -1463,8 +1463,8 @@ pub(crate) mod sleep_model {
 
     pub fn block_until(deadline: u64) -> bool {
         let tid = azos_sync::waitqueue::caller_tid();
-        let now = azos_drv_sys::timebase::now();
-        let ask_ns = (deadline.saturating_sub(now) as u128 * 1_000_000_000 / azos_drv_sys::timebase::TIMER_FREQ as u128) as usize;
+        let now = azos_time::now();
+        let ask_ns = (deadline.saturating_sub(now) as u128 * 1_000_000_000 / azos_time::TIMER_FREQ as u128) as usize;
         BLOCKS.fetch_add(1, Ordering::SeqCst);
         LONGEST_ASK_NS.fetch_max(ask_ns, Ordering::SeqCst);
         let limit = if IGNORE_DEADLINE.load(Ordering::SeqCst) {

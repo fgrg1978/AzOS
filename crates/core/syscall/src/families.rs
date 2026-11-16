@@ -163,7 +163,7 @@ impl FlightServer {
         }
         match family_ops() {
             Some(ops) => {
-                azos_drv_sys::kprintln!("[FLIGHT] {} by tid {} (ring 3)", cmd, self.0.tid);
+                azos_records::kprintln!("[FLIGHT] {} by tid {} (ring 3)", cmd, self.0.tid);
                 Out::new(outcome_of(ops.flight(op)), ())
             }
             None => Out::err(outcome::UNSUPPORTED),
@@ -266,7 +266,7 @@ impl azos_devif::Config for ConfigServer {
         let Some(ops) = family_ops() else { return Out::err(outcome::UNSUPPORTED) };
         let r = ops.config_set(k, v);
         if r == 0 {
-            azos_drv_sys::kprintln!("[CFG] set by tid {} (ring 3)", self.0.tid);
+            azos_records::kprintln!("[CFG] set by tid {} (ring 3)", self.0.tid);
         }
         Out::new(outcome_of(r), ())
     }

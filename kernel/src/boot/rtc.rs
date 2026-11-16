@@ -225,7 +225,7 @@ fn probe() -> Option<(Chip, &'static str)> {
             return match azos_rtc::pl031::Pl031::probe(w) {
                 Ok(c) => Some((Chip::Pl031(c), "dt:arm,pl031")),
                 Err(_) => {
-                    azos_drv_sys::kwarn!("[RTC] the arm,pl031 window answers as no PL031: RTC not used");
+                    azos_records::kwarn!("[RTC] the arm,pl031 window answers as no PL031: RTC not used");
                     None
                 }
             };
@@ -284,10 +284,10 @@ fn bring_up(chip: Chip, via: &str) {
                 kprintln!("[RTC] {} ({}): {}, the wall clock was already set", name, via, Utc(t));
             }
         }
-        Ok(t) => azos_drv_sys::kwarn!(
+        Ok(t) => azos_records::kwarn!(
             "[RTC] {} ({}): {} is before {} (RTC_FLOOR_YEAR): not used, the wall clock stays unset",
             name, via, Utc(t), azos_limits::RTC_FLOOR_YEAR),
-        Err(e) => azos_drv_sys::kwarn!(
+        Err(e) => azos_records::kwarn!(
             "[RTC] {} ({}): no time ({:?}): the wall clock stays unset", name, via, e),
     }
 }

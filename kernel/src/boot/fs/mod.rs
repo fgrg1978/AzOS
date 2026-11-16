@@ -22,7 +22,7 @@ static FS_WB_IN_PASS: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 #[cfg(any(feature = "system-suspend", feature = "ktest"))]
 pub(crate) fn fs_wb_hold(on: bool) -> bool {
     use core::sync::atomic::Ordering::SeqCst;
-    use azos_drv_sys::timebase::{now, TIMER_FREQ};
+    use azos_time::{now, TIMER_FREQ};
     FS_WB_HOLD.store(on, SeqCst);
     if !on {
         fs_wb_wake();
@@ -39,7 +39,7 @@ pub(crate) fn fs_wb_hold(on: bool) -> bool {
 }
 
 pub(crate) fn fs_wb_now_ms() -> u64 {
-    azos_drv_sys::timebase::now() / (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1)
+    azos_time::now() / (azos_time::TIMER_FREQ / 1000).max(1)
 }
 
 /// The watermark waker of FAT32's cache and of the page cache (any task
@@ -96,7 +96,7 @@ fn fs_writeback_task(_: usize) {
         #[cfg(feature = "boot-selftests")]
         ahci_queue_selftest();
     }
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     loop {
         FS_WB_KICK.store(false, SeqCst);
         // Set before the hold is read: a suspend that sets the hold then sees
@@ -111,8 +111,8 @@ fn fs_writeback_task(_: usize) {
             azos_fs::fat32_writeback_tick(fs_wb_now_ms());
         }
         FS_WB_IN_PASS.store(false, SeqCst);
-        let end = azos_drv_sys::timebase::now() + azos_fs::fat32_writeback_period_ms() * per_ms;
-        while azos_drv_sys::timebase::now() < end && !FS_WB_KICK.load(SeqCst) {
+        let end = azos_time::now() + azos_fs::fat32_writeback_period_ms() * per_ms;
+        while azos_time::now() < end && !FS_WB_KICK.load(SeqCst) {
             azos_sched::task_block(azos_sched::WaitReason::Timer(end));
         }
     }

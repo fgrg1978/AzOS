@@ -46,8 +46,8 @@ use azos_actuation::logger;
 use azos_actuation::estop::Held;
 use azos_drv_gpio::debounce::Switch;
 use azos_drv_gpio::gpio::{self, EdgeMode};
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_records::kprintln;
+use azos_time::{now, TIMER_FREQ};
 use azos_ext_api::{BootHook, EnableLine, Manifest, API_LEVEL};
 
 /// The kill switch, as the actuation core sees it: no effect of its own (a
@@ -107,9 +107,9 @@ fn report_config() {
     if p < 64 {
         kprintln!("[SAFETY] kill switch armed on GPIO {}", p);
     } else if p == 255 {
-        azos_drv_sys::kwarn!("[SAFETY] kill switch NOT armed — no estop_gpio_pin configured");
+        azos_records::kwarn!("[SAFETY] kill switch NOT armed — no estop_gpio_pin configured");
     } else {
-        azos_drv_sys::kwarn!("[SAFETY] kill switch NOT armed — estop_gpio_pin={} is out of range (0-63)", p);
+        azos_records::kwarn!("[SAFETY] kill switch NOT armed — estop_gpio_pin={} is out of range (0-63)", p);
         logger::log_safety_violation(
             logger::SAFETY_ESTOP_PIN_INVALID,
             0, p);
@@ -147,7 +147,7 @@ fn arm(pin: u32) -> Option<Armed> {
         None => (true, gpio::GPIO_KEYS_DEBOUNCE_MS_DEFAULT),
     };
     let Some(mode) = gpio::gpio_edge_arm(pin) else {
-        azos_drv_sys::kerr!("[KILLSW] GPIO {} cannot be armed (no controller, or not an input): the kill switch is NOT read", pin);
+        azos_records::kerr!("[KILLSW] GPIO {} cannot be armed (no controller, or not an input): the kill switch is NOT read", pin);
         return None;
     };
     kprintln!("[KILLSW] armed on GPIO {}: active-{}, debounce {} ms ({}), edges {}",
@@ -199,7 +199,7 @@ fn kill_switch_task(_: usize) {
             // safe to resume.
             if let Some(fresh) = Held::KillSwitch.stop(a.switch.pressed(), a.pin) {
                 let latched = now();
-                azos_drv_sys::kwarn!("[KILLSW] GPIO ESTOP (pin {}) — motors stopped, envelope latched", a.pin);
+                azos_records::kwarn!("[KILLSW] GPIO ESTOP (pin {}) — motors stopped, envelope latched", a.pin);
                 // The edge that woke this pass, if one did: the stop's latency
                 // from the controller's interrupt (the evidence the board run
                 // reads against the 1 ms target).

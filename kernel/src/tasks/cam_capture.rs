@@ -23,7 +23,7 @@ use azos_syscall::frame_host::{self as frames, POOL};
 #[cfg(feature = "ktest")]
 use azos_syscall::frame_host::LINK;
 use azos_drv_sensor::csi::{self, JPEG_MAX_SIZE};
-use azos_drv_sys::timebase::vdso_ns;
+use azos_time::vdso_ns;
 use azos_ipc::memobj::{memobj_create_kernel, MemPerms, MemSpec, MAX_MEMOBJ_PAGES};
 #[cfg(feature = "ktest")]
 use core::sync::atomic::AtomicBool;
@@ -76,7 +76,7 @@ fn lend_buffers() {
                 let _ = azos_ipc::memobj::memobj_release_ref(azos_ipc::memobj::MEMOBJ_KERNEL_OWNER, *obj);
             }
             azos_syscall::frame_host::refuse_pool(n);
-            azos_drv_sys::kerr!("[CAM] no memory for the frame pool ({} of {} buffers): refused, failed lends so far {}", n, frames::SLOTS, frames::lend_failures() + 1);
+            azos_records::kerr!("[CAM] no memory for the frame pool ({} of {} buffers): refused, failed lends so far {}", n, frames::SLOTS, frames::lend_failures() + 1);
         }
     }
 }
@@ -175,7 +175,7 @@ pub(crate) fn camera_capture_init() {
 /// The producer: while a reader is attached, one capture every
 /// `COMPANION_CAMERA_PERIOD_MS`; otherwise blocked until an attach wakes it.
 fn camera_capture_task(_: usize) {
-    use azos_drv_sys::timebase::{now, TIMER_FREQ};
+    use azos_time::{now, TIMER_FREQ};
     CAPTURE_TID.store(azos_sched::current_task_tid(), Ordering::Release);
     kprintln!("[CAM] capture task up");
     loop {

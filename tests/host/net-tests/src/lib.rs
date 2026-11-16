@@ -18,7 +18,8 @@
 // The driver class crates the compiled sources name, all served by the
 // one host stand-in `beh_test_drivers`.
 extern crate beh_test_drivers as azos_drv_irqchip;
-extern crate beh_test_drivers as azos_drv_sys;
+extern crate beh_test_drivers as azos_records;
+extern crate beh_test_drivers as azos_wcet;
 extern crate beh_test_drivers as azos_time;
 
 #[allow(dead_code)]
@@ -211,7 +212,7 @@ pub fn net_poll() {
         }
     }
 
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     azos_drv_irqchip::clint::set_test_time(now + inbound::TICKS_PER_POLL);
 }
 
@@ -1724,7 +1725,7 @@ mod tcp_window_sites {
         if azos_limits::TCP_DELACK_MS != 0 {
             azos_drv_irqchip::clint::set_test_time(
                 t0 + (azos_limits::TCP_DELACK_MS as u64 + 1)
-                    * (azos_drv_sys::timebase::TIMER_FREQ / 1000));
+                    * (azos_time::TIMER_FREQ / 1000));
             tcp::tcp_tick();
         }
         assert_eq!(wire::sent_count(), 1, "the held update must leave once, when its delay runs out");
@@ -1816,7 +1817,7 @@ mod tcp_window_sites {
         let n = 4096.min(HELD_READ_MAX);
         assert_eq!(tcp::recv(idx, &mut buf[..n]), n as i32);
         assert_eq!(wire::sent_count(), 0, "the update is held");
-        let delack = azos_limits::TCP_DELACK_MS as u64 * (azos_drv_sys::timebase::TIMER_FREQ / 1000);
+        let delack = azos_limits::TCP_DELACK_MS as u64 * (azos_time::TIMER_FREQ / 1000);
         let d = tcp::next_deadline().expect("a held ACK has a deadline");
         assert!(d <= t0 + delack, "held-ACK deadline {d} later than t0 {t0} + {delack}");
         azos_drv_irqchip::clint::set_test_time(d);
@@ -2602,7 +2603,7 @@ mod tcp_blind_attacker {
 
         // A new window admits more — the peer that dials a dead port later
         // is still told at once.
-        azos_drv_irqchip::clint::set_test_time(900_000_000 + azos_drv_sys::timebase::TIMER_FREQ);
+        azos_drv_irqchip::clint::set_test_time(900_000_000 + azos_time::TIMER_FREQ);
         wire::clear_sent();
         deliver(&segment(42614, 7499, 0x0500_0000, 0, SYN, 4096, &[]));
         assert_eq!(outbound().iter().filter(|o| o.flags & RST != 0).count(), 1);
@@ -4306,7 +4307,7 @@ mod arp_cache {
 
         // Past the reachable-time window.
         azos_drv_irqchip::clint::set_test_time(
-            1_000_000 + 30 * azos_drv_sys::timebase::TIMER_FREQ + 1,
+            1_000_000 + 30 * azos_time::TIMER_FREQ + 1,
         );
         assert_eq!(
             arp::lookup_solicited_verified(&OUR_MAC, &OUR_IP, &PEER_IP), Some(PEER_MAC),

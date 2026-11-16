@@ -8,7 +8,7 @@
 //! manager is restarting it), `Recovery` (the kernel shell has the console,
 //! for good).
 //!
-//! Input ownership itself is `azos_drv_sys::uart::CONSOLE_RX`, claimed
+//! Input ownership itself is `azos_console::uart::CONSOLE_RX`, claimed
 //! atomically: the user shell claims it with its first `LOG_CONSOLE_WAIT`, the
 //! recovery console here before its first `readline`. Whoever claims second is
 //! refused, so the two never both read. This module only decides when the
@@ -31,10 +31,10 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
-use azos_drv_sys::console_rx::{Claim, RX_OWNER_KERNEL, RX_OWNER_NONE};
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
-use azos_drv_sys::uart::CONSOLE_RX;
+use azos_console::console_rx::{Claim, RX_OWNER_KERNEL, RX_OWNER_NONE};
+use azos_records::kprintln;
+use azos_time::{now, TIMER_FREQ};
+use azos_console::uart::CONSOLE_RX;
 
 const PENDING: u8 = 0;
 const USER_UP: u8 = 1;
@@ -170,12 +170,12 @@ pub(crate) fn read_cmdline(dtb_ptr: usize) {
     // Whether or not the A/B slots check the image, a build that is not a
     // development one keeps the console program its configuration decides.
     if (cfg!(feature = "secure-boot-enforced") || !azos_limits::BUILD_TYPE_DEV) && !cfg!(feature = "cmdline-init-canary") {
-        azos_drv_sys::kwarn!("[CONSOLE] init={} ignored: {}", shown,
+        azos_records::kwarn!("[CONSOLE] init={} ignored: {}", shown,
             if cfg!(feature = "secure-boot-enforced") { "secure boot is on" } else { "not a development build" });
         return;
     }
     if !azos_limits::KERNEL_CMDLINE_INIT {
-        azos_drv_sys::kwarn!("[CONSOLE] init={} ignored: KERNEL_CMDLINE_INIT is off", shown);
+        azos_records::kwarn!("[CONSOLE] init={} ignored: KERNEL_CMDLINE_INIT is off", shown);
         return;
     }
     let name_ok = init.strip_prefix(b"/fat/").is_some_and(|n| {
@@ -186,7 +186,7 @@ pub(crate) fn read_cmdline(dtb_ptr: usize) {
             *INIT.lock() = Some(p);
             kprintln!("[CONSOLE] init={}: the console program of this boot (secure boot off)", shown);
         }
-        None => azos_drv_sys::kwarn!("[CONSOLE] init={} ignored: not an 8.3 image directly under /fat", shown),
+        None => azos_records::kwarn!("[CONSOLE] init={} ignored: not an 8.3 image directly under /fat", shown),
     }
 }
 
@@ -235,7 +235,7 @@ fn recovery_reason_at_boot() -> Option<(bool, &'static str)> {
 fn gave_up(why: core::fmt::Arguments<'_>) {
     let c = console_path();
     let name = c.as_ref().map_or("(none)", ConsolePath::shown);
-    azos_drv_sys::kwarn!("[CONSOLE] console program {} gave up: recovery console ({})", name, why);
+    azos_records::kwarn!("[CONSOLE] console program {} gave up: recovery console ({})", name, why);
 }
 
 /// Will the component manager start the console program again after task
@@ -311,7 +311,7 @@ pub(crate) fn wait_for_recovery() {
             if program_failed {
                 gave_up(format_args!("{}", why));
             } else {
-                azos_drv_sys::kwarn!("[CONSOLE] recovery console: {}", why);
+                azos_records::kwarn!("[CONSOLE] recovery console: {}", why);
             }
         }
         None => kprintln!("[CONSOLE] user shell pending (recovery console after {} s without it)",

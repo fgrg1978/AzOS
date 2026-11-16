@@ -445,7 +445,7 @@ const V3_QUERY_CODE_ZERO: [u8; 12] = [
 
 /// RFC 2236 §8.11, Version 1 Router Present Timeout: 400 s, in the ticks of
 /// the host clock (`TIMER_FREQ`, 10 MHz in the drivers shim).
-const V1_TIMEOUT: u64 = 400 * azos_drv_sys::timebase::TIMER_FREQ;
+const V1_TIMEOUT: u64 = 400 * azos_time::TIMER_FREQ;
 
 /// The instant `begin` pins the clock to.
 const T0: u64 = 700_000;

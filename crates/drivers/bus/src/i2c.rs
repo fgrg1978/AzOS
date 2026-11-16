@@ -571,7 +571,7 @@ mod board {
 
     /// Kconfig `I2C_XFER_TIMEOUT_US` in timebase ticks.
     fn xfer_timeout() -> u64 {
-        azos_limits::I2C_XFER_TIMEOUT_US as u64 * azos_drv_sys::timebase::TIMER_FREQ / 1_000_000
+        azos_limits::I2C_XFER_TIMEOUT_US as u64 * azos_time::TIMER_FREQ / 1_000_000
     }
 
     azos_common::ro_hook! {
@@ -619,7 +619,7 @@ mod board {
         let (Some(m), Some(q)) = (I2C_BUS_LOCKS.get(slot), I2C_QUEUES.get(slot)) else { return false };
         let _bus_guard = m.lock();
         let mut qg = q.lock();
-        ctl::step(&regs(base), slot, &mut qg, azos_drv_sys::timebase::now(), xfer_timeout())
+        ctl::step(&regs(base), slot, &mut qg, azos_time::now(), xfer_timeout())
     }
 
     /// Sleep one service poll on a timer through the wait seam, if this context
@@ -726,7 +726,7 @@ mod ctl {
 
     /// How long a unit reset is held: mainline waits 5 us (i2c-k1.c:159), in
     /// timebase ticks, rounded up.
-    const UR_HOLD: u64 = azos_drv_sys::timebase::TIMER_FREQ * 5 / 1_000_000 + 1;
+    const UR_HOLD: u64 = azos_time::TIMER_FREQ * 5 / 1_000_000 + 1;
 
     /// One engine per bus, locked after the bus lock and the queue's
     /// (`board::step`), the same order `init_bus` takes the first two.
@@ -741,7 +741,7 @@ mod ctl {
     /// Reset the unit; the first step after `UR_HOLD` releases it.
     pub(super) fn init_bus(m: &Mmio, slot: usize, _found: &()) {
         if let Some(master) = MASTERS.get(slot) {
-            master.lock().reset_unit(m, azos_drv_sys::timebase::now());
+            master.lock().reset_unit(m, azos_time::now());
         }
     }
 

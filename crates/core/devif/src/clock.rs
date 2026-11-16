@@ -11,7 +11,7 @@
 //! A measurement is the reference's reading minus the wall clock's at the same
 //! instant (`offset_ns`, positive when the wall clock is behind) and the round
 //! trip of the exchange that gave it (`delay_ns`). What the discipline does with
-//! it (slew, filter, step, refuse) is `azos_drv_sys::clockdisc`'s; this
+//! it (slew, filter, step, refuse) is `azos_time::clockdisc`'s; this
 //! interface only carries the numbers and says what was done.
 //!
 //! The wall clock is the only clock a source can move: the monotonic one never
@@ -49,7 +49,7 @@ pub const STATE_SYNCED: u32 = 1;
 /// off).
 pub const STATE_SEEDED: u32 = 2;
 
-/// Sources a sample may name (`azos_drv_sys::clockdisc::source`).
+/// Sources a sample may name (`azos_time::clockdisc::source`).
 pub const SOURCE_NTP: u32 = 1;
 pub const SOURCE_PTP: u32 = 2;
 

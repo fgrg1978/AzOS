@@ -33,10 +33,10 @@ pub(crate) fn report_security(early: &EarlyBoot) {
     // after `OTA_BOOT_GOOD_DELAY_S` of uptime), which clears both copies.
     #[cfg(feature = "boot-slots")]
     {
-        let prev_crashes = azos_drv_sys::wdt::crash_counter_get();
+        let prev_crashes = azos_wdt::crash_counter_get();
         if prev_crashes >= 3 {
-            azos_drv_sys::kwarn!("[WDT] WARNING: {} consecutive crashes detected (boot loop?)", prev_crashes);
-            azos_drv_sys::kwarn!("[WDT] The [OTA] and [RECOVERY] lines above say what this boot does about it \
+            azos_records::kwarn!("[WDT] WARNING: {} consecutive crashes detected (boot loop?)", prev_crashes);
+            azos_records::kwarn!("[WDT] The [OTA] and [RECOVERY] lines above say what this boot does about it \
                        (rollback, or safe mode: {}).",
                       azos_actuation::estop::safe_mode_active());
         } else if prev_crashes > 0 {

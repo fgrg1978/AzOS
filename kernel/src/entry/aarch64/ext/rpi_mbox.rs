@@ -171,7 +171,7 @@ pub(crate) fn energy_model(
     with(|fw| {
         match fw.probe_clock() {
             Ok(c) => crate::kprintln!("[ENERGY] rpi: ARM clock {}..{} kHz from the firmware", c.min_hz / 1000, c.max_hz / 1000),
-            Err(e) => azos_drv_sys::kwarn!("[ENERGY] rpi: no ARM clock range the firmware lets us move ({:?}): no OPP table from it", e),
+            Err(e) => azos_records::kwarn!("[ENERGY] rpi: no ARM clock range the firmware lets us move ({:?}): no OPP table from it", e),
         }
         fw.energy_model(num_cpus)
     })

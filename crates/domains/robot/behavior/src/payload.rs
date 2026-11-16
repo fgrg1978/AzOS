@@ -21,7 +21,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
-use azos_drv_sys::timebase::now;
+use azos_time::now;
 use azos_drv_gpio::gpio::{GpioDir, gpio_set_direction, gpio_write, gpio_write_panic};
 use azos_drv_actuator::pwm::{pwm_enable, pwm_set_period, pwm_set_duty};
 
@@ -75,7 +75,7 @@ pub const GRIPPER_PWM_RANGE_NS: u32 = GRIPPER_PWM_OPEN_NS - GRIPPER_PWM_CLOSED_N
 /// K1 (24 MHz). Reachable: `payload_exec`'s shutter path is the one caller
 /// (`:169` in this file at the time of the audit), dispatched from both
 /// companion paths in `crates/domains/robot/safety-core/src/frames.rs`.
-pub const CAM_TRIGGER_PULSE_TICKS: u64 = azos_drv_sys::timebase::TIMER_FREQ / 20;
+pub const CAM_TRIGGER_PULSE_TICKS: u64 = azos_time::TIMER_FREQ / 20;
 
 // ── Runtime state (lock-free atomics) ────────────────────────────────────────
 
@@ -111,18 +111,18 @@ pub fn payload_init() {
     // doc comment: unimplemented on vf2/k1 pending JH7110 TRM duty
     // comparator info, so this WILL fail there today).
     if pwm_set_period(PAYLOAD_PWM_GRIPPER, GRIPPER_PWM_PERIOD_NS) != 0 {
-        azos_drv_sys::kerr!(
+        azos_records::kerr!(
             "[PAYLOAD] gripper: pwm_set_period(ch={}) failed", PAYLOAD_PWM_GRIPPER
         );
     }
     if pwm_set_duty(PAYLOAD_PWM_GRIPPER, GRIPPER_PWM_CLOSED_NS) != 0 {
-        azos_drv_sys::kerr!(
+        azos_records::kerr!(
             "[PAYLOAD] gripper: pwm_set_duty(ch={}) failed — gripper will not move \
              to the closed position on this platform", PAYLOAD_PWM_GRIPPER
         );
     }
     if pwm_enable(PAYLOAD_PWM_GRIPPER) != 0 {
-        azos_drv_sys::kerr!(
+        azos_records::kerr!(
             "[PAYLOAD] gripper: pwm_enable(ch={}) failed", PAYLOAD_PWM_GRIPPER
         );
     }
@@ -298,7 +298,7 @@ pub fn payload_gripper(pos: u8) -> bool {
     // Linear map: pos=0 → CLOSED_NS, pos=100 → OPEN_NS
     let duty_ns = GRIPPER_PWM_CLOSED_NS + clamped * GRIPPER_PWM_RANGE_NS / 100;
     if pwm_set_duty(PAYLOAD_PWM_GRIPPER, duty_ns) != 0 {
-        azos_drv_sys::kerr!(
+        azos_records::kerr!(
             "[PAYLOAD] gripper: pwm_set_duty(ch={}, pos={}) failed — gripper did not move",
             PAYLOAD_PWM_GRIPPER, clamped
         );

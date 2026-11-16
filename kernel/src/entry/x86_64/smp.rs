@@ -7,7 +7,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_sched::topo::{self, CpuRaw, Source};
 
 use super::irq::{CORE_ONLINE, IPI_RECEIVED, TICK_PER_HART};
@@ -72,7 +72,7 @@ pub extern "C" fn x86_64_secondary_entry(cpu: usize) -> ! {
     if azos_mm::ptprot::keyed() {
         use azos_arch::ArchPlatform;
         if !azos_arch::ARCH.pt_lock_this_cpu() {
-            azos_drv_sys::kerr!("[SMP] FAILED: CPU {} cannot deny writes to the page-table pool (CR4.PKS / IA32_PKRS did not take); halting it", cpu);
+            azos_records::kerr!("[SMP] FAILED: CPU {} cannot deny writes to the page-table pool (CR4.PKS / IA32_PKRS did not take); halting it", cpu);
             azos_arch::cpu::halt_forever();
         }
         kprintln!("[MM] CPU {}: page-table pool write-protected", cpu);
@@ -108,7 +108,7 @@ pub extern "C" fn x86_64_secondary_entry(cpu: usize) -> ! {
     let mine = protection(&st, ibt, split_lock);
     let boot = BOOT_PROTECTION.load(Ordering::Acquire);
     if mine != boot {
-        azos_drv_sys::kerr!("[SMP] FAILED: CPU {} runs protection {:#x}, the boot CPU {:#x} \
+        azos_records::kerr!("[SMP] FAILED: CPU {} runs protection {:#x}, the boot CPU {:#x} \
             (bits: NXE WP PGE PCIDE SMEP SMAP UMIP IBT SPLIT-LOCK PKS)", cpu, mine, boot);
     }
     // IA32_SPEC_CTRL, EFER.AIBRS, DE_CFG, MCU_OPT_CTRL are per CPU (Kconfig
@@ -184,7 +184,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
                    azos_arch::ext::splitlock::active_this_cpu()),
         Ordering::Release);
 
-    azos_drv_sys::uart::enable_smp_lock();
+    azos_console::uart::enable_smp_lock();
     kprintln!("[SMP] UART lock enabled");
     kprintln!("[SMP] Starting {} secondary CPU(s) via INIT-SIPI-SIPI...", num_cpus.saturating_sub(1));
     super::ext::hybrid::record_level_this_cpu(0);
@@ -192,7 +192,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
     // SAFETY: boot CPU, once, after the per-CPU areas and stacks exist.
     let online = unsafe { azos_sched::smp::wake_harts(num_cpus) };
     if online != num_cpus {
-        azos_drv_sys::kwarn!("[SMP] WARNING: only {}/{} CPUs started — degraded to {} online CPU(s)",
+        azos_records::kwarn!("[SMP] WARNING: only {}/{} CPUs started — degraded to {} online CPU(s)",
             online, num_cpus, online);
     }
     azos_sched::smp::NUM_ONLINE_CPUS.store(online, Ordering::SeqCst);
@@ -209,7 +209,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
     // neither takes it for a CPU of any type.
     for cpu in 1..online {
         if !poll_until(2, || azos_arch::ext::hybrid::recorded(cpu).is_some()) {
-            azos_drv_sys::kerr!("[SMP] CPU {} started but never recorded its core type", cpu);
+            azos_records::kerr!("[SMP] CPU {} started but never recorded its core type", cpu);
         }
     }
     super::ext::hybrid::install_core_classes(online);
@@ -220,7 +220,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
     let p = azos_arch::firmware::platform::platform();
     for cpu in 1..online {
         if !wait_until(deadline_s(2), || CORE_ONLINE[cpu].load(Ordering::Acquire)) {
-            azos_drv_sys::kerr!("[SMP] FAILED: CPU {} never published online", cpu);
+            azos_records::kerr!("[SMP] FAILED: CPU {} never published online", cpu);
             continue;
         }
         kprintln!("[SMP] CPU {} online: APIC ID {}", cpu, p.apic_ids[cpu]);
@@ -229,7 +229,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
         if ticked {
             kprintln!("[SMP] CPU {} took {} ticks (>= {})", cpu, ticks, MIN_TICKS);
         } else {
-            azos_drv_sys::kerr!("[SMP] FAILED: CPU {} took only {} tick(s), expected >= {}", cpu, ticks, MIN_TICKS);
+            azos_records::kerr!("[SMP] FAILED: CPU {} took only {} tick(s), expected >= {}", cpu, ticks, MIN_TICKS);
         }
     }
 
@@ -243,7 +243,7 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
             kprintln!("[IPI] sent by CPU 0, received by CPU {}: count={}",
                 target, IPI_RECEIVED[target].load(Ordering::Acquire));
         } else {
-            azos_drv_sys::kerr!("[IPI] FAILED: CPU {} never took the reschedule IPI", target);
+            azos_records::kerr!("[IPI] FAILED: CPU {} never took the reschedule IPI", target);
         }
     }
 }

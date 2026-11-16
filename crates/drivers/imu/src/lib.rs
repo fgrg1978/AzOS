@@ -40,15 +40,15 @@ pub fn imu_init(bus: u8, addr: u8) -> bool {
     match imu(bus, addr).init() {
         Ok(()) => {}
         Err(InitError::NotFound) => {
-            azos_drv_sys::kwarn!("[IMU] MPU-6050 @ bus={} addr=0x{:02x} — not found", bus, addr);
+            azos_records::kwarn!("[IMU] MPU-6050 @ bus={} addr=0x{:02x} — not found", bus, addr);
             return false;
         }
         Err(InitError::WrongId(id)) => {
-            azos_drv_sys::kwarn!("[IMU] WHO_AM_I mismatch: expected 0x68, got 0x{:02x}", id);
+            azos_records::kwarn!("[IMU] WHO_AM_I mismatch: expected 0x68, got 0x{:02x}", id);
             return false;
         }
         Err(InitError::Write(reg)) => {
-            azos_drv_sys::kerr!("[IMU] Failed to write {} register", reg);
+            azos_records::kerr!("[IMU] Failed to write {} register", reg);
             return false;
         }
     }
@@ -57,7 +57,7 @@ pub fn imu_init(bus: u8, addr: u8) -> bool {
     IMU_ADDR.store(addr, Ordering::Relaxed);
     IMU_READY.store(true, Ordering::Release);
 
-    azos_drv_sys::kprintln!("[IMU] MPU-6050 @ bus={} addr=0x{:02x} — initialized (±2g, ±250°/s)", bus, addr);
+    azos_records::kprintln!("[IMU] MPU-6050 @ bus={} addr=0x{:02x} — initialized (±2g, ±250°/s)", bus, addr);
     true
 }
 
@@ -76,7 +76,7 @@ pub fn imu_read_raw_stamped() -> Option<([u8; BURST_LEN], u64)> {
     if !ready { return None; }
 
     let burst = imu(bus, addr).read_raw();
-    let acq = azos_drv_sys::timebase::now();
+    let acq = azos_time::now();
     Some((burst.ok()?, freeze::stamp(acq)))
 }
 
@@ -155,9 +155,9 @@ fn scale(raw: &[u8; BURST_LEN]) -> ImuData {
 pub fn imu_info() {
     let (bus, addr, ready) = (IMU_BUS.load(Ordering::Relaxed), IMU_ADDR.load(Ordering::Relaxed), IMU_READY.load(Ordering::Acquire));
     if ready {
-        azos_drv_sys::kconsoleln!("[IMU] MPU-6050 @ bus={} addr=0x{:02x} — ready", bus, addr);
-        azos_drv_sys::kconsoleln!("[IMU] Range: ±2 g, ±250 °/s, DLPF=44 Hz");
+        azos_records::kconsoleln!("[IMU] MPU-6050 @ bus={} addr=0x{:02x} — ready", bus, addr);
+        azos_records::kconsoleln!("[IMU] Range: ±2 g, ±250 °/s, DLPF=44 Hz");
     } else {
-        azos_drv_sys::kconsoleln!("[IMU] Not initialized");
+        azos_records::kconsoleln!("[IMU] Not initialized");
     }
 }

@@ -55,7 +55,7 @@ mod imp {
         ["open", "stat", "alloc", "fill", "read", "close", "path", "key", "inode", "fd"];
 
     #[inline(always)]
-    pub fn now() -> u64 { azos_drv_sys::timebase::now() }
+    pub fn now() -> u64 { azos_time::now() }
     #[inline(always)]
     pub fn add(i: usize, t0: u64, t1: u64) { ACC[i].fetch_add(t1.wrapping_sub(t0), Ordering::Relaxed); }
     #[inline(always)]
@@ -66,7 +66,7 @@ mod imp {
     pub fn open_done() {
         let n = N.fetch_add(1, Ordering::Relaxed) + 1;
         if n % super::EVERY != 0 { return; }
-        let f = azos_drv_sys::timebase::TIMER_FREQ;
+        let f = azos_time::TIMER_FREQ;
         let mut line = [0u64; super::TIMED];
         for (k, l) in line.iter_mut().enumerate() {
             *l = ACC[k].swap(0, Ordering::Relaxed).saturating_mul(1_000_000_000 / f) / super::EVERY;
@@ -77,7 +77,7 @@ mod imp {
         let dh = h.wrapping_sub(CACHE0[0].swap(h, Ordering::Relaxed));
         let dm = m.wrapping_sub(CACHE0[1].swap(m, Ordering::Relaxed));
         let e = super::EVERY;
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[FILE-CENSUS] opens={} avg_ns {}={} {}={} {}={} {}={} {}={} {}={} {}={} {}={} {}={} {}={} per_open hits={}.{:02} misses={}.{:02} dev_reads={}.{:02}",
             n, NAMES[0], line[0], NAMES[1], line[1], NAMES[2], line[2], NAMES[3], line[3],
             NAMES[4], line[4], NAMES[5], line[5], NAMES[6], line[6], NAMES[7], line[7],
@@ -91,9 +91,9 @@ mod imp {
     pub fn write_done() {
         let n = NW.fetch_add(1, Ordering::Relaxed) + 1;
         if n % super::EVERY != 0 { return; }
-        let f = azos_drv_sys::timebase::TIMER_FREQ;
+        let f = azos_time::TIMER_FREQ;
         let avg = |i: usize| ACC[i].swap(0, Ordering::Relaxed).saturating_mul(1_000_000_000 / f) / super::EVERY;
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[FILE-CENSUS-W] writes={} avg_ns write={} lookup={} data={} entry={} trunc={}",
             n, avg(super::WRITE), avg(super::W_LOOKUP), avg(super::W_DATA), avg(super::W_ENTRY), avg(super::TRUNC),
         );

@@ -468,7 +468,8 @@ All crates are `no_std`. "Chip logic" crates contain no host-specific code and a
 | `crates/drivers/soc` | `azos_soc` | Clock, reset, regulator, pin control, power-domain frameworks |
 | `crates/drivers/dma` | `azos_dma` | DMA domains, bounce decision, cache maintenance |
 | `crates/drivers/iommu` | `azos_iommu` | RISC-V IOMMU, SMMUv3, VT-d, AMD-Vi |
-| `crates/drivers/sys` | `azos_drv_sys` | Console UART and deferred console lines, monotonic clock and timer programming, hardware watchdog, WCET points, the kernel-side proxy for ring-3 drivers |
+| `crates/drivers/console` | `azos_console` | Console UART, the kernel log record, deferred console lines and console input |
+| `crates/drivers/wdt` | `azos_wdt` | Hardware watchdogs: JH7110 WDT-L, SBSA Generic Watchdog, AMD FCH, Raspberry Pi PM block |
 | `crates/drivers/virtio` | `azos_drv_virtio` | virtio MMIO and PCI transports; block, network, entropy, input, GPU (2D scanout) and sound (PCM streams) devices |
 | `crates/drivers/block` | `azos_drv_block` | Backend selection (`blkdev`: virtio, NVMe, AHCI or SD/eMMC), SD/eMMC over SDHCI (`mmc`) and over the DesignWare MSHC (`dwmshc`, the VisionFive 2's microSD), NVMe (`nvme`), AHCI SATA (`ahci`), partition table parser, device queue |
 | `crates/drivers/nvme` | `azos_nvme` | NVMe wire protocol (register layout, queue arithmetic, command encodings); no MMIO |

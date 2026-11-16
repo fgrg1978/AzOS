@@ -45,7 +45,7 @@ impl Server {
         match r {
             Ok(()) => Out::ok(0),
             Err(why) => {
-                azos_drv_sys::kwarn!(
+                azos_records::kwarn!(
                     "[ENERGY] policy op {} arg {:#x} REFUSED: reason {} (tid {}, recorded)",
                     op, arg, why, self.0.tid);
                 Out::new(outcome::REFUSED, why)
@@ -59,7 +59,7 @@ impl azos_devif::Power for Server {
         if let Err(o) = self.gate(CapPerms::WRITE, "shutdown") {
             return o;
         }
-        azos_drv_sys::kprintln!("[POWER] shutdown by tid {} (ring 3)", self.0.tid);
+        azos_records::kprintln!("[POWER] shutdown by tid {} (ring 3)", self.0.tid);
         crate::handlers::power_off_orderly()
     }
 
@@ -67,7 +67,7 @@ impl azos_devif::Power for Server {
         if let Err(o) = self.gate(CapPerms::WRITE, "reboot") {
             return o;
         }
-        azos_drv_sys::kprintln!("[POWER] reboot by tid {} (ring 3)", self.0.tid);
+        azos_records::kprintln!("[POWER] reboot by tid {} (ring 3)", self.0.tid);
         crate::handlers::reboot_orderly()
     }
 
@@ -75,15 +75,15 @@ impl azos_devif::Power for Server {
         if let Err(o) = self.gate(CapPerms::WRITE, "pm suspend") {
             return o;
         }
-        azos_drv_sys::kprintln!("[PM] Entering suspend... (tid {}, ring 3)", self.0.tid);
+        azos_records::kprintln!("[PM] Entering suspend... (tid {}, ring 3)", self.0.tid);
         let domain = azos_caps::cap_store::domain_key_of(self.0.tid);
         match azos_drv_power::pm::pm_suspend(self.0.tid, domain) {
             0 => {
-                azos_drv_sys::kprintln!("[PM] Resumed from suspend (tid {})", self.0.tid);
+                azos_records::kprintln!("[PM] Resumed from suspend (tid {})", self.0.tid);
                 Out::ok(0)
             }
             why => {
-                azos_drv_sys::kwarn!("[PM] suspend REFUSED: reason {} (tid {}, recorded)", why, self.0.tid);
+                azos_records::kwarn!("[PM] suspend REFUSED: reason {} (tid {}, recorded)", why, self.0.tid);
                 // The caller gets the reason too (`Reason::code`), as the setters do.
                 Out::new(outcome::REFUSED, why)
             }
@@ -94,7 +94,7 @@ impl azos_devif::Power for Server {
         if let Err(o) = self.gate(CapPerms::READ, "sched_hz") {
             return o;
         }
-        Out::ok(azos_drv_sys::timebase::sched_hz_get() as u64)
+        Out::ok(azos_time::sched_hz_get() as u64)
     }
 
     fn set_sched_hz(&mut self, hz: u64) -> Out<()> {
@@ -104,8 +104,8 @@ impl azos_devif::Power for Server {
         if !(POWER_SCHED_HZ_MIN..=POWER_SCHED_HZ_MAX).contains(&hz) {
             return Out::err(outcome::BAD_ARGUMENT);
         }
-        azos_drv_sys::timebase::sched_hz_set(hz);
-        azos_drv_sys::kprintln!("[SCHED] Scheduler rate set to {} Hz (tid {}, ring 3)", hz, self.0.tid);
+        azos_time::sched_hz_set(hz);
+        azos_records::kprintln!("[SCHED] Scheduler rate set to {} Hz (tid {}, ring 3)", hz, self.0.tid);
         Out::ok(())
     }
 
@@ -282,7 +282,7 @@ impl azos_devif::Power for Server {
         }
         // The same sync the orderly power-off runs (`FileOps::sync_all`).
         let r = crate::file_ops::file_ops().map(|o| o.sync_all()).unwrap_or_default();
-        azos_drv_sys::kprintln!("[POWER] sync by tid {}: {} volume(s) synced, {} failed, {} timed out",
+        azos_records::kprintln!("[POWER] sync by tid {}: {} volume(s) synced, {} failed, {} timed out",
             self.0.tid, r.volumes, r.failed, r.timed_out);
         match r.failed + r.timed_out {
             0 => Out::ok(r.volumes),

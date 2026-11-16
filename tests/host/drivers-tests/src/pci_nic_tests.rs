@@ -20,7 +20,7 @@ use super::e1000e::{
 use super::igc::{family, IgcWire, Model};
 use super::pci_nic::{rings_drivable, storage_for, IrqRegs, Nic, Rings, Wire};
 use azos_drv_api::net::NetError;
-use azos_drv_sys::kit_irq::MsiIrq;
+use azos_drv_base::kit_irq::MsiIrq;
 use azos_drvkit::{DmaBuf, Irq};
 use azos_drv_virtio::virtio::kit_dma::{KernelBuf, KernelDma, Storage};
 

@@ -22,7 +22,7 @@
 //! Pure: the registers are reached through `azos_drvkit::Mmio`, so tests/host/power-tests
 //! drives the sequences against a fake block. The kernel half (the window the
 //! hardware bus binds, the watchdog entry points, the reset handler) is
-//! `azos_drv_sys::wdt`.
+//! `azos_wdt`.
 
 use azos_drvkit::Mmio;
 

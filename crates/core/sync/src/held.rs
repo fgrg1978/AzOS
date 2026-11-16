@@ -270,7 +270,7 @@ pub fn held_by(tid: u32) -> u32 {
 }
 
 /// Does the calling task hold any `Mutex`? The console's question before
-/// it waits for its line lock (`azos_drv_sys::console_defer::may_wait`): a
+/// it waits for its line lock (`azos_console::console_defer::may_wait`): a
 /// waiter that holds a sleeping lock could wait on a holder that needs it.
 pub fn caller_holds_any() -> bool {
     held_by(caller_tid()) != 0

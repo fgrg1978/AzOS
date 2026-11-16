@@ -987,7 +987,7 @@ fn dad_duplicate(addr: &[u8; 16]) {
         st.dad = Dad::Duplicate;
         DAD_DUE.store(0, Ordering::Release);
     }
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[NET] IPv6 SLAAC: {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:\
          {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x} is in use on the link (DAD): not assigned",
         addr[0], addr[1], addr[2], addr[3], addr[4], addr[5], addr[6], addr[7],
@@ -1027,7 +1027,7 @@ pub fn ipv6_tick() {
             _ => return,
         }
     };
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[NET] IPv6 SLAAC: {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:\
          {:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x} assigned",
         addr[0], addr[1], addr[2], addr[3], addr[4], addr[5], addr[6], addr[7],

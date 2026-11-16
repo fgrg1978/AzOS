@@ -33,7 +33,7 @@ const PROBE_IRQ_IN_SYSCALL_NR: u64 = 4_000_000;
 #[cfg(all(target_arch = "aarch64", feature = "irq-in-syscall-probe"))]
 fn probe_irq_in_syscall() -> u64 {
     use azos_arch::{Cpu, Interrupts, ARCH};
-    use azos_drv_sys::kprintln;
+    use azos_records::kprintln;
     ARCH.enable_all();
     let tick_before = azos_actuation::watchdog::ticks();
     let hz = azos_arch::timer::freq_hz();
@@ -236,8 +236,8 @@ impl Frame for TrapFrame {
     /// the six physical-address-as-pointer faults found during the upper-half
     /// migration were located this way in one boot each.
     fn print_kernel_fault(&self, f: &KernelFault) {
-        azos_drv_sys::kerr!();
-        azos_drv_sys::kerr!("[FATAL] aarch64 kernel page fault: {} at {:#x} (elr={:#x} lr={:#x})",
+        azos_records::kerr!();
+        azos_records::kerr!("[FATAL] aarch64 kernel page fault: {} at {:#x} (elr={:#x} lr={:#x})",
             if f.write { "write" } else { "read/exec" }, f.va, self.elr_el1, self.regs[30]);
     }
 }
@@ -576,16 +576,16 @@ pub unsafe extern "C" fn aarch64_enter_user_forked(
 
 
 fn print_trap(frame: &TrapFrame, what: &str) {
-    azos_drv_sys::kwarn!();
-    azos_drv_sys::kwarn!("[AARCH64-TRAP] {} — vector={:#x} class={:?}",
+    azos_records::kwarn!();
+    azos_records::kwarn!("[AARCH64-TRAP] {} — vector={:#x} class={:?}",
         what, frame.vector, frame.class());
-    azos_drv_sys::kwarn!("[AARCH64-TRAP]   esr_el1:  {:#x} (ec={:#x})",
+    azos_records::kwarn!("[AARCH64-TRAP]   esr_el1:  {:#x} (ec={:#x})",
         frame.esr_el1, (frame.esr_el1 >> ESR_EC_SHIFT) & ESR_EC_MASK);
-    azos_drv_sys::kwarn!("[AARCH64-TRAP]   elr_el1:  {:#x}", frame.elr_el1);
-    azos_drv_sys::kwarn!("[AARCH64-TRAP]   far_el1:  {:#x}", frame.far_el1);
-    azos_drv_sys::kwarn!("[AARCH64-TRAP]   spsr_el1: {:#x} (from_user={})",
+    azos_records::kwarn!("[AARCH64-TRAP]   elr_el1:  {:#x}", frame.elr_el1);
+    azos_records::kwarn!("[AARCH64-TRAP]   far_el1:  {:#x}", frame.far_el1);
+    azos_records::kwarn!("[AARCH64-TRAP]   spsr_el1: {:#x} (from_user={})",
         frame.spsr_el1, frame.came_from_user());
-    azos_drv_sys::kwarn!("[AARCH64-TRAP]   sp_el0:   {:#x}", frame.sp_el0);
+    azos_records::kwarn!("[AARCH64-TRAP]   sp_el0:   {:#x}", frame.sp_el0);
 }
 
 

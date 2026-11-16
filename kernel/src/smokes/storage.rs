@@ -246,7 +246,7 @@ fn mmc_irq_smoke_task(_arg: usize) {
 #[cfg(feature = "disk-part-row")]
 pub(crate) fn disk_part_row_task(_arg: usize) {
     const ATTEMPTS: u32 = 120;
-    const INTERVAL: u64 = azos_drv_sys::timebase::TIMER_FREQ / 2;
+    const INTERVAL: u64 = azos_time::TIMER_FREQ / 2;
     let endpoint = azos_abi::cap::CapKind::Endpoint.denial_code();
     // Partition 1 is badge 2; the refused entry is the write one past its end.
     let detail = 2u32 | (1 << 31);
@@ -255,7 +255,7 @@ pub(crate) fn disk_part_row_task(_arg: usize) {
     let (mut found, mut records) = (false, 0u32);
     while attempts < ATTEMPTS && !found {
         attempts += 1;
-        let dl = azos_drv_sys::timebase::now() + INTERVAL;
+        let dl = azos_time::now() + INTERVAL;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
         if azos_syscall::block_host::BLOCK_SCOPE_REFUSALS
             .load(core::sync::atomic::Ordering::Relaxed) == 0 {

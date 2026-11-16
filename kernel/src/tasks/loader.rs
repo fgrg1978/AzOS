@@ -110,16 +110,16 @@ fn staging_limit(path: &[u8]) -> u32 {
 fn refuse_image_room(path: &str, size: u64, why: Refusal) {
     match why {
         Refusal::Empty => {
-            azos_drv_sys::kerr!("[AUTORUN] {} is empty or not a regular file", path);
+            azos_records::kerr!("[AUTORUN] {} is empty or not a regular file", path);
             return;
         }
-        Refusal::OverBudget { frames, limit } => azos_drv_sys::kwarn!(
+        Refusal::OverBudget { frames, limit } => azos_records::kwarn!(
             "[AUTORUN] REFUSED: {} ({} bytes) needs {} frames, its row's budget is {}",
             path, size, frames, limit),
-        Refusal::TooLarge { frames, max_run } => azos_drv_sys::kwarn!(
+        Refusal::TooLarge { frames, max_run } => azos_records::kwarn!(
             "[AUTORUN] REFUSED: {} ({} bytes) needs {} frames, the allocator forms runs of {} at most",
             path, size, frames, max_run),
-        Refusal::NoFrames { frames } => azos_drv_sys::kwarn!(
+        Refusal::NoFrames { frames } => azos_records::kwarn!(
             "[AUTORUN] REFUSED: {} ({} bytes): no run of {} free frames", path, size, frames),
     }
     let _ = azos_actuation::logger::log_safety_violation_durable(
@@ -151,7 +151,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     // own fail-closed default -- no ring-3 program starts until the actuation
     // gate is installed, so an ordering bug stops motors instead of moving them.
     if !azos_actuation::gate::gate_installed() {
-        azos_drv_sys::kwarn!("[AUTORUN] REFUSED: actuation gate is not installed -- \
+        azos_records::kwarn!("[AUTORUN] REFUSED: actuation gate is not installed -- \
                    refusing to start any ring-3 program");
         let _ = azos_actuation::logger::log_safety_violation_durable(
             azos_actuation::logger::SAFETY_ACTUATION_GATE_ABSENT, 0, 0);
@@ -159,7 +159,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     }
     // Safe mode: no ring-3 program runs.
     if azos_actuation::estop::safe_mode_active() {
-        azos_drv_sys::kwarn!("[AUTORUN] REFUSED: safe mode -- {} not started",
+        azos_records::kwarn!("[AUTORUN] REFUSED: safe mode -- {} not started",
             core::str::from_utf8(path_slice).unwrap_or("?"));
         return;
     }
@@ -168,7 +168,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     // restarts it while the kernel holds its endpoints; nothing restarts an
     // autorun image, and its endpoints would go with it.
     if let Some(ep) = served_endpoint(path_slice) {
-        azos_drv_sys::kwarn!("[AUTORUN] REFUSED: {} serves endpoint.{}: a server is a start = true row \
+        azos_records::kwarn!("[AUTORUN] REFUSED: {} serves endpoint.{}: a server is a start = true row \
                    of the component manager", core::str::from_utf8(path_slice).unwrap_or("?"),
             core::str::from_utf8(ep).unwrap_or("?"));
         return;
@@ -217,7 +217,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     let grew = azos_fs::vfs_read(&mut fd_table, fd, &mut probe, 1) > 0;
     azos_fs::vfs_close(&mut fd_table, fd);
     if n != want || grew {
-        azos_drv_sys::kwarn!("[AUTORUN] REFUSED: {} changed while it was read ({} of {} bytes planned{})",
+        azos_records::kwarn!("[AUTORUN] REFUSED: {} changed while it was read ({} of {} bytes planned{})",
             shown, n, want, if grew { ", and more follows" } else { "" });
         return;
     }
@@ -234,7 +234,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     let digest = azos_caps::seccomp::image_digest(&buf[..n]);
     let Some(profile) = azos_caps::seccomp::image_for_digest(&digest) else {
         let head = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
-        azos_drv_sys::kwarn!("[AUTORUN] REFUSED: {} ({} bytes, sha256 {:08x}{:08x}...) matches no seccomp image profile",
+        azos_records::kwarn!("[AUTORUN] REFUSED: {} ({} bytes, sha256 {:08x}{:08x}...) matches no seccomp image profile",
             core::str::from_utf8(path_slice).unwrap_or("?"), n, head,
             u32::from_be_bytes([digest[4], digest[5], digest[6], digest[7]]));
         let _ = azos_actuation::logger::log_safety_violation_durable(
@@ -308,7 +308,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
                         // capability would be enough.
                         if azos_syscall::spawn::withheld_by_profile(cap, profile) {
                             skipped += 1;
-                            azos_drv_sys::kwarn!(
+                            azos_records::kwarn!(
                                 "[AUTORUN][CAP-SEED] WITHHELD kind={:?} target={} tid={} \
                                  — {}'s seccomp row does not list its interface",
                                 cap.kind, target, tid, profile.image,
@@ -346,7 +346,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
                                     0,
                                     cap.kind as u32,
                                 );
-                                azos_drv_sys::kwarn!(
+                                azos_records::kwarn!(
                                     "[AUTORUN][CAP-SEED] REFUSED kind={:?} target={} perms={:?} \
                                      tid={} — runs without a capability its topology declares",
                                     cap.kind, target, cap.perms, tid,
@@ -372,7 +372,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
             Some(_) => minted += 1,
             None => {
                 skipped += 1;
-                azos_drv_sys::kwarn!("[AUTORUN][CAP-SEED] REFUSED the console for tid {}", tid);
+                azos_records::kwarn!("[AUTORUN][CAP-SEED] REFUSED the console for tid {}", tid);
             }
         }
         kprintln!(
@@ -411,7 +411,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     // either is refused under one (P2).
     let (mem, mem_row) = azos_syscall::topo_sched::resolve_mem(profile.image, Some("autorun"));
     if !azos_syscall::topo_sched::mem_row_admissible(mem, profile) {
-        azos_drv_sys::kwarn!("[AUTORUN][MEM] REFUSED: {} runs under the locked row {} but its seccomp \
+        azos_records::kwarn!("[AUTORUN][MEM] REFUSED: {} runs under the locked row {} but its seccomp \
                    profile can fork or demand-page -- not exec'd",
             profile.image, mem_row);
         let _ = azos_actuation::logger::log_safety_violation_durable(
@@ -424,7 +424,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
 
     kprintln!("[AUTORUN] Read {} bytes, exec'ing...", n);
     let Some(prepared) = azos_sched::process::exec_prepare_mem(&buf[..n], Some(mem)) else {
-        azos_drv_sys::kerr!("[AUTORUN] exec_user failed");
+        azos_records::kerr!("[AUTORUN] exec_user failed");
         return;
     };
     // The image is copied into its own address space: the staging frames go
@@ -454,11 +454,11 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     // is not this image's: both are warnings. tools/bench/vsbench_compare.sh reads
     // their absence on a warn-level kernel as "ran under its own profile".
     match azos_caps::seccomp::install_image_profile(profile) {
-        0 if profile.audit => azos_drv_sys::kwarn!("[AUTORUN] seccomp: {} runs under the {} profile (audit mode)",
+        0 if profile.audit => azos_records::kwarn!("[AUTORUN] seccomp: {} runs under the {} profile (audit mode)",
             core::str::from_utf8(path_slice).unwrap_or("?"), profile.image),
         0 => kprintln!("[AUTORUN] seccomp: {} runs under the {} profile",
             core::str::from_utf8(path_slice).unwrap_or("?"), profile.image),
-        other => azos_drv_sys::kwarn!("[AUTORUN] seccomp: a filter was already in force (rc={}); kept",
+        other => azos_records::kwarn!("[AUTORUN] seccomp: a filter was already in force (rc={}); kept",
             other),
     }
     // The program's scheduling class and priority, from the signed
@@ -477,7 +477,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
                 if topo_sched::row_band_entry(row.as_bytes())
                     == Some(azos_topology::BandEntry::NotLocked)
                 {
-                    azos_drv_sys::kwarn!("[AUTORUN][SCHED-RT] REFUSED tid={} row={}: a real-time band row \
+                    azos_records::kwarn!("[AUTORUN][SCHED-RT] REFUSED tid={} row={}: a real-time band row \
                                must be mem = \"locked\" -- runs at the ring-3 floor", tid, row);
                     let _ = azos_actuation::logger::log_safety_violation_durable(
                         azos_actuation::logger::SAFETY_TOPO_CLASS_REFUSED,
@@ -517,7 +517,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
                 let _ = azos_actuation::logger::log_safety_violation_durable(
                     azos_actuation::logger::SAFETY_TOPO_CLASS_REFUSED,
                     topo_sched::SITE_AUTORUN, tid);
-                azos_drv_sys::kwarn!("[AUTORUN][PRIO] REFUSED tid={} {} row={} names a class this build \
+                azos_records::kwarn!("[AUTORUN][PRIO] REFUSED tid={} {} row={} names a class this build \
                            does not schedule — runs at priority {}",
                     tid, profile.image, row,
                     azos_sched::task_priority(tid).unwrap_or(0));

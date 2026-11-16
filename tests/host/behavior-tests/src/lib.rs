@@ -20,7 +20,9 @@ extern crate beh_test_drivers as azos_drv_actuator;
 extern crate beh_test_drivers as azos_drv_base;
 extern crate beh_test_drivers as azos_drv_gpio;
 extern crate beh_test_drivers as azos_drv_irqchip;
-extern crate beh_test_drivers as azos_drv_sys;
+extern crate beh_test_drivers as azos_time;
+extern crate beh_test_drivers as azos_console;
+extern crate beh_test_drivers as azos_wcet;
 
 #[allow(dead_code)]
 // The ring-3 behaviour engine's choice, the real file.
@@ -3507,12 +3509,12 @@ mod estop_release_race {
         estop_release(ReleaseAuthority::for_test());
         estop_activate();
         let seen = arming_of(estop_state());
-        azos_drv_sys::clint::set_test_time(424_242);
+        beh_test_drivers::clint::set_test_time(424_242);
         *PROBED.lock().unwrap() = None;
         super::estop::RELEASE_PROBE.set(probe);
         assert!(estop_release_if(ReleaseAuthority::for_test_arming(seen)).cleared());
         super::estop::RELEASE_PROBE.clear_for_tests();
-        azos_drv_sys::clint::clear_test_time();
+        beh_test_drivers::clint::clear_test_time();
         assert_eq!(*PROBED.lock().unwrap(), Some((true, 424_242)),
                    "mid-release the latch must still hold and the stamp must be the release's");
     }
@@ -3769,9 +3771,9 @@ mod esc_guards {
     fn the_disarm_the_latch_runs_takes_no_console_lock() {
         let _g = super::envelope::serial();
         armed();
-        let before = azos_drv_sys::KPRINTLN_CALLS.with(|c| c.get());
+        let before = beh_test_drivers::KPRINTLN_CALLS.with(|c| c.get());
         esc_disarm();
-        assert_eq!(azos_drv_sys::KPRINTLN_CALLS.with(|c| c.get()), before, "esc_disarm printed");
+        assert_eq!(beh_test_drivers::KPRINTLN_CALLS.with(|c| c.get()), before, "esc_disarm printed");
         assert!(!esc_is_armed());
     }
 

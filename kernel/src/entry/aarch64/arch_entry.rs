@@ -205,7 +205,7 @@ impl ArchEntry for Entry {
 
     fn vdso_clock(&self) -> Option<(u64, u64)> {
         let hz = crate::entry::aarch64::VDSO_TIMEBASE_HZ.load(Ordering::Relaxed);
-        let now = azos_drv_sys::timebase::now();
+        let now = azos_time::now();
         if now != 0 && hz >= 1000 {
             Some((crate::entry::aarch64::TICK_COUNT.load(Ordering::Relaxed), now / (hz / 1000)))
         } else {

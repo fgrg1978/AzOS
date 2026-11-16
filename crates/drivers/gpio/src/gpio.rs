@@ -104,7 +104,7 @@ static EDGE_COUNT: AtomicU32 = AtomicU32::new(0);
 /// An edge of the armed pin was taken (acknowledged and masked): stamp it and
 /// wake its task. Interrupt context, or the simulation's injector.
 fn edge_taken() -> bool {
-    EDGE_STAMP.store(azos_drv_sys::timebase::now(), EdgeOrdering::Relaxed);
+    EDGE_STAMP.store(azos_time::now(), EdgeOrdering::Relaxed);
     EDGE_COUNT.fetch_add(1, EdgeOrdering::Release);
     EDGE_WAKER.get().is_some_and(|wake| wake())
 }
@@ -850,7 +850,7 @@ pub mod k1 {
     pub fn gpio_attach(base: usize, line: u32) -> Result<(), Taken> {
         WINDOW.attach(base)?;
         LINE.store(line, Ordering::Release);
-        azos_drv_sys::kprintln!("[GPIO] SpacemiT K1 controller @ {:#010x} ({} of {} pins exposed)",
+        azos_records::kprintln!("[GPIO] SpacemiT K1 controller @ {:#010x} ({} of {} pins exposed)",
             base, GPIO_MAX_PINS, PINS);
         Ok(())
     }

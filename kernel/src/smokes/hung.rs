@@ -74,7 +74,7 @@ fn hang_records(from: u64, mut each: impl FnMut(u32, u8, [u64; 3])) {
 }
 
 fn now() -> u64 {
-    azos_drv_sys::timebase::now()
+    azos_time::now()
 }
 
 azos_ktest::ktest_late! {

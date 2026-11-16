@@ -839,7 +839,7 @@ impl ReqQueue {
                 if !cfg!(feature = "queue-foreign-tag-canary") {
                     self.broken.store(true, Ordering::SeqCst);
                 }
-                azos_drv_sys::kerr!("[BLOCK] the device completed tag {} that no command holds: no more commands are started on it", d.tag);
+                azos_records::kerr!("[BLOCK] the device completed tag {} that no command holds: no more commands are started on it", d.tag);
                 continue;
             };
             self.complete(hw, d.tag, g, d.status);

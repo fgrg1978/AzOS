@@ -19,14 +19,14 @@ use crate::caller::Caller;
 /// `task_yield` is not one: on an idle hart it returns at once and the wait
 /// becomes a spin.
 pub fn nap() {
-    let now = azos_drv_sys::timebase::now();
-    azos_sched::task_block(azos_sched::WaitReason::Timer(now + azos_drv_sys::timebase::TIMER_FREQ / 1000));
+    let now = azos_time::now();
+    azos_sched::task_block(azos_sched::WaitReason::Timer(now + azos_time::TIMER_FREQ / 1000));
 }
 
 /// [`azos_net::ntp::status`] in the interface's units.
 fn ntp_status() -> NtpStatus {
     let s = azos_net::ntp::status();
-    let ms = azos_abi::time::ticks_to_ns(s.age_ticks, azos_drv_sys::timebase::TIMER_FREQ) / 1_000_000;
+    let ms = azos_abi::time::ticks_to_ns(s.age_ticks, azos_time::TIMER_FREQ) / 1_000_000;
     NtpStatus {
         server: s.server.map_or(0, u32::from_be_bytes),
         synced: s.synced as u32,

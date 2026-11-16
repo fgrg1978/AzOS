@@ -11,7 +11,7 @@
 //!
 //! * keyboard bytes go through the set-2 decoder ([`super::scancode`]) to
 //!   evdev key events and through the shared keymap ([`super::keymap::route`])
-//!   to a console byte in the UART's RX ring ([`azos_drv_sys::uart::rx_push`]):
+//!   to a console byte in the UART's RX ring ([`azos_console::uart::rx_push`]):
 //!   the same ring, the same single owner of console input, so the
 //!   shell reads a PS/2 keyboard with no UART input at all;
 //! * keys with no byte, the modifier keys, and everything the mouse does (its
@@ -167,7 +167,7 @@ fn publish(ty: u16, code: u16, value: u32, console: bool) -> bool {
         RING_DROPS.fetch_add(1, Ordering::Relaxed);
     }
     if r.wake() {
-        azos_drv_sys::uart::rx_nudge();
+        azos_console::uart::rx_nudge();
     }
     r.wake()
 }
@@ -206,7 +206,7 @@ pub fn irq(line: u32) -> Option<bool> {
         let console = events::console_holds();
         st.feed(aux, b, console, |o| match o {
             Out::Byte(c) => {
-                if azos_drv_sys::uart::rx_push(c) {
+                if azos_console::uart::rx_push(c) {
                     KEY_BYTES.fetch_add(1, Ordering::Relaxed);
                     wake = true;
                 } else {

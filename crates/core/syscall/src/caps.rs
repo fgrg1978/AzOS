@@ -74,7 +74,7 @@ pub(crate) fn sys_cap_derive(ep_raw: u64, rights: u64, badge: u64, expiry_ns: u6
     let tid = azos_sched::current_task_tid();
     // A copy born expired is refused before anything is minted (the rule of a
     // capability entry of a message: `ipc_deadline::check_caps`).
-    let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
+    let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
     if azos_decision::rederive::expired(expiry_ns, now) {
         azos_decision::record_slack(
             azos_decision::Rule::DeadlineExpired,

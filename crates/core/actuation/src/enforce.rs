@@ -4,7 +4,7 @@
 //! extensions register, each at its period, in one kernel task. What it runs
 //! enforces (latches the e-stop, records why); choosing a motion is ring 3's.
 
-use azos_drv_sys::timebase::{freq, now};
+use azos_time::{freq, now};
 
 /// Its priority: in the real-time band with the system watchdog, below the
 /// effect loops it never preempts.

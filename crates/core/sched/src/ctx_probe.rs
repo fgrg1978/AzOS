@@ -63,8 +63,8 @@ pub fn fail(site: u8, cpu: usize, idx: usize, other: usize, what: &str, val: usi
          t.context.ra as usize, t.context.sp as usize)
     } else { (0, 0, 0, 0, 0) };
     let otid = if other < MAX_TASKS { unsafe { task_ref(other).tid } } else { 0 };
-    azos_drv_sys::uart::console_bypass_for_halt();
-    azos_drv_sys::kerr!(
+    azos_records::log::bypass_for_halt();
+    azos_records::kerr!(
         "[CTXPROBE] site={} cpu={} slot={} tid={} ({}) state={} ready_site={:#x} saved ra={:#x} sp={:#x}; other slot={} tid={} ({}); {}={:#x}",
         site, cpu, idx, tid, name(idx), st, rs, ra, ssp, other, otid, name(other), what, val);
     panic!("ctx-probe");

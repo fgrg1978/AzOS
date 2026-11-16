@@ -16,13 +16,6 @@
 # The driver name is what the kernel's driver registry binds
 # (kernel/src/boot/hwbus.rs).
 
-# The console UART. It is brought up before the bus (the boot log needs it),
-# so its binding records the device as the kernel's, not probes it.
-uart             dt:ns16550a   boot
-uart             dt:arm,pl011   boot
-uart             dt:starfive,jh7110-uart   boot
-uart             dt:spacemit,k1-uart   boot
-
 # JH7110 watchdog (`watchdog@13070000`, StarFive WDT-L). `boot`: the safety
 # net. It binds in the first stage after the SoC frameworks (clock and reset
 # on), long before sys-wdt arms it, and no topology can refuse it.

@@ -152,7 +152,7 @@ impl ArchEntry for Entry {
     /// The first tick for this hart (SBI `set_timer` / `stimecmp`).
     #[inline(always)]
     fn secondary_timer_init(&self, cpu: usize) {
-        azos_drv_sys::timebase::set_next_tick(cpu as u32);
+        azos_time::set_next_tick(cpu as u32);
     }
 
     /// Nothing to publish: `kernel_main` on riscv64 does not wait for a
@@ -169,7 +169,7 @@ impl ArchEntry for Entry {
     }
 
     fn vdso_clock(&self) -> Option<(u64, u64)> {
-        let now = azos_drv_sys::timebase::now();
-        Some((azos_actuation::watchdog::ticks(), now / (azos_drv_sys::timebase::TIMER_FREQ / 1000)))
+        let now = azos_time::now();
+        Some((azos_actuation::watchdog::ticks(), now / (azos_time::TIMER_FREQ / 1000)))
     }
 }

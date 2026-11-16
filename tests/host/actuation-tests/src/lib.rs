@@ -41,7 +41,8 @@
 //! FAIL. `--features durable-staging-canary` (a batch leaves RAM before the
 //! write): `a_cut_flush_keeps_…` and the power-cut model must FAIL.
 
-extern crate beh_test_drivers as azos_drv_sys;
+extern crate beh_test_drivers as azos_time;
+extern crate beh_test_drivers as azos_console;
 
 #[allow(dead_code)]
 #[path = "../../../../crates/core/actuation/src/logger.rs"]

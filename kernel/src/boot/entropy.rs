@@ -51,7 +51,7 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
             kprintln!("[ENTROPY] pool seeded: {} bytes from virtio-rng", n);
         }
         SeedRead::NotPresent => {}
-        SeedRead::Failed(why) => azos_drv_sys::kerr!(
+        SeedRead::Failed(why) => azos_records::kerr!(
             "[ENTROPY] FAILED: virtio-rng present, pool unseeded ({})", why),
     }
     let credit = CpuCredit::CONFIG;
@@ -64,7 +64,7 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
             if credited != 0 && azos_crypto::entropy::seeded() {
                 kprintln!("[ENTROPY] pool seeded: {} bytes from {} (credited {})", got.bytes, name, credited);
             } else if credited != 0 {
-                azos_drv_sys::kwarn!("[ENTROPY] cpu source: only {} bytes from {} before it stopped \
+                azos_records::kwarn!("[ENTROPY] cpu source: only {} bytes from {} before it stopped \
                                       delivering (credited {}, short of a seed)", got.bytes, name, credited);
             } else if credit == CpuCredit::Credit {
                 kprintln!("[ENTROPY] cpu source: {} bytes from {} mixed, not credited \
@@ -88,7 +88,7 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
                 if credited && azos_crypto::entropy::seeded() {
                     kprintln!("[ENTROPY] pool seeded: {} bytes from the TPM (credited)", tpm.len());
                 } else if credited {
-                    azos_drv_sys::kwarn!("[ENTROPY] TPM source: {} bytes mixed, credited, short of a seed", tpm.len());
+                    azos_records::kwarn!("[ENTROPY] TPM source: {} bytes mixed, credited, short of a seed", tpm.len());
                 } else {
                     kprintln!("[ENTROPY] TPM source: {} bytes mixed, not credited \
                                (ENTROPY_TPM_SOURCE=mix-only)", tpm.len());
@@ -99,7 +99,7 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
     #[cfg(not(feature = "tpm"))]
     let _ = dtb_ptr;
     if matches!(virtio, SeedRead::NotPresent) && !azos_crypto::entropy::seeded() {
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[ENTROPY] pool unseeded: no entropy device; ids, ISN secret and link keys \
              use runtime counters, stack canary fixed");
     }
@@ -135,7 +135,7 @@ pub(crate) fn install_stack_canary() {
         if azos_sched::scheduler::set_stack_canary(u64::from_le_bytes(c)) {
             kprintln!("[SEC] Stack canary drawn from the entropy pool");
         } else {
-            azos_drv_sys::kerr!("[SEC] Stack canary FAILED: pool seeded but the canary was refused \
+            azos_records::kerr!("[SEC] Stack canary FAILED: pool seeded but the canary was refused \
                        (a task already exists, or it was already set)");
         }
     }
@@ -232,7 +232,7 @@ pub(crate) fn install_entropy_seed() {
                 Ok(false) => kprintln!(
                     "[ENTROPY] persisted seed: rewritten, flush unsupported by the device \
                      (durability unconfirmed)"),
-                Err(()) => azos_drv_sys::kerr!(
+                Err(()) => azos_records::kerr!(
                     "[ENTROPY] persisted seed: REWRITE FAILED — the seed just read is still on \
                      the medium and will be read again"),
             }
@@ -258,7 +258,7 @@ pub(crate) fn entropy_seed_refresh_at_power_off() {
                 Ok(false) => kprintln!(
                     "[ENTROPY] persisted seed: refreshed at orderly power-off, flush unsupported \
                      (durability unconfirmed)"),
-                Err(()) => azos_drv_sys::kerr!(
+                Err(()) => azos_records::kerr!(
                     "[ENTROPY] persisted seed: power-off refresh FAILED — the seed written at \
                      boot stays"),
             }

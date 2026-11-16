@@ -76,7 +76,7 @@ use azos_devif::sound::{
 };
 use azos_dma::Direction;
 use azos_drv_api::block::DeviceWait;
-use azos_drv_sys::{kprintln, timebase};
+use azos_records::kprintln;
 use azos_sync::kmutex::Mutex;
 use azos_sync::SpinLock;
 
@@ -225,7 +225,7 @@ impl Transport {
     /// Status 0, and the device says it took it (virtio 1.x spec §2.4): it no
     /// longer touches anything it was given. `false`: within [`WAIT_MS`] it did not.
     fn reset(&self) -> bool {
-        let deadline = timebase::now().saturating_add(ticks(WAIT_MS));
+        let deadline = azos_time::now().saturating_add(ticks(WAIT_MS));
         loop {
             let done = match *self {
                 #[cfg(test)]
@@ -248,7 +248,7 @@ impl Transport {
             if done {
                 return true;
             }
-            if timebase::now() >= deadline {
+            if azos_time::now() >= deadline {
                 return false;
             }
             core::hint::spin_loop();
@@ -766,7 +766,7 @@ struct Ctl {
 unsafe impl Send for Ctl {}
 
 fn ticks(ms: u64) -> u64 {
-    timebase::TIMER_FREQ * ms / 1000
+    azos_time::TIMER_FREQ * ms / 1000
 }
 
 impl Ctl {
@@ -787,13 +787,13 @@ impl Ctl {
     /// [`WAIT_MS`].
     fn wait(&mut self) -> Option<usize> {
         azos_sync::lockdep::might_wait_device("virtio-snd control");
-        let deadline = timebase::now().saturating_add(ticks(WAIT_MS));
+        let deadline = azos_time::now().saturating_add(ticks(WAIT_MS));
         loop {
             // SAFETY: the queue is initialised and ours under the lock.
             if let Some((head, _)) = unsafe { virtq_poll_with_len(&mut self.vq) } {
                 return Some(head);
             }
-            let now = timebase::now();
+            let now = azos_time::now();
             if now >= deadline {
                 return None;
             }

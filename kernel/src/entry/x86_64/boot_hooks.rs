@@ -6,7 +6,7 @@
 //! information, ACPI, APIC, timer, SMP) are implemented over
 //! `azos_arch::{firmware::{platform, acpi}, irq::{apic, ioapic}, timer, smp}`.
 
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 use azos_arch::firmware::platform::{platform, Source};
 
@@ -96,7 +96,7 @@ pub fn firmware_table(_hart_id: usize, fw_table: usize, _dt: Option<azos_dtb::Dt
     crate::entry::x86_64::ext::limine::log_boot_info();
     let p = platform();
     match p.start_info {
-        None => azos_drv_sys::kwarn!("[BOOT] {} start_info at {:#x}: bad magic (want {:#x})",
+        None => azos_records::kwarn!("[BOOT] {} start_info at {:#x}: bad magic (want {:#x})",
                                      boot_protocol(), fw_table, azos_arch::firmware::bootinfo::PVH_MAGIC),
         Some(si) => kprintln!("[BOOT] {} v{} flags={:#x} modules={} rsdp={:#x}",
                               boot_protocol(), si.version, si.flags, si.nr_modules, si.rsdp_paddr),
@@ -109,7 +109,7 @@ pub fn firmware_table(_hart_id: usize, fw_table: usize, _dt: Option<azos_dtb::Dt
         }
     }
     if p.memmap_dropped != 0 {
-        azos_drv_sys::kwarn!("[MEM] {} memory-map entries past the {} kept were ignored",
+        azos_records::kwarn!("[MEM] {} memory-map entries past the {} kept were ignored",
                              p.memmap_dropped, azos_arch::firmware::bootinfo::MAX_MEM_ENTRIES);
     }
     kprintln!("[MEM] RAM: {} KiB", ram / 1024);
@@ -117,7 +117,7 @@ pub fn firmware_table(_hart_id: usize, fw_table: usize, _dt: Option<azos_dtb::Dt
         let line = core::str::from_utf8(p.cmdline()).unwrap_or("<not UTF-8>");
         kprintln!("[BOOT] cmdline: {}", line);
         if p.cmdline_full_len > p.cmdline_len {
-            azos_drv_sys::kwarn!("[BOOT] cmdline cut at {} of {} bytes (X86_CMDLINE_MAX)",
+            azos_records::kwarn!("[BOOT] cmdline cut at {} of {} bytes (X86_CMDLINE_MAX)",
                                  p.cmdline_len, p.cmdline_full_len);
         }
     }
@@ -125,7 +125,7 @@ pub fn firmware_table(_hart_id: usize, fw_table: usize, _dt: Option<azos_dtb::Dt
         None => kprintln!("[ACPI] RSDP {:#x} ({}) rev {} via {}: {} tables, {} bad",
                           p.acpi.rsdp, source_name(p.rsdp_source), p.acpi.revision,
                           if p.acpi.xsdt { "XSDT" } else { "RSDT" }, p.acpi.n_tables, p.acpi.bad_tables),
-        Some(e) => azos_drv_sys::kwarn!("[ACPI] no usable tables ({:?}): one CPU, IOAPIC at {:#x}",
+        Some(e) => azos_records::kwarn!("[ACPI] no usable tables ({:?}): one CPU, IOAPIC at {:#x}",
                                         e, azos_limits::X86_IOAPIC_FALLBACK_BASE),
     }
     for &(sig, pa, len) in p.acpi.tables() {
@@ -173,10 +173,10 @@ pub fn firmware_table(_hart_id: usize, fw_table: usize, _dt: Option<azos_dtb::Dt
         }
     }
     if p.acpi.dmar.is_some_and(|d| d.malformed + d.skipped != 0) || p.acpi.ivrs.is_some_and(|i| i.malformed + i.skipped != 0) {
-        azos_drv_sys::kwarn!("[ACPI] IOMMU table: malformed or surplus entries were skipped");
+        azos_records::kwarn!("[ACPI] IOMMU table: malformed or surplus entries were skipped");
     }
     if p.virtio_bad != 0 {
-        azos_drv_sys::kwarn!("[VIRTIO] {} malformed virtio_mmio.device= entries ignored", p.virtio_bad);
+        azos_records::kwarn!("[VIRTIO] {} malformed virtio_mmio.device= entries ignored", p.virtio_bad);
     }
     kprintln!("[VIRTIO] {} virtio-mmio transport(s) from the {}", p.n_virtio, source_name(p.virtio_source));
     let (image_start, kernel_end) =
@@ -184,7 +184,7 @@ pub fn firmware_table(_hart_id: usize, fw_table: usize, _dt: Option<azos_dtb::Dt
     // SAFETY: boot CPU, after `discover`, identity map live, no AP started.
     match unsafe { azos_arch::smp::install(image_start, kernel_end) } {
         Ok(pa) => kprintln!("[SMP] AP trampoline at {:#x} (STARTUP vector {:#x})", pa, pa >> 12),
-        Err(e) => azos_drv_sys::kwarn!("[SMP] no AP start possible: {:?}", e),
+        Err(e) => azos_records::kwarn!("[SMP] no AP start possible: {:?}", e),
     }
 }
 
@@ -195,7 +195,7 @@ pub fn irqchip_probe(_fw: &()) {
     kprintln!("[APIC] {} mode ({}), LAPIC {:#x}, boot CPU APIC ID {}",
               if x2 { "x2APIC" } else { "xAPIC" }, why.label(), p.lapic_pa, p.bsp_apic_id);
     if !x2 && p.apic_ids[..p.n_cpus].iter().any(|&id| id > 254) {
-        azos_drv_sys::kwarn!("[APIC] APIC IDs above 254 cannot be addressed in xAPIC mode: those CPUs stay parked");
+        azos_records::kwarn!("[APIC] APIC IDs above 254 cannot be addressed in xAPIC mode: those CPUs stay parked");
     }
     if let Some(m) = p.madt() {
         for io in m.ioapics() {
@@ -205,7 +205,7 @@ pub fn irqchip_probe(_fw: &()) {
             kprintln!("[APIC] override: ISA IRQ {} -> GSI {} (flags {:#x})", o.source, o.gsi, o.flags);
         }
         if m.malformed != 0 {
-            azos_drv_sys::kwarn!("[APIC] {} malformed MADT entries skipped", m.malformed);
+            azos_records::kwarn!("[APIC] {} malformed MADT entries skipped", m.malformed);
         }
     }
 }
@@ -344,7 +344,7 @@ fn mitigations() {
         // SAFETY: boot CPU, before any other CPU runs and before `vmm::enable_paging`
         // makes the text read-only (this hook runs from `cpu_features`).
         if !unsafe { azos_arch::ext::mitigations::patch_thunk(&plan) } {
-            azos_drv_sys::kerr!("[MITIGATE] FAILED: the indirect-branch thunk did not take its patch");
+            azos_records::kerr!("[MITIGATE] FAILED: the indirect-branch thunk did not take its patch");
         }
     }
     let id = pr.ident;
@@ -360,7 +360,7 @@ fn mitigations() {
         r.spectre_v2.label(), r.bhi.label(), r.retbleed.label(), r.srso.label(), r.zenbleed.label());
     for (name, v) in r.rows() {
         if let Verdict::Vulnerable(why) = v {
-            azos_drv_sys::kwarn!("[MITIGATE] {} is vulnerable: {}", name, why);
+            azos_records::kwarn!("[MITIGATE] {} is vulnerable: {}", name, why);
         }
     }
     let (sc, efer) = azos_arch::ext::mitigations::readback_this_cpu();
@@ -406,7 +406,7 @@ pub fn firmware_memory(_fw: &()) -> azos_arch::FirmwareMemory {
         .map(|e| e.addr.saturating_add(e.size).saturating_sub(e.addr.max(RAM_LIMIT)))
         .sum();
     if high != 0 {
-        azos_drv_sys::kwarn!("[MEM] {} MiB of RAM above the first {} GiB the boot tables reach not used",
+        azos_records::kwarn!("[MEM] {} MiB of RAM above the first {} GiB the boot tables reach not used",
                              high >> 20, RAM_LIMIT >> 30);
     }
     let (mem_start, mem_size, from_firmware) = match azos_arch::firmware::bootinfo::ram_span(p.memmap(), RAM_LIMIT) {
@@ -506,7 +506,7 @@ pub fn firmware_done(_fw_table: usize, num_cpus: usize) {
         kprintln!("[SMP] CPU {}: APIC ID {}", cpu, p.apic_ids[cpu]);
     }
     if p.cpus_over_limit != 0 {
-        azos_drv_sys::kwarn!("[SMP] {} CPU(s) past NR_CPUS={} not used", p.cpus_over_limit, azos_limits::NR_CPUS);
+        azos_records::kwarn!("[SMP] {} CPU(s) past NR_CPUS={} not used", p.cpus_over_limit, azos_limits::NR_CPUS);
     }
 }
 
@@ -549,7 +549,7 @@ pub fn reserve_firmware_table(_fw_table: usize) {
     // (it holds no address), so PTE inversion holds only while nothing lives there.
     if azos_arch_api::isa::x86_64::MIT_L1TF.allowed() {
         if azos_mm::pmm::range_is_free(0, azos_arch::PAGE_SIZE) {
-            azos_drv_sys::kerr!("[MITIGATE] FAILED: frame 0 is allocatable; L1TF's PTE inversion needs it reserved");
+            azos_records::kerr!("[MITIGATE] FAILED: frame 0 is allocatable; L1TF's PTE inversion needs it reserved");
         } else {
             kprintln!("[MITIGATE] frame 0 reserved: not-present PTEs name no data (L1TF)");
         }
@@ -651,7 +651,7 @@ pub fn kernel_mmio_windows() -> impl Iterator<Item = (usize, usize)> {
         kprintln!("[MM] Direct map at {:#x}: RAM 0..{:#x} in {} leaves, {} KiB of E820 holes left unmapped",
                   dmb, end, leaves, holes >> 10);
     } else {
-        azos_drv_sys::kerr!("[MM] FAILED: direct map: {} of {} leaves touch an E820 hole (first VA {:#x})",
+        azos_records::kerr!("[MM] FAILED: direct map: {} of {} leaves touch an E820 hole (first VA {:#x})",
                             bad, leaves, first);
     }
     let p = platform();
@@ -720,7 +720,7 @@ pub fn mmu_enabled() {
         let pa = azos_mm::addr::virt_to_phys(unsafe { &crate::_text_start as *const u8 as usize });
         let ok = azos_mm::vmm::map(azos_mm::vmm::kernel_pagetable(), pa, pa,
                                    azos_arch::PagePerms::KERNEL_RO).is_ok();
-        azos_drv_sys::kwarn!("[CANARY] x86-low-alias: kernel text PA {:#x} mapped 1:1 in the low half ({})",
+        azos_records::kwarn!("[CANARY] x86-low-alias: kernel text PA {:#x} mapped 1:1 in the low half ({})",
                              pa, if ok { "mapped" } else { "map failed" });
     }
     use azos_arch_api::isa::{x86_64 as p, ExtPolicy};
@@ -796,8 +796,8 @@ pub fn restrict_low_half() {
     match a.first_ram {
         None if live => kprintln!("[MM] Low half is device-only: {} MMIO pages, RAM unreachable by PA",
                                   a.device_pages),
-        None => azos_drv_sys::kerr!("[MM] FAILED: low half: the live CR3 is not the kernel's table {:#x}", kpt),
-        Some((va, pa)) => azos_drv_sys::kerr!(
+        None => azos_records::kerr!("[MM] FAILED: low half: the live CR3 is not the kernel's table {:#x}", kpt),
+        Some((va, pa)) => azos_records::kerr!(
             "[MM] FAILED: low half maps {} RAM page(s) (first VA {:#x} -> PA {:#x}) beside {} MMIO pages",
             a.ram_pages, va, pa, a.device_pages),
     }
@@ -811,13 +811,13 @@ pub fn verify_guards() {
     if azos_mm::vmm::translate(kpt, 0).is_none() {
         kprintln!("[MM] Null guard readback: page 0 unmapped");
     } else {
-        azos_drv_sys::kerr!("[MM] FAILED: null guard readback — page 0 still translates");
+        azos_records::kerr!("[MM] FAILED: null guard readback — page 0 still translates");
     }
     let (unmapped, total) = azos_sched::stack_guard_readback();
     if unmapped == total {
         kprintln!("[MM] Stack guard readback: {}/{} stack bottoms unmapped", unmapped, total);
     } else {
-        azos_drv_sys::kerr!("[MM] FAILED: stack guard readback — {}/{} stack bottoms unmapped",
+        azos_records::kerr!("[MM] FAILED: stack guard readback — {}/{} stack bottoms unmapped",
                             unmapped, total);
     }
 }
@@ -961,7 +961,7 @@ pub fn kernel_line_release(gsi: u32, _: u32) {
 pub fn net_mmio_unmask(_hart: usize, line: u32) {
     // A line that failed to unmask leaves the NIC polled, silently (K1 L8).
     if !azos_arch::irq::ioapic::set_masked(line, false) {
-        azos_drv_sys::kwarn!("[APIC] NIC GSI {} not unmasked: no IOAPIC pin serves it", line);
+        azos_records::kwarn!("[APIC] NIC GSI {} not unmasked: no IOAPIC pin serves it", line);
     }
 }
 
@@ -1011,7 +1011,7 @@ fn send_tlb_ipi(mut mask: usize) {
         let cpu = mask.trailing_zeros() as usize;
         mask &= mask - 1;
         if !azos_arch::irq::apic::send_ipi(cpu, azos_arch::irq::encode::TLB_VECTOR) {
-            azos_drv_sys::kerr!("[TLB] CPU {} has no reachable APIC ID: shootdown IPI not sent", cpu);
+            azos_records::kerr!("[TLB] CPU {} has no reachable APIC ID: shootdown IPI not sent", cpu);
         }
     }
 }
@@ -1034,13 +1034,13 @@ pub fn console_irq(_hart_id: usize, _fw_table: usize) {
     if azos_arch::irq::ioapic::route(gsi, azos_arch::irq::apic::id(), level, active_low, false) {
         azos_irq::user_irq::mark_kernel(gsi);
         crate::entry::x86_64::irq::COM1_GSI.store(gsi, core::sync::atomic::Ordering::Relaxed);
-        azos_drv_sys::uart::enable_irq();
+        azos_console::uart::enable_irq();
         kprintln!("[UART] COM1 RX interrupt on GSI {} ({}, active-{})", gsi,
                   if level { "level" } else { "edge" }, if active_low { "low" } else { "high" });
         // The same line now feeds COM1 from the console's TX ring.
-        azos_drv_sys::uart::enable_tx_irq();
+        azos_console::uart::enable_tx_irq();
     } else {
-        azos_drv_sys::kwarn!("[UART] COM1 GSI {} not routable: console stays polled", gsi);
+        azos_records::kwarn!("[UART] COM1 GSI {} not routable: console stays polled", gsi);
     }
 }
 
@@ -1090,11 +1090,11 @@ pub fn timer_init() {
     if !timer::deadline_mode() {
         match timer::calibrate_lapic() {
             Some(hz) => kprintln!("[TIMER] LAPIC timer {} Hz (divide {})", hz, azos_limits::X86_LAPIC_TIMER_DIVIDE),
-            None => azos_drv_sys::kerr!("[TIMER] FAILED: the LAPIC timer did not count"),
+            None => azos_records::kerr!("[TIMER] FAILED: the LAPIC timer did not count"),
         }
     }
     timer::init_local();
-    let hz = azos_drv_sys::timebase::sched_hz_get();
+    let hz = azos_time::sched_hz_get();
     let period = core::cmp::max(1, timer::TICK_HZ / hz);
     crate::entry::x86_64::irq::arm_periodic_timer(period);
     kprintln!("[TIMER] periodic tick armed: period={} ticks (~{} Hz)", period, hz);
@@ -1127,7 +1127,7 @@ fn machine_check_smoke() {
         (azos_arch::mmu::cpu::read_cr4() & azos_arch::ext::mce::CR4_MCE != 0) as u8, before);
     // SAFETY: #MC is a gate on its own IST stack; the handler does not return.
     unsafe { core::arch::asm!("int 18", options(nostack)) };
-    azos_drv_sys::kerr!("[MCE] FAILED: the machine check returned");
+    azos_records::kerr!("[MCE] FAILED: the machine check returned");
 }
 
 /// Three facts the rest of the boot relies on, each printed PASS/FAILED:
@@ -1145,7 +1145,7 @@ fn interrupt_selftests() {
     if after == x + 1 {
         kprintln!("[TRAP] int3 self-test: PASS (returned)");
     } else {
-        azos_drv_sys::kerr!("[TRAP] FAILED: int3 self-test: {} breakpoints counted, expected {}", after - x, 1);
+        azos_records::kerr!("[TRAP] FAILED: int3 self-test: {} breakpoints counted, expected {}", after - x, 1);
     }
 
     let n = crate::entry::x86_64::trap::NMIS.load(Ordering::Relaxed);
@@ -1158,7 +1158,7 @@ fn interrupt_selftests() {
     if sent && crate::entry::x86_64::trap::NMIS.load(Ordering::Relaxed) > n {
         kprintln!("[TRAP] NMI self-test: PASS (IST {} returned)", azos_arch::trap::idt::ist_for(azos_arch::trap::idt::NMI));
     } else {
-        azos_drv_sys::kerr!("[TRAP] FAILED: NMI self-test: sent={} taken={}", sent,
+        azos_records::kerr!("[TRAP] FAILED: NMI self-test: sent={} taken={}", sent,
             crate::entry::x86_64::trap::NMIS.load(Ordering::Relaxed) - n);
     }
 
@@ -1172,17 +1172,17 @@ fn interrupt_selftests() {
     }
     let got = tick.load(Ordering::Acquire) - before;
     let ms = ARCH.now_ticks().wrapping_sub(start) / (hz / 1000).max(1);
-    let want_ms = 1000 * TICK_TARGET / azos_drv_sys::timebase::sched_hz_get().max(1);
+    let want_ms = 1000 * TICK_TARGET / azos_time::sched_hz_get().max(1);
     if got >= TICK_TARGET {
         kprintln!("[TIMER] tick self-test: PASS ({} ticks in {} ms, expected ~{} ms)", got, ms, want_ms);
     } else {
-        azos_drv_sys::kerr!("[TIMER] FAILED: only {} of {} ticks in {} ms (expected ~{} ms)", got, TICK_TARGET, ms, want_ms);
+        azos_records::kerr!("[TIMER] FAILED: only {} of {} ticks in {} ms (expected ~{} ms)", got, TICK_TARGET, ms, want_ms);
     }
     // The boot CPU's interrupt stack (`cpu_init` armed it) still carries its
     // magic word once the ticks above were taken: the check riscv64 and
     // aarch64 make after their tick wait.
     if !crate::boot::irq_stack_magic_intact(0) {
-        azos_drv_sys::kerr!("[IRQSTACK] FAILED: cpu 0's IRQ-stack magic word was overwritten (overflow)");
+        azos_records::kerr!("[IRQSTACK] FAILED: cpu 0's IRQ-stack magic word was overwritten (overflow)");
     }
 }
 
@@ -1305,7 +1305,7 @@ pub fn arch_map_late_mmio() {
     #[cfg(feature = "pci")]
     if let Some((base, _)) = pci_ecam_bus0() {
         if !crate::boot::map_mmio_region(base, ECAM_BUS0_SIZE as usize) {
-            azos_drv_sys::kwarn!("[PCI] ECAM {:#x} (+{:#x}) not mapped", base, ECAM_BUS0_SIZE);
+            azos_records::kwarn!("[PCI] ECAM {:#x} (+{:#x}) not mapped", base, ECAM_BUS0_SIZE);
         }
     }
 }
@@ -1328,7 +1328,7 @@ pub fn arch_enter_scheduler(_hart_id: usize) -> ! {
     // ring, a FIFO load per THR-empty interrupt (interrupts are on since
     // `timer_init`). The x86 boot row reads this line; `console-tx-sync`
     // (its canary) leaves the console polled.
-    let (tx_on, tx_hwm, tx_irqs) = azos_drv_sys::uart::console_tx_stats();
+    let (tx_on, tx_hwm, tx_irqs) = azos_console::uart::console_tx_stats();
     kprintln!("[UART] COM1 TX {} ({} THR-empty interrupt(s), ring high-water {} B)",
               if tx_on && tx_irqs > 0 { "interrupt-driven" } else { "polled" }, tx_irqs, tx_hwm);
     kprintln!("[SCHED] Starting scheduler on boot CPU — tasks will now preempt...");

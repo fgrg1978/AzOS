@@ -104,8 +104,8 @@ struct KClock;
 
 impl KClock {
     fn us() -> u64 {
-        (azos_drv_sys::timebase::now() as u128 * 1_000_000
-            / (azos_drv_sys::timebase::TIMER_FREQ as u128).max(1)) as u64
+        (azos_time::now() as u128 * 1_000_000
+            / (azos_time::TIMER_FREQ as u128).max(1)) as u64
     }
 }
 
@@ -205,7 +205,7 @@ fn probe(_dtb_ptr: usize) -> Option<(Iface, &'static str)> {
     let table = match Tpm2Table::parse(bytes) {
         Ok(t) => t,
         Err(e) => {
-            azos_drv_sys::kwarn!("[TPM] the ACPI TPM2 table is unusable ({:?}): TPM not used", e);
+            azos_records::kwarn!("[TPM] the ACPI TPM2 table is unusable ({:?}): TPM not used", e);
             return None;
         }
     };
@@ -229,7 +229,7 @@ fn probe(_dtb_ptr: usize) -> Option<(Iface, &'static str)> {
             let buf = match crb::read_buffers(&window(control_area)) {
                 Ok(b) => b,
                 Err(e) => {
-                    azos_drv_sys::kwarn!("[TPM] ACPI TPM2 CRB at {:#x}: its control area names no usable buffers \
+                    azos_records::kwarn!("[TPM] ACPI TPM2 CRB at {:#x}: its control area names no usable buffers \
                                           ({:?}): TPM not used", control_area, e);
                     return None;
                 }
@@ -289,13 +289,13 @@ fn probe(dtb_ptr: usize) -> Option<(Iface, &'static str)> {
     // The TPM's SPI is mode 0. A controller that cannot take the part's clock
     // keeps the one it has: slower, and the same bytes.
     if !port.set_mode(0).is_ok() {
-        azos_drv_sys::kwarn!("[TPM] spi.{}.{}: the controller refused mode 0: TPM not used", bus, cs);
+        azos_records::kwarn!("[TPM] spi.{}.{}: the controller refused mode 0: TPM not used", bus, cs);
         return None;
     }
     if node.max_hz != 0 {
         let hz = node.max_hz.clamp(azos_devif::spi::SPEED_MIN_HZ, azos_devif::spi::SPEED_MAX_HZ);
         if azos_drv_bus::spi::clock_refusal_is_final(port.set_speed(hz).code) {
-            azos_drv_sys::kwarn!("[TPM] spi.{}.{}: {} Hz is below the SPI clock floor: TPM not used", bus, cs, hz);
+            azos_records::kwarn!("[TPM] spi.{}.{}: {} Hz is below the SPI clock floor: TPM not used", bus, cs, hz);
             return None;
         }
     }
@@ -325,9 +325,9 @@ fn error_code(e: Error) -> u64 {
 /// Is the timebase running? The driver's timeouts are read off it, so a clock
 /// that stands still would make every wait endless.
 fn clock_runs() -> bool {
-    let t0 = azos_drv_sys::timebase::now();
+    let t0 = azos_time::now();
     for _ in 0..1_000_000 {
-        if azos_drv_sys::timebase::now() != t0 {
+        if azos_time::now() != t0 {
             return true;
         }
         core::hint::spin_loop();
@@ -342,7 +342,7 @@ fn clock_runs() -> bool {
 pub(crate) fn init(dtb_ptr: usize) -> bool {
     let Some((iface, via)) = probe(dtb_ptr) else { return false };
     if !clock_runs() {
-        azos_drv_sys::kwarn!("[TPM] the timebase does not advance: TPM not used");
+        azos_records::kwarn!("[TPM] the timebase does not advance: TPM not used");
         return false;
     }
     let mut tpm = Tpm::new(iface);
@@ -354,7 +354,7 @@ pub(crate) fn init(dtb_ptr: usize) -> bool {
         }
     };
     if let Err(e) = tpm.startup(azos_tpm::tpm::StartupType::Clear) {
-        azos_drv_sys::kerr!("[TPM] {}: Startup failed ({:?}): TPM not used", via, e);
+        azos_records::kerr!("[TPM] {}: Startup failed ({:?}): TPM not used", via, e);
         return false;
     }
     kprintln!("[TPM] TPM 2.0 vendor {:#06x} device {:#06x} rev {} via {}", info.vid, info.did, info.rid, via);
@@ -377,7 +377,7 @@ pub(crate) fn shutdown() {
     let Some(mut tpm) = TPM.lock().take() else { return };
     match tpm.shutdown(azos_tpm::tpm::StartupType::State) {
         Ok(()) => kprintln!("[ORDERLY] tpm: TPM2_Shutdown(STATE) ok"),
-        Err(e) => azos_drv_sys::kwarn!("[ORDERLY] tpm: TPM2_Shutdown(STATE) failed ({:?}): the next Startup \
+        Err(e) => azos_records::kwarn!("[ORDERLY] tpm: TPM2_Shutdown(STATE) failed ({:?}): the next Startup \
                    counts an unorderly shutdown", e),
     }
 }
@@ -407,7 +407,7 @@ fn check_banks(tpm: &mut Tpm<Iface>) {
     let banks = match tpm.pcr_banks() {
         Ok(b) => b,
         Err(e) => {
-            azos_drv_sys::kwarn!("[TPM] GetCapability(PCRS) failed ({:?}): the banks are unknown, the boot \
+            azos_records::kwarn!("[TPM] GetCapability(PCRS) failed ({:?}): the banks are unknown, the boot \
                                   extends SHA-256 unchecked", e);
             return;
         }
@@ -415,7 +415,7 @@ fn check_banks(tpm: &mut Tpm<Iface>) {
     kprintln!("[TPM] PCR banks:{}", Banks(banks.banks()));
     if !banks.holds(ALG_SHA256, pcrs.clone()) {
         MEASURE.store(false, Ordering::Relaxed);
-        azos_drv_sys::kwarn!("[TPM] the SHA-256 bank does not hold PCR{}..PCR{} (the firmware's allocation): \
+        azos_records::kwarn!("[TPM] the SHA-256 bank does not hold PCR{}..PCR{} (the firmware's allocation): \
                               the boot is not measured", pcrs.start, pcrs.end - 1);
         return;
     }
@@ -432,7 +432,7 @@ pub(crate) fn random(out: &mut [u8]) -> bool {
     match with(|t| t.get_random(out)) {
         Some(Ok(())) => true,
         Some(Err(e)) => {
-            azos_drv_sys::kerr!("[TPM] GetRandom failed ({:?}): no bytes from the TPM", e);
+            azos_records::kerr!("[TPM] GetRandom failed ({:?}): no bytes from the TPM", e);
             false
         }
         None => false,
@@ -460,7 +460,7 @@ fn extend(stage: Stage, digest: [u8; 32], how: u64) {
         Err(e) => {
             azos_decision::record(Rule::MeasuredBoot, Verdict::Refuse, u32::from(pcr),
                                   [stage as u64, d8, error_code(e)]);
-            azos_drv_sys::kerr!("[TPM] PCR{} extend ({}) FAILED ({:?}): the stage is not measured",
+            azos_records::kerr!("[TPM] PCR{} extend ({}) FAILED ({:?}): the stage is not measured",
                                 pcr, stage.name(), e);
         }
     }
@@ -575,7 +575,7 @@ pub(crate) fn install_keystore_root() -> bool {
         Some(Ok(Some(mut secret))) => {
             if let Some(Err(e)) = locked {
                 azos_crypto::ct::secure_zero(&mut secret);
-                azos_drv_sys::kerr!("[KEYS] TPM NV index {:#010x} could not be locked for the session ({:?}): \
+                azos_records::kerr!("[KEYS] TPM NV index {:#010x} could not be locked for the session ({:?}): \
                                      its secret stays readable, so the tpm_nv backend gets no root", SECRET_INDEX, e);
                 return false;
             }
@@ -588,23 +588,23 @@ pub(crate) fn install_keystore_root() -> bool {
             ok
         }
         Some(Ok(None)) => {
-            azos_drv_sys::kwarn!("[KEYS] TPM NV index {:#010x} holds no secret and the entropy pool is not seeded: \
+            azos_records::kwarn!("[KEYS] TPM NV index {:#010x} holds no secret and the entropy pool is not seeded: \
                                   the tpm_nv backend has no root", SECRET_INDEX);
             false
         }
         Some(Err(Error::NvMismatch)) => {
-            azos_drv_sys::kerr!("[KEYS] TPM NV index {:#010x} exists and is not ours (attributes, size or policy \
+            azos_records::kerr!("[KEYS] TPM NV index {:#010x} exists and is not ours (attributes, size or policy \
                                  differ): the tpm_nv backend has no root", SECRET_INDEX);
             false
         }
         Some(Err(Error::Tpm(azos_tpm::wire::RC_NV_LOCKED))) => {
-            azos_drv_sys::kerr!("[KEYS] TPM NV index {:#010x} is locked: the TPM was not reset since a boot \
+            azos_records::kerr!("[KEYS] TPM NV index {:#010x} is locked: the TPM was not reset since a boot \
                                  read it (a warm restart that kept the TPM's session); the tpm_nv backend \
                                  has no root until a reset", SECRET_INDEX);
             false
         }
         Some(Err(e)) => {
-            azos_drv_sys::kerr!("[KEYS] the TPM NV secret cannot be provisioned or read ({:?}): the tpm_nv \
+            azos_records::kerr!("[KEYS] the TPM NV secret cannot be provisioned or read ({:?}): the tpm_nv \
                                  backend has no root", e);
             false
         }
@@ -651,7 +651,7 @@ fn floor_raise(to: u32) -> Option<u32> {
     match with(|t| t.floor_raise(FLOOR_INDEX, &auth, to))? {
         Ok(now) => Some(now),
         Err(e) => {
-            azos_drv_sys::kerr!("[TPM] OTA floor: raising to {} FAILED ({:?}): the volume's floor holds alone", to, e);
+            azos_records::kerr!("[TPM] OTA floor: raising to {} FAILED ({:?}): the volume's floor holds alone", to, e);
             None
         }
     }
@@ -677,7 +677,7 @@ fn install_floor() {
             if kind == azos_tpm::tpm::Adopted::Undeletable {
                 kprintln!("[TPM] OTA rollback floor: NV index {:#010x} (undeletable), holds epoch {}", FLOOR_INDEX, now);
             } else {
-                azos_drv_sys::kwarn!(
+                azos_records::kwarn!(
                     "[TPM] OTA rollback floor: NV index {:#010x} holds epoch {}, ADVISORY: an owner-hierarchy index, \
                      which whoever can send TPM owner commands can undefine and define again at zero",
                     FLOOR_INDEX, now
@@ -686,10 +686,10 @@ fn install_floor() {
                 azos_decision::record(Rule::HardeningFallback, Verdict::Refuse, FLOOR_ADVISORY, [isa, 0, 0]);
             }
         }
-        Some(Err(Error::NvMismatch)) => azos_drv_sys::kerr!(
+        Some(Err(Error::NvMismatch)) => azos_records::kerr!(
             "[TPM] OTA rollback floor: NV index {:#010x} exists and is not ours (attributes, size or \
              policy differ): not used, the volume's floor holds alone", FLOOR_INDEX),
-        Some(Err(e)) => azos_drv_sys::kerr!(
+        Some(Err(e)) => azos_records::kerr!(
             "[TPM] OTA rollback floor: the NV index cannot be provisioned or read ({:?}): not used, \
              the volume's floor holds alone", e),
         None => {}
@@ -712,7 +712,7 @@ fn chain_increment() -> Option<u64> {
     match with(|t| t.counter_increment(COUNTER_INDEX, &auth))? {
         Ok(v) => Some(v),
         Err(e) => {
-            azos_drv_sys::kerr!("[TPM] security log: NV_Increment FAILED ({:?})", e);
+            azos_records::kerr!("[TPM] security log: NV_Increment FAILED ({:?})", e);
             None
         }
     }
@@ -723,7 +723,7 @@ fn chain_extend(data: &[u8; 32]) -> bool {
     match with(|t| t.nv_extend(CHAIN_INDEX, &auth, data)) {
         Some(Ok(())) => true,
         Some(Err(e)) => {
-            azos_drv_sys::kerr!("[TPM] security log: NV_Extend FAILED ({:?})", e);
+            azos_records::kerr!("[TPM] security log: NV_Extend FAILED ({:?})", e);
             false
         }
         None => false,
@@ -775,7 +775,7 @@ fn install_seclog() {
             let squatted = e == Error::NvMismatch || matches!(e, Error::Tpm(rc) if azos_tpm::tpm::rc_is_auth_refused(rc));
             let reason = if squatted { Reason::IndexUnusable } else { Reason::ReadFailed };
             super::seclog::forward_because(reason);
-            azos_drv_sys::kerr!(
+            azos_records::kerr!(
                 "[TPM] security log: NV indexes {:#010x}/{:#010x} cannot be provisioned or read ({:?}): the seals are forward-only",
                 CHAIN_INDEX, COUNTER_INDEX, e)
         }

@@ -19,7 +19,7 @@
 //!
 //! Kernel only: the host suites drive the ring-side API directly.
 
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_time::{now, TIMER_FREQ};
 use azos_ipc::io_ring::{self, SqpollHooks, SqpollPark, SqpollPass};
 
 /// The hooks `install` registers.
@@ -49,7 +49,7 @@ fn spawn(r: u32, owner_tid: u32) -> Option<u32> {
     let harts = azos_sched::smp::NUM_ONLINE_CPUS.load(core::sync::atomic::Ordering::Acquire);
     if harts < 2 {
         crate::topo_sched::record_refusal(crate::topo_sched::SITE_SQPOLL_SHARED_HART, owner_tid);
-        azos_drv_sys::kwarn!(
+        azos_records::kwarn!(
             "[SQPOLL] refused for tid {}: one online hart, the poller would share it with its owner",
             owner_tid);
         return None;
@@ -120,7 +120,7 @@ fn poller(arg: usize) {
     }
     // Under `-icount` a tick count is an instruction count, so `busy` is the
     // hart time the poller spent in passes and `life` the time it existed.
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[SQPOLL] ring={:#x} passes={} empty={} parks={} ran={} busy_ticks={} life_ticks={} hart={}->{}",
         r, passes, empty, parks, ran, busy, now().wrapping_sub(born),
         first_hart, azos_sched::current_task_hart()

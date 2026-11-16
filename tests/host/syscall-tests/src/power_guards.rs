@@ -31,7 +31,7 @@ fn recorder(kind_code: u8, _reason: u32) {
 fn setup() -> u32 {
     crate::handlers::set_cap_deny_typed_recorder(recorder);
     ENDPOINT_RECORDS.store(0, Ordering::SeqCst);
-    azos_drv_sys::timebase::sched_hz_set(100);
+    azos_time::sched_hz_set(100);
     azos_caps::cap::degraded_set(false);
     let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
     ipc_task_pool::shim_bind(tid, SLOT);
@@ -96,7 +96,7 @@ fn without_the_right_every_operation_is_refused_recorded_and_not_run() {
     assert_eq!(s.set_sched_hz(300).code, outcome::DENIED);
     assert_eq!(s.suspend().code, outcome::DENIED);
     assert_eq!(s.sched_hz().code, outcome::DENIED);
-    assert_eq!(azos_drv_sys::timebase::sched_hz_get(), 100, "the rate moved");
+    assert_eq!(azos_time::sched_hz_get(), 100, "the rate moved");
     assert_eq!(suspends(), before, "a suspend ran");
     assert_eq!(ENDPOINT_RECORDS.load(Ordering::SeqCst), 3, "one record per refusal");
 }
@@ -110,11 +110,11 @@ fn read_only_reads_and_write_only_writes() {
     let mut ro = server(tid, CapPerms::READ);
     assert_eq!(ro.sched_hz(), Out::ok(100));
     assert_eq!(ro.set_sched_hz(300).code, outcome::DENIED);
-    assert_eq!(azos_drv_sys::timebase::sched_hz_get(), 100);
+    assert_eq!(azos_time::sched_hz_get(), 100);
     let mut wo = server(tid, CapPerms::WRITE);
     assert_eq!(wo.sched_hz().code, outcome::DENIED);
     assert_eq!(wo.set_sched_hz(300), Out::ok(()));
-    assert_eq!(azos_drv_sys::timebase::sched_hz_get(), 300);
+    assert_eq!(azos_time::sched_hz_get(), 300);
     assert_eq!(ENDPOINT_RECORDS.load(Ordering::SeqCst), 2);
 }
 
@@ -134,7 +134,7 @@ fn containment_refuses_the_acting_class_only() {
     azos_caps::cap::degraded_set(false);
     assert_eq!(write.code, outcome::DENIED, "a contained system must not change the rate");
     assert_eq!(read, Out::ok(100), "observation stays live");
-    assert_eq!(azos_drv_sys::timebase::sched_hz_get(), 100);
+    assert_eq!(azos_time::sched_hz_get(), 100);
 }
 
 /// A rate out of range is `BAD_ARGUMENT` after the right was checked, with
@@ -147,7 +147,7 @@ fn a_rate_out_of_range_is_a_bad_argument() {
     for hz in [0, POWER_SCHED_HZ_MIN - 1, POWER_SCHED_HZ_MAX + 1] {
         assert_eq!(s.set_sched_hz(hz).code, outcome::BAD_ARGUMENT, "{hz}");
     }
-    assert_eq!(azos_drv_sys::timebase::sched_hz_get(), 100);
+    assert_eq!(azos_time::sched_hz_get(), 100);
     assert_eq!(ENDPOINT_RECORDS.load(Ordering::SeqCst), 0, "a bad argument is not a refusal");
 }
 

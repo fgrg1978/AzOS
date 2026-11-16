@@ -20,7 +20,7 @@ pub fn run_all_quiescent(iters: u64) -> u32 {
 
 fn finish(base: u32, iters: u64) -> u32 {
     let n = base.saturating_add(protocol::run(iters));
-    azos_drv_sys::kconsoleln!("[BENCH-RES] ── robot run_all done emitted={} ──", n);
+    azos_records::kconsoleln!("[BENCH-RES] ── robot run_all done emitted={} ──", n);
     n
 }
 
@@ -59,7 +59,7 @@ fn cmd_bench(args: &[&[u8]]) {
         b"fs"     => azos_bench::fs::run(iters),
         b"crypto" => azos_bench::crypto::run(iters),
         _         => {
-            azos_drv_sys::kconsoleln!(
+            azos_records::kconsoleln!(
                 "[BENCH] unknown subsystem; valid: all ipc mm sched net fs crypto",
             );
             0

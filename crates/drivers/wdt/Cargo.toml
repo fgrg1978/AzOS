@@ -1,0 +1,33 @@
+[package]
+name = "azos_wdt"
+version = "0.1.0"
+edition = "2021"
+description = "The hardware watchdog: the JH7110 WDT-L, the SBSA Generic Watchdog, the AMD FCH watchdog and the Raspberry Pi PM block, the boot-loop crash counter, and the armed timeout the idle tick reads."
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+
+[features]
+# The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` (Kconfig SOC_STARFIVE, SOC_SPACEMIT).
+starfive = []
+spacemit = []
+# Gate row only (`tools/gate/ci_check.sh`, "idle keepalive (simulated WDT)"):
+# `wdt_init` records its timeout as armed on a machine with no watchdog, so
+# hart 0's idle keepalive runs at the derived period under QEMU. The kick is
+# still a no-op. Never in a board build.
+wdt-sim = []
+# Kconfig WDT_SBSA / WDT_SP5100_TCO: the SBSA Generic Watchdog and the AMD
+# FCH watchdog as the hardware watchdog the bus finds (`found`).
+wdt-sbsa = []
+wdt-sp5100 = []
+# Kconfig WDT_BCM2835_PM: the Raspberry Pi's PM block as the hardware
+# watchdog and the reset handler (`pm_attach`).
+wdt-bcm2835-pm = ["dep:azos_drv_power"]
+# The PM block is also the hardware watchdog (Kconfig WDT_BCM2835_PM_ARM).
+wdt-bcm2835-pm-arm = ["wdt-bcm2835-pm"]
+
+[dependencies]
+azos_drvkit    = { workspace = true, features = ["window"] }
+azos_limits    = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }
+azos_time      = { workspace = true }
+azos_drv_base  = { workspace = true }
+azos_drv_power = { workspace = true, optional = true }

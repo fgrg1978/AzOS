@@ -31,7 +31,8 @@ geofence-any-fix-canary = []
 azos_common       = { workspace = true }
 azos_sync         = { workspace = true }
 azos_rings        = { workspace = true }
-azos_drv_sys      = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
 azos_drv_base     = { workspace = true }
 azos_robot_sensors = { workspace = true }
 azos_abi          = { workspace = true }
@@ -52,3 +53,4 @@ azos_topology     = { workspace = true }
 # Host-built proc-macro; Cargo resolves it correctly for cross-compilation
 # because proc-macros are always built for the host (build target).
 wcet-macro = { path = "../../../../crates/core/wcet-macro" }
+azos_wcet = { workspace = true }

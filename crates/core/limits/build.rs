@@ -795,7 +795,7 @@ fn run_validations(cfg: &ConfigMap) {
 
     // -----------------------------------------------------------------------
     // LOG_LEVEL (config/kernel/Kconfig.trace): the kernel's log macros
-    // (crates/drivers/sys/src/uart.rs) compare it against Linux's numbers,
+    // (crates/drivers/console/src/uart.rs) compare it against Linux's numbers,
     // so any other value would silently compile a level in or out. It must
     // also be the one the LOG_LEVEL_* choice selected: a hand-edited
     // CONFIG_LOG_LEVEL that disagrees with the choice is refused rather

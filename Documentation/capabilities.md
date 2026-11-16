@@ -647,8 +647,8 @@ like the syscall handlers: it holds no capability state of its own.
 
 Depends on: `azos_abi`, `azos_common`, `azos_crypto`, `azos_decision`,
 `azos_devif`, `azos_limits`, `azos_mm` (the tables' slab cache), `azos_sched`
-(TID to pool slot, the current task's filter), `azos_sync`, and `azos_drv_sys`
-only because `#[wcet]` expands to `azos_drv_sys::wcet`. Used by `azos_ipc`,
+(TID to pool slot, the current task's filter), `azos_sync`, and `azos_wcet`
+only because `#[wcet]` expands to it. Used by `azos_ipc`,
 `azos_syscall`, the kernel, `azos_recovery`, the robot's behaviour and
 safety-core crates and the bench harness.
 

@@ -16,7 +16,7 @@
 //! preemption off (`azos_arch::hv::hw`, `azos_arch::hv::vmx_hw`).
 
 use azos_arch::hv::probe::{self, Kind, Probe};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// The probe, honouring the Kconfig choices (`n` reads nothing).
 pub(crate) fn probe() -> Probe {

@@ -19,7 +19,7 @@ Source: `crates/core/abi/src/time.rs` (`ClockOffsets`, `clock_now_with`).
 
 ## The monotonic counter
 
-`azos_drv_sys::timebase::now()` returns the counter in ticks; `timebase::TIMER_FREQ` is its frequency in Hz (Kconfig `TIMER_FREQ`). A raw tick count is not a duration: divide by `TIMER_FREQ`. The counter is read through the architecture trait: `Cpu::now_ticks`.
+`azos_time::now()` returns the counter in ticks; `azos_time::TIMER_FREQ` is its frequency in Hz (Kconfig `TIMER_FREQ`). A raw tick count is not a duration: divide by `TIMER_FREQ`. The counter is read through the architecture trait: `Cpu::now_ticks`.
 
 | ISA | Counter | Comparator (`Interrupts::set_timer_deadline`) |
 |---|---|---|
@@ -110,7 +110,7 @@ Source: `crates/core/abi/src/time.rs` (`ClockOffsets::with_wall`, `tai_minus_utc
 
 ## Clock discipline
 
-`azos_drv_sys::clockdisc::Discipline` is a phase-locked loop and a frequency-locked loop that steer the wall clock (`real`, and `tai` with it) toward a reference. It holds no hardware and no global state: the caller passes monotonic nanoseconds and applies what it returns. The kernel's instance, and the path to the vDSO page, is `azos_syscall::clock`.
+`azos_time::clockdisc::Discipline` is a phase-locked loop and a frequency-locked loop that steer the wall clock (`real`, and `tai` with it) toward a reference. It holds no hardware and no global state: the caller passes monotonic nanoseconds and applies what it returns. The kernel's instance, and the path to the vDSO page, is `azos_syscall::clock`.
 
 A measurement is `offset_ns` (reference minus our wall clock at the same instant; positive when we are behind) and `delay_ns` (the exchange's round trip), with a source label (`source::NTP` or `source::PTP`).
 
@@ -130,7 +130,7 @@ The kernel applies the discipline (`azos_syscall::clock`):
 * `tick()` is called from the timer interrupt on every hart; it returns at once unless the discipline has something standing (`ACTIVE`) and `PERIOD_NS` (8 ms) has passed. It never waits for the lock; the next tick applies what accrued. It moves the offsets with `vdso_slew_wall`.
 * A step made, and a step refused, is a decision record: `Rule::ClockStep` (verdict `Admit` or `Refuse`, subject `ClockId::REAL`, numbers: the clock, the delta, the threshold crossed). The records are written after the lock is dropped.
 
-Source: `crates/drivers/sys/src/clockdisc.rs`, `crates/core/syscall/src/clock.rs`.
+Source: `crates/core/time/src/clockdisc.rs`, `crates/core/syscall/src/clock.rs`.
 
 ## The `Clock` interface
 

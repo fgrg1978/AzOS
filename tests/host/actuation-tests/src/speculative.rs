@@ -69,7 +69,7 @@ fn scene() -> Scene {
     safe_state::register(KIND_MOTOR, drive, drive, |_| true);
     safe_state::clear_holds_for_test();
     effect_spec::clear_for_test();
-    azos_drv_sys::clint::set_test_time(T0);
+    beh_test_drivers::clint::set_test_time(T0);
     Scene
 }
 
@@ -82,7 +82,7 @@ impl Drop for Scene {
         MEET.store(0, Ordering::SeqCst);
         ROW.store(0, Ordering::SeqCst);
         effect_gate::clear_envelope_probe_for_test();
-        azos_drv_sys::clint::clear_test_time();
+        beh_test_drivers::clint::clear_test_time();
         effect_spec::clear_for_test();
     }
 }
@@ -163,9 +163,9 @@ fn random_effect(rng: &mut Rng) -> (Effect, Timing) {
 
 /// Make wheel 1 held in its safe state: an op that overruns its deadline.
 fn hold_wheel_1() {
-    azos_drv_sys::clint::set_test_time(T0);
+    beh_test_drivers::clint::set_test_time(T0);
     effect_gate::issue(&wheel(1, Class::Reversible, 0, 10), &timing(2_000_000, 200_000, OP_COAST), || {
-        azos_drv_sys::clint::set_test_time(T0 + 5 * MS);
+        beh_test_drivers::clint::set_test_time(T0 + 5 * MS);
         ((), true)
     })
     .expect("admitted");

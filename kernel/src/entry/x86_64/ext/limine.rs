@@ -424,7 +424,7 @@ pub fn framebuffer() -> Option<FbInfo> {
 /// platform code does not read itself (framebuffer, SMBIOS, the loader's
 /// view of the CPUs).
 pub fn log_boot_info() {
-    use azos_drv_sys::{kprintln, kwarn};
+    use azos_records::{kprintln, kwarn};
     let h = handoff();
     let s = &h.snap;
     kprintln!("[LIMINE] base revision {} (asked {}), HHDM {:#x}", s.loaded_revision, lm::BASE_REVISION, s.hhdm);

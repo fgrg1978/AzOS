@@ -14,7 +14,7 @@ const NO_RECORD: u32 = 2;
 static GOT: AtomicU32 = AtomicU32::new(NOT_RUN);
 
 fn on_last_cpu(_: usize) {
-    let armed = azos_drv_sys::timebase::programmed() != azos_drv_sys::timer_arm::NOT_ARMED;
+    let armed = azos_time::programmed() != azos_time::timer_arm::NOT_ARMED;
     GOT.store(if armed { RECORDED } else { NO_RECORD }, Ordering::Release);
 }
 

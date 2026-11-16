@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use azos_devif::powermon::ENDPOINT_NAME;
 use azos_drv_sensor::ina219::{self, Placement};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_devif::{IdlError, IdlResult, MsgDesc, Transport};
 use azos_syscall::kcall::{self, KernelEndpoint, KernelNamed, Purpose};
 

@@ -19,7 +19,7 @@
 use azos_arch::irq::encode::ClockPlan;
 use azos_arch::timer::{self, Clocksource, Watch};
 use azos_decision::{Rule, Verdict};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// The `clocksource` record's `reason`.
 const NOT_INVARIANT: u64 = 1;
@@ -41,7 +41,7 @@ pub(crate) fn start() {
     let invariant = timer::clock_plan() == ClockPlan::Stated;
     match (clock, reference) {
         (Clocksource::Tsc, None) if !invariant => {
-            azos_drv_sys::kwarn!("[TIMER] clock: TSC, not invariant, and no HPET or PM timer to replace or watch it");
+            azos_records::kwarn!("[TIMER] clock: TSC, not invariant, and no HPET or PM timer to replace or watch it");
             record(Verdict::Admit, clock, KEPT_ALONE, 0, 0);
         }
         (Clocksource::Tsc, _) => {}
@@ -57,7 +57,7 @@ pub(crate) fn start() {
     let isolated = azos_topology::get().map_or(0, |t| t.sched_config().isolcpus as usize);
     let rt = azos_sync::qsbr::NOCBS_CPUS | isolated;
     let Some(cpu) = azos_sync::qsbr_core::callback_cpu(azos_percpu::nr_cpu_ids(), rt, azos_percpu::cpu_possible) else {
-        azos_drv_sys::kwarn!("[TIMER] every CPU is real-time (RCU_NOCBS_CPUS {:#x}, isolcpus {:#x}): no tsc-watchdog task, the {} is not {}",
+        azos_records::kwarn!("[TIMER] every CPU is real-time (RCU_NOCBS_CPUS {:#x}, isolcpus {:#x}): no tsc-watchdog task, the {} is not {}",
             azos_sync::qsbr::NOCBS_CPUS, isolated,
             if watching { "TSC" } else { "reference" }, if watching { "watched" } else { "extended past its wraps" });
         return;
@@ -71,21 +71,21 @@ pub(crate) fn start() {
 }
 
 fn task(_: usize) {
-    let per_ms = (azos_drv_sys::timebase::TIMER_FREQ / 1000).max(1);
+    let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     let inject = if canary!("x86-tsc-skew") { 4 * timer::watch_bound_ppm() } else { 0 };
     let mut w = timer::Watchdog::new();
     // The clock when the TSC was demoted: the next wake says how far the new
     // clock went in one interval, so a demotion is seen to keep time going.
     let mut demoted_at = None;
     loop {
-        let end = azos_drv_sys::timebase::now() + azos_limits::X86_TSC_WATCHDOG_MS as u64 * per_ms;
-        while azos_drv_sys::timebase::now() < end {
+        let end = azos_time::now() + azos_limits::X86_TSC_WATCHDOG_MS as u64 * per_ms;
+        while azos_time::now() < end {
             azos_sched::task_block(azos_sched::WaitReason::Timer(end));
         }
         if timer::clock() != Clocksource::Tsc {
             if let Some(at) = demoted_at.take() {
                 kprintln!("[TIMER] the {} clock runs: {} ms over one {} ms interval",
-                    timer::clock().name(), (azos_drv_sys::timebase::now() - at) / per_ms, azos_limits::X86_TSC_WATCHDOG_MS);
+                    timer::clock().name(), (azos_time::now() - at) / per_ms, azos_limits::X86_TSC_WATCHDOG_MS);
             }
             // The reference is the clock: the reads above extended its count.
             if !timer::reference_wraps() {
@@ -95,7 +95,7 @@ fn task(_: usize) {
         }
         if let Watch::Skewed(ppm) = timer::watch(&mut w, inject) {
             if demote(ppm) {
-                demoted_at = Some(azos_drv_sys::timebase::now());
+                demoted_at = Some(azos_time::now());
             }
         }
     }
@@ -107,7 +107,7 @@ fn demote(ppm: i64) -> bool {
     };
     azos_mm::vdso::vdso_clear_flags(azos_mm::vdso::VDSO_FLAG_RDTIME_NATIVE);
     let bound = timer::watch_bound_ppm();
-    azos_drv_sys::kwarn!("[TIMER] TSC demoted: it ran {:+} ppm from the {} (bound {} ppm); the clock is the {} from now on",
+    azos_records::kwarn!("[TIMER] TSC demoted: it ran {:+} ppm from the {} (bound {} ppm); the clock is the {} from now on",
         ppm, clock.name(), bound, clock.name());
     record(Verdict::Refuse, clock, if ppm > 0 { RAN_FAST } else { RAN_SLOW }, ppm.unsigned_abs(), bound);
     true

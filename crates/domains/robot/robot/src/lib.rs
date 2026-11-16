@@ -42,7 +42,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// Watchdog timeout in CLINT ticks — 500 ms on any platform.
 /// Uses `TIMER_FREQ` so it adapts to QEMU (10 MHz), VF2 (4 MHz), and K1 (24 MHz).
 pub fn watchdog_timeout_ticks() -> u64 {
-    azos_drv_sys::timebase::TIMER_FREQ / 2
+    azos_time::TIMER_FREQ / 2
 }
 
 /// Motor command from the deliberative (ML) layer to the RT layer.
@@ -99,7 +99,7 @@ pub fn motor_cmd_publish(speed_l: i32, speed_r: i32) {
     let tx = w.get_or_insert_with(|| CH_MOTOR_CMD.publisher().expect("CH_MOTOR_CMD: second publisher"));
     // Read under the writer lock, so timestamps are monotonic across
     // publishers and compare correctly against a stop request.
-    let ts = azos_drv_sys::timebase::now();
+    let ts = azos_time::now();
     tx.publish(cmd, ts);
 }
 
@@ -109,7 +109,7 @@ pub fn motor_cmd_publish(speed_l: i32, speed_r: i32) {
 /// it replaces would have been overwritten.
 pub fn motor_cmd_zero() {
     // `max(1)`: 0 means "no stop requested".
-    let now = azos_drv_sys::timebase::now().max(1);
+    let now = azos_time::now().max(1);
     MOTOR_ZERO_AT.fetch_max(now, Ordering::AcqRel);
 }
 
@@ -144,7 +144,7 @@ pub fn motor_cmd_is_valid() -> bool {
 /// Age in CLINT ticks since the last published command or stop request.
 /// Returns `u64::MAX` if neither has happened yet.
 pub fn motor_cmd_age_ticks() -> u64 {
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     motor_cmd::age(CH_MOTOR_CMD.age(now), now, MOTOR_ZERO_AT.load(Ordering::Acquire))
 }
 
@@ -160,5 +160,5 @@ pub fn motor_watchdog_fired() -> bool {
 pub fn robot_init() {
     motor::motor_init(0, 0, 0, 1);
     motor::motor_init(1, 1, 2, 3);
-    azos_drv_sys::kprintln!("[ROBOT] Framework initialized (2 motors, simulated)");
+    azos_records::kprintln!("[ROBOT] Framework initialized (2 motors, simulated)");
 }

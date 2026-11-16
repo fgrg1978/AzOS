@@ -55,7 +55,7 @@ pub(super) fn audit_tick(now: u64) {
             if DRIFT.fetch_add(1, Ordering::Relaxed) < 4 {
                 let t = unsafe { &*core::ptr::addr_of!(TASKS[i]) };
                 let len = t.name.iter().position(|&x| x == 0).unwrap_or(t.name.len());
-                azos_drv_sys::kprintln!(
+                azos_records::kprintln!(
                     "[SCHED] HIST_DRIFT slot={} name={} recorded={:#x} live={:#x} \
                      state={:?} prio={} affinity={} tp={} for_ticks={} ready_site={:#x}",
                     i,

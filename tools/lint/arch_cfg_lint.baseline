@@ -78,13 +78,13 @@
 3	crates/drivers/block/src/dwmshc.rs
 3	crates/drivers/block/src/mmc.rs
 1	crates/drivers/board/src/dtb.rs
+7	crates/drivers/console/src/uart.rs
+8	crates/drivers/console/src/uart_console.rs
+17	crates/drivers/console/src/uart_hw.rs
 9	crates/drivers/dma/src/order.rs
 19	crates/drivers/dtb/src/lib.rs
 2	crates/drivers/input/src/ps2.rs
 7	crates/drivers/lx/emul/src/switch/mod.rs
-7	crates/drivers/sys/src/uart.rs
-8	crates/drivers/sys/src/uart_console.rs
-17	crates/drivers/sys/src/uart_hw.rs
 5	crates/drivers/virtio/src/virtio/mod.rs
 6	crates/drivers/virtio/src/virtio/pci.rs
 2	kernel/src/boot/blk_irq.rs

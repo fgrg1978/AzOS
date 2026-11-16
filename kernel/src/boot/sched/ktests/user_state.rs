@@ -23,7 +23,7 @@ static BAD: AtomicU32 = AtomicU32::new(0);
 fn check(cpu: usize) {
     crate::boot_hooks::user_visible_state_wrong(cpu, &mut |i, v| {
         if BAD.fetch_or(1 << i, Ordering::Relaxed) & (1 << i) == 0 {
-            azos_drv_sys::kprintln!("# cpu {} holds {} = {:#x}", cpu, crate::boot_hooks::USER_STATE[i], v);
+            azos_records::kprintln!("# cpu {} holds {} = {:#x}", cpu, crate::boot_hooks::USER_STATE[i], v);
         }
     });
 }
@@ -51,7 +51,7 @@ azos_ktest::ktest_late! {
         match BAD.load(Ordering::Relaxed) {
             0 => Ok(()),
             bad => {
-                azos_drv_sys::kprintln!("# user-visible state left unset:{}", Names(bad));
+                azos_records::kprintln!("# user-visible state left unset:{}", Names(bad));
                 Err("a CPU holds user-visible state no task was given")
             }
         }

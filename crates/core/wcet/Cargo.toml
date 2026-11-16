@@ -1,0 +1,30 @@
+[package]
+name = "azos_wcet"
+version = "0.1.0"
+edition = "2021"
+description = "WCET instrumentation: the fixed and #[wcet]-generated measurement points, their cycle statistics and bounds, and the jitter series."
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+
+[features]
+# Relaxed WCET bounds for QEMU emulated environment.
+qemu    = []
+# Per-function `#[wcet(...)]` runtime telemetry. Default OFF — the
+# per-function WCET CI gate was rejected (QEMU TCG
+# SMP inflates rdcycle with cross-hart time). The macro-emitted instrumentation
+# (wcet_begin_fn/wcet_end_fn) is a no-op unless this feature is enabled, so the
+# annotations cost nothing in production builds. Enable on real hardware
+# (VF2/K1) bring-up where rdcycle is trustworthy: `--features wcet`.
+wcet    = []
+
+[dependencies]
+azos_arch     = { workspace = true }
+azos_sync     = { workspace = true }
+azos_time     = { workspace = true }
+azos_limits   = { package = "azos_limits_core", path = "../limits/core" }
+azos_drv_base = { workspace = true }
+azos_records  = { workspace = true }
+
+[build-dependencies]
+# No external deps — build.rs uses only std: it reads wcet_points.json
+# (tools/build/wcet_points.py writes it from the #[wcet(...)] annotations).

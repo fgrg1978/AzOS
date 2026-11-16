@@ -48,7 +48,7 @@ macro_rules! kprintln {
     ($($arg:tt)*) => { println!($($arg)*) };
 }
 
-/// The leveled forms (`crates/drivers/sys/src/uart.rs`): every level prints
+/// The leveled forms (`crates/drivers/console/src/uart.rs`): every level prints
 /// on the host.
 #[macro_export]
 macro_rules! kerr {
@@ -81,10 +81,11 @@ macro_rules! kconsole {
 }
 
 // `motor_pid.rs` names its neighbours by class crate
-// (`azos_drv_irqchip::clint::TIMER_FREQ`, `azos_drv_sys::kprintln!`); both
+// (`azos_drv_irqchip::clint::TIMER_FREQ`, `azos_records::kprintln!`); both
 // resolve to this crate's own stand-ins.
 extern crate self as azos_drv_irqchip;
-extern crate self as azos_drv_sys;
+extern crate self as azos_records;
+extern crate self as azos_time;
 
 /// The PID loop the `Motor` interface drives -- the REAL file: pure
 /// computation with a `SpinLock` as its only dependency (the same file
@@ -454,10 +455,10 @@ pub mod buzzer {
     }
 }
 
-/// The real clock discipline (`azos_drv_sys::clockdisc`, no hardware in it),
+/// The real clock discipline (`azos_time::clockdisc`, no hardware in it),
 /// for the pulled-in `syscall/src/clock.rs`.
 #[allow(dead_code)]
-#[path = "../../../../../../crates/drivers/sys/src/clockdisc.rs"]
+#[path = "../../../../../../crates/core/time/src/clockdisc.rs"]
 pub mod clockdisc;
 
 pub mod clint {
@@ -526,7 +527,7 @@ pub mod uart {
     /// reason: no test in this crate reaches a console write, and a stub
     /// that silently succeeded would make some other function's behaviour
     /// look like part of what this crate proves. The real one
-    /// (`crates/drivers/sys/src/uart.rs`) dispatches through whichever
+    /// (`crates/drivers/console/src/uart.rs`) dispatches through whichever
     /// `Console` boot registered; here there is no boot and no device.
     /// Ring-3 console path (Mutex line lock in the real uart.rs).
     ///
@@ -821,7 +822,7 @@ pub mod virtio {
     }
 }
 
-/// Mirrors `azos_drv_sys::timebase` — the ISA-neutral name the tree's
+/// Mirrors `azos_time` — the ISA-neutral name the tree's
 /// clock reads migrated to.
 ///
 /// **Delegates to this shim's own `clint::get_time`, deliberately.** The real
@@ -831,7 +832,7 @@ pub mod virtio {
 /// settable clock per test crate instead of a second one that could disagree
 /// with the first.
 pub mod timebase {
-    /// Mirrors `azos_drv_sys::timebase::TIMER_FREQ`, which re-exports the
+    /// Mirrors `azos_time::TIMER_FREQ`, which re-exports the
     /// same constant this shim already defines next door — one value, two
     /// names, so a test cannot read a different timebase than the code under
     /// test computes against.
@@ -842,7 +843,7 @@ pub mod timebase {
         super::clint::get_time()
     }
 
-    /// Mirrors `azos_drv_sys::timebase::vdso_ns`.
+    /// Mirrors `azos_time::vdso_ns`.
     pub const fn vdso_ns(ticks: u64) -> u64 {
         if ticks == 0 { 0 } else { azos_abi::time::ticks_to_ns(ticks, TIMER_FREQ) }
     }
@@ -850,16 +851,19 @@ pub mod timebase {
     /// `crate::power`: the scheduler rate, a plain cell here.
     static SCHED_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(100);
 
-    /// Mirrors `azos_drv_sys::timebase::sched_hz_set`.
+    /// Mirrors `azos_time::sched_hz_set`.
     pub fn sched_hz_set(hz: u64) {
         SCHED_HZ.store(hz, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Mirrors `azos_drv_sys::timebase::sched_hz_get`.
+    /// Mirrors `azos_time::sched_hz_get`.
     pub fn sched_hz_get() -> u64 {
         SCHED_HZ.load(core::sync::atomic::Ordering::Relaxed)
     }
 }
+
+/// The `azos_time` stand-in: the clock the shim already pins.
+pub use timebase::{now, sched_hz_get, sched_hz_set, vdso_ns, TIMER_FREQ};
 
 /// `crate::power`: the suspend, as a counter.
 pub mod pm {

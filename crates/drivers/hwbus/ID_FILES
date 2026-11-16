@@ -9,6 +9,7 @@
 actuator
 block
 bus
+console
 display
 dma
 fb
@@ -19,7 +20,7 @@ irqchip
 net
 pci
 soc
-sys
 thermal
 usb
 virtio
+wdt

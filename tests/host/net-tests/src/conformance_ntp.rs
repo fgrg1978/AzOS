@@ -314,8 +314,8 @@ fn a_sync_delivers_its_exchange_to_the_sink() {
     reply_with([0xEE, 0x50, 0x66, 0x00, 0x80, 0x00, 0x00, 0x00]);
     assert_eq!(ntp::ntp_sync_with_yield(core::hint::spin_loop), UNIX_2026_09_13);
     let mono = azos_abi::time::ticks_to_ns(
-        azos_drv_sys::timebase::now(),
-        azos_drv_sys::timebase::TIMER_FREQ,
+        azos_time::now(),
+        azos_time::TIMER_FREQ,
     );
     let t3 = UNIX_2026_09_13 as u64 * 1_000_000_000 + 500_000_000;
     {

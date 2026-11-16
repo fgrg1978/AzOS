@@ -34,7 +34,8 @@ azos_drvkit = { workspace = true, features = ["window"] }
 azos_sync       = { workspace = true }
 azos_drv_api    = { workspace = true }
 azos_drv_base   = { workspace = true }
-azos_drv_sys    = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
 azos_drv_virtio = { workspace = true }
 azos_dma        = { workspace = true }
 azos_limits     = { package = "azos_limits_netdev", path = "../../core/limits/netdev" }

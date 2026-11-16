@@ -35,7 +35,7 @@ use azos_devif::{outcome, Buzzer, Out};
 use azos_topology::placement::PlaceSpec;
 
 use azos_drv_actuator::pwm;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_time::{now, TIMER_FREQ};
 
 use azos_sync::SpinLock;
 

@@ -8,7 +8,9 @@ description = "Synthetic microbenchmarks for kernel subsystems (ipc, mm, sched, 
 
 [dependencies]
 # Subsystems we bench.  Add deps as we add per-subsystem modules.
-azos_drv_sys = { workspace = true }
+azos_records = { workspace = true }
+azos_time = { workspace = true }
+azos_wcet = { workspace = true }
 azos_caps    = { path = "../../core/caps" }
 azos_ipc     = { path = "../../core/ipc" }
 azos_sched   = { path = "../../core/sched" }

@@ -11,7 +11,7 @@
 //! `simple-framebuffer` node (riscv64, aarch64).
 
 use azos_arch_api::MemType;
-use azos_drv_sys::{kerr, kprintln, kwarn};
+use azos_records::{kerr, kprintln, kwarn};
 use azos_fb::{pixel::PixelFormat, FbInfo};
 
 /// A source whose pixels are guest RAM the kernel already maps, with a copy on
@@ -164,7 +164,7 @@ pub(crate) fn init(dtb_ptr: usize) {
     #[cfg(feature = "fb-console")]
     match azos_fb::console::init() {
         Some((cols, rows)) => {
-            azos_drv_sys::uart::set_console_mirror(azos_fb::console::mirror);
+            azos_console::uart::set_console_mirror(azos_fb::console::mirror);
             kprintln!("[FB] console {}x{} cells, mirroring the UART", cols, rows);
         }
         None => kwarn!("[FB] console: the screen holds no 8x16 cell"),

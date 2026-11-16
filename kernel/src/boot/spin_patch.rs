@@ -68,7 +68,7 @@ pub(crate) fn patch(text_start: usize, text_end: usize) {
     // Gate canary: no rewrite; every site stays linked (the fallback).
     let skip = canary!("spin-patch-skip");
     if !skip && azos_mm::text_poke::alias().is_none() && azos_mm::text_poke::init(text_start, text_end).is_none() {
-        azos_drv_sys::kwarn!("[SPIN] boot patch: no text alias, every site stays linked (the fallback)");
+        azos_records::kwarn!("[SPIN] boot patch: no text alias, every site stays linked (the fallback)");
     }
     let (mut done, mut refused) = (0usize, 0usize);
     let mut first: Option<(u64, u32)> = None;
@@ -83,7 +83,7 @@ pub(crate) fn patch(text_start: usize, text_end: usize) {
             Ok(k) => *done += k,
             Err(e) => {
                 *refused += b.len();
-                azos_drv_sys::kerr!("[SPIN] boot patch: text write refused ({:?})", e);
+                azos_records::kerr!("[SPIN] boot patch: text write refused ({:?})", e);
             }
         }
     };
@@ -116,13 +116,13 @@ pub(crate) fn patch(text_start: usize, text_end: usize) {
         total, keys(jump::KEY_SPIN_CAS), keys(jump::KEY_SPIN_WAIT), keys(jump::KEY_SPIN_RELAX),
         alt, total - alt, refused));
     if held == total && refused == 0 {
-        line(&mut |a| azos_drv_sys::kprintln!("{}", a));
+        line(&mut |a| azos_records::kprintln!("{}", a));
     } else {
-        line(&mut |a| azos_drv_sys::kwarn!("{} ({} of {} hold the probe's word)", a, held, total));
+        line(&mut |a| azos_records::kwarn!("{} ({} of {} hold the probe's word)", a, held, total));
     }
     if let Some((site, w)) = first {
         let now = insn_at(site as usize);
-        azos_drv_sys::kprintln!("[SPIN] first rewritten site {:#x}: {:#010x} (wanted {:#010x}); {} written",
+        azos_records::kprintln!("[SPIN] first rewritten site {:#x}: {:#010x} (wanted {:#010x}); {} written",
             site, now, w, done);
     }
 }

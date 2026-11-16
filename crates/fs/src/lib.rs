@@ -200,7 +200,7 @@ pub fn vfs_mount(path: &[u8], fs_type: u32) -> Result<(), ()> {
                     vfs::vfs_close(&mut fd_table, fd);
                 }
                 let tail = core::str::from_utf8(&buf[..n]).unwrap_or("<non-utf8>");
-                azos_drv_sys::kprintln!(
+                azos_records::kprintln!(
                     "[CRASH-SMOKE] /fat/CRASH.LOG holds {} bytes; tail: {}", size, tail
                 );
             }

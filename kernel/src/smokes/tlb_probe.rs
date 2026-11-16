@@ -27,7 +27,7 @@ compile_error!("tlb_probe: no arm for this ISA (port live_root, the probe load, 
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use azos_arch::{PagePerms, Cpu, Mmu};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 use azos_mm::{addr, pmm, vmm};
 
 pub const PROBE_PRIO: u32 = 4;
@@ -318,7 +318,7 @@ fn fill(frame: usize, word: u64) {
 /// Counter ticks per second, in `ARCH.now_ticks()` units.
 fn hz() -> u64 {
     #[cfg(target_arch = "riscv64")]
-    { azos_drv_sys::timebase::TIMER_FREQ }
+    { azos_time::TIMER_FREQ }
     #[cfg(target_arch = "aarch64")]
     { azos_arch::timer::freq_hz() }
     #[cfg(target_arch = "x86_64")]

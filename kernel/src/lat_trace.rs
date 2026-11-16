@@ -21,7 +21,7 @@ use core::fmt::Write;
 use core::panic::Location;
 
 use azos_arch::lat_hook::lat::{self, Kind, SiteRecord};
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// Closes the interrupt-path window when the trap's resched step returns
 /// (`trap_resched` / `aarch64_trap_resched`): every return path of that
@@ -37,7 +37,7 @@ impl Drop for IrqExit {
 
 /// Counter ticks to nanoseconds on this board.
 pub fn ticks_to_ns(t: u64) -> u64 {
-    let f = azos_drv_sys::timebase::TIMER_FREQ.max(1);
+    let f = azos_time::TIMER_FREQ.max(1);
     ((t as u128) * 1_000_000_000u128 / f as u128) as u64
 }
 

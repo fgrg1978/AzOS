@@ -124,7 +124,7 @@ pub fn inode_leak_probe() {
 
         let fd = vfs::vfs_open(&mut t, path.as_bytes(), vfs::O_WRONLY | vfs::O_CREAT);
         if fd < 0 {
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[FS] inode probe: OPEN FAILED at cycle {} of {} — inode leak reproduced",
                 i, total,
             );
@@ -133,7 +133,7 @@ pub fn inode_leak_probe() {
         vfs::vfs_close(&mut t, fd);
 
         if vfs::vfs_unlink(path.as_bytes()).is_err() {
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[FS] inode probe: UNLINK FAILED at cycle {} of {}",
                 i, total,
             );
@@ -142,7 +142,7 @@ pub fn inode_leak_probe() {
         completed += 1;
     }
 
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[FS] inode probe: {} cycles, open still succeeds", completed,
     );
 }

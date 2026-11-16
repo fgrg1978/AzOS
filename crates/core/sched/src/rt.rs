@@ -96,7 +96,7 @@ const F_EXHAUSTED: u32 = 2;
 const F_RESV: u32 = 4;
 
 /// The window, in counter ticks.
-const WINDOW: u64 = azos_drv_sys::timebase::TIMER_FREQ
+const WINDOW: u64 = azos_time::TIMER_FREQ
     .saturating_mul(azos_limits::RT_BAND_WINDOW_MS)
     / 1_000;
 
@@ -296,7 +296,7 @@ fn is_band(prio: u32) -> bool {
 
 #[inline(always)]
 fn now() -> u64 {
-    azos_drv_sys::timebase::now()
+    azos_time::now()
 }
 
 /// Whether `cpu` needs the RT paths at all.
@@ -495,7 +495,7 @@ pub fn set_donate_budget(idx: usize, us: u32) {
 #[inline]
 fn call_limit(idx: usize) -> u64 {
     match DONATE_BUDGET_US.get(idx).map(|d| d.load(Ordering::Relaxed)) {
-        Some(us) if us != 0 => rt_core::us_to_ticks(us as u64, azos_drv_sys::timebase::TIMER_FREQ),
+        Some(us) if us != 0 => rt_core::us_to_ticks(us as u64, azos_time::TIMER_FREQ),
         _ => 0,
     }
 }
@@ -648,7 +648,7 @@ unsafe fn arm(cpu: usize, now: u64) {
     }
     if at != u64::MAX {
         ARM_CALLS.fetch_add(1, Ordering::Relaxed);
-        if azos_drv_sys::timebase::arm_if_earlier(at) {
+        if azos_time::arm_if_earlier(at) {
             ARM_WRITES.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1215,7 +1215,7 @@ fn levels_ok(cpu: usize, cand: rt_core::Booked) -> bool {
 
 /// `r` as the cross-level check books it.
 fn booked(r: &Reservation, density: u32) -> rt_core::Booked {
-    let freq = azos_drv_sys::timebase::TIMER_FREQ;
+    let freq = azos_time::TIMER_FREQ;
     let d_us = if r.deadline_us == 0 { r.period_us } else { r.deadline_us };
     rt_core::Booked {
         level: prio_bucket(r.level) as u32,
@@ -1391,7 +1391,7 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
         }
         let k = set_of(cpu).iter().position(|s| s.load(Ordering::Relaxed) == usize::MAX)
             .ok_or(Refusal::Busy)?;
-        let freq = azos_drv_sys::timebase::TIMER_FREQ;
+        let freq = azos_time::TIMER_FREQ;
         let d_us = if r.deadline_us == 0 { r.period_us } else { r.deadline_us };
         // The slot is unpublished: nothing else reads it until the store below.
         unsafe {
@@ -1434,7 +1434,7 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
             super::classes::on_reserved(idx, &r);
             // N7: the task is DL now; where it waits, it re-sorts.
             super::classes::pi_attr_changed(idx);
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[SCHED-RT] admitted tid={} hart={} runtime_us={} period_us={} deadline_us={} \
                  {} band={} level={} density_ppm={} hart_load_ppm={} band_load_ppm={}",
                 tid, cpu, r.runtime_us, r.period_us, r.deadline_us,
@@ -1445,7 +1445,7 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
         Err(why) => {
             REFUSALS.fetch_add(1, Ordering::Relaxed);
             let load = *ADMIT.lock_irqsave();
-            azos_drv_sys::kwarn!(
+            azos_records::kwarn!(
                 "[SCHED-RT] admission REFUSED tid={} reason={} status=-{} runtime_us={} period_us={} \
                  deadline_us={} band={} mask={:#x} hart0_load_ppm={} hart0_band_ppm={} band_limit_ppm={}",
                 tid, why.name(), why.status().code(), r.runtime_us, r.period_us, r.deadline_us, r.band,

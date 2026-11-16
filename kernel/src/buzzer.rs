@@ -52,8 +52,8 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use azos_devif::buzzer::ENDPOINT_NAME;
-use azos_drv_sys::kprintln;
-use azos_drv_sys::timebase::{freq, now};
+use azos_records::kprintln;
+use azos_time::{freq, now};
 use azos_sync::SpinLock;
 use azos_topology::placement::{Decision, Elastic, Host, Policy, Receipt, BUZZER};
 
@@ -169,7 +169,7 @@ mod callers {
     use azos_devif::buzzer::ENDPOINT_NAME;
     use azos_devif::{BuzzerCall, BuzzerClient, BuzzerDirect, BuzzerPlaced, IdlResult, Out};
     use azos_devhost::buzzer_host::KernelBuzzer;
-    use azos_drv_sys::timebase::{freq, now};
+    use azos_time::{freq, now};
     use azos_syscall::kcall::{self, KernelEndpoint};
     use azos_topology::placement::{Decision, Host};
 
@@ -367,7 +367,7 @@ fn demote() {
         e.failed(r, now_ns());
         // No host runs: the calls answer "no driver".
         HOST.store(IN_KERNEL, Ordering::Release);
-        azos_drv_sys::kerr!("[BUZZER] the kernel host faulted and BUZZDRV.ELF is not serving: \
+        azos_records::kerr!("[BUZZER] the kernel host faulted and BUZZDRV.ELF is not serving: \
                              the buzzer is down");
         return;
     }
@@ -431,5 +431,5 @@ fn fail_promotion(r: Receipt, why: &str) {
     if let Some(e) = PLACEMENT.lock().as_mut() {
         e.failed(r, now_ns());
     }
-    azos_drv_sys::kwarn!("[BUZZER] promotion to the kernel failed: {}; the driver stays in ring 3", why);
+    azos_records::kwarn!("[BUZZER] promotion to the kernel failed: {}; the driver stays in ring 3", why);
 }

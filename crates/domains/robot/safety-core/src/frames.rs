@@ -23,7 +23,7 @@
 use azos_behavior::companion_protocol::*;
 use azos_behavior::logger;
 use azos_behavior::safety;
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 azos_common::ro_hook! {
     /// The board's buzzer as a configuration frame drives it, set by the
@@ -61,14 +61,14 @@ pub fn authority_frame(kind: u8, payload: &[u8]) {
             Some(body) => body,
             None => {
                 safety::record_unsigned_relax(kind, payload.first().copied().unwrap_or(0));
-                azos_drv_sys::kwarn!("[COMPANION] frame 0x{:02x} refused: relaxing needs the operator's warrant", kind);
+                azos_records::kwarn!("[COMPANION] frame 0x{:02x} refused: relaxing needs the operator's warrant", kind);
                 return;
             }
         },
     };
     match kind {
         PKT_ACTUATOR => {
-            azos_behavior::link_watch::LINK.heard(azos_drv_sys::timebase::now());
+            azos_behavior::link_watch::LINK.heard(azos_time::now());
             // The companion's own doubt only ever tightens: it sets the cap, and
             // only the operator's degrade clear lifts it.
             if decode_actuator_cmd(body).is_some_and(|c| c.is_low_confidence()) {
@@ -87,7 +87,7 @@ pub fn authority_frame(kind: u8, payload: &[u8]) {
         }
         PKT_ESTOP => {
             if azos_actuation::estop::estop_stop(0, 0) {
-                azos_drv_sys::kwarn!("[COMPANION] ESTOP received — motors stopped");
+                azos_records::kwarn!("[COMPANION] ESTOP received — motors stopped");
                 let _ = logger::log_safety_violation_durable(logger::SAFETY_ESTOP, 0, 0);
             }
         }
@@ -159,7 +159,7 @@ fn config(cfg: ConfigCmd) {
 /// handoff lapse. It never lifts a
 /// containment: that stays the operator's signed degrade clear.
 fn link_state(body: &[u8]) {
-    let now = azos_drv_sys::timebase::now();
+    let now = azos_time::now();
     let report = azos_behavior::link_watch::LINK.report(body, now);
     if report.reconnected {
         azos_behavior::link_watch::flight_handoff_clear();
@@ -171,7 +171,7 @@ fn link_state(body: &[u8]) {
 
 /// A session reported up that stopped being reported: the engine is gone.
 pub fn link_tick(now: u64) {
-    let silence = azos_behavior::containment::LINK_SILENCE_MS * azos_drv_sys::timebase::TIMER_FREQ / 1000;
+    let silence = azos_behavior::containment::LINK_SILENCE_MS * azos_time::TIMER_FREQ / 1000;
     if let Some(loss) = azos_behavior::link_watch::LINK.tick(now, silence) {
         companion_lost(loss, now);
     }
@@ -182,7 +182,7 @@ pub fn link_tick(now: u64) {
 /// robot.
 fn companion_lost(loss: azos_behavior::link_watch::Loss, now: u64) {
     contain(now);
-    azos_drv_sys::kwarn!("[COMPANION] link lost ({:?}): containment armed", loss);
+    azos_records::kwarn!("[COMPANION] link lost ({:?}): containment armed", loss);
     logger::log_safety_violation(logger::SAFETY_DEGRADE, 1, DEGRADE_REASON_COMPANION_LOST as u32);
 }
 
@@ -216,14 +216,14 @@ fn degrade(body: &[u8]) {
         azos_caps::cap::degraded_set(false);
         azos_behavior::link_watch::flight_handoff_clear();
         safety::cmd_set_low_confidence(false);
-        azos_drv_sys::kwarn!("[COMPANION] degraded mode cleared by verified operator authority");
+        azos_records::kwarn!("[COMPANION] degraded mode cleared by verified operator authority");
         logger::log_safety_violation(logger::SAFETY_DEGRADE, 0, 0);
     } else {
         azos_caps::cap::degraded_set(true);
         if malformed {
-            azos_drv_sys::kwarn!("[COMPANION] degraded mode armed — reason byte missing");
+            azos_records::kwarn!("[COMPANION] degraded mode armed — reason byte missing");
         } else {
-            azos_drv_sys::kwarn!("[COMPANION] degraded mode armed — reason {}", reason);
+            azos_records::kwarn!("[COMPANION] degraded mode armed — reason {}", reason);
         }
         logger::log_safety_violation(logger::SAFETY_DEGRADE, 1, reason as u32);
     }
@@ -249,26 +249,26 @@ fn mode(m: ModeCmd, payload: &[u8]) {
             if let Some(released) = released {
                 match released {
                     safety::Release::Cleared | safety::Release::ClearedPastDead(_) => {
-                        azos_drv_sys::kwarn!("[COMPANION] ESTOP cleared by verified operator authority");
+                        azos_records::kwarn!("[COMPANION] ESTOP cleared by verified operator authority");
                         let _ = logger::log_safety_violation_durable(logger::SAFETY_ESTOP, action_code, m.mode_id as u32);
                     }
                     safety::Release::NotAtArming => {
-                        azos_drv_sys::kwarn!("[COMPANION] ESTOP release refused: the latch is not armed at arming {}", arming);
+                        azos_records::kwarn!("[COMPANION] ESTOP release refused: the latch is not armed at arming {}", arming);
                         let _ = logger::log_safety_violation_durable(
                             logger::SAFETY_ESTOP, safety::ESTOP_ACTION_RELEASE_RACED, arming as u32);
                     }
-                    safety::Release::Relatched(held) => azos_drv_sys::kwarn!(
+                    safety::Release::Relatched(held) => azos_records::kwarn!(
                         "[COMPANION] ESTOP release refused: {:?} still holds, the latch is armed again at arming {}",
                         held, safety::arming_of(safety::estop_state())),
                 }
             } else if let Some(n) = safety::note_refused_estop_clear() {
-                azos_drv_sys::kwarn!("[COMPANION] ESTOP_RESET recorded as a REQUEST — no verified operator authority, \
+                azos_records::kwarn!("[COMPANION] ESTOP_RESET recorded as a REQUEST — no verified operator authority, \
                     ESTOP stays armed at arming {} (refusal #{})", safety::arming_of(safety::estop_state()), n);
                 let _ = logger::log_safety_violation_durable(
                     logger::SAFETY_ESTOP, safety::ESTOP_ACTION_REFUSED_MIRROR, (n << 8) | m.mode_id as u32);
             }
         } else if let Some(n) = safety::note_refused_estop_clear() {
-            azos_drv_sys::kwarn!("[COMPANION] MODE mode_id={} is not the reset id — ESTOP stays armed (refusal #{})",
+            azos_records::kwarn!("[COMPANION] MODE mode_id={} is not the reset id — ESTOP stays armed (refusal #{})",
                 m.mode_id, n);
             let _ = logger::log_safety_violation_durable(logger::SAFETY_ESTOP, action_code, (n << 8) | m.mode_id as u32);
         }
@@ -276,7 +276,7 @@ fn mode(m: ModeCmd, payload: &[u8]) {
     if let Some((should_clear, action_code, detail)) = mode_degrade_record(m.mode_id, azos_caps::cap::degraded_active()) {
         if should_clear {
             safety::record_unsigned_relax(PKT_MODE, m.mode_id);
-            azos_drv_sys::kwarn!("[COMPANION] MODE does not clear degraded mode: the operator's signed degrade clear does");
+            azos_records::kwarn!("[COMPANION] MODE does not clear degraded mode: the operator's signed degrade clear does");
         } else {
             logger::log_safety_violation(logger::SAFETY_DEGRADE, action_code, detail);
         }
@@ -299,7 +299,7 @@ fn hold_release_frame(payload: &[u8]) -> bool {
     match azos_actuation::safe_state::release_from_frame(body) {
         None => false,
         Some(Ok(())) => {
-            azos_drv_sys::kwarn!("[COMPANION] device hold released by verified operator authority");
+            azos_records::kwarn!("[COMPANION] device hold released by verified operator authority");
             true
         }
         Some(Err(e)) => {
@@ -309,7 +309,7 @@ fn hold_release_frame(payload: &[u8]) -> bool {
                     ReleaseError::TooEarly { .. } => "inside the minimum hold",
                     ReleaseError::NoWarrant(_) => "no valid warrant",
                 };
-                azos_drv_sys::kwarn!("[COMPANION] device hold release refused: {} (refusal #{})", why, n);
+                azos_records::kwarn!("[COMPANION] device hold release refused: {} (refusal #{})", why, n);
             }
             true
         }

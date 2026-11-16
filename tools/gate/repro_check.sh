@@ -30,7 +30,7 @@
 #   - --remap-path-prefix for EACH run's own CARGO_TARGET_DIR, mapped to
 #     the SAME placeholder in both runs. This matters here specifically:
 #     crates/core/limits/src/lib.rs, crates/core/ota/src/secure_boot.rs and
-#     crates/drivers/sys/src/wcet.rs each do
+#     crates/core/wcet/src/lib.rs each do
 #     `include!(concat!(env!("OUT_DIR"), "/...")))`, and OUT_DIR lives
 #     under CARGO_TARGET_DIR — which is deliberately DIFFERENT between
 #     run A and run B. Without this remap, the two ELFs would always

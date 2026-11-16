@@ -130,10 +130,10 @@ pub fn gps_init(uart_bus: u8, _baud: u32) -> bool {
             acq: 0,
         });
         GPS_READY.store(true, Ordering::Release);
-        azos_drv_sys::kprintln!("[GPS] Initialized on UART bus {} (simulated)", uart_bus);
+        azos_records::kprintln!("[GPS] Initialized on UART bus {} (simulated)", uart_bus);
     }
     #[cfg(not(feature = "simulated-fix"))]
-    azos_drv_sys::kprintln!("[GPS] Initialized on UART bus {} (no position until a sentence parses)", uart_bus);
+    azos_records::kprintln!("[GPS] Initialized on UART bus {} (no position until a sentence parses)", uart_bus);
     true
 }
 
@@ -173,7 +173,7 @@ pub fn gps_read_stamped() -> Option<StampedFix> {
     }
     let (_, last) = LAST.latest();
     let (acq, synthetic) = if cfg!(feature = "simulated-fix") {
-        (azos_drv_sys::timebase::now(), true)
+        (azos_time::now(), true)
     } else {
         (last.acq, false)
     };
@@ -183,7 +183,7 @@ pub fn gps_read_stamped() -> Option<StampedFix> {
 /// Print GPS status info.
 pub fn gps_info() {
     if !GPS_READY.load(Ordering::Acquire) {
-        azos_drv_sys::kconsoleln!("[GPS] Not initialized");
+        azos_records::kconsoleln!("[GPS] Not initialized");
         return;
     }
     let pos = LAST.latest().1.pos;
@@ -195,19 +195,19 @@ pub fn gps_info() {
         5 => "RTK float",
         _ => "Unknown",
     };
-    azos_drv_sys::kconsoleln!("[GPS] Fix: {} ({} sats, HDOP {}.{:02})",
+    azos_records::kconsoleln!("[GPS] Fix: {} ({} sats, HDOP {}.{:02})",
         fix_str, pos.sats, pos.hdop / 100, pos.hdop % 100);
 
     // Print lat/lon as degrees with 7 decimal places.
     let (lat_sign, lat_abs) = if pos.lat_deg7 < 0 { ("S", (-pos.lat_deg7) as u32) } else { ("N", pos.lat_deg7 as u32) };
     let (lon_sign, lon_abs) = if pos.lon_deg7 < 0 { ("W", (-pos.lon_deg7) as u32) } else { ("E", pos.lon_deg7 as u32) };
-    azos_drv_sys::kconsoleln!("[GPS] Lat: {}{}.{:07}  Lon: {}{}.{:07}",
+    azos_records::kconsoleln!("[GPS] Lat: {}{}.{:07}  Lon: {}{}.{:07}",
         lat_sign, lat_abs / 10_000_000, lat_abs % 10_000_000,
         lon_sign, lon_abs / 10_000_000, lon_abs % 10_000_000);
 
     let alt_sign = if pos.alt_mm < 0 { "-" } else { "" };
     let alt_abs = pos.alt_mm.unsigned_abs();
-    azos_drv_sys::kconsoleln!("[GPS] Alt: {}{}.{:03} m  Speed: {}.{:02} m/s  Course: {}.{:02} deg",
+    azos_records::kconsoleln!("[GPS] Alt: {}{}.{:03} m  Speed: {}.{:02} m/s  Course: {}.{:02} deg",
         alt_sign, alt_abs / 1000, alt_abs % 1000,
         pos.speed_cms / 100, pos.speed_cms % 100,
         pos.course_cdeg / 100, pos.course_cdeg % 100);
@@ -283,7 +283,7 @@ fn parse_sentence(sentence: &[u8]) -> bool {
     // `simulated-fix` nothing else does.
     if parsed {
         // `max(1)`: 0 is "never parsed".
-        last_publish(Parsed { pos, acq: azos_drv_sys::timebase::now().max(1) });
+        last_publish(Parsed { pos, acq: azos_time::now().max(1) });
         GPS_READY.store(true, Ordering::Release);
     }
     parsed

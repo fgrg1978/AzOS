@@ -16,7 +16,7 @@ use crate::*;
 #[cfg(feature = "cap-deny-smoke")]
 pub(crate) fn exec_refusal_readback(digest_head: u32) {
     const ATTEMPTS: u32 = 20;
-    const INTERVAL: u64 = azos_drv_sys::timebase::TIMER_FREQ / 2;
+    const INTERVAL: u64 = azos_time::TIMER_FREQ / 2;
     let code = azos_behavior::logger::SAFETY_EXEC_REFUSED;
     let (mut found, mut records) = (false, 0u32);
     for _ in 0..ATTEMPTS {
@@ -27,7 +27,7 @@ pub(crate) fn exec_refusal_readback(digest_head: u32) {
             found = true;
             break;
         }
-        let dl = azos_drv_sys::timebase::now() + INTERVAL;
+        let dl = azos_time::now() + INTERVAL;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
     }
     if found {
@@ -52,13 +52,13 @@ pub(crate) fn exec_refusal_readback(digest_head: u32) {
 #[cfg(feature = "cap-deny-smoke")]
 pub(crate) fn seccomp_audit_smoke_task(expected_nr: usize) {
     const ATTEMPTS: u32 = 120;
-    const INTERVAL: u64 = azos_drv_sys::timebase::TIMER_FREQ / 2;
+    const INTERVAL: u64 = azos_time::TIMER_FREQ / 2;
     let code = azos_behavior::logger::SAFETY_SECCOMP_AUDIT;
     let nr = expected_nr as u32;
     let (mut found, mut records, mut attempts) = (false, 0u32, 0u32);
     while attempts < ATTEMPTS && !found {
         attempts += 1;
-        let dl = azos_drv_sys::timebase::now() + INTERVAL;
+        let dl = azos_time::now() + INTERVAL;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
         let _ = azos_behavior::logger::logger_flush();
         let (f, n) = find_safety_record_detail_on_disk(code, 0, Some(nr));
@@ -219,8 +219,8 @@ pub(crate) fn envelope_smoke_task(_arg: usize) {
     /// yield, is what gives RT-MOTOR (and every lower-priority task on this
     /// hart) its turns.
     fn publish_for_phase(l: i32, r: i32) {
-        let end = azos_drv_sys::timebase::now().saturating_add(ms_to_ticks(PHASE_MS));
-        while azos_drv_sys::timebase::now() < end {
+        let end = azos_time::now().saturating_add(ms_to_ticks(PHASE_MS));
+        while azos_time::now() < end {
             azos_robot::motor_cmd_publish(l, r);
             sleep_ms(1);
         }
@@ -355,13 +355,13 @@ pub(crate) fn geofence_smoke_task(_arg: usize) {
     use azos_behavior::types::SensorState;
 
     /// One `sensor-ahrs` GPS publish period.
-    const POLL_TICKS: u64 = azos_drv_sys::timebase::TIMER_FREQ / 10;
+    const POLL_TICKS: u64 = azos_time::TIMER_FREQ / 10;
     /// 10 s of polls before giving up.
     const MAX_POLLS: u32 = 100;
     const RADIUS_M: u32 = 100;
 
     fn poll() -> SensorState {
-        let dl = azos_drv_sys::timebase::now() + POLL_TICKS;
+        let dl = azos_time::now() + POLL_TICKS;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
         let mut s = SensorState::new();
         SENSOR_BUS.snapshot(&mut s);
@@ -571,10 +571,10 @@ pub(crate) fn companion_lies_smoke_task(_arg: usize) {
     /// the CLINT rather than in yields: how long a yield takes depends on what
     /// else shares the hart. The scenario stops waiting at the verdict line.
     const ATTEMPTS: u32 = 120;
-    const INTERVAL: u64 = azos_drv_sys::timebase::TIMER_FREQ / 2;
+    const INTERVAL: u64 = azos_time::TIMER_FREQ / 2;
 
     for attempt in 0..ATTEMPTS {
-        let dl = azos_drv_sys::timebase::now() + INTERVAL;
+        let dl = azos_time::now() + INTERVAL;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
 
         // Safety events are rare and the ring only spills when half full, so
@@ -617,7 +617,7 @@ pub(crate) fn cap_deny_smoke_task(_arg: usize) {
     /// shares the hart, and a slow ELF load must not run the probe out of time.
     /// The scenario waits 120 s for the verdict.
     const ATTEMPTS: u32 = 120;
-    const INTERVAL: u64 = azos_drv_sys::timebase::TIMER_FREQ / 2;
+    const INTERVAL: u64 = azos_time::TIMER_FREQ / 2;
     let endpoint = azos_abi::cap::CapKind::Endpoint.denial_code();
     let typed = azos_behavior::logger::SAFETY_CAP_DENIED_TYPED;
 
@@ -625,7 +625,7 @@ pub(crate) fn cap_deny_smoke_task(_arg: usize) {
     let (mut got_typed, mut records) = (false, 0u32);
     while attempts < ATTEMPTS && !got_typed {
         attempts += 1;
-        let dl = azos_drv_sys::timebase::now() + INTERVAL;
+        let dl = azos_time::now() + INTERVAL;
         azos_sched::task_block(azos_sched::WaitReason::Timer(dl));
 
         // Safety events are rare and the ring only spills when half full.

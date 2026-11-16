@@ -122,9 +122,9 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     // `TIMER_FREQ` instead, which on the VF2 made every microsecond figure
     // roughly 375x too large. Measuring needs no datasheet and is right on a
     // board nobody has characterised.
-    azos_drv_sys::wcet::calibrate_cpu_freq();
+    azos_wcet::calibrate_cpu_freq();
     kprintln!("[WCET] CPU clock measured: {} cycles/us",
-              azos_drv_sys::wcet::cycles_per_us());
+              azos_wcet::cycles_per_us());
 
     // The RAM mounts, the `FileOps` seam behind `SYS_OPEN`/`SYS_SPAWN_EX`, the
     // actuation gate and io_ring — see `install_ring3_seams`'s own doc.
@@ -161,7 +161,7 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
                         #[cfg(feature = "pstore-smoke")]
                         pstore::smoke();
                     }
-                    Err(()) => azos_drv_sys::kerr!("[FS] FAT32 vfs_mount failed"),
+                    Err(()) => azos_records::kerr!("[FS] FAT32 vfs_mount failed"),
                 }
                 #[cfg(feature = "fat-barrier-smoke")]
                 fat_barrier_smoke();
@@ -174,7 +174,7 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
             }
             // A refusal by the check has its own line and record.
             Err(()) if azos_fs::fat32_mount_report().refused => fat32_check_report(&azos_fs::fat32_mount_report()),
-            Err(()) => azos_drv_sys::kerr!("[FS] FAT32 mount failed (disk not FAT32?)"),
+            Err(()) => azos_records::kerr!("[FS] FAT32 mount failed (disk not FAT32?)"),
         }
     }
     kprintln!();

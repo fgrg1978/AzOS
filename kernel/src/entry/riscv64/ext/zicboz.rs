@@ -4,7 +4,7 @@
 //! runs on QEMU (a boot self-test: Kconfig BOOT_SELFTESTS).
 
 #[cfg(all(feature = "qemu", feature = "boot-selftests"))]
-use azos_drv_sys::kprintln;
+use azos_records::kprintln;
 
 /// Canary (QEMU, Kconfig BOOT_SELFTESTS): poison a page, free it, force a
 /// first-fit reallocation of the same physical page, and confirm it comes
@@ -44,7 +44,7 @@ pub(crate) fn selfcheck() {
         if ok {
             kprintln!("[MM] Zicboz zero-fill self-check: PASS");
         } else {
-            azos_drv_sys::kerr!("[MM] Zicboz zero-fill self-check FAILED: reallocated page \
+            azos_records::kerr!("[MM] Zicboz zero-fill self-check FAILED: reallocated page \
                        was not all zero");
         }
 

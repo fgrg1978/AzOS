@@ -2676,14 +2676,14 @@ fn resolve_peer_mac<F: FnMut()>(
             #[cfg(feature = "arp-timing")]
             {
                 let el = azos_time::now().wrapping_sub(start);
-                azos_drv_sys::kprintln!("[ARPTIME] resolved in {} us ({} spins)",
+                azos_records::kprintln!("[ARPTIME] resolved in {} us ({} spins)",
                     el.saturating_mul(1_000_000) / freq, spins);
             }
             return true;
         }
         if azos_time::now().wrapping_sub(start) >= deadline_ticks {
             #[cfg(feature = "arp-timing")]
-            azos_drv_sys::kprintln!("[ARPTIME] gave up after {} us ({} spins)",
+            azos_records::kprintln!("[ARPTIME] gave up after {} us ({} spins)",
                 budget_us, spins);
             return false;
         }
@@ -3406,7 +3406,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
         let off_hdr = ((hdr.data_off >> 4) as usize) * 4;
         let off_hdr = if off_hdr < TCP_HDR_MIN { TCP_HDR_MIN } else { off_hdr };
         let pl_len = data.len().saturating_sub(off_hdr);
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[TCP-RX] src={}:{} -> :{} flags=0x{:02x} seq={} ack={} pl={}B",
             src_ip, src_port,
             dst_port, flags, seq, ack_num, pl_len
@@ -6379,7 +6379,7 @@ fn send_segment(
 #[cfg(feature = "qemu")]
 fn trace_tx(src_port: u16, dst_ip: &IpAddr, dst_port: u16,
             flags: u8, seq: u32, ack: u32, data: &[u8]) {
-    azos_drv_sys::kprintln!(
+    azos_records::kprintln!(
         "[TCP-TX] :{} -> {}:{} flags=0x{:02x} seq={} ack={} pl={}B",
         src_port,
         dst_ip, dst_port,
@@ -6395,7 +6395,7 @@ fn trace_tx(src_port: u16, dst_ip: &IpAddr, dst_port: u16,
             hex[2*i]   = HEX[(data[i] >> 4) as usize];
             hex[2*i+1] = HEX[(data[i] & 0x0f) as usize];
         }
-        azos_drv_sys::kprintln!(
+        azos_records::kprintln!(
             "[TCP-TX]   first {}B: {}",
             n,
             core::str::from_utf8(&hex[..2*n]).unwrap_or("?")

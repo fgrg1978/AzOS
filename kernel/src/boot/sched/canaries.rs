@@ -149,7 +149,7 @@ pub(in crate::boot) fn install_sched_runtime() {
     // A wait-graph boost ignores the ring-3 floor
     // (ktest `waitgraph_ring3_owner_floored`).
     if canary!("timer-record-16") {
-        azos_drv_sys::timebase::canary_record_16();
+        azos_time::canary_record_16();
     }
     if canary!("pi-boost-stale-bucket") {
         azos_sched::scheduler::canary_boost_stale_bucket();

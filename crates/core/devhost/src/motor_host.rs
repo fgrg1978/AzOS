@@ -382,7 +382,7 @@ fn timing_of(toward_safe: bool, wheel: u32, op: u16) -> MotorTiming {
     // Under a call that carries a deadline (`khost::serve_admitted`): held to
     // what is left of it.
     let left = azos_sched::current_task_slot().and_then(|(slot, _)| {
-        let now = azos_abi::time::ticks_to_ns(azos_drv_sys::timebase::now(), azos_drv_sys::timebase::TIMER_FREQ);
+        let now = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
         crate::hosted_deadline::hosted_left(slot, now)
     });
     timing_of_op(wheel, op).under_chain(left)
@@ -779,7 +779,7 @@ impl azos_devif::Motor for MotorServer {
         #[cfg(feature = "actuation-smoke")]
         {
             let duty = applied.map(|d| d as i64).unwrap_or(-1);
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[ACTSMOKE] ring3 motor id={} ask={} duty={} rc={}",
                 id, pct, duty, marker_rc(rc));
         }
@@ -810,7 +810,7 @@ impl azos_devif::Motor for MotorServer {
         #[cfg(feature = "actuation-smoke")]
         {
             let duty = applied.map(|v| v as i64).unwrap_or(-1);
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[ACTSMOKE] ring3 motor id={} dir={} ask={} duty={} rc={}",
                 id, dir, pct, duty, marker_rc(rc));
         }
@@ -845,7 +845,7 @@ impl azos_devif::Motor for MotorServer {
         #[cfg(feature = "actuation-smoke")]
         {
             let duty = applied.map(|v| v as i64).unwrap_or(-1);
-            azos_drv_sys::kprintln!(
+            azos_records::kprintln!(
                 "[ACTSMOKE] ring3 motor id={} dir={} duty={} rc={}", id, dir, duty, marker_rc(rc));
         }
         #[cfg(not(feature = "actuation-smoke"))]

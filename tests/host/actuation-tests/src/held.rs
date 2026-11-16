@@ -86,7 +86,7 @@ fn releases() -> Vec<u16> {
 }
 
 fn at(t: u64) {
-    azos_drv_sys::clint::set_test_time(t);
+    beh_test_drivers::clint::set_test_time(t);
 }
 
 fn operator() -> (SigningKey, [u8; 32]) {
@@ -138,7 +138,7 @@ impl Scene {
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        azos_drv_sys::clint::clear_test_time();
+        beh_test_drivers::clint::clear_test_time();
         estop::test_reset_operator_authority();
     }
 }

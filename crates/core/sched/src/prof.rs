@@ -66,7 +66,7 @@ pub fn report(p: usize, n: u64) {
             let c = CNT[i].swap(0, Ordering::Relaxed);
             let s = SUM[i].swap(0, Ordering::Relaxed);
             if c != 0 {
-                azos_drv_sys::kprintln!("[PROF] {:<20} mean={} n={}", NAMES[i], s / c, c);
+                azos_records::kprintln!("[PROF] {:<20} mean={} n={}", NAMES[i], s / c, c);
             }
         }
     }

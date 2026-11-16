@@ -20,7 +20,7 @@
 //! go red on its own driver only (each row adds its own `FAIL` pattern).
 
 use crate::kprintln;
-use azos_drv_sys::timebase::{now, TIMER_FREQ};
+use azos_time::{now, TIMER_FREQ};
 
 /// The buzzer's PWM channel.
 pub const BUZZER_CH: u32 = 5;
@@ -162,7 +162,7 @@ fn ina219() -> Result<(u16, u16, u8, u64, u32, u64, u64, u32), &'static str> {
     // never ahead of this read and never a second old.
     {
         use azos_drv_sensor::ina219::ina219_read_power_stamped;
-        let ns = |t: u64| azos_abi::time::ticks_to_ns(t, azos_drv_sys::timebase::TIMER_FREQ);
+        let ns = |t: u64| azos_abi::time::ticks_to_ns(t, azos_time::TIMER_FREQ);
         let mut b2 = [0u8; POWER_DATA_SIZE];
         let (n, acq) = ina219_read_power_stamped(&mut b2);
         let after = ns(now());
@@ -380,7 +380,7 @@ const READ_PATH_CALLS: u64 = 256;
 /// compares the two boots.
 fn read_path_cost() {
     use azos_drv_sensor::ina219::{ina219_read_power, POWER_DATA_SIZE};
-    let ns = |t: u64| azos_abi::time::ticks_to_ns(t, azos_drv_sys::timebase::TIMER_FREQ);
+    let ns = |t: u64| azos_abi::time::ticks_to_ns(t, azos_time::TIMER_FREQ);
     let mut b = [0u8; POWER_DATA_SIZE];
     let mut ok = 0u64;
     let t0 = now();
