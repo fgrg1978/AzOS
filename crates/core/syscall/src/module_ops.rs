@@ -515,35 +515,9 @@ fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
         done += n as u64;
     }
     let digest = h.finalize();
-    let verdict = AZ_TRUST.get().map_or(Err(azos_azmod::Refusal::BadSignature), |t| (t.verdict)(&head[..head_len], len, &digest));
-    let stem = name.strip_suffix(azos_azmod::SUFFIX);
-    let bound = verdict.and_then(|epoch| {
-        let b = (len - wire >= bind.len() as u64).then(|| azos_azmod::binding::Binding::decode(&bind)).flatten();
-        let b = match b {
-            None => return Err(azos_azmod::Refusal::Binding),
-            Some(b) if stem != Some(b.name()) => return Err(azos_azmod::Refusal::Name),
-            Some(b) => b,
-        };
-        // The floor of the signed name: the file's name only says which one.
-        match AZ_TRUST.get().map_or(Some(0), |t| (t.floor)(b.name())) {
-            None if epoch > 0 => Err(azos_azmod::Refusal::FloorsFull),
-            Some(floor) if !azos_azmod::floor_admits(floor, epoch) => Err(azos_azmod::Refusal::Rollback(epoch, floor)),
-            _ => Ok((b, epoch)),
-        }
-    });
+    let bound = az_judge(&head[..head_len], len, wire, &digest, &bind, name);
     if let Err(why) = bound {
-        let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
-        crate::exec_grant::record_module_refusal(
-            tid,
-            crate::exec_grant::Basis::ModuleUnlisted,
-            u64::from_be_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]),
-        );
-        if prior < 8 {
-            azos_records::kwarn!(
-                "[AZ] module verify REFUSED: tid {} {} {:?} (refusal {} RECORDED)",
-                tid, core::str::from_utf8(name).unwrap_or("?"), why, prior + 1
-            );
-        }
+        az_refused(tid, name, why, &digest);
         return err(Status::Refused);
     }
     let max_pages = (len - wire).div_ceil(azos_arch::PAGE_SIZE as u64) as usize;
@@ -557,6 +531,90 @@ fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
         tid, core::str::from_utf8(name).unwrap_or("?"), digest[0], digest[1], digest[2], digest[3], len, max_pages
     );
     ((((slot as u64) + 1) << 32) | nonce as u64) as i64
+}
+
+/// The checks of a `.az` both rings share, on its `RSIG` (`head`), its
+/// length, the wire length of its signature, the SHA-256 of its payload and
+/// the first bytes of that payload (`bind`): signed by a module key and by no
+/// other role's ([`AzTrust`]), a binding record that names the file, an epoch
+/// at or above the rollback floor of the signed name.
+#[cfg(feature = "az-modules")]
+fn az_judge(
+    head: &[u8],
+    len: u64,
+    wire: u64,
+    digest: &azos_crypto::sha256::Digest,
+    bind: &[u8; azos_azmod::binding::LEN],
+    name: &[u8],
+) -> Result<(azos_azmod::binding::Binding, u32), azos_azmod::Refusal> {
+    let epoch = AZ_TRUST.get().map_or(Err(azos_azmod::Refusal::BadSignature), |t| (t.verdict)(head, len, digest))?;
+    let b = (len - wire.min(len) >= bind.len() as u64).then(|| azos_azmod::binding::Binding::decode(bind)).flatten();
+    let b = match b {
+        None => return Err(azos_azmod::Refusal::Binding),
+        Some(b) if name.strip_suffix(azos_azmod::SUFFIX) != Some(b.name()) => return Err(azos_azmod::Refusal::Name),
+        Some(b) => b,
+    };
+    // The floor of the signed name: the file's name only says which one.
+    match AZ_TRUST.get().map_or(Some(0), |t| (t.floor)(b.name())) {
+        None if epoch > 0 => Err(azos_azmod::Refusal::FloorsFull),
+        Some(floor) if !azos_azmod::floor_admits(floor, epoch) => Err(azos_azmod::Refusal::Rollback(epoch, floor)),
+        _ => Ok((b, epoch)),
+    }
+}
+
+/// A refused `.az`: recorded against `tid` (0: the kernel's own load) with
+/// the first bytes of its payload's SHA-256, and said on the console.
+#[cfg(feature = "az-modules")]
+fn az_refused(tid: u32, name: &[u8], why: azos_azmod::Refusal, digest: &azos_crypto::sha256::Digest) {
+    let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
+    crate::exec_grant::record_module_refusal(
+        tid,
+        crate::exec_grant::Basis::ModuleUnlisted,
+        u64::from_be_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]),
+    );
+    if prior < 8 {
+        azos_records::kwarn!(
+            "[AZ] module verify REFUSED: tid {} {} {:?} (refusal {} RECORDED)",
+            tid, core::str::from_utf8(name).unwrap_or("?"), why, prior + 1
+        );
+    }
+}
+
+/// The verdict `DOMAIN_MODULE_VERIFY` gives a `.az` the kernel loads into
+/// ring 0 itself (Kconfig `AZ_MODULES_KERNEL`): the same checks
+/// ([`az_judge`]) on the file in kernel memory, recorded the same way, before
+/// any byte of the payload is parsed. Its epoch.
+#[cfg(feature = "az-modules")]
+pub fn verify_az_kernel(file: &[u8], name: &[u8]) -> Result<u32, azos_azmod::Refusal> {
+    let len = file.len() as u64;
+    let head = &file[..file.len().min(azos_crypto::sig::RSIG_FILE_MAX)];
+    let wire = azos_crypto::sig::Rsig::parse(head).map_or(len, |r| r.wire_len() as u64).min(len);
+    let payload = &file[wire as usize..];
+    let digest = azos_crypto::sha256::sha256(payload);
+    let mut bind = [0u8; azos_azmod::binding::LEN];
+    let n = payload.len().min(bind.len());
+    bind[..n].copy_from_slice(&payload[..n]);
+    let judged = az_judge(head, len, wire, &digest, &bind, name);
+    match judged {
+        Ok((_, epoch)) => {
+            kprintln!(
+                "[AZ] module verified for ring 0: {} sha256 {:02x}{:02x}{:02x}{:02x}... ({} bytes) epoch {}",
+                core::str::from_utf8(name).unwrap_or("?"), digest[0], digest[1], digest[2], digest[3], len, epoch
+            );
+            Ok(epoch)
+        }
+        Err(why) => {
+            az_refused(0, name, why, &digest);
+            Err(why)
+        }
+    }
+}
+
+/// Raise the rollback floor of the module `name` to `epoch`, now that its
+/// text runs (in ring 0; ring 3's is raised by MAP_X).
+#[cfg(feature = "az-modules")]
+pub fn raise_az_floor(name: &[u8], epoch: u32) -> bool {
+    AZ_TRUST.get().map_or(true, |t| (t.raise_floor)(name, epoch))
 }
 
 /// `DOMAIN_MODULE_MAP_X`: see `azos_abi::syscall_nr::DOMAIN_MODULE_MAP_X`.

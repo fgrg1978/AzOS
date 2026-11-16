@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "The INA219 as a native driver module (INA219.AZ): the chip logic of crates/drivers/ina219 over the kit's ring-3 backend, exporting the power-monitor class contract (azos_devif::powermon::module). Built by `make az MOD=ina219` into one relocatable object per ISA and signed; never linked into a kernel or a host program. Built standalone, outside the workspace."
+description = "The INA219 as a native driver module (INA219.AZ): the chip logic of crates/drivers/ina219 over the kit's module backend, exporting the power-monitor class contract (azos_devif::powermon::module). Built by `make az MOD=ina219` into one relocatable object per ISA and signed; never linked into a kernel or a host program. Built standalone, outside the workspace."
 
 [lib]
 # tools/build/az_module.py builds it as a staticlib (`--crate-type`); a host
@@ -14,11 +14,6 @@ name = "azos_ina219_az"
 [dependencies]
 azos_ina219 = { path = ".." }
 azos_drvkit = { path = "../../kit", features = ["az-module"] }
-
-# `target_os = "azos"`: the module build (the SDK targets), where the note and
-# the panic handler exist.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }
 
 [profile.release]
 opt-level = "s"

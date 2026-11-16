@@ -22,15 +22,20 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use azos_devif::powermon::{PowerMon, PowerStats};
 use azos_devif::{outcome, Out, Sample};
-use azos_ina219::{Bus, Ina219, Monitor, INA219_ADDR, INA219_BUS, INA219_POLL_HZ};
+use azos_ina219::INA219_POLL_HZ;
+#[cfg(not(feature = "kmodule"))]
+use azos_ina219::{Bus, Ina219, Monitor, INA219_ADDR, INA219_BUS};
 use azos_rings::{Log, Writer};
 use azos_sync::SpinLock;
 
-use azos_time::{now, TIMER_FREQ};
+#[cfg(not(feature = "kmodule"))]
+use azos_time::now;
+use azos_time::TIMER_FREQ;
 
 /// Time between chip samples, in timebase ticks: 1 / `INA219_POLL_HZ`.
 pub const SAMPLE_PERIOD_TICKS: u64 = TIMER_FREQ / INA219_POLL_HZ as u64;
 
+#[cfg(not(feature = "kmodule"))]
 /// What the host publishes: the chip state after its last sample, and when
 /// that sample was acquired (clock ns, the vDSO's clock; 0 before any).
 #[derive(Clone, Copy)]
@@ -39,8 +44,10 @@ struct Published {
     acq_ns: u64,
 }
 
+#[cfg(not(feature = "kmodule"))]
 static STATE: Log<Published, 1> = Log::new(Published { chip: Ina219::new(), acq_ns: 0 });
 
+#[cfg(not(feature = "kmodule"))]
 /// `STATE`'s one writer. The lock masks preemption for a store, so a reader
 /// that outranks the host on its hart cannot spin on a store the preempted
 /// host would never finish.
@@ -49,10 +56,12 @@ static STATE_TX: SpinLock<Option<Writer<'static, Published, 1>>> = SpinLock::new
 /// The host task's TID, 0 until it has taken its first sample.
 static HOST_TID: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(not(feature = "kmodule"))]
 fn clock_ns() -> u64 {
     azos_abi::time::ticks_to_ns(now(), TIMER_FREQ)
 }
 
+#[cfg(not(feature = "kmodule"))]
 /// The chip on bus 1 / 0x40, through the kernel's I2C driver.
 ///
 /// `first_read_ns`: the acquisition stamp of the sample being taken, the
@@ -62,6 +71,7 @@ struct KernelBus {
     first_read_ns: u64,
 }
 
+#[cfg(not(feature = "kmodule"))]
 impl Bus for KernelBus {
     fn write(&mut self, data: &[u8]) -> bool {
         azos_drv_bus::i2c::i2c_write(INA219_BUS, INA219_ADDR, data) == 0
@@ -75,6 +85,7 @@ impl Bus for KernelBus {
     }
 }
 
+#[cfg(not(feature = "kmodule"))]
 /// The host's own state: owned by the host task, never shared.
 pub struct KernelHost {
     chip: Ina219,
@@ -82,6 +93,7 @@ pub struct KernelHost {
     bus: KernelBus,
 }
 
+#[cfg(not(feature = "kmodule"))]
 impl KernelHost {
     /// Unconfigured; nothing published yet.
     pub const fn new() -> Self {
@@ -112,6 +124,38 @@ impl KernelHost {
     }
 }
 
+/// What the kernel's host of the module `INA219.AZ` (Kconfig
+/// `DRV_INA219_PLACEMENT_KMODULE`, the chip logic loaded into ring 0)
+/// publishes after each sample: the module's record (`len` 0 while the chip
+/// is unconfigured), its counters and the acquisition stamp.
+#[cfg(feature = "kmodule")]
+#[derive(Clone, Copy)]
+pub struct ModuleSample {
+    pub rec: [u8; azos_devif::powermon::RECORD_BYTES],
+    pub len: usize,
+    pub stats: PowerStats,
+    pub acq_ns: u64,
+}
+
+#[cfg(feature = "kmodule")]
+const NO_SAMPLE: ModuleSample = ModuleSample {
+    rec: [0; azos_devif::powermon::RECORD_BYTES],
+    len: 0,
+    stats: PowerStats { samples: 0, failures: 0, configured: false, charge_ma_us: 0 },
+    acq_ns: 0,
+};
+#[cfg(feature = "kmodule")]
+static MODULE: Log<ModuleSample, 1> = Log::new(NO_SAMPLE);
+#[cfg(feature = "kmodule")]
+static MODULE_TX: SpinLock<Option<Writer<'static, ModuleSample, 1>>> = SpinLock::new(None);
+
+/// Publish the module host's sample; `tid` is the host task's.
+#[cfg(feature = "kmodule")]
+pub fn publish_module(s: ModuleSample, tid: u32) {
+    MODULE_TX.lock().get_or_insert_with(|| MODULE.writer().expect("INA219: second module writer")).publish(s);
+    HOST_TID.store(tid, Ordering::Release);
+}
+
 /// The host task, once it has sampled.
 pub fn host_tid() -> Option<u32> {
     match HOST_TID.load(Ordering::Acquire) {
@@ -125,6 +169,7 @@ pub fn host_tid() -> Option<u32> {
 /// before the host's first sample.
 pub struct KernelPowerMon;
 
+#[cfg(not(feature = "kmodule"))]
 impl PowerMon for KernelPowerMon {
     fn read(&mut self) -> Out<Sample> {
         match published() {
@@ -141,6 +186,30 @@ impl PowerMon for KernelPowerMon {
     }
 }
 
+/// The ring-0 module's last sample, read in the caller's context.
+#[cfg(feature = "kmodule")]
+impl PowerMon for KernelPowerMon {
+    fn read(&mut self) -> Out<Sample> {
+        match published_module() {
+            Some(m) if m.len == m.rec.len() => Out::ok(Sample::new(&m.rec, 0, m.acq_ns)),
+            _ => Out::err(outcome::NOT_READY),
+        }
+    }
+
+    fn stats(&mut self) -> Out<PowerStats> {
+        match published_module() {
+            Some(m) => Out::ok(m.stats),
+            None => Out::err(outcome::NOT_READY),
+        }
+    }
+}
+
+#[cfg(feature = "kmodule")]
+fn published_module() -> Option<ModuleSample> {
+    (HOST_TID.load(Ordering::Acquire) != 0).then(|| MODULE.latest().1)
+}
+
+#[cfg(not(feature = "kmodule"))]
 fn published() -> Option<Published> {
     if HOST_TID.load(Ordering::Acquire) == 0 {
         return None;

@@ -13,6 +13,7 @@
 #![cfg(test)]
 
 mod placed;
+mod ring0;
 
 use azos_azmod::{Host, Platform, Refusal};
 use azos_crypto::sig::{key_id, manifest_message, RsigKind, SigAlg};
@@ -172,7 +173,7 @@ impl Platform for Fake {
 }
 
 fn host(isa: Isa) -> Host<Fake> {
-    Host::new(Fake::default(), isa, grant::I2C, WINDOW.0, WINDOW.1, WINDOW.2)
+    Host::new(Fake::default(), isa, az::place::RING3, grant::I2C, WINDOW.0, WINDOW.1, WINDOW.2)
 }
 
 #[test]
@@ -266,7 +267,7 @@ fn text_is_the_bound_one() {
 fn unbound_text_is_refused() {
     for (name, isa) in ISAS {
         let file = module(name);
-        let mut h = Host::new(Fake::default(), isa, grant::I2C, WINDOW.0 + 0x10_0000, WINDOW.1, WINDOW.2);
+        let mut h = Host::new(Fake::default(), isa, az::place::RING3, grant::I2C, WINDOW.0 + 0x10_0000, WINDOW.1, WINDOW.2);
         assert_eq!(h.load(&file, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Binding), "{name}: another window");
         assert!(h.platform.maps.is_empty() && h.platform.exec.is_empty(), "{name}: nothing mapped");
         let mut p = payload(&file);
@@ -389,7 +390,7 @@ fn a_renamed_module_is_refused() {
 
 #[test]
 fn an_ungranted_capability_is_refused() {
-    let mut h = Host::new(Fake::default(), Isa::Riscv64, 0, WINDOW.0, WINDOW.1, WINDOW.2);
+    let mut h = Host::new(Fake::default(), Isa::Riscv64, az::place::RING3, 0, WINDOW.0, WINDOW.1, WINDOW.2);
     assert_eq!(h.load(&module("riscv64"), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::NotGranted(grant::I2C)));
     assert!(h.platform.maps.is_empty());
 }

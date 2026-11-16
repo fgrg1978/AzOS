@@ -114,8 +114,14 @@ personality-linux-runtime = ["azos_sched/personality-runtime"]
 lx-server = ["azos_syscall/lx-loader", "azos_topology/lx-server"]
 # Kconfig AZ_MODULES: native driver modules (`.az`) load into their ring-3
 # host through the two module calls, admitted by their signature
-# (`azos_syscall/az-modules`). No module code ever runs in the kernel.
+# (`azos_syscall/az-modules`). Module code runs in the kernel only with
+# `az-kernel`.
 az-modules = ["azos_syscall/az-modules", "azos_caps/az-modules", "dep:azos_azmod"]
+# Kconfig AZ_MODULES_KERNEL: the kernel loads the same signed `.az` into ring 0
+# itself (`az_ring0.rs`): the module pool reserved at boot (`azos_mm/kmod`),
+# the ring-0 host (`azos_azmod/host`, `azos_azmod::ring0`) and the kit's
+# kernel backend.
+az-kernel = ["az-modules", "azos_azmod/host", "azos_mm/kmod", "dep:azos_drvkit"]
 # Kconfig LX_MODULE_POSTRELOC_DIGEST: MAP_X binds the relocated text.
 # Kconfig CANARY_RUNTIME: crates that hold a runtime gate canary of their own
 # (azos_syscall's module loader) compile its switch only with it.
@@ -632,6 +638,10 @@ fw-device-tree = []
 # (the default, `ring3`) the same chip logic runs in ring 3
 # (`userspace/drivers/ina_drv`) on `endpoint.powermon`.
 ina219-kernel = ["board-io", "azos_topology/ina219-kernel"]
+# Kconfig DRV_INA219_PLACEMENT = kmodule: the kernel placement (no INADRV.ELF
+# row), with the chip logic the signed INA219.AZ that a kernel task loads into
+# ring 0 (`tasks/ina219_kmod.rs`); the kernel API reads what it publishes.
+ina219-kmodule = ["board-io", "az-kernel", "azos_topology/ina219-kernel", "azos_drv_sensor/kmodule"]
 # Kconfig DRV_VIRTIO_RNG_PLACEMENT = ring3: the kernel leaves the virtio-rng
 # device to the ring-3 driver RNGDRV.ELF, whose topology row it adds.
 virtio-rng-ring3 = ["azos_topology/virtio-rng-ring3"]

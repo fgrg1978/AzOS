@@ -11,7 +11,7 @@ use crate::CapBus;
 use azos_azmod::{Host, Platform, Refusal};
 use azos_devif::powermon::{module as class, PowerStats};
 use azos_devif::{outcome, Out, Sample};
-use azos_drvkit::az::{grant, Grant};
+use azos_drvkit::az::{grant, place, Grant};
 use azos_libsys as sys;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -26,6 +26,7 @@ const PAGE: u64 = 1 << azos_limits::PAGE_SHIFT;
 /// The handle the module's I2C grant carries: this host serves one device.
 const I2C_HANDLE: u32 = 1;
 
+// The compile target, not Kconfig: one configuration can build every ISA's images.
 #[cfg(target_arch = "riscv64")]
 const ISA: azos_lx_loader::Isa = azos_lx_loader::Isa::Riscv64;
 #[cfg(target_arch = "aarch64")]
@@ -165,7 +166,7 @@ impl Chip {
         let len = read_file(PATH, file).ok_or(Refusal::Unsigned)?;
         let base = azos_limits::LX_MODULE_WINDOW_BASE as u64;
         let size = azos_limits::LX_MODULE_WINDOW_SIZE as u64;
-        let mut chip = Chip { host: Host::new(Proc, ISA, grant::I2C, base, size, PAGE), stats: [0; 4] };
+        let mut chip = Chip { host: Host::new(Proc, ISA, place::RING3, grant::I2C, base, size, PAGE), stats: [0; 4] };
         BUS.store(bus, Ordering::Release);
         let r = chip.host.load(&file[..len], NAME, &class::EXPORTS).map(|_| ());
         BUS.store(core::ptr::null_mut(), Ordering::Release);

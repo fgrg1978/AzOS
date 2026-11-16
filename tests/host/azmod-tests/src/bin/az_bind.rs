@@ -5,7 +5,8 @@
 //! stdout, for `tools/build/az_module.py` to put in front of the object
 //! before it signs. Each slot is placed and relocated by the same code a host
 //! loads with (`azos_azmod::bind_slot`), so the digests are the ones the
-//! kernel compares at DOMAIN_MODULE_MAP_X.
+//! kernel compares at DOMAIN_MODULE_MAP_X. A module that allows the kernel
+//! must have the same text in every slot (the kernel loads it elsewhere).
 
 use azos_azmod::binding::{Binding, Slot, SLOTS};
 use azos_lx_loader::Isa;
@@ -37,6 +38,12 @@ fn main() {
     for (i, s) in slots.iter_mut().enumerate() {
         let (mut text, mut data) = (vec![0u8; window.1 as usize / SLOTS], vec![0u8; window.1 as usize / SLOTS]);
         *s = azos_azmod::bind_slot(&obj, isa, window, i, &mut text, &mut data).unwrap_or_else(|e| die(&format!("slot {i}: {e:?}")));
+    }
+    // A module the kernel may load runs where its slots' text is the same:
+    // relocated anywhere else, as far from its data, it must still match.
+    let kernel = azos_azmod::admit(&obj, isa, azos_drvkit::az::place::KERNEL, u32::MAX).is_ok();
+    if kernel && slots.iter().any(|s| s.digest != slots[0].digest) {
+        die("the text differs between slots: not relative to itself and its data, so ring 0 would refuse it");
     }
     let page = u32::try_from(window.2).unwrap_or_else(|_| die("page size"));
     let b = Binding::new(a[2].as_bytes(), page, slots).unwrap_or_else(|| die("module name"));

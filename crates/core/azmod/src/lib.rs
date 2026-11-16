@@ -13,7 +13,8 @@
 //! The ring-3 host's half (feature `host`) is [`admit`] (the note, the kit
 //! ABI, the imports and the grants), [`load`] (relocation against the kit's
 //! table only) and [`Host`], the lifecycle a module goes through while the
-//! host runs: load, unload and replace.
+//! host runs: load, unload and replace. A kernel that loads the same file
+//! into ring 0 runs that host on [`ring0::Ring0`].
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -33,7 +34,11 @@ mod host;
 #[cfg(feature = "host")]
 pub use admit::{admit, bind_slot, load, place, Admitted};
 #[cfg(feature = "host")]
-pub use host::{Host, Platform, Running, SLOTS};
+pub use host::{Host, Platform, Running, GRANTS_MAX, SLOTS};
+#[cfg(feature = "host")]
+pub use azos_lx_loader::Isa;
+#[cfg(feature = "host")]
+pub mod ring0;
 #[cfg(feature = "host")]
 mod placement;
 #[cfg(feature = "host")]
@@ -61,6 +66,8 @@ pub enum Refusal {
     /// No `.note.azos.module`, or a malformed one.
     Note,
     /// The file's name is not the note's name with [`SUFFIX`].
+    /// The file's name is not the note's name with [`SUFFIX`]: a module
+    /// signed for one driver, renamed to stand in for another.
     Name,
     /// The note does not allow this placement: `(class, placements)`.
     Placement(u8, u8),

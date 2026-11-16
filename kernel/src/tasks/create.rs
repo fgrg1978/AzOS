@@ -528,7 +528,12 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     // contained panic ends it.
     #[cfg(feature = "board-io")]
     if crate::powermon::init() == Some(azos_topology::placement::Host::Kernel) {
-        let _ = drv_supervisor::start_kernel_host("ina219", ina219_host_task,
+        // Kconfig DRV_INA219_PLACEMENT_KMODULE: the chip logic is INA219.AZ in ring 0.
+        #[cfg(feature = "ina219-kmodule")]
+        let host: fn(usize) = ina219_kmod_host_task;
+        #[cfg(not(feature = "ina219-kmodule"))]
+        let host: fn(usize) = ina219_host_task;
+        let _ = drv_supervisor::start_kernel_host("ina219", host,
                                                   azos_sched::DEFAULT_PRIORITY);
         kprintln!("[INA219] placement: kernel (host task created)");
     }

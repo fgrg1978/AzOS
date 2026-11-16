@@ -3,7 +3,7 @@
 //! `INA219.AZ`: the INA219 chip logic as a native driver module.
 //!
 //! The same source as the kernel's and the linked ring-3 host's
-//! (`azos_ina219`), over the kit's ring-3 backend: the chip's bus is the I2C
+//! (`azos_ina219`), over the kit's module backend: the chip's bus is the I2C
 //! grant the host binds at the entry, reached through the kit's imports. The
 //! exports are the power-monitor class contract
 //! (`azos_devif::powermon::module`). One host thread calls the module at a
@@ -106,7 +106,7 @@ pub unsafe extern "C" fn azmod_stats(out: *mut u64) {
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), out, 4) };
 }
 
-#[cfg(target_os = "azos")]
+#[cfg(target_os = "none")]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
     kit::abort(1)

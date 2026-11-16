@@ -127,7 +127,7 @@ pub(crate) fn init() -> Option<Host> {
             }
             p.host
         }
-        None if cfg!(feature = "ina219-kernel") => Host::Kernel,
+        None if cfg!(any(feature = "ina219-kernel", feature = "ina219-kmodule")) => Host::Kernel,
         None => return None,
     };
     ina219::init(

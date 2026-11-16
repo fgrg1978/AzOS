@@ -7,9 +7,11 @@
                      [--key tools/keys/test_module_priv.bin] [--epoch N]
 
 MOD names the driver crate whose module glue is `crates/drivers/MOD/az`. For
-each ISA the glue is built for ring 3 (the SDK target of that ISA, static
-relocation model, fat LTO into one codegen unit), the one object of its
-staticlib that is not `compiler_builtins` is taken out, and the result is the
+each ISA the glue is built once for both rings (the kernel's target of that
+ISA: no FP or SIMD state, no red zone; code relative to itself and its data;
+landing pads at every function on aarch64 and x86_64; fat LTO into one codegen
+unit), the one object of its staticlib that is not `compiler_builtins` is
+taken out and checked to name no FP or SIMD register, and the result is the
 `RSIG` of kind `module` (tools/sign/sigalg.py) followed by the binding record
 and that object: `DIR/ISA/NAME.AZ`, where NAME is MOD upper-cased (an 8.3 stem). The kernel is
 not rebuilt and does not change: the signature is what admits the module
@@ -33,6 +35,7 @@ Cargo runs with CARGO_TARGET_DIR (default: the output root's, tools/lib/out_dir.
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -44,10 +47,21 @@ import out_dir  # noqa: E402
 import sigalg  # noqa: E402
 
 ROOT = Path(azos_tools.ROOT)
+# The kernel's targets: a module may run in ring 0 (Kconfig placement `d`),
+# where no FP or SIMD register may be touched, and a soft-float object runs in
+# ring 3 as it is (the kit and class exports pass integers only).
 TARGETS = {
-    "riscv64": "riscv64imac-unknown-azos",
-    "aarch64": "aarch64-unknown-azos",
-    "x86_64": "x86_64-unknown-azos",
+    "riscv64": "riscv64imac-unknown-none-elf",
+    "aarch64": "aarch64-unknown-none-softfloat",
+    "x86_64": "x86_64-unknown-none",
+}
+# Position-independent text (the bound digest then holds wherever the slot is,
+# ring 3 or the kernel's pool) and a landing pad at every function the host
+# calls indirectly (endbr64, bti c).
+FLAGS = {
+    "riscv64": ["-C", "relocation-model=static"],
+    "aarch64": ["-C", "relocation-model=static", "-Z", "branch-protection=bti"],
+    "x86_64": ["-C", "relocation-model=pie", "-Z", "plt=yes", "-Z", "cf-protection=branch"],
 }
 ELF_MACHINE = {"riscv64": 243, "aarch64": 183, "x86_64": 62}
 # Kconfig's defaults of LX_MODULE_WINDOW_BASE, LX_MODULE_WINDOW_SIZE and PAGE_SHIFT.
@@ -106,13 +120,14 @@ def llvm_ar(ch):
 
 
 def build(crate, isa, ch, target_dir):
-    spec = ROOT / "sdk/targets" / f"{TARGETS[isa]}.json"
-    flags = ["-C", "relocation-model=static"]
-    cmd = ["cargo", f"+{ch}", "rustc", "--release", "-Zjson-target-spec",
+    cmd = ["cargo", f"+{ch}", "rustc", "--release",
            "-Zbuild-std=core", "-Zbuild-std-features=compiler-builtins-mem",
            "--manifest-path", str(crate / "Cargo.toml"), "--lib", "--crate-type", "staticlib",
-           "--target", str(spec), "--", *flags]
-    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
+           "--target", TARGETS[isa]]
+    # Every crate of the object (core included), or fat LTO refuses to merge
+    # modules built with different flags.
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir), CARGO_ENCODED_RUSTFLAGS="\x1f".join(FLAGS[isa]))
+    env.pop("RUSTFLAGS", None)
     subprocess.run(cmd, check=True, env=env)
     lib = target_dir / TARGETS[isa] / "release" / f"lib{crate_lib_name(crate)}.a"
     if not lib.is_file():
@@ -137,6 +152,23 @@ def one_object(ar, lib, work):
     work.mkdir(parents=True)
     subprocess.run([str(ar), "x", str(lib), mine[0]], check=True, cwd=work)
     return (work / mine[0]).read_bytes()
+
+
+FP_REGS = {
+    "aarch64": re.compile(r"\t.*\b([qvdsbh][0-9]{1,2}|fpcr|fpsr)\b"),
+    "x86_64": re.compile(r"%[xyz]mm[0-9]|%mm[0-7]|%st\("),
+}
+
+
+def fp_free(isa, path, ch):
+    """The object names no FP or SIMD register: what ring 0 requires."""
+    if isa not in FP_REGS:
+        return
+    dis = subprocess.run([str(llvm_ar(ch).with_name("llvm-objdump")), "-d", "--no-show-raw-insn", str(path)],
+                         capture_output=True, text=True, check=True).stdout
+    bad = [line for line in dis.splitlines() if ":\t" in line and FP_REGS[isa].search(line.split(":\t", 1)[1])]
+    if bad:
+        sys.exit(f"az_module: the {isa} object uses an FP or SIMD register: {bad[0].strip()}")
 
 
 def check_object(obj, isa):
@@ -186,8 +218,12 @@ def main():
     ar = llvm_ar(ch)
     signer = sigalg.signer(Path(a.key))
     for isa in (TARGETS if a.isa == "all" else [a.isa]):
-        obj = one_object(ar, build(crate, isa, ch, target_dir), out / "work" / isa)
+        work = out / "work" / isa
+        obj = one_object(ar, build(crate, isa, ch, target_dir), work)
         check_object(obj, isa)
+        raw = work / "fp-check.obj"
+        raw.write_bytes(obj)
+        fp_free(isa, raw, ch)
         dest = out / isa / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         payload = binding(isa, obj, name[:-len(".AZ")], window_of(isa, a), out / "work" / isa) + obj

@@ -223,3 +223,5 @@ memobj-resolve-one-answer-canary = []
 mem-ceiling-skip-canary = []
 mem-image-skip-canary = []
 mem-window-skip-canary = []
+# Pulled in by #[path] from crates/core/mm/src/vmm.rs.
+kmod = []

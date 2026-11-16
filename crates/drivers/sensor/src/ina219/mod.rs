@@ -30,6 +30,9 @@ use azos_sync::SpinLock;
 
 pub mod kernel_host;
 use kernel_host::KernelPowerMon;
+/// The chip's bus and address, which the ring-0 host of `INA219.AZ` grants it.
+#[cfg(feature = "kmodule")]
+pub use azos_ina219::{INA219_ADDR, INA219_BUS};
 
 /// Bytes of one power record: voltage_mv u16, current_ma u16, mah_used u32,
 /// capacity_pct u8, sag u8, failsafe u8, pad u8 (all LE).

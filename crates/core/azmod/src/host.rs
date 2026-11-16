@@ -12,7 +12,7 @@ use azos_drvkit::az::{self, Grant};
 use azos_lx_loader::Isa;
 
 use crate::binding::text_matches;
-use crate::{admit, load, place, split, Refusal};
+use crate::{admit, load, place, split, stubs, Refusal};
 
 /// Slots of the module window: the running module's and its replacement's.
 pub const SLOTS: usize = crate::binding::SLOTS;
@@ -45,6 +45,22 @@ pub trait Platform {
     fn revoke(&mut self, caps: u32);
     /// Call the module's entry at `addr` with `grants`.
     fn enter(&mut self, addr: u64, grants: &[Grant]) -> i32;
+    /// Where slot `slot`'s module runs, `span` bytes of text and data from
+    /// the returned address, when the record binds its text at `text`: there
+    /// in a host that maps the window the record names (ring 3), in memory of
+    /// its own in one that cannot (the kernel's pool). The text is the bound
+    /// one only if its relocations are relative to itself and its data, and
+    /// it runs only when it hashes to the record's digest.
+    fn base(&mut self, slot: usize, text: u64, span: u64) -> Option<u64> {
+        let _ = (slot, span);
+        Some(text)
+    }
+    /// Are the kit stubs rewritten into direct branches to [`Platform::kit`]'s
+    /// addresses once the text matched its record (`stubs::direct`)? A ring-0
+    /// host does, so no writable word holds a pointer its module jumps through.
+    fn direct(&self) -> bool {
+        false
+    }
 }
 
 /// The module a host runs.
@@ -65,20 +81,24 @@ impl Running {
     }
 }
 
-/// A ring-3 host of one module at a time.
+/// The host of one module at a time, in ring 3 or in the kernel
+/// (`placement`, [`az::place`]).
 pub struct Host<P: Platform> {
     pub platform: P,
     isa: Isa,
+    placement: u8,
     held: u32,
     window: (u64, u64, u64),
     running: Option<Running>,
 }
 
 impl<P: Platform> Host<P> {
-    /// A host on `platform` for modules of `isa`, holding the grants `held`,
-    /// with the module window `[base, base + size)` of `page`-byte pages.
-    pub const fn new(platform: P, isa: Isa, held: u32, base: u64, size: u64, page: u64) -> Self {
-        Host { platform, isa, held, window: (base, size, page), running: None }
+    /// A host on `platform` for modules of `isa` loaded at `placement`
+    /// ([`az::place::RING3`] or [`az::place::KERNEL`]), holding the grants
+    /// `held`, for records bound to the module window `[base, base + size)`
+    /// of `page`-byte pages.
+    pub const fn new(platform: P, isa: Isa, placement: u8, held: u32, base: u64, size: u64, page: u64) -> Self {
+        Host { platform, isa, placement, held, window: (base, size, page), running: None }
     }
 
     /// The module running now.
@@ -130,18 +150,20 @@ impl<P: Platform> Host<P> {
         let token = self.platform.verify(file, name).ok_or(Refusal::KernelRefused)?;
         let (_, payload) = split(file)?;
         let (binding, obj) = crate::bound(payload)?;
-        let adm = admit(obj, self.isa, az::place::RING3, self.held)?;
+        let adm = admit(obj, self.isa, self.placement, self.held)?;
         let stem = name.strip_suffix(crate::SUFFIX);
         if stem != Some(adm.note.name()) || stem != Some(binding.name()) {
             return Err(Refusal::Name);
         }
         // The kernel makes executable only the text the record names for this
         // slot; a module bound for another window or page size stops here.
-        let (text, data) = place(&adm, self.window, slot)?;
+        let (bt, bd) = place(&adm, self.window, slot)?;
         let bound = binding.slots[slot];
-        if u64::from(binding.page) != self.window.2 || (bound.text, bound.text_len, bound.data) != (text.0, text.1, data.0) {
+        if u64::from(binding.page) != self.window.2 || (bound.text, bound.text_len, bound.data) != (bt.0, bt.1, bd.0) {
             return Err(Refusal::Binding);
         }
+        let at = self.platform.base(slot, bt.0, bd.0 + bd.1 - bt.0).ok_or(Refusal::Window)?;
+        let (text, data) = ((at, bt.1), (at + (bd.0 - bt.0), bd.1));
         let mut r = Running { note: adm.note, slot, text, data, entry: 0, exports: [0; EXPORTS_MAX] };
         if text.1 != 0 && !self.platform.map(text.0, text.1) {
             return Err(Refusal::Map);
@@ -155,18 +177,33 @@ impl<P: Platform> Host<P> {
             *a = self.platform.kit(s.name.as_bytes()).unwrap_or(0);
         }
         let mut resolve = |n: &[u8]| az::SYMBOLS.iter().position(|s| s.name.as_bytes() == n).map(|i| kit[i]).filter(|&a| a != 0);
-        let loaded = match self.platform.regions(text, data) {
-            Some((t, d)) => load(&adm, &mut *t, text.0, d, data.0, &mut resolve)
-                .and_then(|l| if text_matches(&bound, &azos_crypto::sha256::sha256(t)) { Ok(l) } else { Err(Refusal::Binding) }),
+        let (isa, ring0, direct) = (self.isa, self.placement == az::place::KERNEL, self.platform.direct());
+        let found = match self.platform.regions(text, data) {
+            Some((t, d)) => load(&adm, &mut *t, text.0, d, data.0, &mut resolve).and_then(|(l, entry)| {
+                if !text_matches(&bound, &azos_crypto::sha256::sha256(t)) {
+                    return Err(Refusal::Binding);
+                }
+                r.entry = entry;
+                for (slot, name) in r.exports.iter_mut().zip(exports) {
+                    *slot = l.symbol(name).ok_or(Refusal::Entry)?;
+                }
+                // The kernel calls them indirectly: each must be a landing pad.
+                let pad = |a: u64| a.checked_sub(text.0).and_then(|o| t.get(o as usize..)).is_some_and(|c| stubs::landing_pad(isa, c));
+                if ring0 && !(pad(r.entry) && r.exports[..exports.len()].iter().all(|&a| pad(a))) {
+                    return Err(Refusal::Entry);
+                }
+                if direct {
+                    for (i, &target) in kit.iter().enumerate().filter(|(_, &a)| a != 0) {
+                        let off = adm.stub_offset(i);
+                        if let Some(code) = stubs::direct(isa, text.0 + off, target) {
+                            t[off as usize..(off + stubs::STUB_LEN) as usize].copy_from_slice(&code);
+                        }
+                    }
+                }
+                Ok(())
+            }),
             None => Err(Refusal::Map),
         };
-        let found = loaded.and_then(|(l, entry)| {
-            r.entry = entry;
-            for (slot, name) in r.exports.iter_mut().zip(exports) {
-                *slot = l.symbol(name).ok_or(Refusal::Entry)?;
-            }
-            Ok(())
-        });
         let executable = found.and_then(|()| {
             if text.1 == 0 || self.platform.map_x(token, text.0, text.1) { Ok(()) } else { Err(Refusal::Map) }
         });

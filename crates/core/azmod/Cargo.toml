@@ -9,8 +9,9 @@ Native driver modules (`.az`, Documentation/design/az-modules.md): the signed
 container, the kernel's verdict on it, and the ring-3 host's admission (the
 note, the kit ABI, imports against the kit's table only, the grants) and
 lifecycle (load, unload, replace) over the relocatable-module loader
-(`azos_lx_loader`). Pure logic, no_std, no allocation and no unsafe: the host
-owns the memory and the kernel makes text executable. Host-tested by
+(`azos_lx_loader`), in a ring-3 host or in the kernel (`ring0`). Pure logic,
+no_std, no allocation and no unsafe: the host owns the memory and the kernel
+makes text executable. Host-tested by
 tests/host/azmod-tests.
 """
 
@@ -34,8 +35,16 @@ unload-keeps-data-canary = ["host"]
 replace-unloads-first-canary = ["host"]
 # an import is resolved by the host's own lookup without the kit table;
 import-any-canary = ["host"]
-# a module built for a newer kit major is admitted.
+# a module built for a newer kit major is admitted;
 kit-major-ignored-canary = ["host"]
+# a load admits a module whose note does not allow its placement;
+placement-ignored-canary = ["host"]
+# a ring-0 module runs where its record binds it, not in the kernel's pool;
+ring0-bound-base-canary = ["host"]
+# a ring-0 module's text is made executable before it is written;
+ring0-exec-early-canary = ["host"]
+# a ring-0 unload leaves the module's grants bound.
+ring0-unload-keeps-grant-canary = ["host"]
 
 [dependencies]
 azos_crypto = { path = "../crypto", default-features = false }

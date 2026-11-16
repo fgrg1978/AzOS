@@ -212,6 +212,18 @@ pub enum Isa {
 }
 
 impl Isa {
+    /// The ISA of the ELF `e_machine` `m`.
+    pub const fn of_machine(m: u16) -> Option<Isa> {
+        match m {
+            EM_RISCV => Some(Isa::Riscv64),
+            EM_AARCH64 => Some(Isa::Aarch64),
+            EM_X86_64 => Some(Isa::X86_64),
+            _ => None,
+        }
+    }
+}
+
+impl Isa {
     /// The ISA this crate was compiled for, if it is one of the three.
     pub const fn native() -> Option<Isa> {
         if cfg!(target_arch = "riscv64") {
@@ -322,12 +334,7 @@ impl<'a> Module<'a> {
             return Err(Error::NotRelocatable);
         }
         let machine = rd_u16(obj, 18).ok_or(Error::Truncated)?;
-        let isa = match machine {
-            EM_RISCV => Isa::Riscv64,
-            EM_AARCH64 => Isa::Aarch64,
-            EM_X86_64 => Isa::X86_64,
-            m => return Err(Error::WrongMachine(m)),
-        };
+        let Some(isa) = Isa::of_machine(machine) else { return Err(Error::WrongMachine(machine)) };
         if let Some(want) = expect {
             if want != isa {
                 return Err(Error::WrongMachine(machine));

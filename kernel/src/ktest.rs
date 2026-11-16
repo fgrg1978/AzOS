@@ -949,7 +949,12 @@ azos_ktest::ktest! {
     fn mm_nx_outside_image() {
         let v = image()?;
         let left = azos_mm::vmm::verify_no_exec_outside_image(v[6], v[7], v[0], v[5]);
-        if left.is_empty() { Ok(()) } else { Err("RAM outside the image is still executable") }
+        // Kconfig AZ_MODULES_KERNEL: the texts of the ring-0 modules, and nothing else.
+        #[cfg(feature = "az-kernel")]
+        let sealed = azos_mm::vmm::kmod_exec_pages();
+        #[cfg(not(feature = "az-kernel"))]
+        let sealed = 0;
+        if left.megapages == 0 && left.pages == sealed { Ok(()) } else { Err("RAM outside the image is still executable") }
     }
 }
 

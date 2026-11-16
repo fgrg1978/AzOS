@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The ring-3 backend of the kit, as a `.az` module sees it: the kit traits
-//! over the imported functions of [`crate::az::SYMBOLS`], and [`az_note!`],
-//! the note every module carries. Nothing here is linked into a kernel.
+//! The kit as a `.az` module sees it in either ring: the kit traits over the
+//! imported functions of [`crate::az::SYMBOLS`], and [`az_note!`], the note
+//! every module carries. Nothing here is linked into a kernel or a host.
 
 use crate::az::Grant;
 use crate::I2cDev;
@@ -92,7 +92,7 @@ macro_rules! az_note {
         const _: (u32, u8, u8, u32, u32, u32) = ($caps, $class, $places, $budget, $irq, $ops);
         // Only in the module object: a host test build of the same source
         // has no ELF note to carry.
-        #[cfg(target_os = "azos")]
+        #[cfg(target_os = "none")]
         ::core::arch::global_asm!(
             ".pushsection .note.azos.module,\"\",%note",
             ".balign 4",
