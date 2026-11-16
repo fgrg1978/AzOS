@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 938. Domains: 11.
+Options and choices: 939. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 901 | 248 | 37 | 0 |
-| robot | 934 | 286 | 4 | 32 |
-| industrial | 902 | 271 | 36 | 0 |
-| automotive | 901 | 271 | 37 | 0 |
-| firmware | 861 | 195 | 77 | 0 |
-| iot-hmi | 901 | 270 | 37 | 0 |
-| wearable | 861 | 207 | 77 | 0 |
-| gateway | 901 | 265 | 37 | 0 |
-| desktop | 901 | 281 | 37 | 0 |
-| server | 901 | 277 | 37 | 0 |
-| microvm | 901 | 232 | 37 | 0 |
+| generic | 902 | 248 | 37 | 0 |
+| robot | 935 | 286 | 4 | 32 |
+| industrial | 903 | 271 | 36 | 0 |
+| automotive | 902 | 271 | 37 | 0 |
+| firmware | 862 | 195 | 77 | 0 |
+| iot-hmi | 902 | 270 | 37 | 0 |
+| wearable | 862 | 207 | 77 | 0 |
+| gateway | 902 | 265 | 37 | 0 |
+| desktop | 902 | 281 | 37 | 0 |
+| server | 902 | 277 | 37 | 0 |
+| microvm | 902 | 232 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -451,6 +451,7 @@ On by default in exactly one domain, available in others:
 | `X86_CET_SHSTK_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_CET_SHSTK_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_CET_SHSTK_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_CPPC_CAPACITY` | Core capacity from the firmware's performance levels (AMD CPPC, Intel HWP) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_FMA_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_FMA_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_FMA_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
