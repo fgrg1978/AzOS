@@ -44,7 +44,7 @@ azos_caps         = { workspace = true }
 azos_degrade_policy = { workspace = true }
 # Kconfig ROBOT_TYPE_ID (config/subsys/Kconfig.robot): the robot type the safety
 # envelope starts with (safety.rs, ROBOT_TYPE).
-azos_limits       = { workspace = true }
+azos_limits       = { package = "azos_limits_robot", path = "../../../core/limits/robot" }
 azos_actuation    = { workspace = true }
 # The companion's pinned Noise key is the signed topology's `[peer.companion]` row.
 azos_topology     = { workspace = true }

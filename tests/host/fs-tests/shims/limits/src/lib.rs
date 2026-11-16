@@ -20,7 +20,7 @@ pub const MAX_FDS: usize = 16;
 /// `vfs.rs` masks with the same code the kernel runs (the host takes its
 /// portable branch). On, as the shipped default is.
 pub const MITIGATION_SPECTRE_V1_INDEX: bool = true;
-#[path = "../../../../../../crates/core/limits/src/nospec.rs"]
+#[path = "../../../../../../crates/core/limits/core/src/nospec.rs"]
 pub mod nospec;
 
 /// `vfs.rs` and `tmpfs.rs` size their tables from these (Kconfig

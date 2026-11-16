@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The module windows of the foreign driver servers: `SYS_MO_MAP` with
+//! The module windows of the module hosts (the foreign driver servers, and
+//! the ring-3 host of a native `.az` module): `SYS_MO_MAP` with
 //! [`MMAP_MAP_EXACT`] places anonymous memory at an exact address
 //! inside one, and `DOMAIN_MODULE_MAP_X` refuses module text outside them.
 //!
 //! Each environment's row of `azos_personality::driver_env::FOREIGN_DRIVER_ENVS`
 //! says where its window is (lx: Kconfig `LX_MODULE_WINDOW_BASE`,
-//! `LX_MODULE_WINDOW_SIZE`); `crates/core/sched/src/process.rs` checks at build
-//! time that every window is page-aligned, clear of the break, of the vDSO and
-//! of the others, and within an aarch64 direct branch of the lowest user
-//! address, which keeps every relocation of a module placed in it within reach
-//! on all three ISAs.
+//! `LX_MODULE_WINDOW_SIZE`); a native module host places in [`AZ_WINDOW`], the
+//! same Kconfig range in its own address space. This file checks at build
+//! time that every window is page-aligned, clear of the break and of the vDSO
+//! (`azos_sched::process::{USER_LOW_MAX, MODULE_WINDOW_CEILING}`), that no two
+//! rows' windows overlap, and that each is within an aarch64 direct branch of
+//! the lowest user address, which keeps every relocation of a module placed
+//! in it within reach on all three ISAs.
 //!
 //! The placement is honoured only for a task that holds a live module token
 //! (it called `DOMAIN_MODULE_VERIFY` and has not mapped that module yet), so
-//! only a Linux driver server, in the middle of loading a module, uses it.
+//! only a module host, in the middle of loading a module, uses it.
 //! Every other native mapping keeps the bump at the break. It replaces
 //! nothing: a page already mapped in the range answers `Exists`, a page the
 //! kernel maps for itself (riscv64 shares the low gigabyte with the kernel's
@@ -35,9 +38,26 @@ const _: () = assert!(
 );
 const SINGLE: Option<ModuleWindow> = driver_env::single(WINDOWS);
 
+/// The window of a native `.az` module host (Kconfig `AZ_MODULES`): no
+/// foreign environment's row, the range Kconfig `LX_MODULE_WINDOW_BASE` and
+/// `LX_MODULE_WINDOW_SIZE` give, in the host's own address space.
+#[cfg(feature = "az-modules")]
+pub const AZ_WINDOW: ModuleWindow =
+    ModuleWindow { base: azos_limits::LX_MODULE_WINDOW_BASE, size: azos_limits::LX_MODULE_WINDOW_SIZE };
+
+#[cfg(feature = "az-modules")]
+const _: () = assert!(
+    driver_env::window_fault(AZ_WINDOW, azos_arch::PAGE_SIZE, azos_sched::process::USER_LOW_MAX, azos_sched::process::MODULE_WINDOW_CEILING).is_none(),
+    "the native module host's window is misaligned or out of reach"
+);
+
 /// Does `[start, end)` lie inside the window of an environment this build
-/// serves? None with no environment built.
+/// serves, or of the native module host? None with neither built.
 pub fn contains(start: usize, end: usize) -> bool {
+    #[cfg(feature = "az-modules")]
+    if AZ_WINDOW.contains(start, end) {
+        return true;
+    }
     match SINGLE {
         Some(w) => w.contains(start, end),
         None => driver_env::in_a_window(&WINDOWS, start, end),
@@ -47,11 +67,11 @@ pub fn contains(start: usize, end: usize) -> bool {
 /// May the calling task place memory in the window? Only with the module
 /// loader, and only while it holds a live module token.
 pub fn caller_may_place() -> bool {
-    #[cfg(feature = "lx-loader")]
+    #[cfg(any(feature = "lx-loader", feature = "az-modules"))]
     {
         crate::module_ops::caller_holds_token()
     }
-    #[cfg(not(feature = "lx-loader"))]
+    #[cfg(not(any(feature = "lx-loader", feature = "az-modules")))]
     {
         false
     }

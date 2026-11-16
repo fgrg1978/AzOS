@@ -52,6 +52,8 @@ keyset-canary-rotate-order = []
 keyset-canary-bootmeta-floor = []
 # a record's `prev` is not compared with the hash of the last record (a spliced chain applies)
 keyset-canary-prev-ignored = []
+# a key of either role (update, module) verifies for both
+keyset-canary-role-ignored = []
 
 [dependencies]
 azos_common = { path = "../common" }

@@ -10,7 +10,6 @@
 //! record is refused (`Refusal::Disabled`), whatever the volume holds.
 
 use azos_crypto::keyset::{KeySet, Outcome, Refusal, Replay};
-use azos_crypto::sig::KEY_LEN;
 
 /// Is key rotation built in? **Canary:** `trust-canary-off-applies` reads it as
 /// built in everywhere, and the tests of the off build go red.
@@ -21,12 +20,11 @@ pub const ROTATION: bool = cfg!(feature = "key-rotation") || cfg!(feature = "tru
 /// adds one; a chain that is full needs a reflash.
 pub const CHAIN_MAX: usize = azos_crypto::keyset::RECORD_MAX_LEN * 24;
 
-/// The set `chain` leads to from the embedded `anchor`, with the volume's raise-only
-/// `min_key_epoch` applied and every record judged by `rule`. Off: the anchor alone, and a chain
-/// that is there is reported as ignored.
+/// The set `chain` leads to from `start`, the embedded keys ([`KeySet::anchors`]), with the
+/// volume's raise-only `min_key_epoch` applied and every record judged by `rule`. Off: the embedded
+/// keys alone, and a chain that is there is reported as ignored.
 pub fn replay<const N: usize>(
-    anchor: &[u8; KEY_LEN],
-    root: &[u8; KEY_LEN],
+    start: &KeySet<N>,
     chain: &[u8],
     stored_floor: u32,
     rule: &RecoveryRule<'_>,
@@ -34,7 +32,7 @@ pub fn replay<const N: usize>(
 ) -> Replay<N> {
     if !ROTATION {
         return Replay {
-            set: KeySet::anchor(anchor, root),
+            set: *start,
             applied: 0,
             stopped: (!chain.is_empty()).then_some((0, Refusal::Disabled)),
         };
@@ -45,7 +43,7 @@ pub fn replay<const N: usize>(
         }
         rule.admit(before, after)
     };
-    KeySet::replay_admitting(anchor, root, chain, stored_floor, admit, each)
+    KeySet::replay_from(*start, chain, stored_floor, admit, each)
 }
 
 /// Apply one record to `set`, judged by `rule`. Off: refused.
@@ -79,19 +77,18 @@ pub struct Mirrors<const N: usize> {
 /// `each` sees the outcomes of the mirror kept, as their decision records hold them. `stored_seq` is BOOTMETA's
 /// raise-only `min_key_seq`.
 pub fn replay_mirrors<const N: usize>(
-    anchor: &[u8; KEY_LEN],
-    root: &[u8; KEY_LEN],
+    start: &KeySet<N>,
     files: [&[u8]; 2],
     stored_floor: u32,
     stored_seq: u32,
     rule: &RecoveryRule<'_>,
     mut each: impl FnMut(&Judged),
 ) -> Mirrors<N> {
-    let a = replay::<N>(anchor, root, files[0], stored_floor, rule, |_| {});
-    let b = replay::<N>(anchor, root, files[1], stored_floor, rule, |_| {});
+    let a = replay::<N>(start, files[0], stored_floor, rule, |_| {});
+    let b = replay::<N>(start, files[1], stored_floor, rule, |_| {});
     let source = usize::from(b.set.seq() > a.set.seq());
     rule.pending.set(false);
-    let r = replay::<N>(anchor, root, files[source], stored_floor, rule, |o| each(&rule.judged(*o)));
+    let r = replay::<N>(start, files[source], stored_floor, rule, |o| each(&rule.judged(*o)));
     let good_len = if cfg!(feature = "trust-canary-tail-append") { files[source].len() } else { r.stopped.map_or(files[source].len(), |s| s.0) };
     let cut = ROTATION && !cfg!(feature = "trust-canary-cut-chain") && r.set.seq() < stored_seq;
     Mirrors { replay: r, source, good_len, cut }

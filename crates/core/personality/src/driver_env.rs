@@ -188,17 +188,26 @@ const fn same(a: &str, b: &str) -> bool {
     true
 }
 
+/// The fault of one window with pages of `page` bytes, bounded to `[lo, hi)`:
+/// a row's, or the native module host's (`azos_syscall::module_window`).
+pub const fn window_fault(w: ModuleWindow, page: usize, lo: usize, hi: usize) -> Option<Fault> {
+    if w.size == 0 || w.base % page != 0 || w.size % page != 0 {
+        return Some(Fault::Misaligned);
+    }
+    if w.base < lo || w.base.checked_add(w.size).is_none() || w.end() > hi {
+        return Some(Fault::OutOfReach);
+    }
+    None
+}
+
 /// The first fault of `envs` with pages of `page` bytes, windows bounded to
 /// `[lo, hi)`; `None` for a servable table. The kernel asserts it at build time.
 pub const fn fault(envs: &[&ForeignDriverEnv], page: usize, lo: usize, hi: usize) -> Option<Fault> {
     let mut i = 0;
     while i < envs.len() {
         let (e, w) = (envs[i], envs[i].window);
-        if w.size == 0 || w.base % page != 0 || w.size % page != 0 {
-            return Some(Fault::Misaligned);
-        }
-        if w.base < lo || w.base.checked_add(w.size).is_none() || w.end() > hi {
-            return Some(Fault::OutOfReach);
+        if let Some(f) = window_fault(w, page, lo, hi) {
+            return Some(f);
         }
         if e.tokens == 0 || e.modules_per_server == 0 {
             return Some(Fault::NoSlots);

@@ -258,8 +258,10 @@ if [ "$lints" = 1 ]; then
     fi
 fi
 
-# Every azos_limits const the source reads is defined in every check cell (tools/lint/limits_presence_lint.py).
-[ "$lints" = 1 ] && { printf "  %-26s" "limits presence lint..."; if out="$(python3 tools/lint/limits_presence_lint.py --self-test 2>&1 && python3 tools/lint/limits_presence_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
+# Every azos_limits const the source reads is defined in every check cell, and in the group crate a
+# crate takes it from (tools/lint/limits_presence_lint.py); the resolver and split of the groups
+# (tools/build/limits_split.py).
+[ "$lints" = 1 ] && { printf "  %-26s" "limits presence lint..."; if out="$(python3 tools/build/limits_split.py --self-test 2>&1 && python3 tools/lint/limits_presence_lint.py --self-test 2>&1 && python3 tools/lint/limits_presence_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 # A build script reads CARGO_MANIFEST_DIR at run time (tools/lint/build_script_paths_lint.py).
 [ "$lints" = 1 ] && { printf "  %-26s" "build script paths lint..."; if out="$(python3 tools/lint/build_script_paths_lint.py --self-test 2>&1 && python3 tools/lint/build_script_paths_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 # The MMIO accessor lint (tools/lint/mmio_accessors.py), as the gate's row does.
@@ -724,6 +726,8 @@ esac
 case " $suites " in *micro-tests*) make -s micro-config </dev/null >/dev/null 2>&1 ;; esac
 # lx-loader-tests reads the lxtest modules from $AZOS_OUT/build/lx (`make lx-modules`), as its gate row builds them.
 case " $suites " in *lx-loader-tests*) make -s lx-modules </dev/null >/dev/null 2>&1 ;; esac
+# azmod-tests reads the signed INA219.AZ of each ISA from $AZOS_OUT/az (`make az MOD=ina219`), as its gate row builds it.
+case " $suites " in *azmod-tests*) make -s az MOD=ina219 </dev/null >/dev/null 2>&1 ;; esac
 # One target dir for every host suite, so the crates they share (abi, limits, decision, ...) compile once per
 # profile and feature set; cargo keys each unit on both, so suites that differ coexist without rebuilding each
 # other. micro-tests keeps a dir of its own: it reads another KCONFIG_CONFIG, which azos_limits' build script

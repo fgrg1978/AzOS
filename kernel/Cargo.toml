@@ -75,6 +75,47 @@ exit-irq-masked-canary = ["azos_sched/exit-irq-masked-canary"]
 percpu-accessor-race-canary = ["azos_sched/percpu-accessor-race-canary"]
 orphan-late-adopter-canary = ["azos_sched/orphan-late-adopter-canary"]
 foreign-regs-canary = ["azos_sched/foreign-regs-canary"]
+# Canary (trap-tests `foreign_tests`): the trap return validates a resumed frame and
+# never loads it. Never in a real build.
+foreign-resume-skips-load-canary = []
+# Canary (trap-tests `a_refused_personality_call_answers_in_its_words`): a refused
+# call of a non-native task answers the native word. Never in a real build.
+personality-refusal-native-word-canary = []
+udp-recv-zero-canary = ["azos_net/udp-recv-zero-canary"]
+hosted-startup-canary = ["azos_syscall/hosted-startup-canary"]
+percpu-hazard-canary = ["azos_sched/percpu-hazard-canary"]
+kcall-atomic-canary = ["azos_syscall/kcall-atomic-canary"]
+call-deadline-handoff-canary = ["azos_syscall/call-deadline-handoff-canary"]
+call-wait-always-timed-canary = ["azos_syscall/call-wait-always-timed-canary"]
+call-abandon-answered-canary = ["azos_syscall/call-abandon-answered-canary"]
+# Kconfig PKG_SEC_FLOOR_ENFORCE: the boot-time apply marks the programs of a package below its
+# security floor and the exec check refuses them.
+pkg-sec-floor = ["azos_syscall/pkg-sec-floor"]
+threads-private-table-canary = ["azos_sched/threads-private-table-canary"]
+foreign-fork-template-tamper-canary = ["azos_syscall/foreign-fork-template-tamper-canary"]
+foreign-fork-template-noseal-canary = ["azos_syscall/foreign-fork-template-noseal-canary"]
+# Kconfig PERSONALITY_LINUX: the Linux personality (`azos_syscall::linux`) and everything that
+# calls into it is compiled; without it none of that is in the image.
+personality-linux = ["azos_syscall/personality-linux", "azos_sched/personality-linux", "dep:azos_linux_abi"]
+# Kconfig PERSONALITY_FOREIGN: the foreign-ABI family and the trap return's reflect
+# and resume.
+personality-foreign = ["azos_syscall/personality-foreign", "azos_sched/personality-foreign"]
+# Kconfig PERSONALITY_LINUX_RUNTIME: the ring-3 runtime that hosts the Linux personality
+# (`userspace/lib/linux_rt`, built to $AZOS_OUT/build/linux_rt.elf) is embedded in the
+# kernel image and mapped into every Linux process at spawn.
+personality-linux-runtime = ["azos_sched/personality-runtime"]
+# The Linux driver layer (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON): the
+# module loader's two syscalls and digest table (`azos_syscall/lx-loader`)
+# and `LXSRV.ELF`'s topology row with `start = true`
+# (`azos_topology/lx-server`). The server is the
+# empty skeleton: no Linux object is linked anywhere. Off by default: the
+# default kernel neither starts LXSRV.ELF (no row) nor can make ring-3 memory
+# executable (630/631 unassigned).
+lx-server = ["azos_syscall/lx-loader", "azos_topology/lx-server"]
+# Kconfig AZ_MODULES: native driver modules (`.az`) load into their ring-3
+# host through the two module calls, admitted by their signature
+# (`azos_syscall/az-modules`). No module code ever runs in the kernel.
+az-modules = ["azos_syscall/az-modules", "azos_caps/az-modules", "dep:azos_azmod"]
 # Kconfig LX_MODULE_POSTRELOC_DIGEST: MAP_X binds the relocated text.
 # Kconfig CANARY_RUNTIME: crates that hold a runtime gate canary of their own
 # (azos_syscall's module loader) compile its switch only with it.
@@ -723,27 +764,15 @@ linux-tkill-process-canary = ["azos_syscall/linux-tkill-process-canary", "linux-
 linux-wait-exited-canary = ["azos_syscall/linux-wait-exited-canary", "linux-threads-test"]
 # Canary (trap-tests `foreign_tests`): the trap return validates a resumed frame and
 # never loads it. Never in a real build.
-foreign-resume-skips-load-canary = []
 # Canary (trap-tests `a_refused_personality_call_answers_in_its_words`): a refused
 # call of a non-native task answers the native word. Never in a real build.
-personality-refusal-native-word-canary = []
-udp-recv-zero-canary = ["azos_net/udp-recv-zero-canary"]
-hosted-startup-canary = ["azos_syscall/hosted-startup-canary"]
-percpu-hazard-canary = ["azos_sched/percpu-hazard-canary"]
-kcall-atomic-canary = ["azos_syscall/kcall-atomic-canary"]
-call-deadline-handoff-canary = ["azos_syscall/call-deadline-handoff-canary"]
-call-wait-always-timed-canary = ["azos_syscall/call-wait-always-timed-canary"]
-call-abandon-answered-canary = ["azos_syscall/call-abandon-answered-canary"]
 # Kconfig PERSONALITY_LINUX: the Linux personality (`azos_syscall::linux`) and everything that
 # calls into it is compiled; without it none of that is in the image.
-personality-linux = ["azos_syscall/personality-linux", "azos_sched/personality-linux", "dep:azos_linux_abi"]
 # Kconfig PERSONALITY_FOREIGN: the foreign-ABI family and the trap return's reflect
 # and resume.
-personality-foreign = ["azos_syscall/personality-foreign", "azos_sched/personality-foreign"]
 # Kconfig PERSONALITY_LINUX_RUNTIME: the ring-3 runtime that hosts the Linux personality
 # (`userspace/lib/linux_rt`, built to $AZOS_OUT/build/linux_rt.elf) is embedded in the
 # kernel image and mapped into every Linux process at spawn.
-personality-linux-runtime = ["azos_sched/personality-runtime"]
 # The Linux driver layer (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON): the
 # module loader's two syscalls and digest table (`azos_syscall/lx-loader`)
 # and `LXSRV.ELF`'s topology row with `start = true`
@@ -751,7 +780,6 @@ personality-linux-runtime = ["azos_sched/personality-runtime"]
 # empty skeleton: no Linux object is linked anywhere. Off by default: the
 # default kernel neither starts LXSRV.ELF (no row) nor can make ring-3 memory
 # executable (630/631 unassigned).
-lx-server = ["azos_syscall/lx-loader", "azos_topology/lx-server"]
 # Kconfig LX_MODULE_MAP_PER_ID: VERIFY admits only what an admitted device justifies.
 lx-map-per-id = ["lx-server", "azos_syscall/lx-map-per-id"]
 # Kconfig LX_SERVER_PER_DEVICE: one Linux server per device.
@@ -1285,10 +1313,6 @@ panic-splice-smoke = []
 udf-lean-canary = ["linux-abi-test"]
 # Kconfig PKG_SEC_FLOOR_ENFORCE: the boot-time apply marks the programs of a package below its
 # security floor and the exec check refuses them.
-pkg-sec-floor = ["azos_syscall/pkg-sec-floor"]
-threads-private-table-canary = ["azos_sched/threads-private-table-canary"]
-foreign-fork-template-tamper-canary = ["azos_syscall/foreign-fork-template-tamper-canary"]
-foreign-fork-template-noseal-canary = ["azos_syscall/foreign-fork-template-noseal-canary"]
 # Kconfig DRV_NVME: the native NVMe driver as the boot block device (needs the
 # PCI bring-up: ECAM, BAR window, MSI route).
 nvme = ["pci", "azos_drv_block/nvme"]
@@ -1495,6 +1519,9 @@ qemu = ["azos_drv_sys/qemu", "azos_net/qemu",
         # build has no default and fails without `TOPOLOGY_PUBKEY_PATH`
         # (`crates/core/topology/build.rs`).
         "azos_topology/dev-key",
+        # `dev-module-key`: with no fleet module key, a native module (`.az`)
+        # verifies under the TEST module key (`tools/keys/test_module_pub.bin`).
+        "azos_ota/dev-module-key",
         "azos_ipc/profile-actuation",
         "azos_actuation/qemu",
         "azos_gps?/simulated-fix"]
@@ -1647,6 +1674,7 @@ azos_flight    = { workspace = true, optional = true }
 azos_telemetry = { workspace = true, optional = true }
 azos_nav       = { workspace = true, optional = true }
 azos_ota       = { workspace = true }
+azos_azmod     = { workspace = true, optional = true }
 # Synthetic per-subsystem microbenches.  `cfg(feature = "qemu")`
 # triggers a one-shot `run_all` from behavior_task post-boot so the
 # bench harness scrapes [BENCH-RES] lines without needing shell input

@@ -749,16 +749,37 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // accepts and answers the `PowerMon` and `DevicePower` interfaces it serves
     // on its own endpoints (its handle is closed, `SYS_CAP_CLOSE`), and the two
     // threads share one lock they take by yielding (as `BUZZDRV.ELF`).
+    //
+    // With Kconfig AZ_MODULES it may also host the chip logic as the signed
+    // module INA219.AZ (DRV_INA219_PLACEMENT_MODULE): it reads the file off
+    // the boot volume (`NODE_OPENAT`, `NODE_READ`), maps the module's regions
+    // in the module window (`SYS_MO_MAP`, `SYS_MO_UNMAP`) and asks the kernel
+    // to verify it and make its text executable (the module pair). Without
+    // AZ_MODULES the row lists none of that.
     ImageProfile {
         image: "INADRV.ELF",
-        syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD,
-            SYS_CAP_INFO,
-            SYS_IPC_CALL, SYS_IPC_ACCEPT, SYS_IPC_REPLY,
-            SYS_THREAD_CREATE, SYS_CAP_CLOSE,
-        ],
+        syscalls: if cfg!(feature = "az-modules") {
+            sys_nrs![
+                SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD,
+                SYS_CAP_INFO,
+                SYS_IPC_CALL, SYS_IPC_ACCEPT, SYS_IPC_REPLY,
+                SYS_THREAD_CREATE, SYS_CAP_CLOSE,
+                SYS_MO_MAP, SYS_MO_UNMAP,
+            ]
+        } else {
+            sys_nrs![
+                SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD,
+                SYS_CAP_INFO,
+                SYS_IPC_CALL, SYS_IPC_ACCEPT, SYS_IPC_REPLY,
+                SYS_THREAD_CREATE, SYS_CAP_CLOSE,
+            ]
+        },
         audit: false,
-        ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_UPTIME],
+        ops: if cfg!(feature = "az-modules") {
+            inv_ops![LOG_CONSOLE_WRITE, DOMAIN_UPTIME, NODE_OPENAT, NODE_READ, DOMAIN_MODULE_VERIFY, DOMAIN_MODULE_MAP_X]
+        } else {
+            inv_ops![LOG_CONSOLE_WRITE, DOMAIN_UPTIME]
+        },
         ifaces: &[azos_devif::key::I2C],
     },
     // The ring-3 virtio-rng driver. Finds its device in the public
@@ -1605,8 +1626,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // L0/L0b: the Linux driver server skeleton. Reads its test
     // module off the boot volume (`NODE_OPENAT`, `NODE_READ`, `SYS_CAP_CLOSE`),
     // prints through libsys `println`, builds the two regions with anonymous
-    // memory (`SYS_MO_MAP`), and is the ONLY profile that lists the module
-    // pair (`DOMAIN_MODULE_VERIFY`, `DOMAIN_MODULE_MAP_X`;
+    // memory (`SYS_MO_MAP`), and is the only profile that lists the module
+    // pair (with Kconfig AZ_MODULES INADRV.ELF too, as a module's host) (`DOMAIN_MODULE_VERIFY`, `DOMAIN_MODULE_MAP_X`;
     // `tests/host/seccomp-tests` holds it there). Then idles in
     // `SYS_SLEEP_UNTIL`. Its one capability is READ on the entropy pool (the
     // hardened allocator, `azos_ualloc`, keys and randomizes itself from it):

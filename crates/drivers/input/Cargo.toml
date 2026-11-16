@@ -11,5 +11,5 @@ azos_drvkit  = { workspace = true }
 azos_sync    = { workspace = true }
 azos_rings    = { workspace = true }
 azos_drv_sys = { workspace = true }
-azos_limits  = { workspace = true }
+azos_limits  = { package = "azos_limits_drivers_sys", path = "../../core/limits/drivers-sys" }
 azos_input_wire = { workspace = true }

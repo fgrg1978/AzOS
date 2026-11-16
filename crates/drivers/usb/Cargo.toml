@@ -16,7 +16,7 @@ against a register-level xHCI mock. The kernel half is kernel/src/boot/usb.rs.
 """
 
 [dependencies]
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_drivers_sys", path = "../../core/limits/drivers-sys" }
 # The register window: every azos_drvkit::Mmio is a `hw::Regs`.
 azos_drvkit = { workspace = true }
 azos_dma    = { workspace = true }

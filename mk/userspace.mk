@@ -262,17 +262,48 @@ $(BUZZ_DRV_ELF): $(BUZZ_DRV_DIR)/src/main.rs $(BUZZER_CHIP_SRC) $(BUZZ_DRV_HOST_
 # The stamp holds the set the ELFs were built with, as vsbench's does, so a
 # canary ELF is never reused by a later default build.
 INA_DRV_FEATURES ?=
-INA_DRV_FEATURES_ARG := $(if $(strip $(INA_DRV_FEATURES)),--features $(strip $(INA_DRV_FEATURES)))
+# Kconfig DRV_INA219_PLACEMENT_MODULE: INADRV.ELF is built without the chip
+# logic (feature `az`) and loads INA219.AZ, which the volume carries; a change
+# to the chip then rebuilds the module alone, not INADRV.ELF.
+INA219_AS_MODULE = $(shell grep -qs '^CONFIG_DRV_INA219_PLACEMENT_MODULE=y' $(or $(KCONFIG_CONFIG),.config) </dev/null && echo yes)
+INA_DRV_ALL_FEATURES = $(strip $(INA_DRV_FEATURES) $(if $(INA219_AS_MODULE),az))
+INA_DRV_FEATURES_ARG = $(if $(INA219_AS_MODULE),--no-default-features) $(if $(INA_DRV_ALL_FEATURES),--features '$(INA_DRV_ALL_FEATURES)')
+# What INADRV.ELF is built from besides its main.rs: the chip's source, or
+# (as a module host) the board constants, the host and the module loader.
+INA_DRV_AZ_SRC := crates/drivers/ina219/src/board.rs $(INA_DRV_DIR)/src/az.rs $(wildcard crates/core/azmod/src/*.rs) \
+                  $(wildcard crates/core/lx-loader/src/*.rs) crates/drivers/kit/src/az.rs
+INA_DRV_CHIP = $(if $(INA219_AS_MODULE),$(INA_DRV_AZ_SRC),$(INA219_CHIP_SRC))
+INA_DRV_SOURCE_CHECK = $(if $(INA219_AS_MODULE),@true,python3 tools/lint/chip_source_check.py ina219)
 $(OUT_BUILD)/ina_drv.features: FORCE
 	@mkdir -p $(OUT_BUILD)
-	@printf '%s\n' '$(strip $(INA_DRV_FEATURES))' | cmp -s - $@ \
-	    || printf '%s\n' '$(strip $(INA_DRV_FEATURES))' >$@
+	@printf '%s\n' '$(INA_DRV_ALL_FEATURES)' | cmp -s - $@ \
+	    || printf '%s\n' '$(INA_DRV_ALL_FEATURES)' >$@
 
-$(INA_DRV_ELF): $(INA_DRV_DIR)/src/main.rs $(INA219_CHIP_SRC) $(INA_DRV_DIR)/Cargo.toml \
+# ── Native driver modules (.az, Documentation/design/az-modules.md) ─────────
+# `make az MOD=<driver>` builds crates/drivers/<driver>/az for every ISA (or
+# AZ_ISA=<isa>) and signs it with the test module key: $(AZ_OUT)/<isa>/<NAME>.AZ.
+# No kernel or host program is rebuilt.
+AZ_OUT := $(AZOS_OUT)/az
+AZ_TGT := $(OUT_TGT)/az
+.PHONY: az
+az: tools/keys/test_module_priv.bin
+	@test -n "$(MOD)" || { echo "usage: make az MOD=<driver> [AZ_ISA=riscv64|aarch64|x86_64]"; exit 2; }
+	CARGO_TARGET_DIR="$(AZ_TGT)" python3 tools/build/az_module.py $(MOD) --out $(AZ_OUT) $(if $(AZ_ISA),--isa $(AZ_ISA))
+INA219_AZ_SRC := crates/drivers/ina219/az/src/lib.rs crates/drivers/ina219/az/Cargo.toml $(INA219_CHIP_SRC) \
+                 $(wildcard crates/drivers/kit/src/*.rs) tools/build/az_module.py tools/sign/sigalg.py
+$(AZ_OUT)/%/INA219.AZ: $(INA219_AZ_SRC) tools/keys/test_module_priv.bin
+	CARGO_TARGET_DIR="$(AZ_TGT)" python3 tools/build/az_module.py ina219 --isa $* --out $(AZ_OUT)
+	python3 tools/lint/chip_source_check.py ina219 $(AZ_OUT)/work/$*/*.o
+# The module the drivers disks carry next to INADRV.ELF, when it is one.
+INA219_AZ_RV64    = $(if $(INA219_AS_MODULE),$(AZ_OUT)/riscv64/INA219.AZ)
+INA219_AZ_AARCH64 = $(if $(INA219_AS_MODULE),$(AZ_OUT)/aarch64/INA219.AZ)
+INA219_AZ_X86_64  = $(if $(INA219_AS_MODULE),$(AZ_OUT)/x86_64/INA219.AZ)
+
+$(INA_DRV_ELF): $(INA_DRV_DIR)/src/main.rs $(INA_DRV_CHIP) $(INA_DRV_DIR)/Cargo.toml \
                $(LIBSYS_SRC) $(OUT_BUILD)/ina_drv.features
 	@mkdir -p $(OUT_BUILD)
 	cd $(INA_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) $(INA_DRV_FEATURES_ARG)
-	python3 tools/lint/chip_source_check.py ina219 $(INA_DRV_BUILT)
+	$(INA_DRV_SOURCE_CHECK) $(INA_DRV_BUILT)
 	cp $(INA_DRV_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
@@ -970,11 +1001,11 @@ $(BUZZ_DRV_ELF_AARCH64): $(BUZZ_DRV_DIR)/src/main.rs $(BUZZER_CHIP_SRC) $(BUZZ_D
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/buzz_drv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
-$(INA_DRV_ELF_AARCH64): $(INA_DRV_DIR)/src/main.rs $(INA219_CHIP_SRC) $(INA_DRV_DIR)/Cargo.toml \
+$(INA_DRV_ELF_AARCH64): $(INA_DRV_DIR)/src/main.rs $(INA_DRV_CHIP) $(INA_DRV_DIR)/Cargo.toml \
                $(LIBSYS_SRC) $(OUT_BUILD)/ina_drv.features
 	@mkdir -p $(AARCH64_DIR)
 	cd $(INA_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) $(INA_DRV_FEATURES_ARG)
-	python3 tools/lint/chip_source_check.py ina219 $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/ina_drv
+	$(INA_DRV_SOURCE_CHECK) $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/ina_drv
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/ina_drv $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
@@ -1368,11 +1399,11 @@ $(BUZZ_DRV_ELF_X86_64): $(BUZZ_DRV_DIR)/src/main.rs $(BUZZER_CHIP_SRC) $(BUZZ_DR
 	python3 tools/lint/chip_source_check.py buzzer $(UTGT_X86_64)/$(X86_64_UBUILT)/buzz_drv
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/buzz_drv $@
 
-$(INA_DRV_ELF_X86_64): $(INA_DRV_DIR)/src/main.rs $(INA219_CHIP_SRC) $(INA_DRV_DIR)/Cargo.toml \
+$(INA_DRV_ELF_X86_64): $(INA_DRV_DIR)/src/main.rs $(INA_DRV_CHIP) $(INA_DRV_DIR)/Cargo.toml \
                $(LIBSYS_SRC) $(X86_64_KCONFIG) $(OUT_BUILD)/ina_drv.features
 	@mkdir -p $(X86_64_DIR)
 	cd $(INA_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) $(INA_DRV_FEATURES_ARG)
-	python3 tools/lint/chip_source_check.py ina219 $(UTGT_X86_64)/$(X86_64_UBUILT)/ina_drv
+	$(INA_DRV_SOURCE_CHECK) $(UTGT_X86_64)/$(X86_64_UBUILT)/ina_drv
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/ina_drv $@
 
 $(RNG_DRV_ELF_X86_64): $(RNG_DRV_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG) $(OUT_BUILD)/rng_drv.features

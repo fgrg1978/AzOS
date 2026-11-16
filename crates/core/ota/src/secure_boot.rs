@@ -171,6 +171,11 @@ include!(concat!(env!("OUT_DIR"), "/secure_boot_pubkey.rs"));
 #[cfg(feature = "key-rotation")]
 pub static ROOT_PUBKEY: [u8; SECURE_BOOT_PUBKEY_LEN] = key_array(ROOT_PUBKEY_BYTES);
 
+/// The module key: the embedded anchor of native driver modules (`.az`), a key
+/// of its own beside the update and topology keys. All zeros (no module
+/// verifies) when the build embeds none (`build.rs`).
+pub static MODULE_PUBKEY: [u8; SECURE_BOOT_PUBKEY_LEN] = key_array(MODULE_PUBKEY_BYTES);
+
 /// Trusted public key. Override at link time or via OTP in production.
 #[no_mangle]
 #[link_section = ".secure_boot_pubkey"]

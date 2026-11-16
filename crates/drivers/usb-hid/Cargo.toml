@@ -19,7 +19,7 @@ kernel/src/boot/usb_hid.rs.
 [dependencies]
 azos_usb         = { workspace = true }
 azos_input_wire  = { workspace = true }
-azos_limits      = { workspace = true }
+azos_limits      = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }
 azos_devif       = { workspace = true }
 azos_rings       = { workspace = true }
 azos_decision    = { workspace = true }

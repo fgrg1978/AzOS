@@ -15,7 +15,7 @@ console = []
 panic-screen = []
 
 [dependencies]
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }
 azos_input_wire = { workspace = true }
 # The `Scanout` trait the kernel's display server draws through (`scanout.rs`).
 azos_devif = { workspace = true }

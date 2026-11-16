@@ -34,7 +34,7 @@ azos_config = { workspace = true }
 azos_drv_base = { workspace = true }
 azos_drv_bus = { workspace = true }
 azos_drv_gpio = { workspace = true }
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_drivers", path = "../limits/drivers" }
 azos_mm = { workspace = true }
 azos_rings = { workspace = true }
 # The ADC's converter (Kconfig BOARD_IO).

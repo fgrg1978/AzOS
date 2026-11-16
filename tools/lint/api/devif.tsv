@@ -883,6 +883,12 @@ powermon::field PowerStats.failures	u32
 powermon::field PowerStats.samples	u32
 powermon::fn request_observes	fn request_observes(h: u64) -> bool
 powermon::impl impl Wire for PowerStats	
+powermon::mod module	
+powermon::module::const EXPORTS	const EXPORTS: [&[u8]; 4] = [INIT, POLL, READ, STATS]
+powermon::module::const INIT	const INIT: &[u8] = b"azmod_init"
+powermon::module::const POLL	const POLL: &[u8] = b"azmod_poll"
+powermon::module::const READ	const READ: &[u8] = b"azmod_read"
+powermon::module::const STATS	const STATS: &[u8] = b"azmod_stats"
 powermon::struct PowerStats	struct PowerStats
 powermon::trait PowerMon	trait PowerMon
 powermon::trait PowerMon/fn read	fn read(&mut self) -> Out<Sample> @req

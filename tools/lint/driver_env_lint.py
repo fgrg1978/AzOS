@@ -51,6 +51,9 @@ LX_WIRED = {
     "userspace/services/compmgr/src/main.rs": "the class servers' argument block (LX_MODULES_PER_SERVER)",
     "tests/host/compmgr-tests/src/lib.rs": "the class servers' argument block (LX_MODULES_PER_SERVER)",
     "tests/host/syscall-tests/src/module_window_tests.rs": "asserts the row's window is Kconfig's",
+    "crates/core/syscall/src/module_window.rs": "the native .az module host's window (no foreign row)",
+    "crates/core/syscall/src/module_ops.rs": "the native .az module hosts' token share (no foreign row)",
+    "userspace/drivers/ina_drv/src/az.rs": "a native .az module host places in that window",
     "tools/lint/driver_env_lint.py": "this lint",
 }
 

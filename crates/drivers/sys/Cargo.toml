@@ -70,7 +70,7 @@ azos_sync          = { workspace = true }
 azos_time          = { workspace = true }
 azos_rings         = { workspace = true }
 azos_records       = { workspace = true }
-azos_limits        = { workspace = true }
+azos_limits        = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }
 azos_drv_api       = { workspace = true }
 azos_drv_base      = { workspace = true }
 azos_drv_power     = { workspace = true, optional = true }

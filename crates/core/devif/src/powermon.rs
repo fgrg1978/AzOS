@@ -88,3 +88,23 @@ pub fn request_observes(h: u64) -> bool {
     azos_idl::header_id(h) == POWERMON_ID
         && PowerMonIdl::OPS.iter().any(|o| o.op == azos_idl::header_op(h) && OBSERVING_OPS.contains(&o.name))
 }
+
+/// The class contract of a power monitor built as a native module (`.az`,
+/// `Documentation/design/az-modules.md`): the symbols its ring-3 host calls
+/// besides the entry, in [`module::EXPORTS`] order. The host serves
+/// [`PowerMon`] from them as it serves a linked-in chip.
+pub mod module {
+    /// `extern "C" fn() -> bool`: write the chip's configuration again (a
+    /// resume, or a chip that did not answer at the entry).
+    pub const INIT: &[u8] = b"azmod_init";
+    /// `extern "C" fn(now_us: u64)`: take one sample at the host's clock.
+    pub const POLL: &[u8] = b"azmod_poll";
+    /// `extern "C" fn(buf: *mut u8, len: usize) -> usize`: the last sample's
+    /// record, 0 bytes while the chip is unconfigured.
+    pub const READ: &[u8] = b"azmod_read";
+    /// `extern "C" fn(out: *mut u64)`: four words, the samples, the failed
+    /// transfers, 1 when configured, the charge in mA x us.
+    pub const STATS: &[u8] = b"azmod_stats";
+    /// Every export, in the order a host asks for them.
+    pub const EXPORTS: [&[u8]; 4] = [INIT, POLL, READ, STATS];
+}

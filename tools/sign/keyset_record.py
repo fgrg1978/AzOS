@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""keyset_record.py: sign a record that changes the update key set (Kconfig
+"""keyset_record.py: sign a record that changes the device's key set (Kconfig
 KEY_ROTATION), the other half of `crates/core/crypto/src/keyset.rs`.
+
+`--role module` changes the module keys (native .az modules) in place of the
+update keys (the default): each role has its own floor, and a record retires
+no key of the other.
 
     keyset_record.py add    --root-priv P --seq N LINK --key PUB --epoch E --out F
     keyset_record.py rotate --root-priv P --seq N LINK --key PUB --epoch E --out F
@@ -43,6 +47,7 @@ FIXED_LEN = 84
 DOMAIN = b"azos-kset-v1\0\0\0\0"
 GENESIS_DOMAIN = b"azos-kset-gen-v1"
 OPS = {"add": 1, "rotate": 2, "revoke": 3, "raise": 4}
+ROLES = {"update": 0, "module": 1}
 
 
 def genesis(alg_id: int, anchor: bytes, root: bytes) -> bytes:
@@ -50,14 +55,14 @@ def genesis(alg_id: int, anchor: bytes, root: bytes) -> bytes:
     return hashlib.sha256(GENESIS_DOMAIN + struct.pack("<H", alg_id) + anchor + root).digest()
 
 
-def record(signer: "sigalg.Signer", seq: int, op: str, epoch: int, operand: bytes, prev: bytes) -> bytes:
+def record(signer: "sigalg.Signer", seq: int, op: str, epoch: int, operand: bytes, prev: bytes, role: str = "update") -> bytes:
     """One signed record, `keyset::Record`'s layout byte for byte; `prev` is the hash of the
     record before it (SHA-256 of its bytes) or the genesis value."""
     alg_id, key_len, sig_len = sigalg.info(signer.alg)
     want = {"add": key_len, "rotate": key_len, "revoke": 32, "raise": 0}[op]
     assert len(operand) == want, f"{op}: operand of {len(operand)} bytes, want {want}"
     head = (MAGIC + struct.pack("<HH", alg_id, sig_len) + sigalg.key_id(alg_id, signer.public)
-            + struct.pack("<IB3xI", seq, OPS[op], epoch) + prev)
+            + struct.pack("<IBB2xI", seq, OPS[op], ROLES[role], epoch) + prev)
     assert len(head) == FIXED_LEN
     body = head + operand
     sig = signer.sign(DOMAIN + body)
@@ -87,6 +92,8 @@ def self_test() -> int:
         r = record(a, 2, op, epoch, operand, link)
         if len(r) != n or r[:4] != MAGIC or r[44] != OPS[op] or r[52:84] != link:
             fails.append(f"{op}: wrong length, head or link ({len(r)} bytes)")
+    if record(a, 1, "add", 1, b.public, first, role="module")[45] != 1:
+        fails.append("the module role is not byte 45")
     if record(a, 1, "add", 1, b.public, genesis(1, b.public, a.public)) == want:
         fails.append("the genesis value does not depend on the embedded key")
     if fails:
@@ -107,6 +114,7 @@ def main() -> int:
     p.add_argument("--epoch", type=int, default=0, help="add: the key's epoch; rotate, raise: the new floor")
     p.add_argument("--prev-record", help="file of the record this one follows (seq 2 and up)")
     p.add_argument("--anchor-key", help="the embedded update public key (the first record, seq 1)")
+    p.add_argument("--role", choices=sorted(ROLES), default="update", help="whose keys the record changes")
     p.add_argument("--out", required=True)
     a = p.parse_args()
     signer = sigalg.signer(Path(a.root_priv))
@@ -125,8 +133,8 @@ def main() -> int:
         prev = hashlib.sha256(Path(a.prev_record).read_bytes()).digest()
     operand = {"add": lambda: _read_pub(a.key), "rotate": lambda: _read_pub(a.key),
                "revoke": lambda: sigalg.key_id(alg_id, _read_pub(a.key)), "raise": lambda: b""}[a.op]()
-    Path(a.out).write_bytes(record(signer, a.seq, a.op, 0 if a.op == "revoke" else a.epoch, operand, prev))
-    print(f"{a.out}: {a.op} record {a.seq}, signed by {hashlib.sha256(signer.public).hexdigest()[:8]}...")
+    Path(a.out).write_bytes(record(signer, a.seq, a.op, 0 if a.op == "revoke" else a.epoch, operand, prev, a.role))
+    print(f"{a.out}: {a.op} record {a.seq} of the {a.role} keys, signed by {hashlib.sha256(signer.public).hexdigest()[:8]}...")
     return 0
 
 

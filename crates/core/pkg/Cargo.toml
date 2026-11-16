@@ -9,7 +9,7 @@ description = "Signed application packages (plan D14): the container (images, a 
 [dependencies]
 azos_abi = { path = "../abi" }
 azos_crypto = { path = "../crypto" }
-azos_limits = { path = "../limits" }
+azos_limits = { package = "azos_limits_sys", path = "../limits/sys" }
 azos_topology = { path = "../topology" }
 azos_decision = { path = "../decision" }
 azos_devif = { path = "../devif" }

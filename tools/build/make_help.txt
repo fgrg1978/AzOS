@@ -24,6 +24,8 @@ Build
   build-pci              riscv64: the kernel with the PCI bus driver.
   build-fleet            Build the Fleet-profile kernel and its board volume.
   ucode                  The signed x86 microcode image, $AZOS_OUT/build/UCODE.BIN, from the Intel and AMD files under $AZOS_DL (mk/firmware.mk).
+  az                     Build and sign a native driver module: make az MOD=<driver> [AZ_ISA=riscv64|aarch64|x86_64],
+                         crates/drivers/<driver>/az to $AZOS_OUT/az/<isa>/<NAME>.AZ (test key; the kernel is not rebuilt).
   busybox                Build BusyBox for riscv64, aarch64 and x86_64 (needs zig, tools/build/third_party_fetch.sh busybox).
   relibc                 Build relibc and the C programs against it, for each ISA whose configuration sets CONFIG_RELIBC (needs zig, cbindgen, tools/build/third_party_fetch.sh relibc).
   check                  Type-check the kernel without linking: make check ARCH=riscv64|aarch64|x86_64.

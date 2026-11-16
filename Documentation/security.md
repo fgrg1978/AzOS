@@ -13,7 +13,7 @@ every refusal here produces.
 | Capabilities and the syscall boundary | `crates/core/abi/src/cap.rs`, `crates/core/caps/src/cap.rs`, `crates/core/syscall/src/invoke.rs` |
 | Per-image syscall filters | `crates/core/caps/src/seccomp.rs`, `crates/core/sched/src/filter.rs` |
 | Control-flow integrity | `arch/aarch64/src/cpu/cfi.rs`, `arch/x86_64/src/cpu/cfi.rs`, `config/subsys/Kconfig.topology` |
-| Speculation mitigations | `arch/x86_64/src/ext/mitigations.rs`, `arch/aarch64/src/ext/mitigations.rs`, `crates/core/limits/src/nospec.rs`, `config/axes/Kconfig.security` |
+| Speculation mitigations | `arch/x86_64/src/ext/mitigations.rs`, `arch/aarch64/src/ext/mitigations.rs`, `crates/core/limits/core/src/nospec.rs`, `config/axes/Kconfig.security` |
 | Secure boot, signed artefacts | `crates/core/ota/src/secure_boot.rs`, `crates/core/ota/src/update.rs`, `crates/core/topology/src/verify.rs`, `crates/core/topology/src/signed.rs`, `crates/core/pkg/src` |
 | Crypto primitives | `crates/core/crypto/src` |
 | Entropy, TPM | `crates/core/crypto/src/entropy.rs`, `kernel/src/boot/entropy.rs`, `crates/drivers/tpm/src`, `kernel/src/boot/tpm.rs` |
@@ -315,7 +315,7 @@ Source: `config/axes/Kconfig.security`,
 `arch/x86_64/src/ext/mitigations.rs`,
 `arch/aarch64/src/ext/mitigations.rs`,
 `arch/x86_64/src/ext/retpoline.rs`,
-`crates/core/limits/src/nospec.rs`.
+`crates/core/limits/core/src/nospec.rs`.
 
 Every mitigation is a switch in `make config`; none is forced. The threat model
 is the security posture (`SECURITY_*`, `config/axes/Kconfig.security`): the

@@ -71,7 +71,7 @@ name = "azos_decision"
 version = "0.1.0"
 dependencies = [
  "azos_common",
- "azos_limits",
+ "azos_limits_core",
 ]
 
 [[package]]
@@ -109,7 +109,23 @@ name = "azos_limits"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+ "azos_limits_core",
  "sha2",
+]
+
+[[package]]
+name = "azos_limits_core"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+]
+
+[[package]]
+name = "azos_limits_sys"
+version = "0.1.0"
+dependencies = [
+ "azos-config",
+ "azos_limits_core",
 ]
 
 [[package]]
@@ -127,11 +143,12 @@ version = "0.1.0"
 name = "azos_topology"
 version = "0.1.0"
 dependencies = [
+ "azos-config",
  "azos_abi",
  "azos_crypto",
  "azos_decision",
  "azos_hwbus_match",
- "azos_limits",
+ "azos_limits_sys",
  "azos_rings",
  "azos_safety_list",
 ]

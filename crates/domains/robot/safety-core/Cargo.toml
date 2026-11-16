@@ -91,7 +91,7 @@ azos_robot_sensors = { workspace = true }
 azos_robot    = { workspace = true }
 azos_robot_bench = { workspace = true }
 azos_config   = { workspace = true }
-azos_limits   = { workspace = true }
+azos_limits   = { package = "azos_limits_robot", path = "../../../core/limits/robot" }
 azos_crypto   = { workspace = true }
 azos_flight   = { workspace = true }
 azos_ahrs     = { workspace = true }

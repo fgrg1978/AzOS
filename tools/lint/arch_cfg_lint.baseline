@@ -51,7 +51,7 @@
 4	crates/core/libsys/src/device.rs
 13	crates/core/libsys/src/domain.rs
 68	crates/core/libsys/src/lib.rs
-3	crates/core/limits/src/nospec.rs
+3	crates/core/limits/core/src/nospec.rs
 2	crates/core/linux-abi/src/lib.rs
 3	crates/core/lx-loader/src/lib.rs
 1	crates/core/mm/src/kstack.rs
@@ -144,6 +144,7 @@
 28	userspace/bench/vsbench/src/abi_linux.rs
 24	userspace/bench/vsbench/src/bench_core.rs
 7	userspace/bench/vsbench/src/main.rs
+4	userspace/drivers/ina_drv/src/az.rs
 2	userspace/lib/linux_rt/src/lib.rs
 1	userspace/lib/quic/src/suite.rs
 2	userspace/lib/relibc-azos/overlay/src/platform/azos/fs.rs

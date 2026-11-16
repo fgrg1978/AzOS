@@ -84,6 +84,61 @@ fn main() {
         write!(out, "0x{:02x}", b).unwrap();
     }
     writeln!(out, "];").unwrap();
+
+    let module = module_key(&manifest_dir, &bytes);
+    write!(out, "pub(crate) const MODULE_PUBKEY_BYTES: &[u8] = &[").unwrap();
+    for (i, b) in module.iter().enumerate() {
+        if i > 0 { write!(out, ", ").unwrap(); }
+        write!(out, "0x{:02x}", b).unwrap();
+    }
+    writeln!(out, "];").unwrap();
+}
+
+/// The module key, the anchor of native `.az` modules: MODULE_PUBKEY_PATH, else the fleet's
+/// tools/keys/module_pub.bin, else, with feature `dev-module-key` (a QEMU kernel),
+/// tools/keys/test_module_pub.bin; none (no module verifies) when absent. A module key with the
+/// bytes of the update key or of a topology key is a build error: no key serves two roles.
+fn module_key(manifest_dir: &str, update: &[u8]) -> Vec<u8> {
+    let keys_dir = PathBuf::from(manifest_dir).join("../../../tools/keys");
+    println!("cargo:rerun-if-env-changed=MODULE_PUBKEY_PATH");
+    println!("cargo:rerun-if-env-changed=TOPOLOGY_PUBKEY_PATH");
+    let fleet = keys_dir.join("module_pub.bin");
+    let path = match env::var("MODULE_PUBKEY_PATH") {
+        Ok(p) => PathBuf::from(p),
+        Err(_) if fleet.exists() || env::var("CARGO_FEATURE_DEV_MODULE_KEY").is_err() => fleet,
+        Err(_) => keys_dir.join("test_module_pub.bin"),
+    };
+    let watched = if path.exists() { Some(path.as_path()) } else { path.parent() };
+    if let Some(p) = watched {
+        println!("cargo:rerun-if-changed={}", p.display());
+    }
+    let key = fs::read(&path).unwrap_or_default();
+    if key.is_empty() || key.iter().all(|&b| b == 0) {
+        return key;
+    }
+    let topology = env::var("TOPOLOGY_PUBKEY_PATH").map(PathBuf::from).unwrap_or_else(|_| keys_dir.join("test_pub.bin"));
+    let same = |other: &[u8]| !other.is_empty() && other == key.as_slice();
+    if same(update) || same(&fs::read(&topology).unwrap_or_default()) {
+        eprintln!("error: azos_ota: the module key {} has the bytes of the update or the topology key: \
+                   a module key is a key of its own (tools/sign/gen_test_key.py makes test_module_pub.bin)", path.display());
+        std::process::exit(1);
+    }
+    if release_build() {
+        if let Some(why) = release_key_refusal_as(&key, &keys_dir, false, "module_pub.bin") {
+            eprintln!("error: azos_ota: BUILD_TYPE_RELEASE (as BUILD_TYPE_CERTIFIABLE) refuses this module key: {why}");
+            std::process::exit(1);
+        }
+    }
+    key
+}
+
+/// A bare image of a BUILD_TYPE_RELEASE or BUILD_TYPE_CERTIFIABLE configuration.
+fn release_build() -> bool {
+    let bare = env::var("CARGO_CFG_TARGET_OS").map(|o| o == "none" || o == "azos").unwrap_or(false);
+    let Ok(config) = env::var("KCONFIG_CONFIG") else { return false };
+    bare && fs::read_to_string(config)
+        .map(|c| c.lines().any(|l| matches!(l.trim(), "CONFIG_BUILD_TYPE_RELEASE=y" | "CONFIG_BUILD_TYPE_CERTIFIABLE=y")))
+        .unwrap_or(false)
 }
 
 include!("release_key.rs");
@@ -94,14 +149,12 @@ include!("release_key.rs");
 fn refuse_unfit_key_in_release(manifest_dir: &str, key: &[u8]) {
     println!("cargo:rerun-if-env-changed=KCONFIG_CONFIG");
     let bare = env::var("CARGO_CFG_TARGET_OS").map(|o| o == "none" || o == "azos").unwrap_or(false);
-    let Ok(config) = env::var("KCONFIG_CONFIG").map(PathBuf::from) else { return };
-    println!("cargo:rerun-if-changed={}", config.display());
-    let release = fs::read_to_string(&config)
-        .map(|c| c.lines().any(|l| {
-            let l = l.trim();
-            l == "CONFIG_BUILD_TYPE_RELEASE=y" || l == "CONFIG_BUILD_TYPE_CERTIFIABLE=y"
-        }))
-        .unwrap_or(false);
+    if env::var_os("KCONFIG_CONFIG").is_none() {
+        return;
+    }
+    let release = azos_config::limits::lookup(&PathBuf::from(manifest_dir).join("../../.."),
+                                              &["BUILD_TYPE_RELEASE", "BUILD_TYPE_CERTIFIABLE"])
+        .is_some_and(|m| m.values().any(|v| v == "y"));
     if !(bare && release) {
         return;
     }

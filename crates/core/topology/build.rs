@@ -193,18 +193,12 @@ fn emit_target_cfgs() {
 /// workspace `.config`.
 fn release_config() -> bool {
     println!("cargo:rerun-if-env-changed=KCONFIG_CONFIG");
-    let Ok(path) = env::var("KCONFIG_CONFIG").map(PathBuf::from) else {
+    if env::var_os("KCONFIG_CONFIG").is_none() {
         return false;
-    };
-    println!("cargo:rerun-if-changed={}", path.display());
-    fs::read_to_string(&path)
-        .map(|c| {
-            c.lines().any(|l| {
-                let l = l.trim();
-                l == "CONFIG_BUILD_TYPE_RELEASE=y" || l == "CONFIG_BUILD_TYPE_CERTIFIABLE=y"
-            })
-        })
-        .unwrap_or(false)
+    }
+    let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set")).join("../../..");
+    azos_config::limits::lookup(&root, &["BUILD_TYPE_RELEASE", "BUILD_TYPE_CERTIFIABLE"])
+        .is_some_and(|m| m.values().any(|v| v == "y"))
 }
 
 /// Stop the build with one line on stderr (cargo prints it under the failing

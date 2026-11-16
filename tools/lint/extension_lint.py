@@ -55,6 +55,8 @@ SURFACE = {
     "crates/core/abi", "crates/core/actuation", "crates/core/caps", "crates/core/channel", "crates/core/common",
     "crates/core/config", "crates/core/crypto", "crates/core/ipc", "crates/core/limits", "crates/core/percpu", "crates/core/rings",
     "crates/core/sched", "crates/core/sync", "crates/core/syscall", "crates/core/topology", "crates/core/wcet-macro",
+    # The constants of crates/core/limits by group (an extension reads the groups its crates reach).
+    "crates/core/limits/core", "crates/core/limits/drivers", "crates/core/limits/robot",
 }
 EXTENSION_OPEN = ("crates/core/ext-api", "crates/drivers", "crates/lib")
 # crates/lib crates whose own dependencies the closure check skips. The bench

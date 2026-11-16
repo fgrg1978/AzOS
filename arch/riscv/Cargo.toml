@@ -36,7 +36,7 @@ irq-nomem-canary = []
 el0-state-canary = []
 
 [dependencies]
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_core", path = "../../crates/core/limits/core" }
 azos_common   = { workspace = true }
 azos_arch_api = { workspace = true }
 # The logical-CPU <-> hart-id map: SBI, the PLIC and the IMSIC name harts, the

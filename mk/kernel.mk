@@ -11,7 +11,7 @@
 # are (AARCH64_USER_ISA), so it must exist before the make that
 # builds them starts.
 .PHONY: riscv64
-build: $(KCONFIG_CONFIG) $(QEMU_DEV_KCONFIG) $(TEST_PRIV_KEY) $(TEST_PUB_KEY)
+build: $(KCONFIG_CONFIG) $(QEMU_DEV_KCONFIG) $(TEST_PRIV_KEY) $(TEST_PUB_KEY) $(TEST_MODULE_PUB_KEY)
 	@$(MAKE) --no-print-directory $(SYSTEM_KCONFIG)
 	@$(if $(BUSYBOX_ON),$(MAKE) --no-print-directory busybox,:)
 	@$(MAKE) --no-print-directory sdk

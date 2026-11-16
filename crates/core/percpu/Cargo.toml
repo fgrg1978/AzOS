@@ -7,4 +7,4 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [dependencies]
-azos_limits = { workspace = true }
+azos_limits = { package = "azos_limits_core", path = "../limits/core" }
