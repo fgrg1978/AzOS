@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "Host-side tests for native driver modules (crates/core/azmod): the signed INA219.AZ of each ISA ($AZOS_OUT/az/<isa>/, `make az MOD=ina219`) verified, admitted, relocated, unloaded and replaced through a fake host; every refusal with its canary; and the module's code run on the host against a fake chip next to the linked-in placement. Excluded from the workspace like the other *-tests crates."
+description = "Host-side tests for native driver modules (crates/core/azmod): the signed INA219.AZ of each ISA ($AZOS_OUT/az/<isa>/, `make az MOD=ina219`) verified, admitted, relocated, unloaded and replaced through a fake ring-3 host and a fake kernel (ring 0); every refusal with its canary; and the module's code run on the host against a fake chip next to the linked-in placement. Excluded from the workspace like the other *-tests crates."
 
 # Run with:  make az MOD=ina219 && cd tests/host/azmod-tests && cargo test --release
 
@@ -28,6 +28,10 @@ unload-keeps-data-canary = ["azos_azmod/unload-keeps-data-canary"]          # un
 replace-unloads-first-canary = ["azos_azmod/replace-unloads-first-canary"]  # a_bad_replace_keeps_old
 import-any-canary = ["azos_azmod/import-any-canary"]                        # an_unknown_import_is_refused
 kit-major-ignored-canary = ["azos_azmod/kit-major-ignored-canary"]          # newer_kit_major_is_refused
+placement-ignored-canary = ["azos_azmod/placement-ignored-canary"]          # ring0_refuses_linked_only
+ring0-bound-base-canary = ["azos_azmod/ring0-bound-base-canary"]            # ring0_runs_in_its_pool
+ring0-exec-early-canary = ["azos_azmod/ring0-exec-early-canary"]            # ring0_text_never_wx
+ring0-unload-keeps-grant-canary = ["azos_azmod/ring0-unload-keeps-grant-canary"]  # ring0_unload_revokes_all
 
 [profile.release]
 overflow-checks = true

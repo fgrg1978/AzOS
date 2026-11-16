@@ -45,7 +45,8 @@ pub fn place(adm: &Admitted<'_>, window: (u64, u64, u64), slot: usize) -> Result
 /// kernel: the same placement and relocation as a load. `text` and `data`
 /// are scratch at least as long as the placement's regions.
 pub fn bind_slot(obj: &[u8], isa: Isa, window: (u64, u64, u64), slot: usize, text: &mut [u8], data: &mut [u8]) -> Result<Slot, Refusal> {
-    let adm = admit(obj, isa, az::place::RING3, u32::MAX)?;
+    // Either loaded placement binds the same text.
+    let adm = admit(obj, isa, az::place::RING3, u32::MAX).or_else(|_| admit(obj, isa, az::place::KERNEL, u32::MAX))?;
     let (t, d) = place(&adm, window, slot)?;
     let (tb, db) = (text.get_mut(..t.1 as usize).ok_or(Refusal::Window)?, data.get_mut(..d.1 as usize).ok_or(Refusal::Window)?);
     load(&adm, tb, t.0, db, d.0, &mut |_| Some(0))?;
@@ -89,7 +90,7 @@ fn note_of(m: &Module<'_>) -> Result<Note, Refusal> {
 pub fn admit(payload: &[u8], isa: Isa, placement: u8, held: u32) -> Result<Admitted<'_>, Refusal> {
     let module = Module::parse(payload, Some(isa)).map_err(|_| Refusal::Object)?;
     let note = note_of(&module)?;
-    if !note.allows(placement) {
+    if !note.allows(placement) && !cfg!(feature = "placement-ignored-canary") {
         return Err(Refusal::Placement(note.class, note.placements));
     }
     if note.kit_major != az::ABI_MAJOR && !cfg!(feature = "kit-major-ignored-canary") {

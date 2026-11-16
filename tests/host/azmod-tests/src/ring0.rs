@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! The same `INA219.AZ` loaded into ring 0 (`d`): `azos_azmod::Host` over
+//! `ring0::Ring0` with a fake kernel whose module pool sits in the kernel
+//! half and keeps a read-write or read-execute state per page, so a test
+//! can say where the module ran, what was executable when, and what an
+//! unload left behind.
+
+use super::{module, payload, sign, verdict, EXPORTS, ISAS, WINDOW};
+use azos_azmod::binding::{Binding, Slot, SLOTS};
+use azos_azmod::ring0::{Kernel, Ring0};
+use azos_azmod::{Host, Refusal};
+use azos_crypto::sig::RsigKind;
+use azos_drvkit::az::{self, grant, Grant};
+use azos_lx_loader::Isa;
+use std::collections::HashMap;
+
+/// A kernel-half pool address, far from the ring-3 window the record binds.
+const POOL: u64 = 0xffff_ffc0_4000_0000;
+const SLOT_BYTES: u64 = 0x10_0000;
+const PAGE: u64 = 4096;
+/// Kit functions within branch reach of the pool, and out of it.
+const KIT_NEAR: u64 = POOL - 0x20_0000;
+const KIT_FAR: u64 = 0xffff_ffff_8000_0000;
+
+struct FakeKernel {
+    mem: Vec<u8>,
+    exec: Vec<bool>,
+    kit_base: u64,
+    floors: HashMap<Vec<u8>, u32>,
+    bound: u32,
+    entered: usize,
+    /// Every seal: the range and its bytes as they were made executable.
+    seals: Vec<(u64, Vec<u8>)>,
+    unseals: Vec<(u64, u64)>,
+}
+
+impl FakeKernel {
+    fn new(kit_base: u64) -> Self {
+        let n = (SLOTS as u64 * SLOT_BYTES) as usize;
+        FakeKernel {
+            mem: vec![0xa5; n],
+            exec: vec![false; n / PAGE as usize],
+            kit_base,
+            floors: HashMap::new(),
+            bound: 0,
+            entered: 0,
+            seals: Vec::new(),
+            unseals: Vec::new(),
+        }
+    }
+
+    fn off(&self, at: u64, len: u64) -> Option<std::ops::Range<usize>> {
+        let s = at.checked_sub(POOL)? as usize;
+        (s + len as usize <= self.mem.len()).then_some(s..s + len as usize)
+    }
+
+    fn pages(&self, at: u64, len: u64) -> std::ops::Range<usize> {
+        let r = self.off(at, len).expect("inside the pool");
+        r.start / PAGE as usize..r.end.div_ceil(PAGE as usize)
+    }
+
+    fn bytes(&self, at: u64, len: u64) -> &[u8] {
+        &self.mem[self.off(at, len).unwrap()]
+    }
+
+    fn any_exec(&self) -> bool {
+        self.exec.iter().any(|&x| x)
+    }
+}
+
+impl Kernel for FakeKernel {
+    fn verify(&mut self, file: &[u8], name: &[u8]) -> Result<u32, Refusal> {
+        let epoch = verdict(file)?;
+        let stem = name.strip_suffix(azos_azmod::SUFFIX).ok_or(Refusal::Name)?;
+        match self.floors.get(stem) {
+            Some(&f) if !azos_azmod::floor_admits(f, epoch) => Err(Refusal::Rollback(epoch, f)),
+            _ => Ok(epoch),
+        }
+    }
+    fn raise_floor(&mut self, name: &[u8], epoch: u32) -> bool {
+        let f = self.floors.entry(name.to_vec()).or_insert(0);
+        *f = (*f).max(epoch);
+        true
+    }
+    fn slot(&mut self, slot: usize) -> Option<(u64, u64)> {
+        (slot < SLOTS).then(|| (POOL + slot as u64 * SLOT_BYTES, SLOT_BYTES))
+    }
+    fn regions(&mut self, text: (u64, u64), data: (u64, u64)) -> Option<(&mut [u8], &mut [u8])> {
+        let (t, d) = (self.off(text.0, text.1)?, self.off(data.0, data.1)?);
+        if self.pages(text.0, text.1).chain(self.pages(data.0, data.1)).any(|p| self.exec[p]) || t.end > d.start {
+            return None;
+        }
+        let (lo, hi) = self.mem.split_at_mut(d.start);
+        Some((&mut lo[t], &mut hi[..d.len()]))
+    }
+    fn seal(&mut self, at: u64, len: u64) -> bool {
+        assert!(at % PAGE == 0 && len % PAGE == 0, "a sealed range is whole pages");
+        for p in self.pages(at, len) {
+            self.exec[p] = true;
+        }
+        let b = self.bytes(at, len).to_vec();
+        self.seals.push((at, b));
+        true
+    }
+    fn unseal(&mut self, at: u64, len: u64) {
+        for p in self.pages(at, len) {
+            self.exec[p] = false;
+        }
+        self.unseals.push((at, len));
+    }
+    fn clear(&mut self, at: u64, len: u64) {
+        assert!(!self.pages(at, len).any(|p| self.exec[p]), "a write to executable pages");
+        let r = self.off(at, len).unwrap();
+        self.mem[r].fill(0);
+    }
+    fn kit(&mut self, name: &[u8]) -> Option<u64> {
+        az::SYMBOLS.iter().position(|s| s.name.as_bytes() == name).map(|i| self.kit_base + 16 * i as u64)
+    }
+    fn bind(&mut self, caps: u32, out: &mut [Grant; 4]) -> Option<usize> {
+        self.bound |= caps;
+        out[0] = Grant { kind: grant::I2C, handle: 1 };
+        Some(1)
+    }
+    fn revoke(&mut self, caps: u32) {
+        self.bound &= !caps;
+    }
+    fn enter(&mut self, _addr: u64, _grants: &[Grant]) -> i32 {
+        self.entered += 1;
+        0
+    }
+}
+
+fn host(isa: Isa, kit_base: u64) -> Host<Ring0<FakeKernel>> {
+    Host::new(Ring0::new(FakeKernel::new(kit_base)), isa, az::place::KERNEL, grant::I2C, WINDOW.0, WINDOW.1, WINDOW.2)
+}
+
+/// The offset of the first kit stub in `isa`'s module text.
+fn stubs_at(isa: Isa, file: &[u8]) -> u64 {
+    let p = payload(file);
+    azos_azmod::admit(azos_azmod::bound(&p).unwrap().1, isa, az::place::KERNEL, grant::I2C).unwrap().stub_offset(0)
+}
+
+fn word(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn sext(v: u64, bits: u32) -> i64 {
+    ((v << (64 - bits)) as i64) >> (64 - bits)
+}
+
+/// Where the direct stub `s` at address `va` branches.
+fn direct_target(isa: Isa, s: &[u8], va: u64) -> u64 {
+    match isa {
+        Isa::X86_64 if s[0] == 0xe9 => (va as i64 + 5 + i32::from_le_bytes(s[1..5].try_into().unwrap()) as i64) as u64,
+        Isa::X86_64 => {
+            assert_eq!((&s[..2], &s[10..13]), (&[0x49, 0xbb][..], &[0x41, 0xff, 0xe3][..]), "movabs r11; jmp r11");
+            u64::from_le_bytes(s[2..10].try_into().unwrap())
+        }
+        Isa::Aarch64 if word(s, 0) == 0x5800_0050 => {
+            assert_eq!(word(s, 4), 0xd61f_0200, "br x16");
+            u64::from_le_bytes(s[8..16].try_into().unwrap())
+        }
+        Isa::Aarch64 => {
+            let (adrp, add) = (word(s, 0), word(s, 4));
+            assert_eq!((adrp & 0x9f00_001f, add & 0xffc0_03ff, word(s, 8)), (0x9000_0010, 0x9100_0210, 0xd61f_0200));
+            let pages = sext(u64::from(((adrp >> 5) & 0x7_ffff) << 2 | (adrp >> 29) & 3), 21);
+            ((va & !0xfff) as i64 + (pages << 12)) as u64 + u64::from((add >> 10) & 0xfff)
+        }
+        Isa::Riscv64 => {
+            let (auipc, jalr) = (word(s, 0), word(s, 4));
+            assert_eq!((auipc & 0xfff, jalr & 0xfffff), (0xe17, 0xe0067), "auipc t3; jalr x0, t3");
+            (va as i64 + sext(u64::from(auipc & 0xffff_f000), 32) + sext(u64::from(jalr >> 20), 12)) as u64
+        }
+    }
+}
+
+/// The module runs in its slot of the kernel's pool, and its text there is
+/// the text a ring-3 host runs, byte for byte up to the kit stubs.
+/// **Canary** `ring0-bound-base-canary`.
+#[test]
+fn ring0_runs_in_its_pool() {
+    for (name, isa) in ISAS {
+        let file = module(name);
+        let mut h = host(isa, KIT_NEAR);
+        let r = *h.load(&file, b"INA219.AZ", &EXPORTS).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!((r.text.0, r.slot), (POOL, 0), "{name}");
+        let mut ring3 = super::host(isa);
+        let r3 = *ring3.load(&file, b"INA219.AZ", &EXPORTS).unwrap();
+        assert_eq!(r.data.0 - r.text.0, r3.data.0 - r3.text.0, "{name}: text and data as far apart as bound");
+        let n = stubs_at(isa, &file) as usize;
+        let t3 = &ring3.platform.maps.iter().find(|m| m.0 == r3.text.0).unwrap().1;
+        assert_eq!(&h.platform.kernel.bytes(r.text.0, r.text.1)[..n], &t3[..n], "{name}: the bound text");
+        assert_eq!(h.platform.kernel.entered, 1);
+        assert_eq!(h.platform.kernel.floors.get(&b"INA219".to_vec()), Some(&0));
+    }
+}
+
+/// Every kit stub became a direct branch to the kernel's function, in reach
+/// or not; riscv64 out of `auipc` reach keeps the stub through its word.
+#[test]
+fn ring0_kit_calls_are_direct() {
+    for (name, isa) in ISAS {
+        for kit in [KIT_NEAR, KIT_FAR] {
+            let file = module(name);
+            let mut h = host(isa, kit);
+            let r = *h.load(&file, b"INA219.AZ", &EXPORTS).unwrap();
+            let at = stubs_at(isa, &file);
+            let text = h.platform.kernel.bytes(r.text.0, r.text.1).to_vec();
+            for i in 0..az::SYMBOLS.len() {
+                let off = (at + i as u64 * 16) as usize;
+                let s = &text[off..off + 16];
+                if isa == Isa::Riscv64 && kit == KIT_FAR {
+                    assert_eq!(word(s, 0) & 0xfff, 0xe17, "{name}: the table stub stays");
+                    continue;
+                }
+                assert_eq!(direct_target(isa, s, r.text.0 + off as u64), kit + 16 * i as u64, "{name} {kit:#x}: stub {i}");
+            }
+        }
+    }
+}
+
+/// The text is written while read-write and not executable, then made
+/// read-execute once and never written again; the data is never executable.
+/// **Canary** `ring0-exec-early-canary`.
+#[test]
+fn ring0_text_never_wx() {
+    for (name, isa) in ISAS {
+        let mut h = host(isa, KIT_NEAR);
+        let r = *h.load(&module(name), b"INA219.AZ", &EXPORTS).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let k = &h.platform.kernel;
+        assert_eq!(k.seals.len(), 1, "{name}: sealed once");
+        assert_eq!((k.seals[0].0, k.seals[0].1.len() as u64), r.text, "{name}: the text and only it");
+        assert_eq!(k.seals[0].1, k.bytes(r.text.0, r.text.1), "{name}: no write after the seal");
+        assert!(k.pages(r.data.0, r.data.1).all(|p| !k.exec[p]), "{name}: data never executable");
+    }
+}
+
+/// An unload takes the grants back, makes the text not executable again and
+/// zeroes both regions; the slot loads again. **Canary**
+/// `ring0-unload-keeps-grant-canary`.
+#[test]
+fn ring0_unload_revokes_all() {
+    for (name, isa) in ISAS {
+        let mut h = host(isa, KIT_NEAR);
+        let r = *h.load(&module(name), b"INA219.AZ", &EXPORTS).unwrap();
+        assert_eq!(h.platform.kernel.bound, grant::I2C);
+        h.unload().unwrap();
+        let k = &h.platform.kernel;
+        assert_eq!(k.bound, 0, "{name}: grants taken back");
+        assert!(!k.any_exec() && !h.platform.any_sealed(), "{name}: nothing executable");
+        assert_eq!(k.unseals, vec![r.text], "{name}");
+        assert!(k.bytes(r.text.0, r.data.0 + r.data.1 - r.text.0).iter().all(|&b| b == 0), "{name}: zeroed");
+        assert!(h.load(&module(name), b"INA219.AZ", &EXPORTS).is_ok(), "{name}: loads again");
+    }
+}
+
+/// A replace prepares the new module in the other slot while the old one
+/// runs; a refused one leaves the old running and executable.
+#[test]
+fn ring0_replace_swaps_slots() {
+    for (name, isa) in ISAS {
+        let mut h = host(isa, KIT_NEAR);
+        let old = *h.load(&module(name), b"INA219.AZ", &EXPORTS).unwrap();
+        let mut bad = module(name);
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert_eq!(h.replace(&bad, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::KernelRefused));
+        assert_eq!(h.running(), Some(&old), "{name}");
+        let new = *h.replace(&sign(&payload(&module(name)), RsigKind::Module, 1), b"INA219.AZ", &EXPORTS).unwrap();
+        assert_eq!((new.slot, new.text.0), (1, POOL + SLOT_BYTES), "{name}");
+        let k = &h.platform.kernel;
+        assert_eq!(k.unseals, vec![old.text], "{name}: the old text is not executable");
+        assert_eq!(k.floors.get(&b"INA219".to_vec()), Some(&1), "{name}");
+    }
+}
+
+/// A module whose class must be linked in, or whose note does not allow the
+/// kernel, is refused before anything is written. **Canary**
+/// `placement-ignored-canary`.
+#[test]
+fn ring0_refuses_linked_only() {
+    for (name, isa) in ISAS {
+        let mut p = payload(&module(name));
+        let d = super::note_desc(&p);
+        p[d + 9] = az::place::STATIC | az::place::RING3;
+        let mut h = host(isa, KIT_NEAR);
+        assert!(matches!(h.load(&sign(&p, RsigKind::Module, 0), b"INA219.AZ", &EXPORTS), Err(Refusal::Placement(..))), "{name}");
+        p[d + 9] = az::place::STATIC | az::place::KERNEL;
+        p[d + 8] = az::class::SAFETY_READ;
+        assert!(matches!(h.load(&sign(&p, RsigKind::Module, 0), b"INA219.AZ", &EXPORTS), Err(Refusal::Placement(..))), "{name}: safety-read");
+        assert!(h.platform.kernel.seals.is_empty() && h.platform.kernel.mem.iter().all(|&b| b == 0xa5), "{name}: nothing written");
+    }
+}
+
+/// A module whose entry is not a landing pad is refused in ring 0 (the
+/// kernel calls it indirectly), even with a record bound to its text.
+#[test]
+fn ring0_needs_landing_pads() {
+    for (name, isa) in [("aarch64", Isa::Aarch64), ("x86_64", Isa::X86_64)] {
+        let p = payload(&module(name));
+        let (b, obj) = azos_azmod::bound(&p).unwrap();
+        let mut obj = obj.to_vec();
+        let (pad, nop): (&[u8], &[u8]) =
+            if isa == Isa::X86_64 { (&[0xf3, 0x0f, 0x1e, 0xfa], &[0x0f, 0x1f, 0x40, 0x00]) } else { (&[0x5f, 0x24, 0x03, 0xd5], &[0x1f, 0x20, 0x03, 0xd5]) };
+        let m = azos_lx_loader::Module::parse(&obj, Some(isa)).unwrap();
+        let i = (0..m.section_count()).find(|&i| m.section_name(i).unwrap() == b".text.azmod_entry").expect("the entry's section");
+        let at = m.section(i).unwrap().offset as usize;
+        assert_eq!(&obj[at..at + 4], pad, "{name}: the entry starts with its landing pad");
+        obj[at..at + 4].copy_from_slice(nop);
+        let mut slots = [Slot::EMPTY; SLOTS];
+        for (i, s) in slots.iter_mut().enumerate() {
+            let (mut t, mut d) = (vec![0u8; WINDOW.1 as usize / SLOTS], vec![0u8; WINDOW.1 as usize / SLOTS]);
+            *s = azos_azmod::bind_slot(&obj, isa, WINDOW, i, &mut t, &mut d).unwrap();
+        }
+        let mut rebound = Binding::new(b.name(), b.page, slots).unwrap().encode().to_vec();
+        rebound.extend_from_slice(&obj);
+        let f = sign(&rebound, RsigKind::Module, 0);
+        assert!(super::host(isa).load(&f, b"INA219.AZ", &EXPORTS).is_ok(), "{name}: bound, and ring 3 takes it");
+        let mut h = host(isa, KIT_NEAR);
+        assert_eq!(h.load(&f, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Entry), "{name}");
+        assert!(!h.platform.kernel.any_exec(), "{name}: nothing executable");
+    }
+}
