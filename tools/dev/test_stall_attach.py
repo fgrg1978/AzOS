@@ -43,7 +43,7 @@ struct Task {
     struct WaitCell wait_reason;
 };
 struct PerCpuSched { unsigned long current_idx; unsigned ready_bitmap; };
-struct Task TASKS[4] __asm__("azos_sched::scheduler::TASKS");
+struct Task *TASKS[4] __asm__("azos_sched::scheduler::TASKS");
 struct PerCpuSched PER_CPU[2] __asm__("azos_sched::scheduler::PER_CPU");
 unsigned CPU_LOCKS[2] __asm__("azos_sched::scheduler::CPU_LOCKS");
 unsigned POOL_LOCK __asm__("azos_sched::scheduler::POOL_LOCK");
@@ -117,8 +117,11 @@ class Dump(unittest.TestCase):
     def machine(self, slide=0, lock=0):
         t = stall_attach.layout(self.E, "Task", ("tid", "name"))
         tasks = bytearray(4 * t["size"])
+        pool = 0xffff1000
+        ptrs = bytearray(4 * 8)
 
         def put(i, tid, name, st, wtag, wval):
+            struct.pack_into("<Q", ptrs, i * 8, pool + i * t["size"])
             b = bytearray(t["size"])
             m = t["members"]
             struct.pack_into("<I", b, m["tid"], tid)
@@ -134,7 +137,7 @@ class Dump(unittest.TestCase):
         put(2, 5, b"shell", 2, 1, 0x30)
         pc = self.addr("idle") + 4 + slide
         at = lambda name: self.addr(name) + slide
-        mem = {at("azos_sched::scheduler::TASKS"): tasks,
+        mem = {at("azos_sched::scheduler::TASKS"): ptrs, pool: tasks,
                at("azos_sched::scheduler::PER_CPU"): bytearray(16 * 2),
                at("azos_sched::scheduler::CPU_LOCKS"): bytearray(8),
                at("azos_sched::scheduler::POOL_LOCK"): bytearray(struct.pack("<I", lock)),

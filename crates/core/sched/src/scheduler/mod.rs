@@ -2281,7 +2281,7 @@ fn pick_for(loads: &[CpuLoad]) -> usize {
         return (0..loads.len()).rev().min_by_key(|&c| topo::capacity(c)).unwrap_or(0);
     }
     if topo::ASYM {
-        crate::task::pick_cpu_biggest_of_free(loads, topo::capacity)
+        crate::task::pick_cpu_biggest_of_free(loads, topo::capacity, topo::rank)
     } else {
         pick_cpu_by_load(loads)
     }

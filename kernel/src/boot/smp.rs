@@ -241,7 +241,7 @@ pub(crate) fn install_topology(num_cpus: usize, dtb_ptr: usize) {
     let built = topo::build(&raw[..n], source);
     topo::install(&built);
     if canary!("asym-capacity-flat") {
-        topo::install_core_types(topo::class, |_| topo::CAPACITY_SCALE);
+        topo::install_core_types(topo::class, |_| topo::CAPACITY_SCALE, topo::rank);
     }
 
     kprintln!("[TOPO] {} CPU(s) from {}", topo::installed(), topo::source().name());

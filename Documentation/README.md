@@ -51,6 +51,7 @@ is a one-file map that links into the pages below.
 | [update.md](update.md) | Whole-system updates, packages and livepatch. |
 | [security.md](security.md) | Filters, signatures, memory protections and mitigations. |
 | [observability.md](observability.md) | Tracing, introspection, decision records, crash records, in-kernel tests. |
+| [debugging.md](debugging.md) | gdb and lldb on QEMU, the `az-*` kernel commands, panic and hang workflow. |
 
 ## Building software for AzOS
 

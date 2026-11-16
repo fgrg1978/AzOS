@@ -208,6 +208,30 @@ const fn request_window(v: u64) -> u16 {
     v as u16
 }
 
+/// Enable the level control of `cpu` (HWP is one-way, CPPC's enable is the
+/// OS's to set) and read its capabilities register. `Refused` if the control
+/// does not stay on or the register is not a capability; a CPU that did not
+/// answer is `Fault`, which may answer next time. Also what the scheduler's
+/// core capacities are read with (`highest` of the range).
+pub fn read_range<P: Platform>(p: &mut P, cpu: usize, perf: Perf) -> Result<PerfRange, ActuateError> {
+    let (enable, caps, from): (u32, u32, fn(u64) -> Option<PerfRange>) = match perf {
+        Perf::Hwp => (IA32_PM_ENABLE, IA32_HWP_CAPABILITIES, PerfRange::from_hwp),
+        Perf::Cppc => (MSR_AMD_CPPC_ENABLE, MSR_AMD_CPPC_CAP1, PerfRange::from_cppc),
+        Perf::None => return Err(ActuateError::Unsupported),
+    };
+    let on = p.rdmsr(cpu, enable).ok_or(ActuateError::Fault(NO_ANSWER))?;
+    if on & 1 == 0 {
+        if !p.wrmsr(cpu, enable, on | 1) {
+            return Err(ActuateError::Fault(NO_ANSWER));
+        }
+        if p.rdmsr(cpu, enable).ok_or(ActuateError::Fault(NO_ANSWER))? & 1 == 0 {
+            return Err(ActuateError::Refused);
+        }
+    }
+    let word = p.rdmsr(cpu, caps).ok_or(ActuateError::Fault(NO_ANSWER))?;
+    from(word).ok_or(ActuateError::Refused)
+}
+
 /// The OPP a domain runs at when the framework has not touched it: with a
 /// level request in the CPU the firmware leaves the whole range open (HWP's
 /// and CPPC's reset state is the hardware choosing between lowest and
@@ -383,33 +407,16 @@ impl X86Pstate {
             Some(CpuPerf::Unusable) | None => return Err(ActuateError::Unsupported),
             Some(CpuPerf::Unprobed) => {}
         }
-        let (enable, caps, from): (u32, u32, fn(u64) -> Option<PerfRange>) = match self.hw.perf {
-            Perf::Hwp => (IA32_PM_ENABLE, IA32_HWP_CAPABILITIES, PerfRange::from_hwp),
-            Perf::Cppc => (MSR_AMD_CPPC_ENABLE, MSR_AMD_CPPC_CAP1, PerfRange::from_cppc),
-            Perf::None => return Err(ActuateError::Unsupported),
-        };
-        // A CPU that did not answer is not condemned: it may answer next tick.
-        let on = p.rdmsr(cpu, enable).ok_or(ActuateError::Fault(NO_ANSWER))?;
-        if on & 1 == 0 {
-            // HWP's enable is one-way; CPPC's is the OS's to set.
-            if !p.wrmsr(cpu, enable, on | 1) {
-                return Err(ActuateError::Fault(NO_ANSWER));
-            }
-            if p.rdmsr(cpu, enable).ok_or(ActuateError::Fault(NO_ANSWER))? & 1 == 0 {
-                self.cpu[cpu] = CpuPerf::Unusable;
-                return Err(ActuateError::Refused);
-            }
-        }
-        let word = p.rdmsr(cpu, caps).ok_or(ActuateError::Fault(NO_ANSWER))?;
-        match from(word) {
-            Some(r) => {
+        match read_range(p, cpu, self.hw.perf) {
+            Ok(r) => {
                 self.cpu[cpu] = CpuPerf::Ready(r);
                 Ok(r)
             }
-            None => {
+            Err(ActuateError::Refused) => {
                 self.cpu[cpu] = CpuPerf::Unusable;
                 Err(ActuateError::Refused)
             }
+            Err(e) => Err(e),
         }
     }
 

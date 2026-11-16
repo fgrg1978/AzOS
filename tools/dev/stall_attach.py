@@ -397,7 +397,7 @@ class Dumper:
                              and all(n in x["members"] for n in needs)), None)
 
             task = pick("Task", ("tid", "state_word", "name", "wait_reason", "priority", "cpu_affinity"))
-            if task and tasks and tasks[1] % task["size"] == 0:
+            if task and tasks and tasks[1] % 8 == 0:
                 self.task, self.layouts_from = task, src
                 self.wait = pick("WaitCell", ("tag", "payload"))
                 self.percpu = pick("PerCpuSched", ("current_idx",))
@@ -438,13 +438,16 @@ class Dumper:
         sym = self.static("scheduler::TASKS")
         if not (t and sym):
             return None, {}
-        n = sym[1] // t["size"]
-        raw = self.mon.read(sym[0], n * t["size"])
-        if raw is None:
+        n = sym[1] // 8
+        ptrs = self.mon.read(sym[0], n * 8)
+        if ptrs is None:
             return None, {}
         out = {}
         for i in range(n):
-            b = raw[i * t["size"]:(i + 1) * t["size"]]
+            p = int.from_bytes(ptrs[i * 8:(i + 1) * 8], "little")
+            b = self.mon.read(p, t["size"]) if p else None
+            if b is None:
+                continue
             o = t["members"]["name"]
             name = b[o:o + 32].split(b"\0")[0].decode(errors="replace")
             if not name:
