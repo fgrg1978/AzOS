@@ -87,6 +87,7 @@
 6	azos_personality
 6	azos_recovery
 6	azos_syscall
+6	azos_azmod
 7	azos_kernel
 7	azos_micro
 7	path:crates/domains/
