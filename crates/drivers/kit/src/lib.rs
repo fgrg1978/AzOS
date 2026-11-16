@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! What a driver reaches the machine through, as the traits the driver is
 //! written over: [`Mmio`] (a block of device registers), [`PortIo`] (x86 port
-//! space), [`Ticks`] (the time a bounded wait is measured in), [`Irq`] (its
-//! interrupt), [`Dma`] (memory the device reaches) and [`PciConfig`] (its PCI
-//! function's configuration space).
+//! space), [`I2cDev`] (one device on an I2C bus), [`Ticks`] (the time a
+//! bounded wait is measured in), [`Irq`] (its interrupt), [`Dma`] (memory the
+//! device reaches) and [`PciConfig`] (its PCI function's configuration space).
 //!
 //! The traits are pure and always present. An implementation exists only where
 //! the machine has the thing: [`Window`] (feature `window`) is the one
@@ -21,6 +21,9 @@
 //! host, kept with the mechanism it is over: the kernel's in
 //! `azos_drv_sys::kit_irq`, `azos_drv_virtio::virtio::kit_dma` and
 //! `azos_pci::Function`, ring 3's in [`ring3`] (feature `ring3`).
+//! A driver built as a native module (`.az`) gets the ring-3 backend
+//! (feature `az-module`, [`module`]): the same traits over the kit's imported
+//! functions ([`az`], the module's whole import surface).
 //!
 //! The fakes (feature `fake`) are what `tests/host` drives a driver through: a
 //! register file backed by an array, a port space with scripted reads, a clock
@@ -34,6 +37,7 @@ pub const API_LEVEL: u16 = 1;
 #[cfg(feature = "fake")]
 extern crate alloc;
 
+pub mod az;
 #[cfg(feature = "fake")]
 pub mod fake;
 mod dma;
@@ -44,6 +48,8 @@ pub mod ring3;
 pub use dma::{Direction, Dma, DmaBuf, DmaError};
 pub use irq::{Ack, Irq};
 pub use pci::PciConfig;
+#[cfg(feature = "az-module")]
+pub mod module;
 #[cfg(feature = "window")]
 mod window;
 #[cfg(feature = "window")]
@@ -148,6 +154,14 @@ impl<T: PortIo + ?Sized> PortIo for &T {
     fn outb(&self, port: u16, v: u8) {
         (**self).outb(port, v)
     }
+}
+
+/// One device on an I2C bus, by register-form transfers.
+pub trait I2cDev {
+    /// Write `data` (register address first). `true` when it was accepted.
+    fn write(&mut self, data: &[u8]) -> bool;
+    /// Read `buf.len()` bytes from `reg`. `true` only for a whole transfer.
+    fn read(&mut self, reg: u8, buf: &mut [u8]) -> bool;
 }
 
 /// A monotonic clock a driver bounds its waits by.

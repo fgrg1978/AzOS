@@ -61,6 +61,8 @@ azos_linux_rt = { path = "../../../userspace/lib/linux_rt", optional = true }
 # SHA-256 of a module for `DOMAIN_MODULE_VERIFY` (stage L0b, `lx-loader`) and the
 # node identity `LinkKey::node_key` derives (DICE-ID, `azos_crypto::dice`).
 azos_crypto = { workspace = true }
+# The signed `.az` verdict (Kconfig AZ_MODULES).
+azos_azmod = { workspace = true, optional = true }
 
 [features]
 # A descriptor that carries capability entries is served by an op, which takes words only
@@ -360,6 +362,11 @@ stream-hash-nocheck-canary = ["stream-hash-flip-canary"]
 # memory executable at all. On with Kconfig LINUX_DRIVERS + LX_SERVER_SKELETON
 # (kernel feature `lx-server`).
 lx-loader = []
+# Kconfig AZ_MODULES: the same two calls admit a native driver module (`.az`)
+# by its signature (`azos_azmod::kernel_verdict`, the topology key), not by a
+# row of the digest table, so a module changes without a kernel rebuild. No
+# Linux code and no generated table: on its own the digest table is empty.
+az-modules = ["dep:azos_azmod"]
 # Gate canary only (kernel `lx-verify-canary`): skip the digest compare, so a
 # tampered module under a listed name is granted. Never in a real build.
 lx-verify-canary = ["lx-loader"]

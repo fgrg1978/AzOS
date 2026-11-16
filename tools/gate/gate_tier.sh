@@ -714,6 +714,8 @@ esac
 case " $suites " in *micro-tests*) make -s micro-config </dev/null >/dev/null 2>&1 ;; esac
 # lx-loader-tests reads the lxtest modules from $AZOS_OUT/build/lx (`make lx-modules`), as its gate row builds them.
 case " $suites " in *lx-loader-tests*) make -s lx-modules </dev/null >/dev/null 2>&1 ;; esac
+# azmod-tests reads the signed INA219.AZ of each ISA from $AZOS_OUT/az (`make az MOD=ina219`), as its gate row builds it.
+case " $suites " in *azmod-tests*) make -s az MOD=ina219 </dev/null >/dev/null 2>&1 ;; esac
 # One target dir for every host suite, so the crates they share (abi, limits, decision, ...) compile once per
 # profile and feature set; cargo keys each unit on both, so suites that differ coexist without rebuilding each
 # other. micro-tests keeps a dir of its own: it reads another KCONFIG_CONFIG, which azos_limits' build script

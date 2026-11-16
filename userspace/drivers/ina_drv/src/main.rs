@@ -37,12 +37,27 @@
 #![no_std]
 #![no_main]
 
+#[cfg(all(feature = "az", feature = "linked"))]
+compile_error!("ina_drv: `az` hosts INA219.AZ in place of the linked chip: build it with --no-default-features");
+
 
 // The chip logic and the interface it serves are `crates/drivers/ina219`, the
-// same source the in-kernel host compiles.
+// same source the in-kernel host compiles: linked in, or (feature `az`) the
+// signed module INA219.AZ built from it, which this program loads.
 use azos_devif::powermon::{PowerMon, PowerMonIdl, PowerStats};
 use azos_devif::{outcome, IdlError, Out, Sample};
-use azos_ina219::{Bus, Ina219, Monitor, INA219_ADDR, INA219_BUS, INA219_POLL_HZ, SOURCE_MARKER};
+#[cfg(not(feature = "az"))]
+use azos_ina219::{board, Bus, Ina219 as Chip, Monitor, SOURCE_MARKER};
+#[cfg(feature = "az")]
+#[path = "../../../../crates/drivers/ina219/src/board.rs"]
+mod board;
+#[cfg(feature = "az")]
+mod az;
+#[cfg(feature = "az")]
+use az::Chip;
+#[cfg(feature = "az")]
+use azos_drvkit::I2cDev as Bus;
+use board::{INA219_ADDR, INA219_BUS, INA219_POLL_HZ};
 use azos_libsys as sys;
 use sys::dev::{Bytes, Ep, I2cCall, I2cClient, MsgDesc};
 
@@ -110,7 +125,7 @@ impl Bus for CapBus {
 
 /// Everything the main loop and the endpoint thread share.
 struct State {
-    chip: Ina219,
+    chip: Chip,
     bus: CapBus,
     /// Acquisition stamp of the sample `chip` currently serves.
     acq_ns: u64,
@@ -123,7 +138,7 @@ struct State {
 
 /// The chip as the runtime PM core powers it down and up.
 struct PowerOf<'a> {
-    chip: &'a mut Ina219,
+    chip: &'a mut Chip,
     bus: &'a mut CapBus,
 }
 
@@ -227,12 +242,12 @@ struct Served;
 
 impl PowerMon for Served {
     fn read(&mut self) -> Out<Sample> {
-        with(|st| serve_use(st, |st| Monitor { chip: &st.chip, acq_ns: st.acq_ns }.read()))
+        with(|st| serve_use(st, |st| served_read(st)))
             .unwrap_or(Out::err(outcome::FAULT))
     }
 
     fn stats(&mut self) -> Out<PowerStats> {
-        with(|st| serve_use(st, |st| Monitor { chip: &st.chip, acq_ns: st.acq_ns }.stats()))
+        with(|st| serve_use(st, |st| served_stats(st)))
             .unwrap_or(Out::err(outcome::FAULT))
     }
 }
@@ -283,11 +298,11 @@ pub extern "C" fn _start() -> ! {
     };
     let mut bus = CapBus { bus: I2cClient::new(Ep(i2c)), first_read_ns: 0 };
     let mut acq_ns: u64 = 0;
-    let mut chip = Ina219::new();
     // Configured before serving, so the first read already has a configured
     // chip behind it. A chip that does not answer leaves the
     // driver serving "no data"; it is retried every sample period.
-    if !chip.init(&mut bus) {
+    let mut chip = new_chip(&mut bus);
+    if !chip.is_initialized() {
         sys::println(b"[inadrv] INA219 did not accept its configuration, retrying");
     }
     // With no clock, samples are timed by the loop itself: one period per
@@ -297,8 +312,11 @@ pub extern "C" fn _start() -> ! {
     poll_stamped(&mut chip, &mut bus, t_us, &mut acq_ns);
     sys::println(b"[inadrv] serving the PowerMon interface on endpoint.powermon");
     // The chip-logic source this host runs (`tools/lint/chip_source_check.py`).
-    sys::print(b"[inadrv] ");
-    sys::println(&SOURCE_MARKER);
+    #[cfg(not(feature = "az"))]
+    {
+        sys::print(b"[inadrv] ");
+        sys::println(&SOURCE_MARKER);
+    }
 
     let quota = sys::dev::power::runtime::Quota::new(azos_limits::DEVICE_WAKELOCKS as u32, azos_limits::DEVICE_WAKELOCK_TTL_MAX_MS as u32);
     let state = State {
@@ -362,7 +380,7 @@ fn park(ms: u32) {
 /// configuration yet. A sample that landed moves `acq_ns` to its first
 /// register read; one that did not leaves the previous sample's stamp with
 /// the previous sample.
-fn sample(chip: &mut Ina219, bus: &mut CapBus, t_us: u64, acq_ns: &mut u64) {
+fn sample(chip: &mut Chip, bus: &mut CapBus, t_us: u64, acq_ns: &mut u64) {
     if !chip.is_initialized() {
         chip.init(bus);
     }
@@ -371,12 +389,69 @@ fn sample(chip: &mut Ina219, bus: &mut CapBus, t_us: u64, acq_ns: &mut u64) {
 
 /// `chip.poll`, moving `acq_ns` to the new sample's first register read when
 /// a sample landed.
-fn poll_stamped(chip: &mut Ina219, bus: &mut CapBus, t_us: u64, acq_ns: &mut u64) {
+fn poll_stamped(chip: &mut Chip, bus: &mut CapBus, t_us: u64, acq_ns: &mut u64) {
     let before = chip.sample_count();
     bus.first_read_ns = 0;
     chip.poll(bus, t_us);
     if chip.sample_count() != before {
         *acq_ns = bus.first_read_ns;
+    }
+}
+
+/// The chip, configured once: the linked-in logic.
+#[cfg(not(feature = "az"))]
+fn new_chip(bus: &mut CapBus) -> Chip {
+    let mut chip = Chip::new();
+    chip.init(bus);
+    chip
+}
+
+/// The chip, configured once: INA219.AZ loaded and entered. A module the
+/// kernel or the admission refuses ends the driver; the supervisor decides.
+#[cfg(feature = "az")]
+fn new_chip(bus: &mut CapBus) -> Chip {
+    match Chip::load(bus) {
+        Ok(c) => {
+            sys::println(b"[inadrv] INA219.AZ loaded: chip logic from the signed module");
+            c
+        }
+        Err(_) => {
+            sys::println(b"[inadrv] FAILED: INA219.AZ refused");
+            sys::exit(3);
+        }
+    }
+}
+
+#[cfg(not(feature = "az"))]
+fn served_read(st: &State) -> Out<Sample> {
+    Monitor { chip: &st.chip, acq_ns: st.acq_ns }.read()
+}
+#[cfg(not(feature = "az"))]
+fn served_stats(st: &State) -> Out<PowerStats> {
+    Monitor { chip: &st.chip, acq_ns: st.acq_ns }.stats()
+}
+#[cfg(feature = "az")]
+fn served_read(st: &State) -> Out<Sample> {
+    st.chip.read(st.acq_ns)
+}
+#[cfg(feature = "az")]
+fn served_stats(st: &State) -> Out<PowerStats> {
+    st.chip.power_stats()
+}
+
+/// A static the program's own threads take turns on, by its own rule.
+#[cfg(feature = "az")]
+struct Static<T>(core::cell::UnsafeCell<T>);
+// SAFETY: every user says which thread touches it.
+#[cfg(feature = "az")]
+unsafe impl<T> Sync for Static<T> {}
+#[cfg(feature = "az")]
+impl<T> Static<T> {
+    const fn new(v: T) -> Self {
+        Static(core::cell::UnsafeCell::new(v))
+    }
+    fn get(&self) -> *mut T {
+        self.0.get()
     }
 }
 

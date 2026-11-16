@@ -18,6 +18,7 @@ arch/riscv	170	47	0	3	0	91
 arch/x86_64	168	21	5	11	0	58
 crates/core/abi	3	2	0	0	0	17
 crates/core/actuation	0	0	0	0	1	0
+crates/core/azmod	0	0	0	0	1	0
 crates/core/azos-config	0	0	0	0	1	-
 crates/core/bytepipe	4	4	0	0	0	100
 crates/core/caps	5	0	1	0	0	44
@@ -56,7 +57,7 @@ crates/core/limits/robot	0	0	0	0	1	0
 crates/core/limits/storage	0	0	0	0	1	0
 crates/core/limits/sys	0	0	0	0	1	0
 crates/core/linux-abi	0	0	0	0	1	0
-crates/core/lx-loader	0	0	0	0	1	-
+crates/core/lx-loader	0	0	0	0	1	0
 crates/core/mm	324	50	13	0	0	82
 crates/core/ota	0	0	0	0	0	0
 crates/core/percpu	2	4	1	0	0	74
@@ -71,7 +72,7 @@ crates/core/sched-core	0	0	0	0	1	0
 crates/core/seclog	0	0	0	0	1	0
 crates/core/stdrt	49	1	5	0	0	-
 crates/core/sync	47	9	20	0	0	77
-crates/core/syscall	35	2	1	0	0	39
+crates/core/syscall	35	2	1	0	0	40
 crates/core/time	0	0	0	0	1	0
 crates/core/topology	4	0	1	0	0	1
 crates/core/trace	26	0	1	0	0	30
@@ -105,11 +106,12 @@ crates/drivers/gps	0	0	0	0	1	0
 crates/drivers/hwbus	0	0	0	0	1	0
 crates/drivers/imu	0	0	0	0	1	0
 crates/drivers/ina219	0	0	0	0	1	0
+crates/drivers/ina219/az	4	3	1	0	0	-
 crates/drivers/input	3	1	0	0	0	33
 crates/drivers/input/wire	3	2	2	0	0	80
 crates/drivers/iommu	0	0	0	0	1	0
 crates/drivers/kill-switch	0	0	0	0	1	0
-crates/drivers/kit	4	7	0	0	0	74
+crates/drivers/kit	10	8	0	0	0	67
 crates/drivers/lx/emul	18	12	0	6	0	-
 crates/drivers/net	24	4	5	0	0	62
 crates/drivers/nvme	0	0	0	0	1	0
@@ -143,6 +145,7 @@ tools/bench/linux_seccomp_launch	11	2	0	2	0	-
 tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-
 userspace/bench/latbench	3	0	0	0	0	-
 userspace/bench/vsbench	202	12	7	3	0	-
+userspace/drivers/ina_drv	14	0	1	0	0	-
 userspace/drivers/rng_drv	3	0	0	0	0	-
 userspace/drivers/rtc_drv	2	0	0	0	0	-
 userspace/lib/audit	1	0	0	0	0	-
@@ -199,4 +202,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	482
+@unsafe-share	480

@@ -118,6 +118,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_azmod"
+version = "0.1.0"
+dependencies = [
+ "azos_crypto",
+ "azos_drvkit",
+ "azos_lx_loader",
+]
+
+[[package]]
 name = "azos_baro"
 version = "0.1.0"
 dependencies = [
@@ -700,6 +709,7 @@ name = "azos_ina219"
 version = "0.1.0"
 dependencies = [
  "azos_devif",
+ "azos_drvkit",
 ]
 
 [[package]]
@@ -1305,6 +1315,7 @@ dependencies = [
  "azos_abi",
  "azos_arch",
  "azos_arch_api",
+ "azos_azmod",
  "azos_bytepipe",
  "azos_cam_ring",
  "azos_caps",

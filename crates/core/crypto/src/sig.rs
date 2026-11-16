@@ -228,6 +228,9 @@ pub enum RsigKind {
     Livepatch,
     /// An x86 microcode update; `fw_version` is unused (zero).
     Microcode,
+    /// A native driver module (`.az`, `Documentation/design/az-modules.md`);
+    /// `fw_version` is the module's rollback epoch.
+    Module,
 }
 
 impl RsigKind {
@@ -237,6 +240,7 @@ impl RsigKind {
             RsigKind::Kernel => b"azos-rsig-kern-1",
             RsigKind::Livepatch => b"azos-rsig-lpat-1",
             RsigKind::Microcode => b"azos-rsig-ucod-1",
+            RsigKind::Module => b"azos-rsig-amod-1",
         }
     }
 }

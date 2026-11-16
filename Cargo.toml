@@ -506,6 +506,8 @@ members = [
     "crates/drivers/pcspk",
     # The driver environment (register window, ports, ticks) and its host fakes.
     "crates/drivers/kit",
+    # Native driver modules (.az): the signed container and its ring-3 host.
+    "crates/core/azmod",
     # RFC 1350 TFTP client: the package installer's development package source
     # (userspace/services/pkgd) and the host suites build it by path.
     "crates/net/tftp",
@@ -685,6 +687,7 @@ azos_iommu  = { path = "crates/drivers/iommu" }
 azos_tpm    = { path = "crates/drivers/tpm" }
 azos_rtc    = { path = "crates/drivers/rtc" }
 azos_drvkit = { path = "crates/drivers/kit" }
+azos_azmod  = { path = "crates/core/azmod", default-features = false }
 azos_usb    = { path = "crates/drivers/usb" }
 azos_usb_hid = { path = "crates/drivers/usb-hid" }
 azos_usb_msc = { path = "crates/drivers/usb-msc" }

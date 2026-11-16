@@ -7817,6 +7817,78 @@ drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
     fi
 }
 
+# ── The INA219 as a native module (Kconfig DRV_INA219_PLACEMENT_MODULE) ───
+#
+# `drvaz_row` builds, in an output directory of its own (the image table and
+# the drivers disk depend on the placement), the configuration the gate's
+# kernel has plus AZ_MODULES, BOARD_IO and the module placement: INADRV.ELF as
+# the module host, INA219.AZ on the disk, the kernel with `az-modules`. Kinds:
+#   load     `[AZ] module verified`, `[inadrv] INA219.AZ loaded` and the
+#            ring-3 row's readings (`[DRV1] ina219 PASS 7400 mV 1500 mA`):
+#            the chip logic ran from the module.
+#   tamper   the same disk with the last byte of INA219.AZ flipped: the kernel
+#            refuses it (`[AZ] module verify REFUSED`), the host ends
+#            (`[inadrv] FAILED: INA219.AZ refused`) and no reading passes.
+drvaz_row() { # drvaz_row <label> <kind: load|tamper>
+    local label="$1" kind="$2"
+    printf "  %-26s" "${label}..."
+    local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
+    local sub="$AZOS_OUT/drvaz-$kind" log="$CI_LOG_DIR/${tag}.log" img="$CI_LOG_DIR/${tag}.img"
+    mkdir -p "$sub/build" "$CI_LOG_DIR"; rm -f "$log" "$img"
+    local cfg="$sub/build/drvaz.config"
+    cp "${KCONFIG_CONFIG:-$PRIMARY_CONFIG}" "$cfg"
+    printf 'CONFIG_AZ_MODULES=y\nCONFIG_BOARD_IO=y\nCONFIG_DRV_INA219_PLACEMENT_MODULE=y\n' >>"$cfg"
+    if ! (KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1 \
+          && grep -qs '^CONFIG_DRV_INA219_PLACEMENT_MODULE=y' "$cfg" \
+          && AZOS_OUT="$sub" KCONFIG_CONFIG="$cfg" make "$sub/build/disk-drv.img" "$sub/build/image_hashes.rs" >/dev/null 2>&1 \
+          && AZOS_OUT="$sub" KCONFIG_CONFIG="$cfg" "$CARGO" build --release --select "qemu,ring3-drv-smoke,az-modules" >/dev/null 2>&1); then
+        bad; echo "      the module placement did not build (config, disk, image table or kernel)"; return
+    fi
+    cp "$sub/build/disk-drv.img" "$img"
+    if [ "$kind" = tamper ]; then
+        mcopy -o -i "$img" ::INA219.AZ "$sub/build/INA219.AZ.orig" \
+            && python3 -c 'import sys; b=bytearray(open(sys.argv[1],"rb").read()); b[-1]^=1; open(sys.argv[2],"wb").write(b)' \
+                 "$sub/build/INA219.AZ.orig" "$sub/build/INA219.AZ.bad" \
+            && mcopy -o -i "$img" "$sub/build/INA219.AZ.bad" ::INA219.AZ \
+            || { bad; echo "      could not tamper INA219.AZ on the disk"; return; }
+    fi
+    par_ready
+    "$QEMU" -machine virt -nographic -bios default -kernel "$sub/target/riscv64imac-unknown-none-elf/release/kernel" -smp 4 \
+        -global virtio-mmio.force-legacy=false \
+        -drive file="$img",if=none,format=raw,id=hd0 \
+        -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
+    local pid=$! i=0 until="DRV1\] ina219 (PASS|FAIL)|\[inadrv\] FAILED"
+    while [ "$i" -lt 480 ]; do
+        grep -aqE "$until" "$log" 2>/dev/null && break
+        grep -aqiE "panic|\[FATAL\]" "$log" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        i=$((i + 1)); sleep 0.5
+    done
+    sleep 1
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    rm -f "$img"
+    local why=""
+    grep -aqiE "panic|\[FATAL\]" "$log" && why="kernel panic or fatal exception"
+    case "$kind" in
+        load)
+            grep -aqF "[AZ] module verified" "$log" || why="no '[AZ] module verified'"
+            grep -aqF "[inadrv] INA219.AZ loaded" "$log" || why="no '[inadrv] INA219.AZ loaded'"
+            grep -aqE "\[DRV1\] ina219 PASS 7400 mV 1500 mA" "$log" || why="no '[DRV1] ina219 PASS 7400 mV 1500 mA'"
+            ;;
+        tamper)
+            grep -aqF "[AZ] module verify REFUSED" "$log" || why="the kernel did not refuse the tampered module"
+            grep -aqF "[inadrv] FAILED: INA219.AZ refused" "$log" || why="the host did not end on the refusal"
+            grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with a tampered module"
+            ;;
+    esac
+    if [ -z "$why" ]; then ok; rm -f "$log"
+    else
+        bad; echo "      $why"
+        grep -aE "\[AZ\]|\[inadrv\]|\[DRV1\] ina219" "$log" | tr -d '\r' | sed -n '1,8p' | sed 's|^|        |'
+        echo "      log kept: $log"
+    fi
+}
+
 par "aarch64 INA219 placed in kernel" drvplace_row "aarch64 INA219 placed in kernel" arm "qemu,ring3-drv-smoke,ina219-kernel" ina-kernel
 a64_kbuild "qemu" || true
 par "aarch64 INA219 wrong-value canary" drvplace_row "aarch64 INA219 wrong-value canary" arm "qemu,ring3-drv-smoke" ina-wrong
@@ -13000,13 +13072,14 @@ HOST_SUITES="flight-sim regression-tests ota-tests sched-policy-tests scsi-tests
          usb-tests usb-hid-tests relibc-azos-tests rpc-tests tpm-tests soc-tests compmgr-tests compose-tests compositor-tests cfi-tests zenohd-tests tls-tests ptpd-tests quic-tests mcpd-tests sshd-tests ethercat-tests infsrv-tests usb-cdc-tests usb-uvc-tests srv-tests ext4-tests"
 # The same hole, one suite at a time: percpu-tests and four suites
 # from b6d74c00 were never in the list above. Every tracked suite is now either
-# in it or run by a row of its own (lx-loader-tests, below, needs its modules).
+# in it or run by a row of its own (lx-loader-tests and azmod-tests, below,
+# need their modules).
 # micro-tests read the micro kernel's Kconfig ($AZOS_OUT/build/micro.config).
 make -s micro-config >/dev/null 2>&1
 printf "  %-26s" "host suites: all listed..."
 hs_missing=""
 for c in $(cd "$REPO_ROOT" && git ls-files 'tests/host/*/Cargo.toml' | sed -n 's|^tests/host/\([^/]*\)/Cargo.toml$|\1|p'); do
-    case " $(echo $HOST_SUITES) lx-loader-tests " in *" $c "*) ;; *) hs_missing="$hs_missing $c" ;; esac
+    case " $(echo $HOST_SUITES) lx-loader-tests azmod-tests " in *" $c "*) ;; *) hs_missing="$hs_missing $c" ;; esac
 done
 if [ -z "$hs_missing" ]; then ok; else bad; echo "      not run by the gate:$hs_missing"; fi
 for c in $HOST_SUITES; do
@@ -17720,6 +17793,36 @@ elif make lx-modules >/dev/null 2>&1; then
 else
     printf "  %-26s" "lx-loader-tests..."; bad; echo "      make lx-modules failed (LX_CC=${LX_CC:-clang})"
 fi
+# ── Native driver modules (.az, Documentation/design/az-modules.md) ──
+#
+# * `azmod-tests`: the signed INA219.AZ of each ISA (`make az MOD=ina219`)
+#   loaded, unloaded and replaced through a fake host, every refusal (unsigned,
+#   tampered, another signature kind, an import outside the kit's table, a
+#   newer kit major or minor, a placement the note forbids, a grant the host
+#   lacks), and the module's code run on the host next to the linked-in chip.
+#   One canary per lifecycle and admission rule and one for the kernel's
+#   signature check, each failing its test alone.
+# * `seccomp-tests (az-modules)`: with Kconfig AZ_MODULES only the module hosts
+#   (LXSRV.ELF, INADRV.ELF) list the module calls; without it LXSRV.ELF alone
+#   (the suite's default run).
+if ! ci_wants "azmod-tests"; then
+    ci_skip_rows "azmod-tests"
+elif make az MOD=ina219 >/dev/null 2>&1; then
+    test_host "azmod-tests" "${REPO_ROOT}/tests/host/azmod-tests"
+    host_canary_row "az: signature unchecked canary (host)" azmod-tests signature-unchecked-canary \
+        a_tampered_module_is_refused
+    host_canary_row "az: unload keeps data canary (host)" azmod-tests unload-keeps-data-canary \
+        unload_frees_every_region
+    host_canary_row "az: replace unloads first canary (host)" azmod-tests replace-unloads-first-canary \
+        a_bad_replace_keeps_old
+    host_canary_row "az: import outside the kit canary (host)" azmod-tests import-any-canary \
+        an_unknown_import_is_refused
+    host_canary_row "az: kit major ignored canary (host)" azmod-tests kit-major-ignored-canary \
+        newer_kit_major_is_refused
+else
+    printf "  %-26s" "azmod-tests..."; bad; echo "      make az MOD=ina219 failed"
+fi
+host_job host_features_row "seccomp-tests (az-modules)" seccomp-tests az-modules
 lx_lint_row() { # <label> <args>
     local label="$1" args="$2" out
     printf "  %-26s" "${label}..."
@@ -27796,6 +27899,10 @@ PYEOF
     par_row drvplace_row "drivers: restart = no" rv "qemu,restart-smoke" restart
     par_row drvplace_row "drivers: restart key canary" rv "qemu,restart-canary" restart-canary
     par_row drvplace_row "drivers: buzzer placed in kernel" rv "qemu,ring3-drv-smoke,buzzer-kernel" buzz-kernel
+    # The INA219 as the signed module INA219.AZ in its ring-3 host, and the
+    # kernel's refusal of a tampered one (`drvaz_row`, beside the aarch64 rows).
+    par_row drvaz_row "drivers: INA219 as a .az module" load
+    par_row drvaz_row "drivers: tampered INA219.AZ refused" tamper
 
     # ── Seccomp image binding ───────────────────────────────────────────
     #

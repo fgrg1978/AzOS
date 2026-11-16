@@ -565,12 +565,18 @@ def image_trust_violation(cfg: dict[str, str]) -> Optional[str]:
 
 
 def placement_violations(cfg: dict[str, str]) -> list[str]:
-    """The `CONFIG_DRV_<NAME>_PLACEMENT_RING3=y` lines naming a driver that a
+    """The `CONFIG_DRV_<NAME>_PLACEMENT_RING3=y` and `..._PLACEMENT_MODULE=y`
+    lines (a ring-3 host, linked or loading a `.az`) naming a driver that a
     safety decision reads."""
     safe = safety_read_drivers()
-    return [k for k, v in cfg.items()
-            if v == "y" and k.startswith("CONFIG_DRV_") and k.endswith("_PLACEMENT_RING3")
-            and k[len("CONFIG_DRV_"):-len("_PLACEMENT_RING3")] in safe]
+    out = []
+    for k, v in cfg.items():
+        if v != "y" or not k.startswith("CONFIG_DRV_"):
+            continue
+        for tail in ("_PLACEMENT_RING3", "_PLACEMENT_MODULE"):
+            if k.endswith(tail) and k[len("CONFIG_DRV_"):-len(tail)] in safe:
+                out.append(k)
+    return out
 
 
 KERNEL_CARGO_TOML = os.path.join(REPO_ROOT, "kernel", "Cargo.toml")

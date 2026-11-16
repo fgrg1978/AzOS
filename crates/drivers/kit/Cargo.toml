@@ -6,10 +6,12 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = """
 The driver environment: the register window (`Mmio`), the x86 port space
-(`PortIo`), the time a driver waits by (`Ticks`), its interrupt (`Irq`), the
-memory its device reaches (`Dma`) and its PCI function (`PciConfig`), as the
-traits a driver is written over, with the kernel and ring-3 window over `azos_arch_api::mmio`
-(feature `window`) and the fakes the host tests drive a driver through
+(`PortIo`), an I2C device (`I2cDev`), the time a driver waits by (`Ticks`),
+its interrupt (`Irq`), the memory its device reaches (`Dma`) and its PCI
+function (`PciConfig`), as the traits a driver is written over, with the
+kernel and ring-3 window over `azos_arch_api::mmio` (feature `window`), the
+import surface of a native driver module (`az`) and its ring-3 backend
+(feature `az-module`), and the fakes the host tests drive a driver through
 (feature `fake`).
 """
 
@@ -29,6 +31,9 @@ ring3 = []
 # snoop the CPU's caches.
 ring3-masked-reported-canary = []
 ring3-noncoherent-canary = []
+# The ring-3 backend a native module (`.az`) is built with: the traits over
+# the kit's imported functions (`module.rs`). Never in a kernel build.
+az-module = []
 
 [dependencies]
 # Path, not `workspace = true`: userspace/drivers/buzz_drv builds standalone.

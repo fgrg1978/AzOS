@@ -58,3 +58,5 @@ kmem-default-off-canary = []
 # The real futex_table.rs is pulled in by `#[path]`: its canary must be a known
 # feature here (ipc-tests runs it).
 futex-look-unlocked-canary = []
+# Pulled in by #[path] from crates/core/caps/src/seccomp.rs.
+az-modules = []

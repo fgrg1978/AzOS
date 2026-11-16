@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! INA219 current/voltage monitor: the chip logic, for either placement.
 //!
-//! No syscalls and no statics: the bus is a trait and the time is an
-//! argument. The ring-3 host (`userspace/drivers/ina_drv`) implements [`Bus`]
+//! No syscalls and no statics: the bus is the kit's I2C device trait and the
+//! time is an argument. The ring-3 host (`userspace/drivers/ina_drv`) implements [`Bus`]
 //! over the `i2c` endpoint; the in-kernel host (`crates/drivers/sensor/src/ina219/`)
 //! over `azos_drv_bus::i2c` directly.
 //! `tests/host/drivers-tests` drives it with a fake bus. Each host owns the
@@ -13,10 +13,8 @@
 //! (0x01), bus voltage (0x02), power (0x03), current (0x04), calibration
 //! (0x05). All 16-bit big-endian.
 
-/// Default I2C address.
-pub const INA219_ADDR: u8 = 0x40;
-/// I2C bus the monitor sits on (shared with the ADS1115).
-pub const INA219_BUS: u8 = 1;
+pub use crate::board::{INA219_ADDR, INA219_BUS, INA219_POLL_HZ, POWER_DATA_SIZE};
+
 
 const REG_CONFIG: u8 = 0x00;
 const REG_BUS_VOLTAGE: u8 = 0x02;
@@ -32,10 +30,6 @@ const CALIBRATION: u16 = 4096;
 pub const VOLTAGE_SAG_THRESHOLD_MV: u16 = 500;
 /// Battery nominal capacity (mAh), 2S3P.
 pub const BATTERY_NOMINAL_MAH: u32 = 3600;
-/// Rate the driver loop samples the chip at. The mAh integration does not
-/// assume it: each sample is weighted by the time the driver's clock measured
-/// since the previous one ([`Ina219::poll`]).
-pub const INA219_POLL_HZ: u32 = 10;
 
 /// Microseconds in an hour: mA x us to mAh.
 const US_PER_HOUR: u64 = 3_600_000_000;
@@ -49,17 +43,11 @@ pub const FAILSAFE_LAND_PCT: u8 = 10;
 /// Kill level (%).
 pub const FAILSAFE_KILL_PCT: u8 = 5;
 
-/// Bytes [`Ina219::read_power`] writes: voltage_mv u16, current_ma u16,
-/// mah_used u32, capacity_pct u8, sag u8, failsafe u8, pad u8 (all LE).
-pub const POWER_DATA_SIZE: usize = 12;
 
-/// The two transfers the chip needs.
-pub trait Bus {
-    /// Write `data` (register address first). `true` when it was accepted.
-    fn write(&mut self, data: &[u8]) -> bool;
-    /// Read `buf.len()` bytes from `reg`. `true` only for a whole transfer.
-    fn read(&mut self, reg: u8, buf: &mut [u8]) -> bool;
-}
+/// The two transfers the chip needs: the kit's I2C device, which each
+/// placement implements (the kernel's bus, the ring-3 `i2c` endpoint, the
+/// `.az` module's kit imports).
+pub use azos_drvkit::I2cDev as Bus;
 
 /// One monitor's state. `Copy`: the in-kernel host publishes it whole, as
 /// a snapshot its readers copy (no lock held across a device access).
