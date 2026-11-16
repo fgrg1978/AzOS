@@ -824,6 +824,22 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ops: inv_ops![LOG_CONSOLE_WRITE, MEMOBJ_ACQUIRE, DOMAIN_MMIO_MAP],
         ifaces: NO_IFACES,
     },
+    // The ring-3 USB HID driver. Maps the region the kernel shares with it
+    // (`SYS_CAP_INFO` finds it, `MEMOBJ_ACQUIRE` reads its size, `SYS_MO_MAP`
+    // maps it), sleeps on the region's door word and wakes the kernel's
+    // (`SYS_FUTEX_WAIT`, `SYS_FUTEX_WAKE`), reads the clock the autorepeat and
+    // the setup timeouts run on (the vDSO's, `DOMAIN_UPTIME` where the kernel
+    // publishes none) and writes its start-up line. No device, no endpoint, no
+    // file, no spawn: the controller is the kernel's.
+    ImageProfile {
+        image: "HIDDRV.ELF",
+        syscalls: sys_nrs![
+            SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_MO_MAP, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
+        ],
+        audit: false,
+        ops: inv_ops![LOG_CONSOLE_WRITE, MEMOBJ_ACQUIRE, DOMAIN_UPTIME],
+        ifaces: &[],
+    },
     // The component manager. Reads its plan from its view region of the
     // introspection tree (`SYS_CAP_INFO` finds it and the console and domain
     // handles, `MEMOBJ_ACQUIRE` reads its size, `SYS_MO_MAP` maps it), starts the rows with `SYS_SPAWN_EX` (no request block, so no
@@ -1014,22 +1030,6 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         audit: false,
         ops: inv_ops![LOG_CONSOLE_WRITE, MEMOBJ_ACQUIRE, ENDPOINT_DERIVE, DOMAIN_UPTIME],
         ifaces: &[azos_devif::key::BLOCK],
-    },
-    // The ring-3 USB HID driver. Maps the region the kernel shares with it
-    // (`SYS_CAP_INFO` finds it, `MEMOBJ_ACQUIRE` reads its size, `SYS_MO_MAP`
-    // maps it), sleeps on the region's door word and wakes the kernel's
-    // (`SYS_FUTEX_WAIT`, `SYS_FUTEX_WAKE`), reads the clock the autorepeat and
-    // the setup timeouts run on (the vDSO's, `DOMAIN_UPTIME` where the kernel
-    // publishes none) and writes its start-up line. No device, no endpoint, no
-    // file, no spawn: the controller is the kernel's.
-    ImageProfile {
-        image: "HIDDRV.ELF",
-        syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_MO_MAP, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
-        ],
-        audit: false,
-        ops: inv_ops![LOG_CONSOLE_WRITE, MEMOBJ_ACQUIRE, DOMAIN_UPTIME],
-        ifaces: &[],
     },
     // The shell's power tool, the first privileged family with a
     // ring-3 form. The ONLY profile whose interfaces list `power`;
