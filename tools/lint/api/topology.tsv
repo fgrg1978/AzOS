@@ -250,7 +250,7 @@ crate::use paths::{CAPS_SIG_PATH, CAPS_TOML_PATH, SCHED_SIG_PATH, SCHED_TOML_PAT
 crate::use state::{get, init, init_with, is_ready, try_init_with, InitError, TryInitError}	
 crate::use types::{ CapSpec, Checkpoint, ClassSpec, DeviceSpec, Envelope, MaybeStr, PolicyKind, Preemption, PrincipalKind, RestartPolicy, SchedConfig, SignerSpec, PersonalityId, foreign_row_may_hold, PipelineSpec, TaskSpec, Topology, MAX_CAPS_TOTAL, MAX_CLASSES, MAX_DEVICE_ROWS, MAX_PIPELINES, MAX_SIGNERS, SIGNER_WARRANTS_TOTAL, MAX_TASKS, MAX_TASK_NAME_LEN, MAX_IMPORTS, IMPORTS_TOTAL, NAMES_ENDPOINT, ExportSpec, PeerSpec, EXPORTS_TOTAL, MAX_PEERS, PEER_NODES, PROXY_PREFIX, RPC_IMAGE, MAX_POLICIES, PolicyScope, PolicySpec, BuildId, LivepatchSpec, PatchIsa, MAX_LIVEPATCHES, DegradeSpec, MAX_DEGRADE_ROWS, ClockSpec, LeapEntry, LEAP_ENTRIES, PTP_DOMAIN_MAX, SwapSpec, VolumeFormat, VolumeSpec, LoginSpec, MAX_LOGINS, LOGIN_KEYS, MAX_SWAPS, MAX_VOLUMES, PARTITION_MAX, GuestSpec, MAX_GUESTS, GUEST_DEVICES, FirewallSpec, FwAction, FwDir, FwProto, IpAddr, IpPrefix, RouteSpec, MAX_FIREWALL_ROWS, MAX_ROUTES}	
 crate::use types::{ dev_name_ok, ActivitySpec, ActivityTrigger, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, LeaseFallback, LeaseRefusal, Axis, lease_fallback_ok, FieldbusKind, FieldbusSpec, GeofenceSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, NicSpec, NumaSpec, GEOFENCE_SOURCE_NAMES, RtcSpec, TsnSpec, UsbAuthorize, UsbSpec, UserSpec, USB_VOLUME_PATH, AUDIO_CHANNELS_MAX, AUDIO_RATE_HZ, GUEST_PASSTHROUGH, GUEST_STATIC_ALIGN, ISLAND_WAKE, MAX_ACTIVITIES, MAX_AUDIO, MAX_BOOT_STAGES, MAX_DISPLAYS, MAX_ENVELOPES, MAX_FIELDBUS, MAX_ISLANDS, MAX_KEYS, MAX_MODELS, MAX_NICS, MAX_NUMA, MAX_TSN, MAX_USB_RULES, MAX_USERS, NIC_MTU_DEFAULT, NIC_MTU_RANGE, NUMA_NODE_MAX, TSN_LINK_BUDGET_MAX, TSN_WINDOW_US_MAX}	
-crate::use verify::{verify_config_sig_v2, verify_signature, ConfigSigError, VerifyError, CONFIG_SIG_V2_LEN, SIDECAR_MAX, TRUSTED_PUBKEY}	
+crate::use verify::{verify_config_sig, verify_signature, ConfigSigError, VerifyError, CONFIG_SIG_LEN, SIDECAR_MAX, TRUSTED_PUBKEY}	
 deadline::const DL_CAP_PPM	const DL_CAP_PPM: u32 = if cfg!(feature = "rt-dl-cap-canary") { PPM } else { azos_limits::RT_DL_CAP_PCT as u32 * (PPM / 100) }
 deadline::const MAX_ADMISSION_CPUS	const MAX_ADMISSION_CPUS: usize = 64
 deadline::const MAX_PROFILED	const MAX_PROFILED: usize = 64
@@ -405,15 +405,14 @@ neverallow::struct Exception	struct Exception
 neverallow::struct NeverallowRefusal	struct NeverallowRefusal
 neverallow::struct Permit	struct Permit
 neverallow::struct Rule	struct Rule @opaque
-parser::const CAPS_FORMAT_MAX	const CAPS_FORMAT_MAX: u8 = 9
-parser::const CAPS_FORMAT_MINOR	const CAPS_FORMAT_MINOR: u16 = 1
+parser::const CAPS_FORMAT_MAX	const CAPS_FORMAT_MAX: u8 = 1
+parser::const CAPS_FORMAT_MINOR	const CAPS_FORMAT_MINOR: u16 = 0
 parser::const OPT_PREFIX	const OPT_PREFIX: &[u8] = b"opt_"
 parser::const SURFACE	const SURFACE: &str = "topology"
 parser::const VERSION_OF	const VERSION_OF: Version = Version::new(CAPS_FORMAT_MAX as u16, CAPS_FORMAT_MINOR)
 parser::enum ParseError	enum ParseError
 parser::enum ParseError/Admission(AdmissionError)	
 parser::enum ParseError/BadValue	
-parser::enum ParseError/FieldNeedsFormat	
 parser::enum ParseError/FormatTooNew(FormatError)	
 parser::enum ParseError/LeaseKeysOff	
 parser::enum ParseError/MissingEquals	
@@ -1137,21 +1136,22 @@ types::struct VolumeSpec	struct VolumeSpec<'a>
 types::use azos_abi::personality::PersonalityId	
 types::use azos_limits::{MAX_TASKS, MAX_CAPS_TOTAL}	
 verify::const CONFIG_SIG_DOMAIN	const CONFIG_SIG_DOMAIN: [u8; 16] = *b"AZOS-CFG-SIG-v02"
+verify::const CONFIG_SIG_LEN	const CONFIG_SIG_LEN: usize = 4 + 1 + 1 + 2 + crate::device_record::DEVICE_ID_LEN + 8 + SIG_LEN
 verify::const CONFIG_SIG_MAGIC	const CONFIG_SIG_MAGIC: [u8; 4] = *b"KCFG"
 verify::const CONFIG_SIG_MESSAGE_LEN	const CONFIG_SIG_MESSAGE_LEN: usize = 16 + crate::device_record::DEVICE_ID_LEN + 8 + 32
-verify::const CONFIG_SIG_V2_LEN	const CONFIG_SIG_V2_LEN: usize = 4 + 1 + 1 + 2 + crate::device_record::DEVICE_ID_LEN + 8 + SIG_LEN
-verify::const CONFIG_SIG_VERSION	const CONFIG_SIG_VERSION: u8 = 2
+verify::const CONFIG_SIG_MINOR	const CONFIG_SIG_MINOR: u8 = 0
+verify::const CONFIG_SIG_VERSION	const CONFIG_SIG_VERSION: u8 = 1
 verify::const SIDECAR_MAX	const SIDECAR_MAX: usize = DSIG_FILE_MAX
 verify::const TRUSTED_PUBKEY	const TRUSTED_PUBKEY: [u8; KEY_LEN] = key_array(generated_pubkey::TRUSTED_PUBKEY_BYTES)
 verify::enum ConfigSigError	enum ConfigSigError
 verify::enum ConfigSigError/BadFormat	
+verify::enum ConfigSigError/BareSignature	
 verify::enum ConfigSigError/InvalidSignature	
-verify::enum ConfigSigError/V1Format	
 verify::enum ConfigSigError/WrongDevice	
 verify::enum VerifyError	enum VerifyError
 verify::enum VerifyError/BadKeyLen	
 verify::enum VerifyError/BadSidecar	
 verify::enum VerifyError/InvalidSignature	
 verify::fn config_sig_message	fn config_sig_message(device_id: &[u8; crate::device_record::DEVICE_ID_LEN], counter: u64, ini: &[u8]) -> [u8; CONFIG_SIG_MESSAGE_LEN]
-verify::fn verify_config_sig_v2	fn verify_config_sig_v2(ini: &[u8], sidecar: &[u8], device_id: &[u8; crate::device_record::DEVICE_ID...#212829e1a2
+verify::fn verify_config_sig	fn verify_config_sig(ini: &[u8], sidecar: &[u8], device_id: &[u8; crate::device_record::DEVICE_ID_LE...#3929b8d65c
 verify::fn verify_signature	fn verify_signature(toml_bytes: &[u8], sidecar: &[u8], trusted_pubkey: &[u8]) -> Result<(), VerifyError>
