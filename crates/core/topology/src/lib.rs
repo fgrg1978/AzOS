@@ -57,6 +57,9 @@
 #![no_std]
 #![deny(missing_docs)]
 
+/// The contract's API level: bumped with a removed or changed public item (tools/lint/api_surface.py).
+pub const API_LEVEL: u16 = 1;
+
 pub mod apply;
 pub mod boot_admission;
 pub mod builder;

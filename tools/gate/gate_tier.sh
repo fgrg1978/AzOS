@@ -19,6 +19,9 @@
 #   tools/gate/gate_tier.sh lints  n0's lints alone, no build and no host suite: the
 #                           full gate's "n0 lints" row, so `make ci` runs the
 #                           same lints as `make check0`
+#   tools/gate/gate_tier.sh contracts  the contract tier: the API surface lint (tools/lint/api_surface.py)
+#                           and the contract tests of tests/host (abi, arch-api, devif, drv-api, hwbus, idl,
+#                           time, topology) and the suites that pin sched_core and drvkit, whatever the diff
 #
 # The diff is the working tree against GATE_BASE (default HEAD); see
 # tools/gate/rows_for_diff.py for how paths map to rows and suites.
@@ -35,8 +38,8 @@ qgrep() { local rc; grep "$@"; rc=$?; cat >/dev/null; return "$rc"; }
 cd "$(dirname "$0")/../.." || exit 2
 tier="${1:-}"
 base="${GATE_BASE:-HEAD}"
-case "$tier" in n0|n1|lints|compile) ;; *) echo "usage: tools/gate/gate_tier.sh n0|n1|lints|compile"; exit 2 ;; esac
-case "$tier" in n0|n1) [ -n "${BUILDQ_HELD:-}" ] || [ "${BUILDQ:-1}" = 0 ] || exec bash tools/dev/buildq bash "$PWD/tools/gate/gate_tier.sh" "$@" ;; esac
+case "$tier" in n0|n1|lints|compile|contracts) ;; *) echo "usage: tools/gate/gate_tier.sh n0|n1|lints|compile|contracts"; exit 2 ;; esac
+case "$tier" in n0|n1|contracts) [ -n "${BUILDQ_HELD:-}" ] || [ "${BUILDQ:-1}" = 0 ] || exec bash tools/dev/buildq bash "$PWD/tools/gate/gate_tier.sh" "$@" ;; esac
 lints=0; case "$tier" in n0|lints) lints=1 ;; esac
 compile_only=0; { [ "${COMPILE_ONLY:-0}" = 1 ] || [ "$tier" = compile ]; } && compile_only=1
 [ "$compile_only" = 1 ] && . tools/gate/validate_env.sh
@@ -69,6 +72,8 @@ if [ "$tier" = compile ]; then
     plan="$(python3 tools/gate/compile_plan.py --base "$base")" || exit 2
     cells="$(printf '%s\n' "$plan" | awk '$1 == "cell" { print ($3 == "generic") ? $2 : $2 ":" $3 }' | tr '\n' ' ')"
     suites="$(printf '%s\n' "$plan" | awk '$1 == "host" { print $2 }')"
+elif [ "$tier" = contracts ]; then
+    suites="$(for c in abi arch-api devif drv-api hwbus idl time topology sched-policy drivers; do echo tests/host/$c-tests; done)"
 elif [ "$tier" != lints ]; then
     suites="$(python3 tools/gate/rows_for_diff.py --base "$base" --host)" || exit 2
 fi
@@ -174,6 +179,9 @@ if [ "$tier" = n0 ]; then
 fi
 failfast
 
+
+# The public API of each contract crate against tools/lint/api/<crate>.tsv: a removed or changed item needs an API_LEVEL bump.
+{ [ "$lints" = 1 ] || [ "$tier" = contracts ]; } && { printf "  %-26s" "api surface lint..."; if out="$(python3 tools/lint/api_surface.py --self-test 2>&1 && python3 tools/lint/api_surface.py --base "$base" 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 
 # No host's install paths in the tree (tools/lint/host_paths_lint.py): canary, then the tree.
 if [ "$lints" = 1 ]; then

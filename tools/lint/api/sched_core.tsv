@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# sched_core: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
+# api_level 1
+crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::mod pi_attr	
+crate::mod rt_core	
+crate::mod sc	
+pi_attr::const QUIET_DL	const QUIET_DL: u32 = u32::MAX
+pi_attr::enum PiAttr	enum PiAttr
+pi_attr::enum PiAttr/Dl { deadline_ns: u64 }	
+pi_attr::enum PiAttr/Fair { prio: u8 }	
+pi_attr::enum PiAttr/Idle	
+pi_attr::enum PiAttr/Rt { prio: u8 }	
+pi_attr::enum PiAttr/Stop	
+pi_attr::fn PiAttr::max_urgent	fn max_urgent(self, o: PiAttr) -> PiAttr
+pi_attr::fn PiAttr::quiet_key	const fn quiet_key(self) -> u32
+pi_attr::fn quiet_le	const fn quiet_le(waiter: u32, owner: u32) -> bool
+pi_attr::impl impl Ord for PiAttr	
+pi_attr::impl impl PartialOrd for PiAttr	
+rt_core::const Band::NEW	const NEW: Self = Self { win_start: 0, used: 0, since: 0, exhausted: false }
+rt_core::const CallMeter::NONE	const NONE: CallMeter = CallMeter(0)
+rt_core::const Cbs::NONE	const NONE: Self = Self { q: 0, t: 0, d: 0, hard: false, budget: 0, deadline: 0, throttled: false, r...#5f803d95d6
+rt_core::const DL_CAP_PPM	const DL_CAP_PPM: u64 = if cfg!(feature = "rt-dl-cap-canary") { PPM } else { azos_limits::RT_DL_CAP_PCT as u64 * (PPM / 100) }
+rt_core::enum Refusal	enum Refusal
+rt_core::enum Refusal/BandCap	
+rt_core::enum Refusal/Busy	
+rt_core::enum Refusal/ClassOff	
+rt_core::enum Refusal/CoreClass	
+rt_core::enum Refusal/Envelope	
+rt_core::enum Refusal/Levels	
+rt_core::enum Refusal/Malformed	
+rt_core::enum Refusal/NoRoom	
+rt_core::enum StopPick	enum StopPick
+rt_core::enum StopPick/Keep	
+rt_core::enum StopPick/Pass	
+rt_core::enum StopPick/Take	
+rt_core::field Ask.band	bool
+rt_core::field Ask.deadline_us	u64
+rt_core::field Ask.period_us	u64
+rt_core::field Ask.runtime_us	u64
+rt_core::field Band.exhausted	bool
+rt_core::field Band.since	u64
+rt_core::field Band.used	u64
+rt_core::field Band.win_start	u64
+rt_core::field CallMeter.0	u64
+rt_core::field Cbs.band	bool
+rt_core::field Cbs.budget	u64
+rt_core::field Cbs.cpu	u8
+rt_core::field Cbs.d	u64
+rt_core::field Cbs.deadline	u64
+rt_core::field Cbs.density_ppm	u32
+rt_core::field Cbs.hard	bool
+rt_core::field Cbs.level	u32
+rt_core::field Cbs.overruns	u32
+rt_core::field Cbs.q	u64
+rt_core::field Cbs.release_due	bool
+rt_core::field Cbs.t	u64
+rt_core::field Cbs.throttled	bool
+rt_core::field HartLoad.band_ppm	u32
+rt_core::field HartLoad.total_ppm	u32
+rt_core::fn Band::charge	fn charge(&mut self, now: u64, window: u64, cap: u64)
+rt_core::fn Band::exhaust_at	fn exhaust_at(&self, now: u64, cap: u64) -> u64
+rt_core::fn Band::roll	fn roll(&mut self, now: u64, window: u64) -> bool
+rt_core::fn Band::start	fn start(&mut self, now: u64)
+rt_core::fn Band::stop	fn stop(&mut self, now: u64, window: u64, cap: u64)
+rt_core::fn Band::window_end	fn window_end(&self, window: u64) -> u64
+rt_core::fn CallMeter::charge	const fn charge(self, key: u64, elapsed: u64) -> CallMeter
+rt_core::fn CallMeter::spent	const fn spent(self, key: u64) -> u64
+rt_core::fn Cbs::active	const fn active(&self) -> bool
+rt_core::fn Cbs::charge	fn charge(&mut self, ran: u64) -> bool
+rt_core::fn Cbs::charge_running	fn charge_running(&mut self, ran: u64, now: u64) -> (bool, bool)
+rt_core::fn Cbs::eligible	const fn eligible(&self) -> bool
+rt_core::fn Cbs::exhaust	fn exhaust(&mut self, now: u64)
+rt_core::fn Cbs::new	const fn new(q: u64, t: u64, d: u64, hard: bool, cpu: u8, density_ppm: u32) -> Self
+rt_core::fn Cbs::release	fn release(&mut self, now: u64) -> bool
+rt_core::fn Cbs::release_at_rate	fn release_at_rate(&mut self, now: u64, span: u64) -> bool
+rt_core::fn Cbs::replenish_if_due	fn replenish_if_due(&mut self, now: u64) -> bool
+rt_core::fn Refusal::code	const fn code(self) -> u8
+rt_core::fn Refusal::name	const fn name(self) -> &'static str
+rt_core::fn Refusal::status	const fn status(self) -> azos_abi::error::Status
+rt_core::fn band_cap_ticks	const fn band_cap_ticks(window: u64, pct: u32) -> u64
+rt_core::fn band_charged	const fn band_charged(prio: u32, threshold: u32, exempt: bool) -> bool
+rt_core::fn band_throttled	const fn band_throttled(prio: u32, threshold: u32, exempt: bool, skip_band: bool) -> bool
+rt_core::fn call_over	const fn call_over(m: CallMeter, key: u64, limit: u64) -> bool
+rt_core::fn density_ppm	fn density_ppm(q: u64, t: u64, d: u64) -> Result<u32, Refusal>
+rt_core::fn dl_rank	const fn dl_rank(classes: bool, level: u32) -> u32
+rt_core::fn edf_before	const fn edf_before(prio_a: u32, deadline_a: u64, prio_b: u32, deadline_b: u64) -> bool
+rt_core::fn exempt_first	const fn exempt_first(classes: bool, level: u32, best_rank: Option<u32>) -> bool
+rt_core::fn first_fit	fn first_fit(loads: &[HartLoad], mask: u64, density: u32, band: bool, band_limit_ppm: u32) -> Result<usize, Refusal>
+rt_core::fn first_fit_by	fn first_fit_by(loads: &[HartLoad], mask: u64, density: u32, band: bool, band_limit_ppm: u32, levels...#4ae131cdec
+rt_core::fn fits	fn fits(load: HartLoad, density: u32, band: bool, band_limit_ppm: u32) -> Result<(), Refusal>
+rt_core::fn fits_cap	fn fits_cap(load: HartLoad, density: u32, band: bool, band_limit_ppm: u32, cap_ppm: u64) -> Result<(), Refusal>
+rt_core::fn headroom	fn headroom(load: HartLoad, band: bool, band_limit_ppm: u32) -> u32
+rt_core::fn headroom_cap	fn headroom_cap(load: HartLoad, band: bool, band_limit_ppm: u32, cap_ppm: u64) -> u32
+rt_core::fn ppm_of_us	fn ppm_of_us(ppm: u32, window_us: u64) -> u64
+rt_core::fn proxy_chain	fn proxy_chain(holder: usize, depth: usize, blocked: impl Fn(usize) -> bool, server_of: impl Fn(usiz...#19ce58aafc
+rt_core::fn proxy_run_bound	const fn proxy_run_bound(res_left: u64, m: CallMeter, key: u64, limit: u64) -> u64
+rt_core::fn refusal_numbers	fn refusal_numbers(why: Refusal, ask: Ask, loads: &[HartLoad], mask: u64, band_limit_ppm: u32) -> [u64; 3]
+rt_core::fn single_class	fn single_class(explicit: bool, mask: u64, class_of: impl Fn(usize) -> u8) -> Result<(), Refusal>
+rt_core::fn stop_pick	const fn stop_pick(running: Option<u32>, queued: Option<u32>) -> StopPick
+rt_core::fn stop_preempts	const fn stop_preempts(cur_exempt: bool, queued_exempt: bool) -> bool
+rt_core::fn us_to_ticks	fn us_to_ticks(us: u64, freq: u64) -> u64
+rt_core::struct Ask	struct Ask
+rt_core::struct Band	struct Band
+rt_core::struct CallMeter	struct CallMeter
+rt_core::struct Cbs	struct Cbs
+rt_core::struct HartLoad	struct HartLoad
+rt_core::use azos_abi::rt_levels::PPM	
+rt_core::use azos_abi::rt_levels::{levels_check, Booked, LevelOrder}	
+sc::const Class::COUNT	const COUNT: usize = 5
+sc::const Class::PRECEDENCE	const PRECEDENCE: [Class; Class::COUNT] = [Class::Stop, Class::Dl, Class::Rt, Class::Fair, Class::Idle]
+sc::const NO_CPU	const NO_CPU: u16 = u16::MAX
+sc::const QOS_LEVELS	const QOS_LEVELS: usize = QOS_MAX as usize + 1
+sc::const QOS_MAX	const QOS_MAX: u32 = QOS_BACKGROUND
+sc::const SC_FLAG_TIMER_SLACK	const SC_FLAG_TIMER_SLACK: u8 = 1
+sc::const SC_SIZE	#[cfg(target_pointer_width = "64")] const SC_SIZE: usize = 64
+sc::const SC_SIZE#2	#[cfg(target_pointer_width = "32")] const SC_SIZE: usize = 40
+sc::enum Class	#[repr(u8)] enum Class
+sc::enum Class/Dl = 1	
+sc::enum Class/Fair = 3	
+sc::enum Class/Idle = 4	
+sc::enum Class/Rt = 2	
+sc::enum Class/Stop = 0	
+sc::enum Criticality	#[repr(u8)] enum Criticality
+sc::enum Criticality/Hi = 1	
+sc::enum Criticality/Lo = 0	
+sc::enum SlackMode	enum SlackMode
+sc::enum SlackMode/All	
+sc::enum SlackMode/Off	
+sc::enum SlackMode/Rows	
+sc::enum Step	enum Step
+sc::enum Step/Keep	
+sc::enum Step/Pass	
+sc::enum Step/Run { idx: usize, force: bool }	
+sc::field SchedContext.blocked_on	AtomicUsize
+sc::field SchedContext.budget_us	AtomicUsize
+sc::field SchedContext.c_hi_us	AtomicUsize
+sc::field SchedContext.c_lo_us	AtomicUsize
+sc::field SchedContext.class	AtomicU8
+sc::field SchedContext.cluster	AtomicU8
+sc::field SchedContext.criticality	AtomicU8
+sc::field SchedContext.deadline_us	AtomicUsize
+sc::field SchedContext.flags	AtomicU8
+sc::field SchedContext.irq	AtomicU16
+sc::field SchedContext.on_cpu	AtomicU16
+sc::field SchedContext.period_us	AtomicUsize
+sc::field SchedContext.prio_or_weight	AtomicU32
+sc::field SchedContext.qos_id	AtomicU32
+sc::fn Class::from_name	fn from_name(name: &[u8]) -> Option<Class>
+sc::fn Class::from_raw	const fn from_raw(raw: u8) -> Option<Class>
+sc::fn Class::name	const fn name(self) -> &'static str
+sc::fn Class::preempts	const fn preempts(self, other: Class) -> bool
+sc::fn Class::rank	const fn rank(self) -> u8
+sc::fn SchedContext::budget_us	fn budget_us(&self) -> u64
+sc::fn SchedContext::call_budget_us	fn call_budget_us(&self) -> u64
+sc::fn SchedContext::class	fn class(&self) -> Class
+sc::fn SchedContext::deadline_us	fn deadline_us(&self) -> u64
+sc::fn SchedContext::irq_attach	fn irq_attach(&self) -> bool
+sc::fn SchedContext::irq_detach	fn irq_detach(&self)
+sc::fn SchedContext::irq_lines	fn irq_lines(&self) -> u16
+sc::fn SchedContext::new	const fn new(class: Class) -> Self
+sc::fn SchedContext::period_us	fn period_us(&self) -> u64
+sc::fn SchedContext::qos	fn qos(&self) -> u32
+sc::fn SchedContext::set_call_budget	fn set_call_budget(&self, call_budget_us: u64)
+sc::fn SchedContext::set_class	fn set_class(&self, class: Class, prio: u32)
+sc::fn SchedContext::set_qos	fn set_qos(&self, qos: u32) -> bool
+sc::fn SchedContext::set_timer_slack_row	fn set_timer_slack_row(&self, on: bool)
+sc::fn SchedContext::set_times	fn set_times(&self, budget_us: u64, period_us: u64, deadline_us: u64)
+sc::fn SchedContext::timer_slack_row	fn timer_slack_row(&self) -> bool
+sc::fn classify	const fn classify(prio: u32, reserved: bool, stop: bool, rt_threshold: u32, idle_prio: u32) -> Class
+sc::fn timer_slack_us	const fn timer_slack_us(class: Class, qos: u32, row_opt_in: bool, mode: SlackMode, tiers_us: &[u32; QOS_LEVELS]) -> u32
+sc::fn walk	fn walk<C: WalkCtx, S: ClassSet<C>>(ctx: &mut C) -> Step
+sc::impl impl<C: WalkCtx, A: ClassStep<C>, R: ClassSet<C>> ClassSet<C> for (A, R)	
+sc::impl impl<C> ClassSet<C> for ()	
+sc::struct SchedContext	#[repr(C)] struct SchedContext
+sc::trait ClassSet	trait ClassSet<C>
+sc::trait ClassSet/fn walk_fwd	fn walk_fwd(ctx: &mut C) -> Step @req
+sc::trait ClassSet/fn walk_rev	fn walk_rev(ctx: &mut C) -> Step @req
+sc::trait ClassStep	trait ClassStep<C>
+sc::trait ClassStep/const CLASS	const CLASS: Class @req
+sc::trait ClassStep/const ON	const ON: bool = true @dflt
+sc::trait ClassStep/fn pick_next	fn pick_next(ctx: &mut C) -> Step @req
+sc::trait WalkCtx	trait WalkCtx
+sc::trait WalkCtx/fn inverted	fn inverted(&self) -> bool @dflt
+sc::trait WalkCtx/fn prev_class	fn prev_class(&self) -> Option<Class> @req
+sc::use azos_abi::syscall_nr::{QOS_BACKGROUND, QOS_DEFAULT, QOS_LATENCY, QOS_THROUGHPUT}	

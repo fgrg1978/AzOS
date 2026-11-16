@@ -7,6 +7,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub const API_LEVEL: u16 = 1;
+
 /// The scheduling context and the dispatch classes.
 pub mod sc;
 /// EDF + CBS and the real-time band arithmetic.

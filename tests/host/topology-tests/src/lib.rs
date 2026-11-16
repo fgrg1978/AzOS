@@ -8141,3 +8141,11 @@ mod auditor_tests {
         assert!(neverallow::check(&t, &SERVER).is_ok());
     }
 }
+
+// The contract levels this suite was reviewed against (tools/lint/api_surface.py).
+const _: () = assert!(azos_arch_api::API_LEVEL == 1);
+const _: () = assert!(azos_drv_api::API_LEVEL == 1);
+const _: () = assert!(azos_devif::API_LEVEL == 1);
+const _: () = assert!(azos_hwbus::API_LEVEL == 1);
+const _: () = assert!(azos_idl::API_LEVEL == 1);
+const _: () = assert!(azos_topology::API_LEVEL == 1);

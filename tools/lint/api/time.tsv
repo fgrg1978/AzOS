@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# time: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
+# api_level 1
+crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::const IDLE_POLL_US	const IDLE_POLL_US: u64 = 100_000
+crate::const SOURCE	const SOURCE: ArchTime = ArchTime
+crate::const TIMER_FREQ	const TIMER_FREQ: u64 = azos_limits::TIMER_FREQ as u64
+crate::fn arm_if_earlier	fn arm_if_earlier(deadline: u64) -> bool
+crate::fn calibrated	fn calibrated() -> bool
+crate::fn canary_record_16	fn canary_record_16()
+crate::fn console_stranded	fn console_stranded() -> bool
+crate::fn counter_freq	fn counter_freq() -> u64
+crate::fn deadline_after_ms	fn deadline_after_ms(ms: u64) -> u64
+crate::fn deadline_after_ns	fn deadline_after_ns(ns: u64) -> u64
+crate::fn freq	fn freq() -> u64
+crate::fn idle_keepalive_us	fn idle_keepalive_us() -> Option<u64>
+crate::fn now	fn now() -> u64
+crate::fn now_ms	fn now_ms() -> u64
+crate::fn program_at	fn program_at(_hart: u32, next: u64)
+crate::fn programmed	fn programmed() -> u64
+crate::fn sched_hz_get	fn sched_hz_get() -> u64
+crate::fn sched_hz_set	fn sched_hz_set(hz: u64)
+crate::fn set_console_stranded	fn set_console_stranded(stranded: bool)
+crate::fn set_idle_poll_hook	fn set_idle_poll_hook(f: fn() -> bool)
+crate::fn set_next_tick	fn set_next_tick(_hart: u32)
+crate::fn set_next_tick_smart	fn set_next_tick_smart(_hart: u32, nearest_deadline: Option<u64>)
+crate::fn set_next_tick_tickless	fn set_next_tick_tickless(hart: u32, nearest_deadline: Option<u64>, hart_idle: bool) -> u64
+crate::fn set_tick_stop_hook	fn set_tick_stop_hook(f: fn() -> bool)
+crate::fn set_watchdog_armed_ms	fn set_watchdog_armed_ms(ms: u32)
+crate::fn tick_restart	fn tick_restart()
+crate::fn tick_stopped	fn tick_stopped() -> bool
+crate::fn vdso_ns	const fn vdso_ns(ticks: u64) -> u64
+crate::fn watchdog_armed_ms	fn watchdog_armed_ms() -> u32
+crate::impl impl TimeSource for ArchTime	
+crate::impl impl azos_drvkit::Ticks for Timebase	
+crate::mod nohz	
+crate::mod source	
+crate::mod timer_arm	
+crate::struct ArchTime	struct ArchTime
+crate::struct Timebase	struct Timebase
+crate::use source::TimeSource	
+nohz::const LONE_TICKS_TO_STOP	const LONE_TICKS_TO_STOP: u8 = 2
+nohz::field Cpu.isolated	bool
+nohz::field Cpu.other_ready	bool
+nohz::field Cpu.running_rt	bool
+nohz::field Cpu.wake_pending	bool
+nohz::field Seen.ticks	u8
+nohz::field Seen.tid	u32
+nohz::fn in_mask	const fn in_mask(mask: u64, cpu: usize) -> bool
+nohz::fn lone_rt	const fn lone_rt(c: Cpu) -> bool
+nohz::fn observe	const fn observe(prev: Seen, tid: u32, lone: bool) -> (Seen, bool)
+nohz::fn others_ready	const fn others_ready(ready_bitmap: u32, idle_prio: u32) -> bool
+nohz::fn pack	const fn pack(s: Seen) -> u64
+nohz::fn running_rt	const fn running_rt(running: bool, prio: u32, rt_threshold: u32) -> bool
+nohz::fn stop_bound	const fn stop_bound(residual: u64, keepalive: Option<u64>, poll: Option<u64>) -> u64
+nohz::fn unpack	const fn unpack(w: u64) -> Seen
+nohz::struct Cpu	struct Cpu
+nohz::struct Seen	struct Seen
+source::fn deadline_after_ms	fn deadline_after_ms<S: TimeSource>(s: &S, ms: u64) -> u64
+source::fn deadline_after_ns	fn deadline_after_ns<S: TimeSource>(s: &S, ns: u64) -> u64
+source::fn now_ms	fn now_ms<S: TimeSource>(s: &S) -> u64
+source::fn reached	fn reached<S: TimeSource>(s: &S, deadline: u64) -> bool
+source::trait TimeSource	trait TimeSource
+source::trait TimeSource/fn arm	fn arm(&self, deadline_ticks: u64) @req
+source::trait TimeSource/fn hz	fn hz(&self) -> u64 @req
+source::trait TimeSource/fn now_ticks	fn now_ticks(&self) -> u64 @req
+timer_arm::const KEEPALIVES_PER_TIMEOUT	const KEEPALIVES_PER_TIMEOUT: u64 = 4
+timer_arm::const NOT_ARMED	const NOT_ARMED: u64 = 0
+timer_arm::enum Cap	enum Cap
+timer_arm::enum Cap/Busy	
+timer_arm::enum Cap/IdleCeiling	
+timer_arm::enum Cap/IdleKeepalive	
+timer_arm::fn earlier_than_programmed	fn earlier_than_programmed(programmed: u64, deadline: u64) -> bool
+timer_arm::fn keepalive_us	const fn keepalive_us(timeout_ms: u32) -> Option<u64>
+timer_arm::fn next_event	fn next_event(now: u64, nearest: Option<u64>, cap: Cap, period: u64, keepalive: u64, ceiling: u64) -> u64

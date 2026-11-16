@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# drv_api: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
+# api_level 1
+block::const HW_TAGS_MAX	const HW_TAGS_MAX: usize = 32
+block::const SECTOR	const SECTOR: usize = 512
+block::const STALL_GAP_US	const STALL_GAP_US: u64 = 50_000
+block::const STALL_SAY_EVERY_US	const STALL_SAY_EVERY_US: u64 = 10_000_000
+block::enum BlockData	enum BlockData<'a>
+block::enum BlockData/None	
+block::enum BlockData/Read(&'a mut [u8])	
+block::enum BlockData/Runs(&'a [(u64, u32)])	
+block::enum BlockData/Write(&'a [u8])	
+block::enum BlockError	enum BlockError
+block::enum BlockError/Invalid	
+block::enum BlockError/Io	
+block::enum BlockError/PreFlush	
+block::enum BlockError/Range	
+block::enum BlockError/Unsupported	
+block::enum BlockOp	#[repr(u32)] enum BlockOp
+block::enum BlockOp/Discard = REQ_DISCARD	
+block::enum BlockOp/Flush = REQ_FLUSH	
+block::enum BlockOp/Read = REQ_READ	
+block::enum BlockOp/Write = REQ_WRITE	
+block::enum Claim	enum Claim
+block::enum Claim/Busy	
+block::enum Claim/Dead	
+block::enum Claim/Tag(u8)	
+block::enum DiscardError	enum DiscardError
+block::enum DiscardError/Io	
+block::enum DiscardError/Unsupported	
+block::enum Durability	enum Durability
+block::enum Durability/Durable	
+block::enum Durability/Failed	
+block::enum Durability/Unconfirmed	
+block::enum FlushError	enum FlushError
+block::enum FlushError/Io	
+block::enum FlushError/Unsupported	
+block::enum FsOp	enum FsOp
+block::enum FsOp/DataWrite	
+block::enum FsOp/MetaCommit	
+block::enum FsOp/Sync	
+block::enum HwOp	enum HwOp
+block::enum HwOp/Discard	
+block::enum HwOp/Flush	
+block::enum HwOp/Read	
+block::enum HwOp/Write	
+block::enum HwStatus	enum HwStatus
+block::enum HwStatus/Io	
+block::enum HwStatus/Ok	
+block::enum HwStatus/Reset	
+block::enum HwStatus/Timeout	
+block::enum HwStatus/Unsupported	
+block::enum Required	enum Required
+block::enum Required/Flags(u32)	
+block::enum Required/FlushAfter(u32)	
+block::enum Required/Refuse	
+block::field BlockReq.count	u32
+block::field BlockReq.data	BlockData<'a>
+block::field BlockReq.flags	u32
+block::field BlockReq.op	BlockOp
+block::field BlockReq.sector	u64
+block::field Geometry.fua	bool
+block::field Geometry.sectors	u64
+block::field HwCaps.fua	bool
+block::field HwCaps.max_discard_sectors	u32
+block::field HwCaps.max_sectors	u32
+block::field HwCaps.sectors	u64
+block::field HwCmd.fua	bool
+block::field HwCmd.lba	u64
+block::field HwCmd.op	HwOp
+block::field HwCmd.sectors	u32
+block::field HwCmd.segs	&'a [&'a [u8]]
+block::field HwDone.status	HwStatus
+block::field HwDone.tag	u8
+block::field StallNote.held	u32
+block::field StallNote.ticks	u64
+block::fn BlockReq::check	fn check(&self, sectors: u64) -> Result<(), BlockError>
+block::fn BlockReq::discard	fn discard(runs: &'a [(u64, u32)]) -> Self
+block::fn BlockReq::flush	fn flush() -> Self
+block::fn BlockReq::read	fn read(sector: u64, buf: &'a mut [u8]) -> Self
+block::fn BlockReq::with_flags	fn with_flags(mut self, flags: u32) -> Self
+block::fn BlockReq::write	fn write(sector: u64, buf: &'a [u8]) -> Self
+block::fn DeviceWait::new	const fn new() -> Self
+block::fn DeviceWait::park	fn park(&self, tid: u32, ready: impl FnOnce() -> bool, block: impl FnOnce() -> bool) -> bool
+block::fn DeviceWait::sleeper	fn sleeper(&self) -> u32
+block::fn Durability::of	fn of(wrote: bool, flush: Result<(), FlushError>) -> Durability
+block::fn Part::device	fn device(&self) -> &D
+block::fn Part::new	fn new(inner: D, start: u64, sectors: u64) -> Option<Self>
+block::fn StallClock::credit	fn credit(&self) -> u64
+block::fn StallClock::expired	fn expired(&self, now: u64, deadline: u64, credit_at_submit: u64) -> bool
+block::fn StallClock::look	fn look(&self, now: u64, stall_ticks: u64, say_every: u64, busy: bool) -> Option<StallNote>
+block::fn StallClock::new	const fn new() -> Self
+block::fn StallClock::observe	fn observe(&self, now: u64, stall_ticks: u64) -> u64
+block::fn StallClock::touch	fn touch(&self, now: u64)
+block::fn partition_of_badge	const fn partition_of_badge(badge: u32) -> Option<u32>
+block::fn required_flags	const fn required_flags(op: FsOp, geo: Geometry) -> Required
+block::fn write_durable	fn write_durable<D: BlockDev + ?Sized>(dev: &mut D, op: FsOp, sector: u64, buf: &[u8]) -> Result<(), BlockError>
+block::impl impl Default for DeviceWait	
+block::impl impl From<BlockError> for FlushError	
+block::impl impl<D: BlockDev> BlockDev for Part<D>	
+block::struct BlockReq	struct BlockReq<'a>
+block::struct DeviceWait	struct DeviceWait @opaque
+block::struct Geometry	struct Geometry
+block::struct HwCaps	struct HwCaps
+block::struct HwCmd	struct HwCmd<'a>
+block::struct HwDone	struct HwDone
+block::struct Part	struct Part<D: BlockDev> @opaque
+block::struct StallClock	struct StallClock @opaque
+block::struct StallNote	struct StallNote
+block::trait BlockDev	trait BlockDev
+block::trait BlockDev/fn discard	fn discard(&mut self, runs: &[(u64, u32)]) -> Result<(), BlockError> @dflt
+block::trait BlockDev/fn flush	fn flush(&mut self) -> Result<(), BlockError> @dflt
+block::trait BlockDev/fn geometry	fn geometry(&self) -> Geometry @req
+block::trait BlockDev/fn medium_start	fn medium_start(&self) -> Option<u64> @dflt
+block::trait BlockDev/fn read	fn read(&mut self, sector: u64, buf: &mut [u8]) -> Result<(), BlockError> @dflt
+block::trait BlockDev/fn submit	fn submit(&mut self, req: BlockReq<'_>) -> Result<(), BlockError> @req
+block::trait BlockDev/fn write	fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), BlockError> @dflt
+block::trait BlockDev/fn write_flagged	fn write_flagged(&mut self, sector: u64, buf: &[u8], flags: u32) -> Result<(), BlockError> @dflt
+block::trait HwQueue	trait HwQueue: Sync
+block::trait HwQueue/fn caps	fn caps(&self) -> HwCaps @req
+block::trait HwQueue/fn claim	fn claim(&self) -> Claim @req
+block::trait HwQueue/fn copy_out	fn copy_out(&self, tag: u8, off: usize, dst: &mut [u8]) @req
+block::trait HwQueue/fn cpu	fn cpu(&self) -> usize @req
+block::trait HwQueue/fn parked	fn parked(&self) -> bool @dflt
+block::trait HwQueue/fn reap	fn reap(&self, out: &mut [HwDone; HW_TAGS_MAX]) -> usize @req
+block::trait HwQueue/fn release	fn release(&self, tag: u8) @req
+block::trait HwQueue/fn start	fn start(&self, tag: u8, cmd: &HwCmd<'_>) -> Result<(), ()> @req
+block::trait HwQueue/fn wait	fn wait(&self, until_ns: u64) -> bool @req
+block::use azos_devif::block::{FLAGS_ALL, FLAG_FUA, FLAG_PREFLUSH}	
+console::trait Console	trait Console: Send + Sync
+console::trait Console/fn write_bytes	fn write_bytes(&self, bytes: &[u8]) @req
+crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::mod block	
+crate::mod console	
+crate::mod net	
+crate::mod partition	
+crate::mod recovery	
+net::const ETH_FRAME_MAX	const ETH_FRAME_MAX: usize = 1514
+net::enum NetError	enum NetError
+net::enum NetError/BadLength	
+net::enum NetError/NotReady	
+net::enum NetError/QueueFull	
+net::fn TxDoorbell::batching	fn batching(&self) -> bool
+net::fn TxDoorbell::begin	fn begin(&self)
+net::fn TxDoorbell::end	fn end(&self)
+net::fn TxDoorbell::new	const fn new() -> Self
+net::fn TxDoorbell::posted	fn posted(&self, bound: u16) -> bool
+net::fn TxDoorbell::rang	fn rang(&self)
+net::fn TxDoorbell::reset	fn reset(&self)
+net::fn TxDoorbell::set_every_frame	fn set_every_frame(&self, on: bool)
+net::struct TxDoorbell	struct TxDoorbell @opaque
+net::trait NetQueue	trait NetQueue: Send + Sync
+net::trait NetQueue/fn is_ready	fn is_ready(&self) -> bool @req
+net::trait NetQueue/fn mac	fn mac(&self) -> [u8; 6] @req
+net::trait NetQueue/fn post	fn post(&self, frame: &[u8]) -> Result<usize, NetError> @req
+net::trait NetQueue/fn reap_rx	fn reap_rx(&self, max: usize, f: &mut dyn FnMut(&[u8])) -> usize @req
+net::trait NetQueue/fn reap_tx	fn reap_tx(&self) -> Option<u64> @dflt
+net::trait NetQueue/fn ring	fn ring(&self) @req
+partition::const GPT_MAX_ENTRIES	const GPT_MAX_ENTRIES: u32 = 128
+partition::const GPT_RECORDS_GUID	const GPT_RECORDS_GUID: [u8; 16] = [0xAA, 0xD7, 0x3E, 0x65, 0xCA, 0x51, 0xD8, 0x43, 0x9A, 0xF7, 0x54, 0x77, 0x59, 0x62, 0xC6, 0x12]
+partition::const GPT_SWAP_GUID	const GPT_SWAP_GUID: [u8; 16] = [0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x6F, 0x1B, 0xC8]
+partition::const MAX_PARTS	const MAX_PARTS: usize = 16
+partition::const MBR_RECORDS	const MBR_RECORDS: u8 = 0xEE
+partition::const MBR_SWAP	const MBR_SWAP: u8 = 0x82
+partition::const SECTOR	const SECTOR: usize = 512
+partition::enum PartError	enum PartError
+partition::enum PartError/BadBackup	
+partition::enum PartError/BadEntriesCrc	
+partition::enum PartError/BadGptHeader	
+partition::enum PartError/BadHeaderCrc	
+partition::enum PartError/Io	
+partition::enum PartError/OutOfRange	
+partition::enum PartError/Overlap	
+partition::enum PartError/TooMany	
+partition::enum PartError/TwoRecords	
+partition::enum Scheme	enum Scheme
+partition::enum Scheme/Gpt	
+partition::enum Scheme/Mbr	
+partition::enum Scheme/None	
+partition::field Partition.mbr_type	u8
+partition::field Partition.sectors	u64
+partition::field Partition.start	u64
+partition::field Table.count	usize
+partition::field Table.parts	[Partition; MAX_PARTS]
+partition::field Table.scheme	Scheme
+partition::fn Partition::is_records	const fn is_records(&self) -> bool
+partition::fn Partition::is_swap	const fn is_swap(&self) -> bool
+partition::fn Table::get	fn get(&self, i: usize) -> Option<Partition>
+partition::fn Table::records_index	fn records_index(&self) -> Option<usize>
+partition::fn Table::swap_index	fn swap_index(&self) -> Option<usize>
+partition::fn crc32_update	fn crc32_update(mut crc: u32, data: &[u8]) -> u32
+partition::fn parse	fn parse<F>(capacity: u64, read: &mut F) -> Result<Table, PartError> where F: FnMut(u64, &mut [u8; SECTOR]) -> Result<(), ()>,
+partition::fn verify_backup	fn verify_backup<F>(capacity: u64, read: &mut F) -> Result<(), PartError> where F: FnMut(u64, &mut [u8; SECTOR]) -> Result<(), ()>,
+partition::struct Partition	struct Partition
+partition::struct Table	struct Table
+recovery::const TX_LOOK_US	const TX_LOOK_US: u64 = STALL_GAP_US / 2
+recovery::enum Action	#[repr(u8)] enum Action
+recovery::enum Action/Latched = 5	
+recovery::enum Action/Reset = 2	
+recovery::enum Action/ResetFailed = 6	
+recovery::enum Class	#[repr(u8)] enum Class
+recovery::enum Class/Block = 0	
+recovery::enum Class/Net = 1	
+recovery::enum Class/Usb = 2	
+recovery::enum Verdict	enum Verdict
+recovery::enum Verdict/Handled	
+recovery::enum Verdict/Latch	
+recovery::enum Verdict/Reset	
+recovery::fn Recovery::dead	fn dead(&self) -> bool
+recovery::fn Recovery::latch	fn latch(&self) -> bool
+recovery::fn Recovery::live	fn live(&self) -> bool
+recovery::fn Recovery::new	const fn new(class: Class, name: &'static str, budget: u8) -> Self
+recovery::fn Recovery::reset_done	fn reset_done(&self, ok: bool, detail: u64, waited_ms: u64)
+recovery::fn Recovery::resets	fn resets(&self) -> u8
+recovery::fn Recovery::resetting	fn resetting(&self) -> bool
+recovery::fn Recovery::timed_out	fn timed_out(&self, detail: u64, waited_ms: u64) -> Verdict
+recovery::fn TxWatch::clear	fn clear(&mut self)
+recovery::fn TxWatch::expired	fn expired(&self, stall: &StallClock, now: u64, budget_ticks: u64) -> bool
+recovery::fn TxWatch::new	const fn new() -> Self
+recovery::fn TxWatch::published	fn published(&mut self, now: u64, credit: u64)
+recovery::fn TxWatch::reclaimed	fn reclaimed(&mut self, now: u64, credit: u64, freed: usize, outstanding: usize)
+recovery::fn TxWatch::running	fn running(&self) -> bool
+recovery::fn TxWatch::waited	fn waited(&self, now: u64) -> u64
+recovery::fn set_sink	fn set_sink(f: fn(Class, &'static str, Action, u64, u64))
+recovery::struct Recovery	struct Recovery @opaque
+recovery::struct TxWatch	struct TxWatch @opaque
+recovery::use crate::block::{StallClock, STALL_GAP_US}	
