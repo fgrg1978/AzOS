@@ -40,8 +40,8 @@ Source: `crates/core/caps/src/seccomp.rs` (`IMAGE_SHA256`),
 `NAME.AZ` is an `RSIG` (`azos_crypto::sig`, kind `RsigKind::Module`, domain
 tag `azos-rsig-amod-1`, its `fw_version` the module's rollback epoch)
 followed by its payload: the binding record (below), then one ELF64
-`ET_REL` object for one ISA, built for ring 3 (the SDK target of the ISA, `-C relocation-model=static`, fat LTO into
-one codegen unit). The signature covers the domain, the algorithm, the epoch,
+`ET_REL` object for one ISA, built once for both rings (the kernel's target
+of the ISA, below; fat LTO into one codegen unit). The signature covers the domain, the algorithm, the epoch,
 the payload size and the payload's SHA-256. Nothing of the payload is parsed
 before the kernel has checked it (`azos_azmod::kernel_verdict`).
 
@@ -82,8 +82,9 @@ does, and the contract lints check both backends.
   the driver is monomorphised over them. No call crosses a table; with the
   INA219's `Bus` moved onto `I2cDev` the kernel's code for the driver is the
   same as before.
-- **Ring-3 backend** (`m`, feature `az-module`, `azos_drvkit::module`): the
-  same traits over the imported kit functions.
+- **Module backend** (`m` and `d`, feature `az-module`,
+  `azos_drvkit::module`): the same traits over the imported kit functions,
+  which a ring-3 host or the kernel (`kernel/src/az_ring0.rs`) serves.
 - **Import table** (`azos_drvkit::az::SYMBOLS`), versioned `ABI_MAJOR`.
   `ABI_MINOR` (`0.1`), a surface of its own outside the ABI v1 freeze. A
   symbol is only added, with the minor that added it; changing one is a new
@@ -280,15 +281,62 @@ placement weighs.
 
 ### `d`: the same file in ring 0
 
-The in-kernel loader takes the same `.az`: the kernel verifies it as above,
-relocates it into kernel text with the kit imports resolved to the kernel
-backend's functions as direct calls (as Linux resolves a `.ko`), and reaches
-it through one indirect call per event (its entry, its interrupt handler, its
-class ops), each target a landing pad (`BTI` on aarch64, `endbr64` on x86_64,
-`Zicfilp` on riscv64). It needs: a kernel module window within branch reach of
-the kernel text, W^X kernel mappings made at load, the kit's kernel backend
-as `extern "C"` functions, the note's `KERNEL` bit, and a refusal of every
-`SAFETY_READ` or `BEFORE_DEVHOST` module. 
+With Kconfig `AZ_MODULES_KERNEL` (kernel feature `az-kernel`) the kernel
+loads a `.az` into ring 0 itself, for a driver whose placement is `kmodule`
+(the INA219: `DRV_INA219_PLACEMENT_KMODULE`). It is the same file a ring-3
+host loads, built once for both rings, and the same lifecycle
+(`azos_azmod::Host`) over another platform (`azos_azmod::ring0::Ring0`).
+
+- **The object.** `make az` builds a module with the kernel's target of the
+  ISA (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none-softfloat`,
+  `x86_64-unknown-none`): no FP or SIMD state and no red zone, which ring 0
+  needs and ring 3 runs as it is, since the kit and the class exports pass
+  integers only. Its text is relative to itself and its data (aarch64 and
+  riscv64 static, x86_64 PIE with PLT calls), and every function starts with
+  a landing pad (`bti c`, `endbr64`). The tool refuses an object that names
+  an FP or SIMD register.
+- **Verification.** The same checks as `DOMAIN_MODULE_VERIFY`, on the file in
+  kernel memory and before any byte of the payload is parsed
+  (`module_ops::verify_az_kernel`): a module key and no other role's key, a
+  binding record that names the file, the rollback floor of the signed name.
+  A refusal is recorded. A driver on the safety-read list is refused by its
+  signed name, whatever its note says, and the admission at `KERNEL` refuses
+  a note that does not allow the kernel or a class that must be linked in.
+- **Where it runs.** RAM reserved at boot (`AZ_KMOD_POOL_KIB`, two slots: the
+  running module's and its replacement's), reached only through the RAM map,
+  whose megapages over it are split then, while one CPU runs; afterwards only
+  the permissions of its 4 KiB leaves change, which needs no
+  break-before-make on any ISA (`azos_mm::vmm::kmod_pool_init`). A module's
+  text and data go into a slot as far apart as its record binds them, so the
+  relocated text is the bound one byte for byte and the kernel compares it
+  with the record's digest as MAP_X does. The record needs no kernel slots,
+  and a kernel rebuild does not invalidate a module.
+- **W^X.** The slot is read-write and not executable while the text is
+  relocated; then the kit stubs are rewritten into direct branches to the
+  kernel's kit functions (`stubs::direct`: a relative branch in reach, else
+  the address as a literal of the text, `movabs r11` on x86_64 and `ldr x16`
+  on aarch64; riscv64 out of `auipc` reach keeps the table stub), and only
+  then is the text flipped to read-execute (`kmod_set_exec`: each leaf read
+  back, every CPU's TLB entry shot down, the data cache cleaned and every
+  CPU's instruction fetch synchronised). The RAM map is the frames' only
+  mapping, so the sealed text has no writable alias. The floor rises at the
+  seal, as at MAP_X.
+- **Calls.** The kernel calls the entry and the class exports indirectly,
+  each checked to be a landing pad before the seal; a kit call is a direct
+  branch to the kit's kernel backend (`kernel/src/az_ring0.rs`: the I2C
+  device of the grant through `azos_drv_bus::i2c`, the clock, the log),
+  monomorphised over the kernel's drivers, with no table or trait object on
+  the path. `azk_abort` revokes the grant at once and ends the host task;
+  its supervisor's restart finds the pool reset.
+- **Unload and replace.** Unload takes the grants back first, then makes
+  the text not executable and zeroes both regions. Replace verifies and
+  prepares the new file in the other slot while the old module runs, and
+  leaves the old one untouched on any refusal. The host task takes a request
+  between two samples (`az_ring0::request`); its caller today is the gate's
+  drivers smoke (`ring3-drv-smoke`).
+
+A fault in a ring-0 module is a kernel fault: `d` is for a module whose
+budget ring 3 misses, signed by a key the fleet trusts with ring 0.
 
 ## Alternatives considered
 
@@ -315,6 +363,15 @@ canary `lx-postreloc-tamper` flips a bit after relocation). Rollback:
 `update-canary-mod-floor`), `a_full_floor_store_refuses`; QEMU `drivers: .az
 below its floor refused` (two boots of one disk with BOOT_SLOTS).
 
+
+Ring 0: `azmod-tests` `ring0_runs_in_its_pool` (the text is ring 3's
+byte for byte, canary `ring0-bound-base-canary`), `ring0_kit_calls_are_direct`,
+`ring0_text_never_wx` (canary `ring0-exec-early-canary`),
+`ring0_unload_revokes_all` (canary `ring0-unload-keeps-grant-canary`),
+`ring0_replace_swaps_slots`, `ring0_refuses_linked_only` (canary
+`placement-ignored-canary`), `ring0_needs_landing_pads`; QEMU (`drvkaz_row`)
+`drivers: INA219.AZ in ring 0` (load, readings, then replace, unload and
+load again), `drivers: tampered .az refused in ring 0`.
 
 `tests/host/azmod-tests`: the signed `INA219.AZ` of each ISA through a fake
 host that keeps every mapping and grant. Load; refusals (unsigned, tampered,
