@@ -420,8 +420,6 @@ azos_arch_api = { workspace = true }
 azos_sync = { workspace = true }
 azos_common = { workspace = true }
 azos_limits = { workspace = true }
-# The foreign driver environments' module windows, checked against the user layout.
-azos_personality = { workspace = true }
 azos_chaos = { workspace = true }
 azos_decision = { workspace = true }
 # The tracer's sched and proc tracepoints (depends on abi, rings and

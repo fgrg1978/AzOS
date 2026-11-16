@@ -28,6 +28,11 @@ pub use crate::handlers::MMAP_MAP_EXACT;
 use azos_personality::driver_env::{self, ModuleWindow, FOREIGN_DRIVER_ENVS};
 
 const WINDOWS: [ModuleWindow; FOREIGN_DRIVER_ENVS.len()] = driver_env::windows(FOREIGN_DRIVER_ENVS);
+
+const _: () = assert!(
+    driver_env::fault(FOREIGN_DRIVER_ENVS, azos_arch::PAGE_SIZE, azos_sched::process::USER_LOW_MAX, azos_sched::process::MODULE_WINDOW_CEILING).is_none(),
+    "a foreign driver environment's module window is misaligned, out of reach or overlaps another"
+);
 const SINGLE: Option<ModuleWindow> = driver_env::single(WINDOWS);
 
 /// Does `[start, end)` lie inside the window of an environment this build
