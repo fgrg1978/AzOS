@@ -14,9 +14,9 @@
 //! Every outcome goes to the caller's `each`, which writes the decision record
 //! (this crate does not link the decision log).
 
-use crate::secure_boot::{ROOT_PUBKEY, SECURE_BOOT_PUBKEY};
+use crate::secure_boot::{MODULE_PUBKEY, ROOT_PUBKEY, SECURE_BOOT_PUBKEY};
 use crate::trust::{self, InForce, CHAIN_MAX};
-use azos_crypto::keyset::{KeySet, Outcome, Refusal};
+use azos_crypto::keyset::{KeySet, Outcome, Refusal, Role, RoleKeys};
 use crate::trust::Judged;
 use azos_sync::claim::Claim;
 use azos_sync::spinlock::SpinLock;
@@ -40,7 +40,7 @@ static SET: SpinLock<InForce<KEY_SET_N>> = SpinLock::new(InForce::Unloaded);
 static CHAIN: Claim<[[u8; CHAIN_MAX]; 2]> = Claim::new([[0; CHAIN_MAX]; 2]);
 
 fn anchor() -> Set {
-    Set::anchor(&SECURE_BOOT_PUBKEY, &ROOT_PUBKEY)
+    Set::anchors(&SECURE_BOOT_PUBKEY, &MODULE_PUBKEY, &ROOT_PUBKEY)
 }
 
 /// The keys that may sign this device's updates now.
@@ -48,6 +48,13 @@ fn anchor() -> Set {
 pub fn trusted_keys() -> impl azos_crypto::sig::TrustedKeys {
     let held = *SET.lock();
     held.keys(anchor)
+}
+
+/// The keys that may sign a native driver module now: the set's module keys.
+#[must_use]
+pub fn module_keys() -> RoleKeys<KEY_SET_N> {
+    let held = *SET.lock();
+    held.keys(anchor).of(Role::Module)
 }
 
 /// The file at `path` (a root-relative name) into `out`: how many bytes, `0` for none or no volume.
@@ -98,9 +105,10 @@ fn replay_both<T>(
     let mut r_sig = [0u8; azos_crypto::sig::RSIG_FILE_MAX];
     let n = read_file(RECOVERY_SIG_PATH, &mut r_sig);
     let rule = trust::RecoveryRule::new(&r_sig[..n], meta.min_key_seq, crate::secure_boot::secure_boot_enforced_at_compile_time());
-    let m = trust::replay_mirrors::<KEY_SET_N>(
-        &SECURE_BOOT_PUBKEY, &ROOT_PUBKEY, [&chain[0][..lens[0]], &chain[1][..lens[1]]], meta.min_key_epoch, meta.min_key_seq, &rule, each,
+    let mut m = trust::replay_mirrors::<KEY_SET_N>(
+        &anchor(), [&chain[0][..lens[0]], &chain[1][..lens[1]]], meta.min_key_epoch, meta.min_key_seq, &rule, each,
     );
+    m.replay.set.lift_floor_of(Role::Module, meta.min_mod_key_epoch);
     let out = with(m, &rule);
     if rule.passed_unprotected() {
         let why = if n == 0 { "KERN_R.SIG is missing" } else { "KERN_R.SIG names no key of the set" };
@@ -124,7 +132,7 @@ pub fn key_set_load(each: &mut dyn FnMut(&Judged)) -> KeySetStatus {
         each(&Judged::plain(Outcome { op: 0, seq: m.replay.set.seq(), key8: 0, floor: m.replay.set.floor(), result: Err(Refusal::Cut) }));
     } else {
         let (epoch, seq) = trust::floors_to_hold(&m.replay.set);
-        crate::slots::ota_raise_key_floors(epoch, seq);
+        crate::slots::ota_raise_key_floors(epoch, m.replay.set.floor_of(Role::Module), seq);
     }
     status_of(&m.replay.set, m.replay.applied, m.replay.stopped, m.cut)
 }
@@ -165,7 +173,7 @@ pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Judged)) -> Outcome {
         // chain ahead of BOOTMETA, the safe direction.
         *SET.lock() = InForce::Set(set);
         let (epoch, seq) = trust::floors_to_hold(&set);
-        let (held_epoch, held_seq) = crate::slots::ota_raise_key_floors(epoch, seq);
+        let (held_epoch, held_seq) = crate::slots::ota_raise_key_floors(epoch, set.floor_of(Role::Module), seq);
         if held_epoch < epoch || held_seq < seq {
             azos_drv_sys::kwarn!("[KEYS] BOOTMETA's key floors were not raised to {}/{}: the chain holds them", epoch, seq);
         }

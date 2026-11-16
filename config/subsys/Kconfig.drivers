@@ -994,15 +994,19 @@ config AZ_MODULES
     help
       Kernel feature `az-modules`: DOMAIN_MODULE_VERIFY admits a native
       driver module (NAME.AZ, Documentation/design/az-modules.md) by its
-      signature (an RSIG of kind module, by the topology key), and
+      signature (an RSIG of kind module, by a module key: the embedded one,
+      or with KEY_ROTATION the module keys of the key set), and
       DOMAIN_MODULE_MAP_X makes its relocated text executable in the ring-3
       host that verified it. A driver whose placement is `module` is then
       built on its own (`make az MOD=<name>`, signed) and loaded, unloaded
       or replaced by its host while the system runs, without a kernel
       rebuild; no module code ever runs in the kernel. Needs no Linux
       driver code (LINUX_DRIVERS), and the kernel holds no digest table for
-      it. Cost: the two calls and the signature check, on the verify path
-      only; nothing when off (both calls unassigned unless LINUX_DRIVERS
+      it. A module's text is bound to its signed record for each slot, and
+      its epoch to the rollback floor of its name, kept in BOOTMETA with
+      BOOT_SLOTS (without it none is kept, and the boot says so). Cost: the
+      two calls, the signature check and one hash of the text, on the load
+      path only; nothing when off (both calls unassigned unless LINUX_DRIVERS
       has them). Generic default n: no driver is a module unless its
       placement says so.
 

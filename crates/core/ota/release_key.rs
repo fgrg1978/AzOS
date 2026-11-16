@@ -16,6 +16,13 @@ use std::path::Path;
 ///   name. `sign_ota.py` signs with `dev_priv.bin` by default, so an image that
 ///   trusted `dev_pub.bin` would take anything signed by a default invocation.
 pub fn release_key_refusal(key: &[u8], keys_dir: &Path, require_key: bool) -> Option<String> {
+    release_key_refusal_as(key, keys_dir, require_key, "prod_pub.bin")
+}
+
+/// [`release_key_refusal`] for the anchor whose fleet file is `own` (`prod_pub.bin` for the update
+/// key, `module_pub.bin` for the module key): any other `*_pub.bin` with its bytes refuses it, the
+/// other role's fleet key too.
+pub fn release_key_refusal_as(key: &[u8], keys_dir: &Path, require_key: bool, own: &str) -> Option<String> {
     if cfg!(feature = "update-canary-release-key") {
         return None;
     }
@@ -31,13 +38,13 @@ pub fn release_key_refusal(key: &[u8], keys_dir: &Path, require_key: bool) -> Op
         .flatten()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with("_pub.bin") && n != "prod_pub.bin")
+        .filter(|n| n.ends_with("_pub.bin") && n != own)
         .collect();
     names.sort();
     names.into_iter().find_map(|n| {
         std::fs::read(keys_dir.join(&n)).is_ok_and(|k| k == key).then(|| {
-            format!("the key's bytes equal tools/keys/{n}, a test or development key; \
-                     a fleet key belongs in tools/keys/prod_pub.bin or outside tools/keys")
+            format!("the key's bytes equal tools/keys/{n}, a test or development key or another role's; \
+                     a fleet key belongs in tools/keys/{own} or outside tools/keys")
         })
     })
 }

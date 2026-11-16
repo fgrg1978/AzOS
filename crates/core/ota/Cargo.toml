@@ -6,6 +6,12 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [features]
+# Canary of tests/host/ota-tests (`mod_floors_tests`): a module's rollback
+# floor in BOOTMETA is never raised.
+update-canary-mod-floor = []
+# The QEMU kernel's module key: tools/keys/test_module_pub.bin when the fleet's
+# module_pub.bin and MODULE_PUBKEY_PATH are absent (build.rs).
+dev-module-key = []
 # Kconfig BOOT_SLOTS: A/B boot trust (`src/slots.rs`, `src/recovery.rs`): the
 # slots, the BOOTMETA writes, the boot counter, its confirmation (where the
 # epoch floor rises) and the update's switch. Without it BOOTMETA is read for

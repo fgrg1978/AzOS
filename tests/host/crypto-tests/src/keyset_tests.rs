@@ -4,7 +4,7 @@
 //! this crate that skips exactly it (`keyset-canary-*`), and the test that
 //! states the rule goes red.
 
-use azos_crypto::keyset::{genesis, record_hash, wire_len, KeySet, Op, Refusal, RECORD_DOMAIN, RECORD_FIXED_LEN};
+use azos_crypto::keyset::{genesis, record_hash, wire_len, KeySet, Op, Refusal, Role, RECORD_DOMAIN, RECORD_FIXED_LEN};
 use azos_crypto::sha256::sha256;
 use azos_crypto::sig::{key_id, manifest_message, Rsig, RsigKind, SigAlg, TrustedKeys, KEY_LEN};
 use ed25519_dalek::{Signer, SigningKey};
@@ -58,12 +58,18 @@ fn record_as(signer: u8, named: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]
 
 /// A record with an explicit `prev`.
 fn record_linked(signer: u8, named: u8, prev: &[u8; 32], seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
+    record_of_role(signer, named, prev, seq, op, 0, epoch, operand)
+}
+
+/// A record of the key role byte `role`.
+#[allow(clippy::too_many_arguments)]
+fn record_of_role(signer: u8, named: u8, prev: &[u8; 32], seq: u32, op: Op, role: u8, epoch: u32, operand: &[u8]) -> Vec<u8> {
     let mut v = b"KSET".to_vec();
     v.extend_from_slice(&1u16.to_le_bytes());
     v.extend_from_slice(&64u16.to_le_bytes());
     v.extend_from_slice(&id(named));
     v.extend_from_slice(&seq.to_le_bytes());
-    v.extend_from_slice(&[op as u8, 0, 0, 0]);
+    v.extend_from_slice(&[op as u8, role, 0, 0]);
     v.extend_from_slice(&epoch.to_le_bytes());
     v.extend_from_slice(prev);
     v.extend_from_slice(operand);
@@ -270,7 +276,8 @@ fn a_record_that_is_not_one_is_refused_and_changes_nothing() {
         r
     };
     cases.push(("magic", mutate(&|r| r[0] = b'X'), Refusal::Format));
-    cases.push(("reserved", mutate(&|r| r[45] = 1), Refusal::Format));
+    cases.push(("reserved", mutate(&|r| r[46] = 1), Refusal::Format));
+    cases.push(("role", mutate(&|r| r[45] = 2), Refusal::Format));
     cases.push(("op", mutate(&|r| r[44] = 9), Refusal::Format));
     cases.push(("algorithm", mutate(&|r| r[4] = 2), Refusal::Algorithm));
     cases.push(("sig_len", mutate(&|r| r[6] = 63), Refusal::Format));
@@ -457,4 +464,62 @@ fn a_correct_chain_passes_and_its_head_is_the_last_records_hash() {
     }
     let r = KeySet::<4>::replay(&pk(A), &pk(R), &chain(&recs), 0, |_| {});
     assert_eq!((r.applied, r.stopped, r.set.seq()), (4, None, 4));
+}
+
+/// The module key: a role of its own beside the update key.
+const M: u8 = 0x4d;
+const M2: u8 = 0x4e;
+
+/// A record of the module role, linked into the chain the test builds.
+fn module_record(seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
+    let rec = record_of_role(R, R, &prev_of(seq), seq, op, Role::Module as u8, epoch, operand);
+    BUILT.with(|b| b.borrow_mut().insert(seq, record_hash(&rec)));
+    rec
+}
+
+fn module_set() -> KeySet<4> {
+    KeySet::anchors(&pk(A), &pk(M), &pk(R))
+}
+
+/// An update key verifies no module and a module key no kernel.
+/// **Canary:** `keyset-canary-role-ignored`.
+#[test]
+fn each_role_verifies_its_own() {
+    let s = module_set();
+    assert!(trusts(&s, A) && !trusts(&s, M), "the set's update keys: A, never the module key");
+    assert!(trusts(&s.of(Role::Module), M) && !trusts(&s.of(Role::Module), A), "the module keys: M, never A");
+    assert_eq!((s.verifying(), s.verifying_of(Role::Module)), (1, 1));
+    assert!(!trusts(&KeySet::<4>::anchors(&pk(A), &pk(A), &pk(R)).of(Role::Module), A), "a key of two roles is none");
+    assert!(KeySet::<4>::anchors(&pk(A), &[0; KEY_LEN], &pk(R)).of(Role::Module).is_empty());
+}
+
+/// Each role has its floor: rotating one role retires none of the other.
+#[test]
+fn rotation_keeps_the_other_role() {
+    let mut s = module_set();
+    applied(&mut s, &rotate(A, 1, B, 1));
+    assert!(trusts(&s, B) && !trusts(&s, A));
+    assert!(trusts(&s.of(Role::Module), M), "the module key outlives the update rotation");
+    assert_eq!((s.floor(), s.floor_of(Role::Module)), (1, 0));
+    applied(&mut s, &module_record(2, Op::Rotate, 3, &pk(M2)));
+    assert!(trusts(&s.of(Role::Module), M2) && !trusts(&s.of(Role::Module), M));
+    assert!(trusts(&s, B) && !trusts(&s, M2), "the update key outlives the module rotation");
+    assert_eq!((s.floor(), s.floor_of(Role::Module)), (1, 3));
+    applied(&mut s, &module_record(3, Op::Raise, 4, &[]));
+    assert!(s.of(Role::Module).is_empty() && trusts(&s, B));
+}
+
+/// One key's bytes serve one role, a revoke names its key's role, and the module role may be left
+/// empty (it admits no module) while the update role may not.
+#[test]
+fn roles_do_not_share_keys() {
+    let mut s = module_set();
+    refused(&mut s, &module_record(1, Op::Add, 0, &pk(A)), Refusal::Duplicate);
+    refused(&mut s, &revoke(A, 1, M), Refusal::Unknown);
+    applied(&mut s, &module_record(1, Op::Revoke, 0, &id(M)));
+    assert!(s.of(Role::Module).is_empty() && trusts(&s, A));
+    refused(&mut s, &module_record(2, Op::Revoke, 0, &id(A)), Refusal::Unknown);
+    let mut bad = add(A, 2, B, 1);
+    bad[45] = 2;
+    assert_eq!(wire_len(&bad), Err(Refusal::Format), "an unknown role");
 }

@@ -776,6 +776,7 @@ dependencies = [
  "azos_ahrs",
  "azos_arch",
  "azos_arch_api",
+ "azos_azmod",
  "azos_baro",
  "azos_behavior",
  "azos_board",

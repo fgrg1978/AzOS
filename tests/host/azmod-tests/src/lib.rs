@@ -5,9 +5,10 @@
 //! and grant, so a test can say what stays mapped after each step.
 //!
 //! The kernel's half is the fake's `verify`: it calls `azos_azmod::verify`
-//! with the test key, the check `DOMAIN_MODULE_VERIFY` makes. A modified
-//! module is re-signed with `tools/keys/test_priv.bin` where the test is
-//! about what the signature does not cover.
+//! with the test module key as the module key and the test topology key as
+//! another role's, the check `DOMAIN_MODULE_VERIFY` makes. A modified module
+//! is re-signed with `tools/keys/test_module_priv.bin` where the test is about
+//! what the signature does not cover.
 
 #![cfg(test)]
 
@@ -19,7 +20,9 @@ use azos_drvkit::az::{self, grant, Grant};
 use azos_lx_loader::Isa;
 use std::path::PathBuf;
 
-const WINDOW: (u64, u64, u64) = (0x4000_0000, 16 << 20, 4096);
+/// The window `make az` binds a module to: Kconfig's defaults of
+/// LX_MODULE_WINDOW_BASE and LX_MODULE_WINDOW_SIZE, 4 KiB pages.
+const WINDOW: (u64, u64, u64) = (0x0400_0000, 0x0200_0000, 4096);
 const KIT_BASE: u64 = 0x3fff_0000;
 const EXPORTS: [&[u8]; 4] = azos_devif::powermon::module::EXPORTS;
 
@@ -27,12 +30,28 @@ fn keys_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../tools/keys")
 }
 
+fn key(name: &str) -> [u8; 32] {
+    std::fs::read(keys_dir().join(name)).unwrap_or_else(|e| panic!("tools/keys/{name}: {e} (tools/sign/gen_test_key.py)")).try_into().unwrap()
+}
+
+/// The test module key.
 fn public() -> [u8; 32] {
-    std::fs::read(keys_dir().join("test_pub.bin")).expect("tools/keys/test_pub.bin").try_into().unwrap()
+    key("test_module_pub.bin")
 }
 
 fn seed() -> [u8; 32] {
-    std::fs::read(keys_dir().join("test_priv.bin")).expect("tools/keys/test_priv.bin").try_into().unwrap()
+    key("test_module_priv.bin")
+}
+
+/// The test topology key: another role's, which never signs a module.
+fn topology() -> [u8; 32] {
+    key("test_pub.bin")
+}
+
+/// What the kernel trusts a module by: the module key, never the topology key.
+fn verdict(file: &[u8]) -> Result<u32, Refusal> {
+    let (modules, topo) = (public(), topology());
+    azos_azmod::verify(file, &azos_azmod::Trust { modules: &modules, others: [&topo, &[0; 32]] }).map(|v| v.0)
 }
 
 const ISAS: [(&str, Isa); 3] = [("riscv64", Isa::Riscv64), ("aarch64", Isa::Aarch64), ("x86_64", Isa::X86_64)];
@@ -47,16 +66,20 @@ fn payload(file: &[u8]) -> Vec<u8> {
     azos_azmod::split(file).expect("framing").1.to_vec()
 }
 
-/// `payload` signed with the test key as `kind`, epoch `epoch`.
+/// `payload` signed with the test module key as `kind`, epoch `epoch`.
 fn sign(payload: &[u8], kind: RsigKind, epoch: u32) -> Vec<u8> {
+    sign_with(&seed(), &public(), payload, kind, epoch)
+}
+
+fn sign_with(seed: &[u8; 32], public: &[u8; 32], payload: &[u8], kind: RsigKind, epoch: u32) -> Vec<u8> {
     let alg = SigAlg::CONFIGURED;
     let digest = azos_crypto::sha256::sha256(payload);
     let msg = manifest_message(kind, alg, epoch, payload.len() as u32, &digest);
-    let sig = azos_crypto::ed25519::sign_message(&seed(), &msg);
+    let sig = azos_crypto::ed25519::sign_message(seed, &msg);
     let mut f = b"RSIG".to_vec();
     f.extend_from_slice(&alg.id().to_le_bytes());
     f.extend_from_slice(&(sig.len() as u16).to_le_bytes());
-    f.extend_from_slice(&key_id(alg.id(), &public()));
+    f.extend_from_slice(&key_id(alg.id(), public));
     f.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     f.extend_from_slice(&epoch.to_le_bytes());
     f.extend_from_slice(&sig);
@@ -80,6 +103,10 @@ struct Fake {
     bound: u32,
     entered: Vec<(u64, Vec<Grant>)>,
     tokens: u64,
+    /// The kernel's rollback floors by module name, and the epoch the last
+    /// verify admitted, raised into them when its text is made executable.
+    floors: std::collections::HashMap<Vec<u8>, u32>,
+    verified: Option<(Vec<u8>, u32)>,
 }
 
 impl Fake {
@@ -91,7 +118,12 @@ impl Fake {
 impl Platform for Fake {
     fn verify(&mut self, file: &[u8], name: &[u8]) -> Option<u64> {
         assert!(azos_azmod::is_module_name(name));
-        azos_azmod::verify(file, &public()).ok()?;
+        let epoch = verdict(file).ok()?;
+        let stem = name.strip_suffix(azos_azmod::SUFFIX)?.to_vec();
+        if !azos_azmod::floor_admits(self.floors.get(&stem).copied().unwrap_or(0), epoch) {
+            return None;
+        }
+        self.verified = Some((stem, epoch));
         self.tokens += 1;
         Some(self.tokens)
     }
@@ -110,6 +142,10 @@ impl Platform for Fake {
     fn map_x(&mut self, token: u64, at: u64, len: u64) -> bool {
         assert_eq!(token, self.tokens, "the token of the last verify");
         self.exec.push((at, len));
+        if let Some((name, epoch)) = self.verified.take() {
+            let f = self.floors.entry(name).or_insert(0);
+            *f = (*f).max(epoch);
+        }
         true
     }
     fn unmap(&mut self, at: u64, len: u64) {
@@ -155,21 +191,90 @@ fn a_signed_module_loads() {
     }
 }
 
-/// A call into the kit lands on the host's address of that function. The
-/// first instruction of `azmod_init` reaches `azk_i2c_write` through the
-/// relocation the loader applied; checked here on x86_64, where the call is
-/// one `call rel32` per transfer.
+fn word(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn sext(v: u64, bits: u32) -> i64 {
+    ((v << (64 - bits)) as i64) >> (64 - bits)
+}
+
+/// The table word the kit stub at text offset `at` (address `va`) jumps through.
+fn stub_word(isa: Isa, text: &[u8], at: usize, va: u64) -> u64 {
+    match isa {
+        Isa::X86_64 => {
+            assert_eq!(text[at..at + 2], [0xff, 0x25], "jmp [rip+disp32]");
+            (va as i64 + 6 + i32::from_le_bytes(text[at + 2..at + 6].try_into().unwrap()) as i64) as u64
+        }
+        Isa::Aarch64 => {
+            let (adrp, ldr) = (word(text, at), word(text, at + 4));
+            assert_eq!((adrp & 0x9f00_001f, ldr & 0xffc0_03ff, word(text, at + 8)), (0x9000_0010, 0xf940_0210, 0xd61f_0200));
+            let pages = sext(u64::from(((adrp >> 5) & 0x7_ffff) << 2 | (adrp >> 29) & 3), 21);
+            ((va & !0xfff) as i64 + (pages << 12)) as u64 + u64::from((ldr >> 10) & 0xfff) * 8
+        }
+        Isa::Riscv64 => {
+            let (auipc, ld, jr) = (word(text, at), word(text, at + 4), word(text, at + 8));
+            assert_eq!((auipc & 0xfff, ld & 0xfffff, jr), (0xe17, 0xe3e03, 0x000e_0067));
+            (va as i64 + sext(u64::from(auipc & 0xffff_f000), 32) + sext(u64::from(ld >> 20), 12)) as u64
+        }
+    }
+}
+
+/// A call into the kit lands on its stub at the end of the text, and the
+/// stub jumps through the table word that holds the host's address of that
+/// function. Checked on every ISA by decoding the stub the loader wrote.
 #[test]
 fn kit_calls_reach_the_kit() {
-    let mut h = host(Isa::X86_64);
-    let r = *h.load(&module("x86_64"), b"INA219.AZ", &EXPORTS).unwrap();
-    let text = &h.platform.maps.iter().find(|m| m.0 == r.text.0).unwrap().1;
-    let write = KIT_BASE + 16 * az::SYMBOLS.iter().position(|s| s.name == "azk_i2c_write").unwrap() as u64;
-    let hits = (0..text.len() - 5).filter(|&i| {
-        let rel = i32::from_le_bytes(text[i + 1..i + 5].try_into().unwrap()) as i64;
-        matches!(text[i], 0xe8 | 0xe9) && (r.text.0 as i64 + i as i64 + 5 + rel) as u64 == write
-    });
-    assert!(hits.count() >= 1, "no call or jump reaches azk_i2c_write");
+    for (name, isa) in ISAS {
+        let mut h = host(isa);
+        let r = *h.load(&module(name), b"INA219.AZ", &EXPORTS).unwrap();
+        let f = &h.platform;
+        let text = &f.maps.iter().find(|m| m.0 == r.text.0).unwrap().1;
+        let data = &f.maps.iter().find(|m| m.0 == r.data.0).unwrap().1;
+        let i = az::SYMBOLS.iter().position(|s| s.name == "azk_i2c_write").unwrap();
+        let file = module(name);
+        let p = payload(&file);
+        let adm = azos_azmod::admit(azos_azmod::bound(&p).unwrap().1, isa, az::place::RING3, grant::I2C).unwrap();
+        let at = adm.stub_offset(i) as usize;
+        let w = stub_word(isa, text, at, r.text.0 + at as u64);
+        assert!(w >= r.data.0 && w < r.data.0 + r.data.1, "{name}: the stub's word is in the module's data");
+        let held = u64::from_le_bytes(data[(w - r.data.0) as usize..][..8].try_into().unwrap());
+        assert_eq!(held, KIT_BASE + 16 * i as u64, "{name}: the word holds the host's azk_i2c_write");
+    }
+}
+
+/// The text the host made executable is the one the signed binding record
+/// names for its slot, whatever the host's kit addresses are.
+#[test]
+fn text_is_the_bound_one() {
+    for (name, isa) in ISAS {
+        let file = module(name);
+        let (b, _) = azos_azmod::bound(&payload(&file)).unwrap();
+        let mut h = host(isa);
+        let r = *h.load(&file, b"INA219.AZ", &EXPORTS).unwrap();
+        let text = &h.platform.maps.iter().find(|m| m.0 == r.text.0).unwrap().1;
+        let slot = b.slot_at(r.text.0, r.text.1).expect("the slot the record names");
+        assert_eq!(azos_crypto::sha256::sha256(text), slot.digest, "{name}");
+        assert_eq!(b.name(), b"INA219");
+    }
+}
+
+/// A module bound for another window (or another page size) is refused by
+/// the host before it asks the kernel; one whose record names other text is
+/// refused once relocated. **Canary** `text-unbound-canary`: the second loads.
+#[test]
+fn unbound_text_is_refused() {
+    for (name, isa) in ISAS {
+        let file = module(name);
+        let mut h = Host::new(Fake::default(), isa, grant::I2C, WINDOW.0 + 0x10_0000, WINDOW.1, WINDOW.2);
+        assert_eq!(h.load(&file, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Binding), "{name}: another window");
+        assert!(h.platform.maps.is_empty() && h.platform.exec.is_empty(), "{name}: nothing mapped");
+        let mut p = payload(&file);
+        p[32 + 24] ^= 1;
+        let mut h = host(isa);
+        assert_eq!(h.load(&sign(&p, RsigKind::Module, 0), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Binding), "{name}: other text");
+        assert!(h.platform.maps.is_empty() && h.platform.exec.is_empty(), "{name}: nothing mapped or executable");
+    }
 }
 
 #[test]
@@ -198,8 +303,24 @@ fn a_tampered_module_is_refused() {
 #[test]
 fn a_livepatch_signature_is_refused() {
     let p = payload(&module("riscv64"));
-    assert!(azos_azmod::verify(&sign(&p, RsigKind::Module, 0), &public()).is_ok());
-    assert_eq!(azos_azmod::verify(&sign(&p, RsigKind::Livepatch, 0), &public()).err(), Some(Refusal::BadSignature));
+    assert!(verdict(&sign(&p, RsigKind::Module, 0)).is_ok());
+    assert_eq!(verdict(&sign(&p, RsigKind::Livepatch, 0)).err(), Some(Refusal::BadSignature));
+}
+
+/// A module key is a key of its own: the same bytes signed with the topology
+/// key are refused, and so are they when the module keys hold the topology
+/// key's bytes. **Canary** `key-role-canary`.
+#[test]
+fn topology_signed_module_refused() {
+    let p = payload(&module("riscv64"));
+    let topo_seed = key("test_priv.bin");
+    let by_topology = sign_with(&topo_seed, &topology(), &p, RsigKind::Module, 0);
+    assert_eq!(verdict(&by_topology).err(), Some(Refusal::KeyRole));
+    let topo = topology();
+    let misplaced = azos_azmod::Trust { modules: &topo, others: [&topo, &[0; 32]] };
+    assert_eq!(azos_azmod::verify(&by_topology, &misplaced).err(), Some(Refusal::KeyRole));
+    let mut h = host(Isa::Riscv64);
+    assert_eq!(h.load(&by_topology, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::KernelRefused));
 }
 
 /// **Canary** `import-any-canary`: the host resolves a name outside the
@@ -338,8 +459,8 @@ fn a_good_replace_swaps_slots() {
         assert_ne!(new.slot, old.slot, "{name}");
         assert_eq!(h.platform.mapped(), vec![new.text.0, new.data.0], "{name}: the old slot is free");
         assert_eq!(h.platform.entered.len(), 2, "{name}: entered once each");
-        let back = *h.replace(&module(name), b"INA219.AZ", &EXPORTS).unwrap();
-        assert_eq!(back.slot, old.slot, "{name}: and back");
+        let back = *h.replace(&newer, b"INA219.AZ", &EXPORTS).unwrap();
+        assert_eq!(back.slot, old.slot, "{name}: and back, at the same epoch");
     }
 }
 
@@ -354,4 +475,23 @@ fn auto_placement_follows_the_budget() {
     let mut rt = note;
     rt.placements = az::place::RING3;
     assert_eq!(azos_azmod::auto(&rt, 6_000_000, 10), None, "a ring-0 need never falls back to ring 3");
+}
+
+/// A module's epoch may not go below the highest one that ran under its
+/// name: a newer epoch raises the floor, an older one is refused by the
+/// kernel and the running module stays. **Canary** `floor-ignored-canary`.
+#[test]
+fn rolled_back_module_is_refused() {
+    for (name, isa) in ISAS {
+        let p = payload(&module(name));
+        let mut h = host(isa);
+        let first = *h.load(&sign(&p, RsigKind::Module, 2), b"INA219.AZ", &EXPORTS).unwrap();
+        assert_eq!(h.platform.floors.get(&b"INA219".to_vec()), Some(&2), "{name}");
+        assert_eq!(h.replace(&sign(&p, RsigKind::Module, 1), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::KernelRefused), "{name}");
+        assert_eq!(h.running(), Some(&first), "{name}: the newer module still runs");
+        assert!(h.replace(&sign(&p, RsigKind::Module, 2), b"INA219.AZ", &EXPORTS).is_ok(), "{name}: the same epoch again");
+        assert!(h.replace(&sign(&p, RsigKind::Module, 5), b"INA219.AZ", &EXPORTS).is_ok());
+        assert_eq!(h.platform.floors.get(&b"INA219".to_vec()), Some(&5), "{name}: raised by the newer one");
+        assert!(!azos_azmod::floor_admits(5, 4) && azos_azmod::floor_admits(0, 0));
+    }
 }

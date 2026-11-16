@@ -363,7 +363,7 @@ stream-hash-nocheck-canary = ["stream-hash-flip-canary"]
 # (kernel feature `lx-server`).
 lx-loader = []
 # Kconfig AZ_MODULES: the same two calls admit a native driver module (`.az`)
-# by its signature (`azos_azmod::kernel_verdict`, the topology key), not by a
+# by its signature (`azos_azmod::kernel_verdict`, a module key), not by a
 # row of the digest table, so a module changes without a kernel rebuild. No
 # Linux code and no generated table: on its own the digest table is empty.
 az-modules = ["dep:azos_azmod"]

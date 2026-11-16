@@ -281,17 +281,17 @@ $(OUT_BUILD)/ina_drv.features: FORCE
 
 # ── Native driver modules (.az, Documentation/design/az-modules.md) ─────────
 # `make az MOD=<driver>` builds crates/drivers/<driver>/az for every ISA (or
-# AZ_ISA=<isa>) and signs it with the test key: $(AZ_OUT)/<isa>/<NAME>.AZ. No
-# kernel or host program is rebuilt.
+# AZ_ISA=<isa>) and signs it with the test module key: $(AZ_OUT)/<isa>/<NAME>.AZ.
+# No kernel or host program is rebuilt.
 AZ_OUT := $(AZOS_OUT)/az
 AZ_TGT := $(OUT_TGT)/az
 .PHONY: az
-az:
+az: tools/keys/test_module_priv.bin
 	@test -n "$(MOD)" || { echo "usage: make az MOD=<driver> [AZ_ISA=riscv64|aarch64|x86_64]"; exit 2; }
 	CARGO_TARGET_DIR="$(AZ_TGT)" python3 tools/build/az_module.py $(MOD) --out $(AZ_OUT) $(if $(AZ_ISA),--isa $(AZ_ISA))
 INA219_AZ_SRC := crates/drivers/ina219/az/src/lib.rs crates/drivers/ina219/az/Cargo.toml $(INA219_CHIP_SRC) \
                  $(wildcard crates/drivers/kit/src/*.rs) tools/build/az_module.py tools/sign/sigalg.py
-$(AZ_OUT)/%/INA219.AZ: $(INA219_AZ_SRC)
+$(AZ_OUT)/%/INA219.AZ: $(INA219_AZ_SRC) tools/keys/test_module_priv.bin
 	CARGO_TARGET_DIR="$(AZ_TGT)" python3 tools/build/az_module.py ina219 --isa $* --out $(AZ_OUT)
 	python3 tools/lint/chip_source_check.py ina219 $(AZ_OUT)/work/$*/*.o
 # The module the drivers disks carry next to INADRV.ELF, when it is one.

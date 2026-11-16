@@ -30,6 +30,7 @@ keyset-canary-root-only = ["azos_crypto/keyset-canary-root-only"]
 keyset-canary-rotate-order = ["azos_crypto/keyset-canary-rotate-order"]
 keyset-canary-bootmeta-floor = ["azos_crypto/keyset-canary-bootmeta-floor"]
 keyset-canary-prev-ignored = ["azos_crypto/keyset-canary-prev-ignored"]
+keyset-canary-role-ignored = ["azos_crypto/keyset-canary-role-ignored"]
 
 [dev-dependencies]
 # Signing side of the manifest-scheme tests (`sign_manifest` helper in

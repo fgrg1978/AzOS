@@ -115,7 +115,7 @@ lx-server = ["azos_syscall/lx-loader", "azos_topology/lx-server"]
 # Kconfig AZ_MODULES: native driver modules (`.az`) load into their ring-3
 # host through the two module calls, admitted by their signature
 # (`azos_syscall/az-modules`). No module code ever runs in the kernel.
-az-modules = ["azos_syscall/az-modules", "azos_caps/az-modules"]
+az-modules = ["azos_syscall/az-modules", "azos_caps/az-modules", "dep:azos_azmod"]
 # Kconfig LX_MODULE_POSTRELOC_DIGEST: MAP_X binds the relocated text.
 # Kconfig CANARY_RUNTIME: crates that hold a runtime gate canary of their own
 # (azos_syscall's module loader) compile its switch only with it.
@@ -1519,6 +1519,9 @@ qemu = ["azos_drv_sys/qemu", "azos_net/qemu",
         # build has no default and fails without `TOPOLOGY_PUBKEY_PATH`
         # (`crates/core/topology/build.rs`).
         "azos_topology/dev-key",
+        # `dev-module-key`: with no fleet module key, a native module (`.az`)
+        # verifies under the TEST module key (`tools/keys/test_module_pub.bin`).
+        "azos_ota/dev-module-key",
         "azos_ipc/profile-actuation",
         "azos_actuation/qemu",
         "azos_gps?/simulated-fix"]
@@ -1671,6 +1674,7 @@ azos_flight    = { workspace = true, optional = true }
 azos_telemetry = { workspace = true, optional = true }
 azos_nav       = { workspace = true, optional = true }
 azos_ota       = { workspace = true }
+azos_azmod     = { workspace = true, optional = true }
 # Synthetic per-subsystem microbenches.  `cfg(feature = "qemu")`
 # triggers a one-shot `run_all` from behavior_task post-boot so the
 # bench harness scrapes [BENCH-RES] lines without needing shell input

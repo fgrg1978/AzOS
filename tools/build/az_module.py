@@ -4,16 +4,28 @@
 """az_module.py: build a native driver module (`.az`) and sign it.
 
     az_module.py MOD [--isa riscv64|aarch64|x86_64|all] [--out DIR]
-                     [--key tools/keys/test_priv.bin] [--epoch N]
+                     [--key tools/keys/test_module_priv.bin] [--epoch N]
 
 MOD names the driver crate whose module glue is `crates/drivers/MOD/az`. For
 each ISA the glue is built for ring 3 (the SDK target of that ISA, static
 relocation model, fat LTO into one codegen unit), the one object of its
 staticlib that is not `compiler_builtins` is taken out, and the result is the
-`RSIG` of kind `module` (tools/sign/sigalg.py) followed by that object:
-`DIR/ISA/NAME.AZ`, where NAME is MOD upper-cased (an 8.3 stem). The kernel is
+`RSIG` of kind `module` (tools/sign/sigalg.py) followed by the binding record
+and that object: `DIR/ISA/NAME.AZ`, where NAME is MOD upper-cased (an 8.3 stem). The kernel is
 not rebuilt and does not change: the signature is what admits the module
 (Documentation/design/az-modules.md).
+
+The binding record names, for each slot of the host's module window, where the
+text goes and the SHA-256 of the text once relocated there; the kernel makes
+nothing else executable. It is computed by `az_bind`
+(tests/host/azmod-tests, the same placement and relocation a host loads with)
+for the window and page size of KCONFIG_CONFIG (LX_MODULE_WINDOW_BASE,
+LX_MODULE_WINDOW_SIZE, and PAGE_SHIFT for that configuration's ISA), else the
+Kconfig defaults; `--window-base`, `--window-size` and `--page-shift` override.
+
+The key is a module key: the TEST one by default (tools/sign/gen_test_key.py).
+A key of another role (the update, topology or root key, test or fleet) and
+the fleet's module key are refused: the fleet signs through its release flow.
 
 Cargo runs with CARGO_TARGET_DIR (default: the output root's, tools/lib/out_dir.py).
 """
@@ -38,6 +50,43 @@ TARGETS = {
     "x86_64": "x86_64-unknown-azos",
 }
 ELF_MACHINE = {"riscv64": 243, "aarch64": 183, "x86_64": 62}
+# Kconfig's defaults of LX_MODULE_WINDOW_BASE, LX_MODULE_WINDOW_SIZE and PAGE_SHIFT.
+WINDOW_DEFAULT = (0x0400_0000, 0x0200_0000, 12)
+CONFIG_ISA = {"CONFIG_ARCH_RISCV64": "riscv64", "CONFIG_ARCH_AARCH64": "aarch64", "CONFIG_ARCH_X86_64": "x86_64"}
+
+
+def window_of(isa, a):
+    """(base, size, page) of the module window a host of `isa` places modules in."""
+    base, size, shift = WINDOW_DEFAULT
+    cfg = os.environ.get("KCONFIG_CONFIG")
+    vals = {}
+    if cfg and Path(cfg).is_file():
+        for line in Path(cfg).read_text().splitlines():
+            k, _, v = line.partition("=")
+            vals[k.strip()] = v.strip()
+        base = int(vals.get("CONFIG_LX_MODULE_WINDOW_BASE", hex(base)), 0)
+        size = int(vals.get("CONFIG_LX_MODULE_WINDOW_SIZE", hex(size)), 0)
+        if any(vals.get(k) == "y" and v == isa for k, v in CONFIG_ISA.items()):
+            shift = int(vals.get("CONFIG_PAGE_SHIFT", shift))
+    base = a.window_base if a.window_base is not None else base
+    size = a.window_size if a.window_size is not None else size
+    shift = a.page_shift if a.page_shift is not None else shift
+    return base, size, 1 << shift
+
+
+def binding(isa, obj, name, window, work):
+    """The binding record of `obj` for `window`, from `az_bind`."""
+    work.mkdir(parents=True, exist_ok=True)
+    o = work / "bind-input.obj"
+    o.write_bytes(obj)
+    tests = ROOT / "tests/host/azmod-tests"
+    env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(out_dir.out_root(), "target", "az_bind"))
+    env.pop("RUSTFLAGS", None)
+    cmd = ["cargo", "run", "--release", "--quiet", "--bin", "az_bind", "--", isa, str(o), name, hex(window[0]), hex(window[1]), str(window[2])]
+    done = subprocess.run(cmd, capture_output=True, text=True, cwd=tests, env=env)
+    if done.returncode != 0:
+        sys.exit(f"az_module: az_bind failed: {done.stderr.strip()}")
+    return bytes.fromhex(done.stdout.strip())
 
 
 def channel():
@@ -99,16 +148,34 @@ def check_object(obj, isa):
         sys.exit(f"az_module: e_machine is not {isa}'s")
 
 
+# Public halves the tool never signs with: other roles' keys and the fleet's own module key.
+NOT_MODULE_KEYS = ("prod_pub.bin", "module_pub.bin", "root_pub.bin", "test_pub.bin", "dev_pub.bin", "test_root_pub.bin")
+
+
+def refuse_key(key):
+    if key.name in ("prod_priv.bin", "module_priv.bin"):
+        sys.exit("az_module: a fleet key signs only through the release flow")
+    if not key.is_file():
+        sys.exit(f"az_module: no key {key} (tools/sign/gen_test_key.py makes test_module_priv.bin)")
+    public = sigalg.signer(key).public
+    for name in NOT_MODULE_KEYS:
+        other = ROOT / "tools/keys" / name
+        if other.is_file() and other.read_bytes() == public:
+            sys.exit(f"az_module: {key} is the private half of tools/keys/{name}, not a test module key")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mod")
     ap.add_argument("--isa", default="all", choices=["all", *TARGETS])
     ap.add_argument("--out", default=os.path.join(out_dir.out_root(), "az"))
-    ap.add_argument("--key", default=str(ROOT / "tools/keys/test_priv.bin"))
+    ap.add_argument("--key", default=str(ROOT / "tools/keys/test_module_priv.bin"))
     ap.add_argument("--epoch", type=int, default=0, help="the module's rollback epoch (RSIG fw_version)")
+    ap.add_argument("--window-base", type=lambda v: int(v, 0), help="the host's module window base")
+    ap.add_argument("--window-size", type=lambda v: int(v, 0), help="the host's module window size")
+    ap.add_argument("--page-shift", type=int, help="log2 of the host's page size")
     a = ap.parse_args()
-    if Path(a.key).name == "prod_priv.bin":
-        sys.exit("az_module: the production key signs only through the release flow")
+    refuse_key(Path(a.key))
     crate = ROOT / "crates/drivers" / a.mod / "az"
     if not (crate / "Cargo.toml").is_file():
         sys.exit(f"az_module: no module glue at {crate}")
@@ -123,7 +190,8 @@ def main():
         check_object(obj, isa)
         dest = out / isa / name
         dest.parent.mkdir(parents=True, exist_ok=True)
-        data = sigalg.rsig(signer, obj, a.epoch, kind="module") + obj
+        payload = binding(isa, obj, name[:-len(".AZ")], window_of(isa, a), out / "work" / isa) + obj
+        data = sigalg.rsig(signer, payload, a.epoch, kind="module") + payload
         tmp = dest.with_suffix(".tmp")
         tmp.write_bytes(data)
         tmp.replace(dest)
