@@ -41,7 +41,7 @@ crates/core/libsys-macros	272	3	32	7	154
 crates/core/limits	906	11	46	223	309
 crates/core/limits/core	115	7	25	12	383
 crates/core/limits/drivers	8	0	0	2	250
-crates/core/limits/drivers-sys	7	0	0	2	286
+crates/core/limits/drivers-sys	11	0	0	4	364
 crates/core/limits/io	7	0	0	2	286
 crates/core/limits/net	8	0	0	2	250
 crates/core/limits/netdev	8	0	0	2	250
