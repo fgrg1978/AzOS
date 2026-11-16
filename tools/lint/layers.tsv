@@ -17,6 +17,15 @@
 0	azos_idl_macros
 0	azos_input_wire
 0	azos_limits
+0	azos_limits_core
+0	azos_limits_drivers
+0	azos_limits_drivers_sys
+0	azos_limits_io
+0	azos_limits_net
+0	azos_limits_netdev
+0	azos_limits_robot
+0	azos_limits_storage
+0	azos_limits_sys
 0	azos_percpu
 0	azos_rings
 0	azos_safety_list
