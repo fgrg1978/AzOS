@@ -9,8 +9,8 @@ use crate::postreloc::{build, dependency_name, elf_symbols, plan_slots, Built, P
 use azos_lx_loader::Isa;
 use std::collections::BTreeMap;
 
-const WIN_BASE: u64 = azos_limits::LX_MODULE_WINDOW_BASE as u64;
-const WIN_SIZE: u64 = azos_limits::LX_MODULE_WINDOW_SIZE as u64;
+const WIN_BASE: u64 = azos_personality::driver_env::LX.window.base as u64;
+const WIN_SIZE: u64 = azos_personality::driver_env::LX.window.size as u64;
 
 fn server() -> BTreeMap<Vec<u8>, u64> {
     [("lx_test_log", 0x1_1000u64), ("lx_test_mix", 0x1_2000)].iter().map(|(n, a)| (n.as_bytes().to_vec(), *a)).collect()
@@ -129,7 +129,7 @@ fn the_server_image_defines_every_host_abi_symbol() {
         return;
     };
     let syms = elf_symbols(&bytes).unwrap();
-    let abi = std::fs::read_to_string(format!("{}/../../../crates/drivers/lx/HOST_ABI", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let abi = std::fs::read_to_string(format!("{}/../../../{}", env!("CARGO_MANIFEST_DIR"), azos_personality::driver_env::LX.host_abi)).unwrap();
     let names = abi.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).chain(["lx_test_log", "lx_test_mix"]);
     for n in names {
         assert!(syms.get(n.as_bytes()).is_some_and(|&a| a != 0), "{n} has no address in lxsrv.elf");

@@ -17,6 +17,8 @@
 
 use azos_abi::error::Status;
 
+pub mod driver_env;
+
 pub use azos_abi::personality::PersonalityId;
 
 /// A personality's per-task state as the word the scheduler keeps in the

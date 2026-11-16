@@ -970,8 +970,8 @@ fn current_rows() -> ([Row<'static>; MAX_ROWS], usize) {
 fn with_rules<R>(f: impl FnOnce(&Rules<'_>) -> R) -> R {
     let (rows, n) = current_rows();
     // The Linux table is consulted only on an image that carries Linux
-    // drivers at all (Kconfig LINUX_DRIVERS: never on a small board).
-    let linux: &[hwbus::LinuxEntry] = if azos_limits::LINUX_DRIVERS { LINUX } else { &[] };
+    // drivers at all (Kconfig FOREIGN_DRIVERS_LX: never on a small board).
+    let linux: &[hwbus::LinuxEntry] = if azos_limits::FOREIGN_DRIVERS_LX { LINUX } else { &[] };
     f(&Rules { native: NATIVE, linux, rows: &rows[..n], policy: Policy::BUILD, linux_per_device: cfg!(feature = "lx-server-per-device") })
 }
 

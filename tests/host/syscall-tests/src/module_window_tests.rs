@@ -12,8 +12,10 @@ const ANON: u64 = u64::MAX;
 const RW: u64 = 3;
 const NOREPLACE: u64 = crate::module_window::MMAP_MAP_EXACT;
 
+/// The lx row's window: the only environment this suite builds.
 fn win() -> (usize, usize) {
-    crate::module_window::window()
+    let w = azos_personality::driver_env::LX.window;
+    (w.base, w.end())
 }
 
 /// A fresh, empty user page table with a break, as `mmap_guards` makes one.
@@ -43,6 +45,7 @@ fn place(pt: usize, addr: usize, len: usize, prot: u64) -> i64 {
 fn the_window_is_where_kconfig_puts_it() {
     let (lo, hi) = win();
     assert_eq!((lo, hi - lo), (azos_limits::LX_MODULE_WINDOW_BASE, azos_limits::LX_MODULE_WINDOW_SIZE));
+    assert!(crate::module_window::contains(lo, hi) && !crate::module_window::contains(lo - PAGE_SIZE, hi));
     assert!(lo % PAGE_SIZE == 0 && hi > lo);
     assert!(hi - azos_mm::vmm::USER_GUARD_LIMIT <= 1 << 27);
 }

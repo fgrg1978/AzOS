@@ -41,13 +41,14 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
 import azos_tools  # noqa: E402
+import driver_envs  # noqa: E402
 import out_dir  # noqa: E402
 
 import lx_device_table  # noqa: E402
 import lx_module_map  # noqa: E402
 
 REPO = azos_tools.ROOT
-HOST_ABI = os.path.join(REPO, "crates", "drivers", "lx", "HOST_ABI")
+HOST_ABI = os.path.join(REPO, driver_envs.row(REPO, "lx")["host_abi"])
 REPO_PATH = lx_device_table.Path(REPO).resolve()
 
 NAME_RE = re.compile(r"^[A-Z0-9_]{1,8}\.KO$")

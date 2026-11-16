@@ -93,6 +93,7 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import driver_envs  # noqa: E402
 ROOT = azos_tools.ROOT
 from out_dir import out_root  # noqa: E402
 
@@ -278,7 +279,7 @@ def ko_defined(data):
 
 
 def host_abi(root):
-    with open(os.path.join(root, "crates", "drivers", "lx", "HOST_ABI"), encoding="utf-8") as f:
+    with open(os.path.join(root, driver_envs.row(root, "lx")["host_abi"]), encoding="utf-8") as f:
         return {l.strip().encode() for l in f if l.strip() and not l.startswith("#")}
 
 

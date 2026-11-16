@@ -551,9 +551,9 @@ fn kbuild(isa: Isa, name: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// The host ABI (`crates/drivers/lx/HOST_ABI`) at fixed addresses near the text.
+/// The host ABI (the lx row's list, `crates/drivers/lx/HOST_ABI`) at fixed addresses near the text.
 fn host_abi(name: &[u8]) -> Option<u64> {
-    let abi = std::fs::read_to_string(format!("{}/../../../crates/drivers/lx/HOST_ABI", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let abi = std::fs::read_to_string(format!("{}/../../../{}", env!("CARGO_MANIFEST_DIR"), azos_personality::driver_env::LX.host_abi)).unwrap();
     abi.lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .position(|l| l.trim().as_bytes() == name)

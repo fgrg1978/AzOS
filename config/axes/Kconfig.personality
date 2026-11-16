@@ -2,14 +2,18 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # config/axes/Kconfig.personality — Linux compatibility
 #
-# The menu of the Linux driver layer: unmodified Linux modules run in
+# The FOREIGN_DRIVERS axis: one FOREIGN_DRIVERS_<ENV> symbol per foreign driver
+# environment, each the row of FOREIGN_DRIVER_ENVS
+# (crates/core/personality/src/driver_env.rs) that its server and the kernel's
+# module loader read; the <ENV>_* symbols are that row's values. lx is the
+# first: unmodified Linux modules run in
 # ring-3 servers (lxsrv-<class>), built from a pinned Linux tree
 # (third_party/linux/) against a compatibility layer (crates/drivers/lx/).
 # What exists is the pinned submodule, the crates/drivers/lx/ base skeleton,
 # the module loader (DOMAIN_MODULE_VERIFY / DOMAIN_MODULE_MAP_X) and the empty
 # server (LX_SERVER_SKELETON). A driver class gets its option in the change
 # that lands it; no option is declared ahead of its code, and
-# crates/core/limits/build.rs refuses LINUX_DRIVERS without
+# crates/core/limits/build.rs refuses FOREIGN_DRIVERS_LX without
 # LX_SERVER_SKELETON.
 #
 # Every symbol is default n: the default image contains no Linux-derived
@@ -17,14 +21,20 @@
 # native drivers its board topology names: nothing in this file can be on
 # there (`make check-presets` asserts it for every preset on every ISA).
 
-config LINUX_DRIVERS
-    bool "Linux driver support (ring-3 servers)"
+menu "Foreign driver environments"
+
+config FOREIGN_DRIVERS_LX
+    bool "Linux drivers: the lx environment (ring-3 servers)"
     default n
     depends on !HWCLASS_EMBEDDED
     help
       Implemented: the module loader and an
       empty server. On its own it fails the build; it builds only with
-      LX_SERVER_SKELETON (below).
+      LX_SERVER_SKELETON (below), which puts the lx row in
+      FOREIGN_DRIVER_ENVS (crates/core/personality/src/driver_env.rs): its
+      module window, token count and list length (the LX_* values below) are
+      what the server places modules by and the kernel's module loader
+      admits; the tools read its host ABI list from it.
 
       Runs validated, unmodified Linux modules in ring-3 server processes,
       one process per driver class, through a compatibility layer (crates/drivers/lx/)
@@ -38,7 +48,7 @@ config LINUX_DRIVERS
 
       Needs an MMU and more memory than the Embedded profile has.
 
-if LINUX_DRIVERS
+if FOREIGN_DRIVERS_LX
 
 config LX_SERVER_SKELETON
     # cargo-feature: lx-server
@@ -61,7 +71,7 @@ config LX_MODULE_POSTRELOC_DIGEST
     # cargo-feature: lx-postreloc
     bool "MAP_X binds the relocated module text to a build-time digest"
     depends on LX_SERVER_SKELETON
-    default y if LINUX_DRIVERS
+    default y if FOREIGN_DRIVERS_LX
     default n
     help
       DOMAIN_MODULE_MAP_X refuses to make a range executable unless it is the
@@ -82,14 +92,14 @@ config LX_MODULE_POSTRELOC_DIGEST
       MAP_X (about 100 KiB for the ext4 set) and a server image that must be
       built before the kernel, as the module table already is. Generic default
       n (no Linux driver code exists in a default kernel); every selection that
-      enables LINUX_DRIVERS turns it on, because the digest is what makes the
+      enables FOREIGN_DRIVERS_LX turns it on, because the digest is what makes the
       loader safe against a compromised server.
 
 config LX_MODULE_MAP_PER_ID
     # cargo-feature: lx-map-per-id
     bool "A Linux class server loads only what its admitted devices need"
     depends on LX_SERVER_SKELETON
-    default y if LINUX_DRIVERS
+    default y if FOREIGN_DRIVERS_LX
     default n
     help
       The build already knows, for every Linux device id, the leaf module
@@ -118,7 +128,7 @@ config LX_MODULE_MAP_PER_ID
       the kernel judges only the digest (and, with the post-relocation
       digest, the placement) as before. Generic default n (no Linux driver
       code exists in a default kernel); every selection that enables
-      LINUX_DRIVERS turns it on because it narrows what a compromised server
+      FOREIGN_DRIVERS_LX turns it on because it narrows what a compromised server
       can run, at the price of one fixed slot per module of the class in
       the module window (the ext4 set takes under 2 MiB of the 32 MiB).
 
@@ -151,7 +161,7 @@ config LX_SERVER_PER_DEVICE
       peripheral to another, and a device left undriven and recorded is the
       safer failure. Generic default n.
 
-endif # LINUX_DRIVERS
+endif # FOREIGN_DRIVERS_LX
 
 config LX_MODULE_TOKENS
     int "Module verification tokens live at once"
@@ -168,7 +178,7 @@ config LX_MODULE_TOKENS
       default), and a scan of the table per verify, map and task exit
       (a few instructions per slot; nothing when LX_SERVER_SKELETON is off).
       Raise it only when more Linux driver servers than this start at once.
-      Outside the LINUX_DRIVERS block so the constant always exists.
+      Outside the FOREIGN_DRIVERS_LX block so the constant always exists.
 
 config LX_MODULES_PER_SERVER
     int "Modules one Linux class server is handed at most"
@@ -196,7 +206,7 @@ config LX_MODULES_PER_SERVER
       about 11 KiB of .bss at the default), and the kernel's view one
       string node per listed module. Raise it when a class needs
       more modules than this (a media leaf with its V4L2 libraries).
-      Outside the LINUX_DRIVERS block so the constant always exists.
+      Outside the FOREIGN_DRIVERS_LX block so the constant always exists.
 
 config LX_MODULE_WINDOW_BASE
     hex "Module window of a Linux driver server: base address"
@@ -220,7 +230,7 @@ config LX_MODULE_WINDOW_BASE
       time. The default, 64 MiB to 96 MiB, is clear of all of that on every
       board in crates/drivers/base/src/platform.rs.
 
-      Outside the LINUX_DRIVERS block so the constant always exists.
+      Outside the FOREIGN_DRIVERS_LX block so the constant always exists.
 
 config LX_MODULE_WINDOW_SIZE
     hex "Module window of a Linux driver server: size in bytes"
@@ -231,6 +241,8 @@ config LX_MODULE_WINDOW_SIZE
       guard page; the ext4 set (ext4, jbd2, mbcache, crc16) with lxbase.ko
       takes under 2 MiB. Address space only: nothing is reserved or
       committed until a module is placed.
+
+endmenu # Foreign driver environments
 
 # USERLAND is one choice of the image's user-visible programs; it acts only
 # through the defaults of the symbols below and of CONSOLE_PROGRAM
@@ -357,7 +369,7 @@ config PERSONALITY_LINUX
     help
       On with USERLAND linux or both, off with native (the USERLAND choice
       above says which presets default to which; Linux DRIVERS are
-      LINUX_DRIVERS and do not need this). The QEMU test defconfigs name
+      FOREIGN_DRIVERS_LX and do not need this). The QEMU test defconfigs name
       their USERLAND so the gate keeps testing it.
 
       Run a static Linux binary (riscv64 or aarch64, asm-generic syscall

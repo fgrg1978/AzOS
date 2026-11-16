@@ -41,6 +41,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import driver_envs  # noqa: E402
 
 REPO = azos_tools.ROOT
 TSV = "tools/lint/abi_snapshot.tsv"
@@ -119,8 +120,8 @@ SURFACES = [
     # modules, the resident monitor, auditors of the security log.
     ("ext_api", [("const API_LEVEL", "const API_MINOR")], [Src("crates/core/ext-api/src/lib.rs", kinds="const,struct,enum,fn,type")]),
     ("lx_host", [("const HOST_ABI_VERSION", "const HOST_ABI_MINOR")],
-     [Src("crates/drivers/lx/HOST_ABI", reader=lambda t, p: symbol_facts(t, p)),
-      Src("userspace/services/lxsrv/src/main.rs", reader=lambda t, p: lx_host_facts(t, p))]),
+     [Src(driver_envs.row(azos_tools.ROOT, "lx")["host_abi"], reader=lambda t, p: symbol_facts(t, p)),
+      Src(driver_envs.row(azos_tools.ROOT, "lx")["server_crate"] + "/src/main.rs", reader=lambda t, p: lx_host_facts(t, p))]),
     ("hyp", [("const hyp::ABI_VERSION", "const hyp::ABI_MINOR")], [Src("crates/core/hyp-api/src/lib.rs", ns="hyp::")]),
     ("audit", [("const CONTRACT_VERSION", "const CONTRACT_MINOR")],
      [Src("userspace/lib/audit/src/lib.rs", kinds="const,struct,enum,fn,use,type")]),

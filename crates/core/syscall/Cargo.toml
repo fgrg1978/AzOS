@@ -359,9 +359,9 @@ stream-hash-nocheck-canary = ["stream-hash-flip-canary"]
 # L0b: `DOMAIN_MODULE_VERIFY` and `DOMAIN_MODULE_MAP_X`, and
 # the module digest table `$AZOS_OUT/build/module_hashes*.rs`. Off by default: without
 # it both numbers are unassigned and the default kernel cannot make ring-3
-# memory executable at all. On with Kconfig LINUX_DRIVERS + LX_SERVER_SKELETON
+# memory executable at all. On with Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON
 # (kernel feature `lx-server`).
-lx-loader = []
+lx-loader = ["azos_personality/foreign-drivers-lx"]
 # Kconfig AZ_MODULES: the same two calls admit a native driver module (`.az`)
 # by its signature (`azos_azmod::kernel_verdict`, a module key), not by a
 # row of the digest table, so a module changes without a kernel rebuild. No

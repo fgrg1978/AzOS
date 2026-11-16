@@ -25,16 +25,18 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import driver_envs  # noqa: E402
 from arch_cfg_lint import strip_rust  # noqa: E402
 
 REPO = azos_tools.ROOT
 TSV = "tools/lint/lx_limits.tsv"
-HOST_ABI = "crates/drivers/lx/HOST_ABI"
-EMUL = "crates/drivers/lx/emul/src"
+LX = driver_envs.row(REPO, "lx")
+HOST_ABI = LX["host_abi"]
+EMUL = LX["emul"] + "/src"
 GLUE = "crates/drivers/lx/glue"
 GLUE_SKIP = ("bench",)
 SERVER = ("userspace/services/lxsrv/src", "userspace/services/lxrt/src")
-TABLE = "userspace/services/lxsrv/src/main.rs"
+TABLE = LX["server_crate"] + "/src/main.rs"
 EXPORT = re.compile(r"^[ \t]*EXPORT_SYMBOL(?:_GPL|_NS|_NS_GPL)?[ \t]*\(", re.M)
 C_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
 LXH = re.compile(r"\blxh_[A-Za-z0-9_]+")

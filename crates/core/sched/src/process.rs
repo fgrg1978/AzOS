@@ -127,21 +127,18 @@ use elf_bounds::PT_LOAD;
 /// [`vmm::kernel_entry_collision`] is the platform-independent backstop for
 /// this constant: if some board maps something lower, exec fails loudly
 /// instead of silently losing a kernel mapping.
-const USER_LOW_MAX: usize = 0x0200_0000; // 32 MiB — CLINT base
+pub const USER_LOW_MAX: usize = 0x0200_0000; // 32 MiB — CLINT base
 
-/// The module window of a Linux driver server (Kconfig
-/// `LX_MODULE_WINDOW_BASE`, `LX_MODULE_WINDOW_SIZE`;
-/// `crates/core/syscall/src/module_window.rs`), checked against the layout
-/// here: page-aligned; above [`USER_LOW_MAX`], so the break, which stops
-/// there, never grows into it; below the vDSO page; and ending within an
-/// aarch64 direct branch (128 MiB, the shortest reach of the three ISAs'
-/// relocations) of the lowest user address, so a module's branch to the
-/// server image or to another module always reaches.
-const LX_WINDOW_END: usize = azos_limits::LX_MODULE_WINDOW_BASE + azos_limits::LX_MODULE_WINDOW_SIZE;
-const _: () = assert!(azos_limits::LX_MODULE_WINDOW_BASE % PAGE_SIZE == 0 && azos_limits::LX_MODULE_WINDOW_SIZE % PAGE_SIZE == 0);
-const _: () = assert!(azos_limits::LX_MODULE_WINDOW_SIZE > 0 && azos_limits::LX_MODULE_WINDOW_BASE >= USER_LOW_MAX);
-const _: () = assert!(LX_WINDOW_END <= vdso::VDSO_USER_BASE);
-const _: () = assert!(LX_WINDOW_END - vmm::USER_GUARD_LIMIT <= 1 << 27);
+/// The highest end a foreign driver server's module window may have: below
+/// the vDSO page and within an aarch64 direct branch (128 MiB, the shortest
+/// reach of the three ISAs' relocations) of the lowest user address, so a
+/// module's branch to the server image or to another module always reaches.
+/// `crates/core/syscall/src/module_window.rs` checks every window against it
+/// and [`USER_LOW_MAX`] (the break stops there, so it never grows into one).
+pub const MODULE_WINDOW_CEILING: usize = {
+    let reach = vmm::USER_GUARD_LIMIT + (1 << 27);
+    if reach < vdso::VDSO_USER_BASE { reach } else { vdso::VDSO_USER_BASE }
+};
 
 /// Pure `PT_LOAD` bounds checks: the loader's facts crate, which the host
 /// suites and the fuzz target build as is; the rest of this module cannot

@@ -2046,7 +2046,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         }
     }
     // L0: the Linux driver server skeleton, only under `lx-server`
-    // (Kconfig LINUX_DRIVERS + LX_SERVER_SKELETON). One capability, READ on
+    // (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON). One capability, READ on
     // the entropy pool, for its allocator (`LXSRV_CAPS`); never an actuator
     // (`Motor`, `Pwm`, `Gpio`, `Estop`): a Linux server holds none, and the
     // skeleton needs nothing else (it opens its module read-only, which

@@ -42,7 +42,7 @@ import azos_tools  # noqa: E402  (the one companion-repo resolver)
 TREES = {
     "busybox": ("BUSYBOX", "mk/userspace.mk"),
     "limine": ("X86_BOOT_LIMINE", "mk/qemu.mk"),
-    "linux": ("LINUX_DRIVERS", "mk/userspace.mk"),
+    "linux": ("FOREIGN_DRIVERS_LX", "mk/userspace.mk"),
     "lvgl": (None, "tools/build/third_party_fetch.sh"),
     "relibc": ("RELIBC", "mk/userspace.mk"),
     "u-boot": (None, "tools/gate/netboot/uboot_build.sh"),
@@ -742,7 +742,7 @@ def self_test():
             kc = "".join(open(os.path.join(dp, f)).read() for dp, _, fs in os.walk(os.path.join(root, "config")) for f in fs if f.startswith("Kconfig"))
             assert re.search(rf"^\s*config {sym}\b", kc, re.M), f"no Kconfig symbol {sym}"
     cases = {"": [], "CONFIG_BUSYBOX=y\n": ["busybox"], "# CONFIG_BUSYBOX is not set\nCONFIG_RELIBC=y\n": ["relibc"],
-             "CONFIG_X86_BOOT_LIMINE=y\nCONFIG_LINUX_DRIVERS=y\n": ["limine", "linux"],
+             "CONFIG_X86_BOOT_LIMINE=y\nCONFIG_FOREIGN_DRIVERS_LX=y\n": ["limine", "linux"],
              "CONFIG_BUSYBOX=m\nCONFIG_RELIBC=n\n": []}
     for text, want in cases.items():
         assert trees_for_config(text) == want, (text, trees_for_config(text), want)
