@@ -261,8 +261,8 @@ pub(crate) fn host(i2c: (u8, u8)) -> KernelHost {
         ISA,
         place::KERNEL,
         grant::I2C,
-        azos_limits::LX_MODULE_WINDOW_BASE as u64,
-        azos_limits::LX_MODULE_WINDOW_SIZE as u64,
+        azos_syscall::module_window::AZ_WINDOW.base as u64,
+        azos_syscall::module_window::AZ_WINDOW.size as u64,
         azos_arch::PAGE_SIZE as u64,
     )
 }
