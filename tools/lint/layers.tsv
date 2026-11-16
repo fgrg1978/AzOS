@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Layer ranks for tools/lint/dep_direction_lint.py: RANK<TAB>CRATE (or path:<dir prefix>).
+# A crate depends on its own rank or lower. A crate row beats a path row.
+#   0 wire formats and leaf data      1 arch contract, crypto, records, trace, time
+#   2 sync, mm, device contracts      3 scheduler, ipc, caps, board and clock drivers
+#   4 driver crates (crates/drivers)  5 fs, net, ota, pkg, hv, actuation
+#   6 syscall, recovery, devhost, personalities   7 kernel, micro, robot domain
+#   8 user space (libsys, stdrt too), tests, tools
+0	azos-config
+0	azos_abi
+0	azos_bytepipe
+0	azos_common
+0	azos_config
+0	azos_hwbus_match
+0	azos_idl
+0	azos_idl_macros
+0	azos_input_wire
+0	azos_limits
+0	azos_percpu
+0	azos_rings
+0	azos_safety_list
+0	azos_sched_core
+0	azos_virtio_proto
+0	wcet-macro
+1	azos_arch
+1	azos_arch_aarch64
+1	azos_arch_api
+1	azos_arch_riscv64
+1	azos_arch_x86_64
+1	azos_chaos
+1	azos_crypto
+1	azos_decision
+1	azos_hyp_api
+1	azos_inspect
+1	azos_ktest
+1	azos_records
+1	azos_seclog
+1	azos_time
+1	azos_trace
+2	azos_board
+2	azos_devif
+2	azos_dma
+2	azos_drv_api
+2	azos_drvkit
+2	azos_dtb
+2	azos_energy
+2	azos_ext_api
+2	azos_hwbus
+2	azos_image
+2	azos_iommu
+2	azos_irq
+2	azos_linux_abi
+2	azos_mm
+2	azos_soc
+2	azos_sync
+2	azos_topology
+3	azos_caps
+3	azos_channel
+3	azos_drv_base
+3	azos_drv_sys
+3	azos_ipc
+3	azos_sched
+4	path:crates/drivers/
+5	azos_actuation
+5	azos_ethercat
+5	azos_fs
+5	azos_hv
+5	azos_hyp_mon
+5	azos_net
+5	azos_ota
+5	azos_pkg
+5	azos_tftp
+6	azos_bench
+6	azos_devhost
+6	azos_devhost_api
+6	azos_lx_loader
+6	azos_personality
+6	azos_recovery
+6	azos_syscall
+7	azos_kernel
+7	azos_micro
+7	path:crates/domains/
+7	path:crates/lib/
+8	azos_libsys
+8	azos_libsys_macros
+8	azos_stdrt
+8	path:sdk/
+8	path:tests/
+8	path:tools/
+8	path:userspace/
