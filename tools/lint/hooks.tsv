@@ -176,12 +176,12 @@ crates/drivers/dma/src/cache.rs	FLUSH	-	trait-pending	azos_arch_api cache ops
 crates/drivers/gpio/src/gpio.rs	EDGE_WAKER	-	trait-pending	WaitSeam of azos_sync
 crates/drivers/rc-esc/src/esc.rs	THROTTLE_GATE	-	extension	robot provider through azos_ext_api
 crates/drivers/rc-esc/src/esc.rs	WHEEL_CHANNEL	-	extension	robot provider through azos_ext_api
-crates/drivers/sys/src/uart_console.rs	MIRROR	-	trait-pending	azos_console after the drv_sys split
-crates/drivers/sys/src/uart_console.rs	RT_CALLER_FN	-	trait-pending	azos_console after the drv_sys split
-crates/drivers/sys/src/uart_console.rs	RT_WIRE_CHECK_FN	-	trait-pending	azos_console after the drv_sys split
-crates/drivers/sys/src/uart_console.rs	TEE	-	trait-pending	azos_console after the drv_sys split
-crates/drivers/sys/src/uart_console.rs	WAIT_VETO_FN	-	trait-pending	azos_console after the drv_sys split
-crates/drivers/sys/src/uart_console.rs	set_rt_console_hooks	kernel/src/boot/rt/mod.rs	trait-pending	azos_console after the drv_sys split
+crates/drivers/console/src/uart_console.rs	MIRROR	-	trait-pending	azos_console after the drv_sys split
+crates/drivers/console/src/uart_console.rs	RT_CALLER_FN	-	trait-pending	azos_console after the drv_sys split
+crates/drivers/console/src/uart_console.rs	RT_WIRE_CHECK_FN	-	trait-pending	azos_console after the drv_sys split
+crates/drivers/console/src/uart_console.rs	TEE	-	trait-pending	azos_console after the drv_sys split
+crates/drivers/console/src/uart_console.rs	WAIT_VETO_FN	-	trait-pending	azos_console after the drv_sys split
+crates/drivers/console/src/uart_console.rs	set_rt_console_hooks	kernel/src/boot/rt/mod.rs	trait-pending	azos_console after the drv_sys split
 crates/drivers/usb-msc/src/usb_msc.rs	KICK_FN	-	trait-pending	WaitSeam of azos_sync
 crates/drivers/virtio/src/virtio/blk.rs	BLOCK_FN	-	trait-pending	WaitSeam of azos_sync
 crates/drivers/virtio/src/virtio/blk.rs	WAKE_FN	-	trait-pending	WaitSeam of azos_sync
