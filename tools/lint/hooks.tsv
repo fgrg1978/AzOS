@@ -141,6 +141,7 @@ crates/core/syscall/src/ioring_ops.rs	WORKER_WAKE	-	trait-pending	syscall seam, 
 crates/core/syscall/src/keys.rs	VAULT_KDF	-	trait-pending	azos_crypto key vault backend
 crates/core/syscall/src/keys.rs	VAULT_STORE	-	trait-pending	azos_crypto key vault backend
 crates/core/syscall/src/link_key.rs	set_link_key_read_hook	kernel/src/boot/persist.rs	trait-pending	syscall seam, trait not chosen yet
+crates/core/syscall/src/module_ops.rs	AZ_TRUST	-	const	the .az trust (verdict, rollback floors): a table the boot fills once from the key set and BOOTMETA, read on the module load path only
 crates/core/syscall/src/topo_sched.rs	REFUSAL_RECORDER	-	trait-pending	azos_records sink
 crates/core/syscall/src/ushell.rs	SPAWN_EX_HOOK	-	trait-pending	syscall seam, trait not chosen yet
 crates/core/syscall/src/ushell.rs	SUP_GIVE_UP_HOOK	-	trait-pending	syscall seam, trait not chosen yet

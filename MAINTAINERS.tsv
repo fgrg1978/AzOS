@@ -159,7 +159,7 @@ crates/core/{devhost,devhost-api,devif,ext-api,azmod}/**	devhost
 crates/drivers/{api,kit,hwbus}/**	devhost
 crates/drivers/bus/src/hwbus*	devhost
 crates/core/hwbus-match/**	devhost
-kernel/src/drv_supervisor.rs	devhost
+kernel/src/{drv_supervisor,az_ring0}.rs	devhost
 kernel/src/boot/{devices,driver_records,hwbus,drv_contain}.rs	devhost
 userspace/lib/srv/**	devhost
 userspace/drivers/**	devhost
@@ -174,7 +174,7 @@ userspace/lib/power/**	devhost
 userspace/services/power/**	devhost
 # drivers-bus
 crates/drivers/{bus,gpio,actuator,sensor,imu,baro,gps,ina219,buzzer,pcspk,rc-esc,kill-switch,tpm,thermal,power,camera,cam-ring,fb,display,input}/**	drivers-bus
-kernel/src/tasks/{sensors,buzzer_host,ina219_host,cam_capture}.rs	drivers-bus
+kernel/src/tasks/{sensors,buzzer_host,ina219_host,ina219_kmod,cam_capture}.rs	drivers-bus
 kernel/src/buzzer.rs	drivers-bus
 kernel/src/boot/{tpm,can,fb}.rs	drivers-bus
 tests/host/{cam-ring,fb,input,inputd,tpm}-tests/**	drivers-bus
