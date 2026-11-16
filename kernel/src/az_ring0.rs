@@ -146,14 +146,16 @@ fn in_pool(at: u64, len: u64) -> bool {
 
 impl Kernel for KernelSide {
     fn verify(&mut self, file: &[u8], name: &[u8]) -> Result<u32, Refusal> {
+        let epoch = azos_syscall::module_ops::verify_az_kernel(file, name)?;
         // A driver a safety decision reads is linked into the kernel and never
-        // loaded, whatever its note says.
+        // loaded, whatever its note says: judged by the signed name, which
+        // the verdict made equal to the file's.
         let stem = name.strip_suffix(azos_azmod::SUFFIX).and_then(|s| core::str::from_utf8(s).ok());
         if stem.is_none_or(azos_topology::placement::safety_read) {
             kwarn!("[AZ] ring-0 load REFUSED: {} is read by a safety decision", stem.unwrap_or("?"));
             return Err(Refusal::Placement(azos_drvkit::az::class::SAFETY_READ, place::STATIC));
         }
-        azos_syscall::module_ops::verify_az_kernel(file, name)
+        Ok(epoch)
     }
 
     fn raise_floor(&mut self, name: &[u8], epoch: u32) -> bool {
