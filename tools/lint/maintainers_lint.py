@@ -20,6 +20,7 @@ A glob that matches no tracked file is reported, not failed: a crate that was
 removed leaves its row behind until the next edit of the table.
 
   python3 tools/lint/maintainers_lint.py               check (the gate row)
+  python3 tools/lint/maintainers_lint.py --strict      a glob that matches nothing fails too
   python3 tools/lint/maintainers_lint.py --owner PATH  the subsystem of one file
   python3 tools/lint/maintainers_lint.py --list        files per subsystem
   python3 tools/lint/maintainers_lint.py --self-test   the lint's own canaries
@@ -110,6 +111,10 @@ def judge(files, rules):
     return orphans, doubles, owner, unused
 
 
+def stale_errors(unused):
+    return [f"{g}: matches no tracked file (strict: drop it from {TABLE})" for g in unused]
+
+
 def tracked(root):
     out = subprocess.run(["git", "-C", root, "ls-files", "-z"], capture_output=True, check=True).stdout
     return sorted(p for p in out.decode("utf-8", "replace").split("\0") if p)
@@ -165,6 +170,9 @@ def self_test():
     o, d, _, unused = judge(files, table("a/**\talpha\nb/*.py\tb\nMakefile\tb\ndocs/**\td\ngone/**\tg\n"))
     report("a glob matching nothing is reported, not failed", unused == ["gone/**"] and not o and not d)
 
+    report("strict: a glob matching nothing is an error",
+           stale_errors(unused) == ["gone/**: matches no tracked file (strict: drop it from MAINTAINERS.tsv)"])
+
     for bad in ("a/**\n", "a/**\tx\textra\n", "\tx\n"):
         try:
             table(bad)
@@ -197,6 +205,11 @@ def main(argv):
         for sub in sorted(per):
             print(f"{sub}\t{len(per[sub])}")
         return 0
+    stale = stale_errors(unused) if "--strict" in argv else []
+    if stale:
+        print("\n".join(stale[:30]))
+        if not (orphans or doubles):
+            return 1
     if orphans or doubles:
         for fn in orphans[:30]:
             print(f"{fn}: no owner in {TABLE}")

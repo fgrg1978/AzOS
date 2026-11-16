@@ -32,6 +32,7 @@ Scope: `.rs` files of arch/, crates/, kernel/ and micro/ outside `tests/`
 directories.
 
   python3 tools/lint/hooks_lint.py               check (the gate row)
+  python3 tools/lint/hooks_lint.py --strict      a stale row (hook gone, installer gone) fails too
   python3 tools/lint/hooks_lint.py --list        every hook and its installers (the table's source)
   python3 tools/lint/hooks_lint.py --self-test   the lint's own canaries
 """
@@ -140,8 +141,8 @@ def read_table(path):
     return rows
 
 
-def judge(found, rows):
-    """(errors, notes)."""
+def judge(found, rows, strict=False):
+    """(errors, notes); when strict the notes are errors too."""
     errors, notes = [], []
     for (p, n), inst in sorted(found.items()):
         row = rows.get((p, n))
@@ -157,6 +158,8 @@ def judge(found, rows):
         else:
             for q in sorted(inst - set(found[(p, n)])):
                 notes.append(f"{p} {n}: {q} no longer installs it")
+    if strict:
+        errors += [f"{x} (strict: drop the row or the installer)" for x in notes]
     return errors, notes
 
 
@@ -213,6 +216,8 @@ def self_test():
         subprocess.run(["git", "-C", td, "add", "-A"], check=True)
         errs, notes = judge(scan(td), rows)
         report("a row whose installer is gone passes with a note", not errs and len(notes) == 2)
+        errs, _ = judge(scan(td), rows, strict=True)
+        report("strict: a row whose installer is gone goes red", len(errs) == 2 and "strict" in errs[0])
 
         put(td, "crates/core/b/src/lib.rs", "pub fn set_tick_hook(f: fn()) {}\n")
         put(td, "kernel/src/boot/late.rs", "fn l() { b::set_tick_hook(f); set_tick_hook(f); }\n")
@@ -254,7 +259,7 @@ def main(argv):
     except (ValueError, OSError, subprocess.CalledProcessError) as e:
         print(f"hooks_lint: {e}")
         return 2
-    errors, notes = judge(found, rows)
+    errors, notes = judge(found, rows, "--strict" in argv)
     if errors:
         for e in errors[:20]:
             print(e)

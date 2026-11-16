@@ -83,6 +83,7 @@ so the sentence cannot go stale upward; lowering it is optional.
 
 Usage:
     python3 tools/lint/arch_cfg_lint.py                 # all ratchets (ci_check row)
+    python3 tools/lint/arch_cfg_lint.py --strict        # ... and a file below its row fails too
     python3 tools/lint/arch_cfg_lint.py --facade        # facade and sites ratchets (n0 tier row)
     python3 tools/lint/arch_cfg_lint.py --list [PATH]   # every cfg violation, with line
     python3 tools/lint/arch_cfg_lint.py --list-facade [PATH]  # every facade reference
@@ -683,10 +684,12 @@ def write_baselines(path, base):
             f.write(f"{n}\t{rel}\n")
 
 
-def check_counts(counts, base, what):
+def check_counts(counts, base, what, strict=False):
     """(errors, shrinkable) lists of strings for per-file `counts`
     ({relpath: [item, ...]}) against `base` ({relpath: allowed}); `what` names
-    the thing counted. Items are objects with `.line` or (line, name) tuples."""
+    the thing counted. Items are objects with `.line` or (line, name) tuples.
+    When strict a file below its row is an error too: the spare count would let
+    it rise again unseen."""
     def line(x):
         return x.line if hasattr(x, "line") else x[0]
     errors, shrink = [], []
@@ -699,6 +702,8 @@ def check_counts(counts, base, what):
         now = len(counts.get(rel, []))
         if now < cnt:
             shrink.append(f"{rel}: {cnt} -> {now}")
+    if strict:
+        errors += [f"{x} {what} (strict: run --update)" for x in shrink]
     return errors, shrink
 
 
@@ -738,16 +743,16 @@ def check_doc(nrefs, nfiles, root=REPO):
     return []
 
 
-def check(viol, base):
-    return check_counts(viol, base, "uncovered target_arch cfg")
+def check(viol, base, strict=False):
+    return check_counts(viol, base, "uncovered target_arch cfg", strict)
 
 
-def check_sites(sites, base):
-    return check_counts(sites, base, "target_arch sites in shared code")
+def check_sites(sites, base, strict=False):
+    return check_counts(sites, base, "target_arch sites in shared code", strict)
 
 
-def check_facade(refs, base):
-    return check_counts(refs, base, "facade references (azos_arch::<ISA-specific module>)")
+def check_facade(refs, base, strict=False):
+    return check_counts(refs, base, "facade references (azos_arch::<ISA-specific module>)", strict)
 
 
 def self_test():
@@ -945,6 +950,8 @@ def facade_self_test():
         put(td, "kernel/src/a.rs", "fn f() {}\n")
         e, sh = check_facade(facade(td), base())
         report("facade ratchet: a FIXED file passes and is reported", not e and bool(sh))
+        e, _ = check_facade(facade(td), base(), strict=True)
+        report("strict: a FIXED file goes red until --update", len(e) == len(sh) and "strict" in e[0])
         put(td, "kernel/src/a.rs", "fn f() { azos_arch::csr::read(); azos_arch::csr::write(); }\n")
         write_baselines(bl, {"cfg": {}, "facade": {r: len(v) for r, v in facade(td).items()}})
         e, _ = check_facade(facade(td), base())
@@ -1018,11 +1025,12 @@ def main(argv):
                 print(f"{rel}:{line}: {name}")
         print(f"total facade references: {nrefs} in {len(refs)} files")
         return 0
-    errors, shrink = check(viol, base["cfg"])
+    strict = "--strict" in argv and not any(f.startswith("--update") for f in argv)
+    errors, shrink = check(viol, base["cfg"], strict)
     if "--facade" in argv:
         errors, shrink = [], []
-    ferrors, fshrink = check_facade(refs, base["facade"])
-    serrors, sshrink = check_sites(sites, base["sites"])
+    ferrors, fshrink = check_facade(refs, base["facade"], strict)
+    serrors, sshrink = check_sites(sites, base["sites"], strict)
     ferrors += check_doc(nrefs, len(refs))
     if "--update-baseline" in argv:
         if errors and "--force" not in argv:
