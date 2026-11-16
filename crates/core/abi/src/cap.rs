@@ -252,6 +252,12 @@ pub const SHM_INPUT_FOCUS: u32 = 0x5354_000D;
 /// `READ|WRITE|MAP` to that server's row alone: the names the kernel asks
 /// about and the data the server answers with (`azos_devif::fs::Extent`).
 pub const SHM_FS_SHARE: u32 = 0x5354_000E;
+/// [`SHM_INPUT_EVENTS`] for the region the kernel shares with the ring-3 USB HID
+/// driver (`MemObj usb.hid`, Kconfig `DRV_USB_HID_PLACEMENT`), granted
+/// `READ|WRITE|MAP` to that driver's row alone: the rings of its claims and
+/// pipes, its events, and the DMA window the controller reaches on its behalf
+/// (`azos_usb::ring3`).
+pub const SHM_USB_HID: u32 = 0x5354_0012;
 /// [`SHM_KLOG_RING`]'s sink page: where `logd` says which security records it
 /// lost (`MemObj klog.ack`, Kconfig `SEC_LOG`, `logd`'s row alone).
 pub const SHM_KLOG_ACK: u32 = 0x5354_000F;
@@ -287,7 +293,7 @@ const _: () = {
     let keys = [
         SHM_INSPECT_PUBLIC, SHM_INSPECT_ADMIN, SHM_INPUT_EVENTS, SHM_CONSOLE_SCREEN, SHM_KLOG_RING,
         SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_KLOG_SEC, SHM_INSPECT_NAMES, SHM_INSPECT_RPC, SHM_INSPECT_MCP, SHM_INSPECT_COMPONENTS,
-        SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK, SHM_INSPECT_DEVICE, SHM_FS_SHARE,
+        SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK, SHM_INSPECT_DEVICE, SHM_FS_SHARE, SHM_USB_HID,
     ];
     let mut i = 0;
     while i < keys.len() {

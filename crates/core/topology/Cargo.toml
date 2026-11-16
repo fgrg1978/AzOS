@@ -189,6 +189,10 @@ ring3-driver-start = []
 # Its canary: the buzzer row loses `start = true` (the INA219 row keeps it),
 # so the `drivers: buzzer` row must go red on "no ring-3 driver registered".
 ring3-driver-start-canary = ["ring3-driver-start"]
+# Kconfig DRV_USB_HID_PLACEMENT = ring3, forwarded by the kernel's
+# `usb-hid-ring3`: the HIDDRV.ELF row (the ring-3 HID driver's one grant,
+# `MemObj usb.hid`) exists only with it.
+usb-hid-ring3 = []
 # Kconfig DRV_INA219_PLACEMENT = kernel, forwarded by the
 # kernel's `ina219-kernel`. The INADRV.ELF row (the ring-3 host's grants) is
 # not declared (`builder::INADRV_ROW`).

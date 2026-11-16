@@ -265,7 +265,7 @@ mod host {
         usb: alloc::boxed::Box<Host>,
         events: Consumer<'static, UsbEvent, EVENT_DEPTH>,
         /// What the controller's DMA reaches, for the class drivers' buffers.
-        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc"))]
+        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
         dma: (&'static dyn DmaDomain, u64),
     }
 
@@ -323,7 +323,7 @@ mod host {
     #[cfg(feature = "usb-uvc")]
     static CAMERA_SEEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(u8::MAX);
     /// The `usb` task, for [`usb_kick`].
-    #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc"))]
+    #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
     static USB_TID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
     /// Held by the `usb` task for the length of a service call, which sleeps in
@@ -422,14 +422,14 @@ mod host {
         }
         // The class drivers' buffers go under what the controller reaches,
         // which may be less than the bus allows (an xHCI without AC64, a DWC2).
-        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc"))]
+        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
         let reach = hc.dma_mask();
         // SAFETY: the controller started: every field is written.
         let usb = unsafe { slot.assume_init() };
         *STATE.lock() = Some(State {
             usb,
             events,
-            #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc"))]
+            #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
             dma: (domain, reach),
         });
         Ok(())
@@ -635,8 +635,10 @@ mod host {
         if let Some(st) = STATE.lock().as_mut() {
             st.usb.set_admission(admission());
         }
-        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc"))]
+        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
         let Some((domain, mask)) = STATE.lock().as_ref().map(|s| s.dma) else { return };
+        #[cfg(feature = "usb-hid-ring3")]
+        crate::boot::usb_hid::arm(domain, mask);
         #[cfg(feature = "usb-storage")]
         {
             let msc = Msc::new(KMem { domain }, KClock, mask, &RINGS[..]);
@@ -684,7 +686,7 @@ mod host {
             let cam = Uvc::new(KMem { domain }, KClock, mask, &RINGS[..], &POOL, want, camera_stamp);
             *CAMERA.lock() = Some(cam);
         }
-        #[cfg(not(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc")))]
+        #[cfg(not(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3")))]
         if STATE.lock().is_none() {
             return;
         }
@@ -693,7 +695,7 @@ mod host {
 
     /// Wake the `usb` task: a class driver queued a transfer, which the core
     /// moves to the controller on its next turn.
-    #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc"))]
+    #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
     pub(crate) fn usb_kick() {
         let tid = USB_TID.load(core::sync::atomic::Ordering::Acquire);
         if tid != 0 {
@@ -702,7 +704,7 @@ mod host {
     }
 
     fn usb_task(_arg: usize) {
-        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc"))]
+        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
         USB_TID.store(azos_sync::waitqueue::caller_tid(), core::sync::atomic::Ordering::Release);
         loop {
             service_once();
@@ -713,7 +715,7 @@ mod host {
     /// Until the next turn of the core is due: `USB_POLL_MS`, or sooner when
     /// a class driver kicks the task.
     fn nap() {
-        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc"))]
+        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
         {
             let ticks = azos_syscall::sleep::ms_to_ticks(nap_ms());
             if crate::boot::blk_block_until(azos_time::now().saturating_add(ticks)) {

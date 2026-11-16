@@ -308,6 +308,65 @@ config USB_HID_REFUSE_COMPOSITE
       n: such a device binds. A keyboard with vendor-specific interfaces (a
       gaming keyboard's lighting) is not affected.
 
+choice DRV_USB_HID_PLACEMENT
+    prompt "USB HID class driver: placement"
+    depends on USB_HID
+    default DRV_USB_HID_PLACEMENT_RING3 if DRV_RING3_DEFAULT
+    default DRV_USB_HID_PLACEMENT_KERNEL
+    help
+      Where the HID class logic (crates/drivers/usb-hid, one source) runs. The
+      USB core, the controller and the decision of which device may bind
+      (decision rule `usb-authorize`) stay in the kernel either way; the
+      driver sees only the interfaces the kernel offers it. Not read by any
+      safety decision, so both are allowed. A HID driver holds the authority a
+      keyboard has: what it types reaches the console and the input stream.
+
+    config DRV_USB_HID_PLACEMENT_KERNEL
+        bool "kernel"
+        help
+          The class driver is registered with the core and runs in the `usb`
+          task (kernel/src/boot/usb_hid.rs), as it always has. A fault in the
+          report decoder is a kernel fault. The code is the same as without
+          this choice: no region, no door task, no extra call.
+
+    config DRV_USB_HID_PLACEMENT_RING3
+        # cargo-feature: usb-hid-ring3
+        bool "ring3"
+        help
+          Kernel feature `usb-hid-ring3`: the class logic runs in HIDDRV.ELF
+          (userspace/drivers/hid_drv), started from its topology row and
+          supervised by the component manager. It reaches the USB core through
+          one region the kernel shares with it (`MemObj usb.hid`,
+          azos_usb::ring3): rings for the claims the kernel offers, the pipes'
+          transfers and the driver's events, and a DMA window the kernel
+          mapped for the controller. The driver holds no bus address and no
+          Device capability; the kernel checks every offset against the
+          window and every claim against what it offered. A report costs a
+          wake of the driver and one more of the `usb` task (the doors), on
+          top of the kernel placement's path; input is not real time, and the
+          kernel's own poll period (USB_POLL_MS) bounds both placements.
+
+endchoice
+
+config USB_RING3
+    # cargo-feature: usb-ring3
+    bool
+    default y if DRV_USB_HID_PLACEMENT_RING3
+    help
+      Derived: some USB class driver is placed in ring 3. Kernel feature
+      `usb-ring3`: the region and the door task of kernel/src/boot/usb_ring3.rs.
+
+config USB_HID_RING3_WINDOW_KB
+    int "USB HID driver in ring 3: DMA window (KiB)"
+    depends on DRV_USB_HID_PLACEMENT_RING3
+    range 64 4096
+    default 64
+    help
+      The memory the controller reaches for the ring-3 HID driver: one page
+      per interface for its descriptor and report buffers (USB_HID_MAX_IFACES
+      of them) fits well below the default. Rounded up to 64 KiB, the largest
+      page the kernel maps for a device, so the window is one mapping.
+
 config USB_STORAGE
     # cargo-feature: usb-storage
     bool "USB mass storage (bulk-only sticks and disks) as a block device"

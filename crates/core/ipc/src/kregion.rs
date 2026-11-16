@@ -8,7 +8,8 @@
 //! writing; `fs.share` (the names and data the kernel exchanges with a ring-3
 //! file server, `azos_fs::endpoint`) and `klog.ack` (the log sink's page, where
 //! it says which security records it lost), for reading and writing; and
-//! `klog.ring` (the structured kernel log, whose readers keep their own
+//! `usb.hid` (the region of the ring-3 USB HID driver, `azos_usb::ring3`), also
+//! for reading and writing; and `klog.ring` (the structured kernel log, whose readers keep their own
 //! cursors) and `klog.sec` (its security ring alone, the region's last pages)
 //! for reading only.
 //!
@@ -44,6 +45,7 @@ static KLOG_RING: AtomicU32 = AtomicU32::new(NONE);
 static FS_SHARE: AtomicU32 = AtomicU32::new(NONE);
 static KLOG_ACK: AtomicU32 = AtomicU32::new(NONE);
 static KLOG_SEC: AtomicU32 = AtomicU32::new(NONE);
+static USB_HID: AtomicU32 = AtomicU32::new(NONE);
 
 /// What a row asks for and the capability carries.
 pub const RW: CapPerms = CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP);
@@ -65,6 +67,8 @@ pub const TARGET_FS_SHARE: &str = "fs.share";
 pub const TARGET_KLOG_ACK: &str = "klog.ack";
 /// The target of the kernel log's security ring alone.
 pub const TARGET_KLOG_SEC: &str = "klog.sec";
+/// The target of the region shared with the ring-3 USB HID driver (its row's alone).
+pub const TARGET_USB_HID: &str = "usb.hid";
 
 /// Which region.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,6 +80,7 @@ pub enum Region {
     FsShare,
     KlogAck,
     KlogSec,
+    UsbHid,
 }
 
 impl Region {
@@ -88,13 +93,14 @@ impl Region {
             Region::FsShare => &FS_SHARE,
             Region::KlogAck => &KLOG_ACK,
             Region::KlogSec => &KLOG_SEC,
+            Region::UsbHid => &USB_HID,
         }
     }
 
     /// The rights a row for this region asks for, and the capability carries.
     pub const fn perms(self) -> CapPerms {
         match self {
-            Region::InputEvents | Region::InputFocus | Region::ConsoleScreen | Region::FsShare | Region::KlogAck => RW,
+            Region::InputEvents | Region::InputFocus | Region::ConsoleScreen | Region::FsShare | Region::KlogAck | Region::UsbHid => RW,
             Region::KlogRing | Region::KlogSec => VIEW,
         }
     }
@@ -108,6 +114,7 @@ impl Region {
             TARGET_FS_SHARE => Some(Region::FsShare),
             TARGET_KLOG_ACK => Some(Region::KlogAck),
             TARGET_KLOG_SEC => Some(Region::KlogSec),
+            TARGET_USB_HID => Some(Region::UsbHid),
             _ => None,
         }
     }
@@ -158,7 +165,7 @@ pub fn seed_mint_any(tid: u32, target: &str, perms: CapPerms) -> Option<CapHandl
 /// returned as given (it then matches nothing: a key is above every pool
 /// index).
 pub fn lookup_resource(resource: u32) -> u32 {
-    use azos_abi::cap::{SHM_CONSOLE_SCREEN, SHM_FS_SHARE, SHM_INPUT_EVENTS, SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_KLOG_RING, SHM_KLOG_SEC};
+    use azos_abi::cap::{SHM_CONSOLE_SCREEN, SHM_FS_SHARE, SHM_INPUT_EVENTS, SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_KLOG_RING, SHM_KLOG_SEC, SHM_USB_HID};
     let region = match resource {
         SHM_INPUT_EVENTS => Region::InputEvents,
         SHM_INPUT_FOCUS => Region::InputFocus,
@@ -167,6 +174,7 @@ pub fn lookup_resource(resource: u32) -> u32 {
         SHM_FS_SHARE => Region::FsShare,
         SHM_KLOG_ACK => Region::KlogAck,
         SHM_KLOG_SEC => Region::KlogSec,
+        SHM_USB_HID => Region::UsbHid,
         _ => return resource,
     };
     match published(region) {
@@ -201,6 +209,7 @@ mod tests {
         publish(Region::FsShare, NONE);
         publish(Region::KlogAck, NONE);
         publish(Region::KlogSec, NONE);
+        publish(Region::UsbHid, NONE);
     }
 
     #[test]

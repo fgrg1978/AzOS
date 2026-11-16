@@ -118,3 +118,5 @@
 5	userspace/tests/ipctest/src/main.rs	shared memory and ring windows
 2	userspace/tests/mempress/src/main.rs	test pages
 2	userspace/tests/syscall_test/src/main.rs	a test page
+2	crates/drivers/usb/src/ring3/layout.rs	the region's header words, in RAM the kernel shares with the driver
+1	crates/drivers/usb/src/ring3/port.rs	the window's zeroing, in the same shared RAM

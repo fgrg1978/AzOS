@@ -56,6 +56,7 @@ pub mod fuzz_entry;
 pub mod dwc2_mock;
 pub mod harness;
 pub mod mock;
+pub mod ring3_rig;
 
 #[cfg(test)]
 mod abort;
@@ -70,6 +71,8 @@ mod dwc2;
 mod msc;
 #[cfg(test)]
 mod ports;
+#[cfg(test)]
+mod ring3;
 #[cfg(test)]
 mod reset;
 #[cfg(test)]

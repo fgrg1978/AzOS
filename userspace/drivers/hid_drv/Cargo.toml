@@ -1,0 +1,30 @@
+[package]
+name = "hid_drv"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "Ring-3 host of crates/drivers/usb-hid (the USB HID class driver). Maps the region the kernel shares with it (MemObj usb.hid), takes the claims the kernel offers over the region's rings, and runs the same HidClass the kernel's placement runs, over azos_usb's ring-3 port. Excluded from workspace; built standalone like rng_drv."
+
+[dependencies]
+azos_libsys = { path = "../../../crates/core/libsys" }
+azos_abi = { path = "../../../crates/core/abi" }
+azos_usb = { path = "../../../crates/drivers/usb" }
+azos_usb_hid = { path = "../../../crates/drivers/usb-hid" }
+azos_rings = { path = "../../../crates/core/rings" }
+azos_limits = { path = "../../../crates/core/limits" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+# Standalone, as rng_drv: see gpio_drv's Cargo.toml.
+[workspace]
+
+# The FAT32 image this crate builds and its board-volume default
+# (tools/build/gen_userspace_kconfig.py -> make config, "Userspace programs").
+[package.metadata.azos]
+topology = true
+depends = "DRV_USB_HID_PLACEMENT_RING3"
+start = "DRV_USB_HID_PLACEMENT_RING3"
