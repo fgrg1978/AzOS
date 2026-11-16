@@ -18,13 +18,10 @@ use azos_azmod::{Host, Refusal};
 use azos_drv_sys::{kprintln, kwarn};
 use azos_drvkit::az::{grant, place, Grant};
 
-/// The ISA a module of this kernel is built for.
-pub(crate) const ISA: azos_azmod::Isa = if cfg!(target_arch = "riscv64") {
-    azos_azmod::Isa::Riscv64
-} else if cfg!(target_arch = "aarch64") {
-    azos_azmod::Isa::Aarch64
-} else {
-    azos_azmod::Isa::X86_64
+/// The ISA a module of this kernel is built for: its own images'.
+pub(crate) const ISA: azos_azmod::Isa = match azos_azmod::Isa::of_machine(<azos_arch::ArchImpl as azos_arch::ArchPlatform>::ELF_MACHINE) {
+    Some(isa) => isa,
+    None => panic!("a kernel ISA the module loader does not know"),
 };
 
 /// The handle of the one I2C device a ring-0 module is granted.
