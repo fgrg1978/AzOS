@@ -274,13 +274,14 @@ $(OUT_BUILD)/disk-envelope.img $(OUT_BUILD)/disk-companionlies.img \
 # (through COMPMGR.ELF, the component manager, which carries the rows since
 # the kernel stopped starting them), so this is the one gate disk that starts
 # BUZZDRV.ELF and INADRV.ELF; no other scenario gains their tasks.
-$(OUT_BUILD)/disk-drv.img: $(OUT_BUILD)/disk-drvbase.img $(BUZZ_DRV_ELF) $(INA_DRV_ELF) $(RNG_DRV_ELF) $(RTC_DRV_ELF) $(COMPMGR_ELF) $(INA219_AZ_RV64)
+$(OUT_BUILD)/disk-drv.img: $(OUT_BUILD)/disk-drvbase.img $(BUZZ_DRV_ELF) $(INA_DRV_ELF) $(RNG_DRV_ELF) $(RTC_DRV_ELF) $(HID_DRV_ELF) $(COMPMGR_ELF) $(INA219_AZ_RV64)
 	cp $(OUT_BUILD)/disk-drvbase.img $@
 	mcopy -i $@ $(BUZZ_DRV_ELF) ::BUZZDRV.ELF
 	mcopy -i $@ $(INA_DRV_ELF) ::INADRV.ELF
 	$(if $(INA219_AZ_RV64),mcopy -i $@ $(INA219_AZ_RV64) ::INA219.AZ)
 	mcopy -i $@ $(RNG_DRV_ELF) ::RNGDRV.ELF
 	mcopy -i $@ $(RTC_DRV_ELF) ::RTCDRV.ELF
+	mcopy -i $@ $(HID_DRV_ELF) ::HIDDRV.ELF
 	mcopy -i $@ $(COMPMGR_ELF) ::COMPMGR.ELF
 	@echo "[DISK] FAT32 image: $@ (ring-3 drivers BUZZDRV.ELF, INADRV.ELF, RNGDRV.ELF, RTCDRV.ELF, and COMPMGR.ELF, which starts them)"
 
@@ -581,13 +582,14 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(OUT_BUILD)/disk-aarc
 	@echo "[DISK] aarch64 FAT32 image: $@ (autorun=$(AUTORUN_ELF_AARCH64))"
 
 # See `build/disk-drv.img`.
-$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drv.img: $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(BUZZ_DRV_ELF_AARCH64) $(INA_DRV_ELF_AARCH64) $(RNG_DRV_ELF_AARCH64) $(RTC_DRV_ELF_AARCH64) $(COMPMGR_ELF_AARCH64) $(INA219_AZ_AARCH64)
+$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drv.img: $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(BUZZ_DRV_ELF_AARCH64) $(INA_DRV_ELF_AARCH64) $(RNG_DRV_ELF_AARCH64) $(RTC_DRV_ELF_AARCH64) $(HID_DRV_ELF_AARCH64) $(COMPMGR_ELF_AARCH64) $(INA219_AZ_AARCH64)
 	cp $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $@
 	mcopy -i $@ $(BUZZ_DRV_ELF_AARCH64) ::BUZZDRV.ELF
 	mcopy -i $@ $(INA_DRV_ELF_AARCH64) ::INADRV.ELF
 	$(if $(INA219_AZ_AARCH64),mcopy -i $@ $(INA219_AZ_AARCH64) ::INA219.AZ)
 	mcopy -i $@ $(RNG_DRV_ELF_AARCH64) ::RNGDRV.ELF
 	mcopy -i $@ $(RTC_DRV_ELF_AARCH64) ::RTCDRV.ELF
+	mcopy -i $@ $(HID_DRV_ELF_AARCH64) ::HIDDRV.ELF
 	mcopy -i $@ $(COMPMGR_ELF_AARCH64) ::COMPMGR.ELF
 	@echo "[DISK] aarch64 FAT32 image: $@ (ring-3 drivers BUZZDRV.ELF, INADRV.ELF, RNGDRV.ELF, RTCDRV.ELF, and COMPMGR.ELF, which starts them)"
 
@@ -1031,6 +1033,7 @@ $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_BUILD)/disk-x86_64-captest.img $(OUT_
 	mcopy -i $@ $(INA_DRV_ELF_X86_64) ::INADRV.ELF
 	$(if $(INA219_AZ_X86_64),mcopy -i $@ $(INA219_AZ_X86_64) ::INA219.AZ)
 	mcopy -i $@ $(RNG_DRV_ELF_X86_64) ::RNGDRV.ELF
+	mcopy -i $@ $(HID_DRV_ELF_X86_64) ::HIDDRV.ELF
 	mcopy -i $@ $(MLSRV_ELF_X86_64) ::MLSRV.ELF
 	mmd -i $@ ::PKG
 	mmd -i $@ ::AUDIT

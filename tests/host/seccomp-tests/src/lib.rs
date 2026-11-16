@@ -1545,6 +1545,12 @@ mod image_profiles {
             // The device logic, shared with nothing that makes a syscall.
             src!("crates/drivers/virtio-rng/src/lib.rs"),
         ]),
+        ("HIDDRV.ELF", Lang::Rust, &[
+            src!("userspace/drivers/hid_drv/src/main.rs"),
+            // The class logic and the boundary, shared with the kernel placement:
+            // no syscalls.
+            src!("crates/drivers/usb-hid/src/driver.rs"),
+        ]),
         // The user shell. Its modules other than
         // `main.rs` are pure (no syscalls), listed so a call added to one of
         // them is still derived.
@@ -4096,14 +4102,16 @@ mod image_profiles {
         // +1 on each of aarch64 and x86_64 with the ring-3 virtio-rng driver
         // (RNGDRV.ELF; riscv64's is in `rust_images`).
         // +1 on each of riscv64 (in `rust_images`) and aarch64 with the ring-3 RTC
-        // driver (RTCDRV.ELF; not on x86_64, whose CMOS clock stays the kernel's).
+        // driver (RTCDRV.ELF; not on x86_64, whose CMOS clock stays the kernel's),
+        // and +1 on each of aarch64 and x86_64 with the ring-3 USB HID driver
+        // (HIDDRV.ELF; riscv64's is in `rust_images`).
         // +1 on each of riscv64 (in `rust_images`), aarch64 and x86_64 with the
         // basic utilities' image (COREUTIL.ELF), and again with the ring-3 ext4
         // server (EXT4D.ELF), and again with the reference auditor (AUDREF.ELF).
         assert_eq!(
             recipes,
-            rust_images + 48 + 1 + 47 + 3,
-            "expected {rust_images} riscv64 + 48 aarch64 + 1 board + 47 x86_64 + 3 runtime $(USPACE_BUILD) recipes",
+            rust_images + 49 + 1 + 48 + 3,
+            "expected {rust_images} riscv64 + 49 aarch64 + 1 board + 48 x86_64 + 3 runtime $(USPACE_BUILD) recipes",
         );
         // The SDK's recipes: WHY.ELF on three ISAs and the SDK's own test, sdktest,
         // on three.

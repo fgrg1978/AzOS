@@ -23,3 +23,9 @@ azos_limits      = { package = "azos_limits_drivers", path = "../../core/limits/
 azos_devif       = { workspace = true }
 azos_rings       = { workspace = true }
 azos_decision    = { workspace = true }
+
+[features]
+# The proxy offers the driver a claim without asking the policy.
+canary-ring3-no-admission = []
+# The kernel takes an event word that names no interface for an event.
+canary-ring3-event-dev = []

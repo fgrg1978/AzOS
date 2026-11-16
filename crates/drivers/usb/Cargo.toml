@@ -79,6 +79,13 @@ canary-msc-medium-retried = []
 canary-msc-look-ignores-failure = []
 # A class driver that gives up on its device does not charge the port.
 canary-give-up-uncharged = []
+# The bridge hands a transfer's window offset to the controller without checking
+# it lies inside the window.
+canary-window-unchecked = []
+# The bridge serves a request for a claim it never offered the driver.
+canary-claim-unchecked = []
+# The bridge skips the cache maintenance of a transfer's range.
+canary-bridge-no-sync = []
 # The strike, window and ban limits are the constants of the default Kconfig.
 canary-limits-fixed = []
 # Mass storage charges the port for a unit that never becomes ready.

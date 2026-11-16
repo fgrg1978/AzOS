@@ -125,6 +125,10 @@ pub(crate) mod usb;
 // Kconfig USB_HID: the kernel's side of the USB HID class driver (the sink of its events).
 #[cfg(feature = "usb-hid")]
 mod usb_hid;
+// Kconfig DRV_USB_HID_PLACEMENT = ring3 (and the other class drivers placed there): the region
+// and the door a ring-3 USB class driver is served through.
+#[cfg(feature = "usb-ring3")]
+mod usb_ring3;
 #[cfg(feature = "virtio-input")]
 mod input_irq;
 #[cfg(feature = "virtio-input")]

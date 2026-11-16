@@ -133,6 +133,125 @@ captest-row = ["use-robot", "azos_topology/captest-row"]
 topo-verify-skip-canary = ["azos_topology/topo-verify-skip-canary"]
 topo-sched-hash-canary = ["azos_topology/topo-sched-hash-canary"]
 topo-device-canary = ["azos_topology/topo-device-canary"]
+# Gate row `usb: unadmitted stick is refused`: the development topology ends its
+# [usb.*] rows with a deny-all.
+usb-deny-test = ["azos_topology/usb-deny-test"]
+# Gate row `usb: a listed device is admitted, an unlisted one refused and recorded`: a row
+# admitting mass-storage interfaces comes before the deny-all.
+usb-listed-test = ["azos_topology/usb-listed-test"]
+# Gate canary of the same row: every interface is admitted whatever the rows say.
+usb-admit-all-canary = ["azos_usb/canary-admit-all"]
+topo-replay-canary = ["azos_topology/topo-replay-canary"]
+# Per-function `#[wcet(...)]` runtime telemetry. Default OFF (CI gate
+# rejected, KILL2). Opt-in on real hardware (VF2/K1) where rdcycle is reliable.
+wcet = ["azos_drv_sys/wcet"]
+# F4: irq-in-syscall-probe -- a syscall the ecall arm intercepts
+# before normal dispatch, which spins ~50 ms reading `time` while the timer
+# fires (-smp 1), to prove the O3.1 nested-trap fix in
+# kernel/src/entry/riscv64/asm/trap_entry.S (trap_return's sstatus-before-
+# sscratch ordering) actually closes the corruption window: it must FAIL
+# against the old asm with enable_all() on, and PASS against the fixed asm.
+# Opt-in only -- not part of `qemu` or any board feature.
+irq-in-syscall-probe = []
+# Native PCI/ECAM enumeration + virtio-pci modern
+# transport. QEMU `virt` (both ISAs; the built-in ECAM constants of
+# `main.rs` apply to the `qemu` board only), any tree with a
+# `pci-host-ecam-generic` node, and, with `pci-soc-host`, the VF2 and Pi 5
+# controllers. K1's root complex has no bring-up flow yet.
+pci = ["azos_drv_virtio/pci", "azos_pci"]
+# Kconfig PCI_SOC_HOST: the SoC PCIe host controllers (JH7110 PLDA, BCM2712
+# brcmstb) brought up from the device tree before the enumeration, with their
+# clocks and resets from the SoC frameworks (kernel/src/boot/pci.rs).
+pci-soc-host = ["pci", "soc"]
+# Kconfig DRV_NVME: the native NVMe driver as the boot block device (needs the
+# PCI bring-up: ECAM, BAR window, MSI route).
+nvme = ["pci", "azos_drv_block/nvme"]
+# Kconfig DRV_AHCI: the native AHCI SATA host as the boot block device (same PCI
+# bring-up: BAR 5, one MSI).
+ahci = ["pci", "azos_drv_block/ahci"]
+# Kconfig DRV_E1000E: the native Intel e1000e NIC over PCI (same PCI bring-up).
+e1000e = ["pci", "azos_drv_net/e1000e"]
+# Kconfig DRV_IGC: the native Intel I225/I226 2.5 GbE NIC over PCI (same PCI bring-up).
+igc = ["pci", "azos_drv_net/igc"]
+# Gate canary only: the PRP list pointer is wrong; `[NVME] prp selftest` must say FAIL.
+nvme-prp-canary = ["nvme", "azos_drv_block/nvme-prp-canary"]
+# Kconfig WDT_BCM2835_PM: the Raspberry Pi's PM block as the hardware watchdog
+# and the reset handler of a Pi without PSCI (`azos_drv_sys::wdt::pm_attach`,
+# kernel/src/boot/hwbus.rs).
+wdt-bcm2835-pm = ["azos_drv_sys/wdt-bcm2835-pm"]
+wdt-bcm2835-pm-arm = ["wdt-bcm2835-pm", "azos_drv_sys/wdt-bcm2835-pm-arm"]
+# Kconfig USB_HOST: the native USB host core (crates/drivers/usb): device
+# enumeration, hubs, pipes, the class-driver interface, the `usb` task.
+usb-host = ["dep:azos_usb", "dep:azos_drvkit"]
+# A controller under the USB host core, either kind (derived: USB_XHCI or
+# USB_DWC2 turns it on; azos_soc is the device tree reader the probes read
+# `dr_mode` with, not the SOC_FRAMEWORKS feature).
+usb-hc = ["usb-host", "dep:azos_soc"]
+# Kconfig USB_XHCI: the xHCI controller the hardware bus binds (PCI class
+# 0C0330, a device-tree `generic-xhci` node, or `snps,dwc3` with dr_mode host).
+usb-xhci = ["usb-hc"]
+# Kconfig USB_DWC2: the DesignWare USB 2.0 core in host mode (the Raspberry
+# Pi's `brcm,bcm2835-usb`, `snps,dwc2`), under the same core.
+usb-dwc2 = ["usb-hc", "azos_usb/dwc2"]
+# Kconfig USB_HID: the HID class driver of the USB host (crates/drivers/usb-hid):
+# keyboards and mice into the console's input ring and the terminal server's
+# event ring (kernel/src/boot/usb_hid.rs).
+usb-hid = ["usb-hc", "dep:azos_usb_hid"]
+# A USB class driver placed in ring 3 (derived: any DRV_USB_<CLASS>_PLACEMENT
+# ring3 turns it on): the region and the door task
+# (kernel/src/boot/usb_ring3.rs); the `usb` task is woken by the door, as it is
+# by a kernel class driver that queued a transfer.
+usb-ring3 = ["usb-hc"]
+# Kconfig DRV_USB_HID_PLACEMENT = ring3: the HID class driver runs in
+# HIDDRV.ELF (userspace/drivers/hid_drv) behind azos_usb_hid::ring3::Proxy, with
+# the same class logic as `usb-hid` in the kernel. The built-in topology
+# declares its row.
+usb-hid-ring3 = ["usb-hid", "usb-ring3", "azos_topology/usb-hid-ring3"]
+# Kconfig USB_STORAGE: the mass-storage class driver, as a disk behind its own
+# request queue (crates/drivers/usb-msc).
+usb-storage = ["usb-hc", "dep:azos_usb_msc"]
+# A USB network function as a NIC (derived: USB_CDC or USB_SMSC95XX turns
+# it on; the adapter is crates/drivers/usb-net).
+usb-net = ["usb-hc", "dep:azos_usb_net"]
+# Kconfig USB_STORAGE_VOLUME: the stick's FAT32 volume mounted beside /fat
+# (crates/fs/src/usbvol.rs).
+usb-storage-volume = ["usb-storage", "azos_fs/usb-volume"]
+# Kconfig FS_EXT4_RING3: an ext4 volume served read-only by EXT4D.ELF and
+# mounted from its `[volume.NAME]` row (`format = "ext4"`) through
+# `azos_fs::endpoint` (kernel/src/boot/ext4.rs).
+fs-ext4-ring3 = ["azos_fs/endpoint-fs"]
+# Canary: the ext4 mount takes the server's short read as it comes; the QEMU
+# row's size check must fail.
+endpoint-short-read-canary = ["fs-ext4-ring3", "azos_fs/endpoint-short-read-canary"]
+# Kconfig USB_CDC: the CDC class driver: ECM/NCM as a NIC of the network device
+# table (crates/drivers/usb-net), ACM as a `Uart` port
+# (kernel/src/boot/usb/serial.rs).
+usb-cdc = ["usb-net"]
+# Kconfig USB_SMSC95XX: the SMSC LAN95xx USB Ethernet function as a NIC
+# (crates/drivers/usb/src/class/smsc95xx.rs; the Raspberry Pi 3 B's Ethernet).
+usb-smsc95xx = ["usb-net"]
+# Kconfig USB_CDC_CONSOLE: the console over the CDC-ACM function
+# (kernel/src/boot/usb/console.rs); taps the console through the drv_sys hook.
+usb-cdc-console = ["usb-cdc", "azos_drv_sys/console-mirror"]
+# Kconfig USB_UVC: the USB video class driver (crates/drivers/usb/src/class/uvc.rs)
+# as a producer of the frame class's pool of the camera pipeline
+# (kernel/src/tasks/cam_capture.rs, which `use-robot` compiles).
+usb-uvc = ["usb-hc", "use-robot", "azos_usb/uvc"]
+# An IOMMU in front of the PCI functions, one feature per
+# flavour (Kconfig IOMMU_*): the RISC-V IOMMU (QEMU riscv64 `virt` with
+# `-device riscv-iommu-pci`), Arm SMMUv3 (aarch64 `virt` with
+# `-machine virt,iommu=smmuv3`), Intel VT-d (x86_64 q35 `-device
+# intel-iommu`, found in the ACPI DMAR) and AMD-Vi (the ACPI IVRS). Each needs
+# `pci` for there to be a device to translate.
+# Gate canary only: the virtio-net TX buffers are left out of the NIC's
+# translating domain; its first transmitted frame must be refused and logged.
+iommu-tx-canary = ["azos_drv_virtio/iommu-tx-canary"]
+iommu-riscv = ["pci", "azos_iommu", "dep:azos_drvkit"]
+iommu-smmuv3 = ["pci", "azos_iommu", "dep:azos_drvkit"]
+iommu-vtd = ["pci", "azos_iommu", "dep:azos_drvkit"]
+iommu-amdvi = ["pci", "azos_iommu", "dep:azos_drvkit"]
+# Kconfig NET: network bring-up, the net-poll task and the network clients.
+net = []
 # Kconfig AUTORUN: the boot's `autorun` task (CONFIG.INI `autorun=<path>`).
 autorun = []
 # The timer is armed for the deadline of a sleeper the delayed sweep left, already past.
@@ -496,17 +615,14 @@ rvv  = ["azos_arch/rvv", "azos_camera?/rvv"]
 dma-contig-canary = []
 # Per-function `#[wcet(...)]` runtime telemetry. Default OFF (CI gate
 # rejected, KILL2). Opt-in on real hardware (VF2/K1) where rdcycle is reliable.
-wcet = ["azos_drv_sys/wcet"]
 # Native PCI/ECAM enumeration + virtio-pci modern
 # transport. QEMU `virt` (both ISAs; the built-in ECAM constants of
 # `main.rs` apply to the `qemu` board only), any tree with a
 # `pci-host-ecam-generic` node, and, with `pci-soc-host`, the VF2 and Pi 5
 # controllers. K1's root complex has no bring-up flow yet.
-pci = ["azos_drv_virtio/pci", "azos_pci"]
 # Kconfig PCI_SOC_HOST: the SoC PCIe host controllers (JH7110 PLDA, BCM2712
 # brcmstb) brought up from the device tree before the enumeration, with their
 # clocks and resets from the SoC frameworks (kernel/src/boot/pci.rs).
-pci-soc-host = ["pci", "soc"]
 # An IOMMU in front of the PCI functions, one feature per
 # flavour (Kconfig IOMMU_*): the RISC-V IOMMU (QEMU riscv64 `virt` with
 # `-device riscv-iommu-pci`), Arm SMMUv3 (aarch64 `virt` with
@@ -515,11 +631,6 @@ pci-soc-host = ["pci", "soc"]
 # `pci` for there to be a device to translate.
 # Gate canary only: the virtio-net TX buffers are left out of the NIC's
 # translating domain; its first transmitted frame must be refused and logged.
-iommu-tx-canary = ["azos_drv_virtio/iommu-tx-canary"]
-iommu-riscv = ["pci", "azos_iommu", "dep:azos_drvkit"]
-iommu-smmuv3 = ["pci", "azos_iommu", "dep:azos_drvkit"]
-iommu-vtd = ["pci", "azos_iommu", "dep:azos_drvkit"]
-iommu-amdvi = ["pci", "azos_iommu", "dep:azos_drvkit"]
 # Kconfig FW_DEVICE_TREE (every ISA but x86_64): the early boot parses the
 # firmware's device tree (`kernel/src/boot/early.rs`, `console_mode.rs`).
 fw-device-tree = []
@@ -725,10 +836,8 @@ cap-table-cross-type-canary = ["azos_caps/cap-table-cross-type-canary"]
 # sscratch ordering) actually closes the corruption window: it must FAIL
 # against the old asm with enable_all() on, and PASS against the fixed asm.
 # Opt-in only -- not part of `qemu` or any board feature.
-irq-in-syscall-probe = []
 # Canary: the ext4 mount takes the server's short read as it comes; the QEMU
 # row's size check must fail.
-endpoint-short-read-canary = ["fs-ext4-ring3", "azos_fs/endpoint-short-read-canary"]
 # Leave the vDSO's rdtime flag clear, so libsys `uptime()` traps.
 vdso-force-syscall = []
 # Gate canary only: the boot launcher ignores safe mode, so safe mode
@@ -917,14 +1026,10 @@ vdso-write-window = ["qemu", "azos_mm/vdso-write-window"]
 
 # ===== features: Network =====
 # Kconfig DRV_E1000E: the native Intel e1000e NIC over PCI (same PCI bring-up).
-e1000e = ["pci", "azos_drv_net/e1000e"]
 # Kconfig DRV_IGC: the native Intel I225/I226 2.5 GbE NIC over PCI (same PCI bring-up).
-igc = ["pci", "azos_drv_net/igc"]
 # A USB network function as a NIC (derived: USB_CDC or USB_SMSC95XX turns
 # it on; the adapter is crates/drivers/usb-net).
-usb-net = ["usb-hc", "dep:azos_usb_net"]
 # Kconfig NET: network bring-up, the net-poll task and the network clients.
-net = []
 # Temporary: prints how long an ARP resolution actually took, to set the
 # budget from data instead of by argument.
 arp-timing = ["qemu", "azos_net/arp-timing"]
@@ -1136,8 +1241,6 @@ deadline-hart-canary = ["azos_topology/deadline-hart-canary"]
 # Kconfig WDT_BCM2835_PM: the Raspberry Pi's PM block as the hardware watchdog
 # and the reset handler of a Pi without PSCI (`azos_drv_sys::wdt::pm_attach`,
 # kernel/src/boot/hwbus.rs).
-wdt-bcm2835-pm = ["azos_drv_sys/wdt-bcm2835-pm"]
-wdt-bcm2835-pm-arm = ["wdt-bcm2835-pm", "azos_drv_sys/wdt-bcm2835-pm-arm"]
 # Gate-only: makes early boot call `sys_fork_impl` from kernel context, so
 # fork-refusal site 1 (`KernelTask`) fires deterministically on BOTH ISAs and
 # the gate can observe the per-site diagnostic actually firing. A counter no
@@ -1315,22 +1418,16 @@ udf-lean-canary = ["linux-abi-test"]
 # security floor and the exec check refuses them.
 # Kconfig DRV_NVME: the native NVMe driver as the boot block device (needs the
 # PCI bring-up: ECAM, BAR window, MSI route).
-nvme = ["pci", "azos_drv_block/nvme"]
 # Kconfig DRV_AHCI: the native AHCI SATA host as the boot block device (same PCI
 # bring-up: BAR 5, one MSI).
-ahci = ["pci", "azos_drv_block/ahci"]
 # Gate canary only: the PRP list pointer is wrong; `[NVME] prp selftest` must say FAIL.
-nvme-prp-canary = ["nvme", "azos_drv_block/nvme-prp-canary"]
 # Kconfig USB_STORAGE: the mass-storage class driver, as a disk behind its own
 # request queue (crates/drivers/usb-msc).
-usb-storage = ["usb-hc", "dep:azos_usb_msc"]
 # Kconfig USB_STORAGE_VOLUME: the stick's FAT32 volume mounted beside /fat
 # (crates/fs/src/usbvol.rs).
-usb-storage-volume = ["usb-storage", "azos_fs/usb-volume"]
 # Kconfig FS_EXT4_RING3: an ext4 volume served read-only by EXT4D.ELF and
 # mounted from its `[volume.NAME]` row (`format = "ext4"`) through
 # `azos_fs::endpoint` (kernel/src/boot/ext4.rs).
-fs-ext4-ring3 = ["azos_fs/endpoint-fs"]
 # Kconfig PKG_BOOT_APPLY: the boot-time apply of staged packages
 # (`kernel/src/boot/pkg_boot.rs`, `pkg_apply.rs`).
 pkg-boot-apply = []
@@ -1411,44 +1508,31 @@ virtio-input-canary = ["virtio-input", "azos_drv_virtio/input-rx-canary"]
 ps2 = []
 # Gate row `usb: unadmitted stick is refused`: the development topology ends its
 # [usb.*] rows with a deny-all.
-usb-deny-test = ["azos_topology/usb-deny-test"]
 # Gate row `usb: a listed device is admitted, an unlisted one refused and recorded`: a row
 # admitting mass-storage interfaces comes before the deny-all.
-usb-listed-test = ["azos_topology/usb-listed-test"]
 # Gate canary of the same row: every interface is admitted whatever the rows say.
-usb-admit-all-canary = ["azos_usb/canary-admit-all"]
-topo-replay-canary = ["azos_topology/topo-replay-canary"]
 # Kconfig USB_HOST: the native USB host core (crates/drivers/usb): device
 # enumeration, hubs, pipes, the class-driver interface, the `usb` task.
-usb-host = ["dep:azos_usb", "dep:azos_drvkit"]
 # A controller under the USB host core, either kind (derived: USB_XHCI or
 # USB_DWC2 turns it on; azos_soc is the device tree reader the probes read
 # `dr_mode` with, not the SOC_FRAMEWORKS feature).
-usb-hc = ["usb-host", "dep:azos_soc"]
 # Kconfig USB_XHCI: the xHCI controller the hardware bus binds (PCI class
 # 0C0330, a device-tree `generic-xhci` node, or `snps,dwc3` with dr_mode host).
-usb-xhci = ["usb-hc"]
 # Kconfig USB_DWC2: the DesignWare USB 2.0 core in host mode (the Raspberry
 # Pi's `brcm,bcm2835-usb`, `snps,dwc2`), under the same core.
-usb-dwc2 = ["usb-hc", "azos_usb/dwc2"]
 # Kconfig USB_HID: the HID class driver of the USB host (crates/drivers/usb-hid):
 # keyboards and mice into the console's input ring and the terminal server's
 # event ring (kernel/src/boot/usb_hid.rs).
-usb-hid = ["usb-hc", "dep:azos_usb_hid"]
 # Kconfig USB_CDC: the CDC class driver: ECM/NCM as a NIC of the network device
 # table (crates/drivers/usb-net), ACM as a `Uart` port
 # (kernel/src/boot/usb/serial.rs).
-usb-cdc = ["usb-net"]
 # Kconfig USB_SMSC95XX: the SMSC LAN95xx USB Ethernet function as a NIC
 # (crates/drivers/usb/src/class/smsc95xx.rs; the Raspberry Pi 3 B's Ethernet).
-usb-smsc95xx = ["usb-net"]
 # Kconfig USB_CDC_CONSOLE: the console over the CDC-ACM function
 # (kernel/src/boot/usb/console.rs); taps the console through the drv_sys hook.
-usb-cdc-console = ["usb-cdc", "azos_drv_sys/console-mirror"]
 # Kconfig USB_UVC: the USB video class driver (crates/drivers/usb/src/class/uvc.rs)
 # as a producer of the frame class's pool of the camera pipeline
 # (kernel/src/tasks/cam_capture.rs, which `use-robot` compiles).
-usb-uvc = ["usb-hc", "use-robot", "azos_usb/uvc"]
 # Kconfig DECISION_RECORDS_CONSOLE: the task that prints the decision ring.
 decisions-console = ["decisions"]
 # Gate canary: the console program is started by the component manager as any

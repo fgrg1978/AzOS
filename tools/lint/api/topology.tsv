@@ -60,6 +60,8 @@ builder::const EXT4D_ROW	const EXT4D_ROW: bool = azos_limits::FS_EXT4_RING3
 builder::const FAKE_ENERGY_MODEL	#[cfg(all(feature = "energy-fake-model", not(feature = "energy-fake-balanced")))] const FAKE_ENERGY_...#d79297ed84
 builder::const FAKE_ENERGY_MODEL#2	#[cfg(feature = "energy-fake-balanced")] const FAKE_ENERGY_MODEL: &[u8] = br#" [energy] mode = "bala...#1ee207d81c
 builder::const FLIGHT_ROW	const FLIGHT_ROW: bool = azos_limits::USERSPACE_FLIGHT
+builder::const HIDDRV_CAPS	const HIDDRV_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPe...#3cb9ff158a
+builder::const HIDDRV_ROW	const HIDDRV_ROW: bool = cfg!(feature = "usb-hid-ring3") && azos_limits::USERSPACE_HIDDRV
 builder::const INADRV_PRIORITY	const INADRV_PRIORITY: u8 = 15
 builder::const INADRV_ROW	const INADRV_ROW: bool = !cfg!(feature = "ina219-kernel") && azos_limits::USERSPACE_INADRV
 builder::const INADRV_RT	const INADRV_RT: crate::deadline::SchedProfile = crate::deadline::SchedProfile { period_us: 100_000,...#22c53a3192
@@ -105,6 +107,7 @@ builder::const TASK_DECISD_IMAGE	const TASK_DECISD_IMAGE: &[u8] = b"DECISD.ELF"
 builder::const TASK_EXT4D_IMAGE	const TASK_EXT4D_IMAGE: &[u8] = b"EXT4D.ELF"
 builder::const TASK_FD_IMAGE	const TASK_FD_IMAGE: &[u8] = b"FD.ELF"
 builder::const TASK_FLIGHT_IMAGE	const TASK_FLIGHT_IMAGE: &[u8] = b"FLIGHT.ELF"
+builder::const TASK_HIDDRV_IMAGE	const TASK_HIDDRV_IMAGE: &[u8] = b"HIDDRV.ELF"
 builder::const TASK_INADRV_IMAGE	const TASK_INADRV_IMAGE: &[u8] = b"INADRV.ELF"
 builder::const TASK_INPUTD_IMAGE	const TASK_INPUTD_IMAGE: &[u8] = b"INPUTD.ELF"
 builder::const TASK_KIBI_IMAGE	const TASK_KIBI_IMAGE: &[u8] = b"KIBI.ELF"

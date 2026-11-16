@@ -21,7 +21,7 @@ crates/core/actuation	0	0	0	0	1	0
 crates/core/azmod	0	0	0	0	1	0
 crates/core/azos-config	0	0	0	0	1	-
 crates/core/bytepipe	4	4	0	0	0	100
-crates/core/caps	5	0	1	0	0	44
+crates/core/caps	5	0	1	0	0	45
 crates/core/channel	0	0	0	0	1	0
 crates/core/chaos	0	0	0	0	1	0
 crates/core/common	4	0	0	0	0	32
@@ -125,7 +125,7 @@ crates/drivers/soc	0	0	0	0	1	0
 crates/drivers/sys	32	2	3	0	0	54
 crates/drivers/thermal	0	0	0	0	1	0
 crates/drivers/tpm	0	0	0	0	1	0
-crates/drivers/usb	19	1	1	0	0	33
+crates/drivers/usb	24	4	3	0	0	38
 crates/drivers/usb-hid	0	0	0	0	1	0
 crates/drivers/usb-msc	1	0	0	0	0	99
 crates/drivers/usb-net	0	0	0	0	1	0
@@ -139,12 +139,13 @@ crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
 crates/net/stack	20	0	2	0	0	57
 crates/net/tftp	0	0	0	0	1	-
-kernel	410	15	10	52	0	55
+kernel	411	15	10	52	0	55
 micro	20	4	0	0	0	67
 tools/bench/linux_seccomp_launch	11	2	0	2	0	-
 tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-
 userspace/bench/latbench	3	0	0	0	0	-
 userspace/bench/vsbench	202	12	7	3	0	-
+userspace/drivers/hid_drv	2	0	0	0	0	-
 userspace/drivers/ina_drv	14	0	1	0	0	-
 userspace/drivers/rng_drv	3	0	0	0	0	-
 userspace/drivers/rtc_drv	2	0	0	0	0	-
@@ -202,4 +203,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	479
+@unsafe-share	480

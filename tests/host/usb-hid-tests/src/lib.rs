@@ -27,3 +27,5 @@ mod decoder;
 mod driver;
 #[cfg(test)]
 mod parser;
+#[cfg(test)]
+mod ring3;

@@ -54,7 +54,7 @@ use azos_devif::Out;
 use azos_rings::Producer;
 
 use crate::admit::{self, Admission};
-use crate::class::{Claim, Registry, UsbDevice, WHOLE_DEVICE};
+use crate::class::{Claim, DeviceFacts, Host, Registry, UsbDevice, WHOLE_DEVICE};
 use crate::event::{EventKind, UsbEvent, EVENT_DEPTH};
 use crate::hw::{Clock, DmaBuf, Memory, Regs, PAGE};
 use crate::xhci::trb::cc;
@@ -1057,6 +1057,35 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         let g = &mut self.generations[slot as usize - 1];
         *g = g.wrapping_add(1);
         *g
+    }
+}
+
+impl<'q, R: Regs, M: Memory, C: Clock> Host<'q> for Usb<'q, R, M, C> {
+    type Mem = M;
+    type Session<'a>
+        = Session<'a, 'q, R, M, C>
+    where
+        Self: 'a;
+
+    fn session(&mut self, claim: Claim) -> Session<'_, 'q, R, M, C> {
+        Usb::session(self, claim)
+    }
+
+    fn mem(&self) -> &M {
+        self.hc.mem()
+    }
+
+    fn dma_mask(&self) -> u64 {
+        self.hc.dma_mask()
+    }
+
+    fn facts(&self, claim: Claim, conflicting: fn(u8) -> bool) -> Option<DeviceFacts> {
+        let d = self.device(claim.slot()).filter(|d| d.generation == claim.generation())?;
+        Some(DeviceFacts {
+            root_port: d.root_port,
+            tier: d.tier,
+            composite_conflict: d.config.interfaces().iter().any(|i| conflicting(i.class)),
+        })
     }
 }
 
