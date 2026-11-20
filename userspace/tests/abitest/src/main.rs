@@ -3981,8 +3981,7 @@ fn check_kernel_stubs() {
 fn check_missing_dispatch_arms() {
     // An unclaimed syscall number falls through to the default arm: the ABI
     // has a defined answer for a number it does not know, `Unsupported`.
-    // With SYSCALL_VDSO_ONLY the number has no vDSO entry, so the trap is
-    // refused at its call site before any arm sees it.
+    // With SYSCALL_VDSO_ONLY a raw trap is refused before any arm sees it.
     let rc = unknown_syscall();
     if vdso_only() {
         report(b"unknown syscall number, raw, vdso-only -> Denied", rc == -(sys::Status::Denied as isize), rc);
@@ -4000,11 +3999,8 @@ fn vdso_only() -> bool {
     flags & azos_abi::vdso::VDSO_FLAG_SYSCALL_VDSO_ONLY != 0
 }
 
-/// A call through ANOTHER number's vDSO entry (getpid in yield's): with the
-/// option on (the vDSO's flag says so) it is refused with `Denied` and the
-/// task goes on; off, it runs. On, the code page cannot be unmapped: the
-/// libsys call after the attempt still finds its entry. The raw trap outside
-/// the vDSO is `check_missing_dispatch_arms`'s.
+/// getpid through yield's vDSO entry: `Denied` with SYSCALL_VDSO_ONLY, runs
+/// without. With it, the code page also survives an unmap.
 fn check_vdso_call_site() {
     let on = vdso_only();
     let pid = sys::domain::self_id().map_or(-1, |t| t.raw() as isize);
@@ -4022,9 +4018,8 @@ fn check_vdso_call_site() {
 }
 
 /// Issue a syscall number no arm claims (999 is above every number in
-/// `crates/core/syscall/src/numbers.rs`), raw: no number past the vDSO's
-/// entries has one. Kept local because libsys deliberately exposes no
-/// raw-ecall escape hatch.
+/// `crates/core/syscall/src/numbers.rs`). Kept local because libsys deliberately
+/// exposes no raw-ecall escape hatch.
 fn unknown_syscall() -> isize {
     let ret: isize;
     unsafe {
