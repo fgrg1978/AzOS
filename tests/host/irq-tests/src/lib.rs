@@ -271,4 +271,62 @@ mod tests {
         assert_eq!(lines::take_moved(&mut out), 0, "told twice");
         assert_eq!(lines::irq_move_cpu(&CHIP, 2, 7, false).failed, 1, "a CPU the vector cannot reach");
     }
+
+    /// The `msi-drop` records of `tid` so far, by their numbers.
+    fn msi_drop_records(tid: u32) -> Vec<[u64; 3]> {
+        use azos_decision::{Rule, Verdict};
+        let mut v = Vec::new();
+        azos_decision::for_each(|r| {
+            if r.rule == Rule::MsiDrop as u8 && r.verdict == Verdict::Deny as u8 && r.subject == tid {
+                v.push(r.n);
+            }
+        });
+        v
+    }
+
+    fn drop_msi(irq: u32) {
+        let mut t = lines::IRQ_BINDINGS.lock_irqsave();
+        let b = t.iter_mut().find(|b| b.active && b.irq == irq).expect("bound");
+        assert!(b.throttled, "dropped while within budget");
+        lines::msi_drop(b);
+    }
+
+    /// The drops of a throttle episode on a budgeted MSI binding are counted
+    /// and become one `msi-drop` record when the reservation is replenished:
+    /// the slot, the episode's drops, the total since boot.
+    ///
+    /// **Canary.** `msi-drop-unrecorded-canary`: the binding keeps no count,
+    /// so the drops leave no record.
+    #[test]
+    fn msi_drop_episodes_are_recorded() {
+        let _g = setup();
+        let slot = 0x8000_0003;
+        let mut b = binding(slot, OWNER, 1, true);
+        (b.msi, b.hw) = (true, 40);
+        lines::store(b).expect("stored");
+        let before = msi_drop_records(OWNER).len();
+        lines::irq_sc_throttle(&CHIP, OWNER, true);
+        drop_msi(slot);
+        drop_msi(slot);
+        drop_msi(slot);
+        lines::irq_sc_throttle(&CHIP, OWNER, false);
+        assert_eq!(msi_drop_records(OWNER)[before..], [[u64::from(slot), 3, 3]]);
+        assert_eq!(lines::irq_msi_drops(), 3);
+        lines::irq_sc_throttle(&CHIP, OWNER, true);
+        lines::irq_sc_throttle(&CHIP, OWNER, false);
+        assert_eq!(msi_drop_records(OWNER).len(), before + 1, "an episode with no drop was recorded");
+    }
+
+    /// A binding that is not budgeted (`IRQ_THREADED` off) is never throttled,
+    /// so its deliveries are never dropped.
+    #[test]
+    fn unbudgeted_msi_is_never_throttled() {
+        let _g = setup();
+        let mut b = binding(0x8000_0004, OWNER, 1, false);
+        (b.msi, b.hw) = (true, 41);
+        lines::store(b).expect("stored");
+        lines::irq_sc_throttle(&CHIP, OWNER, true);
+        let t = lines::IRQ_BINDINGS.lock_irqsave();
+        assert!(t.iter().any(|b| b.active && b.hw == 41 && !b.throttled));
+    }
 }

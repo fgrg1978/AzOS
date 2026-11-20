@@ -789,6 +789,8 @@ mod tests {
             (Rule::EstopIngress, 100, "estop-ingress"),
             (Rule::EstopRestop, 101, "estop-restop"),
             (Rule::KeyRotation, 102, "key-rotation"),
+            (Rule::MsiDrop, 103, "msi-drop"),
+            (Rule::IrqInline, 104, "irq-inline"),
         ];
         assert!(azos_decision::RULES.len() >= all.len(), "a pinned rule lost its entry");
         for &(rule, num, name) in all {

@@ -12,7 +12,9 @@
 //! records.
 
 use azos_decision::{Rule, Verdict};
-use azos_topology::boot_admission::{deadline_step, isolated_without_cpu_receipt, neverallow_receipt, DeadlineOutcome, Receipt};
+use azos_topology::boot_admission::{
+    deadline_step, irq_inline, isolated_without_cpu_receipt, neverallow_receipt, rt_rows, DeadlineOutcome, InlineCause, Receipt,
+};
 use azos_topology::deadline::LevelOrder;
 use azos_topology::{parse_caps, parse_sched, AdmissionError, DeadlineRefusal, Topology};
 
@@ -207,4 +209,59 @@ fn a_refused_lease_has_its_record() {
         );
     }
     assert_eq!(lease_receipt(&AdmissionError::BadDevice), None);
+}
+
+/// The `irq-inline` records on CPU `cpu` so far, as receipts.
+fn inline_records(cpu: u32) -> Vec<Receipt> {
+    let mut v = Vec::new();
+    azos_decision::for_each(|r| {
+        if r.rule == Rule::IrqInline as u8 && r.subject == cpu {
+            let verdict = if r.verdict == Verdict::Refuse as u8 { Verdict::Refuse } else { Verdict::Admit };
+            v.push(rc(Rule::IrqInline, verdict, cpu, r.n));
+        }
+    });
+    v
+}
+
+/// With Kconfig `IRQ_INLINE_REFUSES_RT` and a real-time row, a refused IRQ
+/// thread (its reservation, its port, or a line's bind at its start) refuses
+/// the boot, with an `irq-inline` record that says so.
+///
+/// **Canary.** `irq-inline-runs-rt-canary`: the boot goes on beside the rows.
+#[test]
+fn inline_lines_refuse_rt_boot() {
+    let t = topo(row("a", 2000, 1) + &plain("b"));
+    assert_eq!(rt_rows(&t), 1, "the profiled row only");
+    let cpu = 31;
+    let before = inline_records(cpu).len();
+    for (cause, code) in [(InlineCause::Reservation(2), 1 << 32 | 2), (InlineCause::NoPort, 2 << 32), (InlineCause::Bind(10), 3 << 32 | 10)] {
+        assert!(irq_inline(cpu, 3, cause, rt_rows(&t), true), "{cause:?} left the lines unbudgeted beside the row");
+        assert_eq!(inline_records(cpu).last(), Some(&rc(Rule::IrqInline, Verdict::Refuse, cpu, [3, code, 1])));
+    }
+    assert_eq!(inline_records(cpu).len(), before + 3);
+}
+
+/// Without the option, without real-time rows, for a line registered after
+/// the boot and on an ISA that threads none, the boot goes on and the
+/// fallback is a record (Admit), not only a console line.
+///
+/// **Canary.** `irq-inline-unrecorded-canary`: the fallback leaves no record.
+#[test]
+fn inline_lines_are_recorded_elsewhere() {
+    let rt = topo(row("a", 2000, 1));
+    let none = topo(plain("b"));
+    assert_eq!(rt_rows(&none), 0);
+    let cpu = 32;
+    let before = inline_records(cpu).len();
+    let cases = [
+        (InlineCause::Reservation(1), rt_rows(&rt), false, [2, 1 << 32 | 1, 1]),
+        (InlineCause::NoPort, rt_rows(&none), true, [2, 2 << 32, 0]),
+        (InlineCause::LateBind(9), rt_rows(&rt), true, [2, 4 << 32 | 9, 1]),
+        (InlineCause::NoThread, rt_rows(&rt), true, [2, 5 << 32, 1]),
+    ];
+    for (cause, rows, option, n) in cases {
+        assert!(!irq_inline(cpu, 2, cause, rows, option), "{cause:?} refused the boot");
+        assert_eq!(inline_records(cpu).last(), Some(&rc(Rule::IrqInline, Verdict::Admit, cpu, n)), "{cause:?}");
+    }
+    assert_eq!(inline_records(cpu).len(), before + cases.len());
 }

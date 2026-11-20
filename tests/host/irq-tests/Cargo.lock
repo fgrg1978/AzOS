@@ -27,6 +27,7 @@ dependencies = [
 name = "azos_irq_tests"
 version = "0.1.0"
 dependencies = [
+ "azos_decision",
  "irq_test_irq",
 ]
 

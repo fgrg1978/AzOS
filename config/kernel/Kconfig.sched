@@ -400,6 +400,23 @@ config IRQ_THREAD_PERIOD_US
       IRQ_THREADED. A line held masked by an overrun waits at most this long.
       Only read with IRQ_THREADED.
 
+config IRQ_INLINE_REFUSES_RT
+    bool "IRQ thread refused: refuse the boot beside real-time rows"
+    depends on IRQ_THREADED
+    default y if RT_HARD || RT_MIXED
+    help
+      When the IRQ thread cannot take over the kernel's own lines (its
+      reservation is refused, it gets no event port, or a line's bind is
+      refused when it starts), those lines stay in the interrupt handler
+      and their time is in no CPU's booked load. With this on, and a
+      topology that has real-time rows (a deadline profile), that is a
+      boot refusal: an irq-inline decision record (Refuse), the actuators
+      stopped, the machine halted. Without real-time rows, or with this
+      off, the boot goes on and the record says so (Admit). A line
+      registered after the boot, and an ISA that threads no kernel line
+      (x86_64), only record. On by default with the hard and mixed
+      real-time axes, which promise that admitted work runs as admitted.
+
 config SCHED_CLASS_FAIR
     def_bool y
     help

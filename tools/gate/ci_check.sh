@@ -14427,6 +14427,13 @@ host_job host_canary_row "sched: task hook unset canary" sched-policy-tests task
 # With INSPECT_ADMIN_PAGES=0 there is no task list, and no view hook to call.
 host_job host_canary_row "sched: view hook always canary" sched-policy-tests view-hook-always-canary the_view_hook_follows_the_admin_pages
 host_job host_canary_row "topology: boot admission DL cap canary" topology-tests rt-dl-cap-canary boot_admission_stops_at_the_dl_cap
+# The kernel's lines left in the interrupt handler by a refused IRQ thread: beside
+# real-time rows with IRQ_INLINE_REFUSES_RT the boot is refused (irq-inline Refuse),
+# elsewhere the fallback is an irq-inline record (Admit), not only a console line.
+host_job host_canary_row "irq: inline lines run beside rt canary" topology-tests irq-inline-runs-rt-canary \
+    inline_lines_refuse_rt_boot
+host_job host_canary_row "irq: inline lines unrecorded canary" topology-tests irq-inline-unrecorded-canary \
+    inline_lines_are_recorded_elsewhere
 # The flight recorder's boot replay is bounded by the newest file, not the
 # history: a file opens with the latch, nonce floor and key pin as of its open,
 # the walk ends there, and once the names have wrapped the newest file is found
@@ -16386,6 +16393,10 @@ host_job host_canary_row "irq: bind of a taken line canary" irq-tests irq-store-
     a_line_another_task_binds_is_busy
 host_job host_canary_row "irq: move records the chip's CPU canary" irq-tests irq-move-records-asked-canary \
     a_moved_line_records_the_cpu_the_chip_chose
+# An MSI dropped for a handler out of budget is counted in its binding's episode
+# and recorded (msi-drop) at the replenishment; the canary keeps no episode count.
+host_job host_canary_row "irq: msi drop unrecorded canary" irq-tests msi-drop-unrecorded-canary \
+    msi_drop_episodes_are_recorded
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back
