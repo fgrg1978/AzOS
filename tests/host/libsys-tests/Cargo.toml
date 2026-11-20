@@ -47,6 +47,8 @@ anon-exact-dropped-canary = []
 place-root-unnamed-canary = []
 # A directory lent as `Role::Dir` is not the root (`crates/core/libsys/src/fs.rs`).
 startup-dir-ignored-canary = []
+# Of two directories the row grants, the first is the own one (`crates/core/libsys/src/fs.rs`).
+own-dir-first-canary = []
 # A role is read from the slot its word indexes
 # (`azos_abi::ushell::role_entry`; `the_streams_follow_the_roles_not_the_slots` goes red).
 role-index-as-fd-canary = ["azos_abi/role-index-as-fd-canary"]
