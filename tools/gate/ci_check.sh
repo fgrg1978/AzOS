@@ -14401,6 +14401,8 @@ host_job host_canary_row "topo: levels rank canary" sched-policy-tests cppc-rank
 # point before its switch-out; admission stops at RT_DL_CAP_PCT of a hart.
 host_job host_canary_row "rt: CBS overrun recount canary" sched-policy-tests cbs-recount-canary cbs_overrun_is_counted_once
 host_job host_canary_row "rt: DL admission cap canary" sched-policy-tests rt-dl-cap-canary admission_stops_at_the_dl_cap
+# The server the kernel admits is hard.
+host_job host_canary_row "rt: admitted CBS soft canary" sched-policy-tests rt-soft-canary an_admitted_overrun_throttles
 # The six lifecycle hooks are installed as one TaskHooks: after the install
 # every point reaches its function, before it none does.
 host_job host_canary_row "sched: task hook unset canary" sched-policy-tests task-hook-unset-canary every_lifecycle_point_reaches_its_hook_after_the_install

@@ -21,9 +21,9 @@
 //!   in that hart's reservation set. A reservation ranks above every band
 //!   level ([`rt_core::dl_rank`]; only the `sched-dl-in-level` canary ranks it
 //!   inside its own level), earliest absolute deadline first, and preempts
-//!   a running task with a later deadline. Run time is charged against the server budget; a hard
-//!   reservation that runs out is throttled until its deadline (the pick
-//!   skips it), a soft one has its deadline postponed by a period.
+//!   a running task with a later deadline. Run time is charged against the
+//!   server budget; every reservation is a hard CBS, throttled until its
+//!   deadline when it runs out (the pick skips it).
 //!
 //! * **Proxy execution: a passive server runs on its caller's reservation**
 //!   (seL4 MCS passive servers; the wait graph's stage 2, `azos_sync::
@@ -1175,8 +1175,6 @@ pub struct Reservation {
     pub period_us: u64,
     /// Relative deadline; 0 = the period.
     pub deadline_us: u64,
-    /// Hard CBS (throttle on overrun) rather than soft (postpone).
-    pub hard: bool,
     /// Harts it may be placed on; 0 = any online hart. Narrowed to the
     /// task's pin if it has one.
     pub cpu_mask: u64,
@@ -1395,11 +1393,11 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
         let d_us = if r.deadline_us == 0 { r.period_us } else { r.deadline_us };
         // The slot is unpublished: nothing else reads it until the store below.
         unsafe {
-            *res(cpu, k) = Cbs::new(
+            *res(cpu, k) = Cbs::admitted(
                 rt_core::us_to_ticks(r.runtime_us, freq),
                 rt_core::us_to_ticks(r.period_us, freq),
                 rt_core::us_to_ticks(d_us, freq),
-                r.hard, cpu as u8, density,
+                cpu as u8, density,
             );
             res(cpu, k).band = r.band;
             res(cpu, k).level = cand.level;
@@ -1436,9 +1434,8 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
             super::classes::pi_attr_changed(idx);
             azos_records::kprintln!(
                 "[SCHED-RT] admitted tid={} hart={} runtime_us={} period_us={} deadline_us={} \
-                 {} band={} level={} density_ppm={} hart_load_ppm={} band_load_ppm={}",
-                tid, cpu, r.runtime_us, r.period_us, r.deadline_us,
-                if r.hard { "hard" } else { "soft" }, r.band, r.level, density, load.total_ppm, load.band_ppm,
+                 hard band={} level={} density_ppm={} hart_load_ppm={} band_load_ppm={}",
+                tid, cpu, r.runtime_us, r.period_us, r.deadline_us, r.band, r.level, density, load.total_ppm, load.band_ppm,
             );
             Ok(cpu)
         }
@@ -1573,9 +1570,6 @@ pub enum IrqScRefusal {
     /// The task holds no reservation (or no longer exists): its run time is
     /// not budgeted, so a storm on its line would be unbounded.
     NoReservation,
-    /// The reservation is soft (postpones its deadline instead of
-    /// throttling): it never stops the line.
-    Soft,
 }
 
 /// Task `tid` will serve one more interrupt line on its reservation: its SC
@@ -1587,11 +1581,8 @@ pub fn irq_attach(tid: u32) -> Result<(usize, bool), IrqScRefusal> {
     let idx = super::idx_for_tid(tid).ok_or(IrqScRefusal::NoReservation)?;
     for cpu in 0..ncpu() {
         let Some(k) = slot_of(cpu, idx) else { continue };
-        // SAFETY: a published slot; `hard` never changes while it is.
+        // SAFETY: a published slot; only its owner hart writes `throttled`.
         let r = unsafe { &*(res(cpu, k) as *const Cbs) };
-        if !r.hard {
-            return Err(IrqScRefusal::Soft);
-        }
         let sc = super::classes::sc_of(idx).ok_or(IrqScRefusal::NoReservation)?;
         if !sc.irq_attach() {
             return Err(IrqScRefusal::NoReservation);

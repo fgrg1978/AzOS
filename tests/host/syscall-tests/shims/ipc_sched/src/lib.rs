@@ -116,7 +116,6 @@ pub mod rt {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum IrqScRefusal {
         NoReservation,
-        Soft,
     }
 
     static CPU: AtomicUsize = AtomicUsize::new(0);

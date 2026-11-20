@@ -11,7 +11,7 @@
 //! deadlines [`PERIOD_US`] apart for [`N`] periods and records how late each
 //! wake ran (`now - deadline`), twice:
 //! * `mode=rt-cbs` — the waker in the RT band (priority [`RT_PRIO`]) with a
-//!   soft CBS reservation of [`CBS_RUNTIME_US`] per period;
+//!   hard CBS reservation of [`CBS_RUNTIME_US`] per period;
 //! * `mode=best-effort` — the waker at `DEFAULT_PRIORITY`, competing as an
 //!   equal.
 //! One line each: `[TAIL] isa=.. mode=.. n=.. mean_ns=.. p50_ns=..
@@ -153,7 +153,7 @@ fn controller(_: usize) {
         let idx = azos_sched::task_create_affinity("tail-waker", waker, 0, prio, HART);
         if mode == 0 {
             let r = azos_sched::rt::Reservation {
-                runtime_us: CBS_RUNTIME_US, period_us: PERIOD_US, deadline_us: 0, hard: false,
+                runtime_us: CBS_RUNTIME_US, period_us: PERIOD_US, deadline_us: 0, 
                 cpu_mask: 1 << HART as u32, band: true, level: RT_PRIO,
             };
             if let Err(e) = azos_sched::rt::reserve(idx, r) {

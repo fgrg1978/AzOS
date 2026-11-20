@@ -68,6 +68,7 @@ rt_core::fn Band::window_end	fn window_end(&self, window: u64) -> u64
 rt_core::fn CallMeter::charge	const fn charge(self, key: u64, elapsed: u64) -> CallMeter
 rt_core::fn CallMeter::spent	const fn spent(self, key: u64) -> u64
 rt_core::fn Cbs::active	const fn active(&self) -> bool
+rt_core::fn Cbs::admitted	const fn admitted(q: u64, t: u64, d: u64, cpu: u8, density_ppm: u32) -> Self
 rt_core::fn Cbs::charge	fn charge(&mut self, ran: u64) -> bool
 rt_core::fn Cbs::charge_running	fn charge_running(&mut self, ran: u64, now: u64) -> (bool, bool)
 rt_core::fn Cbs::eligible	const fn eligible(&self) -> bool

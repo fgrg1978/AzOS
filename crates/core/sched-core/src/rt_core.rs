@@ -189,6 +189,11 @@ impl Cbs {
         }
     }
 
+    /// The server the kernels admit: always hard (canary `rt-soft-canary`: soft).
+    pub const fn admitted(q: u64, t: u64, d: u64, cpu: u8, density_ppm: u32) -> Self {
+        Self::new(q, t, d, !cfg!(feature = "rt-soft-canary"), cpu, density_ppm)
+    }
+
     /// Whether the task holds a reservation.
     #[inline]
     pub const fn active(&self) -> bool {

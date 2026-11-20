@@ -682,6 +682,31 @@ mod rt_core_tests {
         assert_eq!((c.deadline, c.budget, c.overruns), (200, 10, 1));
     }
 
+    /// The server the kernel admits throttles on its overrun: the soft rule
+    /// above has no kernel caller. Canary `rt-soft-canary`: red.
+    #[test]
+    fn an_admitted_overrun_throttles() {
+        let mut c = Cbs::admitted(10, 100, 100, 0, 100_000);
+        c.release(0);
+        assert_eq!(c.charge_running(10, 10), (true, true));
+        assert!(c.throttled && !c.eligible(), "an admitted server must stop at its budget");
+        assert_eq!(c.deadline, 100, "its deadline does not move");
+    }
+
+    /// The kernel cannot ask for a soft server: the request carries no such
+    /// field, admission builds [`Cbs::admitted`], and no other constructor is
+    /// called on the kernel side. Canary: put `hard` back in `Reservation`, or
+    /// call `Cbs::new` from `rt.rs`: red.
+    #[test]
+    fn kernel_admits_only_hard_servers() {
+        let rt = include_str!("../../../../crates/core/sched/src/rt.rs");
+        let req = &rt[rt.find("pub struct Reservation {").expect("Reservation")..];
+        let req = &req[..req.find("\n}\n").expect("end of Reservation")];
+        assert!(!req.contains("hard"), "the request names a CBS kind");
+        assert_eq!(rt.matches("Cbs::admitted(").count(), 1, "admission builds the hard server");
+        assert!(!rt.contains("Cbs::new("), "the kernel builds a server another way");
+    }
+
     // ── cross-level admission ─────────────────────────────────────────────
 
     fn bk(level: u32, q: u64, t: u64, d: u64) -> Booked {

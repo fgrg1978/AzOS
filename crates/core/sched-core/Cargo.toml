@@ -21,6 +21,9 @@ cbs-recount-canary = []
 # Gate canary, never in a build: admission ignores `RT_DL_CAP_PCT`
 # (`admission_stops_at_the_dl_cap`).
 rt-dl-cap-canary = []
+# Gate canary, never in a build: the server the kernel admits is soft
+# (`Cbs::admitted`; `an_admitted_overrun_throttles`).
+rt-soft-canary = []
 # Proxy execution is off: a reservation whose holder is blocked in a call runs
 # nothing (`rt_core::proxy_chain`; host row `a_passive_server_runs_on_the_
 # reservation_of_the_call_it_serves`).

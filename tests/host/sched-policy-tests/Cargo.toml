@@ -59,6 +59,9 @@ cbs-recount-canary = ["azos_sched_core/cbs-recount-canary"]
 # Gate canary of `rt_core.rs`, never in a build: admission ignores
 # `RT_DL_CAP_PCT` (`admission_stops_at_the_dl_cap`).
 rt-dl-cap-canary = ["azos_sched_core/rt-dl-cap-canary"]
+# Canary of `rt_core.rs`: the server the kernel admits is soft
+# (`an_admitted_overrun_throttles`).
+rt-soft-canary = ["azos_sched_core/rt-soft-canary"]
 # Canary of `rt_core.rs`: proxy execution never finds a proxy;
 # `a_passive_server_runs_on_the_reservation_of_the_call_it_serves` must go red.
 rt-proxy-canary = ["azos_sched_core/rt-proxy-canary"]
