@@ -151,7 +151,7 @@ pub fn admit(payload: &[u8], isa: Isa, placement: u8, held: u32) -> Result<Admit
                 return;
             }
             bad = match az::lookup(name) {
-                Some(s) if s.since > note.kit_minor => Some(Refusal::UnknownImport),
+                Some(s) if s.since > note.kit_minor && !cfg!(feature = "import-since-ignored-canary") => Some(Refusal::UnknownImport),
                 Some(s) if s.needs & !note.caps != 0 => Some(Refusal::UndeclaredGrant(s.needs)),
                 Some(_) => None,
                 None if cfg!(feature = "import-any-canary") => None,

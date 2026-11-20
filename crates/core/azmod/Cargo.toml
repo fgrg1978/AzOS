@@ -52,8 +52,10 @@ kit-grown-fixture = ["host"]
 kit-stubs-all-canary = ["host"]
 # a host runs a module built without the defences it requires;
 hardening-ignored-canary = ["host"]
-# an x86_64 kit stub out of reach jumps through r11, not the module's retpoline.
+# an x86_64 kit stub out of reach jumps through r11, not the module's retpoline;
 far-stub-bare-canary = ["host"]
+# a module may import a kit symbol of a minor later than its note's.
+import-since-ignored-canary = ["host"]
 
 [dependencies]
 azos_crypto = { path = "../crypto", default-features = false }

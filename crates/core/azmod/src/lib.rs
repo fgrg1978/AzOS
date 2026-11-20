@@ -44,6 +44,9 @@ mod placement;
 #[cfg(feature = "host")]
 pub use placement::auto;
 
+/// The level of this crate's public surface (tools/lint/api/azmod.tsv).
+pub const API_LEVEL: u16 = 1;
+
 /// The file name suffix of a module on a volume (8.3: `INA219.AZ`).
 pub const SUFFIX: &[u8] = b".AZ";
 

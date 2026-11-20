@@ -408,7 +408,9 @@ same records and the same register writes). Canaries:
 symbol of the next minor, `azos_azmod/kit-grown-fixture`; canary
 `kit-stubs-all-canary`). The hardening byte: `module_declares_its_build`,
 `hardening_byte_round_trips`, `unknown_hardening_bit_is_refused` (canary
-`hardening-bits-unchecked-canary`). `tests/host/seccomp-tests`
+`hardening-bits-unchecked-canary`). The kit table: `kit_table_is_frozen`
+(the published order), `minor_zero_imports_refused` (canary
+`import-since-ignored-canary`). `tests/host/seccomp-tests`
 with and without `az-modules`. QEMU (`tools/gate/ci_check.sh`, `drvaz_row`):
 the INA219 served from the module, and a tampered module refused.
 

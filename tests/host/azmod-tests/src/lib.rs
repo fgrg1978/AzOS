@@ -394,6 +394,41 @@ fn older_minor_keeps_its_text() {
     }
 }
 
+/// The kit table's published order: a stub's index is part of every signed
+/// module's text, so an entry never moves and a new one only ever follows.
+#[test]
+fn kit_table_is_frozen() {
+    const PUBLISHED: [(&str, u16); 9] = [
+        ("azk_i2c_write", 1),
+        ("azk_i2c_read", 1),
+        ("azk_now_us", 1),
+        ("azk_log", 1),
+        ("azk_abort", 1),
+        ("memcpy", 1),
+        ("memmove", 1),
+        ("memset", 1),
+        ("memcmp", 1),
+    ];
+    let table: Vec<(&str, u16)> = az::SYMBOLS.iter().map(|s| (s.name, s.since)).collect();
+    assert_eq!(&table[..PUBLISHED.len()], &PUBLISHED[..]);
+}
+
+/// A note of kit minor 0 has no kit symbol to import: every import is
+/// refused before any stub exists. **Canary** `import-since-ignored-canary`.
+#[test]
+fn minor_zero_imports_refused() {
+    for (name, isa) in ISAS {
+        let mut p = payload(&module(name));
+        let d = note_desc(&p);
+        p[d + 2..d + 4].copy_from_slice(&0u16.to_le_bytes());
+        let obj = azos_azmod::bound(&p).unwrap().1;
+        assert_eq!(azos_azmod::admit(obj, isa, az::place::RING3, grant::I2C).err(), Some(Refusal::UnknownImport), "{name}");
+        let mut h = host(isa);
+        assert_eq!(h.load(&sign(&p, RsigKind::Module, 0), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::UnknownImport), "{name}");
+        assert!(h.platform.maps.is_empty(), "{name}");
+    }
+}
+
 /// The note declares what `make az` built the object with.
 #[test]
 fn module_declares_its_build() {
