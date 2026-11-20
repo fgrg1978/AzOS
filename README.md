@@ -45,8 +45,10 @@ tree also builds desktop and server configurations.
 - **Hybrid placement.** The scheduler, memory manager, IPC, the FAT32, tmpfs and
   azvol file systems, the network stack and the drivers a safety decision
   reads live in the kernel image; ext4 is served from ring 3. Other drivers
-  and services run in ring 3. A topology row can mark a stateless driver as restartable on the other host at run time behind the same endpoint; each
-  move is a decision record. The buzzer driver is the one wired to this today. Source: `crates/core/topology/src/placement.rs`,
+  and services run in ring 3. A topology row can mark a stateless driver as
+  restartable on the other host at run time behind the same endpoint; each
+  move is a decision record. The buzzer driver is the one wired to this today.
+  Source: `crates/core/topology/src/placement.rs`,
   `kernel/src/drv_supervisor.rs`.
 - **Signed configuration.** The device configuration (`CONFIG.INI`), the
   capability topology (`CAPS.TOM`) and application packages are verified with
