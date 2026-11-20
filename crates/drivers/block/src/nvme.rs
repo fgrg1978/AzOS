@@ -1,94 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! NVMe block driver (Kconfig `DRV_NVME`, cargo feature `nvme`).
+//! NVMe block driver (Kconfig `DRV_NVME`).
 //!
-//! The wire protocol (register layout, doorbell and ring arithmetic, SQE/CQE
-//! encoding, PRP lists, Identify decoding) lives in `azos_nvme` and is
-//! host-tested; this file owns the device: BAR mapping, the admin and I/O
-//! queues in page-allocator memory, the staging slots, the interrupts, and the
-//! [`BlockDev`](azos_drv_api::block::BlockDev) entry points
-//! `blkdev` forwards to when [`active`].
+//! The wire protocol lives in `azos_nvme`. This file owns the device: BAR
+//! mapping, admin and I/O queues, staging slots and interrupts, and implements
+//! [`HwQueue`](crate::queue::HwQueue). The admin queue is bring-up only:
+//! polled, single-threaded.
 //!
-//! # Shape
+//! One I/O pair per CPU, capped by slots, by what the controller grants and by
+//! the vectors a [`QueueRoute`] can deliver (Kconfig `NVME_QUEUES`). Slot `t`
+//! is on queue `t mod queues`. [`QLOCK`] is bookkeeping only and never held
+//! across a device wait (owner rule F1). Vector `q` is raised on CPU `q` only
+//! while that CPU runs, so [`HwQueue::claim`] prefers queues whose CPU runs
+//! (`nvme_route::slot_rank`); the interrupt only wakes [`WAITER`], and whoever
+//! reaps drains every queue.
 //!
-//! This file is the NVMe driver's half of the block request layer
-//! (`queue.rs`): it implements [`HwQueue`](crate::queue::HwQueue) for the
-//! controller and binds it at [`attach`]. The layer owns the queueing, the
-//! merging and the waiting; this file owns the device.
+//! A slot is the command tag: `SLOT_PAGES` bounce pages and one PRP list. The
+//! device is never handed caller memory. A timeout clears `CC.EN` (that stops
+//! DMA) and brings the controller back once over the same pages
+//! (`DEVICE_TIMEOUT_RESETS`): the late command is `Timeout`, the others
+//! `Reset`. The next timeout, a controller that does not return, or a
+//! completion that names no command on its queue latches the driver dead and
+//! the slots are never reused.
 //!
-//! * **Bring-up** ([`attach`]): runs from `kernel_main` after PCI
-//!   enumeration and before `blkdev::init`. Maps the BARs, routes the MSI-X
-//!   vectors where the machine has a route (0: admin, `q`: I/O queue `q`),
-//!   resets the controller, programs the admin queue pair, enables it,
-//!   identifies the controller and namespace 1, asks for the I/O queue pairs
-//!   and creates the ones the controller grants. The admin queue is used only
-//!   here, polled, single-threaded.
-//! * **One I/O queue pair per CPU** (Kconfig `NVME_QUEUES`: at most one per
-//!   CPU, per command slot, per pair the controller grants and per vector the
-//!   machine can route). Command slot `t` is on queue `t mod queues`;
-//!   [`HwQueue::claim`] gives a CPU the slots of its own queue first, so two
-//!   CPUs submit to two submission queues, each behind its own lock
-//!   ([`QLOCK`]) held for bookkeeping only (publish a command, drain the
-//!   completion queue) and never across a device wait (owner rule F1). Queue
-//!   `q` has MSI-X vector `q`, which a [`QueueRoute`] delivers to the CPU of
-//!   the same number where the interrupt controller can (each hart's IMSIC
-//!   file, each CPU's local APIC). The interrupt only wakes the one reaper
-//!   ([`WAITER`]); whoever reaps drains every queue. A command runs on
-//!   another CPU's queue when its own has no free slot: the slot, not the
-//!   CPU, names the queue. Queue `q`'s interrupt is raised on CPU `q` only
-//!   while that CPU runs (one that never started, or went offline, has none),
-//!   so [`HwQueue::claim`] takes slots of queues whose CPU runs before the
-//!   others (`nvme_route::slot_rank`); a command on the others still
-//!   completes, noticed by the request layer's reap at the end of its slice.
-//! * **Staging slots are the command tags.** Each command in flight owns a
-//!   slot: `SLOT_PAGES` separate 4 KiB pages of bounce buffer and one PRP-list
-//!   page. The device is never handed caller memory (a command cannot be
-//!   recalled, and a caller buffer is often a popped stack frame). A write's
-//!   segments are copied in at `start`, a read's data out at `copy_out`. The
-//!   pages need not be contiguous: that is what the PRP list is for, and a
-//!   command of more than two pages exercises it on every use. A slot is
-//!   `claim`ed (a bit of [`SLOT_BUSY`]), `start`ed, reported by `reap` and
-//!   `release`d; the request layer starts up to `NVME_INFLIGHT` commands
-//!   before the first is reaped. The slot is also the command identifier, so
-//!   a completion names its slot and, by `t mod queues`, the queue it must
-//!   have come from.
-//! * **Completion.** By MSI-X where a route exists: the one task the request
-//!   layer lets sleep in the device ([`HwQueue::wait`]) is woken by
-//!   [`msi_irq`], bounded by a slice. Without a route, or before the scheduler
-//!   exists, the layer spins and `reap` polls the completion queues' phase
-//!   tags. Whoever reaps does so under the queue's lock.
-//! * **A timeout resets the controller once.** A command that misses its
-//!   deadline disables the controller (`CC.EN = 0`, which stops its DMA on
-//!   every queue), waits for `CSTS.RDY` to drop, and brings it up again over
-//!   the same pages: the admin queue, the queue count, every I/O queue pair
-//!   (`azos_drv_api::recovery`, Kconfig `DEVICE_TIMEOUT_RESETS`). The late
-//!   command ends `Timeout`, the others the controller held `Reset`, and
-//!   their slots are reused. The next timeout, a controller that does not
-//!   come back, or a completion naming no command in flight on its queue
-//!   latches the driver failed until reboot, as `virtio::blk` does: no disk
-//!   beats silently wrong disk. `reap` then reports every command still in
-//!   the device as failed, without copying anything, and their slots are
-//!   never reused.
-//! * **FUA, Flush, Dataset Management.** Force Unit Access is a bit of the
-//!   Write command, so it is native. A Flush the controller answers
-//!   `Invalid Opcode` is reported `Unsupported` only when it declared no
-//!   volatile write cache (`azos_nvme::answers_none`): the layer treats that
-//!   as nothing-to-flush for a `PREFLUSH` and refuses to call it durable for
-//!   an explicit flush; from a controller that declared a cache it is an I/O
-//!   error. Discard is a Dataset Management
-//!   deallocate of one range, offered only where `ONCS` says the controller
-//!   has the command.
+//! FUA is a bit of Write. A Flush answered `Invalid Opcode` is `Unsupported`
+//! only when the controller declared no volatile write cache
+//! (`azos_nvme::answers_none`); otherwise it is an I/O error. Discard is
+//! Dataset Management of one range, only where `ONCS` has the command.
 //!
-//! * **Cache coherence.** The function's DMA domain says whether the
-//!   controller snoops the CPU's caches. Where it does not (the JH7110's PCIe
-//!   on the VisionFive 2, Kconfig `DMA_NONCOHERENT`), every page the controller
-//!   reads is cleaned after the CPU wrote it (a submission entry, a PRP list,
-//!   a write's bounce pages) and every page it writes is flushed before the
-//!   command and again before the CPU reads it (a completion entry, a read's
-//!   bounce pages, an Identify page). Each queue, list and bounce page is a
-//!   page of its own, and the CPU never writes a completion queue after
-//!   bring-up flushed it, so no line is shared between a CPU write and a
-//!   device write. Where it does, every sync is a no-op.
+//! Where the DMA domain is not coherent, pages the controller reads are
+//! cleaned after the CPU writes them and pages it writes are flushed before
+//! the command and again before the CPU reads them. Each queue, list and
+//! bounce page is its own page, and the CPU does not write a completion queue
+//! after bring-up, so no line is shared. A coherent domain makes every sync a
+//! no-op.
 
 use crate::queue::{Claim, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, HW_TAGS_MAX};
 use azos_drv_api::block::{DeviceWait, StallClock, STALL_GAP_US, STALL_SAY_EVERY_US};
@@ -282,8 +227,6 @@ static READY: AtomicBool = AtomicBool::new(false);
 /// timeout policy, Kconfig `DEVICE_TIMEOUT_RESETS`; [`latch_dead`]).
 static RECOVERY: Recovery = Recovery::new(Class::Block, "nvme", azos_limits::DEVICE_TIMEOUT_RESETS as u8);
 
-// ---- Staging slots ----
-
 static mut ALLOCATED: [usize; MAX_PAGES] = [0; MAX_PAGES];
 static mut ALLOCATED_N: usize = 0;
 /// The mappings of those pages through the function's DMA domain, made once
@@ -352,8 +295,6 @@ fn slot_give(slot: usize) {
     SLOT_BUSY.fetch_and(!(1u32 << slot), Ordering::SeqCst);
 }
 
-// ---- Registers and barriers ----
-
 /// BAR 0's registers.
 #[inline(always)]
 fn regs(bar: usize) -> azos_drvkit::Window {
@@ -410,8 +351,6 @@ fn watch() -> u64 {
 fn deadline_after_us(us: u64) -> u64 {
     now().saturating_add(us.saturating_mul(azos_time::TIMER_FREQ) / 1_000_000)
 }
-
-// ---- Queue memory ----
 
 /// The page allocator as [`alloc_below`](azos_dma::alloc_below) takes it.
 struct Pmm;
@@ -517,8 +456,6 @@ fn free_pages() {
     }
 }
 
-// ---- Admin queue (bring-up only, polled) ----
-
 fn sqe_write(dma: &dyn DmaDomain, sq: usize, index: u16, sqe: &proto::Sqe) {
     let p = (sq + index as usize * proto::SQE_BYTES) as *mut u32;
     for (i, d) in sqe.0.iter().enumerate() {
@@ -611,8 +548,6 @@ fn wait_ready(bar: usize, want: bool, timeout_ms: u64) -> Result<(), NvmeError> 
         core::hint::spin_loop();
     }
 }
-
-// ---- Bring-up ----
 
 /// Is `info` an NVM Express controller (class 01, subclass 08, prog-if 02)?
 pub fn is_nvme_function<C: ConfigSpace>(cfg: &C, info: &FunctionInfo) -> bool {
@@ -857,8 +792,6 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
         .min(65536) as u32;
     READY.store(true, Ordering::Release);
     ACTIVE.store(true, Ordering::Release);
-    // From here on `blkdev` reads, writes and flushes are requests on this
-    // controller.
     crate::queue::bind(crate::queue::Bound::Nvme);
 
     kprintln!("[NVME] controller {} ns{} {} sectors mode={} depth={} queues={} slots={} xfer={} KiB vwc={} discard={}",
@@ -867,9 +800,6 @@ fn attach_inner<C: ConfigSpace, R: QueueRoute>(
         if dev.discard { "y" } else { "n" });
     Ok(())
 }
-
-
-// ---- Completion by interrupt ----
 
 /// What the kernel's interrupt path passes to [`msi_irq`] for each vector
 /// (`QueueRoute::isr_token`): the admin vector's, and one per I/O queue
@@ -928,13 +858,10 @@ pub fn msi_irq(token: u32) -> Option<bool> {
     Some(false)
 }
 
-/// Timebase ticks of `ns` nanoseconds.
 fn ns_to_ticks(ns: u64) -> u64 {
     let f = azos_time::TIMER_FREQ;
     (ns / 1_000_000_000).saturating_mul(f).saturating_add((ns % 1_000_000_000) * f / 1_000_000_000)
 }
-
-// ---- The I/O queues ----
 
 /// Drain every completion the controller has posted on I/O queue `qi`: mark
 /// the slot whose command it names done, free the submission slots it reports
@@ -1032,15 +959,10 @@ fn mark_late(late: u32) {
     }
 }
 
-/// The controller is disabled and `CSTS.RDY` is 0 (it no longer touches any
-/// queue or staging page): bring it up again over the pages it had, as
-/// bring-up did (admin queue, enable, queue count, the I/O queue pairs), and
-/// end the commands it held (`late` ones `Timeout`, the others `Reset`). Each
-/// I/O queue is emptied and its commands ended under its lock (the admin
-/// commands run without it), so a `submit` either published before (and its
-/// command is ended here) or finds the controller being reset. Namespace 1 is not identified again: a controller
-/// reset does not change it, and the staging pages that bring-up identified
-/// into may hold a finished read the layer has not copied out yet.
+/// `CSTS.RDY` is 0. Rebuild the queues on the same pages. Do not Identify
+/// again: a finished read may still sit in the staging page. Each I/O queue
+/// is emptied under its lock; admin commands run without it (F1). Late
+/// commands end `Timeout`, the others `Reset`.
 fn bring_up_again(dev: &Dev, late: u32) -> Result<(), NvmeError> {
     // The admin queue's cursors are this copy's: nothing else issues admin
     // commands after bring-up.
@@ -1181,22 +1103,14 @@ fn usable() -> bool {
     READY.load(Ordering::Acquire) && RECOVERY.live()
 }
 
-// ---- Public API ----
-
 /// `true` once a controller is up and `blkdev` routes block I/O here.
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
-/// Orderly power-off or reboot (`blkdev::shutdown`), after the last flush:
-/// stop submitting (`READY` false, so every claim answers `Dead`), ask the
-/// controller for a normal shutdown (`CC.SHN` = 01b, section 7.6.2) and poll
-/// `CSTS.SHST` until it says complete, at most the controller's RTD3E or
-/// `floor_ms`, whichever is longer (`azos_nvme::shutdown_timeout_ms`). A
-/// clean shutdown is what keeps the drive's unsafe-shutdown count still and
-/// its volatile cache written. `None`: no controller is up (never attached,
-/// or latched failed and already disabled); `Some(false)`: the controller
-/// did not confirm in time or reported a fatal status. The power-off goes on
+/// After the last flush: stop submitting and ask for a normal shutdown
+/// (`CC.SHN` = 01b, §7.6.2). Wait up to RTD3E or `floor_ms`. `None` if no
+/// controller is up; `Some(false)` if it did not confirm. Power-off continues
 /// either way.
 pub fn shutdown(floor_ms: u64) -> Option<bool> {
     if !usable() {
