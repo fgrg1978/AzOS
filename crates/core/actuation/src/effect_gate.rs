@@ -91,6 +91,10 @@
 //! receipt, and a stop is never refused. Without a probe, or with an empty
 //! label, nothing changes.
 //!
+//! A label holding an agent ([`LABEL_AGENT`]) never takes the unrecorded
+//! `full` path of the row kinds below: an agent's effect has a record or is
+//! refused, even when its class's envelope is `full`.
+//!
 //! # Storage and network envelopes
 //!
 //! Two more kinds are held to the Domain's `[envelope.NAME]` row of the signed
@@ -131,8 +135,8 @@
 //! cannot refuse an unlink on a dev image. The exception is an effect of
 //! [`Class::Irreversible`] (every delete op, the OTA switch, with
 //! `EFFECT_IRREVERSIBLE_DURABLE`): it is recorded durably under every row. An
-//! effect held by a restriction
-//! that the restriction lets through takes the ordinary reversible path: its
+//! agent's effect, and one held by a restriction that lets it through, take
+//! the ordinary reversible path: its
 //! record is committed first, and a queue at its limit refuses it
 //! ([`Why::RingFull`]), as for any reversible effect.
 //!
@@ -190,6 +194,7 @@
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering;
 
+use azos_abi::ipc_msg::LABEL_AGENT;
 use azos_decision::{Rule, Verdict};
 
 use crate::logger::{self, LOG_PAYLOAD_BYTES};
@@ -701,7 +706,8 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
 pub enum Route {
     /// A stop: recorded when there is room, never refused.
     Safe,
-    /// A row-held kind that nothing restricts: not recorded, not refusable.
+    /// A row-held kind that nothing restricts and no agent's data reached:
+    /// not recorded, not refusable.
     Bare,
     /// A reversible effect: its record is queued first, and it is watched
     /// against its deadline when it declares one a safe state can serve.
@@ -720,7 +726,7 @@ fn judge(e: &Effect, t: &Timing) -> Result<Route, Why> {
     match e.class {
         Class::Safe => Ok(Route::Safe),
         Class::Reversible | Class::Irreversible => {
-            let (_, meet) = provenance(e.tid);
+            let (label, meet) = provenance(e.tid);
             // The Domain's own row (storage delete, network egress) and
             // the data's provenance hold an effect together: the more
             // restrictive level decides, and a tie is the data's.
@@ -730,8 +736,10 @@ fn judge(e: &Effect, t: &Timing) -> Result<Route, Why> {
                 return Err(if meet >= row { Why::Provenance } else { Why::Envelope });
             }
             let irreversible = e.class == Class::Irreversible;
+            let agent = label & LABEL_AGENT != 0 && !cfg!(feature = "agent-bare-canary");
             if row_kind(e.kind)
                 && level == ENVELOPE_FULL
+                && !agent
                 && (!irreversible || cfg!(feature = "irreversible-full-row-canary"))
             {
                 return Ok(Route::Bare);

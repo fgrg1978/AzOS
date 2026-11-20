@@ -98,9 +98,12 @@ estop-dead-source-any-canary = []
 # Pulled in by #[path] from crates/core/actuation/src/providers.rs.
 ext-console-hooks-canary = []
 # Pulled in by #[path] from crates/core/actuation/src/effect_gate.rs.
+agent-bare-canary = []
 irreversible-inactive-canary = []
 
 [dependencies]
+# The provenance label bits `effect_gate.rs` reads.
+azos_abi = { path = "../../../crates/core/abi" }
 azos_common = { path = "../../../crates/core/common" }
 azos_ext_api = { path = "../../../crates/core/ext-api" }
 # The device-store barrier `effect_gate::issue` calls.

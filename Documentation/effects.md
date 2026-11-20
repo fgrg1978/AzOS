@@ -284,7 +284,9 @@ returns a `Refusal` carrying the `Why` and the receipt:
 1. The provenance meet (see [Provenance labels](#provenance-labels-and-the-envelope-meet)),
    together with the Domain's envelope row for the row kinds (see
    [Storage and network envelopes](#storage-and-network-envelopes)); a row kind
-   that nothing holds runs its op here, unrecorded.
+   that nothing holds runs its op here, unrecorded, unless the label of its
+   data holds an agent (`LABEL_AGENT`): an agent's effect is recorded or
+   refused on every row.
 2. A device held in its safe state takes stops only (`Why::Held`).
 3. If the effect declares a deadline and the driver's placement latency plus the
    device row's `commit_ns` cannot fit it, the effect is refused
