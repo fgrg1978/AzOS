@@ -16,7 +16,10 @@ attributes. Its tuning (`#[deadline_ns]`, `#[budget_us]`) and its effect word
 never refused, and the effect class only rises, with the interface's level. An
 `#[unstable]` method is a `method~` fact, with `attr~` facts, outside the
 promise: never refused; it becomes stable as a new `method` fact with the
-level raised.
+level raised. A method fact carries its op number, resolved as the macro
+does (by position among the stable ones from 1, among the unstable ones from
+UNSTABLE_OP_BASE), so two stable methods swapped are refused. A type marked
+`#[azos_idl::unstable_layout]` is a `layout~` fact, outside the promise.
 
 Every surface has a `major.minor` (one or more version specs below: a
 `Version::new(M, m)` constant, a major and a minor constant, or the level of
@@ -407,13 +410,16 @@ def items(src, code, mask, a, b, scope, pub_scope, out, s, path):
                 out.append(Fact(f"method{mark} {scope}{name}", norm(sig + " " + head), where))
                 for n, x in named:
                     if n in METHOD_ATTRS:
-                        out.append(Fact(f"attr{mark} {scope}{name}.{n}", x[len(n):].lstrip("=").strip("()"), where))
+                        v = x[len(n):].lstrip("=").strip("()")
+                        out.append(Fact(f"attr{mark} {scope}{name}.{n}", canon_effect(v) if n == "effect" else v, where))
         elif cst:
             name = cst.group(1)
             full = code[i:j]
             if (visible or s.priv) and name != "_" and "const" in s.kinds:
                 val = norm(full[full.index(":", full.index(name)) + 1:])
                 out.append(Fact(f"const {s.ns}{scope}{name}", val, where))
+        elif rest.startswith("struct") and "iface" in s.kinds and "azos_idl::unstable_layout" in attrs:
+            out.append(Fact("layout~ " + re.match(r"struct\s+(\w+)", rest).group(1), "unstable", where))
         elif rest.startswith("struct"):
             sm = re.match(r"struct\s+(\w+)", rest)
             if sm and public and "struct" in s.kinds and (not s.structs or s.structs.fullmatch(sm.group(1))):
@@ -446,7 +452,9 @@ def items(src, code, mask, a, b, scope, pub_scope, out, s, path):
             iface = [x for x in attrs if x.startswith("azos_interface(")]
             if iface and "iface" in s.kinds:
                 out.append(Fact(f"iface {tm.group(1)}", iface[0][len("azos_interface("):-1], where))
+                start = len(out)
                 items(src, code, mask, head_end + 1, body_end - 1, f"{tm.group(1)}.", "trait", out, s, path)
+                number_methods(out[start:])
         i = nxt
 
 
@@ -752,6 +760,29 @@ def spec_name(spec):
     return "+".join(spec) if isinstance(spec, tuple) else spec
 
 
+UNSTABLE_OP_BASE = 0x8000
+
+
+def number_methods(facts):
+    """Put the op number the macro gives each method of one interface in
+    front of its fact, unless every method names its own (`#[op=..]`)."""
+    methods = [f for f in facts if f.key.split(" ", 1)[0] in ("method", "method~")]
+    if any(f.value.startswith("#[op=") for f in methods):
+        return
+    rank = {"method": 0, "method~": 0}
+    for f in methods:
+        kind = f.key.split(" ", 1)[0]
+        n = rank[kind] + 1 if kind == "method" else UNSTABLE_OP_BASE + rank[kind]
+        rank[kind] += 1
+        f.value = f"#[op={n}]{f.value}"
+
+
+def canon_effect(v):
+    """`#[effect(..)]` words as class then `physical`, whatever their order."""
+    w = [x for x in v.split(",") if x]
+    return ",".join([x for x in w if x != "physical"] + [x for x in w if x == "physical"])
+
+
 # IDL method attributes recorded apart from the signature (see the top).
 METHOD_ATTRS = ("deadline_ns", "budget_us", "effect")
 EFFECT_CLASSES = ("safe", "reversible", "irreversible")
@@ -759,7 +790,7 @@ EFFECT_CLASSES = ("safe", "reversible", "irreversible")
 
 def outside_promise(key):
     """An IDL fact a frozen surface never refuses: an unstable method, a tuning value."""
-    return key.startswith(("method~ ", "attr~ ")) or bool(re.match(r"attr \S+\.(?:deadline_ns|budget_us)$", key))
+    return key.startswith(("method~ ", "attr~ ", "layout~ ")) or bool(re.match(r"attr \S+\.(?:deadline_ns|budget_us)$", key))
 
 
 def effect_rises(a, b):
@@ -981,6 +1012,16 @@ pub trait Svc {
     #[effect(irreversible)]
     fn later(&mut self);
 }
+#[azos_interface(id = 8, level = 1)]
+pub trait Pos {
+    #[unstable]
+    fn soon(&mut self);
+    #[effect(physical, reversible)]
+    fn one(&mut self);
+    fn two(&self);
+}
+#[azos_idl::unstable_layout]
+pub struct Slot { pub a: u64 }
 fn put_header(x: u8) -> u8 { x + 1 }
 pub type T = fn(u8) -> u8;
 const K: &str = "a { b";
@@ -1017,6 +1058,12 @@ def self_test():
        f"IDL tuning and effect apart from the signature: {got.get('method Svc.get')}")
     ok("method~ Svc.later" in got and "method Svc.later" not in got and "attr~ Svc.later.effect" in got,
        "an unstable IDL method")
+    ok(got.get("method Pos.one", "").startswith("#[op=1]") and got.get("method Pos.two", "").startswith("#[op=2]")
+       and got.get("method~ Pos.soon", "").startswith("#[op=32768]"), "positional op numbers, unstable from the base")
+    ok(got.get("attr Pos.one.effect") == "reversible,physical", f"effect words in order: {got.get('attr Pos.one.effect')}")
+    ok(got.get("layout~ Slot") == "unstable", "an unstable layout")
+    swap = {"idl": {"iface Pos": "id=8,level=1", "method Pos.one": "#[op=1]fn one(&mut self)", "method Pos.two": "#[op=2]fn two(&self)"}}
+    swapped = {"idl": {"iface Pos": "id=8,level=1", "method Pos.one": "#[op=2]fn one(&mut self)", "method Pos.two": "#[op=1]fn two(&self)"}}
     ok("body put_header" in got and "tag azos/test/v1" in got, "body digest and tag")
     ok("kw alpha" in got and "kw beta" in got, "topology keyword arms")
     ok(got.get("type T") == "fn(u8)->u8", f"type alias: {got.get('type T')}")
@@ -1185,6 +1232,7 @@ def self_test():
     decl["idl"]["attr Fresh.go.budget_us"] = "9"
     decl["idl"]["attr Fresh.other.effect"] = "safe"
     ok(breaks(att, decl, st_all, ["idl"]) == ["attr Fresh.other.effect"], "canary: an effect declared without the level passed")
+    ok(breaks(swap, swapped, st_all, ["idl"]) == ["method Pos.one", "method Pos.two"], "canary: two stable methods swapped passed")
     fresh = copy(ex)
     fresh["idl"]["iface Fresh"] = "id=999,level=1"
     fresh["idl"]["method Fresh.go"] = "#[op=1] fn go(&mut self)"

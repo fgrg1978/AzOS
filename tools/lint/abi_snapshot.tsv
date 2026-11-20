@@ -1877,12 +1877,139 @@ libsys	variant Subreaper::Clear	#2
 libsys	variant Subreaper::Get	#0
 libsys	variant Subreaper::Set	#1
 idl	@status	report
+idl	attr Authority.frame.budget_us	1_000
+idl	attr Authority.frame.deadline_ns	5_000_000
+idl	attr Authority.put.budget_us	50
+idl	attr Authority.put.deadline_ns	1_000_000
+idl	attr Block.sectors.budget_us	50
+idl	attr Block.sectors.deadline_ns	1_000_000
+idl	attr Can.send.budget_us	100
+idl	attr Can.send.deadline_ns	2_000_000
+idl	attr DevicePower.hold.budget_us	50
+idl	attr DevicePower.hold.deadline_ns	1_000_000
+idl	attr DevicePower.idle.budget_us	50
+idl	attr DevicePower.idle.deadline_ns	1_000_000
+idl	attr DevicePower.release.budget_us	50
+idl	attr DevicePower.release.deadline_ns	1_000_000
+idl	attr DevicePower.resume.budget_us	5_000
+idl	attr DevicePower.resume.deadline_ns	20_000_000
+idl	attr DevicePower.set_idle_timeout.budget_us	50
+idl	attr DevicePower.set_idle_timeout.deadline_ns	1_000_000
+idl	attr DevicePower.state.budget_us	50
+idl	attr DevicePower.state.deadline_ns	1_000_000
+idl	attr DevicePower.stats.budget_us	50
+idl	attr DevicePower.stats.deadline_ns	1_000_000
+idl	attr DevicePower.suspend.budget_us	5_000
+idl	attr DevicePower.suspend.deadline_ns	20_000_000
+idl	attr Dir.unlinkat.effect	irreversible
+idl	attr Display.present.budget_us	10_000
+idl	attr Display.present.deadline_ns	20_000_000
+idl	attr Infer.infer.budget_us	500
+idl	attr Infer.infer.deadline_ns	50_000_000
+idl	attr Motor.angle.budget_us	50
+idl	attr Motor.angle.deadline_ns	1_000_000
+idl	attr Motor.angle.effect	safe
+idl	attr Motor.command.budget_us	200
+idl	attr Motor.command.deadline_ns	2_000_000
+idl	attr Motor.direction.budget_us	200
+idl	attr Motor.direction.deadline_ns	2_000_000
+idl	attr Motor.direction.effect	reversible,physical
+idl	attr Motor.drive.budget_us	200
+idl	attr Motor.drive.deadline_ns	2_000_000
+idl	attr Motor.drive.effect	reversible,physical
+idl	attr Motor.dry_drive.budget_us	50
+idl	attr Motor.dry_drive.deadline_ns	1_000_000
+idl	attr Motor.estop.budget_us	1_000
+idl	attr Motor.estop.deadline_ns	5_000_000
+idl	attr Motor.estop.effect	safe,physical
+idl	attr Motor.hold_drive.budget_us	200
+idl	attr Motor.hold_drive.deadline_ns	2_000_000
+idl	attr Motor.pid_enable.budget_us	200
+idl	attr Motor.pid_enable.deadline_ns	2_000_000
+idl	attr Motor.pid_enabled.budget_us	50
+idl	attr Motor.pid_enabled.deadline_ns	1_000_000
+idl	attr Motor.pid_gains.budget_us	200
+idl	attr Motor.pid_gains.deadline_ns	2_000_000
+idl	attr Motor.pid_reset.budget_us	200
+idl	attr Motor.pid_reset.deadline_ns	2_000_000
+idl	attr Motor.pid_target.budget_us	200
+idl	attr Motor.pid_target.deadline_ns	2_000_000
+idl	attr Motor.pid_tick.budget_us	500
+idl	attr Motor.pid_tick.deadline_ns	5_000_000
+idl	attr Motor.spec_end.budget_us	6_500
+idl	attr Motor.spec_end.deadline_ns	70_000_000
+idl	attr Motor.speed.budget_us	200
+idl	attr Motor.speed.deadline_ns	2_000_000
+idl	attr Motor.speed.effect	reversible,physical
+idl	attr Ota.status.effect	safe
+idl	attr Ota.switch.effect	irreversible
+idl	attr Power.cpu_online.budget_us	1_000
+idl	attr Power.reboot.budget_us	1_000
+idl	attr Power.report_battery.budget_us	200
+idl	attr Power.report_battery.deadline_ns	5_000_000
+idl	attr Power.sched_hz.budget_us	50
+idl	attr Power.sched_hz.deadline_ns	1_000_000
+idl	attr Power.set_governor.budget_us	200
+idl	attr Power.set_governor.deadline_ns	5_000_000
+idl	attr Power.set_headroom.budget_us	200
+idl	attr Power.set_headroom.deadline_ns	5_000_000
+idl	attr Power.set_idle_depth.budget_us	200
+idl	attr Power.set_idle_depth.deadline_ns	5_000_000
+idl	attr Power.set_opp_range.budget_us	200
+idl	attr Power.set_opp_range.deadline_ns	5_000_000
+idl	attr Power.set_parked.budget_us	200
+idl	attr Power.set_parked.deadline_ns	5_000_000
+idl	attr Power.set_power_cap.budget_us	200
+idl	attr Power.set_power_cap.deadline_ns	5_000_000
+idl	attr Power.set_qos_domains.budget_us	200
+idl	attr Power.set_qos_domains.deadline_ns	5_000_000
+idl	attr Power.set_rate_limit.budget_us	200
+idl	attr Power.set_rate_limit.deadline_ns	5_000_000
+idl	attr Power.set_sched_hz.budget_us	200
+idl	attr Power.set_sched_hz.deadline_ns	5_000_000
+idl	attr Power.shutdown.budget_us	1_000
+idl	attr Power.state.budget_us	50
+idl	attr Power.state.deadline_ns	1_000_000
+idl	attr Power.stats.budget_us	50
+idl	attr Power.stats.deadline_ns	1_000_000
+idl	attr Power.suspend.budget_us	1_000
+idl	attr Power.sync.budget_us	1_000
+idl	attr PowerAssert.hold.budget_us	50
+idl	attr PowerAssert.hold.deadline_ns	1_000_000
+idl	attr PowerAssert.release.budget_us	50
+idl	attr PowerAssert.release.deadline_ns	1_000_000
+idl	attr PowerAssert.stats.budget_us	50
+idl	attr PowerAssert.stats.deadline_ns	1_000_000
+idl	attr Sound.open.budget_us	500
+idl	attr Sound.open.deadline_ns	20_000_000
+idl	attr Sound.stop.budget_us	100
+idl	attr Sound.stop.deadline_ns	2_000_000
+idl	attr Spi.read.budget_us	500
+idl	attr Spi.read.deadline_ns	5_000_000
+idl	attr Spi.transfer.budget_us	500
+idl	attr Spi.transfer.deadline_ns	5_000_000
+idl	attr Spi.write.budget_us	500
+idl	attr Spi.write.deadline_ns	5_000_000
+idl	attr Uart.attach.budget_us	200
+idl	attr Uart.attach.deadline_ns	5_000_000
+idl	attr~ Infer.attach.budget_us	200
+idl	attr~ Infer.attach.deadline_ns	5_000_000
 idl	const CAPS_MAX	usize=MSG_CAPS_MAX
+idl	const EFFECT_IRREVERSIBLE	u8=3
+idl	const EFFECT_REVERSIBLE	u8=2
+idl	const EFFECT_SAFE	u8=1
+idl	const EFFECT_UNDECLARED	u8=0
 idl	const INLINE_WORDS_MAX	usize=MSG_WORDS_MAX
 idl	const OP_AT_MOST_ONCE	u8=2
+idl	const OP_DELIVERY_MASK	u8=0b111
+idl	const OP_EFFECT_CLASS_MASK	u8=0b11<<OP_EFFECT_SHIFT
+idl	const OP_EFFECT_PHYSICAL	u8=1<<5
+idl	const OP_EFFECT_SHIFT	u32=3
 idl	const OP_IDEMPOTENT	u8=1
 idl	const OP_ONCE_ONLY	u8=4
+idl	const SERVE_UNSTABLE	bool=cfg!(any(feature="unstable",feature="unstable-served-canary"))
 idl	const STATUS_OK	u64=0
+idl	const UNSTABLE_OP_BASE	u16=0x8000
 idl	iface Adc	id=0x4144_4320,level=1
 idl	iface Authority	id=0x4155_5448,level=1
 idl	iface Behavior	id=0x4245_4856,level=1
@@ -1930,50 +2057,52 @@ idl	iface Vcpu	id=0x564D_0002,level=1
 idl	iface Vm	id=0x564D_0001,level=1
 idl	iface VmCtl	id=0x564D_0003,level=1
 idl	iface Volume	id=0x564F_4C55,level=1
-idl	method Adc.rate	#[idempotent]fn rate(&self)->Out<u32>
-idl	method Adc.read	#[idempotent]fn read(&mut self)->Out<Reading>
-idl	method Adc.set_rate	#[idempotent]fn set_rate(&mut self,hz:u32)->Out<u32>
-idl	method Adc.start_batch	#[at_most_once]fn start_batch(&mut self,queue:Cap<SampleQueue>,count:u32)->Out<()>
-idl	method Adc.stop_batch	#[idempotent]fn stop_batch(&mut self)->Out<u32>
-idl	method Authority.frame	#[on_failure(escalate)]#[deadline_ns=5_000_000]#[budget_us=1_000]fn frame(&mut self,kind:u32,len:u32)->Out<()>
-idl	method Authority.put	#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn put(&mut self,offset:u32,words:[u64;PUT_WORDS])->Out<()>
-idl	method Behavior.disable	fn disable(&mut self,layer:u32)->Out<()>
-idl	method Behavior.enable	fn enable(&mut self,layer:u32)->Out<()>
-idl	method Behavior.status	#[idempotent]fn status(&self)->Out<u64>
-idl	method Block.sectors	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn sectors(&self)->Out<u64>
-idl	method Buzzer.alert	#[idempotent]fn alert(&mut self)->Out<()>
-idl	method Buzzer.beep	#[idempotent]fn beep(&mut self)->Out<()>
-idl	method Buzzer.off	#[idempotent]fn off(&mut self)->Out<()>
-idl	method Buzzer.on	#[idempotent]fn on(&mut self,freq_hz:u32)->Out<()>
-idl	method Buzzer.startup	#[idempotent]fn startup(&mut self)->Out<()>
-idl	method Buzzer.tone	#[idempotent]fn tone(&mut self,freq_hz:u32,ms:u32)->Out<()>
-idl	method Can.add_filter	#[at_most_once]fn add_filter(&mut self,id:u32,mask:u32)->Out<()>
-idl	method Can.clear_filters	#[idempotent]fn clear_filters(&mut self)->Out<()>
-idl	method Can.recover	#[idempotent]fn recover(&mut self)->Out<()>
-idl	method Can.recv	#[at_most_once]fn recv(&mut self)->Out<Frame>
-idl	method Can.send	#[once_only]#[on_failure(degrade)]#[deadline_ns=2_000_000]#[budget_us=100]fn send(&mut self,frame:Frame)->Out<()>
-idl	method Can.set_bitrate	#[idempotent]fn set_bitrate(&mut self,bps:u32)->Out<()>
-idl	method Can.state	#[idempotent]fn state(&self)->Out<u32>
-idl	method Clock.rtc_read	#[idempotent]fn rtc_read(&self)->Out<u64>
-idl	method Clock.rtc_set	fn rtc_set(&mut self,unix_secs:u64)->Out<()>
-idl	method Clock.sample	fn sample(&mut self,offset_ns:i64,delay_ns:u64,source:u32)->Out<u32>
-idl	method Clock.status	#[idempotent]fn status(&self)->Out<Status>
-idl	method Compositor.attach	#[at_most_once]#[on_failure(restart)]fn attach(&mut self,buffer:Lent<WindowBuffer>,shape:Shape)->Out<Attached>
-idl	method Compositor.detach	#[at_most_once]#[on_failure(restart)]fn detach(&mut self)->Out<()>
-idl	method Compositor.status	#[idempotent]#[on_failure(degrade)]fn status(&self)->Out<Status>
-idl	method Config.get	#[idempotent]fn get(&self,key:[u64;KEY_WORDS])->Out<[u64;VALUE_WORDS]>
-idl	method Config.set	fn set(&mut self,key:[u64;KEY_WORDS],value:[u64;VALUE_WORDS])->Out<()>
-idl	method Decisions.get	#[idempotent]fn get(&self,id:u64,part:u32)->[u64;REPLY_WORDS]
-idl	method Decisions.query	#[idempotent]fn query(&self,filter:[u64;2])->[u64;REPLY_WORDS]
-idl	method Decisions.sealed	#[idempotent]fn sealed(&self,id:u64)->[u64;REPLY_WORDS]
-idl	method DevicePower.hold	#[at_most_once]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn hold(&mut self,ttl_ms:u32)->Out<u32>
-idl	method DevicePower.idle	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn idle(&mut self)->Out<()>
-idl	method DevicePower.release	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn release(&mut self,lease:u32)->Out<()>
-idl	method DevicePower.resume	#[idempotent]#[on_failure(degrade)]#[deadline_ns=20_000_000]#[budget_us=5_000]fn resume(&mut self)->Out<()>
-idl	method DevicePower.set_idle_timeout	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn set_idle_timeout(&mut self,ms:u32)->Out<()>
-idl	method DevicePower.state	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn state(&self)->Out<u32>
-idl	method DevicePower.stats	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn stats(&self,sel:u32)->Out<u64>
-idl	method DevicePower.suspend	#[idempotent]#[on_failure(degrade)]#[deadline_ns=20_000_000]#[budget_us=5_000]fn suspend(&mut self)->Out<()>
+idl	layout~ Cmd	unstable
+idl	layout~ Completion	unstable
+idl	method Adc.rate	#[op=3]#[idempotent]fn rate(&self)->Out<u32>
+idl	method Adc.read	#[op=1]#[idempotent]fn read(&mut self)->Out<Reading>
+idl	method Adc.set_rate	#[op=2]#[idempotent]fn set_rate(&mut self,hz:u32)->Out<u32>
+idl	method Adc.start_batch	#[op=4]#[at_most_once]fn start_batch(&mut self,queue:Cap<SampleQueue>,count:u32)->Out<()>
+idl	method Adc.stop_batch	#[op=5]#[idempotent]fn stop_batch(&mut self)->Out<u32>
+idl	method Authority.frame	#[op=2]#[on_failure(escalate)]fn frame(&mut self,kind:u32,len:u32)->Out<()>
+idl	method Authority.put	#[op=1]#[on_failure(degrade)]fn put(&mut self,offset:u32,words:[u64;PUT_WORDS])->Out<()>
+idl	method Behavior.disable	#[op=2]fn disable(&mut self,layer:u32)->Out<()>
+idl	method Behavior.enable	#[op=1]fn enable(&mut self,layer:u32)->Out<()>
+idl	method Behavior.status	#[op=3]#[idempotent]fn status(&self)->Out<u64>
+idl	method Block.sectors	#[op=1]#[idempotent]#[on_failure(degrade)]fn sectors(&self)->Out<u64>
+idl	method Buzzer.alert	#[op=5]#[idempotent]fn alert(&mut self)->Out<()>
+idl	method Buzzer.beep	#[op=4]#[idempotent]fn beep(&mut self)->Out<()>
+idl	method Buzzer.off	#[op=3]#[idempotent]fn off(&mut self)->Out<()>
+idl	method Buzzer.on	#[op=2]#[idempotent]fn on(&mut self,freq_hz:u32)->Out<()>
+idl	method Buzzer.startup	#[op=6]#[idempotent]fn startup(&mut self)->Out<()>
+idl	method Buzzer.tone	#[op=1]#[idempotent]fn tone(&mut self,freq_hz:u32,ms:u32)->Out<()>
+idl	method Can.add_filter	#[op=3]#[at_most_once]fn add_filter(&mut self,id:u32,mask:u32)->Out<()>
+idl	method Can.clear_filters	#[op=4]#[idempotent]fn clear_filters(&mut self)->Out<()>
+idl	method Can.recover	#[op=7]#[idempotent]fn recover(&mut self)->Out<()>
+idl	method Can.recv	#[op=2]#[at_most_once]fn recv(&mut self)->Out<Frame>
+idl	method Can.send	#[op=1]#[once_only]#[on_failure(degrade)]fn send(&mut self,frame:Frame)->Out<()>
+idl	method Can.set_bitrate	#[op=5]#[idempotent]fn set_bitrate(&mut self,bps:u32)->Out<()>
+idl	method Can.state	#[op=6]#[idempotent]fn state(&self)->Out<u32>
+idl	method Clock.rtc_read	#[op=3]#[idempotent]fn rtc_read(&self)->Out<u64>
+idl	method Clock.rtc_set	#[op=4]fn rtc_set(&mut self,unix_secs:u64)->Out<()>
+idl	method Clock.sample	#[op=1]fn sample(&mut self,offset_ns:i64,delay_ns:u64,source:u32)->Out<u32>
+idl	method Clock.status	#[op=2]#[idempotent]fn status(&self)->Out<Status>
+idl	method Compositor.attach	#[op=1]#[at_most_once]#[on_failure(restart)]fn attach(&mut self,buffer:Lent<WindowBuffer>,shape:Shape)->Out<Attached>
+idl	method Compositor.detach	#[op=2]#[at_most_once]#[on_failure(restart)]fn detach(&mut self)->Out<()>
+idl	method Compositor.status	#[op=3]#[idempotent]#[on_failure(degrade)]fn status(&self)->Out<Status>
+idl	method Config.get	#[op=1]#[idempotent]fn get(&self,key:[u64;KEY_WORDS])->Out<[u64;VALUE_WORDS]>
+idl	method Config.set	#[op=2]fn set(&mut self,key:[u64;KEY_WORDS],value:[u64;VALUE_WORDS])->Out<()>
+idl	method Decisions.get	#[op=2]#[idempotent]fn get(&self,id:u64,part:u32)->[u64;REPLY_WORDS]
+idl	method Decisions.query	#[op=1]#[idempotent]fn query(&self,filter:[u64;2])->[u64;REPLY_WORDS]
+idl	method Decisions.sealed	#[op=3]#[idempotent]fn sealed(&self,id:u64)->[u64;REPLY_WORDS]
+idl	method DevicePower.hold	#[op=7]#[at_most_once]#[on_failure(degrade)]fn hold(&mut self,ttl_ms:u32)->Out<u32>
+idl	method DevicePower.idle	#[op=5]#[idempotent]#[on_failure(degrade)]fn idle(&mut self)->Out<()>
+idl	method DevicePower.release	#[op=8]#[idempotent]#[on_failure(degrade)]fn release(&mut self,lease:u32)->Out<()>
+idl	method DevicePower.resume	#[op=4]#[idempotent]#[on_failure(degrade)]fn resume(&mut self)->Out<()>
+idl	method DevicePower.set_idle_timeout	#[op=6]#[idempotent]#[on_failure(degrade)]fn set_idle_timeout(&mut self,ms:u32)->Out<()>
+idl	method DevicePower.state	#[op=1]#[idempotent]#[on_failure(degrade)]fn state(&self)->Out<u32>
+idl	method DevicePower.stats	#[op=2]#[idempotent]#[on_failure(degrade)]fn stats(&self,sel:u32)->Out<u64>
+idl	method DevicePower.suspend	#[op=3]#[idempotent]#[on_failure(degrade)]fn suspend(&mut self)->Out<()>
 idl	method Dir.mkdirat	#[op=NODE_MKDIRAT]#[at_most_once]fn mkdirat(&mut self,name:Extent)->Out<()>
 idl	method Dir.openat	#[op=NODE_OPENAT]#[at_most_once]fn openat(&mut self,name:Extent,flags:u32,floor:u32)->Out<Lent<OpenNode>>
 idl	method Dir.readdir	#[op=NODE_READDIR]#[idempotent]fn readdir(&mut self,name:Extent,floor:u32,index:u32,out:Extent)->Out<Entry>
@@ -1982,190 +2111,190 @@ idl	method Dir.statat	#[op=NODE_STATAT]#[idempotent]fn statat(&mut self,name:Ext
 idl	method Dir.statfs	#[op=NODE_STATFS]#[idempotent]fn statfs(&mut self,name:Extent,floor:u32,out:Extent)->Out<()>
 idl	method Dir.truncateat	#[op=NODE_TRUNCATEAT]#[idempotent]fn truncateat(&mut self,name:Extent,len:u64)->Out<()>
 idl	method Dir.unlinkat	#[op=NODE_UNLINKAT]#[at_most_once]fn unlinkat(&mut self,name:Extent,flags:u32)->Out<()>
-idl	method Display.band	#[at_most_once]#[on_failure(degrade)]fn band(&mut self,id:u32,mem:Cap<SurfaceBand>)->Out<u32>
-idl	method Display.claim	#[idempotent]#[on_failure(degrade)]fn claim(&mut self)->Out<()>
-idl	method Display.connector	#[idempotent]#[on_failure(degrade)]fn connector(&self)->Out<ConnectorInfo>
-idl	method Display.destroy_surface	#[at_most_once]#[on_failure(degrade)]fn destroy_surface(&mut self,id:u32)->Out<()>
-idl	method Display.mode	#[idempotent]#[on_failure(degrade)]fn mode(&self,index:u32)->Out<Mode>
-idl	method Display.present	#[idempotent]#[on_failure(degrade)]#[deadline_ns=20_000_000]#[budget_us=10_000]fn present(&mut self,request:Present)->Out<u64>
-idl	method Display.release	#[idempotent]#[on_failure(degrade)]fn release(&mut self)->Out<()>
-idl	method Display.surface	#[at_most_once]#[on_failure(degrade)]fn surface(&mut self,stride:u32,format:u32)->Out<u32>
-idl	method Display.vsync	#[idempotent]#[on_failure(degrade)]fn vsync(&mut self,events:Cap<VsyncPort>,key:u64)->Out<()>
-idl	method Entropy.draw	fn draw(&mut self,words:u32)->Out<[u64;DRAW_WORDS]>
-idl	method Entropy.feed	fn feed(&mut self,words:[u64;FEED_WORDS],n:u32)->Out<()>
-idl	method Flight.arm	fn arm(&mut self)->Out<()>
-idl	method Flight.disarm	fn disarm(&mut self)->Out<()>
-idl	method Frame.buffer_bytes	#[idempotent]fn buffer_bytes(&self)->Out<u32>
-idl	method Frame.close	#[idempotent]fn close(&mut self)->Out<()>
-idl	method Frame.next	fn next(&mut self,buf:Cap<FrameBuf>)->Out<Meta>
-idl	method Gpio.read	#[idempotent]fn read(&self)->Out<u32>
-idl	method Gpio.set_dir	fn set_dir(&mut self,dir:u32)->Out<()>
-idl	method Gpio.write	fn write(&mut self,level:u32)->Out<()>
-idl	method I2c.detect	fn detect(&mut self)->Out<u32>
-idl	method I2c.read	fn read(&mut self,reg:u32,len:u32)->Out<Bytes>
-idl	method I2c.write	fn write(&mut self,data:Bytes)->Out<()>
-idl	method Infer.attach	#[once_only]#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn attach(&mut self,cmds:Cap<CmdQueue>,done:Cap<DoneQueue>,arena:Cap<Arena>)->Out<()>
-idl	method Infer.detach	#[idempotent]fn detach(&mut self)->Out<()>
-idl	method Infer.infer	#[at_most_once]#[on_failure(degrade)]#[deadline_ns=50_000_000]#[budget_us=500]fn infer(&mut self,model_ref:u64,input:Cap<Tensor>,output:Cap<Tensor>,energy_hint:u32)->Out<Done>
-idl	method InferLog.log	#[idempotent]fn log(&mut self)->Out<LogLease>
-idl	method Input.release	#[idempotent]fn release(&mut self)->Out<()>
-idl	method Input.status	#[idempotent]fn status(&self)->Out<Status>
-idl	method Input.take_focus	fn take_focus(&mut self)->Out<FocusLease>
-idl	method Input.trusted	#[idempotent]fn trusted(&mut self)->Out<TrustedLease>
-idl	method Keys.derive	fn derive(&mut self,parent:u32,label:[u64;NAME_WORDS],policy:Policy)->Out<u32>
-idl	method Keys.destroy	fn destroy(&mut self,key:u32)->Out<()>
-idl	method Keys.generate	fn generate(&mut self,name:[u64;NAME_WORDS],policy:Policy)->Out<u32>
-idl	method Keys.import	fn import(&mut self,policy:Policy,secret:[u64;BLOCK_WORDS])->Out<u32>
-idl	method Keys.login	fn login(&mut self,user:[u64;NAME_WORDS],credential:[u64;BLOCK_WORDS])->Out<u32>
-idl	method Keys.login_drop	fn login_drop(&mut self,end_session:u32)->Out<()>
-idl	method Keys.login_grant	fn login_grant(&mut self,user:[u64;NAME_WORDS])->Out<u32>
-idl	method Keys.login_report	fn login_report(&mut self,kind:u32,admitted:u32,attempt:u32,reason:u32,user:[u64;NAME_WORDS])->Out<()>
-idl	method Keys.public	fn public(&mut self,key:u32)->Out<[u64;BLOCK_WORDS]>
-idl	method Keys.seal	fn seal(&mut self,key:u32,data:[u64;BLOCK_WORDS])->Out<[u64;SEALED_WORDS]>
-idl	method Keys.sign	fn sign(&mut self,key:u32,buf:Cap<KeyBuf>,len:u32)->Out<u32>
-idl	method Keys.unseal	fn unseal(&mut self,key:u32,sealed:[u64;SEALED_WORDS])->Out<[u64;BLOCK_WORDS]>
-idl	method Keys.unwrap	fn unwrap(&mut self,key:u32,sealed:[u64;SEALED_WORDS])->Out<u32>
-idl	method Keys.wrap	fn wrap(&mut self,key:u32,target:u32)->Out<[u64;SEALED_WORDS]>
-idl	method LinkKey.companion_pk	fn companion_pk(&mut self)->Out<[u64;KEY_WORDS]>
-idl	method LinkKey.companion_static_pk	fn companion_static_pk(&mut self)->Out<[u64;KEY_WORDS]>
-idl	method LinkKey.kernel_static	fn kernel_static(&mut self)->Out<[u64;KEY_WORDS]>
-idl	method LinkKey.node_key	fn node_key(&mut self)->Out<[u64;KEY_WORDS]>
-idl	method Login.end	fn end(&mut self)->u32
-idl	method Login.login	fn login(&mut self,user:[u64;NAME_WORDS],credential:[u64;CREDENTIAL_WORDS])->u32
-idl	method Login.state	#[idempotent]fn state(&self)->u32
-idl	method MemCtl.set_nonvolatile	#[idempotent]fn set_nonvolatile(&mut self,mem:Cap<VolatileMem>)->Out<bool>
-idl	method MemCtl.set_volatile	#[idempotent]fn set_volatile(&mut self,mem:Cap<VolatileMem>)->Out<bool>
-idl	method Motor.angle	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn angle(&self)->Out<i64>
-idl	method Motor.command	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn command(&mut self,left:i32,right:i32)->Out<()>
-idl	method Motor.direction	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn direction(&mut self,dir:u32)->Out<()>
-idl	method Motor.drive	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn drive(&mut self,dir:u32,pct:u32)->Out<()>
-idl	method Motor.dry_drive	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn dry_drive(&self,dir:u32,pct:u32)->Out<[u64;2]>
-idl	method Motor.estop	#[on_failure(escalate)]#[deadline_ns=5_000_000]#[budget_us=1_000]fn estop(&mut self)->Out<()>
-idl	method Motor.hold_drive	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn hold_drive(&mut self,dir:u32,pct:u32)->Out<u64>
-idl	method Motor.pid_enable	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn pid_enable(&mut self,on:bool)->Out<()>
-idl	method Motor.pid_enabled	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn pid_enabled(&self)->Out<bool>
-idl	method Motor.pid_gains	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn pid_gains(&mut self,kp:i32,ki:i32,kd:i32)->Out<()>
-idl	method Motor.pid_reset	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn pid_reset(&mut self)->Out<()>
-idl	method Motor.pid_target	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn pid_target(&mut self,left:i32,right:i32)->Out<()>
-idl	method Motor.pid_tick	#[on_failure(safe_state)]#[deadline_ns=5_000_000]#[budget_us=500]fn pid_tick(&mut self,ticks_left:i64,ticks_right:i64,now:u64)->Out<[i32;2]>
-idl	method Motor.spec_end	#[on_failure(safe_state)]#[deadline_ns=70_000_000]#[budget_us=6_500]fn spec_end(&mut self,commit:bool)->Out<[u64;2]>
-idl	method Motor.speed	#[on_failure(safe_state)]#[deadline_ns=2_000_000]#[budget_us=200]fn speed(&mut self,pct:u32)->Out<()>
-idl	method Names.lookup	fn lookup(&mut self,name:PackedName)->Lent<Endpoint>
-idl	method Names.who_serves	#[idempotent]fn who_serves(&mut self,name:PackedName)->PackedName
-idl	method Net.ntp_status	#[idempotent]fn ntp_status(&self)->Out<NtpStatus>
-idl	method Net.resolve	#[idempotent]fn resolve(&self,query:Query)->Out<Address>
+idl	method Display.band	#[op=6]#[at_most_once]#[on_failure(degrade)]fn band(&mut self,id:u32,mem:Cap<SurfaceBand>)->Out<u32>
+idl	method Display.claim	#[op=3]#[idempotent]#[on_failure(degrade)]fn claim(&mut self)->Out<()>
+idl	method Display.connector	#[op=1]#[idempotent]#[on_failure(degrade)]fn connector(&self)->Out<ConnectorInfo>
+idl	method Display.destroy_surface	#[op=7]#[at_most_once]#[on_failure(degrade)]fn destroy_surface(&mut self,id:u32)->Out<()>
+idl	method Display.mode	#[op=2]#[idempotent]#[on_failure(degrade)]fn mode(&self,index:u32)->Out<Mode>
+idl	method Display.present	#[op=8]#[idempotent]#[on_failure(degrade)]fn present(&mut self,request:Present)->Out<u64>
+idl	method Display.release	#[op=4]#[idempotent]#[on_failure(degrade)]fn release(&mut self)->Out<()>
+idl	method Display.surface	#[op=5]#[at_most_once]#[on_failure(degrade)]fn surface(&mut self,stride:u32,format:u32)->Out<u32>
+idl	method Display.vsync	#[op=9]#[idempotent]#[on_failure(degrade)]fn vsync(&mut self,events:Cap<VsyncPort>,key:u64)->Out<()>
+idl	method Entropy.draw	#[op=1]fn draw(&mut self,words:u32)->Out<[u64;DRAW_WORDS]>
+idl	method Entropy.feed	#[op=2]fn feed(&mut self,words:[u64;FEED_WORDS],n:u32)->Out<()>
+idl	method Flight.arm	#[op=1]fn arm(&mut self)->Out<()>
+idl	method Flight.disarm	#[op=2]fn disarm(&mut self)->Out<()>
+idl	method Frame.buffer_bytes	#[op=1]#[idempotent]fn buffer_bytes(&self)->Out<u32>
+idl	method Frame.close	#[op=3]#[idempotent]fn close(&mut self)->Out<()>
+idl	method Frame.next	#[op=2]fn next(&mut self,buf:Cap<FrameBuf>)->Out<Meta>
+idl	method Gpio.read	#[op=1]#[idempotent]fn read(&self)->Out<u32>
+idl	method Gpio.set_dir	#[op=3]fn set_dir(&mut self,dir:u32)->Out<()>
+idl	method Gpio.write	#[op=2]fn write(&mut self,level:u32)->Out<()>
+idl	method I2c.detect	#[op=3]fn detect(&mut self)->Out<u32>
+idl	method I2c.read	#[op=1]fn read(&mut self,reg:u32,len:u32)->Out<Bytes>
+idl	method I2c.write	#[op=2]fn write(&mut self,data:Bytes)->Out<()>
+idl	method Infer.infer	#[op=1]#[at_most_once]#[on_failure(degrade)]fn infer(&mut self,model_ref:u64,input:Cap<Tensor>,output:Cap<Tensor>,energy_hint:u32)->Out<Done>
+idl	method InferLog.log	#[op=1]#[idempotent]fn log(&mut self)->Out<LogLease>
+idl	method Input.release	#[op=2]#[idempotent]fn release(&mut self)->Out<()>
+idl	method Input.status	#[op=4]#[idempotent]fn status(&self)->Out<Status>
+idl	method Input.take_focus	#[op=1]fn take_focus(&mut self)->Out<FocusLease>
+idl	method Input.trusted	#[op=3]#[idempotent]fn trusted(&mut self)->Out<TrustedLease>
+idl	method Keys.derive	#[op=3]fn derive(&mut self,parent:u32,label:[u64;NAME_WORDS],policy:Policy)->Out<u32>
+idl	method Keys.destroy	#[op=10]fn destroy(&mut self,key:u32)->Out<()>
+idl	method Keys.generate	#[op=1]fn generate(&mut self,name:[u64;NAME_WORDS],policy:Policy)->Out<u32>
+idl	method Keys.import	#[op=2]fn import(&mut self,policy:Policy,secret:[u64;BLOCK_WORDS])->Out<u32>
+idl	method Keys.login	#[op=11]fn login(&mut self,user:[u64;NAME_WORDS],credential:[u64;BLOCK_WORDS])->Out<u32>
+idl	method Keys.login_drop	#[op=14]fn login_drop(&mut self,end_session:u32)->Out<()>
+idl	method Keys.login_grant	#[op=13]fn login_grant(&mut self,user:[u64;NAME_WORDS])->Out<u32>
+idl	method Keys.login_report	#[op=12]fn login_report(&mut self,kind:u32,admitted:u32,attempt:u32,reason:u32,user:[u64;NAME_WORDS])->Out<()>
+idl	method Keys.public	#[op=4]fn public(&mut self,key:u32)->Out<[u64;BLOCK_WORDS]>
+idl	method Keys.seal	#[op=6]fn seal(&mut self,key:u32,data:[u64;BLOCK_WORDS])->Out<[u64;SEALED_WORDS]>
+idl	method Keys.sign	#[op=5]fn sign(&mut self,key:u32,buf:Cap<KeyBuf>,len:u32)->Out<u32>
+idl	method Keys.unseal	#[op=7]fn unseal(&mut self,key:u32,sealed:[u64;SEALED_WORDS])->Out<[u64;BLOCK_WORDS]>
+idl	method Keys.unwrap	#[op=9]fn unwrap(&mut self,key:u32,sealed:[u64;SEALED_WORDS])->Out<u32>
+idl	method Keys.wrap	#[op=8]fn wrap(&mut self,key:u32,target:u32)->Out<[u64;SEALED_WORDS]>
+idl	method LinkKey.companion_pk	#[op=3]fn companion_pk(&mut self)->Out<[u64;KEY_WORDS]>
+idl	method LinkKey.companion_static_pk	#[op=4]fn companion_static_pk(&mut self)->Out<[u64;KEY_WORDS]>
+idl	method LinkKey.kernel_static	#[op=1]fn kernel_static(&mut self)->Out<[u64;KEY_WORDS]>
+idl	method LinkKey.node_key	#[op=2]fn node_key(&mut self)->Out<[u64;KEY_WORDS]>
+idl	method Login.end	#[op=3]fn end(&mut self)->u32
+idl	method Login.login	#[op=2]fn login(&mut self,user:[u64;NAME_WORDS],credential:[u64;CREDENTIAL_WORDS])->u32
+idl	method Login.state	#[op=1]#[idempotent]fn state(&self)->u32
+idl	method MemCtl.set_nonvolatile	#[op=2]#[idempotent]fn set_nonvolatile(&mut self,mem:Cap<VolatileMem>)->Out<bool>
+idl	method MemCtl.set_volatile	#[op=1]#[idempotent]fn set_volatile(&mut self,mem:Cap<VolatileMem>)->Out<bool>
+idl	method Motor.angle	#[op=4]#[idempotent]#[on_failure(degrade)]fn angle(&self)->Out<i64>
+idl	method Motor.command	#[op=12]#[on_failure(safe_state)]fn command(&mut self,left:i32,right:i32)->Out<()>
+idl	method Motor.direction	#[op=3]#[on_failure(safe_state)]fn direction(&mut self,dir:u32)->Out<()>
+idl	method Motor.drive	#[op=2]#[on_failure(safe_state)]fn drive(&mut self,dir:u32,pct:u32)->Out<()>
+idl	method Motor.dry_drive	#[op=13]#[idempotent]#[on_failure(degrade)]fn dry_drive(&self,dir:u32,pct:u32)->Out<[u64;2]>
+idl	method Motor.estop	#[op=11]#[on_failure(escalate)]fn estop(&mut self)->Out<()>
+idl	method Motor.hold_drive	#[op=14]#[on_failure(safe_state)]fn hold_drive(&mut self,dir:u32,pct:u32)->Out<u64>
+idl	method Motor.pid_enable	#[op=7]#[on_failure(safe_state)]fn pid_enable(&mut self,on:bool)->Out<()>
+idl	method Motor.pid_enabled	#[op=8]#[idempotent]#[on_failure(degrade)]fn pid_enabled(&self)->Out<bool>
+idl	method Motor.pid_gains	#[op=9]#[on_failure(safe_state)]fn pid_gains(&mut self,kp:i32,ki:i32,kd:i32)->Out<()>
+idl	method Motor.pid_reset	#[op=10]#[on_failure(safe_state)]fn pid_reset(&mut self)->Out<()>
+idl	method Motor.pid_target	#[op=5]#[on_failure(safe_state)]fn pid_target(&mut self,left:i32,right:i32)->Out<()>
+idl	method Motor.pid_tick	#[op=6]#[on_failure(safe_state)]fn pid_tick(&mut self,ticks_left:i64,ticks_right:i64,now:u64)->Out<[i32;2]>
+idl	method Motor.spec_end	#[op=15]#[on_failure(safe_state)]fn spec_end(&mut self,commit:bool)->Out<[u64;2]>
+idl	method Motor.speed	#[op=1]#[on_failure(safe_state)]fn speed(&mut self,pct:u32)->Out<()>
+idl	method Names.lookup	#[op=1]fn lookup(&mut self,name:PackedName)->Lent<Endpoint>
+idl	method Names.who_serves	#[op=2]#[idempotent]fn who_serves(&mut self,name:PackedName)->PackedName
+idl	method Net.ntp_status	#[op=2]#[idempotent]fn ntp_status(&self)->Out<NtpStatus>
+idl	method Net.resolve	#[op=1]#[idempotent]fn resolve(&self,query:Query)->Out<Address>
 idl	method Node.fsync	#[op=NODE_FSYNC]#[idempotent]fn fsync(&mut self)->Out<()>
 idl	method Node.read	#[op=NODE_READ]#[at_most_once]fn read(&mut self,buf:Extent)->Out<ReadDone>
 idl	method Node.seek	#[op=NODE_SEEK]#[at_most_once]fn seek(&mut self,offset:i64,whence:u32)->Out<u64>
 idl	method Node.write	#[op=NODE_WRITE]#[at_most_once]fn write(&mut self,buf:Extent)->Out<u32>
-idl	method Ota.rollback	fn rollback(&mut self)->Out<u32>
-idl	method Ota.status	#[idempotent]fn status(&self)->Out<u64>
-idl	method Ota.switch	fn switch(&mut self)->Out<u32>
-idl	method Packages.admit	fn admit(&mut self,pkg:Cap<PkgMem>,len:u32)->[u64;4]
-idl	method Packages.fetch	#[once_only]#[on_failure(degrade)]fn fetch(&mut self)->[u64;4]
-idl	method Packages.fetch_update	#[once_only]#[on_failure(degrade)]fn fetch_update(&mut self)->[u64;4]
-idl	method Packages.install	#[once_only]#[on_failure(degrade)]fn install(&mut self,pkg:Cap<PkgMem>,len:u32)->[u64;4]
-idl	method Packages.installed	#[idempotent]fn installed(&mut self,index:u32)->[u64;4]
-idl	method Packages.outdated	#[idempotent]fn outdated(&mut self,index:u32,part:u32)->[u64;4]
-idl	method Packages.refresh	#[once_only]#[on_failure(degrade)]fn refresh(&mut self)->[u64;4]
-idl	method Packages.remove	#[once_only]#[on_failure(degrade)]fn remove(&mut self,id:[u64;4])->[u64;4]
-idl	method Packages.update	#[once_only]#[on_failure(degrade)]fn update(&mut self,bundle:Cap<PkgMem>,len:u32)->[u64;4]
-idl	method Packages.upgrade	#[once_only]#[on_failure(degrade)]fn upgrade(&mut self,name:[u64;4])->[u64;4]
-idl	method Power.cpu_online	#[on_failure(degrade)]#[budget_us=1_000]fn cpu_online(&mut self,cpu:u32,on:u32)->Out<u32>
-idl	method Power.reboot	#[once_only]#[on_failure(escalate)]#[budget_us=1_000]fn reboot(&mut self)->Out<()>
-idl	method Power.report_battery	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn report_battery(&mut self,soc_pct:u32,level:u32)->Out<u32>
-idl	method Power.sched_hz	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn sched_hz(&self)->Out<u64>
-idl	method Power.set_governor	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_governor(&mut self,gov:u32)->Out<u32>
-idl	method Power.set_headroom	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_headroom(&mut self,pct:u32)->Out<u32>
-idl	method Power.set_idle_depth	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_idle_depth(&mut self,depth:u32)->Out<u32>
-idl	method Power.set_opp_range	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_opp_range(&mut self,domain:u32,min:u32,max:u32)->Out<u32>
-idl	method Power.set_parked	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_parked(&mut self,mask:u64)->Out<u32>
-idl	method Power.set_power_cap	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_power_cap(&mut self,domain:u32,mw:u32)->Out<u32>
-idl	method Power.set_qos_domains	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_qos_domains(&mut self,class:u32,domains:u32)->Out<u32>
-idl	method Power.set_rate_limit	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_rate_limit(&mut self,us:u32)->Out<u32>
-idl	method Power.set_sched_hz	#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn set_sched_hz(&mut self,hz:u64)->Out<()>
-idl	method Power.shutdown	#[once_only]#[on_failure(escalate)]#[budget_us=1_000]fn shutdown(&mut self)->Out<()>
-idl	method Power.state	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn state(&self,sel:u32)->Out<u64>
-idl	method Power.stats	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn stats(&self,sel:u32)->Out<u64>
-idl	method Power.suspend	#[on_failure(degrade)]#[budget_us=1_000]fn suspend(&mut self)->Out<u32>
-idl	method Power.sync	#[idempotent]#[on_failure(degrade)]#[budget_us=1_000]fn sync(&mut self)->Out<u32>
-idl	method PowerAssert.hold	#[at_most_once]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn hold(&mut self,reason:u32,ttl_ms:u32)->Out<u32>
-idl	method PowerAssert.release	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn release(&mut self,id:u32)->Out<()>
-idl	method PowerAssert.stats	#[idempotent]#[on_failure(degrade)]#[deadline_ns=1_000_000]#[budget_us=50]fn stats(&self,sel:u32)->Out<u64>
-idl	method PowerMon.read	#[idempotent]fn read(&mut self)->Out<Sample>
-idl	method PowerMon.stats	#[idempotent]fn stats(&mut self)->Out<PowerStats>
-idl	method Pwm.disable	fn disable(&mut self)->Out<()>
-idl	method Pwm.enable	fn enable(&mut self)->Out<()>
-idl	method Pwm.set_duty	fn set_duty(&mut self,ns:u32)->Out<()>
-idl	method Pwm.set_duty_pct	fn set_duty_pct(&mut self,pct:u32)->Out<()>
-idl	method Pwm.set_period	fn set_period(&mut self,ns:u32)->Out<()>
-idl	method RtcChip.read	#[idempotent]fn read(&mut self)->Out<u64>
-idl	method RtcChip.set	#[idempotent]fn set(&mut self,unix_secs:u64)->Out<()>
-idl	method Sensor.bind_vdso	fn bind_vdso(&mut self)->Out<bool>
-idl	method Sensor.read	#[idempotent]fn read(&self)->Out<Sample>
-idl	method Sound.close	#[idempotent]fn close(&mut self)->Out<()>
-idl	method Sound.drain	#[idempotent]fn drain(&mut self)->Out<()>
-idl	method Sound.info	#[idempotent]fn info(&self)->Out<Info>
-idl	method Sound.open	#[once_only]#[on_failure(degrade)]#[deadline_ns=20_000_000]#[budget_us=500]fn open(&mut self,params:Params,ready:Lent<ReadyQueue>,done:Lent<DoneQueue>,arena:Lent<Arena>,on_behalf:u64,)->Out<Opened>
-idl	method Sound.start	#[idempotent]fn start(&mut self)->Out<()>
-idl	method Sound.status	#[idempotent]fn status(&self)->Out<Status>
-idl	method Sound.stop	#[idempotent]#[deadline_ns=2_000_000]#[budget_us=100]fn stop(&mut self)->Out<()>
-idl	method Spi.hold_cs	#[idempotent]fn hold_cs(&mut self,hold:bool)->Out<()>
-idl	method Spi.read	#[once_only]#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=500]fn read(&mut self,reg:u32,len:u32)->Out<Bytes>
-idl	method Spi.set_mode	#[idempotent]fn set_mode(&mut self,mode:u32)->Out<()>
-idl	method Spi.set_speed	#[idempotent]fn set_speed(&mut self,hz:u32)->Out<()>
-idl	method Spi.transfer	#[once_only]#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=500]fn transfer(&mut self,data:Bytes)->Out<Bytes>
-idl	method Spi.write	#[once_only]#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=500]fn write(&mut self,data:Bytes)->Out<()>
-idl	method Terminal.begin_line	fn begin_line(&mut self)
-idl	method Terminal.hangup	fn hangup(&mut self,status:i32)
-idl	method Terminal.history	#[idempotent]fn history(&self,back:u32,off:u32)->[u64;1+CHUNK_WORDS]
-idl	method Terminal.lend_job	fn lend_job(&mut self,job:u32)->Lent<JobTerminal>
-idl	method Terminal.line_chunk	#[idempotent]fn line_chunk(&self,off:u32)->[u64;1+CHUNK_WORDS]
-idl	method Terminal.read_event	fn read_event(&mut self,timeout_ms:u32)->[u64;1+CHUNK_WORDS]
-idl	method Terminal.redraw	fn redraw(&mut self)
-idl	method Terminal.set_echo	fn set_echo(&mut self,on:bool)
-idl	method Terminal.set_foreground	fn set_foreground(&mut self,job:u32)
-idl	method Terminal.set_mode	fn set_mode(&mut self,raw:bool)
-idl	method Terminal.set_prompt	fn set_prompt(&mut self,len:u32,text:[u64;PROMPT_WORDS])
-idl	method Terminal.set_size	fn set_size(&mut self,cols:u16,rows:u16)
-idl	method Terminal.size	#[idempotent]fn size(&self)->u32
-idl	method Uart.attach	#[once_only]#[on_failure(degrade)]#[deadline_ns=5_000_000]#[budget_us=200]fn attach(&mut self,rx:Cap<RxQueue>,tx:Cap<TxQueue>)->Out<()>
-idl	method Uart.configure	#[idempotent]fn configure(&mut self,baud:u32,data_bits:u32,parity:u32,stop_bits:u32)->Out<()>
-idl	method Uart.detach	#[idempotent]fn detach(&mut self)->Out<()>
-idl	method Uart.status	#[idempotent]fn status(&self)->Out<Status>
-idl	method UsbClass.attach	fn attach(&mut self,claim:u64,vid_pid:u32,triple:u32,speed_port:u32)->Out<u32>
-idl	method UsbClass.detach	fn detach(&mut self,claim:u64)->Out<u32>
-idl	method UsbDevice.endpoint	#[idempotent]fn endpoint(&self,index:u32)->Out<u64>
-idl	method UsbDevice.info	#[idempotent]fn info(&self,what:u32)->Out<u64>
-idl	method UsbDevice.misbehaved	fn misbehaved(&mut self)->Out<u32>
-idl	method UsbDevice.pipe_close	fn pipe_close(&mut self,pipe:u32)->Out<u32>
-idl	method UsbDevice.pipe_open	fn pipe_open(&mut self,ep:u32)->Out<u32>
-idl	method Vcpu.inject	fn inject(&mut self,irq:u32)->Out<()>
-idl	method Vcpu.inject_msi	fn inject_msi(&mut self,id:u32)->Out<()>
-idl	method Vcpu.kick	fn kick(&mut self)->Out<()>
-idl	method Vcpu.pause	fn pause(&mut self)->Out<()>
-idl	method Vcpu.pending	#[idempotent]fn pending(&self)->Out<u64>
-idl	method Vcpu.resume	fn resume(&mut self)->Out<()>
-idl	method Vcpu.set_affinity	fn set_affinity(&mut self,mask:u64)->Out<u64>
-idl	method Vcpu.start	fn start(&mut self,pc:u64,arg:u64)->Out<()>
-idl	method Vcpu.state	#[idempotent]fn state(&self)->Out<u64>
-idl	method Vcpu.stop	fn stop(&mut self)->Out<()>
-idl	method Vm.config	#[idempotent]fn config(&self)->Out<[u64;5]>
-idl	method Vm.create	fn create(&mut self)->Out<()>
-idl	method Vm.destroy	fn destroy(&mut self)->Out<()>
-idl	method Vm.net	fn net(&mut self,ring:Cap<NicRing>)->Out<()>
-idl	method Vm.ram	fn ram(&mut self,mem:Cap<GuestRam>,gpa:u64)->Out<()>
-idl	method Vm.state	#[idempotent]fn state(&self)->Out<u32>
-idl	method Vm.traps	fn traps(&mut self,page:Cap<TrapPage>,events:Cap<EventPort>,key:u64)->Out<()>
-idl	method Vm.window	fn window(&mut self,space:u32,base:u64,len:u64,device:u32)->Out<()>
-idl	method VmCtl.console	fn console(&mut self,id:u32)->Out<ConsoleLease>
-idl	method VmCtl.create	fn create(&mut self,row:u32,cpus:u32,mem_mib:u32,image:ImageName)->Out<Receipt>
-idl	method VmCtl.list	#[idempotent]fn list(&self,index:u32)->Out<Info>
-idl	method VmCtl.pause	fn pause(&mut self,id:u32)->Out<Receipt>
-idl	method VmCtl.resume	fn resume(&mut self,id:u32)->Out<Receipt>
-idl	method VmCtl.start	fn start(&mut self,id:u32)->Out<Receipt>
-idl	method VmCtl.stop	fn stop(&mut self,id:u32)->Out<Receipt>
-idl	method Volume.check	#[idempotent]fn check(&mut self,scrub:bool)->Out<Report>
+idl	method Ota.rollback	#[op=2]fn rollback(&mut self)->Out<u32>
+idl	method Ota.status	#[op=1]#[idempotent]fn status(&self)->Out<u64>
+idl	method Ota.switch	#[op=3]fn switch(&mut self)->Out<u32>
+idl	method Packages.admit	#[op=1]fn admit(&mut self,pkg:Cap<PkgMem>,len:u32)->[u64;4]
+idl	method Packages.fetch	#[op=6]#[once_only]#[on_failure(degrade)]fn fetch(&mut self)->[u64;4]
+idl	method Packages.fetch_update	#[op=7]#[once_only]#[on_failure(degrade)]fn fetch_update(&mut self)->[u64;4]
+idl	method Packages.install	#[op=2]#[once_only]#[on_failure(degrade)]fn install(&mut self,pkg:Cap<PkgMem>,len:u32)->[u64;4]
+idl	method Packages.installed	#[op=4]#[idempotent]fn installed(&mut self,index:u32)->[u64;4]
+idl	method Packages.outdated	#[op=9]#[idempotent]fn outdated(&mut self,index:u32,part:u32)->[u64;4]
+idl	method Packages.refresh	#[op=8]#[once_only]#[on_failure(degrade)]fn refresh(&mut self)->[u64;4]
+idl	method Packages.remove	#[op=3]#[once_only]#[on_failure(degrade)]fn remove(&mut self,id:[u64;4])->[u64;4]
+idl	method Packages.update	#[op=5]#[once_only]#[on_failure(degrade)]fn update(&mut self,bundle:Cap<PkgMem>,len:u32)->[u64;4]
+idl	method Packages.upgrade	#[op=10]#[once_only]#[on_failure(degrade)]fn upgrade(&mut self,name:[u64;4])->[u64;4]
+idl	method Power.cpu_online	#[op=17]#[on_failure(degrade)]fn cpu_online(&mut self,cpu:u32,on:u32)->Out<u32>
+idl	method Power.reboot	#[op=2]#[once_only]#[on_failure(escalate)]fn reboot(&mut self)->Out<()>
+idl	method Power.report_battery	#[op=14]#[on_failure(degrade)]fn report_battery(&mut self,soc_pct:u32,level:u32)->Out<u32>
+idl	method Power.sched_hz	#[op=4]#[idempotent]#[on_failure(degrade)]fn sched_hz(&self)->Out<u64>
+idl	method Power.set_governor	#[op=6]#[on_failure(degrade)]fn set_governor(&mut self,gov:u32)->Out<u32>
+idl	method Power.set_headroom	#[op=8]#[on_failure(degrade)]fn set_headroom(&mut self,pct:u32)->Out<u32>
+idl	method Power.set_idle_depth	#[op=10]#[on_failure(degrade)]fn set_idle_depth(&mut self,depth:u32)->Out<u32>
+idl	method Power.set_opp_range	#[op=7]#[on_failure(degrade)]fn set_opp_range(&mut self,domain:u32,min:u32,max:u32)->Out<u32>
+idl	method Power.set_parked	#[op=12]#[on_failure(degrade)]fn set_parked(&mut self,mask:u64)->Out<u32>
+idl	method Power.set_power_cap	#[op=11]#[on_failure(degrade)]fn set_power_cap(&mut self,domain:u32,mw:u32)->Out<u32>
+idl	method Power.set_qos_domains	#[op=13]#[on_failure(degrade)]fn set_qos_domains(&mut self,class:u32,domains:u32)->Out<u32>
+idl	method Power.set_rate_limit	#[op=9]#[on_failure(degrade)]fn set_rate_limit(&mut self,us:u32)->Out<u32>
+idl	method Power.set_sched_hz	#[op=5]#[on_failure(degrade)]fn set_sched_hz(&mut self,hz:u64)->Out<()>
+idl	method Power.shutdown	#[op=1]#[once_only]#[on_failure(escalate)]fn shutdown(&mut self)->Out<()>
+idl	method Power.state	#[op=15]#[idempotent]#[on_failure(degrade)]fn state(&self,sel:u32)->Out<u64>
+idl	method Power.stats	#[op=16]#[idempotent]#[on_failure(degrade)]fn stats(&self,sel:u32)->Out<u64>
+idl	method Power.suspend	#[op=3]#[on_failure(degrade)]fn suspend(&mut self)->Out<u32>
+idl	method Power.sync	#[op=18]#[idempotent]#[on_failure(degrade)]fn sync(&mut self)->Out<u32>
+idl	method PowerAssert.hold	#[op=1]#[at_most_once]#[on_failure(degrade)]fn hold(&mut self,reason:u32,ttl_ms:u32)->Out<u32>
+idl	method PowerAssert.release	#[op=2]#[idempotent]#[on_failure(degrade)]fn release(&mut self,id:u32)->Out<()>
+idl	method PowerAssert.stats	#[op=3]#[idempotent]#[on_failure(degrade)]fn stats(&self,sel:u32)->Out<u64>
+idl	method PowerMon.read	#[op=1]#[idempotent]fn read(&mut self)->Out<Sample>
+idl	method PowerMon.stats	#[op=2]#[idempotent]fn stats(&mut self)->Out<PowerStats>
+idl	method Pwm.disable	#[op=2]fn disable(&mut self)->Out<()>
+idl	method Pwm.enable	#[op=1]fn enable(&mut self)->Out<()>
+idl	method Pwm.set_duty	#[op=4]fn set_duty(&mut self,ns:u32)->Out<()>
+idl	method Pwm.set_duty_pct	#[op=5]fn set_duty_pct(&mut self,pct:u32)->Out<()>
+idl	method Pwm.set_period	#[op=3]fn set_period(&mut self,ns:u32)->Out<()>
+idl	method RtcChip.read	#[op=1]#[idempotent]fn read(&mut self)->Out<u64>
+idl	method RtcChip.set	#[op=2]#[idempotent]fn set(&mut self,unix_secs:u64)->Out<()>
+idl	method Sensor.bind_vdso	#[op=2]fn bind_vdso(&mut self)->Out<bool>
+idl	method Sensor.read	#[op=1]#[idempotent]fn read(&self)->Out<Sample>
+idl	method Sound.close	#[op=6]#[idempotent]fn close(&mut self)->Out<()>
+idl	method Sound.drain	#[op=5]#[idempotent]fn drain(&mut self)->Out<()>
+idl	method Sound.info	#[op=1]#[idempotent]fn info(&self)->Out<Info>
+idl	method Sound.open	#[op=2]#[once_only]#[on_failure(degrade)]fn open(&mut self,params:Params,ready:Lent<ReadyQueue>,done:Lent<DoneQueue>,arena:Lent<Arena>,on_behalf:u64,)->Out<Opened>
+idl	method Sound.start	#[op=3]#[idempotent]fn start(&mut self)->Out<()>
+idl	method Sound.status	#[op=7]#[idempotent]fn status(&self)->Out<Status>
+idl	method Sound.stop	#[op=4]#[idempotent]fn stop(&mut self)->Out<()>
+idl	method Spi.hold_cs	#[op=6]#[idempotent]fn hold_cs(&mut self,hold:bool)->Out<()>
+idl	method Spi.read	#[op=3]#[once_only]#[on_failure(degrade)]fn read(&mut self,reg:u32,len:u32)->Out<Bytes>
+idl	method Spi.set_mode	#[op=4]#[idempotent]fn set_mode(&mut self,mode:u32)->Out<()>
+idl	method Spi.set_speed	#[op=5]#[idempotent]fn set_speed(&mut self,hz:u32)->Out<()>
+idl	method Spi.transfer	#[op=1]#[once_only]#[on_failure(degrade)]fn transfer(&mut self,data:Bytes)->Out<Bytes>
+idl	method Spi.write	#[op=2]#[once_only]#[on_failure(degrade)]fn write(&mut self,data:Bytes)->Out<()>
+idl	method Terminal.begin_line	#[op=7]fn begin_line(&mut self)
+idl	method Terminal.hangup	#[op=12]fn hangup(&mut self,status:i32)
+idl	method Terminal.history	#[op=11]#[idempotent]fn history(&self,back:u32,off:u32)->[u64;1+CHUNK_WORDS]
+idl	method Terminal.lend_job	#[op=13]fn lend_job(&mut self,job:u32)->Lent<JobTerminal>
+idl	method Terminal.line_chunk	#[op=10]#[idempotent]fn line_chunk(&self,off:u32)->[u64;1+CHUNK_WORDS]
+idl	method Terminal.read_event	#[op=9]fn read_event(&mut self,timeout_ms:u32)->[u64;1+CHUNK_WORDS]
+idl	method Terminal.redraw	#[op=8]fn redraw(&mut self)
+idl	method Terminal.set_echo	#[op=4]fn set_echo(&mut self,on:bool)
+idl	method Terminal.set_foreground	#[op=5]fn set_foreground(&mut self,job:u32)
+idl	method Terminal.set_mode	#[op=3]fn set_mode(&mut self,raw:bool)
+idl	method Terminal.set_prompt	#[op=6]fn set_prompt(&mut self,len:u32,text:[u64;PROMPT_WORDS])
+idl	method Terminal.set_size	#[op=2]fn set_size(&mut self,cols:u16,rows:u16)
+idl	method Terminal.size	#[op=1]#[idempotent]fn size(&self)->u32
+idl	method Uart.attach	#[op=2]#[once_only]#[on_failure(degrade)]fn attach(&mut self,rx:Cap<RxQueue>,tx:Cap<TxQueue>)->Out<()>
+idl	method Uart.configure	#[op=1]#[idempotent]fn configure(&mut self,baud:u32,data_bits:u32,parity:u32,stop_bits:u32)->Out<()>
+idl	method Uart.detach	#[op=3]#[idempotent]fn detach(&mut self)->Out<()>
+idl	method Uart.status	#[op=4]#[idempotent]fn status(&self)->Out<Status>
+idl	method UsbClass.attach	#[op=1]fn attach(&mut self,claim:u64,vid_pid:u32,triple:u32,speed_port:u32)->Out<u32>
+idl	method UsbClass.detach	#[op=2]fn detach(&mut self,claim:u64)->Out<u32>
+idl	method UsbDevice.endpoint	#[op=2]#[idempotent]fn endpoint(&self,index:u32)->Out<u64>
+idl	method UsbDevice.info	#[op=1]#[idempotent]fn info(&self,what:u32)->Out<u64>
+idl	method UsbDevice.misbehaved	#[op=5]fn misbehaved(&mut self)->Out<u32>
+idl	method UsbDevice.pipe_close	#[op=4]fn pipe_close(&mut self,pipe:u32)->Out<u32>
+idl	method UsbDevice.pipe_open	#[op=3]fn pipe_open(&mut self,ep:u32)->Out<u32>
+idl	method Vcpu.inject	#[op=2]fn inject(&mut self,irq:u32)->Out<()>
+idl	method Vcpu.inject_msi	#[op=10]fn inject_msi(&mut self,id:u32)->Out<()>
+idl	method Vcpu.kick	#[op=6]fn kick(&mut self)->Out<()>
+idl	method Vcpu.pause	#[op=8]fn pause(&mut self)->Out<()>
+idl	method Vcpu.pending	#[op=1]#[idempotent]fn pending(&self)->Out<u64>
+idl	method Vcpu.resume	#[op=9]fn resume(&mut self)->Out<()>
+idl	method Vcpu.set_affinity	#[op=3]fn set_affinity(&mut self,mask:u64)->Out<u64>
+idl	method Vcpu.start	#[op=4]fn start(&mut self,pc:u64,arg:u64)->Out<()>
+idl	method Vcpu.state	#[op=7]#[idempotent]fn state(&self)->Out<u64>
+idl	method Vcpu.stop	#[op=5]fn stop(&mut self)->Out<()>
+idl	method Vm.config	#[op=2]#[idempotent]fn config(&self)->Out<[u64;5]>
+idl	method Vm.create	#[op=3]fn create(&mut self)->Out<()>
+idl	method Vm.destroy	#[op=4]fn destroy(&mut self)->Out<()>
+idl	method Vm.net	#[op=8]fn net(&mut self,ring:Cap<NicRing>)->Out<()>
+idl	method Vm.ram	#[op=6]fn ram(&mut self,mem:Cap<GuestRam>,gpa:u64)->Out<()>
+idl	method Vm.state	#[op=1]#[idempotent]fn state(&self)->Out<u32>
+idl	method Vm.traps	#[op=7]fn traps(&mut self,page:Cap<TrapPage>,events:Cap<EventPort>,key:u64)->Out<()>
+idl	method Vm.window	#[op=5]fn window(&mut self,space:u32,base:u64,len:u64,device:u32)->Out<()>
+idl	method VmCtl.console	#[op=5]fn console(&mut self,id:u32)->Out<ConsoleLease>
+idl	method VmCtl.create	#[op=2]fn create(&mut self,row:u32,cpus:u32,mem_mib:u32,image:ImageName)->Out<Receipt>
+idl	method VmCtl.list	#[op=1]#[idempotent]fn list(&self,index:u32)->Out<Info>
+idl	method VmCtl.pause	#[op=6]fn pause(&mut self,id:u32)->Out<Receipt>
+idl	method VmCtl.resume	#[op=7]fn resume(&mut self,id:u32)->Out<Receipt>
+idl	method VmCtl.start	#[op=3]fn start(&mut self,id:u32)->Out<Receipt>
+idl	method VmCtl.stop	#[op=4]fn stop(&mut self,id:u32)->Out<Receipt>
+idl	method Volume.check	#[op=1]#[idempotent]fn check(&mut self,scrub:bool)->Out<Report>
+idl	method~ Infer.attach	#[op=32768]#[once_only]#[on_failure(degrade)]fn attach(&mut self,cmds:Cap<CmdQueue>,done:Cap<DoneQueue>,arena:Cap<Arena>)->Out<()>
+idl	method~ Infer.detach	#[op=32769]#[idempotent]fn detach(&mut self)->Out<()>
 records	@status	report
 records	const record::CLOCK_TIMEBASE	u8=0
 records	const record::ENV_BYTES	usize=32
@@ -3527,6 +3656,7 @@ kconfig	I2C_SERVICE_POLL_US	int
 kconfig	I2C_SERVICE_PRIORITY	int
 kconfig	I2C_TXN_QUEUE_DEPTH	int
 kconfig	I2C_XFER_TIMEOUT_US	int
+kconfig	IDL_UNSTABLE_OPS	bool
 kconfig	IGC_LINK_WAIT_MS	int
 kconfig	IGC_RX_DESCS	int
 kconfig	IGC_TX_DESCS	int
