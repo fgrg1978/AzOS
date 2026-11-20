@@ -13570,6 +13570,9 @@ host_job host_canary_row "version: ring page of another major canary" libsys-tes
 host_job host_canary_row "version: newer ring page refused canary" libsys-tests version-exact-canary a_newer_ring_page_is_read
 host_job host_canary_row "version: kernel takes another major canary" syscall-tests version-major-ignored-canary a_descriptor_must_be_readable_well_formed_and_carry_no_capability
 host_job host_canary_row "version: kernel refuses a newer minor canary" syscall-tests version-exact-canary a_descriptor_must_be_readable_well_formed_and_carry_no_capability
+# The trace region header (azos_rings::region::trace): another major refused, any minor of its own major read.
+host_job host_canary_row "trace: header of another major taken canary" libsys-tests trace-major-ignored-canary trace_header_refuses_other_major
+host_job host_canary_row "trace: newer header minor refused canary" libsys-tests trace-minor-exact-canary trace_header_takes_newer_minor
 # The launch authority is a Cap<Launch> handle (SYS_SPAWN_EX a0): only a launch grant with EXEC
 # resolves, and the grant a spawn names admits its own image or package only, whatever else the
 # caller holds; AzOS-micro starts the row its handle names. micro-tests read the micro kernel's
