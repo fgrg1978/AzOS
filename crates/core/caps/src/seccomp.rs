@@ -618,8 +618,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_IPC_CALL,
             // `check_threads` and the FP-state checks (THREADS).
             SYS_THREAD_CREATE, SYS_IPC_REPLY_DELEGATE, SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
-            // `check_mmap_prot` (security); `check_vdso_call_site` unmaps
-            // the vDSO code page (refused under SYSCALL_VDSO_ONLY).
+            // `check_mmap_prot` (security), `check_vdso_call_site`.
             SYS_MO_MAP, SYS_MO_UNMAP,
             // `check_tcp_accept_via_ring`: a connect and an accept on a ring.
             SYS_RING_SETUP, SYS_RING_ENTER,

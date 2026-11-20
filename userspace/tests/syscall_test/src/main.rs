@@ -59,10 +59,9 @@ const MSG_FAIL: &[u8; 26] = b"[SYSCALL_TEST] FAILED!\n\0\0\0";
 unsafe fn syscall0(nr: u64) -> i64 {
     let ret: i64;
     unsafe {
-        // Through the number's vDSO entry. The native syscall contract's
-        // clobbers (crates/core/abi/src/syscall_nr.rs, "Register contract"):
-        // aarch64 x7-x17; x86_64 rcx and r11, which `syscall` itself writes;
-        // plus the link register into the entry (x30, r12).
+        // Through the vDSO entry; the contract's clobbers (syscall_nr.rs,
+        // "Register contract"): aarch64 x7-x17, x86_64 rcx and r11, and the
+        // link into the entry (x30, r12).
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
             "blr {entry}", entry = in(reg) azos_abi::vdso::syscall_entry(nr), in("x8") nr, lateout("x0") ret,
