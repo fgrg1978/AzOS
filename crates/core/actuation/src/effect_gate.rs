@@ -38,6 +38,9 @@
 //!   caller's own drain, a flush that failed, a caller that may not block):
 //!   the caller of an unlink sees the refusal, the medium is untouched. Cost:
 //!   one flush and fsync per such effect, on the non-real-time path only.
+//!   With no recorder (the logger is off: no medium opened) it is refused the
+//!   same way, [`Why::NotDurable`]: an unlink must not leave no record because
+//!   the record had nowhere to go.
 //!   With the option off nothing is irreversible: these effects are
 //!   reversible, held to their row and, on a `full` row, not recorded.
 //!
@@ -59,8 +62,7 @@
 //!
 //! With no recorder (the logger is off: no medium opened) a safe or reversible
 //! effect goes ahead and is counted as unrecorded: the boot says "console is
-//! the record" on such a board. Refusing there too is a stricter policy the
-//! owner has not decided.
+//! the record" on such a board.
 //!
 //! # Provenance (innovation B4)
 //!
@@ -431,7 +433,7 @@ pub enum Why {
     /// record could not be committed, though a queue may have had room.
     RecorderBusy = 7,
     /// An irreversible effect's record could not be made durable: the caller
-    /// may not block, or the flush or its fsync failed.
+    /// may not block, the flush or its fsync failed, or there is no recorder.
     NotDurable = 8,
 }
 
@@ -644,7 +646,12 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                             return Err(refuse(e, t, Why::NotDurable, 0));
                         }
                     }
-                    logger::DurableCommit::Inactive => unrecorded(e),
+                    logger::DurableCommit::Inactive => {
+                        if !cfg!(feature = "irreversible-inactive-canary") {
+                            return Err(refuse(e, t, Why::NotDurable, 0));
+                        }
+                        unrecorded(e);
+                    }
                 }
                 device_order();
                 let (r, _) = op();
@@ -799,6 +806,9 @@ pub fn dry_run(e: &Effect, t: &Timing) -> Receipt {
         }
         Ok(Route::Durable) => match logger::effect_room() {
             logger::EffectRoom::Full { queue, queued } => refuse(Why::RingFull, (queue as u64) << 32 | queued as u64),
+            logger::EffectRoom::Inactive if !cfg!(feature = "irreversible-inactive-canary") => {
+                refuse(Why::NotDurable, 0)
+            }
             _ => admit(4),
         },
     }

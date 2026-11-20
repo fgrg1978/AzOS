@@ -84,6 +84,8 @@ irreversible-no-wait-canary = []
 irreversible-full-row-canary = []
 irreversible-ignores-failure-canary = []
 irreversible-off-canary = []
+# effect_gate.rs: an irreversible effect runs unrecorded with no recorder.
+irreversible-inactive-canary = []
 # providers.rs: the devices phase is not ordered with the others
 # (`each_boot_phase_runs_once_and_in_order` goes red).
 devices-phase-canary = []
