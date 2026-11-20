@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The clock contract, with no hardware in it.
+//! Monotonic counter and comparator, with no hardware.
 //!
-//! A [`TimeSource`] is a monotonic counter and a comparator. The kernel's one
-//! implementer is a zero-sized type over the ISA's counter ([`crate::ArchTime`]),
-//! so every call below inlines to the counter read; a host test passes a fake.
-//! The helpers are generic over the source for that reason, not to be
-//! dispatched at run time.
+//! Helpers are generic so a host test can pass a fake. The kernel's
+//! [`crate::ArchTime`] is zero-sized, so every call inlines.
 
 use azos_abi::time::ns_to_ticks_ceil;
 
@@ -15,8 +12,7 @@ use azos_abi::time::ns_to_ticks_ceil;
 pub trait TimeSource {
     /// Ticks per second of [`now_ticks`](TimeSource::now_ticks).
     fn hz(&self) -> u64;
-    /// Monotonic ticks since reset, never wall-clock; the same reading the
-    /// vDSO page converts.
+    /// Monotonic ticks since reset, never wall-clock; the vDSO converts this reading.
     fn now_ticks(&self) -> u64;
     /// Program the calling CPU's comparator for an absolute instant.
     fn arm(&self, deadline_ticks: u64);
