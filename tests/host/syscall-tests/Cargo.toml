@@ -12,6 +12,14 @@ description = "Host-side tests for crates/core/syscall/src/handlers.rs. Excluded
 # Mirrors azos_syscall's: an op's descriptor may carry capability entries
 # (`the_seeds_split_refused_descriptors_from_served_ones` goes red).
 invoke-desc-caps-canary = []
+# Gate canary (syscall-tests `socket_move`): a moved socket keeps its sender's owner stamp.
+socket-move-no-restamp-canary = []
+# Gate canary (syscall-tests `socket_move`): a socket moves to a receiver that is exiting.
+socket-move-dead-receiver-canary = []
+# Gate canary (syscall-tests `socket_move`): the receiver's exit is not asked again after the owner moves.
+socket-move-no-recheck-canary = []
+# Gate canary (syscall-tests `socket_move`): a receiver at its socket quota takes the handle without the socket.
+socket-move-quota-lands-canary = []
 # Kconfig DRIVER_SWAP: the supervisor table's swap verb (`driver_supervise`).
 driver-swap = ["azos_sched/driver-swap", "azos_ipc/driver-swap"]
 # Gate canaries: `SYS_INVOKE`'s descriptor form serves a descriptor with
@@ -349,6 +357,9 @@ memobj-release-at-thread-exit-canary = ["azos_ipc/memobj-release-at-thread-exit-
 memobj-sweep-no-hook-canary = ["azos_ipc/memobj-sweep-no-hook-canary"]
 revoke-parks-loses-cap-canary = []
 file-message-transfer-canary = []
+socket-dup-message-canary = []
+move-without-transfer-canary = []
+socket-refusal-consumes-canary = []
 forward-full-silent-canary = []
 forward-full-per-slot-canary = []
 cap-refusal-consumes-always-canary = []

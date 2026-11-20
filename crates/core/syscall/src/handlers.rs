@@ -1917,14 +1917,12 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
             };
             // The handle is released either way; the SOCKET is closed only
             // if it is the caller's. A `Cap<Socket>` holds a bare socket index
-            // and a move copies it into another table without re-stamping the
-            // owner, so "the capability is the proof of ownership" stopped
-            // being true once sockets could be moved: a moved handle named
-            // the sender's live socket, and once the sender closed it or
-            // exited, whichever socket next took the index (OVSwrap review F2).
-            // Send and receive already ask `socket_access_ok`; close now does
-            // too, as `sys_sock_close` does. A handle naming someone else's
-            // socket is dropped and the socket stays with its owner.
+            // with no generation: a handle that outlived its socket names
+            // whichever socket next took the index, and a move re-stamps the
+            // owner only when the sender owned it (`socket_move_claim`). Send and
+            // receive ask `socket_access_ok` too, as `sys_sock_close` does. A
+            // handle naming someone else's socket is dropped and the socket
+            // stays with its owner.
             if socket_access_ok(u64::from(fd)) {
                 socket_close(fd as i32);
             }
@@ -2749,6 +2747,55 @@ fn socket_access_ok(fd: u64) -> bool {
     azos_net::socket_owner(fd as i32) == Some(tid)
 }
 
+/// The kernel's `cap_store::MoveClaimHook`: a socket's owner goes with its
+/// `Cap<Socket>` in the same step, under both cap tables' locks, so either the
+/// receiver owns it and holds the handle or the sender still does. The owner
+/// is the receiver's process; a receiver at its socket quota (`TableFull`) or
+/// exiting (`CapStale`) refuses the move and the sender keeps both. A handle
+/// naming a socket its sender does not own moves alone.
+///
+/// The receiver is asked again after the owner is written: an exit marks
+/// itself exiting before its socket sweep, and the socket table's lock orders
+/// the two, so either the sweep finds the new owner or this finds the exit.
+///
+/// Canaries: `socket-move-no-restamp-canary`, the owner stays the sender's;
+/// `socket-move-dead-receiver-canary`, the receiver's exit is not asked;
+/// `socket-move-no-recheck-canary`, it is not asked again;
+/// `socket-move-quota-lands-canary`, a full receiver takes the handle alone.
+pub fn socket_move_claim(
+    kind: azos_abi::cap::CapType,
+    resource: u32,
+    from_tid: u32,
+    to_tid: u32,
+    claim: azos_caps::cap_store::MoveClaim,
+) -> Result<bool, azos_caps::cap::CapError> {
+    use azos_caps::cap::CapError;
+    use azos_caps::cap_store::MoveClaim;
+    use azos_net::OwnerMove;
+    if kind != azos_abi::cap::ty::SOCKET || cfg!(feature = "socket-move-no-restamp-canary") {
+        return Ok(false);
+    }
+    let (from, to) = (azos_sched::group::proc_tid(from_tid), azos_sched::group::proc_tid(to_tid));
+    let fd = resource as i32;
+    let ask_exit = !cfg!(feature = "socket-move-dead-receiver-canary");
+    let live = |tid: u32| !ask_exit || azos_sched::live_idx_for_tid(tid).is_some();
+    match claim {
+        MoveClaim::Release => Ok(azos_net::socket_give_back(fd, to, from)),
+        MoveClaim::Kernel => Ok(azos_net::socket_give_back(fd, from, to)),
+        MoveClaim::Task if !live(to) => Err(CapError::Stale),
+        MoveClaim::Task => match azos_net::socket_move_owner(fd, from, to) {
+            OwnerMove::NotOwned => Ok(false),
+            OwnerMove::OverQuota if cfg!(feature = "socket-move-quota-lands-canary") => Ok(false),
+            OwnerMove::OverQuota => Err(CapError::NoSpace),
+            OwnerMove::Moved if !live(to) && !cfg!(feature = "socket-move-no-recheck-canary") => {
+                azos_net::socket_give_back(fd, to, from);
+                Err(CapError::Stale)
+            }
+            OwnerMove::Moved => Ok(true),
+        },
+    }
+}
+
 /// Read the native `SockAddr` (`azos_abi::net`) a socket op names at `ptr`,
 /// `len` bytes: `-1` for no address or one that cannot be read (what these
 /// ops answered before they read one), `Invalid` for a length that is not
@@ -3162,9 +3209,10 @@ pub fn sys_socket_typed(kind: u64, addr_ptr: u64, addr_len: u64) -> i64 {
 /// released before any network I/O — the shape of [`file_fd_for`].
 ///
 /// The untyped handler it is passed to still runs `socket_access_ok`, and that
-/// check is load-bearing: a `Cap<Socket>` CAN be moved to another task (582's
-/// `a5`, `TRANSFER`-gated) and keeps naming the sender's socket index, so the
-/// receiver's handle resolves here but the socket is not the receiver's.
+/// check is load-bearing: a `Cap<Socket>` is a bare index, so a handle that
+/// outlived its socket resolves here while the socket at that index is
+/// another task's. A moved handle passes it: the move re-stamped the owner
+/// (`socket_move_claim`).
 ///
 /// `op` is the op the use performs (`NODE_SEND`, `NODE_RECV`, ...): it
 /// discharges an `OP_MASK` caveat of the capability.
