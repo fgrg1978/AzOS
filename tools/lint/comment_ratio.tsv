@@ -67,7 +67,7 @@ crates/core/stdrt	2713	350	201	120	247
 crates/core/sync	10102	2248	808	516	354
 crates/core/syscall	26877	4658	1452	2138	307
 crates/core/time	1323	338	143	100	439
-crates/core/topology	18576	3818	501	1432	310
+crates/core/topology	18677	3836	501	1435	309
 crates/core/trace	2446	327	89	64	196
 crates/core/wcet	747	164	38	76	372
 crates/core/wcet-macro	239	9	41	42	385
