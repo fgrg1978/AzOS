@@ -55,6 +55,11 @@ pub trait Platform {
         let _ = (slot, span);
         Some(text)
     }
+    /// The build defences ([`az::hardening`]) a module must have to run
+    /// here: none in ring 3, where a module's flaw stays in its process.
+    fn hardening(&self) -> u8 {
+        0
+    }
     /// Are the kit stubs rewritten into direct branches to [`Platform::kit`]'s
     /// addresses once the text matched its record (`stubs::direct`)? A ring-0
     /// host does, so no writable word holds a pointer its module jumps through.
@@ -151,6 +156,10 @@ impl<P: Platform> Host<P> {
         let (_, payload) = split(file)?;
         let (binding, obj) = crate::bound(payload)?;
         let adm = admit(obj, self.isa, self.placement, self.held)?;
+        let missing = self.platform.hardening() & !adm.note.hardening;
+        if missing != 0 && !cfg!(feature = "hardening-ignored-canary") {
+            return Err(Refusal::Hardening(missing));
+        }
         let stem = name.strip_suffix(crate::SUFFIX);
         if stem != Some(adm.note.name()) || stem != Some(binding.name()) {
             return Err(Refusal::Name);
@@ -172,12 +181,14 @@ impl<P: Platform> Host<P> {
             self.unmap(text);
             return Err(Refusal::Map);
         }
-        let mut kit = [0u64; az::SYMBOLS.len()];
-        for (a, s) in kit.iter_mut().zip(az::SYMBOLS) {
+        let syms = adm.stubs();
+        let mut kit = [0u64; crate::admit::TABLE.len()];
+        for (a, s) in kit.iter_mut().zip(syms) {
             *a = self.platform.kit(s.name.as_bytes()).unwrap_or(0);
         }
-        let mut resolve = |n: &[u8]| az::SYMBOLS.iter().position(|s| s.name.as_bytes() == n).map(|i| kit[i]).filter(|&a| a != 0);
+        let mut resolve = |n: &[u8]| syms.iter().position(|s| s.name.as_bytes() == n).map(|i| kit[i]).filter(|&a| a != 0);
         let (isa, ring0, direct) = (self.isa, self.placement == az::place::KERNEL, self.platform.direct());
+        let thunked = self.platform.hardening() & az::hardening::INDIRECT_THUNK != 0;
         let found = match self.platform.regions(text, data) {
             Some((t, d)) => load(&adm, &mut *t, text.0, d, data.0, &mut resolve).and_then(|(l, entry)| {
                 if !text_matches(&bound, &azos_crypto::sha256::sha256(t)) {
@@ -193,9 +204,13 @@ impl<P: Platform> Host<P> {
                     return Err(Refusal::Entry);
                 }
                 if direct {
-                    for (i, &target) in kit.iter().enumerate().filter(|(_, &a)| a != 0) {
-                        let off = adm.stub_offset(i);
-                        if let Some(code) = stubs::direct(isa, text.0 + off, target) {
+                    let retpoline = l.symbol(stubs::RETPOLINE_R11);
+                    for (i, &target) in kit[..syms.len()].iter().enumerate().filter(|(_, &a)| a != 0) {
+                        let off = adm.stub_offset(i).ok_or(Refusal::Window)?;
+                        if let Some(code) = stubs::direct(isa, text.0 + off, target, retpoline) {
+                            if thunked && stubs::branches_indirectly(isa, &code) {
+                                return Err(Refusal::Hardening(az::hardening::INDIRECT_THUNK));
+                            }
                             t[off as usize..(off + stubs::STUB_LEN) as usize].copy_from_slice(&code);
                         }
                     }

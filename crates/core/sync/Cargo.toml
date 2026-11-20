@@ -35,6 +35,12 @@ ktest = ["lockdep"]
 # an owner; a call that made a state and did not block on it keeps it; a word
 # that names a waiter returns 0 with its edge in place.
 pi-exited-owner-canary = []
+# Wait-graph depth canaries (tests/host/sync-tests/tests/wait_depth.rs): a PI futex or
+# IPC call behind more than PI_MAX_DEPTH owners is admitted; a chain exactly at the
+# bound is refused; a kernel mutex past the bound writes no record.
+pi-depth-admit-canary = []
+pi-depth-short-canary = []
+pi-depth-no-record-canary = []
 # A wait-graph heap loses its leftist shape: `irqoff_wait_graph_user_sized` holds
 # the graph lock past LOCK_MAX_HOLD_US, and the host test's visits grow with the set.
 pi-heap-no-swap-canary = []

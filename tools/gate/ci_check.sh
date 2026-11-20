@@ -13570,6 +13570,9 @@ host_job host_canary_row "version: ring page of another major canary" libsys-tes
 host_job host_canary_row "version: newer ring page refused canary" libsys-tests version-exact-canary a_newer_ring_page_is_read
 host_job host_canary_row "version: kernel takes another major canary" syscall-tests version-major-ignored-canary a_descriptor_must_be_readable_well_formed_and_carry_no_capability
 host_job host_canary_row "version: kernel refuses a newer minor canary" syscall-tests version-exact-canary a_descriptor_must_be_readable_well_formed_and_carry_no_capability
+# The trace region header (azos_rings::region::trace): another major refused, any minor of its own major read.
+host_job host_canary_row "trace: header of another major taken canary" libsys-tests trace-major-ignored-canary trace_header_refuses_other_major
+host_job host_canary_row "trace: newer header minor refused canary" libsys-tests trace-minor-exact-canary trace_header_takes_newer_minor
 # The launch authority is a Cap<Launch> handle (SYS_SPAWN_EX a0): only a launch grant with EXEC
 # resolves, and the grant a spawn names admits its own image or package only, whatever else the
 # caller holds; AzOS-micro starts the row its handle names. micro-tests read the micro kernel's
@@ -13824,6 +13827,9 @@ host_job host_canary_row "seclog: later minor canary" seclog-tests canary-unknow
 host_job host_canary_row "seclog: unknown trust canary" seclog-tests canary-trust-claim-skipped compat_a_trust_claim_this_verifier_does_not_know_is_refused
 host_job host_canary_row "seclog: later major canary" seclog-tests canary-any-major compat_a_line_of_a_later_major_is_refused_by_name
 host_job host_canary_row "seclog: class 31 canary" seclog-tests canary-classes-known-only compat_class_31_round_trips
+host_job host_canary_row "seclog: reserved classes canary" seclog-tests canary-classes-known-only compat_reserved_classes_are_opaque
+host_job host_canary_row "seclog: backend 3 canary" seclog-tests canary-backend-3-unnamed compat_backend_3_is_named
+host_job host_canary_row "actuation: effect tail canary" actuation-tests canary-effect-tail-compared effect_payload_tail_is_ignored
 host_job host_canary_row "logd: security resume canary" libsys-tests canary-logd-resume-one-file a_security_line_in_an_older_file_is_found
 host_job host_canary_row "logd: stalled record canary" libsys-tests canary-logd-stall-polls-only a_record_the_ring_left_behind_is_given_up_at_once
 host_job host_canary_row "logd: quiet ring stall canary" libsys-tests canary-logd-stall-polls-only a_quiet_rings_stalled_record_does_not_hold_a_busy_ring_to_be_lapped
@@ -15816,6 +15822,17 @@ host_job host_canary_row "pi futex: heir state leak canary" sync-tests pi-state-
     a_heir_with_no_waiter_behind_it_drops_the_state --test=pi_futex_graph
 host_job host_canary_row "pi futex: stale edge canary" sync-tests pi-keep-edge-canary \
     a_word_naming_its_waiter_ends_the_edge --test=pi_futex_graph
+# A wait behind more than PI_MAX_DEPTH owners (sync-tests tests/wait_depth.rs): a PI
+# futex or IPC call is refused with Deadlock, a wait at the bound is admitted, a
+# kernel mutex waits on and records. pi-depth-admit-canary admits the user wait;
+# pi-depth-short-canary refuses at the bound; pi-depth-no-record-canary drops the
+# kernel mutex's record.
+host_job host_canary_row "wait depth: user wait admitted canary" sync-tests pi-depth-admit-canary \
+    deep_user_waits_are_refused --test=wait_depth
+host_job host_canary_row "wait depth: bound one short canary" sync-tests pi-depth-short-canary \
+    waits_at_the_bound_succeed --test=wait_depth
+host_job host_canary_row "wait depth: kernel record canary" sync-tests pi-depth-no-record-canary \
+    deep_kernel_mutex_wait_records --test=wait_depth
 # A PI word's owner name is looked up in the caller's process only (sync-tests
 # tests/pi_owner_names.rs, through pi_names.rs, the PI ops and the wait graph).
 # pi-name-any-process-canary: a native name is looked up in every process, so a
@@ -18007,7 +18024,9 @@ fi
 #   newer kit major or minor, a placement the note forbids, a grant the host
 #   lacks), and the module's code run on the host next to the linked-in chip;
 #   the same file through the ring-0 platform (in the kernel's pool, W^X,
-#   direct kit stubs, landing pads, revoke on unload). One canary per
+#   direct kit stubs, landing pads, revoke on unload, a module built weaker
+#   than the kernel refused), the stubs of the module's own kit minor on a
+#   kit grown past it (kit-grown-fixture), the note's hardening byte. One canary per
 #   lifecycle and admission rule and one for the kernel's signature check,
 #   each failing its test alone.
 # * `seccomp-tests (az-modules)`: with Kconfig AZ_MODULES only the module hosts
@@ -18041,6 +18060,16 @@ elif make az MOD=ina219 >/dev/null 2>&1; then
         ring0_text_never_wx
     host_canary_row "az: ring-0 unload keeps grant canary (host)" azmod-tests ring0-unload-keeps-grant-canary \
         ring0_unload_revokes_all
+    host_canary_row "az: kit stubs all canary (host)" azmod-tests kit-stubs-all-canary \
+        older_minor_keeps_its_text
+    host_canary_row "az: hardening ignored canary (host)" azmod-tests hardening-ignored-canary \
+        ring0_refuses_weaker_module
+    host_canary_row "az: hardening bits unchecked canary (host)" azmod-tests hardening-bits-unchecked-canary \
+        unknown_hardening_bit_is_refused
+    host_canary_row "az: far stub bare canary (host)" azmod-tests far-stub-bare-canary \
+        ring0_kit_calls_are_direct
+    host_canary_row "az: import since ignored canary (host)" azmod-tests import-since-ignored-canary \
+        minor_zero_imports_refused
 else
     printf "  %-26s" "azmod-tests..."; bad; echo "      make az MOD=ina219 failed"
 fi

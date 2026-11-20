@@ -755,8 +755,11 @@ pub const SHM_MAP_PROT_WRITE: u64 = 1;
 /// call was given up without an answer, or a transfer was refused; the
 /// completion codes of `error::Status` `PeerDied` (the serving task died with
 /// the call queued or in service) and `Revoked` (the endpoint was destroyed
-/// while the call was queued or in service). A proxy endpoint (a service on
-/// another node) reports a lost link in the reply,
+/// while the call was queued or in service); `Deadlock` when the call lends
+/// the caller to its server and that wait would close a cycle of owners or
+/// put the caller behind more than Kconfig `PI_MAX_DEPTH` of them: refused
+/// before it is queued, one `wait-cycle` or `wait-depth` record. A proxy
+/// endpoint (a service on another node) reports a lost link in the reply,
 /// `azos_idl::IdlError::NoConnection`, not as a code here.
 ///
 /// Foundational case 2 (block/wake: the caller sleeps until the server

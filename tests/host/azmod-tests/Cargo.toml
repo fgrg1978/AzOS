@@ -18,6 +18,11 @@ azos_ina219 = { path = "../../../crates/drivers/ina219" }
 azos_ina219_az = { path = "../../../crates/drivers/ina219/az" }
 
 [features]
+# The tests' host has one kit symbol of the next minor, so the INA219.AZ that
+# az_bind bound against the real kit (--no-default-features) is loaded by a
+# kit that has grown (older_minor_keeps_its_text).
+default = ["kit-grown-fixture"]
+kit-grown-fixture = ["azos_azmod/kit-grown-fixture"]
 # Host canaries (crates/core/azmod), never in a real build; each turns the
 # test named beside it red.
 signature-unchecked-canary = ["azos_azmod/signature-unchecked-canary"]      # a_tampered_module_is_refused
@@ -32,6 +37,11 @@ placement-ignored-canary = ["azos_azmod/placement-ignored-canary"]          # ri
 ring0-bound-base-canary = ["azos_azmod/ring0-bound-base-canary"]            # ring0_runs_in_its_pool
 ring0-exec-early-canary = ["azos_azmod/ring0-exec-early-canary"]            # ring0_text_never_wx
 ring0-unload-keeps-grant-canary = ["azos_azmod/ring0-unload-keeps-grant-canary"]  # ring0_unload_revokes_all
+kit-stubs-all-canary = ["azos_azmod/kit-stubs-all-canary"]                  # older_minor_keeps_its_text
+hardening-ignored-canary = ["azos_azmod/hardening-ignored-canary"]          # ring0_refuses_weaker_module
+hardening-bits-unchecked-canary = ["azos_drvkit/hardening-bits-unchecked-canary"]  # unknown_hardening_bit_is_refused
+far-stub-bare-canary = ["azos_azmod/far-stub-bare-canary"]                  # ring0_kit_calls_are_direct
+import-since-ignored-canary = ["azos_azmod/import-since-ignored-canary"]    # minor_zero_imports_refused
 
 [profile.release]
 overflow-checks = true

@@ -748,7 +748,7 @@ fn attach(b: &mut dyn PiBucket, me: TaskId, owner: TaskId, w: u32, marked: u32) 
 /// `false` when it cannot wait here and must be woken to run its own
 /// `LOCK_PI`: the word is free or names the waiter, its owner is gone or
 /// mid-exit, the word faulted, no state is free, or the edge would close a
-/// cycle (its `LOCK_PI` answers `EDEADLK`). O(W + PI_MAX_DEPTH).
+/// cycle or pass `PI_MAX_DEPTH` (its `LOCK_PI` answers `EDEADLK`). O(W + PI_MAX_DEPTH).
 pub fn proxy_enqueue(b: &mut dyn PiBucket, waiter_tid: u32) -> bool {
     let queued = proxy_enqueue_on(b, waiter_tid);
     if !queued {

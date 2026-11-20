@@ -6,7 +6,7 @@
 //! can say where the module ran, what was executable when, and what an
 //! unload left behind.
 
-use super::{module, payload, sign, verdict, EXPORTS, ISAS, WINDOW};
+use super::{built_hardening, module, payload, sign, verdict, EXPORTS, ISAS, WINDOW};
 use azos_azmod::binding::{Binding, Slot, SLOTS};
 use azos_azmod::ring0::{Kernel, Ring0};
 use azos_azmod::{Host, Refusal};
@@ -33,10 +33,13 @@ struct FakeKernel {
     /// Every seal: the range and its bytes as they were made executable.
     seals: Vec<(u64, Vec<u8>)>,
     unseals: Vec<(u64, u64)>,
+    /// What the kernel was built with: by default what `make az` builds a
+    /// module of its ISA with.
+    hardening: u8,
 }
 
 impl FakeKernel {
-    fn new(kit_base: u64) -> Self {
+    fn new(isa: Isa, kit_base: u64) -> Self {
         let n = (SLOTS as u64 * SLOT_BYTES) as usize;
         FakeKernel {
             mem: vec![0xa5; n],
@@ -47,6 +50,7 @@ impl FakeKernel {
             entered: 0,
             seals: Vec::new(),
             unseals: Vec::new(),
+            hardening: built_hardening(isa),
         }
     }
 
@@ -129,16 +133,21 @@ impl Kernel for FakeKernel {
         self.entered += 1;
         0
     }
+    fn hardening(&self) -> u8 {
+        self.hardening
+    }
 }
 
 fn host(isa: Isa, kit_base: u64) -> Host<Ring0<FakeKernel>> {
-    Host::new(Ring0::new(FakeKernel::new(kit_base)), isa, az::place::KERNEL, grant::I2C, WINDOW.0, WINDOW.1, WINDOW.2)
+    Host::new(Ring0::new(FakeKernel::new(isa, kit_base)), isa, az::place::KERNEL, grant::I2C, WINDOW.0, WINDOW.1, WINDOW.2)
 }
 
-/// The offset of the first kit stub in `isa`'s module text.
-fn stubs_at(isa: Isa, file: &[u8]) -> u64 {
+/// The offset of the first kit stub in `isa`'s module text, and how many
+/// stubs it has.
+fn stubs_at(isa: Isa, file: &[u8]) -> (u64, usize) {
     let p = payload(file);
-    azos_azmod::admit(azos_azmod::bound(&p).unwrap().1, isa, az::place::KERNEL, grant::I2C).unwrap().stub_offset(0)
+    let adm = azos_azmod::admit(azos_azmod::bound(&p).unwrap().1, isa, az::place::KERNEL, grant::I2C).unwrap();
+    (adm.stub_offset(0).unwrap(), adm.stubs().len())
 }
 
 fn word(b: &[u8], at: usize) -> u32 {
@@ -154,7 +163,7 @@ fn direct_target(isa: Isa, s: &[u8], va: u64) -> u64 {
     match isa {
         Isa::X86_64 if s[0] == 0xe9 => (va as i64 + 5 + i32::from_le_bytes(s[1..5].try_into().unwrap()) as i64) as u64,
         Isa::X86_64 => {
-            assert_eq!((&s[..2], &s[10..13]), (&[0x49, 0xbb][..], &[0x41, 0xff, 0xe3][..]), "movabs r11; jmp r11");
+            assert_eq!((&s[..2], s[10]), (&[0x49, 0xbb][..], 0xe9), "movabs r11; jmp to the retpoline");
             u64::from_le_bytes(s[2..10].try_into().unwrap())
         }
         Isa::Aarch64 if word(s, 0) == 0x5800_0050 => {
@@ -188,7 +197,7 @@ fn ring0_runs_in_its_pool() {
         let mut ring3 = super::host(isa);
         let r3 = *ring3.load(&file, b"INA219.AZ", &EXPORTS).unwrap();
         assert_eq!(r.data.0 - r.text.0, r3.data.0 - r3.text.0, "{name}: text and data as far apart as bound");
-        let n = stubs_at(isa, &file) as usize;
+        let n = stubs_at(isa, &file).0 as usize;
         let t3 = &ring3.platform.maps.iter().find(|m| m.0 == r3.text.0).unwrap().1;
         assert_eq!(&h.platform.kernel.bytes(r.text.0, r.text.1)[..n], &t3[..n], "{name}: the bound text");
         assert_eq!(h.platform.kernel.entered, 1);
@@ -205,9 +214,9 @@ fn ring0_kit_calls_are_direct() {
             let file = module(name);
             let mut h = host(isa, kit);
             let r = *h.load(&file, b"INA219.AZ", &EXPORTS).unwrap();
-            let at = stubs_at(isa, &file);
+            let (at, n) = stubs_at(isa, &file);
             let text = h.platform.kernel.bytes(r.text.0, r.text.1).to_vec();
-            for i in 0..az::SYMBOLS.len() {
+            for i in 0..n {
                 let off = (at + i as u64 * 16) as usize;
                 let s = &text[off..off + 16];
                 if isa == Isa::Riscv64 && kit == KIT_FAR {
@@ -215,6 +224,11 @@ fn ring0_kit_calls_are_direct() {
                     continue;
                 }
                 assert_eq!(direct_target(isa, s, r.text.0 + off as u64), kit + 16 * i as u64, "{name} {kit:#x}: stub {i}");
+                if isa == Isa::X86_64 && s[0] == 0x49 {
+                    let thunk = (r.text.0 as i64 + off as i64 + 15 + i32::from_le_bytes(s[11..15].try_into().unwrap()) as i64) as u64;
+                    let at = (thunk - r.text.0) as usize;
+                    assert!(thunk < r.text.0 + r.text.1 && text[at] == 0xe8, "{name}: the far stub enters the module's retpoline");
+                }
             }
         }
     }
@@ -321,4 +335,58 @@ fn ring0_needs_landing_pads() {
         assert_eq!(h.load(&f, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Entry), "{name}");
         assert!(!h.platform.kernel.any_exec(), "{name}: nothing executable");
     }
+}
+
+/// A kernel built with a defence the module was not built with refuses it
+/// by name before anything is written; a ring-3 host takes the same file.
+/// **Canary** `hardening-ignored-canary`.
+#[test]
+fn ring0_refuses_weaker_module() {
+    for (name, isa) in ISAS {
+        let file = module(name);
+        let mut h = host(isa, KIT_NEAR);
+        h.platform.kernel.hardening = az::hardening::ALL;
+        let missing = az::hardening::ALL & !built_hardening(isa);
+        assert_eq!(h.load(&file, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Hardening(missing)), "{name}");
+        let k = &h.platform.kernel;
+        assert!(k.seals.is_empty() && k.mem.iter().all(|&b| b == 0xa5) && k.entered == 0, "{name}: nothing written");
+        assert!(super::host(isa).load(&file, b"INA219.AZ", &EXPORTS).is_ok(), "{name}: ring 3 requires none");
+    }
+}
+
+/// The INA219.AZ of x86_64 with its retpoline renamed away, rebound and
+/// re-signed.
+fn without_retpoline() -> Vec<u8> {
+    let p = payload(&module("x86_64"));
+    let (b, obj) = azos_azmod::bound(&p).unwrap();
+    let mut obj = obj.to_vec();
+    let (from, to) = (azos_azmod::stubs::RETPOLINE_R11, b"__llvm_retpoline_r12");
+    let hits: Vec<usize> = obj.windows(from.len()).enumerate().filter(|(_, w)| *w == from).map(|(i, _)| i).collect();
+    assert!(!hits.is_empty(), "the object carries its retpoline");
+    for i in hits {
+        obj[i..i + to.len()].copy_from_slice(to);
+    }
+    let mut slots = [Slot::EMPTY; SLOTS];
+    for (i, s) in slots.iter_mut().enumerate() {
+        let (mut t, mut d) = (vec![0u8; WINDOW.1 as usize / SLOTS], vec![0u8; WINDOW.1 as usize / SLOTS]);
+        *s = azos_azmod::bind_slot(&obj, Isa::X86_64, WINDOW, i, &mut t, &mut d).unwrap();
+    }
+    let mut rebound = Binding::new(b.name(), b.page, slots).unwrap().encode().to_vec();
+    rebound.extend_from_slice(&obj);
+    sign(&rebound, RsigKind::Module, 0)
+}
+
+/// A kernel that requires retpolines refuses a module whose far kit stubs
+/// would branch through `r11` bare; in reach, or under a kernel without the
+/// requirement, it loads.
+#[test]
+fn ring0_far_stub_needs_retpoline() {
+    let f = without_retpoline();
+    let mut h = host(Isa::X86_64, KIT_FAR);
+    assert_eq!(h.load(&f, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Hardening(az::hardening::INDIRECT_THUNK)));
+    assert!(!h.platform.kernel.any_exec() && h.platform.kernel.entered == 0, "nothing executable");
+    assert!(host(Isa::X86_64, KIT_NEAR).load(&f, b"INA219.AZ", &EXPORTS).is_ok(), "in reach");
+    let mut h = host(Isa::X86_64, KIT_FAR);
+    h.platform.kernel.hardening = az::hardening::LANDING_PADS;
+    assert!(h.load(&f, b"INA219.AZ", &EXPORTS).is_ok(), "no retpoline required");
 }

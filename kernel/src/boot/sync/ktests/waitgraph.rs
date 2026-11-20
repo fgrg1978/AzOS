@@ -181,6 +181,29 @@ azos_ktest::ktest! {
         if S.cur(first) != (PiAttr::Fair { prio: 20 }) || S.cur(first + 1) != rt(1) {
             return Err("the walk did not stop boosting exactly at PI_MAX_DEPTH");
         }
+        // A PI futex wait behind as many owners is refused, nothing boosted.
+        static F: [PiWaiters; PI_MAX_DEPTH + 1] = [const { PiWaiters::new(EdgeKind::FutexPi) }; PI_MAX_DEPTH + 1];
+        let first = first + links as u32 + 1;
+        if first as usize + links + 1 > N {
+            return Err("the ktest's graph is too small for PI_MAX_DEPTH");
+        }
+        for k in 0..=links as u32 {
+            S.set_base(first + k, PiAttr::Fair { prio: 20 });
+        }
+        for (k, f) in F.iter().enumerate() {
+            g.set_owner(f, Some(first + k as u32));
+            if k > 0 {
+                g.block_on(first + k as u32, &F[k - 1]).map_err(|_| "a PI futex link could not block")?;
+            }
+        }
+        let head = first + links as u32;
+        S.set_base(head, rt(1));
+        if g.block_on(head, &F[links - 1]) != Err(WaitError::Deadlock) {
+            return Err("a PI futex wait past PI_MAX_DEPTH was not refused");
+        }
+        if S.cur(first + links as u32 - 1) != (PiAttr::Fair { prio: 20 }) {
+            return Err("a refused PI futex wait boosted its owner");
+        }
         Ok(())
     }
 }

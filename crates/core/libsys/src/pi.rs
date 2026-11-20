@@ -70,7 +70,8 @@ impl PiLock {
     /// Take the lock, sleeping while another thread holds it; that thread
     /// runs at least at this one's attribute until it lets go. A holder that
     /// ended holding it hands it to its top waiter. `Deadlock` when `me`
-    /// holds it already.
+    /// holds it already, or the wait would close a cycle of owners or put
+    /// `me` behind more than Kconfig `PI_MAX_DEPTH` of them.
     pub fn lock(&self, me: PiSelf) -> Result<(), Status> {
         if self.take(me) {
             return Ok(());

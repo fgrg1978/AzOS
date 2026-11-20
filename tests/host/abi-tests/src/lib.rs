@@ -1694,6 +1694,7 @@ mod errors {
             MsgForm => Form, Deadline => Deadline, Admission => Admission, RtProxy => RtProxy,
             TimedOut => Timeout, Canceled => Canceled, Busy => Busy, Again => Again,
             AbiVersion => Abi, Purged => Purged, Over => Over, NotOwner => NotHolder, Denied => Denied,
+            Deadlock => Deadlock,
         }));
         add(family!(RingError {
             Refused => Refused, Busy => Full, Again => Contained, Denied => Denied, Io => Io, BadHandle => Closed,
@@ -1719,11 +1720,7 @@ mod errors {
     #[test]
     fn every_status_is_named_by_a_family() {
         let named = every_family();
-        // Answered only by calls libsys still returns as words: `Deadlock` by
-        // the futex PI lock.
-        let words = [Status::Deadlock];
-        let missing: Vec<Status> =
-            Status::ALL.iter().copied().filter(|&e| !named.contains(&code(e)) && !words.contains(&e)).collect();
+        let missing: Vec<Status> = Status::ALL.iter().copied().filter(|&e| !named.contains(&code(e))).collect();
         assert!(missing.is_empty(), "named by no family: {missing:?}");
     }
 

@@ -44,6 +44,9 @@ mod placement;
 #[cfg(feature = "host")]
 pub use placement::auto;
 
+/// The level of this crate's public surface (tools/lint/api/azmod.tsv).
+pub const API_LEVEL: u16 = 1;
+
 /// The file name suffix of a module on a volume (8.3: `INA219.AZ`).
 pub const SUFFIX: &[u8] = b".AZ";
 
@@ -82,6 +85,8 @@ pub enum Refusal {
     UndeclaredGrant(u32),
     /// The note asks for a grant the host does not hold.
     NotGranted(u32),
+    /// The object lacks these `az::hardening` bits the host requires.
+    Hardening(u8),
     /// The module does not fit its slot of the module window.
     Window,
     /// No binding record, or one that does not name this slot's placement
