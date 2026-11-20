@@ -64,6 +64,12 @@ pub const OTA_FLAG_COMPRESSED: u8 = 0x01;
 /// staged image and written as `KERN_<slot>.SIG` once the image is promoted.
 /// The header's size, CRC and CRC-covered bytes are the image's alone.
 pub const OTA_FLAG_SIGNED: u8 = 0x02;
+/// An inclusion proof of the image in a transparency log follows the signature file on the wire:
+/// the header's room for one. Only with [`OTA_FLAG_SIGNED`] (a proof is of a signed image); this
+/// build verifies no proof, so it refuses a stream that carries one before it takes a byte.
+pub const OTA_FLAG_PROOF: u8 = 0x04;
+/// The flag bits this header version defines; a header with any other is malformed.
+pub const OTA_FLAGS_DEFINED: u8 = OTA_FLAG_COMPRESSED | OTA_FLAG_SIGNED | OTA_FLAG_PROOF;
 
 // ── Slot identifiers ───────────────────────────────────────────────────────
 
@@ -131,7 +137,9 @@ pub struct OtaHeader {
 
 /// Parse an OTA header from a 24-byte buffer.
 ///
-/// Returns `None` if the magic or header version is wrong.
+/// Returns `None` if the magic or header version is wrong, or the header is malformed: a flag
+/// bit [`OTA_FLAGS_DEFINED`] lacks, a proof without a signature, a reserved byte not zero.
+/// **Canary:** `update-canary-header-malformed` takes a malformed header.
 #[must_use]
 pub fn ota_parse_header(buf: &[u8]) -> Option<OtaHeader> {
     if buf.len() < OTA_HEADER_SIZE { return None; }
@@ -139,6 +147,11 @@ pub fn ota_parse_header(buf: &[u8]) -> Option<OtaHeader> {
 
     let header_version = get_u32(buf, 4);
     if header_version != OTA_HEADER_VERSION { return None; }
+    let flags = buf[21];
+    let malformed = flags & !OTA_FLAGS_DEFINED != 0
+        || (flags & OTA_FLAG_PROOF != 0 && flags & OTA_FLAG_SIGNED == 0)
+        || buf[22..24] != [0, 0];
+    if malformed && !cfg!(feature = "update-canary-header-malformed") { return None; }
 
     Some(OtaHeader {
         header_version,
@@ -165,6 +178,8 @@ pub fn ota_validate_header(h: &OtaHeader, platform: u8, max_image_size: usize) -
     if h.image_size == 0 { return false; }
     if h.image_size as usize > max_image_size { return false; }
     if h.flags & OTA_FLAG_COMPRESSED != 0 { return false; } // not yet supported
+    // **Canary:** `update-canary-proof-accepted` takes a stream whose proof it cannot read.
+    if h.flags & OTA_FLAG_PROOF != 0 && !cfg!(feature = "update-canary-proof-accepted") { return false; }
     true
 }
 

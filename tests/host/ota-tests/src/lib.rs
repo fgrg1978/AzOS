@@ -245,6 +245,40 @@ mod tests {
         assert!(!ota_validate_header(&h, OTA_PLATFORM_QEMU, TEST_MAX_IMAGE_SIZE));
     }
 
+    /// A header whose proof slot is empty (no `OTA_FLAG_PROOF`) parses and validates, signed or not.
+    #[test]
+    fn ota_header_empty_proof_accepted() {
+        for flags in [0, OTA_FLAG_SIGNED] {
+            let h = OtaHeader { flags, ..good_header() };
+            assert_eq!(ota_parse_header(&encode(&h)), Some(h));
+            assert!(ota_validate_header(&h, OTA_PLATFORM_QEMU, TEST_MAX_IMAGE_SIZE));
+        }
+    }
+
+    /// A malformed header is refused at parse: a proof without a signature, a flag bit the version
+    /// does not define, a reserved byte that is not zero. **Canary:** `update-canary-header-malformed`.
+    #[test]
+    fn ota_header_malformed_proof_refused() {
+        let proof_unsigned = encode(&OtaHeader { flags: OTA_FLAG_PROOF, ..good_header() });
+        assert!(ota_parse_header(&proof_unsigned).is_none(), "a proof of an unsigned image");
+        let undefined = encode(&OtaHeader { flags: OTA_FLAG_SIGNED | 0x08, ..good_header() });
+        assert!(ota_parse_header(&undefined).is_none(), "a flag bit this version lacks");
+        for at in [22, 23] {
+            let mut reserved = encode(&OtaHeader { flags: OTA_FLAG_SIGNED, ..good_header() });
+            reserved[at] = 1;
+            assert!(ota_parse_header(&reserved).is_none(), "reserved byte {at}");
+        }
+    }
+
+    /// A signed stream that carries a proof parses, and is refused: this build reads no proof, so it
+    /// takes no byte of the stream. **Canary:** `update-canary-proof-accepted`.
+    #[test]
+    fn ota_header_with_proof_refused() {
+        let h = OtaHeader { flags: OTA_FLAG_SIGNED | OTA_FLAG_PROOF, ..good_header() };
+        assert_eq!(ota_parse_header(&encode(&h)), Some(h));
+        assert!(!ota_validate_header(&h, OTA_PLATFORM_QEMU, TEST_MAX_IMAGE_SIZE));
+    }
+
     // ──────────────────────────────────────────────────────────────────────
     // OT01.F — Boot-loop simulation: panic 4× → automatic rollback
     // ──────────────────────────────────────────────────────────────────────

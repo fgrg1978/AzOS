@@ -14564,8 +14564,11 @@ host_job host_canary_row "keyset: key role canary" crypto-tests keyset-canary-ro
 # The genesis value binds the module key; a record of another layout is refused (crypto-tests keyset_tests).
 host_job host_canary_row "keyset: genesis module canary" crypto-tests keyset-canary-genesis-module genesis_binds_the_module_key
 host_job host_canary_row "keyset: record format canary" crypto-tests keyset-canary-format-ignored unknown_record_format_refused
-# BOOTMETA of another format is refused (ota-tests).
+# BOOTMETA of another format is refused; the OTA header's proof slot: empty taken, malformed or
+# carrying a proof refused (ota-tests).
 host_job host_canary_row "ota: bootmeta format canary" ota-tests update-canary-bootmeta-format bootmeta_unknown_format_refused
+host_job host_canary_row "ota: header malformed canary" ota-tests update-canary-header-malformed ota_header_malformed_proof_refused
+host_job host_canary_row "ota: header proof canary" ota-tests update-canary-proof-accepted ota_header_with_proof_refused
 host_job host_canary_row "ota: module floor canary" ota-tests update-canary-mod-floor a_module_floor_only_rises
 host_job host_feature_row "ota: chain file splice refused" ota-tests key-rotation a_record_from_another_chain_in_the_file_is_not_applied
 # The record tool writes the layout the device reads, the hash link included (it checks the fixture crypto-tests reads).
