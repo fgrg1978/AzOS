@@ -4,12 +4,12 @@
 # `///`, `//!` and `//` lines. A crate may not rise above both this and the
 # 150 per mille target; `--write` records a drop in the same commit.
 # crate	lines	doc	inner	plain	permille
-arch/aarch64	17351	3281	1257	1253	334
-arch/api	6173	2117	391	191	437
+arch/aarch64	17357	3282	1257	1253	334
+arch/api	6190	2125	391	191	437
 arch/facade	97	23	18	17	598
-arch/riscv	10914	1856	832	810	321
-arch/x86_64	20158	3224	1382	1000	278
-crates/core/abi	8785	3366	738	299	501
+arch/riscv	10921	1858	832	810	320
+arch/x86_64	20165	3226	1382	1000	278
+crates/core/abi	8771	3360	738	299	501
 crates/core/actuation	10716	2738	539	927	392
 crates/core/azmod	1159	195	65	30	250
 crates/core/azos-config	689	81	22	39	206
@@ -51,7 +51,7 @@ crates/core/limits/storage	8	0	0	2	250
 crates/core/limits/sys	8	0	0	2	250
 crates/core/linux-abi	2499	471	154	59	274
 crates/core/lx-loader	1966	298	102	66	237
-crates/core/mm	33279	7147	1625	2022	324
+crates/core/mm	33252	7143	1625	2022	324
 crates/core/ota	6154	1425	321	393	348
 crates/core/percpu	758	146	66	18	303
 crates/core/personality	395	82	27	4	286
@@ -65,7 +65,7 @@ crates/core/sched-core	1364	397	44	28	344
 crates/core/seclog	2964	387	155	55	201
 crates/core/stdrt	2729	350	201	120	246
 crates/core/sync	10173	2259	813	517	353
-crates/core/syscall	26927	4670	1452	2138	307
+crates/core/syscall	26921	4668	1452	2138	307
 crates/core/time	1023	218	38	28	278
 crates/core/topology	18576	3818	501	1432	310
 crates/core/trace	2446	327	89	64	196
@@ -138,7 +138,7 @@ crates/net/stack	17718	3790	336	2254	360
 crates/net/tftp	878	197	73	113	436
 kernel	78775	8260	4193	8522	266
 userspace/bench/latbench	226	17	31	33	358
-userspace/bench/vsbench	8558	1452	90	810	275
+userspace/bench/vsbench	8560	1452	90	812	275
 userspace/bench/vssrv	45	3	16	2	467
 userspace/drivers/buzz_drv	298	28	44	16	295
 userspace/drivers/gpio_drv	127	13	15	5	260
@@ -203,7 +203,7 @@ userspace/services/vmmd	5143	626	394	198	237
 userspace/services/why	798	72	87	23	228
 userspace/services/zenohd	1128	101	89	26	191
 userspace/tests/abichild	982	129	46	51	230
-userspace/tests/abitest	4176	640	42	451	271
+userspace/tests/abitest	4135	634	42	450	272
 userspace/tests/captest	1731	173	35	376	337
 userspace/tests/epsrv	116	0	49	21	603
 userspace/tests/hello	138	1	19	12	232
