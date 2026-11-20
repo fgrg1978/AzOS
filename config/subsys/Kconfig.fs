@@ -200,8 +200,8 @@ config SHARED_TMP
     help
       crates/core/topology/src/builder.rs (`scratch`, `scratch_of`) and
       userspace/services/compmgr/src/scratch.rs. n: each row that needs
-      scratch (the shell, the file tools, the editor, the Linux rows, the
-      autorun test row) is granted read-write its own directory beneath the
+      scratch (the shell, the file tools, the editor, the Linux rows) is
+      granted read-write its own directory beneath the
       tmpfs, /tmp/<IMAGE> (/tmp/SH, /tmp/COREUTIL, ...), and no other row is
       granted it. The component manager alone holds /tmp read-write: it
       makes every row's directory at start and empties a row's before it

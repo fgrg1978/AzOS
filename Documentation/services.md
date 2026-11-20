@@ -52,7 +52,9 @@ nothing above it is reachable. A row's scratch, `/tmp/<IMAGE>`, is
 its own directory on the tmpfs, granted read-write to it alone (Kconfig `SHARED_TMP`
 off, the default but on `HWCLASS_EMBEDDED` and without `USERSPACE_COMPMGR`); the
 component manager makes it at start and empties it before it starts the row. With
-`SHARED_TMP` the same rows hold `/tmp` read-write, one shared tree. A row with
+`SHARED_TMP` the same rows hold `/tmp` read-write, one shared tree (as the gate's
+autorun test row always does: the kernel's loader starts it from volumes without a
+component manager). A row with
 `ROOT_RO` reads another row's scratch and cannot change it; a row without it cannot
 open it.
 

@@ -574,11 +574,11 @@ const RESOURCE_DISK_PART1: &[u8] = b"block.part.1";
 const RESOURCE_DISK_PART0: &[u8] = b"block.part.0";
 // Directory trees ring 3 may change (mkdir, unlink, rmdir, rename and
 // truncate need a `Cap<File>` WRITE tree covering the path). QEMU only, for
-// `userspace/tests/captest`: `/fat`, the FAT32 volume, and its scratch beneath
-// `/tmp`, the tmpfs directory its positive mkdir/rmdir use. A board topology grants no tree:
-// nothing in ring 3 there changes the tree, and a grant is authority. (Every
-// row does hold the read-only root directory, `ROOT_RO`: it names, it changes
-// nothing.)
+// `userspace/tests/captest`: `/fat`, the FAT32 volume, and `/tmp`, the tmpfs
+// directory its positive mkdir/rmdir use. A board topology grants no tree:
+// nothing in ring 3 there changes the tree, and a grant is authority. (This
+// row holds the read-only root directory, `ROOT_RO`, for the programs it
+// hosts: it names, it changes nothing.)
 #[cfg(feature = "cap-refusal-canary")]
 const RESOURCE_TREE_FAT: &[u8] = b"/fat";
 
@@ -948,8 +948,11 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
                 perms: CapPerms::RW,
                 target: MaybeStr::from_bytes(RESOURCE_TREE_FAT), transfer: false, ops: 0,
         },
+            // `/tmp` itself, shared: this row is started by the kernel's
+            // loader from volumes that carry no component manager, so no
+            // private directory would be made for it.
             #[cfg(feature = "cap-refusal-canary")]
-            AUTORUN_SCRATCH,
+            TMP_RW,
             #[cfg(all(feature = "cap-refusal-canary", topo_bare))]
             CapSpec {
                 kind: CapKind::Device,
@@ -2885,8 +2888,7 @@ const fn scratch(own: &'static [u8]) -> CapSpec<'static> {
         ops: 0,
     }
 }
-/// The scratch of `SH.ELF`, `COREUTIL.ELF`, `KIBI.ELF`, the Linux rows and the
-/// autorun row.
+/// The scratch of `SH.ELF`, `COREUTIL.ELF`, `KIBI.ELF` and the Linux rows.
 const SH_SCRATCH: CapSpec = scratch(b"/tmp/SH");
 const COREUTIL_SCRATCH: CapSpec = scratch(b"/tmp/COREUTIL");
 const KIBI_SCRATCH: CapSpec = scratch(b"/tmp/KIBI");
@@ -2895,8 +2897,6 @@ const LXHELLO_SCRATCH: CapSpec = scratch(b"/tmp/LXHELLO");
 const BUSYBOX_SCRATCH: CapSpec = scratch(b"/tmp/BUSYBOX");
 #[cfg(feature = "linux-threads-test")]
 const LXTHR_SCRATCH: CapSpec = scratch(b"/tmp/LXTHR");
-#[cfg(feature = "cap-refusal-canary")]
-const AUTORUN_SCRATCH: CapSpec = scratch(b"/tmp/AUTORUN");
 
 /// The private scratch directory of `row`: the target of its read-write tree
 /// strictly beneath [`SCRATCH_ROOT`], which the component manager makes
