@@ -26,9 +26,10 @@ azos_compositor = { path = "../../../userspace/lib/compositor" }
 # carries when it spawns the component (`tree.rs`, `launch`).
 compmgr-args-canary = []
 # Host canaries (`lazy_starts_on_first_call`, `clean_end_goes_dormant`): a call
-# does not wake a dormant row; a lazy row's clean end is final.
+# does not wake a dormant row; a lazy row's clean end is final; a lazy row starts at load.
 compmgr-lazy-nowake-canary = []
 compmgr-lazy-final-canary = []
+compmgr-lazy-eager-canary = []
 
 [profile.release]
 overflow-checks = true

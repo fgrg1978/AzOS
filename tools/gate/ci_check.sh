@@ -15688,6 +15688,8 @@ host_job lazy_host_canary_row "lazy start: once-only list canary" y lazy-once-on
 host_job lazy_host_canary_row "lazy start: no-deadline wake canary" y lazy-nodeadline-canary lazy_call_needs_a_deadline
 host_job host_canary_row "lazy start: call does not wake canary" compmgr-tests compmgr-lazy-nowake-canary lazy_starts_on_first_call
 host_job host_canary_row "lazy start: clean end is final canary" compmgr-tests compmgr-lazy-final-canary clean_end_goes_dormant
+host_job host_canary_row "lazy start: started at load canary" compmgr-tests compmgr-lazy-eager-canary lazy_starts_on_first_call
+host_job lazy_host_canary_row "lazy start: class checked late canary" y lazy-unchecked-canary lazy_class_checked_in_admission
 host_job host_canary_row "topology: receives_dir skipped canary" topology-tests receives-dir-skipped-canary receives_dir_is_per_row
 host_job host_canary_row "sh: jail writable by default canary" sh-tests jail-writable-canary jail_defaults_to_read_only
 host_job host_canary_row "libsys: lent directory ignored as root canary" libsys-tests startup-dir-ignored-canary lent_directory_is_the_root

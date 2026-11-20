@@ -4856,6 +4856,13 @@ impl<'a> Topology<'a> {
                 return Err(AdmissionError::UnknownClass);
             }
         }
+        // The class of a lazy row is read when its row is committed, which may be
+        // before the scheduler file was: the rule is asked again with every class known.
+        for task in self.tasks().iter().filter(|t| t.lazy) {
+            if !cfg!(feature = "lazy-unchecked-canary") && self.lazy_refusal(task).is_some() {
+                return Err(AdmissionError::BadRow(crate::RowKind::Task));
+            }
+        }
         // One writer per motor: the rule `parse_caps` applies to a loaded
         // file, applied here to whatever topology is being installed —
         // `state::init_with(fill_default_minimal)` included.

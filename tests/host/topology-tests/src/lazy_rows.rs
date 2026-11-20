@@ -190,3 +190,21 @@ fn lazy_call_needs_a_deadline() {
     assert_eq!(t.lazy_call_gate(b"eager", 5_000_000), LazyGate::NotLazy, "an eager row's endpoint is never woken");
     assert_eq!(t.lazy_call_gate(b"nobody", 5_000_000), LazyGate::NotLazy);
 }
+
+/// A row in a real-time class is refused whichever file was read first: with
+/// the caps before the scheduler classes the commit cannot see the class, and
+/// admission asks again.
+///
+/// **Canary.** `lazy-unchecked-canary` skips the check in both places.
+#[test]
+fn lazy_class_checked_in_admission() {
+    if !azos_limits::LAZY_START {
+        return;
+    }
+    let text = format!("format = 1\n[task.LAZY.ELF]\nclass = \"safety_critical\"\nstart = \"lazy\"\n{SERVES}");
+    let text: &'static str = Box::leak(text.into_boxed_str());
+    let mut topo = Topology::empty();
+    assert_eq!(parse_caps(text.as_bytes(), &mut topo), Ok(()), "the class is not known yet");
+    parse_sched(SCHED, &mut topo).unwrap();
+    assert_eq!(topo.admission_check(), Err(AdmissionError::BadRow(RowKind::Task)));
+}
