@@ -387,9 +387,11 @@ fn what_cannot_be_served_is_refused_and_gives_its_capabilities_back() {
 }
 
 /// The accelerator form of the interface is unstable and not driven by this
-/// service: `attach` is refused as an op the interface does not have and its
-/// three objects are given back; so is `detach`. Built to serve unstable ops,
-/// `attach` says `UNSUPPORTED` and `detach` has nothing to stop.
+/// service: unserved, `attach` and `detach` answer `Unsupported` and the three
+/// objects are given back. Built to serve unstable ops, `attach` says
+/// `UNSUPPORTED` and gives them back itself, and `detach` has nothing to stop.
+///
+/// **Canary.** `refused-caps-kept-canary`: the refused objects are kept, red.
 #[test]
 fn the_queue_form_is_unsupported_and_gives_its_objects_back() {
     let mut r = rig();
@@ -402,8 +404,8 @@ fn the_queue_form_is_unsupported_and_gives_its_objects_back() {
         assert_eq!(out.unwrap().code, outcome::UNSUPPORTED);
         assert!(c.detach().unwrap().is_ok());
     } else {
-        assert_eq!(out, Err(IdlError::BadOp));
-        assert_eq!(c.detach(), Err(IdlError::BadOp));
+        assert_eq!(out, Err(IdlError::Unsupported));
+        assert_eq!(c.detach(), Err(IdlError::Unsupported));
     }
 }
 

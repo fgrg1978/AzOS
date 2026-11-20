@@ -94,8 +94,8 @@ pub trait Platform {
         f: &mut dyn FnMut(&[u8], &mut [u8], &dyn Fn() -> u64),
     ) -> Result<(), TensorError>;
 
-    /// Give back a memory object the caller moved here and the call does not
-    /// use.
+    /// Give back a capability the caller moved here and the call does not
+    /// use, whatever its kind.
     fn drop_cap(&mut self, cap: u32);
 
     /// The memory object of context `slot`'s verdict log, made on the first
@@ -227,10 +227,9 @@ impl<'a, P: Platform> Service<'a, P> {
             LOG_ID => InferLogIdl::dispatch(self, req, rep),
             _ => InferIdl::dispatch(self, req, rep),
         };
-        // A refused request reached no implementation, so the memory objects
-        // it moved are still the service's to give back (an unstable op
-        // included).
-        if served.is_err() {
+        // A refused request reached no implementation: what it moved is still
+        // the service's to give back.
+        if served.is_err() && !cfg!(feature = "refused-caps-kept-canary") {
             for c in req.caps.iter().take(req.n_caps as usize) {
                 self.plat.drop_cap(c.handle);
             }
