@@ -320,6 +320,37 @@ fn a_tighter_level_asks_again_for_an_ipv6_peer_too() {
     assert_eq!(socket::socket_send(fd, b"x"), EGRESS_REFUSED, "v6_level_tightened");
 }
 
+/// A moved socket's clearance was its old owner's envelope: the new owner is
+/// asked at its next packet, to a cleared IPv4 destination and to a connected
+/// IPv6 peer alike. **Canary** `socket-move-keeps-egress-canary`.
+#[test]
+fn moved_socket_asks_new_owner() {
+    const NEW: u32 = 62;
+    let _s = begin(0);
+    let last_owner = || ASKED.lock().unwrap().last().map(|q| q.0);
+    let fd = udp_sock(TASK);
+    assert_ne!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    assert_eq!(asked(), 1);
+    assert!(socket::socket_move_owner(fd, TASK, NEW));
+    assert_ne!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    assert_eq!((asked(), last_owner()), (2, Some(NEW)), "v4: the new owner was not asked");
+
+    let fd6 = socket::socket_create_owned(azos_abi::net::SocketKind::UDP6, TASK);
+    assert!(fd6 >= 0);
+    let mut a = [0u8; 16];
+    a[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    a[15] = 1;
+    let dst = socket::SockAddr6 { port: 443, addr: a };
+    assert_eq!(socket::socket_connect6_with_yield(fd6, &dst, 0, socket::NO_DEADLINE, || {}), 0);
+    assert_ne!(socket::socket_send(fd6, b"x"), EGRESS_REFUSED);
+    let before = asked();
+    assert!(socket::socket_move_owner(fd6, TASK, NEW));
+    assert_ne!(socket::socket_send(fd6, b"x"), EGRESS_REFUSED);
+    assert_eq!((asked(), last_owner()), (before + 1, Some(NEW)), "v6: the new owner was not asked");
+    assert_ne!(socket::socket_send(fd6, b"x"), EGRESS_REFUSED);
+    assert_eq!(asked(), before + 1, "the new owner's clearance holds");
+}
+
 fn exempt_everything(_fd: i32) -> bool {
     true
 }

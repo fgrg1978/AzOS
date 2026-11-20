@@ -78,7 +78,7 @@ pub use socket::{
     // Per-task socket ownership. `socket_create_owned` / `socket_accept_owned`
     // stamp the owning TID; `socket_owner` is what the syscall layer's gate
     // reads; `socket_release_all` is the task-exit hook. See `socket.rs`.
-    socket_create_owned, socket_accept_owned, socket_owner,
+    socket_create_owned, socket_accept_owned, socket_owner, socket_move_owner,
     socket_release_all, SOCK_OWNER_KERNEL, MAX_SOCKETS,
     // Raw layer-2 sockets (kernel-owned): the EtherType wanted (`ETH_P_ALL`
     // for all); `socket_bind` takes the interface in `port`.

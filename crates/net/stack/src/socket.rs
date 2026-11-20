@@ -156,6 +156,10 @@ struct Socket {
     /// The "no egress gate" admission was recorded for this socket
     /// ([`EGRESS_GATE_UNSET`]); cleared when the slot is made again.
     egress_unset_noted: bool,
+    /// The socket changed owner since `egress_level` was taken
+    /// ([`socket_move_owner`]): that clearance was another envelope's, and the
+    /// next packet asks the new owner's.
+    egress_moved: bool,
 }
 
 impl Socket {
@@ -173,6 +177,7 @@ impl Socket {
             egress_to: [0; 4],
             egress_level: 0,
             egress_unset_noted: false,
+            egress_moved: false,
         }
     }
 }
@@ -406,6 +411,7 @@ fn egress_ask(fd: usize, owner: u32, class: DestClass, word: u32, port: u16, cac
     if t.sockets[fd].owner == owner {
         if let Some(a) = cache { t.sockets[fd].egress_to = a; }
         t.sockets[fd].egress_level = level;
+        t.sockets[fd].egress_moved = false;
     }
     true
 }
@@ -420,17 +426,17 @@ fn egress_still_admitted(fd: usize) -> bool {
     if !cfg!(feature = "egress-exempt-canary") && EGRESS_EXEMPT.get().is_some_and(|f| f(fd as i32)) {
         return true;
     }
-    let (peer, peer6, v6, owner, cleared_at) = {
+    let (peer, peer6, v6, owner, cleared_at, moved) = {
         let t = SOCKS.lock();
         let s = &t.sockets[fd];
-        (s.remote, s.remote6, s.v6, s.owner, s.egress_level)
+        (s.remote, s.remote6, s.v6, s.owner, s.egress_level, s.egress_moved)
     };
     if !v6 {
         return peer.port == 0 || egress_admitted_v4(fd, &peer);
     }
     if peer6.port == 0 || owner == SOCK_OWNER_KERNEL || owner == SOCK_OWNER_NONE
         || cfg!(feature = "egress-level-cache-canary")
-        || egress_level_of(owner) <= cleared_at
+        || (!moved && egress_level_of(owner) <= cleared_at)
     {
         return true;
     }
@@ -521,6 +527,7 @@ pub fn socket_create_owned(kind: SocketKind, owner: u32) -> i32 {
     t.sockets[idx].egress_to = [0; 4];
     t.sockets[idx].egress_level = 0;
     t.sockets[idx].egress_unset_noted = false;
+    t.sockets[idx].egress_moved = false;
     idx as i32
 }
 
@@ -540,6 +547,46 @@ pub fn socket_owner(fd: i32) -> Option<u32> {
         return None;
     }
     Some(s.owner)
+}
+
+/// Hand socket `fd` from owner `from` to owner `to`, the stamp half of a
+/// capability move: `true` when it changed hands.
+///
+/// Only the current owner's socket moves: a `Cap<Socket>` is a bare index, so
+/// a handle that outlived its socket names whoever took the index next, and
+/// moving it must not hand that socket over. The receiver's quotas hold as at
+/// create and join, or shipping sockets to a peer would lift them; refused,
+/// the socket stays `from`'s. The egress clearance was the old owner's and
+/// does not travel.
+pub fn socket_move_owner(fd: i32, from: u32, to: u32) -> bool {
+    let sentinel = |o: u32| o == SOCK_OWNER_KERNEL || o == SOCK_OWNER_NONE;
+    if fd < 0 || fd as usize >= MAX_SOCKETS || sentinel(from) || sentinel(to) || from == to {
+        return false;
+    }
+    let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS);
+    let mut t = SOCKS.lock();
+    let s = &t.sockets[fd];
+    if s.kind == SockKind::Free || (s.owner != from && !cfg!(feature = "socket-move-any-owner-canary")) {
+        return false;
+    }
+    let joins = |s: &Socket| s.mcast.iter().filter(|g| **g != NO_GROUP).count();
+    let groups = joins(s);
+    let (socks, joined) = t.sockets.iter()
+        .filter(|s| s.kind != SockKind::Free && s.owner == to)
+        .fold((0, 0), |(n, g), s| (n + 1, g + joins(s)));
+    if (socks >= MAX_SOCKETS_PER_TASK || joined + groups > MAX_MCAST_GROUPS_PER_TASK)
+        && !cfg!(feature = "socket-move-over-quota-canary")
+    {
+        return false;
+    }
+    let s = &mut t.sockets[fd];
+    s.owner = to;
+    if !cfg!(feature = "socket-move-keeps-egress-canary") {
+        s.egress_to = [0; 4];
+        s.egress_unset_noted = false;
+        s.egress_moved = true;
+    }
+    true
 }
 
 /// The IPv4 peer a stream socket was connected to, `None` for any other socket
@@ -714,6 +761,7 @@ pub fn socket_accept_owned(fd: i32, owner: u32) -> i32 {
             t.sockets[i].egress_to  = [0; 4];
             t.sockets[i].egress_level = 0;
             t.sockets[i].egress_unset_noted = false;
+            t.sockets[i].egress_moved = false;
             match peer {
                 Some((tcp::IpAddr::V4(a), p)) => t.sockets[i].remote = SockAddr { family: 2, port: p, addr: a },
                 Some((tcp::IpAddr::V6(a), p)) => t.sockets[i].remote6 = SockAddr6 { port: p, addr: a },
