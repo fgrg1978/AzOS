@@ -45,6 +45,8 @@ receives-dir-skipped-canary = []
 # once-only endpoint list is empty.
 lazy-unchecked-canary = []
 lazy-once-only-canary = []
+# Host canary (`lazy_rows`): a call with no deadline wakes a lazy row.
+lazy-nodeadline-canary = []
 # Host canary (tests/host/topology-tests): writing the device record wipes the boot counter beside it.
 boot-count-wipe-canary = []
 # Host canary: a torn boot counter starts again at 1.

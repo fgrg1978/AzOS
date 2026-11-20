@@ -1619,6 +1619,23 @@ pub fn endpoint_name_owner(i: usize) -> Option<([u8; ENDPOINT_NAME_MAX], usize, 
     (e.active && e.name_len != 0).then(|| (e.name, e.name_len as usize, e.owner_tid))
 }
 
+/// The name of the endpoint that `cap_raw`, a capability of `caller_tid` with
+/// `WRITE`, names when it is live, named and has no server (`UNCLAIMED`): what
+/// a call to a lazy row's endpoint finds before the row is started. `None` for
+/// every other case, the capability's own refusals included, so a caller never
+/// learns more than the call's single refusal tells it.
+pub fn unserved_name(caller_tid: u32, cap_raw: u32) -> Option<([u8; ENDPOINT_NAME_MAX], usize)> {
+    let cap: crate::cap::Cap<crate::cap::targets::Endpoint> =
+        crate::cap::Cap::from_raw(azos_abi::cap::CapHandle::from_raw(cap_raw));
+    let (r, _) = crate::cap_store::get_call(caller_tid, cap, CapPerms::WRITE).ok()?;
+    if lookup_ref(r) != Ok(UNCLAIMED) {
+        return None;
+    }
+    let eps = ENDPOINTS.lock_irqsave();
+    let e = eps.get(LAYOUT.idx(r) as usize)?;
+    (e.active && e.generation == LAYOUT.gen(r) && e.name_len != 0).then(|| (e.name, e.name_len as usize))
+}
+
 /// Is the endpoint the packed reference `r` names live and called `name`?
 /// What `SYS_SPAWN_EX` asks of a call capability it is to hand a child,
 /// against the names the child's row receives.

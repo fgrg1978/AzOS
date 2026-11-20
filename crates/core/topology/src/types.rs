@@ -586,6 +586,21 @@ pub enum LazyRefusal {
     NotStartable,
 }
 
+/// What a call to an unserved endpoint may do ([`Topology::lazy_call_gate`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LazyGate {
+    /// Not the endpoint of a lazy row, or the build has no lazy start: the
+    /// call is refused.
+    NotLazy,
+    /// The endpoint is a lazy row's and the call carries no deadline: refused,
+    /// nothing woken. A lazy route requires a deadline so that no caller waits
+    /// forever on a service that never starts.
+    NoDeadline,
+    /// The endpoint is the lazy row `n`'s (its topology row number) and the
+    /// call has a deadline: wake the row and wait for its server.
+    Wake(usize),
+}
+
 /// The endpoints whose interface has a `#[once_only]` op, among the ones
 /// `userspace/services/compmgr/src/contracts.rs` knows. Kept equal to the IDL
 /// by `tests/host/topology-tests` (`lazy_rows`).
@@ -4678,6 +4693,31 @@ impl<'a> Topology<'a> {
             }
         }
         (!serves).then_some(LazyRefusal::NoEndpoint)
+    }
+
+    /// What a call with `deadline_ns` (0: none) to the unserved endpoint
+    /// `name` (without its `endpoint.` prefix) may do (Kconfig `LAZY_START`):
+    /// wake the lazy row that serves it, or be refused. The call side's one
+    /// decision, `azos_syscall::lazy_call`.
+    // The canary feature is the host suite's (`tests/host/topology-tests`).
+    #[allow(unexpected_cfgs)]
+    pub fn lazy_call_gate(&self, name: &[u8], deadline_ns: u64) -> LazyGate {
+        if !azos_limits::LAZY_START {
+            return LazyGate::NotLazy;
+        }
+        let serves = |t: &TaskSpec<'a>| {
+            self.caps_of(t).iter().any(|c| {
+                c.kind == CapKind::Endpoint && c.perms.contains(CapPerms::READ) && endpoint_target(c) == Some(name)
+            })
+        };
+        let Some(row) = self.tasks().iter().position(|t| t.lazy && t.start && serves(t)) else {
+            return LazyGate::NotLazy;
+        };
+        // Gate canary: a call with no deadline wakes the row as one with it does.
+        if deadline_ns == 0 && !cfg!(feature = "lazy-nodeadline-canary") {
+            return LazyGate::NoDeadline;
+        }
+        LazyGate::Wake(row)
     }
 
     /// Make the most recently pushed task lazy ([`TaskSpec::lazy`]), after

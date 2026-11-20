@@ -322,6 +322,7 @@ config DOMAIN_DEATH_NOTICE
 
 config LAZY_START
     bool "Lazy start: a row with start = \"lazy\" is started by its first call"
+    depends on INSPECT
     default y if PRESET_DESKTOP || PRESET_SERVER
     default n
     help
@@ -332,15 +333,19 @@ config LAZY_START
       The caller does not park forever: a call to an unclaimed lazy
       endpoint must be the descriptor-form call and carry a deadline
       (`MsgDesc::deadline`); without one it is refused as for any unserved
-      endpoint, with nothing woken.
+      endpoint, with nothing woken. With one, the call waits for the server
+      to claim the endpoint and answers `Deadline` when the deadline passes
+      first; a stop request ends the wait with `Interrupted`.
 
       Refused at topology parse, whatever the option: a lazy row with a
       scheduling profile (a deadline or a reservation), one that serves an
-      interface with a `#[once_only]` op or an op with no `#[deadline_ns]`,
-      one that serves no endpoint (nothing could wake it), the component
+      interface with a `#[once_only]` op, one that serves no endpoint (nothing could wake it), the component
       manager itself, a row of Linux class and a row hosted by the kernel.
       A row that starts on demand cannot promise a start time, an actuation
       cannot wait for a service to boot, and a caller must be able to give up.
+
+      Needs INSPECT: the component manager reads its plan and the calls that
+      woke a row from the introspection tree.
 
       Off: `start = "lazy"` is refused at parse (the signed topology and the
       build disagree, which is a mistake to show, not to read as `true`),
@@ -354,4 +359,20 @@ config LAZY_START
       latency is the same on the first call as on the thousandth.
 
       Cost: one flag per task row; a branch in the cold unserved-endpoint
-      path of the descriptor-form call. Nothing on a served call.
+      path of the descriptor-form call. Nothing on a served call. The
+      component manager looks at a counter per dormant row every 20 ms (one
+      tree lookup, no syscall), so a first call waits up to that long
+      before the row is started, plus the time its image takes to start.
+
+config LAZY_START_STEP_US
+    int "Lazy start: how often a waiting call looks for its server (us)"
+    depends on LAZY_START
+    range 100 100000
+    default 1000
+    help
+      A call that waits for a lazy row's server to claim its endpoint wakes
+      this often, tells the component manager again (a count it may have
+      missed) and looks at the endpoint. Smaller: the call sees the server
+      sooner and costs more wake-ups while it waits; larger: the other way.
+      The manager's own poll (20 ms) bounds how soon the row starts, so
+      going below 1000 buys little.

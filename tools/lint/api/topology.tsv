@@ -641,6 +641,10 @@ types::enum FwProto/Any = 0
 types::enum FwProto/Icmp = 3	
 types::enum FwProto/Tcp = 1	
 types::enum FwProto/Udp = 2	
+types::enum LazyGate	enum LazyGate
+types::enum LazyGate/NoDeadline	
+types::enum LazyGate/NotLazy	
+types::enum LazyGate/Wake(usize)	
 types::enum LazyRefusal	enum LazyRefusal
 types::enum LazyRefusal/Disabled	
 types::enum LazyRefusal/NoEndpoint	
@@ -992,6 +996,7 @@ types::fn Topology::has_operator_pubkey	fn has_operator_pubkey(&self) -> bool
 types::fn Topology::imports_of	fn imports_of(&self, task: &TaskSpec<'a>) -> &[MaybeStr<'a>]
 types::fn Topology::islands	fn islands(&self) -> &[IslandSpec<'a>]
 types::fn Topology::keys	fn keys(&self) -> &[KeySpec<'a>]
+types::fn Topology::lazy_call_gate	fn lazy_call_gate(&self, name: &[u8], deadline_ns: u64) -> LazyGate
 types::fn Topology::lazy_refusal	fn lazy_refusal(&self, t: &TaskSpec<'a>) -> Option<LazyRefusal>
 types::fn Topology::livepatches	fn livepatches(&self) -> &[LivepatchSpec<'a>]
 types::fn Topology::logins	fn logins(&self) -> &[LoginSpec<'a>]
