@@ -368,10 +368,8 @@ pub const SIGTRAMP_USER_VA: usize = VDSO_CODE_VA + azos_abi::vdso::VDSO_SIGTRAMP
 
 static CODE_PHYS: AtomicU64 = AtomicU64::new(0);
 
-/// Allocate and fill the code page once, at boot, before any user task
-/// exists: every native syscall entry (`azos_abi::vdso`'s code page) and, on
-/// riscv64, the Linux trampoline `sigtramp` (empty without the personality).
-/// The rest of the page is the ISA's trap fill.
+/// Fill the code page once, at boot, before any user task: every native
+/// syscall entry and, on riscv64, the Linux trampoline `sigtramp`.
 pub fn code_page_init(sigtramp: &[u32]) {
     use azos_abi::vdso::{VDSO_SIGTRAMP_OFFSET, VDSO_SYSCALL_ENTRIES, VDSO_SYSCALL_STRIDE};
     if CODE_PHYS.load(Ordering::Relaxed) != 0 {
@@ -381,8 +379,7 @@ pub fn code_page_init(sigtramp: &[u32]) {
     let phys = page.as_usize();
     let va = crate::addr::phys_to_virt(phys);
     let entry = azos_arch::ARCH.vdso_syscall_entry();
-    // SAFETY: a fresh frame of PAGE_SIZE bytes in the kernel's direct map,
-    // seen by no one until the Release store below publishes it.
+    // SAFETY: a fresh frame, unseen until the Release store publishes it.
     unsafe {
         core::ptr::write_bytes(va as *mut u8, entry.fill, PAGE_SIZE);
         for nr in 0..VDSO_SYSCALL_ENTRIES {
