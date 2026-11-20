@@ -236,7 +236,7 @@ fn kit_calls_reach_the_kit() {
         let file = module(name);
         let p = payload(&file);
         let adm = azos_azmod::admit(azos_azmod::bound(&p).unwrap().1, isa, az::place::RING3, grant::I2C).unwrap();
-        let at = adm.stub_offset(i) as usize;
+        let at = adm.stub_offset(i).unwrap() as usize;
         let w = stub_word(isa, text, at, r.text.0 + at as u64);
         assert!(w >= r.data.0 && w < r.data.0 + r.data.1, "{name}: the stub's word is in the module's data");
         let held = u64::from_le_bytes(data[(w - r.data.0) as usize..][..8].try_into().unwrap());
@@ -364,6 +364,24 @@ fn newer_kit_minor_is_refused() {
         h.load(&sign(&p, RsigKind::Module, 0), b"INA219.AZ", &EXPORTS).err(),
         Some(Refusal::KitMinor(az::ABI_MINOR + 1, az::ABI_MINOR))
     );
+}
+
+/// A module of this kit minor, loaded by a host whose table has grown a
+/// symbol since (`kit-grown-fixture`), has stubs for its own minor's symbols
+/// only: the text it was bound and signed with. **Canary**
+/// `kit-stubs-all-canary`.
+#[test]
+fn older_minor_keeps_its_text() {
+    let own = az::SYMBOLS;
+    for (name, isa) in ISAS {
+        let file = module(name);
+        let p = payload(&file);
+        let adm = azos_azmod::admit(azos_azmod::bound(&p).unwrap().1, isa, az::place::RING3, grant::I2C).unwrap();
+        assert_eq!((adm.note.kit_minor, adm.stubs()), (az::ABI_MINOR, own), "{name}");
+        assert_eq!(adm.stub_offset(own.len()), None, "{name}: no stub past its minor's");
+        let mut h = host(isa);
+        h.load(&file, b"INA219.AZ", &EXPORTS).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    }
 }
 
 #[test]

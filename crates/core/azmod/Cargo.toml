@@ -43,8 +43,13 @@ placement-ignored-canary = ["host"]
 ring0-bound-base-canary = ["host"]
 # a ring-0 module's text is made executable before it is written;
 ring0-exec-early-canary = ["host"]
-# a ring-0 unload leaves the module's grants bound.
+# a ring-0 unload leaves the module's grants bound;
 ring0-unload-keeps-grant-canary = ["host"]
+# tests/host/azmod-tests only: the kit's table plus one symbol of its next
+# minor, so a module of this minor is loaded by a kit that has grown;
+kit-grown-fixture = ["host"]
+# every module gets stubs for every kit symbol, not those of its own minor.
+kit-stubs-all-canary = ["host"]
 
 [dependencies]
 azos_crypto = { path = "../crypto", default-features = false }

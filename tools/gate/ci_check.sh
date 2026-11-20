@@ -17985,7 +17985,8 @@ fi
 #   newer kit major or minor, a placement the note forbids, a grant the host
 #   lacks), and the module's code run on the host next to the linked-in chip;
 #   the same file through the ring-0 platform (in the kernel's pool, W^X,
-#   direct kit stubs, landing pads, revoke on unload). One canary per
+#   direct kit stubs, landing pads, revoke on unload), the stubs of the
+#   module's own kit minor on a kit grown past it (kit-grown-fixture). One canary per
 #   lifecycle and admission rule and one for the kernel's signature check,
 #   each failing its test alone.
 # * `seccomp-tests (az-modules)`: with Kconfig AZ_MODULES only the module hosts
@@ -18019,6 +18020,8 @@ elif make az MOD=ina219 >/dev/null 2>&1; then
         ring0_text_never_wx
     host_canary_row "az: ring-0 unload keeps grant canary (host)" azmod-tests ring0-unload-keeps-grant-canary \
         ring0_unload_revokes_all
+    host_canary_row "az: kit stubs all canary (host)" azmod-tests kit-stubs-all-canary \
+        older_minor_keeps_its_text
 else
     printf "  %-26s" "azmod-tests..."; bad; echo "      make az MOD=ina219 failed"
 fi

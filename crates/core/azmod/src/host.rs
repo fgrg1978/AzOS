@@ -172,11 +172,12 @@ impl<P: Platform> Host<P> {
             self.unmap(text);
             return Err(Refusal::Map);
         }
-        let mut kit = [0u64; az::SYMBOLS.len()];
-        for (a, s) in kit.iter_mut().zip(az::SYMBOLS) {
+        let syms = adm.stubs();
+        let mut kit = [0u64; crate::admit::TABLE.len()];
+        for (a, s) in kit.iter_mut().zip(syms) {
             *a = self.platform.kit(s.name.as_bytes()).unwrap_or(0);
         }
-        let mut resolve = |n: &[u8]| az::SYMBOLS.iter().position(|s| s.name.as_bytes() == n).map(|i| kit[i]).filter(|&a| a != 0);
+        let mut resolve = |n: &[u8]| syms.iter().position(|s| s.name.as_bytes() == n).map(|i| kit[i]).filter(|&a| a != 0);
         let (isa, ring0, direct) = (self.isa, self.placement == az::place::KERNEL, self.platform.direct());
         let found = match self.platform.regions(text, data) {
             Some((t, d)) => load(&adm, &mut *t, text.0, d, data.0, &mut resolve).and_then(|(l, entry)| {
@@ -194,7 +195,7 @@ impl<P: Platform> Host<P> {
                 }
                 if direct {
                     for (i, &target) in kit.iter().enumerate().filter(|(_, &a)| a != 0) {
-                        let off = adm.stub_offset(i);
+                        let Some(off) = adm.stub_offset(i) else { break };
                         if let Some(code) = stubs::direct(isa, text.0 + off, target) {
                             t[off as usize..(off + stubs::STUB_LEN) as usize].copy_from_slice(&code);
                         }

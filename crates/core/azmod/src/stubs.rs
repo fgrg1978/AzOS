@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kit stubs: one per symbol of the kit's table, at the end of a module's
+//! The kit stubs: one per kit symbol of the module's minor, at the end of its
 //! text, each an indirect jump through its word of the kit table at the end
 //! of the module's data. An import resolves to its stub, so the relocated
 //! text depends on where the module is placed and nothing else: the host

@@ -9,6 +9,41 @@ use crate::binding::Slot;
 use crate::stubs::{self, STUB_LEN, WORD_LEN};
 use crate::Refusal;
 
+/// The kit's import table as this host serves it.
+#[cfg(not(feature = "kit-grown-fixture"))]
+pub(crate) const TABLE: &[az::Symbol] = az::SYMBOLS;
+#[cfg(feature = "kit-grown-fixture")]
+pub(crate) const TABLE: &[az::Symbol] = &{
+    let mut t = [az::Symbol { name: "azk_fixture_next", since: az::ABI_MINOR + 1, needs: 0 }; az::SYMBOLS.len() + 1];
+    let mut i = 0;
+    while i < az::SYMBOLS.len() {
+        t[i] = az::SYMBOLS[i];
+        i += 1;
+    }
+    t
+};
+
+const fn sorted_by_minor(t: &[az::Symbol]) -> bool {
+    let mut i = 1;
+    while i < t.len() {
+        if t[i].since < t[i - 1].since {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+const _: () = assert!(sorted_by_minor(TABLE));
+
+/// The symbols a module gets stubs for: the table up to its note's minor, so
+/// a symbol the kit adds later leaves its text as signed.
+fn stub_symbols(note: &Note) -> &'static [az::Symbol] {
+    if cfg!(feature = "kit-stubs-all-canary") {
+        return TABLE;
+    }
+    &TABLE[..TABLE.iter().take_while(|s| s.since <= note.kit_minor).count()]
+}
+
 /// An object the host may load: the parsed object, what its note says, the
 /// regions it needs (its own and the kit's stubs and table) and where in
 /// them the stubs and the table start.
@@ -17,14 +52,20 @@ pub struct Admitted<'a> {
     pub module: Module<'a>,
     pub note: Note,
     pub layout: Layout,
+    stubs: &'static [az::Symbol],
     stubs_at: u64,
     table_at: u64,
 }
 
 impl Admitted<'_> {
+    /// The kit symbols the module has stubs for, in stub order.
+    pub fn stubs(&self) -> &'static [az::Symbol] {
+        self.stubs
+    }
+
     /// Where in the text the stub of the kit's `i`th symbol is.
-    pub fn stub_offset(&self, i: usize) -> u64 {
-        self.stubs_at + i as u64 * STUB_LEN
+    pub fn stub_offset(&self, i: usize) -> Option<u64> {
+        (i < self.stubs.len()).then(|| self.stubs_at + i as u64 * STUB_LEN)
     }
 }
 
@@ -122,7 +163,8 @@ pub fn admit(payload: &[u8], isa: Isa, placement: u8, held: u32) -> Result<Admit
         return Err(r);
     }
     let own = module.layout().map_err(|_| Refusal::Object)?;
-    let n = az::SYMBOLS.len() as u64;
+    let stubs = stub_symbols(&note);
+    let n = stubs.len() as u64;
     let stubs_at = own.text_size.next_multiple_of(STUB_LEN);
     let table_at = own.data_size.next_multiple_of(WORD_LEN);
     let layout = Layout {
@@ -131,13 +173,13 @@ pub fn admit(payload: &[u8], isa: Isa, placement: u8, held: u32) -> Result<Admit
         data_size: table_at + n * WORD_LEN,
         data_align: own.data_align.max(WORD_LEN),
     };
-    Ok(Admitted { module, note, layout, stubs_at, table_at })
+    Ok(Admitted { module, note, layout, stubs, stubs_at, table_at })
 }
 
 /// Copy and relocate an admitted module into `text` (at `text_base`) and
 /// `data` (at `data_base`): an import resolves to its kit stub, and the
 /// stub's table word holds `kit(name)`, the host's address of that kit
-/// function, asked for every name of the kit's table; an import the host
+/// function, asked for every name the module has a stub for; an import the host
 /// does not serve is refused. Returns the loaded module and the address of
 /// its entry ([`az::ENTRY`]).
 pub fn load<'a>(
@@ -153,7 +195,7 @@ pub fn load<'a>(
     }
     let stub = |i: usize| text_base + adm.stubs_at + i as u64 * STUB_LEN;
     let mut resolve = |name: &[u8]| -> Option<u64> {
-        match az::SYMBOLS.iter().position(|s| s.name.as_bytes() == name) {
+        match adm.stubs.iter().position(|s| s.name.as_bytes() == name) {
             Some(i) => Some(stub(i)),
             None if cfg!(feature = "import-any-canary") => Some(stub(0)),
             None => None,
@@ -165,7 +207,7 @@ pub fn load<'a>(
     if !served {
         return Err(Refusal::UnknownImport);
     }
-    for (i, s) in az::SYMBOLS.iter().enumerate() {
+    for (i, s) in adm.stubs.iter().enumerate() {
         let (at, word) = (adm.stubs_at + i as u64 * STUB_LEN, adm.table_at + i as u64 * WORD_LEN);
         let code = stubs::stub(adm.module.isa(), stub(i), data_base + word).ok_or(Refusal::Window)?;
         text[at as usize..(at + STUB_LEN) as usize].copy_from_slice(&code);

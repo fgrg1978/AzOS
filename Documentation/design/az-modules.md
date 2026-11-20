@@ -88,7 +88,9 @@ does, and the contract lints check both backends.
 - **Import table** (`azos_drvkit::az::SYMBOLS`), versioned `ABI_MAJOR`.
   `ABI_MINOR` (`0.1`), a surface of its own outside the ABI v1 freeze. A
   symbol is only added, with the minor that added it; changing one is a new
-  major.
+  major. A module has stubs for the symbols of its own minor only
+  (`azos_azmod::admit`), so a symbol a later minor adds changes neither its
+  relocated text nor its signed binding.
 
 | Symbol | Signature | Grant |
 |---|---|---|
@@ -242,7 +244,7 @@ anywhere else, or written after its relocation, never runs.
 
 The text depends on its slot alone: an import resolves to a kit stub at the
 end of the module's text (`azos_azmod::stubs`, one 16-byte indirect jump per
-kit symbol: `jmp [rip+d]`, `adrp/ldr/br x16`, `auipc/ld/jr t3`) through a
+kit symbol of the module's minor: `jmp [rip+d]`, `adrp/ldr/br x16`, `auipc/ld/jr t3`) through a
 word of a table at the end of its data, which the host fills with its kit
 functions' addresses. A host rebuild does not invalidate a module. The
 signing tool computes the digests with the code a host loads with
@@ -382,7 +384,10 @@ module; a good replace swaps slots; the automatic choice; and the module's
 code run on the host against a fake chip next to the linked chip logic (the
 same records and the same register writes). Canaries:
 `unload-keeps-data-canary`, `replace-unloads-first-canary`,
-`import-any-canary`, `kit-major-ignored-canary`. `tests/host/seccomp-tests`
+`import-any-canary`, `kit-major-ignored-canary`. The kit minor:
+`older_minor_keeps_its_text` (the suite's host table has one
+symbol of the next minor, `azos_azmod/kit-grown-fixture`; canary
+`kit-stubs-all-canary`). `tests/host/seccomp-tests`
 with and without `az-modules`. QEMU (`tools/gate/ci_check.sh`, `drvaz_row`):
 the INA219 served from the module, and a tampered module refused.
 

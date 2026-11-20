@@ -135,10 +135,12 @@ fn host(isa: Isa, kit_base: u64) -> Host<Ring0<FakeKernel>> {
     Host::new(Ring0::new(FakeKernel::new(kit_base)), isa, az::place::KERNEL, grant::I2C, WINDOW.0, WINDOW.1, WINDOW.2)
 }
 
-/// The offset of the first kit stub in `isa`'s module text.
-fn stubs_at(isa: Isa, file: &[u8]) -> u64 {
+/// The offset of the first kit stub in `isa`'s module text, and how many
+/// stubs it has.
+fn stubs_at(isa: Isa, file: &[u8]) -> (u64, usize) {
     let p = payload(file);
-    azos_azmod::admit(azos_azmod::bound(&p).unwrap().1, isa, az::place::KERNEL, grant::I2C).unwrap().stub_offset(0)
+    let adm = azos_azmod::admit(azos_azmod::bound(&p).unwrap().1, isa, az::place::KERNEL, grant::I2C).unwrap();
+    (adm.stub_offset(0).unwrap(), adm.stubs().len())
 }
 
 fn word(b: &[u8], at: usize) -> u32 {
@@ -188,7 +190,7 @@ fn ring0_runs_in_its_pool() {
         let mut ring3 = super::host(isa);
         let r3 = *ring3.load(&file, b"INA219.AZ", &EXPORTS).unwrap();
         assert_eq!(r.data.0 - r.text.0, r3.data.0 - r3.text.0, "{name}: text and data as far apart as bound");
-        let n = stubs_at(isa, &file) as usize;
+        let n = stubs_at(isa, &file).0 as usize;
         let t3 = &ring3.platform.maps.iter().find(|m| m.0 == r3.text.0).unwrap().1;
         assert_eq!(&h.platform.kernel.bytes(r.text.0, r.text.1)[..n], &t3[..n], "{name}: the bound text");
         assert_eq!(h.platform.kernel.entered, 1);
@@ -205,9 +207,9 @@ fn ring0_kit_calls_are_direct() {
             let file = module(name);
             let mut h = host(isa, kit);
             let r = *h.load(&file, b"INA219.AZ", &EXPORTS).unwrap();
-            let at = stubs_at(isa, &file);
+            let (at, n) = stubs_at(isa, &file);
             let text = h.platform.kernel.bytes(r.text.0, r.text.1).to_vec();
-            for i in 0..az::SYMBOLS.len() {
+            for i in 0..n {
                 let off = (at + i as u64 * 16) as usize;
                 let s = &text[off..off + 16];
                 if isa == Isa::Riscv64 && kit == KIT_FAR {
@@ -322,3 +324,4 @@ fn ring0_needs_landing_pads() {
         assert!(!h.platform.kernel.any_exec(), "{name}: nothing executable");
     }
 }
+

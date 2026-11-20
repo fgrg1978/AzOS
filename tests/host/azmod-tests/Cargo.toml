@@ -9,7 +9,9 @@ description = "Host-side tests for native driver modules (crates/core/azmod): th
 # Run with:  make az MOD=ina219 && cd tests/host/azmod-tests && cargo test --release
 
 [dependencies]
-azos_azmod = { path = "../../../crates/core/azmod" }
+# A host whose kit table has one symbol of the next minor, so the INA219.AZ of
+# this minor is loaded by a kit that has grown (older_minor_keeps_its_text).
+azos_azmod = { path = "../../../crates/core/azmod", features = ["kit-grown-fixture"] }
 azos_crypto = { path = "../../../crates/core/crypto" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_drvkit = { path = "../../../crates/drivers/kit" }
@@ -32,6 +34,7 @@ placement-ignored-canary = ["azos_azmod/placement-ignored-canary"]          # ri
 ring0-bound-base-canary = ["azos_azmod/ring0-bound-base-canary"]            # ring0_runs_in_its_pool
 ring0-exec-early-canary = ["azos_azmod/ring0-exec-early-canary"]            # ring0_text_never_wx
 ring0-unload-keeps-grant-canary = ["azos_azmod/ring0-unload-keeps-grant-canary"]  # ring0_unload_revokes_all
+kit-stubs-all-canary = ["azos_azmod/kit-stubs-all-canary"]                  # older_minor_keeps_its_text
 
 [profile.release]
 overflow-checks = true
