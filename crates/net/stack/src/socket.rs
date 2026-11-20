@@ -116,7 +116,8 @@ struct Socket {
     /// Created over IPv6: a stream socket that listens for, accepts and
     /// connects over IPv6 only. `local.port` holds its bound port.
     v6:     bool,
-    /// TID that created this socket, or [`SOCK_OWNER_KERNEL`].
+    /// TID that owns this socket (its creator, or the receiver of a moved
+    /// handle, [`socket_move_owner`]), or [`SOCK_OWNER_KERNEL`].
     ///
     /// **WHY this field exists and what reads it:** `SOCKS` is one flat
     /// 16-entry array and the fd *is* the index into it, chosen by
@@ -126,10 +127,10 @@ struct Socket {
     /// tear down its connection — the OTA channel and the companion link
     /// included. Sixteen guesses covered the whole table.
     ///
-    /// The stamp is taken at **create/accept** time, not read from the
-    /// scheduler at use time: kernel-side poll paths and worker threads run
-    /// with `user_pt == 0`, where a "who is running now" check silently
-    /// enforces nothing.
+    /// The stamp is taken at **create/accept** time and moved with a
+    /// capability move, not read from the scheduler at use time: kernel-side
+    /// poll paths and worker threads run with `user_pt == 0`, where a "who is
+    /// running now" check silently enforces nothing.
     ///
     /// The check itself lives in `crates/core/syscall` (`socket_access_ok` in
     /// `handlers.rs`), which is where the TID comes from — `crates/net/stack` is

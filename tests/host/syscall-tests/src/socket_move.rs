@@ -116,6 +116,25 @@ fn moved_socket_leaves_its_sender() {
     assert_eq!(azos_net::socket_owner(fd), Some(B), "the sender closed the receiver's socket");
 }
 
+/// A call that goes nowhere gives a moved socket back (`undo_move_caps`):
+/// the stamp returns to the sender with the handle, and the sender's close
+/// frees the socket.
+#[test]
+fn undone_move_returns_the_socket() {
+    let _g = serial();
+    let _s = scene();
+    let (raw, fd) = socket_of(A);
+    let x = [CapXfer::new(CapHandle::from_raw(raw), false)];
+    let got = send(A, B, raw, false).expect("move");
+    assert_eq!(cap_store::undo_move_caps(A, B, &x, &[CapHandle::from_raw(got)]), 0, "the sender lost it");
+    assert_eq!(azos_net::socket_owner(fd), Some(A), "the stamp did not come back");
+    let back = azos_caps::cap_store::with_table(A, |t| t.lookup(azos_abi::cap::ty::SOCKET, fd as u32)).flatten();
+    let back = back.expect("no handle came back").as_raw();
+    as_task(A);
+    assert_eq!(super::sys_close_typed(u64::from(back)), 0);
+    assert_eq!(azos_net::socket_owner(fd), None, "the sender's close left the socket open");
+}
+
 /// A handle naming a socket its sender does not own (the index was taken
 /// again) moves the handle and nothing else.
 #[test]
