@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What a root derives: `HKDF-SHA256(salt, ikm = root, info)`, 32 bytes, from
-//! the request the kernel built, over the kernel's own `azos_crypto`; pure, so
-//! the host suite (`tests/host/hv-tests`) runs this file as it is.
+//! `HKDF-SHA256(salt, ikm = root, info)` → 32 bytes, over `azos_crypto`.
 //! Canary `hyp-kdf-salt-canary`: the salt is left out.
 
 use azos_crypto::hkdf::hkdf;

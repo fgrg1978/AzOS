@@ -1,21 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Guest-physical mapping over the frames of a MemObj.
+//! Guest-physical mapping of a memory object's frames into stage-2.
 //!
-//! A guest's RAM is MemObjs the VM's monitor (`VMMD.ELF`) creates, charged to
-//! the monitor's own Domain: its row's `mem_pages` bounds them (the boot
-//! refuses a guest the row cannot hold, `azos_topology::builder::vmmd_pages`),
-//! and so does the memory-object table ([`crate::admit::HostFacts::max_guest_mib`]).
-//! The kernel pins each one and keeps a reference until `destroy`. This module
-//! maps their frames into the guest's stage-2 tables through [`Hypervisor`],
-//! the same on the three ISAs.
-//! It knows nothing of MemObj itself: the kernel gives it a [`FrameSource`]
-//! (frame `i` of the object is at host-physical address `a`), so the whole
-//! thing runs under the host tests against a fake source.
-//!
-//! A kernel frame is one translation granule (`PAGE_SIZE`: 4 KiB, or 16/64 KiB
-//! on aarch64); stage-2 maps in 4 KiB pages whatever the granule, so a frame
-//! becomes `frame_bytes / 4096` consecutive guest pages.
+//! The kernel passes a [`FrameSource`] (frame `i` at host-physical `a`) and
+//! pins the object until `destroy`. A kernel frame is one translation granule;
+//! stage-2 maps 4 KiB pages, so one frame is `frame_bytes / 4096` guest pages.
 
 use azos_arch_api::{Hypervisor, Stage2Root, StageError, StagePerms, StageTableMem, STAGE_PAGE};
 
@@ -29,9 +18,9 @@ pub trait FrameSource {
     fn frame_bytes(&self) -> u64;
 }
 
-/// Why a mapping stopped. Whatever the call had mapped before the error is
-/// unmapped again, so a refused `map_frames` leaves the tables as they were
-/// (but for interior table pages, which [`Hypervisor::stage2_destroy`] frees).
+/// Why a mapping stopped. Pages mapped before the error are unmapped again,
+/// so a refused `map_frames` leaves the leaf entries as they were. Interior
+/// table pages stay until [`Hypervisor::stage2_destroy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapFailure {
     pub err: StageError,
@@ -39,8 +28,8 @@ pub struct MapFailure {
     pub at: u64,
 }
 
-/// Map every frame of `src` to consecutive guest-physical addresses from
-/// `gpa`, with `perms`. Returns the bytes mapped.
+/// Map every frame of `src` at consecutive guest-physical addresses from `gpa`.
+/// Returns the bytes mapped.
 pub fn map_frames(
     hv: &dyn Hypervisor,
     s2: &Stage2Root,
@@ -94,9 +83,9 @@ fn rollback(hv: &dyn Hypervisor, s2: &Stage2Root, mem: &mut dyn StageTableMem, f
     }
 }
 
-/// Unmap `bytes` of guest-physical memory from `gpa`; the number of pages
-/// that were mapped (a hole is skipped, not an error: a range may be mapped
-/// in pieces). The caller flushes the guest TLB before reusing the frames.
+/// Unmap `bytes` from `gpa`. Returns how many pages were mapped. A hole is
+/// skipped: a range may have been mapped in pieces. The caller flushes the
+/// guest TLB before reusing the frames.
 pub fn unmap_range(
     hv: &dyn Hypervisor,
     s2: &Stage2Root,

@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The Vm object and the table of them.
+//! A [`Vm`] and the table of them.
 //!
-//! A [`Vm`] is born *Admitted* from a topology `[guest.NAME]` row
-//! ([`VmTable::install`]) and holds nothing: no memory, no tables. Its stage-2
-//! root arrives with [`Vm::created`] (the VM interface's `create`); the RAM
-//! (MemObjs the VM's monitor made, [`VmTable::check_ram`] / [`VmTable::ram_added`]),
-//! the trap page and the NIC ring are attached to it afterwards, and a vCPU
-//! may be [`VmTable::start`]ed once RAM and trap page are there. Everything is
-//! given back by [`VmTable::destroyed`], which also puts the VM's vCPUs back
-//! as admission made them and is refused while one runs. The table is plain
-//! data: the kernel keeps it behind its own lock, so the core never decides
-//! how it is shared.
+//! Installed *Admitted*, holding nothing. [`Vm::created`] brings the stage-2
+//! root; RAM, the trap page, and the NIC ring attach after that.
+//! [`VmTable::start`] needs RAM and the trap page. [`VmTable::destroyed`]
+//! restores the vCPUs admission made, and is refused while one runs. The
+//! kernel locks the table.
 
 use azos_arch_api::{HvKind, Stage2Root, STAGE_PAGE};
 use azos_topology::{Envelope, GuestSpec, GUEST_DEVICES, MAX_GUESTS};
@@ -34,9 +29,8 @@ pub const fn vm_badge(index: u8) -> u32 {
     index as u32 + 1
 }
 
-/// Where a guest's RAM starts by default: the address the platform's own
-/// machine model puts it at, so a guest kernel built for that machine finds
-/// its memory (RISC-V `virt` and ARM `virt` map RAM there; a PC has it at 0).
+/// Guest RAM base the platform model uses, so a kernel built for that machine
+/// finds its memory. RISC-V and ARM `virt` map it here; a PC has it at 0.
 pub const fn default_ram_base(kind: HvKind) -> u64 {
     match kind {
         HvKind::RiscvH => 0x8000_0000,
@@ -45,8 +39,8 @@ pub const fn default_ram_base(kind: HvKind) -> u64 {
     }
 }
 
-/// Where a VM is in its life. Whether its vCPUs run is each [`Vcpu`]'s own
-/// [`RunState`]: the VM is *Created* from its tables until it is destroyed.
+/// Where a VM is in its life. Whether its vCPUs run is each [`Vcpu`]'s
+/// [`RunState`]. *Created* lasts from the tables until destroy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum VmState {
@@ -87,7 +81,6 @@ impl Window {
     }
 }
 
-/// Why a window was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowError {
     /// Empty, or past the address space.
@@ -111,7 +104,6 @@ pub struct RamSeg {
     pub bytes: u64,
 }
 
-/// Why a range was refused as RAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RamError {
     NoSuchVm,
@@ -127,7 +119,6 @@ pub enum RamError {
     Overlap,
 }
 
-/// Why a vCPU was not started or stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartError {
     NoSuchVcpu,
@@ -141,16 +132,13 @@ pub enum StartError {
     Running,
     /// Not running (to stop).
     NotRunning,
-    /// Every hart the vCPU may use holds a deadline reservation, or is
-    /// offline.
+    /// Every hart the vCPU may use is real-time or offline.
     NoHart,
 }
 
-/// One virtual machine.
 #[derive(Clone, Copy, Debug)]
 pub struct Vm {
-    /// The `[guest.NAME]` row's position in the topology: the badge of the
-    /// VM's endpoint is `index + 1`.
+    /// Topology row. The endpoint badge is `index + 1`.
     pub index: u8,
     pub state: VmState,
     /// The stage-2 TLB tag: `index + 1`, so 0 stays the host's.
@@ -163,8 +151,7 @@ pub struct Vm {
     pub ram_base: u64,
     /// Bytes of RAM attached so far (`<= ram_bytes`).
     pub ram_attached: u64,
-    /// The trap page and the event port are attached: MMIO exits have
-    /// somewhere to go.
+    /// The trap page and the event port are attached.
     pub traps: bool,
     /// The NIC ring is attached (the egress check passed).
     pub nic: bool,
@@ -175,12 +162,10 @@ pub struct Vm {
     /// The first vCPU of the VM in the pool, and how many.
     pub first_vcpu: u8,
     pub vcpus: u8,
-    /// The device windows the owner declared. Recorded for the exit path
-    /// (the guest-boot step), which looks an access up in them.
+    /// Device windows the exit path looks an access up in.
     windows: [Option<Window>; MAX_WINDOWS],
-    /// Host ticks the guest's clock lags the host's: the time the VM spent
-    /// held, every vCPU of it, since it was created. The guest's time is the
-    /// host's less this, on every vCPU (see [`VmTable::freeze`]).
+    /// Host ticks the guest clock lags: time every vCPU was held together
+    /// since create. Guest time is host time less this ([`VmTable::freeze`]).
     lost: u64,
     /// While every running vCPU is held: the host tick the hold began at.
     hold_since: Option<u64>,
@@ -210,12 +195,10 @@ impl Vm {
         }
     }
 
-    /// Backends the guest is given.
     pub fn devices_len(&self) -> usize {
         self.devices_len as usize
     }
 
-    /// Guest RAM in bytes.
     pub fn ram_bytes(&self) -> u64 {
         (self.mem_mib as u64) << 20
     }
@@ -229,15 +212,13 @@ impl Vm {
         }
     }
 
-    /// RAM and tables now exist.
     pub fn created(&mut self, s2: Stage2Root) -> Result<(), BadState> {
         self.move_to(self.state == VmState::Admitted, VmState::Created)?;
         self.stage2 = Some(s2);
         Ok(())
     }
 
-    /// Everything is given back: the VM is *Admitted* again and may be
-    /// recreated. The caller has freed the tables and the RAM.
+    /// Tables and RAM are the caller's again. The VM is *Admitted* and may be recreated.
     fn destroyed(&mut self) -> Result<(), BadState> {
         self.move_to(self.state == VmState::Created, VmState::Admitted)?;
         self.stage2 = None;
@@ -250,7 +231,6 @@ impl Vm {
         Ok(())
     }
 
-    /// The backend at device `index` of the row.
     pub fn backend(&self, index: u8) -> Option<Backend> {
         if index as usize >= self.devices_len as usize {
             return None;
@@ -258,17 +238,14 @@ impl Vm {
         backend::kind_at(self.kinds, index as usize)
     }
 
-    /// The device windows registered so far.
     pub fn windows(&self) -> [Option<Window>; MAX_WINDOWS] {
         self.windows
     }
 
-    /// The window of `space` that holds `addr`.
     pub fn window_at(&self, space: Space, addr: u64) -> Option<Window> {
         self.windows.iter().flatten().copied().find(|w| w.space == space && addr >= w.base && addr < w.end())
     }
 
-    /// Give backend `device` the range `[base, base + len)` of `space`.
     pub fn add_window(&mut self, space: Space, base: u64, len: u64, device: u8) -> Result<(), WindowError> {
         let end = base.checked_add(len).filter(|_| len != 0).ok_or(WindowError::BadRange)?;
         if device as usize >= self.devices_len as usize {
@@ -290,7 +267,6 @@ impl Vm {
     }
 }
 
-/// The VMs and the vCPU pool.
 pub struct VmTable {
     vms: [Option<Vm>; MAX_VMS],
     vcpus: [Vcpu; MAX_VCPUS],
@@ -304,9 +280,8 @@ impl VmTable {
         VmTable { vms: [None; MAX_VMS], vcpus: [Vcpu::EMPTY; MAX_VCPUS], vcpus_used: 0, mailbox: Mailbox::new() }
     }
 
-    /// Admit the rows `plan` accepted: a [`Vm`] per row, with its vCPUs taken
-    /// from the pool. The pool is sized by the plan's own check, so a plan
-    /// that came from [`crate::admit::admit`] always fits.
+    /// A [`Vm`] per admitted row, vCPUs taken from the pool. A plan from
+    /// [`crate::admit::admit`] fits.
     pub fn install(&mut self, rows: &[GuestSpec<'_>], plan: &Admitted, kind: HvKind) -> Result<(), InstallError> {
         if self.vms.iter().any(|v| v.is_some()) {
             return Err(InstallError::AlreadyInstalled);
@@ -328,7 +303,6 @@ impl VmTable {
         Ok(())
     }
 
-    /// VM `index`.
     pub fn vm(&self, index: usize) -> Option<&Vm> {
         self.vms.get(index)?.as_ref()
     }
@@ -337,7 +311,6 @@ impl VmTable {
         self.vms.get_mut(index)?.as_mut()
     }
 
-    /// Number of VMs.
     pub fn len(&self) -> usize {
         self.vms.iter().flatten().count()
     }
@@ -346,7 +319,6 @@ impl VmTable {
         self.len() == 0
     }
 
-    /// vCPU `n` of VM `vm`.
     pub fn vcpu(&self, vm: usize, n: usize) -> Option<&Vcpu> {
         let v = self.vm(vm)?;
         (n < v.vcpus as usize).then(|| &self.vcpus[v.first_vcpu as usize + n])
@@ -358,7 +330,6 @@ impl VmTable {
         Some(&mut self.vcpus[at])
     }
 
-    /// Is any vCPU of VM `vm` running?
     pub fn any_running(&self, vm: usize) -> bool {
         self.vm(vm).is_some_and(|v| {
             self.vcpus[v.first_vcpu as usize..v.first_vcpu as usize + v.vcpus as usize]
@@ -367,8 +338,8 @@ impl VmTable {
         })
     }
 
-    /// Give backend `device` of VM `vm` a window ([`Vm::add_window`]). Refused
-    /// while a vCPU runs: the run loop works on the windows it started with.
+    /// Give backend `device` of VM `vm` a window. Refused while a vCPU runs:
+    /// the loop keeps the windows it started with.
     pub fn add_window(&mut self, vm: usize, space: Space, base: u64, len: u64, device: u8) -> Result<(), WindowError> {
         if self.any_running(vm) {
             return Err(WindowError::Running);
@@ -376,12 +347,10 @@ impl VmTable {
         self.vm_mut(vm).ok_or(WindowError::NoSuchDevice)?.add_window(space, base, len, device)
     }
 
-    /// May a range of `bytes` at guest-physical `gpa` become RAM of VM `vm`,
-    /// given the ranges already attached (`segs`)? The VM is created, no vCPU
-    /// runs, the range is whole 4 KiB pages inside the VM's RAM window
-    /// (`ram_base`, `mem_mib`) and overlaps none of `segs`. Checks only: the
-    /// caller maps the frames, then records them with [`VmTable::ram_added`],
-    /// in the one hold of the lock.
+    /// Whether `[gpa, gpa + bytes)` may become RAM of VM `vm` given `segs`.
+    /// Created, no vCPU running, whole 4 KiB pages inside the RAM window, no
+    /// overlap. Checks only: the caller maps, then [`VmTable::ram_added`],
+    /// under one lock hold.
     pub fn check_ram(&self, vm: usize, segs: &[RamSeg], gpa: u64, bytes: u64) -> Result<(), RamError> {
         let v = self.vm(vm).ok_or(RamError::NoSuchVm)?;
         if v.state != VmState::Created {
@@ -403,7 +372,6 @@ impl VmTable {
         Ok(())
     }
 
-    /// `bytes` more of VM `vm`'s RAM are attached.
     pub fn ram_added(&mut self, vm: usize, bytes: u64) {
         if let Some(v) = self.vm_mut(vm) {
             v.ram_attached += bytes;
@@ -421,13 +389,12 @@ impl VmTable {
         Ok(())
     }
 
-    /// Would a guest of VM `vm` be allowed the effects of `reach`?
     pub fn egress_allowed(&self, vm: usize, reach: Reach) -> bool {
         self.vm(vm).is_some_and(|v| backend::allows(v.envelope, reach))
     }
 
-    /// The NIC ring of VM `vm` is attached. The caller has asked
-    /// [`VmTable::egress_allowed`] for [`Reach::Net`] first. Once.
+    /// The NIC ring is attached. The caller has checked [`Reach::Net`] with
+    /// [`VmTable::egress_allowed`]. Once.
     pub fn nic_attached(&mut self, vm: usize) -> Result<(), BadState> {
         let v = self.vm_mut(vm).ok_or(BadState { from: VmState::Admitted })?;
         if v.state != VmState::Created || v.nic {
@@ -437,13 +404,11 @@ impl VmTable {
         Ok(())
     }
 
-    /// Start vCPU `k` of VM `vm`: the hart its thread is created on. The VM is
-    /// created with all its RAM and the trap page attached, the vCPU not
-    /// running, and a hart is left for it that holds no deadline reservation
-    /// ([`pick_hart`]); `can_enter` is whether the ISA runs a guest at all.
-    /// The vCPU is then *Running*: the caller creates the thread, and if it
-    /// cannot, calls [`VmTable::ended`]. `now` is the host's clock: a vCPU
-    /// that runs ends a hold the others were in ([`VmTable::freeze`]).
+    /// Hart to create vCPU `k`'s thread on. Needs a created VM, all RAM, the
+    /// trap page, and a non-real-time hart ([`pick_hart`]). `can_enter` is
+    /// whether the ISA can run a guest. The vCPU is then *Running*; if the
+    /// thread cannot be created, call [`VmTable::ended`]. `now` ends a hold
+    /// the others were in.
     pub fn start(&mut self, vm: usize, k: usize, can_enter: bool, online: u64, rt: u64, now: u64) -> Result<u8, StartError> {
         let v = *self.vm(vm).ok_or(StartError::NoSuchVcpu)?;
         let c = self.vcpu(vm, k).ok_or(StartError::NoSuchVcpu)?;
@@ -463,24 +428,19 @@ impl VmTable {
         self.vcpu_mut(vm, k).ok_or(StartError::NoSuchVcpu)?.set_running();
         self.settle(vm, now);
         if cfg!(feature = "canary-clock-per-vcpu") {
-            // Canary: a vCPU that starts begins a clock of its own.
+            // canary: a vCPU that starts begins a clock of its own.
             self.vm_mut(vm).ok_or(StartError::NoSuchVcpu)?.lost = 0;
         }
         Ok(hart)
     }
 
-    /// vCPU `k` of VM `vm` holds the guest, at host tick `now`.
+    /// vCPU `k` holds the guest at host tick `now`.
     ///
-    /// **The VM has one clock.** The guest's time is the host's less the time
-    /// the VM was held ([`VmTable::lost`]), the same on every vCPU, so a vCPU that
-    /// starts later (a guest's `hart_start`, `CPU_ON`, an AP's SIPI, or a
-    /// restart after a stop) finds the clock the running ones read. It is held
-    /// while *every running* vCPU holds the guest: the interval opens when the
-    /// last one freezes and closes at the first change after it (a vCPU
-    /// thaws, ends, or starts), so nothing reads the clock inside it and it
-    /// never steps back. One vCPU held while another runs does not stop the
-    /// clock: the one that runs reads it, and the held one finds it later when
-    /// it thaws, as a vCPU the host did not schedule would.
+    /// The VM has one clock: guest time is host time less [`VmTable::lost`],
+    /// the same on every vCPU, so one started later reads what the others read.
+    /// The hold runs only while every running vCPU is frozen, from the last
+    /// freeze to the next thaw, end, or start, so the clock never steps back.
+    /// One vCPU held while another runs does not stop it.
     pub fn freeze(&mut self, vm: usize, k: usize, now: u64) {
         if let Some(c) = self.vcpu_mut(vm, k) {
             c.freeze();
@@ -488,7 +448,6 @@ impl VmTable {
         self.settle(vm, now);
     }
 
-    /// vCPU `k` of VM `vm` leaves the hold, at host tick `now` ([`VmTable::freeze`]).
     pub fn thaw(&mut self, vm: usize, k: usize, now: u64) {
         if let Some(c) = self.vcpu_mut(vm, k) {
             c.thaw();
@@ -496,14 +455,12 @@ impl VmTable {
         self.settle(vm, now);
     }
 
-    /// Host ticks the guest's clock of VM `vm` lags the host's: what the
-    /// intervals closed so far took ([`VmTable::freeze`]).
+    /// Host ticks VM `vm`'s guest clock lags, from holds closed so far.
     pub fn lost(&self, vm: usize) -> u64 {
         self.vm(vm).map_or(0, |v| v.lost)
     }
 
-    /// Open or close the VM's hold after a change of which vCPUs run or are
-    /// held.
+    /// Open or close the hold after a change in who runs or is held.
     fn settle(&mut self, vm: usize, now: u64) {
         let Some(v) = self.vm(vm).copied() else { return };
         let (first, n) = (v.first_vcpu as usize, v.vcpus as usize);
@@ -535,8 +492,8 @@ impl VmTable {
         Ok(())
     }
 
-    /// The thread of vCPU `k` ended: `fault` is the exit it could not serve,
-    /// `None` for a stop. `now` is the host's clock ([`VmTable::freeze`]).
+    /// vCPU `k`'s thread ended. `fault` is the exit it could not serve, `None`
+    /// for a stop. `now` closes a hold.
     pub fn ended(&mut self, vm: usize, k: usize, fault: Option<u64>, now: u64) {
         if let Some(c) = self.vcpu_mut(vm, k) {
             c.set_ended(fault);
@@ -547,7 +504,6 @@ impl VmTable {
         }
     }
 
-    /// The sequence number of the next trap of vCPU `k` of VM `vm`.
     pub fn next_seq(&mut self, vm: usize, k: usize) -> u32 {
         match self.vm(vm).filter(|v| k < v.vcpus as usize).map(|v| v.first_vcpu as usize) {
             Some(base) => self.mailbox.next_seq(base, k as u8),
@@ -555,7 +511,6 @@ impl VmTable {
         }
     }
 
-    /// vCPU `k` of VM `vm` has posted trap `seq` and now waits for its answer.
     pub fn expect(&mut self, vm: usize, k: usize, seq: u32) {
         if let Some(at) = self.vm(vm).filter(|v| k < v.vcpus as usize).map(|v| v.first_vcpu as usize + k) {
             self.mailbox.expect(at, seq);
@@ -569,7 +524,6 @@ impl VmTable {
         }
     }
 
-    /// The answer waiting for vCPU `k` of VM `vm`, if it is here.
     pub fn answer(&mut self, vm: usize, k: usize) -> Option<crate::trapwire::Completion> {
         let at = self.vm(vm).filter(|v| k < v.vcpus as usize).map(|v| v.first_vcpu as usize + k)?;
         self.mailbox.take(at)
@@ -581,10 +535,8 @@ impl VmTable {
         self.vcpu_mut(vm, k).map_or(0, |c| c.take_irqs())
     }
 
-    /// The VM's RAM and tables are back: it is *Admitted* again and each of
-    /// its vCPUs is as admission made it (no interrupt left pending, the
-    /// affinity the topology gave). A VM recreated afterwards starts clean.
-    /// Refused while a vCPU runs.
+    /// RAM and tables are back. The VM is *Admitted* and each vCPU is as
+    /// admission made it. Refused while a vCPU runs.
     pub fn destroyed(&mut self, vm: usize) -> Result<(), BadState> {
         if self.any_running(vm) {
             return Err(BadState { from: VmState::Created });
@@ -600,9 +552,7 @@ impl VmTable {
         Ok(())
     }
 
-    /// Raise virtual interrupt line `irq` of vCPU `k` of VM `vm`. Refused
-    /// unless the VM has been created: an admitted VM has no stage-2 tables
-    /// and no RAM for the line to be taken in.
+    /// Raise line `irq` on vCPU `k`. Refused until the VM is created.
     pub fn inject(&mut self, vm: usize, k: usize, irq: u32) -> Result<(), InjectError> {
         match self.vm(vm).map(|v| v.state) {
             None => return Err(InjectError::NoSuchVcpu),
@@ -612,7 +562,6 @@ impl VmTable {
         self.vcpu_mut(vm, k).ok_or(InjectError::NoSuchVcpu)?.inject(irq).map_err(|BadIrq| InjectError::BadIrq)
     }
 
-    /// vCPUs taken from the pool.
     pub fn vcpus_used(&self) -> usize {
         self.vcpus_used
     }
@@ -626,7 +575,6 @@ fn nth_set_bit(mut mask: u64, n: u32) -> u64 {
     mask & mask.wrapping_neg()
 }
 
-/// Why a plan could not be installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallError {
     /// The table already holds VMs (the boot installs once).
@@ -634,7 +582,6 @@ pub enum InstallError {
     NoRoom,
 }
 
-/// Why an interrupt was not raised.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InjectError {
     NoSuchVcpu,

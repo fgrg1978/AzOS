@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The pin: once a PE is pinned, the kernel cannot write `SCTLR_EL1`,
-//! `TCR_EL1` or `TTBR1_EL1` on it, so it cannot turn its MMU off or aim it at
-//! tables the monitor never saw. With FEAT_FGT only those three trap
-//! (`HFGWTR_EL2`) and a context switch's `TTBR0_EL1` write costs nothing. With
-//! none, `HCR_EL2.TVM` traps every virtual-memory register write: the vector
-//! carries out `TTBR0_EL1` itself (`entry.rs`) and `trap` the rest.
+//! The pin. Once a PE is pinned it cannot write `SCTLR_EL1`, `TCR_EL1`, or
+//! `TTBR1_EL1`, so it cannot turn its MMU off or aim it at tables the monitor
+//! never saw. With FEAT_FGT only those three trap (`HFGWTR_EL2`). Without it,
+//! `HCR_EL2.TVM` traps every virtual-memory write: the vector carries out
+//! `TTBR0_EL1` (`entry.rs`) and [`trap`] the rest.
 //!
-//! Arming is per PE and by call, not at the lock: a PE writes these registers
-//! while it comes up, and a secondary does so after the lock. Canary
-//! `hyp-pin-off-canary`: the call succeeds and arms nothing.
+//! Armed per PE, by call, not at the lock: a PE writes these while it comes
+//! up, and a secondary does so after the lock. Canary `hyp-pin-off-canary`:
+//! the call succeeds and arms nothing.
 
 use super::ptcheck::{affinity, extensions, has_hcrx, write_allowed, Extensions, Locked, PinTable, Vm};
 use super::sysreg::*;
@@ -45,8 +44,8 @@ pub unsafe fn id_mmfr1_mmfr3() -> (u64, u64) {
     (a, b)
 }
 
-/// Per PE, before EL1 runs: no fine-grained trap armed (`fgt_open`). Registers
-/// named by encoding: `HFGRTR`, `HFGWTR`, `HFGITR`, `HDFGRTR`, `HDFGWTR`.
+/// Per PE, before EL1: install [`fgt_open`] (no fine-grained trap of what the
+/// kernel uses). Encodings: `HFGRTR`, `HFGWTR`, `HFGITR`, `HDFGRTR`, `HDFGWTR`.
 pub fn init_pe() {
     hold_translation_extensions();
     if !has_fgt(mmfr0()) {
@@ -76,13 +75,11 @@ pub fn init_pe() {
     }
 }
 
-/// `HCRX_EL2` is UNKNOWN out of reset, so a core that has it gets 0 (no EL1
-/// access to its registers trapped by a stray bit, none of its features on).
-/// `TCR2_EL1` and `PIR_EL1` change what a checked descriptor means (the indirect
-/// permissions), and the monitor checks the direct bits: where the CPU has them
-/// the monitor zeroes `TCR2_EL1` (indirection off) and the cleared `HCRX_EL2`
-/// enables make any EL1 access to them trap and be recorded as unexpected,
-/// never carried out. Without `HCRX_EL2` to trap them the pool lock is refused.
+/// `HCRX_EL2` is UNKNOWN out of reset, so a core that has it gets 0. `TCR2_EL1`
+/// and `PIR_EL1` change what a checked descriptor means; the monitor checks the
+/// direct bits, so it zeroes `TCR2_EL1` and leaves `HCRX_EL2` trapping EL1
+/// accesses to them (recorded, never carried out). No `HCRX_EL2` refuses the
+/// pool lock.
 fn hold_translation_extensions() {
     // SAFETY: ID registers.
     let (mmfr1, mmfr3) = unsafe { id_mmfr1_mmfr3() };
@@ -101,7 +98,7 @@ pub fn this_pe_pinned() -> bool {
     PINNED.contains(affinity(mpidr()))
 }
 
-/// This PE is going off or down: it enters again through the monitor and pins again.
+/// This PE is going off or down. It enters through the monitor again and pins again.
 pub fn unpin_this_pe() {
     PINNED.remove(affinity(mpidr()));
 }
@@ -114,8 +111,8 @@ pub fn walk_regs() -> Locked {
     Locked { ttbr1, tcr, sctlr }
 }
 
-/// Trap this PE's EL1 writes to `fgt_bits` of `HFGWTR_EL2` (FEAT_FGT), or, without
-/// it, to every virtual-memory register (`HCR_EL2.TVM`).
+/// Trap this PE's EL1 writes: `fgt_bits` of `HFGWTR_EL2`, or, without FEAT_FGT,
+/// every virtual-memory register (`HCR_EL2.TVM`).
 fn arm(fgt: bool, fgt_bits: u64) {
     // SAFETY: EL2 registers of this PE only.
     unsafe {
@@ -139,16 +136,15 @@ fn arm(fgt: bool, fgt_bits: u64) {
     }
 }
 
-/// A core entering EL1 after the pool lock: its `TTBR1_EL1` and `TCR_EL1` writes
-/// trap from the first instruction (`SCTLR_EL1` stays free until it pins).
+/// After the pool lock, trap `TTBR1_EL1` and `TCR_EL1` writes from the first
+/// EL1 instruction. `SCTLR_EL1` stays free until [`pin`].
 pub fn arm_entry() {
     arm(has_fgt(mmfr0()), HFGWTR_TCR_EL1 | HFGWTR_TTBR1_EL1);
 }
 
-/// `pin()`: arm this PE. `(status, mode, PEs pinned)`. Once the kernel half's
-/// pool is locked, a PE whose `TTBR1_EL1` or `TCR_EL1` is not the one it was
-/// locked under is recorded and parked: it never runs the kernel on tables the
-/// monitor has not seen, and `kernel-tables` stops being reported.
+/// Arm this PE. Returns `(status, mode, PEs pinned)`. A PE whose `TTBR1_EL1`
+/// or `TCR_EL1` is not the locked one is recorded and parked, and
+/// `kernel-tables` stops being reported.
 pub fn pin() -> (i64, u64, u64) {
     if !super::s2::locked() {
         return (DENIED, 0, 0);
@@ -178,7 +174,7 @@ macro_rules! write_reg {
     };
 }
 
-/// A trapped `MSR` from EL1: a refused register is recorded and dropped, any
+/// A trapped `MSR` from EL1. A refused register is recorded and dropped; any
 /// other (`TVM` only) is carried out. The instruction is skipped either way.
 pub fn trap(regs: *mut u64, esr: u64) {
     let t = sysreg_trap(esr);
@@ -193,7 +189,7 @@ pub fn trap(regs: *mut u64, esr: u64) {
                 Reg::Ttbr1 => Some(Vm::Ttbr1),
                 _ => None,
             };
-            // A refused register is carried out only when the pool is locked and the value is the locked one.
+            // A refused register is written only when the value is the locked one.
             let carry = !refused(r) || vm.is_some_and(|vm| write_allowed(vm, v, super::pt::locked_regs()));
             if !carry {
                 crate::record(Kind::SysregRefused, pe(), esr, encoding(t), v);
