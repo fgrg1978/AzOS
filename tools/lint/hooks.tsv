@@ -72,6 +72,8 @@ crates/core/devhost/src/volume_host.rs	CHECK_HOOK	-	trait-pending	DeviceHost
 crates/core/devhost/src/volume_host.rs	set_check_hook	kernel/src/boot/azvol.rs	trait-pending	DeviceHost
 crates/core/ipc/src/cap_seed.rs	SHM_MINTER	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/dma_bind.rs	set_hooks	crates/core/ipc/src/endpoint.rs,kernel/src/boot/dma.rs,kernel/src/boot/sched/canaries.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/ipc/src/endpoint.rs	CLAIM_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/ipc/src/endpoint.rs	set_claim_hook	kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/endpoint.rs	VIEW_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/ipc/src/endpoint.rs	set_view_hook	kernel/src/boot/inspect_views.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/mm/src/aspace.rs	CURRENT_HOOK	-	trait-pending	MmHooks struct of azos_mm
@@ -140,8 +142,6 @@ crates/core/syscall/src/handlers.rs	set_orderly_power_hook	kernel/src/boot/seams
 crates/core/syscall/src/ioring_ops.rs	WORKER_WAKE	-	trait-pending	syscall seam, trait not chosen yet
 crates/core/syscall/src/keys.rs	VAULT_KDF	-	trait-pending	azos_crypto key vault backend
 crates/core/syscall/src/keys.rs	VAULT_STORE	-	trait-pending	azos_crypto key vault backend
-crates/core/syscall/src/lazy_call.rs	LAZY_CALL_HOOK	-	trait-pending	syscall seam, trait not chosen yet
-crates/core/syscall/src/lazy_call.rs	set_lazy_call_hook	kernel/src/boot/inspect_views.rs	trait-pending	syscall seam, trait not chosen yet
 crates/core/syscall/src/link_key.rs	set_link_key_read_hook	kernel/src/boot/persist.rs	trait-pending	syscall seam, trait not chosen yet
 crates/core/syscall/src/topo_sched.rs	REFUSAL_RECORDER	-	trait-pending	azos_records sink
 crates/core/syscall/src/ushell.rs	SPAWN_EX_HOOK	-	trait-pending	syscall seam, trait not chosen yet

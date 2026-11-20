@@ -28,7 +28,7 @@
 //! inspect.rpc         RPCSRV.ELF  endpoints/<name>/{index, server}, peers/<n>/{class, node, noise_pk},
 //!                                 exports/<n>/{endpoint, class} (of the endpoints listed)
 //! inspect.mcp         MCPD.ELF    endpoints/<name>/{index, server}
-//! inspect.components  COMPMGR.ELF components/<n>/{image, restart, serves, needs, dir, start, lazy, wanted}, components/rows
+//! inspect.components  COMPMGR.ELF components/<n>/{image, restart, serves, needs, dir, start, lazy, row}, components/rows
 //! inspect.logins      SSHD.ELF, LOGIND.ELF   logins/<n>/{user, key}
 //! inspect.clock       PTPD.ELF    clock/ptp_domain
 //! inspect.device      PKGD.ELF, RPCSRV.ELF   device/{id, topology_floor, boot_count}
@@ -54,8 +54,7 @@
 //! before the change's caller goes on: an endpoint's index and server from
 //! the endpoint pool, under its lock (`azos_ipc::endpoint::set_view_hook`), a
 //! component's `start` when the boot launcher finds its image missing
-//! ([`component_unstartable`]), a lazy component's `wanted` count when a call
-//! reaches its unserved endpoint ([`component_wanted`]), a decision record where it is recorded
+//! ([`component_unstartable`]), a decision record where it is recorded
 //! (`azos_decision::set_view_sink`). A reader never waits for a refresh. The
 //! counters (the file system's, the registry's, chaos's) are rewritten at
 //! every refresh. `components/rows` is written last and only when every
@@ -113,9 +112,6 @@ struct ViewIds {
     /// Each component's `start` and its topology row number, at most
     /// [`COMPONENTS`].
     starts: alloc::vec::Vec<(NodeId, usize)>,
-    /// Each lazy component's `wanted` node, its topology row number and the
-    /// count behind the node.
-    wanted: alloc::vec::Vec<(NodeId, usize, core::sync::atomic::AtomicU64)>,
 }
 
 /// Every view built, by [`ViewKind`].
@@ -261,7 +257,6 @@ fn build_view(
 ) -> Result<(), Error> {
     ids.endpoints.clear();
     ids.starts.clear();
-    ids.wanted.clear();
     let root = NodeId::ROOT;
     if matches!(v, ViewKind::Names | ViewKind::Rpc | ViewKind::Mcp) {
         let mut eps = alloc::vec::Vec::new();
@@ -418,9 +413,7 @@ fn build_components(
             lx_modules(b, d, row)?;
             ids.starts.push((b.u64(d, "start", super::row_startable(i) as u64)?, i));
             b.u64(d, "lazy", row.lazy as u64)?;
-            if row.lazy {
-                ids.wanted.push((b.u64(d, "wanted", 0)?, i, core::sync::atomic::AtomicU64::new(0)));
-            }
+            b.u64(d, "row", i as u64)?;
             n += 1;
             Ok(())
         })();
@@ -526,9 +519,6 @@ pub(crate) fn install_views() {
     // The hook first, then the pool as it stands: an endpoint made between
     // the two is written twice, never missed.
     azos_ipc::endpoint::set_view_hook(endpoint_changed);
-    if azos_limits::LAZY_START {
-        azos_syscall::lazy_call::set_lazy_call_hook(component_wanted);
-    }
     for i in 0..azos_ipc::endpoint::MAX_ENDPOINTS {
         if let Some((name, len, owner)) = azos_ipc::endpoint::endpoint_name_owner(i) {
             endpoint_changed(&name[..len], Some(i as u32), owner);
@@ -551,19 +541,6 @@ fn endpoint_changed(name: &[u8], index: Option<u32>, owner: u32) {
             let _ = w.set_u64(e.index, index.map_or(NO_INDEX, u64::from));
             let _ = w.set_str(e.server, server);
         }
-    }
-}
-
-/// A call reached the endpoint of the lazy topology row `row` and found it
-/// unserved (`azos_syscall::lazy_call`): count it in the plan's `wanted`, which
-/// the component manager reads. Atomic stores only, from the caller's own
-/// context; a count lost to a race is written again by the next look of the
-/// waiting call.
-pub(crate) fn component_wanted(row: usize) {
-    let Some(all) = views() else { return };
-    let Some((w, ids)) = &all.0[ViewKind::Components as usize] else { return };
-    for (id, _, count) in ids.wanted.iter().filter(|(_, r, _)| *r == row) {
-        let _ = w.set_u64(*id, count.fetch_add(1, Ordering::Relaxed) + 1);
     }
 }
 

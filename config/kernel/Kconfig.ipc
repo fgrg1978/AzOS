@@ -333,9 +333,12 @@ config LAZY_START
       The caller does not park forever: a call to an unclaimed lazy
       endpoint must be the descriptor-form call and carry a deadline
       (`MsgDesc::deadline`); without one it is refused as for any unserved
-      endpoint, with nothing woken. With one, the call waits for the server
-      to claim the endpoint and answers `Deadline` when the deadline passes
-      first; a stop request ends the wait with `Interrupted`.
+      endpoint, with nothing woken. With one, the call sleeps until the
+      server claims the endpoint and answers `Deadline` when the deadline
+      passes first; a stop request ends the wait with `Interrupted`.
+      Nothing polls: the first call, or the lend of a capability to the
+      endpoint by the name server, posts one `PORT_EVENT_LAZY` to the port
+      the component manager waits on, and the claim wakes the callers.
 
       Refused at topology parse, whatever the option: a lazy row with a
       scheduling profile (a deadline or a reservation), one that serves an
@@ -359,20 +362,19 @@ config LAZY_START
       latency is the same on the first call as on the thousandth.
 
       Cost: one flag per task row; a branch in the cold unserved-endpoint
-      path of the descriptor-form call. Nothing on a served call. The
-      component manager looks at a counter per dormant row every 20 ms (one
-      tree lookup, no syscall), so a first call waits up to that long
-      before the row is started, plus the time its image takes to start.
+      path of the descriptor-form call and one in the claim of an endpoint.
+      Nothing on a served call. A first call waits for the manager to wake
+      and start the image.
 
-config LAZY_START_STEP_US
-    int "Lazy start: how often a waiting call looks for its server (us)"
+config LAZY_START_WAITERS
+    int "Lazy start: calls that may wait for a dormant row's server at once"
     depends on LAZY_START
-    range 100 100000
-    default 1000
+    range 1 256
+    default 16
     help
-      A call that waits for a lazy row's server to claim its endpoint wakes
-      this often, tells the component manager again (a count it may have
-      missed) and looks at the endpoint. Smaller: the call sees the server
-      sooner and costs more wake-ups while it waits; larger: the other way.
-      The manager's own poll (20 ms) bounds how soon the row starts, so
-      going below 1000 buys little.
+      A call with a deadline to the endpoint of a dormant lazy row sleeps
+      until the row's server claims the endpoint, the deadline passes or it
+      is stopped; each such call takes one seat here. A call that finds
+      every seat taken is refused as for any unserved endpoint. 16 seats is
+      one page of the kernel's data for a handful of services that start
+      on demand; raise it for a desktop with many clients starting at once.

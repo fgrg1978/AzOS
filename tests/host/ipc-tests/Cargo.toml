@@ -43,6 +43,8 @@ ipc_test_drivers = { path = "shims/drivers" }
 azos_arch = { path = "shims/arch", package = "ipc_test_arch" }
 
 [features]
+# Host canary (`lazy_wake`): a claim leaves the dormant period open.
+lazy-claim-keeps-posted-canary = []
 ioring-unknown-op-invalid-canary = []
 # Declared for the pulled file_cap.rs (`trees_covering_for_write`); its canary runs in syscall-tests.
 reserved-subtree-canary = []

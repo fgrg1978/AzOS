@@ -872,7 +872,7 @@ The index lists every declared option: 1454.
 | `LAT_FAT_SMOKE` | `config/axes/Kconfig.build` | Gate kernel: the latency smoke with its disk load through FAT32 |
 | `LAT_TRACE` | `config/kernel/Kconfig.trace` | Interrupts-masked / preemption-disabled window tracer |
 | `LAZY_START` | `config/kernel/Kconfig.ipc` | Lazy start: a row with start = "lazy" is started by its first call |
-| `LAZY_START_STEP_US` | `config/kernel/Kconfig.ipc` | Lazy start: how often a waiting call looks for its server (us) |
+| `LAZY_START_WAITERS` | `config/kernel/Kconfig.ipc` | Lazy start: calls that may wait for a dormant row's server at once |
 | `LINK_PROVISIONING_ENFORCED` | `config/subsys/Kconfig.secure-boot` | Companion link provisioning: no boot without a link key |
 | `LINUX_IO_MAX` | `config/axes/Kconfig.personality` | Linux personality: bytes one read/write/readv/writev moves at most |
 | `LINUX_ROBUST_LIST_LIMIT` | `config/axes/Kconfig.personality` | Linux personality: robust futex list entries walked at a thread's exit |

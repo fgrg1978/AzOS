@@ -92,15 +92,13 @@ struct Kernel {
     port: Option<sys::Cap<sys::targets::Port>>,
     /// Children whose end the port was bound to report.
     watched: u32,
-    /// The plan's view, kept open for the calls the kernel counts in it.
-    view: Option<Inspector<'static>>,
-    /// Per plan row: the `wanted` count last acted on.
-    seen: [u64; MAX_COMPONENTS],
+    /// The port also reports the wake of a lazy row (`PORT_SRC_LAZY`).
+    lazy_bound: bool,
 }
 
 impl Kernel {
     const fn new() -> Self {
-        Self { held: [const { Child::NONE }; 2 * MAX_COMPONENTS], port: None, watched: 0, view: None, seen: [0; MAX_COMPONENTS] }
+        Self { held: [const { Child::NONE }; 2 * MAX_COMPONENTS], port: None, watched: 0, lazy_bound: false }
     }
 
     /// Open the port the ends are reported on; without one the loop polls.
@@ -108,15 +106,24 @@ impl Kernel {
         self.port = sys::port::create().ok();
     }
 
-    /// Sleep until `until` (absolute, ns), or until a child's end is reported
-    /// when any is watched.
-    fn sleep_until(&mut self, until: u64) {
-        if let (Some(port), true) = (&self.port, self.watched != 0) {
-            if sys::port::wait(port.as_ref(), until).is_ok() {
-                return;
+    /// Have the kernel report the wake of a lazy row on the port.
+    fn bind_lazy(&mut self) {
+        self.lazy_bound = self
+            .port
+            .as_ref()
+            .is_some_and(|p| sys::port::bind(p.as_ref(), sys::port::Source::Lazy, 0).is_ok());
+    }
+
+    /// Sleep until `until` (absolute, ns), or until a child's end or the wake
+    /// of a lazy row is reported when any is watched. The lazy row that woke it.
+    fn sleep_until(&mut self, until: u64) -> Option<u32> {
+        if let (Some(port), true) = (&self.port, self.watched != 0 || self.lazy_bound) {
+            if let Ok(ev) = sys::port::wait(port.as_ref(), until) {
+                return ev.as_ref().and_then(sys::port::lazy_row);
             }
         }
         let _ = sys::time::sleep_until(until);
+        None
     }
 
     /// Remember the handle of the child `tid` of the component `image`; a
@@ -171,8 +178,8 @@ struct PlanRow {
     needs: Str,
     dir: Str,
     modules: Args,
-    /// The row's directory in the view, for the calls counted in it.
-    id: NodeId,
+    /// The row's number in the topology: what a wake event names.
+    row: u32,
     lazy: bool,
 }
 
@@ -233,11 +240,11 @@ impl Plan {
 /// grants, `MemObj inspect.components`), in order; `whole`
 /// when `rows` says every component is there. A view that cannot be mapped or
 /// read is no plan, not an empty one: the error.
-fn read_plan(plan: &mut Plan, kept: &mut Option<Inspector<'static>>) -> Result<(), NoPlan> {
+fn read_plan(plan: &mut Plan) -> Result<(), NoPlan> {
     let public = sys::inspect_map(azos_abi::cap::SHM_INSPECT_COMPONENTS).map_err(NoPlan::Map)?;
     // SAFETY: the mapping lives as long as the task, read-only, and the kernel
     // writes the region only with aligned 64-bit stores.
-    let view = kept.insert(unsafe { Inspector::from_mapped(public, None) }.map_err(NoPlan::Tree)?);
+    let mut view = unsafe { Inspector::from_mapped(public, None) }.map_err(NoPlan::Tree)?;
     view.with(Source::Public, |r| {
         plan.n = 0;
         plan.whole = false;
@@ -262,7 +269,7 @@ fn read_plan(plan: &mut Plan, kept: &mut Option<Inspector<'static>>) -> Result<(
                     return Ok(None);
                 };
                 let lazy = u64_in(r, info.id, "lazy")? == Some(1);
-                Ok(Some(PlanRow { image: s("image")?, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, modules, id: info.id, lazy }))
+                Ok(Some(PlanRow { image: s("image")?, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, modules, row: u64_in(r, info.id, "row")?.unwrap_or(0) as u32, lazy }))
             })();
             match row {
                 Ok(Some(row)) if plan.n < MAX_COMPONENTS => {
@@ -387,24 +394,6 @@ impl Host for Kernel {
     }
 }
 
-/// Wake the lazy rows a caller reached: the kernel counts, in
-/// `components/<n>/wanted`, the calls that found their endpoint unserved. A
-/// count seen late or twice costs nothing. One tree lookup per lazy row every
-/// [`POLL_NS`], no syscall. With no `tree` it only takes the counts as seen.
-fn wake_called(host: &mut Kernel, plan: &Plan, mut tree: Option<&mut Tree>) {
-    let Some(mut view) = host.view.take() else { return };
-    for (k, row) in plan.rows[..plan.n].iter().flatten().enumerate().filter(|(_, r)| r.lazy) {
-        let count = view.with(Source::Public, |r| u64_in(r, row.id, "wanted")).ok().flatten().unwrap_or(0);
-        if count != host.seen[k] {
-            host.seen[k] = count;
-            if let Some(t) = tree.as_deref_mut() {
-                t.wake(row.image.as_bytes(), host);
-            }
-        }
-    }
-    host.view = Some(view);
-}
-
 /// One console line.
 struct Line {
     b: [u8; 96],
@@ -474,7 +463,7 @@ fn main() -> ! {
     host.open_port();
     // The one reference, for the life of the program.
     let plan = PLAN.lock().leak();
-    let got = read_plan(plan, &mut host.view);
+    let got = read_plan(plan);
     let _ = sys::console_write(sys::STDOUT, b"[compmgr] AzOS component manager\n");
     // No plan, nothing to supervise: end, so the kernel's supervision of the
     // manager sees the failure and restarts it, instead of an idle manager
@@ -502,22 +491,26 @@ fn main() -> ! {
     }
     // The one reference, for the life of the program.
     let tree = TREE.lock().leak();
-    // Calls counted before this manager started are not its to start.
-    wake_called(host, plan, None);
+    if plan.any_lazy() {
+        host.bind_lazy();
+    }
     tree.load(&rows[..plan.n], plan.whole, host);
     tree.start_all(host);
+    let mut woke = None;
     loop {
         // Every child that finished.
         while let Ok((task, note)) = sys::domain::reap_any(0) {
             host.ended(task.raw());
             tree.on_exit(task.raw(), note.code(), host);
         }
-        if plan.any_lazy() {
-            wake_called(host, plan, Some(tree));
+        if let Some(row) = woke.take() {
+            if let Some(p) = plan.rows[..plan.n].iter().flatten().find(|p| p.lazy && p.row == row) {
+                tree.wake(p.image.as_bytes(), host);
+            }
         }
         tree.tick(host);
         let now = sys::vdso_now_ns();
         let until = tree.wake_at().map_or(now + POLL_NS, |t| t.clamp(now, now + POLL_NS));
-        host.sleep_until(until);
+        woke = host.sleep_until(until);
     }
 }

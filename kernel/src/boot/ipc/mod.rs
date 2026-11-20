@@ -85,6 +85,16 @@ pub(crate) fn create_ioring_worker_task() {
     kprintln!("[SCHED] Created ioring-wk task (prio {})", azos_limits::IORING_WORKER_PRIORITY);
 }
 
+/// A server claiming a named endpoint wakes the calls that waited for it
+/// (Kconfig `LAZY_START`). Before the first user task.
+pub(super) fn install_lazy_wakeups() {
+    if azos_limits::LAZY_START {
+        azos_ipc::endpoint::set_claim_hook(|ep| {
+            azos_ipc::lazy_wake::claimed(ep);
+        });
+    }
+}
+
 #[inline(always)]
 pub(super) fn install_memobj_hooks() {
     // A MOVE, a revoke or a shrink of a MemObj removes a holder's mapping

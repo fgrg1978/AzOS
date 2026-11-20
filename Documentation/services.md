@@ -38,17 +38,17 @@ Source: `crates/core/topology/src/builder.rs`, `crates/core/caps/src/seccomp.rs`
   kernel's placement controller only routes calls between that host and the kernel one.
   Which rows exist and which start depends on Kconfig (the third column below).
 - **Started on a call.** With Kconfig `LAZY_START`, a best-effort row that serves an
-  endpoint may say `start = "lazy"`: `compmgr` keeps it dormant and starts it when a
-  call reaches its unserved endpoint, then again after each clean exit. The call must be
-  the descriptor form with a deadline (`MsgDesc::deadline`): it waits for the server to
-  claim the endpoint and answers `Deadline` if that passes first; without a deadline it is
-  refused and wakes nothing. The topology refuses a lazy row with a scheduling profile or
-  a real-time class, one that serves an interface with a `#[once_only]` op, one that
-  serves no endpoint, the manager itself and a kernel-hosted or Linux-class row; without
-  the option the word is refused at parse. Only a row with a direct `WRITE` grant on the
-  endpoint can wake it: the name server lends from the server's own capability, which a
-  dormant row does not have, so an imported name does not reach it (a lookup answers zero
-  and wakes nothing).
+  endpoint may say `start = "lazy"` (CAPS.TOML 1.1): `compmgr` keeps it dormant and
+  starts it when something reaches its unserved endpoint, then again after each clean
+  exit. The first call, or the name server's lend of a capability to the endpoint (an
+  importer's lookup), posts one `PORT_EVENT_LAZY` to the port `compmgr` waits on
+  (`PORT_SRC_LAZY`, bound by the manager alone); nothing polls. A call must be the
+  descriptor form with a deadline (`MsgDesc::deadline`): it sleeps until the server claims
+  the endpoint and answers `Deadline` (`DeadlineExpired` to a typed client) if the
+  deadline passes first; without a deadline it is refused and wakes nothing. The topology
+  refuses a lazy row with a scheduling profile or a real-time class, one that serves an
+  interface with a `#[once_only]` op, one that serves no endpoint, the manager itself and
+  a kernel-hosted or Linux-class row; without the option the word is refused at parse.
 - **Image options.** A crate declares the images it builds in `[package.metadata.azos]` of
   its `Cargo.toml`; `tools/build/gen_userspace_kconfig.py` turns them into `make config`
   options.
