@@ -70,6 +70,14 @@ azos_azmod = { workspace = true, optional = true }
 # A descriptor that carries capability entries is served by an op, which takes words only
 # (host row: syscall-tests fuzz_invoke replay).
 invoke-desc-caps-canary = []
+# Gate canary (syscall-tests `socket_move`): a moved socket keeps its sender's owner stamp.
+socket-move-no-restamp-canary = []
+# Gate canary (syscall-tests `socket_move`): a socket moves to a receiver that is exiting.
+socket-move-dead-receiver-canary = []
+# Gate canary (syscall-tests `socket_move`): the receiver's exit is not asked again after the owner moves.
+socket-move-no-recheck-canary = []
+# Gate canary (syscall-tests `socket_move`): a receiver at its socket quota takes the handle without the socket.
+socket-move-quota-lands-canary = []
 # Gate canaries: `SYS_INVOKE`'s descriptor form serves a descriptor with
 # flags, a badge, a deadline or a clock; an IPC send's badge passes.
 invoke-desc-unused-canary = []
