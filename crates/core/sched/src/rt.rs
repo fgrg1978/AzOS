@@ -170,25 +170,29 @@ unsafe fn rt_cpu_init(p: *mut RtCpu) {
 /// lock-free (a `PerCpu<_, true>` read), admission writes under `ADMIT`.
 pub(crate) static RT_CPU: azos_percpu::PerCpuRemote<RtCpu> = azos_percpu::PerCpuRemote::with_init(rt_cpu_init);
 
+/// `cpu`'s [`RtCpu`]. `cpu < ncpu()`.
+#[inline(always)]
+fn rt_cpu(cpu: usize) -> &'static RtCpu {
+    // SAFETY: attached at boot for every CPU below `ncpu()`, never freed.
+    unsafe { &*RT_CPU.ptr(cpu) }
+}
+
 /// `cpu`'s reservation set. `cpu < ncpu()`.
 #[inline(always)]
 fn set_of(cpu: usize) -> &'static [AtomicUsize; SET_CAP] {
-    // SAFETY: attached at boot for every CPU below `ncpu()`, never freed.
-    unsafe { &(*RT_CPU.ptr(cpu)).set }
+    &rt_cpu(cpu).set
 }
 
 /// `cpu`'s owner state. `cpu < ncpu()`; the owner-hart contract of [`Owner`].
 #[inline(always)]
 fn owner_of(cpu: usize) -> *mut Owner {
-    // SAFETY: as `set_of`; the pointer is dereferenced under `Owner`'s rule.
-    unsafe { (*RT_CPU.ptr(cpu)).owner.get() }
+    rt_cpu(cpu).owner.get()
 }
 
 /// `cpu`'s window budget for the band tasks without a reservation. `cpu < ncpu()`.
 #[inline(always)]
 fn cap_of(cpu: usize) -> u64 {
-    // SAFETY: as `set_of`.
-    unsafe { (*RT_CPU.ptr(cpu)).band_cap.load(Ordering::Relaxed) }
+    rt_cpu(cpu).band_cap.load(Ordering::Relaxed)
 }
 
 /// Recompute `cpu`'s [`cap_of`] from the band reservations its set holds.
@@ -205,8 +209,7 @@ fn refresh_band_cap(cpu: usize) {
             booked = booked.saturating_add(rt_core::resv_window_ticks(WINDOW, r.density_ppm, r.q));
         }
     }
-    // SAFETY: as `set_of`.
-    unsafe { (*RT_CPU.ptr(cpu)).band_cap.store(rt_core::band_cap_unreserved(CAP, booked), Ordering::Relaxed) };
+    rt_cpu(cpu).band_cap.store(rt_core::band_cap_unreserved(CAP, booked), Ordering::Relaxed);
 }
 
 /// Owner-hart state: written only by the hart it describes, with interrupts
@@ -815,12 +818,12 @@ unsafe fn on_switch_slow(cpu: usize, next_idx: usize, next_prio: u32) {
         o.cur = usize::MAX;
     }
     let slot = if FLAGS[cpu].load(Ordering::Relaxed) & F_RESV != 0 { charged_slot(cpu, next_idx) } else { None };
-    let band_resv = slot.is_some_and(|k| unsafe { res(cpu, k) }.band);
+    let resv = slot.map(|k| (k, unsafe { res(cpu, k) }));
+    let band_resv = resv.as_ref().is_some_and(|(_, r)| r.band);
     if rt_core::band_charged(next_prio, RT_PRIORITY_THRESHOLD, rt_core::band_window_free(exempt(next_idx), band_resv)) {
         o.band.start(now);
     }
-    if let Some(k) = slot {
-        let r = unsafe { res(cpu, k) };
+    if let Some((k, r)) = resv {
         if r.release_due {
             wake(r, now);
         }
