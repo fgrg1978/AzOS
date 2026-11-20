@@ -14,7 +14,7 @@
 # Syscall ABI:
 #   a7 = syscall number
 #   a0..a5 = arguments
-#   ecall
+#   jalr to the number's vDSO entry (VDSO_ENTRY_<NAME>), which traps
 #   a0 = return value
 #
 # The numbers are not restated here: the Makefile assembles this file with
@@ -34,18 +34,21 @@
     li   a1, 0               # CAP_INFO_LOOKUP
     li   a2, CONSOLE_TYPE
     li   a3, 0
-    ecall
+    li   t1, VDSO_ENTRY_SYS_CAP_INFO
+    jalr t1
     li   a7, SYS_INVOKE
     li   a1, INVOKE_CONSOLE_WRITE
     la   a2, \msg
     li   a3, \len
-    ecall
+    li   t1, VDSO_ENTRY_SYS_INVOKE
+    jalr t1
 .endm
 
 _azos_entry:
     # ── Test 1: SYS_GETPID ───────────────────────────────────────────
     li   a7, SYS_GETPID
-    ecall
+    li   t1, VDSO_ENTRY_SYS_GETPID
+    jalr t1
     mv   s0, a0              # save TID in s0
 
     # ── Test 2: SYS_WRITE (banner) ────────────────────────────────────
@@ -61,7 +64,8 @@ _azos_entry:
     li   a2, 4096            # length
     li   a3, 3               # PROT_READ | PROT_WRITE
     li   a4, 0
-    ecall
+    li   t1, VDSO_ENTRY_SYS_MO_MAP
+    jalr t1
     mv   s1, a0              # the page's address in s1
     blez s1, fail            # an address, not -1
 
@@ -77,7 +81,8 @@ _azos_entry:
     # ── SYS_EXIT(0) ──────────────────────────────────────────────────
     li   a7, SYS_EXIT
     li   a0, 0               # exit code 0 = success
-    ecall
+    li   t1, VDSO_ENTRY_SYS_EXIT
+    jalr t1
     j    spin                # should not reach here
 
 fail:
@@ -87,7 +92,8 @@ fail:
     # SYS_EXIT(1) — failure
     li   a7, SYS_EXIT
     li   a0, 1               # exit code 1 = failure
-    ecall
+    li   t1, VDSO_ENTRY_SYS_EXIT
+    jalr t1
 
 spin:
     j    spin
