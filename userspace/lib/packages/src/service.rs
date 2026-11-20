@@ -213,6 +213,8 @@ struct Offer {
 }
 
 impl Offer {
+    const ZERO: Offer = Offer { version: Version([0; 4]), sec_floor: None, id: [0; 32], file: [0; 32], file_len: 0 };
+
     fn of(e: &Entry<'_>) -> Self {
         let mut file = [0u8; 32];
         file[..e.file.len()].copy_from_slice(e.file.as_bytes());
@@ -239,7 +241,11 @@ struct Row {
     id: [u8; 32],
     availability: Availability,
     floor: Floor,
-    offer: Option<Offer>,
+    /// Meaningful when `has_offer`; kept as a plain struct and a flag (an
+    /// `Option` of it has a non-zero `None`, which would put every row of the
+    /// report, and the buffers around it, in the image).
+    offer: Offer,
+    has_offer: bool,
     /// `Some(why)` when an upgrade of it is refused before anything is fetched.
     blocked: Option<UpgradeWhy>,
 }
@@ -254,9 +260,14 @@ impl Row {
         id: [0; 32],
         availability: Availability::NotListed,
         floor: Floor::NoFloor,
-        offer: None,
+        offer: Offer::ZERO,
+        has_offer: false,
         blocked: None,
     };
+
+    fn offer(&self) -> Option<Offer> {
+        self.has_offer.then_some(self.offer)
+    }
 
     fn name(&self) -> &str {
         core::str::from_utf8(&self.name[..self.name_len as usize]).unwrap_or("")
@@ -306,8 +317,8 @@ impl Row {
         a | f
             | below
             | has(Version::parse(self.version()).is_ok(), standing::HAS_INSTALLED)
-            | has(self.offer.is_some(), standing::HAS_OFFERED)
-            | has(self.offer.is_some_and(|o| o.sec_floor.is_some()), standing::HAS_FLOOR)
+            | has(self.has_offer, standing::HAS_OFFERED)
+            | has(self.offer().is_some_and(|o| o.sec_floor.is_some()), standing::HAS_FLOOR)
     }
 }
 
@@ -563,8 +574,8 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
             1 => [
                 status(step::ROW, row.standing()),
                 Version::parse(row.version()).ok().map_or(0, Version::packed),
-                v(row.offer.map(|o| o.version)),
-                v(row.offer.and_then(|o| o.sec_floor)),
+                v(row.offer().map(|o| o.version)),
+                v(row.offer().and_then(|o| o.sec_floor)),
             ],
             _ => [status(step::BAD_ARG, 1), 0, 0, 0],
         }
@@ -585,7 +596,7 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
         if let Some(why) = row.blocked {
             return refuse(vol, Mode::Install, &row.id, row.signer as u64 + 1, Refusal::Upgrade(why), now);
         }
-        let Some(offer) = row.offer else {
+        let Some(offer) = row.offer() else {
             return refuse(vol, Mode::Install, &row.id, row.signer as u64 + 1, Refusal::Upgrade(UpgradeWhy::NotListed), now);
         };
         let rows = match vol.read_file(SOURCE, &mut work.head) {
@@ -867,7 +878,9 @@ fn refresh_index<V: Volume>(vol: &mut V, p: Parts<'_>, key: &[u8; KEY_LEN], n: u
         row.id = v.id;
         row.availability = a.availability;
         row.floor = a.floor;
-        row.offer = a.entry.as_ref().map(Offer::of);
+        let offer = a.entry.as_ref().map(Offer::of);
+        row.has_offer = offer.is_some();
+        row.offer = offer.unwrap_or(Offer::ZERO);
         row.blocked = if supersede_iter(&supersede[..sup_len]).any(|(_, new)| new == v.id) {
             Some(UpgradeWhy::Pending)
         } else {

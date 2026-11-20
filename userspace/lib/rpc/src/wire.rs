@@ -548,14 +548,15 @@ pub const ASM_SLOTS: usize = 2;
 
 struct Slot {
     used: bool,
-    kind: Kind,
     node: u32,
     session: u32,
     seq: u64,
     cnt: u16,
     mask: u32,
     last_len: usize,
-    head: Header,
+    /// The first fragment's header. `None` is all zeros (`Kind` has no zero),
+    /// so an idle assembler costs no image bytes.
+    head: Option<Header>,
     buf: [u8; MSG_CAP],
 }
 
@@ -575,14 +576,13 @@ impl Asm {
     pub const fn new() -> Asm {
         const S: Slot = Slot {
             used: false,
-            kind: Kind::Ping,
             node: 0,
             session: 0,
             seq: 0,
             cnt: 0,
             mask: 0,
             last_len: 0,
-            head: EMPTY_HEADER,
+            head: None,
             buf: [0; MSG_CAP],
         };
         Asm { slots: [S, S], next: 0 }
@@ -596,14 +596,13 @@ impl Asm {
         let s = &mut self.slots[i];
         if !s.used {
             s.used = true;
-            s.kind = h.kind;
             s.node = h.node;
             s.session = h.session;
             s.seq = h.seq;
             s.cnt = h.frag_cnt;
             s.mask = 0;
             s.last_len = 0;
-            s.head = *h;
+            s.head = Some(*h);
         }
         if s.cnt != h.frag_cnt {
             // The same message named with another count: not this message.
@@ -629,7 +628,7 @@ impl Asm {
     /// else a free one, else the oldest in use (replaced).
     fn pick(&mut self, h: &Header) -> usize {
         if let Some(i) = self.slots.iter().position(|s| {
-            s.used && s.kind == h.kind && s.node == h.node && s.session == h.session && s.seq == h.seq
+            s.used && s.head.is_some_and(|f| f.kind == h.kind) && s.node == h.node && s.session == h.session && s.seq == h.seq
         }) {
             return i;
         }
@@ -646,7 +645,7 @@ impl Asm {
     pub fn message(&self, slot: usize) -> (Header, &[u8]) {
         let s = &self.slots[slot];
         let len = (s.cnt as usize - 1) * FRAG_BODY + s.last_len;
-        (s.head, &s.buf[..len])
+        (s.head.unwrap_or(EMPTY_HEADER), &s.buf[..len])
     }
 
     /// Release `slot`.

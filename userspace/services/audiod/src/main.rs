@@ -49,6 +49,7 @@ mod mixer;
 mod server;
 
 use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use azos_abi::cap::CapPerms;
@@ -225,13 +226,16 @@ impl Env for Kernel {
 struct Shared {
     /// Free, or held by the thread whose name it holds.
     lock: PiLock,
-    state: UnsafeCell<Option<Server<Kernel>>>,
+    /// Zeroed until `_start` writes it, and `up` says so: an `Option` of the
+    /// server has a non-zero `None`, which would put its 37 KiB in the image.
+    state: UnsafeCell<MaybeUninit<Server<Kernel>>>,
+    up: UnsafeCell<bool>,
 }
 // SAFETY: `state` is touched only with `lock` held (`with`), and written once
 // before the second thread exists.
 unsafe impl Sync for Shared {}
 
-static SHARED: Shared = Shared { lock: PiLock::new(), state: UnsafeCell::new(None) };
+static SHARED: Shared = Shared { lock: PiLock::new(), state: UnsafeCell::new(MaybeUninit::zeroed()), up: UnsafeCell::new(false) };
 
 /// Bumped by the main thread whenever a call may have changed a stream; the
 /// pump thread's futex word.
@@ -246,8 +250,8 @@ fn with<R>(me: PiSelf, f: impl FnOnce(&mut Server<Kernel>) -> R) -> R {
     if let Err(e) = SHARED.lock.lock(me) {
         panic!("audiod: state lock: {e:?}");
     }
-    // SAFETY: the lock is held.
-    let r = unsafe { (*SHARED.state.get()).as_mut() }.map(f);
+    // SAFETY: the lock is held; `up` is set only after `state` was written.
+    let r = unsafe { (*SHARED.up.get()).then(|| f((*SHARED.state.get()).assume_init_mut())) };
     if let Err(e) = SHARED.lock.unlock(me) {
         panic!("audiod: state unlock: {e:?}");
     }
@@ -371,7 +375,8 @@ pub extern "C" fn _start() -> ! {
     };
     // SAFETY: no other thread exists yet.
     unsafe {
-        *SHARED.state.get() = Some(Server::new(Kernel { snd: SoundClient::new(Ep(ep)), dev: None }, limits));
+        (*SHARED.state.get()).write(Server::new(Kernel { snd: SoundClient::new(Ep(ep)), dev: None }, limits));
+        *SHARED.up.get() = true;
     }
     // The stack is the pump thread's alone, and its top is 16-aligned.
     let top = core::ptr::addr_of_mut!(PUMP_STACK) as usize + core::mem::size_of::<Stack>();
