@@ -15390,6 +15390,12 @@ host_job host_canary_row "topology: usb port selector canary" topology-tests usb
     a_usb_row_can_name_the_root_port_of_an_on_board_device
 host_job host_canary_row "topology: lx server row caps canary" topology-tests lx-row-caps-canary \
     an_lx_class_row_holds_no_effect_capability
+host_job host_canary_row "topology: reserved keys canary" topology-tests topo-reserved-canary \
+    reserved_keys_are_refused
+host_job host_canary_row "topology: effect lowering canary" topology-tests topo-effect-lower-canary \
+    an_effect_row_only_raises
+host_job host_canary_row "topology: lx usb region canary" topology-tests lx-usb-region-canary \
+    lx_row_holds_usb_region
 host_job host_canary_row "topology: usb default rows canary" topology-tests usb-default-rows-canary \
     the_default_topology_admits_the_on_board_usb_ethernet_and_a_dev_build_everything
 # The CAPS.TOML version (`format` major, `format_minor` minor): one canary per
