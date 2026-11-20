@@ -453,8 +453,7 @@ mod successor {
         // registers it rewrites are never read back. On failure only rax and
         // the call's clobbers changed.
         unsafe {
-            // Both calls through their vDSO entries, which return through
-            // r12 and touch no stack.
+            // The vDSO entries return through r12: no stack is touched.
             core::arch::asm!(
                 "lea r12, [rip + 4f]",
                 "jmp {create}",
