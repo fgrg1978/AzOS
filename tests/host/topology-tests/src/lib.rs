@@ -2717,6 +2717,8 @@ mod pm_endpoint_tests;
 
 #[cfg(test)]
 mod boot_admission_tests;
+#[cfg(test)]
+mod lazy_rows;
 
 #[cfg(test)]
 mod input_trusted_tests;

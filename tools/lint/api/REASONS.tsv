@@ -17,3 +17,4 @@ sched_core	1	Cbs::admitted: the hard server both kernels admit; soft CBS stays h
 sched_core	1	band window: band_window_free, resv_window_ticks, band_cap_unreserved; admitted band reservations are policed by their CBS only (+3 -0 ~0)
 drvkit	1	kit note: the hardening byte (az::hardening, Note.hardening); additions only (+6 -0 ~0)
 azmod	1	azmod: the .az host surface (admission, binding record, stubs, refusals, ring-0 Kernel) frozen as a contract crate (+127 -0 ~0)
+topology	1	LAZY_START: lazy rows (TaskSpec.lazy, LazyRefusal, set_last_task_lazy, ONCE_ONLY_ENDPOINTS) (+11 -0 ~0)

@@ -1033,6 +1033,7 @@ struct TaskExt<'a> {
     partition_id: u16,
     mem_pages_max: u32,
     auditor: bool,
+    lazy: bool,
     receives: [MaybeStr<'a>; crate::types::MAX_IMPORTS],
     receives_len: usize,
     receives_dir: bool,
@@ -1049,6 +1050,7 @@ impl Default for TaskExt<'_> {
             partition_id: 0,
             mem_pages_max: 0,
             auditor: false,
+            lazy: false,
             receives: [MaybeStr::from_bytes(&[]); crate::types::MAX_IMPORTS],
             receives_len: 0,
             receives_dir: false,
@@ -1068,6 +1070,9 @@ impl<'a> TaskExt<'a> {
         topology.set_last_task_principal(self.principal);
         topology.set_last_task_mem_pages_max(self.mem_pages_max);
         topology.set_last_task_auditor(self.auditor);
+        if self.lazy {
+            topology.set_last_task_lazy().map_err(ParseError::Admission)?;
+        }
         // A partition id on a row that is no security boundary is refused
         // here, not when the key is read: the keys come in any order.
         if !topology.set_last_task_boundary(self.security_boundary, self.partition_id) {
@@ -1670,16 +1675,29 @@ fn handle_task_kv<'a>(
             *sqpoll_idle_ms = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
             Ok(())
         }
-        // The kernel starts this image at boot. `true` or `false`
-        // only, as `transfer`; a row that says nothing is not started.
+        // The system starts this image at boot. `true` or `false`
+        // only, as `transfer`, or `"lazy"`: started by the component
+        // manager on the first call to an endpoint the row serves
+        // (Kconfig `LAZY_START`, refused without it at commit); a row that
+        // says nothing is not started.
         // Nothing may follow the word: `start = trueish` is refused, not read
         // as `true`.
+        "start" if after.starts_with(b"\"") => {
+            let (v, tail) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
+            if !skip_inline_ws(tail).is_empty() || v != b"lazy" {
+                return Err(ParseError::BadValue);
+            }
+            *start = true;
+            ext.lazy = true;
+            Ok(())
+        }
         "start" => {
             let (b, tail) = parse_bool(after)?;
             if !skip_inline_ws(tail).is_empty() {
                 return Err(ParseError::BadValue);
             }
             *start = b;
+            ext.lazy = false;
             Ok(())
         }
         // What the supervisor does when a supervised task
