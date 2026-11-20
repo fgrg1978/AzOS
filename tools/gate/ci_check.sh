@@ -16700,9 +16700,9 @@ host_job host_canary_row "cap: forward-full per-slot canary" cap-tests forward-f
 # A message cannot carry a Cap<File> (the descriptor owner is not re-stamped).
 host_job host_canary_row "cap: file message transfer canary" cap-tests file-message-transfer-canary \
     a_message_may_not_carry_a_file_descriptor_capability
-# A Cap<Socket> moves in a message and its owner stamp follows it: not copied,
-# never without TRANSFER, only the owner's socket, within the receiver's quotas,
-# the old owner's egress clearance dropped, never to an exiting receiver.
+# A Cap<Socket> moves in a message with its owner, in one step: not copied, never
+# without TRANSFER, only the owner's socket, refused (nothing consumed) for a full
+# or exiting receiver, the old owner's egress clearance dropped.
 host_job host_canary_row "cap: socket message copy canary" cap-tests socket-dup-message-canary \
     a_socket_copy_is_refused
 host_job host_canary_row "cap: move without transfer canary" cap-tests move-without-transfer-canary \
@@ -16718,7 +16718,13 @@ host_job host_canary_row "sock: move no restamp (receiver) canary" syscall-tests
 host_job host_canary_row "sock: move no restamp (sender) canary" syscall-tests socket-move-no-restamp-canary \
     moved_socket_leaves_its_sender
 host_job host_canary_row "sock: move to exiting receiver canary" syscall-tests socket-move-dead-receiver-canary \
-    exiting_receiver_takes_no_socket
+    exiting_receiver_refuses_the_move
+host_job host_canary_row "sock: move exit recheck canary" syscall-tests socket-move-no-recheck-canary \
+    receiver_exiting_midway_refuses
+host_job host_canary_row "sock: move to full receiver canary" syscall-tests socket-move-quota-lands-canary \
+    full_receiver_refuses_the_move
+host_job host_canary_row "cap: refused socket move consumes canary" cap-tests socket-refusal-consumes-canary \
+    refused_socket_move_keeps_it
 # SYS_CAP_REVOKE keeps the caller's capability when its slot would park.
 host_job host_canary_row "cap: revoke parks canary" cap-tests revoke-parks-loses-cap-canary \
     a_revoke_of_children_keeps_the_callers_capability_when_its_slot_would_park
