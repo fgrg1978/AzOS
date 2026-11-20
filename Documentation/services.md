@@ -37,6 +37,15 @@ Source: `crates/core/topology/src/builder.rs`, `crates/core/caps/src/seccomp.rs`
   moves between hosts at run time (`stateless`, the buzzer): it stays up, and the
   kernel's placement controller only routes calls between that host and the kernel one.
   Which rows exist and which start depends on Kconfig (the third column below).
+- **Started on a call.** With Kconfig `LAZY_START`, a best-effort row that serves an
+  endpoint may say `start = "lazy"`: `compmgr` keeps it dormant and starts it when a
+  call reaches its unserved endpoint, then again after each clean exit. The call must be
+  the descriptor form with a deadline (`MsgDesc::deadline`): it waits for the server to
+  claim the endpoint and answers `Deadline` if that passes first; without a deadline it is
+  refused and wakes nothing. The topology refuses a lazy row with a scheduling profile or
+  a real-time class, one that serves an interface with a `#[once_only]` op, one that
+  serves no endpoint, the manager itself and a kernel-hosted or Linux-class row; without
+  the option the word is refused at parse. A name-server lookup does not wake a row yet.
 - **Image options.** A crate declares the images it builds in `[package.metadata.azos]` of
   its `Cargo.toml`; `tools/build/gen_userspace_kconfig.py` turns them into `make config`
   options.
