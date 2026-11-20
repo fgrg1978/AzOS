@@ -371,8 +371,7 @@ static CODE_PHYS: AtomicU64 = AtomicU64::new(0);
 /// Allocate and fill the code page once, at boot, before any user task
 /// exists: every native syscall entry (`azos_abi::vdso`'s code page) and, on
 /// riscv64, the Linux trampoline `sigtramp` (empty without the personality).
-/// The rest of the page is a trap: riscv64 and aarch64 zero words are illegal
-/// instructions, x86_64 is filled with `int3`.
+/// The rest of the page is the ISA's trap fill.
 pub fn code_page_init(sigtramp: &[u32]) {
     use azos_abi::vdso::{VDSO_SIGTRAMP_OFFSET, VDSO_SYSCALL_ENTRIES, VDSO_SYSCALL_STRIDE};
     if CODE_PHYS.load(Ordering::Relaxed) != 0 {
@@ -381,47 +380,24 @@ pub fn code_page_init(sigtramp: &[u32]) {
     let Ok(page) = pmm::alloc_page() else { return };
     let phys = page.as_usize();
     let va = crate::addr::phys_to_virt(phys);
-    let fill: u8 = if cfg!(target_arch = "x86_64") { 0xCC } else { 0 };
-    // SAFETY: a fresh frame of PAGE_SIZE bytes, mapped in the kernel's
-    // direct map and seen by no one else yet.
+    let entry = azos_arch::ARCH.vdso_syscall_entry();
+    // SAFETY: a fresh frame of PAGE_SIZE bytes in the kernel's direct map,
+    // seen by no one until the Release store below publishes it.
     unsafe {
-        core::ptr::write_bytes(va as *mut u8, fill, PAGE_SIZE);
-        let entry: &[u8] = entry_bytes();
+        core::ptr::write_bytes(va as *mut u8, entry.fill, PAGE_SIZE);
         for nr in 0..VDSO_SYSCALL_ENTRIES {
             let at = (va + nr * VDSO_SYSCALL_STRIDE) as *mut u8;
-            for (i, b) in entry.iter().enumerate() {
-                core::ptr::write_volatile(at.add(i), *b);
-            }
+            core::ptr::copy_nonoverlapping(entry.code.as_ptr(), at, entry.code.len().min(VDSO_SYSCALL_STRIDE));
         }
-        if cfg!(target_arch = "riscv64") {
-            let at = (va + VDSO_SIGTRAMP_OFFSET) as *mut u32;
-            for (i, w) in sigtramp.iter().enumerate().take((PAGE_SIZE - VDSO_SIGTRAMP_OFFSET) / 4) {
-                core::ptr::write_volatile(at.add(i), *w);
-            }
-        }
+        // riscv64 musl has no `SA_RESTORER`; aarch64's passes its own.
+        let n = if cfg!(target_arch = "riscv64") { sigtramp.len().min((PAGE_SIZE - VDSO_SIGTRAMP_OFFSET) / 4) } else { 0 };
+        core::ptr::copy_nonoverlapping(sigtramp.as_ptr(), (va + VDSO_SIGTRAMP_OFFSET) as *mut u32, n);
         if azos_arch::ARCH.icache_needs_dcache_clean() {
             azos_arch::ARCH.dcache_clean(va, PAGE_SIZE);
         }
     }
     azos_arch::ARCH.icache_sync_all();
     CODE_PHYS.store(phys as u64, Ordering::Release);
-}
-
-/// One entry's bytes for the ISA this kernel runs on.
-fn entry_bytes() -> &'static [u8] {
-    #[cfg(target_arch = "riscv64")]
-    const E: [u8; 8] = words_le(azos_abi::vdso::ENTRY_RISCV64);
-    #[cfg(target_arch = "aarch64")]
-    const E: [u8; 8] = words_le(azos_abi::vdso::ENTRY_AARCH64);
-    #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
-    const E: [u8; 8] = azos_abi::vdso::ENTRY_X86_64;
-    &E
-}
-
-#[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
-const fn words_le(w: [u32; 2]) -> [u8; 8] {
-    let (a, b) = (w[0].to_le_bytes(), w[1].to_le_bytes());
-    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
 }
 
 /// The code page's frame, 0 before [`code_page_init`] (or when it found no

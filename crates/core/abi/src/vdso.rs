@@ -135,22 +135,6 @@ pub const VDSO_FLAGS_OFFSET: usize = 12;
 /// number's vDSO entry (Kconfig SYSCALL_VDSO_ONLY).
 pub const VDSO_FLAG_SYSCALL_VDSO_ONLY: u32 = 1 << 1;
 
-/// Where the trapping PC is, past the entry's first byte, when the trap is
-/// taken: riscv64 `sepc` is the `ecall` itself; aarch64 `ELR_EL1` and x86_64
-/// `RCX` are the instruction after `svc #0` (4 bytes) and `syscall` (2).
-pub const SYSCALL_TRAP_PC_RISCV64: u64 = 0;
-/// See [`SYSCALL_TRAP_PC_RISCV64`].
-pub const SYSCALL_TRAP_PC_AARCH64: u64 = 4;
-/// See [`SYSCALL_TRAP_PC_RISCV64`].
-pub const SYSCALL_TRAP_PC_X86_64: u64 = 2;
-
-/// One entry, riscv64: `ecall; ret`.
-pub const ENTRY_RISCV64: [u32; 2] = [0x0000_0073, 0x0000_8067];
-/// One entry, aarch64: `svc #0; ret`.
-pub const ENTRY_AARCH64: [u32; 2] = [0xD400_0001, 0xD65F_03C0];
-/// One entry, x86_64: `syscall; jmp r12`, padded with `int3`.
-pub const ENTRY_X86_64: [u8; VDSO_SYSCALL_STRIDE] = [0x0F, 0x05, 0x41, 0xFF, 0xE4, 0xCC, 0xCC, 0xCC];
-
 /// The user address of syscall `nr`'s entry.
 #[inline(always)]
 pub const fn syscall_entry(nr: u64) -> usize {
@@ -158,8 +142,10 @@ pub const fn syscall_entry(nr: u64) -> usize {
 }
 
 /// Is a trap at `pc` carrying number `nr` the trap of `nr`'s own entry?
-/// `trap_pc` is the ISA's `SYSCALL_TRAP_PC_*`. A subtract, a shift and two
-/// compares; no load.
+/// `trap_pc` is how far past the entry's first byte the ISA reports the PC
+/// (`azos_arch_api::VdsoSyscallEntry::trap_pc`: riscv64 `sepc` is the `ecall`
+/// itself, 0; aarch64 `ELR_EL1` and x86_64 `RCX` are past `svc #0` and
+/// `syscall`, 4 and 2). A subtract, a shift and two compares; no load.
 #[inline(always)]
 pub const fn is_syscall_entry_trap(pc: u64, nr: u64, trap_pc: u64) -> bool {
     if cfg!(feature = "vdso-entry-range-canary") {

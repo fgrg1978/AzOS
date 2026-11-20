@@ -152,6 +152,12 @@ impl ArchPlatform for Aarch64 {
         crate::cache::icache_invalidate_all();
     }
 
+    /// `svc #0; ret`; zero words are `udf #0`; `ELR_EL1` is past the `svc`.
+    #[inline]
+    fn vdso_syscall_entry(&self) -> azos_arch_api::VdsoSyscallEntry {
+        azos_arch_api::VdsoSyscallEntry { code: [0x01, 0, 0, 0xD4, 0xC0, 0x03, 0x5F, 0xD6], fill: 0, trap_pc: 4 }
+    }
+
     /// A broadcast `TLBI ...IS` needs nothing from the other CPUs.
     fn tlb_remote_flush_masked_ok(&self) -> bool { true }
 
