@@ -1395,5 +1395,5 @@ pub use syscall_frame::SyscallFrame;
 
 mod contract;
 pub mod lazy_fp;
-pub use contract::{ArchEntry, ArchPlatform, FirmwareMemory, MsiHooks, ThreadPointer};
+pub use contract::{ArchEntry, ArchPlatform, FirmwareMemory, MsiHooks, ThreadPointer, VdsoSyscallEntry};
 pub use lazy_fp::{FpFirstUse, LazyFp, UserFp};

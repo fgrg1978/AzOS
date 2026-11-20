@@ -197,9 +197,8 @@ fn calls_at(num: u64, rv_pc: u64, arm_pc: u64, x86_pc: u64) -> (RvFrame, ArmFram
 
 /// The three ISAs' traps from `num`'s own vDSO entry.
 fn entry_calls(num: u64) -> (RvFrame, ArmFrame, X86Frame) {
-    use azos_abi::vdso::*;
-    let e = syscall_entry(num) as u64;
-    calls_at(num, e + SYSCALL_TRAP_PC_RISCV64, e + SYSCALL_TRAP_PC_AARCH64, e + SYSCALL_TRAP_PC_X86_64)
+    let e = azos_abi::vdso::syscall_entry(num) as u64;
+    calls_at(num, e + trap_pc::<RvFrame>(), e + trap_pc::<ArmFrame>(), e + trap_pc::<X86Frame>())
 }
 
 fn run_all(f: &mut (RvFrame, ArmFrame, X86Frame)) -> [i64; 3] {

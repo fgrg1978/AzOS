@@ -796,15 +796,13 @@ mod vdso_tests {
     };
 
     use azos_abi::vdso::{
-        is_syscall_entry_trap, syscall_entry, SYSCALL_TRAP_PC_AARCH64, SYSCALL_TRAP_PC_RISCV64,
-        SYSCALL_TRAP_PC_X86_64, VDSO_CODE_VA, VDSO_SIGTRAMP_OFFSET, VDSO_SYSCALL_ENTRIES, VDSO_SYSCALL_STRIDE,
+        is_syscall_entry_trap, syscall_entry, VDSO_CODE_VA, VDSO_SIGTRAMP_OFFSET, VDSO_SYSCALL_ENTRIES,
+        VDSO_SYSCALL_STRIDE,
     };
 
-    const ISAS: [(&str, u64); 3] = [
-        ("riscv64", SYSCALL_TRAP_PC_RISCV64),
-        ("aarch64", SYSCALL_TRAP_PC_AARCH64),
-        ("x86_64", SYSCALL_TRAP_PC_X86_64),
-    ];
+    /// Each ISA's trap PC past its entry (`sepc` at the `ecall`, `ELR_EL1`
+    /// past `svc #0`, `RCX` past `syscall`).
+    const ISAS: [(&str, u64); 3] = [("riscv64", 0), ("aarch64", 4), ("x86_64", 2)];
 
     /// Each ISA's trap from `nr`'s own entry passes, for every number with one.
     #[test]
@@ -832,7 +830,7 @@ mod vdso_tests {
             assert!(!is_syscall_entry_trap(0x1000 + t, 3, t), "{isa}: program text");
             assert!(!is_syscall_entry_trap(u64::MAX, u64::MAX, t), "{isa}: wrap");
         }
-        assert!(!is_syscall_entry_trap(syscall_entry(3) as u64 + SYSCALL_TRAP_PC_AARCH64, 3, SYSCALL_TRAP_PC_RISCV64));
+        assert!(!is_syscall_entry_trap(syscall_entry(3) as u64 + 4, 3, 0), "aarch64's PC read as riscv64's");
     }
 
     /// The code page shares the data page's 2 MiB slot, so the per-board
