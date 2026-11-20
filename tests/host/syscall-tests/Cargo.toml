@@ -473,6 +473,8 @@ irq-ack-canary = []
 irq-route-canary = []
 # Pulled in by #[path] from crates/core/syscall/src/invoke.rs.
 az-modules = []
+# Gate canary: the native module window moved off its format constant (az_window_is_format_const).
+az-window-moved-canary = []
 
 [dependencies]
 # The DeviceHost contract the pulled-in devhost files implement (`Who`).

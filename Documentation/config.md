@@ -476,6 +476,8 @@ The index lists every declared option: 1452.
 | `AUTORUN_MEM_PAGES` | `config/limits/Kconfig.limits` | Frame budget of the default topology's autorun row (pages) |
 | `AZ_KMOD_POOL_KIB` | `config/subsys/Kconfig.drivers` | Ring-0 module pool (KiB) |
 | `AZ_MODULES` | `config/subsys/Kconfig.drivers` | Native driver modules (.az) |
+| `AZ_MODULE_WINDOW_BASE` | `config/subsys/Kconfig.drivers` | Native module window: base address |
+| `AZ_MODULE_WINDOW_SIZE` | `config/subsys/Kconfig.drivers` | Native module window: size in bytes |
 | `AZ_MODULES_KERNEL` | `config/subsys/Kconfig.drivers` | Native driver modules loaded into the kernel (ring 0) |
 | `B2_HOLD_MIN_MS` | `config/kernel/Kconfig.effects` | Minimum hold of a device after the kernel drove it to its safe state (ms) |
 | `BENCH_MINIMAL` | `config/axes/Kconfig.build` | Benchmark kernel: boot only the idle and autorun tasks (vsbench) |
