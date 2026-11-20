@@ -1027,11 +1027,6 @@ mod tests {
             bind_budgeted(IRQ, OWNER, r, 1, Route::Any(0)),
             Err(BindError::Budget(IrqScRefusal::NoReservation))
         );
-        azos_sched::shim_rt_set(OWNER, Err(IrqScRefusal::Soft));
-        assert_eq!(
-            bind_budgeted(IRQ, OWNER, r, 1, Route::Any(0)),
-            Err(BindError::Budget(IrqScRefusal::Soft))
-        );
         assert!(__irq_binding_for_tests(IRQ).is_none());
 
         azos_sched::shim_rt_set(OWNER, Ok((3, false)));

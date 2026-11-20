@@ -653,7 +653,7 @@ impl<'t> Kernel<'t> {
             if q == 0 || q > dd || dd > t {
                 return Err(BootError::BadProfile(r));
             }
-            e.cbs = Cbs::new(q, t, dd, true, 0, 0);
+            e.cbs = Cbs::admitted(q, t, dd, 0, 0);
         }
 
         self.tasks[s] = Task {

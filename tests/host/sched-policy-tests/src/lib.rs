@@ -561,6 +561,88 @@ mod rt_core_tests {
         assert_eq!(b.used, 100, "charged while no band task ran");
     }
 
+    /// What one hart does, a tick at a time in the pick's order, under band
+    /// cap `pct`: R, a band task (level 4) on an admitted reservation of 30
+    /// per 100 ticks first released at tick 40, that always has work; U, a
+    /// band task (level 10) with no reservation that never blocks; F, a fair
+    /// task always ready. Returns the ticks R waited with budget left, and
+    /// F's least run time in a 1000-tick block past the first.
+    fn band_hart(pct: u32, blocks: u64) -> (u64, u64) {
+        const TH: u32 = 12;
+        let (w, q, t) = (1_000u64, 30u64, 100u64);
+        let density = density_ppm(q, t, 0).unwrap();
+        let cap = band_cap_unreserved(band_cap_ticks(w, pct), resv_window_ticks(w, density, q));
+        let mut band = Band::NEW;
+        let mut r = Cbs::admitted(q, t, t, 0, density);
+        r.band = true;
+        let (mut waited, mut f_block, mut f_min) = (0u64, 0u64, u64::MAX);
+        for now in 1..blocks * w {
+            if now % w == 0 {
+                if now / w > 1 {
+                    f_min = f_min.min(f_block);
+                }
+                f_block = 0;
+            }
+            if band.exhausted {
+                band.roll(now, w);
+            }
+            if now == 40 {
+                r.release(now);
+            }
+            r.replenish_if_due(now);
+            let skip = band.exhausted;
+            let r_ready = now >= 40 && r.eligible();
+            let r_runs = r_ready && !band_throttled(4, TH, band_window_free(false, r.band), skip);
+            let u_runs = !r_runs && !band_throttled(10, TH, band_window_free(false, false), skip);
+            if r_ready && !r_runs {
+                waited += 1;
+            }
+            let charged = if r_runs {
+                r.charge_running(1, now + 1);
+                band_charged(4, TH, band_window_free(false, r.band))
+            } else {
+                u_runs && band_charged(10, TH, band_window_free(false, false))
+            };
+            if charged {
+                band.start(now);
+                band.stop(now + 1, w, cap);
+            } else if !r_runs && !u_runs {
+                f_block += 1;
+            }
+        }
+        (waited, f_min)
+    }
+
+    /// The band window never skips admitted band work, with the band cap of
+    /// this build and with none (`RT_BAND_CAP_PCT=100`). Canary
+    /// `band-resv-canary` (the window polices reservations): R waits.
+    #[test]
+    fn band_window_never_skips_reservations() {
+        for pct in [azos_limits::RT_BAND_CAP_PCT as u32, 95, 100] {
+            let (waited, _) = band_hart(pct, 6);
+            assert_eq!(waited, 0, "cap {pct} %: an admitted band reservation waited {waited} ticks for the window");
+        }
+    }
+
+    /// Beside an admitted band reservation the band tasks without one get
+    /// the cap less what it may run in a window, so the fair task still gets
+    /// `100 - cap` of every window. Canary `band-cap-share-canary` (the full
+    /// cap): the fair task starves.
+    #[test]
+    fn band_window_leaves_fair_share() {
+        for pct in [azos_limits::RT_BAND_CAP_PCT as u32, 95] {
+            if pct >= 100 {
+                continue;
+            }
+            let (_, f_min) = band_hart(pct, 6);
+            let share = 1_000 - band_cap_ticks(1_000, pct);
+            assert!(f_min >= share, "cap {pct} %: the fair task got {f_min} of a 1000-tick window, below {share}");
+        }
+        assert_eq!(resv_window_ticks(1_000, 300_000, 30), 330);
+        assert_eq!(band_cap_unreserved(u64::MAX, 330), u64::MAX, "no cap stays no cap");
+        assert_eq!(band_cap_unreserved(950, 2_000), 0);
+    }
+
     // ── CBS ───────────────────────────────────────────────────────────────
 
     #[test]
@@ -680,6 +762,31 @@ mod rt_core_tests {
         c.exhaust(10);
         assert!(!c.throttled);
         assert_eq!((c.deadline, c.budget, c.overruns), (200, 10, 1));
+    }
+
+    /// The server the kernel admits throttles on its overrun: the soft rule
+    /// above has no kernel caller. Canary `rt-soft-canary`: red.
+    #[test]
+    fn an_admitted_overrun_throttles() {
+        let mut c = Cbs::admitted(10, 100, 100, 0, 100_000);
+        c.release(0);
+        assert_eq!(c.charge_running(10, 10), (true, true));
+        assert!(c.throttled && !c.eligible(), "an admitted server must stop at its budget");
+        assert_eq!(c.deadline, 100, "its deadline does not move");
+    }
+
+    /// The kernel cannot ask for a soft server: the request carries no such
+    /// field, admission builds [`Cbs::admitted`], and no other constructor is
+    /// called on the kernel side. Canary: put `hard` back in `Reservation`, or
+    /// call `Cbs::new` from `rt.rs`: red.
+    #[test]
+    fn kernel_admits_only_hard_servers() {
+        let rt = include_str!("../../../../crates/core/sched/src/rt.rs");
+        let req = &rt[rt.find("pub struct Reservation {").expect("Reservation")..];
+        let req = &req[..req.find("\n}\n").expect("end of Reservation")];
+        assert!(!req.contains("hard"), "the request names a CBS kind");
+        assert_eq!(rt.matches("Cbs::admitted(").count(), 1, "admission builds the hard server");
+        assert!(!rt.contains("Cbs::new("), "the kernel builds a server another way");
     }
 
     // ── cross-level admission ─────────────────────────────────────────────
@@ -1030,6 +1137,28 @@ mod rt_exemption {
         assert!(band_charged(10, 12, false));
         assert!(!band_charged(8, 12, true), "an exempt loop's run time is outside the cap");
         assert!(!band_charged(12, 12, false));
+    }
+
+    /// Every place `rt.rs` asks whether the window polices a task goes
+    /// through the one rule (`rt_core::band_window_free`), and every band
+    /// charge reads the hart's own budget, never the full cap. Canary: call
+    /// `band_throttled`/`band_charged` with a bare exemption, or charge
+    /// against `CAP`: red.
+    #[test]
+    fn window_sites_use_the_rule() {
+        let rt = include_str!("../../../../crates/core/sched/src/rt.rs");
+        let code: Vec<&str> = rt.lines().map(|l| l.split("//").next().unwrap_or("")).collect();
+        let sites = code.iter().filter(|l| l.contains("band_throttled(") || l.contains("band_charged(")).count();
+        assert_eq!(sites, 4, "the dispatch tail, pick_state, step_dl and the tick");
+        for (i, l) in code.iter().enumerate() {
+            if l.contains("band_throttled(") || l.contains("band_charged(") {
+                let near = code[i.saturating_sub(1)..=i].join(" ");
+                assert!(near.contains("band_window_free("), "line {}: {}", i + 1, l.trim());
+            }
+            if l.contains("WINDOW, ") && l.contains("CAP)") {
+                panic!("line {}: a band charge against the full cap: {}", i + 1, l.trim());
+            }
+        }
     }
 
     /// The flag is set only by kernel code, for the safety loops: no syscall

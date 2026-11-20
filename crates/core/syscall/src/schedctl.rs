@@ -148,7 +148,6 @@ pub fn sys_schedctl(target: u64, class: u64, prio: u64, runtime_us: u64, period_
                     runtime_us,
                     period_us,
                     deadline_us: 0,
-                    hard: true,
                     cpu_mask: 0,
                     band: true,
                     level: prio as u32,

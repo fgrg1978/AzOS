@@ -450,7 +450,7 @@ fn bud_server(_: usize) {
 fn bud_root(_: usize) {
     use azos_sched::rt::{self, Reservation};
     let me = azos_sched::idx_for_tid(azos_sched::current_task_tid()).unwrap_or(usize::MAX);
-    let r = Reservation { runtime_us: 8_000, period_us: 40_000, deadline_us: 0, hard: true, cpu_mask: 1, band: false, level: PRIO };
+    let r = Reservation { runtime_us: 8_000, period_us: 40_000, deadline_us: 0, cpu_mask: 1, band: false, level: PRIO };
     if rt::reserve(me, r).is_err() {
         BUD_RC.store(NO_RESERVATION, Ordering::Release);
         return;
@@ -676,7 +676,7 @@ fn dm_loop(_: usize) {
     let me = azos_sched::idx_for_tid(azos_sched::current_task_tid()).unwrap_or(usize::MAX);
     // A relative deadline inside the call's window: a call whose deadline is
     // before its reservation's is refused (the budget is promised only by then).
-    let r = Reservation { runtime_us: 6_000, period_us: DM_PERIOD_MS * 1_000, deadline_us: 10_000, hard: true, cpu_mask: 1, band: false, level: PRIO };
+    let r = Reservation { runtime_us: 6_000, period_us: DM_PERIOD_MS * 1_000, deadline_us: 10_000, cpu_mask: 1, band: false, level: PRIO };
     if rt::reserve(me, r).is_err() {
         DM_LOOP_RC.store(NO_RESERVATION, Ordering::Release);
         DM_LOOP_DONE.store(true, Ordering::Release);

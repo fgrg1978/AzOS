@@ -155,7 +155,6 @@ pub fn row_reservation(name: &[u8]) -> Option<azos_sched::rt::Reservation> {
         runtime_us: p.runtime_us as u64,
         period_us: p.period_us as u64,
         deadline_us: p.deadline_us as u64,
-        hard: true,
         cpu_mask,
         band: prio < MIN_TASK_PRIORITY,
         // What `resolve` applies to a row with a reservation (floor 0).

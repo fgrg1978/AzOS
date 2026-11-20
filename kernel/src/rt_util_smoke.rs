@@ -250,7 +250,7 @@ fn start(slot: usize, s: Spec) -> bool {
     unsafe { (*core::ptr::addr_of_mut!(SPECS))[slot] = Some(s) };
     let idx = azos_sched::task_create_affinity(NAMES[slot], periodic_task, slot, s.prio, s.hart as i8);
     let r = Reservation {
-        runtime_us: s.q_us, period_us: s.t_us, deadline_us: s.d_us, hard: true,
+        runtime_us: s.q_us, period_us: s.t_us, deadline_us: s.d_us, 
         cpu_mask: 1 << s.hart, band: s.prio < azos_sched::RT_PRIORITY_THRESHOLD, level: s.prio,
     };
     match rt::reserve(idx, r) {
@@ -377,7 +377,7 @@ fn phase_suspend() {
     unsafe { (*core::ptr::addr_of_mut!(SPECS))[1] = Some(b) };
     let idx = azos_sched::task_create_affinity(NAMES[1], suspender_task, 1, EDF_PRIO, 0);
     let ok = ok & rt::reserve(idx, Reservation {
-        runtime_us: b.q_us, period_us: b.t_us, deadline_us: b.d_us, hard: true, cpu_mask: 1, band: true,
+        runtime_us: b.q_us, period_us: b.t_us, deadline_us: b.d_us, cpu_mask: 1, band: true,
         level: EDF_PRIO,
     }).is_ok();
     let (jobs, misses) = collect("suspend", 2, |s| s == 0, end);
@@ -406,7 +406,7 @@ fn phase_mixed() {
     unsafe { (*core::ptr::addr_of_mut!(SPECS))[1] = Some(l) };
     let idx = azos_sched::task_create_affinity(NAMES[1], periodic_task, 1, l.prio, 0);
     let lr = rt::reserve(idx, Reservation {
-        runtime_us: l.q_us, period_us: l.t_us, deadline_us: l.d_us, hard: true, cpu_mask: 1,
+        runtime_us: l.q_us, period_us: l.t_us, deadline_us: l.d_us, cpu_mask: 1,
         band: true, level: l.prio,
     });
     // L counts only if it was admitted: refused, it runs without a

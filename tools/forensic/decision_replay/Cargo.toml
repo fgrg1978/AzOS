@@ -34,6 +34,9 @@ rt-proxy-canary = []
 cbs-recount-canary = []
 rt-dl-cap-canary = []
 ipc-budget-canary = []
+rt-soft-canary = []
+band-resv-canary = []
+band-cap-share-canary = []
 
 # Own workspace root: not a member of the kernel workspace.
 [workspace]
