@@ -14440,6 +14440,13 @@ host_job host_canary_row "irq: inline lines run beside rt canary" topology-tests
     inline_lines_refuse_rt_boot
 host_job host_canary_row "irq: inline lines unrecorded canary" topology-tests irq-inline-unrecorded-canary \
     inline_lines_are_recorded_elsewhere
+# Boot admission books the IRQ thread's share before the rows: a set that fits
+# with it is admitted, one that does not is refused at admission (irq-inline,
+# cause Booking), in any row order.
+host_job host_canary_row "irq: share not booked canary" topology-tests irq-book-skipped-canary \
+    irq_share_overfull_refused
+host_job host_canary_row "irq: share order canary" topology-tests irq-book-skipped-canary \
+    irq_share_any_row_order
 # The flight recorder's boot replay is bounded by the newest file, not the
 # history: a file opens with the latch, nonce floor and key pin as of its open,
 # the walk ends there, and once the names have wrapped the newest file is found

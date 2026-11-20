@@ -26,6 +26,7 @@ receives-dir-skipped-canary = ["azos_topology/receives-dir-skipped-canary"]
 # real-time rows; its fallback outside them leaves no record.
 irq-inline-runs-rt-canary = ["azos_topology/irq-inline-runs-rt-canary"]
 irq-inline-unrecorded-canary = ["azos_topology/irq-inline-unrecorded-canary"]
+irq-book-skipped-canary = ["azos_topology/irq-book-skipped-canary"]
 # Declared for the pulled file_cap.rs (`trees_covering_for_write`); its canary runs in syscall-tests.
 reserved-subtree-canary = []
 minted-pkg-write-canary = []

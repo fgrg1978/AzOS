@@ -38,6 +38,7 @@ topo-opt-nonscalar-canary = []
 # refuses the boot beside real-time rows; its fallback outside them leaves no record.
 irq-inline-runs-rt-canary = []
 irq-inline-unrecorded-canary = []
+irq-book-skipped-canary = []
 topo-same-lax-canary = []
 # Host canary (tests/host/topology-tests): `receives_dir` never reaches the row.
 receives-dir-skipped-canary = []
