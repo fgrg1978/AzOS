@@ -33,7 +33,7 @@ pub fn config_get(key: &[u8], out: &mut [u8]) -> i64 {
 }
 
 /// `config set <key> <val>`: store it, then apply the whole configuration
-/// to the subsystems, as the console always has. `NoSpace` when the key or
+/// to the subsystems. `NoSpace` when the key or
 /// value is too long or the table is full; `Denied` when the caller's Domain
 /// is held by its `config` envelope row from a key like this one (the effect
 /// gate wrote the refusal and its receipt; the store is untouched). A caller

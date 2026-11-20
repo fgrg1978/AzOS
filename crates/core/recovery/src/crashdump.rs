@@ -1,35 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The minidump of a ring-3 task that a fault killed: its layout, its bounds,
-//! the file slots it is written to and the report `why crash` prints.
+//! Minidump of a ring-3 task a fault killed: layout, bounds, file slots,
+//! and the report `why crash` prints.
 //!
-//! **What is in a dump.** The registers of the trap, a bounded window of the
-//! stack from the stack pointer up, the task's maps (runs of mapped pages and
-//! their permissions: the executable run holding `pc` gives the image's load
-//! address, which is what turns `pc` into a symbol), the last decision
-//! records of the kernel (`crates/core/decision`: why the kernel refused or
-//! denied what it did just before) and the SHA-256 of the task's image, the
-//! key the symbol file of that exact build is stored under. A kernel panic is
-//! not a dump: it keeps `/fat/CRASH.LOG` (`crates/fs/src/crash_log.rs`).
+//! Registers, a stack window from `sp` up, the task's maps (the executable
+//! run holding `pc` is the image load address), the kernel's last decision
+//! records, and the image SHA-256 (the key of that build's symbol file).
+//! A kernel panic is `/fat/CRASH.LOG`, not a dump.
 //!
-//! **Where it goes.** The Log and a file. The Log: a
-//! record of task and status on the flight recorder's ring, and the dump
-//! itself in the crash ring in the kernel (`kernel/src/trap/crash.rs`, left at
-//! once, with no I/O on the fault path). The file: beneath the faulting
-//! Domain's `Cap<Dir>` (never a global path): the ring's drain writes
-//! [`slot_rel`] into the root of the first write tree the Domain holds. The
-//! files are a ring of [`slot_rel`] names, so a crash loop cannot fill the
-//! volume: the oldest slot is rewritten ([`next_slot`]). They sit in the
-//! tree's root, not in a directory of their own, because the FAT32 backend
-//! of the VFS names root-directory files only (`Fat32Fs::key_for`).
+//! The fault path leaves the dump in the kernel crash ring with no I/O
+//! (`kernel/src/trap/crash.rs`). The drain writes [`slot_rel`] into the root
+//! of the faulting Domain's first write `Cap<Dir>` — never a global path.
+//! Not a subdirectory: FAT32 names root-directory files only
+//! (`Fat32Fs::key_for`). [`next_slot`] rewrites the oldest slot, so a crash
+//! loop cannot fill the volume.
 //!
-//! **Why this file names nothing but `core`.** The kernel encodes with it,
-//! `userspace/services/why` decodes and prints with it (`#[path]`, the same
-//! source, so the tool cannot drift from the writer), and the host tests run
-//! it unchanged (`tests/host/{panic-policy,regression}-tests`).
+//! Depends on `core` only. The kernel encodes; `userspace/services/why`
+//! decodes this same source (`#[path]`); the host tests run it unchanged.
 //!
-//! **Layout** (little endian; every offset is a multiple of 4, every section
-//! of 8):
+//! Layout (little endian; every offset a multiple of 4, every section of 8):
 //!
 //! ```text
 //!   0  magic "AZCD"        4  version u16        6  isa u8      7  nregs u8
@@ -70,8 +59,7 @@ pub const MAX_SLOTS: usize = 16;
 const MAP_BYTES: usize = 24;
 const DECISION_BYTES: usize = 48;
 
-/// The size of the largest dump for the given bounds: what a ring slot is
-/// sized to, and the bound `encode` enforces by construction.
+/// Largest dump for these bounds: the ring-slot size, and what `encode` will not exceed.
 pub const fn max_bytes(stack: usize, maps: usize, decisions: usize) -> usize {
     HEADER_BYTES + MAX_REGS * 8 + maps * MAP_BYTES + decisions * DECISION_BYTES + ((stack + 7) & !7)
 }
@@ -245,8 +233,7 @@ pub fn encoded_len(d: &Dump<'_>) -> Result<usize, Error> {
         + ((d.stack.len() + 7) & !7))
 }
 
-/// Write `d` to `out`: its length, or why it cannot be. The serial is zero
-/// until the file ring stamps it ([`set_serial`]).
+/// Write `d` to `out`: its length, or why not. Serial stays 0 until [`set_serial`].
 pub fn encode(d: &Dump<'_>, out: &mut [u8]) -> Result<usize, Error> {
     let len = encoded_len(d)?;
     if out.len() < len {
@@ -311,8 +298,7 @@ pub struct Peek {
     pub len: u32,
 }
 
-/// The first bytes of a dump file (at least 24): its serial, task and length,
-/// or `None` for anything that is not a dump of this version.
+/// First bytes of a dump (at least 24): serial, task and length, or `None`.
 pub fn peek(b: &[u8]) -> Option<Peek> {
     if b.len() < 24 || b[..4] != MAGIC || get_u16(b, 4) != VERSION {
         return None;
@@ -460,8 +446,7 @@ pub fn signal_name(status: i32) -> &'static str {
     }
 }
 
-/// How the report names the kernel's decision rules and verdicts: the table
-/// lives in `crates/core/decision`, which this file does not depend on.
+/// Rule and verdict names. The table lives in `crates/core/decision`, which this file does not depend on.
 #[derive(Clone, Copy)]
 pub struct Names {
     pub rule: fn(u8) -> &'static str,
@@ -475,8 +460,7 @@ fn hex(out: &mut impl Write, bytes: &[u8]) -> fmt::Result {
     Ok(())
 }
 
-/// The report `why crash <tid>` prints: one line a fact, registers four to a
-/// line, the stack as hex rows, the decisions oldest first.
+/// The `why crash <tid>` report: one fact a line, registers four to a line, stack as hex, decisions oldest first.
 pub fn write_report(v: &View<'_>, names: &Names, out: &mut impl Write) -> fmt::Result {
     write!(out, "crash dump {} ({}, layout v{})\n", v.serial(), v.isa().name(), VERSION)?;
     write!(out, "task    {} tid {} cpu {} at {} ticks\n", core::str::from_utf8(v.name()).unwrap_or("?"), v.tid(), v.cpu(), v.ticks())?;
@@ -532,14 +516,11 @@ pub fn write_line(v: &View<'_>, out: &mut impl Write) -> fmt::Result {
         v.serial(), v.tid(), core::str::from_utf8(v.name()).unwrap_or("?"), signal_name(v.status()), v.pc(), v.ticks())
 }
 
-// ── The file ring ────────────────────────────────────────────────────────────
-
 /// Longest [`slot_rel`] name.
 pub const REL_MAX: usize = 16;
 
-/// The name of file slot `slot` (`0..MAX_SLOTS`) relative to the Domain's tree:
-/// `CRASH3.DMP`, an 8.3 name the FAT32 volume takes. The same name opens it
-/// for reading beneath any `Cap<Dir>` that holds the tree.
+/// Slot `slot` (`0..MAX_SLOTS`) relative to the Domain's tree: `CRASH3.DMP`,
+/// an 8.3 name. The same name opens it under any `Cap<Dir>` that holds the tree.
 pub fn slot_rel(slot: usize, out: &mut [u8; REL_MAX]) -> usize {
     let d = b"0123456789abcdef"[slot % MAX_SLOTS];
     let name = [b'C', b'R', b'A', b'S', b'H', d, b'.', b'D', b'M', b'P'];
@@ -547,20 +528,15 @@ pub fn slot_rel(slot: usize, out: &mut [u8; REL_MAX]) -> usize {
     name.len()
 }
 
-/// The directories, relative to the root `/`, that a Domain's write tree can
-/// be in the topologies (`/fat`, `/tmp` and the installer's `/fat/PKG`): where
-/// a reader holding the root directory looks for dumps. The kernel writes in
-/// the root of whichever write tree the Domain's row holds, so a read-write
-/// tree the topology (`crates/core/topology/src/builder.rs`) adds is added here.
+/// Write-tree directories relative to `/` (`/fat`, `/tmp`, the installer's
+/// `/fat/PKG`): where a root-directory reader looks. The kernel writes in the
+/// root of the Domain's write tree, so a new one in the topology is added here.
 pub const DUMP_DIRS: [&str; 3] = ["fat", "tmp", "fat/PKG"];
 
-/// Longest [`slot_path`] (a [`DUMP_DIRS`] entry, `/`, a [`slot_rel`] name) and
-/// the NUL that ends it.
+/// Longest [`slot_path`]: a [`DUMP_DIRS`] entry, `/`, a [`slot_rel`] name, and the NUL.
 pub const PATH_MAX: usize = 16 + 1 + REL_MAX + 1;
 
-/// The NUL-terminated name of file slot `slot` in `dir` (a [`DUMP_DIRS`]
-/// entry), relative to the root directory: `fat/CRASH3.DMP`. How many bytes,
-/// the NUL not counted.
+/// NUL-terminated `dir/CRASHn.DMP` relative to the root. Bytes, not counting the NUL.
 pub fn slot_path(dir: &str, slot: usize, out: &mut [u8; PATH_MAX]) -> usize {
     let d = dir.as_bytes();
     out[..d.len()].copy_from_slice(d);
@@ -573,10 +549,9 @@ pub fn slot_path(dir: &str, slot: usize, out: &mut [u8; PATH_MAX]) -> usize {
     n
 }
 
-/// Which slot the next dump takes and the serial it gets: `serials[i]` is the
-/// serial of slot `i`'s dump, `None` for an empty or unreadable slot. An empty
-/// slot first, else the oldest (serials compare modulo 2^32); the new serial
-/// follows the newest, so the order survives a reboot.
+/// Next slot and its serial. `None` is empty. Empty first, else the oldest
+/// (serials compare modulo 2^32); the new serial follows the newest, so order
+/// survives a reboot.
 pub fn next_slot(serials: &[Option<u32>]) -> (usize, u32) {
     if serials.is_empty() {
         return (0, 1);

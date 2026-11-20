@@ -37,7 +37,6 @@ pub(crate) fn cmd_ota_keys(args: &[&[u8]; MAX_ARGS], argc: usize) {
             n += k as usize;
         }
         azos_fs::vfs_close(&mut fd_table, fd);
-        // The outcome is printed and recorded by `key_rotation_record`.
         azos_ota::key_set_apply(&rec[..n], &mut |o| key_rotation_record(o));
     } else if argc == 2 {
         let s = azos_ota::key_set_status();
