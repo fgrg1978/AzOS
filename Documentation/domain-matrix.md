@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 946. Domains: 11.
+Options and choices: 947. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 909 | 250 | 37 | 0 |
-| robot | 942 | 287 | 4 | 32 |
-| industrial | 910 | 272 | 36 | 0 |
-| automotive | 909 | 274 | 37 | 0 |
-| firmware | 863 | 195 | 83 | 0 |
-| iot-hmi | 909 | 272 | 37 | 0 |
-| wearable | 863 | 207 | 83 | 0 |
-| gateway | 909 | 267 | 37 | 0 |
-| desktop | 909 | 283 | 37 | 0 |
-| server | 909 | 279 | 37 | 0 |
-| microvm | 909 | 232 | 37 | 0 |
+| generic | 910 | 250 | 37 | 0 |
+| robot | 943 | 287 | 4 | 32 |
+| industrial | 911 | 273 | 36 | 0 |
+| automotive | 910 | 275 | 37 | 0 |
+| firmware | 864 | 196 | 83 | 0 |
+| iot-hmi | 910 | 273 | 37 | 0 |
+| wearable | 864 | 208 | 83 | 0 |
+| gateway | 910 | 268 | 37 | 0 |
+| desktop | 910 | 284 | 37 | 0 |
+| server | 910 | 280 | 37 | 0 |
+| microvm | 910 | 233 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -865,6 +865,7 @@ On by default in exactly one domain, available in others:
 | `KASLR_REQUIRE` | require: refuse to boot without a seed | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● |
 | `PT_PROTECTION_SOFT` | Page-table pool: software write window where the CPU has no supervisor key | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SLAB_HARDENED` | Harden the slab and buddy free lists (obfuscated links, safe unlink) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SYSCALL_VDSO_ONLY` | Native syscalls only from their vDSO entry (call-site check) | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `USER_ALLOC_GUARD_PAGES` | Ring-3 allocator: guard pages around blocks and large allocations | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `USER_ALLOC_POISON_FREED` | Ring-3 allocator: poison freed chunks and check the poison | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `USER_ALLOC_RANDOMIZE` | Ring-3 allocator: randomize chunk placement | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
