@@ -278,9 +278,13 @@ const _: () = {
     assert!(core::mem::offset_of!(IoRing, data_buf) == azos_abi::io_ring::DATA);
     assert!(core::mem::offset_of!(IoRing, sq_flags) == azos_abi::io_ring::SQ_FLAGS);
     assert!(core::mem::offset_of!(IoRing, deadline) == azos_abi::io_ring::DEADLINE);
-    // The deadline word is the structure's last field and fills its tail: no
-    // hidden padding after it, so the header's size is the structure's.
+    assert!(core::mem::offset_of!(IoRing, geometry) == azos_abi::io_ring::GEOMETRY);
+    // The geometry is the structure's last field and fills its tail: no hidden
+    // padding after it, so the header's size is the structure's.
     assert!(core::mem::size_of::<IoRing>() == azos_abi::io_ring::RING_LAYOUT_SIZE);
+    assert!(core::mem::size_of::<SqEntry>() == azos_abi::io_ring::SQ_ENTRY_SIZE);
+    assert!(core::mem::size_of::<CqEntry>() == azos_abi::io_ring::CQ_ENTRY_SIZE);
+    assert!(RING_GEOMETRY.fits());
     // Opcodes, flags and sizes ring 3 compiles against (`azos_abi::io_ring`).
     assert!(OP_NOP == azos_abi::io_ring::OP_NOP);
     assert!(OP_NET_SEND == azos_abi::io_ring::OP_NET_SEND);
@@ -310,8 +314,14 @@ const _: () = {
     assert!(RING_SQ_SIZE == azos_abi::io_ring::SQ_SIZE as usize);
     assert!(RING_CQ_SIZE == azos_abi::io_ring::CQ_SIZE as usize);
     assert!(RING_DATA_BUF_SIZE == azos_abi::io_ring::DATA_SIZE);
-    assert!(core::mem::size_of::<IoRing>() <= 4096);
+    assert!(core::mem::size_of::<IoRing>() <= azos_arch::PAGE_SIZE);
 };
+
+/// What the kernel writes at `azos_abi::io_ring::GEOMETRY`: this structure's
+/// layout (the offsets above pin it to the constants) in the one page
+/// `SYS_RING_SETUP` maps. Never read back: the page is ring 3's to write.
+const RING_GEOMETRY: azos_abi::io_ring::Geometry =
+    azos_abi::io_ring::Geometry::of_constants(azos_arch::PAGE_SIZE as u32);
 
 /// The shared ring structure (fits in ~4 KiB page).
 #[repr(C)]
@@ -342,6 +352,9 @@ pub struct IoRing {
     /// held to, absolute ns on `MONO`, 0 = none. Written by ring 3, read once
     /// per pass.
     pub deadline: AtomicU64,
+
+    /// `RING_GEOMETRY`, written at setup before the header and never again.
+    pub geometry: azos_abi::io_ring::Geometry,
 }
 
 // ---------------------------------------------------------------------------
@@ -886,6 +899,7 @@ fn create_core(owner_task: usize) -> Option<(u32, usize)> {
                     (*ring).cq_head.store(0, Ordering::Relaxed);
                     (*ring).cq_tail.store(0, Ordering::Relaxed);
                     (*ring).sq_flags.store(0, Ordering::Relaxed);
+                    core::ptr::write_volatile(core::ptr::addr_of_mut!((*ring).geometry), RING_GEOMETRY);
                     (*ring).header.store(azos_abi::io_ring::IO_RING_VERSION.to_word(), Ordering::Release);
                 }
                 return Some((LAYOUT.pack(i as u32, gen), phys));

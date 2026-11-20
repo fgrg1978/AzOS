@@ -48,6 +48,9 @@ dma-unmapped-twice-canary = []
 # Canary of the ring stubs' transport, never in a build (`libsys-tests` enables
 # it): a CallSlot queues its call in the first window, not its own.
 call-slot-window-canary = []
+# Canary of the ring page's geometry, never in a build (`libsys-tests` enables
+# it): setup ignores the page's geometry and uses the constants.
+ring-geometry-constant-canary = []
 # Canary of the anonymous map, never in a build (`libsys-tests` enables it): a
 # placed mapping is asked for without `EXACT`, so the kernel places it anywhere.
 anon-exact-dropped-canary = []

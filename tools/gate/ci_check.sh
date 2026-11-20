@@ -13838,6 +13838,7 @@ host_job host_canary_row "libsys: spawned task is its tid canary" libsys-tests s
 host_job host_canary_row "libsys: cqe tag mismatch canary" libsys-tests cqe-tag-mismatch-canary a_completion_carries_the_tag_its_entry_was_queued_with
 host_job host_canary_row "libsys: dma unmapped twice canary" libsys-tests dma-unmapped-twice-canary a_dma_binding_is_unmapped_exactly_once
 host_job host_canary_row "libsys: call slot window canary" libsys-tests call-slot-window-canary a_ring_stub_queues_on_its_slot_and_decodes_the_window
+host_job host_canary_row "libsys: ring geometry constant canary" libsys-tests ring-geometry-constant-canary a_page_geometry_is_obeyed
 # The typed files (libsys fs): a `Cap<Dir>` is never opened as a file. The
 # refusal is the VFS's; the canary skips its directory check.
 host_job host_canary_row "fs: a directory opens as a file canary" fs-tests dir-opens-as-file-canary a_directory_beneath_a_cap_dir_never_opens_as_a_file

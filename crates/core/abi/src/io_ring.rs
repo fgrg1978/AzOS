@@ -4,8 +4,11 @@
 //! ring sizes, opcodes and flag bits. ONE definition for both sides.
 //!
 //! `crates/core/ipc/src/io_ring.rs` (the kernel's `IoRing`) asserts at compile time
-//! that its `#[repr(C)]` layout and its opcode/flag constants equal these, and
-//! `crates/core/libsys/src/ioring.rs` re-exports them.
+//! that its `#[repr(C)]` layout and its opcode/flag constants equal these.
+//! Where the queues and the data buffer are, and how large, ring 3 reads from
+//! the page's [`Geometry`] (`crates/core/libsys/src/ring.rs`); the offset and
+//! size constants of those parts are what this kernel writes there. The
+//! header, `SQ_FLAGS`, `DEADLINE` and `GEOMETRY` stay where they are.
 
 use crate::version::Header;
 
@@ -36,9 +39,92 @@ pub const SQ_FLAGS: usize = 3608;
 /// carries it in the descriptor its interface reads, so the effect it causes is
 /// held to what is left of it; the entry is never refused for it.
 pub const DEADLINE: usize = 3616;
+/// The page's [`Geometry`], written by the kernel at setup before the header.
+pub const GEOMETRY: usize = DEADLINE + 8;
 /// The bytes of the page's layout, header included: what the header's `size` says.
-pub const RING_LAYOUT_SIZE: usize = DEADLINE + 8;
-/// The page's major. A field added after `DEADLINE`, an opcode or a flag is a
+pub const RING_LAYOUT_SIZE: usize = GEOMETRY + core::mem::size_of::<Geometry>();
+/// Bytes of one SQ entry.
+pub const SQ_ENTRY_SIZE: usize = 32;
+/// Bytes of one CQ entry.
+pub const CQ_ENTRY_SIZE: usize = 16;
+
+/// Where the parts of the ring page are, as the kernel that made it laid them
+/// out: byte offsets from the page's start, entry counts and lengths. Ring 3
+/// reads it once and uses nothing else for these parts, so a later kernel may
+/// move them (heads and tails on lines of their own) or resize them, and map
+/// more than one page, inside the same major.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Geometry {
+    /// `sq_head`, a `u32` the kernel advances.
+    pub sq_head_off: u32,
+    /// `sq_tail`, a `u32` ring 3 advances.
+    pub sq_tail_off: u32,
+    /// The SQ, `sq_entries` entries of [`SQ_ENTRY_SIZE`] bytes.
+    pub sq_off: u32,
+    /// SQ entries, a power of two.
+    pub sq_entries: u32,
+    /// `cq_head`, a `u32` ring 3 advances.
+    pub cq_head_off: u32,
+    /// `cq_tail`, a `u32` the kernel advances.
+    pub cq_tail_off: u32,
+    /// The CQ, `cq_entries` entries of [`CQ_ENTRY_SIZE`] bytes.
+    pub cq_off: u32,
+    /// CQ entries, a power of two.
+    pub cq_entries: u32,
+    /// The data buffer.
+    pub data_off: u32,
+    /// Bytes of the data buffer.
+    pub data_len: u32,
+    /// Bytes mapped at the page's address; every part lies inside them.
+    pub map_len: u32,
+    /// Zero in 1.0.
+    pub reserved: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<Geometry>() == 48 && GEOMETRY % 8 == 0);
+
+impl Geometry {
+    /// The geometry the constants of this module spell, in a mapping of
+    /// `map_len` bytes: what this kernel writes.
+    pub const fn of_constants(map_len: u32) -> Self {
+        Self {
+            sq_head_off: SQ_HEAD as u32,
+            sq_tail_off: SQ_TAIL as u32,
+            sq_off: SQ_ENTRIES as u32,
+            sq_entries: SQ_SIZE,
+            cq_head_off: CQ_HEAD as u32,
+            cq_tail_off: CQ_TAIL as u32,
+            cq_off: CQ_ENTRIES as u32,
+            cq_entries: CQ_SIZE,
+            data_off: DATA as u32,
+            data_len: DATA_SIZE as u32,
+            map_len,
+            reserved: 0,
+        }
+    }
+
+    /// Can ring 3 use it: entry counts that are powers of two, heads and tails
+    /// 4-aligned, the queues and the data buffer 8-aligned, and every part,
+    /// the fixed fields of this layout included, inside `map_len`.
+    pub const fn fits(&self) -> bool {
+        const fn inside(off: u32, len: u64, align: u32, map: u32) -> bool {
+            off % align == 0 && off as u64 + len <= map as u64
+        }
+        let m = self.map_len;
+        self.sq_entries.is_power_of_two()
+            && self.cq_entries.is_power_of_two()
+            && RING_LAYOUT_SIZE as u64 <= m as u64
+            && inside(self.sq_head_off, 4, 4, m)
+            && inside(self.sq_tail_off, 4, 4, m)
+            && inside(self.sq_off, self.sq_entries as u64 * SQ_ENTRY_SIZE as u64, 8, m)
+            && inside(self.cq_head_off, 4, 4, m)
+            && inside(self.cq_tail_off, 4, 4, m)
+            && inside(self.cq_off, self.cq_entries as u64 * CQ_ENTRY_SIZE as u64, 8, m)
+            && inside(self.data_off, self.data_len as u64, 8, m)
+    }
+}
+/// The page's major. A field added after `GEOMETRY`, an opcode or a flag is a
 /// minor; nothing that is there moves or changes meaning. Ring 3 refuses a
 /// page of another major (`libsys::ring::Ring::adopt`).
 pub const IO_RING_MAJOR: u16 = 1;

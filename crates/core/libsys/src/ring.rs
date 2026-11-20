@@ -6,7 +6,9 @@
 //! `Cap<IoRing>`, which frees the ring and unmaps the page.
 //!
 //! The page layout is `io_ring::IoRing` in `crates/core/ipc/src/io_ring.rs`,
-//! pinned against `azos_abi::io_ring` at compile time. The traps are the free
+//! pinned against `azos_abi::io_ring` at compile time. Where its queues and
+//! data buffer are, and how large, is read from the page's
+//! `azos_abi::io_ring::Geometry` at setup, never from the constants. The traps are the free
 //! functions [`setup`], [`enter`] and [`destroy`], so a program's syscall row
 //! can be derived from its `sys::ring::NAME(..)` calls
 //! (`tests/host/seccomp-tests`); the entry builders and [`Ring::pop`] trap
@@ -24,18 +26,20 @@ use super::{syscall1, syscall3};
 // The page layout, opcodes and flags: one definition in `crates/core/abi`, which the
 // kernel's `IoRing` is asserted against at compile time.
 pub use azos_abi::io_ring::{
-    CALL_REFUSED_WORDS, CALL_WINDOW, CALL_WORDS, CQ_ENTRIES, CQ_HEAD, CQ_SIZE, CQ_TAIL, CQE_F_DURABLE, CQE_F_HANDLE,
-    CQE_F_QUEUED, CQE_F_REFUSED, DATA, DATA_SIZE, DEADLINE, HEADER, IO_RING_MAJOR, IO_RING_MIN_MINOR, IO_RING_MIN_SIZE,
-    IO_RING_MINOR, IO_RING_VERSION, RING_LAYOUT_SIZE,
+    Geometry, CALL_REFUSED_WORDS, CALL_WINDOW, CALL_WORDS, CQE_F_DURABLE, CQE_F_HANDLE, CQE_F_QUEUED, CQE_F_REFUSED,
+    CQ_ENTRY_SIZE, DEADLINE, GEOMETRY, HEADER, IO_RING_MAJOR, IO_RING_MIN_MINOR, IO_RING_MIN_SIZE, IO_RING_MINOR,
+    IO_RING_VERSION, RING_LAYOUT_SIZE,
     OP_BLOCK_READ, OP_BLOCK_WRITE, OP_BUF_REGISTER, OP_BUF_UNREGISTER, OP_CALL, OP_FILE_READ, OP_FILE_WRITE, OP_FSYNC,
-    OP_NET_ACCEPT, OP_NET_CONNECT, OP_NET_RECV, OP_NET_SEND, OP_NOP, OP_NOTIFY_WAIT, OP_SQPOLL_START, OP_TIMER, SQ_ENTRIES, SQ_FLAGS,
-    SQE_F_FIXED, SQE_F_LINK, SQ_F_NEED_WAKEUP, SQ_F_SQPOLL, SQ_HEAD, SQ_SIZE, SQ_TAIL,
+    OP_NET_ACCEPT, OP_NET_CONNECT, OP_NET_RECV, OP_NET_SEND, OP_NOP, OP_NOTIFY_WAIT, OP_SQPOLL_START, OP_TIMER, SQ_FLAGS,
+    SQE_F_FIXED, SQE_F_LINK, SQ_ENTRY_SIZE, SQ_F_NEED_WAKEUP, SQ_F_SQPOLL,
 };
 
-/// An io_ring this task holds: its handle and the address of its page.
+/// An io_ring this task holds: its handle, the address of its page and the
+/// page's geometry as setup read it.
 pub struct Ring {
     cap: Cap<IoRing>,
     va: usize,
+    geo: Geometry,
 }
 
 /// Where an entry's bytes are: a window of the ring's data buffer, or a range
@@ -192,19 +196,28 @@ impl azos_idl::RingTransport for CallSlot<'_> {
 
 impl Ring {
     /// The ring `cap` names, whose page is mapped at `va`: refused (and `cap`
-    /// closed) for an address that is no page or a page whose header this ABI
-    /// does not read (`azos_abi::version::check`).
+    /// closed) for an address that is no page, a page whose header this ABI
+    /// does not read (`azos_abi::version::check`), or a geometry whose parts do
+    /// not fit the mapping it states ([`Geometry::fits`]).
     pub(crate) fn adopt(cap: Cap<IoRing>, va: usize) -> Result<Ring, RingError> {
         if va == 0 || va % 4096 != 0 {
             return Err(RingError::Fault);
         }
-        let ring = Ring { cap, va };
+        let mut ring = Ring { cap, va, geo: Geometry::default() };
         let w = ring.word64(HEADER).load(Ordering::Acquire);
         let h = azos_abi::version::Header::from_word(w);
-        match azos_abi::version::check(h, IO_RING_MAJOR, IO_RING_MIN_MINOR, IO_RING_MIN_SIZE) {
-            Ok(()) => Ok(ring),
-            Err(_) => Err(RingError::Abi),
+        if azos_abi::version::check(h, IO_RING_MAJOR, IO_RING_MIN_MINOR, IO_RING_MIN_SIZE).is_err() {
+            return Err(RingError::Abi);
         }
+        // SAFETY: the header says the layout holds `GEOMETRY`, 8-aligned in the
+        // page; the kernel wrote it before the header the load above acquired.
+        let geo = unsafe { core::ptr::read_volatile((va + GEOMETRY) as *const Geometry) };
+        let geo = if cfg!(feature = "ring-geometry-constant-canary") { Geometry::of_constants(4096) } else { geo };
+        if !geo.fits() {
+            return Err(RingError::Abi);
+        }
+        ring.geo = geo;
+        Ok(ring)
     }
 
     /// The ring's handle, for a port binding.
@@ -214,10 +227,11 @@ impl Ring {
     }
 
     #[inline(always)]
-    fn word(&self, off: usize) -> &AtomicU32 {
+    fn word(&self, off: u32) -> &AtomicU32 {
         // SAFETY: `va` is the ring page, mapped user RW while the handle
-        // lives, and every offset used is a 4-aligned field of it.
-        unsafe { &*((self.va + off) as *const AtomicU32) }
+        // lives, and every offset used is a 4-aligned field inside the mapping
+        // (`Geometry::fits`).
+        unsafe { &*((self.va + off as usize) as *const AtomicU32) }
     }
 
     #[inline(always)]
@@ -237,8 +251,8 @@ impl Ring {
     }
 
     /// Queue an entry that does nothing and completes 0. Every builder answers
-    /// `false` when the SQ holds `SQ_SIZE` entries the kernel has not
-    /// consumed (nothing is written then).
+    /// `false` when the SQ is full of entries the kernel has not consumed
+    /// (nothing is written then).
     #[inline(always)]
     pub fn nop(&self, tag: u64) -> bool {
         self.push(OP_NOP, 0, [0, 0, 0], 0, tag)
@@ -327,7 +341,7 @@ impl Ring {
     #[inline(always)]
     pub fn call(&self, ep: CapRef<'_, Endpoint>, window: u32, words: &[u64], tag: u64) -> bool {
         let at = window as usize;
-        if words.is_empty() || words.len() > CALL_WORDS || at % 8 != 0 || at > DATA_SIZE - CALL_WINDOW {
+        if words.is_empty() || words.len() > CALL_WORDS || at % 8 != 0 || at + CALL_WINDOW > self.data_len() {
             return false;
         }
         if self.room() == 0 {
@@ -336,7 +350,7 @@ impl Ring {
         let win = self.data() as usize + at;
         for (i, w) in words.iter().enumerate() {
             // SAFETY: inside the data buffer (checked above), 8-aligned (the page
-            // and `DATA` are, and so is `window`); the kernel reads it only after
+            // and its data offset are, and so is `window`); the kernel reads it only after
             // the `sq_tail` store `push` makes.
             unsafe { core::ptr::write_volatile((win + i * 8) as *mut u64, *w) };
         }
@@ -349,7 +363,7 @@ impl Ring {
     pub fn reply(&self, window: u32) -> [u64; CALL_WORDS] {
         let mut out = [0u64; CALL_WORDS];
         let at = window as usize;
-        if at % 8 != 0 || at > DATA_SIZE - CALL_WINDOW {
+        if at % 8 != 0 || at + CALL_WINDOW > self.data_len() {
             return out;
         }
         let win = self.data() as usize + at;
@@ -389,14 +403,15 @@ impl Ring {
         // One read of the page address: the volatile stores below would make
         // the compiler read it again for the `sq_tail` store.
         let va = self.va;
+        let g = &self.geo;
         // SAFETY: as in `word`.
-        let sq_tail = unsafe { &*((va + SQ_TAIL) as *const AtomicU32) };
+        let sq_tail = unsafe { &*((va + g.sq_tail_off as usize) as *const AtomicU32) };
         let tail = sq_tail.load(Ordering::Relaxed);
-        let head = self.word(SQ_HEAD).load(Ordering::Acquire);
-        if tail.wrapping_sub(head) >= SQ_SIZE {
+        let head = self.word(g.sq_head_off).load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= g.sq_entries {
             return false;
         }
-        let e = va + SQ_ENTRIES + (tail % SQ_SIZE) as usize * 32;
+        let e = va + g.sq_off as usize + (tail & (g.sq_entries - 1)) as usize * SQ_ENTRY_SIZE;
         // SAFETY: an SQ slot of the ring page; the kernel reads it only after
         // the `sq_tail` store below publishes it.
         unsafe {
@@ -412,18 +427,18 @@ impl Ring {
         true
     }
 
-    /// SQ entries free for the builders: `SQ_SIZE` less those the kernel has
-    /// not consumed yet.
+    /// SQ entries free for the builders: the SQ's entries less those the
+    /// kernel has not consumed yet.
     #[inline(always)]
     pub fn room(&self) -> u32 {
-        let tail = self.word(SQ_TAIL).load(Ordering::Relaxed);
-        SQ_SIZE.saturating_sub(tail.wrapping_sub(self.word(SQ_HEAD).load(Ordering::Acquire)))
+        let tail = self.word(self.geo.sq_tail_off).load(Ordering::Relaxed);
+        self.geo.sq_entries.saturating_sub(tail.wrapping_sub(self.word(self.geo.sq_head_off).load(Ordering::Acquire)))
     }
 
     /// Does an SQ poller run this ring ([`Ring::sqpoll_start`] completed 0)?
     #[inline(always)]
     pub fn polled(&self) -> bool {
-        self.word(SQ_FLAGS).load(Ordering::Acquire) & SQ_F_SQPOLL != 0
+        self.word(SQ_FLAGS as u32).load(Ordering::Acquire) & SQ_F_SQPOLL != 0
     }
 
     /// For a polled ring, after queueing: has the poller parked, so that one
@@ -434,18 +449,19 @@ impl Ring {
     #[inline(always)]
     pub fn needs_wakeup(&self) -> bool {
         core::sync::atomic::fence(Ordering::SeqCst);
-        self.word(SQ_FLAGS).load(Ordering::SeqCst) & SQ_F_NEED_WAKEUP != 0
+        self.word(SQ_FLAGS as u32).load(Ordering::SeqCst) & SQ_F_NEED_WAKEUP != 0
     }
 
     /// Take the oldest completion, if any.
     #[inline(always)]
     pub fn pop(&self) -> Option<Cqe> {
-        let head = self.word(CQ_HEAD).load(Ordering::Relaxed);
-        let tail = self.word(CQ_TAIL).load(Ordering::Acquire);
+        let g = &self.geo;
+        let head = self.word(g.cq_head_off).load(Ordering::Relaxed);
+        let tail = self.word(g.cq_tail_off).load(Ordering::Acquire);
         if head == tail {
             return None;
         }
-        let c = self.va + CQ_ENTRIES + (head % CQ_SIZE) as usize * 16;
+        let c = self.va + g.cq_off as usize + (head & (g.cq_entries - 1)) as usize * CQ_ENTRY_SIZE;
         // SAFETY: a CQ slot the kernel published before the `cq_tail` load.
         let cqe = unsafe {
             Cqe {
@@ -457,19 +473,25 @@ impl Ring {
                 flags: core::ptr::read_volatile((c + 12) as *const u32),
             }
         };
-        self.word(CQ_HEAD).store(head.wrapping_add(1), Ordering::Release);
+        self.word(g.cq_head_off).store(head.wrapping_add(1), Ordering::Release);
         Some(cqe)
     }
 
     /// Completions published and not yet taken.
     #[inline(always)]
     pub fn ready(&self) -> u32 {
-        self.word(CQ_TAIL).load(Ordering::Acquire).wrapping_sub(self.word(CQ_HEAD).load(Ordering::Relaxed))
+        self.word(self.geo.cq_tail_off).load(Ordering::Acquire).wrapping_sub(self.word(self.geo.cq_head_off).load(Ordering::Relaxed))
     }
 
     /// The data buffer, where [`Buf::Data`] windows and call windows are.
     #[inline(always)]
     pub fn data(&self) -> *mut u8 {
-        (self.va + DATA) as *mut u8
+        (self.va + self.geo.data_off as usize) as *mut u8
+    }
+
+    /// Bytes of the data buffer.
+    #[inline(always)]
+    pub fn data_len(&self) -> usize {
+        self.geo.data_len as usize
     }
 }

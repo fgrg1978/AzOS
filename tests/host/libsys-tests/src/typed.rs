@@ -783,7 +783,8 @@ mod rings_ports_calls {
     use azos_abi::invoke::{DOMAIN_CREATE_ENDPOINT, DOMAIN_CREATE_PORT, PORT_BIND, PORT_DESTROY};
     use azos_abi::syscall_nr::*;
     use azos_abi::version::Header;
-    use ring::{Buf, Ring, CALL_WINDOW, CALL_WORDS, CQ_ENTRIES, CQ_TAIL, DATA, DATA_SIZE, HEADER, IO_RING_VERSION, SQ_ENTRIES, SQ_SIZE};
+    use azos_abi::io_ring::{CQ_ENTRIES, CQ_TAIL, DATA, DATA_SIZE, SQ_ENTRIES, SQ_SIZE, SQ_TAIL};
+    use ring::{Buf, Geometry, Ring, CALL_WINDOW, CALL_WORDS, GEOMETRY, HEADER, IO_RING_VERSION};
 
     fn word<T: CapTarget>(slot: u16) -> u32 {
         CapHandle::pack(T::TYPE, 3, slot).as_raw()
@@ -808,10 +809,23 @@ mod rings_ports_calls {
     #[repr(align(4096))]
     struct Page([u8; 4096]);
 
+    /// A ring page as this kernel writes it: the header and the constants' geometry.
     fn page(version: Header) -> Box<Page> {
         let mut p = Box::new(Page([0; 4096]));
         p.0[HEADER..HEADER + 8].copy_from_slice(&version.to_word().to_le_bytes());
+        put_geometry(&mut p, Geometry::of_constants(4096));
         p
+    }
+
+    /// Write `g` at `GEOMETRY`, its words in field order.
+    fn put_geometry(p: &mut Page, g: Geometry) {
+        let words = [
+            g.sq_head_off, g.sq_tail_off, g.sq_off, g.sq_entries, g.cq_head_off, g.cq_tail_off, g.cq_off,
+            g.cq_entries, g.data_off, g.data_len, g.map_len, g.reserved,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            p.0[GEOMETRY + 4 * i..GEOMETRY + 4 * i + 4].copy_from_slice(&w.to_ne_bytes());
+        }
     }
 
     fn ring_over(p: &mut Page) -> Ring {
@@ -866,7 +880,7 @@ mod rings_ports_calls {
     }
 
     /// **`set_deadline` writes the page's deadline word and nothing else**: the
-    /// 8 bytes at `DEADLINE`, the last of the layout, and no neighbour.
+    /// 8 bytes at `DEADLINE`, and no neighbour (the geometry follows it).
     /// Canary: write at `HEADER` instead: the header is overwritten and the
     /// first assertion goes red.
     #[test]
@@ -875,11 +889,13 @@ mod rings_ports_calls {
         let mut p = page(IO_RING_VERSION);
         let r = ring_over(&mut p);
         r.set_deadline(0x1122_3344_5566_7788);
-        assert_eq!(DEADLINE + 8, RING_LAYOUT_SIZE, "the layout's last word");
+        assert_eq!(DEADLINE + 8, GEOMETRY, "the geometry follows the word");
         assert_eq!(DEADLINE % 8, 0, "8-aligned");
         assert_eq!(&p.0[DEADLINE..DEADLINE + 8], &0x1122_3344_5566_7788u64.to_ne_bytes());
         assert_eq!(&p.0[HEADER..HEADER + 8], &IO_RING_VERSION.to_word().to_le_bytes(), "the header is untouched");
-        assert!(p.0[DEADLINE + 8..].iter().all(|b| *b == 0), "nothing past the word");
+        let geo = page(IO_RING_VERSION);
+        assert_eq!(&p.0[GEOMETRY..RING_LAYOUT_SIZE], &geo.0[GEOMETRY..RING_LAYOUT_SIZE], "the geometry is untouched");
+        assert!(p.0[RING_LAYOUT_SIZE..].iter().all(|b| *b == 0), "nothing past the layout");
         r.set_deadline(0);
         assert_eq!(&p.0[DEADLINE..DEADLINE + 8], &[0u8; 8], "0 is no deadline");
         drop(r);
@@ -1072,8 +1088,77 @@ mod rings_ports_calls {
         assert!(!r.call(ep, 0, &[0; CALL_WORDS + 1], 0));
         assert!(!r.call(ep, 4, &[1], 0));
         assert!(!r.call(ep, last + 8, &[1], 0));
-        assert_eq!(p.0[ring::SQ_TAIL..ring::SQ_TAIL + 4], [0; 4], "sq_tail moved");
+        assert_eq!(p.0[SQ_TAIL..SQ_TAIL + 4], [0; 4], "sq_tail moved");
         assert!(r.call(ep, last, &[1; CALL_WORDS], 0));
+    }
+
+    /// **Entries, completions and windows go where the page's geometry puts
+    /// them**, not where the constants do: heads and tails on lines of their
+    /// own, 16 SQ entries, 64 CQ entries, a 1 KiB data buffer, both queues
+    /// wrapping. A geometry that does not fit its mapping is refused and the
+    /// handle closed. Canary `ring-geometry-constant-canary`: the constants
+    /// are used, and the SQ holds 32.
+    #[test]
+    fn a_page_geometry_is_obeyed() {
+        let g = Geometry {
+            sq_head_off: 64, sq_tail_off: 128, sq_off: 192, sq_entries: 16,
+            cq_head_off: 704, cq_tail_off: 768, cq_off: 832, cq_entries: 64,
+            data_off: 1856, data_len: 1024, map_len: 4096, reserved: 0,
+        };
+        assert!(g.fits());
+        let mut p = page(IO_RING_VERSION);
+        put_geometry(&mut p, g);
+        let r = ring_over(&mut p);
+        let u32_at = |p: &Page, o: usize| u32::from_ne_bytes(p.0[o..o + 4].try_into().unwrap());
+        let put = |p: &mut Page, o: usize, v: u32| p.0[o..o + 4].copy_from_slice(&v.to_ne_bytes());
+        let sq_tag = |p: &Page, i: usize| u64::from_ne_bytes(p.0[192 + i * 32 + 24..192 + i * 32 + 32].try_into().unwrap());
+
+        assert_eq!(r.room(), 16);
+        for i in 0..16 {
+            assert!(r.nop(100 + i));
+        }
+        assert!(!r.nop(0), "16 entries fill the SQ");
+        assert_eq!((u32_at(&p, 128), u32_at(&p, SQ_TAIL)), (16, 0), "the tail is the geometry's");
+        assert_eq!((sq_tag(&p, 0), sq_tag(&p, 15)), (100, 115));
+        put(&mut p, 64, 16);
+        assert!(r.nop(7));
+        assert_eq!(sq_tag(&p, 0), 7, "the 17th entry wraps to slot 0");
+
+        put(&mut p, 704, 63);
+        for (i, tag) in [(63usize, 0xC63u64), (0, 0xC64)] {
+            let c = 832 + i * 16;
+            p.0[c..c + 8].copy_from_slice(&tag.to_ne_bytes());
+        }
+        put(&mut p, 768, 65);
+        assert_eq!(r.ready(), 2);
+        assert_eq!((r.pop().map(|c| c.tag()), r.pop().map(|c| c.tag())), (Some(0xC63), Some(0xC64)));
+        assert!(r.pop().is_none());
+        assert_eq!(u32_at(&p, 704), 65, "the head is the geometry's");
+
+        assert_eq!((r.data() as usize - p.0.as_ptr() as usize, r.data_len()), (1856, 1024));
+        let ep = CapRef::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(4)).unwrap();
+        put(&mut p, 64, 17);
+        let last = (1024 - CALL_WINDOW) as u32;
+        assert!(!r.call(ep, last + 8, &[1], 0), "a window past the geometry's buffer");
+        assert!(r.call(ep, last, &[0xAB], 0));
+        assert_eq!(word_at(&p, 1856 + last as usize), 0xAB);
+
+        let w = word::<targets::IoRing>(2);
+        for bad in [
+            Geometry { sq_entries: 24, ..g },
+            Geometry { cq_entries: 0, ..g },
+            Geometry { cq_off: 4096 - 512, ..g },
+            Geometry { data_off: 1860, ..g },
+            Geometry { sq_tail_off: 4094, ..g },
+            Geometry { map_len: 2048, ..g },
+        ] {
+            let mut q = page(IO_RING_VERSION);
+            put_geometry(&mut q, bad);
+            kernel(&[w as isize]);
+            set(|k| k.ring_va = q.0.as_mut_ptr() as u64);
+            assert_eq!(ring::setup().err(), Some(RingError::Abi), "{bad:?}");
+            assert_eq!(closed(), vec![w], "the handle of a ring it cannot use is closed");
+        }
     }
 
     /// `room` counts the SQ entries a builder may still fill; a full SQ takes

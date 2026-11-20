@@ -268,8 +268,9 @@ fn a_ring_destroyed_after_an_exec_leaves_the_new_images_mapping() {
     assert!(azos_mm::vmm::translate_user(pt2, va, true).is_some(), "the new image's page was unmapped");
 }
 
-/// **The kernel writes the version header at setup**, readable at
-/// `azos_abi::io_ring::HEADER` through the task's own mapping.
+/// **The kernel writes the version header and the geometry at setup**,
+/// readable at `azos_abi::io_ring::HEADER` and `GEOMETRY` through the task's
+/// own mapping: the constants' layout in one page.
 ///
 /// **Canary.** Delete the `header.store(..)` in `io_ring_create`: this goes
 /// red (the page is zeroed, so the word reads 0). Store another major: red.
@@ -286,6 +287,14 @@ fn the_kernel_writes_the_layout_version_at_setup() {
     // The kernel's own view of the same page agrees.
     assert_eq!(unsafe { (*ring).header.load(Ordering::Acquire) }, h.to_word());
     assert_eq!(unsafe { (*ring).deadline.load(Ordering::Acquire) }, 0, "no pass deadline until ring 3 writes one");
+    let mut geo = [0u8; 48];
+    assert!(azos_sched::copy_from_user(geo.as_mut_ptr(), va + azos_abi::io_ring::GEOMETRY, geo.len()));
+    let want = azos_abi::io_ring::Geometry::of_constants(azos_arch::PAGE_SIZE as u32);
+    let words: Vec<u32> = geo.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    assert_eq!(words[..4], [want.sq_head_off, want.sq_tail_off, want.sq_off, want.sq_entries], "the SQ's geometry");
+    assert_eq!(words[4..8], [want.cq_head_off, want.cq_tail_off, want.cq_off, want.cq_entries], "the CQ's geometry");
+    assert_eq!(words[8..], [want.data_off, want.data_len, want.map_len, 0], "the data buffer and the mapping");
+    assert!(want.fits());
     assert_eq!(sys_ioring_destroy_typed(cap), 0);
 }
 
