@@ -476,6 +476,13 @@ pub enum Rule {
     /// (`azos_irq::lines::msi_drop`). One record per throttle episode of a
     /// binding, at the replenishment that ends it or when the binding goes.
     MsiDrop,
+    /// The kernel's own interrupt lines stay in the interrupt handler,
+    /// unbudgeted: the IRQ thread's reservation was refused, it had no port,
+    /// a line's bind was refused, or the ISA threads none (Kconfig
+    /// `IRQ_THREADED`, `kernel/src/irq_thread.rs`). Refused beside the
+    /// topology's real-time rows with Kconfig `IRQ_INLINE_REFUSES_RT`: the
+    /// boot stops.
+    IrqInline,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -1683,6 +1690,14 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["line", "dropped", "total"],
         rejected_if_yes: "-",
         rejected_if_no: "queue the deliveries: an MSI cannot be masked, so a handler out of budget would be woken past its admitted share",
+    },
+    RuleInfo {
+        // `cause` is `azos_topology::boot_admission::InlineCause::code`.
+        name: "irq-inline",
+        subject: "cpu",
+        fields: ["lines", "cause", "rt_rows"],
+        rejected_if_yes: "halt the boot: no real-time row is admitted beside the unbudgeted lines, or Kconfig IRQ_INLINE_REFUSES_RT is off, or the cause is a line registered after the boot or an ISA that threads none",
+        rejected_if_no: "run the kernel's lines unbudgeted in the interrupt handler: the real-time rows were admitted on a CPU whose load does not count that time",
     },
 ];
 

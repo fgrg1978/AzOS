@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 945. Domains: 11.
+Options and choices: 946. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 908 | 250 | 37 | 0 |
-| robot | 941 | 286 | 4 | 32 |
-| industrial | 909 | 271 | 36 | 0 |
-| automotive | 908 | 273 | 37 | 0 |
-| firmware | 862 | 195 | 83 | 0 |
-| iot-hmi | 908 | 272 | 37 | 0 |
-| wearable | 862 | 207 | 83 | 0 |
-| gateway | 908 | 267 | 37 | 0 |
-| desktop | 908 | 283 | 37 | 0 |
-| server | 908 | 279 | 37 | 0 |
-| microvm | 908 | 232 | 37 | 0 |
+| generic | 909 | 250 | 37 | 0 |
+| robot | 942 | 287 | 4 | 32 |
+| industrial | 910 | 272 | 36 | 0 |
+| automotive | 909 | 274 | 37 | 0 |
+| firmware | 863 | 195 | 83 | 0 |
+| iot-hmi | 909 | 272 | 37 | 0 |
+| wearable | 863 | 207 | 83 | 0 |
+| gateway | 909 | 267 | 37 | 0 |
+| desktop | 909 | 283 | 37 | 0 |
+| server | 909 | 279 | 37 | 0 |
+| microvm | 909 | 232 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -976,6 +976,7 @@ On by default in exactly one domain, available in others:
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `CONTROL_TXN_TICKS` | Control plane: transactional ticks (rollback recoverable faults) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `IRQ_INLINE_REFUSES_RT` | IRQ thread refused: refuse the boot beside real-time rows | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IRQ_THREADED` | Interrupts as scheduled objects: the handler runs on a hard reservation | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `NOHZ_FULL` | Tickless busy CPUs: an isolated CPU running one real-time task stops its tick | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `QOS_TIMER_TOLERANCE` | QoS timer tolerance: a task's QoS tier lets its timers fire late and share wake-ups | ○ | ● | ● | ● | ○ | ● | ● | ○ | ● | ○ | ○ |

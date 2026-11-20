@@ -34,6 +34,10 @@ topo-major-newer-canary = []
 topo-minor-exact-canary = []
 topo-minor-unmarked-canary = []
 topo-opt-nonscalar-canary = []
+# Host canaries (tests/host/topology-tests `boot_admission_tests`): a refused IRQ thread never
+# refuses the boot beside real-time rows; its fallback outside them leaves no record.
+irq-inline-runs-rt-canary = []
+irq-inline-unrecorded-canary = []
 topo-same-lax-canary = []
 # Host canary (tests/host/topology-tests): `receives_dir` never reaches the row.
 receives-dir-skipped-canary = []
