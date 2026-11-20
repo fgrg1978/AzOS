@@ -1,66 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The vCPU loop: enter the guest, serve what stopped it, enter again.
+//! vCPU loop: enter the guest, serve the exit, enter again.
 //!
-//! One vCPU is one kernel thread running [`run`] on a hart that holds no
-//! deadline reservation ([`crate::vcpu::pick_hart`]). The loop is the same on
-//! the three ISAs: the entry is [`Hypervisor::enter`], which answers the exit
-//! already decoded, and everything the loop needs from the kernel (the lock
-//! around the monitor's tables, the ring page, the event port, sleeping) is
-//! the [`RunHost`] the kernel implements, so the whole loop runs under the
-//! host tests.
+//! One thread per vCPU, on a hart with no deadline reservation. The kernel
+//! supplies [`RunHost`]. MMIO in the interrupt-controller window is served in
+//! place ([`RunHost::intc_mmio`]). A store the envelope forbids is dropped and
+//! recorded (`Rule::GuestEgress`). Other decoded device MMIO is a [`Trap`];
+//! the vCPU waits for its [`Completion`]. MMIO nowhere registered reads as 0
+//! and drops stores. `Wait` sleeps until a virtual interrupt or a stop.
+//! `HostInterrupt` yields the hart. A hypercall goes through
+//! [`Hypervisor::hypercall`]; fences it asked of other vCPUs finish before the
+//! guest runs on. Anything else (CPUID, system registers, port I/O, an
+//! undecoded fault, an unserved hypercall) faults the vCPU ([`fault_code`]).
+//! A hypercall that ends the machine is [`shutdown_code`].
 //!
-//! # What an exit becomes
-//!
-//! | exit | served as |
-//! |------|-----------|
-//! | decoded MMIO load / store in the window of the VM's interrupt controller (riscv64: the PLIC) | served in place by [`RunHost::intc_mmio`]: no trap, no device model |
-//! | decoded MMIO load / store in a registered window | a [`Trap`] posted on the ring; the vCPU waits for its [`Completion`] (the device model's answer) |
-//! | decoded MMIO anywhere else | a bus that answers 0 and drops stores |
-//! | a *store* to a window of a backend the VM's envelope forbids ([`crate::backend::allows`]) | refused: dropped, recorded as `Rule::GuestEgress` |
-//! | `Wait` (`wfi`, `hlt`) | the thread sleeps until a virtual interrupt is raised or a stop is asked |
-//! | `HostInterrupt` | the thread gives the hart up and enters again |
-//! | `Hypercall` (the firmware interface a guest boots through: the SBI on riscv64) | served by the ISA through [`RunHost::hypercall_host`] ([`Hypervisor::hypercall`]): answered (the fences it asked of other vCPUs done before the guest runs on), or the vCPU ends, or the guest ends the machine |
-//! | anything else | the vCPU **faults**: the thread ends and [`fault_code`] says why |
-//!
-//! "Anything else" is CPUID, trapped system registers, port I/O, undecoded
-//! stage-2 faults, a shutdown, and a hypercall the ISA or the host does not
-//! serve. Serving them is the guest-boot step's (S6); until then a guest that
-//! reaches one stops where it is, visibly, instead of being answered with a
-//! guess.
-//!
-//! A hypercall that ends the machine (SBI `system_reset`) ends the thread
-//! with [`fault::SHUTDOWN`] and the reset kind and reason in the detail
-//! ([`shutdown_code`]); the VM's state then reads as the end of a machine to
-//! whoever polls it (vmmd), the same word a triple fault gives.
-//!
-//! # Stopping
-//!
-//! `Vcpu::stop` sets a flag the loop reads before every entry and while it
-//! waits for a device model, and a host interrupt ends an entry, so a guest
-//! that never exits still stops within a timer tick.
-//!
-//! # Pausing
-//!
-//! `Vcpu::pause` sets a second flag, read at the same places as the first
-//! ([`RunHost::pause_requested`]). The loop holds the guest where an exit left
-//! it: the context (the registers and control state the ISA keeps in it, the
-//! access it has yet to complete) stays in the loop's frame untouched, the
-//! virtual interrupt lines raised meanwhile stay pending with the host, and
-//! the loop does not enter until `Vcpu::resume` clears the flag. A guest that
-//! never exits is out of guest mode within a timer tick, the same bound as a
-//! stop; one that waits for a device model's answer is held once the answer
-//! landed. While held the loop carries out the fences other vCPUs ask of it (a
-//! requester waits for them) and a `stop` still ends it.
-//!
-//! The guest does not see the time it was held. The VM has one clock: the host
-//! keeps the time every running vCPU was held together ([`RunHost::lost`]; the
-//! rule is `VmTable::freeze`'s), and the loop hands the ISA the part its vCPU
-//! has not yet taken off its own clock as [`GuestCtx::time_skip`] (riscv64
-//! `htimedelta`, aarch64 `CNTVOFF_EL2`, x86_64 the VMCB's TSC offset). The
-//! first entry of a vCPU carries all of it, so a vCPU the guest starts later
-//! (or one restarted after a stop) reads the clock the running ones read, and
-//! the first entry after a hold carries what the hold added.
+//! `stop` and `pause` are read before every entry and while waiting, and a
+//! host interrupt ends an entry, so a guest that never exits is out within a
+//! timer tick. Pause leaves the context and the not-yet-completed access
+//! where the exit put them. The VM has one clock: time every running vCPU was
+//! held together ([`RunHost::lost`]) is applied as [`GuestCtx::time_skip`]
+//! (`htimedelta`, `CNTVOFF_EL2`, or the VMCB TSC offset). The first entry
+//! carries all of it, so a vCPU started later reads the same clock.
 
 use azos_arch_api::{Exit, GuestCtx, HypercallHost, HypercallOutcome, Hypervisor, MmioAccess, MmioDone, RemoteFence};
 use azos_decision::{Rule, Verdict};
@@ -70,7 +30,6 @@ use crate::backend::{self, Backend};
 use crate::trapwire::{cpl, Completion, Trap};
 use crate::vm::{Space, Window, MAX_WINDOWS};
 
-/// Why a trap was not posted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PostError {
     /// The ring holds as many traps as it can: try again after waiting.
@@ -81,71 +40,50 @@ pub enum PostError {
 
 /// What the loop needs of the kernel.
 pub trait RunHost {
-    /// Has `Vcpu::stop` been asked?
     fn stop_requested(&mut self) -> bool;
     /// Has `Vcpu::pause` been asked (and `Vcpu::resume` not)?
     fn pause_requested(&mut self) -> bool {
         false
     }
-    /// The loop holds the guest: say so (`Vcpu::state` reads it). The guest's
-    /// clock stops counting while every running vCPU of the VM holds.
+    /// The loop holds the guest. The guest clock stops only while every running
+    /// vCPU of the VM holds.
     fn freeze(&mut self) {}
-    /// The loop leaves the hold.
     fn thaw(&mut self) {}
-    /// Host ticks the VM's guest clock lags the host's: the time the VM was
-    /// held, as of now. It only grows within a VM's life, and only while no
-    /// vCPU runs, so a running vCPU reads it again after a hold and when it
-    /// starts, not at every entry.
+    /// Host ticks the guest clock lags: time the VM was held. It only grows,
+    /// and only while no vCPU runs.
     fn lost(&mut self) -> u64 {
         0
     }
-    /// The virtual interrupt lines raised for this vCPU since the last call
-    /// (taken: the next call does not repeat them).
+    /// Virtual interrupt lines raised since the last call. This call takes them.
     fn take_irqs(&mut self) -> u64;
-    /// The sequence number of the next trap of vCPU `vcpu` (see
-    /// [`crate::ring::Mailbox::next_seq`]): it never repeats within a VM's
-    /// life, so an answer to a trap of an earlier run is not taken for the
-    /// answer to this one.
+    /// Next trap sequence for vCPU `vcpu`. It does not repeat within the VM's
+    /// life ([`crate::ring::Mailbox::next_seq`]).
     fn next_seq(&mut self, vcpu: u8) -> u32;
-    /// Post `t` on the trap ring, remember that this vCPU waits for its
-    /// answer, and signal the event port that wakes the device models.
+    /// Post `t`, remember that this vCPU waits for it, and wake the device models.
     fn post(&mut self, t: &Trap) -> Result<(), PostError>;
-    /// The answer to the posted trap if it is here; if not, wait a bounded
-    /// time for it (the device model's `kick`, or the slice running out) and
-    /// say `None`: the loop then reads [`RunHost::stop_requested`] and asks
-    /// again.
+    /// The posted trap's answer, or `None` after a bounded wait. The loop then
+    /// checks [`RunHost::stop_requested`] and asks again.
     fn answer(&mut self) -> Option<Completion>;
-    /// The guest waits for an interrupt: sleep until one is raised, a stop is
-    /// asked, or a bounded time passes.
+    /// Sleep until a virtual interrupt, a stop, or a bounded time.
     fn park(&mut self);
-    /// Give the hart to something else; come back.
     fn yield_now(&mut self);
-    /// The VM's interrupt controller, when its guest finds one in
-    /// guest-physical space (riscv64: the PLIC, [`crate::vplic`]): serve the
-    /// decoded access `a` if it falls in the controller's window, and answer
-    /// with the value a load reads (a store: 0; `value` is what it writes).
-    /// `None`: not the controller's window, the access goes on to the device
-    /// windows. The controller is the VM's, shared by its vCPUs, so it lives
-    /// with the host, and so does what a change of a line asks of the other
-    /// vCPUs (kick the ones whose line went up).
+    /// Serve `a` if it falls in the VM interrupt controller (the PLIC). A load's
+    /// value, or 0 for a store. `None`: not that window. `value` is the store
+    /// data. The controller is shared, so a raised line is the host's to kick.
     fn intc_mmio(&mut self, a: &MmioAccess, value: u64) -> Option<u64> {
         let _ = (a, value);
         None
     }
-    /// The VM as a hypercall sees it (the other vCPUs, interrupt lines,
-    /// timer, console). `None`: this host serves none, and a hypercall
-    /// faults the vCPU.
+    /// The VM as a hypercall sees it. `None`: a hypercall faults the vCPU.
     fn hypercall_host(&mut self) -> Option<&mut dyn HypercallHost> {
         None
     }
-    /// The next fence other vCPUs asked this one to carry out
-    /// ([`HypercallHost::fence`]); the loop runs it before every entry.
+    /// Next fence other vCPUs asked of this one. The loop runs it before entry.
     fn take_fence(&mut self) -> Option<RemoteFence> {
         None
     }
-    /// Has a fence this vCPU asked of others in its last hypercall not been
-    /// carried out yet (and its target still runs)? The loop does not resume
-    /// the guest until none is outstanding.
+    /// A fence from the last hypercall is still outstanding. The guest stays
+    /// stopped until none is.
     fn fences_outstanding(&mut self) -> bool {
         false
     }
@@ -197,8 +135,8 @@ pub enum Routed {
     Refused { backend: Backend, gpa: u64 },
 }
 
-/// Where a decoded MMIO access of vCPU `vcpu` goes. `value` is the value a
-/// store writes; `seq` the sequence number a trap carries.
+/// Where vCPU `vcpu`'s decoded MMIO goes. `value` is the store data; `seq`
+/// is what a trap carries.
 pub fn route_mmio(view: &RunView, vcpu: u8, a: &MmioAccess, value: u64, seq: u32) -> Routed {
     let Some(w) = view.window_at(Space::Mmio, a.gpa) else { return Routed::NoDevice(0) };
     let Some(b) = view.backend(w.device) else { return Routed::NoDevice(0) };
@@ -209,10 +147,9 @@ pub fn route_mmio(view: &RunView, vcpu: u8, a: &MmioAccess, value: u64, seq: u32
     Routed::Post(Trap { seq, vcpu, write: a.write, len: a.size, gpa: a.gpa, data: if a.write { value & mask } else { 0 } })
 }
 
-/// Record a refused egress: VM `index`'s guest was asked for an effect of
-/// `backend` past its `envelope`. Subject: the VM's badge. Numbers: the
-/// backend's kind code, the guest-physical address (0 for an attach), the
-/// envelope level.
+/// Record a refused egress: VM `index` was asked for an effect of `backend`
+/// past `envelope`. Subject is the VM badge. Numbers are the kind code, the
+/// guest-physical address (0 for an attach), and the envelope level.
 pub fn record_refusal(index: u8, envelope: Envelope, backend: Backend, gpa: u64) {
     azos_decision::record(
         Rule::GuestEgress,
@@ -222,7 +159,6 @@ pub fn record_refusal(index: u8, envelope: Envelope, backend: Backend, gpa: u64)
     );
 }
 
-/// Why the loop ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
     /// `Vcpu::stop`, or the guest stopped its own vCPU (SBI `hart_stop`).
@@ -245,9 +181,8 @@ pub mod fault {
     pub const MONITOR_GONE: u64 = 9;
 }
 
-/// An exit the loop does not serve, as a word: the kind in the top byte
-/// ([`fault`]), what the exit carries (the guest-physical address, the ISA's
-/// raw code, the port) in the rest.
+/// An unserved exit as a word: kind in the top byte ([`fault`]), the exit's
+/// address, raw code, or port in the rest.
 pub fn fault_code(e: &Exit) -> u64 {
     let (k, d) = match *e {
         Exit::Fault { gpa, .. } => (fault::STAGE2, gpa),
@@ -265,18 +200,16 @@ pub fn fault_code(e: &Exit) -> u64 {
     k << 56 | (d & ((1 << 56) - 1))
 }
 
-/// The [`Stop::Fault`] code of a guest that ended the machine: kind
-/// [`fault::SHUTDOWN`], then the reset kind (0 shutdown, 1 cold reboot, 2 warm
-/// reboot) in bits 32.. and the guest's reason in the low 32 bits.
+/// [`Stop::Fault`] for a guest that ended the machine: [`fault::SHUTDOWN`] in
+/// the top byte, reset kind (0 shutdown, 1 cold, 2 warm) in bits 32.., reason
+/// in the low 32.
 pub const fn shutdown_code(kind: u32, reason: u32) -> u64 {
     fault::SHUTDOWN << 56 | (kind as u64) << 32 | reason as u64
 }
 
-/// Run the vCPU of `ctx` until it stops. `ctx` is the vCPU's own context,
-/// `view` the VM as it was when the vCPU started.
+/// Run `ctx` until it stops. `view` is the VM as of the start.
 pub fn run(hv: &dyn Hypervisor, ctx: &mut GuestCtx, view: &RunView, host: &mut dyn RunHost) -> Stop {
-    // What of the VM's lost time this vCPU's clock has taken off already: none
-    // at its first entry, which carries all of it.
+    // Lost time already applied to this vCPU's clock. The first entry applies all of it.
     let mut applied = 0;
     ctx.time_skip = host.lost();
     loop {
@@ -328,10 +261,8 @@ pub fn run(hv: &dyn Hypervisor, ctx: &mut GuestCtx, view: &RunView, host: &mut d
                 };
                 match served {
                     HypercallOutcome::Served => {
-                        // A fence the guest asked of other vCPUs is done
-                        // before it runs on. Waiting, this vCPU carries out
-                        // the fences asked of it, so two vCPUs that ask each
-                        // other cannot wait on each other.
+                        // The guest does not run until fences it asked of others are done.
+                        // While waiting it serves fences asked of it, so two vCPUs cannot deadlock.
                         while host.fences_outstanding() {
                             serve_fences(hv, ctx, host);
                             if host.stop_requested() {
@@ -350,11 +281,8 @@ pub fn run(hv: &dyn Hypervisor, ctx: &mut GuestCtx, view: &RunView, host: &mut d
     }
 }
 
-/// Hold the guest until `Vcpu::resume`: `false` when a stop ended the hold.
-///
-/// The context is not touched: the registers stay where the exit left them,
-/// and what the exit asked of the next entry (the access to complete) is still
-/// asked of it. The caller reads the VM's clock again after the hold.
+/// Hold until `Vcpu::resume`. `false` if a stop ended it. The context, including
+/// an access the exit has not completed, stays as the exit left it.
 fn hold(hv: &dyn Hypervisor, ctx: &mut GuestCtx, host: &mut dyn RunHost) -> bool {
     host.freeze();
     while host.pause_requested() {
@@ -370,8 +298,7 @@ fn hold(hv: &dyn Hypervisor, ctx: &mut GuestCtx, host: &mut dyn RunHost) -> bool
     true
 }
 
-/// Carry out the fences other vCPUs asked of this one: here, on the hart that
-/// is about to run it.
+/// Fences other vCPUs asked of this one, on the hart about to run it.
 fn serve_fences(hv: &dyn Hypervisor, ctx: &GuestCtx, host: &mut dyn RunHost) {
     while let Some(f) = host.take_fence() {
         hv.remote_fence(ctx, &f);
@@ -379,13 +306,13 @@ fn serve_fences(hv: &dyn Hypervisor, ctx: &GuestCtx, host: &mut dyn RunHost) {
 }
 
 /// The access is done as far as the guest can tell: the ISA writes a load's
-/// value to its register and steps past the instruction before the next entry.
+/// value and steps past the instruction on the next entry.
 fn complete(ctx: &mut GuestCtx, access: MmioAccess, value: u64) {
     let mask = if access.size >= 8 { u64::MAX } else { (1u64 << (access.size as u32 * 8)) - 1 };
     ctx.completed = Some(MmioDone { access, value: value & mask });
 }
 
-/// Post `t` and wait for its answer, reading the stop flag between waits.
+/// Post `t` and wait for its answer. A stop between waits ends the vCPU.
 fn wait_for(host: &mut dyn RunHost, t: &Trap) -> Result<Completion, Stop> {
     loop {
         match host.post(t) {
