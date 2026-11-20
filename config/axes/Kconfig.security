@@ -213,6 +213,28 @@ config ELF_REFUSE_EXEC_HEADERS
       `-z separate-code` or lld's default layout is the better fix.
       Cost: one comparison per PT_LOAD at exec; no RAM.
 
+config ELF_REFUSE_NON_RELATIVE
+    bool "ELF loader: refuse a native image with a non-relative relocation"
+    default y
+    help
+      A native image (one with the AZOS ABI note) may be loaded at another
+      base than its link address: it is a static PIE whose only dynamic
+      relocations are its machine's R_*_RELATIVE, each against a word of a
+      writable segment, and its startup adds the displacement to them.
+      With this on, the loader reads the image's dynamic table and its
+      relocations at exec and refuses any other relocation type, a DT_REL,
+      DT_RELR, PLT or text relocation, a DT_NEEDED, and a relocation outside
+      a writable segment (`elf_bounds::check_relocs`), so an image that
+      could not run elsewhere is refused by name instead of breaking the
+      day it is moved. tools/lint/elf_relocs.py holds every built image to
+      the same rules. The header rules (ET_DYN, no PT_INTERP) hold either
+      way.
+
+      Off: the relocations are not read; an image built by another
+      toolchain loads at its link address as before. Cost: one pass over
+      the relocation table at an uncached exec (pkgd: about 1,700 entries);
+      no RAM.
+
 if ARCH_X86_64
 
 config X86_UCODE_LOAD
