@@ -831,6 +831,12 @@ mod tests {
             Some(OnFailure::Degrade),
         );
         assert_eq!(contracts::strongest(&azos_names::NamesIdl::OPS), None);
+        // An unstable op counts only where the build serves it.
+        let mut ops = azos_devif::infer::InferIdl::OPS;
+        ops[1].on_failure = Some(OnFailure::Escalate);
+        assert!(ops[1].unstable);
+        let want = if azos_idl::SERVE_UNSTABLE { OnFailure::Escalate } else { OnFailure::Degrade };
+        assert_eq!(contracts::strongest(&ops), Some(want));
     }
 
     /// One order for failure handling: `tree::severity` merges the contracts
