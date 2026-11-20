@@ -21,7 +21,6 @@ import types
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import azos_tools  # noqa: E402
 
 ROOT = Path(azos_tools.ROOT)
@@ -48,7 +47,10 @@ def olddefconfig(lines):
 
 
 def window(cfg_lines):
-    import az_module
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("az_module", ROOT / "tools/build/az_module.py")
+    az_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(az_module)
     with tempfile.TemporaryDirectory() as d:
         cfg = Path(d) / "config"
         cfg.write_text("".join(l + "\n" for l in cfg_lines))
