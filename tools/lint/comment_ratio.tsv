@@ -10,7 +10,7 @@ arch/facade	97	23	18	17	598
 arch/riscv	10914	1856	832	810	321
 arch/x86_64	20158	3224	1382	1000	278
 crates/core/abi	8701	3339	738	284	501
-crates/core/actuation	10716	2738	539	927	392
+crates/core/actuation	10733	2746	539	927	392
 crates/core/azmod	1159	195	65	30	250
 crates/core/azos-config	689	81	22	39	206
 crates/core/bytepipe	398	36	18	13	168
@@ -21,7 +21,7 @@ crates/core/common	1514	325	162	54	357
 crates/core/config	1022	235	108	78	412
 crates/core/crypto	5028	822	463	233	302
 crates/core/decision	4868	790	218	428	295
-crates/core/devhost	5897	932	461	209	272
+crates/core/devhost	5906	936	464	209	272
 crates/core/devhost-api	354	67	45	13	353
 crates/core/devif	7214	1888	1053	94	421
 crates/core/energy	4423	911	396	78	313
@@ -77,7 +77,7 @@ crates/domains/robot/degrade-policy	180	30	21	54	583
 crates/domains/robot/flight	2146	477	140	205	383
 crates/domains/robot/nav	979	116	15	74	209
 crates/domains/robot/robot	1315	390	42	106	409
-crates/domains/robot/safety-core	3048	420	80	325	271
+crates/domains/robot/safety-core	3083	427	80	326	270
 crates/domains/robot/sensors	129	17	6	4	209
 crates/domains/robot/telemetry	369	53	30	12	257
 crates/drivers	73	1	0	15	219
@@ -136,7 +136,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	17718	3790	336	2254	360
 crates/net/tftp	878	197	73	113	436
-kernel	78709	8256	4189	8519	266
+kernel	78717	8256	4190	8520	266
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8558	1452	90	810	275
 userspace/bench/vssrv	45	3	16	2	467

@@ -199,7 +199,6 @@ use azos_decision::{Rule, Verdict};
 
 use crate::logger::{self, LOG_PAYLOAD_BYTES};
 use crate::safe_state;
-#[cfg(not(feature = "effect-issue-before-commit-canary"))]
 use crate::logger::EffectCommit;
 
 pub use crate::kind::*;
@@ -601,6 +600,24 @@ pub fn level_of(tid: u32, kind: u8) -> u8 {
 /// false for kinds 2..6, and no watch is ever armed for them.
 pub fn record(e: &Effect) -> Result<(), Refusal> {
     issue(e, &Timing::NONE, || ((), true))
+}
+
+/// Commit the record of an effect a human commands, which nothing may refuse
+/// or delay: the operator's RC override, which drives in place of the command
+/// channel (`azos_safety_core::enforce`). The admission of [`Route::Safe`],
+/// whatever `e.class` says: recorded while the queue has room down to the stop
+/// limit, otherwise lost and counted as unrecorded; never a refusal, a
+/// decision record or a flush. The judge's rules are not applied: the loop
+/// that drives from the override holds it to the halt rule, the envelope and a
+/// held wheel on every write. `true`: recorded.
+pub fn record_unrefused(e: &Effect) -> bool {
+    let refusable = cfg!(feature = "unrefused-refusable-canary");
+    let committed = matches!(logger::commit_effect_record(e.payload(), refusable), EffectCommit::Committed(_));
+    #[cfg(not(feature = "effect-issue-before-commit-canary"))]
+    if !committed {
+        unrecorded(e);
+    }
+    committed
 }
 
 // REQ: SC-GATE-001 SC-GATE-002 SC-GATE-003 SC-GATE-005 SC-GATE-006 SC-GATE-007 SC-REC-003

@@ -14374,6 +14374,13 @@ host_job host_canary_row "irreversible: no recorder, option off canary" actuatio
 # The boot reads the pstore region after the flight recorder starts: a
 # CRASH.LOG rotation is an irreversible effect, refused with no recorder.
 host_job host_feature_row "pstore: recovery after the recorder" actuation-tests "" pstore_recovery_follows_the_recorder
+# The RC override takes its record at its ingress, on the stop's admission:
+# recorded when there is room, never refused, never a flush.
+host_job host_feature_row "rc override: recorded past the effect limit" actuation-tests "" override_recorded_past_effect_limit
+host_job host_feature_row "rc override: lost past the stop limit" actuation-tests "" override_lost_past_stop_limit
+host_job host_feature_row "rc override: no recorder" actuation-tests "" no_recorder_leaves_override_unrecorded
+host_job host_feature_row "rc override: recorded at its ingress" actuation-tests "" rc_override_records_at_ingress
+host_job host_canary_row "rc override: refusable record canary" actuation-tests unrefused-refusable-canary override_recorded_past_effect_limit
 # An effect whose data an agent touched is recorded or refused on a `full` row,
 # with the option on and off.
 host_job host_feature_row "effect gate: agent never bare (option off)" actuation-tests "" agent_effects_are_never_bare
