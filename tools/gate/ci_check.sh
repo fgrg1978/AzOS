@@ -9356,6 +9356,23 @@ if ci_row_begin "elf: user images, one mapping per page"; then
     ci_row_end
 fi
 
+# The image contract: every user image the build makes is a static PIE whose
+# only dynamic relocations are its ISA's R_*_RELATIVE into writable segments,
+# so the loader may place it at another base (tools/lint/elf_relocs.py --pie;
+# the loader's own refusal is `elf_bounds::check_relocs`, host rows below). The self-test is the
+# canary: each rule finds its crafted image. Not held to it: the kernels and
+# the Linux images (lxhello, linux_rt).
+if ci_row_begin "elf: user images may be relocated"; then
+    printf "  %-26s" "elf: user images may be relocated..."
+    if erl_out="$(python3 "${REPO_ROOT}/tools/lint/elf_relocs.py" --self-test 2>&1)" \
+       && erl_out="$(python3 "${REPO_ROOT}/tools/lint/elf_relocs.py" --pie $(ls $AZOS_OUT/build/*.elf $AZOS_OUT/build/aarch64/*.elf $AZOS_OUT/build/x86_64/*.elf 2>/dev/null | grep -vE '/(size-)?kernel-[^/]*\.elf$|/(lxhello|linux_rt)\.elf$') 2>&1)"; then
+        ok
+    else
+        bad; printf '%s\n' "$erl_out" | sed -n 1,8p | sed 's/^/      /'
+    fi
+    ci_row_end
+fi
+
 # A native x86_64 image enters through libsys's `_azos_entry`, which realigns
 # the stack the kernel hands over (rsp 16-aligned; a Rust `_start` expects the
 # one-word-off alignment of a called function). An image linked without the
@@ -17193,6 +17210,13 @@ host_job host_canary_row "elf: mid-page copy canary (host)" sched-wake-tests elf
 # its file bytes.
 host_job host_canary_row "elf: fill without memory canary (host)" sched-wake-tests elf-fill-canary \
     a_segment_without_memory_receives_no_file_bytes
+# The relocation contract (`elf_bounds::check_native_layout`, `check_relocs`):
+# `elf-etype-canary` loads a native image of any e_type,
+# `elf-reloc-type-canary` takes a relocation of any type.
+host_job host_canary_row "elf: native e_type canary (host)" sched-wake-tests elf-etype-canary \
+    other_elf_types_are_refused
+host_job host_canary_row "elf: relocation type canary (host)" sched-wake-tests elf-reloc-type-canary \
+    absolute_relocation_is_refused
 # The ABI note (`elf_bounds::abi_served`): an image built before the ABI froze
 # (note type 1) is refused by name. `abi-pre-v1-loaded-canary` reads its note
 # as one of this ABI's.

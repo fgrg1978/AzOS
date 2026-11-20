@@ -714,7 +714,40 @@ pub fn fill_elf_segments(
         }
         off += n;
     }
-    true
+    let mut walk = elf_bounds::SegWalk::new(hdr, file_len, header, image_params());
+    if (&mut walk).any(|s| s.is_err()) {
+        return false;
+    }
+    if !walk.finish().native {
+        return true;
+    }
+    let mut read = |va: usize, out: &mut [u8]| -> bool {
+        let mut done = 0usize;
+        while done < out.len() {
+            let Some(at) = va.checked_add(done) else { return false };
+            let Some(phys) = vmm::translate_user(user_pt, at & !(PAGE_SIZE - 1), false) else { return false };
+            let in_page = at & (PAGE_SIZE - 1);
+            let n = (PAGE_SIZE - in_page).min(out.len() - done);
+            // SAFETY: a frame `load_elf_hdr` mapped for this image, read
+            // through the kernel's own mapping of RAM; `n` stays in it.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (azos_mm::addr::phys_to_virt(phys) + in_page) as *const u8,
+                    out[done..].as_mut_ptr(),
+                    n,
+                );
+            }
+            done += n;
+        }
+        true
+    };
+    match elf_bounds::check_relocs(hdr, header, EXPECTED_MACHINE, true, &mut read) {
+        Ok(_) => true,
+        Err(r) => {
+            azos_records::kwarn!("[EXEC] image REFUSED: {} (a native image may be relocated)", r);
+            false
+        }
+    }
 }
 
 pub(crate) fn load_elf(elf: &[u8]) -> Result<ExecContext, LoadError> {
@@ -1074,6 +1107,14 @@ fn load_elf_into(
         return None;
     }
     let (stack_req, native) = (end.stack_req, end.native);
+    let relocatable = elf_bounds::check_native_layout(elf, hdr, native).and_then(|()| {
+        // A streamed image's relocations are read once it is filled (`fill_elf_segments`).
+        elf_bounds::check_relocs(elf, hdr, EXPECTED_MACHINE, copy && native, &mut |va, out| elf_bounds::read_loaded(elf, hdr, va, out))
+    });
+    if let Err(r) = relocatable {
+        azos_records::kwarn!("[EXEC] image REFUSED: {} (a native image may be relocated)", r);
+        return None;
+    }
     // Canary (`user-stack-request-canary`): the request is not read, and every
     // image gets the default stack. Never in a normal build.
     #[cfg(feature = "user-stack-request-canary")]

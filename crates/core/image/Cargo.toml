@@ -25,6 +25,11 @@ elf-machine-canary = []
 elf-entry-align-canary = []
 elf-page-copy-canary = []
 elf-fill-canary = []
+# The relocation contract (`elf_bounds::check_native_layout`, `check_relocs`),
+# host rows in sched-wake-tests: `elf-etype-canary` loads a native image of
+# any e_type, `elf-reloc-type-canary` takes a relocation of any type.
+elf-etype-canary = []
+elf-reloc-type-canary = []
 # image_aux adds the headers' offset to `p_vaddr` unchecked (linux-abi-tests
 # `at_phdr_survives_a_p_vaddr_at_the_top_of_the_address_space` goes red).
 image-aux-unchecked-canary = []

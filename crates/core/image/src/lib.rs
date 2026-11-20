@@ -6,6 +6,17 @@
 //! initial stack its `_start` reads (argc, argv, envp, the auxiliary vector:
 //! [`layout_initial_stack`]). Pure, so a kernel with no personality keeps it
 //! and the host suites check it.
+//!
+//! **A native image is `ET_DYN` (relocatable: only `R_*_RELATIVE`) or
+//! `ET_EXEC` (fixed address, loaded where linked, never relocated, cannot use
+//! a system image)**, and neither has `PT_INTERP`. An `ET_DYN` image's dynamic
+//! relocations are its machine's `R_*_RELATIVE` (RISC-V 3, AArch64 1027,
+//! x86_64 8), each against a word of a writable segment, so the loader may
+//! place it at any base it picks below `USER_LOW_MAX` and the image adds the
+//! displacement to those words at startup; a loader that relocates an image
+//! naming a system image keeps the displacement between the two. The loader
+//! refuses an image that breaks this ([`elf_bounds::check_native_layout`],
+//! [`elf_bounds::check_relocs`]).
 #![no_std]
 #![forbid(unsafe_code)]
 
