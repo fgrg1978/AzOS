@@ -119,6 +119,35 @@ pub const fn band_charged(prio: u32, threshold: u32, exempt: bool) -> bool {
     prio < threshold && !exempt
 }
 
+/// Is a band task outside the window? An exempt safety loop is, and so is a
+/// task on an admitted band reservation, which its CBS polices
+/// (canary `band-resv-canary`: the window polices it too).
+#[inline]
+pub const fn band_window_free(exempt: bool, band_reserved: bool) -> bool {
+    exempt || (band_reserved && !cfg!(feature = "band-resv-canary"))
+}
+
+/// The most a reservation runs in any `window`: its density's share plus the
+/// budget carried in from the period straddling the window's start.
+#[inline]
+pub const fn resv_window_ticks(window: u64, density_ppm: u32, q: u64) -> u64 {
+    let share = (window as u128) * (density_ppm as u128) / (PPM as u128);
+    let share = if share > u64::MAX as u128 { u64::MAX } else { share as u64 };
+    share.saturating_add(q)
+}
+
+/// The window budget of the unreserved band: the cap less `booked` (the sum
+/// of [`resv_window_ticks`] of the hart's band reservations), so both kinds
+/// together leave the non-band share (canary `band-cap-share-canary`: the cap).
+#[inline]
+pub const fn band_cap_unreserved(cap: u64, booked: u64) -> u64 {
+    if cap == u64::MAX || cfg!(feature = "band-cap-share-canary") {
+        cap
+    } else {
+        cap.saturating_sub(booked)
+    }
+}
+
 /// `window × pct / 100`, the band's run time per window. `pct >= 100` is "no
 /// cap": the budget can never be exhausted.
 #[inline]

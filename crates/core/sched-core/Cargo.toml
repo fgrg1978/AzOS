@@ -24,6 +24,13 @@ rt-dl-cap-canary = []
 # Gate canary, never in a build: the server the kernel admits is soft
 # (`Cbs::admitted`; `an_admitted_overrun_throttles`).
 rt-soft-canary = []
+# Gate canary, never in a build: the band window polices admitted band
+# reservations too (`band_window_free`; `band_window_never_skips_reservations`).
+band-resv-canary = []
+# Gate canary, never in a build: the unreserved band keeps the full cap beside
+# the admitted band reservations (`band_cap_unreserved`;
+# `band_window_leaves_fair_share`).
+band-cap-share-canary = []
 # Proxy execution is off: a reservation whose holder is blocked in a call runs
 # nothing (`rt_core::proxy_chain`; host row `a_passive_server_runs_on_the_
 # reservation_of_the_call_it_serves`).

@@ -14403,6 +14403,11 @@ host_job host_canary_row "rt: CBS overrun recount canary" sched-policy-tests cbs
 host_job host_canary_row "rt: DL admission cap canary" sched-policy-tests rt-dl-cap-canary admission_stops_at_the_dl_cap
 # The server the kernel admits is hard.
 host_job host_canary_row "rt: admitted CBS soft canary" sched-policy-tests rt-soft-canary an_admitted_overrun_throttles
+# The band window polices only band tasks without a reservation: an admitted
+# band reservation is never skipped, and the unreserved band's budget leaves
+# the non-band share beside it.
+host_job host_canary_row "rt: band window reservation canary" sched-policy-tests band-resv-canary band_window_never_skips_reservations
+host_job host_canary_row "rt: band window fair share canary" sched-policy-tests band-cap-share-canary band_window_leaves_fair_share
 # The six lifecycle hooks are installed as one TaskHooks: after the install
 # every point reaches its function, before it none does.
 host_job host_canary_row "sched: task hook unset canary" sched-policy-tests task-hook-unset-canary every_lifecycle_point_reaches_its_hook_after_the_install

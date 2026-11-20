@@ -81,8 +81,10 @@ rt_core::fn Refusal::code	const fn code(self) -> u8
 rt_core::fn Refusal::name	const fn name(self) -> &'static str
 rt_core::fn Refusal::status	const fn status(self) -> azos_abi::error::Status
 rt_core::fn band_cap_ticks	const fn band_cap_ticks(window: u64, pct: u32) -> u64
+rt_core::fn band_cap_unreserved	const fn band_cap_unreserved(cap: u64, booked: u64) -> u64
 rt_core::fn band_charged	const fn band_charged(prio: u32, threshold: u32, exempt: bool) -> bool
 rt_core::fn band_throttled	const fn band_throttled(prio: u32, threshold: u32, exempt: bool, skip_band: bool) -> bool
+rt_core::fn band_window_free	const fn band_window_free(exempt: bool, band_reserved: bool) -> bool
 rt_core::fn call_over	const fn call_over(m: CallMeter, key: u64, limit: u64) -> bool
 rt_core::fn density_ppm	fn density_ppm(q: u64, t: u64, d: u64) -> Result<u32, Refusal>
 rt_core::fn dl_rank	const fn dl_rank(classes: bool, level: u32) -> u32
@@ -98,6 +100,7 @@ rt_core::fn ppm_of_us	fn ppm_of_us(ppm: u32, window_us: u64) -> u64
 rt_core::fn proxy_chain	fn proxy_chain(holder: usize, depth: usize, blocked: impl Fn(usize) -> bool, server_of: impl Fn(usiz...#19ce58aafc
 rt_core::fn proxy_run_bound	const fn proxy_run_bound(res_left: u64, m: CallMeter, key: u64, limit: u64) -> u64
 rt_core::fn refusal_numbers	fn refusal_numbers(why: Refusal, ask: Ask, loads: &[HartLoad], mask: u64, band_limit_ppm: u32) -> [u64; 3]
+rt_core::fn resv_window_ticks	const fn resv_window_ticks(window: u64, density_ppm: u32, q: u64) -> u64
 rt_core::fn single_class	fn single_class(explicit: bool, mask: u64, class_of: impl Fn(usize) -> u8) -> Result<(), Refusal>
 rt_core::fn stop_pick	const fn stop_pick(running: Option<u32>, queued: Option<u32>) -> StopPick
 rt_core::fn stop_preempts	const fn stop_preempts(cur_exempt: bool, queued_exempt: bool) -> bool
