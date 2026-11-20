@@ -192,14 +192,14 @@ pub fn vdso_set_timebase(hz: u64) {
     data.timebase_hz.store(hz, Ordering::Release);
 }
 
-/// Publish [`VdsoData::flags`]. Called once during boot, after
-/// [`vdso_init`] and before the first user task; a later call would change a
-/// fact a running reader has already acted on.
+/// Set `flags` in [`VdsoData::flags`], keeping the bits already set. Called
+/// during boot, after [`vdso_init`] and before the first user task; a later
+/// call would change a fact a running reader has already acted on.
 pub fn vdso_set_flags(flags: u32) {
     let phys = VDSO_PHYS.load(Ordering::Relaxed) as usize;
     if phys == 0 { return; }
     let data = unsafe { &*(crate::addr::phys_to_virt(phys) as *const VdsoData) };
-    data.flags.store(flags, Ordering::Release);
+    data.flags.fetch_or(flags, Ordering::Release);
 }
 
 /// Clear `bits` of [`VdsoData::flags`] at run time: a counter ring 3 read
@@ -395,6 +395,14 @@ pub fn code_page_init(sigtramp: &[u32]) {
     }
     azos_arch::ARCH.icache_sync_all();
     CODE_PHYS.store(phys as u64, Ordering::Release);
+}
+
+/// Kconfig SYSCALL_VDSO_ONLY: does `[start, end)` touch the code page, which
+/// no task may unmap (its address is where native traps are taken from)?
+/// Gate canary `vdso-code-unmap-canary`: never.
+pub fn code_page_pinned(start: usize, end: usize) -> bool {
+    azos_limits::SYSCALL_VDSO_ONLY && !cfg!(feature = "vdso-code-unmap-canary")
+        && start < VDSO_CODE_VA + PAGE_SIZE && end > VDSO_CODE_VA
 }
 
 /// The code page's frame, 0 before [`code_page_init`] (or when it found no
