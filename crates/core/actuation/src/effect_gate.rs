@@ -454,7 +454,7 @@ pub struct Refusal {
 }
 
 /// Effects issued without a recorder record since boot: a safe effect whose
-/// queue was past its stop limit, or any effect with the recorder off. The target
+/// queue was past its stop limit, or a safe or reversible one with no recorder. The target
 /// is 0 in a normal run, so each power of two is a warning.
 #[cfg(not(feature = "effect-issue-before-commit-canary"))]
 static UNRECORDED: AtomicU32 = AtomicU32::new(0);
