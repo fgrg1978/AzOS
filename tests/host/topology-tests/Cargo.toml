@@ -25,6 +25,7 @@ receives-dir-skipped-canary = ["azos_topology/receives-dir-skipped-canary"]
 # Host canaries (`lazy_rows`).
 lazy-unchecked-canary = ["azos_topology/lazy-unchecked-canary"]
 lazy-once-only-canary = ["azos_topology/lazy-once-only-canary"]
+lazy-nodeadline-canary = ["azos_topology/lazy-nodeadline-canary"]
 # Host canaries (`boot_admission_tests`): a refused IRQ thread never refuses the boot beside
 # real-time rows; its fallback outside them leaves no record.
 irq-inline-runs-rt-canary = ["azos_topology/irq-inline-runs-rt-canary"]

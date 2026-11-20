@@ -6,7 +6,7 @@
 //! asserts the branch of the build it runs in and nothing in the other.
 
 use azos_topology::emit::{emit_caps, first_difference};
-use azos_topology::types::LazyRefusal;
+use azos_topology::types::{LazyGate, LazyRefusal};
 use azos_topology::{parse_caps, parse_sched, AdmissionError, Binding, ParseError, RowKind, Topology};
 
 const SCHED: &[u8] = b"\
@@ -166,4 +166,27 @@ fn lazy_once_only_table() {
     for ep in azos_topology::types::ONCE_ONLY_ENDPOINTS {
         assert!(crate::contracts::SERVED.iter().any(|(e, _)| e == ep), "{}", core::str::from_utf8(ep).unwrap());
     }
+}
+
+/// A call to the unserved endpoint of a lazy row wakes the row only with a
+/// deadline; without one it is refused and nothing wakes. Any other endpoint,
+/// and every endpoint of a build without the option, is refused as before.
+///
+/// **Canary.** `lazy-nodeadline-canary`: a call with no deadline wakes the row.
+#[test]
+fn lazy_call_needs_a_deadline() {
+    let (t, _) = parse(&format!(
+        "[task.EAGER.ELF]\nstart = true\ncaps = [ {{ kind = \"endpoint\", target = \"endpoint.eager\", perm = \"r\" }} ]\n\
+         [task.LAZY.ELF]\nstart = \"lazy\"\n{SERVES}"
+    ));
+    if !azos_limits::LAZY_START {
+        for (name, dl) in [(&b"lazydemo"[..], 5), (b"lazydemo", 0), (b"eager", 5)] {
+            assert_eq!(t.lazy_call_gate(name, dl), LazyGate::NotLazy);
+        }
+        return;
+    }
+    assert_eq!(t.lazy_call_gate(b"lazydemo", 5_000_000), LazyGate::Wake(1));
+    assert_eq!(t.lazy_call_gate(b"lazydemo", 0), LazyGate::NoDeadline);
+    assert_eq!(t.lazy_call_gate(b"eager", 5_000_000), LazyGate::NotLazy, "an eager row's endpoint is never woken");
+    assert_eq!(t.lazy_call_gate(b"nobody", 5_000_000), LazyGate::NotLazy);
 }
