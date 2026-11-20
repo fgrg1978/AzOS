@@ -6,11 +6,11 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	2950256
-aarch64-microvm	.rodata	377296
-aarch64-microvm	.data	509704
+aarch64-microvm	.text	2945216
+aarch64-microvm	.rodata	377200
+aarch64-microvm	.data	509648
 aarch64-microvm	.bss	1079344
-aarch64-microvm	reason	wait-depth rule text (~260 B) crosses a 4 KiB step of x86_64 microvm .rodata
+aarch64-microvm	reason	next next-b270-b282-r1: accumulated growth of its reviewed fronts
 riscv64-qemu	.text	3015546
 riscv64-qemu	.rodata	532168
 riscv64-qemu	.data	545728
@@ -20,4 +20,4 @@ x86_64-microvm	.text	2719625
 x86_64-microvm	.rodata	192032
 x86_64-microvm	.data	679200
 x86_64-microvm	.bss	1066608
-x86_64-microvm	reason	wait-depth rule text (~260 B) crosses a 4 KiB step of x86_64 microvm .rodata
+x86_64-microvm	reason	wait-depth rule: +4096 B .rodata against the base commit (measured; a 4 KiB step, inferred)
