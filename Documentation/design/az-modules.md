@@ -329,8 +329,11 @@ host loads, built once for both rings, and the same lifecycle
 - **W^X.** The slot is read-write and not executable while the text is
   relocated; then the kit stubs are rewritten into direct branches to the
   kernel's kit functions (`stubs::direct`: a relative branch in reach, else
-  the address as a literal of the text, `movabs r11` on x86_64 and `ldr x16`
-  on aarch64; riscv64 out of `auipc` reach keeps the table stub), and only
+  the address as a literal of the text, `movabs r11` then a direct jump to
+  the module's own retpoline (`__llvm_retpoline_r11`) on x86_64, and
+  `ldr x16` on aarch64; riscv64 out of `auipc` reach keeps the table stub; a
+  kernel that requires `INDIRECT_THUNK` refuses a far x86_64 stub with no
+  retpoline to go through), and only
   then is the text flipped to read-execute (`kmod_set_exec`: each leaf read
   back, every CPU's TLB entry shot down, the data cache cleaned and every
   CPU's instruction fetch synchronised). The RAM map is the frames' only
@@ -385,7 +388,9 @@ byte for byte, canary `ring0-bound-base-canary`), `ring0_kit_calls_are_direct`,
 `ring0_unload_revokes_all` (canary `ring0-unload-keeps-grant-canary`),
 `ring0_replace_swaps_slots`, `ring0_refuses_linked_only` (canary
 `placement-ignored-canary`), `ring0_needs_landing_pads`,
-`ring0_refuses_weaker_module` (canary `hardening-ignored-canary`); QEMU (`drvkaz_row`)
+`ring0_refuses_weaker_module` (canary `hardening-ignored-canary`),
+`ring0_far_stub_needs_retpoline` (the far x86_64 stub, canary
+`far-stub-bare-canary` on `ring0_kit_calls_are_direct`); QEMU (`drvkaz_row`)
 `drivers: INA219.AZ in ring 0` (load, readings, then replace, unload and
 load again), `drivers: tampered .az refused in ring 0`.
 
@@ -420,7 +425,8 @@ the INA219 served from the module, and a tampered module refused.
 - The administrator's surface for a ring-0 replace or unload: an IDL op of an
   endpoint the kernel serves (no new syscall number under the freeze).
 - Kit stubs out of reach of the image: on x86_64 (the image in the top 2 GiB,
-  the pool in the RAM map) a stub is `movabs r11; jmp r11`, an indirect
-  branch the kernel's retpoline setting does not cover; on riscv64 with a
+  the pool in the RAM map) a stub goes through the module's own retpoline,
+  never patched to a plain jump the way the kernel's thunk is under eIBRS
+  (20-30 cycles a kit call); on riscv64 with a
   slid image it stays indirect through the table word, a writable pointer on
   the ring-0 path. A pool within ±2 GiB of the image would make both direct.

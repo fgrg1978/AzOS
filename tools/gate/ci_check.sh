@@ -18027,6 +18027,8 @@ elif make az MOD=ina219 >/dev/null 2>&1; then
         ring0_refuses_weaker_module
     host_canary_row "az: hardening bits unchecked canary (host)" azmod-tests hardening-bits-unchecked-canary \
         unknown_hardening_bit_is_refused
+    host_canary_row "az: far stub bare canary (host)" azmod-tests far-stub-bare-canary \
+        ring0_kit_calls_are_direct
 else
     printf "  %-26s" "azmod-tests..."; bad; echo "      make az MOD=ina219 failed"
 fi

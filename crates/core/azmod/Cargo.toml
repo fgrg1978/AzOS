@@ -50,8 +50,10 @@ ring0-unload-keeps-grant-canary = ["host"]
 kit-grown-fixture = ["host"]
 # every module gets stubs for every kit symbol, not those of its own minor;
 kit-stubs-all-canary = ["host"]
-# a host runs a module built without the defences it requires.
+# a host runs a module built without the defences it requires;
 hardening-ignored-canary = ["host"]
+# an x86_64 kit stub out of reach jumps through r11, not the module's retpoline.
+far-stub-bare-canary = ["host"]
 
 [dependencies]
 azos_crypto = { path = "../crypto", default-features = false }

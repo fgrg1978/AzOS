@@ -40,6 +40,7 @@ ring0-unload-keeps-grant-canary = ["azos_azmod/ring0-unload-keeps-grant-canary"]
 kit-stubs-all-canary = ["azos_azmod/kit-stubs-all-canary"]                  # older_minor_keeps_its_text
 hardening-ignored-canary = ["azos_azmod/hardening-ignored-canary"]          # ring0_refuses_weaker_module
 hardening-bits-unchecked-canary = ["azos_drvkit/hardening-bits-unchecked-canary"]  # unknown_hardening_bit_is_refused
+far-stub-bare-canary = ["azos_azmod/far-stub-bare-canary"]                  # ring0_kit_calls_are_direct
 
 [profile.release]
 overflow-checks = true
