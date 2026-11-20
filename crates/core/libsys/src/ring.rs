@@ -19,7 +19,7 @@ use azos_abi::cap::targets::{Endpoint, File, IoRing, Shm, Socket};
 use azos_abi::cap::{Cap, CapRef};
 use azos_abi::syscall_nr::{SYS_CAP_CLOSE, SYS_RING_ENTER, SYS_RING_SETUP};
 
-use super::syscall1;
+use super::{syscall1, syscall3};
 
 // The page layout, opcodes and flags: one definition in `crates/core/abi`, which the
 // kernel's `IoRing` is asserted against at compile time.
@@ -110,7 +110,7 @@ impl Cqe {
 #[inline(always)]
 pub fn setup() -> Result<Ring, RingError> {
     let mut va = [0u8; 8];
-    let r = unsafe { syscall1(SYS_RING_SETUP, va.as_mut_ptr() as u64) };
+    let r = unsafe { syscall3(SYS_RING_SETUP, va.as_mut_ptr() as u64, 0, 0) };
     if r <= 0 {
         return Err(ring_error(r));
     }
@@ -123,7 +123,7 @@ pub fn setup() -> Result<Ring, RingError> {
 /// was pending and the completion queue had no room: nothing ran.
 #[inline(always)]
 pub fn enter(ring: &Ring) -> Result<u32, RingError> {
-    let r = unsafe { syscall1(SYS_RING_ENTER, ring.cap.raw() as u64) };
+    let r = unsafe { syscall3(SYS_RING_ENTER, ring.cap.raw() as u64, 0, 0) };
     if r >= 0 {
         Ok(r as u32)
     } else {

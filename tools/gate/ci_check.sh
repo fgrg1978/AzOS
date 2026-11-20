@@ -15091,6 +15091,7 @@ host_job host_canary_row "invoke: unknown op invalid canary" syscall-tests invok
 host_job host_canary_row "syscall: unknown number -1 canary" syscall-tests syscall-unknown-number-canary unknown_numbers_answer_unsupported
 host_job host_canary_row "cap info: unknown query invalid canary" syscall-tests cap-info-unknown-invalid-canary unknown_queries_answer_unsupported
 host_job host_canary_row "futex: unknown op invalid canary" syscall-tests futex-unknown-op-invalid-canary expected_is_the_low_32_bits_and_the_high_ones_are_the_operation
+host_job host_canary_row "io_ring: ring args ignored canary" syscall-tests ring-args-ignored-canary ring_calls_refuse_unread_registers
 host_job host_canary_row "io_ring: unknown opcode invalid canary" ipc-tests ioring-unknown-op-invalid-canary an_unimplemented_opcode_refuses_instead_of_reporting_success
 # A package of a newer ABI minor, and a program whose kernel is of an older one, are refused.
 host_job host_canary_row "pkg: newer minor package admitted canary" pkg-tests version-newer-served-canary newer_minor_package_refused
