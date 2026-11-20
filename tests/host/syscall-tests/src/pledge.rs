@@ -182,7 +182,7 @@ mod ring {
     /// An entry of `opcode` with a length of 8 where the opcode reads one.
     fn sqe(opcode: u16) -> SqEntry {
         let param2 = if azos_abi::io_ring::sqe_fields(opcode, false) & azos_abi::io_ring::SQE_P2 != 0 { 8 } else { 0 };
-        SqEntry { opcode, flags: 0, param0: 0, param1: 0, param2, addr: 0, reg: 0, user_data: 0x91ed }
+        SqEntry { opcode, flags: 0, param0: 0, param1: 0, param2, addr: 0, reg: 0, param3: 0, user_data: 0x91ed }
     }
 
     /// A ring of `owner` (a kernel-style one: no user page table), and its page.

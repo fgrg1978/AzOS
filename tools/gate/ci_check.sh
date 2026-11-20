@@ -13610,6 +13610,7 @@ host_job host_canary_row "io_ring: accept CQE carries no handle canary" ipc-test
 # An entry names only the flag bits and the fields its opcode reads.
 host_job host_canary_row "io_ring: unknown SQE flag canary" ipc-tests ioring-sqe-flags-unchecked-canary an_entry_with_an_unknown_flag_bit_is_refused_unread
 host_job host_canary_row "io_ring: unread SQE field canary" ipc-tests ioring-sqe-params-unchecked-canary an_entry_with_a_field_its_opcode_does_not_read_is_refused
+host_job host_canary_row "io_ring: SQE param3 unchecked canary" ipc-tests ioring-sqe-params-unchecked-canary param3_is_refused_unread
 host_job host_canary_row "port: stop source open canary" syscall-tests stop-source-open-canary a_typed_bind_refuses_in_its_documented_order
 # A handle word past 32 bits names no handle (the port wait, a bind's source).
 host_job host_canary_row "handles: a word past 32 bits canary" syscall-tests handle-word-truncates-canary a_handle_word_past_32_bits_names_no_handle
@@ -13843,6 +13844,7 @@ host_job host_canary_row "libsys: spawned task is its tid canary" libsys-tests s
 host_job host_canary_row "libsys: cqe tag mismatch canary" libsys-tests cqe-tag-mismatch-canary a_completion_carries_the_tag_its_entry_was_queued_with
 host_job host_canary_row "libsys: dma unmapped twice canary" libsys-tests dma-unmapped-twice-canary a_dma_binding_is_unmapped_exactly_once
 host_job host_canary_row "libsys: call slot window canary" libsys-tests call-slot-window-canary a_ring_stub_queues_on_its_slot_and_decodes_the_window
+host_job host_canary_row "libsys: ring geometry constant canary" libsys-tests ring-geometry-constant-canary a_page_geometry_is_obeyed
 # The typed files (libsys fs): a `Cap<Dir>` is never opened as a file. The
 # refusal is the VFS's; the canary skips its directory check.
 host_job host_canary_row "fs: a directory opens as a file canary" fs-tests dir-opens-as-file-canary a_directory_beneath_a_cap_dir_never_opens_as_a_file
@@ -15116,6 +15118,7 @@ host_job host_canary_row "invoke: unknown op invalid canary" syscall-tests invok
 host_job host_canary_row "syscall: unknown number -1 canary" syscall-tests syscall-unknown-number-canary unknown_numbers_answer_unsupported
 host_job host_canary_row "cap info: unknown query invalid canary" syscall-tests cap-info-unknown-invalid-canary unknown_queries_answer_unsupported
 host_job host_canary_row "futex: unknown op invalid canary" syscall-tests futex-unknown-op-invalid-canary expected_is_the_low_32_bits_and_the_high_ones_are_the_operation
+host_job host_canary_row "io_ring: ring args ignored canary" syscall-tests ring-args-ignored-canary ring_calls_refuse_unread_registers
 host_job host_canary_row "io_ring: unknown opcode invalid canary" ipc-tests ioring-unknown-op-invalid-canary an_unimplemented_opcode_refuses_instead_of_reporting_success
 # A package of a newer ABI minor, and a program whose kernel is of an older one, are refused.
 host_job host_canary_row "pkg: newer minor package admitted canary" pkg-tests version-newer-served-canary newer_minor_package_refused

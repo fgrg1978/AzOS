@@ -854,7 +854,8 @@ pub const SYS_IPC_REPLY_DELEGATE: u64 = 24;
 /// `a0 = out_ptr` (8 bytes, `u64 LE`): ring 3 receives the user address
 /// of the ring page, mapped user RW and never executable, as a physical
 /// range of the task's address space, and unmapped by [`SYS_CAP_CLOSE`]; a kernel
-/// caller receives the physical address.
+/// caller receives the physical address. `a1` and `a2` are zero, or the call
+/// answers `Invalid` and allocates nothing.
 ///
 /// Returns the raw `CapHandle` as `i64` (positive) on success, or
 /// `-Status` (`NoMemory`, also when the page cannot be mapped; `TableFull`,
@@ -867,7 +868,8 @@ pub const SYS_RING_SETUP: u64 = 25;
 /// `SYS_RING_ENTER` — process SQEs on the ring referenced
 /// by `a0 = cap_handle`. Returns the number of SQEs processed
 /// (`u32`, sign-extended into `i64` ≥ 0) or `-Status`. Requires
-/// `WRITE` on the cap.
+/// `WRITE` on the cap. `a1` and `a2` are zero, or the call answers `Invalid`
+/// and runs nothing.
 ///
 /// Each entry is checked against the submitter's seccomp profile (the call
 /// the entry stands for), the owner's capability and, for a write,

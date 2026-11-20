@@ -16,7 +16,7 @@ arch/api	44	21	1	0	0	45
 arch/facade	0	0	0	0	1	0
 arch/riscv	170	47	0	3	0	91
 arch/x86_64	168	21	5	11	0	58
-crates/core/abi	3	2	0	0	0	17
+crates/core/abi	3	2	0	0	0	16
 crates/core/actuation	0	0	0	0	1	0
 crates/core/azmod	0	0	0	0	1	0
 crates/core/azos-config	0	0	0	0	1	-
@@ -44,7 +44,7 @@ crates/core/inspect	1	1	0	0	0	3
 crates/core/ipc	32	9	5	0	0	61
 crates/core/irq	0	0	0	0	1	0
 crates/core/ktest	3	0	0	0	0	66
-crates/core/libsys	125	16	2	0	0	94
+crates/core/libsys	124	16	2	0	0	94
 crates/core/libsys-macros	0	0	0	0	1	-
 crates/core/limits	0	0	0	0	1	0
 crates/core/limits/core	4	0	0	0	0	95

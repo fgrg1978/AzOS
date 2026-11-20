@@ -1242,7 +1242,16 @@ fn ioring_create_rollback(
     code
 }
 
-/// `SYS_RING_SETUP`: a0=out_ptr. Allocates a ring, grants a
+/// `a1` and `a2` of `SYS_RING_SETUP` and `SYS_RING_ENTER` are zero, the two
+/// calls whose unread registers are refused rather than ignored, so a later
+/// version can give them a meaning. Checked before anything is allocated or
+/// resolved. Canary `ring-args-ignored-canary`: any value passes.
+#[inline(always)]
+fn ring_args_zero(a1: u64, a2: u64) -> bool {
+    a1 | a2 == 0 || cfg!(feature = "ring-args-ignored-canary")
+}
+
+/// `SYS_RING_SETUP`: a0=out_ptr, a1=a2=0. Allocates a ring, grants a
 /// `Cap<IoRing>` into the caller's cap-table and writes one `u64 LE` to
 /// `out_ptr`. Returns the raw cap handle (`i64` > 0) on success, or `-Status`.
 ///
@@ -1267,9 +1276,9 @@ fn ioring_create_rollback(
 /// attacker a known-valid physical frame to feed to any syscall that takes
 /// one, and leaks the PMM layout. Until the page was mapped ring 3 received
 /// zero here.
-pub fn sys_ioring_create_typed(out_ptr: u64) -> i64 {
+pub fn sys_ioring_create_typed(out_ptr: u64, a1: u64, a2: u64) -> i64 {
     use azos_abi::error::Status;
-    if out_ptr == 0 {
+    if out_ptr == 0 || !ring_args_zero(a1, a2) {
         return Status::Invalid.to_syscall_ret();
     }
     // The process owns and holds it, not the thread.
@@ -1303,7 +1312,7 @@ pub fn sys_ioring_create_typed(out_ptr: u64) -> i64 {
     cap.raw().as_raw() as i64
 }
 
-/// `SYS_RING_ENTER`: a0=cap_handle. Executes the pending SQEs
+/// `SYS_RING_ENTER`: a0=cap_handle, a1=a2=0. Executes the pending SQEs
 /// through the kernel's op table and returns how many completed
 /// (≥ 0), `Busy` when an entry was pending and the CQ had no room for its
 /// completion (nothing ran), or `-Status` for the capability. A refused entry
@@ -1332,11 +1341,15 @@ pub fn sys_ioring_create_typed(out_ptr: u64) -> i64 {
 /// above keep out of the hold for the same reason. So the reference is
 /// resolved in one hold, and `io_ring_submit_ref` — which compares its
 /// generation under the ring table's lock — runs with none.
-pub fn sys_ioring_submit_typed(cap_raw: u64) -> i64 {
+pub fn sys_ioring_submit_typed(cap_raw: u64, a1: u64, a2: u64) -> i64 {
     use azos_abi::cap::{CapHandle, CapPerms};
     use azos_abi::error::Status;
     use azos_caps::cap::{targets::IoRing, Cap};
     use azos_ipc::io_ring::IoRingCapError;
+
+    if !ring_args_zero(a1, a2) {
+        return Status::Invalid.to_syscall_ret();
+    }
 
     let cap: Cap<IoRing> = Cap::from_raw(CapHandle::from_raw(cap_raw as u32));
     // The process owns and holds it, not the thread.
