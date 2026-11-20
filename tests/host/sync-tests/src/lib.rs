@@ -2503,6 +2503,28 @@ mod spin_tests {
         t.join().unwrap();
     }
 
+    /// Threads that name no hart hold distinct ones, never hart 0, while
+    /// they live: the queued lock's per-CPU nodes have one context each.
+    #[test]
+    fn unnamed_threads_own_distinct_harts() {
+        let b = Arc::new(std::sync::Barrier::new(4));
+        let ts: Vec<_> = (0..4)
+            .map(|_| {
+                let b = b.clone();
+                std::thread::spawn(move || {
+                    let h = azos_arch::cpu::hart_id();
+                    b.wait();
+                    h
+                })
+            })
+            .collect();
+        let mut hs: Vec<usize> = ts.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(!hs.contains(&0), "an unnamed thread ran as hart 0: {hs:?}");
+        hs.sort_unstable();
+        hs.dedup();
+        assert_eq!(hs.len(), 4, "two live threads shared a hart: {hs:?}");
+    }
+
     #[test]
     fn spinlock_excludes_across_threads() {
         // The preemption slots are process-global: serialise with the
