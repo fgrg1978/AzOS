@@ -13983,6 +13983,8 @@ host_job host_canary_row "mcp2515: TX priority canary" drivers-tests mcp2515-tx-
 host_job host_canary_row "mcp2515: TX order canary" drivers-tests mcp2515-tx-order-canary frames_of_one_identifier_keep_their_order
 host_job host_canary_row "mcp2515: std data filter canary" drivers-tests mcp2515-std-data-canary receive_passes_what_the_filters_accept_and_the_chip_drops_most_of_the_rest
 host_job host_canary_row "can: exact filter match canary" drivers-tests can-hw-filter-only-canary receive_passes_what_the_filters_accept_and_the_chip_drops_most_of_the_rest
+host_job host_canary_row "can: FD kind refused canary (devif)" devif-tests can-fd-kind-canary fd_frame_is_refused
+host_job host_canary_row "can: RX timestamp canary" drivers-tests can-rx-unstamped-canary lifecycle_send_filter_and_overflow_are_consistent
 host_job host_canary_row "mcp2515: overflow canary" drivers-tests mcp2515-overflow-canary a_full_chip_counts_its_overflow_and_clears_the_flag
 host_job host_canary_row "mcp2515: error counters canary" drivers-tests mcp2515-error-count-canary error_counters_follow_the_chip_and_error_passive_is_seen
 host_job host_canary_row "mcp2515: bus-off held canary" drivers-tests mcp2515-bus-off-canary bus_off_holds_the_chip_off_the_bus_until_recover

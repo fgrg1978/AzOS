@@ -409,7 +409,7 @@ impl Chip {
             ((f.id >> 3) as u8, ((f.id & 7) as u8) << 5 | if rtr { 0x10 } else { 0 }, 0, 0)
         };
         self.regs[at..at + 4].copy_from_slice(&[b0, b1, b2, b3]);
-        self.regs[at + 4] = if ext && rtr { 0x40 } else { 0 } | f.dlc as u8;
+        self.regs[at + 4] = if ext && rtr { 0x40 } else { 0 } | f.len as u8;
         let mut d = [0u8; 8];
         f.copy_to(&mut d);
         self.regs[at + 5..at + 13].copy_from_slice(&d);
@@ -761,7 +761,7 @@ fn a_remote_request_is_sent_and_received_as_one() {
     let c = chip();
     let mut d = probe(&c).unwrap();
     let mut rtr = Frame::new(0x321, FLAG_RTR, &[]);
-    rtr.dlc = 2;
+    rtr.len = 2;
     d.send(&rtr).unwrap();
     let out = c.borrow_mut().drain_tx();
     assert_eq!((out[0].id, out[0].flags), (0x321, FLAG_RTR));

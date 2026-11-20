@@ -280,32 +280,55 @@ fn a_can_frame_is_valid_only_when_the_controller_could_transmit_it() {
     assert!(Frame::new(0x800, can::FLAG_EXTENDED, &[]).is_valid());
     assert!(Frame::new(can::EXT_ID_MAX, can::FLAG_EXTENDED, &[0xFF; 8]).is_valid());
     assert!(!Frame::new(can::EXT_ID_MAX + 1, can::FLAG_EXTENDED, &[]).is_valid());
-    assert!(!Frame { id: 1, flags: 0, dlc: 9, data: 0 }.is_valid(), "dlc past eight");
-    assert!(!Frame { id: 1, flags: 0, dlc: 2, data: 0x1_0000 }.is_valid(), "data past the length");
-    assert!(!Frame { id: 1, flags: 4, dlc: 0, data: 0 }.is_valid(), "an unknown flag");
-    assert!(Frame { id: 1, flags: can::FLAG_RTR, dlc: 4, data: 0 }.is_valid(), "a remote request has a length and no data");
-    assert!(!Frame { id: 1, flags: can::FLAG_RTR, dlc: 4, data: 1 }.is_valid());
+    assert!(!Frame { id: 1, flags: 0, len: 9, data: 0, ts_ns: 0 }.is_valid(), "length past eight");
+    assert!(!Frame { id: 1, flags: 0, len: 2, data: 0x1_0000, ts_ns: 0 }.is_valid(), "data past the length");
+    assert!(!Frame { id: 1, flags: 4, len: 0, data: 0, ts_ns: 0 }.is_valid(), "an unknown flag");
+    assert!(!Frame { id: 1, flags: can::FLAG_BRS, len: 0, data: 0, ts_ns: 0 }.is_valid(), "BRS is reserved");
+    assert!(!Frame { id: 1, flags: can::FLAG_ESI, len: 0, data: 0, ts_ns: 0 }.is_valid(), "ESI is reserved");
+    assert!(Frame { ts_ns: 99, ..Frame::new(1, 0, &[]) }.is_valid(), "the timestamp is not sent");
+    assert!(Frame { id: 1, flags: can::FLAG_RTR, len: 4, data: 0, ts_ns: 0 }.is_valid(), "a remote request has a length and no data");
+    assert!(!Frame { id: 1, flags: can::FLAG_RTR, len: 4, data: 1, ts_ns: 0 }.is_valid());
     // Nine bytes are cut to eight, never wrapped.
     let f = Frame::new(1, 0, &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
-    assert_eq!(f.dlc, 8);
+    assert_eq!(f.len, 8);
     let mut out = [0u8; 8];
     assert_eq!(f.copy_to(&mut out), 8);
     assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 #[test]
-fn a_can_frame_crosses_as_four_words() {
-    let f = Frame::new(0x123, can::FLAG_EXTENDED, &[0xAA, 0xBB, 0xCC]);
+fn can_frame_is_five_words() {
+    let f = Frame { ts_ns: 0x1234_5678_9ABC, ..Frame::new(0x123, can::FLAG_EXTENDED, &[0xAA, 0xBB, 0xCC]) };
     let mut m = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
     {
         let mut w = Writer::new(&mut m);
         Out::ok(f).put(&mut w);
         w.finish();
     }
-    assert_eq!((m.n_words, m.words[1], m.words[2], m.words[3], m.words[4]), (5, 0x123, 1, 3, 0xCC_BBAA));
+    assert_eq!(
+        (m.n_words, m.words[1], m.words[2], m.words[3], m.words[4], m.words[5]),
+        (6, 0x123, 1, 3, 0xCC_BBAA, 0x1234_5678_9ABC)
+    );
+    assert_eq!(<Frame as Wire>::WORDS, 5);
     let mut r = Reader::new(&m);
     assert_eq!(<Out<Frame> as Wire>::get(&mut r), Out::ok(f));
     assert!(r.finish().is_ok());
+}
+
+/// A frame kind other than classic is reserved: `send` answers `UNSUPPORTED`
+/// for FD and XL, `BAD_ARGUMENT` for a kind not defined at all or a classic
+/// length past eight.
+///
+/// **Canary `can-fd-kind-canary`.** `check_send` lets an FD kind through: red.
+#[test]
+fn fd_frame_is_refused() {
+    let kind = |k: u32| Frame { flags: k << can::KIND_SHIFT, ..Frame::new(1, 0, &[1]) };
+    assert_eq!(kind(can::KIND_CLASSIC).check_send(), Ok(()));
+    assert_eq!(kind(can::KIND_FD).check_send(), Err(outcome::UNSUPPORTED));
+    assert_eq!(kind(can::KIND_XL).check_send(), Err(outcome::UNSUPPORTED));
+    assert_eq!(kind(3).check_send(), Err(outcome::BAD_ARGUMENT));
+    assert_eq!(Frame { len: 9, ..Frame::new(1, 0, &[]) }.check_send(), Err(outcome::BAD_ARGUMENT));
+    assert_eq!(Frame { len: 64, flags: can::KIND_FD << can::KIND_SHIFT | can::FLAG_BRS, ..Frame::default() }.check_send(), Err(outcome::UNSUPPORTED));
 }
 
 /// A mock controller: a receive ring of four, two filter slots, a bus-off
@@ -326,8 +349,8 @@ impl MockCan {
 
 impl Can for MockCan {
     fn send(&mut self, frame: Frame) -> Out<()> {
-        if !frame.is_valid() {
-            return Out::err(outcome::BAD_ARGUMENT);
+        if let Err(c) = frame.check_send() {
+            return Out::err(c);
         }
         match self.state {
             can::STATE_UNINIT => return Out::err(outcome::NOT_READY),
@@ -419,7 +442,7 @@ fn can_send_filter_recv_and_the_bus_off_cycle() {
     assert_eq!(mock.borrow().bitrate, 1_000_000);
 
     let sent = mock.borrow().sent;
-    assert_eq!(c.send(Frame { id: 0x900, flags: 0, dlc: 0, data: 0 }).unwrap().code, outcome::BAD_ARGUMENT);
+    assert_eq!(c.send(Frame { id: 0x900, flags: 0, len: 0, data: 0, ts_ns: 0 }).unwrap().code, outcome::BAD_ARGUMENT);
     assert_eq!(mock.borrow().sent, sent, "an invalid frame is refused before the controller");
 
     mock.borrow_mut().state = can::STATE_BUS_OFF;

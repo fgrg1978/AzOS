@@ -23,7 +23,7 @@ crates/core/crypto	5028	822	463	233	302
 crates/core/decision	4868	790	218	428	295
 crates/core/devhost	5897	932	461	209	272
 crates/core/devhost-api	354	67	45	13	353
-crates/core/devif	7214	1888	1053	94	421
+crates/core/devif	7253	1903	1053	94	421
 crates/core/energy	4423	911	396	78	313
 crates/core/ext-api	149	67	13	2	550
 crates/core/hv	3732	581	317	84	263
@@ -87,7 +87,7 @@ crates/drivers/baro	296	43	12	9	216
 crates/drivers/base	1140	234	80	96	360
 crates/drivers/block	9410	1449	504	731	285
 crates/drivers/board	277	37	8	21	238
-crates/drivers/bus	6348	1038	331	272	259
+crates/drivers/bus	6359	1039	331	272	258
 crates/drivers/buzzer	231	33	17	4	234
 crates/drivers/cam-ring	553	35	17	31	150
 crates/drivers/camera	183	21	18	34	399

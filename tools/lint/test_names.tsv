@@ -188,7 +188,7 @@ tests/host/devif-tests/tests/chip_helpers.rs	4
 tests/host/devif-tests/tests/display.rs	10
 tests/host/devif-tests/tests/frame.rs	3
 tests/host/devif-tests/tests/fs.rs	3
-tests/host/devif-tests/tests/h3.rs	12
+tests/host/devif-tests/tests/h3.rs	11
 tests/host/devif-tests/tests/h3_hosts.rs	3
 tests/host/devif-tests/tests/infer.rs	6
 tests/host/devif-tests/tests/keys.rs	6
