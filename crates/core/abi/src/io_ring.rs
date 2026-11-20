@@ -88,7 +88,8 @@ pub struct Geometry {
     pub reserved: u32,
 }
 
-const _: () = assert!(core::mem::size_of::<Geometry>() == 48 && GEOMETRY % 8 == 0);
+const _: () = assert!(core::mem::size_of::<Geometry>() == 48);
+const _: () = assert!(GEOMETRY % 8 == 0);
 
 /// One SQ entry, written by ring 3 and read by the kernel once per pass.
 #[repr(C)]
@@ -162,8 +163,10 @@ pub struct IoRing {
 
 const _: () = {
     use core::mem::{offset_of, size_of};
-    assert!(size_of::<SqEntry>() == SQ_ENTRY_SIZE && size_of::<CqEntry>() == CQ_ENTRY_SIZE);
-    assert!(offset_of!(SqEntry, param3) == 20 && offset_of!(SqEntry, user_data) == 24);
+    assert!(size_of::<SqEntry>() == SQ_ENTRY_SIZE);
+    assert!(size_of::<CqEntry>() == CQ_ENTRY_SIZE);
+    assert!(offset_of!(SqEntry, param3) == 20);
+    assert!(offset_of!(SqEntry, user_data) == 24);
     assert!(offset_of!(IoRing, header) == HEADER);
     assert!(offset_of!(IoRing, sq_head) == SQ_HEAD);
     assert!(offset_of!(IoRing, sq_tail) == SQ_TAIL);
