@@ -59,21 +59,23 @@ const MSG_FAIL: &[u8; 26] = b"[SYSCALL_TEST] FAILED!\n\0\0\0";
 unsafe fn syscall0(nr: u64) -> i64 {
     let ret: i64;
     unsafe {
-        // The native syscall contract's clobbers (crates/core/abi/src/
-        // syscall_nr.rs, "Register contract"): aarch64 x7-x17; x86_64 rcx
-        // and r11, which `syscall` itself writes.
+        // Through the number's vDSO entry. The native syscall contract's
+        // clobbers (crates/core/abi/src/syscall_nr.rs, "Register contract"):
+        // aarch64 x7-x17; x86_64 rcx and r11, which `syscall` itself writes;
+        // plus the link register into the entry (x30, r12).
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
-            "svc #0", in("x8") nr, lateout("x0") ret,
+            "blr {entry}", entry = in(reg) azos_abi::vdso::syscall_entry(nr), in("x8") nr, lateout("x0") ret,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
-            lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            lateout("x15") _, lateout("x16") _, lateout("x17") _, out("x30") _,
             options(nostack),
         );
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
-            "syscall", inlateout("rax") nr as i64 => ret,
-            lateout("rcx") _, lateout("r11") _,
+            "lea r12, [rip + 2f]", "jmp {entry}", "2:", entry = in(reg) azos_abi::vdso::syscall_entry(nr),
+            inlateout("rax") nr as i64 => ret,
+            lateout("rcx") _, lateout("r11") _, out("r12") _,
             options(nostack),
         );
     };
@@ -86,16 +88,17 @@ unsafe fn syscall1(nr: u64, x0: u64) -> i64 {
     unsafe {
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
-            "svc #0", in("x8") nr, inlateout("x0") x0 as i64 => ret,
+            "blr {entry}", entry = in(reg) azos_abi::vdso::syscall_entry(nr), in("x8") nr, inlateout("x0") x0 as i64 => ret,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
-            lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            lateout("x15") _, lateout("x16") _, lateout("x17") _, out("x30") _,
             options(nostack),
         );
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
-            "syscall", inlateout("rax") nr as i64 => ret, in("rdi") x0,
-            lateout("rcx") _, lateout("r11") _,
+            "lea r12, [rip + 2f]", "jmp {entry}", "2:", entry = in(reg) azos_abi::vdso::syscall_entry(nr),
+            inlateout("rax") nr as i64 => ret, in("rdi") x0,
+            lateout("rcx") _, lateout("r11") _, out("r12") _,
             options(nostack),
         );
     };
@@ -120,18 +123,19 @@ unsafe fn syscall5(nr: u64, x0: u64, x1: u64, x2: u64, x3: u64, x4: u64) -> i64 
     unsafe {
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
-            "svc #0", in("x8") nr, inlateout("x0") x0 as i64 => ret,
+            "blr {entry}", entry = in(reg) azos_abi::vdso::syscall_entry(nr), in("x8") nr, inlateout("x0") x0 as i64 => ret,
             in("x1") x1, in("x2") x2, in("x3") x3, in("x4") x4,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
-            lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            lateout("x15") _, lateout("x16") _, lateout("x17") _, out("x30") _,
             options(nostack),
         );
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
-            "syscall", inlateout("rax") nr as i64 => ret,
+            "lea r12, [rip + 2f]", "jmp {entry}", "2:", entry = in(reg) azos_abi::vdso::syscall_entry(nr),
+            inlateout("rax") nr as i64 => ret,
             in("rdi") x0, in("rsi") x1, in("rdx") x2, in("r10") x3, in("r8") x4,
-            lateout("rcx") _, lateout("r11") _,
+            lateout("rcx") _, lateout("r11") _, out("r12") _,
             options(nostack),
         );
     };

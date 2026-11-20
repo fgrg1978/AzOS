@@ -950,7 +950,7 @@ busybox-source-offer:
 # the target spec gives every native image (tools/build/user_link_args.py): no
 # linker script, the same layout and entry (`_azos_entry`).
 USER_LD_RISCV64 = $(LX_LLD) -flavor gnu $(shell python3 tools/build/user_link_args.py riscv64)
-$(HELLO_ELF): $(HELLO_DIR)/hello.S $(USER_SPECS)/$(TARGET_RISCV64_USER).json tools/build/user_link_args.py tools/build/syscall_defs.py crates/core/abi/src/syscall_nr.rs crates/core/abi/src/invoke.rs
+$(HELLO_ELF): $(HELLO_DIR)/hello.S $(USER_SPECS)/$(TARGET_RISCV64_USER).json tools/build/user_link_args.py tools/build/syscall_defs.py crates/core/abi/src/syscall_nr.rs crates/core/abi/src/invoke.rs crates/core/abi/src/vdso.rs
 	@mkdir -p $(OUT_BUILD)
 	$(RISCV_AS) -march=rv64imac -mabi=lp64 $(shell python3 tools/build/syscall_defs.py SYS_EXIT SYS_INVOKE SYS_CAP_INFO INVOKE_CONSOLE_WRITE CONSOLE_TYPE) -o $(OUT_BUILD)/hello.o $(HELLO_DIR)/hello.S
 	$(USER_LD_RISCV64) -o $@ $(OUT_BUILD)/hello.o
@@ -959,7 +959,7 @@ $(HELLO_ELF): $(HELLO_DIR)/hello.S $(USER_SPECS)/$(TARGET_RISCV64_USER).json too
 # Build the syscall test user-space binary (Phase G3).
 syscall-test: $(SYSTEST_ELF)
 
-$(SYSTEST_ELF): $(SYSTEST_DIR)/test.S $(USER_SPECS)/$(TARGET_RISCV64_USER).json tools/build/user_link_args.py tools/build/syscall_defs.py crates/core/abi/src/syscall_nr.rs crates/core/abi/src/invoke.rs
+$(SYSTEST_ELF): $(SYSTEST_DIR)/test.S $(USER_SPECS)/$(TARGET_RISCV64_USER).json tools/build/user_link_args.py tools/build/syscall_defs.py crates/core/abi/src/syscall_nr.rs crates/core/abi/src/invoke.rs crates/core/abi/src/vdso.rs
 	@mkdir -p $(OUT_BUILD)
 	$(RISCV_AS) -march=rv64imac -mabi=lp64 $(shell python3 tools/build/syscall_defs.py SYS_EXIT SYS_GETPID SYS_INVOKE SYS_CAP_INFO SYS_MO_MAP INVOKE_CONSOLE_WRITE CONSOLE_TYPE) -o $(OUT_BUILD)/syscall_test.o $(SYSTEST_DIR)/test.S
 	$(USER_LD_RISCV64) -o $@ $(OUT_BUILD)/syscall_test.o

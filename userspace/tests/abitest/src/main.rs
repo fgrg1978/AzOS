@@ -230,6 +230,7 @@ fn abitest_main() -> ! {
     check_sleep_blocks();
     check_kernel_stubs();
     check_missing_dispatch_arms();
+    check_vdso_call_site();
     check_inline_dispatch_arms_refuse();
     check_udp_loopback();
     check_udp_empty_datagram();
@@ -383,7 +384,7 @@ fn neon_fill_syscall_check(p: u64, fpcr: u64, nr: u64, a0: u64, a1: u64) -> (isi
             "add x10, {p}, #29", "dup v29.2d, x10",
             "add x10, {p}, #30", "dup v30.2d, x10",
             "add x10, {p}, #31", "dup v31.2d, x10",
-            "svc #0",
+            "blr {entry}",
             "mrs x12, FPCR",
             "eor x12, x12, {fpcr}",
             "orr {acc}, {acc}, x12",
@@ -452,6 +453,7 @@ fn neon_fill_syscall_check(p: u64, fpcr: u64, nr: u64, a0: u64, a1: u64) -> (isi
             "add x12, {p}, #31", "mov x10, v31.d[0]", "mov x11, v31.d[1]",
             "eor x10, x10, x12", "eor x11, x11, x12", "orr {acc}, {acc}, x10", "orr {acc}, {acc}, x11",
             "msr FPCR, xzr",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             p = inout(reg) p => _,
             fpcr = inout(reg) fpcr => _,
             acc = inout(reg) acc,
@@ -493,7 +495,7 @@ fn neon_fill_syscall_check(p: u64, fpcr: u64, nr: u64, a0: u64, a1: u64) -> (isi
             out("v31") _,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x13") _,
             lateout("x14") _, lateout("x15") _, lateout("x16") _, lateout("x17") _,
-            lateout("x30") _,
+            out("x30") _,
             options(nostack),
         );
     }
@@ -600,7 +602,9 @@ fn sse_fill_syscall_check(p: u64, rc: u32, nr: u64, a0: u64, a1: u64) -> (isize,
             "movdqu xmm13, [{i} + 208]",
             "movdqu xmm14, [{i} + 224]",
             "movdqu xmm15, [{i} + 240]",
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
             "movdqu [{o} + 0], xmm0",
             "movdqu [{o} + 16], xmm1",
             "movdqu [{o} + 32], xmm2",
@@ -619,6 +623,7 @@ fn sse_fill_syscall_check(p: u64, rc: u32, nr: u64, a0: u64, a1: u64) -> (isize,
             "movdqu [{o} + 240], xmm15",
             "stmxcsr [{mxo}]",
             "ldmxcsr [{mxd}]",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             i = in(reg) input.as_ptr(),
             o = in(reg) output.as_mut_ptr(),
             mxi = in(reg) &mx_in,
@@ -647,6 +652,7 @@ fn sse_fill_syscall_check(p: u64, rc: u32, nr: u64, a0: u64, a1: u64) -> (isize,
             out("xmm13") _,
             out("xmm14") _,
             out("xmm15") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -3400,7 +3406,7 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
             "li s10, {p10}", "li gp, {p12}", "li tp, {p13}",
             "li ra, {q}", "li t0, {q}", "li t1, {q}", "li t2, {q}", "li t3, {q}",
             "li t4, {q}", "li t5, {q}", "li t6, {q}",
-            "ecall",
+            "jalr a5",
             "sd s0, 112(s11)", "sd s1, 120(s11)", "sd s2, 128(s11)", "sd s3, 136(s11)",
             "sd s4, 144(s11)", "sd s5, 152(s11)", "sd s6, 160(s11)", "sd s7, 168(s11)",
             "sd s8, 176(s11)", "sd s9, 184(s11)", "sd s10, 192(s11)", "sd s11, 200(s11)",
@@ -3423,8 +3429,11 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
             in("a7") nr,
             inlateout("a0") a0 as isize => rc,
             in("a1") a1,
-            // ra: the probe writes it itself (the kernel keeps it).
-            lateout("ra") _,
+            // The template writes every s, t and ra register: the entry rides
+            // in a5, which none of the probed calls reads.
+            in("a5") azos_abi::vdso::syscall_entry(nr),
+            // ra: the link into the vDSO entry and back.
+            out("ra") _,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
             options(nostack),
@@ -3450,7 +3459,7 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
             "mov x7, #{q}", "mov x9, #{q}", "mov x10, #{q}", "mov x11, #{q}",
             "mov x12, #{q}", "mov x13, #{q}", "mov x14, #{q}", "mov x15, #{q}",
             "mov x16, #{q}", "mov x17, #{q}", "mov x30, #{q}",
-            "svc #0",
+            "blr x5",
             "stp x18, x19, [x28, #112]", "stp x20, x21, [x28, #128]", "stp x22, x23, [x28, #144]",
             "stp x24, x25, [x28, #160]", "stp x26, x27, [x28, #176]", "stp x28, x29, [x28, #192]",
             "stp x7, x8, [x28, #224]", "stp x9, x10, [x28, #240]", "stp x11, x12, [x28, #256]",
@@ -3467,11 +3476,13 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
             in("x8") nr,
             inlateout("x0") a0 as isize => rc,
             in("x1") a1,
+            // As riscv64's a5: a register the template and the calls leave alone.
+            in("x5") azos_abi::vdso::syscall_entry(nr),
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
-            // x30: the probe writes it itself (the kernel keeps it).
-            lateout("x30") _,
+            // x30: the link into the vDSO entry and back.
+            out("x30") _,
             options(nostack),
         );
     }
@@ -3489,7 +3500,9 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
             "mov [{b} + 24], r13", "mov [{b} + 32], r14", "mov [{b} + 40], r15",
             "mov r15, {b}",
             "mov rbx, {p0}", "mov rbp, {p1}", "mov r12, {p2}", "mov r13, {p3}", "mov r14, {p4}",
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp r9",
+            "2:",
             "mov [r15 + 112], rbx", "mov [r15 + 120], rbp", "mov [r15 + 128], r12",
             "mov [r15 + 136], r13", "mov [r15 + 144], r14", "mov [r15 + 152], r15",
             "mov rcx, r15",
@@ -3501,6 +3514,8 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
             inlateout("rax") nr as isize => rc,
             in("rdi") a0,
             in("rsi") a1,
+            // As riscv64's a5.
+            in("r9") azos_abi::vdso::syscall_entry(nr),
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack),
@@ -3520,14 +3535,14 @@ fn sysabi_callee_ok(r: &SysAbiRec) -> bool {
     let want: [u64; 12] = core::array::from_fn(|k| if k == 10 { base } else { SYSABI_PAT + k as u64 });
     #[cfg(target_arch = "x86_64")]
     let want: [u64; 6] = core::array::from_fn(|k| if k == 5 { base } else { SYSABI_PAT + k as u64 });
-    // The link register (riscv64 ra, aarch64 x30) is kept too.
-    #[cfg(target_arch = "riscv64")]
-    let link = r.clob[0] == SYSABI_Q;
-    #[cfg(target_arch = "aarch64")]
-    let link = r.clob[11] == SYSABI_Q;
+    // The link register (riscv64 ra, aarch64 x30, x86_64 r12) carries the
+    // return from the vDSO entry: that the probe came back at all shows the
+    // kernel kept it, so its pattern is not compared.
     #[cfg(target_arch = "x86_64")]
-    let link = true;
-    link && want.iter().zip(r.after.iter()).all(|(w, a)| w == a)
+    let link = 2;
+    #[cfg(not(target_arch = "x86_64"))]
+    let link = usize::MAX;
+    want.iter().zip(r.after.iter()).enumerate().all(|(k, (w, a))| k == link || w == a)
 }
 
 /// Did every clobbered register come back zeroed (SYSCALL_LEAN_ENTRY) or as
@@ -3535,8 +3550,8 @@ fn sysabi_callee_ok(r: &SysAbiRec) -> bool {
 /// a value the kernel left? The number register: zero or the number.
 fn sysabi_clobbered_clean(r: &SysAbiRec, nr: u64) -> bool {
     let ok = |v: u64| v == 0 || v == SYSABI_Q;
-    // clob[0] is riscv64's ra, clob[11] aarch64's x30: the link register,
-    // which the kernel keeps; `sysabi_callee_ok` checks it.
+    // clob[0] is riscv64's ra, clob[11] aarch64's x30: the link register into
+    // the vDSO entry, not compared.
     #[cfg(target_arch = "riscv64")]
     return r.clob[1..8].iter().all(|&v| ok(v)) && (r.clob[8] == 0 || r.clob[8] == nr);
     #[cfg(target_arch = "aarch64")]
@@ -3573,7 +3588,8 @@ fn issue_nr4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> isize {
     unsafe {
         #[cfg(target_arch = "riscv64")]
         core::arch::asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("a7") nr,
             inlateout("a0") a0 as isize => ret,
             in("a1") a1,
@@ -3581,11 +3597,13 @@ fn issue_nr4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> isize {
             in("a3") a3,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("x8") nr,
             inlateout("x0") a0 as isize => ret,
             in("x1") a1,
@@ -3594,13 +3612,17 @@ fn issue_nr4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> isize {
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         // x86_64: rax = number, a0..a3 in rdi rsi rdx r10; `syscall` writes
         // rcx and r11.
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             inlateout("rax") nr as isize => ret,
             in("rdi") a0,
             in("rsi") a1,
@@ -3608,6 +3630,7 @@ fn issue_nr4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> isize {
             in("r10") a3,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -3958,13 +3981,86 @@ fn check_kernel_stubs() {
 fn check_missing_dispatch_arms() {
     // An unclaimed syscall number falls through to the default arm: the ABI
     // has a defined answer for a number it does not know, `Unsupported`.
+    // With SYSCALL_VDSO_ONLY the number has no vDSO entry, so the trap is
+    // refused at its call site before any arm sees it.
     let rc = unknown_syscall();
-    report(b"unknown syscall number -> Unsupported", rc == -(sys::Status::Unsupported as isize), rc);
+    if vdso_only() {
+        report(b"unknown syscall number, raw, vdso-only -> Denied", rc == -(sys::Status::Denied as isize), rc);
+    } else {
+        report(b"unknown syscall number -> Unsupported", rc == -(sys::Status::Unsupported as isize), rc);
+    }
+}
+
+// ── Kconfig SYSCALL_VDSO_ONLY: native syscalls only from the vDSO ───────────
+
+/// `getpid` trapped from this program's own text, not from the vDSO: the one
+/// raw native trap a native program keeps (tools/lint/vdso_entry_lint.py
+/// names it), because it is the thing under test.
+fn raw_getpid() -> isize {
+    use azos_abi::syscall_nr::SYS_GETPID;
+    let ret: isize;
+    unsafe {
+        #[cfg(target_arch = "riscv64")]
+        core::arch::asm!(
+            "ecall",
+            in("a7") SYS_GETPID,
+            lateout("a0") ret,
+            lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
+            lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            options(nostack),
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!(
+            "svc #0",
+            in("x8") SYS_GETPID,
+            lateout("x0") ret,
+            lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
+            lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
+            lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            options(nostack),
+        );
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") SYS_GETPID as isize => ret,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+/// Does this kernel refuse a native trap outside the vDSO (its flag)?
+fn vdso_only() -> bool {
+    // SAFETY: the data page is mapped read-only in every native task.
+    let flags = unsafe { core::ptr::read_volatile((azos_abi::vdso::VDSO_USER_BASE + azos_abi::vdso::VDSO_FLAGS_OFFSET) as *const u32) };
+    flags & azos_abi::vdso::VDSO_FLAG_SYSCALL_VDSO_ONLY != 0
+}
+
+/// With the option on (the vDSO's flag says so) a raw trap is refused with
+/// `Denied` and the task goes on; off, it runs. Either way the same call
+/// through libsys runs. On, the code page cannot be unmapped: the libsys
+/// call after the attempt still finds its entry.
+fn check_vdso_call_site() {
+    let on = vdso_only();
+    let pid = sys::domain::self_id().map_or(-1, |t| t.raw() as isize);
+    let rc = raw_getpid();
+    if on {
+        report(b"vdso-only: a raw native trap is refused (Denied)", rc == -(sys::Status::Denied as isize), rc);
+        let code = core::ptr::NonNull::new(azos_abi::vdso::VDSO_CODE_VA as *mut u8).expect("nonzero");
+        let _ = sys::mem::unmap_anon(code, 0x1000);
+        let again = sys::domain::self_id().map_or(-1, |t| t.raw() as isize);
+        report(b"vdso-only: the code page survives an unmap", again == pid, again);
+    } else {
+        report(b"vdso-off: a raw native trap runs", rc == pid, rc);
+    }
 }
 
 /// Issue a syscall number no arm claims (999 is above every number in
-/// `crates/core/syscall/src/numbers.rs`). Kept local because libsys deliberately
-/// exposes no raw-ecall escape hatch.
+/// `crates/core/syscall/src/numbers.rs`), raw: no number past the vDSO's
+/// entries has one. Kept local because libsys deliberately exposes no
+/// raw-ecall escape hatch.
 fn unknown_syscall() -> isize {
     let ret: isize;
     unsafe {
