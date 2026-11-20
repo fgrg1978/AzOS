@@ -1780,7 +1780,7 @@ fn phase_c_guesser() -> ! {
 /// `io_uring` gap. Canary for the scenario: list `NODE_RECV` in the row's ops,
 /// and this line reads -201.
 fn phase_c_ring(ring: &sys::ring::Ring) {
-    let va = ring.data() as usize - azos_abi::io_ring::DATA;
+    let va = ring.page() as usize;
     let aligned = va != 0 && va % 4096 == 0;
     expect_true(b"C/owner ioring_create_typed wrote a page address", aligned, va as isize);
     if !aligned {

@@ -3,12 +3,19 @@
 //! The io_ring page as ring 3 sees it: byte offsets inside the shared page,
 //! ring sizes, opcodes and flag bits. ONE definition for both sides.
 //!
-//! `crates/core/ipc/src/io_ring.rs` (the kernel's `IoRing`) asserts at compile time
-//! that its `#[repr(C)]` layout and its opcode/flag constants equal these.
-//! Where the queues and the data buffer are, and how large, ring 3 reads from
-//! the page's [`Geometry`] (`crates/core/libsys/src/ring.rs`); the offset and
-//! size constants of those parts are what this kernel writes there. The
-//! header, `SQ_FLAGS`, `DEADLINE` and `GEOMETRY` stay where they are.
+//! [`IoRing`], [`SqEntry`] and [`CqEntry`] are the page's `#[repr(C)]`
+//! layout, asserted against the offsets below; the kernel
+//! (`crates/core/ipc/src/io_ring.rs`) uses them as they are.
+//!
+//! The version rule: the kernel publishes the page's [`Geometry`] and ring 3
+//! (`crates/core/libsys/src/ring.rs`) places the queues and the data buffer
+//! by it alone. A part moves, grows or is added only with a minor bump, which
+//! ring 3 checks against [`IO_RING_MIN_MINOR`] and [`IO_RING_MIN_SIZE`]; the
+//! header, `SQ_FLAGS`, `DEADLINE` and `GEOMETRY` never move within a major,
+//! since ring 3 finds everything else through them. The offset and size
+//! constants of the other parts are what this kernel writes.
+
+use core::sync::atomic::{AtomicU32, AtomicU64};
 
 use crate::version::Header;
 
@@ -50,9 +57,8 @@ pub const CQ_ENTRY_SIZE: usize = 16;
 
 /// Where the parts of the ring page are, as the kernel that made it laid them
 /// out: byte offsets from the page's start, entry counts and lengths. Ring 3
-/// reads it once and uses nothing else for these parts, so a later kernel may
-/// move them (heads and tails on lines of their own) or resize them, and map
-/// more than one page, inside the same major.
+/// reads it once and uses nothing else for these parts (the version rule in
+/// the module doc).
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Geometry {
@@ -84,6 +90,97 @@ pub struct Geometry {
 
 const _: () = assert!(core::mem::size_of::<Geometry>() == 48 && GEOMETRY % 8 == 0);
 
+/// One SQ entry, written by ring 3 and read by the kernel once per pass.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct SqEntry {
+    /// `OP_*`.
+    pub opcode: u16,
+    /// `SQE_F_*`.
+    pub flags: u16,
+    /// A capability handle (a socket, a file, an endpoint, a `Cap<Shm>`), a
+    /// partition's badge, or a scalar.
+    pub param0: u32,
+    /// Offset into the data buffer (or into a registered buffer), or a scalar.
+    pub param1: u32,
+    /// Length in bytes, or an `OP_CALL`'s word count.
+    pub param2: u32,
+    /// Low half of a block entry's first sector.
+    pub addr: u16,
+    /// High half of a block entry's first sector, or a registered buffer's
+    /// slot.
+    pub reg: u16,
+    /// Read by no opcode yet ([`SQE_P3`]): zero, or the entry is refused.
+    pub param3: u32,
+    /// The caller's tag, copied into the completion and never checked.
+    pub user_data: u64,
+}
+
+/// One CQ entry, written by the kernel and read by ring 3.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct CqEntry {
+    /// The entry's [`SqEntry::user_data`].
+    pub user_data: u64,
+    /// A count, a status or a handle ([`CQE_F_HANDLE`]); `-Status` with
+    /// [`CQE_F_REFUSED`].
+    pub result: i32,
+    /// `CQE_F_*`.
+    pub flags: u32,
+}
+
+/// The ring page as this kernel lays it out: the constants of this module
+/// are its offsets, and [`Geometry::of_constants`] publishes them.
+#[repr(C)]
+pub struct IoRing {
+    /// [`IO_RING_VERSION`] as its word, written by the kernel at setup and
+    /// never again.
+    pub header: AtomicU64,
+    /// The kernel consumes from here.
+    pub sq_head: AtomicU32,
+    /// Ring 3 produces to here.
+    pub sq_tail: AtomicU32,
+    /// The SQ.
+    pub sq_entries: [SqEntry; SQ_SIZE as usize],
+    /// Ring 3 consumes from here.
+    pub cq_head: AtomicU32,
+    /// The kernel produces to here.
+    pub cq_tail: AtomicU32,
+    /// The CQ.
+    pub cq_entries: [CqEntry; CQ_SIZE as usize],
+    /// The data buffer.
+    pub data_buf: [u8; DATA_SIZE],
+    /// `SQ_F_*`, written by the kernel only; ring 3 reads it after
+    /// publishing `sq_tail`.
+    pub sq_flags: AtomicU32,
+    /// [`DEADLINE`]: the deadline the entries of a pass are held to, absolute
+    /// ns on `MONO`, 0 = none. Written by ring 3, read once per pass.
+    pub deadline: AtomicU64,
+    /// [`GEOMETRY`], written at setup before the header and never again.
+    pub geometry: Geometry,
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<SqEntry>() == SQ_ENTRY_SIZE && size_of::<CqEntry>() == CQ_ENTRY_SIZE);
+    assert!(offset_of!(SqEntry, param3) == 20 && offset_of!(SqEntry, user_data) == 24);
+    assert!(offset_of!(IoRing, header) == HEADER);
+    assert!(offset_of!(IoRing, sq_head) == SQ_HEAD);
+    assert!(offset_of!(IoRing, sq_tail) == SQ_TAIL);
+    assert!(offset_of!(IoRing, sq_entries) == SQ_ENTRIES);
+    assert!(offset_of!(IoRing, cq_head) == CQ_HEAD);
+    assert!(offset_of!(IoRing, cq_tail) == CQ_TAIL);
+    assert!(offset_of!(IoRing, cq_entries) == CQ_ENTRIES);
+    assert!(offset_of!(IoRing, data_buf) == DATA);
+    assert!(offset_of!(IoRing, sq_flags) == SQ_FLAGS);
+    assert!(offset_of!(IoRing, deadline) == DEADLINE);
+    assert!(offset_of!(IoRing, geometry) == GEOMETRY);
+    // The geometry is the last field and fills the tail: no hidden padding,
+    // so the header's size is the structure's.
+    assert!(size_of::<IoRing>() == RING_LAYOUT_SIZE);
+    assert!(Geometry::of_constants(RING_LAYOUT_SIZE as u32).fits());
+};
+
 impl Geometry {
     /// The geometry the constants of this module spell, in a mapping of
     /// `map_len` bytes: what this kernel writes.
@@ -105,35 +202,58 @@ impl Geometry {
     }
 
     /// Can ring 3 use it: entry counts that are powers of two, heads and tails
-    /// 4-aligned, the queues and the data buffer 8-aligned, and every part,
-    /// the fixed fields of this layout included, inside `map_len`.
+    /// 4-aligned, the queues and the data buffer 8-aligned, every part inside
+    /// `map_len`, and no two parts, the fixed fields included, overlapping.
     pub const fn fits(&self) -> bool {
-        const fn inside(off: u32, len: u64, align: u32, map: u32) -> bool {
-            off % align == 0 && off as u64 + len <= map as u64
+        if !self.sq_entries.is_power_of_two() || !self.cq_entries.is_power_of_two() {
+            return false;
         }
-        let m = self.map_len;
-        self.sq_entries.is_power_of_two()
-            && self.cq_entries.is_power_of_two()
-            && RING_LAYOUT_SIZE as u64 <= m as u64
-            && inside(self.sq_head_off, 4, 4, m)
-            && inside(self.sq_tail_off, 4, 4, m)
-            && inside(self.sq_off, self.sq_entries as u64 * SQ_ENTRY_SIZE as u64, 8, m)
-            && inside(self.cq_head_off, 4, 4, m)
-            && inside(self.cq_tail_off, 4, 4, m)
-            && inside(self.cq_off, self.cq_entries as u64 * CQ_ENTRY_SIZE as u64, 8, m)
-            && inside(self.data_off, self.data_len as u64, 8, m)
+        // (offset, length, alignment) of every part.
+        let parts: [(u64, u64, u64); 11] = [
+            (HEADER as u64, 8, 8),
+            (SQ_FLAGS as u64, 4, 4),
+            (DEADLINE as u64, 8, 8),
+            (GEOMETRY as u64, core::mem::size_of::<Geometry>() as u64, 8),
+            (self.sq_head_off as u64, 4, 4),
+            (self.sq_tail_off as u64, 4, 4),
+            (self.sq_off as u64, self.sq_entries as u64 * SQ_ENTRY_SIZE as u64, 8),
+            (self.cq_head_off as u64, 4, 4),
+            (self.cq_tail_off as u64, 4, 4),
+            (self.cq_off as u64, self.cq_entries as u64 * CQ_ENTRY_SIZE as u64, 8),
+            (self.data_off as u64, self.data_len as u64, 8),
+        ];
+        let mut i = 0;
+        while i < parts.len() {
+            let (off, len, align) = parts[i];
+            if off % align != 0 || off + len > self.map_len as u64 {
+                return false;
+            }
+            let mut j = i + 1;
+            while j < parts.len() {
+                let (o2, l2, _) = parts[j];
+                if off < o2 + l2 && o2 < off + len {
+                    return false;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        true
     }
 }
-/// The page's major. A field added after `GEOMETRY`, an opcode or a flag is a
-/// minor; nothing that is there moves or changes meaning. Ring 3 refuses a
-/// page of another major (`libsys::ring::Ring::adopt`).
+
+/// The page's major. A part moved or added (the version rule in the module
+/// doc), an opcode or a flag is a minor; nothing changes meaning. Ring 3
+/// refuses a page of another major (`libsys::ring::Ring::adopt`).
 pub const IO_RING_MAJOR: u16 = 1;
 /// The page's minor.
 pub const IO_RING_MINOR: u16 = 0;
 /// The oldest minor ring 3 of this ABI takes.
 pub const IO_RING_MIN_MINOR: u16 = 0;
-/// The bytes of the fields of [`IO_RING_MIN_MINOR`].
-pub const IO_RING_MIN_SIZE: usize = RING_LAYOUT_SIZE;
+/// The bytes of the layout of [`IO_RING_MIN_MINOR`]: fixed, where
+/// `RING_LAYOUT_SIZE` grows with the next minor's field.
+pub const IO_RING_MIN_SIZE: usize = 3672;
+const _: () = assert!(IO_RING_MIN_SIZE == GEOMETRY + core::mem::size_of::<Geometry>() && RING_LAYOUT_SIZE >= IO_RING_MIN_SIZE);
 /// The header the kernel writes at [`HEADER`].
 pub const IO_RING_VERSION: Header = Header::new(IO_RING_MAJOR, IO_RING_MINOR, RING_LAYOUT_SIZE);
 /// SQ entries.

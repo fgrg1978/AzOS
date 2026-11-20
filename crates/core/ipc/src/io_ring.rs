@@ -23,7 +23,7 @@
 //!   Data buffer: large results (LiDAR scans, camera frames)
 
 use crate::cap::ty;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use azos_sync::SpinLock;
 
 use crate::cap::objref;
@@ -194,39 +194,9 @@ const _: () = assert!(RING_DATA_BUF_SIZE <= u16::MAX as usize);
 // Shared structures (mapped in both kernel and userspace)
 // ---------------------------------------------------------------------------
 
-/// Submission queue entry — written by userspace, read by kernel.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct SqEntry {
-    pub opcode: u16,
-    pub flags: u16,
-    /// A capability handle (a socket, a file, an endpoint, a `Cap<Shm>`), a
-    /// partition's badge, or a scalar.
-    pub param0: u32,
-    /// Offset into `data_buf` (or into a registered buffer), or a scalar.
-    pub param1: u32,
-    /// Length in bytes, or an `OP_CALL`'s word count.
-    pub param2: u32,
-    /// Low half of a block entry's first sector.
-    pub addr: u16,
-    /// High half of a block entry's first sector, or a registered buffer's
-    /// slot.
-    pub reg: u16,
-    /// Read by no opcode yet (`azos_abi::io_ring::SQE_P3`): zero, or the entry
-    /// is refused.
-    pub param3: u32,
-    /// Opaque tag for correlation.
-    pub user_data: u64,
-}
-
-/// Completion queue entry — written by kernel, read by userspace.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct CqEntry {
-    pub user_data: u64,    // copied from SqEntry
-    pub result: i32,       // bytes read, or negative error
-    pub flags: u32,        // `CQE_F_*`
-}
+/// The entries and the page, `#[repr(C)]` in the io_ring ABI surface: one
+/// definition for the kernel and ring 3.
+pub use azos_abi::io_ring::{CqEntry, IoRing, SqEntry};
 
 /// [`CqEntry::flags`] bit: the kernel refused the entry, and `result` is a
 /// negative errno (`azos_abi::error::Status`). Clear when the operation ran:
@@ -262,28 +232,8 @@ pub const CQE_F_DURABLE: u32 = 1 << 2;
 /// linked entry after it runs.
 pub const CQE_F_HANDLE: u32 = 1 << 3;
 
-// The ring page is ABI: ring 3 reads and writes it at the address
-// `SYS_RING_SETUP` returns. These pin the offsets it relies on.
+// The kernel's names for the page's constants are the ABI's.
 const _: () = {
-    assert!(core::mem::size_of::<SqEntry>() == 32);
-    assert!(core::mem::offset_of!(SqEntry, param3) == 20 && core::mem::offset_of!(SqEntry, user_data) == 24);
-    assert!(core::mem::size_of::<CqEntry>() == 16);
-    assert!(core::mem::offset_of!(IoRing, header) == azos_abi::io_ring::HEADER);
-    assert!(core::mem::offset_of!(IoRing, sq_head) == azos_abi::io_ring::SQ_HEAD);
-    assert!(core::mem::offset_of!(IoRing, sq_tail) == azos_abi::io_ring::SQ_TAIL);
-    assert!(core::mem::offset_of!(IoRing, sq_entries) == azos_abi::io_ring::SQ_ENTRIES);
-    assert!(core::mem::offset_of!(IoRing, cq_head) == azos_abi::io_ring::CQ_HEAD);
-    assert!(core::mem::offset_of!(IoRing, cq_tail) == azos_abi::io_ring::CQ_TAIL);
-    assert!(core::mem::offset_of!(IoRing, cq_entries) == azos_abi::io_ring::CQ_ENTRIES);
-    assert!(core::mem::offset_of!(IoRing, data_buf) == azos_abi::io_ring::DATA);
-    assert!(core::mem::offset_of!(IoRing, sq_flags) == azos_abi::io_ring::SQ_FLAGS);
-    assert!(core::mem::offset_of!(IoRing, deadline) == azos_abi::io_ring::DEADLINE);
-    assert!(core::mem::offset_of!(IoRing, geometry) == azos_abi::io_ring::GEOMETRY);
-    // The geometry is the structure's last field and fills its tail: no hidden
-    // padding after it, so the header's size is the structure's.
-    assert!(core::mem::size_of::<IoRing>() == azos_abi::io_ring::RING_LAYOUT_SIZE);
-    assert!(core::mem::size_of::<SqEntry>() == azos_abi::io_ring::SQ_ENTRY_SIZE);
-    assert!(core::mem::size_of::<CqEntry>() == azos_abi::io_ring::CQ_ENTRY_SIZE);
     assert!(RING_GEOMETRY.fits());
     // Opcodes, flags and sizes ring 3 compiles against (`azos_abi::io_ring`).
     assert!(OP_NOP == azos_abi::io_ring::OP_NOP);
@@ -317,45 +267,11 @@ const _: () = {
     assert!(core::mem::size_of::<IoRing>() <= azos_arch::PAGE_SIZE);
 };
 
-/// What the kernel writes at `azos_abi::io_ring::GEOMETRY`: this structure's
-/// layout (the offsets above pin it to the constants) in the one page
-/// `SYS_RING_SETUP` maps. Never read back: the page is ring 3's to write.
+/// What the kernel writes at `azos_abi::io_ring::GEOMETRY`: the layout of
+/// [`IoRing`] in the one page `SYS_RING_SETUP` maps. Never read back: the
+/// page is ring 3's to write.
 const RING_GEOMETRY: azos_abi::io_ring::Geometry =
     azos_abi::io_ring::Geometry::of_constants(azos_arch::PAGE_SIZE as u32);
-
-/// The shared ring structure (fits in ~4 KiB page).
-#[repr(C)]
-pub struct IoRing {
-    /// `azos_abi::io_ring::IO_RING_VERSION` as its word, written by the kernel
-    /// at setup and never again.
-    pub header: AtomicU64,
-
-    // Submission queue
-    pub sq_head: AtomicU32,          // kernel consumes from here
-    pub sq_tail: AtomicU32,          // userspace produces to here
-    pub sq_entries: [SqEntry; RING_SQ_SIZE],
-
-    // Completion queue
-    pub cq_head: AtomicU32,          // userspace consumes from here
-    pub cq_tail: AtomicU32,          // kernel produces to here
-    pub cq_entries: [CqEntry; RING_CQ_SIZE],
-
-    // Shared data buffer for large results
-    pub data_buf: [u8; RING_DATA_BUF_SIZE],
-
-    /// `SQ_F_*`: [`SQ_F_SQPOLL`] once an SQ poller runs this ring,
-    /// [`SQ_F_NEED_WAKEUP`] while that poller is parked. Written by the
-    /// kernel only; ring 3 reads it after publishing `sq_tail`.
-    pub sq_flags: AtomicU32,
-
-    /// `azos_abi::io_ring::DEADLINE`: the deadline the entries of a pass are
-    /// held to, absolute ns on `MONO`, 0 = none. Written by ring 3, read once
-    /// per pass.
-    pub deadline: AtomicU64,
-
-    /// `RING_GEOMETRY`, written at setup before the header and never again.
-    pub geometry: azos_abi::io_ring::Geometry,
-}
 
 // ---------------------------------------------------------------------------
 // Kernel-side ring management

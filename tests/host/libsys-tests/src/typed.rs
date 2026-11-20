@@ -1151,6 +1151,8 @@ mod rings_ports_calls {
             Geometry { data_off: 1860, ..g },
             Geometry { sq_tail_off: 4094, ..g },
             Geometry { map_len: 2048, ..g },
+            Geometry { cq_head_off: 196, ..g },
+            Geometry { data_off: 3000, ..g },
         ] {
             let mut q = page(IO_RING_VERSION);
             put_geometry(&mut q, bad);

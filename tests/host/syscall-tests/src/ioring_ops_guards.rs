@@ -309,9 +309,12 @@ fn ring_calls_refuse_unread_registers() {
     let _g = serial();
     let (_s, pt) = ring3();
     let invalid = Status::Invalid.to_syscall_ret();
+    let live = || (0..azos_ipc::io_ring::MAX_IO_RINGS as u32).filter(|&i| azos_ipc::io_ring::io_ring_owner(i).is_some()).count();
+    let before = live();
     for (a1, a2) in [(1, 0), (0, 1)] {
         assert_eq!(sys_ioring_create_typed(SCRATCH as u64, a1, a2), invalid, "setup a1={a1} a2={a2}");
     }
+    assert_eq!(live(), before, "a refused setup allocated a ring");
     let (cap, _va, ring) = create(pt);
     // SAFETY: `ring` is this test's live ring page, no other user.
     unsafe {
