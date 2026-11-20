@@ -9,9 +9,7 @@ description = "Host-side tests for native driver modules (crates/core/azmod): th
 # Run with:  make az MOD=ina219 && cd tests/host/azmod-tests && cargo test --release
 
 [dependencies]
-# A host whose kit table has one symbol of the next minor, so the INA219.AZ of
-# this minor is loaded by a kit that has grown (older_minor_keeps_its_text).
-azos_azmod = { path = "../../../crates/core/azmod", features = ["kit-grown-fixture"] }
+azos_azmod = { path = "../../../crates/core/azmod" }
 azos_crypto = { path = "../../../crates/core/crypto" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_drvkit = { path = "../../../crates/drivers/kit" }
@@ -20,6 +18,11 @@ azos_ina219 = { path = "../../../crates/drivers/ina219" }
 azos_ina219_az = { path = "../../../crates/drivers/ina219/az" }
 
 [features]
+# The tests' host has one kit symbol of the next minor, so the INA219.AZ that
+# az_bind bound against the real kit (--no-default-features) is loaded by a
+# kit that has grown (older_minor_keeps_its_text).
+default = ["kit-grown-fixture"]
+kit-grown-fixture = ["azos_azmod/kit-grown-fixture"]
 # Host canaries (crates/core/azmod), never in a real build; each turns the
 # test named beside it red.
 signature-unchecked-canary = ["azos_azmod/signature-unchecked-canary"]      # a_tampered_module_is_refused

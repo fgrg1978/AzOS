@@ -105,7 +105,7 @@ def binding(isa, obj, name, window, work):
     tests = ROOT / "tests/host/azmod-tests"
     env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(out_dir.out_root(), "target", "az_bind"))
     env.pop("RUSTFLAGS", None)
-    cmd = ["cargo", "run", "--release", "--quiet", "--bin", "az_bind", "--", isa, str(o), name, hex(window[0]), hex(window[1]), str(window[2])]
+    cmd = ["cargo", "run", "--release", "--quiet", "--bin", "az_bind", "--no-default-features", "--", isa, str(o), name, hex(window[0]), hex(window[1]), str(window[2])]
     done = subprocess.run(cmd, capture_output=True, text=True, cwd=tests, env=env)
     if done.returncode != 0:
         sys.exit(f"az_module: az_bind failed: {done.stderr.strip()}")
