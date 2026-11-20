@@ -1,53 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The clock discipline: a phase-locked loop and a frequency-locked loop that
-//! steer the wall clock (`REAL`, and `TAI` with it) toward a reference.
+//! PLL and FLL on the wall-clock offset (`REAL`, and `TAI` with it). The
+//! monotonic counter never moves, so deadlines built on it stay true; the wall
+//! clock is that counter plus `azos_abi::time::ClockOffsets`. No hardware: the
+//! caller passes monotonic nanoseconds and applies what [`Discipline::sample`]
+//! and [`Discipline::tick`] return.
 //!
-//! **What it disciplines.** Not the counter: the monotonic clock never
-//! moves, so every deadline built on it stays true. The wall clock is the
-//! monotonic one plus an offset (`azos_abi::time::ClockOffsets`, published in
-//! the vDSO page). The discipline decides how that offset changes, and the
-//! kernel (`azos_syscall::clock`) writes the changes it asks for into the page.
+//! `offset` is the reference minus our wall clock (positive: we are behind)
+//! and `delay` is the round trip. The phase loop slews that offset out
+//! exponentially, capped at [`Params::max_slew_ppb`], so at 500 ppm the clock
+//! cannot run backwards. The frequency loop is the FLL of RFC 5905 §A.5.5.6,
+//! kept separate: summing both gains rings when the sample interval nears the
+//! time constant.
 //!
-//! **What a reference tells it.** A measurement is `offset`: the reference
-//! minus our wall clock at the same instant, in nanoseconds (positive: we are
-//! behind), and `delay`: the round trip of the exchange that produced it. SNTP
-//! gives one per reply (`azos_net::ntp::Exchange`), PTP one per sync/delay
-//! pair; both reach this code through the same call.
-//!
-//! **Slew, don't step.**
-//!
-//! * The *phase loop* takes the offset of each accepted sample as the amount
-//!   still to remove and removes it exponentially (time constant
-//!   `PLL_GAIN * tc`), never faster than [`Params::max_slew_ppb`], so the
-//!   wall clock only ever runs a little fast or slow. At 500 ppm it cannot go
-//!   backwards.
-//! * The *frequency loop* estimates the rate error the sample interval shows:
-//!   the offset left over once the phase we were still slewing is subtracted,
-//!   divided by the interval. A fraction of it joins the standing frequency
-//!   correction (`freq_ppb`), clamped to [`Params::max_freq_ppb`]. It is the
-//!   FLL of RFC 5905 §A.5.5.6 in effect, kept alone because the phase loop
-//!   already smooths the phase: summing the two loops' gains is what makes a
-//!   PLL ring when the sample interval nears its time constant.
-//! * A **step** happens only (1) for the first sample ever (the boot: the
-//!   clock has never been set), or (2) when `step_ns` is exceeded by
-//!   [`Params::confirm`] consecutive samples that agree with each other (a
-//!   lone wild sample, or one spoofed packet, moves nothing). A step beyond
-//!   [`Params::panic_ns`] after the clock was set is **refused**: a clock that
-//!   was right does not become wrong by a thousand seconds. Both are reported
-//!   to the caller, which records them (`Rule::ClockStep`).
-//!
-//! **Which samples count.** A sample whose delay exceeds
-//! [`Params::max_delay_ns`], or twice the smallest delay of the last
-//! [`DELAYS`] samples (plus [`DELAY_SLACK_NS`]), is queued behind a busy link
-//! and its offset is off by half the excess: it is [`Verdict::Filtered`].
-//!
-//! No hardware and no global state in this file: the caller passes the time
-//! (nanoseconds on the monotonic clock) and applies what [`Discipline::tick`]
-//! returns, so the arithmetic is host-tested (`tests/host/drivers-tests`,
-//! `discipline.rs`). Products are checked: 64-bit while they fit (a tick does it
-//! from the timer interrupt), 128-bit when they do not; the kernel builds with
-//! overflow checks, and a wrapped product here would step the clock.
+//! A step happens only on the first sample, or after [`Params::confirm`]
+//! samples agree past `step_ns` — one spoofed packet moves nothing. Past
+//! [`Params::panic_ns`], once the clock was set, the step is refused. A delay
+//! past the queueing filter is [`Verdict::Filtered`]: the offset is off by
+//! about half the excess. Products are 64-bit while they fit and 128-bit
+//! otherwise; a wrapped product would step the clock.
 
 const NS: i64 = 1_000_000_000;
 
@@ -69,8 +40,8 @@ pub const ACQUIRE_SAMPLES: u32 = 8;
 /// the interval shows.
 pub const FREQ_SHIFT_ACQUIRE: u32 = 2;
 
-/// ... and once locked: one in 2^3. Noise on the offset reaches the frequency
-/// scaled by this gain, so it is smaller than the acquisition one.
+/// The frequency loop's gain once locked: one in 2^3. Offset noise reaches
+/// the frequency scaled by this, so the gain is smaller than while acquiring.
 pub const FREQ_SHIFT_TRACK: u32 = 3;
 
 /// No frequency update from an interval shorter than this: the noise on an
@@ -143,9 +114,8 @@ pub enum State {
 pub enum Verdict {
     /// Taken: the offset will be slewed out and the frequency updated.
     Slewed,
-    /// The clock must jump by `delta_ns`; `limit_ns` is the threshold that
-    /// was crossed (0 for the boot step, which has none). The caller applies
-    /// it and records it.
+    /// Jump by `delta_ns`. `limit_ns` is the threshold crossed, 0 for the boot
+    /// step. The caller applies the jump and records it.
     Stepped { delta_ns: i64, limit_ns: i64 },
     /// Not used: a delay out of range, or the first of a step to confirm.
     Filtered,
@@ -170,7 +140,7 @@ pub struct Snapshot {
     pub rejected: u32,
 }
 
-/// The loop.
+/// Phase and frequency state for one wall clock.
 #[derive(Clone, Copy, Debug)]
 pub struct Discipline {
     p: Params,
@@ -230,9 +200,8 @@ impl Discipline {
         self.state
     }
 
-    /// True when [`tick`](Self::tick) has something to apply: the clock is
-    /// set and a frequency correction or a phase is standing. A caller that
-    /// ticks from an interrupt can skip the lock while this is false.
+    /// Clock is set and a correction is standing. An interrupt caller can
+    /// skip the lock while this is false.
     pub fn active(&self) -> bool {
         self.state == State::Synced && (self.freq_ppb() != 0 || self.phase_ns != 0 || self.freq_rem != 0)
     }
@@ -252,7 +221,6 @@ impl Discipline {
         }
     }
 
-    /// Smallest delay among the remembered ones and `delay`.
     fn min_delay(&self, delay: u64) -> u64 {
         self.delays[..self.delays_n].iter().copied().fold(delay, u64::min)
     }
@@ -265,14 +233,12 @@ impl Discipline {
         }
     }
 
-    /// Take a measurement at monotonic time `now_ns`: `offset_ns` is the
-    /// reference minus our wall clock (positive: we are behind), `delay_ns`
-    /// the exchange's round trip. `now_ns` must come after the latest
-    /// [`tick`](Self::tick); the caller ticks first, so `phase` is current.
+    /// Sample at monotonic `now_ns`. `offset_ns` is reference minus our wall
+    /// clock (positive: behind), `delay_ns` the round trip. The caller ticks
+    /// first, so `now_ns` follows [`tick`](Self::tick) and the phase is current.
     pub fn sample(&mut self, now_ns: u64, offset_ns: i64, delay_ns: u64, source: u32) -> Verdict {
         let min = self.min_delay(delay_ns);
-        // Remembered whether or not it passes: a link whose delay rose for
-        // good stops being filtered once the old delays age out.
+        // Remembered even when filtered: a delay that rose for good ages out.
         self.remember_delay(delay_ns);
         if delay_ns > self.p.max_delay_ns || delay_ns > min.saturating_mul(2).saturating_add(DELAY_SLACK_NS) {
             self.rejected = self.rejected.saturating_add(1);
@@ -309,9 +275,8 @@ impl Discipline {
         Verdict::Slewed
     }
 
-    /// The clock jumps by `delta`: nothing is left to slew, the loops start
-    /// over from now (the frequency correction, which the jump says nothing
-    /// about, is kept).
+    /// Jump by `delta` and clear the phase. The frequency correction is kept:
+    /// the jump says nothing about the rate.
     fn step(&mut self, now_ns: u64, delta_ns: i64, limit_ns: i64) -> Verdict {
         self.state = State::Synced;
         self.phase_ns = 0;
@@ -328,8 +293,7 @@ impl Discipline {
     fn slew_in(&mut self, now_ns: u64, offset_ns: i64) {
         let dt = now_ns.saturating_sub(self.last_sample_ns);
         if dt >= MIN_FREQ_INTERVAL_NS {
-            // The offset we expected to still see is the phase left to slew;
-            // anything beyond it accrued at the rate error we are correcting.
+            // Phase still to slew is the offset we expected; the rest is rate error.
             let extra = offset_ns as i128 - self.phase_ns as i128;
             let rate_ppb = extra * NS as i128 / dt as i128;
             let shift = if self.slews < ACQUIRE_SAMPLES { FREQ_SHIFT_ACQUIRE } else { FREQ_SHIFT_TRACK };
@@ -343,9 +307,8 @@ impl Discipline {
         self.slews = self.slews.saturating_add(1);
     }
 
-    /// Advance to monotonic time `now_ns`: the nanoseconds the wall clock must
-    /// gain (negative: lose) since the previous call, from the standing
-    /// frequency correction and the phase being slewed out. The caller adds
+    /// Nanoseconds the wall clock must gain since the last call (negative: lose),
+    /// from the frequency correction and the phase being slewed. The caller adds
     /// it to the published offsets. 0 while the clock is unset.
     pub fn tick(&mut self, now_ns: u64) -> i64 {
         if self.state != State::Synced {
@@ -377,9 +340,8 @@ impl Discipline {
     }
 }
 
-/// `(a * b + rem) / div` and its remainder, for `div > 0`: in 64 bits while
-/// the product fits (every tick of a disciplined clock does this twice, from
-/// the timer interrupt), in 128 when it does not. The quotient saturates.
+/// `(a * b + rem) / div` and its remainder, `div > 0`. 64-bit while the product
+/// fits (twice per tick, from the timer interrupt), else 128. Quotient saturates.
 fn muldiv(a: i64, b: i64, rem: i64, div: i64) -> (i64, i64) {
     if let Some(p) = a.checked_mul(b).and_then(|p| p.checked_add(rem)) {
         return (p / div, p % div);
