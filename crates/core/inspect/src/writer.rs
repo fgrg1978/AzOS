@@ -16,11 +16,11 @@ pub struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    /// Format `region` as an empty tree (the root only) of the given class.
+    /// Format `region` as an empty tree (the root only) of `class`.
     ///
-    /// The magic goes last, so a reader that sees it sees the whole header;
-    /// it goes to zero first, so a region being formatted again is refused
-    /// meanwhile. Nothing else may touch the region while this runs.
+    /// Magic is stored last, so a reader that sees it sees the whole header,
+    /// and cleared first so a reformat is refused meanwhile. Nothing else
+    /// may touch the region while this runs.
     pub fn init(region: Region<'a>, class: Class) -> Result<Writer<'a>, Error> {
         let w = region.w;
         let lay = Layout::for_words(w.len()).ok_or(Error::BadRegion)?;
@@ -38,15 +38,11 @@ impl<'a> Writer<'a> {
         Ok(wr)
     }
 
-    /// Rebuild the tree's shape: the root is emptied and `f` adds the nodes.
-    /// The epoch is odd meanwhile, so a reader that opened earlier gets
-    /// [`Error::Restructured`] and one that opens now retries. A rebuild
-    /// that fails leaves the nodes added so far, whole, and returns the
-    /// error. Values set before are gone with their nodes.
-    ///
-    /// One rebuild at a time ([`Error::Contended`] otherwise), and no value
-    /// setter may run meanwhile on ids of the old epoch: the kernel has one
-    /// task that does both.
+    /// Empty the root and let `f` add nodes. The epoch is odd meanwhile:
+    /// an earlier reader gets [`Error::Restructured`], a new open retries.
+    /// Failure leaves the nodes added so far; values set before are gone
+    /// with their nodes. One rebuild at a time ([`Error::Contended`]); no
+    /// value setter may run on the old epoch.
     pub fn rebuild(&self, f: impl FnOnce(&mut Builder<'_, 'a>) -> Result<(), Error>) -> Result<(), Error> {
         let e = self.w[H_EPOCH].load(Ordering::Relaxed);
         if e & 1 != 0
@@ -64,15 +60,13 @@ impl<'a> Writer<'a> {
         r
     }
 
-    /// The nodes in use and the table's capacity, the value words in use and
-    /// theirs: what a region of this size holds of the tree built in it.
+    /// Nodes used and capacity, value words used and capacity.
     pub fn usage(&self) -> (u32, u32, u32, u32) {
         let cw = self.w[H_COUNT_WORDCAP].load(Ordering::Relaxed);
         (lo(cw), self.lay.node_cap, lo(self.w[H_WORDS_USED].load(Ordering::Relaxed)), self.lay.word_cap)
     }
 
-    /// Set the stamp: an opaque number readers see next to the tree (the
-    /// kernel puts the refresh counter here).
+    /// Opaque number readers see beside the tree (the kernel's refresh count).
     pub fn stamp(&self, v: u64) {
         self.w[H_STAMP].store(v, Ordering::Release);
     }

@@ -2,38 +2,20 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Fault injection registry (Kconfig `CHAOS`, kernel cargo feature `chaos`).
 //!
-//! A fixed set of named injection points ([`Point`]). The code at each point
-//! asks [`fire`] whether to fail this time, and fails the way the real fault
-//! would: the frame allocator answers `OutOfMemory`, the kernel heap a null
-//! pointer, a channel send "ring full", the timer sweep runs as if the clock
-//! were `CHAOS_TIMER_DELAY_US` behind (every due sleeper is woken that much
-//! late, never lost), the tick rings an unsolicited IPI at another CPU (an
-//! interrupt the receiver finds no cause for), a block read or write
-//! answers an I/O error, and a kernel-placed controller stops answering one
-//! command (the NVMe controller drops a completion, the virtio-net device
-//! stops taking frames, the xHCI controller ignores a command), which is
-//! what its driver's timeout policy (`azos_drv_api::recovery`) is for.
+//! Each [`Point`] calls [`fire`] and fails as the real fault would (see the
+//! variants; a wedged controller is what `azos_drv_api::recovery` is for).
+//! A point fires once per `rate` calls (`1` every time), after `skip` calls
+//! that never fire, and disarms itself after `times` firings (`:1:1` once,
+//! `:1:2` latches the device dead). The per-point xorshift is seeded from
+//! `chaos_seed=` (Kconfig `CHAOS_SEED`) and the point index, so the same seed
+//! and call order fail the same calls.
 //!
-//! A point is armed with a rate, one firing in `rate` calls on average
-//! (`1` fires every time), optionally a skip count: the first `skip` calls
-//! never fire, so a test can walk a failure through every step of a
-//! multi-allocation sequence, and optionally a cap: after `times` firings the
-//! point disarms itself, so a device timeout can be injected exactly once
-//! (`:1:1`, the driver resets the device and carries on) or twice (`:1:2`,
-//! the second timeout latches it dead). Which calls fire is decided by a per-point
-//! xorshift generator seeded from `chaos_seed=` (default Kconfig
-//! `CHAOS_SEED`) and the point's index: the same seed and the same call
-//! order fail the same calls.
+//! [`arm`] applies at once. `chaos=<name>:<rate>[:<times>][,...]`
+//! ([`parse_cmdline`]) waits for [`go_live`]: boot treats an allocation
+//! failure as fatal, and that is not what this registry measures.
 //!
-//! Arming: [`arm`] from a test (immediate), or
-//! `chaos=<name>:<rate>[:<times>][,...]` on the kernel command line ([`parse_cmdline`]), which takes effect only
-//! at [`go_live`], once boot init is done: boot itself treats an allocation
-//! failure as fatal, and that is not a degradation this registry measures.
-//!
-//! Off (feature `on` absent, every deployment profile, and refused with
-//! `SECURE_BOOT_ENFORCED`): [`fire`] is a constant `false`, so every site
-//! compiles to the code it was before. On: one load and a branch per site
-//! call while the point is disarmed.
+//! Off (no feature `on`, every deployment profile, or `SECURE_BOOT_ENFORCED`):
+//! [`fire`] is a constant `false`. On, a disarmed point is one load and a branch.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -172,8 +154,7 @@ fn fire_armed(p: Point) -> bool {
     if !hit {
         return false;
     }
-    // A capped point: take one of the firings left, and disarm with the
-    // last (a racing caller that finds none left does not fire).
+    // Last firing disarms. A racer that finds none left does not fire.
     if s.left.load(Ordering::Relaxed) != UNCAPPED {
         match s.left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |l| l.checked_sub(1)) {
             Ok(1) => s.rate.store(0, Ordering::Release),
