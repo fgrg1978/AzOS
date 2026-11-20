@@ -366,6 +366,7 @@ impl CapKind {
             7 => Some(Self::Device),
             8 => Some(Self::Log),
             9 => Some(Self::Thread),
+            12 if cfg!(feature = "accel-kind-live-canary") => Some(Self::Thread),
             // No catch-all beyond the named arms: an unknown tag is not a
             // kind, and `None` is what makes an unpack of a corrupt or
             // future handle fail closed instead of aliasing onto a real one.
@@ -392,6 +393,8 @@ pub mod reserved_kind {
     pub const VM: u8 = 10;
     /// A virtual CPU.
     pub const VCPU: u8 = 11;
+    /// A compute accelerator (GPU, NPU).
+    pub const ACCEL: u8 = 12;
 }
 
 /// A kind and its class: the identity a capability slot stores and a typed

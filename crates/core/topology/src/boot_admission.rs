@@ -217,3 +217,73 @@ pub fn lease_receipt(e: &AdmissionError) -> Option<Receipt> {
     let AdmissionError::Lease(r) = e else { return None };
     Some(Receipt { rule: Rule::DeviceAdmission, verdict: Verdict::Refuse, subject: 0, numbers: [BUS_DEVICE_ROW, 0, r.why()] })
 }
+
+/// The topology's real-time rows: the rows with a deadline profile, which
+/// the deadline step places and the scheduler admits with a reservation.
+pub fn rt_rows(topo: &Topology<'_>) -> u64 {
+    topo.tasks().iter().filter(|t| t.profile.is_declared()).count() as u64
+}
+
+/// Why the kernel's own interrupt lines stay in the interrupt handler,
+/// unbudgeted (`kernel/src/irq_thread.rs`, Kconfig `IRQ_THREADED`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InlineCause {
+    /// The IRQ thread's reservation was refused: the refusal's code. The
+    /// reservation's own `deadline-admission` record says why.
+    Reservation(u8),
+    /// The IRQ thread got no event port.
+    NoPort,
+    /// A line's bind to the thread's port was refused when the thread
+    /// started.
+    Bind(u32),
+    /// A line registered after the thread started was refused its bind.
+    LateBind(u32),
+    /// The ISA threads no kernel line (x86_64: the IOAPIC loses an edge
+    /// raised while its entry is masked).
+    NoThread,
+}
+
+impl InlineCause {
+    /// The record's `cause`: `kind << 32 | detail`.
+    pub const fn code(self) -> u64 {
+        match self {
+            InlineCause::Reservation(c) => 1 << 32 | c as u64,
+            InlineCause::NoPort => 2 << 32,
+            InlineCause::Bind(line) => 3 << 32 | line as u64,
+            InlineCause::LateBind(line) => 4 << 32 | line as u64,
+            InlineCause::NoThread => 5 << 32,
+        }
+    }
+
+    /// A cause at the boot, which the real-time rows refuse. A late line does
+    /// not stop a machine that is running them, and an ISA that threads no
+    /// line would refuse every such image.
+    const fn at_boot(self) -> bool {
+        matches!(self, InlineCause::Reservation(_) | InlineCause::NoPort | InlineCause::Bind(_))
+    }
+}
+
+/// The `irq-inline` record of `lines` kernel lines left in the interrupt
+/// handler on `cpu`, beside `rt_rows` real-time rows: Refuse (the boot stops)
+/// when `refuses_rt` (Kconfig `IRQ_INLINE_REFUSES_RT`), the topology has
+/// real-time rows and the cause is at the boot; Admit otherwise.
+pub fn irq_inline_receipt(cpu: u32, lines: u64, cause: InlineCause, rt_rows: u64, refuses_rt: bool) -> Receipt {
+    let refused = refuses_rt && rt_rows > 0 && cause.at_boot() && !cfg!(feature = "irq-inline-runs-rt-canary");
+    Receipt {
+        rule: Rule::IrqInline,
+        verdict: if refused { Verdict::Refuse } else { Verdict::Admit },
+        subject: cpu,
+        numbers: [lines, cause.code(), rt_rows],
+    }
+}
+
+/// Write [`irq_inline_receipt`]; `true` when it refused the boot and the
+/// caller must stop the machine.
+pub fn irq_inline(cpu: u32, lines: u64, cause: InlineCause, rt_rows: u64, refuses_rt: bool) -> bool {
+    let rc = irq_inline_receipt(cpu, lines, cause, rt_rows, refuses_rt);
+    let refused = rc.verdict == Verdict::Refuse;
+    if refused || !cfg!(feature = "irq-inline-unrecorded-canary") {
+        rc.record();
+    }
+    refused
+}

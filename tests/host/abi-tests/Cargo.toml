@@ -17,6 +17,8 @@ cap-is-copy-canary = ["azos_abi/cap-is-copy-canary"]
 faulted-reads-as-exited-canary = ["azos_abi/faulted-reads-as-exited-canary"]
 exit-note-unknown-none-canary = ["azos_abi/exit-note-unknown-none-canary"]
 stat-unknown-fails-canary = ["azos_abi/stat-unknown-fails-canary"]
+label-remote-unknown-canary = ["azos_abi/label-remote-unknown-canary"]
+accel-kind-live-canary = ["azos_abi/accel-kind-live-canary"]
 other-is-documented-canary = ["azos_abi/other-is-documented-canary"]
 # `ushell_blocks`: a role is read from the slot its word indexes
 # (`a_role_is_found_by_its_word_wherever_it_sits` goes red).

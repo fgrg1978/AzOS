@@ -62,6 +62,9 @@ pub struct IrqBinding {
     /// An MSI vector [`irq_move_cpu`] enabled on another CPU, whose owner is
     /// not told yet ([`take_moved`]).
     pub moved: bool,
+    /// MSI deliveries dropped since the owner's reservation was last
+    /// throttled, not yet recorded ([`msi_dropped`]).
+    pub msi_dropped: u32,
 }
 
 impl IrqBinding {
@@ -82,6 +85,7 @@ impl IrqBinding {
             msi: false,
             hw: 0,
             moved: false,
+            msi_dropped: 0,
         }
     }
 }
@@ -108,6 +112,33 @@ static IRQ_OVERRUNS: AtomicU32 = AtomicU32::new(0);
 /// Overruns of a reservation that serves lines since boot.
 pub fn irq_overruns() -> u32 {
     IRQ_OVERRUNS.load(Ordering::Relaxed)
+}
+
+/// MSI deliveries dropped because their handler was out of budget.
+static IRQ_MSI_DROPS: AtomicU32 = AtomicU32::new(0);
+
+/// MSI deliveries dropped for a handler out of budget since boot.
+pub fn irq_msi_drops() -> u32 {
+    IRQ_MSI_DROPS.load(Ordering::Relaxed)
+}
+
+/// A delivery to `b`, an MSI binding whose handler is out of budget, is
+/// dropped: counted since boot and in the binding's episode. Under the
+/// `IRQ_BINDINGS` hold; the record waits for [`msi_dropped`].
+pub fn msi_drop(b: &mut IrqBinding) {
+    IRQ_MSI_DROPS.fetch_add(1, Ordering::Relaxed);
+    if !cfg!(feature = "msi-drop-unrecorded-canary") {
+        b.msi_dropped = b.msi_dropped.saturating_add(1);
+    }
+}
+
+/// The `Rule::MsiDrop` record of a binding's episode of dropped deliveries,
+/// written outside the hold: at the replenishment that ends it, or when the
+/// binding goes before it.
+pub fn msi_dropped(tid: u32, irq: u32, dropped: u32) {
+    if dropped != 0 {
+        azos_decision::record(Rule::MsiDrop, Verdict::Deny, tid, [irq as u64, dropped as u64, irq_msi_drops() as u64]);
+    }
 }
 
 /// Runtime canary `irq-storm` (ktest `irq_storm_is_contained`, the gate's
@@ -317,7 +348,8 @@ fn ack_with(irq: u32, tid: u32, unmask: impl FnOnce(u32)) -> Ack {
 /// Throttled: every budgeted line of `tid` that is idle is masked and held; a
 /// line a delivery masked is left for its ACK to hold. Replenished: every
 /// held line is unmasked unless its handler still owes the ACK. One
-/// `Rule::IrqBudget` record per overrun.
+/// `Rule::IrqBudget` record per overrun, and at the replenishment one
+/// `Rule::MsiDrop` record per MSI binding that dropped deliveries in it.
 pub fn irq_sc_throttle<C: IrqChip>(chip: &C, tid: u32, throttled: bool) {
     sc_throttle(chip, tid, throttled, true);
 }
@@ -332,10 +364,17 @@ pub fn irq_hold_lines<C: IrqChip>(chip: &C, tid: u32) {
 fn sc_throttle<C: IrqChip>(chip: &C, tid: u32, throttled: bool, overrun: bool) {
     let mut first = 0u32;
     let mut masked = 0u64;
+    let mut ended = [(0u32, 0u32); MAX_IRQ_BINDINGS];
+    let mut n = 0;
     {
         let mut bindings = IRQ_BINDINGS.lock_irqsave();
         for b in bindings.iter_mut().filter(|b| b.active && b.budgeted && b.owner_task == tid) {
             b.throttled = throttled;
+            if !throttled && b.msi_dropped != 0 {
+                ended[n] = (b.irq, b.msi_dropped);
+                n += 1;
+                b.msi_dropped = 0;
+            }
             if throttled {
                 if first == 0 {
                     first = b.irq;
@@ -360,6 +399,9 @@ fn sc_throttle<C: IrqChip>(chip: &C, tid: u32, throttled: bool, overrun: bool) {
     if throttled && overrun && first != 0 {
         let overruns = IRQ_OVERRUNS.fetch_add(1, Ordering::Relaxed) + 1;
         azos_decision::record(Rule::IrqBudget, Verdict::Deny, tid, [first as u64, masked, overruns as u64]);
+    }
+    for &(irq, dropped) in &ended[..n] {
+        msi_dropped(tid, irq, dropped);
     }
 }
 
@@ -500,6 +542,7 @@ pub fn reset_for_host_tests() {
         *b = IrqBinding::empty();
     }
     IRQ_OVERRUNS.store(0, Ordering::Relaxed);
+    IRQ_MSI_DROPS.store(0, Ordering::Relaxed);
     *MSI_OPS.lock_irqsave() = None;
     CANARY_MOVE_SKIP.store(false, Ordering::Relaxed);
     #[cfg(any(test, feature = "ktest"))]

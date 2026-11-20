@@ -626,17 +626,19 @@ pub mod caveat {
     /// then travels by MOVE.
     /// Several in a chain allow the bits they all name.
     pub const DECLASSIFY: u8 = 6;
+    /// Reserved, no evaluator yet: resolves nothing (fail closed), as `NODE`.
+    pub const CONFIRM: u8 = 7;
 
     /// Is `kind` one this kernel knows?
     #[inline]
     pub const fn known(kind: u8) -> bool {
-        matches!(kind, EXPIRY | QUOTA | NODE | OP_MASK | RECEIPT | DECLASSIFY)
+        matches!(kind, EXPIRY | QUOTA | NODE | OP_MASK | RECEIPT | DECLASSIFY | CONFIRM)
     }
 
     /// Does the resolve evaluate `kind` (the others are reserved)?
     #[inline]
     pub const fn evaluated(kind: u8) -> bool {
-        matches!(kind, EXPIRY | QUOTA | OP_MASK | RECEIPT | DECLASSIFY)
+        matches!(kind, EXPIRY | QUOTA | OP_MASK | RECEIPT | DECLASSIFY) || (cfg!(feature = "confirm-evaluated-canary") && kind == CONFIRM)
     }
 
     /// The argument of a [`RECEIPT`] caveat: `device` bits 0..16, receipt

@@ -98,11 +98,11 @@ fn caveats_are_append_only() {
 #[test]
 fn an_unknown_caveat_kind_is_refused() {
     let _g = wguard();
-    for kind in [0u8, 7, 0x40, 0xff] {
+    for kind in [0u8, 8, 0x40, 0xff] {
         assert_eq!(Caveats::NONE.with(Caveat::new(kind, 1)), Err(CapError::MissingPerms), "kind {kind}");
     }
-    assert!(!caveat::known(0) && !caveat::known(7));
-    for kind in [caveat::EXPIRY, caveat::QUOTA, caveat::NODE, caveat::OP_MASK, caveat::RECEIPT, caveat::DECLASSIFY] {
+    assert!(!caveat::known(0) && !caveat::known(8));
+    for kind in [caveat::EXPIRY, caveat::QUOTA, caveat::NODE, caveat::OP_MASK, caveat::RECEIPT, caveat::DECLASSIFY, caveat::CONFIRM] {
         assert!(Caveats::NONE.with(Caveat::new(kind, 1)).is_ok(), "reserved or evaluated kind {kind}");
     }
     // The derive cannot be handed an unknown one either: the list a spec carries
@@ -203,7 +203,7 @@ fn a_quota_caveat_counts_uses() {
 #[test]
 fn a_reserved_kind_is_carried_but_never_discharged() {
     let _g = wguard();
-    for kind in [caveat::NODE] {
+    for kind in [caveat::NODE, caveat::CONFIRM] {
         assert!(!caveat::evaluated(kind));
         let (t, h) = table_with(with_caveats(&[(kind, 42)]));
         assert_eq!(t.warrant_of(h).unwrap().caveats.as_slice(), &[Caveat::new(kind, 42)], "carried");

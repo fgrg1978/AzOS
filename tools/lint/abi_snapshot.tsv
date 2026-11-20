@@ -322,6 +322,7 @@ cap	const launch_name::MAX	usize=12
 cap	const launch_name::PACKAGE_PREFIX	&[u8]=b"pkg."
 cap	const launch_name::TARGET_MAX	usize=PACKAGE_PREFIX.len()+64
 cap	const reserved_kind::VCPU	u8=11
+cap	const reserved_kind::ACCEL	u8=12
 cap	const reserved_kind::VM	u8=10
 cap	const slot_word::EXPIRES	u64=1<<14
 cap	const slot_word::WEAK	u64=1<<15
@@ -434,23 +435,56 @@ errors	const CONFIG_OP_SET	u64=2
 errors	const CONFIG_VAL_MAX	u64=48
 errors	const FLIGHT_OP_ARM	u64=1
 errors	const FLIGHT_OP_DISARM	u64=2
+errors	const NOT_A_STATUS	NonZeroU16=NonZeroU16::MAX
 errors	const OTA_OP_ROLLBACK	u64=2
 errors	const OTA_OP_STATUS	u64=1
 errors	const OTA_OP_SWITCH	u64=3
 errors	const STATUS_VERSION	crate::version::Version=crate::version::Version::new(1,0)
 errors	const Status::LAST	u16=Status::ALL.len()as u16
 errors	const Status::RESERVED_MAX	u16=4095
+errors	const code::FAULT_ALIGN	i32=ExitNote::Faulted(FaultKind::Align).code()
+errors	const code::FAULT_ILL	i32=ExitNote::Faulted(FaultKind::Ill).code()
+errors	const code::FAULT_KERNEL	i32=ExitNote::Faulted(FaultKind::Kernel).code()
+errors	const code::FAULT_SEGV	i32=ExitNote::Faulted(FaultKind::Segv).code()
+errors	const code::FAULT_TRAP	i32=ExitNote::Faulted(FaultKind::Trap).code()
+errors	const code::LIMIT_PAGES	i32=ExitNote::Limit(LimitKind::Pages).code()
 errors	enum Access	repr(Rust)
+errors	enum BreachKind	repr(u8)
+errors	enum ExitNote	repr(Rust)
+errors	enum FaultKind	repr(u8)
+errors	enum LimitKind	repr(u8)
+errors	fn ExitNote::code	pub const fn code(self)->i32
+errors	fn ExitNote::exited	pub const fn exited(code:u64)->Self
+errors	fn ExitNote::from_code	pub const fn from_code(c:i32)->Self
+errors	fn ExitNote::from_word	pub const fn from_word(w:u32)->Self
+errors	fn ExitNote::is_success	pub const fn is_success(self)->bool
+errors	fn ExitNote::word	pub const fn word(self)->u32
 errors	fn Status::code	pub const fn code(self)->u16
 errors	fn Status::from_code	pub const fn from_code(code:u64)->Option<Self>
 errors	fn Status::from_syscall_ret	pub const fn from_syscall_ret(ret:i64)->Option<Self>
 errors	fn Status::index	pub const fn index(self)->usize
 errors	fn Status::to_syscall_ret	pub const fn to_syscall_ret(self)->i64
+errors	fn is_error_word	pub const fn is_error_word(w:isize)->bool
 errors	fn ota_status_pack	pub const fn ota_status_pack(active:u8,last_good:u8,boot_count:u32,bad_slots:u8)->u64
 errors	fn ota_status_unpack	pub const fn ota_status_unpack(w:u64)->(u8,u8,u16,u8)
 errors	variant Access::Fetch	#2
 errors	variant Access::Read	#0
 errors	variant Access::Write	#1
+errors	variant BreachKind::Iface	=2
+errors	variant BreachKind::Op	=3
+errors	variant BreachKind::Syscall	=1
+errors	variant ExitNote::Breach	#3 {kind:BreachKind,what:u16,}
+errors	variant ExitNote::Exited	#0 (u16)
+errors	variant ExitNote::Faulted	#2 (FaultKind)
+errors	variant ExitNote::Limit	#4 (LimitKind)
+errors	variant ExitNote::Other	#5 (u32)
+errors	variant ExitNote::Stopped	#1 {forced:bool,reason:StopReason,}
+errors	variant FaultKind::Align	=4
+errors	variant FaultKind::Ill	=2
+errors	variant FaultKind::Kernel	=5
+errors	variant FaultKind::Segv	=1
+errors	variant FaultKind::Trap	=3
+errors	variant LimitKind::Pages	=1
 spawn	@status	report
 spawn	const CONSOLE_WAIT_FOREVER	u64=u64::MAX
 spawn	const KILL_FORCE	u64=2
@@ -668,7 +702,8 @@ ipc_msg	align MsgDesc	8
 ipc_msg	const CAP_MODE_DUP	u8=2
 ipc_msg	const CAP_MODE_MOVE	u8=1
 ipc_msg	const LABEL_AGENT	u32=1<<3
-ipc_msg	const LABEL_KNOWN	u32=LABEL_SYSTEM|LABEL_SERVICE|LABEL_USER|LABEL_AGENT
+ipc_msg	const LABEL_KNOWN	u32=LABEL_SYSTEM|LABEL_SERVICE|LABEL_USER|LABEL_AGENT|LABEL_REMOTE
+ipc_msg	const LABEL_REMOTE	u32=1<<4
 ipc_msg	const LABEL_SERVICE	u32=1<<1
 ipc_msg	const LABEL_SYSTEM	u32=1<<0
 ipc_msg	const LABEL_USER	u32=1<<2
@@ -792,7 +827,9 @@ vdso	fn vdso_is_below_ram	pub const fn vdso_is_below_ram(ram_base:usize)->bool
 vdso	fn vdso_shares_a_2mib_slot_with	pub const fn vdso_shares_a_2mib_slot_with(device_base:usize,device_size:usize)->bool
 abi_types	@status	report
 abi_types	align Header	4
+abi_types	align SockAddr	1
 abi_types	const ABI_V1	Version=Version::new(1,0)
+abi_types	const CONNECT_REQ_LEN	usize=32
 abi_types	const ClockId::BOOT	ClockId=ClockId::new(Self::KIND_BOOT,0)
 abi_types	const ClockId::INDEX_BITS	u32=24
 abi_types	const ClockId::INDEX_MASK	u32=(1<<Self::INDEX_BITS)-1
@@ -813,6 +850,8 @@ abi_types	const DESC_BYTES	usize=8
 abi_types	const DESC_RX	u8=1
 abi_types	const DESC_TX	u8=2
 abi_types	const DESC_TX_DONE	u8=3
+abi_types	const FAMILY_V4	u8=4
+abi_types	const FAMILY_V6	u8=6
 abi_types	const FLAGS_USER_MASK	u64=if cfg!(target_arch="aarch64"){0xf000_0000}else if cfg!(target_arch="x86_64"){0x0cd5}else{0}
 abi_types	const FOREIGN_FRAME_ALIGN	u64=16
 abi_types	const FOREIGN_FRAME_SIZE	usize=core::mem::size_of::<ForeignFrame>()
@@ -820,7 +859,23 @@ abi_types	const FOREIGN_RED_ZONE	u64=if cfg!(target_arch="x86_64"){128}else{0}
 abi_types	const FRAME_MAX	usize=1518
 abi_types	const FRAME_MIN	usize=14
 abi_types	const ForeignFrame::ZERO	ForeignFrame=ForeignFrame{gpr:[0;32],pc:0,flags:0}
+abi_types	const MapFlags::ALL	Self=Self(1|2|4|8|16)
+abi_types	const MapFlags::ANON	Self=Self(4|8|16)
+abi_types	const MapFlags::EXACT	Self=Self(16)
+abi_types	const MapFlags::FILE	Self=Self(1|2)
+abi_types	const MapFlags::LOCKED	Self=Self(8)
+abi_types	const MapFlags::NONE	Self=Self(0)
+abi_types	const MapFlags::POPULATE	Self=Self(4)
+abi_types	const MapFlags::PRIVATE	Self=Self(2)
+abi_types	const MapFlags::SHARED	Self=Self(1)
 abi_types	const NS_PER_SEC	u64=1_000_000_000
+abi_types	const OpenFlags::ALL	Self=Self(1|2|4|8|16)
+abi_types	const OpenFlags::APPEND	Self=Self(16)
+abi_types	const OpenFlags::CREATE	Self=Self(4)
+abi_types	const OpenFlags::READ	Self=Self(1)
+abi_types	const OpenFlags::READ_WRITE	Self=Self(1|2)
+abi_types	const OpenFlags::TRUNCATE	Self=Self(8)
+abi_types	const OpenFlags::WRITE	Self=Self(2)
 abi_types	const POLICY_DEGRADE_ROWS_MAX	usize=3
 abi_types	const POLICY_GOV_DEADLINE_FLOOR	u64=2
 abi_types	const POLICY_GOV_FIXED	u64=0
@@ -887,6 +942,13 @@ abi_types	const POWER_OP_POLICY_STATS	u64=12
 abi_types	const POWER_SCHED_HZ_MAX	u64=10_000
 abi_types	const POWER_SCHED_HZ_MIN	u64=10
 abi_types	const PPM	u64=1_000_000
+abi_types	const PersonalityId::KNOWN	&'static[(&'static str,PersonalityId)]=&[("native",PersonalityId::NATIVE),("linux",PersonalityId::LINUX)]
+abi_types	const PersonalityId::LINUX	PersonalityId=PersonalityId(1)
+abi_types	const PersonalityId::NATIVE	PersonalityId=PersonalityId(0)
+abi_types	const Prot::NONE	Self=Self(0)
+abi_types	const Prot::READ	Self=Self(1)
+abi_types	const Prot::READ_WRITE	Self=Self(1|2)
+abi_types	const Prot::WRITE	Self=Self(2)
 abi_types	const REG_FIRST_ARG	usize=if cfg!(target_arch="aarch64"){0}else if cfg!(target_arch="x86_64"){7}else{10}
 abi_types	const REG_NUMBER	usize=if cfg!(target_arch="aarch64"){8}else if cfg!(target_arch="x86_64"){0}else{17}
 abi_types	const REG_RESULT	usize=if cfg!(target_arch="aarch64"){0}else if cfg!(target_arch="x86_64"){0}else{10}
@@ -897,9 +959,21 @@ abi_types	const RUNTIME_LIMIT	usize=crate::vdso::VDSO_USER_BASE+0x10_0000
 abi_types	const SENSOR_SAMPLE_FLAG_SYNTHETIC	u16=1<<0
 abi_types	const SLOT_BYTES	u32=((16+SLOT_PAYLOAD+7)&!7)as u32
 abi_types	const SLOT_PAYLOAD	usize=DESC_BYTES+FRAME_MAX
+abi_types	const SOCKADDR_LEN	usize=24
 abi_types	const STALE_PERIODS	u64=5
 abi_types	const STAMP_HW	u8=1
 abi_types	const STAMP_SW	u8=2
+abi_types	const SocketKind::RAW	SocketKind=SocketKind(Self::TRANSPORT_RAW)
+abi_types	const SocketKind::REUSE_PORT	u32=1<<9
+abi_types	const SocketKind::TCP4	SocketKind=SocketKind(Self::TRANSPORT_TCP)
+abi_types	const SocketKind::TCP6	SocketKind=SocketKind(Self::TRANSPORT_TCP|Self::V6)
+abi_types	const SocketKind::TRANSPORT_MASK	u32=0xFF
+abi_types	const SocketKind::TRANSPORT_RAW	u32=3
+abi_types	const SocketKind::TRANSPORT_TCP	u32=1
+abi_types	const SocketKind::TRANSPORT_UDP	u32=2
+abi_types	const SocketKind::UDP4	SocketKind=SocketKind(Self::TRANSPORT_UDP)
+abi_types	const SocketKind::UDP6	SocketKind=SocketKind(Self::TRANSPORT_UDP|Self::V6)
+abi_types	const SocketKind::V6	u32=1<<8
 abi_types	const TRACE_CLASSES	u32=8
 abi_types	const TRACE_CLASS_FAULT	u32=4
 abi_types	const TRACE_CLASS_IPC	u32=3
@@ -950,6 +1024,8 @@ abi_types	const posix_clock::REALTIME_COARSE	u64=5
 abi_types	const posix_clock::TAI	u64=11
 abi_types	enum ClockError	repr(Rust)
 abi_types	enum LevelOrder	repr(Rust)
+abi_types	enum NodeKind	repr(Rust)
+abi_types	enum Transport	repr(Rust)
 abi_types	enum VersionError	repr(Rust)
 abi_types	field Booked.d	#2 u64
 abi_types	field Booked.density_ppm	#3 u32
@@ -963,6 +1039,8 @@ abi_types	field ClockWords.boot	#4 Word64
 abi_types	field ClockWords.gen	#0 AtomicU32
 abi_types	field ClockWords.real	#2 Word64
 abi_types	field ClockWords.tai	#3 Word64
+abi_types	field ConnectReq.deadline_ns	#1 [u8;8]
+abi_types	field ConnectReq.to	#0 SockAddr
 abi_types	field Desc.flags	#1 u8
 abi_types	field Desc.kind	#0 u8
 abi_types	field Desc.tx_seq	#2 u32
@@ -1001,6 +1079,17 @@ abi_types	field SensorState.range_front_mm	#4 u32
 abi_types	field SensorState.range_rear_mm	#5 u32
 abi_types	field SensorState.safety_supervisor_tid	#6 u32
 abi_types	field SensorState.timestamp_us	#0 u64
+abi_types	field SockAddr.addr	#4 [u8;16]
+abi_types	field SockAddr.family	#0 u8
+abi_types	field SockAddr.pad	#1 u8
+abi_types	field SockAddr.port	#2 [u8;2]
+abi_types	field SockAddr.scope_id	#3 [u8;4]
+abi_types	field Stat.atime	#3 u64
+abi_types	field Stat.ctime	#5 u64
+abi_types	field Stat.kind	#1 NodeKind
+abi_types	field Stat.mtime	#4 u64
+abi_types	field Stat.rights	#2 CapPerms
+abi_types	field Stat.size	#0 u64
 abi_types	field Version.major	#0 u16
 abi_types	field Version.minor	#1 u16
 abi_types	fn ClockId::from_posix	pub const fn from_posix(id:u64)->Option<ClockId>
@@ -1016,12 +1105,58 @@ abi_types	fn ClockOffsets::with_wall	pub fn with_wall(self,mono_ns:u64,unix_ns:u
 abi_types	fn ClockWords::new	pub const fn new()->ClockWords
 abi_types	fn ClockWords::read	pub fn read(&self)->ClockOffsets
 abi_types	fn ClockWords::update	pub fn update(&self,f:impl FnOnce(ClockOffsets)->ClockOffsets)
+abi_types	fn ConnectReq::deadline	pub const fn deadline(&self)->u64
+abi_types	fn ConnectReq::from_bytes	pub fn from_bytes(b:&[u8;CONNECT_REQ_LEN])->Result<ConnectReq,Status>
+abi_types	fn ConnectReq::new	pub const fn new(to:SockAddr,deadline_ns:u64)->ConnectReq
+abi_types	fn ConnectReq::to_bytes	pub const fn to_bytes(&self)->[u8;CONNECT_REQ_LEN]
 abi_types	fn Desc::decode	pub fn decode(b:&[u8])->Option<Desc>
 abi_types	fn Desc::encode	pub const fn encode(&self)->[u8;DESC_BYTES]
 abi_types	fn FormatError::newer	pub const fn newer(&self)->bool
 abi_types	fn Header::from_word	pub const fn from_word(w:u64)->Self
 abi_types	fn Header::new	pub const fn new(major:u16,minor:u16,size:usize)->Self
 abi_types	fn Header::to_word	pub const fn to_word(self)->u64
+abi_types	fn MapFlags::bits	pub const fn bits(self)->u64
+abi_types	fn MapFlags::contains	pub const fn contains(self,other:Self)->bool
+abi_types	fn MapFlags::from_bits	pub const fn from_bits(w:u64)->Option<Self>
+abi_types	fn MapFlags::intersects	pub const fn intersects(self,other:Self)->bool
+abi_types	fn MapFlags::union	pub const fn union(self,other:Self)->Self
+abi_types	fn MapFlags::within	pub const fn within(self,within:Self)->bool
+abi_types	fn NodeKind::from_word	pub const fn from_word(w:u32)->Self
+abi_types	fn NodeKind::word	pub const fn word(self)->u32
+abi_types	fn OpenFlags::bits	pub const fn bits(self)->u64
+abi_types	fn OpenFlags::changes_tree	pub const fn changes_tree(self)->bool
+abi_types	fn OpenFlags::contains	pub const fn contains(self,other:Self)->bool
+abi_types	fn OpenFlags::from_bits	pub const fn from_bits(w:u64)->Option<Self>
+abi_types	fn OpenFlags::perms	pub const fn perms(self)->Option<CapPerms>
+abi_types	fn OpenFlags::union	pub const fn union(self,other:Self)->Self
+abi_types	fn PersonalityId::by_name	pub fn by_name(v:&[u8])->Option<PersonalityId>
+abi_types	fn PersonalityId::is_known	pub const fn is_known(name:&str,id:PersonalityId)->bool
+abi_types	fn PersonalityId::is_native	pub const fn is_native(self)->bool
+abi_types	fn PersonalityId::name	pub const fn name(self)->&'static str
+abi_types	fn Prot::bits	pub const fn bits(self)->u64
+abi_types	fn Prot::contains	pub const fn contains(self,other:Self)->bool
+abi_types	fn Prot::from_bits	pub const fn from_bits(w:u64)->Option<Self>
+abi_types	fn Prot::is_none	pub const fn is_none(self)->bool
+abi_types	fn Prot::union	pub const fn union(self,other:Self)->Self
+abi_types	fn Prot::writable	pub const fn writable(self)->bool
+abi_types	fn SockAddr::from_bytes	pub fn from_bytes(b:&[u8;SOCKADDR_LEN])->Result<SockAddr,Status>
+abi_types	fn SockAddr::ipv4	pub const fn ipv4(&self)->Option<[u8;4]>
+abi_types	fn SockAddr::port	pub const fn port(&self)->u16
+abi_types	fn SockAddr::scope	pub const fn scope(&self)->u32
+abi_types	fn SockAddr::to_bytes	pub const fn to_bytes(&self)->[u8;SOCKADDR_LEN]
+abi_types	fn SockAddr::v4	pub const fn v4(ip:[u8;4],port:u16)->SockAddr
+abi_types	fn SockAddr::v6	pub const fn v6(ip:[u8;16],port:u16)->SockAddr
+abi_types	fn SockAddr::v6_scoped	pub const fn v6_scoped(ip:[u8;16],port:u16,scope_id:u32)->SockAddr
+abi_types	fn SocketKind::family	pub const fn family(self)->u8
+abi_types	fn SocketKind::from_word	pub const fn from_word(word:u64)->Result<SocketKind,Status>
+abi_types	fn SocketKind::reuse_port	pub const fn reuse_port(self)->bool
+abi_types	fn SocketKind::transport	pub const fn transport(self)->Transport
+abi_types	fn SocketKind::v6	pub const fn v6(self)->bool
+abi_types	fn SocketKind::word	pub const fn word(self)->u64
+abi_types	fn Stat::from_bytes	pub fn from_bytes(b:&[u8;STAT_BYTES])->Self
+abi_types	fn Stat::is_dir	pub fn is_dir(&self)->bool
+abi_types	fn Stat::to_bytes	pub fn to_bytes(&self)->[u8;STAT_BYTES]
+abi_types	fn Stat::writable	pub fn writable(&self)->bool
 abi_types	fn Version::from_word	pub const fn from_word(w:u32)->Version
 abi_types	fn Version::new	pub const fn new(major:u16,minor:u16)->Version
 abi_types	fn Version::reads	pub const fn reads(self,surface:&'static str,record:Version)->Result<(),FormatError>
@@ -1045,27 +1180,44 @@ abi_types	fn ticks_to_ns	pub const fn ticks_to_ns(ticks:u64,freq_hz:u64)->u64
 abi_types	fn trace_class_name	pub const fn trace_class_name(class:u32)->&'static str
 abi_types	fn trace_event_class	pub const fn trace_event_class(event:u16)->u32
 abi_types	fn trace_event_name	pub const fn trace_event_name(event:u16)->&'static str
+abi_types	size ConnectReq	CONNECT_REQ_LEN
 abi_types	size Header	8
 abi_types	size MotorOutput	12
 abi_types	size RobotInfo	8
 abi_types	size SafetyProfile	24
 abi_types	size SensorState	48
+abi_types	size SockAddr	SOCKADDR_LEN
 abi_types	struct Booked	repr(Rust) fields=4
 abi_types	struct ClockId	repr(transparent) tuple(u32)
 abi_types	struct ClockOffsets	repr(Rust) fields=3
 abi_types	struct ClockWords	repr(C,align(8)) fields=5
+abi_types	struct ConnectReq	repr(C) fields=2
 abi_types	struct Desc	repr(Rust) fields=3
 abi_types	struct ForeignFrame	repr(C) fields=3
 abi_types	struct FormatError	repr(Rust) fields=3
 abi_types	struct Header	repr(C) fields=3
+abi_types	struct MapFlags	repr(transparent) tuple(u64)
 abi_types	struct MotorOutput	repr(C) fields=6
+abi_types	struct OpenFlags	repr(transparent) tuple(u64)
+abi_types	struct PersonalityId	repr(Rust) tuple(u8)
+abi_types	struct Prot	repr(transparent) tuple(u64)
 abi_types	struct RobotInfo	repr(C) fields=5
 abi_types	struct SafetyProfile	repr(C) fields=7
 abi_types	struct SensorState	repr(C) fields=8
+abi_types	struct SockAddr	repr(C) fields=5
+abi_types	struct SocketKind	repr(transparent) tuple(u32)
+abi_types	struct Stat	repr(Rust) fields=6
 abi_types	struct Version	repr(Rust) fields=2
 abi_types	variant ClockError::Unsupported	#0
 abi_types	variant LevelOrder::Edf	#0
 abi_types	variant LevelOrder::Fixed	#1
+abi_types	variant NodeKind::Dir	#1
+abi_types	variant NodeKind::File	#0
+abi_types	variant NodeKind::Other	#3 (u32)
+abi_types	variant NodeKind::Stream	#2
+abi_types	variant Transport::Raw	#2
+abi_types	variant Transport::Tcp	#0
+abi_types	variant Transport::Udp	#1
 abi_types	variant VersionError::Major	#0
 abi_types	variant VersionError::Minor	#1
 abi_types	variant VersionError::Newer	#3
@@ -2263,7 +2415,8 @@ rpc	const SIG_BYTES	usize=32
 rpc	const TAG_BYTES	usize=16
 rpc	const TOKEN_MAX	usize=10+CAVEATS_MAX*9+SIG_BYTES
 rpc	const VERSION	u8=1
-rpc	const VERSION_MINOR	u8=0
+rpc	const VERSION_MINOR	u8=1
+rpc	const cav::CONFIRM	u8=7
 rpc	const cav::DECLASSIFY	u8=6
 rpc	const cav::EXPIRY	u8=1
 rpc	const cav::NODE	u8=3

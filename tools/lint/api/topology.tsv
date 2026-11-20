@@ -19,21 +19,31 @@ boot_admission::enum DeadlineOutcome	enum DeadlineOutcome
 boot_admission::enum DeadlineOutcome/Admitted(Report)	
 boot_admission::enum DeadlineOutcome/BandRefused(Report, DeadlineRefusal)	
 boot_admission::enum DeadlineOutcome/Refused(AdmissionError)	
+boot_admission::enum InlineCause	enum InlineCause
+boot_admission::enum InlineCause/Bind(u32)	
+boot_admission::enum InlineCause/LateBind(u32)	
+boot_admission::enum InlineCause/NoPort	
+boot_admission::enum InlineCause/NoThread	
+boot_admission::enum InlineCause/Reservation(u8)	
 boot_admission::field DeadlineStep.outcome	DeadlineOutcome
 boot_admission::field Receipt.numbers	[u64; 3]
 boot_admission::field Receipt.rule	Rule
 boot_admission::field Receipt.subject	u32
 boot_admission::field Receipt.verdict	Verdict
 boot_admission::fn DeadlineStep::receipts	fn receipts(&self) -> impl Iterator<Item = &Receipt>
+boot_admission::fn InlineCause::code	const fn code(self) -> u64
 boot_admission::fn Receipt::provenance	fn provenance(&self, seq: u64) -> azos_decision::ProvenanceRecord
 boot_admission::fn Receipt::record	fn record(&self)
 boot_admission::fn band_check	fn band_check(topo: &Topology<'_>, r: &Report) -> Result<(), DeadlineRefusal>
 boot_admission::fn core_class_check	fn core_class_check(topo: &Topology<'_>, classes: &[u8]) -> Result<(), DeadlineRefusal>
 boot_admission::fn deadline_step	fn deadline_step(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8]) -> DeadlineStep
 boot_admission::fn huge_leaves_refusal	fn huge_leaves_refusal<'t, 'a>(topo: &'t Topology<'a>) -> Option<(usize, &'t TaskSpec<'a>)>
+boot_admission::fn irq_inline	fn irq_inline(cpu: u32, lines: u64, cause: InlineCause, rt_rows: u64, refuses_rt: bool) -> bool
+boot_admission::fn irq_inline_receipt	fn irq_inline_receipt(cpu: u32, lines: u64, cause: InlineCause, rt_rows: u64, refuses_rt: bool) -> Receipt
 boot_admission::fn isolated_without_cpu_receipt	fn isolated_without_cpu_receipt(e: &AdmissionError, ncpus: usize) -> Option<Receipt>
 boot_admission::fn lease_receipt	fn lease_receipt(e: &AdmissionError) -> Option<Receipt>
 boot_admission::fn neverallow_receipt	fn neverallow_receipt(e: &AdmissionError) -> Option<Receipt>
+boot_admission::fn rt_rows	fn rt_rows(topo: &Topology<'_>) -> u64
 boot_admission::struct DeadlineStep	struct DeadlineStep @opaque
 boot_admission::struct Receipt	struct Receipt
 builder::const AUDIOD_ROW	const AUDIOD_ROW: bool = azos_limits::AUDIOD

@@ -36,7 +36,12 @@
 //!
 //! **Fallback.** Until the thread runs, or if its reservation is refused,
 //! every line stays inline: `deferred()` is false and the interrupt handlers
-//! behave as they did without `IRQ_THREADED`.
+//! behave as they did without `IRQ_THREADED`. A line left inline for good is
+//! an `irq-inline` decision record ([`inline`]); beside the topology's
+//! real-time rows, with Kconfig `IRQ_INLINE_REFUSES_RT`, a refusal at the
+//! thread's start stops the machine instead, since admitted reservations
+//! would share the CPU with unbudgeted interrupt time. x86_64 threads no
+//! line, so its record says so once and the boot goes on.
 
 #[cfg(not(target_arch = "x86_64"))]
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -47,6 +52,8 @@ use azos_abi::syscall_nr::PORT_EVENT_IRQ;
 use azos_ipc::irq_bind::{irq_ack_unmask, irq_bind_port_budgeted, Route};
 #[cfg(not(target_arch = "x86_64"))]
 use azos_sched::rt::{self, Reservation};
+use azos_arch::Cpu as _;
+use azos_topology::boot_admission::{self, InlineCause};
 
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("the IRQ thread knows riscv64, aarch64 and x86_64: a new ISA names its bottom half here");
@@ -102,9 +109,36 @@ pub(crate) fn deferred(line: u32) -> bool {
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn register(_line: u32) {}
 
-/// x86_64 has no line to thread: no thread.
+/// x86_64 has no line to thread: no thread, and with `IRQ_THREADED` one
+/// record (no console line) that the kernel's lines run unbudgeted. It never
+/// refuses the boot.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn start(_cpu: usize) {}
+pub(crate) fn start(cpu: usize) {
+    if azos_limits::IRQ_THREADED {
+        inline(cpu as u32, 0, InlineCause::NoThread);
+    }
+}
+
+/// The kernel's lines stay in the interrupt handler for `cause`: the
+/// `irq-inline` record, and the machine stopped when it refused the boot.
+fn inline(cpu: u32, lines: u64, cause: InlineCause) {
+    let rt_rows = azos_topology::get().map_or(0, boot_admission::rt_rows);
+    if boot_admission::irq_inline(cpu, lines, cause, rt_rows, azos_limits::IRQ_INLINE_REFUSES_RT) {
+        crate::panic::halt_begin();
+        azos_records::kerr!(
+            "[IRQ] the kernel's lines would run unbudgeted beside {} real-time row(s) (irq-inline cause {:#x}): boot refused — halting",
+            rt_rows, cause.code()
+        );
+        crate::panic::halt_report();
+        loop {
+            azos_arch::ARCH.wait_for_interrupt();
+        }
+    }
+    // A fact of the ISA, not a fault: its record is enough.
+    if cause != InlineCause::NoThread {
+        azos_records::kwarn!("[IRQ] the kernel's lines stay in the interrupt handler (irq-inline cause {:#x})", cause.code());
+    }
+}
 
 /// A driver's interrupt line is the kernel's and may be threaded: the console
 /// UART, a virtio device. Called where the line is enabled. Without
@@ -119,7 +153,7 @@ pub(crate) fn register(line: u32) {
     }
     // The thread is already running: bind the late line now.
     if PORT.load(Ordering::Acquire) != 0 {
-        bind(line);
+        bind(line, true);
     }
 }
 
@@ -147,9 +181,10 @@ pub(crate) fn unregister(line: u32) {
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn unregister(_line: u32) {}
 
-/// Bind `line` to the thread's port. The thread's SC is the line's budget.
+/// Bind `line` to the thread's port, at the thread's start or `late`. The
+/// thread's SC is the line's budget.
 #[cfg(not(target_arch = "x86_64"))]
-fn bind(line: u32) {
+fn bind(line: u32, late: bool) {
     let (tid, port, cpu) = (
         THREAD_TID.load(Ordering::Acquire),
         PORT.load(Ordering::Acquire),
@@ -161,13 +196,17 @@ fn bind(line: u32) {
                 w.fetch_or(m, Ordering::AcqRel);
             }
         }
-        Err(e) => azos_records::kwarn!("[IRQ] kernel line {} stays in the interrupt handler: {:?}", line, e),
+        Err(e) => {
+            azos_records::kwarn!("[IRQ] kernel line {} refused its bind: {:?}", line, e);
+            inline(cpu, 1, if late { InlineCause::LateBind(line) } else { InlineCause::Bind(line) });
+        }
     }
 }
 
 /// Create the thread on `cpu`, once, from `kernel_main` before the scheduler
 /// starts. The thread admits its own reservation when it first runs (a
-/// refusal leaves every line inline, and the thread exits).
+/// refusal leaves every line inline, [`inline`] decides whether the boot goes
+/// on, and the thread exits).
 #[cfg(not(target_arch = "x86_64"))]
 pub(crate) fn start(cpu: usize) {
     if !ENABLED {
@@ -202,15 +241,14 @@ fn thread_main(cpu: usize) {
     };
     let tid = azos_sched::current_task_tid();
     let me = azos_sched::idx_for_tid(tid).unwrap_or(usize::MAX);
+    let registered = || REGISTERED.iter().map(|w| u64::from(w.load(Ordering::Acquire).count_ones())).sum();
     if let Err(e) = rt::reserve(me, r) {
-        azos_records::kwarn!(
-            "[IRQ] irq-thread reservation refused ({}): the kernel's lines stay in the interrupt handler",
-            e.name()
-        );
+        azos_records::kwarn!("[IRQ] irq-thread reservation refused ({})", e.name());
+        inline(cpu as u32, registered(), InlineCause::Reservation(e.code()));
         azos_sched::task_exit();
     }
     let Ok(port) = azos_ipc::port::port_create_ref(tid as usize).ok_or(()) else {
-        azos_records::kwarn!("[IRQ] irq-thread has no port: the kernel's lines stay in the interrupt handler");
+        inline(cpu as u32, registered(), InlineCause::NoPort);
         azos_sched::task_exit();
     };
     CPU.store(cpu as u32, Ordering::Relaxed);
@@ -221,7 +259,7 @@ fn thread_main(cpu: usize) {
         let bits = w.load(Ordering::Acquire);
         for b in 0..32 {
             if bits & (1 << b) != 0 {
-                bind((i * 32 + b) as u32);
+                bind((i * 32 + b) as u32, false);
             }
         }
     }
