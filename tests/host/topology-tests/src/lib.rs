@@ -921,6 +921,7 @@ mod compmgr_view {
                     needs: f[3].as_bytes(),
                     dir: f.get(4).copied().unwrap_or("").as_bytes(),
                     args: b"",
+                    lazy: false,
                 }
             })
             .collect()
