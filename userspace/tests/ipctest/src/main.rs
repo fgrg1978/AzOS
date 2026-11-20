@@ -205,13 +205,15 @@ fn wait_word(port: &sys::Cap<sys::targets::Port>, deadline_ns: u64) -> (isize, u
 fn ring_enter_word(word: u32) -> isize {
     use azos_abi::syscall_nr::SYS_RING_ENTER;
     let ret: isize;
-    // SAFETY: the call takes one handle word and touches no user memory.
+    // SAFETY: the call takes one handle word (`a1`/`a2` zero, which it
+    // requires) and touches no user memory.
     unsafe {
         #[cfg(target_arch = "riscv64")]
         core::arch::asm!(
             "ecall",
             in("a7") SYS_RING_ENTER,
             inlateout("a0") word as isize => ret,
+            in("a1") 0u64, in("a2") 0u64,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
             options(nostack),
@@ -221,6 +223,7 @@ fn ring_enter_word(word: u32) -> isize {
             "svc #0",
             in("x8") SYS_RING_ENTER,
             inlateout("x0") word as isize => ret,
+            in("x1") 0u64, in("x2") 0u64,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
@@ -231,6 +234,8 @@ fn ring_enter_word(word: u32) -> isize {
             "syscall",
             inlateout("rax") SYS_RING_ENTER as isize => ret,
             in("rdi") word as u64,
+            in("rsi") 0u64,
+            in("rdx") 0u64,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack),
