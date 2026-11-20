@@ -326,7 +326,7 @@ fn frame_of(b: &[u8; BUF_BYTES]) -> Frame {
     let n = ((b[4] & DLC_MASK) as usize).min(8);
     let flags = if extended { FLAG_EXTENDED } else { 0 } | if rtr { FLAG_RTR } else { 0 };
     let mut f = Frame::new(id, flags, if rtr { &[] } else { &b[5..5 + n] });
-    f.dlc = n as u32;
+    f.len = n as u32;
     f
 }
 
@@ -740,7 +740,7 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         let mut b = [0u8; 1 + BUF_BYTES];
         b[0] = INS_LOAD_TX | (n as u8) << 1;
         b[1..5].copy_from_slice(&id_bytes(f.id, ext));
-        b[5] = if rtr { DLC_RTR } else { 0 } | f.dlc.min(8) as u8;
+        b[5] = if rtr { DLC_RTR } else { 0 } | f.len.min(8) as u8;
         let mut data = [0u8; 8];
         f.copy_to(&mut data);
         b[6..].copy_from_slice(&data);

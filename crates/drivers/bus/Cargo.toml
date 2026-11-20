@@ -76,6 +76,7 @@ mcp2515-mode-revert-canary = []
 mcp2515-rx-order-canary = []
 mcp2515-join-blind-canary = []
 can-hw-filter-only-canary = []
+can-rx-unstamped-canary = []
 
 [dependencies]
 azos_arch_api = { workspace = true }

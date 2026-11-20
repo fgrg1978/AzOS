@@ -961,17 +961,17 @@ mod can_frames {
     }
 
     #[test]
-    fn payload_longer_than_the_max_dlc_is_clamped_not_overrun() {
+    fn payload_longer_than_the_max_len_is_clamped_not_overrun() {
         let data = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         let f = CanFrame::standard(0x10, &data);
-        assert_eq!(f.dlc, 8);
+        assert_eq!(f.len, 8);
         assert_eq!(&f.data[..], &data[..8]);
     }
 
     #[test]
     fn an_empty_payload_is_legal() {
         let f = CanFrame::standard(0x10, &[]);
-        assert_eq!(f.dlc, 0);
+        assert_eq!(f.len, 0);
     }
 }
 
@@ -1456,7 +1456,7 @@ mod can_driver_lifecycle {
         assert_eq!(can::can_stats(), (1, 1, 0));
         let got = can::can_recv().expect("frame should have looped back");
         assert_eq!(got.id, 0x123);
-        assert_eq!(&got.data[..got.dlc as usize], &[1, 2, 3]);
+        assert_eq!(&got.data[..got.len as usize], &[1, 2, 3]);
         assert!(can::can_recv().is_none());
 
         // A filter that only accepts 0x456 rejects 0x123. TX still counts
@@ -1539,16 +1539,23 @@ mod can_driver_lifecycle {
         let mut port = can::CanPort;
         assert_eq!(port.state().value, iface::STATE_ACTIVE);
         let tx0 = can::can_stats().1;
-        assert_eq!(port.send(iface::Frame { id: 0x900, flags: 0, dlc: 0, data: 0 }).code, outcome::BAD_ARGUMENT);
+        assert_eq!(port.send(iface::Frame { id: 0x900, flags: 0, len: 0, data: 0, ts_ns: 0 }).code, outcome::BAD_ARGUMENT);
         assert_eq!(can::can_stats().1, tx0, "an invalid frame never reached the controller");
         for f in [
             iface::Frame::new(0x123, 0, &[1, 2, 3]),
             iface::Frame::new(0x1ABC_DEF0, iface::FLAG_EXTENDED, &[0xFF; 8]),
-            iface::Frame { id: 0x5, flags: iface::FLAG_RTR, dlc: 4, data: 0 },
+            iface::Frame { id: 0x5, flags: iface::FLAG_RTR, len: 4, data: 0, ts_ns: 0 },
         ] {
             assert!(port.send(f).is_ok());
-            assert_eq!(port.recv().value, f, "the frame comes back as it went");
+            let got = port.recv().value;
+            assert_ne!(got.ts_ns, 0, "a received frame carries its receive time");
+            assert_eq!(iface::Frame { ts_ns: 0, ..got }, f, "the frame comes back as it went");
         }
+        let fd = iface::Frame { flags: iface::KIND_FD << iface::KIND_SHIFT, ..iface::Frame::new(0x7, 0, &[1]) };
+        assert_eq!(port.send(fd).code, outcome::UNSUPPORTED, "an FD kind has no driver yet");
+        let long = iface::Frame { len: 9, ..iface::Frame::new(0x7, 0, &[1]) };
+        assert_eq!(port.send(long).code, outcome::BAD_ARGUMENT, "a classic frame carries at most eight bytes");
+        assert_eq!(can::can_stats().1, tx0 + 3, "refused frames never reached the controller");
         assert_eq!(port.recv().code, outcome::NOT_READY);
         assert!(port.add_filter(0x10, 0x7FF).is_ok());
         assert!(port.send(iface::Frame::new(0x11, 0, &[])).is_ok());
