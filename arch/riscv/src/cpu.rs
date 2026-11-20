@@ -8,9 +8,7 @@ pub fn wfi() {
     }
 }
 
-/// This CPU's logical id, from the `tp` register: dense, the boot hart is 0,
-/// and not the hardware `mhartid` (`azos_percpu::hw_id` maps one to the other
-/// at the SBI, PLIC and IMSIC boundaries).
+/// This hart's logical id from `tp` (dense; boot hart is 0), not `mhartid`.
 #[inline(always)]
 pub fn hart_id() -> usize {
     let id: usize;
@@ -20,17 +18,8 @@ pub fn hart_id() -> usize {
     id
 }
 
-/// Read the monotonic tick counter — `rdtime`, the unprivileged read of the
-/// `time` CSR.
-///
-/// The free-function twin of [`crate::api_impl::Riscv64`]'s
-/// `Cpu::now_ticks`, in the same shape `hart_id` and `wfi` above have: the
-/// kernel reaches these through the `azos_arch` facade without
-/// constructing a trait object.
-///
-/// Units are platform-defined; the kernel needs only monotonicity, and this is
-/// deliberately the same timebase `set_timer` programs against, so a deadline
-/// computed from a reading needs no conversion.
+/// Monotonic `rdtime`. Same timebase `set_timer` programs, so a deadline
+/// needs no conversion. Units are platform-defined.
 #[inline(always)]
 pub fn now_ticks() -> u64 {
     let t: u64;
@@ -38,28 +27,19 @@ pub fn now_ticks() -> u64 {
     t
 }
 
-/// Does a read of the `time` CSR complete without a trap reaching S-mode?
-/// Boot hart, once (`install_vdso`): the answer decides whether ring 3 reads
-/// the clock itself (vDSO `VDSO_FLAG_RDTIME_NATIVE`).
+/// Does `time` complete without a trap into S-mode? Boot hart, once.
 ///
-/// U-mode reads `time` when both enables let it: `mcounteren.TM`, which the
-/// SBI firmware sets for S- and U-mode (OpenSBI writes it at hart init), and
-/// `scounteren.TM`, which this kernel sets on every hart (`trap_init`
-/// writes `pmu::SCOUNTEREN_BOOT`, `pmu::start_this_cpu` rewrites it). Where
-/// the hart has no `time` CSR, the read traps into M-mode and OpenSBI answers
-/// it from `mtime`, so it still never reaches this kernel.
-/// What neither serves nor emulates the read reaches S-mode as an illegal
-/// instruction, and this probe, under a private `stvec`, sees that.
+/// U-mode reads it when `mcounteren.TM` (firmware) and `scounteren.TM`
+/// (this kernel) allow it. A hart with no `time` CSR is answered by OpenSBI
+/// from `mtime` in M-mode. What neither serves reaches S-mode as illegal,
+/// which this private-`stvec` probe sees.
 pub fn time_readable() -> bool {
     // SAFETY: the routine installs its own stvec with interrupts off and
     // restores both; it reads one CSR; no memory.
     unsafe { azos_time_probe() != 0 }
 }
 
-// `azos_time_probe() -> a0` (1: `time` read, 0: it trapped). The shape of
-// `pmu.rs`'s `azos_pmu_probe`: sstatus.SIE cleared, a private stvec whose
-// handler clears a0 and resumes after the read, stvec and SIE restored.
-// Clobbers t0-t3.
+// a0 = 1 if `time` read, 0 if it trapped. SIE off, private stvec.
 core::arch::global_asm!(
     ".pushsection .text.azos_time_probe, \"ax\"",
     ".globl azos_time_probe",
@@ -88,13 +68,6 @@ unsafe extern "C" {
     fn azos_time_probe() -> usize;
 }
 
-// RISC-V CSR (Control and Status Register) access: every function below is
-// an inline-asm read or write of one CSR.
-
-// ============================================================
-// S-mode CSR functions
-// ============================================================
-
 #[inline(always)]
 pub fn read_satp() -> usize {
     let val: usize;
@@ -102,8 +75,7 @@ pub fn read_satp() -> usize {
     val
 }
 
-/// Install `val` in `satp` and flush this hart's TLB. Publishes `val` as this
-/// hart's translation root first, for the shootdown (`crate::tlb`).
+/// Install `val` in `satp` and flush this hart's TLB. Publishes the root first.
 #[inline(always)]
 pub fn write_satp(val: usize) {
     // percpu-hint: callers run with interrupts off (switch, exec install, boot): the published record and the csrw are one hart
@@ -200,37 +172,21 @@ pub fn write_scounteren(val: usize) {
     unsafe { core::arch::asm!("csrw scounteren, {}", in(reg) val, options(nostack)) };
 }
 
-/// Clear S-mode software interrupt pending bit (SIP.SSIP, bit 1).
-/// Used after handling an IPI to acknowledge the interrupt.
+/// Clear `sip.SSIP` (bit 1): acknowledge an IPI.
 #[inline(always)]
 pub fn clear_sip_ssip() {
     unsafe { core::arch::asm!("csrc sip, {}", in(reg) 1usize << 1, options(nostack)) };
 }
 
-// ---- sstatus bit definitions ----
-
 pub const SSTATUS_SIE: usize = 1 << 1;
 pub const SSTATUS_SPIE: usize = 1 << 5;
 pub const SSTATUS_SPP: usize = 1 << 8;
-/// `sstatus.SUM` (bit 18) — Supervisor User Memory access. 0 (this crate's
-/// boot value; nothing here ever sets it) means S-mode
-/// faults on ANY access to a `U=1` PTE, full stop; the copy_* routines in
-/// `crates/core/sched::process` never hit this today because they translate a
-/// user VA to its physical frame and access it through the kernel's own
-/// `phys_to_virt` window (a `U=0` mapping) rather than the user's own VA —
-/// so SUM has been architecturally irrelevant to them. It matters for the
-/// bug PAN targets on aarch64: a DIFFERENT piece of kernel code that
-/// dereferences a raw ring-3 VA directly, instead of going through
-/// `copy_from_user`/`copy_to_user`, faults immediately with `SUM=0` rather
-/// than silently succeeding — same protection, opposite default polarity
-/// (aarch64's `PAN=1` "protected", riscv64's `SUM=0` "protected").
+/// `sstatus.SUM` (bit 18). Left 0: S-mode faults on every `U=1` PTE.
+/// `copy_*` uses the kernel `phys_to_virt` window, so a raw ring-3 VA is
+/// what this catches. Same protection as aarch64 `PAN=1`, opposite polarity.
 pub const SSTATUS_SUM: usize = 1 << 18;
 
-/// O3.2 (PAN/SUM discipline): RAII guard setting `sstatus.
-/// SUM` for its lifetime, clearing it on drop — the riscv64 twin of
-/// `arch-aarch64::sysregs::UserAccess`. `csrs`/`csrc` are single
-/// instructions (no read-modify-write round trip needed, unlike a plain
-/// `write_sstatus`).
+/// Sets `sstatus.SUM` for its lifetime (`csrs`/`csrc`, cleared on drop).
 pub struct UserAccess;
 
 impl UserAccess {
@@ -252,43 +208,29 @@ impl Drop for UserAccess {
     }
 }
 
-// ---- sie bit definitions ----
-
 pub const SIE_SSIE: usize = 1 << 1;
 pub const SIE_STIE: usize = 1 << 5;
 pub const SIE_SEIE: usize = 1 << 9;
 
-// ============================================================
-// AIA (Smaia/Ssaia) indirect CSR access
-// ============================================================
-//
-// `siselect`/`sireg`/`stopei` are written as numeric CSR addresses, not
-// mnemonics, for the same reason `arch/riscv/src/irq/clint.rs` writes
-// `csrw 0x14d` for `stimecmp`: the mnemonic needs the Ssaia (or Sstc)
-// target feature, which this build's RUSTFLAGS do not enable. Whether the
-// hart implements the CSR is a runtime question: the only caller,
-// `arch/riscv/src/irq/imsic.rs`, is reached only after the DTB described a
-// `riscv,imsics` group.
-//
-// Addresses as in Linux `arch/riscv/include/asm/csr.h`: CSR_SISELECT 0x150,
-// CSR_SIREG 0x151, CSR_STOPEI 0x15c; TOPEI_ID_SHIFT 16, TOPEI_ID_MASK 0x7ff.
+// Numeric addresses: the `siselect`/`sireg`/`stopei` mnemonics need Ssaia,
+// which this build's RUSTFLAGS do not enable. The only caller is `imsic`,
+// after the DTB named a `riscv,imsics` group.
 
-/// `siselect` CSR address.
+/// `siselect`.
 pub const CSR_SISELECT: usize = 0x150;
-/// `sireg` CSR address — indirect data window selected by `siselect`.
+/// `sireg`, the window selected by `siselect`.
 pub const CSR_SIREG: usize = 0x151;
-/// `stopei` CSR address — Supervisor Top External Interrupt (IMSIC claim).
+/// `stopei`: IMSIC claim.
 pub const CSR_STOPEI: usize = 0x15c;
 
-/// Bit position of the interrupt identity field within a `stopei` read.
+/// Identity field in a `stopei` read.
 pub const TOPEI_ID_SHIFT: u32 = 16;
-/// Mask (already shifted down) of the interrupt identity field — 11 bits.
+/// Identity mask after the shift (11 bits).
 pub const TOPEI_ID_MASK: u32 = 0x7ff;
 
-/// Select an IMSIC indirect register for the following [`read_sireg`] /
-/// [`write_sireg`]. The select/access pair may be interrupted: no interrupt
-/// handler in this kernel writes `siselect` (the external-interrupt claim
-/// uses `stopei` only), so the selection survives.
+/// Select the IMSIC register for the next [`read_sireg`] / [`write_sireg`].
+/// No handler here writes `siselect` (claim uses `stopei`), so a trap in
+/// between leaves the selection intact.
 #[inline(always)]
 pub fn write_siselect(val: usize) {
     unsafe { core::arch::asm!("csrw 0x150, {}", in(reg) val, options(nostack)) };
@@ -306,11 +248,7 @@ pub fn write_sireg(val: usize) {
     unsafe { core::arch::asm!("csrw 0x151, {}", in(reg) val, options(nostack)) };
 }
 
-/// Atomically read `stopei` and write it back to 0 in one instruction
-/// (`csrrw rd, stopei, x0`) — the IMSIC claim: returns the raw register
-/// value (caller extracts the identity with [`TOPEI_ID_SHIFT`] /
-/// [`TOPEI_ID_MASK`]), or 0 if nothing is pending (bit pattern the spec
-/// defines as "no interrupt", same sentinel `plic::claim` already uses).
+/// `csrrw rd, stopei, x0`: claim. 0 means nothing pending.
 #[inline(always)]
 pub fn swap_stopei_zero() -> usize {
     let val: usize;

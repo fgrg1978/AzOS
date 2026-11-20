@@ -2,16 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Is the H extension usable (Kconfig `RV_H`)?
 //!
-//! `misa` is M-mode only, so S-mode cannot ask the hart. Two steps, the
-//! shape Sstc and Zicboz already use: cpu@0's device tree declares `h` in
-//! `riscv,isa` (the caller passes that bit, `DtbInfo::isa_h`), then one
+//! `misa` is M-mode only. cpu@0's device tree must declare `h`, then one
 //! trap-safe read-and-write-back of `hstatus` under a private `stvec`
-//! confirms S-mode can reach the hypervisor CSRs. The device tree alone is
-//! not trusted: firmware may hide the extension, and a hart that is itself a
-//! guest raises a virtual-instruction trap on the access instead.
-//!
-//! The decision is made once, on the boot hart; the harts of one machine are
-//! taken to be uniform (as `riscv,isa` of cpu@0 stands for all of them).
+//! confirms S-mode can reach the CSRs. Firmware may hide the extension, and
+//! a hart that is itself a guest takes a virtual-instruction trap. Decided
+//! once, on the boot hart.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 

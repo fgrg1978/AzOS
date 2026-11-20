@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Decode of a VM exit: why the guest stopped running.
+//! Decode of a VM exit.
 //!
-//! The trap lands in HS-mode with `scause` and the trap value registers
-//! `stval`, `htval`, `htinst`, `hstatus` as [`super::enter::GuestFrame`]
-//! captured them. A guest page fault (cause 20, 21, 23) is an access the
-//! G-stage refused: the faulting guest-physical address is `htval << 2` with
-//! its low two bits from `stval` (the same rule Linux KVM applies), and
-//! `htinst` hands the monitor the faulting load/store already decoded, which
-//! is what MMIO emulation runs on without fetching the guest's instruction.
+//! HS-mode sees `scause`, `stval`, `htval`, `htinst` and `hstatus` as
+//! [`super::enter::GuestFrame`] captured them. A guest page fault (cause
+//! 20, 21 or 23) is a G-stage refusal: the faulting guest-physical address
+//! is `htval << 2` plus the low two bits of `stval`. `htinst` is the
+//! faulting load or store already decoded, so MMIO emulation does not fetch
+//! the guest instruction.
 
 use super::csr::{self, SCAUSE_INTERRUPT};
 use super::gstage::Access;

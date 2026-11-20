@@ -1,75 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Cross-hart TLB shootdown for riscv64.
+//! Cross-hart TLB shootdown.
 //!
-//! **What it guarantees.** When [`shootdown`] returns, no hart can use a
-//! translation for `[va, va + len)` (or for anything, with `len == ALL`) under
-//! the address space whose root is `root_phys` that was cached before the PTE
-//! change the caller made just before calling it.
+//! When [`shootdown`] returns, no hart still holds a translation of
+//! `[va, va + len)` (`len == `[`ALL`]`: anything) under `root_phys` that
+//! was cached before the caller's PTE change.
 //!
-//! **Which harts can hold such a translation.** With Kconfig `TLB_RETAIN`
-//! off, every `satp` write in this kernel is followed by `sfence.vma zero,
-//! zero` (`cpu::write_satp`, `context_switch.S`, `context_switch_rvv.S`,
-//! `trap_entry.S`, `sret_to_user*`), so a hart holds translations for exactly
-//! one address space: the one its `satp` currently names. Each hart publishes
-//! that value in [`AZOS_HART_SATP`] *before* it writes `satp`, and the set of
-//! harts to signal is the set whose published root equals `root_phys`
-//! ([`remote_mask`]). This is Linux's `mm_cpumask`, kept exact rather than
-//! "set on switch-in, never cleared", because the full flush on every switch
-//! makes the exact set cheap to know. With `TLB_RETAIN` on, a context switch
-//! keeps the TLB while the ASID's generation holds (`AZOS_TLB_SWITCH_FLUSH`,
-//! set by `azos_sched::asid::prepare_switch`), so a hart that ran the space
-//! and switched away may still hold its entries under the retained ASID: it
-//! is not signalled, it is marked stale (`tlb_gen::mark_space_stale`) and
-//! flushes at its next user switch.
+//! `TLB_RETAIN` off: every `satp` write is followed by `sfence.vma`, so a
+//! hart holds exactly the root it publishes in [`AZOS_HART_SATP`] *before*
+//! the `csrw`. `TLB_RETAIN` on: a hart that switched away may still hold
+//! entries; it is marked stale and flushes at its next user switch.
 //!
-//! **Ordering (store-buffering, fenced on both sides).**
-//!   shooter:  store PTE;  fence rw,rw;  load AZOS_HART_SATP[h]
-//!   switcher: store AZOS_HART_SATP[h]; fence rw,rw; csrw satp; sfence.vma; walk
-//! Either the shooter sees the switcher's publication (and signals it, perhaps
-//! needlessly), or the switcher's walk after its own `sfence.vma` sees the
-//! cleared PTE. A hart that publishes a *different* root before its switch
-//! away is skipped while it may still hold old entries for a few
-//! instructions; it is in straight-line kernel code in the switch path, where
-//! nothing dereferences a user address, and it flushes them before it runs
-//! anything else.
+//! Ordering, fenced on both sides:
+//! shooter:  store PTE; fence rw,rw; load AZOS_HART_SATP[h]
+//! switcher: store AZOS_HART_SATP[h]; fence rw,rw; csrw satp; sfence.vma; walk
+//! Either the shooter sees the new root, or the walk after `sfence.vma`
+//! sees the PTE. A hart that has published the next root but not yet
+//! switched is in the switch path (no user access) and flushes before it
+//! runs anything else.
 //!
-//! **Completion.** The remote part is SBI `remote_sfence_vma`. OpenSBI's
-//! implementation waits for every target hart to finish its `sfence.vma`
-//! before the ecall returns (`sbi_tlb` sync); the SBI specification alone does
-//! not say so. The target runs the fence in M-mode, so it needs no S-mode
-//! handler and `sstatus.SIE` does not delay it — which is why the
-//! `INT_SOFTWARE_S` arm in `kernel/src/entry/riscv64/irq.rs` stays a pure wake doorbell.
-//!
-//! **No hardware broadcast, and what that means.** RISC-V has no
-//! TLB-invalidation broadcast (aarch64's `TLBI ...IS`, x86_64's `INVLPGB`
-//! have no counterpart; the privileged ISA defines only the local
-//! `sfence.vma`). What "remote" costs here is the firmware's: the SBI RFENCE
-//! call makes M-mode send an inter-processor interrupt to each hart in the
-//! mask (CLINT/ACLINT MSWI or IMSIC), each target traps into M-mode,
-//! runs `sfence.vma` there, and the caller's ecall returns when all have.
-//! The kernel's part is to make that one call per mask: [`shootdown`] sends
-//! at most two (the harts on the recorded ASID, and the harts on an older
-//! one, Kconfig `TLB_ASID_SCOPED`), never one per hart, and the mask is
-//! exactly the harts running the space. Whether the targets use
-//! `sinval.vma` is the firmware's choice; the kernel cannot ask for it.
-//!
-//! **Svinval (Kconfig `RV_SVINVAL`).** The local part of a ranged flush,
-//! when the hart has the extension and the range is [`SVINVAL_MIN_PAGES`]
-//! pages or more, is `sfence.w.inval; sinval.vma` per page; `sfence.inval.ir`:
-//! the two fences order the stores before and the walks after the whole run
-//! once, where `sfence.vma` per page orders at every page. It saves nothing
-//! for one page (three instructions for one), so one page keeps
-//! `sfence.vma`. The probe is an execution probe ([`svinval_probe`]): the
-//! device tree's claim is not trusted, an illegal-instruction trap is
-//! absence.
+//! The remote fence is SBI `remote_sfence_vma`. OpenSBI waits for every
+//! target; the spec does not require that. Targets fence in M-mode, so
+//! `SIE` does not delay them. There is no TLB broadcast: at most two RFENCE
+//! calls (recorded ASID, then the rest). Svinval (`RV_SVINVAL`), from
+//! [`SVINVAL_MIN_PAGES`] pages, is one `sfence.w.inval; sinval.vma*;
+//! sfence.inval.ir` instead of `sfence.vma` per page. The device tree is
+//! not trusted; [`svinval_probe`] executes it.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Size of [`AZOS_HART_SATP`]: the CPU ceiling, Kconfig `NR_CPUS`, the same
-/// constant `kernel/src/main.rs`'s `MAX_HARTS` and `boot.S`'s range check
-/// take. The context-switch assembly takes it as `{tlb_max_harts}` (it was a
-/// literal 8 there) and skips the publication for a hart id at or above it.
+/// Size of [`AZOS_HART_SATP`]: Kconfig `NR_CPUS`, also `MAX_HARTS` and
+/// `boot.S`'s range check. The context-switch assembly takes it as
+/// `{tlb_max_harts}` and skips publication at or above it.
 pub const TLB_MAX_HARTS: usize = azos_limits::NR_CPUS;
 // `remote_mask` answers a `usize` bit mask, one bit per hart.
 const _: () = assert!(TLB_MAX_HARTS <= usize::BITS as usize);
@@ -222,8 +184,6 @@ pub fn publish(hart: usize, satp: usize) {
         core::sync::atomic::fence(Ordering::SeqCst);
     }
 }
-
-// ── Svinval (Kconfig RV_SVINVAL) ─────────────────────────────────────────
 
 /// Does a ranged local flush use the Svinval bracket? Set once at boot by
 /// [`svinval_select`].
