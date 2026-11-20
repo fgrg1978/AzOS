@@ -4,8 +4,10 @@
 
 > **With the effect gate enabled, an effect that a ring-3 program asks for is
 > admitted only against a typed capability and an envelope the kernel checks,
-> and the decision is written to the flight recorder; an effect issued while
-> the recorder is inactive is counted as unrecorded.**
+> and the decision is written to the flight recorder. With
+> `EFFECT_IRREVERSIBLE_DURABLE`, an irreversible effect whose record cannot be
+> made durable is refused; any other effect issued while the recorder is
+> inactive is counted as unrecorded.**
 
 General-purpose operating systems decide *who you are*. AzOS also decides
 *what you may cause*: moving a motor, erasing a disk, flashing firmware,
@@ -164,7 +166,7 @@ arch/        the ISA crates: api, facade, riscv, aarch64, x86_64 (each
              with its kernel linker scripts in boot/)
 crates/      core (abi, sched, mm, ipc, syscall, topology, idl, ...),
              drivers (one crate per class; lx/, the loader glue and API emulation for
-             hosting Linux driver modules; no device class is enabled yet), fs, net, lib (control math),
+             hosting Linux driver modules; no device class is enabled), fs, net, lib (control math),
              domains (use-specific crates: robot)
 userspace/   ring-3 services, drivers, libraries (relibc port, names, rpc, ...),
              tests and benchmark programs
