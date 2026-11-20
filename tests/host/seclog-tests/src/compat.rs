@@ -122,3 +122,33 @@ fn compat_class_31_round_trips() {
     let ev = b.recs.iter().find(|r| r.env.seq == at).expect("the event");
     assert_eq!(Event::decode(&ev.payload).map(|e| e.class), Some(EventClass::Other(31)));
 }
+
+/// The classes 14..=21 are reserved numbers: an event of one is kept as an
+/// opaque class and its counts round-trip, none is a refusal. **Canary**
+/// `canary-classes-known-only`: their counts are dropped, red.
+#[test]
+fn compat_reserved_classes_are_opaque() {
+    use azos_seclog::reserved_class::{ACCEL, FIRST, LAST};
+    assert_eq!((FIRST, LAST, ACCEL), (14, 21, 21));
+    let mut by_class = [0u32; CLASSES];
+    for c in FIRST..=LAST {
+        assert_eq!(Class::from_u8(c), None);
+        let e = event(EventClass::Other(c));
+        assert_eq!(Event::decode(&e.encode()).map(|d| d.class), Some(EventClass::Other(c)));
+        by_class[c as usize] = c as u32;
+    }
+    let loss = Loss { first: 1, count: 5, by_class, sink_alive: false };
+    assert_eq!(Loss::decode(&loss.encode()), Some(loss));
+}
+
+/// Backend 3 is named `monitor`, so an anchor of it is not refused; backend 4
+/// is still refused. **Canary** `canary-backend-3-unnamed`: 3 is refused, red.
+#[test]
+fn compat_backend_3_is_named() {
+    use azos_seclog::{refused, Backend};
+    assert_eq!(Backend::from_u8(3).map(Backend::name), Some("monitor"));
+    assert_eq!(Backend::from_u8(4), None);
+    let anchor = |b: u8| [b, 0, 0];
+    assert!(!refused(kind::ANCHOR, &anchor(3)));
+    assert!(refused(kind::ANCHOR, &anchor(4)));
+}

@@ -67,6 +67,9 @@ pub const TARGET_FS_SHARE: &str = "fs.share";
 pub const TARGET_KLOG_ACK: &str = "klog.ack";
 /// The target of the kernel log's security ring alone.
 pub const TARGET_KLOG_SEC: &str = "klog.sec";
+/// The target reserved for the security telemetry region: no producer, no
+/// [`Region`], so a row asking for it is refused until one exists.
+pub const TARGET_KLOG_TEL: &str = "klog.tel";
 /// The target of the region shared with the ring-3 USB HID driver (its row's alone).
 pub const TARGET_USB_HID: &str = "usb.hid";
 
@@ -224,6 +227,17 @@ mod tests {
         assert_eq!(lookup_resource(SHM_KLOG_RING), SHM_KLOG_RING);
         assert!(seed_mint(40, TARGET_FS_SHARE, RW).is_none());
         assert_eq!(lookup_resource(azos_abi::cap::SHM_FS_SHARE), azos_abi::cap::SHM_FS_SHARE);
+    }
+
+    /// The telemetry name and key are reserved: no row can ask for the target
+    /// and the key translates to nothing.
+    #[test]
+    fn telemetry_target_is_reserved() {
+        let _g = serial();
+        assert_eq!(TARGET_KLOG_TEL, "klog.tel");
+        assert!(!is_target(TARGET_KLOG_TEL));
+        assert!(seed_mint(41, TARGET_KLOG_TEL, VIEW).is_none());
+        assert_eq!(lookup_resource(azos_abi::cap::SHM_KLOG_TEL), azos_abi::cap::SHM_KLOG_TEL);
     }
 
     /// The log is granted `READ|MAP` and nothing else: a row that asks to

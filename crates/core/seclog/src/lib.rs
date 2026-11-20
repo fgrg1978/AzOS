@@ -120,6 +120,10 @@ pub mod kind {
     pub const HELD: u16 = 5;
     pub const SINK_LOSS: u16 = 6;
     pub const IMAGE: u16 = 7;
+    /// Kinds 8 to 15 are reserved for later minors; one that carries trust is
+    /// written with [`CRITICAL`].
+    pub const RESERVED_FIRST: u16 = 8;
+    pub const RESERVED_LAST: u16 = 15;
     /// Set in a kind a later minor adds whose record carries trust (as a
     /// seal does): a reader that does not know the kind refuses it rather
     /// than skip it. Clear: the reader may fold it unread.
@@ -156,6 +160,31 @@ pub enum Class {
 }
 
 const _: () = assert!((Class::Safety as usize) < CLASSES);
+
+/// Class numbers reserved for classes no producer emits yet. A reader decodes
+/// an event of one as [`EventClass::Other`]; the number is the name's, so two
+/// blocks cannot take the same one.
+pub mod reserved_class {
+    pub const PROCESS: u8 = 14;
+    pub const FILE: u8 = 15;
+    pub const NET: u8 = 16;
+    pub const MODULE: u8 = 17;
+    pub const AGENT_ACTION: u8 = 18;
+    pub const MONITOR: u8 = 19;
+    pub const OS_CONTROL: u8 = 20;
+    pub const ACCEL: u8 = 21;
+    pub const FIRST: u8 = PROCESS;
+    pub const LAST: u8 = ACCEL;
+}
+
+const _: () = {
+    use reserved_class::*;
+    assert!(FIRST as usize == Class::Safety as usize + 1);
+    assert!(PROCESS + 1 == FILE && FILE + 1 == NET && NET + 1 == MODULE && MODULE + 1 == AGENT_ACTION);
+    assert!(AGENT_ACTION + 1 == MONITOR && MONITOR + 1 == OS_CONTROL && OS_CONTROL + 1 == ACCEL);
+    assert!((LAST as usize) < CLASSES);
+    assert!(kind::RESERVED_FIRST == 8 && kind::RESERVED_LAST == 15 && kind::RESERVED_LAST & kind::CRITICAL == 0);
+};
 
 impl Class {
     pub const fn from_u8(v: u8) -> Option<Class> {
@@ -300,6 +329,10 @@ pub enum Backend {
     Forward = 1,
     /// A TPM 2.0 NV index of type extend.
     TpmNv = 2,
+    /// A monitor outside the kernel's reach (a hypervisor, a secure element)
+    /// holds the anchor. Named so a verifier of this major does not refuse
+    /// it; no build emits it yet.
+    Monitor = 3,
 }
 
 impl Backend {
@@ -307,6 +340,7 @@ impl Backend {
         match v {
             1 => Some(Backend::Forward),
             2 => Some(Backend::TpmNv),
+            3 if !cfg!(feature = "canary-backend-3-unnamed") => Some(Backend::Monitor),
             _ => None,
         }
     }
@@ -315,6 +349,7 @@ impl Backend {
         match self {
             Backend::Forward => "forward-only",
             Backend::TpmNv => "tpm-nv",
+            Backend::Monitor => "monitor",
         }
     }
 }
