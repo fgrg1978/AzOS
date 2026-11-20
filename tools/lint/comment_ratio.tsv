@@ -20,7 +20,7 @@ crates/core/chaos	346	56	34	5	275
 crates/core/common	1514	325	162	54	357
 crates/core/config	1022	235	108	78	412
 crates/core/crypto	5028	822	463	233	302
-crates/core/decision	4825	776	218	423	294
+crates/core/decision	4853	786	218	425	294
 crates/core/devhost	5897	932	461	209	272
 crates/core/devhost-api	354	67	45	13	353
 crates/core/devif	7214	1888	1053	94	421
@@ -34,8 +34,8 @@ crates/core/idl	1390	158	285	46	352
 crates/core/idl-macros	1301	63	58	42	125
 crates/core/image	964	216	27	48	302
 crates/core/inspect	994	126	70	19	216
-crates/core/ipc	23649	5334	590	1406	310
-crates/core/irq	1968	375	144	56	292
+crates/core/ipc	23712	5343	592	1407	310
+crates/core/irq	2011	386	144	56	291
 crates/core/ktest	305	49	51	11	364
 crates/core/libsys	6721	1423	234	407	307
 crates/core/libsys-macros	272	3	32	7	154
@@ -67,7 +67,7 @@ crates/core/stdrt	2713	350	201	120	247
 crates/core/sync	10102	2248	808	516	354
 crates/core/syscall	26877	4658	1452	2138	307
 crates/core/time	1323	338	143	100	439
-crates/core/topology	18506	3796	501	1432	310
+crates/core/topology	18576	3818	501	1432	310
 crates/core/trace	2446	327	89	64	196
 crates/core/wcet	747	164	38	76	372
 crates/core/wcet-macro	239	9	41	42	385
@@ -136,7 +136,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	17718	3790	336	2254	360
 crates/net/tftp	878	197	73	113	436
-kernel	78626	8247	4184	8517	266
+kernel	78664	8253	4189	8518	266
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8558	1452	90	810	275
 userspace/bench/vssrv	45	3	16	2	467
