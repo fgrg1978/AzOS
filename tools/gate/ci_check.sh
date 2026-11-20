@@ -14091,6 +14091,9 @@ host_job host_canary_row "idl: unstable op served by default canary (devif)" dev
 host_job host_features_row "idl: unstable ops served (devif)" devif-tests idl-unstable
 host_job host_canary_row "idl: delivery reads the effect word canary (devif)" devif-tests delivery-unmasked-canary effect_word_keeps_delivery
 host_job host_canary_row "idl: two effect classes canary (macro)" crates/core/idl-macros effect-two-classes-canary two_effect_classes_are_refused
+host_job host_features_row "idl: unstable ops served (infsrv)" infsrv-tests idl-unstable
+host_job host_canary_row "infsrv: refused request keeps its objects canary" infsrv-tests refused-caps-kept-canary the_queue_form_is_unsupported_and_gives_its_objects_back
+host_job host_canary_row "mcpd: proposal ignores the effect class canary" mcpd-tests proposed-once-only-canary effect_class_decides_proposal
 # The DeviceHost contract (tests/host/devhost-tests): the buzzer's host under a
 # kernel-shaped and a ring-3-shaped harness; each lifecycle step has its canary.
 host_job host_canary_row "devhost: quiesce keeps the sound canary" devhost-tests quiesce-keeps-sound-canary quiesce_drops_the_pending_steps_under_both_harnesses
