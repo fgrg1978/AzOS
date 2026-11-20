@@ -14567,10 +14567,12 @@ host_job host_canary_row "keyset: record format canary" crypto-tests keyset-cana
 host_job host_canary_row "keyset: genesis held key canary" crypto-tests keyset-canary-genesis-raw genesis_uses_held_module_key
 host_job host_canary_row "keyset: enforced cut canary" ota-tests key-rotation,trust-canary-cut-keeps-set enforced_cut_leaves_no_key
 # BOOTMETA of another format is refused and fails closed, an unknown key is skipped; the OTA
-# header's proof slot: empty taken, malformed or carrying a proof refused (ota-tests).
+# header's proof slot: empty taken, malformed or carrying a proof refused, the trailer's head
+# parsed by its own version (ota-tests).
 host_job host_canary_row "ota: bootmeta format canary" ota-tests update-canary-bootmeta-format bootmeta_unknown_format_refused
 host_job host_canary_row "ota: bootmeta refused canary" ota-tests update-canary-meta-refused-open refused_bootmeta_fails_closed
 host_job host_canary_row "ota: bootmeta unknown key canary" ota-tests update-canary-bootmeta-unknown-key bootmeta_unknown_key_skipped
+host_job host_canary_row "ota: proof head canary" ota-tests update-canary-proof-head ota_proof_trailer_head_parses
 host_job host_canary_row "ota: header malformed canary" ota-tests update-canary-header-malformed ota_header_malformed_proof_refused
 host_job host_canary_row "ota: header proof canary" ota-tests update-canary-proof-accepted ota_header_with_proof_refused
 host_job host_canary_row "ota: module floor canary" ota-tests update-canary-mod-floor a_module_floor_only_rises

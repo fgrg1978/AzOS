@@ -270,6 +270,26 @@ mod tests {
         }
     }
 
+    /// The proof trailer's head names its length only in its own layout: magic, version, a zero word.
+    /// No device requires a proof yet, and the header's flag never makes one required.
+    /// **Canary:** `update-canary-proof-head`.
+    #[test]
+    fn ota_proof_trailer_head_parses() {
+        let mut head = [0u8; OTA_PROOF_HEAD_LEN];
+        head[..4].copy_from_slice(&OTA_PROOF_MAGIC);
+        head[4..6].copy_from_slice(&OTA_PROOF_VERSION.to_le_bytes());
+        head[8..12].copy_from_slice(&300u32.to_le_bytes());
+        assert_eq!(ota_parse_proof_head(&head), Some(300));
+        for (at, v) in [(0, b'X'), (4, 2), (6, 1)] {
+            let mut bad = head;
+            bad[at] = v;
+            assert_eq!(ota_parse_proof_head(&bad), None, "byte {at}");
+        }
+        assert_eq!(ota_parse_proof_head(&head[..OTA_PROOF_HEAD_LEN - 1]), None);
+        const { assert!(!OTA_PROOF_REQUIRED) };
+        assert!(ota_validate_header(&good_header(), OTA_PLATFORM_QEMU, TEST_MAX_IMAGE_SIZE));
+    }
+
     /// A signed stream that carries a proof parses, and is refused: this build reads no proof, so it
     /// takes no byte of the stream. **Canary:** `update-canary-proof-accepted`.
     #[test]

@@ -67,6 +67,8 @@ update-canary-proof-accepted = []
 update-canary-meta-refused-open = []
 # Corrupts the parsed record on a key the build does not know (`pure::parse_boot_meta`).
 update-canary-bootmeta-unknown-key = []
+# Takes a proof trailer head of any version (`pure::ota_parse_proof_head`).
+update-canary-proof-head = []
 # Takes every byte of the stream for the image (the trailing signature file is
 # written and checksummed with it).
 update-canary-split-stream = []

@@ -58,6 +58,7 @@ update-canary-header-malformed = []
 update-canary-proof-accepted = []
 update-canary-meta-refused-open = []
 update-canary-bootmeta-unknown-key = []
+update-canary-proof-head = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

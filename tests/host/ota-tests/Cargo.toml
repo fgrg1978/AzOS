@@ -54,6 +54,7 @@ update-canary-header-malformed = []
 update-canary-proof-accepted = []
 update-canary-meta-refused-open = []
 update-canary-bootmeta-unknown-key = []
+update-canary-proof-head = []
 update-canary-split-stream = []
 update-canary-sidecar-verify = []
 # Key rotation (crates/core/ota/src/trust.rs): the tests of the on build, and the canaries

@@ -71,6 +71,28 @@ pub const OTA_FLAG_PROOF: u8 = 0x04;
 /// The flag bits this header version defines; a header with any other is malformed.
 pub const OTA_FLAGS_DEFINED: u8 = OTA_FLAG_COMPRESSED | OTA_FLAG_SIGNED | OTA_FLAG_PROOF;
 
+/// The proof trailer's own head, outside the unsigned header and the signature it follows:
+/// `magic "OPRF" | version u16 | zero u16 | length u32`, then `length` bytes of proof.
+pub const OTA_PROOF_MAGIC: [u8; 4] = *b"OPRF";
+/// The proof trailer's layout.
+pub const OTA_PROOF_VERSION: u16 = 1;
+/// Bytes of the proof trailer's head.
+pub const OTA_PROOF_HEAD_LEN: usize = 12;
+/// Device policy "a stream must carry a proof", as `sig_required` is for the signature: off until a
+/// build verifies proofs. The header's flag never sets it: a stream says what it carries, the
+/// device what it requires.
+pub const OTA_PROOF_REQUIRED: bool = false;
+
+/// The proof length a trailer head names, `None` when it is not one of [`OTA_PROOF_VERSION`].
+/// **Canary:** `update-canary-proof-head` takes a head of any version.
+#[must_use]
+pub fn ota_parse_proof_head(b: &[u8]) -> Option<u32> {
+    let version_ok = b.get(4..6) == Some(&OTA_PROOF_VERSION.to_le_bytes()[..]) || cfg!(feature = "update-canary-proof-head");
+    if b.len() < OTA_PROOF_HEAD_LEN || b[..4] != OTA_PROOF_MAGIC || !version_ok || b[6..8] != [0, 0] {
+        return None;
+    }
+    Some(get_u32(b, 8))
+}
 
 // ── Slot identifiers ───────────────────────────────────────────────────────
 
@@ -181,6 +203,7 @@ pub fn ota_validate_header(h: &OtaHeader, platform: u8, max_image_size: usize) -
     if h.flags & OTA_FLAG_COMPRESSED != 0 { return false; } // not yet supported
     // **Canary:** `update-canary-proof-accepted` takes a stream whose proof it cannot read.
     if h.flags & OTA_FLAG_PROOF != 0 && !cfg!(feature = "update-canary-proof-accepted") { return false; }
+    if OTA_PROOF_REQUIRED && h.flags & OTA_FLAG_PROOF == 0 { return false; }
     true
 }
 
