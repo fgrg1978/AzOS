@@ -1,53 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Stage E3: which OPP a performance domain should run at.
+//! Which OPP a domain should run at: the max of three floors. Nothing here touches a clock; the thermal task applies the answer.
 //!
-//! Three floors are computed separately and the answer is their maximum:
-//!
-//! * **schedutil** ([`schedutil_opp`]): the lowest OPP whose capacity covers
-//!   the domain's busiest CPU with 25 % headroom, Linux's `map_util_freq`
-//!   rule. The utilisation signal is the fraction of time a CPU was busy at
-//!   the OPP it ran at (it is not frequency-invariant), so the demand is
-//!   `util × capacity(current OPP)`; a CPU that stays saturated climbs one
-//!   step per evaluation.
-//! * **deadline floor** ([`deadline_floor_opp`]): the lowest OPP whose
-//!   capacity covers the admitted real-time reservations of the domain's
-//!   most loaded hart (cycle-conserving EDF, Pillai & Shin 2001), plus
-//!   [`DEADLINE_MARGIN_PCT`]. The admitted figure is the SCHED-RT ledger's
-//!   **density** `Σ q/d`, not the utilisation `Σ q/t`: it is what admission
-//!   books, and it is never smaller, so the floor errs high. A reservation's
-//!   `runtime_us` is taken as measured at the domain's fastest OPP (the design
-//!   leaves the reference frequency open); a runtime measured slower
-//!   would only lower the floor this computes.
-//! * **safety floor** ([`safety_floor_opp`], invariant I6): the lowest OPP
-//!   at or above the domain's declared WCET reference frequency
-//!   (`wcet_ref_khz`); with none declared, or one above every OPP, the
-//!   fastest OPP. So a model that does not say at which clock its safety
-//!   bounds hold never lets any governor lower the clock.
-//!
-//! `Governor::Schedutil` answers `max(schedutil, safety)`;
-//! `Governor::DeadlineFloor` answers `max(schedutil, deadline, safety)`
-//! (invariant I1). Nothing here touches a clock or a timer: the kernel
-//! records the answer, and the thermal task applies it (capped by the heat)
-//! on a board whose thermal runtime has a clock actuator (`opp::OppActuator`).
+//! **schedutil**: lowest OPP covering the busiest CPU plus headroom. Utilisation is not frequency-invariant, so demand is `util × capacity(current OPP)` and a saturated CPU climbs one step per evaluation. **deadline** (I1): lowest OPP covering the admitted density `Σ q/d` (never below utilisation `Σ q/t`) plus [`DEADLINE_MARGIN_PCT`], taking `runtime_us` as measured at the fastest OPP. **safety** (I6): lowest OPP at or above `wcet_ref_khz`, or the fastest when that frequency is absent, so an undeclared reference never drops the clock.
 
 use crate::model::PerfDomain;
 use crate::util::SCALE;
 
 /// Headroom over the deadline floor, percent.
 pub const DEADLINE_MARGIN_PCT: u64 = 20;
-/// Default shortest interval between two evaluations of one domain,
-/// microseconds (Linux `schedutil` `rate_limit_us` order of magnitude).
-/// Runtime-settable within [`crate::policy`]'s limits.
+/// Default minimum interval between two evaluations of one domain, microseconds.
 pub const RATE_LIMIT_US: u64 = 4_000;
-/// Default headroom over the busiest CPU's demand, percent (Linux's
-/// `map_util_freq`: 25). Runtime-settable within [`crate::policy`]'s limits.
+/// Default headroom over the busiest CPU's demand, percent.
 pub const HEADROOM_PCT: u32 = 25;
 /// Parts per million (the SCHED-RT ledger's unit).
 pub const PPM: u64 = 1_000_000;
 
-/// Which floor set the answer (the largest; ties go to the safety floor,
-/// then the deadline floor).
+/// Which floor set the answer. Ties go to the safety floor, then the deadline floor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
     /// Utilisation.
@@ -73,8 +42,7 @@ pub struct Decision {
     pub safety: usize,
 }
 
-/// The lowest OPP of `d` whose capacity is at least `cap`; the fastest if
-/// none is. A domain with no OPP answers 0.
+/// Lowest OPP of `d` with capacity at least `cap`, or the fastest. 0 if none.
 pub fn lowest_opp_with_capacity(d: &PerfDomain, cap: u64) -> usize {
     let opps = d.opps();
     for (i, o) in opps.iter().enumerate() {
@@ -85,8 +53,7 @@ pub fn lowest_opp_with_capacity(d: &PerfDomain, cap: u64) -> usize {
     opps.len().saturating_sub(1)
 }
 
-/// schedutil: `util` (on [`SCALE`]) is the busy fraction of the domain's
-/// busiest CPU at OPP `cur`; `headroom_pct` the margin over that demand.
+/// Lowest OPP covering `util` (on [`SCALE`]) of the busiest CPU at OPP `cur`, plus `headroom_pct`.
 pub fn schedutil_opp(d: &PerfDomain, util: u32, cur: usize, headroom_pct: u32) -> usize {
     let opps = d.opps();
     if opps.is_empty() {
@@ -94,7 +61,7 @@ pub fn schedutil_opp(d: &PerfDomain, util: u32, cur: usize, headroom_pct: u32) -
     }
     let cur_cap = opps[cur.min(opps.len() - 1)].capacity as u64;
     let util = (util as u64).min(SCALE as u64);
-    // demand × (1 + headroom), rounded up.
+    // `util * capacity * (1 + headroom)`, rounded up.
     let need = (util * cur_cap * (100 + headroom_pct as u64)).div_ceil(SCALE as u64 * 100);
     lowest_opp_with_capacity(d, need)
 }
@@ -127,8 +94,7 @@ pub fn safety_floor_opp(d: &PerfDomain) -> usize {
     top
 }
 
-/// `max` of the floors, with the reason. `deadline` is `None` for a
-/// governor that does not read reservations.
+/// Max of the floors, and which one won. `deadline` is `None` when reservations are not read, so a tie cannot be the deadline floor.
 pub fn combine(schedutil: usize, deadline: Option<usize>, safety: usize) -> Decision {
     let dl = deadline.unwrap_or(0);
     let (opp, why) = if safety >= schedutil && safety >= dl {
@@ -141,9 +107,7 @@ pub fn combine(schedutil: usize, deadline: Option<usize>, safety: usize) -> Deci
     Decision { opp, why, schedutil, deadline: dl, safety }
 }
 
-/// Is a domain last evaluated at `last` due again at `now` (both in ticks of
-/// a `freq` Hz counter), given a minimum interval of `rate_us`? `last == 0`
-/// is "never".
+/// Due again at `now`? Both times are ticks of a `freq` Hz counter. `last == 0` has never been evaluated.
 #[inline]
 pub fn due(last: u64, now: u64, freq: u64, rate_us: u64) -> bool {
     last == 0 || now.saturating_sub(last) >= rate_us * freq / 1_000_000

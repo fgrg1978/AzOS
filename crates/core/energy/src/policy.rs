@@ -1,63 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The run-time energy policy: what user space may change and the limits the
-//! kernel keeps (owner plan, Energy section 8).
+//! What user space may change, and the limits the kernel keeps. The seams are fixed at boot; setters refuse and record anything outside them.
 //!
-//! The seams in [`crate::seams`] are fixed at boot. This module is the live
-//! part: a [`Policy`] of atomics the governor and the idle governor read, and
-//! limit-checked setters. User space owns the *policy* (`userspace/services/
-//! power` applies a profile through `PowerPolicy`); the kernel only enforces
-//! *limits*, and a setter outside them is refused and recorded:
+//! Bare schedutil cannot honour I1, so it is not a choice. An OPP cap below the WCET reference (I6) or the admitted real-time floor (I1) is refused, and so is parking CPU 0, the last CPU of a domain, or a CPU with admitted real-time work. Default and latency QoS stay on the fastest domain. [`Policy::clamp`] reapplies the range at every evaluation and then lets the floors win: a cap can become illegal after it is set. Idle depth only shortens the state list; I3 still applies.
 //!
-//! | Setter | Refused when |
-//! |---|---|
-//! | [`Policy::set_governor`] | no model; anything but `Fixed` or `DeadlineFloor` (bare schedutil cannot honour I1) |
-//! | [`Policy::set_opp_range`] | unknown domain; `min > max`; `max` past the last OPP; `max` below the WCET reference OPP (I6) or below the admitted real-time floor (I1) |
-//! | [`Policy::set_headroom`] | outside [`HEADROOM_MIN_PCT`]`..=`[`HEADROOM_MAX_PCT`] |
-//! | [`Policy::set_rate_limit`] | outside [`RATE_LIMIT_MIN_US`]`..=`[`RATE_LIMIT_MAX_US`] |
-//! | [`Policy::set_idle_depth`] | deeper than the deepest state any domain lists |
-//! | [`Policy::set_power_cap`] | unknown domain; below the power of the domain's slowest OPP; its OPP below the WCET reference OPP (I6) or the admitted real-time floor (I1) |
-//! | [`Policy::set_parked`] | CPU 0; a CPU outside the model; the last unparked CPU of a domain; a CPU with admitted real-time work (I1) |
-//! | [`Policy::set_qos_domains`] | not a QoS class; no domain; the default or latency class kept off the fastest domain |
-//! | [`Policy::report_battery`] | a charge above 100 %; a level the topology has no row for; no battery declared |
-//!
-//! A cap that was legal when set can become illegal later (reservations are
-//! admitted at run time), so the limits are enforced again at every governor
-//! evaluation: [`Policy::clamp`] applies the user's range to the governor's
-//! request and then lets the deadline and safety floors win. The idle depth
-//! only ever shortens the list of states the idle governor chooses from, so
-//! the real-time slack (I3) still applies on top.
-//!
-//! # The battery
-//!
-//! The signed topology's `[degrade.NAME]` rows (a level, the charge it is
-//! entered at and the charge it is left above) are handed to the policy at
-//! boot ([`Policy::init_battery`]). The power service estimates the charge and
-//! reports it with the level it holds ([`Policy::report_battery`]). The kernel
-//! keeps two limits on that report. The level may not be lighter than the rows
-//! require at that charge (leaving a level is the service's, with its
-//! hysteresis; entering it is not optional). And at or below the reserve
-//! ([`BatteryLimits::reserve_pct`], Kconfig `ENERGY_BATTERY_RESERVE_PCT`) the
-//! kernel holds every domain at its lowest legal OPP and runs the
-//! deadline-floor governor, whatever range, cap or governor the policy set: the
-//! charge left is for the safe stop. The floors still win over that, so the
-//! reserve never starves an admitted reservation. A higher charge reported
-//! later lifts it.
-//!
-//! The kernel also keeps the age of the last accepted report
-//! ([`Policy::battery_alive`], [`Policy::check_report_age`]). A service that
-//! died or stalled leaves its last charge in force, and the kernel cannot tell
-//! a full pack from an empty one by that charge, so a report older than
-//! [`BatteryLimits::report_timeout_ticks`] (Kconfig
-//! `ENERGY_BATTERY_REPORT_TIMEOUT_MS`) holds the reserve as well: the safe
-//! state is the lowest legal OPP, because the charge left for the safe stop
-//! can no longer be vouched for. The hold lasts until the next accepted
-//! report, which brings the charge (and so the reserve or its lifting) back.
-//! The age is counted from boot, so a service that never starts is held the
-//! same way. A refused report is not a sign of life.
-//!
-//! Every refusal bumps a counter and leaves a record in a small ring
-//! ([`Policy::refusal`]); an application bumps `applied`.
+//! Degrade rows come from the topology; the reported level may not be lighter than they require. At or below the reserve, or when the last accepted report is older than the timeout (a stalled service; age starts at boot), every domain is held at its lowest legal OPP under the deadline-floor governor. The floors still win. A refused report is not a sign of life. Refusals land in [`Policy::refusal`].
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 
@@ -152,15 +99,12 @@ pub struct DegradeRow {
     pub clear_pct: u8,
 }
 
-/// What the kernel keeps on the battery whatever the power service says (both
-/// are Kconfig values, handed over at boot by the kernel).
+/// What the kernel keeps on the battery whatever the power service says (Kconfig, handed over at boot).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatteryLimits {
-    /// The reserve, percent: at and below it every domain is held at its
-    /// lowest legal OPP.
+    /// Reserve, percent: at and below it every domain is held at its lowest legal OPP.
     pub reserve_pct: u8,
-    /// The oldest an accepted report may be before the reserve is held as if
-    /// the charge were at the reserve, timer ticks.
+    /// Oldest an accepted report may be, in timer ticks, before the reserve is held as if the charge were there.
     pub report_timeout_ticks: u64,
 }
 
@@ -176,8 +120,7 @@ impl DegradeRow {
     }
 }
 
-/// A change of the degrade level the power service holds, for the caller to
-/// record (`Rule::BatteryDegrade`).
+/// A change of the degrade level the power service holds, for the caller to record (`Rule::BatteryDegrade`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LevelChange {
     /// The charge reported, percent.
@@ -188,9 +131,7 @@ pub struct LevelChange {
     pub to: u8,
 }
 
-/// The live policy. All reads and writes are relaxed atomics: a setter races
-/// with a governor evaluation harmlessly (either sees the old or the new
-/// value, and [`Policy::clamp`] re-checks the floors at each evaluation).
+/// The live policy. Reads and writes are relaxed: a setter races a governor evaluation, and [`Policy::clamp`] re-checks the floors each time.
 pub struct Policy {
     governor: AtomicU8,
     opp_min: [AtomicU8; MAX_DOMAINS],
@@ -222,8 +163,7 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// Boot state: the governor `g` the seams chose, no OPP cap, today's
-    /// headroom and rate limit, no idle limit.
+    /// Boot state: governor `g`, no OPP cap, the default headroom and rate limit, no idle limit.
     pub const fn new(g: Governor) -> Self {
         Self {
             governor: AtomicU8::new(gov_code(g)),
@@ -261,11 +201,7 @@ impl Policy {
         self.governor.store(gov_code(g), Relaxed);
     }
 
-    /// Hand over the topology's degrade rows (at most
-    /// [`POLICY_DEGRADE_ROWS_MAX`]; the rest are dropped) and the limits the
-    /// kernel keeps on the battery, before the power service reports anything.
-    /// `now` (timer ticks) starts the report age. Without a row there is no
-    /// battery to watch and no report can go stale.
+    /// Install the topology's degrade rows (past [`POLICY_DEGRADE_ROWS_MAX`] dropped) and the battery limits. `now` starts the report age. No row means nothing can go stale.
     pub fn init_battery(&self, rows: &[DegradeRow], limits: BatteryLimits, now: u64) {
         for (slot, r) in self.rows.iter().zip(rows) {
             slot.store(r.pack(), Relaxed);
@@ -276,8 +212,6 @@ impl Policy {
         self.report_timeout_ticks.store(if watched { limits.report_timeout_ticks } else { 0 }, Relaxed);
     }
 
-    // ── readers ──────────────────────────────────────────────────────────
-
     /// The governor in force.
     pub fn governor(&self) -> Governor {
         match self.governor.load(Relaxed) {
@@ -286,9 +220,7 @@ impl Policy {
             _ => Governor::Fixed,
         }
     }
-    /// The governor that runs: the one asked for, or the deadline-floor
-    /// governor while the battery reserve is held, which makes decisions even
-    /// where the policy asked for none.
+    /// The governor asked for, or the deadline floor while the reserve is held.
     pub fn effective_governor(&self) -> Governor {
         if self.reserve_active() {
             Governor::DeadlineFloor
@@ -326,8 +258,7 @@ impl Policy {
     pub fn parked(&self) -> u64 {
         self.parked.load(Relaxed)
     }
-    /// The mask of domains QoS class `class` may be placed on (all of them
-    /// until a mapping is set).
+    /// Domains QoS class `class` may be placed on (all of them until a mapping is set).
     pub fn qos_domains(&self, class: usize) -> u8 {
         self.qos_domains.get(class).map_or(u8::MAX, |m| m.load(Relaxed))
     }
@@ -343,12 +274,11 @@ impl Policy {
     pub fn level(&self) -> u8 {
         self.level.load(Relaxed)
     }
-    /// The reserve is held: the reported charge is at or below the reserve, or
-    /// the report is stale.
+    /// Charge at or below the reserve, or the last report is stale.
     pub fn reserve_active(&self) -> bool {
         self.reserve_charge.load(Relaxed) || self.stale.load(Relaxed)
     }
-    /// The last accepted report is older than the timeout (see the module doc).
+    /// The last accepted report is older than the timeout.
     pub fn stale(&self) -> bool {
         self.stale.load(Relaxed)
     }
@@ -368,8 +298,7 @@ impl Policy {
     pub fn reserve_entries(&self) -> u32 {
         self.reserve_entries.load(Relaxed)
     }
-    /// The lightest level the rows allow at charge `soc_pct`: the most
-    /// restrictive row whose threshold the charge is at or below (0: none).
+    /// Deepest degrade level whose threshold `soc_pct` is at or below (0: none).
     pub fn required_level(&self, soc_pct: u32) -> u8 {
         self.degrade_rows().filter(|r| soc_pct <= r.battery_pct as u32).map(|r| r.level).max().unwrap_or(0)
     }
@@ -389,10 +318,7 @@ impl Policy {
     pub fn floor_wins(&self) -> u32 {
         self.floor_wins.load(Relaxed)
     }
-    /// The `i`-th most recent refusal record (0 = newest), packed
-    /// `op << 56 | reason << 48 | seq << 32 | arg`: `op` is the
-    /// `POWER_OP_POLICY_*` number, `arg` the call's argument as it travels;
-    /// 0 = none.
+    /// Refusal `i` (0 = newest), `op << 56 | reason << 48 | seq << 32 | arg`. 0 = none.
     pub fn refusal(&self, i: usize) -> u64 {
         let n = self.refused.load(Relaxed) as usize;
         if i >= n.min(LOG_LEN) {
@@ -410,12 +336,7 @@ impl Policy {
         self.log_hi[(n - 1 - i) % LOG_LEN].load(Relaxed)
     }
 
-    // ── the words the power service reads ────────────────────────────────
-
-    /// The state word `sel` (`POLICY_STATE_*`), `None` for an unknown one.
-    /// `cur_opp(d)` is the OPP the governor last recorded for domain `d`
-    /// (255 before its first decision). The kernel's `policy_state` and the
-    /// host suite read the same words through this.
+    /// State word `sel` (`POLICY_STATE_*`), `None` if unknown. `cur_opp(d)` is the OPP last recorded for domain `d` (255 before the first decision).
     pub fn state_word(
         &self,
         m: &EnergyModel,
@@ -483,9 +404,7 @@ impl Policy {
         })
     }
 
-    /// The statistics word `sel` (`POLICY_STATS_*`), `None` for an unknown
-    /// one. `evals` and `changes` are the governor's counters, which live
-    /// with the scheduler.
+    /// Statistics word `sel` (`POLICY_STATS_*`), `None` if unknown. `evals` and `changes` live with the scheduler.
     pub fn stats_word(&self, evals: u32, changes: u32, sel: u64) -> Option<u64> {
         Some(match sel {
             POLICY_STATS_EVALS => evals as u64,
@@ -510,8 +429,6 @@ impl Policy {
             _ => return None,
         })
     }
-
-    // ── setters ──────────────────────────────────────────────────────────
 
     fn done(&self, op: Op, arg: u64, r: Result<(), Refusal>) -> Result<(), Refusal> {
         match r {
@@ -554,9 +471,7 @@ impl Policy {
         self.done(Op::Governor, gov as u64, r)
     }
 
-    /// Restrict domain `domain` to OPPs `min..=max`. `admitted_ppm` is the
-    /// real-time density admitted on the domain's most loaded hart (the
-    /// caller reads it from the ledger).
+    /// Restrict domain `domain` to OPPs `min..=max`. `admitted_ppm` is the real-time density on its most loaded hart.
     pub fn set_opp_range(
         &self,
         model: &EnergyModel,
@@ -565,7 +480,7 @@ impl Policy {
         max: u32,
         admitted_ppm: u32,
     ) -> Result<(), Refusal> {
-        // The wire form of the argument (`POWER_OP_POLICY_OPP_RANGE`).
+        // Wire argument of `POWER_OP_POLICY_OPP_RANGE`.
         let arg = (domain & 0xFF) | (min & 0xFF) << 8 | (max & 0xFF) << 16;
         let r = (|| {
             if !model.is_present() {
@@ -612,8 +527,7 @@ impl Policy {
         self.done(Op::RateLimit, us as u64, r)
     }
 
-    /// Limit the idle governor to states `0..=depth` ([`POLICY_IDLE_UNLIMITED`]
-    /// lifts the limit). Refused deeper than any state the model lists.
+    /// Limit idle to states `0..=depth`. [`POLICY_IDLE_UNLIMITED`] lifts it. Refused deeper than any listed state.
     pub fn set_idle_depth(&self, model: &EnergyModel, depth: u32) -> Result<(), Refusal> {
         let deepest = model.domains().iter().map(|d| d.idle_states().len()).max().unwrap_or(0).saturating_sub(1);
         let r = if !model.is_present() {
@@ -630,12 +544,7 @@ impl Policy {
         self.done(Op::IdleDepth, depth as u64, r)
     }
 
-    /// Cap domain `domain` at `mw` milliwatts (0 lifts the cap): the highest
-    /// OPP whose power does not exceed it becomes a ceiling next to the OPP
-    /// range, and the floors win over it at every evaluation like over the
-    /// range. Refused when `mw` is below the power of the domain's slowest
-    /// OPP (nothing runs that low), or when the OPP it names is below the
-    /// WCET reference OPP (I6) or the admitted real-time floor (I1).
+    /// Cap domain `domain` at `mw` milliwatts (0 lifts it). The highest OPP that fits is a ceiling beside the range; the floors still win. Refused below the slowest OPP's power, or below the WCET OPP (I6) or the admitted real-time floor (I1).
     pub fn set_power_cap(&self, model: &EnergyModel, domain: u32, mw: u32, admitted_ppm: u32) -> Result<(), Refusal> {
         let arg = (domain & 0xFF) | mw << 8;
         let r = (|| {
@@ -670,16 +579,9 @@ impl Policy {
         self.done(Op::PowerCap, arg as u64, r)
     }
 
-    /// Park the CPUs of `mask` (bit n = CPU n) and unpark the rest. Parked
-    /// CPUs get no energy-aware (EAS) wake placement and idle as deep as the
-    /// real-time slack allows. That is all parking does today: the
-    /// load-based placement (`find_best_cpu`) and the fair-queue balancer do
-    /// not read the mask, so work already on a parked CPU stays, and on a
-    /// machine where EAS is off nothing is steered. Taking a CPU offline is
-    /// the hotplug front's (`Rule::CpuHotplug`). `admitted_ppm[c]` is the real-time density admitted on
-    /// CPU `c`. Refused when the mask names CPU 0 (it keeps the watchdog), a
-    /// CPU the model does not cover, or every CPU of a domain; a CPU with
-    /// admitted real-time work is refused as the deadline floor (I1).
+    /// Park `mask` (bit n = CPU n) and unpark the rest. Parked CPUs get no EAS wake placement and idle as deep as the real-time slack allows. `find_best_cpu` and the fair balancer do not read the mask, so work already there stays; with EAS off nothing is steered. Offline is hotplug (`Rule::CpuHotplug`).
+    ///
+    /// Refused for CPU 0 (the watchdog), a CPU outside the model, the last CPU of a domain, or admitted real-time work (I1). `admitted_ppm[c]` is the density on CPU `c`.
     pub fn set_parked(&self, model: &EnergyModel, mask: u64, admitted_ppm: &[u32]) -> Result<(), Refusal> {
         let r = (|| {
             if !model.is_present() {
@@ -703,12 +605,7 @@ impl Policy {
         self.done(Op::Park, mask, r)
     }
 
-    /// Let tasks of QoS class `class` be placed on the domains of `domains`
-    /// only (bit d = domain d). Read by the energy-aware wake placement
-    /// alone (see [`Policy::set_parked`] for what that leaves out). Refused for an unknown class, an empty mask
-    /// or one naming a domain the model does not have, and for the default
-    /// and latency classes without the fastest domain: a latency promise is
-    /// not kept on the slow cores.
+    /// QoS class `class` may be placed only on domains in `domains` (bit d = domain d). Wake placement alone reads this. Refused for an unknown class, an empty or unknown mask, and for default or latency without the fastest domain.
     pub fn set_qos_domains(&self, model: &EnergyModel, class: u32, domains: u32) -> Result<(), Refusal> {
         let arg = (class & 0xFF) | domains << 8;
         let r = (|| {
@@ -736,14 +633,7 @@ impl Policy {
         self.done(Op::QosDomains, arg as u64, r)
     }
 
-    /// The power service reports the battery: the charge it estimated and the
-    /// degrade level it holds. Returns the change of that level for the caller
-    /// to record, `None` when it is the same. Refused for a charge above 100
-    /// %; for a level that is none of the topology's rows' (or 0), or lighter
-    /// than the rows require at this charge; and on a machine whose topology
-    /// declares no row, which has nothing to degrade. A charge at or below the
-    /// reserve holds it (see the module doc). The caller follows an accepted
-    /// report with [`Policy::battery_alive`].
+    /// Charge (percent) and the degrade level the service holds. Returns the level change, `None` if unchanged. Refused above 100%, for a level the rows do not name (other than 0) or lighter than they require, and when no row is declared. At or below the reserve the reserve is held. Follow an accepted report with [`Policy::battery_alive`].
     pub fn report_battery(&self, soc_pct: u32, level: u32) -> Result<Option<LevelChange>, Refusal> {
         let arg = (soc_pct & 0xFF) | level << 8;
         let known = level == 0 || self.degrade_rows().any(|r| r.level as u32 == level);
@@ -772,18 +662,13 @@ impl Policy {
         Ok(Some(LevelChange { soc_pct: soc_pct as u8, from, to: level as u8 }))
     }
 
-    /// The power service's report was accepted at `now` (timer ticks): the
-    /// report age restarts and a stale hold ends (the charge it brought decides
-    /// the reserve from here).
+    /// An accepted report at `now` (timer ticks): the age restarts and a stale hold ends. The charge decides the reserve from here.
     pub fn battery_alive(&self, now: u64) {
         self.report_at.store(now, Relaxed);
         self.stale.store(false, Relaxed);
     }
 
-    /// Age the last accepted report at `now` (timer ticks, from the scheduler
-    /// tick): older than the timeout, the report is stale and the reserve is
-    /// held. Returns whether the hold changed, for the caller to re-evaluate
-    /// the governor. An age of exactly the timeout is still fresh.
+    /// At `now`, a report older than the timeout holds the reserve. Returns whether the hold changed. An age of exactly the timeout is still fresh.
     pub fn check_report_age(&self, now: u64) -> bool {
         let timeout = self.report_timeout_ticks.load(Relaxed);
         if timeout == 0 {
@@ -799,21 +684,16 @@ impl Policy {
         true
     }
 
-    // ── enforcement at evaluation ────────────────────────────────────────
-
-    /// Apply domain `d`'s user range to the governor's decision `dec`, then
-    /// let the floors win again: the cap bounds the schedutil request and the
-    /// range's floor raises it, but the deadline floor (I1) and the safety
-    /// floor (I6) are never lowered. Counts a cap the floors overrode.
+    /// Apply domain `d`'s range to `dec`, then let the deadline floor (I1) and the safety floor (I6) win. Counts a cap the floors overrode.
     pub fn clamp(&self, d: usize, dec: Decision) -> Decision {
         let (lo, hi) = self.opp_range(d);
-        // The power cap and the held reserve are ceilings beside the range.
+        // Power cap and a held reserve are ceilings beside the range. The reserve forces OPP 0; the floors in `combine` still win.
         let hi = hi.min(self.power_cap(d).1);
         let (lo, hi) = if self.reserve_active() { (0, 0) } else { (lo as usize, hi as usize) };
         let hi = hi.max(lo);
         let su = dec.schedutil.max(lo).min(hi);
         if cfg!(feature = "pl-clamp-canary") {
-            // Canary: the cap applies to the whole decision, floors included.
+            // canary: the cap applies to the whole decision, floors included.
             return Decision { opp: dec.opp.max(lo).min(hi), ..dec };
         }
         let out = governor::combine(su, Some(dec.deadline), dec.safety);

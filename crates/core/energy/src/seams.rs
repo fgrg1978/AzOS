@@ -1,25 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The scheduler's energy seams, enum-dispatched with no `dyn`: the
-//! variant set is closed and known at build time, so a call is a `match` the
-//! compiler can fold.
-//!
-//! Stage E0 introduces each seam with **only today's behaviour**:
-//!
-//! | Seam | Variant | What it does |
-//! |---|---|---|
-//! | [`Placement`] | `Legacy` | `wake_target_cpu`: the pinned hart, else `find_best_cpu` (IPC co-location under `sched-ipc-affinity`) |
-//! | [`Governor`] | `Fixed` | no OPP request: the CPUs stay at the frequency firmware left them |
-//! | [`IdleGovernor`] | `ShallowOnly` | `wait_for_interrupt` in the idle task (depth 0 of the arch idle seam) |
-//!
-//! The selections below are `const`s, so in the default build each seam's
-//! `match` has one arm and folds to the code it replaced: the kernel's `.text`
-//! is unchanged (measured on both ISAs by the
-//! ENERGY report). Stage E3 adds `Governor::{Schedutil, DeadlineFloor}`, E4
-//! `IdleGovernor::Teo`; [`Seams::select`] picks them at boot, under Kconfig
-//! `ENERGY`, only when a model is present and the signed topology's mode is
-//! not `performance`. The `const`s below stay `TODAY`: they are what a
-//! kernel built without `ENERGY` runs.
+//! Placement, frequency and idle, dispatched by enum (no `dyn`): the set is closed, so a `match` folds. [`PLACEMENT`], [`GOVERNOR`] and [`IDLE_GOVERNOR`] are [`Seams::TODAY`], the build without `ENERGY`. [`Seams::select`] opts into the deadline-floor governor and TEO only with a model whose mode is not `performance`.
 
 use crate::governor::{self, Decision};
 use crate::model::{EnergyMode, EnergyModel, PerfDomain};
@@ -27,31 +8,23 @@ use crate::model::{EnergyMode, EnergyModel, PerfDomain};
 /// Where a woken task is enqueued (`select_cpu(task, waker) -> cpu`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
-    /// Today's `wake_target_cpu`: the pinned hart, else the CPU whose
-    /// residents least outrank the task (`find_best_cpu`, keeping
-    /// `pick_cpu_by_load`'s liveness rule), with the IPC co-location exception.
+    /// Pinned hart, else `find_best_cpu` (IPC co-location under `sched-ipc-affinity`).
     Legacy,
 }
 
 /// Which OPP a performance domain should run at (`target_opp(domain)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Governor {
-    /// Today: no request. The domain keeps the frequency it booted at.
+    /// No request. The domain keeps the frequency it booted at.
     Fixed,
-    /// Stage E3: `max(schedutil, safety floor)` ([`crate::governor`]). Reads
-    /// no reservation, so it cannot honour I1; [`Seams::select`] never
-    /// chooses it, and it stays as the building block `DeadlineFloor` uses.
+    /// `max(schedutil, safety floor)`. Reads no reservation, so it cannot honour I1; [`Seams::select`] never chooses it.
     Schedutil,
-    /// Stage E3: `max(schedutil, deadline floor, safety floor)` (I6).
+    /// `max(schedutil, deadline floor, safety floor)` (I1, I6).
     DeadlineFloor,
 }
 
 impl Governor {
-    /// The OPP `domain` should run at, or `None` to leave the clock alone.
-    /// `util` (on [`crate::SCALE`]) is the busy fraction of the domain's
-    /// busiest CPU at OPP `cur`; `admitted_ppm` the real-time density
-    /// admitted on its most loaded hart; `headroom_pct` the schedutil margin
-    /// ([`governor::HEADROOM_PCT`] unless the policy changed it).
+    /// The OPP to run at, or `None` to leave the clock. `util` (on [`crate::SCALE`]) is the busiest CPU's busy fraction at OPP `cur`; `admitted_ppm` is the real-time density on its most loaded hart.
     #[inline(always)]
     pub fn target_opp(
         &self,
@@ -85,19 +58,12 @@ impl Governor {
 pub enum IdleChoice {
     /// Wait for an interrupt (`wfi` / `hlt`): depth 0.
     Shallow,
-    /// The domain's idle state of this index (1 and up; 0 is `Shallow`). Entered
-    /// through the arch idle seam, `Cpu::cpu_idle(depth)`; an ISA with no
-    /// way to enter that state (no suspend parameter, `local-timer-stop`, or a
-    /// power-down state without the kernel's resume entry) enters it as the
-    /// deepest state it can below it, else the shallow wait. A state that
-    /// loses the CPU's context is never chosen for a CPU with real-time state
-    /// ([`crate::idle::allowed`]).
+    /// Idle state `index` (1 and up; 0 is [`IdleChoice::Shallow`]), via `Cpu::cpu_idle`. An ISA that cannot enter it takes the deepest state it can below it. A state that loses context is never chosen for a CPU with real-time state ([`crate::idle::allowed`]).
     Deep(u8),
 }
 
 impl IdleChoice {
-    /// The depth to hand `Cpu::cpu_idle`: 0 for `Shallow`, the state index for
-    /// `Deep`.
+    /// The depth to hand `Cpu::cpu_idle`: 0 for `Shallow`, the state index for `Deep`.
     #[inline(always)]
     pub const fn depth(self) -> u8 {
         match self {
@@ -110,20 +76,14 @@ impl IdleChoice {
 /// How deep an idle CPU sleeps (`select_state(cpu, next_timer) -> state`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdleGovernor {
-    /// Today: always the shallow wait (`Cpu::wait_for_interrupt`).
+    /// Always the shallow wait.
     ShallowOnly,
-    /// Stage E4: TEO-like ([`crate::idle`]). Needs per-CPU history, which
-    /// the kernel keeps (`azos_sched::energy::idle_wait`); the stateless
-    /// [`IdleGovernor::select_state`] answers `Shallow` for it.
+    /// TEO ([`crate::idle`]). Needs per-CPU history the kernel keeps; this stateless [`IdleGovernor::select_state`] answers `Shallow`.
     Teo,
 }
 
 impl IdleGovernor {
-    /// The state the calling CPU enters now. Both inputs are asked for
-    /// lazily, and only by a governor that needs them, so `ShallowOnly` costs
-    /// nothing to ask: `cpu` yields the CPU's index (a register read the
-    /// compiler may not drop on its own), `next_timer` the next armed timer
-    /// deadline in timebase ticks, `None` if none is armed.
+    /// The state to enter. `cpu` and `next_timer` are asked only by a governor that needs them, so `ShallowOnly` does not read either. `next_timer` is the next deadline in ticks, `None` if none is armed.
     #[inline(always)]
     pub fn select_state<C, N>(&self, cpu: C, next_timer: N) -> IdleChoice
     where
@@ -149,19 +109,14 @@ pub struct Seams {
 }
 
 impl Seams {
-    /// Today's behaviour, and what every build runs in stages E0–E2.
+    /// What a build without `ENERGY` runs, and `performance` mode with a model.
     pub const TODAY: Self = Self {
         placement: Placement::Legacy,
         governor: Governor::Fixed,
         idle: IdleGovernor::ShallowOnly,
     };
 
-    /// The seams for a machine with `model` in `mode`. Invariant I4: with no
-    /// model this is [`Seams::TODAY`] in every mode, and so it is in
-    /// `performance` mode with one. Stage E3/E4 opt-in: `balanced` and
-    /// `endurance` (chosen by the signed topology alone, I5) take the
-    /// `DeadlineFloor` governor and the TEO-like idle governor. Placement
-    /// stays `Legacy` until E5. The two modes do not differ yet.
+    /// I4: no model, or `performance`, is [`Seams::TODAY`]. `balanced` and `endurance` (the signed topology alone, I5) take the deadline-floor governor and TEO. Placement stays `Legacy`. The two modes do not differ yet.
     pub fn select(model: &EnergyModel, mode: EnergyMode) -> Self {
         if !model.is_present() {
             return Self::TODAY;
@@ -177,8 +132,7 @@ impl Seams {
     }
 }
 
-/// The placement every wake-up goes through (`azos_sched`'s
-/// `wake_target_cpu`).
+/// The placement every wake-up goes through (`azos_sched`'s `wake_target_cpu`).
 pub const PLACEMENT: Placement = Seams::TODAY.placement;
 /// The governor in use.
 pub const GOVERNOR: Governor = Seams::TODAY.governor;
