@@ -18,8 +18,8 @@
 //!   [`PROBE_MAGIC`](super::PROBE_MAGIC) in `x0` and the ABI version in `x1`.
 //! * `HVC` with a PSCI function id (`0x8400_00xx` / `0xC400_00xx`): the same
 //!   call re-issued as `SMC #0`, `x0`-`x3` through, the result back to EL1.
-//!   That is what a kernel with PSCI conduit `hvc` meant, and with a real EL2
-//!   above it the call used to trap to a vector table that did not exist.
+//!   A kernel that asked for conduit `hvc` gets that call re-issued here:
+//!   with this EL2 resident, an `HVC` would trap into the stub.
 //!   (A **guest's** PSCI is never this: it is emulated, `serve.rs`.)
 //! * [`HVC_ENTER`](super::HVC_ENTER), `x1` = the physical address of a
 //!   [`Block`](super::world::Block): the world switch. The host's EL1 state,

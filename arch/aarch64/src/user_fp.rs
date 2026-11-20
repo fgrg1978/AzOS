@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! [`UserFp`] for aarch64: user FP/SIMD state moves lazily. `CPACR_EL1.FPEN`
-//! is `0b01` as a hart rests (EL1 may use FP for the save and load below,
-//! EL0 traps on its first FP instruction) and `0b11` while the registers hold
-//! the running task's state. `context_switch.S` reads [`AARCH64_FP_LIVE`] to
-//! save a live state before it releases the outgoing slot, and zeroes the
-//! registers after it: EL0 only traps, and a core that speculates past the
-//! trap could read the previous task's values (LazyFP).
+//! [`UserFp`] for aarch64: user FP/SIMD state moves lazily.
 //!
-//! The kernel is soft-float: nothing but `fp::save_fp_state`/`restore_fp_state`
-//! and the switch asm names a V register
-//! (`tools/lint/aarch64_fp_free_check.sh`).
+//! `CPACR_EL1.FPEN` is `0b01` at rest (EL0 traps, EL1 may save and load) and
+//! `0b11` while the V registers hold the running task. `context_switch.S`
+//! reads [`AARCH64_FP_LIVE`], saves, then zeroes the registers: a core that
+//! speculates past the EL0 trap could otherwise read the previous task
+//! (LazyFP). The kernel is soft-float; only the save/restore pair and the
+//! switch asm name a V register.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -19,8 +16,8 @@ use crate::fp::{restore_fp_state, save_fp_state, zero_fp_state, FpState};
 use azos_arch_api::lazy_fp::Area;
 use azos_arch_api::{FpFirstUse, UserFp};
 
-// `context_switch.S` stores through the area's address with the
-// `save_fp_state` layout at offset 0.
+// `context_switch.S` stores through the area address; `save_fp_state`'s
+// layout is at offset 0.
 const _: () = assert!(core::mem::offset_of!(Area<FpState>, state) == 0);
 const _: () = assert!(core::mem::size_of::<Area<FpState>>() % 16 == 0);
 

@@ -11,30 +11,11 @@ pub mod cfi;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Read `TPIDR_EL1` and return this PE's logical hart index.
+/// This PE's logical index: `TPIDR_EL1`, published by `boot.S`.
 ///
-/// this used to decode `MPIDR_EL1` directly
-/// (`Aff0 | Aff1 << 8 | Aff2 << 16`), a SECOND hart-identity source
-/// disagreeing with the one the scheduler actually indexes by —
-/// `crates/core/sched/src/smp.rs::current_cpu_id()` reads `TPIDR_EL1`, the
-/// logical id `boot.S` publishes (`msr TPIDR_EL1, x20`, both the primary
-/// and secondary paths, before any Rust runs — see `entry/aarch64/asm/
-/// boot.S`). On QEMU virt's flat `-smp N` the two values coincide (Aff1/
-/// Aff2 are 0, so the MPIDR decode happens to equal the logical index),
-/// which hid the divergence; on any topology with Aff1 != 0 the old decode
-/// returned a value >= 256, and every caller keying a fixed-size per-hart
-/// table by `hart_id()` — `crates/core/sync::preempt::slot()` (`SLOTS = 8`),
-/// `crates/domains/robot/safety-core::txn`/`watchdog`, `crates/core/ipc::fast_ipc`/`trace`,
-/// `crates/core/syscall::dispatch`, `kernel::panic` — silently fell outside the
-/// table's range on that hart (`preempt::slot()` returns `None`, i.e.
-/// preemption control OFF; the others index out of range or misfile the
-/// diagnostic).
-///
-/// Reading `TPIDR_EL1` here instead makes this crate's `hart_id()` and
-/// `crates/core/sched`'s `current_cpu_id()` the SAME read of the SAME register —
-/// one hart-identity source on this ISA, matching riscv64 (`tp`, read by
-/// both). The raw `MPIDR_EL1` decode is still available, for topology
-/// purposes only, via [`read_mpidr`].
+/// Not an `MPIDR_EL1` decode. Affinity is not the scheduler's index; Aff1
+/// != 0 makes that decode >= 256 and misses every fixed-size per-hart
+/// table. Topology is [`read_mpidr`].
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn hart_id() -> usize {
@@ -49,8 +30,7 @@ pub fn hart_id() -> usize {
     id as usize
 }
 
-/// Wait For Interrupt — low-power idle. Maps directly to the ARM
-/// `WFI` instruction.
+/// Low-power idle: `WFI`.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn wfi() {
@@ -62,34 +42,22 @@ pub fn wfi() {
     }
 }
 
-/// The clock ([`crate::timer::now_ticks`]).
-///
-/// Free-function twin of `Cpu::now_ticks`, matching `arch-riscv64`'s `cpu`
-/// module so the `azos_arch` facade exposes the same name on both ISAs.
+/// The clock ([`crate::timer::now_ticks`]). Same name the facade uses on every ISA.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub fn now_ticks() -> u64 {
     crate::timer::now_ticks()
 }
 
-/// Read the generic timer's live counter frequency (`CNTFRQ_EL0`), set by
-/// firmware at boot. Lets a boot path cross-check a compile-time constant
-/// (`azos_drv_base::platform::hw::TIMER_FREQ`) against the real
-/// register, the same role `kernel/src/main.rs` already gives the RISC-V
-/// `TIMER_FREQ` vs the parsed DTB on that ISA.
+/// `CNTFRQ_EL0`: the firmware's counter rate, for a boot cross-check of
+/// `TIMER_FREQ`.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub fn timer_freq_hw() -> u64 {
     crate::sysregs::read_cntfrq_el0()
 }
 
-// ── MIDR_EL1: the CPU model ──────────────────────────────────────────────
-//
-// MIDR_EL1 — Main ID Register — implementer / part-number /
-// revision decoder. Mirror of `arch-x86_64::cpuid`.
-//
-// Used by the boot log to identify the CPU model and gate
-// per-core errata workarounds.
+// MIDR_EL1: implementer, part, revision. Errata match on these.
 
 /// Decoded MIDR_EL1.
 #[derive(Clone, Copy, Debug)]
@@ -103,9 +71,7 @@ pub struct Midr {
 }
 
 impl Midr {
-    /// JEP106 implementer codes — the common ones a robotics
-    /// kernel will actually see. Codes are 7-bit; bit 7 is the
-    /// continuation flag (ignored here).
+    /// JEP106 implementer codes (7-bit; bit 7 is the continuation flag).
     pub const IMPL_ARM:       u8 = 0x41; // 'A'
     pub const IMPL_BROADCOM:  u8 = 0x42;
     pub const IMPL_CAVIUM:    u8 = 0x43;
@@ -121,8 +87,7 @@ impl Midr {
     pub const IMPL_AMPERE:    u8 = 0xC0;
     pub const IMPL_APPLE:     u8 = 0x61;
 
-    /// ARM Limited part numbers. The kernel uses these to gate
-    /// per-µarch quirks (e.g. cortex-a72 erratum 832075).
+    /// ARM part numbers. Errata gates match on these.
     pub const PART_CORTEX_A53:    u16 = 0xD03;
     pub const PART_CORTEX_A57:    u16 = 0xD07;
     pub const PART_CORTEX_A72:    u16 = 0xD08; // QEMU virt default
@@ -152,10 +117,8 @@ impl Midr {
         }
     }
 
-    /// Best-effort part-name lookup for ARM-implemented cores.
-    /// Non-ARM implementers reuse the part-num field for their
-    /// own product lines so this only resolves names when
-    /// `implementer == IMPL_ARM`.
+    /// ARM part name. Other implementers reuse the part field, so only
+    /// `IMPL_ARM` resolves.
     pub fn part_name(&self) -> &'static str {
         if self.implementer != Self::IMPL_ARM {
             return "non-ARM impl";
@@ -198,9 +161,7 @@ pub fn read_midr() -> Midr {
     }
 }
 
-/// Read REVIDR_EL1 — implementer-defined revision details. The
-/// kernel uses it as part of erratum-matching tuples (impl, part,
-/// variant, revision, revidr) for per-silicon-revision quirks.
+/// `REVIDR_EL1`: implementer revision, the last field of an erratum tuple.
 #[cfg(target_arch = "aarch64")]
 pub fn read_revidr() -> u64 {
     let raw: u64;
@@ -214,8 +175,6 @@ pub fn read_revidr() -> u64 {
     raw
 }
 
-// ── Host-build stubs ────────────────────────────────────────
-
 #[cfg(not(target_arch = "aarch64"))]
 pub fn read_midr() -> Midr {
     Midr { raw: 0, implementer: 0, variant: 0, architecture: 0,
@@ -224,26 +183,11 @@ pub fn read_midr() -> Midr {
 #[cfg(not(target_arch = "aarch64"))]
 pub fn read_revidr() -> u64 { 0 }
 
-// ── MPIDR_EL1: this PE in the topology ───────────────────────────────────
-//
-// MPIDR_EL1 — Multiprocessor Affinity Register decoder.
-//
-// 64-bit register that identifies *this* PE within the system
-// topology. Layout:
-//
-// bits [7:0]    Aff0 — innermost level (typically thread / SMT)
-// bits [15:8]   Aff1 — core within cluster
-// bits [23:16]  Aff2 — cluster within socket
-// bit  [24]     MT   — 1 if Aff0 is "thread" rather than "PE"
-// bits [29:30]  RES0
-// bit  [30]     U    — 1 if uniprocessor (no other PEs)
-// bit  [31]     RES1 — always 1
-// bits [39:32]  Aff3 — outermost (socket / package)
-//
-// The PSCI CPU_ON target argument is "Aff0..3 packed", and the ICC_SGI1R_EL1
-// `TargetList` field lives within `Aff0` of a specific Aff1/2/3
-// cluster. Until this module landed callers were poking the
-// sysreg directly + bit-twiddling on the result.
+// MPIDR_EL1, this PE in the topology:
+// [7:0] Aff0 (thread if MT), [15:8] Aff1, [23:16] Aff2, [24] MT,
+// [30] U (uniprocessor), [31] RES1, [39:32] Aff3.
+// PSCI `CPU_ON` packs Aff0..3; `ICC_SGI1R_EL1.TargetList` is Aff0
+// inside an Aff1/2/3 cluster.
 
 /// Decoded MPIDR_EL1.
 #[derive(Clone, Copy, Debug)]
@@ -273,25 +217,14 @@ impl Mpidr {
             | ((aff3 as u64) << 32)
     }
 
-    /// Build an ICC_SGI1R_EL1 value for an SGI targeting the
-    /// specific PE matching this MPIDR's Aff1/2/3 cluster.
-    /// `intid` is the SGI ID (0..=15).
+    /// `ICC_SGI1R_EL1` for an SGI to this PE's Aff1/2/3 cluster.
+    /// `intid` is 0..=15.
     ///
-    /// Bit layout (ICC_SGI1R_EL1):
-    ///   bits [15:0]  TargetList — bit N = PE with Aff0=N
-    ///   bits [23:16] Aff1
-    ///   bits [27:24] INTID
-    ///   bits [39:32] Aff2
-    ///   bit  [40]    IRM (1 = all-but-self)
-    ///   bits [55:48] Aff3
+    /// `[15:0]` TargetList (bit N = Aff0 N), `[23:16]` Aff1, `[27:24]`
+    /// INTID, `[39:32]` Aff2, `[40]` IRM, `[55:48]` Aff3.
     ///
-    /// **Aff0 must be < 16.** This encoding has no `RS` (Range Selector)
-    /// term, so an Aff0 >= 16 silently addresses the wrong PE (its low
-    /// nibble, under `RS=0`) instead of the one intended. Every caller in
-    /// this tree today has Aff0 < 16 (QEMU virt `-smp 2..4`), which is why
-    /// this went unnoticed until [`crate::gic::sgi1r_encode`] added the
-    /// `RS` term for the general case — prefer that one for new code;
-    /// this method stays for the existing self-targeted call sites.
+    /// No `RS` term: Aff0 >= 16 addresses the low nibble under `RS=0`.
+    /// Prefer [`crate::gic::sgi1r_encode`] when Aff0 may be wider.
     pub fn sgi_to_self_aff0(&self, intid: u8) -> u64 {
         let target_list: u64 = 1 << (self.aff0 & 0xF);
         target_list
@@ -301,35 +234,21 @@ impl Mpidr {
             | ((self.aff3 as u64) << 48)
     }
 
-    /// This PE's affinity packed via [`affinity_key`] — the canonical
-    /// `u32` shape [`crate::gic::typer_affinity_key`] and
-    /// [`crate::gic::find_redistributor`] use to match a redistributor
-    /// frame against an MPIDR without needing the `Mpidr` type itself.
+    /// Affinity as [`affinity_key`]: the `u32` redistributor walks compare.
     pub const fn affinity_key(&self) -> u32 {
         affinity_key(self.aff0, self.aff1, self.aff2, self.aff3)
     }
 }
 
-/// Pack `Aff0..Aff3` into one `u32`: `Aff3<<24 | Aff2<<16 | Aff1<<8 | Aff0`.
-///
-/// A free function (not just [`Mpidr::affinity_key`]) so a caller with a
-/// raw `GICR_TYPER` value — which carries the SAME four affinity bytes,
-/// just at different bit offsets — can pack it into the identical shape
-/// via [`crate::gic::typer_affinity_key`] and compare the two with a
-/// plain `==`. Neither packer needs the other module's type, which is
-/// what lets both be pulled standalone (`#[path]`) into a host test crate
-/// without dragging the whole crate graph along.
+/// `Aff3<<24 | Aff2<<16 | Aff1<<8 | Aff0`. Same shape as
+/// [`crate::irq::gic::typer_affinity_key`], so the two compare with `==`.
+/// A free function so a `#[path]` host test can take it alone.
 pub const fn affinity_key(aff0: u8, aff1: u8, aff2: u8, aff3: u8) -> u32 {
     (aff0 as u32) | ((aff1 as u32) << 8) | ((aff2 as u32) << 16) | ((aff3 as u32) << 24)
 }
 
-/// Same packing as [`affinity_key`], applied directly to a raw
-/// `MPIDR_EL1` value: `Aff0` at bits `[7:0]`, `Aff1` at `[15:8]`, `Aff2`
-/// at `[23:16]`, `Aff3` at `[39:32]` — see [`read_mpidr`]'s decode for
-/// the same field positions. Bits 24 (MT) and 30 (U) sit BETWEEN Aff2 and
-/// Aff3 and must not leak into either field; this pulls each field out by
-/// its own mask+shift rather than a single contiguous slice, so they
-/// can't.
+/// [`affinity_key`] of a raw `MPIDR_EL1`. MT (bit 24) and U (bit 30) sit
+/// between Aff2 and Aff3, so each field is masked on its own.
 pub const fn mpidr_affinity_key(raw: u64) -> u32 {
     affinity_key(
         (raw & 0xFF) as u8,
@@ -361,8 +280,6 @@ pub fn read_mpidr() -> Mpidr {
     }
 }
 
-// ── Host-build stubs ────────────────────────────────────────
-
 #[cfg(not(target_arch = "aarch64"))]
 pub fn read_mpidr() -> Mpidr {
     Mpidr {
@@ -371,23 +288,17 @@ pub fn read_mpidr() -> Mpidr {
     }
 }
 
-// ── Which MPIDR each CPU has ────────────────────────────────────────────────
-//
-// A line is routed to a CPU by its affinity (`GICD_IROUTER`), and a caller
-// names the CPU by the kernel's index. Each CPU says what its MPIDR is when
-// it comes up; the boot CPU says so from the interrupt routing init.
+// `GICD_IROUTER` names a CPU by affinity; callers name it by index.
+// Each CPU publishes its MPIDR as it comes up.
 
-/// CPUs tracked: the kernel's ceiling (`NR_CPUS`, at most 64).
+/// CPUs tracked: `NR_CPUS`, at most 64.
 pub(crate) const CPUS: usize = 64;
 
 /// Raw `MPIDR_EL1` per CPU index, with [`CPU_KNOWN`]'s bit set once written.
 static CPU_MPIDR: [AtomicU64; CPUS] = [const { AtomicU64::new(0) }; CPUS];
 static CPU_KNOWN: AtomicU64 = AtomicU64::new(0);
 
-/// CPU `cpu` has MPIDR `raw`. Called by the CPU itself as it comes up (the
-/// boot CPU in `boot_hooks`, each secondary in `secondary_publish_online`),
-/// so it is also where the CPU's FEAT_BBM level is noted
-/// ([`features::BbmSurvey`]).
+/// Record CPU `cpu`'s MPIDR. Also notes this CPU's FEAT_BBM level.
 pub fn note_cpu_mpidr(cpu: usize, raw: u64) {
     features::note_this_cpu_bbm(cpu);
     if cpu < CPUS {

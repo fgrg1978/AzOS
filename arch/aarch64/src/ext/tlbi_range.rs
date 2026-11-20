@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! FEAT_TLBIRANGE (Kconfig `A64_TLBIRANGE`): the pure half. `tlb_shootdown`
-//! (`api_impl.rs`) asks [`use_range`] whether a run of pages takes the range
-//! form, walks [`Plan`] for the operations that cover it, and builds each
-//! operand with [`operand`]; no instruction is here, so the host tests
-//! (`tests/host/arch-tests`) run all of it.
+//! FEAT_TLBIRANGE (Kconfig `A64_TLBIRANGE`): pure range decomposition.
+//! The shootdown asks [`use_range`], walks [`Plan`], and builds each
+//! operand with [`operand`]. No instruction lives here.
 //!
 //! `TLBI RVAE1IS` / `RVAAE1IS` invalidate `(NUM + 1) * 2^(5 * SCALE + 1)`
-//! translation-granule pages from a base address: operand `[63:48]` ASID,
-//! `[47:46]` TG, `[45:44]` SCALE, `[43:39]` NUM, `[38:37]` TTL (0: no
-//! hint), `[36:0]` BaseADDR (the address shifted down by the granule).
-//! Any number of pages below 2^21 is covered exactly by at most one
-//! single-page operation (an odd count) and one range per scale, the
-//! decomposition Linux's `__flush_tlb_range_op` uses.
+//! granule pages. Operand: `[63:48]` ASID, `[47:46]` TG, `[45:44]` SCALE,
+//! `[43:39]` NUM, `[38:37]` TTL (0: no hint), `[36:0]` BaseADDR (address
+//! shifted by the granule). Below 2^21 pages, one odd page plus one range
+//! per scale covers the count exactly.
 
 use azos_arch_api::isa::{aarch64 as policy, ExtPolicy};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -43,7 +39,7 @@ pub const MAX_RANGE_PAGES: usize = 1 << 21;
 /// Does a shootdown of `pages` granule pages use the range form? `hw`: the
 /// probe kept FEAT_TLBIRANGE. Below `min_pages` the per-page form issues
 /// as few operations; at or above `MAX_RANGE_PAGES` one operation cannot
-/// name the count (per-page, as before).
+/// name the count (per-page).
 pub const fn use_range(hw: bool, pages: usize, min_pages: usize) -> bool {
     hw && pages >= min_pages && pages >= 2 && pages < MAX_RANGE_PAGES
 }
@@ -140,8 +136,6 @@ pub const fn operand(asid_tag: u64, va: usize, page_shift: u32, scale: u8, num: 
 mod tests {
     use super::*;
 
-    /// Every count below the limit is covered exactly, in at most five
-    /// steps (one page and four scales), and no step is empty.
     #[test]
     fn a_shootdown_past_the_ceiling_is_one_flush() {
         assert!(!whole_space(33, 33), "at the ceiling, page by page");
@@ -171,8 +165,6 @@ mod tests {
         }
     }
 
-    /// The decomposition's shape: a lone odd page first, ranges after, the
-    /// small scales before the large, and NUM never past 31.
     #[test]
     fn a_plan_peels_the_odd_page_then_goes_by_scale() {
         assert!(Plan::new(5).eq([Step::Page, Step::Range { scale: 0, num: 1 }]));
