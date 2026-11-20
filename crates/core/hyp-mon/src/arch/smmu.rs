@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The SMMUv3 as the monitor's: it brings the unit up with its own stream
-//! table and queues, writes every Stream Table Entry itself and gives each one
-//! the host's stage 2 (shared with the CPUs), so a stream reaches no memory
-//! the host stage-2 does not map: not the image, not the monitor, not guarded
-//! pages. The kernel keeps stage 1: a Context Descriptor of its own that the
-//! entry names. From the lock the unit's registers are unmapped from the host,
-//! so the kernel cannot turn it off or aim its queues or table elsewhere.
+//! SMMUv3, owned by the monitor. The unit comes up with the monitor's stream
+//! table and queues. Every STE gets the host's stage-2, so a stream reaches
+//! nothing that map does not: not the image, the monitor, or guarded pages.
+//! The kernel keeps stage-1, a context descriptor the entry names. From the
+//! lock the registers are unmapped, so the kernel cannot turn the unit off or
+//! retarget its queues.
 //!
-//! Registers and entry layouts are the kernel driver's (`smmuv3_fmt.rs`, by
-//! path). The unit lies below 1 GiB, where the monitor's own map is Device.
+//! Layouts are the kernel driver's (`smmuv3_fmt.rs`). The unit lies below
+//! 1 GiB, where the monitor's map is Device.
 
 #[path = "../../../../drivers/iommu/src/smmuv3_fmt.rs"]
 #[allow(dead_code)] // reason: shared by source with the kernel driver, which uses the rest
@@ -60,8 +59,7 @@ fn pa<T>(p: *const T) -> u64 {
     p as u64
 }
 
-/// Make `[addr, addr + len)` visible to a unit that does not snoop the CPU's
-/// caches, and wait.
+/// Make `[addr, addr + len)` visible to a unit that does not snoop, and wait.
 fn clean(addr: u64, len: u64) {
     let mut a = addr & !15;
     while a < addr + len {
@@ -320,7 +318,7 @@ pub fn event() -> Option<[u64; 3]> {
     out
 }
 
-/// The host's stage 2 changed under the streams: drop the unit's copies of it.
+/// The host's stage-2 changed under the streams. Drop the unit's copies.
 pub fn host_s2_changed() {
     if UP.load(Ordering::Acquire) == 0 {
         return;
@@ -332,8 +330,8 @@ pub fn host_s2_changed() {
     LOCK.unlock();
 }
 
-/// The lock built the host's final stage 2: every live stream moves onto it,
-/// and the unit's registers are the monitor's alone.
+/// The lock built the host's final stage-2. Every live stream moves onto it,
+/// and the registers are the monitor's alone.
 pub fn locked(_vtcr: u64, root: u64) {
     if UP.load(Ordering::Acquire) == 0 {
         return;
@@ -343,8 +341,8 @@ pub fn locked(_vtcr: u64, root: u64) {
     let u = unsafe { &mut *core::ptr::addr_of_mut!(UNIT) };
     for sid in 0..u.nstreams {
         let slot = ste_ptr(sid);
-        // SAFETY: the stream's entry; a translating one gets the new root in
-        // its one dword (the control `VTCR` is the same).
+        // SAFETY: the stream's entry. A translating one gets the new root in
+        // dword 3; `VTCR` is unchanged.
         unsafe {
             let cfg = (core::ptr::read_volatile(slot) >> 1) & 7;
             if core::ptr::read_volatile(slot) & STE_V != 0 && (cfg == STE_CFG_S2_TRANS || cfg == STE_CFG_NESTED) {
