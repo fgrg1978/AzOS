@@ -5388,8 +5388,10 @@ key_set_boot_row() { # key_set_boot_row <riscv64|aarch64>
     work="$CI_LOG_DIR/keyset-$isa"; rm -rf "$work"; mkdir -p "$work"
     kimg="$work/kernel"; disk="$work/disk.img"
     local feats="qemu,secure-boot-enforced,CONFIG_OTA_SIG_MANDATORY=y,CONFIG_KEY_ROTATION=y"
+    # The genesis value binds the module key the kernel embeds: the first record names the same one.
+    local modkey="$REPO_ROOT/tools/keys/test_module_pub.bin"
     if [ "$isa" = riscv64 ]; then
-        if ! PROD_PUBKEY_PATH="$OTAE2E_KEY" ROOT_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_root_pub.bin" kbuild "$feats"; then
+        if ! PROD_PUBKEY_PATH="$OTAE2E_KEY" ROOT_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_root_pub.bin" MODULE_PUBKEY_PATH="$modkey" kbuild "$feats"; then
             bad; echo "      riscv64 kernel with the key set did not build"; return
         fi
         cp "$KERNEL" "$kimg"
@@ -5397,7 +5399,7 @@ key_set_boot_row() { # key_set_boot_row <riscv64|aarch64>
         make_disk $AZOS_OUT/build/disk.img $AZOS_OUT/build/disk-signed.img
         cp $AZOS_OUT/build/disk-signed.img "$disk"
     else
-        if ! PROD_PUBKEY_PATH="$OTAE2E_KEY" ROOT_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_root_pub.bin" a64_kbuild "$feats"; then
+        if ! PROD_PUBKEY_PATH="$OTAE2E_KEY" ROOT_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_root_pub.bin" MODULE_PUBKEY_PATH="$modkey" a64_kbuild "$feats"; then
             bad; echo "      aarch64 kernel with the key set did not build"; return
         fi
         cp "$A64_IMG" "$kimg"
@@ -5410,7 +5412,7 @@ key_set_boot_row() { # key_set_boot_row <riscv64|aarch64>
     # embedded key, and an enforced boot with that key retired has nothing that verifies slot A.
     local root="$REPO_ROOT/tools/keys/test_root_priv.bin"
     if ! python3 tools/sign/gen_test_key.py --dir "$work" --stem second >/dev/null 2>&1 \
-       || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 1 --anchor-key "$OTAE2E_KEY" --key "$work/second_pub.bin" --epoch 1 --out "$work/r1" >/dev/null 2>&1 \
+       || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 1 --anchor-key "$OTAE2E_KEY" --module-key "$modkey" --key "$work/second_pub.bin" --epoch 1 --out "$work/r1" >/dev/null 2>&1 \
        || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 2 --prev-record "$work/r1" --key "$REPO_ROOT/tools/keys/test_root_pub.bin" --epoch 1 --out "$work/r2" >/dev/null 2>&1 \
        || ! cat "$work/r1" "$work/r2" >"$work/KEYSET.A" \
        || ! mcopy -o -i "$disk" "$work/KEYSET.A" ::KEYSET.A 2>/dev/null; then
@@ -14559,6 +14561,9 @@ host_job host_canary_row "keyset: spliced record canary" crypto-tests keyset-can
 host_job host_canary_row "keyset: reordered chain canary" crypto-tests keyset-canary-prev-ignored a_reordered_chain_is_refused
 host_job host_canary_row "keyset: chain file splice canary" ota-tests key-rotation,keyset-canary-prev-ignored a_record_from_another_chain_in_the_file_is_not_applied
 host_job host_canary_row "keyset: key role canary" crypto-tests keyset-canary-role-ignored each_role_verifies_its_own
+# The genesis value binds the module key; a record of another layout is refused (crypto-tests keyset_tests).
+host_job host_canary_row "keyset: genesis module canary" crypto-tests keyset-canary-genesis-module genesis_binds_the_module_key
+host_job host_canary_row "keyset: record format canary" crypto-tests keyset-canary-format-ignored unknown_record_format_refused
 host_job host_canary_row "ota: module floor canary" ota-tests update-canary-mod-floor a_module_floor_only_rises
 host_job host_feature_row "ota: chain file splice refused" ota-tests key-rotation a_record_from_another_chain_in_the_file_is_not_applied
 # The record tool writes the layout the device reads, the hash link included (it checks the fixture crypto-tests reads).

@@ -19,9 +19,9 @@
 //!
 //! Each record signs the hash of the one before it (`prev`: SHA-256 of the whole
 //! previous record, signature included; for the first record, [`genesis`], which
-//! binds the embedded key and the root key). A record is therefore bound to its
-//! place in one chain: it cannot be spliced into another device's or another
-//! chain's, and the records cannot be reordered.
+//! binds the embedded update key, the embedded module key and the root key). A
+//! record is therefore bound to its place in one chain: it cannot be spliced into
+//! another device's or another chain's, and the records cannot be reordered.
 //!
 //! ```text
 //!  0   4  magic "KSET"
@@ -31,7 +31,7 @@
 //! 40   4  seq     previous + 1
 //! 44   1  op      1 ADD, 2 ROTATE, 3 REVOKE, 4 RAISE
 //! 45   1  role    0 update, 1 module
-//! 46   2  zero
+//! 46   2  format  0: this layout; any other value is a later one, refused
 //! 48   4  epoch   ADD: the key's; ROTATE, RAISE: the role's new floor; REVOKE: 0
 //! 52  32  prev    hash of the previous record, or the genesis value
 //! 84   n  operand ADD, ROTATE: the public key; REVOKE: a key id; RAISE: none
@@ -50,6 +50,9 @@ pub const RECORD_FIXED_LEN: usize = 84;
 pub const RECORD_DOMAIN: [u8; 16] = *b"azos-kset-v1\0\0\0\0";
 /// Domain tag of the genesis value a first record binds.
 pub const GENESIS_DOMAIN: [u8; 16] = *b"azos-kset-gen-v1";
+/// The record layout this build reads (bytes 46..48). The domain tags are the format's major; a
+/// later layout takes another value here, so a device refuses it before it reads a length from it.
+pub const RECORD_FORMAT: u16 = 0;
 /// The longest record of the configured algorithm.
 pub const RECORD_MAX_LEN: usize = RECORD_FIXED_LEN + KEY_LEN + SIG_LEN;
 /// Entries a set may hold at most (Kconfig `KEY_SET_MAX` ranges up to it).
@@ -233,13 +236,18 @@ impl<'a> Record<'a> {
     }
 }
 
-/// The `prev` of a chain's first record: it binds the embedded key and the root key, so a record
-/// signed for one device's anchor is not the first record of another's.
-pub fn genesis(anchor: &[u8; KEY_LEN], root: &[u8; KEY_LEN]) -> Digest {
+/// The `prev` of a chain's first record: it binds the embedded update key, the embedded module key
+/// (all zero: none) and the root key, in that order, so a record signed for one device's anchors is
+/// not the first record of another's. **Canary:** `keyset-canary-genesis-module` leaves the module
+/// key out.
+pub fn genesis(update: &[u8; KEY_LEN], module: &[u8; KEY_LEN], root: &[u8; KEY_LEN]) -> Digest {
     let mut h = Sha256::new();
     h.update(&GENESIS_DOMAIN);
     h.update(&SigAlg::CONFIGURED.id().to_le_bytes());
-    h.update(anchor);
+    h.update(update);
+    if !cfg!(feature = "keyset-canary-genesis-module") {
+        h.update(module);
+    }
     h.update(root);
     h.finalize()
 }
@@ -255,7 +263,8 @@ pub fn wire_len(head: &[u8]) -> Result<usize, Refusal> {
     if head.len() < RECORD_FIXED_LEN {
         return Err(Refusal::Truncated);
     }
-    if head[..4] != RECORD_MAGIC || Role::from_u8(head[45]).is_none() || head[46..48] != [0, 0] {
+    let format_ok = u16::from_le_bytes([head[46], head[47]]) == RECORD_FORMAT || cfg!(feature = "keyset-canary-format-ignored");
+    if head[..4] != RECORD_MAGIC || Role::from_u8(head[45]).is_none() || !format_ok {
         return Err(Refusal::Format);
     }
     let alg = SigAlg::accepted(u16::from_le_bytes([head[4], head[5]])).ok_or(Refusal::Algorithm)?;
@@ -288,23 +297,22 @@ impl<const N: usize> KeySet<N> {
         KeySet { slots: [None; N], floors: [0; ROLES], seq: 0, head: [0; 32], root: [0; KEY_LEN] }
     }
 
-    /// The set of a device that has applied no record: the embedded update key at epoch 0 (none, when
-    /// it is all zero).
+    /// The set of a device that has applied no record and embeds no module key: the embedded update
+    /// key at epoch 0 (none, when it is all zero).
     pub fn anchor(key: &[u8; KEY_LEN], root: &[u8; KEY_LEN]) -> Self {
-        let mut s = Self::empty();
-        s.root = *root;
-        s.head = genesis(key, root);
-        if !TrustedKeys::is_empty(key) {
-            s.slots[0] = Some(Entry { key: *key, id: key_id(SigAlg::CONFIGURED.id(), key), epoch: 0, revoked: false, role: Role::Update });
-        }
-        s
+        Self::anchors(key, &[0; KEY_LEN], root)
     }
 
     /// [`KeySet::anchor`] with the embedded module key beside it, at epoch 0. A module key that is
     /// all zero, or the update key's bytes, is none: no key serves two roles. The genesis value
-    /// binds the update key and the root, as the chain's first record always has.
+    /// binds the three keys as embedded.
     pub fn anchors(update: &[u8; KEY_LEN], module: &[u8; KEY_LEN], root: &[u8; KEY_LEN]) -> Self {
-        let mut s = Self::anchor(update, root);
+        let mut s = Self::empty();
+        s.root = *root;
+        s.head = genesis(update, module, root);
+        if !TrustedKeys::is_empty(update) {
+            s.slots[0] = Some(Entry { key: *update, id: key_id(SigAlg::CONFIGURED.id(), update), epoch: 0, revoked: false, role: Role::Update });
+        }
         if !TrustedKeys::is_empty(module) && !ct_eq(module, update) && N > 1 {
             s.slots[1] = Some(Entry { key: *module, id: key_id(SigAlg::CONFIGURED.id(), module), epoch: 0, revoked: false, role: Role::Module });
         }

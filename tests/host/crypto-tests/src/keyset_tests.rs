@@ -4,7 +4,7 @@
 //! this crate that skips exactly it (`keyset-canary-*`), and the test that
 //! states the rule goes red.
 
-use azos_crypto::keyset::{genesis, record_hash, wire_len, KeySet, Op, Refusal, Role, RECORD_DOMAIN, RECORD_FIXED_LEN};
+use azos_crypto::keyset::{genesis, record_hash, wire_len, KeySet, Op, Refusal, Role, RECORD_DOMAIN, RECORD_FIXED_LEN, RECORD_FORMAT};
 use azos_crypto::sha256::sha256;
 use azos_crypto::sig::{key_id, manifest_message, Rsig, RsigKind, SigAlg, TrustedKeys, KEY_LEN};
 use ed25519_dalek::{Signer, SigningKey};
@@ -37,13 +37,20 @@ fn who(s: u8) -> u8 {
 thread_local! {
     /// The hash of the record the test built last for each sequence number: what the next number links to.
     static BUILT: std::cell::RefCell<std::collections::HashMap<u32, [u8; 32]>> = Default::default();
+    /// The module key of the set the test's chain starts from ([`module_set`] sets it; zero: none).
+    static MODULE_ANCHOR: std::cell::Cell<[u8; KEY_LEN]> = const { std::cell::Cell::new([0; KEY_LEN]) };
+}
+
+/// The genesis value of a set anchored at `A`, with this test's module key, under root `R`.
+fn genesis_of_test() -> [u8; 32] {
+    genesis(&pk(A), &MODULE_ANCHOR.with(std::cell::Cell::get), &pk(R))
 }
 
 /// The `prev` of the record numbered `seq` in the chain this test is building from anchor `A`
 /// (the hash of the record it built at `seq - 1`; zero when it built none).
 fn prev_of(seq: u32) -> [u8; 32] {
     if seq == 1 {
-        return genesis(&pk(A), &pk(R));
+        return genesis_of_test();
     }
     BUILT.with(|b| b.borrow().get(&seq.wrapping_sub(1)).copied().unwrap_or([0; 32]))
 }
@@ -64,12 +71,19 @@ fn record_linked(signer: u8, named: u8, prev: &[u8; 32], seq: u32, op: Op, epoch
 /// A record of the key role byte `role`.
 #[allow(clippy::too_many_arguments)]
 fn record_of_role(signer: u8, named: u8, prev: &[u8; 32], seq: u32, op: Op, role: u8, epoch: u32, operand: &[u8]) -> Vec<u8> {
+    record_of_format(signer, named, prev, seq, op, role, RECORD_FORMAT, epoch, operand)
+}
+
+/// A record whose format bytes (46..48) say `format`.
+#[allow(clippy::too_many_arguments)]
+fn record_of_format(signer: u8, named: u8, prev: &[u8; 32], seq: u32, op: Op, role: u8, format: u16, epoch: u32, operand: &[u8]) -> Vec<u8> {
     let mut v = b"KSET".to_vec();
     v.extend_from_slice(&1u16.to_le_bytes());
     v.extend_from_slice(&64u16.to_le_bytes());
     v.extend_from_slice(&id(named));
     v.extend_from_slice(&seq.to_le_bytes());
-    v.extend_from_slice(&[op as u8, role, 0, 0]);
+    v.extend_from_slice(&[op as u8, role]);
+    v.extend_from_slice(&format.to_le_bytes());
     v.extend_from_slice(&epoch.to_le_bytes());
     v.extend_from_slice(prev);
     v.extend_from_slice(operand);
@@ -414,9 +428,9 @@ fn a_record_spliced_from_another_chain_is_refused() {
     applied(&mut s, &record_linked(R, R, &record_hash(&first), 2, Op::Add, 1, &pk(C)));
 
     // Another device: a first record signed for an anchor that is not this one's.
-    let foreign = record_linked(R, R, &genesis(&pk(EVIL), &pk(R)), 1, Op::Add, 1, &pk(B));
+    let foreign = record_linked(R, R, &genesis(&pk(EVIL), &[0; KEY_LEN], &pk(R)), 1, Op::Add, 1, &pk(B));
     refused(&mut set::<4>(), &foreign, Refusal::Prev);
-    let other_root = record_linked(R, R, &genesis(&pk(A), &pk(EVIL)), 1, Op::Add, 1, &pk(B));
+    let other_root = record_linked(R, R, &genesis(&pk(A), &[0; KEY_LEN], &pk(EVIL)), 1, Op::Add, 1, &pk(B));
     refused(&mut set::<4>(), &other_root, Refusal::Prev);
     // A first record that links to nothing (all zero) is not the genesis either.
     refused(&mut set::<4>(), &record_linked(R, R, &[0; 32], 1, Op::Add, 1, &pk(B)), Refusal::Prev);
@@ -457,7 +471,7 @@ fn a_reordered_chain_is_refused() {
 fn a_correct_chain_passes_and_its_head_is_the_last_records_hash() {
     let recs = [add(A, 1, B, 1), revoke(A, 2, B), add(A, 3, C, 1), raise(A, 4, 1)];
     let mut s = set::<4>();
-    assert_eq!(*s.head(), genesis(&pk(A), &pk(R)));
+    assert_eq!(*s.head(), genesis(&pk(A), &[0; KEY_LEN], &pk(R)));
     for r in &recs {
         applied(&mut s, r);
         assert_eq!(*s.head(), record_hash(r));
@@ -478,7 +492,45 @@ fn module_record(seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
 }
 
 fn module_set() -> KeySet<4> {
+    MODULE_ANCHOR.with(|m| m.set(pk(M)));
     KeySet::anchors(&pk(A), &pk(M), &pk(R))
+}
+
+/// The genesis value binds the module key: a first record signed for a device with another module
+/// key, or with none, is refused there. **Canary:** `keyset-canary-genesis-module`.
+#[test]
+fn genesis_binds_the_module_key() {
+    let none = [0; KEY_LEN];
+    assert_ne!(genesis(&pk(A), &pk(M), &pk(R)), genesis(&pk(A), &pk(M2), &pk(R)));
+    assert_ne!(genesis(&pk(A), &pk(M), &pk(R)), genesis(&pk(A), &none, &pk(R)));
+    let mut s = module_set();
+    let first = add(A, 1, B, 1);
+    applied(&mut s, &first);
+    refused(&mut KeySet::<4>::anchors(&pk(A), &pk(M2), &pk(R)), &first, Refusal::Prev);
+    refused(&mut KeySet::<4>::anchor(&pk(A), &pk(R)), &first, Refusal::Prev);
+}
+
+/// A record of another layout (format bytes not [`RECORD_FORMAT`]) is refused before its length is
+/// read from it, signed and linked though it is. **Canary:** `keyset-canary-format-ignored`.
+#[test]
+fn unknown_record_format_refused() {
+    let later = record_of_format(R, R, &prev_of(1), 1, Op::Add, 0, RECORD_FORMAT + 1, 1, &pk(B));
+    assert_eq!(wire_len(&later), Err(Refusal::Format));
+    let mut s = set::<4>();
+    refused(&mut s, &later, Refusal::Format);
+    assert!(!trusts(&s, B));
+    applied(&mut s, &add(A, 1, B, 1));
+}
+
+/// The record tool's first record for a device with a module key binds that key, as the device does.
+#[test]
+fn tool_record_binds_module_key() {
+    let hex = include_str!("../fixtures/keyset_record_module.hex").trim();
+    let tool: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+    let mut s = module_set();
+    assert_eq!(tool, add(A, 1, B, 1), "the tool and the device hash the same genesis");
+    applied(&mut s, &tool);
+    assert!(trusts(&s, B));
 }
 
 /// An update key verifies no module and a module key no kernel.

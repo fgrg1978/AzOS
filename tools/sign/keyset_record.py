@@ -16,8 +16,9 @@ no key of the other.
 
 LINK says which record this one follows, whose hash it signs (`prev`): `--prev-record F`
 is the previous record's file; for the first record (`--seq 1`) `--anchor-key PUB` is the
-update public key the device embeds (the record then binds the genesis value of that key
-and the root).
+update public key the device embeds and `--module-key PUB` its module public key, or
+`--module-key none` for a device that embeds none (the record then binds the genesis
+value of the two keys and the root).
 
 `--root-priv` is the raw seed of the ROOT key, the one the device embeds as its
 root public key (ROOT_PUBKEY_PATH, tools/keys/root_pub.bin): it signs records and
@@ -46,13 +47,15 @@ MAGIC = b"KSET"
 FIXED_LEN = 84
 DOMAIN = b"azos-kset-v1\0\0\0\0"
 GENESIS_DOMAIN = b"azos-kset-gen-v1"
+FORMAT = 0
+NO_KEY = bytes(32)
 OPS = {"add": 1, "rotate": 2, "revoke": 3, "raise": 4}
 ROLES = {"update": 0, "module": 1}
 
 
-def genesis(alg_id: int, anchor: bytes, root: bytes) -> bytes:
-    """`keyset::genesis`: the `prev` of the first record."""
-    return hashlib.sha256(GENESIS_DOMAIN + struct.pack("<H", alg_id) + anchor + root).digest()
+def genesis(alg_id: int, anchor: bytes, module: bytes, root: bytes) -> bytes:
+    """`keyset::genesis`: the `prev` of the first record; `module` is all zero for none."""
+    return hashlib.sha256(GENESIS_DOMAIN + struct.pack("<H", alg_id) + anchor + module + root).digest()
 
 
 def record(signer: "sigalg.Signer", seq: int, op: str, epoch: int, operand: bytes, prev: bytes, role: str = "update") -> bytes:
@@ -62,7 +65,7 @@ def record(signer: "sigalg.Signer", seq: int, op: str, epoch: int, operand: byte
     want = {"add": key_len, "rotate": key_len, "revoke": 32, "raise": 0}[op]
     assert len(operand) == want, f"{op}: operand of {len(operand)} bytes, want {want}"
     head = (MAGIC + struct.pack("<HH", alg_id, sig_len) + sigalg.key_id(alg_id, signer.public)
-            + struct.pack("<IBB2xI", seq, OPS[op], ROLES[role], epoch) + prev)
+            + struct.pack("<IBBHI", seq, OPS[op], ROLES[role], FORMAT, epoch) + prev)
     assert len(head) == FIXED_LEN
     body = head + operand
     sig = signer.sign(DOMAIN + body)
@@ -78,15 +81,21 @@ def _read_pub(path: str) -> bytes:
 
 
 def self_test() -> int:
-    fixture = Path(azos_tools.ROOT) / "tests/host/crypto-tests/fixtures/keyset_record.hex"
+    fixtures = Path(azos_tools.ROOT) / "tests/host/crypto-tests/fixtures"
     a, b = sigalg.Signer(bytes([0x52]) * 32), sigalg.Signer(bytes([0x42]) * 32)
-    want = bytes.fromhex(fixture.read_text().strip())
+    want = bytes.fromhex((fixtures / "keyset_record.hex").read_text().strip())
     anchor = sigalg.Signer(bytes([0x41]) * 32).public
-    first = genesis(sigalg.info(a.alg)[0], anchor, a.public)
+    module = sigalg.Signer(bytes([0x4d]) * 32).public
+    first = genesis(sigalg.info(a.alg)[0], anchor, NO_KEY, a.public)
     got = record(a, 1, "add", 1, b.public, first)
     fails = []
     if got != want:
         fails.append("the ADD record differs from the fixture the device's tests read")
+    with_module = record(a, 1, "add", 1, b.public, genesis(1, anchor, module, a.public))
+    if with_module != bytes.fromhex((fixtures / "keyset_record_module.hex").read_text().strip()):
+        fails.append("the ADD record for a device with a module key differs from its fixture")
+    if with_module == got:
+        fails.append("the genesis value does not depend on the module key")
     link = hashlib.sha256(got).digest()
     for op, epoch, operand, n in (("rotate", 2, b.public, 180), ("revoke", 0, sigalg.key_id(1, b.public), 180), ("raise", 3, b"", 148)):
         r = record(a, 2, op, epoch, operand, link)
@@ -94,7 +103,7 @@ def self_test() -> int:
             fails.append(f"{op}: wrong length, head or link ({len(r)} bytes)")
     if record(a, 1, "add", 1, b.public, first, role="module")[45] != 1:
         fails.append("the module role is not byte 45")
-    if record(a, 1, "add", 1, b.public, genesis(1, b.public, a.public)) == want:
+    if record(a, 1, "add", 1, b.public, genesis(1, b.public, NO_KEY, a.public)) == want:
         fails.append("the genesis value does not depend on the embedded key")
     if fails:
         print("keyset_record self-test FAILED:\n  " + "\n  ".join(fails))
@@ -114,6 +123,7 @@ def main() -> int:
     p.add_argument("--epoch", type=int, default=0, help="add: the key's epoch; rotate, raise: the new floor")
     p.add_argument("--prev-record", help="file of the record this one follows (seq 2 and up)")
     p.add_argument("--anchor-key", help="the embedded update public key (the first record, seq 1)")
+    p.add_argument("--module-key", help="the embedded module public key, or 'none' (the first record, seq 1)")
     p.add_argument("--role", choices=sorted(ROLES), default="update", help="whose keys the record changes")
     p.add_argument("--out", required=True)
     a = p.parse_args()
@@ -124,12 +134,13 @@ def main() -> int:
     if a.op in ("rotate", "raise") and a.epoch < 1:
         p.error(f"{a.op} needs --epoch above the current floor")
     if a.seq == 1:
-        if not a.anchor_key or a.prev_record:
-            p.error("the first record (--seq 1) needs --anchor-key and no --prev-record")
-        prev = genesis(alg_id, _read_pub(a.anchor_key), signer.public)
+        if not a.anchor_key or not a.module_key or a.prev_record:
+            p.error("the first record (--seq 1) needs --anchor-key, --module-key (a file or 'none') and no --prev-record")
+        module = NO_KEY if a.module_key == "none" else _read_pub(a.module_key)
+        prev = genesis(alg_id, _read_pub(a.anchor_key), module, signer.public)
     else:
-        if not a.prev_record or a.anchor_key:
-            p.error("a later record needs --prev-record (the file of record seq-1) and no --anchor-key")
+        if not a.prev_record or a.anchor_key or a.module_key:
+            p.error("a later record needs --prev-record (the file of record seq-1) and no --anchor-key or --module-key")
         prev = hashlib.sha256(Path(a.prev_record).read_bytes()).digest()
     operand = {"add": lambda: _read_pub(a.key), "rotate": lambda: _read_pub(a.key),
                "revoke": lambda: sigalg.key_id(alg_id, _read_pub(a.key)), "raise": lambda: b""}[a.op]()

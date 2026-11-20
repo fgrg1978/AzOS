@@ -33,6 +33,8 @@ pub(crate) const R: u8 = 0x52;
 thread_local! {
     /// The hash of the record the test built last for each sequence number: what the next number links to.
     static BUILT: std::cell::RefCell<std::collections::HashMap<u32, [u8; 32]>> = Default::default();
+    /// The module key the test's set embeds (zero: none): the genesis value binds it.
+    static MODULE_ANCHOR: std::cell::Cell<[u8; KEY_LEN]> = const { std::cell::Cell::new([0; KEY_LEN]) };
 }
 
 /// A record signed by the root key (`_signer` names who the test thinks of as the author), linked
@@ -44,7 +46,7 @@ pub(crate) fn record(_signer: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]) 
 /// [`record`] for the keys of the role byte `role`.
 pub(crate) fn record_of_role(role: u8, seq: u32, op: Op, epoch: u32, operand: &[u8]) -> Vec<u8> {
     let prev = if seq == 1 {
-        genesis(&pk(A), &pk(R))
+        genesis(&pk(A), &MODULE_ANCHOR.with(std::cell::Cell::get), &pk(R))
     } else {
         BUILT.with(|b| b.borrow().get(&(seq - 1)).copied().unwrap_or([0; 32]))
     };
@@ -314,6 +316,7 @@ mod chain {
     #[test]
     fn a_module_rotation_spares_recovery() {
         use azos_crypto::keyset::Role;
+        MODULE_ANCHOR.with(|m| m.set(pk(0x4d)));
         let module = record_of_role(Role::Module as u8, 1, Op::Rotate, 1, &pk(B));
         let mut set = KeySet::<4>::anchors(&pk(A), &pk(0x4d), &pk(R));
         let by_a = rsig_by(A);

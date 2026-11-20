@@ -54,6 +54,10 @@ keyset-canary-bootmeta-floor = []
 keyset-canary-prev-ignored = []
 # a key of either role (update, module) verifies for both
 keyset-canary-role-ignored = []
+# the genesis value leaves the embedded module key out
+keyset-canary-genesis-module = []
+# a record of another layout (format bytes 46..48 not 0) is read as this one
+keyset-canary-format-ignored = []
 
 [dependencies]
 azos_common = { path = "../common" }

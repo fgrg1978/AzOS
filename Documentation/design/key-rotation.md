@@ -51,8 +51,8 @@ record changes the keys of the role it names: an update rotation retires no
 module key and a module rotation none of the update keys, so the recovery
 slot's rule never stops a module record. The last-key rule is the update
 role's: a module role left with no key admits no module, the safe side. The
-genesis value binds the embedded update key and the root as before; the
-module anchor rides on the same root.
+genesis value binds the embedded module key beside the update key and the
+root: the module anchor rides on the same root and on the same chain.
 
 ## The records
 
@@ -66,7 +66,7 @@ A record is a signed change of the set. All integers are little endian.
 40   4  seq     previous record's + 1 (the first is 1)
 44   1  op      1 ADD, 2 ROTATE, 3 REVOKE, 4 RAISE
 45   1  role    0 update, 1 module
-46   2  zero
+46   2  format  0: this layout; any other value is refused (Format)
 48   4  epoch   ADD: the new key's epoch, at or above the floor
                 ROTATE, RAISE: the new floor, above the current one
                 REVOKE: zero
@@ -79,13 +79,15 @@ A record is a signed change of the set. All integers are little endian.
 **The chain is hash-linked.** `prev` is signed with the rest of the record, so a
 record belongs to one place in one chain. The genesis value, the `prev` of the
 first record, is SHA-256 of `"azos-kset-gen-v1" || algorithm id (2, LE) ||
-embedded update key || root public key` (`keyset::genesis`): a record signed for
-a device with another embedded key or another root is not that device's first
-record. A record from another chain, one moved to another place in the chain,
+embedded update key || embedded module key (32 zero bytes: none) || root public
+key` (`keyset::genesis`): a record signed for a device with another embedded
+update key, another module key (or none) or another root is not that device's
+first record. The signer names the module key of the first record
+(`keyset_record.py --module-key PUB|none`). A record from another chain, one moved to another place in the chain,
 and records reordered carry a `prev` that is not the hash of the last record
 applied, and are refused (`Refusal::Prev`, code 17; a record with the wrong
-number is refused earlier, as `Sequence`). The format changed from the first
-draft (no `prev`, 52 fixed bytes); nothing was in production.
+number is refused earlier, as `Sequence`). The domain tags are the format's major and
+bytes 46..48 its layout: a later layout is refused before its length is read.
 
 * **ADD**: the key joins at `epoch`. It must not already be in the set, revoked
   or not, and the set must have a free slot.
@@ -199,8 +201,8 @@ get an old key back.
   does follow the set, is the gate and refuses it. Giving pkgd the set
   needs the update anchor, the root and the BOOTMETA floors in ring 3 (or a
   read-only interface of the kernel): not done.
-* The genesis value binds the embedded key and the root key, not a per-device id: two units
-  built with the same embedded key and root share a genesis, so a record chain valid for one is
+* The genesis value binds the embedded keys and the root key, not a per-device id: two units
+  built with the same embedded keys and root share a genesis, so a record chain valid for one is
   valid for the other (the fleet shares one chain by design). The device record's id (the
   topology's `DEVICE_ID`) is read after the key set is replayed, so it cannot be an input of
   the replay today; mixing it into `genesis` is one more argument when the id is available at
