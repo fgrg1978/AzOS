@@ -15798,6 +15798,17 @@ host_job host_canary_row "pi futex: heir state leak canary" sync-tests pi-state-
     a_heir_with_no_waiter_behind_it_drops_the_state --test=pi_futex_graph
 host_job host_canary_row "pi futex: stale edge canary" sync-tests pi-keep-edge-canary \
     a_word_naming_its_waiter_ends_the_edge --test=pi_futex_graph
+# A wait behind more than PI_MAX_DEPTH owners (sync-tests tests/wait_depth.rs): a PI
+# futex or IPC call is refused with Deadlock, a wait at the bound is admitted, a
+# kernel mutex waits on and records. pi-depth-admit-canary admits the user wait;
+# pi-depth-short-canary refuses at the bound; pi-depth-no-record-canary drops the
+# kernel mutex's record.
+host_job host_canary_row "wait depth: user wait admitted canary" sync-tests pi-depth-admit-canary \
+    deep_user_waits_are_refused --test=wait_depth
+host_job host_canary_row "wait depth: bound one short canary" sync-tests pi-depth-short-canary \
+    waits_at_the_bound_succeed --test=wait_depth
+host_job host_canary_row "wait depth: kernel record canary" sync-tests pi-depth-no-record-canary \
+    deep_kernel_mutex_wait_records --test=wait_depth
 # A PI word's owner name is looked up in the caller's process only (sync-tests
 # tests/pi_owner_names.rs, through pi_names.rs, the PI ops and the wait graph).
 # pi-name-any-process-canary: a native name is looked up in every process, so a
