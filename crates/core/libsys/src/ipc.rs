@@ -88,7 +88,9 @@ pub fn create_endpoint() -> Result<Cap<Endpoint>, IpcError> {
 /// that does not resolve, an endpoint nobody serves yet and a refusal under
 /// containment are one answer, `Refused`, so a failure reports nothing about
 /// handles the caller does not hold; `PeerDied` and `Revoked` say the server
-/// died or the endpoint went away with the call queued or in service.
+/// died or the endpoint went away with the call queued or in service;
+/// `Deadlock` says the caller, lent to its server, would wait behind a cycle
+/// of owners or more than the build's `PI_MAX_DEPTH` of them.
 #[inline(always)]
 pub fn call(ep: CapRef<'_, Endpoint>, words: Words) -> Result<Words, IpcError> {
     let (r, reply) = fast_call_regs(ep.raw(), words);
