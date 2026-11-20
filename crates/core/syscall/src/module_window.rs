@@ -7,8 +7,9 @@
 //!
 //! Each environment's row of `azos_personality::driver_env::FOREIGN_DRIVER_ENVS`
 //! says where its window is (lx: Kconfig `LX_MODULE_WINDOW_BASE`,
-//! `LX_MODULE_WINDOW_SIZE`); a native module host places in [`AZ_WINDOW`], the
-//! same Kconfig range in its own address space. This file checks at build
+//! `LX_MODULE_WINDOW_SIZE`); a native module host places in [`AZ_WINDOW`]
+//! (Kconfig `AZ_MODULE_WINDOW_BASE` and `AZ_MODULE_WINDOW_SIZE`), in its own
+//! address space. This file checks at build
 //! time that every window is page-aligned, clear of the break and of the vDSO
 //! (`azos_sched::process::{USER_LOW_MAX, MODULE_WINDOW_CEILING}`), that no two
 //! rows' windows overlap, and that each is within an aarch64 direct branch of
@@ -39,11 +40,11 @@ const _: () = assert!(
 const SINGLE: Option<ModuleWindow> = driver_env::single(WINDOWS);
 
 /// The window of a native `.az` module host (Kconfig `AZ_MODULES`): no
-/// foreign environment's row, the range Kconfig `LX_MODULE_WINDOW_BASE` and
-/// `LX_MODULE_WINDOW_SIZE` give, in the host's own address space.
+/// foreign environment's row, the range Kconfig `AZ_MODULE_WINDOW_BASE` and
+/// `AZ_MODULE_WINDOW_SIZE` give, in the host's own address space.
 #[cfg(feature = "az-modules")]
 pub const AZ_WINDOW: ModuleWindow =
-    ModuleWindow { base: azos_limits::LX_MODULE_WINDOW_BASE, size: azos_limits::LX_MODULE_WINDOW_SIZE };
+    ModuleWindow { base: azos_limits::AZ_MODULE_WINDOW_BASE, size: azos_limits::AZ_MODULE_WINDOW_SIZE };
 
 #[cfg(feature = "az-modules")]
 const _: () = assert!(
