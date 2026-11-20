@@ -55,7 +55,8 @@ pub(crate) fn record_of_role(role: u8, seq: u32, op: Op, epoch: u32, operand: &[
     v.extend_from_slice(&64u16.to_le_bytes());
     v.extend_from_slice(&key_id(1, &pk(R)));
     v.extend_from_slice(&seq.to_le_bytes());
-    v.extend_from_slice(&[op as u8, role, 0, 0]);
+    v.extend_from_slice(&[op as u8, role]);
+    v.extend_from_slice(&azos_crypto::keyset::RECORD_FORMAT.to_le_bytes());
     v.extend_from_slice(&epoch.to_le_bytes());
     v.extend_from_slice(&prev);
     v.extend_from_slice(operand);
@@ -239,6 +240,22 @@ mod chain {
         assert!(!mirrors([&full, &[]], 0, 2).cut, "whole");
         assert!(mirrors([&add, &[]], 0, 2).cut, "the revoke was cut away");
         assert!(!mirrors([&add, &full], 0, 2).cut, "the other mirror is whole");
+    }
+
+    /// An enforced boot that finds the chain cut holds no key: the shorter chain's set, the embedded
+    /// keys here, would trust the key the cut-off record revoked. Unenforced, the replay's set stands.
+    /// **Canary:** `trust-canary-cut-keeps-set`.
+    #[test]
+    fn enforced_cut_leaves_no_key() {
+        use crate::trust::{in_force_after_load, refused_before_apply, InForce};
+        let add = record(A, 1, Op::Add, 0, &pk(B));
+        let cut = mirrors([&add, &[]], 0, 2);
+        let held = in_force_after_load(&cut, true);
+        assert!(matches!(held, InForce::Cut), "enforced: nothing in force");
+        assert!(held.keys(|| cut.replay.set).is_empty());
+        assert_eq!(refused_before_apply(&held, &cut), Some(azos_crypto::keyset::Refusal::Cut));
+        assert!(matches!(in_force_after_load(&cut, false), InForce::Set(_)), "unenforced: the replay's set");
+        assert!(matches!(in_force_after_load(&mirrors([&add, &[]], 0, 1), true), InForce::Set(_)), "not cut");
     }
 
     /// The boot's replay asks BOOTMETA to hold what the chain reaches. **Canary:** `trust-canary-load-floors`.

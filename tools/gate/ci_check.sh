@@ -14564,6 +14564,8 @@ host_job host_canary_row "keyset: key role canary" crypto-tests keyset-canary-ro
 # The genesis value binds the module key; a record of another layout is refused (crypto-tests keyset_tests).
 host_job host_canary_row "keyset: genesis module canary" crypto-tests keyset-canary-genesis-module genesis_binds_the_module_key
 host_job host_canary_row "keyset: record format canary" crypto-tests keyset-canary-format-ignored unknown_record_format_refused
+host_job host_canary_row "keyset: genesis held key canary" crypto-tests keyset-canary-genesis-raw genesis_uses_held_module_key
+host_job host_canary_row "keyset: enforced cut canary" ota-tests key-rotation,trust-canary-cut-keeps-set enforced_cut_leaves_no_key
 # BOOTMETA of another format is refused; the OTA header's proof slot: empty taken, malformed or
 # carrying a proof refused (ota-tests).
 host_job host_canary_row "ota: bootmeta format canary" ota-tests update-canary-bootmeta-format bootmeta_unknown_format_refused
@@ -22611,6 +22613,45 @@ CPU 5 lacks hwcap bits"
     par "x86_64: blk: idle disk is no stall (virtio-blk)" x86_blk_idle_row "x86_64: blk: idle disk is no stall (virtio-blk)" virtio
     par "x86_64: blk: idle disk is no stall (NVMe)" x86_blk_idle_row "x86_64: blk: idle disk is no stall (NVMe)" nvme
     par "x86_64: blk: idle disk is no stall (AHCI)" x86_blk_idle_row "x86_64: blk: idle disk is no stall (AHCI)" ahci
+    # The key set across boots on x86_64, as key_set_boot_row on the other two ISAs: a two-record
+    # chain replays and BOOTMETA remembers min_key_seq=2; the chain cut back to one record is
+    # refused at the next boot. Not enforced (no signed slot on this volume): the cut leaves the
+    # replay's set, and no record applies.
+    x86_key_set_boot_row() {
+        local label="x86_64: key set chain, cut chain refused" why=""
+        printf "  %-26s" "${label}..."
+        mkdir -p "$CI_LOG_DIR"
+        local work="$CI_LOG_DIR/keyset-x86_64" root="$REPO_ROOT/tools/keys/test_root_priv.bin"
+        local modkey="$REPO_ROOT/tools/keys/test_module_pub.bin"
+        rm -rf "$work"; mkdir -p "$work"
+        local kimg="$work/kernel" dimg="$work/disk.img" log1="$work/boot1.log" log2="$work/boot2.log"
+        PROD_PUBKEY_PATH="$OTAE2E_KEY" ROOT_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_root_pub.bin" MODULE_PUBKEY_PATH="$modkey" \
+            x86_kbuild "CONFIG_KEY_ROTATION=y" "$kimg" || { bad; echo "      x86_64 kernel with the key set did not build"; return; }
+        fresh_disk $AZOS_OUT/build/disk-x86_64.img && cp $AZOS_OUT/build/disk-x86_64.img "$dimg" \
+            || { bad; echo "      $AZOS_OUT/build/disk-x86_64.img did not build"; return; }
+        if ! python3 tools/sign/gen_test_key.py --dir "$work" --stem second >/dev/null 2>&1 \
+           || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 1 --anchor-key "$OTAE2E_KEY" --module-key "$modkey" --key "$work/second_pub.bin" --epoch 1 --out "$work/r1" >/dev/null 2>&1 \
+           || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 2 --prev-record "$work/r1" --key "$REPO_ROOT/tools/keys/test_root_pub.bin" --epoch 1 --out "$work/r2" >/dev/null 2>&1 \
+           || ! cat "$work/r1" "$work/r2" >"$work/KEYSET.A" \
+           || ! mcopy -o -i "$dimg" "$work/KEYSET.A" ::KEYSET.A 2>/dev/null; then
+            bad; echo "      could not make the record chain"; return
+        fi
+        par_ready
+        x86_qemu "$kimg" "$log1" 150 '\[KEYS\] update key set: [0-9]+ record|KERNEL PANIC' -smp 2 -nic none \
+            -drive "file=$dimg,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 || return
+        grep -aqF "[KEYS] update key set: 2 record(s) applied" "$log1" || why="the two-record chain was not replayed"
+        [ -z "$why" ] && [ "$(otae2e_field "$dimg" min_key_seq)" != 2 ] && why="BOOTMETA does not remember min_key_seq=2"
+        [ -z "$why" ] && { mcopy -o -i "$dimg" "$work/r1" ::KEYSET.A 2>/dev/null || why="could not cut the chain"; }
+        if [ -z "$why" ]; then
+            x86_qemu "$kimg" "$log2" 150 'shorter than BOOTMETA remembers|KERNEL PANIC' -smp 2 -nic none \
+                -drive "file=$dimg,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 || return
+            grep -aqF "[KEYS] update key set: 1 record(s) applied" "$log2" && grep -aqF "shorter than BOOTMETA remembers" "$log2" \
+                && ! grep -aqE 'KERNEL PANIC|\[X86-TRAP\]' "$log2" || why="the cut chain was not refused (log kept: $log2)"
+        fi
+        if [ -z "$why" ]; then ok; rm -rf "$work"; return; fi
+        bad; echo "      $why"
+    }
+    par "x86_64: key set chain, cut chain refused" x86_key_set_boot_row
     # Ring-3 port I/O (Kconfig X86_IOPORT_*, `ty::IOPORT`, DEVICE_IOPORT_ENABLE):
     # BUZZDRV.ELF opens PIT channel 2 (0x42-0x43) and the speaker gate (0x61)
     # through its topology grants and checks, silently, that channel 2 counts

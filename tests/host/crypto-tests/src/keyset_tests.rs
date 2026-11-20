@@ -290,7 +290,7 @@ fn a_record_that_is_not_one_is_refused_and_changes_nothing() {
         r
     };
     cases.push(("magic", mutate(&|r| r[0] = b'X'), Refusal::Format));
-    cases.push(("reserved", mutate(&|r| r[46] = 1), Refusal::Format));
+    cases.push(("format", mutate(&|r| r[46] = 2), Refusal::Format));
     cases.push(("role", mutate(&|r| r[45] = 2), Refusal::Format));
     cases.push(("op", mutate(&|r| r[44] = 9), Refusal::Format));
     cases.push(("algorithm", mutate(&|r| r[4] = 2), Refusal::Algorithm));
@@ -510,16 +510,29 @@ fn genesis_binds_the_module_key() {
     refused(&mut KeySet::<4>::anchor(&pk(A), &pk(R)), &first, Refusal::Prev);
 }
 
-/// A record of another layout (format bytes not [`RECORD_FORMAT`]) is refused before its length is
-/// read from it, signed and linked though it is. **Canary:** `keyset-canary-format-ignored`.
+/// A record of another layout (format bytes not [`RECORD_FORMAT`], zero too) is refused before its
+/// length is read from it, signed and linked though it is. **Canary:** `keyset-canary-format-ignored`.
 #[test]
 fn unknown_record_format_refused() {
-    let later = record_of_format(R, R, &prev_of(1), 1, Op::Add, 0, RECORD_FORMAT + 1, 1, &pk(B));
-    assert_eq!(wire_len(&later), Err(Refusal::Format));
     let mut s = set::<4>();
-    refused(&mut s, &later, Refusal::Format);
+    for format in [RECORD_FORMAT + 1, 0] {
+        let later = record_of_format(R, R, &prev_of(1), 1, Op::Add, 0, format, 1, &pk(B));
+        assert_eq!(wire_len(&later), Err(Refusal::Format), "format {format}");
+        refused(&mut s, &later, Refusal::Format);
+    }
     assert!(!trusts(&s, B));
     applied(&mut s, &add(A, 1, B, 1));
+}
+
+/// The genesis value hashes the module key the set holds: one with the update key's bytes, or one
+/// a set of a single entry has no room for, is none, as in a build that embeds none.
+/// **Canary:** `keyset-canary-genesis-raw`.
+#[test]
+fn genesis_uses_held_module_key() {
+    let none = *KeySet::<4>::anchor(&pk(A), &pk(R)).head();
+    assert_eq!(*KeySet::<4>::anchors(&pk(A), &pk(A), &pk(R)).head(), none, "the update key's bytes");
+    assert_eq!(*KeySet::<1>::anchors(&pk(A), &pk(M), &pk(R)).head(), *KeySet::<1>::anchor(&pk(A), &pk(R)).head(), "no room");
+    assert_ne!(*KeySet::<4>::anchors(&pk(A), &pk(M), &pk(R)).head(), none);
 }
 
 /// The record tool's first record for a device with a module key binds that key, as the device does.

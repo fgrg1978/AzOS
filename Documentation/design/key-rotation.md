@@ -66,7 +66,7 @@ A record is a signed change of the set. All integers are little endian.
 40   4  seq     previous record's + 1 (the first is 1)
 44   1  op      1 ADD, 2 ROTATE, 3 REVOKE, 4 RAISE
 45   1  role    0 update, 1 module
-46   2  format  0: this layout; any other value is refused (Format)
+46   2  format  1: this layout; any other value, 0 too, is refused (Format)
 48   4  epoch   ADD: the new key's epoch, at or above the floor
                 ROTATE, RAISE: the new floor, above the current one
                 REVOKE: zero

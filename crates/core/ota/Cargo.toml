@@ -25,6 +25,8 @@ trust-canary-off-applies = []
 # Canaries of tests/host/ota-tests trust_tests (the chain's persistence and floors).
 trust-canary-tail-append = []
 trust-canary-cut-chain = []
+# An enforced boot keeps the replay's set of a cut chain (`trust::in_force_after_load`).
+trust-canary-cut-keeps-set = []
 trust-canary-truncating-persist = []
 trust-canary-load-floors = []
 trust-canary-recovery-key = []

@@ -31,7 +31,7 @@
 //! 40   4  seq     previous + 1
 //! 44   1  op      1 ADD, 2 ROTATE, 3 REVOKE, 4 RAISE
 //! 45   1  role    0 update, 1 module
-//! 46   2  format  0: this layout; any other value is a later one, refused
+//! 46   2  format  1: this layout; any other value (0 too) is refused
 //! 48   4  epoch   ADD: the key's; ROTATE, RAISE: the role's new floor; REVOKE: 0
 //! 52  32  prev    hash of the previous record, or the genesis value
 //! 84   n  operand ADD, ROTATE: the public key; REVOKE: a key id; RAISE: none
@@ -50,9 +50,9 @@ pub const RECORD_FIXED_LEN: usize = 84;
 pub const RECORD_DOMAIN: [u8; 16] = *b"azos-kset-v1\0\0\0\0";
 /// Domain tag of the genesis value a first record binds.
 pub const GENESIS_DOMAIN: [u8; 16] = *b"azos-kset-gen-v1";
-/// The record layout this build reads (bytes 46..48). The domain tags are the format's major; a
-/// later layout takes another value here, so a device refuses it before it reads a length from it.
-pub const RECORD_FORMAT: u16 = 0;
+/// The record layout this build reads (bytes 46..48). Never 0, so a zeroed field is no layout; a
+/// later layout takes another value, so a device refuses it before it reads a length from it.
+pub const RECORD_FORMAT: u16 = 1;
 /// The longest record of the configured algorithm.
 pub const RECORD_MAX_LEN: usize = RECORD_FIXED_LEN + KEY_LEN + SIG_LEN;
 /// Entries a set may hold at most (Kconfig `KEY_SET_MAX` ranges up to it).
@@ -304,16 +304,19 @@ impl<const N: usize> KeySet<N> {
     }
 
     /// [`KeySet::anchor`] with the embedded module key beside it, at epoch 0. A module key that is
-    /// all zero, or the update key's bytes, is none: no key serves two roles. The genesis value
-    /// binds the three keys as embedded.
+    /// all zero, the update key's bytes, or one a set of a single entry has no room for is none: no
+    /// key serves two roles. The genesis value binds the module key the set holds (zero: none), so
+    /// two builds whose sets agree share it.
     pub fn anchors(update: &[u8; KEY_LEN], module: &[u8; KEY_LEN], root: &[u8; KEY_LEN]) -> Self {
+        let held = !TrustedKeys::is_empty(module) && !ct_eq(module, update) && N > 1;
+        let module = if held || cfg!(feature = "keyset-canary-genesis-raw") { module } else { &[0; KEY_LEN] };
         let mut s = Self::empty();
         s.root = *root;
         s.head = genesis(update, module, root);
         if !TrustedKeys::is_empty(update) {
             s.slots[0] = Some(Entry { key: *update, id: key_id(SigAlg::CONFIGURED.id(), update), epoch: 0, revoked: false, role: Role::Update });
         }
-        if !TrustedKeys::is_empty(module) && !ct_eq(module, update) && N > 1 {
+        if held {
             s.slots[1] = Some(Entry { key: *module, id: key_id(SigAlg::CONFIGURED.id(), module), epoch: 0, revoked: false, role: Role::Module });
         }
         s

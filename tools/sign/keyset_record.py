@@ -12,13 +12,17 @@ no key of the other.
     keyset_record.py rotate --root-priv P --seq N LINK --key PUB --epoch E --out F
     keyset_record.py revoke --root-priv P --seq N LINK --key PUB            --out F
     keyset_record.py raise  --root-priv P --seq N LINK --epoch E            --out F
+    keyset_record.py genesis --anchor-key PUB --module-key PUB|none --root-pub PUB
     keyset_record.py --self-test
 
 LINK says which record this one follows, whose hash it signs (`prev`): `--prev-record F`
 is the previous record's file; for the first record (`--seq 1`) `--anchor-key PUB` is the
 update public key the device embeds and `--module-key PUB` its module public key, or
 `--module-key none` for a device that embeds none (the record then binds the genesis
-value of the two keys and the root).
+value of the two keys and the root). Name `none` too for a module key the device's set
+holds no room for (KEY_SET_MAX 1) or one equal to the update key: the device hashes the
+module key its set holds. `genesis` prints the first eight bytes of the value, as the
+device's `[KEYS] ... genesis` boot line does.
 
 `--root-priv` is the raw seed of the ROOT key, the one the device embeds as its
 root public key (ROOT_PUBKEY_PATH, tools/keys/root_pub.bin): it signs records and
@@ -47,7 +51,7 @@ MAGIC = b"KSET"
 FIXED_LEN = 84
 DOMAIN = b"azos-kset-v1\0\0\0\0"
 GENESIS_DOMAIN = b"azos-kset-gen-v1"
-FORMAT = 0
+FORMAT = 1
 NO_KEY = bytes(32)
 OPS = {"add": 1, "rotate": 2, "revoke": 3, "raise": 4}
 ROLES = {"update": 0, "module": 1}
@@ -112,9 +116,29 @@ def self_test() -> int:
     return 0
 
 
+def _module(path: str, anchor: bytes) -> bytes:
+    module = NO_KEY if path == "none" else _read_pub(path)
+    if module == anchor:
+        sys.exit("error: the module key has the update key's bytes; the device holds none: name 'none'")
+    return module
+
+
+def print_genesis(argv: list) -> int:
+    p = argparse.ArgumentParser(prog="keyset_record.py genesis")
+    p.add_argument("--anchor-key", required=True)
+    p.add_argument("--module-key", required=True, help="a file, or 'none'")
+    p.add_argument("--root-pub", required=True)
+    a = p.parse_args(argv)
+    anchor = _read_pub(a.anchor_key)
+    print(genesis(1, anchor, _module(a.module_key, anchor), _read_pub(a.root_pub)).hex()[:16])
+    return 0
+
+
 def main() -> int:
     if sys.argv[1:] == ["--self-test"]:
         return self_test()
+    if sys.argv[1:2] == ["genesis"]:
+        return print_genesis(sys.argv[2:])
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("op", choices=sorted(OPS))
     p.add_argument("--root-priv", required=True, help="raw seed of the root key")
@@ -136,8 +160,8 @@ def main() -> int:
     if a.seq == 1:
         if not a.anchor_key or not a.module_key or a.prev_record:
             p.error("the first record (--seq 1) needs --anchor-key, --module-key (a file or 'none') and no --prev-record")
-        module = NO_KEY if a.module_key == "none" else _read_pub(a.module_key)
-        prev = genesis(alg_id, _read_pub(a.anchor_key), module, signer.public)
+        anchor = _read_pub(a.anchor_key)
+        prev = genesis(alg_id, anchor, _module(a.module_key, anchor), signer.public)
     else:
         if not a.prev_record or a.anchor_key or a.module_key:
             p.error("a later record needs --prev-record (the file of record seq-1) and no --anchor-key or --module-key")

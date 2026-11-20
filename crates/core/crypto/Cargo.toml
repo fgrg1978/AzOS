@@ -56,6 +56,8 @@ keyset-canary-prev-ignored = []
 keyset-canary-role-ignored = []
 # the genesis value leaves the embedded module key out
 keyset-canary-genesis-module = []
+# the genesis value hashes a module key the set does not hold (the update key's bytes, no room)
+keyset-canary-genesis-raw = []
 # a record of another layout (format bytes 46..48 not 0) is read as this one
 keyset-canary-format-ignored = []
 

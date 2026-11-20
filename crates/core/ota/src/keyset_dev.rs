@@ -88,10 +88,15 @@ pub struct KeySetStatus {
     pub seq: u32,
     /// The chain is shorter than BOOTMETA remembers: no record is applied until it is restored.
     pub cut: bool,
+    /// The first eight bytes of the genesis value, big endian: what the first record must link to
+    /// (`keyset_record.py genesis` prints the same for the keys a signer names).
+    pub genesis8: u64,
 }
 
 fn status_of(set: &Set, applied: u32, stopped: Option<(usize, Refusal)>, cut: bool) -> KeySetStatus {
-    KeySetStatus { applied, stopped, floor: set.floor(), verifying: set.verifying(), seq: set.seq(), cut }
+    let g = *anchor().head();
+    let genesis8 = u64::from_be_bytes([g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7]]);
+    KeySetStatus { applied, stopped, floor: set.floor(), verifying: set.verifying(), seq: set.seq(), cut, genesis8 }
 }
 
 /// Both mirrors replayed against BOOTMETA's floors and the recovery slot's rule; `with` gets the replay and the rule.
@@ -127,14 +132,15 @@ pub fn key_set_load(each: &mut dyn FnMut(&Judged)) -> KeySetStatus {
     };
     let lens = [read_file(CHAIN_PATHS[0], &mut chain[0]), read_file(CHAIN_PATHS[1], &mut chain[1])];
     let m = replay_both(&chain, lens, |o| each(o), |m, _| m);
-    *SET.lock() = InForce::Set(m.replay.set);
+    let held = trust::in_force_after_load(&m, crate::secure_boot::secure_boot_enforced_at_compile_time());
+    *SET.lock() = held;
     if m.cut {
         each(&Judged::plain(Outcome { op: 0, seq: m.replay.set.seq(), key8: 0, floor: m.replay.set.floor(), result: Err(Refusal::Cut) }));
     } else {
         let (epoch, seq) = trust::floors_to_hold(&m.replay.set);
         crate::slots::ota_raise_key_floors(epoch, m.replay.set.floor_of(Role::Module), seq);
     }
-    status_of(&m.replay.set, m.replay.applied, m.replay.stopped, m.cut)
+    status_of(&held.keys(anchor), m.replay.applied, m.replay.stopped, m.cut)
 }
 
 /// The set in force, as [`key_set_load`] reports it.
