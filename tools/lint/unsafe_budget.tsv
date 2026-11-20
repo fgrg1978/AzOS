@@ -67,7 +67,7 @@ crates/core/records	12	1	1	0	0	100
 crates/core/recovery	5	0	0	0	0	55
 crates/core/rings	48	15	10	0	0	94
 crates/core/safety-list	0	0	0	0	1	0
-crates/core/sched	411	151	15	3	0	69
+crates/core/sched	412	151	15	3	0	69
 crates/core/sched-core	0	0	0	0	1	0
 crates/core/seclog	0	0	0	0	1	0
 crates/core/stdrt	49	1	5	0	0	-

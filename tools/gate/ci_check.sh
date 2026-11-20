@@ -17147,6 +17147,13 @@ host_job host_canary_row "elf: mid-page copy canary (host)" sched-wake-tests elf
 # its file bytes.
 host_job host_canary_row "elf: fill without memory canary (host)" sched-wake-tests elf-fill-canary \
     a_segment_without_memory_receives_no_file_bytes
+# The relocation contract (`elf_bounds::check_native_layout`, `check_relocs`):
+# `elf-et-exec-canary` loads a native image linked for one address,
+# `elf-reloc-type-canary` takes a relocation of any type.
+host_job host_canary_row "elf: native ET_EXEC canary (host)" sched-wake-tests elf-et-exec-canary \
+    native_image_must_be_pie
+host_job host_canary_row "elf: relocation type canary (host)" sched-wake-tests elf-reloc-type-canary \
+    absolute_relocation_is_refused
 # The ABI note (`elf_bounds::abi_served`): an image built before the ABI froze
 # (note type 1) is refused by name. `abi-pre-v1-loaded-canary` reads its note
 # as one of this ABI's.
