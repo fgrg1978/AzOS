@@ -209,9 +209,23 @@ impl Ring {
         if azos_abi::version::check(h, IO_RING_MAJOR, IO_RING_MIN_MINOR, IO_RING_MIN_SIZE).is_err() {
             return Err(RingError::Abi);
         }
-        // SAFETY: the header says the layout holds `GEOMETRY`, 8-aligned in the
-        // page; the kernel wrote it before the header the load above acquired.
-        let geo = unsafe { core::ptr::read_volatile((va + GEOMETRY) as *const Geometry) };
+        // The header says the layout holds `GEOMETRY`; the kernel wrote it
+        // before the header the load above acquired.
+        let w = |i: u32| ring.word(GEOMETRY as u32 + 4 * i).load(Ordering::Relaxed);
+        let geo = Geometry {
+            sq_head_off: w(0),
+            sq_tail_off: w(1),
+            sq_off: w(2),
+            sq_entries: w(3),
+            cq_head_off: w(4),
+            cq_tail_off: w(5),
+            cq_off: w(6),
+            cq_entries: w(7),
+            data_off: w(8),
+            data_len: w(9),
+            map_len: w(10),
+            reserved: w(11),
+        };
         let geo = if cfg!(feature = "ring-geometry-constant-canary") { Geometry::of_constants(4096) } else { geo };
         if !geo.fits() {
             return Err(RingError::Abi);

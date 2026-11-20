@@ -899,7 +899,7 @@ fn create_core(owner_task: usize) -> Option<(u32, usize)> {
                     (*ring).cq_head.store(0, Ordering::Relaxed);
                     (*ring).cq_tail.store(0, Ordering::Relaxed);
                     (*ring).sq_flags.store(0, Ordering::Relaxed);
-                    core::ptr::write_volatile(core::ptr::addr_of_mut!((*ring).geometry), RING_GEOMETRY);
+                    (*ring).geometry = RING_GEOMETRY;
                     (*ring).header.store(azos_abi::io_ring::IO_RING_VERSION.to_word(), Ordering::Release);
                 }
                 return Some((LAYOUT.pack(i as u32, gen), phys));
