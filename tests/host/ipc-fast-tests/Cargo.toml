@@ -51,3 +51,7 @@ version-size-unchecked-canary = []
 msg-write-back-whole-canary = []
 # Pulled in by #[path] from crates/core/abi/src/version.rs.
 version-newer-served-canary = []
+# Pulled in by #[path] from crates/core/abi/src/cap.rs.
+accel-kind-live-canary = []
+# Pulled in by #[path] from crates/core/abi/src/ipc_msg.rs.
+label-remote-unknown-canary = []

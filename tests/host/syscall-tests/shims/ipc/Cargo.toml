@@ -177,6 +177,8 @@ ioring-sqe-params-unchecked-canary = []
 cap-close-no-gen-canary = []
 # Pulled in by #[path] from crates/core/ipc/src/io_ring.rs.
 ioring-unknown-op-invalid-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap.rs.
+confirm-evaluated-canary = []
 
 [dependencies]
 azos_common = { path = "../../../../../crates/core/common" }

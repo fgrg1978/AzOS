@@ -11,7 +11,7 @@
 use super::harness::serial;
 use crate::ipc_deadline::check;
 use azos_abi::error::Status;
-use azos_abi::ipc_msg::{MsgDesc, LABEL_AGENT, LABEL_KNOWN, LABEL_SERVICE, LABEL_SYSTEM, LABEL_USER, MSG_VERSION};
+use azos_abi::ipc_msg::{MsgDesc, LABEL_AGENT, LABEL_KNOWN, LABEL_REMOTE, LABEL_SERVICE, LABEL_SYSTEM, LABEL_USER, MSG_VERSION};
 
 const NOW: u64 = 2_000_000;
 
@@ -30,7 +30,7 @@ fn a_label_of_known_kinds_is_not_refused() {
     for label in 0..=LABEL_KNOWN {
         assert_eq!(check(&labelled(label), NOW, 0xB4_1001), Ok(()), "label {label:#b}");
     }
-    assert_eq!(LABEL_KNOWN, LABEL_SYSTEM | LABEL_SERVICE | LABEL_USER | LABEL_AGENT);
+    assert_eq!(LABEL_KNOWN, LABEL_SYSTEM | LABEL_SERVICE | LABEL_USER | LABEL_AGENT | LABEL_REMOTE);
 }
 
 /// A bit that is not a kind is reserved and refused with `Invalid`, and it is
@@ -40,7 +40,7 @@ fn a_label_of_known_kinds_is_not_refused() {
 fn a_reserved_label_bit_is_refused_as_malformed() {
     let _g = serial();
     let before = azos_decision::total();
-    for bit in 4..32 {
+    for bit in 5..32 {
         assert_eq!(
             check(&labelled(LABEL_AGENT | 1 << bit), NOW, 0xB4_1002),
             Err(Status::Invalid.to_syscall_ret()),

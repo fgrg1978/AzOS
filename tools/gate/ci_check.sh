@@ -15567,6 +15567,11 @@ host_job host_canary_row "ipc: resolve cache in a revocation canary" ipc-tests r
 # stamped-move-canary: a capability whose badge the kernel stamped moves by message.
 host_job host_canary_row "cap: stamped badge move canary" cap-tests stamped-move-canary \
     a_stamped_badge_is_not_moved_by_a_message
+# label-remote-unknown-canary / accel-kind-live-canary: the remote label bit and the accelerator kind tag.
+host_job host_canary_row "abi: remote label bit canary" abi-tests label-remote-unknown-canary the_remote_label_is_known
+host_job host_canary_row "abi: accelerator kind tag canary" abi-tests accel-kind-live-canary reserved_kind_tags_are_distinct
+# confirm-evaluated-canary: the resolve passes a CONFIRM caveat nothing evaluates.
+host_job host_canary_row "cap: confirm caveat unevaluated canary" cap-tests confirm-evaluated-canary a_reserved_kind_is_carried_but_never_discharged
 # fork-revoke-canary: a fork copy made across a revoke of its ancestor is kept
 # live (the personality's grant_like does not look at the parent again).
 host_job host_canary_row "cap: fork copy across a revoke canary" cap-tests fork-revoke-canary \
