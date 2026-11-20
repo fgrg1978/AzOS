@@ -77,6 +77,8 @@ ipc-send-badge-canary = []
 # Gate canary: an op the handle's kind does not have answers `Invalid`, not
 # `Unsupported`.
 invoke-unknown-op-invalid-canary = []
+# Gate canary: the reserved debug class is served (answers 0).
+debug-class-live-canary = []
 # Gate canaries of the v1 rule that an unknown value is `Unsupported`: an
 # unassigned syscall number answers -1, an unknown `SYS_CAP_INFO` query and an
 # unknown futex operation `Invalid`.

@@ -379,3 +379,22 @@ fn a_retired_op_is_unsupported() {
         );
     }
 }
+
+/// Every op of the reserved debug class answers `Unsupported` on the caller's
+/// own domain, the numbers past the six named ones included.
+///
+/// **Canary.** `debug-class-live-canary` serves the class: the call answers 0.
+#[test]
+fn debug_ops_are_refused() {
+    let _g = serial();
+    let named = azos_abi::invoke::reserved_op::DEBUG_OPS;
+    let all = named.iter().copied().chain((7..=255u8).map(|n| op(CapKind::Domain, azos_abi::invoke::reserved_op::CLASS_DEBUG, n)));
+    for o in all {
+        let mut out = SyscallOut::new();
+        assert_eq!(
+            sys_invoke(SELF, INVOKE_REGS | o as u64, 0, 0, 0, 0, &mut out),
+            Status::Unsupported.to_syscall_ret(),
+            "debug op {o:#06x}"
+        );
+    }
+}
