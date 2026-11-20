@@ -7221,6 +7221,10 @@ mod topo_rows_c;
 #[cfg(test)]
 mod format_version;
 
+// The reserved CAPS.TOML keys, the effect-raise rule and the lx USB region.
+#[cfg(test)]
+mod reserved_keys;
+
 // SUBTREE-POLICY: the shell's `[policy.shjobs]` row in the built-in topology.
 #[cfg(test)]
 mod subtree_policy;

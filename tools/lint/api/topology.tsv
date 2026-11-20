@@ -420,12 +420,14 @@ neverallow::struct Permit	struct Permit
 neverallow::struct Rule	struct Rule @opaque
 parser::const CAPS_FORMAT_MAX	const CAPS_FORMAT_MAX: u8 = 1
 parser::const CAPS_FORMAT_MINOR	const CAPS_FORMAT_MINOR: u16 = 0
+parser::const EFFECT_RAISE_KEY	const EFFECT_RAISE_KEY: &str = "raise_effect"
 parser::const OPT_PREFIX	const OPT_PREFIX: &[u8] = b"opt_"
 parser::const SURFACE	const SURFACE: &str = "topology"
 parser::const VERSION_OF	const VERSION_OF: Version = Version::new(CAPS_FORMAT_MAX as u16, CAPS_FORMAT_MINOR)
 parser::enum ParseError	enum ParseError
 parser::enum ParseError/Admission(AdmissionError)	
 parser::enum ParseError/BadValue	
+parser::enum ParseError/EffectLowered	
 parser::enum ParseError/FormatTooNew(FormatError)	
 parser::enum ParseError/LeaseKeysOff	
 parser::enum ParseError/MissingEquals	
@@ -433,6 +435,7 @@ parser::enum ParseError/MissingField
 parser::enum ParseError/MotorWriteConflict	
 parser::enum ParseError/NameTooLong	
 parser::enum ParseError/OptNotScalar	
+parser::enum ParseError/Reserved	
 parser::enum ParseError/TooManyCapsPerTask	
 parser::enum ParseError/TooManyEnergyEntries	
 parser::enum ParseError/TooManyInlineFields	
@@ -456,6 +459,8 @@ parser::field MotorWriteConflict.motor_id	u32
 parser::field MotorWriteConflict.second_task	usize
 parser::fn ParseError::code	const fn code(&self) -> u32
 parser::fn cap_kind_word	fn cap_kind_word(kind: CapKind) -> Option<&'static str>
+parser::fn check_effect_raise	const fn check_effect_raise(declared: u8, row: u8) -> Result<(), ParseError>
+parser::fn effect_class_word	const fn effect_class_word(word: &[u8]) -> Option<u8>
 parser::fn flight_without_drivetrain	fn flight_without_drivetrain(topology: &Topology<'_>) -> Option<usize>
 parser::fn motor_write_conflict	fn motor_write_conflict(topology: &Topology<'_>) -> Option<MotorWriteConflict>
 parser::fn parse_binding	fn parse_binding(input: &[u8]) -> Result<Binding, ParseError>
