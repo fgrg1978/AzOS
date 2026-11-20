@@ -3,8 +3,8 @@
 //! `azos_sim`: the host dry boot of a topology (`make sim`).
 //!
 //! ```text
-//!   azos_sim [--cpus <N>] [--check-log <boot log>] builtin
-//!   azos_sim [--cpus <N>] [--check-log <boot log>] <dir holding CAPS.TOM and SCHED.TOM>
+//!   azos_sim [--cpus <N>] [--isa riscv64|aarch64|x86_64] [--check-log <boot log>] builtin
+//!   azos_sim [--cpus <N>] [--isa riscv64|aarch64|x86_64] [--check-log <boot log>] <dir holding CAPS.TOM and SCHED.TOM>
 //! ```
 //!
 //! `builtin` is `azos_topology::fill_default_minimal`, the topology a kernel
@@ -26,7 +26,7 @@ use azos_topology::Topology;
 
 fn usage(why: &str) -> ! {
     eprintln!("azos_sim: {why}");
-    eprintln!("usage: azos_sim [--cpus <N>] [--check-log <boot log>] <builtin | dir with CAPS.TOM and SCHED.TOM>");
+    eprintln!("usage: azos_sim [--cpus <N>] [--isa riscv64|aarch64|x86_64] [--check-log <boot log>] <builtin | dir with CAPS.TOM and SCHED.TOM>");
     exit(2);
 }
 
@@ -34,6 +34,7 @@ fn main() {
     let mut cpus = None;
     let mut topology = None;
     let mut check_log = None;
+    let mut isa = azos_sim::Isa::Riscv64;
     let mut a = std::env::args().skip(1);
     while let Some(arg) = a.next() {
         match arg.as_str() {
@@ -43,6 +44,10 @@ fn main() {
                     Ok(n) if (1..=azos_topology::deadline::MAX_ADMISSION_CPUS).contains(&n) => cpus = Some(n),
                     _ => usage("--cpus takes 1..=32"),
                 }
+            }
+            "--isa" => {
+                let v = a.next().unwrap_or_else(|| usage("--isa needs a value"));
+                isa = azos_sim::Isa::parse(&v).unwrap_or_else(|| usage("--isa takes riscv64, aarch64 or x86_64"));
             }
             "--check-log" => check_log = Some(a.next().unwrap_or_else(|| usage("--check-log needs a file"))),
             _ if topology.is_none() => topology = Some(arg),
@@ -72,11 +77,11 @@ fn main() {
         .stack_size(512 << 20)
         .spawn(move || {
             let d = match &files {
-                Some((caps, sched)) => azos_sim::dry_boot_files(caps, sched, cpus),
+                Some((caps, sched)) => azos_sim::dry_boot_files_on(caps, sched, cpus, isa),
                 None => {
                     let mut t = Box::new(Topology::empty());
                     azos_topology::fill_default_minimal(&mut t);
-                    azos_sim::dry_boot(&t, cpus)
+                    azos_sim::dry_boot_on(&t, cpus, isa)
                 }
             };
             let mut out = String::new();
