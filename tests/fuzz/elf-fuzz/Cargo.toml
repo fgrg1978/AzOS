@@ -22,7 +22,7 @@ abi-pre-v1-loaded-canary = []
 elf-entry-align-canary = []
 elf-page-copy-canary = []
 elf-fill-canary = []
-elf-et-exec-canary = []
+elf-etype-canary = []
 elf-reloc-type-canary = []
 
 [[bin]]

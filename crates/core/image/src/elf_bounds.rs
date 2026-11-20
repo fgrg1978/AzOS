@@ -766,16 +766,20 @@ pub fn fill_runs(
 
 // ── The relocation contract ──────────────────────────────────────────────────
 //
-// A native image (one with the ABI note) is a static position-independent
-// executable whose only dynamic relocations are its machine's `R_*_RELATIVE`,
-// each against a word of a writable segment, so it runs at any base: the
-// loader may place it elsewhere and the image's startup adds the displacement
-// to each such word. Nothing relocates today: lld applies these relocations
+// A native image (one with the ABI note) is one of two classes. `ET_DYN`: a
+// static position-independent executable whose only dynamic relocations are
+// its machine's `R_*_RELATIVE`, each against a word of a writable segment, so
+// it runs at any base: the loader may place it elsewhere and the image's
+// startup adds the displacement to each such word. `ET_EXEC`: a fixed-address
+// image, loaded where it is linked (its segments inside the user range, as the
+// walk checks for every image), never relocated, and it cannot use a system
+// image. Neither asks for a dynamic linker. Nothing relocates today: lld applies these relocations
 // for the link address (`--apply-dynamic-relocs`, sdk/targets) and the loader
 // maps the image there. tools/lint/elf_relocs.py holds every built image to
 // the same rules.
 
-/// `e_type` of a position-independent image.
+/// `e_type` of a fixed-address image and of a position-independent one.
+pub const ET_EXEC: u16 = 2;
 pub const ET_DYN: u16 = 3;
 /// `p_type` of the dynamic table, and of a request for a dynamic linker.
 pub const PT_DYNAMIC: u32 = 2;
@@ -818,8 +822,8 @@ pub const fn relative_type(machine: u16) -> u32 {
 /// Why a native image breaks the relocation contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelocReject {
-    /// Its `e_type` is not `ET_DYN`: it is linked for one address.
-    NotPie(u16),
+    /// Its `e_type` is neither `ET_DYN` nor `ET_EXEC`.
+    ElfType(u16),
     /// It asks for a dynamic linker (`PT_INTERP`); there is none.
     Interp,
     /// Its dynamic table names another kind of relocation or a library
@@ -836,7 +840,7 @@ pub enum RelocReject {
 impl core::fmt::Display for RelocReject {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            RelocReject::NotPie(t) => write!(f, "not position independent (e_type {t})"),
+            RelocReject::ElfType(t) => write!(f, "e_type {t} is not an executable"),
             RelocReject::Interp => write!(f, "it asks for a dynamic linker"),
             RelocReject::Form(tag) => write!(f, "dynamic tag {tag} is not a relative relocation"),
             RelocReject::Type(t) => write!(f, "relocation type {t} is not the relative one"),
@@ -853,14 +857,14 @@ fn ph_at(elf: &[u8], hdr: ElfHeader, i: usize) -> Option<usize> {
 }
 
 /// The header half of the contract, for an image [`WalkEnd::native`] says
-/// is native: `ET_DYN` and no `PT_INTERP`. A foreign image is not held to it.
-/// Canary `elf-et-exec-canary`: an image linked for one address passes.
+/// is native: `ET_DYN` or `ET_EXEC`, and no `PT_INTERP`. A foreign image is
+/// not held to it. Canary `elf-etype-canary`: any `e_type` passes.
 pub fn check_native_layout(elf: &[u8], hdr: ElfHeader, native: bool) -> Result<(), RelocReject> {
     if !native {
         return Ok(());
     }
-    if hdr.e_type != ET_DYN && !cfg!(feature = "elf-et-exec-canary") {
-        return Err(RelocReject::NotPie(hdr.e_type));
+    if !matches!(hdr.e_type, ET_DYN | ET_EXEC) && !cfg!(feature = "elf-etype-canary") {
+        return Err(RelocReject::ElfType(hdr.e_type));
     }
     for i in 0..hdr.phnum {
         let ph = ph_at(elf, hdr, i).ok_or(RelocReject::Table)?;
@@ -894,21 +898,22 @@ fn in_file_backed(elf: &[u8], hdr: ElfHeader, va: usize, len: usize) -> bool {
     })
 }
 
-/// The relocation half of the contract: every dynamic relocation of the image
-/// whose headers are `elf` is `machine`'s `R_*_RELATIVE` against a word of a
-/// writable segment, and the dynamic table names no other kind. `read(va,
-/// buf)` fills `buf` with the image's bytes at `va` as loaded, `false` when
-/// they are not all there ([`read_loaded`] for a whole file). Off (`refuse`,
-/// Kconfig `ELF_REFUSE_NON_RELATIVE`), nothing is read. The number of
-/// relocations on success. Canary `elf-reloc-type-canary`: any type passes.
+/// The relocation half of the contract, for a native (`native`) `ET_DYN`
+/// image: every dynamic relocation of the image whose headers are `elf` is
+/// `machine`'s `R_*_RELATIVE` against a word of a writable segment, and the
+/// dynamic table names no other kind. `read(va, buf)` fills `buf` with the
+/// image's bytes at `va` as loaded, `false` when they are not all there
+/// ([`read_loaded`] for a whole file). A foreign or fixed-address image is
+/// never relocated, so nothing of it is read. The number of relocations on
+/// success. Canary `elf-reloc-type-canary`: any type passes.
 pub fn check_relocs(
     elf: &[u8],
     hdr: ElfHeader,
     machine: u16,
-    refuse: bool,
+    native: bool,
     read: &mut dyn FnMut(usize, &mut [u8]) -> bool,
 ) -> Result<usize, RelocReject> {
-    if !refuse {
+    if !native || hdr.e_type != ET_DYN {
         return Ok(0);
     }
     let dynamic = (0..hdr.phnum)

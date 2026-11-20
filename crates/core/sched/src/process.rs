@@ -714,9 +714,6 @@ pub fn fill_elf_segments(
         }
         off += n;
     }
-    if !azos_limits::ELF_REFUSE_NON_RELATIVE {
-        return true;
-    }
     let mut walk = elf_bounds::SegWalk::new(hdr, file_len, header, image_params());
     if (&mut walk).any(|s| s.is_err()) {
         return false;
@@ -1112,8 +1109,7 @@ fn load_elf_into(
     let (stack_req, native) = (end.stack_req, end.native);
     let relocatable = elf_bounds::check_native_layout(elf, hdr, native).and_then(|()| {
         // A streamed image's relocations are read once it is filled (`fill_elf_segments`).
-        let refuse = copy && native && azos_limits::ELF_REFUSE_NON_RELATIVE;
-        elf_bounds::check_relocs(elf, hdr, EXPECTED_MACHINE, refuse, &mut |va, out| elf_bounds::read_loaded(elf, hdr, va, out))
+        elf_bounds::check_relocs(elf, hdr, EXPECTED_MACHINE, copy && native, &mut |va, out| elf_bounds::read_loaded(elf, hdr, va, out))
     });
     if let Err(r) = relocatable {
         azos_records::kwarn!("[EXEC] image REFUSED: {} (a native image may be relocated)", r);
