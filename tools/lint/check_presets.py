@@ -433,6 +433,11 @@ def main() -> int:
                           if kconf.syms["HWBUS_AUTOBIND_" + m].str_value == "y"]
                     if on != [want_bus]:
                         bad.append(f"HWBUS_AUTOBIND is {on}, the decision is {want_bus}")
+                # The posture table: SYSCALL_VDSO_ONLY on Hardened and above, off on General.
+                strict = any(kconf.syms[m].str_value == "y" for m in
+                             ("SECURITY_HARDENED", "SECURITY_SEPARATION_STATIC", "SECURITY_CONFIDENTIAL"))
+                if kconf.syms["SYSCALL_VDSO_ONLY"].str_value != ("y" if strict else "n"):
+                    bad.append(f"SYSCALL_VDSO_ONLY is {kconf.syms['SYSCALL_VDSO_ONLY'].str_value} under this posture")
                 want_use = "USE_" + preset.removeprefix("PRESET_")
                 has_use = want_use in kconf.syms and bool(kconf.syms[want_use].nodes)
                 if has_use and kconf.syms[want_use].str_value != "y":
