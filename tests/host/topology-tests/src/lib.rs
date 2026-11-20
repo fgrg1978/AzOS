@@ -5354,6 +5354,7 @@ mod launch_cap_tests {
         use azos_topology::builder::{scratch_of, SCRATCH_ROOT, TASK_COMPMGR_IMAGE};
         let fs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/core/libsys/src/fs.rs")).unwrap();
         assert!(fs.contains(&format!("pub const SEEDED_TREES: u32 = {};", crate::file_cap::MAX_TREES)));
+        assert_eq!(SCRATCH_ROOT, crate::file_cap::SCRATCH_ROOT, "the kernel guards the tree the scratch is in");
         let topo = default_minimal();
         if azos_limits::SHARED_TMP {
             assert!(topo.tasks().iter().all(|r| scratch_of(&topo, r).is_none()));

@@ -33,6 +33,7 @@ irq-inline-unrecorded-canary = ["azos_topology/irq-inline-unrecorded-canary"]
 # Declared for the pulled file_cap.rs (`trees_covering_for_write`); its canary runs in syscall-tests.
 reserved-subtree-canary = []
 minted-pkg-write-canary = []
+scratch-reach-canary = []
 minted-tree-never-freed-canary = []
 minted-exit-kept-canary = []
 stale-mask-canary = []

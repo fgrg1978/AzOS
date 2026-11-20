@@ -15650,6 +15650,7 @@ host_job subdir_host_canary_row "fs: minted tree never freed canary" y minted-tr
 host_job subdir_host_canary_row "fs: minted tree kept at exit canary" y minted-exit-kept-canary exit_frees_minted_trees
 host_job subdir_host_canary_row "fs: stale covering mask canary" y stale-mask-canary stale_mask_is_rechecked
 host_job subdir_host_canary_row "fs: directory lent to any row canary" y lend-without-row-optin-canary lent_only_to_declaring_row
+host_job subdir_host_canary_row "fs: root reaches another scratch canary" y scratch-reach-canary root_misses_other_scratch
 host_job host_canary_row "topology: receives_dir skipped canary" topology-tests receives-dir-skipped-canary receives_dir_is_per_row
 host_job host_canary_row "topology: scratch shared canary" topology-tests shared-scratch-canary scratch_is_private_per_row
 # The scratch rows with Kconfig SHARED_TMP on and off: private /tmp/<IMAGE> per row, or /tmp shared.

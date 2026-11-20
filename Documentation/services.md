@@ -54,9 +54,11 @@ off, the default but on `HWCLASS_EMBEDDED` and without `USERSPACE_COMPMGR`); the
 component manager makes it at start and empties it before it starts the row. With
 `SHARED_TMP` the same rows hold `/tmp` read-write, one shared tree (as the gate's
 autorun test row always does: the kernel's loader starts it from volumes without a
-component manager). A row with
-`ROOT_RO` reads another row's scratch and cannot change it; a row without it cannot
-open it.
+component manager). No row opens
+another row's scratch: the kernel refuses a path beneath `/tmp/<IMAGE>` reached through
+a wider directory (`ROOT_RO` included) unless the caller holds a tree at or beneath
+`/tmp` that covers it (its own scratch, or the manager's `/tmp`;
+`azos_caps::file_cap::scratch_guarded`).
 
 ## Summary
 

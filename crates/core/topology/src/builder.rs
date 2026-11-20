@@ -2855,8 +2855,9 @@ const LXHELLO_CAPS: &[CapSpec] = &[LXHELLO_SCRATCH, ROOT_RO, LXHELLO_LAUNCH, Cap
 /// covering the file. Only a row that opens the paths a user types or a POSIX
 /// program names holds it, and its row says so; every other row holds the one
 /// directory it reads (its own, `libsys::fs::own_dir`) and nothing above it.
-/// It still reads beneath [`SCRATCH_ROOT`]: another row's scratch is private
-/// to writes, and to the rows without this grant.
+/// It does not reach another row's scratch beneath [`SCRATCH_ROOT`]: the
+/// kernel opens a path there only for a task holding a tree that covers it
+/// at or beneath [`SCRATCH_ROOT`] (`azos_caps::file_cap::scratch_guarded`).
 const ROOT_RO: CapSpec = CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::READ,

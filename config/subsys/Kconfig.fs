@@ -206,10 +206,12 @@ config SHARED_TMP
       granted it. The component manager alone holds /tmp read-write: it
       makes every row's directory at start and empties a row's before it
       starts that row; a row another task starts (the shell's tools) finds
-      its directory as the boot left it. A row without the read-only root
-      directory cannot open another row's scratch at all; a row with it
-      (the shell, the file tools) reads it but cannot change it. Paths
-      move: a file the shell writes is /tmp/SH/x, not /tmp/x.
+      its directory as the boot left it. No row opens another row's
+      scratch: the kernel refuses a path beneath /tmp/<IMAGE> reached
+      through a wider directory (the read-only root included) unless the
+      caller holds a tree at or beneath /tmp covering it
+      (crates/core/caps/src/file_cap.rs, `scratch_guarded`). Paths move: a
+      file the shell writes is /tmp/SH/x, not /tmp/x.
 
       y: every such row holds /tmp read-write, as one shared tree. On by
       default on HWCLASS_EMBEDDED (16-64 MiB boards, where the console shell
