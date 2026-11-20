@@ -11903,8 +11903,8 @@ a64_kbuild "qemu" >/dev/null
 # so a panic inside the filesystem used to leave no record. The panic handler
 # now also writes the entry, lock-free, into a reserved RAM region at the top
 # of RAM (kernel/src/pstore.rs, Kconfig PSTORE_SIZE_KB, default 4 on QEMU);
-# after /fat mounts, the next boot checks its CRC-32, appends it to CRASH.LOG
-# and clears it. `pstore-smoke` panics with the VFS `FS` lock held on a boot
+# after /fat mounts and the flight recorder is armed, the next boot checks its
+# CRC-32, appends it to CRASH.LOG and clears it. `pstore-smoke` panics with the VFS `FS` lock held on a boot
 # that found no record and sets a 200 ms panic reboot delay, so ONE QEMU
 # process (no -no-reboot) runs boot 1, the guest-initiated reset (SBI SRST /
 # PSCI SYSTEM_RESET) and boot 2. QEMU 11 keeps guest RAM across that reset
@@ -11918,7 +11918,8 @@ a64_kbuild "qemu" >/dev/null
 #             boot 2 must print `record REJECTED ... checksum`, copy none of
 #             the text, and note the discarded record in CRASH.LOG.
 # Both: exactly one panic banner over both boots, boot 1 skipped its own
-# CRASH.LOG write (`FS lock busy`), two `[PSTORE] region reserved` lines.
+# CRASH.LOG write (`FS lock busy`), two `[PSTORE] region reserved` lines, and
+# each boot read the region after `[LOG] flight recorder armed`.
 pstore_row() { # pstore_row <isa: rv|arm> <mode: valid|corrupt>
     local isa="$1" mode="$2"
     local label="pstore: ${mode} record (${isa})"
@@ -11994,6 +11995,17 @@ pstore_row() { # pstore_row <isa: rv|arm> <mode: valid|corrupt>
     if [ "$n" != 1 ]; then
         bad; echo "      $n panic banners over both boots, want 1 (boot 2 found no record and panicked again?):"
         grep -a "PSTORE" "$log" | tr -d '\r' | sed 's/^/        /'
+        echo "      log kept: $log"; return
+    fi
+    # Each boot reads the region only once its flight recorder is armed: a
+    # rotation of CRASH.LOG is an irreversible effect, refused with no
+    # recorder to hold its record.
+    if ! awk '/\[PSTORE\] region reserved: /{ boots++; armed = 0 }
+              /\[LOG\] flight recorder armed/{ armed = 1 }
+              /\[PSTORE\] (no record from|recovered previous|record REJECTED)/{ reads++; if (!armed) early = 1 }
+              END { exit !(boots == 2 && reads == 2 && !early) }' "$log"; then
+        bad; echo "      a boot read the pstore region before its flight recorder was armed:"
+        grep -a "PSTORE\|\[LOG\] flight recorder" "$log" | sed 's/^/        /'
         echo "      log kept: $log"; return
     fi
     local crash
@@ -14359,6 +14371,9 @@ host_job host_feature_row "irreversible: no recorder refuses (option on)" actuat
 host_job host_feature_row "irreversible: no recorder runs (option off)" actuation-tests "" no_recorder_still_runs_unlinks
 host_job host_canary_row "irreversible: no recorder runs canary" actuation-tests effect-irreversible-durable,irreversible-inactive-canary no_recorder_refuses_an_unlink
 host_job host_canary_row "irreversible: no recorder, option off canary" actuation-tests irreversible-off-canary no_recorder_still_runs_unlinks
+# The boot reads the pstore region after the flight recorder starts: a
+# CRASH.LOG rotation is an irreversible effect, refused with no recorder.
+host_job host_feature_row "pstore: recovery after the recorder" actuation-tests "" pstore_recovery_follows_the_recorder
 # An effect whose data an agent touched is recorded or refused on a `full` row,
 # with the option on and off.
 host_job host_feature_row "effect gate: agent never bare (option off)" actuation-tests "" agent_effects_are_never_bare
