@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! USB descriptors (USB 3.2 specification, chapter 9): the setup packet, and
-//! the parsers of the device, configuration (with its interface, endpoint and
-//! SuperSpeed endpoint companion descriptors), BOS, hub and string
-//! descriptors. Pure bytes in, plain values out; no allocation, and a
-//! descriptor that lies about its own length is an error, not a panic.
+//! USB descriptors (USB 3.2 chapter 9): setup packets and the parsers for
+//! device, configuration, BOS, hub and string descriptors. A descriptor that
+//! lies about its length is an error, not a panic.
 
 pub const DT_DEVICE: u8 = 1;
 pub const DT_CONFIG: u8 = 2;
@@ -23,24 +21,19 @@ pub const CAP_SUPERSPEED_PLUS: u8 = 10;
 
 pub const CLASS_HUB: u8 = 9;
 
-/// Interfaces and endpoints kept per configuration. A configuration with more
-/// is truncated (the excess is counted in [`ConfigDesc::dropped`]).
+/// Interfaces kept per configuration. More than this is truncated ([`ConfigDesc::dropped`]).
 pub const MAX_IFACES: usize = 8;
 pub const MAX_EPS: usize = 8;
-/// Endpoints of alternate settings kept per configuration (see
-/// [`ConfigDesc::alt_endpoints`]).
+/// Alternate-setting endpoints kept per configuration ([`ConfigDesc::alt_endpoints`]).
 pub const MAX_ALT_EPS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DescError {
-    /// Shorter than the descriptor's fixed size, or a length field that runs
-    /// past the buffer or is under 2.
+    /// Shorter than the fixed size, or a length under 2 or past the buffer.
     Truncated,
     /// Not the type that was asked for.
     WrongType,
 }
-
-// ---- Setup packet ----
 
 pub const REQ_GET_STATUS: u8 = 0;
 pub const REQ_CLEAR_FEATURE: u8 = 1;
@@ -119,8 +112,7 @@ impl Setup {
             length: 0,
         }
     }
-    /// A hub class request addressed to the hub itself (`recip` device) or a
-    /// port of it (`recip` other, `index` the port number).
+    /// A hub class request to the hub (`recip` device) or a port (`recip` other, `index` the port).
     pub fn hub_class(dir_in: bool, request: u8, value: u16, index: u16, length: u16, recip: u8) -> Setup {
         Setup {
             request_type: if dir_in { RT_DIR_IN } else { 0 } | RT_TYPE_CLASS | recip,
@@ -141,16 +133,13 @@ impl Setup {
     }
 }
 
-// ---- Device ----
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceDesc {
     pub bcd_usb: u16,
     pub class: u8,
     pub subclass: u8,
     pub protocol: u8,
-    /// bMaxPacketSize0 as the descriptor holds it: bytes for USB 2, the
-    /// exponent for USB 3 (2^n).
+    /// bMaxPacketSize0 as stored: bytes for USB 2, the exponent for USB 3 (2^n).
     pub max_packet0: u8,
     pub vendor: u16,
     pub product: u16,
@@ -162,16 +151,13 @@ pub struct DeviceDesc {
 }
 
 impl DeviceDesc {
-    /// Endpoint 0's max packet size in bytes (the SuperSpeed exponent form
-    /// decoded); 0 for a value the specification does not allow.
+    /// Endpoint 0 max packet in bytes. 0 for a value the specification does not allow.
     pub fn ep0_mps(&self) -> u16 {
         ep0_mps_of(self.bcd_usb, self.max_packet0)
     }
 }
 
-/// Endpoint 0's max packet size from bcdUSB and bMaxPacketSize0. A SuperSpeed
-/// device (bcdUSB 3.0 and up) names 2^9 = 512 only; any other exponent, like a
-/// USB 2 size no device has (bytes over 64), is 0, which a caller does not apply.
+/// Endpoint 0 max packet from bcdUSB and bMaxPacketSize0. SuperSpeed (bcdUSB ≥ 3.0) is 512 only when the exponent is 9; any other value, or a USB 2 size outside 8/16/32/64, is 0 and must not be applied.
 pub fn ep0_mps_of(bcd_usb: u16, max_packet0: u8) -> u16 {
     if bcd_usb >= 0x0300 {
         if max_packet0 == 9 { 512 } else { 0 }
@@ -205,21 +191,17 @@ pub fn parse_device(b: &[u8]) -> Result<DeviceDesc, DescError> {
     })
 }
 
-// ---- Configuration ----
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EndpointDesc {
     /// bEndpointAddress: number in bits 3:0, direction in bit 7.
     pub address: u8,
     /// bmAttributes: transfer type in bits 1:0.
     pub attrs: u8,
-    /// wMaxPacketSize bits 10:0 (payload), the additional-transactions field
-    /// (bits 12:11) in `mult`.
+    /// wMaxPacketSize bits 10:0. Bits 12:11 (extra transactions) are `mult`.
     pub mps: u16,
     pub mult: u8,
     pub interval: u8,
-    /// SuperSpeed endpoint companion: bMaxBurst, bmAttributes (bulk: max
-    /// streams; isoch: mult), wBytesPerInterval.
+    /// SuperSpeed companion: bMaxBurst, bmAttributes (bulk streams or isoch mult), wBytesPerInterval.
     pub burst: u8,
     pub ss_attrs: u8,
     pub bytes_per_interval: u16,
@@ -252,15 +234,9 @@ pub struct InterfaceDesc {
     pub i_interface: u8,
     pub endpoints: [EndpointDesc; MAX_EPS],
     pub num_endpoints: u8,
-    /// Alternate settings other than 0 seen for this interface number. The
-    /// core configures alternate setting 0 and a class driver that wants
-    /// another asks for it with SET_INTERFACE; only the endpoints of one
-    /// setting are kept, see [`InterfaceDesc::alt_setting`].
+    /// Alternate settings other than 0. The core configures setting 0; another is SET_INTERFACE. Only one setting's endpoints are kept ([`InterfaceDesc::alt_setting`]).
     pub alternates: u8,
-    /// The setting `endpoints` belong to: 0, or, for an interface whose
-    /// setting 0 has no endpoints (a CDC data interface, an audio streaming
-    /// one), the first alternate setting that has some. A driver selects it
-    /// with SET_INTERFACE before it uses a pipe of the interface.
+    /// Setting `endpoints` belong to: 0, or the first alternate that has endpoints when setting 0 has none (CDC data, audio streaming). Select it with SET_INTERFACE before a pipe.
     pub alt_setting: u8,
 }
 
@@ -282,17 +258,12 @@ pub struct AltEndpoint {
 pub struct ConfigDesc {
     pub value: u8,
     pub attrs: u8,
-    /// bMaxPower in the descriptor's units (2 mA, or 8 mA for SuperSpeed).
+    /// bMaxPower in descriptor units (2 mA, or 8 mA for SuperSpeed).
     pub max_power: u8,
     pub total_len: u16,
     pub interfaces: [InterfaceDesc; MAX_IFACES],
     pub num_interfaces: u8,
-    /// Every endpoint of every alternate setting (1 and up) of the interfaces
-    /// listed above, in descriptor order. An interface keeps the endpoints of
-    /// one setting in [`InterfaceDesc::endpoints`]; a class driver that picks
-    /// a setting by the bandwidth it needs (a camera's isochronous streaming
-    /// interface has a setting per bandwidth) opens a pipe on an endpoint of
-    /// this table by naming the setting (`Usb::open_pipe_alt`).
+    /// Endpoints of alternate settings 1 and up, in descriptor order. A driver that picks a setting by bandwidth opens one with `Usb::open_pipe_alt`.
     pub alt_endpoints: [AltEndpoint; MAX_ALT_EPS],
     pub num_alt_endpoints: u8,
     /// Interfaces or endpoints that did not fit the tables.
@@ -308,8 +279,7 @@ impl ConfigDesc {
         &self.alt_endpoints[..self.num_alt_endpoints as usize]
     }
 
-    /// Endpoint `address` of setting `alt` of interface `iface`: setting 0 is
-    /// the interface's own endpoint table, any other the alternate table.
+    /// Endpoint `address` of setting `alt` of interface `iface`. Setting 0 is the interface's own table.
     pub fn endpoint(&self, iface: u8, alt: u8, address: u8) -> Option<EndpointDesc> {
         if alt == 0 {
             let i = self.interfaces().iter().find(|i| i.number == iface)?;
@@ -319,8 +289,7 @@ impl ConfigDesc {
     }
 }
 
-/// wTotalLength of a configuration descriptor from its first bytes (the
-/// 9-byte header read first, to size the full read).
+/// wTotalLength from the 9-byte header, read first to size the full read.
 pub fn config_total_len(header: &[u8]) -> Result<u16, DescError> {
     if header.len() < 9 || header[0] < 9 {
         return Err(DescError::Truncated);
@@ -331,7 +300,7 @@ pub fn config_total_len(header: &[u8]) -> Result<u16, DescError> {
     Ok(u16::from_le_bytes([header[2], header[3]]))
 }
 
-/// The fields of an endpoint descriptor `d` (at least 7 bytes).
+
 fn endpoint_from(d: &[u8]) -> EndpointDesc {
     let w = u16::from_le_bytes([d[4], d[5]]);
     EndpointDesc {
@@ -344,10 +313,7 @@ fn endpoint_from(d: &[u8]) -> EndpointDesc {
     }
 }
 
-/// Walk the descriptors of `b` (a configuration descriptor and everything
-/// after it, up to wTotalLength). A descriptor with a length under 2 or past
-/// the end ends the walk with [`DescError::Truncated`] (what was read before
-/// it is still returned by [`parse_config_lenient`]).
+/// Walk `b` up to wTotalLength. A length under 2 or past the end is [`DescError::Truncated`]; [`parse_config_lenient`] still returns what was read before it.
 pub fn parse_config(b: &[u8]) -> Result<ConfigDesc, DescError> {
     let (c, err) = parse_config_lenient(b);
     match err {
@@ -373,14 +339,12 @@ pub fn parse_config_lenient(b: &[u8]) -> (Option<ConfigDesc>, Option<DescError>)
         ..ConfigDesc::default()
     };
     let mut off = b[0] as usize;
-    // Index of the interface descriptor the endpoints that follow belong to;
-    // None while they belong to an alternate setting or to a dropped one.
+    // Interface the following endpoints belong to. None for an alternate setting or a dropped interface.
     let mut cur: Option<usize> = None;
-    // The alternate setting of the interface descriptor `cur` stands for.
+    // Alternate setting `cur` stands for.
     let mut cur_alt = 0u8;
     let mut last_ep: Option<(usize, usize)> = None;
-    // The setting (interface number, setting) whose endpoints are being
-    // listed in the alternate table, and the entry of the last one.
+    // (interface, setting) whose endpoints are going into the alternate table.
     let mut alt_cur: Option<(u8, u8)> = None;
     let mut last_alt_ep: Option<usize> = None;
     while off < total {
@@ -396,9 +360,7 @@ pub fn parse_config_lenient(b: &[u8]) -> (Option<ConfigDesc>, Option<DescError>)
                 let (num, alt) = (d[2], d[3]);
                 alt_cur = if alt != 0 && c.interfaces().iter().any(|i| i.number == num) { Some((num, alt)) } else { None };
                 if alt != 0 {
-                    // An alternate setting of an interface already listed. One
-                    // that has no endpoint in setting 0 takes the endpoints of
-                    // the first alternate setting that has some.
+                    // An alternate of an interface already listed. If setting 0 has no endpoints, the first alternate that has some fills it.
                     cur = None;
                     if let Some(i) = c.interfaces().iter().position(|i| i.number == num) {
                         c.interfaces[i].alternates = c.interfaces[i].alternates.saturating_add(1);
@@ -481,14 +443,11 @@ pub fn parse_config_lenient(b: &[u8]) -> (Option<ConfigDesc>, Option<DescError>)
     (Some(c), None)
 }
 
-// ---- BOS ----
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bos {
     /// The USB 2.0 extension capability is present and advertises LPM.
     pub lpm: bool,
-    /// SuperSpeed capability present: wSpeedsSupported, bU1DevExitLat and
-    /// wU2DevExitLat.
+    /// SuperSpeed capability present (wSpeedsSupported, U1/U2 exit latency).
     pub superspeed: bool,
     pub speeds_supported: u16,
     pub u1_exit_lat: u8,
@@ -538,26 +497,22 @@ pub fn parse_bos(b: &[u8]) -> Result<Bos, DescError> {
     Ok(out)
 }
 
-// ---- Hub ----
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HubDesc {
     pub ports: u8,
     /// wHubCharacteristics.
     pub characteristics: u16,
-    /// Milliseconds from power-on of a port to its power being good
-    /// (bPwrOn2PwrGood is in 2 ms units).
+    /// Milliseconds from port power-on until power is good (bPwrOn2PwrGood is in 2 ms units).
     pub power_good_ms: u16,
     pub superspeed: bool,
 }
 
 impl HubDesc {
-    /// The hub gives each port its own power switch (characteristics bits 1:0
-    /// are 0 or 1); a ganged hub powers every port by one switch.
+    /// Each port has its own power switch (characteristics bits 1:0 are 1). A ganged hub uses one switch.
     pub fn per_port_power(&self) -> bool {
         self.characteristics & 3 == 1
     }
-    /// TT think time in full-speed bit times (8, 16, 24, 32), bits 6:5.
+    /// TT think time, bits 6:5: 0..=3 for 8, 16, 24, 32 full-speed bit times.
     pub fn tt_think_time(&self) -> u8 {
         ((self.characteristics >> 5) & 3) as u8
     }
@@ -580,10 +535,7 @@ pub fn parse_hub(b: &[u8]) -> Result<HubDesc, DescError> {
     })
 }
 
-// ---- Strings ----
-
-/// A string descriptor's text as ASCII into `out` (UTF-16 code units outside
-/// 0x20..0x7e become `?`); the number of bytes written.
+/// String descriptor text as ASCII into `out`. UTF-16 units outside 0x20..=0x7e become `?`. Returns bytes written.
 pub fn string_ascii(b: &[u8], out: &mut [u8]) -> usize {
     if b.len() < 2 || b[1] != DT_STRING {
         return 0;
