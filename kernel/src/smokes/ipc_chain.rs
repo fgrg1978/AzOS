@@ -967,7 +967,7 @@ fn sl_server(_: usize) {
                 let tail = (*ring).sq_tail.load(Ordering::Acquire);
                 (*ring).sq_entries[tail as usize % azos_ipc::io_ring::RING_SQ_SIZE] = SqEntry {
                     opcode: OP_CALL, flags: 0, param0: ep as u32, param1: (k * 64) as u32,
-                    param2: if k == 0 { 2 } else { 3 }, addr: 0, reg: 0, user_data: k as u64,
+                    param2: if k == 0 { 2 } else { 3 }, addr: 0, reg: 0, param3: 0, user_data: k as u64,
                 };
                 (*ring).sq_tail.store(tail + 1, Ordering::Release);
                 let n = azos_ipc::io_ring::io_ring_submit(id);

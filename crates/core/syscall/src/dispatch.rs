@@ -1139,8 +1139,8 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         SYS_MO_UNMAP => crate::memory::sys_mo_unmap(a0, a1, a2),
 
         // AZOS Phase 1 W5 batch 3 — Cap<IoRing> typed io_ring API.
-        SYS_RING_SETUP  => sys_ioring_create_typed(a0),
-        SYS_RING_ENTER  => sys_ioring_submit_typed(a0),
+        SYS_RING_SETUP  => sys_ioring_create_typed(a0, a1, a2),
+        SYS_RING_ENTER  => sys_ioring_submit_typed(a0, a1, a2),
 
         _ => crate::syscall_table::UNKNOWN_CALL,
     }

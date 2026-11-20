@@ -32,7 +32,7 @@ use azos_abi::error::Status;
 #[test]
 fn ioring_create_refuses_a_null_pointer() {
     let _g = serial();
-    assert_eq!(sys_ioring_create_typed(0), Status::Invalid.to_syscall_ret());
+    assert_eq!(sys_ioring_create_typed(0, 0, 0), Status::Invalid.to_syscall_ret());
 }
 
 /// Defects a user-pointer audit found, each pinned so it cannot

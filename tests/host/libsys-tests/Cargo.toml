@@ -41,6 +41,8 @@ cqe-tag-mismatch-canary = []
 dma-unmapped-twice-canary = []
 # A ring stub's call lands in the first window, not its slot's (`crates/core/libsys/src/ring.rs`).
 call-slot-window-canary = []
+# A ring ignores its page's geometry for the constants (`crates/core/libsys/src/ring.rs`).
+ring-geometry-constant-canary = []
 # A placed anonymous map is asked for without `EXACT` (`crates/core/libsys/src/pure.rs`).
 anon-exact-dropped-canary = []
 # The place `/` is an empty name beneath the directory (`crates/core/libsys/src/fs.rs`).

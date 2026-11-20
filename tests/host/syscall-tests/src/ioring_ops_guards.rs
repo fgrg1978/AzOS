@@ -145,7 +145,7 @@ fn profile(allowed: &[u64], audit: bool) -> SyscallFilter {
 /// call wrote, and the page as the kernel reaches it — found by walking the
 /// task's table at that address, so a wrong or unmapped address fails here.
 fn create(pt: usize) -> (u64, usize, *mut IoRing) {
-    let cap = sys_ioring_create_typed(SCRATCH as u64);
+    let cap = sys_ioring_create_typed(SCRATCH as u64, 0, 0);
     assert!(cap > 0, "create returned {cap}");
     let mut out = [0u8; 8];
     assert!(azos_sched::copy_from_user(out.as_mut_ptr(), SCRATCH, out.len()));
@@ -156,7 +156,7 @@ fn create(pt: usize) -> (u64, usize, *mut IoRing) {
 }
 
 fn sqe(opcode: u16, param0: u32, param1: u32, param2: u32) -> SqEntry {
-    SqEntry { opcode, flags: 0, param0, param1, param2, addr: 0, reg: 0, user_data: 0x5eed }
+    SqEntry { opcode, flags: 0, param0, param1, param2, addr: 0, reg: 0, param3: 0, user_data: 0x5eed }
 }
 
 /// Queue `e`, submit through the syscall, and consume the completion. Answers
@@ -173,7 +173,7 @@ unsafe fn submit(cap: u64, ring: *mut IoRing, e: SqEntry) -> (i64, CqEntry) {
     (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = e;
     (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
     let cq = (*ring).cq_tail.load(Ordering::Acquire);
-    let mut n = sys_ioring_submit_typed(cap);
+    let mut n = sys_ioring_submit_typed(cap, 0, 0);
     if azos_limits::IORING_ASYNC && n >= 0
         && azos_sched::scheduler::current_task_base_priority() >= azos_sched::RT_PRIORITY_THRESHOLD
     {
@@ -268,8 +268,9 @@ fn a_ring_destroyed_after_an_exec_leaves_the_new_images_mapping() {
     assert!(azos_mm::vmm::translate_user(pt2, va, true).is_some(), "the new image's page was unmapped");
 }
 
-/// **The kernel writes the version header at setup**, readable at
-/// `azos_abi::io_ring::HEADER` through the task's own mapping.
+/// **The kernel writes the version header and the geometry at setup**,
+/// readable at `azos_abi::io_ring::HEADER` and `GEOMETRY` through the task's
+/// own mapping: the constants' layout in one page.
 ///
 /// **Canary.** Delete the `header.store(..)` in `io_ring_create`: this goes
 /// red (the page is zeroed, so the word reads 0). Store another major: red.
@@ -286,7 +287,53 @@ fn the_kernel_writes_the_layout_version_at_setup() {
     // The kernel's own view of the same page agrees.
     assert_eq!(unsafe { (*ring).header.load(Ordering::Acquire) }, h.to_word());
     assert_eq!(unsafe { (*ring).deadline.load(Ordering::Acquire) }, 0, "no pass deadline until ring 3 writes one");
+    let mut geo = [0u8; 48];
+    assert!(azos_sched::copy_from_user(geo.as_mut_ptr(), va + azos_abi::io_ring::GEOMETRY, geo.len()));
+    let want = azos_abi::io_ring::Geometry::of_constants(azos_arch::PAGE_SIZE as u32);
+    let words: Vec<u32> = geo.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    assert_eq!(words[..4], [want.sq_head_off, want.sq_tail_off, want.sq_off, want.sq_entries], "the SQ's geometry");
+    assert_eq!(words[4..8], [want.cq_head_off, want.cq_tail_off, want.cq_off, want.cq_entries], "the CQ's geometry");
+    assert_eq!(words[8..], [want.data_off, want.data_len, want.map_len, 0], "the data buffer and the mapping");
+    assert!(want.fits());
     assert_eq!(sys_ioring_destroy_typed(cap), 0);
+}
+
+/// **`SYS_RING_SETUP` and `SYS_RING_ENTER` refuse a non-zero `a1` or `a2`**
+/// with `Invalid`, before the setup allocates or the enter runs anything, so a
+/// later version can give the registers a meaning. No host row reaches the
+/// trap, so the dispatch passing both registers and libsys sending zeros in
+/// them are pinned by their source. Canary `ring-args-ignored-canary`: the
+/// setup makes a ring and the enter runs the entry.
+#[test]
+fn ring_calls_refuse_unread_registers() {
+    let _g = serial();
+    let (_s, pt) = ring3();
+    let invalid = Status::Invalid.to_syscall_ret();
+    let live = || (0..azos_ipc::io_ring::MAX_IO_RINGS as u32).filter(|&i| azos_ipc::io_ring::io_ring_owner(i).is_some()).count();
+    let before = live();
+    for (a1, a2) in [(1, 0), (0, 1)] {
+        assert_eq!(sys_ioring_create_typed(SCRATCH as u64, a1, a2), invalid, "setup a1={a1} a2={a2}");
+    }
+    assert_eq!(live(), before, "a refused setup allocated a ring");
+    let (cap, _va, ring) = create(pt);
+    // SAFETY: `ring` is this test's live ring page, no other user.
+    unsafe {
+        (*ring).sq_entries[0] = sqe(OP_NOP, 0, 0, 0);
+        (*ring).sq_tail.store(1, Ordering::Release);
+    }
+    for (a1, a2) in [(1, 0), (0, 1), (u64::MAX, u64::MAX)] {
+        assert_eq!(sys_ioring_submit_typed(cap, a1, a2), invalid, "enter a1={a1} a2={a2}");
+    }
+    assert_eq!(unsafe { (*ring).sq_head.load(Ordering::Acquire) }, 0, "a refused enter consumed the SQ");
+    assert_eq!(sys_ioring_submit_typed(cap, 0, 0), 1);
+    assert_eq!(sys_ioring_destroy_typed(cap), 0);
+
+    let dispatch = include_str!("../../../../crates/core/syscall/src/dispatch.rs");
+    assert!(dispatch.contains("sys_ioring_create_typed(a0, a1, a2)") && dispatch.contains("sys_ioring_submit_typed(a0, a1, a2)"));
+    let libsys = include_str!("../../../../crates/core/libsys/src/ring.rs");
+    assert!(libsys.contains("syscall3(SYS_RING_SETUP, va.as_mut_ptr() as u64, 0, 0)"));
+    assert!(libsys.contains("syscall3(SYS_RING_ENTER, ring.cap.raw() as u64, 0, 0)"));
+    assert!(!libsys.contains("syscall1(SYS_RING_"), "a ring trap leaves a1/a2 as the caller had them");
 }
 
 /// **A kernel refusal of the whole submit is `Busy` when the CQ is full**,
@@ -303,9 +350,9 @@ fn a_submit_against_a_full_cq_answers_ebusy() {
             (*ring).sq_entries[i] = sqe(OP_NOP, 0, 0, 0);
         }
         (*ring).sq_tail.store(RING_SQ_SIZE as u32, Ordering::Release);
-        assert_eq!(sys_ioring_submit_typed(cap), RING_SQ_SIZE as i64);
+        assert_eq!(sys_ioring_submit_typed(cap, 0, 0), RING_SQ_SIZE as i64);
         (*ring).sq_tail.store(RING_SQ_SIZE as u32 + 1, Ordering::Release);
-        assert_eq!(sys_ioring_submit_typed(cap), Status::Busy.to_syscall_ret());
+        assert_eq!(sys_ioring_submit_typed(cap, 0, 0), Status::Busy.to_syscall_ret());
         assert_eq!((*ring).sq_head.load(Ordering::Acquire), RING_SQ_SIZE as u32);
     }
 }
@@ -1147,7 +1194,7 @@ fn a_timer_entry_on_the_kernel_clock() {
     assert_eq!(n, 0);
     azos_drv_irqchip::clint::set_time(1);
     let cq = unsafe { (*ring).cq_tail.load(Ordering::Acquire) };
-    assert_eq!(sys_ioring_submit_typed(cap), 1, "an empty submit did not reap the passed timer");
+    assert_eq!(sys_ioring_submit_typed(cap, 0, 0), 1, "an empty submit did not reap the passed timer");
     assert_eq!(done(unsafe { (*ring).cq_entries[cq as usize % RING_CQ_SIZE] }), (0, 0));
     azos_drv_irqchip::clint::set_time(0);
 }
@@ -1421,9 +1468,9 @@ fn an_op_mask_gates_the_ring_ops_and_its_entries() {
         op_masked(s.tid, cap, classes(&[CLASS_READ])),
         op_masked(s.tid, cap, classes(&[CLASS_CTL])),
     );
-    assert_eq!(sys_ioring_submit_typed(wr_ring), 0, "the WRITE copy submits an empty queue");
-    assert_eq!(sys_ioring_submit_typed(rd_ring), denied);
-    assert_eq!(sys_ioring_submit_typed(ctl_ring), denied);
+    assert_eq!(sys_ioring_submit_typed(wr_ring, 0, 0), 0, "the WRITE copy submits an empty queue");
+    assert_eq!(sys_ioring_submit_typed(rd_ring, 0, 0), denied);
+    assert_eq!(sys_ioring_submit_typed(ctl_ring, 0, 0), denied);
 
     // The entries, through the unmasked ring.
     let rw = grant::<File>(s.tid, CapPerms::RW, 3);
@@ -1779,13 +1826,13 @@ mod queued_blocks {
         let (s, pt) = ring3();
         let (cap, _va, ring) = create(pt);
         grant_dev(s.tid, azos_devif::key::BLOCK, 1, CapPerms::RW);
-        let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: 1, param1: off, param2: len, addr: sector, reg: 0, user_data: ud };
+        let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: 1, param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud };
         unsafe {
             let tail = (*ring).sq_tail.load(Ordering::Acquire);
             (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = entry(OP_BLOCK_READ, 0, 1024, 8, 1);
             (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
             let cq = (*ring).cq_tail.load(Ordering::Acquire);
-            assert_eq!(sys_ioring_submit_typed(cap), 0, "the submit completed a dirty read");
+            assert_eq!(sys_ioring_submit_typed(cap, 0, 0), 0, "the submit completed a dirty read");
             assert!(READS.lock().unwrap().is_empty(), "the submit wrote the cache back");
             assert!(device().is_empty(), "the submit reached the device");
             assert!(raw_queued().is_empty());
@@ -1803,7 +1850,7 @@ mod queued_blocks {
             let tail = (*ring).sq_tail.load(Ordering::Acquire);
             (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = entry(OP_BLOCK_READ, 0, 1024, 8, 2);
             (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
-            assert_eq!(sys_ioring_submit_typed(cap), 0);
+            assert_eq!(sys_ioring_submit_typed(cap, 0, 0), 0);
             assert_eq!(raw_queued().len(), 1);
             azos_ipc::io_ring::io_ring_worker_pass();
         }
@@ -1826,7 +1873,7 @@ mod queued_blocks {
         let (s, pt) = ring3();
         let (cap, _va, ring) = create(pt);
         grant_dev(s.tid, azos_devif::key::BLOCK, 1, CapPerms::RW);
-        let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: 1, param1: off, param2: len, addr: sector, reg: 0, user_data: ud };
+        let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: 1, param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud };
         unsafe {
             (&mut (*ring).data_buf)[..512].fill(0x77);
             let tail = (*ring).sq_tail.load(Ordering::Acquire);
@@ -1834,7 +1881,7 @@ mod queued_blocks {
             (*ring).sq_entries[(tail as usize + 1) % RING_SQ_SIZE] = entry(OP_BLOCK_READ, 512, 1024, 20, 2);
             (*ring).sq_tail.store(tail.wrapping_add(2), Ordering::Release);
             let cq = (*ring).cq_tail.load(Ordering::Acquire);
-            assert_eq!(sys_ioring_submit_typed(cap), 0, "the submit completed a block entry");
+            assert_eq!(sys_ioring_submit_typed(cap, 0, 0), 0, "the submit completed a block entry");
             assert!(device().is_empty(), "the submit reached the device");
             assert_eq!(raw_queued().len(), 2);
             assert_eq!((*ring).cq_tail.load(Ordering::Acquire), cq);
@@ -1855,7 +1902,7 @@ mod queued_blocks {
             let tail = (*ring).sq_tail.load(Ordering::Acquire);
             (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = entry(OP_BLOCK_WRITE, 0, 512, 9, 3);
             (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
-            assert_eq!(sys_ioring_submit_typed(cap), 0);
+            assert_eq!(sys_ioring_submit_typed(cap, 0, 0), 0);
         }
         assert_eq!(raw_queued().len(), 1);
         assert_eq!(sys_ioring_destroy_typed(cap), 0);
@@ -1928,7 +1975,7 @@ unsafe fn queue_call(ring: *mut IoRing, ep: u32, off: u32, words: &[u64], tag: u
 /// Submit what is queued and take every completion.
 unsafe fn submit_queued(cap: u64, ring: *mut IoRing) -> Vec<CqEntry> {
     let cq = (*ring).cq_tail.load(Ordering::Acquire);
-    assert!(sys_ioring_submit_typed(cap) >= 0);
+    assert!(sys_ioring_submit_typed(cap, 0, 0) >= 0);
     let end = (*ring).cq_tail.load(Ordering::Acquire);
     let out = (cq..end).map(|i| (*ring).cq_entries[i as usize % RING_CQ_SIZE]).collect();
     (*ring).cq_head.store(end, Ordering::Release);
