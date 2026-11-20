@@ -43,6 +43,7 @@ DIR = "tools/lint/api"
 REASONS = DIR + "/REASONS.tsv"
 CRATES = {
     "arch_api": "arch/api",
+    "azmod": "crates/core/azmod",
     "drv_api": "crates/drivers/api",
     "devif": "crates/core/devif",
     "drvkit": "crates/drivers/kit",

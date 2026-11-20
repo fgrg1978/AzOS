@@ -18012,7 +18012,9 @@ fi
 #   newer kit major or minor, a placement the note forbids, a grant the host
 #   lacks), and the module's code run on the host next to the linked-in chip;
 #   the same file through the ring-0 platform (in the kernel's pool, W^X,
-#   direct kit stubs, landing pads, revoke on unload). One canary per
+#   direct kit stubs, landing pads, revoke on unload, a module built weaker
+#   than the kernel refused), the stubs of the module's own kit minor on a
+#   kit grown past it (kit-grown-fixture), the note's hardening byte. One canary per
 #   lifecycle and admission rule and one for the kernel's signature check,
 #   each failing its test alone.
 # * `seccomp-tests (az-modules)`: with Kconfig AZ_MODULES only the module hosts
@@ -18046,6 +18048,16 @@ elif make az MOD=ina219 >/dev/null 2>&1; then
         ring0_text_never_wx
     host_canary_row "az: ring-0 unload keeps grant canary (host)" azmod-tests ring0-unload-keeps-grant-canary \
         ring0_unload_revokes_all
+    host_canary_row "az: kit stubs all canary (host)" azmod-tests kit-stubs-all-canary \
+        older_minor_keeps_its_text
+    host_canary_row "az: hardening ignored canary (host)" azmod-tests hardening-ignored-canary \
+        ring0_refuses_weaker_module
+    host_canary_row "az: hardening bits unchecked canary (host)" azmod-tests hardening-bits-unchecked-canary \
+        unknown_hardening_bit_is_refused
+    host_canary_row "az: far stub bare canary (host)" azmod-tests far-stub-bare-canary \
+        ring0_kit_calls_are_direct
+    host_canary_row "az: import since ignored canary (host)" azmod-tests import-since-ignored-canary \
+        minor_zero_imports_refused
 else
     printf "  %-26s" "azmod-tests..."; bad; echo "      make az MOD=ina219 failed"
 fi

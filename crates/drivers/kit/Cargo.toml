@@ -34,6 +34,9 @@ ring3-noncoherent-canary = []
 # The ring-3 backend a native module (`.az`) is built with: the traits over
 # the kit's imported functions (`module.rs`). Never in a kernel build.
 az-module = []
+# Host canary (tests/host/azmod-tests): a note's unknown hardening bits are
+# taken as claimed.
+hardening-bits-unchecked-canary = []
 
 [dependencies]
 # Path, not `workspace = true`: userspace/drivers/buzz_drv builds standalone.

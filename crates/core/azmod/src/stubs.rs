@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kit stubs: one per symbol of the kit's table, at the end of a module's
+//! The kit stubs: one per kit symbol of the module's minor, at the end of its
 //! text, each an indirect jump through its word of the kit table at the end
 //! of the module's data. An import resolves to its stub, so the relocated
 //! text depends on where the module is placed and nothing else: the host
@@ -62,9 +62,10 @@ pub fn stub(isa: Isa, at: u64, word: u64) -> Option<[u8; STUB_LEN as usize]> {
 /// functions sit at fixed addresses for the module's life (the kernel): no
 /// table word, no writable pointer on the path. A relative branch where the
 /// target is in reach, else the address as a literal of the text itself
-/// (x86_64 `movabs r11`, aarch64 `ldr x16, #8`). `None` on riscv64 out of
-/// `auipc` reach: the table stub stays.
-pub fn direct(isa: Isa, at: u64, target: u64) -> Option<[u8; STUB_LEN as usize]> {
+/// (x86_64 `movabs r11`, aarch64 `ldr x16, #8`). On x86_64 that jump goes
+/// through `retpoline`, the module's own [`RETPOLINE_R11`], when in reach.
+/// `None` on riscv64 out of `auipc` reach: the table stub stays.
+pub fn direct(isa: Isa, at: u64, target: u64, retpoline: Option<u64>) -> Option<[u8; STUB_LEN as usize]> {
     let mut b = [0u8; STUB_LEN as usize];
     match isa {
         Isa::X86_64 => {
@@ -73,10 +74,17 @@ pub fn direct(isa: Isa, at: u64, target: u64) -> Option<[u8; STUB_LEN as usize]>
                 b[0] = 0xe9;
                 b[1..5].copy_from_slice(&rel.to_le_bytes());
             } else {
-                // movabs r11, target; jmp r11.
+                // movabs r11, target; then jmp retpoline, else jmp r11.
                 b[..2].copy_from_slice(&[0x49, 0xbb]);
                 b[2..10].copy_from_slice(&target.to_le_bytes());
-                b[10..13].copy_from_slice(&[0x41, 0xff, 0xe3]);
+                let thunk = retpoline.filter(|_| !cfg!(feature = "far-stub-bare-canary"));
+                match thunk.and_then(|r| i32::try_from((r as i64).wrapping_sub(at as i64 + 15)).ok()) {
+                    Some(rel) => {
+                        b[10] = 0xe9;
+                        b[11..15].copy_from_slice(&rel.to_le_bytes());
+                    }
+                    None => b[10..13].copy_from_slice(&[0x41, 0xff, 0xe3]),
+                }
             }
         }
         Isa::Aarch64 => {
@@ -110,6 +118,16 @@ pub fn direct(isa: Isa, at: u64, target: u64) -> Option<[u8; STUB_LEN as usize]>
         }
     }
     Some(b)
+}
+
+/// The thunk LLVM's `-Z retpoline` emits into the object: a jump to `r11`
+/// by the retpoline sequence.
+pub const RETPOLINE_R11: &[u8] = b"__llvm_retpoline_r11";
+
+/// Is `code`, a stub [`direct`] wrote, a bare indirect branch (x86_64
+/// `jmp r11`)?
+pub fn branches_indirectly(isa: Isa, code: &[u8]) -> bool {
+    isa == Isa::X86_64 && code.get(10..13) == Some(&[0x41, 0xff, 0xe3])
 }
 
 /// Does `code`, a function's first bytes, start with a landing pad an
