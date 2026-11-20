@@ -41,7 +41,7 @@ ALLOWED = {
     "userspace/bench/vsbench/src/abi_linux.rs": 24,
     "userspace/tests/abichild/src/main.rs": 9,
     "userspace/services/lxrt/src/main.rs": 2,
-    "userspace/tests/abitest/src/main.rs": 6,
+    "userspace/tests/abitest/src/main.rs": 3,
 }
 TRAP = r"(?:ecall|svc\s+#?0|syscall)"
 RS_TRAP = re.compile(r'(?<![bA-Za-z0-9_])"\s*' + TRAP + r'\s*(?:;[^"]*|\\n)?"')
