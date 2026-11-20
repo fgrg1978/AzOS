@@ -1,23 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Which interfaces of a device may bind a class driver (decision rule
-//! `usb-authorize`).
+//! Which interfaces may bind a class driver (`usb-authorize`).
 //!
-//! A device names its own class, so the class it presents is no reason to hand
-//! it to a driver: a flash stick that says "keyboard" types, one that says
-//! "network card" becomes the machine's gateway, one that says "disk" has its
-//! filesystem parsed in ring 0. The core asks [`Admission::decide`] before it
-//! offers an interface to any registered class driver. The answer follows the
-//! signed topology's `[usb.NAME]` rows, copied in with [`Admission::push`]: the
-//! first row whose `port` (root port), `vid`, `pid` and `class` all match
-//! decides (`class` is the interface's, never the device's), and an interface no row matches is refused. With no row at
-//! all the build decides (Kconfig `USB_ADMIT_WITHOUT_ROWS`: development builds
-//! admit, release and certifiable builds refuse).
-//!
-//! Hubs are the core's own and are not offered to class drivers, so no row is
-//! needed for them. The decision is a record whose subject is the root port
-//! and whose numbers are the vendor/product id, the interface's class triple
-//! and the [`Reason`].
+//! A device names its own class, so that class is not a reason to hand it a
+//! driver. [`Admission::decide`] takes the first `[usb.NAME]` row whose root
+//! port, vid, pid and interface class all match; no match refuses. With no
+//! rows the build decides (`USB_ADMIT_WITHOUT_ROWS`). Hubs are not offered.
+//! The decision record's subject is the root port; its numbers are vid/pid,
+//! the interface class triple and the [`Reason`].
 
 use azos_decision::{Rule, Verdict};
 
@@ -34,8 +24,7 @@ pub struct Row {
     pub allow: bool,
 }
 
-/// Why an interface was or was not admitted: the third number of the record.
-/// The numbers 0 to 3 belong to the HID driver's own checks.
+/// Why an interface was or was not admitted (record number 3; 0..=3 are the HID driver's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Reason {
@@ -49,8 +38,7 @@ pub enum Reason {
     NoRows = 7,
     /// There are no rows and the build admits without them.
     OpenWithoutRows = 8,
-    /// The port failed to bring a device up too often and is left alone for a
-    /// while (the record's class triple is the route string).
+    /// Too many failures: the port is ignored for a while (the record's class triple is the route).
     PortIgnored = 9,
 }
 

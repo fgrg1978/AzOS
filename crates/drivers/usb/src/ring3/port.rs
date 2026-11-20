@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The driver's half of a ring-3 class driver.
-//!
-//! [`Port`] is what the class logic sees of the core: events for its claims, a
-//! [`UsbDevice`] per claim over the request ring, and pipes. The class logic
-//! keeps its `PipeRings` in its own memory exactly as it does in the kernel and
-//! takes the class-side ends of them; the port holds the other ends and moves
-//! the descriptors to and from the region's rings. A transfer's `buf` is a
-//! window offset on both sides of that move, because [`WindowMemory`] makes the
-//! "bus address" of the buffers it hands out the offset.
+//! The driver's half of a ring-3 class driver. [`Port`] is the core: claim
+//! events, a [`UsbDevice`] per claim, and pipes. The class keeps its `PipeRings`
+//! and takes one end; the port moves descriptors through the region's rings.
+//! A transfer's `buf` is a window offset, because [`WindowMemory`] reports the
+//! offset as the bus address.
 
 use core::cell::{Cell, RefCell};
 
@@ -67,9 +63,8 @@ impl<'q, S: Sys> Port<'q, S> {
         &mut self.sys
     }
 
-    /// Announce a fresh instance and wait for the kernel to reset the region
-    /// and offer its claims again. Nothing else may touch the port before this
-    /// returns `true`: the kernel clears every ring while it answers.
+    /// Announce a fresh instance and wait for the kernel to reset the region and offer claims again.
+    /// Nothing else may touch the port before this returns `true`: the kernel clears every ring while it answers.
     pub fn hello(&mut self) -> bool {
         let n = self.view.say_hello();
         if let Some(addr) = self.view.ring_kernel() {
@@ -294,11 +289,8 @@ impl<S: Sys> UsbDevice for RingSession<'_, '_, S> {
 
 const WINDOW_PAGES: usize = 1024;
 
-/// DMA buffers out of the window, for class logic that allocates its own (the
-/// kernel allocates with its page allocator; here the pages are the region's).
-/// The "bus address" of a buffer is its offset in the window, which is what a
-/// transfer's `buf` carries on the wire; the bridge turns it into the real one.
-/// Cache maintenance is the bridge's, so the two operations do nothing here.
+/// DMA buffers carved from the window. The "bus address" is the window offset a transfer's `buf` carries;
+/// the bridge turns it into the real one. Cache maintenance is the bridge's, so these two operations do nothing.
 pub struct WindowMemory {
     base: usize,
     pages: usize,

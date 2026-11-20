@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! xHCI register layout (xHCI 1.2 specification, section 5): offsets and bit
-//! fields of the capability, operational, runtime and port registers, and the
-//! decoding of the capability parameters.
-
-// ---- Capability registers (offsets from the start of the window) ----
+//! xHCI register layout (xHCI 1.2, section 5). Capability offsets are from the
+//! window; operational, runtime and port offsets are from their own bases.
 
 pub const CAPLENGTH: usize = 0x00; // 8 bits; HCIVERSION is bits 31:16 of the same word
 pub const HCSPARAMS1: usize = 0x04;
@@ -12,8 +9,6 @@ pub const HCSPARAMS2: usize = 0x08;
 pub const HCCPARAMS1: usize = 0x10;
 pub const DBOFF: usize = 0x14;
 pub const RTSOFF: usize = 0x18;
-
-// ---- Operational registers (offsets from the operational base) ----
 
 pub const USBCMD: usize = 0x00;
 pub const USBSTS: usize = 0x04;
@@ -43,8 +38,6 @@ pub const CRCR_CS: u64 = 1 << 1;
 pub const CRCR_CA: u64 = 1 << 2;
 pub const CRCR_CRR: u64 = 1 << 3;
 
-// ---- Runtime registers (offsets from the runtime base) ----
-
 /// Interrupter `n`'s register set.
 pub const fn ir(n: usize) -> usize {
     0x20 + 0x20 * n
@@ -59,8 +52,6 @@ pub const IMAN_IP: u32 = 1 << 0;
 pub const IMAN_IE: u32 = 1 << 1;
 /// ERDP bit 3: Event Handler Busy, write 1 to clear.
 pub const ERDP_EHB: u64 = 1 << 3;
-
-// ---- PORTSC ----
 
 pub const PORTSC_CCS: u32 = 1 << 0;
 pub const PORTSC_PED: u32 = 1 << 1;
@@ -83,41 +74,32 @@ pub const PORTSC_CEC: u32 = 1 << 23;
 pub const PORTSC_WAKE: u32 = 7 << 25;
 pub const PORTSC_DR: u32 = 1 << 30;
 pub const PORTSC_WPR: u32 = 1 << 31;
-/// The bits a write acknowledges by writing 1 (RW1C): the change bits, and
-/// PED, where a 1 *disables* the port.
+/// RW1C bits: the change bits, and PED (a 1 disables the port).
 pub const PORTSC_W1C: u32 =
     PORTSC_PED | PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC;
 /// Every change bit.
 pub const PORTSC_CHANGES: u32 = PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC;
-/// What a read-modify-write of PORTSC may carry back: the read-only and
-/// read/write-sticky bits, never a RW1C bit (writing it back would disable the
-/// port or acknowledge a change nobody has seen). Link state is RWS but is
-/// only taken by the controller with LWS set, so it is carried like the rest.
+/// Bits a PORTSC read-modify-write may write back. Never a RW1C bit: that would
+/// disable the port or ack a change nobody has seen. Link state is RWS but
+/// taken only with LWS, so it is carried like the rest.
 pub const PORTSC_NEUTRAL: u32 = PORTSC_CCS | PORTSC_OCA | PORTSC_PLS_MASK | PORTSC_PP | PORTSC_SPEED_MASK
     | PORTSC_PIC_MASK | PORTSC_WAKE | PORTSC_DR;
 
-/// Port link state: U0 and the Rx.Detect used for a USB 3 port with nothing
-/// behind it.
+/// Link states: U0, and RxDetect for a USB 3 port with nothing behind it.
 pub const PLS_U0: u32 = 0;
 pub const PLS_RXDETECT: u32 = 5;
 pub const PLS_POLLING: u32 = 7;
-
-// ---- Extended capabilities ----
 
 /// Extended capability id: USB Legacy Support (the BIOS/OS ownership handoff).
 pub const XCAP_LEGACY: u32 = 1;
 /// USBLEGSUP: BIOS owned semaphore, OS owned semaphore.
 pub const LEGSUP_BIOS_OWNED: u32 = 1 << 16;
 pub const LEGSUP_OS_OWNED: u32 = 1 << 24;
-/// USBLEGCTLSTS (the dword after USBLEGSUP): the SMI enables the OS turns
-/// off (USB SMI, host system error SMI, OS ownership change, PCI command,
-/// BAR change) and the RW1C status bits it clears.
+/// USBLEGCTLSTS (the dword after USBLEGSUP): SMI enables the OS clears, and the RW1C status bits.
 pub const LEGCTL_SMI_ENABLES: u32 = 1 << 0 | 1 << 4 | 1 << 13 | 1 << 14 | 1 << 15;
 pub const LEGCTL_SMI_STATUS: u32 = 7 << 29;
 
-// ---- Decoded capability parameters ----
-
-/// The capability registers, read once at start.
+/// Capability registers, read once at start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Caps {
     /// Length of the capability registers: where the operational ones start.
@@ -136,8 +118,7 @@ pub struct Caps {
     pub ppc: bool,
     pub dboff: usize,
     pub rtsoff: usize,
-    /// Byte offset of the first extended capability (HCCPARAMS1.xECP, in
-    /// dwords); 0: none.
+    /// Byte offset of the first extended capability (HCCPARAMS1.xECP, in dwords). 0: none.
     pub xecp: usize,
 }
 
@@ -186,9 +167,7 @@ impl Caps {
     }
 }
 
-/// Port speed ID (PORTSC bits 13:10 and slot context speed) for the default
-/// protocol speed IDs; a controller with its own PSI table is mapped by
-/// [`Speed::from_psiv`] to the nearest of these (xHCI 1.2, table 7-13).
+/// Default protocol speed ID (PORTSC 13:10 and the slot context). A controller PSI table maps to the nearest (xHCI 1.2 table 7-13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Speed {
     Low,
@@ -219,7 +198,7 @@ impl Speed {
             Speed::SuperPlus => 5,
         }
     }
-    /// Default endpoint-0 max packet size before the device descriptor says.
+    /// Endpoint-0 max packet before the device descriptor says.
     pub fn default_ep0_mps(self) -> u16 {
         match self {
             Speed::Low | Speed::Full => 8,
