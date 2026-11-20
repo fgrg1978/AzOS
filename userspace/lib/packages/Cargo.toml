@@ -52,6 +52,8 @@ update-canary-kernel-sig = []
 update-canary-recv-sidecar = []
 update-canary-split-stream = []
 update-canary-sidecar-verify = []
+# The BOOTMETA format line (`src/pure.rs`).
+update-canary-bootmeta-format = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

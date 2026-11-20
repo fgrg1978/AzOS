@@ -265,9 +265,9 @@ pub fn ota_encode_header(h: &OtaHeader, out: &mut [u8]) {
 pub const MOD_FLOORS_MAX: usize = 8;
 /// Longest module name a floor is kept for: an 8.3 stem.
 pub const MOD_FLOOR_NAME_MAX: usize = 8;
-/// Bytes of the largest BOOTMETA record: the fields' 512 and a line per
+/// Bytes of the largest BOOTMETA record: the fields' 640 and a line per
 /// module floor.
-pub const META_RECORD_MAX_BYTES: usize = 512 + MOD_FLOORS_MAX * ("azfloor.=4294967295\n".len() + MOD_FLOOR_NAME_MAX);
+pub const META_RECORD_MAX_BYTES: usize = 640 + MOD_FLOORS_MAX * ("azfloor.=4294967295\n".len() + MOD_FLOOR_NAME_MAX);
 
 /// The rollback floor of one native driver module (`.az`, Kconfig
 /// `AZ_MODULES`): the highest epoch that ran under its name. A free entry
@@ -1247,6 +1247,9 @@ pub fn parse_boot_meta_record(data: &[u8]) -> Option<BootMetaRecord> {
     }
 
     // Now parse the prefix as a normal BootMeta + extract seq=
+    if !boot_meta_format_ok(prefix) {
+        return None;
+    }
     let meta = parse_boot_meta(prefix);
     let seq = parse_seq_line(prefix);
 
@@ -1257,6 +1260,7 @@ pub fn parse_boot_meta_record(data: &[u8]) -> Option<BootMetaRecord> {
 ///
 /// Layout:
 /// ```text
+/// format=1
 /// seq=<N>
 /// active_slot=...
 /// boot_count=...
@@ -1268,10 +1272,11 @@ pub fn parse_boot_meta_record(data: &[u8]) -> Option<BootMetaRecord> {
 /// comparing against the stored value detects torn writes.
 pub fn serialize_boot_meta_record(rec: &BootMetaRecord, buf: &mut [u8]) -> usize {
     let mut pos = 0;
+    pos += write_kv_u32(buf, pos, b"format=", BOOTMETA_FORMAT);
     pos += write_kv_u32(buf, pos, b"seq=", rec.seq);
-    pos += serialize_boot_meta(&rec.meta, &mut buf[pos..]);
+    pos += serialize_boot_meta_fields(&rec.meta, &mut buf[pos..]);
 
-    // CRC32 covers `seq=N\n` + body — everything written so far.
+    // CRC32 covers everything written so far.
     let prefix_crc = crc32(&buf[..pos]);
 
     pos += write_kv_u32_hex(buf, pos, b"crc=", prefix_crc);
@@ -1298,21 +1303,37 @@ fn find_crc_line_start(data: &[u8]) -> Option<usize> {
 
 /// Pull the integer following `seq=` from the prefix. 0 if absent.
 fn parse_seq_line(data: &[u8]) -> u32 {
-    let needle = b"seq=";
+    line_value(data, b"seq=").map_or(0, parse_u32_simple)
+}
+
+/// The value of the first line that starts with `key` (`key` ends in `=`).
+fn line_value<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     let mut i = 0;
     while i < data.len() {
         let at_line_start = i == 0 || data[i - 1] == b'\n';
-        if at_line_start && i + needle.len() <= data.len() && &data[i..i + needle.len()] == needle {
-            let start = i + needle.len();
+        if at_line_start && data[i..].starts_with(key) {
+            let start = i + key.len();
             let mut end = start;
             while end < data.len() && data[end] != b'\n' && data[end] != b'\r' {
                 end += 1;
             }
-            return parse_u32_simple(&data[start..end]);
+            return Some(&data[start..end]);
         }
         i += 1;
     }
-    0
+    None
+}
+
+/// The BOOTMETA layout this build writes and reads: its `format=` line. A key this build does not
+/// know is skipped (a later minor adds keys); another `format` is a layout it cannot read.
+pub const BOOTMETA_FORMAT: u32 = 1;
+
+/// Is `data` a BOOTMETA of [`BOOTMETA_FORMAT`]? A file without the line is one (the images the
+/// build writes carry none). **Canary:** `update-canary-bootmeta-format` reads every format.
+#[must_use]
+pub fn boot_meta_format_ok(data: &[u8]) -> bool {
+    let known = |v: &[u8]| !v.is_empty() && v.iter().all(u8::is_ascii_digit) && parse_u32_simple(v) == BOOTMETA_FORMAT;
+    cfg!(feature = "update-canary-bootmeta-format") || line_value(data, b"format=").map_or(true, known)
 }
 
 /// Parse a u32 from text that may be hex (`0x1234`) or decimal.
@@ -1492,8 +1513,13 @@ pub fn parse_boot_meta(data: &[u8]) -> BootMeta {
     meta
 }
 
-/// Serialize boot metadata to INI text. Returns bytes written.
+/// Serialize boot metadata to INI text, its `format=` line first. Returns bytes written.
 pub fn serialize_boot_meta(meta: &BootMeta, buf: &mut [u8]) -> usize {
+    let pos = write_kv_u32(buf, 0, b"format=", BOOTMETA_FORMAT);
+    pos + serialize_boot_meta_fields(meta, &mut buf[pos..])
+}
+
+fn serialize_boot_meta_fields(meta: &BootMeta, buf: &mut [u8]) -> usize {
     let mut pos = 0;
 
     pos += write_kv(buf, pos, b"active_slot=", slot_char(meta.active_slot));

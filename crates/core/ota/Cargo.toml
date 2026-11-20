@@ -54,6 +54,8 @@ update-canary-kernel-sig = []
 # Takes a kernel-only stream that does not carry its signature where a signature
 # is required (`pure::ota_stream_refused_pure`).
 update-canary-recv-sidecar = []
+# Reads a BOOTMETA of any `format=` as this build's (`pure::boot_meta_format_ok`).
+update-canary-bootmeta-format = []
 # Takes every byte of the stream for the image (the trailing signature file is
 # written and checksummed with it).
 update-canary-split-stream = []

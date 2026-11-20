@@ -54,6 +54,7 @@
 //! ## Boot metadata (`/fat/BOOTMETA`)
 //!
 //! ```text
+//! format=1
 //! active_slot=a
 //! boot_count=0
 //! last_good=a
@@ -71,6 +72,9 @@
 //! sec_epoch_b=0
 //! min_sec_epoch=0
 //! ```
+//!
+//! `format` is the layout ([`pure::BOOTMETA_FORMAT`]): a key this build does not know is skipped,
+//! another `format` is not read; a file without the line is format 1.
 //!
 //! `sec_epoch_a`/`sec_epoch_b` are the epochs of the signed whole-system sets
 //! ([`update`]) the slots hold, and `min_sec_epoch` is the anti-rollback floor
@@ -144,7 +148,7 @@ pub use pure::{
     ota_encode_header, ota_inactive_slot_pure, ota_sidecar_verdict, ota_split_stream, ota_stream_len, ota_stream_refused_pure, SidecarVerdict,
     ota_mark_boot_good_pure, ota_next_seq, ota_parse_header, ota_slot_char,
     ota_pick_boot_meta_record, ota_pick_meta_write_slot, ota_validate_header,
-    parse_boot_meta, parse_boot_meta_record, serialize_boot_meta,
+    boot_meta_format_ok, parse_boot_meta, parse_boot_meta_record, serialize_boot_meta,
     serialize_boot_meta_record,
 };
 
@@ -360,7 +364,7 @@ fn read_boot_meta_stored() -> BootMeta {
         let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
         let n = azos_fs::vfs_read(&mut fd_table, fd, buf.as_mut_ptr(), buf.len());
         azos_fs::vfs_close(&mut fd_table, fd);
-        if n > 0 {
+        if n > 0 && boot_meta_format_ok(&buf[..n as usize]) {
             let meta = parse_boot_meta(&buf[..n as usize]);
             // Warn once per boot, not once per call. `ota_read_boot_meta()` is
             // on hot-ish paths (`ota_slot_info` → `secure_boot_verify_*`, the

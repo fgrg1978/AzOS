@@ -49,6 +49,7 @@ update-canary-stale-epoch = []
 update-canary-root-files = []
 update-canary-kernel-sig = []
 update-canary-recv-sidecar = []
+update-canary-bootmeta-format = []
 update-canary-split-stream = []
 update-canary-sidecar-verify = []
 # Key rotation (crates/core/ota/src/trust.rs): the tests of the on build, and the canaries

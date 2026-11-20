@@ -653,6 +653,70 @@ mod tests {
         assert_eq!(parsed.seq, u32::MAX);
     }
 
+    /// `text` with its `crc=` line: a record whose CRC holds.
+    fn sealed(text: &str) -> Vec<u8> {
+        let mut v = text.as_bytes().to_vec();
+        v.extend_from_slice(format!("crc=0x{:08x}\n", crc32(text.as_bytes())).as_bytes());
+        v
+    }
+
+    /// The record and the plain file open with `format=1`; a record of another format is refused,
+    /// its CRC good though it is, and a file without the line reads as format 1.
+    /// **Canary:** `update-canary-bootmeta-format`.
+    #[test]
+    fn bootmeta_unknown_format_refused() {
+        let rec = record(4, SLOT_B, SLOT_A, 1);
+        let (buf, n) = serialize(&rec);
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(text.starts_with("format=1\nseq=4\n"), "{text}");
+        let mut plain = [0u8; 512];
+        let m = serialize_boot_meta(&rec.meta, &mut plain);
+        assert!(plain[..m].starts_with(b"format=1\n"));
+        let body = &text[..text.find("crc=").unwrap()];
+        assert_eq!(parse_boot_meta_record(&sealed(body)), Some(rec));
+        for later in ["format=2\n", "format=0\n", "format=1x\n"] {
+            let other = body.replacen("format=1\n", later, 1);
+            assert_eq!(parse_boot_meta_record(&sealed(&other)), None, "{later}");
+            assert!(!boot_meta_format_ok(other.as_bytes()));
+        }
+        let unversioned = body.replacen("format=1\n", "", 1);
+        assert_eq!(parse_boot_meta_record(&sealed(&unversioned)), Some(rec));
+    }
+
+    /// A key this build does not know is skipped: a later minor's record reads as the fields it has.
+    #[test]
+    fn bootmeta_unknown_key_skipped() {
+        let rec = record(9, SLOT_A, SLOT_A, 2);
+        let (buf, n) = serialize(&rec);
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        let body = text[..text.find("crc=").unwrap()].replacen("seq=9\n", "seq=9\nlater_key=7\n", 1);
+        assert_eq!(parse_boot_meta_record(&sealed(&body)), Some(rec));
+    }
+
+    /// Every field at its longest and every module floor taken still fit the record buffer.
+    #[test]
+    fn largest_bootmeta_record_fits() {
+        let mut meta = BootMeta {
+            active_slot: SLOT_R, last_good: SLOT_R, boot_count: u32::MAX,
+            fw_version_a: u32::MAX, fw_version_b: u32::MAX, fw_version_r: u32::MAX,
+            image_size_a: u32::MAX, image_size_b: u32::MAX, image_size_r: u32::MAX,
+            image_crc_a: u32::MAX, image_crc_b: u32::MAX, image_crc_r: u32::MAX,
+            min_fw_version: u32::MAX, authenticated_fw_version_a: u32::MAX, authenticated_fw_version_b: u32::MAX,
+            sec_epoch_a: u32::MAX, sec_epoch_b: u32::MAX, min_sec_epoch: u32::MAX,
+            min_key_epoch: u32::MAX, min_key_seq: u32::MAX, min_mod_key_epoch: u32::MAX,
+            bad_slots: (1 << SLOT_A) | (1 << SLOT_B) | (1 << SLOT_R),
+            ..BootMeta::default()
+        };
+        for i in 0..MOD_FLOORS_MAX {
+            let name = [b'A' + i as u8; MOD_FLOOR_NAME_MAX];
+            assert_eq!(meta.raise_mod_floor(&name, u32::MAX), Ok(true));
+        }
+        let rec = BootMetaRecord { meta, seq: u32::MAX };
+        let mut buf = [0u8; META_RECORD_MAX_BYTES];
+        let n = serialize_boot_meta_record(&rec, &mut buf);
+        assert_eq!(parse_boot_meta_record(&buf[..n]), Some(rec));
+    }
+
     // ──────────────────────────────────────────────────────────────────────
     // OT02.B — record-picker (read side)
     // ──────────────────────────────────────────────────────────────────────
