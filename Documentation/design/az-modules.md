@@ -166,7 +166,7 @@ p99.9 of (a) and (b) into the board's placement inputs.
 
 `azos_azmod::Host` is the host's half; the host process supplies the kernel
 calls, its memory, its kit functions and its row's grants
-(`azos_azmod::Platform`). The module window (`LX_MODULE_WINDOW_*`) is split
+(`azos_azmod::Platform`). The module window (`AZ_MODULE_WINDOW_*`) is split
 into two slots: the running module's and its replacement's.
 
 - **Load**: `DOMAIN_MODULE_VERIFY` first (the kernel's verdict on the file
@@ -250,7 +250,7 @@ word of a table at the end of its data, which the host fills with its kit
 functions' addresses. A host rebuild does not invalidate a module. The
 signing tool computes the digests with the code a host loads with
 (`az_bind`, `azos_azmod::bind_slot`) for the window and page size of the
-configuration (`LX_MODULE_WINDOW_BASE`, `LX_MODULE_WINDOW_SIZE`,
+configuration (`AZ_MODULE_WINDOW_BASE`, `AZ_MODULE_WINDOW_SIZE`,
 `PAGE_SHIFT`); a host with another layout refuses the module before it asks
 the kernel (`Refusal::Binding`), and so does one whose relocated text is not
 the bound one.

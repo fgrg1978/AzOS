@@ -22,7 +22,7 @@ use azos_lx_loader::Isa;
 use std::path::PathBuf;
 
 /// The window `make az` binds a module to: Kconfig's defaults of
-/// LX_MODULE_WINDOW_BASE and LX_MODULE_WINDOW_SIZE, 4 KiB pages.
+/// AZ_MODULE_WINDOW_BASE and AZ_MODULE_WINDOW_SIZE, 4 KiB pages.
 const WINDOW: (u64, u64, u64) = (0x0400_0000, 0x0200_0000, 4096);
 const KIT_BASE: u64 = 0x3fff_0000;
 const EXPORTS: [&[u8]; 4] = azos_devif::powermon::module::EXPORTS;

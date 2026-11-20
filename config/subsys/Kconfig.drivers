@@ -1010,6 +1010,38 @@ config AZ_MODULES
       unless FOREIGN_DRIVERS_LX has them). Generic default n: no driver is a
       module unless its placement says so.
 
+config AZ_MODULE_WINDOW_BASE
+    hex "Native module window: base address"
+    default 0x04000000
+    help
+      Lowest user address of the window where a native module host (AZ_MODULES)
+      places the text and data of the .az modules it loads. The host maps each
+      region at an exact address in it (SYS_MO_MAP with MAP_FIXED_NOREPLACE,
+      honoured only for a task that holds a live module token, and only inside
+      the window), and DOMAIN_MODULE_MAP_X refuses text outside it.
+
+      A format constant: the window and the page size are inside every signed
+      module binding (tools/build/az_module.py, `make az`), so a module is
+      refused by a host with another window. Change it only with a re-sign of
+      every module. The build refuses a window that is not page-aligned, that
+      starts below the image and break ceiling (32 MiB), that ends above the
+      vDSO page, or whose end lies more than 128 MiB above the lowest user
+      address (the reach of an aarch64 direct branch, the shortest of the
+      three ISAs). The default, 64 MiB to 96 MiB, is clear of all of that on
+      every board in crates/drivers/base/src/platform.rs.
+
+      Always defined, so the constant exists without AZ_MODULES and without
+      the Linux personality.
+
+config AZ_MODULE_WINDOW_SIZE
+    hex "Native module window: size in bytes"
+    default 0x02000000
+    help
+      Bytes of the native module window (AZ_MODULE_WINDOW_BASE), split in two
+      slots: the running module's and its replacement's. A format constant,
+      bound into every signed module like the base. Address space only:
+      nothing is reserved or committed until a module is placed.
+
 config AZ_MODULES_KERNEL
     # cargo-feature: az-kernel
     bool "Native driver modules loaded into the kernel (ring 0)"

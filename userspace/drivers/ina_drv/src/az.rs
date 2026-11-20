@@ -164,8 +164,8 @@ impl Chip {
         // SAFETY: only `load` touches the buffer, once, from the main thread.
         let file = unsafe { &mut *FILE.get() };
         let len = read_file(PATH, file).ok_or(Refusal::Unsigned)?;
-        let base = azos_limits::LX_MODULE_WINDOW_BASE as u64;
-        let size = azos_limits::LX_MODULE_WINDOW_SIZE as u64;
+        let base = azos_limits::AZ_MODULE_WINDOW_BASE as u64;
+        let size = azos_limits::AZ_MODULE_WINDOW_SIZE as u64;
         let mut chip = Chip { host: Host::new(Proc, ISA, place::RING3, grant::I2C, base, size, PAGE), stats: [0; 4] };
         BUS.store(bus, Ordering::Release);
         let r = chip.host.load(&file[..len], NAME, &class::EXPORTS).map(|_| ());
