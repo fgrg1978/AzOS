@@ -10,6 +10,14 @@ sizes and offsets the tree asserts, record, wire and package format constants
 and their tags, IDL interfaces (id, level, methods in order), libsys's public
 functions and re-exports, the topology keywords and the Kconfig symbol names.
 
+An IDL method's fact is its signature with its delivery and failure
+attributes. Its tuning (`#[deadline_ns]`, `#[budget_us]`) and its effect word
+(`#[effect]`) are `attr IFACE.METHOD.NAME` facts of their own: the tuning is
+never refused, and the effect class only rises, with the interface's level. An
+`#[unstable]` method is a `method~` fact, with `attr~` facts, outside the
+promise: never refused; it becomes stable as a new `method` fact with the
+level raised.
+
 Every surface has a `major.minor` (one or more version specs below: a
 `Version::new(M, m)` constant, a major and a minor constant, or the level of
 each IDL interface), and froze at 1.0 (azos_abi::version::ABI_V1) or at the
@@ -393,7 +401,13 @@ def items(src, code, mask, a, b, scope, pub_scope, out, s, path):
                 digest = hashlib.sha256(norm(code[head_end:body_end]).encode()).hexdigest()[:16]
                 out.append(Fact(f"body {s.ns}{scope}{name}", digest, where))
             if pub_scope == "trait" and "iface" in s.kinds and scope:
-                out.append(Fact(f"method {scope}{name}", norm(" ".join(f"#[{x}]" for x in attrs) + " " + head), where))
+                named = [(re.match(r"\w*", x).group(0), x) for x in attrs]
+                sig = " ".join(f"#[{x}]" for n, x in named if n not in METHOD_ATTRS and n != "unstable")
+                mark = "~" if any(n == "unstable" for n, _ in named) else ""
+                out.append(Fact(f"method{mark} {scope}{name}", norm(sig + " " + head), where))
+                for n, x in named:
+                    if n in METHOD_ATTRS:
+                        out.append(Fact(f"attr{mark} {scope}{name}.{n}", x[len(n):].lstrip("=").strip("()"), where))
         elif cst:
             name = cst.group(1)
             full = code[i:j]
@@ -738,9 +752,27 @@ def spec_name(spec):
     return "+".join(spec) if isinstance(spec, tuple) else spec
 
 
+# IDL method attributes recorded apart from the signature (see the top).
+METHOD_ATTRS = ("deadline_ns", "budget_us", "effect")
+EFFECT_CLASSES = ("safe", "reversible", "irreversible")
+
+
+def outside_promise(key):
+    """An IDL fact a frozen surface never refuses: an unstable method, a tuning value."""
+    return key.startswith(("method~ ", "attr~ ")) or bool(re.match(r"attr \S+\.(?:deadline_ns|budget_us)$", key))
+
+
+def effect_rises(a, b):
+    """Does the `#[effect]` word `b` hold an agent at least as tightly as `a`,
+    and differ: a class no lower and `physical` not dropped?"""
+    rank = lambda v: max((EFFECT_CLASSES.index(w) for w in v.split(",") if w in EFFECT_CLASSES), default=-1)  # noqa: E731
+    phys = lambda v: "physical" in v.split(",")  # noqa: E731
+    return a != b and rank(b) >= rank(a) and phys(b) >= phys(a)
+
+
 def iface_of(key):
     """The interface a key of the IDL surface belongs to, or None."""
-    m = re.match(r"(?:iface|method) (\w+)", key)
+    m = re.match(r"(?:iface|method|attr)~? (\w+)", key)
     return m.group(1) if m else None
 
 
@@ -807,11 +839,22 @@ def compare(old, new, status, only=None):
             elif vn and (not vo or vn[1] > vo[1]):
                 raised = True
         own = spec_keys(surf)
+
+        def level_raised(k):
+            i = iface_of(k)
+            return f"iface {i}" not in o or (int(iface_parts(n.get(f"iface {i}")).get("level", "0") or 0)
+                                             > int(iface_parts(o.get(f"iface {i}")).get("level", "0") or 0))
         for k in dels:
-            if k not in own:
+            if k not in own and not outside_promise(k):
                 breaking.append((k, "removed"))
         for k in chgs:
-            if k in own:
+            if k in own or outside_promise(k):
+                continue
+            if k.startswith("attr ") and k.endswith(".effect"):
+                if not effect_rises(o[k], n[k]):
+                    breaking.append((k, "an effect class lowered"))
+                elif not level_raised(k):
+                    breaking.append((k, "an effect class raised without its level raised"))
                 continue
             if k.startswith("iface "):
                 a, b = iface_parts(o[k]), iface_parts(n[k])
@@ -822,14 +865,10 @@ def compare(old, new, status, only=None):
             if not (raised and grows(k, o[k], n[k])):
                 breaking.append((k, "changed"))
         for k in adds:
-            if k in own:
+            if k in own or outside_promise(k):
                 continue
             i = iface_of(k) if "iface" in VKEYS[surf] else None
-            if i is not None:
-                ok_ = f"iface {i}" not in o or (int(iface_parts(n.get(f"iface {i}")).get("level", "0") or 0)
-                                                > int(iface_parts(o.get(f"iface {i}")).get("level", "0") or 0))
-            else:
-                ok_ = raised
+            ok_ = level_raised(k) if i is not None else raised
             if not ok_:
                 breaking.append((k, "added without its minor raised"))
         if adds or dels or chgs:
@@ -934,7 +973,13 @@ word64! { pub fn wrapped(x: u64) -> u64 { x } }
 pub trait Svc {
     #[op = 3]
     #[idempotent]
+    #[deadline_ns = 5]
+    #[effect(safe)]
     fn get(&mut self, x: u32) -> u64;
+    #[op = 4]
+    #[unstable]
+    #[effect(irreversible)]
+    fn later(&mut self);
 }
 fn put_header(x: u8) -> u8 { x + 1 }
 pub type T = fn(u8) -> u8;
@@ -967,6 +1012,11 @@ def self_test():
     ok({"use a::b::c", "use a::b::d::e", "use a::b::d::f"} <= set(got), "use expansion")
     ok("fn wrapped" in got, "items inside word64!")
     ok(got.get("iface Svc") == "id=7,level=2" and "op=3" in got.get("method Svc.get", ""), "IDL interface")
+    ok(got.get("method Svc.get") == "#[op=3]#[idempotent]fn get(&mut self,x:u32)->u64"
+       and got.get("attr Svc.get.deadline_ns") == "5" and got.get("attr Svc.get.effect") == "safe",
+       f"IDL tuning and effect apart from the signature: {got.get('method Svc.get')}")
+    ok("method~ Svc.later" in got and "method Svc.later" not in got and "attr~ Svc.later.effect" in got,
+       "an unstable IDL method")
     ok("body put_header" in got and "tag azos/test/v1" in got, "body digest and tag")
     ok("kw alpha" in got and "kw beta" in got, "topology keyword arms")
     ok(got.get("type T") == "fn(u8)->u8", f"type alias: {got.get('type T')}")
@@ -1106,6 +1156,35 @@ def self_test():
     renum = copy(ex)
     renum["idl"][iface] = re.sub(r"id=(\d+)", lambda x: f"id={int(x.group(1)) + 1000}", renum["idl"][iface])
     ok(breaks(ex, renum, st_all, ["idl"]) == [iface], "canary: an interface renumbered passed")
+    att = copy(ex)
+    att["idl"]["attr Fresh.go.deadline_ns"] = "1"
+    att["idl"]["iface Fresh"] = "id=999,level=1"
+    att["idl"]["method Fresh.go"] = "#[op=1] fn go(&mut self)"
+    att["idl"]["attr Fresh.go.effect"] = "reversible"
+    att["idl"]["method~ Fresh.soon"] = "#[op=2] fn soon(&mut self)"
+    att["idl"]["attr~ Fresh.soon.effect"] = "irreversible"
+    tuned = copy(att)
+    tuned["idl"]["attr Fresh.go.deadline_ns"] = "2"
+    tuned["idl"]["method~ Fresh.soon"] = "#[op=2] fn soon(&mut self,x:u8)"
+    tuned["idl"]["attr~ Fresh.soon.effect"] = "safe"
+    ok(not breaks(att, tuned, st_all, ["idl"]), "a tuning value or an unstable method changed is refused")
+    del tuned["idl"]["attr Fresh.go.deadline_ns"]
+    del tuned["idl"]["method~ Fresh.soon"]
+    ok(not breaks(att, tuned, st_all, ["idl"]), "a tuning value or an unstable method dropped is refused")
+    low = copy(att)
+    low["idl"]["attr Fresh.go.effect"] = "safe"
+    ok(breaks(att, low, st_all, ["idl"]) == ["attr Fresh.go.effect"], "canary: an effect class lowered passed")
+    low["idl"]["attr Fresh.go.effect"] = "irreversible"
+    ok(breaks(att, low, st_all, ["idl"]) == ["attr Fresh.go.effect"], "canary: an effect raised without the level passed")
+    low["idl"]["iface Fresh"] = "id=999,level=2"
+    ok(not breaks(att, low, st_all, ["idl"]), "an effect raised with the level")
+    gone = copy(att)
+    del gone["idl"]["attr Fresh.go.effect"]
+    ok(breaks(att, gone, st_all, ["idl"]) == ["attr Fresh.go.effect"], "canary: an effect declaration dropped passed")
+    decl = copy(att)
+    decl["idl"]["attr Fresh.go.budget_us"] = "9"
+    decl["idl"]["attr Fresh.other.effect"] = "safe"
+    ok(breaks(att, decl, st_all, ["idl"]) == ["attr Fresh.other.effect"], "canary: an effect declared without the level passed")
     fresh = copy(ex)
     fresh["idl"]["iface Fresh"] = "id=999,level=1"
     fresh["idl"]["method Fresh.go"] = "#[op=1] fn go(&mut self)"
