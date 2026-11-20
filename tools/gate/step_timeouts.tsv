@@ -3,17 +3,18 @@
 # build: cargo's compile phase, until its first `Running` line (cold, on a loaded host).
 # run: one test binary, restarted at each `Running` line. Warm run times measured on
 # 13 suites (slowest net-tests 38 s, fs-tests 13 s, libsys-tests 6 s, the rest under 4 s);
-# the default is 4x the slowest and the quick suites get a floor of 60 s.
-default	3600	150
-sync-tests	3600	60
-abi-tests	3600	60
-regression-tests	3600	60
-sched-policy-tests	3600	60
-trap-tests	3600	60
-mm-tests	3600	60
-linux-abi-tests	3600	60
-linux-rt-tests	3600	60
-seccomp-tests	3600	60
-syscall-tests	3600	60
-fs-tests	3600	60
-libsys-tests	3600	60
+# the limits target hangs (hours), not slowness: the gate runs at load 30-120 on 10 cores,
+# where warm times grow several-fold, so the run limits are 900 s (600 s for the quick suites).
+default	3600	900
+sync-tests	3600	600
+abi-tests	3600	600
+regression-tests	3600	600
+sched-policy-tests	3600	600
+trap-tests	3600	600
+mm-tests	3600	600
+linux-abi-tests	3600	600
+linux-rt-tests	3600	600
+seccomp-tests	3600	600
+syscall-tests	3600	600
+fs-tests	3600	600
+libsys-tests	3600	600
