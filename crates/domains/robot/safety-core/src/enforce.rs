@@ -184,9 +184,9 @@ fn rc_sticks(now: u64, manual: &mut bool) -> Option<(i32, i32)> {
 /// takes its own (`motor_host`'s control-loop contract): each wheel's effect
 /// when the override starts and whenever the sticks change, on the stop's
 /// admission, so a full queue loses the record and never the operator's
-/// control; a lost one is taken again on the next pass. Its end is not an
-/// effect: the loop goes back to the command channel, whose commands have
-/// their own records.
+/// control; a lost one is taken again on the next pass. None is taken while
+/// the halt rule holds (nothing moves, as in `motor_host::through_gate`).
+/// Its end is not an effect: the loop goes back to the command channel.
 #[cfg(all(feature = "rc-input", feature = "effect-gate"))]
 fn rc_record(sticks: Option<(i32, i32)>) {
     use core::sync::atomic::AtomicU64;
@@ -198,7 +198,7 @@ fn rc_record(sticks: Option<(i32, i32)>) {
         return;
     };
     let packed = (l as i16 as u16 as u64) << 16 | r as i16 as u16 as u64;
-    if LAST.load(Ordering::Relaxed) == packed {
+    if LAST.load(Ordering::Relaxed) == packed || azos_robot::motor_halted() {
         return;
     }
     let tid = azos_sched::current_task_tid();
