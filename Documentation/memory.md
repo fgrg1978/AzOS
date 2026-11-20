@@ -979,7 +979,7 @@ is.
 **The swap file** (`MM_SWAP_BACKEND_FILE`) is an area that changes size. The
 VFS makes the file (FAT32, below 4 GiB, or azvol), empties it at every boot and
 pins it: nothing opens, truncates, renames, replaces or removes it, nor
-renames a directory above it (azvol copies a tree to rename it). The
+renames a directory above it (the pin is a path). The
 filesystem reports the sector runs under it (`FileSystem::swap_runs`: a FAT32
 cluster chain, an azvol extent list; azvol's copy on write never moves blocks
 nobody writes through the engine) and the kernel's `SwapDev` cuts each request

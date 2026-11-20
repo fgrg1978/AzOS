@@ -948,6 +948,28 @@ fn rename_needs_no_copy_space() {
     assert_eq!(t["/big2"], Some(pattern(30, 5 * 1024 * 1024)));
 }
 
+/// **A move to another parent keeps the tree sound**: a directory's parent
+/// link follows it, and the check after the commit finds nothing.
+#[test]
+fn rename_across_parents_checks_clean() {
+    let env = TestEnv::leak();
+    let (fs, _) = fresh_fs(env, false);
+    as_task(1);
+    for d in [&b"a"[..], b"a/sub", b"b"] {
+        fs.mkdir(d).unwrap();
+    }
+    put(fs, "a/sub/f", b"deep");
+    put(fs, "a/g", b"file");
+    fs.rename(b"a/sub", b"b/sub2").unwrap();
+    fs.rename(b"a/g", b"b/sub2/g2").unwrap();
+    assert_eq!(fs.rename(b"b", b"b/sub2/x"), Err(FsErr::Invalid));
+    fs.sync().unwrap();
+    assert_eq!(fs.check(false).map(|c| c.problems), Ok(0));
+    assert_eq!(get(fs, "b/sub2/f").as_deref(), Some(&b"deep"[..]));
+    assert_eq!(get(fs, "b/sub2/g2").as_deref(), Some(&b"file"[..]));
+    assert_eq!(get(fs, "a/sub/f"), None);
+}
+
 // ── a descriptor names its inode ──────────────────────────────────
 
 /// What a read or write of a descriptor whose file is gone returns.
@@ -1057,6 +1079,23 @@ fn read_after_unlink_is_stale() {
     assert_eq!(fs.write_at(&h, 0, b"x"), Err(FsErr::Stale));
     assert_eq!(fs.stat(&h), Err(FsErr::Stale));
     assert_eq!(fs.truncate(&h, 0), Err(FsErr::Stale));
+}
+
+/// **A stale write opens no transaction**: another task's change goes
+/// through after it, not `Busy`.
+#[test]
+fn stale_write_opens_no_txn() {
+    let env = TestEnv::leak();
+    let (fs, _) = fresh_fs(env, false);
+    as_task(1);
+    put(fs, "f", b"data");
+    fs.sync().unwrap();
+    let h = fs.handle_key(&key(fs, "f")).unwrap();
+    fs.unlink(&key(fs, "f")).unwrap();
+    fs.sync().unwrap();
+    assert_eq!(fs.write_at(&h, 0, b"x"), Err(FsErr::Stale));
+    as_task(2);
+    assert_eq!(fs.create(&key(fs, "other")), Ok(()));
 }
 
 /// **A file of a discarded transaction is never named again**: the slot's
