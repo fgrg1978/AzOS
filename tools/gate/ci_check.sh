@@ -14990,6 +14990,10 @@ host_job host_canary_row "hyp: L-4 VLPI frame pointers canary" hv-tests canary-r
     the_vlpi_frame_of_a_gicv4_redistributor_has_no_table_pointer_the_host_may_write
 host_job host_canary_row "perm: vdso mprotect canary (host)" syscall-tests vdso-write-canary \
     mprotect_never_makes_the_vdso_writable
+# Kconfig SYSCALL_VDSO_ONLY: the call-site predicate binds the trap PC to its own
+# number's entry (abi-tests vdso_entry_*); the canary checks only the range.
+host_job host_canary_row "vdso-only: entry range canary (host)" abi-tests vdso-entry-range-canary \
+    vdso_entry_wrong_site_refused
 # A Linux module loads only from the signed build-time digest table: the
 # verdict refuses a name with no row (module_tokens::verdict). The canary
 # admits such a name, as a second root of trust would, and the test must fail.
@@ -23607,6 +23611,91 @@ CPU 5 lacks hwcap bits"
     par "core file: a fault (x86)" core_fault_row "core file: a fault (x86)" x86 whole
     par "core file: a fault, cut at the budget (x86)" core_fault_row "core file: a fault, cut at the budget (x86)" x86 cut
     par "core file: a fault, core off canary (x86)" core_fault_row "core file: a fault, core off canary (x86)" x86 off
+    # Kconfig SYSCALL_VDSO_ONLY, end to end on the three ISAs: abitest's `check_vdso_call_site` reads
+    # the vDSO flag and issues getpid raw from its own text. `on`: the trap is refused (Denied) with a
+    # `[VDSO]` record and the task goes on, and the code page survives an unmap (the libsys call after
+    # it still finds its entry). `off`: the same raw trap runs. Canaries, each green only when red:
+    # `entry` (vdso-entry-check-canary: every call site passes) must turn the refusal check FAIL;
+    # `unmap` (vdso-code-unmap-canary: the page can be cleared) must lose the survival check.
+    vdso_only_row() { # vdso_only_row <label> <isa: rv|arm|x86> <on|off|entry|unmap>
+        local label="$1" isa="$2" mode="$3" line feats="" tag cfg log kimg disk why=""
+        printf "  %-26s" "${label}..."
+        mkdir -p "$CI_LOG_DIR"
+        tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
+        log="$CI_LOG_DIR/$tag.log"; kimg="$CI_LOG_DIR/kernel-$tag"; disk="$CI_LOG_DIR/disk-$tag.img"
+        cfg="$(cd "$CI_LOG_DIR" && pwd)/vdso-$tag.config"
+        line="CONFIG_SYSCALL_VDSO_ONLY=y"
+        case "$mode" in
+            off)   line="# CONFIG_SYSCALL_VDSO_ONLY is not set" ;;
+            entry) feats="vdso-entry-check-canary" ;;
+            unmap) feats="vdso-code-unmap-canary" ;;
+        esac
+        rm -f "$log" "$kimg" "$disk"
+        case "$isa" in
+        rv|arm)
+            { grep -v -E '^(# )?CONFIG_SYSCALL_VDSO_ONLY[= ]' "$([ "$isa" = rv ] && echo "$PRIMARY_CONFIG" || echo "$GATE_AARCH64_CONFIG")"; printf '%s\n' "$line"; } >"$cfg" \
+                && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
+                && grep -qxF "$line" "$cfg" \
+                || { bad; echo "      could not make the Kconfig ($cfg)"; return; }
+            if [ "$isa" = rv ]; then
+                KCONFIG_CONFIG="$cfg" kbuild "qemu${feats:+,$feats}" || { bad; echo "      riscv64 kernel did not build"; return; }
+                cp "$KERNEL" "$kimg"
+                make_disk $AZOS_OUT/build/disk-abitest.img; cp $AZOS_OUT/build/disk-abitest.img "$disk"
+            else
+                AARCH64_CONFIG="$cfg" a64_kbuild "qemu${feats:+,$feats}" || { bad; echo "      aarch64 kernel did not build"; return; }
+                cp "$A64_IMG" "$kimg"
+                make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1 || { bad; echo "      disk image build failed"; return; }
+                cp $AZOS_OUT/build/disk-aarch64-abitest.img "$disk"
+            fi
+            par_ready
+            while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+            if [ "$isa" = rv ]; then
+                "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
+                    -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+            else
+                "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" -global virtio-mmio.force-legacy=false \
+                    -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+            fi
+            local pid=$! i=0
+            while [ "$i" -lt 300 ] && kill -0 "$pid" 2>/dev/null; do
+                grep -aqE "ABITEST\] [0-9]+ check\(s\) run|Killing user|KERNEL PANIC" "$log" 2>/dev/null && break
+                i=$((i + 1)); sleep 1
+            done
+            sleep 3; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null ;;
+        x86)
+            { cat "config/defconfigs/$(gate_defc x86 qemu).config"; echo "$GATE_KCONFIG_EXTRA"; printf '%s\n' "$line"; } >"$cfg.def"
+            X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-vdso.elf \
+            X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg.def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-vdso-$mode.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-vdso-$mode X86_64_IMG=$AZOS_OUT/build/kernel-x86_64-vdso.elf" \
+                x86_kbuild "$feats" "$kimg" || { bad; echo "      make x86_64 did not build"; return; }
+            grep -qxF "$line" "$AZOS_OUT/build/x86_64-vdso-$mode.config" || { bad; echo "      the x86_64 config lost: $line"; return; }
+            make $AZOS_OUT/build/disk-x86_64-abitest.img >/dev/null 2>&1 || { bad; echo "      disk image build failed"; return; }
+            cp $AZOS_OUT/build/disk-x86_64-abitest.img "$disk"
+            par_ready
+            x86_qemu "$kimg" "$log" 300 'ABITEST\] [0-9]+ check\(s\) run|Killing user|KERNEL PANIC' -smp 2 \
+                -drive "file=$disk,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 \
+                || { rm -f "$kimg" "$kimg.features" "$disk"; return; }
+            sleep 1 ;;
+        esac
+        rm -f "$kimg" "$kimg.features" "$disk"
+        local refused='ok   vdso-only: a raw native trap is refused' survives='ok   vdso-only: the code page survives an unmap'
+        case "$mode" in
+            on)    grep -aqF "$refused" "$log" || why="the raw trap was not refused"
+                   grep -aqF "$survives" "$log" || why="${why:+$why; }the code page did not survive an unmap"
+                   grep -aqE '^\[VDSO\] tid=[0-9]+ syscall [0-9]+ refused: trap at 0x[0-9a-f]+ is not its vDSO entry' "$log" || why="${why:+$why; }no [VDSO] record" ;;
+            off)   grep -aqF 'ok   vdso-off: a raw native trap runs' "$log" || why="the raw trap did not run with the option off" ;;
+            entry) grep -aqF 'FAIL  vdso-only: a raw native trap is refused' "$log" || why="canary did not bite: the refusal check did not fail" ;;
+            unmap) grep -aqF "$refused" "$log" || why="the canary build lost the refusal too"
+                   grep -aqF "$survives" "$log" && why="canary did not bite: the code page survived" ;;
+        esac
+        if [ -z "$why" ]; then ok; rm -f "$log" "$cfg" "$cfg.def"; return; fi
+        bad; echo "      $why"; grep -aE "ABITEST\].*vdso|\[VDSO\]|Killing user" "$log" | sed -n 1,6p | sed 's/^/      /'; echo "      kept: $log"
+    }
+    for vdso_isa in rv arm x86; do
+        par "vdso-only: raw trap refused ($vdso_isa)" vdso_only_row "vdso-only: raw trap refused ($vdso_isa)" "$vdso_isa" on
+        par "vdso-only: off, raw trap runs ($vdso_isa)" vdso_only_row "vdso-only: off, raw trap runs ($vdso_isa)" "$vdso_isa" off
+        par "vdso-only: entry check canary ($vdso_isa)" vdso_only_row "vdso-only: entry check canary ($vdso_isa)" "$vdso_isa" entry
+        par "vdso-only: code unmap canary ($vdso_isa)" vdso_only_row "vdso-only: code unmap canary ($vdso_isa)" "$vdso_isa" unmap
+    done
     # The `# leak:` note: the runtime canary kheap-leak-kept leaves one 24-byte block allocated in an early
     # test, and the note must name it.
     KTEST_NOTE_RE=$'^# leak: kheap_leaks_reports_a_block_nobody_freed: 1 blocks, 24 bytes still allocated\n^#   block 0x[0-9a-f]+ size 24 '
