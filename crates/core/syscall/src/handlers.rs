@@ -3979,6 +3979,9 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
         if azos_mm::vmm::va_is_kernel_mapped(va) { return -1; }
         va += page_size;
     }
+    if azos_mm::vdso::code_page_pinned(start, end) {
+        return azos_abi::error::Status::Denied.to_syscall_ret();
+    }
     // Release the frames, do not merely forget them.
     //
     // This loop used to call `vmm::unmap`, which clears the PTE and frees

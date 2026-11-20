@@ -667,12 +667,8 @@ fn take_leaf0(pt_phys: usize, vaddr: usize, free: bool, defer: bool) -> Took {
     // merge put in this table) is not the task's to clear or hand to the
     // frame free.
     if !user_may_modify(l0, vaddr, 0) { return Took::Refused; }
-    // Kconfig SYSCALL_VDSO_ONLY: the code page's address is the one place the
-    // kernel takes a native trap from, so no task may clear it to map its own
-    // code there. Gate canary `vdso-code-unmap-canary`: the leaf is cleared.
-    if azos_limits::SYSCALL_VDSO_ONLY && !cfg!(feature = "vdso-code-unmap-canary")
-        && ARCH.pte_phys(l0) == crate::vdso::code_page_phys()
-    {
+    // Kconfig SYSCALL_VDSO_ONLY: the code page stays (`vdso::code_page_pinned`).
+    if crate::vdso::code_page_pinned(vaddr, vaddr + 1) && ARCH.pte_phys(l0) == crate::vdso::code_page_phys() {
         return Took::Refused;
     }
 
