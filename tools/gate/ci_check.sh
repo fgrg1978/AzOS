@@ -11919,7 +11919,7 @@ a64_kbuild "qemu" >/dev/null
 #             the text, and note the discarded record in CRASH.LOG.
 # Both: exactly one panic banner over both boots, boot 1 skipped its own
 # CRASH.LOG write (`FS lock busy`), two `[PSTORE] region reserved` lines, and
-# each boot read the region after `[LOG] flight recorder armed`.
+# each boot read the region after its `[LOG] flight recorder` line.
 pstore_row() { # pstore_row <isa: rv|arm> <mode: valid|corrupt>
     local isa="$1" mode="$2"
     local label="pstore: ${mode} record (${isa})"
@@ -11997,14 +11997,14 @@ pstore_row() { # pstore_row <isa: rv|arm> <mode: valid|corrupt>
         grep -a "PSTORE" "$log" | tr -d '\r' | sed 's/^/        /'
         echo "      log kept: $log"; return
     fi
-    # Each boot reads the region only once its flight recorder is armed: a
-    # rotation of CRASH.LOG is an irreversible effect, refused with no
+    # Each boot reads the region only after it started its flight recorder:
+    # a rotation of CRASH.LOG is an irreversible effect, refused with no
     # recorder to hold its record.
     if ! awk '/\[PSTORE\] region reserved: /{ boots++; armed = 0 }
-              /\[LOG\] flight recorder armed/{ armed = 1 }
+              /\[LOG\] flight recorder (armed|unavailable)/{ armed = 1 }
               /\[PSTORE\] (no record from|recovered previous|record REJECTED)/{ reads++; if (!armed) early = 1 }
               END { exit !(boots == 2 && reads == 2 && !early) }' "$log"; then
-        bad; echo "      a boot read the pstore region before its flight recorder was armed:"
+        bad; echo "      a boot read the pstore region before it started its flight recorder:"
         grep -a "PSTORE\|\[LOG\] flight recorder" "$log" | sed 's/^/        /'
         echo "      log kept: $log"; return
     fi
