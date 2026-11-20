@@ -136,7 +136,7 @@ fn waits_at_the_bound_succeed() {
 }
 
 #[test]
-fn ring_past_the_bound_is_a_cycle() {
+fn ring_past_bound_is_cycle() {
     let _g = setup();
     // PI_MAX_DEPTH + 1 owners in a ring: the root's wait on the last object
     // closes it at link PI_MAX_DEPTH + 1, one past what the walk follows.

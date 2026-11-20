@@ -1509,6 +1509,7 @@ pub fn stats() -> WalkStats {
 pub struct WalkStats {
     pub walks: u64,
     pub steps: u64,
+    /// Walks cut at PI_MAX_DEPTH with inheritance left, and waits refused past it.
     pub depth_capped: u64,
     pub deadlocks: u64,
     /// Objects detached from an exiting owner that still had waiters and
