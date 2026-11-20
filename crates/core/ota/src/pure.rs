@@ -515,16 +515,24 @@ impl BootMeta {
     }
 
     /// What a device reads from a BOOTMETA of a format it cannot read: fail closed. Every floor is
-    /// `u32::MAX`, so no slot clears the boot floor, no update or package is admitted, and the key
-    /// set's floor and `min_key_seq` retire every key and call the chain cut.
+    /// `u32::MAX`, so no A/B slot clears the boot floor, no update or package is admitted, and the
+    /// key set's floor and `min_key_seq` retire every key and call the chain cut. The slot is the
+    /// recovery slot, which the boot floor exempts: the signed recovery image still boots, and from
+    /// it alone the record may be repaired ([`ota_repair_allowed_pure`]). **Canaries:**
+    /// `update-canary-refused-floors` leaves the floors at 0, `update-canary-refused-slot` the slot at A.
     #[must_use]
     pub const fn refused() -> Self {
         let mut m = Self::default();
-        m.min_fw_version = u32::MAX;
-        m.min_sec_epoch = u32::MAX;
-        m.min_key_epoch = u32::MAX;
-        m.min_key_seq = u32::MAX;
-        m.min_mod_key_epoch = u32::MAX;
+        let top = if cfg!(feature = "update-canary-refused-floors") { 0 } else { u32::MAX };
+        m.min_fw_version = top;
+        m.min_sec_epoch = top;
+        m.min_key_epoch = top;
+        m.min_key_seq = top;
+        m.min_mod_key_epoch = top;
+        if !cfg!(feature = "update-canary-refused-slot") {
+            m.active_slot = SLOT_R;
+            m.last_good = SLOT_R;
+        }
         m.refused = true;
         m
     }
@@ -1041,6 +1049,66 @@ pub enum BootFloorRefusal {
     FwBelowFloor { fw_version: u32, floor: u32 },
     /// The slot's signed set has an epoch below `min_sec_epoch`.
     EpochBelowFloor { epoch: u32, floor: u32 },
+}
+
+/// The floors a recovery boot can still read while BOOTMETA is refused: the key chain's own (its
+/// epoch floors and sequence number), the hardware epoch floor, the recovery image's signed version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct KnownFloors {
+    pub fw_version: u32,
+    pub sec_epoch: u32,
+    pub key_epoch: u32,
+    pub key_seq: u32,
+    pub mod_key_epoch: u32,
+}
+
+/// Why a repair of BOOTMETA was not made. Nothing is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepairRefusal {
+    /// BOOTMETA is not refused: an ordinary write keeps it.
+    NotRefused = 1,
+    /// Not running the recovery slot: only the signed recovery image repairs.
+    NotRecovery = 2,
+    /// The record would hold a floor below one the boot can still read.
+    FloorLowered = 3,
+    /// A floor could not be read, or the record did not read back.
+    Storage = 4,
+}
+
+/// The record a recovery boot writes over a refused BOOTMETA: this build's format, the recovery
+/// slot active and last good, every floor at what the boot can still read.
+#[must_use]
+pub const fn ota_repair_meta_pure(known: &KnownFloors) -> BootMeta {
+    let mut m = BootMeta::default();
+    m.active_slot = SLOT_R;
+    m.last_good = SLOT_R;
+    m.min_fw_version = known.fw_version;
+    m.min_sec_epoch = known.sec_epoch;
+    m.min_key_epoch = known.key_epoch;
+    m.min_key_seq = known.key_seq;
+    m.min_mod_key_epoch = known.mod_key_epoch;
+    m
+}
+
+/// May `meta` replace a refused BOOTMETA? Only from the refused state, only on the recovery slot, and
+/// with no floor below what the boot can still read. **Canary:** `update-canary-repair-floor` skips
+/// the floor rule.
+pub fn ota_repair_allowed_pure(refused: bool, running: Option<u8>, meta: &BootMeta, known: &KnownFloors) -> Result<(), RepairRefusal> {
+    if !refused {
+        return Err(RepairRefusal::NotRefused);
+    }
+    if running != Some(SLOT_R) {
+        return Err(RepairRefusal::NotRecovery);
+    }
+    let kept = meta.min_fw_version >= known.fw_version
+        && meta.min_sec_epoch >= known.sec_epoch
+        && meta.min_key_epoch >= known.key_epoch
+        && meta.min_key_seq >= known.key_seq
+        && meta.min_mod_key_epoch >= known.mod_key_epoch;
+    if !kept && !cfg!(feature = "update-canary-repair-floor") {
+        return Err(RepairRefusal::FloorLowered);
+    }
+    Ok(())
 }
 
 /// The anti-rollback floors, asked at boot of the slot that verified. The

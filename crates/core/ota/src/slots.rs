@@ -116,6 +116,44 @@ pub fn ota_write_boot_meta(meta: &BootMeta) {
     fs_write_plain_boot_meta(meta);
 }
 
+/// Steer the next boot to the recovery slot while BOOTMETA is refused: only the plain file U-Boot reads
+/// is written, the refused state ([`BootMeta::refused`], slot R); the records stay as they are. Whether
+/// the file read back names R.
+pub fn ota_steer_refused_to_recovery() -> bool {
+    fs_write_plain_boot_meta(&BootMeta::refused());
+    crate::read_plain_boot_meta().is_some_and(|m| m.active_slot == SLOT_R)
+}
+
+/// The floors this boot can still read with BOOTMETA refused; `None` when one cannot be read.
+fn known_floors() -> Option<KnownFloors> {
+    let fw_version = crate::secure_boot::secure_boot_recovery_fw_version()?;
+    #[cfg(feature = "key-rotation")]
+    let (key_epoch, mod_key_epoch, key_seq) = crate::keyset_dev::chain_floors()?;
+    #[cfg(not(feature = "key-rotation"))]
+    let (key_epoch, mod_key_epoch, key_seq) = (0, 0, 0);
+    Some(KnownFloors { fw_version, sec_epoch: crate::floor::lift(0), key_epoch, key_seq, mod_key_epoch })
+}
+
+/// Rewrite a refused BOOTMETA from the signed recovery image: a record of this build's format, both
+/// files and the plain one, every floor at what the boot can still read
+/// ([`pure::ota_repair_allowed_pure`]). The record written, read back; the caller records the decision.
+pub fn ota_repair_boot_meta() -> Result<BootMeta, RepairRefusal> {
+    let (a, b) = ota_read_boot_meta_records();
+    let refused = ota_boot_meta_state(a, b) == MetaState::Refused;
+    let known = known_floors().ok_or(RepairRefusal::Storage)?;
+    let meta = pure::ota_repair_meta_pure(&known);
+    pure::ota_repair_allowed_pure(refused, running_slot(), &meta, &known)?;
+    let rec = BootMetaRecord { meta, seq: 1 };
+    fs_write_meta_record(OTA_META_PATH_A, &rec);
+    fs_write_meta_record(OTA_META_PATH_B, &rec);
+    fs_write_plain_boot_meta(&meta);
+    let (a, b) = ota_read_boot_meta_records();
+    match ota_boot_meta_state(a, b) {
+        MetaState::Record(r) if r.meta == meta => Ok(meta),
+        _ => Err(RepairRefusal::Storage),
+    }
+}
+
 /// Apply boot metadata to runtime atomics.
 pub fn ota_apply_meta(meta: &BootMeta) {
     CFG_OTA_ACTIVE_SLOT.store(u32::from(meta.active_slot), Ordering::Release);

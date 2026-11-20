@@ -483,6 +483,8 @@ pub enum Rule {
     /// topology's real-time rows with Kconfig `IRQ_INLINE_REFUSES_RT`: the
     /// boot stops.
     IrqInline,
+    /// A refused BOOTMETA was rewritten from the signed recovery image, or refused (`azos_ota::ota_repair_boot_meta`).
+    BootMetaRepair,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -1698,6 +1700,14 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["lines", "cause", "rt_rows"],
         rejected_if_yes: "halt the boot: no real-time row is admitted beside the unbudgeted lines, or Kconfig IRQ_INLINE_REFUSES_RT is off, or the cause is a line registered after the boot or an ISA that threads none",
         rejected_if_no: "run the kernel's lines unbudgeted in the interrupt handler: the real-time rows were admitted on a CPU whose load does not count that time",
+    },
+    RuleInfo {
+        // Subject: `azos_ota::RepairRefusal`'s code, 0 when written.
+        name: "boot-meta-repair",
+        subject: "refusal",
+        fields: ["fw_floor", "epoch_floor", "key_seq"],
+        rejected_if_yes: "-",
+        rejected_if_no: "keep BOOTMETA refused: a record written from another slot, or below a floor the boot can still read, would lower the device's rollback floors",
     },
 ];
 

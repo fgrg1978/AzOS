@@ -20,6 +20,7 @@ pub(super) fn cmd_ota(args: &[&[u8]; MAX_ARGS], argc: usize) {
         azos_records::kconsoleln!("  verify       — CRC-32 check firmware slots");
         azos_records::kconsoleln!("  rollback     — revert to last good slot");
         azos_records::kconsoleln!("  keys [apply <path>] — the update key set; apply a signed record file");
+        azos_records::kconsoleln!("  bootmeta repair — rewrite a refused BOOTMETA (recovery slot only)");
         return;
     }
 
@@ -29,6 +30,8 @@ pub(super) fn cmd_ota(args: &[&[u8]; MAX_ARGS], argc: usize) {
         cmd_ota_verify();
     } else if args[1] == b"rollback" {
         cmd_ota_rollback();
+    } else if args[1] == b"bootmeta" && argc >= 3 && args[2] == b"repair" {
+        cmd_ota_bootmeta_repair();
     } else if args[1] == b"keys" {
         #[cfg(feature = "key-rotation")]
         crate::keys::cmd_ota_keys(args, argc);
@@ -89,6 +92,28 @@ fn cmd_ota_verify() {
                 label, size, crc);
         }
     }
+}
+
+/// `ota bootmeta repair`: rewrite a refused BOOTMETA from the recovery image, recorded either way.
+fn cmd_ota_bootmeta_repair() {
+    if !authority::check_power_row(authority_policy::CMD_OTA_BOOTMETA_REPAIR) {
+        return;
+    }
+    #[cfg(feature = "boot-slots")]
+    match azos_ota::ota_repair_boot_meta() {
+        Ok(m) => {
+            let floors = [u64::from(m.min_fw_version), u64::from(m.min_sec_epoch), u64::from(m.min_key_seq)];
+            azos_decision::record(azos_decision::Rule::BootMetaRepair, azos_decision::Verdict::Admit, 0, floors);
+            azos_records::kconsoleln!("[OTA] BOOTMETA repaired: min_fw_version={} min_sec_epoch={} min_key_seq={}; reboot",
+                m.min_fw_version, m.min_sec_epoch, m.min_key_seq);
+        }
+        Err(why) => {
+            azos_decision::record(azos_decision::Rule::BootMetaRepair, azos_decision::Verdict::Refuse, why as u32, [0; 3]);
+            azos_records::kconsoleln!("[OTA] BOOTMETA repair REFUSED: {:?}", why);
+        }
+    }
+    #[cfg(not(feature = "boot-slots"))]
+    azos_records::kconsoleln!("[OTA] 'ota bootmeta repair' needs the A/B slots (BOOT_SLOTS)");
 }
 
 fn cmd_ota_rollback() {

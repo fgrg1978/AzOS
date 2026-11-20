@@ -69,6 +69,10 @@ update-canary-meta-refused-open = []
 update-canary-bootmeta-unknown-key = []
 # Takes a proof trailer head of any version (`pure::ota_parse_proof_head`).
 update-canary-proof-head = []
+# The refused BOOTMETA state keeps floors at 0, or slot A; a repair may lower a floor (`pure.rs`).
+update-canary-refused-floors = []
+update-canary-refused-slot = []
+update-canary-repair-floor = []
 # Takes every byte of the stream for the image (the trailing signature file is
 # written and checksummed with it).
 update-canary-split-stream = []

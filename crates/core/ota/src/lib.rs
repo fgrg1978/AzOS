@@ -137,7 +137,7 @@ pub mod vfs_store;
 // Re-export all pure constants, types, and functions for backwards compat.
 pub use pure::{
     BootMeta, BootMetaRecord, BootValidateOutcome, Crc32State, OtaHeader,
-    StagedSet, SwitchRefusal, ota_install_refused_pure, ota_kernel_install_pure, ota_switch_pure, ota_update_allowed_pure,
+    StagedSet, SwitchRefusal, KnownFloors, RepairRefusal, ota_install_refused_pure, ota_kernel_install_pure, ota_switch_pure, ota_update_allowed_pure,
     OTA_FLAG_COMPRESSED, OTA_FLAG_SIGNED, OTA_HEADER_SIZE, OTA_HEADER_VERSION, OTA_MAGIC,
     OTA_PLATFORM_K1, OTA_PLATFORM_QEMU, OTA_PLATFORM_VF2,
     SLOT_A, SLOT_B, SLOT_R,
@@ -397,6 +397,21 @@ fn read_boot_meta_stored() -> BootMeta {
     }
 
     BootMeta::default()
+}
+
+/// The plain `/fat/BOOTMETA` U-Boot reads, when it is of this build's format.
+#[cfg(feature = "boot-slots")]
+pub(crate) fn read_plain_boot_meta() -> Option<BootMeta> {
+    let mut fd_table = azos_fs::ScratchFds::new();
+    let fd = azos_fs::vfs_open(&mut fd_table, OTA_META_PATH, azos_fs::O_RDONLY);
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
+    let n = azos_fs::vfs_read(&mut fd_table, fd, buf.as_mut_ptr(), buf.len());
+    azos_fs::vfs_close(&mut fd_table, fd);
+    let text = buf.get(..usize::try_from(n).ok()?)?;
+    (!text.is_empty() && boot_meta_format_ok(text, false)).then(|| parse_boot_meta(text))
 }
 
 /// The state of a BOOTMETA this build may not read ([`BootMeta::refused`]), said once per boot.

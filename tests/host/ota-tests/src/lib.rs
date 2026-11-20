@@ -760,6 +760,56 @@ mod tests {
         assert!(!ota_check_rollback_pure(u32::MAX - 1, closed.min_fw_version));
     }
 
+    /// With BOOTMETA refused an A/B slot clears no boot floor. **Canary:** `update-canary-refused-floors`.
+    #[test]
+    fn refused_normal_slot_refused() {
+        let m = BootMeta::refused();
+        for slot in [SLOT_A, SLOT_B] {
+            assert!(ota_boot_floor_pure(slot, u32::MAX - 1, 7, m.min_fw_version, m.min_sec_epoch).is_err(), "slot {slot}");
+        }
+    }
+
+    /// With BOOTMETA refused the signed recovery image still boots: the state names it, and the boot
+    /// floor exempts it. **Canary:** `update-canary-refused-slot`.
+    #[test]
+    fn refused_recovery_still_boots() {
+        let m = BootMeta::refused();
+        assert_eq!((m.active_slot, m.last_good), (SLOT_R, SLOT_R));
+        assert_eq!(ota_boot_floor_pure(SLOT_R, 1, 0, m.min_fw_version, m.min_sec_epoch), Ok(()));
+    }
+
+    /// The repair is made only from the refused state, only on the recovery slot, and lowers no floor the
+    /// boot can still read. **Canary:** `update-canary-repair-floor`.
+    #[test]
+    fn recovery_cannot_lower_a_floor() {
+        let known = KnownFloors { fw_version: 9, sec_epoch: 4, key_epoch: 2, key_seq: 6, mod_key_epoch: 1 };
+        let meta = ota_repair_meta_pure(&known);
+        assert_eq!(ota_repair_allowed_pure(true, Some(SLOT_R), &meta, &known), Ok(()));
+        assert_eq!((meta.active_slot, meta.min_key_seq, meta.refused), (SLOT_R, 6, false));
+        assert_eq!(ota_repair_allowed_pure(false, Some(SLOT_R), &meta, &known), Err(RepairRefusal::NotRefused));
+        for running in [Some(SLOT_A), Some(SLOT_B), None] {
+            assert_eq!(ota_repair_allowed_pure(true, running, &meta, &known), Err(RepairRefusal::NotRecovery));
+        }
+        let lowered: [fn(&mut BootMeta); 5] = [
+            |m| m.min_fw_version -= 1, |m| m.min_sec_epoch -= 1, |m| m.min_key_epoch -= 1,
+            |m| m.min_key_seq -= 1, |m| m.min_mod_key_epoch -= 1,
+        ];
+        for (i, lower) in lowered.iter().enumerate() {
+            let mut m = meta;
+            lower(&mut m);
+            assert_eq!(ota_repair_allowed_pure(true, Some(SLOT_R), &m, &known), Err(RepairRefusal::FloorLowered), "floor {i}");
+        }
+    }
+
+    /// With BOOTMETA refused, recovery admits no update: no system set clears the epoch floor and no
+    /// image the firmware floor. **Canary:** `update-canary-refused-floors`.
+    #[test]
+    fn recovery_cannot_apply_an_update() {
+        let m = BootMeta::refused();
+        assert!(ota_update_allowed_pure(&m, u32::MAX - 1, u32::MAX - 1).is_err());
+        assert!(!ota_check_rollback_pure(u32::MAX - 1, m.min_fw_version));
+    }
+
     /// A key this build does not know is skipped: a later minor's record reads as the fields it has.
     /// **Canary:** `update-canary-bootmeta-unknown-key`.
     #[test]
