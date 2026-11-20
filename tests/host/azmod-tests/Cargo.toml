@@ -35,6 +35,8 @@ ring0-bound-base-canary = ["azos_azmod/ring0-bound-base-canary"]            # ri
 ring0-exec-early-canary = ["azos_azmod/ring0-exec-early-canary"]            # ring0_text_never_wx
 ring0-unload-keeps-grant-canary = ["azos_azmod/ring0-unload-keeps-grant-canary"]  # ring0_unload_revokes_all
 kit-stubs-all-canary = ["azos_azmod/kit-stubs-all-canary"]                  # older_minor_keeps_its_text
+hardening-ignored-canary = ["azos_azmod/hardening-ignored-canary"]          # ring0_refuses_weaker_module
+hardening-bits-unchecked-canary = ["azos_drvkit/hardening-bits-unchecked-canary"]  # unknown_hardening_bit_is_refused
 
 [profile.release]
 overflow-checks = true

@@ -55,6 +55,7 @@ The object carries one non-allocated note, `.note.azos.module` (owner
 | `caps` | The grants it asks for (`az::grant`: `I2C`, `MMIO`, `IRQ`, `DMA`) |
 | `class` | `NORMAL`, `RT`, `BEFORE_DEVHOST`, `SAFETY_READ` (`az::class`) |
 | `placements` | The placements it allows: `STATIC` (`y`), `KERNEL` (`d`), `RING3` (`m`) |
+| `hardening` | The build defences the object was compiled with (`az::hardening`: `LANDING_PADS`, `RETURN_SIGNED`, `INDIRECT_THUNK`), written by `make az`; an unknown bit refuses the note |
 | `latency_budget_us`, `irq_rate_hz`, `ops_per_period` | What the automatic choice weighs |
 | `name` | Up to 16 printable bytes |
 
@@ -295,8 +296,12 @@ host loads, built once for both rings, and the same lifecycle
   needs and ring 3 runs as it is, since the kit and the class exports pass
   integers only. Its text is relative to itself and its data (aarch64 and
   riscv64 static, x86_64 PIE with PLT calls), and every function starts with
-  a landing pad (`bti c`, `endbr64`). The tool refuses an object that names
-  an FP or SIMD register.
+  a landing pad (`bti c`, `endbr64`). It is built with the strictest
+  defences any kernel of the ISA has, so one object serves every placement:
+  aarch64 `bti,pac-ret`, x86_64 IBT and retpolines of its own (the kernel's
+  thunk is out of a ring-3 module's reach). The tool writes them into the
+  note's `hardening` byte, and refuses an object that names an FP or SIMD
+  register or that claims retpolines and still branches indirectly.
 - **Verification.** The same checks as `DOMAIN_MODULE_VERIFY`, on the file in
   kernel memory and before any byte of the payload is parsed
   (`module_ops::verify_az_kernel`): a module key and no other role's key, a
@@ -304,6 +309,10 @@ host loads, built once for both rings, and the same lifecycle
   A refusal is recorded. A driver on the safety-read list is refused by its
   signed name, whatever its note says, and the admission at `KERNEL` refuses
   a note that does not allow the kernel or a class that must be linked in.
+  A module whose `hardening` lacks a defence the kernel was built with
+  (`A64_BTI`, `A64_PAUTH`, `X86_CET_IBT` not `n`; `X86_MIT_SPECTRE_V2` =
+  probe, the thunk build) is refused before anything is written
+  (`Refusal::Hardening`, the missing bits); a ring-3 host requires none.
 - **Where it runs.** RAM reserved at boot (`AZ_KMOD_POOL_KIB`, two slots: the
   running module's and its replacement's), reached only through the RAM map,
   whose megapages over it are split then, while one CPU runs; afterwards only
@@ -371,7 +380,8 @@ byte for byte, canary `ring0-bound-base-canary`), `ring0_kit_calls_are_direct`,
 `ring0_text_never_wx` (canary `ring0-exec-early-canary`),
 `ring0_unload_revokes_all` (canary `ring0-unload-keeps-grant-canary`),
 `ring0_replace_swaps_slots`, `ring0_refuses_linked_only` (canary
-`placement-ignored-canary`), `ring0_needs_landing_pads`; QEMU (`drvkaz_row`)
+`placement-ignored-canary`), `ring0_needs_landing_pads`,
+`ring0_refuses_weaker_module` (canary `hardening-ignored-canary`); QEMU (`drvkaz_row`)
 `drivers: INA219.AZ in ring 0` (load, readings, then replace, unload and
 load again), `drivers: tampered .az refused in ring 0`.
 
@@ -387,7 +397,9 @@ same records and the same register writes). Canaries:
 `import-any-canary`, `kit-major-ignored-canary`. The kit minor:
 `older_minor_keeps_its_text` (the suite's host table has one
 symbol of the next minor, `azos_azmod/kit-grown-fixture`; canary
-`kit-stubs-all-canary`). `tests/host/seccomp-tests`
+`kit-stubs-all-canary`). The hardening byte: `module_declares_its_build`,
+`hardening_byte_round_trips`, `unknown_hardening_bit_is_refused` (canary
+`hardening-bits-unchecked-canary`). `tests/host/seccomp-tests`
 with and without `az-modules`. QEMU (`tools/gate/ci_check.sh`, `drvaz_row`):
 the INA219 served from the module, and a tampered module refused.
 

@@ -92,6 +92,16 @@ fn find(hay: &[u8], needle: &[u8]) -> usize {
     hay.windows(needle.len()).position(|w| w == needle).expect("pattern in the object")
 }
 
+/// What `make az` builds each ISA's object with (tools/build/az_module.py).
+fn built_hardening(isa: Isa) -> u8 {
+    use az::hardening::{INDIRECT_THUNK, LANDING_PADS, RETURN_SIGNED};
+    match isa {
+        Isa::Riscv64 => 0,
+        Isa::Aarch64 => LANDING_PADS | RETURN_SIGNED,
+        Isa::X86_64 => LANDING_PADS | INDIRECT_THUNK,
+    }
+}
+
 /// The note's descriptor offset in `obj`.
 fn note_desc(obj: &[u8]) -> usize {
     find(obj, b"AzOS\0") + 8
@@ -381,6 +391,49 @@ fn older_minor_keeps_its_text() {
         assert_eq!(adm.stub_offset(own.len()), None, "{name}: no stub past its minor's");
         let mut h = host(isa);
         h.load(&file, b"INA219.AZ", &EXPORTS).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    }
+}
+
+/// The note declares what `make az` built the object with.
+#[test]
+fn module_declares_its_build() {
+    for (name, isa) in ISAS {
+        let p = payload(&module(name));
+        let d = note_desc(&p);
+        let note = az::Note::decode(&p[d..d + az::NOTE_DESC_LEN]).unwrap();
+        assert_eq!(note.hardening, built_hardening(isa), "{name}");
+    }
+}
+
+/// Byte 10 of the note is the hardening bits, byte 11 stays zero, and a bit
+/// this kit does not know refuses the note.
+#[test]
+fn hardening_byte_round_trips() {
+    let p = payload(&module("aarch64"));
+    let d = note_desc(&p);
+    let mut desc = p[d..d + az::NOTE_DESC_LEN].to_vec();
+    for bits in 0..=az::hardening::ALL {
+        desc[10] = bits;
+        assert_eq!(az::Note::decode(&desc).map(|n| n.hardening), Some(bits), "{bits:#x}");
+    }
+    desc[10] = az::hardening::ALL + 1;
+    assert_eq!(az::Note::decode(&desc), None, "unknown bit");
+    desc[10] = 0;
+    desc[11] = 1;
+    assert_eq!(az::Note::decode(&desc), None, "byte 11");
+}
+
+/// A signed note that claims a defence this kit does not know is refused.
+/// **Canary** `hardening-bits-unchecked-canary`.
+#[test]
+fn unknown_hardening_bit_is_refused() {
+    for (name, isa) in ISAS {
+        let mut p = payload(&module(name));
+        let d = note_desc(&p);
+        p[d + 10] |= 1 << 7;
+        let mut h = host(isa);
+        assert_eq!(h.load(&sign(&p, RsigKind::Module, 0), b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Note), "{name}");
+        assert!(h.platform.maps.is_empty(), "{name}");
     }
 }
 

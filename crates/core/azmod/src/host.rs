@@ -55,6 +55,11 @@ pub trait Platform {
         let _ = (slot, span);
         Some(text)
     }
+    /// The build defences ([`az::hardening`]) a module must have to run
+    /// here: none in ring 3, where a module's flaw stays in its process.
+    fn hardening(&self) -> u8 {
+        0
+    }
     /// Are the kit stubs rewritten into direct branches to [`Platform::kit`]'s
     /// addresses once the text matched its record (`stubs::direct`)? A ring-0
     /// host does, so no writable word holds a pointer its module jumps through.
@@ -151,6 +156,10 @@ impl<P: Platform> Host<P> {
         let (_, payload) = split(file)?;
         let (binding, obj) = crate::bound(payload)?;
         let adm = admit(obj, self.isa, self.placement, self.held)?;
+        let missing = self.platform.hardening() & !adm.note.hardening;
+        if missing != 0 && !cfg!(feature = "hardening-ignored-canary") {
+            return Err(Refusal::Hardening(missing));
+        }
         let stem = name.strip_suffix(crate::SUFFIX);
         if stem != Some(adm.note.name()) || stem != Some(binding.name()) {
             return Err(Refusal::Name);

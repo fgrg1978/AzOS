@@ -9,9 +9,11 @@
 MOD names the driver crate whose module glue is `crates/drivers/MOD/az`. For
 each ISA the glue is built once for both rings (the kernel's target of that
 ISA: no FP or SIMD state, no red zone; code relative to itself and its data;
-landing pads at every function on aarch64 and x86_64; fat LTO into one codegen
-unit), the one object of its staticlib that is not `compiler_builtins` is
-taken out and checked to name no FP or SIMD register, and the result is the
+landing pads at every function on aarch64 and x86_64; the strictest defences
+any kernel of the ISA is built with; fat LTO into one codegen unit), the one
+object of its staticlib that is not `compiler_builtins` is taken out and
+checked to name no FP or SIMD register, its note's hardening byte is set to
+the defences it was built with, and the result is the
 `RSIG` of kind `module` (tools/sign/sigalg.py) followed by the binding record
 and that object: `DIR/ISA/NAME.AZ`, where NAME is MOD upper-cased (an 8.3 stem). The kernel is
 not rebuilt and does not change: the signature is what admits the module
@@ -55,13 +57,20 @@ TARGETS = {
     "aarch64": "aarch64-unknown-none-softfloat",
     "x86_64": "x86_64-unknown-none",
 }
+# azos_drvkit::az::hardening: the note's byte 10.
+LANDING_PADS, RETURN_SIGNED, INDIRECT_THUNK = 1 << 0, 1 << 1, 1 << 2
 # Position-independent text (the bound digest then holds wherever the slot is,
-# ring 3 or the kernel's pool) and a landing pad at every function the host
-# calls indirectly (endbr64, bti c).
-FLAGS = {
-    "riscv64": ["-C", "relocation-model=static"],
-    "aarch64": ["-C", "relocation-model=static", "-Z", "branch-protection=bti"],
-    "x86_64": ["-C", "relocation-model=pie", "-Z", "plt=yes", "-Z", "cf-protection=branch"],
+# ring 3 or the kernel's pool), and every defence a kernel of the ISA may be
+# built with (tools/build/kconfig_to_cargo.py), so one object runs under any
+# of them: landing pads (bti c, endbr64), signed returns, and indirect
+# branches through the object's own retpoline, the kernel's thunk being
+# out of a ring-3 module's reach. The bits are what the note declares.
+BUILD = {
+    "riscv64": (["-C", "relocation-model=static"], 0),
+    "aarch64": (["-C", "relocation-model=static", "-Z", "branch-protection=bti,pac-ret"],
+                LANDING_PADS | RETURN_SIGNED),
+    "x86_64": (["-C", "relocation-model=pie", "-Z", "plt=yes", "-Z", "cf-protection=branch", "-Z", "retpoline"],
+               LANDING_PADS | INDIRECT_THUNK),
 }
 ELF_MACHINE = {"riscv64": 243, "aarch64": 183, "x86_64": 62}
 # Kconfig's defaults of LX_MODULE_WINDOW_BASE, LX_MODULE_WINDOW_SIZE and PAGE_SHIFT.
@@ -126,7 +135,7 @@ def build(crate, isa, ch, target_dir):
            "--target", TARGETS[isa]]
     # Every crate of the object (core included), or fat LTO refuses to merge
     # modules built with different flags.
-    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir), CARGO_ENCODED_RUSTFLAGS="\x1f".join(FLAGS[isa]))
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir), CARGO_ENCODED_RUSTFLAGS="\x1f".join(BUILD[isa][0]))
     env.pop("RUSTFLAGS", None)
     subprocess.run(cmd, check=True, env=env)
     lib = target_dir / TARGETS[isa] / "release" / f"lib{crate_lib_name(crate)}.a"
@@ -160,15 +169,43 @@ FP_REGS = {
 }
 
 
+INDIRECT = re.compile(r"^(call|jmp)q?\s+\*")
+INSN = re.compile(r"^\s*[0-9a-f]+:\s*(\S.*)$")
+
+
 def fp_free(isa, path, ch):
-    """The object names no FP or SIMD register: what ring 0 requires."""
+    """The object names no FP or SIMD register: what ring 0 requires. And
+    when it claims INDIRECT_THUNK, no indirect call or jump is left."""
     if isa not in FP_REGS:
         return
     dis = subprocess.run([str(llvm_ar(ch).with_name("llvm-objdump")), "-d", "--no-show-raw-insn", str(path)],
                          capture_output=True, text=True, check=True).stdout
-    bad = [line for line in dis.splitlines() if ":\t" in line and FP_REGS[isa].search(line.split(":\t", 1)[1])]
+    insns = [m.group(1) for m in map(INSN.match, dis.splitlines()) if m]
+    bad = [i for i in insns if FP_REGS[isa].search(i)]
     if bad:
-        sys.exit(f"az_module: the {isa} object uses an FP or SIMD register: {bad[0].strip()}")
+        sys.exit(f"az_module: the {isa} object uses an FP or SIMD register: {bad[0]}")
+    bad = [i for i in insns if BUILD[isa][1] & INDIRECT_THUNK and INDIRECT.match(i)]
+    if bad:
+        sys.exit(f"az_module: the {isa} object claims retpolines but branches indirectly: {bad[0]}")
+
+
+def declare_hardening(obj, bits):
+    """`obj` with its note's hardening byte set to `bits`; the build left it 0."""
+    rd = lambda at, n: int.from_bytes(obj[at:at + n], "little")
+    shoff, shentsize, shnum, shstrndx = rd(0x28, 8), rd(0x3A, 2), rd(0x3C, 2), rd(0x3E, 2)
+    sh = lambda i, field, n: rd(shoff + i * shentsize + field, n)
+    names = sh(shstrndx, 0x18, 8)
+    found = [i for i in range(shnum)
+             if obj[names + sh(i, 0, 4):].split(b"\0", 1)[0] == b".note.azos.module"]
+    if len(found) != 1:
+        sys.exit("az_module: the object has no single .note.azos.module (az_note!)")
+    note = sh(found[0], 0x18, 8)
+    desc = note + ((12 + rd(note, 4) + 3) & ~3)
+    if obj[desc + 10] != 0 or obj[desc + 11] != 0:
+        sys.exit("az_module: the note's hardening byte was not left zero")
+    out = bytearray(obj)
+    out[desc + 10] = bits
+    return bytes(out)
 
 
 def check_object(obj, isa):
@@ -224,6 +261,7 @@ def main():
         raw = work / "fp-check.obj"
         raw.write_bytes(obj)
         fp_free(isa, raw, ch)
+        obj = declare_hardening(obj, BUILD[isa][1])
         dest = out / isa / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         payload = binding(isa, obj, name[:-len(".AZ")], window_of(isa, a), out / "work" / isa) + obj

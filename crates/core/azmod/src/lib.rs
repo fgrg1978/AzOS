@@ -82,6 +82,8 @@ pub enum Refusal {
     UndeclaredGrant(u32),
     /// The note asks for a grant the host does not hold.
     NotGranted(u32),
+    /// The object lacks these `az::hardening` bits the host requires.
+    Hardening(u8),
     /// The module does not fit its slot of the module window.
     Window,
     /// No binding record, or one that does not name this slot's placement

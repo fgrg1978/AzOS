@@ -6,7 +6,7 @@
 //! can say where the module ran, what was executable when, and what an
 //! unload left behind.
 
-use super::{module, payload, sign, verdict, EXPORTS, ISAS, WINDOW};
+use super::{built_hardening, module, payload, sign, verdict, EXPORTS, ISAS, WINDOW};
 use azos_azmod::binding::{Binding, Slot, SLOTS};
 use azos_azmod::ring0::{Kernel, Ring0};
 use azos_azmod::{Host, Refusal};
@@ -33,10 +33,13 @@ struct FakeKernel {
     /// Every seal: the range and its bytes as they were made executable.
     seals: Vec<(u64, Vec<u8>)>,
     unseals: Vec<(u64, u64)>,
+    /// What the kernel was built with: by default what `make az` builds a
+    /// module of its ISA with.
+    hardening: u8,
 }
 
 impl FakeKernel {
-    fn new(kit_base: u64) -> Self {
+    fn new(isa: Isa, kit_base: u64) -> Self {
         let n = (SLOTS as u64 * SLOT_BYTES) as usize;
         FakeKernel {
             mem: vec![0xa5; n],
@@ -47,6 +50,7 @@ impl FakeKernel {
             entered: 0,
             seals: Vec::new(),
             unseals: Vec::new(),
+            hardening: built_hardening(isa),
         }
     }
 
@@ -129,10 +133,13 @@ impl Kernel for FakeKernel {
         self.entered += 1;
         0
     }
+    fn hardening(&self) -> u8 {
+        self.hardening
+    }
 }
 
 fn host(isa: Isa, kit_base: u64) -> Host<Ring0<FakeKernel>> {
-    Host::new(Ring0::new(FakeKernel::new(kit_base)), isa, az::place::KERNEL, grant::I2C, WINDOW.0, WINDOW.1, WINDOW.2)
+    Host::new(Ring0::new(FakeKernel::new(isa, kit_base)), isa, az::place::KERNEL, grant::I2C, WINDOW.0, WINDOW.1, WINDOW.2)
 }
 
 /// The offset of the first kit stub in `isa`'s module text, and how many
@@ -325,3 +332,19 @@ fn ring0_needs_landing_pads() {
     }
 }
 
+/// A kernel built with a defence the module was not built with refuses it
+/// by name before anything is written; a ring-3 host takes the same file.
+/// **Canary** `hardening-ignored-canary`.
+#[test]
+fn ring0_refuses_weaker_module() {
+    for (name, isa) in ISAS {
+        let file = module(name);
+        let mut h = host(isa, KIT_NEAR);
+        h.platform.kernel.hardening = az::hardening::ALL;
+        let missing = az::hardening::ALL & !built_hardening(isa);
+        assert_eq!(h.load(&file, b"INA219.AZ", &EXPORTS).err(), Some(Refusal::Hardening(missing)), "{name}");
+        let k = &h.platform.kernel;
+        assert!(k.seals.is_empty() && k.mem.iter().all(|&b| b == 0xa5) && k.entered == 0, "{name}: nothing written");
+        assert!(super::host(isa).load(&file, b"INA219.AZ", &EXPORTS).is_ok(), "{name}: ring 3 requires none");
+    }
+}

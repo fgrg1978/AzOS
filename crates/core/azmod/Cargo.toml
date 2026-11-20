@@ -48,8 +48,10 @@ ring0-unload-keeps-grant-canary = ["host"]
 # tests/host/azmod-tests only: the kit's table plus one symbol of its next
 # minor, so a module of this minor is loaded by a kit that has grown;
 kit-grown-fixture = ["host"]
-# every module gets stubs for every kit symbol, not those of its own minor.
+# every module gets stubs for every kit symbol, not those of its own minor;
 kit-stubs-all-canary = ["host"]
+# a host runs a module built without the defences it requires.
+hardening-ignored-canary = ["host"]
 
 [dependencies]
 azos_crypto = { path = "../crypto", default-features = false }
