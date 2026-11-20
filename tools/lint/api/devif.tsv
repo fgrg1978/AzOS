@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # devif: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 1
+# api_level 2
 adc::const ADC_ID	const ADC_ID: u32 = 0x4144_4320
 adc::const CHANNELS	const CHANNELS: u32 = 8
 adc::const RATE_MAX_HZ	const RATE_MAX_HZ: u32 = 1_000_000
@@ -128,19 +128,29 @@ can::const BITRATE_MIN	const BITRATE_MIN: u32 = 10_000
 can::const CAN_ID	const CAN_ID: u32 = 0x4341_4E20
 can::const CONTROLLERS	const CONTROLLERS: u32 = 4
 can::const EXT_ID_MAX	const EXT_ID_MAX: u32 = 0x1FFF_FFFF
+can::const FLAG_BRS	const FLAG_BRS: u32 = 1 <<4
+can::const FLAG_ESI	const FLAG_ESI: u32 = 1 <<5
 can::const FLAG_EXTENDED	const FLAG_EXTENDED: u32 = 1
 can::const FLAG_RTR	const FLAG_RTR: u32 = 2
-can::const MAX_DLC	const MAX_DLC: u32 = 8
+can::const KIND_CLASSIC	const KIND_CLASSIC: u32 = 0
+can::const KIND_FD	const KIND_FD: u32 = 1
+can::const KIND_MASK	const KIND_MASK: u32 = 0xF <<KIND_SHIFT
+can::const KIND_SHIFT	const KIND_SHIFT: u32 = 8
+can::const KIND_XL	const KIND_XL: u32 = 2
+can::const MAX_CLASSIC_LEN	const MAX_CLASSIC_LEN: u32 = 8
 can::const STATE_ACTIVE	const STATE_ACTIVE: u32 = 1
 can::const STATE_BUS_OFF	const STATE_BUS_OFF: u32 = 2
 can::const STATE_UNINIT	const STATE_UNINIT: u32 = 0
 can::const STD_ID_MAX	const STD_ID_MAX: u32 = 0x7FF
 can::field Frame.data	u64
-can::field Frame.dlc	u32
 can::field Frame.flags	u32
 can::field Frame.id	u32
+can::field Frame.len	u32
+can::field Frame.ts_ns	u64
+can::fn Frame::check_send	fn check_send(&self) -> Result<(), u32>
 can::fn Frame::copy_to	fn copy_to(&self, out: &mut [u8]) -> usize
 can::fn Frame::is_valid	fn is_valid(&self) -> bool
+can::fn Frame::kind	fn kind(&self) -> u32
 can::fn Frame::new	fn new(id: u32, flags: u32, data: &[u8]) -> Frame
 can::impl impl Wire for Frame	
 can::struct Frame	struct Frame
@@ -177,7 +187,7 @@ clock::trait Clock/fn status	fn status(&self) -> Out<Status> @req
 compositor::const ENDPOINT	const ENDPOINT: &str = "endpoint.compositor"
 compositor::const SAFETY_BADGE	const SAFETY_BADGE: u32 = 1 <<29
 compositor::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
-crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::const API_LEVEL	const API_LEVEL: u16 = 2
 crate::const IFACES	const IFACES: &[Iface] = &[Iface { name: "entropy", id: ENTROPY_ID, key: key::ENTROPY, resource: no_...#8878df4692
 crate::field Iface.id	u32
 crate::field Iface.key	u16

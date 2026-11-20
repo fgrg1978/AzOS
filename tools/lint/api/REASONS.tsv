@@ -21,3 +21,4 @@ azmod	1	azmod: the .az host surface (admission, binding record, stubs, refusals,
 idl	1	IDL effect word in op flag bits 3-5: additions only (+11 -0 ~0)
 idl	1	IDL #[unstable] ops (OpInfo::unstable, SERVE_UNSTABLE): additions only (+2 -0 ~0)
 idl	1	IDL: Unsupported status for an unserved unstable op, UNSTABLE_OP_BASE, OpInfo::served, unstable_layout: additions only (+4 -0 ~0)
+devif	2	CAN Frame: len, ts_ns, frame-kind flags, check_send (ABI v1 reservation) (+12 -2 ~1)
