@@ -48,6 +48,10 @@ fork-revoke-canary = []
 memobj-sweep-no-hook-canary = ["azos_mm/memobj-sweep-no-hook-canary"]
 revoke-parks-loses-cap-canary = []
 file-message-transfer-canary = []
+# Host canary (tests/host/cap-tests): a message may carry a copy of a `Cap<Socket>`.
+socket-dup-message-canary = []
+# Host canary (tests/host/cap-tests): a task's transfer does not ask for `TRANSFER`.
+move-without-transfer-canary = []
 forward-full-silent-canary = []
 forward-full-per-slot-canary = []
 cap-refusal-consumes-always-canary = []

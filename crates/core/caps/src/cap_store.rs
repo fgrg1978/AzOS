@@ -2023,23 +2023,22 @@ pub fn move_caps(
 }
 
 /// Refuse a message that names a capability no message may carry, before
-/// anything moves: a `Cap<File>` descriptor or a `Cap<Socket>` is owned by the
-/// task that opened it, and a message transfer does not re-stamp the owner, so
-/// the receiver would hold a handle every operation refuses while the sender
-/// lost its descriptor. A directory-tree `Cap<File>` names no descriptor and
-/// is not covered. The spawn and shell handoffs move descriptors with the
-/// owner stamped, through [`move_caps`] directly.
-///
-/// Canary `file-message-transfer-canary`: nothing is refused.
+/// anything moves: a message does not re-stamp a `Cap<File>` descriptor's
+/// owner (the spawn and shell handoffs do, through [`move_caps`] directly),
+/// so its receiver could not use it; a directory tree names no descriptor. A
+/// `Cap<Socket>` moves (the [`MoveHook`] re-stamps it) but is not copied: a
+/// socket has one owner. Canaries `file-message-transfer-canary` and
+/// `socket-dup-message-canary`: each passes.
 pub fn check_message_caps(from_tid: u32, xs: &[CapXfer]) -> Result<(), CapError> {
-    if cfg!(feature = "file-message-transfer-canary") {
-        return Ok(());
-    }
     with_table(from_tid, |t| {
-        let owned = |kind, resource| {
-            (kind == crate::cap::ty::FILE && !crate::file_cap::is_tree_resource(resource)) || kind == crate::cap::ty::SOCKET
+        let refused = |x: &CapXfer, kind: crate::cap::CapType, resource: u32| match kind {
+            k if k == crate::cap::ty::FILE => {
+                !crate::file_cap::is_tree_resource(resource) && !cfg!(feature = "file-message-transfer-canary")
+            }
+            k if k == crate::cap::ty::SOCKET => x.dup && !cfg!(feature = "socket-dup-message-canary"),
+            _ => false,
         };
-        match xs.iter().any(|x| t.peek_raw(x.handle).is_some_and(|(kind, _, r)| owned(kind, r))) {
+        match xs.iter().any(|x| t.peek_raw(x.handle).is_some_and(|(kind, _, r)| refused(x, kind, r))) {
             true => Err(CapError::MissingPerms),
             false => Ok(()),
         }
@@ -2064,7 +2063,8 @@ fn xfer_plan(
     }
     // A task's transfer needs `TRANSFER` on every entry, and `DUP` as well on
     // a DUP entry (it makes a copy the sender keeps).
-    if need_transfer && (!perms.contains(CapPerms::TRANSFER) || (x.dup && !perms.contains(CapPerms::DUP))) {
+    let transfer = perms.contains(CapPerms::TRANSFER) || cfg!(feature = "move-without-transfer-canary");
+    if need_transfer && (!transfer || (x.dup && !perms.contains(CapPerms::DUP))) {
         return Err(CapError::MissingPerms);
     }
     let sw = sender.warrant_of(x.handle).ok_or(CapError::Stale)?;

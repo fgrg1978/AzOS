@@ -561,7 +561,7 @@ mod cap_store_tests {
     /// A `Cap<File>` is refused before a message moves anything: the
     /// descriptor's owner is not re-stamped by a message transfer, so the
     /// receiver would hold an unusable handle and the sender would lose its
-    /// descriptor. Other kinds pass.
+    /// descriptor. Other kinds pass, a moved socket among them.
     ///
     /// **Canary** `file-message-transfer-canary`: the check passes everything.
     #[test]
@@ -576,10 +576,45 @@ mod cap_store_tests {
         assert_eq!(cap_store::check_message_caps(a.tid, &[mv(port.raw()), mv(file.raw())]), Err(CapError::MissingPerms));
         assert_eq!(cap_store::check_message_caps(a.tid, &[CapXfer::new(file.raw(), true)]), Err(CapError::MissingPerms));
         let sock: Cap<crate::cap::targets::Socket> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 4).unwrap();
-        assert_eq!(cap_store::check_message_caps(a.tid, &[mv(sock.raw())]), Err(CapError::MissingPerms), "a socket is owned too");
+        assert_eq!(cap_store::check_message_caps(a.tid, &[mv(sock.raw())]), Ok(()), "a socket's move re-stamps its owner");
         let tree: Cap<File> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, crate::file_cap::TREE_RESOURCE_BASE).unwrap();
         assert_eq!(cap_store::check_message_caps(a.tid, &[mv(tree.raw())]), Ok(()), "a directory tree names no descriptor");
         assert_eq!(cap_store::get(a.tid, file, CapPerms::READ), Ok(3), "nothing was consumed");
+    }
+
+    /// A `Cap<Socket>` moves in a message but is not copied: its socket has
+    /// one owner, so a copy in a second Domain could never be used. Nothing
+    /// is consumed by the refusal.
+    ///
+    /// **Canary** `socket-dup-message-canary`: the copy passes.
+    #[test]
+    fn a_socket_copy_is_refused() {
+        let _g = guard();
+        let a = fresh_task();
+        let sock: Cap<crate::cap::targets::Socket> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 4).unwrap();
+        let port: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 80).unwrap();
+        let copy = CapXfer::new(sock.raw(), true);
+        assert_eq!(cap_store::check_message_caps(a.tid, &[CapXfer::new(sock.raw(), false)]), Ok(()));
+        assert_eq!(cap_store::check_message_caps(a.tid, &[copy]), Err(CapError::MissingPerms), "a socket was copied");
+        assert_eq!(cap_store::check_message_caps(a.tid, &[CapXfer::new(port.raw(), true), copy]), Err(CapError::MissingPerms));
+        assert_eq!(cap_store::get(a.tid, sock, CapPerms::READ), Ok(4), "nothing was consumed");
+    }
+
+    /// A `Cap<Socket>` without `TRANSFER` (a copy lowered below it) is not
+    /// moved: the receiver gets nothing, and with `keep` the sender holds it.
+    ///
+    /// **Canary** `move-without-transfer-canary`: the move lands.
+    #[test]
+    fn a_socket_without_transfer_stays() {
+        let _g = guard();
+        let a = fresh_task();
+        let b = fresh_task();
+        let copy: Cap<crate::cap::targets::Socket> = cap_store::grant(a.tid, CapPerms::RW.union(CapPerms::DUP), 5).unwrap();
+        let mut out = [CapHandle(0); 1];
+        let x = [CapXfer::new(copy.raw(), false)];
+        assert_eq!(cap_store::move_caps(a.tid, b.tid, &x, true, &mut out), Err(CapError::MissingPerms), "moved without TRANSFER");
+        assert_eq!(cap_store::occupied(b.tid), 0, "the receiver got one");
+        assert_eq!(cap_store::get(a.tid, copy, CapPerms::READ), Ok(5), "the sender lost it");
     }
 
     static SWEPT: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
