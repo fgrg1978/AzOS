@@ -15099,6 +15099,8 @@ host_job host_canary_row "fuzz: invoke replay unread fields canary" syscall-test
 # An op the handle's kind does not have answers `Unsupported` (a newer minor's
 # op on an older kernel); the canary answers `Invalid`.
 host_job host_canary_row "invoke: unknown op invalid canary" syscall-tests invoke-unknown-op-invalid-canary unknown_ops_answer_unsupported
+# The reserved debug op class is refused with `Unsupported`; the canary serves it.
+host_job host_canary_row "invoke: debug class live canary" syscall-tests debug-class-live-canary debug_ops_are_refused
 # The other selector spaces answer an unknown value `Unsupported` too: an unassigned
 # syscall number, a SYS_CAP_INFO query, a futex operation, an io_ring opcode.
 host_job host_canary_row "syscall: unknown number -1 canary" syscall-tests syscall-unknown-number-canary unknown_numbers_answer_unsupported
