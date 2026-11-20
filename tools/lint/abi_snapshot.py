@@ -64,6 +64,8 @@ class Src:
 
 
 A = "crates/core/abi/src/"
+# azos_abi modules deliberately in no surface, each with why (none today).
+OUTSIDE_V1 = {}
 ABI = "syscall:const ABI"
 
 # name, version specs, sources. A spec is a key whose value is a
@@ -74,8 +76,8 @@ SURFACES = [
     ("syscall", ["const ABI"], [Src(A + "lib.rs", kinds="const"), Src(A + "syscall_nr.rs")]),
     ("invoke", [ABI], [Src(A + "invoke.rs", bodies=("op", "op_kind", "op_class", "op_of"))]),
     ("cap", [ABI], [Src(A + "cap.rs", priv=True)]),
-    ("errors", ["const STATUS_VERSION"], [Src(A + "error.rs"), Src(A + "families.rs"), Src(A + "exit_status.rs"),
-                                          Src(A + "fault.rs")]),
+    ("errors", ["const STATUS_VERSION"], [Src(A + "error.rs"), Src(A + "families.rs"), Src(A + "call_error.rs"),
+                                          Src(A + "exit_note.rs"), Src(A + "fault.rs")]),
     ("spawn", [("const SPAWN_REQ_MAJOR", "const SPAWN_REQ_MINOR"), ("const STARTUP_MAJOR", "const STARTUP_MINOR"), ABI],
      [Src(A + "ushell.rs")]),
     ("io_ring", [("const IO_RING_MAJOR", "const IO_RING_MINOR")], [Src(A + "io_ring.rs")]),
@@ -83,7 +85,7 @@ SURFACES = [
     ("vdso", ["const VDSO_LAYOUT", "const VDSO_TASK"], [Src(A + "vdso.rs")]),
     ("abi_types", [ABI], [Src(A + f) for f in ("time.rs", "types.rs", "foreign.rs", "nic_queue.rs",
                                                 "power.rs", "sensor_sample.rs", "trace.rs", "rt_levels.rs",
-                                                "version.rs")]),
+                                                "version.rs", "fs.rs", "mem.rs", "net.rs", "personality.rs")]),
     ("libsys", [ABI], [Src("crates/core/libsys/src", kinds="fn,use,const,struct,enum")]),
     ("idl", [ABI, "iface"], [Src("crates/core/idl/src/lib.rs", kinds="const"),
                         Src("", kinds="iface", grep="#[azos_interface(", roots=("crates", "userspace"),
@@ -589,8 +591,19 @@ def lx_host_facts(src, path):
                   for a in LX_HOST_ARM.finditer(code[body:end])]
 
 
-def extract(tree, only=None):
-    """{surface: {key: Fact}} for every surface (or `only`)."""
+class MissingSource(Exception):
+    pass
+
+
+def uncovered(tree, only=None):
+    """azos_abi modules no surface names: every one is ABI or is listed in OUTSIDE_V1."""
+    named = {p for _, _, srcs in SURFACES for s in srcs for p in (s.path,) if p.startswith(A)}
+    return sorted(p for p in tree.files(A) if p.endswith(".rs") and p not in named and p not in OUTSIDE_V1)
+
+
+def extract(tree, only=None, strict=False):
+    """{surface: {key: Fact}} for every surface (or `only`). `strict`: a source
+    that is not there is an error, not a silent gap in the snapshot."""
     res = {}
     for name, _, srcs in SURFACES:
         if only and name not in only:
@@ -610,6 +623,8 @@ def extract(tree, only=None):
             for p, fn in pairs:
                 text = tree.read(p)
                 if text is None:
+                    if strict:
+                        raise MissingSource(f"{name}: source {p} does not exist")
                     continue
                 got = fn(text, p) if fn else rust_facts(text, p, s)
                 for f in got:
@@ -1105,6 +1120,20 @@ def self_test():
     two["cap"]["const SHM_B"] = "u32=0x53540001"
     ok(collisions(two), "canary: two SHM ids with one value passed")
     located = extract(Tree(REPO))
+    ok(not uncovered(Tree(REPO)), "every azos_abi module is in a surface")
+    ok(uncovered(Tree(REPO), None) == [] and "crates/core/abi/src/orphan.rs" in uncovered(
+        type("T", (), {"files": lambda self, r: ["crates/core/abi/src/orphan.rs"]})()), "canary: a module in no surface passed")
+    ghost = [("g", [], [Src(A + "no_such_file.rs")])]
+    saved = SURFACES[:]
+    SURFACES[:] = ghost
+    try:
+        extract(Tree(REPO), strict=True)
+        ok(False, "canary: a missing source passed")
+    except MissingSource:
+        pass
+    finally:
+        SURFACES[:] = saved
+    ok(extract(Tree(REPO), only=["nope"], strict=True) == {}, "strict extract of nothing")
     ok(all(re.search(r":\d+$", f.where) for d in located.values() for f in d.values()), "every fact has a file:line")
     sink.close()
     if fails:
@@ -1130,7 +1159,16 @@ def main():
     if a.self_test:
         return self_test()
     tree = Rev(REPO, a.rev) if a.rev else Tree(REPO)
-    ex = extract(tree)
+    try:
+        ex = extract(tree, strict=not a.rev)
+    except MissingSource as e:
+        print(f"abi_snapshot: {e}")
+        return 1
+    if not a.rev and not a.surface:
+        loose = uncovered(tree)
+        if loose:
+            print(f"abi_snapshot: azos_abi modules in no surface: {', '.join(loose)}")
+            return 1
     if a.locate:
         for surf, d in ex.items():
             if a.surface and surf not in a.surface:
