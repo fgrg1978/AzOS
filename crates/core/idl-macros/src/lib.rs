@@ -23,10 +23,15 @@ const WORDS_CEILING: usize = 8;
 const FLAG_IDEMPOTENT: u8 = 1;
 const FLAG_AT_MOST_ONCE: u8 = 2;
 const FLAG_ONCE_ONLY: u8 = 4;
+/// The effect word: the class (`azos_idl::EFFECT_*`) at bit 3, the physical
+/// bit at 5.
+const EFFECT_SHIFT: u8 = 3;
+const FLAG_PHYSICAL: u8 = 1 << 5;
 
 /// The failure-contract attributes (besides the three delivery flags); all of
 /// them are removed from the emitted trait.
-const CONTRACT_ATTRS: &[&str] = &["idempotent", "at_most_once", "once_only", "on_failure", "deadline_ns", "budget_us", "op"];
+const CONTRACT_ATTRS: &[&str] =
+    &["idempotent", "at_most_once", "once_only", "on_failure", "deadline_ns", "budget_us", "effect", "op"];
 
 /// `#[on_failure(..)]`: what the system does when the op's service fails.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -175,6 +180,51 @@ where
     }
 }
 
+const EFFECT_USAGE: &str = "azos_interface: `#[effect(..)]` takes one class, `safe`, `reversible` or `irreversible`, and optionally `physical`";
+
+/// The effect word of `#[effect(class [, physical])]`.
+fn effect_word(a: &syn::Attribute, errs: &mut Vec<syn::Error>) -> u8 {
+    let words = match &a.meta {
+        Meta::List(_) => a.parse_args_with(Punctuated::<Ident, Token![,]>::parse_terminated),
+        _ => {
+            errs.push(syn::Error::new_spanned(a, EFFECT_USAGE));
+            return 0;
+        }
+    };
+    let Ok(words) = words else {
+        errs.push(syn::Error::new_spanned(a, EFFECT_USAGE));
+        return 0;
+    };
+    let (mut class, mut physical) = (0u8, false);
+    for w in &words {
+        let c = match w.to_string().as_str() {
+            "safe" => 1,
+            "reversible" => 2,
+            "irreversible" => 3,
+            "physical" if !physical => {
+                physical = true;
+                continue;
+            }
+            "physical" => {
+                errs.push(syn::Error::new_spanned(w, "azos_interface: `physical` given twice in `#[effect(..)]`"));
+                continue;
+            }
+            _ => {
+                errs.push(syn::Error::new_spanned(w, EFFECT_USAGE));
+                continue;
+            }
+        };
+        if class != 0 && !cfg!(feature = "effect-two-classes-canary") {
+            errs.push(syn::Error::new_spanned(w, "azos_interface: `#[effect(..)]` names one class; an op has one effect class"));
+        }
+        class = c;
+    }
+    if class == 0 {
+        errs.push(syn::Error::new_spanned(a, "azos_interface: `#[effect(..)]` needs a class; `physical` alone declares none"));
+    }
+    (class << EFFECT_SHIFT) | if physical { FLAG_PHYSICAL } else { 0 }
+}
+
 fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Method> {
     let sig = &tf.sig;
     let start = errs.len();
@@ -193,6 +243,7 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
     let mut on_failure: Option<OnFailure> = None;
     let mut deadline_ns = 0u64;
     let mut budget_us = 0u32;
+    let mut effect = 0u8;
     let mut op: Option<Expr> = None;
     let mut seen_contract: Vec<String> = Vec::new();
     let mut attrs = Vec::new();
@@ -210,7 +261,7 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
                 }
                 continue;
             }
-            Some(n @ ("on_failure" | "deadline_ns" | "budget_us")) => {
+            Some(n @ ("on_failure" | "deadline_ns" | "budget_us" | "effect")) => {
                 if seen_contract.iter().any(|c| c == n) {
                     errs.push(syn::Error::new_spanned(a, format!("azos_interface: method `{}` has `#[{n}]` twice", sig.ident)));
                     continue;
@@ -225,7 +276,8 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
                         Err(_) => errs.push(syn::Error::new_spanned(a, "azos_interface: `#[on_failure(..)]` takes one of `degrade`, `safe_state`, `restart`, `escalate`")),
                     },
                     "deadline_ns" => deadline_ns = contract_int::<u64>(a, n, errs).unwrap_or(0),
-                    _ => budget_us = contract_int::<u32>(a, n, errs).unwrap_or(0),
+                    "budget_us" => budget_us = contract_int::<u32>(a, n, errs).unwrap_or(0),
+                    _ => effect = effect_word(a, errs),
                 }
                 continue;
             }
@@ -272,7 +324,7 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
     if errs.len() > start {
         return None;
     }
-    Some(Method { ident: sig.ident.clone(), mutable, params, ret, flags, on_failure, deadline_ns, budget_us, op, attrs })
+    Some(Method { ident: sig.ident.clone(), mutable, params, ret, flags: flags | effect, on_failure, deadline_ns, budget_us, op, attrs })
 }
 
 /// The whole expansion. `Err` carries every refusal, combined.

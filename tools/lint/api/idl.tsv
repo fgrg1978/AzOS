@@ -7,8 +7,16 @@ __private::fn fresh_reply	fn fresh_reply(reply: &mut super::MsgDesc)
 __private::use core::result::Result::{Err, Ok}	
 crate::const API_LEVEL	const API_LEVEL: u16 = 1
 crate::const CAPS_MAX	const CAPS_MAX: usize = MSG_CAPS_MAX
+crate::const EFFECT_IRREVERSIBLE	const EFFECT_IRREVERSIBLE: u8 = 3
+crate::const EFFECT_REVERSIBLE	const EFFECT_REVERSIBLE: u8 = 2
+crate::const EFFECT_SAFE	const EFFECT_SAFE: u8 = 1
+crate::const EFFECT_UNDECLARED	const EFFECT_UNDECLARED: u8 = 0
 crate::const INLINE_WORDS_MAX	const INLINE_WORDS_MAX: usize = MSG_WORDS_MAX
 crate::const OP_AT_MOST_ONCE	const OP_AT_MOST_ONCE: u8 = 2
+crate::const OP_DELIVERY_MASK	const OP_DELIVERY_MASK: u8 = 0b111
+crate::const OP_EFFECT_CLASS_MASK	const OP_EFFECT_CLASS_MASK: u8 = 0b11 <<OP_EFFECT_SHIFT
+crate::const OP_EFFECT_PHYSICAL	const OP_EFFECT_PHYSICAL: u8 = 1 <<5
+crate::const OP_EFFECT_SHIFT	const OP_EFFECT_SHIFT: u32 = 3
 crate::const OP_IDEMPOTENT	const OP_IDEMPOTENT: u8 = 1
 crate::const OP_ONCE_ONLY	const OP_ONCE_ONLY: u8 = 4
 crate::const STATUS_OK	const STATUS_OK: u64 = 0
@@ -51,10 +59,13 @@ crate::fn Lent::expiry_ns	const fn expiry_ns(&self) -> u64
 crate::fn Lent::get	const fn get(&self) -> Option<Cap<T>>
 crate::fn Lent::none	const fn none() -> Lent<T>
 crate::fn Lent::rights	const fn rights(&self) -> u16
+crate::fn OpInfo::agent_effect_class	const fn agent_effect_class(&self) -> u8
 crate::fn OpInfo::at_most_once	const fn at_most_once(&self) -> bool
 crate::fn OpInfo::delivery	const fn delivery(&self) -> Option<Delivery>
+crate::fn OpInfo::effect_class	const fn effect_class(&self) -> u8
 crate::fn OpInfo::idempotent	const fn idempotent(&self) -> bool
 crate::fn OpInfo::once_only	const fn once_only(&self) -> bool
+crate::fn OpInfo::physical	const fn physical(&self) -> bool
 crate::fn OpInfo::retry_safe	const fn retry_safe(&self) -> bool
 crate::fn Reader::cap	fn cap(&mut self) -> u32
 crate::fn Reader::expect	fn expect(&self, words: usize, caps: usize) -> Result

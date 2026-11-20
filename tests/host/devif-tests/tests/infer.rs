@@ -9,7 +9,7 @@ use azos_devif::infer::{
     TENSOR_ALIGN,
 };
 use azos_devif::{outcome, Infer, InferCall, InferClient, InferIdl, Out, INFER_ID};
-use azos_idl::{header, Cap, MsgDesc, Result as IdlResult, Transport};
+use azos_idl::{azos_interface, header, Cap, Delivery, MsgDesc, Result as IdlResult, Transport};
 use std::cell::{Cell, RefCell};
 
 /// A service that records what it was handed and answers a fixed model.
@@ -90,6 +90,35 @@ fn the_op_table_is_the_trait_and_infer_is_not_retried() {
     assert!(d.idempotent());
     assert!(i.deadline_ns > 0 && i.budget_us > 0, "an inference declares its contract");
     assert_eq!(i.on_failure, Some(azos_idl::OnFailure::Degrade));
+}
+
+#[azos_interface(id = 0x7E57_0001, level = 1)]
+pub trait Effects {
+    #[at_most_once]
+    #[on_failure(safe_state)]
+    #[effect(irreversible, physical)]
+    fn cut(&mut self);
+    #[idempotent]
+    #[effect(safe)]
+    fn read(&self) -> u32;
+    fn plain(&mut self);
+}
+
+/// The effect word sits beside the delivery flag and does not change it; an
+/// op that declares no class is held to irreversible for an agent.
+///
+/// **Canary.** `delivery-unmasked-canary`: `cut` has no delivery, red.
+#[test]
+fn effect_word_keeps_delivery() {
+    let [cut, read, plain] = EffectsIdl::OPS;
+    assert_eq!(cut.delivery(), Some(Delivery::AtMostOnce));
+    assert_eq!(read.delivery(), Some(Delivery::Idempotent));
+    assert_eq!((cut.effect_class(), cut.physical()), (azos_idl::EFFECT_IRREVERSIBLE, true));
+    assert_eq!((read.effect_class(), read.physical()), (azos_idl::EFFECT_SAFE, false));
+    assert_eq!(read.agent_effect_class(), azos_idl::EFFECT_SAFE);
+    assert_eq!(plain.effect_class(), azos_idl::EFFECT_UNDECLARED);
+    assert_eq!(plain.agent_effect_class(), azos_idl::EFFECT_IRREVERSIBLE, "undeclared is irreversible for an agent");
+    assert_eq!(cut.flags & !azos_idl::OP_DELIVERY_MASK, 3 << azos_idl::OP_EFFECT_SHIFT | azos_idl::OP_EFFECT_PHYSICAL);
 }
 
 /// The request is the header, the model and the hint, and the two tensors are

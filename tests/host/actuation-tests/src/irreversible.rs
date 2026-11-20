@@ -317,3 +317,13 @@ mod off {
         assert!(durable_effects().is_empty(), "and not flushed before the op");
     }
 }
+
+/// An op's declared effect class is the gate's class plus one, so the IDL's 0
+/// is an op that declares none.
+#[test]
+fn idl_effect_class_plus_one() {
+    assert_eq!(azos_idl::EFFECT_SAFE, Class::Safe as u8 + 1);
+    assert_eq!(azos_idl::EFFECT_REVERSIBLE, Class::Reversible as u8 + 1);
+    assert_eq!(azos_idl::EFFECT_IRREVERSIBLE, Class::Irreversible as u8 + 1);
+    assert_eq!(azos_idl::EFFECT_UNDECLARED, 0);
+}

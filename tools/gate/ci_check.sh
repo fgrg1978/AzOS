@@ -14084,6 +14084,10 @@ host_job host_canary_row "port: calls binder canary" syscall-tests calls-any-bin
 host_job host_canary_row "gpio: badge controller canary (devif)" devif-tests badge-without-controller-canary a_gpio_badge_names_its_controller
 host_job host_canary_row "call task: an idle park on a value of its own time canary (devif)" devif-tests call-slot-park-canary every_park_is_on_the_one_reason_a_wake_names
 host_job host_canary_row "call task: a joiner of a posted call does not wake the task canary" devif-tests call-slot-joiner-canary a_client_that_joins_a_posted_call_wakes_the_task
+# The IDL op table (crates/core/idl): the effect word in flags bits 3-5
+# leaves the delivery flag and refuses two classes on one op.
+host_job host_canary_row "idl: delivery reads the effect word canary (devif)" devif-tests delivery-unmasked-canary effect_word_keeps_delivery
+host_job host_canary_row "idl: two effect classes canary (macro)" crates/core/idl-macros effect-two-classes-canary two_effect_classes_are_refused
 # The DeviceHost contract (tests/host/devhost-tests): the buzzer's host under a
 # kernel-shaped and a ring-3-shaped harness; each lifecycle step has its canary.
 host_job host_canary_row "devhost: quiesce keeps the sound canary" devhost-tests quiesce-keeps-sound-canary quiesce_drops_the_pending_steps_under_both_harnesses

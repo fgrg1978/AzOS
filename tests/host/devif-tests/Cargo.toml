@@ -15,6 +15,7 @@ azos_idl = { path = "../../../crates/core/idl" }
 azos_ina219 = { path = "../../../crates/drivers/ina219" }
 
 [features]
+delivery-unmasked-canary = ["azos_idl/delivery-unmasked-canary"]
 call-slot-park-canary = ["azos_devif/call-slot-park-canary"]
 call-wait-untimed-canary = ["azos_devif/call-wait-untimed-canary"]
 call-deadline-handoff-canary = ["azos_devif/call-deadline-handoff-canary"]

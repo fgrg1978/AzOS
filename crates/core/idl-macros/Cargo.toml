@@ -18,3 +18,8 @@ proc-macro = true
 syn = { version = "2", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
+
+[features]
+# Canary: `#[effect(..)]` takes two classes, the last winning
+# (`two_effect_classes_are_refused` goes red).
+effect-two-classes-canary = []

@@ -17,3 +17,8 @@ name = "azos_idl"
 [dependencies]
 azos_abi = { path = "../abi" }
 azos_idl_macros = { path = "../idl-macros" }
+
+[features]
+# Canary: `OpInfo::delivery` reads the whole flags byte, so an op with an
+# effect word has no delivery (`effect_word_keeps_delivery` goes red).
+delivery-unmasked-canary = []

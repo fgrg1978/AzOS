@@ -85,6 +85,8 @@
 //!   at most once, `N` a positive literal), carried in [`OpInfo::on_failure`],
 //!   [`OpInfo::deadline_ns`] and [`OpInfo::budget_us`]. A `#[once_only]` op
 //!   (an irreversible effect) must declare `#[on_failure(..)]`.
+//! * `#[effect(safe | reversible | irreversible [, physical])]`: one class
+//!   ([`OP_EFFECT_SHIFT`]).
 //! * The anti-Unix lint: no integer file descriptors, no `errno`, no text or
 //!   path as authority. See [`lint`].
 //!
@@ -328,6 +330,20 @@ pub const OP_AT_MOST_ONCE: u8 = 2;
 /// Flag: the op is never retried, for effects such as actuation
 /// (`#[once_only]`).
 pub const OP_ONCE_ONLY: u8 = 4;
+/// The delivery flags of [`OpInfo::flags`]: at most one of the three.
+pub const OP_DELIVERY_MASK: u8 = 0b111;
+
+/// Bits 3-5 of [`OpInfo::flags`], the effect word: a 2-bit class, the effect
+/// gate's (`azos_actuation::kind::Class`) plus one so that 0 declares none and
+/// holds an agent as irreversible, and [`OP_EFFECT_PHYSICAL`]. A `CAPS.TOML`
+/// row may raise the class for its grant, never lower it.
+pub const OP_EFFECT_SHIFT: u32 = 3;
+pub const OP_EFFECT_CLASS_MASK: u8 = 0b11 << OP_EFFECT_SHIFT;
+pub const EFFECT_UNDECLARED: u8 = 0;
+pub const EFFECT_SAFE: u8 = 1;
+pub const EFFECT_REVERSIBLE: u8 = 2;
+pub const EFFECT_IRREVERSIBLE: u8 = 3;
+pub const OP_EFFECT_PHYSICAL: u8 = 1 << 5;
 
 /// One row of an interface's op table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,7 +352,7 @@ pub struct OpInfo {
     /// `#[op = N]`.
     pub op: u16,
     pub name: &'static str,
-    /// `OP_IDEMPOTENT | OP_AT_MOST_ONCE | OP_ONCE_ONLY`, at most one.
+    /// One delivery flag at most ([`OP_DELIVERY_MASK`]), and the effect word.
     pub flags: u8,
     /// Words of the request, header included.
     pub req_words: u8,
@@ -387,13 +403,23 @@ impl OpInfo {
     /// carries (it would have to guess between running the op twice and not
     /// at all).
     pub const fn delivery(&self) -> Option<Delivery> {
-        match self.flags {
+        let delivery = if cfg!(feature = "delivery-unmasked-canary") { self.flags } else { self.flags & OP_DELIVERY_MASK };
+        match delivery {
             OP_IDEMPOTENT => Some(Delivery::Idempotent),
             OP_AT_MOST_ONCE => Some(Delivery::AtMostOnce),
             OP_ONCE_ONLY => Some(Delivery::OnceOnly),
             _ => None,
         }
     }
+    pub const fn effect_class(&self) -> u8 { (self.flags & OP_EFFECT_CLASS_MASK) >> OP_EFFECT_SHIFT }
+    /// An op that declares no class holds an agent as an irreversible one.
+    pub const fn agent_effect_class(&self) -> u8 {
+        match self.effect_class() {
+            EFFECT_UNDECLARED => EFFECT_IRREVERSIBLE,
+            c => c,
+        }
+    }
+    pub const fn physical(&self) -> bool { self.flags & OP_EFFECT_PHYSICAL != 0 }
 }
 
 /// How a transport that can lose messages treats one op (the attribute of its
