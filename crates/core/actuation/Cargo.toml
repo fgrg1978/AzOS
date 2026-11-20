@@ -24,6 +24,8 @@ spec-hold-safe-canary = []
 spec-limit-canary = []
 spec-commit-trusts-hold-canary = []
 spec-no-abort-canary = []
+# A payload whose reserved bytes 16..20 are not zero does not decode.
+canary-effect-tail-compared = []
 # A commit ends its chain without looking for an effect held while it ran.
 spec-commit-drops-late-canary = []
 # Kconfig ESTOP_INGRESS (kernel feature `estop-ingress`): the AZES frame parser

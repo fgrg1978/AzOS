@@ -44,3 +44,5 @@ canary-any-major = []
 # The by-class counts are written and read for the classes this build knows
 # only: a later class's count is dropped.
 canary-classes-known-only = []
+# Backend 3 (`monitor`) is not named: an anchor or a seal of it is refused.
+canary-backend-3-unnamed = []

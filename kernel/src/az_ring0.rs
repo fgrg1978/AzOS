@@ -24,6 +24,24 @@ pub(crate) const ISA: azos_azmod::Isa = match azos_azmod::Isa::of_machine(<azos_
     None => panic!("a kernel ISA the module loader does not know"),
 };
 
+/// The build defences this kernel was built with, which a ring-0 module
+/// must have too: tools/build/kconfig_to_cargo.py's `cfi_rustflags` and
+/// `x86_mitigation_rustflags` read the same choices.
+const HARDENING: u8 = {
+    use azos_arch_api::isa::{aarch64, x86_64, ExtPolicy};
+    use azos_drvkit::az::hardening::{INDIRECT_THUNK, LANDING_PADS, RETURN_SIGNED};
+    const fn bit(on: bool, b: u8) -> u8 {
+        if on { b } else { 0 }
+    }
+    match ISA {
+        azos_azmod::Isa::Aarch64 => bit(aarch64::BTI.allowed(), LANDING_PADS) | bit(aarch64::PAUTH.allowed(), RETURN_SIGNED),
+        azos_azmod::Isa::X86_64 => {
+            bit(x86_64::CET_IBT.allowed(), LANDING_PADS) | bit(matches!(x86_64::MIT_SPECTRE_V2, ExtPolicy::Probe), INDIRECT_THUNK)
+        }
+        azos_azmod::Isa::Riscv64 => 0,
+    }
+};
+
 /// The handle of the one I2C device a ring-0 module is granted.
 const I2C_HANDLE: u32 = 1;
 /// The granted device `(bus << 8 | address) + 1`, 0 while none is.
@@ -240,6 +258,10 @@ impl Kernel for KernelSide {
         if caps & grant::I2C != 0 {
             I2C_GRANT.store(0, Ordering::Release);
         }
+    }
+
+    fn hardening(&self) -> u8 {
+        HARDENING
     }
 
     fn enter(&mut self, addr: u64, grants: &[Grant]) -> i32 {

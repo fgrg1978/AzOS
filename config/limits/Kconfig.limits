@@ -376,11 +376,13 @@ config PI_MAX_DEPTH
     default 16
     help
       Owner answer Q4: 16, on every architecture and profile (no chain in
-      the tree is deeper than 3 today). A walk that reaches this depth
-      stops boosting there; the block still succeeds and the event is
-      counted. Raise it only if a real chain is longer (the counter says
-      so); lower it to cut the worst-case block/release cost, which is
-      about 40 instructions plus two lock round trips per step.
+      the tree is deeper than 3 today). A PI futex lock or an IPC call that
+      would wait behind more owners than this is refused with Deadlock and
+      a wait-depth record; a kernel mutex or claim waits on, boosting stops
+      at this depth, and the cut is counted and recorded. Raise it only if
+      a real chain is longer (the records say so); lower it to cut the
+      worst-case block/release cost, which is about 40 instructions plus
+      two lock round trips per step.
       Cost: no RAM; worst-case instructions on a contended block.
 
 config KMUTEX_PARK_BUCKETS

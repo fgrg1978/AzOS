@@ -19,6 +19,7 @@ az::field Grant.handle	u32
 az::field Grant.kind	u32
 az::field Note.caps	u32
 az::field Note.class	u8
+az::field Note.hardening	u8
 az::field Note.irq_rate_hz	u32
 az::field Note.kit_major	u16
 az::field Note.kit_minor	u16
@@ -37,8 +38,13 @@ az::grant::const I2C	const I2C: u32 = 1 <<0
 az::grant::const IRQ	const IRQ: u32 = 1 <<2
 az::grant::const MMIO	const MMIO: u32 = 1 <<1
 az::grant::const SERVED	const SERVED: u32 = I2C
+az::hardening::const ALL	const ALL: u8 = LANDING_PADS | RETURN_SIGNED | INDIRECT_THUNK
+az::hardening::const INDIRECT_THUNK	const INDIRECT_THUNK: u8 = 1 <<2
+az::hardening::const LANDING_PADS	const LANDING_PADS: u8 = 1 <<0
+az::hardening::const RETURN_SIGNED	const RETURN_SIGNED: u8 = 1 <<1
 az::mod class	
 az::mod grant	
+az::mod hardening	
 az::mod place	
 az::place::const KERNEL	const KERNEL: u8 = 1 <<1
 az::place::const RING3	const RING3: u8 = 1 <<2
