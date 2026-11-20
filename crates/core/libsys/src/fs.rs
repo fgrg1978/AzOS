@@ -55,6 +55,63 @@ pub fn root() -> Result<CapRef<'static, Dir>, FsError> {
     Ok(root)
 }
 
+static OWN: AtomicU32 = AtomicU32::new(0);
+
+/// The trees a topology can seed, `/` first: the bound of [`own_dir`]'s
+/// search (`azos_caps::file_cap::MAX_TREES`; `topology-tests` pins the two).
+pub const SEEDED_TREES: u32 = 16;
+
+/// This program's own directory: the one its spawner lent as `Role::Dir` if
+/// it was lent one, else the directory other than `/` its signed row grants,
+/// found once by asking the table for each seeded tree and held for the
+/// task's life. A program that names its files beneath one directory holds
+/// that one, and at most write trees beneath it besides (the topology tests
+/// pin both), so its names are relative to it and nothing outside it is
+/// reachable. `NotFound` when the row grants none, `Invalid` when no one
+/// directory names the others ([`sole_dir`]).
+#[inline]
+pub fn own_dir() -> Result<CapRef<'static, Dir>, FsError> {
+    let h = OWN.load(Ordering::Relaxed);
+    if h != 0 {
+        // SAFETY: a word the lookup below minted for a `Dir`, never closed.
+        return Ok(unsafe { Cap::<Dir>::from_raw_unchecked(h) }.leak());
+    }
+    let d = pick_root(startup_dir(), || {
+        sole_dir((1..SEEDED_TREES).map(|i| {
+            let d = caps::lookup::<Dir>(ROOT_DIR_RESOURCE + i).ok()?.leak();
+            let writes = caps::info(d).map_or(true, |c| CapPerms::from_bits_truncate(c.rights).contains(CapPerms::WRITE));
+            Some((d, writes))
+        }))
+    })?;
+    OWN.store(d.raw(), Ordering::Relaxed);
+    Ok(d)
+}
+
+/// The directory that names the trees `found` holds (each with whether it
+/// may write): the only one, else the only one held read-only, the others
+/// being the write trees beneath it that authorise its changes. Canary
+/// `own-dir-first-canary`: the first of several.
+pub(crate) fn sole_dir(
+    found: impl Iterator<Item = Option<(CapRef<'static, Dir>, bool)>>,
+) -> Result<CapRef<'static, Dir>, FsError> {
+    let (mut first, mut reader, mut n, mut readers) = (None, None, 0u32, 0u32);
+    for (d, writes) in found.flatten() {
+        first.get_or_insert(d);
+        n += 1;
+        if !writes {
+            reader = Some(d);
+            readers += 1;
+        }
+    }
+    match (n, first) {
+        (0, _) => Err(FsError::NotFound),
+        (1, Some(d)) => Ok(d),
+        (_, Some(d)) if cfg!(feature = "own-dir-first-canary") => Ok(d),
+        _ if readers == 1 => reader.ok_or(FsError::Invalid),
+        _ => Err(FsError::Invalid),
+    }
+}
+
 /// The lent directory, if any, else what `row` looks up. Canary
 /// `startup-dir-ignored-canary`: the lent one is not looked at.
 #[inline(always)]
@@ -164,6 +221,13 @@ pub fn startup_dir() -> Option<CapRef<'static, Dir>> {
 #[inline(always)]
 pub fn open_root(path: &[u8], flags: OpenFlags) -> Result<Cap<File>, FsError> {
     open_at(root()?, below_root(path), flags)
+}
+
+/// [`open_at`] beneath the program's own directory ([`own_dir`]), for the
+/// NUL-terminated `name` relative to it.
+#[inline(always)]
+pub fn open_own(name: &[u8], flags: OpenFlags) -> Result<Cap<File>, FsError> {
+    open_at(own_dir()?, name, flags)
 }
 
 /// Read into `buf` (`NODE_READ`, the `READ` right): the bytes read, 0 at the
