@@ -73,6 +73,10 @@ use crate::entry::aarch64::irq::kernel_line_bottom_half;
 #[cfg(not(target_arch = "x86_64"))]
 pub(crate) const ENABLED: bool = azos_limits::IRQ_THREADED;
 
+/// Whether this ISA has kernel lines to thread (boot admission books the
+/// thread's share only where it will run).
+pub(crate) const THREADS_LINES: bool = !cfg!(target_arch = "x86_64");
+
 /// Lines tracked (one bit each): the interrupt controllers' ceiling.
 #[cfg(not(target_arch = "x86_64"))]
 const WORDS: usize = 256 / 32;

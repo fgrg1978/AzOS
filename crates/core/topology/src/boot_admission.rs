@@ -87,12 +87,17 @@ impl DeadlineStep {
 /// `DeadlineRefusal::record_row`), then, when some row was placed,
 /// `RtBandCap` (subject = `ncpus`; `placed`, the cap, the row refused or 0).
 ///
-/// `irq` is the IRQ thread's share ([`irq_booking`]), booked on its CPU
+/// With [`deadline_step_booked`], `irq` is the IRQ thread's share ([`irq_booking`]), booked on its CPU
 /// before any row is placed, so no row order can leave the thread without the
 /// room its reservation asks for at run time. When the rows are refused with
 /// it and would be admitted without it, one more record, `IrqInline` (Refuse,
 /// cause `Booking`), names the share as the reason.
-pub fn deadline_step(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8], irq: Option<Booking>) -> DeadlineStep {
+pub fn deadline_step(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8]) -> DeadlineStep {
+    deadline_step_booked(topo, ncpus, order, classes, None)
+}
+
+/// [`deadline_step`] with the IRQ thread's share booked first.
+pub fn deadline_step_booked(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8], irq: Option<Booking>) -> DeadlineStep {
     let irq = irq.filter(|_| !cfg!(feature = "irq-book-skipped-canary"));
     let mut step = step_with(topo, ncpus, order, classes, irq);
     let refused = matches!(step.outcome, DeadlineOutcome::Refused(_) | DeadlineOutcome::BandRefused(..));
