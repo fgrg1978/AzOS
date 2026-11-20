@@ -882,6 +882,18 @@ fn in_writable(elf: &[u8], hdr: ElfHeader, at: u64, len: u64) -> bool {
     })
 }
 
+/// `[va, va + len)` lies in the file-backed part of one `PT_LOAD` of `elf`.
+/// Only such bytes are read: an address the image names is never handed to
+/// `read` until its headers place it in the image.
+fn in_file_backed(elf: &[u8], hdr: ElfHeader, va: usize, len: usize) -> bool {
+    (0..hdr.phnum).filter_map(|i| ph_at(elf, hdr, i)).any(|ph| {
+        let (seg_va, filesz) = (rd64(elf, ph + 16) as usize, rd64(elf, ph + 32) as usize);
+        rd32(elf, ph) == PT_LOAD
+            && va >= seg_va
+            && va.checked_add(len).is_some_and(|end| end <= seg_va.saturating_add(filesz))
+    })
+}
+
 /// The relocation half of the contract: every dynamic relocation of the image
 /// whose headers are `elf` is `machine`'s `R_*_RELATIVE` against a word of a
 /// writable segment, and the dynamic table names no other kind. `read(va,
@@ -904,6 +916,10 @@ pub fn check_relocs(
         .find(|&ph| rd32(elf, ph) == PT_DYNAMIC)
         .map(|ph| (rd64(elf, ph + 16) as usize, rd64(elf, ph + 40) as usize));
     let Some((dyn_va, dyn_len)) = dynamic else { return Ok(0) };
+    let dyn_len = dyn_len - dyn_len % DYN_ENT;
+    if !in_file_backed(elf, hdr, dyn_va, dyn_len) {
+        return Err(RelocReject::Table);
+    }
     let (mut rela, mut relasz, mut relaent) = (None, 0usize, RELA_ENT);
     let mut e = [0u8; DYN_ENT];
     for k in 0..dyn_len / DYN_ENT {
@@ -927,7 +943,8 @@ pub fn check_relocs(
     if relasz == 0 {
         return Ok(0);
     }
-    let Some(table) = rela.filter(|_| relaent == RELA_ENT && relasz % RELA_ENT == 0) else {
+    let Some(table) = rela.filter(|&t| relaent == RELA_ENT && relasz % RELA_ENT == 0 && in_file_backed(elf, hdr, t, relasz))
+    else {
         return Err(RelocReject::Table);
     };
     let relative = relative_type(machine);

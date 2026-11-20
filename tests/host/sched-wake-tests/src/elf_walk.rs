@@ -397,6 +397,19 @@ fn unreadable_reloc_table_is_refused() {
         assert_eq!(relocatable(&img, m, true), Err(RelocReject::Table));
         let img = pie(m, ET_DYN, &[(WORD_VA, relative_type(m))], &[(DT_RELA, 0x40_0000)], false);
         assert_eq!(relocatable(&img, m, true), Err(RelocReject::Table));
+        // An address the headers do not place in the image never reaches the reader.
+        let hdr = parse_header(&img, m).unwrap();
+        let mut reads = Vec::new();
+        let mut read = |va: usize, out: &mut [u8]| {
+            reads.push(va);
+            read_loaded(&img, hdr, va, out)
+        };
+        assert_eq!(check_relocs(&img, hdr, m, true, &mut read), Err(RelocReject::Table));
+        assert!(reads.iter().all(|&va| (DATA_VA as usize..DATA_VA as usize + 0x100).contains(&va)), "{reads:x?}");
+        let mut outside = img.clone();
+        outside[64 + 3 * 56 + 16..64 + 3 * 56 + 24].copy_from_slice(&0x30_0000u64.to_le_bytes());
+        let hdr = parse_header(&outside, m).unwrap();
+        assert_eq!(check_relocs(&outside, hdr, m, true, &mut |_, _| panic!("read outside the image")), Err(RelocReject::Table));
     }
 }
 
