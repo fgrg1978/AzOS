@@ -14347,6 +14347,19 @@ host_job host_canary_row "irreversible: op runs without a durable record canary"
 host_job host_canary_row "irreversible: replace and snapshot drop run without a durable record canary" actuation-tests effect-irreversible-durable,irreversible-ignores-failure-canary a_replace_and_a_snapshot_drop_do_not_run_when_their_record_cannot_be_made_durable
 host_job host_canary_row "irreversible: option off still irreversible canary" actuation-tests irreversible-off-canary with_the_option_off_nothing_is_irreversible
 host_job host_canary_row "irreversible: option off records a full row canary" actuation-tests irreversible-off-canary with_the_option_off_an_unlink_on_a_full_row_leaves_no_record
+# With no recorder (no log medium) an irreversible effect is refused, a reversible
+# one still runs; with the option off an unlink still runs.
+host_job host_feature_row "irreversible: no recorder refuses (option on)" actuation-tests effect-irreversible-durable no_recorder_refuses_an_unlink
+host_job host_feature_row "irreversible: no recorder runs (option off)" actuation-tests "" no_recorder_still_runs_unlinks
+host_job host_canary_row "irreversible: no recorder runs canary" actuation-tests effect-irreversible-durable,irreversible-inactive-canary no_recorder_refuses_an_unlink
+host_job host_canary_row "irreversible: no recorder, option off canary" actuation-tests irreversible-off-canary no_recorder_still_runs_unlinks
+# An effect whose data an agent touched is recorded or refused on a `full` row,
+# with the option on and off.
+host_job host_feature_row "effect gate: agent never bare (option off)" actuation-tests "" agent_effects_are_never_bare
+host_job host_feature_row "effect gate: agent never bare (option on)" actuation-tests effect-irreversible-durable agent_effects_are_never_bare
+host_job host_feature_row "effect gate: agent full queue refused" actuation-tests "" full_queue_refuses_agent_egress
+host_job host_canary_row "effect gate: agent bare canary" actuation-tests agent-bare-canary agent_effects_are_never_bare
+host_job host_canary_row "effect gate: agent full queue canary" actuation-tests agent-bare-canary full_queue_refuses_agent_egress
 host_job host_canary_row "envelope: delete row canary" actuation-tests envelope-row-canary a_contained_delete_row_refuses_every_delete_with_a_receipt
 host_job host_canary_row "envelope: egress row canary" actuation-tests envelope-row-canary an_egress_row_holds_a_domain_to_the_classes_its_level_reaches
 # The config, ota and rt_time kinds of the same gate (Documentation/effects.md,

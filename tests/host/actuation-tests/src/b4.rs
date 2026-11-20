@@ -17,6 +17,8 @@
 //! **Canary.** Delete the `within` test in `issue`: the refusals below go red.
 //! Make `within` compare against the issuer's own level (`level 0`): the
 //! planner-through-the-companion test goes red while the plain ones stay green.
+//! `agent-bare-canary`: an agent's effect on a `full` row is not recorded, and
+//! the two agent tests at the end go red.
 
 use crate::effect_gate::{self, Class, Effect, Timing, Why, KIND_CLOCK, KIND_MOTOR};
 use crate::logger::*;
@@ -222,4 +224,65 @@ fn only_the_reversible_class_is_in_the_meet() {
         }
     }
     effect_gate::set_provenance_probe(probe);
+}
+
+/// An agent whose class's envelope is `full`, and a service beside it.
+const AGENT_FULL: u32 = 0xB4_0010;
+const SERVICE_FULL: u32 = 0xB4_0011;
+
+fn full_rated(tid: u32) -> (u32, u8) {
+    match tid {
+        AGENT_FULL => (AGENT, 0),
+        SERVICE_FULL => (SERVICE, 0),
+        _ => (0, 0),
+    }
+}
+
+fn egress(tid: u32) -> Effect {
+    Effect { kind: effect_gate::KIND_NET_EGRESS, class: Class::Reversible, subject: 443, tid, a0: 0x0A00_0001, a1: 0 }
+}
+
+/// On a `full` row an agent's first packet out is recorded before it goes,
+/// and the dry run names the recorded route; a service's is not recorded.
+#[test]
+fn agent_effects_are_never_bare() {
+    let _g = fresh();
+    effect_gate::clear_envelope_probe_for_test();
+    effect_gate::set_provenance_probe(full_rated);
+    let ran = AtomicU32::new(0);
+    let queued = logger_ring_len();
+    let route = effect_gate::dry_run(&egress(AGENT_FULL), &Timing::NONE).numbers[1];
+    let agent = run(&egress(AGENT_FULL), &ran);
+    let after_agent = logger_ring_len();
+    let service = run(&egress(SERVICE_FULL), &ran);
+    let after_service = logger_ring_len();
+    effect_gate::set_provenance_probe(probe);
+    assert!(agent.is_ok() && service.is_ok());
+    assert_eq!(ran.load(Ordering::SeqCst), 2);
+    assert_eq!(after_agent, queued + 1, "the agent's effect left no record");
+    assert_eq!(after_service, after_agent, "a service's effect on a full row stays bare");
+    assert_eq!(route, 2, "the dry run's route is recorded");
+}
+
+/// An agent's effect whose record cannot be queued is refused with a receipt
+/// and does not run; a service's on the same row still goes.
+#[test]
+fn full_queue_refuses_agent_egress() {
+    let _g = fresh();
+    effect_gate::clear_envelope_probe_for_test();
+    let ran = AtomicU32::new(0);
+    let mut k = 0;
+    while run(&crate::tests::effect(Class::Reversible, k), &ran).is_ok() {
+        k += 1;
+    }
+    effect_gate::set_provenance_probe(full_rated);
+    let before = ran.load(Ordering::SeqCst);
+    let agent = run(&egress(AGENT_FULL), &ran);
+    let after_agent = ran.load(Ordering::SeqCst);
+    let service = run(&egress(SERVICE_FULL), &ran);
+    effect_gate::set_provenance_probe(probe);
+    assert_eq!(agent.as_ref().map_err(|f| f.why), Err(Why::RingFull));
+    assert_ne!(agent.unwrap_err().receipt, 0, "the refusal has a receipt");
+    assert_eq!(after_agent, before, "the agent's effect ran with no record");
+    assert!(service.is_ok(), "a service's effect on a full row is not refused");
 }

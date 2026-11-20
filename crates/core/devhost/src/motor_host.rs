@@ -31,6 +31,14 @@
 //!   outcome code only. `estop` is not an effect of this kind: it is the stop
 //!   itself and waits for no record.
 //!
+//! * **The control loop's contract.** A drivetrain command takes its record
+//!   where it enters `CH_MOTOR_CMD` ([`drivetrain_command_via`], through the
+//!   gate); the kernel's 1 kHz loop (`rt_motor_task`) only replays it, held to
+//!   the halt rule and the envelope on every write, and never calls the gate:
+//!   a full recorder queue must not be able to refuse the control loop. So
+//!   every source the loop drives from must take its record at its own
+//!   ingress, as this one does.
+//!
 //! * **Deadline or safe state** (innovation B2): each of those ops also hands
 //!   the gate its contract: the op's IDL `#[deadline_ns]`, the server's
 //!   placement latency (the op's `#[budget_us]`, or the call budget of the

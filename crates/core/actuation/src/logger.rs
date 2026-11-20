@@ -1287,7 +1287,7 @@ fn full_refuses() -> bool {
 /// without pushing: the same limit and the same answer for a full one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EffectRoom {
-    /// The logger is off: an effect goes ahead unrecorded.
+    /// The logger is off: a safe or reversible effect goes ahead unrecorded.
     Inactive,
     /// A record would be taken.
     Room,

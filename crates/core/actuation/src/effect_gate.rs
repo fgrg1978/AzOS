@@ -38,6 +38,9 @@
 //!   caller's own drain, a flush that failed, a caller that may not block):
 //!   the caller of an unlink sees the refusal, the medium is untouched. Cost:
 //!   one flush and fsync per such effect, on the non-real-time path only.
+//!   With no recorder (the logger is off: no medium opened) it is refused the
+//!   same way, [`Why::NotDurable`]: an unlink must not leave no record because
+//!   the record had nowhere to go.
 //!   With the option off nothing is irreversible: these effects are
 //!   reversible, held to their row and, on a `full` row, not recorded.
 //!
@@ -59,8 +62,7 @@
 //!
 //! With no recorder (the logger is off: no medium opened) a safe or reversible
 //! effect goes ahead and is counted as unrecorded: the boot says "console is
-//! the record" on such a board. Refusing there too is a stricter policy the
-//! owner has not decided.
+//! the record" on such a board.
 //!
 //! # Provenance (innovation B4)
 //!
@@ -88,6 +90,10 @@
 //! `Rule::ProvenanceMeet` (numbers `[contributors, label, meet]`) with a
 //! receipt, and a stop is never refused. Without a probe, or with an empty
 //! label, nothing changes.
+//!
+//! A label holding an agent ([`LABEL_AGENT`]) never takes the unrecorded
+//! `full` path of the row kinds below: an agent's effect has a record or is
+//! refused, even when its class's envelope is `full`.
 //!
 //! # Storage and network envelopes
 //!
@@ -129,8 +135,8 @@
 //! cannot refuse an unlink on a dev image. The exception is an effect of
 //! [`Class::Irreversible`] (every delete op, the OTA switch, with
 //! `EFFECT_IRREVERSIBLE_DURABLE`): it is recorded durably under every row. An
-//! effect held by a restriction
-//! that the restriction lets through takes the ordinary reversible path: its
+//! agent's effect, and one held by a restriction that lets it through, take
+//! the ordinary reversible path: its
 //! record is committed first, and a queue at its limit refuses it
 //! ([`Why::RingFull`]), as for any reversible effect.
 //!
@@ -188,6 +194,7 @@
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::Ordering;
 
+use azos_abi::ipc_msg::LABEL_AGENT;
 use azos_decision::{Rule, Verdict};
 
 use crate::logger::{self, LOG_PAYLOAD_BYTES};
@@ -431,7 +438,7 @@ pub enum Why {
     /// record could not be committed, though a queue may have had room.
     RecorderBusy = 7,
     /// An irreversible effect's record could not be made durable: the caller
-    /// may not block, or the flush or its fsync failed.
+    /// may not block, the flush or its fsync failed, or there is no recorder.
     NotDurable = 8,
 }
 
@@ -447,7 +454,7 @@ pub struct Refusal {
 }
 
 /// Effects issued without a recorder record since boot: a safe effect whose
-/// queue was past its stop limit, or any effect with the recorder off. The target
+/// queue was past its stop limit, or a safe or reversible one with no recorder. The target
 /// is 0 in a normal run, so each power of two is a warning.
 #[cfg(not(feature = "effect-issue-before-commit-canary"))]
 static UNRECORDED: AtomicU32 = AtomicU32::new(0);
@@ -644,7 +651,12 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                             return Err(refuse(e, t, Why::NotDurable, 0));
                         }
                     }
-                    logger::DurableCommit::Inactive => unrecorded(e),
+                    logger::DurableCommit::Inactive => {
+                        if !cfg!(feature = "irreversible-inactive-canary") {
+                            return Err(refuse(e, t, Why::NotDurable, 0));
+                        }
+                        unrecorded(e);
+                    }
                 }
                 device_order();
                 let (r, _) = op();
@@ -694,7 +706,8 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
 pub enum Route {
     /// A stop: recorded when there is room, never refused.
     Safe,
-    /// A row-held kind that nothing restricts: not recorded, not refusable.
+    /// A row-held kind that nothing restricts and no agent's data reached:
+    /// not recorded, not refusable.
     Bare,
     /// A reversible effect: its record is queued first, and it is watched
     /// against its deadline when it declares one a safe state can serve.
@@ -713,7 +726,7 @@ fn judge(e: &Effect, t: &Timing) -> Result<Route, Why> {
     match e.class {
         Class::Safe => Ok(Route::Safe),
         Class::Reversible | Class::Irreversible => {
-            let (_, meet) = provenance(e.tid);
+            let (label, meet) = provenance(e.tid);
             // The Domain's own row (storage delete, network egress) and
             // the data's provenance hold an effect together: the more
             // restrictive level decides, and a tie is the data's.
@@ -723,8 +736,10 @@ fn judge(e: &Effect, t: &Timing) -> Result<Route, Why> {
                 return Err(if meet >= row { Why::Provenance } else { Why::Envelope });
             }
             let irreversible = e.class == Class::Irreversible;
+            let agent = label & LABEL_AGENT != 0 && !cfg!(feature = "agent-bare-canary");
             if row_kind(e.kind)
                 && level == ENVELOPE_FULL
+                && !agent
                 && (!irreversible || cfg!(feature = "irreversible-full-row-canary"))
             {
                 return Ok(Route::Bare);
@@ -799,6 +814,9 @@ pub fn dry_run(e: &Effect, t: &Timing) -> Receipt {
         }
         Ok(Route::Durable) => match logger::effect_room() {
             logger::EffectRoom::Full { queue, queued } => refuse(Why::RingFull, (queue as u64) << 32 | queued as u64),
+            logger::EffectRoom::Inactive if !cfg!(feature = "irreversible-inactive-canary") => {
+                refuse(Why::NotDurable, 0)
+            }
             _ => admit(4),
         },
     }
