@@ -92,7 +92,8 @@ statuses! {
     /// started.
     Deadline = 11, "deadline already passed";
     /// A wait would close a cycle of owners (a PI lock its holder asks for
-    /// again, or a block on the wait graph that would deadlock): refused,
+    /// again, or a block on the wait graph that would deadlock), or put the
+    /// caller behind more owners than the build's `PI_MAX_DEPTH`: refused,
     /// nothing waits.
     Deadlock = 12, "the wait would deadlock";
     /// A quota of the caller's row or Domain is spent.

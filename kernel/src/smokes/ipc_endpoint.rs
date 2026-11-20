@@ -1294,7 +1294,7 @@ fn v1x_client(_: usize) {
     }
     let words = [0xF30, 0, 0, 0];
     let moved = got[0].0;
-    let Some(h) = fastcall::call_v2_msg(idx, me, dest, words, moved, false, 0, &p, false) else {
+    let Ok(h) = fastcall::call_v2_msg(idx, me, dest, words, moved, false, 0, &p, false) else {
         V1X_CLIENT.store(-4, Ordering::Release);
         return;
     };

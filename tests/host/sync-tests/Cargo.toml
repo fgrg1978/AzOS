@@ -52,6 +52,12 @@ ktest = []
 pi-exited-owner-canary = []
 pi-state-leak-canary = []
 pi-keep-edge-canary = []
+# Wait-depth canaries (tests/wait_depth.rs): a PI futex or IPC call behind more
+# than PI_MAX_DEPTH owners is admitted; a chain at the bound is refused; a kernel
+# mutex past the bound writes no record.
+pi-depth-admit-canary = []
+pi-depth-short-canary = []
+pi-depth-no-record-canary = []
 # The owner names a PI word gives (pi_names.rs, tests/pi_owner_names.rs): a native
 # name looked up in every process; a slot's generation not checked; a Linux TID of
 # any process.

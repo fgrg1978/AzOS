@@ -483,6 +483,11 @@ pub enum Rule {
     /// topology's real-time rows with Kconfig `IRQ_INLINE_REFUSES_RT`: the
     /// boot stops.
     IrqInline,
+    /// A task's wait would put it behind more owners than Kconfig `PI_MAX_DEPTH`
+    /// (the wait graph, `azos_sync::waitgraph`): refused with `Deadlock` on a PI
+    /// futex or an IPC call; a kernel mutex cannot fail, so its wait goes on
+    /// (Admit) and inheritance stops at the bound.
+    WaitDepth,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -562,7 +567,7 @@ impl Rule {
         if cfg!(feature = "pledge-unpaced-canary") && matches!(self, Rule::Pledge) {
             return false;
         }
-        matches!(self, Rule::Pledge | Rule::CapDenial | Rule::DeadlineExpired | Rule::CallAdmission | Rule::WaitCycle | Rule::ExecGrant
+        matches!(self, Rule::Pledge | Rule::CapDenial | Rule::DeadlineExpired | Rule::CallAdmission | Rule::WaitCycle | Rule::WaitDepth | Rule::ExecGrant
             | Rule::EffectUnserved | Rule::Speculative | Rule::BudgetGrow | Rule::SafetyLine | Rule::Ring3Dma
             | Rule::LineGrant | Rule::MsiVector | Rule::CamCapture)
     }
@@ -1698,6 +1703,16 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["lines", "cause", "rt_rows"],
         rejected_if_yes: "halt the boot: no real-time row is admitted beside the unbudgeted lines, or Kconfig IRQ_INLINE_REFUSES_RT is off, or the cause is a line registered after the boot or an ISA that threads none",
         rejected_if_no: "run the kernel's lines unbudgeted in the interrupt handler: the real-time rows were admitted on a CPU whose load does not count that time",
+    },
+    RuleInfo {
+        // The subject is the waiter's task slot. `kind` the
+        // `azos_sync::waitgraph::EdgeKind` code of the object it asked to wait
+        // on, `owner` the first task slot past the bound, `links` the bound.
+        name: "wait-depth",
+        subject: "task",
+        fields: ["kind", "owner", "links"],
+        rejected_if_yes: "refuse the wait: a kernel mutex cannot fail, so its caller would have no answer to act on",
+        rejected_if_no: "let the task sleep behind the chain: its priority would stop at the bound, an inversion nobody is told of",
     },
 ];
 
