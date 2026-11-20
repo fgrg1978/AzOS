@@ -319,3 +319,39 @@ config DOMAIN_DEATH_NOTICE
       Cost: one atomic load on the exit of a Domain's last member when nothing
       is bound; with a binding, one scan of the port table (MAX_PORTS x
       MAX_PORT_SOURCES slots) under its lock.
+
+config LAZY_START
+    bool "Lazy start: a row with start = \"lazy\" is started by its first call"
+    default y if PRESET_DESKTOP || PRESET_SERVER
+    default n
+    help
+      A best-effort row that says `start = "lazy"` is not started at boot.
+      The component manager keeps it dormant until a call arrives on an
+      endpoint the row serves (the endpoint exists and is unclaimed), then
+      spawns it with the authority of its own row, as for `start = true`.
+      The caller does not park forever: a call to an unclaimed lazy
+      endpoint must be the descriptor-form call and carry a deadline
+      (`MsgDesc::deadline`); without one it is refused as for any unserved
+      endpoint, with nothing woken.
+
+      Refused at topology parse, whatever the option: a lazy row with a
+      scheduling profile (a deadline or a reservation), one that serves an
+      interface with a `#[once_only]` op or an op with no `#[deadline_ns]`,
+      one that serves no endpoint (nothing could wake it), the component
+      manager itself, a row of Linux class and a row hosted by the kernel.
+      A row that starts on demand cannot promise a start time, an actuation
+      cannot wait for a service to boot, and a caller must be able to give up.
+
+      Off: `start = "lazy"` is refused at parse (the signed topology and the
+      build disagree, which is a mistake to show, not to read as `true`),
+      and every row starts as its `start` key says.
+
+      Default on for the desktop and server presets: many services there
+      are used rarely or never in a session, and not starting them saves
+      their frames and their boot time. Off for the robot, industrial,
+      automotive, firmware, IoT/HMI, wearable, gateway and microvm presets:
+      a fixed component set must be up and admitted at boot, so that its
+      latency is the same on the first call as on the thousandth.
+
+      Cost: one flag per task row; a branch in the cold unserved-endpoint
+      path of the descriptor-form call. Nothing on a served call.

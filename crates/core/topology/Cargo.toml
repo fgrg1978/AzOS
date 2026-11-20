@@ -41,6 +41,10 @@ irq-inline-unrecorded-canary = []
 topo-same-lax-canary = []
 # Host canary (tests/host/topology-tests): `receives_dir` never reaches the row.
 receives-dir-skipped-canary = []
+# Host canaries (tests/host/topology-tests `lazy_rows`): a row is made lazy without the check; the
+# once-only endpoint list is empty.
+lazy-unchecked-canary = []
+lazy-once-only-canary = []
 # Host canary (tests/host/topology-tests): writing the device record wipes the boot counter beside it.
 boot-count-wipe-canary = []
 # Host canary: a torn boot counter starts again at 1.
