@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // A `Cap<Socket>` moved in a message: the transfer `ipc_v2` makes
-// (`check_message_caps`, then `move_caps`) with the kernel's move hook
-// (`cap_moved`) installed, so the owner stamp follows the capability. The
+// (`check_message_caps`, then `move_caps`) with the kernel's claim hook
+// (`socket_move_claim`) installed, so the owner moves with the capability. The
 // stamp's own rules (only the owner's socket, the receiver's quotas, the
 // egress clearance) are pinned in `tests/host/net-tests`.
 
@@ -22,7 +22,7 @@ struct Scene;
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        cap_store::__clear_move_hook_for_tests();
+        cap_store::__clear_move_claim_hook_for_tests();
         for tid in [A, B, C] {
             release_sockets_of(tid);
             cap_store::reset(tid);
@@ -48,7 +48,7 @@ fn scene() -> Scene {
     }
     azos_sched::set_current_proc_tid(0);
     azos_sched::set_current_user_pt(0x1000);
-    cap_store::set_move_hook(super::cap_moved);
+    cap_store::set_move_claim_hook(super::socket_move_claim);
     Scene
 }
 
@@ -152,7 +152,8 @@ fn moved_stale_handle_takes_nothing() {
 }
 
 /// A copy is refused (a socket has one owner), and so is a handle without
-/// `TRANSFER`: neither changes the owner.
+/// `TRANSFER`: neither changes the owner, and the refusal leaves the sender
+/// its handle.
 #[test]
 fn socket_copy_is_refused() {
     let _g = serial();
@@ -162,19 +163,62 @@ fn socket_copy_is_refused() {
     let low = grant(A, CapPerms::RW.union(CapPerms::DUP), fd);
     assert_eq!(send(A, B, low, false), Err(CapError::MissingPerms), "moved without TRANSFER");
     assert_eq!(azos_net::socket_owner(fd), Some(A));
+    assert!(held(A, low), "the refusal consumed the sender's handle");
     assert_eq!(cap_store::occupied(B), 0, "the receiver got a handle");
 }
 
-/// A receiver that is exiting does not take the stamp: its exit's socket
-/// sweep may have passed, and the socket stays the sender's to reclaim.
+/// A receiver that is exiting refuses the move before anything changes: the
+/// sender keeps its handle and its socket, and no handle reaches the receiver.
 ///
 /// **Canary** `socket-move-dead-receiver-canary`: the exiting B takes it.
 #[test]
-fn exiting_receiver_takes_no_socket() {
+fn exiting_receiver_refuses_the_move() {
     let _g = serial();
     let _s = scene();
     let (raw, fd) = socket_of(A);
     azos_sched::shim_set_exiting(B, true);
-    send(A, B, raw, false).expect("move");
-    assert_eq!(azos_net::socket_owner(fd), Some(A), "an exiting receiver took the socket");
+    assert_eq!(send(A, B, raw, false), Err(CapError::Stale), "an exiting receiver took the socket");
+    assert_eq!(azos_net::socket_owner(fd), Some(A));
+    assert!(held(A, raw), "the sender lost its handle");
+    assert_eq!(cap_store::occupied(B), 0, "a handle reached the receiver");
+}
+
+/// A receiver that starts exiting while the owner moves (after the first
+/// look, before the second) gets nothing: the owner goes back to the sender
+/// with its handle.
+///
+/// **Canary** `socket-move-no-recheck-canary`: B takes it.
+#[test]
+fn receiver_exiting_midway_refuses() {
+    let _g = serial();
+    let _s = scene();
+    let (raw, fd) = socket_of(A);
+    azos_sched::shim_exit_after_looks(B, 1);
+    assert_eq!(send(A, B, raw, false), Err(CapError::Stale), "a receiver that began exiting took the socket");
+    assert_eq!(azos_net::socket_owner(fd), Some(A));
+    assert!(held(A, raw), "the sender lost its handle");
+    assert_eq!(cap_store::occupied(B), 0);
+}
+
+/// A receiver at its socket quota refuses the move before anything changes,
+/// with `TableFull`'s refusal: the sender keeps its handle and its socket.
+///
+/// **Canary** `socket-move-quota-lands-canary`: B gets a handle to A's socket.
+#[test]
+fn full_receiver_refuses_the_move() {
+    let _g = serial();
+    let _s = scene();
+    let (raw, fd) = socket_of(A);
+    for _ in 0..azos_net::socket::MAX_SOCKETS_PER_TASK {
+        assert!(azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, B) >= 0);
+    }
+    assert_eq!(send(A, B, raw, false), Err(CapError::NoSpace), "a full receiver took the socket");
+    assert_eq!(azos_net::socket_owner(fd), Some(A));
+    assert!(held(A, raw), "the sender lost its handle");
+    assert_eq!(cap_store::occupied(B), 0, "a handle reached the receiver");
+}
+
+fn held(tid: u32, raw: u32) -> bool {
+    let cap = azos_caps::cap::Cap::<Socket>::from_raw(CapHandle::from_raw(raw));
+    cap_store::with_table(tid, |t| t.get(cap, CapPerms::NONE).is_ok()).unwrap_or(false)
 }

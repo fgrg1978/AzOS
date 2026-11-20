@@ -550,35 +550,56 @@ pub fn socket_owner(fd: i32) -> Option<u32> {
     Some(s.owner)
 }
 
-/// Hand socket `fd` from owner `from` to owner `to`, the stamp half of a
-/// capability move: `true` when it changed hands.
+/// What [`socket_move_owner`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OwnerMove {
+    /// The socket is `to`'s now.
+    Moved,
+    /// The socket is not `from`'s (or not a socket): nothing changed.
+    NotOwned,
+    /// `to` holds its share of sockets or groups already: nothing changed.
+    OverQuota,
+}
+
+/// Hand socket `fd` from owner `from` to owner `to`, the owner half of a
+/// capability move.
 ///
 /// Only the current owner's socket moves: a `Cap<Socket>` is a bare index, so
 /// a handle that outlived its socket names whoever took the index next, and
 /// moving it must not hand that socket over. The receiver's quotas hold as at
-/// create and join, or shipping sockets to a peer would lift them; refused,
-/// the socket stays `from`'s. The egress clearance was the old owner's and
-/// does not travel.
-pub fn socket_move_owner(fd: i32, from: u32, to: u32) -> bool {
+/// create and join, or shipping sockets to a peer would lift them. The egress
+/// clearance was the old owner's and does not travel.
+pub fn socket_move_owner(fd: i32, from: u32, to: u32) -> OwnerMove {
+    move_owner(fd, from, to, true)
+}
+
+/// Give socket `fd` back from `holder` to `owner`, undoing a
+/// [`socket_move_owner`]: no quota is asked, the socket was `owner`'s.
+pub fn socket_give_back(fd: i32, holder: u32, owner: u32) -> bool {
+    move_owner(fd, holder, owner, false) == OwnerMove::Moved
+}
+
+fn move_owner(fd: i32, from: u32, to: u32, quota: bool) -> OwnerMove {
     let sentinel = |o: u32| o == SOCK_OWNER_KERNEL || o == SOCK_OWNER_NONE;
     if fd < 0 || fd as usize >= MAX_SOCKETS || sentinel(from) || sentinel(to) || from == to {
-        return false;
+        return OwnerMove::NotOwned;
     }
     let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS);
     let mut t = SOCKS.lock();
     let s = &t.sockets[fd];
     if s.kind == SockKind::Free || (s.owner != from && !cfg!(feature = "socket-move-any-owner-canary")) {
-        return false;
+        return OwnerMove::NotOwned;
     }
     let joins = |s: &Socket| s.mcast.iter().filter(|g| **g != NO_GROUP).count();
     let groups = joins(s);
     let (socks, joined) = t.sockets.iter()
         .filter(|s| s.kind != SockKind::Free && s.owner == to)
         .fold((0, 0), |(n, g), s| (n + 1, g + joins(s)));
-    if (socks >= MAX_SOCKETS_PER_TASK || joined + groups > MAX_MCAST_GROUPS_PER_TASK)
+    if quota
+        && (socks >= MAX_SOCKETS_PER_TASK || joined + groups > MAX_MCAST_GROUPS_PER_TASK)
         && !cfg!(feature = "socket-move-over-quota-canary")
     {
-        return false;
+        return OwnerMove::OverQuota;
     }
     let s = &mut t.sockets[fd];
     s.owner = to;
@@ -587,7 +608,7 @@ pub fn socket_move_owner(fd: i32, from: u32, to: u32) -> bool {
         s.egress_unset_noted = false;
         s.egress_moved = true;
     }
-    true
+    OwnerMove::Moved
 }
 
 /// The IPv4 peer a stream socket was connected to, `None` for any other socket

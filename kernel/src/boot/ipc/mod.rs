@@ -99,9 +99,10 @@ pub(super) fn install_memobj_hooks() {
     azos_ipc::memobj::set_protect_hook(mapping_protect);
     // D4/L6: a MOVE of a MemObj capability hands the object's references,
     // charge and ownership to the receiver and removes the sender's mapping
-    // (`azos_ipc::memobj::memobj_move`); a moved socket's owner stamp goes to
-    // the receiver. Before the first user task.
-    azos_caps::cap_store::set_move_hook(azos_syscall::handlers::cap_moved);
+    // (`azos_ipc::memobj::memobj_move`); a moved socket's owner goes with its
+    // capability, in the same step. Before the first user task.
+    azos_caps::cap_store::set_move_hook(azos_ipc::memobj::memobj_moved);
+    azos_caps::cap_store::set_move_claim_hook(azos_syscall::handlers::socket_move_claim);
     // A revoked share loses its mapping: the sweep that revokes the
     // descendants of a warrant (`SYS_CAP_REVOKE`) hands each swept `Cap<Shm>` to
     // `azos_ipc::memobj::memobj_warrant_swept`, which unmaps the Domain's

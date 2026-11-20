@@ -331,7 +331,7 @@ fn moved_socket_asks_new_owner() {
     let fd = udp_sock(TASK);
     assert_ne!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
     assert_eq!(asked(), 1);
-    assert!(socket::socket_move_owner(fd, TASK, NEW));
+    assert_eq!(socket::socket_move_owner(fd, TASK, NEW), socket::OwnerMove::Moved);
     assert_ne!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
     assert_eq!((asked(), last_owner()), (2, Some(NEW)), "v4: the new owner was not asked");
 
@@ -344,7 +344,7 @@ fn moved_socket_asks_new_owner() {
     assert_eq!(socket::socket_connect6_with_yield(fd6, &dst, 0, socket::NO_DEADLINE, || {}), 0);
     assert_ne!(socket::socket_send(fd6, b"x"), EGRESS_REFUSED);
     let before = asked();
-    assert!(socket::socket_move_owner(fd6, TASK, NEW));
+    assert_eq!(socket::socket_move_owner(fd6, TASK, NEW), socket::OwnerMove::Moved);
     assert_ne!(socket::socket_send(fd6, b"x"), EGRESS_REFUSED);
     assert_eq!((asked(), last_owner()), (before + 1, Some(NEW)), "v6: the new owner was not asked");
     assert_ne!(socket::socket_send(fd6, b"x"), EGRESS_REFUSED);

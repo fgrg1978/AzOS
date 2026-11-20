@@ -4,7 +4,7 @@
 //! capability half and the hook that joins them are in
 //! `tests/host/syscall-tests/src/socket_move.rs`.
 
-use crate::socket::{self, MAX_MCAST_GROUPS_PER_TASK, MAX_SOCKETS, MAX_SOCKETS_PER_TASK, SOCK_OWNER_KERNEL};
+use crate::socket::{self, OwnerMove, MAX_MCAST_GROUPS_PER_TASK, MAX_SOCKETS, MAX_SOCKETS_PER_TASK, SOCK_OWNER_KERNEL};
 use crate::{igmp, udp, wire, NET_SERIAL};
 
 const A: u32 = 71;
@@ -39,15 +39,15 @@ fn udp_of(owner: u32) -> i32 {
 fn only_owners_hand_sockets_over() {
     let _g = begin();
     let fd = udp_of(A);
-    assert!(!socket::socket_move_owner(fd, B, C), "B moved a socket it does not own");
+    assert_ne!(OwnerMove::Moved, socket::socket_move_owner(fd, B, C), "B moved a socket it does not own");
     assert_eq!(socket::socket_owner(fd), Some(A));
-    assert!(!socket::socket_move_owner(fd, A, SOCK_OWNER_KERNEL), "a socket became the kernel's");
-    assert!(socket::socket_move_owner(fd, A, B));
+    assert_ne!(OwnerMove::Moved, socket::socket_move_owner(fd, A, SOCK_OWNER_KERNEL), "a socket became the kernel's");
+    assert_eq!(OwnerMove::Moved, socket::socket_move_owner(fd, A, B));
     assert_eq!(socket::socket_owner(fd), Some(B));
     let kernel = udp_of(SOCK_OWNER_KERNEL);
-    assert!(!socket::socket_move_owner(kernel, SOCK_OWNER_KERNEL, B), "a kernel socket moved");
+    assert_ne!(OwnerMove::Moved, socket::socket_move_owner(kernel, SOCK_OWNER_KERNEL, B), "a kernel socket moved");
     socket::socket_close(fd);
-    assert!(!socket::socket_move_owner(fd, B, C), "a free slot moved");
+    assert_ne!(OwnerMove::Moved, socket::socket_move_owner(fd, B, C), "a free slot moved");
 }
 
 /// The receiver's quotas hold as at create and join: a receiver holding its
@@ -60,7 +60,7 @@ fn full_receiver_takes_no_socket() {
     let _g = begin();
     let full: Vec<i32> = (0..MAX_SOCKETS_PER_TASK).map(|_| udp_of(B)).collect();
     let fd = udp_of(A);
-    assert!(!socket::socket_move_owner(fd, A, B), "past the receiver's socket quota");
+    assert_eq!(OwnerMove::OverQuota, socket::socket_move_owner(fd, A, B), "past the receiver's socket quota");
     assert_eq!(socket::socket_owner(fd), Some(A));
     for &f in &full[1..] {
         socket::socket_close(f);
@@ -71,8 +71,21 @@ fn full_receiver_takes_no_socket() {
         socket::socket_mcast_join(on, &g).expect("join");
     }
     socket::socket_mcast_join(fd, &[239, 31, 9, 0]).expect("join");
-    assert!(!socket::socket_move_owner(fd, A, B), "past the receiver's group quota");
+    assert_eq!(OwnerMove::OverQuota, socket::socket_move_owner(fd, A, B), "past the receiver's group quota");
     assert_eq!(socket::socket_owner(fd), Some(A));
     socket::socket_mcast_leave(fd, &[239, 31, 9, 0]).expect("leave");
-    assert!(socket::socket_move_owner(fd, A, B), "within both quotas");
+    assert_eq!(OwnerMove::Moved, socket::socket_move_owner(fd, A, B), "within both quotas");
+}
+
+/// Giving a socket back asks no quota (it was the owner's) and only the
+/// holder's socket goes back.
+#[test]
+fn give_back_asks_no_quota() {
+    let _g = begin();
+    let fd = udp_of(A);
+    assert_eq!(OwnerMove::Moved, socket::socket_move_owner(fd, A, B));
+    let _full: Vec<i32> = (0..MAX_SOCKETS_PER_TASK).map(|_| udp_of(A)).collect();
+    assert!(!socket::socket_give_back(fd, C, A), "C gave back B's socket");
+    assert!(socket::socket_give_back(fd, B, A), "a full owner could not take its socket back");
+    assert_eq!(socket::socket_owner(fd), Some(A));
 }

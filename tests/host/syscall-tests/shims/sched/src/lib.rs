@@ -605,13 +605,41 @@ pub fn tid_is_exiting(tid: u32) -> bool {
     EXITING.lock().unwrap_or_else(|e| e.into_inner()).contains(&tid)
 }
 
+/// Tasks that start ending after this many more [`live_idx_for_tid`] looks.
+static EXIT_AFTER: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());
+
 /// A task not marked ending ([`shim_set_exiting`]); every other one is live.
 pub fn live_idx_for_tid(tid: u32) -> Option<usize> {
+    let ends = {
+        let mut v = EXIT_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+        match v.iter_mut().find(|e| e.0 == tid) {
+            Some(e) if e.1 == 0 => true,
+            Some(e) => {
+                e.1 -= 1;
+                false
+            }
+            None => false,
+        }
+    };
+    if ends {
+        shim_set_exiting(tid, true);
+    }
     (!tid_is_exiting(tid)).then_some(tid as usize)
+}
+
+/// Test-only control surface: `tid` starts ending at its `looks`-th
+/// [`live_idx_for_tid`] look from now (0: the next).
+pub fn shim_exit_after_looks(tid: u32, looks: usize) {
+    let mut v = EXIT_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|e| e.0 != tid);
+    v.push((tid, looks));
 }
 
 /// Test-only control surface: `tid` is ending (`on`) or not.
 pub fn shim_set_exiting(tid: u32, on: bool) {
+    if !on {
+        EXIT_AFTER.lock().unwrap_or_else(|e| e.into_inner()).retain(|e| e.0 != tid);
+    }
     let mut v = EXITING.lock().unwrap_or_else(|e| e.into_inner());
     v.retain(|&t| t != tid);
     if on {
