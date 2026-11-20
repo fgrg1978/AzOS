@@ -18,3 +18,6 @@ sched_core	1	band window: band_window_free, resv_window_ticks, band_cap_unreserv
 topology	1	reserved CAPS.TOML keys: two ParseError variants, effect-raise rule (+5 -0 ~0)
 drvkit	1	kit note: the hardening byte (az::hardening, Note.hardening); additions only (+6 -0 ~0)
 azmod	1	azmod: the .az host surface (admission, binding record, stubs, refusals, ring-0 Kernel) frozen as a contract crate (+127 -0 ~0)
+idl	1	IDL effect word in op flag bits 3-5: additions only (+11 -0 ~0)
+idl	1	IDL #[unstable] ops (OpInfo::unstable, SERVE_UNSTABLE): additions only (+2 -0 ~0)
+idl	1	IDL: Unsupported status for an unserved unstable op, UNSTABLE_OP_BASE, OpInfo::served, unstable_layout: additions only (+4 -0 ~0)

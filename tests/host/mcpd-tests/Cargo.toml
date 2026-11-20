@@ -22,3 +22,8 @@ azos_decision = { path = "../../../crates/core/decision", features = ["durable"]
 overflow-checks = true
 
 [workspace]
+
+[features]
+# Canary: `catalog::proposed` ignores the declared effect class and keeps the
+# `#[once_only]` rule (`effect_class_decides_proposal` goes red).
+proposed-once-only-canary = []

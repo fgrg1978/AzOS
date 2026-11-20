@@ -43,6 +43,7 @@ dependencies = [
  "azos_decision",
  "azos_degrade_policy",
  "azos_ext_api",
+ "azos_idl",
  "azos_records",
  "azos_rings",
  "beh_test_drivers",

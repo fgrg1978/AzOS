@@ -72,6 +72,7 @@ pub trait Ota {
     /// The boot slot state packed (`azos_abi::families::ota_status_unpack`).
     /// Needs `READ`.
     #[idempotent]
+    #[effect(safe)]
     fn status(&self) -> Out<u64>;
     /// Roll back to the last good slot (applies at the next boot): value 0
     /// rolled back, 1 already on it. `REFUSED` when that slot failed
@@ -81,5 +82,6 @@ pub trait Ota {
     /// the next boot): value the set's `sec_epoch`. `REFUSED` when the set is
     /// not valid or admissible, `BUSY` while another switch runs, `NOT_READY`
     /// while this boot is not confirmed. Needs `WRITE`.
+    #[effect(irreversible)]
     fn switch(&mut self) -> Out<u32>;
 }

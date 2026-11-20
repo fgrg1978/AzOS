@@ -191,9 +191,19 @@ MLSRV_DEPS := $(wildcard $(MLSRV_DIR)/src/*.rs) $(MLSRV_DIR)/Cargo.toml $(MLSRV_
               crates/core/devif/Cargo.toml crates/core/idl/Cargo.toml crates/core/decision/Cargo.toml \
               crates/core/rings/Cargo.toml crates/core/crypto/Cargo.toml \
               crates/core/limits/build.rs $(KCONFIG_FILES) $(wildcard .config) $(wildcard tools/keys/test_pub.bin)
-$(MLSRV_ELF): $(MLSRV_DEPS) $(TOPOLOGY_KEY_STAMP)
+# Kconfig IDL_UNSTABLE_OPS: the service serves the Infer ops marked
+# #[unstable] (azos_idl's `unstable`). The stamp holds the choice, so a change
+# rebuilds the service instead of shipping the other one.
+IDL_UNSTABLE_OPS = $(shell grep -qs '^CONFIG_IDL_UNSTABLE_OPS=y' $(or $(KCONFIG_CONFIG),.config) </dev/null && echo yes)
+MLSRV_IDL_FEATURES = $(if $(IDL_UNSTABLE_OPS),--features azos_idl/unstable)
+MLSRV_IDL_STAMP := $(OUT_BUILD)/mlsrv.features
+$(MLSRV_IDL_STAMP): FORCE
 	@mkdir -p $(OUT_BUILD)
-	cd $(MLSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(MLSRV_QEMU_BUILD) $(RV_UFLAGS) $(MLSRV_KEY_FEATURES)
+	@printf '%s\n' '$(MLSRV_IDL_FEATURES)' | cmp -s - $@ \
+	    || printf '%s\n' '$(MLSRV_IDL_FEATURES)' >$@
+$(MLSRV_ELF): $(MLSRV_DEPS) $(TOPOLOGY_KEY_STAMP) $(MLSRV_IDL_STAMP)
+	@mkdir -p $(OUT_BUILD)
+	cd $(MLSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(MLSRV_QEMU_BUILD) $(RV_UFLAGS) $(MLSRV_KEY_FEATURES) $(MLSRV_IDL_FEATURES)
 	cp $(MLSRV_BUILT) $@
 
 # The package installer reads the signed topology with the same key, so the same
@@ -225,10 +235,10 @@ $(PKGD_ELF_BOARD): $(PKGD_DEPS) $(BOARD_KEY_STAMP) $(RV_USER_KCONFIG) $(SDK_KEY_
 # The board volume's ML service: the same crate, the named key, no `dev-key`.
 # Built and copied in one recipe because the crate's target dir is shared with
 # the QEMU build above (cargo's fingerprint rebuilds on the env/feature change).
-$(MLSRV_ELF_BOARD): $(MLSRV_DEPS) $(BOARD_KEY_STAMP)
+$(MLSRV_ELF_BOARD): $(MLSRV_DEPS) $(BOARD_KEY_STAMP) $(MLSRV_IDL_STAMP)
 	$(call require_board_key,BOARD-MLSRV)
 	@mkdir -p $(BOARD_DIR)
-	cd $(MLSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(MLSRV_BOARD_BUILD) $(RV_UFLAGS)
+	cd $(MLSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(MLSRV_BOARD_BUILD) $(RV_UFLAGS) $(MLSRV_IDL_FEATURES)
 	cp $(MLSRV_BUILT) $@
 	$(BOARD_KEYCHECK) elf "$(BOARD_TOPOLOGY_KEY)" tools/keys/test_pub.bin $@
 
@@ -1003,9 +1013,9 @@ $(GPIO_DRV_ELF_AARCH64): $(GPIO_DRV_DIR)/src/main.rs $(GPIO_DRV_DIR)/Cargo.toml 
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
 # Hard-float: `aarch64-unknown-none` (the kernel alone is soft-float).
-$(MLSRV_ELF_AARCH64): $(MLSRV_DEPS) $(TOPOLOGY_KEY_STAMP)
+$(MLSRV_ELF_AARCH64): $(MLSRV_DEPS) $(TOPOLOGY_KEY_STAMP) $(MLSRV_IDL_STAMP)
 	@mkdir -p $(AARCH64_DIR)
-	cd $(MLSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(MLSRV_QEMU_BUILD) $(AARCH64_UFLAGS) $(MLSRV_KEY_FEATURES)
+	cd $(MLSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(MLSRV_QEMU_BUILD) $(AARCH64_UFLAGS) $(MLSRV_KEY_FEATURES) $(MLSRV_IDL_FEATURES)
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/infsrv $@
 
 $(BUZZ_DRV_ELF_AARCH64): $(BUZZ_DRV_DIR)/src/main.rs $(BUZZER_CHIP_SRC) $(BUZZ_DRV_HOST_SRC) $(BUZZ_DRV_DIR)/Cargo.toml \
@@ -1436,9 +1446,9 @@ $(HID_DRV_ELF_X86_64): $(HID_DRV_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG)
 	cd $(HID_DRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/hid_drv $@
 
-$(MLSRV_ELF_X86_64): $(MLSRV_DEPS) $(TOPOLOGY_KEY_STAMP) $(X86_64_KCONFIG)
+$(MLSRV_ELF_X86_64): $(MLSRV_DEPS) $(TOPOLOGY_KEY_STAMP) $(X86_64_KCONFIG) $(MLSRV_IDL_STAMP)
 	@mkdir -p $(X86_64_DIR)
-	cd $(MLSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(MLSRV_QEMU_BUILD) $(X86_64_UFLAGS) $(MLSRV_KEY_FEATURES)
+	cd $(MLSRV_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(MLSRV_QEMU_BUILD) $(X86_64_UFLAGS) $(MLSRV_KEY_FEATURES) $(MLSRV_IDL_FEATURES)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/infsrv $@
 
 $(TERMD_ELF_X86_64): $(TERMD_SRC) $(LIBSYS_SRC) $(X86_64_KCONFIG) $(OUT_BUILD)/termd.features

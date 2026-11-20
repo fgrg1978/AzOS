@@ -952,3 +952,18 @@ fn the_bridge_issues_every_warrant_of_the_irreversible_path() {
     assert_eq!((s.k.lamp.sets, s.k.lamp.level), (1, 8));
     assert!(receipt(&done) > 0);
 }
+
+/// A declared effect class decides whether a tool proposes: irreversible, or
+/// physical and not toward the safe state; a declared reversible op is run
+/// even when `#[once_only]`, an undeclared one keeps the `once_only` rule. An
+/// unstable op is no tool (numbered past the warrant's op mask).
+#[test]
+fn effect_class_decides_proposal() {
+    let [wipe, move_arm, stop, toggle, later] = EffectsIdl::OPS;
+    assert!(catalog::proposed(&wipe) && catalog::proposed(&move_arm));
+    assert!(!catalog::proposed(&stop) && !catalog::proposed(&toggle));
+    let [set, get, _] = LampIdl::OPS;
+    assert!(catalog::proposed(&set) && !catalog::proposed(&get), "undeclared: once_only");
+    assert!(catalog::exposed(&wipe));
+    assert!(!catalog::exposed(&later));
+}
