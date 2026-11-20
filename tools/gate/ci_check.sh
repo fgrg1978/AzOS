@@ -16700,6 +16700,25 @@ host_job host_canary_row "cap: forward-full per-slot canary" cap-tests forward-f
 # A message cannot carry a Cap<File> (the descriptor owner is not re-stamped).
 host_job host_canary_row "cap: file message transfer canary" cap-tests file-message-transfer-canary \
     a_message_may_not_carry_a_file_descriptor_capability
+# A Cap<Socket> moves in a message and its owner stamp follows it: not copied,
+# never without TRANSFER, only the owner's socket, within the receiver's quotas,
+# the old owner's egress clearance dropped, never to an exiting receiver.
+host_job host_canary_row "cap: socket message copy canary" cap-tests socket-dup-message-canary \
+    a_socket_copy_is_refused
+host_job host_canary_row "cap: move without transfer canary" cap-tests move-without-transfer-canary \
+    a_socket_without_transfer_stays
+host_job host_canary_row "net: socket move any owner canary" net-tests socket-move-any-owner-canary \
+    only_owners_hand_sockets_over
+host_job host_canary_row "net: socket move over quota canary" net-tests socket-move-over-quota-canary \
+    full_receiver_takes_no_socket
+host_job host_canary_row "net: socket move egress canary" net-tests socket-move-keeps-egress-canary \
+    moved_socket_asks_new_owner
+host_job host_canary_row "sock: move no restamp (receiver) canary" syscall-tests socket-move-no-restamp-canary \
+    moved_socket_serves_its_receiver
+host_job host_canary_row "sock: move no restamp (sender) canary" syscall-tests socket-move-no-restamp-canary \
+    moved_socket_leaves_its_sender
+host_job host_canary_row "sock: move to exiting receiver canary" syscall-tests socket-move-dead-receiver-canary \
+    exiting_receiver_takes_no_socket
 # SYS_CAP_REVOKE keeps the caller's capability when its slot would park.
 host_job host_canary_row "cap: revoke parks canary" cap-tests revoke-parks-loses-cap-canary \
     a_revoke_of_children_keeps_the_callers_capability_when_its_slot_would_park
