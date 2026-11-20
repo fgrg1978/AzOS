@@ -623,7 +623,7 @@ fn vfs_close_inner<const N: usize>(table: &mut FdTableN<N>, fd: i32) -> i32 {
 }
 
 /// Read from a file descriptor.
-/// Returns bytes read on success, -1 on error.
+/// Returns bytes read on success, `CapStale` or -1 on error ([`transfer_err`]).
 pub fn vfs_read<const N: usize>(table: &mut FdTableN<N>, fd: i32, buf: *mut u8, count: usize) -> i32 {
     if !cfg!(feature = "file-census") || !census_backend_fd(table, fd) {
         return vfs_read_inner(table, fd, buf, count);
@@ -668,7 +668,7 @@ fn vfs_read_inner<const N: usize>(table: &mut FdTableN<N>, fd: i32, buf: *mut u8
             }
             None => match backend.read_at(&backing.key, offset, dst) {
                 Ok(n) => n,
-                Err(_) => return -1,
+                Err(e) => return transfer_err(e),
             },
         }.min(want);
         table.set_off(fd, offset.saturating_add(n as u64));
@@ -685,8 +685,18 @@ fn vfs_read_inner<const N: usize>(table: &mut FdTableN<N>, fd: i32, buf: *mut u8
     to_read as i32
 }
 
+/// What a failed streaming read or write returns: `CapStale` for a
+/// descriptor whose file is gone (the handle's object was freed), `-1` for
+/// any other failure.
+fn transfer_err(e: FsErr) -> i32 {
+    match e {
+        FsErr::Stale => azos_abi::error::Status::CapStale.to_syscall_ret() as i32,
+        _ => -1,
+    }
+}
+
 /// Write to a file descriptor.
-/// Returns bytes written on success, -1 on error.
+/// Returns bytes written on success, `CapStale` or -1 on error ([`transfer_err`]).
 pub fn vfs_write<const N: usize>(table: &mut FdTableN<N>, fd: i32, buf: *const u8, count: usize) -> i32 {
     if !cfg!(feature = "file-census") || !census_backend_fd(table, fd) {
         return vfs_write_inner(table, fd, buf, count);
@@ -729,7 +739,7 @@ fn vfs_write_inner<const N: usize>(table: &mut FdTableN<N>, fd: i32, buf: *const
         };
         let n = match wrote {
             Ok(n) => n.min(want),
-            Err(_) => return -1,
+            Err(e) => return transfer_err(e),
         };
         let end = offset.saturating_add(n as u64);
         table.set_off(fd, end);
