@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 946. Domains: 11.
+Options and choices: 947. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 909 | 250 | 37 | 0 |
-| robot | 942 | 287 | 4 | 32 |
-| industrial | 910 | 272 | 36 | 0 |
-| automotive | 909 | 274 | 37 | 0 |
-| firmware | 863 | 195 | 83 | 0 |
-| iot-hmi | 909 | 272 | 37 | 0 |
-| wearable | 863 | 207 | 83 | 0 |
-| gateway | 909 | 267 | 37 | 0 |
-| desktop | 909 | 283 | 37 | 0 |
-| server | 909 | 279 | 37 | 0 |
-| microvm | 909 | 232 | 37 | 0 |
+| generic | 910 | 250 | 37 | 0 |
+| robot | 943 | 287 | 4 | 32 |
+| industrial | 911 | 272 | 36 | 0 |
+| automotive | 910 | 274 | 37 | 0 |
+| firmware | 864 | 195 | 83 | 0 |
+| iot-hmi | 910 | 272 | 37 | 0 |
+| wearable | 864 | 207 | 83 | 0 |
+| gateway | 910 | 267 | 37 | 0 |
+| desktop | 910 | 284 | 37 | 0 |
+| server | 910 | 280 | 37 | 0 |
+| microvm | 910 | 232 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -888,6 +888,7 @@ On by default in exactly one domain, available in others:
 | `IPC_LABELS` | IPC: provenance labels, and the effect gate's meet over them | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `IPC_PORT_NOTICES` | Endpoint no-senders and source-gone notices on event ports | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `IPC_RESOLVE_CACHE` | IPC: per-task cache of the last endpoint a fast call resolved | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `LAZY_START` | Lazy start: a row with start = "lazy" is started by its first call | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `SYSCALL_LEAN_ENTRY` | Native syscalls save only what the native ABI preserves | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
 ## config/kernel/Kconfig.livepatch
