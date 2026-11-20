@@ -11,7 +11,7 @@ arch/riscv	10914	1856	832	810	321
 arch/x86_64	20158	3224	1382	1000	278
 crates/core/abi	8677	3321	738	284	501
 crates/core/actuation	10703	2733	539	927	392
-crates/core/azmod	1073	181	65	30	257
+crates/core/azmod	1133	189	65	30	251
 crates/core/azos-config	689	81	22	39	206
 crates/core/bytepipe	398	36	18	13	168
 crates/core/caps	10348	2213	396	1452	392
@@ -107,7 +107,7 @@ crates/drivers/input	1356	179	208	41	316
 crates/drivers/input/wire	559	107	46	16	302
 crates/drivers/iommu	2839	317	140	113	201
 crates/drivers/kill-switch	231	22	37	33	398
-crates/drivers/kit	1381	203	106	32	247
+crates/drivers/kit	1396	208	106	32	248
 crates/drivers/lx/emul	9025	928	407	187	169
 crates/drivers/net	4963	859	280	214	273
 crates/drivers/nvme	509	60	5	13	153
@@ -136,7 +136,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	17718	3790	336	2254	360
 crates/net/tftp	878	197	73	113	436
-kernel	78626	8247	4184	8517	266
+kernel	78648	8250	4184	8517	266
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8558	1452	90	810	275
 userspace/bench/vssrv	45	3	16	2	467
