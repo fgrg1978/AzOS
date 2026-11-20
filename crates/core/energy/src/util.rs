@@ -1,37 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `UtilTracker`: how busy a task or a CPU has been lately.
+//! How busy a task or a CPU has been, on [`SCALE`] (1024 = always running). Time is raw ticks, converted once at construction, so an update divides only when it crosses a boundary. A clock that reads earlier than the last update changes nothing.
 //!
-//! A signal is a [`UtilState`] per tracked entity; the tracker is the rule
-//! that ages it. Time is the timebase's raw ticks (`timebase::now()`), never
-//! microseconds: the window and the period are converted to ticks once, when
-//! the tracker is built, so an update divides at most once per window or
-//! period boundary it crosses, never on the fast path inside one.
-//!
-//! The result is on [`SCALE`]: 1024 is "running all the time", 0 "never".
-//!
-//! # The two variants
-//!
-//! * **Window** (default): busy time is
-//!   counted per fixed window; the last [`HISTORY`] closed windows are kept
-//!   and the signal is `max(most recent, mean)`, the WALT demand policy. A
-//!   step to fully busy shows after one window; a task that stops reads zero
-//!   [`HISTORY`] windows later. Nothing decays continuously, so every bound
-//!   is exact.
-//! * **PELT-like**: per period, `avg = avg·y + input·(1 − y)` with
-//!   `y^32 = 1/2` (a half-life of 32 periods), in Q32 fixed point. A gap of
-//!   `n` whole periods at constant input is one closed-form step,
-//!   `avg·yⁿ + input·(1 − yⁿ)`, with `yⁿ` from a 32-entry table and a shift
-//!   per 32 periods. Sub-period time is collected and enters as the input of
-//!   the period it belongs to.
-//!
-//! # Bounds
-//!
-//! Every update is O(1) whatever the gap since the last one: the window
-//! variant pushes at most [`HISTORY`] windows, the PELT one does one table
-//! lookup. A clock that reads earlier than the last update (a reading taken on
-//! another hart a moment before) changes nothing. Nothing can overflow: busy
-//! time is at most one window or period, multiplied by at most `SCALE << 10`.
+//! **Window**: busy time in fixed windows; the signal is `max(newest, mean)` of the last [`HISTORY`]. **PELT**: `avg·y + input·(1−y)`, `y^32 = 1/2`, in Q32; a gap of `n` periods is one step (`y^n` from a 32-entry table, one shift per 32). Either update is O(1) in the gap, and busy time never exceeds one window or period.
 
 /// Utilisation scale: one CPU running all the time.
 pub const SCALE: u32 = 1024;
@@ -49,9 +20,7 @@ const PELT_FULL: u64 = (SCALE as u64) << PELT_FRAC;
 /// `2^32`: one, in the Q32 of [`Y_INV`].
 const Q32_ONE: u64 = 1 << 32;
 
-/// `round(y^n · 2^32)` for `n` in `0..32`, `y = 2^(-1/32)`. Entry 0 is never
-/// used (zero periods is no step at all); it is `2^32 - 1` only so that the
-/// table fits `u32`. The host suite checks every entry against `f64`.
+/// `round(y^n · 2^32)` for `n` in `0..32`, `y = 2^(-1/32)`. Entry 0 is unused (no step); it is `2^32 - 1` so the table fits `u32`.
 pub const Y_INV: [u32; 32] = [
     4294967295, 4202935003, 4112874773, 4024744348, 3938502376, 3854108391, 3771522796, 3690706840,
     3611622603, 3534232978, 3458501653, 3384393094, 3311872529, 3240905930, 3171459999, 3103502151,
@@ -59,8 +28,7 @@ pub const Y_INV: [u32; 32] = [
     2553802834, 2499080105, 2445529972, 2393127307, 2341847524, 2291666561, 2242560872, 2194507417,
 ];
 
-/// `y^n` in Q32 for any `n >= 1`: the table for `n mod 32`, halved once per
-/// 32 periods. Zero past 32·32 periods, where it is below one part in 2^32.
+/// `y^n` in Q32: the table for `n mod 32`, halved once per 32 periods. Zero past 32·32 periods.
 #[inline]
 pub fn y_pow(n: u64) -> u64 {
     if n == 0 {
@@ -77,26 +45,19 @@ pub fn y_pow(n: u64) -> u64 {
 /// Which rule ages the signals, with its time constant in ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UtilTracker {
-    /// Busy time per window of this many ticks; `max(recent, mean)` of the
-    /// last [`HISTORY`] closed windows.
+    /// Busy time per window; signal is `max(newest, mean)` of [`HISTORY`].
     Window {
         /// Window length, ticks. At least 1.
         window: u64,
     },
-    /// Geometric decay, one step per period of this many ticks, half-life
-    /// [`HALF_LIFE`] periods.
+    /// Geometric decay, one step per period, half-life [`HALF_LIFE`] periods.
     Pelt {
         /// Period length, ticks. At least 1.
         period: u64,
     },
 }
 
-/// One entity's signal. Both variants use the same fields: `hist` is the
-/// window variant's history, `avg` the PELT average; the other is unused.
-///
-/// The all-zero value ([`UtilState::ZERO`]) is a valid signal: idle since
-/// tick 0. A slot nobody updated yet therefore reads 0 and needs no
-/// initialisation pass.
+/// One entity's signal. `hist` is the window history, `avg` the PELT average; the other is unused. All-zero ([`UtilState::ZERO`]) is idle since tick 0, so an untouched slot needs no initialisation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UtilState {
     /// Tick of the last update.
@@ -151,24 +112,20 @@ impl UtilTracker {
         }
     }
 
-    /// A signal that starts at `now`, idle, aligned to the step grid so that
-    /// every entity's windows close at the same instants.
+    /// Idle at `now`, aligned to the step grid so every window closes together.
     pub fn new_state(&self, now: u64) -> UtilState {
         let start = now - now % self.step();
         UtilState { last: now, start, ..UtilState::ZERO }
     }
 
-    /// Account the time since the last update in the state the entity was
-    /// in, then record that it is `running` from `now` on. The enqueue,
-    /// dispatch and switch-out points call this.
+    /// Account time since the last update, then set `running`. Enqueue, dispatch and switch-out call this.
     #[inline]
     pub fn set_running(&self, st: &mut UtilState, now: u64, running: bool) {
         self.update(st, now);
         st.running = running;
     }
 
-    /// Account the time since the last update in the state the entity was
-    /// in. The tick calls this for what is running.
+    /// Account time since the last update. The tick calls this for what runs.
     pub fn update(&self, st: &mut UtilState, now: u64) {
         if now <= st.last {
             return;
@@ -182,12 +139,12 @@ impl UtilTracker {
             st.last = now;
             return;
         }
-        // Close the window/period `last` is in.
+        // Close the window or period that holds `last`.
         if st.running {
             st.busy += end - st.last;
         }
         let closed = st.busy.min(step);
-        // Whole steps between its end and `now`, at the current state.
+        // Whole steps from that end to `now`, still in the current state.
         let full = (now - end) / step;
         match *self {
             Self::Window { window } => {
@@ -226,9 +183,7 @@ impl UtilTracker {
         }
     }
 
-    /// The signal as it would read after an update at `now`, without
-    /// changing it: what a reader on another CPU (placement at wake-up)
-    /// sees for an entity whose own CPU has not updated it lately.
+    /// The signal after an update at `now`, without storing it. A reader on another CPU (placement at wake-up) sees this.
     pub fn util_at(&self, st: &UtilState, now: u64) -> u32 {
         let mut copy = *st;
         self.update(&mut copy, now);
@@ -247,8 +202,7 @@ fn push(hist: &mut [u16; HISTORY], v: u16) {
     hist[0] = v;
 }
 
-/// `avg·y + input·(1 − y)`, `y` in Q32, rounded to nearest. Both operands are
-/// at most `SCALE << PELT_FRAC` (2^20), so each product fits in 52 bits.
+/// `avg·y + input·(1 − y)`, `y` in Q32, rounded. Both operands are at most `SCALE << PELT_FRAC` (2^20), so each product fits in 52 bits.
 #[inline]
 fn mix(avg: u64, input: u64, y: u64) -> u64 {
     (avg * y + input * (Q32_ONE - y) + (1 << 31)) >> 32

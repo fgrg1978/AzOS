@@ -1,53 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-CPU areas, CPU masks and `nr_cpu_ids`: the Linux model.
+//! Per-CPU areas, CPU masks and `nr_cpu_ids`. [`NR_CPUS`] sizes the masks and each pointer table, not the state: areas are allocated at boot only for the CPUs the firmware names.
 //!
-//! | Linux                     | here                                   |
-//! |---------------------------|----------------------------------------|
-//! | `CONFIG_NR_CPUS`          | [`NR_CPUS`] (Kconfig `NR_CPUS`)         |
-//! | `cpu_possible_mask`       | [`possible`], set once from the DTB     |
-//! | `cpu_online_mask`         | [`online`], kept separate (hotplug-ready) |
-//! | `nr_cpu_ids`              | [`nr_cpu_ids`] = last possible + 1      |
-//! | `cpu_logical_map`         | [`CpuMap`], installed with [`install_map`]; [`hw_id`] / [`cpu_of_hw`] |
-//! | `setup_per_cpu_areas()`   | [`area_bytes`] + [`attach_area`], called by the kernel for each possible CPU |
-//! | `per_cpu_ptr(&v, cpu)`    | [`PerCpuRemote::ptr`]                   |
-//!
-//! **What is static and what is not.** [`NR_CPUS`] is a ceiling: it sizes the
-//! masks (one bit per CPU) and each [`PerCpuRemote`] variable's pointer table (one
-//! word per CPU). The per-CPU *state* is not sized by it: every variable
-//! declared as a [`PerCpuRemote`] lives in the per-CPU areas, which the kernel
-//! allocates at boot from the frame allocator for the CPUs the DTB names and
-//! no others. A ceiling of 64 on a four-core board therefore costs 64 words
-//! per variable, not 64 copies of the state.
-//!
-//! **How a CPU reaches its area.** The register that identifies the CPU
-//! (`tp` on riscv64, `TPIDR_EL1` on aarch64) holds the CPU id, not a pointer,
-//! and stays that way: `current_cpu_id()` reads it, `trap_entry.S` rebuilds
-//! `tp` from it, and the context switch indexes `AZOS_HART_SATP` with it.
-//! The id indexes each variable's pointer table instead — one load more than
-//! a static array indexed by the same id, the same shape Linux uses on
-//! riscv64 (`__per_cpu_offset[smp_processor_id()]`, which Linux reaches
-//! through one more load than this, `thread_info->cpu`).
-//!
-//! **Out of range.** A CPU id at or above [`NR_CPUS`] panics on the table's
-//! bounds check, as a static array did. A CPU id below it that has no area
-//! (above `nr_cpu_ids`, or a hole in the possible mask) holds [`POISON`], a
-//! non-canonical address on Sv39 and on aarch64, so a dereference faults at a
-//! recognisable address instead of reading another CPU's state; [`PerCpuRemote::get`]
-//! is the checked form that answers `None` and counts it ([`oor_count`]).
-//!
-//! **Scopes (survey F6).** [`PerCpuRemote`] is the
-//! storage: any CPU id reaches any CPU's instance, and what that access may
-//! do is the user's contract. New code does not use it directly: the scope
-//! types in `azos_sync::scope` wrap it — `PerCpu<T>` (this CPU only,
-//! preemption off), `CpuOwned<T>` (a lock per CPU; another CPU's only from
-//! task context) — and lockdep checks their rules. The variables still
-//! declared as a bare [`PerCpuRemote`] are the ones whose access pattern is
-//! none of those yet (each says which it wants).
-//!
-//! **Hotplug.** None yet. The possible mask is fixed at boot and areas are
-//! never freed; the online mask is separate so that taking a CPU offline
-//! later is a bit in [`online`] and nothing here moves.
+//! The CPU register (`tp`, `TPIDR_EL1`) holds the CPU id, not a pointer, and stays that way (`current_cpu_id`, trap entry, `AZOS_HART_SATP`); the id indexes the pointer table. An id with no area holds [`POISON`], non-canonical on Sv39 and on aarch64, so a stray load faults instead of reading another CPU. [`PerCpuRemote`] is storage any CPU may name; `azos_sync::scope` wraps it, and a bare variable is one whose access pattern is none of those yet. No hotplug: [`online`] is a separate mask so a later offline is one bit.
 #![no_std]
 
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -59,31 +14,23 @@ pub mod place;
 mod current;
 pub use current::CurrentTask;
 
-/// The ceiling (Kconfig `NR_CPUS`): the largest CPU id plus one this build can
-/// run. A CPU id is the dense logical id on every ISA (boot CPU = 0); the
-/// hardware's own number for it is [`hw_id`].
+/// Largest logical CPU id plus one this build can run (Kconfig `NR_CPUS`). Boot CPU is 0; [`hw_id`] is the hardware's number.
 pub const NR_CPUS: usize = azos_limits::NR_CPUS;
 const _: () = assert!(NR_CPUS >= 1, "NR_CPUS must be at least 1");
 
 /// Words in a [`CpuMask`].
 pub const MASK_WORDS: usize = NR_CPUS.div_ceil(64);
 
-/// The pointer a [`PerCpuRemote`] slot holds for a CPU without an area. Bits 63..39
-/// are not a sign extension of bit 38 (Sv39) and bits 55..48 are not all
-/// equal (aarch64, 48-bit or narrower VA, with or without top-byte-ignore), so
-/// any access within 2^32 bytes of it is a translation fault on both ISAs.
+/// Slot value for a CPU with no area. Not a sign extension of bit 38 (Sv39) and bits 55..48 are not all equal (aarch64), so any access within 2^32 bytes of it faults on both.
 pub const POISON: usize = 0xDEAD_C0DE_0000_0000;
 
-/// Alignment of a per-CPU area, and the most a [`PerCpuRemote`] variable may ask
-/// for. A page: areas come from the frame allocator.
+/// Alignment of a per-CPU area, and the most a [`PerCpuRemote`] variable may ask for. A page: areas come from the frame allocator.
 pub const AREA_ALIGN: usize = 4096;
 
 #[inline(always)]
 const fn align_up(x: usize, a: usize) -> usize {
     (x + a - 1) & !(a - 1)
 }
-
-// ── CPU masks ────────────────────────────────────────────────────────────────
 
 /// A set of CPU ids below [`NR_CPUS`]: one bit each.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -222,12 +169,9 @@ impl Default for AtomicCpuMask {
     }
 }
 
-// ── possible / online / nr_cpu_ids ──────────────────────────────────────────
-
 static POSSIBLE: AtomicCpuMask = AtomicCpuMask::new();
 static ONLINE: AtomicCpuMask = AtomicCpuMask::new();
-/// One past the highest possible CPU. 1 until [`set_possible`] runs: the boot
-/// CPU is the only one that exists before the DTB is read.
+/// One past the highest possible CPU. 1 until [`set_possible`] runs: the boot CPU is the only one that exists before the DTB is read.
 static NR_CPU_IDS: AtomicUsize = AtomicUsize::new(1);
 
 /// The CPUs this boot can ever run (the DTB's, cut to [`NR_CPUS`]).
@@ -252,8 +196,7 @@ pub fn cpu_online(cpu: usize) -> bool {
     ONLINE.test(cpu)
 }
 
-/// Mark `cpu` online or offline. Refuses (returns `false`) a CPU that is not
-/// possible: a CPU without an area cannot run.
+/// Mark `cpu` online or offline. `false` if it is not possible: no area, so it cannot run.
 pub fn set_cpu_online(cpu: usize, on: bool) -> bool {
     if !cpu_possible(cpu) {
         return false;
@@ -266,37 +209,22 @@ pub fn set_cpu_online(cpu: usize, on: bool) -> bool {
     true
 }
 
-/// One past the highest possible CPU id: the bound every "for each CPU" walk
-/// takes instead of [`NR_CPUS`].
+/// One past the highest possible CPU. Walks use this, not [`NR_CPUS`].
 #[inline]
 pub fn nr_cpu_ids() -> usize {
     NR_CPU_IDS.load(Ordering::Relaxed)
 }
 
-/// Fix the possible set, once, at boot, before any area exists and before any
-/// secondary CPU starts. `nr_cpu_ids` becomes its highest member plus one (1
-/// for an empty mask).
+/// Fix the possible set once, before any area exists and before a secondary CPU starts. `nr_cpu_ids` becomes one past its highest member (1 if empty).
 pub fn set_possible(m: &CpuMask) {
     POSSIBLE.store(m);
     NR_CPU_IDS.store(m.last().map_or(1, |l| l + 1), Ordering::Relaxed);
 }
 
-// ── logical CPU <-> hardware id ─────────────────────────────────────────────
-
-/// The hardware's name for a CPU: the riscv64 `mhartid`, the aarch64 MPIDR
-/// affinity packed `Aff3:Aff2:Aff1:Aff0`, the x86_64 APIC ID. It is whatever
-/// the firmware numbers CPUs by, so it can start above 0 (JH7110: hart 0 is
-/// the S7 monitor core, the U74s are harts 1..4) and have holes.
+/// The firmware's name for a CPU (`mhartid`, MPIDR affinity, APIC ID). It need not start at 0 and may have holes (JH7110: hart 0 is the S7).
 pub type HwId = usize;
 
-/// The map between the dense logical CPU ids the kernel indexes everything by
-/// (`tp`, `TPIDR_EL1`, `%gs:0`; this crate's tables, the scheduler's queues,
-/// QSBR) and the hardware ids the firmware, the interrupt controllers and the
-/// IPI paths speak. Logical CPU 0 is the boot CPU, whatever its hardware id;
-/// the other CPUs follow in the firmware's order. Built by the ISA's boot hook
-/// from the firmware table ([`CpuMap::build`]) and installed once
-/// ([`install_map`]); only the hardware boundary translates (SBI hart ids and
-/// masks, PLIC contexts, IMSIC files, PSCI targets, SGI targets, APIC IDs).
+/// Logical CPU id (what `tp` / `TPIDR_EL1` / `%gs` hold) to hardware id. CPU 0 is the boot CPU; the rest follow the firmware's order. Only the hardware boundary translates (SBI, PLIC, IMSIC, PSCI, SGI, APIC).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct CpuMap {
     hw: [HwId; NR_CPUS],
@@ -308,10 +236,7 @@ impl CpuMap {
     /// No CPU: what is installed before the boot hook has run.
     pub const EMPTY: Self = Self { hw: [0; NR_CPUS], n: 0, boot_listed: false };
 
-    /// The boot CPU (`boot`, always logical 0, listed or not) and then
-    /// `listed` in order, minus the boot CPU and repeats, up to [`NR_CPUS`]
-    /// (the CPUs past it are never started: the caller compares
-    /// [`Self::len`] with what the firmware named).
+    /// Boot CPU as logical 0, then `listed` minus the boot CPU and repeats, up to [`NR_CPUS`]. CPUs past that are not started.
     pub fn build(boot: HwId, listed: &[HwId]) -> Self {
         let mut m = Self::EMPTY;
         m.hw[0] = boot;
@@ -320,7 +245,7 @@ impl CpuMap {
             if h == boot {
                 m.boot_listed = true;
             } else if m.hw[..m.n].contains(&h) {
-                // The same CPU named twice: one CPU.
+                // Named twice: one CPU.
             } else if m.n < NR_CPUS {
                 m.hw[m.n] = h;
                 m.n += 1;
@@ -334,8 +259,7 @@ impl CpuMap {
         self.n
     }
 
-    /// Did the firmware list the boot CPU itself? `false` is a firmware table
-    /// that forgot it (or one cut short): the map still has it, as CPU 0.
+    /// Did the firmware list the boot CPU? The map has it as CPU 0 either way.
     pub const fn boot_listed(&self) -> bool {
         self.boot_listed
     }
@@ -350,8 +274,7 @@ static HW_IDS: [AtomicUsize; NR_CPUS] = [const { AtomicUsize::new(0) }; NR_CPUS]
 /// CPUs in the installed map; the release store that publishes `HW_IDS`.
 static HW_N: AtomicUsize = AtomicUsize::new(0);
 
-/// Install the map, once, at boot, before any secondary CPU starts and before
-/// anything translates (the boot hook's firmware read is the only writer).
+/// Install the map once, before a secondary CPU starts and before anything translates. The boot hook is the only writer.
 pub fn install_map(m: &CpuMap) {
     for (d, s) in HW_IDS.iter().zip(m.hw[..m.n].iter()) {
         d.store(*s, Ordering::Relaxed);
@@ -359,8 +282,7 @@ pub fn install_map(m: &CpuMap) {
     HW_N.store(m.n, Ordering::Release);
 }
 
-/// The hardware id of logical CPU `cpu`, from the installed map; `None` for a
-/// CPU the map does not have (or before [`install_map`]).
+/// Hardware id of logical CPU `cpu`, or `None` before [`install_map`] or past the map.
 #[inline]
 pub fn hw_id(cpu: usize) -> Option<HwId> {
     (cpu < HW_N.load(Ordering::Acquire)).then(|| HW_IDS[cpu].load(Ordering::Relaxed))
@@ -372,11 +294,7 @@ pub fn cpu_of_hw(hw: HwId) -> Option<usize> {
     HW_IDS[..n].iter().position(|h| h.load(Ordering::Relaxed) == hw)
 }
 
-/// Group hardware ids the way the SBI IPI and RFENCE calls take them: each
-/// call is `(mask, base)` with bit `i` of `mask` naming hart `base + i`. The
-/// first group starts at the lowest id left, so ids that span more than a
-/// word (a sparse map) come out as several groups instead of falling off the
-/// end of one mask. `f` runs once per group.
+/// Hardware ids as SBI IPI and RFENCE want them: `(mask, base)`, bit `i` naming hart `base + i`. A sparse set that spans more than a word is several groups, so no id falls off the end of one mask.
 pub fn hw_groups(hw: &[HwId], mut f: impl FnMut(usize, usize)) {
     let mut left = [0usize; usize::BITS as usize];
     let n = hw.len().min(left.len());
@@ -399,8 +317,7 @@ pub fn hw_groups(hw: &[HwId], mut f: impl FnMut(usize, usize)) {
     }
 }
 
-/// [`hw_groups`] of a set of logical CPUs (bit `i` = CPU `i`), through the
-/// installed map. A CPU the map does not have is skipped.
+/// [`hw_groups`] of logical CPUs (bit `i` = CPU `i`). A CPU the map lacks is skipped.
 pub fn for_each_hw_group(cpus: usize, f: impl FnMut(usize, usize)) {
     let mut hw = [0usize; usize::BITS as usize];
     let mut n = 0;
@@ -416,25 +333,18 @@ pub fn for_each_hw_group(cpus: usize, f: impl FnMut(usize, usize)) {
     hw_groups(&hw[..n], f);
 }
 
-/// What the platform firmware says about CPUs, as the boot hooks read it: the
-/// one seam CPU discovery goes through. The riscv64 and aarch64 hooks fill it
-/// from the DTB's `/cpus` (`reg`: hart id, MPIDR affinity), the x86_64 hook
-/// from the MADT's APIC IDs; nothing in this crate parses firmware tables.
+/// What firmware says about CPUs. The boot hooks fill it; this crate does not parse firmware tables.
 #[derive(Clone, Copy, Debug)]
 pub struct FirmwareCpus {
     /// The logical map of the CPUs the firmware names, boot CPU first.
     pub map: CpuMap,
-    /// CPU nodes the firmware named (disabled ones excluded); 0 when it said
-    /// nothing (no table, or one that did not parse).
+    /// CPUs the firmware named, disabled ones excluded. 0 if it said nothing.
     pub found: usize,
     /// Where `found` came from, for the boot log ("DTB", "none").
     pub source: &'static str,
 }
 
-// ── per-CPU variables ───────────────────────────────────────────────────────
-
-/// Accesses through [`PerCpuRemote::get`] that found no area. **Must stay zero** on a
-/// correct kernel; a self-check reads it.
+/// [`PerCpuRemote::get`] calls that found no area. Stays zero on a correct kernel.
 static OOR: AtomicU32 = AtomicU32::new(0);
 
 /// See [`OOR`].
@@ -442,20 +352,13 @@ pub fn oor_count() -> u32 {
     OOR.load(Ordering::Relaxed)
 }
 
-/// One per-CPU variable of type `T`: an instance in each CPU's area, reached
-/// through a table of pointers indexed by CPU id — any CPU's, from any CPU
-/// (Linux's `per_cpu_ptr`). The scope types in `azos_sync::scope` are built
-/// on it (see the crate docs); a bare one is a variable not migrated yet.
-///
-/// Declared as a `static`; it holds no `T` itself. Before [`attach_area`] ran
-/// for a CPU, that CPU's slot is [`POISON`].
+/// One `T` per CPU, reached by CPU id (any CPU's, from any CPU). A `static` holds no `T`; a slot is [`POISON`] until [`attach_area`]. Scope types in `azos_sync::scope` wrap it.
 pub struct PerCpuRemote<T> {
     ptrs: [AtomicPtr<T>; NR_CPUS],
     init: Option<unsafe fn(*mut T)>,
 }
 
-// SAFETY: the table is atomics; what a `T` instance allows across CPUs is the
-// owner's contract, exactly as for the static array it replaces.
+// SAFETY: the table is atomics. What a `T` allows across CPUs is the owner's contract, as for the static array this replaces.
 unsafe impl<T> Sync for PerCpuRemote<T> {}
 
 impl<T> PerCpuRemote<T> {
@@ -469,21 +372,18 @@ impl<T> PerCpuRemote<T> {
         Self { ptrs: [Self::UNSET; NR_CPUS], init: None }
     }
 
-    /// A variable that `init` initialises in place, on zeroed memory, when its
-    /// CPU's area is attached. `init` must write a valid `T` at the pointer.
+    /// A variable that `init` initialises in place, on zeroed memory, when its CPU's area is attached. `init` must write a valid `T` at the pointer.
     pub const fn with_init(init: unsafe fn(*mut T)) -> Self {
         Self { ptrs: [Self::UNSET; NR_CPUS], init: Some(init) }
     }
 
-    /// `cpu`'s instance: a pointer into its area, or [`POISON`] if it has none.
-    /// Panics if `cpu >= NR_CPUS` (the bounds check a static array had).
+    /// `cpu`'s instance, or [`POISON`]. Panics if `cpu >= NR_CPUS`.
     #[inline(always)]
     pub fn ptr(&self, cpu: usize) -> *mut T {
         self.ptrs[cpu].load(Ordering::Relaxed)
     }
 
-    /// `cpu`'s instance, or `None` (counted in [`oor_count`]) if `cpu` has no
-    /// area: past [`NR_CPUS`], past `nr_cpu_ids`, or not possible.
+    /// `cpu`'s instance, or `None` (counted in [`oor_count`]) when it has no area.
     #[inline]
     pub fn get(&self, cpu: usize) -> Option<*mut T> {
         match self.ptrs.get(cpu).map(|p| p.load(Ordering::Relaxed)) {
@@ -502,8 +402,7 @@ impl<T> PerCpuRemote<T> {
     }
 }
 
-/// What [`attach_area`] needs from a per-CPU variable, type-erased so one list
-/// can name variables of different types.
+/// A per-CPU variable, type-erased so one list can name several types.
 pub trait PerCpuVar: Sync {
     /// Bytes of one instance.
     fn size(&self) -> usize;
@@ -514,8 +413,7 @@ pub trait PerCpuVar: Sync {
     /// Point `cpu`'s slot at `p` and initialise the instance there.
     ///
     /// # Safety
-    /// `p` is zeroed, aligned to [`Self::align`], [`Self::size`] bytes long,
-    /// owned by `cpu`'s area, and nothing reads `cpu`'s slot concurrently.
+    /// `p` is zeroed, aligned to [`Self::align`], [`Self::size`] bytes long, owned by `cpu`'s area, and nothing reads `cpu`'s slot concurrently.
     unsafe fn attach(&self, cpu: usize, p: *mut u8);
 }
 
@@ -539,8 +437,7 @@ impl<T> PerCpuVar for PerCpuRemote<T> {
     }
 }
 
-/// Bytes of one per-CPU area holding `vars` in order, each at its own
-/// alignment, rounded up to [`AREA_ALIGN`]. 0 for no variables.
+/// Bytes of one area holding `vars` in order, each at its alignment, rounded up to [`AREA_ALIGN`]. 0 for no variables.
 pub fn area_bytes(vars: &[&dyn PerCpuVar]) -> usize {
     let mut off = 0;
     for v in vars {
@@ -550,12 +447,10 @@ pub fn area_bytes(vars: &[&dyn PerCpuVar]) -> usize {
     align_up(off, AREA_ALIGN)
 }
 
-/// Lay `vars` out in `cpu`'s area at `base` (the layout [`area_bytes`]
-/// measured) and attach each one.
+/// Lay `vars` out at `base` (the layout [`area_bytes`] measured) and attach each.
 ///
 /// # Safety
-/// `base` is [`AREA_ALIGN`]-aligned, `area_bytes(vars)` zeroed bytes used by
-/// nothing else, `cpu < NR_CPUS`, and no CPU is using any of `vars` for `cpu`.
+/// `base` is [`AREA_ALIGN`]-aligned, `area_bytes(vars)` zeroed bytes used by nothing else, `cpu < NR_CPUS`, and no CPU is using any of `vars` for `cpu`.
 pub unsafe fn attach_area(vars: &[&dyn PerCpuVar], cpu: usize, base: *mut u8) {
     assert!(cpu < NR_CPUS && base as usize % AREA_ALIGN == 0);
     AREA_BASE[cpu].store(base as usize, Ordering::Relaxed);
@@ -575,8 +470,7 @@ pub fn area_base(cpu: usize) -> usize {
     AREA_BASE.get(cpu).map_or(0, |a| a.load(Ordering::Relaxed))
 }
 
-/// [`area_base`], checked: `None`, counted in [`oor_count`], for a CPU without
-/// an area.
+/// [`area_base`], or `None` (counted in [`oor_count`]) when `cpu` has none.
 pub fn checked_area(cpu: usize) -> Option<usize> {
     match area_base(cpu) {
         0 => {
