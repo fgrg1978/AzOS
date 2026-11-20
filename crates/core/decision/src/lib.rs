@@ -471,6 +471,11 @@ pub enum Rule {
     /// key epoch floor) was applied, or refused (`azos_crypto::keyset`, Kconfig
     /// `KEY_ROTATION`): at the boot's replay of the chain and when one is applied.
     KeyRotation,
+    /// A task's wait would put it behind more owners than Kconfig `PI_MAX_DEPTH`
+    /// (the wait graph, `azos_sync::waitgraph`): refused with `Deadlock` on a PI
+    /// futex or an IPC call; a kernel mutex cannot fail, so its wait goes on
+    /// (Admit) and inheritance stops at the bound.
+    WaitDepth,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -550,7 +555,7 @@ impl Rule {
         if cfg!(feature = "pledge-unpaced-canary") && matches!(self, Rule::Pledge) {
             return false;
         }
-        matches!(self, Rule::Pledge | Rule::CapDenial | Rule::DeadlineExpired | Rule::CallAdmission | Rule::WaitCycle | Rule::ExecGrant
+        matches!(self, Rule::Pledge | Rule::CapDenial | Rule::DeadlineExpired | Rule::CallAdmission | Rule::WaitCycle | Rule::WaitDepth | Rule::ExecGrant
             | Rule::EffectUnserved | Rule::Speculative | Rule::BudgetGrow | Rule::SafetyLine | Rule::Ring3Dma
             | Rule::LineGrant | Rule::MsiVector | Rule::CamCapture)
     }
@@ -1670,6 +1675,16 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["op", "key", "result"],
         rejected_if_yes: "-",
         rejected_if_no: "keep the key set as it was: a record that does not hold changes no key",
+    },
+    RuleInfo {
+        // The subject is the waiter's task slot. `kind` the
+        // `azos_sync::waitgraph::EdgeKind` code of the object it asked to wait
+        // on, `owner` the first task slot past the bound, `links` the bound.
+        name: "wait-depth",
+        subject: "task",
+        fields: ["kind", "owner", "links"],
+        rejected_if_yes: "refuse the wait: a kernel mutex cannot fail, so its caller would have no answer to act on",
+        rejected_if_no: "let the task sleep behind the chain: its priority would stop at the bound, an inversion nobody is told of",
     },
 ];
 
