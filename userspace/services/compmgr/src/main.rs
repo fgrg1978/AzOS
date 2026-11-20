@@ -242,8 +242,8 @@ fn read_plan(plan: &mut Plan, scratch: &mut scratch::List) -> Result<(), NoPlan>
                 }
                 match (str_in(r, info.id, "image"), str_in(r, info.id, "path")) {
                     (Ok(Some(image)), Ok(Some(path))) => {
-                        scratch.rows[k] = Some(scratch::Scratch { image, path });
-                        k += 1;
+                        scratch.rows[k] = scratch::Scratch::new(image.as_bytes(), path.as_bytes());
+                        k += usize::from(scratch.rows[k].is_some());
                     }
                     (Err(e), _) | (_, Err(e)) => err = Some(e),
                     _ => {}

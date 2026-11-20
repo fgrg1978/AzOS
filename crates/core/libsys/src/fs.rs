@@ -71,10 +71,8 @@ pub const SEEDED_TREES: u32 = 16;
 /// directory names the others ([`sole_dir`]).
 #[inline]
 pub fn own_dir() -> Result<CapRef<'static, Dir>, FsError> {
-    let h = OWN.load(Ordering::Relaxed);
-    if h != 0 {
-        // SAFETY: a word the lookup below minted for a `Dir`, never closed.
-        return Ok(unsafe { Cap::<Dir>::from_raw_unchecked(h) }.leak());
+    if let Some(d) = CapRef::from_raw(OWN.load(Ordering::Relaxed)) {
+        return Ok(d);
     }
     let d = pick_root(startup_dir(), || {
         sole_dir((1..SEEDED_TREES).map(|i| {

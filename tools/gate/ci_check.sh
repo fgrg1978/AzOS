@@ -15652,6 +15652,25 @@ host_job subdir_host_canary_row "fs: stale covering mask canary" y stale-mask-ca
 host_job subdir_host_canary_row "fs: directory lent to any row canary" y lend-without-row-optin-canary lent_only_to_declaring_row
 host_job host_canary_row "topology: receives_dir skipped canary" topology-tests receives-dir-skipped-canary receives_dir_is_per_row
 host_job host_canary_row "topology: scratch shared canary" topology-tests shared-scratch-canary scratch_is_private_per_row
+# The scratch rows with Kconfig SHARED_TMP on and off: private /tmp/<IMAGE> per row, or /tmp shared.
+shared_tmp_host_row() { # <label> <y|n>
+    local label="$1" out cfg="$AZOS_OUT/build/shared-tmp-host-$2.config"
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$cfg"
+    if [ "$2" = y ]; then echo 'CONFIG_SHARED_TMP=y' >>"$cfg"; else echo '# CONFIG_SHARED_TMP is not set' >>"$cfg"; fi
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1)
+    if [ "$2" = y ]; then grep -qxF 'CONFIG_SHARED_TMP=y' "$cfg"; else grep -qxF '# CONFIG_SHARED_TMP is not set' "$cfg"; fi \
+        || { bad; echo "      $cfg lost SHARED_TMP=$2"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/topology-tests-shared-tmp-$2" \
+        host_cargo out "${REPO_ROOT}/tests/host/topology-tests" test --release -- scratch
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+host_job shared_tmp_host_row "topology: private scratch (SHARED_TMP=n)" n
+host_job shared_tmp_host_row "topology: shared /tmp (SHARED_TMP=y)" y
 host_job host_canary_row "topology: narrowed rows hold the root canary" topology-tests narrowed-root-canary narrowed_rows_hold_their_dir
 host_job host_canary_row "sh: jail writable by default canary" sh-tests jail-writable-canary jail_defaults_to_read_only
 host_job host_canary_row "libsys: lent directory ignored as root canary" libsys-tests startup-dir-ignored-canary lent_directory_is_the_root
