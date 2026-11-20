@@ -704,7 +704,7 @@ fn a_read_only_row_refuses_every_change_and_writes_nothing() {
     dev2.clear_log();
     let k = key(ro, "keep");
     assert_eq!(get(ro, "keep").as_deref(), Some(&b"data"[..]), "reads work");
-    assert_eq!(ro.write_at(&k, 0, b"X"), Err(FsErr::Io));
+    assert_eq!(ro.write_at(&k, 0, b"X"), Err(FsErr::ReadOnly));
     assert_eq!(ro.truncate(&k, 0), Err(FsErr::ReadOnly));
     assert_eq!(ro.create(&key(ro, "new")), Err(FsErr::ReadOnly));
     assert_eq!(ro.mkdir(b"d"), Err(FsErr::ReadOnly));
@@ -740,7 +740,7 @@ fn the_open_transaction_belongs_to_the_task_that_wrote_it_and_only_its_commit_co
     // Busy, reads see the open transaction.
     as_task(2);
     assert_eq!(fs.create(&key(fs, "intruder")), Err(FsErr::Busy));
-    assert_eq!(fs.write_at(&k, 0, b"?"), Err(FsErr::Io));
+    assert_eq!(fs.write_at(&k, 0, b"?"), Err(FsErr::Busy));
     assert_eq!(fs.write_all(&k, b"?"), Err(FsErr::Io));
     assert_eq!(fs.unlink(&k), Err(FsErr::Io));
     assert_eq!(fs.truncate(&k, 0), Err(FsErr::Busy));
@@ -835,7 +835,7 @@ fn a_package_and_its_journal_record_stay_atomic_whatever_other_tasks_commit() {
         as_task(2);
         assert_eq!(fs.fsync(&key(fs, "journal")), Err(FsErr::Busy));
         assert_eq!(fs.sync(), Err(FsErr::Io));
-        assert_eq!(fs.write_at(&key(fs, "journal"), 0, b"forged"), Err(FsErr::Io));
+        assert_eq!(fs.write_at(&key(fs, "journal"), 0, b"forged"), Err(FsErr::Busy));
         assert_eq!(fs.rename(b"stage", b"stolen"), Err(FsErr::Busy));
         assert_eq!(dump_image(dev.image()), before, "the intruder made part of the install durable");
     }
@@ -931,25 +931,152 @@ fn a_cut_anywhere_in_a_rename_leaves_the_old_name_or_the_new_never_both() {
     assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
 }
 
-/// **Canary.** Drop the `abort_group` in `rename`'s error arm: the half-made
-/// copy stays in the open transaction and the next `fsync` makes it durable.
+/// **A rename moves the entry, not the bytes**: a file bigger than the room
+/// left for a copy of it renames, keeps its bytes, and takes no blocks.
 #[test]
-fn a_rename_that_runs_out_of_space_leaves_no_half_made_copy() {
+fn rename_needs_no_copy_space() {
     let env = TestEnv::leak();
     let (fs, dev) = fresh_fs(env, false);
     as_task(1);
-    // A file more than half the volume: its copy cannot fit.
     put(fs, "big", &pattern(30, 5 * 1024 * 1024));
-    put(fs, "small", b"s");
     fs.sync().unwrap();
-    let before = dump_fs(fs);
-    assert_eq!(fs.rename(b"big", b"big2"), Err(FsErr::NoSpace));
-    assert_eq!(dump_fs(fs), before, "the failed rename left something in the live tree");
-    fs.sync().unwrap();
-    assert_eq!(dump_image(dev.image()), before, "and in the durable one");
-    // The volume is still usable.
-    assert_eq!(get(fs, "small").as_deref(), Some(&b"s"[..]));
-    fs.rename(b"small", b"small2").unwrap();
+    let free = fs.statfs().unwrap().blocks_free;
+    fs.rename(b"big", b"big2").unwrap();
+    assert_eq!(fs.statfs().unwrap().blocks_free, free, "the rename copied the file");
+    let t = dump_image(dev.image());
+    assert!(!t.contains_key("/big"));
+    assert_eq!(t["/big2"], Some(pattern(30, 5 * 1024 * 1024)));
+}
+
+// ── a descriptor names its inode ──────────────────────────────────
+
+/// What a read or write of a descriptor whose file is gone returns.
+fn stale_word() -> i32 {
+    azos_abi::error::Status::CapStale.to_syscall_ret() as i32
+}
+
+fn read_word(t: &mut vfs::ScratchFds, fd: i32, n: usize) -> i32 {
+    let mut b = vec![0u8; n];
+    vfs::vfs_read(t, fd, b.as_mut_ptr(), n)
+}
+
+/// **Unlink and a new file under the same name**: the old descriptor answers
+/// `CapStale`, and never reads the new file (it takes the freed slot).
+///
+/// **Canary.** `azvol-handle-igen-canary`: the generation is not compared, and
+/// the old descriptor reads the new file.
+#[test]
+fn unlink_recreate_leaves_old_stale() {
+    let _g = super::serial();
+    let _ = vfs_vol();
+    as_task(1);
+    vput("/vol/ur.bin", b"old!");
+    let mut t = vfs::ScratchFds::new();
+    let fd = vfs::vfs_open(&mut t, b"/vol/ur.bin", O_RDONLY);
+    assert!(fd >= 0);
+    vfs::vfs_unlink(b"/vol/ur.bin").unwrap();
+    vput("/vol/ur.bin", b"new!");
+    assert_eq!(read_word(&mut t, fd, 4), stale_word(), "the old descriptor read the new file");
+    let fresh = vfs::vfs_open(&mut t, b"/vol/ur.bin", O_RDONLY);
+    assert_eq!(read_fd(&mut t, fresh, 4), b"new!");
+    vfs::vfs_close(&mut t, fresh);
+    vfs::vfs_close(&mut t, fd);
+    vfs::vfs_unlink(b"/vol/ur.bin").unwrap();
+}
+
+/// **A descriptor follows its file across a rename**: it reads the file and
+/// its writes land in it, under the new name.
+///
+/// **Canary.** `azvol-handle-path-canary`: the descriptor keeps the path, which
+/// names nothing after the rename.
+#[test]
+fn rename_handle_follows_the_file() {
+    let _g = super::serial();
+    let _ = vfs_vol();
+    as_task(1);
+    vput("/vol/rf-old", b"abcd");
+    let mut t = vfs::ScratchFds::new();
+    let fd = vfs::vfs_open(&mut t, b"/vol/rf-old", vfs::O_RDWR);
+    assert!(fd >= 0);
+    vfs::vfs_rename(b"/vol/rf-old", b"/vol/rf-new").unwrap();
+    assert_eq!(read_fd(&mut t, fd, 2), b"ab");
+    assert_eq!(vfs::vfs_write(&mut t, fd, b"XY".as_ptr(), 2), 2);
+    let fresh = vfs::vfs_open(&mut t, b"/vol/rf-new", O_RDONLY);
+    assert_eq!(read_fd(&mut t, fresh, 8), b"abXY");
+    vfs::vfs_close(&mut t, fresh);
+    vfs::vfs_close(&mut t, fd);
+    vfs::vfs_unlink(b"/vol/rf-new").unwrap();
+}
+
+/// **A rename over a file leaves that file's descriptors stale**: they do
+/// not read the file that took the name.
+///
+/// **Canary.** `azvol-handle-free-canary`: a freed inode passes the check, and
+/// the read fails as a plain error, not `CapStale`.
+#[test]
+fn rename_over_target_stales_it() {
+    let _g = super::serial();
+    let _ = vfs_vol();
+    as_task(1);
+    vput("/vol/ro-src", b"src!");
+    vput("/vol/ro-dst", b"dst!");
+    let mut t = vfs::ScratchFds::new();
+    let fd = vfs::vfs_open(&mut t, b"/vol/ro-dst", O_RDONLY);
+    assert!(fd >= 0);
+    vfs::vfs_rename(b"/vol/ro-src", b"/vol/ro-dst").unwrap();
+    assert_eq!(read_word(&mut t, fd, 4), stale_word());
+    let fresh = vfs::vfs_open(&mut t, b"/vol/ro-dst", O_RDONLY);
+    assert_eq!(read_fd(&mut t, fresh, 4), b"src!");
+    vfs::vfs_close(&mut t, fresh);
+    vfs::vfs_close(&mut t, fd);
+    vfs::vfs_unlink(b"/vol/ro-dst").unwrap();
+}
+
+/// **A read after the unlink is `Stale`, not an end of file**, through the
+/// VFS and at the backend.
+///
+/// **Canary.** `azvol-read-eof-canary`: a failed `read_at` answers 0 bytes.
+#[test]
+fn read_after_unlink_is_stale() {
+    let _g = super::serial();
+    let _ = vfs_vol();
+    as_task(1);
+    vput("/vol/ru.bin", b"gone");
+    let mut t = vfs::ScratchFds::new();
+    let fd = vfs::vfs_open(&mut t, b"/vol/ru.bin", O_RDONLY);
+    assert!(fd >= 0);
+    vfs::vfs_unlink(b"/vol/ru.bin").unwrap();
+    assert_eq!(read_word(&mut t, fd, 4), stale_word(), "a vanished file read as EOF");
+    vfs::vfs_close(&mut t, fd);
+    let env = TestEnv::leak();
+    let (fs, _) = fresh_fs(env, false);
+    put(fs, "f", b"data");
+    let h = fs.handle_key(&key(fs, "f")).unwrap();
+    fs.unlink(&key(fs, "f")).unwrap();
+    assert_eq!(fs.read_at(&h, 0, &mut [0u8; 4]), Err(FsErr::Stale));
+    assert_eq!(fs.write_at(&h, 0, b"x"), Err(FsErr::Stale));
+    assert_eq!(fs.stat(&h), Err(FsErr::Stale));
+    assert_eq!(fs.truncate(&h, 0), Err(FsErr::Stale));
+}
+
+/// **A file of a discarded transaction is never named again**: the slot's
+/// next file gets a generation past the discarded one's, so a descriptor
+/// bound to the discarded file stays stale.
+///
+/// **Canary.** `azvol-abort-igen-canary`: the abort forgets the generations
+/// its creates handed out.
+#[test]
+fn aborted_create_never_reissued() {
+    let env = TestEnv::leak();
+    let (fs, _) = fresh_fs(env, false);
+    as_task(2);
+    put(fs, "x", b"discarded");
+    as_task(1);
+    let h = fs.handle_key(&key(fs, "x")).unwrap();
+    env.kill(2);
+    put(fs, "x", b"the next");
+    assert_eq!(get(fs, "x").as_deref(), Some(&b"the next"[..]));
+    assert_eq!(fs.read_at(&h, 0, &mut [0u8; 8]), Err(FsErr::Stale));
 }
 
 #[test]
@@ -1048,13 +1175,13 @@ impl Fixture {
     }
 }
 
-/// What `p` reads as through the filesystem: `None` if it cannot be looked up
-/// or its read comes up short.
+/// What `p` reads as through the filesystem: `None` if it cannot be looked up,
+/// its read fails or comes up short.
 fn read_whole<D: BlockDev + Send>(fs: &AzvolFs<D>, p: &str) -> Option<Vec<u8>> {
     let k = fs.key_for(p.as_bytes())?;
     let st = fs.stat(&k).ok()?;
     let mut b = vec![0u8; st.size as usize];
-    (fs.read_at(&k, 0, &mut b).unwrap() == b.len()).then_some(b)
+    (fs.read_at(&k, 0, &mut b).ok()? == b.len()).then_some(b)
 }
 
 #[test]
@@ -1069,7 +1196,7 @@ fn a_volume_opens_through_its_tree_and_reads_what_was_put_in_and_writes_nothing(
     }
     assert_eq!(fs.statfs().unwrap().blocks, VN, "the engine sees the volume, not the tree");
     let k = key(&fs, "small");
-    assert_eq!(fs.write_at(&k, 0, b"X"), Err(FsErr::Io));
+    assert_eq!(fs.write_at(&k, 0, b"X"), Err(FsErr::ReadOnly));
     assert_eq!(fs.mkdir(b"x"), Err(FsErr::ReadOnly));
     assert_eq!(fs.fsync(&k), Ok(()));
     assert_eq!(fs.sync(), Ok(()));
@@ -1129,11 +1256,11 @@ fn a_flipped_data_block_fails_the_reads_that_include_it_and_only_those() {
     assert!(env.records().is_empty());
     // a read that includes it is refused, whole, and none of its bytes come back
     let mut all = vec![0xAAu8; big.len()];
-    assert_eq!(fs.read_at(&k, 0, &mut all).unwrap(), 0);
+    assert_eq!(fs.read_at(&k, 0, &mut all), Err(FsErr::Io));
     assert!(!all.windows(64).any(|w| w == &bad_head[..]), "the changed block was returned");
     assert!(!all.windows(64).any(|w| w == &big[200 * BLOCK_SIZE..][..64]), "the original block came from nowhere");
     assert_eq!(env.records(), vec![Tamper { block: at, what: Fail::Data, count: 1 }]);
-    assert_eq!(fs.read_at(&k, 0, &mut all).unwrap(), 0, "a bad block is not trusted the second time");
+    assert_eq!(fs.read_at(&k, 0, &mut all), Err(FsErr::Io), "a bad block is not trusted the second time");
     assert_eq!(env.records()[1].count, 2);
     // the rest of the volume is as good as before
     assert_eq!(read_whole(&fs, "small").as_deref(), Some(fx.data("small")));
@@ -1156,7 +1283,7 @@ fn a_flipped_hash_block_fails_what_it_covers_and_says_which_level() {
     assert!(env.records().is_empty(), "precondition: the mount did not touch it");
     let k = key(&fs, "big");
     let mut tail = vec![0u8; 2 * BLOCK_SIZE];
-    assert_eq!(fs.read_at(&k, 200 * BLOCK_SIZE as u64, &mut tail).unwrap(), 0);
+    assert_eq!(fs.read_at(&k, 200 * BLOCK_SIZE as u64, &mut tail), Err(FsErr::Io));
     assert_eq!(env.records(), vec![Tamper { block: leaf, what: Fail::Hash(0), count: 1 }]);
     let mut head = vec![0u8; BLOCK_SIZE];
     assert_eq!(fs.read_at(&k, 0, &mut head).unwrap(), head.len(), "blocks under other hash blocks still read");

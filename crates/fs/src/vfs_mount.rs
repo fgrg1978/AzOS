@@ -556,6 +556,10 @@ pub(super) fn try_backend_stream_open_at(
             0
         }
     };
+    let key = match backend.handle_key(&key) {
+        Ok(k) => k,
+        Err(_) => return Some(NO_IDX),
+    };
     let size = if flags & O_TRUNC != 0 && size != 0 {
         // An open that truncates a file is a cut to zero like `vfs_truncate`'s.
         if delete_ok(backend, DeleteOp::Truncate).is_err() { return Some(NO_IDX); }
