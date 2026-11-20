@@ -71,6 +71,16 @@ pub fn azos_interface(attr: proc_macro::TokenStream, item: proc_macro::TokenStre
     }
 }
 
+/// `#[azos_idl::unstable_layout]`: the type is a layout outside the ABI (the
+/// snapshot lint records it as such). The item is emitted unchanged.
+#[proc_macro_attribute]
+pub fn unstable_layout(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new(Span::call_site(), "unstable_layout takes no arguments").to_compile_error().into();
+    }
+    item
+}
+
 struct Args {
     id: u32,
     level: u16,
@@ -371,15 +381,6 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
     if explicit != 0 && explicit != methods.len() {
         errs.push(syn::Error::new_spanned(&tr.ident, "azos_interface: either every method declares `#[op = N]` or none does"));
     }
-    // An unstable op keeps its number; numbered by position, it comes after
-    // every stable one, so dropping it renumbers no stable op.
-    if explicit == 0 {
-        if let Some(first) = methods.iter().position(|m| m.unstable) {
-            if let Some(m) = methods[first..].iter().find(|m| !m.unstable) {
-                errs.push(syn::Error::new_spanned(&m.ident, "azos_interface: a stable method follows an `#[unstable]` one; numbered by position, unstable methods come last (or every method declares `#[op = N]`)"));
-            }
-        }
-    }
     // Duplicate names cannot happen (rustc refuses), but two methods whose
     // names differ only in case would collide as `OP_*` constants.
     let mut seen: Vec<String> = Vec::new();
@@ -443,10 +444,18 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
     let mut ring_fns = Vec::new();
 
     for (i, m) in methods.iter().enumerate() {
-        let pos = (i + 1) as u16;
-        let op = match &m.op {
-            Some(e) => quote!(#e),
-            None => quote!(#pos),
+        // By position, stable ops count from 1 and unstable ones from
+        // UNSTABLE_OP_BASE, each among their own: dropping, adding or
+        // stabilising an unstable op moves no stable number, and a stable op
+        // never takes a number an unstable one had.
+        let rank = methods[..i].iter().filter(|o| o.unstable == m.unstable).count() as u16;
+        let op = match (&m.op, m.unstable) {
+            (Some(e), _) => quote!(#e),
+            (None, false) => {
+                let pos = rank + 1;
+                quote!(#pos)
+            }
+            (None, true) => quote!(::azos_idl::UNSTABLE_OP_BASE + #rank),
         };
         let mname = &m.ident;
         let mname_s = mname.to_string();
@@ -457,7 +466,15 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
         let rep_caps_c = format_ident!("REP_CAPS_{}", mname_s.to_ascii_uppercase());
         let flags = m.flags;
         let (deadline_ns, budget_us, unstable) = (m.deadline_ns, m.budget_us, m.unstable);
-        let served = if unstable { quote!(&& ::azos_idl::SERVE_UNSTABLE) } else { quote!() };
+        let unserved = if unstable {
+            quote! {
+                if !::azos_idl::SERVE_UNSTABLE {
+                    return ::azos_idl::__private::Err(::azos_idl::IdlError::Unsupported);
+                }
+            }
+        } else {
+            quote!()
+        };
         let on_failure = match m.on_failure {
             Some(v) => {
                 let v = v.variant();
@@ -480,7 +497,9 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
         let m_msg = format!("azos_interface {name_s}::{mname_s}: the request does not fit the inline words (header + arguments)");
         let r_msg = format!("azos_interface {name_s}::{mname_s}: the reply does not fit the inline words (status + return)");
         let c_msg = format!("azos_interface {name_s}::{mname_s}: more capability entries than the ABI carries");
+        let u_msg = format!("azos_interface {name_s}::{mname_s}: an unstable op is numbered at or above UNSTABLE_OP_BASE, a stable one below it");
         asserts.push(quote! {
+            assert!((#idl_ty::#op_const >= ::azos_idl::UNSTABLE_OP_BASE) == #unstable, #u_msg);
             assert!(#idl_ty::#req_words_c <= #idl_ty::WORDS, #m_msg);
             assert!(#idl_ty::#rep_words_c <= #idl_ty::WORDS, #r_msg);
             assert!(#idl_ty::#req_caps_c <= ::azos_idl::CAPS_MAX, #c_msg);
@@ -504,7 +523,8 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
 
         let recv_call = if m.mutable { quote!(&mut *server) } else { quote!(&*server) };
         dispatch_arms.push(quote! {
-            x if x == Self::#op_const #served => {
+            x if x == Self::#op_const => {
+                #unserved
                 r.expect(Self::#req_words_c, Self::#req_caps_c)?;
                 #( let #pnames = <#ptys as ::azos_idl::Wire>::get(&mut r); )*
                 r.finish()?;
@@ -578,18 +598,9 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
             }
         });
         let direct_recv = if m.mutable { quote!(&mut self.0) } else { quote!(&self.0) };
-        let direct_refuse = if unstable {
-            quote! {
-                if !::azos_idl::SERVE_UNSTABLE {
-                    return ::azos_idl::__private::Err(::azos_idl::IdlError::BadOp);
-                }
-            }
-        } else {
-            quote!()
-        };
         direct_fns.push(quote! {
             fn #mname(#recv #( , #pnames : #ptys )*) -> ::azos_idl::Result<#ret> {
-                #direct_refuse
+                #unserved
                 ::azos_idl::__private::Ok(<S as #tname>::#mname(#direct_recv #( , #pnames )*))
             }
         });

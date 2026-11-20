@@ -362,15 +362,15 @@ fn effect_attributes_are_checked() {
 
 // ── unstable ops ────────────────────────────────────────────────────────
 
-/// An unstable op is marked in its row, its dispatch arm and its direct stub
-/// are behind `SERVE_UNSTABLE`, and a stable op's are not.
+/// An unstable op is marked in its row, and its dispatch arm and its direct
+/// stub answer `Unsupported` unless `SERVE_UNSTABLE`; a stable op's do not.
 #[test]
 fn an_unstable_op_is_gated() {
     let src = accepts("trait T { fn a(&mut self); #[unstable] fn b(&mut self); }");
     assert_eq!(field_of(&src, "unstable"), ["false", "true"]);
-    assert!(src.contains("x if x == Self :: OP_A =>"), "{src}");
-    assert!(src.contains("x if x == Self :: OP_B && :: azos_idl :: SERVE_UNSTABLE =>"), "{src}");
-    assert_eq!(src.matches("! :: azos_idl :: SERVE_UNSTABLE").count(), 1, "{src}");
+    let gate = "if ! :: azos_idl :: SERVE_UNSTABLE { return :: azos_idl :: __private :: Err (:: azos_idl :: IdlError :: Unsupported) ; }";
+    assert_eq!(src.matches(gate).count(), 2, "{src}");
+    assert!(src.contains(&format!("x if x == Self :: OP_B => {{ {gate}")), "{src}");
     assert!(!src.contains("# [unstable"), "{src}");
     rejects("trait T { #[unstable(soon)] fn a(&mut self); }", "takes no arguments");
     rejects("trait T { #[unstable] #[unstable] fn a(&mut self); }", "`#[unstable]` twice");
@@ -386,10 +386,17 @@ fn plain_interfaces_expand_unchanged() {
     assert_eq!(flags_of(&src), vec![1, 2]);
 }
 
-/// Numbered by position, an unstable op comes after every stable one.
+/// By position, stable ops count from 1 among the stable ones and unstable
+/// ops from `UNSTABLE_OP_BASE` among the unstable ones, wherever they sit; an
+/// explicit number is checked against its side of the base.
 #[test]
-fn unstable_ops_are_numbered_last() {
-    rejects("trait T { #[unstable] fn a(&mut self); fn b(&mut self); }", "a stable method follows an `#[unstable]` one");
-    accepts("trait T { fn a(&mut self); #[unstable] fn b(&mut self); #[unstable] fn c(&mut self); }");
-    accepts("trait T { #[unstable] #[op = 2] fn a(&mut self); #[op = 1] fn b(&mut self); }");
+fn unstable_ops_numbered_from_base() {
+    let src = accepts("trait T { fn a(&mut self); #[unstable] fn b(&mut self); fn c(&mut self); #[unstable] fn d(&mut self); }");
+    assert!(src.contains("OP_A : u16 = 1u16"), "{src}");
+    assert!(src.contains("OP_C : u16 = 2u16"), "{src}");
+    assert!(src.contains("OP_B : u16 = :: azos_idl :: UNSTABLE_OP_BASE + 0u16"), "{src}");
+    assert!(src.contains("OP_D : u16 = :: azos_idl :: UNSTABLE_OP_BASE + 1u16"), "{src}");
+    let explicit = accepts("trait T { #[unstable] #[op = 0x8002] fn a(&mut self); #[op = 1] fn b(&mut self); }");
+    assert!(explicit.contains("(TIdl :: OP_A >= :: azos_idl :: UNSTABLE_OP_BASE) == true"), "{explicit}");
+    assert!(explicit.contains("(TIdl :: OP_B >= :: azos_idl :: UNSTABLE_OP_BASE) == false"), "{explicit}");
 }

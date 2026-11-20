@@ -17,3 +17,4 @@ sched_core	1	Cbs::admitted: the hard server both kernels admit; soft CBS stays h
 sched_core	1	band window: band_window_free, resv_window_ticks, band_cap_unreserved; admitted band reservations are policed by their CBS only (+3 -0 ~0)
 idl	1	IDL effect word in op flag bits 3-5: additions only (+11 -0 ~0)
 idl	1	IDL #[unstable] ops (OpInfo::unstable, SERVE_UNSTABLE): additions only (+2 -0 ~0)
+idl	1	IDL: Unsupported status for an unserved unstable op, UNSTABLE_OP_BASE, OpInfo::served, unstable_layout: additions only (+4 -0 ~0)

@@ -30,8 +30,9 @@
 //!   `detach`) and the sleep. This module defines the message and slot layouts
 //!   only; no service drives the queues yet and no test exercises them, so
 //!   `attach`, `detach`, [`Cmd`] and [`Completion`] are `#[unstable]`: outside
-//!   the ABI of the interface's level, and a server built without
-//!   `azos_idl::SERVE_UNSTABLE` answers the two ops `BadOp`. Only
+//!   the ABI of the interface's level, numbered from
+//!   `azos_idl::UNSTABLE_OP_BASE`, and a server built without
+//!   `azos_idl::SERVE_UNSTABLE` answers the two ops `Unsupported`. Only
 //!   [`Infer::infer`] and [`Done`] are the interface's ABI.
 //!
 //! The deadline and its clock travel in the message descriptor of the call
@@ -162,6 +163,7 @@ impl Wire for Done {
 /// One slot of the command queue: run `model_ref` on the tensors at `in_off`
 /// and `out_off` of the context's arena. The tensors' sizes are the model's,
 /// not the command's.
+#[azos_idl::unstable_layout]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cmd {
     /// The client's name for the command, echoed in the completion.
@@ -186,6 +188,7 @@ pub struct Cmd {
 /// One slot of the completion queue: how the command `tag` ended. `code` is an
 /// outcome ([`crate::outcome`]) and `done` is meaningful only when it is `OK`
 /// (zero otherwise).
+#[azos_idl::unstable_layout]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Completion {
     pub tag: u64,

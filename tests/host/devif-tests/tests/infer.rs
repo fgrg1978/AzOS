@@ -91,10 +91,13 @@ fn the_op_table_is_the_trait_and_infer_is_not_retried() {
     assert!(i.deadline_ns > 0 && i.budget_us > 0, "an inference declares its contract");
     assert_eq!(i.on_failure, Some(azos_idl::OnFailure::Degrade));
     assert_eq!([i.unstable, a.unstable, d.unstable], [false, true, true], "only `infer` is the interface's ABI");
+    assert_eq!([i.op, a.op, d.op], [1, azos_idl::UNSTABLE_OP_BASE, azos_idl::UNSTABLE_OP_BASE + 1]);
 }
 
-/// A server built without `SERVE_UNSTABLE` answers the queue ops as ops the
-/// interface does not have, through either stub, and serves `infer`.
+/// A server built without `SERVE_UNSTABLE` answers the queue ops
+/// `Unsupported` through either stub and serves `infer`; the queue ops are
+/// numbered from `UNSTABLE_OP_BASE`, so a stable op added later never takes
+/// a number an older client sends for them.
 ///
 /// **Canary.** `unstable-served-canary` serves them: red.
 #[cfg(not(feature = "idl-unstable"))]
@@ -104,11 +107,11 @@ fn unstable_ops_are_not_served() {
     let l = lp(&svc);
     let mut c = InferClient::new(&l);
     let (q, d, a) = (Cap::<CmdQueue>::from_raw(10), Cap::<DoneQueue>::from_raw(11), Cap::<Arena>::from_raw(12));
-    assert_eq!(c.attach(q, d, a), Err(azos_idl::IdlError::BadOp));
-    assert_eq!(c.detach(), Err(azos_idl::IdlError::BadOp));
+    assert_eq!(c.attach(q, d, a), Err(azos_idl::IdlError::Unsupported));
+    assert_eq!(c.detach(), Err(azos_idl::IdlError::Unsupported));
     assert_eq!(svc.borrow().ctx, None, "the implementation was not called");
     let mut direct = InferDirect(Svc::new(1));
-    assert_eq!(direct.attach(q, d, a), Err(azos_idl::IdlError::BadOp));
+    assert_eq!(direct.attach(q, d, a), Err(azos_idl::IdlError::Unsupported));
     assert_eq!(direct.0.ctx, None);
     assert_eq!(c.infer(1, Cap::from_raw(5), Cap::from_raw(6), HINT_NONE), Ok(Out::ok(RAN)));
 }

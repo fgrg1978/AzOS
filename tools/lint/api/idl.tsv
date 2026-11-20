@@ -21,6 +21,7 @@ crate::const OP_IDEMPOTENT	const OP_IDEMPOTENT: u8 = 1
 crate::const OP_ONCE_ONLY	const OP_ONCE_ONLY: u8 = 4
 crate::const SERVE_UNSTABLE	const SERVE_UNSTABLE: bool = cfg!(any(feature = "unstable", feature = "unstable-served-canary"))
 crate::const STATUS_OK	const STATUS_OK: u64 = 0
+crate::const UNSTABLE_OP_BASE	const UNSTABLE_OP_BASE: u16 = 0x8000
 crate::enum Delivery	enum Delivery
 crate::enum Delivery/AtMostOnce	
 crate::enum Delivery/Idempotent	
@@ -35,6 +36,7 @@ crate::enum IdlError/NoConnection
 crate::enum IdlError/PeerDied	
 crate::enum IdlError/Refused	
 crate::enum IdlError/Transport(isize)	
+crate::enum IdlError/Unsupported	
 crate::enum OnFailure	enum OnFailure
 crate::enum OnFailure/Degrade	
 crate::enum OnFailure/Escalate	
@@ -69,6 +71,7 @@ crate::fn OpInfo::idempotent	const fn idempotent(&self) -> bool
 crate::fn OpInfo::once_only	const fn once_only(&self) -> bool
 crate::fn OpInfo::physical	const fn physical(&self) -> bool
 crate::fn OpInfo::retry_safe	const fn retry_safe(&self) -> bool
+crate::fn OpInfo::served	const fn served(&self) -> bool
 crate::fn Reader::cap	fn cap(&mut self) -> u32
 crate::fn Reader::expect	fn expect(&self, words: usize, caps: usize) -> Result
 crate::fn Reader::expect_reply	fn expect_reply(&self, words: usize, caps: usize) -> Result
@@ -124,3 +127,4 @@ crate::trait Wire/fn put	fn put(&self, w: &mut Writer<'_>) @req
 crate::type Result	type Result<T = ()> = core::result::Result<T, IdlError>
 crate::use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, MSG_CAPS_MAX, MSG_VERSION, MSG_WORDS_MAX}	
 crate::use azos_idl_macros::azos_interface	
+crate::use azos_idl_macros::unstable_layout	

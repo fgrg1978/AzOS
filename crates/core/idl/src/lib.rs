@@ -85,9 +85,8 @@
 //!   at most once, `N` a positive literal), carried in [`OpInfo::on_failure`],
 //!   [`OpInfo::deadline_ns`] and [`OpInfo::budget_us`]. A `#[once_only]` op
 //!   (an irreversible effect) must declare `#[on_failure(..)]`.
-//! * `#[effect(safe | reversible | irreversible [, physical])]`: one class
-//!   ([`OP_EFFECT_SHIFT`]). `#[unstable]` ([`SERVE_UNSTABLE`]): numbered by
-//!   position, it comes after every stable method, so dropping it moves none.
+//! * `#[effect(safe | reversible | irreversible [, physical])]` ([`OP_EFFECT_SHIFT`]),
+//!   `#[unstable]` ([`SERVE_UNSTABLE`], [`UNSTABLE_OP_BASE`]).
 //! * The anti-Unix lint: no integer file descriptors, no `errno`, no text or
 //!   path as authority. See [`lint`].
 //!
@@ -100,6 +99,7 @@ pub const API_LEVEL: u16 = 1;
 
 pub use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, MSG_CAPS_MAX, MSG_VERSION, MSG_WORDS_MAX};
 pub use azos_idl_macros::azos_interface;
+pub use azos_idl_macros::unstable_layout;
 
 use core::marker::PhantomData;
 
@@ -145,6 +145,9 @@ pub enum IdlError {
     /// interface is not exported to this peer, the caller is real-time, or a
     /// capability of the message cannot cross.
     Refused,
+    /// An `#[unstable]` op this build does not serve; the native
+    /// `Status::Unsupported`.
+    Unsupported,
 }
 
 /// Reply status: served.
@@ -157,6 +160,7 @@ const STATUS_NO_CONNECTION: u64 = 5;
 const STATUS_PEER_DIED: u64 = 6;
 const STATUS_DEADLINE_EXPIRED: u64 = 7;
 const STATUS_REFUSED: u64 = 8;
+const STATUS_UNSUPPORTED: u64 = 9;
 
 impl IdlError {
     /// The reply status word this error travels as (never [`STATUS_OK`]).
@@ -170,6 +174,7 @@ impl IdlError {
             IdlError::PeerDied => STATUS_PEER_DIED,
             IdlError::DeadlineExpired => STATUS_DEADLINE_EXPIRED,
             IdlError::Refused => STATUS_REFUSED,
+            IdlError::Unsupported => STATUS_UNSUPPORTED,
         }
     }
 
@@ -185,6 +190,7 @@ impl IdlError {
             STATUS_PEER_DIED => Some(IdlError::PeerDied),
             STATUS_DEADLINE_EXPIRED => Some(IdlError::DeadlineExpired),
             STATUS_REFUSED => Some(IdlError::Refused),
+            STATUS_UNSUPPORTED => Some(IdlError::Unsupported),
             _ => Some(IdlError::Malformed),
         }
     }
@@ -331,7 +337,6 @@ pub const OP_AT_MOST_ONCE: u8 = 2;
 /// Flag: the op is never retried, for effects such as actuation
 /// (`#[once_only]`).
 pub const OP_ONCE_ONLY: u8 = 4;
-/// The delivery flags of [`OpInfo::flags`]: at most one of the three.
 pub const OP_DELIVERY_MASK: u8 = 0b111;
 
 /// Bits 3-5 of [`OpInfo::flags`], the effect word: a 2-bit class, the effect
@@ -346,9 +351,11 @@ pub const EFFECT_REVERSIBLE: u8 = 2;
 pub const EFFECT_IRREVERSIBLE: u8 = 3;
 pub const OP_EFFECT_PHYSICAL: u8 = 1 << 5;
 
-/// Off, the dispatcher and the direct stub answer an `#[unstable]` op
-/// [`IdlError::BadOp`]; the cargo feature `unstable` serves it.
+/// Off, an `#[unstable]` op is answered [`IdlError::Unsupported`]; the cargo
+/// feature `unstable` (Kconfig `IDL_UNSTABLE_OPS`) serves it.
 pub const SERVE_UNSTABLE: bool = cfg!(any(feature = "unstable", feature = "unstable-served-canary"));
+/// Unstable ops are numbered from here, stable ops below it.
+pub const UNSTABLE_OP_BASE: u16 = 0x8000;
 
 /// One row of an interface's op table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,7 +426,8 @@ impl OpInfo {
         }
     }
     pub const fn effect_class(&self) -> u8 { (self.flags & OP_EFFECT_CLASS_MASK) >> OP_EFFECT_SHIFT }
-    /// An op that declares no class holds an agent as an irreversible one.
+    /// An op that declares no class holds an agent as an irreversible one;
+    /// enforced once the agent path (AI slice 1) is wired, not before.
     pub const fn agent_effect_class(&self) -> u8 {
         match self.effect_class() {
             EFFECT_UNDECLARED => EFFECT_IRREVERSIBLE,
@@ -427,6 +435,7 @@ impl OpInfo {
         }
     }
     pub const fn physical(&self) -> bool { self.flags & OP_EFFECT_PHYSICAL != 0 }
+    pub const fn served(&self) -> bool { !self.unstable || SERVE_UNSTABLE }
 }
 
 /// How a transport that can lose messages treats one op (the attribute of its
