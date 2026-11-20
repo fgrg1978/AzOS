@@ -18114,6 +18114,13 @@ else
     printf "  %-26s" "azmod-tests..."; bad; echo "      make az MOD=ina219 failed"
 fi
 host_job host_features_row "seccomp-tests (az-modules)" seccomp-tests az-modules
+host_job host_canary_row "az: window moved canary (syscall)" syscall-tests az-window-moved-canary \
+    az_window_is_format_const
+if ci_row_begin "az: native window is its own Kconfig name"; then
+printf "  %-26s" "az: native window is its own Kconfig name..."
+if aw_out="$(python3 "${REPO_ROOT}/tools/build/test_az_module_window.py" 2>&1)"; then ok
+else bad; printf '%s\n' "$aw_out" | grep FAIL | sed -n '1,6p' | sed 's/^/      /'; fi
+fi; ci_row_end
 lx_lint_row() { # <label> <args>
     local label="$1" args="$2" out
     printf "  %-26s" "${label}..."
