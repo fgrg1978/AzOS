@@ -9356,6 +9356,23 @@ if ci_row_begin "elf: user images, one mapping per page"; then
     ci_row_end
 fi
 
+# The image contract: every user image is a static PIE whose only dynamic
+# relocations are its ISA's R_*_RELATIVE into writable segments, so the loader
+# may place it at another base (tools/lint/elf_relocs.py; the loader's own
+# refusal is `elf_bounds::check_relocs`, host rows below). The self-test is the
+# canary: each rule finds its crafted image. Not held to it: the kernels and
+# the Linux images (lxhello, linux_rt).
+if ci_row_begin "elf: user images may be relocated"; then
+    printf "  %-26s" "elf: user images may be relocated..."
+    if erl_out="$(python3 "${REPO_ROOT}/tools/lint/elf_relocs.py" --self-test 2>&1)" \
+       && erl_out="$(python3 "${REPO_ROOT}/tools/lint/elf_relocs.py" $(ls $AZOS_OUT/build/*.elf $AZOS_OUT/build/aarch64/*.elf $AZOS_OUT/build/x86_64/*.elf 2>/dev/null | grep -vE '/(size-)?kernel-[^/]*\.elf$|/(lxhello|linux_rt)\.elf$') 2>&1)"; then
+        ok
+    else
+        bad; printf '%s\n' "$erl_out" | sed -n 1,8p | sed 's/^/      /'
+    fi
+    ci_row_end
+fi
+
 # A native x86_64 image enters through libsys's `_azos_entry`, which realigns
 # the stack the kernel hands over (rsp 16-aligned; a Rust `_start` expects the
 # one-word-off alignment of a called function). An image linked without the
