@@ -551,7 +551,13 @@ fn admit(
     for (c, k) in classes[..n].iter_mut().enumerate() {
         *k = azos_sched::topo::class(c);
     }
-    let step = ba::deadline_step(topo, num_cpus, azos_sched::classes::level_order(), &classes[..n]);
+    let step = ba::deadline_step(
+        topo,
+        num_cpus,
+        azos_sched::classes::level_order(),
+        &classes[..n],
+        ba::irq_booking(super::BOOT_CPU, cfg!(not(target_arch = "x86_64"))),
+    );
     step.receipts().for_each(ba::Receipt::record);
     let (r, band) = match step.outcome {
         DeadlineOutcome::Refused(e) => {

@@ -13,7 +13,7 @@
 
 use azos_decision::{Rule, Verdict};
 use azos_topology::boot_admission::{
-    deadline_step, irq_inline, isolated_without_cpu_receipt, neverallow_receipt, rt_rows, DeadlineOutcome, InlineCause, Receipt,
+    deadline_step, irq_booking_if, irq_inline, isolated_without_cpu_receipt, neverallow_receipt, rt_rows, DeadlineOutcome, InlineCause, Receipt,
 };
 use azos_topology::deadline::LevelOrder;
 use azos_topology::{parse_caps, parse_sched, AdmissionError, DeadlineRefusal, Topology};
@@ -51,7 +51,7 @@ fn plain(name: &str) -> String {
 }
 
 fn receipts(t: &Topology<'_>, ncpus: usize) -> Vec<Receipt> {
-    deadline_step(t, ncpus, LevelOrder::Edf, &[]).receipts().copied().collect()
+    deadline_step(t, ncpus, LevelOrder::Edf, &[], None).receipts().copied().collect()
 }
 
 fn rc(rule: Rule, verdict: Verdict, subject: u32, numbers: [u64; 3]) -> Receipt {
@@ -68,7 +68,7 @@ fn an_admitted_set_writes_placed_rows_then_the_band() {
         rc(Rule::DeadlineAdmission, Verdict::Admit, 2, [2, 3, 0]),
         rc(Rule::RtBandCap, Verdict::Admit, 2, [2, cap, 0]),
     ]);
-    assert!(matches!(deadline_step(&t, 2, LevelOrder::Edf, &[]).outcome, DeadlineOutcome::Admitted(r) if r.placed == 2));
+    assert!(matches!(deadline_step(&t, 2, LevelOrder::Edf, &[], None).outcome, DeadlineOutcome::Admitted(r) if r.placed == 2));
 }
 
 /// The same set on one CPU: refused, `placed` 0, the first row refused
@@ -78,7 +78,7 @@ fn a_refused_set_writes_one_record_with_nothing_placed() {
     let t = topo(row("a", 6000, 3) + &row("b", 6000, 3) + &plain("c"));
     assert_eq!(receipts(&t, 1), [rc(Rule::DeadlineAdmission, Verdict::Refuse, 1, [0, 3, 2])]);
     assert!(matches!(
-        deadline_step(&t, 1, LevelOrder::Edf, &[]).outcome,
+        deadline_step(&t, 1, LevelOrder::Edf, &[], None).outcome,
         DeadlineOutcome::Refused(AdmissionError::Deadline(DeadlineRefusal::NoCpuFits { task: 1 }))
     ));
 }
@@ -104,7 +104,7 @@ fn a_row_over_the_band_cap_is_admitted_by_deadline_and_refused_by_the_band() {
         rc(Rule::DeadlineAdmission, Verdict::Admit, 1, [1, 1, 0]),
         rc(Rule::RtBandCap, Verdict::Refuse, 1, [1, cap as u64, 1]),
     ]);
-    assert!(matches!(deadline_step(&t, 1, LevelOrder::Edf, &[]).outcome, DeadlineOutcome::BandRefused(_, DeadlineRefusal::BandCap { task: 0 })));
+    assert!(matches!(deadline_step(&t, 1, LevelOrder::Edf, &[], None).outcome, DeadlineOutcome::BandRefused(_, DeadlineRefusal::BandCap { task: 0 })));
 }
 
 /// The install-time records: a `neverallow` refusal names the row, rule, kind
@@ -157,7 +157,7 @@ fn typed_row(name: &str, runtime_us: u32, mask: u32, class: u32) -> String {
 #[test]
 fn a_budget_is_admitted_only_on_the_core_class_it_was_measured_on() {
     let classes = [0u8, 0, 1, 1];
-    let step = |t: &Topology<'_>, cl: &[u8]| deadline_step(t, 4, LevelOrder::Edf, cl);
+    let step = |t: &Topology<'_>, cl: &[u8]| deadline_step(t, 4, LevelOrder::Edf, cl, None);
     let refused = |t: &Topology<'_>, cl: &[u8]| matches!(step(t, cl).outcome,
         DeadlineOutcome::Refused(AdmissionError::Deadline(DeadlineRefusal::CoreClass { task: 0 })));
 
@@ -185,7 +185,7 @@ fn a_budget_is_admitted_only_on_the_core_class_it_was_measured_on() {
 #[test]
 fn built_in_rows_are_tied_to_the_biggest_class() {
     let classes = [0u8, 0, 1, 1];
-    let step = |t: &Topology<'_>| deadline_step(t, 4, LevelOrder::Edf, &classes);
+    let step = |t: &Topology<'_>| deadline_step(t, 4, LevelOrder::Edf, &classes, None);
     let mut any = topo(row("a", 2000, 0));
     assert!(matches!(step(&any).outcome, DeadlineOutcome::Refused(_)), "untied, no class");
     assert_eq!(any.tie_profiled_rows_to_class(0, 0b0011), 1);
@@ -264,4 +264,72 @@ fn inline_lines_are_recorded_elsewhere() {
         assert_eq!(inline_records(cpu).last(), Some(&rc(Rule::IrqInline, Verdict::Admit, cpu, n)), "{cause:?}");
     }
     assert_eq!(inline_records(cpu).len(), before + cases.len());
+}
+
+/// Runtime (us, of a 10 ms period) of a row that fills what the CPU's cap
+/// leaves beside the IRQ thread's share, plus `extra_us`.
+fn room_us(share_ppm: u32, extra_us: u32) -> u32 {
+    (azos_topology::deadline::DL_CAP_PPM - share_ppm) / 100 + extra_us
+}
+
+/// With the thread's share booked, a row set that fits beside it is admitted
+/// with the share in the CPU's load (so the thread's run-time reservation
+/// finds its room); one more percent is refused at admission, with an
+/// `irq-inline` record (cause `Booking`) naming the share; without the
+/// booking (the option off) the same set is admitted.
+///
+/// **Canary.** `irq-book-skipped-canary`: the booking is dropped, the
+/// overfull set is admitted.
+#[test]
+fn irq_share_overfull_refused() {
+    let book = irq_booking_if(0, true).expect("on");
+    let share = book.density_ppm();
+    let fits = topo(row("a", room_us(share, 0), 1));
+    let over = topo(row("a", room_us(share, 100), 1));
+    let step = |t: &Topology<'_>, b| deadline_step(t, 1, LevelOrder::Edf, &[], b);
+
+    match step(&fits, Some(book)).outcome {
+        DeadlineOutcome::Admitted(r) => assert!(r.cpu_load_ppm[0] >= share && r.cpu_load_ppm[0] <= azos_topology::deadline::DL_CAP_PPM),
+        o => panic!("{o:?}"),
+    }
+    let refused = step(&over, Some(book));
+    assert!(matches!(refused.outcome, DeadlineOutcome::Refused(AdmissionError::Deadline(DeadlineRefusal::NoCpuFits { task: 0 }))));
+    let rcs: Vec<_> = refused.receipts().copied().collect();
+    assert_eq!(rcs, [
+        rc(Rule::DeadlineAdmission, Verdict::Refuse, 1, [0, 1, 1]),
+        rc(Rule::IrqInline, Verdict::Refuse, 0, [0, 6 << 32, 1]),
+    ]);
+    assert!(matches!(step(&over, irq_booking_if(0, false)).outcome, DeadlineOutcome::Admitted(_)), "option off: nothing booked");
+    assert_eq!(step(&over, None).receipts().count(), 2);
+}
+
+/// The verdict and the load do not depend on the order of the rows, for a set
+/// that fits beside the share and for one that does not.
+///
+/// **Canary.** `irq-book-skipped-canary`: the overfull set is admitted.
+#[test]
+fn irq_share_any_row_order() {
+    let book = irq_booking_if(0, true).expect("on");
+    let share = book.density_ppm();
+    let total = room_us(share, 0);
+    let parts = [total / 2, total / 3, total - total / 2 - total / 3];
+    let perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    let build = |extra: u32, p: [usize; 3]| {
+        let mut caps = String::new();
+        for (n, i) in p.iter().enumerate() {
+            caps += &row(&format!("r{n}"), parts[*i] + if *i == 2 { extra } else { 0 }, 1);
+        }
+        topo(caps)
+    };
+    let mut loads = Vec::new();
+    for p in perms {
+        match deadline_step(&build(0, p), 1, LevelOrder::Edf, &[], Some(book)).outcome {
+            DeadlineOutcome::Admitted(r) => loads.push(r.cpu_load_ppm[0]),
+            o => panic!("{p:?}: {o:?}"),
+        }
+        let step = deadline_step(&build(100, p), 1, LevelOrder::Edf, &[], Some(book));
+        assert!(matches!(step.outcome, DeadlineOutcome::Refused(_)), "{p:?}");
+        assert_eq!(step.receipts().last().map(|r| (r.rule, r.verdict, r.numbers[1])), Some((Rule::IrqInline, Verdict::Refuse, 6 << 32)));
+    }
+    assert!(loads.windows(2).all(|w| w[0] == w[1]), "{loads:?}");
 }

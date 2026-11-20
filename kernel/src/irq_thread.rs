@@ -40,7 +40,10 @@
 //! an `irq-inline` decision record ([`inline`]); beside the topology's
 //! real-time rows, with Kconfig `IRQ_INLINE_REFUSES_RT`, a refusal at the
 //! thread's start stops the machine instead, since admitted reservations
-//! would share the CPU with unbudgeted interrupt time. x86_64 threads no
+//! would share the CPU with unbudgeted interrupt time. Boot admission books
+//! the thread's share on the boot CPU before it places the rows, so the
+//! reservation does not lose to their order and an over-full topology is
+//! refused there. x86_64 threads no
 //! line, so its record says so once and the boot goes on.
 
 #[cfg(not(target_arch = "x86_64"))]
