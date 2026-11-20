@@ -313,6 +313,10 @@ host loads, built once for both rings, and the same lifecycle
   (`A64_BTI`, `A64_PAUTH`, `X86_CET_IBT` not `n`; `X86_MIT_SPECTRE_V2` =
   probe, the thunk build) is refused before anything is written
   (`Refusal::Hardening`, the missing bits); a ring-3 host requires none.
+  The byte is the signer's attestation of its build: the host checks
+  landing pads only at the entry and the class exports and `RETURN_SIGNED`
+  not at all, so it is as trustworthy as the module key. A new bit is a new
+  kit minor (an older host refuses the note).
 - **Where it runs.** RAM reserved at boot (`AZ_KMOD_POOL_KIB`, two slots: the
   running module's and its replacement's), reached only through the RAM map,
   whose megapages over it are split then, while one CPU runs; afterwards only

@@ -64,14 +64,31 @@ LANDING_PADS, RETURN_SIGNED, INDIRECT_THUNK = 1 << 0, 1 << 1, 1 << 2
 # built with (tools/build/kconfig_to_cargo.py), so one object runs under any
 # of them: landing pads (bti c, endbr64), signed returns, and indirect
 # branches through the object's own retpoline, the kernel's thunk being
-# out of a ring-3 module's reach. The bits are what the note declares.
-BUILD = {
-    "riscv64": (["-C", "relocation-model=static"], 0),
-    "aarch64": (["-C", "relocation-model=static", "-Z", "branch-protection=bti,pac-ret"],
-                LANDING_PADS | RETURN_SIGNED),
-    "x86_64": (["-C", "relocation-model=pie", "-Z", "plt=yes", "-Z", "cf-protection=branch", "-Z", "retpoline"],
-               LANDING_PADS | INDIRECT_THUNK),
+# out of a ring-3 module's reach.
+FLAGS = {
+    "riscv64": ["-C", "relocation-model=static"],
+    "aarch64": ["-C", "relocation-model=static", "-Z", "branch-protection=bti,pac-ret"],
+    "x86_64": ["-C", "relocation-model=pie", "-Z", "plt=yes", "-Z", "cf-protection=branch", "-Z", "retpoline"],
 }
+
+
+def hardening_of(flags):
+    """The note's hardening bits for code built with rustc `flags`: the one
+    reading of flags as defences, also applied to the kernel's
+    (tools/build/test_kconfig_to_cargo.py)."""
+    bits = 0
+    for f in flags:
+        if f.startswith("branch-protection="):
+            modes = f.split("=", 1)[1].split(",")
+            bits |= (LANDING_PADS if "bti" in modes else 0) | (RETURN_SIGNED if "pac-ret" in modes else 0)
+        elif f == "cf-protection=branch":
+            bits |= LANDING_PADS
+        elif f == "retpoline":
+            bits |= INDIRECT_THUNK
+    return bits
+
+
+BUILD = {isa: (f, hardening_of(f)) for isa, f in FLAGS.items()}
 ELF_MACHINE = {"riscv64": 243, "aarch64": 183, "x86_64": 62}
 # Kconfig's defaults of LX_MODULE_WINDOW_BASE, LX_MODULE_WINDOW_SIZE and PAGE_SHIFT.
 WINDOW_DEFAULT = (0x0400_0000, 0x0200_0000, 12)
@@ -169,7 +186,7 @@ FP_REGS = {
 }
 
 
-INDIRECT = re.compile(r"^(call|jmp)q?\s+\*")
+INDIRECT = re.compile(r"\b(call|jmp)q?\s+\*")
 INSN = re.compile(r"^\s*[0-9a-f]+:\s*(\S.*)$")
 
 
@@ -184,7 +201,7 @@ def fp_free(isa, path, ch):
     bad = [i for i in insns if FP_REGS[isa].search(i)]
     if bad:
         sys.exit(f"az_module: the {isa} object uses an FP or SIMD register: {bad[0]}")
-    bad = [i for i in insns if BUILD[isa][1] & INDIRECT_THUNK and INDIRECT.match(i)]
+    bad = [i for i in insns if BUILD[isa][1] & INDIRECT_THUNK and INDIRECT.search(i)]
     if bad:
         sys.exit(f"az_module: the {isa} object claims retpolines but branches indirectly: {bad[0]}")
 
