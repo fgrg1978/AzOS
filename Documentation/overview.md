@@ -17,8 +17,9 @@ Contents: [What it is](#what-it-is) | [Authority by capability](#authority-by-ca
 ## What it is
 
 "Hybrid" means the kernel image holds the scheduler, the memory manager, IPC and
-capabilities, the system-call layer, the file systems, the network stack and
-the drivers that safety decisions read. Programs, services and drivers that can
+capabilities, the system-call layer, the FAT32, tmpfs and azvol file systems,
+the network stack and the drivers that safety decisions read; ext4 is served
+from ring 3. Programs, services and drivers that can
 be isolated run as ring-3 tasks (U-mode on riscv64, EL0 on aarch64, ring 3 on
 x86_64). A driver written once can be hosted in either place (see
 [service placement](#service-placement-kernel-or-ring-3)).
