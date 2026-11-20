@@ -68,3 +68,12 @@ pub const KIND_PAYLOAD: u8 = 12;
 /// channel, `a1` the throttle percent. Held to the motor duty ceilings of the
 /// envelope. Owned by the robot provider.
 pub const KIND_ESC: u8 = 13;
+
+/// The effect kinds 14 to 21 are reserved for the OS-level actions of a later
+/// minor (a process spawn, a file write, a network open, a module load, an
+/// agent step, an OS control change, an accelerator submit, a monitor call);
+/// the names are fixed by their block, none is constructed here.
+pub const KIND_OS_FIRST: u8 = 14;
+pub const KIND_OS_LAST: u8 = 21;
+
+const _: () = assert!(KIND_ESC + 1 == KIND_OS_FIRST && KIND_OS_LAST - KIND_OS_FIRST == 7);

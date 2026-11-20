@@ -343,7 +343,8 @@ pub struct Effect {
 
 impl Effect {
     /// The 20-byte payload of the effect's [`logger::LOG_FLAG_EFFECT`] record:
-    /// kind, class, subject (u16), tid, `a0`, `a1`, four reserved zero bytes.
+    /// kind, class, subject (u16), tid, `a0`, `a1`, then bytes 16..20: written
+    /// zero, ignored when read.
     pub fn payload(&self) -> [u8; LOG_PAYLOAD_BYTES] {
         let mut p = [0u8; LOG_PAYLOAD_BYTES];
         p[0] = self.kind;
@@ -356,7 +357,7 @@ impl Effect {
     }
 
     /// The reader's half of [`Effect::payload`]: `None` for a class byte this
-    /// build does not know.
+    /// build does not know. Bytes 16..20 are not read.
     pub fn from_payload(p: &[u8; LOG_PAYLOAD_BYTES]) -> Option<Effect> {
         let class = match p[1] {
             0 => Class::Safe,
@@ -364,6 +365,9 @@ impl Effect {
             2 => Class::Irreversible,
             _ => return None,
         };
+        if cfg!(feature = "canary-effect-tail-compared") && p[16..20] != [0; 4] {
+            return None;
+        }
         let word = |o: usize| u32::from_le_bytes([p[o], p[o + 1], p[o + 2], p[o + 3]]);
         Some(Effect {
             kind: p[0],
