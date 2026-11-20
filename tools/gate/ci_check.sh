@@ -23611,10 +23611,11 @@ CPU 5 lacks hwcap bits"
     par "core file: a fault (x86)" core_fault_row "core file: a fault (x86)" x86 whole
     par "core file: a fault, cut at the budget (x86)" core_fault_row "core file: a fault, cut at the budget (x86)" x86 cut
     par "core file: a fault, core off canary (x86)" core_fault_row "core file: a fault, core off canary (x86)" x86 off
-    # Kconfig SYSCALL_VDSO_ONLY, end to end on the three ISAs: abitest's `check_vdso_call_site` reads
-    # the vDSO flag and issues getpid raw from its own text. `on`: the trap is refused (Denied) with a
-    # `[VDSO]` record and the task goes on, and the code page survives an unmap (the libsys call after
-    # it still finds its entry). `off`: the same raw trap runs. Canaries, each green only when red:
+    # Kconfig SYSCALL_VDSO_ONLY, end to end on the three ISAs: abitest reads the vDSO flag, issues
+    # getpid through yield's vDSO entry (`check_vdso_call_site`) and the unclaimed number 999 raw from its
+    # own text (`check_missing_dispatch_arms`). `on`: both are refused (Denied) with a `[VDSO]` record
+    # and the task goes on, and the code page survives an unmap (the libsys call after it still finds
+    # its entry). `off`: both reach the dispatch. Canaries, each green only when red:
     # `entry` (vdso-entry-check-canary: every call site passes) must turn the refusal check FAIL;
     # `unmap` (vdso-code-unmap-canary: the page can be cleared) must lose the survival check.
     vdso_only_row() { # vdso_only_row <label> <isa: rv|arm|x86> <on|off|entry|unmap>
@@ -23677,13 +23678,16 @@ CPU 5 lacks hwcap bits"
             sleep 1 ;;
         esac
         rm -f "$kimg" "$kimg.features" "$disk"
-        local refused='ok   vdso-only: a raw native trap is refused' survives='ok   vdso-only: the code page survives an unmap'
+        local refused="ok   vdso-only: another number's entry is refused" raw='ok   unknown syscall number, raw, vdso-only -> Denied' \
+            survives='ok   vdso-only: the code page survives an unmap'
         case "$mode" in
-            on)    grep -aqF "$refused" "$log" || why="the raw trap was not refused"
+            on)    grep -aqF "$refused" "$log" || why="a call through another number's entry was not refused"
+                   grep -aqF "$raw" "$log" || why="${why:+$why; }the raw trap was not refused"
                    grep -aqF "$survives" "$log" || why="${why:+$why; }the code page did not survive an unmap"
                    grep -aqE '^\[VDSO\] tid=[0-9]+ syscall [0-9]+ refused: trap at 0x[0-9a-f]+ is not its vDSO entry' "$log" || why="${why:+$why; }no [VDSO] record" ;;
-            off)   grep -aqF 'ok   vdso-off: a raw native trap runs' "$log" || why="the raw trap did not run with the option off" ;;
-            entry) grep -aqF 'FAIL  vdso-only: a raw native trap is refused' "$log" || why="canary did not bite: the refusal check did not fail" ;;
+            off)   grep -aqF 'ok   vdso-off: a call through another entry runs' "$log" || why="the call through another entry did not run with the option off"
+                   grep -aqF 'ok   unknown syscall number -> Unsupported' "$log" || why="${why:+$why; }the raw trap did not reach the dispatch" ;;
+            entry) grep -aqF "FAIL  vdso-only: another number's entry is refused" "$log" || why="canary did not bite: the refusal check did not fail" ;;
             unmap) grep -aqF "$refused" "$log" || why="the canary build lost the refusal too"
                    grep -aqF "$survives" "$log" && why="canary did not bite: the code page survived" ;;
         esac

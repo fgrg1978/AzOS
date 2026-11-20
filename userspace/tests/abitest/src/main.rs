@@ -3392,7 +3392,7 @@ struct SysAbiRec {
 /// riscv64: s0-s11, gp, tp and ra (s11 carries the record's address, so its
 /// own "pattern" is that address); clobbered t0-t6, a7.
 #[cfg(target_arch = "riscv64")]
-fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
+fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> isize {
     let rc: isize;
     unsafe {
         core::arch::asm!(
@@ -3431,7 +3431,7 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
             in("a1") a1,
             // The template writes every s, t and ra register: the entry rides
             // in a5, which none of the probed calls reads.
-            in("a5") azos_abi::vdso::syscall_entry(nr),
+            in("a5") entry,
             // ra: the link into the vDSO entry and back.
             out("ra") _,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
@@ -3446,7 +3446,7 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
 /// which the contract keeps; x28 carries the record's address); clobbered
 /// x7-x17.
 #[cfg(target_arch = "aarch64")]
-fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
+fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> isize {
     let rc: isize;
     unsafe {
         core::arch::asm!(
@@ -3477,7 +3477,7 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
             inlateout("x0") a0 as isize => rc,
             in("x1") a1,
             // As riscv64's a5: a register the template and the calls leave alone.
-            in("x5") azos_abi::vdso::syscall_entry(nr),
+            in("x5") entry,
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
@@ -3492,7 +3492,7 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
 /// x86_64: rbx, rbp, r12-r15 (r15 carries the record's address); rcx and
 /// r11 are what `sysret` makes them (the return RIP, RFLAGS), not checked.
 #[cfg(target_arch = "x86_64")]
-fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
+fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> isize {
     let rc: isize;
     unsafe {
         core::arch::asm!(
@@ -3515,7 +3515,7 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec) -> isize {
             in("rdi") a0,
             in("rsi") a1,
             // As riscv64's a5.
-            in("r9") azos_abi::vdso::syscall_entry(nr),
+            in("r9") entry,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack),
@@ -3568,13 +3568,13 @@ fn check_syscall_register_contract() {
     // raw `ecall`'s a7 from its call sites (getpid 10, yield 11, cap_info 1).
     let mut clean = true;
     let mut r = SysAbiRec { saved: [0; 14], after: [0; 14], clob: [0; 12] };
-    let rc = sysabi_probe(10, 0, sys::SYSCALL_ABI_CANARY_A1, &mut r);
+    let rc = sysabi_probe(10, 0, sys::SYSCALL_ABI_CANARY_A1, &mut r, azos_abi::vdso::syscall_entry(10));
     report(b"sysabi: callee-saved registers survive getpid (answered before the table)", sysabi_callee_ok(&r), rc);
     clean &= sysabi_clobbered_clean(&r, 10);
-    let rc = sysabi_probe(11, 0, sys::SYSCALL_ABI_CANARY_A1, &mut r);
+    let rc = sysabi_probe(11, 0, sys::SYSCALL_ABI_CANARY_A1, &mut r, azos_abi::vdso::syscall_entry(11));
     report(b"sysabi: callee-saved registers survive yield (a switch away and back)", sysabi_callee_ok(&r), rc);
     clean &= sysabi_clobbered_clean(&r, 11);
-    let rc = sysabi_probe(1, 0, sys::SYSCALL_ABI_CANARY_A1, &mut r);
+    let rc = sysabi_probe(1, 0, sys::SYSCALL_ABI_CANARY_A1, &mut r, azos_abi::vdso::syscall_entry(1));
     report(b"sysabi: callee-saved registers survive cap_info (through the table)", sysabi_callee_ok(&r), rc);
     clean &= sysabi_clobbered_clean(&r, 1);
     expect_true(b"sysabi: clobbered registers come back zero or as passed, never a kernel value", clean);
@@ -3993,44 +3993,6 @@ fn check_missing_dispatch_arms() {
 
 // ── Kconfig SYSCALL_VDSO_ONLY: native syscalls only from the vDSO ───────────
 
-/// `getpid` trapped from this program's own text, not from the vDSO: the one
-/// raw native trap a native program keeps (tools/lint/vdso_entry_lint.py
-/// names it), because it is the thing under test.
-fn raw_getpid() -> isize {
-    use azos_abi::syscall_nr::SYS_GETPID;
-    let ret: isize;
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!(
-            "ecall",
-            in("a7") SYS_GETPID,
-            lateout("a0") ret,
-            lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
-            lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
-            options(nostack),
-        );
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!(
-            "svc #0",
-            in("x8") SYS_GETPID,
-            lateout("x0") ret,
-            lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
-            lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
-            lateout("x15") _, lateout("x16") _, lateout("x17") _,
-            options(nostack),
-        );
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") SYS_GETPID as isize => ret,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack),
-        );
-    }
-    ret
-}
-
 /// Does this kernel refuse a native trap outside the vDSO (its flag)?
 fn vdso_only() -> bool {
     // SAFETY: the data page is mapped read-only in every native task.
@@ -4038,22 +4000,24 @@ fn vdso_only() -> bool {
     flags & azos_abi::vdso::VDSO_FLAG_SYSCALL_VDSO_ONLY != 0
 }
 
-/// With the option on (the vDSO's flag says so) a raw trap is refused with
-/// `Denied` and the task goes on; off, it runs. Either way the same call
-/// through libsys runs. On, the code page cannot be unmapped: the libsys
-/// call after the attempt still finds its entry.
+/// A call through ANOTHER number's vDSO entry (getpid in yield's): with the
+/// option on (the vDSO's flag says so) it is refused with `Denied` and the
+/// task goes on; off, it runs. On, the code page cannot be unmapped: the
+/// libsys call after the attempt still finds its entry. The raw trap outside
+/// the vDSO is `check_missing_dispatch_arms`'s.
 fn check_vdso_call_site() {
     let on = vdso_only();
     let pid = sys::domain::self_id().map_or(-1, |t| t.raw() as isize);
-    let rc = raw_getpid();
+    let mut r = SysAbiRec { saved: [0; 14], after: [0; 14], clob: [0; 12] };
+    let rc = sysabi_probe(10, 0, 0, &mut r, azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_YIELD));
     if on {
-        report(b"vdso-only: a raw native trap is refused (Denied)", rc == -(sys::Status::Denied as isize), rc);
+        report(b"vdso-only: another number's entry is refused (Denied)", rc == -(sys::Status::Denied as isize), rc);
         let code = core::ptr::NonNull::new(azos_abi::vdso::VDSO_CODE_VA as *mut u8).expect("nonzero");
         let _ = sys::mem::unmap_anon(code, 0x1000);
         let again = sys::domain::self_id().map_or(-1, |t| t.raw() as isize);
         report(b"vdso-only: the code page survives an unmap", again == pid, again);
     } else {
-        report(b"vdso-off: a raw native trap runs", rc == pid, rc);
+        report(b"vdso-off: a call through another entry runs", rc == pid, rc);
     }
 }
 
