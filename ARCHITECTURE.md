@@ -66,7 +66,7 @@ Each section: what the part is, where it lives, and the document to read next.
 
 A capability is a `u32` handle in a per-task table: type tag, permission bits,
 generation, slot. Kinds: `Endpoint`, `MemObj`, `Queue`, `Port`, `Domain`,
-`Node`, `Device`, `Log`. Handles are derived (narrowed), moved, shared and
+`Node`, `Device`, `Log`, `Thread`. Handles are derived (narrowed), moved, shared and
 revoked. A topology row is the authority a task starts with.
 
 - Source: `crates/core/abi/src/cap.rs` (wire format), `crates/core/caps/src/cap.rs`
@@ -85,7 +85,7 @@ records say which rule decided and on what numbers.
 
 ### ABI
 
-30 native syscalls, dense from 1, plus `SYS_INVOKE` for every op on a handle.
+30 native syscalls, dense from 1, one of which is `SYS_INVOKE`, the call for every op on a handle.
 The register conventions per ISA, error codes, shared structures, the vDSO
 address and the io_ring page layout are in one crate that kernel and ring 3
 both import.
@@ -102,7 +102,8 @@ bulk data and `Queue` / `Log` rings carry streams. Ports deliver events, and
 `SYS_PORT_WAIT` waits on them.
 
 - Source: `crates/core/ipc` (`endpoint.rs`, `ep_queue.rs`, `fastcall.rs`,
-  `memobj.rs`, `port.rs`, `io_ring.rs`), `crates/core/rings`,
+  `memobj_cap.rs`, `port.rs`, `io_ring.rs`),
+  `crates/core/mm/src/memobj.rs`, `crates/core/rings`,
   `crates/core/syscall/src/{fastpath,ipc_handlers,ipc_v2}.rs`.
 - Doc: [ipc.md](Documentation/ipc.md).
 
@@ -200,7 +201,8 @@ Drivers are crates under `crates/drivers`; a driver class is an IDL interface
 network), and some crates are pure protocol logic. A driver can run in the kernel or, when its
 source is written for both, in a ring-3 server that serves the same IDL
 interface on an endpoint. A topology row picks the host (`place`), and a
-`stateless` driver can move between hosts at run time. The component manager
+`stateless` driver can be restarted on the other host at run time; the
+buzzer is the driver wired to this today. The component manager
 restarts a ring-3 driver that dies.
 
 - Source: `crates/drivers/*`,
@@ -362,8 +364,8 @@ Source: `crates/domains/robot/`, `crates/lib/control/`, `crates/drivers/rc-esc/`
 
 `micro/` is a second kernel for parts without an MMU: riscv32imac, M-mode,
 protection by PMP region domains. It reads the same signed topology and speaks
-the same capability and IPC ABI, and it compiles the main kernel's pure modules
-(scheduling context, EDF/CBS arithmetic, QSBR rules) with `#[path]`. Tasks are
+the same capability and IPC ABI, and it depends on the main kernel's pure
+crates (`azos_abi`, `azos_topology`, `azos_limits`, `azos_sched_core`). Tasks are
 static rows of the topology; there is no fork and no exec.
 
 - Source: `micro/`, `config/kernel/Kconfig.micro`, `config/defconfigs/generic-embedded-riscv64-dev+board-generic+micro.config`,
