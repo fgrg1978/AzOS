@@ -15,6 +15,7 @@
 //! since ring 3 finds everything else through them. The offset and size
 //! constants of the other parts are what this kernel writes.
 
+#[cfg(target_has_atomic = "64")]
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
 use crate::version::Header;
@@ -131,7 +132,10 @@ pub struct CqEntry {
 }
 
 /// The ring page as this kernel lays it out: the constants of this module
-/// are its offsets, and [`Geometry::of_constants`] publishes them.
+/// are its offsets, and [`Geometry::of_constants`] publishes them. Only where
+/// 64-bit atomics exist (not riscv32, AzOS-micro, which has no io_ring); the
+/// offsets and the entries are the same on every target.
+#[cfg(target_has_atomic = "64")]
 #[repr(C)]
 pub struct IoRing {
     /// [`IO_RING_VERSION`] as its word, written by the kernel at setup and
@@ -167,6 +171,12 @@ const _: () = {
     assert!(size_of::<CqEntry>() == CQ_ENTRY_SIZE);
     assert!(offset_of!(SqEntry, param3) == 20);
     assert!(offset_of!(SqEntry, user_data) == 24);
+    assert!(Geometry::of_constants(RING_LAYOUT_SIZE as u32).fits());
+};
+
+#[cfg(target_has_atomic = "64")]
+const _: () = {
+    use core::mem::{offset_of, size_of};
     assert!(offset_of!(IoRing, header) == HEADER);
     assert!(offset_of!(IoRing, sq_head) == SQ_HEAD);
     assert!(offset_of!(IoRing, sq_tail) == SQ_TAIL);
@@ -181,7 +191,6 @@ const _: () = {
     // The geometry is the last field and fills the tail: no hidden padding,
     // so the header's size is the structure's.
     assert!(size_of::<IoRing>() == RING_LAYOUT_SIZE);
-    assert!(Geometry::of_constants(RING_LAYOUT_SIZE as u32).fits());
 };
 
 impl Geometry {
