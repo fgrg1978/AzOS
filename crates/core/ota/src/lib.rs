@@ -148,7 +148,8 @@ pub use pure::{
     ota_encode_header, ota_inactive_slot_pure, ota_sidecar_verdict, ota_split_stream, ota_stream_len, ota_stream_refused_pure, SidecarVerdict,
     ota_mark_boot_good_pure, ota_next_seq, ota_parse_header, ota_slot_char,
     ota_pick_boot_meta_record, ota_pick_meta_write_slot, ota_validate_header,
-    boot_meta_format_ok, parse_boot_meta, parse_boot_meta_record, serialize_boot_meta,
+    boot_meta_format_ok, ota_boot_meta_state, ota_meta_write_target, read_boot_meta_file, MetaFile, MetaState,
+    parse_boot_meta, parse_boot_meta_record, serialize_boot_meta,
     serialize_boot_meta_record,
 };
 
@@ -228,6 +229,8 @@ pub const OTA_BOOT_GOOD_DELAY_S: u32 = 30;
 /// warning in [`ota_read_boot_meta`]. 0 = not yet warned, 1 = warned.
 /// See the comment at the use site for why the print must not repeat.
 static LEGACY_META_WARNED: AtomicU32 = AtomicU32::new(0);
+/// One-shot latch for the "BOOTMETA is refused" warning in [`ota_read_boot_meta`].
+static REFUSED_META_WARNED: AtomicU32 = AtomicU32::new(0);
 
 // ── File paths on FAT32 ────────────────────────────────────────────────────
 
@@ -265,26 +268,25 @@ pub const OTA_META_RECORD_MAX_BYTES: usize = pure::META_RECORD_MAX_BYTES;
 ///
 /// Returns `None` if the file is missing, empty, or fails CRC validation
 /// (torn-write detection).
-fn fs_read_meta_record(path: &[u8]) -> Option<BootMetaRecord> {
+fn fs_read_meta_record(path: &[u8]) -> MetaFile {
     let mut fd_table = azos_fs::ScratchFds::new();
     let fd = azos_fs::vfs_open(&mut fd_table, path, azos_fs::O_RDONLY);
     if fd < 0 {
-        return None;
+        return MetaFile::Unusable;
     }
     let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
     let n = azos_fs::vfs_read(&mut fd_table, fd, buf.as_mut_ptr(), buf.len());
     azos_fs::vfs_close(&mut fd_table, fd);
     if n <= 0 {
-        return None;
+        return MetaFile::Unusable;
     }
-    parse_boot_meta_record(&buf[..n as usize])
+    read_boot_meta_file(&buf[..n as usize])
 }
 
 ///
-/// Returns a tuple `(rec_a, rec_b)` with `None` for any file that
-/// is missing or has a CRC mismatch.
+/// Returns `(rec_a, rec_b)`: each file's record, or why it holds none.
 #[must_use]
-pub fn ota_read_boot_meta_records() -> (Option<BootMetaRecord>, Option<BootMetaRecord>) {
+pub fn ota_read_boot_meta_records() -> (MetaFile, MetaFile) {
     (fs_read_meta_record(OTA_META_PATH_A),
      fs_read_meta_record(OTA_META_PATH_B))
 }
@@ -327,8 +329,10 @@ pub fn ota_floor() -> Option<u32> {
 /// [`ota_read_boot_meta`] starts from.
 fn read_boot_meta_stored() -> BootMeta {
     let (rec_a, rec_b) = ota_read_boot_meta_records();
-    if let Some(picked) = ota_pick_boot_meta_record(rec_a, rec_b) {
-        return picked.meta;
+    match ota_boot_meta_state(rec_a, rec_b) {
+        MetaState::Record(picked) => return picked.meta,
+        MetaState::Refused => return refused_boot_meta(),
+        MetaState::Nothing => {}
     }
 
     // Legacy migration path: try the old single-file format.
@@ -364,7 +368,10 @@ fn read_boot_meta_stored() -> BootMeta {
         let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
         let n = azos_fs::vfs_read(&mut fd_table, fd, buf.as_mut_ptr(), buf.len());
         azos_fs::vfs_close(&mut fd_table, fd);
-        if n > 0 && boot_meta_format_ok(&buf[..n as usize]) {
+        if n > 0 && !boot_meta_format_ok(&buf[..n as usize], false) {
+            return refused_boot_meta();
+        }
+        if n > 0 {
             let meta = parse_boot_meta(&buf[..n as usize]);
             // Warn once per boot, not once per call. `ota_read_boot_meta()` is
             // on hot-ish paths (`ota_slot_info` → `secure_boot_verify_*`, the
@@ -390,6 +397,15 @@ fn read_boot_meta_stored() -> BootMeta {
     }
 
     BootMeta::default()
+}
+
+/// The state of a BOOTMETA this build may not read ([`BootMeta::refused`]), said once per boot.
+fn refused_boot_meta() -> BootMeta {
+    if REFUSED_META_WARNED.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        azos_records::kerr!("[OTA] BOOTMETA is of a format this build does not read: every floor is held at its maximum, \
+                             nothing is written, no update or key record is applied");
+    }
+    BootMeta::refused()
 }
 
 // ── Current platform detection ─────────────────────────────────────────────

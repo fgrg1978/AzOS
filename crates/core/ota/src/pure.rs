@@ -71,6 +71,7 @@ pub const OTA_FLAG_PROOF: u8 = 0x04;
 /// The flag bits this header version defines; a header with any other is malformed.
 pub const OTA_FLAGS_DEFINED: u8 = OTA_FLAG_COMPRESSED | OTA_FLAG_SIGNED | OTA_FLAG_PROOF;
 
+
 // ── Slot identifiers ───────────────────────────────────────────────────────
 
 pub const SLOT_A: u8 = 0;
@@ -284,6 +285,30 @@ pub const MOD_FLOOR_NAME_MAX: usize = 8;
 /// module floor.
 pub const META_RECORD_MAX_BYTES: usize = 640 + MOD_FLOORS_MAX * ("azfloor.=4294967295\n".len() + MOD_FLOOR_NAME_MAX);
 
+/// Bytes of the longest record [`serialize_boot_meta_record`] writes: every number at ten digits,
+/// every module floor taken, the `crc=` line.
+pub const META_RECORD_WORST_LEN: usize = {
+    const ONE_CHAR: [&str; 4] = ["format=", "active_slot=", "last_good=", "bad_slots="];
+    const NUMBERS: [&str; 19] = [
+        "seq=", "boot_count=", "fw_version_a=", "fw_version_b=", "fw_version_r=", "image_size_a=", "image_size_b=",
+        "image_size_r=", "image_crc_a=", "image_crc_b=", "image_crc_r=", "min_fw_version=", "auth_fw_version_a=",
+        "auth_fw_version_b=", "sec_epoch_a=", "sec_epoch_b=", "min_sec_epoch=", "min_key_epoch=", "min_key_seq=",
+    ];
+    let mut n = "min_mod_key_epoch=".len() + 11 + "crc=0x00000000\n".len();
+    let mut i = 0;
+    while i < ONE_CHAR.len() {
+        n += ONE_CHAR[i].len() + 2;
+        i += 1;
+    }
+    i = 0;
+    while i < NUMBERS.len() {
+        n += NUMBERS[i].len() + 11;
+        i += 1;
+    }
+    n + MOD_FLOORS_MAX * ("azfloor.=4294967295\n".len() + MOD_FLOOR_NAME_MAX)
+};
+const _: () = assert!(META_RECORD_WORST_LEN <= META_RECORD_MAX_BYTES);
+
 /// The rollback floor of one native driver module (`.az`, Kconfig
 /// `AZ_MODULES`): the highest epoch that ran under its name. A free entry
 /// has an empty name.
@@ -430,6 +455,9 @@ pub struct BootMeta {
     /// defends the *accident* and the remote-OTA attacker, not the one with
     /// the USB port — for whom the signature check itself is the defence.
     pub bad_slots: u8,
+    /// Read from a BOOTMETA this build may not trust ([`BootMeta::refused`]): every floor reads as
+    /// `u32::MAX` and nothing is written back.
+    pub refused: bool,
 }
 
 impl BootMeta {
@@ -459,7 +487,23 @@ impl BootMeta {
             min_mod_key_epoch: 0,
             mod_floors:   [ModFloor::FREE; MOD_FLOORS_MAX],
             bad_slots:    0,
+            refused:      false,
         }
+    }
+
+    /// What a device reads from a BOOTMETA of a format it cannot read: fail closed. Every floor is
+    /// `u32::MAX`, so no slot clears the boot floor, no update or package is admitted, and the key
+    /// set's floor and `min_key_seq` retire every key and call the chain cut.
+    #[must_use]
+    pub const fn refused() -> Self {
+        let mut m = Self::default();
+        m.min_fw_version = u32::MAX;
+        m.min_sec_epoch = u32::MAX;
+        m.min_key_epoch = u32::MAX;
+        m.min_key_seq = u32::MAX;
+        m.min_mod_key_epoch = u32::MAX;
+        m.refused = true;
+        m
     }
 
     /// The rollback floor of the module `name`: 0 when none is kept and one
@@ -468,6 +512,9 @@ impl BootMeta {
     #[must_use]
     pub fn mod_floor(&self, name: &[u8]) -> Option<u32> {
         let n = mod_floor_name(name)?;
+        if self.refused {
+            return Some(u32::MAX);
+        }
         match self.mod_floors.iter().find(|f| f.name == n) {
             Some(f) => Some(f.epoch),
             None => self.mod_floors.iter().any(|f| f.name().is_empty()).then_some(0),
@@ -1235,12 +1282,82 @@ pub fn ota_next_seq(current: Option<BootMetaRecord>) -> u32 {
     current.map_or(1, |r| r.seq.saturating_add(1))
 }
 
-/// Parse a BOOTMETA record (with embedded CRC) from INI-style text.
-///
-/// Returns `None` if the embedded CRC line is missing or doesn't match
-/// the recomputed CRC over the prefix (everything above `crc=`).
+/// One of `BOOTMETA.A`/`.B` as read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaFile {
+    /// Missing, cut or torn (no `crc=` line, or the CRC does not hold): the next write may replace it.
+    Unusable,
+    /// A record of this build's format.
+    Record(BootMetaRecord),
+    /// Whole (its CRC holds) but not of [`BOOTMETA_FORMAT`], or without the `format=` line: a newer
+    /// build's, or not one. Never overwritten, never read for its floors.
+    Refused,
+}
+
+impl MetaFile {
+    /// The record, when it is one.
+    #[must_use]
+    pub const fn record(self) -> Option<BootMetaRecord> {
+        match self {
+            MetaFile::Record(r) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+/// Read one BOOTMETA record file.
+#[must_use]
+pub fn read_boot_meta_file(data: &[u8]) -> MetaFile {
+    match crc_checked_prefix(data) {
+        None => MetaFile::Unusable,
+        Some(prefix) if !boot_meta_format_ok(prefix, false) => MetaFile::Refused,
+        Some(prefix) => MetaFile::Record(BootMetaRecord { meta: parse_boot_meta(prefix), seq: parse_seq_line(prefix) }),
+    }
+}
+
+/// What the two record files hold together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetaState {
+    /// The newer record.
+    Record(BootMetaRecord),
+    /// Neither file holds one.
+    Nothing,
+    /// One of them is refused ([`MetaFile::Refused`]): the floors it may hold are unknown, so the
+    /// state is [`BootMeta::refused`] whatever the other holds. **Canary:**
+    /// `update-canary-meta-refused-open` reads a refused file as an unusable one.
+    Refused,
+}
+
+/// [`MetaState`] of `a` and `b`.
+#[must_use]
+pub fn ota_boot_meta_state(a: MetaFile, b: MetaFile) -> MetaState {
+    let open = |f: MetaFile| if cfg!(feature = "update-canary-meta-refused-open") && f == MetaFile::Refused { MetaFile::Unusable } else { f };
+    let (a, b) = (open(a), open(b));
+    if a == MetaFile::Refused || b == MetaFile::Refused {
+        return MetaState::Refused;
+    }
+    ota_pick_boot_meta_record(a.record(), b.record()).map_or(MetaState::Nothing, MetaState::Record)
+}
+
+/// Which file the next record goes to ([`ota_pick_meta_write_slot`]), `None` in the refused state:
+/// a refused file is never overwritten, and nothing is written while one stands.
+#[must_use]
+pub fn ota_meta_write_target(a: MetaFile, b: MetaFile) -> Option<u8> {
+    match ota_boot_meta_state(a, b) {
+        MetaState::Refused => None,
+        _ => Some(ota_pick_meta_write_slot(a.record(), b.record())),
+    }
+}
+
+/// Parse a BOOTMETA record (with embedded CRC) from INI-style text: the record of
+/// [`read_boot_meta_file`], `None` for an unusable or a refused file.
 #[must_use]
 pub fn parse_boot_meta_record(data: &[u8]) -> Option<BootMetaRecord> {
+    read_boot_meta_file(data).record()
+}
+
+/// The bytes above the `crc=` line when the CRC there holds over them.
+fn crc_checked_prefix(data: &[u8]) -> Option<&[u8]> {
     // Locate the `crc=` line. The CRC covers everything strictly before
     // the start of `crc=` (and the optional newline immediately above it
     // is included in the prefix — exactly what serialize writes).
@@ -1256,19 +1373,7 @@ pub fn parse_boot_meta_record(data: &[u8]) -> Option<BootMetaRecord> {
     let crc_field = &data[val_start..val_end];
     let stored_crc = parse_u32_hex_or_dec(crc_field);
 
-    let actual_crc = crc32(prefix);
-    if actual_crc != stored_crc {
-        return None;
-    }
-
-    // Now parse the prefix as a normal BootMeta + extract seq=
-    if !boot_meta_format_ok(prefix) {
-        return None;
-    }
-    let meta = parse_boot_meta(prefix);
-    let seq = parse_seq_line(prefix);
-
-    Some(BootMetaRecord { meta, seq })
+    (crc32(prefix) == stored_crc).then_some(prefix)
 }
 
 /// Serialize a BOOTMETA record (with embedded CRC line). Returns bytes written.
@@ -1343,12 +1448,14 @@ fn line_value<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
 /// know is skipped (a later minor adds keys); another `format` is a layout it cannot read.
 pub const BOOTMETA_FORMAT: u32 = 1;
 
-/// Is `data` a BOOTMETA of [`BOOTMETA_FORMAT`]? A file without the line is one (the images the
-/// build writes carry none). **Canary:** `update-canary-bootmeta-format` reads every format.
+/// Is `data` a BOOTMETA of [`BOOTMETA_FORMAT`], its `format=` line in canonical decimal (`01` is
+/// not `1`)? A file without the line is one only where `absent_ok`. **Canary:**
+/// `update-canary-bootmeta-format` reads every format.
 #[must_use]
-pub fn boot_meta_format_ok(data: &[u8]) -> bool {
-    let known = |v: &[u8]| !v.is_empty() && v.iter().all(u8::is_ascii_digit) && parse_u32_simple(v) == BOOTMETA_FORMAT;
-    cfg!(feature = "update-canary-bootmeta-format") || line_value(data, b"format=").map_or(true, known)
+pub fn boot_meta_format_ok(data: &[u8], absent_ok: bool) -> bool {
+    let canonical = |v: &[u8]| !v.is_empty() && v.len() <= 10 && v.iter().all(u8::is_ascii_digit) && (v[0] != b'0' || v.len() == 1);
+    let known = |v: &[u8]| canonical(v) && parse_u32_simple(v) == BOOTMETA_FORMAT;
+    cfg!(feature = "update-canary-bootmeta-format") || line_value(data, b"format=").map_or(absent_ok, known)
 }
 
 /// Parse a u32 from text that may be hex (`0x1234`) or decimal.
@@ -1514,6 +1621,8 @@ pub fn parse_boot_meta(data: &[u8]) -> BootMeta {
             meta.min_mod_key_epoch = parse_u32_simple(val);
         } else if let Some(name) = key.strip_prefix(b"azfloor.") {
             let _ = meta.raise_mod_floor(name, parse_u32_simple(val));
+        } else if cfg!(feature = "update-canary-bootmeta-unknown-key") && !matches!(key, b"format" | b"seq" | b"bad_slots") {
+            meta.boot_count = u32::MAX;
         } else if key == b"bad_slots" {
             // `parse_u32_simple` saturates at u32::MAX rather than rejecting,
             // so truncate to the low byte instead of `as u8` on a saturated

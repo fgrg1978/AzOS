@@ -14566,9 +14566,11 @@ host_job host_canary_row "keyset: genesis module canary" crypto-tests keyset-can
 host_job host_canary_row "keyset: record format canary" crypto-tests keyset-canary-format-ignored unknown_record_format_refused
 host_job host_canary_row "keyset: genesis held key canary" crypto-tests keyset-canary-genesis-raw genesis_uses_held_module_key
 host_job host_canary_row "keyset: enforced cut canary" ota-tests key-rotation,trust-canary-cut-keeps-set enforced_cut_leaves_no_key
-# BOOTMETA of another format is refused; the OTA header's proof slot: empty taken, malformed or
-# carrying a proof refused (ota-tests).
+# BOOTMETA of another format is refused and fails closed, an unknown key is skipped; the OTA
+# header's proof slot: empty taken, malformed or carrying a proof refused (ota-tests).
 host_job host_canary_row "ota: bootmeta format canary" ota-tests update-canary-bootmeta-format bootmeta_unknown_format_refused
+host_job host_canary_row "ota: bootmeta refused canary" ota-tests update-canary-meta-refused-open refused_bootmeta_fails_closed
+host_job host_canary_row "ota: bootmeta unknown key canary" ota-tests update-canary-bootmeta-unknown-key bootmeta_unknown_key_skipped
 host_job host_canary_row "ota: header malformed canary" ota-tests update-canary-header-malformed ota_header_malformed_proof_refused
 host_job host_canary_row "ota: header proof canary" ota-tests update-canary-proof-accepted ota_header_with_proof_refused
 host_job host_canary_row "ota: module floor canary" ota-tests update-canary-mod-floor a_module_floor_only_rises
@@ -24967,7 +24969,7 @@ CPU 5 lacks hwcap bits"
         # Three short boots of one volume: start its boot count at 0 (the
         # Makefile's BOOTMETA), so none of them is the fourth unconfirmed boot
         # that enters SAFE MODE whatever booted the base image before.
-        printf "active_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" >"$dir/BOOTMETA"
+        printf "format=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" >"$dir/BOOTMETA"
         mdel -i "$img" ::BOOTMETA.A ::BOOTMETA.B >/dev/null 2>&1 || true
         if ! mcopy -o -i "$img" "$dir/BOOTMETA" ::BOOTMETA 2>/dev/null \
            || ! python3 tools/sign/device_provision.py "$img" >/dev/null \

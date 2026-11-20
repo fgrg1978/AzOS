@@ -479,6 +479,7 @@ mod tests {
             min_mod_key_epoch: 4,
             mod_floors: [crate::pure::ModFloor::FREE; crate::pure::MOD_FLOORS_MAX],
             bad_slots:    1 << SLOT_R,
+            refused: false,
         };
 
         let mut buf = [0u8; 512];
@@ -606,6 +607,7 @@ mod tests {
                 sec_epoch_a: 8, sec_epoch_b: 9, min_sec_epoch: 8, min_key_epoch: 0, min_key_seq: 0, min_mod_key_epoch: 0,
                 mod_floors: [crate::pure::ModFloor::FREE; crate::pure::MOD_FLOORS_MAX],
                 bad_slots: 1 << SLOT_B,
+                refused: false,
             },
             seq: 42,
         };
@@ -694,8 +696,8 @@ mod tests {
         v
     }
 
-    /// The record and the plain file open with `format=1`; a record of another format is refused,
-    /// its CRC good though it is, and a file without the line reads as format 1.
+    /// The record and the plain file open with `format=1`; a record of another format, or of a
+    /// `format=` not in canonical decimal, or without the line, is refused, its CRC good though it is.
     /// **Canary:** `update-canary-bootmeta-format`.
     #[test]
     fn bootmeta_unknown_format_refused() {
@@ -708,28 +710,50 @@ mod tests {
         assert!(plain[..m].starts_with(b"format=1\n"));
         let body = &text[..text.find("crc=").unwrap()];
         assert_eq!(parse_boot_meta_record(&sealed(body)), Some(rec));
-        for later in ["format=2\n", "format=0\n", "format=1x\n"] {
+        for later in ["format=2\n", "format=0\n", "format=1x\n", "format=01\n", "format=\n", ""] {
             let other = body.replacen("format=1\n", later, 1);
-            assert_eq!(parse_boot_meta_record(&sealed(&other)), None, "{later}");
-            assert!(!boot_meta_format_ok(other.as_bytes()));
+            assert_eq!(read_boot_meta_file(&sealed(&other)), MetaFile::Refused, "{later:?}");
+            assert!(!boot_meta_format_ok(other.as_bytes(), false));
         }
-        let unversioned = body.replacen("format=1\n", "", 1);
-        assert_eq!(parse_boot_meta_record(&sealed(&unversioned)), Some(rec));
+    }
+
+    /// A refused file fails closed: whatever the other file holds, the state is refused, nothing is
+    /// written over either, and the state's floors are the highest, so no slot, update or key record
+    /// clears them. A torn file is not refused: the next write replaces it.
+    /// **Canary:** `update-canary-meta-refused-open`.
+    #[test]
+    fn refused_bootmeta_fails_closed() {
+        let good = MetaFile::Record(record(5, SLOT_A, SLOT_A, 0));
+        let (buf, n) = serialize(&record(9, SLOT_B, SLOT_B, 0));
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        let newer = read_boot_meta_file(&sealed(&text[..text.find("crc=").unwrap()].replacen("format=1\n", "format=2\n", 1)));
+        assert_eq!(newer, MetaFile::Refused);
+        for (a, b) in [(newer, good), (good, newer), (newer, MetaFile::Unusable)] {
+            assert_eq!(ota_boot_meta_state(a, b), MetaState::Refused);
+            assert_eq!(ota_meta_write_target(a, b), None, "a refused file is never overwritten");
+        }
+        assert_eq!(ota_meta_write_target(MetaFile::Unusable, good), Some(SLOT_A), "a torn file is replaced");
+        let closed = BootMeta::refused();
+        assert!(closed.refused && closed.min_fw_version == u32::MAX && closed.min_sec_epoch == u32::MAX);
+        assert_eq!((closed.min_key_epoch, closed.min_key_seq, closed.min_mod_key_epoch), (u32::MAX, u32::MAX, u32::MAX));
+        assert_eq!(closed.mod_floor(b"INADRV"), Some(u32::MAX));
+        assert!(!ota_check_rollback_pure(u32::MAX - 1, closed.min_fw_version));
     }
 
     /// A key this build does not know is skipped: a later minor's record reads as the fields it has.
+    /// **Canary:** `update-canary-bootmeta-unknown-key`.
     #[test]
     fn bootmeta_unknown_key_skipped() {
         let rec = record(9, SLOT_A, SLOT_A, 2);
         let (buf, n) = serialize(&rec);
         let text = core::str::from_utf8(&buf[..n]).unwrap();
-        let body = text[..text.find("crc=").unwrap()].replacen("seq=9\n", "seq=9\nlater_key=7\n", 1);
+        let body = format!("{}later_key=7\n", &text[..text.find("crc=").unwrap()]);
         assert_eq!(parse_boot_meta_record(&sealed(&body)), Some(rec));
     }
 
-    /// Every field at its longest and every module floor taken still fit the record buffer.
+    /// The longest record is the length the buffer's const assert is taken over, and round-trips.
     #[test]
-    fn largest_bootmeta_record_fits() {
+    fn bootmeta_worst_length_holds() {
         let mut meta = BootMeta {
             active_slot: SLOT_R, last_good: SLOT_R, boot_count: u32::MAX,
             fw_version_a: u32::MAX, fw_version_b: u32::MAX, fw_version_r: u32::MAX,
@@ -748,6 +772,7 @@ mod tests {
         let rec = BootMetaRecord { meta, seq: u32::MAX };
         let mut buf = [0u8; META_RECORD_MAX_BYTES];
         let n = serialize_boot_meta_record(&rec, &mut buf);
+        assert_eq!(n, META_RECORD_WORST_LEN);
         assert_eq!(parse_boot_meta_record(&buf[..n]), Some(rec));
     }
 

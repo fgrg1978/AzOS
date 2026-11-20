@@ -63,6 +63,10 @@ update-canary-bootmeta-format = []
 update-canary-header-malformed = []
 # Validates an OTA header that says a proof follows (`pure::ota_validate_header`).
 update-canary-proof-accepted = []
+# Reads a refused BOOTMETA file as a torn one (`pure::ota_boot_meta_state`).
+update-canary-meta-refused-open = []
+# Corrupts the parsed record on a key the build does not know (`pure::parse_boot_meta`).
+update-canary-bootmeta-unknown-key = []
 # Takes every byte of the stream for the image (the trailing signature file is
 # written and checksummed with it).
 update-canary-split-stream = []

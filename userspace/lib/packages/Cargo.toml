@@ -56,6 +56,8 @@ update-canary-sidecar-verify = []
 update-canary-bootmeta-format = []
 update-canary-header-malformed = []
 update-canary-proof-accepted = []
+update-canary-meta-refused-open = []
+update-canary-bootmeta-unknown-key = []
 
 # Standalone, like the userspace images (see Cargo.toml's exclude list).
 [workspace]

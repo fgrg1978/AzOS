@@ -98,9 +98,12 @@ fn fs_write_plain_boot_meta(meta: &BootMeta) {
 /// in the *other* file remains valid.
 pub fn ota_write_boot_meta(meta: &BootMeta) {
     let (rec_a, rec_b) = ota_read_boot_meta_records();
-    let current_best = ota_pick_boot_meta_record(rec_a, rec_b);
+    let Some(target_slot) = ota_meta_write_target(rec_a, rec_b).filter(|_| !meta.refused) else {
+        azos_records::kerr!("[OTA] BOOTMETA is refused: not written");
+        return;
+    };
+    let current_best = ota_pick_boot_meta_record(rec_a.record(), rec_b.record());
     let next_seq = ota_next_seq(current_best);
-    let target_slot = ota_pick_meta_write_slot(rec_a, rec_b);
     let target_path = if target_slot == SLOT_A {
         OTA_META_PATH_A
     } else {
@@ -422,7 +425,7 @@ pub struct BootValidation {
 /// a twin, `/fat/BOOTCNT.BIN`, cleared at the end of late init instead.
 pub fn ota_boot_validate() -> BootValidation {
     let (rec_a, rec_b) = ota_read_boot_meta_records();
-    let fresh = rec_a.is_none() && rec_b.is_none();
+    let fresh = rec_a == MetaFile::Unusable && rec_b == MetaFile::Unusable;
     let mut meta = ota_read_boot_meta();
     let prior_unconfirmed = meta.boot_count;
     let max_attempts = CFG_OTA_MAX_BOOT_ATTEMPTS.load(Ordering::Relaxed);
