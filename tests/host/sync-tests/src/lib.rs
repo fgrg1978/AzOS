@@ -39,7 +39,7 @@ pub(crate) struct HeldTableGuard {
     // The preemption slots are as global as the table: a test that takes a
     // lock on hart 0 moves the same depth a `tests::guard()` test asserts on.
     #[allow(dead_code)]
-    preempt: std::sync::MutexGuard<'static, ()>,
+    preempt: tests::Serial,
 }
 
 #[cfg(test)]
@@ -56,6 +56,8 @@ pub(crate) fn held_table_lock() -> HeldTableGuard {
     let table = L.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
     HeldTableGuard { table, preempt }
 }
+
+pub mod watchdog;
 
 #[path = "../../../../crates/core/sync/src/preempt_core.rs"]
 pub mod preempt_core;
@@ -1089,8 +1091,11 @@ mod tests {
         L.get_or_init(|| Mutex::new(()))
     }
 
+    /// The serialising lock, and the watchdog armed while it is held.
+    pub(crate) type Serial = (crate::watchdog::Armed, MutexGuard<'static, ()>);
+
     /// Serialise, and start from a known slot state on hart 0 with SIE set.
-    pub(crate) fn guard() -> MutexGuard<'static, ()> {
+    pub(crate) fn guard() -> Serial {
         // Ignore poisoning: a failing test leaves the lock poisoned, and the
         // remaining tests should still run (and reset state themselves)
         // rather than all reporting the first failure.
@@ -1105,7 +1110,7 @@ mod tests {
         preempt::force_zero_depth();
         CALLS.store(0, Ordering::Relaxed);
         NEED_AT_CALL.store(false, Ordering::Relaxed);
-        g
+        (crate::watchdog::arm(), g)
     }
 
     /// How many times the registered resched callback fired.
