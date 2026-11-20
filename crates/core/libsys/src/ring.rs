@@ -404,7 +404,8 @@ impl Ring {
             core::ptr::write_volatile((e + 4) as *mut u32, p[0]);
             core::ptr::write_volatile((e + 8) as *mut u32, p[1]);
             core::ptr::write_volatile((e + 12) as *mut u32, p[2]);
-            core::ptr::write_volatile((e + 16) as *mut u32, addr_reg); // addr (low), reg (high)
+            // addr (low), reg (high), and `param3`, which no opcode reads, zero.
+            core::ptr::write_volatile((e + 16) as *mut u64, addr_reg as u64);
             core::ptr::write_volatile((e + 24) as *mut u64, tag);
         }
         sq_tail.store(tail.wrapping_add(1), Ordering::Release);

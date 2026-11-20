@@ -13607,6 +13607,7 @@ host_job host_canary_row "io_ring: accept CQE carries no handle canary" ipc-test
 # An entry names only the flag bits and the fields its opcode reads.
 host_job host_canary_row "io_ring: unknown SQE flag canary" ipc-tests ioring-sqe-flags-unchecked-canary an_entry_with_an_unknown_flag_bit_is_refused_unread
 host_job host_canary_row "io_ring: unread SQE field canary" ipc-tests ioring-sqe-params-unchecked-canary an_entry_with_a_field_its_opcode_does_not_read_is_refused
+host_job host_canary_row "io_ring: SQE param3 unchecked canary" ipc-tests ioring-sqe-params-unchecked-canary param3_is_refused_unread
 host_job host_canary_row "port: stop source open canary" syscall-tests stop-source-open-canary a_typed_bind_refuses_in_its_documented_order
 # A handle word past 32 bits names no handle (the port wait, a bind's source).
 host_job host_canary_row "handles: a word past 32 bits canary" syscall-tests handle-word-truncates-canary a_handle_word_past_32_bits_names_no_handle

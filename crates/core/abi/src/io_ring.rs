@@ -182,8 +182,11 @@ pub const SQE_P2: u8 = 1 << 2;
 pub const SQE_ADDR: u8 = 1 << 3;
 /// [`sqe_fields`] bit: the entry reads `reg`.
 pub const SQE_REG: u8 = 1 << 4;
+/// [`sqe_fields`] bit: the entry reads `param3`, the word at bytes 20..24 of
+/// the entry. No opcode of this ABI reads it, so it is zero in every entry.
+pub const SQE_P3: u8 = 1 << 5;
 /// Every field [`sqe_fields`] can name.
-pub const SQE_FIELDS_ALL: u8 = SQE_P0 | SQE_P1 | SQE_P2 | SQE_ADDR | SQE_REG;
+pub const SQE_FIELDS_ALL: u8 = SQE_P0 | SQE_P1 | SQE_P2 | SQE_ADDR | SQE_REG | SQE_P3;
 
 /// The parameter fields opcode `op` reads, `fixed` its [`SQE_F_FIXED`] bit.
 /// A field outside the set must be zero, or the entry is refused with
@@ -200,7 +203,7 @@ pub const fn sqe_fields(op: u16, fixed: bool) -> u8 {
         OP_BUF_UNREGISTER => SQE_REG,
         OP_TIMER => SQE_P0 | SQE_P1,
         OP_FSYNC | OP_NET_ACCEPT => SQE_P0,
-        OP_BLOCK_READ | OP_BLOCK_WRITE => SQE_FIELDS_ALL,
+        OP_BLOCK_READ | OP_BLOCK_WRITE => window | SQE_ADDR | SQE_REG,
         _ => SQE_FIELDS_ALL,
     }
 }

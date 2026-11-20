@@ -156,7 +156,7 @@ fn create(pt: usize) -> (u64, usize, *mut IoRing) {
 }
 
 fn sqe(opcode: u16, param0: u32, param1: u32, param2: u32) -> SqEntry {
-    SqEntry { opcode, flags: 0, param0, param1, param2, addr: 0, reg: 0, user_data: 0x5eed }
+    SqEntry { opcode, flags: 0, param0, param1, param2, addr: 0, reg: 0, param3: 0, user_data: 0x5eed }
 }
 
 /// Queue `e`, submit through the syscall, and consume the completion. Answers
@@ -1814,7 +1814,7 @@ mod queued_blocks {
         let (s, pt) = ring3();
         let (cap, _va, ring) = create(pt);
         grant_dev(s.tid, azos_devif::key::BLOCK, 1, CapPerms::RW);
-        let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: 1, param1: off, param2: len, addr: sector, reg: 0, user_data: ud };
+        let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: 1, param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud };
         unsafe {
             let tail = (*ring).sq_tail.load(Ordering::Acquire);
             (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = entry(OP_BLOCK_READ, 0, 1024, 8, 1);
@@ -1861,7 +1861,7 @@ mod queued_blocks {
         let (s, pt) = ring3();
         let (cap, _va, ring) = create(pt);
         grant_dev(s.tid, azos_devif::key::BLOCK, 1, CapPerms::RW);
-        let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: 1, param1: off, param2: len, addr: sector, reg: 0, user_data: ud };
+        let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: 1, param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud };
         unsafe {
             (&mut (*ring).data_buf)[..512].fill(0x77);
             let tail = (*ring).sq_tail.load(Ordering::Acquire);

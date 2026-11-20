@@ -212,6 +212,9 @@ pub struct SqEntry {
     /// High half of a block entry's first sector, or a registered buffer's
     /// slot.
     pub reg: u16,
+    /// Read by no opcode yet (`azos_abi::io_ring::SQE_P3`): zero, or the entry
+    /// is refused.
+    pub param3: u32,
     /// Opaque tag for correlation.
     pub user_data: u64,
 }
@@ -263,6 +266,7 @@ pub const CQE_F_HANDLE: u32 = 1 << 3;
 // `SYS_RING_SETUP` returns. These pin the offsets it relies on.
 const _: () = {
     assert!(core::mem::size_of::<SqEntry>() == 32);
+    assert!(core::mem::offset_of!(SqEntry, param3) == 20 && core::mem::offset_of!(SqEntry, user_data) == 24);
     assert!(core::mem::size_of::<CqEntry>() == 16);
     assert!(core::mem::offset_of!(IoRing, header) == azos_abi::io_ring::HEADER);
     assert!(core::mem::offset_of!(IoRing, sq_head) == azos_abi::io_ring::SQ_HEAD);
@@ -2564,13 +2568,13 @@ fn dispatch_entry(
 /// read: no flag bit outside `SQE_F_KNOWN`, a registered buffer
 /// ([`SQE_F_FIXED`]) only on an opcode that moves bytes, and zero in every
 /// field the opcode does not read (`azos_abi::io_ring::sqe_fields`), so a
-/// later version can give each of them a meaning. A table read and five
+/// later version can give each of them a meaning. A table read and six
 /// compares on the path every entry takes. Canaries
 /// `ioring-sqe-flags-unchecked-canary` (any flag bit passes) and
 /// `ioring-sqe-params-unchecked-canary` (any field passes).
 #[inline(always)]
 fn sqe_shape_ok(sqe: &SqEntry) -> bool {
-    use azos_abi::io_ring::{sqe_fields, SQE_ADDR, SQE_F_KNOWN, SQE_P0, SQE_P1, SQE_P2, SQE_REG};
+    use azos_abi::io_ring::{sqe_fields, SQE_ADDR, SQE_F_KNOWN, SQE_P0, SQE_P1, SQE_P2, SQE_P3, SQE_REG};
     let fixed = sqe.flags & SQE_F_FIXED != 0;
     if fixed && !takes_fixed(sqe.opcode) {
         return false;
@@ -2582,7 +2586,8 @@ fn sqe_shape_ok(sqe: &SqEntry) -> bool {
         | if sqe.param1 != 0 { SQE_P1 } else { 0 }
         | if sqe.param2 != 0 { SQE_P2 } else { 0 }
         | if sqe.addr != 0 { SQE_ADDR } else { 0 }
-        | if sqe.reg != 0 { SQE_REG } else { 0 };
+        | if sqe.reg != 0 { SQE_REG } else { 0 }
+        | if sqe.param3 != 0 { SQE_P3 } else { 0 };
     set & !sqe_fields(sqe.opcode, fixed) == 0 || cfg!(feature = "ioring-sqe-params-unchecked-canary")
 }
 
@@ -3929,6 +3934,7 @@ mod tests {
             param2: 0,
             addr: 0,
             reg: 0,
+            param3: 0,
             user_data: 0,
         };
         assert_eq!(IO_ERR_INVALID_OP, azos_abi::error::Status::Unsupported.to_syscall_ret() as i32, "an unknown opcode is Unsupported");
@@ -3961,6 +3967,7 @@ mod tests {
             param2: 1,
             addr: 0,
             reg: 0,
+            param3: 0,
             user_data: 0xABCD_1234,
         };
         (*ring).sq_tail.store(1, Ordering::Release);
@@ -4016,7 +4023,7 @@ mod tests {
     }
 
     fn sqe(opcode: u16, param0: u32, param1: u32, param2: u32, addr: u16, reg: u16) -> SqEntry {
-        SqEntry { opcode, flags: 0, param0, param1, param2, addr, reg, user_data: 0 }
+        SqEntry { opcode, flags: 0, param0, param1, param2, addr, reg, param3: 0, user_data: 0 }
     }
 
     /// [`sqe`] with each field the opcode does not read left zero.
@@ -5074,6 +5081,28 @@ mod tests {
         }
         assert_eq!(run(sqe(OP_NOP, 0, 0, 0, 0, 0)), (IO_OK, 0));
         assert_ne!(run(sqe(OP_NET_SEND, 5, 0, 4, 0, 0)).0, IO_ERR_INVALID_PARAM, "a send reads what it was given");
+    }
+
+    /// **No opcode reads `param3`**: an entry of any named opcode with it set
+    /// is refused `Invalid` unread, the block entries (which read every other
+    /// field) included. Canary `ioring-sqe-params-unchecked-canary`: they run.
+    #[test]
+    fn param3_is_refused_unread() {
+        use azos_abi::io_ring::{sqe_fields, SQE_P3};
+        let (_g, id, phys) = setup_unpriv();
+        // SAFETY: as above.
+        let run = |e| unsafe { done(submit_one_cqe(id, phys, e)) };
+        let named = [
+            OP_NOP, OP_NET_SEND, OP_NET_RECV, OP_BUF_REGISTER, OP_BUF_UNREGISTER, OP_FILE_READ, OP_FILE_WRITE, OP_CALL,
+            OP_TIMER, OP_NOTIFY_WAIT, OP_SQPOLL_START, OP_FSYNC, OP_BLOCK_READ, OP_BLOCK_WRITE, OP_NET_CONNECT,
+            OP_NET_ACCEPT,
+        ];
+        for op in named {
+            assert_eq!(sqe_fields(op, false) & SQE_P3, 0, "opcode {op} reads param3");
+            assert_eq!(sqe_fields(op, true) & SQE_P3, 0, "fixed opcode {op} reads param3");
+            assert_eq!(run(SqEntry { param3: 1, ..sqe(op, 0, 0, 0, 0, 0) }), (IO_ERR_INVALID_PARAM, CQE_F_REFUSED), "opcode {op}");
+        }
+        assert_eq!(run(sqe(OP_NOP, 0, 0, 0, 0, 0)), (IO_OK, 0));
     }
 
     /// **A block entry needs the partition's endpoint with the op class, whole
@@ -6203,7 +6232,7 @@ mod tests {
     /// A block entry: `badge` 1, `len` bytes at the data-buffer offset `off`,
     /// partition-relative sector `sector`.
     fn blk(op: u16, off: u32, len: u32, sector: u16, flags: u16, ud: u64) -> SqEntry {
-        SqEntry { opcode: op, flags, param0: 1, param1: off, param2: len, addr: sector, reg: 0, user_data: ud }
+        SqEntry { opcode: op, flags, param0: 1, param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud }
     }
 
     /// A ring of a kernel owner (no capability stands in the way), with the

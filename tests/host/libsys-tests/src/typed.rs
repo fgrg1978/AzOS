@@ -1004,6 +1004,19 @@ mod rings_ports_calls {
         let _ = r.cap();
     }
 
+    /// **A builder writes every byte of its entry**: `param3` (bytes 20..24),
+    /// which no opcode reads and the kernel refuses non-zero, is zero over a
+    /// slot ring 3 left dirty. Canary (by hand): store `addr_reg` as a `u32`.
+    #[test]
+    fn a_builder_zeroes_param3() {
+        let mut p = page(IO_RING_VERSION);
+        p.0[SQ_ENTRIES..SQ_ENTRIES + 32].fill(0xFF);
+        let r = ring_over(&mut p);
+        assert!(r.nop(9));
+        assert_eq!(entry(&p, 0), (OP_NOP, 0, 0, 0, 0, 0, 0, 9));
+        assert_eq!(p.0[SQ_ENTRIES + 20..SQ_ENTRIES + 24], [0; 4]);
+    }
+
     /// A call entry names the endpoint in `param0`, the window and the word
     /// count in `param1`/`param2`, and puts the request words in the window,
     /// where `reply` reads the answer back. **Canary:** swap the count and
