@@ -1,43 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The PMUv3 counters behind [`azos_arch_api::Pmu`], Kconfig `A64_PMU`.
+//! PMUv3 counters behind [`azos_arch_api::Pmu`] (Kconfig `A64_PMU`).
 //!
-//! Cycles are `PMCCNTR_EL0`; instructions are event counter 0 counting
-//! INST_RETIRED (0x08); [`Pmu::event`](azos_arch_api::Pmu::event) uses event
-//! counter 1. Their users: `azos_wcet::read_cycles` (every WCET and
-//! jitter figure, `crates/lib/bench`, the `ifconfig` receive cost), the
-//! lock hold times of lockdep, the tracer's cycle timestamps
-//! (`KTRACE_TS_CYCLES`) and, in ring 3, vsbench's cycle lanes (Kconfig
-//! `PMU_USER`: `PMUSERENR_EL0` with CR and ER, never EN, so ring 3 can read
-//! the counters but not write any PMU register).
+//! Cycles are `PMCCNTR_EL0`; instructions are event counter 0
+//! (`INST_RETIRED`, 0x08); [`Pmu::event`](azos_arch_api::Pmu::event) uses
+//! counter 1. `PMUSERENR_EL0` may grant CR and ER, never EN: ring 3 can
+//! read, not retarget. No PMUv3 (`ID_AA64DFR0_EL1.PMUVer`) is UNDEFINED on
+//! any PMU access, so nothing runs unless [`select`] kept it. A counter
+//! that does not move after enable is dropped by [`verify`] and reads 0.
 //!
-//! The probe is `ID_AA64DFR0_EL1.PMUVer`
-//! ([`crate::cpu::features::IdRegs::pmuv3`]); a core without PMUv3 takes an
-//! UNDEFINED exception on any PMCR_EL0 or PMCCNTR_EL0 access, so nothing here
-//! runs unless [`select`] kept the extension. A counter that does not move
-//! once enabled (a hypervisor that ignores the enable) is dropped by
-//! [`verify`] and reads 0.
+//! Counters are per PE, count at EL0 and EL1 (`PMCCFILTR_EL0` = 0), every
+//! cycle (`PMCR_EL0.D` clear), and not in WFI. Event counters are 32 bits,
+//! 64 with `PMCR_EL0.LP` (PMUVer ≥ 6).
 //!
-//! Every PE has its own counters: the boot CPU enables its own from
-//! `cpu_features`, each secondary from `secondary_irq_init`
-//! ([`start_this_cpu`], idempotent). They count at EL0 and EL1
-//! (PMCCFILTR_EL0 = 0), every cycle (PMCR_EL0.D clear), and, as on most
-//! cores, not while the PE sleeps in WFI. The event counters are 32 bits
-//! wide, 64 with PMCR_EL0.LP (PMUVer 6 and later).
-//!
-//! Overflow sampling (the profiler, Kconfig `PROFILER_PMU`) uses the last
-//! event counter (`api::a64_sample_counter`: `N - 1` when `N >= 3`), counting
-//! CPU_CYCLES from `api::sample_init`; its `PMINTENSET_EL1` bit raises the
-//! PMU's PPI on the wrap, `PMOVSSET_EL0` says which counter wrapped and
-//! `PMOVSCLR_EL0` drops the (level) line. The PPI is the DTB `pmu` node's
-//! ([`set_irq`]); without one (a board whose PMU interrupt is not a GIC PPI,
-//! the Raspberry Pi 3's local interrupt controller) nothing is armed. The
-//! counter is reached through `PMSELR_EL0` (its number is not an immediate),
-//! from EL1 with interrupts masked: ring 3's `PMUSERENR_EL0.ER` lets it write
-//! `PMSELR_EL0`, but it never runs in between.
+//! Overflow sampling (`PROFILER_PMU`) uses the last event counter
+//! (`N - 1` when `N >= 3`), `CPU_CYCLES` from `sample_init`. `PMINTENSET_EL1`
+//! raises the PMU PPI; `PMOVSCLR_EL0` drops the level line. No PPI (the Pi
+//! 3's local controller) means nothing is armed. The counter is indirect
+//! through `PMSELR_EL0`, written at EL1 with interrupts masked: `ER` lets
+//! ring 3 write `PMSELR_EL0`, and it must not run in between.
 
 use azos_arch_api::isa::{aarch64 as policy, ExtPolicy};
-// The cross-ISA helpers, under the ISA's own module (`azos_arch::pmu`).
 pub use azos_arch_api::pmu::{advanced, delta, mask, rate_per_us, PmuCaps, Source};
 use azos_arch_api::pmu as api;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -399,9 +382,6 @@ impl azos_arch_api::Pmu for crate::api_impl::Aarch64 {
 mod tests {
     use super::*;
 
-    /// `select` keeps the extension only when the probe found it (under the
-    /// default `probe` policy these tests build with), and a host build has
-    /// no counter to read: the capabilities say none.
     #[test]
     fn select_follows_the_probe_under_probe_policy() {
         if !matches!(policy::PMU, ExtPolicy::Probe) {

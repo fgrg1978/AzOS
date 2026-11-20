@@ -1,46 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The roots the PEs translate through, for the page-table free check
-//! (`Mmu::root_holders`). Invalidation needs none of it here (TLBI ...IS
-//! broadcasts); the free does: a PE that still names a root walks frames the
-//! allocator is about to reissue.
-//!
-//! Each PE stores its `TTBR0_EL1` base in [`AZOS_HART_TTBR0`] BEFORE it writes
-//! the register, fenced, the order riscv64 keeps for `satp` and x86_64 for
-//! CR3:
+//! Published `TTBR0_EL1` bases for the page-table free check
+//! (`Mmu::root_holders`). A PE that still names a root walks frames the
+//! allocator is about to reissue. Each PE stores its base in
+//! [`AZOS_HART_TTBR0`] before the register write, fenced:
 //!
 //! ```text
 //!   freer:    stores that moved every user off the table;  fence;  load AZOS_HART_TTBR0[h]
 //!   switcher: store AZOS_HART_TTBR0[h];  fence;  msr TTBR0_EL1;  walk
 //! ```
 //!
-//! so a PE is never on a root it has not published. The writers are
-//! [`publish`] (the Rust installs: `Mmu::switch_pt`, the exit path's
-//! `install_ttbr0_flush_local`) and, by symbol name, `context_switch.S` and
-//! `trap_entry.S`'s exec and native-return installs.
+//! so a PE is never on a root it has not published. Writers: [`publish`],
+//! and by symbol `context_switch.S` and `trap_entry.S`.
 
 use core::sync::atomic::{fence, AtomicUsize, Ordering};
 
-/// Length of [`AZOS_HART_TTBR0`]: the CPU ceiling, Kconfig `NR_CPUS`. The
-/// assembly takes it as `{tlb_max_harts}` and skips the publication for a PE
-/// at or above it.
+/// Length of [`AZOS_HART_TTBR0`]: Kconfig `NR_CPUS`. Assembly takes it as
+/// `{tlb_max_harts}` and skips a PE at or above it.
 pub const TLB_MAX_HARTS: usize = azos_arch_api::tlb_gen::HARTS;
-// `mask_of` answers a `usize` bit mask, one bit per PE.
+// `mask_of` returns a `usize` bit mask, one bit per PE.
 const _: () = assert!(TLB_MAX_HARTS <= usize::BITS as usize);
 
-/// `TTBR0_EL1`'s table base (BADDR, bits 47:1): the ASID in 63:48 and the CnP
-/// bit are not part of a root's identity.
+/// `TTBR0_EL1` BADDR (bits 47:1). ASID (63:48) and CnP are not identity.
 pub const BADDR_MASK: usize = 0x0000_ffff_ffff_fffe;
 
-/// The `TTBR0_EL1` base each PE has installed, or is about to install. Written
-/// by the owning PE only; read by any PE in [`holders`]. Zero means "never
-/// published" and matches no root.
+/// Base each PE has installed or is about to. Owning PE writes; [`holders`]
+/// reads. Zero means never published and matches no root.
 #[no_mangle]
 pub static AZOS_HART_TTBR0: [AtomicUsize; TLB_MAX_HARTS] =
     [const { AtomicUsize::new(0) }; TLB_MAX_HARTS];
 
-/// PEs among the first `harts` whose published base is `root_phys`, as a bit
-/// mask. Pure: `published(h)` is what PE `h` published.
+/// PEs among the first `harts` whose published base is `root_phys`, as a
+/// bit mask. `published(h)` is what PE `h` published.
 pub fn mask_of(published: impl Fn(usize) -> usize, harts: usize, root_phys: usize) -> usize {
     let want = root_phys & BADDR_MASK;
     if want == 0 {
@@ -58,8 +49,8 @@ pub fn mask_of(published: impl Fn(usize) -> usize, harts: usize, root_phys: usiz
     mask
 }
 
-/// PEs, this one included, whose published base names the table at
-/// `root_phys`. What a page-table free checks first (0 = nobody can walk it).
+/// PEs, this one included, whose published base names `root_phys`.
+/// A page-table free checks this first (0 = nobody can walk it).
 pub fn holders(root_phys: usize) -> usize {
     // The caller's stores that moved every user off the table, before the
     // loads of the published roots.
@@ -83,8 +74,8 @@ pub fn canary_holders_self() {
     CANARY_HOLDERS_SELF.store(true, Ordering::Relaxed);
 }
 
-/// Publish `word` (a `TTBR0_EL1` value; ASID and CnP are dropped) as `hart`'s
-/// root. Called before the register write.
+/// Publish `word` (`TTBR0_EL1`; ASID and CnP dropped) as `hart`'s root,
+/// before the register write.
 #[inline(always)]
 pub fn publish(hart: usize, word: usize) {
     if hart < TLB_MAX_HARTS {

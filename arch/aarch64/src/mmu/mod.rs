@@ -1,53 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! VMSAv8-64 Stage-1 page-table entry encoding — level-aware, matching the
-//! cross-ISA surface `azos_arch_api::Mmu` declares (page-table
-//! abstraction, B2).
+//! VMSAv8-64 stage-1 descriptors for `azos_arch_api::Mmu`.
 //!
-//! The PTE format documented here is for a **3-level translation** whose
-//! granule is a build-time choice ([`GRANULE`]; Kconfig `AARCH64_PAGE_4K` /
-//! `_16K` / `_64K`). The default is the 4 KB granule (TG=0b00, T0SZ=25 →
-//! 39-bit input range — the config `arch-aarch64::mmu::setup` programs at
-//! boot, and the same input range as the RISC-V Sv39 this crate ports
-//! alongside). Walk starts at L1: `L1 → L2 → L3`, three levels, 512 entries
-//! each — this file's own earlier version said "4-level" here, which was
-//! never true of what `mmu/setup.rs` boots; corrected alongside this module's
-//! level-aware rewrite.
+//! Three levels, granule from [`GRANULE`] (Kconfig `AARCH64_PAGE_*`). The
+//! default is 4 KiB, `T0SZ=25`, a 39-bit input range. Descriptor bits match
+//! across granules; [`Granule`] carries the index width and input range.
+//! Output addresses are granule-aligned, so the 4 KiB output mask reads
+//! them back (LPA `[15:12]` is never set).
 //!
-//! The descriptor encoding is identical at the bit level for 16 KB and 64 KB
-//! granules — only the index widths, the table size and the input range
-//! differ, and [`Granule`] carries those. Output addresses this crate writes
-//! are always granule-aligned, so the 4 KB output-address mask reads them
-//! back unchanged (bits below the granule, and the LPA high-address fields at
-//! `[15:12]`, are never set).
+//! Trait level `0` is the leaf (ARM L3) and `LEVELS - 1` is the root
+//! (ARM L1). Bits `[1:0]` change meaning with the level: `0b11` is a table
+//! at L1/L2 and a page at L3; `0b01` is a block at L1/L2 and reserved at
+//! L3. Leafness needs the level.
 //!
-//! # Trait level numbering
-//!
-//! `azos_arch_api::Mmu` numbers levels so `0` is the leaf level and
-//! `LEVELS - 1` is the root, matching how `crates/core/mm` already walked Sv39.
-//! On aarch64: trait level `0` = ARM `L3`, level `1` = ARM `L2`, level `2`
-//! = ARM `L1` (the root). Every function below that takes a `level` takes
-//! the TRAIT number.
-//!
-//! # Leaf vs. table: why `level` cannot be dropped
-//!
-//! Bits `[1:0]` mean different things depending on where in the tree a
-//! word is read: `0b11` is a TABLE descriptor at L1/L2 (trait level 1, 2)
-//! but a PAGE descriptor (a leaf) at L3 (trait level 0); `0b01` is a BLOCK
-//! descriptor (a leaf) at L1/L2 and reserved/invalid at L3. A same-named
-//! `is_leaf(word)` with no level parameter — the shape RISC-V Sv39 gets
-//! away with, since leafness there depends only on R/W/X bits — would be
-//! dishonest here.
-//!
-//! # Software bits
-//!
-//! Arm ARM §D8.3 reserves 4 bits at `[58:55]` for software use in a stage-1
-//! descriptor; the hardware never reads them. This crate uses two:
-//! `SW_COW` (bit 55, mm's fork-sharing marker — the same role RISC-V's RSW
-//! bit 8 plays) and `SW_DIRTY` (bit 56, a software-tracked write marker;
-//! aarch64 stage-1 has no hardware dirty-bit management wired up in this
-//! tree, so "dirty" here is purely mm's bookkeeping, round-tripped through
-//! [`perms_of`]/[`make_leaf`] the same way RISC-V's architectural D bit is).
+//! Arm ARM §D8.3 leaves `[58:55]` for software. `SW_COW` (bit 55) is mm's
+//! fork marker; `SW_DIRTY` (bit 56) is a software dirty bit. Stage-1 here
+//! has no hardware dirty management.
 
 use azos_arch_api::{MemType, PagePerms, MmuError};
 
@@ -352,7 +320,7 @@ pub const fn vpn(va: usize, level: usize) -> usize {
 }
 const _: () = assert!(vpn(0x7F_FFFF_F000, 2) == GRANULE.vpn(0x7F_FFFF_F000, 2));
 
-// ── Raw bit layout (Arm ARM §D8.3) ──────────────────────────────────────
+// Raw bit layout: Arm ARM §D8.3.
 
 #[path = "pte_fmt.rs"]
 pub mod pte_fmt;
@@ -360,26 +328,9 @@ pub mod pte_fmt;
 pub use pte_fmt::{empty, is_leaf, is_table, is_valid, make_table, phys_addr, AF};
 use pte_fmt::{AP_EL0, AP_RO, CONT, DBM, OA_MASK, PXN, TYPE_TABLE_OR_PAGE, UXN, VALID};
 const ATTRIDX_SHIFT: u32 = 2;
-/// `AttrIdx` values as `mmu/setup.rs` actually programs `MAIR_EL1`
-/// (`MAIR_VALUE = (0xFF << 8) | 0x04`): idx 0 = Device-nGnRE (`0x04`),
-/// idx 1 = Normal WB Inner+Outer (`0xFF`).
-///
-/// **This module previously had the two swapped** (idx 0 = Normal, idx 1 =
-/// Device) — a real encoding bug, harmless only because the old
-/// `encode_pte` this file backed had no production caller. Fixed to match
-/// `mmu/setup.rs`, which is what actually boots; `mmu/setup.rs` itself is
-/// intentionally left alone.
-///
-/// **Single source.** The swap above was possible because
-/// three places each held their own view of which index meant what: this
-/// file's two constants, `mmu/setup.rs`'s `MAIR_VALUE` bytes, and the literal
-/// `attr_idx(1)` / `attr_idx(0)` `mmu/setup.rs` builds the boot identity map
-/// with. Now the index AND the attribute byte it selects live here, and
-/// `mmu/setup.rs` imports both, so the index a leaf carries and the byte
-/// `MAIR_EL1` holds at that index cannot disagree. `tests/host/arch-api-tests`
-/// asserts the architectural meaning — a cacheable leaf selects Normal WB,
-/// an uncached one Device-nGnRE — by reading `MAIR_VALUE` at the leaf's
-/// own index.
+/// `MAIR_EL1` indices and the bytes at those indices. Idx 0 is
+/// Device-nGnRE (`0x04`), idx 1 is Normal WB (`0xFF`). Both live here so a
+/// leaf's AttrIdx and the byte `mmu/setup.rs` programs cannot disagree.
 pub const MAIR_IDX_DEVICE: u64 = 0;
 pub const MAIR_IDX_NORMAL: u64 = 1;
 /// `MemType::NC`: Normal memory, Inner+Outer Non-cacheable.
@@ -426,12 +377,7 @@ pub const WRITE_DBM: u64 = if azos_limits::A64_S1PIE_PROBE || azos_limits::A64_S
 /// AP, PXN/UXN, nG — everything except `VALID`/the type bit/the physical
 /// address), for [`make_leaf`].
 ///
-/// AF is set unconditionally, matching this crate's existing convention
-/// (`arch-aarch64::api_impl`'s original `encode_pte` always set AF too):
-/// every leaf this tree ever creates requests `accessed`, so honoring the
-/// field instead of hardcoding AF would not change any real caller's
-/// output — see the `Mmu` trait doc in `arch/api` for the general
-/// rule this follows.
+/// AF is always set: every leaf this tree creates requests `accessed`.
 fn attr_bits(perms: PagePerms) -> Result<u64, MmuError> {
     attr_bits_with(perms, WRITE_DBM)
 }
@@ -455,17 +401,8 @@ pub fn attr_bits_with(perms: PagePerms, write_dbm: u64) -> Result<u64, MmuError>
     // is EL0+EL1 R/O.
     if perms.user {
         attrs |= AP_EL0;
-        // EL1 must never be able to
-        // EXECUTE a page EL0 can reach, independent of whether EL0 itself
-        // may execute it. This used to be `if !perms.exec { attrs |= PXN
-        // ... }` only — a user RX page (read+exec, no write: the common
-        // case for a ring-3 `.text` mapping) had NEITHER PXN nor UXN, so
-        // EL1 could fetch and execute straight out of it (ret2usr: a
-        // kernel bug that redirects PC into attacker-controlled user
-        // memory runs there instead of faulting). RISC-V forbids this
-        // architecturally (S-mode can never execute a `U=1` page,
-        // regardless of any control bit) — this closes the same hole on
-        // aarch64 by software policy instead of hardware guarantee.
+        // EL1 must not execute a page EL0 can reach (ret2usr). PXN is
+        // independent of whether EL0 itself may execute it.
         attrs |= PXN;
     }
     if !perms.write {
@@ -480,16 +417,9 @@ pub fn attr_bits_with(perms: PagePerms, write_dbm: u64) -> Result<u64, MmuError>
         }
     }
     if !perms.user {
-        // Kernel-only leaves are NEVER executable at EL0, including kernel
-        // text. AP[1] = 0 does not forbid EL0 instruction fetch on VMSAv8-64:
-        // AP = 00 with UXN = 0 is the architectural "EL0 execute-only"
-        // encoding (Linux's PAGE_EXECONLY; FEAT_EPAN exists because of it).
-        // Without this bit EL0 could branch into and run kernel text (found
-        // An O3.1 race returned to EL0 at a kernel address and the
-        // CPU executed `msr SPSR_EL1` there, EC=0, instead of taking an
-        // instruction abort). Linux's PROT_NORMAL carries PTE_UXN for the
-        // same reason. `perms_from_attr_bits` reads a kernel leaf's exec
-        // from PXN, so this changes no decoded permission.
+        // AP[1] = 0 does not stop EL0 fetch: AP = 00 with UXN = 0 is the
+        // EL0 execute-only encoding. Exec is decoded from PXN, so UXN does
+        // not change the permission a kernel leaf reports.
         attrs |= UXN;
     }
     if perms.user {
@@ -645,20 +575,7 @@ pub const fn break_cow_with(word: u64, write_dbm: u64) -> u64 {
     (word & !SW_COW & !AP_RO) | SW_DIRTY | write_dbm
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// TTBR1_EL1 / TCR_EL1 upper-half fields — aarch64 parity program's
-// "move the kernel into TTBR1" migration.
-//
-// **Scope of this wave.** This wave lands the TCR/TTBR1 encoding and a
-// standalone alias table (`mmu::setup::enable_ttbr1_alias`) proving that
-// encoding boots and resolves correctly — it does NOT yet move the
-// kernel's own execution, `crates/core/mm`'s kernel page table, or any user
-// page table onto this split (see that function's doc for exactly what
-// is and is not wired up, and the task's own final report for what a
-// later wave still has to do: link the kernel high, jump to it in
-// boot.S, point `crates/core/mm`'s real kernel table here instead of TTBR0,
-// and stop copying kernel entries into user tables).
-// ─────────────────────────────────────────────────────────────────────────
+// TTBR1 / TCR_EL1 upper-half fields.
 
 /// Linear-map offset for the kernel's upper half: bits `[63:39]` all set,
 /// matching `T1SZ = 25` (a 39-bit TTBR1 input range — the same width as
@@ -766,52 +683,24 @@ pub const fn tcr_t1sz(tcr: u64) -> u64 {
     (tcr & TCR_T1SZ_MASK) >> TCR_T1SZ_SHIFT
 }
 
-/// Extract `TCR_EL1.IPS` (bits `[34:32]`) from a live register read. M41
-/// a boot marker reads this back to prove the
-/// value programmed is what `ID_AA64MMFR0_EL1.PARange` actually reported
-/// (clamped — see `mmu::setup::ips_field`'s doc), not the `0` (32-bit PAs
-/// only) it used to be unconditionally.
+/// `TCR_EL1.IPS` (bits `[34:32]`) from a live read. Must match
+/// `ID_AA64MMFR0_EL1.PARange`, clamped (`mmu::setup::ips_field`).
 #[inline]
 pub const fn tcr_ips(tcr: u64) -> u64 {
     (tcr >> 32) & 0x7
 }
 
-/// Extract `TCR_EL1.AS` (bit `36`) from a live register read — 0 = 8-bit
-/// ASID, 1 = 16-bit. this crate now always requests 1; the readback is
-/// what a boot marker proves actually landed (see `mmu::setup::TCR_AS`'s
-/// doc for why a hardware-RES0 implementation makes this a safe, if
-/// sometimes silently-ignored, request).
+/// `TCR_EL1.AS` (bit 36): 0 = 8-bit ASID, 1 = 16-bit. A RES0 implementation
+/// ignores the request; the readback is what landed.
 #[inline]
 pub const fn tcr_as(tcr: u64) -> u64 {
     (tcr >> 36) & 0x1
 }
 
-// host-runnable regression tests for the ret2usr fix (PXN
-// unconditional on every user page) and the decode fix it required
-// (UXN, not PXN, carries "software asked for exec" once `user` is true).
-// Nothing in this file is `cfg(target_arch = "aarch64")`-gated — pure bit
-// arithmetic, host-runnable in principle — but `cargo test` FROM THIS
-// WORKSPACE cannot reach it: the workspace's own `.cargo/config.toml` forces
-// `[unstable] build-std = ["core", "alloc"]` for every invocation (needed
-// for the `riscv64imac`/aarch64-none embedded targets), and that rebuilds
-// `core` from source even for a host target, which then collides with the
-// sysroot's own prebuilt `core` the moment any dependency (here,
-// `azos_arch_api`) does NOT also opt into build-std — a duplicate
-// lang-item error, not a test failure, and pre-existing/out of this crate's
-// scope to fix (workspace-wide config, shared by every crate). This is
-// EXACTLY why `tests/host/arch-tests` exists (see its own module doc): excluded
-// from the workspace, its own `.cargo/config.toml` sets `build-std = []`,
-// and it `#[path]`-pulls this file in as `aarch64_mmu` specifically so
-// these tests run for real, under `tools/gate/ci_check.sh`'s host-test stage
-// (`test_host "arch-tests" ...`). Run directly with
-// `cd tests/host/arch-tests && cargo test --release aarch64_mmu::tests`.
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A user RX page (the common case: a ring-3 `.text` mapping) must set
-    /// PXN — EL1 must never execute a page EL0 can reach — while still
-    /// decoding back to `exec: true`, since EL0 itself may still run it.
     #[test]
     fn user_rx_sets_pxn_but_decodes_executable() {
         let word = make_leaf(0x4000_0000, PagePerms::USER_RX, 0).unwrap();
@@ -823,8 +712,6 @@ mod tests {
         assert!(!decoded.write);
     }
 
-    /// A user RW (non-exec) page must set BOTH PXN and UXN, and decode
-    /// back to `exec: false`.
     #[test]
     fn user_rw_sets_pxn_and_uxn_decodes_non_executable() {
         let word = make_leaf(0x4000_0000, PagePerms::USER_RW, 0).unwrap();
@@ -836,10 +723,6 @@ mod tests {
         assert!(decoded.write);
     }
 
-    /// Kernel-only pages: PXN alone tracks `exec`, and UXN is ALWAYS set.
-    /// This test used to assert UXN clear ("EL0 cannot reach them
-    /// regardless") — false: AP = 00 with UXN = 0 is VMSAv8-64's EL0
-    /// execute-only encoding, so kernel text was executable from EL0.
     #[test]
     fn kernel_only_pages_are_never_el0_executable() {
         let rx = make_leaf(0x4000_0000, PagePerms::KERNEL_RX, 0).unwrap();
@@ -852,11 +735,6 @@ mod tests {
         assert!(!perms_of(rw).exec);
     }
 
-    /// Full round trip for every named `PagePerms` constant this crate's
-    /// own `arch-api-tests` distinguishes: `make_leaf` then `perms_of`
-    /// must reproduce every field the encoding claims to carry (`read` is
-    /// always true — VMSAv8 stage 1 has no "no read" encoding, matching
-    /// `attr_bits`'s own `UnrepresentablePerms` check on `!perms.read`).
     #[test]
     fn round_trip_every_named_perm() {
         for p in [
@@ -873,9 +751,6 @@ mod tests {
         }
     }
 
-    /// `E0PD1` is bit 56 (bit 55 is `E0PD0`, TTBR0, which EL0 needs): setting
-    /// it changes that bit only, clearing it undoes exactly that, and the
-    /// readback finds it.
     #[test]
     fn tcr_e0pd1_is_bit_56_and_touches_nothing_else() {
         assert_eq!(TCR_E0PD1, 1u64 << 56);
@@ -889,8 +764,6 @@ mod tests {
         assert_eq!(tcr_with_e0pd1(u64::MAX, false), u64::MAX & !(1 << 56));
     }
 
-    /// The boot's whole decision: E0PD1 is set exactly when the Kconfig policy
-    /// allows it and the ID register has the feature.
     #[test]
     fn e0pd1_is_set_only_when_the_policy_and_the_cpu_agree() {
         use azos_arch_api::isa::ExtPolicy;
@@ -904,9 +777,6 @@ mod tests {
         }
     }
 
-    /// The boot alias's extension counts one table per gigabyte-slot past its
-    /// window, whatever the DRAM base: QEMU `virt` (RAM at 1 GiB), a board with
-    /// RAM at 0, and RAM that fits the window.
     #[test]
     fn boot_alias_extension_counts_the_slots_past_the_window() {
         let n = |base, start, end| boot_alias_extension_tables(Granule::for_page_shift(12), base, start, end);
