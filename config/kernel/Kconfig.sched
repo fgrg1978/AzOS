@@ -758,7 +758,11 @@ config RT_BAND_CAP_PCT
       never blocks owns its hart.
 
       Admission uses the same cap: the EDF+CBS reservations of band tasks
-      admitted on one hart may sum to at most this share of it.
+      admitted on one hart may sum to at most this share of it. The window
+      polices only the band tasks without a reservation (an admitted one is
+      policed by its own CBS and never skipped): their budget per window is
+      the cap less what the hart's band reservations may run in one window
+      (density share plus one budget each).
 
       Cost, measured (SCHED-RT rows, -smp 1 -icount, instructions):
       one comparator write through the arming path 39 (riscv64, Sstc) /

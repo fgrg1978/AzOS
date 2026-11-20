@@ -2,15 +2,17 @@
 
 **A capability-based hybrid kernel in Rust for RISC-V, ARM64 and x86-64.**
 
-> **No irreversible effect occurs outside an envelope checked by the kernel,
-> not by the program or AI model that asked, without an explicit capability,
-> and without a record.**
+> **With the effect gate enabled, an effect that a ring-3 program asks for is
+> admitted only against a typed capability and an envelope the kernel checks,
+> and the decision is written to the flight recorder. With
+> `EFFECT_IRREVERSIBLE_DURABLE`, an irreversible effect whose record cannot be
+> made durable is refused; any other effect issued while the recorder is
+> inactive is counted as unrecorded.**
 
 General-purpose operating systems decide *who you are*. AzOS also decides
 *what you may cause*: moving a motor, erasing a disk, flashing firmware,
 opening a network link. The kernel mediates each of these through a typed
-capability, checks it against a signed topology and writes a durable record of
-the decision. The target is machines where an effect cannot be undone: robots,
+capability, checks it against a signed topology and records the decision. The target is machines where an effect cannot be undone: robots,
 industrial controllers, vehicles, gateways and connected devices. The same
 tree also builds desktop and server configurations.
 
@@ -21,8 +23,8 @@ tree also builds desktop and server configurations.
 ## What is in the tree
 
 - **Typed handles.** A task acts through handles it holds. A handle names an
-  object of one of eight kinds (endpoint, memory object, queue, port, domain,
-  node, device, log) and carries rights. Handles derive from a warrant tree: a
+  object of one of nine kinds (endpoint, memory object, queue, port, domain,
+  node, device, log, thread) and carries rights. Handles derive from a warrant tree: a
   derived handle can be narrowed, given an expiry and a quota, and revoking a
   handle revokes what was derived from it. Refusals, derivations and
   revocations are written as decision records that name the rule.
@@ -36,17 +38,19 @@ tree also builds desktop and server configurations.
   `IRQ_THREADED`; riscv64 and aarch64, since x86_64's IOAPIC loses an edge
   that arrives while the line is masked). Source: `crates/core/sched-core/src/sc.rs`,
   `config/kernel/Kconfig.sched`.
-- **A small native ABI.** 30 system calls, plus `SYS_INVOKE(handle, op,
-  words)` for operations on an object a task holds a handle to. Devices and
-  services are interfaces declared as Rust traits in an IDL
-  (`#[azos_interface]`) and called through endpoints; the kernel hosts some
+- **A small native ABI.** 30 system calls, one of which is
+  `SYS_INVOKE(handle, op, words)` for operations on an object a task holds a
+  handle to. Devices and services are interfaces declared as Rust traits in an
+  IDL (`#[azos_interface]`) and called through endpoints; the kernel hosts some
   interfaces itself. Source: `crates/core/abi/src/syscall_nr.rs`,
   `crates/core/idl`, `crates/core/devif`.
-- **Hybrid placement.** The scheduler, memory manager, IPC, file systems,
-  network stack and the drivers a safety decision reads live in the kernel
-  image. Other drivers and services run in ring 3. A topology row can mark a
-  stateless driver as movable between the two behind the same endpoint; each
-  move is a decision record. Source: `crates/core/topology/src/placement.rs`,
+- **Hybrid placement.** The scheduler, memory manager, IPC, the FAT32, tmpfs and
+  azvol file systems, the network stack and the drivers a safety decision
+  reads live in the kernel image; ext4 is served from ring 3. Other drivers
+  and services run in ring 3. A topology row can mark a stateless driver as
+  restartable on the other host at run time behind the same endpoint; each
+  move is a decision record. The buzzer driver is the one wired to this today.
+  Source: `crates/core/topology/src/placement.rs`,
   `kernel/src/drv_supervisor.rs`.
 - **Signed configuration.** The device configuration (`CONFIG.INI`), the
   capability topology (`CAPS.TOM`) and application packages are verified with
@@ -161,8 +165,8 @@ kernel/      composition root: kernel_main, boot steps, trap entry and
 arch/        the ISA crates: api, facade, riscv, aarch64, x86_64 (each
              with its kernel linker scripts in boot/)
 crates/      core (abi, sched, mm, ipc, syscall, topology, idl, ...),
-             drivers (one crate per class; lx/, the glue for running Linux
-             driver modules in ring-3 servers), fs, net, lib (control math),
+             drivers (one crate per class; lx/, the loader glue and API emulation for
+             hosting Linux driver modules; no device class is enabled), fs, net, lib (control math),
              domains (use-specific crates: robot)
 userspace/   ring-3 services, drivers, libraries (relibc port, names, rpc, ...),
              tests and benchmark programs

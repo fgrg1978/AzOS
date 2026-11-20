@@ -132,6 +132,11 @@ irreversible-no-wait-canary = []
 irreversible-full-row-canary = []
 irreversible-ignores-failure-canary = []
 irreversible-off-canary = []
+# Gate canaries only (host suite `actuation-tests`): an irreversible effect runs
+# unrecorded when there is no recorder; an agent's effect on a `full` row is
+# not recorded.
+irreversible-inactive-canary = []
+agent-bare-canary = []
 # Gate canary only (host suite `actuation-tests`): the effect gate issues the
 # device op BEFORE committing its record, so the write-ahead tests must go red.
 effect-issue-before-commit-canary = []
@@ -221,6 +226,7 @@ estop-warrant-arming-canary = []
 ext-console-hooks-canary = []
 
 [dependencies]
+azos_abi      = { workspace = true }
 azos_arch     = { workspace = true }
 azos_arch_api = { workspace = true }
 azos_common   = { workspace = true }

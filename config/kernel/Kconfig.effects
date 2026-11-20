@@ -100,9 +100,10 @@ config EFFECT_IRREVERSIBLE_DURABLE
       An effect whose record cannot be made durable does not run and is
       refused with a receipt (the unlink answers EACCES): the recorder's
       queue stays full after the caller's own drain, the flush or its fsync
-      fails, or the caller may not block (a real-time task). A volume with
-      no flight recorder (no medium opened) runs the effect and counts it
-      unrecorded, as before.
+      fails, the caller may not block (a real-time task), or there is no
+      flight recorder (no medium opened): an image with this option and no
+      log medium cannot unlink. A reversible effect with no recorder still
+      runs, counted unrecorded.
 
       Cost: one flush and one fsync per such effect, in the calling task and
       only for those five effects. Nothing for any other effect, and nothing

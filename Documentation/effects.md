@@ -84,7 +84,8 @@ An `Irreversible` effect's record is on the medium before its op runs
 calling task flushes and waits for the fsync that covers it), on every envelope
 row, `full` included. A snapshot drop asks the gate before the azvol engine opens its transaction, from the volume's `Claim` (no spinlock, so preemption stays enabled and the caller may block); a caller inside a spinlock or with interrupts masked gets `NotDurable` like any other irreversible effect. It is refused (`Why::RingFull`, `RecorderBusy` or
 `NotDurable`) when the queue stays full after the caller's own drain, the flush
-or its fsync fails, or the caller may not block; the op does not run and the
+or its fsync fails, the caller may not block, or there is no recorder (no log
+medium opened); the op does not run and the
 medium is untouched. With the option off these three effects are `Reversible`:
 queued, not flushed, and not recorded at all under a `full` row. `class_of`
 chooses the class; the class byte 2 appears only in a build with the option.
@@ -283,7 +284,9 @@ returns a `Refusal` carrying the `Why` and the receipt:
 1. The provenance meet (see [Provenance labels](#provenance-labels-and-the-envelope-meet)),
    together with the Domain's envelope row for the row kinds (see
    [Storage and network envelopes](#storage-and-network-envelopes)); a row kind
-   that nothing holds runs its op here, unrecorded.
+   that nothing holds runs its op here, unrecorded, unless the label of its
+   data holds an agent (`LABEL_AGENT`): an agent's effect is recorded or
+   refused on every row.
 2. A device held in its safe state takes stops only (`Why::Held`).
 3. If the effect declares a deadline and the driver's placement latency plus the
    device row's `commit_ns` cannot fit it, the effect is refused
@@ -345,7 +348,10 @@ The promise gives way in two places, and both give way toward safety. A stop
 whose record finds its queue past the stop limit goes ahead and is counted as
 unrecorded (a warning at each power of two). And with no recorder at all (the
 logger is off) a safe or reversible effect goes ahead and is counted as
-unrecorded, because there is nowhere to commit to.
+unrecorded, because there is nowhere to commit to. An irreversible effect
+(`EFFECT_IRREVERSIBLE_DURABLE`) does not: with no recorder it is refused
+(`Why::NotDurable`), since nothing could undo it and nothing would say it
+happened.
 
 Source: `crates/core/actuation/src/effect_gate.rs` (`issue`, `Why`, `Refusal`,
 `Timing`), `crates/core/actuation/src/logger.rs` (`commit_effect_record`,
@@ -373,7 +379,7 @@ What the recorder promises about its durable records, what carries each promise
 | D10 | A real-time caller never does block I/O: `Err(Deferred)`, record queued, flusher woken; a caller that may not block only bumps the request | `flush_by` | `an_rt_durable_record_is_written_by_the_flusher_…` (`rt-flush-canary`) |
 | D11 | A non-real-time durable call flushes itself and `Ok` means fsync confirmed; refused a slot it drains and retries once, then `Err(Io)` | `push_durable` | `log_safety_violation_durable_reaches_storage_…`, `a_durable_record_behind_a_pinned_full_ring_…` |
 | D12 | The release nonce floor is written synchronously before the in-memory floor moves; `Err` refuses the release | `log_release_nonce_floor_durable` | behavior-tests `estop_release_authority` |
-| D13 | No storage: the logger is inactive, pushes are refused, effects go ahead counted unrecorded, a release is refused, a flush counts an error | `LOG_ACTIVE` | `a_durable_record_is_pending_…`, `estop_release_authority` |
+| D13 | No storage: the logger is inactive, pushes are refused, safe and reversible effects go ahead counted unrecorded, an irreversible one is refused (`NotDurable`), a release is refused, a flush counts an error | `LOG_ACTIVE` | `a_durable_record_is_pending_…`, `estop_release_authority`, `no_recorder_refuses_an_unlink` (`irreversible-inactive-canary`), `no_recorder_still_runs_unlinks` (`irreversible-off-canary`) |
 | D14 | A failing medium keeps records in RAM and counts `flush_errors`; the queues fill and effects are refused at the limit | D8 + D1, per CPU | `a_failed_flush_does_not_destroy_…` |
 | D15 | Every file opens with the latch, nonce floor and key pin; the latch carry follows every e-stop at push time; the wrap notice lands in the outgoing file; no record older than a file's opening state decides the latch from that file | the same; a latch or release pushed before the file opened is written as history (`LOG_FLAG_HISTORY`), which the replay skips | `a_rotation_carries_the_latch_…` (`rotate-latch-canary`), `the_wrap_notice_is_logged_before_…`, `a_release_carried_across_a_rotation_does_not_outlive_a_later_latch` (`durable-resnap-canary`) |
 | D16 | The flusher never loses a wake and one consumer writes at a time | every push that reaches the watermark rings the one request word the flusher waits on; the next file is opened under the claim | `concurrent_flush_and_push_never_invert_…`, `a_push_that_reaches_the_watermark_asks_for_a_flush` (`durable-nowake-canary`) |

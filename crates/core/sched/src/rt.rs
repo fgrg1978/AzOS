@@ -15,15 +15,18 @@
 //!   the window ends. With nothing else ready the band keeps the hart. The
 //!   kernel safety loops (rt-motor, imu, flight-ctrl, sys-wdt) are exempt
 //!: never skipped, never charged ([`exempt_from_band_cap`],
-//!   kernel-only).
+//!   kernel-only). So is a task running on an admitted band reservation:
+//!   its CBS polices it, and the window polices only the band tasks without
+//!   one, whose budget is the cap less what the hart's band reservations may
+//!   run in a window ([`rt_core::band_cap_unreserved`]).
 //! * **EDF + CBS, per hart.** A task with a reservation (`Task::rt`, admitted
 //!   by [`reserve`]) is pinned to the hart admission placed it on and listed
 //!   in that hart's reservation set. A reservation ranks above every band
 //!   level ([`rt_core::dl_rank`]; only the `sched-dl-in-level` canary ranks it
 //!   inside its own level), earliest absolute deadline first, and preempts
-//!   a running task with a later deadline. Run time is charged against the server budget; a hard
-//!   reservation that runs out is throttled until its deadline (the pick
-//!   skips it), a soft one has its deadline postponed by a period.
+//!   a running task with a later deadline. Run time is charged against the
+//!   server budget; every reservation is a hard CBS, throttled until its
+//!   deadline when it runs out (the pick skips it).
 //!
 //! * **Proxy execution: a passive server runs on its caller's reservation**
 //!   (seL4 MCS passive servers; the wait graph's stage 2, `azos_sync::
@@ -70,7 +73,7 @@
 //! never overwritten by a later one. A write happens only when the instant
 //! is earlier than what the hart already has.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::rt_core::{self, Band, Cbs, HartLoad, Refusal};
 use crate::sc::{Class, Step};
@@ -138,6 +141,10 @@ pub(crate) struct RtCpu {
     res: core::cell::UnsafeCell<[Cbs; SET_CAP]>,
     /// Owner-hart state (see [`Owner`]).
     owner: core::cell::UnsafeCell<Owner>,
+    /// The window budget of the band tasks without a reservation
+    /// ([`rt_core::band_cap_unreserved`]): written under [`ADMIT`], read by
+    /// the owner hart at its dispatch, pick and tick.
+    band_cap: AtomicU64,
 }
 
 /// Initial state, written in place when a CPU's area is attached.
@@ -151,6 +158,7 @@ unsafe fn rt_cpu_init(p: *mut RtCpu) {
                 band: Band::NEW, cur: usize::MAX, cur_slot: 0, cur_since: 0, timeout_due: usize::MAX,
                 budget_due: usize::MAX, budget_spent: 0, budget_limit: 0,
             }),
+            band_cap: AtomicU64::new(CAP),
         })
     };
 }
@@ -162,18 +170,46 @@ unsafe fn rt_cpu_init(p: *mut RtCpu) {
 /// lock-free (a `PerCpu<_, true>` read), admission writes under `ADMIT`.
 pub(crate) static RT_CPU: azos_percpu::PerCpuRemote<RtCpu> = azos_percpu::PerCpuRemote::with_init(rt_cpu_init);
 
+/// `cpu`'s [`RtCpu`]. `cpu < ncpu()`.
+#[inline(always)]
+fn rt_cpu(cpu: usize) -> &'static RtCpu {
+    // SAFETY: attached at boot for every CPU below `ncpu()`, never freed.
+    unsafe { &*RT_CPU.ptr(cpu) }
+}
+
 /// `cpu`'s reservation set. `cpu < ncpu()`.
 #[inline(always)]
 fn set_of(cpu: usize) -> &'static [AtomicUsize; SET_CAP] {
-    // SAFETY: attached at boot for every CPU below `ncpu()`, never freed.
-    unsafe { &(*RT_CPU.ptr(cpu)).set }
+    &rt_cpu(cpu).set
 }
 
 /// `cpu`'s owner state. `cpu < ncpu()`; the owner-hart contract of [`Owner`].
 #[inline(always)]
 fn owner_of(cpu: usize) -> *mut Owner {
-    // SAFETY: as `set_of`; the pointer is dereferenced under `Owner`'s rule.
-    unsafe { (*RT_CPU.ptr(cpu)).owner.get() }
+    rt_cpu(cpu).owner.get()
+}
+
+/// `cpu`'s window budget for the band tasks without a reservation. `cpu < ncpu()`.
+#[inline(always)]
+fn cap_of(cpu: usize) -> u64 {
+    rt_cpu(cpu).band_cap.load(Ordering::Relaxed)
+}
+
+/// Recompute `cpu`'s [`cap_of`] from the band reservations its set holds.
+/// Under [`ADMIT`], after a slot is published or cleared; reads only what
+/// admission wrote before publishing (`q`, `density_ppm`, `band`).
+fn refresh_band_cap(cpu: usize) {
+    let mut booked = 0u64;
+    for (k, s) in set_of(cpu).iter().enumerate() {
+        if s.load(Ordering::Relaxed) == usize::MAX {
+            continue;
+        }
+        let r = unsafe { res(cpu, k) };
+        if r.band {
+            booked = booked.saturating_add(rt_core::resv_window_ticks(WINDOW, r.density_ppm, r.q));
+        }
+    }
+    rt_cpu(cpu).band_cap.store(rt_core::band_cap_unreserved(CAP, booked), Ordering::Relaxed);
 }
 
 /// Owner-hart state: written only by the hart it describes, with interrupts
@@ -614,10 +650,11 @@ unsafe fn refresh_set(cpu: usize, now: u64) {
 unsafe fn arm(cpu: usize, now: u64) {
     let o = unsafe { &*owner_of(cpu) };
     let mut at = u64::MAX;
-    if o.band.since != 0 && !o.band.exhausted && CAP != u64::MAX {
+    let cap = cap_of(cpu);
+    if o.band.since != 0 && !o.band.exhausted && cap != u64::MAX {
         let bm = unsafe { PER_CPU[cpu].ready_bitmap.load(Ordering::Relaxed) };
         if bm & NONBAND_LEVELS != 0 {
-            at = at.min(o.band.exhaust_at(now, CAP));
+            at = at.min(o.band.exhaust_at(now, cap));
         }
     }
     if o.band.exhausted {
@@ -766,7 +803,7 @@ unsafe fn on_switch_slow(cpu: usize, next_idx: usize, next_prio: u32) {
     let now = now();
     let o = unsafe { &mut *owner_of(cpu) };
     if o.band.since != 0 {
-        o.band.stop(now, WINDOW, CAP);
+        o.band.stop(now, WINDOW, cap_of(cpu));
     }
     if o.cur < MAX_TASKS {
         let st = unsafe { task_ref(o.cur) }.state();
@@ -780,19 +817,19 @@ unsafe fn on_switch_slow(cpu: usize, next_idx: usize, next_prio: u32) {
         }
         o.cur = usize::MAX;
     }
-    if rt_core::band_charged(next_prio, RT_PRIORITY_THRESHOLD, exempt(next_idx)) {
+    let slot = if FLAGS[cpu].load(Ordering::Relaxed) & F_RESV != 0 { charged_slot(cpu, next_idx) } else { None };
+    let resv = slot.map(|k| (k, unsafe { res(cpu, k) }));
+    let band_resv = resv.as_ref().is_some_and(|(_, r)| r.band);
+    if rt_core::band_charged(next_prio, RT_PRIORITY_THRESHOLD, rt_core::band_window_free(exempt(next_idx), band_resv)) {
         o.band.start(now);
     }
-    if FLAGS[cpu].load(Ordering::Relaxed) & F_RESV != 0 {
-        if let Some(k) = charged_slot(cpu, next_idx) {
-            let r = unsafe { res(cpu, k) };
-            if r.release_due {
-                wake(r, now);
-            }
-            o.cur = next_idx;
-            o.cur_slot = k;
-            o.cur_since = now;
+    if let Some((k, r)) = resv {
+        if r.release_due {
+            wake(r, now);
         }
+        o.cur = next_idx;
+        o.cur_slot = k;
+        o.cur_since = now;
     }
     sync_flags(cpu, o);
     unsafe { arm(cpu, now) };
@@ -858,7 +895,7 @@ pub(super) unsafe fn pick_begin(cpu: usize, prev: usize) {
     let now = now();
     let o = unsafe { &mut *owner_of(cpu) };
     if o.band.since != 0 {
-        o.band.charge(now, WINDOW, CAP);
+        o.band.charge(now, WINDOW, cap_of(cpu));
     } else if o.band.exhausted {
         o.band.roll(now, WINDOW);
     }
@@ -890,7 +927,8 @@ pub(super) unsafe fn pick_state(ctx: &mut PickCtx) {
             let p = prio_bucket(t.priority.load(Ordering::Relaxed)) as u32;
             let r = if o.cur == prev { Some(unsafe { res(cpu, o.cur_slot) }) } else { None };
             let boost = super::classes::dl_boost(prev);
-            if rt_core::band_throttled(p, RT_PRIORITY_THRESHOLD, exempt(prev) || boost.is_some(), ctx.skip_band) {
+            let free = rt_core::band_window_free(exempt(prev) || boost.is_some(), r.as_ref().is_some_and(|r| r.band));
+            if rt_core::band_throttled(p, RT_PRIORITY_THRESHOLD, free, ctx.skip_band) {
                 ctx.force = true;
                 BAND_THROTTLES.fetch_add(1, Ordering::Relaxed);
             } else if let Some(r) = r {
@@ -958,7 +996,8 @@ pub(super) unsafe fn step_dl(ctx: &mut PickCtx) -> Step {
         let Some(idx) = (unsafe { runner(cpu, holder) }) else { continue };
         let t = unsafe { task_ref(idx) };
         let p = prio_bucket(t.priority.load(Ordering::Relaxed)) as u32;
-        if rt_core::band_throttled(p, RT_PRIORITY_THRESHOLD, exempt(idx) || super::classes::dl_boost(idx).is_some(), ctx.skip_band) {
+        let free = rt_core::band_window_free(exempt(idx) || super::classes::dl_boost(idx).is_some(), r.band);
+        if rt_core::band_throttled(p, RT_PRIORITY_THRESHOLD, free, ctx.skip_band) {
             continue;
         }
         let level = p;
@@ -1081,7 +1120,7 @@ pub(super) unsafe fn tick(cpu: usize, cur_idx: usize) -> bool {
     let bm = unsafe { PER_CPU[cpu].ready_bitmap.load(Ordering::Relaxed) };
     let mut preempt = false;
     if o.band.since != 0 {
-        o.band.charge(now, WINDOW, CAP);
+        o.band.charge(now, WINDOW, cap_of(cpu));
         if o.band.exhausted && bm & NONBAND_LEVELS != 0 {
             preempt = true;
         }
@@ -1142,7 +1181,7 @@ pub(super) unsafe fn tick(cpu: usize, cur_idx: usize) -> bool {
             }
             let t = unsafe { task_ref(idx) };
             let p = prio_bucket(t.priority.load(Ordering::Relaxed)) as u32;
-            if rt_core::band_throttled(p, RT_PRIORITY_THRESHOLD, exempt(idx), skip_band) {
+            if rt_core::band_throttled(p, RT_PRIORITY_THRESHOLD, rt_core::band_window_free(exempt(idx), r.band), skip_band) {
                 continue;
             }
             let p = rt_core::dl_rank(classes, p);
@@ -1175,8 +1214,6 @@ pub struct Reservation {
     pub period_us: u64,
     /// Relative deadline; 0 = the period.
     pub deadline_us: u64,
-    /// Hard CBS (throttle on overrun) rather than soft (postpone).
-    pub hard: bool,
     /// Harts it may be placed on; 0 = any online hart. Narrowed to the
     /// task's pin if it has one.
     pub cpu_mask: u64,
@@ -1395,11 +1432,11 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
         let d_us = if r.deadline_us == 0 { r.period_us } else { r.deadline_us };
         // The slot is unpublished: nothing else reads it until the store below.
         unsafe {
-            *res(cpu, k) = Cbs::new(
+            *res(cpu, k) = Cbs::admitted(
                 rt_core::us_to_ticks(r.runtime_us, freq),
                 rt_core::us_to_ticks(r.period_us, freq),
                 rt_core::us_to_ticks(d_us, freq),
-                r.hard, cpu as u8, density,
+                cpu as u8, density,
             );
             res(cpu, k).band = r.band;
             res(cpu, k).level = cand.level;
@@ -1413,6 +1450,7 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
         #[cfg(feature = "energy")]
         ADMITTED_PPM[cpu].store(load[cpu].total_ppm, Ordering::Relaxed);
         set_of(cpu)[k].store(idx, Ordering::Release);
+        refresh_band_cap(cpu);
         FLAGS[cpu].fetch_or(F_RESV, Ordering::Release);
         Ok((cpu, density, load[cpu], prev_affinity))
     })();
@@ -1436,9 +1474,8 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
             super::classes::pi_attr_changed(idx);
             azos_records::kprintln!(
                 "[SCHED-RT] admitted tid={} hart={} runtime_us={} period_us={} deadline_us={} \
-                 {} band={} level={} density_ppm={} hart_load_ppm={} band_load_ppm={}",
-                tid, cpu, r.runtime_us, r.period_us, r.deadline_us,
-                if r.hard { "hard" } else { "soft" }, r.band, r.level, density, load.total_ppm, load.band_ppm,
+                 hard band={} level={} density_ppm={} hart_load_ppm={} band_load_ppm={}",
+                tid, cpu, r.runtime_us, r.period_us, r.deadline_us, r.band, r.level, density, load.total_ppm, load.band_ppm,
             );
             Ok(cpu)
         }
@@ -1527,6 +1564,7 @@ fn unbook(idx: usize, reset_class: bool) {
         }
         #[cfg(feature = "energy")]
         ADMITTED_PPM[cpu].store(load[cpu].total_ppm, Ordering::Relaxed);
+        refresh_band_cap(cpu);
         clear_resv_if_empty(cpu);
         if cpu == crate::smp::current_cpu_id() {
             let o = unsafe { &mut *owner_of(cpu) };
@@ -1573,9 +1611,6 @@ pub enum IrqScRefusal {
     /// The task holds no reservation (or no longer exists): its run time is
     /// not budgeted, so a storm on its line would be unbounded.
     NoReservation,
-    /// The reservation is soft (postpones its deadline instead of
-    /// throttling): it never stops the line.
-    Soft,
 }
 
 /// Task `tid` will serve one more interrupt line on its reservation: its SC
@@ -1587,11 +1622,8 @@ pub fn irq_attach(tid: u32) -> Result<(usize, bool), IrqScRefusal> {
     let idx = super::idx_for_tid(tid).ok_or(IrqScRefusal::NoReservation)?;
     for cpu in 0..ncpu() {
         let Some(k) = slot_of(cpu, idx) else { continue };
-        // SAFETY: a published slot; `hard` never changes while it is.
+        // SAFETY: a published slot; only its owner hart writes `throttled`.
         let r = unsafe { &*(res(cpu, k) as *const Cbs) };
-        if !r.hard {
-            return Err(IrqScRefusal::Soft);
-        }
         let sc = super::classes::sc_of(idx).ok_or(IrqScRefusal::NoReservation)?;
         if !sc.irq_attach() {
             return Err(IrqScRefusal::NoReservation);

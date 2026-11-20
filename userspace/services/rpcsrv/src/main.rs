@@ -207,10 +207,9 @@ fn config(epoch: u32) -> Config {
 static SHARED: Shared = Shared {
     locked: AtomicBool::new(false),
     // All zeros until `_start` configures it: the image holds no bytes for it.
-    rpc: UnsafeCell::new(Rpc::new(
+    rpc: UnsafeCell::new(Rpc::empty(
         Kernel { entropy_ep: 0, has_key: false, static_sk: [0; 32] },
-        Udp { sock: AtomicU32::new(0), peer_node: 0, peer: sys::SockAddr::v4([0; 4], 0) },
-        &CATALOG,
+        Udp { sock: AtomicU32::new(0), peer_node: 0, peer: sys::SockAddr { family: 0, pad: 0, port: [0; 2], scope_id: [0; 4], addr: [0; 16] } },
     )),
 };
 
@@ -411,6 +410,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         sys::exit(2);
     }
     with(|r| {
+        r.set_catalog(&CATALOG);
         r.configure(config(epoch));
         r.set_revoke_bound(azos_limits::RPC_REVOKE_BOUND_MS as u64 * 1_000_000);
         r.host.entropy_ep = entropy_ep;

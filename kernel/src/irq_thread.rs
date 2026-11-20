@@ -235,7 +235,6 @@ fn thread_main(cpu: usize) {
         runtime_us: (period * azos_limits::IRQ_THREAD_BUDGET_PCT as u64 / 100).max(1),
         period_us: period,
         deadline_us: 0,
-        hard: true,
         cpu_mask: 1 << cpu,
         band: azos_sched::task::is_rt_priority(prio),
         level: prio,

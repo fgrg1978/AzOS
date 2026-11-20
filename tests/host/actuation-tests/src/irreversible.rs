@@ -16,6 +16,7 @@
 //! `irreversible-full-row-canary`: a `full` row skips the record.
 //! `irreversible-ignores-failure-canary`: the op runs though the record is not durable.
 //! `irreversible-off-canary` (build with the option OFF): the effects are irreversible anyway.
+//! `irreversible-inactive-canary`: with no recorder the effect runs unrecorded.
 
 use crate::effect_gate::{self, class_of, Class, Effect, Timing, KIND_OTA_APPLY, KIND_STORAGE_DELETE};
 use crate::logger::*;
@@ -236,6 +237,24 @@ mod on {
         assert!(durable_effects().is_empty());
     }
 
+    /// With no recorder (no medium opened) an unlink is refused with a receipt
+    /// and does not run, the dry run says the same, and a reversible effect
+    /// still runs. Canary `irreversible-inactive-canary`: red.
+    #[test]
+    fn no_recorder_refuses_an_unlink() {
+        let _g = fresh();
+        effect_gate::clear_envelope_probe_for_test();
+        logger_shutdown();
+        let ran = Cell::new(false);
+        let r = issue(&unlink(10), || ran.set(true));
+        assert_eq!(r.as_ref().map_err(|f| f.why), Err(Why::NotDurable));
+        assert_ne!(r.unwrap_err().receipt, 0, "the refusal has a receipt");
+        assert!(!ran.get(), "the unlink ran with no record");
+        assert_eq!(effect_gate::dry_run(&unlink(11), &Timing::NONE).why, Some(Why::NotDurable));
+        issue(&effect(Class::Reversible, 2), || ran.set(true)).expect("a reversible effect still runs");
+        assert!(ran.get());
+    }
+
     /// The dry run reports route 4 (durable) and changes nothing.
     #[test]
     fn a_dry_run_names_the_durable_route() {
@@ -264,6 +283,18 @@ mod off {
         ] {
             assert_eq!(class_of(kind, op), Class::Reversible);
         }
+    }
+
+    /// Option off, no recorder: an unlink still runs, unrecorded.
+    /// Canary `irreversible-off-canary`: red.
+    #[test]
+    fn no_recorder_still_runs_unlinks() {
+        let _g = fresh();
+        effect_gate::clear_envelope_probe_for_test();
+        logger_shutdown();
+        let ran = Cell::new(false);
+        issue(&unlink(12), || ran.set(true)).expect("issued");
+        assert!(ran.get());
     }
 
     /// Option off, a `full` row: the unlink is not recorded (a full queue

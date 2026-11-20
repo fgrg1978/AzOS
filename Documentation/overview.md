@@ -17,8 +17,9 @@ Contents: [What it is](#what-it-is) | [Authority by capability](#authority-by-ca
 ## What it is
 
 "Hybrid" means the kernel image holds the scheduler, the memory manager, IPC and
-capabilities, the system-call layer, the file systems, the network stack and
-the drivers that safety decisions read. Programs, services and drivers that can
+capabilities, the system-call layer, the FAT32, tmpfs and azvol file systems,
+the network stack and the drivers that safety decisions read; ext4 is served
+from ring 3. Programs, services and drivers that can
 be isolated run as ring-3 tasks (U-mode on riscv64, EL0 on aarch64, ring 3 on
 x86_64). A driver written once can be hosted in either place (see
 [service placement](#service-placement-kernel-or-ring-3)).
@@ -49,8 +50,8 @@ its own capability table.
 - **Handle format.** A handle is a `u32`: a 6-bit type tag (4-bit kind plus
   2-bit class), a 16-bit generation and a 10-bit slot index. A stale handle is
   refused (`-ECAPSTALE`); a slot past its last generation restarts behind a sweep.
-- **Kinds.** `CapKind` has eight kinds plus `Null`: `Endpoint`, `MemObj`, `Queue`, `Port`,
-  `Domain`, `Node`, `Device`, `Log`.
+- **Kinds.** `CapKind` has nine kinds plus `Null`: `Endpoint`, `MemObj`, `Queue`, `Port`,
+  `Domain`, `Node`, `Device`, `Log`, `Thread`.
 - **Rights.** `CapPerms` has six bits: `READ`, `WRITE`, `EXEC`, `DUP`,
   `TRANSFER`, `MAP`. Copying a handle needs `DUP`; giving it to another domain
   also needs `TRANSFER`.

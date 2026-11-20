@@ -133,10 +133,10 @@ Every task outside the band and idle is a fair task, scheduled by Earliest Eligi
 * **Pick.** With `V` the weighted mean of the virtual runtimes on the queue (the running task included), a task is eligible when `vruntime <= V`. The pick is the eligible task with the earliest virtual deadline (`choose`). A short slice means an early deadline, not a larger share.
 * **Slice.** `FAIR_SLICE_US`. The timer tick is the preemption point.
 * **Sleep and wake.** A sleeper keeps its lag (`lag_on_sleep`), clamped to two slices or one tick (whichever is longer), and rejoins at the mean adjusted by it (`place_wake`).
-* **Queue.** The queue is the fair levels' ready lists; the pick is O(ready fair tasks on the hart). There is no tree.
+* **Queue.** The queue is the fair levels' ready lists; the order is kept beside them in a per-hart tree (`eevdf_tree.rs`), and the pick is `Tree::pick`, O(log ready fair tasks).
 * **Hook.** `fairq::qos_override` is the place where the SC's `qos_id` would choose weight and slice; it returns `None`.
 
-Source: `crates/core/sched/src/eevdf_core.rs`, `crates/core/sched/src/fairq.rs`, `config/kernel/Kconfig.sched` (`FAIR_SLICE_US`).
+Source: `crates/core/sched/src/eevdf_core.rs`, `crates/core/sched/src/eevdf_tree.rs`, `crates/core/sched/src/fairq.rs`, `config/kernel/Kconfig.sched` (`FAIR_SLICE_US`).
 
 ## Idle class
 

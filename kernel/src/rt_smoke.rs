@@ -373,7 +373,7 @@ fn ctl_task(_: usize) {
     let c = start_periodic("rt-cbs-c", 3, EDF_PRIO, Periodic {
         period: ms(20), deadline: ms(10), work: us(1_500), offset: t0 + us(500), end, stats: &STAT_C });
     let band = |runtime_us, period_us, deadline_us| Reservation {
-        runtime_us, period_us, deadline_us, hard: true, cpu_mask: 1 << HART, band: true, level: EDF_PRIO };
+        runtime_us, period_us, deadline_us, cpu_mask: 1 << HART, band: true, level: EDF_PRIO };
     let ok = reserve_or_say(x, "rt-cbs-x", band(1_000, 10_000, 0))
         & reserve_or_say(a2, "rt-cbs-a2", band(1_500, 10_000, 3_000))
         & reserve_or_say(c, "rt-cbs-c", band(2_000, 20_000, 10_000));
@@ -396,7 +396,7 @@ fn ctl_task(_: usize) {
     let (h1, h2, h3, h4) = (mk(EDF_PRIO), mk(EDF_PRIO), mk(20), mk(20));
     let h5 = mk(20);
     let r = |runtime_us, period_us, band| Reservation {
-        runtime_us, period_us, deadline_us: 0, hard: true, cpu_mask: 1 << HART, band,
+        runtime_us, period_us, deadline_us: 0, cpu_mask: 1 << HART, band,
         level: if band { EDF_PRIO } else { 20 } };
     // The hart is not empty: the kernel's own reservations sit there (the IRQ
     // thread's, `IRQ_THREADED`), and the band probe is sized from what it holds.

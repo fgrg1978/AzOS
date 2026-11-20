@@ -5,7 +5,7 @@ Three separate mechanisms connect AzOS to Linux. They do not share code, and eac
 | Path | What runs | Where | Licence boundary |
 |---|---|---|---|
 | [Linux personality](#path-1-the-linux-personality) | Unmodified static Linux user programs | In the kernel (translation table) or in a ring-3 runtime inside the program's own address space | None: the personality is AzOS code that implements Linux's syscall ABI |
-| [Linux kernel driver slice](#path-2-the-linux-kernel-driver-slice-lx) | Unmodified Linux kernel modules (`.ko`) | Ring-3 server processes (`lxsrv`) | GPL-2.0-only code lives only in `crates/drivers/lx/glue/`, `third_party/linux` and the built `.ko` files |
+| [Linux kernel driver slice](#path-2-the-linux-kernel-driver-slice-lx) | Loader for unmodified Linux kernel modules (`.ko`); exercised with a test module, no device class enabled | Ring-3 server processes (`lxsrv`) | GPL-2.0-only code lives only in `crates/drivers/lx/glue/`, `third_party/linux` and the built `.ko` files |
 | [Linux as a guest](#path-3-linux-as-a-guest-under-the-hypervisor) | A guest kernel in a virtual machine | Behind the hypervisor core, with device models in a ring-3 monitor | None: the guest is data in a memory object |
 
 Related pages: [hal.md](hal.md) for the `Hypervisor` trait and the trap layer; [drivers.md](drivers.md) for the hardware bus that matches Linux driver ids and for DMA and interrupt handling.
@@ -81,7 +81,7 @@ The image's userland is a Kconfig choice, `USERLAND`: `native` (our shell and to
 
 ## Path 2: the Linux kernel driver slice (`crates/drivers/lx/`)
 
-Unmodified Linux kernel modules run in ring-3 server processes, one process per driver class, through a compatibility layer, over a pinned Linux tree. A server holds no actuator capability, and no safety decision reads its output. The kernel never links a Linux object.
+The mechanism to load unmodified Linux kernel modules into ring-3 server processes, one process per driver class, through a compatibility layer over a pinned Linux tree, exists and is exercised with a test module; no device driver class is enabled yet. A server holds no actuator capability, and no safety decision reads its output. The kernel never links a Linux object.
 
 Source: `crates/drivers/lx/`, `crates/core/lx-loader`, `crates/core/syscall/src/module_ops.rs`, `userspace/services/lxsrv`, `config/axes/Kconfig.personality`, `tools/build/lx_*`, `tools/lint/lx_license_lint.py`.
 

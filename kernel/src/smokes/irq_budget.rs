@@ -196,7 +196,7 @@ azos_ktest::ktest_late! {
         let h = azos_sched::task_create_affinity("irq-handler", handler, cpu, HANDLER_PRIO, cpu as i8);
         HANDLER_IDX.store(h, Ordering::Release);
         let r = azos_sched::rt::Reservation {
-            runtime_us: BUDGET_US, period_us: PERIOD_US, deadline_us: 0, hard: true,
+            runtime_us: BUDGET_US, period_us: PERIOD_US, deadline_us: 0,
             cpu_mask: 1 << cpu, band: true, level: HANDLER_PRIO,
         };
         if azos_sched::rt::reserve(h, r).is_err() {

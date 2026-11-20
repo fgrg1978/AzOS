@@ -83,7 +83,7 @@ constants), `config/kernel/Kconfig.ipc` (`SYSCALL_LEAN_ENTRY`).
 ## The syscall table
 
 There are 30 native calls, numbered densely from 1. Everything else is an op
-of `SYS_INVOKE`. A number at or above `SYS_NR_RESERVED_UPPER` (34) is
+of `SYS_INVOKE`. A number at or above `SYS_NR_RESERVED_UPPER` (31) is
 unassigned and answers `Unsupported`. A call added to the table takes the next number
 and raises that constant. The Linux personality and the ring-3 Linux runtime
 use the Linux numbers, which are translated; they are not in this table.

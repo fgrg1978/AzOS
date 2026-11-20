@@ -270,7 +270,6 @@ pub mod rt {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum IrqScRefusal {
         NoReservation,
-        Soft,
     }
 
     /// `(cpu, throttled)` of a hard reservation, or why not.

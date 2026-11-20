@@ -495,7 +495,6 @@ mod why_ktests {
                 runtime_us: 500,
                 period_us: 1000,
                 deadline_us: 0,
-                hard: true,
                 cpu_mask: 1 << 31,
                 band: false,
                 level: 0,

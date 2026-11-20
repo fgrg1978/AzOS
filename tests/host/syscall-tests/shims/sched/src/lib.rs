@@ -371,7 +371,6 @@ pub mod rt {
         pub runtime_us: u64,
         pub period_us: u64,
         pub deadline_us: u64,
-        pub hard: bool,
         pub cpu_mask: u64,
         pub band: bool,
         pub level: u32,
