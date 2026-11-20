@@ -538,6 +538,18 @@ azos_common::ro_hook! {
     static VIEW_HOOK: fn(&[u8], Option<u32>, u32);
 }
 
+azos_common::ro_hook! {
+    /// Called, with no lock held, with the pool index of a named endpoint a
+    /// server has just claimed: lazy start wakes the calls waiting for it
+    /// (`crate::lazy_wake`). Registered at boot.
+    static CLAIM_HOOK: fn(usize);
+}
+
+/// Register the [`CLAIM_HOOK`]. Call once, during boot.
+pub fn set_claim_hook(f: fn(usize)) {
+    CLAIM_HOOK.set(f);
+}
+
 /// Register the [`VIEW_HOOK`]. Call once, during boot.
 pub fn set_view_hook(f: fn(&[u8], Option<u32>, u32)) {
     VIEW_HOOK.set(f);
@@ -1235,6 +1247,7 @@ fn named_cap_core(
     };
 
     // Claim, for a server grant on an endpoint this call did not create.
+    let mut claimed = None;
     if serves && !created {
         // KMEM-CHARGE: the first server of a named endpoint pays for it;
         // charged before the table's lock, and given back unless used.
@@ -1257,7 +1270,11 @@ fn named_cap_core(
             eps[i].owner_tid = tid;
             publish(&eps, i);
             glue::set_owner(i, eps[i].generation, tid);
+            claimed = Some(i);
         }
+    }
+    if let (Some(i), Some(wake)) = (claimed, CLAIM_HOOK.get()) {
+        wake(i);
     }
 
     let granted = if badge == 0 {
@@ -1619,12 +1636,12 @@ pub fn endpoint_name_owner(i: usize) -> Option<([u8; ENDPOINT_NAME_MAX], usize, 
     (e.active && e.name_len != 0).then(|| (e.name, e.name_len as usize, e.owner_tid))
 }
 
-/// The name of the endpoint that `cap_raw`, a capability of `caller_tid` with
+/// The pool index and name of the endpoint that `cap_raw`, a capability of `caller_tid` with
 /// `WRITE`, names when it is live, named and has no server (`UNCLAIMED`): what
 /// a call to a lazy row's endpoint finds before the row is started. `None` for
 /// every other case, the capability's own refusals included, so a caller never
 /// learns more than the call's single refusal tells it.
-pub fn unserved_name(caller_tid: u32, cap_raw: u32) -> Option<([u8; ENDPOINT_NAME_MAX], usize)> {
+pub fn unserved_name(caller_tid: u32, cap_raw: u32) -> Option<(usize, [u8; ENDPOINT_NAME_MAX], usize)> {
     let cap: crate::cap::Cap<crate::cap::targets::Endpoint> =
         crate::cap::Cap::from_raw(azos_abi::cap::CapHandle::from_raw(cap_raw));
     let (r, _) = crate::cap_store::get_call(caller_tid, cap, CapPerms::WRITE).ok()?;
@@ -1632,8 +1649,9 @@ pub fn unserved_name(caller_tid: u32, cap_raw: u32) -> Option<([u8; ENDPOINT_NAM
         return None;
     }
     let eps = ENDPOINTS.lock_irqsave();
-    let e = eps.get(LAYOUT.idx(r) as usize)?;
-    (e.active && e.generation == LAYOUT.gen(r) && e.name_len != 0).then(|| (e.name, e.name_len as usize))
+    let i = LAYOUT.idx(r) as usize;
+    let e = eps.get(i)?;
+    (e.active && e.generation == LAYOUT.gen(r) && e.name_len != 0).then(|| (i, e.name, e.name_len as usize))
 }
 
 /// Is the endpoint the packed reference `r` names live and called `name`?

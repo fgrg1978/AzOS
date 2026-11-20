@@ -149,8 +149,8 @@ pub const CAPS_FORMAT_MAX: u8 = 1;
 /// needs a new major). In a file of a newer minor an unknown key is refused
 /// like any other, unless its name starts with [`OPT_PREFIX`] and its value is
 /// one plain scalar: then it is skipped. Unknown sections, enum values and cap
-/// kinds stay refused.
-pub const CAPS_FORMAT_MINOR: u16 = 0;
+/// kinds stay refused. Minor 1: the value `start = "lazy"`.
+pub const CAPS_FORMAT_MINOR: u16 = 1;
 
 /// The mark of a key a writer lets an older reader of the same major drop:
 /// one that grants, limits and trusts nothing, so a row means the same

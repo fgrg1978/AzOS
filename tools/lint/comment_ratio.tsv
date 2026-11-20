@@ -9,7 +9,7 @@ arch/api	6173	2117	391	191	437
 arch/facade	97	23	18	17	598
 arch/riscv	10914	1856	832	810	321
 arch/x86_64	20158	3224	1382	1000	278
-crates/core/abi	8701	3339	738	284	501
+crates/core/abi	8711	3345	738	284	501
 crates/core/actuation	10716	2738	539	927	392
 crates/core/azmod	1159	195	65	30	250
 crates/core/azos-config	689	81	22	39	206
@@ -34,10 +34,10 @@ crates/core/idl	1390	158	285	46	352
 crates/core/idl-macros	1301	63	58	42	125
 crates/core/image	964	216	27	48	302
 crates/core/inspect	994	126	70	19	216
-crates/core/ipc	23755	5356	592	1407	310
+crates/core/ipc	23774	5360	592	1407	310
 crates/core/irq	2011	386	144	56	291
 crates/core/ktest	305	49	51	11	364
-crates/core/libsys	6724	1426	234	407	307
+crates/core/libsys	6737	1429	234	407	307
 crates/core/libsys-macros	272	3	32	7	154
 crates/core/limits	906	11	46	223	309
 crates/core/limits/core	115	7	25	12	383
@@ -65,9 +65,9 @@ crates/core/sched-core	1364	397	44	28	344
 crates/core/seclog	2964	387	155	55	201
 crates/core/stdrt	2713	350	201	120	247
 crates/core/sync	10173	2259	813	517	353
-crates/core/syscall	26974	4671	1469	2142	307
+crates/core/syscall	27003	4670	1470	2144	307
 crates/core/time	1023	218	38	28	278
-crates/core/topology	18728	3854	501	1441	309
+crates/core/topology	18732	3857	501	1440	310
 crates/core/trace	2446	327	89	64	196
 crates/core/wcet	747	164	38	76	372
 crates/core/wcet-macro	239	9	41	42	385
@@ -136,7 +136,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	17718	3790	336	2254	360
 crates/net/tftp	878	197	73	113	436
-kernel	78734	8263	4190	8519	266
+kernel	78722	8258	4189	8519	266
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8558	1452	90	810	275
 userspace/bench/vssrv	45	3	16	2	467
@@ -173,7 +173,7 @@ userspace/lib/zenoh	2266	156	85	20	115
 userspace/services/audiod	1542	154	178	66	258
 userspace/services/audref	344	26	45	8	230
 userspace/services/companion_client	3019	425	121	197	246
-userspace/services/compmgr	1351	180	144	63	286
+userspace/services/compmgr	1344	176	144	62	284
 userspace/services/compositor	1461	153	108	71	227
 userspace/services/coreutil	298	5	14	16	117
 userspace/services/decisd	197	16	35	13	325

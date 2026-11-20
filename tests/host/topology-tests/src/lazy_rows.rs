@@ -208,3 +208,16 @@ fn lazy_class_checked_in_admission() {
     parse_sched(SCHED, &mut topo).unwrap();
     assert_eq!(topo.admission_check(), Err(AdmissionError::BadRow(RowKind::Task)));
 }
+
+/// The lazy row that serves an endpoint is found by the name, and only a lazy
+/// row: what the name server's lend and a call both ask.
+#[test]
+fn lazy_row_serving_finds_it() {
+    let (t, _) = parse(&format!(
+        "[task.EAGER.ELF]\nstart = true\ncaps = [ {{ kind = \"endpoint\", target = \"endpoint.eager\", perm = \"r\" }} ]\n\
+         [task.LAZY.ELF]\nstart = \"lazy\"\n{SERVES}"
+    ));
+    let want = azos_limits::LAZY_START.then_some(1);
+    assert_eq!(t.lazy_row_serving(b"lazydemo"), want);
+    assert_eq!(t.lazy_row_serving(b"eager"), None);
+}

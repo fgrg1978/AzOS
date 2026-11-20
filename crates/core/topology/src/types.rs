@@ -4695,6 +4695,21 @@ impl<'a> Topology<'a> {
         (!serves).then_some(LazyRefusal::NoEndpoint)
     }
 
+    /// The number of the lazy row that serves the endpoint `name` (without its
+    /// `endpoint.` prefix); `None` for an endpoint of any other row, and in a
+    /// build without lazy start.
+    pub fn lazy_row_serving(&self, name: &[u8]) -> Option<usize> {
+        if !azos_limits::LAZY_START {
+            return None;
+        }
+        let serves = |t: &TaskSpec<'a>| {
+            self.caps_of(t).iter().any(|c| {
+                c.kind == CapKind::Endpoint && c.perms.contains(CapPerms::READ) && endpoint_target(c) == Some(name)
+            })
+        };
+        self.tasks().iter().position(|t| t.lazy && t.start && serves(t))
+    }
+
     /// What a call with `deadline_ns` (0: none) to the unserved endpoint
     /// `name` (without its `endpoint.` prefix) may do (Kconfig `LAZY_START`):
     /// wake the lazy row that serves it, or be refused. The call side's one
@@ -4702,17 +4717,7 @@ impl<'a> Topology<'a> {
     // The canary feature is the host suite's (`tests/host/topology-tests`).
     #[allow(unexpected_cfgs)]
     pub fn lazy_call_gate(&self, name: &[u8], deadline_ns: u64) -> LazyGate {
-        if !azos_limits::LAZY_START {
-            return LazyGate::NotLazy;
-        }
-        let serves = |t: &TaskSpec<'a>| {
-            self.caps_of(t).iter().any(|c| {
-                c.kind == CapKind::Endpoint && c.perms.contains(CapPerms::READ) && endpoint_target(c) == Some(name)
-            })
-        };
-        let Some(row) = self.tasks().iter().position(|t| t.lazy && t.start && serves(t)) else {
-            return LazyGate::NotLazy;
-        };
+        let Some(row) = self.lazy_row_serving(name) else { return LazyGate::NotLazy };
         // Gate canary: a call with no deadline wakes the row as one with it does.
         if deadline_ns == 0 && !cfg!(feature = "lazy-nodeadline-canary") {
             return LazyGate::NoDeadline;
@@ -4856,8 +4861,7 @@ impl<'a> Topology<'a> {
                 return Err(AdmissionError::UnknownClass);
             }
         }
-        // The class of a lazy row is read when its row is committed, which may be
-        // before the scheduler file was: the rule is asked again with every class known.
+        // A lazy row's class may not have been known at its commit: ask again.
         for task in self.tasks().iter().filter(|t| t.lazy) {
             if !cfg!(feature = "lazy-unchecked-canary") && self.lazy_refusal(task).is_some() {
                 return Err(AdmissionError::BadRow(crate::RowKind::Task));
