@@ -618,16 +618,18 @@ io_ring	const CQE_F_QUEUED	u32=1<<1
 io_ring	const CQE_F_REFUSED	u32=1<<0
 io_ring	const CQ_ENTRIES	usize=1048
 io_ring	const CQ_HEAD	usize=1040
+io_ring	const CQ_ENTRY_SIZE	usize=16
 io_ring	const CQ_SIZE	u32=32
 io_ring	const CQ_TAIL	usize=1044
 io_ring	const DATA	usize=1560
 io_ring	const DATA_SIZE	usize=2048
 io_ring	const DEADLINE	usize=3616
 io_ring	const HEADER	usize=0
+io_ring	const GEOMETRY	usize=DEADLINE+8
 io_ring	const IO_RING_MAJOR	u16=1
 io_ring	const IO_RING_MINOR	u16=0
 io_ring	const IO_RING_MIN_MINOR	u16=0
-io_ring	const IO_RING_MIN_SIZE	usize=RING_LAYOUT_SIZE
+io_ring	const IO_RING_MIN_SIZE	usize=3672
 io_ring	const IO_RING_VERSION	Header=Header::new(IO_RING_MAJOR,IO_RING_MINOR,RING_LAYOUT_SIZE)
 io_ring	const OP_BLOCK_READ	u16=20
 io_ring	const OP_BLOCK_WRITE	u16=21
@@ -645,9 +647,9 @@ io_ring	const OP_NOP	u16=0
 io_ring	const OP_NOTIFY_WAIT	u16=17
 io_ring	const OP_SQPOLL_START	u16=18
 io_ring	const OP_TIMER	u16=16
-io_ring	const RING_LAYOUT_SIZE	usize=DEADLINE+8
+io_ring	const RING_LAYOUT_SIZE	usize=GEOMETRY+core::mem::size_of::<Geometry>()
 io_ring	const SQE_ADDR	u8=1<<3
-io_ring	const SQE_FIELDS_ALL	u8=SQE_P0|SQE_P1|SQE_P2|SQE_ADDR|SQE_REG
+io_ring	const SQE_FIELDS_ALL	u8=SQE_P0|SQE_P1|SQE_P2|SQE_ADDR|SQE_REG|SQE_P3
 io_ring	const SQE_F_FIXED	u16=1<<1
 io_ring	const SQE_F_KNOWN	u16=SQE_F_LINK|SQE_F_FIXED
 io_ring	const SQE_F_LINK	u16=1<<0
@@ -655,15 +657,75 @@ io_ring	const SQE_P0	u8=1<<0
 io_ring	const SQE_P1	u8=1<<1
 io_ring	const SQE_P2	u8=1<<2
 io_ring	const SQE_REG	u8=1<<4
+io_ring	const SQE_P3	u8=1<<5
 io_ring	const SQ_ENTRIES	usize=16
 io_ring	const SQ_FLAGS	usize=3608
+io_ring	const SQ_ENTRY_SIZE	usize=32
 io_ring	const SQ_F_NEED_WAKEUP	u32=1<<1
 io_ring	const SQ_F_SQPOLL	u32=1<<0
 io_ring	const SQ_HEAD	usize=8
 io_ring	const SQ_SIZE	u32=32
 io_ring	const SQ_TAIL	usize=12
 io_ring	fn sqe_fields	pub const fn sqe_fields(op:u16,fixed:bool)->u8
+io_ring	field CqEntry.flags	#2 u32
+io_ring	field CqEntry.result	#1 i32
+io_ring	field CqEntry.user_data	#0 u64
+io_ring	field Geometry.cq_entries	#7 u32
+io_ring	field Geometry.cq_head_off	#4 u32
+io_ring	field Geometry.cq_off	#6 u32
+io_ring	field Geometry.cq_tail_off	#5 u32
+io_ring	field Geometry.data_len	#9 u32
+io_ring	field Geometry.data_off	#8 u32
+io_ring	field Geometry.map_len	#10 u32
+io_ring	field Geometry.reserved	#11 u32
+io_ring	field Geometry.sq_entries	#3 u32
+io_ring	field Geometry.sq_head_off	#0 u32
+io_ring	field Geometry.sq_off	#2 u32
+io_ring	field Geometry.sq_tail_off	#1 u32
+io_ring	field IoRing.cq_entries	#6 [CqEntry;CQ_SIZE as usize]
+io_ring	field IoRing.cq_head	#4 AtomicU32
+io_ring	field IoRing.cq_tail	#5 AtomicU32
+io_ring	field IoRing.data_buf	#7 [u8;DATA_SIZE]
+io_ring	field IoRing.deadline	#9 AtomicU64
+io_ring	field IoRing.geometry	#10 Geometry
+io_ring	field IoRing.header	#0 AtomicU64
+io_ring	field IoRing.sq_entries	#3 [SqEntry;SQ_SIZE as usize]
+io_ring	field IoRing.sq_flags	#8 AtomicU32
+io_ring	field IoRing.sq_head	#1 AtomicU32
+io_ring	field IoRing.sq_tail	#2 AtomicU32
+io_ring	field SqEntry.addr	#5 u16
+io_ring	field SqEntry.flags	#1 u16
+io_ring	field SqEntry.opcode	#0 u16
+io_ring	field SqEntry.param0	#2 u32
+io_ring	field SqEntry.param1	#3 u32
+io_ring	field SqEntry.param2	#4 u32
+io_ring	field SqEntry.param3	#7 u32
+io_ring	field SqEntry.reg	#6 u16
+io_ring	field SqEntry.user_data	#8 u64
+io_ring	fn Geometry::fits	pub const fn fits(&self)->bool
+io_ring	fn Geometry::of_constants	pub const fn of_constants(map_len:u32)->Self
 ipc_msg	@status	report
+io_ring	offset IoRing.cq_entries	CQ_ENTRIES
+io_ring	offset IoRing.cq_head	CQ_HEAD
+io_ring	offset IoRing.cq_tail	CQ_TAIL
+io_ring	offset IoRing.data_buf	DATA
+io_ring	offset IoRing.deadline	DEADLINE
+io_ring	offset IoRing.geometry	GEOMETRY
+io_ring	offset IoRing.header	HEADER
+io_ring	offset IoRing.sq_entries	SQ_ENTRIES
+io_ring	offset IoRing.sq_flags	SQ_FLAGS
+io_ring	offset IoRing.sq_head	SQ_HEAD
+io_ring	offset IoRing.sq_tail	SQ_TAIL
+io_ring	offset SqEntry.param3	20
+io_ring	offset SqEntry.user_data	24
+io_ring	size CqEntry	CQ_ENTRY_SIZE
+io_ring	size Geometry	48
+io_ring	size IoRing	RING_LAYOUT_SIZE
+io_ring	size SqEntry	SQ_ENTRY_SIZE
+io_ring	struct CqEntry	repr(C) fields=3
+io_ring	struct Geometry	repr(C) fields=12
+io_ring	struct IoRing	repr(C) fields=11
+io_ring	struct SqEntry	repr(C) fields=9
 ipc_msg	align MsgDesc	8
 ipc_msg	const CAP_MODE_DUP	u8=2
 ipc_msg	const CAP_MODE_MOVE	u8=1
@@ -1179,6 +1241,16 @@ libsys	field Request.slot	#1 usize
 libsys	field Request.words	#3 Words
 libsys	field Ring.cap	#0 Cap<IoRing>
 libsys	field Ring.va	#1 usize
+libsys	field Ring.cq	#8 usize
+libsys	field Ring.cq_head	#6 usize
+libsys	field Ring.cq_mask	#9 u32
+libsys	field Ring.cq_tail	#7 usize
+libsys	field Ring.data	#10 usize
+libsys	field Ring.data_len	#11 u32
+libsys	field Ring.sq	#4 usize
+libsys	field Ring.sq_head	#2 usize
+libsys	field Ring.sq_mask	#5 u32
+libsys	field Ring.sq_tail	#3 usize
 libsys	field RingStats.timeouts	#2 u64
 libsys	field RingStats.waits	#0 u64
 libsys	field RingStats.wakes	#1 u64
@@ -1241,8 +1313,10 @@ libsys	fn Ring::cap	pub fn cap(&self)->CapRef<'_,IoRing>
 libsys	fn Ring::connect	pub fn connect(&self,socket:CapRef<'_,Socket>,off:u32,tag:u64)->bool
 libsys	fn Ring::data	pub fn data(&self)->*mut u8
 libsys	fn Ring::needs_wakeup	pub fn needs_wakeup(&self)->bool
+libsys	fn Ring::data_len	pub fn data_len(&self)->usize
 libsys	fn Ring::nop	pub fn nop(&self,tag:u64)->bool
 libsys	fn Ring::polled	pub fn polled(&self)->bool
+libsys	fn Ring::page	pub fn page(&self)->*mut u8
 libsys	fn Ring::pop	pub fn pop(&self)->Option<Cqe>
 libsys	fn Ring::push_raw	pub fn push_raw(&self,opcode:u16,flags:u16,p:[u32;3],addr_reg:u32,tag:u64)->bool
 libsys	fn Ring::read	pub fn read(&self,file:CapRef<'_,File>,dst:Buf,tag:u64)->bool
@@ -1500,7 +1574,7 @@ libsys	struct PiSelf	repr(Rust) tuple(u32)
 libsys	struct Ready	repr(Rust) fields=3
 libsys	struct Regs	repr(Rust) tuple(u32)
 libsys	struct Request	repr(Rust) fields=6
-libsys	struct Ring	repr(Rust) fields=2
+libsys	struct Ring	repr(Rust) fields=12
 libsys	struct RingStats	repr(Rust) fields=3
 libsys	struct Spawned	repr(Rust) fields=2
 libsys	struct Stop	repr(Rust) fields=3
@@ -1530,14 +1604,12 @@ libsys	use azos_abi::io_ring::CQE_F_DURABLE	re-export
 libsys	use azos_abi::io_ring::CQE_F_HANDLE	re-export
 libsys	use azos_abi::io_ring::CQE_F_QUEUED	re-export
 libsys	use azos_abi::io_ring::CQE_F_REFUSED	re-export
-libsys	use azos_abi::io_ring::CQ_ENTRIES	re-export
-libsys	use azos_abi::io_ring::CQ_HEAD	re-export
-libsys	use azos_abi::io_ring::CQ_SIZE	re-export
-libsys	use azos_abi::io_ring::CQ_TAIL	re-export
-libsys	use azos_abi::io_ring::DATA	re-export
-libsys	use azos_abi::io_ring::DATA_SIZE	re-export
+libsys	use azos_abi::io_ring::CQ_ENTRY_SIZE	re-export
+libsys	use azos_abi::io_ring::CqEntry	re-export
 libsys	use azos_abi::io_ring::DEADLINE	re-export
 libsys	use azos_abi::io_ring::HEADER	re-export
+libsys	use azos_abi::io_ring::GEOMETRY	re-export
+libsys	use azos_abi::io_ring::Geometry	re-export
 libsys	use azos_abi::io_ring::IO_RING_MAJOR	re-export
 libsys	use azos_abi::io_ring::IO_RING_MINOR	re-export
 libsys	use azos_abi::io_ring::IO_RING_MIN_MINOR	re-export
@@ -1562,13 +1634,11 @@ libsys	use azos_abi::io_ring::OP_TIMER	re-export
 libsys	use azos_abi::io_ring::RING_LAYOUT_SIZE	re-export
 libsys	use azos_abi::io_ring::SQE_F_FIXED	re-export
 libsys	use azos_abi::io_ring::SQE_F_LINK	re-export
-libsys	use azos_abi::io_ring::SQ_ENTRIES	re-export
+libsys	use azos_abi::io_ring::SQ_ENTRY_SIZE	re-export
 libsys	use azos_abi::io_ring::SQ_FLAGS	re-export
 libsys	use azos_abi::io_ring::SQ_F_NEED_WAKEUP	re-export
 libsys	use azos_abi::io_ring::SQ_F_SQPOLL	re-export
-libsys	use azos_abi::io_ring::SQ_HEAD	re-export
-libsys	use azos_abi::io_ring::SQ_SIZE	re-export
-libsys	use azos_abi::io_ring::SQ_TAIL	re-export
+libsys	use azos_abi::io_ring::SqEntry	re-export
 libsys	use azos_abi::ipc_msg::CapDesc	re-export
 libsys	use azos_abi::ipc_msg::MsgDesc	re-export
 libsys	use azos_abi::ipc_msg::self as ipc_msg_abi	re-export
