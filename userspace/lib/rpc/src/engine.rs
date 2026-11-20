@@ -107,7 +107,8 @@ pub struct Rpc<H: Host, L: Link> {
     pub link: L,
     cfg: Config,
     policy: Policy,
-    catalog: &'static [Service],
+    /// `None` (a null pointer, so all zeros) until [`Rpc::set_catalog`].
+    catalog: Option<&'static [Service]>,
     sessions: [Session; MAX_SESSIONS],
     /// Handshakes answered and not yet confirmed (see [`Pending`]).
     pending: [Pending; MAX_SESSIONS],
@@ -215,12 +216,19 @@ fn u32_le(b: &[u8]) -> Option<u32> {
 }
 
 impl<H: Host, L: Link> Rpc<H, L> {
-    /// A server over `link`, carrying the interfaces of `catalog`. **Nothing is
-    /// set**: [`Rpc::configure`] gives it its node id and timings, and
-    /// [`Rpc::set_policy`] its peers and exports (until then it exports
-    /// nothing and knows no peer). Every field starts as zeros, so a `static`
-    /// server costs no bytes in the image.
+    /// A server over `link`, carrying the interfaces of `catalog`.
     pub const fn new(host: H, link: L, catalog: &'static [Service]) -> Self {
+        let mut rpc = Self::empty(host, link);
+        rpc.catalog = Some(catalog);
+        rpc
+    }
+
+    /// A server that carries no interface until [`Rpc::set_catalog`]. **Nothing
+    /// is set**: [`Rpc::configure`] gives it its node id and timings, and
+    /// [`Rpc::set_policy`] its peers and exports (until then it exports
+    /// nothing and knows no peer). Every field starts as zeros (given an all-zero
+    /// `host` and `link`), so a `static` server costs no bytes in the image.
+    pub const fn empty(host: H, link: L) -> Self {
         Rpc {
             host,
             link,
@@ -239,7 +247,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 cookie_load: 0,
             },
             policy: Policy::NONE,
-            catalog,
+            catalog: None,
             sessions: [Session::free(), Session::free(), Session::free(), Session::free()],
             pending: [Pending::free(), Pending::free(), Pending::free(), Pending::free()],
             floors: [HelloFloor::NONE; PEERS_MAX],
@@ -267,6 +275,15 @@ impl<H: Host, L: Link> Rpc<H, L> {
             revoke_bound_ns: 0,
             minted_iface: [[0; MINTED_CAP]; MAX_SESSIONS],
         }
+    }
+
+    /// The interfaces this node carries; once, before the first frame.
+    pub fn set_catalog(&mut self, catalog: &'static [Service]) {
+        self.catalog = Some(catalog);
+    }
+
+    fn catalog(&self) -> &'static [Service] {
+        self.catalog.unwrap_or(&[])
     }
 
     /// The node's id and timings (see [`Config`]); once, before the first frame.
@@ -345,7 +362,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
     fn grants_for(&mut self, class: &Name) -> ([u32; IFACES_MAX], u8) {
         let mut ids = [0u32; IFACES_MAX];
         let mut n = 0;
-        for s in self.catalog {
+        for s in self.catalog() {
             if n == IFACES_MAX {
                 break;
             }
@@ -1068,7 +1085,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             return refuse(self, IdlError::Malformed);
         }
         let (id, op) = (header_id(req.words[0]), header_op(req.words[0]));
-        let Some(svc) = policy::find(self.catalog, id) else { return refuse(self, IdlError::BadInterface) };
+        let Some(svc) = policy::find(self.catalog(), id) else { return refuse(self, IdlError::BadInterface) };
         let Some(info) = svc.op(op) else { return refuse(self, IdlError::BadOp) };
         let Some(delivery) = info.delivery() else {
             // An op that says nothing about being resent crosses no link.
@@ -1331,7 +1348,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         let (id, op) = (header_id(desc.words[0]), header_op(desc.words[0]));
         let refuse_n = [id as u64, op as u64, IdlError::Refused.status()];
         // Exported to this peer's class, and an op that says how it is delivered.
-        let svc = policy::find(self.catalog, id).filter(|_| self.sessions[si].grants(id));
+        let svc = policy::find(self.catalog(), id).filter(|_| self.sessions[si].grants(id));
         let Some(svc) = svc else {
             self.journal.refuse(now, peer, session, h.seq, session, refuse_n);
             return self.reply_status(si, h, IdlError::Refused, false);
@@ -1687,7 +1704,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             (s.granted, s.n_granted as usize, s.class)
         };
         for &id in &ids[..n] {
-            let held = policy::find(self.catalog, id)
+            let held = policy::find(self.catalog(), id)
                 .and_then(|svc| self.policy.export(svc.name, &class))
                 .is_some_and(|e| self.host.endpoint(e.index).is_some());
             if !held {

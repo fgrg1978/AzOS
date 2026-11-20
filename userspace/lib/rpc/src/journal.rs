@@ -21,11 +21,14 @@ pub struct Journal {
     total: u64,
 }
 
+/// A slot nothing was written to: all zeros, so an empty journal costs no image bytes.
+const BLANK: ProvenanceRecord = ProvenanceRecord { version: 0, ..ProvenanceRecord::new(0, 0, 0, [0; 3]) };
+
 impl Journal {
     /// Empty.
     pub const fn new() -> Journal {
         Journal {
-            recs: [ProvenanceRecord::new(0, 0, 0, [0; 3]); JOURNAL_CAP],
+            recs: [BLANK; JOURNAL_CAP],
             total: 0,
         }
     }
