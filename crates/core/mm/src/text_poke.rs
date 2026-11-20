@@ -1,67 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The one controlled write path into kernel text (TRACE: static
-//! keys; Kconfig `KTRACE_STATIC_KEYS`). Linux's `text_poke`, for single
-//! aligned 32-bit instructions.
+//! The one write path into kernel text (static keys, `KTRACE_STATIC_KEYS`):
+//! one aligned 32-bit instruction, through a temporary RW, never-X alias.
 //!
-//! # W^X stays whole
+//! The text mapping stays RX. Before a write the text PTE must be execute and
+//! not write, so the alias is the only writable view; it is unmapped when
+//! idle. Every CPU's TLB for the alias VA is shot down once a batch is done.
 //!
-//! The kernel text is mapped read-execute and nothing here changes that
-//! mapping. A word is written through an ALIAS: one page-sized slot of
-//! kernel VA above the RAM map, mapped read-write and never executable to
-//! the frame that holds the instruction, for the duration of one write, then
-//! unmapped. Before every write the text page's own PTE is read and the write
-//! is refused unless it is execute and not write, so the alias is provably
-//! the only writable view of that frame the write used, and while no write is
-//! in progress the alias is unmapped (`alias_mapped` reads it back). Every
-//! CPU's TLB is shot down for the alias VA once a batch is done.
+//! Both the old and the new instruction are complete and correct (the branch
+//! target re-tests the runtime mask), so a CPU that runs the site mid-write
+//! only needs to see one word or the other.
 //!
-//! # SMP: patched live, justified per ISA
+//! * aarch64: NOP and B may be modified while another PE executes them
+//!   (ARM ARM B2.2.5). After the write: clean to the point of unification,
+//!   then `IC IALLUIS` + `DSB ISH` + `ISB`.
+//! * riscv64: no such list. An aligned 32-bit store is seen as the old word
+//!   or the new one, never a tear; sites are 4-byte, 4-aligned, and
+//!   unrelaxed. After: `fence rw,rw`, `fence.i`, and the SBI remote `fence.i`.
 //!
-//! A site is one naturally aligned 32-bit instruction swapped for another
-//! complete instruction (a nop and a branch); both are correct code at any
-//! moment (the branch target re-tests the runtime mask), so a CPU that runs
-//! the site while it changes only needs to see one word or the other.
+//! The lock is taken interrupts-masked, but waited for with the waiter's own
+//! interrupt state ([`lock_text`]). On x86_64 the holder waits, interrupts
+//! masked, for every CPU's serialising IPI; a CPU spinning masked would never
+//! take it.
 //!
-//! * aarch64: NOP and B are in the ARM ARM's list of instructions that may
-//!   be modified while another PE executes them without synchronisation
-//!   (B2.2.5, "Concurrent modification and execution of instructions").
-//!   After the write: the alias line is cleaned to the point of
-//!   unification, then `IC IALLUIS` + `DSB ISH` + `ISB`; another PE picks
-//!   the new word up at its next context-synchronisation event.
-//! * riscv64: the ISA gives no such list; the argument is the one Linux's
-//!   riscv jump labels rely on (`arch/riscv/kernel/jump_label.c`, no
-//!   stop_machine): an aligned 32-bit store of a whole instruction is seen by
-//!   instruction fetch as the old or the new word, never a tear, and the
-//!   sites are assembled 4-byte, 4-aligned and unrelaxed for exactly that.
-//!   After the write: `fence rw,rw`, `fence.i`, and the SBI remote `fence.i`
-//!   on every hart. (Linux takes stop_machine on riscv only for ftrace's
-//!   two-instruction sequences.)
-//!
-//! Writes are serialised by one lock taken with interrupts masked, so the
-//! alias is only ever one page at a time and only on the CPU that holds it.
-//! It is waited for with interrupts as the waiter had them ([`lock_text`]):
-//! on x86_64 the holder waits, interrupts masked, for every CPU to take its
-//! serialising IPI, which a CPU spinning with interrupts masked never would.
-//!
-//! # Livepatch (Kconfig `LIVEPATCH`)
-//!
-//! The signed kernel livepatch (`kernel/src/boot/livepatch.rs`) writes through
-//! the same alias, with two more doors: [`write_bytes`] for a replacement body
-//! (several pages of code nothing runs yet, written page by page into the
-//! pool) and [`write_bp5`] for x86_64, which has no instruction a CPU may
-//! fetch while it changes. The format and the checks are in [`patch`].
-//!
-//! # x86_64: the `int3` sequence
-//!
-//! The five bytes at a function entry go from the one `nopl` to a `jmp
-//! rel32` (or back) in three writes, each followed by the serialising IPI of
-//! `icache_sync_all`: the first byte becomes `int3`, the other four are
-//! written, the first byte is written. A CPU that fetches the site between
-//! the first write and the last takes the breakpoint, and [`bp_resume`] (called
-//! from the kernel `#BP` arm) hands it the address to continue at, as if the
-//! new instruction were already there. The same discipline as Linux's
-//! `text_poke_bp`, without its batching.
+//! Livepatch uses the same alias: [`write_bytes`] for a body nothing runs
+//! yet, and [`write_bp5`] on x86_64. The five entry bytes become `int3`, then
+//! the other four, then the first byte, each followed by `icache_sync_all`.
+//! A fetch in between takes `#BP`; [`bp_resume`] continues as if the new
+//! instruction were already there.
 
 use crate::vmm;
 use azos_arch::{ArchPlatform, ARCH};
@@ -101,20 +67,15 @@ pub enum PokeError {
     /// The resident monitor refused the word (VIRT_SPLIT): not a site it
     /// was given at the image lock, or not one of that site's two forms.
     Refused,
-    /// Kept for the error's users; no longer returned: a 2-byte-aligned
-    /// instruction ([`write_insns_boot`]) that straddles a page is written
-    /// through two adjacent alias pages mapped before either half.
+    /// A 2-byte-aligned instruction ([`write_insns_boot`]) that straddles a
+    /// page is written through two alias pages, both mapped before either half.
     CrossesPage,
 }
 
-/// Take `l` with interrupts masked, as `lock_irqsave` does, but wait for it
-/// with them as the caller had them: a failed try puts them back before the
-/// next. The holder of a text-write lock (this module's, or a caller's around
-/// a batch of writes, the static keys' `KEYS`) waits with interrupts masked
-/// for every CPU's TLB shootdown and instruction-fetch IPIs on x86_64
-/// ([`sync_all`]); a CPU spinning for the same lock with interrupts masked
-/// would never take them, and the two would wait on each other. Held, it is
-/// the ordinary irqsave guard.
+/// Take `l` interrupts-masked, but wait with the caller's interrupt state.
+/// On x86_64 the holder waits, masked, for every CPU's shootdown and
+/// instruction-fetch IPI ([`sync_all`]); a spinner that was also masked would
+/// never take them.
 pub fn lock_text<T>(l: &SpinLock<T>) -> IrqSaveGuard<'_, T> {
     loop {
         if let Some(g) = l.try_lock_irqsave() {
@@ -128,10 +89,9 @@ pub fn lock_text<T>(l: &SpinLock<T>) -> IrqSaveGuard<'_, T> {
 const ALIAS_TRIES: usize = 8;
 const SLOT: usize = 2 << 20;
 
-/// Set the patcher up: pick an unmapped kernel VA above the RAM map and
-/// build its page-table path now, before any user page table copies the
-/// kernel's upper levels (riscv64 shares them by reference from then on).
-/// `text_*` bound what may be written. Returns the alias VA.
+/// Pick an unmapped kernel VA above the RAM map and build its page-table
+/// path now, before any user table copies the kernel's upper levels (riscv64
+/// shares them by reference from then on). Returns the alias VA.
 pub fn init(text_start: usize, text_end: usize) -> Option<usize> {
     let kpt = vmm::kernel_pagetable();
     let ram_end = vmm::ram_end();
@@ -192,17 +152,11 @@ pub fn write_words(words: &[(usize, u32)]) -> Result<usize, PokeError> {
     write_impl(words, false)
 }
 
-/// [`write_words`] for boot-once sites (N2b: the `SpinWait` probe
-/// sites), which may also sit at 2 mod 4 on riscv64 (a 4-byte instruction
-/// in compressed code, where the alignment padding a 4-aligned site needs
-/// would cost a `c.nop` on every pass). Such a word is written as its two
-/// halves, low then high, through one alias mapping, or through two adjacent
-/// alias pages when it straddles a text page (both mapped before the first
-/// half, so only the store sequence runs between the halves either way: a
-/// layout that put a site at offset 0xffe used to refuse it and leave the
-/// whole batch after it linked). Precondition: no other CPU runs the kernel text yet
-/// (the boot CPU before `wake_secondaries`), and the caller is not itself
-/// running the site; between the two halves only the store sequence runs.
+/// [`write_words`] for boot-once sites, which may sit at 2 mod 4 on riscv64
+/// (a 4-byte instruction in compressed code). Written as two halves, low then
+/// high, through one alias or two adjacent alias pages when it straddles
+/// (both mapped before the first half, so only the stores run between them).
+/// No other CPU runs kernel text yet, and the caller is not on the site.
 pub fn write_insns_boot(words: &[(usize, u32)]) -> Result<usize, PokeError> {
     write_impl(words, true)
 }
@@ -317,12 +271,9 @@ fn write_impl(words: &[(usize, u32)], halves: bool) -> Result<usize, PokeError> 
     res.map(|()| done)
 }
 
-/// Write `bytes` into the kernel text at `va` (any alignment, any length,
-/// across pages), one alias mapping per page, then make every CPU's
-/// instruction fetch see them. For code nothing is running yet: unlike
-/// [`write_words`] it gives no instruction-at-a-time guarantee, so it is for
-/// a body in the livepatch pool and for the single bytes of [`write_bp5`].
-/// Returns the bytes written; stops at the first refusal.
+/// Write `bytes` at `va`, one alias mapping per page, then sync instruction
+/// fetch. No instruction-at-a-time guarantee: a body nothing runs yet, or the
+/// single bytes of [`write_bp5`]. Stops at the first refusal.
 pub fn write_bytes(va: usize, bytes: &[u8]) -> Result<usize, PokeError> {
     let alias = alias().ok_or(PokeError::Unavailable)?;
     let (ts, te) = (TEXT_START.load(Ordering::Relaxed), TEXT_END.load(Ordering::Relaxed));
@@ -380,14 +331,10 @@ static BP_REFS: AtomicUsize = AtomicUsize::new(0);
 /// takes in turn).
 static BP_LOCK: SpinLock<()> = SpinLock::new(());
 
-/// x86_64: replace the five bytes `old` at `site` with `new` by the `int3`
-/// sequence (module doc). `old` is what the caller read there and checked.
-/// On a refusal the five bytes of `old` are put back whole (tail first, head
-/// last) while the `int3` is still in place and [`BP_SITE`] still set, so a CPU
-/// that fetches the site meanwhile takes the breakpoint and continues as the
-/// old instruction, never on a new tail under the old first byte. If even that
-/// is refused the site is left armed: the trap stays handled (as `old`) and
-/// every later call is refused.
+/// Replace five bytes `old` at `site` with `new` by the `int3` sequence.
+/// On refusal `old` is put back tail-first while the `int3` and [`BP_SITE`]
+/// are still in place, so a fetch continues as the old instruction. If that
+/// also fails the site stays armed and later calls are refused.
 pub fn write_bp5(site: usize, old: &[u8; 5], new: &[u8; 5]) -> Result<(), PokeError> {
     let _g = lock_text(&BP_LOCK);
     if BP_SITE.load(Ordering::SeqCst) != 0 {

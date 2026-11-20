@@ -1,27 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The buddy allocator over the frame descriptors, and the per-hart order-0
-//! caches that sit in front of it.
+//! Buddy allocator over the frame descriptors, plus per-hart order-0 caches.
+//! Touches only a [`FrameTable`] and its lists; `pmm` owns the lock.
 //!
-//! Pure data-structure code: it touches only a [`FrameTable`] and its own
-//! lists, takes no lock and reads no CPU state, so the host can link it
-//! (`tests/host/mm-tests`, `#[path]`). `pmm.rs` owns the statics, the lock and
-//! the interrupt masking that make these calls safe on a board.
-//!
-//! # Blocks
-//!
-//! A free block of order `k` is `2^k` frames starting at a frame number
-//! divisible by `2^k` (absolute, from physical address 0). Only the first
-//! frame of a free block is linked into a list and carries the block's order;
-//! every frame of it, head or not, has `F_FREE` set, so the state of any one
-//! frame can be answered without searching for its block. A block's buddy is
-//! `pfn ^ (1 << order)`; if that frame lies outside the table the block has no
-//! buddy and never merges.
-//!
-//! # Orders
-//!
-//! `0..=MAX_ORDER` (Kconfig `PMM_MAX_ORDER`). Blocks bigger than `MAX_ORDER`
-//! are never formed: RAM is seeded as maximal blocks of at most that order.
+//! A free block of order `k` is `2^k` frames at a frame number divisible by
+//! `2^k` (absolute from physical address 0). Only the head is linked and
+//! carries `order`; every frame has `F_FREE`, so one frame's state needs no
+//! search. Its buddy is `pfn ^ (1 << order)`; a buddy outside the table never
+//! merges. Orders are `0..=MAX_ORDER`; RAM is seeded in blocks no larger.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::frame::{
@@ -41,12 +27,10 @@ pub const fn order_for(frames: usize) -> usize {
 /// LIFO order (Kconfig `ALLOC_RANDOM`).
 static SEED: AtomicU64 = AtomicU64::new(0);
 
-/// Stir one random word into the seed every [`Buddy`] draws its placement
-/// bits from (Kconfig `ALLOC_RANDOM`). Lock-free, so a caller that holds no
-/// page-allocator lock can feed it; a list takes the new seed at its next
-/// `alloc` or `release`. The one-time rotation is not done there: it walks
-/// the lists, so it runs from [`Buddy::reseed`] at boot (`pmm::shuffle`).
-/// A word of 0 is ignored (0 is the "none yet" mark).
+/// Fold one word into the placement seed (`ALLOC_RANDOM`). Lock-free: a
+/// caller with no page-allocator lock can feed it, and the list picks the
+/// seed up on its next `alloc` or `release`. Rotation walks the lists, so it
+/// runs from [`Buddy::reseed`], not here. `0` is the "none yet" mark.
 pub fn stir(word: u64) {
     if azos_limits::ALLOC_RANDOM && word != 0 {
         SEED.fetch_add(word | 1, Ordering::Relaxed);
