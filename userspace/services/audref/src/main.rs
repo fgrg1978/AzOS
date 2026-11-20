@@ -36,22 +36,18 @@ use sink::{Sink, BATCH};
 /// The period's lines, in `.bss`.
 static LINES: sys::Lock<[u8; BATCH]> = sys::Lock::new([0; BATCH]);
 
-/// The tree the row grants, beneath the root directory.
-const DIR: &[u8] = b"fat/AUDIT/";
-
-/// The volume, over libsys: opens are beneath the root `Cap<Dir>`, and the
-/// write authority is the row's `/fat/AUDIT` tree.
+/// The volume, over libsys: opens are beneath the row's own directory, the
+/// `/fat/AUDIT` tree it may write.
 struct SysVol {
     root: CapRef<'static, Dir>,
 }
 
 impl SysVol {
-    /// `fat/AUDIT/SECn.TXT\0` for `name`.
+    /// `SECn.TXT\0` for `name`.
     fn path(name: &[u8]) -> ([u8; 32], usize) {
         let mut p = [0u8; 32];
-        p[..DIR.len()].copy_from_slice(DIR);
-        p[DIR.len()..DIR.len() + name.len()].copy_from_slice(name);
-        (p, DIR.len() + name.len())
+        p[..name.len()].copy_from_slice(name);
+        (p, name.len())
     }
 }
 
@@ -107,8 +103,8 @@ fn run() -> i32 {
             return 0;
         }
     };
-    let Ok(root) = sys::fs::root() else {
-        say(b"audref: no root directory granted\n");
+    let Ok(root) = sys::fs::own_dir() else {
+        say(b"audref: no directory granted\n");
         return 0;
     };
     let hz = region.ts_hz();

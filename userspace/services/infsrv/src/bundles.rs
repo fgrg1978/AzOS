@@ -39,20 +39,19 @@ fn fate_text(f: Fate) -> &'static [u8] {
 /// Load every bundle on the volume into `broker`.
 pub fn load_all(broker: &mut Broker, arena: &mut Arena<'_>) {
     let mut held = 0u32;
-    let Ok((root, fat)) = sys::fs::beneath_root(b"/fat\0") else { return };
+    let Ok(root) = sys::fs::own_dir() else { return };
     for index in 0..SCAN_MAX {
         let mut name = [0u8; sys::READDIR_NAME_BYTES];
-        let Ok(Some(entry)) = sys::fs::readdir_at(root, fat, index, &mut name) else { break };
+        let Ok(Some(entry)) = sys::fs::readdir_at(root, b".\0", index, &mut name) else { break };
         if entry.is_dir || !is_bundle(&name) {
             continue;
         }
         let n = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-        let mut path = [0u8; 5 + sys::READDIR_NAME_BYTES + 1];
-        path[..5].copy_from_slice(b"/fat/");
-        path[5..5 + n].copy_from_slice(&name[..n]);
-        let label = &path[5..5 + n];
+        let mut path = [0u8; sys::READDIR_NAME_BYTES + 1];
+        path[..n].copy_from_slice(&name[..n]);
+        let label = &path[..n];
 
-        let Ok(file) = sys::fs::open_at(root, sys::below_root(&path[..5 + n + 1]), sys::OpenFlags::READ) else {
+        let Ok(file) = sys::fs::open_at(root, &path[..n + 1], sys::OpenFlags::READ) else {
             Line::new(b"[infsrv] ").push(label).push(b": cannot be opened").print();
             continue;
         };

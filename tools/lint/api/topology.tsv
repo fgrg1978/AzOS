@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 1
+# api_level 2
 apply::enum RowSched	enum RowSched<'a>
 apply::enum RowSched/Apply { class_name: MaybeStr<'a>, declared: u8, priority: u8}	
 apply::enum RowSched/NoRow	
@@ -47,7 +47,7 @@ boot_admission::fn rt_rows	fn rt_rows(topo: &Topology<'_>) -> u64
 boot_admission::struct DeadlineStep	struct DeadlineStep @opaque
 boot_admission::struct Receipt	struct Receipt
 builder::const AUDIOD_ROW	const AUDIOD_ROW: bool = azos_limits::AUDIOD
-builder::const AUDREF_CAPS	const AUDREF_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPe...#7164af3657
+builder::const AUDREF_CAPS	const AUDREF_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPe...#46b93dd11e
 builder::const AUDREF_ROW	const AUDREF_ROW: bool = azos_limits::USERSPACE_AUDREF
 builder::const AUDREF_TREE	const AUDREF_TREE: &[u8] = b"/fat/AUDIT"
 builder::const AUTORUN_SERVER_PRIORITY	const AUTORUN_SERVER_PRIORITY: u8 = 15
@@ -69,6 +69,7 @@ builder::const EXT4D_CAPS	const EXT4D_CAPS: &[CapSpec] = &[CapSpec { kind: CapKi
 builder::const EXT4D_ROW	const EXT4D_ROW: bool = azos_limits::FS_EXT4_RING3
 builder::const FAKE_ENERGY_MODEL	#[cfg(all(feature = "energy-fake-model", not(feature = "energy-fake-balanced")))] const FAKE_ENERGY_...#d79297ed84
 builder::const FAKE_ENERGY_MODEL#2	#[cfg(feature = "energy-fake-balanced")] const FAKE_ENERGY_MODEL: &[u8] = br#" [energy] mode = "bala...#1ee207d81c
+builder::const FAT_TREE	const FAT_TREE: &[u8] = b"/fat"
 builder::const FLIGHT_ROW	const FLIGHT_ROW: bool = azos_limits::USERSPACE_FLIGHT
 builder::const HIDDRV_CAPS	const HIDDRV_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPe...#3cb9ff158a
 builder::const HIDDRV_ROW	const HIDDRV_ROW: bool = cfg!(feature = "usb-hid-ring3") && azos_limits::USERSPACE_HIDDRV
@@ -79,7 +80,7 @@ builder::const INPUTD_ROW	const INPUTD_ROW: bool = azos_limits::INPUTD && TERM_I
 builder::const KEYS_LOGIN_OPS	const KEYS_LOGIN_OPS: u64 = 1 <<11 | 1 <<14
 builder::const KEYS_SIGNER_OPS	const KEYS_SIGNER_OPS: u64 = 1 <<1 | 1 <<4 | 1 <<5
 builder::const KEYS_SSH_OPS	const KEYS_SSH_OPS: u64 = KEYS_SIGNER_OPS | 1 <<12 | 1 <<13 | 1 <<14
-builder::const KIBI_CAPS	const KIBI_CAPS: &[CapSpec] = if azos_limits::CONSOLE_LOCKDOWN { &[TMP_RW, ROOT_RO, WHY_ENTROPY] } e...#9b18119b10
+builder::const KIBI_CAPS	const KIBI_CAPS: &[CapSpec] = if azos_limits::CONSOLE_LOCKDOWN { &[KIBI_SCRATCH, ROOT_RO, WHY_ENTROP...#6737efa146
 builder::const KIBI_RECEIVES	const KIBI_RECEIVES: &[MaybeStr<'static>] = &[MaybeStr::from_bytes(b"term")]
 builder::const LINK_KEY_NODE_KEY_OPS	const LINK_KEY_NODE_KEY_OPS: u64 = 1 <<2
 builder::const LOGIND_ROW	const LOGIND_ROW: bool = azos_limits::CONSOLE_LOGIN && azos_limits::USERSPACE_LOGIND
@@ -93,12 +94,14 @@ builder::const PKGD_MEM_PAGES	const PKGD_MEM_PAGES: u32 = { let kb = azos_limits
 builder::const PKGD_ROW	const PKGD_ROW: bool = !azos_limits::HWCLASS_EMBEDDED && azos_limits::BOOT_SLOTS
 builder::const PKG_MEM_PAGES	const PKG_MEM_PAGES: u32 = (PKG_IMAGE_PAGES + (azos_limits::PKG_MAX_KB as u64).div_ceil(4)) as u32
 builder::const PORT_TOOL_CAPS	const PORT_TOOL_CAPS: &[CapSpec] = &[ROOT_RO, WHY_ENTROPY]
+builder::const PRIVATE_SCRATCH	const PRIVATE_SCRATCH: bool = !azos_limits::SHARED_TMP && !cfg!(feature = "shared-scratch-canary")
 builder::const PTPD_ROW	const PTPD_ROW: bool = azos_limits::PTPD
 builder::const REFLEX_ROW	const REFLEX_ROW: bool = azos_limits::USERSPACE_REFLEX
 builder::const RNGDRV_ROW	const RNGDRV_ROW: bool = cfg!(feature = "virtio-rng-ring3") && azos_limits::USERSPACE_RNGDRV
 builder::const RNGDRV_RT	const RNGDRV_RT: crate::deadline::SchedProfile = crate::deadline::SchedProfile { period_us: 1_000_00...#3030c2ca9a
 builder::const RPCQUIC_ROW	const RPCQUIC_ROW: bool = azos_limits::RPC_QUIC
 builder::const RTCDRV_ROW	const RTCDRV_ROW: bool = cfg!(feature = "rtc-ring3") && azos_limits::USERSPACE_RTCDRV
+builder::const SCRATCH_ROOT	const SCRATCH_ROOT: &[u8] = b"/tmp"
 builder::const SERVICE_PRIORITY	const SERVICE_PRIORITY: u8 = 24
 builder::const SH_LAUNCHES	const SH_LAUNCHES: &[(&[u8], bool)] = &[(TASK_TOOLBOX_IMAGE, azos_limits::USERSPACE_TOOLBOX), (TASK_...#40b5ec05db
 builder::const SH_LAUNCHES_DROPPED	const SH_LAUNCHES_DROPPED: usize = SH_LAUNCHES.len() - SH_LAUNCHES_KEPT
@@ -153,6 +156,7 @@ builder::const TERM_SCREEN_REGION	const TERM_SCREEN_REGION: bool = azos_limits::
 builder::const TOOL_PRIORITY	const TOOL_PRIORITY: u8 = 27
 builder::const VMMD_MEM_PAGES	const VMMD_MEM_PAGES: u32 = 44
 builder::const VMMD_ROW	const VMMD_ROW: bool = azos_limits::HV
+builder::const VMMD_TREE	const VMMD_TREE: &[u8] = b"/fat/VM"
 builder::const VMMD_VCPUS_MAX	const VMMD_VCPUS_MAX: usize = 16
 builder::const ZENOH_GW_ROW	const ZENOH_GW_ROW: bool = azos_limits::ZENOH_GW
 builder::fn console_gated	fn console_gated(logins: usize) -> bool
@@ -164,11 +168,12 @@ builder::fn login_call_withheld	fn login_call_withheld(spec: &CapSpec<'_>, login
 builder::fn manager_starts	fn manager_starts(r: &crate::types::TaskSpec<'_>) -> bool
 builder::fn manager_view_endpoints	fn manager_view_endpoints(topo: &Topology<'_>, row: &crate::types::TaskSpec<'_>, w: &mut impl core::fmt::Write) -> core::fmt::Result
 builder::fn moves_at_run_time	fn moves_at_run_time(r: &crate::types::TaskSpec<'_>) -> bool
+builder::fn scratch_of	fn scratch_of<'a>(topo: &crate::types::Topology<'a>, row: &crate::types::TaskSpec<'a>) -> Option<&'a [u8]>
 builder::fn sh_launch_kept	const fn sh_launch_kept(image: &[u8], carried: &[(&[u8], bool)]) -> bool
 builder::fn sshd_caps	const fn sshd_caps(coreutil_exec: bool) -> &'static [CapSpec<'static>]
 builder::fn term_input_ring	const fn term_input_ring(virtio_input: bool, ps2: bool, usb_hid: bool) -> bool
 builder::fn vmmd_pages	fn vmmd_pages(guests: &[crate::types::GuestSpec<'_>]) -> u64
-crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::const API_LEVEL	const API_LEVEL: u16 = 2
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	

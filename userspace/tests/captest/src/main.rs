@@ -730,13 +730,22 @@ pub extern "C" fn _start() -> ! {
     // Non-destructive on `/fat`: every image the gate builds is shared by
     // other rows, so the mutating FAT32 paths are covered by `tests/host/fs-tests`
     // on an in-memory volume, and here only what cannot change the image runs
-    // against it. The positive mkdir/rmdir work on the tmpfs `/tmp` instead.
+    // against it. The positive mkdir/rmdir work on the row's scratch on the
+    // tmpfs instead, `/tmp/AUTORUN`.
     {
         const E_NOTEMPTY: isize = -(sys::Status::NotEmpty as isize);
         const E_INVAL: isize = -(sys::Status::Invalid as isize);
         // Every name is beneath the task's root `Cap<Dir>` (read-only): the
-        // write authority is the row's tree on `/fat` and `/tmp`.
+        // write authority is the row's tree on `/fat` and its scratch.
         let root = root_dir();
+        // With `/tmp` shared (Kconfig SHARED_TMP) the row makes its scratch;
+        // without, the component manager does, perhaps after this row starts.
+        let _ = sys::posix::mkdir_at(root, sys::cstr!(b"tmp/AUTORUN"));
+        let mut waited = 0;
+        while sys::posix::stat_at(root, sys::cstr!(b"tmp/AUTORUN")).is_err() && waited < 200 {
+            sys::sleep(10);
+            waited += 1;
+        }
         let rc = |r: Result<(), sys::Status>| match r { Ok(()) => 0, Err(e) => e.to_syscall_ret() as isize };
         let mut st = [0u8; 48];
         let r = rc(sys::posix::statfs_at(root, sys::cstr!(b"fat"), &mut st));
@@ -763,8 +772,8 @@ pub extern "C" fn _start() -> ! {
         expect_errno(b"fsync_typed(0) [forged cap]", sys::posix::fsync_typed(0), -(sys::Status::Invalid as isize));
 
         // These five need a `Cap<File>` WRITE tree covering the
-        // path. The QEMU topology grants autorun `/fat` and `/tmp` (a tmpfs
-        // directory); everything else is refused with Denied before the
+        // path. The QEMU topology grants autorun `/fat` and its scratch (a
+        // tmpfs directory); everything else is refused with Denied before the
         // filesystem is asked, so the refusal says nothing about existence.
         const E_ACCES: isize = -(sys::Status::Denied as isize);
         expect_errno(b"truncate(/fat/NOSUCH.TXT) -> -ENOENT [tree /fat]",
@@ -776,8 +785,14 @@ pub extern "C" fn _start() -> ! {
                      rc(sys::posix::rename_at(root, sys::cstr!(b"fat/NOSUCH.TXT"), sys::cstr!(b"fat/not-an-8.3-name"))), E_INVAL);
         expect_errno(b"rename(/fat/HELLO.TXT -> /nomount/X) -> -EACCES [no tree on /nomount]",
                      rc(sys::posix::rename_at(root, sys::cstr!(b"fat/HELLO.TXT"), sys::cstr!(b"nomount/X"))), E_ACCES);
-        expect_errno(b"rmdir(/tmp/nosuchdir) -> -ENOENT", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/nosuchdir"))), E_NOENT);
+        expect_errno(b"rmdir(/tmp/AUTORUN/nosuchdir) -> -ENOENT", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/AUTORUN/nosuchdir"))), E_NOENT);
         expect_errno(b"rmdir(/nosuch) -> -EACCES [no tree on /]", rc(sys::posix::rmdir_at(root, sys::cstr!(b"nosuch"))), E_ACCES);
+        if !azos_limits::SHARED_TMP {
+            expect_errno(b"mkdir(/tmp/SH/captest.d) -> -EACCES [another row's scratch]",
+                         rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/SH/captest.d"))), E_ACCES);
+            expect_errno(b"mkdir(/tmp/captest.d) -> -EACCES [/tmp is no row's to share]",
+                         rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d"))), E_ACCES);
+        }
         expect_errno(b"unlink(/nosuch/x) -> -EACCES [no tree on /nosuch]",
                      rc(sys::posix::unlink_at(root, sys::cstr!(b"nosuch/x"))), E_ACCES);
         expect_errno(b"mkdir(/captest.d) -> -EACCES [no tree on /]",
@@ -793,14 +808,14 @@ pub extern "C" fn _start() -> ! {
                      rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/../../tmp/x"))), E_INVAL);
         expect_errno(b"mkdir_at(root, /tmp/x) -> -EINVAL [an absolute name]",
                      rc(sys::posix::mkdir_at(root, sys::cstr!(b"/tmp/x"))), E_INVAL);
-        expect_errno(b"mkdir(/tmp/captest.d)", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
-        expect_errno(b"mkdir(/tmp/captest.d/x)", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/captest.d/x"))), 0);
-        expect_errno(b"rmdir(/tmp/captest.d) [not empty] -> -ENOTEMPTY",
-                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), E_NOTEMPTY);
-        expect_errno(b"rmdir(/tmp/captest.d/x) -> 0", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d/x"))), 0);
-        expect_errno(b"rmdir(/tmp/captest.d) -> 0", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), 0);
-        expect_errno(b"rmdir(/tmp/captest.d) again -> -ENOENT",
-                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/captest.d"))), E_NOENT);
+        expect_errno(b"mkdir(/tmp/AUTORUN/captest.d)", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/AUTORUN/captest.d"))), 0);
+        expect_errno(b"mkdir(/tmp/AUTORUN/captest.d/x)", rc(sys::posix::mkdir_at(root, sys::cstr!(b"tmp/AUTORUN/captest.d/x"))), 0);
+        expect_errno(b"rmdir(/tmp/AUTORUN/captest.d) [not empty] -> -ENOTEMPTY",
+                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/AUTORUN/captest.d"))), E_NOTEMPTY);
+        expect_errno(b"rmdir(/tmp/AUTORUN/captest.d/x) -> 0", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/AUTORUN/captest.d/x"))), 0);
+        expect_errno(b"rmdir(/tmp/AUTORUN/captest.d) -> 0", rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/AUTORUN/captest.d"))), 0);
+        expect_errno(b"rmdir(/tmp/AUTORUN/captest.d) again -> -ENOENT",
+                     rc(sys::posix::rmdir_at(root, sys::cstr!(b"tmp/AUTORUN/captest.d"))), E_NOENT);
 
         // `mkdir` and `unlink` reach FAT32 under `/fat` (they
         // used to know only the ramfs, so `mkdir /fat/X` answered -1), and

@@ -611,7 +611,7 @@ mod tests {
     ///
     /// **Canary.** `own-dir-first-canary`: the first of several is taken.
     #[test]
-    fn own_dir_is_the_naming_tree() {
+    fn own_dir_names_the_tree() {
         let d = |slot, w| azos_abi::cap::CapRef::<targets::Dir>::from_raw(word::<targets::Dir>(slot)).map(|d| (d, w));
         let pick = |v: Vec<Option<_>>| fs::sole_dir(v.into_iter()).map(|r| r.raw());
         assert_eq!(pick(vec![None, d(5, true), None]), Ok(word::<targets::Dir>(5)));
