@@ -90,6 +90,9 @@ irreversible-off-canary = []
 # agent's effect on a `full` row is not recorded.
 irreversible-inactive-canary = []
 agent-bare-canary = []
+# Gate canary only (host suite `actuation-tests`): the RC override's record
+# (`effect_gate::record_unrefused`) is refused by a queue at its effect limit.
+unrefused-refusable-canary = []
 # providers.rs: the devices phase is not ordered with the others
 # (`each_boot_phase_runs_once_and_in_order` goes red).
 devices-phase-canary = []

@@ -99,6 +99,9 @@ mod envelope;
 // Class::Irreversible: the record is durable before the op.
 #[cfg(test)]
 mod irreversible;
+// The RC override's record, never refused.
+#[cfg(test)]
+mod rc_override;
 #[cfg(test)]
 mod held;
 // R6: dry run and speculative chains.
