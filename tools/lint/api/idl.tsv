@@ -19,6 +19,7 @@ crate::const OP_EFFECT_PHYSICAL	const OP_EFFECT_PHYSICAL: u8 = 1 <<5
 crate::const OP_EFFECT_SHIFT	const OP_EFFECT_SHIFT: u32 = 3
 crate::const OP_IDEMPOTENT	const OP_IDEMPOTENT: u8 = 1
 crate::const OP_ONCE_ONLY	const OP_ONCE_ONLY: u8 = 4
+crate::const SERVE_UNSTABLE	const SERVE_UNSTABLE: bool = cfg!(any(feature = "unstable", feature = "unstable-served-canary"))
 crate::const STATUS_OK	const STATUS_OK: u64 = 0
 crate::enum Delivery	enum Delivery
 crate::enum Delivery/AtMostOnce	
@@ -49,6 +50,7 @@ crate::field OpInfo.rep_caps	u8
 crate::field OpInfo.rep_words	u8
 crate::field OpInfo.req_caps	u8
 crate::field OpInfo.req_words	u8
+crate::field OpInfo.unstable	bool
 crate::fn Cap::from_raw	const fn from_raw(handle: u32) -> Cap<T>
 crate::fn Cap::raw	const fn raw(self) -> u32
 crate::fn IdlError::from_status	const fn from_status(s: u64) -> Option<IdlError>

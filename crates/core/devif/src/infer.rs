@@ -28,7 +28,11 @@
 //!   `SpscSlots<SLOT_WORDS>` of `azos_rings::region` over their memory object,
 //!   so that the only calls are the ones that change authority (`attach`,
 //!   `detach`) and the sleep. This module defines the message and slot layouts
-//!   only; no service drives the queues yet and no test exercises them.
+//!   only; no service drives the queues yet and no test exercises them, so
+//!   `attach`, `detach`, [`Cmd`] and [`Completion`] are `#[unstable]`: outside
+//!   the ABI of the interface's level, and a server built without
+//!   `azos_idl::SERVE_UNSTABLE` answers the two ops `BadOp`. Only
+//!   [`Infer::infer`] and [`Done`] are the interface's ABI.
 //!
 //! The deadline and its clock travel in the message descriptor of the call
 //! (`MsgDesc::deadline`, `MsgDesc::clock_id`; the server reads the caller's
@@ -153,6 +157,8 @@ impl Wire for Done {
     }
 }
 
+/// Unstable, with [`Infer::attach`]: not an ABI layout yet.
+///
 /// One slot of the command queue: run `model_ref` on the tensors at `in_off`
 /// and `out_off` of the context's arena. The tensors' sizes are the model's,
 /// not the command's.
@@ -175,6 +181,8 @@ pub struct Cmd {
     pub clock_id: u32,
 }
 
+/// Unstable, with [`Infer::attach`]: not an ABI layout yet.
+///
 /// One slot of the completion queue: how the command `tag` ended. `code` is an
 /// outcome ([`crate::outcome`]) and `done` is meaningful only when it is `OK`
 /// (zero otherwise).
@@ -297,6 +305,7 @@ pub trait Infer {
     /// `done` for each. `BUSY` while a context is attached, `BAD_ARGUMENT` for
     /// a handle that is not a memory object of the right rights, `NOT_READY`
     /// when the service has no backend yet. Needs `WRITE`.
+    #[unstable]
     #[once_only]
     #[on_failure(degrade)]
     #[deadline_ns = 5_000_000]
@@ -304,6 +313,7 @@ pub trait Infer {
     fn attach(&mut self, cmds: Cap<CmdQueue>, done: Cap<DoneQueue>, arena: Cap<Arena>) -> Out<()>;
     /// Stop the context's traffic and let go of the three objects; a command
     /// not yet popped completes with `REFUSED` first. Needs `WRITE`.
+    #[unstable]
     #[idempotent]
     fn detach(&mut self) -> Out<()>;
 }

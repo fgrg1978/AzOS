@@ -86,7 +86,8 @@
 //!   [`OpInfo::deadline_ns`] and [`OpInfo::budget_us`]. A `#[once_only]` op
 //!   (an irreversible effect) must declare `#[on_failure(..)]`.
 //! * `#[effect(safe | reversible | irreversible [, physical])]`: one class
-//!   ([`OP_EFFECT_SHIFT`]).
+//!   ([`OP_EFFECT_SHIFT`]). `#[unstable]` ([`SERVE_UNSTABLE`]): numbered by
+//!   position, it comes after every stable method, so dropping it moves none.
 //! * The anti-Unix lint: no integer file descriptors, no `errno`, no text or
 //!   path as authority. See [`lint`].
 //!
@@ -345,6 +346,10 @@ pub const EFFECT_REVERSIBLE: u8 = 2;
 pub const EFFECT_IRREVERSIBLE: u8 = 3;
 pub const OP_EFFECT_PHYSICAL: u8 = 1 << 5;
 
+/// Off, the dispatcher and the direct stub answer an `#[unstable]` op
+/// [`IdlError::BadOp`]; the cargo feature `unstable` serves it.
+pub const SERVE_UNSTABLE: bool = cfg!(any(feature = "unstable", feature = "unstable-served-canary"));
+
 /// One row of an interface's op table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpInfo {
@@ -372,6 +377,8 @@ pub struct OpInfo {
     /// `#[budget_us = N]`: the longest the server may compute for one request,
     /// microseconds of CPU; 0 when the op declares none.
     pub budget_us: u32,
+    /// `#[unstable]`: outside the promise of the interface's level.
+    pub unstable: bool,
 }
 
 /// What the system does when the service that runs an op fails (the attribute

@@ -16,3 +16,4 @@ topology	1	boot_admission: InlineCause, rt_rows and irq_inline, the IRQ thread's
 sched_core	1	Cbs::admitted: the hard server both kernels admit; soft CBS stays host-only arithmetic (+1 -0 ~0)
 sched_core	1	band window: band_window_free, resv_window_ticks, band_cap_unreserved; admitted band reservations are policed by their CBS only (+3 -0 ~0)
 idl	1	IDL effect word in op flag bits 3-5: additions only (+11 -0 ~0)
+idl	1	IDL #[unstable] ops (OpInfo::unstable, SERVE_UNSTABLE): additions only (+2 -0 ~0)

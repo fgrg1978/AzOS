@@ -222,11 +222,19 @@ impl<'a, P: Platform> Service<'a, P> {
         let id = if req.n_words > 0 { header_id(req.words[0]) } else { 0 };
         // Every dispatcher answers a request of another interface with
         // `BadInterface`, so an id none of them knows gets that from the last.
-        let _ = match id {
+        let served = match id {
             DECISIONS_ID => DecisionsIdl::dispatch(&mut DecisionsService(self.broker.journal.view(self.caller.badge)), req, rep),
             LOG_ID => InferLogIdl::dispatch(self, req, rep),
             _ => InferIdl::dispatch(self, req, rep),
         };
+        // A refused request reached no implementation, so the memory objects
+        // it moved are still the service's to give back (an unstable op
+        // included).
+        if served.is_err() {
+            for c in req.caps.iter().take(req.n_caps as usize) {
+                self.plat.drop_cap(c.handle);
+            }
+        }
     }
 
     fn publish(&mut self, ctx: Option<usize>, v: Verdict) {

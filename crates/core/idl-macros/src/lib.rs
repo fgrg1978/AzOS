@@ -31,7 +31,7 @@ const FLAG_PHYSICAL: u8 = 1 << 5;
 /// The failure-contract attributes (besides the three delivery flags); all of
 /// them are removed from the emitted trait.
 const CONTRACT_ATTRS: &[&str] =
-    &["idempotent", "at_most_once", "once_only", "on_failure", "deadline_ns", "budget_us", "effect", "op"];
+    &["idempotent", "at_most_once", "once_only", "on_failure", "deadline_ns", "budget_us", "effect", "unstable", "op"];
 
 /// `#[on_failure(..)]`: what the system does when the op's service fails.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,6 +152,8 @@ struct Method {
     deadline_ns: u64,
     /// `#[budget_us = N]`, 0 = none declared.
     budget_us: u32,
+    /// `#[unstable]`.
+    unstable: bool,
     /// `#[op = EXPR]`: the op number, a `u16` constant expression, when the
     /// interface takes its numbers from another table (the kernel's).
     op: Option<Expr>,
@@ -244,6 +246,7 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
     let mut deadline_ns = 0u64;
     let mut budget_us = 0u32;
     let mut effect = 0u8;
+    let mut unstable = false;
     let mut op: Option<Expr> = None;
     let mut seen_contract: Vec<String> = Vec::new();
     let mut attrs = Vec::new();
@@ -261,7 +264,7 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
                 }
                 continue;
             }
-            Some(n @ ("on_failure" | "deadline_ns" | "budget_us" | "effect")) => {
+            Some(n @ ("on_failure" | "deadline_ns" | "budget_us" | "effect" | "unstable")) => {
                 if seen_contract.iter().any(|c| c == n) {
                     errs.push(syn::Error::new_spanned(a, format!("azos_interface: method `{}` has `#[{n}]` twice", sig.ident)));
                     continue;
@@ -277,7 +280,9 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
                     },
                     "deadline_ns" => deadline_ns = contract_int::<u64>(a, n, errs).unwrap_or(0),
                     "budget_us" => budget_us = contract_int::<u32>(a, n, errs).unwrap_or(0),
-                    _ => effect = effect_word(a, errs),
+                    "effect" => effect = effect_word(a, errs),
+                    "unstable" if matches!(a.meta, Meta::Path(_)) => unstable = true,
+                    _ => errs.push(syn::Error::new_spanned(a, "azos_interface: `#[unstable]` takes no arguments")),
                 }
                 continue;
             }
@@ -324,7 +329,7 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
     if errs.len() > start {
         return None;
     }
-    Some(Method { ident: sig.ident.clone(), mutable, params, ret, flags: flags | effect, on_failure, deadline_ns, budget_us, op, attrs })
+    Some(Method { ident: sig.ident.clone(), mutable, params, ret, flags: flags | effect, on_failure, deadline_ns, budget_us, unstable, op, attrs })
 }
 
 /// The whole expansion. `Err` carries every refusal, combined.
@@ -365,6 +370,15 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenS
     let explicit = methods.iter().filter(|m| m.op.is_some()).count();
     if explicit != 0 && explicit != methods.len() {
         errs.push(syn::Error::new_spanned(&tr.ident, "azos_interface: either every method declares `#[op = N]` or none does"));
+    }
+    // An unstable op keeps its number; numbered by position, it comes after
+    // every stable one, so dropping it renumbers no stable op.
+    if explicit == 0 {
+        if let Some(first) = methods.iter().position(|m| m.unstable) {
+            if let Some(m) = methods[first..].iter().find(|m| !m.unstable) {
+                errs.push(syn::Error::new_spanned(&m.ident, "azos_interface: a stable method follows an `#[unstable]` one; numbered by position, unstable methods come last (or every method declares `#[op = N]`)"));
+            }
+        }
     }
     // Duplicate names cannot happen (rustc refuses), but two methods whose
     // names differ only in case would collide as `OP_*` constants.
@@ -442,7 +456,8 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
         let rep_words_c = format_ident!("REP_WORDS_{}", mname_s.to_ascii_uppercase());
         let rep_caps_c = format_ident!("REP_CAPS_{}", mname_s.to_ascii_uppercase());
         let flags = m.flags;
-        let (deadline_ns, budget_us) = (m.deadline_ns, m.budget_us);
+        let (deadline_ns, budget_us, unstable) = (m.deadline_ns, m.budget_us, m.unstable);
+        let served = if unstable { quote!(&& ::azos_idl::SERVE_UNSTABLE) } else { quote!() };
         let on_failure = match m.on_failure {
             Some(v) => {
                 let v = v.variant();
@@ -483,12 +498,13 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
                 on_failure: #on_failure,
                 deadline_ns: #deadline_ns,
                 budget_us: #budget_us,
+                unstable: #unstable,
             }
         });
 
         let recv_call = if m.mutable { quote!(&mut *server) } else { quote!(&*server) };
         dispatch_arms.push(quote! {
-            x if x == Self::#op_const => {
+            x if x == Self::#op_const #served => {
                 r.expect(Self::#req_words_c, Self::#req_caps_c)?;
                 #( let #pnames = <#ptys as ::azos_idl::Wire>::get(&mut r); )*
                 r.finish()?;
@@ -562,8 +578,18 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
             }
         });
         let direct_recv = if m.mutable { quote!(&mut self.0) } else { quote!(&self.0) };
+        let direct_refuse = if unstable {
+            quote! {
+                if !::azos_idl::SERVE_UNSTABLE {
+                    return ::azos_idl::__private::Err(::azos_idl::IdlError::BadOp);
+                }
+            }
+        } else {
+            quote!()
+        };
         direct_fns.push(quote! {
             fn #mname(#recv #( , #pnames : #ptys )*) -> ::azos_idl::Result<#ret> {
+                #direct_refuse
                 ::azos_idl::__private::Ok(<S as #tname>::#mname(#direct_recv #( , #pnames )*))
             }
         });

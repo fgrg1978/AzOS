@@ -360,3 +360,36 @@ fn effect_attributes_are_checked() {
     rejects("trait T { #[effect(safe)] #[effect(safe)] fn a(&mut self); }", "`#[effect]` twice");
 }
 
+// ── unstable ops ────────────────────────────────────────────────────────
+
+/// An unstable op is marked in its row, its dispatch arm and its direct stub
+/// are behind `SERVE_UNSTABLE`, and a stable op's are not.
+#[test]
+fn an_unstable_op_is_gated() {
+    let src = accepts("trait T { fn a(&mut self); #[unstable] fn b(&mut self); }");
+    assert_eq!(field_of(&src, "unstable"), ["false", "true"]);
+    assert!(src.contains("x if x == Self :: OP_A =>"), "{src}");
+    assert!(src.contains("x if x == Self :: OP_B && :: azos_idl :: SERVE_UNSTABLE =>"), "{src}");
+    assert_eq!(src.matches("! :: azos_idl :: SERVE_UNSTABLE").count(), 1, "{src}");
+    assert!(!src.contains("# [unstable"), "{src}");
+    rejects("trait T { #[unstable(soon)] fn a(&mut self); }", "takes no arguments");
+    rejects("trait T { #[unstable] #[unstable] fn a(&mut self); }", "`#[unstable]` twice");
+}
+
+/// An interface with neither attribute expands as before: no gate, no
+/// effect bits.
+#[test]
+fn plain_interfaces_expand_unchanged() {
+    let src = accepts("trait T { #[idempotent] fn a(&mut self); #[at_most_once] fn b(&mut self); }");
+    assert!(!src.contains("SERVE_UNSTABLE"), "{src}");
+    assert_eq!(field_of(&src, "unstable"), ["false", "false"]);
+    assert_eq!(flags_of(&src), vec![1, 2]);
+}
+
+/// Numbered by position, an unstable op comes after every stable one.
+#[test]
+fn unstable_ops_are_numbered_last() {
+    rejects("trait T { #[unstable] fn a(&mut self); fn b(&mut self); }", "a stable method follows an `#[unstable]` one");
+    accepts("trait T { fn a(&mut self); #[unstable] fn b(&mut self); #[unstable] fn c(&mut self); }");
+    accepts("trait T { #[unstable] #[op = 2] fn a(&mut self); #[op = 1] fn b(&mut self); }");
+}
