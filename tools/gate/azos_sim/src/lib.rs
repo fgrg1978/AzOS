@@ -117,9 +117,46 @@ fn admission_cpus(cpus: usize) -> usize {
     if cfg!(feature = "sim-cpu-canary") { cpus + 1 } else { cpus }
 }
 
-/// Dry-boot `topo`, already filled, on `cpus` CPUs: what `install_topology`
-/// and `admit` decide before the first frame is reserved.
+/// The ISA a dry boot stands for: it decides whether the kernel threads its
+/// lines there (`kernel/src/irq_thread.rs` `THREADS_LINES`), and so whether
+/// boot admission books the IRQ thread's share.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Isa {
+    /// riscv64: threads its kernel lines.
+    Riscv64,
+    /// aarch64: threads its kernel lines.
+    Aarch64,
+    /// x86_64: threads none (the IOAPIC loses a masked edge).
+    X86_64,
+}
+
+impl Isa {
+    /// The ISA's name as `--isa` takes it.
+    pub fn parse(s: &str) -> Option<Isa> {
+        match s {
+            "riscv64" => Some(Isa::Riscv64),
+            "aarch64" => Some(Isa::Aarch64),
+            "x86_64" => Some(Isa::X86_64),
+            _ => None,
+        }
+    }
+
+    /// Whether the ISA has kernel lines to thread.
+    pub fn threads_lines(self) -> bool {
+        self != Isa::X86_64
+    }
+}
+
+/// [`dry_boot_on`] for riscv64.
 pub fn dry_boot(topo: &Topology<'_>, cpus: usize) -> DryBoot {
+    dry_boot_on(topo, cpus, Isa::Riscv64)
+}
+
+/// Dry-boot `topo`, already filled, on `cpus` CPUs of `isa`: what
+/// `install_topology` and `admit` decide before the first frame is reserved.
+/// The IRQ thread is booked under the kernel's own condition
+/// (`ba::irq_booking`: Kconfig, and the ISA threads lines).
+pub fn dry_boot_on(topo: &Topology<'_>, cpus: usize, isa: Isa) -> DryBoot {
     let ncpus = admission_cpus(cpus);
     let mut d = DryBoot::new(cpus, Ok(()));
     if let Err(e) = topo.admission_check() {
@@ -132,7 +169,7 @@ pub fn dry_boot(topo: &Topology<'_>, cpus: usize) -> DryBoot {
     d.rows = tasks.len();
     // The kernel's order (`classes::level_order`) is `Edf` unless the
     // `sched-dl-in-level` canary is armed, which a dry boot never is.
-    let step = ba::deadline_step_booked(topo, ncpus, LevelOrder::Edf, &[], ba::irq_booking(0, true));
+    let step = ba::deadline_step_booked(topo, ncpus, LevelOrder::Edf, &[], ba::irq_booking(0, isa.threads_lines()));
     d.receipts.extend(step.receipts().copied());
     d.deadline = Some(step.outcome);
     if let DeadlineOutcome::Admitted(r) | DeadlineOutcome::BandRefused(r, _) = step.outcome {
@@ -159,12 +196,17 @@ pub fn dry_boot(topo: &Topology<'_>, cpus: usize) -> DryBoot {
 /// Parse `SCHED.TOM` then `CAPS.TOM` (the kernel's order) into a fresh
 /// topology and dry-boot it.
 pub fn dry_boot_files(caps: &[u8], sched: &[u8], cpus: usize) -> DryBoot {
+    dry_boot_files_on(caps, sched, cpus, Isa::Riscv64)
+}
+
+/// [`dry_boot_files`] for `isa`.
+pub fn dry_boot_files_on(caps: &[u8], sched: &[u8], cpus: usize, isa: Isa) -> DryBoot {
     let mut t = Box::new(Topology::empty());
     let parsed = azos_topology::parse_sched(sched, &mut t)
         .map_err(|error| InstallRefusal::Parse { sched: true, error })
         .and_then(|_| azos_topology::parse_caps(caps, &mut t).map_err(|error| InstallRefusal::Parse { sched: false, error }));
     match parsed {
-        Ok(()) => dry_boot(&t, cpus),
+        Ok(()) => dry_boot_on(&t, cpus, isa),
         Err(e) => DryBoot::new(cpus, Err(e)),
     }
 }
