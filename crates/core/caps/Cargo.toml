@@ -52,6 +52,8 @@ file-message-transfer-canary = []
 socket-dup-message-canary = []
 # Host canary (tests/host/cap-tests): a task's transfer does not ask for `TRANSFER`.
 move-without-transfer-canary = []
+# Host canary (tests/host/cap-tests): a refused move without keep consumes a `Cap<Socket>`.
+socket-refusal-consumes-canary = []
 forward-full-silent-canary = []
 forward-full-per-slot-canary = []
 cap-refusal-consumes-always-canary = []

@@ -514,6 +514,60 @@ pub fn __clear_move_hook_for_tests() {
     MOVE_HOOK.clear_for_tests();
 }
 
+/// What a [`MoveClaimHook`] is asked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MoveClaim {
+    /// A task's transfer: the object may refuse to go to this receiver.
+    Task,
+    /// The kernel's own move (an undo puts a capability back): it goes.
+    Kernel,
+    /// Undo a claim that answered `Ok(true)`: the move did not land.
+    Release,
+}
+
+/// The object half of a MOVE that must land with the capability or not at
+/// all: asked for every MOVE entry with both tables locked, after every other
+/// check passed and before anything changes. `Ok(true)`: the object went to
+/// `to_tid` and is given back by a [`MoveClaim::Release`] if the move does not
+/// land; `Ok(false)`: nothing to move. A refusal is the receiver's and moves
+/// nothing. It may take a pool lock, must not take a cap-table lock, and must
+/// not block. The kernel registers `handlers::socket_move_claim`: a socket's
+/// owner goes with its capability.
+pub type MoveClaimHook =
+    fn(kind: crate::cap::CapType, resource: u32, from_tid: u32, to_tid: u32, claim: MoveClaim) -> Result<bool, CapError>;
+
+azos_common::ro_hook! {
+    static MOVE_CLAIM_HOOK: MoveClaimHook;
+}
+
+/// Register the [`MoveClaimHook`]. Boot, once.
+pub fn set_move_claim_hook(f: MoveClaimHook) {
+    MOVE_CLAIM_HOOK.set(f);
+}
+
+/// Forget the registered [`MoveClaimHook`]: host-test hygiene, the hook is process-wide.
+#[cfg(not(target_os = "none"))]
+pub fn __clear_move_claim_hook_for_tests() {
+    MOVE_CLAIM_HOOK.clear_for_tests();
+}
+
+fn claim_move(kind: crate::cap::CapType, resource: u32, from_tid: u32, to_tid: u32, c: MoveClaim) -> Result<bool, CapError> {
+    MOVE_CLAIM_HOOK.get().map_or(Ok(false), |f| f(kind, resource, from_tid, to_tid, c))
+}
+
+/// The claims one transfer made, given back for the entries that did not land.
+struct ClaimSet {
+    e: [Option<(crate::cap::CapType, u32)>; MSG_MAX_CAPS],
+}
+
+impl ClaimSet {
+    fn release_from(&self, k: usize, from_tid: u32, to_tid: u32) {
+        for &(kind, resource) in self.e.iter().skip(k).flatten() {
+            let _ = claim_move(kind, resource, from_tid, to_tid, MoveClaim::Release);
+        }
+    }
+}
+
 fn run_move_hook(kind: crate::cap::CapType, resource: u32, from_tid: u32, to_tid: u32) {
     if let Some(f) = MOVE_HOOK.get() {
         f(kind, resource, from_tid, to_tid);
@@ -1990,7 +2044,7 @@ pub fn move_caps(
             receiver,
             (from_idx, from_owner),
             (to_idx, to_owner),
-            to_tid,
+            (from_tid, to_tid),
             xs,
             out,
             true,
@@ -2003,6 +2057,10 @@ pub fn move_caps(
         if r.is_err() && !keep && !spare {
             for x in xs.iter().filter(|x| !x.dup) {
                 if let Some((kind, perms, resource)) = sender.peek_stored(x.handle) {
+                    // A socket stays open while a handle names it: its owner keeps both.
+                    if kind == crate::cap::ty::SOCKET && !cfg!(feature = "socket-refusal-consumes-canary") {
+                        continue;
+                    }
                     if sender.delete_raw(x.handle) {
                         cap_event(CapEvent::Revoked { slot: from_idx, kind, perms, resource });
                         swept.push(kind, resource);
@@ -2091,7 +2149,7 @@ fn move_caps_locked(
     receiver: &CapTable,
     (from_idx, from_key): (usize, u32),
     (to_idx, to_key): (usize, u32),
-    to_tid: u32,
+    (from_tid, to_tid): (u32, u32),
     xs: &[CapXfer],
     out: &mut [CapHandle],
     need_transfer: bool,
@@ -2125,15 +2183,39 @@ fn move_caps_locked(
     if receiver.free_caveat_blocks() < blocks {
         return Err(CapError::NoSpace);
     }
+    // The objects that go with their capabilities; a refusal undoes the
+    // claims already made and is the receiver's.
+    let mut claims = ClaimSet { e: [None; MSG_MAX_CAPS] };
+    let how = if need_transfer { MoveClaim::Task } else { MoveClaim::Kernel };
+    for (i, x) in xs.iter().enumerate().filter(|(_, x)| !x.dup) {
+        let Some((kind, _, resource)) = sender.peek_raw(x.handle) else { continue };
+        match claim_move(kind, resource, from_tid, to_tid, how) {
+            Ok(c) => claims.e[i] = c.then_some((kind, resource)),
+            Err(e) => {
+                claims.release_from(0, from_tid, to_tid);
+                return Err(e);
+            }
+        }
+    }
     *receiver_fault = false;
     // Phase 2: every entry lands. Each step below was checked above under
     // the locks still held, so none can fail; a failure would mean the
     // locking changed, and is reported rather than assumed away.
-    for (x, o) in xs.iter().zip(out.iter_mut()) {
-        let (kind, perms, resource, ext, granted, w) = xfer_plan(sender, from_key, x, need_transfer)?;
+    for (k, (x, o)) in xs.iter().zip(out.iter_mut()).enumerate() {
+        let refuse = |e: CapError| {
+            claims.release_from(k, from_tid, to_tid);
+            Err(e)
+        };
+        let (kind, perms, resource, ext, granted, w) = match xfer_plan(sender, from_key, x, need_transfer) {
+            Ok(p) => p,
+            Err(e) => return refuse(e),
+        };
         let kids = !x.dup && sender.has_children(x.handle);
         let (w, taken) = if x.dup {
-            let (c, t) = sender.split_quota_for_copy(x.handle, w.caveats)?;
+            let (c, t) = match sender.split_quota_for_copy(x.handle, w.caveats) {
+                Ok(q) => q,
+                Err(e) => return refuse(e),
+            };
             (Warrant { caveats: c, ..w }, t)
         } else {
             (w, [0; crate::cap::CAVEATS_MAX])
@@ -2142,7 +2224,7 @@ fn move_caps_locked(
             if x.dup {
                 sender.refund_quota_copy(x.handle, &taken);
             }
-            return Err(CapError::NoSpace);
+            return refuse(CapError::NoSpace);
         };
         *o = h;
         if x.dup {
@@ -2153,7 +2235,7 @@ fn move_caps_locked(
         } else {
             if !take_out(sender, from_key, x.handle, kids, to_key, receiver, *o) {
                 receiver.delete_raw(*o);
-                return Err(CapError::Stale);
+                return refuse(CapError::Stale);
             }
             moved_event(from_idx, to_idx, kind, perms, granted, resource);
             moved.push(kind, resource);
@@ -2240,7 +2322,7 @@ pub fn move_kernel(from_tid: u32, to_tid: u32, xs: &[CapXfer], out: &mut [CapHan
             receiver,
             (from_idx, from_owner),
             (to_idx, to_owner),
-            to_tid,
+            (from_tid, to_tid),
             xs,
             out,
             false,

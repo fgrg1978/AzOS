@@ -589,8 +589,8 @@ mod cap_store_tests {
     /// **Canary** `socket-dup-message-canary`: the copy passes.
     #[test]
     fn a_socket_copy_is_refused() {
-        let _g = guard();
-        let a = fresh_task();
+        let _g = wguard();
+        let a = wtask(44);
         let sock: Cap<crate::cap::targets::Socket> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 4).unwrap();
         let port: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 80).unwrap();
         let copy = CapXfer::new(sock.raw(), true);
@@ -606,15 +606,71 @@ mod cap_store_tests {
     /// **Canary** `move-without-transfer-canary`: the move lands.
     #[test]
     fn a_socket_without_transfer_stays() {
-        let _g = guard();
-        let a = fresh_task();
-        let b = fresh_task();
+        let _g = wguard();
+        let (a, b) = (wtask(44), wtask(45));
         let copy: Cap<crate::cap::targets::Socket> = cap_store::grant(a.tid, CapPerms::RW.union(CapPerms::DUP), 5).unwrap();
         let mut out = [CapHandle(0); 1];
         let x = [CapXfer::new(copy.raw(), false)];
         assert_eq!(cap_store::move_caps(a.tid, b.tid, &x, true, &mut out), Err(CapError::MissingPerms), "moved without TRANSFER");
         assert_eq!(cap_store::occupied(b.tid), 0, "the receiver got one");
         assert_eq!(cap_store::get(a.tid, copy, CapPerms::READ), Ok(5), "the sender lost it");
+    }
+
+    /// A refused move without `keep` leaves a `Cap<Socket>` with its sender:
+    /// the socket stays open while a handle names it. The other MOVE entries
+    /// are consumed as before.
+    ///
+    /// **Canary** `socket-refusal-consumes-canary`: the socket's handle goes.
+    #[test]
+    fn refused_socket_move_keeps_it() {
+        let _g = wguard();
+        let (a, b) = (wtask(44), wtask(45));
+        let sock: Cap<crate::cap::targets::Socket> = cap_store::grant(a.tid, CapPerms::RW, 6).unwrap();
+        let port: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 81).unwrap();
+        let xs = [CapXfer::new(port.raw(), false), CapXfer::new(sock.raw(), false)];
+        let mut out = [CapHandle(0); 2];
+        assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, false, &mut out), Err(CapError::MissingPerms));
+        assert_eq!(cap_store::get(a.tid, sock, CapPerms::READ), Ok(6), "the refusal consumed the socket's handle");
+        assert!(cap_store::get(a.tid, port, CapPerms::READ).is_err(), "the port was not consumed");
+        assert_eq!(cap_store::occupied(b.tid), 0);
+    }
+
+    static CLAIMS: Mutex<Vec<(u32, cap_store::MoveClaim)>> = Mutex::new(Vec::new());
+    fn claim_first_refuse_second(
+        _kind: crate::cap::CapType,
+        resource: u32,
+        _from: u32,
+        _to: u32,
+        c: cap_store::MoveClaim,
+    ) -> Result<bool, CapError> {
+        CLAIMS.lock().unwrap_or_else(|e| e.into_inner()).push((resource, c));
+        match (resource, c) {
+            (2, cap_store::MoveClaim::Task) => Err(CapError::NoSpace),
+            _ => Ok(true),
+        }
+    }
+
+    /// A claim refused for one entry gives back the claims the entries
+    /// before it made, and the transfer moves and consumes nothing: the
+    /// refusal is the receiver's.
+    #[test]
+    fn refused_claim_releases_the_rest() {
+        let _g = wguard();
+        let (a, b) = (wtask(44), wtask(45));
+        CLAIMS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        cap_store::set_move_claim_hook(claim_first_refuse_second);
+        let one: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 1).unwrap();
+        let two: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 2).unwrap();
+        let xs = [CapXfer::new(one.raw(), false), CapXfer::new(two.raw(), false)];
+        let mut out = [CapHandle(0); 2];
+        let r = cap_store::move_caps(a.tid, b.tid, &xs, false, &mut out);
+        cap_store::__clear_move_claim_hook_for_tests();
+        assert_eq!(r, Err(CapError::NoSpace));
+        let log = CLAIMS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        use cap_store::MoveClaim::{Release, Task};
+        assert_eq!(log, vec![(1, Task), (2, Task), (1, Release)]);
+        assert_eq!(cap_store::occupied(a.tid), 2, "a receiver's refusal consumed the sender's");
+        assert_eq!(cap_store::occupied(b.tid), 0);
     }
 
     static SWEPT: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
