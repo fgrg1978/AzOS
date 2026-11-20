@@ -849,9 +849,9 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // hands a give-up to the kernel (`DOMAIN_SUP_GIVE_UP`, which releases the
     // row's held endpoints and records it), and sleeps on a port the children's
     // Domain handles report their ends to (`DOMAIN_CREATE_PORT`, `PORT_BIND`,
-    // `SYS_PORT_WAIT`) so an exit is seen when it happens. No
-    // device, network, file write or console-input call: it holds no
-    // capability of its own; what a child may do is its own row.
+    // `SYS_PORT_WAIT`) so an exit is seen when it happens, and makes and
+    // empties each row's scratch (the `NODE_*` ops). No device, network or
+    // console-input call; what a child may do is its own row.
     ImageProfile {
         image: "COMPMGR.ELF",
         syscalls: sys_nrs![
@@ -861,7 +861,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         audit: false,
         ops: inv_ops![
             MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE, DOMAIN_UPTIME, DOMAIN_WAIT, DOMAIN_SUP_GIVE_UP, DOMAIN_CREATE_PORT,
-            PORT_BIND
+            PORT_BIND, NODE_READDIR, NODE_UNLINKAT, NODE_MKDIRAT
         ],
         ifaces: NO_IFACES,
     },

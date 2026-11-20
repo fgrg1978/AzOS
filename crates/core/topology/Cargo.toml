@@ -41,6 +41,10 @@ irq-inline-unrecorded-canary = []
 topo-same-lax-canary = []
 # Host canary (tests/host/topology-tests): `receives_dir` never reaches the row.
 receives-dir-skipped-canary = []
+# Host canary (tests/host/topology-tests): every row with scratch shares /tmp, as with SHARED_TMP.
+shared-scratch-canary = []
+# Host canary (tests/host/topology-tests): the rows that read /fat hold the root directory instead.
+narrowed-root-canary = []
 # Host canary (tests/host/topology-tests): writing the device record wipes the boot counter beside it.
 boot-count-wipe-canary = []
 # Host canary: a torn boot counter starts again at 1.

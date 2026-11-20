@@ -192,3 +192,32 @@ config FS_SUBDIR_CAP_SLOTS
       answers TableFull.
 
       Cost: 69 B of RAM per slot.
+
+config SHARED_TMP
+    bool "The rows that need scratch share /tmp instead of each holding a private directory"
+    default y if HWCLASS_EMBEDDED
+    default y if !USERSPACE_COMPMGR
+    help
+      crates/core/topology/src/builder.rs (`scratch`, `scratch_of`) and
+      userspace/services/compmgr/src/scratch.rs. n: each row that needs
+      scratch (the shell, the file tools, the editor, the Linux rows, the
+      autorun test row) is granted read-write its own directory beneath the
+      tmpfs, /tmp/<IMAGE> (/tmp/SH, /tmp/COREUTIL, ...), and no other row is
+      granted it. The component manager alone holds /tmp read-write: it
+      makes every row's directory at start and empties a row's before it
+      starts that row; a row another task starts (the shell's tools) finds
+      its directory as the boot left it. A row without the read-only root
+      directory cannot open another row's scratch at all; a row with it
+      (the shell, the file tools) reads it but cannot change it. Paths
+      move: a file the shell writes is /tmp/SH/x, not /tmp/x.
+
+      y: every such row holds /tmp read-write, as one shared tree. On by
+      default on HWCLASS_EMBEDDED (16-64 MiB boards, where the console shell
+      and its tools are the only users of /tmp and each private directory
+      is one more of the 16 seeded trees) and without the component manager
+      (USERSPACE_COMPMGR off: nothing would make the private directories,
+      and a row's writes beneath its missing directory would fail).
+
+      Cost: n adds one seeded tree per row with scratch, and at boot one
+      mkdir per such row; a start by the manager empties the row's directory
+      first (one readdir and one unlink or rmdir per entry).

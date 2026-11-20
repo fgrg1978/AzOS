@@ -15651,8 +15651,11 @@ host_job subdir_host_canary_row "fs: minted tree kept at exit canary" y minted-e
 host_job subdir_host_canary_row "fs: stale covering mask canary" y stale-mask-canary stale_mask_is_rechecked
 host_job subdir_host_canary_row "fs: directory lent to any row canary" y lend-without-row-optin-canary lent_only_to_declaring_row
 host_job host_canary_row "topology: receives_dir skipped canary" topology-tests receives-dir-skipped-canary receives_dir_is_per_row
+host_job host_canary_row "topology: scratch shared canary" topology-tests shared-scratch-canary scratch_is_private_per_row
+host_job host_canary_row "topology: narrowed rows hold the root canary" topology-tests narrowed-root-canary narrowed_rows_hold_their_dir
 host_job host_canary_row "sh: jail writable by default canary" sh-tests jail-writable-canary jail_defaults_to_read_only
 host_job host_canary_row "libsys: lent directory ignored as root canary" libsys-tests startup-dir-ignored-canary lent_directory_is_the_root
+host_job host_canary_row "libsys: own directory first of two canary" libsys-tests own-dir-first-canary own_dir_names_the_tree
 host_job host_canary_row "roles: dir role word unknown canary" abi-tests role-dir-unknown-canary dir_role_carries_one_directory
 # canary-tls12: a client asked for TLS 1.3 only speaks 1.2 to a server that has no 1.3.
 host_job host_canary_row "tls: 1.3 only canary" tls-tests canary-tls12 a_client_limited_to_tls13_refuses_a_tls12_only_server
@@ -31866,12 +31869,12 @@ tracectl start sched
             if [ "$ush_isa" = x86 ]; then
                 bb_pipe_cmd="busybox sh -c 'x=\$(echo pipe-in | { read l; echo \${#l}; }); echo wc-out=\$x'"
                 bb_pipe_marker="wc-out=7"
-                bb_count_cmd="busybox sh -c '{ (echo a); (echo b); } > /tmp/BBF; c=; while read l; do c=\$c.; done < /tmp/BBF; echo bbfork-\${#c}'"
+                bb_count_cmd="busybox sh -c '{ (echo a); (echo b); } > /tmp/BUSYBOX/BBF; c=; while read l; do c=\$c.; done < /tmp/BUSYBOX/BBF; echo bbfork-\${#c}'"
                 bb_refused=""
             else
                 bb_pipe_cmd="busybox sh -c 'x=\$(echo pipe-in | wc -c); echo wc-out=\$x'"
                 bb_pipe_marker="wc-out=8"
-                bb_count_cmd="busybox sh -c '{ (echo a); (echo b); } > /tmp/BBF; echo bbfork-\$(cat /tmp/BBF | wc -l)'"
+                bb_count_cmd="busybox sh -c '{ (echo a); (echo b); } > /tmp/BUSYBOX/BBF; echo bbfork-\$(cat /tmp/BUSYBOX/BBF | wc -l)'"
                 bb_refused="openat refused by the capability check: -EACCES (recorded)"
             fi
             USH_DISK=busybox USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|SECCOMP" par_row ushell_row "linux: busybox sh ($ush_isa)" "$ush_isa" "$ush_feat,linux-busybox-test,spawn-log" PASS \
