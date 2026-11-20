@@ -30,6 +30,7 @@ config/axes/Kconfig.rt	arch
 Documentation/hal.md	arch
 kernel/src/boot/{early,isa,spin_patch,seams,security}.rs	arch
 tools/lint/elf_page_perms.py	arch
+tools/lint/elf_relocs.py	arch
 # platform
 crates/drivers/{dtb,soc,firmware,base,board}/**	platform
 crates/core/energy/**	platform
