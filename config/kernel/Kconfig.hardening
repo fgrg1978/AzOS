@@ -377,3 +377,33 @@ choice
     config KASLR_REQUIRE
         bool "require: refuse to boot without a seed"
 endchoice
+
+config SYSCALL_VDSO_ONLY
+    bool "Native syscalls only from their vDSO entry (call-site check)"
+    depends on !MICRO
+    default y if SECURITY_HARDENED || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    help
+      The kernel takes a native syscall only when the trapping instruction
+      is the one of that number's entry in the vDSO code page (the page at
+      azos_abi::vdso::VDSO_CODE_VA, mapped read-execute at every exec,
+      written by the kernel and never by a task). The trap PC (riscv64
+      sepc, aarch64 ELR_EL1, x86_64 RCX) minus the page's address must
+      equal the number times the entry stride: a trap instruction anywhere
+      else, injected code or a gadget in a program's own text, or a jump
+      into another number's entry, is refused with Status::Denied and a
+      bounded "[VDSO]" record; nothing runs and the task is not killed.
+      No task can unmap the page to put its own code at its address.
+      libsys and stdrt always enter through the vDSO, with the option on
+      or off: off, the kernel does not check.
+
+      Not checked: a Linux task's traps (the in-kernel translator) and a
+      foreign-mode thread's traps (reflected to its runtime), which are
+      Linux ABI, not native. The hosted runtime's own native calls are
+      checked. Kernel threads make no syscalls.
+
+      Cost: on every native syscall a subtract, a shift and two compares
+      against constants (the page is at one address in every space); 0
+      with the option off. Defaults to y on the Hardened posture and above
+      (third-party code runs in ring 3 there); n on General.
+
+      AzOS-micro (no MMU) has no vDSO, so the option does not exist there.

@@ -250,7 +250,7 @@ fn kernel_shared_user_frame(phys: usize) -> bool {
         return false;
     }
     let vdso = crate::vdso::vdso_phys();
-    let tramp = crate::vdso::sigtramp_phys();
+    let tramp = crate::vdso::code_page_phys();
     (vdso != 0 && phys == vdso) || (tramp != 0 && phys == tramp)
 }
 
@@ -667,8 +667,16 @@ fn take_leaf0(pt_phys: usize, vaddr: usize, free: bool, defer: bool) -> Took {
     // merge put in this table) is not the task's to clear or hand to the
     // frame free.
     if !user_may_modify(l0, vaddr, 0) { return Took::Refused; }
+    // Kconfig SYSCALL_VDSO_ONLY: the code page's address is the one place the
+    // kernel takes a native trap from, so no task may clear it to map its own
+    // code there. Gate canary `vdso-code-unmap-canary`: the leaf is cleared.
+    if azos_limits::SYSCALL_VDSO_ONLY && !cfg!(feature = "vdso-code-unmap-canary")
+        && ARCH.pte_phys(l0) == crate::vdso::code_page_phys()
+    {
+        return Took::Refused;
+    }
 
-    let owned = free && user_leaf_is_task_owned(l0, crate::vdso::sigtramp_phys());
+    let owned = free && user_leaf_is_task_owned(l0, crate::vdso::code_page_phys());
     let phys = ARCH.pte_phys(l0);
 
     unsafe { crate::pt::pt_set(l0_ptr, ARCH.pte_empty()) };
@@ -728,7 +736,7 @@ pub fn destroy_user_pagetable(pt_phys: usize) -> usize {
     }
 
     let kpt = *KERNEL_PT.lock();
-    let tramp_phys = crate::vdso::sigtramp_phys();
+    let tramp_phys = crate::vdso::code_page_phys();
 
     let _ = for_each_user_l2(pt_phys, kpt, |u_l2, k_l2, base| {
         let mut vpn2_next = 0usize;

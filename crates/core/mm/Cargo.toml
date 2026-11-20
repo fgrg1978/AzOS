@@ -284,6 +284,8 @@ image-share-all-canary = []
 # mprotect` rows and syscall-tests `mprotect_shared` must go red.
 mprotect-shared-canary = []
 vdso-write-canary = []
+# SYSCALL_VDSO_ONLY: the vDSO code page can be unmapped (its gate row must fail).
+vdso-code-unmap-canary = []
 # Canary only (Kconfig PMM_TYPE_ZONES): `pmm::free` drops a zoned frame's tag and
 # gives it to the cache and the buddy lists, so a freed page-table frame is
 # handed out as a general page. Host rows in tests/host/mm-tests and the

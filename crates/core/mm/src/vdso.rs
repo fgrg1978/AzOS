@@ -153,7 +153,7 @@ const _: () = {
     assert!(core::mem::offset_of!(VdsoData, magic) == 0);
     assert!(core::mem::offset_of!(VdsoData, kernel_version) == 4);
     assert!(core::mem::offset_of!(VdsoData, seq) == 8);
-    assert!(core::mem::offset_of!(VdsoData, flags) == 12);
+    assert!(core::mem::offset_of!(VdsoData, flags) == azos_abi::vdso::VDSO_FLAGS_OFFSET);
     assert!(core::mem::offset_of!(VdsoData, uptime_ticks) == 16);
     assert!(core::mem::offset_of!(VdsoData, uptime_ms) == 24);
     assert!(core::mem::offset_of!(VdsoData, timebase_hz) == 32);
@@ -358,43 +358,76 @@ pub fn vdso_phys() -> usize {
     VDSO_PHYS.load(Ordering::Acquire) as usize
 }
 
-/// Where the riscv64 sigreturn trampoline is mapped in every user
-/// address space, read-execute: the page after the vDSO's. riscv64 musl has
-/// no `SA_RESTORER`, so a Linux signal handler returns to this address (`ra`)
-/// and its two instructions issue `rt_sigreturn`. aarch64 musl passes its own
-/// restorer and maps nothing here (its user MMIO window may start here).
-pub const SIGTRAMP_USER_VA: usize = VDSO_USER_BASE + PAGE_SIZE;
+pub use azos_abi::vdso::VDSO_CODE_VA;
 
-static SIGTRAMP_PHYS: AtomicU64 = AtomicU64::new(0);
+/// Where the riscv64 Linux sigreturn trampoline sits in every user address
+/// space: inside the code page. riscv64 musl has no `SA_RESTORER`, so a Linux
+/// signal handler returns to this address (`ra`) and its two instructions
+/// issue `rt_sigreturn`. aarch64 musl passes its own restorer.
+pub const SIGTRAMP_USER_VA: usize = VDSO_CODE_VA + azos_abi::vdso::VDSO_SIGTRAMP_OFFSET;
 
-/// Allocate and fill the trampoline page (riscv64; a no-op elsewhere). Once,
-/// at boot, before any user task exists: no hart has fetched from the page,
-/// so no instruction cache holds a stale line of it.
-pub fn sigtramp_init(code: &[u32]) {
-    if !cfg!(target_arch = "riscv64") || SIGTRAMP_PHYS.load(Ordering::Relaxed) != 0 {
+static CODE_PHYS: AtomicU64 = AtomicU64::new(0);
+
+/// Allocate and fill the code page once, at boot, before any user task
+/// exists: every native syscall entry (`azos_abi::vdso`'s code page) and, on
+/// riscv64, the Linux trampoline `sigtramp` (empty without the personality).
+/// The rest of the page is a trap: riscv64 and aarch64 zero words are illegal
+/// instructions, x86_64 is filled with `int3`.
+pub fn code_page_init(sigtramp: &[u32]) {
+    use azos_abi::vdso::{VDSO_SIGTRAMP_OFFSET, VDSO_SYSCALL_ENTRIES, VDSO_SYSCALL_STRIDE};
+    if CODE_PHYS.load(Ordering::Relaxed) != 0 {
         return;
     }
-    if let Ok(page) = pmm::alloc_page() {
-        let phys = page.as_usize();
-        let va = crate::addr::phys_to_virt(phys);
-        unsafe {
-            azos_arch::ARCH.zero_memory(va, PAGE_SIZE);
-            for (i, w) in code.iter().enumerate().take(PAGE_SIZE / 4) {
-                core::ptr::write_volatile((va as *mut u32).add(i), *w);
+    let Ok(page) = pmm::alloc_page() else { return };
+    let phys = page.as_usize();
+    let va = crate::addr::phys_to_virt(phys);
+    let fill: u8 = if cfg!(target_arch = "x86_64") { 0xCC } else { 0 };
+    // SAFETY: a fresh frame of PAGE_SIZE bytes, mapped in the kernel's
+    // direct map and seen by no one else yet.
+    unsafe {
+        core::ptr::write_bytes(va as *mut u8, fill, PAGE_SIZE);
+        let entry: &[u8] = entry_bytes();
+        for nr in 0..VDSO_SYSCALL_ENTRIES {
+            let at = (va + nr * VDSO_SYSCALL_STRIDE) as *mut u8;
+            for (i, b) in entry.iter().enumerate() {
+                core::ptr::write_volatile(at.add(i), *b);
             }
         }
-        // arch-only: the sigreturn trampoline page is riscv64's (the early
-        // return above skips every other ISA).
-        #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("fence.i") };
-        SIGTRAMP_PHYS.store(phys as u64, Ordering::Release);
+        if cfg!(target_arch = "riscv64") {
+            let at = (va + VDSO_SIGTRAMP_OFFSET) as *mut u32;
+            for (i, w) in sigtramp.iter().enumerate().take((PAGE_SIZE - VDSO_SIGTRAMP_OFFSET) / 4) {
+                core::ptr::write_volatile(at.add(i), *w);
+            }
+        }
+        if azos_arch::ARCH.icache_needs_dcache_clean() {
+            azos_arch::ARCH.dcache_clean(va, PAGE_SIZE);
+        }
     }
+    azos_arch::ARCH.icache_sync_all();
+    CODE_PHYS.store(phys as u64, Ordering::Release);
 }
 
-/// The trampoline page's frame, 0 when there is none (aarch64, or before
-/// [`sigtramp_init`]).
-pub fn sigtramp_phys() -> usize {
-    SIGTRAMP_PHYS.load(Ordering::Acquire) as usize
+/// One entry's bytes for the ISA this kernel runs on.
+fn entry_bytes() -> &'static [u8] {
+    #[cfg(target_arch = "riscv64")]
+    const E: [u8; 8] = words_le(azos_abi::vdso::ENTRY_RISCV64);
+    #[cfg(target_arch = "aarch64")]
+    const E: [u8; 8] = words_le(azos_abi::vdso::ENTRY_AARCH64);
+    #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64")))]
+    const E: [u8; 8] = azos_abi::vdso::ENTRY_X86_64;
+    &E
+}
+
+#[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
+const fn words_le(w: [u32; 2]) -> [u8; 8] {
+    let (a, b) = (w[0].to_le_bytes(), w[1].to_le_bytes());
+    [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+}
+
+/// The code page's frame, 0 before [`code_page_init`] (or when it found no
+/// memory).
+pub fn code_page_phys() -> usize {
+    CODE_PHYS.load(Ordering::Acquire) as usize
 }
 
 

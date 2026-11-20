@@ -2474,7 +2474,7 @@ pub fn on_return_to_user(
                 }
                 let ret = match a {
                     lx::Arch::Riscv64 => {
-                        let t = azos_mm::vdso::sigtramp_phys();
+                        let t = azos_mm::vdso::code_page_phys();
                         (t != 0).then_some(azos_mm::vdso::SIGTRAMP_USER_VA as u64)
                     }
                     lx::Arch::Aarch64 => {

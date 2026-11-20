@@ -473,6 +473,8 @@ irq-ack-canary = []
 irq-route-canary = []
 # Pulled in by #[path] from crates/core/syscall/src/invoke.rs.
 az-modules = []
+# Pulled in by #[path] from crates/core/syscall/src/handlers.rs.
+vdso-entry-check-canary = []
 
 [dependencies]
 # The DeviceHost contract the pulled-in devhost files implement (`Who`).

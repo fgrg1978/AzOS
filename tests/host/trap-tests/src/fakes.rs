@@ -36,6 +36,8 @@ pub struct St {
     pub work: bool,
     pub trace: bool,
     pub probe: Option<u64>,
+    /// Kconfig SYSCALL_VDSO_ONLY, per test.
+    pub vdso_only: bool,
     // faults
     pub user_pt: usize,
     pub cow: Vec<Cow>,
@@ -69,6 +71,7 @@ impl St {
             work: false,
             trace: false,
             probe: None,
+            vdso_only: false,
             user_pt: 0x8000,
             cow: Vec::new(),
             demand_ok: false,
@@ -182,6 +185,21 @@ impl<F: Frame> SyscallServices<F> for Fake {
             EntryKind::Native => Status::Denied.to_syscall_ret(),
             EntryKind::Personality => PERSONALITY_DENIED,
         }
+    }
+
+    /// The kernel's predicate (`azos_syscall::handlers::native_call_site_ok`)
+    /// with the option and the ISA's trap PC taken from the test.
+    fn call_site_ok(num: u64, pc: u64) -> bool {
+        let trap_pc = match F::ISA {
+            "riscv64" => azos_abi::vdso::SYSCALL_TRAP_PC_RISCV64,
+            "aarch64" => azos_abi::vdso::SYSCALL_TRAP_PC_AARCH64,
+            _ => azos_abi::vdso::SYSCALL_TRAP_PC_X86_64,
+        };
+        !with(|s| s.vdso_only) || azos_abi::vdso::is_syscall_entry_trap(pc, num, trap_pc)
+    }
+    fn call_site_refused(num: u64, pc: u64) -> i64 {
+        log(format!("call_site_refused {num} {pc:#x}"));
+        Status::Denied.to_syscall_ret()
     }
 
     fn shortcut(num: u64) -> Option<i64> {
