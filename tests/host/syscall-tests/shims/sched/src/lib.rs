@@ -605,6 +605,11 @@ pub fn tid_is_exiting(tid: u32) -> bool {
     EXITING.lock().unwrap_or_else(|e| e.into_inner()).contains(&tid)
 }
 
+/// A task not marked ending ([`shim_set_exiting`]); every other one is live.
+pub fn live_idx_for_tid(tid: u32) -> Option<usize> {
+    (!tid_is_exiting(tid)).then_some(tid as usize)
+}
+
 /// Test-only control surface: `tid` is ending (`on`) or not.
 pub fn shim_set_exiting(tid: u32, on: bool) {
     let mut v = EXITING.lock().unwrap_or_else(|e| e.into_inner());

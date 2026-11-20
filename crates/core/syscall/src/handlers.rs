@@ -1917,14 +1917,12 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
             };
             // The handle is released either way; the SOCKET is closed only
             // if it is the caller's. A `Cap<Socket>` holds a bare socket index
-            // and a move copies it into another table without re-stamping the
-            // owner, so "the capability is the proof of ownership" stopped
-            // being true once sockets could be moved: a moved handle named
-            // the sender's live socket, and once the sender closed it or
-            // exited, whichever socket next took the index (OVSwrap review F2).
-            // Send and receive already ask `socket_access_ok`; close now does
-            // too, as `sys_sock_close` does. A handle naming someone else's
-            // socket is dropped and the socket stays with its owner.
+            // with no generation: a handle that outlived its socket names
+            // whichever socket next took the index, and a move re-stamps the
+            // owner only when the sender owned it (`cap_moved`). Send and
+            // receive ask `socket_access_ok` too, as `sys_sock_close` does. A
+            // handle naming someone else's socket is dropped and the socket
+            // stays with its owner.
             if socket_access_ok(u64::from(fd)) {
                 socket_close(fd as i32);
             }
@@ -2749,6 +2747,33 @@ fn socket_access_ok(fd: u64) -> bool {
     azos_net::socket_owner(fd as i32) == Some(tid)
 }
 
+/// The kernel's `cap_store::MoveHook`, run for every MOVE that landed (a
+/// task's transfer, its undo, the kernel's own moves): a MemObj hands over its
+/// references (`azos_ipc::memobj::memobj_moved`), and a socket's owner stamp
+/// goes to the receiver's process, so a moved `Cap<Socket>` works for its
+/// receiver and no longer for its sender. A DUP never reaches here.
+///
+/// The stamp goes only to a live receiver, asked again after it is written:
+/// an exit marks itself exiting before its socket sweep, so either the sweep
+/// finds the new owner or this finds the exit and gives the socket back to
+/// the sender, whose own exit reclaims it.
+///
+/// Canaries: `socket-move-no-restamp-canary`, the stamp stays the sender's;
+/// `socket-move-dead-receiver-canary`, the receiver's exit is not asked.
+pub fn cap_moved(kind: azos_abi::cap::CapType, resource: u32, from_tid: u32, to_tid: u32) {
+    azos_ipc::memobj::memobj_moved(kind, resource, from_tid, to_tid);
+    if kind != azos_abi::cap::ty::SOCKET || cfg!(feature = "socket-move-no-restamp-canary") {
+        return;
+    }
+    let ask_exit = !cfg!(feature = "socket-move-dead-receiver-canary");
+    let live = |tid: u32| !ask_exit || azos_sched::live_idx_for_tid(tid).is_some();
+    let (from, to) = (azos_sched::group::proc_tid(from_tid), azos_sched::group::proc_tid(to_tid));
+    let fd = resource as i32;
+    if live(to) && azos_net::socket_move_owner(fd, from, to) && !live(to) {
+        let _ = azos_net::socket_move_owner(fd, to, from);
+    }
+}
+
 /// Read the native `SockAddr` (`azos_abi::net`) a socket op names at `ptr`,
 /// `len` bytes: `-1` for no address or one that cannot be read (what these
 /// ops answered before they read one), `Invalid` for a length that is not
@@ -3162,9 +3187,10 @@ pub fn sys_socket_typed(kind: u64, addr_ptr: u64, addr_len: u64) -> i64 {
 /// released before any network I/O — the shape of [`file_fd_for`].
 ///
 /// The untyped handler it is passed to still runs `socket_access_ok`, and that
-/// check is load-bearing: a `Cap<Socket>` CAN be moved to another task (582's
-/// `a5`, `TRANSFER`-gated) and keeps naming the sender's socket index, so the
-/// receiver's handle resolves here but the socket is not the receiver's.
+/// check is load-bearing: a `Cap<Socket>` is a bare index, so a handle that
+/// outlived its socket resolves here while the socket at that index is
+/// another task's. A moved handle passes it: the move re-stamped the owner
+/// (`cap_moved`).
 ///
 /// `op` is the op the use performs (`NODE_SEND`, `NODE_RECV`, ...): it
 /// discharges an `OP_MASK` caveat of the capability.
