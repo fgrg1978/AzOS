@@ -367,6 +367,7 @@ impl Tree {
     /// it). Rows that are not components, or past [`MAX_COMPONENTS`], are
     /// recorded and skipped; components on a dependency cycle are recorded and
     /// [`State::Blocked`]. Call once, on a tree from [`Self::new`].
+    #[allow(unexpected_cfgs)]
     pub fn load(&mut self, rows: &[Row<'_>], whole: bool, host: &mut impl Host) {
         if !whole {
             host.record(&Event {
@@ -390,7 +391,7 @@ impl Tree {
             c.args_len = r.args.len() as u16;
             c.restart = restart;
             c.lazy = r.lazy;
-            if r.lazy {
+            if r.lazy && !cfg!(feature = "compmgr-lazy-eager-canary") {
                 c.state = State::Dormant;
             }
             for ep in split_list(r.serves) {
@@ -463,7 +464,6 @@ impl Tree {
     pub fn wake(&mut self, name: &[u8], host: &mut impl Host) -> bool {
         let now = host.now_ns();
         let Some(c) = self.comps[..self.n].iter_mut().find(|c| c.lazy && c.name() == name) else { return false };
-        // Gate canary: a call does not wake a dormant row.
         if c.state != State::Dormant || cfg!(feature = "compmgr-lazy-nowake-canary") {
             return false;
         }

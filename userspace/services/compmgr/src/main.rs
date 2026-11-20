@@ -389,15 +389,17 @@ impl Host for Kernel {
 
 /// Wake the lazy rows a caller reached: the kernel counts, in
 /// `components/<n>/wanted`, the calls that found their endpoint unserved. A
-/// count seen late or twice costs nothing (waking a row that is coming is a
-/// no-op). One tree lookup per lazy row every [`POLL_NS`], no syscall.
-fn wake_called(host: &mut Kernel, plan: &Plan, tree: &mut Tree) {
+/// count seen late or twice costs nothing. One tree lookup per lazy row every
+/// [`POLL_NS`], no syscall. With no `tree` it only takes the counts as seen.
+fn wake_called(host: &mut Kernel, plan: &Plan, mut tree: Option<&mut Tree>) {
     let Some(mut view) = host.view.take() else { return };
     for (k, row) in plan.rows[..plan.n].iter().flatten().enumerate().filter(|(_, r)| r.lazy) {
         let count = view.with(Source::Public, |r| u64_in(r, row.id, "wanted")).ok().flatten().unwrap_or(0);
         if count != host.seen[k] {
             host.seen[k] = count;
-            tree.wake(row.image.as_bytes(), host);
+            if let Some(t) = tree.as_deref_mut() {
+                t.wake(row.image.as_bytes(), host);
+            }
         }
     }
     host.view = Some(view);
@@ -500,6 +502,8 @@ fn main() -> ! {
     }
     // The one reference, for the life of the program.
     let tree = TREE.lock().leak();
+    // Calls counted before this manager started are not its to start.
+    wake_called(host, plan, None);
     tree.load(&rows[..plan.n], plan.whole, host);
     tree.start_all(host);
     loop {
@@ -509,7 +513,7 @@ fn main() -> ! {
             tree.on_exit(task.raw(), note.code(), host);
         }
         if plan.any_lazy() {
-            wake_called(host, plan, tree);
+            wake_called(host, plan, Some(tree));
         }
         tree.tick(host);
         let now = sys::vdso_now_ns();

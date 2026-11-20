@@ -45,7 +45,10 @@ Source: `crates/core/topology/src/builder.rs`, `crates/core/caps/src/seccomp.rs`
   refused and wakes nothing. The topology refuses a lazy row with a scheduling profile or
   a real-time class, one that serves an interface with a `#[once_only]` op, one that
   serves no endpoint, the manager itself and a kernel-hosted or Linux-class row; without
-  the option the word is refused at parse. A name-server lookup does not wake a row yet.
+  the option the word is refused at parse. Only a row with a direct `WRITE` grant on the
+  endpoint can wake it: the name server lends from the server's own capability, which a
+  dormant row does not have, so an imported name does not reach it (a lookup answers zero
+  and wakes nothing).
 - **Image options.** A crate declares the images it builds in `[package.metadata.azos]` of
   its `Cargo.toml`; `tools/build/gen_userspace_kconfig.py` turns them into `make config`
   options.
