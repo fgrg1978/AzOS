@@ -37,6 +37,14 @@
 //! topological sort); components on a cycle cannot be ordered and are
 //! [`EventKind::Blocked`], not started.
 //!
+//! # Lazy rows
+//!
+//! A `lazy` row (`start = "lazy"`) is [`State::Dormant`] after [`Tree::load`];
+//! [`Tree::wake`] makes it `Wanted` and the next [`Tree::tick`] starts it. A
+//! dependent does not wait for a dormant row (its call wakes it). A clean end
+//! makes the row dormant again, whatever its `restart`; a failure is any
+//! component's.
+//!
 //! # The tree
 //!
 //! One supervisor (the manager) over the components, like Erlang/OTP's
@@ -140,6 +148,8 @@ pub enum State {
     Wanted,
     /// Its task is alive.
     Running,
+    /// A lazy row waiting for a call to wake it ([`Tree::wake`]).
+    Dormant,
     /// Stopped on purpose so it can start again behind a restarted
     /// dependency; becomes `Wanted` when its exit is seen. Not a failure.
     Stopping,
@@ -180,6 +190,10 @@ pub enum EventKind {
     /// A row of the plan was not a component and was skipped; or the plan
     /// was not whole.
     ViewRejected,
+    /// A caller reached a dormant lazy row: it is started now.
+    Wake,
+    /// A lazy row ended cleanly and is dormant again: `code` its exit code.
+    Dormant,
 }
 
 /// One record.
@@ -224,6 +238,8 @@ struct Comp {
     args: [u8; ARGS_MAX],
     args_len: u16,
     restart: Restart,
+    /// A lazy row: dormant until woken, dormant again after a clean end.
+    lazy: bool,
     strategy: Strategy,
     contract: Option<OnFailure>,
     /// Components this one waits for: bit `i` is component `i`.
@@ -256,6 +272,7 @@ impl Comp {
             args: [0; ARGS_MAX],
             args_len: 0,
             restart: Restart::OnFailure,
+            lazy: false,
             strategy: Strategy::OneForOne,
             contract: None,
             deps: 0,
@@ -305,6 +322,8 @@ pub struct Row<'a> {
     pub dir: &'a [u8],
     /// The arguments to start it with, space separated (`modules` of the view).
     pub args: &'a [u8],
+    /// The row is lazy (`lazy` of the view): started by [`Tree::wake`], not at load.
+    pub lazy: bool,
 }
 
 /// A row that is a component: its restart key, or `None`.
@@ -370,6 +389,10 @@ impl Tree {
             c.args[..r.args.len()].copy_from_slice(r.args);
             c.args_len = r.args.len() as u16;
             c.restart = restart;
+            c.lazy = r.lazy;
+            if r.lazy {
+                c.state = State::Dormant;
+            }
             for ep in split_list(r.serves) {
                 if let Some(f) = host.contract(ep) {
                     if c.contract.map_or(true, |g| severity(f) > severity(g)) {
@@ -434,9 +457,26 @@ impl Tree {
         self.reconcile(host);
     }
 
+    /// A call reached the lazy component `name`: start it at the next
+    /// [`Self::tick`]. `false` unless it is a dormant lazy component.
+    #[allow(unexpected_cfgs)]
+    pub fn wake(&mut self, name: &[u8], host: &mut impl Host) -> bool {
+        let now = host.now_ns();
+        let Some(c) = self.comps[..self.n].iter_mut().find(|c| c.lazy && c.name() == name) else { return false };
+        // Gate canary: a call does not wake a dormant row.
+        if c.state != State::Dormant || cfg!(feature = "compmgr-lazy-nowake-canary") {
+            return false;
+        }
+        c.state = State::Wanted;
+        c.not_before = now;
+        let n = c.name;
+        host.record(&Event { kind: EventKind::Wake, name: &n[..c.name_len as usize], tid: 0, code: 0, attempt: 0 });
+        true
+    }
+
     fn deps_satisfied(&self, c: &Comp) -> bool {
         (0..self.n).all(|d| {
-            c.deps & (1 << d) == 0 || matches!(self.comps[d].state, State::Running | State::Exited)
+            c.deps & (1 << d) == 0 || matches!(self.comps[d].state, State::Running | State::Exited | State::Dormant)
         })
     }
 
@@ -503,6 +543,7 @@ impl Tree {
     /// between their two reaps would be started behind a server that is
     /// already gone, only to be stopped, or to fail on its own and spend the
     /// restart budget of a crash that was not its own.
+    #[allow(unexpected_cfgs)]
     pub fn on_exit(&mut self, tid: u32, code: i32, host: &mut impl Host) -> bool {
         if tid == 0 {
             return false;
@@ -520,7 +561,12 @@ impl Tree {
             }
             State::Running => {
                 let clean = code == 0;
-                if c.restart == Restart::No || (clean && c.restart == Restart::OnFailure) {
+                if c.lazy && clean && !cfg!(feature = "compmgr-lazy-final-canary") {
+                    c.state = State::Dormant;
+                    let name = c.name;
+                    let name = &name[..c.name_len as usize];
+                    host.record(&Event { kind: EventKind::Dormant, name, tid, code, attempt: c.window_n });
+                } else if c.restart == Restart::No || (clean && c.restart == Restart::OnFailure) {
                     c.state = State::Exited;
                     let name = c.name;
                     let name = &name[..c.name_len as usize];

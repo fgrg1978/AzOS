@@ -92,11 +92,15 @@ struct Kernel {
     port: Option<sys::Cap<sys::targets::Port>>,
     /// Children whose end the port was bound to report.
     watched: u32,
+    /// The plan's view, kept open for the calls the kernel counts in it.
+    view: Option<Inspector<'static>>,
+    /// Per plan row: the `wanted` count last acted on.
+    seen: [u64; MAX_COMPONENTS],
 }
 
 impl Kernel {
     const fn new() -> Self {
-        Self { held: [const { Child::NONE }; 2 * MAX_COMPONENTS], port: None, watched: 0 }
+        Self { held: [const { Child::NONE }; 2 * MAX_COMPONENTS], port: None, watched: 0, view: None, seen: [0; MAX_COMPONENTS] }
     }
 
     /// Open the port the ends are reported on; without one the loop polls.
@@ -167,6 +171,9 @@ struct PlanRow {
     needs: Str,
     dir: Str,
     modules: Args,
+    /// The row's directory in the view, for the calls counted in it.
+    id: NodeId,
+    lazy: bool,
 }
 
 /// A row's arguments as the manager passes them: the `modules/<n>` strings of
@@ -216,15 +223,21 @@ struct Plan {
     whole: bool,
 }
 
+impl Plan {
+    fn any_lazy(&self) -> bool {
+        self.rows[..self.n].iter().flatten().any(|r| r.lazy)
+    }
+}
+
 /// The startable components of the plan (`components/` of the view its row
 /// grants, `MemObj inspect.components`), in order; `whole`
 /// when `rows` says every component is there. A view that cannot be mapped or
 /// read is no plan, not an empty one: the error.
-fn read_plan(plan: &mut Plan) -> Result<(), NoPlan> {
+fn read_plan(plan: &mut Plan, kept: &mut Option<Inspector<'static>>) -> Result<(), NoPlan> {
     let public = sys::inspect_map(azos_abi::cap::SHM_INSPECT_COMPONENTS).map_err(NoPlan::Map)?;
     // SAFETY: the mapping lives as long as the task, read-only, and the kernel
     // writes the region only with aligned 64-bit stores.
-    let mut view = unsafe { Inspector::from_mapped(public, None) }.map_err(NoPlan::Tree)?;
+    let view = kept.insert(unsafe { Inspector::from_mapped(public, None) }.map_err(NoPlan::Tree)?);
     view.with(Source::Public, |r| {
         plan.n = 0;
         plan.whole = false;
@@ -248,7 +261,8 @@ fn read_plan(plan: &mut Plan) -> Result<(), NoPlan> {
                     let _ = sys::console_write(sys::STDOUT, l.bytes());
                     return Ok(None);
                 };
-                Ok(Some(PlanRow { image: s("image")?, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, modules }))
+                let lazy = u64_in(r, info.id, "lazy")? == Some(1);
+                Ok(Some(PlanRow { image: s("image")?, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, modules, id: info.id, lazy }))
             })();
             match row {
                 Ok(Some(row)) if plan.n < MAX_COMPONENTS => {
@@ -336,6 +350,8 @@ impl Host for Kernel {
             EventKind::Blocked => b"blocked",
             EventKind::SpawnRefused => b"spawn-refused",
             EventKind::ViewRejected => b"view-rejected",
+            EventKind::Wake => b"wake",
+            EventKind::Dormant => b"dormant",
         };
         let mut line = Line::new();
         line.put(b"[compmgr] ");
@@ -369,6 +385,22 @@ impl Host for Kernel {
     fn contract(&mut self, endpoint: &[u8]) -> Option<OnFailure> {
         contracts::contract_of(endpoint)
     }
+}
+
+/// Wake the lazy rows a caller reached: the kernel counts, in
+/// `components/<n>/wanted`, the calls that found their endpoint unserved. A
+/// count seen late or twice costs nothing (waking a row that is coming is a
+/// no-op). One tree lookup per lazy row every [`POLL_NS`], no syscall.
+fn wake_called(host: &mut Kernel, plan: &Plan, tree: &mut Tree) {
+    let Some(mut view) = host.view.take() else { return };
+    for (k, row) in plan.rows[..plan.n].iter().flatten().enumerate().filter(|(_, r)| r.lazy) {
+        let count = view.with(Source::Public, |r| u64_in(r, row.id, "wanted")).ok().flatten().unwrap_or(0);
+        if count != host.seen[k] {
+            host.seen[k] = count;
+            tree.wake(row.image.as_bytes(), host);
+        }
+    }
+    host.view = Some(view);
 }
 
 /// One console line.
@@ -440,7 +472,7 @@ fn main() -> ! {
     host.open_port();
     // The one reference, for the life of the program.
     let plan = PLAN.lock().leak();
-    let got = read_plan(plan);
+    let got = read_plan(plan, &mut host.view);
     let _ = sys::console_write(sys::STDOUT, b"[compmgr] AzOS component manager\n");
     // No plan, nothing to supervise: end, so the kernel's supervision of the
     // manager sees the failure and restarts it, instead of an idle manager
@@ -454,7 +486,7 @@ fn main() -> ! {
         let _ = sys::console_write(sys::STDOUT, line.bytes());
         sys::exit(NO_VIEW_EXIT);
     }
-    let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", args: b"" }; MAX_COMPONENTS];
+    let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", args: b"", lazy: false }; MAX_COMPONENTS];
     for (r, p) in rows.iter_mut().zip(plan.rows.iter().flatten()) {
         *r = Row {
             image: p.image.as_bytes(),
@@ -463,6 +495,7 @@ fn main() -> ! {
             needs: p.needs.as_bytes(),
             dir: p.dir.as_bytes(),
             args: p.modules.as_bytes(),
+            lazy: p.lazy,
         };
     }
     // The one reference, for the life of the program.
@@ -474,6 +507,9 @@ fn main() -> ! {
         while let Ok((task, note)) = sys::domain::reap_any(0) {
             host.ended(task.raw());
             tree.on_exit(task.raw(), note.code(), host);
+        }
+        if plan.any_lazy() {
+            wake_called(host, plan, tree);
         }
         tree.tick(host);
         let now = sys::vdso_now_ns();
