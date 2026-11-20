@@ -13827,6 +13827,9 @@ host_job host_canary_row "seclog: later minor canary" seclog-tests canary-unknow
 host_job host_canary_row "seclog: unknown trust canary" seclog-tests canary-trust-claim-skipped compat_a_trust_claim_this_verifier_does_not_know_is_refused
 host_job host_canary_row "seclog: later major canary" seclog-tests canary-any-major compat_a_line_of_a_later_major_is_refused_by_name
 host_job host_canary_row "seclog: class 31 canary" seclog-tests canary-classes-known-only compat_class_31_round_trips
+host_job host_canary_row "seclog: reserved classes canary" seclog-tests canary-classes-known-only compat_reserved_classes_are_opaque
+host_job host_canary_row "seclog: backend 3 canary" seclog-tests canary-backend-3-unnamed compat_backend_3_is_named
+host_job host_canary_row "actuation: effect tail canary" actuation-tests canary-effect-tail-compared effect_payload_tail_is_ignored
 host_job host_canary_row "logd: security resume canary" libsys-tests canary-logd-resume-one-file a_security_line_in_an_older_file_is_found
 host_job host_canary_row "logd: stalled record canary" libsys-tests canary-logd-stall-polls-only a_record_the_ring_left_behind_is_given_up_at_once
 host_job host_canary_row "logd: quiet ring stall canary" libsys-tests canary-logd-stall-polls-only a_quiet_rings_stalled_record_does_not_hold_a_busy_ring_to_be_lapped
