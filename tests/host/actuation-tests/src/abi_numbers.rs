@@ -10,7 +10,7 @@ fn effect() -> Effect {
 }
 
 #[test]
-fn effect_kinds_14_to_21_follow_the_esc() {
+fn effect_kinds_14_to_21() {
     assert_eq!((KIND_ESC, KIND_OS_FIRST, KIND_OS_LAST), (13, 14, 21));
 }
 
