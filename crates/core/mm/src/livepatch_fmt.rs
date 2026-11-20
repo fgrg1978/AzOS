@@ -1,21 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The pure half of the signed kernel livepatch (Kconfig `LIVEPATCH`;
-//! `kernel/src/boot/livepatch.rs` is the half that touches the machine):
-//! the blob format and every check that admits it, the relocations that
-//! bind its bodies to where the pool puts them, the entry redirect of each
-//! ISA, and the record of what to restore. It reads and writes byte slices
-//! and returns values, so the host suite pulls the file in by `#[path]`
-//! (`tests/host/mm-tests/src/livepatch.rs`).
+//! Signed kernel livepatch blob: format, admission, relocations, and the
+//! per-ISA entry redirect. Byte slices in, values out.
 //!
-//! # The blob
-//!
-//! One file per ISA: an `RSIG` (`azos_crypto::sig::Rsig`: 48 bytes and the
-//! signature, whose length is the configured algorithm's) followed by the
-//! payload it signs. The manifest scheme signs
-//! `{alg, fw_version, payload_size, sha256(payload)}`; for a patch `fw_version`
-//! IS the payload's `sec_epoch`, so the epoch cannot be changed without the
-//! signature. All integers are little endian.
+//! An `RSIG` (48 bytes plus the signature) then the payload it signs.
+//! `fw_version` in the manifest is the payload's `sec_epoch`, so the epoch
+//! cannot change under the signature. Little endian.
 //!
 //! ```text
 //! payload  0  magic "APCH"      4  version = 1     5  isa (1 riscv64, 2 aarch64, 3 x86_64)
@@ -27,36 +17,25 @@
 //!             the bodies (4-byte aligned offsets, lengths a multiple of 4)
 //! ```
 //!
-//! `body_off` counts from the start of the payload. A body is a complete
-//! replacement function: it is entered at its first byte with the ABI of
-//! the function it replaces and returns to that function's caller. It is
-//! position-independent except at its relocations, which bind a call to a
-//! kernel function: `target` is the absolute address of that function in
-//! the running kernel (S + A of the ELF relocation), checked to lie in the
-//! kernel text. A reference to data is not supported and is refused by the
-//! builder, not here. `flags` is exactly [`F_NOSLEEP`]: the builder
-//! asserts the function never sleeps (an offline check against the sleeping
-//! APIs plus the image's allowlist), and an unknown bit refuses the blob.
+//! `body_off` is from the start of the payload. A body is a whole replacement
+//! function, entered at its first byte with the replaced function's ABI.
+//! Relocations bind a call to a kernel function: `target` is that function's
+//! absolute address (ELF S + A) and must lie in the kernel text. Data
+//! references are refused by the builder. `flags` is exactly [`F_NOSLEEP`];
+//! any other bit refuses the blob.
 //!
-//! # What admits a blob ([`verify`])
-//!
-//! In this order, each failure one [`Reason`]: the format; a topology row
-//! that names the SHA-256 of the whole blob for this ISA
-//! ([`Reason::NotAdmitted`]); the RSIG signature and the payload size
-//! ([`Reason::Signature`]); the payload's ISA; the build-id, bound to the
-//! row and to the running kernel; the `sec_epoch`, equal to the signed one
-//! and to the row's and not below the floor; and for each function that it
-//! lies in the kernel text, is in the image's allowlist and has an entry
-//! slot in `.azos_patch`.
+//! [`verify`], in order, each failure one [`Reason`]: format; a topology row
+//! naming this blob's SHA-256 ([`Reason::NotAdmitted`]); the RSIG and payload
+//! size ([`Reason::Signature`]); ISA; build-id bound to the row and the
+//! running kernel; `sec_epoch` equal to the signed value and the row's, and
+//! not below the floor; each function in kernel text, on the image allowlist,
+//! with an entry slot in `.azos_patch`.
 
 use azos_crypto::sig::{Rsig, RSIG_FIXED_LEN};
 use azos_limits::LIVEPATCH_MAX_FUNCS;
 
-// The encoders trace's static keys use, pulled in as source so the one
-// definition serves both (the mm crate cannot depend on the trace crate,
-// which depends on it).
-// reason: shared source; this crate uses the redirect encoders (`a64_b`,
-// `rv_jal`, `A64_NOP`), the trace crate the rest.
+// Shared source: this crate cannot depend on trace (trace depends on it).
+// This crate uses `a64_b`, `rv_jal`, and `A64_NOP`; trace uses the rest.
 #[allow(dead_code)]
 #[path = "../../trace/src/jump.rs"]
 pub(crate) mod jump;
@@ -490,10 +469,7 @@ pub fn relocate(blob: &mut [u8], v: &Verified, at: &Placement) -> Result<(), Rea
     Ok(())
 }
 
-// ---- the entry of a replaced function ----------------------------------
-
-/// Bytes at a function entry the redirect overwrites: one instruction on
-/// aarch64 and riscv64, five bytes on x86_64.
+/// Bytes the redirect overwrites: one instruction, or five bytes on x86_64.
 pub const fn entry_len(isa: u8) -> usize {
     if isa == ISA_X86_64 {
         5
@@ -502,11 +478,9 @@ pub const fn entry_len(isa: u8) -> usize {
     }
 }
 
-/// Where the redirect of the function entered at `entry` is written. riscv64
-/// functions are 2-aligned (the compressed extension) and a 32-bit store is
-/// one whole instruction to fetch only when 4-aligned, so the `jal` goes at
-/// the first 4-aligned address of the entry slot and the `c.nop` before it, if
-/// any, falls through into it. Everywhere else it is the entry.
+/// Where the redirect is written. riscv64 functions are 2-aligned, and a
+/// 32-bit store is one instruction to fetch only when 4-aligned, so the `jal`
+/// goes at the first 4-aligned address of the slot. Elsewhere it is `entry`.
 pub const fn site(isa: u8, entry: u64) -> u64 {
     if isa == ISA_RISCV64 {
         (entry + 3) & !3
@@ -521,12 +495,10 @@ pub const fn entry_span(isa: u8, entry: u64) -> usize {
     (site(isa, entry) - entry) as usize + entry_len(isa)
 }
 
-/// The slot at the redirect itself, [`entry_len`] bytes: riscv64 `addi x0, x0,
-/// 0` or two `c.nop`s; aarch64 `nop`; x86_64 the one five-byte `nopl
-/// disp8(%rax,%rax)` (LLVM keeps a count in the displacement), never a sled of
-/// single-byte nops, which a CPU can sit in the middle of when the redirect
-/// lands and then run the middle of the new instruction. Also what an unwind
-/// finds once it has put the entry back.
+/// The slot at the redirect, [`entry_len`] bytes: riscv64 `addi`/`c.nop`,
+/// aarch64 `nop`, x86_64 one five-byte `nopl`. Not a sled of single-byte nops:
+/// a CPU can sit in the middle of one and then run the middle of the new
+/// instruction.
 pub fn is_slot(isa: u8, bytes: &[u8]) -> bool {
     match isa {
         ISA_RISCV64 => bytes == [0x13, 0, 0, 0] || bytes == [0x01, 0, 0x01, 0],
@@ -612,9 +584,7 @@ pub fn x86_resume(site: u64, new: &[u8; 5]) -> u64 {
     }
 }
 
-// ---- what to restore, what is claimed -----------------------------------
-
-/// One replaced function, as the unwind of a failed apply needs it.
+/// One replaced function, for the unwind of a failed apply.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Saved {
     /// The redirect: the entry, or on riscv64 the first 4-aligned address
@@ -676,21 +646,17 @@ pub enum BpOutcome<E> {
     Done,
     /// A write was refused and the five bytes are `old` again.
     Undone(E),
-    /// A write was refused and so was putting `old` back: the site is left
-    /// as the sequence left it, the first byte probably still the trap. The
-    /// caller must keep the resume address of `old` armed, so that a CPU that
-    /// hits the trap goes on as the old instruction.
+    /// Putting `old` back was refused too. The caller keeps `old`'s resume
+    /// address armed, so a CPU that hits the trap continues as the old
+    /// instruction.
     Stuck(E),
 }
 
-/// The `int3` sequence of [`x86_steps`] over `write(va, bytes)`, with its
-/// undo. `set_resume(addr)` is told where a CPU that hits the trap must
-/// continue: the target of `new` first, and, before any byte of `old` is
-/// written back, that of `old` (the trap stays in the first byte until the
-/// last write, so nothing between the first write and the last ever shows a
-/// CPU a half-written instruction, going forward or back). A refusal at the
-/// trap write itself puts only the first byte back; a refusal after it puts
-/// the tail back first and the head last.
+/// The `int3` sequence of [`x86_steps`], with undo. `set_resume` is the
+/// target of `new` first, then of `old` before any byte of `old` is written
+/// back: the trap stays in the first byte until the last write, so a CPU
+/// never sees a half-written instruction. A refusal at the trap write puts
+/// only the first byte back; a later refusal puts the tail back, then the head.
 pub fn x86_bp_sequence<E: Copy>(
     site: u64,
     old: &[u8; 5],
