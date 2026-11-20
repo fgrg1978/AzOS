@@ -9,12 +9,12 @@ arch/api	6173	2117	391	191	437
 arch/facade	97	23	18	17	598
 arch/riscv	10914	1856	832	810	321
 arch/x86_64	20158	3224	1382	1000	278
-crates/core/abi	8677	3321	738	284	501
+crates/core/abi	8685	3326	738	284	501
 crates/core/actuation	10703	2733	539	927	392
 crates/core/azmod	1073	181	65	30	257
 crates/core/azos-config	689	81	22	39	206
 crates/core/bytepipe	398	36	18	13	168
-crates/core/caps	10348	2213	396	1452	392
+crates/core/caps	10350	2214	396	1452	392
 crates/core/channel	171	58	34	6	573
 crates/core/chaos	346	56	34	5	275
 crates/core/common	1514	325	162	54	357
@@ -163,7 +163,7 @@ userspace/lib/packages	2148	347	129	73	256
 userspace/lib/power	123	29	16	2	382
 userspace/lib/quic	1536	125	118	60	197
 userspace/lib/relibc-azos/overlay	2841	220	133	153	178
-userspace/lib/rpc	4057	715	229	120	262
+userspace/lib/rpc	4059	716	229	120	262
 userspace/lib/srv	471	83	41	25	316
 userspace/lib/term	319	78	72	2	476
 userspace/lib/tls	856	74	101	30	239
