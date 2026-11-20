@@ -110,7 +110,7 @@ elf-machine-canary = ["azos_image/elf-machine-canary"]
 elf-entry-align-canary = ["azos_image/elf-entry-align-canary"]
 elf-page-copy-canary = ["azos_image/elf-page-copy-canary"]
 elf-fill-canary = ["azos_image/elf-fill-canary"]
-elf-et-exec-canary = ["azos_image/elf-et-exec-canary"]
+elf-etype-canary = ["azos_image/elf-etype-canary"]
 elf-reloc-type-canary = ["azos_image/elf-reloc-type-canary"]
 abi-pre-v1-loaded-canary = ["azos_image/abi-pre-v1-loaded-canary"]
 # `task.rs`'s `sched_word::fast_claim`: the canary build trusts the read

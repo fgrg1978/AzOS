@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""Every built user image may be relocated.
+"""Every built user image keeps the image contract.
 
-The image contract (crates/core/image/src/lib.rs): a native image is a static
-PIE (`ET_DYN`, no `PT_INTERP`) whose only dynamic relocations are its machine's
-`R_*_RELATIVE`, each against a word of a writable segment, so the loader may
-place it at another base. The loader refuses a native image that breaks it
-(`elf_bounds::check_native_layout`, `check_relocs`, Kconfig
-ELF_REFUSE_NON_RELATIVE); this lint names it at build time, for every image it
-is given, the ones without the ABI note included. The Linux images (lxhello,
-the Linux runtime) and the relibc C programs (zig links them ET_EXEC) are not
-given to it.
+The image contract (crates/core/image/src/lib.rs): a native image is `ET_DYN`
+(relocatable: its only dynamic relocations are its machine's `R_*_RELATIVE`,
+each against a word of a writable segment) or `ET_EXEC` (fixed address, never
+relocated), and neither has `PT_INTERP`. The loader refuses a native image
+that breaks it (`elf_bounds::check_native_layout`, `check_relocs`); this lint
+names it at build time, for every image it is given, the ones without the ABI
+note included. `--pie` also refuses a fixed-address image: the programs of
+the build are system programs, which a system image needs relocatable. The
+Linux images (lxhello, the Linux runtime) are not given to it.
 
-  elf_relocs.py [--dump] ELF...  exit 1 and name each finding; --dump prints
-                                 each image's relocation types
-  elf_relocs.py --self-test      each check finds its crafted image
+  elf_relocs.py [--pie] [--dump] ELF...  exit 1 and name each finding; --dump
+                                         prints each image's relocation types
+  elf_relocs.py --self-test              each check finds its crafted image
 """
 import struct
 import sys
@@ -23,7 +23,7 @@ import sys
 EM_RISCV, EM_AARCH64, EM_X86_64 = 0xF3, 0xB7, 0x3E
 RELATIVE = {EM_RISCV: 3, EM_AARCH64: 1027, EM_X86_64: 8}
 NAMES = {EM_RISCV: "R_RISCV", EM_AARCH64: "R_AARCH64", EM_X86_64: "R_X86_64"}
-ET_DYN, PT_LOAD, PT_DYNAMIC, PT_INTERP = 3, 1, 2, 3
+ET_EXEC, ET_DYN, PT_LOAD, PT_DYNAMIC, PT_INTERP = 2, 3, 1, 2, 3
 DT_RELA, DT_RELASZ, DT_RELAENT, DT_FLAGS, DF_TEXTREL = 7, 8, 9, 30, 4
 # DT_NEEDED, DT_PLTRELSZ, DT_REL, DT_RELSZ, DT_TEXTREL, DT_JMPREL, DT_RELRSZ, DT_RELR.
 OTHER_FORMS = {1: "DT_NEEDED", 2: "DT_PLTRELSZ", 17: "DT_REL", 18: "DT_RELSZ", 22: "DT_TEXTREL",
@@ -53,17 +53,22 @@ def at_va(data, phs, va, n):
     return None
 
 
-def scan(data):
-    """(findings, {type: count}, machine) of one image; None when not a 64-bit LE ELF."""
+def scan(data, pie=False):
+    """(findings, {type: count}, machine) of one image; None when not a 64-bit
+    LE ELF. `pie`: a fixed-address image is a finding too."""
     h = headers(data)
     if h is None:
         return None
     e_type, machine, phs = h
     out, types = [], {}
-    if e_type != ET_DYN:
-        out.append(f"e_type {e_type}, not ET_DYN: linked for one address")
+    if e_type not in (ET_DYN, ET_EXEC):
+        out.append(f"e_type {e_type}: not an executable")
+    elif e_type == ET_EXEC and pie:
+        out.append("e_type ET_EXEC: linked for one address, not relocatable")
     if any(p[0] == PT_INTERP for p in phs):
         out.append("PT_INTERP: asks for a dynamic linker")
+    if e_type != ET_DYN:
+        return out, types, machine
     dyn = [p for p in phs if p[0] == PT_DYNAMIC]
     if not dyn:
         return out, types, machine
@@ -145,7 +150,7 @@ def self_test():
         cases = [
             (crafted(m, [(word, rel), (word + 8, absolute)]), f"of type {absolute}"),
             (crafted(m, [(0x201010, rel)]), "outside a writable segment"),
-            (crafted(m, [], e_type=2), "not ET_DYN"),
+            (crafted(m, [], e_type=1), "not an executable"),
             (crafted(m, [], interp=True), "PT_INTERP"),
             (crafted(m, [], tags=[(23, 0x200000)]), "DT_JMPREL"),
             (crafted(m, [], tags=[(36, 0x200000)]), "DT_RELR"),
@@ -156,21 +161,28 @@ def self_test():
             if not any(want in f for f in found):
                 print(f"self-test: machine {m:#x}, the image with {want!r} read {found}")
                 return 1
+        # A fixed-address image is never relocated: its relocations are not
+        # held to the rule, and only --pie refuses it.
+        fixed = crafted(m, [(word, absolute)], e_type=ET_EXEC)
+        if scan(fixed)[0] or not any("not relocatable" in f for f in scan(fixed, pie=True)[0]):
+            print(f"self-test: machine {m:#x}, a fixed-address image read {scan(fixed)[0]} / {scan(fixed, pie=True)[0]}")
+            return 1
     return 0
 
 
 def main(argv):
     if argv == ["--self-test"]:
         return self_test()
-    dump = argv[:1] == ["--dump"]
-    argv = argv[1:] if dump else argv
+    pie = "--pie" in argv[:2]
+    dump = "--dump" in argv[:2]
+    argv = [a for a in argv[:2] if a not in ("--pie", "--dump")] + argv[2:]
     if not argv:
         print("no ELF named")
         return 1
     bad = 0
     for path in argv:
         with open(path, "rb") as f:
-            res = scan(f.read())
+            res = scan(f.read(), pie)
         if res is None:
             bad += 1
             print(f"{path}: not a 64-bit little-endian ELF")
