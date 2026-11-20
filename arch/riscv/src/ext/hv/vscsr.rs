@@ -1,27 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The CSR state a guest owns, and the CSRs that configure one VM.
+//! CSR state a guest owns, and the CSRs that configure one VM.
 //!
-//! * [`VsCsrs`]: what the guest's supervisor registers hold (`vsstatus`,
-//!   `vstvec`, `vsatp`, ...) plus the injected-interrupt word `hvip`, with
-//!   Sstc the guest timer `vstimecmp` and with the AIA the guest's
-//!   `siselect` (`vsiselect`). Saved when a vCPU stops running on a hart,
-//!   restored before it runs again. The contents of the guest's interrupt
-//!   file are not here: they stay in the file (see `inject::FilePool`).
-//!   `scounteren` and `senvcfg` are on the list although they have no `vs`
-//!   copy: a VS-mode guest uses the hart's real ones, so without the swap a
-//!   guest write would leak into the host's counter access and CBO/FIOM
-//!   settings and into the next VM. `vsip` is not on the list: its writable
-//!   bit is the alias of `hvip.VSSIP`, and the rest is derived.
-//! * [`VmCtl`]: what the monitor decides per VM and loads before entry:
-//!   the G-stage root, the delegation masks, the guest's view of `time`, the
-//!   state a guest may touch (`hstateen0`).
-//! * [`Caps`]: what the hart gives a guest and which of it this vCPU uses;
-//!   it decides which optional slots are saved and which control words load.
+//! [`VsCsrs`] holds the guest's supervisor registers, `hvip`, and with Sstc
+//! `vstimecmp`, with the AIA `vsiselect`. Saved when a vCPU leaves a hart,
+//! restored before it runs. The interrupt file stays in the file
+//! (`inject::FilePool`). `scounteren` and `senvcfg` are saved even though
+//! they have no `vs` copy: a VS guest uses the hart's real ones, so a write
+//! would leak into the host and the next VM. `vsip` is not saved; its
+//! writable bit aliases `hvip.VSSIP`.
 //!
-//! One macro lists each CSR once and generates the data table, the save
-//! code and the restore code, so the three cannot disagree (the host tests
-//! check the table against the struct layout and the spec's addresses).
+//! [`VmCtl`] is loaded per VM (G-stage root, delegation, `htimedelta`,
+//! `hstateen0`). [`Caps`] decides which optional slots exist. One macro
+//! emits the table, the save and the restore, so the three cannot disagree.
 
 use core::mem::{offset_of, size_of};
 

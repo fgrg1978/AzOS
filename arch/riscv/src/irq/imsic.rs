@@ -1,35 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! IMSIC (Incoming MSI Controller) driver — RISC-V AIA.
+//! IMSIC: one interrupt file per hart and privilege. A 32-bit write of
+//! identity `id` to the file's physical address makes `id` pending. This
+//! module drives the current hart's S-level file through `siselect` /
+//! `sireg` / `stopei`. The kernel never maps the file: only a device or the
+//! APLIC writes it.
 //!
-//! One IMSIC "interrupt file" per hart and privilege level receives
-//! message-signalled interrupts: a 32-bit write of identity `id` to the
-//! file's physical address makes `id` pending in that file. This module
-//! drives the CURRENT hart's S-level file through the `siselect`/`sireg`/
-//! `stopei` CSRs (`crate::cpu`). The file's MMIO page is never
-//! touched by the kernel: only a device (PCI MSI-X) or the APLIC in MSI
-//! mode writes it, so it needs no kernel page-table mapping.
+//! A hart also has `guest-index-bits` guest files, one page each after the
+//! supervisor file. The monitor reaches the file `hstatus.VGEIN` selects
+//! through `vsiselect`/`vsireg` and clears it ([`vs_prepare`]) before a new
+//! owner runs. That page is mapped nowhere.
 //!
-//! Indirect register numbers (AIA spec, IMSIC chapter; Linux
-//! `include/linux/irqchip/riscv-imsic.h`): `eidelivery` 0x70,
-//! `eithreshold` 0x72, `eip0` 0x80.., `eie0` 0xc0...
-//!
-//! # Guest files
-//!
-//! Besides its supervisor file a hart has `guest-index-bits`-many guest
-//! files, one page each, following it in the hart's block (file `n` at the
-//! supervisor file's address plus `n` pages). A guest file is not driven like
-//! the S-level one: the monitor reaches the file `hstatus.VGEIN` selects
-//! through `vsiselect`/`vsireg` (the guest's own `siselect`/`sireg` when V=1)
-//! and clears it ([`vs_prepare`]) before a new owner's vCPU runs; the page is
-//! mapped nowhere in the kernel. The pure half (layout, selectors) runs under
-//! the host tests.
-//!
-//! Identity numbering: wired sources routed through the APLIC use their
-//! APLIC source number as identity (`irqchip::wire_aia_source`), so a
-//! wired line keeps the number the PLIC used for it (the QEMU console's 10).
-//! MSI-X vectors get identities above the APLIC's source range
-//! (`irqchip::alloc_msi_ids`).
+//! An APLIC source's identity is its source number (the QEMU console stays
+//! 10). MSI-X identities sit above that range (`irqchip::alloc_msi_ids`).
 
 #[cfg(target_arch = "riscv64")]
 use crate::cpu;
@@ -146,8 +129,6 @@ pub fn disable(id: u32) {
 pub fn claim() -> u32 {
     topei_identity(cpu::swap_stopei_zero() as u32)
 }
-
-// ── a guest file, from the monitor ──────────────────────────────────────
 
 /// Set up guest file `gei` of THIS hart for the vCPU about to run: with
 /// `clear_ids` (the file's identity count) a new owner gets delivery off,

@@ -1,28 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The G-stage page table: guest-physical to host-physical translation for a
-//! VS/VU-mode guest (`hgatp`, RISC-V privileged spec 1.12, "Guest-Physical
-//! Address Translation").
+//! G-stage translation, guest-physical to host-physical (`hgatp`, privileged
+//! spec 1.12). Sv39/Sv48 PTEs, except three things that fail as a silent
+//! guest page fault:
 //!
-//! G-stage is the Sv39/Sv48 PTE format with three differences this file
-//! keeps straight, because each one fails silently as a guest page fault:
+//! * The root is 16 KiB. The guest-physical address is two bits wider
+//!   (Sv39x4: 41, Sv48x4: 50), so the root has 2048 entries, 16 KiB aligned,
+//!   and `hgatp.PPN`'s low two bits are zero. Interior tables are 4 KiB.
+//! * Every access is a user access. A leaf needs `U=1`. Non-leaf PTEs keep
+//!   `U`, `A` and `D` clear; `G` is reserved everywhere.
+//! * No software A/D. Without Svadu a clear `A` (or `D` on a write) faults.
+//!   The encoder presets `A`, and `D` on writable leaves.
 //!
-//! * **Root is 16 KiB.** The guest-physical address is two bits wider than
-//!   the virtual one (Sv39x4: 41 bits, Sv48x4: 50), so the root table has
-//!   2048 entries, four contiguous pages, 16 KiB aligned. `hgatp.PPN` of the
-//!   root has its low two bits zero. Interior tables are ordinary 4 KiB.
-//! * **Every access is a user access.** A leaf needs `U=1` or the walk faults,
-//!   whatever the guest's privilege. Non-leaf PTEs keep `U`, `A`, `D` clear
-//!   (reserved), and `G` is reserved everywhere.
-//! * **No software A/D.** Without Svadu a clear `A` (or a clear `D` on a
-//!   write) faults instead of being updated; the encoder presets `A` always
-//!   and `D` on writable leaves, so a first touch never exits.
-//!
-//! The builder works through [`TableMem`], not raw pointers: the host tests
-//! drive it over a simulated physical memory, and the kernel implements it
-//! over the frame allocator (S6).
+//! [`TableMem`] is the only way the builder touches a table.
 
-// ── PTE encoding ────────────────────────────────────────────────────────
 pub const PTE_V: u64 = 1 << 0;
 pub const PTE_R: u64 = 1 << 1;
 pub const PTE_W: u64 = 1 << 2;
@@ -128,7 +119,6 @@ pub const fn pte_perms(pte: u64) -> Option<GPerms> {
     GPerms::new(pte & PTE_R != 0, pte & PTE_W != 0, pte & PTE_X != 0)
 }
 
-// ── modes and page sizes ────────────────────────────────────────────────
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// 3 levels, 41-bit guest-physical space.
@@ -424,7 +414,6 @@ impl GStage {
     }
 }
 
-// ── hfence.gvma / hfence.vvma ───────────────────────────────────────────
 // `hfence.gvma rs1, rs2` (funct7 0110001): rs1 = guest-physical address >> 2,
 // rs2 = VMID; x0 in either position means "all". Encoded by hand for the
 // reason the CSR numbers are (no `h` target feature in the assembler).

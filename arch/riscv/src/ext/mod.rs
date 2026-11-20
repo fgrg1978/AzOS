@@ -6,7 +6,7 @@
 pub mod pmp;
 
 /// The H extension: G-stage tables, VS-mode entry/exit, `vs*` CSR state,
-/// exit decode, interrupt injection (hypervisor plan step H1).
+/// exit decode and interrupt injection.
 pub mod hv;
 
 /// Svnapot: 64 KiB NAPOT leaves, the encoders and the probe-gated switch

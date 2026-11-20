@@ -183,8 +183,8 @@ impl ArchPlatform for Riscv64 {
         crate::tlb::publish(crate::cpu::hart_id(), word);
     }
 
-    /// `csrw satp` + `sfence.vma` (and the TLB-holder publish `write_satp`
-    /// does). Written unconditionally, as before.
+    /// `csrw satp` + `sfence.vma` (and the publish `write_satp` does).
+    /// Written unconditionally.
     #[inline]
     fn install_user_root_local(&self, word: usize) {
         crate::cpu::write_satp(word);
