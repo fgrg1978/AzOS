@@ -23,3 +23,5 @@ irq-throttle-no-mask-canary = []
 irq-ack-ignores-budget-canary = []
 irq-store-takes-busy-canary = []
 irq-move-records-asked-canary = []
+# Pulled in by #[path] from crates/core/irq/src/lines.rs.
+msi-drop-unrecorded-canary = []

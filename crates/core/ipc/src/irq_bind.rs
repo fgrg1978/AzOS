@@ -56,8 +56,10 @@
 //! not spend the pool, and no other slot ever does. An MSI
 //! cannot be masked at the controller, so the budget rule is different: a
 //! delivery to a binding whose handler is out of budget is **dropped** at the
-//! top half (counted in [`irq_msi_drops`]) instead of the line being held, and
-//! the ACK has nothing to unmask. A slot may be held by several tasks, each
+//! top half instead of the line being held, and the ACK has nothing to unmask.
+//! Every drop is counted ([`irq_msi_drops`]) and the binding's count of the
+//! episode becomes one decision record (`Rule::MsiDrop`: the slot, the drops,
+//! the total) at the replenishment that ends it, or when the binding goes. A slot may be held by several tasks, each
 //! its own binding (a vector each). Platforms without it (aarch64 here: the
 //! GICv3 ITS is not exposed to ring 3) refuse the slot at the topology
 //! (`msi.<k>` is not minted) and at the bind (`NoDevice`).
@@ -86,8 +88,8 @@ use azos_sched::rt::IrqScRefusal;
 use azos_sync::SpinLock;
 
 pub use azos_irq::lines::{
-    canary_move_skip_arm, irq_binding_cpu, irq_hold_lines, irq_move_cpu, irq_overruns, irq_sc_throttle,
-    set_msi_ops, Ack, IrqBinding, Moved, MsiOps, MAX_IRQ_BINDINGS,
+    canary_move_skip_arm, irq_binding_cpu, irq_hold_lines, irq_move_cpu, irq_msi_drops, irq_overruns,
+    irq_sc_throttle, set_msi_ops, Ack, IrqBinding, Moved, MsiOps, MAX_IRQ_BINDINGS,
 };
 #[cfg(any(test, feature = "ktest"))]
 pub use azos_irq::lines::{canary_storm, set_test_line, test_line_masked, test_line_set_masked};
@@ -161,9 +163,6 @@ pub struct Bound {
 /// Port deliveries dropped because the binding's reference no longer named the
 /// live port (destroyed, or its index reused). Diagnostic, relaxed.
 static IRQ_PORT_DROPS: AtomicU32 = AtomicU32::new(0);
-
-/// MSI deliveries dropped because their handler was out of budget.
-static IRQ_MSI_DROPS: AtomicU32 = AtomicU32::new(0);
 
 /// MSI deliveries of a kept vector, which no binding holds: a device its
 /// last holder programmed still raises it.
@@ -261,6 +260,7 @@ fn bind(
         msi: msi.is_some(),
         hw: msi.map_or(0, |(m, _)| m.id),
         moved: false,
+        msi_dropped: 0,
     };
     match store(fresh) {
         // A replaced binding gave up its place on the owner's SC.
@@ -271,6 +271,7 @@ fn bind(
             if replaced.msi {
                 msi_keep(replaced.irq, replaced.hw);
                 msi_kept_note(owner_task, replaced.irq, replaced.hw);
+                lines::msi_dropped(owner_task, replaced.irq, replaced.msi_dropped);
             }
         }
         Err(e) => {
@@ -334,6 +335,7 @@ pub fn irq_ack_unmask<C: IrqChip>(chip: &C, irq: u32, tid: u32) -> Ack {
 pub fn irq_unbind_all<C: IrqChip>(chip: &C, owner_task: u32) {
     let mut gone = [(0u32, 0u32, 0u64, 0u32); MAX_IRQ_BINDINGS];
     let mut kept = [None; MAX_IRQ_BINDINGS];
+    let mut dropped = [0u32; MAX_IRQ_BINDINGS];
     let mut n = 0usize;
     let mut budgeted = 0usize;
     {
@@ -341,6 +343,7 @@ pub fn irq_unbind_all<C: IrqChip>(chip: &C, owner_task: u32) {
         for b in bindings.iter_mut().filter(|b| b.active && b.owner_task == owner_task) {
             gone[n] = (b.port, b.epoch, b.key, b.irq);
             kept[n] = b.msi.then_some(b.hw);
+            dropped[n] = b.msi_dropped;
             n += 1;
             budgeted += b.budgeted as usize;
             release_line(chip, b);
@@ -353,9 +356,10 @@ pub fn irq_unbind_all<C: IrqChip>(chip: &C, owner_task: u32) {
         azos_sched::rt::irq_detach(owner_task);
     }
     let code = azos_abi::error::Status::PeerDied as u16;
-    for (&(port, epoch, key, irq), vector) in gone[..n].iter().zip(&kept[..n]) {
+    for ((&(port, epoch, key, irq), vector), &d) in gone[..n].iter().zip(&kept[..n]).zip(&dropped[..n]) {
         if let Some(hw) = *vector {
             msi_kept_note(owner_task, irq, hw);
+            lines::msi_dropped(owner_task, irq, d);
         }
         let _ = crate::port::port_post_gone(port, epoch, crate::port::PortSourceKind::Irq(irq), key, irq, code);
     }
@@ -377,18 +381,19 @@ pub fn irq_release_for_new_row<C: IrqChip>(chip: &C, owner_task: u32) {
 /// line is handed back, as in [`irq_unbind_all`]. `false` when
 /// there was no such binding.
 pub fn irq_unbind<C: IrqChip>(chip: &C, irq: u32, owner_task: u32) -> bool {
-    let (budgeted, vector) = {
+    let (budgeted, vector, dropped) = {
         let mut bindings = IRQ_BINDINGS.lock_irqsave();
         let Some(b) = bindings.iter_mut().find(|b| b.active && b.irq == irq && b.owner_task == owner_task) else {
             return false;
         };
-        let (budgeted, vector) = (b.budgeted, b.msi.then_some(b.hw));
+        let (budgeted, vector, dropped) = (b.budgeted, b.msi.then_some(b.hw), b.msi_dropped);
         release_line(chip, b);
         *b = IrqBinding::empty();
-        (budgeted, vector)
+        (budgeted, vector, dropped)
     };
     if let Some(hw) = vector {
         msi_kept_note(owner_task, irq, hw);
+        lines::msi_dropped(owner_task, irq, dropped);
     }
     if budgeted {
         azos_sched::rt::irq_detach(owner_task);
@@ -435,11 +440,6 @@ pub fn irq_bindings_of(irq: u32) -> usize {
 /// Port deliveries dropped for a stale binding reference since boot.
 pub fn irq_port_drops() -> u32 {
     IRQ_PORT_DROPS.load(Ordering::Relaxed)
-}
-
-/// MSI deliveries dropped for a handler out of budget since boot.
-pub fn irq_msi_drops() -> u32 {
-    IRQ_MSI_DROPS.load(Ordering::Relaxed)
 }
 
 /// Deliveries since boot of a vector kept for its slot while no binding held
@@ -684,14 +684,15 @@ pub fn irq_dispatch(irq: u32) {
 /// external-interrupt handler (x86_64: the MSI vector; riscv64 with AIA: the
 /// IMSIC identity): queue the event on the port of the binding that holds it.
 /// `false` when no ring-3 binding holds `hw`, or its handler is out of budget
-/// and the delivery is dropped ([`irq_msi_drops`]); an MSI cannot be masked,
-/// so the top half drops instead of the line being held.
+/// and the delivery is dropped ([`irq_msi_drops`], and the episode's
+/// `Rule::MsiDrop` record); an MSI cannot be masked, so the top half drops
+/// instead of the line being held.
 pub fn irq_msi_dispatch(hw: u32) -> bool {
     let held = {
-        let bindings = IRQ_BINDINGS.lock_irqsave();
-        match bindings.iter().find(|b| b.active && b.msi && b.hw == hw) {
+        let mut bindings = IRQ_BINDINGS.lock_irqsave();
+        match bindings.iter_mut().find(|b| b.active && b.msi && b.hw == hw) {
             Some(b) if b.throttled => {
-                IRQ_MSI_DROPS.fetch_add(1, Ordering::Relaxed);
+                lines::msi_drop(b);
                 return false;
             }
             Some(b) => Some((b.port, b.epoch, b.key, b.irq, b.cpu)),
@@ -766,7 +767,6 @@ pub fn __irq_bind_reset_for_tests() {
     lines::reset_for_host_tests();
     azos_irq::fake::reset();
     IRQ_PORT_DROPS.store(0, Ordering::Relaxed);
-    IRQ_MSI_DROPS.store(0, Ordering::Relaxed);
     IRQ_MSI_STRAY.store(0, Ordering::Relaxed);
     *MSI_KEPT.lock_irqsave() = [None; MSI_SLOTS * azos_limits::IRQ_MSI_PER_SLOT as usize];
     *MSI_OUT.lock_irqsave() = [None; MSI_SLOTS];
@@ -1625,6 +1625,69 @@ mod tests {
         irq_sc_throttle(&CHIP, OWNER, false);
         assert!(irq_msi_dispatch(id));
         assert_eq!(irq_overruns(), 1);
+    }
+
+    /// The `msi-drop` records of `tid` so far, by their numbers.
+    fn msi_drop_records(tid: u32) -> Vec<[u64; 3]> {
+        let mut v = Vec::new();
+        azos_decision::for_each(|r| {
+            if r.rule == Rule::MsiDrop as u8 && r.verdict == Verdict::Deny as u8 && r.subject == tid {
+                v.push(r.n);
+            }
+        });
+        v
+    }
+
+    /// **Every MSI dropped for a handler out of budget is in a record: one per
+    /// throttle episode, at the replenishment that ends it, or at the unbind
+    /// when the binding goes first. An episode that dropped nothing writes
+    /// none.**
+    ///
+    /// **Canary.** `msi-drop-unrecorded-canary` (`azos_irq::lines::msi_drop`,
+    /// its row in irq-tests): the binding keeps no count, so no record.
+    #[test]
+    fn msi_drops_are_recorded() {
+        let _g = setup();
+        msi_ops_installed();
+        azos_sched::shim_rt_set(OWNER, Ok((1, false)));
+        let r = port::port_create_ref(OWNER as usize).expect("create");
+        let id = bind_budgeted(SLOT, OWNER, r, 5, Route::Any(0)).expect("bound").msi.expect("an MSI").id;
+        let before = msi_drop_records(OWNER).len();
+        irq_sc_throttle(&CHIP, OWNER, true);
+        assert!(!irq_msi_dispatch(id) && !irq_msi_dispatch(id));
+        assert_eq!(msi_drop_records(OWNER).len(), before, "recorded in the top half");
+        irq_sc_throttle(&CHIP, OWNER, false);
+        assert_eq!(msi_drop_records(OWNER)[before..], [[SLOT as u64, 2, 2]]);
+        irq_sc_throttle(&CHIP, OWNER, true);
+        irq_sc_throttle(&CHIP, OWNER, false);
+        assert_eq!(msi_drop_records(OWNER).len(), before + 1, "an episode with no drop");
+        irq_sc_throttle(&CHIP, OWNER, true);
+        assert!(!irq_msi_dispatch(id));
+        assert!(irq_unbind(&CHIP, SLOT, OWNER));
+        assert_eq!(msi_drop_records(OWNER)[before + 1..], [[SLOT as u64, 1, 3]], "the unbind lost the episode");
+        // The owner exits while throttled.
+        let id = bind_budgeted(SLOT, OWNER, r, 5, Route::Any(0)).expect("bound again").msi.expect("an MSI").id;
+        irq_sc_throttle(&CHIP, OWNER, true);
+        assert!(!irq_msi_dispatch(id));
+        irq_unbind_all(&CHIP, OWNER);
+        assert_eq!(msi_drop_records(OWNER)[before + 2..], [[SLOT as u64, 1, 4]], "the exit lost the episode");
+        assert_eq!(irq_msi_drops(), 4);
+    }
+
+    /// Without `IRQ_THREADED` an MSI binding has no budget: a throttle of its
+    /// owner's reservation drops nothing and records nothing.
+    #[test]
+    fn unbudgeted_msi_is_never_dropped() {
+        let _g = setup();
+        msi_ops_installed();
+        let r = port::port_create_ref(OWNER as usize).expect("create");
+        let id = bind_plain(SLOT, OWNER, r, 5).expect("bound").msi.expect("an MSI").id;
+        let before = msi_drop_records(OWNER).len();
+        irq_sc_throttle(&CHIP, OWNER, true);
+        assert!(irq_msi_dispatch(id), "an unbudgeted MSI was dropped");
+        irq_sc_throttle(&CHIP, OWNER, false);
+        assert!(irq_unbind(&CHIP, SLOT, OWNER));
+        assert_eq!((irq_msi_drops(), msi_drop_records(OWNER).len()), (0, before));
     }
 
     /// `irq_ack_unmask` unmasks at the controller on `Unmask` and not on `Held`

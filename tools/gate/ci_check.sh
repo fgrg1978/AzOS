@@ -16366,6 +16366,10 @@ host_job host_canary_row "irq: bind of a taken line canary" irq-tests irq-store-
     a_line_another_task_binds_is_busy
 host_job host_canary_row "irq: move records the chip's CPU canary" irq-tests irq-move-records-asked-canary \
     a_moved_line_records_the_cpu_the_chip_chose
+# An MSI dropped for a handler out of budget is counted in its binding's episode
+# and recorded (msi-drop) at the replenishment; the canary keeps no episode count.
+host_job host_canary_row "irq: msi drop unrecorded canary" irq-tests msi-drop-unrecorded-canary \
+    msi_drop_episodes_are_recorded
 # Review fixes: a fork keeps a shared mapping's blank leaf table (fork-prunes-shared-canary);
 # a protect between a fault's look and its install leaves no writable leaf
 # (swap-access-unchecked-canary); an unmap between them takes the leaf back

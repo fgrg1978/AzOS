@@ -471,6 +471,11 @@ pub enum Rule {
     /// key epoch floor) was applied, or refused (`azos_crypto::keyset`, Kconfig
     /// `KEY_ROTATION`): at the boot's replay of the chain and when one is applied.
     KeyRotation,
+    /// MSI deliveries were dropped while their handler was out of budget: an
+    /// MSI cannot be masked, so the top half drops instead of holding the line
+    /// (`azos_irq::lines::msi_drop`). One record per throttle episode of a
+    /// binding, at the replenishment that ends it or when the binding goes.
+    MsiDrop,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -1670,6 +1675,14 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["op", "key", "result"],
         rejected_if_yes: "-",
         rejected_if_no: "keep the key set as it was: a record that does not hold changes no key",
+    },
+    RuleInfo {
+        // `irq-budget` records the overrun that began the episode; its fields cannot carry a count.
+        name: "msi-drop",
+        subject: "tid",
+        fields: ["line", "dropped", "total"],
+        rejected_if_yes: "-",
+        rejected_if_no: "queue the deliveries: an MSI cannot be masked, so a handler out of budget would be woken past its admitted share",
     },
 ];
 
