@@ -8,8 +8,9 @@ Machines that act in the physical world (robots, industrial controllers,
 vehicles, gateways, connected devices) cannot undo what they do. AzOS makes
 authority over those effects a kernel object: who may cause an effect, within
 which envelope, before which deadline, and the record of every decision. The
-same kernel builds for desktops, servers and microcontrollers from one source
-tree and one `make config`.
+same kernel builds for desktops and servers from one source tree and one
+`make config`; a separate small kernel (`micro/`) covers MMU-less parts and
+shares the ABI, topology and scheduling crates.
 
 ## What the kernel provides
 
@@ -17,10 +18,10 @@ Each item names the code that implements it; the reference documentation is in
 [`Documentation/`](Documentation/README.md).
 
 - **Effects under authority.** Motor, configuration, update, storage,
-  egress and real-time reservations pass one effect gate. An effect needs a
-  capability, a check against a declared envelope made by the kernel rather
-  than by the program or AI model that asked, and a durable record. A refusal
-  returns a receipt, and `why <id>` prints the chain: row, capability, rule and
+  egress and real-time reservations pass one effect gate. With the gate
+  enabled, an effect needs a capability and a check against a declared envelope
+  made by the kernel, and the decision is recorded; durability of the record is
+  a Kconfig option. A refusal returns a receipt, and `why <id>` prints the chain: row, capability, rule and
   numbers.
 - **Deadlines in the call.** The call descriptor carries an absolute deadline
   and the clock it is measured on; a call whose deadline has passed is refused
@@ -47,11 +48,12 @@ Each item names the code that implements it; the reference documentation is in
   verifiable offline.
 - **Hybrid placement.** The safety-relevant core is in the kernel; drivers and
   services that can be isolated run in ring 3. A driver written once runs in
-  either place behind the same endpoint, and each move is recorded.
+  either place behind the same endpoint; a stateless driver can be restarted on
+  the other host at run time, and each move is recorded.
 - **One tree, three ISAs, every domain.** riscv64, aarch64 and x86_64 behind
   one architecture API. Presets for robot, industrial, automotive, firmware,
-  IoT/HMI, wearable, gateway, desktop, server and microVM, plus an MMU-less
-  build for microcontrollers.
+  IoT/HMI, wearable, gateway, desktop, server and microVM, plus a separate
+  MMU-less kernel (`micro/`) for microcontrollers.
 - **Interfaces.** A native Rust `std` target, C through a relibc port,
   optional Linux binaries in a capability box, and endpoints exported to peer
   nodes under per-session warrants.
