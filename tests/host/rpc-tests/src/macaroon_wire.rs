@@ -129,6 +129,17 @@ fn a_valid_chain_is_accepted_and_re_minted_as_narrow_as_it_says() {
     assert_eq!((r.expiry_ns, uses(&r), r.caveat_list().len()), (NOW + TTL, vec![], 0));
 }
 
+/// A `CONFIRM` caveat has no evaluator: the re-mint carries it to the kernel,
+/// which resolves nothing under it. **Canary.** Drop `CONFIRM` from
+/// `cav::known`: the token is refused here and the carried kind goes red.
+#[test]
+fn confirm_is_carried_unevaluated() {
+    let (a, b) = pair();
+    let r = at_b(&b, &wire(&token(&a, &[Caveat::new(cav::CONFIRM, 1)]))).expect("a known kind");
+    assert_eq!(r.caveat_list(), &[Caveat::new(cav::CONFIRM, 1)]);
+    assert_eq!((azos_rpc::wire::VERSION, azos_rpc::wire::VERSION_MINOR), (1, 1));
+}
+
 /// Change any one bit of a token on the wire: it is refused, whichever field
 /// the bit is in (the count, a kind, an argument, the signature, the issuer,
 /// the interface). Canary: the unchanged bytes are accepted just above, so a
@@ -342,10 +353,10 @@ fn the_list_is_bounded_and_an_unknown_kind_is_refused() {
     assert!(at_b(&b, &wire(&t)).is_ok(), "and the chain is still the four");
     let mut t = token(&a, &[]);
     assert_eq!(t.attenuate(Caveat::new(0, 1)), Err(TokenError::UnknownKind));
-    assert_eq!(t.attenuate(Caveat::new(7, 1)), Err(TokenError::UnknownKind));
-    // On the wire: a count past the limit, a kind of 0 or 7, a reserved byte.
+    assert_eq!(t.attenuate(Caveat::new(8, 1)), Err(TokenError::UnknownKind));
+    // On the wire: a count past the limit, a kind of 0 or 8, a reserved byte.
     let mut one = wire(&token(&a, &[QUOTA_4]));
-    for (at, v) in [(8, 5u8), (10, 0), (10, 7), (9, 1)] {
+    for (at, v) in [(8, 5u8), (10, 0), (10, 8), (9, 1)] {
         let old = one[at];
         one[at] = v;
         assert_eq!(unwire(&one), None, "byte {at} = {v}");
@@ -378,8 +389,9 @@ fn the_kinds_and_the_limit_are_the_kernels() {
     assert_eq!(num("OP_MASK", "u8"), cav::OP_MASK as u64);
     assert_eq!(num("RECEIPT", "u8"), cav::RECEIPT as u64);
     assert_eq!(num("DECLASSIFY", "u8"), cav::DECLASSIFY as u64);
+    assert_eq!(num("CONFIRM", "u8"), cav::CONFIRM as u64);
     assert_eq!(num("CAVEATS_MAX", "usize"), CAVEATS_MAX as u64);
     let known = (0..=255u8).filter(|&k| cav::known(k)).count();
-    assert_eq!(known, 6, "the kernel's `known` lists six kinds");
-    assert!(src.contains("matches!(kind, EXPIRY | QUOTA | NODE | OP_MASK | RECEIPT | DECLASSIFY)"));
+    assert_eq!(known, 7, "the kernel's `known` lists seven kinds");
+    assert!(src.contains("matches!(kind, EXPIRY | QUOTA | NODE | OP_MASK | RECEIPT | DECLASSIFY | CONFIRM)"));
 }

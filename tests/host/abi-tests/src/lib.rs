@@ -171,13 +171,25 @@ mod cap_tests {
         // this is the assertion that a future variant added to the enum
         // without an arm here is caught rather than aliasing.
         assert_eq!(CapKind::from_raw(10), None);
-        for r in [azos_abi::cap::reserved_kind::VM, azos_abi::cap::reserved_kind::VCPU] {
+        assert_eq!(azos_abi::cap::reserved_kind::ACCEL, 12);
+        for r in [azos_abi::cap::reserved_kind::VM, azos_abi::cap::reserved_kind::VCPU, azos_abi::cap::reserved_kind::ACCEL] {
             assert!(r > 9 && r < 16, "reserved tags sit after Thread (9)");
             assert_eq!(CapKind::from_raw(r), None, "a reserved tag is not a kind yet: fail closed");
         }
         assert_eq!(CapKind::from_raw(15), None);
         assert_eq!(CapKind::from_raw(16), None, "the class bits are not part of a kind");
         assert_eq!(CapKind::from_raw(255), None);
+    }
+
+    /// A reserved tag is its own number and no variant's.
+    /// **Canary.** `accel-kind-live-canary` decodes `ACCEL` as a kind.
+    #[test]
+    fn reserved_kind_tags_are_distinct() {
+        use azos_abi::cap::reserved_kind::{ACCEL, VCPU, VM};
+        assert_eq!([VM, VCPU, ACCEL], [10, 11, 12]);
+        for r in [VM, VCPU, ACCEL] {
+            assert_eq!(CapKind::from_raw(r), None);
+        }
     }
 
     /// The decoder of a six-bit type: a named kind with any class below
@@ -1286,6 +1298,17 @@ mod trace_abi_tests {
 #[cfg(test)]
 mod ipc_msg_tests {
     use azos_abi::ipc_msg::*;
+
+    /// Label bit 4 is the remote taint and bit 5 is still reserved.
+    /// **Canary.** `label-remote-unknown-canary` leaves it out of `LABEL_KNOWN`.
+    #[test]
+    fn the_remote_label_is_known() {
+        let d = |label| MsgDesc { version: MSG_VERSION, label, ..MsgDesc::default() };
+        assert_eq!(LABEL_REMOTE, 1 << 4);
+        assert!(d(1 << 4).well_formed());
+        assert!(!d(1 << 5).well_formed());
+        assert_eq!(LABEL_KNOWN, 0b1_1111);
+    }
 
     #[test]
     fn the_descriptor_layout_is_frozen() {

@@ -55,7 +55,7 @@ pub const MAGIC: u16 = 0x5A52;
 pub const VERSION: u8 = 1;
 /// The format's minor: the additions since its major (a frame carries the
 /// major only; a reader skips what it does not know).
-pub const VERSION_MINOR: u8 = 0;
+pub const VERSION_MINOR: u8 = 1;
 /// The largest frame, header included: what a UDP datagram carries in one
 /// Ethernet frame with room to spare.
 pub const FRAME_MAX: usize = 1200;
@@ -357,10 +357,12 @@ pub mod cav {
     /// only: the kernel mints it for a user session, and a server refuses a
     /// token that carries one (`session::Refusal::Declassify`).
     pub const DECLASSIFY: u8 = 6;
+    /// Reserved, carried to the kernel, which refuses a use (no evaluator).
+    pub const CONFIRM: u8 = 7;
 
     /// Is `kind` one the kernel knows?
     pub const fn known(kind: u8) -> bool {
-        matches!(kind, EXPIRY | QUOTA | NODE | OP_MASK | RECEIPT | DECLASSIFY)
+        matches!(kind, EXPIRY | QUOTA | NODE | OP_MASK | RECEIPT | DECLASSIFY | CONFIRM)
     }
 }
 

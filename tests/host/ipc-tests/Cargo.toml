@@ -226,5 +226,7 @@ move-lifts-depth-canary = []
 page-16k = ["azos_mm/page-16k"]
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 cap-close-no-gen-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap.rs.
+confirm-evaluated-canary = []
 
 [dev-dependencies]

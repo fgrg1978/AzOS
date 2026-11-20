@@ -8,7 +8,7 @@
 //! are `endpoint.rs`'s `label` suite.
 
 use crate::ipc_msg::{
-    principal_bit, send_label, MsgDesc, CapDesc, LABEL_AGENT, LABEL_KNOWN, LABEL_SERVICE, LABEL_SYSTEM, LABEL_USER,
+    inherited_principal, principal_bit, send_label, MsgDesc, CapDesc, LABEL_AGENT, LABEL_KNOWN, LABEL_REMOTE, LABEL_SERVICE, LABEL_SYSTEM, LABEL_USER,
 };
 
 /// The reserved word became the label without growing the descriptor: the
@@ -33,10 +33,13 @@ fn a_kind_is_one_bit_and_the_rest_of_the_word_is_reserved() {
                [LABEL_SYSTEM, LABEL_SERVICE, LABEL_USER, LABEL_AGENT]);
     assert_eq!(principal_bit(4), 0);
     assert_eq!(principal_bit(255), 0);
-    assert_eq!(LABEL_KNOWN, 0b1111);
+    assert_eq!(LABEL_KNOWN, 0b11111);
+    assert_eq!(LABEL_REMOTE, 1 << 4);
+    assert_eq!(inherited_principal(LABEL_REMOTE), None, "a taint names no principal");
+    assert_eq!(inherited_principal(LABEL_REMOTE | LABEL_SERVICE), Some(1));
     let ok = MsgDesc { version: crate::ipc_msg::MSG_VERSION, label: LABEL_AGENT | LABEL_USER, ..MsgDesc::default() };
     assert!(ok.well_formed());
-    for bit in 4..32 {
+    for bit in 5..32 {
         let bad = MsgDesc { version: crate::ipc_msg::MSG_VERSION, label: 1 << bit, ..MsgDesc::default() };
         assert!(!bad.well_formed(), "reserved bit {bit}");
     }

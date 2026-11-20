@@ -91,7 +91,7 @@ fn a_clock_other_than_mono_is_refused_as_unsupported_whatever_the_deadline() {
 fn a_reserved_label_bit_is_refused() {
     let _g = serial();
     let mut d = desc(NOW + 1, ClockId::MONO);
-    d.label = 1 << 4;
+    d.label = 1 << 5;
     assert_eq!(check(&d, NOW, 0xD1_0005), Err(Status::Invalid.to_syscall_ret()));
 }
 

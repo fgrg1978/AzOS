@@ -37,6 +37,10 @@ faulted-reads-as-exited-canary = []
 # kind or rights bit as a read-only file.
 exit-note-unknown-none-canary = []
 stat-unknown-fails-canary = []
+# `LABEL_KNOWN` leaves out `LABEL_REMOTE`: a remote label is refused as reserved.
+label-remote-unknown-canary = []
+# `CapKind::from_raw` decodes the reserved `ACCEL` tag as a live kind.
+accel-kind-live-canary = []
 # Canary of the startup roles (`abi-tests`, `libsys-tests` enable it): a role
 # is read from the slot its word indexes, not found by its word.
 role-index-as-fd-canary = []

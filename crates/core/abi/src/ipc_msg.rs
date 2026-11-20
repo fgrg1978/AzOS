@@ -99,10 +99,15 @@ pub const LABEL_SERVICE: u32 = 1 << 1;
 pub const LABEL_USER: u32 = 1 << 2;
 /// Label bit: an AI agent (`PrincipalKind::Agent`).
 pub const LABEL_AGENT: u32 = 1 << 3;
+/// Label bit: the data crossed a node boundary (an RPC session). A taint, not
+/// a principal: no `PrincipalKind` has it, so it ranks below every principal
+/// bit in [`inherited_principal`] (a child's kind never comes from it alone)
+/// and [`principal_bit`] never answers it.
+pub const LABEL_REMOTE: u32 = 1 << 4;
 /// The bits a kernel knows. The rest of the word is reserved: a descriptor
 /// that sets one is refused (`Invalid`), so a later kind cannot be mistaken
 /// for nothing.
-pub const LABEL_KNOWN: u32 = LABEL_SYSTEM | LABEL_SERVICE | LABEL_USER | LABEL_AGENT;
+pub const LABEL_KNOWN: u32 = LABEL_SYSTEM | LABEL_SERVICE | LABEL_USER | LABEL_AGENT | LABEL_REMOTE;
 
 /// The label bit of a principal kind (`PrincipalKind` as a `u8`: System 0,
 /// Service 1, User 2, Agent 3); 0 for a kind this ABI does not know.
@@ -210,7 +215,7 @@ impl MsgDesc {
             && self.reserved == 0
             && (self.n_words as usize) <= MSG_WORDS_MAX
             && (self.n_caps as usize) <= MSG_CAPS_MAX
-            && self.label & !LABEL_KNOWN == 0
+            && self.label & !(if cfg!(feature = "label-remote-unknown-canary") { LABEL_KNOWN & !LABEL_REMOTE } else { LABEL_KNOWN }) == 0
     }
 
     /// The bytes the kernel writes back into a descriptor whose header is
