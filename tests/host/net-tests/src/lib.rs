@@ -6761,6 +6761,30 @@ mod dns_resolver {
         );
     }
 
+    /// A name is up to 253 characters in labels of up to 63: the whole-name
+    /// limit is not the label limit.
+    #[test]
+    fn long_name_resolves() {
+        let _g = begin();
+        let label = "a".repeat(60);
+        let name = format!("{label}.{label}.{label}.{}.test", "b".repeat(50));
+        assert!(name.len() > 63 && name.len() <= 253);
+        plan(&[base_plan()]);
+        assert_eq!(dns::resolve_with_yield(&name, core::hint::spin_loop), Some([93, 184, 216, 34]));
+    }
+
+    #[test]
+    fn name_limits_label_and_total() {
+        let _g = begin();
+        let too_long_label = format!("{}.test", "a".repeat(64));
+        let too_long_name = format!("{0}.{0}.{0}.{0}.tt", "a".repeat(62));
+        assert!(too_long_name.len() > 253);
+        for name in [too_long_label, too_long_name] {
+            assert_eq!(dns::resolve_with_yield(&name, core::hint::spin_loop), None);
+            assert!(sent_query().is_none(), "a name no server accepts is not asked");
+        }
+    }
+
     /// **A forged datagram must not consume the query slot.**
     ///
     /// `handle_response` latches the FIRST datagram it accepts and
