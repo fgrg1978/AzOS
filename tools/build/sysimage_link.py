@@ -57,9 +57,8 @@ CRYPTO = ("azos_crypto,sha2,curve25519_dalek,ed25519_dalek,ed25519,chacha20poly1
           "generic_array,typenum,inout,opaque_debug")
 LX_CORE = "lx_emul,azos_lx_loader"
 UPCALL_SUFFIXES = ("___rust_alloc", "___rust_dealloc", "___rust_realloc", "___rust_alloc_zeroed",
-                   "___rust_alloc_error_handler", "rust_begin_unwind")
+                   "___rust_alloc_error_handler", "___rust_no_alloc_shim_is_unstable_v2", "rust_begin_unwind")
 UPCALL_NAMES = ("_start",)
-NO_ALLOC_SHIM = "___rust_no_alloc_shim_is_unstable_v2"
 GOT_REWRITE = {
     0xF3: ({20: 23}, 2),
     0xB7: ({311: 275, 312: 286}, 257),
@@ -205,7 +204,6 @@ def layout(isa, image_base, base, upcalls):
   . = {base:#x};
   .sysimg.rodata : {{
     KEEP(*sysimage.o(.rodata .rodata.* .srodata .srodata.* .data.rel.ro .data.rel.ro.* .eh_frame))
-    __sysimg_no_alloc_shim = .; BYTE(0)
   }}
   . = ALIGN({P});
   .sysimg.text : {{
@@ -373,7 +371,7 @@ def main():
         if not more:
             break
         inputs += more
-    bad = [s for s in undef if not is_upcall(s) and not s.endswith(NO_ALLOC_SHIM)]
+    bad = [s for s in undef if not is_upcall(s)]
     if bad:
         fail("the image reaches out of itself beyond the upcalls: " + ", ".join(bad[:8]))
     sections = tools("llvm-readobj", "--elf-output-style=GNU", "-S", raw)
@@ -383,9 +381,6 @@ def main():
     redef = []
     for i, u in enumerate(upcalls):
         redef += ["--redefine-sym", f"{u}=__sysimg_up_{i}"]
-    for s in undef:
-        if s.endswith(NO_ALLOC_SHIM):
-            redef += ["--redefine-sym", f"{s}=__sysimg_no_alloc_shim"]
     obj = os.path.join(a.work, "sysimage.o")
     tools("llvm-objcopy", *redef, raw, obj)
     with open(obj, "rb") as f:
