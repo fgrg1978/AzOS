@@ -207,7 +207,13 @@ what `RuleInfo::fields` names.
   region is the one that may name a task, and a record's subject may be one.
 - `DECISD.ELF` serves the `Decisions` object (`userspace/lib/decisions`) over the
   `endpoint.decisions` endpoint to any row holding a call capability (`WRITE`) on
-  it. `query` lists ids matching a `Filter` (rule, verdict, subject, an
+  it. That right is the record-read authority: a caller reads every Domain's
+  decisions, so the always-on neverallow rule `decision-records-readers` refuses
+  a topology that grants it, or a right on the proxy `endpoint.rpc-decisions`,
+  to any row but the server, the named readers (`WHY.ELF`, `COMPSRV.ELF`,
+  `RPCSRV.ELF`, `ZENOHD.ELF`, `MCPD.ELF`) and the rows of the auditor role.
+  The holders of the admin introspection region read the records directly, as
+  the server does. `query` lists ids matching a `Filter` (rule, verdict, subject, an
   exclusive `after` id) a page at a time; `get` returns one record in three parts
   (a reply holds seven words and a record is nineteen), re-asked if the slot was
   rewritten in between. On each request the server reads the records again;
@@ -220,12 +226,27 @@ what `RuleInfo::fields` names.
   seal whose `through` is
   past it, and answers sealed (which seal of the boot, which backend, or
   advisory), not yet, never (a rule the log does not carry) or unknown (the
-  ring no longer holds the record). No text is parsed on either side.
+  ring no longer holds the record). `resolve` turns a receipt into its record
+  (below). No text is parsed on either side.
+- **Receipts.** A record's id is one sequence over every Domain and never
+  reaches a task that does not hold the record-read authority. A refusal that
+  answers its caller with a receipt (the `Admission` counter-offer of
+  `SYS_IPC_CALL` and of an `OP_CALL` window, a refused `hold_drive` or
+  `spec_end`, a pledge refusal) answers with the next number of the caller's
+  Domain, from 1, and writes it to the caller's per-task vDSO page
+  (`VTP_LAST_DECISION`, beside `VTP_OWNER_TID`) when the task mapped it (Kconfig
+  `DECISION_OWN_IDS`; off, the receipt is 0). The number tells the task about
+  its own Domain only. The kernel keeps the newest `DECISION_VIEW_ROWS / 2` of
+  them with their records (`azos_decision::owned`) in the admin region
+  (`decisions/owned/<n>`), and `resolve(tid, receipt)` answers the record's id
+  for that task's receipt, never another task's. The single `-1` of a
+  capability denial carries no receipt and writes none.
 - `WHY.ELF` is the client:
 
 ```text
 why [--remote]       the latest decisions, one line each
 why ID               the chain behind decision ID
+why own TID RECEIPT  the chain behind the receipt task TID was handed
 why list [-r RULE] [-v VERDICT] [-s SUBJECT] [-a AFTER_ID]
 why crash [TID]      the minidump of a task a fault killed
 why woke [N]         the last N logged wakes with their source, Domain and age (task IDs with the admin right)
@@ -310,6 +331,7 @@ metrics/...                               (below)
 admin: sched/tasks/<row>/{tid, name, state, priority, parent}   (64 rows, or MAX_TASKS; tid 0: a free row)
 admin: wake/{now_us, rN}                                    (WAKE_RING_ENTRIES: the wake log with task IDs)
 admin: decisions/records/<n>                                (the newest 24 records, bytes; record id in slot id % 24)
+admin: decisions/owned/<n>                                  (DECISION_OWN_IDS: the receipts handed to ring 3, 24 bytes each: record id, tid, Domain, receipt)
 ```
 
 The views, each its own region:
