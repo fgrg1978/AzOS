@@ -18252,6 +18252,19 @@ printf "  %-26s" "az: native window is its own Kconfig name..."
 if aw_out="$(python3 "${REPO_ROOT}/tools/build/test_az_module_window.py" 2>&1)"; then ok
 else bad; printf '%s\n' "$aw_out" | grep FAIL | sed -n '1,6p' | sed 's/^/      /'; fi
 fi; ci_row_end
+# The system-image packer (tools/image/sysimage_pack.py): the window compare
+# across clients, SYSIMG.ELF's segments, a packed client's note and relocations.
+# The canary skips the compare and must turn the test red.
+sysimage_pack_row() { # <label> <canary: 0|1>
+    local out
+    printf "  %-26s" "${1}..."
+    out="$(SYSIMAGE_PACK_NOCOMPARE="$2" python3 "${REPO_ROOT}/tools/image/test_sysimage_pack.py" 2>&1)"
+    if [ $? -eq 0 ] && [ "$2" = 0 ]; then ok
+    elif [ "$2" = 1 ] && printf '%s\n' "$out" | grep -q "FAIL 1:"; then ok
+    else bad; printf '%s\n' "$out" | sed -n '1,6p' | sed 's/^/      /'; fi
+}
+ci_row "sysimage: pack compare" sysimage_pack_row "sysimage: pack compare" 0
+ci_row "sysimage: pack nocompare canary" sysimage_pack_row "sysimage: pack nocompare canary" 1
 lx_lint_row() { # <label> <args>
     local label="$1" args="$2" out
     printf "  %-26s" "${label}..."

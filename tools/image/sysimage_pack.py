@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+"""The packer of the sealed system image (Kconfig SHARED_SYSIMAGE).
+
+Every client of one build was linked with the same image prefix at the window
+(tools/build/sysimage_link.py). This module:
+
+  * compares that prefix across the clients byte for byte, and the image's data
+    template in each client's data block (its upcall table excepted): any
+    difference fails the build, it never ships a wrong image;
+  * writes SYSIMG.ELF: the window's read-only and read-execute bytes as two
+    `PT_LOAD` segments at the window, read-only and read-execute whatever the
+    link said, nothing writable;
+  * packs each client: the two window segments leave the file, the dynamic
+    relocations that fall in the window leave its table, the section headers
+    go (the linked ELF stays the symbol file), and an `AZOS` note of type
+    `azos_abi::SYSIMAGE_NOTE_TYPE` naming the image (digest, base, length)
+    goes first among the program headers, before any `PT_LOAD`.
+
+Canary `SYSIMAGE_PACK_NOCOMPARE=1` (environment): the compare is skipped
+(`test_sysimage_pack.py` must fail).
+"""
+import hashlib
+import os
+import struct
+
+PT_LOAD, PT_DYNAMIC, PT_NOTE, PT_PHDR, PT_GNU_STACK = 1, 2, 4, 6, 0x6474E551
+PF_X, PF_W, PF_R = 1, 2, 4
+DT_NULL, DT_RELA, DT_RELASZ, DT_RELACOUNT = 0, 7, 8, 0x6FFFFFF9
+SYSIMAGE_NOTE_TYPE = 3
+NOTE_NAME = b"AZOS\0"
+EHDR, PHDR, SHDR = "<16sHHIQQQIHHHHHH", "<IIQQQQQQ", "<IIQQQQIIQQ"
+
+
+class PackError(Exception):
+    pass
+
+
+class Elf:
+    def __init__(self, data):
+        self.d = bytes(data)
+        e = struct.unpack_from(EHDR, self.d, 0)
+        if e[0][:4] != b"\x7fELF" or e[0][4] != 2 or e[0][5] != 1:
+            raise PackError("not a little-endian ELF64")
+        self.e = list(e)
+        self.machine = e[2]
+        phoff, phentsize, phnum = e[5], e[9], e[10]
+        self.ph = [list(struct.unpack_from(PHDR, self.d, phoff + i * phentsize)) for i in range(phnum)]
+        self.sections = {}
+        shoff, shentsize, shnum, shstrndx = e[6], e[11], e[12], e[13]
+        if shoff and shnum:
+            sh = [struct.unpack_from(SHDR, self.d, shoff + i * shentsize) for i in range(shnum)]
+            stro = sh[shstrndx][4]
+            for s in sh:
+                name = self.d[stro + s[0]:self.d.index(b"\0", stro + s[0])].decode()
+                self.sections[name] = s
+
+    def section(self, name):
+        """(address, size, bytes) of a section, bytes empty for NOBITS."""
+        s = self.sections.get(name)
+        if s is None:
+            raise PackError(f"no section {name}")
+        body = b"" if s[1] == 8 else self.d[s[4]:s[4] + s[5]]
+        return s[3], s[5], body
+
+    def read_va(self, va, n):
+        for p in self.ph:
+            if p[0] == PT_LOAD and p[3] <= va and va + n <= p[3] + p[5]:
+                return self.d[p[2] + va - p[3]:p[2] + va - p[3] + n]
+        raise PackError(f"{va:#x} is not file-backed")
+
+    def file_off(self, va):
+        for p in self.ph:
+            if p[0] == PT_LOAD and p[3] <= va < p[3] + p[5]:
+                return p[2] + va - p[3]
+        raise PackError(f"{va:#x} is not file-backed")
+
+
+def window_of(elf):
+    """(base, data block start, slot table length) of a linked client, from
+    the sections the layout script names."""
+    base = elf.section(".sysimg.rodata")[0]
+    t_at, t_len, _ = elf.section(".sysimg.text")
+    d_at = elf.section(".sysimg.data")[0]
+    return base, t_at, t_at + t_len, d_at
+
+
+def compare(clients, slots):
+    """Refuse unless every client carries the same window and data template.
+    `clients` maps a name to its linked `Elf`; `slots` is the upcall table's
+    byte length at the start of `.sysimg.data`."""
+    if os.environ.get("SYSIMAGE_PACK_NOCOMPARE") == "1":
+        return
+    ref_name, ref = next(iter(clients.items()))
+    want = {n: ref.section(n) for n in (".sysimg.rodata", ".sysimg.text", ".sysimg.data", ".sysimg.bss")}
+    for name, elf in clients.items():
+        for sec, (at, size, body) in want.items():
+            got = elf.section(sec)
+            if sec == ".sysimg.data":
+                body, gbody = body[slots:], got[2][slots:]
+            else:
+                gbody = got[2]
+            if got[0] != at or got[1] != size or gbody != body:
+                diff = next((i for i in range(min(len(body), len(gbody))) if body[i] != gbody[i]), None)
+                where = f" first at {at + diff:#x}" if diff is not None else f" ({got[0]:#x}+{got[1]} vs {at:#x}+{size})"
+                raise PackError(f"{name}: {sec} differs from {ref_name}'s{where}")
+
+
+def sysimage_bytes(elf, page):
+    """SYSIMG.ELF from one linked client: a header page, then the window."""
+    base, t_at, t_end, d_at = window_of(elf)
+    ro_at, ro_len, ro = elf.section(".sysimg.rodata")
+    _, t_len, text = elf.section(".sysimg.text")
+    if ro_at != base or t_at % page or base % page or d_at < t_end:
+        raise PackError("the window is not laid out as the script places it")
+    end = (t_end + page - 1) & ~(page - 1)
+    win = bytearray(end - base)
+    win[0:ro_len] = ro
+    win[t_at - base:t_at - base + t_len] = text
+    phs = [(PT_LOAD, PF_R, page, base, base, ro_len, ro_len, page),
+           (PT_LOAD, PF_R | PF_X, page + t_at - base, t_at, t_at, t_len, t_len, page)]
+    e = elf.e[:]
+    e[1], e[4], e[5], e[6], e[10], e[11], e[12], e[13] = 3, 0, 64, 0, len(phs), 64, 0, 0
+    head = bytearray(page)
+    struct.pack_into(EHDR, head, 0, *e)
+    for i, p in enumerate(phs):
+        struct.pack_into(PHDR, head, 64 + 56 * i, *p)
+    return bytes(head) + bytes(win), base, end - base
+
+
+def note_bytes(digest, base, length):
+    desc = digest + struct.pack("<QII", base, length, 0)
+    return struct.pack("<III", len(NOTE_NAME), len(desc), SYSIMAGE_NOTE_TYPE) + NOTE_NAME + b"\0" * 3 + desc
+
+
+def pack(elf, digest, base, length, page):
+    """The shipped file of one linked client."""
+    lo, hi = base, base + length
+    d = bytearray(elf.d)
+    dyn = next((p for p in elf.ph if p[0] == PT_DYNAMIC), None)
+    if dyn:
+        tags = {}
+        for k in range(dyn[5] // 16):
+            tag, val = struct.unpack_from("<QQ", d, dyn[2] + 16 * k)
+            if tag == DT_NULL:
+                break
+            tags[tag] = (dyn[2] + 16 * k, val)
+        if DT_RELA in tags and DT_RELASZ in tags:
+            at, size = elf.file_off(tags[DT_RELA][1]), tags[DT_RELASZ][1]
+            ents = [d[at + i:at + i + 24] for i in range(0, size, 24)]
+            keep = [r for r in ents if not lo <= struct.unpack_from("<Q", r)[0] < hi]
+            d[at:at + size] = b"".join(keep) + bytes(size - 24 * len(keep))
+            struct.pack_into("<Q", d, tags[DT_RELASZ][0] + 8, 24 * len(keep))
+            if DT_RELACOUNT in tags:
+                struct.pack_into("<Q", d, tags[DT_RELACOUNT][0] + 8, len(keep))
+    loads = [p for p in elf.ph if p[0] == PT_LOAD]
+    if any(p[3] < hi and p[3] + p[6] > lo and not (lo <= p[3] and p[3] + p[6] <= hi) for p in loads):
+        raise PackError("a program segment overlaps the window")
+    kept = [p for p in loads if not lo <= p[3] < hi]
+    out = bytearray()
+    moved = []
+    for p in kept:
+        off = len(out) if p[2] else 0
+        if p[2]:
+            off += (p[3] - off) % page
+        out += bytes(max(0, off - len(out)))
+        body = bytes(d[p[2]:p[2] + p[5]])
+        if p[2] == 0:
+            out[0:len(body)] = body
+        else:
+            out += body
+        moved.append((p, off))
+    note_at = (len(out) + 3) & ~3
+    note = note_bytes(digest, base, length)
+    out += bytes(note_at - len(out)) + note
+
+    def delta(p):
+        for q, off in moved:
+            if q[2] <= p[2] and p[2] + p[5] <= q[2] + q[5]:
+                return off - q[2]
+        return None
+
+    phs = []
+    for p in elf.ph:
+        if p[0] == PT_LOAD:
+            if lo <= p[3] < hi:
+                continue
+            phs.append([p[0], p[1], dict((id(q), o) for q, o in moved)[id(p)]] + p[3:])
+        elif p[0] in (PT_GNU_STACK,):
+            phs.append(p[:])
+        elif p[0] != PT_PHDR:
+            dl = delta(p)
+            if dl is not None:
+                phs.append([p[0], p[1], p[2] + dl] + p[3:])
+    phs.insert(0, [PT_NOTE, PF_R, note_at, 0, 0, len(note), len(note), 4])
+    phdr = next((p for p in elf.ph if p[0] == PT_PHDR), None)
+    if phdr:
+        phs.insert(0, [PT_PHDR, phdr[1], phdr[2], phdr[3], phdr[4], 56 * (len(phs) + 1), 56 * (len(phs) + 1), phdr[7]])
+    if 64 + 56 * len(phs) > 64 + 56 * len(elf.ph):
+        raise PackError("the packed program header table outgrows the linked one")
+    e = elf.e[:]
+    e[6], e[10], e[12], e[13] = 0, len(phs), 0, 0
+    struct.pack_into(EHDR, out, 0, *e)
+    for i in range(len(elf.ph)):
+        struct.pack_into(PHDR, out, 64 + 56 * i, *([0] * 8))
+    for i, p in enumerate(phs):
+        struct.pack_into(PHDR, out, 64 + 56 * i, *p)
+    return bytes(out)
+
+
+def digest(data):
+    return hashlib.sha256(data).digest()
