@@ -25,7 +25,7 @@ static MAPS: AtomicUsize = AtomicUsize::new(0);
 /// `file.base` to `file.base + file.len`. Once; `false` when it was already
 /// published or memory ran out (no image is published then).
 pub fn publish(digest: [u8; 32], file: SysImageFile, window: &[u8]) -> bool {
-    if PUBLISHED.load(Ordering::Acquire) || window.len() != file.len {
+    if !cfg!(feature = "sysimage") || PUBLISHED.load(Ordering::Acquire) || window.len() != file.len {
         return false;
     }
     let split = file.text - file.base;
@@ -53,7 +53,7 @@ pub fn admit(file: &[u8], digest: &[u8; 32], expected: Option<[u8; 32]>) -> Resu
 }
 
 fn window() -> Option<Window> {
-    if !PUBLISHED.load(Ordering::Acquire) {
+    if !cfg!(feature = "sysimage") || !PUBLISHED.load(Ordering::Acquire) {
         return None;
     }
     // SAFETY: read only after the Release store of `publish`, never written again.
