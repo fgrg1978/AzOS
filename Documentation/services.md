@@ -55,7 +55,22 @@ Source: `crates/core/topology/src/builder.rs`, `crates/core/caps/src/seccomp.rs`
 
 Rights in the table: `R` read, `W` write, `X` exec, `RW`, and `+transfer` for a grant
 that may be lent. `ROOT_RO` is a read-only directory capability on `/`, the root beneath
-which a program opens its files; it names files and changes none.
+which a program opens its files; it names files and changes none. Only a row whose
+program opens the paths a user types or a POSIX program names holds it, and the row
+gives that reason. Every other row holds the one directory its program reads, its own
+directory (`libsys::fs::own_dir`: the only tree it holds, or the only one held
+read-only with its write trees beneath it), and opens its files beneath that;
+nothing above it is reachable. A row's scratch, `/tmp/<IMAGE>`, is
+its own directory on the tmpfs, granted read-write to it alone (Kconfig `SHARED_TMP`
+off, the default but on `HWCLASS_EMBEDDED` and without `USERSPACE_COMPMGR`); the
+component manager makes it at start and empties it before it starts the row. With
+`SHARED_TMP` the same rows hold `/tmp` read-write, one shared tree (as the gate's
+autorun test row always does: the kernel's loader starts it from volumes without a
+component manager). No row opens
+another row's scratch: the kernel refuses a path beneath `/tmp/<IMAGE>` reached through
+a wider directory (`ROOT_RO` included) unless the caller holds a tree at or beneath
+`/tmp` that covers it (its own scratch, or the manager's `/tmp`;
+`azos_caps::file_cap::scratch_guarded`).
 
 ## Summary
 
@@ -63,37 +78,37 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 
 | Image | Directory | Starts | Serves | Calls | Row capabilities |
 |---|---|---|---|---|---|
-| `COMPMGR.ELF` | `userspace/services/compmgr` | by the kernel, with Kconfig `USERSPACE_COMPMGR` (default y) | nothing | | R+M `MemObj inspect.components`, X on every row it starts |
+| `COMPMGR.ELF` | `userspace/services/compmgr` | by the kernel, with Kconfig `USERSPACE_COMPMGR` (default y) | nothing | | R+M `MemObj inspect.components`, X on every row it starts, RW `/tmp` (without `SHARED_TMP`: it makes and empties each row's scratch) |
 | `NAMESD.ELF` | `userspace/services/namesd` | with the native shell session | `endpoint.names` (`Names`) | | R `endpoint.names`, W+transfer `endpoint.term`, W+transfer `endpoint.vmctl` (with Kconfig `HV`), R+M `MemObj inspect.names` |
 | `TERMD.ELF` | `userspace/services/termd` | console program | `endpoint.term` (`Terminal`) | `Login` (behind a console login) | R `endpoint.term`, W `endpoint.login` (with `LOGIND.ELF`'s row), RWM `MemObj input.events` (with a keyboard/mouse driver), RWM `MemObj console.screen` (with `FB_CONSOLE`) |
-| `SH.ELF` | `userspace/services/sh` | with `TERMD.ELF`; behind a console login with users enrolled, by `LOGIND.ELF` | nothing | `Terminal`, `Names` | X on the tool images, RW `/fat`, RW `/tmp`, `tasks` view, `ROOT_RO`; imports `term` |
-| `TOOLBOX.ELF` | `userspace/services/toolbox` | by the shell | nothing | `sound.0` or `endpoint.audio` (`beep`), `endpoint.input` (`input`), `endpoint.compositor` (`window`), `endpoint.vmctl` (`vm`) | `tasks` view, R `net`, R `clock`, RW `sound.0` (with Kconfig `DRV_VIRTIO_SND`; or W `endpoint.audio`, lent, with Kconfig `AUDIOD`), W `endpoint.input` (with Kconfig `INPUTD`), W `endpoint.compositor` (with Kconfig `COMPOSITOR`), inspect regions (Kconfig `INSPECT`), `ROOT_RO`; imports `vmctl` (with Kconfig `HV`) |
-| `COREUTIL.ELF` | `userspace/services/coreutil` | by the shell and the SSH server | nothing | nothing | RW `/fat` and `/tmp` (`/tmp` alone under `CONSOLE_LOCKDOWN`), `ROOT_RO`; no endpoint, region or task view |
+| `SH.ELF` | `userspace/services/sh` | with `TERMD.ELF`; behind a console login with users enrolled, by `LOGIND.ELF` | nothing | `Terminal`, `Names` | X on the tool images, RW `/fat`, RW `/tmp/SH` (its scratch), `tasks` view, `ROOT_RO` (it resolves every path the user types); imports `term` |
+| `TOOLBOX.ELF` | `userspace/services/toolbox` | by the shell | nothing | `sound.0` or `endpoint.audio` (`beep`), `endpoint.input` (`input`), `endpoint.compositor` (`window`), `endpoint.vmctl` (`vm`) | `tasks` view, R `net`, R `clock`, RW `sound.0` (with Kconfig `DRV_VIRTIO_SND`; or W `endpoint.audio`, lent, with Kconfig `AUDIOD`), W `endpoint.input` (with Kconfig `INPUTD`), W `endpoint.compositor` (with Kconfig `COMPOSITOR`), inspect regions (Kconfig `INSPECT`), `ROOT_RO` (its applets read the files the user names); imports `vmctl` (with Kconfig `HV`) |
+| `COREUTIL.ELF` | `userspace/services/coreutil` | by the shell and the SSH server | nothing | nothing | RW `/fat` and `/tmp/COREUTIL` (its scratch; the scratch alone under `CONSOLE_LOCKDOWN`), `ROOT_RO` (the tools open the paths the user types; `jail` narrows a run); no endpoint, region or task view |
 | `EXT4D.ELF` | `userspace/services/ext4d` | by its row (`start`), with Kconfig `FS_EXT4_RING3` | `Dir` and `Node` on `endpoint.ext4` | | `READ` on its partition (`block.part.<n>`), `READ` and `WRITE` with transfer on `endpoint.ext4`, RW `MemObj fs.share`; see [storage.md](storage.md#ext4-served-from-ring-3) |
 | `POWER.ELF` | `userspace/services/power` | by the shell | nothing | `power` | RW `power`, R `sensor.9`, X `endpoint.pm-gpio` and `endpoint.pm-ina` (where the INA219 driver has a ring-3 row; the drivers' `DevicePower`) |
-| `TRACECTL.ELF` | `userspace/services/tracectl` | by the shell | nothing | `trace` | RW `trace` log, RW `/fat`, `ROOT_RO` |
+| `TRACECTL.ELF` | `userspace/services/tracectl` | by the shell | nothing | `trace` | RW `trace` log, RW `/fat` (its own directory: a path it is given must be beneath it) |
 | `FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF`, `OTA.ELF` | `userspace/services/famtools` | by the shell | nothing | `flight`, `behavior`, `config`, `ota` | see [famtools](#famtools); `FLIGHT.ELF` and `BEHAVIOR.ELF` exist only in the robot domain (Kconfig `USE_ROBOT`) |
 | `DECISD.ELF` | `userspace/services/decisd` | with Kconfig `DECISION_REFUSALS_DURABLE` or `DECISION_RECORDS_DEV` | `endpoint.decisions` (`Decisions`) | | R `endpoint.decisions`; with Kconfig `INSPECT` and an admin region: `tasks` view, R+M `MemObj inspect.public`, R+M `MemObj inspect.admin`; with `DECISD_SEAL_MARK`: R+M `MemObj klog.sec` |
-| `LOGD.ELF` | `userspace/services/logd` | with Kconfig `KLOG` | nothing | | R+M `MemObj klog.ring`, RW+M `MemObj klog.ack` (with `SEC_LOG`), RW `/fat`, `ROOT_RO` |
-| `AUDREF.ELF` | `userspace/services/audref` | with Kconfig `USERSPACE_AUDREF` | nothing | | the auditor role; R+M `MemObj klog.sec`, RW `/fat/AUDIT`, `ROOT_RO` |
+| `LOGD.ELF` | `userspace/services/logd` | with Kconfig `KLOG` | nothing | | R+M `MemObj klog.ring`, RW+M `MemObj klog.ack` (with `SEC_LOG`), RW `/fat` (its own directory) |
+| `AUDREF.ELF` | `userspace/services/audref` | with Kconfig `USERSPACE_AUDREF` | nothing | | the auditor role; R+M `MemObj klog.sec`, RW `/fat/AUDIT` (its own directory) |
 | `INPUTD.ELF` | `userspace/services/inputd` | with Kconfig `INPUTD` | `endpoint.input` (`Input`) | | RW+transfer `endpoint.input` (R serves it; W+transfer is the source of its warrants), RWM `MemObj input.events` |
 | `COMPSRV.ELF` | `userspace/services/compositor` | with Kconfig `COMPOSITOR` | `endpoint.compositor` (`Compositor`) | `display.0`, `endpoint.input` (trusted), `endpoint.decisions` | R+W+transfer `endpoint.compositor` (R serves it; W+transfer is the source of its windows' rights), RWX `display.0`, WX `endpoint.input` (the kernel badges it as the trusted surface's), W `endpoint.decisions` (where `DECISD.ELF` runs) |
-| `WHY.ELF` | `userspace/services/why` | by the shell | nothing | `endpoint.decisions`, `endpoint.rpc-decisions` | W both, R `entropy`, `ROOT_RO`, R+M `MemObj inspect.public` (Kconfig `INSPECT`, not under `CONSOLE_LOCKDOWN`) |
-| `PKGD.ELF` | `userspace/services/pkgd` | every hardware class but embedded | `endpoint.packages` (`Packages`) | `ota`, a pinned HTTPS source (a TCP socket, by its seccomp profile) | R `endpoint.packages`, RW `/fat/PKG`, R `ota`, R `entropy`, `ROOT_RO` |
-| `PKG.ELF` | `userspace/services/pkg` | by the shell | nothing | `endpoint.packages` | W `endpoint.packages`, `ROOT_RO` |
+| `WHY.ELF` | `userspace/services/why` | by the shell | nothing | `endpoint.decisions`, `endpoint.rpc-decisions` | W both, R `entropy`, R `/fat` (its own directory: the crash dumps on the volume), R+M `MemObj inspect.public` (Kconfig `INSPECT`, not under `CONSOLE_LOCKDOWN`) |
+| `PKGD.ELF` | `userspace/services/pkgd` | every hardware class but embedded | `endpoint.packages` (`Packages`) | `ota`, a pinned HTTPS source (a TCP socket, by its seccomp profile) | R `endpoint.packages`, RW `/fat/PKG`, R `ota`, R `entropy`, R `/fat` (its own directory: the signed topology it judges a package against; `/fat/PKG` beneath it is its write tree) |
+| `PKG.ELF` | `userspace/services/pkg` | by the shell | nothing | `endpoint.packages` | W `endpoint.packages`, `ROOT_RO` (it opens the package file the user names) |
 | `RPCSRV.ELF` | `userspace/services/rpcsrv` | with Kconfig `RPC_PEER_NODE` set | `endpoint.rpc-*` proxies | the real endpoints it exports | R `endpoint.rpc-decisions`, W+transfer `endpoint.decisions`, R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.rpc` |
 | `RPCQUIC.ELF` | `userspace/services/rpcquic` | with Kconfig `RPC_QUIC` | nothing | UDP to `rpcsrv`, QUIC to the peer | R `entropy` |
 | `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions`, R `entropy` |
 | `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions`, R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.mcp` |
 | `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock`, R+M `MemObj inspect.clock` |
-| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default y but on `MICRO`, certifiable and embedded-profile builds) | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), RW `/fat`, X `TOOLBOX.ELF`, `ROOT_RO`, R+M `MemObj inspect.logins`; principal `user` |
+| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default y but on `MICRO`, certifiable and embedded-profile builds) | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), RW `/fat` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
 | `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default n) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
 | `AUDIOD.ELF` | `userspace/services/audiod` | Kconfig `AUDIOD` | `endpoint.audio` (`Sound`) | `sound.0` | R `endpoint.audio`, RW `sound.0`, W `time` (the mixer thread's own deadline reservation, Kconfig `AUDIOD_PUMP_*`); the row itself is best effort, its calls served on `azos_srv` |
-| `VMMD.ELF` | `userspace/services/vmmd` | wherever the hypervisor core is built (Kconfig `HV`) | `endpoint.vmctl` (`VmCtl`) | `Vm`, `Vcpu` | RX `vm.0`, RWX `vcpu.0.k`, R `endpoint.vmctl`, RW `/fat/VM`, `ROOT_RO` |
-| `LXSRV.ELF` | `userspace/services/lxsrv` | `lx-server` builds | nothing | | R `entropy`, `ROOT_RO` |
-| `MLSRV.ELF` | `userspace/services/infsrv` | by its row (`start`), where Kconfig `USERSPACE_MLSRV` is on; its client is `COMPCLI.ELF` | `Infer`, `Decisions` (its receipts) and the verdict-log lease on `endpoint.infer` | | READ `endpoint.infer`, `WRITE` `memctl`, `ROOT_RO` |
+| `VMMD.ELF` | `userspace/services/vmmd` | wherever the hypervisor core is built (Kconfig `HV`) | `endpoint.vmctl` (`VmCtl`) | `Vm`, `Vcpu` | RX `vm.0`, RWX `vcpu.0.k`, R `endpoint.vmctl`, RW `/fat/VM` (its own directory: the disk, the guest kernels, the command line) |
+| `LXSRV.ELF` | `userspace/services/lxsrv` | `lx-server` builds | nothing | | R `entropy`, R `/fat` (its own directory: the modules it loads) |
+| `MLSRV.ELF` | `userspace/services/infsrv` | by its row (`start`), where Kconfig `USERSPACE_MLSRV` is on; its client is `COMPCLI.ELF` | `Infer`, `Decisions` (its receipts) and the verdict-log lease on `endpoint.infer` | | READ `endpoint.infer`, `WRITE` `memctl`, R `/fat` (its own directory: the policy and the bundles) |
 | lxrt | `userspace/services/lxrt` | mapped into each Linux process | the Linux system-call surface | | no row |
-| `COMPCLI.ELF`, `REFLEX.ELF` (robot domain only) | `userspace/services/companion_client`, `userspace/services/reflex` | the `autorun` choice | | | `COMPCLI.ELF` `ROOT_RO` only; `REFLEX.ELF` none; the grant a running one gets is the `autorun` row's |
+| `COMPCLI.ELF`, `REFLEX.ELF` (robot domain only) | `userspace/services/companion_client`, `userspace/services/reflex` | the `autorun` choice | | | `COMPCLI.ELF` `ROOT_RO` only; `REFLEX.ELF` none; the grant a running one gets is the `autorun` row's, which holds `ROOT_RO` for the conformance and benchmark programs it also hosts |
 
 The interfaces the services share, from `userspace/lib/`:
 
@@ -208,7 +223,7 @@ descriptors and pipe ends it moves to it (a pipe is a byte ring in a shared regi
 `azos_libsys::pipe`). Ctrl-C reaches it as a typed `Interrupt` event naming the foreground
 job; the shell asks the job to stop (`SYS_STOP`) and forces it after a delay or on a
 second Ctrl-C. It has no heap. Under Kconfig `CONSOLE_LOCKDOWN` its row shrinks to launch
-rights on `TOOLBOX.ELF` and `COREUTIL.ELF`, `/tmp` read-write and `ROOT_RO`.
+rights on `TOOLBOX.ELF` and `COREUTIL.ELF`, its scratch read-write and `ROOT_RO`.
 
 `TOOLBOX.ELF` is the multicall tool image, dispatched on `argv[0]`:
 
@@ -231,7 +246,7 @@ rights on `TOOLBOX.ELF` and `COREUTIL.ELF`, `/tmp` read-write and `ROOT_RO`.
 
 | Applet | What |
 |---|---|
-| `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `stat`, `du`, `df`, `find`, `head`, `tail`, `grep`, `sort`, `uniq`, `tr`, `cut`, `tee`, `date`, `env`, `pwd`, `basename`, `dirname`, `seq`, `printf` | the common flags only. They change the tree only under the row's write trees (`/fat`, `/tmp`) |
+| `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `stat`, `du`, `df`, `find`, `head`, `tail`, `grep`, `sort`, `uniq`, `tr`, `cut`, `tee`, `date`, `env`, `pwd`, `basename`, `dirname`, `seq`, `printf` | the common flags only. They change the tree only under the row's write trees (`/fat`, its scratch `/tmp/COREUTIL`) |
 | `chmod`, `chown`, `chgrp`, `umask`, `ln`, `kill`, `mkfifo` | refused with what the system has instead (status 126): no mode bits, owners, links or signals |
 
 It reads and writes the descriptors the shell moved to it and opens files beneath
@@ -550,7 +565,8 @@ on `endpoint.decisions` and prints the chain a record holds: rule, verdict, subj
 numbers the rule compared, the capability slot, the topology row, the image hash prefix and
 the clock, then `sealed`: the seal of this boot that holds it, not yet, never or unknown. `why --remote` asks the decision server of the peer node through the proxy
 `endpoint.rpc-decisions`. `why crash [TID]` reads the minidump of a task a fault killed
-from the dump files beneath `ROOT_RO`.
+from the dump files on the volume, beneath `/fat` read-only, its own directory; a dump in a
+row's private scratch is not its to read.
 
 | Command | What |
 |---|---|
@@ -980,7 +996,8 @@ device. The guest holds no warrant, but `vmmd`'s backends do: the disk is a file
 through the directory capability of its row, the console is the console this task writes,
 the NIC is a ring pair. It serves `VmCtl` on `endpoint.vmctl`, through which the
 `vm` applet starts, pauses and ends guests. Its row holds `READ|EXEC` on `vm.0`, `READ|WRITE|EXEC` on each
-`vcpu.0.k`, `READ` on `endpoint.vmctl`, `RW` on `/fat/VM`, and `ROOT_RO`: no motor, pin or network authority.
+`vcpu.0.k`, `READ` on `endpoint.vmctl` and `RW` on `/fat/VM`, its own directory, where the
+disk image, the guest kernels and the command line are: no motor, pin or network authority.
 
 ## lxsrv and lxrt
 
@@ -994,7 +1011,7 @@ grants a one-shot token), lays the module out in anonymous regions and relocates
 (`crates/core/lx-loader`), asks the kernel to flip the text region from read-write to
 read-execute (`DOMAIN_MODULE_MAP_X`, never both), and calls its init. A forged token, a range
 larger than the verified module and a reused token are each refused. Its row holds `READ` on
-`entropy` and `ROOT_RO`, and no actuator.
+`entropy` and `READ` on `/fat`, its own directory, where the modules are, and no actuator.
 
 The Linux runtime image (`lxrt`, Kconfig `PERSONALITY_LINUX_RUNTIME`) has no row: it is
 `userspace/lib/linux_rt` over the native ABI, linked at the runtime window
@@ -1069,7 +1086,7 @@ real-time reader polls it with no call (`infsrv::verdict::LogReader`).
 The start-up self-test classifies the policy file
 `/fat/POLICY.GGF` once its signature `/fat/POLICY.SIG` (a `DSIG`) verifies (Kconfig
 `INFER_MODEL_SIG_REQUIRED`, default y; with it off the file is classified unchecked). Its row is `soft_rt` at priority 16 and grants `READ` on
-`endpoint.infer`, `WRITE` on `memctl` and `ROOT_RO`; it serves on its main thread. It runs
+`endpoint.infer`, `WRITE` on `memctl` and `READ` on `/fat`, its own directory; it serves on its main thread. It runs
 hard-float on aarch64.
 
 ## companion_client and reflex

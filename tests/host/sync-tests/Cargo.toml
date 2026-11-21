@@ -68,6 +68,8 @@ pi-tid-any-process-canary = []
 # a native one.
 pi-name-first-for-all-canary = []
 pi-foreign-as-native-canary = []
+# Threads that name no hart all run as hart 0 (the shim's lease is off).
+unnamed-hart-zero-canary = ["azos_arch/unnamed-hart-zero-canary"]
 # Wait-graph heap canary (tests/waitgraph_heaps.rs): its leftist shape is lost.
 pi-heap-no-swap-canary = []
 # The lazy owner scan joins every waiter in one hold (shared wait graph source).

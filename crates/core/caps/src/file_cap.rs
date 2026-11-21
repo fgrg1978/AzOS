@@ -296,6 +296,36 @@ pub fn trees_covering(path: &[u8], strict: bool) -> u64 {
     mask
 }
 
+/// The tmpfs the rows' private scratch directories are in
+/// (`azos_topology::builder::SCRATCH_ROOT`, Kconfig `SHARED_TMP` off).
+pub const SCRATCH_ROOT: &[u8] = b"/tmp";
+
+/// Is `path`, reached through a directory rooted at `root`, inside a row's
+/// private scratch (beneath [`SCRATCH_ROOT`]) from above it, such as through
+/// the read-only root? Then only a task holding a tree at or beneath
+/// [`SCRATCH_ROOT`] that covers `path` reaches it ([`scratch_trees_covering`]):
+/// its own scratch, or the component manager's `/tmp`. Canary
+/// `scratch-reach-canary`: never.
+pub fn scratch_guarded(root: &[u8], path: &[u8]) -> bool {
+    !azos_limits::SHARED_TMP
+        && !cfg!(feature = "scratch-reach-canary")
+        && tree_covers_path(SCRATCH_ROOT, path, true)
+        && !tree_covers_path(SCRATCH_ROOT, root, false)
+}
+
+/// [`trees_covering`] for the trees rooted at or beneath [`SCRATCH_ROOT`].
+pub fn scratch_trees_covering(path: &[u8]) -> u64 {
+    let t = TREES.lock();
+    let mut mask = 0u64;
+    for i in t.live() {
+        let r = &t.paths[i][..t.lens[i] as usize];
+        if tree_covers_path(SCRATCH_ROOT, r, false) && tree_covers_path(r, path, false) {
+            mask |= 1 << i;
+        }
+    }
+    mask
+}
+
 /// The subtree of the boot volume the package installer owns: its staged
 /// packages, its journal, the index slot and the floors beside it, the
 /// snapshot-delete request the kernel reads at boot, the source rows with the

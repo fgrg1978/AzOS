@@ -1,31 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! RISC-V hypervisor extension (H) primitives: what a hosted-guest monitor
-//! on riscv64 is built from (hypervisor plan step H1; the guest boot is S6).
+//! H-extension primitives. The kernel runs in HS-mode. A guest runs in VS
+//! or VU: its `vsatp` plus G-stage ([`gstage`]), guest-physical to
+//! host-physical. The vCPU loop, MMIO and the guest map live in `azos_hv`;
+//! guest floating-point state is not provided. Arithmetic is host-tested;
+//! CSR touches are `cfg(target_arch = "riscv64")`.
 //!
-//! The kernel runs in HS-mode (S-mode on a hart with H). A guest runs in
-//! VS-mode (or VU) with two-stage translation: the guest's own `vsatp`
-//! tables (VS-stage) and the hypervisor's G-stage tables ([`gstage`]) that
-//! map guest-physical to host-physical memory.
-//!
-//! | file        | what it holds |
-//! |-------------|---------------|
-//! | [`csr`]     | H-extension CSR addresses and bit fields, the one source |
-//! | [`probe`]   | is H usable: the device tree's ISA string and a trap-probe write to `hstatus` |
-//! | [`gstage`]  | the G-stage page table: PTE encoder, `hgatp`, Sv39x4/Sv48x4 builder and walker, `hfence.gvma` |
-//! | [`vscsr`]   | the guest-visible `vs*` CSRs and the per-VM control CSRs: save, restore, load |
-//! | [`enter`]   | VS-mode entry (`hstatus.SPV`, `sret`) and the exit vector, the guest register frame |
-//! | [`guest`]   | one vCPU's entry (`Hypervisor::enter`): first-entry registers, the completed MMIO access, `hvip` from the lines, the `vs*` CSRs on and off the hart |
-//! | [`fault`]   | decode of a VM exit: `scause`, `htval`/`htinst` guest faults |
-//! | [`inject`]  | `hvip` interrupt injection, the Sstc guest timer (`vstimecmp`) and the AIA guest interrupt files (`hgeie`/`hgeip`, `hstatus.VGEIN`, one IMSIC file per vCPU) |
-//! | [`sbi`]     | the SBI a guest calls with `ecall`: BASE, TIME, IPI, RFENCE, HSM, SRST |
-//!
-//! Not here: the vCPU loop and MMIO emulation (`azos_hv::run`, `azos_hv::vplic`) and the guest memory map (vmmd). The guest's floating-point
-//! state is not provided.
-//!
-//! Everything that is arithmetic is plain code and runs under the host tests
-//! (`tests/host/arch-tests/src/hv_rv.rs`); the CSR-touching parts are
-//! `cfg(target_arch = "riscv64")`.
+//! | file | holds |
+//! |------|--------|
+//! | [`csr`] | CSR addresses and fields |
+//! | [`probe`] | device-tree `h` plus a trap-safe `hstatus` access |
+//! | [`gstage`] | PTE encoder, `hgatp`, Sv39x4/Sv48x4, `hfence.gvma` |
+//! | [`vscsr`] | `vs*` and per-VM control CSRs |
+//! | [`enter`] | VS entry (`hstatus.SPV`, `sret`) and the exit vector |
+//! | [`guest`] | one vCPU's `Hypervisor::enter` |
+//! | [`fault`] | `scause` / `htval` / `htinst` |
+//! | [`inject`] | `hvip`, `vstimecmp`, AIA guest files |
+//! | [`sbi`] | BASE, TIME, IPI, RFENCE, HSM, SRST |
 
 pub mod csr;
 pub mod enter;
@@ -37,7 +28,6 @@ pub mod probe;
 pub mod sbi;
 pub mod vscsr;
 
-// ── the cross-ISA surface ───────────────────────────────────────────────
 use azos_arch_api::{
     Exit as CommonExit, GuestCtx, HvKind, HvStatus, HypercallHost, HypercallOutcome, Hypervisor, MmioAccess, RawExit,
     RemoteFence, Stage2Root, StageAccess, StageError, StagePerms, StageTableMem,

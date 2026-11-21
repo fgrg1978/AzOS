@@ -102,14 +102,12 @@ pub struct Block {
     pub pc: u64,
     pub pstate: u64,
 
-    // ── written by the stub at an exit ─────────────────────────────────
     /// `ESR_EL2` of the trap, or [`RAW_ARM_IRQ`] for a physical interrupt.
     pub esr: u64,
     pub far: u64,
     pub hpfar: u64,
     pub _r0: u64,
 
-    // ── controls the host sets before an entry ─────────────────────────
     pub hcr: u64,
     pub vttbr: u64,
     pub vtcr: u64,

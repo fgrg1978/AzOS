@@ -87,7 +87,7 @@ fn graph_id(t: u32) -> Option<TaskId> {
     ((t as usize) < N).then_some(t)
 }
 
-fn setup() -> std::sync::MutexGuard<'static, ()> {
+fn setup() -> (azos_sync_tests::watchdog::Armed, std::sync::MutexGuard<'static, ()>) {
     static ONCE: Once = Once::new();
     let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     ONCE.call_once(|| {
@@ -103,7 +103,7 @@ fn setup() -> std::sync::MutexGuard<'static, ()> {
     *RELEASE_IN_WINDOW.lock().unwrap() = None;
     SLEEPS.store(0, Ordering::SeqCst);
     WAKE_ENDED.store(0, Ordering::SeqCst);
-    g
+    (azos_sync_tests::watchdog::arm(), g)
 }
 
 fn clock() -> u64 {

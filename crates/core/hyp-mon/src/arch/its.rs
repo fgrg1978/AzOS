@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The GICv3 ITS as the monitor's. The GIC masters memory without the host
-//! stage-2 in the way: the LPI tables, the ITS tables and queue are physical
-//! addresses it is given, and a MAPD command names the ITT it writes. So the
-//! monitor holds all of them: it programs the ITS and the first redistributor
-//! itself, with tables of its own, and issues the commands the kernel asks for
-//! (`map_device`, `map_vector`), checking what each names. From the lock the
-//! ITS control frame is unmapped from the host, and each redistributor's first
-//! 64 KiB is read-only: a write to it is carried out here, except the two LPI
-//! table pointers.
+//! GICv3 ITS, owned by the monitor. The GIC masters memory without host
+//! stage-2: LPI tables, ITS tables, the queue, and the ITT a MAPD names are
+//! physical. The monitor programs the ITS and the first redistributor and
+//! issues `map_device` / `map_vector` after checking what each names. From the
+//! lock the control frame is unmapped and each redistributor's first 64 KiB is
+//! read-only; a write there is carried out here, except the two LPI table
+//! pointers.
 //!
-//! Registers, commands and table encodings are the kernel driver's
-//! (`gic_fmt.rs`, by path). The GIC lies below 1 GiB, where the monitor's own
-//! map is Device.
+//! Register and command encodings are the kernel driver's (`gic_fmt.rs`). The
+//! GIC lies below 1 GiB, where the monitor's map is Device.
 
 #[path = "../../../../../arch/aarch64/src/irq/gic_fmt.rs"]
 #[allow(dead_code)] // reason: shared by source with the kernel drivers, which use the rest
@@ -29,8 +26,7 @@ use fmt::*;
 const ITS_MAX_SPINS: u32 = 1_000_000;
 /// `log2(ITS_EVENTS_MAX) - 1`, the `id_bits` MAPD programs.
 const EVENT_ID_BITS_MINUS1: u8 = 2;
-/// An ITT entry is at most this many bytes (checked against nothing: the
-/// kernel driver's own bound).
+/// Upper bound on an ITT entry, the kernel driver's own.
 const ITT_ENTRY_BYTES_CAP: usize = 32;
 const ITT_BYTES: usize = ITS_EVENTS_MAX as usize * ITT_ENTRY_BYTES_CAP;
 const FRAME: u64 = 0x1_0000;
@@ -135,7 +131,7 @@ fn init_locked(its: u64, rd: u64, stride: u64, ncpu: u64) -> i64 {
     if UP.load(Ordering::Acquire) != 0 || super::s2::locked() {
         return DENIED;
     }
-    // The pending table's address field is 64 KiB aligned: the blob is placed so.
+    // `GICR_PENDBASER` is 64 KiB aligned; the blob is placed so.
     let (prop_pa, pend_pa) = (pa(core::ptr::addr_of!(PROP)), pa(core::ptr::addr_of!(PEND)));
     if pend_pa % FRAME != 0 {
         return NOT_SUPPORTED;
@@ -154,7 +150,7 @@ fn init_locked(its: u64, rd: u64, stride: u64, ncpu: u64) -> i64 {
     let hcc = typer_hcc(typer);
     w64(its + regs::GITS_CBASER as u64, cbaser_value(pa(core::ptr::addr_of!(CMDQ)), 0, true));
     w64(its + regs::GITS_CWRITER as u64, 0);
-    // The slot whose reset `Type` is `ty` takes `table` (found, never assumed).
+    // The BASER whose reset Type is `ty` takes `table`. Found, never assumed.
     let give = |ty: u8, table: u64, entries: usize| -> bool {
         for n in 0..8u64 {
             let off = its + regs::GITS_BASER0 as u64 + n * 8;
@@ -235,8 +231,8 @@ pub fn map_vector(a1: u64, lpi: u64) -> i64 {
         INVALID
     } else {
         let dev = st.devs[slot as usize];
-        // Enable the LPI in the configuration table before the ITS can deliver
-        // it, then MAPTI, then INV so the redistributor re-reads the entry.
+        // Enable the LPI before the ITS can deliver it, then MAPTI, then INV so
+        // the redistributor re-reads the entry.
         // SAFETY: `lpi` is inside the table (checked above).
         unsafe {
             let b = (core::ptr::addr_of_mut!(PROP) as *mut u8).add((lpi - LPI_INTID_BASE as u64) as usize);
@@ -264,7 +260,8 @@ pub fn ctl_window() -> (u64, u64) {
     (its, its + FRAME)
 }
 
-/// The redistributors' first frames (and, with a GICv4 stride, their VLPI frames) the lock makes read-only: base, stride, count.
+/// Redistributor first frames the lock makes read-only, and their VLPI frames
+/// when the stride is GICv4: base, stride, count.
 pub fn rd_frames() -> (u64, u64, u64) {
     if UP.load(Ordering::Acquire) == 0 {
         return (0, 0, 0);
@@ -281,9 +278,8 @@ pub fn locked() {
     }
 }
 
-/// A write the host made to a read-only redistributor frame: carried out
-/// unless it aims a LPI table pointer. `true` when it was handled here (the
-/// store emulated or refused), `false` for any other abort.
+/// A host write to a read-only redistributor frame. Carried out unless it aims
+/// an LPI table pointer. `true` when handled here.
 pub fn rd_write(regs: *mut u64, esr: u64, ipa: u64) -> bool {
     if UP.load(Ordering::Acquire) == 0 {
         return false;

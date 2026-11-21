@@ -1,32 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The class-driver interface.
+//! Class-driver interface: [`UsbClass`] (the driver) and [`UsbDevice`] (one
+//! claim), the same IDL in the kernel or in ring 3. The driver holds only the
+//! interface it claimed.
 //!
-//! A class driver (HID, mass storage, CDC) is placed where its owner chooses:
-//! in the kernel, or in a ring-3 process. It reaches the USB core, and the
-//! core reaches it, through two IDL interfaces (crates/core/idl), so neither
-//! side knows where the other runs:
-//!
-//! - [`UsbClass`] is what a class driver serves. The core calls it when a
-//!   device that matches the driver's [`Match`] rule appears
-//!   ([`UsbClass::attach`]) and when it goes ([`UsbClass::detach`]).
-//! - [`UsbDevice`] is what the core serves, once per claim: the driver holds
-//!   an endpoint whose badge is its [`Claim`] and, through it, only the
-//!   interface it claimed. A driver never holds a handle to the device, the
-//!   controller or another driver's interface.
-//!
-//! The data path is not here: [`UsbDevice::pipe_open`] names a pipe and the
-//! driver then moves data through that pipe's pair of `Queue` rings
-//! ([`crate::usbcore::pipe`]). Calls carry authority; rings carry data.
-//!
-//! # A claim
-//!
-//! A claim is `slot << 40 | interface << 32 | generation`, 32 bits of
-//! generation. The generation is the number of times the slot has been
-//! enumerated, so a claim kept past an
-//! unplug names nothing even when the slot holds another device. Interface
-//! `0xff` is a device-scope claim: a watcher (a listing, a log) that may read
-//! the device's descriptors and nothing else.
+//! A claim is `slot << 40 | interface << 32 | generation`. Generation counts
+//! enumerations of the slot, so a claim kept past unplug names nothing.
+//! Interface `0xff` ([`WHOLE_DEVICE`]) may only read descriptors. Data moves
+//! on the pipe rings ([`crate::usbcore::pipe`]), not through these calls.
 
 use azos_devif::Out;
 use azos_idl::azos_interface;
@@ -71,60 +52,44 @@ impl Claim {
     }
 }
 
-/// What a class driver serves. `attach` is the whole of binding: a driver that
-/// declines answers any code but `OK` and the next matching driver is asked.
+/// What a class driver serves. `attach` returning anything but `OK` declines, and the next matching driver is asked.
 #[azos_interface(id = 0x5553_4243, level = 1)]
 pub trait UsbClass {
-    /// A device (device scope) or an interface (interface scope) matching the
-    /// driver's rule appeared. `vid_pid` is `vendor << 16 | product`,
-    /// `triple` the class, subclass and protocol as `c << 16 | s << 8 | p`
-    /// (of the interface, or of the device descriptor for device scope), and
-    /// `speed_port` is `speed << 8 | root port`, speed as the slot context
-    /// numbers it (1 full, 2 low, 3 high, 4 super, 5 super plus). `OK` takes
-    /// the claim.
+    /// A matching device or interface appeared. `vid_pid` is `vendor << 16 | product`,
+    /// `triple` is `c << 16 | s << 8 | p` (interface, or the device descriptor at
+    /// device scope), `speed_port` is `speed << 8 | root port` (slot-context speeds:
+    /// 1 full, 2 low, 3 high, 4 super, 5 super plus). `OK` takes the claim.
     fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32>;
-    /// The claimed device is gone (or its configuration changed). Its pipes
-    /// have completed their outstanding transfers as disconnected; the driver
-    /// closes them and lets go of the claim.
+    /// The device is gone or its configuration changed. Outstanding transfers completed as disconnected; close the pipes and drop the claim.
     fn detach(&mut self, claim: u64) -> Out<u32>;
 }
 
-/// What the core serves for one claim. Rights: `READ` observes (`info`,
-/// `endpoint`), `EXEC` opens and closes pipes.
+/// What the core serves for one claim. `READ` observes; `EXEC` opens and closes pipes.
 #[azos_interface(id = 0x5553_4244, level = 1)]
 pub trait UsbDevice {
-    /// A fact about the claimed device: 0 `vendor << 16 | product`, 1
-    /// `class << 16 | subclass << 8 | protocol` of the claimed interface (the
-    /// device's, for a device-scope claim), 2 the speed, 3 `bcdUSB << 16 |
-    /// bcdDevice`, 4 the interface's endpoint count, 5 the interface number,
-    /// 6 the alternate setting the endpoints belong to (0, or the first
-    /// alternate setting that has endpoints when setting 0 has none: the
-    /// driver selects it with SET_INTERFACE before using a pipe).
+    /// 0 `vendor << 16 | product`, 1 `class << 16 | subclass << 8 | protocol`
+    /// (device descriptor at device scope), 2 speed, 3 `bcdUSB << 16 | bcdDevice`,
+    /// 4 endpoint count, 5 interface number, 6 the alternate setting the endpoints
+    /// belong to (0, or the first setting that has endpoints when 0 has none;
+    /// select it with SET_INTERFACE before a pipe).
     #[idempotent]
     fn info(&self, what: u32) -> Out<u64>;
     /// Endpoint `index` of the claimed interface: `address | attributes << 8 |
     /// max packet << 16 | interval << 32 | burst << 40`.
     #[idempotent]
     fn endpoint(&self, index: u32) -> Out<u64>;
-    /// Open a pipe on endpoint `ep` (an address, bit 7 = IN) of the claimed
-    /// interface, or the control endpoint (0). `ep` carries the alternate
-    /// setting the endpoint belongs to in bits 15:8 (0: the interface's own
-    /// table, setting [`info`](UsbDevice::info) 6). Returns the pipe's number;
-    /// the driver then takes its ends of that pipe's rings.
+    /// Open a pipe on endpoint `ep` (address, bit 7 = IN; 0 is control). Bits 15:8
+    /// are the alternate setting (0: the interface table, [`info`](UsbDevice::info) 6).
+    /// Returns the pipe number; the driver then takes that pipe's ring ends.
     fn pipe_open(&mut self, ep: u32) -> Out<u32>;
     /// Close one of the claim's pipes. Transfers still queued are dropped.
     fn pipe_close(&mut self, pipe: u32) -> Out<u32>;
-    /// The claimed device broke the driver's contract (a keyboard that
-    /// babbles until the driver gives up): a strike against its physical
-    /// port, which survives the device being plugged back and, repeated,
-    /// ignores the port for a while. Answers 1 when the port is now ignored,
-    /// 0 when not (or when `USB_FAULT_BAN` is off). A device-scope claim is
-    /// refused.
+    /// Strike the device's physical port. Strikes survive replug and, repeated, ignore the port.
+    /// 1 if the port is now ignored, 0 if not (or `USB_FAULT_BAN` is off). A device-scope claim is refused.
     fn misbehaved(&mut self) -> Out<u32>;
 }
 
-/// What the core says of a device when a driver asks before it binds: the
-/// facts an admission rule reads.
+/// Facts an admission rule reads before a driver binds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceFacts {
     pub root_port: u8,
@@ -135,9 +100,7 @@ pub struct DeviceFacts {
     pub composite_conflict: bool,
 }
 
-/// What a class driver needs of the core besides its pipes: a session per
-/// claim, DMA memory and admission facts. `Usb` hosts a driver in the kernel,
-/// `ring3::Port` one in ring 3.
+/// Session, DMA memory and admission facts besides the pipes. `Usb` hosts a kernel driver, `ring3::Port` a ring-3 one.
 pub trait Host<'q> {
     type Mem: Memory;
     type Session<'a>: UsbDevice
@@ -151,10 +114,7 @@ pub trait Host<'q> {
     fn facts(&self, claim: Claim, conflicting: fn(u8) -> bool) -> Option<DeviceFacts>;
 }
 
-/// The strike a class driver owes the port of a device it gave up on
-/// ([`UsbDevice::misbehaved`]). The driver notes it where it abandons the
-/// device, which is usually where it holds no session; whoever runs the
-/// driver pays it with the session of the claim, on its next turn.
+/// A strike owed on [`UsbDevice::misbehaved`]. Noted where the driver drops the device (often with no session); paid on the next turn that has one.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Owed(Option<Claim>);
 
@@ -180,8 +140,7 @@ impl Owed {
     }
 }
 
-/// Whether a rule concerns whole devices (a watcher: many may attach) or an
-/// interface (one driver owns it).
+/// Whole devices (a watcher; many may attach) or one interface (one driver owns it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Device,
@@ -216,8 +175,7 @@ impl Match {
     }
 }
 
-/// The registered class drivers, in registration order. Built by whoever
-/// owns the drivers and lent to [`crate::usbcore::Usb::service`] for the call.
+/// Registered class drivers, in registration order. Lent to [`crate::usbcore::Usb::service`] for the call.
 pub struct Registry<'d> {
     entries: [Option<Entry<'d>>; MAX_CLASS_DRIVERS],
 }
@@ -237,8 +195,7 @@ impl<'d> Registry<'d> {
         Registry { entries: [const { None }; MAX_CLASS_DRIVERS] }
     }
 
-    /// Register `driver` under `id` (unique among the registry's drivers; the
-    /// core remembers which driver holds an interface by it).
+    /// Register `driver` under `id`, unique in this registry. The core remembers an interface's driver by it.
     pub fn register(&mut self, id: u8, rule: Match, driver: &'d mut dyn UsbClassCall) -> Result<(), RegistryFull> {
         let slot = self.entries.iter_mut().find(|e| e.is_none()).ok_or(RegistryFull)?;
         *slot = Some(Entry { id, rule, driver });

@@ -15,6 +15,12 @@ azos_idl = { path = "../../../crates/core/idl" }
 azos_ina219 = { path = "../../../crates/drivers/ina219" }
 
 [features]
+# Serve the IDL's #[unstable] ops (`azos_idl::SERVE_UNSTABLE`): the Infer queue
+# ops are then dispatched (`a_context_attaches_three_objects_once`).
+idl-unstable = ["azos_idl/unstable"]
+unstable-served-canary = ["azos_idl/unstable-served-canary"]
+delivery-unmasked-canary = ["azos_idl/delivery-unmasked-canary"]
+can-fd-kind-canary = ["azos_devif/can-fd-kind-canary"]
 call-slot-park-canary = ["azos_devif/call-slot-park-canary"]
 call-wait-untimed-canary = ["azos_devif/call-wait-untimed-canary"]
 call-deadline-handoff-canary = ["azos_devif/call-deadline-handoff-canary"]

@@ -1,50 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Zkr `seed` CSR (0x015) as the boot entropy pool's CPU seed source
-//! (`azos_arch_api::entropy`, `ArchPlatform::cpu_seed`).
+//! Zkr `seed` CSR (0x015), the CPU entropy source.
 //!
-//! Two steps, the Zicboz/Sstc shape (`cache.rs`, `clint::timer_select`):
-//!
-//! 1. cpu@0's device tree declares `zkr` (`DtbInfo::isa_zkr`), masked by
-//!    Kconfig RV_ZKR — the kernel passes the result to [`select`].
-//! 2. [`select`] reads the CSR once under a private `stvec`. The device tree
-//!    saying the hart implements Zkr is not enough: S-mode reaches `seed`
-//!    only when M-mode firmware set `mseccfg.SSEED`, otherwise the access
-//!    is an illegal instruction, and the kernel's own trap path for an
-//!    S-mode illegal instruction stops the board (see `cache.rs`'s probe).
-//!
-//! Every later read goes through the same trap-safe routine (the boot draws
-//! 48 words once; a few instructions each are nothing next to that), so a
-//! firmware that changes its mind cannot take the boot down either.
-//!
-//! The CSR must be accessed with a read-write instruction (`csrrw rd,
-//! seed, x0`); `csrr` (`csrrs` with x0) is illegal by the spec. Only status
-//! ES16 carries entropy (bits 15:0); BIST/WAIT are retried within
-//! `ENTROPY_CPU_RETRIES`, DEAD gives the source up
-//! (`azos_arch_api::entropy::rv_seed_decode`).
+//! [`select`] runs only when cpu@0 claims `zkr` (Kconfig RV_ZKR) and a
+//! private-`stvec` read succeeds. S-mode sees `seed` only if M-mode set
+//! `mseccfg.SSEED`; otherwise the access is illegal and the kernel's
+//! S-mode illegal-instruction path stops the board. Later reads use the
+//! same routine. The access is `csrrw rd, seed, x0` (`csrr` is illegal).
+//! Only ES16 (bits 15:0) is entropy.
 
 use azos_arch_api::entropy::{self, CpuSeed, Draw, Source};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 static SELECTED: AtomicBool = AtomicBool::new(false);
 
-/// Decide, once on the boot hart, whether `seed` is usable: `dt_zkr` is
-/// cpu@0's claim masked by Kconfig RV_ZKR. Executes the CSR read only when
-/// the claim holds; a trap or a DEAD status refutes it. Returns the
-/// decision, which [`available`] repeats.
+/// Once, on the boot hart. `dt_zkr` is cpu@0's claim masked by RV_ZKR.
+/// A trap or DEAD refutes it.
 pub fn select(dt_zkr: bool) -> bool {
     let ok = dt_zkr && !matches!(read(), Draw::Dead);
     SELECTED.store(ok, Ordering::Release);
     ok
 }
 
-/// What [`select`] decided (the `[ISA]` line's `zkr` row).
+/// What [`select`] decided.
 pub fn available() -> bool {
     SELECTED.load(Ordering::Acquire)
 }
 
-/// Fill `out` from `seed`, or [`CpuSeed::NONE`] when [`select`] did not
-/// choose it.
+/// Fill `out` from `seed`, or [`CpuSeed::NONE`] when it was not selected.
 pub fn fill(out: &mut [u8]) -> CpuSeed {
     if !available() {
         return CpuSeed::NONE;
@@ -53,8 +36,8 @@ pub fn fill(out: &mut [u8]) -> CpuSeed {
     CpuSeed { bytes, source: Source::ZkrSeed }
 }
 
-/// One trap-safe `csrrw rd, seed, x0`, decoded; a trap reads as DEAD. Also the
-/// KASLR boot's draw (`mmu::kaslr_boot`), which runs before [`select`].
+/// One trap-safe `csrrw rd, seed, x0`; a trap is DEAD.
+/// Also KASLR's draw, which runs before [`select`].
 pub(crate) fn read() -> Draw {
     #[cfg(target_arch = "riscv64")]
     {
@@ -69,17 +52,15 @@ pub(crate) fn read() -> Draw {
     }
 }
 
-/// `azos_zkr_seed_read`'s two return registers (a0, a1).
+/// `(a0, a1)` from `azos_zkr_seed_read`.
 #[repr(C)]
 struct SeedRead {
     ok: usize,
     value: usize,
 }
 
-// `azos_zkr_seed_read() -> (a0 = 1 read / 0 trapped, a1 = CSR value)`.
-// The `cache.rs` probe's shape: sstatus.SIE cleared, a private stvec whose
-// handler zeroes a0 and resumes after the access, stvec and SIE restored.
-// Clobbers t0, t1, t3 (caller-saved).
+// a0 = 1 if read, 0 if trapped; a1 = the CSR value.
+// SIE off, private stvec: the handler zeroes a0 and resumes after the access.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     ".pushsection .text.azos_zkr_seed_read, \"ax\"",

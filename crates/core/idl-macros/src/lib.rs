@@ -23,10 +23,15 @@ const WORDS_CEILING: usize = 8;
 const FLAG_IDEMPOTENT: u8 = 1;
 const FLAG_AT_MOST_ONCE: u8 = 2;
 const FLAG_ONCE_ONLY: u8 = 4;
+/// The effect word: the class (`azos_idl::EFFECT_*`) at bit 3, the physical
+/// bit at 5.
+const EFFECT_SHIFT: u8 = 3;
+const FLAG_PHYSICAL: u8 = 1 << 5;
 
 /// The failure-contract attributes (besides the three delivery flags); all of
 /// them are removed from the emitted trait.
-const CONTRACT_ATTRS: &[&str] = &["idempotent", "at_most_once", "once_only", "on_failure", "deadline_ns", "budget_us", "op"];
+const CONTRACT_ATTRS: &[&str] =
+    &["idempotent", "at_most_once", "once_only", "on_failure", "deadline_ns", "budget_us", "effect", "unstable", "op"];
 
 /// `#[on_failure(..)]`: what the system does when the op's service fails.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +69,16 @@ pub fn azos_interface(attr: proc_macro::TokenStream, item: proc_macro::TokenStre
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }
+}
+
+/// `#[azos_idl::unstable_layout]`: the type is a layout outside the ABI (the
+/// snapshot lint records it as such). The item is emitted unchanged.
+#[proc_macro_attribute]
+pub fn unstable_layout(attr: proc_macro::TokenStream, item: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new(Span::call_site(), "unstable_layout takes no arguments").to_compile_error().into();
+    }
+    item
 }
 
 struct Args {
@@ -147,6 +162,8 @@ struct Method {
     deadline_ns: u64,
     /// `#[budget_us = N]`, 0 = none declared.
     budget_us: u32,
+    /// `#[unstable]`.
+    unstable: bool,
     /// `#[op = EXPR]`: the op number, a `u16` constant expression, when the
     /// interface takes its numbers from another table (the kernel's).
     op: Option<Expr>,
@@ -175,6 +192,51 @@ where
     }
 }
 
+const EFFECT_USAGE: &str = "azos_interface: `#[effect(..)]` takes one class, `safe`, `reversible` or `irreversible`, and optionally `physical`";
+
+/// The effect word of `#[effect(class [, physical])]`.
+fn effect_word(a: &syn::Attribute, errs: &mut Vec<syn::Error>) -> u8 {
+    let words = match &a.meta {
+        Meta::List(_) => a.parse_args_with(Punctuated::<Ident, Token![,]>::parse_terminated),
+        _ => {
+            errs.push(syn::Error::new_spanned(a, EFFECT_USAGE));
+            return 0;
+        }
+    };
+    let Ok(words) = words else {
+        errs.push(syn::Error::new_spanned(a, EFFECT_USAGE));
+        return 0;
+    };
+    let (mut class, mut physical) = (0u8, false);
+    for w in &words {
+        let c = match w.to_string().as_str() {
+            "safe" => 1,
+            "reversible" => 2,
+            "irreversible" => 3,
+            "physical" if !physical => {
+                physical = true;
+                continue;
+            }
+            "physical" => {
+                errs.push(syn::Error::new_spanned(w, "azos_interface: `physical` given twice in `#[effect(..)]`"));
+                continue;
+            }
+            _ => {
+                errs.push(syn::Error::new_spanned(w, EFFECT_USAGE));
+                continue;
+            }
+        };
+        if class != 0 && !cfg!(feature = "effect-two-classes-canary") {
+            errs.push(syn::Error::new_spanned(w, "azos_interface: `#[effect(..)]` names one class; an op has one effect class"));
+        }
+        class = c;
+    }
+    if class == 0 {
+        errs.push(syn::Error::new_spanned(a, "azos_interface: `#[effect(..)]` needs a class; `physical` alone declares none"));
+    }
+    (class << EFFECT_SHIFT) | if physical { FLAG_PHYSICAL } else { 0 }
+}
+
 fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Method> {
     let sig = &tf.sig;
     let start = errs.len();
@@ -193,6 +255,8 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
     let mut on_failure: Option<OnFailure> = None;
     let mut deadline_ns = 0u64;
     let mut budget_us = 0u32;
+    let mut effect = 0u8;
+    let mut unstable = false;
     let mut op: Option<Expr> = None;
     let mut seen_contract: Vec<String> = Vec::new();
     let mut attrs = Vec::new();
@@ -210,7 +274,7 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
                 }
                 continue;
             }
-            Some(n @ ("on_failure" | "deadline_ns" | "budget_us")) => {
+            Some(n @ ("on_failure" | "deadline_ns" | "budget_us" | "effect" | "unstable")) => {
                 if seen_contract.iter().any(|c| c == n) {
                     errs.push(syn::Error::new_spanned(a, format!("azos_interface: method `{}` has `#[{n}]` twice", sig.ident)));
                     continue;
@@ -225,7 +289,10 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
                         Err(_) => errs.push(syn::Error::new_spanned(a, "azos_interface: `#[on_failure(..)]` takes one of `degrade`, `safe_state`, `restart`, `escalate`")),
                     },
                     "deadline_ns" => deadline_ns = contract_int::<u64>(a, n, errs).unwrap_or(0),
-                    _ => budget_us = contract_int::<u32>(a, n, errs).unwrap_or(0),
+                    "budget_us" => budget_us = contract_int::<u32>(a, n, errs).unwrap_or(0),
+                    "effect" => effect = effect_word(a, errs),
+                    "unstable" if matches!(a.meta, Meta::Path(_)) => unstable = true,
+                    _ => errs.push(syn::Error::new_spanned(a, "azos_interface: `#[unstable]` takes no arguments")),
                 }
                 continue;
             }
@@ -272,7 +339,7 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
     if errs.len() > start {
         return None;
     }
-    Some(Method { ident: sig.ident.clone(), mutable, params, ret, flags, on_failure, deadline_ns, budget_us, op, attrs })
+    Some(Method { ident: sig.ident.clone(), mutable, params, ret, flags: flags | effect, on_failure, deadline_ns, budget_us, unstable, op, attrs })
 }
 
 /// The whole expansion. `Err` carries every refusal, combined.
@@ -377,10 +444,18 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
     let mut ring_fns = Vec::new();
 
     for (i, m) in methods.iter().enumerate() {
-        let pos = (i + 1) as u16;
-        let op = match &m.op {
-            Some(e) => quote!(#e),
-            None => quote!(#pos),
+        // By position, stable ops count from 1 and unstable ones from
+        // UNSTABLE_OP_BASE, each among their own: dropping, adding or
+        // stabilising an unstable op moves no stable number, and a stable op
+        // never takes a number an unstable one had.
+        let rank = methods[..i].iter().filter(|o| o.unstable == m.unstable).count() as u16;
+        let op = match (&m.op, m.unstable) {
+            (Some(e), _) => quote!(#e),
+            (None, false) => {
+                let pos = rank + 1;
+                quote!(#pos)
+            }
+            (None, true) => quote!(::azos_idl::UNSTABLE_OP_BASE + #rank),
         };
         let mname = &m.ident;
         let mname_s = mname.to_string();
@@ -390,7 +465,16 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
         let rep_words_c = format_ident!("REP_WORDS_{}", mname_s.to_ascii_uppercase());
         let rep_caps_c = format_ident!("REP_CAPS_{}", mname_s.to_ascii_uppercase());
         let flags = m.flags;
-        let (deadline_ns, budget_us) = (m.deadline_ns, m.budget_us);
+        let (deadline_ns, budget_us, unstable) = (m.deadline_ns, m.budget_us, m.unstable);
+        let unserved = if unstable {
+            quote! {
+                if !::azos_idl::SERVE_UNSTABLE {
+                    return ::azos_idl::__private::Err(::azos_idl::IdlError::Unsupported);
+                }
+            }
+        } else {
+            quote!()
+        };
         let on_failure = match m.on_failure {
             Some(v) => {
                 let v = v.variant();
@@ -413,7 +497,9 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
         let m_msg = format!("azos_interface {name_s}::{mname_s}: the request does not fit the inline words (header + arguments)");
         let r_msg = format!("azos_interface {name_s}::{mname_s}: the reply does not fit the inline words (status + return)");
         let c_msg = format!("azos_interface {name_s}::{mname_s}: more capability entries than the ABI carries");
+        let u_msg = format!("azos_interface {name_s}::{mname_s}: an unstable op is numbered at or above UNSTABLE_OP_BASE, a stable one below it");
         asserts.push(quote! {
+            assert!((#idl_ty::#op_const >= ::azos_idl::UNSTABLE_OP_BASE) == #unstable, #u_msg);
             assert!(#idl_ty::#req_words_c <= #idl_ty::WORDS, #m_msg);
             assert!(#idl_ty::#rep_words_c <= #idl_ty::WORDS, #r_msg);
             assert!(#idl_ty::#req_caps_c <= ::azos_idl::CAPS_MAX, #c_msg);
@@ -431,12 +517,14 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
                 on_failure: #on_failure,
                 deadline_ns: #deadline_ns,
                 budget_us: #budget_us,
+                unstable: #unstable,
             }
         });
 
         let recv_call = if m.mutable { quote!(&mut *server) } else { quote!(&*server) };
         dispatch_arms.push(quote! {
             x if x == Self::#op_const => {
+                #unserved
                 r.expect(Self::#req_words_c, Self::#req_caps_c)?;
                 #( let #pnames = <#ptys as ::azos_idl::Wire>::get(&mut r); )*
                 r.finish()?;
@@ -512,6 +600,7 @@ fn generate(args: &Args, tr: &ItemTrait, methods: &[Method]) -> TokenStream {
         let direct_recv = if m.mutable { quote!(&mut self.0) } else { quote!(&self.0) };
         direct_fns.push(quote! {
             fn #mname(#recv #( , #pnames : #ptys )*) -> ::azos_idl::Result<#ret> {
+                #unserved
                 ::azos_idl::__private::Ok(<S as #tname>::#mname(#direct_recv #( , #pnames )*))
             }
         });

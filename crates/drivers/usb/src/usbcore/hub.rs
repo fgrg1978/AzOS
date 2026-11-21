@@ -1,19 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The hub class (USB 3.2, chapter 10), inside the core: USB 2 and USB 3 hubs,
-//! port power, the status-change endpoint, port reset, enumeration of what
-//! hangs below, the transaction translator fields of the slot context.
-//!
-//! A hub is configured like any device, then: its descriptor is read, a
-//! SuperSpeed hub is told its depth, the slot context learns that the device
-//! is a hub (port count, think time, multiple translators), its status-change
-//! endpoint is opened and a transfer kept armed on it, and its ports are
-//! powered. The endpoint's bitmap says which ports changed; the core reads
-//! each one's status, acknowledges its change bits and acts: remove the
-//! device that left, reset the port and enumerate the one that arrived.
-//!
-//! Hubs are driven only by the core. Class requests addressed to a hub or to
-//! one of its ports are not something a class driver's claim can send.
+//! Hub class (USB 3.2 chapter 10) inside the core. After configuration: hub
+//! descriptor, SuperSpeed depth, slot-context hub fields, an armed status-change
+//! endpoint, then port power. The bitmap says which ports changed; the core
+//! removes what left and enumerates what arrived. A class driver's claim cannot
+//! send hub or port class requests.
 
 use super::budget;
 use super::desc::{
@@ -51,8 +42,7 @@ const RESET_TIMEOUT_US: u64 = 800_000;
 const RESET_RECOVERY_US: u32 = 10_000;
 
 impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
-    /// Configure a freshly addressed and configured hub. See the module
-    /// documentation.
+    /// Finish a configured hub: descriptor, depth, status endpoint, port power.
     pub(crate) fn hub_bring_up(&mut self, slot: u8) -> Result<(), UsbError> {
         let d = *self.device(slot).ok_or(UsbError::NoDevice)?;
         let ss = d.speed.is_super();
@@ -67,7 +57,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         let hd = desc::parse_hub(&buf[..n])?;
         let ports = hd.ports.min(MAX_HUB_PORTS as u8);
         if ss {
-            // The hub forwards by the route string's nibble at its depth.
+            // The hub forwards by the route-string nibble at its depth.
             self.control(
                 slot,
                 Setup { request_type: RT_TYPE_CLASS, request: REQ_SET_HUB_DEPTH, value: d.tier as u16, index: 0, length: 0 },
@@ -75,8 +65,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
                 &mut [],
             )?;
         }
-        // The slot context learns it is a hub: ports, think time, and whether
-        // it has a translator per port (bDeviceProtocol 2).
+        // Slot context: port count, think time, and a translator per port when bDeviceProtocol is 2.
         self.hc.update_slot(
             slot,
             SlotParams {
@@ -93,7 +82,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             },
         )?;
 
-        // The status-change endpoint of the hub interface.
+        // Status-change endpoint of the hub interface.
         let iface = d.config.interfaces().first().ok_or(UsbError::NoConfig)?;
         let ep = iface
             .endpoints()
@@ -122,9 +111,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             dev.hub = Some(hub);
         }
 
-        // Power the ports, wait for the power to be good, and have every port
-        // looked at once: a device already plugged in raised its change before
-        // we listened.
+        // Power the ports, wait until power is good, then look at every port: a device already plugged in changed before we listened.
         for p in 1..=ports {
             self.hub_set_feature(slot, p, PORT_POWER)?;
         }
@@ -136,7 +123,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         Ok(())
     }
 
-    /// Queue the next transfer on a hub's status-change endpoint.
+    /// Queue the next status-change transfer.
     fn hub_arm(&mut self, slot: u8) -> Result<(), UsbError> {
         let Some(h) = self.device(slot).and_then(|d| d.hub) else { return Err(UsbError::NoDevice) };
         let mps = if cfg!(feature = "canary-hub-mps") {
@@ -180,7 +167,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
     }
 
-    /// Look at every hub that has changes (or lost its armed transfer).
+    /// Every hub with changes, or whose status transfer is no longer armed.
     pub(crate) fn hub_ports(&mut self, reg: &mut Registry<'_>) {
         for slot in 1..=MAX_DEVICES as u8 {
             let Some(h) = self.device(slot).and_then(|d| d.hub) else { continue };
@@ -196,13 +183,12 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
                 if let Some(h) = self.devices[slot as usize - 1].as_mut().and_then(|d| d.hub.as_mut()) {
                     h.changed &= !(1 << b);
                 }
-                // Bit 0 is the hub itself (local power, over-current): the
-                // core has nothing to do about either.
+                // Bit 0 is the hub (local power, over-current); nothing to do.
                 if b != 0 {
                     self.hub_port_event(reg, slot, b as u8, false);
                 }
             }
-            // Ports held back by their budget last turn.
+            // Ports the budget held back last turn.
             let retry = self.devices[slot as usize - 1].as_mut().and_then(|d| d.hub.as_mut()).map_or(0, |h| core::mem::take(&mut h.retry));
             for b in 1..=MAX_HUB_PORTS as u32 {
                 if retry & 1 << b != 0 {
@@ -236,11 +222,9 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             .map(|_| ())
     }
 
-    /// Acknowledge the change bits of a port status, by the feature each
-    /// clears.
+    /// Clear each change bit by the feature that acknowledges it.
     fn hub_ack_changes(&mut self, hub: u8, port: u8, ss: bool, change: u16) {
-        // (change bit, feature): USB 2 and USB 3 hubs share bits 0 to 4 and
-        // differ above.
+        // (change bit, feature). USB 2 and USB 3 share bits 0..=4 and differ above.
         let table: &[(u16, u16)] = if ss {
             &[(0, C_PORT_CONNECTION), (3, 19), (4, C_PORT_RESET), (5, C_BH_PORT_RESET), (6, C_PORT_LINK_STATE), (7, C_PORT_CONFIG_ERROR)]
         } else {
@@ -259,8 +243,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         let ss = hd.speed.is_super();
         let route = hd.route | (port.min(15) as u32) << (4 * hd.tier as u32);
         let key = budget::key(hd.root_port, route);
-        // A port held back last turn costs a register read to look at again,
-        // not a control transfer, until its budget lets it through.
+        // A port held back last turn is only re-read, not re-enumerated, until its budget allows it.
         if forced && !self.budget.allowed(key, self.hc.clock().now_us()) {
             if let Some(h) = self.devices[hub as usize - 1].as_mut().and_then(|d| d.hub.as_mut()) {
                 h.retry |= 1 << port;
@@ -268,8 +251,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             return;
         }
         let Ok((status, change)) = self.hub_port_status(hub, port) else {
-            // A hub that does not answer for its ports costs the port, and when
-            // the hub itself has used its budget the hub is dropped.
+            // No answer costs the port; once the hub's own budget is spent, the hub is dropped.
             self.port_failed(hd.root_port, route);
             if !cfg!(feature = "canary-hub-status-no-budget")
                 && self.port_failed(hd.root_port, hd.route) == budget::Failed::Ignored
@@ -293,7 +275,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         if !connected {
             return;
         }
-        // Debounce, reset, enumerate.
+
         if !self.budget.allowed(key, self.hc.clock().now_us()) {
             if let Some(h) = self.devices[hub as usize - 1].as_mut().and_then(|d| d.hub.as_mut()) {
                 h.retry |= 1 << port;

@@ -35,8 +35,8 @@
 //! or no endpoint, 3 when the server failed.
 //!
 //! `why crash` and `why woke` do not call the decision server. `why crash` reads
-//! the dump files beneath the read-only root directory its row holds
-//! (`ROOT_RO`), in the trees the Domains' dumps land in. `why woke` maps the
+//! the dump files beneath the one directory its row holds, `/fat` read-only,
+//! in the trees the Domains' dumps land in there. `why woke` maps the
 //! public region of the kernel's introspection tree (its row's `MemObj
 //! inspect.public`, Kconfig INSPECT) and, when the row also holds `MemObj
 //! inspect.admin` (the task view), the admin one, and reads the wake log in them
@@ -84,22 +84,25 @@ const NAMES: crashdump::Names = crashdump::Names {
 };
 
 /// The dump files in the directories a Domain's write tree can be
-/// ([`crashdump::DUMP_DIRS`]), opened beneath the root directory the row holds
-/// (`sys::fs::root`, read-only): slot by slot, by the name the kernel wrote
+/// ([`crashdump::DUMP_DIRS`]) beneath the row's own directory, `/fat`, held
+/// read-only (`sys::fs::own_dir`): slot by slot, by the name the kernel wrote
 /// ([`crashdump::slot_path`]); a name that does not open is a slot not used.
 struct DirDumps;
+
+const OWN: &str = "fat";
 
 impl crash::Dumps for DirDumps {
     fn files(&self) -> Vec<Vec<u8>> {
         let mut all = Vec::new();
-        let Ok(root) = sys::fs::root() else {
+        let Ok(root) = sys::fs::own_dir() else {
             return all;
         };
-        for dir in crashdump::DUMP_DIRS {
+        let beneath = |d: &'static str| if d == OWN { Some("") } else { d.strip_prefix(OWN).and_then(|r| r.strip_prefix('/')) };
+        for dir in crashdump::DUMP_DIRS.into_iter().filter_map(beneath) {
             for slot in 0..crashdump::MAX_SLOTS {
                 let mut path = [0u8; crashdump::PATH_MAX];
                 let n = crashdump::slot_path(dir, slot, &mut path);
-                let Ok(f) = sys::fs::open_at(root, &path[..n + 1], sys::OpenFlags::READ) else {
+                let Ok(f) = sys::fs::open_at(root, sys::below_root(&path[..n + 1]), sys::OpenFlags::READ) else {
                     continue;
                 };
                 let (mut data, mut buf) = (Vec::new(), [0u8; 1024]);

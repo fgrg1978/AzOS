@@ -94,25 +94,39 @@ fn main() {
     writeln!(out, "];").unwrap();
 }
 
-/// The module key, the anchor of native `.az` modules: MODULE_PUBKEY_PATH, else the fleet's
-/// tools/keys/module_pub.bin, else, with feature `dev-module-key` (a QEMU kernel),
-/// tools/keys/test_module_pub.bin; none (no module verifies) when absent. A module key with the
-/// bytes of the update key or of a topology key is a build error: no key serves two roles.
+/// The module key, the anchor of native `.az` modules: MODULE_PUBKEY_PATH (`none`: no key), else
+/// the fleet's tools/keys/module_pub.bin, else, with feature `dev-module-key` (a QEMU kernel),
+/// tools/keys/test_module_pub.bin. A key named and not there is a build error, and so is no key
+/// at all in an image that admits native modules (Kconfig AZ_MODULES): the key set's genesis value
+/// binds the module key, so a build never loses one silently. A module key with the bytes of the
+/// update key or of a topology key is a build error: no key serves two roles.
 fn module_key(manifest_dir: &str, update: &[u8]) -> Vec<u8> {
     let keys_dir = PathBuf::from(manifest_dir).join("../../../tools/keys");
     println!("cargo:rerun-if-env-changed=MODULE_PUBKEY_PATH");
     println!("cargo:rerun-if-env-changed=TOPOLOGY_PUBKEY_PATH");
     let fleet = keys_dir.join("module_pub.bin");
-    let path = match env::var("MODULE_PUBKEY_PATH") {
-        Ok(p) => PathBuf::from(p),
-        Err(_) if fleet.exists() || env::var("CARGO_FEATURE_DEV_MODULE_KEY").is_err() => fleet,
-        Err(_) => keys_dir.join("test_module_pub.bin"),
+    let (path, named) = match env::var("MODULE_PUBKEY_PATH") {
+        Ok(p) if p == "none" => return Vec::new(),
+        Ok(p) => (PathBuf::from(p), true),
+        Err(_) if fleet.exists() => (fleet, true),
+        Err(_) if env::var("CARGO_FEATURE_DEV_MODULE_KEY").is_ok() => (keys_dir.join("test_module_pub.bin"), true),
+        Err(_) => (fleet, false),
     };
     let watched = if path.exists() { Some(path.as_path()) } else { path.parent() };
     if let Some(p) = watched {
         println!("cargo:rerun-if-changed={}", p.display());
     }
     let key = fs::read(&path).unwrap_or_default();
+    if key.is_empty() && named {
+        eprintln!("error: azos_ota: the module key {} is not there: name MODULE_PUBKEY_PATH=none for a build \
+                   without one (tools/sign/gen_test_key.py makes test_module_pub.bin)", path.display());
+        std::process::exit(1);
+    }
+    if key.is_empty() && admits_modules(manifest_dir) {
+        eprintln!("error: azos_ota: AZ_MODULES is on and no module key is named: set MODULE_PUBKEY_PATH \
+                   (a key, or none for an image that admits no module)");
+        std::process::exit(1);
+    }
     if key.is_empty() || key.iter().all(|&b| b == 0) {
         return key;
     }
@@ -130,6 +144,14 @@ fn module_key(manifest_dir: &str, update: &[u8]) -> Vec<u8> {
         }
     }
     key
+}
+
+/// A bare image whose configuration admits native modules (Kconfig AZ_MODULES).
+fn admits_modules(manifest_dir: &str) -> bool {
+    let bare = env::var("CARGO_CFG_TARGET_OS").map(|o| o == "none" || o == "azos").unwrap_or(false);
+    bare && env::var_os("KCONFIG_CONFIG").is_some()
+        && azos_config::limits::lookup(&PathBuf::from(manifest_dir).join("../../.."), &["AZ_MODULES"])
+            .is_some_and(|m| m.values().any(|v| v == "y"))
 }
 
 /// A bare image of a BUILD_TYPE_RELEASE or BUILD_TYPE_CERTIFIABLE configuration.

@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! aarch64 virtual KASLR (Kconfig `KASLR`): where the image may sit, and what
-//! the rest of the kernel needs to know about where it did.
+//! Virtual KASLR (`KASLR`): where the image may sit.
 //!
-//! **The layout.** The upper half of the kernel's address range (TTBR1,
-//! `KERNEL_VA_OFFSET` up) is cut in two. The lower half is the linear map:
-//! RAM at `pa | KERNEL_VA_OFFSET`, as always. The upper half is the *image
-//! window*: the kernel image, slid to a random block-aligned base inside it,
-//! is mapped there onto the frames the loader put it in. The two halves never
-//! overlap, so a slid image is a second mapping of its own frames (the linear
-//! map keeps an alias, made read-only and not executable at boot), and
-//! `phys_to_virt` stays one OR.
+//! TTBR1's upper half splits in two. Below is the linear map
+//! (`pa | KERNEL_VA_OFFSET`). Above is the image window: the image slid to a
+//! random block-aligned base, a second mapping of the loader's frames. The
+//! linear alias stays, read-only and not executable, so `phys_to_virt` is
+//! still one OR.
 //!
 //! | granule | VA bits | linear map (RAM < )  | image window       | slide step |
 //! |---------|---------|----------------------|--------------------|------------|
@@ -22,17 +18,11 @@
 //! image with blocks and no level-3 table; the image sits inside one root
 //! entry's span (1 GiB, 64 GiB, 4 TiB) so one level-2 table maps all of it.
 //!
-//! **What the rest of the kernel asks.** Which VA is the image
-//! ([`is_image_va`]), and the physical address of an image VA
-//! ([`image_phys`], [`kva_to_pa`]). An image address is no longer
-//! `pa | KERNEL_VA_OFFSET`, so every conversion of a symbol's address to a
-//! physical one goes through `azos_mm::addr::virt_to_phys` (which calls
-//! these); the early boot, which runs before the first conversion, records
-//! the base ([`set_image_bias`]).
+//! An image VA is not `pa | KERNEL_VA_OFFSET`. Symbol-to-physical conversion
+//! goes through [`image_phys`] / [`kva_to_pa`]; early boot records the base
+//! with [`set_image_bias`] before the first conversion.
 //!
-//! With the policy `n` the whole layer is absent: [`ENABLED`] is false, the
-//! bias is the constant `KERNEL_VA_OFFSET`, and every function here folds to
-//! the single-offset arithmetic the kernel had before.
+//! Policy `n`: [`ENABLED`] is false and the bias stays `KERNEL_VA_OFFSET`.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -66,14 +56,11 @@ pub const IMAGE_REGION_BASE: u64 = LAYOUT.window_start;
 pub const LINEAR_MAP_BYTES: u64 = LAYOUT.window_bytes;
 const _: () = assert!(IMAGE_REGION_BASE == KERNEL_VA_OFFSET + LINEAR_MAP_BYTES);
 
-/// The plan for an image linked at `link_va` and loaded at `img_pa`, and the
-/// distance its relocations move every pointer: the plan is made from the
-/// image's home (`KERNEL_VA_OFFSET | img_pa`, the linear map's alias of where
-/// it is), so an unslid image runs there and a slid one keeps its phase; the
-/// distance is from the link VA to the chosen run VA. Equal to the plan's own
-/// `delta` when the image was loaded at its link address. With a refused
-/// `require` the distance is still the move to the home, so the refusal's
-/// message prints from relocated pointers.
+/// Plan and relocation distance for an image linked at `link_va`, loaded at
+/// `img_pa`. The home is `KERNEL_VA_OFFSET | img_pa`, so an unslid image runs
+/// on its linear alias and a slid one keeps that phase. On a refused `require`
+/// the distance is still the move to the home, so the message's pointers are
+/// relocated.
 pub const fn run_plan(link_va: u64, img_pa: u64, bytes: u64, entropy: Option<u64>) -> (Result<azos_arch_api::kaslr::Plan, azos_arch_api::kaslr::Cause>, u64) {
     let home_va = KERNEL_VA_OFFSET | img_pa;
     let plan = azos_arch_api::kaslr::plan(&LAYOUT, home_va, img_pa, bytes, entropy);

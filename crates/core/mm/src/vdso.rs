@@ -153,7 +153,7 @@ const _: () = {
     assert!(core::mem::offset_of!(VdsoData, magic) == 0);
     assert!(core::mem::offset_of!(VdsoData, kernel_version) == 4);
     assert!(core::mem::offset_of!(VdsoData, seq) == 8);
-    assert!(core::mem::offset_of!(VdsoData, flags) == 12);
+    assert!(core::mem::offset_of!(VdsoData, flags) == azos_abi::vdso::VDSO_FLAGS_OFFSET);
     assert!(core::mem::offset_of!(VdsoData, uptime_ticks) == 16);
     assert!(core::mem::offset_of!(VdsoData, uptime_ms) == 24);
     assert!(core::mem::offset_of!(VdsoData, timebase_hz) == 32);
@@ -192,14 +192,14 @@ pub fn vdso_set_timebase(hz: u64) {
     data.timebase_hz.store(hz, Ordering::Release);
 }
 
-/// Publish [`VdsoData::flags`]. Called once during boot, after
-/// [`vdso_init`] and before the first user task; a later call would change a
-/// fact a running reader has already acted on.
+/// Set `flags` in [`VdsoData::flags`], keeping the bits already set. Called
+/// during boot, after [`vdso_init`] and before the first user task; a later
+/// call would change a fact a running reader has already acted on.
 pub fn vdso_set_flags(flags: u32) {
     let phys = VDSO_PHYS.load(Ordering::Relaxed) as usize;
     if phys == 0 { return; }
     let data = unsafe { &*(crate::addr::phys_to_virt(phys) as *const VdsoData) };
-    data.flags.store(flags, Ordering::Release);
+    data.flags.fetch_or(flags, Ordering::Release);
 }
 
 /// Clear `bits` of [`VdsoData::flags`] at run time: a counter ring 3 read
@@ -358,43 +358,57 @@ pub fn vdso_phys() -> usize {
     VDSO_PHYS.load(Ordering::Acquire) as usize
 }
 
-/// Where the riscv64 sigreturn trampoline is mapped in every user
-/// address space, read-execute: the page after the vDSO's. riscv64 musl has
-/// no `SA_RESTORER`, so a Linux signal handler returns to this address (`ra`)
-/// and its two instructions issue `rt_sigreturn`. aarch64 musl passes its own
-/// restorer and maps nothing here (its user MMIO window may start here).
-pub const SIGTRAMP_USER_VA: usize = VDSO_USER_BASE + PAGE_SIZE;
+pub use azos_abi::vdso::VDSO_CODE_VA;
 
-static SIGTRAMP_PHYS: AtomicU64 = AtomicU64::new(0);
+/// Where the riscv64 Linux sigreturn trampoline sits in every user address
+/// space: inside the code page. riscv64 musl has no `SA_RESTORER`, so a Linux
+/// signal handler returns to this address (`ra`) and its two instructions
+/// issue `rt_sigreturn`. aarch64 musl passes its own restorer.
+pub const SIGTRAMP_USER_VA: usize = VDSO_CODE_VA + azos_abi::vdso::VDSO_SIGTRAMP_OFFSET;
 
-/// Allocate and fill the trampoline page (riscv64; a no-op elsewhere). Once,
-/// at boot, before any user task exists: no hart has fetched from the page,
-/// so no instruction cache holds a stale line of it.
-pub fn sigtramp_init(code: &[u32]) {
-    if !cfg!(target_arch = "riscv64") || SIGTRAMP_PHYS.load(Ordering::Relaxed) != 0 {
+static CODE_PHYS: AtomicU64 = AtomicU64::new(0);
+
+/// Fill the code page once, at boot, before any user task: every native
+/// syscall entry and, on riscv64, the Linux trampoline `sigtramp`.
+pub fn code_page_init(sigtramp: &[u32]) {
+    use azos_abi::vdso::{VDSO_SIGTRAMP_OFFSET, VDSO_SYSCALL_ENTRIES, VDSO_SYSCALL_STRIDE};
+    if CODE_PHYS.load(Ordering::Relaxed) != 0 {
         return;
     }
-    if let Ok(page) = pmm::alloc_page() {
-        let phys = page.as_usize();
-        let va = crate::addr::phys_to_virt(phys);
-        unsafe {
-            azos_arch::ARCH.zero_memory(va, PAGE_SIZE);
-            for (i, w) in code.iter().enumerate().take(PAGE_SIZE / 4) {
-                core::ptr::write_volatile((va as *mut u32).add(i), *w);
-            }
+    let Ok(page) = pmm::alloc_page() else { return };
+    let phys = page.as_usize();
+    let va = crate::addr::phys_to_virt(phys);
+    let entry = azos_arch::ARCH.vdso_syscall_entry();
+    // SAFETY: a fresh frame, unseen until the Release store publishes it.
+    unsafe {
+        core::ptr::write_bytes(va as *mut u8, entry.fill, PAGE_SIZE);
+        for nr in 0..VDSO_SYSCALL_ENTRIES {
+            let at = (va + nr * VDSO_SYSCALL_STRIDE) as *mut u8;
+            core::ptr::copy_nonoverlapping(entry.code.as_ptr(), at, entry.code.len().min(VDSO_SYSCALL_STRIDE));
         }
-        // arch-only: the sigreturn trampoline page is riscv64's (the early
-        // return above skips every other ISA).
-        #[cfg(target_arch = "riscv64")]
-        unsafe { core::arch::asm!("fence.i") };
-        SIGTRAMP_PHYS.store(phys as u64, Ordering::Release);
+        // riscv64 musl has no `SA_RESTORER`; aarch64's passes its own.
+        let n = if cfg!(target_arch = "riscv64") { sigtramp.len().min((PAGE_SIZE - VDSO_SIGTRAMP_OFFSET) / 4) } else { 0 };
+        core::ptr::copy_nonoverlapping(sigtramp.as_ptr(), (va + VDSO_SIGTRAMP_OFFSET) as *mut u32, n);
+        if azos_arch::ARCH.icache_needs_dcache_clean() {
+            azos_arch::ARCH.dcache_clean(va, PAGE_SIZE);
+        }
     }
+    azos_arch::ARCH.icache_sync_all();
+    CODE_PHYS.store(phys as u64, Ordering::Release);
 }
 
-/// The trampoline page's frame, 0 when there is none (aarch64, or before
-/// [`sigtramp_init`]).
-pub fn sigtramp_phys() -> usize {
-    SIGTRAMP_PHYS.load(Ordering::Acquire) as usize
+/// Kconfig SYSCALL_VDSO_ONLY: does `[start, end)` touch the code page, which
+/// no task may unmap (its address is where native traps are taken from)?
+/// Gate canary `vdso-code-unmap-canary`: never.
+pub fn code_page_pinned(start: usize, end: usize) -> bool {
+    azos_limits::SYSCALL_VDSO_ONLY && !cfg!(feature = "vdso-code-unmap-canary")
+        && start < VDSO_CODE_VA + PAGE_SIZE && end > VDSO_CODE_VA
+}
+
+/// The code page's frame, 0 before [`code_page_init`] (or when it found no
+/// memory).
+pub fn code_page_phys() -> usize {
+    CODE_PHYS.load(Ordering::Acquire) as usize
 }
 
 

@@ -86,13 +86,11 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    /// Open `region`, which must be of class `expect`.
+    /// Open `region` of class `expect`.
     ///
-    /// Refused, in this order: a region too small ([`Error::BadRegion`]), a
-    /// wrong magic, a layout version other than [`FORMAT_VERSION`]
-    /// ([`Error::VersionMismatch`]), a class other than `expect`
-    /// ([`Error::WrongClass`]: the admin region is not readable as a public
-    /// one, nor the reverse), a header that contradicts itself. A rebuild in
+    /// Refused in order: [`Error::BadRegion`], bad magic,
+    /// [`Error::VersionMismatch`], [`Error::WrongClass`] (admin and public
+    /// are not interchangeable), a self-contradictory header. A rebuild in
     /// progress is [`Error::Contended`].
     pub fn open(region: Region<'a>, expect: Class) -> Result<Reader<'a>, Error> {
         let w = region.w;
@@ -147,8 +145,7 @@ impl<'a> Reader<'a> {
         self.w[H_STAMP].load(Ordering::Acquire)
     }
 
-    /// Run `f`, then check the epoch did not move under it. A moved epoch
-    /// wins over whatever `f` made of a tree that was being rebuilt.
+    /// Run `f`, then fail if the epoch moved. A moved epoch wins over `f`.
     fn op<T>(&self, f: impl FnOnce(&Self) -> Result<T, Error>) -> Result<T, Error> {
         let r = f(self);
         fence(Ordering::Acquire);
@@ -299,9 +296,8 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// Visit the children of `dir`, in the order they were added, with their
-    /// values. As with [`Reader::walk`], [`Error::Restructured`] leaves the
-    /// callback having seen part of the old tree.
+    /// Children of `dir`, in add order, with values. [`Error::Restructured`]
+    /// means the callback saw part of the old tree.
     pub fn children(&self, dir: NodeId, f: &mut dyn FnMut(&NodeInfo, &Value)) -> Result<(), Error> {
         self.op(|s| {
             let mut cur = s.link(dir, false)?;
@@ -319,10 +315,9 @@ impl<'a> Reader<'a> {
         self.op(|s| s.read_raw(id))
     }
 
-    /// Visit every node in depth-first order, parents before children, with
-    /// its value (`Value::Dir` for a directory). [`Error::Restructured`]
-    /// leaves the callback having seen part of the old tree: refresh and
-    /// walk again.
+    /// Depth-first, parents before children (`Value::Dir` for a directory).
+    /// [`Error::Restructured`] means the callback saw part of the old tree:
+    /// refresh and walk again.
     pub fn walk(&self, f: &mut dyn FnMut(&NodeInfo, &Value)) -> Result<(), Error> {
         self.op(|s| {
             let n = s.count()?;

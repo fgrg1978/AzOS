@@ -48,9 +48,13 @@
 /// the module doc above for why `0x2000_0000` and not `0x5000_0000`.
 pub const VDSO_USER_BASE: usize = 0x2000_0000;
 
-/// The vDSO page is one 4 KiB page — used to size the vDSO's own end of
-/// every disjointness check below, so nothing restates `PAGE_SIZE`.
-const VDSO_SIZE: usize = 0x1000;
+/// The vDSO's extent: the data page and the code page, each up to the
+/// largest granule (64 KiB). Every disjointness check below covers both, so
+/// the per-board asserts that keep the data page out of a kernel 2 MiB slot
+/// keep the code page out too.
+const VDSO_SIZE: usize = VDSO_CODE_OFFSET + VDSO_GRANULE_MAX;
+/// The largest page any ISA maps the vDSO with (aarch64 `AARCH64_PAGE_64K`).
+const VDSO_GRANULE_MAX: usize = 0x1_0000;
 
 /// True when `[a_base, a_base+a_size)` and `[b_base, b_base+b_size)` share
 /// no 2 MiB (VPN\[1\]) window, at that window's granularity — NOT true byte
@@ -94,6 +98,72 @@ pub const fn vdso_shares_a_2mib_slot_with(device_base: usize, device_size: usize
 pub const fn vdso_is_below_ram(ram_base: usize) -> bool {
     VDSO_USER_BASE + VDSO_SIZE <= ram_base
 }
+
+// ---------------------------------------------------------------------------
+// The code page: the native syscall entries
+// ---------------------------------------------------------------------------
+//
+// The only place a native syscall instruction may sit (Kconfig
+// SYSCALL_VDSO_ONLY). One entry per syscall number at a fixed stride: the
+// entry for `nr` is the trap instruction and a return through the link
+// register (riscv64 `ra`, aarch64 `x30`, x86_64 `r12`: no stack is touched).
+// The caller loads the number and the arguments as for a raw trap and
+// branches to [`syscall_entry`]`(nr)`. The kernel accepts a native trap only
+// when its PC is exactly the trap of the entry for the number it carries
+// ([`is_syscall_entry_trap`]): a jump into another number's entry, or a trap
+// instruction anywhere else, is refused. The kernel maps the page user
+// read-execute at exec, as a kernel-owned frame no task can write, remap or
+// unmap.
+
+/// Offset of the code page from [`VDSO_USER_BASE`]: past a data page of any
+/// granule, inside the data page's 2 MiB slot (asserted below), below the
+/// foreign runtime window (`foreign::RUNTIME_BASE`).
+pub const VDSO_CODE_OFFSET: usize = 0x1_0000;
+/// User address of the code page.
+pub const VDSO_CODE_VA: usize = VDSO_USER_BASE + VDSO_CODE_OFFSET;
+/// Bytes per entry; a power of two, so the entry of `nr` is a shift away.
+pub const VDSO_SYSCALL_STRIDE: usize = 8;
+/// Entries in the page, numbers `0..VDSO_SYSCALL_ENTRIES`. A native number at
+/// or past it has no entry and is refused under SYSCALL_VDSO_ONLY.
+pub const VDSO_SYSCALL_ENTRIES: usize = 64;
+/// Offset in the code page of the riscv64 Linux `rt_sigreturn` trampoline
+/// (the Linux personality's; past every native entry).
+pub const VDSO_SIGTRAMP_OFFSET: usize = 0x800;
+/// Byte offset of the `flags` word (`u32`) in the data page.
+pub const VDSO_FLAGS_OFFSET: usize = 12;
+/// `VdsoData::flags` bit: this kernel refuses a native trap that is not its
+/// number's vDSO entry (Kconfig SYSCALL_VDSO_ONLY).
+pub const VDSO_FLAG_SYSCALL_VDSO_ONLY: u32 = 1 << 1;
+
+/// The user address of syscall `nr`'s entry.
+#[inline(always)]
+pub const fn syscall_entry(nr: u64) -> usize {
+    VDSO_CODE_VA + (nr as usize) * VDSO_SYSCALL_STRIDE
+}
+
+/// Is a trap at `pc` carrying number `nr` the trap of `nr`'s own entry?
+/// `trap_pc` is how far past the entry's first byte the ISA reports the PC
+/// (`azos_arch_api::VdsoSyscallEntry::trap_pc`: riscv64 `sepc` is the `ecall`
+/// itself, 0; aarch64 `ELR_EL1` and x86_64 `RCX` are past `svc #0` and
+/// `syscall`, 4 and 2). A subtract, a shift and two compares; no load.
+#[inline(always)]
+pub const fn is_syscall_entry_trap(pc: u64, nr: u64, trap_pc: u64) -> bool {
+    if cfg!(feature = "vdso-entry-range-canary") {
+        return pc.wrapping_sub(VDSO_CODE_VA as u64) < (VDSO_SYSCALL_ENTRIES * VDSO_SYSCALL_STRIDE) as u64;
+    }
+    nr < VDSO_SYSCALL_ENTRIES as u64
+        && pc.wrapping_sub(VDSO_CODE_VA as u64 + trap_pc) == nr << VDSO_SYSCALL_STRIDE.trailing_zeros()
+}
+
+const _: () = {
+    assert!(VDSO_SYSCALL_STRIDE.is_power_of_two());
+    assert!(VDSO_SYSCALL_ENTRIES * VDSO_SYSCALL_STRIDE <= VDSO_SIGTRAMP_OFFSET);
+    assert!(VDSO_SIGTRAMP_OFFSET + 8 <= 0x1000);
+    assert!(VDSO_CODE_OFFSET >= VDSO_GRANULE_MAX && VDSO_CODE_OFFSET % VDSO_GRANULE_MAX == 0);
+    assert!(crate::syscall_nr::SYS_NR_RESERVED_UPPER <= VDSO_SYSCALL_ENTRIES as u64);
+    assert!(VDSO_CODE_VA >> 21 == VDSO_USER_BASE >> 21, "the code page leaves the data page's 2 MiB slot");
+    assert!(VDSO_CODE_VA + VDSO_GRANULE_MAX <= crate::foreign::RUNTIME_BASE);
+};
 
 // No `#[cfg(test)]` here: this crate builds under the workspace's `no_std`
 // RV64 target (`.cargo/config.toml`), which has no `test` crate to link

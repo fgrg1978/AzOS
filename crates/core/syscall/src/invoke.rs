@@ -199,6 +199,11 @@ fn dispatch(c: &mut Call) -> i64 {
     if op_kind(c.op) != kind {
         return Status::Invalid.to_syscall_ret();
     }
+    // Reserved whatever the profile lists, so a profile cannot turn a reserved
+    // number into a kill.
+    if azos_abi::invoke::reserved_op::is_debug(c.op) {
+        return if cfg!(feature = "debug-class-live-canary") { 0 } else { UNKNOWN_OP };
+    }
     // The image's op classes (`ImageProfile::ops`): unlisted is refused like an
     // unlisted syscall number, with the task killed (audit mode records it).
     match azos_sched::scheduler::current_op_verdict(kind, op_class(c.op)) {

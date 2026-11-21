@@ -13,6 +13,13 @@ description = "Host-side tests for crates/net/stack: TCP, UDP, IP, ARP, IGMP, DH
 # Kconfig ESTOP_INGRESS_UDP (udp.rs): never on here, so the e-stop ingress's
 # port is an ordinary one in this suite.
 estop-ingress-udp = []
+# Gate canary (net-tests `socket_move`): a socket move re-stamps a socket its
+# sender does not own.
+socket-move-any-owner-canary = []
+# Gate canary (net-tests `socket_move`): a socket move ignores the receiver's quotas.
+socket-move-over-quota-canary = []
+# Gate canary (net-tests `envelope_egress`): a moved socket keeps its old owner's egress clearance.
+socket-move-keeps-egress-canary = []
 envelope-egress-canary = []
 # Gate canary (crates/net/stack): no record that the egress gate was unset.
 egress-gate-unset-silent-canary = []

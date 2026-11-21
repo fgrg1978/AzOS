@@ -1,247 +1,69 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! MemObj: the one kernel object for memory that is named, charged,
-//! transferred or shared.
+//! MemObj: memory named, charged, transferred or shared via a `Cap<Shm>`
+//! (a MOVE or a SHARE through an endpoint).
 //!
-//! It absorbed `shm.rs` (the region table), the tracer's private regions, the
-//! demand reservation of the old allocation call. A buffer travels to another
-//! task as a MOVE or a SHARE through an endpoint.
-//! A MemObj is named by a `Cap<Shm>` (the cap kind and its syscalls are frozen
-//! by D0: `SYS_SHM_*_TYPED` keep their numbers and gain fields in their
-//! arguments).
+//! | kind | frames | charged | freed with it |
+//! |------|--------|---------|---------------|
+//! | [`MemKind::Anon`] | one frame per page, zeroed at create | yes | yes |
+//! | [`MemKind::Contig`] | physically contiguous run, zeroed | yes | yes |
+//! | [`MemKind::Paged`] | file pages, on demand, droppable | no | yes (clean or flushed) |
 //!
-//! # Kinds
+//! Device registers, a ring page and the vDSO are `crate::mapping::Backing::Phys`.
+//! A private anonymous mapping is unnamed (`crate::anon_obj`). A shared Anon
+//! object is fully resident at create.
 //!
-//! | kind       | frames                                  | charged | freed with it |
-//! |------------|-----------------------------------------|---------|---------------|
-//! | [`MemKind::Anon`]   | one frame per page, zeroed at create | yes     | yes           |
-//! | [`MemKind::Contig`] | physically contiguous run, zeroed  | yes     | yes           |
-//! | [`MemKind::Paged`]  | file pages, filled on demand, droppable  | no      | yes (clean or flushed) |
+//! [`MemKind::Paged`] is that file's only page cache (≤ [`MAX_MEMOBJ_PAGES`],
+//! filled through [`PageBacking`] outside every lock, charged to nobody). Dirty
+//! is a kernel write, a `write` of [`memobj_paged_frame_ref`], or any writable
+//! mapping — no PTE dirty bit. I/O clamps to [`memobj_paged_set_size_ref`]; the
+//! object never changes the file's length. Only [`memobj_paged_close_ref`] ends
+//! a dirty object. A clean page is never compressed.
 //!
-//! Physical memory the allocator does not hand out (a device's registers, a
-//! ring page, the vDSO page) is no MemObj: it is a record of the address space
-//! (`crate::mapping::Backing::Phys`), with a memory type. A named, capability-
-//! addressed kind of it waits for its first user, the framebuffer handed to a
-//! ring-3 display server (the kernel maps the framebuffer today, `vmm::map_framebuffer`).
+//! [`ATTR_VOLATILE`] (Anon only): Held stays; Volatile may be taken by
+//! [`memobj_purge_volatile`] (reclaim stage 0, writes nothing); Purged is final.
+//! The next map or clone answers [`MemObjError::Purged`], and either toggle of
+//! [`memobj_set_volatile_ref`] answers `true`. Never taken: Held, a pin, a kernel
+//! reference, frames a clone shares, or a `mem = "locked"` Domain. Only with
+//! `MM_RECLAIM_COMPRESS`. Touching Volatile may fault.
 //!
-//! An Anon object that is only ever mapped by one task does not need a table
-//! slot: that is a private anonymous mapping, an unnamed object of its address
-//! space (`crate::anon_obj`, `crate::pager`).
-//! A shared Anon object has its frames at create because every mapper needs
-//! the same frames and the fault path would have to ask the object; that is
-//! the pager (`Paged`), not built.
+//! [`ATTR_SWAPPABLE`]: the Domain storm compresses and swaps; any mapper's fault
+//! restores. Keyed by [`pool_container`] and page number, so a shared page has
+//! one entry. One mover under the table lock: resident; storing (`transit`,
+//! slot empty, the frame is the reclaimer's); out; restoring (`out` and
+//! `transit`). `transit` waits and is never zero-filled. A page with neither a
+//! frame, `transit` nor `out` is not the pager's: the fault fails.
 //!
-//! # Paged objects: the page cache
+//! Holders are the reverse map: past [`MAX_MEMOBJ_HOLDERS`] is refused, and the
+//! record precedes any leaf ([`memobj_map_commit_ref`]). `swap_ready` is false
+//! while a leaf no record names exists (`pinned`, `building`, an install, or
+//! `MEMOBJ_KERNEL_OWNER`). [`memobj_swap_take`] clears each recorded leaf in the
+//! hold that takes the frame, then shoots down after the hold (memory model
+//! §2.10: no IPI inside it) before the store reads the frame. A store through a
+//! stale entry in that gap hits the frame first.
 //!
-//! A [`MemKind::Paged`] object is a window of up to [`MAX_MEMOBJ_PAGES`] pages
-//! of one file, and it IS that file's page cache: a cached page is one of its
-//! frames (a `Frame` slot), the frame a mapper maps, the frame the kernel
-//! reads and writes. There is no second cache to keep coherent. The pages come
-//! from the file through a [`PageBacking`] callback (`azos_mm::pager`, the file
-//! layer implements it) and are filled on first use, outside every lock.
+//! `map_space` stays live while the record is set. Exit, exec, MOVE, revoke,
+//! purge and unmap clear it in the hold that removes the leaves, before the
+//! space ends. Walks take `MEMOBJS` only (`cow::Skip::shared_holds`). A record
+//! goes only when no hart can run in its root.
 //!
-//! * kernel-made only ([`memobj_create_paged`]; ring 3 cannot create one), kernel-owned and
-//!   charged to no Domain, like the other kernel objects: the cache is system
-//!   memory that gives itself back under pressure, as the next two lines say;
-//! * a clean page is droppable at any time ([`memobj_paged_drop_clean`]): the
-//!   object's mapping list unmaps it everywhere (the rmap), the frame goes back
-//!   to the allocator, and the next use reads it again. A page is never
-//!   compressed (the reclaimer's source, `azos_mm::pager::DomainReclaim`, offers
-//!   anonymous pages only); the file already holds a copy;
-//! * a dirty page is written back ([`memobj_paged_writeback_ref`]) and then clean. It
-//!   is dirty from a kernel write ([`memobj_paged_write_ref`]), a
-//!   `write` request of [`memobj_paged_frame_ref`], and for as long as a
-//!   writable mapping reaches it (no PTE dirty bit is read yet, so a writable
-//!   mapping is taken to be writing). A dirty page is never dropped;
-//! * an object never changes the file's length: the cache clamps reads and
-//!   write-backs to the size it was attached at ([`memobj_paged_set_size_ref`]
-//!   re-attaches it when the file layer lengthened or cut the file);
-//! * [`memobj_paged_close_ref`] is the one way a dirty object ends: flush, then the
-//!   kernel's reference goes, and the frames with it. The release of the last
-//!   reference by any other path frees the frames as it does for any object and
-//!   would lose a dirty page.
+//! A leaf in a contiguous run splits the run in place and is shot down after the
+//! hold, except break-before-make (aarch64 without FEAT_BBM level 2): a broadcast
+//! inside the hold, no IPI. `LeafClear::Refused` leaves the frame. Purge, MOVE,
+//! revoke and a page-cache drop still shoot down under the table.
 //!
-//! A file `mmap` faults these pages into its regions (`azos_mm::pager`, the file
-//! pager; `azos_syscall::file_map` makes the objects, one per 64-page window of
-//! a file, and books the shared mappings), and the file layer's `read` and
-//! `write` go through the same objects (`file_map::cache_*`, the kernel's
-//! `PageCacheHooks`). The write-back on a timer and at the dirty watermark is
-//! the file layer's (`fs-wb`, per file and per Domain); under pressure it is
-//! [`memobj_paged_reclaim`]. Not here: a mapping list that names more than one
-//! mapping per task.
+//! Also never taken: a real-time thread ([`Host::pins_memory`]) — the mapper,
+//! not the charged Domain. Admission brings every such page back and refuses an
+//! object that already has a page out. One charged to no Domain is left alone.
+//! A pin covers the whole object.
 //!
-//! # Attributes
+//! No direct-map read of a swappable object (as [`ATTR_NO_KERNEL_MAP`]), except
+//! the futex word ([`memobj_with_mapped_word`]). Out has returned its charge;
+//! restore charges again. MOVE of the owner and clone are `Busy` while a page
+//! is out or in transit, so the Domain that stored it restores it.
 //!
-//! [`ATTR_SWAPPABLE`] (opt-in for the compressed pool and swap, see "Swappable objects" below), [`ATTR_NO_KERNEL_MAP`] (the kernel
-//! never reads the object through the direct map: `memobj_with_word_ref`
-//! refuses it), [`ATTR_VOLATILE`] (purgeable: see the next section).
-//!
-//! # Volatile objects: memory that may be dropped under pressure
-//!
-//! An Anon object created with [`ATTR_VOLATILE`] may give its contents up
-//! instead of being swapped: a scratch the owner can rebuild (decoded weights,
-//! a rendered-surface cache; `infsrv`'s blob arena is the one in the tree). The owner
-//! says when it does not need the contents ([`memobj_set_volatile_ref`]); from
-//! then until it says it does, the memory reclaim pass ([`memobj_purge_volatile`],
-//! stage 0 of `azos_mm::zpool::reclaim_pass`: the cheapest, nothing is written)
-//! may take the object's frames. The object has three states:
-//!
-//! | state    | frames | set by                                              |
-//! |----------|--------|-----------------------------------------------------|
-//! | Held     | yes    | create, [`memobj_set_volatile_ref`]`(false)`        |
-//! | Volatile | yes    | [`memobj_set_volatile_ref`]`(true)`                 |
-//! | Purged   | no     | [`memobj_purge_volatile`] on a Volatile object      |
-//!
-//! A purge unmaps the object from every holder (the mapping list, as a page
-//! drop does), gives the frames back to the allocator, gives the charge back to
-//! the Domain, and writes one `Rule::Purge` record. **Nothing is written
-//! anywhere**: the contents are gone. Purged is final for the object: the
-//! next map answers [`MemObjError::Purged`] (`Purged`), as does a clone, and
-//! [`memobj_set_volatile_ref`] answers `true` ("it was purged") to either
-//! toggle; the holder lets go of the object and creates a new one. A task
-//! that touches a mapping while the object is Volatile may find the page
-//! gone (a fault): the owner stops using the object before it says so.
-//!
-//! Never purged: a Held object; one with a pinned holder (a failed map may
-//! have left PTEs the mapping list does not name); one the kernel holds a
-//! reference to (a guest's RAM, a pipe the kernel reads: it keeps direct-map
-//! addresses to the frames); one whose frames a clone shares; and one charged
-//! to a Domain on a `mem = "locked"` row (real-time memory is committed at map
-//! time and is never reclaimed).
-//!
-//! Stage 0 belongs to the reclaim task, which exists only with
-//! `MM_RECLAIM_COMPRESS`: on a `MM_RECLAIM_OFF` image a Volatile object is
-//! never purged.
-//!
-//! # Swappable objects: memory the pool and swap may take
-//!
-//!
-//! A named Anon object that carries [`ATTR_SWAPPABLE`] gives its pages to the
-//! Domain storm like a private anonymous mapping does (`pager::DomainReclaim`):
-//! compressed into the pool, written to swap with the pool's segments, and
-//! brought back by the fault of any mapper. The pool names a page by
-//! [`pool_container`] and the page's number in the object, so a page of a
-//! shared object has one entry however many spaces map it.
-//!
-//! **A page has four states.** Resident (the slot names a frame);
-//! *storing* (`transit` set, the slot empty, the frame is the reclaimer's);
-//! *out* (`out` set, no frame, the pool holds the bytes); *restoring* (`out` and
-//! `transit` set, a fault owns the way back). One mover at a time, decided under
-//! the table lock, which also makes every transition atomic for the mappers: a
-//! fault reads the state under it, and a page in `transit` is waited for, never
-//! zero-filled.
-//!
-//! **Why a frame a mapper still uses is never taken.** The holder table is the
-//! object's complete reverse map: a mapper beyond `MAX_MEMOBJ_HOLDERS` is
-//! refused at the acquire, and a mapping is recorded in its holder before any
-//! fault can install a leaf for it ([`memobj_map_commit_ref`]). The four states
-//! in which a leaf exists that no holder record names are each a disjunct of
-//! `swap_ready`: a holder `pinned` by a failed map, leaves `building` (a map, an
-//! unmap or a fork's inheritance in flight), an install in flight (`installing`:
-//! a fault holds the frame before its leaf is written), and the kernel's own
-//! reference (`MEMOBJ_KERNEL_OWNER`, which addresses the frames directly). Any
-//! other state reaches every leaf through the records: [`memobj_swap_take`]
-//! clears the page's leaf in each recorded mapping in the same hold of the
-//! table that takes the frame out of its slot, and shoots the leaves down on
-//! every hart after the hold (waiting out open user-copy sections) and before
-//! the frame is handed to the store. After that hold no leaf names the frame
-//! and none can again: a fault finds `transit` and waits, a fault after the
-//! publish finds `out` and restores through the object. A store through a
-//! stale entry in the gap lands in the frame before the store reads it. A page with neither a frame, `transit` nor `out`
-//! is not the pager's, and the fault fails rather than zero-fill it.
-//!
-//! **Why the roots the holders name are alive.** The aging pass harvests the
-//! Accessed bits through each recorded mapping, and a take clears a leaf through
-//! it, both with the table locked and no lock of the address space. A holder's
-//! `map_space` is a live address space for as long as the record is set: the
-//! exit that ends the space clears it in [`memobj_release_all`] (the exit hook,
-//! which runs before the address space is destroyed), whether or not the
-//! Domain holding the references lives on, an exec in [`memobj_exec`]
-//! (the exec hook of `exec_commit`, before the old space is destroyed), a MOVE,
-//! a revoke, a purge and an unmap in the same hold that removes the leaves. A
-//! fork child's record is made with its root already live.
-//!
-//! **Tables that go away.** The walks through the records hold `MEMOBJS` and no
-//! lock of the space, so a leaf table under a shared mapping must stay hooked
-//! while the mapping is recorded: a fork's walk keeps one even when it holds no
-//! leaf (`cow::Skip::shared_holds`; a swappable mapping is sparse), and the
-//! only other freer of a table under a live space, a promotion, touches anonymous
-//! ranges alone. A record goes only when no hart can run in its root again
-//! (exit: the threads are gone; exec: the thread is in the kernel until the
-//! switch), so the leaves a record no longer names are unreachable until the
-//! space's teardown clears them.
-//!
-//! **Shootdowns after the table.** The take keeps no IPI inside the table's hold
-//! (memory model §2.10): each holder carries a reference to its space, and the
-//! shootdown after the hold skips a space that ended in the gap (`shoot_down`
-//! says why that is safe). A leaf in a contiguous run splits the run in place
-//! and the whole run is shot down after the hold; only where the split needs
-//! break-before-make (aarch64 without FEAT_BBM level 2) does it shoot down in
-//! the hold, a broadcast with no IPI. A clear that meets a translation it may
-//! not touch leaves the frame with the object (`LeafClear::Refused`). A purge, a MOVE, a revoke and a page-cache drop still
-//! shoot down under the table; none is on the reclaim path of a Domain storm.
-//!
-//! **Who is never taken.** An object with a holder whose Domain is on a
-//! `mem = "locked"` row, or with a real-time thread anywhere in its process
-//! ([`Host::pins_memory`]), is left alone whichever Domain is charged for it:
-//! that is the object's mapper, not its owner. Such a mapper has no page out:
-//! its admission (a real-time class through `SYS_SCHEDCTL`, an exec that locks
-//! its Domain) brings back every page of the objects it holds, and a map of an
-//! object with a page out by a process already admitted is refused, never a
-//! wait on the pool or the swap device on its real-time path; a pinned
-//! holder, like a failed map, keeps the whole object out of reach until it ends. Nor an object with frames a clone
-//! shares, a volatile one, one the kernel holds, or one charged to no Domain.
-//!
-//! **Kernel access by address.** The kernel does not read a swappable object
-//! through the direct map: its word, span and frame calls answer as for
-//! [`ATTR_NO_KERNEL_MAP`]. The exception is the futex word of a mapped page
-//! ([`memobj_with_mapped_word`]): the key of a page that is out is still its
-//! (object, offset), and the look at its value asks the caller to settle, which
-//! faults the page in.
-//!
-//! **Charge.** A page that is out has given its charge back (the storm's
-//! `storm_note_stored`) and its restore charges it again; the object's last
-//! release gives back what is resident. A MOVE of the owning reference and a
-//! clone are refused (`Busy`) while a page is out or in transit, so the Domain
-//! that stored a page is the one that restores it.
-//!
-//! # Operations
-//!
-//! * create: [`memobj_create_spec`] (ring 3: Anon, or Contig for memory a device
-//!   reads or writes), [`memobj_create_kernel`] (Contig, kernel-owned), and
-//!   [`memobj_create_kernel_view`] (a kernel object over some of another's
-//!   pages, so a part of a kernel region can be granted alone);
-//! * map and unmap: the mapping a task made is recorded per holder
-//!   ([`MemHolder::map_va`]); the access it was allowed is recorded with it, so
-//!   a map never gives more than the capability had ([`memobj_resolve_map`]);
-//! * protect: [`memobj_protect_ref`] changes the access of a recorded
-//!   mapping within what the map was allowed (`SYS_MO_MAP`'s second argument);
-//! * revoke: a share is taken back with the warrant it derived from
-//!   (`SYS_CAP_REVOKE`): [`memobj_warrant_swept`] takes the Domain of every
-//!   swept `Cap<Shm>` out of the object, unmapping its holders' mappings on every
-//!   hart and giving back their references. It reads the object's mapping list
-//!   (its holder table, bounded by [`MAX_MEMOBJ_HOLDERS`]); no page table is
-//!   scanned;
-//! * clone: [`memobj_clone`] (COW: frames shared through the frame refcount until
-//!   a write mapping or [`memobj_cow_break`] gives the clone its own);
-//! * MOVE: [`memobj_move`] hands a task's references, its charge (when it holds
-//!   the owning reference) and its ownership to another task and drops the
-//!   sender's mapping; the capability travels by the IPC transfer's MOVE entry;
-//! * SHARE: the IPC transfer's DUP entry (needs `DUP` and `TRANSFER` on the
-//!   sender's capability) derives an attenuated warrant
-//!   (`cap_store::move_caps`); the receiver takes its own reference and its map
-//!   is bounded by the rights it got.
-//!
-//! # Charge
-//!
-//! The frames of an Anon or Contig object are charged to the Domain of the
-//! task that holds the owning reference ([`MemObj::charge_key`]) and given
-//! back to that Domain when the last reference goes. A MOVE of the owning
-//! reference charges the receiver's Domain first (all or nothing) and then
-//! gives the sender's back.
-//!
-//! Allows two or more processes to map the same physical pages into their
-//! address spaces for zero-copy data sharing (e.g., camera frames, LiDAR scans).
+//! Frames charge to [`MemObj::charge_key`] and return with the last reference.
+//! A MOVE of the owning reference charges the receiver first, all or nothing.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use azos_sync::once_obj::{ArrPtr, OnceObj};
@@ -255,12 +77,7 @@ use crate::pager::{PageBacking, PageIoError, PageKey};
 /// How a `Cap<Shm>` packs `(index, generation)`: 8 + 24 bits (`objref::SHM`).
 const LAYOUT: Layout = slot_ref::SHM;
 
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-/// The type of an install count: a task has one fault in flight, so a page
-/// has at most `MAX_TASKS` installs, and the count must hold that.
+/// A task has one fault in flight, so a page has at most `MAX_TASKS` installs.
 ///
 /// Canary `swap-install-count-narrow-canary`: a byte, which 256 installs on
 /// one page pass.
@@ -278,38 +95,21 @@ pub const MAX_MEMOBJS: usize = azos_limits::MAX_MEMOBJS as usize;
 /// Maximum pages per shared memory region (64 pages = 256 KiB).
 pub const MAX_MEMOBJ_PAGES: usize = 64;
 
-/// Maximum number of distinct tasks that may hold a reference to one region
-/// at the same time. The holder table is also the object's reverse map: each
-/// holder carries at most one recorded mapping (its address space and VA), so
-/// this is the bound of the mapping list a revoke and a page drop
-/// walk ([`memobj_warrant_swept`], [`memobj_paged_drop_clean`])
-/// instead of scanning page tables. A mapper beyond it is refused at the
-/// acquire. Kconfig symbol `MAX_MEMOBJ_HOLDERS` (default 8).
-///
-/// WHY a bound exists at all: references are now tracked *per task*
-/// (see [`MemHolder`]), which needs somewhere to put the per-task counter.
-/// A fixed array keeps the whole table in BSS with no allocator on the IPC
-/// path. Eight simultaneous sharers per region is well beyond anything the
-/// robot's pipelines do (producer + a handful of consumers); exhausting it
-/// fails the *acquire*, it never corrupts accounting. Kconfig `MAX_MEMOBJ_HOLDERS`.
+/// Holders of one object, and its reverse map: one recorded mapping each.
+/// A mapper past this is refused at acquire. A fixed array: no allocator on the IPC path.
 pub const MAX_MEMOBJ_HOLDERS: usize = azos_limits::MAX_MEMOBJ_HOLDERS as usize;
 
 /// A `Cap<Shm>` stores a packed `(index, generation)` with `LAYOUT.idx_bits()`
 /// of index, so every region index must fit them.
 const _: () = assert!(MAX_MEMOBJS <= 1 << LAYOUT.idx_bits());
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-/// Permission flags for a shared memory region.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MemPerms {
     ReadOnly,
     ReadWrite,
 }
 
-/// What a MemObj is made of (module doc, "Kinds").
+/// What a MemObj's frames are.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum MemKind {
@@ -317,9 +117,7 @@ pub enum MemKind {
     Anon = 0,
     /// A physically contiguous, zeroed run of frames.
     Contig = 2,
-    /// File-backed pages, the page cache: frames come from a [`PageBacking`]
-    /// on first use and go back when clean (module doc, "Paged objects").
-    /// Ring 3 cannot create one: [`memobj_create_spec`] refuses it.
+    /// File pages filled on first use. Ring 3 cannot create one.
     Paged = 3,
 }
 
@@ -335,18 +133,13 @@ impl MemKind {
     }
 }
 
-/// The frames may be taken by the Domain storm of the object's owner
-/// (`azos_mm::pager::DomainReclaim`): compressed, then swapped, and restored by
-/// the fault of any mapper (module doc, "Swappable objects"). The kernel does
-/// not address the object's frames; a guest's memory (`syscall/vm.rs`), a
-/// display and a sound buffer refuse an object that carries it. Anon only,
-/// never with [`ATTR_VOLATILE`].
+/// The Domain storm may compress and swap these frames; any mapper's fault restores them.
+/// The kernel does not address them. Anon only, never with [`ATTR_VOLATILE`].
 pub const ATTR_SWAPPABLE: u8 = 1 << 0;
 /// The kernel never reads the object through the direct map.
 pub const ATTR_NO_KERNEL_MAP: u8 = 1 << 1;
-/// Purgeable: the owner may mark the object volatile
-/// ([`memobj_set_volatile_ref`]), and while it is, memory reclaim may drop its
-/// frames without writing them ([`memobj_purge_volatile`]). Anon objects only.
+/// The owner may mark the object volatile; reclaim may then drop the frames unwritten.
+/// Anon only.
 pub const ATTR_VOLATILE: u8 = 1 << 2;
 const ATTRS_KNOWN: u8 = ATTR_SWAPPABLE | ATTR_NO_KERNEL_MAP | ATTR_VOLATILE;
 /// The attributes of an object whose frames the kernel does not address: its
@@ -354,15 +147,13 @@ const ATTRS_KNOWN: u8 = ATTR_SWAPPABLE | ATTR_NO_KERNEL_MAP | ATTR_VOLATILE;
 /// of memory at any moment (swappable memory).
 const KERNEL_BLIND: u8 = ATTR_NO_KERNEL_MAP | ATTR_SWAPPABLE;
 
-/// What to create: the kind, the access mode and the attributes. Built with
-/// [`MemSpec::anon`] and the `with_*` methods.
+/// Kind, access and attributes of an object to create.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MemSpec {
     pub kind: MemKind,
     pub perms: MemPerms,
     pub attrs: u8,
-    /// Contig only: a device may be given this memory (a DMA or accelerator
-    /// buffer). Recorded; the IOMMU seam reads it.
+    /// Contig only: a device may be given this memory. Recorded for the IOMMU seam.
     pub device_visible: bool,
 }
 
@@ -381,74 +172,43 @@ impl MemSpec {
     }
 }
 
-/// Per-task reference accounting for one region.
-///
-/// **WHY this exists (W3-F1):** a bare reference count is an integer that any
-/// caller could decrement. `SYS_IPC_UNSHARE` took a raw userspace `shm_id`
-/// and called `memobj_release` unconditionally, so a task could drop references
-/// it never took — sixteen guesses were enough to drive any live region's
-/// count to zero, which frees every resident frame back to the PMM while the
-/// real holders' `USER_RW` PTEs stay valid. Recording *who* took each
-/// reference makes a release only able to give back what the caller actually
-/// holds.
+/// Who holds references to one region. A release can return only what this
+/// holder took: a bare count let any caller free frames under live PTEs.
 #[derive(Clone, Copy)]
 pub struct MemHolder {
     /// The Domain holding the references ([`holder_key`]); the table's own
     /// owner for the kernel's references. Meaningful only when `refs > 0`.
     pub key: u32,
-    /// References this task currently holds (create counts as one, each
-    /// successful `memobj_acquire_ref` counts as one). `0` ⇒ free holder slot.
-    ///
-    /// A task names all of them through one `Cap<Shm>`, and the typed release
-    /// revokes that capability, so it gives every one of them back at once
-    /// ([`memobj_release_holder_ref`]); only a [`pinned`](Self::pinned) reference
-    /// waits for the task's exit.
+    /// References this holder has. `0` is a free slot. One `Cap<Shm>` names them
+    /// all, so the typed release returns every one; only [`pinned`](Self::pinned) waits for exit.
     pub refs: u32,
-    /// User virtual base address this task mapped the region at (`SYS_MO_MAP`,
-    /// or a file `mmap`), or `0` if it has no live mapping.
-    ///
-    /// **WHY the VA is recorded:** the pages must never go back to the PMM
-    /// while a user page table still points at them. Keeping the VA is what
-    /// lets the release path tear the mapping down *before* the refcount can
-    /// reach zero — see [`memobj_take_mapping`].
+    /// User VA of this holder's mapping, or 0. Recorded so release unmaps before
+    /// the last reference can free the frames ([`memobj_take_mapping`]).
     pub map_va: usize,
-    /// Number of pages mapped at `map_va` (0 when `map_va == 0`).
+    /// Pages mapped at `map_va` (0 when `map_va == 0`).
     pub map_pages: usize,
     /// The object's page that `map_va` is: a window of a file maps from the
     /// page its mapping starts at, a named object from page 0.
     pub map_off: usize,
-    /// This task may have PTEs into the region that `map_va` does not name:
-    /// a `SYS_MO_MAP` lost its holder's references (a revoke, a MOVE) while
-    /// its leaves were being installed, so no address names them. Set by
-    /// [`memobj_pin_ref`]. While set, the typed release keeps one reference, so no
-    /// frame returns to the PMM under those PTEs; the task's exit
-    /// (`memobj_release_all`) gives it back, when its address space is gone.
+    /// PTEs exist that `map_va` does not name (a map lost its references mid-install).
+    /// The typed release keeps one reference until exit, when the space is gone.
     pub pinned: bool,
-    /// The address space `map_va` lives in (the process's, at map time). Set
-    /// while `map_va != 0`: exec and exit clear the record before the space
-    /// ends ([`memobj_exec`], [`memobj_release_all`]), so a MOVE or a protect
-    /// that finds it under the table lock finds a live root. A take that has
-    /// dropped the lock asks the reference whether the space is still there
-    /// before it shoots its page down ([`memobj_swap_take`]).
+    /// Address space of `map_va`, live while the record is set: exec and exit clear
+    /// it before the space ends. A take that dropped the lock checks the reference
+    /// before shooting down ([`memobj_swap_take`]).
     pub map_space: Option<SpaceRef>,
     /// The mapping at `map_va` is writable now.
     pub map_write: bool,
-    /// The most the mapping may be made writable again: the access the
-    /// capability allowed when the map was made (`WRITE` on a writable
-    /// object). [`memobj_protect_mapping`] never goes past it.
+    /// The most [`memobj_protect_mapping`] may restore: the access the capability
+    /// allowed when the map was made.
     pub map_max_write: bool,
-    /// The ends of a POSIX pipe this task holds on the region
-    /// ([`PIPE_END_READ`], [`PIPE_END_WRITE`]; see the pipe section below).
-    /// Meaningful only when the region is a pipe; kept here, in the kernel,
-    /// and not in the region, so no kill can separate a task's record of an
-    /// end from the count it stands for.
+    /// Pipe ends this holder has ([`PIPE_END_READ`], [`PIPE_END_WRITE`]). Kept on
+    /// the holder, not the region, so a kill cannot split the record from the count.
     pub ends: u8,
-    /// This holder's leaves are being installed or removed with the table
-    /// unlocked ([`memobj_map_begin_ref`], [`memobj_unmap_begin_ref`]), so the
-    /// record does not name them: it counts as a mapping for everything that
-    /// decides by the recorded mappings.
+    /// Leaves are being installed or removed with the table unlocked, so the
+    /// record does not name them. Counts as a mapping for decisions that use the records.
     pub building: bool,
-    /// The leaves being installed or removed are writable.
+    /// The leaves in flight are writable.
     pub build_write: bool,
 }
 
@@ -457,43 +217,37 @@ impl MemHolder {
         Self { key: 0, refs: 0, map_va: 0, map_pages: 0, map_off: 0, pinned: false, map_space: None, map_write: false, map_max_write: false, ends: 0, building: false, build_write: false }
     }
 
-    /// Are leaves of this holder in flight, which the record does not name?
+    /// Leaves in flight, which the record does not name.
     /// Canary `memobj-map-unrecorded-canary`: only the record counts.
     #[inline]
     fn leaves_in_flight(&self) -> bool {
         self.refs > 0 && self.building && !cfg!(feature = "memobj-map-unrecorded-canary")
     }
 
-    /// Can a mapping, recorded or in flight, reach this holder's frames?
     #[inline]
     fn reaches_frames(&self) -> bool {
         self.is_mapped() || self.leaves_in_flight()
     }
 
-    /// Frames reached without a record: a failed map's leaves ([`Self::pinned`]),
-    /// the kernel's own use of the frames by address (a registered ring buffer, a
-    /// guest's RAM, a display). They may be written, and a frame must not leave
-    /// the object under them.
+    /// Frames reached with no record (a pinned map, or the kernel by address).
+    /// They may be written, so a frame must not leave the object under them.
     #[inline]
     fn holds_frames_unrecorded(&self) -> bool {
         self.refs > 0 && (self.pinned || self.key == MEMOBJ_KERNEL_OWNER) && !cfg!(feature = "memobj-map-unrecorded-canary")
     }
 
-    /// May a frame of the object change under this holder?
     #[inline]
     fn fixes_frames(&self) -> bool {
         self.reaches_frames() || self.holds_frames_unrecorded()
     }
 
-    /// May this holder write the frames, as far as a clone can tell?
+    /// Writable, as far as a clone can tell.
     #[inline]
     fn may_write_frames(&self) -> bool {
         (self.is_mapped() && self.map_write) || (self.leaves_in_flight() && self.build_write) || self.holds_frames_unrecorded()
     }
 
-    /// The holder is losing its references under a map or unmap in flight: that
-    /// call will find no booking, and until it has removed its leaves one
-    /// reference stays pinned so no frame goes back under them.
+    /// References are going while leaves are in flight: pin one until those leaves are gone.
     #[inline]
     fn strand_leaves_in_flight(&mut self) {
         if self.leaves_in_flight() {
@@ -502,25 +256,22 @@ impl MemHolder {
         }
     }
 
-    /// The page-table root of the recorded mapping, 0 for none.
     #[inline]
     fn root(&self) -> usize {
         self.map_space.map_or(0, SpaceRef::root)
     }
 
-    /// Does this holder have a mapping recorded: a live reference and a VA?
     #[inline]
     fn is_mapped(&self) -> bool {
         self.refs > 0 && self.map_va != 0
     }
 
-    /// Does the recorded mapping map page `idx` of the object?
     #[inline]
     fn maps_page(&self, idx: usize) -> bool {
         self.is_mapped() && idx >= self.map_off && idx - self.map_off < self.map_pages
     }
 
-    /// Forget the recorded mapping; the references stay.
+    /// Drop the recorded mapping. The references stay.
     #[inline]
     fn clear_mapping(&mut self) {
         self.map_va = 0;
@@ -532,49 +283,30 @@ impl MemHolder {
     }
 }
 
-/// A shared memory region.
 pub struct MemObj {
-    /// One slot word per page ([`crate::slot`]): `Frame` while the page is
-    /// resident, `Empty` otherwise.
+    /// One slot word per page ([`crate::slot`]): a frame while resident, empty otherwise.
     slots: [u64; MAX_MEMOBJ_PAGES],
-    /// Number of pages allocated.
     pub page_count: usize,
-    /// Task that created this region. Read by [`memobj_owner`]; the untyped
-    /// `SYS_IPC_MAP` gated on it until generation-stamped handles retired that call.
+    /// Creating task's Domain. Read by [`memobj_owner`].
     pub owner_key: u32,
-    /// Permissions.
     pub perms: MemPerms,
-    /// Whether this slot is active.
     pub active: bool,
-    /// Generation of the region in this slot: stamped by
-    /// `memobj_create`, 0 while the slot is free.
-    ///
-    /// A `Cap<Shm>` stores `(slot, generation)` and resolves only while both
-    /// match, so a capability to a freed region never reaches the next region
-    /// created at its index, in any task's table. Cleared with the slot, which
-    /// `MemObj::empty()` does at the last reference and at the OOM rollback
-    /// — never at a holder's decrement, which leaves the region live for its
-    /// other holders.
+    /// Stamped at create, 0 while free. A `Cap<Shm>` resolves only while both
+    /// halves match, so a freed slot never reaches the next region at that index.
+    /// Cleared with the slot (last reference, or OOM rollback), not on a holder's decrement.
     pub generation: u32,
-    /// Per-task reference accounting. See [`MemHolder`].
     pub holders: [MemHolder; MAX_MEMOBJ_HOLDERS],
-    /// What the object is made of.
     pub kind: MemKind,
     /// `ATTR_*` bits.
     pub attrs: u8,
     /// Contig: a device may be given this memory.
     pub device_visible: bool,
-    /// The Domain the frames are charged to (`azos_sched::domain` key), 0 for
-    /// none: a kernel-owned object, covered by the kernel reserve.
-    /// It is now the holder's Domain and no longer the creating task's
-    /// budget: the last reference gives the charge back to this Domain from
-    /// whichever task drops it, and a MOVE of the owning reference changes it.
+    /// Domain the frames are charged to, 0 for a kernel-owned object (the kernel
+    /// reserve). The last reference returns them here; a MOVE of the owner changes it.
     pub charge_key: u32,
-    /// KMEM-CHARGE: the Domain the region's metadata ([`MEMOBJ_KMEM_BYTES`]) is
-    /// charged to, `0` for none. The creator's, for the object's whole life: a
-    /// MOVE changes `charge_key` and not this, so the charge is taken and
-    /// given back outside the table lock (a refusal writes a decision record,
-    /// which may flush to the medium).
+    /// Domain the metadata ([`MEMOBJ_KMEM_BYTES`]) is charged to, for the object's
+    /// whole life. A MOVE changes `charge_key` and not this, so the charge moves
+    /// outside the table lock (a refusal writes a decision record).
     pub meta_key: u32,
     /// Pages whose frame another object shares (a COW clone): bit `i` is page
     /// `i`. Cleared per page by [`memobj_cow_break`]; a mapping for write
@@ -585,28 +317,23 @@ pub struct MemObj {
     ident: u32,
     /// Paged only: the file and the cache's state of its pages.
     paged: Option<PagedState>,
-    /// [`ATTR_VOLATILE`] objects only: whether reclaim may take the frames now
-    /// (module doc, "Volatile objects").
+    /// [`ATTR_VOLATILE`] only: whether reclaim may take the frames. `Held` otherwise.
     purge: PurgeState,
-    /// Bit `i`: page `i` is in the compressed pool or on swap, with no frame
-    /// (module doc, "Swappable objects"). Always 0 without [`ATTR_SWAPPABLE`].
+    /// Bit `i`: page `i` is in the pool or on swap, with no frame. Always 0 without [`ATTR_SWAPPABLE`].
     out: u64,
     /// Bit `i`: the reclaimer is storing page `i` (its frame is the
     /// reclaimer's, the slot is empty and `out` is clear) or a fault is
     /// restoring it (`out` is set). One mover at a time.
     transit: u64,
-    /// Fault installs in flight, per page (a Paged page's, a swappable page's):
-    /// a frame a fault is about to put in a leaf is not taken, and the install
-    /// of one page holds off no other page. Each task has one fault in flight, so
-    /// the count of a page is at most `MAX_TASKS` ([`InstallCount`]).
+    /// Fault installs in flight, per page. A frame about to be installed is not taken,
+    /// and one page's install does not hold off another. At most `MAX_TASKS` ([`InstallCount`]).
     installing: [InstallCount; MAX_MEMOBJ_PAGES],
-    /// A fault was told to wait for a mapping being booked ([`ObjLook::Wait`]):
-    /// the end of a booking wakes the faults only then ([`booking_ended`]).
+    /// A fault was told to wait for a booking ([`ObjLook::Wait`]); only then does
+    /// the end of the booking wake ([`booking_ended`]).
     booking_waited: bool,
 }
 
-/// Where a volatile object stands (module doc, "Volatile objects"). Always
-/// `Held` for an object without [`ATTR_VOLATILE`].
+/// Where a volatile object stands. Always `Held` without [`ATTR_VOLATILE`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PurgeState {
     /// In use: the frames stay.
@@ -617,10 +344,8 @@ pub enum PurgeState {
     Purged,
 }
 
-/// The state of a Paged object that an Anon one has no use for.
 #[derive(Clone, Copy)]
 struct PagedState {
-    /// Where the pages come from and go back to.
     backing: &'static dyn PageBacking,
     /// The file, as its backend names it.
     key: PageKey,
@@ -629,13 +354,12 @@ struct PagedState {
     first: u64,
     /// The file's size in bytes: the cache's reads and write-backs stop here.
     size: u64,
-    /// Pages written since they were last written back: bit `i` is page `i`.
+    /// Bit `i`: page `i` was written since its last write-back.
     dirty: u64,
-    /// Pages being written back now: bit `i` is page `i`. Such a page is not
-    /// dropped and not written by the kernel until its write-back ends.
+    /// Bit `i`: page `i` is being written back. Not dropped or rewritten until that ends.
     flushing: u64,
-    /// File regions over the object, and the callers that hold one for the region
-    /// they are about to make: the file cache closes an object nobody uses.
+    /// File regions over the object, plus callers about to make one. The cache
+    /// closes an object nobody uses.
     users: u32,
     /// The file regions among the users: the first pins the file on its
     /// backing, the last lets it go ([`PageBacking::pin`]).
@@ -643,7 +367,6 @@ struct PagedState {
 }
 
 impl MemObj {
-    /// The frame page `i` is resident in.
     #[inline]
     pub fn frame(&self, i: usize) -> Option<usize> {
         crate::slot::frame_of(self.slots[i])
@@ -659,8 +382,7 @@ impl MemObj {
         self.slots[i] = crate::slot::EMPTY;
     }
 
-    /// Whether each of the first `n` pages is resident; `None` for `n` past
-    /// the table.
+    /// Whether the first `n` pages are all resident. `None` when `n` is past the table.
     fn all_resident(&self, n: usize) -> Option<bool> {
         Some(self.slots.get(..n)?.iter().all(|&w| crate::slot::frame_of(w).is_some()))
     }
@@ -692,97 +414,43 @@ impl MemObj {
     }
 }
 
-/// Kernel memory one region's metadata costs the Domain that holds its
-/// charge.
+/// Bytes of metadata one region charges to its Domain.
 const MEMOBJ_KMEM_BYTES: u64 = core::mem::size_of::<MemObj>() as u64;
 
 const _: () = assert!(MAX_MEMOBJ_PAGES <= 64, "MemObj::cow_shared is one bit per page");
 
-// ---------------------------------------------------------------------------
-// Global state
-// ---------------------------------------------------------------------------
-
-/// Global shm region table.
-///
-/// Protected by a single `SpinLock` covering the whole table (same shape as
-/// `port.rs`'s `PORTS`). Was previously a bare
-/// `static mut` with every accessor (`memobj_create`/`shm_acquire`/
-/// `shm_page_phys`/`memobj_release`/`memobj_info`) touching it under an `unsafe`
-/// block with zero synchronization — reachable concurrently from any hart
-/// via the syscall dispatch table, so e.g. two harts racing `memobj_create`
-/// could both find the same "free" slot and both write into it.
-///
-/// **Plain `lock()`: preemption off, interrupts ON.** No interrupt handler
-/// takes this lock: every accessor runs in task context (syscalls, the exit
-/// hooks, the reclaim task, boot) or in an exception (a page-cache fault),
-/// never from the timer, a device or an IPI handler. It was `lock_irqsave()`
-/// "so that an IRQ-context caller could be added later"; that bought nothing
-/// today and masked interrupts across every table section, the longest of
-/// them 14 us of `-icount` time (a release that freed 64 frames, since moved
-/// out, see [`Reclaim`]) and the futex resolve's table scan. An IRQ-context
-/// caller added later is the case lockdep's interrupt-safety inference
-/// (Kconfig `LOCKDEP_IRQ_INFERENCE`) reports: a class taken in an interrupt
-/// handler and with interrupts on in task context. On x86_64 a CPU waiting
-/// for the lock also takes a TLB shootdown IPI as it arrives (the holder's
-/// unmap shoots the range down with the lock held).
+/// One lock, interrupts left on: nothing in interrupt context takes it (task
+/// context, or a page-cache fault). An IRQ-context caller is what
+/// `LOCKDEP_IRQ_INFERENCE` reports. On x86_64 a waiter also takes the TLB
+/// shootdown IPI the holder's unmap sends with the lock held.
 const EMPTY_MEMOBJ: MemObj = MemObj::empty();
 
-/// The region table plus its per-slot generation sources,
-/// under the same lock. `Deref`/
-/// `DerefMut` to the region array so every existing `regions[i]` /
-/// `regions.iter()` accessor below is unchanged; only `create_core` reads
-/// `next_gen`.
 struct MemObjTable {
     regions: ArrPtr<MemObjArray>,
-    /// Entry `i` is the generation index `i`'s *next* create will stamp.
-    /// Starts at 1 (`0` doubles as the mid-sweep marker), never reset by an
-    /// ordinary release — only by that slot's own targeted wrap sweep. See
-    /// `objref`'s module doc ("Per-slot generations...").
+    /// Generation the next create of index `i` stamps. Starts at 1; `0` is the
+    /// mid-sweep marker. An ordinary release does not reset it.
     next_gen: [u32; MAX_MEMOBJS],
-    /// What [`memobj_resolve_mapped`] answered last for a few processes, so a
-    /// futex call on the same word (or on any private word) does not scan the
-    /// table: see [`ResolveEntry`]. Two answers a way: the last mapping found
-    /// ([`HIT`]) and the last gap ([`GAP`]), so a process that calls futexes
-    /// on a shm word and on its private words in turn keeps both.
+    /// Last answer of [`memobj_resolve_mapped`] per way: a hit and a gap, so a
+    /// process alternating a shm word and a private word does not evict either.
     resolved: [[ResolveEntry; 2]; RESOLVE_WAYS],
-    /// Bumped by every mapping recorded ([`memobj_note_mapping_ref`]): the only
-    /// event that can put a mapping where none was (`note_mapping_locked` is
-    /// the only writer of a nonzero `MemHolder::map_va`; every other holder is
-    /// built from `MemHolder::empty()`). A "no mapping here" entry of
-    /// `resolved` is good only while this has not moved.
+    /// Bumped when a mapping is recorded, the only event that fills a gap.
+    /// A "no mapping" entry is good only while this has not moved.
     map_epoch: u64,
 }
 
-/// The ways of [`MemObjTable::resolved`]: a process's way is
-/// `tid % RESOLVE_WAYS`, so a few processes calling futexes at once keep
-/// theirs; one more only costs the next caller of its way one scan.
-/// Kconfig `MEMOBJ_RESOLVE_WAYS`.
+/// Ways of [`MemObjTable::resolved`]: `tid % RESOLVE_WAYS`.
 const RESOLVE_WAYS: usize = azos_limits::MEMOBJ_RESOLVE_WAYS;
 
-/// A way's entry for an answer that names a mapping, and the one for a gap.
-/// Front memobj-multihart: with ONE answer a process, a shm word's lookup
-/// evicted the private words' gap and the next private word's lookup evicted
-/// the shm word's mapping, so a process alternating the two (a shm ring and
-/// its own mutexes) scanned the whole table under the lock on every call:
-/// about 3,200 instructions a futex wake on riscv64 against 789, and the
-/// lock the other harts' futex calls collided on. Canary
-/// `memobj-resolve-one-answer-canary`: both answers share entry [`HIT`].
+/// Hit slot and gap slot of one way. One shared slot lets each answer evict the other.
+/// Canary `memobj-resolve-one-answer-canary`: both answers share entry [`HIT`].
 const HIT: usize = 0;
 const GAP: usize = if cfg!(feature = "memobj-resolve-one-answer-canary") { HIT } else { 1 };
 
-/// One remembered answer of [`memobj_resolve_mapped`] for process `tid` and
-/// the user addresses `[lo, hi)`.
-///
-/// * `hit: Some((region, holder))`: the mapping holder `holder` of region
-///   index `region` records at `lo`. Checked against that holder on every use
-///   (live, still `tid`'s, still at `lo`; span and frame read again), so a
-///   mapping released, moved or revoked by any path stops answering at once
-///   without that path knowing about this cache.
-/// * `hit: None`: no mapping `tid` has recorded meets `[lo, hi)`: the gap
-///   around the address that was asked. Good while
-///   [`MemObjTable::map_epoch`] equals `epoch`, since only a new mapping can
-///   fill a gap. The gap is cut at every mapping range `tid` has recorded in
-///   any slot, live or not, so it is never wider than what the scan would see.
+/// One remembered answer of [`memobj_resolve_mapped`] for `[lo, hi)`.
+/// `hit: Some((region, holder))` is rechecked against that holder on every use,
+/// so a release, move or revoke stops answering without knowing about this cache.
+/// `hit: None` is the gap, good only while [`MemObjTable::map_epoch`] equals `epoch`,
+/// and cut at every mapping `tid` has recorded so it is never wider than a scan.
 #[derive(Clone, Copy)]
 struct ResolveEntry {
     /// The holder's Domain (0: an empty entry; no Domain has key 0).
@@ -816,11 +484,8 @@ impl core::ops::DerefMut for MemObjTable {
 
 type MemObjArray = [MemObj; MAX_MEMOBJS];
 
-/// The object headers are made on first use, outside the lock, from a cache
-/// whose pages are never returned (a stale object pointer can only meet
-/// another header). The kernel makes them at boot ([`provision`]) and halts
-/// when the memory is not there, so every `0..MAX_MEMOBJS` loop indexes a
-/// table that exists.
+/// Headers, made once outside the lock from a cache whose pages are never returned
+/// (a stale pointer can only meet another header). Built at boot ([`provision`]).
 static MEMOBJ_ARRAY: OnceObj<MemObjArray> = OnceObj::new();
 
 #[cfg(target_os = "none")]
@@ -889,9 +554,8 @@ static MEMOBJS: MemObjCell = MemObjCell(SpinLock::new(MemObjTable {
     map_epoch: 0,
 }));
 
-/// Make the object headers now: the kernel calls it at boot and stops the
-/// boot when the memory is not there. With `MM_PRELOAD_CACHES` the cache is
-/// then sealed.
+/// Make the headers now. Boot stops when the memory is not there.
+/// With `MM_PRELOAD_CACHES` the cache is then sealed.
 pub fn provision() -> bool {
     if MEMOBJ_ARRAY.get_with(memobj_source, memobj_init).is_null() { return false; }
     #[cfg(target_os = "none")]
@@ -899,29 +563,21 @@ pub fn provision() -> bool {
     true
 }
 
-/// The object headers' cache is filled and sealed.
+/// The headers' cache is filled and sealed.
 #[cfg(target_os = "none")]
 pub fn array_sealed() -> bool { MEMOBJ_CACHE.is_sealed() }
 
-// ---------------------------------------------------------------------------
-// The scheduler and the capability table, above this crate
-// ---------------------------------------------------------------------------
-
-/// What the object table needs of the layers above `mm`: the Domain a task
-/// charges, the charge itself, the process of a task, the futex wake, and the
-/// sweep that ends the capabilities of a slot whose generation wrapped.
-/// Installed once at boot by `azos_ipc` ([`set_host`]).
+/// What the table needs from above `mm`: Domains, charge, the futex wake, and
+/// the sweep of a slot whose generation wrapped. Installed once at boot ([`set_host`]).
 pub trait Host: Sync {
     /// The Domain `tid` charges, `None` for a TID that names no live task.
     fn domain_of(&self, tid: u32) -> Option<u32>;
     /// Does the Domain of `tid` have a member besides it? Its references go with
     /// the last one.
     fn domain_shared(&self, tid: u32) -> bool;
-    /// The page-table root of `tid`'s address space, 0 for a task with none or a
-    /// TID that names no task: the space a mapping `tid` makes or names lives in.
+    /// Page-table root of `tid`'s address space, 0 for none.
     fn space_root(&self, tid: u32) -> usize;
-    /// Does `tid`'s exit end its address space: it is its process's last
-    /// thread, not a thread whose group lives on?
+    /// `tid`'s exit ends its address space (last thread of the process).
     fn exit_ends_space(&self, tid: u32) -> bool;
     /// Frames of the Domain `key`: all or nothing.
     fn charge(&self, key: u32, pages: u32) -> bool;
@@ -936,24 +592,21 @@ pub trait Host: Sync {
     fn wake_shared(&self, obj: u32, offset: u32);
     /// Revoke the capabilities that name table slot `slot`: its generation wrapped.
     fn sweep_slot(&self, slot: u32);
-    /// Frames of the Domain `key`, for a page restored: never refused, the page is
-    /// already in memory.
+    /// Charge a restored page. Never refused: the page is already in memory.
     fn charge_restore(&self, key: u32);
-    /// A live task of the Domain `key` whose memory reclaim leaves alone (its
-    /// Domain is on a `mem = "locked"` row, or it is real-time): its TID. Asked
-    /// of the Domain that holds the references, so a pin does not end with the
-    /// thread that took them.
+    /// A live task of Domain `key` that reclaim leaves alone (`mem = "locked"`, or
+    /// real-time). Asked of the holder, so a pin outlives the thread that took it.
     fn pins_memory(&self, key: u32) -> Option<u32>;
 }
 
-/// A thin pointer to the [`Host`], which the hook cell can hold.
+/// A thin pointer to the [`Host`], so the hook cell can hold it.
 pub struct HostBox(pub &'static dyn Host);
 
 azos_common::ro_hook! {
     static HOST: &'static HostBox;
 }
 
-/// Install the [`Host`]. Boot, once, before the first object is made.
+/// Install the [`Host`]. Boot, once, before the first object.
 pub fn set_host(h: &'static HostBox) {
     HOST.set(h);
 }
@@ -962,31 +615,21 @@ fn host() -> &'static dyn Host {
     HOST.get().expect("memobj: no host installed").0
 }
 
-// ---------------------------------------------------------------------------
-// Page-table hooks (boot-registered)
-// ---------------------------------------------------------------------------
-
-/// Remove `pages` pages at `va` from the user page table rooted at `root` and
-/// shoot the range down on every hart that may hold it. Frees no frame.
-/// Called with the MemObj table lock held (a MOVE, a revoke, a shrink; never
-/// from an interrupt), so it must not block and must take no lock that is held
-/// while it is being taken. The kernel registers
-/// `vmm::unmap_user_range_and_free(root, va, end, va, end)` (the skip range is
-/// the whole range, so nothing is freed and `page_decref` is never reached).
+/// Unmap `pages` at `va` in the table at `root` and shoot them down. Frees no frame.
+/// Called under the table lock, so it must not block or take a lock held across it.
+/// The kernel passes the whole range as the skip range, so `page_decref` is never reached.
 pub type UnmapHook = fn(root: usize, va: usize, pages: usize);
 
 azos_common::ro_hook! {
     static UNMAP_HOOK: UnmapHook;
 }
 
-/// Register the [`UnmapHook`]. Boot, once. Without it a revoke records the
-/// window but removes no PTE (the host suite's default).
+/// Register the [`UnmapHook`]. Without it a revoke records the window and removes no PTE.
 pub fn set_unmap_hook(f: UnmapHook) {
     UNMAP_HOOK.set(f);
 }
 
-/// Forget the registered page-table hooks: host-test hygiene, they are
-/// process-wide.
+/// Forget the page-table hooks. Host tests; they are process-wide.
 #[cfg(not(target_os = "none"))]
 pub fn __clear_hooks_for_tests() {
     UNMAP_HOOK.clear_for_tests();
@@ -1001,30 +644,23 @@ pub(crate) fn unmap_range(root: usize, va: usize, pages: usize) {
     }
 }
 
-/// What the take's clear of one leaf did ([`LeafClearHook`]).
+/// What clearing one leaf did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LeafClear {
     /// No leaf at the address: nothing to shoot down.
     Absent,
-    /// The leaf went; `pages` pages from `va` are to be shot down after the
-    /// table drops (a contiguous run the leaf was a member of is split in
-    /// place, and named whole).
+    /// The leaf went. Shoot `pages` from `va` after the table drops: a split run is named whole.
     Cleared { va: usize, pages: usize },
-    /// A translation is there that the clear may not touch (a block, a kernel
-    /// table, a copy of a kernel translation): the frame must not leave.
+    /// A translation the clear may not touch. The frame must not leave.
     Refused,
 }
 
-/// The take's unmap in two halves ([`memobj_swap_take`]). The clear removes the
-/// user leaf at `va` of the table rooted at `root`, frees no frame and shoots
-/// nothing down; it runs with the table lock held, under the rules of
-/// [`UnmapHook`]. The kernel registers `vmm::clear_user_leaf_unflushed`.
+/// Clear the user leaf at `va`. Frees nothing and shoots nothing down.
+/// Runs under the table lock, under [`UnmapHook`]'s rules.
 pub type LeafClearHook = fn(root: usize, va: usize) -> LeafClear;
 
-/// The second half: shoot `pages` pages at `va` of the table rooted at `root`
-/// down on every hart that may hold them and wait out the open user-copy
-/// sections. Runs with no lock held. The kernel registers
-/// `vmm::shootdown_user_range`.
+/// Shoot `pages` at `va` down on every hart that may hold them, and wait out
+/// open user-copy sections. No lock held.
 pub type ShootdownHook = fn(root: usize, va: usize, pages: usize);
 
 azos_common::ro_hook! {
@@ -1035,26 +671,21 @@ azos_common::ro_hook! {
     static SHOOTDOWN_HOOK: ShootdownHook;
 }
 
-/// Register the take's [`LeafClearHook`] and [`ShootdownHook`]. Boot, once.
-/// Without them a take removes no PTE (the host suite's default).
+/// Register the take's clear and shootdown. Without them a take removes no PTE.
 pub fn set_take_hooks(clear: LeafClearHook, shoot: ShootdownHook) {
     LEAF_CLEAR_HOOK.set(clear);
     SHOOTDOWN_HOOK.set(shoot);
 }
 
-/// Set (`write == false`) or give back (`write == true`) the write permission
-/// of the user leaves in `pages` pages at `va` of the page table rooted at
-/// `root`, then shoot the range down on every hart that may hold it. Returns
-/// how many leaves changed. Called under the same rules as [`UnmapHook`]. The kernel registers
-/// `vmm::set_user_range_write` plus the shootdown.
+/// Set (`write == false`) or restore (`write == true`) write permission, then
+/// shoot the range down. Returns how many leaves changed. Same rules as [`UnmapHook`].
 pub type ProtectHook = fn(root: usize, va: usize, pages: usize, write: bool) -> usize;
 
 azos_common::ro_hook! {
     static PROTECT_HOOK: ProtectHook;
 }
 
-/// Register the [`ProtectHook`]. Boot, once. Without it a protect records
-/// the change but changes no PTE (the host suite's default).
+/// Register the [`ProtectHook`]. Without it a protect records the change and changes no PTE.
 pub fn set_protect_hook(f: ProtectHook) {
     PROTECT_HOOK.set(f);
 }
@@ -1062,67 +693,43 @@ pub fn set_protect_hook(f: ProtectHook) {
 pub(crate) fn protect_range(root: usize, va: usize, pages: usize, write: bool) -> usize {
     match PROTECT_HOOK.get() {
         Some(f) => f(root, va, pages, write),
-        // No PTE to change: report the whole range, so the record (and a
-        // host test of it) is exercised as the kernel's would be.
+        // No hook: report the whole range so the record still moves.
         None => pages,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
-/// Most MemObjs ONE Domain may own at once.
-///
-/// **The obligation the minting rule creates.** The capability design states it
-/// plainly: a task may be handed a capability over an object it just created,
-/// and *minting without a per-task quota is exhaustion*. `MAX_MEMOBJS` bounds
-/// the pool for the WHOLE MACHINE, so before this a single ring-3 program
-/// calling `memobj_create` in a loop took every slot and denied shared-memory regions to
-/// everyone — the kernel's own users included.
-///
-/// Half the pool, mirroring `MAX_SOCKETS_PER_TASK` and `FDS_PER_TASK`:
-/// enough for a program doing ordinary work, never enough for one task to lock
-/// the machine out.
+/// Most objects one Domain may own. Half the machine pool, so one task cannot take every slot.
 pub const MAX_MEMOBJS_PER_DOMAIN: usize = MAX_MEMOBJS / 2;
 
-/// MemObjs of the example guest's RAM (Kconfig `HV_EXAMPLE_GUEST_MEM_MIB`),
-/// all made and mapped by the monitor, one per `MAX_MEMOBJ_PAGES` pages (a
-/// task maps as many as it may own, one mapping record each).
+/// Objects of the example guest's RAM: one per [`MAX_MEMOBJ_PAGES`], all the monitor's.
 const EXAMPLE_GUEST_RAM_OBJS: usize =
     (azos_limits::HV_EXAMPLE_GUEST_MEM_MIB as usize * 1024 * 1024).div_ceil(MAX_MEMOBJ_PAGES * azos_arch::PAGE_SIZE);
-// The build refuses an example guest the monitor could not map whole: below
-// its quota (the monitor owns its trap page and NIC ring too).
+// Below the monitor's quota: it also owns its trap page and NIC ring.
 const _: () = assert!(
     !azos_limits::HV_EXAMPLE_GUEST || EXAMPLE_GUEST_RAM_OBJS < MAX_MEMOBJS_PER_DOMAIN,
     "HV_EXAMPLE_GUEST_MEM_MIB needs more MemObjs than VMMD.ELF may own: raise MAX_MEMOBJS"
 );
-/// Mapping records the monitor needs besides the RAM objects: its trap page,
-/// the NIC ring and the console ring, 8 of its own (anonymous and file), the
-/// vDSO page and the notify page.
+/// Mapping records besides the RAM objects: trap, NIC, console, 8 of its own, vDSO, notify.
 const VMMD_OTHER_RECORDS: usize = 3 + 8 + 2;
 const _: () = assert!(
     !azos_limits::HV_EXAMPLE_GUEST || EXAMPLE_GUEST_RAM_OBJS + VMMD_OTHER_RECORDS <= azos_limits::MM_REGIONS_PER_SPACE as usize,
     "HV_EXAMPLE_GUEST_MEM_MIB needs more mapping records than VMMD.ELF's address space has: raise MM_REGIONS_PER_SPACE"
 );
 
-/// An Anon object of `perms`, `page_count` pages; its index, or `None`.
+/// An Anon object; its index, or `None`.
 pub fn memobj_create(owner_task: u32, page_count: usize, perms: MemPerms) -> Option<u32> {
     memobj_create_ref(owner_task, page_count, perms).map(|r| LAYOUT.idx(r))
 }
 
-/// [`memobj_create`], answering the packed `(index, generation)` reference of the
-/// new region: the value a `Cap<Shm>` stores (see `objref`).
+/// [`memobj_create`], answering the packed reference a `Cap<Shm>` stores.
 pub fn memobj_create_ref(owner_task: u32, page_count: usize, perms: MemPerms) -> Option<u32> {
     memobj_create_spec(owner_task, page_count, &MemSpec::anon(perms)).ok()
 }
 
-/// Create the object `spec` describes for the Domain of `owner_task`, charging its frames to
-/// the owner's Domain. Anon and Contig only. `BadArg` for a Paged spec (kernel-only, [`memobj_create_paged`]), an unknown attribute,
-/// [`ATTR_VOLATILE`] on anything but an Anon object (a Contig run may be
-/// handed to a device), or a page count of 0 or over [`MAX_MEMOBJ_PAGES`];
-/// `NoMem` for a full table, a quota, a budget or an allocator that cannot
-/// give the frames.
+/// Create `spec` for `owner_task`'s Domain and charge the frames there. Anon and
+/// Contig only. `BadArg` for Paged (see [`memobj_create_paged`]), an unknown attribute,
+/// [`ATTR_VOLATILE`] on anything but Anon, or a page count of 0 or past [`MAX_MEMOBJ_PAGES`].
+/// `NoMem` for a full table, a quota, a budget or the allocator.
 pub fn memobj_create_spec(owner_task: u32, page_count: usize, spec: &MemSpec) -> Result<u32, MemObjError> {
     if !matches!(spec.kind, MemKind::Anon | MemKind::Contig) {
         return Err(MemObjError::BadArg);
@@ -1130,13 +737,10 @@ pub fn memobj_create_spec(owner_task: u32, page_count: usize, spec: &MemSpec) ->
     create_core(owner_task, page_count, spec)
 }
 
-/// The key a task's references and objects are booked under: its Domain's.
-/// The kernel's owner is its own key. A TID that names no live task has none,
-/// and every call made for it is refused: a TID is no Domain key, and one
-/// that outlived its task could equal a live Domain's.
+/// Key a task's references are booked under: its Domain. The kernel owner is its
+/// own key. A TID with no live task has none — a dead TID can equal a live Domain's.
 fn holder_key(tid: u32) -> Option<u32> {
-    // Canary `memobj-holder-per-thread-canary`: a thread is its own holder, as
-    // when holders were keyed by TID.
+    // Canary `memobj-holder-per-thread-canary`: a thread is its own holder.
     if tid == MEMOBJ_KERNEL_OWNER || cfg!(feature = "memobj-holder-per-thread-canary") {
         return Some(tid);
     }
@@ -1144,12 +748,9 @@ fn holder_key(tid: u32) -> Option<u32> {
     host().domain_of(tid).filter(|&k| k != 0).or(cfg!(feature = "memobj-holder-tid-fallback-canary").then_some(tid))
 }
 
-/// Whose mapping record a call names: the Domain that holds the references
-/// and the address space the caller runs in. A Domain may span several spaces
-/// (a live-update swap's old server and its successor), and each record is
-/// one space's: a call finds only the record in its own, so one process's
-/// unmap, futex or protect never takes or reads another's. `root` 0, a task
-/// with no space of its own, finds the Domain's record wherever it is.
+/// The Domain that holds the references, and the caller's address space.
+/// One record per space, so one process never takes another's. `root` 0 matches
+/// the Domain's record wherever it is.
 #[derive(Clone, Copy)]
 struct Mapper {
     key: u32,
@@ -1159,21 +760,18 @@ struct Mapper {
 impl Mapper {
     fn of(tid: u32) -> Option<Self> {
         let key = holder_key(tid)?;
-        // Canary `memobj-mapping-by-domain-canary`: the space is not asked, and
-        // any record of the Domain is the caller's.
+        // Canary `memobj-mapping-by-domain-canary`: the space is not asked.
         let root = if cfg!(feature = "memobj-mapping-by-domain-canary") { 0 } else { host().space_root(tid) };
         Some(Self { key, root })
     }
 
-    /// Does `h` record a mapping of this Domain in this space?
     #[inline]
     fn maps(self, h: &MemHolder) -> bool {
         h.refs > 0 && h.key == self.key && h.map_va != 0 && (self.root == 0 || h.root() == self.root)
     }
 }
 
-/// The Domain `tid` charges: its task's, `0` for none (a kernel owner, a TID
-/// that names no live task).
+/// Domain `tid` charges. `0` for the kernel owner or a TID with no live task.
 fn charge_key_of(tid: u32) -> u32 {
     if tid == MEMOBJ_KERNEL_OWNER {
         return 0;
@@ -1181,10 +779,8 @@ fn charge_key_of(tid: u32) -> u32 {
     host().domain_of(tid).unwrap_or(0)
 }
 
-/// Charge a new region to the Domain `key` names: its `pages` frames (the frame
-/// budget) and its metadata (the kernel-memory ledger). All or nothing. Before
-/// the table's lock is taken, so a refusal's decision record is written with no
-/// lock held. `key == 0` (a kernel owner) is charged nothing.
+/// Charge `pages` frames and the metadata, all or nothing, before the table lock
+/// (a refusal writes a decision record). `key == 0` is charged nothing.
 fn charge_region(key: u32, pages: usize) -> bool {
     if key == 0 {
         return true;
@@ -1199,7 +795,7 @@ fn charge_region(key: u32, pages: usize) -> bool {
     true
 }
 
-/// Give back what [`charge_region`] took, for a region that was never published.
+/// Return what [`charge_region`] took for a region that was never published.
 fn uncharge_region(key: u32, pages: usize) {
     if key != 0 {
         host().discharge(key, pages as u32);
@@ -1207,29 +803,11 @@ fn uncharge_region(key: u32, pages: usize) {
     }
 }
 
-/// The create body. Returns the new region's packed `(index, generation)`
-/// reference.
-///
-/// **Per-slot generation, swept only at its own index.**
-/// Each slot's generation is its own
-/// (`MemObjTable::next_gen`); when slot `i`'s reaches `LAYOUT.gen_max()`, this
-/// marks it mid-sweep (`next_gen[i] = 0`, which the free-slot scan already
-/// treats as unavailable), releases the table lock, runs
-/// `objref::sweep_index(ty::SHM, i)` — which revokes only the stale
-/// `Cap<Shm>`s left over at index `i`, nothing live — resets `next_gen[i]` to
-/// `1`, and retries. At most two passes: the second always finds `Gen(1)`.
-/// Must not be called with a cap-table lock held.
-///
-/// **Pages are allocated before the table lock is taken, and zeroed once.**
-/// `pmm::alloc_page` hands back a zeroed page; that is the only zero, and it
-/// is what keeps a new region from showing a previous owner's bytes. This
-/// used to allocate inside `MEMOBJS.lock_irqsave()` and then `write_bytes`
-/// every page a second time: up to 64 pages x two 4 KiB zeroes (~1,560
-/// instructions each, scalar) with interrupts off on this hart. Now the
-/// interrupts-off window holds no zeroing at all. The price is ordering: a
-/// cheap quota/free-slot check runs under the lock first, so an ordinary
-/// refusal costs no allocation; the authoritative check is repeated when the
-/// slot is claimed, and a refusal there gives every page back.
+/// New packed reference. At `LAYOUT.gen_max()` the slot is marked mid-sweep
+/// (`next_gen[i] = 0`), the lock drops, only that index's stale caps are revoked,
+/// and the generation restarts at 1 (at most two passes). Do not hold a cap-table
+/// lock. Frames are zeroed once, before the lock, so a new region cannot show a
+/// previous owner's bytes. The claim repeats the room check and returns every page on refusal.
 fn create_core(
     owner_task: u32,
     page_count: usize,
@@ -1239,11 +817,9 @@ fn create_core(
     if page_count == 0 || page_count > MAX_MEMOBJ_PAGES {
         return Err(MemObjError::BadArg);
     }
-    // Unknown attributes are refused whatever the kind; only Anon memory is
-    // purgeable (a Contig run may be given to a device, which writes it
-    // behind the purger's back).
-    // Swapping and purging are two answers to the same pressure, and a
-    // Contig run is handed to devices: a kind takes one of them or none.
+    // Unknown attributes are refused. Only Anon is purgeable: a Contig run may be
+    // handed to a device, which writes it behind the purger. Swapping and purging
+    // are alternative answers, so a kind takes one or none.
     // Canary `swappable-volatile-canary`: both on one object are accepted.
     if spec.attrs & !ATTRS_KNOWN != 0
         || (spec.attrs & ATTR_VOLATILE != 0 && spec.kind != MemKind::Anon)
@@ -1258,8 +834,6 @@ fn create_core(
 
     let page = azos_arch::PAGE_SIZE;
     let mut pages = [0usize; MAX_MEMOBJ_PAGES];
-    // The owner's Domain: the frames count against it,
-    // charged before one is taken.
     let key = charge_key_of(owner_task);
     if !charge_region(key, page_count) {
         return Err(MemObjError::NoMem);
@@ -1283,7 +857,6 @@ fn create_core(
                 match crate::pmm::alloc_page() {
                     Ok(frame) => pages[i] = frame.as_usize(),
                     Err(_) => {
-                        // OOM: give back what this call already took.
                         free_frames(&pages[..i]);
                         uncharge();
                         return Err(MemObjError::NoMem);
@@ -1291,7 +864,7 @@ fn create_core(
                 }
             }
         }
-        // Not built from a spec: [`memobj_create_paged`] is its constructor.
+        // [`memobj_create_paged`] is the constructor.
         MemKind::Paged => {
             uncharge();
             return Err(MemObjError::BadArg);
@@ -1300,49 +873,34 @@ fn create_core(
 
     let r = claim_slot(owner_key, &pages[..page_count], spec, key);
     if r.is_none() {
-        // Refused at claim time (quota or table filled since the pre-check):
-        // the pages were never published, so they go straight back.
+        // Claim refused after the pre-check: the pages were never published.
         free_frames(&pages[..page_count]);
         uncharge();
     }
     r.ok_or(MemObjError::NoMem)
 }
 
-/// The owner a kernel-created region is booked to: no task has this TID, so
-/// no task's exit (`memobj_release_all`) and no task's quota ever touches it.
+/// Owner of a kernel-created region. No task has this TID, so no exit or quota touches it.
 pub const MEMOBJ_KERNEL_OWNER: u32 = u32::MAX;
 
-/// An object the KERNEL owns, for a kernel producer that writes it through the
-/// direct map as one span (the tracer, the introspection regions). `spec` must be Contig: the frames are one physically contiguous
-/// run. Answers the packed reference and the physical address of the first
-/// byte.
-///
-/// Booked to [`MEMOBJ_KERNEL_OWNER`] with that owner's one reference, never
-/// charged to a Domain (the kernel reserve covers it), never released: a
-/// consumer's capability and mapping come and go, the kernel's reference
-/// keeps the frames. Frames are zeroed (`alloc_contiguous`) and, should the
-/// object ever be freed, go back one `free_page` each, which is how
-/// `alloc_contiguous` frames are released.
+/// A kernel-owned Contig object, one contiguous run, written through the direct map.
+/// Answers the packed reference and the physical address of the first byte.
+/// Booked to [`MEMOBJ_KERNEL_OWNER`], never charged, never released: the kernel's
+/// reference keeps the frames. Freed one `free_page` each, which is how `alloc_contiguous` frames return.
 pub fn memobj_create_kernel(page_count: usize, spec: &MemSpec) -> Option<(u32, usize)> {
     if spec.kind != MemKind::Contig {
         return None;
     }
     let r = create_core(MEMOBJ_KERNEL_OWNER, page_count, spec).ok()?;
-    // The object is new and only the kernel's reference exists: its first
-    // page is its base.
+    // Only the kernel's reference exists, so page 0 is the base.
     let base = MEMOBJS.lock()[LAYOUT.idx(r) as usize].frame(0)?;
     Some((r, base))
 }
 
-/// A second kernel object over pages `first..first + count` of kernel object
-/// `r` (one of [`memobj_create_kernel`]), with access `perms`: the same
-/// frames, so what the kernel writes through the direct map shows in both,
-/// and a holder of the view maps those pages and no other. `None` unless `r`
-/// is a live kernel-owned Contig object holding the whole range.
-///
-/// Neither object is ever released (the kernel holds their one owner
-/// reference), so the frames both name are never freed by either; the view
-/// takes no frame and charges nobody.
+/// A second kernel object over pages `first..first + count` of kernel object `r`:
+/// the same frames, so a direct-map write shows in both. `None` unless `r` is a
+/// live kernel-owned Contig object holding the range. The view takes no frame and
+/// charges nobody; neither object is released, so neither frees the frames.
 pub fn memobj_create_kernel_view(r: u32, first: usize, count: usize, perms: MemPerms) -> Option<u32> {
     let mut pages = [0usize; MAX_MEMOBJ_PAGES];
     {
@@ -1359,39 +917,32 @@ pub fn memobj_create_kernel_view(r: u32, first: usize, count: usize, perms: MemP
     claim_slot(MEMOBJ_KERNEL_OWNER, &pages[..count], &MemSpec::contig(perms, false), charge_key_of(MEMOBJ_KERNEL_OWNER))
 }
 
-/// Would `owner_key` get a slot right now: under its quota, and a free slot
-/// that is not mid-sweep. Counted under the SAME lock that claims: checking the
-/// quota and then taking the lock would let two of a task's own threads both
-/// pass the check and both claim, which is the bug one level down. Same rule
-/// and same reasoning as `socket_create`'s quota. `create_core` runs it twice:
-/// as a pre-check before allocating, and again in `claim_slot`.
+/// Under quota, and a free slot that is not mid-sweep. Counted under the lock
+/// that claims: a check before the lock would let two threads both pass.
 fn has_room(regions: &MemObjTable, owner_key: u32) -> bool {
     owns_fewer_than_quota(regions, owner_key)
         && (0..MAX_MEMOBJS).any(|i| !regions[i].active && regions.next_gen[i] != 0)
 }
 
-/// Is `owner_key` under [`MAX_MEMOBJS_PER_DOMAIN`]? The kernel owner has no
-/// quota.
+/// Under [`MAX_MEMOBJS_PER_DOMAIN`]. The kernel owner has no quota.
 fn owns_fewer_than_quota(regions: &MemObjTable, owner_key: u32) -> bool {
     owner_key == MEMOBJ_KERNEL_OWNER
         || regions.iter().filter(|r| r.active && r.owner_key == owner_key).count() < MAX_MEMOBJS_PER_DOMAIN
 }
 
-/// Give back frames `create_core` allocated but never published.
+/// Return frames allocated but never published.
 fn free_frames(pages: &[usize]) {
     for &p in pages {
         let _ = crate::pmm::free_page(crate::addr::PhysAddr::new(p));
     }
 }
 
-/// Claim a slot for the already-allocated, already-zeroed `pages` and publish
-/// them. `None` leaves `pages` owned by the caller.
+/// Publish already-zeroed `pages`. `None` leaves them owned by the caller.
 fn claim_slot(owner_key: u32, pages: &[usize], spec: &MemSpec, charge_key: u32) -> Option<u32> {
     claim_slot_cow(owner_key, pages, spec, charge_key, 0, None)
 }
 
-/// [`claim_slot`] for pages whose frames another object shares: bit `i` of
-/// `cow_shared` is page `i`.
+/// [`claim_slot`] where bit `i` of `cow_shared` means page `i`'s frame is shared.
 fn claim_slot_cow(
     owner_key: u32,
     pages: &[usize],
@@ -1400,21 +951,17 @@ fn claim_slot_cow(
     cow_shared: u64,
     paged: Option<PagedState>,
 ) -> Option<u32> {
-    // Two passes at most: the second runs only after this call's own
-    // per-slot wrap sweep finishes.
+    // The second pass runs only after this call's own wrap sweep.
     for _ in 0..2 {
         let mut regions = MEMOBJS.lock();
 
-        // Find and claim a free slot. Marking `active` before releasing the
-        // lock (we hold it for the whole function) is what stops two harts
-        // racing memobj_create() from finding and writing into the same slot.
+        // `active` is set before the lock drops, so two creates cannot claim one slot.
         if !has_room(&regions, owner_key) {
             return None;
         }
-        // `next_gen[i] != 0` excludes a slot this call has marked mid-sweep.
+        // `next_gen[i] != 0` skips a slot this call marked mid-sweep.
         let slot = (0..MAX_MEMOBJS).find(|&i| !regions[i].active && regions.next_gen[i] != 0)?;
-        // The generation is taken once a free slot is known, so a full table
-        // or a quota refusal consumes none.
+        // Taken only once a free slot is known, so a refusal consumes no generation.
         let gen = match slot_ref::take_slot_gen(regions.next_gen[slot], LAYOUT) {
             slot_ref::SlotGen::Gen(g) => g,
             slot_ref::SlotGen::Wrap => {
@@ -1447,8 +994,7 @@ fn claim_slot_cow(
         region.cow_shared = cow_shared;
         region.paged = paged;
         region.ident = LAYOUT.pack(slot as u32, gen);
-        // The creator's initial reference is booked against *it*, so its own
-        // later `memobj_release` is the only thing that can give it back.
+        // The creator's reference is booked to it, so only its own release returns it.
         region.holders[0] = MemHolder { key: owner_key, refs: 1, ..MemHolder::empty() };
 
         return Some(LAYOUT.pack(slot as u32, gen));
@@ -1456,15 +1002,8 @@ fn claim_slot_cow(
     None
 }
 
-/// TID of the task that created `shm_id`, or `None` if the slot is not active.
-///
-/// **WHY this is public (W3-F1):** `owner_key` was written by `memobj_create`
-/// and then never read anywhere in the tree, so the field documented an
-/// ownership model that nothing enforced. `SYS_IPC_MAP` (retired) read it to
-/// reject a non-owner before mapping another task's camera / LiDAR /
-/// inference buffers into its address space — the region index is a small
-/// integer chosen by userspace, so without this the whole table was
-/// enumerable in sixteen guesses.
+/// Domain that created `shm_id`, or `None` if the slot is not active.
+/// The index is a small integer a caller picks, so this is what stops a scan of the table.
 pub fn memobj_owner(shm_id: u32) -> Option<u32> {
     if shm_id as usize >= MAX_MEMOBJS {
         return None;
@@ -1474,8 +1013,7 @@ pub fn memobj_owner(shm_id: u32) -> Option<u32> {
     if region.active { Some(region.owner_key) } else { None }
 }
 
-/// The packed reference of live region `shm_id`, or `None` if its slot is not
-/// active: the value a `Cap<Shm>` stores.
+/// Packed reference of live region `shm_id`, or `None`. The value a `Cap<Shm>` stores.
 pub fn memobj_ref(shm_id: u32) -> Option<u32> {
     if shm_id as usize >= MAX_MEMOBJS {
         return None;
@@ -1485,12 +1023,8 @@ pub fn memobj_ref(shm_id: u32) -> Option<u32> {
     if region.active { Some(LAYOUT.pack(shm_id, region.generation)) } else { None }
 }
 
-/// Resolve a packed reference to its slot, with the table lock held by the
-/// caller.
-///
-/// `Stale` unless the slot is active and carries the reference's generation: a
-/// freed slot (generation 0), a slot reused by another region, and a bare index
-/// (generation 0) all answer `Stale`.
+/// Slot of a packed reference. Caller holds the table lock.
+/// `Stale` for a free slot, a reused slot, or a bare index (generation 0).
 fn live_index(regions: &[MemObj; MAX_MEMOBJS], r: u32) -> Result<usize, MemObjError> {
     let i = LAYOUT.idx(r) as usize;
     let g = LAYOUT.gen(r);
@@ -1500,8 +1034,7 @@ fn live_index(regions: &[MemObj; MAX_MEMOBJS], r: u32) -> Result<usize, MemObjEr
     Ok(i)
 }
 
-/// Find the holder slot for `tid`, or the first free slot. Returns
-/// `(index, is_existing)`. Caller holds the table lock.
+/// Holder slot for `key`, or the first free one: `(index, is_existing)`. Caller holds the lock.
 fn holder_slot(region: &MemObj, key: u32) -> Option<(usize, bool)> {
     let mut free: Option<usize> = None;
     for i in 0..MAX_MEMOBJ_HOLDERS {
@@ -1516,14 +1049,8 @@ fn holder_slot(region: &MemObj, key: u32) -> Option<(usize, bool)> {
     free.map(|i| (i, false))
 }
 
-/// Acquire a reference to the region a packed reference names **on behalf of
-/// `tid`**: increments the caller's per-task holder count and the region
-/// refcount, and returns `(page_count, perms)`. `Stale` if the region at its
-/// index is not the one it names, `Closed` if the holder table is full.
-///
-/// `tid` is threaded through (rather than read from the scheduler here) so
-/// the kernel-internal callers — the typed `Cap<Shm>` path — stay explicit
-/// about whose reference they are taking.
+/// Take a reference for `tid`. Returns `(page_count, perms)`.
+/// `Stale` if `r` does not name the live region; `Closed` if the holder table is full.
 pub fn memobj_acquire_ref(tid: u32, r: u32) -> Result<(usize, MemPerms), MemObjError> {
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
@@ -1531,13 +1058,10 @@ pub fn memobj_acquire_ref(tid: u32, r: u32) -> Result<(usize, MemPerms), MemObjE
     acquire_locked(&mut regions[i], key).ok_or(MemObjError::Closed)
 }
 
-/// The acquire body, on an active region with the table lock held.
+/// Acquire body. Caller holds the table lock; `region` is active.
 fn acquire_locked(region: &mut MemObj, key: u32) -> Option<(usize, MemPerms)> {
     let (idx, existing) = holder_slot(region, key)?;
-    // `checked_add`: `refs` is driven by an unprivileged syscall loop, and
-    // with `overflow-checks = true` a bare `+= 1` at u32::MAX would panic —
-    // and a panic here is `panic = "abort"`, i.e. a board reset. Refuse the
-    // acquire instead.
+    // `checked_add`: an unprivileged loop must not abort the board at `u32::MAX`.
     let next = region.holders[idx].refs.checked_add(1)?;
     if existing {
         region.holders[idx].refs = next;
@@ -1547,20 +1071,12 @@ fn acquire_locked(region: &mut MemObj, key: u32) -> Option<(usize, MemPerms)> {
     Some((region.page_count, region.perms))
 }
 
-/// How many references the region has: the sum of its holders' `refs`, which
-/// is the only record of them.
-///
-/// **WHY no counter beside the table.** A `u32` mirror of this sum was
-/// incremented with an unguarded `fetch_add` and freed the frames when it read
-/// `0`; two holders each past 2^31 acquires wrapped it to `0` while their
-/// `USER_RW` PTEs were live (the OpenBSD `shm_nattch` use-after-free). A sum
-/// taken in `u64` over at most [`MAX_MEMOBJ_HOLDERS`] `u32`s cannot wrap, and
-/// there is nothing to drift from the holders it stands for.
+/// Sum of the holders' `refs`, the only record of them. A `u32` mirror wrapped
+/// and freed frames under live PTEs; this sum cannot, and cannot drift.
 #[inline]
 fn total_refs(region: &MemObj) -> u64 {
     let sum: u64 = region.holders.iter().map(|h| u64::from(h.refs)).sum();
-    // Canary `memobj-refcount-wrap-canary`: the sum is a `u32` that wraps, as
-    // the old mirror counter did.
+    // Canary `memobj-refcount-wrap-canary`: the sum is a `u32` that wraps.
     if cfg!(feature = "memobj-refcount-wrap-canary") {
         u64::from(sum as u32)
     } else {
@@ -1568,12 +1084,8 @@ fn total_refs(region: &MemObj) -> u64 {
     }
 }
 
-/// Does `tid` already have a live mapping of `shm_id`?
-///
-/// `SYS_MO_MAP`, as the retired `SYS_IPC_MAP` did, records exactly one
-/// VA per (task, region) so that the release path can always find the mapping it must tear down.
-/// A second map by the same task is refused rather than silently creating an
-/// untracked alias to pages the refcount thinks it can free.
+/// Does `tid` already map `shm_id`? One VA per holder, so release can find it.
+/// A second map would be an alias the refcount could free under.
 pub fn memobj_has_mapping(tid: u32, shm_id: u32) -> bool {
     let Some(m) = Mapper::of(tid) else { return false };
     if shm_id as usize >= MAX_MEMOBJS {
@@ -1587,7 +1099,7 @@ pub fn memobj_has_mapping(tid: u32, shm_id: u32) -> bool {
     region.holders.iter().any(|h| m.maps(h))
 }
 
-/// [`memobj_has_mapping`] through a packed reference.
+/// [`memobj_has_mapping`] for a packed reference.
 pub fn memobj_has_mapping_ref(tid: u32, r: u32) -> Result<bool, MemObjError> {
     let m = Mapper::of(tid).ok_or(MemObjError::Closed)?;
     let regions = MEMOBJS.lock();
@@ -1595,9 +1107,7 @@ pub fn memobj_has_mapping_ref(tid: u32, r: u32) -> Result<bool, MemObjError> {
     Ok(regions[i].holders.iter().any(|h| m.maps(h)))
 }
 
-/// `tid`'s recorded mapping of the region a packed reference names, as
-/// `(va, pages)`, without clearing it (a fork asks whether the parent maps a
-/// `Cap<Shm>` it hands the child, and where).
+/// `tid`'s recorded mapping as `(va, pages)`, without clearing it. A fork asks this.
 pub fn memobj_mapping_of_ref(tid: u32, r: u32) -> Result<Option<(usize, usize)>, MemObjError> {
     let m = Mapper::of(tid).ok_or(MemObjError::Closed)?;
     let regions = MEMOBJS.lock();
@@ -1607,14 +1117,9 @@ pub fn memobj_mapping_of_ref(tid: u32, r: u32) -> Result<Option<(usize, usize)>,
         .map(|h| (h.map_va, h.map_pages)))
 }
 
-/// Record that `tid` mapped the region a packed reference names at `va` for
-/// `pages` pages.
-///
-/// `Ok(false)` if the caller holds no reference, already has a mapping
-/// recorded, or the arguments are degenerate — in every one of those cases
-/// the caller must undo its mapping, because an unrecorded mapping is
-/// precisely the state that lets `memobj_release` free pages out from under a
-/// live user PTE.
+/// Record that `tid` mapped `r` at `va` for `pages` pages.
+/// `Ok(false)` means the caller must undo the mapping: an unrecorded one lets
+/// release free pages under a live PTE.
 pub fn memobj_note_mapping_ref(
     tid: u32,
     r: u32,
@@ -1626,8 +1131,7 @@ pub fn memobj_note_mapping_ref(
     memobj_note_mapping_at_ref(tid, r, space, va, 0, pages, access)
 }
 
-/// [`memobj_note_mapping_ref`] for a mapping of pages `off..off + pages` of the
-/// object, at `va`: a piece of a file mapping starts inside its cache window.
+/// [`memobj_note_mapping_ref`] for pages `off..off + pages`: a file window starts inside the cache.
 pub fn memobj_note_mapping_at_ref(
     tid: u32,
     r: u32,
@@ -1644,20 +1148,16 @@ pub fn memobj_note_mapping_at_ref(
         return Ok(false);
     }
     let noted = note_mapping_locked(&mut regions[i], key, space, va, off, pages, access);
-    // The new mapping may cover an address a cached "no mapping" answers for.
+    // A new mapping can fill a cached gap.
     // Canary `memobj-resolve-stale-canary`: it does not move the epoch.
     regions.map_epoch += u64::from(noted && !cfg!(feature = "memobj-resolve-stale-canary"));
     Ok(noted)
 }
 
-/// Start a map of the object `r` names for `tid`: in one hold, refuse a write
-/// mapping of frames a clone shares (`Busy`) and a second map by the holder
-/// (`Busy`), read the frames into `pages`, and mark the holder as building, so
-/// that from here a clone copies, a break waits and a purge leaves the object. The caller installs its
-/// leaves with the table unlocked (page-table work takes the address space's
-/// locks and may allocate) and ends with [`memobj_map_commit_ref`] or
-/// [`memobj_map_abandon_ref`]. `Closed` for a holder with no reference or a page
-/// with no frame.
+/// Begin a map: one hold refuses a write of shared frames and a second map (`Busy`),
+/// copies frames into `pages`, and marks the holder building so a clone copies, a
+/// break waits and a purge leaves the object. Install leaves unlocked; end with
+/// [`memobj_map_commit_ref`] or [`memobj_map_abandon_ref`]. `Closed` if there is no reference or no frame.
 pub fn memobj_map_begin_ref(tid: u32, r: u32, write: bool, pages: &mut [usize]) -> Result<(), MemObjError> {
     let key = holder_key(tid).ok_or(MemObjError::Closed)?;
     let mut regions = MEMOBJS.lock();
@@ -1670,8 +1170,7 @@ pub fn memobj_map_begin_ref(tid: u32, r: u32, write: bool, pages: &mut [usize]) 
         return Err(MemObjError::Busy);
     }
     let resident = o.all_resident(pages.len()).filter(|_| pages.len() <= o.page_count).ok_or(MemObjError::Closed)?;
-    // A swappable object's page that is out has no leaf to make: the entry is
-    // 0 and the first access to it restores the page.
+    // A page that is out has no leaf: the first access restores it.
     if !resident && (o.attrs & ATTR_SWAPPABLE == 0 || cfg!(feature = "swap-map-needs-frames-canary")) {
         return Err(MemObjError::Closed);
     }
@@ -1687,9 +1186,8 @@ pub fn memobj_map_begin_ref(tid: u32, r: u32, write: bool, pages: &mut [usize]) 
     Ok(())
 }
 
-/// The leaves of [`memobj_map_begin_ref`] are in place: book them. `Ok(false)`
-/// when the holder lost its references meanwhile (a revoke, a MOVE); the caller
-/// removes the leaves and the holder's pinned reference waits for its exit.
+/// Book the leaves of [`memobj_map_begin_ref`]. `Ok(false)`: the holder lost its
+/// references (revoke, MOVE); the caller removes the leaves and the pin waits for exit.
 pub fn memobj_map_commit_ref(tid: u32, r: u32, space: SpaceRef, va: usize, pages: usize, access: MapAccess) -> Result<bool, MemObjError> {
     let key = holder_key(tid).ok_or(MemObjError::Closed)?;
     let mut regions = MEMOBJS.lock();
@@ -1704,10 +1202,8 @@ pub fn memobj_map_commit_ref(tid: u32, r: u32, space: SpaceRef, va: usize, pages
     Ok(noted)
 }
 
-/// A holder's leaves on the object `r` names are no longer in flight: a fault
-/// that found the mapping being booked ([`ObjLook::Wait`]) looks again now, not
-/// after a full wait. Called with the table unlocked; the wake (a walk of the
-/// pager's wait queue) is made only when a fault waited on this object.
+/// The holder's leaves are no longer in flight. A fault that saw [`ObjLook::Wait`]
+/// looks again; the wake runs only if one waited. Table unlocked.
 ///
 /// Canary `booking-wake-skipped-canary`: nobody is woken.
 fn booking_ended(r: u32) {
@@ -1768,18 +1264,13 @@ pub trait ChildLeaves {
     fn remove(&mut self);
 }
 
-/// Give `child` `parent`'s mapping of the object `r` names, recorded at `va`
-/// for `pages` pages, in the table rooted at `root`: a fork's inheritance.
-/// The child's holder counts as building with writable leaves from before the
-/// copy to the booking, so a clone copies, a break waits and a release is
-/// refused meanwhile. The booking takes the parent's recorded access as it is
-/// then, and sets the child's leaves to it, so the record and the leaves agree;
-/// it checks that every leaf names the object's frame.
-///
-/// `Closed`: the parent no longer has that mapping, the child holds no
-/// reference, or a leaf is not the object's. `Busy`: the child already maps or
-/// builds, or the access is writable over frames a clone shares. `NoMem`: the
-/// copy failed. On an error nothing is booked and no leaf is left.
+/// Give `child` `parent`'s mapping of `r` at `va` for `pages` in `root`.
+/// The child is building, with writable leaves, until booked, so a clone copies,
+/// a break waits and a release is refused. Booking copies the parent's access
+/// and checks every leaf names the object's frame. `Closed`: no mapping, no
+/// child reference, or a foreign leaf. `Busy`: the child already maps or builds,
+/// or the access is writable over frames a clone shares. `NoMem`: the copy failed.
+/// On error nothing is booked and no leaf is left.
 pub fn memobj_inherit_ref(
     parent: u32,
     child: u32,
@@ -1932,12 +1423,8 @@ fn note_mapping_locked(region: &mut MemObj, key: u32, space: SpaceRef, va: usize
 }
 
 /// Clear and return `tid`'s recorded mapping of `shm_id` as `(va, pages)`.
-///
-/// The syscall layer calls this **before** `memobj_release` and unmaps the
-/// returned range from the caller's page table. That ordering is the whole
-/// invariant: no reference may be dropped while the dropper still has PTEs
-/// pointing into the region, so the refcount can never reach zero — and the
-/// pages can never return to the PMM — with a live user mapping outstanding.
+/// Call this before `memobj_release` and unmap the range: a reference dropped
+/// while the dropper still has PTEs would return pages to the PMM under a live mapping.
 pub fn memobj_take_mapping(tid: u32, shm_id: u32) -> Option<(usize, usize)> {
     let m = Mapper::of(tid)?;
     if shm_id as usize >= MAX_MEMOBJS {
@@ -1985,29 +1472,11 @@ fn take_mapping_root_locked(region: &mut MemObj, key: u32) -> Option<(usize, usi
     None
 }
 
-/// The region `tid` has MAPPED at user address `va`: `(packed reference,
-/// byte offset into the region)`, or `None` when no mapping `tid` has recorded
-/// covers `va` (or covers it with a page of a Paged object that is not in the
-/// cache, or of an [`ATTR_NO_KERNEL_MAP`] object: no word the kernel may read).
-///
-/// For `crate::notify` and the futex calls, whose key is (region,
-/// offset) and never an address. A mapping is recorded only by `SYS_MO_MAP`,
-/// which demands `READ` and `MAP` on a `Cap<Shm>`, so resolving through it asks
-/// the same authority question — without needing the handle, which the creator
-/// loses when it moves the capability to a peer (`cap_store::move_cap`).
-/// Answered under the table lock on every call, so a released mapping stops
-/// resolving at once.
-///
-/// No address of the word comes out (front futex-shm-word): the lock is
-/// dropped on return, and an unmap or a revoke on another hart may then give
-/// the frame back to the PMM. The futex paths used to load (and the PI ones to
-/// swap) the word through the frame this returned, after that point. The word
-/// is reached with [`memobj_with_mapped_word`], under the lock.
-///
-/// Every futex wait and wake asks, so the answer comes from
-/// [`MemObjTable::resolved`] when this process asked about the same mapping,
-/// or the same gap between its mappings, before; else from one scan of the
-/// table, which fills the entry.
+/// The region `tid` maps at `va`: `(packed reference, byte offset)`, or `None`
+/// when nothing covers it or the kernel may not read the page (Paged and not
+/// cached, or [`ATTR_NO_KERNEL_MAP`]). The futex key is (region, offset). No
+/// address comes out: the lock drops on return. A repeated ask hits
+/// [`MemObjTable::resolved`].
 pub fn memobj_resolve_mapped(tid: u32, va: usize) -> Option<(u32, usize)> {
     let m = Mapper::of(tid)?;
     let mut regions = MEMOBJS.lock();
@@ -2016,26 +1485,11 @@ pub fn memobj_resolve_mapped(tid: u32, va: usize) -> Option<(u32, usize)> {
     Some((LAYOUT.pack(w.idx as u32, regions[w.idx].generation), w.off))
 }
 
-/// Run `f` on the aligned 32-bit word `tid` maps at user address `va`, **with
-/// the region table locked across `f`**, and with the word's identity: `f`
-/// gets [`memobj_resolve_mapped`]'s answer for `va` (the region's packed
-/// reference and the byte offset), then the word, all from one lookup. `None`
-/// when `va` is misaligned or
-/// [`memobj_resolve_mapped`] names no word there, and, for `write`, when the
-/// mapping is not writable now, the object is read-only, or the page shares
-/// its frame with a clone (a write through the kernel's map would show in the
-/// clone and skip the copy-on-write the user's own store takes).
-///
-/// The futex paths' access to a shm word: a wait's or a requeue's look at it
-/// (its futex key and its value at once), and the Linux PI calls' read and
-/// compare-and-swap (which check that the identity is still their key's). A region's frames go back to
-/// the PMM only under this lock (`drop_refs_locked`, the purge), so the frame
-/// `f` sees cannot change owner before `f` returns, whatever another hart
-/// unmaps, releases or revokes meanwhile. `f` must be short and must not take
-/// this lock (one atomic access). Never called under the futex table: a holder
-/// of this lock may take an interrupt whose handler wakes a futex, so a hart
-/// that holds the table must not spin here ([`memobj_try_with_mapped_word`]).
-/// `Err(WordBusy::PageOut)`: the word's page is out, and the caller settles.
+/// Run `f` on the aligned word `tid` maps at `va`, table locked across `f`.
+/// `None` if `va` is misaligned, names no word, or `write` meets a read-only
+/// mapping, a read-only object, or a frame a clone shares (that write skips COW).
+/// `f` is one atomic and must not take this lock or run under the futex table.
+/// Frames return only under this lock. `Err(WordBusy::PageOut)`: the page is out.
 pub fn memobj_with_mapped_word<R>(
     tid: u32, va: usize, write: bool, f: impl FnOnce(u32, usize, &AtomicU32) -> R,
 ) -> Result<Option<R>, WordBusy> {
@@ -2046,9 +1500,7 @@ pub fn memobj_with_mapped_word<R>(
     with_mapped_word_locked(MEMOBJS.lock(), m, va, write, f)
 }
 
-/// Why a shm word cannot be read now. In both cases the caller lets go of what
-/// it holds, settles (`memobj_wait_unlocked` for the table, a read of the word
-/// through the user's mapping for the page, which faults it in) and looks again.
+/// Why a shm word cannot be read now. Drop what you hold, settle, and look again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WordBusy {
     /// The region table is held by someone else ([`memobj_try_with_mapped_word`]).
@@ -2058,12 +1510,10 @@ pub enum WordBusy {
     PageOut,
 }
 
-/// [`memobj_with_mapped_word`] for a caller under the futex table: never spins
-/// on the region table. `Err`: drop the futex table, settle as [`WordBusy`]
-/// says, start over.
+/// [`memobj_with_mapped_word`] that never spins: the caller holds the futex table.
+/// `Err`: drop it, settle as [`WordBusy`] says, start over.
 ///
-/// Canary `memobj-word-spin-canary`: spins, the deadlock against an interrupt
-/// that wakes a futex on a hart holding this lock.
+/// Canary `memobj-word-spin-canary`: spins, deadlocking an interrupt that wakes a futex.
 pub fn memobj_try_with_mapped_word<R>(
     tid: u32, va: usize, write: bool, f: impl FnOnce(u32, usize, &AtomicU32) -> R,
 ) -> Result<Option<R>, WordBusy> {
@@ -2282,25 +1732,11 @@ pub fn memobj_kernel_page_phys_ref(r: u32, page_idx: usize) -> Result<Option<usi
     })
 }
 
-/// Run `f` on the 32-bit word at byte `offset` of the region a packed
-/// reference names, **with the region table locked across `f`**: `Ok(None)` for
-/// an offset past the region's last page. The caller checks 4-alignment.
-///
-/// For `OP_NOTIFY_WAIT`'s look at its word (OVSwrap review F5). It used to
-/// read the page address under this lock ([`memobj_page_phys_ref`]) and load the
-/// word after dropping it, so a last-holder release on another hart in between
-/// put the frame back in the PMM and the load read whatever owned it next —
-/// an equality oracle on a reallocated frame, since the wait completes when the
-/// word equals the caller's `expected`. A region's frames are freed only in
-/// `drop_refs_locked`, under this lock, so holding it pins the page for the
-/// length of `f`. `f` must be short and must not take this lock (one atomic
-/// load, in the kernel's use).
-///
-/// The offset is split with the build's translation granule
-/// (`azos_arch::PAGE_SIZE`), as [`memobj_resolve_mapped`] splits it:
-/// each slot's frame is one granule. It used a fixed 4096, so on an
-/// aarch64 16/64 KiB build a word past the first 4 KiB of a region was read
-/// from a later frame (or refused past `page_count` 4 KiB "pages").
+/// Run `f` on the 32-bit word at byte `offset`, table locked across `f`.
+/// `Ok(None)` past the last page or for a word the kernel may not read.
+/// The lock pins the page (`drop_refs_locked`). `f` must be short and must not
+/// take this lock. The offset splits on `azos_arch::PAGE_SIZE`: a fixed 4096
+/// reads a later frame on a 16/64 KiB build. The caller checks 4-alignment.
 pub fn memobj_with_word_ref<R>(
     r: u32,
     offset: usize,
@@ -2335,21 +1771,10 @@ pub fn memobj_with_word_ref<R>(
     Ok(Some(out))
 }
 
-/// Run `f` on the kernel's address of the first `bytes` bytes of the region a
-/// packed reference names, **with the region table locked across `f`**, for a
-/// kernel that reads and WRITES a ring the region holds (the kernel end of a
-/// queue a client made: `Uart` and `Adc` in `azos_syscall::devices`).
-/// `Ok(None)` when the span cannot be touched through the direct map as one
-/// piece: it is longer than the region, the object is `ATTR_NO_KERNEL_MAP`,
-/// read-only, shares a frame with a clone (`cow_shared`: a write would show in
-/// the clone), or its frames are not physically contiguous. `Err` when the
-/// reference is stale.
-///
-/// No address outlives the call, which is the point: the kernel keeps the
-/// packed reference (a generation-checked name) and asks again for each access,
-/// so a region freed or copy-on-write-broken after the attach is a
-/// `Stale` or `None` at the next access and never a write into a frame that
-/// belongs to someone else. `f` must be short (one ring push or pop) and must
+/// Run `f` on the kernel address of the first `bytes`, table locked across `f`.
+/// `Ok(None)` when the span is not one direct-map piece (too long,
+/// `ATTR_NO_KERNEL_MAP`, read-only, `cow_shared`, or frames not contiguous).
+/// `Err` when stale. No address outlives the call. `f` must be short and must
 /// not take this lock.
 pub fn memobj_with_span_ref<R>(r: u32, bytes: usize, f: impl FnOnce(usize) -> R) -> Result<Option<R>, MemObjError> {
     let page = azos_arch::PAGE_SIZE;
@@ -2378,16 +1803,11 @@ pub fn memobj_with_span_ref<R>(r: u32, bytes: usize, f: impl FnOnce(usize) -> R)
     Ok(Some(out))
 }
 
-/// The kernel's hold on the first `bytes` bytes of a task's object, to write
-/// them outside the table's lock (`Frame::next` copies a camera frame into a
-/// reader's buffer): the direct-map address of each page is written to `out`,
-/// the pages' count answered, and the kernel takes a reference of its own, booked
-/// to no task, so the frames outlive a holder that lets go of the object
-/// during the copy; [`memobj_frames_unpin`] gives it back, and the object is not
-/// purged while it is held. `Ok(None)` for an object the kernel must not write:
-/// longer than the region or than `out`, hidden from the kernel, read-only,
-/// sharing a frame with a clone (a clone made once it is held copies instead),
-/// a page cache's (`Paged`), or a page with no frame.
+/// Kernel hold on the first `bytes`, so a copy can run outside the table lock.
+/// Each page's direct-map address goes to `out`; the kernel reference keeps the
+/// frames ([`memobj_frames_unpin`] gives it back) and blocks a purge. `Ok(None)`
+/// when the kernel must not write: too long, hidden, read-only, `cow_shared`,
+/// `Paged`, or a page with no frame.
 pub fn memobj_write_pin(r: u32, bytes: usize, out: &mut [usize]) -> Result<Option<usize>, MemObjError> {
     let page = azos_arch::PAGE_SIZE;
     let mut regions = MEMOBJS.lock();
@@ -2463,24 +1883,10 @@ pub fn memobj_pin_ref(tid: u32, r: u32) -> Result<bool, MemObjError> {
     }
 }
 
-/// Release one reference to a shared memory region **held by `tid`**.
-///
-/// Returns `true` iff a reference was actually dropped.
-///
-/// Two refusals, both load-bearing (W3-F1):
-///
-///  1. **No reference held.** A caller that never acquired gets `false` and
-///     the count is untouched. The old signature took only `shm_id`, so
-///     `SYS_IPC_UNSHARE(n)` in a loop drove any region to zero and freed its
-///     pages back to the PMM — a write-after-free with no race at all, since
-///     the real holder's `USER_RW` PTEs survive the free and the frames get
-///     reissued to somebody else.
-///  2. **Caller still has a live mapping.** Dropping a reference while the
-///     dropper's own page table still points into the region is the same
-///     hazard one step removed. Callers must `memobj_take_mapping` + unmap
-///     first; see [`memobj_take_mapping`].
-///
-/// Freeing the pages only when the *last* reference goes away is unchanged.
+/// Drop one reference `tid` holds. `true` if one was dropped.
+/// A caller that holds none is refused, and so is one that still has a mapping:
+/// either would free frames under live PTEs. Unmap first ([`memobj_take_mapping`]).
+/// Frames go back only with the last reference.
 pub fn memobj_release(tid: u32, shm_id: u32) -> bool {
     let Some(key) = holder_key(tid) else { return false };
     if shm_id as usize >= MAX_MEMOBJS {
@@ -2496,8 +1902,8 @@ pub fn memobj_release(tid: u32, shm_id: u32) -> bool {
     freed.map(Reclaim::free).is_some()
 }
 
-/// [`memobj_release`] through a packed reference: `Stale` if the region at its
-/// index is not the one it names, `Closed` if no reference was dropped.
+/// [`memobj_release`] for a packed reference. `Stale` if it does not name the region;
+/// `Closed` if no reference was dropped.
 pub fn memobj_release_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
     let key = holder_key(tid).ok_or(MemObjError::Closed)?;
     let mut regions = MEMOBJS.lock();
@@ -2507,9 +1913,8 @@ pub fn memobj_release_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
     freed.map(Reclaim::free).ok_or(MemObjError::Closed)
 }
 
-/// The release body, on an active region with the table lock held: `None` if
-/// no reference was dropped, else the frames to give back after the lock
-/// ([`Reclaim`]).
+/// Release body. Caller holds the lock. `None` if nothing was dropped, else frames
+/// to free after the lock ([`Reclaim`]).
 fn release_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
     let mut found: Option<usize> = None;
     for i in 0..MAX_MEMOBJ_HOLDERS {
@@ -2526,22 +1931,11 @@ fn release_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
     Some(drop_refs_locked(region, found?, 1))
 }
 
-/// Give back every reference `tid` holds on the region a packed reference
-/// names, except one a failed map pinned ([`MemHolder::pinned`]): the pool half
-/// of the typed release ([`memobj_release_cap`]). `Stale` if the region at its
-/// index is not the one it names; `Closed` if nothing was given back — `tid`
-/// holds no reference, still has a mapping recorded (unmap first, see
-/// [`memobj_take_mapping`]), or holds only its pinned one.
-///
-/// **WHY all of them.** A task books every reference it takes on a region (the
-/// creation reference, each acquire, each map) on one holder slot and names
-/// them all through one `Cap<Shm>`, which the typed release revokes. Giving back
-/// one would leave the rest booked to the task with nothing left to name them,
-/// holding a pool slot and its frames until the task exits; a create, map and
-/// release loop then runs the task out of its share of the pool.
-///
-/// Other holders' references are untouched, so the region, its generation and
-/// their capabilities stay live until the last of them goes.
+/// Return every reference `tid` holds, except one a failed map pinned.
+/// `Stale` if `r` does not name the region; `Closed` if nothing was returned
+/// (no reference, a mapping still recorded, or only the pin).
+/// One `Cap<Shm>` names every reference on the holder, and the typed release
+/// revokes it, so leaving any would pin the slot until exit. Other holders stay.
 pub fn memobj_release_holder_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
     let key = holder_key(tid).ok_or(MemObjError::Closed)?;
     let mut regions = MEMOBJS.lock();
@@ -2551,17 +1945,15 @@ pub fn memobj_release_holder_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
     freed.map(Reclaim::free).ok_or(MemObjError::Closed)
 }
 
-/// The [`memobj_release_holder_ref`] body, on an active region with the table
-/// lock held: `None` if nothing was given back, as [`release_locked`].
+/// [`memobj_release_holder_ref`] body. Caller holds the lock. `None` if nothing returned.
 fn release_holder_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
     let idx = (0..MAX_MEMOBJ_HOLDERS).find(|&i| region.holders[i].refs > 0 && region.holders[i].key == key)?;
     let holder = region.holders[idx];
-    // Refuse while this holder still has PTEs into the region, as
-    // `release_locked` does.
+    // Still has PTEs: same refusal as `release_locked`.
     if holder.reaches_frames() {
         return None;
     }
-    // `refs > 0` is established above, so neither form underflows.
+
     let n = if holder.pinned { holder.refs - 1 } else { holder.refs };
     if n == 0 {
         return None;
@@ -2569,15 +1961,11 @@ fn release_holder_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
     Some(drop_refs_locked(region, idx, n))
 }
 
-/// Take `n` references off holder `idx`, with the table lock held and `n` no
-/// more than the holder's `refs`. When no holder has a reference left
-/// ([`total_refs`]) the slot is cleared and its frames are the answer, for the
-/// caller to give back to the PMM once it has dropped the lock.
+/// Take `n` references off holder `idx` (`n` ≤ its `refs`). When none remain,
+/// the slot is cleared and the frames are returned for the caller to free after the lock.
 fn drop_refs_locked(region: &mut MemObj, idx: usize, n: u32) -> Reclaim {
     let mut freed = Reclaim::new();
-    // `saturating_sub` rather than `-`: the callers bound `n` by the holder's
-    // `refs`, but with `overflow-checks = true` an underflow here would abort
-    // the board.
+    // `saturating_sub`: an underflow here would abort the board.
     region.holders[idx].refs = region.holders[idx].refs.saturating_sub(n);
     if region.holders[idx].refs == 0 {
         // The generation stays: the region is still live for its other
@@ -2614,19 +2002,10 @@ fn drop_refs_locked(region: &mut MemObj, idx: usize, n: u32) -> Reclaim {
     freed
 }
 
-/// Frames a section of the table took out of its objects, given back to the
-/// allocator by [`Reclaim::free`] once the table lock is dropped.
-///
-/// **WHY after the lock.** Giving the frames back (`pmm::free_page`, and
-/// `cow::page_decref` first for a frame a clone shares) is most of a release:
-/// the last release of an object held `MEMOBJS`, interrupts masked on that
-/// hart, for 13 to 14 us of `-icount` time on riscv64 and aarch64 (the lat
-/// smoke's `memobj_release_holder_ref`), about 0.2 us a frame.
-/// A frame taken here is named by no object any more (its page slot is
-/// cleared under the lock) and every path that takes one has removed the
-/// PTEs to it first, so nothing reaches it between the unlock and the free.
-/// At most one object's pages ([`MAX_MEMOBJ_PAGES`]) per value: a section
-/// that frees more frames (the page-cache reclaim) frees in rounds.
+/// Frames taken out of objects, freed by [`Reclaim::free`] after the table lock.
+/// The free is most of a release, so it stays out of the locked section. A frame
+/// here is named by no object and no PTE. At most [`MAX_MEMOBJ_PAGES`] per value;
+/// a larger free (page-cache reclaim) goes in rounds.
 #[must_use = "the frames go back to the allocator only through Reclaim::free, after the table lock"]
 struct Reclaim {
     frames: [usize; MAX_MEMOBJ_PAGES],
@@ -2678,22 +2057,11 @@ impl Reclaim {
     }
 }
 
-/// The exit of `tid`, called from the task-exit hook while its address space
-/// is still whole.
-///
-/// **The space goes first, whatever the Domain does.** When this exit ends
-/// `tid`'s address space (it is its process's last thread), every record of a
-/// mapping in that space is forgotten without an unmap: nothing will run in
-/// that page table again, and the teardown that follows frees it. A Domain may
-/// outlive the space (a live-update swap's old server leaves while its
-/// successor serves on in the same Domain), and a record left naming the freed
-/// root would be unmapped through by a later revoke, MOVE or reclaim, and
-/// would stop the successor's own map of the object.
-///
-/// **The references go with the Domain's last member** (W3-F1: a dead holder's
-/// references are otherwise never given back). A record they still carry names
-/// another member's space, alive until that member's own exit forgets it under
-/// this lock: it is unmapped through, then the references go.
+/// Exit of `tid`, while its address space is still whole.
+/// If this exit ends the space, every mapping record in it is forgotten with no
+/// unmap: a record naming the freed root would be walked by a later revoke.
+/// References go with the Domain's last member; a record they still carry names
+/// another member's live space and is unmapped first.
 pub fn memobj_release_all(tid: u32) {
     let Some(key) = holder_key(tid) else { return };
     let root = host().space_root(tid);
@@ -2708,14 +2076,9 @@ pub fn memobj_release_all(tid: u32) {
     if host().domain_shared(tid) && !cfg!(feature = "memobj-release-at-thread-exit-canary") {
         return;
     }
-    // A pipe's ends the Domain still holds go first: its peers must see end of
-    // file or `BrokenPipe` the moment it is gone, and the record of them lives in
-    // the holder this function is about to clear.
+    // Pipe ends go first: peers must see EOF the moment the Domain is gone.
     pipe_drop_all(key, tid);
-    // One look under the lock for the regions that exist at all: a
-    // task with nothing to release used to take the lock twice per region,
-    // ~2,800 instructions on every exit. A region created after the look is
-    // not this exiting task's.
+    // One look for the regions that exist. One created after it is not this task's.
     let mut live = [false; MAX_MEMOBJS];
     {
         let regions = MEMOBJS.lock();
@@ -2728,7 +2091,7 @@ pub fn memobj_release_all(tid: u32) {
             continue;
         }
         loop {
-            // The record goes first so `memobj_release` will proceed.
+            // The record goes first, or release refuses a holder that still maps.
             drop_last_mapping(id, key, root);
             if !memobj_release(tid, id as u32) {
                 break;
@@ -2737,8 +2100,7 @@ pub fn memobj_release_all(tid: u32) {
     }
 }
 
-/// Forget every record of a mapping the Domain `key` has in the space rooted
-/// at `root`, which is ending: no unmap, the space's teardown takes the leaves.
+/// Forget `key`'s mapping records in the space at `root`. No unmap: teardown takes the leaves.
 fn forget_space(key: u32, root: usize) {
     let mut regions = MEMOBJS.lock();
     for region in regions.regions.iter_mut().filter(|r| r.active) {
@@ -2749,10 +2111,8 @@ fn forget_space(key: u32, root: usize) {
     }
 }
 
-/// The last member's release of object `id`: its record goes, unmapped through
-/// when it names a space other than `own` (another member's, still live), and
-/// any map or unmap left in flight is over. With no space of its own known
-/// (`own` 0) the record is forgotten as its own.
+/// Last member's release of object `id`: unmap a record that names a space other
+/// than `own` (another member's, still live), then drop it. `own` 0 forgets the record.
 ///
 /// Canary `memobj-last-release-no-unmap-canary`: every record is forgotten
 /// without an unmap, and another member's leaves outlive the frames.
@@ -2774,13 +2134,9 @@ fn drop_last_mapping(id: usize, key: u32, own: usize) {
     }
 }
 
-/// `tid` exec'd: its old address space, rooted at `old_root`, is about to be
-/// freed by the exec hand-off, so every mapping record its Domain has there
-/// names a root that is going away. They are forgotten (no unmap: the task is
-/// switching away from that root and nothing else runs in it), and the
-/// references stay; a MOVE or a protect that ran afterwards would otherwise
-/// edit a freed page table. A record in another space of the Domain is not
-/// this exec's. Must run before the old root is freed.
+/// `tid` exec'd: forget every mapping record its Domain has in the space rooted
+/// at `old_root` (no unmap; the task is leaving that root). References stay.
+/// A record in another space is not this exec's. Must run before the old root is freed.
 ///
 /// Canary `swap-exec-stale-canary`: the records stay, naming a root that is gone.
 pub fn memobj_exec(tid: u32, old_root: usize) {
@@ -2804,14 +2160,9 @@ pub fn memobj_domains_share(from: u32, to: u32) -> bool {
     })
 }
 
-/// The Domain `from` was left for `to` by its only member (a live-update
-/// swap's successor joining the old server's Domain): what it holds, owns and
-/// is charged for becomes `to`'s, mapping records and their spaces included,
-/// so the joined Domain's last member releases it. Without this the rows keep
-/// a key whose Domain has ended and nobody's exit finds them. A row of an
-/// object `to` holds too is left as it is ([`memobj_domains_share`] refuses
-/// that swap first). The object metadata `from`'s ledger carried is charged to
-/// `to`'s, best effort, as the frames are (`task_adopt_domain`).
+/// The Domain `from` was left for `to`: holdings, ownership and charge become
+/// `to`'s, mapping records included. A row of an object `to` already holds is
+/// left ([`memobj_domains_share`]). Metadata is charged to `to`, best effort.
 ///
 /// Canary `memobj-rekey-skipped-canary`: nothing is moved.
 #[cfg(feature = "driver-swap")]
@@ -2845,11 +2196,8 @@ pub fn memobj_rekey(from: u32, to: u32) {
     }
 }
 
-/// Frames the objects charged to the Domain `key` hold now: the pages of each
-/// active region it is charged for, less the pages that are out or in transit
-/// (a page leaves the count when the storm takes it, before it is out). What an
-/// exec keeps in the budget, because the objects' references outlive the image
-/// (`memobj_exec`).
+/// Resident frames charged to Domain `key`. Out and in-transit pages have
+/// already left the count. What an exec keeps: the references outlive the image.
 pub fn memobj_charged_pages(key: u32) -> u32 {
     let mut n = 0;
     memobj_with_charged_pages(key, &mut |p| n = p);
@@ -2897,10 +2245,6 @@ pub fn memobj_info(shm_id: u32) -> Option<(usize, u32, MemPerms)> {
     ))
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Operations beyond create / reference / release
-// ──────────────────────────────────────────────────────────────────────────
-
 /// A copy of an object's description, for the layers that map it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MemDesc {
@@ -2939,28 +2283,21 @@ pub fn memobj_describe_ref(r: u32) -> Result<MemDesc, MemObjError> {
     })
 }
 
-/// What a map through a capability may be: the object it names and whether
-/// the mapping may be writable.
+/// What a map through a capability may be.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MapGrant {
     pub r: u32,
     pub desc: MemDesc,
-    /// The mapping may be writable: the object is read-write AND the
-    /// capability holds `WRITE`. A capability that was attenuated to `READ`
-    /// (a SHARE with fewer rights) maps the same object read-only — map
-    /// permissions are a subset of the warrant's rights.
+    /// Writable only when the object is read-write and the capability holds `WRITE`.
+    /// An attenuated SHARE maps the same object read-only.
     pub writable: bool,
 }
 
 
-/// Change the access of `tid`'s recorded mapping of the object `r` names to
-/// `write`: the record and the page table change together (through the
-/// boot-registered [`ProtectHook`]). Making it writable is refused
-/// (`Cap(MissingPerms)`) past what the map was allowed ([`MapAccess::max_write`])
-/// and (`Busy`) while the
-/// object has frames a clone shares: a write mapping of shared frames would
-/// write the other object's memory. `Closed` when `tid` has no mapping of it.
-/// This is `SYS_MO_MAP` with its second argument set.
+/// Change `tid`'s recorded mapping of `r` to `write`. The record and the page
+/// table move together ([`ProtectHook`]). `MissingPerms` past [`MapAccess::max_write`];
+/// `Busy` while a clone shares frames (the write would hit the other object);
+/// `Closed` when `tid` has no mapping.
 pub fn memobj_protect_ref(tid: u32, r: u32, write: bool) -> Result<(), MemObjError> {
     let m = Mapper::of(tid).ok_or(MemObjError::Closed)?;
     let mut regions = MEMOBJS.lock();
@@ -3091,21 +2428,10 @@ pub fn memobj_cow_break_all(r: u32) -> Result<(), MemObjError> {
     Ok(())
 }
 
-/// Clone the object `src` names into a new Anon object of `owner_task`'s Domain, with
-/// the access mode `perms`: a snapshot. Copy-on-write: while no holder maps the
-/// source writable, the clone shares the source's frames (the frame refcount
-/// counts both; neither object may be mapped writable until
-/// [`memobj_cow_break_all`] has given it frames of its own). If the source is
-/// mapped writable somewhere, its bytes can change under a lazy share, so the
-/// clone copies them now. `tid` takes a reference on the source for the length
-/// of the call, which keeps the frames alive while they are copied.
-///
-/// `Busy` while a page is out or a fault's install is in flight (its leaf may
-/// still be writable after a protect).
-///
-/// A Paged source is refused (`BadArg`): there are no frames to snapshot.
-/// The clone's frames are charged to `owner_task`'s Domain whichever way they
-/// are made.
+/// Clone `src` into a new Anon object of `owner_task`'s Domain, charged there.
+/// Copy-on-write unless a holder maps the source writable (then the clone copies
+/// now); neither may map writable until [`memobj_cow_break_all`]. `tid` holds a
+/// reference. `Busy` while a page is out or an install is in flight. Paged is `BadArg`.
 pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Result<u32, MemObjError> {
     let (Some(holder), Some(owner_key)) = (holder_key(tid), holder_key(owner_task)) else {
         return Err(MemObjError::BadArg);
@@ -3247,55 +2573,26 @@ fn copy_into_new(src_pages: &[usize], owner_key: u32, spec: &MemSpec, key: u32) 
     })
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// The reverse map: from an object (or a frame) to the mappings of it
-// ──────────────────────────────────────────────────────────────────────────
-//
-// The mapping list of an object is its holder table: every holder with a
-// recorded mapping names the address space (`map_space`) and the VA it maps the
-// object at, one mapping per holder (the process), at most
-// `MAX_MEMOBJ_HOLDERS` of them. A frame does not name its object (the
-// descriptor carries no owner): the object's slots name its frames, and these
-// records name its mappers. So "take this holder out of the
-// object" and "unmap this page everywhere" walk at most eight records and issue
-// one ranged unmap per space; none of them scans a page table to find who maps
-// what.
+// The holder table is the mapping list: a frame does not name its object, so a
+// revoke or a page drop walks the records and never a page table.
 
-/// Is any holder pinned ([`MemHolder::pinned`])? Its failed map may have left
-/// PTEs the mapping list does not name, so a walk of the list is not a walk of
-/// every PTE of the object.
+/// A holder is pinned or has leaves in flight: PTEs the mapping list does not name.
 fn any_pinned(region: &MemObj) -> bool {
     region.holders.iter().any(|h| (h.refs > 0 && h.pinned) || h.leaves_in_flight())
 }
 
-/// The holder `tid` lost its name for the object `r` names: unmap its mapping
-/// on every hart, and give back its references. The revoke half of "a share
-/// is taken back": the capability that named the references is already gone
-/// (swept with the warrant it derived from), so the holder has no handle to
-/// call `SYS_MO_UNMAP` or the typed release with, which is the reason this
-/// unmaps what those would have refused (`Closed` while a mapping is recorded).
-///
-/// The sequence is the exit path's, in order: the pipe ends it held first (its
-/// peers must see end of file, not wait for a holder that cannot come back),
-/// then the mapping record and its PTEs, then the references. The window the
-/// mapping occupied is the holder's own address range to give back
-/// (stale, as after a MOVE: [`memobj_books_ref`]). A pinned holder
-/// ([`MemHolder::pinned`]) may have PTEs the record does not name (a failed
-/// map): it keeps its pinned reference, so no frame goes back under them, and
-/// that reference ends with the holder's exit.
-///
-/// `Closed` when `tid` holds no reference, so a second call, or a holder whose
-/// typed release got there first, is a no-op. The other holders and the object
-/// are untouched: the object lives for as long as one reference does.
+/// The holder lost its capability: unmap its mapping and return its references.
+/// It has no handle left to unmap or release with, and those refuse while a mapping
+/// is recorded. Pipe ends first, then the record and its PTEs, then the references.
+/// A pinned holder keeps its pin until exit. `Closed` if it holds no reference.
+/// Other holders are untouched.
 fn memobj_revoke_holder_ref(key: u32, r: u32) -> Result<(), MemObjError> {
     pipe_drop_all_ref_key(key, r);
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     let region = &mut regions[i];
     let hi = holder_index(region, key).ok_or(MemObjError::Closed)?;
-    // The PTEs go now, shot down on every hart, with the table locked: the
-    // record's root is a live address space, and no reference is given back
-    // while they exist.
+    // PTEs go under the lock: the root is live, and no reference returns while they exist.
     if let Some((root, va, pages)) = take_mapping_root_locked(region, key) {
         unmap_range(root, va, pages);
         note_stale();
@@ -3311,18 +2608,10 @@ fn memobj_revoke_holder_ref(key: u32, r: u32) -> Result<(), MemObjError> {
     Ok(())
 }
 
-/// The object half of a swept warrant ([`crate::cap_store::SweptHook`]), the
-/// production caller of the revoke: a `Cap<Shm>` slot of the Domain `owner`
-/// was revoked with the warrant it derived from (`SYS_CAP_REVOKE` on the
-/// capability it was shared from, the sweep of a capability that went), so no
-/// task of that Domain keeps a reference to the object `resource` names or a
-/// mapping of it. A holder is a Domain, as the capability tables are. The revoker's own
-/// capability is granted again, not swept, and the holders of other Domains
-/// are untouched.
-///
-/// Called after the table's lock is released, never under it; takes the
-/// object table's lock once per holder (the revoke of one holder is
-/// [`memobj_revoke_holder_ref`]).
+/// The object half of a swept warrant: a `Cap<Shm>` slot of Domain `owner` was
+/// revoked with the warrant it derived from, so no task of that Domain keeps a
+/// reference to `resource` or a mapping of it. The revoker's own capability is
+/// granted again, not swept. Called after the table lock is released.
 pub fn memobj_warrant_swept(resource: u32, owner: u32) {
     let mut keys = [0u32; MAX_MEMOBJ_HOLDERS];
     let mut n = 0;
@@ -3347,11 +2636,9 @@ pub fn memobj_warrant_swept(resource: u32, owner: u32) {
 /// they were in, the first address and the pages.
 type Shot = Option<(SpaceRef, usize, usize)>;
 
-/// Clear page `idx`'s leaf in every recorded mapping that reaches it, with no
-/// shootdown; each mapping whose leaf went goes into `shots`, for
-/// [`shoot_down`] after the table lock drops. `false` when a mapping holds a
-/// translation the clear may not touch ([`LeafClear::Refused`]): the frame
-/// stays the object's. Table lock held.
+/// Clear page `idx`'s leaf in every recorded mapping that reaches it, no
+/// shootdown; mappings whose leaf went go into `shots`. `false`: a translation
+/// the clear may not touch, and the frame stays. Table lock held.
 ///
 /// Canary `take-refused-leaf-ignored-canary`: a refused leaf counts as none.
 fn clear_frame_in(region: &MemObj, idx: usize, shots: &mut [Shot; MAX_MEMOBJ_HOLDERS]) -> bool {
@@ -3370,17 +2657,11 @@ fn clear_frame_in(region: &MemObj, idx: usize, shots: &mut [Shot; MAX_MEMOBJ_HOL
 }
 
 /// The shootdowns [`clear_frame_in`] left, with no lock held. Until this returns
-/// the frame is read by nobody: a write through a stale entry lands before the
-/// store reads it.
-///
-/// A space that ended meanwhile is skipped: nothing runs in it again, as for the
-/// frames its own teardown frees. That rests on three facts of the address-space
-/// machinery: an ASID is never issued twice within a generation, and a root
-/// made again takes a fresh one (`azos_sched::asid`); a generation's rollover
-/// flushes every hart before any ASID of the new one runs (`tlb_gen`); and a
-/// root's tables are not freed while a hart still holds the root
-/// (`vmm::destroy_user_pagetable` refuses). No user-copy section can be open in
-/// a space with no thread, so its `wait_readers` goes too.
+/// the frame is read by nobody. An ended space is skipped: an ASID is never
+/// issued twice in a generation and a reused root takes a fresh one
+/// (`azos_sched::asid`); a generation rollover flushes every hart first
+/// (`tlb_gen`); a root's tables are not freed while a hart still holds the root
+/// (`vmm::destroy_user_pagetable`).
 ///
 /// Canary `take-shootdown-under-table-canary`: the caller still holds the table.
 /// Canary `take-dead-space-shot-canary`: an ended space is shot down as well.
@@ -3405,13 +2686,9 @@ fn unmap_frame_in(region: &MemObj, idx: usize) -> usize {
     spaces
 }
 
-/// Moves on when a mapping of an object was removed without its holder's
-/// address space hearing of it (a MOVE, a revoke, a purge): the holder's record
-/// of the mapping is stale until it drops it. A space asks the epoch before
-/// each `mmap` and `munmap` and looks for stale records only when it moved
-/// since it last looked ([`memobj_books_ref`]).
-/// One epoch for all spaces: a MOVE or a purge knows the holder's root, not its
-/// space object, and the rescan is a pass over the few Obj records of a space.
+/// Moves when a mapping was removed without its address space hearing of it.
+/// A space checks the epoch before each `mmap` and `munmap` and rescans only
+/// when it moved. One epoch for all spaces: a MOVE knows the root, not the space.
 static STALE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn note_stale() {
@@ -3460,16 +2737,11 @@ pub struct Moved {
     pub transferred: bool,
 }
 
-/// MOVE the object `r` names from `from` to `to`: the sender's mapping is
-/// dropped from the record (always: it no longer holds the capability), and its
-/// references go to the receiver. When the sender holds the OWNING reference
-/// the ownership and the charge go too: the receiver's Domain is charged first
-/// (all or nothing) and the sender's is given back. The capability itself
-/// moves by the IPC transfer's MOVE entry (`cap_store::move_caps`); this is the
-/// object half of it.
-///
-/// `Closed` when `from` holds no reference. A pinned reference (a failed map's
-/// stranded PTEs) stays with the sender: only the others move.
+/// MOVE the object `r` names from `from` to `to`: the sender's mapping is always
+/// dropped, and its references go to the receiver. An owning reference moves the
+/// ownership and the charge: the receiver's Domain is charged first, all or
+/// nothing. The capability itself moves by the IPC MOVE entry; this is the object half.
+/// `Closed` when `from` holds no reference. A pinned reference stays with the sender.
 pub fn memobj_move(from_tid: u32, to_tid: u32, r: u32) -> Result<Moved, MemObjError> {
     let (Some(from), Some(to)) = (holder_key(from_tid), holder_key(to_tid)) else {
         return Err(MemObjError::BadArg);
@@ -3554,29 +2826,12 @@ pub fn memobj_move(from_tid: u32, to_tid: u32, r: u32) -> Result<Moved, MemObjEr
     Ok(Moved { mapping, transferred: true })
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// The ends of a POSIX pipe region
-// ──────────────────────────────────────────────────────────────────────────
-//
-// A POSIX pipe is a byte ring in a shared region (`azos_bytepipe`); its two
-// end counts say how many tasks hold the read end and the write end, and a
-// reader sees end of file when the writers reach zero. The kernel keeps who
-// holds which end in the holder record ([`MemHolder::ends`]) and is the only
-// writer of the counts, so a task killed at any instruction cannot leave a
-// count it had given up, nor half-give one up:
-//
-// * the creator holds both ends ([`memobj_create_cap`]);
-// * a hand-over counts the receiver's ends in the step that gives it the
-//   region: a spawn's move list ([`memobj_pipe_hold`], the end its fd position
-//   names), a fork ([`memobj_pipe_inherit`], what the parent holds);
-// * a task gives an end up with `MEMOBJ_END_DROP` ([`memobj_pipe_drop`]);
-// * its exit gives up the rest and opens a lock word it died owning
-//   ([`pipe_drop_all`], from [`memobj_release_all`]).
-//
-// All of it reads and writes the first page of the region through the direct
-// map (a region the kernel may not map, [`ATTR_NO_KERNEL_MAP`], is never a
-// pipe here). The wakes a count reaching zero (or a lock reopened) owes are
-// collected under the table lock and rung after it.
+// A pipe's end counts live on the holder, and the kernel is their only writer,
+// so a kill cannot leave a count it had given up. The creator holds both; a
+// hand-over counts the receiver in the same step; `MEMOBJ_END_DROP` and exit
+// give the rest up and reopen a lock the task died owning. The first page is
+// read through the direct map ([`ATTR_NO_KERNEL_MAP`] is never a pipe here).
+// Wakes are collected under the lock and rung after it.
 
 /// [`MemHolder::ends`]: the read end.
 pub const PIPE_END_READ: u8 = 1;
@@ -3774,16 +3029,11 @@ fn pipe_drop_all_ref_key(key: u32, r: u32) {
     wakes.ring();
 }
 
-/// The kernel's view of the region `r` for a byte-pipe call it makes itself
-/// (the Linux personality's `read` and `write` on a pipe, `crate::kpipe`): the
-/// direct-map address of each page's first byte, written to `out`, and the
-/// page count. The kernel reads and writes the ring, so the region must be
-/// **read-write** (a read-only region answers `BadArg`, as a ring-3 mapping of
-/// it would be read-only); one the direct map does not cover
-/// (`ATTR_NO_KERNEL_MAP`) or longer than `out` answers `BadArg` too. The
-/// kernel takes a reference of its own, booked to no task, so the frames
-/// outlive a holder that lets go of the region during the call;
-/// [`memobj_frames_unpin`] gives it back.
+/// The kernel's view of the region `r` for a pipe call it makes itself: each
+/// page's direct-map address, written to `out`, and the page count. The region
+/// must be read-write; `ATTR_NO_KERNEL_MAP` or longer than `out` is `BadArg`.
+/// The kernel takes a reference booked to no task so the frames outlive a
+/// holder that lets go; [`memobj_frames_unpin`] gives it back.
 pub fn memobj_frames_pin(r: u32, out: &mut [usize]) -> Result<usize, MemObjError> {
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
@@ -3805,13 +3055,10 @@ pub fn memobj_frames_pin(r: u32, out: &mut [usize]) -> Result<usize, MemObjError
     Ok(region.page_count)
 }
 
-/// Take a kernel reference on `r` for a device to reach it (`azos_dma::bind`):
-/// the physical address of its first byte and its length. Only a read-write
-/// Contig object a device may be given (`device_visible`, what ring 3's
-/// `SHM_KIND_CONTIG` creates) qualifies, `BadArg` for any other. The kernel
-/// reference keeps the frames (a release, a revoke and the holders' exits
-/// leave them) until [`memobj_frames_unpin`], which the binding's end calls
-/// only once the device can no longer reach them.
+/// Kernel reference on `r` for a device (`azos_dma::bind`): physical address of
+/// the first byte and the length. Read-write Contig with `device_visible` only;
+/// `BadArg` otherwise. The reference keeps the frames until [`memobj_frames_unpin`],
+/// called once the device can no longer reach them.
 pub fn memobj_dma_pin(r: u32) -> Result<(u64, usize), MemObjError> {
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
@@ -3873,24 +3120,12 @@ fn pipe_drop_all(key: u32, tid: u32) {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Paged objects: the page cache (storage L11, part A)
-// ──────────────────────────────────────────────────────────────────────────
-//
-// Module doc, "Paged objects", says what the kind is. Rules this section keeps:
-//
-// * the backing is called with NO lock held: a fill or a write-back may wait
-//   for the medium, and the file layer takes its own locks. Every operation
-//   that needs it is three phases, as `memobj_cow_break` is: look under the
-//   table lock, do the I/O, take the lock again and re-check the object (the
-//   packed reference still live, the page still as it was) before installing;
-// * a frame is installed only into an empty slot;
-// * the page being written back is pinned by the `flushing` bit, which every
-//   path that frees or rewrites a frame honours.
+// The backing runs with no lock held (it may wait on the medium). Look, do the
+// I/O, then re-check the object before installing into an empty slot. A page
+// being written back is pinned by `flushing`, which every free and rewrite honours.
 
-/// Tries a fill makes when the page it just brought in was dropped before it
-/// could be used: a drop between two lock holds is possible, a loop of them is
-/// a pressure storm the caller should see as `Busy`.
+/// Fills attempted when the page was dropped between the two lock holds.
+/// More than this is a pressure storm: `Busy`.
 const PAGED_TRIES: usize = 4;
 
 /// Why a Paged operation failed: the object's refusal or the file's.
@@ -3926,16 +3161,14 @@ pub struct PagedInfo {
 /// The bytes of a cache frame, the whole page.
 ///
 /// # Safety
-/// `phys` is a frame this object table holds for as long as the slice lives:
-/// a resident page read or written with the table lock held, a page pinned by
-/// its `flushing` bit, or a frame the caller has just allocated and has not
-/// published. The direct map covers it.
+/// `phys` is a frame this table holds for as long as the slice lives (resident
+/// under the table lock, pinned by `flushing`, or just allocated and unpublished).
+/// The direct map covers it.
 unsafe fn frame_bytes<'a>(phys: usize) -> &'a mut [u8] {
     // SAFETY: the caller's contract above.
     unsafe { core::slice::from_raw_parts_mut(crate::addr::phys_to_virt(phys) as *mut u8, azos_arch::PAGE_SIZE) }
 }
 
-/// The slot of the live Paged object `r` names.
 fn paged_slot(regions: &MemObjTable, r: u32) -> Result<usize, MemObjError> {
     let i = live_index(regions, r)?;
     if regions[i].kind == MemKind::Paged && regions[i].paged.is_some() {
@@ -3945,7 +3178,6 @@ fn paged_slot(regions: &MemObjTable, r: u32) -> Result<usize, MemObjError> {
     }
 }
 
-/// Byte offset in the file of page `idx` of the object.
 fn paged_file_off(st: &PagedState, idx: usize) -> u64 {
     // `memobj_create_paged` checked that the whole window's byte offsets fit.
     (st.first + idx as u64) * azos_arch::PAGE_SIZE as u64
@@ -3963,14 +3195,10 @@ fn must_flush(region: &MemObj, idx: usize) -> bool {
     region.paged.is_some_and(|st| st.dirty & (1u64 << idx) != 0) || writable_mapped(region, idx)
 }
 
-/// Create the page cache of one window of a file: `pages` pages from file page
-/// `first_page` (in units of the build's page), of a file `file_size` bytes
-/// long, named `key` to `backing`. Kernel-owned, charged to no Domain, with no
-/// frame yet: pages come in on first use. The answer is the packed reference;
-/// the kernel's reference is the only one, and
-/// [`memobj_paged_close_ref`] is how it ends. `BadArg` for a window of 0 or over
-/// [`MAX_MEMOBJ_PAGES`] pages or one whose byte offsets overflow, `NoMem` for a
-/// full table.
+/// Page cache of one file window: `pages` from file page `first_page`, of a
+/// file `file_size` bytes long. Kernel-owned, no frame yet; [`memobj_paged_close_ref`]
+/// ends the kernel's reference. `BadArg` for an empty, oversized, or overflowing
+/// window; `NoMem` for a full table.
 pub fn memobj_create_paged(
     backing: &'static dyn PageBacking,
     key: PageKey,
@@ -3995,10 +3223,8 @@ pub fn memobj_create_paged(
         .ok_or(MemObjError::NoMem)
 }
 
-/// Bring page `idx` of the Paged object `r` names into the cache if it is not
-/// there: read from the file outside every lock into a fresh frame, installed
-/// if the slot is still empty (a racing fill that won keeps its frame, this
-/// one's goes back).
+/// Bring page `idx` of Paged object `r` into the cache if it is not there.
+/// The file is read outside every lock; a racing fill that won keeps its frame.
 fn paged_page_in(r: u32, idx: usize) -> Result<(), PagedError> {
     let (backing, key, off, size) = {
         let regions = MEMOBJS.lock();
@@ -4034,33 +3260,20 @@ fn paged_page_in(r: u32, idx: usize) -> Result<(), PagedError> {
     }
 }
 
-/// The frame of page `idx` of the Paged object `r` names, read from the file
-/// first if it is not in the cache: what a mapper installs, and so the frame the
-/// mapping and the cache share. `write`: the caller is about to write through
-/// it (an object that allows it), so the page is dirty from now.
-///
-/// The frame belongs to the cache and can be dropped when the page is clean
-/// ([`memobj_paged_drop_clean`]). A mapper that installs it therefore records
-/// the mapping first ([`memobj_note_mapping_ref`]: from then on a drop removes
-/// the PTE through the object's mapping list), installs the PTE, and then asks
-/// again: the same frame means the PTE is covered, a different or missing one
-/// means a drop slipped in before the install and the install is undone. The
-/// kernel's own access should not hold a frame at all: use
-/// [`memobj_paged_read_ref`] / [`memobj_paged_write_ref`].
-///
-/// `Obj(Cap(MissingPerms))` for `write` on a read-only object, `Obj(BadArg)`
-/// for a page past the window or an object that is not Paged, `Obj(Busy)` if
-/// the page keeps being dropped under the call, `Io` if the file cannot be read,
-/// `Obj(NoMem)` without a frame.
+/// Frame of page `idx` of the Paged object `r`, filled from the file if uncached.
+/// `write` dirties it. The frame belongs to the cache; a drop of a clean page
+/// removes the PTE, so a mapper records, installs, then asks again.
+/// `Obj(Cap(MissingPerms))` for `write` on read-only, `Obj(BadArg)` past the
+/// window or not Paged, `Obj(Busy)` if the page keeps being dropped, `Io` if the
+/// file cannot be read, `Obj(NoMem)` without a frame.
 pub fn memobj_paged_frame_ref(r: u32, idx: usize, write: bool) -> Result<usize, PagedError> {
     paged_frame(r, idx, write, false)
 }
 
-/// [`memobj_paged_frame_ref`] for a fault that puts the frame in a leaf at once:
-/// the object's drops (a reclaim pass, a truncate) leave it alone until
-/// [`memobj_install_done_ref`], so the leaf never names a frame that went
-/// back to the allocator between the lookup and the install. The pin is taken
-/// in the hold that reads the frame, and only when it returns a frame.
+/// [`memobj_paged_frame_ref`] for a fault that installs the leaf at once.
+/// Drops leave the frame alone until [`memobj_install_done_ref`], so the leaf
+/// never names a frame freed between the lookup and the install. The pin is
+/// taken in the hold that reads the frame, and only when it returns one.
 pub fn memobj_paged_frame_pinned_ref(r: u32, idx: usize, write: bool) -> Result<usize, PagedError> {
     paged_frame(r, idx, write, true)
 }
@@ -4244,32 +3457,26 @@ fn paged_io(r: u32, off: usize, mut io: PagedIo<'_>) -> Result<(usize, usize), P
     Ok((done, newly))
 }
 
-/// Read up to `dst.len()` bytes of the Paged object `r` names, from byte `off`
-/// of the object's window, through the cache: a page that is not there is read
-/// from the file first. Fewer bytes than asked means the window or the file
-/// ended. The copy is made with the table locked, so no frame is held after the
-/// call.
+/// Read up to `dst.len()` bytes of Paged object `r` from byte `off` of its
+/// window. A missing page is read from the file first. A short read is the
+/// window or the file ending. The copy holds the table lock, so no frame is
+/// held after the call.
 pub fn memobj_paged_read_ref(r: u32, off: usize, dst: &mut [u8]) -> Result<usize, PagedError> {
     paged_io(r, off, PagedIo::Read(dst)).map(|(n, _)| n)
 }
 
-/// Write `src` into the Paged object `r` names at byte `off` of its window,
-/// through the cache; the pages are dirty until written back. A write stops at
-/// the end of the file (the cache never lengthens it): the first count says how
-/// much went in, the second how many of those pages were clean before (what the
-/// file layer charges to the writer's Domain). `Obj(Cap(MissingPerms))` on a
-/// read-only object, `Obj(Busy)` while the page is being written back.
+/// Write `src` at byte `off` of the Paged window. Stops at the file's end (the
+/// cache never lengthens it): bytes written, and how many of those pages were
+/// clean (what the file layer charges). `Obj(Cap(MissingPerms))` if read-only,
+/// `Obj(Busy)` while the page is being written back.
 pub fn memobj_paged_write_ref(r: u32, off: usize, src: &[u8]) -> Result<(usize, usize), PagedError> {
     paged_io(r, off, PagedIo::Write(src))
 }
 
-/// Write back every page of the Paged object `r` names that has to be: the
-/// dirty ones, and those under a writable mapping (taken to be dirty). Answers
-/// how many pages were written. The dirty bit is cleared BEFORE the write, so a
-/// write that lands during it keeps the page dirty; a page whose write fails is
-/// dirty again and the first error is the answer. The caller holds a reference
-/// (the kernel's) for the whole call: a pinned page is not dropped, but the
-/// object freed under the call would take the frame with it.
+/// Write back every dirty page of Paged object `r`, and every page under a
+/// writable mapping. The dirty bit clears before the write, so a write during
+/// it stays dirty; a failed write is dirty again and is the answer. The caller
+/// holds a reference for the call: a freed object would take the frame with it.
 pub fn memobj_paged_writeback_ref(r: u32) -> Result<usize, PagedError> {
     let pages = {
         let regions = MEMOBJS.lock();
@@ -4310,15 +3517,11 @@ pub fn memobj_paged_writeback_ref(r: u32) -> Result<usize, PagedError> {
     Ok(written)
 }
 
-/// Give back the frames of up to `max_pages` clean cached pages, across every
-/// Paged object, and answer how many went. The memory-pressure entry of the
-/// page cache. A page goes if it is in the cache, is not dirty or under a
-/// writable mapping, is not being written back, and its object has no pinned
-/// holder (the mapping list could miss a PTE): the
-/// object's mapping list unmaps it from every address space first (the rmap),
-/// then the frame goes back to the allocator. The next
-/// use reads the page from the file again. Dirty pages stay: write them back
-/// first ([`memobj_paged_writeback_ref`]).
+/// Give back up to `max_pages` clean cached frames, across every Paged object.
+/// A page goes only if cached, not dirty, not under a writable mapping, not
+/// being written back, and its object has no pinned holder (the mapping list
+/// could miss a PTE): it is unmapped first, then the frame returns. Dirty pages
+/// stay ([`memobj_paged_writeback_ref`]).
 pub fn memobj_paged_drop_clean(max_pages: usize) -> usize {
     let mut dropped = 0usize;
     // In rounds of at most one batch of frames ([`Reclaim`]), each given back
@@ -4378,20 +3581,9 @@ fn paged_object_from(from: usize) -> Option<(usize, u32)> {
     (from..MAX_MEMOBJS).find(|&i| regions[i].active && regions[i].kind == MemKind::Paged).map(|i| (i, regions[i].ident))
 }
 
-/// The page cache's reclaim pass, stage 1 of memory reclaim (after the
-/// volatile objects give their frames up, before anything is compressed or
-/// swapped; `kernel/src/tasks/reclaim.rs`): write back every Paged object's dirty
-/// pages ([`memobj_paged_writeback_ref`]), then give back the frames of up to
-/// `max_pages` clean ones ([`memobj_paged_drop_clean`]). The order is the point:
-/// a page that was dirty a moment ago is clean now and can go in the same pass.
-/// Runs the file layer's I/O in the caller, with no lock held across it, so
-/// the caller is a task that may sleep and is never a real-time one.
-///
-/// The kernel's reference to each object (it is kernel-owned, and
-/// [`memobj_paged_close_ref`] is the one thing that ends it) holds it for the
-/// write-back; an object closed between the walk and its write-back answers
-/// stale and is skipped, and a close that finds a page being written back
-/// retries (it does not free the frame under the write).
+/// Write back every Paged object's dirty pages, then give back up to `max_pages`
+/// clean frames (a page just written can go in the same pass). No lock across
+/// the file I/O. An object closed between the walk and its write-back is skipped.
 pub fn memobj_paged_reclaim(max_pages: usize) -> PagedReclaim {
     let mut out = PagedReclaim::default();
     let mut from = 0;
@@ -4426,11 +3618,9 @@ pub fn memobj_paged_info_ref(r: u32) -> Result<PagedInfo, MemObjError> {
     Ok(info)
 }
 
-/// Give back the frames of pages `from_idx..` of the Paged object `o`, dirty
-/// ones too, after unmapping them from every address space that maps them.
-/// Their dirty bits go with them. `Busy`, with nothing dropped, while a holder
-/// is pinned (the mapping list could miss a PTE) or a page of the range is
-/// being written back (the write reads its frame without the lock).
+/// Unmap and drop pages `from_idx..` of Paged object `o`, dirty ones too.
+/// `Busy`, with nothing dropped, while a holder is pinned (the mapping list
+/// could miss a PTE) or a page of the range is being written back.
 fn paged_forget_locked(o: &mut MemObj, from_idx: usize) -> Result<Reclaim, MemObjError> {
     let mut freed = Reclaim::new();
     if from_idx >= o.page_count {
@@ -4462,13 +3652,9 @@ fn paged_page_of(o: &MemObj, st: &PagedState, byte: u64) -> usize {
     file_page.saturating_sub(st.first).min(o.page_count as u64) as usize
 }
 
-/// Forget the pages of the Paged object `r` names that hold a byte at or after
-/// file byte `from`, DIRTY ONES TOO and without writing them: the file changed
-/// under them or is gone (unlink, truncate, rename over it), and a dirty page
-/// written back later would put its bytes into whatever now has the file's
-/// name. Mappings of the pages are removed first. `from` before the window
-/// forgets all of it. `Obj(Busy)` while a page of the range is being written
-/// back or a holder is pinned: nothing was forgotten, the caller tries again.
+/// Forget pages of Paged object `r` at or after file byte `from`, dirty and
+/// unwritten: the file changed under them. Mappings go first. `Obj(Busy)` while
+/// a page is being written back or a holder is pinned: nothing was forgotten.
 pub fn memobj_paged_forget_ref(r: u32, from: u64) -> Result<(), PagedError> {
     let mut regions = MEMOBJS.lock();
     let i = paged_slot(&regions, r)?;
@@ -4482,21 +3668,11 @@ pub fn memobj_paged_forget_ref(r: u32, from: u64) -> Result<(), PagedError> {
     Ok(())
 }
 
-/// Attach the Paged object `r` names to a file of `new_size` bytes: the cache's
-/// reads and write-backs clamp to it from now on. The contract the file layer
-/// states for `PageCacheHooks::read`:
-///
-/// * the same size: nothing happens (one lock hold);
-/// * a LONGER file keeps its pages except the one that held the old end, which
-///   has zeros after the old end that are bytes now (the file was lengthened
-///   behind the cache), and the pages after it. The file is not refilled whole
-///   at every append;
-/// * a SHORTER file is another object: every page goes;
-/// * what is dirty is written back FIRST, at the old size, so no page leaves
-///   with its bytes unwritten and none is written past the end it had.
-///
-/// `Obj(Busy)` when a page that has to go keeps being dirtied or written back
-/// (a few passes), `Io` when the write-back fails (nothing changed).
+/// Attach Paged object `r` to a file of `new_size` bytes. The same size is a no-op.
+/// A longer file drops the old-end page (zeros past it are file bytes now) and
+/// the pages after it; a shorter file drops every page. Dirty pages are written
+/// back first, at the old size. `Obj(Busy)` if a page that must go stays dirty
+/// or in write-back; `Io` if write-back fails (nothing changed).
 pub fn memobj_paged_set_size_ref(r: u32, new_size: u64) -> Result<(), PagedError> {
     for _ in 0..PAGED_TRIES {
         let old = {
@@ -4531,12 +3707,9 @@ pub fn memobj_paged_set_size_ref(r: u32, new_size: u64) -> Result<(), PagedError
     Err(MemObjError::Busy.into())
 }
 
-/// End the page cache of one window: write back what is dirty, then let go of
-/// the kernel's reference, which frees the frames. The last reference only:
-/// `Obj(Busy)` while another task holds one (it is still using the pages; the
-/// dirty ones are not lost, the object stays) or after a few passes that each
-/// found the pages dirty again. A write-back error is the answer and the object
-/// stays.
+/// End one window's page cache: write back, then drop the kernel's reference.
+/// `Obj(Busy)` while another task holds a reference, or after a few passes that
+/// each found the pages dirty again. A write-back error leaves the object.
 pub fn memobj_paged_close_ref(r: u32) -> Result<(), PagedError> {
     for _ in 0..PAGED_TRIES {
         memobj_paged_writeback_ref(r)?;
@@ -4560,24 +3733,16 @@ pub fn memobj_paged_close_ref(r: u32) -> Result<(), PagedError> {
     Err(MemObjError::Busy.into())
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Volatile objects: memory that may be dropped under pressure
-// ──────────────────────────────────────────────────────────────────────────
-//
-// Module doc, "Volatile objects", says what the state is. The purge is the
-// third of the object table's reclaim entries, beside `memobj_paged_drop_clean`
-// (a clean cache page: re-read from the file) and the compressed pool (an
-// anonymous region page: restored on a fault): it is the one that needs no
-// copy and no I/O, because the owner can rebuild what it dropped.
+// The purge writes nothing: the owner rebuilds what it dropped. Beside it, a
+// clean cache page is re-read and a compressed page is restored on a fault.
 
 /// `Rule::Purge`'s `what`: the page cache.
 const PURGE_PAGE_CACHE: u64 = 1;
 /// `Rule::Purge`'s `what`: anonymous pages (a volatile object's).
 const PURGE_ANON: u64 = 2;
 
-/// The `Rule::Purge` record of `pages` pages dropped, subject Domain `key` (0:
-/// the whole machine). Written with no table lock held: a record may be flushed
-/// to the medium. Nothing for no pages.
+/// One `Rule::Purge` for `pages` dropped, Domain `key` (0: the machine).
+/// No lock held: a record may flush to the medium. Nothing for no pages.
 fn record_purge(key: u32, what: u64, pages: usize) {
     if pages != 0 {
         let bytes = (pages * azos_arch::PAGE_SIZE) as u64;
@@ -4585,14 +3750,10 @@ fn record_purge(key: u32, what: u64, pages: usize) {
     }
 }
 
-/// Mark the volatile object `r` names droppable (`volatile`: the owner does not
-/// need its contents now) or in use again (`!volatile`). Answers whether the
-/// object was purged: `true` means its contents are gone for good and the state
-/// did not change (module doc). `BadArg` for an object created without
-/// [`ATTR_VOLATILE`]; `Cap(MissingPerms)` unless `tid` is the object's owner
-/// (the one who made it, or received its owning reference by a MOVE): a
-/// holder that only shares the object must not make it droppable under the
-/// others.
+/// Mark volatile object `r` droppable (`volatile`) or in use (`!volatile`).
+/// `true`: already purged, contents gone, state unchanged. `BadArg` without
+/// [`ATTR_VOLATILE`]. `Cap(MissingPerms)` unless `tid` owns it: a share must
+/// not make it droppable under the others.
 pub fn memobj_set_volatile_ref(tid: u32, r: u32, volatile: bool) -> Result<bool, MemObjError> {
     let key = holder_key(tid).ok_or(MemObjError::Closed)?;
     let mut regions = MEMOBJS.lock();
@@ -4611,15 +3772,11 @@ pub fn memobj_set_volatile_ref(tid: u32, r: u32, volatile: bool) -> Result<bool,
     Ok(false)
 }
 
-/// Keep a volatile object from being purged while a mapping of it is built.
-/// A mapper reads the frames' addresses, installs page-table leaves and only
-/// then books the mapping ([`memobj_note_mapping_ref`]); a purge in between
-/// finds no mapping to remove and frees the frames under the leaves. This takes
-/// the kernel's own reference (which [`memobj_purge_volatile`] respects), and
-/// the caller gives it back with [`memobj_frames_unpin`] once the mapping is
-/// booked or undone. `Ok(false)` for an object that is not volatile (nothing
-/// to give back), `Purged` for one already purged (nothing to map), `Closed`
-/// when the holder table is full.
+/// Keep a volatile object from being purged while its mapping is built.
+/// Leaves are installed before the record is booked; a purge in between would
+/// free frames under them. Takes the kernel reference [`memobj_purge_volatile`]
+/// respects; give it back with [`memobj_frames_unpin`]. `Ok(false)` if not
+/// volatile, `Purged` if already gone, `Closed` if the holder table is full.
 pub fn memobj_pin_for_map(r: u32) -> Result<bool, MemObjError> {
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
@@ -4688,14 +3845,10 @@ fn purge_locked(o: &mut MemObj) -> (u32, usize, Reclaim) {
     (key, pages, freed)
 }
 
-/// Drop the frames of volatile objects until `max_pages` pages are free again
-/// or none is left to take; the pages freed. The memory-pressure entry of the
-/// volatile objects: stage 0 of a reclaim pass, before the page cache is
-/// written and before anything is compressed, because nothing is written or
-/// copied. `mem_locked` answers whether a Domain is on a `mem = "locked"` row
-/// (`azos_sched::domain::mem_locked`): its objects stay. One `Rule::Purge`
-/// record per object, written with no lock held. An object is dropped whole,
-/// so the answer may exceed `max_pages` by less than one object.
+/// Drop volatile objects until `max_pages` pages are free, or none is left.
+/// Stage 0: nothing is written. `mem_locked` keeps a `mem = "locked"` Domain.
+/// One `Rule::Purge` record per object, lock not held. An object goes whole, so
+/// the answer may pass `max_pages` by less than one object.
 pub fn memobj_purge_volatile(max_pages: usize, mem_locked: fn(u32) -> bool) -> usize {
     let mut freed = 0usize;
     let mut from = 0usize;
@@ -4723,10 +3876,8 @@ pub fn container_ident(container: u64) -> Option<u32> {
     (container & 1 == 1).then_some((container >> 1) as u32)
 }
 
-/// Does a Domain's storm reach this object at all: charged to `key`, Anon,
-/// opted in, with no holder that pins its memory? The part of eligibility that
-/// holds for as long as the object does; `swap_ready` is the part that changes
-/// from moment to moment.
+/// Charged to `key`, Anon, opted in, and no holder pins its memory. The stable
+/// half of eligibility; [`swap_ready`] is the half that changes.
 ///
 /// Canary `swappable-ignored-canary`: the attribute is not read, so a plain
 /// object is taken like an opted-in one. Canary `object-mapper-pin-canary`:
@@ -4787,13 +3938,9 @@ pub struct AgedObject {
     pub accessed: u64,
 }
 
-/// The next swappable object of the Domain `key` at or after slot `from`, with
-/// its resident pages and the pages its mappers used since the last pass.
-/// `harvest(root, va, pages)` is the Accessed-bit harvest of one mapping
-/// (`Mmu::harvest_accessed`); it runs for each recorded mapping of the object
-/// with the table locked, so no address space ends under it (a holder's record
-/// goes before its root does). The slots say what is resident, and a leaf is
-/// only where the bit lives. `None` when no object is left.
+/// The next swappable object of Domain `key` at or after slot `from`: resident
+/// pages, and pages mappers used since the last pass. `harvest` runs under the
+/// table lock. `None` when no object is left.
 pub fn memobj_age_next(key: u32, from: usize, harvest: &dyn Fn(usize, usize, usize) -> u64) -> Option<AgedObject> {
     let regions = MEMOBJS.lock();
     let i = (from..MAX_MEMOBJS).find(|&i| swap_candidate(&regions[i], key))?;
@@ -4822,12 +3969,9 @@ pub fn memobj_swap_owned(container: u64, key: u32) -> bool {
     live_index(&regions, r).is_ok_and(|i| swap_candidate(&regions[i], key))
 }
 
-/// Take page `idx` of the object `ident` names out of every mapping, for the
-/// storm of the Domain `key` to store: the frame, which is the caller's now (the
-/// page is in transit). Anything else leaves things as they were, when the object is not the
-/// storm's, something is in flight on it (`swap_ready`), or the page is not
-/// resident (a frame an object keeps is shared with a clone only under
-/// `cow_shared`, which `swap_candidate` refuses).
+/// Take page `idx` of `ident` out of every mapping for Domain `key`'s storm.
+/// The frame is the caller's and the page is in transit. Otherwise nothing
+/// moves: not the storm's, something in flight ([`swap_ready`]), or not resident.
 pub fn memobj_swap_take(ident: u32, idx: usize, key: u32) -> Take {
     let mut regions = MEMOBJS.lock();
     let Ok(i) = live_index(&regions, ident) else { return Take::Not };
@@ -4844,17 +3988,12 @@ pub fn memobj_swap_take(ident: u32, idx: usize, key: u32) -> Take {
     if !swap_ready(o, idx) || o.frame(idx).is_none() || o.transit & bit != 0 {
         return Take::Not;
     }
-    // Every recorded mapping loses its leaf in this hold, before the frame
-    // stops being the object's: no fault installs one again (it finds
-    // `transit`), and no walk through a record finds one. The stale entries
-    // other harts may hold are shot down after the hold, so no fault, map or
-    // object call waits behind the IPIs. Canary `swap-rmap-skip-canary`: the
-    // leaves stay.
+    // Leaves go in this hold, before the frame stops being the object's
+    // (`transit` blocks a new install); the shootdown is after, so no call
+    // waits behind the IPIs. Canary `swap-rmap-skip-canary`: the leaves stay.
     let mut shots: [Shot; MAX_MEMOBJ_HOLDERS] = [None; MAX_MEMOBJ_HOLDERS];
     if !cfg!(feature = "swap-rmap-skip-canary") && !clear_frame_in(o, idx, &mut shots) {
-        // A mapping reaches the frame through something the clear may not
-        // touch: the frame stays the object's. The leaves that did go are shot
-        // down (the next touch installs them again).
+        // A leaf the clear may not touch: the frame stays. Leaves that did go are shot down.
         drop(regions);
         shoot_down(&shots);
         return Take::Not;
@@ -4979,15 +4118,10 @@ pub fn memobj_fault_look(r: u32, root: usize, idx: usize) -> ObjLook {
     }
 }
 
-/// Does the recorded mapping of the address space `root` still reach page `idx`
-/// of the object `r` names, with `frame` as the page's frame? The check that
-/// covers a leaf a fault wrote: from the moment it holds under the table lock,
-/// an unmap, a revoke or a take finds the leaf through the same record.
-///
-/// A leaf that `write`s must be one the record still allows: a protect that ran
-/// after the fault looked rewrote the leaves that existed and the record, and
-/// this leaf was not yet one of them. Canary `swap-access-unchecked-canary`:
-/// the access is not compared.
+/// Does address space `root`'s record still reach page `idx` of `r` as `frame`?
+/// From the moment this holds under the table lock, an unmap, a revoke or a take
+/// finds that leaf. A `write` leaf must be one the record still allows.
+/// Canary `swap-access-unchecked-canary`: the access is not compared.
 pub fn memobj_maps_frame(r: u32, root: usize, idx: usize, frame: usize, write: bool) -> bool {
     // Canary `swap-cover-unchecked-canary`: a leaf is never found uncovered.
     if cfg!(feature = "swap-cover-unchecked-canary") {
@@ -5069,13 +4203,9 @@ fn out_object(from: usize, holds: impl Fn(&MemHolder) -> bool) -> Option<(usize,
         .map(|i| (i + 1, regions[i].ident, regions[i].page_count))
 }
 
-/// Does `tid`, which holds the object `r` names, pin its memory while a page of
-/// the object is out or moving? A process pins what it maps from its admission
-/// (a real-time class, a locked Domain), which brings its pages back
-/// (`pager::restore_objects_of`, `pager::restore_domain_objects`); a map or an
-/// inheritance after it does not wait for a restore, it is refused. From the
-/// moment the holder's reference exists no take reaches the object, so a
-/// `false` stays true for as long as the process pins.
+/// Does `tid`, holding `r`, pin its memory while a page is out or moving?
+/// Admission brings those pages back; a later map is refused rather than waited.
+/// Once the holder exists no take reaches the object.
 pub fn memobj_pins_with_pages_away(tid: u32, r: u32) -> Result<bool, MemObjError> {
     let pins = memobj_holder_pins(tid);
     let regions = MEMOBJS.lock();
@@ -5131,15 +4261,7 @@ fn away_pages(o: &MemObj) -> u32 {
     if cfg!(feature = "swap-away-guards-canary") { 0 } else { (o.out | o.transit).count_ones() }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Cap<Shm> typed wrappers
-// ──────────────────────────────────────────────────────────────────────────
-//
-// Same shape as `port_*_cap`: each typed entry validates the cap against
-// the caller's per-task `CapTable`, then delegates to the existing
-// integer-handle logic. `memobj_create_cap` allocates a region *and* mints
-// the cap atomically (it cannot leave a region orphaned on cap-table
-// exhaustion — the region is freed if the grant fails).
+// `memobj_create_cap` mints the cap with the region and frees the region if the grant fails.
 
 /// Errors returned by the typed `shm_*_cap` functions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -5228,15 +4350,13 @@ mod tests {
     use crate::cap::{Cap, CapPerms};
     use crate::cap_store;
 
-    // `tests/host/ipc-tests`' scheduler shim maps a TID below `MAX_TASKS` to
-    // the task-pool slot of the same number.
+    // A TID below `MAX_TASKS` is the task-pool slot of the same number.
     const A: u32 = 21;
     const B: u32 = 22;
     const C: u32 = 23;
     const STALE: MemObjError = MemObjError::Cap(CapError::Stale);
 
-    /// The crate-wide serial lock (the page shim is shared with the io_ring
-    /// and port suites), an empty region table and three empty cap tables.
+    /// The page shim is shared with the io_ring and port suites.
     fn setup() -> std::sync::MutexGuard<'static, ()> {
         let g = crate::harness::serial();
         __memobj_reset_for_tests();
@@ -5246,23 +4366,17 @@ mod tests {
         g
     }
 
-    /// The op a map resolves with (`SYS_MO_MAP`: the class-only op of `CTL`).
     const MAP_OP: u16 = azos_abi::invoke::op(azos_abi::cap::CapKind::MemObj, azos_abi::invoke::CLASS_CTL, 0);
 
-    /// A region created by `tid` through the typed path: its capability and the
-    /// packed reference the capability stores.
     fn create(tid: u32) -> (Cap<Shm>, u32) {
         let cap = memobj_create_cap(tid, 1, &MemSpec::anon(MemPerms::ReadWrite)).expect("create");
         (cap, cap_store::get(tid, cap, CapPerms::READ).expect("a fresh capability resolves"))
     }
 
-    /// Another holder's capability for `r`, minted the way every packed
-    /// capability is.
     fn mint(tid: u32, r: u32) -> Cap<Shm> {
         objref::grant_packed::<Shm>(tid, CapPerms::RW, r).expect("mint")
     }
 
-    /// `memobj_acquire_cap` through `tid`'s own table; answers the page count.
     fn acquire(tid: u32, cap: Cap<Shm>) -> Result<usize, MemObjError> {
         cap_store::with_table(tid, |t| memobj_acquire_cap(tid, t, cap, azos_abi::invoke::MEMOBJ_ACQUIRE))
             .expect("a live tid")
@@ -5277,7 +4391,6 @@ mod tests {
         memobj_info(shm_id).map(|(_, refs, _)| refs)
     }
 
-    /// Holder rows of `r` that carry a reference.
     fn rows(r: u32) -> usize {
         let regions = MEMOBJS.lock();
         let i = live_index(&regions, r).expect("a live object");
@@ -5298,10 +4411,6 @@ mod tests {
         }
     }
 
-    /// **Two threads of one Domain are one holder.** B is a thread of A's
-    /// Domain: its acquire joins A's row, so the object has one row with two
-    /// references, and the holder is the Domain, not either thread.
-    ///
     /// **Canary.** `memobj-holder-per-thread-canary`: holders are keyed by the
     /// thread again, so B takes a row of its own.
     #[test]
@@ -5320,11 +4429,6 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(r)), None, "the last member took the references with it");
     }
 
-    /// **A TID that names no live task books nothing.** The host shim's Domain
-    /// key of A is `A << 16 | A`, and a TID with that value, which names no
-    /// task, is refused for every call: it neither joins A's row nor gives back
-    /// A's reference, and it creates nothing.
-    ///
     /// **Canary.** `memobj-holder-tid-fallback-canary`: the dead TID keys its
     /// own row, which is A's.
     #[test]
@@ -5342,10 +4446,6 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(r)), None);
     }
 
-    /// **A thread's exit keeps the Domain's references.** The exit hook runs for
-    /// every thread; B leaves while A is still in the Domain, and A's reference
-    /// and the object are still there. The leader's exit, alone, releases them.
-    ///
     /// **Canary.** The guard in `memobj_release_all` dropped: B's exit gives the
     /// Domain's references back (see `memobj-release-at-thread-exit-canary`).
     #[test]
@@ -5361,10 +4461,6 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(r)), None);
     }
 
-    /// **The Domain's charge comes back once, with its last member.** A makes a
-    /// two-page object and B, a thread of its Domain, takes a reference. B's exit
-    /// returns nothing; A's, the last, returns the two frames, once.
-    ///
     /// **Canary.** `memobj-release-at-thread-exit-canary`: B's exit releases the
     /// Domain's references and the frames go back while A still holds the object.
     #[test]
@@ -5383,10 +4479,6 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(r)), None);
     }
 
-    /// **The MOVE receiver is a Domain.** C moves to a thread D of B's Domain;
-    /// the owner is B's Domain, and a MOVE from B to D is no move at all (one
-    /// Domain).
-    ///
     /// **Canary.** `memobj-holder-per-thread-canary`: B and D are two holders,
     /// so the second MOVE goes through.
     #[test]
@@ -5403,9 +4495,6 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(r)), None);
     }
 
-    /// **The quota is the Domain's.** A's Domain fills its quota; its thread B
-    /// cannot make one more, and another Domain still can.
-    ///
     /// **Canary.** `memobj-holder-per-thread-canary`: B is a fresh owner with a
     /// quota of its own.
     #[test]
@@ -5421,16 +4510,8 @@ mod tests {
         assert_eq!((made.len(), refs(LAYOUT.idx(other))), (MAX_MEMOBJS_PER_DOMAIN, None));
     }
 
-    /// **OVSwrap review F5: the notify word is read with its page pinned.**
-    /// `memobj_with_word_ref` runs its closure with the region table locked, so a
-    /// last-holder release (which frees frames only under that lock) cannot
-    /// land between the lookup and the load. Asserted from inside the closure:
-    /// the table's lock is held. The word read is the one written through the
-    /// region's own page, and an offset past the region answers `None`.
-    ///
     /// **Canary (by hand).** In `memobj_with_word_ref`, `drop(regions)`
-    /// before calling `f` (the old shape: address under the lock, load after):
-    /// red on "the region table was unlocked during the load".
+    /// before calling `f`: red on "the region table was unlocked during the load".
     #[test]
     fn the_notify_word_is_loaded_with_the_region_table_locked() {
         let _g = setup();
@@ -5451,14 +4532,6 @@ mod tests {
         assert_eq!(memobj_with_word_ref(r, 6, |w| w.load(Ordering::Acquire)), Ok(None));
     }
 
-    /// **A span is the region's own memory, under the table lock, and only
-    /// when the kernel may use it whole.** The closure's address is the
-    /// region's first frame through the direct map and the table is locked
-    /// across it; a span longer than the region, a read-only region, a frame
-    /// shared with a clone and frames that are not contiguous are each `None`
-    /// (a ring would otherwise be written in pieces, or into the clone's data);
-    /// a released region is `Stale`, never an address.
-    ///
     /// **Canary (by hand).** Drop the `cow_shared` test: the shared region
     /// hands out its address. Drop the contiguity loop: the broken region does.
     #[test]
@@ -5524,20 +4597,6 @@ mod tests {
         assert_eq!(memobj_with_span_ref(r, 8, |_| ()), Err(STALE), "a released region is never an address");
     }
 
-    /// **The notify word is the word the mapping shows.** For
-    /// every 4-aligned offset of a multi-page region, at the start, middle and
-    /// end of each page: a word written through the mapped address
-    /// (`memobj_with_mapped_word`, the futex paths' access) is the word
-    /// `memobj_with_word_ref` reads at the region offset `memobj_resolve_mapped`
-    /// names, and the first offset past the region is `None`.
-    /// Both split the offset with the build's granule.
-    ///
-    /// At the default 4 KiB host page the old fixed 4096 agreed by accident;
-    /// [`no_fixed_page_size_in_the_offset_split`] is the half that is red on
-    /// the old code there. At 16 KiB (`tests/host/ipc-tests`, `cargo
-    /// test --release --features page-16k --lib`) this one is red on the old
-    /// code too ("offset 0x2004: the notify word is not the mapped word",
-    /// run by hand).
     #[test]
     fn the_notify_word_is_the_word_the_mapping_shows_on_every_page() {
         let _g = setup();
@@ -5562,12 +4621,6 @@ mod tests {
         assert_eq!(memobj_with_mapped_word(A, VA + PAGES * page, false, |_, _, w| w.load(Ordering::Acquire)), Ok(None));
     }
 
-    /// **A mapping that starts inside the object is found from its own page.**
-    /// A piece of a file mapping starts at the page of its cache window it
-    /// begins at: the futex key is the byte offset in the object, the pages a
-    /// reclaim unmaps are the mapped ones at their own addresses, and a page
-    /// before or after the mapping is not reached.
-    ///
     /// **Canary (by hand).** `map_off` ignored in `mapped_word_locked`, or in
     /// `maps_page`: red.
     #[test]
@@ -5597,17 +4650,9 @@ mod tests {
         assert!(!writable_mapped(region, 1) && !writable_mapped(region, 0));
     }
 
-    /// The source half of the fix above: the two functions that split a
-    /// region offset into (frame, offset in frame), `memobj_with_word_ref` and
-    /// `mapped_word_locked` (the mapped-address half of `memobj_resolve_mapped`
-    /// and `memobj_with_mapped_word`), both take the granule from
-    /// `azos_arch::PAGE_SIZE`, and neither carries a page size of its
-    /// own. Red on the old `memobj_with_word_ref` (`const PAGE: usize = 4096`).
-    ///
-    /// Both also index the slots with a page number derived from a ring-3
-    /// value, so both mask it after the bounds check (Spectre v1, Kconfig
-    /// `MITIGATION_SPECTRE_V1_INDEX`). A speculative load is invisible to any
-    /// host test, so the mask's presence is asserted in the source.
+    /// Both split a region offset on `azos_arch::PAGE_SIZE` and mask the page
+    /// index after the bounds check (Spectre v1; a speculative load is invisible
+    /// here, so the mask is asserted in the source).
     /// **Canary.** Delete the `array_index_nospec` line from
     /// `memobj_with_word_ref`: red, naming it.
     #[test]
@@ -5631,9 +4676,7 @@ mod tests {
         }
     }
 
-    /// What `memobj_resolve_mapped` answered before its cache (front
-    /// futex-shm-word): the scan of every holder of every region, kept here as
-    /// the reference the cache is held to.
+    /// The uncached scan [`memobj_resolve_mapped`]'s cache is held to.
     fn resolve_by_scan(tid: u32, va: usize) -> Option<(u32, usize)> {
         let page = azos_arch::PAGE_SIZE;
         let regions = MEMOBJS.lock();
@@ -5658,14 +4701,6 @@ mod tests {
         None
     }
 
-    /// **The resolution cache answers what the scan answers.** Three processes
-    /// (two of them on one cache entry) map, unmap, release and recreate three
-    /// regions at random, and after every step ask about addresses in, between
-    /// and around their mappings; each answer is the uncached scan's
-    /// ([`resolve_by_scan`]). A futex call asks on every wait and wake, so a
-    /// wrong cached answer is a wait keyed where no wake looks, or a wake of
-    /// another region's waiters.
-    ///
     /// Canary `memobj-resolve-stale-canary`: a new mapping does not move
     /// `map_epoch`, so a cached gap keeps answering "no mapping" over it: red.
     #[test]
@@ -5728,12 +4763,6 @@ mod tests {
         assert!(hits > 700 && misses > 7000, "{hits} mapped answers, {misses} unmapped");
     }
 
-    /// **A failed map's leaves and the kernel's own use fix the frames.** Neither
-    /// has a record: a failed map cannot name its partial leaves, a registered
-    /// ring buffer holds frame addresses. A clone made under them copies, and a
-    /// share made before them is not broken, which would drop the frame from the
-    /// object while something still uses it.
-    ///
     /// Canary `memobj-map-unrecorded-canary`: red.
     #[test]
     fn a_failed_map_and_a_kernel_pin_keep_the_frames_where_they_are() {
@@ -5769,10 +4798,6 @@ mod tests {
         memobj_frames_unpin(pinned);
     }
 
-    /// **The kernel's write hold addresses each page of an object whose frames
-    /// are not in order**, covers a partial last page, leaves the table free
-    /// while the kernel writes, and keeps the frames when the owner lets go.
-    ///
     /// Canary `memobj-write-first-frame-canary` (page `k` is the first frame plus
     /// `k` pages): red.
     #[test]
@@ -5794,11 +4819,6 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), 0, "and gives them back");
     }
 
-    /// **The kernel's write hold refuses what it must not write**, and a refusal
-    /// holds nothing: an object that is read-only, shares a frame with a clone,
-    /// is hidden from the kernel, is a page cache's, has a page with no frame,
-    /// is shorter than the span or the room.
-    ///
     /// Canary: drop the `Paged` test in `memobj_write_pin`: red.
     #[test]
     fn a_write_hold_refuses_what_the_kernel_must_not_write_and_holds_nothing() {
@@ -5839,9 +4859,6 @@ mod tests {
         assert_eq!(memobj_write_pin(rw, 1, &mut out), Err(MemObjError::Cap(CapError::Stale)), "a released object");
     }
 
-    /// **A purge leaves an object with a map in flight**, and a map does not start
-    /// on a purged one.
-    ///
     /// Canary `memobj-map-unrecorded-canary`: red.
     #[test]
     fn a_map_in_flight_keeps_a_volatile_object_from_being_purged() {
@@ -5857,11 +4874,6 @@ mod tests {
         assert_eq!(memobj_map_begin_ref(A, r, false, &mut pages), Err(MemObjError::Purged));
     }
 
-    /// **A write map does not start over frames a clone shares**, whatever the
-    /// caller saw before the hold: a clone that lands after the caller's break and
-    /// before its begin leaves the object shared, and the begin refuses it (`Busy`)
-    /// without marking the holder or handing out a frame. A read map still starts.
-    ///
     /// **Canary (by hand).** Drop the `cow_shared` test in
     /// `memobj_map_begin_ref`: the write map starts on the clone's frame.
     #[test]
@@ -5884,9 +4896,7 @@ mod tests {
         assert_eq!(memobj_release_ref(A, second), Ok(()));
     }
 
-    /// A child's page table as the inheritance tests see it: one leaf per page,
-    /// named by the object's frames unless told otherwise, and what runs while
-    /// the copy is made (another hart).
+    /// One leaf per page, and what runs while the copy is made.
     struct ModelLeaves {
         frames: Vec<usize>,
         leaves: Vec<Option<(usize, bool)>>,
@@ -5928,15 +4938,6 @@ mod tests {
         }
     }
 
-    /// **A fork child's inherited mapping counts from before its leaves are
-    /// copied, and books the parent's access as it is at the booking.** A
-    /// clone taken while the copy is made copies, even when the parent's own
-    /// mapping turns read-only meanwhile; the booking takes the parent's record,
-    /// never a writable one over frames a clone shares, only over the object's
-    /// frames and only where the leaves were copied from, and a leaf that
-    /// refuses write leaves the child read-only, as its record says. Every
-    /// refusal removes the copied leaves.
-    ///
     /// Canary `memobj-inherit-unmarked-canary`: the clone shares the frame.
     /// **Canary (by hand).** Copy before the mark in `memobj_inherit_ref`: the
     /// clone shares the frame.
@@ -6006,8 +5007,6 @@ mod tests {
         assert_eq!(memobj_take_mapping_ref(A, r), Ok(Some((VA, 1))));
     }
 
-    /// **An exit ends a map left in flight**: its references go back with the
-    /// others, or the object would outlive the task.
     #[test]
     fn an_exit_releases_a_holder_with_a_map_in_flight() {
         let _g = setup();
@@ -6019,14 +5018,6 @@ mod tests {
         assert!(memobj_describe_ref(r).is_err(), "the object outlived its only holder");
     }
 
-    /// **A process that alternates a shm word and a private word keeps both
-    /// answers** (front memobj-multihart). A process with a shm ring and its
-    /// own mutexes calls futexes on both; with one remembered answer per
-    /// process each call evicted the other's, and every futex wake scanned
-    /// the whole region table under `MEMOBJS` (the vsbench `scale futex`
-    /// lanes alternate the two: about 3,200 instructions a wake on riscv64,
-    /// against 789 for a wake that repeats its word).
-    ///
     /// Canary `memobj-resolve-one-answer-canary`: one answer a process: red.
     #[test]
     fn a_process_alternating_a_shm_word_and_a_private_word_keeps_both_answers() {
@@ -6051,11 +5042,8 @@ mod tests {
         assert!(memobj_resolve_mapped(A, VA).is_some());
     }
 
-    /// **The resolution cache has Kconfig `MEMOBJ_RESOLVE_WAYS` entries.** As
-    /// many processes as there are ways each keep their own remembered answer;
-    /// one more, whose id picks the first one's entry, takes it over. Run at a
-    /// value other than the default (a `.config` with `MEMOBJ_RESOLVE_WAYS=5`)
-    /// it fails when the table is sized or indexed by a literal instead.
+    /// Fails when the table is sized or indexed by a literal instead of
+    /// `MEMOBJ_RESOLVE_WAYS`.
     #[test]
     fn the_resolve_cache_keeps_one_process_per_kconfig_way() {
         let _g = setup();
@@ -6072,13 +5060,6 @@ mod tests {
         assert!(!kept(A), "process {A} kept its entry past {ways} ways: the cache is wider than Kconfig says");
     }
 
-    /// **A shm word is written only where the user could store.** The Linux PI
-    /// calls swap their word through the kernel's map of the frame
-    /// (`memobj_with_mapped_word(.., true, ..)`), which no PTE stops: so the
-    /// mapping must be writable now, the object writable, and the page not
-    /// shared with a clone. Before front futex-shm-word nothing was checked:
-    /// `FUTEX_LOCK_PI` on a word of a read-only mapping (a server's published
-    /// page) stored the caller's TID into it. Reads are allowed on all three.
     #[test]
     fn a_mapped_word_is_written_only_through_a_writable_mapping() {
         let _g = setup();
@@ -6110,12 +5091,6 @@ mod tests {
         assert_eq!(load(VA), Some(7));
     }
 
-    /// (1) A region freed and recreated at the same index is another object:
-    /// the old capability is `Stale` in the creator's table and in a second
-    /// task's table, and the new region gains no reference. The frees go
-    /// through the untyped `memobj_release`, which revokes nothing, so only the
-    /// generation can refuse.
-    ///
     /// **Canary.** Drop `regions[i].generation != g` from `live_index`: both
     /// old capabilities acquire the new region.
     #[test]
@@ -6138,11 +5113,6 @@ mod tests {
         assert_eq!(release(C, cap_c), Ok(()));
     }
 
-    /// (2) A kernel-context release of the last reference, with no recreate,
-    /// stales a ring-3 holder: the freed slot's generation is 0. (The pool
-    /// reads no caller identity; the kernel context is the caller the
-    /// syscall-layer residual named.)
-    ///
     /// **Canaries.** Keep the generation across `*region = MemObj::empty()`
     /// in `release_locked`: the slot's generation reads non-zero. Resolve by
     /// index only (drop the `g == 0`, active and generation tests from
@@ -6159,9 +5129,6 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(r)), None, "nothing was booked on the freed slot");
     }
 
-    /// (3) The exit of the last holder (`memobj_release_all`) stales the
-    /// capabilities in other tables.
-    ///
     /// **Canary.** `break` in `memobj_release_all` right after `memobj_take_mapping`:
     /// the region stays live and B's acquire reads `Ok(1)`.
     #[test]
@@ -6174,10 +5141,6 @@ mod tests {
         assert_eq!(acquire(B, in_b), Err(STALE));
     }
 
-    /// (4) One holder's release, typed or at exit, leaves the other holders'
-    /// capabilities live: the generation is cleared with the last reference
-    /// only.
-    ///
     /// **Canary.** Clear `region.generation` where a holder's `refs` reaches 0
     /// in `release_locked`: A's acquires read `Stale`.
     #[test]
@@ -6196,10 +5159,6 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(r)), Some(3), "A's create reference and two acquires");
     }
 
-    /// The typed release gives back every reference its holder booked (the
-    /// creation reference and two acquires here) and no other holder's: B's
-    /// capability still resolves, and B's release frees the region.
-    ///
     /// **Canaries.** Give back one reference in `memobj_release_cap`
     /// (`memobj_release_ref`): the count after A's release reads `Some(3)`. Give
     /// back the region's whole count in `release_holder_locked`: it reads `None`.
@@ -6223,10 +5182,6 @@ mod tests {
         assert_eq!(__memobj_generation_for_tests(idx), 0);
     }
 
-    /// A pinned reference (a map that failed part-way) survives the typed
-    /// release and goes at the exit; a recorded mapping refuses the typed
-    /// release and gives back nothing.
-    ///
     /// **Canary.** Ignore `pinned` in `release_holder_locked`: the count after
     /// A's release reads `None`.
     #[test]
@@ -6251,16 +5206,6 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(rc)), None);
     }
 
-    /// (6) The fix: a slot that reaches
-    /// `LAYOUT.gen_max()` is swept **at its own index only**
-    /// (`objref::sweep_index`) and reused from generation 1 — instead of the
-    /// old design's pool-wide counter, whose exhaustion swept every `Cap<Shm>`
-    /// in every table, live or not. A's churn on slot 1 crosses the same
-    /// ceiling; B's capability and an unrelated `Cap<IoRing>`, both on/at
-    /// index 0, read exactly as before it. C's stale capability on slot 1's
-    /// previous incarnation — the targeted sweep's one job — is gone
-    /// afterward, and slot 1 itself comes back, not lost.
-    ///
     /// **Canary.** Drop the `regions.next_gen[i] != 0` guard from
     /// `create_core`'s free-slot scan: a concurrent create could select slot 1
     /// while it is mid-sweep.
@@ -6268,13 +5213,11 @@ mod tests {
     fn a_slots_own_wrap_sweeps_only_that_index_and_the_slot_still_comes_back() {
         let _g = setup();
 
-        // B's region: the "other task's live capability" the old sweep
-        // revoked. Created first so it lands on slot 0.
+        // Created first so it lands on slot 0.
         let (cap_b, r_b) = create(B);
         assert_eq!(LAYOUT.idx(r_b), 0, "precondition: B's region is slot 0");
         let ring: Cap<IoRing> = cap_store::grant(B, CapPerms::RW, objref::IO_RING.pack(1, 5)).unwrap();
 
-        // A churns slot 1 right up to and past its own generation ceiling.
         let (cap_a1, r1) = create(A);
         assert_eq!(LAYOUT.idx(r1), 1, "precondition: A's churn lands on slot 1");
         assert_eq!(release(A, cap_a1), Ok(()));
@@ -6288,12 +5231,10 @@ mod tests {
         let (cap_a3, r1) = create(A);
         assert_eq!(LAYOUT.idx(r1), 1);
         assert_eq!(LAYOUT.gen(r1), LAYOUT.gen_max(), "the last generation slot 1 can carry");
-        // C holds a capability on THIS incarnation, already unreachable
-        // through the generation compare the moment it is released below.
+        // C's capability is on this incarnation; the release below makes it stale.
         let in_c = mint(C, r1);
         assert_eq!(release(A, cap_a3), Ok(()));
 
-        // The next create on slot 1 wraps: swept at index 1 only, then reused.
         let (_cap_a4, r_new) = create(A);
         assert_eq!(LAYOUT.idx(r_new), 1, "the slot comes back — no permanent loss");
         assert_eq!(LAYOUT.gen(r_new), 1, "reused from generation 1 after its own wrap");
@@ -6305,9 +5246,6 @@ mod tests {
         assert_eq!(memobj_ref(1), Some(r_new), "slot 1 now answers for the new incarnation");
     }
 
-    /// (7) A bare index (generation 0) resolves to nothing, whether its slot is
-    /// live or free.
-    ///
     /// **Canary.** Drop `g == 0` and the generation compare from `live_index`:
     /// the bare capability acquires A's live region.
     #[test]
@@ -6323,10 +5261,6 @@ mod tests {
         assert_eq!(refs(idx), Some(1), "no reference was booked");
     }
 
-    /// The packed-reference forms answer like their index forms for a live
-    /// reference, and `Stale` for an old one without touching the region now
-    /// at that index.
-    ///
     /// **Canary.** Resolve `memobj_note_mapping_ref` by `objref::idx` instead of
     /// `live_index`: the stale note reads `Ok(false)`.
     #[test]
@@ -6359,21 +5293,10 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(new)), Some(1));
     }
 
-    // ── One zero per page, none with interrupts off ───────────────────────
-    //
-    // `create_core` no longer zeroes; `pmm::alloc_page` does. What these
-    // tests can prove on the host is that shm RELIES on the allocator's zero
-    // and returns every page it took on each refusal path. That the kernel's
-    // real allocator zeroes is `tests/host/mm-tests`
-    // (`a_reallocated_page_is_zeroed_not_the_old_content`), on the real
-    // `pmm.rs`; the page shim here zeroes in `alloc_page` to match it.
+    // The host shim zeroes in `alloc_page`. The kernel's zero is `tests/host/mm-tests`.
 
-    /// A page recycled from a dead region into a new one carries none of the
-    /// old owner's bytes.
-    ///
     /// **Canary.** Delete the `write_bytes` in the mm shim's `alloc_page`
-    /// (the stand-in for `pmm::alloc_page`'s zero): this fails, because
-    /// `create_core` itself no longer zeroes.
+    /// (the stand-in for `pmm::alloc_page`'s zero): the new region shows the old bytes.
     #[test]
     fn a_recycled_page_reaches_the_new_region_zeroed() {
         let _g = setup();
@@ -6390,8 +5313,6 @@ mod tests {
         assert!(bytes.iter().all(|&b| b == 0), "a new region shows the previous owner's bytes");
     }
 
-    /// Out of memory halfway through: every page this call took goes back.
-    ///
     /// **Canary.** Drop `free_frames(&pages[..i])` from the OOM arm: the
     /// shim's whole pool stays checked out.
     #[test]
@@ -6404,14 +5325,10 @@ mod tests {
         assert!(memobj_create_ref(A, 1, MemPerms::ReadWrite).is_some(), "the table slot was not consumed");
     }
 
-    /// A task at its quota is refused before anything is allocated, and a
-    /// refusal at claim time gives the pages back.
-    ///
     /// **Canaries.** (1) Delete the `has_room` pre-check at the top of
-    /// `create_core`: the refused call now allocates and frees the four pages
-    /// after the quota's eight, and the free-count assertion fails. (2) With
-    /// (1) applied, also drop the `free_frames` after `claim_slot` returns
-    /// `None`: the in-use assertion fails with 12.
+    /// `create_core`: the refused call allocates and frees four pages, and the
+    /// free-count assertion fails. (2) Also drop the `free_frames` after
+    /// `claim_slot` returns `None`: the in-use assertion fails with 12.
     #[test]
     fn a_create_over_quota_allocates_nothing_and_leaks_nothing() {
         let _g = setup();
@@ -6433,11 +5350,6 @@ mod tests {
         }
     }
 
-    /// A region's frames count against its OWNER's Domain from
-    /// create until they are freed, whoever drops the last reference; a
-    /// create that does not fit the budget is refused before any frame is
-    /// taken.
-    ///
     /// **Canaries** (run by hand): drop the `mm_discharge_tid` in
     /// `drop_refs_locked` — "freed by B, discharged to A" fails, 4 != 0; drop
     /// the pre-charge in `create_core` — "create charged the creator" fails,
@@ -6460,7 +5372,6 @@ mod tests {
         assert_eq!(azos_sched::shim_charged(A), 0, "freed by B, discharged to A");
         assert_eq!(azos_sched::shim_charged(B), 0, "B was never charged");
 
-        // Over budget: refused, nothing taken, nothing charged.
         azos_sched::shim_set_current(A, 0x1000);
         azos_sched::shim_set_limit(A, 3);
         let before = azos_mm::shim_pages_in_use();
@@ -6468,9 +5379,7 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), before, "no frame taken");
         assert_eq!(azos_sched::shim_charged(A), 0);
 
-        // The charge is the OWNER's Domain's, whoever makes the call: a kernel
-        // caller creating for A charges A (and a kernel-owned object charges
-        // nobody, below).
+        // A kernel caller creating for A charges A; a kernel-owned object charges nobody.
         azos_sched::shim_set_current(0, 0);
         azos_sched::shim_set_limit(A, 0);
         let cap = memobj_create_cap(A, 4, &MemSpec::anon(MemPerms::ReadWrite)).expect("create for A");
@@ -6482,11 +5391,8 @@ mod tests {
         let _ = k;
     }
 
-    // ── The MemObj operations: lifecycle, COW clone, MOVE, SHARE, charge ──────
-    //
-    // Canary discipline: each test says which switch of the ipc crate puts its
-    // hole back (`--features memobj-...-canary`); the gate row runs it alone and
-    // requires it to fail.
+    // Canary discipline: each test names the `--features memobj-...-canary`
+    // switch that puts its hole back; the gate row runs it alone and requires it to fail.
 
     use std::sync::Mutex as StdMutex;
 
@@ -6503,7 +5409,7 @@ mod tests {
         pages
     }
 
-    /// The hooks installed and the record empty; `Hooks` removes them again.
+    /// Installs the hooks and clears the record; dropped, it removes them.
     struct Hooks;
     impl Hooks {
         fn install() -> Hooks {
@@ -6527,9 +5433,6 @@ mod tests {
     const ROOT_A: usize = 0xA000;
     const VA: usize = 0x6000_0000;
 
-    /// Move (`dup == false`) or share (`dup == true`) `cap` of `from` to `to`
-    /// through the capability transfer, as an IPC send does; the receiver's
-    /// capability.
     fn transfer(from: u32, to: u32, cap: Cap<Shm>, dup: bool, rights: Option<CapPerms>) -> Result<Cap<Shm>, CapError> {
         let x = cap_store::CapXfer { rights, ..cap_store::CapXfer::new(cap.raw(), dup) };
         let mut out = [crate::cap::CapHandle(0); 1];
@@ -6537,12 +5440,6 @@ mod tests {
         Ok(Cap::<Shm>::from_raw(out[0]))
     }
 
-    /// **Lifecycle, every kind.** Anon: charged to the owner's Domain, described,
-    /// mapped (the record names the root), protected, unmapped, released: the
-    /// frames go back and the charge with them. Contig (kernel): one run, the
-    /// frames in order. Paged and a volatile Contig run are refused.
-    /// `ATTR_NO_KERNEL_MAP` hides the object from
-    /// the kernel's own reads.
     #[test]
     fn a_memobj_lives_from_create_to_release_whatever_its_kind() {
         let _g = setup();
@@ -6550,7 +5447,6 @@ mod tests {
         azos_sched::shim_set_current(A, 0x1000);
         let before = azos_mm::shim_pages_in_use();
 
-        // Anon.
         let spec = MemSpec::anon(MemPerms::ReadWrite).with_attrs(ATTR_SWAPPABLE);
         let cap = memobj_create_cap(A, 3, &spec).expect("create");
         let r = cap_store::get(A, cap, CapPerms::READ).unwrap();
@@ -6568,7 +5464,6 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), before, "every frame went back");
         assert_eq!(azos_sched::shim_charged(A), 0, "and the charge");
 
-        // Contig, kernel-owned: not charged, one run.
         let (kr, base) = memobj_create_kernel(4, &MemSpec::contig(MemPerms::ReadWrite, true)).expect("contig");
         let kd = memobj_describe_ref(kr).unwrap();
         assert_eq!((kd.kind, kd.charge_key, kd.owner_key), (MemKind::Contig, 0, MEMOBJ_KERNEL_OWNER));
@@ -6580,7 +5475,6 @@ mod tests {
         assert_eq!(memobj_release_ref(MEMOBJ_KERNEL_OWNER, kr), Ok(()));
         assert_eq!(azos_mm::shim_pages_in_use(), before, "a contiguous run goes back page by page");
 
-        // Reserved and unknown.
         let paged = MemSpec { kind: MemKind::Paged, ..MemSpec::anon(MemPerms::ReadOnly) };
         assert_eq!(memobj_create_spec(A, 1, &paged), Err(MemObjError::BadArg), "Paged is reserved");
         let vol_contig = MemSpec::contig(MemPerms::ReadOnly, false).with_attrs(ATTR_VOLATILE);
@@ -6589,12 +5483,6 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), before, "a refusal takes no frame");
     }
 
-    /// **A kernel view names some of a kernel object's frames and no other.**
-    /// The view of a kernel object's last two pages is those two frames, in
-    /// order, read-only, kernel-owned and charged to nobody, and takes no
-    /// frame; a range past the object, an empty one, a task's object and a
-    /// stale reference make none.
-    ///
     /// **Canary** `memobj-kernel-view-any-owner-canary`: a task's object gets
     /// a view, which its owner's release would free under the view.
     #[test]
@@ -6621,11 +5509,6 @@ mod tests {
         assert!(memobj_create_kernel_view(LAYOUT.pack(LAYOUT.idx(kr), LAYOUT.gen(kr) + 1), 0, 1, MemPerms::ReadOnly).is_none(), "a stale reference");
     }
 
-    /// **`ATTR_NO_KERNEL_MAP`: the kernel does not read the object.**
-    /// `memobj_with_word_ref` and `memobj_kernel_page_phys_ref` answer nothing for
-    /// it, `memobj_resolve_mapped` does not name it, while the user mapping
-    /// (`memobj_page_phys_ref`) is unchanged.
-    ///
     /// **Canary** `memobj-no-kernel-map-canary`: the attribute is not consulted;
     /// the word is read, and "the kernel read a NO_KERNEL_MAP object" fails.
     #[test]
@@ -6650,14 +5533,6 @@ mod tests {
         assert!(memobj_resolve_mapped(A, VA).is_none());
     }
 
-    /// **COW clone.** A clone of an object nobody maps writable shares its
-    /// source's frames (same physical pages, one more holder in the frame count)
-    /// until it is written: `memobj_cow_break` then gives it a frame of its own
-    /// with the same bytes, the source keeps its frame, and a write to the clone is
-    /// invisible to the source. A clone of an object that IS mapped writable
-    /// cannot share (its bytes would change under the clone): it copies at once.
-    /// A write mapping of a clone breaks every shared page first.
-    ///
     /// **Canary** `memobj-cow-no-break-canary`: the break clears its bit and keeps
     /// the frame; "the clone's write reached the source" fails.
     #[test]
@@ -6666,7 +5541,6 @@ mod tests {
         azos_sched::shim_set_current(A, 0x1000);
         let src_cap = memobj_create_cap(A, 2, &MemSpec::anon(MemPerms::ReadWrite)).unwrap();
         let src = cap_store::get(A, src_cap, CapPerms::READ).unwrap();
-        // Source content: page 0 is 0x11.., page 1 is 0x22..
         let page = azos_arch::PAGE_SIZE;
         let p0 = memobj_page_phys_ref(src, 0).unwrap().unwrap();
         let p1 = memobj_page_phys_ref(src, 1).unwrap().unwrap();
@@ -6691,7 +5565,6 @@ mod tests {
         assert_eq!(memobj_protect_ref(A, src, true), Err(MemObjError::Cap(CapError::MissingPerms)), "RO map, max RO");
         memobj_take_mapping_ref(A, src).unwrap();
 
-        // The clone's page 0 is its own now; page 1 is still shared.
         let c0 = memobj_page_phys_ref(clone, 0).unwrap().unwrap();
         assert_ne!(c0, p0, "the break gave the clone a frame");
         assert_eq!(unsafe { *(c0 as *const u8) }, 0x11, "with the same bytes");
@@ -6700,7 +5573,6 @@ mod tests {
         assert_eq!(unsafe { *(p0 as *const u8) }, 0x11, "the clone's write reached the source");
         assert_eq!(memobj_page_phys_ref(clone, 1), Ok(Some(p1)), "page 1 is still shared");
 
-        // Breaking the rest, then freeing the source keeps the clone's frames.
         assert_eq!(memobj_cow_break_all(clone), Ok(()));
         assert_eq!(memobj_describe_ref(clone).unwrap().cow_shared, 0);
         release(A, src_cap).expect("source released");
@@ -6710,8 +5582,6 @@ mod tests {
         assert_eq!(azos_sched::shim_charged(A), 0);
     }
 
-    /// The last sharer of a frame keeps it: once the source is gone, breaking the
-    /// clone copies nothing.
     #[test]
     fn the_last_sharer_of_a_frame_breaks_without_a_copy() {
         let _g = setup();
@@ -6732,7 +5602,6 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
     }
 
-    /// A clone of an object mapped writable copies now; the charge is refused when the owner's Domain cannot take it.
     #[test]
     fn a_clone_of_a_writable_mapping_copies_and_a_budget_can_refuse_it() {
         let _g = setup();
@@ -6748,7 +5617,6 @@ mod tests {
         assert_eq!(unsafe { *(memobj_page_phys_ref(cr, 0).unwrap().unwrap() as *const u8) }, 0x5a);
         assert_eq!(memobj_describe_ref(cr).unwrap().cow_shared, 0);
         assert_eq!(memobj_clone_cap(A, src_cap, MemPerms::ReadOnly, 7).err(), Some(MemObjError::BadArg), "a wrong size");
-        // Over budget: refused, nothing taken.
         azos_sched::shim_set_limit(A, 2);
         let in_use = azos_mm::shim_pages_in_use();
         assert_eq!(memobj_clone_cap(A, src_cap, MemPerms::ReadOnly, 0).err(), Some(MemObjError::NoMem));
@@ -6756,12 +5624,6 @@ mod tests {
         azos_sched::shim_set_limit(A, 0);
     }
 
-    /// **MOVE.** A capability moved to another task takes the object with it:
-    /// the sender's mapping is removed from its page table (and its record), the
-    /// references and the ownership are the receiver's, and the charge moves
-    /// from the sender's Domain to the receiver's. The capability is the
-    /// receiver's alone.
-    ///
     /// **Canaries.** `memobj-move-keeps-map-canary`: the record and the PTEs
     /// stay, "MOVE dropped the sender's mapping" fails. `memobj-charge-stays-canary`:
     /// the sender is never discharged, "the charge follows the holder" fails.
@@ -6789,19 +5651,12 @@ mod tests {
         );
         assert!(memobj_stale_epoch() > epoch, "the sender's record is stale for its space to find");
         assert!(!memobj_books_ref(r, ROOT_A, VA), "the object no longer books it");
-        // The receiver is the holder: its release frees the object and
-        // discharges ITS Domain.
         release(B, cap_b).expect("the receiver releases");
         assert_eq!(memobj_info(LAYOUT.idx(r)), None, "the sender's references moved: nothing keeps it");
         assert_eq!(azos_sched::shim_charged(B), 0);
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
     }
 
-    /// **What an exec keeps in the budget is what the objects hold.**
-    /// `memobj_charged_pages` is the frames the objects charged to a Domain hold
-    /// now: it equals what the Domain was charged for them, follows a MOVE to the
-    /// receiver's Domain, and is 0 once the objects are released, so an exec that
-    /// keeps that many pages in the count and a later release land on 0 together.
     /// **Canary** `budget-exec-zeroes-canary` (`sched-wake-tests`): the exec keeps none.
     #[test]
     fn the_pages_an_exec_keeps_are_the_pages_the_objects_were_charged() {
@@ -6816,8 +5671,7 @@ mod tests {
         assert_eq!(memobj_charged_pages(kb), 0);
         assert_eq!(memobj_charged_pages(0), 0, "no Domain, nothing");
         {
-            // A page the storm took is discharged before it is out: it is in
-            // transit, and it is not in the count either.
+            // Out and in transit have already left the charge.
             let mut t = MEMOBJS.lock();
             let i = t.regions.iter().position(|r| r.active && r.page_count == 4).unwrap();
             t.regions[i].transit = 0b10;
@@ -6837,12 +5691,6 @@ mod tests {
         assert_eq!((memobj_charged_pages(ka), memobj_charged_pages(kb)), (0, 0));
     }
 
-    /// **KMEM-CHARGE.** A region's metadata is kernel memory kept for the
-    /// Domain that CREATED it, for the object's whole life: charged at create,
-    /// left with the creator by a MOVE (the frames' charge follows the holder,
-    /// this one does not: it is taken and given back with no table lock held),
-    /// and given back by the last release, whoever makes it.
-    ///
     /// **Canaries.** Drop the `kmem_charge` in `charge_region`: "charged at
     /// create" fails. Drop the `kmem_discharge` in the free path: the last row
     /// fails. Let the MOVE rewrite `meta_key`: "stays with the creator" fails.
@@ -6892,9 +5740,7 @@ mod tests {
         kmem_fake::forget(ka);
     }
 
-    /// A MOVE the receiver cannot pay for leaves the references, the ownership
-    /// and the charge with the sender (nothing is lost or charged twice), and the
-    /// sender's mapping is gone all the same: it no longer holds the capability.
+    /// The sender's mapping is gone even when the charge stays.
     #[test]
     fn a_move_to_a_receiver_over_budget_charges_nobody() {
         let _g = setup();
@@ -6908,15 +5754,9 @@ mod tests {
         assert_eq!(UNMAPS.lock().unwrap().len(), 1, "the sender lost its mapping");
         assert_eq!(memobj_owner(LAYOUT.idx(r)), holder_key(A), "the owner is still the sender");
         assert_eq!((azos_sched::shim_charged(A), azos_sched::shim_charged(B)), (4, 0), "nobody was charged twice");
-        // The receiver can still take its own reference for free (SHARE-like).
         assert!(acquire(B, cap_b).is_ok());
     }
 
-    /// **SHARE attenuates.** A DUP entry derives a warrant under the sender's:
-    /// the receiver cannot have more rights than the sender, and a READ-only
-    /// copy of a writable object maps read-only. The sender keeps its own
-    /// capability and the object is charged once.
-    ///
     /// **Canary** `memobj-share-no-narrow-canary`: an attenuated copy resolves as
     /// writable; "a READ share maps writable" fails.
     #[test]
@@ -6932,11 +5772,8 @@ mod tests {
         let grant = cap_store::with_table(B, |t| memobj_resolve_map(t, ro_b, MAP_OP)).unwrap().expect("resolves");
         assert!(!grant.writable, "a READ share maps writable");
         assert_eq!(grant.desc.perms, MemPerms::ReadWrite, "the object is still writable for its owner");
-        // The owner's own capability maps writable.
         let own = cap_store::with_table(A, |t| memobj_resolve_map(t, cap_a, MAP_OP)).unwrap().expect("resolves");
         assert!(own.writable);
-        // The share cannot be raised: asking the sender's copy for more is refused,
-        // and the receiver's copy cannot hand on what it lacks.
         assert!(transfer(A, C, cap_a, true, Some(CapPerms::RW)).is_ok(), "equal rights are fine");
         let again = transfer(B, C, ro_b, true, Some(CapPerms::WRITE));
         assert_eq!(again.err(), Some(CapError::MissingPerms), "a share cannot raise rights");
@@ -6948,11 +5785,6 @@ mod tests {
         assert!(cap_store::get(B, ro_b, CapPerms::READ).is_err(), "the share is a child of the sender's warrant");
     }
 
-    /// **MAP is its own right.** A capability that reads a region (`READ`: acquire,
-    /// release, clone) does not thereby get a window in ring 3: the map asks
-    /// `READ` and `MAP`. The creator's capability has both, `WRITE` still decides
-    /// the writable bit, and a SHARE that left `MAP` out maps nothing.
-    ///
     /// **Canary.** Resolve the map with `READ` alone (`memobj_resolve_map`): the
     /// `MissingPerms` assertions read `Ok(_)`.
     #[test]
@@ -6966,15 +5798,12 @@ mod tests {
         assert!(held.contains(CapPerms::DELEGATE), "and may share or gift it");
         let map = |who: u32, cap: Cap<Shm>| cap_store::with_table(who, |t| memobj_resolve_map(t, cap, MAP_OP)).unwrap();
 
-        // READ and WRITE without MAP: the capability reads and writes the region
-        // through the kernel, and maps nothing.
         let no_map = transfer(A, B, cap_a, true, Some(CapPerms::RW)).expect("share RW");
         assert_eq!(map(B, no_map), Err(MemObjError::Cap(CapError::MissingPerms)), "RW is no window");
         assert_eq!(cap_store::get(B, no_map, CapPerms::READ).map(|_| ()), Ok(()), "READ still resolves");
-        // MAP without READ is no map either: the region is read through the window.
+        // The window is how the region is read, so MAP alone is not a map.
         let map_only = transfer(A, C, cap_a, true, Some(CapPerms::MAP)).expect("share MAP");
         assert_eq!(map(C, map_only), Err(MemObjError::Cap(CapError::MissingPerms)), "MAP alone reads nothing");
-        // READ|MAP maps, read-only; adding WRITE maps it writable.
         let view = transfer(A, B, cap_a, true, Some(CapPerms::READ.union(CapPerms::MAP))).expect("share READ|MAP");
         let g = map(B, view).expect("READ|MAP maps");
         assert!(!g.writable, "without WRITE the window is read-only");
@@ -6982,9 +5811,6 @@ mod tests {
         assert!(map(C, rw).expect("RW|MAP maps").writable);
     }
 
-    /// A map may be made writable again only within what it was allowed: a
-    /// mapping a READ-only share made cannot be raised by a protect.
-    ///
     /// **Canary** `memobj-protect-max-canary`: "protect raised past the map's
     /// rights" fails.
     #[test]
@@ -7000,14 +5826,11 @@ mod tests {
         let raised = memobj_protect_ref(B, r, true);
         assert_eq!(raised, Err(MemObjError::Cap(CapError::MissingPerms)), "protect raised past the map's rights");
         assert!(PROTECTS.lock().unwrap().is_empty(), "and no PTE changed");
-        // A's own writable mapping can drop to read-only and come back.
         assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), VA + 0x10_0000, 1, MapAccess::RW), Ok(true));
         assert_eq!(memobj_protect_ref(A, r, false), Ok(()));
         assert_eq!(memobj_protect_ref(A, r, true), Ok(()));
         assert_eq!(PROTECTS.lock().unwrap().len(), 2);
     }
-
-    // ── The reverse map: object -> mappings ───────────────────────────────────
 
     const ROOT_B: usize = 0xB000;
     const ROOT_C: usize = 0xC000;
@@ -7049,15 +5872,6 @@ mod tests {
         shared
     }
 
-    /// **A revoked share loses its mapping and its references.** A creates an
-    /// object and shares it with B and C, who map it in their own spaces
-    /// (different lengths). A revokes what it derived (`SYS_CAP_REVOKE`: the
-    /// sweep revokes the two shares): each is unmapped in its own root at its own
-    /// VA and length, its record is forgotten, its window is its own to give
-    /// back, its references are gone, and its capability is stale. A keeps its
-    /// mapping, its reference, and a capability that resolves. A second revoke
-    /// finds nothing to take.
-    ///
     /// **Canary** `memobj-sweep-no-hook-canary`: the sweep does not call the
     /// hook (boot had not registered it); the unmaps row fails and B and C still
     /// map the object.
@@ -7090,11 +5904,6 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
     }
 
-    /// **The sweep reaches a share of a share, and only the objects and Domains
-    /// it names.** B passes A's share on to C; A revokes: both lose the
-    /// object. B's mapping of a second object A also shared with it is left
-    /// alone, so is a Domain that holds a reference by no swept capability.
-    ///
     /// **Canary** `memobj-sweep-every-domain-canary`: `memobj_warrant_swept`
     /// ignores `owner` (takes every holder); D's mapping goes too and "D is not
     /// swept" fails.
@@ -7129,13 +5938,6 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
     }
 
-    /// **A Domain that holds the object by another capability keeps it.** B has
-    /// two `Cap<Shm>` slots for one object: a share of A's, and one minted from
-    /// a warrant tree of its own (the creator's `DELEGATE` hand-over by another
-    /// route). A revokes its share: the slot it derived is swept, the other is
-    /// B's still, so B's mapping and reference stay and the surviving capability
-    /// resolves.
-    ///
     /// **Canary** `memobj-sweep-no-retain-canary`: the sweep skips
     /// `retain_unheld`; B's mapping goes and "B keeps its mapping" fails.
     #[test]
@@ -7157,11 +5959,6 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
     }
 
-    /// A pinned holder may have PTEs the records do not name (a failed map): the
-    /// revoke of its share unmaps the mapping it does name and gives back all
-    /// its references but the pinned one, so no frame goes back under the
-    /// stranded PTEs; that reference ends with the holder's exit.
-    ///
     /// **Canary (by hand):** drop the `h.pinned` test from
     /// `memobj_revoke_holder_ref`; B's pinned reference goes and the "still
     /// pinned" row fails.
@@ -7185,12 +5982,6 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
     }
 
-    /// **Delete is not revoke: a sharer's exit leaves the share.** A creates an
-    /// object and shares it with B, who maps it. A exits (the table wipe and the
-    /// release of its references and mapping): B's capability resolves, its
-    /// mapping and reference stay, nothing of B's is unmapped, and the object
-    /// lives on its frames until B lets go.
-    ///
     /// **Canary** `memobj-sweep-no-hook-canary` does not apply (the hook is not
     /// reached); by hand: make `clear_all` revoke what it forwards
     /// (`clear_all` owing a revocation): B's capability is swept, its
@@ -7216,13 +6007,6 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
     }
 
-    /// **An explicit revoke after a close still reaches the share of a share.**
-    /// A shares with B, B passes it on to C and then closes its own capability
-    /// (its reference and mapping go with it). C's share stays: it hangs under
-    /// A's capability now. A then revokes what it derived: C loses the object,
-    /// its mapping and its reference. This is what tells a re-parent from a
-    /// copy turned into a root (which no revoke of A's would reach).
-    ///
     /// **Canary** (by hand): re-parent to 0 in `sweep_dead` (`Fate::Reparent(0)`
     /// always): the revoke finds nothing and "C loses the object" fails.
     #[test]
@@ -7232,7 +6016,6 @@ mod tests {
         let (cap_a, r) = created_and_mapped_by_a(2);
         let cap_b = shared_and_mapped(A, B, cap_a, ROOT_B, VA_B, 2);
         let cap_c = shared_and_mapped(B, C, cap_b, ROOT_C, VA_C, 1);
-        // B lets go: its mapping, then its capability (a close).
         memobj_take_mapping_ref(B, r).expect("B unmaps");
         UNMAPS.lock().unwrap().clear();
         cap_store::with_table(B, |t| memobj_release_cap(B, t, cap_b)).unwrap().expect("B closes");
@@ -7250,9 +6033,6 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
     }
 
-    /// **The holder table is bounded.** An object has `MAX_MEMOBJ_HOLDERS`
-    /// holders, each with at most one recorded mapping; the next task's acquire
-    /// is refused (`Closed`) and the holders keep their references.
     #[test]
     fn the_holder_table_is_bounded_and_the_next_mapper_is_refused() {
         let _g = setup();
@@ -7274,10 +6054,6 @@ mod tests {
         release_all_holders(&tids, r);
     }
 
-    /// **A COW clone shares frames until the break, and the last sharer frees
-    /// them.** The clone's break gives it a frame of its own; a source that goes
-    /// first leaves the clone's shared page alive; the clone's last release
-    /// frees what it holds.
     #[test]
     fn a_cow_clone_shares_frames_until_the_break_and_the_last_release_frees_them() {
         let _g = setup();
@@ -7288,25 +6064,18 @@ mod tests {
         let shared: Vec<usize> = (0..2).map(|i| memobj_page_phys_ref(src, i).unwrap().unwrap()).collect();
         let clone = memobj_clone(A, src, B, MemPerms::ReadWrite).expect("clone");
         assert_eq!(memobj_page_phys_ref(clone, 0), Ok(Some(shared[0])), "the clone shares the frame");
-        // The clone breaks page 0: a frame of its own.
         assert_eq!(memobj_cow_break(clone, 0), Ok(()));
         let own = memobj_page_phys_ref(clone, 0).unwrap().unwrap();
         assert_ne!(own, shared[0]);
-        // The source lets go while the clone still shares page 1: the frame
-        // lives on.
         release_all_holders(&[A], src);
         assert_eq!(memobj_info(LAYOUT.idx(src)), None);
         assert_eq!(azos_mm::shim_free_count(shared[1]), 0, "still held by the clone");
         assert_eq!(azos_mm::shim_free_count(shared[0]), 1, "page 0 had one sharer left: the source");
-        // The clone's last release frees what it holds.
         release_all_holders(&[B], clone);
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
     }
 
-    // ── Paged objects: the page cache (storage L11, part A) ───────────────────
-    //
-    // A file stands in as a byte vector behind `PageBacking`; the real file
-    // layer's side of it is `tests/host/fs-tests/src/page_cache.rs`.
+    // A file stands in as a byte vector. The file layer's side is `tests/host/fs-tests`.
 
     use core::sync::atomic::AtomicBool;
     use azos_mm::pager::{PageIoError, PAGE_KEY_LEN};
@@ -7393,10 +6162,6 @@ mod tests {
         (p % 251 + 1) as u8
     }
 
-    /// **A file region keeps its file pinned on the backing**: the first
-    /// region pins it, the last one's end unpins it, and the transient users a
-    /// read or write of the cache takes do neither.
-    ///
     /// **Canary.** The pager taking its region users with
     /// `memobj_paged_users_add_ref`: no pin, and the file can be destroyed
     /// under a mapping.
@@ -7419,8 +6184,7 @@ mod tests {
         assert_eq!(memobj_paged_users_ref(r), 0);
     }
 
-    /// A 3-page window at file page 5 of a file that ends 100 bytes into the
-    /// window's third page.
+    /// A 3-page window at file page 5, ending 100 bytes into the third page.
     fn window() -> (&'static FileBacking, u32, usize) {
         let page = azos_arch::PAGE_SIZE;
         let size = 7 * page + 100;
@@ -7430,12 +6194,6 @@ mod tests {
         (f, r, 5 * page)
     }
 
-    /// **Read through the cache.** The first read of a page fills it from the
-    /// file (one backing call per page), a second read is a hit, the bytes are
-    /// the file's from the window's place in it, the page that straddles the end
-    /// is zero after the file's last byte, and a read stops at the end of the
-    /// file. A failed fill takes no frame and leaves the page out.
-    ///
     /// **Canary (by hand).** `paged_page_in` filling without the
     /// resident-slot early return: "a hit read the file again" red.
     #[test]
@@ -7465,7 +6223,6 @@ mod tests {
         assert_eq!(memobj_paged_read_ref(r, 3 * page, &mut tail), Ok(0), "past the window");
         assert_eq!(memobj_page_phys_ref(r, 3), Ok(None));
 
-        // A fill that fails: no frame, no page.
         assert_eq!(memobj_paged_drop_clean(8), 3);
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
         f.fail_reads.store(true, Ordering::SeqCst);
@@ -7480,12 +6237,6 @@ mod tests {
         assert_eq!(memobj_paged_info_ref(r), Err(STALE), "the object ended with its last reference");
     }
 
-    /// **Dirty write-back.** A write through the cache dirties its page and
-    /// stops at the end of the file; the write-back sends the valid part of the
-    /// page only (the file never grows), clears the bit, and sends nothing the
-    /// second time. A write that fails leaves the page dirty. A read-only object
-    /// refuses writes.
-    ///
     /// **Canary (by hand).** `write_back_page` writing all of
     /// `src`: the fake file's "lengthened the file" assert fires.
     #[test]
@@ -7506,7 +6257,6 @@ mod tests {
         assert_eq!(memobj_paged_info_ref(r).unwrap().dirty, 0);
         assert_eq!(memobj_paged_writeback_ref(r), Ok(0), "nothing to write twice");
 
-        // A failing medium: dirty again, the error is the answer.
         assert_eq!(memobj_paged_write_ref(r, 3, &[0xAB]), Ok((1, 1)));
         f.fail_writes.store(true, Ordering::SeqCst);
         assert_eq!(memobj_paged_writeback_ref(r), Err(PagedError::Io(PageIoError::Io)));
@@ -7515,13 +6265,11 @@ mod tests {
         assert_eq!(memobj_paged_writeback_ref(r), Ok(1));
         assert_eq!(f.data.lock().unwrap()[base + 3], 0xAB);
 
-        // Dirty at close: flushed, then the frames go.
         assert_eq!(memobj_paged_write_ref(r, page + 1, &[0xCD]), Ok((1, 1)));
         assert_eq!(memobj_paged_close_ref(r), Ok(()));
         assert_eq!(f.data.lock().unwrap()[base + page + 1], 0xCD, "close wrote the dirty page");
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
 
-        // Read-only.
         let ro = memobj_create_paged(f, FKEY, 5, 1, 6 * page as u64, MemPerms::ReadOnly).unwrap();
         let denied = PagedError::Obj(MemObjError::Cap(CapError::MissingPerms));
         assert_eq!(memobj_paged_write_ref(ro, 0, &[1]), Err(denied));
@@ -7529,11 +6277,6 @@ mod tests {
         assert_eq!(memobj_paged_close_ref(ro), Ok(()));
     }
 
-    /// **A clean page is droppable, a dirty one is not.** The drop returns the
-    /// frame to the allocator (and the frame stops naming the object); the next
-    /// read goes to the file again; a dirty page stays until it is written
-    /// back, and then goes.
-    ///
     /// **Canary (by hand).** `memobj_paged_drop_clean` without the
     /// `must_flush` test: "dropped a dirty page" red.
     #[test]
@@ -7552,7 +6295,6 @@ mod tests {
         assert_eq!(memobj_paged_info_ref(r).unwrap().resident, 0b010);
         assert_eq!(memobj_paged_drop_clean(8), 0, "the dirty page stays");
 
-        // The dropped page is read again, and the budget bounds a pass.
         let reads = f.reads.load(Ordering::SeqCst);
         assert_eq!(memobj_paged_read_ref(r, 0, &mut b), Ok(4));
         assert_eq!(f.reads.load(Ordering::SeqCst), reads + 1);
@@ -7564,11 +6306,6 @@ mod tests {
         assert_eq!(memobj_paged_close_ref(r), Ok(()));
     }
 
-    /// **The reclaim pass writes back, then drops, in that order.** A dirty
-    /// page and a clean one: one pass writes the dirty page and drops both
-    /// (the dirty one only because it was written first); a failing file leaves
-    /// its dirty page resident and counts the object, and the clean pages go.
-    ///
     /// **Canary (by hand).** `memobj_paged_reclaim` dropping before
     /// it writes back: "the dirty page was not dropped in the same pass" red.
     #[test]
@@ -7585,7 +6322,6 @@ mod tests {
         assert_eq!(got, PagedReclaim { written: 1, dropped: 2, failed: 0 }, "the dirty page was not dropped in the same pass");
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
 
-        // A file that refuses the write: the dirty page stays, the pass says so.
         assert_eq!(memobj_paged_read_ref(r, 0, &mut b), Ok(4));
         assert_eq!(memobj_paged_write_ref(r, page + 8, &[0x66]), Ok((1, 1)));
         f.fail_writes.store(true, Ordering::SeqCst);
@@ -7597,13 +6333,6 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
     }
 
-    /// **A mapping shares the cache's frame, and the rmap unmaps it on a drop.**
-    /// The frame a mapper is given is the frame the kernel reads and writes (a
-    /// kernel write shows through it); a clean page that is dropped is unmapped
-    /// from the holder's address space, and the mapping stops resolving to it. A
-    /// WRITABLE mapping makes its pages count as dirty: they are written back
-    /// (every pass) and never dropped until the mapping goes.
-    ///
     /// **Canary (by hand).** `writable_mapped` returning false:
     /// "dropped a page under a writable mapping" red.
     #[test]
@@ -7637,12 +6366,10 @@ mod tests {
         assert_eq!(memobj_resolve_mapped(A, VA + page), None, "the mapping names no word of a page that is out");
         assert_eq!(f.data.lock().unwrap()[base + page], 0x77, "and the file has the write");
 
-        // Filled again, still mapped: the same page, from the file.
         let again = memobj_paged_frame_ref(r, 1, false).unwrap();
         assert_eq!(cached(r, 1)[0], 0x77);
         assert_eq!(memobj_page_phys_ref(r, 1), Ok(Some(again)));
 
-        // A writable mapping: its pages are dirty while it lasts.
         assert_eq!(memobj_take_mapping_ref(A, r), Ok(Some((VA, 3))));
         assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), VA, 3, MapAccess::RW), Ok(true));
         memobj_paged_frame_ref(r, 2, true).unwrap();
@@ -7657,17 +6384,13 @@ mod tests {
         assert_eq!(memobj_paged_drop_clean(8), 2, "clean once the mapping is gone");
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
 
-        // The holder's reference keeps the object: the kernel's close waits.
+        // The holder's reference keeps the object, so the kernel's close waits.
         assert_eq!(memobj_paged_close_ref(r), Err(PagedError::Obj(MemObjError::Busy)));
         assert_eq!(memobj_release_ref(A, r), Ok(()));
         assert_eq!(memobj_paged_close_ref(r), Ok(()));
     }
 
-    /// **A frame a fault is about to install is not dropped under it.** Between
-    /// the cache's answer and the leaf there is no lock: a reclaim pass that
-    /// freed the frame then would leave a user leaf on memory the allocator
-    /// hands out again. The pinned lookup holds the object's drops off until
-    /// the install ends. **Canary (by hand).** Take the `installing` test out of
+    /// **Canary (by hand).** Take the `installing` test out of
     /// `memobj_paged_drop_clean`: the first `drop_clean` takes the pinned page.
     #[test]
     fn a_pinned_install_is_not_dropped_until_it_ends() {
@@ -7684,8 +6407,6 @@ mod tests {
         assert_eq!(memobj_paged_close_ref(r), Ok(()));
     }
 
-    /// **The other generic operations refuse a Paged object.** Clone and MOVE
-    /// refuse it; the ring-3 create refuses it; an Anon object is no cache.
     #[test]
     fn generic_operations_refuse_a_paged_object() {
         let _g = setup();
@@ -7709,11 +6430,6 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
     }
 
-    /// **A page being written back is neither dropped nor written.** From inside
-    /// the backing call (the table unlocked, the dirty bit already cleared) the
-    /// drop leaves the page alone and a kernel write to it is refused; once the
-    /// write-back ends both work.
-    ///
     /// **Canary (by hand).** `memobj_paged_drop_clean` without its
     /// `flushing` test: "dropped a page that is being written back" red.
     #[test]
@@ -7739,21 +6455,12 @@ mod tests {
         assert_eq!(memobj_paged_close_ref(r), Ok(()));
     }
 
-    /// The file grows by `by` bytes behind the cache (an append through the
-    /// backend), the pattern continuing.
     fn grow_file(f: &FileBacking, by: usize) {
         let mut d = f.data.lock().unwrap();
         let n = d.len();
         d.extend((n..n + by).map(fbyte));
     }
 
-    /// **Growth keeps the pages, shrinking drops them, dirt goes first.** The
-    /// contract of `PageCacheHooks::read`: a longer file keeps every page but
-    /// the one that held the old end (it has zeros after it that are bytes
-    /// now) and those after it, so an appended file is not refilled whole; a
-    /// shorter one loses every page; the dirty pages are written back at the
-    /// OLD size before any of it, and the same size does nothing.
-    ///
     /// **Canaries (by hand).** `memobj_paged_set_size_ref` keeping
     /// the old-end page: the "zeros that are bytes now" read red. Dropping
     /// every page on growth: "a growth refilled the whole file" red. Skipping
@@ -7770,7 +6477,6 @@ mod tests {
         assert_eq!(memobj_paged_info_ref(r).unwrap().resident, 0b111);
         assert_eq!(f.reads.load(Ordering::SeqCst), 3);
 
-        // Dirty page 0, then the file is lengthened behind the cache.
         assert_eq!(memobj_paged_write_ref(r, 5, &[0xDD; 4]), Ok((4, 1)));
         grow_file(f, 200);
         assert_eq!(memobj_paged_set_size_ref(r, old as u64 + 200), Ok(()));
@@ -7802,11 +6508,6 @@ mod tests {
         assert_eq!(memobj_paged_close_ref(r), Ok(()));
     }
 
-    /// **A growth from a page-aligned end drops the empty page after it, and a
-    /// write-back that fails changes nothing.** The old end at a page boundary:
-    /// the page past it (resident as zeros after a mapper touched it) is the
-    /// one dropped, the last real page stays. A medium that refuses the dirty
-    /// page leaves the size, the pages and the dirt as they were.
     #[test]
     fn a_page_aligned_old_end_drops_the_page_after_it_and_a_failed_write_back_changes_nothing() {
         let _g = setup();
@@ -7833,12 +6534,6 @@ mod tests {
         assert_eq!(azos_mm::shim_pages_in_use(), 0);
     }
 
-    /// **Forgetting drops dirty pages without writing them.** The file changed
-    /// under the cache (unlink, truncate): from the page that holds the byte,
-    /// frames go, dirty ones too, their bytes never reach the file, and a
-    /// mapping is unmapped first. The pages before it stay. A pinned holder or
-    /// a page being written back refuses it (`Busy`) and nothing is dropped.
-    ///
     /// **Canary (by hand).** `memobj_paged_forget_ref` writing back
     /// first: "a forgotten page was written" red. Not clearing the dirty bit:
     /// the info row red.
@@ -7855,13 +6550,11 @@ mod tests {
         assert_eq!(memobj_paged_write_ref(r, 2 * page + 3, &[0x33]), Ok((1, 1)));
         assert_eq!(memobj_paged_info_ref(r).unwrap().dirty, 0b111);
 
-        // A byte inside page 1: pages 1 and 2 go, page 0 (and its dirt) stays.
         assert_eq!(memobj_paged_forget_ref(r, (5 + 1) as u64 * page as u64 + 17), Ok(()));
         let info = memobj_paged_info_ref(r).unwrap();
         assert_eq!((info.resident, info.dirty), (0b001, 0b001));
         assert!(f.writes.lock().unwrap().is_empty(), "a forgotten page was written");
         assert_ne!(f.data.lock().unwrap()[base + page + 3], 0x22);
-        // Before the window: all of it. Past it: none.
         assert_eq!(memobj_paged_forget_ref(r, 100 * page as u64), Ok(()));
         assert_eq!(memobj_paged_info_ref(r).unwrap().resident, 0b001);
         assert_eq!(memobj_paged_forget_ref(r, 0), Ok(()));
@@ -7870,7 +6563,6 @@ mod tests {
         assert_eq!(memobj_paged_close_ref(r), Ok(()));
         assert!(f.writes.lock().unwrap().is_empty(), "the dirt was gone: close wrote nothing");
 
-        // A mapping of the page is removed before the frame goes; a pinned holder refuses.
         let (_f2, r2, _) = window();
         memobj_acquire_ref(A, r2).expect("acquire");
         assert_eq!(memobj_note_mapping_ref(A, r2, sp(ROOT_A), VA, 3, MapAccess::RO), Ok(true));
@@ -7888,10 +6580,6 @@ mod tests {
         assert_eq!(memobj_paged_close_ref(r2), Ok(()));
     }
 
-    /// **A page being written back is not forgotten, nor is its size changed
-    /// under it.** From inside the backing's write (the table unlocked, the page
-    /// flagged) a forget of that page and a set-size that has to drop it both
-    /// answer `Busy`, and the page is still there afterwards.
     #[test]
     fn a_page_being_written_back_refuses_a_forget_and_a_set_size() {
         use std::sync::Mutex as M;
@@ -7916,11 +6604,6 @@ mod tests {
         assert_eq!(memobj_paged_close_ref(r), Ok(()));
     }
 
-    /// **A write says how many clean pages it dirtied.** What the file layer
-    /// charges to the writer's Domain: the first byte of a clean page is one,
-    /// the rest of that page none, a write across a dirty page and a clean one
-    /// counts the clean one; a flushed page is clean again.
-    ///
     /// **Canary (by hand).** Counting every page a write touches:
     /// the second and third asserts red.
     #[test]
@@ -7935,9 +6618,6 @@ mod tests {
         assert_eq!(memobj_paged_write_ref(r, 1, &[1; 8]), Ok((8, 1)), "clean again after the write-back");
         assert_eq!(memobj_paged_close_ref(r), Ok(()));
     }
-    // ── Volatile objects: dropped under pressure, never written ───────────────
-
-    /// A volatile read-write object of `pages` pages made by `tid`.
     fn create_volatile(tid: u32, pages: usize) -> (Cap<Shm>, u32) {
         let spec = MemSpec::anon(MemPerms::ReadWrite).with_attrs(ATTR_VOLATILE);
         let cap = memobj_create_cap(tid, pages, &spec).expect("create volatile");
@@ -7965,10 +6645,6 @@ mod tests {
         v
     }
 
-    /// **`ATTR_VOLATILE` is accepted, and only the owner toggles it.** Anon
-    /// memory takes the attribute; an object without it, and a task that only
-    /// shares the object, cannot be made volatile. A fresh object is Held.
-    ///
     /// **Canary (by hand).** Dropping the `owner_key` test in
     /// `memobj_set_volatile_ref`: the sharer's refusal goes red.
     #[test]
@@ -7991,14 +6667,6 @@ mod tests {
         let _ = (cap, plain);
     }
 
-    /// **Reclaim drops a volatile object whole, with no write, and the next map
-    /// says `Purged`.** Both holders' mappings are unmapped and their windows
-    /// parked for the holder to give back; the frames go back to the allocator
-    /// and the charge to the Domain (once: the release of the last reference
-    /// does not give it back again); one `Rule::Purge` record names the Domain
-    /// and the bytes. The state is final: the map, the clone and both toggles
-    /// say so, and a second pass finds nothing.
-    ///
     /// **Canary (by hand).** `purge_locked` not clearing
     /// `charge_key`: "the charge went back twice" red. Not unmapping: the
     /// unmap assertions red.
@@ -8019,7 +6687,6 @@ mod tests {
         assert_eq!(azos_sched::shim_charged(A), 5);
         let in_use = azos_mm::shim_pages_in_use();
 
-        // In use: not taken.
         assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 0, "an object in use was purged");
         assert_eq!(memobj_set_volatile_ref(A, r, true), Ok(false));
         assert_eq!(memobj_purge_volatile(0, nobody_is_locked), 0, "asked for nothing");
@@ -8042,7 +6709,6 @@ mod tests {
             );
         }
 
-        // Final.
         assert_eq!(memobj_describe_ref(r).unwrap().purge, PurgeState::Purged);
         assert_eq!(cap_store::with_table(A, |t| memobj_resolve_map(t, cap, MAP_OP)).unwrap().map(|g| g.r), Err(MemObjError::Purged));
         assert_eq!(memobj_clone(A, r, A, MemPerms::ReadWrite), Err(MemObjError::Purged));
@@ -8054,7 +6720,6 @@ mod tests {
         let mut out = [0usize; 4];
         assert_eq!(memobj_frames_pin(r, &mut out), Err(MemObjError::Purged));
 
-        // Both holders let go: no frame and no charge goes back a second time.
         release(B, theirs).expect("B lets go");
         release(A, cap).expect("A lets go");
         assert_eq!(azos_mm::shim_pages_in_use(), in_use - 4);
@@ -8064,12 +6729,6 @@ mod tests {
         assert_eq!(azos_sched::shim_charged(A), 0);
     }
 
-    /// **What reclaim never takes.** An object in use; one a kernel reference
-    /// pins (its frames' direct-map addresses are in use); one a clone shares
-    /// frames with; one a failed map pinned; one whose Domain is on a
-    /// `mem = "locked"` row (real-time memory). Each is taken the moment the
-    /// reason goes, which shows the object was volatile all along.
-    ///
     /// **Canaries** (`--features`, by hand; each must fail this
     /// test): `memobj-purge-held-canary` (the in-use object is taken),
     /// `memobj-purge-kernel-held-canary` (the pinned one), and
@@ -8079,18 +6738,15 @@ mod tests {
         let _g = setup();
         let _h = Hooks::install();
 
-        // In use.
         let (cap, r) = create_volatile(A, 1);
         assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 0, "an object in use was purged");
 
-        // The kernel holds it.
         assert_eq!(memobj_set_volatile_ref(A, r, true), Ok(false));
         let mut out = [0usize; 2];
         assert_eq!(memobj_frames_pin(r, &mut out), Ok(1));
         assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 0, "an object the kernel pinned was purged");
         memobj_frames_unpin(r);
 
-        // A clone shares its frames.
         let copy = memobj_clone_cap(A, cap, MemPerms::ReadWrite, 0).expect("clone");
         assert_ne!(memobj_describe_ref(r).unwrap().cow_shared, 0, "precondition: the frames are shared");
         assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 0, "an object a clone shares was purged");
@@ -8103,7 +6759,6 @@ mod tests {
             reclaim_sole_frames(&mut regions[i]);
         }
 
-        // A pinned holder.
         assert_eq!(memobj_pin_ref(A, r), Ok(true));
         assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 0, "an object with a pinned holder was purged");
         {
@@ -8114,21 +6769,13 @@ mod tests {
             }
         }
 
-        // A real-time Domain's.
         assert_eq!(memobj_purge_volatile(8, a_is_locked), 0, "a mem=locked Domain's object was purged");
         assert_eq!(azos_sched::shim_charged(A), 1);
 
-        // And now nothing stands in the way.
         assert_eq!(memobj_purge_volatile(8, nobody_is_locked), 1);
         assert_eq!(azos_sched::shim_charged(A), 0);
     }
 
-    /// **A mapping being built keeps a volatile object whole.** The mapper reads
-    /// the frames' addresses and installs leaves before it books the mapping, so
-    /// a purge in between would free the frames under them: the kernel's pin
-    /// stops the purge, and a purged object cannot be pinned at all. An object
-    /// that is not volatile needs no pin.
-    ///
     /// **Canary (by hand).** `memobj_pin_for_map` answering `Ok(false)`
     /// for a volatile object: the purge assertion red.
     #[test]
@@ -8147,10 +6794,6 @@ mod tests {
         assert_eq!(memobj_pin_for_map(0), Err(STALE), "a name that is no object");
     }
 
-    /// **The page cache's clean drop writes the same record.** `what` 1, the
-    /// whole machine as subject, the bytes dropped; nothing for a pass that
-    /// dropped nothing.
-    ///
     /// **Canary (by hand).** Removing `record_purge` from
     /// `memobj_paged_drop_clean`: red.
     #[test]
@@ -8171,10 +6814,7 @@ mod tests {
         assert_eq!(memobj_paged_close_ref(r), Ok(()));
     }
 
-    // ── A Domain over two address spaces (a live-update swap) ─────────────────
-
-    /// B is a process of A's Domain with a space of its own (the swap's
-    /// successor), A's space rooted at `ROOT_A`, B's at `ROOT_B`, until dropped.
+    /// B joins A's Domain, with its own space, until dropped.
     struct TwoSpaces;
     impl TwoSpaces {
         fn new() -> Self {
@@ -8194,11 +6834,6 @@ mod tests {
         }
     }
 
-    /// **A record is its own space's.** A maps the object; B, a process of the
-    /// same Domain with another space, sees no mapping of its own, its unmap
-    /// takes nothing and a futex at A's address resolves nothing for it: A's
-    /// record and leaves are A's.
-    ///
     /// **Canary.** `memobj-mapping-by-domain-canary`: the record is the
     /// Domain's wherever it is, and B's unmap takes A's.
     #[test]
@@ -8219,13 +6854,6 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(r)), None);
     }
 
-    /// **A member's exit takes its space's records, whatever the Domain does.**
-    /// A maps the object and exits while B, the successor, is still in the
-    /// Domain: the reference stays, the record of A's space goes. B then maps
-    /// the object itself, and B's MOVE out of the Domain and the release of
-    /// the last reference unmap only through B's root: nothing reaches A's
-    /// freed one.
-    ///
     /// **Canary.** `memobj-space-kept-at-exit-canary`: A's record stays naming
     /// its freed root, and B's map is refused.
     #[test]
@@ -8251,12 +6879,6 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(r)), None);
     }
 
-    /// **The last member unmaps a live member's mapping before the frames go.**
-    /// A and B exit together and B is told it is the last: A's record still
-    /// names A's space, which A's own exit has not torn down yet, so B's release
-    /// unmaps through it and only then gives the reference back. A's exit then
-    /// finds nothing to forget.
-    ///
     /// **Canary.** `memobj-last-release-no-unmap-canary`: the record is
     /// forgotten and A's leaves outlive the frames.
     #[test]
@@ -8275,10 +6897,6 @@ mod tests {
         assert_eq!(UNMAPS.lock().unwrap().len(), 1);
     }
 
-    /// **An exec forgets its own space's records only.** A maps the object; B,
-    /// a process of the same Domain, execs: A's record stays. A's own exec
-    /// forgets it.
-    ///
     /// **Canary.** `memobj-mapping-by-domain-canary`: B's exec forgets A's
     /// record too, and A's leaves are named by nothing.
     #[test]
@@ -8298,12 +6916,6 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(r)), None);
     }
 
-    /// **A pin is the Domain's, not the acquiring thread's.** A real-time
-    /// Domain makes a swappable object; B, a thread of it, takes a reference and
-    /// exits. The Domain still has a task that pins its memory, so the object is
-    /// no storm's, whoever took the reference last; once no task of the Domain
-    /// pins, it is.
-    ///
     /// **Canary.** `memobj-pin-not-asked-canary`: no Domain is asked, and the
     /// real-time Domain's object is taken.
     #[test]
@@ -8327,13 +6939,6 @@ mod tests {
         assert_eq!(refs(LAYOUT.idx(r)), None);
     }
 
-    /// **A swap's successor brings what it holds into the Domain it joins.** B,
-    /// in a Domain of its own, makes and maps an object before the flip; the
-    /// rekey makes the object, its row and its record (B's space) the joined
-    /// Domain's, so B still names its mapping there and the Domain's last
-    /// member releases the object. An object both Domains hold is reported
-    /// first, and the swap refuses it.
-    ///
     /// **Canary.** `memobj-rekey-skipped-canary`: the rows keep the ended
     /// Domain's key, B no longer finds its mapping and the last member's exit
     /// leaves the object behind.

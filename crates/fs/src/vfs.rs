@@ -322,6 +322,11 @@ pub enum FsErr {
     /// `delete` that does not let this delete through ([`DeleteGate`]):
     /// refused before anything changed, with a decision record.
     Denied,
+    /// The open file this handle named is gone: unlinked, replaced by a
+    /// rename, or its slot reused by another file ([`FileSystem::handle_key`]).
+    /// Never served as an end of file, nor as the bytes of whatever file the
+    /// name holds now.
+    Stale,
 }
 
 /// A run of consecutive 512-byte sectors of the medium
@@ -511,6 +516,14 @@ pub trait FileSystem: Sync {
     /// is left as it is. The key may be one `key_for` made for a file that
     /// was not there: ask `key_for` again for the key of the new file.
     fn create(&self, _key: &InodeKey) -> Result<(), FsErr> { Err(FsErr::Unsupported) }
+
+    /// The key an open descriptor keeps for the file `key` names now. A
+    /// backend whose files have an identity of their own answers a key that
+    /// names that file, not the path: the descriptor follows it across a
+    /// rename, and once it is gone every call with the key answers
+    /// [`FsErr::Stale`]. The default keeps the path (FAT32: a handle names a
+    /// path, and may name another file once that path is replaced).
+    fn handle_key(&self, key: &InodeKey) -> Result<InodeKey, FsErr> { Ok(*key) }
 
     /// `true` when a key names the file itself, not its path (tmpfs): the
     /// cached pages under it belong to the file, so an unlink or a rename

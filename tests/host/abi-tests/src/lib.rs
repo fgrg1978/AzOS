@@ -484,6 +484,21 @@ mod invoke_abi {
         }
     }
 
+    /// The debug class holds six distinct ops, and no live op names the class.
+    ///
+    /// **Canary.** Give `DOMAIN_UPTIME` the class `CLASS_DEBUG` in `invoke.rs`: red.
+    #[test]
+    fn debug_ops_are_distinct() {
+        use azos_abi::invoke::reserved_op::{is_debug, CLASS_DEBUG, DEBUG_OPS};
+        const SRC: &str = include_str!("../../../../crates/core/abi/src/invoke.rs");
+        for (i, a) in DEBUG_OPS.iter().enumerate() {
+            assert!(is_debug(*a));
+            assert!(!DEBUG_OPS[..i].contains(a), "{a:#06x} twice");
+        }
+        assert!(!SRC.lines().any(|l| l.starts_with("pub const ") && l.contains("CLASS_DEBUG")), "a live op names the debug class");
+        assert_eq!(CLASS_DEBUG, 10);
+    }
+
     /// An op carries its kind and class, and both survive the round trip.
     #[test]
     fn an_op_carries_its_kind_and_class() {
@@ -794,6 +809,54 @@ mod vdso_tests {
     use azos_abi::vdso::{
         vdso_is_below_ram, vdso_shares_a_2mib_slot_with, VDSO_USER_BASE,
     };
+
+    use azos_abi::vdso::{
+        is_syscall_entry_trap, syscall_entry, VDSO_CODE_VA, VDSO_SIGTRAMP_OFFSET, VDSO_SYSCALL_ENTRIES,
+        VDSO_SYSCALL_STRIDE,
+    };
+
+    /// Each ISA's trap PC past its entry (`sepc` at the `ecall`, `ELR_EL1`
+    /// past `svc #0`, `RCX` past `syscall`).
+    const ISAS: [(&str, u64); 3] = [("riscv64", 0), ("aarch64", 4), ("x86_64", 2)];
+
+    /// Each ISA's trap from `nr`'s own entry passes, for every number with one.
+    #[test]
+    fn vdso_entry_own_trap_passes() {
+        for (isa, t) in ISAS {
+            for nr in 0..VDSO_SYSCALL_ENTRIES as u64 {
+                assert!(is_syscall_entry_trap(syscall_entry(nr) as u64 + t, nr, t), "{isa} nr {nr}");
+            }
+        }
+    }
+
+    /// Another number's entry, a byte off, the entry's own start where the
+    /// ISA reports the PC past the trap, a number with no entry, and code
+    /// outside the page: all refused, on every ISA.
+    #[test]
+    fn vdso_entry_wrong_site_refused() {
+        let n = VDSO_SYSCALL_ENTRIES as u64;
+        for (isa, t) in ISAS {
+            let e = |nr: u64| syscall_entry(nr) as u64 + t;
+            assert!(!is_syscall_entry_trap(e(4), 3, t), "{isa}: another number's entry");
+            assert!(!is_syscall_entry_trap(e(3) + 1, 3, t), "{isa}: a byte past");
+            assert!(!is_syscall_entry_trap(e(3) - 1, 3, t), "{isa}: a byte before");
+            assert!(!is_syscall_entry_trap(e(0) + n * VDSO_SYSCALL_STRIDE as u64, n, t), "{isa}: no entry for {n}");
+            assert!(!is_syscall_entry_trap((VDSO_CODE_VA + VDSO_SIGTRAMP_OFFSET) as u64 + t, 256, t), "{isa}: the trampoline");
+            assert!(!is_syscall_entry_trap(0x1000 + t, 3, t), "{isa}: program text");
+            assert!(!is_syscall_entry_trap(u64::MAX, u64::MAX, t), "{isa}: wrap");
+        }
+        assert!(!is_syscall_entry_trap(syscall_entry(3) as u64 + 4, 3, 0), "aarch64's PC read as riscv64's");
+    }
+
+    /// The code page shares the data page's 2 MiB slot, so the per-board
+    /// asserts on the vDSO cover it, and sits before the foreign window.
+    #[test]
+    fn vdso_code_page_placement() {
+        assert_eq!(VDSO_CODE_VA >> 21, VDSO_USER_BASE >> 21);
+        assert!(vdso_shares_a_2mib_slot_with(VDSO_CODE_VA, 0x1000));
+        assert!(VDSO_CODE_VA + 0x1_0000 <= azos_abi::foreign::RUNTIME_BASE);
+        assert_eq!(VDSO_CODE_VA % 0x1_0000, 0, "aligned for every granule");
+    }
 
     #[test]
     fn vdso_shares_a_2mib_slot_with_is_reflexive_and_windowed() {

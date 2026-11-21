@@ -38,11 +38,13 @@ crates/core/caps/src/cap_store.rs	KMEM_CHARGE_ATOMIC_HOOK	-	trait-pending	CapsHo
 crates/core/caps/src/cap_store.rs	KMEM_CHARGE_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	KMEM_DISCHARGE_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	MOVE_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/cap_store.rs	MOVE_CLAIM_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	SWEPT_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	set_cap_event_hook	crates/core/ipc/src/port.rs,kernel/src/boot/caps/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	set_kmem_atomic_hook	kernel/src/boot/caps/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	set_kmem_hooks	kernel/src/boot/caps/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	set_move_hook	crates/core/mm/src/memobj.rs,kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
+crates/core/caps/src/cap_store.rs	set_move_claim_hook	kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/cap_store.rs	set_swept_hook	crates/core/mm/src/memobj.rs,kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/common/src/envelope.rs	ASK_GATE	-	trait-pending	azos_ext_api provider
 crates/core/crypto/src/sha256.rs	HOOK	-	const	test hook of the primitive, never set by a layer above

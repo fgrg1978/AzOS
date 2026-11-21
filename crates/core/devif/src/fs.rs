@@ -264,6 +264,7 @@ pub trait Dir {
     /// directory. Needs write authority over it.
     #[op = NODE_UNLINKAT]
     #[at_most_once]
+    #[effect(irreversible)]
     fn unlinkat(&mut self, name: Extent, flags: u32) -> Out<()>;
     /// Rename `from` to `to`, both beneath this directory. Needs write
     /// authority over both.

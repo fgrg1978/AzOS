@@ -1,56 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Stage E4: a TEO-like idle governor, after Linux's
-//! `teo` ("timer events oriented") cpuidle governor.
+//! TEO-like idle governor (Linux `teo`): the deepest state whose residency fits the next timer and whose exit latency fits the real-time slack (I3), then shallower while recent wake-ups were early. History never goes deeper.
 //!
-//! The next armed timer bounds how long a CPU can sleep; the governor
-//! starts from the deepest state whose target residency fits that bound and
-//! whose exit latency fits the real-time slack (invariant I3), then moves
-//! shallower while the CPU's recent history says it is usually woken early
-//! by something other than the timer (an "intercept": an IPI, a device
-//! interrupt). History can only make the choice shallower, never deeper, so
-//! it cannot break I3.
-//!
-//! Per CPU, each state `i` keeps two decaying counters for the wake-ups whose
-//! measured idle time fell in its bin `[residency(i), residency(i+1))`:
-//! `hits` (the CPU slept until its timer bound) and `intercepts` (woken
-//! earlier). Each wake-up decays every bin by 1/8 and adds [`STEP`] to one,
-//! so a counter stays below `8 × STEP + 8` (the decay rounds down).
-//!
-//! A CPU with real-time state is never put into a state that loses its
-//! context: its states are cut at the first one that does ([`allowed`]). The
-//! state is what [`holds_real_time`] names: a band task running or queued, an
-//! admitted reservation, a band task bound to the CPU (asleep or not: its
-//! timer wake lands here), or `isolcpus`. A band task that is not bound and is
-//! asleep is not counted: it may wake on any CPU, so no CPU is its own. The slack bound (I3) only
-//! knows the next reservation deadline, and a power-down state's exit also
-//! holds the firmware's re-entry and the kernel's restore, which no real-time
-//! bound on that CPU has budgeted.
-//!
-//! State 0 is the shallowest the model lists (`wfi` on every board and fake
-//! model so far); it is what an idle CPU does with no choice to make, so I3
-//! constrains states 1 and up.
+//! Each state bin keeps `hits` and `intercepts`. A wake-up decays every bin by 1/8 and adds [`STEP`] to one, so a counter stays below `8 × STEP + 8`. A CPU with real-time state ([`holds_real_time`]) is cut at the first state that loses context ([`allowed`]): a power-down exit includes firmware re-entry, which no reservation has budgeted. State 0 is the shallow wait; I3 constrains states 1 and up.
 
 use crate::model::{IdleState, MAX_IDLE_STATES};
 
 /// What one wake-up adds to its bin.
 pub const STEP: u16 = 64;
-/// A wake-up within this fraction (1/`TIMER_SLOP_DIV`) of the timer bound
-/// counts as woken by the timer.
+/// A wake-up within `1/TIMER_SLOP_DIV` of the timer bound counts as the timer.
 pub const TIMER_SLOP_DIV: u64 = 16;
 
-/// Does the CPU hold real-time state the idle depth must respect? `active`:
-/// a band task running or queued, or an admitted reservation; `bound_band`:
-/// band tasks pinned to the CPU, in any state but exited (a sleeping one wakes
-/// from this CPU's timer); `isolated`: the CPU is in `isolcpus`.
+/// Real-time state the idle depth must respect. `active`: a band task running or queued, or an admitted reservation. `bound_band`: band tasks pinned here, including asleep (their timer wakes here). `isolated`: `isolcpus`.
 pub const fn holds_real_time(active: bool, bound_band: u32, isolated: bool) -> bool {
     active || bound_band != 0 || isolated
 }
 
-/// The states a CPU may choose from: all of `states`, or, for a CPU with
-/// real-time state (`rt_cpu`), those before the first that loses the CPU's
-/// context. States are listed shallowest first, so the cut keeps a prefix and
-/// the indices the governor and the arch idle seam use stay the same.
+/// States a CPU may enter. With `rt_cpu`, the prefix before the first state that loses context, so the indices the arch idle seam uses stay the same.
 pub fn allowed(states: &[IdleState], rt_cpu: bool) -> &[IdleState] {
     if !rt_cpu || cfg!(feature = "rt-powerdown-canary") {
         return states;
@@ -73,7 +39,7 @@ impl TeoCpu {
     pub const NEW: Self = Self { hits: [0; MAX_IDLE_STATES], intercepts: [0; MAX_IDLE_STATES] };
 }
 
-/// Why the choice is shallower than the deepest state the timer bound allows.
+/// Why the choice is shallower than the timer bound allows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Limit {
     /// Nothing: the timer bound picked it.
@@ -84,9 +50,7 @@ pub enum Limit {
     History,
 }
 
-/// The deepest state in `states` whose residency fits `sleep_us` and, for
-/// states past 0, whose exit latency fits `rt_slack_us`. Also whether the
-/// slack (not the timer) stopped it.
+/// Deepest state whose residency fits `sleep_us` and, past state 0, whose exit latency fits `rt_slack_us`. The bool is set when the slack stopped it.
 pub fn timer_candidate(states: &[IdleState], sleep_us: u64, rt_slack_us: u64) -> (usize, bool) {
     let mut c = 0;
     let mut by_slack = false;
@@ -103,16 +67,14 @@ pub fn timer_candidate(states: &[IdleState], sleep_us: u64, rt_slack_us: u64) ->
     (c, by_slack)
 }
 
-/// The state to enter (an index into `states`), and what limited it.
-/// `sleep_us`: time to the next armed timer; `rt_slack_us`: time to the
-/// nearest real-time deadline on this CPU (`u64::MAX`: none).
+/// State index to enter, and what limited it. `sleep_us` is time to the next timer; `rt_slack_us` is time to the nearest real-time deadline (`u64::MAX`: none).
 pub fn select(states: &[IdleState], sleep_us: u64, rt_slack_us: u64, h: &TeoCpu) -> (usize, Limit) {
     let (mut c, by_slack) = timer_candidate(states, sleep_us, rt_slack_us);
     let mut limit = if by_slack { Limit::RtSlack } else { Limit::Timer };
     let n = states.len().min(MAX_IDLE_STATES);
     let total: u32 = (0..n).map(|i| h.hits[i] as u32 + h.intercepts[i] as u32).sum();
     while c > 0 {
-        // Early wake-ups that landed below the candidate's residency.
+        // Intercepts in bins shallower than the candidate.
         let early: u32 = (0..c).map(|i| h.intercepts[i] as u32).sum();
         if 2 * early > total {
             c -= 1;
@@ -124,8 +86,7 @@ pub fn select(states: &[IdleState], sleep_us: u64, rt_slack_us: u64, h: &TeoCpu)
     (c, limit)
 }
 
-/// The bin of an idle time of `us`: the deepest state whose residency it
-/// reaches (0 if none).
+/// Deepest state whose residency `us` reaches, or 0.
 pub fn bin_of(states: &[IdleState], us: u64) -> usize {
     let mut b = 0;
     for (i, s) in states.iter().enumerate() {
@@ -136,8 +97,7 @@ pub fn bin_of(states: &[IdleState], us: u64) -> usize {
     b.min(MAX_IDLE_STATES - 1)
 }
 
-/// Record a wake-up after `slept_us` of a sleep the timer bounded at
-/// `sleep_us`. Returns whether it counted as an intercept.
+/// Record a wake-up. Returns whether it counted as an intercept.
 pub fn reflect(states: &[IdleState], h: &mut TeoCpu, slept_us: u64, sleep_us: u64) -> bool {
     for i in 0..MAX_IDLE_STATES {
         h.hits[i] -= h.hits[i] >> 3;

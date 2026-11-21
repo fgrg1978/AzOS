@@ -279,6 +279,32 @@ pub struct Item {
     pub profile: SchedProfile,
 }
 
+/// A reservation the kernel itself takes on one CPU (the IRQ thread's), booked
+/// before any row is placed: its share is in that CPU's load, its band
+/// density in the band's, and its level in the cross-level rule, so no row
+/// order can take the room it will ask for at run time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Booking {
+    /// The CPU it is pinned to.
+    pub cpu: u8,
+    /// Its runtime per period, microseconds.
+    pub runtime_us: u32,
+    /// Its period (implicit deadline), microseconds.
+    pub period_us: u32,
+    /// The priority level it runs at.
+    pub level: u32,
+    /// Whether it counts against the real-time band's cap.
+    pub band: bool,
+}
+
+impl Booking {
+    /// Its density, parts per million, rounded up.
+    pub fn density_ppm(&self) -> u32 {
+        if self.period_us == 0 { return PPM + 1 }
+        density_ppm(self.runtime_us.min(self.period_us), self.period_us)
+    }
+}
+
 /// What a successful run placed: the load on each CPU.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Report {
@@ -291,6 +317,8 @@ pub struct Report {
     /// to the CPU admission gave it (`Report::cpu_of`), which is what keeps
     /// the partitioned check sound.
     pub placement: [(u16, u8); MAX_PROFILED],
+    /// The booking the load already holds, if any.
+    pub booking: Option<Booking>,
 }
 
 impl Report {
@@ -312,6 +340,9 @@ impl Report {
         band_limit_ppm: u32,
     ) -> Result<(), DeadlineRefusal> {
         let mut band = [0u64; MAX_ADMISSION_CPUS];
+        if let Some(b) = self.booking.filter(|b| b.band) {
+            band[(b.cpu as usize).min(MAX_ADMISSION_CPUS - 1)] = b.density_ppm() as u64;
+        }
         for &(task, cpu) in &self.placement[..(self.placed as usize).min(MAX_PROFILED)] {
             if !in_band(task) {
                 continue;
@@ -387,6 +418,18 @@ pub fn admit(
     class_budget_ppm: &[u32; MAX_CLASSES],
     order: LevelOrder,
 ) -> Result<Report, DeadlineRefusal> {
+    admit_booked(items, ncpus, class_budget_ppm, order, None)
+}
+
+/// [`admit`] with `booking` already on its CPU before the first item is
+/// placed. A booking on a CPU that does not exist books nothing.
+pub fn admit_booked(
+    items: &[Item],
+    ncpus: usize,
+    class_budget_ppm: &[u32; MAX_CLASSES],
+    order: LevelOrder,
+    booking: Option<Booking>,
+) -> Result<Report, DeadlineRefusal> {
     if items.len() > MAX_PROFILED {
         return Err(DeadlineRefusal::TooManyProfiles);
     }
@@ -404,6 +447,10 @@ pub fn admit(
     // over a `placed` set: O(n^2) with n <= MAX_PROFILED, and no sort buffer.
     let mut placed_flag = [false; MAX_PROFILED];
     let mut cpu_load = [0u32; MAX_ADMISSION_CPUS];
+    let booking = booking.filter(|b| (b.cpu as usize) < ncpus);
+    if let Some(b) = booking {
+        cpu_load[b.cpu as usize] = b.density_ppm();
+    }
     let mut class_load = [[0u32; MAX_CLASSES]; MAX_ADMISSION_CPUS];
     let mut placed: u16 = 0;
     let mut placement = [(0u16, 0u8); MAX_PROFILED];
@@ -442,7 +489,7 @@ pub fn admit(
             if class_load[cpu][class].saturating_add(d) > class_budget_ppm[class] {
                 continue;
             }
-            if let Err(l) = levels_on(items, &density, &item_cpu, cpu, pick, order) {
+            if let Err(l) = levels_on(items, &density, &item_cpu, cpu, pick, order, booking) {
                 levels = Some((cpu as u8, l));
                 continue;
             }
@@ -467,7 +514,7 @@ pub fn admit(
             }),
         }
     }
-    Ok(Report { cpu_load_ppm: cpu_load, placed, placement })
+    Ok(Report { cpu_load_ppm: cpu_load, placed, placement, booking })
 }
 
 /// The cross-level check (`azos_abi::rt_levels::levels_check`) for `cpu`'s
@@ -481,6 +528,7 @@ fn levels_on(
     cpu: usize,
     cand: usize,
     order: LevelOrder,
+    booking: Option<Booking>,
 ) -> Result<(), u32> {
     use azos_abi::rt_levels::{levels_check, Booked};
     let booked = |i: usize| {
@@ -488,8 +536,12 @@ fn levels_on(
         let d = if p.deadline_us == 0 { p.period_us } else { p.deadline_us };
         Booked { level: items[i].level, q: p.runtime_us as u64, d: d as u64, density_ppm: density[i] }
     };
-    let mut b = [booked(cand); MAX_PROFILED + 1];
+    let mut b = [booked(cand); MAX_PROFILED + 2];
     let mut n = 1;
+    if let Some(k) = booking.filter(|k| k.cpu as usize == cpu) {
+        b[n] = Booked { level: k.level, q: k.runtime_us as u64, d: k.period_us as u64, density_ppm: k.density_ppm() };
+        n += 1;
+    }
     for i in 0..items.len() {
         if item_cpu[i] as usize == cpu {
             b[n] = booked(i);

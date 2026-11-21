@@ -1,33 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The wire form of the device-model protocol: the trap and completion records
-//! and the page they travel on.
+//! Wire form of the trap and completion rings. The monitor and `VMMD.ELF`
+//! both include this file (vmmd by `#[path]`). Little-endian, one page.
 //!
-//! One file, two readers. The monitor (`crate::ring`, kernel side) produces
-//! [`Trap`]s and consumes [`Completion`]s; `VMMD.ELF` (`userspace/services/vmmd`,
-//! ring 3) consumes the traps and produces the completions. Both include this
-//! file (vmmd by `#[path]`), so the layout has one source and neither side can
-//! drift from the other. It depends on nothing.
-//!
-//! A guest access that lands in a window `Vm::window` registered is a **trap**:
-//! one record on the trap ring, the vCPU waiting for its completion on the
-//! completion ring. Both rings are one shared page; vmmd owns the consuming end
-//! of the trap ring and the producing end of the completion ring, the monitor
-//! the other two. Data moves through the rings; the only call is the sleep on
-//! the event port that says the trap ring has an entry.
-//!
-//! The page (little-endian, 4096 bytes):
-//!
-//! | offset | what |
-//! |-------:|------|
-//! | `0x00` | `trap_head` (vmmd writes), `trap_tail` (monitor), `cpl_head` (monitor), `cpl_tail` (vmmd) — four `u32`, free-running |
-//! | `0x40` | [`TRAPS`] trap records of [`TRAP_BYTES`] |
-//! | `0x40 + TRAPS * 32` | [`TRAPS`] completion records of [`CPL_BYTES`] |
-//!
-//! A trap is `seq u32 | vcpu u8 | write u8 | len u8 | pad u8 | gpa u64 |
-//! data u64 | pad 8` and a completion `seq u32 | status u32 | data u64`. The
-//! indexes are free-running counters; the ring is full when they are
-//! [`TRAPS`] apart.
+//! Four free-running `u32` indexes at `0x00` (who advances each:
+//! [`TRAP_HEAD`], [`TRAP_TAIL`], [`CPL_HEAD`], [`CPL_TAIL`]). [`TRAPS`] trap
+//! records at [`TRAP_AT`], then [`TRAPS`] completions at [`CPL_AT`]. The ring
+//! is full when the indexes are [`TRAPS`] apart. A trap is
+//! `seq u32 | vcpu u8 | write u8 | len u8 | pad | gpa u64 | data u64 | pad`;
+//! a completion is `seq u32 | status u32 | data u64`.
 
 pub const TRAPS: u32 = 64;
 pub const TRAP_BYTES: usize = 32;

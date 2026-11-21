@@ -39,7 +39,7 @@ pub(crate) struct HeldTableGuard {
     // The preemption slots are as global as the table: a test that takes a
     // lock on hart 0 moves the same depth a `tests::guard()` test asserts on.
     #[allow(dead_code)]
-    preempt: std::sync::MutexGuard<'static, ()>,
+    preempt: tests::Serial,
 }
 
 #[cfg(test)]
@@ -56,6 +56,8 @@ pub(crate) fn held_table_lock() -> HeldTableGuard {
     let table = L.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
     HeldTableGuard { table, preempt }
 }
+
+pub mod watchdog;
 
 #[path = "../../../../crates/core/sync/src/preempt_core.rs"]
 pub mod preempt_core;
@@ -1089,8 +1091,11 @@ mod tests {
         L.get_or_init(|| Mutex::new(()))
     }
 
+    /// The serialising lock, and the watchdog armed while it is held.
+    pub(crate) type Serial = (crate::watchdog::Armed, MutexGuard<'static, ()>);
+
     /// Serialise, and start from a known slot state on hart 0 with SIE set.
-    pub(crate) fn guard() -> MutexGuard<'static, ()> {
+    pub(crate) fn guard() -> Serial {
         // Ignore poisoning: a failing test leaves the lock poisoned, and the
         // remaining tests should still run (and reset state themselves)
         // rather than all reporting the first failure.
@@ -1105,7 +1110,7 @@ mod tests {
         preempt::force_zero_depth();
         CALLS.store(0, Ordering::Relaxed);
         NEED_AT_CALL.store(false, Ordering::Relaxed);
-        g
+        (crate::watchdog::arm(), g)
     }
 
     /// How many times the registered resched callback fired.
@@ -2501,6 +2506,28 @@ mod spin_tests {
         });
         assert_eq!(ARCH.wait_while32(&flag, 7), 8);
         t.join().unwrap();
+    }
+
+    /// Threads that name no hart hold distinct ones, never hart 0, while
+    /// they live: the queued lock's per-CPU nodes have one context each.
+    #[test]
+    fn unnamed_threads_own_distinct_harts() {
+        let b = Arc::new(std::sync::Barrier::new(4));
+        let ts: Vec<_> = (0..4)
+            .map(|_| {
+                let b = b.clone();
+                std::thread::spawn(move || {
+                    let h = azos_arch::cpu::hart_id();
+                    b.wait();
+                    h
+                })
+            })
+            .collect();
+        let mut hs: Vec<usize> = ts.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(!hs.contains(&0), "an unnamed thread ran as hart 0: {hs:?}");
+        hs.sort_unstable();
+        hs.dedup();
+        assert_eq!(hs.len(), 4, "two live threads shared a hart: {hs:?}");
     }
 
     #[test]

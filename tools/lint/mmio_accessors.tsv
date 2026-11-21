@@ -33,7 +33,7 @@
 3	crates/core/ipc/src/trace.rs	kernel text (jump sites)
 3	crates/core/libsys/src/dev.rs	secrets zeroed on the stack
 22	crates/core/libsys/src/lib.rs	the vDSO and task pages, in RAM
-11	crates/core/libsys/src/ring.rs	a shared ring window
+4	crates/core/libsys/src/ring.rs	a shared ring window
 6	crates/core/mm/src/cow.rs	page table entries
 1	crates/core/mm/src/image_frames.rs	a page table entry
 4	crates/core/mm/src/kasan.rs	the sanitiser's statics
@@ -42,7 +42,6 @@
 2	crates/core/mm/src/slab.rs	per-CPU cache counts, in RAM
 8	crates/core/mm/src/text_poke.rs	page table entries and kernel text
 12	crates/core/mm/src/uaccess.rs	user pages
-1	crates/core/mm/src/vdso.rs	the vDSO page
 10	crates/core/mm/src/vmm.rs	page table entries and user pages
 20	crates/core/mm/src/vmm_boot.rs	page table entries and user pages
 14	crates/core/mm/src/vmm_fault.rs	page table entries and user pages
@@ -114,7 +113,7 @@
 1	userspace/services/toolbox/src/window.rs	a shared framebuffer
 2	userspace/services/vmmd/src/trap.rs	a guest-shared page
 6	userspace/tests/abichild/src/main.rs	deliberate faults and statics
-6	userspace/tests/abitest/src/main.rs	statics and test pages
+7	userspace/tests/abitest/src/main.rs	statics, test pages and the vDSO flags word
 5	userspace/tests/ipctest/src/main.rs	shared memory and ring windows
 2	userspace/tests/mempress/src/main.rs	test pages
 2	userspace/tests/syscall_test/src/main.rs	a test page

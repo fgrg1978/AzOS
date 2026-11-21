@@ -1,28 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Fans as cooling devices of the thermal zones: a duty table, an optional
-//! supply switch and an optional tachometer.
+//! Fans as cooling devices: a duty table (`cooling-levels`, 0..=255), an optional supply switch and an optional tachometer.
 //!
-//! A fan is a cooling device as a performance domain is: a zone's trips name it in
-//! their cooling maps (`<&fan min max>`, [`crate::thermal::FanMap`]) and the
-//! step governor of [`crate::thermal`] moves its **state**; the state indexes
-//! the duty table (the device tree's `cooling-levels`, 0..=255 of the PWM
-//! period). Several `active` trips at rising temperatures, each mapping a
-//! higher state, are the temperature-to-duty curve, and each trip's hysteresis
-//! is the curve's on the way down. A zone whose sensor is lost runs its fans at
-//! the deepest state its maps allow.
-//!
-//! * **Supply.** A fan with a switched supply (`fan-supply`) has it cut while
-//!   its duty is 0: a stopped fan then draws nothing, where a PWM held at 0 %
-//!   still powers the fan's electronics (and many 4-wire fans keep a minimum
-//!   speed at 0 %). Every cut and every restore is a record.
-//! * **Tachometer** (cargo feature `fan-tach`). RPM is the pulses counted over
-//!   the window between two reads, `pulses * 60000 / (ppr * window_ms)`. A fan
-//!   commanded on that gives no pulse for `stall_ms` is **stalled**: recorded,
-//!   and the degrade level holds at least cautious until it spins again (the
-//!   cooling the active trip asked for is not there). Pulses clear a stall,
-//!   and so does commanding the fan off (duty 0, or its supply cut: no pulse
-//!   is expected then); driven again, the stall time starts over.
+//! Trip maps name a state; the step governor moves it, and hysteresis is the curve on the way down. A lost sensor runs the fan at its deepest mapped state. A switched supply is cut at duty 0: PWM at 0% still powers the electronics, and many 4-wire fans keep a minimum speed. RPM is `pulses * 60000 / (ppr * window_ms)`. No pulse for `stall_ms` while driven is a stall (degrade stays at least cautious); pulses, or commanding the fan off, clear it.
 
 /// Fans one [`crate::thermal::Thermal`] holds.
 pub const MAX_FANS: usize = 4;
@@ -108,9 +88,7 @@ impl FanSpec {
     }
 }
 
-/// Revolutions per minute from `pulses` counted over `window_ms` by a
-/// tachometer giving `ppr` pulses per revolution. `None` with no tachometer
-/// or no window.
+/// RPM from `pulses` over `window_ms` at `ppr` pulses per revolution. `None` with no tachometer or no window.
 #[cfg(feature = "fan-tach")]
 pub fn rpm(pulses: u32, ppr: u8, window_ms: u64) -> Option<u32> {
     if ppr == 0 || window_ms == 0 {
@@ -150,9 +128,7 @@ impl Tach {
     /// Never read.
     pub const NEW: Self = Self { last_ms: None, quiet_since: None, rpm: None, stalled: false };
 
-    /// A read at `now_ms`: `pulses` since the last one, during which the fan
-    /// was `driven` (some duty and power). The first read only opens the
-    /// window.
+    /// `pulses` since the last read, while the fan was `driven`. The first read only opens the window.
     pub fn sample(&mut self, driven: bool, pulses: u32, ppr: u8, now_ms: u64, stall_ms: u32) -> TachChange {
         let Some(last) = self.last_ms.replace(now_ms) else {
             return TachChange::None;
@@ -167,8 +143,7 @@ impl Tach {
             return TachChange::None;
         }
         if !driven {
-            // Off: no pulse is expected, so a stall says nothing more. Driven
-            // again, the stall time starts over.
+            // Off: no pulse is expected. Driven again, the stall time starts over.
             self.quiet_since = None;
             if self.stalled {
                 self.stalled = false;

@@ -1,25 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The clock and the per-CPU timer.
+//! Clock and per-CPU timer.
 //!
-//! **The clock** ([`now_ticks`]) counts at Kconfig `TIMER_FREQ`, the rate every
-//! `N * TIMER_FREQ` timeout in the tree is written in, so it is `CNTVCT_EL0`
-//! scaled from the `CNTFRQ_EL0` the firmware or hypervisor set: 1 GHz under
-//! QEMU's TCG, the host's fixed rate under HVF, 19.2 or 54 MHz on a Pi.
-//! `ticks = CNTVCT_EL0 * mult >> 32`, no division, and with no base: the counter
-//! is readable at reset, so the scale is known before anything reads the clock.
-//!
-//! The product is 128 bits and cannot overflow. The result leaves 64 bits when
-//! the counter has run `2^64 / TIMER_FREQ` seconds, 584 years at 1 GHz, whatever
-//! `CNTFRQ_EL0` is, and saturates. Truncating `mult` loses at most `counter /
-//! 2^32` ticks: under 18 ms in a century at 24 MHz.
-//!
-//! **The timer** fires at a deadline in clock ticks: the distance to it in
-//! counter units on top of the counter now ([`ticks_to_counter`]), since scaling
-//! the absolute deadline back would carry `mult`'s rounding into every arm.
-//!
-//! A reader of the raw counter that pairs it with [`counter_hz`] (the tracer's
-//! stamps, a guest's virtual time) stays on the raw counter.
+//! [`now_ticks`] is `CNTVCT_EL0` scaled to Kconfig `TIMER_FREQ`
+//! (`ticks = counter * mult >> 32`), with no base: the counter is readable
+//! at reset. The 128-bit product saturates after `2^64 / TIMER_FREQ` seconds.
+//! Truncating `mult` loses at most `counter / 2^32` ticks. A deadline is a
+//! distance from the counter now ([`ticks_to_counter`]): scaling the absolute
+//! deadline would bake `mult`'s rounding into every arm. Pair a raw-counter
+//! reader with [`counter_hz`].
 
 #[cfg(target_arch = "aarch64")]
 use crate::sysregs;
@@ -108,29 +97,25 @@ pub fn ticks_to_counter(deadline: u64) -> u64 {
     counter.saturating_add(distance)
 }
 
-/// Wall-clock-style nanosecond reading. Convenience wrapper
-/// around `now_ticks` + the calibrated frequency.
+/// Nanoseconds from [`now_ticks`] and [`freq_hz`].
 #[cfg(target_arch = "aarch64")]
 pub fn now_ns() -> u64 {
     let hz = freq_hz();
     if hz == 0 {
         return 0;
     }
-    // Avoid 64-bit overflow on the multiply: split into seconds
-    // and remainder, mix back. Cheap at the cost of an extra div.
+    // Split so `t * NS_PER_S` cannot overflow a `u64`.
     let t = now_ticks();
     let secs = t / hz;
     let rem  = t % hz;
     secs * NS_PER_S + (rem * NS_PER_S) / hz
 }
 
-/// Disarm the virtual timer — clears CNTV_CTL_EL0.ENABLE so
-/// no IRQ fires regardless of CVAL. CVAL is preserved.
+/// Clear `CNTV_CTL_EL0.ENABLE`. `CVAL` is left alone.
 #[cfg(target_arch = "aarch64")]
 pub fn disarm() {
     unsafe {
-        // CNTV_CTL_EL0: bit 0 = ENABLE, bit 1 = IMASK, bit 2 = ISTATUS (RO).
-        // Write 0 → disable + unmask (the unmask is irrelevant when disabled).
+        // Bit 0 = ENABLE, bit 1 = IMASK, bit 2 = ISTATUS (RO). 0 disables.
         core::arch::asm!(
             "msr CNTV_CTL_EL0, xzr",
             options(nomem, nostack, preserves_flags),
@@ -138,22 +123,14 @@ pub fn disarm() {
     }
 }
 
-/// Per-core generic-timer bring-up: puts THIS PE's virtual timer into a
-/// known (disarmed) state. `CNTV_*` sysregs are banked per-PE by the
-/// architecture — nothing here is shared across cores, or needs to be —
-/// this exists so SMP bring-up has one canonical "make this core's timer
-/// sane" call, alongside `gic::init_redistributor_at`/`init_cpu_interface`,
-/// instead of relying on reset state QEMU and real silicon aren't
-/// guaranteed to agree on (a secondary PE woken via PSCI CPU_ON has no
-/// architectural guarantee CNTV_CTL_EL0 starts at 0).
+/// Disarm this PE's virtual timer. `CNTV_*` is banked per PE, and PSCI
+/// `CPU_ON` does not guarantee `CNTV_CTL_EL0` starts at 0.
 #[cfg(target_arch = "aarch64")]
 pub fn init_percpu() {
     disarm();
 }
 #[cfg(not(target_arch = "aarch64"))]
 pub fn init_percpu() {}
-
-// ── Host-build stubs ────────────────────────────────────────
 
 #[cfg(not(target_arch = "aarch64"))]
 pub fn freq_hz() -> u64 { 0 }

@@ -17,6 +17,9 @@ core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core
 
 [features]
 default = []
+# Canary of the vDSO call-site predicate (`abi-tests` enables it): a trap
+# anywhere in the entries passes, whatever its number.
+vdso-entry-range-canary = []
 rustc-dep-of-std = ["core"]
 # Canaries of `rt_levels::levels_check`, never in a build (host suites
 # `sched-policy-tests` and `topology-tests` enable them): the cross-level

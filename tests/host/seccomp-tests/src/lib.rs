@@ -1363,6 +1363,7 @@ mod image_profiles {
         // pure half, `tree.rs`) and the table of IDL failure contracts.
         ("COMPMGR.ELF", Lang::Rust, &[
             src!("userspace/services/compmgr/src/main.rs"),
+            src!("userspace/services/compmgr/src/scratch.rs"),
             src!("userspace/services/compmgr/src/tree.rs"),
             src!("userspace/services/compmgr/src/contracts.rs"),
             src!("userspace/services/compmgr/src/request.rs"),
@@ -2543,7 +2544,7 @@ mod image_profiles {
             let a7 = "in(\"a7\")";
             let sites: Vec<usize> = with_strings.match_indices(a7).map(|(i, _)| i).collect();
             assert_eq!(
-                with_strings.matches("\"ecall\"").count(),
+                trap_sites(&with_strings, RV_TRAPS),
                 sites.len(),
                 "{path}: an `ecall` whose a7 is not set by `in(\"a7\")`; the scanner cannot see \
                  what it issues",
@@ -2567,6 +2568,16 @@ mod image_profiles {
             }
         }
         (out, ops_out)
+    }
+
+    /// A native call site: the raw trap, or the branch to the number's vDSO
+    /// entry that replaced it (`azos_abi::vdso::syscall_entry`; the sysabi
+    /// probes carry the entry in a fixed register).
+    const RV_TRAPS: &[&str] = &["\"ecall\"", "\"jalr {entry}\"", "\"jalr a5\""];
+    const ARM_TRAPS: &[&str] = &["\"svc #0\"", "\"blr {entry}\"", "\"blr x5\""];
+
+    fn trap_sites(src: &str, traps: &[&str]) -> usize {
+        traps.iter().map(|t| src.matches(t).count()).sum()
     }
 
     fn named(table: &[(&str, &str, &str)], image: &str) -> BTreeSet<u16> {
@@ -3821,6 +3832,22 @@ mod image_profiles {
         assert_eq!(digests.len(), IMAGE_SHA256.len(), "two shipped ELFs have the same bytes");
     }
 
+    /// The profile table keeps the riscv64 catalogue's order (`IMAGE_ELFS`),
+    /// whatever the .config enabled when the digest table was generated, so a
+    /// configuration that enables any subset of the images binds an ordered
+    /// subset of rows.
+    #[test]
+    fn profile_rows_follow_catalogue_order() {
+        let rows: Vec<&str> = IMAGE_PROFILES.iter().map(|p| p.image).collect();
+        let catalogue = image_elfs_rule();
+        let in_rows: Vec<&str> = catalogue.iter().map(|(n, _)| n.as_str()).filter(|n| rows.contains(n)).collect();
+        let mut rest = rows.iter();
+        assert!(
+            in_rows.iter().all(|n| rest.any(|r| r == n)),
+            "IMAGE_ELFS order {in_rows:?} is not an ordered subset of IMAGE_PROFILES {rows:?}",
+        );
+    }
+
     /// **Not stale.** The digests the kernel is built with are those of the ELFs
     /// in $AZOS_OUT/build/ now, which the next disk image carries. A table generated
     /// before an ELF was rebuilt fails here, instead of refusing that binary at
@@ -4162,7 +4189,7 @@ mod image_profiles {
     fn every_aarch64_svc_in_the_userspace_sources_has_a_declared_x8() {
         fn assert_paired(where_: &str, src: &str) {
             let with_strings = lex(src, true);
-            let svc = with_strings.matches("\"svc #0\"").count();
+            let svc = trap_sites(&with_strings, ARM_TRAPS);
             let x8 = with_strings.matches("in(\"x8\")").count();
             assert_eq!(
                 svc, x8,
@@ -4187,7 +4214,7 @@ mod image_profiles {
             assert_paired(&format!("stdrt[{i}]"), src);
             let with_strings = lex(src, true);
             assert_eq!(
-                with_strings.matches("\"ecall\"").count(),
+                trap_sites(&with_strings, RV_TRAPS),
                 with_strings.matches("in(\"a7\")").count(),
                 "stdrt[{i}]: an `ecall` whose number the scanner cannot see",
             );

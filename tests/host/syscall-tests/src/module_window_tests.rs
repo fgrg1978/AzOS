@@ -185,3 +185,15 @@ fn a_placement_over_a_record_without_leaves_is_eexist() {
     assert!(azos_mm::vmm::translate_user(pt, lo + PAGE_SIZE, false).is_none(), "and nothing was mapped over it");
     assert_eq!(place(pt, lo + 2 * PAGE_SIZE, PAGE_SIZE, RW), (lo + 2 * PAGE_SIZE) as i64, "the page next to it is free");
 }
+
+/// The native host's window is a format constant: it sits inside every signed
+/// binding, so Kconfig's defaults may not drift.
+#[test]
+fn az_window_is_format_const() {
+    #[cfg(not(feature = "az-window-moved-canary"))]
+    const BASE: usize = 0x0400_0000;
+    #[cfg(feature = "az-window-moved-canary")]
+    const BASE: usize = 0x0800_0000;
+    assert_eq!((azos_limits::AZ_MODULE_WINDOW_BASE, azos_limits::AZ_MODULE_WINDOW_SIZE), (BASE, 0x0200_0000));
+    assert!(BASE % PAGE_SIZE == 0);
+}

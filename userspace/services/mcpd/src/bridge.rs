@@ -38,7 +38,7 @@
 //!
 //! # Irreversible ops: propose, confirm, commit
 //!
-//! An op declared `#[once_only]` is never run by its own tool. Calling it
+//! An op `catalog::proposed` names is never run by its own tool. Calling it
 //! (`<interface>.<op>`, with the agent's warrant) **proposes** it: the bridge
 //! keeps `{principal, op, arguments}` as a proposal that lapses after
 //! `MCP_PROPOSAL_TTL_MS` (or with the agent's warrant, whichever is first), runs
@@ -625,7 +625,7 @@ impl Bridge {
             Ok(g) => g,
             Err(why) => return (refusal_answer(tool, why), None),
         };
-        if op.once_only() {
+        if catalog::proposed(op) {
             return (self.propose(tool, e, op, args, &grant, now), None);
         }
         if let Err(why) = self.ledger.charge(&grant, now) {

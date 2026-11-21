@@ -9,7 +9,8 @@
 //! 1. interrupts on (Linux model; the trap return masks
 //!    them again before it touches `sepc` / `ELR` / `RCX`);
 //! 2. the filter verdict: seccomp is the first thing every call meets, as it
-//!    always was;
+//!    always was; then, for a native call, its call site (Kconfig
+//!    SYSCALL_VDSO_ONLY: the trap must be its number's vDSO entry);
 //! 3. **the prologue**: the entry tracepoint, the entry counted in the
 //!    running Domain by the call's foundational case, and the Domain's pledge
 //!    mask (`DOMAIN_PLEDGE`) asked whether it lets the call through;
@@ -62,7 +63,12 @@ pub fn enter<S: SyscallServices<F>, F: Frame, const FAST: bool>(frame: &mut F) -
     S::census_enter();
     let entry = S::verdict(num);
     let kind = S::kind(&entry);
-    let result = if !prologue::<S, F>(frame, num, kind) {
+    // The call site before anything else runs: a native trap that is not its
+    // number's vDSO entry (SYSCALL_VDSO_ONLY) is answered and recorded, and
+    // still stepped over. A personality's traps are its own ABI.
+    let result = if kind == EntryKind::Native && !S::call_site_ok(num, frame.pc()) {
+        S::call_site_refused(num, frame.pc())
+    } else if !prologue::<S, F>(frame, num, kind) {
         if cfg!(feature = "personality-refusal-native-word-canary") {
             Status::Denied.to_syscall_ret()
         } else {

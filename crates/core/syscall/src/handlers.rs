@@ -320,7 +320,7 @@ const DENIAL_CLASSES: usize = 3;
 #[inline]
 fn denial_class(kind_code: u8) -> usize {
     match kind_code {
-        DENIAL_KIND_SECCOMP_AUDIT => 1,
+        DENIAL_KIND_SECCOMP_AUDIT | DENIAL_KIND_RAW_SYSCALL => 1,
         DENIAL_KIND_EXEC_REFUSED => 2,
         _ => 0,
     }
@@ -647,6 +647,38 @@ pub fn record_seccomp_audit_for(tid: u32, syscall_nr: u16) {
             f(syscall_nr);
         }
     }
+}
+
+/// The action code of a `SAFETY_CAP_DENIED_SUPPRESSED` record for suppressed
+/// [`refuse_raw_syscall`] records; outside the frozen kind numbering, like
+/// [`DENIAL_KIND_SECCOMP_AUDIT`], whose per-task budget it shares.
+pub const DENIAL_KIND_RAW_SYSCALL: u8 = 0xFC;
+
+/// Kconfig SYSCALL_VDSO_ONLY: may a native trap at `pc` carrying `num` run?
+/// Always with the option off; on, only from `num`'s own vDSO entry. Gate
+/// canary `vdso-entry-check-canary`: every trap may.
+#[inline(always)]
+pub fn native_call_site_ok(num: u64, pc: u64) -> bool {
+    !azos_limits::SYSCALL_VDSO_ONLY
+        || cfg!(feature = "vdso-entry-check-canary")
+        || azos_abi::vdso::is_syscall_entry_trap(pc, num, {
+            use azos_arch::ArchPlatform as _;
+            azos_arch::ARCH.vdso_syscall_entry().trap_pc
+        })
+}
+
+/// A native trap [`native_call_site_ok`] refused: nothing runs, the caller
+/// gets `Denied` and the task goes on. Recorded on the audit records'
+/// per-task bound, so a loop of raw traps cannot flood the log. Out of line
+/// and not `#[cold]`, for the reason [`seccomp_deny_kill`] gives.
+#[inline(never)]
+pub fn refuse_raw_syscall(num: u64, pc: u64) -> i64 {
+    azos_ipc::trace_event(azos_ipc::TRACE_SYSCALL, num as u32, 0xDEAD, 0, 0);
+    let tid = azos_sched::current_task_tid();
+    if admit_denial_record_for(tid, DENIAL_KIND_RAW_SYSCALL) {
+        azos_records::kwarn!("[VDSO] tid={} syscall {} refused: trap at {:#x} is not its vDSO entry", tid, num, pc);
+    }
+    azos_abi::error::Status::Denied.to_syscall_ret()
 }
 
 /// what `dispatch.rs`'s `FilterVerdict::
@@ -1430,6 +1462,12 @@ pub fn sys_file_openat_typed(dir_raw: u64, rel_ptr: u64, flags: u64) -> i64 {
     };
     let mut buf = [0u8; PATH_MAX_BYTES];
     let rel = match copy_path_from_user(&mut buf, rel_ptr) { Ok(p) => p, Err(e) => return e };
+    let mut joined = [0u8; azos_common::path::MAX_PATH];
+    if let Ok(n) = azos_common::path::join_beneath(&root[..root_len], rel, &mut joined) {
+        if let Err(e) = scratch_reach(&root[..root_len], &joined[..n]) {
+            return e;
+        }
+    }
     if flags.changes_tree() {
         if let Err(e) = write_tree_covers_open(&root[..root_len], rel) {
             return e;
@@ -1696,6 +1734,9 @@ pub(crate) fn file_open_typed_kpath(path: &[u8], flags: OpenFlags) -> i64 {
         record_cap_denial(ty::FILE, 0, true);
         return Status::Denied.to_syscall_ret();
     };
+    if let Err(e) = scratch_reach(&root[..root_len], path) {
+        return e;
+    }
     // The tree covers the path strictly: what is left after the root's
     // components is a plain relative name.
     let skip = root[..root_len].split(|&b| b == b'/').filter(|c| !c.is_empty()).count();
@@ -1743,6 +1784,7 @@ impl KpathRoot {
         match len {
             Some(len) => {
                 root.len = len;
+                scratch_reach(&root.buf[..len], path)?;
                 Ok(root)
             }
             None => {
@@ -1917,14 +1959,12 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
             };
             // The handle is released either way; the SOCKET is closed only
             // if it is the caller's. A `Cap<Socket>` holds a bare socket index
-            // and a move copies it into another table without re-stamping the
-            // owner, so "the capability is the proof of ownership" stopped
-            // being true once sockets could be moved: a moved handle named
-            // the sender's live socket, and once the sender closed it or
-            // exited, whichever socket next took the index (OVSwrap review F2).
-            // Send and receive already ask `socket_access_ok`; close now does
-            // too, as `sys_sock_close` does. A handle naming someone else's
-            // socket is dropped and the socket stays with its owner.
+            // with no generation: a handle that outlived its socket names
+            // whichever socket next took the index, and a move re-stamps the
+            // owner only when the sender owned it (`socket_move_claim`). Send and
+            // receive ask `socket_access_ok` too, as `sys_sock_close` does. A
+            // handle naming someone else's socket is dropped and the socket
+            // stays with its owner.
             if socket_access_ok(u64::from(fd)) {
                 socket_close(fd as i32);
             }
@@ -2278,10 +2318,29 @@ fn name_in_root(
         return Err(Status::Invalid.to_syscall_ret());
     }
     match azos_common::path::join_beneath(&root[..root_len], name, out) {
-        Ok(n) => Ok((n, root_len)),
+        Ok(n) => scratch_reach(&root[..root_len], &out[..n]).map(|()| (n, root_len)),
         Err(azos_common::path::JoinError::TooLong) => Err(Status::NameTooLong.to_syscall_ret()),
         Err(azos_common::path::JoinError::Invalid) => Err(Status::Invalid.to_syscall_ret()),
     }
+}
+
+/// A row's private scratch is reached only through a tree of the caller's
+/// that is at or beneath the scratch root and covers `path`, never through
+/// a wider directory such as the read-only root
+/// ([`azos_caps::file_cap::scratch_guarded`]); `CapPerms` otherwise, recorded.
+fn scratch_reach(root: &[u8], path: &[u8]) -> Result<(), i64> {
+    use azos_caps::file_cap::{scratch_guarded, scratch_trees_covering, still_covers, tree_in};
+    if !scratch_guarded(root, path) {
+        return Ok(());
+    }
+    let mask = scratch_trees_covering(path);
+    let tid = azos_sched::current_task_tid();
+    let held = mask != 0
+        && azos_caps::cap_store::with_table(tid, |t| {
+            t.holds_kind_where(ty::FILE, azos_abi::cap::CapPerms::READ, |r| tree_in(r, mask) && still_covers(r, path, false, false))
+        })
+        .unwrap_or(false);
+    if held { Ok(()) } else { Err(errno_for_file_err(azos_caps::cap::CapError::MissingPerms)) }
 }
 
 /// The filesystem behind the seam, or `Unsupported` when none is installed.
@@ -2749,6 +2808,55 @@ fn socket_access_ok(fd: u64) -> bool {
     azos_net::socket_owner(fd as i32) == Some(tid)
 }
 
+/// The kernel's `cap_store::MoveClaimHook`: a socket's owner goes with its
+/// `Cap<Socket>` in the same step, under both cap tables' locks, so either the
+/// receiver owns it and holds the handle or the sender still does. The owner
+/// is the receiver's process; a receiver at its socket quota (`TableFull`) or
+/// exiting (`CapStale`) refuses the move and the sender keeps both. A handle
+/// naming a socket its sender does not own moves alone.
+///
+/// The receiver is asked again after the owner is written: an exit marks
+/// itself exiting before its socket sweep, and the socket table's lock orders
+/// the two, so either the sweep finds the new owner or this finds the exit.
+///
+/// Canaries: `socket-move-no-restamp-canary`, the owner stays the sender's;
+/// `socket-move-dead-receiver-canary`, the receiver's exit is not asked;
+/// `socket-move-no-recheck-canary`, it is not asked again;
+/// `socket-move-quota-lands-canary`, a full receiver takes the handle alone.
+pub fn socket_move_claim(
+    kind: azos_abi::cap::CapType,
+    resource: u32,
+    from_tid: u32,
+    to_tid: u32,
+    claim: azos_caps::cap_store::MoveClaim,
+) -> Result<bool, azos_caps::cap::CapError> {
+    use azos_caps::cap::CapError;
+    use azos_caps::cap_store::MoveClaim;
+    use azos_net::OwnerMove;
+    if kind != azos_abi::cap::ty::SOCKET || cfg!(feature = "socket-move-no-restamp-canary") {
+        return Ok(false);
+    }
+    let (from, to) = (azos_sched::group::proc_tid(from_tid), azos_sched::group::proc_tid(to_tid));
+    let fd = resource as i32;
+    let ask_exit = !cfg!(feature = "socket-move-dead-receiver-canary");
+    let live = |tid: u32| !ask_exit || azos_sched::live_idx_for_tid(tid).is_some();
+    match claim {
+        MoveClaim::Release => Ok(azos_net::socket_give_back(fd, to, from)),
+        MoveClaim::Kernel => Ok(azos_net::socket_give_back(fd, from, to)),
+        MoveClaim::Task if !live(to) => Err(CapError::Stale),
+        MoveClaim::Task => match azos_net::socket_move_owner(fd, from, to) {
+            OwnerMove::NotOwned => Ok(false),
+            OwnerMove::OverQuota if cfg!(feature = "socket-move-quota-lands-canary") => Ok(false),
+            OwnerMove::OverQuota => Err(CapError::NoSpace),
+            OwnerMove::Moved if !live(to) && !cfg!(feature = "socket-move-no-recheck-canary") => {
+                azos_net::socket_give_back(fd, to, from);
+                Err(CapError::Stale)
+            }
+            OwnerMove::Moved => Ok(true),
+        },
+    }
+}
+
 /// Read the native `SockAddr` (`azos_abi::net`) a socket op names at `ptr`,
 /// `len` bytes: `-1` for no address or one that cannot be read (what these
 /// ops answered before they read one), `Invalid` for a length that is not
@@ -3162,9 +3270,10 @@ pub fn sys_socket_typed(kind: u64, addr_ptr: u64, addr_len: u64) -> i64 {
 /// released before any network I/O — the shape of [`file_fd_for`].
 ///
 /// The untyped handler it is passed to still runs `socket_access_ok`, and that
-/// check is load-bearing: a `Cap<Socket>` CAN be moved to another task (582's
-/// `a5`, `TRANSFER`-gated) and keeps naming the sender's socket index, so the
-/// receiver's handle resolves here but the socket is not the receiver's.
+/// check is load-bearing: a `Cap<Socket>` is a bare index, so a handle that
+/// outlived its socket resolves here while the socket at that index is
+/// another task's. A moved handle passes it: the move re-stamped the owner
+/// (`socket_move_claim`).
 ///
 /// `op` is the op the use performs (`NODE_SEND`, `NODE_RECV`, ...): it
 /// discharges an `OP_MASK` caveat of the capability.
@@ -3946,6 +4055,9 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
     while va < end {
         if azos_mm::vmm::va_is_kernel_mapped(va) { return -1; }
         va += page_size;
+    }
+    if azos_mm::vdso::code_page_pinned(start, end) {
+        return azos_abi::error::Status::Denied.to_syscall_ret();
     }
     // Release the frames, do not merely forget them.
     //
