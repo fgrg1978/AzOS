@@ -136,6 +136,10 @@ menu "Drivers"
 source "config/subsys/Kconfig.drivers"
 endmenu # Drivers
 
+menu "Accelerators"
+source "config/subsys/Kconfig.accel"
+endmenu # Accelerators
+
 menu "USB"
 source "config/subsys/Kconfig.usb"
 endmenu # USB

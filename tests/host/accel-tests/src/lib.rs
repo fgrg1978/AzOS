@@ -21,7 +21,7 @@ fn matmul_job(m: u32, n: u32, k: u32) -> Job {
 }
 
 #[test]
-fn slots_round_trip_and_a_stray_word_is_refused() {
+fn slots_round_trip() {
     let j = matmul_job(2, 3, 4);
     assert_eq!(Job::from_slot(&j.to_slot()), Some(j));
     let mut s = j.to_slot();
@@ -32,7 +32,7 @@ fn slots_round_trip_and_a_stray_word_is_refused() {
 }
 
 #[test]
-fn outcome_codes_are_the_devif_ones() {
+fn codes_match_devif() {
     use azos_devif::outcome as o;
     assert_eq!(
         [code::OK, code::BAD_ARGUMENT, code::FAULT, code::UNSUPPORTED, code::REFUSED, code::TIMEOUT],
@@ -41,7 +41,7 @@ fn outcome_codes_are_the_devif_ones() {
 }
 
 #[test]
-fn a_job_outside_its_arena_overlapping_or_misaligned_is_refused() {
+fn job_bounds_checked() {
     let j = matmul_job(2, 2, 2);
     assert!(j.check(4096).is_ok());
     assert_eq!(j.check(16), Err(JobError::BadArgument), "output past the end");
@@ -63,13 +63,13 @@ fn a_job_outside_its_arena_overlapping_or_misaligned_is_refused() {
 }
 
 #[test]
-fn the_reserved_quantum_class_is_not_a_class() {
+fn quantum_class_reserved() {
     assert_eq!(Class::from_raw(reserved::QPU), None);
     assert_eq!(Class::from_raw(2), Some(Class::Npu));
 }
 
 #[test]
-fn memory_and_time_are_admitted_per_domain_and_per_device() {
+fn domain_and_device_caps() {
     let mut l: Ledger<2> = Ledger::new(backend_id::SOFT, LIM);
     let a = l.admit(&Request { domain: 1, mem_bytes: 32 * 1024, slice_us: 300 }).unwrap();
     let r = l.admit(&Request { domain: 1, mem_bytes: 1, slice_us: 0 }).unwrap_err();
@@ -87,7 +87,7 @@ fn memory_and_time_are_admitted_per_domain_and_per_device() {
 }
 
 #[test]
-fn a_full_device_is_told_apart_from_a_full_domain() {
+fn device_full_vs_domain_full() {
     let lim = Limits { domain_mem_bytes: 1 << 30, domain_slice_us: 1000, ..LIM };
     let mut l: Ledger<4> = Ledger::new(backend_id::SOFT, lim);
     let _a = l.admit(&Request { domain: 1, mem_bytes: 60 * 1024, slice_us: 900 }).unwrap();
@@ -98,14 +98,14 @@ fn a_full_device_is_told_apart_from_a_full_domain() {
 }
 
 #[test]
-fn a_full_table_refuses_a_new_domain() {
+fn full_table_refuses() {
     let mut l: Ledger<1> = Ledger::new(backend_id::SOFT, LIM);
     let _a = l.admit(&Request { domain: 1, mem_bytes: 1024, slice_us: 1 }).unwrap();
     assert_eq!(l.admit(&Request { domain: 2, mem_bytes: 1024, slice_us: 1 }).unwrap_err().reason, reason::CONTEXTS);
 }
 
 #[test]
-fn a_refusal_is_a_record_in_the_brokers_packing() {
+fn refusal_record_packing() {
     let mut l: Ledger<2> = Ledger::new(backend_id::SOFT, LIM);
     let mut seen = Vec::new();
     let r = Request { domain: 5, mem_bytes: 33 * 1024 + 1, slice_us: 10 };
@@ -121,7 +121,7 @@ fn a_refusal_is_a_record_in_the_brokers_packing() {
 }
 
 #[test]
-fn a_slice_refills_each_period_and_refuses_inside_one() {
+fn slice_window() {
     let mut s = Slice::new(1000, 300);
     assert_eq!(s.charge(0, 200), Ok(200));
     assert_eq!(s.charge(10, 200), Err(JobError::Refused));
@@ -168,7 +168,7 @@ fn matmul_matches_the_reference() {
 }
 
 #[test]
-fn matmul_accumulates_wider_than_its_inputs() {
+fn matmul_accumulates_wide() {
     let k = 64;
     let j = matmul_job(1, 1, k);
     let a = vec![127i8; k as usize];
@@ -189,7 +189,7 @@ fn conv1d_matches_the_reference() {
 }
 
 #[test]
-fn a_past_deadline_and_an_unfit_worst_case_are_refused_before_the_device_runs() {
+fn refused_before_device_runs() {
     let mut j = matmul_job(2, 2, 2);
     j.deadline_ns = 500_000;
     let mut arena = arena_with(&j, &[1; 4], &[1; 4]);
@@ -221,7 +221,7 @@ impl Backend for Slow {
 }
 
 #[test]
-fn a_job_that_overruns_its_declared_time_is_a_timeout_and_resets_the_device() {
+fn overrun_times_out() {
     let j = matmul_job(2, 2, 2);
     let mut arena = arena_with(&j, &[1; 4], &[1; 4]);
     let mut dev = Slow(0);
@@ -231,7 +231,7 @@ fn a_job_that_overruns_its_declared_time_is_a_timeout_and_resets_the_device() {
 }
 
 #[test]
-fn an_unsupported_op_and_a_bad_slot_complete_with_their_code() {
+fn unsupported_and_bad_slot() {
     let mut arena = vec![0u8; 4096];
     let mut j = matmul_job(2, 2, 2);
     j.op = 77;
@@ -294,7 +294,7 @@ mod serve_tests {
     }
 
     #[test]
-    fn a_job_goes_over_the_rings_and_completes_with_the_answer() {
+    fn job_over_rings() {
         let mut s = server();
         let mut c = client(1, 4096, 300);
         let i = s.attach(c.at, |_| {}).unwrap();
@@ -310,7 +310,7 @@ mod serve_tests {
     }
 
     #[test]
-    fn an_overbudget_attach_is_refused_with_a_record_and_holds_nothing() {
+    fn overbudget_attach_refused() {
         let mut s = server();
         let mut records = Vec::new();
         let big = client(2, 33 * 1024, 100);
@@ -323,15 +323,17 @@ mod serve_tests {
     }
 
     #[test]
-    fn a_client_cannot_map_more_than_it_reserved() {
+    fn arena_equals_reservation() {
         let mut s = server();
         let mut c = client(3, 8192, 100);
         c.at.mem_bytes = 4096;
-        assert!(s.attach(c.at, |_| {}).is_err());
+        let mut seen = 0;
+        assert_eq!(s.attach(c.at, |_| seen += 1).unwrap_err().reason, reason::ARENA);
+        assert_eq!(seen, 1, "the refusal is recorded");
     }
 
     #[test]
-    fn a_job_over_the_slice_completes_refused_() {
+    fn job_over_slice_refused_() {
         let mut s = server();
         let c = client(1, 4096, 150);
         let _ = s.attach(c.at, |_| {}).unwrap();
@@ -344,7 +346,7 @@ mod serve_tests {
     }
 
     #[test]
-    fn contexts_are_served_apart_and_never_see_each_others_completions() {
+    fn contexts_isolated() {
         let mut s = server();
         let (mut a, mut b) = (client(1, 4096, 300), client(2, 4096, 300));
         s.attach(a.at, |_| {}).unwrap();
@@ -363,7 +365,7 @@ mod serve_tests {
     }
 
     #[test]
-    fn a_full_completion_ring_holds_the_context_back_and_drops_nothing() {
+    fn full_done_ring_holds() {
         let mut s = server();
         let c = client(1, 4096, 600);
         s.attach(c.at, |_| {}).unwrap();
@@ -383,7 +385,7 @@ mod serve_tests {
     }
 
     #[test]
-    fn detach_completes_what_was_queued_refused_and_returns_the_reservation() {
+    fn detach_returns_reservation() {
         let mut s = server();
         let c = client(1, 32 * 1024, 600);
         let i = s.attach(c.at, |_| {}).unwrap();
@@ -395,7 +397,7 @@ mod serve_tests {
     }
 
     #[test]
-    fn a_waiting_client_is_woken_once() {
+    fn sleeper_woken_once() {
         let mut s = server();
         let c = client(1, 4096, 300);
         s.attach(c.at, |_| {}).unwrap();
@@ -407,7 +409,7 @@ mod serve_tests {
     }
 
     #[test]
-    fn the_device_offers_the_lesser_of_its_memory_and_the_configured_room() {
+    fn device_offers_lesser() {
         let mut s: Server<Soft, 2> = Server::new(Soft { mem_bytes: 8192 }, LIM);
         let big = client(1, 16 * 1024, 100);
         assert_eq!(s.attach(big.at, |_| {}).unwrap_err().reason, reason::DEVICE_MEMORY);

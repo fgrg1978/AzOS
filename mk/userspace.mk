@@ -686,6 +686,22 @@ $(MEMPRESS_ELF): $(MEMPRESS_DIR)/src/main.rs $(MEMPRESS_DIR)/Cargo.toml \
 	cp $(MEMPRESS_BUILT) $@
 	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
+# Extra accel cargo features: its gate canaries, by hand
+# (`ACCEL_FEATURES=no-wake-canary`); the stamp as rng_drv's.
+ACCEL_FEATURES ?=
+ACCEL_FEATURES_ARG := $(if $(strip $(ACCEL_FEATURES)),--features $(strip $(ACCEL_FEATURES)))
+$(OUT_BUILD)/accel.features: FORCE
+	@mkdir -p $(OUT_BUILD)
+	@printf '%s\n' '$(strip $(ACCEL_FEATURES))' | cmp -s - $@ \
+	    || printf '%s\n' '$(strip $(ACCEL_FEATURES))' >$@
+
+$(ACCEL_ELF): $(ACCEL_DIR)/src/main.rs $(ACCEL_DIR)/Cargo.toml \
+               $(LIBSYS_SRC) $(OUT_BUILD)/accel.features $(wildcard crates/core/accel/src/*.rs crates/drivers/accel-soft/src/*.rs)
+	@mkdir -p $(OUT_BUILD)
+	cd $(ACCEL_DIR) && export CARGO_TARGET_DIR="$(UTGT_RV64)" && $(USPACE_BUILD) $(RV_UFLAGS) $(ACCEL_FEATURES_ARG)
+	cp $(ACCEL_BUILT) $@
+	@echo "[USPACE] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
+
 # ── The Linux personality's test binary ──────────────────────────
 # A static Linux ELF from userspace/tests/lxhello/lxhello.c: no C library,
 # its own `_start`, Linux syscall numbers. `LX_CC` is any clang that targets
@@ -1337,6 +1353,13 @@ $(MEMPRESS_ELF_AARCH64): $(MEMPRESS_DIR)/src/main.rs $(MEMPRESS_DIR)/Cargo.toml 
 	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/mempress $@
 	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
+$(ACCEL_ELF_AARCH64): $(ACCEL_DIR)/src/main.rs $(ACCEL_DIR)/Cargo.toml \
+               $(LIBSYS_SRC) $(OUT_BUILD)/accel.features $(wildcard crates/core/accel/src/*.rs crates/drivers/accel-soft/src/*.rs)
+	@mkdir -p $(AARCH64_DIR)
+	cd $(ACCEL_DIR) && export CARGO_TARGET_DIR="$(UTGT_AARCH64)" && $(USPACE_BUILD) $(AARCH64_UFLAGS) $(ACCEL_FEATURES_ARG)
+	cp $(UTGT_AARCH64)/$(TARGET_AARCH64)/release/accel $@
+	@echo "[USPACE-AARCH64] Built $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
+
 $(IMAGE_ELF_PATHS_X86_64): $(USER_SPECS)/$(TARGET_X86_64).json
 .PHONY: userspace-x86_64
 userspace-x86_64: $(IMAGE_ELF_PATHS_X86_64_ON)
@@ -1394,6 +1417,12 @@ $(MEMPRESS_ELF_X86_64): $(MEMPRESS_DIR)/src/main.rs $(MEMPRESS_DIR)/Cargo.toml \
 	@mkdir -p $(X86_64_DIR)
 	cd $(MEMPRESS_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS)
 	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/mempress $@
+
+$(ACCEL_ELF_X86_64): $(ACCEL_DIR)/src/main.rs $(ACCEL_DIR)/Cargo.toml \
+               $(LIBSYS_SRC) $(OUT_BUILD)/accel.features $(wildcard crates/core/accel/src/*.rs crates/drivers/accel-soft/src/*.rs) $(X86_64_KCONFIG)
+	@mkdir -p $(X86_64_DIR)
+	cd $(ACCEL_DIR) && export CARGO_TARGET_DIR="$(UTGT_X86_64)" && $(USPACE_BUILD) $(X86_64_UFLAGS) $(ACCEL_FEATURES_ARG)
+	cp $(UTGT_X86_64)/$(X86_64_UBUILT)/accel $@
 
 $(SYSTEST_ELF_X86_64): $(SYSTEST_DIR)/src/main.rs $(SYSTEST_DIR)/Cargo.toml $(X86_64_KCONFIG)
 	@mkdir -p $(X86_64_DIR)

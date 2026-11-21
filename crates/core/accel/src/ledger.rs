@@ -2,23 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Admission: what a Domain may hold of a device.
 //!
-//! A reservation is a number of bytes of device memory and a share of the
-//! device's time, microseconds per period. It is admitted when it fits the
-//! Domain's own cap and what the device has left, and refused otherwise; the
-//! cap is checked first so that a Domain at its cap is told that, not that the
-//! device is full because of it. Every refusal is written as an
-//! `accel-admission` decision record, in the packing the inference broker
-//! already uses: the backend, the need, and the room left with the reason.
-//!
-//! Admission is a reservation made once, not a call per job. What a job costs
-//! afterwards is metered against the reserved share by [`Slice`].
+//! A reservation is device memory and a share of its time per period. The
+//! Domain's cap is checked before the device's room. A refusal is an
+//! `accel-admission` record in the packing the inference broker uses. What a
+//! job costs afterwards is metered against the share by [`Slice`].
 
 use crate::job::JobError;
 use azos_decision::{ProvenanceRecord, Rule, Verdict};
 
-/// Why a reservation was refused. 1, 2 and 5 mean what they mean in the
-/// inference broker's records; the unit of the need and the room follows the
-/// reason (KiB for memory, microseconds for time).
+/// Why a reservation was refused; 1, 2 and 5 are the broker's. The unit of
+/// the need and the room follows the reason (KiB, or microseconds).
 pub mod reason {
     pub const NO_BACKEND: u32 = 1;
     pub const DEVICE_MEMORY: u32 = 2;
@@ -26,16 +19,15 @@ pub mod reason {
     pub const DEVICE_TIME: u32 = 6;
     pub const DOMAIN_MEMORY: u32 = 7;
     pub const DOMAIN_TIME: u32 = 8;
+    /// The arena is not the size the context reserved.
+    pub const ARENA: u32 = 9;
 }
 
 /// The numbers a ledger is built with.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub device_mem_bytes: u64,
-    /// Length of the accounting period, microseconds; the device's whole time
-    /// per period.
     pub period_us: u32,
-    /// What one Domain may hold at most.
     pub domain_mem_bytes: u64,
     pub domain_slice_us: u32,
 }
@@ -47,7 +39,7 @@ pub struct Request {
     pub slice_us: u32,
 }
 
-/// A held reservation. Not `Copy`: giving it back consumes it.
+/// Not `Copy`: giving it back consumes it.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "a lease that is dropped stays reserved until it is released"]
 pub struct Lease {
@@ -81,8 +73,7 @@ fn kib_up(b: u64) -> u64 {
 }
 
 impl Refusal {
-    /// The record: the room is rounded down and the need up, so a figure
-    /// errs towards refusing.
+    /// The room is rounded down and the need up: figures err towards refusing.
     pub fn record(&self, backend: u32) -> ProvenanceRecord {
         let memory = matches!(self.reason, reason::DEVICE_MEMORY | reason::DOMAIN_MEMORY);
         let (need, free) = if memory { (kib_up(self.need), self.free / 1024) } else { (self.need, self.free) };
@@ -127,7 +118,6 @@ impl<const N: usize> Ledger<N> {
         self.accounts.iter().flatten().fold((0, 0), |(m, s), a| (m + a.mem_bytes, s + a.slice_us as u64))
     }
 
-    /// Memory and time still free on the device.
     pub fn free(&self) -> (u64, u64) {
         let (m, s) = self.totals();
         (self.lim.device_mem_bytes.saturating_sub(m), (self.lim.period_us as u64).saturating_sub(s))
@@ -168,8 +158,7 @@ impl<const N: usize> Ledger<N> {
         Ok(Lease { domain: r.domain, mem_bytes: r.mem_bytes, slice_us: r.slice_us })
     }
 
-    /// [`admit`](Self::admit), and the decision record of the outcome handed to
-    /// `sink` (the decision ring in the kernel, the journal in a service).
+    /// [`admit`](Self::admit), the outcome's record handed to `sink`.
     pub fn admit_recorded(&mut self, r: &Request, mut sink: impl FnMut(ProvenanceRecord)) -> Result<Lease, Refusal> {
         let out = self.admit(r);
         match &out {
@@ -193,8 +182,8 @@ impl<const N: usize> Ledger<N> {
     }
 }
 
-/// A reservation's time share, metered per period: the declared worst case of
-/// each job is charged before it runs.
+/// A time share metered per period: a job's declared worst case is charged
+/// before it runs.
 #[derive(Clone, Copy, Debug)]
 pub struct Slice {
     period_ns: u64,
@@ -208,8 +197,6 @@ impl Slice {
         Self { period_ns: period_us as u64 * 1000, budget_us, window_start_ns: 0, spent_us: 0 }
     }
 
-    /// Charge a job of `wcet_us` at `now_ns`; `Refused` when the window has
-    /// less than that left.
     pub fn charge(&mut self, now_ns: u64, wcet_us: u32) -> Result<u32, JobError> {
         if !cfg!(feature = "window-canary") && now_ns >= self.window_start_ns.saturating_add(self.period_ns) {
             self.window_start_ns = now_ns;
@@ -220,7 +207,6 @@ impl Slice {
         Ok(wcet_us)
     }
 
-    /// Give back what a job did not use of its declared worst case.
     pub fn refund(&mut self, unused_us: u32) {
         self.spent_us = self.spent_us.saturating_sub(unused_us);
     }

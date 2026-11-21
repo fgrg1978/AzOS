@@ -8,14 +8,11 @@ use crate::job::{Extent, Job, JobError};
 
 /// One accelerator device.
 pub trait Backend {
-    /// The id the admission record names it by (`class::backend_id`).
     const ID: u32;
     const CLASS: Class;
 
-    /// Device memory this backend can hold in reservations, bytes.
     fn memory_bytes(&self) -> u64;
 
-    /// Whether the device runs `op`.
     fn supports(&self, op: u32) -> bool;
 
     /// Run a job whose offsets [`Job::check`] accepted against `arena`; `ext`

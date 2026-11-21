@@ -13225,7 +13225,7 @@ HOST_SUITES="flight-sim regression-tests ota-tests sched-policy-tests scsi-tests
          nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests bytepipe-tests idl-tests decisions-tests decision-replay-tests micro-tests hwbus-tests
          nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests audit-tests bytepipe-tests idl-tests decisions-tests micro-tests hwbus-tests
          logind-tests stdrt-tests pkg-tests zenoh-tests mcp-tests inspect-tests actuation-tests latch-proof
-         usb-tests usb-hid-tests relibc-azos-tests rpc-tests tpm-tests soc-tests compmgr-tests compose-tests compositor-tests cfi-tests zenohd-tests tls-tests ptpd-tests quic-tests mcpd-tests sshd-tests ethercat-tests infsrv-tests usb-cdc-tests usb-uvc-tests srv-tests ext4-tests"
+         usb-tests usb-hid-tests relibc-azos-tests rpc-tests tpm-tests soc-tests compmgr-tests compose-tests compositor-tests cfi-tests zenohd-tests tls-tests ptpd-tests quic-tests mcpd-tests sshd-tests ethercat-tests infsrv-tests accel-tests usb-cdc-tests usb-uvc-tests srv-tests ext4-tests"
 # The same hole, one suite at a time: percpu-tests and four suites
 # from b6d74c00 were never in the list above. Every tracked suite is now either
 # in it or run by a row of its own (lx-loader-tests and azmod-tests, below,
@@ -35268,6 +35268,48 @@ done
 # same console. A row per canary and the kernel selection each needs.
 for rc_case in content-canary at-rest-canary medium-canary pressure-canary purge-canary verdicts-canary break-canary limit-canary pinned-storm-canary pinned-swap-canary kill-order kill-order-canary; do
     par -s "reclaim: aarch64 $rc_case" reclaim_row aarch64 "$rc_case" "reclaim: aarch64 $rc_case"
+done
+host_job host_canary_row "accel: job bounds canary" accel-tests check-canary job_bounds_checked
+host_job host_canary_row "accel: Domain cap canary" accel-tests domain-canary domain_and_device_caps
+host_job host_canary_row "accel: refusal record canary" accel-tests record-canary refusal_record_packing
+host_job host_canary_row "accel: slice window canary" accel-tests window-canary slice_window
+host_job host_canary_row "accel: reserved quantum class canary" accel-tests qpu-live-canary quantum_class_reserved
+host_job host_canary_row "accel: soft accumulator canary" accel-tests narrow-acc-canary matmul_accumulates_wide
+host_job host_canary_row "accel: arena size canary" accel-tests arena-canary arena_equals_reservation
+host_job host_canary_row "accel: context isolation canary" accel-tests isolate-canary contexts_isolated
+host_job host_canary_row "accel: device memory canary" accel-tests device-mem-canary device_offers_lesser
+# ── The accelerator contract on a kernel (config/fragments/overlays/accel.frag) ─
+#
+# tools/gate/accel_row.py does `make defconfig-generic-sbc-<isa>-dev+qemu+accel`,
+# `make build`, `make qemu`: ACCEL.ELF reserves memory and time on the software
+# backend, runs a matrix multiply and a convolution over the shared rings, sleeps on
+# the completion doorbell and meets the refusal of a reservation over its Domain's
+# cap and of a job over its time share. The script judges that console; each canary
+# builds the program with one rule removed and its check must go red.
+accel_row() { # accel_row <riscv64|aarch64|x86_64> <scenario> <label>
+    local isa="$1" scenario="$2" label="$3" out
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    out="$CI_LOG_DIR/accel-$isa-$scenario.out"
+    par_ready
+    if AZOS_OUT="$AZOS_OUT" CI_LOG_DIR="$CI_LOG_DIR" GATE_PGROUP_DIR="$GATE_PGROUP_DIR" \
+        python3 "$REPO_ROOT/tools/gate/accel_row.py" "$isa" "$scenario" >"$out" 2>&1; then
+        ok; rm -f "$out"
+    else
+        bad; sed 's/^/      /' "$out"
+    fi
+}
+host_row_accel_judge() {
+    local label="accel: the row's judge" out
+    printf "  %-26s" "${label}..."
+    if out="$(python3 "$REPO_ROOT/tools/gate/accel_row.py" --self-test 2>&1)"; then ok; else bad; printf '%s\n' "$out" | sed 's/^/      /'; fi
+}
+par "accel: the row's judge" host_row_accel_judge
+for ac_isa in riscv64 aarch64 x86_64; do
+    par -s "accel: $ac_isa jobs, doorbell, refusals" accel_row "$ac_isa" pass "accel: $ac_isa jobs, doorbell, refusals"
+done
+for ac_case in no-wake-canary no-refusal-canary; do
+    par -s "accel: aarch64 $ac_case" accel_row aarch64 "$ac_case" "accel: aarch64 $ac_case"
 done
 
 # The hazard behind azos_arch_api::mmio. One post-indexed store to a GIC register

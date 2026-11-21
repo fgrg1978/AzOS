@@ -1978,6 +1978,15 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.set_last_task_start(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::No);
     }
+    // The accelerator example (`userspace/tests/accel`): it holds no
+    // capability, its rings and arena are its own memory.
+    if azos_limits::USERSPACE_ACCEL {
+        topo.push_task(MaybeStr::from_bytes(TASK_ACCEL_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, &[])
+            .expect("default_minimal_topology: ACCEL.ELF push failed");
+        topo.set_last_task_mem_pages(ACCEL_MEM_PAGES);
+        topo.set_last_task_start(azos_limits::ACCEL_EXAMPLE);
+        topo.set_last_task_restart(crate::types::RestartPolicy::No);
+    }
     if azos_limits::USERSPACE_WHY {
         topo.push_task(MaybeStr::from_bytes(TASK_WHY_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, WHY_CAPS)
             .expect("default_minimal_topology: WHY.ELF push failed");
@@ -3884,6 +3893,11 @@ const DECISIONS_SERVE: CapSpec = CapSpec {
 pub const TASK_DECISD_IMAGE: &[u8] = b"DECISD.ELF";
 /// The reclaim rows' memory pressure driver (`userspace/tests/mempress`).
 pub const TASK_MEMPRESS_IMAGE: &[u8] = b"MEMPRESS.ELF";
+/// The accelerator example (`userspace/tests/accel`).
+pub const TASK_ACCEL_IMAGE: &[u8] = b"ACCEL.ELF";
+/// Budget of the `ACCEL.ELF` row: a small row's, plus its rings, arena and the
+/// driver thread's stack.
+const ACCEL_MEM_PAGES: u32 = RING3_SMALL_ROW_PAGES + 16;
 /// Frame budget of `DECISD.ELF`: image, stack and page tables (46 pages), and
 /// its static table of decoded records and the copy it reads them into
 /// (each Kconfig `DECISION_VIEW_ROWS` records); no heap.
