@@ -3769,6 +3769,31 @@ for kaslr_isa in aarch64 riscv64 x86_64; do
     par "kaslr: slid ($kaslr_isa)"  kaslr_row "$kaslr_isa" slid
     par "kaslr: plain ($kaslr_isa)" kaslr_row "$kaslr_isa" plain
 done
+# ── The sealed system image (Kconfig SHARED_SYSIMAGE) ───────────────────
+#
+# tools/image/sysimage_system.sh builds the QEMU development system with the
+# option on; tools/gate/sysimage_boot_row.sh boots it: `shared` wants the image
+# sealed, two clients reading back the same frames at the window, no program
+# fault and the user shell; `tampered` flips a byte of SYSIMG.ELF on a copy of
+# the volume and wants it refused by its digest and a client refused by name.
+# The host rows (`sysimage:` canaries, sched-wake-tests) hold the checks the
+# canaries break.
+sysimage_row() { # sysimage_row <riscv64|aarch64> <shared|tampered>
+    local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths out
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    out="$CI_LOG_DIR/sysimage-$isa-$mode.out"
+    if ! paths="$("$REPO_ROOT/tools/image/sysimage_system.sh" "$isa" 2>"$out.build")"; then
+        bad; echo "      the $isa system did not build: log kept: $out.build"; return
+    fi
+    par_ready
+    if ! SYSIMG_LOG_DIR="$CI_LOG_DIR" "$REPO_ROOT/tools/gate/sysimage_boot_row.sh" "$isa" $paths "$mode" >"$out" 2>&1; then
+        bad; sed 's/^/      /' "$out"; return
+    fi
+    ok; rm -f "$out" "$out.build"
+}
+par "sysimage: shared boot (riscv64)" sysimage_row riscv64 shared
+par "sysimage: tampered boot (riscv64)" sysimage_row riscv64 tampered
 # ── ramfb on a slid kernel (riscv64, DRV_DISPLAY_RAMFB) ──────────────────
 #
 # QEMU's ramfb reads guest physical memory: the framebuffer address and the
@@ -17329,6 +17354,8 @@ host_job host_canary_row "sysimage: window overlap canary (host)" sched-wake-tes
     segment_on_window_is_refused
 host_job host_canary_row "elf: unknown critical note canary (host)" sched-wake-tests note-unknown-ignored-canary \
     unknown_critical_note_is_refused
+host_job host_canary_row "sysimage: boot unverified canary (host)" sched-wake-tests sysimage-boot-unverified-canary \
+    boot_refuses_a_tampered_image
 # QoS timer tolerance: `qos-rt-slack-canary` gives the stop, deadline and
 # real-time classes the fair class's timer slack: the policy test in
 # sched-policy-tests (`sc::timer_slack_us`) must fail. Its in-kernel twin is
