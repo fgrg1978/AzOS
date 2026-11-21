@@ -299,6 +299,7 @@ slab-freelist-canary	hot	crates/core/mm/src/slab.rs: the slab allocator
 spawn-census	pending	
 spin-service-canary	pending	
 sqpoll-bench	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
+tp-bench	pending	adds a row key to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 storm-ignore-locked-canary	host-shared	crates/core/mm/src/budget.rs: mm-tests builds the same source
 subreaper-mark-canary	pending	
 sup-canary	pending	

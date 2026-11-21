@@ -1,0 +1,15 @@
+# Hardware paths no machine the gate has can run (QEMU TCG, HVF on the build
+# host, the owner's boards): each is written from its vendor document and has
+# host-model tests, and waits here for a machine. tools/lint/hw_rows_pending.py
+# checks every row: the Kconfig symbol exists, the source names it, the host
+# test exists, and the document states where the feature is absent.
+# id	isa	kconfig	source	host_test	doc	needs
+rdt-cat	x86_64	X86_RDT	arch/x86_64/src/ext/qos.rs	rdt_masks_follow_the_plan	Documentation/security.md	an Intel Xeon (or Atom) with L3 CAT, or an AMD Zen with L3 allocation; QEMU TCG models no RDT
+rdt-mba	x86_64	X86_RDT	arch/x86_64/src/ext/qos.rs	mba_delay_rounds_to_step	Documentation/security.md	an Intel CPU with linear MBA
+x86-ibpb	x86_64	X86_IBPB	arch/x86_64/src/ext/qos.rs	flush_caps_follow_cpuid_bits	Documentation/security.md	any x86 CPU with IBPB, bare metal or KVM; QEMU TCG does not advertise it
+x86-l1d-flush	x86_64	X86_L1D_FLUSH	arch/x86_64/src/ext/qos.rs	flush_caps_follow_cpuid_bits	Documentation/security.md	an Intel CPU with L1D_FLUSH; QEMU TCG does not advertise it
+mpam-tag	aarch64	A64_MPAM	arch/aarch64/src/ext/qos.rs	mpam_trapped_probe_is_absent	Documentation/security.md	an Armv8.4+ core with MPAM and firmware that leaves MPAM to EL1 (server cores, not the Pi 3/5); QEMU TCG and HVF expose none
+mpam-msc	aarch64	A64_MPAM	arch/aarch64/src/ext/qos.rs	msc_program_selects_then_writes	Documentation/security.md	an SoC whose device tree names an arm,mpam-msc with cache-portion partitioning
+specres-invalidate	aarch64	A64_SPECRES	arch/aarch64/src/ext/qos.rs	tp_switch_runs_cpu_flushes	Documentation/security.md	a core with FEAT_SPECRES (Armv8.5+): QEMU -cpu max executes CFP/DVP/CPP RCTX, but only real predictors show the invalidation
+cbqri-capacity	riscv64	RV_CBQRI	arch/riscv/src/ext/qos.rs	cbqri_failed_request_refuses	Documentation/security.md	a RISC-V SoC with Ssqosid and a riscv,cbqri-capacity controller (no silicon known); QEMU models neither
+tp-residual	all	TIME_PROTECTION	crates/core/sched/src/timeprot.rs	protect_runs_flush_and_pad	Documentation/security.md	a board with the flush hardware, to measure the residual timing channel between two protected Domains
