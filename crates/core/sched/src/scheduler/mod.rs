@@ -2758,7 +2758,7 @@ unsafe fn do_schedule(why: SwitchReason) {
             old.context_saving.store(true, Ordering::Relaxed);
             old.set_state(TaskState::Ready);
             old.ready_site.store(
-                crate::task::ready_site::PREEMPT | ((cpu as u8) << 4),
+                crate::task::ready_site::at(crate::task::ready_site::PREEMPT, cpu),
                 Ordering::Relaxed,
             );
             // K-C26 discriminator 2: `set_state(Ready)` above already happened,
@@ -2825,7 +2825,7 @@ unsafe fn do_schedule(why: SwitchReason) {
                     hist_reaccount(old_idx);
                     old.wait_reason.store(WaitReason::None);
                     old.ready_site.store(
-                        crate::task::ready_site::KC24_RESCUE | ((cpu as u8) << 4),
+                        crate::task::ready_site::at(crate::task::ready_site::KC24_RESCUE, cpu),
                         Ordering::Relaxed,
                     );
                     // K-C26 discriminator 2, SECOND arm. The first pass
