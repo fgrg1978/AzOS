@@ -1,29 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The UDP-driven TFTP fetch loop: wires the pure `azos_tftp` state machine to
-//! whatever datagram socket the caller supplies ([`UdpTransport`]).
+//! UDP fetch loop over a caller-supplied [`UdpTransport`].
 //!
-//! The only transport in the tree is the ring-3 package installer's
-//! (`userspace/services/pkgd/src/tftp.rs`, over the `std::net` socket of its
-//! warrant), which fetches a signed package from the development host in a
-//! development build. TFTP carries no authentication at all, so what it
-//! delivers is only ever a candidate: the consumer verifies it exactly as it
-//! would a file read off the disk. `tests/host/net-tests` supplies a second
-//! transport over the kernel's own UDP stack and a fake wire.
-//!
-//! [`tftp_fetch`] sends a Read Request to `server:port`, then drives the state
-//! machine through DATA / ACK exchanges until the transfer completes or the
-//! caller's [`Pacing`] runs out.
-//!
-//! # Limitations
-//!
-//! - Stop-and-wait, one block in flight, 512-byte blocks, no RFC 2347 options.
-//! - The loop is a poll loop: each iteration pumps the transport once and
-//!   reads at most one datagram. The caller's [`Pacing`] bounds the iterations,
-//!   how long silence is tolerated before the last datagram is sent again
-//!   (RFC 1350 §4) and how many times it is.
-//! - Server's `tid` (the ephemeral port it picks for replies) is captured on
-//!   the first DATA and used for all subsequent ACKs.
+//! TFTP authenticates nothing, so the bytes are only a candidate for the
+//! caller to verify. Stop-and-wait, one 512-byte block in flight, no RFC 2347
+//! options. Each iteration pumps the transport and reads one datagram.
+//! [`Pacing`] bounds the iterations, the silence before a resend (RFC 1350 §4),
+//! and how many resends. The server's TID is the source port of the first DATA.
 
 use azos_tftp::{
     build_ack, build_error, build_rrq, parse_packet, ClientAction, RxOutcome, TftpClient,
@@ -71,10 +54,6 @@ pub struct Pacing {
     pub max_resends: u32,
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Tunables — every "magic number" lives here.
-// ──────────────────────────────────────────────────────────────────────────
-
 /// Receive buffer for one UDP datagram (header + payload): one DATA carries at
 /// most `TFTP_DATA_HEADER_BYTES + TFTP_BLOCK_SIZE` bytes, and one more is
 /// room for a server that sends more. A datagram that long is read whole and
@@ -94,21 +73,11 @@ const MSG_DISK_FULL: &str = "Disk full or allocation exceeded";
 const MSG_OUT_OF_ORDER: &str = "Block out of order";
 const MSG_GAVE_UP: &str = "Timed out";
 
-/// Polls to spend re-trying a send that returned nonzero.
+/// Retries of a `sendto` that returned nonzero. Each try pumps the transport.
 ///
-/// Corrected: this used to say the IP layer returns
-/// -1 on an ARP cache miss and "expects the caller to retry once a reply
-/// lands". `ip::send` no longer does that — an unresolved destination is
-/// QUEUED (rc 0), not refused, and the frame is released once
-/// `arp::arp_resolved` runs. So the retry loop below is not exercised by a
-/// cold ARP cache any more; it stays as the budget for whatever OTHER
-/// nonzero `sendto` this transport can still return. Each iteration pumps
-/// `net_poll()` to drain incoming packets.
+/// An unresolved destination is queued (rc 0), so a cold ARP cache does not
+/// land here.
 pub const TFTP_SEND_RETRY_POLLS: u32 = 200_000;
-
-// ──────────────────────────────────────────────────────────────────────────
-// Errors
-// ──────────────────────────────────────────────────────────────────────────
 
 /// Failure modes of [`tftp_fetch`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -141,10 +110,6 @@ impl From<TftpEncodeError> for TftpFetchError {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Public entry point
-// ──────────────────────────────────────────────────────────────────────────
-
 /// Fetch `filename` from `server_ip:server_port` into `dst`. Returns the
 /// number of bytes written. `server_port` is the server's listener (69 unless
 /// it runs unprivileged).
@@ -159,7 +124,6 @@ pub fn tftp_fetch(
     dst: &mut [u8],
     pacing: Pacing,
 ) -> Result<usize, TftpFetchError> {
-    // ── Set up the local UDP socket. ────────────────────────────────
     let sock = net.bind();
     if sock < 0 {
         return Err(TftpFetchError::SocketBindFailed);
@@ -180,7 +144,7 @@ pub fn tftp_fetch(
         }
     }
 
-    // Always release the socket — match-and-return would skip this.
+    // Every return above, including a later one, passes through here.
     net.unbind(sock as usize);
     result
 }
@@ -243,20 +207,12 @@ fn fetch_inner(
     pacing: Pacing,
     server_tid: &mut Option<u16>,
 ) -> Result<usize, TftpFetchError> {
-    // ── Build + send the RRQ. ───────────────────────────────────────
     let mut rrq_buf = [0u8; TFTP_RRQ_MAX_BYTES];
     let rrq_len = build_rrq(filename, &mut rrq_buf)?;
-    // Corrected: the first send to a new destination
-    // used to almost always return -1 on a cold ARP cache; `ip::send` now
-    // queues that frame instead (rc 0) and releases it once
-    // `arp::arp_resolved` runs, so this call typically succeeds on its
-    // first try even with nothing in the cache yet. `sendto_with_arp_retry`
-    // is kept as the budget for a nonzero `sendto` from some other cause.
     let mut last = LastTx { buf: [0; TFTP_RRQ_MAX_BYTES], len: 0, port: server_port };
     last.set(server_port, &rrq_buf[..rrq_len]);
     sendto_with_arp_retry(net, sock, &server_ip, server_port, &rrq_buf[..rrq_len])?;
 
-    // ── Poll for DATA, ACK, accumulate. ─────────────────────────────
     let mut client = TftpClient::new();
     let mut written: usize = 0;
     // The server picks a fresh ephemeral port (RFC 1350 calls it
@@ -271,7 +227,6 @@ fn fetch_inner(
     // last made progress.
     let (mut idle, mut resends) = (0u32, 0u32);
     for _poll in 0..pacing.max_polls {
-        // Pump the device once per iter so the RX ring fills.
         net.poll();
 
         let n = net.recvfrom(sock, &mut rx, &mut from_ip, &mut from_port);
@@ -328,7 +283,6 @@ fn fetch_inner(
                         send_ack(net, sock, &server_ip, server_tid, block, &mut last)?;
                     }
                     ClientAction::AckIgnore => {
-                        // Duplicate — re-ACK the prior block.
                         send_ack(net, sock, &server_ip, server_tid, block, &mut last)?;
                     }
                     ClientAction::Complete => {
@@ -353,8 +307,6 @@ fn fetch_inner(
                 return Err(TftpFetchError::ServerError(code));
             }
             RxOutcome::Malformed => {
-                // Drop and keep polling — the I/O layer's job is
-                // to ignore garbage, not to escalate it.
                 continue;
             }
         }
@@ -406,15 +358,11 @@ fn send_ack(
     let mut ack = [0u8; TFTP_ACK_BYTES];
     build_ack(block, &mut ack);
     last.set(server_tid, &ack);
-    // After the first round-trip the ARP cache is warm and sends
-    // succeed in one shot — but go through the retry helper anyway
-    // so a transient ARP eviction doesn't sink the transfer.
     sendto_with_arp_retry(net, sock, server_ip, server_tid, &ack)
 }
 
-/// `udp::sendto` plus ARP-warmup retries. Returns `Ok(())` as
-/// soon as the underlying send returns `0`, or
-/// `Err(NoReply | SendFailed)` after `TFTP_SEND_RETRY_POLLS`.
+/// Retry `sendto` until it returns 0, or [`TftpFetchError::NoReply`] after
+/// [`TFTP_SEND_RETRY_POLLS`].
 fn sendto_with_arp_retry(
     net: &dyn UdpTransport,
     sock: i32,
@@ -433,8 +381,6 @@ fn sendto_with_arp_retry(
             return Ok(());
         }
     }
-    // After the retry budget, distinguish the "no ARP reply at
-    // all" case from a deeper send error. The IP layer returns
-    // -1 in both cases, so we can only report the budget exhaustion.
+    // `sendto` does not say why it failed, so the budget is one error.
     Err(TftpFetchError::NoReply)
 }
