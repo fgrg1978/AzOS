@@ -1,53 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Queued I2C bus transactions and the DesignWare controller state machine
-//! that runs them.
+//! Queued I2C transactions and the DesignWare state machine.
 //!
-//! # Why
-//!
-//! The synchronous DesignWare path polls `IC_STATUS` for the
-//! whole transfer with the bus `SpinLock` held, so preemption is off for
-//! it: ~1.35 ms for the IMU's 14-byte read at 100 kHz, from `imu_task`, a
-//! real-time task, 100 times a second. A real-time
-//! task only enqueues.
-//!
-//! # The shape
-//!
-//! * A caller [`I2cBus::submit`]s a [`BusTxn`] (address, up to
-//!   [`TXN_WR_MAX`] bytes to write, up to [`TXN_RD_MAX`] to read) and gets a
-//!   ticket back, or a refusal (queue full, counted). It never waits.
-//! * [`I2cBus::service`] is one step of the controller: it starts the next
-//!   queued transaction when the bus is idle (disable, `IC_TAR`, enable:
-//!   the controller takes `IC_TAR` only while disabled), moves what the RX
-//!   FIFO holds
-//!   into the transaction, refills the TX FIFO with as many commands as the
-//!   FIFOs have room for, and finishes the transaction on its last byte, on
-//!   an abort (`TX_ABRT`: a NACK) or on the timeout. It reads the RAW
-//!   interrupt status, so the same step serves the controller's interrupt
-//!   (interrupt mask: `TX_EMPTY` while commands remain, `RX_FULL` at the
-//!   read's threshold, `TX_ABRT`, `STOP_DET`) and a poll from a task when no
-//!   interrupt line is wired. Each step is a handful of register accesses,
-//!   bounded by the FIFO depth: no wait on the wire inside it.
-//! * The result lands in a completion slot, stamped with the clock value of
-//!   the step that finished it (the acquisition time); [`I2cBus::take`]
-//!   returns it by ticket.
-//!
-//! Read commands are pushed only while the RX FIFO has room for their bytes,
-//! so the receive FIFO cannot overflow, and no `IC_DATA_CMD` write is made
-//! without `IC_STATUS.TFNF` (a DesignWare controller silently drops a write
-//! to a full TX FIFO).
-//!
-//! ISA-neutral and free of MMIO: the registers come through `azos_drvkit::Mmio`, so
-//! `tests/host/drivers-tests` runs this file against a modelled controller.
-//! The controller's bring-up is `crate::i2c_dw`. Board validation (VisionFive
-//! 2, Raspberry Pi 5, Intel LPSS) is pending: QEMU has no DesignWare I2C.
+//! A caller only enqueues. [`I2cBus::service`] is one step under the bus lock:
+//! disable, write `IC_TAR` (taken only while disabled), refill while `TFNF`,
+//! finish on the last byte, `TX_ABRT` or the timeout. Reads are pushed only
+//! while the RX FIFO has room. A write to a full TX FIFO is silently dropped.
+//! The same step serves the interrupt or a poll. Bring-up is `crate::i2c_dw`.
 
 use azos_drvkit::Mmio;
 
-/// Largest write part of one transaction (a register address and a few
-/// bytes).
+/// Largest inline write (a register address and a few bytes).
 pub const TXN_WR_MAX: usize = 4;
-/// Largest read part of one transaction (the IMU's burst is 14).
+/// Largest inline read (the IMU burst is 14).
 pub const TXN_RD_MAX: usize = 32;
 
 // DesignWare APB I2C registers (DW_apb_i2c databook).
@@ -82,30 +47,27 @@ pub const STATUS_RFNE: u32 = 1 << 3;
 pub const CMD_READ: u32 = 1 << 8;
 pub const CMD_STOP: u32 = 1 << 9;
 
-/// The caller's own buffers for a transaction it waits for
-/// ([`I2cBus::submit_ext`]): any length, no copy. Valid until the
-/// transaction's completion, which the submitter waits for.
+/// Caller buffers for [`I2cBus::submit_ext`]. Valid until that ticket completes.
 #[derive(Clone, Copy, Debug)]
 pub struct ExtBuf {
     pub wr: *const u8,
     pub rd: *mut u8,
 }
 
-// SAFETY: the buffers are touched only by the service step, under the bus's
-// lock, while the submitter waits for the completion (`submit_ext`'s
-// contract); nothing else holds them meanwhile.
+// SAFETY: touched only by the service step, under the bus lock, while the
+// submitter waits for the completion. Nothing else holds the buffers.
 unsafe impl Send for ExtBuf {}
 
 /// One queued transaction.
 #[derive(Clone, Copy, Debug)]
 pub struct BusTxn {
     pub addr: u8,
-    /// The write part, when it is held inline (`ext` is `None`).
+    /// Inline write bytes (`ext` is `None`).
     pub wr: [u8; TXN_WR_MAX],
     pub wr_len: u16,
     pub rd_len: u16,
     pub ticket: u32,
-    /// The caller's buffers instead of `wr` and the completion's `rd`.
+    /// Caller buffers instead of `wr` and the completion's `rd`.
     pub ext: Option<ExtBuf>,
 }
 
@@ -116,20 +78,19 @@ impl BusTxn {
         self.wr_len as usize + self.rd_len as usize
     }
 
-    /// Byte `i` of the write part (`i < wr_len`).
+    /// Write byte `i` (`i < wr_len`).
     pub fn wr_byte(&self, i: usize) -> u8 {
         match self.ext {
-            // SAFETY: `i < wr_len`, inside the caller's buffer (`submit_ext`).
+            // SAFETY: `i < wr_len`, inside the caller's buffer.
             Some(e) => unsafe { *e.wr.add(i) },
             None => self.wr[i],
         }
     }
 
-    /// Store read byte `i` (`i < rd_len`): into the caller's buffer for an
-    /// `ext` transaction, else into `rx`, which becomes the completion's.
+    /// Store read byte `i` (`i < rd_len`) into the caller's buffer, or into `rx`.
     pub fn put_rd(&self, rx: &mut [u8; TXN_RD_MAX], i: usize, b: u8) {
         match self.ext {
-            // SAFETY: `i < rd_len`, inside the caller's buffer (`submit_ext`).
+            // SAFETY: `i < rd_len`, inside the caller's buffer.
             Some(e) => unsafe { *e.rd.add(i) = b },
             None => rx[i] = b,
         }
@@ -140,13 +101,12 @@ impl BusTxn {
 #[derive(Clone, Copy, Debug)]
 pub struct Completion {
     pub ticket: u32,
-    /// Every byte transferred, no abort, no timeout.
+    /// Every byte moved: no abort, no timeout.
     pub ok: bool,
-    /// The bytes read, for an inline transaction (an `ext` one wrote them
-    /// into the caller's buffer).
+    /// Bytes read, for an inline transaction. An `ext` one wrote the caller's buffer.
     pub rd: [u8; TXN_RD_MAX],
     pub rd_len: u16,
-    /// Clock value of the step that finished it: the acquisition time.
+    /// Clock of the step that finished it.
     pub at: u64,
 }
 
@@ -157,32 +117,28 @@ impl Completion {
 /// Why [`I2cBus::submit`] refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitError {
-    /// The queue holds its depth already.
+    /// The queue is at depth.
     Full,
-    /// Write part above [`TXN_WR_MAX`] or read part above [`TXN_RD_MAX`]
-    /// (inline), a part above `u16::MAX` (`submit_ext`), or nothing to
-    /// transfer.
+    /// Inline part above [`TXN_WR_MAX`] / [`TXN_RD_MAX`], an `ext` part above
+    /// `u16::MAX`, or nothing to transfer.
     BadLength,
 }
 
-/// The transaction on the wire.
 struct Active {
     txn: BusTxn,
-    /// Commands (write bytes, then read commands) pushed to the TX FIFO.
+    /// Commands pushed (writes, then reads).
     sent: usize,
-    /// Read bytes collected from the RX FIFO.
+    /// Read bytes taken from the RX FIFO.
     got: usize,
     rx: [u8; TXN_RD_MAX],
     started: u64,
-    /// `IC_TAR` written and the controller enabled. Until then the step
-    /// waits for the disable `start` asked for (`IC_ENABLE_STATUS`).
+    /// `IC_TAR` written and the controller enabled. Until then the step waits
+    /// for the disable `start` asked for.
     armed: bool,
 }
 
-/// One bus: the transaction queue, the transaction on the wire and the
-/// completion slots. `D` is the queue depth (Kconfig `I2C_TXN_QUEUE_DEPTH`);
-/// completions are kept in `D` slots by ticket, so a result stays readable
-/// until `D` later transactions finish.
+/// Queue, the transaction on the wire, and `D` completion slots (Kconfig
+/// `I2C_TXN_QUEUE_DEPTH`). A result stays until `D` later transactions finish.
 pub struct I2cBus<const D: usize> {
     queue: [BusTxn; D],
     head: usize,
@@ -190,13 +146,11 @@ pub struct I2cBus<const D: usize> {
     active: Option<Active>,
     done: [Completion; D],
     next_ticket: u32,
-    /// RX FIFO depth of the controller, in entries: reads in flight never
-    /// exceed it. (The TX side needs no depth: every push checks TFNF.)
-    /// [`set_fifo_depth`](Self::set_fifo_depth) puts the IP's own there.
+    /// RX FIFO depth. Reads in flight never exceed it. TX checks `TFNF` instead.
     fifo_depth: usize,
     /// Submissions refused because the queue was full.
     pub refused: u32,
-    /// Transactions ended by `TX_ABRT` (a NACK, arbitration lost).
+    /// Transactions ended by `TX_ABRT` (NACK or arbitration lost).
     pub aborts: u32,
     /// Transactions ended by the timeout.
     pub timeouts: u32,
@@ -205,8 +159,7 @@ pub struct I2cBus<const D: usize> {
 }
 
 impl<const D: usize> I2cBus<D> {
-    /// `fifo_depth`: the controller's RX FIFO depth in entries (at least 2;
-    /// Kconfig `I2C_DW_RX_FIFO_DEPTH`).
+    /// `fifo_depth`: RX FIFO entries, at least 2.
     pub const fn new(fifo_depth: usize) -> Self {
         I2cBus {
             queue: [BusTxn::EMPTY; D],
@@ -223,13 +176,12 @@ impl<const D: usize> I2cBus<D> {
         }
     }
 
-    /// The controller's RX FIFO depth as the bring-up read it
-    /// (`i2c_dw::init_master`), at least 2. Set while nothing is on the wire.
+    /// RX FIFO depth from bring-up, at least 2. Set while nothing is on the wire.
     pub fn set_fifo_depth(&mut self, depth: usize) {
         self.fifo_depth = depth.max(2);
     }
 
-    /// A transaction is on the wire (the bus's `IC_TAR` is taken).
+    /// A transaction is on the wire (`IC_TAR` is taken).
     pub fn is_active(&self) -> bool {
         self.active.is_some()
     }
@@ -239,8 +191,8 @@ impl<const D: usize> I2cBus<D> {
         self.active.is_none() && self.len == 0
     }
 
-    /// Queue a transaction: write `wr` to `addr`, then read `rd_len` bytes
-    /// (a repeated start between the two). Never waits. Returns the ticket.
+    /// Queue a write of `wr` then a read of `rd_len` (repeated start between).
+    /// Never waits. Returns the ticket.
     pub fn submit(&mut self, addr: u8, wr: &[u8], rd_len: usize) -> Result<u32, SubmitError> {
         if wr.len() > TXN_WR_MAX || rd_len > TXN_RD_MAX || wr.len() + rd_len == 0 {
             return Err(SubmitError::BadLength);
@@ -257,16 +209,14 @@ impl<const D: usize> I2cBus<D> {
         Ok(ticket)
     }
 
-    /// Queue a transaction on the caller's own buffers: write `wr_len` bytes
-    /// from `wr`, then read `rd_len` into `rd`. For a synchronous caller
-    /// that waits (sleeping) for the ticket's completion.
+    /// Queue a write of `wr_len` from `wr`, then a read of `rd_len` into `rd`.
+    /// For a caller that waits for the completion.
     ///
     /// # Safety
     ///
-    /// `wr` must be readable for `wr_len` bytes and `rd` writable for
-    /// `rd_len` bytes, and neither may be used otherwise, until
-    /// [`take`](Self::take) returns this ticket's completion (a timeout
-    /// finishes it too, so that point always comes).
+    /// `wr` is readable for `wr_len` and `rd` writable for `rd_len`, and neither
+    /// is used otherwise, until [`take`](Self::take) returns this ticket. A
+    /// timeout finishes it too.
     pub unsafe fn submit_ext(&mut self, addr: u8, wr: *const u8, wr_len: usize, rd: *mut u8, rd_len: usize) -> Result<u32, SubmitError> {
         if wr_len > u16::MAX as usize || rd_len > u16::MAX as usize || wr_len + rd_len == 0 {
             return Err(SubmitError::BadLength);
@@ -282,16 +232,14 @@ impl<const D: usize> I2cBus<D> {
         Ok(ticket)
     }
 
-    /// The result of `ticket`, if it has finished (and was not overwritten
-    /// by `D` later completions). Taking it leaves it in place.
+    /// Result of `ticket` if it has finished and not been overwritten. Left in place.
     pub fn take(&self, ticket: u32) -> Option<Completion> {
         let c = &self.done[ticket as usize % D];
         if c.ticket == ticket && ticket != 0 { Some(*c) } else { None }
     }
 
-    /// One step of the controller (see the module doc). `now` is the clock;
-    /// `timeout` in the same units bounds a transaction from its start.
-    /// Returns the ticket of a transaction this step finished, if any.
+    /// One controller step. `now` and `timeout` share a clock. The ticket this
+    /// step finished, if any.
     pub fn service<R: Mmio + ?Sized>(&mut self, r: &R, now: u64, timeout: u64) -> Option<u32> {
         if self.active.is_none() {
             let txn = self.pop_next()?;
@@ -333,22 +281,17 @@ impl<const D: usize> I2cBus<D> {
         None
     }
 
-    /// Take `txn` on: disable the controller, so the next [`arm`](Self::arm)
-    /// may write `IC_TAR`. A DesignWare controller ignores an `IC_TAR` write
-    /// while enabled (unless built with `IC_DYNAMIC_TAR_UPDATE`, which
-    /// nothing here may assume): the second device on a bus would be sent the
-    /// first one's transaction.
+    /// Disable so [`arm`](Self::arm) can write `IC_TAR`. An enabled controller
+    /// ignores that write unless built with `IC_DYNAMIC_TAR_UPDATE`, which is
+    /// not assumed: the next device would get the previous transaction.
     fn start<R: Mmio + ?Sized>(&mut self, r: &R, txn: BusTxn, now: u64) {
         r.write32(IC_INTR_MASK, 0);
         r.write32(IC_ENABLE, 0);
         self.active = Some(Active { txn, sent: 0, got: 0, rx: [0; TXN_RD_MAX], started: now, armed: false });
     }
 
-    /// Once the disable `start` asked for has taken effect (an idle
-    /// controller: within a few `ic_clk` cycles, so normally in the same
-    /// step), address the transaction's device and enable. Returns whether
-    /// the transaction is armed; `false`: the controller still reads enabled,
-    /// look again next step (the timeout bounds it).
+    /// Once the disable has taken effect, write `IC_TAR` and enable.
+    /// `false`: still enabled; the timeout bounds the wait.
     fn arm<R: Mmio + ?Sized>(&mut self, r: &R) -> bool {
         let depth = self.fifo_depth;
         let Some(a) = self.active.as_mut() else { return false };
@@ -361,8 +304,7 @@ impl<const D: usize> I2cBus<D> {
         r.write32(IC_TAR, a.txn.addr as u32);
         r.write32(IC_ENABLE, 1);
         let _ = r.read32(IC_CLR_INTR);
-        // RX_FULL fires once the whole read (or a FIFO's worth) is in;
-        // TX_EMPTY at half the FIFO, so the refill overlaps the wire.
+        // RX_FULL once the read (or a FIFO) is in. TX_EMPTY at half, so refill overlaps the wire.
         let rd = (a.txn.rd_len as usize).clamp(1, depth);
         r.write32(IC_RX_TL, (rd - 1) as u32);
         r.write32(IC_TX_TL, (depth / 2) as u32);
@@ -371,7 +313,6 @@ impl<const D: usize> I2cBus<D> {
         true
     }
 
-    /// Move what the RX FIFO holds into the transaction.
     fn collect<R: Mmio + ?Sized>(&mut self, r: &R) {
         let Some(a) = self.active.as_mut() else { return };
         while a.got < a.txn.rd_len as usize && r.read32(IC_STATUS) & STATUS_RFNE != 0 {
@@ -381,9 +322,8 @@ impl<const D: usize> I2cBus<D> {
         }
     }
 
-    /// Push commands while the TX FIFO has room and, for reads, while the RX
-    /// FIFO has room for every read in flight. Masks `TX_EMPTY` once the
-    /// last command is in.
+    /// Push while TX has room and reads in flight fit the RX FIFO.
+    /// `TX_EMPTY` is masked once the last command is in.
     fn refill<R: Mmio + ?Sized>(&mut self, r: &R) {
         let depth = self.fifo_depth;
         let Some(a) = self.active.as_mut() else { return };
@@ -391,7 +331,7 @@ impl<const D: usize> I2cBus<D> {
         let total = a.txn.cmds();
         while a.sent < total {
             if a.sent >= wr_len {
-                // Reads in flight: pushed, not yet collected (RX FIFO + wire).
+                // Reads pushed and not yet collected (FIFO plus the wire).
                 let in_flight = a.sent - wr_len - a.got;
                 if in_flight >= depth {
                     break;
@@ -421,10 +361,8 @@ impl<const D: usize> I2cBus<D> {
         ticket
     }
 
-    /// The oldest queued transaction, taken off the queue: for a controller
-    /// engine other than the DesignWare one above (`crate::i2c_k1`), which
-    /// runs it itself and stores the result with
-    /// [`complete_now`](Self::complete_now).
+    /// Oldest queued transaction. For an engine other than DesignWare
+    /// (`i2c_k1`), which finishes it with [`complete_now`](Self::complete_now).
     pub fn pop_next(&mut self) -> Option<BusTxn> {
         if self.len == 0 {
             return None;
@@ -435,10 +373,7 @@ impl<const D: usize> I2cBus<D> {
         Some(txn)
     }
 
-    /// A completion for a transaction run outside [`service`](Self::service):
-    /// on the QEMU simulation, which transfers at submit, or by another
-    /// controller engine (`crate::i2c_k1`). Stored like one `service`
-    /// finished.
+    /// Store a completion for a transaction [`service`](Self::service) did not run.
     pub fn complete_now(&mut self, ticket: u32, ok: bool, rd: &[u8], now: u64) {
         let mut c = Completion { ticket, ok, rd: [0; TXN_RD_MAX], rd_len: rd.len().min(TXN_RD_MAX) as u16, at: now };
         c.rd[..c.rd_len as usize].copy_from_slice(&rd[..c.rd_len as usize]);
@@ -446,8 +381,7 @@ impl<const D: usize> I2cBus<D> {
         self.completed = self.completed.wrapping_add(1);
     }
 
-    /// A ticket for a transaction run without the controller (the QEMU
-    /// simulation), finished later with [`complete_now`](Self::complete_now).
+    /// A ticket for a transaction finished later with [`complete_now`](Self::complete_now).
     pub fn alloc_ticket(&mut self) -> u32 {
         let ticket = self.next_ticket;
         self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
@@ -455,12 +389,8 @@ impl<const D: usize> I2cBus<D> {
     }
 }
 
-/// A synchronous caller's wait for its own transaction: `step` runs one
-/// service step (under the bus lock, the only preemption-off window) and
-/// returns the transaction's completion once it exists; between steps the
-/// caller `sleep`s, which returns `false` when this context may not sleep
-/// (then it only spins a hint before the next step). Ends because every
-/// transaction finishes: on its last byte, an abort or the timeout.
+/// Wait for `step` to return a completion. `sleep` returns false when this
+/// context cannot sleep; the caller then spins. Every transaction finishes.
 pub fn wait_completion(mut step: impl FnMut() -> Option<Completion>, mut sleep: impl FnMut() -> bool) -> Completion {
     loop {
         if let Some(c) = step() {

@@ -1,21 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The deadline of the kernel-hosted call a task is serving: set by the
-//! dispatcher around the call (`azos_syscall::khost::serve_admitted`), read by
-//! the host whose effect it bounds (`motor_host`).
+//! The deadline of the kernel-hosted call a task is serving, set around the
+//! call by `khost::serve_admitted` and read by `motor_host`.
 
-/// Slots of the table below: one per task.
+/// One slot per task.
 const HOSTED_SLOTS: usize = azos_limits::MAX_TASKS;
 
-/// Per task slot: the deadline of the kernel-hosted call the task is serving
-/// (0 = none). A hosted interface runs on its caller's own stack, so the call's
-/// deadline reaches the effect it causes (`motor_host`) through this, set by
-/// `khost::serve_admitted` and read on the same stack.
+/// Deadline of the hosted call this task is serving, absolute ns (0 = none).
 static HOSTED: [core::sync::atomic::AtomicU64; HOSTED_SLOTS] =
     [const { core::sync::atomic::AtomicU64::new(0) }; HOSTED_SLOTS];
 
-/// While it lives, the task in slot `slot` serves a hosted call held to
-/// `deadline` (absolute ns on `MONO`); the previous value comes back on drop.
+/// While it lives, slot `slot` is held to `deadline` (absolute ns). Drop restores the previous value.
 pub struct HostedScope {
     slot: usize,
     prev: u64,
@@ -38,8 +33,7 @@ impl Drop for HostedScope {
     }
 }
 
-/// The time left at `now` of the deadline of the hosted call the task in slot
-/// `slot` is serving; `None` when it serves none or `IPC_DEADLINE_CHAIN` is off.
+/// Time left at `now` of the hosted call in slot `slot`; `None` when none, or `IPC_DEADLINE_CHAIN` is off.
 #[inline]
 pub fn hosted_left(slot: usize, now: u64) -> Option<u64> {
     if !azos_limits::IPC_DEADLINE_CHAIN {

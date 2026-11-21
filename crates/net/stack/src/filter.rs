@@ -277,8 +277,6 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-// ── Rate limit ───────────────────────────────────────────────────────────────
-
 /// A token bucket kept as ticks of credit, so it needs no division on the
 /// admit path and no fractional tokens.
 struct Bucket {
@@ -360,8 +358,6 @@ pub fn reset_for_test() {
         c.store(0, Ordering::Relaxed);
     }
 }
-
-// ── Asking the filter ────────────────────────────────────────────────────────
 
 #[inline(never)]
 fn ask(hook: Hook, pkt: &PacketView, conn: Option<&ConnState>) -> Verdict {
@@ -594,8 +590,6 @@ fn may_answer(view: &PacketView) -> bool {
     let directed_broadcast = (0..4).all(|i| dst[i] == (ip[i] & mask[i]) | !mask[i]);
     !directed_broadcast
 }
-
-// ── The built-in firewall ────────────────────────────────────────────────────
 
 /// Rules the table holds: one per topology row (Kconfig
 /// `TOPOLOGY_MAX_FIREWALL_ROWS`, the most a topology may declare).

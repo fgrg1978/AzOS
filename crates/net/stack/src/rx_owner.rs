@@ -2,29 +2,18 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! One consumer of the NIC receive ring at a time.
 //!
-//! `net_poll` is called from the net-poll task and, inline, from many other
-//! places: the OTA listener's loops, the shell, DHCP/DNS/NTP waits, boot
-//! smokes, the recv/accept syscalls when the poll task is not running. Each
-//! call used to pop frames one at a time under the driver lock and process
-//! them with no lock held, so two calls on two harts could take two frames of
-//! one connection and hand them to TCP out of ring order. Seen on
-//! the OTA row: the handshake's final ACK and the first data segment, 45 us
-//! apart, popped by the OTA loop and the poll task; both read the connection
-//! as `SynRcvd`, the first moved it to `Established` and stepped `snd.nxt`,
-//! and the second failed `SEG.ACK == ISS + 1` against the stepped value and
-//! drew a reset.
+//! `net_poll` runs from the poll task and inline from recv, accept, and the
+//! protocol waits. Two harts popping one connection out of ring order hand TCP
+//! a later segment against state the earlier one already stepped, and the
+//! handshake reset.
 //!
-//! [`PassOwner::run`] makes the whole pass (pop + dispatch) single-owner,
-//! NAPI-style: a caller that finds a pass in progress does not wait for it
-//! and does not drain; it leaves a request and returns, and the owner runs one
-//! more pass for it before it lets go. So frames reach the stack in ring
-//! order, a caller never blocks on another hart's pass, and a frame that
-//! arrives while the owner is finishing is not stranded.
+//! [`PassOwner::run`] owns the whole pass (pop + dispatch): a caller that finds
+//! one in progress leaves a request and returns; the owner runs one more before
+//! it lets go. Frames stay in ring order, and nobody blocks on another hart.
 //!
-//! **No lost request.** The contender stores `again` and then reads `busy`;
-//! the owner stores `busy = false` and then reads `again` (all `SeqCst`). One
-//! of the two sees the other's store: either the owner runs again, or the
-//! contender finds the pass free and takes it itself (or both, and one wins).
+//! The contender stores `again` then reads `busy`; the owner clears `busy`
+//! then reads `again` (both `SeqCst`). One of the two sees the other's store,
+//! so the request is not lost.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -60,8 +49,7 @@ impl PassOwner {
                 if self.busy.load(Ordering::SeqCst) {
                     return false;
                 }
-                // The owner let go before it could have seen the request:
-                // take the pass ourselves.
+                // The owner dropped `busy` before it could see `again`. Take the pass.
                 continue;
             }
             let more = pass();

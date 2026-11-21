@@ -351,11 +351,11 @@ Two checks apply, and both are load-bearing:
 2. The socket table is flat and the descriptor is an index into it, so each
    socket also carries an **owner stamp**: the task id taken when the socket
    was created or accepted. `socket_access_ok` compares it with the caller
-   before every operation except `NODE_MCAST_JOIN` and `NODE_MCAST_LEAVE`,
-   which check only the capability. A `Cap<Socket>` that was transferred to
-   another task still names the sender's socket index, so the receiver's
-   handle resolves but the owner check refuses it (a multicast join or leave
-   on it acts on the sender's socket).
+   before every operation, `NODE_MCAST_JOIN` and `NODE_MCAST_LEAVE` included
+   (the capability is resolved first, then the owner stamp). A `Cap<Socket>`
+   that was transferred to another task still names the sender's socket
+   index, so the receiver's handle resolves but the owner check refuses it,
+   a multicast join or leave among the operations.
 
 Sockets created from kernel context carry `SOCK_OWNER_KERNEL`, which no task
 id equals, so ring 3 cannot reach them. A task may hold at most

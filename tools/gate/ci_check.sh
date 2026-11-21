@@ -914,7 +914,7 @@ test_host() {
         # header: a panic in a thread the test spawned names '<unnamed>', and
         # -m4 below kept only the first few lines), then the panic messages.
         echo "$out" | sed -n 's/^---- \(.*\) stdout ----$/      failed test: \1/p'
-        echo "$out" | grep -m4 -E "^error|^warning: [a-z]|test result: FAILED" \
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|^warning: [a-z]|test result: FAILED" \
             | sed 's/^/      /'
         echo "$out" | grep -m8 -A1 "panicked at" | grep -v '^--$' | sed 's/^/      /'
         ci_debug_dump "host-${label}" "$out"
@@ -13349,7 +13349,7 @@ host_cfg_row() {
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "      $suite (RECEIPT_PROVENANCE=$state): $filter did not pass"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 # host_cfg_canary_row <label> <suite> <on|off> <feature> <test fn>: the same
@@ -13366,7 +13366,7 @@ host_cfg_canary_row() {
        && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then ok
     else
         bad; echo "      $suite (RECEIPT_PROVENANCE=$state) --features $feat: $test did not fail alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_canary_row() { # <label> <suite: tests/host/<suite>, or a repo path> <feature> <test fn> [extra cargo test flag]
@@ -13381,7 +13381,7 @@ host_canary_row() { # <label> <suite: tests/host/<suite>, or a repo path> <featu
         ok; echo "$out" | grep -m1 -A1 "panicked at" | sed -n 2p | cut -c1-200 | sed 's/^/      canary caught: /'
     else
         bad; echo "      $suite --features $feat: $test did not fail alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 # A host suite built with a feature on (a Kconfig option's cell) that must pass whole.
@@ -13393,7 +13393,7 @@ host_features_row() { # <label> <suite: tests/host/<suite>> <features>
         host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feats"
     if echo "$out" | qgrep -qE "^test result: ok\. [1-9][0-9]* passed" && ! echo "$out" | qgrep -qE "^test result: FAILED"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|^warning|panicked at|FAILED" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|^warning|panicked at|FAILED" | sed 's/^/      /'
     fi
 }
 # A mutant (tools/test/mutants.tsv) is a canary from outside the code: tools/test/mutate.py
@@ -13429,7 +13429,7 @@ host_generic_row() { # <label> <test fn> [features, default the board I/O's]
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      syscall-tests --no-default-features: $test did not pass alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 # The user FP state machine every ISA shares (arch/api/src/lazy_fp.rs): each
@@ -13495,7 +13495,7 @@ lease_off_row() { # <label>
        && echo "$out2" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      the build with EFFECT_LEASES off is not the build without the lease code"
-        echo "$out$out2" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out$out2" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_job lease_off_row "effect lease: build with it off"
@@ -13676,7 +13676,7 @@ host_feature_row() { # <label> <suite> <features> <test fn>
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      $suite --features $feats: $test did not pass alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 # host_group_row is the pass row of a group of tests: every test whose path
@@ -13690,7 +13690,7 @@ host_group_row() { # <label> <suite> <filter>
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "      $suite: the tests named $filter did not all pass"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 # A host suite built with one Kconfig symbol at another value than the gate's: the
@@ -13709,7 +13709,7 @@ host_value_row() { # <label> <suite> <SYMBOL=value> [<feature> <test>]
             host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release
         if echo "$out" | qgrep -qE "^test result: ok\. [1-9][0-9]* passed" && ! echo "$out" | qgrep -qE "^test result: FAILED"; then ok
         else
-            bad; echo "$out" | grep -m4 -E "^error|^warning|panicked at|FAILED" | sed 's/^/      /'
+            bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|^warning|panicked at|FAILED" | sed 's/^/      /'
         fi
         return
     fi
@@ -13720,7 +13720,7 @@ host_value_row() { # <label> <suite> <SYMBOL=value> [<feature> <test>]
         ok; echo "$out" | grep -m1 -A1 "panicked at" | sed -n 2p | cut -c1-200 | sed 's/^/      canary caught: /'
     else
         bad; echo "      $suite ${sym}=${val} --features $feat: $test did not fail alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_job host_feature_row "mm: pool funnel (model)" mm-tests hyp-monitor words_in_the_armed_pool_go_to_the_monitor_and_nothing_else_does
@@ -13979,7 +13979,7 @@ pid_max_dt_row() { # <label>
         host_cargo out "${REPO_ROOT}/tests/host/drivers-tests" test --release -- motor_pid_tick_bounds
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 pid_max_dt_canary_row() { # <label> <feature> <test fn>
@@ -14003,7 +14003,7 @@ can_off_row() { # <label> <test fn>
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      drivers-tests --no-default-features: $test did not pass alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_job can_off_row "can: no backend, not ready" without_a_controller_the_interface_is_not_ready
@@ -14324,7 +14324,7 @@ host_ingress_off_row() { # <label> <test fn> [features on]
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      actuation-tests --no-default-features ${feats:+--features $feats}: $test did not pass alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_job host_ingress_off_row "estop ingress: option off builds none of it" the_ingress_is_not_built_when_its_option_is_off
@@ -14685,7 +14685,7 @@ tftp_install_row() { # <label>
     else
         bad
         echo "$out" | sed -n 's/^---- \(.*\) stdout ----$/      failed test: \1/p'
-        echo "$out" | grep -m4 -E "^error|test result" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result" | sed 's/^/      /'
         ci_debug_dump "tftp-install" "$out"
     fi
 }
@@ -14708,7 +14708,7 @@ tftp_bundle_row() { # <label>
     else
         bad
         echo "$out" | sed -n 's/^---- \(.*\) stdout ----$/      failed test: \1/p'
-        echo "$out" | grep -m4 -E "^error|test result" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result" | sed 's/^/      /'
         ci_debug_dump "tftp-bundle" "$out"
     fi
 }
@@ -14928,7 +14928,7 @@ pkg_updates_row() { # <label>
     else
         bad
         echo "$out" | sed -n 's/^---- \(.*\) stdout ----$/      failed test: \1/p'
-        echo "$out" | grep -m4 -E "^error|test result" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result" | sed 's/^/      /'
         ci_debug_dump "pkg-updates" "$out"
     fi
 }
@@ -15458,7 +15458,7 @@ usb_limits_row() { # <label>
         host_cargo out "${REPO_ROOT}/tests/host/usb-tests" test --release -- configured a_device_its_driver_gave_up
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 usb_limits_canary_row() { # <label>
@@ -15471,7 +15471,7 @@ usb_limits_canary_row() { # <label>
     if echo "$out" | qgrep -qE "test result: FAILED\. [0-9]+ passed; [1-9][0-9]* failed"; then ok
     else
         bad; echo "      canary-limits-fixed: the limit tests did not fail with constants"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_job usb_limits_row "usb: strike, window and ban limits from Kconfig"
@@ -15734,7 +15734,7 @@ subdir_host_row() { # <label> <y|n> <test filter>
         host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- "$3"
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 subdir_host_canary_row() { # <label> <y|n> <feature> <test fn>
@@ -15941,7 +15941,7 @@ opt_host_row() { # <label> <suite> <CONFIG_X=val> <test filter> [extra cargo tes
         host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release ${5:+"$5"} -- "$filt"
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 # The suite's thp_vmm tests pass without testing anything on a cell with MM_THP_RESV off,
@@ -15960,7 +15960,7 @@ thp_host_row() { # <label>
         host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- thp_vmm
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 thp_host_canary_row() { # <label> <feature> <test fn>
@@ -16034,7 +16034,7 @@ pi_names_off_row() { # <label>
         host_cargo out "${REPO_ROOT}/tests/host/sync-tests" test --release --test pi_owner_names -- with_futex_pi_off
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_job pi_names_off_row "pi names: FUTEX_PI off"
@@ -16109,7 +16109,7 @@ zpool_host_row() { # <label> <test fn>
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      syscall-tests (MM_RECLAIM_COMPRESS=y): $2 did not pass alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 zpool_host_canary_row() { # <label> <feature> <test fn>
@@ -16137,7 +16137,7 @@ hv_host_row() { # <label> <test fn>
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      syscall-tests (hv-host): $2 did not pass alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 hv_host_canary_row() { # <label> <feature> <test fn>
@@ -16180,7 +16180,7 @@ domain_host_row() { # <label> <suite> <on|cap-off|death-off> <test filter>
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "      $2 (DOMAIN $3): $4 did not pass"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 domain_host_canary_row() { # <label> <suite> <feature> <test fn> [on|cap-off|death-off]
@@ -16969,7 +16969,7 @@ noext_host_row() { # <label> <test fn>
         host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- "$2"
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 noext_host_canary_row() { # <label> <feature> <test fn>
@@ -17173,7 +17173,7 @@ host_dma_share_row() { # <label> [feature]
         a_process_cannot_hold_more_than_its_share_of_the_table
     if [ -z "$feat" ]; then
         if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
-        else bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'; fi
+        else bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'; fi
     elif echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then ok
     else bad; echo "      $feat: the share test did not fail alone"; fi
 }
@@ -17739,7 +17739,7 @@ test_host_features() { # test_host_features <label> <crate-dir> <features>
     else
         bad
         echo "$out" | sed -n 's/^---- \(.*\) stdout ----$/      failed test: \1/p'
-        echo "$out" | grep -m4 -E "^error|test result: FAILED|panicked at" \
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result: FAILED|panicked at" \
             | sed 's/^/      /'
         [ -n "${GATE_DEBUG_DIR:-}" ] && echo "$out" >"$GATE_DEBUG_DIR/hf-${label//[^A-Za-z0-9]/_}.log"
     fi
@@ -18402,7 +18402,7 @@ lx_kbuild_row() { # <label> <mode: modules|repro|canary>
         if echo "$out" | qgrep -q "test result: ok. 3 passed" && ! echo "$out" | qgrep -qE "SKIP|FAILED|^warning: .*generated"; then
             ok
         else
-            bad; echo "$out" | grep -m4 -E "^error|SKIP|test result|panicked at" | sed 's/^/      /'
+            bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|SKIP|test result|panicked at" | sed 's/^/      /'
         fi ;;
     repro)
         local two="$AZOS_OUT/build/lx/kbuild-repro"
@@ -18431,7 +18431,7 @@ lx_kbuild_row() { # <label> <mode: modules|repro|canary>
         if echo "$out" | qgrep -q "test result: ok. 9 passed" && ! echo "$out" | qgrep -qE "SKIP|FAILED|^warning: .*generated"; then
             ok
         else
-            bad; echo "$out" | grep -m4 -E "^error|SKIP|test result|panicked at" | sed 's/^/      /'
+            bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|SKIP|test result|panicked at" | sed 's/^/      /'
         fi ;;
     esac
 }
@@ -18469,6 +18469,23 @@ gate_pgroup_row() {
     fi
 }
 ci_row "gate: host groups killed" gate_pgroup_row
+# A host-test step that outlives its limit ends RED and leaves nothing running
+# (tools/gate/step_timeout.py); the canary (kill disabled) must fail on the survivors.
+step_timeout_row() {
+    printf "  %-26s" "gate: hung step ends RED..."
+    local out cout
+    if ! out="$(bash "${REPO_ROOT}/tools/gate/step_timeout_selftest.sh" 2>&1)"; then
+        bad; printf '%s\n' "$out" | sed -n 1,3p | sed 's/^/      /'; return
+    fi
+    if cout="$(GATE_STEP_TIMEOUT_CANARY=1 bash "${REPO_ROOT}/tools/gate/step_timeout_selftest.sh" 2>&1)"; then
+        bad; echo "      canary passed: the self-test does not see a surviving process"
+    elif ! printf '%s\n' "$cout" | qgrep -q "^FAIL: .* survived"; then
+        bad; printf '%s\n' "$cout" | sed -n 1,3p | sed 's/^/      canary: /'
+    else
+        ok
+    fi
+}
+ci_row "gate: hung step ends RED" step_timeout_row
 volume_stale_row() {
     printf "  %-26s" "gate: stale volume remade..."
     local out cout

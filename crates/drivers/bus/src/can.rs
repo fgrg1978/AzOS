@@ -1,30 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The board's CAN controller behind the `Can` interface (`azos_devif::can`).
+//! The board's one CAN controller behind `azos_devif::can`.
 //!
-//! One controller, from one of two backends:
+//! An MCP2515 (`CAN_MCP2515`) is attached from the device tree and drained by
+//! [`can_service`] when its INT line is asserted. Loopback (`CAN_LOOPBACK`)
+//! echoes a sent frame that passes the filters. With neither, the interface
+//! answers `NOT_READY`. Filters are matched here; the chip gets a superset.
 //!
-//! - **MCP2515** (Kconfig `CAN_MCP2515`, [`crate::mcp2515`]): a chip on a SPI
-//!   chip select, attached by the kernel when the device tree names one that
-//!   answers ([`can_attach_mcp2515`]). A service step ([`can_service`]) reads
-//!   its receive buffers into the ring below and follows its error state; the
-//!   kernel's `can-svc` task runs it, and the chip's INT line, read through
-//!   the `Gpio` interface, says when there is something to read.
-//! - **Loopback** (Kconfig `CAN_LOOPBACK`): no wire. A sent frame that passes
-//!   the filters is received. The QEMU images and the host tests use it.
-//!
-//! With neither (or an MCP2515 configured but not found and no loopback), the
-//! controller is not started and the interface answers `NOT_READY`.
-//!
-//! The filters are matched here for both backends, exactly as the contract
-//! says; the MCP2515 is programmed with a superset of them, so its own
-//! filters only spare the SPI bus the frames nobody wants.
-//!
-//! Locking: the chip is held in a claim (`HW`), kept across its SPI
-//! transfers and its mode changes, which wait for the frame on the wire; the
-//! ring, the filters and the state are under a spinlock held for a few
-//! instructions. Every op that touches the chip takes the claim first and
-//! the spinlock inside it, never the other way round.
+//! Take the chip's claim (`HW`) before the state spinlock, and hold the claim
+//! across SPI and mode changes. Never the other way round.
 
 use azos_sync::SpinLock;
 
@@ -72,22 +56,20 @@ impl CanFrame {
         CanFrame { id: 0, len: 0, data: [0u8; CAN_MAX_DLC], extended: false, rtr: false, ts_ns: 0 }
     }
 
-    /// Clamp `data` to `CAN_MAX_DLC` bytes and copy it in, filling `len`;
-    /// the ID mask each constructor applies is the only thing that differs.
     fn with_payload(mut self, data: &[u8]) -> Self {
         self.len = data.len().min(CAN_MAX_DLC) as u8;
         self.data[..self.len as usize].copy_from_slice(&data[..self.len as usize]);
         self
     }
 
-    /// Create a standard frame (11-bit ID).
+    /// Standard frame (11-bit ID).
     pub fn standard(id: u32, data: &[u8]) -> Self {
         let mut f = Self::new();
         f.id = id & CAN_STD_ID_MASK;
         f.with_payload(data)
     }
 
-    /// Create an extended frame (29-bit ID).
+    /// Extended frame (29-bit ID).
     pub fn extended_frame(id: u32, data: &[u8]) -> Self {
         let mut f = Self::new();
         f.id = id & CAN_EXT_ID_MASK;
@@ -96,7 +78,6 @@ impl CanFrame {
     }
 }
 
-/// CAN ID filter.
 #[derive(Clone, Copy)]
 struct CanFilter {
     id: u32,
@@ -142,8 +123,7 @@ mod hw {
         }
     }
 
-    /// The pin the chip's INT output is wired to: its `Gpio` read is the
-    /// board controller's level read, handed over by the kernel.
+    /// INT pin. `read` is the board controller's level read.
     pub struct LinePin {
         pub pin: u32,
         pub read: fn(u32) -> i32,
@@ -173,12 +153,11 @@ mod hw {
 
     pub static HW: azos_sync::claim::Claim<Option<Attached>> = azos_sync::claim::Claim::new(None);
     pub static ATTACHED: AtomicBool = AtomicBool::new(false);
-    /// The chip the boot attached, until the first task-context use moves it
-    /// into [`HW`]: the boot runs before a claim (a sleeping lock) may be taken.
+    /// Chip staged at boot, before a claim may be taken. The first task-context
+    /// use moves it into [`HW`].
     static STAGED: azos_sync::SpinLock<Option<Attached>> = azos_sync::SpinLock::new(None);
 
-    /// Hand the controller a chip the kernel found and probed; the loopback,
-    /// if any, is no longer used. `int`: the INT line, when the tree wires one.
+    /// Install a probed chip. Loopback is no longer used. `int` is the INT line.
     pub fn can_attach_mcp2515(chip: Chip, int: Option<LinePin>) {
         let bitrate = chip.bitrate();
         *STAGED.lock() = Some(Attached { chip, int: int.map(|p| IntLine::new(GpioDirect(p))) });
@@ -188,8 +167,7 @@ mod hw {
         drv.state = super::CanState::Active;
     }
 
-    /// Run `f` on the attached chip, holding its claim (task context); `None`
-    /// without one.
+    /// Run `f` on the attached chip, claim held. `None` when none is attached.
     pub fn with_chip<R>(f: impl FnOnce(&mut Attached) -> R) -> Option<R> {
         if !ATTACHED.load(Ordering::Acquire) {
             return None;
@@ -204,7 +182,6 @@ mod hw {
     use core::sync::atomic::{AtomicBool, Ordering};
 }
 
-/// The received frames and the filters they pass.
 struct RxSide {
     buf: [CanFrame; CAN_RX_CAP],
     head: usize,
@@ -258,8 +235,7 @@ impl RxSide {
         self.filters[..self.filter_count as usize].iter().map(|f| (f.id, f.mask))
     }
 
-    /// Take a received frame: dropped when no filter passes it, counted as
-    /// an error when the ring is full (discard and count, as the UDP path).
+    /// Keep `frame` when a filter passes it. A full ring drops it and counts an error.
     fn deliver(&mut self, frame: CanFrame) {
         if !can_filters_pass(self.filters(), frame.id) {
             return;
@@ -272,8 +248,7 @@ impl RxSide {
     }
 }
 
-/// The contract's match: no filter passes everything, else an identifier
-/// `x` passes a filter when `x & mask == id & mask`, whatever its format.
+/// No filter accepts every id. Otherwise `x` passes when `x & mask == id & mask`.
 pub fn can_filters_pass(mut filters: impl Iterator<Item = (u32, u32)>, x: u32) -> bool {
     if cfg!(feature = "can-hw-filter-only-canary") {
         return true;
@@ -308,7 +283,6 @@ impl CanDriver {
         }
     }
 
-    /// The filter list, for the chip.
     #[cfg(feature = "can-mcp2515")]
     fn filter_list(&self) -> ([(u32, u32); CAN_MAX_FILTERS], usize) {
         let mut list = [(0u32, 0u32); CAN_MAX_FILTERS];
@@ -326,9 +300,8 @@ fn hw_attached() -> bool {
     false
 }
 
-/// Change the filter list with `edit` under the spinlock, then program the
-/// chip from it (holding the chip's claim throughout, so two changes do not
-/// interleave); a refusal puts the list back.
+/// Edit the filter list under the spinlock, then program the chip while its
+/// claim is held so two changes cannot interleave. A refusal restores the list.
 fn change_filters(edit: impl FnOnce(&mut RxSide) -> Result<(), u32>) -> Result<(), u32> {
     let mut edit = Some(edit);
     #[cfg(feature = "can-mcp2515")]
@@ -352,7 +325,6 @@ fn change_filters(edit: impl FnOnce(&mut RxSide) -> Result<(), u32>) -> Result<(
     edit.take().map_or(Ok(()), |e| e(&mut CAN.lock().rx))
 }
 
-/// The interface's outcome for a chip error.
 #[cfg(feature = "can-mcp2515")]
 fn hw_code(e: crate::mcp2515::Error) -> u32 {
     use crate::mcp2515::Error;
@@ -366,15 +338,13 @@ fn hw_code(e: crate::mcp2515::Error) -> u32 {
 
 static CAN: SpinLock<CanDriver> = SpinLock::new(CanDriver::new());
 
-/// Start the controller: the attached MCP2515 already is; otherwise the
-/// loopback when it is built; otherwise nothing, and the state stays
-/// `Uninit`. Returns the backend that serves the interface.
+/// Start the controller. An attached MCP2515 already is; otherwise loopback
+/// if built; otherwise the state stays `Uninit`.
 pub fn can_init() -> CanBackend {
     can_init_with_bitrate(CAN_DEFAULT_BITRATE)
 }
 
-/// [`can_init`] at `bitrate` (the loopback only: an attached chip keeps the
-/// bitrate it was probed with).
+/// [`can_init`] at `bitrate`. An attached chip keeps the bitrate it was probed with.
 pub fn can_init_with_bitrate(bitrate: u32) -> CanBackend {
     let mut drv = CAN.lock();
     if hw_attached() {
@@ -392,15 +362,14 @@ pub fn can_init_with_bitrate(bitrate: u32) -> CanBackend {
     }
 }
 
-/// Which backend serves the interface now.
+/// Backend serving the interface.
 pub fn can_backend() -> CanBackend {
     CAN.lock().backend()
 }
 
-/// Send a frame: `NOT_READY` before the controller is started or while the
-/// MCP2515 listens for the bus's rate, `FAULT` off
-/// the bus or on a failed transfer, `BUSY` when the chip has no transmit
-/// buffer the frame may take.
+/// Send a frame. `NOT_READY` before start or while the MCP2515 is still
+/// listening, `FAULT` off the bus or on a failed transfer, `BUSY` when no
+/// transmit buffer can take the frame.
 pub fn can_send(frame: &CanFrame) -> Result<(), u32> {
     let ready = || match CAN.lock().state {
         CanState::Uninit => Err(outcome::NOT_READY),
@@ -424,13 +393,13 @@ pub fn can_send(frame: &CanFrame) -> Result<(), u32> {
     Ok(())
 }
 
-/// Receive a CAN frame. Returns None if buffer empty.
+/// Next received frame, or `None` when the ring is empty.
 pub fn can_recv() -> Option<CanFrame> {
     CAN.lock().rx.pop()
 }
 
-/// Inject a frame into the RX ring as if received (tests). A full ring drops
-/// it and counts an error; the filters do not apply.
+/// Push `frame` into the RX ring. Filters do not apply. A full ring drops it
+/// and counts an error.
 pub fn can_inject(frame: &CanFrame) {
     let mut drv = CAN.lock();
     if !drv.rx.push(*frame) {
@@ -441,8 +410,8 @@ pub fn can_inject(frame: &CanFrame) {
     }
 }
 
-/// Set the bitrate: the loopback has no wire to retime; the MCP2515 is
-/// reprogrammed (`UNSUPPORTED` when its oscillator cannot make the rate).
+/// Set the bitrate. Loopback only stores it. `UNSUPPORTED` when the MCP2515
+/// oscillator cannot make the rate.
 pub fn can_set_bitrate(bitrate: u32) -> Result<(), u32> {
     #[cfg(feature = "can-mcp2515")]
     if let Some(r) = hw::with_chip(|a| {
@@ -456,9 +425,8 @@ pub fn can_set_bitrate(bitrate: u32) -> Result<(), u32> {
     Ok(())
 }
 
-/// Rejoin the bus after bus-off, or join it for an MCP2515 still listening
-/// for the rate. `false` before the controller is started or when the chip
-/// did not take normal mode; served and unchanged when it is on the bus.
+/// Rejoin after bus-off, or join an MCP2515 still listening. `false` before
+/// start or if the chip did not take normal mode.
 pub fn can_recover() -> bool {
     let step = |rejoin: &mut dyn FnMut() -> bool| {
         let state = CAN.lock().state;
@@ -481,8 +449,7 @@ pub fn can_recover() -> bool {
     step(&mut || true)
 }
 
-/// Add an ID filter. `BUSY` when the list is full; the chip's refusal
-/// leaves the list as it was.
+/// Add an ID filter. `BUSY` when the list is full. A chip refusal leaves the list.
 pub fn can_add_filter(id: u32, mask: u32) -> Result<(), u32> {
     change_filters(|rx| {
         let idx = rx.filter_count as usize;
@@ -495,7 +462,7 @@ pub fn can_add_filter(id: u32, mask: u32) -> Result<(), u32> {
     })
 }
 
-/// Clear all filters (accept all frames).
+/// Clear filters. No filter accepts every frame.
 pub fn can_clear_filters() -> Result<(), u32> {
     change_filters(|rx| {
         rx.filter_count = 0;
@@ -503,26 +470,25 @@ pub fn can_clear_filters() -> Result<(), u32> {
     })
 }
 
-/// Get number of frames available to receive.
+/// Frames waiting in the RX ring.
 pub fn can_available() -> usize {
     CAN.lock().rx.available()
 }
 
-/// Get CAN bus state.
+/// Bus state.
 pub fn can_get_state() -> CanState {
     CAN.lock().state
 }
 
-/// Get statistics: (rx_count, tx_count, err_count).
+/// `(rx_count, tx_count, err_count)`.
 pub fn can_stats() -> (u32, u32, u32) {
     let drv = CAN.lock();
     (drv.rx.count, drv.tx_count, drv.rx.err_count)
 }
 
-/// One service step of the attached MCP2515: nothing when its INT line says
-/// it has nothing to say, else every received frame into the ring through
-/// the filters, its overflows counted as errors, and its bus-off taken as the
-/// controller's. `false` when no chip is attached (the caller stops).
+/// One MCP2515 step: nothing while INT is idle, else received frames through
+/// the filters. Overflows count as errors; bus-off becomes the controller's.
+/// `false` when no chip is attached.
 pub fn can_service() -> bool {
     #[cfg(feature = "can-mcp2515")]
     return hw::with_chip(|a| {
@@ -548,7 +514,7 @@ pub fn can_service() -> bool {
     false
 }
 
-/// Print CAN bus status.
+/// Print controller status.
 pub fn can_info() {
     {
         let drv = CAN.lock();
@@ -575,15 +541,7 @@ pub fn can_info() {
     });
 }
 
-// ---------------------------------------------------------------------------
-// The `Can` interface (azos_devif::can)
-// ---------------------------------------------------------------------------
-//
-// The host checks the op class the capability carries (`WRITE` sends, `READ`
-// receives and observes, `EXEC` controls the bus) before it calls in; this
-// layer checks the frame against the controller and maps its answer to the
-// interface's outcome.
-
+// The host checks the capability's op class. This layer checks the frame.
 use azos_devif::can as iface;
 use azos_devif::{outcome, Out};
 

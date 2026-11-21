@@ -92,9 +92,10 @@ SUBSYS = [
     ("net", r"network|dhcp|tcp|udp|\barp\b|link|nic\b|\bnet\b|net-|slirp|companion|tftp",
      "crates/net/** crates/drivers/net/** crates/drivers/usb-net/** crates/drivers/virtio/**"),
     ("fs", r"\bfs\b|fat|crash log|pstore|boot count|storage|mmc|disk|volume|journal|seed",
-     "crates/fs/** crates/drivers/block/** crates/drivers/usb-msc/** kernel/src/pstore.rs"),
+     "crates/fs/** crates/drivers/block/** crates/drivers/usb-msc/** crates/drivers/virtio/src/virtio/blk.rs "
+     "crates/drivers/virtio/src/virtio/blk_proto.rs kernel/src/pstore.rs"),
     ("sched", r"sched|rt7|edf|cbs|pifast|portwait|preempt|timer|tick|idle|smp|deadline|\bpi\b|pi-|nr_cpus|nrcpus|percpu|cpuid",
-     "crates/core/sched/** crates/core/percpu/** crates/core/sync/** kernel/src/tasks/** kernel/src/rt_smoke.rs"),
+     "crates/core/sched/** crates/core/percpu/** crates/core/sync/** crates/core/sched-core/** kernel/src/tasks/** kernel/src/rt_smoke.rs"),
     ("ipc", r"ipc|port|ring|stream|channel|census",
      "crates/core/ipc/** crates/core/channel/** crates/core/rings/**"),
     ("mm", r"\bmm\b|mem|tlb|cow|w\^x|wx|mprot|guard|granule|huge|quota|fork|heap|slab|oom",
@@ -109,12 +110,17 @@ SUBSYS = [
     ("security", r"secure boot|secboot|topology|\bota\b|ota:|config|signed|seccomp|\bcap|toposign|key|tamper|crypto|spectre",
      "crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**"),
     ("safety", r"safety|e-stop|estop|watchdog|wdt|envelope|reflex|geofence|actuation|behavior|panic|safe mode",
-     "crates/core/actuation/** crates/domains/robot/** crates/drivers/rc-esc/** crates/lib/control/** kernel/src/panic.rs kernel/src/behavior_*.rs"),
-    ("lx", r"\blx\b|lx:|linux",
-     "crates/drivers/lx/** crates/core/lx-loader/** crates/core/linux-abi/** userspace/tests/lx* "
-     "crates/core/syscall/src/linux.rs"),
+     "crates/core/actuation/** crates/domains/robot/** crates/drivers/rc-esc/** crates/drivers/kill-switch/** crates/lib/control/** kernel/src/panic.rs kernel/src/behavior_*.rs"),
+    ("personality", r"linux|personality|foreign|lxrt|linux_rt|natfork",
+     "crates/core/linux-abi/** crates/core/personality/** userspace/lib/linux_rt/** userspace/services/lxrt/** "
+     "crates/core/syscall/src/linux.rs crates/core/syscall/src/linux_native.rs crates/core/syscall/src/foreign.rs "
+     "crates/core/syscall/src/foreign_fork.rs crates/core/sched/src/foreign.rs crates/core/sched/src/signal_state.rs "
+     "kernel/src/trap/foreign.rs userspace/tests/lxhello/** userspace/tests/lxthreads/**"),
+    ("lx", r"\blx\b|lx:|lx_|lxsrv|linux.?driver|linux module",
+     "crates/drivers/lx/** crates/core/lx-loader/** userspace/services/lxsrv/** userspace/tests/lxbench/** "
+     "userspace/tests/lxmod/**"),
     ("trace", r"trace|flight recorder", "crates/core/trace/** crates/core/rings/** kernel/src/lat_trace.rs"),
-    ("energy", r"energy|power", "crates/core/energy/** crates/drivers/power/**"),
+    ("energy", r"energy|power|thermal", "crates/core/energy/** crates/drivers/power/** crates/drivers/thermal/**"),
     ("ml", r"\bml\b|ml |ml-|gguf|mlsrv|infsrv", "userspace/lib/ml/** userspace/services/infsrv/**"),
     ("inspect", r"inspect|views",
      "crates/core/inspect/** userspace/lib/inspect/** kernel/src/boot/inspect*.rs crates/core/ipc/src/inspect_region.rs "

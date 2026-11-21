@@ -1,26 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The address space object: a user page-table root and the mappings made in
-//! it ([`crate::pager`]'s state for the space), with the anonymous objects
-//! they name.
+//! One address space per thread group: a user page-table root, its mappings,
+//! and the anonymous objects they name. [`destroy`] drops records, then tables.
 //!
-//! One per thread group. It is made when a root is handed to a task (exec,
-//! spawn, fork) and ends with [`destroy`]: its records first, then its tables.
-//! The group's tasks hold a [`SpaceRef`]; the leader's is the owning one, the
-//! other threads copy it and drop it when they leave the root (`azos_sched`).
-//!
-//! **Stale references.** A task other than the group's reaches a space only
-//! through a reference read from a task slot (the reclaimer) or a pool entry
-//! (the swap retag), which the space may have outlived. Objects come from a
-//! retained cache, so that memory is an `AddressSpace` for good. Each end of a
-//! space advances the object's generation, which a reference carries: both
-//! the object and the page-table frame come back last-in first-out, so the next
-//! space is often the same object over the same root, and only the generation
-//! tells it from the dead one. [`SpaceRef::lock`] answers `None` once the
-//! object no longer holds the reference's root and generation. A made-again
-//! object keeps the lock a stale reader may be holding: [`create`] writes the
-//! whole object only the first time, and [`destroy`] is what empties the
-//! records, so an object goes back to the cache clean.
+//! A task outside the group holds a [`SpaceRef`] that the space may have
+//! outlived. Objects come from a retained cache, and both the object and the
+//! root frame are reused LIFO, so the next space is often the same object over
+//! the same root. Each [`destroy`] bumps the generation the reference carries;
+//! [`SpaceRef::lock`] answers `None` when either no longer matches. [`create`]
+//! writes the object only the first time, so a stale reader can still hold the
+//! lock, and the object returns to the cache empty.
 
 use core::num::NonZeroUsize;
 use core::ptr::addr_of_mut;
@@ -255,10 +244,9 @@ impl SpaceRef {
     }
 }
 
-/// Where a task keeps its [`SpaceRef`], or none: zero words are none (a task
-/// starts zeroed), and the layout is plain words for the task struct the
-/// switch assembly is handed. Atomic words: another hart may read a task's
-/// slot while it is written.
+/// Where a task keeps its [`SpaceRef`]. Zero words are none. Plain words, so
+/// the switch assembly can be handed the task struct. Another hart may read
+/// a slot while it is written.
 #[repr(C)]
 pub struct SpaceSlot {
     root: AtomicUsize,
@@ -348,17 +336,14 @@ pub fn create(root: usize) -> Option<SpaceRef> {
     Some(SpaceRef { root, tag: tag_of(p as usize, gen) })
 }
 
-/// End the space `r`: its records go (`pager::forget`: mappings and their
-/// anonymous objects, reservations, pool pages, the page cache's counts, the
-/// leaves of every mapping of frames another owner holds), then the object, then
-/// its page tables ([`crate::vmm::destroy_user_pagetable`]). Returns that call's
-/// answer: the mask of harts still on the root, the tables then leaked.
+/// End `r`: records (`pager::forget`), then the object, then its page tables.
+/// Returns the mask of harts still on the root; those tables are leaked.
 ///
 /// Canary `as-stale-root-canary` (host suites), runtime canary `as-stale-root`
 /// ([`CANARY_STALE_ROOT`]): the records are not dropped, so the next space made
 /// from the object starts with them.
 ///
-/// The caller holds the only live reference: no task runs on the space.
+/// The caller holds the only live reference.
 pub fn destroy(r: SpaceRef) -> usize {
     if !cfg!(feature = "as-stale-root-canary") && !CANARY_STALE_ROOT.load(Ordering::Relaxed) {
         crate::pager::forget(r);

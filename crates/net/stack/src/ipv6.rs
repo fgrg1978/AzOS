@@ -1,54 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! IPv6 stack (F22).
-//!
-//! Implements a minimal IPv6 layer: link-local and SLAAC addressing, ICMPv6
-//! (Neighbor Discovery, Router Advertisement, Echo Request/Reply), UDP and
-//! TCP over IPv6 (`tcp.rs` builds and parses the segments, this file frames
-//! them and routes them to a link-layer address).
-//!
-//! ## Feature coverage
-//!
-//! | Feature                     | Status |
-//! |-----------------------------|--------|
-//! | Link-local address (EUI-64) | ✓      |
-//! | Neighbor Solicitation/Adv.  | ✓      |
-//! | ICMPv6 Echo (ping6)         | ✓      |
-//! | UDP over IPv6               | ✓      |
-//! | Header parsing (RX path)    | ✓      |
-//! | Header building (TX path)   | ✓      |
-//! | Pseudo-header checksum      | ✓      |
-//! | Router Solicitation (TX)    | ✓ (once, at init) |
-//! | Router Advertisement (RX)   | ✓ (SLAAC prefix, default router MAC) |
-//! | SLAAC global address        | ✓ (one /64, EUI-64 interface id) |
-//! | DAD of the SLAAC address    | ✓ (one probe, RFC 4862 §5.4) |
-//! | Unsolicited NA on assignment | ✓ (to the routers, RFC 9131) |
-//! | TCP over IPv6 (TX/RX frame) | ✓      |
-//! | Packet filter (ingress, egress) | ✓ (`filter.rs`, the IPv4 path's) |
-//! | DAD of the link-local address | ✗ (future)   |
-//! | Neighbour cache             | ✗ (future)     |
-//! | DHCPv6                      | ✗ (future)     |
-//!
-//! ## Address plan
-//! The kernel auto-configures one link-local address from the MAC address
-//! using the EUI-64 algorithm (RFC 4291 §2.5.1):
-//!   FE80::/64 + EUI-64(MAC)
-//!
-//! ## Packet flow
-//! ```text
-//! RX: ethernet_rx → ipv6_rx → filter::ingress_v6 → [icmpv6_rx | udpv6_rx | tcp::handle_checked_v6]
-//! TX: udpv6_send / tcp_send → ipv6_build_header → emit → filter::egress → ethernet_send
-//! ```
-//!
-//! The packet filter (`filter.rs`) is asked about every packet `ipv6_rx` takes
-//! and every packet this file sends, the Neighbour Discovery ones included;
-//! the built-in firewall's inbound default lets Neighbour Discovery through
-//! (`filter::ND_TYPES`).
+//! IPv6: one link-local and one SLAAC /64, ICMPv6 (ND, RA, echo), UDP and TCP
+//! framing. No extension headers, no neighbour cache (a unicast destination
+//! leaves as Ethernet broadcast), no DHCPv6, no DAD of the link-local.
+//! Link-local is `FE80::/64` plus EUI-64 (RFC 4291 §2.5.1). The packet filter
+//! sees every packet this file takes or sends, Neighbour Discovery included
+//! (`filter::ND_TYPES` lets it through the inbound default).
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use azos_sync::SpinLock;
-
-// ── Constants ─────────────────────────────────────────────────────────────────
 
 /// EtherType for IPv6 frames (IEEE 802.3).
 pub const ETH_TYPE_IPV6:    u16 = 0x86DD;
@@ -123,8 +83,6 @@ pub const MCAST_ALL_ROUTERS: [u8; 16] = [
     0, 0, 0, 0, 0, 0, 0, 0x02,
 ];
 
-// ── Global state ──────────────────────────────────────────────────────────────
-
 /// Our link-local IPv6 address (FE80::/64 + EUI-64).
 static mut LINK_LOCAL_ADDR: [u8; 16] = [0u8; 16];
 /// True once `ipv6_init()` has been called.
@@ -198,8 +156,6 @@ fn secs_to_expiry(now: u64, secs: u32) -> u64 {
     now.saturating_add((secs as u64).saturating_mul(azos_time::TIMER_FREQ))
 }
 
-// ── Header layout ─────────────────────────────────────────────────────────────
-
 /// Fixed IPv6 header (40 bytes, no extension headers).
 ///
 /// All multi-byte fields are big-endian (network byte order).
@@ -224,8 +180,6 @@ impl Ipv6Hdr {
     pub fn payload_length(&self) -> u16 { u16::from_be_bytes(self.payload_len) }
 }
 
-// ── Address helpers ───────────────────────────────────────────────────────────
-
 /// Compute the EUI-64 link-local address from a 48-bit MAC address.
 ///
 /// Algorithm (RFC 4291 §2.5.6):
@@ -234,7 +188,6 @@ impl Ipv6Hdr {
 /// 3. Prepend `FE80::/64`.
 pub fn eui64_link_local(mac: &[u8; 6]) -> [u8; 16] {
     let mut addr = [0u8; 16];
-    // FE80::/64 prefix
     addr[0] = 0xFE;
     addr[1] = 0x80;
     // Interface ID (EUI-64): bytes 8..15
@@ -364,8 +317,6 @@ pub fn is_joined_group(addr: &[u8; 16]) -> bool {
     is_all_nodes(addr) || *addr == solicited_node(&ipv6_link_local())
 }
 
-// ── Pseudo-header checksum ────────────────────────────────────────────────────
-
 /// The pseudo-header's running 32-bit sum (RFC 8200 §8.1): both addresses,
 /// the upper-layer length and the next-header value. Unfolded, like
 /// `ip::pseudo_checksum`, so `tcp::tcp_checksum` can add the segment to it.
@@ -393,19 +344,15 @@ pub fn pseudo_checksum(
     data:     &[u8],
 ) -> u16 {
     let mut sum = pseudo_sum(src, dst, proto, data.len() as u32);
-    // Payload.
     let mut i = 0;
     while i + 1 < data.len() {
         sum += u16::from_be_bytes([data[i], data[i+1]]) as u32;
         i += 2;
     }
     if i < data.len() { sum += (data[i] as u32) << 8; }
-    // Fold carry.
     while sum >> 16 != 0 { sum = (sum & 0xFFFF) + (sum >> 16); }
     !(sum as u16)
 }
-
-// ── Header builder ────────────────────────────────────────────────────────────
 
 /// Fill a 40-byte IPv6 header into `buf`.
 ///
@@ -418,7 +365,7 @@ pub fn ipv6_build_header(
     payload_len: u16,
 ) {
     debug_assert!(buf.len() >= IPV6_HDR_SIZE);
-    buf[0] = IPV6_VERSION << 4;  // Version=6, TC=0, FL=0
+    buf[0] = IPV6_VERSION << 4;
     buf[1] = 0; buf[2] = 0; buf[3] = 0;
     buf[4] = (payload_len >> 8) as u8;
     buf[5] = payload_len as u8;
@@ -428,37 +375,20 @@ pub fn ipv6_build_header(
     buf[24..40].copy_from_slice(dst);
 }
 
-// ── ICMPv6 receive handler ────────────────────────────────────────────────────
-
-/// Process an incoming ICMPv6 message.
-///
-/// `hdr` is the parsed IPv6 header.  `payload` starts at the ICMPv6 type byte.
-/// Returns `true` if the packet was handled (a reply was sent or no reply needed),
-/// `false` if the packet should be passed to upper layers.
+/// Process an incoming ICMPv6 message. `payload` starts at the type byte.
+/// `true` when handled.
 pub fn icmpv6_rx(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> bool {
     if payload.len() < 4 { return false; }
-    // **The checksum is mandatory and was never checked.** RFC 4443 §2.3
-    // makes it compulsory for every ICMPv6 message, and `udpv6_rx` next door
-    // already drops a datagram whose pseudo-header sum does not verify. Here
-    // an echo request was reflected, and a Neighbour Solicitation answered,
-    // with the checksum bytes set to anything at all. Once, for every type,
-    // before anything is dispatched.
+    // RFC 4443 §2.3: the checksum is compulsory. A bad one is dropped before
+    // any type is dispatched, including echo and Neighbour Solicitation.
     if pseudo_checksum(src, dst, NEXTHDR_ICMPV6, payload) != 0 { return false; }
     match payload[0] {
         ICMPV6_ECHO_REQ => {
-            // **Our unicast address only — never all-nodes.** IPv4 refuses a
-            // broadcast echo for exactly this reason (`ip::handle_icmp`): an
-            // attacker spoofs the victim as source and every host on the
-            // segment answers the victim. This arm answered `ff02::1`, and
-            // `ethernet::send_ipv6` sends a unicast IPv6 destination to the
-            // Ethernet BROADCAST address while there is no neighbour cache, so
-            // the reflected reply — up to a full MTU — reached every host on
-            // the link as well. RFC 4443 §4.1 makes answering a multicast echo
-            // optional; a robot whose radio link is a safety resource declines.
-            //
-            // The reply to a unicast echo still leaves as an Ethernet
-            // broadcast: an echo request carries no link-layer address to
-            // answer, so it closes with the neighbour cache, not here.
+            // Unicast only. A multicast echo is optional (RFC 4443 §4.1); answering
+            // `ff02::1` reflects a spoofed source to every host, and with no
+            // neighbour cache that reply is an Ethernet broadcast. A unicast
+            // echo still leaves as Ethernet broadcast until there is a neighbour
+            // cache: the request carries no link address to answer.
             if is_our_addr(dst) && !is_unspecified(src) && !is_multicast(src) {
                 icmpv6_echo_reply(dst, src, payload);
                 return true;
@@ -468,14 +398,11 @@ pub fn icmpv6_rx(src: &[u8; 16], dst: &[u8; 16], payload: &[u8]) -> bool {
             // Not refusable, unlike echo: answering a solicitation for our
             // own address is what makes the address reachable at all.
             //
-            // **Answered at the solicitor's own link-layer address, and only
-            // then.** The advertisement used to go out through `send_ipv6`,
-            // which sends every unicast IPv6 destination to the Ethernet
-            // broadcast address, so each solicitation drew a frame to every
-            // host on the link. The solicitation names its sender's MAC in the
-            // Source Link-Layer Address option (RFC 4861 §4.3); a unicast
-            // reply needs exactly that. A solicitation without one — or with
-            // a group MAC in it — draws nothing, rather than a broadcast.
+            // Answered at the solicitor's link-layer address. `send_ipv6` puts a
+            // unicast IPv6 destination on the Ethernet broadcast address, so
+            // the reply would reach every host. The solicitation names the
+            // sender's MAC in the Source Link-Layer Address option (RFC 4861
+            // §4.3). Without one, or with a group MAC, nothing is sent.
             //
             // RFC 4861 §7.1.1 validation before any option is read: code 0, a
             // target that is not a group, a destination that is the target or
@@ -643,7 +570,6 @@ fn icmpv6_neighbor_advertisement(dst: &[u8; 16], dst_mac: Option<&[u8; 6]>, targ
     na[5] = (flags >> 16) as u8;
     na[6] = (flags >> 8)  as u8;
     na[7] = flags as u8;
-    // Target address = the address solicited
     na[8..24].copy_from_slice(&src);
     // Target Link-Layer Address option: type 2, length 1 (8 octets), our MAC.
     na[24] = ND_OPT_TARGET_LLA;
@@ -656,8 +582,6 @@ fn icmpv6_neighbor_advertisement(dst: &[u8; 16], dst_mac: Option<&[u8; 6]>, targ
 
     emit_to(&mut frame, frame_len, dst, dst_mac);
 }
-
-// ── IPv6 receive dispatcher ───────────────────────────────────────────────────
 
 /// Parse and dispatch an incoming IPv6 frame (no extension headers: a packet
 /// with one has a next-header value no arm below takes, and is dropped).
@@ -741,8 +665,6 @@ pub fn ipv6_rx(frame: &[u8], frame_len: usize) {
     }
 }
 
-// ── UDP over IPv6 TX ──────────────────────────────────────────────────────────
-
 /// Send a UDP datagram over IPv6.
 ///
 /// `src_port` and `dst_port` are host-byte-order.
@@ -753,16 +675,12 @@ pub fn udpv6_send(
     dst_port: u16,
     data:     &[u8],
 ) -> bool {
-    // Admission bound and frame size must agree, or the copy below writes past
-    // the frame and panics — a full board reset under `panic = "abort"`.  They
-    // did not: the old bound allowed 1444 payload bytes, giving a 1506-byte
-    // frame into a `[u8; 1500]`.  Both are now derived from the same MTU
-    // arithmetic (1500 = 40 IPv6 + 8 UDP + payload), and the explicit length
-    // check below keeps that an enforced invariant rather than a claim.
+    // The copy below panics (board reset) if this bound and the frame disagree.
+    // Both come from the same MTU: 1500 = 40 IPv6 + 8 UDP + payload. The
+    // length check below keeps that an enforced bound.
     if data.len() > IPV6_UDP_MAX_PAYLOAD { return false; }
     let Some(src_addr) = ipv6_source_for(dst_addr) else { return false };
 
-    // Build UDP header + payload (8 + data.len() bytes).
     let udp_len = (8 + data.len()) as u16;
     let mut udp_buf = [0u8; UDP_HDR_LEN + IPV6_UDP_MAX_PAYLOAD];
     udp_buf[0] = (src_port >> 8) as u8;
@@ -771,7 +689,7 @@ pub fn udpv6_send(
     udp_buf[3] = dst_port as u8;
     udp_buf[4] = (udp_len >> 8) as u8;
     udp_buf[5] = udp_len as u8;
-    udp_buf[6] = 0; udp_buf[7] = 0; // checksum placeholder
+    udp_buf[6] = 0; udp_buf[7] = 0;
     udp_buf[8..8 + data.len()].copy_from_slice(data);
 
     let csum = pseudo_checksum(&src_addr, dst_addr, NEXTHDR_UDP,
@@ -791,8 +709,6 @@ pub fn udpv6_send(
 
     emit(&mut frame, frame_len, dst_addr)
 }
-
-// ── Router discovery and SLAAC (RFC 4861, RFC 4862) ──────────────────────────
 
 /// Fixed part of a Router Advertisement: type, code, checksum, current hop
 /// limit, flags, router lifetime, reachable time, retransmit timer.
