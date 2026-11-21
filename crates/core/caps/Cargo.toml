@@ -9,6 +9,8 @@ publish = false
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [features]
+# Kconfig SHARED_SYSIMAGE: read SYSIMAGE_SHA256 from the image table.
+sysimage = []
 default = []
 # Host canary (tests/host/cap-tests, topology-tests): a message moves a capability whose badge the kernel stamped.
 stamped-move-canary = []
