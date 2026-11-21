@@ -1112,6 +1112,8 @@ struct TaskExt<'a> {
     partition_id: u16,
     mem_pages_max: u32,
     auditor: bool,
+    /// `export_decisions`, once per row.
+    export_decisions: Option<bool>,
     receives: [MaybeStr<'a>; crate::types::MAX_IMPORTS],
     receives_len: usize,
     receives_dir: bool,
@@ -1128,6 +1130,7 @@ impl Default for TaskExt<'_> {
             partition_id: 0,
             mem_pages_max: 0,
             auditor: false,
+            export_decisions: None,
             receives: [MaybeStr::from_bytes(&[]); crate::types::MAX_IMPORTS],
             receives_len: 0,
             receives_dir: false,
@@ -1147,6 +1150,7 @@ impl<'a> TaskExt<'a> {
         topology.set_last_task_principal(self.principal);
         topology.set_last_task_mem_pages_max(self.mem_pages_max);
         topology.set_last_task_auditor(self.auditor);
+        topology.set_last_task_export_decisions(self.export_decisions == Some(true));
         // A partition id on a row that is no security boundary is refused
         // here, not when the key is read: the keys come in any order.
         if !topology.set_last_task_boundary(self.security_boundary, self.partition_id) {
@@ -1964,6 +1968,16 @@ fn handle_task_kv<'a>(
                 return Err(ParseError::Unsupported);
             }
             ext.auditor = bool_only(after)?;
+            Ok(())
+        }
+        // The row's Domain lets its decision records leave the machine
+        // (`TaskSpec::export_decisions`). Once per row: a second one would
+        // silently win, and the answer decides what a peer reads.
+        "export_decisions" => {
+            if ext.export_decisions.is_some() {
+                return Err(ParseError::BadValue);
+            }
+            ext.export_decisions = Some(bool_only(after)?);
             Ok(())
         }
         // The endpoint names the row may be handed a call

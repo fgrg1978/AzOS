@@ -236,6 +236,11 @@ fn the_admin_tree_fits_its_region_on_every_profile() {
                 for k in 0..decision_rows / 2 {
                     b.bytes(dir, &k.to_string(), azos_decision::OWNED_SIZE, &[])?;
                 }
+                // The exporting Domains' records (`inspect_views::EXPORT_ROWS`).
+                let dir = b.dir(dec, "export")?;
+                for k in 0..decision_rows / 2 {
+                    b.bytes(dir, &k.to_string(), azos_decision::PROVENANCE_SIZE, &[])?;
+                }
                 Ok(())
             });
             assert!(r.is_ok(), "MAX_TASKS {max_tasks}, DECISION_VIEW_ROWS {decision_rows}: {r:?}");

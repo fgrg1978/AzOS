@@ -59,6 +59,7 @@ revoke-chain-canary = []
 fork-revoke-canary = []
 # `cap_store.rs` `move_caps`: a capability whose badge the kernel stamped moves by message.
 stamped-move-canary = []
+sticky-badge-dropped-canary = []
 confirm-evaluated-canary = []
 # `cap_store.rs` `SweptSet`'s canaries (MemObj revoke, tests/host/ipc-tests): the
 # pulled sweep carries the sites, only the ipc suite enables them.

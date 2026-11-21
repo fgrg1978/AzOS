@@ -22,6 +22,9 @@
 //! Request-driven, like `termd`: a calls-only server on `azos_srv` (it sleeps
 //! in the accept), which reads the records again for each call, dispatches and
 //! replies. The records, their filter and the reply words are the library's;
+//! A call whose badge carries `azos_abi::cap::DECISIONS_EXPORT_BADGE` (a
+//! gateway's export-only right) is answered from `decisions/export/<n>` alone:
+//! the records of the Domains whose rows say `export_decisions = true`.
 //! `bin.rs` is the decoder and is tested on the host
 //! (`tests/host/decisions-tests`).
 
@@ -45,11 +48,11 @@ static SERVICE: sys::Lock<Service<BinSource<azos_audit::Reader>>> = sys::Lock::n
 /// The admin region's records back to back into `buf`, in slot order (the
 /// decoder sorts them by id; an empty slot is skipped); the bytes written (0 when the tree is not there: the kernel was built without
 /// decision records, or the row holds no admin region).
-fn read_records(tree: &mut Inspector<'static>, buf: &mut [u8]) -> usize {
+fn read_records(tree: &mut Inspector<'static>, buf: &mut [u8], path: &str) -> usize {
     const SIZE: usize = azos_decisions::PROVENANCE_SIZE;
     tree.with(Source::Admin, |r| {
         let mut at = 0;
-        let Some(dir) = r.lookup("decisions/records")? else { return Ok(0) };
+        let Some(dir) = r.lookup(path)? else { return Ok(0) };
         r.children(dir, &mut |_, v| {
             // A later minor's record is longer: its first SIZE bytes are
             // the ones this server reads.
@@ -96,8 +99,14 @@ struct Decisions<'a> {
 
 impl Handler<Calls> for Decisions<'_> {
     fn call(&mut self, _k: &mut Calls, _handle: u64, req: &MsgDesc, rep: &mut MsgDesc) {
-        let n = self.tree.as_mut().map_or(0, |t| read_records(t, self.file));
+        // A call through the export-only right (a gateway's, the badge the
+        // kernel stamps and every copy keeps) reads the exporting Domains'
+        // records alone: what it may not forward it never sees.
+        let export = bin::export_only(req);
+        let path = if export { "decisions/export" } else { "decisions/records" };
+        let n = self.tree.as_mut().map_or(0, |t| read_records(t, self.file, path));
         self.svc.0.load(&self.file[..n]);
+        self.svc.0.set_export_only(export);
         let mut owned = [0u8; bin::MAX * azos_decisions::OWNED_SIZE];
         let n = self.tree.as_mut().map_or(0, |t| read_owned(t, &mut owned));
         self.svc.0.load_owned(&owned[..n]);

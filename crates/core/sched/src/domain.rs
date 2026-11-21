@@ -476,6 +476,9 @@ const FLAG_SECURITY_BOUNDARY: u32 = 1;
 /// spawn's `SPAWN_F_DOMAIN_CAP`, or `DOMAIN_CHILD_CAP`), so none is minted by
 /// one again ([`claim_handle`]).
 const FLAG_HANDLE_MINTED: u32 = 2;
+/// [`Domain::flags`]: the row lets the Domain's decision records leave the
+/// machine through a gateway (`TaskSpec::export_decisions`, [`exports_decisions`]).
+const FLAG_EXPORT_DECISIONS: u32 = 4;
 
 /// Table index of `key` (what the capability store indexes its tables by).
 #[inline(always)]
@@ -1603,6 +1606,25 @@ pub fn set_security_boundary(key: Key, on: bool) {
             d.flags.fetch_and(!FLAG_SECURITY_BOUNDARY, Ordering::Relaxed);
         }
     }
+}
+
+/// Let the decision records of the Domain `key` names leave the machine (or
+/// not), from its row.
+pub fn set_export_decisions(key: Key, on: bool) {
+    if let Some(d) = get(key) {
+        if on {
+            d.flags.fetch_or(FLAG_EXPORT_DECISIONS, Ordering::Relaxed);
+        } else {
+            d.flags.fetch_and(!FLAG_EXPORT_DECISIONS, Ordering::Relaxed);
+        }
+    }
+}
+
+/// May the decision records of the Domain `key` names leave the machine? One
+/// load, no lock (the record view asks it where a record is written). `false`
+/// for a key that names no live Domain.
+pub fn exports_decisions(key: Key) -> bool {
+    get(key).is_some_and(|d| d.flags.load(Ordering::Relaxed) & FLAG_EXPORT_DECISIONS != 0)
 }
 
 /// Take the one handle a relationship may mint for the Domain `key` names:

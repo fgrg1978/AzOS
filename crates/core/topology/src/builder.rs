@@ -2218,6 +2218,9 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.push_task(MaybeStr::from_bytes(TASK_ZENOHD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, ZENOHD_CAPS)
             .expect("default_minimal_topology: ZENOHD.ELF push failed");
         topo.set_last_task_mem_pages(ZENOHD_MEM_PAGES);
+        // Its receipts are its own decisions (the derive of each warrant it
+        // hands out), which its export-only right reads only if they export.
+        topo.set_last_task_export_decisions(true);
         topo.set_last_task_start(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }
@@ -2285,6 +2288,9 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.push_task(MaybeStr::from_bytes(TASK_MCPD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, MCPD_CAPS)
             .expect("default_minimal_topology: MCPD.ELF push failed");
         topo.set_last_task_mem_pages(MCPD_MEM_PAGES);
+        // Its receipts are its own decisions (the derive of each warrant it
+        // hands out), which its export-only right reads only if they export.
+        topo.set_last_task_export_decisions(true);
         topo.set_last_task_start(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }

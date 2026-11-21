@@ -270,6 +270,13 @@ pub const SHM_KLOG_SEC: u32 = 0x5354_0011;
 /// no region answers it yet.
 pub const SHM_KLOG_TEL: u32 = 0x5354_0013;
 
+/// The badge bit of a call to the decision server (`endpoint.decisions`) made
+/// through an export-only right: the lend right the kernel grants a gateway
+/// that forwards records off the machine, sticky in every copy derived from it.
+/// The server answers such a call from the records of the Domains whose rows
+/// say `export_decisions = true`, and from no other.
+pub const DECISIONS_EXPORT_BADGE: u32 = 1 << 30;
+
 /// `SYS_CAP_INFO(ty::SHM, SHM_INSPECT_NAMES)`: the handle of this task's
 /// `Cap<Shm>` to the name server's view of the topology (`MemObj
 /// inspect.names`), an introspection tree only a row that declares it holds.

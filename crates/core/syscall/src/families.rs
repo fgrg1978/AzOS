@@ -142,6 +142,9 @@ pub fn install_policy(key: domain::Key, row: &str) {
     let boundary = azos_topology::get()
         .is_some_and(|t| t.tasks().iter().any(|r| r.security_boundary && r.name.as_bytes() == row.as_bytes()));
     domain::set_security_boundary(key, boundary);
+    let export = azos_topology::get()
+        .is_some_and(|t| t.tasks().iter().any(|r| r.export_decisions && r.name.as_bytes() == row.as_bytes()));
+    domain::set_export_decisions(key, export);
 }
 
 /// The bytes of NUL-padded little-endian words, up to the first NUL.

@@ -183,6 +183,8 @@ cap-close-no-gen-canary = []
 ioring-unknown-op-invalid-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 confirm-evaluated-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap.rs.
+sticky-badge-dropped-canary = []
 
 [dependencies]
 azos_common = { path = "../../../../../crates/core/common" }
