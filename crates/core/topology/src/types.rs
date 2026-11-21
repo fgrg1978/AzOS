@@ -544,6 +544,12 @@ pub struct TaskSpec<'a> {
     /// row's Domain runs in, 1 to 65535; 0 (absent) for none. Only a
     /// `security_boundary` row has one.
     pub partition_id: u16,
+    /// `time_protection = true` in the row (Kconfig `TIME_PROTECTION`): the
+    /// row's Domain and those created beneath it are a time-protection
+    /// group, and a hart switching between two such groups flushes the
+    /// timing-carrying state it can (`azos_sched::timeprot`). Only a
+    /// `security_boundary` row may. `false` unless declared.
+    pub time_protection: bool,
     /// `mem_pages_max = N` in the row: how far a request
     /// (`mmap`, a `brk` growth) may grow the row's budget past its base
     /// (`mem_pages`, or the profile default), in 4 KiB pages; 0 (absent): it
@@ -699,6 +705,7 @@ impl<'a> TaskSpec<'a> {
             principal: None,
             security_boundary: false,
             partition_id: 0,
+            time_protection: false,
             mem_pages_max: 0,
             auditor: false,
         }
@@ -4347,6 +4354,7 @@ impl<'a> Topology<'a> {
             // so (`set_last_task_boundary`).
             security_boundary: false,
             partition_id: 0,
+            time_protection: false,
             mem_pages_max: 0,
             // No role unless the row says `auditor = true`
             // (`set_last_task_auditor`).
@@ -4663,6 +4671,17 @@ impl<'a> Topology<'a> {
         let t = &mut self.tasks[self.tasks_len - 1];
         t.security_boundary = security_boundary;
         t.partition_id = partition_id;
+        true
+    }
+
+    /// Opt the most recently pushed task into time protection
+    /// ([`TaskSpec::time_protection`]). `false` when no task has been pushed,
+    /// or when the row is not a security boundary.
+    pub fn set_last_task_time_protection(&mut self, on: bool) -> bool {
+        if self.tasks_len == 0 || (on && !self.tasks[self.tasks_len - 1].security_boundary) {
+            return false;
+        }
+        self.tasks[self.tasks_len - 1].time_protection = on;
         true
     }
 

@@ -70,6 +70,13 @@ pub mod qos;
 #[cfg(test)]
 mod qos_tests;
 
+// Time protection's switch-time decision, pad and record (pure: no arch).
+#[path = "../../../../crates/core/sched/src/timeprot.rs"]
+pub mod timeprot;
+
+#[cfg(test)]
+mod tp_tests;
+
 // SUBTREE-POLICY: the parent links, the bounded walk and the refusal record of
 // the table above.
 #[cfg(test)]
