@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 3
+# api_level 4
 apply::enum RowSched	enum RowSched<'a>
 apply::enum RowSched/Apply { class_name: MaybeStr<'a>, declared: u8, priority: u8}	
 apply::enum RowSched/NoRow	
@@ -84,6 +84,7 @@ builder::const INADRV_PRIORITY	const INADRV_PRIORITY: u8 = 15
 builder::const INADRV_ROW	const INADRV_ROW: bool = !cfg!(feature = "ina219-kernel") && azos_limits::USERSPACE_INADRV
 builder::const INADRV_RT	const INADRV_RT: crate::deadline::SchedProfile = crate::deadline::SchedProfile { period_us: 100_000,...#22c53a3192
 builder::const INPUTD_ROW	const INPUTD_ROW: bool = azos_limits::INPUTD && TERM_INPUT_RING
+builder::const INSPECT_VIEW_PAGES_MAX	const INSPECT_VIEW_PAGES_MAX: usize = 16
 builder::const KEYS_LOGIN_OPS	const KEYS_LOGIN_OPS: u64 = 1 <<11 | 1 <<14
 builder::const KEYS_SIGNER_OPS	const KEYS_SIGNER_OPS: u64 = 1 <<1 | 1 <<4 | 1 <<5
 builder::const KEYS_SSH_OPS	const KEYS_SSH_OPS: u64 = KEYS_SIGNER_OPS | 1 <<12 | 1 <<13 | 1 <<14
@@ -180,7 +181,7 @@ builder::fn sh_launch_kept	const fn sh_launch_kept(image: &[u8], carried: &[(&[u
 builder::fn sshd_caps	const fn sshd_caps(coreutil_exec: bool) -> &'static [CapSpec<'static>]
 builder::fn term_input_ring	const fn term_input_ring(virtio_input: bool, ps2: bool, usb_hid: bool) -> bool
 builder::fn vmmd_pages	fn vmmd_pages(guests: &[crate::types::GuestSpec<'_>]) -> u64
-crate::const API_LEVEL	const API_LEVEL: u16 = 3
+crate::const API_LEVEL	const API_LEVEL: u16 = 4
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	
@@ -412,8 +413,7 @@ memory::fn units_for	const fn units_for(frames: u64, page_size: u64) -> u64
 memory::struct MemReport	struct MemReport
 memory::struct RowMem	struct RowMem<'a>
 neverallow::const Env::BUILD	const BUILD: Self = Self { desktop: azos_limits::USE_DESKTOP }
-neverallow::const RULES	const RULES: [Rule; 13] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#055d272daf
-neverallow::const RULES	const RULES: [Rule; 13] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#ad6b4f8d3c
+neverallow::const RULES	const RULES: [Rule; 14] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#947839642e
 neverallow::enum Holder	enum Holder
 neverallow::enum Holder/Role(Role)	
 neverallow::enum Holder/Row(&'static str)	
