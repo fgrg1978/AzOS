@@ -47,9 +47,6 @@ fork-profile = []
 chaos-storm-canary = []
 # Debug output, every exec's `[VDSO] mapped` line (kernel `spawn-log`).
 spawn-log = []
-# Canary of the shared Linux runtime (`foreign::shared_seg`): every task gets
-# its own copy of the runtime's read-only segments again.
-runtime-copied-canary = []
 # Gate only: every `current_cpu_id()` is checked against the hardware id
 # (`cpuid_probe.rs`). The canary makes the id register lie on the boot hart
 # and forks there, which the probe must report. Never in a real build.

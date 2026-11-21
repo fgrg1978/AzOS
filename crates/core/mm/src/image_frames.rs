@@ -143,8 +143,7 @@ pub fn capture(user_pt: usize, lo: usize, hi: usize, max_frames: u32) -> Option<
         let Some(pte) = user_leaf(user_pt, va) else { va += PAGE_SIZE; continue };
         let perms = ARCH.pte_perms(pte);
         let phys = ARCH.pte_phys(pte);
-        // Canary `sysimage-captured-canary`: the window is kept with the image.
-        if crate::sealed::contains(phys) && !cfg!(feature = "sysimage-captured-canary") {
+        if crate::sealed::contains(phys) {
             kept.sealed += 1;
             va += PAGE_SIZE;
             continue;

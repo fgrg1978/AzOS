@@ -268,13 +268,9 @@ static SHARED_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8
 /// The sealed run of the read-only segment of the runtime that starts at
 /// `first_page`, sealing every such segment on the first call. `None` when
 /// another task is sealing them right now or they could not be sealed: the
-/// caller copies the segment then, as before. Canary
-/// `runtime-copied-canary`: never shared.
+/// caller copies the segment then, as before.
 fn shared_seg(img: &[u8], first_page: usize) -> Option<azos_mm::sealed::Run> {
     use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
-    if cfg!(feature = "runtime-copied-canary") {
-        return None;
-    }
     if SHARED_STATE.compare_exchange(0, 1, AcqRel, Acquire).is_ok() {
         seal_runtime(img);
         SHARED_STATE.store(2, Release);
