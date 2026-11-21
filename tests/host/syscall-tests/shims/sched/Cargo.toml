@@ -62,3 +62,4 @@ futex-look-unlocked-canary = []
 az-modules = []
 # Pulled in by #[path] from crates/core/sched/src/domain.rs.
 tp-group-not-inherited-canary = []
+receipt-global-id-canary = []
