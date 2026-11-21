@@ -255,12 +255,77 @@ fn runtime_image() -> Option<&'static [u8]> {
 
 pub use azos_abi::foreign::{RUNTIME_BASE, RUNTIME_LIMIT};
 
+/// The runtime's read-only and read-execute segments, sealed once and mapped
+/// by reference into every task that hosts it (`azos_mm::sealed`): one
+/// physical copy however many Linux tasks run. `(first page, run)` per
+/// segment, in header order; its writable segments are copied per task.
+const SHARED_SEGS: usize = 2;
+static SHARED: [core::sync::atomic::AtomicUsize; 3 * SHARED_SEGS] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; 3 * SHARED_SEGS];
+/// 0: not sealed, 1: sealing, 2: sealed (SHARED holds what there is).
+static SHARED_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The sealed run of the read-only segment of the runtime that starts at
+/// `first_page`, sealing every such segment on the first call. `None` when
+/// another task is sealing them right now or they could not be sealed: the
+/// caller copies the segment then, as before. Canary
+/// `runtime-copied-canary`: never shared.
+fn shared_seg(img: &[u8], first_page: usize) -> Option<azos_mm::sealed::Run> {
+    use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+    if cfg!(feature = "runtime-copied-canary") {
+        return None;
+    }
+    if SHARED_STATE.compare_exchange(0, 1, AcqRel, Acquire).is_ok() {
+        seal_runtime(img);
+        SHARED_STATE.store(2, Release);
+    }
+    if SHARED_STATE.load(Acquire) != 2 {
+        return None;
+    }
+    (0..SHARED_SEGS).find_map(|k| {
+        let pa = SHARED[3 * k + 1].load(Relaxed);
+        (pa != 0 && SHARED[3 * k].load(Relaxed) == first_page).then(|| azos_mm::sealed::Run {
+            pa,
+            pages: SHARED[3 * k + 2].load(Relaxed) >> 1,
+            exec: SHARED[3 * k + 2].load(Relaxed) & 1 != 0,
+        })
+    })
+}
+
+fn seal_runtime(img: &[u8]) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let (Some(phoff), Some(phent), Some(phnum)) = (rd64(img, 32), rd16(img, 54), rd16(img, 56)) else { return };
+    let mut k = 0;
+    for i in 0..phnum as usize {
+        let Some(ph) = (phoff as usize).checked_add(i * phent as usize) else { return };
+        let (Some(1), Some(flags), Some(off), Some(va), Some(filesz), Some(memsz)) = (
+            rd32(img, ph), rd32(img, ph + 4), rd64(img, ph + 8), rd64(img, ph + 16), rd64(img, ph + 32), rd64(img, ph + 40),
+        ) else { continue };
+        let (off, va, filesz, memsz) = (off as usize, va as usize, filesz as usize, memsz as usize);
+        if flags & 2 != 0 || memsz == 0 || filesz > memsz || k == SHARED_SEGS {
+            continue;
+        }
+        let Some(src) = img.get(off..off.saturating_add(filesz)) else { return };
+        let first = va & !(PAGE_SIZE - 1);
+        let pages = (va + memsz - first).div_ceil(PAGE_SIZE);
+        let exec = flags & 1 != 0;
+        let Some(run) = azos_mm::sealed::seal_with(pages, exec, |dst| {
+            dst[va - first..va - first + filesz].copy_from_slice(src);
+        }) else { return };
+        SHARED[3 * k].store(first, Relaxed);
+        SHARED[3 * k + 2].store(run.pages << 1 | exec as usize, Relaxed);
+        SHARED[3 * k + 1].store(run.pa, Relaxed);
+        k += 1;
+    }
+}
+
 /// What [`attach_runtime`] mapped.
 #[derive(Clone, Copy, Debug)]
 pub struct Attached {
     /// The runtime's entry point.
     pub entry: u64,
-    /// Data frames it took (counted against the row's budget).
+    /// Data frames it took (counted against the row's budget): the
+    /// writable segments' only, the shared ones are the kernel's.
     pub frames: u32,
 }
 
@@ -347,6 +412,13 @@ pub fn attach_runtime(user_pt: usize) -> Option<Attached> {
         };
         if x && e_entry as usize >= va && (e_entry as usize) < va + filesz {
             entry_ok = true;
+        }
+        if !w {
+            if let Some(run) = shared_seg(img, first_page).filter(|r| first_page + r.pages * PAGE_SIZE == end_page) {
+                azos_mm::sealed::map(run, user_pt, first_page)?;
+                prev_end = end_page;
+                continue;
+            }
         }
         let mut page = first_page;
         while page < end_page {
