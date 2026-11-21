@@ -2,24 +2,58 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Typed capability wrapper.
 //!
-//! `Cap<T>` is a `#[repr(transparent)]` newtype over [`CapHandle`]. `T` is a
-//! marker, so `Cap<Port>` and `Cap<Socket>` do not interchange.
+//! `Cap<T>` is a `#[repr(transparent)]` newtype over the wire-format
+//! `CapHandle` from [`azos_abi::cap`]. The type parameter `T` is a
+//! marker carrying the kind at compile time — so `Cap<Port>` and
+//! `Cap<Socket>` are distinct types that the type system refuses to
+//! interchange.
 //!
-//! On dereference the kernel checks the slot index, occupancy
-//! (`generation > 0`), generation, kind tag, and permission bits. A failure
-//! is [`Status::CapStale`], [`Status::CapKind`], or [`Status::CapPerms`].
+//! ## Why typed?
 //!
-//! The slot generation is 16 bits. A slot freed at
-//! [`CapHandle::MAX_GENERATION`] is parked until a sweep
-//! ([`cap_store::sweep`](crate::cap_store::sweep)) confirms no warrant names
-//! one of its generations, then [`CapTable::unpark`] restarts it. A reference
-//! between domains never revives. A stale handle, which only the owning
-//! domain can present, is refused for 65,534 grants of its slot and can name
-//! the occupant at the 65,535th. Generation `0` is never issued.
+//! Today (W1) the kernel still accepts integer handles end-to-end — see
+//! [`super::handle`]. From W3 onwards new syscalls take `Cap<T>` directly:
 //!
-//! For the kinds [`objref::is_packed_kind`] names, whether the object is
-//! still the one granted is the generation packed into [`CapSlot::resource`];
-//! see [`objref`].
+//! ```ignore
+//! // The old, kind-erased shape:
+//! pub fn sys_file_write(handle: u32, data_ptr: *const u8, len: usize) -> i64;
+//!
+//! // The new, kind-typed shape:
+//! pub fn sys_file_write(cap: Cap<Port>, data_ptr: *const u8, len: usize) -> Result<usize, Status>;
+//! ```
+//!
+//! A `Cap<Port>` cannot be passed where `Cap<Socket>` is expected;
+//! that's a compile error, not a runtime check.
+//!
+//! ## Forgery resistance
+//!
+//! On **dereference** (`cap_table::get(&cap)`) the kernel verifies:
+//!
+//! 1. The slot index is in range.
+//! 2. The slot is occupied (`generation > 0`).
+//! 3. The handle's generation matches the slot's generation.
+//! 4. The handle's kind tag matches `T::TYPE`.
+//! 5. The slot's permission bits hold what the use needs.
+//!
+//! Any failure returns [`Status::CapStale`], [`Status::CapKind`], or
+//! [`Status::CapPerms`].
+//!
+//! ## Generation rollover
+//!
+//! The slot generation is 16 bits, the handle's and the slot word's. A slot
+//! freed at [`CapHandle::MAX_GENERATION`] is parked: no grant takes it until a
+//! sweep ([`cap_store::sweep`](crate::cap_store::sweep)) has confirmed that no
+//! warrant names one of its generations, then [`CapTable::unpark`] restarts it.
+//! So a reference between domains never revives, and a stale handle, which
+//! only the domain owning the table can present, is refused for 65,534 grants
+//! of its slot and can name that slot's occupant at the 65,535th. Generation
+//! `0` means a slot never granted in this cycle and is never issued.
+//!
+//! ## Object generation
+//!
+//! The slot generation answers "is this still the capability that was
+//! granted". Whether the object it names is still the object it was granted
+//! on is answered, for the kinds [`objref::is_packed_kind`] names, by the
+//! object generation packed into [`CapSlot::resource`]; see [`objref`].
 
 use azos_abi::invoke::op_class;
 use core::marker::PhantomData;
@@ -28,12 +62,34 @@ use core::sync::atomic::{AtomicU8, Ordering};
 pub use azos_abi::cap::{slot_word, targets, ty, CapHandle, CapKind, CapPerms, CapTarget, CapType, CAP_NULL};
 use wcet_macro::wcet;
 
-// Sticky until a `PKT_SEMANTIC_LEVEL` or `PKT_DEGRADE`. Fail-closed on link
-// loss is the motor watchdog (500 ms), not a TTL here. Tightening is anyone
-// with the authority interface; relaxing takes the operator's signed warrant
-// (`azos_safety_core::frames`, `estop::verify_operator_relax`): a companion
-// can at worst over-contain. Speed ceilings live in `azos_degrade_policy`;
-// this crate holds the level and denies caps at `CapTable::get`.
+// ──────────────────────────────────────────────────────────────────────────
+// Graded degraded mode — capability containment + speed ceiling
+// ──────────────────────────────────────────────────────────────────────────
+//
+// Generalises the binary armed/cleared flag into an ordered level
+// so the companion can select a graded restriction. Higher = more restrictive.
+//
+// The level taxonomy is defined here, in the crate that holds the level state
+// and enforces containment at `CapTable::get`. The level -> speed-ceiling
+// mapping is motor policy and stays in the robot domain's dep-free leaf
+// `azos_degrade_policy` (crates/domains/robot/degrade-policy), which declares the
+// same five numbers for its own mapping; `azos_behavior::safety` asserts
+// at compile time that the two agree. Formerly this file
+// re-exported the levels and the speed ceilings from that leaf, so every image
+// linked a robot crate for five constants.
+//
+// The level is *sticky*: it stays until a `PKT_SEMANTIC_LEVEL` or a
+// `PKT_DEGRADE` changes it. Fail-closed-on-link-loss is provided by the
+// existing motor watchdog (500 ms), not by a TTL here — same pattern as
+// `CMD_LOW_CONF` in `safety.rs`.
+//
+// Tightening is anyone's who holds the authority interface (a raise of the
+// level, arming containment); relaxing (a lower level, clearing degraded mode)
+// takes the operator's signed warrant, which the kernel verifies
+// (`azos_safety_core::frames`, `estop::verify_operator_relax`): a companion, or a
+// compromised parser in front of it, can at worst over-contain (fail-safe). It
+// is a global (set at packet ingest, read at each chokepoint); coarse but
+// correct and conservative.
 
 /// No extra restriction — normal operation.
 pub const DEGRADE_LEVEL_FULL: u8 = 0;
@@ -49,20 +105,30 @@ pub const DEGRADE_LEVEL_MAX: u8 = DEGRADE_LEVEL_CONTAINED;
 
 static DEGRADE_LEVEL: AtomicU8 = AtomicU8::new(DEGRADE_LEVEL_FULL);
 
-/// Set the degrade level. Above [`DEGRADE_LEVEL_MAX`] clamps to
-/// [`DEGRADE_LEVEL_CONTAINED`] (fail-closed; never panics).
+/// Set the graded degrade level. Any value greater than
+/// `DEGRADE_LEVEL_MAX` is clamped to `DEGRADE_LEVEL_CONTAINED` (fail-closed on
+/// out-of-range wire input — never panic).
 pub fn degrade_level_set(level: u8) {
     let clamped = level.min(DEGRADE_LEVEL_MAX);
     DEGRADE_LEVEL.store(clamped, Ordering::Release);
 }
 
-/// Current degrade level. [`DEGRADE_LEVEL_FULL`] is normal operation.
+/// Current graded degrade level. `DEGRADE_LEVEL_FULL` (0) means normal
+/// operation; higher values impose progressively tighter constraints.
 #[inline]
 pub fn degrade_level() -> u8 {
     DEGRADE_LEVEL.load(Ordering::Acquire)
 }
 
-/// `true` sets [`DEGRADE_LEVEL_CONTAINED`]; `false` sets [`DEGRADE_LEVEL_FULL`].
+// ── Back-compat shim ──────────────────────────────────────────────────────
+//
+// All existing callers (`PKT_DEGRADE` handler, `MODE_CMD` handler, Kani proofs,
+// unit tests) continue to use `degraded_set` / `degraded_active` unchanged.
+// Internally they now delegate to the graded level so the two APIs stay
+// consistent — `degraded_active() == true` iff `degrade_level() == CONTAINED`.
+
+/// Arm or clear degraded mode (back-compat). `true` → CONTAINED;
+/// `false` → FULL. Use `degrade_level_set` for graded control.
 pub fn degraded_set(on: bool) {
     if on {
         degrade_level_set(DEGRADE_LEVEL_CONTAINED);
@@ -71,12 +137,18 @@ pub fn degraded_set(on: bool) {
     }
 }
 
-/// `true` only at [`DEGRADE_LEVEL_CONTAINED`]. CAUTIOUS and SLOW clamp speed
-/// via `motor_envelope` and do not deny capabilities.
+// REQ-017
+/// Whether full containment is currently active.
+/// Returns `true` only at `DEGRADE_LEVEL_CONTAINED`; CAUTIOUS and SLOW do NOT
+/// trip cap-denial — they only clamp speed via `motor_envelope`.
 #[inline]
 pub fn degraded_active() -> bool {
     degrade_level() == DEGRADE_LEVEL_CONTAINED
 }
+
+// ──────────────────────────────────────────────────────────────────────────
+// Cap<T> — typed handle
+// ──────────────────────────────────────────────────────────────────────────
 
 /// A typed capability handle, the kernel's form: `Copy`, a key into a
 /// table, never closed by a drop. Ring 3's is `azos_abi::cap::Cap`; both are
@@ -87,6 +159,8 @@ pub struct Cap<T: CapTarget> {
     _phantom: PhantomData<fn() -> T>,
 }
 
+// Manual `Clone` / `Copy` so we can stay generic over `T` without
+// requiring `T: Clone`.
 impl<T: CapTarget> Clone for Cap<T> {
     #[inline]
     fn clone(&self) -> Self {
@@ -104,25 +178,27 @@ impl<T: CapTarget> PartialEq for Cap<T> {
 impl<T: CapTarget> Eq for Cap<T> {}
 
 impl<T: CapTarget> Cap<T> {
-    /// The null capability.
+    /// The null typed cap.
     pub const NULL: Self = Self {
         raw: CAP_NULL,
         _phantom: PhantomData,
     };
 
-    /// From a wire handle. Kind is checked on dereference, not here.
+    /// Construct from a wire-format `CapHandle`. Does **not** verify the
+    /// kind matches `T`; that check happens on dereference via
+    /// `cap_table::get`.
     #[inline]
     pub const fn from_raw(raw: CapHandle) -> Self {
         Self { raw, _phantom: PhantomData }
     }
 
-    /// The wire handle.
+    /// Get the underlying wire-format handle.
     #[inline]
     pub const fn raw(self) -> CapHandle {
         self.raw
     }
 
-    /// `true` for the null capability.
+    /// Returns `true` iff this is the null cap.
     #[inline]
     pub const fn is_null(self) -> bool {
         self.raw.is_null()
@@ -135,40 +211,84 @@ impl<T: CapTarget> core::fmt::Debug for Cap<T> {
     }
 }
 
-/// Mint a `Cap<Console>` for `tid`, `READ|WRITE`. Resource `0`: one console.
+// ──────────────────────────────────────────────────────────────────────────
+// Trace minter
+// ──────────────────────────────────────────────────────────────────────────
+//
+// One authority per irreversible effect. Each of
+// these is the one-function-over-`cap_store::grant` shape every typed kind uses
+// (compare `motor_cap::motor_grant_cap`). Single-resource, not pair-wide: there is
+// one tracer, one time warrant and one AI-inference-session slot to name, so
+// each mints and checks at `resource = 0`.
+
+/// Mint a `Cap<Console>` for `tid` (D6), `READ|WRITE`. Resource `0`: one
+/// console per kernel.
 pub fn console_grant_cap(tid: u32) -> Option<Cap<targets::Console>> {
     crate::cap_store::grant::<targets::Console>(tid, CapPerms::RW, 0)
 }
 
-/// Mint a `Cap<Trace>` for `tid`. Resource `0`: one tracer.
+/// Mint a `Cap<Trace>` for `tid`. `resource` is always `0`: one
+/// tracer per kernel.
 pub fn trace_grant_cap(tid: u32, perms: CapPerms) -> Option<Cap<targets::Trace>> {
     crate::cap_store::grant::<targets::Trace>(tid, perms, 0)
 }
 
-/// Upper bound on cap-table slots per task. The signed topology (`SCHED.TOML`)
-/// sets the per-partition size; this ceiling is imported from `azos_limits`.
+// ──────────────────────────────────────────────────────────────────────────
+// Per-task cap table — kernel-internal
+// ──────────────────────────────────────────────────────────────────────────
+
+/// Maximum cap-table slots per task. The signed topology (`SCHED.TOML`) sets this
+/// per partition; the build-time constant is the *upper bound*.
+///
+/// **Imported, not restated.** This was `= 256`, hardcoded,
+/// while `config/limits/Kconfig.limits` declared the same name with per-profile values
+/// (32 embedded / 256 edge / 512 fleet) and generated it into
+/// `azos_limits`. So building any profile other than edge left the cap
+/// table the wrong size — the point of Kconfig-driven limits, silently defeated — and,
+/// worse, the assert below could never fire on it: it compared against this
+/// local copy rather than the configured value. `crates/core/topology/src/types.rs`
+/// was already importing its neighbours `MAX_TASKS`/`MAX_CAPS_TOTAL` this way.
 pub use azos_limits::MAX_CAPS_PER_TASK;
 
-/// `azos_abi` cannot import this (it is dependency-free) and carries a
-/// mirror whose own assert would still hold if this number grew. Past 256,
-/// `pack()` truncates slot indices and two capabilities share a handle.
+/// The slot field in a packed [`CapHandle`] must be able to address every one
+/// of those slots.
+///
+/// `crates/core/abi` is dependency-free by design, so it cannot import this
+/// constant and carries a mirror of it instead. That mirror's own assert binds
+/// only itself — it would still hold if THIS number grew — so the pair is
+/// closed from this side. Without it the failure is silent and ugly: raising
+/// `MAX_CAPS_PER_TASK` past 256 would make `pack()` truncate slot indices, and
+/// two different capabilities would answer to the same handle.
+///
+/// Written the day four independent tables of syscall numbers were collapsed
+/// into one. A constant restated in a second crate is the same shape, and the
+/// answer when the import is genuinely impossible is an assertion, not a
+/// comment asking the next reader to remember.
 const _: () = assert!(
     (1usize << azos_abi::cap::CapHandle::SLOT_BITS) >= MAX_CAPS_PER_TASK,
     "MAX_CAPS_PER_TASK outgrew the slot field in CapHandle — widen SLOT_BITS \
      (there are reserved bits next to it) or lower this constant"
 );
 
-/// One slot. `kind` of [`CapType::NULL`] is free. Generation survives
-/// revoke and restarts only when the slot was never granted, so a stale
-/// handle cannot name a fresh grant of the same slot.
+/// One slot in a per-task cap table.
+///
+/// **Occupancy** is tracked by `kind`: `CapType::NULL` means the slot
+/// is free for reuse. **Generation** is a monotonic per-slot counter
+/// that survives revoke; it is *only* reset when the slot has never
+/// been granted. This separation is what makes a stale cap impossible
+/// to confuse with a freshly granted cap on the same slot.
 #[derive(Clone, Copy)]
 pub struct CapSlot {
-    /// Kind. [`CapType::NULL`] is empty.
+    /// Kind of the resource this slot points to. `CapType::NULL` ⇒ slot
+    /// is empty.
     pub ty: CapType,
-    /// Permissions granted.
+    /// Permissions granted on this slot.
     pub perms: CapPerms,
-    /// Non-zero on a granted slot. Survives revoke; restarts only through
-    /// [`CapTable::unpark`] (see the module doc).
+    /// Monotonic generation counter, always non-zero on a granted slot.
+    /// Survives revoke so that a re-grant gets a fresh generation and the
+    /// previous holder's `Cap` is detectably stale.
+    ///
+    /// Restarts only through [`CapTable::unpark`]: see the module doc.
     pub generation: u16,
     /// Resource-specific value; the resource subsystem owns interpreting it.
     /// For the kinds [`objref::is_packed_kind`] names (Port, Shm,
@@ -186,7 +306,7 @@ impl CapSlot {
         resource: 0,
     };
 
-    /// `true` when the slot holds a grant.
+    /// Returns `true` iff the slot currently holds a granted cap.
     #[inline]
     pub const fn is_occupied(&self) -> bool {
         self.ty.raw() != CapType::NULL.raw()
@@ -230,15 +350,17 @@ impl CapSlotCell {
         self.0.load(core::sync::atomic::Ordering::Relaxed)
     }
 
-    // Fields of a word, without decoding the kind (a scan's hot loop).
+    // The fields of a word, without decoding the kind (a scan's hot loop).
     #[inline(always)]
     const fn w_occupied(w: u64) -> bool {
         slot_word::occupied(w)
     }
+    // REQ-003
     #[inline(always)]
     const fn w_ty_is(w: u64, k: CapType) -> bool {
         slot_word::ty_is(w, k)
     }
+    // REQ-004
     #[inline(always)]
     const fn w_perms(w: u64) -> CapPerms {
         slot_word::perms(w)
@@ -307,21 +429,31 @@ impl CapSlotCell {
     }
 }
 
-// Second word of a slot. The slot is 128 bits: the hot word (kind 8 |
-// permissions 8 | generation 16 | resource 32) and this extension. A v1 path
-// reads only the hot word; the badge on a v2 call loads the extension.
+// ── The second word of a slot (owner Q9) ───────────────────────
 //
-//   ext  0..32  badge (0: unbadged)
-//   ext 32..48  device generation (`azos_common::devgen`); 0 if none
-//   ext 48..56  eight more permission bits, reserved (0)
-//   ext 56..64  unused (0)
+// A slot is 128 bits, CHERI-representable: the hot word above (kind 8 |
+// permissions 8 | generation 16 | resource 32, unchanged) and this extension
+// word. The hot word is the only one a v1 path reads; the extension word is
+// read only by the paths that need what it holds (the badge on a v2 call),
+// so the v1 fast call loads exactly what it loaded before.
 //
-// Parent and expiry live in the warrant: a parent is a slot of any domain,
-// which 16 bits of a table-local index cannot name. The hot word's rights
-// byte has no spare bit, so further rights are this byte.
+//   ext bits  0..32  badge: the per-client identity a server sees on a call
+//                     through this capability (0: unbadged)
+//   ext bits 32..48  device generation (`azos_common::devgen`): the generation of
+//                    the device the badge names when the kernel granted it; 0 for
+//                    a capability to no device that has one
+//   ext bits 48..56  rights width: eight more permission bits, reserved (0)
+//   ext bits 56..64  unused (0)
 //
-// `CAP_SLOT_EXT` off: the array is empty, every slot reads as `CapExt::NONE`,
-// and minting a badge is refused.
+// The parent link and the expiry are the slot's WARRANT (`Warrant`), a third
+// record beside these two words: a parent is a slot of any domain, which 16
+// bits of a table-local index could not name.
+//
+// The rights byte of the hot word has no spare bit: "rights width" is the
+// byte here, read together with it once a right needs it.
+//
+// Kconfig CAP_SLOT_EXT: off, the extension array has no element, every slot
+// reads as `CapExt::NONE` and minting a badged capability is refused.
 
 /// Kconfig `CAP_SLOT_EXT`: slots carry the extension word.
 pub const SLOT_EXT: bool = azos_limits::CAP_SLOT_EXT;
@@ -368,43 +500,69 @@ impl CapExt {
 }
 
 const _: () = assert!(CapExt::NONE.encode() == 0, "a fresh extension word must encode as 0");
-/// Two words: the slot is the 128 bits of a CHERI capability.
+/// Two words: the slot fits the 128 bits of a CHERI capability (Q9).
 const _: () = assert!(
     core::mem::size_of::<CapSlotCell>() + core::mem::size_of::<u64>() == 16,
     "a capability slot is 128 bits"
 );
 
-// Every slot records its parent (domain key, slot, generation), its depth, and
-// an optional monotonic expiry. A boot grant, a kernel object, or a fork copy
-// is a root (parent 0).
+// ── The warrant of a slot ────────────────────────────
 //
-// The parent is checked, not trusted: alive iff the domain still owns the
-// table and the slot still holds that generation. A generation restarts only
-// after a sweep clears every reference ([`CapTable::unpark`]), and a domain
-// key does not repeat within 65,535 reuses (`azos_sched::domain`), so a
-// revoked, wiped, or reused slot stays dead. A REVOKED slot's descendants are
-// revoked by the sweep; a DELETED slot's hang under its parent.
+// Every capability slot records where it came from: its PARENT, the slot of
+// any domain it was derived from (a dup transfer, a badged mint), by domain
+// key, slot and generation; its DEPTH below the root it descends from; an
+// optional EXPIRY (a monotonic deadline). A slot minted from nothing (a boot
+// grant, a kernel object's capability, a fork copy) is a root: parent 0.
 //
-// Rights and expiry only narrow ([`derive_warrant`]). A quota only adds, so a
-// copy is never given more. While a revocation is in flight a resolve walks
-// the chain and refuses a slot whose ancestor is gone.
+// The parent is a reference, not a pointer, and it is checked, not trusted:
+// a parent is alive iff its domain still owns its table and the slot still
+// holds the generation the reference names. A slot's generation restarts only
+// after a sweep has cleared every reference to it ([`CapTable::unpark`]), and a
+// domain key's does not repeat within 65,535 reuses (`azos_sched::domain`), so
+// a reference to a revoked, wiped or reused slot is dead for good, and a
+// descendant of a REVOKED one is revoked by the sweep (`cap_store`); a slot
+// that was DELETED (closed, or wiped by an exit) keeps its descendants, hung
+// under its own parent (below, "Delete is not revoke").
 //
-// Three words beside the 128-bit slot:
+// Rights only narrow down a chain ([`derive_warrant`]); so does an expiry
+// (the earlier of the parent's and the one asked); a quota is a CAVEAT
+// ([`caveat::QUOTA`]) and only ever adds one, so a copy is never given more.
+//
+// A use does not wait for the sweep: while a revocation is in flight
+// (`revocation_in_flight`) a resolve walks the chain of the slot it trusts and
+// refuses it, `Revoked`, when an ancestor is gone (`CapTable::chain_alive`).
+//
+// Three words a slot, in a parallel array of the table (the 128-bit slot
+// itself is full):
 //   parent  domain key 32 | slot 16 | generation 16   (0: a root)
-//   expiry  monotonic ns (0: never)
+//   expiry  nanoseconds on the monotonic clock (0: never)
 //   meta    caveat block 48..56 | depth 56..60 |
 //           "may have children" 61 | weak 62 | stamped 63
 //
-// Caveats: up to [`CAVEATS_MAX`] `{kind, arg}`. A derive or move copies the
-// list and may only append. They live in a per-table pool; the meta word
-// names the block. A deadline or a caveat sets the hot word's gate flag, so
-// the answer never comes from the cache.
+// CAVEATS (macaroon-style attenuation, `Caveats`): up to [`CAVEATS_MAX`]
+// conditions `{kind, arg}` ride the warrant. A derive or a move COPIES the
+// source's list and may only APPEND to it, so a copy is never more than its
+// source; every caveat must hold for a use (a second expiry is a minimum, a
+// second op mask an intersection). The words live in a small per-table pool of
+// blocks, not in a fourth array of the slot table (a block is 48 B and a slot
+// that carries no caveat owns none): the warrant's meta word names its block.
+// A slot whose warrant carries a deadline OR a caveat has the hot word's
+// gate flag ([`CapSlotCell::EXPIRES`]) set, the same single test a deadline
+// has always cost, and answers from the full resolve only.
 //
-// Weak masks rights to `READ|MAP` for the slot and every derive. Nothing in a
-// [`DeriveSpec`] clears it. A `shadow = true` row marks the whole table
-// ([`CapTable::mark_weak`]); a use the mask refuses is `Rule::ShadowRefusal`.
-// "May have children" only says a sweep is worth running. Words are written
-// under the table lock, before the hot word that publishes the grant.
+// WEAK (`Warrant::flags`): a weak warrant, and every
+// warrant derived from it, resolves with its rights masked to READ. A derive
+// and a move carry the bit; nothing in a [`DeriveSpec`] can clear it, so a
+// weak chain is read-only for good. The hot word mirrors it (bit 13) so the
+// mask is one flag test in the word `get` already loaded. A task admitted
+// from a topology row with `shadow = true` has a table marked weak
+// ([`CapTable::mark_weak`]): every slot granted into it is weak, and each use
+// the mask refuses is recorded as `Rule::ShadowRefusal`.
+//
+// "May have children" is a hint set when a slot is derived from and cleared
+// with the slot: it tells a clear that a sweep is worth running, nothing
+// more. Every word is written under the table lock, before the hot word that
+// publishes the grant.
 
 /// Kconfig `WARRANT_DEPTH_MAX`: the longest derivation chain below a root.
 pub const WARRANT_DEPTH_MAX: usize = azos_limits::WARRANT_DEPTH_MAX as usize;
@@ -421,23 +579,30 @@ const _: () = assert!(WARRANT_DEPTH_MAX >= 1 && WARRANT_DEPTH_MAX <= 15, "the de
 pub mod caveat {
     /// `arg`: a monotonic deadline in nanoseconds; a use at or after it is `Revoked`.
     pub const EXPIRY: u8 = 1;
-    /// `arg`: uses left, or (window bit) effects left in the current window
-    /// ([`super::quota`]). A passing use takes one, atomically; at 0 the use
-    /// is `Revoked` with `Rule::CapQuota`. A `Safe` stop and an `#[idempotent]`
-    /// op take none. A copy starts with what the source has left and counts
-    /// on its own.
+    /// `arg`: what is left, in the unit [`super::quota`] describes: uses (a
+    /// count) or, with the window bit, the effects an actuator may still
+    /// cause in the current window. Every use that passes the other caveats
+    /// takes one, atomically, at the gate; at 0 the use is refused (`Revoked`)
+    /// with a `Rule::CapQuota` record that names the caveat. A stop (a `Safe`
+    /// effect) and an op the IDL declares `#[idempotent]` take none and are
+    /// never refused by it. A copy starts with what its source has left and
+    /// counts on its own.
     pub const QUOTA: u8 = 2;
     /// `arg`: the node the capability is valid on. Reserved.
     pub const NODE: u8 = 3;
-    /// `arg`: op-class mask (`azos_abi::invoke::op_class`, bit n = class n).
-    /// A resolve that names no op ([`super::CapTable::get`]) refuses it: only
-    /// [`super::CapTable::get_op`] discharges it.
+    /// `arg`: a mask of the op classes (`azos_abi::invoke::op_class`, bit n =
+    /// class n) the capability may be invoked with. A resolve that names no op
+    /// ([`super::CapTable::get`]) refuses it, with a receipt: only
+    /// [`super::CapTable::get_op`] can discharge it.
     ///
-    /// On a kernel-hosted endpoint the bits are the IDL ops (bit n = op n,
-    /// from 1). The op is decoded after resolve, so
-    /// [`super::CapTable::get_hosted_uncontained`] passes the mask and the
-    /// call is held to it before the interface runs. An op past bit 63 is
-    /// refused. A task-hosted endpoint that carries one still resolves nothing.
+    /// **On an endpoint the kernel hosts** the bits are the IDL ops of the
+    /// interface instead (bit n = the op numbered n, counted from 1): a call
+    /// is a request whose op is decoded after the capability resolves, so the
+    /// resolve ([`super::CapTable::get_hosted_uncontained`]) passes the mask
+    /// and the call is held to it before the interface runs
+    /// (`azos_syscall::khost::admit`). An op past bit 63 is refused. A
+    /// capability to a task-hosted endpoint that carries one still resolves
+    /// nothing.
     pub const OP_MASK: u8 = 4;
     /// `arg`: a receipt the device must have left ([`receipt`]): a use is
     /// valid while the recorder's newest receipt of that kind on that device
@@ -446,15 +611,20 @@ pub mod caveat {
     /// `Rule::ReceiptCaveat` naming the receipt that is missing. Presence is
     /// unaffected.
     pub const RECEIPT: u8 = 5;
-    /// `arg`: provenance label bits (`azos_abi::ipc_msg::LABEL_*`) the holder
-    /// may take off one message, once. The presenting call spends it
-    /// ([`super::CapTable::take_declassify`] stores 0 and records
-    /// `Rule::Declassify`); the capability is then `Revoked`. A copy is refused
-    /// ([`super::derive_warrant`]): it is spent by whoever holds it. A derive
-    /// cannot add one ([`super::narrow_warrant`]): this caveat grants, so only
-    /// [`super::CapTable::mint_badged_issued`] makes it, for a user principal
-    /// (`ENDPOINT_DERIVE`), and the copy travels by MOVE. Several in a chain
-    /// allow the bits they all name.
+    /// `arg`: the provenance label bits (`azos_abi::ipc_msg::LABEL_*`) the
+    /// holder may take off ONE message, once: a human's warrant to let data
+    /// that passed through an agent act with a lower label. The call that
+    /// presents the capability spends it ([`super::CapTable::take_declassify`]
+    /// sets `arg` to 0, atomically, and records `Rule::Declassify`); from
+    /// then on the capability is `Revoked`, like an exhausted quota. A copy
+    /// of a capability that carries one is refused
+    /// ([`super::derive_warrant`]): a warrant is spent by whoever holds it,
+    /// never duplicated. Nor can a derive add one
+    /// ([`super::narrow_warrant`]): every other caveat only restricts, this
+    /// one grants, so only [`super::CapTable::mint_badged_issued`] makes it,
+    /// for a task whose principal is a user (`ENDPOINT_DERIVE`); the copy
+    /// then travels by MOVE.
+    /// Several in a chain allow the bits they all name.
     pub const DECLASSIFY: u8 = 6;
     /// Reserved, no evaluator yet: resolves nothing (fail closed), as `NODE`.
     pub const CONFIRM: u8 = 7;
@@ -805,14 +975,20 @@ impl DeriveSpec {
     pub const SAME: Self = DeriveSpec { rights: None, expiry_ns: 0, caveats: Caveats::NONE };
 }
 
-/// Rights and warrant of a copy of the slot `src_ref` names.
+// REQ-016
+/// The rights and warrant of a copy of the slot `src_ref` names, which holds
+/// `src_perms` under `src`.
 ///
-/// Attenuation only. A bit the source lacks is `MissingPerms`, not masked.
-/// The deadline is the earlier of the two. Caveats are the source's followed
-/// by the ones asked (`MissingPerms` for an unknown kind, `NoSpace` past
-/// [`CAVEATS_MAX`]). A chain already [`WARRANT_DEPTH_MAX`] deep is `NoSpace`.
-/// A source carrying [`caveat::DECLASSIFY`], or a request that names one, is
-/// `MissingPerms`.
+/// **Attenuation only.** The copy's rights are the source's or a subset (a
+/// request for a bit the source lacks is `MissingPerms`, not masked: a caller
+/// asking for authority it cannot give is a bug, and masking it would hide the
+/// bug behind a working call); its deadline is the earlier of the source's and
+/// the one asked; its caveats are the
+/// source's followed by the ones asked (`MissingPerms` for a kind unknown to
+/// the kernel, `NoSpace` past [`CAVEATS_MAX`]). A chain already
+/// [`WARRANT_DEPTH_MAX`] deep takes no more links (`NoSpace`). A source that
+/// carries a [`caveat::DECLASSIFY`] has no copy, and no request names one
+/// (`MissingPerms`).
 pub fn derive_warrant(
     src_ref: u64,
     src_perms: CapPerms,
@@ -1260,17 +1436,28 @@ pub(crate) mod between_loads {
     }
 }
 
-// Delete frees one slot. Children are re-parented to its parent (a root's
-// become roots) and keep their own warrants. Only [`CapTable::revoke`] frees
-// a subtree.
+// ── Delete is not revoke ─────────────────────────────
 //
-// A slot knows only its parent, so children are found by `cap_store::sweep`
-// after the lock drops. A re-parent row `(freed ref, new parent)` stands
-// until a pass finds no child naming it; while it does, the freed ref is
-// still an ancestor (`warrant_step`), so a deleted link is not a revoked one.
-// The row is pushed under the table lock (a leaf) and removed by the sweep.
-// A full table falls back to revoke (fail closed, [`REVOKE_FORWARD_FULL`]):
-// a delete cannot be refused, the exit wipe has no one to answer.
+// Deleting a capability (a close, an exit, a spawn's undo) frees its own slot
+// and nothing else: what was derived from it stays alive and keeps what it
+// maps. The children of the freed slot are RE-PARENTED to the freed slot's own
+// parent (a root's children become roots), keeping their rights, deadline,
+// quota and caveats, which live in their own warrants. Only an explicit revoke
+// ([`CapTable::revoke`], `SYS_CAP_REVOKE`) frees a subtree.
+//
+// A slot only knows its parent, so its children are found by scanning, after
+// the table's lock is released (`cap_store::sweep`). The freed slot's identity
+// and its own parent are therefore kept in a re-parent ROW until a pass of the
+// sweep that found no child left naming it: `(freed ref, new parent)`. While a
+// row stands, the freed ref still counts as an ancestor (`cap_store::warrant_step`
+// follows it), so neither the lazy chain walk nor the sweep's dead-parent test
+// mistakes a deleted link for a revoked one. A row is pushed under the freed
+// slot's table lock (a leaf lock: nothing is taken under it) and removed by
+// the sweep; the table is bounded, and a delete that finds it full falls back
+// to the revoke (fails closed: the children go, never survive unchecked) and
+// writes a `Rule::CapRevoke` record naming the slot ([`REVOKE_FORWARD_FULL`]).
+// A delete cannot be refused instead: the exit wipe, an exec's drop and a
+// kernel undo have no one to answer.
 
 /// Rows of the re-parent table: one table wipe at an exit pushes a row per slot
 /// that has children, and the sweep that follows empties them.
@@ -1312,15 +1499,21 @@ static FORWARDS: Forwards = Forwards {
     pushed: core::sync::atomic::AtomicU64::new(0),
 };
 
-// Order, so no observer sees a freed slot without its row, and no sweep
-// retires a row for a slot it saw alive:
-//   1. `forward_push`: the row is PENDING while the slot is still alive (a
-//      lookup is only made for a dead slot; a sweep never retires PENDING);
+// The order a delete keeps, so that no observer sees a freed slot without its
+// row, and no sweep retires a row for a slot it saw alive:
+//   1. `forward_push`: the row is in the table, PENDING, while the slot is
+//      still alive (a lookup is only made for a slot found dead, so nobody
+//      reads it yet; a sweep never retires a pending row);
 //   2. the slot word is cleared;
-//   3. `forward_commit`: the row takes its sequence and the sweep is owed.
-//      `seq <= mark` therefore names a slot dead before that sweep began.
-// Pushing after the clear, or numbering at the push, frees the child. The
-// lookup takes the table lock whatever the hint says.
+//   3. `forward_commit`: the row takes its sequence number and the sweep is
+//      owed. Every row with `seq <= mark` of a sweep therefore names a slot
+//      that was dead before that sweep began, and every pass of it sees so.
+// Two harts are needed to break the order, so no single-threaded test can; by
+// hand: push the row after the slot is cleared (a sweep on another hart finds
+// the child's parent dead and no row, and frees it), or give the row its
+// sequence number at the push (a sweep that saw the slot alive retires the
+// row, and the next one frees the child). The lookup takes the table's lock
+// whatever the hint says, for the same reason.
 
 /// The children of the slot `from`, about to be deleted, will hang under `to`:
 /// a pending row. `false` (nothing recorded) when the table is full.
@@ -1479,19 +1672,29 @@ const _: () = {
     }
 };
 
-/// Send capabilities to endpoints (Kconfig `IPC_PORT_NOTICES`): the count
-/// behind an endpoint's no-senders notice.
+/// Send capabilities to endpoints, counted where the slots change (Kconfig
+/// `IPC_PORT_NOTICES`): the count behind an endpoint's
+/// no-senders notice.
 ///
-/// A send capability is a `Cap<Endpoint>` with `WRITE` and without `READ`.
-/// `READ` is the right to serve, so the server's own `RW` is not counted:
-/// otherwise the creator (`RW | DELEGATE`) and a topology server would hold
-/// a sender for as long as they live and the count could never reach zero.
-/// The property is the slot's, so the count needs no holder lookup.
+/// A **send capability** is a `Cap<Endpoint>` with `WRITE` and without
+/// `READ`. `READ` is the right to serve (accept), so the server's own `RW`
+/// capability is its receive right and is not counted: otherwise the
+/// creator of every endpoint (`endpoint_create_cap` mints `RW | DELEGATE`) and a
+/// topology server (`RW`, "a server that may also call itself") would hold
+/// a sender for as long as it lives and the count could never reach zero.
+/// The property is the slot's own, so the count needs no holder lookup and
+/// survives a change of serving task.
 ///
-/// Every slot write goes through `grant_raw`, `install_at`, `clear_at` and
-/// `clear_all`. The delta hook runs under the table lock and only adjusts an
-/// atomic; posting takes the port pool, so it runs from [`flush`] after the
-/// lock drops.
+/// Every write of a slot goes through [`CapTable`]'s few store and clear
+/// points (`grant_raw`, `install_at`, `clear_at`, `clear_all`), so the count
+/// is exact through every caller: `cap_store`'s grant, revoke, move and exit
+/// wipe, the fork copy (`azos_syscall::foreign_fork`'s `install_at` / `grant_raw` /
+/// `clear_slot`), and an exec's `delete_where`. Each change calls the delta
+/// hook (`endpoint::sender_delta`) with the slot's resource, under the
+/// table's lock; the hook only adjusts an atomic count and, on a fall to
+/// zero, marks the endpoint for a notice. Posting the notice takes the port
+/// pool and wakes a waiter, so it runs later, from [`flush`], which
+/// `cap_store` calls after it releases the table lock.
 pub mod senders {
     use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -2061,12 +2264,23 @@ impl CapTable {
         self.grant_raw(T::TYPE, perms, resource).map(Cap::from_raw)
     }
 
-    /// Kind-erased [`grant`](Self::grant). One allocation path, so the
-    /// generation invariant (never 0, bumped on reuse) cannot drift.
+    /// Kind-erased `grant`.
     ///
-    /// Refuses [`CapType::NULL`]: occupancy is `kind != Null`, so a Null slot
-    /// would read as free after `bump_generation` had moved on. `T::TYPE` is
-    /// never Null.
+    /// **WHY kind-erased.** This used to also serve the ring-3 delegation
+    /// path (`SYS_CAP_GRANT`, removed — boot-only caps,
+    /// capability IPC), which read a runtime `CapKind` out of a grantor's slot and
+    /// had no `T` to be generic over. That caller is gone, but `grant<T>`
+    /// above still shares this allocation path on purpose: the generation
+    /// invariant (never 0, always bumped on reuse) is what makes a stale
+    /// handle detectable, and two copies of that arithmetic is how it
+    /// silently drifts.
+    ///
+    /// Refuses `CapType::NULL`: occupancy is encoded *as* `kind != Null`
+    /// ([`CapSlot::is_occupied`]), so writing a Null-kind slot would produce
+    /// an entry that reads as free while `bump_generation` has already moved
+    /// on — a torn slot. `T::TYPE` is never `Null`, so this can only fire on
+    /// a caller passing runtime kind bits directly, which today is only the
+    /// test in this module exercising the refusal itself.
     pub fn grant_raw(
         &self,
         kind: CapType,
@@ -2126,18 +2340,55 @@ impl CapTable {
         Some(CapHandle::pack(kind, next_gen, slot))
     }
 
-    /// The handle of a capability this table already holds. Mints nothing.
-    /// `None` when the table does not hold it. Canary: a lookup that returns a
-    /// handle for a capability the table was never granted is a mint.
+    /// Find the handle for a capability this table already holds.
     ///
-    /// Not filtered by permissions or degraded mode. `get` enforces both at
-    /// use; refusing to name a capability would tell a task its authority was
-    /// revoked when it was only suspended. Two slots may share a kind and
-    /// resource (`grant_raw` does not dedupe); the lowest index wins.
+    /// # Why this exists: 21 typed syscalls had no possible caller
     ///
-    /// For a packed kind, `resource` is the pool index. The generation is the
-    /// kernel's. A freed or reused object is still returned; resolve answers
-    /// `Stale`.
+    /// A capability minted at boot lands in the task's `CapTable` and the task
+    /// has no way to learn the handle. `SYS_CAP_GRANT` was removed (owner
+    /// decision, boot-only caps) and nothing replaced it with a
+    /// *read* path, so of the thirty typed syscalls (528-557) only three
+    /// return a handle they mint (`PORT_CREATE`, `SHM_CREATE`,
+    /// `IORING_CREATE`) and six more are reachable through those. The other
+    /// **twenty-one — every hardware family plus Port — had never been
+    /// callable from ring 3**, with a green gate over all of them. That is the
+    /// same class as a field promising a protection nothing applies, inverted:
+    /// a protection applied that nothing can use.
+    ///
+    /// # This is a lookup, NOT a grant
+    ///
+    /// The distinction is the whole reason this is compatible with removing
+    /// `SYS_CAP_GRANT`. It mints nothing, delegates nothing, and creates no
+    /// authority: it answers "which handle names the GPIO(5) I already hold?"
+    /// and, for a capability the table does not hold, `None`.
+    ///
+    /// **The security property, and the canary for it: a lookup that returns a
+    /// handle for a capability you do not hold IS a mint.** Test it by asking
+    /// for a resource index the table was never granted.
+    ///
+    /// # Deliberately NOT filtered by permissions or by degraded mode
+    ///
+    /// It returns whatever the holder holds, and `get` is what enforces the
+    /// perms at use. Containment likewise belongs at
+    /// use, not here: `get` returns `Contained` for a write while degraded
+    /// mode is armed, and refusing to even name the capability would tell a
+    /// task its authority was revoked when it was only suspended.
+    ///
+    /// # First match wins
+    ///
+    /// Nothing stops a table holding two slots with the same kind and
+    /// resource — `grant_raw` does not dedupe. The lowest slot index is
+    /// returned. Both name the same object, so the choice is arbitrary rather
+    /// than wrong, but it is stated because the answer must not look unique
+    /// when it is not.
+    ///
+    /// # Packed kinds: the query is the pool index
+    ///
+    /// For a kind [`objref::is_packed_kind`] names, `resource` is compared with
+    /// the index half of the stored value. Ring 3 and the untyped releases know
+    /// an object by its index; the generation is the kernel's. A handle whose
+    /// object has since been freed or reused is still returned, and resolution
+    /// answers `Stale` for it: the lookup mints nothing and decides nothing.
     pub fn lookup(&self, kind: CapType, resource: u32) -> Option<CapHandle> {
         if kind == CapType::NULL {
             // Occupancy is encoded AS `kind != Null`, so a Null query would
@@ -2219,13 +2470,17 @@ impl CapTable {
         })
     }
 
-    /// Resolve `cap`: kind, generation, permissions, then containment.
-    /// Returns the resource, or an error.
+    /// Look up a typed cap and verify kind + generation + permissions, then
+    /// apply degraded-mode containment.
     ///
-    /// A warrant with an [`caveat::OP_MASK`] is `MissingPerms`: no op is named,
-    /// so the mask cannot be discharged. The refusal is `Rule::CapDenial`
-    /// (`Refuse`, per table at powers of two). [`get_op`](Self::get_op) is the
-    /// resolve that names an op.
+    /// Returns the resource ID if the cap is valid; otherwise an error.
+    ///
+    /// **A use that names no op.** A capability whose warrant carries an
+    /// [`caveat::OP_MASK`] is refused (`MissingPerms`): nothing says which op
+    /// is being performed, so the mask cannot be discharged. The refusal
+    /// leaves a receipt (`Rule::CapDenial`, a `Refuse`, per table at powers of
+    /// two) that names the call site as one that does not carry its op.
+    /// [`get_op`](Self::get_op) is the resolve for a use that does.
     #[wcet(20_us)]
     pub fn get<T: CapTarget>(
         &self,
@@ -2240,13 +2495,25 @@ impl CapTable {
         self.resolve(cap, need, Probe::Use(None), true)
     }
 
-    /// [`get`](Self::get) without containment, checks in the same order.
+    /// [`get`](Self::get) without its containment step: the same forgery,
+    /// kind and permission checks in the same order, and nothing else.
     ///
-    /// For a release (`io_ring_destroy_cap`; `port_destroy_cap` goes through
-    /// [`get_op_uncontained`](Self::get_op_uncontained)) and a wheel command
-    /// (`motor_speed_cap_id`, whose halt rule is the motor layer's). Destroy
-    /// stays live the way a socket close does, and still needs `WRITE`. Every
-    /// other `WRITE` goes through `get` or `get_op`.
+    /// **Who may call it.** Operations containment is not meant to stop, by
+    /// design:
+    ///
+    /// * releasing an object the caller holds — `io_ring_destroy_cap`, and
+    ///   `port_destroy_cap`, which names its op and so resolves through
+    ///   [`get_op_uncontained`](Self::get_op_uncontained). Destroying stays
+    ///   live the way closing a socket does, and still needs `WRITE`;
+    /// * commanding a wheel — `motor_speed_cap_id`. The motor layer applies
+    ///   the halt rule itself (`motor_set_reporting`: brake and coast
+    ///   admitted, a direction change refused), so a stop is not refused one
+    ///   level up while a drive is refused at the same place for both families.
+    ///
+    /// Every other `WRITE` resolves through `get` or `get_op`.
+    ///
+    /// `get` is this function plus containment, so the two cannot drift, and
+    /// the Kani forgery proofs on `get` exercise every check here.
     #[inline]
     pub fn get_uncontained<T: CapTarget>(
         &self,
@@ -2256,10 +2523,19 @@ impl CapTable {
         self.resolve(cap, need, Probe::Use(None), false)
     }
 
-    /// [`get`](Self::get) for a use that names its op (`SYS_INVOKE`, or a
-    /// numbered syscall's class-only op). Every caveat is discharged, including
-    /// an [`caveat::OP_MASK`] against `op`'s class. A release is class `CTL`,
-    /// so a mask without it keeps the handle until the task exits.
+    /// [`get`](Self::get) for a use that names the op it performs (the
+    /// `SYS_INVOKE` op word, or for a numbered syscall the class-only op of
+    /// its class): the caveats of the slot's warrant are all discharged, an
+    /// [`caveat::OP_MASK`] against `op`'s class included. `get` cannot answer
+    /// for an op, so it refuses a capability that carries an op mask (and
+    /// leaves a receipt, see [`get`](Self::get)).
+    ///
+    /// **Who calls it.** Every resolve of the syscall layer
+    /// (`azos_syscall`): the typed handlers pass the op they are, the numbered
+    /// syscalls the class-only op (`azos_syscall::invoke::class_op`) of the
+    /// class they belong to. Releasing a handle is the `CTL` class ("makes or
+    /// ends an object"), so a mask without it keeps the handle until the task
+    /// exits.
     #[inline]
     pub fn get_op<T: CapTarget>(&self, cap: Cap<T>, need: CapPerms, op: u16) -> Result<u32, CapError> {
         self.resolve(cap, need, Probe::Use(Some(op)), true)
@@ -2343,8 +2619,10 @@ impl CapTable {
         wr.caveats.as_slice().iter().filter(|c| c.kind == caveat::OP_MASK).fold(u64::MAX, |m, c| m & c.arg)
     }
 
-    /// The checks of [`get_uncontained`](Self::get_uncontained), for `probe`.
-    /// `contain` adds the degraded-mode denial of a `WRITE`.
+    // REQ-002 REQ-003 REQ-004 REQ-017
+    /// The checks of [`get_uncontained`](Self::get_uncontained), for the use
+    /// `probe` describes; `contain` adds the degraded-mode denial of a
+    /// `WRITE` (the step `get` has over `get_uncontained`).
     #[inline(always)]
     fn resolve<T: CapTarget>(&self, cap: Cap<T>, need: CapPerms, probe: Probe, contain: bool) -> Result<u32, CapError> {
         if cap.is_null() {
@@ -2395,12 +2673,20 @@ impl CapTable {
         Ok(CapSlotCell::w_resource(w))
     }
 
-    /// Is every ancestor of the occupant `w` of slot `i` still alive? Each
-    /// link is a reference [`crate::cap_store::warrant_step`] resolves, `None`
-    /// once that slot was freed, re-granted, or its domain replaced.
+    // REQ-002
+    /// Is every ancestor of the occupant `w` of slot `i` still alive? Walks the
+    /// parent chain: each link is a reference (domain key, slot, generation)
+    /// that [`crate::cap_store::warrant_step`] resolves to the ancestor's own
+    /// parent, `None` once an ancestor's slot was freed, re-granted or its
+    /// domain replaced. A root has no chain.
     ///
-    /// At most [`WARRANT_DEPTH_MAX`] links (a deeper derive is refused). A walk
-    /// that has not reached the root by then is corrupt and fails closed.
+    /// **Bound.** A chain has at most [`WARRANT_DEPTH_MAX`] links below its
+    /// root (a derive past it is refused), so the walk takes at most that many
+    /// steps (8 by default, 4 on embedded), each three loads (the table's
+    /// owner, the ancestor's slot word twice, its parent word) and the
+    /// domain-key lookup. A walk that has not reached the root after the
+    /// bound is a corrupt chain and fails closed. Reads only: the slot is
+    /// freed, and its holder told, by the sweep.
     #[cold]
     #[inline(never)]
     fn chain_alive(&self, i: usize, w: u64) -> bool {
@@ -2973,13 +3259,22 @@ impl CapTable {
         .then_some(CapSlotCell::w_resource(w))
     }
 
-    /// Delete a cap. Derived capabilities stay, hung under its parent. The
-    /// generation is kept, so the next grant of the slot cannot collide with
-    /// a stale handle. An empty slot is a no-op.
+    /// Delete a cap: its slot goes and subsequent dereferences return `Stale`;
+    /// what was derived from it stays, hung under the slot's own parent
+    /// (module doc, "Delete is not revoke"). A close, an exit, an undo.
+    ///
+    /// **Preserves** the slot's generation counter so that a future
+    /// `grant` on the same slot yields a *different* generation —
+    /// without that, a freshly minted cap could collide with a stale
+    /// one on the same slot. Only `kind` / `perms` / `resource` are
+    /// cleared; the next `grant` bumps `generation` further.
+    ///
+    /// Idempotent: deleting an already-empty slot is a no-op.
     pub fn delete<T: CapTarget>(&self, cap: Cap<T>) {
         self.free_typed(cap, Free::Delete);
     }
 
+    // REQ-002
     /// Revoke a cap: [`delete`](Self::delete), and everything derived from it
     /// goes too (in any table, found by `cap_store`'s sweep). The explicit
     /// revoke.
@@ -3003,11 +3298,23 @@ impl CapTable {
         }
     }
 
-    /// `(kind, perms, resource)` for a live handle, else `None`. Kind-erased:
-    /// a MOVE carries whatever kind the sender held, and reads without
-    /// removing so the receiver can be checked before the sender loses it.
-    /// Permissions are as a use resolves them (weak mask on). The granted
-    /// rights, before the mask, are [`peek_stored`](Self::peek_stored).
+    /// Read a slot through a kind-erased handle, without removing it.
+    ///
+    /// Returns `(kind, perms, resource)` for a handle this table currently
+    /// holds, or `None` for one it does not — an unoccupied slot, an
+    /// out-of-range slot index, or a generation that no longer matches, which
+    /// is the stale-handle case [`CapSlot::generation`] exists to catch.
+    ///
+    /// **Kind-erased on purpose.** A capability MOVE
+    /// carries whatever kind the sender held; the mover has no `T` to be
+    /// generic over, exactly as the removed `SYS_CAP_GRANT` had none. It reads
+    /// and does not remove, so a move can check the receiver can take the
+    /// capability **before** the sender loses it.
+    ///
+    /// The permissions are the ones a use resolves with (the weak mask
+    /// applied): this is the authority view, for a check such as `DUP`. What a
+    /// release or a regrant must know, which end of a pipe a slot is, is
+    /// [`peek_stored`](Self::peek_stored).
     #[inline]
     pub fn peek_raw(&self, handle: CapHandle) -> Option<(CapType, CapPerms, u32)> {
         let w = self.peek_word(handle)?;
@@ -3103,14 +3410,22 @@ impl CapTable {
         n
     }
 
-    /// Install at exactly `handle` (slot, generation, kind), with `perms`,
-    /// naming `resource`. A native program keeps raw handles in its own
-    /// memory; a forked child has a copy of that memory, so an inherited
-    /// descriptor is usable only if the child's table answers to the same value.
+    /// Install a capability at exactly `handle`: its slot, its generation,
+    /// and the kind packed in it, with `perms`, naming `resource`.
     ///
-    /// `warrant` is the copied slot's. Refused for a null kind, generation 0,
-    /// a slot outside the table, an occupied slot, or a counter already at
-    /// the handle's generation. A child's table starts at 0.
+    /// **Why a fork needs the exact handle (NATFORK).** A native
+    /// program names a file or pipe by the raw handle, and keeps those names
+    /// in its own memory (libsys's small-fd table). A forked child gets a
+    /// copy-on-write copy of that memory, so a descriptor it inherits is only
+    /// usable if the child's table answers to the very same value.
+    ///
+    /// `warrant` is the copied slot's ([`Self::warrant_of`]): see the comment at
+    /// the store below.
+    ///
+    /// Refused (`false`) for a null kind, a generation of 0, a slot outside
+    /// the table, an occupied slot, or a slot whose own counter already
+    /// reached the handle's generation. A fork's child table was wiped when its
+    /// slot was claimed, so every counter in it starts at 0.
     pub fn install_at(&self, handle: CapHandle, perms: CapPerms, resource: u32, warrant: &Warrant) -> bool {
         let Some(kind) = CapType::from_raw(handle.kind()) else { return false };
         let gen = handle.generation();
@@ -3622,10 +3937,18 @@ impl CapTable {
         self.live().iter().filter(|s| CapSlotCell::w_occupied(s.word())).count()
     }
 
-    /// Does this table hold any occupied cap of `kind` whose permissions
-    /// cover `need`? Presence, not a dereference: authority over a kind, not
-    /// one resource. A call that can take a handle should. Caller holds the
-    /// table lock.
+    /// Does this table hold **any** occupied cap of `kind` whose permissions
+    /// are a superset of `need`?
+    ///
+    /// A *presence* test over the caller's own table, not a dereference, and
+    /// deliberately weaker than `get`: it proves the caller was granted
+    /// authority over a kind, not over one specific resource within it. Where
+    /// a call can take a capability handle it should, and a kernel-hosted
+    /// interface asks about its own endpoints
+    /// (`endpoint::table_holds_host_right`).
+    ///
+    /// O(`MAX_CAPS_PER_TASK`) with no locking of its own (the caller holds
+    /// the table lock) — one linear pass, no interrupt toggling.
     pub fn holds_kind_with(&self, kind: CapType, need: CapPerms) -> bool {
         // A null "kind" would match empty slots; refuse it explicitly rather
         // than let a caller accidentally assert that every task is authorized.
@@ -3674,13 +3997,30 @@ impl CapTable {
         }
     }
 
-    /// [`holds_kind_with`](Self::holds_kind_with) for one `resource`. Containment
-    /// applies here (a write check is an actuation path); it does not on
-    /// [`holds_kind_with`](Self::holds_kind_with).
+    /// Does this table hold an occupied cap of `kind` **for this specific
+    /// `resource`** whose permissions are a superset of `need`?
     ///
-    /// Refuses the packed kinds ([`objref::is_packed_kind`]). They store
-    /// `(index, generation)`, and matching the index half would call a
-    /// capability to a freed object held. Callers are File and Socket.
+    /// The stronger question than [`holds_kind_with`] (per-resource
+    /// granularity): "does the caller hold write on resource 0
+    /// *and* on resource 1 specifically", because a task holding only
+    /// resource 0 must not pass by having the presence check degrade into
+    /// "some cap of the kind exists". Filtering on `resource` is what makes
+    /// that distinction possible.
+    ///
+    /// **Containment is checked here too, unlike `holds_kind_with`.** A write
+    /// check is for an actuation path, so the degraded-mode denial
+    /// has to apply here exactly as it does inside `get()` -- otherwise a
+    /// task could drive through containment via the "other leg" check while
+    /// `get()`'s own containment correctly denies the leg it dereferences
+    /// directly.
+    ///
+    /// O(`MAX_CAPS_PER_TASK`), same shape as `holds_kind_with`.
+    ///
+    /// **Refuses the packed kinds** ([`objref::is_packed_kind`]: Port,
+    /// Shm, IoRing). Their capabilities store a packed `(index, generation)`
+    /// that a bare id cannot match, and answering on the index half would call
+    /// a capability to a freed object "held". No caller asks about those kinds:
+    /// the callers are File and Socket.
     pub fn holds_kind_resource_with(&self, kind: CapType, resource: u32, need: CapPerms) -> bool {
         if need.contains(CapPerms::WRITE) && degraded_active() {
             return false;
@@ -3692,9 +4032,11 @@ impl CapTable {
     /// containment step: the same kind, resource and permission test, and the
     /// same refusal of `Null` and of the packed kinds.
     ///
-    /// A presence check containment does not decide: `io_ring`'s per-opcode
-    /// check (`ring_cap_ok`). Submit is contained where the typed call
-    /// resolves its `Cap<IoRing>` through `get`.
+    /// **Who may call it.** A presence check that containment does not decide.
+    /// Today that is `io_ring`'s per-opcode check (`ring_cap_ok`), which was
+    /// written against the handle table and never consulted containment. A
+    /// ring's submit is contained where the submit is authorized: the typed
+    /// call resolves its `Cap<IoRing>` through `get`.
     pub fn holds_kind_resource_uncontained(&self, kind: CapType, resource: u32, need: CapPerms) -> bool {
         if kind == CapType::NULL || objref::is_packed_kind(kind) {
             return false;
@@ -3732,14 +4074,25 @@ impl CapTable {
         }) || self.refused_by_mask(need, |w| CapSlotCell::w_ty_is(w, kind) && pred(CapSlotCell::w_resource(w)))
     }
 
-    /// An occupied cap of packed `kind` whose stored reference is exactly `r`
-    /// (index and generation) with `need`. Other kinds are `false`.
+    /// Does this table hold an occupied cap of packed `kind` whose stored
+    /// reference is exactly `r` — index AND generation — with permissions a
+    /// superset of `need`?
     ///
-    /// `r` comes from the object's pool, so a freed or reissued object is not
-    /// held. [`lookup`](Self::lookup) compares the index half and returns the
-    /// first slot, so a stale capability below a live one would hide it. No
-    /// containment step. Caller holds the table lock and not the pool lock
-    /// (table, then pool).
+    /// **Only for the packed kinds** ([`objref::is_packed_kind`]); every other
+    /// kind answers `false` (those have
+    /// [`holds_kind_resource_uncontained`](Self::holds_kind_resource_uncontained)).
+    /// The caller obtains `r` from the object's own pool (`memobj_ref` for a
+    /// region), so a capability to a freed or reissued object, whose generation
+    /// differs, is not held.
+    ///
+    /// **Why not [`lookup`](Self::lookup) and a dereference.** `lookup`
+    /// compares the index half only and returns the first matching slot, so a
+    /// table holding a stale and a live capability to one index would answer
+    /// from whichever sits lower. This scans every slot for the exact value.
+    ///
+    /// No containment step: the caller decides whether containment applies.
+    /// O(`MAX_CAPS_PER_TASK`); the caller holds the table lock and must not
+    /// hold the object's pool lock (lock order: table, then pool).
     pub fn holds_packed_ref(&self, kind: CapType, r: u32, need: CapPerms) -> bool {
         if !objref::is_packed_kind(kind) {
             return false;
@@ -3787,8 +4140,10 @@ impl CapTable {
         revoked
     }
 
-    // Next free slot, or `None`. A parked slot is skipped: its generation can
-    // only restart, and a warrant may still name it.
+    // REQ-001
+    // Pick the next free slot index, or `None` if the table has no slot that
+    // can be granted now. A parked slot is skipped: its generation can only
+    // restart, and a warrant may still name it.
     fn allocate_slot(&self) -> Option<u16> {
         let from = (self.free_from.load(core::sync::atomic::Ordering::Relaxed) as usize).min(MAX_CAPS_PER_TASK);
         for (i, cell) in self.slots.iter().enumerate().skip(from) {
@@ -3857,8 +4212,9 @@ impl CapTable {
         n
     }
 
-    // Next generation, or `None` at the top. `allocate_slot` never picks a
-    // parked slot; this refuses a second caller that does.
+    // REQ-001
+    // The slot's next generation, or `None` at the top: `allocate_slot` never
+    // picks a parked slot, so this is defence in depth against a second caller.
     fn bump_generation(&self, slot_idx: usize) -> Option<u16> {
         slot_word::next_generation(self.slots[slot_idx].word())
     }
@@ -3866,7 +4222,16 @@ impl CapTable {
 
 pub use azos_abi::cap::CapError;
 
-// Compile only under `cargo kani --features kani`.
+// ──────────────────────────────────────────────────────────────────────────
+// Tests
+// ──────────────────────────────────────────────────────────────────────────
+
+// ──────────────────────────────────────────────────────────────────────────
+// Kani harnesses
+// ──────────────────────────────────────────────────────────────────────────
+//
+// These compile only under `cargo kani --features kani` and prove the
+// forgery-resistance properties of `CapTable::get`.
 #[cfg(kani)]
 mod kani_proofs {
     // Every proof is bounded: the deepest loop on a refusal path is the
@@ -3877,12 +4242,15 @@ mod kani_proofs {
     use super::targets::Port;
     use super::*;
 
+    // REQ-003
+    /// A handle whose slot is empty must always fail with `Stale`.
     #[kani::proof]
     #[kani::unwind(17)]
     fn cap_forge_impossible_empty_slot() {
         let t = CapTable::empty();
         let raw_bits: u32 = kani::any();
         let forged: Cap<Port> = Cap::from_raw(CapHandle::from_raw(raw_bits));
+        // No slot is occupied ⇒ every dereference must fail Stale.
         match t.get(forged, CapPerms::READ) {
             Err(CapError::Stale) => (),
             Err(CapError::WrongKind) => (),  // also acceptable
@@ -3890,6 +4258,8 @@ mod kani_proofs {
         }
     }
 
+    // REQ-002
+    /// After grant + revoke, the cap is never re-validated.
     #[kani::proof]
     #[kani::unwind(17)]
     fn cap_revoked_stale() {
@@ -3900,18 +4270,21 @@ mod kani_proofs {
         let perms = CapPerms::from_bits_truncate(perms_bits);
         let cap: Cap<Port> = match t.grant(perms, resource) {
             Some(c) => c,
-            None => return, // Kani must accept a full table, though empty cannot be
+            None => return, // table was full (impossible from empty, but Kani must accept)
         };
         t.revoke(cap);
         let need = CapPerms::READ;
         let got = t.get(cap, need);
+        // Either Stale (slot now empty) or some other rejection — never Ok.
         match got {
             Err(_) => (),
             Ok(_) => panic!("revoked cap returned Ok"),
         }
     }
 
-    /// A write is contained. A read is not.
+    // REQ-017
+    /// In degraded mode, a write through any (otherwise valid) cap is
+    /// contained — never `Ok`. Read access is unaffected.
     #[kani::proof]
     #[kani::unwind(17)]
     fn cap_contained_when_degraded() {
@@ -3927,12 +4300,16 @@ mod kani_proofs {
         let w = t.get(cap, CapPerms::WRITE);
         let r = t.get(cap, CapPerms::READ);
         degraded_set(false);
+        // Write is contained; read still resolves.
         assert!(matches!(w, Err(CapError::Contained)));
         assert!(matches!(r, Ok(_)));
     }
 
-    /// Rights are a subset, the deadline is no later, caveats start with the
-    /// source's, and the copy is one link deeper, never past [`WARRANT_DEPTH_MAX`].
+    // REQ-016
+    /// D3/L4: whatever is asked, a derive never widens. The copy's rights are
+    /// a subset of the source's; its deadline is no later where the source has
+    /// one, and its caveats start with the source's; it is exactly one
+    /// link deeper and never past `WARRANT_DEPTH_MAX`.
     #[kani::proof]
     #[kani::unwind(17)]
     fn cap_derive_never_widens() {
@@ -3963,6 +4340,8 @@ mod kani_proofs {
         }
     }
 
+    // REQ-004
+    /// Granted cap with insufficient perms is rejected.
     #[kani::proof]
     #[kani::unwind(17)]
     fn cap_perms_required() {
@@ -4002,10 +4381,23 @@ mod tests {
         assert!(small.iter().all(|&x| x == 0));
     }
 
-    /// `DEGRADE_LEVEL` is one static and tests run in parallel. Held for the
-    /// whole body; a poisoned lock is recovered. A test that asserts a WRITE
-    /// succeeds takes it too: `get` and `holds_kind_resource_with` refuse
-    /// WRITE while a sibling holds CONTAINED.
+    /// Serialises every test that touches the process-global degrade level.
+    ///
+    /// `DEGRADE_LEVEL` is one static and `cargo test` runs test functions in
+    /// parallel, so the six tests below were racing each other: e.g.
+    /// `degraded_set_false_maps_to_full` sets FULL and asserts FULL, while
+    /// `degrade_level_roundtrip` is free to store CAUTIOUS in between. The
+    /// old comment on `degraded_mode_contains_writes` claimed it was "the
+    /// only test touching the global DEGRADED flag" — that stopped being
+    /// true when the graded-level tests were added, and the suite
+    /// has been latently flaky since. Held for the whole body, poison
+    /// recovered so one failure does not cascade into five.
+    ///
+    /// **A test that asserts a WRITE answer succeeds takes it too**, even if
+    /// it never sets the level: `get` and `holds_kind_resource_with` refuse
+    /// WRITE while a sibling holds the level at CONTAINED.
+    /// `holds_kind_resource_with_is_resource_specific` did not, and read red
+    /// once in 1000 full-binary runs at 32 threads.
     static DEGRADE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn degrade_guard() -> std::sync::MutexGuard<'static, ()> {
@@ -4020,15 +4412,20 @@ mod tests {
         assert_eq!(resource, 42);
     }
 
+    // REQ-003
     #[test]
     fn wrong_kind_fails() {
         let t = CapTable::empty();
         let c: Cap<Port> = t.grant(CapPerms::RW, 7).unwrap();
+        // Forge a Cap<Socket> with the same raw handle bits — not a real
+        // attack vector since Cap<T> is private to the kernel, but
+        // verifies the runtime check.
         let forged = Cap::<Socket>::from_raw(c.raw());
         let kind_ok = matches!(t.get(forged, CapPerms::READ), Err(CapError::WrongKind));
         assert!(kind_ok);
     }
 
+    // REQ-002
     #[test]
     fn revoked_cap_is_stale() {
         let t = CapTable::empty();
@@ -4037,6 +4434,7 @@ mod tests {
         assert_eq!(t.get(c, CapPerms::READ), Err(CapError::Stale));
     }
 
+    // REQ-004
     #[test]
     fn missing_perms_rejected() {
         let t = CapTable::empty();
@@ -4052,11 +4450,16 @@ mod tests {
         t.revoke(c1);
         let c2: Cap<Port> = t.grant(CapPerms::RW, 2).unwrap();
         let g2 = c2.raw().generation();
+        // Same slot reused with a new generation.
         assert_eq!(c1.raw().slot(), c2.raw().slot());
         assert_ne!(g1, g2);
+        // The original cap is now stale.
         assert_eq!(t.get(c1, CapPerms::READ), Err(CapError::Stale));
     }
 
+    // REQ-001
+    /// A slot's generations are all distinct through a cycle, the slot is
+    /// parked at the top so no grant takes it, and only `unpark` restarts it.
     #[test]
     fn a_slot_at_the_top_is_parked_and_restarts_only_through_unpark() {
         let t = CapTable::empty();
@@ -4091,7 +4494,11 @@ mod tests {
         );
     }
 
-    /// Canary: drop the owner comparison in `gate` and the stale word is `Ok`.
+    /// A slot's caveat block is checked against the occupant a reader's hot
+    /// word names: a word loaded before the slot was freed and re-granted finds
+    /// the block another occupant owns and refuses (`Revoked`), instead of
+    /// evaluating, or charging, someone else's caveats. **Canary.** Drop the
+    /// owner comparison in `gate`: the stale word is answered `Ok`.
     #[test]
     fn a_stale_word_does_not_read_the_next_occupants_caveats() {
         let t = CapTable::empty();
@@ -4107,8 +4514,11 @@ mod tests {
         assert_eq!(t.warrant_of(h2).unwrap().caveats.as_slice()[0].arg, 4, "the stale use took nothing from it");
     }
 
-    /// Canary: move the containment test in `resolve` after `gate` and the
-    /// two refused uses are charged.
+    /// A use refused for containment takes no count from a QUOTA caveat, on
+    /// every resolve that contains (`get`, `get_op`); the uncontained resolves
+    /// still charge. **Canary.** Move the containment test in `resolve` after
+    /// the `gate` call: the two refused uses are charged, the count falls to 0 and the last
+    /// assertion goes red.
     #[test]
     fn a_use_refused_for_containment_takes_no_count() {
         let _serial = degrade_guard();
@@ -4129,6 +4539,7 @@ mod tests {
         assert_eq!(left(), 2, "only the READ and the uncontained use took a count");
     }
 
+    // REQ-001
     #[test]
     fn bump_generation_refuses_a_spent_slot_instead_of_wrapping() {
         let t = CapTable::empty();
@@ -4152,25 +4563,38 @@ mod tests {
     #[test]
     fn degraded_mode_contains_writes() {
         let _serial = degrade_guard();
+        // Degraded mode denies WRITE through a valid cap but leaves
+        // READ live; clearing it restores writes; and a cap lacking WRITE still
+        // reports MissingPerms (forgery/perms checks run first). Single test so
+        // it is the only one asserting the get()-side containment behaviour.
+        // The global flag itself is shared with the graded-level tests, so
+        // every one of them takes `DEGRADE_LOCK` — see its doc.
         let t = CapTable::empty();
         let rw: Cap<Port> = t.grant(CapPerms::RW, 77).unwrap();
         let ro: Cap<Port> = t.grant(CapPerms::READ, 5).unwrap();
 
+        // Normal: write resolves.
         assert_eq!(t.get(rw, CapPerms::WRITE), Ok(77));
 
         degraded_set(true);
         assert_eq!(t.get(rw, CapPerms::WRITE), Err(CapError::Contained));
-        assert_eq!(t.get(rw, CapPerms::READ), Ok(77));
-        // Perms are checked before containment.
+        assert_eq!(t.get(rw, CapPerms::READ), Ok(77)); // reads stay live
+        // perms check runs before containment → MissingPerms, not Contained.
         assert_eq!(t.get(ro, CapPerms::WRITE), Err(CapError::MissingPerms));
         degraded_set(false);
 
+        // Cleared: write resolves again.
         assert_eq!(t.get(rw, CapPerms::WRITE), Ok(77));
     }
 
-    /// Canary: put containment into `get_uncontained` and the degraded
-    /// `Ok(77)` reads `Contained`. Drop the permission check and `MissingPerms`
-    /// reads `Ok(5)`.
+    /// `get_uncontained` is `get` minus containment and nothing else: every
+    /// forgery, kind and permission refusal is the same in both states, and a
+    /// write through a held capability resolves while degraded — where `get`
+    /// answers `Contained` for the same handle.
+    ///
+    /// **Canaries.** Put the containment step into `get_uncontained`: the
+    /// degraded `Ok(77)` reads `Contained`. Drop its permission check: the
+    /// `MissingPerms` lines read `Ok(5)`.
     #[test]
     fn get_uncontained_is_get_without_containment() {
         let _serial = degrade_guard();
@@ -4190,13 +4614,17 @@ mod tests {
             assert_eq!(t.get_uncontained(confused, CapPerms::READ), Err(CapError::WrongKind), "degraded={degraded}");
             assert_eq!(t.get_uncontained::<Port>(Cap::NULL, CapPerms::READ), Err(CapError::Stale), "degraded={degraded}");
         }
+        // Still degraded: the same handle through `get` is contained.
         assert_eq!(t.get(rw, CapPerms::WRITE), Err(CapError::Contained));
         degraded_set(false);
     }
 
+    // ── Graded degrade level tests ────────────────────────────────────────
+
     #[test]
     fn degrade_level_roundtrip() {
         let _serial = degrade_guard();
+        // Reset to FULL after each variant so tests are independent of run order.
         degrade_level_set(DEGRADE_LEVEL_FULL);
         assert_eq!(degrade_level(), DEGRADE_LEVEL_FULL);
 
@@ -4209,15 +4637,19 @@ mod tests {
         degrade_level_set(DEGRADE_LEVEL_CONTAINED);
         assert_eq!(degrade_level(), DEGRADE_LEVEL_CONTAINED);
 
+        // Restore global state for other tests.
         degrade_level_set(DEGRADE_LEVEL_FULL);
     }
 
     #[test]
     fn degrade_level_oob_clamps_to_contained() {
         let _serial = degrade_guard();
+        // Out-of-range index (e.g. 99) must clamp to CONTAINED — fail-closed,
+        // never panic.
         degrade_level_set(99);
         assert_eq!(degrade_level(), DEGRADE_LEVEL_CONTAINED);
 
+        // Restore.
         degrade_level_set(DEGRADE_LEVEL_FULL);
     }
 
@@ -4233,6 +4665,7 @@ mod tests {
     #[test]
     fn degraded_set_false_maps_to_full() {
         let _serial = degrade_guard();
+        // Arm first, then clear via bool shim.
         degrade_level_set(DEGRADE_LEVEL_CONTAINED);
         degraded_set(false);
         assert!(!degraded_active());
@@ -4242,12 +4675,14 @@ mod tests {
     #[test]
     fn cautious_and_slow_do_not_trip_cap_denial() {
         let _serial = degrade_guard();
+        // CAUTIOUS and SLOW restrict speed only; cap-denial stays off.
         degrade_level_set(DEGRADE_LEVEL_CAUTIOUS);
         assert!(!degraded_active(), "CAUTIOUS must not arm cap-denial");
 
         degrade_level_set(DEGRADE_LEVEL_SLOW);
         assert!(!degraded_active(), "SLOW must not arm cap-denial");
 
+        // Restore.
         degrade_level_set(DEGRADE_LEVEL_FULL);
     }
 
@@ -4268,6 +4703,10 @@ mod tests {
         assert!(t.grant_raw(CapType::NULL, CapPerms::RW, 1).is_none());
         assert_eq!(t.occupied(), 0);
 
+        // A real kind still round-trips through the same allocation path
+        // `grant<T>` uses, generation included: wrap the raw handle back into
+        // a typed `Cap` and dereference it through `get`, same as any other
+        // caller would.
         let h = t.grant_raw(ty::SOCKET, CapPerms::READ, 7).unwrap();
         assert_ne!(h.generation(), 0);
         let cap: Cap<super::targets::Socket> = Cap::from_raw(h);
@@ -4279,8 +4718,11 @@ mod tests {
         let _serial = degrade_guard();
         let t = CapTable::empty();
         let _m0: Cap<crate::cap::targets::Socket> = t.grant(CapPerms::RW, 0).unwrap();
+        // Only resource 0 is held — resource 1 must not be reported present,
+        // even though the kind matches and READ/WRITE would pass on 0.
         assert!(t.holds_kind_resource_with(ty::SOCKET, 0, CapPerms::WRITE));
         assert!(!t.holds_kind_resource_with(ty::SOCKET, 1, CapPerms::WRITE));
+        // Wrong kind at the same resource id must not match either.
         assert!(!t.holds_kind_resource_with(ty::IRQ, 0, CapPerms::WRITE));
     }
 
@@ -4292,6 +4734,7 @@ mod tests {
         assert!(t.holds_kind_resource_with(ty::SOCKET, 1, CapPerms::WRITE));
         degraded_set(true);
         assert!(!t.holds_kind_resource_with(ty::SOCKET, 1, CapPerms::WRITE));
+        // READ is unaffected by containment, same as `get`.
         assert!(t.holds_kind_resource_with(ty::SOCKET, 1, CapPerms::READ));
         degraded_set(false);
     }
@@ -4307,8 +4750,13 @@ mod tests {
         assert_eq!(t.occupied(), MAX_CAPS_PER_TASK);
     }
 
-    /// Canary: compare `slot.resource` instead of its index half in `lookup`
-    /// and the Shm lookup by index reads `None`.
+    // ── Packed resources ──────────────────────────────────────────────────
+
+    /// Packed kinds are looked up by pool index; every other kind still
+    /// matches its whole resource, and `get` returns the stored value as is.
+    ///
+    /// **Canary.** Compare `slot.resource` instead of its index half in
+    /// `lookup`: the Shm lookup by index reads `None`.
     #[test]
     fn lookup_matches_the_index_half_of_a_packed_resource_only() {
         use super::targets::{Socket, Shm};
@@ -4324,6 +4772,7 @@ mod tests {
         assert_eq!(t.lookup(ty::SOCKET, objref::SHM.pack(3, 1)), Some(motor.raw()));
         assert_eq!(t.get(shm, CapPerms::READ), Ok(packed));
 
+        // Port, with its own layout.
         use super::targets::Port;
         let p: Cap<Port> = t.grant(CapPerms::RW, objref::PORT.pack(2, 9)).unwrap();
         assert_eq!(t.lookup(ty::PORT, 2), Some(p.raw()));
@@ -4331,8 +4780,12 @@ mod tests {
         assert_eq!(t.lookup(ty::PORT, 9), None);
     }
 
-    /// Canary: drop `is_packed_kind` and the Shm lines read true. Put
-    /// containment into the uncontained variant and its degraded WRITE reads false.
+    /// Both presence checks refuse `Null` and the packed kinds; only the
+    /// contained one refuses a WRITE while degraded.
+    ///
+    /// **Canaries.** Drop `is_packed_kind` from the refusal: the Shm lines read
+    /// true. Put the containment step into the uncontained variant: its
+    /// degraded WRITE reads false.
     #[test]
     fn presence_checks_refuse_packed_kinds_and_only_one_is_contained() {
         use super::targets::{IoRing, Socket, Port, Shm};
@@ -4357,9 +4810,15 @@ mod tests {
         assert!(!t.holds_kind_resource_uncontained(ty::SOCKET, 6, CapPerms::NONE));
     }
 
-    /// Canary: compare index halves and the other-generation line reads
-    /// `true`. Drop the kind test and the Port line does. Drop the permission
-    /// test and the WRITE line does.
+    /// `holds_packed_ref` answers for the exact `(index, generation)` of one
+    /// packed kind: another generation at the same index, another kind storing
+    /// the same value, missing permissions and every non-packed kind are not
+    /// held, and a stale capability in a lower slot does not hide a live one
+    /// above it.
+    ///
+    /// **Canaries.** Compare the index halves instead of the whole value: the
+    /// other-generation line reads `true`. Drop `s.kind == kind`: the Port line
+    /// does. Drop the permission test: the WRITE line does.
     #[test]
     fn holds_packed_ref_matches_the_whole_reference_of_one_packed_kind() {
         use super::targets::{Port, Shm, Socket};
@@ -4378,7 +4837,13 @@ mod tests {
         assert!(!t.holds_packed_ref(CapType::NULL, 0, CapPerms::NONE));
     }
 
-    /// Canary: drop the index compare and the Shm-at-index-4 line reads `Stale`.
+    /// `revoke_kind_at_index` takes every capability of one kind at one packed
+    /// index and nothing else — not another index of the same kind, not
+    /// another kind at the same index, not a non-packed kind — and a revoked
+    /// handle stays stale after its slot is granted again.
+    ///
+    /// **Canary.** Drop the index compare from `revoke_kind_at_index`: the
+    /// Shm-at-index-4 line reads `Stale` too.
     #[test]
     fn revoke_kind_at_index_takes_one_index_of_one_kind_and_keeps_slot_generations() {
         use super::targets::{IoRing, Socket, Shm};
@@ -4415,17 +4880,30 @@ mod tests {
         assert!(!child.install_at(CapHandle::from_raw(0), CapPerms::READ, 1, &Warrant::ROOT), "null");
         let wide = CapHandle::pack(ty::SOCKET, 1, MAX_CAPS_PER_TASK as u16);
         assert!(!child.install_at(wide, CapPerms::READ, 1, &Warrant::ROOT), "a slot outside the table");
+        // scan in chunks of one finds both parent entries, in slot order.
         let mut out = [(CapHandle::from_raw(0), CapPerms::NONE, 0u32); 1];
         let (n, next) = parent.scan(0, &mut out, |_| true);
         assert_eq!((n, out[0].1, out[0].2), (1, CapPerms::RW, 1));
         let (n, _) = parent.scan(next, &mut out, |k| k == ty::SOCKET);
         assert_eq!((n, out[0].0, out[0].1, out[0].2), (1, h.raw(), CapPerms::READ, 9));
+        // clear_slot frees the slot and keeps its generation.
         child.clear_slot(h.raw().slot() as usize);
         assert_eq!(child.get(h, CapPerms::READ), Err(CapError::Stale));
         let again: Cap<Socket> = child.grant(CapPerms::READ, 1).unwrap();
         assert!(again.raw().generation() > h.raw().generation() || again.raw().slot() != h.raw().slot());
     }
 
+    // ── `degrade_level_cap_pct` mapping tests ───────────────────────────────
+    //
+    // These 6 tests have moved to crates/domains/robot/degrade-policy/src/lib.rs where
+    // they live next to the mapping function (level_cap_pct) and run via
+    // `cargo test` from that crate's directory. The cap-tests host runner
+    // no longer needs to cover them. This file no longer
+    // re-exports the function (the robot domain calls the leaf directly).
+
+    /// N4: a grant takes the lowest free slot (the search starts at the
+    /// free-slot hint, lowered by a revoke), a search stops past the last
+    /// slot ever granted, and a wipe resets both.
     #[test]
     fn grants_take_the_lowest_free_slot_and_searches_stop_at_the_last_used() {
         let t = CapTable::empty();
