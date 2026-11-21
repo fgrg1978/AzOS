@@ -9,11 +9,13 @@ publish = false
 # Canaries of the partition tag and time protection (tests/host/sched-wake-tests
 # `partition_tp`): an unplanned id is tagged on an isolating machine; a child
 # Domain starts outside its creator's time-protection group; a protected switch
-# runs no flush; it writes no record.
+# runs no flush; it writes no record; the switch path arms without Kconfig
+# TIME_PROTECTION.
 qos-unplanned-tag-canary = []
 tp-group-not-inherited-canary = []
 tp-no-flush-canary = []
 tp-no-record-canary = []
+tp-armed-without-kconfig-canary = []
 # Kconfig DRIVER_SWAP: the supervisor table's swap requests (`supervisor.rs`) and
 # `task_adopt_domain`, the live update's Domain join.
 driver-swap = []

@@ -221,6 +221,9 @@ mod sched_ktests;
 mod blk_ktests;
 #[cfg(all(feature = "ktest", feature = "use-robot"))]
 mod ext_ktests;
+// Partition admission and time protection on the booted machine.
+#[cfg(feature = "ktest")]
+mod qos_ktests;
 #[cfg(all(feature = "ktest", not(feature = "use-robot")))]
 mod effect_ktests;
 mod board;

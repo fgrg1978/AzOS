@@ -545,8 +545,8 @@ pub struct TaskSpec<'a> {
     /// `security_boundary` row has one.
     pub partition_id: u16,
     /// `time_protection = true` in the row (Kconfig `TIME_PROTECTION`): the
-    /// row's Domain and those created beneath it are a time-protection
-    /// group, and a hart switching between two such groups flushes the
+    /// row's Domain and each one created beneath it are time-protected, and
+    /// a hart switching between two time-protected Domains flushes the
     /// timing-carrying state it can (`azos_sched::timeprot`). Only a
     /// `security_boundary` row may. `false` unless declared.
     pub time_protection: bool,

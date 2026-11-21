@@ -1154,7 +1154,7 @@ pub const RULES: &[RuleInfo] = &[
     },
     RuleInfo {
         // The subject is the Domain switched to (`azos_sched::timeprot`), once per mechanism set. `from` is
-        // the time-protection group the hart last held, `to` the group switched to, `mechanism` the
+        // the time-protected Domain the hart last held, `to` the one switched to, `mechanism` the
         // `azos_arch_api::qos::mech` bits that ran (1 L1D flush, 2 branch predictors, 4 distinct isolated
         // cache partitions, 8 padded to TIME_PROTECTION_PAD_NS). Admit when some ran; Deny with 0 when
         // none could.
