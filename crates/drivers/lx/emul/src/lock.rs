@@ -1,67 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! Locks and wait objects for a single-threaded, cooperative server.
+//! Locks and wait objects for one cooperative thread.
 //!
-//! lxsrv runs every Linux context (kernel thread, work item, timer callback)
-//! on one AzOS thread on one hart. A task gives the hart up only at a block
-//! point (see [`crate::sched`]), so mutual exclusion between two block
-//! points is guaranteed by construction, and a lock has three jobs left:
-//!
-//! * keep the *state* Linux code observes (`spin_is_locked`, the saved
-//!   interrupt flag, the mutex owner) so drivers behave as on Linux;
-//! * detect the cases that would hang or corrupt on Linux: re-taking a held
-//!   spinlock (self-deadlock), unlocking what you do not hold;
-//! * for the sleeping ones (mutex, semaphore, completion, wait queue), be
-//!   the *channel* a task blocks on. The types here hold only the state;
-//!   blocking and waking go through [`crate::Env`] (`Env::mutex_lock`,
-//!   `Env::complete`, `Env::wait_event`, ...), which suspends the calling
-//!   task on the object's address and wakes its waiters in the order they
-//!   started waiting. That is why the operations that must wake someone
-//!   (`complete`, `mutex unlock`, `up`) are crate-private here.
-//!
-//! All types use `Cell` so they can be shared by `&` like their Linux
-//! counterparts embedded in driver structures; they are `!Sync`, which is
-//! the honest statement of the single-thread model.
+//! Exclusion between block points is free. A lock keeps the state Linux
+//! observes (`spin_is_locked`, the saved interrupt flag, the mutex owner)
+//! and reports a self-deadlock or a bad unlock. Mutex, semaphore, completion
+//! and wait queue are the channel a task blocks on: the state lives here and
+//! the sleep is [`crate::Env`]. All types are `Cell` inside and `!Sync`.
 
 use core::cell::Cell;
 
-/// Identifier of the Linux-level task that holds a lock (see
-/// [`crate::sched`]). 0 is the loop itself (softirq / timer context).
+/// Task that holds a lock. 0 is the loop (softirq / timer context).
 pub type TaskId = u32;
 
 /// Lock misuse detected at run time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockError {
-    /// The lock is already held by the caller: on Linux this spins or
-    /// sleeps forever.
+    /// Already held by the caller (would spin or sleep forever on Linux).
     Deadlock,
-    /// Waiting is required and the caller is not a task: the server's own
-    /// code (between loop passes) has no stack to park. On a contended
-    /// [`Mutex::lock`] it only means "held by someone else".
+    /// Must wait, but the caller is not a task (no stack to park). On a contended [`Mutex::lock`] this only means "held by someone else".
     WouldBlock,
     /// Unlock of a lock that is not held.
     NotHeld,
     /// Mutex unlock by a task that does not own it.
     NotOwner,
-    /// A sleeping primitive used from atomic context (timer callback or
-    /// interrupts disabled): Linux's "sleeping function called from invalid
-    /// context", reported even when the lock happens to be free.
+    /// Sleeping primitive in atomic context, reported even if the lock is free.
     Atomic,
-    /// The kernel thread named does not exist (never did, or was reaped).
+    /// No such kernel thread (never existed, or already reaped).
     NoTask,
 }
 
-/// Saved interrupt state returned by `lock_irqsave`, consumed by
-/// `unlock_irqrestore` (Linux's `unsigned long flags`).
+/// Saved interrupt state from `lock_irqsave` (Linux's `unsigned long flags`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use = "the saved flags must be passed back to unlock_irqrestore"]
 pub struct IrqFlags(bool);
 
-/// The emulated local interrupt-enable flag. lxsrv never takes interrupts
-/// in the middle of an item (IRQs are messages handled by the loop), so
-/// this is pure bookkeeping that keeps `irqs_disabled()` truthful and lets
-/// a missing restore be detected.
+/// Local interrupt-enable flag. IRQs are messages handled by the loop, so this only keeps `irqs_disabled()` truthful and detects a missing restore.
 #[derive(Debug)]
 pub struct IrqState {
     enabled: Cell<bool>,
@@ -126,8 +101,7 @@ impl SpinLock {
         Ok(())
     }
 
-    /// `spin_lock`. Re-locking a held lock is a self-deadlock (one hart, so
-    /// the holder can only be the caller) and is reported, not spun on.
+    /// `spin_lock`. Re-lock is a self-deadlock (one hart) and is reported.
     pub fn lock(&self) -> Result<(), LockError> {
         self.take()
     }
@@ -145,8 +119,7 @@ impl SpinLock {
         Ok(())
     }
 
-    /// `spin_lock_irqsave`: saves and disables interrupts, then locks. On a
-    /// deadlock report the interrupt state is left as it was.
+    /// `spin_lock_irqsave`. On deadlock the interrupt state is unchanged.
     pub fn lock_irqsave(&self, irq: &IrqState) -> Result<IrqFlags, LockError> {
         self.take()?;
         Ok(irq.save())
@@ -170,8 +143,7 @@ impl SpinLock {
     }
 }
 
-/// `struct mutex` with an owner, so recursion, contention and foreign
-/// unlocks are each distinguishable.
+/// `struct mutex` with an owner, so recursion, contention and a foreign unlock differ.
 #[derive(Debug, Default)]
 pub struct Mutex {
     owner: Cell<Option<TaskId>>,
@@ -183,9 +155,7 @@ impl Mutex {
         Mutex { owner: Cell::new(None) }
     }
 
-    /// One attempt at `mutex_lock` by task `me`: contended →
-    /// [`LockError::WouldBlock`]; already owned by `me` →
-    /// [`LockError::Deadlock`]. `Env::mutex_lock` sleeps on the first.
+    /// One attempt at `mutex_lock` by `me`. Contended is [`LockError::WouldBlock`] ([`crate::Env::mutex_lock`] sleeps on it); already owned by `me` is [`LockError::Deadlock`].
     pub fn lock(&self, me: TaskId) -> Result<(), LockError> {
         match self.owner.get() {
             None => {
@@ -206,8 +176,7 @@ impl Mutex {
         true
     }
 
-    /// `mutex_unlock` by task `me`, without waking a waiter
-    /// (`Env::mutex_unlock` hands the mutex to the first one).
+    /// `mutex_unlock` by `me`, without waking a waiter.
     pub(crate) fn unlock(&self, me: TaskId) -> Result<(), LockError> {
         match self.owner.get() {
             None => Err(LockError::NotHeld),
@@ -235,9 +204,7 @@ impl Mutex {
     }
 }
 
-/// `done` value set by `complete_all`: every later wait succeeds and
-/// `complete` no longer changes it. Linux uses a large sentinel for the same
-/// purpose; half of `u32::MAX` keeps it far from any real count.
+/// `done` after `complete_all`: later waits succeed and `complete` does not change it. Half of `u32::MAX`, far from any real count.
 pub const COMPLETION_ALL: u32 = u32::MAX / 2;
 
 /// `struct completion`: a counted event.
@@ -257,8 +224,7 @@ impl Completion {
         self.done.set(0);
     }
 
-    /// `complete`: one waiter's worth. Saturates at [`COMPLETION_ALL`].
-    /// `Env::complete` also wakes the first waiter.
+    /// `complete`: one waiter. Saturates at [`COMPLETION_ALL`].
     pub(crate) fn complete(&self) {
         let d = self.done.get();
         if d < COMPLETION_ALL {
@@ -266,14 +232,12 @@ impl Completion {
         }
     }
 
-    /// `complete_all`: release every present and future waiter until
-    /// `reinit`. `Env::complete_all` also wakes them.
+    /// `complete_all`: every present and future waiter, until `reinit`.
     pub(crate) fn complete_all(&self) {
         self.done.set(COMPLETION_ALL);
     }
 
-    /// `try_wait_for_completion`: consume one completion if available.
-    /// After `complete_all` this always succeeds and consumes nothing.
+    /// `try_wait_for_completion`. After `complete_all`, always succeeds and consumes nothing.
     pub fn try_wait(&self) -> bool {
         match self.done.get() {
             0 => false,
@@ -296,9 +260,7 @@ impl Completion {
     }
 }
 
-/// `wait_queue_head_t`: a channel for `Env::wait_event` / `Env::wake_up`.
-/// It holds no waiter list (the waiters are the tasks blocked on its
-/// address), only a count of wake-ups, which tests and diagnostics read.
+/// `wait_queue_head_t`. Waiters are the tasks blocked on its address; this only counts wake-ups.
 #[derive(Debug, Default)]
 pub struct WaitQueueHead {
     wakes: Cell<u32>,
@@ -332,8 +294,7 @@ impl Semaphore {
         Semaphore { count: Cell::new(count) }
     }
 
-    /// `down_trylock`. NOTE the polarity: returns **true when acquired**,
-    /// whereas Linux returns 0 on success. The C shim inverts it.
+    /// `down_trylock`. Returns true when acquired; Linux returns 0 on success, and the C shim inverts it.
     pub fn down_trylock(&self) -> bool {
         let c = self.count.get();
         if c == 0 {
@@ -343,8 +304,7 @@ impl Semaphore {
         true
     }
 
-    /// `up` with no waiter to hand the unit to (`Env::up` hands it to the
-    /// first waiter instead). Saturates rather than wrapping.
+    /// `up` with no waiter to hand the unit to. Saturates rather than wrapping.
     pub(crate) fn up(&self) {
         self.count.set(self.count.get().saturating_add(1));
     }

@@ -1,37 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Frame` interface the kernel hosts (`endpoint = "frame.0"`) and the
-//! frame class's pool it serves (`azos_devif::frame` has the contract).
+//! The `Frame` interface the kernel hosts (`frame.0`) and its pool.
 //!
-//! The pool is `azos_cam_ring::FramePool` sized by Kconfig (`FRAME_POOL_SLOTS`
-//! buffers of `FRAME_BYTES`, the sender and `FRAME_READERS` ring-3 readers,
-//! the policy `FRAME_POOL_*`). It starts with no buffer: the boot lends it
-//! kernel memory objects when the first reader attaches, and until then
-//! nothing is claimed and no reader attaches. A reader is a cursor: reader [`LINK`] is the
-//! companion link's sender, readers `1..` are the ring-3 tasks that called `next`.
-//! The producers (the capture task, a USB camera's class driver) write frames
-//! in the nanoseconds of the vDSO clock.
-//!
-//! * **The camera effect.** A camera frame is what the camera saw, so a task's
-//!   first `next` needs the `cam` effect of its scheduler class, as a capture
-//!   stream needs `mic` (`crate::effect`); default-deny: only a class an
-//!   `[envelope.NAME]` row of kind `cam` names at a level other than `contained`
-//!   has it, any other is refused (`REFUSED`) before it learns
-//!   anything of the pool. The grant, each refusal and a reader's first frame
-//!   are `cam-capture` decision records, and the console says when a reader
-//!   opens and ends.
-//! * **Whose cursor.** A table of the task ids that hold a reader slot; the
-//!   first `next` of a task takes one, `close` and the task's exit
-//!   ([`release_all`], from the kernel's task-exit hook) give it back and
-//!   detach the cursor, so a task that died under `FRAME_POOL_BACKPRESSURE`
-//!   holds capture back no longer.
-//! * **The copy.** A reference on the frame's buffer is held for the copy and
-//!   no longer: the frame goes into the caller's buffer (`Caller::with_buffer_pages`,
-//!   checked first, so a bad buffer takes no frame) from a shared slice. The
-//!   pool's buffers are mapped nowhere but in the kernel.
-//! * **Not on the ring.** An io_ring pass does not serve `Frame`: a call takes
-//!   a capability entry and copies a frame under the region table's lock, which
-//!   is not a bounded register access (its [`ROW`] has no `ring =`).
+//! The pool starts empty; the boot lends on the first attach. [`LINK`] is the
+//! companion sender; `1..` are ring-3 readers. A first `next` needs the `cam`
+//! effect (default-deny) and learns nothing of the pool without it. Grant,
+//! refusal and the first frame are `cam-capture` records. `close` and
+//! [`release_all`] drop the cursor so a dead reader does not hold capture.
+//! The buffer is checked before a frame is taken. Not on an io_ring: the copy
+//! runs under the region table's lock.
 
 use azos_abi::cap::CapPerms;
 use azos_cam_ring::{FrameFormat, FramePool, Policy};
@@ -72,14 +49,12 @@ pub type Pool = FramePool<SLOTS, BYTES, READERS>;
 pub static POOL: Pool = Pool::new(POLICY);
 
 azos_common::ro_hook! {
-    /// Wake the producers of the pool: `(first)` is whether the reader that
-    /// attached is the first one. Installed by the boot of a camera.
+    /// Wake the pool's producers. `first`: this attach is the first reader.
     static PRODUCER_WAKE: fn(bool);
 }
 
 azos_common::ro_hook! {
-    /// Give the pool its buffers: called by the first attach that finds it
-    /// without. Installed by the boot of a camera.
+    /// Lend the pool its buffers. The first attach that finds it empty calls this.
     static LEND: fn();
 }
 
@@ -93,12 +68,10 @@ pub fn set_producer_wake(wake: fn(bool)) {
     PRODUCER_WAKE.set(wake);
 }
 
-/// Lends that may leave the pool without buffers before the boot stops
-/// trying: a shortage of memory at one attach is not the camera's end.
+/// Failed lends before the boot stops trying. `frame-lend-once-canary` tries once.
 pub const LEND_TRIES: u32 = if cfg!(feature = "frame-lend-once-canary") { 1 } else { 8 };
 
-/// Retries of a pool's buffer lend: each attach or read that finds the pool
-/// empty tries again, one at a time, until [`LEND_TRIES`] lends have failed.
+/// Each attach or read that finds the pool empty tries `lend` again, one at a time, until [`LEND_TRIES`] fail.
 pub struct Lender {
     failures: AtomicU32,
     busy: AtomicBool,
@@ -109,8 +82,7 @@ impl Lender {
         Lender { failures: AtomicU32::new(0), busy: AtomicBool::new(false) }
     }
 
-    /// Whether the pool is ready, running `lend` first when it is not, no
-    /// other lend is under way and fewer than [`LEND_TRIES`] have failed.
+    /// Whether the pool is ready, lending first when empty, one lend at a time, under [`LEND_TRIES`] failures.
     pub fn ensure(&self, ready: impl Fn() -> bool, lend: impl FnOnce()) -> bool {
         if ready() {
             return true;
@@ -149,12 +121,11 @@ fn lent() -> bool {
     })
 }
 
-/// Attach reader `c` and wake the producers if it is the first. `false`: the
-/// pool has no buffers.
+/// Attach reader `c` and wake the producers if it is the first. `false`: no buffers.
 pub fn attach(c: usize) -> bool {
     lent();
     let first = !POOL.any_attached();
-    // The sender is the reader the pool is owed to; ring 3 never holds capture back.
+    // The sender is owed a cursor; a ring-3 reader must not hold capture.
     let attached = if c == LINK { POOL.attach_owed(c) } else { POOL.attach(c) };
     if attached {
         if let Some(wake) = PRODUCER_WAKE.get() {
@@ -164,16 +135,14 @@ pub fn attach(c: usize) -> bool {
     attached
 }
 
-/// A ring-3 reader slot: the task that holds it (0: free) and whether it has
-/// read its first frame. Slot `i` is the pool's cursor `1 + i`.
+/// A ring-3 reader slot: the task (0: free) and whether its first frame was read. Cursor `1 + i`.
 #[derive(Clone, Copy)]
 struct Holder {
     tid: u32,
     read: bool,
 }
 
-/// The holders of the ring-3 reader slots. A leaf lock, held to find or change
-/// a slot.
+/// Who holds each ring-3 reader slot. A leaf lock.
 static HOLDERS: SpinLock<[Holder; RING3_READERS]> = SpinLock::new([Holder { tid: 0, read: false }; RING3_READERS]);
 
 /// Does `tid` hold a reader slot?
@@ -254,11 +223,8 @@ impl azos_devif::Frame for Server {
         Out::ok(BYTES as u32)
     }
 
-    /// In order: the right (`READ`); the camera; for a task that is not yet a
-    /// reader, its class's `cam` effect (a task without it learns nothing of
-    /// the camera); the pool; the buffer (a bad one takes no frame); a reader
-    /// slot; the frame, copied under a reference that ends with the call.
-    /// A grant, a refusal and a task's first frame are `cam-capture` records.
+    /// `READ`, then the camera, then the `cam` effect for a new reader. The buffer
+    /// is checked first. Grant, refusal and a first frame are `cam-capture` records.
     fn next(&mut self, buf: Cap<frame::FrameBuf>) -> Out<Meta> {
         if let Err(o) = self.0.gate::<Meta>(CapPerms::READ) {
             return o;
