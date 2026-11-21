@@ -9,12 +9,12 @@ arch/api	6191	2125	391	191	437
 arch/facade	97	23	18	17	598
 arch/riscv	9632	1410	390	460	235
 arch/x86_64	20165	3226	1382	1000	278
-crates/core/abi	9054	3451	746	302	497
+crates/core/abi	9068	3462	746	302	497
 crates/core/actuation	10733	2746	539	927	392
 crates/core/azmod	1159	195	65	30	250
 crates/core/azos-config	689	81	22	39	206
 crates/core/bytepipe	398	36	18	13	168
-crates/core/caps	10465	2237	396	1455	391
+crates/core/caps	10472	2240	396	1455	391
 crates/core/channel	171	58	34	6	573
 crates/core/chaos	327	56	16	4	232
 crates/core/common	1514	325	162	54	357
@@ -32,7 +32,7 @@ crates/core/hyp-api	806	221	4	2	282
 crates/core/hyp-mon	3450	300	89	177	164
 crates/core/idl	1432	170	287	46	351
 crates/core/idl-macros	1467	79	58	48	126
-crates/core/image	1205	247	38	61	287
+crates/core/image	1459	293	38	61	269
 crates/core/inspect	959	115	46	19	188
 crates/core/ipc	23697	5340	592	1402	309
 crates/core/irq	2011	386	144	56	291
@@ -51,7 +51,7 @@ crates/core/limits/storage	8	0	0	2	250
 crates/core/limits/sys	8	0	0	2	250
 crates/core/linux-abi	2499	471	154	59	274
 crates/core/lx-loader	1966	298	102	66	237
-crates/core/mm	29364	4768	704	1454	236
+crates/core/mm	29476	4781	718	1460	236
 crates/core/ota	6547	1510	325	393	340
 crates/core/percpu	624	81	6	13	160
 crates/core/personality	395	82	27	4	286
@@ -60,7 +60,7 @@ crates/core/records	424	55	15	20	212
 crates/core/recovery	2369	183	96	112	165
 crates/core/rings	3233	558	316	171	323
 crates/core/safety-list	237	39	7	4	211
-crates/core/sched	40757	9506	1678	3892	370
+crates/core/sched	40930	9527	1681	3899	369
 crates/core/sched-core	1162	233	17	20	232
 crates/core/seclog	2964	387	155	55	201
 crates/core/stdrt	2729	350	201	120	246
@@ -136,7 +136,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	16172	3134	216	1505	300
 crates/net/tftp	687	139	11	53	295
-kernel	78820	8266	4197	8524	266
+kernel	78871	8268	4201	8529	266
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8560	1452	90	812	275
 userspace/bench/vssrv	45	3	16	2	467
