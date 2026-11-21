@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The repository index: what the configured package source offers, signed.
+//! The signed repository index, `INDEX.AZX`, of what a package source offers.
 //!
-//! One file, `INDEX.AZX`, next to the package the source rows name. It lists,
-//! per package, the newest version, the id of that build and optionally the
-//! lowest version still considered secure (`sec_floor`). It is signed by one of
-//! the device's signers and verified by the same steps as a package
-//! ([`crate::verify::authenticate`]): algorithm, signer, signature, and only
-//! then is a byte of the body read.
+//! One file beside the packages the source rows name. Per package it lists
+//! the newest version, the id of that build, and optionally the lowest
+//! version still considered secure (`sec_floor`). A device signer signs it.
+//! Verification is the same as a package ([`crate::verify::authenticate`]):
+//! algorithm, signer, signature. The body is not interpreted until that has
+//! passed.
 //!
 //! ```text
 //! offset size
@@ -21,8 +21,8 @@
 //! ```
 //!
 //! The signed message is [`DOMAIN`], the algorithm id (2 bytes LE) and the
-//! SHA-256 of the body, so a package signature cannot be replayed as an index
-//! and the reverse. The body is a strict subset of TOML:
+//! SHA-256 of the body. A package signature cannot be replayed as an index,
+//! or the reverse. The body is a strict subset of TOML:
 //!
 //! ```toml
 //! format = 1
@@ -32,26 +32,22 @@
 //! version = "1.3.0"                  # newest build on offer
 //! sec_floor = "1.2.0"                # optional: below this is not secure
 //! id = "<64 hex>"                    # Package::id of that build
-//! file = "ACMEV130.PKG"              # next to the index; [A-Za-z0-9._-]{1,32}
+//! file = "ACMEV130.PKG"              # next to the index, [A-Za-z0-9._-]{1,32}
 //! ```
 //!
-//! # What an index can and cannot do
+//! An index cannot install. `upgrade` fetches the package it names, pins it
+//! by `id`, and verifies and admits it like any other package. An entry
+//! applies only to a package installed under that same signer. A name
+//! installed from another signer is [`Availability::OtherSigner`], so one
+//! signer cannot raise the floor of, or push an upgrade onto, another
+//! author's package.
 //!
-//! It cannot install anything: `upgrade` fetches the package it names, pins it
-//! by `id`, and verifies and admits it exactly as any package, so an index can
-//! point at a build but never vouch for one. It can only speak about packages
-//! installed under ITS OWN signer: an entry for a name installed from another
-//! signer is ignored ([`Availability::OtherSigner`]), so a signer cannot raise
-//! the floor of, or push an upgrade onto, another author's package.
-//!
-//! # Versions
-//!
-//! An ordering needs a grammar. A version that has one to four dot-separated
-//! decimal components (each at most 65535, no leading zero) is a [`Version`]
-//! and compares component by component, missing components being 0. Any other
-//! package version (`1.0-rc1`) is valid metadata but unordered: it is reported
-//! as such, `upgrade` refuses it, and the floor check treats it as below the
-//! floor (an unknown cannot be shown secure).
+//! A version with one to four dot-separated decimal components (each at most
+//! 65535, no leading zero) is a [`Version`]. Comparison is component by
+//! component, and a missing component is 0. Anything else (`1.0-rc1`) is
+//! valid metadata but unordered. It is reported that way, `upgrade` refuses
+//! it, and a floor check treats it as not met. An unknown version cannot be
+//! shown secure.
 
 use core::fmt;
 use core::ops::ControlFlow;
@@ -65,19 +61,19 @@ use crate::verify::{authenticate, AuthError};
 
 /// `AZIX`.
 pub const MAGIC: [u8; 4] = *b"AZIX";
-/// The only container format: its major.
+/// Container major of an index file. Only 1 is accepted.
 pub const FORMAT: u16 = 1;
-/// The container format's minor: the additions since its major.
+/// Container minor. Still zero.
 pub const FORMAT_MINOR: u16 = 0;
-/// The only body format: its major.
+/// Body major. Only 1 is accepted.
 pub const BODY_FORMAT: u32 = 1;
-/// The body format's minor: the additions since its major.
+/// Body minor. Still zero.
 pub const BODY_FORMAT_MINOR: u32 = 0;
-/// Bytes before the key.
+/// Header size, up to the key.
 pub const HEADER_LEN: usize = 16;
-/// The domain tag of the signed message.
+/// Domain tag, distinct from a package's.
 pub const DOMAIN: [u8; 12] = *b"azos-idx-v1\0";
-/// Bytes of the signed message: tag, algorithm, SHA-256 of the body.
+/// Signed-message length: tag, algorithm, body digest.
 pub const MESSAGE_LEN: usize = DOMAIN.len() + 2 + 32;
 /// Entries one index may list (Kconfig `PKG_INDEX_MAX_ENTRIES`).
 pub const MAX_ENTRIES: usize = azos_limits::PKG_INDEX_MAX_ENTRIES as usize;
@@ -205,7 +201,7 @@ impl From<AuthError> for IndexWhy {
     }
 }
 
-/// The message the signer signs.
+/// What the signer signs: domain tag, algorithm id, body hash.
 pub fn message(alg_id: u16, body: &[u8]) -> [u8; MESSAGE_LEN] {
     let mut m = [0u8; MESSAGE_LEN];
     m[..12].copy_from_slice(&DOMAIN);
@@ -259,9 +255,9 @@ fn version_value(v: &[u8]) -> Result<Version, IndexWhy> {
     Version::parse(text).map_err(|_| IndexWhy::Value)
 }
 
-/// Read the whole body, calling `f` with each entry in turn; `Break` stops the
-/// walk (the totals are then partial). The body is checked to the byte on
-/// every walk, so the walk that finds an entry is the one that validated it.
+/// Walk the body in order and hand each entry to `f`. `Break` stops early,
+/// and the counts then cover only what was seen. Every walk rechecks the
+/// body, so the walk that finds an entry is the walk that validated it.
 fn walk<'a>(
     body: &'a str,
     mut f: impl FnMut(usize, &Entry<'a>) -> ControlFlow<()>,
@@ -298,7 +294,7 @@ fn walk<'a>(
             if !name_ok(name) {
                 return Err(IndexWhy::Value);
             }
-            // The name was checked as ASCII above, and sits inside `body`.
+            // name_ok only accepts ASCII, and these bytes live in `body`.
             let name = core::str::from_utf8(name).map_err(|_| IndexWhy::Text)?;
             if prev.is_some_and(|p| p >= name) {
                 return Err(IndexWhy::Repeated);
@@ -433,7 +429,7 @@ impl<'p> Index<'p, '_> {
         found
     }
 
-    /// This index as the mark that records it.
+    /// The mark that records this index.
     pub fn mark(&self) -> Mark {
         Mark { serial: self.serial, digest: u64::from_be_bytes(self.digest[..8].try_into().unwrap_or([0; 8])) }
     }
@@ -587,11 +583,11 @@ pub fn upgrade_entry<'p>(a: &Assessment<'p>) -> Result<Entry<'p>, UpgradeWhy> {
     }
 }
 
-/// May `cand` (a package verified under signer `cand_signer`, with id
-/// `cand_id`) replace `installed`, given the index's `entry` for it?
+/// Whether `cand` (verified under signer `cand_signer`, id `cand_id`) is the
+/// build `entry` names as the replacement for `installed`.
 ///
-/// Never decides whether the package is acceptable on this device: the normal
-/// verification and admission do, after this.
+/// Stops short of device admission. Verification and admission still run
+/// after this.
 pub fn check_upgrade(
     installed: &Installed<'_>,
     entry: &Entry<'_>,
@@ -625,8 +621,6 @@ pub fn check_upgrade(
     Ok(())
 }
 
-// ── One index per signer, and the device's memory of it ──────────────────────
-
 /// The file name, in the staging volume's root, of the index signed by the key
 /// whose id is `key_id`: `I`, seven hex digits of the id, `.AZX`. One slot per
 /// signer, so one signer's index can neither replace another's nor use up its
@@ -648,10 +642,9 @@ pub fn slot_name_ok(name: &[u8]) -> bool {
         && name[1..8].iter().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(c))
 }
 
-/// A signer as the device's memory names it: the first sixteen bytes of its key
-/// id (the topology refuses two signers whose ids agree on the first 28 bits,
-/// the slot name, so the name is unambiguous and cannot be ground against
-/// another signer's).
+/// How the device's memory names a signer: the first sixteen bytes of the
+/// key id. The topology refuses two signers that share the first 28 bits
+/// (the slot name), so this prefix cannot belong to two signers.
 pub type SignerKey = [u8; 16];
 
 /// The memory key of the signer whose key id is `key_id`.
@@ -671,12 +664,12 @@ pub fn name_hash(signer: &SignerKey, name: &str) -> u64 {
     u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
 }
 
-/// The floors of `ix` the device is to remember for its signer `signer`: the
-/// ones of the packages staged under it and the ones it remembers already
-/// (`staged` and `remembered` answer by [`name_hash`]), with the values `ix`
-/// names, the remembered ones first. A remembered floor therefore stays while
-/// the signer's mark stands, whether or not its package is staged this boot,
-/// and leaves only when an index stops flooring the package.
+/// Floors of `ix` to remember for `signer`: packages staged under that
+/// signer, and floors already remembered, remembered ones first. `staged`
+/// and `remembered` answer by [`name_hash`], and the values are the ones
+/// `ix` names. A remembered floor stays while the signer's mark stands, even
+/// if that package is not staged this boot, and drops only when an index
+/// stops flooring it.
 ///
 /// **Canary** `pkg-floor-forget-canary`: only the staged packages' floors, so a
 /// boot without the package forgets its floor.
@@ -745,12 +738,12 @@ pub struct Taken {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u64)]
 pub enum MarkEvent {
-    /// Admit: the index was judged by and remembered. Refuse: no index at or
-    /// above the one remembered; the remembered floors stand.
+    /// Admit: the index was checked and remembered. Refuse: no index at or
+    /// above the one remembered, and the remembered floors still stand.
     Judged = 0,
-    /// Refuse: the index was judged by and not remembered (the first number
-    /// says why, [`MarkErr::recorded`]: 1 the table is full, 2 the write
-    /// failed, 3 the memory did not read).
+    /// Refuse: the index was checked and not remembered. The first number is
+    /// [`MarkErr::recorded`]: 1 the table is full, 2 the write failed, 3 the
+    /// memory did not read.
     NotRemembered = 1,
     /// Refuse: the memory was written before and no copy of it reads whole
     /// (the first number: 0 damaged, 1 erased, all zero on a provisioned
@@ -759,11 +752,11 @@ pub enum MarkEvent {
     /// Refuse: the index was remembered without its last floors (the first
     /// number), past the signer's quota.
     OverQuota = 3,
-    /// Refuse: a sector of the memory could not be read; nothing is written
+    /// Refuse: a sector of the memory could not be read. Nothing is written
     /// to it this boot.
     Unreadable = 4,
     /// Refuse: a bank written before does not read whole (the first number
-    /// says which) and is ignored; the other one stands.
+    /// says which). It is ignored, and the other one stands.
     BankIgnored = 5,
     /// Admit: the index was remembered into a memory that was lost when the
     /// boot began, so nothing held it against an older one: whichever signed
@@ -791,12 +784,12 @@ pub trait Marks {
     /// [`name_hash`], from [`floors_to_remember`]) as its floors, in place of
     /// what was remembered for the signer. All or nothing.
     fn accept(&self, signer: &SignerKey, mark: Mark, floors: &[(u64, Version)]) -> Result<Taken, MarkErr>;
-    /// What the reading of the memory found wrong.
+    /// What went wrong while reading the memory.
     fn condition(&self) -> Condition {
         Condition::default()
     }
-    /// The memory was written before and no copy of it can be read now (media
-    /// damage): what it held is gone. Nothing is remembered until the next
+    /// The memory was written before, and no copy of it reads (media damage).
+    /// What it held is gone. Nothing is remembered until the next
     /// [`accept`](Self::accept) writes it again.
     fn lost(&self) -> bool {
         self.condition().lost
@@ -958,9 +951,9 @@ impl MarkTable {
     }
 
     /// The table as one bank of generation `gen`: [`sectors`](Self::sectors)
-    /// sectors, each with the generation, its place in the bank, the digest of the
-    /// WHOLE bank and its own tag, so a bank is whole only when every sector is
-    /// there, of one generation and agreeing with the digest.
+    /// sectors. Each carries the generation, its place in the bank, the digest
+    /// of the whole bank and its own tag. The bank is whole only when every
+    /// sector is present, shares that generation, and agrees with the digest.
     pub fn encode_bank(&self, gen: u32) -> [[u8; SECTOR]; BANK_SECTORS_MAX] {
         let mut out = [[0u8; SECTOR]; BANK_SECTORS_MAX];
         let digest = self.bank_digest(gen);
@@ -1025,7 +1018,7 @@ impl MarkTable {
     }
 }
 
-/// What the reading of the marks found besides what it read.
+/// What was wrong with the medium, apart from the table that was recovered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Condition {
     /// A sector could not be read (not the same as one that reads and is
@@ -1049,7 +1042,7 @@ pub struct Condition {
     pub erased: bool,
 }
 
-/// The reserved tail as the marks need it.
+/// The medium's reserved tail, as the mark store reads and writes it.
 pub trait Tail {
     /// Whether the medium has a records store at all.
     fn writable(&self) -> bool;
@@ -1083,10 +1076,10 @@ fn sector_gen(s: &[u8; SECTOR]) -> Option<u32> {
     ok.then(|| u32::from_le_bytes([s[5], s[6], s[7], s[8]]))
 }
 
-/// The marks over a [`Tail`]: two banks, written one after the other. The bank
-/// that holds the newest valid copy is never written; the other one is written
-/// whole, and it wins the moment its last sector verifies, so no cut or tear of
-/// a write leaves fewer marks than before.
+/// Marks kept in a [`Tail`]: two banks, written one after the other. The bank
+/// holding the newest valid copy is not the one written. The spare is written
+/// whole and becomes current once its last sector verifies. A torn write
+/// cannot leave fewer marks than there were.
 pub struct MarkStore<T: Tail> {
     tail: T,
     sectors: usize,
@@ -1094,19 +1087,20 @@ pub struct MarkStore<T: Tail> {
 }
 
 impl<T: Tail> MarkStore<T> {
-    /// Read the marks from `tail`: banks of `sectors` sectors, `quota` floors
-    /// per signer. A bank that fails its digest, or any sector of it, is
-    /// ignored (never read as zeros) and the other one stands; two that fail
-    /// are lost unless every sector is zero on a medium that was never
-    /// provisioned, which nothing was written on. A sector that cannot be read
-    /// makes its bank fail, and the boot write nothing.
+    /// Read the marks from `tail`. Each bank is `sectors` long, with `quota`
+    /// floors per signer. A bank that fails its digest, or any sector of it,
+    /// is ignored and is not treated as zeros. The other bank stands. If both
+    /// fail, the memory is lost, unless every sector is zero on a medium that
+    /// was never provisioned (nothing has been written). A sector that cannot
+    /// be read fails its bank, and this boot writes nothing.
     pub fn load(tail: T, sectors: usize, quota: usize) -> Self {
         let mut st = State { table: MarkTable::new(sectors, quota), gen: 0, bank: None, spare: 0, cond: Condition::default() };
         let n = st.table.sectors();
         if tail.writable() {
-            // One bank at a time, and the newest whole table straight into
-            // `st`: this runs on the kernel's boot stack. Per bank: all zero,
-            // how many sectors verify on their own, and whether it is whole.
+            // Newest whole table goes straight into `st`, one bank at a time.
+            // This runs on the kernel's boot stack. For each bank, remember
+            // whether it is all zero, how many sectors verify on their own,
+            // and whether the bank is whole.
             let (mut blank, mut valid, mut whole, mut newest) = ([true; 2], [0usize; 2], [false; 2], 0);
             let (mut unread, mut seen_gen, mut stray) = ([false; 2], [None::<u32>; 2], [false; 2]);
             let mut raw = [[0u8; SECTOR]; BANK_SECTORS_MAX];
@@ -1136,10 +1130,10 @@ impl<T: Tail> MarkStore<T> {
                     }
                 }
             }
-            // A bank with a sector that did not read could be a whole newer
-            // table, unless a sector of it that reads is not one of a bank's
-            // (a bank is written whole), or has a lower generation, and
-            // another bank reads whole.
+            // An unread sector might still belong to a newer whole bank. It
+            // does not when another bank reads whole and a sector of this one
+            // that does read is stray (banks are written whole) or carries a
+            // lower generation.
             st.cond.untrusted = !cfg!(feature = "pkg-unreadable-canary")
                 && (0..2).any(|b| {
                     unread[b] && !(st.bank.is_some() && (stray[b] || seen_gen[b].is_some_and(|g| g < newest)))
@@ -1188,9 +1182,9 @@ impl<T: Tail> Marks for MarkStore<T> {
         if next == st.table && !st.cond.lost && !st.cond.untrusted {
             return Ok(taken);
         }
-        // What did not read may be the newest copy: a write now could go over
-        // it, unless the table is untrusted anyway: the signed index being
-        // accepted then rewrites the memory over the bank that reads whole.
+        // What did not read may be the newest copy, so a write could overwrite
+        // it. When the table is already untrusted, the signed index being
+        // accepted rewrites the memory over the bank that reads whole.
         if st.cond.unreadable && !st.cond.untrusted {
             return Err(MarkErr::Unreadable);
         }
@@ -1227,10 +1221,10 @@ pub enum Floors<'p, 'a> {
     None,
 }
 
-/// The floors of signer `signer_index` of `topo`, from the bytes of its slot
-/// (`None` when the file is not there) and the mark the device holds for it.
-/// The second part is the mark to record when the index is newer than the one
-/// remembered.
+/// Floors of signer `signer_index` of `topo`, from the bytes of its slot
+/// (`None` when the file is not there) and the mark the device holds.
+/// The second value is the mark to record when this index is newer than the
+/// one remembered.
 ///
 /// **Canary** `pkg-mark-canary`: the device remembers nothing, so a replayed or
 /// deleted index passes as the first one.
