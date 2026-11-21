@@ -3806,6 +3806,8 @@ sysimage_row() { # sysimage_row <riscv64|aarch64> <shared|tampered>
 }
 par "sysimage: shared boot (riscv64)" sysimage_row riscv64 shared
 par "sysimage: tampered boot (riscv64)" sysimage_row riscv64 tampered
+par "sysimage: shared boot (aarch64)" sysimage_row aarch64 shared
+par "sysimage: tampered boot (aarch64)" sysimage_row aarch64 tampered
 # ── ramfb on a slid kernel (riscv64, DRV_DISPLAY_RAMFB) ──────────────────
 #
 # QEMU's ramfb reads guest physical memory: the framebuffer address and the

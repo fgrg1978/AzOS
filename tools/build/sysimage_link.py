@@ -189,6 +189,7 @@ def layout(isa, image_base, base, upcalls):
     return f"""SECTIONS {{
   . = {image_base:#x} + SIZEOF_HEADERS;
   .note.azos.abi : {{ *(.note.azos.abi) }}
+  .note.gnu.property : {{ *(.note.gnu.property) }}
   .dynsym : {{ *(.dynsym) }}
   .gnu.hash : {{ *(.gnu.hash) }}
   .hash : {{ *(.hash) }}
