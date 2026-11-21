@@ -1,19 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Device and input contexts (xHCI 1.2, section 6.2).
+//! Device and input contexts (xHCI 1.2, section 6.2). Entry size is 32 or 64
+//! (HCCPARAMS1.CSZ); assuming 32 misplaces every endpoint on a 64-byte controller.
 //!
-//! A controller reports HCCPARAMS1.CSZ: its context entries are 32 or 64
-//! bytes. Everything here takes the entry size; a driver that assumed 32
-//! would put the endpoint contexts at the wrong offsets on a 64-byte
-//! controller and the controller would read garbage as an endpoint.
-//!
-//! Layouts, with `S` the entry size:
-//!
-//! - device context: slot context at `0`, endpoint context of device context
-//!   index (DCI) `n` at `S * n` (DCI 1 is endpoint 0, then OUT before IN: DCI
-//!   `2*ep + dir_in`);
-//! - input context: the input control context at `0`, the slot context at
-//!   `S`, DCI `n` at `S * (n + 1)`.
+//! With `S` the entry size: device context has the slot at 0 and DCI `n` at
+//! `S * n` (DCI 1 is endpoint 0, then `2*ep + dir_in`). Input context has the
+//! control context at 0, the slot at `S`, DCI `n` at `S * (n + 1)`.
 
 use super::regs::Speed;
 use crate::hw::DmaBuf;
@@ -39,8 +31,7 @@ pub const SLOT_DEFAULT: u8 = 1;
 pub const SLOT_ADDRESSED: u8 = 2;
 pub const SLOT_CONFIGURED: u8 = 3;
 
-/// The device context index of endpoint address `ep` (bit 7 = IN): 1 for
-/// endpoint 0 (control, both directions), `2*n + dir_in` otherwise.
+/// DCI of endpoint address `ep` (bit 7 = IN): 1 for endpoint 0, else `2*n + dir_in`.
 pub fn dci(ep: u8) -> u8 {
     let n = ep & 0x0f;
     if n == 0 {
@@ -94,8 +85,7 @@ pub struct SlotParams {
     pub entries: u8,
     pub root_port: u8,
     pub num_ports: u8,
-    /// The high-speed hub whose transaction translator serves a low/full
-    /// speed device: its slot id and the port number on it. 0, 0 for none.
+    /// High-speed hub (slot, port) whose translator serves a low/full device. 0, 0 for none.
     pub tt_slot: u8,
     pub tt_port: u8,
     pub ttt: u8,
@@ -115,8 +105,7 @@ pub struct EpParams {
     pub dcs: bool,
 }
 
-/// Write the input control context: endpoints to drop (`drop`) and to add
-/// (`add`), bit `n` for DCI `n`; bit 0 of `add` is the slot context.
+/// Input control context: bit `n` of `drop`/`add` is DCI `n`. Bit 0 of `add` is the slot.
 pub fn write_input_control(buf: &DmaBuf, l: &Layout, drop: u32, add: u32) {
     let o = l.input_control();
     for i in (0..l.size).step_by(4) {
@@ -153,8 +142,7 @@ pub fn write_ep(buf: &DmaBuf, off: usize, l: &Layout, p: &EpParams) {
     buf.w32(off + 16, p.avg_trb_len as u32 | (p.max_esit & 0xffff) << 16);
 }
 
-/// Change only the max packet size of an endpoint context (Evaluate Context
-/// after the device descriptor revealed endpoint 0's real size).
+/// Change only the max packet size (Evaluate Context after the device descriptor names endpoint 0's).
 pub fn set_ep_mps(buf: &DmaBuf, off: usize, mps: u16) {
     let d1 = buf.r32(off + 4);
     buf.w32(off + 4, (d1 & 0xffff) | (mps as u32) << 16);
@@ -171,11 +159,7 @@ pub fn slot_state(buf: &DmaBuf, off: usize) -> (u8, u8) {
     ((d3 >> 27) as u8, d3 as u8)
 }
 
-/// The endpoint context's interval field for a bInterval, by speed
-/// (xHCI 1.2 section 6.2.3.6): high and super speed interrupt endpoints use
-/// bInterval - 1 as an exponent of 125 us; low and full speed ones give
-/// milliseconds, which the field expresses as the nearest power-of-two number
-/// of 125 us frames (so 3 to 10).
+/// Interval field for bInterval (xHCI 1.2 §6.2.3.6). High/super interrupt: `bInterval - 1` as a 125 µs exponent. Low/full: milliseconds, as the nearest power of two in 125 µs frames (3..=10).
 pub fn interval_field(speed: Speed, b_interval: u8) -> u8 {
     let b = b_interval.max(1);
     match speed {
@@ -189,10 +173,7 @@ pub fn interval_field(speed: Speed, b_interval: u8) -> u8 {
     }
 }
 
-/// The interval field for an isochronous endpoint (xHCI 1.2 section 6.2.3.6):
-/// bInterval is the exponent of the period for every speed (`2^(b-1)` frames
-/// of 1 ms at full speed, of 125 us above it), and the field counts 125 us
-/// units, so a full speed endpoint's exponent is raised by 3.
+/// Isochronous interval field (xHCI 1.2 §6.2.3.6). bInterval is `2^(b-1)` frames (1 ms at full speed, 125 µs above). The field counts 125 µs, so full speed adds 3 to the exponent.
 pub fn interval_field_isoch(speed: Speed, b_interval: u8) -> u8 {
     let e = b_interval.clamp(1, 16) - 1;
     match speed {

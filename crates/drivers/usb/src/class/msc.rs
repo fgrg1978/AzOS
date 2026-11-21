@@ -1,90 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The mass-storage class driver: a USB stick (or any SCSI-transparent
-//! Bulk-Only disk) as a block device.
+//! Mass-storage: a SCSI-transparent Bulk-Only disk (class 8 / subclass 6 / protocol 0x50).
+//! SCSI is `azos_scsi`. The block adapter wraps one [`Msc`]; the `usb` task calls [`Msc::service`].
 //!
-//! It is a class driver like the lister ([`crate::listing`]): it serves
-//! [`UsbClass`], claims one interface of class 8 / subclass 6 / protocol 0x50,
-//! and moves data only through the pipes the core opened for that claim. The
-//! SCSI commands and the wrappers around them are `azos_scsi` (the same crate
-//! the gadget serves them from), so the two ends cannot drift apart.
+//! Bulk-Only is CBW, optional data, CSW, then the next command. [`Msc::take`] is `Busy` while one
+//! is held. One transfer per pipe.
 //!
-//! # Where it sits
+//! BBB §6.6–§6.7: a stalled data stage is cleared and the CSW read; a stalled CSW is retried once;
+//! status 1 does REQUEST SENSE. UNIT ATTENTION is retried once, except a medium change (28h / 3Ah,
+//! `USB_MSC_MEDIUM_CHANGE`), which forgets the capacity and re-identifies. Anything else, a bad CSW,
+//! a phase error, or `USB_MSC_TIMEOUT_MS` is Reset Recovery (§5.3.4): reopen the bulk pipes (a transfer
+//! the device never finished must not keep writing the staging buffer), Mass Storage Reset, CLEAR_FEATURE
+//! on both endpoints, then the CBW again. One recovery per command; a second or a failed recovery fails
+//! the disk and leaks the staging buffer until unplug. Identification does not recover.
 //!
-//! This file is the protocol and nothing else: it holds no lock, reaches no
-//! hardware, and is shaped like the block layer's `HwQueue` (`take`, `start_*`,
-//! `reap`, `copy_out`, `release`) without naming it, as `azos_nvme` is the wire
-//! half of `block/src/nvme.rs`. The block-layer adapter wraps one [`Msc`] in a
-//! lock and forwards `HwQueue` to it; the `usb` task calls
-//! [`Msc::session_wanted`] / [`Msc::open`] after each turn of the core, and
-//! [`Msc::service`] advances whatever is in flight.
-//!
-//! # One command at a time
-//!
-//! Bulk-Only Transport has no tags: a command is a CBW on bulk-OUT, an
-//! optional data stage, and a CSW on bulk-IN, and the next command may not
-//! start before the CSW (UAS exists to lift this). The depth is therefore 1,
-//! stated by [`Msc::take`] answering `Busy` while a command is held. The
-//! block layer's merging is what makes that cost little: a run of adjacent
-//! requests is one READ(10) of up to [`Msc::caps`]`.max_sectors`.
-//!
-//! One transfer is outstanding per pipe at a time; each stage of a command is
-//! submitted when the previous one completes, so a read takes three turns of
-//! the core (CBW, data, CSW), a flush two.
-//!
-//! # Errors (BBB §6.6, §6.7)
-//!
-//! - A data stage that STALLs: the halt is cleared (CLEAR_FEATURE on the
-//!   control pipe) and the CSW is read; the command then fails.
-//! - A CSW that STALLs: cleared and read once more; a second stall fails.
-//! - CSW status 1 (command failed): REQUEST SENSE, then the command fails; a
-//!   UNIT ATTENTION is retried once (a reset is reported to the first command
-//!   after it, then cleared). A medium change (UNIT ATTENTION 28h, NOT READY
-//!   3Ah; Kconfig `USB_MSC_MEDIUM_CHANGE`) is not retried: the command fails,
-//!   the capacity is forgotten and the unit is identified again, so what was
-//!   mounted from the old medium is retired and the new one mounted afresh.
-//! - Anything else, an invalid or unmatched CSW, a phase error (status 2), a
-//!   transfer that fails otherwise, or a command that outlives
-//!   `USB_MSC_TIMEOUT_MS`: **Reset Recovery** (§5.3.4). The bulk pipes are
-//!   closed and opened again through a session ([`Msc::session_wanted`] asks
-//!   for one, [`Msc::open`] does it): that recalls a transfer the device never
-//!   finished (the controller drops the endpoint, so nothing more is written
-//!   into the staging buffer) and starts the host's side of both endpoints
-//!   over. Then, on the control pipe, Bulk-Only Mass Storage Reset, and
-//!   CLEAR_FEATURE(ENDPOINT_HALT) on bulk-IN and on bulk-OUT; the command is
-//!   then started again from its CBW. One recovery per command: a command
-//!   that needs a second, or a recovery that fails (a control stage that does
-//!   not complete, or completes with an error), **fails** the disk: every
-//!   command it holds finishes `Io`, [`Msc::take`] answers `Dead`, and the
-//!   staging memory stays allocated (a control transfer it could not recall
-//!   may still be in the controller) until the device is unplugged. While the
-//!   unit is being identified there is no recovery: a stick that cannot
-//!   answer INQUIRY or READ CAPACITY is failed at once.
-//!
-//! # Flush, FUA
-//!
-//! `FUA` is native in the block layer's contract, but a stick's cache is
-//! flushed with SYNCHRONIZE CACHE(10), not with a bit on WRITE(10) that many
-//! bridges ignore: a write with FUA is a WRITE(10) followed by a
-//! SYNCHRONIZE CACHE(10) under the same command. A device that answers INVALID
-//! COMMAND OPERATION CODE to it has no cache to flush: that is success after a
-//! FUA write and [`IoStatus::Unsupported`] for a flush of its own.
-//!
-//! # Memory
-//!
-//! The data stage uses one staging buffer of `USB_MSC_XFER_KB` (plus a page
-//! for the wrappers), allocated through [`Memory`] when the device is opened
-//! and given back at unplug. A write is copied into it by [`Msc::start_write`],
-//! a read out of it by [`Msc::copy_out`]; the cache maintenance of a
-//! non-coherent master is this driver's ([`Memory::to_device`] before a
-//! stage the device reads, [`Memory::from_device`] after one it wrote).
-//!
-//! # Limits
-//!
-//! One disk at a time (a second stick is declined `BUSY`), LUN 0 only,
-//! 512-byte blocks, READ CAPACITY(10) (media up to 2 TiB), no UAS (an
-//! interface of protocol 0x62 is declined and counted in
-//! [`Msc::uas_declined`]).
+//! FUA is WRITE(10) plus SYNCHRONIZE CACHE(10). INVALID OPCODE on the cache command means no cache.
+//! One disk, LUN 0, 512-byte blocks, READ CAPACITY(10) (to 2 TiB). UAS (0x62) is declined.
 
 use azos_devif::outcome::{BAD_ARGUMENT, BUSY, OK, UNSUPPORTED};
 use azos_devif::Out;
@@ -106,8 +37,7 @@ use azos_rings::Push;
 
 /// Bytes of the data staging buffer (Kconfig `USB_MSC_XFER_KB`).
 const STAGE_BYTES: usize = azos_limits::USB_MSC_XFER_KB as usize * 1024;
-/// How long one command may take, and how long a unit may take to become
-/// ready, in microseconds (Kconfig `USB_MSC_TIMEOUT_MS`).
+/// Microseconds one command, and a unit becoming ready, may take (`USB_MSC_TIMEOUT_MS`).
 const TIMEOUT_US: u64 = azos_limits::USB_MSC_TIMEOUT_MS as u64 * 1000;
 /// Gap between two TEST UNIT READY while a unit is becoming ready.
 const READY_RETRY_US: u64 = 100_000;
@@ -167,8 +97,7 @@ pub enum Fail {
     NotReady,
     /// READ CAPACITY gave a medium this driver does not drive.
     Capacity(CapacityError),
-    /// A stage failed in a way only Reset Recovery repairs: a transfer
-    /// error, an invalid or unmatched CSW, a phase error.
+    /// Only Reset Recovery repairs this: a transfer error, a bad CSW, or a phase error.
     Transport,
     /// A command did not finish in `USB_MSC_TIMEOUT_MS`.
     Timeout,
@@ -201,24 +130,19 @@ pub const fn state_code(s: State) -> u8 {
     }
 }
 
-/// What a look at the unit's state ([`state_code`] of the last look, the state
-/// now, whether the medium-change count moved) means for what was made of it.
+/// What changed since the last look: [`state_code`] then, the state now, and whether the medium-change count moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Look {
     Nothing,
     /// The unit became ready.
     Ready,
-    /// A disk that was there stopped being usable: what was mounted from it
-    /// is retired. An unplug, a failure that is not one, or a medium change
-    /// that identifies the unit again all end a ready disk.
+    /// A disk that was usable is not. An unplug, a hard failure, or a medium change that re-identifies all end it.
     Gone,
-    /// The medium changed and the unit was ready again before the next look:
-    /// [`Look::Gone`] then [`Look::Ready`].
+    /// The medium changed and the unit was ready again before the next look: [`Look::Gone`] then [`Look::Ready`].
     Swapped,
 }
 
-/// See [`Look`]. The unplug's turn often cleans up at once (`Idle`, not
-/// `Failed(Gone)` first): any state but idle before it was a disk.
+/// See [`Look`]. An unplug often lands on `Idle` in the same turn: any state but idle was a disk.
 pub const fn look(was: u8, now: State, medium_moved: bool) -> Look {
     let code = state_code(now);
     if was == code {
@@ -247,8 +171,7 @@ enum Phase {
     ClearData,
     /// CLEAR_FEATURE(ENDPOINT_HALT) on bulk-IN, then the CSW again.
     ClearCsw,
-    /// Reset Recovery on the control pipe: Bulk-Only Mass Storage Reset,
-    /// then CLEAR_FEATURE(ENDPOINT_HALT) on bulk-IN, then on bulk-OUT.
+    /// Reset Recovery: Bulk-Only Mass Storage Reset, then CLEAR_FEATURE(ENDPOINT_HALT) on bulk-IN, then bulk-OUT.
     Reset,
     ResetIn,
     ResetOut,
@@ -388,16 +311,13 @@ pub struct Msc<'q, M: Memory, C: Clock> {
     next_try_us: u64,
     uas_declined: u32,
     busy_declined: u32,
-    /// Kconfig `USB_MSC_MEDIUM_CHANGE`: a medium change reported under an I/O
-    /// re-probes the unit instead of being retried through.
+    /// `USB_MSC_MEDIUM_CHANGE`: a medium change under I/O re-probes the unit instead of retrying.
     medium_change: bool,
-    /// Medium changes seen; a change that completes between two looks at the
-    /// state is still visible as a different number.
+    /// Medium changes seen. One that completes between two looks stays visible as a different number.
     medium_gen: u32,
     /// A transfer went into a pipe since [`Msc::take_submitted`] last asked.
     submitted: bool,
-    /// Reset Recovery waits for a session to reopen the bulk pipes in, and
-    /// why it started (what the disk fails with if the recovery does).
+    /// Reset Recovery is waiting for a session to reopen the bulk pipes, and why it started.
     reopen: Option<Fail>,
     /// Reset Recoveries that brought the disk back.
     recoveries: u32,
@@ -405,9 +325,7 @@ pub struct Msc<'q, M: Memory, C: Clock> {
 }
 
 impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
-    /// A driver with no device. `mask` is the controller's DMA mask (the
-    /// staging buffer is allocated under it), `rings` the pipe rings the core
-    /// indexes by pipe number.
+    /// A driver with no device. `mask` is the DMA mask the staging buffer is allocated under; `rings` are indexed by pipe number.
     pub fn new(mem: M, clock: C, mask: u64, rings: &'q [PipeRings]) -> Self {
         Msc {
             mem,
@@ -439,10 +357,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         }
     }
 
-    /// The rule to register it under: interfaces of class 8, subclass 6. The
-    /// protocol is not part of the rule so that a UAS interface (0x62) is
-    /// seen, counted and declined by [`UsbClass::attach`], not silently
-    /// skipped.
+    /// Class 8, subclass 6. Protocol is not in the rule, so UAS (0x62) is seen and declined in [`UsbClass::attach`].
     pub const fn rule() -> Match {
         Match {
             scope: Scope::Interface,
@@ -477,20 +392,12 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.recoveries
     }
 
-    /// Whether a transfer was put into a pipe since the last call. The core
-    /// moves it to the controller on its next turn: whoever runs the core
-    /// (the `usb` task, asleep for its poll period) is woken when this is
-    /// true, so a command is not held up by the period.
+    /// A transfer was queued since the last call. The core submits it next, so the `usb` task is woken.
     pub fn take_submitted(&mut self) -> bool {
         core::mem::take(&mut self.submitted)
     }
 
-    // ---- Binding ----
-
-    /// The claim to open a session for: set by [`UsbClass::attach`] (the
-    /// pipes are to be opened) and by a Reset Recovery (the bulk pipes are to
-    /// be opened again), cleared by [`Msc::open`]. The `usb` task asks after
-    /// each turn of the core.
+    /// Claim whose pipes should be opened: set by attach and by Reset Recovery, cleared by [`Msc::open`].
     pub fn session_wanted(&self) -> Option<Claim> {
         let wanted = self.state == State::Claimed || (self.state == State::Ready && self.reopen.is_some());
         if wanted && !self.gone { self.claim } else { None }
@@ -502,9 +409,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.owed.take()
     }
 
-    /// Through `dev` (the session of [`Msc::session_wanted`]): open the pipes
-    /// of the claimed interface and start identifying the unit, or reopen the
-    /// bulk pipes of a Reset Recovery and send its control requests.
+    /// Open the claimed interface and start identification, or reopen the bulk pipes of a Reset Recovery.
     pub fn open(&mut self, dev: &mut dyn UsbDevice) {
         match self.state {
             State::Claimed => match self.open_pipes(dev) {
@@ -522,12 +427,8 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         }
     }
 
-    /// Close the bulk pipes and open them again: a transfer still in the
-    /// controller is dropped with its endpoint, and both endpoints start over
-    /// on the host's side (the device's are cleared by the recovery's
-    /// CLEAR_FEATUREs). Each pipe is closed before its ends are let go of,
-    /// and its completions drained after: a completion the close itself posts
-    /// would otherwise keep the ring from ever being handed out again.
+    /// Close and reopen the bulk pipes so a transfer still in the controller is dropped with its endpoint.
+    /// Close before releasing the ends, and drain after: a completion the close posts must not pin the ring.
     fn reopen_bulk(&mut self, dev: &mut dyn UsbDevice) -> Result<(), Fail> {
         let Some(Pipes { ctl, mut bin, mut bout, ep_in, ep_out }) = self.pipes.take() else { return Err(Fail::Pipe) };
         for e in [&mut bin, &mut bout] {
@@ -541,8 +442,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
                 Ok(())
             }
             (a, b) => {
-                // Nothing is queued on what did open: give it back. The
-                // control pipe goes too; the core closes it at unplug.
+                // Nothing is queued on what did open: give it back. The control pipe goes too; the core closes it at unplug.
                 for e in [a.ok(), b.ok(), Some(ctl)].into_iter().flatten() {
                     let id = e.id;
                     drop(e);
@@ -603,8 +503,6 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         }
     }
 
-    // ---- Block-layer surface ----
-
     /// The disk's size, once it is ready.
     pub fn caps(&self) -> Option<Caps> {
         self.caps
@@ -637,15 +535,12 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         }
     }
 
-    /// Start a read of `sectors` sectors at `lba` on the slot [`Msc::take`]
-    /// granted. `Err` when the arguments do not fit this disk or it died; the
-    /// slot is then the caller's to [`Msc::release`].
+    /// Read `sectors` at `lba` on the slot [`Msc::take`] granted. On `Err` the slot is the caller's to [`Msc::release`].
     pub fn start_read(&mut self, lba: u64, sectors: u32) -> Result<(), ()> {
         self.start(IoKind::Read, lba, sectors)
     }
 
-    /// Start a write; the sectors are the concatenation of `segs`. `fua`: the
-    /// data is on the medium when the command completes.
+    /// Write the concatenation of `segs`. `fua`: the data is on the medium when the command completes.
     pub fn start_write(&mut self, lba: u64, sectors: u32, fua: bool, segs: &[&[u8]]) -> Result<(), ()> {
         let want = sectors as usize * BLOCK_SIZE;
         if segs.iter().map(|s| s.len()).sum::<usize>() != want {
@@ -689,8 +584,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         Ok(())
     }
 
-    /// The finished command, if there is one. Advances the machine first, so
-    /// a caller that polls here needs no other call.
+    /// The finished command, if any. Advances the machine first, so a poller needs no other call.
     pub fn reap(&mut self) -> Option<IoStatus> {
         self.service();
         match self.slot {
@@ -716,10 +610,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.io = None;
     }
 
-    // ---- The machine ----
-
-    /// Advance: take the completions the core posted, start the next stage,
-    /// fail what outlived its deadline, clean up after an unplug.
+    /// Take completions, start the next stage, fail a deadline, and clean up an unplug.
     pub fn service(&mut self) {
         if self.gone {
             self.cleanup();
@@ -844,8 +735,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.run = None;
         match csw.status {
             CSW_STATUS_OK => {
-                // A data stage that moved less than asked (or stalled) is a
-                // command that did not do what was asked.
+                // A data stage that moved less than asked, or stalled, did not do what was asked.
                 let short = run.stalled || csw.data_residue != 0 || run.actual != run.data.len();
                 self.after(run, if short { Outcome::Short } else { Outcome::Good });
             }
@@ -896,9 +786,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
             }
             (Step::Capacity, _) => self.begin(Step::SenseAfterCapacity, Cdb::request_sense(SENSE_LEN as u8), Data::In { off: SMALL_OFF, len: SENSE_LEN as u32 }),
             (Step::SenseAfterCapacity, _) => {
-                // A unit attention before the first READ CAPACITY is normal
-                // (the TEST UNIT READY consumed it on most devices); try once
-                // more through the ready loop.
+                // A unit attention before the first READ CAPACITY is normal; try once more through the ready loop.
                 if now > self.ready_by_us || !self.sense(out).is_some_and(|s| s.is_unit_attention() || s.is_not_ready()) {
                     return self.fail(Fail::NotReady);
                 }
@@ -920,8 +808,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
                     return self.begin_io();
                 }
                 self.finish_io(match (sense.is_invalid_opcode(), io.kind, io.syncing) {
-                    // No cache to flush: a flush of its own is unsupported, a
-                    // FUA write was durable when its WRITE(10) completed.
+                    // No cache: a flush of its own is unsupported; a FUA write was durable when WRITE(10) completed.
                     (true, IoKind::Flush, _) => IoStatus::Unsupported,
                     (true, IoKind::Write { .. }, true) => IoStatus::Ok,
                     _ => IoStatus::Io,
@@ -947,10 +834,8 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.finish_io(IoStatus::Ok);
     }
 
-    /// The unit says the medium is not the one the geometry came from. The
-    /// command that found out fails (never retried under the old capacity),
-    /// the capacity is forgotten, and the unit is identified again: the
-    /// block layer sees no disk until READ CAPACITY of the new medium.
+    /// The medium is not the one the geometry came from. The command fails, capacity is forgotten, and the unit
+    /// is identified again: no disk until READ CAPACITY of the new medium.
     fn medium_changed(&mut self) {
         self.medium_gen = self.medium_gen.wrapping_add(1);
         self.caps = None;
@@ -1000,9 +885,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.submit_phase();
     }
 
-    /// The transport failed `f`-wise under a command of the block layer:
-    /// Reset Recovery, once per command; otherwise (while identifying the
-    /// unit, during a recovery, or for the second time) the disk fails.
+    /// Transport failed as `f` under a block command: Reset Recovery, once. Identifying, already recovering, or a second time: the disk fails.
     fn transport_error(&mut self, f: Fail) {
         // `run` is `None` when a CSW was the trouble (`csw` took it).
         let recoverable = self.state == State::Ready
@@ -1093,8 +976,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         };
         self.submitted = true;
         if !matches!(pipe.sq.push(t), Push::Pushed) {
-            // One transfer per pipe is outstanding, so the ring cannot be
-            // full: a ring that says so is broken.
+            // One transfer per pipe is outstanding, so a full ring is broken.
             self.fail(Fail::Transport);
         }
     }
@@ -1129,8 +1011,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         }
     }
 
-    /// The device is gone and the core has released the pipes: drain what is
-    /// left, let go of the ring ends and the memory, forget the unit.
+    /// The device is gone and the pipes are released: drain, drop the ring ends and the memory, forget the unit.
     fn cleanup(&mut self) {
         if let Some(mut p) = self.pipes.take() {
             for e in [&mut p.ctl, &mut p.bin, &mut p.bout] {
@@ -1162,8 +1043,7 @@ enum Outcome {
     CheckCondition,
 }
 
-/// Open the pipe of endpoint `ep` (0: control) and take the driver's ends of
-/// its rings.
+/// Open endpoint `ep` (0: control) and take the driver's ends of its rings.
 fn open_one<'q>(dev: &mut dyn UsbDevice, rings: &'q [PipeRings], ep: u8) -> Result<PipeEnd<'q>, Fail> {
     let p = dev.pipe_open(ep as u32);
     if p.code != OK {
@@ -1209,8 +1089,7 @@ impl<M: Memory, C: Clock> UsbClass for Msc<'_, M, C> {
 
     fn detach(&mut self, claim: u64) -> Out<u32> {
         if self.claim == Some(Claim(claim)) {
-            // The core killed the pipes: what was queued completes as
-            // disconnected, and the ring ends are let go of by `service`.
+            // The core killed the pipes: queued work completes as disconnected, and `service` drops the ring ends.
             self.gone = true;
             self.run = None;
             self.state = State::Failed(Fail::Gone);

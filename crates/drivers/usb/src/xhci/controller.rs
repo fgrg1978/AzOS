@@ -1,70 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The xHCI controller: bring-up, the command ring, the event ring of
-//! interrupter 0, slots and their contexts, endpoints and transfer
-//! descriptors, ports.
+//! The xHCI controller (xHCI 1.2): command ring, interrupter 0, slots, endpoints, ports.
+//! [`Xhci::command`] waits for its own TRB; [`Xhci::queue_td`] completes as [`HcEvent::Done`].
+//! The DMA mask narrows to 32 bits when HCCPARAMS1.AC64 is clear ([`Error::Bounce`] above it).
+//! A failed transfer halts the endpoint; [`Xhci::recover_halted`] resets it and points dequeue
+//! at enqueue. CLEAR_FEATURE(ENDPOINT_HALT) is the class driver's.
 //!
-//! # Shape
-//!
-//! [`Xhci::new`] resets the controller and starts it (device context base
-//! array, scratchpad buffers, command ring, event ring, run). From then on
-//! the driver is polled: [`Xhci::poll`] drains the event ring, answers command
-//! completions to whoever waits for them, and turns the rest into
-//! [`HcEvent`]s the USB core takes with [`Xhci::next_event`]. The same
-//! function is what an MSI-X handler would call; the controller is polled
-//! when the machine has no route.
-//!
-//! Commands are synchronous ([`Xhci::command`] rings the doorbell and drains
-//! events until the completion carrying its TRB's address arrives, or a
-//! deadline passes: a dead controller is an error, not a hang). Transfers are
-//! asynchronous: [`Xhci::queue_td`] writes the TRBs of one transfer
-//! descriptor and rings the endpoint's doorbell, and the completion comes
-//! back as [`HcEvent::Done`] with the owner and tag it was queued with.
-//!
-//! # Memory
-//!
-//! Every page the controller reads or writes comes out of one [`Arena`]
-//! (one DMA mapping), and lies under the controller's addressing limit: the
-//! caller's DMA mask, narrowed to 32 bits when HCCPARAMS1.AC64 is clear. A
-//! transfer buffer the class driver hands in is checked against the same
-//! limit ([`Error::Bounce`]): the controller is never given an address it
-//! cannot reach.
-//!
-//! # Endpoints and their errors
-//!
-//! An endpoint is a transfer ring page and a short FIFO of the descriptors in
-//! flight ([`Ep`]). A transfer that fails halts the endpoint on the
-//! controller; [`Xhci::recover_halted`] resets it (Reset Endpoint), completes
-//! what was queued behind the failure as stopped, and moves the dequeue
-//! pointer to the enqueue pointer, so the ring is usable again. The device
-//! side of a stall (CLEAR_FEATURE ENDPOINT_HALT) is the class driver's.
-//!
-//! # A controller that stops answering
-//!
-//! A command its deadline passes on is the device timeout policy's
-//! (`azos_drv_api::recovery`, Kconfig `DEVICE_TIMEOUT_RESETS`, the
-//! `usb-host-fault` decision record): with a reset left, the controller is
-//! halted, reset (HCRST, then Controller Not Ready clears) and programmed
-//! again over the memory it had (`Xhci::reset`), and every device it held
-//! is gone: the controller refuses commands and transfers
-//! ([`Error::Reset`]) until the USB core has removed each of them, their
-//! transfers ending `Disconnected` and their class drivers told, and taken
-//! the reset ([`Xhci::ack_reset`]); the core then enumerates the ports
-//! again. With the resets spent, or when the reset does not bring the same
-//! controller back, it is halted and latched dead until reboot, its memory
-//! never reused. A host system error or a host controller error the
-//! controller reports (USBSTS.HSE, USBSTS.HCE: xHCI 1.2 section 4.10.2.6 and
-//! 4.24.1 ask for a reset) goes through the same policy: one reset, shared with the timeouts, and the next fault of
-//! any of the three causes latches. The record names the cause
-//! ([`Fault`]).
-//!
-//! # When a buffer is the driver's again
-//!
-//! A descriptor completes only once the controller can no longer touch its
-//! buffer: it ran, its endpoint was stopped or dropped, or the controller was
-//! reset. A command that would stop it and is refused goes through the same
-//! policy as a timeout. A controller latched dead promises nothing:
-//! [`Memory::quarantine`] turns every later free into a leak.
+//! A command timeout, or USBSTS.HSE / HCE (§4.10.2.6, §4.24.1), follows `azos_drv_api::recovery`.
+//! One reset reprograms the same memory; until [`Xhci::ack_reset`] every command is [`Error::Reset`].
+//! The next fault latches the controller dead and [`Memory::quarantine`] leaks later frees.
+//! A buffer returns only once the controller can no longer touch it. A refused stop is a timeout.
 
 use super::context::{self, EpParams, Layout, SlotParams};
 use super::regs::{self, Caps, Speed};
@@ -74,20 +19,15 @@ use crate::hw::{Arena, Clock, DmaBuf, Memory, Regs, PAGE};
 use crate::{MAX_DEVICES, MAX_PIPES};
 use azos_drv_api::recovery::{Class, Recovery, Verdict};
 
-/// Endpoints the controller tracks: the control endpoint of every device slot
-/// first, then one per open pipe.
+/// Endpoint table: one control endpoint per device slot, then one per open pipe.
 pub const MAX_EPS: usize = MAX_DEVICES + MAX_PIPES;
 /// Transfer descriptors in flight per endpoint.
 pub const MAX_TDS: usize = if crate::PIPE_DEPTH > 8 { crate::PIPE_DEPTH } else { 8 };
-/// Events held between the event ring and the core.
 const EVENT_QUEUE: usize = 128;
 
-/// Time the controller gets to answer a command.
 const CMD_TIMEOUT_US: u64 = 1_000_000;
-/// Time a halt or a reset gets.
 const RESET_TIMEOUT_US: u64 = 1_000_000;
 const HALT_TIMEOUT_US: u64 = 200_000;
-/// Time the firmware gets to release the controller.
 const HANDOFF_TIMEOUT_US: u64 = 1_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,14 +50,11 @@ pub enum Error {
     Bounce,
     /// The DMA domain of the device would not start.
     Dma,
-    /// The controller was reset after a command timed out: the devices it
-    /// held are gone, and nothing is accepted until the core has removed
-    /// them ([`Xhci::ack_reset`]).
+    /// Reset after a timeout: nothing is accepted until [`Xhci::ack_reset`].
     Reset,
 }
 
-/// Why the controller is reset or latched, in the `usb-host-fault` record:
-/// the high byte of its first field ([`Fault::detail`]).
+/// Cause byte in the high byte of a `usb-host-fault` record ([`Fault::detail`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Fault {
@@ -127,14 +64,12 @@ pub enum Fault {
     HostSystemError = 2,
     /// USBSTS.HCE: the controller found an internal error.
     HostControllerError = 3,
-    /// The controller refused a command that takes an endpoint out of its
-    /// hands, so it may still be writing that endpoint's buffers.
+    /// A command that should release an endpoint was refused, so it may still write those buffers.
     Refused = 4,
 }
 
 impl Fault {
-    /// The record's first field: the cause, then the type of the command
-    /// that went unanswered (0 for an error the controller reported).
+    /// Cause in the high byte, unanswered command type in the low (0 if the controller reported the error).
     pub const fn detail(self, trb_type: u8) -> u64 {
         (self as u64) << 8 | trb_type as u64
     }
@@ -154,14 +89,11 @@ pub enum Owner {
 /// What a descriptor does.
 #[derive(Clone, Copy, Debug)]
 pub enum TdKind {
-    /// Setup, optional data, status. `buf` is a bus address; `len` the data
-    /// stage's length (0: none).
+    /// Setup, optional data, status. `buf` is a bus address; `len` is the data stage (0: none).
     Control { setup: [u8; 8], buf: u64, len: u16, dir_in: bool },
     /// Bulk or interrupt: normal TRBs over `buf`.
     Data { buf: u64, len: u32, dir_in: bool },
-    /// One service interval of an isochronous IN endpoint: `len` bytes at
-    /// most (the endpoint's bytes per interval), split as the endpoint's
-    /// bursts require.
+    /// One service interval of an isochronous IN endpoint, at most its bytes per interval.
     Isoch { buf: u64, len: u32 },
 }
 
@@ -210,8 +142,7 @@ struct Td {
     last_bus: u64,
     len: u32,
     control: bool,
-    /// A short packet seen on the data stage of a control transfer: the
-    /// bytes moved, kept until the status stage reports.
+    /// Bytes a short control data stage moved, held until the status stage reports.
     short: Option<u32>,
 }
 
@@ -315,8 +246,7 @@ pub struct Xhci<R: Regs, M: Memory, C: Clock> {
     irq: bool,
     arena: Arena,
     dcbaa: DmaBuf,
-    /// The event ring segment table (one segment), for a reset to program
-    /// again.
+    /// Event ring segment table (one segment), reprogrammed on reset.
     erst: DmaBuf,
     scratch_array: Option<DmaBuf>,
     scratch_bufs: Option<DmaBuf>,
@@ -338,18 +268,14 @@ pub struct Xhci<R: Regs, M: Memory, C: Clock> {
     lost_events: u32,
     /// Live, being reset, or latched dead (the device timeout policy).
     recovery: Recovery,
-    /// Reset after a timeout, and the core has not removed the devices the
-    /// controller forgot yet ([`Xhci::ack_reset`]).
+    /// Reset done; the core has not yet dropped the devices the controller forgot.
     reset_pending: bool,
 }
 
 const NO_EP: u16 = u16::MAX;
 
 impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
-    /// Reset and start the controller whose registers `regs` reaches.
-    /// `dma_mask` is the highest bus address the device's DMA domain lets it
-    /// reach; `irq` programs interrupter 0 to interrupt (the caller routes
-    /// the interrupt), otherwise the driver is polled.
+    /// Reset and start the controller at `regs`. `dma_mask` is its DMA ceiling; `irq` arms interrupter 0.
     pub fn new(regs: R, mem: M, clock: C, dma_mask: u64, irq: bool) -> Result<Self, Error> {
         let mut slot = core::mem::MaybeUninit::<Self>::uninit();
         Self::init(&mut slot, regs, mem, clock, dma_mask, irq)?;
@@ -357,11 +283,9 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         Ok(unsafe { slot.assume_init() })
     }
 
-    /// [`Xhci::new`] in place: the controller (19 KB with the default limits,
-    /// more with `USB_MAX_DEVICES`) is built in `slot` field by field and
-    /// never exists as a value on the caller's stack. On `Err` the slot must not be
-    /// assumed initialized (the fields are written before the controller starts;
-    /// none of them has a `Drop`, `start`'s failure frees its DMA region by hand).
+    /// [`Xhci::new`] in place, so the controller never sits on the caller's stack.
+    /// On `Err` the slot is not initialized: fields are written before start, none has a `Drop`,
+    /// and a failed `start` frees its DMA region by hand.
     pub fn init<'a>(
         slot: &'a mut core::mem::MaybeUninit<Self>,
         regs: R,
@@ -383,12 +307,10 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         }
         let op = caps.op_base();
 
-        // A controller the firmware drives (a BIOS keyboard through SMIs) is
-        // taken over first.
+        // A firmware-owned controller (BIOS keyboard via SMI) is taken over first.
         bios_handoff(&regs, &clock, &caps)?;
 
-        // Stop, then reset: a controller the firmware left running is halted
-        // first (a reset of a running controller is undefined).
+        // Halt before reset: resetting a running controller is undefined.
         let cmd = regs.read32(op + regs::USBCMD);
         if cmd & regs::CMD_RS != 0 {
             regs.write32(op + regs::USBCMD, cmd & !regs::CMD_RS);
@@ -405,8 +327,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         #[cfg(not(feature = "canary-ac64"))]
         let mask = if caps.ac64 { dma_mask } else { dma_mask.min(0xffff_ffff) };
 
-        // The controller's page size: the lowest bit set of PAGESIZE, bit n
-        // for 2^(n + 12) bytes.
+        // PAGESIZE bit n means a page of 2^(n + 12) bytes.
         let ps = regs.read32(op + regs::PAGESIZE) & 0xffff;
         if ps == 0 {
             return Err(Error::BadCaps);
@@ -428,10 +349,8 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         let evt = EventRing::new(evt_page);
         let layout = Layout { size: caps.ctx_size() };
         let p = slot.as_mut_ptr();
-        // SAFETY: `p` is valid and aligned for a `Self`; each field is written
-        // exactly once, through `addr_of_mut!`, before `&mut *p` is formed. The
-        // big tables are filled element by element so that no table-sized
-        // temporary is made on the stack.
+        // SAFETY: `p` is valid and aligned; each field is written once via `addr_of_mut!`
+        // before `&mut *p`. Tables are filled element by element (no table-sized temporary).
         let x = unsafe {
             use core::ptr::addr_of_mut;
             addr_of_mut!((*p).regs).write(regs);
@@ -489,12 +408,9 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         }
     }
 
-    /// Everything after the memory exists: scratchpads, the registers, run.
     fn start(&mut self, hc_page: usize) -> Result<(), Error> {
         let caps = self.caps;
-        // Scratchpad buffers: an array of bus addresses, each a page of the
-        // controller's page size, owned by the controller for good (a reset
-        // gives it the same ones again).
+        // Scratchpad pages stay owned by the controller; a reset hands it the same ones.
         if caps.scratchpads > 0 {
             let n = caps.scratchpads as usize;
             let arr_len = (n * 8).next_multiple_of(PAGE);
@@ -514,14 +430,10 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         self.program()
     }
 
-    /// Give a halted, reset controller the memory it has and run it: the
-    /// device context base array, the command ring, the event ring of
-    /// interrupter 0, Run/Stop, a command round trip, port power. Bring-up
-    /// and a reset both.
+    /// Program a halted controller (DCBAA, command ring, interrupter 0) and run it. Bring-up and reset share this.
     fn program(&mut self) -> Result<(), Error> {
         let (op, rt, caps) = (self.op, self.rt, self.caps);
         self.mem.to_device(self.dcbaa.cpu(), PAGE);
-        // The event ring segment table: one segment.
         self.erst.w64(0, self.evt.base());
         self.erst.w32(8, RING_TRBS as u32);
         self.mem.to_device(self.erst.cpu(), 16);
@@ -532,8 +444,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         r.write32(op + regs::CONFIG, self.slots_en as u32);
         r.write64_lo_hi(op + regs::DCBAAP, self.dcbaa.bus());
         r.write64_lo_hi(op + regs::CRCR, self.cmd.base() | regs::CRCR_RCS);
-        // Interrupter 0: segment table size, then the dequeue pointer, then
-        // the base (writing the base is what arms the ring).
+        // Interrupter 0: size, dequeue, then base. Writing the base arms the ring.
         let ir0 = rt + regs::ir(0);
         r.write32(ir0 + regs::ERSTSZ, 1);
         r.write64_lo_hi(ir0 + regs::ERDP, self.evt.base());
@@ -544,8 +455,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
 
         // A command round trip proves the rings work before anyone relies on them.
         self.command(Trb::noop_cmd())?;
-        // Ports a controller leaves unpowered are powered here; the core
-        // waits the power-good time itself.
+        // Power ports the controller left off. The core waits the power-good time.
         if caps.ppc {
             for p in 1..=self.ports() {
                 if self.port_status(p).0 & regs::PORTSC_PP == 0 {
@@ -556,7 +466,6 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         Ok(())
     }
 
-    /// Give the DMA regions back (a start that failed).
     fn free_dma(&mut self) {
         self.regs.write32(self.op + regs::USBCMD, 0);
         if let Some(b) = self.scratch_bufs.take() {
@@ -568,16 +477,13 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         self.mem.free_region(self.arena.region());
     }
 
-    // ---- Accessors ----
-
     pub fn caps(&self) -> &Caps {
         &self.caps
     }
     pub fn ports(&self) -> u8 {
         self.caps.max_ports.min(255) as u8
     }
-    /// Slots the driver enabled (the controller's MaxSlots, capped by the
-    /// device table).
+    /// Slots enabled: the controller's MaxSlots, capped by the device table.
     pub fn max_slots(&self) -> u8 {
         self.slots_en
     }
@@ -588,21 +494,16 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
     pub fn irq_mode(&self) -> bool {
         self.irq
     }
-    /// Latched dead until reboot: a timeout with the resets spent, a reset
-    /// that did not bring the controller back, or an error it reported.
+    /// Latched dead until reboot: resets spent, a reset that failed, or an error it reported.
     pub fn is_dead(&self) -> bool {
         self.recovery.dead()
     }
-    /// Was the controller reset, with the devices it held still in the
-    /// core's tables? The core removes every one of them, then calls
-    /// [`Xhci::ack_reset`]; until then commands and transfers are refused
-    /// ([`Error::Reset`]), so nothing is sent for a slot the controller
-    /// forgot.
+    /// Reset, and the core has not yet dropped the devices the controller forgot.
+    /// Commands stay [`Error::Reset`] until [`Xhci::ack_reset`].
     pub fn reset_pending(&self) -> bool {
         self.reset_pending
     }
-    /// The core has removed the devices of the reset controller: it takes
-    /// commands and transfers again.
+    /// The core dropped the reset controller's devices; commands are accepted again.
     pub fn ack_reset(&mut self) {
         self.reset_pending = false;
     }
@@ -618,20 +519,16 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
     pub fn free_pages(&self) -> usize {
         self.arena.free_pages()
     }
-    /// A page of the arena for the core's own use (its control buffer).
+    /// One arena page for the core's control buffer.
     pub fn take_page(&mut self) -> Option<DmaBuf> {
         self.arena.page(&self.mem)
     }
 
-    /// Ring doorbell `target`: `io_wmb` orders the TRBs (and their cache
-    /// maintenance) before the register write that makes the controller read
-    /// them.
+    /// Ring doorbell `target`. `io_wmb` publishes the TRBs before the controller reads them.
     fn doorbell(&self, target: usize, value: u32) {
         azos_dma::order::io_wmb();
         self.regs.write32(self.db + 4 * target, value);
     }
-
-    // ---- Events ----
 
     fn push_event(&mut self, e: HcEvent) {
         if self.ev_count == EVENT_QUEUE {
@@ -654,8 +551,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         e
     }
 
-    /// Drain the event ring. Stops early when the core's queue is nearly full
-    /// (the rest waits in the ring, which is what the ring is for).
+    /// Drain the event ring, stopping while the core's queue is nearly full.
     pub fn poll(&mut self) {
         let mut any = false;
         while self.ev_count + 8 < EVENT_QUEUE {
@@ -663,16 +559,14 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
             any = true;
             self.handle_event(t);
         }
-        // Acknowledge: the dequeue pointer, with Event Handler Busy cleared,
-        // and the interrupt pending flags.
+        // Ack: dequeue pointer with EHB clear, plus the interrupt-pending flags.
         let ir0 = self.rt + regs::ir(0);
         if any || self.regs.read32(self.op + regs::USBSTS) & regs::STS_EINT != 0 {
             self.regs.write64_lo_hi(ir0 + regs::ERDP, self.evt.erdp());
             self.regs.write32(self.op + regs::USBSTS, regs::STS_EINT);
             self.regs.write32(ir0 + regs::IMAN, regs::IMAN_IP | if self.irq { regs::IMAN_IE } else { 0 });
         }
-        // A host system error or a host controller error: the device fault
-        // policy, as a timeout (module documentation).
+        // HSE or HCE takes the same fault path as a command timeout.
         let sts = self.regs.read32(self.op + regs::USBSTS);
         if sts & (regs::STS_HSE | regs::STS_HCE) != 0 {
             // Canary: the controller latches at once, as before the decision.
@@ -697,11 +591,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         }
     }
 
-    // ---- Commands ----
-
-    /// Issue a command and wait for its completion event. A completion code
-    /// other than success is [`Error::Command`]; the event is returned so the
-    /// caller can read the slot id of an Enable Slot.
+    /// Issue a command and wait. A code other than success is [`Error::Command`]; the event carries an Enable Slot's id.
     pub fn command(&mut self, t: Trb) -> Result<Trb, Error> {
         if self.recovery.dead() {
             return Err(Error::Dead);
@@ -712,9 +602,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         self.cmd_done = None;
         let ty = t.trb_type();
         let at = self.cmd.push(&self.mem, t);
-        // Kconfig CHAOS `xhci-command-drop`: the doorbell is not rung, so the
-        // controller never answers and the command runs out of its budget.
-        // Not while a reset is in progress.
+        // CHAOS `xhci-command-drop` skips the doorbell so the command times out. Not during a reset.
         if !(self.recovery.live() && azos_chaos::fire(azos_chaos::Point::XhciCommandDrop)) {
             self.doorbell(0, 0);
         }
@@ -735,9 +623,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
                 return Err(Error::Reset);
             }
             if self.clock.now_us() >= deadline {
-                // The controller did not answer: stop the command ring so a
-                // late completion cannot be taken for the next command's,
-                // then let the timeout policy decide.
+                // Abort the command ring so a late completion is not taken for the next command.
                 self.regs.write64_lo_hi(self.op + regs::CRCR, regs::CRCR_CA);
                 self.fault(Fault::Timeout, ty, CMD_TIMEOUT_US / 1000);
                 return Err(Error::Timeout);
@@ -746,10 +632,8 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         }
     }
 
-    /// The controller faulted (`cause`; a timeout of a command of type `ty`
-    /// after `waited_ms`): reset it, or, with the resets spent, latch it dead
-    /// (module documentation). A fault while the controller is being reset
-    /// (the reset's own round trip timing out) fails the reset.
+    /// Fault (`cause`, command type `ty`, `waited_ms`): reset, or latch dead when the resets are spent.
+    /// A fault during reset fails that reset.
     fn fault(&mut self, cause: Fault, ty: u8, waited_ms: u64) {
         let detail = cause.detail(ty);
         // Canary: the first timeout latches the controller, as before the policy.
@@ -780,11 +664,8 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         }
     }
 
-    /// A command that takes endpoint state out of the controller's hands
-    /// ended with `r`. A refusal leaves the controller running what it was
-    /// told to stop, so it faults; a timeout, a dead or a reset controller
-    /// already went through [`Xhci::fault`]. Whether the buffers are free
-    /// again: everything but a controller latched dead.
+    /// `r` ended a command that should release an endpoint. A refusal faults (the controller may still write);
+    /// buffers are free again unless the controller is latched dead.
     fn stopped_or_fault(&mut self, r: Result<(), Error>, ty: u8) -> bool {
         // Canary: a refused stop is taken for a stop.
         if matches!(r, Err(Error::Command(_))) && !cfg!(feature = "canary-xhci-refusal-ignored") {
@@ -793,15 +674,9 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         !self.recovery.dead()
     }
 
-    /// Halt the controller (Run/Stop cleared, so it walks no ring again), and
-    /// reset it: HCRST, then Controller Not Ready clears. It must be the same
-    /// controller (its capability registers unchanged). Then it is programmed
-    /// again over the same memory: the slot entries of the device context
-    /// base array cleared (the scratchpad array kept), the command and event
-    /// rings emptied at their start, interrupter 0, Run/Stop, a command round
-    /// trip. The slots, endpoints and descriptors the driver had are left as
-    /// they were: the core removes every device ([`Xhci::reset_pending`]),
-    /// which ends their transfers and gives their pages back.
+    /// Halt, HCRST, and require the same capability registers. Reprogram the same memory
+    /// (scratchpad kept, slot entries and rings cleared). Driver slots stay until the core
+    /// drops every device ([`Xhci::reset_pending`]).
     fn reset(&mut self) -> Result<(), Error> {
         let op = self.op;
         self.halt();
@@ -836,15 +711,11 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         Ok(())
     }
 
-    /// Clear Run/Stop (and the interrupt enable): the controller stops
-    /// walking its rings. A latched controller is left so, its memory never
-    /// reused: one whose halt was not confirmed may still write to it.
+    /// Clear Run/Stop and interrupt enable. A latched controller stays halted: an unconfirmed halt may still write.
     fn halt(&self) {
         let c = self.regs.read32(self.op + regs::USBCMD);
         self.regs.write32(self.op + regs::USBCMD, c & !(regs::CMD_RS | regs::CMD_INTE));
     }
-
-    // ---- Ports ----
 
     fn port_reg(&self, port: u8) -> usize {
         self.op + regs::PORT_BASE + (port as usize - 1) * regs::PORT_STRIDE + regs::PORTSC
@@ -854,9 +725,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         PortStatus(self.regs.read32(self.port_reg(port)))
     }
 
-    /// Write `bits` to PORTSC with the register's other bits carried back
-    /// neutrally: the RW1C bits are never written as read (that would
-    /// disable the port or acknowledge a change nobody saw).
+    /// Write `bits` to PORTSC. RW1C bits are written 0 so a read-back does not disable the port or ack a change.
     pub fn port_write(&self, port: u8, bits: u32) {
         let v = self.regs.read32(self.port_reg(port));
         self.regs.write32(self.port_reg(port), (v & regs::PORTSC_NEUTRAL) | bits);
@@ -871,8 +740,6 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
     pub fn port_reset(&self, port: u8) {
         self.port_write(port, regs::PORTSC_PR);
     }
-
-    // ---- Slots ----
 
     pub fn enable_slot(&mut self) -> Result<u8, Error> {
         let done = self.command(Trb::enable_slot())?;
@@ -904,10 +771,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         (MAX_DEVICES + n as usize) as u16
     }
 
-    /// Give `slot` its device context and control endpoint, and address the
-    /// device (Address Device without BSR). `params` describes the slot (route
-    /// string, speed, root port, transaction translator); `ep0_mps` is the
-    /// control endpoint's max packet size.
+    /// Address `slot` (Address Device, BSR clear). `params` is the slot; `ep0_mps` is endpoint 0's max packet.
     pub fn address_device(&mut self, slot: u8, params: SlotParams, ep0_mps: u16) -> Result<(), Error> {
         let si = self.slot_ix(slot)?;
         let dev = self.arena.page(&self.mem).ok_or(Error::NoMemory)?;
@@ -965,8 +829,6 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         }
     }
 
-    /// Write the shared input context: control flags, the slot context from
-    /// the slot's parameters, and the endpoint contexts in `eps` (DCI, params).
     fn fill_input(&mut self, si: usize, drop: u32, add: u32, eps: &[(u8, EpParams)]) {
         let l = self.layout;
         let buf = self.input;
@@ -984,8 +846,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         self.mem.to_device(buf.cpu(), l.input_bytes());
     }
 
-    /// Update the slot context of `slot` (a hub's port count and TT flags)
-    /// with an Evaluate Context.
+    /// Evaluate Context: a hub's port count and transaction-translator flags.
     pub fn update_slot(&mut self, slot: u8, params: SlotParams) -> Result<(), Error> {
         let si = self.slot_ix(slot)?;
         self.slot_params[si] = params;
@@ -997,7 +858,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
     pub fn set_ep0_mps(&mut self, slot: u8, mps: u16) -> Result<(), Error> {
         let si = self.slot_ix(slot)?;
         let l = self.layout;
-        // The input slot context must be valid; endpoint 0 carries the new size.
+        // The input slot context must be valid; the new size is written into endpoint 0.
         self.fill_input(si, 0, 1 << 1, &[]);
         let out = self.dev_ctx[si];
         self.mem.from_device(out.cpu(), l.device_bytes());
@@ -1012,8 +873,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         Ok(())
     }
 
-    /// Add endpoints to a configured slot (Configure Endpoint). Each gets a
-    /// transfer ring.
+    /// Configure Endpoint: each new endpoint gets a transfer ring.
     pub fn configure_endpoints(&mut self, slot: u8, specs: &[EpSpec]) -> Result<(), Error> {
         let si = self.slot_ix(slot)?;
         let mut params = [(0u8, EpParams::default()); 8];
@@ -1083,15 +943,12 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         Ok(())
     }
 
-    /// Drop endpoints (Configure Endpoint with drop flags) and free their
-    /// rings. Descriptors still in flight complete as stopped, once the
-    /// controller has let go of them ([`Xhci::stopped_or_fault`]).
+    /// Drop endpoints and free their rings. In-flight descriptors complete as stopped once the controller has let go.
     pub fn drop_endpoints(&mut self, slot: u8, dcis: u32) -> Result<(), Error> {
         let si = self.slot_ix(slot)?;
         let dcis = dcis & !0b11; // endpoint 0 and the slot are never dropped
         self.configured[si] &= !dcis;
-        // The input context is rebuilt with the drop flags; the slot's entry
-        // count is recomputed from what stays.
+        // Drop flags in the input context; the slot's context-entry count is what remains.
         self.fill_input(si, dcis, 1, &[]);
         let r = self.command(Trb::configure_endpoint(slot, self.input.bus(), false)).map(|_| ());
         if self.stopped_or_fault(r, ty::CONFIGURE_ENDPOINT) {
@@ -1145,9 +1002,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         self.configured[si] = 0;
     }
 
-    /// Disable a slot (the device is gone, or its enumeration failed): the
-    /// controller forgets it, every descriptor in flight completes as
-    /// stopped, and its memory is freed.
+    /// Disable a slot: in-flight descriptors complete as stopped and its memory is freed.
     pub fn disable_slot(&mut self, slot: u8) -> Result<(), Error> {
         self.slot_ix(slot)?;
         let r = self.command(Trb::disable_slot(slot)).map(|_| ());
@@ -1157,10 +1012,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         r
     }
 
-    // ---- Transfers ----
-
-    /// Is the endpoint at table index `ep` halted, waiting for
-    /// [`Xhci::recover_halted`]?
+    /// Halted, waiting for [`Xhci::recover_halted`].
     pub fn ep_halted(&self, ep: u16) -> bool {
         self.eps.get(ep as usize).is_some_and(|e| e.halted)
     }
@@ -1203,9 +1055,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
             (e.slot, e.dci, e.mps.max(1) as u32, e.burst as u32)
         };
 
-        // Build the TRBs: at most a setup, a data stage split at 64 KiB
-        // boundaries, a status. 64 KiB per TRB and 31 TRBs fill a 2 MiB
-        // transfer; a longer one is the class driver's to split.
+        // Setup, data split on 64 KiB boundaries, status. 31 TRBs cover 2 MiB; a longer transfer is the class driver's.
         let mut trbs = [Trb::default(); 40];
         let mut n = 0;
         let control = matches!(spec.kind, TdKind::Control { .. });
@@ -1227,8 +1077,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
                 if len == 0 || !self.eps[ix].isoch {
                     return Err(Error::Invalid);
                 }
-                // Packets of the TD, in bursts of `burst + 1`: the burst count
-                // and the packets of the last burst, both minus one.
+                // Bursts of `burst + 1`: burst count and last-burst packets, both minus one (xHCI 1.2 §6.4.1.3).
                 let packets = len.div_ceil(mps);
                 let per_burst = burst + 1;
                 let tbc = packets.div_ceil(per_burst) - 1;
@@ -1282,7 +1131,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         let ix = ix as usize;
         let code = ev.code();
         let ptr = ev.param & !0xf;
-        // The descriptor the event names: usually the oldest in flight.
+        // The descriptor this event names, usually the oldest in flight.
         let mut k = 0;
         let count = self.eps[ix].count as usize;
         if count == 0 {
@@ -1299,8 +1148,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
                 }
             }
         }
-        // Descriptors before it were skipped by the controller (it moved past
-        // them after an error): they are over.
+        // Descriptors the controller skipped after an error are finished.
         for _ in 0..k {
             let t = self.eps[ix].pop();
             self.push_event(HcEvent::Done(Done {
@@ -1350,8 +1198,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
                     }
                     return;
                 }
-                // An isochronous descriptor that moved less than it asked for
-                // may report Success with the rest as residue.
+                // An isochronous TD that moved less may report Success, with the rest as residue.
                 let actual = if (code == cc::SHORT_PACKET || self.eps[ix].isoch) && !td.control {
                     moved(self)
                 } else {
@@ -1363,8 +1210,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
             _ => {
                 let t = self.eps[ix].pop();
                 self.push_event(HcEvent::Done(Done { owner: t.owner, tag: t.tag, code, actual: 0, slot, dci }));
-                // A bus error on an isochronous endpoint loses that interval's
-                // data and nothing else: the endpoint keeps running.
+                // An isochronous bus error loses that interval only; the endpoint keeps running.
                 let keeps_running = self.eps[ix].isoch && !cfg!(feature = "canary-isoch-halt");
                 if !keeps_running && !matches!(code, cc::STOPPED | cc::STOPPED_LENGTH_INVALID | cc::STOPPED_SHORT_PACKET) {
                     self.eps[ix].halted = true;
@@ -1373,9 +1219,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         }
     }
 
-    /// Bring every halted endpoint back: the controller lets go of it, the
-    /// descriptors queued behind the failure complete as stopped, and the
-    /// ring is usable again. Returns how many were recovered.
+    /// Reset every halted endpoint. Descriptors queued behind complete as stopped. Returns how many.
     pub fn recover_halted(&mut self) -> usize {
         let mut n = 0;
         for ix in 0..MAX_EPS {
@@ -1383,8 +1227,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
                 continue;
             }
             let (r, ty) = self.quiesce(ix);
-            // A refusal resets the controller and the core's removal ends the
-            // descriptors; it does not hand them back as stopped here.
+            // A refusal resets the controller; the core's removal ends the descriptors, not this flush.
             if self.stopped_or_fault(r, ty) && (r.is_ok() || cfg!(feature = "canary-xhci-refusal-ignored")) {
                 self.flush_tds(ix);
                 n += 1;
@@ -1393,10 +1236,8 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         n
     }
 
-    /// End every descriptor on endpoint `ep` before the device has finished
-    /// it: when this returns the controller no longer touches their buffers
-    /// ([`Xhci::stopped_or_fault`]) and their completions are in the queue as
-    /// stopped. Every owner's: endpoint 0 is shared by the pipes on a device.
+    /// Stop `ep` and complete every descriptor as stopped. The controller no longer touches their buffers.
+    /// Endpoint 0 is shared by every pipe on the device.
     pub fn abort_ep(&mut self, ep: u16) {
         let Ok(ix) = self.ep_ix(ep) else { return };
         if self.eps[ix].count == 0 || self.recovery.dead() {
@@ -1409,11 +1250,8 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         }
     }
 
-    /// Stop `ix` and skip what it holds: a halted endpoint takes Reset
-    /// Endpoint and a running one Stop Endpoint (the wrong one for the state
-    /// answers Context State Error, and a software flag can lag the context),
-    /// then the dequeue pointer moves to the enqueue pointer. The first
-    /// command that failed and its type.
+    /// Reset a halted endpoint, Stop a running one (the wrong command returns Context State Error; the flag can lag),
+    /// then set the dequeue pointer to the enqueue pointer. The first failure and its TRB type.
     fn quiesce(&mut self, ix: usize) -> (Result<(), Error>, u8) {
         let (slot, dci) = (self.eps[ix].slot, self.eps[ix].dci);
         let reset = (Trb::reset_endpoint(slot, dci), ty::RESET_ENDPOINT);
@@ -1431,7 +1269,6 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         (self.command(Trb::set_tr_dequeue(slot, dci, deq, dcs)).map(|_| ()), ty::SET_TR_DEQUEUE)
     }
 
-    /// The controller let go of `ix`: what it held completes as stopped.
     fn flush_tds(&mut self, ix: usize) {
         let (slot, dci) = (self.eps[ix].slot, self.eps[ix].dci);
         while self.eps[ix].count > 0 {
@@ -1442,8 +1279,7 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
         self.eps[ix].halted = false;
     }
 
-    /// The device context of `slot`, as the controller last wrote it
-    /// (diagnostics and tests): slot state and USB address.
+    /// Slot state and USB address, as the controller last wrote them.
     pub fn slot_state(&self, slot: u8) -> Option<(u8, u8)> {
         let si = self.slot_ix(slot).ok()?;
         let d = self.dev_ctx[si];
@@ -1466,11 +1302,9 @@ impl<R: Regs, M: Memory, C: Clock> Xhci<R, M, C> {
     }
 }
 
-/// Fill `trbs[n..]` with the TRBs that carry `len` bytes at `buf`: no TRB
-/// crosses a 64 KiB boundary or carries more than 64 KiB, every TRB but the
-/// last is chained, the last interrupts on completion, IN TRBs interrupt on
-/// short packet. `first_ty` is the type of the first TRB (a control data
-/// stage is a Data TRB, the rest of its chain Normal). Returns the new count.
+/// TRBs for `len` bytes at `buf`: none crosses a 64 KiB boundary or exceeds 64 KiB.
+/// All but the last are chained; the last interrupts on completion; IN TRBs interrupt on short packet.
+/// `first_ty` types the first TRB (a control data stage is Data, the rest of the chain Normal).
 #[allow(clippy::too_many_arguments)]
 fn split_data(
     trbs: &mut [Trb],
@@ -1517,10 +1351,8 @@ fn split_data(
     Ok(n)
 }
 
-/// USB Legacy Support (extended capability 1): ask the firmware to release the
-/// controller (set the OS-owned semaphore, wait for the BIOS-owned one to
-/// clear), then turn its SMIs off. Without this a PC's BIOS keeps emulating a
-/// keyboard through the controller and resets what the OS set up.
+/// USB Legacy Support: set the OS-owned semaphore, wait for BIOS-owned to clear, then disable SMIs.
+/// Otherwise a PC BIOS keeps a keyboard SMI path and resets what the OS programmed.
 fn bios_handoff<R: Regs, C: Clock>(regs: &R, clock: &C, caps: &Caps) -> Result<(), Error> {
     let mut off = caps.xecp;
     // A damaged list is not followed forever.
@@ -1532,8 +1364,7 @@ fn bios_handoff<R: Regs, C: Clock>(regs: &R, clock: &C, caps: &Caps) -> Result<(
         if v & 0xff == regs::XCAP_LEGACY {
             if v & regs::LEGSUP_BIOS_OWNED != 0 {
                 regs.write32(off, v | regs::LEGSUP_OS_OWNED);
-                // A firmware that never lets go is overridden after a second,
-                // as every OS does: the controller is reset below anyway.
+                // A firmware that never releases is overridden after a second; the controller is reset below anyway.
                 let _ = wait_reg(regs, clock, off, regs::LEGSUP_BIOS_OWNED, 0, HANDOFF_TIMEOUT_US);
             }
             let c = regs.read32(off + 4);
@@ -1548,7 +1379,6 @@ fn bios_handoff<R: Regs, C: Clock>(regs: &R, clock: &C, caps: &Caps) -> Result<(
     Ok(())
 }
 
-/// Wait until `regs[reg] & mask == want`.
 fn wait_reg<R: Regs, C: Clock>(regs: &R, clock: &C, reg: usize, mask: u32, want: u32, timeout_us: u64) -> Result<(), Error> {
     let deadline = clock.now_us() + timeout_us;
     loop {
