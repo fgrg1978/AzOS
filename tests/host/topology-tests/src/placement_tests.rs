@@ -84,6 +84,35 @@ fn a_move_leaves_exactly_one_record() {
     assert_eq!(Move::unpack(p.n[0]), Some((r.mv, None)));
 }
 
+/// A foreign class server's binding is a placement record like a move's: row
+/// `ROW`'s server holds device 3 on the foreign host, and `why` reads the
+/// device and its identity where a move reads its costs.
+///
+/// **Canary.** Build with `placement-bound-norecord-canary`: nothing is
+/// written and the record assertions go red.
+#[test]
+fn foreign_binding_is_placement() {
+    let _g = begin();
+    placement::record_bound(ROW, 3, 0xfeed);
+    let recs = records();
+    assert_eq!(recs.len(), 1, "a binding without its record: {recs:?}");
+    let p = recs[0];
+    assert_eq!((p.verdict, p.subject, p.topology_row_id), (Verdict::Place as u8, ROW, ROW + 1));
+    assert_eq!(p.n, [placement::bound_word(placement::FOREIGN_HOST), 3, 0xfeed]);
+    assert_eq!(placement::bound_host(p.n[0]), Some(placement::FOREIGN_HOST));
+    assert_eq!(Move::unpack(p.n[0]), None, "a binding is no move");
+    let mut why = String::new();
+    p.write_chain(&mut why).unwrap();
+    assert!(why.contains(" device=3 id=65261"), "{why}");
+    assert!(why.contains("leave the device unbound"), "{why}");
+    let mut moved = String::new();
+    let e = mv(Host::Ring3, Host::Kernel, Reason::Deadline);
+    let mut q = p;
+    q.n = [e.pack(None), 1, 2];
+    q.write_chain(&mut moved).unwrap();
+    assert!(moved.contains(" measured_ns=1 limit_ns=2") && moved.contains("leave the driver on its host"), "{moved}");
+}
+
 /// Misses must be four of the last sixteen: slow calls spread thin, or
 /// diluted by fast ones, never ask.
 #[test]

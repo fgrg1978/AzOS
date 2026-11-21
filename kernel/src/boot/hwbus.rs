@@ -1334,6 +1334,19 @@ pub(crate) fn refuse_linux_class(class: &str) {
     with_rules(|rules| hwbus::Locked.refuse_foreign_class(class, rules, &mut Console));
 }
 
+/// The server of row `row` starts because the bus bound a device of its Linux
+/// class `class`: the placement record of that binding, as a native driver's
+/// move has one (`placement::record_bound`), naming the device. `false` when
+/// no device of the class is bound (the row does not start).
+#[cfg(feature = "lx-server")]
+pub(crate) fn place_linux_class(row: u32, class: &str) -> bool {
+    let bound = azos_drv_bus::hwbus::with(|b| b.foreign_class_bound(class).and_then(|h| Some((h, b.get(h)?.dev))));
+    let Some((h, dev)) = bound else { return false };
+    let id = azos_topology::placement::record_bound(row, h.0, ident_key(&dev));
+    kprintln!("[HWBUS] {} {} placed: linux/{} serves it from row {} (decision {})", dev.name.as_str(), Ident(&dev), class, row, id);
+    true
+}
+
 /// The topology is installed: run the decision again under its rows. A
 /// signed topology that admits fewer devices than the built-in one asked for
 /// takes effect on the drivers that can let go; a disk with a mounted volume

@@ -626,14 +626,18 @@ impl ProvenanceRecord {
         }
     }
 
-    /// The name this record's writer uses out of a `boot|run-time` pair.
+    fn is_binding(&self) -> bool {
+        self.rule == crate::Rule::Placement as u8 && (self.n[0] >> 16) as u8 == crate::PLACEMENT_BOUND
+    }
+
+    /// The name this record's writer uses out of a `first|second` pair.
     fn alt(&self, s: &'static str) -> &'static str {
         match s.split_once('|') {
-            Some((boot, run)) => {
-                if self.is_rt_refusal() {
-                    run
+            Some((first, second)) => {
+                if self.is_rt_refusal() || self.is_binding() {
+                    second
                 } else {
-                    boot
+                    first
                 }
             }
             None => s,
@@ -691,7 +695,7 @@ impl ProvenanceRecord {
             write!(w, " clock={}", self.clock_ns)?;
         }
         let yes = self.verdict == crate::Verdict::Admit as u8 || self.verdict == crate::Verdict::Place as u8;
-        write!(w, " rejected=\"{}\"\n", if yes { info.rejected_if_yes } else { info.rejected_if_no })
+        write!(w, " rejected=\"{}\"\n", self.alt(if yes { info.rejected_if_yes } else { info.rejected_if_no }))
     }
 
     /// The chain `why` prints, one fact a line: what decided (the rule and
@@ -747,7 +751,7 @@ impl ProvenanceRecord {
         }
         write!(w, "\n")?;
         let yes = self.verdict == crate::Verdict::Admit as u8 || self.verdict == crate::Verdict::Place as u8;
-        write!(w, "  rejected  {}\n", if yes { info.rejected_if_yes } else { info.rejected_if_no })?;
+        write!(w, "  rejected  {}\n", self.alt(if yes { info.rejected_if_yes } else { info.rejected_if_no }))?;
         let hex = |w: &mut dyn fmt::Write, name: &str, on: bool, v: u64| -> fmt::Result {
             if on {
                 write!(w, "  {:<9} {:016x}\n", name, v)

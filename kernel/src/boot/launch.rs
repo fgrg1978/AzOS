@@ -213,9 +213,11 @@ pub(crate) fn boot_launch_task(_: usize) {
         }
     }
     #[cfg(feature = "lx-server")]
-    for r in topo.tasks().iter().filter(|r| r.start && !launch_row_wanted(r)) {
-        kprintln!("[DRVLAUNCH] {} waits: no device of Linux class {} was admitted",
-            r.name.as_str(), r.lx_class.as_str());
+    for (i, r) in topo.tasks().iter().enumerate().filter(|(_, r)| r.start && !r.lx_class.is_empty()) {
+        if !crate::boot::hwbus::place_linux_class(i as u32, r.lx_class.as_str()) {
+            kprintln!("[DRVLAUNCH] {} waits: no device of Linux class {} was admitted",
+                r.name.as_str(), r.lx_class.as_str());
+        }
     }
     let mut manager = false;
     for_each_launch_row(topo, &mut |i, row| {
