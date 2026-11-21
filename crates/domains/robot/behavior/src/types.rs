@@ -1,47 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The sensor snapshot the robot's safety layer judges.
-//!
-//! All types are `Copy` and use no heap allocation.
+//! Sensor snapshot the safety layer judges.
 
-/// Behaviour layers: L0 (the safety layer, the kernel's) and the three the
-/// ring-3 engine chooses among.
+/// L0 (kernel safety) plus the three layers the ring-3 engine picks among.
 pub const NUM_LAYERS: usize = 4;
 
 /// A snapshot of the sensor bus.
 #[derive(Clone, Copy)]
 pub struct SensorState {
-    pub cam_dist_front: u16,    // milli-units (0..1000)
-    pub cam_dist_right: u16,    // milli-units (0..1000)
+    pub cam_dist_front: u16,    // milli-units, 0..=1000
+    pub cam_dist_right: u16,    // milli-units, 0..=1000
 
-    // IMU
     pub accel_mg:   [i32; 3],
     pub gyro_mdps:  [i32; 3],
     pub imu_valid:  bool,
 
-    // Odometry
     pub odom_dist_mm:       i64,
     pub odom_heading_cdeg:  i64,
 
-    // Encoders
     pub enc_left:  i64,
     pub enc_right: i64,
 
-    // Misc
     pub battery_mv:     u16,
     pub velocity_mm_s:  i32,
     pub temp_cdeg:      i32,
 
-    // Digital sensor flags (PIR/sound/IR triggers)
+    // PIR, sound and IR trigger bits.
     pub sensor_flags:   u16,
 
-    // GPS (E03 geofence — micro-degrees × 10⁶)
     pub gps_lat_udeg:   i32,
     pub gps_lon_udeg:   i32,
     pub gps_fix:        u8,
     pub gps_satellites: u8,
 
-    // Timestamp (CLINT ticks)
+    // CLINT ticks.
     pub timestamp: u64,
 }
 

@@ -1,28 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The RC receiver's say in the safety path (wire the
-//! RC input; Kconfig `RC_INPUT`).
+//! RC receiver policy on the safety path. Compiled with Kconfig `RC_INPUT`.
 //!
-//! Pure policy: it is handed what `azos_robot_drivers::rc` reports (the
-//! channels, the receiver's failsafe bit, when the last frame arrived, whether
-//! any frame ever did) and answers with one [`RcVerdict`]. The kernel's
-//! behavior loop (`kernel/src/tasks/rc_safety.rs`) acts on it:
+//! Pure. Given what `azos_robot_drivers::rc` reports (channels, the failsafe
+//! bit, when the last frame arrived, whether any frame ever did) it returns
+//! one [`RcVerdict`]. The behavior loop (`kernel/src/tasks/rc_safety.rs`)
+//! acts. [`RcVerdict::LinkLoss`] latches the e-stop and writes a durable
+//! record, unless Kconfig `RC_FAILSAFE_ESTOP` is off, the drone default,
+//! whose flight controller returns to launch. [`RcVerdict::Kill`] latches
+//! on every robot type. [`RcVerdict::Manual`] puts the sticks in place of
+//! the companion command for that tick, so they still pass through L0 and
+//! the motor envelope.
 //!
-//! * [`RcVerdict::LinkLoss`] — latch the e-stop (unless Kconfig
-//!   `RC_FAILSAFE_ESTOP` is n, the drone default, whose flight controller
-//!   returns to launch instead) and write a durable record.
-//! * [`RcVerdict::Kill`] — latch the e-stop on every robot type.
-//! * [`RcVerdict::Manual`] — the sticks replace the companion's command for that
-//!   tick, so they reach the motors only through L0 and the motor envelope.
+//! A link that never existed cannot be lost. Until the first frame the
+//! verdict stays [`RcVerdict::NoLink`], and a robot with no transmitter is
+//! not held stopped. The driver counts frames from its byte source, never
+//! the QEMU `Simulated` stand-in, so a plain QEMU boot stays on `NoLink`.
 //!
-//! **Nothing acts before the first frame.** A link that never existed cannot
-//! be lost: a robot without a transmitter (or whose receiver is still bound
-//! to nothing) is not held stopped. The receiver's driver counts frames that
-//! arrived through its byte source, never the QEMU `Simulated` stand-in, so a
-//! plain QEMU boot sees [`RcVerdict::NoLink`] forever.
-//!
-//! No clock, no globals, no I/O: the host suite (`tests/host/behavior-tests`)
-//! pulls this file in with `#[path]` and drives it directly.
+//! No clock, globals, or I/O. The host suite (`tests/host/behavior-tests`)
+//! pulls this file in with `#[path]`.
 
 /// Pulse width of a centred stick, in microseconds.
 pub const RC_CENTER_US: i32 = 1500;
@@ -102,11 +98,12 @@ pub fn mix(drive: i32, steer: i32, full_scale: i32) -> (i32, i32) {
      (drive - steer).clamp(-full_scale, full_scale))
 }
 
-/// Decide what the receiver means this tick.
+/// What the receiver means this tick.
 ///
-/// `frames_seen`: a frame has arrived through the byte source this boot.
-/// `read`: `rc_read()` (`None` while the driver is not ready). `last_frame`
-/// and `now` are timer ticks. Order: no link, link loss, kill switch, mode.
+/// `frames_seen` is whether a frame has come through the byte source this
+/// boot. `read` is `rc_read()`, `None` while the driver is not ready.
+/// `last_frame` and `now` are timer ticks. Checked in order: no link, link
+/// loss, kill switch, mode.
 pub fn rc_evaluate(p: &RcPolicy, frames_seen: bool, read: Option<([u16; 16], bool)>,
                    last_frame: u64, now: u64) -> RcVerdict {
     if !frames_seen { return RcVerdict::NoLink; }
