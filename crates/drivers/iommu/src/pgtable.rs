@@ -1,25 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The I/O page tables the four IOMMUs walk, and the radix tree that builds
-//! them.
+//! I/O page tables for the four IOMMUs, and the radix tree that builds them.
+//! Each level is a 4 KiB table of 512 entries. Present is RISC-V `V`, Arm bit 0,
+//! VT-d read or write, or AMD-Vi `PR`.
 //!
-//! All four use 4 KiB tables of 512 eight-byte entries and 9 index bits per
-//! level; they differ in what an entry looks like:
-//!
-//! | kind | table entry | leaf entry | present |
-//! |---|---|---|---|
-//! | RISC-V Sv39/Sv48 (IOSATP) | `PPN<<10 \| V` | `PPN<<10 \| V R [W] U A D` | V |
-//! | Arm LPAE stage 1, 4 KiB granule | `addr \| 0b11` | `addr \| 0b11 \| attrs` (level 3) | bit 0 |
-//! | Intel VT-d second level | `addr \| R W` | `addr \| R [W]` | R or W |
-//! | AMD-Vi v1 | `addr \| PR \| NextLevel<<9 \| IR IW` | `addr \| PR \| IR [IW]` | PR |
-//!
-//! Only 4 KiB leaves are built; no superpages (a device buffer is a few
-//! pages, and a superpage would let a device reach its neighbours).
-//!
-//! A write-only mapping is not expressible on RISC-V (W without R is a
-//! reserved PTE encoding) nor on Arm stage 1 (writable implies readable),
-//! so a request for write-only is granted read-write there; the other two
-//! express it exactly. [`Perm`] is a floor, never a ceiling.
+//! Only 4 KiB leaves: a superpage would reach neighbouring pages. Write-only is
+//! reserved on RISC-V and implies read on Arm stage 1, so those grant read-write.
+//! VT-d and AMD-Vi express it. [`Perm`] is a floor, never a ceiling.
 
 use crate::{rd64, wr64, TableMem};
 use azos_dma::Direction;
@@ -32,7 +19,6 @@ pub enum PtKind {
     AmdVi,
 }
 
-/// A page-table format and the number of levels the root has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PtFormat {
     pub kind: PtKind,
@@ -49,8 +35,7 @@ impl Perm {
     pub const NONE: Perm = Perm { read: false, write: false };
     pub const RW: Perm = Perm { read: true, write: true };
 
-    /// What the device needs for a transfer of direction `dir`: it READS the
-    /// buffer for `ToDevice` and WRITES it for `FromDevice`.
+    /// Permission `dir` needs: the device reads a `ToDevice` buffer and writes a `FromDevice` one.
     pub const fn of(dir: Direction) -> Perm {
         match dir {
             Direction::ToDevice => Perm { read: true, write: false },
@@ -111,7 +96,6 @@ impl PtFormat {
         PtFormat { kind, levels }
     }
 
-    /// Does the kind support this many levels?
     pub const fn is_valid(&self) -> bool {
         match self.kind {
             PtKind::RiscvSv | PtKind::ArmLpae | PtKind::Vtd => self.levels == 3 || self.levels == 4,
@@ -119,41 +103,35 @@ impl PtFormat {
         }
     }
 
-    /// Is `iova` inside the input range the root covers?
     pub const fn contains(&self, iova: u64) -> bool {
         let bits = 12 + 9 * self.levels as u32;
         match self.kind {
-            // Sv39/Sv48 take sign-extended addresses; only the positive half
-            // is used here.
+            // Sv39/Sv48 sign-extend; only the positive half is used here.
             PtKind::RiscvSv => iova < (1u64 << (bits - 1)),
             PtKind::ArmLpae | PtKind::Vtd => iova < (1u64 << bits),
             PtKind::AmdVi => bits >= 64 || iova < (1u64 << bits),
         }
     }
 
-    /// The entry that links a table of level `child_level` (0 = leaf table)
-    /// at physical address `child_pa`.
+    /// Link to the table at `child_pa`. `child_level` 0 is the leaf table.
     pub const fn table_entry(&self, child_pa: u64, child_level: u8) -> u64 {
         match self.kind {
             PtKind::RiscvSv => (((child_pa >> 12) & RV_PPN_MASK) << RV_PPN_SHIFT) | RV_V,
             PtKind::ArmLpae => (child_pa & ARM_ADDR_MASK) | ARM_TABLE_OR_PAGE | ARM_VALID,
             PtKind::Vtd => (child_pa & VTD_ADDR_MASK) | VTD_R | VTD_W,
-            // NextLevel names the AMD level of the child, which counts from
-            // 1 at the leaf table.
+            // NextLevel is the child's AMD level, counting from 1 at the leaf table.
             PtKind::AmdVi => {
                 (child_pa & AMD_ADDR_MASK) | ((child_level as u64 + 1) << AMD_NL_SHIFT) | AMD_IR | AMD_IW | AMD_PR
             }
         }
     }
 
-    /// The entry that maps one 4 KiB page at `pa` with `perm`.
     pub const fn leaf_entry(&self, pa: u64, perm: Perm) -> u64 {
         let write = perm.write;
         match self.kind {
             PtKind::RiscvSv => {
-                // The IOMMU treats a request without a process id as
-                // user-mode (U must be set), and with SADE off faults on a
-                // clear A (and a clear D for a write): set both up front.
+                // No process id counts as user-mode (U must be set). SADE off
+                // faults on a clear A, and on a clear D for a write: set both.
                 let rw = if write { RV_R | RV_W } else { RV_R };
                 (((pa >> 12) & RV_PPN_MASK) << RV_PPN_SHIFT) | rw | RV_U | RV_A | RV_D | RV_V
             }
@@ -179,7 +157,7 @@ impl PtFormat {
         }
     }
 
-    /// Does the entry map anything (or link a table)?
+    /// Present, whether the entry links a table or maps a page.
     pub const fn is_present(&self, e: u64) -> bool {
         match self.kind {
             PtKind::RiscvSv => e & RV_V != 0,
@@ -189,8 +167,7 @@ impl PtFormat {
         }
     }
 
-    /// Is a present entry in an UPPER table a leaf (a superpage this crate
-    /// never builds)? Walking into one is a corrupt table.
+    /// A present upper entry that is a leaf (a superpage). This crate never builds one; walking in is corruption.
     pub const fn is_upper_leaf(&self, e: u64) -> bool {
         match self.kind {
             PtKind::RiscvSv => e & (RV_R | RV_W | RV_X) != 0,
@@ -203,7 +180,6 @@ impl PtFormat {
         }
     }
 
-    /// The physical address an entry points at.
     pub const fn entry_pa(&self, e: u64) -> u64 {
         match self.kind {
             PtKind::RiscvSv => ((e >> RV_PPN_SHIFT) & RV_PPN_MASK) << 12,
@@ -213,7 +189,6 @@ impl PtFormat {
         }
     }
 
-    /// What a present leaf permits.
     pub const fn leaf_perm(&self, e: u64) -> Perm {
         match self.kind {
             PtKind::RiscvSv => Perm { read: e & RV_R != 0, write: e & RV_W != 0 },
@@ -233,8 +208,7 @@ pub enum PtError {
     Corrupt,
 }
 
-/// A radix tree of 4 KiB tables in the format of a unit. The tables live in
-/// `TableMem` pages; this value is just the root and the format.
+/// Radix tree of 4 KiB tables. The pages live in `TableMem`; this value is the root and the format.
 #[derive(Debug)]
 pub struct IoPageTable {
     fmt: PtFormat,
@@ -267,11 +241,7 @@ impl IoPageTable {
         mem.clean(table + (idx as u64) * 8, 8);
     }
 
-    /// Map the page at `iova` to `pa` with `perm`, replacing what was there.
-    /// Returns whether the leaf changed (a unit may hold the old translation,
-    /// or, in caching mode, a cached "not present" for a page that is mapped
-    /// now: the caller flushes either way); writing the entry that is already
-    /// there changes nothing and returns false.
+    /// Map `iova` to `pa` with `perm`. Returns whether the leaf changed; the caller flushes a change (stale translation or a cached miss).
     pub fn map_page(&mut self, mem: &dyn TableMem, iova: u64, pa: u64, perm: Perm) -> Result<bool, PtError> {
         if !self.fmt.contains(iova) {
             return Err(PtError::OutOfRange);
@@ -287,8 +257,7 @@ impl IoPageTable {
                 table = self.fmt.entry_pa(e);
             } else {
                 let child = mem.alloc_page().ok_or(PtError::NoMemory)?;
-                // The child is empty (zeroed); link it last so a walker
-                // never sees a half-built table.
+                // The child is zeroed; link it last so a walker never sees a half-built table.
                 self.set(mem, table, idx, self.fmt.table_entry(child, level - 1));
                 table = child;
             }
@@ -303,8 +272,7 @@ impl IoPageTable {
         Ok(true)
     }
 
-    /// Unmap the page at `iova`. Returns whether it was mapped. Emptied
-    /// tables stay allocated until [`IoPageTable::destroy`].
+    /// Whether `iova` was mapped. Emptied tables stay allocated.
     pub fn unmap_page(&mut self, mem: &dyn TableMem, iova: u64) -> Result<bool, PtError> {
         match self.leaf_slot(mem, iova)? {
             Some((table, idx)) => {
@@ -316,7 +284,6 @@ impl IoPageTable {
         }
     }
 
-    /// The physical address and permission `iova` translates to, if mapped.
     pub fn lookup(&self, mem: &dyn TableMem, iova: u64) -> Option<(u64, Perm)> {
         let (table, idx) = self.leaf_slot(mem, iova).ok()??;
         let e = rd64(mem, table, idx);
@@ -327,8 +294,6 @@ impl IoPageTable {
         }
     }
 
-    /// The (table, index) of the leaf entry for `iova`, or `None` when an
-    /// upper table on the way is absent.
     fn leaf_slot(&self, mem: &dyn TableMem, iova: u64) -> Result<Option<(u64, usize)>, PtError> {
         if !self.fmt.contains(iova) {
             return Err(PtError::OutOfRange);
