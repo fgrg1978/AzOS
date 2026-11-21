@@ -77,12 +77,15 @@ pub fn apply_plan(ctl: &qos::MmioControllers, plan: &qos::Plan) -> bool {
         return true;
     }
     let mut ok = true;
-    ctl.for_each(|base, width, _| {
+    ctl.for_each(|base, width, max_id| {
         // SAFETY: the boot recorded `base` after mapping the node's window.
         let r = unsafe { qos::Mapped::new(base) };
         let w = width.min(64) as u8;
         plan.for_each(|id, rank, count| {
-            ok &= qos::cbm(w, rank, count).is_some_and(|m| configure(&r, width, id, m));
+            // An RCID past the controller's has no limit to set: not isolated, not an error.
+            if id <= max_id {
+                ok &= qos::cbm(w, rank, count).is_some_and(|m| configure(&r, width, id, m));
+            }
         });
     });
     if !ok {
@@ -91,7 +94,7 @@ pub fn apply_plan(ctl: &qos::MmioControllers, plan: &qos::Plan) -> bool {
     ok
 }
 
-/// The controllers the boot recorded (`kernel/src/entry/riscv64/boot_hooks.rs`).
+/// The controllers the boot recorded (`kernel/src/boot/qos.rs`).
 pub static CONTROLLERS: qos::MmioControllers = qos::MmioControllers::new();
 
 /// What stands behind the tag on this boot.
@@ -104,6 +107,26 @@ pub fn controller() -> qos::Controller {
         alloc_max: ids.min(tag_max),
         cbm_width,
     }
+}
+
+/// The device tree's `riscv,cbqri-capacity` nodes, under RV_CBQRI.
+pub fn dt_spec() -> Option<qos::DtSpec> {
+    use azos_arch_api::isa::{riscv64::CBQRI, ExtPolicy};
+    CBQRI.allowed().then_some(qos::DtSpec {
+        compat: "riscv,cbqri-capacity",
+        into: &CONTROLLERS,
+        read: dt_read,
+        tags: super::ssqosid::available(),
+        require: CBQRI == ExtPolicy::Require,
+    })
+}
+
+fn dt_read(base: usize, rcids: Option<u32>) -> Option<(u16, u16)> {
+    // SAFETY: the boot mapped the node's window at `base` before asking.
+    let r = unsafe { qos::Mapped::new(base) };
+    let blocks = ncblks(r.read64(CC_CAPABILITIES));
+    let max_id = rcids.map_or(super::ssqosid::max_partition(), |c| c.saturating_sub(1).min(u16::MAX as u32) as u16);
+    (blocks != 0).then_some((blocks, max_id))
 }
 
 /// No flush is architected on RISC-V.

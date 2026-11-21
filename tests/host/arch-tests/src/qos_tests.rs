@@ -94,11 +94,14 @@ mod x86 {
     fn rdt_masks_follow_the_plan() {
         let p = Plan::new();
         let mut w = Vec::new();
-        plan_writes(&p, 11, (90, 7), |m, v| w.push((m, v)));
+        plan_writes(&p, 11, 15, (90, 7), |m, v| w.push((m, v)));
         assert!(w.is_empty(), "an empty plan leaves the reset masks");
         p.publish([2, 5]);
-        plan_writes(&p, 11, (90, 7), |m, v| w.push((m, v)));
+        plan_writes(&p, 11, 15, (90, 7), |m, v| w.push((m, v)));
         assert_eq!(w, [(0xC90, 0b111), (0xC92, 0b111_000), (0xC95, 0b111_1100_0000)]);
+        w.clear();
+        plan_writes(&p, 11, 3, (90, 7), |m, v| w.push((m, v)));
+        assert_eq!(w, [(0xC90, 0b111), (0xC92, 0b111_000)], "CLOS 5 has no MSR on a CPU with 3: no write");
     }
 
     #[test]

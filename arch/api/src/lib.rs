@@ -222,6 +222,12 @@ pub trait Cpu: Send + Sync {
         qos::Controller::NONE
     }
 
+    /// The device-tree cache controllers of this ISA, when its Kconfig choice
+    /// allows them; `None` where the controller is not memory-mapped.
+    fn qos_dt_controllers(&self) -> Option<qos::DtSpec> {
+        None
+    }
+
     /// Program the allocation controllers that are global (MMIO) from
     /// [`qos::PLAN`]; one programmed per hart (MSRs) is programmed by that
     /// hart before its next tag. Boot admission, after the plan is published.

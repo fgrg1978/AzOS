@@ -28,7 +28,7 @@ sdk/targets/**	arch
 config/arch/**	arch
 config/axes/Kconfig.rt	arch
 Documentation/hal.md	arch
-kernel/src/boot/{early,isa,spin_patch,seams,security}.rs	arch
+kernel/src/boot/{early,isa,spin_patch,seams,security,qos,qos_ktests}.rs	arch
 tools/lint/elf_page_perms.py	arch
 tools/lint/elf_relocs.py	arch
 # platform
