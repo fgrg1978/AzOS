@@ -21777,12 +21777,10 @@ CPU 5 lacks hwcap bits"
     # `fdt-reserve-skip`: the device tree blob stays in the page allocator
     # (`mm_fdt_reserved`; QEMU leaves it in free RAM on both ISAs: riscv64
     # near the top, aarch64 mid-RAM).
-    KTEST_RT_CANARIES="canary=stack-guard-skip,chaos-leak,decision-skip,ioring-fsync-inline,camera-encode-per-consumer,preempt-isr-leak,irq-storm,commander-exit-late,fdt-reserve-skip,geofence-stale-read,decision-view-stale"
-    # `decision-view-stale`: the admin region's row of a decision is overwritten after the
-    # record (`decision_view_row_is_the_record_lookup_answers`).
+    KTEST_RT_CANARIES="canary=stack-guard-skip,chaos-leak,decision-skip,ioring-fsync-inline,camera-encode-per-consumer,preempt-isr-leak,irq-storm,commander-exit-late,fdt-reserve-skip,geofence-stale-read"
     # `decision-skip` also silences the records these tests read: cap_table_full_refuses_with_a_record,
     # crash_core_refusal_is_a_decision_record, refusal_flood_costs_no_other_domain and the two hang detectors.
-    KTEST_RT_CANARIED="sched_stack_guards_unmapped chaos_frame_alloc_no_leak decision_admission_recorded decision_cap_denial_recorded why_resolves_a_refused_reservation ioring_fsync_completes_after_flush camera_one_encode_per_frame preempt_count_survives_irq_nesting irq_storm_is_contained motor_commander_exit_stops_its_wheels mm_fdt_reserved safety_geofence_breach_latches_estop cap_table_full_refuses_with_a_record crash_core_refusal_is_a_decision_record hung_task_detector_reports_a_blocked_owner_wait refusal_flood_costs_no_other_domain stuck_cpu_detector_names_the_cpu decision_view_row_is_the_record_lookup_answers"
+    KTEST_RT_CANARIED="sched_stack_guards_unmapped chaos_frame_alloc_no_leak decision_admission_recorded decision_cap_denial_recorded why_resolves_a_refused_reservation ioring_fsync_completes_after_flush camera_one_encode_per_frame preempt_count_survives_irq_nesting irq_storm_is_contained motor_commander_exit_stops_its_wheels mm_fdt_reserved safety_geofence_breach_latches_estop cap_table_full_refuses_with_a_record crash_core_refusal_is_a_decision_record hung_task_detector_reports_a_blocked_owner_wait refusal_flood_costs_no_other_domain stuck_cpu_detector_names_the_cpu"
     par "ktest runtime canaries (rv)" ktest_row "ktest runtime canaries (rv)" rv "" "$KTEST_RT_CANARIED" "$KTEST_RT_CANARIES"
     par "ktest runtime canaries (arm)" ktest_row "ktest runtime canaries (arm)" arm "" "$KTEST_RT_CANARIED" "$KTEST_RT_CANARIES"
     # `canary=lockdep-abba` takes the test's two
@@ -21820,6 +21818,11 @@ CPU 5 lacks hwcap bits"
     # every `chaos_*` test but the parser's reports `not ok` (one boot: the
     # inert registry would also hide `chaos-leak`, which rides above).
     KTEST_CHAOS_INERT="chaos_disk_io_error_recorded chaos_frame_alloc_no_leak chaos_heap_alloc_refused chaos_ipc_send_refused chaos_spurious_irq_tolerated chaos_timer_wake_late_is_not_a_storm chaos_timer_wake_late_not_lost"
+    # `canary=decision-view-stale` overwrites the admin region's row of a decision after the
+    # record (`decision_view_row_is_the_record_lookup_answers`): alone in its boot, because
+    # `decision-skip` leaves the test nothing to compare and it skips.
+    par "ktest decision view canary (rv)" ktest_row "ktest decision view canary (rv)" rv "" "decision_view_row_is_the_record_lookup_answers" "canary=decision-view-stale"
+    par "ktest decision view canary (arm)" ktest_row "ktest decision view canary (arm)" arm "" "decision_view_row_is_the_record_lookup_answers" "canary=decision-view-stale"
     par "ktest chaos-inert canary (rv)" ktest_row "ktest chaos-inert canary (rv)" rv "" "$KTEST_CHAOS_INERT" "canary=chaos-inert"
     par "ktest chaos-inert canary (arm)" ktest_row "ktest chaos-inert canary (arm)" arm "" "$KTEST_CHAOS_INERT" "canary=chaos-inert"
     # `console_rt_lines_only_append` (an RT task's kernel lines

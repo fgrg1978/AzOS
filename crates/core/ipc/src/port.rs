@@ -657,7 +657,9 @@ static SLOTS: [PortSlot; MAX_PORTS] = [const { PortSlot::new() }; MAX_PORTS];
 static CREATE: SpinLock<SlotGens> =
     SpinLock::new(SlotGens { next_gen: [1u32; MAX_PORTS], epoch: [0u32; MAX_PORTS] });
 
-/// Take port `i`'s lock. `i < MAX_PORTS`.
+/// Take port `i`'s lock. `i < MAX_PORTS`. The caller of the three lockers is
+/// the site lockdep and the latency trace name.
+#[track_caller]
 #[inline]
 fn lock_slot(i: usize) -> Held<'static> {
     let slot = &SLOTS[i];
@@ -799,6 +801,7 @@ fn create_slot(owner_task: usize, kmem_key: u32) -> Option<(u32, u32)> {
 /// `Stale` unless the slot is active and carries the reference's generation: a
 /// freed slot (generation 0), a slot reused by another port, and a bare
 /// in-range index (generation 0) all answer `Stale`.
+#[track_caller]
 #[inline]
 fn lock_live(r: u32) -> Result<Held<'static>, PortCapError> {
     let i = LAYOUT.idx(r) as usize;
@@ -1155,6 +1158,7 @@ pub fn port_unbind_link(link: PortLink, kind: PortSourceKind) {
 
 /// Lock the port `link` names, and answer it with the source slot the link
 /// names, if the port is live, of the link's epoch, and the slot holds `kind`.
+#[track_caller]
 fn lock_link(link: PortLink, kind: PortSourceKind) -> Option<(Held<'static>, usize)> {
     let port = lock_live(link.port).ok()?;
     let s = link.slot as usize;
@@ -2383,7 +2387,7 @@ mod tests {
     /// table, and the new port keeps its event. The destroy is the untyped
     /// `port_destroy`, which revokes nothing, so only the generation refuses.
     ///
-    /// **Canary.** Drop `ports[i].generation != g` from `live_index`: both old
+    /// **Canary.** Drop `port.generation != g` from `lock_live`: both old
     /// capabilities poll the new port's event.
     #[test]
     fn a_recreated_index_is_stale_in_every_table_that_named_the_old_port() {
@@ -2410,7 +2414,7 @@ mod tests {
     ///
     /// **Canary.** Keep the generation across `*port = Port::empty()` in
     /// `port_destroy`: the slot's generation reads non-zero. (B's poll stays
-    /// `Stale` under that mutation, by construction: `live_index` also requires
+    /// `Stale` under that mutation, by construction: `lock_live` also requires
     /// the slot to be active.)
     #[test]
     fn a_kernel_destroy_stales_a_holder() {
@@ -2501,7 +2505,7 @@ mod tests {
     /// (7) A bare in-range index (generation 0) resolves to nothing, whether
     /// its slot is live or free.
     ///
-    /// **Canary.** Drop `g == 0` and the generation compare from `live_index`:
+    /// **Canary.** Drop `g == 0` and the generation compare from `lock_live`:
     /// the bare capability polls A's live port.
     #[test]
     fn a_bare_index_capability_never_resolves() {
@@ -2523,7 +2527,7 @@ mod tests {
     /// that index.
     ///
     /// **Canary.** Resolve `port_bind_ref` by `LAYOUT.idx` instead of
-    /// `live_index`: the stale bind reads `Ok`.
+    /// `lock_live`: the stale bind reads `Ok`.
     #[test]
     fn the_reference_forms_refuse_an_old_reference() {
         let _g = setup();
@@ -2656,7 +2660,7 @@ mod tests {
     /// **Canaries.** Skip the detach in `port_destroy_ref`: no wake is
     /// recorded, the waiter would sleep on a reference nothing wakes. Mark
     /// destroyed waiters `Woken`: the state reads `Woken` (the answer stays
-    /// `Stale` through `live_index`, by construction).
+    /// `Stale` through `lock_live`, by construction).
     #[test]
     fn a_destroy_between_the_poll_and_the_block_ends_the_wait_with_stale() {
         let _g = setup();
