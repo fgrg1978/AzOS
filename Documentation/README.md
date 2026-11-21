@@ -50,6 +50,7 @@ is a one-file map that links into the pages below.
 | [virtualization.md](virtualization.md) | The hypervisor core and the ring-3 monitor. |
 | [update.md](update.md) | Whole-system updates, packages and livepatch. |
 | [security.md](security.md) | Filters, signatures, memory protections and mitigations. |
+| [attack-classes.md](attack-classes.md) | Every known attack class, the control that answers it, its test and its hot-path cost. |
 | [observability.md](observability.md) | Tracing, introspection, decision records, crash records, in-kernel tests. |
 | [debugging.md](debugging.md) | gdb and lldb on QEMU, the `az-*` kernel commands, panic and hang workflow. |
 
