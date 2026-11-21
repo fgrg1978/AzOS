@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # devif: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 2
+# api_level 3
 adc::const ADC_ID	const ADC_ID: u32 = 0x4144_4320
 adc::const CHANNELS	const CHANNELS: u32 = 8
 adc::const RATE_MAX_HZ	const RATE_MAX_HZ: u32 = 1_000_000
@@ -187,7 +187,7 @@ clock::trait Clock/fn status	fn status(&self) -> Out<Status> @req
 compositor::const ENDPOINT	const ENDPOINT: &str = "endpoint.compositor"
 compositor::const SAFETY_BADGE	const SAFETY_BADGE: u32 = 1 <<29
 compositor::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
-crate::const API_LEVEL	const API_LEVEL: u16 = 2
+crate::const API_LEVEL	const API_LEVEL: u16 = 3
 crate::const IFACES	const IFACES: &[Iface] = &[Iface { name: "entropy", id: ENTROPY_ID, key: key::ENTROPY, resource: no_...#8878df4692
 crate::field Iface.id	u32
 crate::field Iface.key	u16
@@ -871,6 +871,7 @@ power::trait Power/fn state	fn state(&self, sel: u32) -> Out<u64> @req
 power::trait Power/fn stats	fn stats(&self, sel: u32) -> Out<u64> @req
 power::trait Power/fn suspend	fn suspend(&mut self) -> Out<u32> @req
 power::trait Power/fn sync	fn sync(&mut self) -> Out<u32> @req
+power::trait Power/fn wake_all	fn wake_all(&mut self) -> Out<()> @req
 power_assert::const POWER_ASSERT_ID	const POWER_ASSERT_ID: u32 = 0x5041_5352
 power_assert::const REASON_PACKAGE	const REASON_PACKAGE: u32 = 1
 power_assert::const STAT_EXPIRED	const STAT_EXPIRED: u32 = 3

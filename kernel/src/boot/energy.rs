@@ -245,11 +245,48 @@ static SAVED_IRQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64:
 
 #[cfg(feature = "system-suspend")]
 impl KernelSuspend {
-    /// Whether the scheduler can hold user tasks off the CPU. Not yet: the
-    /// fused dispatch the kernel runs does not consult the stop class's
-    /// per-CPU slot (`azos_sched::classes::set_stop_task`), and no pick path
-    /// skips a frozen task. The freezer is a dispatch change, not a call.
-    const HAS_FREEZER: bool = false;
+    /// Whether the scheduler can hold user tasks off the CPU: the freezer
+    /// stops them at their return to user mode (Kconfig `SUSPEND_FREEZER`).
+    const HAS_FREEZER: bool = azos_limits::SUSPEND_FREEZER;
+    /// The sleep is the deepest idle state, not the firmware call (Kconfig
+    /// `SUSPEND_TO_IDLE`): no resume entry is needed.
+    const TO_IDLE: bool = azos_limits::SUSPEND_TO_IDLE;
+}
+
+/// The domain the running suspend's records are about, for the widen
+/// records written while the machine is partly up.
+#[cfg(feature = "system-suspend")]
+static SUBJECT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Where the suspend's caller sleeps while the machine is down or partly up.
+#[cfg(feature = "system-suspend")]
+static SLEEPER: azos_sync::WaitQueue = azos_sync::WaitQueue::new();
+
+#[cfg(feature = "system-suspend")]
+fn wake_sleeper() {
+    SLEEPER.wake_all();
+}
+
+/// Write the widen records the freezer queued; the first partial wake, if one
+/// is queued, is returned for the sequence to record.
+#[cfg(feature = "system-suspend")]
+fn take_partial() -> Option<u32> {
+    use azos_sched::scheduler::freezer::{take_event, Event};
+    while let Some(e) = take_event() {
+        match e {
+            Event::Partial { root } => return Some(root as u32),
+            Event::Widen { row } => azos_drv_power::pm::record(
+                SUBJECT.load(core::sync::atomic::Ordering::Relaxed),
+                &azos_drv_power::pm::suspend::Record {
+                    verdict: azos_drv_power::pm::suspend::Verdict::Admit,
+                    state: azos_drv_power::pm::suspend::STATE_WAKE_PARTIAL | (row as u64) << 8,
+                    blockers: 0,
+                    reason: 0,
+                },
+            ),
+        }
+    }
+    None
 }
 
 #[cfg(feature = "system-suspend")]
@@ -263,6 +300,9 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
     fn support(&self) -> Result<(), azos_drv_power::pm::suspend::Reason> {
         use azos_arch::firmware::{system_suspend_support, SystemSuspendMissing as Missing};
         use azos_drv_power::pm::suspend::Reason;
+        if Self::TO_IDLE {
+            return if Self::HAS_FREEZER { Ok(()) } else { Err(Reason::NoFreezer) };
+        }
         match system_suspend_support() {
             Ok(()) if !Self::HAS_FREEZER => Err(Reason::NoFreezer),
             Ok(()) => Ok(()),
@@ -292,36 +332,117 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
                 false
             })
         });
-        n
+        // The topology is installed by now; its sources are read afresh for
+        // each suspend.
+        install_wake_sources();
+        n + azos_sched::scheduler::freezer::sources()
+    }
+
+    fn live_effects(&self) -> u32 {
+        live_effect_rows()
+    }
+
+    fn wake_pending(&self) -> bool {
+        azos_sched::scheduler::freezer::wake_seen()
     }
 
     fn freeze(&self) -> Result<(), ()> {
-        if Self::HAS_FREEZER { Ok(()) } else { Err(()) }
+        if !Self::HAS_FREEZER {
+            return Err(());
+        }
+        azos_sched::scheduler::freezer::freeze();
+        Ok(())
     }
 
-    fn thaw(&self) {}
+    fn thaw(&self) {
+        azos_sched::scheduler::freezer::thaw_all();
+    }
 
+    /// Suspend to idle keeps the platform's power on: the volumes are made
+    /// durable and every kernel device stays up, so a woken row's I/O is
+    /// served. The firmware sleep takes them down.
     fn quiesce(&self) -> Result<(), u32> {
+        if Self::TO_IDLE {
+            super::hwbus::sync_volumes();
+            return Ok(());
+        }
         super::hwbus::quiesce()
     }
 
     fn unquiesce(&self) -> u32 {
+        if Self::TO_IDLE {
+            return 0;
+        }
         super::hwbus::unquiesce()
     }
 
+    /// Suspend to idle leaves every interrupt line armed: the wake sources
+    /// are what ends the idle state.
     fn save(&self) -> Result<(), ()> {
         use azos_arch::Interrupts;
+        if Self::TO_IDLE {
+            return Ok(());
+        }
         SAVED_IRQ.store(azos_arch::ARCH.disable_all().0, core::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
     fn restore(&self) {
         use azos_arch::Interrupts;
+        if Self::TO_IDLE {
+            return;
+        }
         azos_arch::ARCH.restore(azos_arch_api::InterruptState(SAVED_IRQ.load(core::sync::atomic::Ordering::Relaxed)));
     }
 
-    fn enter(&self) -> Result<(), i32> {
-        enter_firmware()
+    /// Suspend to idle: the caller sleeps, every user row is frozen, and the
+    /// CPU idles until the freezer reports a wake.
+    fn enter(&self) -> Result<azos_drv_power::pm::suspend::Wake, i32> {
+        use azos_drv_power::pm::suspend::Wake;
+        use azos_sched::scheduler::freezer;
+        if !Self::TO_IDLE {
+            return enter_firmware().map(|()| Wake::Full);
+        }
+        loop {
+            if freezer::full_requested() {
+                return Ok(Wake::Full);
+            }
+            if let Some(root) = take_partial() {
+                return Ok(Wake::Partial { root });
+            }
+            SLEEPER.wait_if(|| !freezer::full_requested() && !freezer::event_ready());
+        }
+    }
+
+    /// The woken set runs until every task of it is blocked for
+    /// `WAKE_REDARK_IDLE_MS` with no system power assertion live; then its
+    /// rows are frozen again. A full wake ends it at once.
+    fn stay_dark(&self) -> azos_drv_power::pm::suspend::Dark {
+        use azos_drv_power::pm::suspend::Dark;
+        use azos_sched::scheduler::freezer;
+        let started = azos_time::now();
+        let grace = azos_limits::WAKE_REDARK_IDLE_MS as u64 * azos_time::TIMER_FREQ / 1000;
+        let mut idle_since: Option<u64> = None;
+        loop {
+            while take_partial().is_some() {}
+            if freezer::full_requested() {
+                return Dark::Full;
+            }
+            let now = azos_time::now();
+            let idle = !freezer::set_busy() && azos_sched::energy::assert_live() == 0;
+            match (idle, idle_since) {
+                (false, _) => idle_since = None,
+                (true, None) => idle_since = Some(now),
+                (true, Some(t)) if now.wrapping_sub(t) >= grace => {
+                    freezer::redark();
+                    let up = azos_abi::time::ticks_to_ns(now.wrapping_sub(started), azos_time::TIMER_FREQ);
+                    return Dark::Idle { up_ms: up / 1_000_000 };
+                }
+                _ => {}
+            }
+            let slice = now.saturating_add((grace / 4).max(1));
+            azos_sched::task_block(azos_sched::WaitReason::Timer(slice));
+        }
     }
 
     fn clocks(&self) -> azos_drv_power::pm::suspend::Clocks {
@@ -337,6 +458,7 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
 
     fn record(&self, subject: u32, r: azos_drv_power::pm::suspend::Record) {
         use azos_drv_power::pm::suspend::{Reason, Verdict};
+        SUBJECT.store(subject, core::sync::atomic::Ordering::Relaxed);
         azos_drv_power::pm::record(subject, &r);
         match r.verdict {
             Verdict::Admit => kprintln!("[PM] suspend: state {} (domain {})", r.state & 0xFF, subject),
@@ -373,11 +495,75 @@ fn enter_firmware() -> Result<(), i32> {
     Err(-1)
 }
 
+/// Rows the freeze would hold that hold a live effect: a task of one whose
+/// Domain has effects held in the effect gate's speculation (Kconfig
+/// `EFFECT_SPEC`). A build without the gate holds none.
+#[cfg(feature = "system-suspend")]
+fn live_effect_rows() -> u32 {
+    #[cfg(feature = "effect-spec")]
+    {
+        use azos_sched::scheduler::freezer;
+        let mut n = 0;
+        for idx in 0..azos_limits::MAX_TASKS {
+            let frozen = !freezer::pending() || freezer::would_freeze(idx);
+            if frozen && azos_actuation::effect_spec::held_count(azos_sched::scheduler::task_domain(idx)) > 0 {
+                n += 1;
+            }
+        }
+        n
+    }
+    #[cfg(not(feature = "effect-spec"))]
+    {
+        0
+    }
+}
+
+/// The topology's wake sources, for the freezer: each with its signed set
+/// (the root's closure and the holder, rows numbered from 1) and, for a
+/// timer, its period in ticks.
+#[cfg(feature = "system-suspend")]
+fn install_wake_sources() {
+    use azos_sched::freeze_rule::{Source, SourceKind, EMPTY, ROW_WORDS};
+    use azos_sched::scheduler::freezer::SOURCES_MAX;
+    let Some(t) = azos_topology::get() else { return };
+    let mut list = [(Source { kind: SourceKind::Irq, holder: 0, root: 0, set: EMPTY }, 0u64); SOURCES_MAX];
+    let mut n = 0;
+    for w in t.wakes() {
+        let (Some(set), Some(holder), Some(root)) = (
+            t.wake_set(w),
+            t.tasks().iter().position(|x| x.name == w.holder),
+            t.tasks().iter().position(|x| x.name == w.root),
+        ) else {
+            continue;
+        };
+        if n == SOURCES_MAX {
+            break;
+        }
+        let mut mask = EMPTY;
+        for (m, s) in mask.iter_mut().zip(set.iter()).take(ROW_WORDS) {
+            *m = *s;
+        }
+        let kind = match w.kind {
+            azos_topology::WakeKind::Irq => SourceKind::Irq,
+            azos_topology::WakeKind::Input => SourceKind::Input,
+            azos_topology::WakeKind::Timer => SourceKind::Timer,
+        };
+        let period = w.period_ms as u64 * azos_time::TIMER_FREQ / 1000;
+        list[n] = (Source { kind, holder: holder as u16 + 1, root: root as u16 + 1, set: mask }, period);
+        n += 1;
+    }
+    let kept = azos_sched::scheduler::freezer::install_sources(&list[..n]);
+    if kept != 0 {
+        kprintln!("[ENERGY] system suspend: {} wake source(s) from the topology", kept);
+    }
+}
+
 /// Install the platform and report whether this machine can use it.
 #[cfg(feature = "system-suspend")]
 fn install_suspend() {
     use azos_drv_power::pm::suspend::Platform;
     azos_drv_power::pm::install(&KERNEL_SUSPEND);
+    azos_sched::scheduler::freezer::set_notify(wake_sleeper);
     match KERNEL_SUSPEND.support() {
         Ok(()) => kprintln!("[ENERGY] system suspend: available"),
         Err(why) => kprintln!("[ENERGY] system suspend: not available ({})", why.name()),
