@@ -120,12 +120,23 @@ def sysimage_bytes(elf, page):
     win[t_at - base:t_at - base + t_len] = text
     phs = [(PT_LOAD, PF_R, page, base, base, ro_len, ro_len, page),
            (PT_LOAD, PF_R | PF_X, page + t_at - base, t_at, t_at, t_len, t_len, page)]
+    # Section headers in the header page (what tools/lint/size_budget.py and
+    # objdump read): .rodata and .text over the two segments.
+    names = b"\0.rodata\0.text\0.shstrtab\0"
+    sh_at = 64 + 56 * len(phs)
+    str_at = sh_at + 64 * 4
+    shs = [bytes(64),
+           struct.pack(SHDR, 1, 1, 2, base, page, ro_len, 0, 0, 16, 0),
+           struct.pack(SHDR, 9, 1, 6, t_at, page + t_at - base, t_len, 0, 0, 4, 0),
+           struct.pack(SHDR, 15, 3, 0, 0, str_at, len(names), 0, 0, 1, 0)]
     e = elf.e[:]
-    e[1], e[4], e[5], e[6], e[10], e[11], e[12], e[13] = 3, 0, 64, 0, len(phs), 64, 0, 0
+    e[1], e[4], e[5], e[6], e[10], e[11], e[12], e[13] = 3, 0, 64, sh_at, len(phs), 64, len(shs), 3
     head = bytearray(page)
     struct.pack_into(EHDR, head, 0, *e)
     for i, p in enumerate(phs):
         struct.pack_into(PHDR, head, 64 + 56 * i, *p)
+    head[sh_at:sh_at + 64 * len(shs)] = b"".join(shs)
+    head[str_at:str_at + len(names)] = names
     return bytes(head) + bytes(win), base, end - base
 
 

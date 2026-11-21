@@ -190,6 +190,19 @@ size-check: size-kernel
 	@$(PYTHON) tools/lint/size_budget.py --self-test
 	@$(PYTHON) tools/lint/size_budget.py $(SIZE_LABEL)=$(SIZE_ELF)
 
+# The sealed system image (Kconfig SHARED_SYSIMAGE), label riscv64-sysimage:
+# SYSIMG.ELF's .rodata and .text as tools/image/sysimage_system.sh builds the
+# riscv64 QEMU development system with the option on.
+SYSIMG_SIZE_OUT = $(AZOS_OUT)/sysimg-system-riscv64
+.PHONY: size-check-sysimage size-update-sysimage
+size-check-sysimage:
+	@tools/image/sysimage_system.sh riscv64 $(SYSIMG_SIZE_OUT) >/dev/null
+	@$(PYTHON) tools/lint/size_budget.py riscv64-sysimage=$(SYSIMG_SIZE_OUT)/build/SYSIMG.ELF
+size-update-sysimage:
+	@test -n "$(REASON)" || { echo 'make size-update-sysimage REASON="why the image moved"'; exit 1; }
+	@tools/image/sysimage_system.sh riscv64 $(SYSIMG_SIZE_OUT) >/dev/null
+	@$(PYTHON) tools/lint/size_budget.py --update --reason "$(REASON)" riscv64-sysimage=$(SYSIMG_SIZE_OUT)/build/SYSIMG.ELF
+
 size-update: size-kernel
 	@test -n "$(REASON)" || { echo 'make size-update REASON="why the image moved"'; exit 1; }
 	@$(PYTHON) tools/lint/size_budget.py --report $(SIZE_LABEL)=$(SIZE_ELF)

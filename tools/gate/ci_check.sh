@@ -3146,6 +3146,18 @@ size_microvm_row() {
     fi
 }
 ci_row "size budget: microvm" size_microvm_row
+# The sealed system image (`make size-check-sysimage`: SYSIMG.ELF of the
+# riscv64 development system with SHARED_SYSIMAGE on, label riscv64-sysimage).
+size_sysimage_row() {
+    local out
+    printf "  %-26s" "size budget: sysimage..."
+    if out="$(make size-check-sysimage 2>&1)"; then
+        ok
+    else
+        bad; printf '%s\n' "$out" | grep -E "FAIL|stale|^error|\*\*\*|failed" | sed -n 1,10p | sed 's/^/      /'
+    fi
+}
+ci_row "size budget: sysimage" size_sysimage_row
 # The native kernels carry no personality (`make native-not-unix`: the microvm
 # cells above and riscv64's, against tools/lint/native_not_unix.tsv): no signal
 # tables, no fork copy, no foreign family, no devfs, by symbol and by data
