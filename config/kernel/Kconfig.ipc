@@ -2,6 +2,19 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # config/kernel/Kconfig.ipc — IPC, the syscall entry and capabilities
 
+config SRV_CALL_BATCH
+    int "Ring-3 server runtime: calls taken in one turn"
+    range 1 64
+    default 8
+    help
+      A server (userspace/lib/srv) takes at most this many queued calls
+      before it looks at its port again, so a storm of calls cannot starve
+      its interrupts, timers and doorbells. A larger batch raises call
+      throughput per wake and lengthens the latency of the other sources
+      by up to one batch of handler time.
+
+      Cost: none.
+
 config IPC_FASTPATH
     bool "IPC fast path: a call or reply to a parked peer skips the dispatch"
     default y

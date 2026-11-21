@@ -8,6 +8,9 @@ pub mod callee_saved;
 pub mod hv;
 /// Speculation mitigations (`A64_MIT_*`): the probe, the verdicts, `PSTATE.SSBS`.
 pub mod mitigations;
+/// Partition allocation (MPAM, Kconfig `A64_MPAM`) and time protection
+/// (FEAT_SPECRES), behind `Cpu::qos_controller` and `Cpu::time_protect`.
+pub mod qos;
 /// SHA-256 on the ARMv8 Cryptographic Extension.
 pub mod sha2_ce;
 /// FEAT_TLBIRANGE: the shootdown's range decomposition (pure) and its probe.

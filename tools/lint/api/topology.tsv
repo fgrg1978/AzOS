@@ -47,6 +47,9 @@ boot_admission::fn irq_inline_receipt	fn irq_inline_receipt(cpu: u32, lines: u64
 boot_admission::fn isolated_without_cpu_receipt	fn isolated_without_cpu_receipt(e: &AdmissionError, ncpus: usize) -> Option<Receipt>
 boot_admission::fn lease_receipt	fn lease_receipt(e: &AdmissionError) -> Option<Receipt>
 boot_admission::fn neverallow_receipt	fn neverallow_receipt(e: &AdmissionError) -> Option<Receipt>
+boot_admission::fn partition_ids	fn partition_ids<'a>(topo: &'a Topology<'_>) -> impl Iterator<Item = u16> + 'a
+boot_admission::fn partition_receipt	fn partition_receipt(row: usize, want: u16, iso: Result<(), u8>, controller: u64, refuse: bool) -> Receipt
+boot_admission::fn partition_step	fn partition_step(topo: &Topology<'_>, isolation: impl Fn(u16) -> Result<(), u8>, controller: u64, r...#6f4c56051a
 boot_admission::fn rt_rows	fn rt_rows(topo: &Topology<'_>) -> u64
 boot_admission::struct DeadlineStep	struct DeadlineStep @opaque
 boot_admission::struct Receipt	struct Receipt
@@ -551,6 +554,7 @@ signed::enum SignedRefusal/Admission(AdmissionError)
 signed::enum SignedRefusal/HugeLeaves	
 signed::enum SignedRefusal/Incomplete { present: u8}	
 signed::enum SignedRefusal/Parse(SignedFile, ParseError)	
+signed::enum SignedRefusal/Partition { row: u16, why: u8}	
 signed::enum SignedRefusal/Replay { counter: u64, floor: u64}	
 signed::enum SignedRefusal/SchedHashMismatch	
 signed::enum SignedRefusal/Signature(SignedFile, VerifyError)	
@@ -875,6 +879,7 @@ types::field TaskSpec.security_boundary	bool
 types::field TaskSpec.shadow	bool
 types::field TaskSpec.sqpoll_idle_ms	u32
 types::field TaskSpec.start	bool
+types::field TaskSpec.time_protection	bool
 types::field TaskSpec.timer_slack	bool
 types::field TsnSpec.dev	MaybeStr<'a>
 types::field TsnSpec.link_budget	u32
@@ -1090,6 +1095,7 @@ types::fn Topology::set_last_task_restart	fn set_last_task_restart(&mut self, re
 types::fn Topology::set_last_task_shadow	fn set_last_task_shadow(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_sqpoll_idle_ms	fn set_last_task_sqpoll_idle_ms(&mut self, ms: u32) -> bool
 types::fn Topology::set_last_task_start	fn set_last_task_start(&mut self, start: bool) -> bool
+types::fn Topology::set_last_task_time_protection	fn set_last_task_time_protection(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_timer_slack	fn set_last_task_timer_slack(&mut self, on: bool) -> bool
 types::fn Topology::set_mission	fn set_mission(&mut self, spec: MissionSpec<'a>) -> Result<(), AdmissionError>
 types::fn Topology::set_operator_pubkey	fn set_operator_pubkey(&mut self, key: [u8; 32])

@@ -375,6 +375,9 @@ struct Domain {
     /// The hardware resource partition its tasks run under ([`set_partition`]).
     /// Atomic: the context-switch path of any hart reads it ([`partition_of`]).
     partition: AtomicU16,
+    /// The mechanism sets a `time-protection` record was written for, one bit
+    /// per set ([`note_time_protection`]).
+    tp_noted: AtomicU16,
     /// `FLAG_*` bits.
     flags: AtomicU32,
     /// The frame page limit a parent narrowed this Domain to ([`narrow`]; 0:
@@ -414,6 +417,7 @@ impl Domain {
             pressure_port: SpinLock::new(None),
             login_grant: SpinLock::new(None),
             partition: AtomicU16::new(0),
+            tp_noted: AtomicU16::new(0),
             flags: AtomicU32::new(0),
             page_cap: AtomicU32::new(0),
             exit: AtomicI32::new(0),
@@ -476,9 +480,15 @@ const FLAG_SECURITY_BOUNDARY: u32 = 1;
 /// spawn's `SPAWN_F_DOMAIN_CAP`, or `DOMAIN_CHILD_CAP`), so none is minted by
 /// one again ([`claim_handle`]).
 const FLAG_HANDLE_MINTED: u32 = 2;
+/// [`Domain::flags`]: its partition has a cache share no other partition
+/// holds (`azos_arch_api::qos::isolation` passed when it was installed).
+const FLAG_ISOLATED: u32 = 4;
+/// [`Domain::flags`]: the Domain is time-protected from every other
+/// time-protected Domain ([`set_time_protection`]).
+const FLAG_TIME_PROTECT: u32 = 8;
 /// [`Domain::flags`]: the row lets the Domain's decision records leave the
 /// machine through a gateway (`TaskSpec::export_decisions`, [`exports_decisions`]).
-const FLAG_EXPORT_DECISIONS: u32 = 4;
+const FLAG_EXPORT_DECISIONS: u32 = 16;
 
 /// Table index of `key` (what the capability store indexes its tables by).
 #[inline(always)]
@@ -573,11 +583,15 @@ pub fn create_child(parent: Key) -> Option<Key> {
         d.pledge.store(get(parent).map_or(PLEDGE_ALL, |p| p.pledge.load(Ordering::Acquire)), Ordering::Relaxed);
         d.refused.store(0, Ordering::Relaxed);
         d.receipts.store(0, Ordering::Relaxed);
-        // A child runs where its creator does until its own row says otherwise.
+        // A child runs where its creator does until its own row says
+        // otherwise, isolated as much as its creator, and time-protected if
+        // its creator is.
         d.partition.store(get(parent).map_or(0, |p| p.partition.load(Ordering::Relaxed)), Ordering::Relaxed);
         *d.pressure_port.lock() = None;
         *d.login_grant.lock() = None;
-        d.flags.store(0, Ordering::Relaxed);
+        let kept = if cfg!(feature = "tp-group-not-inherited-canary") { FLAG_ISOLATED } else { FLAG_ISOLATED | FLAG_TIME_PROTECT };
+        d.flags.store(get(parent).map_or(0, |p| p.flags.load(Ordering::Relaxed) & kept), Ordering::Relaxed);
+        d.tp_noted.store(0, Ordering::Relaxed);
         // A narrowed page limit binds every Domain created beneath (each on
         // its own, not their sum). Canary `narrow-cap-not-inherited-canary`:
         // a child starts without it.
@@ -1561,14 +1575,74 @@ pub fn take_login_grant(key: Key, now_s: u64) -> Option<u32> {
 }
 
 /// Put the domain `key` names in resource partition `partition` (0: the
-/// default partition). The value is stored as given: whether the hardware can
-/// tag it is [`crate::qos::fit`]'s question, asked by the callers that hold
-/// the machine (`scheduler::set_task_partition`), so this table stays free of
-/// any arch dependency.
+/// default partition). The value is stored as given: what the hardware can
+/// tag is [`crate::qos::effective`]'s question, asked by the callers that
+/// hold the machine (`scheduler::set_task_partition`), so this table stays
+/// free of any arch dependency.
 pub fn set_partition(key: Key, partition: u16) {
     if let Some(d) = get(key) {
         d.partition.store(partition, Ordering::Relaxed);
     }
+}
+
+/// Mark whether the partition of the domain `key` names is isolated.
+pub fn set_isolated(key: Key, on: bool) {
+    if let Some(d) = get(key) {
+        if on {
+            d.flags.fetch_or(FLAG_ISOLATED, Ordering::Relaxed);
+        } else {
+            d.flags.fetch_and(!FLAG_ISOLATED, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Is the partition of the Domain `key` names isolated? The switch path's
+/// read, like [`partition_of`].
+#[inline(always)]
+pub fn isolated(key: Key) -> bool {
+    key != NONE && DOMAINS.get(index(key)).is_some_and(|d| d.flags.load(Ordering::Relaxed) & FLAG_ISOLATED != 0)
+}
+
+/// Time-protect the domain `key` names from every other time-protected
+/// Domain (its row opted in), or stop. A Domain created beneath it is
+/// time-protected too, as a Domain of its own.
+pub fn set_time_protection(key: Key, on: bool) {
+    if let Some(d) = get(key) {
+        if on {
+            d.flags.fetch_or(FLAG_TIME_PROTECT, Ordering::Relaxed);
+            TP_ANY.store(true, Ordering::Relaxed);
+        } else {
+            d.flags.fetch_and(!FLAG_TIME_PROTECT, Ordering::Relaxed);
+        }
+        d.tp_noted.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Some Domain was put in a time-protection group since boot.
+static TP_ANY: AtomicBool = AtomicBool::new(false);
+
+/// Has any Domain opted into time protection? Until one does, the switch
+/// path's time protection is one load ([`crate::timeprot::armed`]).
+#[inline(always)]
+pub fn tp_any() -> bool {
+    TP_ANY.load(Ordering::Relaxed)
+}
+
+/// The time-protection group of the Domain `key` names: itself when it is
+/// time-protected, [`NONE`] when not. The switch path's read, like
+/// [`partition_of`].
+#[inline(always)]
+pub fn tp_group(key: Key) -> Key {
+    let on = key != NONE && DOMAINS.get(index(key)).is_some_and(|d| d.flags.load(Ordering::Relaxed) & FLAG_TIME_PROTECT != 0);
+    if on { key } else { NONE }
+}
+
+/// Note that a protected switch into the Domain `key` names ran the
+/// mechanism set `mech`: `true` the first time for that set (write the
+/// record), `false` after.
+pub fn note_time_protection(key: Key, mech: u8) -> bool {
+    let bit = 1u16 << (mech & 0xF);
+    DOMAINS.get(index(key)).is_some_and(|d| d.tp_noted.fetch_or(bit, Ordering::Relaxed) & bit == 0)
 }
 
 /// The partition of the Domain `key` names; 0 for none. The context-switch

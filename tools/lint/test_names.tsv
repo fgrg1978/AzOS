@@ -525,7 +525,7 @@ tests/host/sched-wake-tests/src/kernel_ctx_tests.rs	3
 tests/host/sched-wake-tests/src/lib.rs	134
 tests/host/sched-wake-tests/src/marker_pte.rs	3
 tests/host/sched-wake-tests/src/personality_state_tests.rs	3
-tests/host/sched-wake-tests/src/qos_tests.rs	7
+tests/host/sched-wake-tests/src/qos_tests.rs	6
 tests/host/sched-wake-tests/src/subtree_policy.rs	11
 tests/host/sched-wake-tests/src/wake_attrib_tests.rs	17
 tests/host/sched-wake-tests/src/wake_preempt_tests.rs	10

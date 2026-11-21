@@ -141,6 +141,42 @@ impl Cpu for Aarch64 {
     fn set_percpu_base(&self, base: usize) {
         unsafe { core::arch::asm!("msr TPIDR_EL1, {}", in(reg) base, options(nomem, nostack, preserves_flags)) };
     }
+
+    #[inline(always)]
+    fn qos_max_partition(&self) -> u16 {
+        if !azos_arch_api::isa::aarch64::MPAM.allowed() {
+            return 0;
+        }
+        crate::ext::qos::max_partition()
+    }
+
+    #[inline]
+    fn set_qos_tag(&self, partition: u16) -> bool {
+        crate::ext::qos::set_tag(partition)
+    }
+
+    fn qos_controller(&self) -> azos_arch_api::qos::Controller {
+        crate::ext::qos::controller()
+    }
+
+    fn qos_dt_controllers(&self) -> Option<azos_arch_api::qos::DtSpec> {
+        crate::ext::qos::dt_spec()
+    }
+
+    fn qos_apply_plan(&self) {
+        if azos_arch_api::isa::aarch64::MPAM.allowed() {
+            crate::ext::qos::apply_plan(&crate::ext::qos::CONTROLLERS, &azos_arch_api::qos::PLAN);
+        }
+    }
+
+    fn time_protect_caps(&self) -> u8 {
+        crate::ext::qos::caps()
+    }
+
+    #[inline]
+    fn time_protect(&self, mask: u8) -> u8 {
+        crate::ext::qos::flush(mask)
+    }
 }
 
 // Interrupts

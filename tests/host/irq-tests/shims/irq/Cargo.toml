@@ -24,3 +24,5 @@ irq-ack-ignores-budget-canary = []
 irq-store-takes-busy-canary = []
 irq-move-records-asked-canary = []
 msi-drop-unrecorded-canary = []
+# Pulled in by #[path] from crates/core/irq/src/lines.rs.
+irq-move-leaves-line-canary = []

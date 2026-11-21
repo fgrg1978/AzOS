@@ -610,8 +610,9 @@ pub const SYS_MO_CREATE: u64 = 14;
 ///
 /// With `MapFlags::EXACT`, for a Linux task: exactly at `a1` in its
 /// mmap area, or `Exists` over a mapping, `NoMemory` outside the area,
-/// `Invalid` unaligned. For a native task: exactly at `a1`, inside the module
-/// window of a Linux driver server (Kconfig `LX_MODULE_WINDOW_*`), for a task
+/// `Invalid` unaligned. For a native task: exactly at `a1`, inside its module
+/// window (a native module host: Kconfig `AZ_MODULE_WINDOW_*`; a Linux driver
+/// server: `LX_MODULE_WINDOW_*`), for a task
 /// that holds a live module token; `Refused` without one, `Invalid` outside
 /// the window, unaligned, `PROT_NONE` or over a page the kernel maps,
 /// `Exists` over a mapped page, `NoMemory` (nothing stays mapped). The break

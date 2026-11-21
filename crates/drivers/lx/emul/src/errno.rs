@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! Linux errno values used by the emulation layer.
-//!
-//! The numbers are part of the Linux kernel ABI that drivers compare
-//! against (`if (ret == -EPROBE_DEFER)`), so they must match Linux exactly.
-//! Kernel functions return them negated; these constants are positive.
+//! Linux errno numbers (positive). Drivers compare against the negated
+//! return, so the values must match the kernel ABI.
 
 /// Operation not permitted.
 pub const EPERM: i32 = 1;

@@ -6,7 +6,7 @@
 //! No lock and no kernel call, so `tests/host/syscall-tests` pulls this file
 //! in with `#[path]`; `module_ops.rs` keeps the tokens under its own spin lock.
 //!
-//! The token table is sized by Kconfig `LX_MODULE_TOKENS`.
+//! The token table is sized by Kconfig `MODULE_TOKENS`.
 
 /// What the digest table (`MODULE_SHA256`, generated into the kernel image
 /// by `tools/build/module_hashes.py`) says about a module the server hands in.

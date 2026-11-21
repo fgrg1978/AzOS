@@ -207,6 +207,35 @@ fn the_mean_is_weighted_and_eligibility_is_exact() {
     assert!(Avg::new().eligible(&at), "everything is eligible in the empty set");
 }
 
+/// A queue that never empties while its virtual time runs on: the sum `S`
+/// would pass `i64`, and the mean (and so every waker's placement) with it.
+#[test]
+fn mean_survives_a_full_queue() {
+    let mut avg = Avg::new();
+    let mut held = Ent::new(1024, 3_000_000);
+    held.vruntime = 0;
+    avg.add(&held);
+    let mut queue = vec![held];
+    for step in 1..=200i64 {
+        let mut e = Ent::new(65_536, 3_000_000);
+        e.vruntime = step * 50_000_000_000_000;
+        avg.add(&e);
+        queue.push(e);
+        if queue.len() > 3 {
+            let old = queue.remove(1);
+            avg.remove(&old);
+        }
+        let w: i128 = queue.iter().map(|e| e.weight as i128).sum();
+        let s: i128 = queue.iter().map(|e| e.weight as i128 * e.vruntime as i128).sum();
+        // Rounded toward the anchor, which moves: the exact mean, give or take one.
+        let mean = avg.mean().unwrap();
+        assert!((mean as i128 - s / w).abs() <= 1, "step {step}: {mean} against {}", s / w);
+        for e in &queue {
+            assert_eq!(avg.eligible(e), s >= e.vruntime as i128 * w, "step {step}");
+        }
+    }
+}
+
 #[derive(Default)]
 struct Entities(Vec<Ent>);
 impl Entities {
