@@ -111,6 +111,7 @@ def main(argv):
     # kernel compares SYSIMG.ELF with at boot. Every image table carries it.
     if const == "IMAGE_SHA256":
         lines.append("/// SHA-256 of SYSIMG.ELF, the sealed system image; `None` without one.")
+        lines.append("#[allow(dead_code)] // read only by a `sysimage` kernel")
         if sysimage:
             with open(sysimage, "rb") as f:
                 body = ", ".join(f"0x{b:02x}" for b in hashlib.sha256(f.read()).digest())

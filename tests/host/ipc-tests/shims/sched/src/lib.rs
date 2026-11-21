@@ -18,6 +18,16 @@
 
 use std::sync::Mutex;
 
+/// `irq_bind.rs` tells the freezer an interrupt reached a row: never frozen here.
+pub mod scheduler {
+    pub mod freezer {
+        pub fn pending() -> bool {
+            false
+        }
+        pub fn irq_delivered(_owner: u32) {}
+    }
+}
+
 /// `cap_store.rs` uses `azos_sched::task::MAX_TASKS`. Taken from the real
 /// generated constant so the shim cannot drift from `.config`.
 pub mod task {

@@ -44,6 +44,10 @@ ITEM_ROOTS = ("micro", "crates/drivers/hwbus", "crates/drivers/bus")
 LINUX = ("crates/drivers/lx/", "crates/core/linux-abi/", "userspace/lib/linux_rt/",
          "userspace/services/lxrt/", "userspace/services/lxsrv/")
 KCONFIG = "config/axes/Kconfig.personality"
+# Dependency features both sides turn on, so Linux turning one on does not make it a Linux feature:
+# sealed frame runs back the native system image (Kconfig SHARED_SYSIMAGE) and the Linux runtime's
+# shared segments.
+SHARED = {("crates/core/mm", "sealed")}
 # A build script that names one of these reads Linux-layer data.
 LX_DATA = ("crates/drivers/lx", "third_party/linux", "tools/build/lx_", "userspace/lib/linux_rt",
            "userspace/services/lx", "crates/core/linux-abi")
@@ -143,8 +147,9 @@ def tags(paths):
 
 
 class Graph:
-    def __init__(self, root):
+    def __init__(self, root, shared=SHARED):
         self.root = root
+        self.shared = shared
         self.ws = workspace_paths(root)
         self.crates = {}
         own = os.path.join(root, KCONFIG)
@@ -187,6 +192,8 @@ class Graph:
                         if not hit:
                             continue
                         t, feat = hit
+                        if (t, feat) in self.shared:
+                            continue
                         self.gates.setdefault(t, set())
                         if f in self.gates[rel] and feat not in self.gates[t]:
                             self.gates[t].add(feat)
@@ -211,9 +218,9 @@ class Graph:
         return errs
 
 
-def check(root, roots=ROOTS, item_roots=ITEM_ROOTS):
+def check(root, roots=ROOTS, item_roots=ITEM_ROOTS, shared=SHARED):
     """Every rule broken, as text."""
-    g = Graph(root)
+    g = Graph(root, shared)
     errs = [f"{r}: no Cargo.toml (update ROOTS)" for r in roots if not os.path.exists(os.path.join(root, r, "Cargo.toml"))]
     g.load([r for r in roots + item_roots if os.path.exists(os.path.join(root, r, "Cargo.toml"))])
     native = reach(g, [r for r in roots if r in g.crates], errs)
@@ -597,6 +604,15 @@ def self_test():
                any("`board` turns Linux on" in e for e in check(d, roots, ())))
         w("kernel/Cargo.toml", kernel + 'lx-wx-canary = ["lx-server"]\n')
         expect("a root's test hook may turn Linux on", check(d, roots, ()) == [])
+        w("kernel/Cargo.toml", kernel)
+
+        # A dependency feature both a native option and Linux turn on is shared only when SHARED names it.
+        w("crates/core/mid/Cargo.toml", gated + 'seal = []\n')
+        w("kernel/Cargo.toml", kernel.replace('["azos_mid/lx"]', '["azos_mid/lx", "azos_mid/seal"]') + 'net = ["azos_mid/seal"]\n')
+        expect("canary: a feature Linux turns on and a native option needs is caught", check(d, roots, (), set()) != [])
+        expect("a feature both sides need passes when SHARED names it",
+               check(d, roots, (), {("crates/core/mid", "seal")}) == [])
+        w("crates/core/mid/Cargo.toml", gated)
         w("kernel/Cargo.toml", kernel)
 
         # Build scripts read no Linux-layer data.

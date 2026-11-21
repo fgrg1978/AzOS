@@ -46,7 +46,7 @@ fn random_record(g: &mut Rng) -> ProvenanceRecord {
 #[test]
 fn words_are_the_byte_form() {
     let mut g = Rng(0x9E37_79B9_7F4A_7C15);
-    let mut check = |p: &ProvenanceRecord| {
+    let check = |p: &ProvenanceRecord| {
         let b = p.to_bytes();
         let want: Vec<u64> = (0..PROVENANCE_WORDS).map(|k| u64::from_le_bytes(b[8 * k..8 * k + 8].try_into().unwrap())).collect();
         assert_eq!(p.to_words().to_vec(), want, "{p:?}");

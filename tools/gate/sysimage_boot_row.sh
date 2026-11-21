@@ -55,7 +55,7 @@ fi
 blk=(-drive "file=$disk,if=none,format=raw,id=hd0" -device virtio-blk-device,drive=hd0 -device virtio-rng-device)
 case "$isa" in
     riscv64) qemu=qemu-system-riscv64; args=(-machine virt -nographic -bios default -m "${SYSIMG_RAM:-256M}" -smp 4 -global virtio-mmio.force-legacy=false "${blk[@]}" -kernel "$kernel") ;;
-    aarch64) qemu=qemu-system-aarch64; args=(-M virt,gic-version=3 -cpu max -accel tcg -smp 2 -m "${SYSIMG_RAM:-256M}" -nographic -global virtio-mmio.force-legacy=false "${blk[@]}" -kernel "$kernel") ;;
+    aarch64) qemu="$(dirname "$0")/qemu_a64.py"; args=(-M virt,gic-version=3 -cpu max -smp 2 -m "${SYSIMG_RAM:-256M}" -nographic -global virtio-mmio.force-legacy=false "${blk[@]}" -kernel "$kernel") ;;
 esac
 
 log="$logdir/$isa-$mode.log"
