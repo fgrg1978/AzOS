@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Adc` interface the kernel hosts (`endpoint = "adc.<n>"`): the board's
-//! converter (`azos_drv_sensor::ads1115`) channel by channel, one-shot reads and
-//! sample batches into a client's queue. Built with the board's I/O (Kconfig
-//! `BOARD_IO`); without it no `Adc` interface is served. The queues and the
-//! pump task are the device table's (`crate::devices`).
+//! The `Adc` interface the kernel hosts (`adc.<n>`): one-shot reads and sample
+//! batches into a client's queue. Without `BOARD_IO` no `Adc` is served.
 
 use azos_abi::cap::CapPerms;
 use azos_devif::adc::{self, Record, RecordSink, SampleQueue};
@@ -15,12 +12,9 @@ use azos_sync::SpinLock;
 use crate::devices::{kick_pump, words_of, QueueEnd};
 use crate::caller::Caller;
 
-/// Slot words of a record (the little-endian words of the bytes
-/// `Record::encode` gives).
 const RECORD_WORDS: usize = adc::RECORD_BYTES / 8;
 
-/// The sample queue as the adapter's sink; `gone` once the region could not be
-/// touched (the attachment is then over).
+/// The sample queue as the adapter's sink. `gone` once the region can no longer be touched.
 struct RecordRing {
     end: QueueEnd,
     gone: bool,
@@ -42,9 +36,9 @@ impl RecordSink for RecordRing {
 struct AdcHost {
     port: AdcPort,
     queue: Option<QueueEnd>,
-    /// The task that started the batch (see [`release_all`]).
+    /// The task that started the batch. [`release_all`] stops it.
     owner: u32,
-    /// As [`UartHost::gen`]: bumped by every start and stop of the batch.
+    /// Bumped by every start and stop, so a pass in flight publishes nothing after one.
     gen: u32,
 }
 
@@ -80,8 +74,7 @@ pub(crate) fn release_all(tid: u32) {
     }
 }
 
-/// Take the samples of every running batch that are due at `now_ns`; when the
-/// next pass is due, `None` when no batch runs (`crate::devices::pump`).
+/// Take samples due at `now_ns`. When the next pass is due, or `None` when no batch runs.
 pub(crate) fn pump(now_ns: u64, poll_ns: u64) -> Option<u64> {
     let mut next: Option<u64> = None;
     for ch in 0..adc::CHANNELS as usize {
@@ -99,7 +92,7 @@ pub(crate) fn pump(now_ns: u64, poll_ns: u64) -> Option<u64> {
             if sink.gone {
                 let _ = end_batch(host);
             } else if host.port.queue().is_none() {
-                // The batch ran its count.
+                // The batch finished its count: the queue is no longer live.
                 host.queue = None;
                 host.gen = host.gen.wrapping_add(1);
             }
@@ -111,17 +104,11 @@ pub(crate) fn pump(now_ns: u64, poll_ns: u64) -> Option<u64> {
     next
 }
 
-// ── Adc ───────────────────────────────────────────────────────────────────
-
-/// The `Adc` interface served for one caller: the converter channel the badge
-/// names (`adc.2`). Every op observes (`READ`) except `set_rate`, which retunes
-/// the converter all channels share (`EXEC`). The one-shot ops run on a fresh
-/// adapter of the channel: they keep no state and take no lock. `start_batch` and `stop_batch` use the
-/// channel's own adapter, which keeps the batch.
+/// The `Adc` interface for one caller, channel `adc.<badge>`. `set_rate` is
+/// `EXEC`: it retunes the converter every channel shares.
 pub struct AdcServer(pub Caller);
 
 impl AdcServer {
-    /// The channel, if the interface can name it.
     fn channel(&self) -> Result<usize, u32> {
         if self.0.badge < adc::CHANNELS {
             Ok(self.0.badge as usize)
