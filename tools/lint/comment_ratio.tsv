@@ -4,13 +4,13 @@
 # `///`, `//!` and `//` lines. A crate may not rise above both this and the
 # 150 per mille target; `--write` records a drop in the same commit.
 # crate	lines	doc	inner	plain	permille
-arch/aarch64	15932	2666	819	897	275
-arch/api	6191	2125	391	191	437
+arch/aarch64	16313	2691	842	913	273
+arch/api	6622	2209	412	191	425
 arch/facade	97	23	18	17	598
-arch/riscv	9632	1410	390	460	235
-arch/x86_64	20165	3226	1382	1000	278
+arch/riscv	9789	1428	405	465	235
+arch/x86_64	20440	3261	1397	1002	277
 crates/core/abi	9054	3451	746	302	497
-crates/core/actuation	10708	2746	541	902	391
+crates/core/actuation	10554	2728	433	874	382
 crates/core/azmod	1159	195	65	30	250
 crates/core/azos-config	689	81	22	39	206
 crates/core/bytepipe	398	36	18	13	168
@@ -20,7 +20,7 @@ crates/core/chaos	327	56	16	4	232
 crates/core/common	1514	325	162	54	357
 crates/core/config	1022	235	108	78	412
 crates/core/crypto	5039	827	463	233	302
-crates/core/decision	4879	791	218	429	295
+crates/core/decision	4891	793	218	430	295
 crates/core/devhost	5057	504	125	144	153
 crates/core/devhost-api	354	67	45	13	353
 crates/core/devif	7274	1907	1058	94	421
@@ -34,8 +34,8 @@ crates/core/idl	1432	170	287	46	351
 crates/core/idl-macros	1467	79	58	48	126
 crates/core/image	1205	247	38	61	287
 crates/core/inspect	959	115	46	19	188
-crates/core/ipc	23697	5340	592	1402	309
-crates/core/irq	2011	386	144	56	291
+crates/core/ipc	23929	5382	592	1409	309
+crates/core/irq	2018	386	144	57	291
 crates/core/ktest	305	49	51	11	364
 crates/core/libsys	6956	1452	242	409	302
 crates/core/libsys-macros	272	3	32	7	154
@@ -60,14 +60,14 @@ crates/core/records	424	55	15	20	212
 crates/core/recovery	2369	183	96	112	165
 crates/core/rings	3233	558	316	171	323
 crates/core/safety-list	237	39	7	4	211
-crates/core/sched	40757	9506	1678	3892	370
+crates/core/sched	41148	9583	1701	3898	369
 crates/core/sched-core	1162	233	17	20	232
 crates/core/seclog	2665	206	55	37	112
 crates/core/stdrt	2729	350	201	120	246
 crates/core/sync	10173	2259	813	517	353
-crates/core/syscall	27020	4692	1453	2138	307
+crates/core/syscall	27057	4696	1453	2139	306
 crates/core/time	1023	218	38	28	278
-crates/core/topology	18891	3894	501	1444	309
+crates/core/topology	18978	3916	501	1448	309
 crates/core/trace	2446	327	89	64	196
 crates/core/wcet	526	51	2	12	124
 crates/core/wcet-macro	239	9	41	42	385
@@ -134,11 +134,11 @@ crates/lib/bench	1404	204	231	83	369
 crates/lib/control/ahrs	336	52	24	39	342
 crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
-crates/net/stack	16172	3134	216	1505	300
+crates/net/stack	16258	3159	216	1505	300
 crates/net/tftp	687	139	11	53	295
-kernel	78820	8266	4197	8524	266
+kernel	79084	8278	4212	8540	266
 userspace/bench/latbench	226	17	31	33	358
-userspace/bench/vsbench	8560	1452	90	812	275
+userspace/bench/vsbench	8605	1458	90	817	275
 userspace/bench/vssrv	45	3	16	2	467
 userspace/drivers/buzz_drv	298	28	44	16	295
 userspace/drivers/gpio_drv	127	13	15	5	260
