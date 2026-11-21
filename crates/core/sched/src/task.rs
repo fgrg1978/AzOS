@@ -191,6 +191,7 @@ pub mod ready_site {
 
     /// `site` as written by `hart`.
     pub const fn at(site: u8, hart: usize) -> Tag {
+        let hart = if cfg!(feature = "ready-site-narrow-canary") { hart & 0xf } else { hart };
         site as Tag | (hart as Tag) << HART_SHIFT
     }
 

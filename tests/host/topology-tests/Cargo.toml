@@ -225,6 +225,8 @@ safety-read-neverallow-canary = ["azos_topology/safety-read-neverallow-canary"]
 cap-close-no-gen-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 confirm-evaluated-canary = []
+# Pulled in by #[path] from crates/core/ipc/src/endpoint.rs.
+endpoint-find-then-create-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }
