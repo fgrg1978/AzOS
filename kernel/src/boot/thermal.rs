@@ -122,14 +122,14 @@ use azos_drv_base::sensors::{self as sensor_class, ReadError, Sample, Sensor};
 #[cfg(any(
     feature = "thermal-smoke",
     all(feature = "thermal", any(feature = "starfive", feature = "soc-k1")),
-    all(target_arch = "aarch64", feature = "rpi-firmware"),
+    feature = "rpi-firmware",
 ))]
 use azos_drv_base::sensors::{SensorChip, Source};
 use azos_energy::model::MAX_DOMAINS;
 use azos_energy::thermal::{Event, LOG_LEN};
 use azos_sync::SpinLock;
 use azos_thermal::runtime::{event_name, stance, Inputs, Runtime, Stance};
-#[cfg(any(feature = "thermal-smoke", all(target_arch = "aarch64", feature = "rpi-firmware")))]
+#[cfg(any(feature = "thermal-smoke", feature = "rpi-firmware"))]
 use azos_thermal::sensor::Joined;
 use azos_thermal::sensor::{SensorBank, SensorError};
 
