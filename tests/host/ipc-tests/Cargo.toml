@@ -130,11 +130,11 @@ domain-gone-queued-canary = []
 port-bell-leak-canary = []
 port-bells-shared-canary = []
 # `port.rs`'s lock canaries: every port lock sits behind one shared lock
-# (`a_producer_on_one_port_does_not_wait_for_the_lock_of_another`), and a
-# released port lock publishes no hints (`the_hints_a_scan_reads_name_what_the_port_holds`).
+# (`ports_share_no_lock`), and a
+# released port lock publishes no hints (`scan_hints_name_the_port`).
 port-global-lock-canary = []
 port-hints-stale-canary = []
-# A port slot is not aligned to a cache line (`a_port_slot_owns_its_cache_lines`).
+# A port slot is not aligned to a cache line (`slots_own_their_cache_lines`).
 port-slot-unaligned-canary = []
 # MemObj host canaries (tests/host/ipc-tests, syscall-tests): each puts one
 # hole back so the test that guards it goes red. Never in a real build.

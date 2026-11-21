@@ -14137,9 +14137,9 @@ host_job host_canary_row "ipc: delegate to an exiting thread canary" ipc-fast-te
 host_job host_canary_row "port: doorbell canary" ipc-tests port-doorbell-canary a_doorbell_reaches_the_ports_bound_to_its_word
 host_job host_canary_row "port: doorbell leak canary" ipc-tests port-bell-leak-canary a_freed_doorbell_leaves_the_filter_with_nothing_to_look_up
 host_job host_canary_row "port: shared doorbells canary" ipc-tests port-bells-shared-canary a_full_port_does_not_take_another_tasks_doorbell
-host_job host_canary_row "port: one lock per port canary" ipc-tests port-global-lock-canary a_producer_on_one_port_does_not_wait_for_the_lock_of_another
-host_job host_canary_row "port: slot alignment canary" ipc-tests port-slot-unaligned-canary a_port_slot_owns_its_cache_lines
-host_job host_canary_row "port: scan hints canary" ipc-tests port-hints-stale-canary the_hints_a_scan_reads_name_what_the_port_holds
+host_job host_canary_row "port: one lock per port canary" ipc-tests port-global-lock-canary ports_share_no_lock
+host_job host_canary_row "port: slot alignment canary" ipc-tests port-slot-unaligned-canary slots_own_their_cache_lines
+host_job host_canary_row "port: scan hints canary" ipc-tests port-hints-stale-canary scan_hints_name_the_port
 host_job host_canary_row "port: doorbell offset canary" syscall-tests doorbell-wrap-canary a_doorbell_offset_outside_its_region_is_refused
 host_job host_canary_row "port: calls binder canary" syscall-tests calls-any-binder-canary only_the_server_binds_an_endpoints_calls
 # A gpio badge stamped without its controller: the spelling test and the
@@ -16455,11 +16455,11 @@ host_job host_canary_row "swap: kernel ring refused canary" syscall-tests swappa
     a_swappable_object_is_refused_as_a_kernel_ring_and_recorded
 # The word form, the tick scale and the record the view is handed (decisions-tests view.rs).
 host_job host_canary_row "decisions: word form canary" decisions-tests prov-words-swap-canary \
-    the_word_form_is_the_byte_form_read_as_words
+    words_are_the_byte_form
 host_job host_canary_row "decisions: tick scale canary" decisions-tests ticks-ns-truncate-canary \
-    ticks_scale_as_the_exact_division
+    ticks_scale_exactly
 host_job host_canary_row "decisions: view record canary" decisions-tests ring,view-record-no-clock-canary \
-    a_ring_record_reaches_the_view_as_the_words_lookup_answers
+    the_view_gets_lookups_words
 host_job host_canary_row "decisions: memory kill canary" decisions-tests mem-kill-unrecorded-canary \
     a_memory_kill_is_a_record_of_its_victim
 # The durable receipt keeps every number whole (the first two saturated to 32 bits
@@ -17410,7 +17410,7 @@ host_job host_canary_row "wake: ring exclusion canary (host)" sched-wake-tests w
 # the TID of the task woken, so a reader of the region without the admin right sees
 # another Domain's task: the inspect-tests row must fail.
 host_job host_canary_row "inspect: bytes from words canary" inspect-tests bytes-words-len-canary \
-    bytes_set_as_words_read_back_as_bytes_set_whole
+    bytes_from_words_read_back
 host_job host_canary_row "wake: public TID canary (host)" inspect-tests wake-public-tid-canary \
     a_public_reader_never_sees_a_task_id
 

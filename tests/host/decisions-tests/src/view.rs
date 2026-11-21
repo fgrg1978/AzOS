@@ -44,7 +44,7 @@ fn random_record(g: &mut Rng) -> ProvenanceRecord {
 /// **Canary** `prov-words-swap-canary`: the word form swaps the topology row
 /// and the node id.
 #[test]
-fn the_word_form_is_the_byte_form_read_as_words() {
+fn words_are_the_byte_form() {
     let mut g = Rng(0x9E37_79B9_7F4A_7C15);
     let mut check = |p: &ProvenanceRecord| {
         let b = p.to_bytes();
@@ -68,7 +68,7 @@ fn the_word_form_is_the_byte_form_read_as_words() {
 /// **Canary** `ticks-ns-truncate-canary`: the remainder of a tick count past
 /// whole seconds is dropped.
 #[test]
-fn ticks_scale_as_the_exact_division() {
+fn ticks_scale_exactly() {
     let _g = crate::tests::guard();
     let mut g = Rng(0xD1B5_4A32_D192_ED03);
     let hzs = [1u64, 1_000, 10_000_000, 24_000_000, 62_500_000, 1_000_000_000, 2_400_000_017, 3_579_545, 18_446_744_073, 18_446_744_074, 40_000_000_000];
@@ -94,7 +94,7 @@ fn ticks_scale_as_the_exact_division() {
 /// without its clock.
 #[cfg(feature = "ring")]
 #[test]
-fn a_ring_record_reaches_the_view_as_the_words_lookup_answers() {
+fn the_view_gets_lookups_words() {
     use azos_decision::{Rule, Verdict};
     use std::sync::Mutex;
     static SEEN: Mutex<Option<(u64, bool, Option<[u64; PROVENANCE_WORDS]>)>> = Mutex::new(None);
