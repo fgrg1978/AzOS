@@ -1,33 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! Per-CPU state on a one-CPU server: the preemption count, the spinlock
-//! calls that raise it, the CPU number, and `current`.
+//! Per-CPU state for a one-CPU server: preemption count, CPU 0, and `current`.
 //!
-//! A server runs all of its Linux code on one AzOS thread, so to Linux it
-//! is one CPU, number 0, whose per-CPU offset is 0
-//! ([lx-driver-slices.md](../../../../../Documentation/design/lx-driver-slices.md),
-//! "Per-CPU state and `current`"). Most of the per-CPU API is inline code
-//! in the modules (`this_cpu_*`, `per_cpu`, `get_cpu`, `put_cpu`), which
-//! works once three things are right: the per-CPU base reads 0, the CPU
-//! number reads 0, and `current` points at the running task's
-//! `task_struct`. The first two are values the glue defines and the loader
-//! rewrites; the third is a register (riscv64 `tp`, aarch64 `TPIDR_EL0`) or
-//! a variable (x86_64 `const_current_task`) that has to change at every
-//! task switch, and that is this module's: each task has a **current
-//! word**, the address of its `task_struct`, which the server's
-//! [`CurrentOps`] creates, installs and releases. The struct layout comes
-//! from the Linux headers, so only the glue can allocate one; this crate
-//! only carries the word.
-//!
-//! The preemption count is the layer's own: nothing preempts a task between
-//! two block points, so the count only marks atomic sections (Linux's
-//! "scheduling while atomic"). [`Env::spin_lock`] and the other spinlock
-//! calls raise it, as on Linux, so a task that tries to sleep while it
-//! holds a spinlock is refused and counted ([`crate::sched::LoopStats`]
-//! `atomic_sleeps`). An item that returns with it raised is fixed up and
-//! counted (`preempt_leaks`). A block point is never reached with it
-//! raised, so one count serves every task.
+//! The per-CPU base is 0. `current` is a word (the `task_struct` address)
+//! installed at each switch: riscv64 `tp`, aarch64 `TPIDR_EL0`, x86_64
+//! `const_current_task`. Only the glue allocates the struct. One preemption
+//! count serves every task: a sleep while it is raised is refused, and a
+//! block point is never reached with it raised.
 
 use crate::lock::{IrqFlags, LockError, SpinLock, TaskId};
 use crate::sched::Env;
@@ -35,20 +15,14 @@ use crate::sched::Env;
 /// CPUs of a server: one thread is one CPU.
 pub const NR_CPUS: u32 = 1;
 
-/// The server's `task_struct` operations, given once
-/// ([`Env::set_current_ops`]). The first argument of `create` and `release`
-/// is [`Env::user`].
+/// The server's `task_struct` operations ([`Env::set_current_ops`]). `create` and `release` take [`Env::user`] first.
 #[derive(Clone, Copy, Debug)]
 pub struct CurrentOps {
-    /// A new task's current word (its `task_struct`), or 0 if the server
-    /// has none for it. Called at every task creation: kernel threads, the
-    /// workqueue worker, irq threads.
+    /// A new task's current word, or 0. Called for every task created.
     pub create: fn(usize, TaskId) -> usize,
     /// The task exited or was reaped: its word is no longer used.
     pub release: fn(usize, usize),
-    /// Make `word` the current task (riscv64: `tp`; aarch64: `TPIDR_EL0`;
-    /// x86_64: `const_current_task`). Called before the loop switches into
-    /// a task, and with the loop's own word when the switch comes back.
+    /// Install `word` as current before a switch, and the loop's word after.
     pub install: fn(usize),
 }
 
@@ -63,8 +37,7 @@ impl Env {
         NR_CPUS
     }
 
-    /// `preempt_count()`: the depth of the atomic sections the running
-    /// code is in.
+    /// `preempt_count()`: depth of the atomic sections in force.
     pub fn preempt_count(&self) -> u32 {
         self.preempt
     }
@@ -74,9 +47,7 @@ impl Env {
         self.preempt += 1;
     }
 
-    /// `preempt_enable()`. Nothing waits to preempt, so there is no
-    /// `preempt_schedule()` to call. An enable without a disable is counted
-    /// and ignored.
+    /// `preempt_enable()`. An enable without a disable is counted and ignored.
     pub fn preempt_enable(&mut self) {
         match self.preempt.checked_sub(1) {
             Some(n) => self.preempt = n,
@@ -95,8 +66,7 @@ impl Env {
         self.preempt_enable();
     }
 
-    /// `spin_lock` (`_raw_spin_lock`): preemption off, then the lock. A
-    /// self-deadlock is reported and leaves the count as it was.
+    /// `spin_lock`: preemption off, then the lock. A deadlock leaves the count unchanged.
     pub fn spin_lock(&mut self, l: &SpinLock) -> Result<(), LockError> {
         l.lock()?;
         self.preempt_disable();
@@ -133,9 +103,7 @@ impl Env {
         Ok(())
     }
 
-    /// Give the layer the server's `task_struct` operations, and the loop's
-    /// own current word (the idle task's: the loop and the callbacks it
-    /// runs between tasks). Tasks that exist already get a word now.
+    /// Install `ops` and the loop's current word. Tasks that already exist get a word too.
     pub fn set_current_ops(&mut self, ops: CurrentOps, loop_word: usize) {
         self.current_ops = Some(ops);
         self.loop_word = loop_word;
@@ -164,8 +132,7 @@ impl Env {
         }
     }
 
-    /// Install `word` as current (before a switch into a task, or the
-    /// loop's word after it).
+    /// Install `word` as current.
     pub(crate) fn current_install(&self, word: usize) {
         if let Some(ops) = self.current_ops {
             (ops.install)(word);
@@ -221,14 +188,12 @@ mod tests {
         let mut env = Box::new(Env::new());
         let mut v: Vec<Box<[u8]>> = (0..stacks).map(|_| vec![0u8; STACK].into_boxed_slice()).collect();
         for s in v.iter_mut() {
-            // SAFETY: each stack outlives the Env (field order of Fx), and the
-            // Env is boxed, so it does not move.
+            // SAFETY: each stack outlives the Env (`Fx` field order); the boxed Env does not move.
             unsafe { env.add_stack(s.as_mut_ptr(), s.len()) }.unwrap();
         }
         Fx { env, _stacks: v }
     }
 
-    /// Records the current word each time it runs, across a sleep.
     fn reader(e: &mut Env, _: usize) -> i32 {
         let me = e.current();
         SEEN.with(|s| s.borrow_mut().push((me, installed())));

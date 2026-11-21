@@ -1,36 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! ARM PrimeCell PL022 SSP as a SPI master (`arm,pl022`): the StarFive
-//! JH7110's `spi0`..`spi6` (VisionFive 2).
+//! ARM PL022 SSP as a SPI master (`arm,pl022`), the JH7110's `spi0`..`spi6`.
+//! Unverified on silicon. Map, bits, clock and identity from Linux v6.16-rc7
+//! `spi-pl022.c` and u-boot 2025.07 `pl022_spi.c` (DDI 0194 is not in the tree).
 //!
-//! **Unverified on silicon.** Nothing here has run on a PL022. The ARM
-//! PL022 TRM (DDI 0194) is not in the tree: the register map, the bits, the
-//! clock formula, the FIFO depth and the identity come from Linux v6.16-rc7
-//! `drivers/spi/spi-pl022.c` (cited `pl022.c:NNN`) and u-boot 2025.07
-//! `drivers/spi/pl022_spi.c` (`u-boot:NNN`), read for facts; nothing copied.
-//!
-//! PIO only, polled, in steps (`Master::step`, bounded by `spi_ctl::Policy`);
-//! a transfer that moves no byte for a byte's wire time fails. The SSP is enabled for one transfer
-//! and disabled after it, so a new mode or divider is always written to a
-//! disabled block, and the receive FIFO is drained before the first byte.
-//! The bytes in flight (sent, not yet received) never exceed the FIFO depth,
-//! the rule of `pl022.c:585-594, 625`, so the receive FIFO cannot overflow.
-//!
-//! Chip select: the SSP's one frame output, `SSPFSSOUT` (the JH7110 muxes it
-//! to the `spi0` FSS pin; the tree has no `cs-gpios`), or the node's
-//! `cs-gpios`, which Linux and u-boot drive through the GPIO layer
-//! (`pl022.c:1900`, `u-boot:161-168`). How `SSPFSSOUT` behaves between the
-//! words of one transfer depends on the frame format and SPH and is not in
-//! the tree: native framing is limited to one FIFO of bytes and is a
-//! silicon-only assumption.
-//!
-//! Generic over `azos_drvkit::{Mmio, Ticks}`: `tests/host/drivers-tests` runs
-//! it against a model of the block.
+//! Polled steps (`spi_ctl::Policy`). Enabled for one transfer and disabled after,
+//! so mode and divider are written to a disabled block, and the RX FIFO is
+//! drained first. Bytes in flight never exceed the FIFO (`pl022.c:585-594`),
+//! so it cannot overflow. A native select (`SSPFSSOUT`) frames one FIFO: how it
+//! behaves between words is not in the tree. `cs-gpios` frames any length.
 
 use crate::spi_ctl::{wire_budget_us, Cs, CsGpios, Cursor, Lines, Master, Setup, SpiError};
 use azos_drvkit::{Mmio, Ticks};
 
-/// The register map and the fields: the one table every access goes through.
+/// Register map. Every access goes through this.
 pub mod map {
     // Registers (pl022.c:65-89, u-boot:22-46).
     pub const CR0: usize = 0x000;

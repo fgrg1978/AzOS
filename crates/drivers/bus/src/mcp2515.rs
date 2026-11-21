@@ -1,50 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Microchip MCP2515: a stand-alone CAN 2.0B controller on a SPI chip select.
+//! Microchip MCP2515, a stand-alone CAN 2.0B controller on one SPI chip select.
 //!
-//! Source: Microchip, "MCP2515 Stand-Alone CAN Controller with SPI Interface"
-//! data sheet (DS20001801): section 12 and Table 12-1 (the SPI instruction
-//! set), section 11 and Tables 11-1/11-2 (the register map and the control
-//! registers), section 5 (bit timing, the CNF1-CNF3 fields and the segment
-//! rules of 5.3), section 4 (RXB0/RXB1, masks, filters, rollover), section 3
-//! (TXB0-TXB2 and their TXP priority), section 6 (error counters and states),
-//! section 7 (CANINTE/CANINTF) and section 10 (modes). Every constant below
-//! was written from that text; none has been checked against a chip.
+//! Instructions, the register map, bit timing (§5.3), buffers, errors,
+//! interrupts and modes are DS20001801 §§3–7, 10–12. Nothing here has been
+//! checked on a chip. One [`SpiCall`] transfer is one instruction: chip-select
+//! rise completes it. Oscillator and the interrupt come from the
+//! `microchip,mcp2515` binding.
 //!
-//! The driver is the chip's logic only: it talks to the part through a
-//! [`SpiCall`] (one instruction is one `transfer`, so the chip select drops at
-//! the end of each, which is what completes an MCP2515 instruction) and reads
-//! time from a [`Clock`] for its bounded waits. Which bus and chip select, the
-//! oscillator and the interrupt line come from the device tree ([`Binding`],
-//! the Linux `microchip,mcp2515` binding).
+//! [`hw_filters`] programs a superset of the `Can` contract; the caller keeps
+//! the exact match. RXB0 takes standard frames, RXB1 extended; a full RXB0
+//! rolls into RXB1. TXP is the top arbitration bits inverted ([`tx_priority`]).
+//! A frame is queued only below every pending buffer of the same TXP, so one
+//! identifier never overtakes itself. The chip sends the highest TXP first,
+//! and of equal TXP the higher-numbered buffer.
 //!
-//! Filters: the `Can` contract's filters are any number of `(id, mask)` pairs
-//! that apply to both frame formats; the chip has two masks and six filters,
-//! each for one format. The chip is programmed with a superset of what the
-//! contract's filters accept ([`hw_filters`]) and the caller keeps the exact
-//! match, so the chip drops most of the traffic and never a frame the contract
-//! accepts. RXB0 takes standard frames, RXB1 extended ones; a full RXB0 rolls
-//! over into RXB1.
-//!
-//! Transmit order: the chip sends the pending buffer with the highest TXP, and
-//! of equal TXP the higher-numbered buffer. A frame's TXP comes from the top
-//! bits of its arbitration field ([`tx_priority`]), so the chip's own queue
-//! follows the bus's arbitration order, and a frame goes only into a buffer
-//! numbered below every pending one of its TXP, so two frames of one
-//! identifier never overtake each other.
-//!
-//! Joining the bus: the chip comes up listen-only at the configured rate. It
-//! neither acknowledges nor transmits, so a wrong rate costs nothing on a bus
-//! other nodes use. It goes to normal mode once it has received a frame
-//! without error at that rate, or when a client sets the bitrate or asks it
-//! to recover; until then a send answers `Listening`. While it listens every
-//! frame is let through, so the first one proves the rate whatever the
-//! filters keep.
-//!
-//! Bus-off: the chip rejoins the bus by itself after 128 sequences of 11
-//! recessive bits. The contract says only `recover` rejoins, so on bus-off
-//! the driver takes the chip to configuration mode, keeps it there and drops
-//! the frames still queued in it.
+//! It starts listen-only (no ACK, no transmit) and joins after one clean
+//! frame, or when a client sets the bitrate or recovers. Until then a send is
+//! `Listening`, and every frame is let through so the first one proves the
+//! rate. On bus-off it is held in configuration: the chip would otherwise
+//! rejoin after 128×11 recessive bits and send frames still queued.
 
 use azos_devif::can::{Frame, FLAG_EXTENDED, FLAG_RTR};
 use azos_devif::i2c::Bytes;
@@ -452,8 +427,7 @@ pub struct Mcp2515<S: SpiCall, C: Clock> {
     state: State,
     /// The chip is on the bus in normal mode (not listen-only).
     joined: bool,
-    /// `recover` has asked the chip back on the bus and the chip has not yet
-    /// cleared its bus-off flag: its own recovery sequence is running.
+    /// `recover` returned and the bus-off flag is still set: the chip's own sequence is running.
     recovering: bool,
     /// The TXP each transmit buffer holds.
     txp: [u8; TX_BUFFERS],
@@ -462,8 +436,7 @@ pub struct Mcp2515<S: SpiCall, C: Clock> {
 }
 
 impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
-    /// Reset the chip, check that it is one, program `bitrate` and take it to
-    /// normal mode with every frame let through.
+    /// Reset, check the identity, program `bitrate`, and listen. Every frame passes until it joins.
     pub fn probe(spi: S, clock: C, osc_hz: u32, bitrate: u32) -> Result<Self, Error> {
         if !(OSC_MIN_HZ..=OSC_MAX_HZ).contains(&osc_hz) {
             return Err(Error::Oscillator);
@@ -759,10 +732,7 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         Ok(frame_of(&body))
     }
 
-    /// One pass over the chip: read the flags, hand every received frame to
-    /// `sink` (RXB0 first: with rollover it holds the older), clear what was
-    /// handled, count overflows, read the error counters on an error, and
-    /// take the chip off the bus at bus-off.
+    /// One pass: frames to `sink` (RXB0 first), overflows, errors, and bus-off.
     pub fn service(&mut self, sink: &mut dyn FnMut(Frame)) -> Result<Serviced, Error> {
         let mut done = Serviced::default();
         let [intf, eflg] = self.read::<2>(CANINTF)?;
@@ -770,9 +740,7 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         if rx & INT_RX0 != 0 {
             sink(self.read_rx(0)?);
             done.received += 1;
-            // A frame that arrived while RXB0 was full rolled over into RXB1
-            // and is older than anything RXB0 takes from now on: read it in
-            // this pass, before RXB0 can be refilled and read first.
+            // Rollover into RXB1 is older than a later refill of RXB0, so read it before RXB0 fills again.
             if rx & INT_RX1 == 0 && !cfg!(feature = "mcp2515-rx-order-canary") {
                 rx |= self.read::<1>(CANINTF)?[0] & INT_RX1;
             }
@@ -808,9 +776,7 @@ impl<S: SpiCall, C: Clock> Mcp2515<S, C> {
         } else if !self.recovering && self.state == State::Active {
             #[cfg(not(feature = "mcp2515-bus-off-canary"))]
             {
-                // A frame queued before bus-off is stale by the time the bus
-                // is back: it is dropped, not sent after `recover`. First, as
-                // the chip leaves normal mode only with nothing pending.
+                // Queued frames are stale and dropped. Abort them first: normal mode ends only with nothing pending.
                 for n in 0..TX_BUFFERS as u8 {
                     self.modify(TXB0CTRL + TXB_STRIDE * n, TXB_TXREQ, 0)?;
                 }

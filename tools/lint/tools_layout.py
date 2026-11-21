@@ -77,7 +77,7 @@ ROLES = {
     "gate": [
         "check_fast.py", "check_fast.sh", "ci_cargo.py", "ci_check.sh", "ci_full.sh",
         "reclaim_row.py", "console_allow.tsv", "console_judge.py", "console_splice_count.sh", "core_check.py", "coverage.sh", "debug_row.py", "estop_inject.py", "fake_companion.py", "fuzz.sh", "gate_needs.tsv",
-        "gate_pgroup.sh", "gate_pgroup_selftest.sh", "gate_rows.py", "gate_rows.tsv", "gate_tier.sh",
+        "gate_pgroup.sh", "gate_pgroup_selftest.sh", "step_timeout.py", "step_timeout_selftest.sh", "step_timeouts.tsv", "gate_rows.py", "gate_rows.tsv", "gate_tier.sh",
         "asym_dtb.sh", "compile_plan.py", "validate_env.sh", "hyp_refusal_row.py", "image_header.py", "ipv6_tcp_row.sh",
         "kaslr_boot_row.sh", "ktest_registry.py", "land_bisect.sh", "link_peer.py",
         "net_pair_smoke.sh", "nocompanion_check.sh",

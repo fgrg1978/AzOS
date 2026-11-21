@@ -1,30 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Network devices: the NIC backend selection (`net_queue`), the Ethernet MAC
-//! drivers (`dwmac`: Synopsys DesignWare QoS).
+//! NIC selection (`net_queue`) and the Ethernet MAC drivers.
 
 #![no_std]
 
-/// The table of NIC queue pairs and the doorbell rule applied to all of them.
+/// NIC queue pairs and the shared doorbell rule.
 pub mod net_queue;
 
-// Kconfig DRV_E1000E: the Intel e1000e NIC over PCI. Its wire half (descriptor
-// cursors, MAC and link decoding) is also igc.rs's, so Kconfig DRV_IGC compiles
-// the module too; the device half stays behind `e1000e`.
+// igc reuses this wire format, so `DRV_IGC` compiles the module too.
 #[cfg(any(feature = "e1000e", feature = "igc"))]
 pub mod e1000e;
 
-// The device half e1000e.rs and igc.rs share: rings, buffers, the receive and
-// transmit paths, the interrupt hook and the PCI bring-up order.
+// Rings, paths, MSI and bring-up shared by e1000e and igc.
 #[cfg(any(feature = "e1000e", feature = "igc"))]
 pub mod pci_nic;
 
-// Kconfig DRV_IGC: the Intel I225/I226 2.5 GbE NIC over PCI.
+// Intel I225/I226.
 #[cfg(feature = "igc")]
 pub mod igc;
 
-// Synopsys DesignWare Ethernet QoS MAC + MDIO/PHY (the VisionFive 2's gmac0).
-// The driver proper is generic over the register window and the DMA domain
-// and builds everywhere; its statics and `NetQueue` face (`dwmac::board`) are
-// the board feature's.
+// Generic over the window and DMA domain; `board` is the VF2 statics.
 pub mod dwmac;
