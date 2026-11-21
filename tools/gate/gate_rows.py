@@ -90,28 +90,23 @@ STD_DEPS = "crates/core/stdrt/** sdk/std/** tools/build/sdk_std.py third_party/p
 # paths of every subsystem its key, function or features name.
 SUBSYS = [
     ("net", r"network|dhcp|tcp|udp|\barp\b|link|nic\b|\bnet\b|net-|slirp|companion|tftp",
-     "crates/net/** crates/drivers/net/** crates/drivers/usb-net/** crates/drivers/virtio/src/virtio/net.rs "
-     "kernel/src/tasks/net_poll.rs kernel/src/tasks/net_clients.rs"),
+     "crates/net/** crates/drivers/net/** crates/drivers/usb-net/** crates/drivers/virtio/**"),
     ("fs", r"\bfs\b|fat|crash log|pstore|boot count|storage|mmc|disk|volume|journal|seed",
      "crates/fs/** crates/drivers/block/** crates/drivers/usb-msc/** crates/drivers/virtio/src/virtio/blk.rs "
      "crates/drivers/virtio/src/virtio/blk_proto.rs kernel/src/pstore.rs"),
     ("sched", r"sched|rt7|edf|cbs|pifast|portwait|preempt|timer|tick|idle|smp|deadline|\bpi\b|pi-|nr_cpus|nrcpus|percpu|cpuid",
-     "crates/core/sched/** crates/core/percpu/** crates/core/sync/** crates/core/sched-core/** kernel/src/tasks/create.rs "
-     "kernel/src/tasks/place.rs kernel/src/tasks/system.rs kernel/src/rt_smoke.rs"),
+     "crates/core/sched/** crates/core/percpu/** crates/core/sync/** crates/core/sched-core/** kernel/src/tasks/** kernel/src/rt_smoke.rs"),
     ("ipc", r"ipc|port|ring|stream|channel|census",
      "crates/core/ipc/** crates/core/channel/** crates/core/rings/**"),
     ("mm", r"\bmm\b|mem|tlb|cow|w\^x|wx|mprot|guard|granule|huge|quota|fork|heap|slab|oom",
      "crates/core/mm/** crates/core/percpu/**"),
-    ("user", r"userspace|abitest|ipctest|captest|\bsh\b|sh:|shell|busybox|threads|orphan|zombie|exit|proc",
-     "userspace/services/** userspace/tests/** userspace/bench/** userspace/lib/** crates/core/libsys/** "
-     "crates/core/stdrt/** sdk/targets/**"),
-    ("syscall", r"seccomp|natfork|abi|syscall|futex", "crates/core/abi/** crates/core/syscall/** crates/core/libsys/**"),
+    ("user", r"userspace|abitest|ipctest|captest|\bsh\b|sh:|shell|busybox|seccomp|threads|orphan|zombie|exit|natfork|proc|abi|syscall|futex",
+     "userspace/** crates/core/abi/** crates/core/syscall/** crates/core/libsys/** sdk/targets/**"),
     # The std programs (the SDK, `*-unknown-azos`) are built from the port layer, the std overlay and the
     # vendored crates, and the ported tools from their upstream sources and patches.
     ("std", STD_ROW_RE, STD_DEPS),
     ("drivers", r"driver|ina219|buzzer|gpio|i2c|uart|console|pci|rng|entropy|sensor|camera|virtio|ramfb|hdmi|irq|pl011|restart|supervis|placed",
-     "crates/drivers/actuator/** crates/drivers/api/** crates/drivers/baro/** crates/drivers/base/** crates/drivers/board/** crates/drivers/bus/** crates/drivers/buzzer/** crates/drivers/cam-ring/** crates/drivers/camera/** crates/drivers/console/** crates/drivers/display/** crates/drivers/dma/** crates/drivers/dtb/** crates/drivers/fb/** crates/drivers/firmware/** crates/drivers/gpio/** crates/drivers/gps/** crates/drivers/hwbus/** crates/drivers/imu/** crates/drivers/ina219/** crates/drivers/input/** crates/drivers/iommu/** crates/drivers/irqchip/** crates/drivers/kit/** crates/drivers/nvme/** crates/drivers/pci/** crates/drivers/pcspk/** crates/drivers/power/** crates/drivers/rtc/** crates/drivers/scsi/** crates/drivers/sensor/** crates/drivers/soc/** crates/drivers/thermal/** crates/drivers/tpm/** crates/drivers/usb/** crates/drivers/usb-hid/** crates/drivers/virtio/** crates/drivers/virtio-proto/** crates/drivers/virtio-rng/** crates/drivers/wdt/** userspace/drivers/**"
-     " kernel/src/drv_supervisor.rs kernel/src/console_mode.rs kernel/src/boot/launch.rs"),
+     "crates/drivers/** kernel/src/drv_supervisor.rs kernel/src/console_mode.rs kernel/src/boot/launch.rs"),
     ("security", r"secure boot|secboot|topology|\bota\b|ota:|config|signed|seccomp|\bcap|toposign|key|tamper|crypto|spectre",
      "crates/core/topology/** crates/core/ota/** crates/core/crypto/** crates/core/config/** crates/core/azos-config/**"),
     ("safety", r"safety|e-stop|estop|watchdog|wdt|envelope|reflex|geofence|actuation|behavior|panic|safe mode",
@@ -129,7 +124,7 @@ SUBSYS = [
     ("ml", r"\bml\b|ml |ml-|gguf|mlsrv|infsrv", "userspace/lib/ml/** userspace/services/infsrv/**"),
     ("inspect", r"inspect|views",
      "crates/core/inspect/** userspace/lib/inspect/** kernel/src/boot/inspect*.rs crates/core/ipc/src/inspect_region.rs "
-     "userspace/services/why/** userspace/services/tracectl/**"),
+     "userspace/** crates/core/abi/** crates/core/libsys/** crates/core/topology/**"),
 ]
 ARCH_DEPS = {
     "rv": "arch/riscv/** arch/riscv/boot/linker.ld kernel/src/entry/**",
