@@ -63,6 +63,7 @@ deadline-refusal-canary	pending	adds rows to the built-in topology (crates/core/
 demand-region-canary	hot	crates/core/mm/src/vmm_fault.rs: the page-table walk
 dhcp-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
 disk-part-row	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
+freezer-no-park-canary	hot	crates/core/sched/src/freezer.rs: the freeze point every return to user mode passes while a suspend freezes
 dispatch-skip-class-canary	hot	crates/core/sched/src/classes.rs: the class set of the walk every context switch takes
 dma-contig-canary	pending	
 drv-contain-smoke	pending	

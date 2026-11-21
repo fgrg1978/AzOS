@@ -13,6 +13,9 @@ description = "Host-side tests for the scheduler classes and RT arithmetic. Excl
 # Run with:  cd tests/host/sched-policy-tests && cargo +stable test
 
 [features]
+# The freezer (freeze_rule.rs): a call from a thawed row does not widen the
+# set (sched-policy-tests `a_call_widens_the_set` must FAIL). Never in a build.
+freeze-no-widen-canary = []
 # Pulled-in source declares it (arch/x86_64/src/firmware/acpi.rs); only x86-platform-tests uses it.
 x86-region-round-canary = []
 # DECISION_RECORDS_DEV on as well: the receipts must not depend on the ring
