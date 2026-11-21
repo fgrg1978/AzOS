@@ -11,6 +11,7 @@
 5	kernel/src/rt_util_smoke.rs
 1	kernel/src/smokes/commander_exit.rs
 4	kernel/src/smokes/energy_smoke.rs
+2	kernel/src/smokes/ipc_chain.rs
 14	kernel/src/smokes/ipc_fastpath.rs
 9	kernel/src/smokes/mod.rs
 3	kernel/src/smokes/panic_splice_smoke.rs
