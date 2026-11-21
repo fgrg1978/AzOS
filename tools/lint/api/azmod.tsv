@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # azmod: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 1
+# api_level 2
 binding::const LEN	const LEN: usize = HEAD_LEN + SLOTS * SLOT_LEN
 binding::const MAGIC	const MAGIC: [u8; 4] = *b"AZBD"
 binding::const NAME_MAX	const NAME_MAX: usize = 16
@@ -22,7 +22,7 @@ binding::fn Binding::slot_at	fn slot_at(&self, at: u64, len: u64) -> Option<&Slo
 binding::fn text_matches	fn text_matches(slot: &Slot, got: &Digest) -> bool
 binding::struct Binding	struct Binding @opaque
 binding::struct Slot	struct Slot
-crate::const API_LEVEL	const API_LEVEL: u16 = 1
+crate::const API_LEVEL	const API_LEVEL: u16 = 2
 crate::const SUFFIX	const SUFFIX: &[u8] = b".AZ"
 crate::enum Refusal	enum Refusal
 crate::enum Refusal/BadSignature	
@@ -60,7 +60,7 @@ crate::mod ring0	#[cfg(feature = "host")]
 crate::mod stubs	#[cfg(feature = "host")]
 crate::struct Trust	struct Trust<'a, K: TrustedKeys + ?Sized>
 crate::use admit::{admit, bind_slot, load, place, Admitted}	#[cfg(feature = "host")]
-crate::use azos_lx_loader::Isa	#[cfg(feature = "host")]
+crate::use azos_relobj::Isa	#[cfg(feature = "host")]
 crate::use host::{Host, Platform, Running, GRANTS_MAX, SLOTS}	#[cfg(feature = "host")]
 crate::use placement::auto	#[cfg(feature = "host")]
 ring0::field Ring0.kernel	K

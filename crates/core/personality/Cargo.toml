@@ -16,7 +16,7 @@ azos_limits = { path = "../limits", optional = true }
 # Linux row runs the native arm; `each_id_takes_its_own_arm` fails.
 personality-first-arm-canary = []
 # The lx row of FOREIGN_DRIVER_ENVS (Kconfig FOREIGN_DRIVERS_LX, through the
-# kernel's module loader, `azos_syscall/lx-loader`).
+# kernel's Linux module digest table, `azos_syscall/lx-loader`).
 foreign-drivers-lx = ["dep:azos_limits"]
 # Gate canary (personality-tests): the table functions read only the first
 # row, so a second environment's window and tokens are not served;

@@ -305,6 +305,7 @@ exclude = [
     # The Linux layer (GPL-2.0-only): never a member, so no workspace build
     # can link it into the kernel or a dual-licensed image.
     "crates/drivers/lx/emul",
+    "crates/drivers/lx/loader",
     "tests/host/dma-tests",
     "tests/host/iommu-tests",
     "tests/host/tpm-tests",
@@ -577,9 +578,9 @@ members = [
     # Real-time clocks (goldfish, PL031, MC146818, PCF8563); no_std, pure, host-tested via
     # tests/host/drivers-tests. Kernel consumer: boot/rtc.rs (Kconfig DRV_RTC).
     "crates/drivers/rtc",
-    # The relocatable-module loader the Linux server uses.
-    # no_std, no Linux code; host-tested via tests/host/lx-loader-tests.
-    "crates/core/lx-loader",
+    # The relocatable-object loader of the native module host (azmod) and the
+    # Linux layer's loader; no_std; host-tested via tests/host/azmod-tests.
+    "crates/core/relobj",
 ]
 
 [workspace.dependencies]

@@ -148,7 +148,6 @@ tools/bench/{chain_linux,vsbench_linux_image,vsbench_linux_in}.sh	personality
 tools/bench/vsbench_linux.conf	personality
 # lx
 crates/drivers/lx/**	lx
-crates/core/lx-loader/**	lx
 userspace/services/lxsrv/**	lx
 tests/host/lx-loader-tests/**	lx
 userspace/tests/{lxbench,lxmod}/**	lx
@@ -175,6 +174,7 @@ crates/core/{devhost,devhost-api,devif,ext-api,azmod}/**	devhost
 crates/drivers/{api,kit,hwbus}/**	devhost
 crates/drivers/bus/src/hwbus*	devhost
 crates/core/hwbus-match/**	devhost
+crates/core/relobj/**	devhost
 kernel/src/{drv_supervisor,az_ring0}.rs	devhost
 kernel/src/boot/{devices,driver_records,hwbus,drv_contain}.rs	devhost
 userspace/lib/srv/**	devhost

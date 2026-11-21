@@ -234,7 +234,7 @@ def check_artefacts(root, rels):
 
 
 # The Linux loader's GPL-compatible licence tags (`license_is_gpl_compatible`
-# in kernel/module/main.c), the list crates/core/lx-loader also enforces.
+# in kernel/module/main.c), the list crates/drivers/lx/loader also enforces.
 GPL_COMPATIBLE = {b"GPL", b"GPL v2", b"GPL and additional rights", b"Dual BSD/GPL",
                   b"Dual MIT/GPL", b"Dual MPL/GPL", OUR_MODULE_TAG}
 # The vermagic arch word per ISA: x86_64 defines none (arch/x86/include/asm/
