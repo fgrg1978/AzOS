@@ -6,23 +6,23 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	2974512
-aarch64-microvm	.rodata	382848
-aarch64-microvm	.data	509960
+aarch64-microvm	.text	2973504
+aarch64-microvm	.rodata	382592
+aarch64-microvm	.data	509832
 aarch64-microvm	.bss	1079344
-aarch64-microvm	reason	sealed system image: boot check and load of SYSIMG.ELF, sealed frame runs, system-image note in the header walk, shared Linux runtime segments
-riscv64-qemu	.text	3051318
-riscv64-qemu	.rodata	538136
-riscv64-qemu	.data	546104
+aarch64-microvm	reason	sealed system image compiled out without SHARED_SYSIMAGE (45 B of its symbols left), and main merged
+riscv64-qemu	.text	3050274
+riscv64-qemu	.rodata	537888
+riscv64-qemu	.data	545976
 riscv64-qemu	.bss	2359024
-riscv64-qemu	reason	sealed system image: boot check and load of SYSIMG.ELF, sealed frame runs, system-image note in the header walk, shared Linux runtime segments
+riscv64-qemu	reason	sealed system image compiled out without SHARED_SYSIMAGE (45 B of its symbols left), and main merged
 riscv64-sysimage	.text	111976
 riscv64-sysimage	.rodata	13120
 riscv64-sysimage	.data	0
 riscv64-sysimage	.bss	0
 riscv64-sysimage	reason	sealed system image of the riscv64 development system (SHARED_SYSIMAGE, 16 clients)
-x86_64-microvm	.text	2750601
-x86_64-microvm	.rodata	192720
-x86_64-microvm	.data	680736
+x86_64-microvm	.text	2748809
+x86_64-microvm	.rodata	192640
+x86_64-microvm	.data	680480
 x86_64-microvm	.bss	1066608
-x86_64-microvm	reason	sealed system image: boot check and load of SYSIMG.ELF, sealed frame runs, system-image note in the header walk, shared Linux runtime segments
+x86_64-microvm	reason	sealed system image compiled out without SHARED_SYSIMAGE (45 B of its symbols left), and main merged
