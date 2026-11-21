@@ -79,7 +79,7 @@ fn main() {
 /// A cargo `*-canary` feature breaks a mechanism on purpose, for a gate row
 /// that proves its test goes red. It never belongs to a release or a
 /// certifiable image: the build stops, naming the features, unless the
-/// configuration is BUILD_TYPE_DEV (a missing configuration is not).
+/// configuration is BUILD_TYPE_DEV. A host build, or one with no .config, is not checked.
 fn refuse_canaries_outside_dev() {
     let Some(text) = bare_kconfig() else { return };
     if text.lines().any(|l| l.trim() == "CONFIG_BUILD_TYPE_DEV=y") {
