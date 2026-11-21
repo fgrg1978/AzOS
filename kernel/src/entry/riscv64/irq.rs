@@ -195,12 +195,12 @@ fn dump_sched_counters() {
         kprintln!("[SCHED-DBG]   rings: claim_no_entry={} entry_no_claim={} duplicates={} persistent={}",
             cne, enc, dup, persistent);
     }
-    let mut ru = [(0u32, 0u32, 0u32, [0u8; 8], 0u8); 12];
+    let mut ru = [(0u32, 0u32, 0u32, [0u8; 8], 0 as azos_sched::task::ready_site::Tag); 12];
     let k = azos_sched::ready_unqueued_ids(&mut ru);
     for e in ru.iter().take(k) {
         let nm = core::str::from_utf8(&e.3).unwrap_or("?");
         kprintln!("[SCHED-DBG]   READY-UNQUEUED tid={} prio={} home={} name={} site={} hart={}",
-            e.0, e.1, e.2, nm, e.4 & 0x0F, e.4 >> 4);
+            e.0, e.1, e.2, nm, e.4 & 0x0F, azos_sched::task::ready_site::hart(e.4));
     }
     let mut who = [(0u32, 0u32, [0u8; 8]); 5];
     let m = azos_sched::top_sched_callers(&mut who);

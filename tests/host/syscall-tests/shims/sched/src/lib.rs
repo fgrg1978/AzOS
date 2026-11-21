@@ -1253,7 +1253,7 @@ pub mod scheduler {
         pub tid: u32,
         pub switches_voluntary: u64,
         pub switches_preempted: u64,
-        pub ready_site: u8,
+        pub ready_site: u16,
         pub hart: usize,
     }
 

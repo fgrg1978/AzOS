@@ -51,6 +51,20 @@ udp-dup-bind-canary = []
 nat-closing-syn-canary = []
 # Gate canary (crates/net/stack): an adjusted checksum of 0x0000 is stored as it is.
 nat-zero-checksum-canary = []
+# Gate canary (crates/net/stack): the NAT allocator hands out a port the local stack uses.
+nat-local-port-canary = []
+# Gate canary (crates/net/stack): a datagram leaves for an ARP binding nobody asked about.
+arp-emit-unsolicited-canary = []
+# Gate canary (crates/net/stack): the 63-octet label limit caps the whole hostname.
+dns-name-cap-63-canary = []
+# Gate canary (crates/net/stack): every DNS answer is cached for the maximum, whatever its TTL.
+dns-ttl-ignored-canary = []
+# Gate canary (crates/net/stack): a DNS source port may fall in the NAT range.
+dns-port-in-nat-canary = []
+# Gate canary (crates/net/stack): the NTP poll timeout is a tick count for a 10 MHz clock.
+ntp-fixed-timeout-canary = []
+# Gate canary (crates/net/stack): the IPv6 echo reply is built in 1500 bytes.
+ipv6-echo-short-buffer-canary = []
 # Gate canary (crates/net/stack): a refresh over two hours is lowered to two hours.
 slaac-two-hours-canary = []
 # Canary (crates/net/stack): the ISN secret is drawn at init only.

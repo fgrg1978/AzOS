@@ -72,4 +72,4 @@ mm-quota-as-segv-canary = []
 # Pulled in by #[path] from kernel/src/trap/fault.rs.
 pt-protection = []
 # Pulled in by #[path] from crates/core/sched/src/domain.rs.
-receipt-global-id-canary = []
+tp-group-not-inherited-canary = []

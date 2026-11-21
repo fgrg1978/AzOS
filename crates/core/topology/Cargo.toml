@@ -25,6 +25,11 @@ azos_energy = { workspace = true, optional = true }
 azos-config = { path = "../azos-config" }
 
 [features]
+# Canaries of the partition step (tests/host/topology-tests `partition_admit`):
+# a row is recorded isolated whatever the hardware; the refusal under
+# QOS_PARTITION_REFUSE is skipped.
+partition-claims-isolation-canary = []
+partition-refuse-skipped-canary = []
 # Host canaries (tests/host/topology-tests `format_version`), one per rule of
 # the CAPS.TOML version: a newer major is read; a newer minor is read exactly
 # (an `opt_` key is refused); an unknown key without the `opt_` mark is skipped
@@ -353,6 +358,10 @@ sched-rt-smoke = []
 # vsbench SQPOLL lane. Off everywhere by default: `kernel/Cargo.toml` wires it
 # to its own feature and to nothing else.
 sqpoll-bench = []
+# Make the `autorun` row a time-protected boundary, for the vsbench
+# `tp-pingpong` lane. Off everywhere by default: `kernel/Cargo.toml` wires it
+# to its own feature and to nothing else.
+tp-bench = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }

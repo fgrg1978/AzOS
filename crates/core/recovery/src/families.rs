@@ -9,13 +9,13 @@
 //! table first (`authority.rs`), the syscalls the calling image's
 //! (`crates/core/syscall/src/families.rs`); both then run this one body, so
 //! what a command does cannot differ between the two consoles. Each function
-//! answers as the syscall does: a value or 0, or a negative errno.
+//! answers as the syscall does: a value or 0, or a negative `Status` code.
 
 use azos_abi::error::Status;
 #[cfg(feature = "boot-slots")]
 use azos_abi::families::*;
 
-fn errno(e: Status) -> i64 {
+fn refused(e: Status) -> i64 {
     e.to_syscall_ret()
 }
 
@@ -23,8 +23,8 @@ fn errno(e: Status) -> i64 {
 /// not set, `Invalid` when `out` is too short.
 pub fn config_get(key: &[u8], out: &mut [u8]) -> i64 {
     match azos_config::cfg_get(key) {
-        None => errno(Status::NotFound),
-        Some(v) if v.len() > out.len() => errno(Status::Invalid),
+        None => refused(Status::NotFound),
+        Some(v) if v.len() > out.len() => refused(Status::Invalid),
         Some(v) => {
             out[..v.len()].copy_from_slice(v);
             v.len() as i64
@@ -40,14 +40,14 @@ pub fn config_get(key: &[u8], out: &mut [u8]) -> i64 {
 /// with no row (the console, the kernel's own tasks) is never held.
 pub fn config_set(key: &[u8], val: &[u8]) -> i64 {
     if !azos_common::envelope::config_write_admitted(key) {
-        return errno(Status::Denied);
+        return refused(Status::Denied);
     }
     if azos_config::cfg_set(key, val) {
         azos_config::cfg_apply();
         crate::apply_config_to_subsystems();
         0
     } else {
-        errno(Status::NoSpace)
+        refused(Status::NoSpace)
     }
 }
 
@@ -95,8 +95,8 @@ pub fn ota_rollback() -> Rollback {
 
 /// `ota switch`: the whole-system set staged in the inactive slot becomes the
 /// one that boots (`azos_ota::ota_update_switch`). The set's `sec_epoch`, or a
-/// negative errno; the refusal itself goes to the log, which the errno cannot
-/// carry.
+/// negative `Status` code; the refusal itself goes to the log, which the code
+/// cannot carry.
 #[cfg(feature = "boot-slots")]
 pub fn ota_switch() -> i64 {
     use azos_ota::UpdateError;
@@ -106,11 +106,11 @@ pub fn ota_switch() -> i64 {
             azos_records::kwarn!("[OTA] System update not switched: {:?}", e);
             match e {
                 UpdateError::NoKey | UpdateError::Switch(azos_ota::update::SwitchError::Refused(_)) => {
-                    errno(Status::Denied)
+                    refused(Status::Denied)
                 }
-                UpdateError::Switch(_) | UpdateError::Record => errno(Status::Io),
-                UpdateError::Busy => errno(Status::Busy),
-                UpdateError::BootUnconfirmed => errno(Status::Again),
+                UpdateError::Switch(_) | UpdateError::Record => refused(Status::Io),
+                UpdateError::Busy => refused(Status::Busy),
+                UpdateError::BootUnconfirmed => refused(Status::Again),
             }
         }
     }
@@ -133,10 +133,10 @@ pub fn ota(op: u64) -> i64 {
                 0
             }
             Rollback::Already(_) => 1,
-            Rollback::BadSlot(_, _) | Rollback::BelowFloor(_) => errno(Status::Denied),
+            Rollback::BadSlot(_, _) | Rollback::BelowFloor(_) => refused(Status::Denied),
         },
         OTA_OP_SWITCH => ota_switch(),
-        _ => errno(Status::Invalid),
+        _ => refused(Status::Invalid),
     }
 }
 
@@ -144,5 +144,5 @@ pub fn ota(op: u64) -> i64 {
 /// roll back or switch.
 #[cfg(not(feature = "boot-slots"))]
 pub fn ota(_op: u64) -> i64 {
-    errno(Status::Unsupported)
+    refused(Status::Unsupported)
 }

@@ -23,14 +23,10 @@ pub enum Class {
 /// Effect kind: one wheel of the drivetrain (`motor_host.rs`).
 pub const KIND_MOTOR: u8 = 1;
 
-// The SoC resource frameworks (`azos_soc`): every clock, reset, rail, pin-mux
-// and power-domain change is an effect of one of these kinds. The numbers are
-// reserved here and equal `azos_soc::effect::KIND_*` (the kernel's adapter,
-// `kernel/src/boot/soc.rs`, asserts it at compile time). For them `subject` is
-// the framework's wire word (provider index in the high byte, op in the low
-// byte), `a0` the clock, reset or domain id and `a1` the new value saturated
-// to 32 bits (`azos_soc::effect::Effect::wire`). None has a deadline, a safe
-// state or an inverse op: they are recorded, not watched.
+// SoC resource kinds. Numbers equal `azos_soc::effect::KIND_*`
+// (`kernel/src/boot/soc.rs` asserts it). `subject` is the framework wire word
+// (provider index high, op low), `a0` the id, `a1` the new value saturated to
+// 32 bits. No deadline, safe state, or inverse: recorded, not watched.
 /// Effect kind: a clock gate or rate.
 pub const KIND_CLOCK: u8 = 2;
 /// Effect kind: a reset line.
@@ -69,10 +65,9 @@ pub const KIND_PAYLOAD: u8 = 12;
 /// envelope. Owned by the robot provider.
 pub const KIND_ESC: u8 = 13;
 
-/// The effect kinds 14 to 21 are reserved for the OS-level actions of a later
-/// minor (a process spawn, a file write, a network open, a module load, an
-/// agent step, an OS control change, an accelerator submit, a monitor call);
-/// the names are fixed by their block, none is constructed here.
+/// Kinds 14 to 21 are reserved for later OS actions (spawn, file write, network
+/// open, module load, agent step, OS control, accelerator submit, monitor).
+/// None is constructed here.
 pub const KIND_OS_FIRST: u8 = 14;
 pub const KIND_OS_LAST: u8 = 21;
 

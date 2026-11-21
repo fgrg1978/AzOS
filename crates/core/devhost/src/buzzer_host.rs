@@ -1,32 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Piezo buzzer, the kernel host.
-//!
-//! One chip-logic source, `crates/drivers/buzzer`, and two hosts: this one,
-//! in the kernel, and `userspace/drivers/buzz_drv`, in ring 3, serving the
-//! same `Buzzer` interface on `endpoint.buzzer`. Which one runs is the
-//! topology row's placement (`azos_topology::placement`) and it can change
-//! while the system runs (a `stateless` row), so both are always built.
-//!
-//! The host is [`BuzzerHost`](crate::buzzer::BuzzerHost) over the kernel's
-//! PWM channel and spin lock, and the placement drives it through its `DeviceHost` steps:
-//! the host task binds it when it starts serving, a move out of the kernel
-//! quiesces and unbinds it.
-//!
-//! [`KernelBuzzer`] is the kernel host as an implementation of the interface:
-//! a call runs the chip logic in the caller's context against
-//! `azos_drv_actuator::pwm` (the controller the ring-3 host reaches through
-//! the `pwm` endpoint) and returns once the first step has started, as the
-//! ring-3 host answers, then wakes the host task. The host task
-//! (`kernel/src/tasks/buzzer_host.rs`) advances the timed steps against the
-//! clock, parked until the current one is due. A direct-call stub over it
-//! (`BuzzerDirect<KernelBuzzer>`) is what a kernel caller holds while the
-//! driver is placed here; `kernel/src/buzzer.rs` is the caller.
-//!
-//! One lock, the host's, serialises the two: it is held across a handful of
-//! PWM register writes (no I2C transfer, no wait), never across a block.
-//!
-//! Not read by any safety decision, which is what allows the ring-3 placement.
+//! Piezo buzzer, the kernel host. Two hosts (this and `buzz_drv`) are always
+//! built: a `stateless` row can move between them. [`KernelBuzzer`] runs the
+//! chip logic in the caller and wakes the host task for the timed steps. The
+//! host lock is never held across a block. Not a safety input, so ring 3 may
+//! place it.
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -94,9 +72,7 @@ fn clock_ms() -> u64 {
     azos_abi::time::ticks_to_ns(now(), TIMER_FREQ) / 1_000_000
 }
 
-/// Advance `h` to now: the time since its last advance is played first, so a
-/// request that does not replace the sound does not stretch the step. Out of
-/// line: inlined, it carries the chip logic's step loop into every op.
+/// Advance `h` to now before the request, so a sound that continues is not stretched. Out of line.
 #[inline(never)]
 fn catch_up(h: &mut Played<KernelPwm>) {
     let t = clock_ms();
@@ -105,10 +81,7 @@ fn catch_up(h: &mut Played<KernelPwm>) {
     h.drv.elapse(e);
 }
 
-/// The host task's step: register it (first call, which binds the host for
-/// the row `place`; `wake` is how a call wakes it), advance the sound, and say
-/// how long it may park — until the current step is due, or 0 (until woken)
-/// when nothing is timed.
+/// The host task's step. The first call binds the host and stores `wake`. How long it may park, or 0.
 pub fn host_step(tid: u32, wake: fn(u32), place: &PlaceSpec) -> u32 {
     WAKE.store(wake as usize, Ordering::Release);
     let first = HOST_TID.load(Ordering::Relaxed) == 0;
@@ -127,23 +100,16 @@ pub fn host_step(tid: u32, wake: fn(u32), place: &PlaceSpec) -> u32 {
     park
 }
 
-/// The host is gone (its task ended, or the driver moved to ring 3): no call
-/// is served here until a new host task registers, and nothing it was playing
-/// is remembered. The channel is left as it is; the next host, wherever it
-/// runs, silences it before it serves.
+/// The host is gone: nothing is served or remembered until a new host registers.
+/// The channel is left; the next host silences it first.
 pub fn host_gone() {
     HOST.with(|_| HOST_TID.store(0, Ordering::Release));
     let _ = HOST.quiesce();
     HOST.unbind();
 }
 
-/// The worst time, in nanoseconds, of `rounds` rounds of the register writes a
-/// sound starts with (period, duty, enable's twin: disable) on the real
-/// controller, with the duty at 0 and the channel off, so nothing sounds. What
-/// a call to this host costs, measured on the hardware it will run on; 0 when
-/// the controller refuses the writes (no PWM: nothing is measured). The
-/// kernel measures it at boot, before any host runs, and a move into the
-/// kernel is admitted against it.
+/// Worst ns of `rounds` of the silent register writes a sound starts with.
+/// Measured at boot; a move into the kernel is admitted against it. 0 if refused.
 pub fn calibrate(rounds: u32) -> u64 {
     let mut pwm = KernelPwm;
     let mut worst = 0;
@@ -167,9 +133,7 @@ pub fn host_tid() -> Option<u32> {
     }
 }
 
-/// The kernel host as the `Buzzer` interface: each call runs the chip logic in
-/// the caller's context. `NOT_READY` before the host task started or after it
-/// is gone: no host is "no driver".
+/// The kernel host as the `Buzzer` interface. `NOT_READY` when no host task is serving.
 #[derive(Clone, Copy, Default)]
 pub struct KernelBuzzer;
 

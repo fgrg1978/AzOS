@@ -64,6 +64,23 @@ config MAX_TASKS
       has overflow checks on, however large MAX_TASKS is.
       The build refuses MAX_CAPS_TOTAL < 8 x MAX_TASKS.
 
+config LINUX_SIGINFO_SLOTS
+    int "Linux personality: pending signals per task that keep their sender"
+    range 8 64
+    default 32
+    help
+      crates/core/sched/src/signal_state.rs: each task remembers who sent
+      each signal that is pending (si_pid), in a table of this many entries.
+      When the table is full, a real-time signal (32 and up) that is not
+      pending yet is refused with EAGAIN, as Linux does when its sigqueue is
+      full; a standard signal is still delivered, without a sender (si_pid 0).
+      A signal already pending keeps its first sender either way. Used only
+      with PERSONALITY_LINUX.
+
+      Cost: 5 B per entry and task (MAX_TASKS tasks) plus a lock word, in
+      .bss: 168 B per task at the default 32, none without
+      PERSONALITY_LINUX.
+
 config NR_CPUS
     int "Maximum number of CPUs (ceiling, like Linux CONFIG_NR_CPUS)"
     range 1 64

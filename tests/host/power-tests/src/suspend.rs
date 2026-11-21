@@ -349,6 +349,16 @@ mod gates {
         assert_eq!(Reason::of(0), None);
         assert_eq!(Reason::of(14), None);
     }
+
+    /// The codes a partial wake sets aside follow the live ones and decode
+    /// to no reason yet.
+    #[test]
+    fn partial_wake_codes_are_reserved() {
+        assert_eq!((reserved_reason::EFFECT_LIVE, reserved_reason::WAKE_PENDING), (14, 15));
+        assert_eq!(Reason::of(reserved_reason::EFFECT_LIVE), None);
+        assert_eq!(Reason::of(reserved_reason::WAKE_PENDING), None);
+        assert_eq!((STATE_ENTER, STATE_RESUME, reserved_state::WAKE_PARTIAL, reserved_state::REDARK), (1, 2, 3, 4));
+    }
 }
 
 mod boottime {

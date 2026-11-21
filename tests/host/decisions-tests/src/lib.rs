@@ -801,6 +801,7 @@ mod tests {
             (Rule::IrqInline, 104, "irq-inline"),
             (Rule::WaitDepth, 105, "wait-depth"),
             (Rule::BootMetaRepair, 106, "boot-meta-repair"),
+            (Rule::Partition, 107, "partition"),
         ];
         assert!(azos_decision::RULES.len() >= all.len(), "a pinned rule lost its entry");
         for &(rule, num, name) in all {
@@ -1171,6 +1172,7 @@ mod login_lines {
             (Rule::Login, C::Login),
             (Rule::UsbAuthorize, C::Usb),
             (Rule::HardeningFallback, C::Hardening),
+            (Rule::Partition, C::Hardening),
         ];
         for (r, c) in want {
             assert_eq!(r.security_class(0), Some(c), "{r:?}");

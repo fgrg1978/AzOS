@@ -189,6 +189,20 @@ config OTA_PLATFORM
       kernel finds at boot: an image that boots several boards from their
       device trees carries one ID.
 
+config OTA_BOOT_GOOD_DELAY_S
+    int "Seconds of uptime before a new image is confirmed good"
+    range 5 3600
+    default 30
+    help
+      How long the machine runs after boot before sys-wdt confirms the slot
+      (`ota_mark_boot_good`, which clears the unconfirmed-boot count). A
+      boot that panics, hangs or resets inside this time is not confirmed
+      and falls back after OTA_DEFAULT_MAX_BOOT_ATTEMPTS boots. A longer
+      delay tests the new image under more of its own workload before it
+      is trusted; the gate's OTA rows wait this long plus a margin.
+
+      Cost: none (one compare in the sys-wdt pass).
+
 config OTA_MAX_IMAGE_SIZE_MB
     int "Maximum OTA image size (MiB)"
     range 1 64

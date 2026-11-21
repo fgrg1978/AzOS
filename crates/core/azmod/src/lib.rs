@@ -36,7 +36,7 @@ pub use admit::{admit, bind_slot, load, place, Admitted};
 #[cfg(feature = "host")]
 pub use host::{Host, Platform, Running, GRANTS_MAX, SLOTS};
 #[cfg(feature = "host")]
-pub use azos_lx_loader::Isa;
+pub use azos_relobj::Isa;
 #[cfg(feature = "host")]
 pub mod ring0;
 #[cfg(feature = "host")]
@@ -45,7 +45,7 @@ mod placement;
 pub use placement::auto;
 
 /// The level of this crate's public surface (tools/lint/api/azmod.tsv).
-pub const API_LEVEL: u16 = 1;
+pub const API_LEVEL: u16 = 2;
 
 /// The file name suffix of a module on a volume (8.3: `INA219.AZ`).
 pub const SUFFIX: &[u8] = b".AZ";
