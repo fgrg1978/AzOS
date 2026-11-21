@@ -18,6 +18,10 @@ azos_limits = { package = "azos_limits_core", path = "../../crates/core/limits/c
 azos_percpu = { workspace = true }
 
 [features]
+# Canary of `src/qos.rs` (tests/host/arch-api-tests `qos`): a partition id
+# above the tag field is masked into it instead of refused; `unfit_tag_is_refused`
+# must fail.
+qos-tag-masked-canary = []
 # Masked-window tracer bookkeeping (`src/lat.rs`). Off: the module is absent.
 lat-trace = []
 # Translation granule (Kconfig AARCH64_PAGE_*; aarch64 only). Neither = 4 KiB.

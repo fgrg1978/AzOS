@@ -418,6 +418,19 @@ fn mem_spec(m: azos_topology::RowMem<'_>) -> azos_sched::MemSpec {
     }
 }
 
+/// Kconfig `QOS_PARTITION_REFUSE`: a row that declares a cache partition the
+/// hardware cannot isolate is refused at its spawn or exec, as at the boot
+/// admission (whose `partition` record says why). `true` without the option,
+/// for a row with no partition, or for an isolated one.
+pub fn partition_admissible(mem: azos_sched::MemSpec) -> bool {
+    use azos_arch::Cpu;
+    use azos_arch_api::qos;
+    if !azos_limits::QOS_PARTITION_REFUSE || mem.partition == 0 {
+        return true;
+    }
+    qos::isolation(mem.partition, azos_arch::ARCH.qos_controller(), qos::PLAN.rank(mem.partition)).is_ok()
+}
+
 /// P2: refuse a locked row whose image's seccomp profile could fork or ask
 /// for demand pages (`azos_caps::seccomp::locked_compatible`). `true`
 /// when `mem` is not locked.

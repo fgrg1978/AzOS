@@ -1230,6 +1230,14 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // robot boots with.
     #[cfg(feature = "sqpoll-bench")]
     topo.set_last_task_sqpoll_idle_ms(20);
+    // Under `tp-bench` the autorun row is a time-protected boundary, so the
+    // vsbench `tp-pingpong` lane switches between two protected Domains (its
+    // fork child is one of its own) on a kernel built with TIME_PROTECTION.
+    #[cfg(feature = "tp-bench")]
+    {
+        let ok = topo.set_last_task_boundary(true, 0) && topo.set_last_task_time_protection(true);
+        debug_assert!(ok);
+    }
 
 
     // The infeasible pair `deadline-refusal-canary` exists to declare. Pushed

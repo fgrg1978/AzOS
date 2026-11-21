@@ -340,6 +340,8 @@ pub unsafe fn prepare_switch(next: *mut Task) {
     // on a machine that cannot tag). Before the `TLB_RETAIN` early return: it
     // does not depend on the TLB scheme.
     qos_switch_in(&*next);
+    // Time protection between opted-in Domains (Kconfig TIME_PROTECTION).
+    tp_switch_in(&*next);
     if !RETAIN {
         // The flush word stays at its initial "flush when the root changes"
         // (`tlb_gen::AZOS_TLB_SWITCH_FLUSH`): every writer is under
@@ -388,6 +390,33 @@ fn qos_retag(next: &Task) {
     let want = crate::domain::partition_of(next.domain());
     // percpu-hint: the switch path: interrupts are off
     crate::qos::TAGS.retag(crate::smp::current_cpu_id(), want, |p| ARCH.set_qos_tag(p));
+}
+
+/// Time protection on a switch into `next` (`crate::timeprot`): one
+/// constant and one load until a Domain opts in.
+#[inline(always)]
+fn tp_switch_in(next: &Task) {
+    if !crate::timeprot::armed() {
+        return;
+    }
+    tp_protect(next.domain());
+}
+
+/// [`tp_switch_in`] once a Domain opted in: the flushes this CPU has, the
+/// pad, and the record. Interrupts are masked (the switch path).
+#[inline(never)]
+fn tp_protect(to: crate::domain::Key) {
+    use crate::timeprot::{self as tp, Held};
+    let held = Held {
+        group: crate::domain::tp_group(to),
+        partition: crate::domain::partition_of(to),
+        isolated: crate::domain::isolated(to),
+    };
+    // percpu-hint: the switch path: interrupts are off
+    let Some(from) = tp::LAST.enter(crate::smp::current_cpu_id(), held) else { return };
+    let ticks = tp::pad_ticks(tp::PAD_NS, ARCH.timer_freq());
+    let ran = tp::protect(from, held, ticks, || ARCH.now_ticks(), |m| ARCH.time_protect(m));
+    tp::record_once(to, from, held, ran);
 }
 
 /// The hart's TLB was not clean for the generation it just entered
