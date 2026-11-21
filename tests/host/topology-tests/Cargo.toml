@@ -187,6 +187,8 @@ linux-busybox-test = ["linux-abi-test", "azos_topology/linux-busybox-test"]
 linux-exec-row-test = ["linux-busybox-test", "azos_topology/linux-exec-row-test"]
 # The Linux driver server skeleton's row (`LXSRV.ELF`).
 lx-server = ["azos_topology/lx-server"]
+# Host canary: `placement::record_bound` writes nothing (`foreign_binding_is_placement`).
+placement-bound-norecord-canary = ["azos_topology/placement-bound-norecord-canary"]
 # The emitter (`src/bin/topo_emit.rs`, `make topology-files`) writes the
 # topology a kernel of one ISA builds, kernel-only rows included.
 emit-target-riscv64 = ["azos_topology/emit-target-riscv64"]
