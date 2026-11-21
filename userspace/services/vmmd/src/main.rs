@@ -125,14 +125,12 @@ use azos_devif::{MsgDesc, VmCtlIdl};
 use sys::dev::{Cap, Ep, VcpuCall, VcpuClient, VmCall, VmClient};
 use trap::Rings;
 
-/// The guest's disk image, on the volume.
-const DISK: &[u8] = b"/fat/VM/DISK.IMG\0";
-/// Where a guest's kernel is read from: the guest directory, beneath the
-/// root directory of this row. A request names a file beneath it
+/// The guest's disk image, in the row's own directory (`/fat/VM`), where a
+/// guest's kernel is read from too: a request names a file beneath it
 /// (`ctl::image_ok`).
-const GUEST_DIR: &[u8] = b"/fat/VM/";
+const DISK: &[u8] = b"DISK.IMG\0";
 /// The kernel's command line: one line of text, optional.
-const CMDLINE: &[u8] = b"/fat/VM/CMDLINE\0";
+const CMDLINE: &[u8] = b"CMDLINE\0";
 /// The room the kernel loader reads through and the machine description is
 /// built in (`life::prepare`): in the image rather than on the 16 KiB stack.
 static SCRATCH: Single<[u8; life::SCRATCH_BYTES]> = Single::new([0; life::SCRATCH_BYTES]);
@@ -244,7 +242,7 @@ impl SeqFile for DiskFile {
 
     fn rewind(&mut self) -> Result<(), IoError> {
         self.file = None;
-        let f = sys::fs::open_root(DISK, if self.ro { sys::OpenFlags::READ } else { sys::OpenFlags::READ_WRITE })
+        let f = sys::fs::open_own(DISK, if self.ro { sys::OpenFlags::READ } else { sys::OpenFlags::READ_WRITE })
             .map_err(|e| disk_error(e.code()))?;
         self.file = Some(f);
         Ok(())
@@ -260,7 +258,7 @@ impl SeqFile for DiskFile {
 
 /// Open the disk read-write, else read-only; `None` when there is no image.
 fn open_disk() -> Option<SeqStore<DiskFile>> {
-    let (root, disk) = sys::fs::beneath_root(DISK).ok()?;
+    let (root, disk) = (sys::fs::own_dir().ok()?, DISK);
     let bytes = sys::fs::stat_at(root, disk).ok()?.size;
     let (file, ro) = match sys::fs::open_at(root, disk, sys::OpenFlags::READ_WRITE) {
         Ok(f) => (f, false),
@@ -412,7 +410,7 @@ impl loader::Source for FileSource {
 /// The kernel's command line, if the volume has one: its first line, up to
 /// [`CMDLINE_MAX`] bytes. How many bytes of `buf` it fills.
 fn read_cmdline(buf: &mut [u8; CMDLINE_MAX]) -> usize {
-    let Ok(file) = sys::fs::open_root(CMDLINE, sys::OpenFlags::READ) else {
+    let Ok(file) = sys::fs::open_own(CMDLINE, sys::OpenFlags::READ) else {
         return 0;
     };
     let n = sys::fs::read(file.as_ref(), buf).unwrap_or(0);
@@ -578,10 +576,9 @@ impl Monitor<'_> {
 impl Host for Monitor<'_> {
     fn open(&mut self, image: &[u8]) -> Result<(), Fail> {
         // `ctl::image_ok` has accepted the name: a plain relative path.
-        let mut path = [0u8; GUEST_DIR.len() + vmctl::IMAGE_MAX + 1];
-        path[..GUEST_DIR.len()].copy_from_slice(GUEST_DIR);
-        path[GUEST_DIR.len()..GUEST_DIR.len() + image.len()].copy_from_slice(image);
-        match sys::fs::open_root(&path[..GUEST_DIR.len() + image.len() + 1], sys::OpenFlags::READ) {
+        let mut path = [0u8; vmctl::IMAGE_MAX + 1];
+        path[..image.len()].copy_from_slice(image);
+        match sys::fs::open_own(&path[..image.len() + 1], sys::OpenFlags::READ) {
             Ok(f) => {
                 self.image = Some(FileSource(f));
                 Ok(())

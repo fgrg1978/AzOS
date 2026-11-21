@@ -219,7 +219,8 @@ static void stage_fork(void)
 {
     // An inherited descriptor shares its open file description (one offset):
     // the child writes "a", the parent then writes "b", the file reads "ab".
-    i64 sf = xsc4(XNR_open, (i64)"/tmp/LXFORK", O_WRONLY | O_CREAT | O_TRUNC, 0644, 0);
+    // In the row's scratch, as on the other ISAs.
+    i64 sf = xsc4(XNR_open, (i64)"/tmp/LXHELLO/LXFORK", O_WRONLY | O_CREAT | O_TRUNC, 0644, 0);
     i64 pid = sf >= 0 ? xsc0(XNR_fork) : -1;
     if (pid == 0) {
         xsc1(XNR_exit_group, xsc3(XNR_write, sf, "a", 1) == 1 ? 0 : 1);
@@ -228,7 +229,7 @@ static void stage_fork(void)
     if (pid > 0) xsc4(XNR_wait4, pid, &st, 0, 0);
     i64 wb = sf >= 0 ? xsc3(XNR_write, sf, "b", 1) : -1;
     if (sf >= 0) xsc1(XNR_close, sf);
-    i64 rf = xsc3(XNR_open, (i64)"/tmp/LXFORK", O_RDONLY, 0);
+    i64 rf = xsc3(XNR_open, (i64)"/tmp/LXHELLO/LXFORK", O_RDONLY, 0);
     i64 rn = rf >= 0 ? xsc3(XNR_read, rf, big, 8) : -1;
     if (rf >= 0) xsc1(XNR_close, rf);
     big[rn > 0 ? rn : 0] = 0;

@@ -51,6 +51,7 @@ ring-deadline-canary = []
 # Kconfig DRIVER_SWAP (pulled-in memobj.rs): `memobj_rekey`, `memobj_domains_share` and their test.
 driver-swap = []
 minted-pkg-write-canary = []
+scratch-reach-canary = []
 minted-tree-never-freed-canary = []
 minted-exit-kept-canary = []
 stale-mask-canary = []

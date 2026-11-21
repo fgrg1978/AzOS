@@ -110,10 +110,10 @@ impl FileAt {
         FileAt { dir: None, path: [0; 64], cap: None, pos: 0, win: [0; WINDOW], win_off: 0, win_len: 0 }
     }
 
-    /// Open `path` (not NUL-terminated; a leading `/` names the same file as
-    /// none) beneath `dir`; whether it opened.
+    /// Open `path` (not NUL-terminated, [`beneath_own`](crate::beneath_own))
+    /// beneath `dir`; whether it opened.
     fn open(&mut self, dir: CapRef<'static, Dir>, path: &[u8]) -> bool {
-        let path = sys::below_root(path);
+        let Some(path) = crate::beneath_own(path) else { return false };
         if path.len() >= 64 {
             return false;
         }

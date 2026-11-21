@@ -12,7 +12,8 @@
 //! **The one remaining kernel supervision of a ring-3 image is this
 //! manager's own:** a supervisor cannot supervise itself, and nothing in ring
 //! 3 could restart it. The kernel starts it at boot, with the authority of
-//! its row (the read-only root directory and `EXEC` on each image it starts),
+//! its row (`EXEC` on each image it starts, and `/tmp` read-write where it
+//! makes each row's private scratch, `scratch.rs`),
 //! and restarts it if it fails (`kernel/src/drv_supervisor.rs`).
 //!
 //! The manager reads the signed topology's startable rows from the kernel's
@@ -41,6 +42,7 @@
 
 mod contracts;
 mod request;
+mod scratch;
 mod tree;
 
 use azos_idl::OnFailure;
@@ -92,11 +94,13 @@ struct Kernel {
     port: Option<sys::Cap<sys::targets::Port>>,
     /// Children whose end the port was bound to report.
     watched: u32,
+    /// Each row's private scratch, emptied before the row starts.
+    scratch: scratch::List,
 }
 
 impl Kernel {
     const fn new() -> Self {
-        Self { held: [const { Child::NONE }; 2 * MAX_COMPONENTS], port: None, watched: 0 }
+        Self { held: [const { Child::NONE }; 2 * MAX_COMPONENTS], port: None, watched: 0, scratch: scratch::List::EMPTY }
     }
 
     /// Open the port the ends are reported on; without one the loop polls.
@@ -218,9 +222,10 @@ struct Plan {
 
 /// The startable components of the plan (`components/` of the view its row
 /// grants, `MemObj inspect.components`), in order; `whole`
-/// when `rows` says every component is there. A view that cannot be mapped or
-/// read is no plan, not an empty one: the error.
-fn read_plan(plan: &mut Plan) -> Result<(), NoPlan> {
+/// when `rows` says every component is there; and every row's private
+/// scratch (`scratch/`). A view that cannot be mapped or read is no plan, not
+/// an empty one: the error.
+fn read_plan(plan: &mut Plan, scratch: &mut scratch::List) -> Result<(), NoPlan> {
     let public = sys::inspect_map(azos_abi::cap::SHM_INSPECT_COMPONENTS).map_err(NoPlan::Map)?;
     // SAFETY: the mapping lives as long as the task, read-only, and the kernel
     // writes the region only with aligned 64-bit stores.
@@ -228,6 +233,26 @@ fn read_plan(plan: &mut Plan) -> Result<(), NoPlan> {
     view.with(Source::Public, |r| {
         plan.n = 0;
         plan.whole = false;
+        if let Some(sd) = r.lookup("scratch")? {
+            let mut k = 0usize;
+            let mut err = None;
+            r.children(sd, &mut |info, v| {
+                if !matches!(v, Value::Dir) || err.is_some() || k == scratch.rows.len() {
+                    return;
+                }
+                match (str_in(r, info.id, "image"), str_in(r, info.id, "path")) {
+                    (Ok(Some(image)), Ok(Some(path))) => {
+                        scratch.rows[k] = scratch::Scratch::new(image.as_bytes(), path.as_bytes());
+                        k += usize::from(scratch.rows[k].is_some());
+                    }
+                    (Err(e), _) | (_, Err(e)) => err = Some(e),
+                    _ => {}
+                }
+            })?;
+            if let Some(e) = err {
+                return Err(e);
+            }
+        }
         let Some(dir) = r.lookup("components")? else { return Ok(()) };
         let (mut listed, mut over, mut err) = (0u64, false, None);
         r.children(dir, &mut |info, v| {
@@ -303,6 +328,7 @@ impl Host for Kernel {
             (req.argv_ptr, req.argv_bytes, req.argc) = (argv.as_ptr() as u64, bytes, argc);
         }
         let launch = sys::domain::launch_for(image).map_err(|e| -i32::from(e.code()))?;
+        self.scratch.fresh(image);
         match sys::domain::spawn(launch, &path[..n + 1], Some(&mut req)) {
             Ok(child) => {
                 self.hold(child.id, image, child.task);
@@ -440,7 +466,7 @@ fn main() -> ! {
     host.open_port();
     // The one reference, for the life of the program.
     let plan = PLAN.lock().leak();
-    let got = read_plan(plan);
+    let got = read_plan(plan, &mut host.scratch);
     let _ = sys::console_write(sys::STDOUT, b"[compmgr] AzOS component manager\n");
     // No plan, nothing to supervise: end, so the kernel's supervision of the
     // manager sees the failure and restarts it, instead of an idle manager
@@ -454,6 +480,7 @@ fn main() -> ! {
         let _ = sys::console_write(sys::STDOUT, line.bytes());
         sys::exit(NO_VIEW_EXIT);
     }
+    host.scratch.make_all();
     let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", args: b"" }; MAX_COMPONENTS];
     for (r, p) in rows.iter_mut().zip(plan.rows.iter().flatten()) {
         *r = Row {

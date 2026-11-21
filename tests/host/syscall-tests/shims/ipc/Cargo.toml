@@ -43,6 +43,7 @@ dma-map-unpin-canary = []
 # Mirrors azos_ipc's: the pulled-in file_cap.rs lets a tree wider than /fat/PKG cover it.
 reserved-subtree-canary = []
 minted-pkg-write-canary = []
+scratch-reach-canary = []
 minted-tree-never-freed-canary = []
 minted-exit-kept-canary = []
 stale-mask-canary = []

@@ -74,6 +74,8 @@ lend-seeded-dir-canary = []
 lend-without-row-optin-canary = []
 # `file_cap.rs` (`subdir_caps`): a WRITE tree minted at or beneath /fat/PKG covers a change there.
 minted-pkg-write-canary = ["azos_ipc/minted-pkg-write-canary"]
+# `file_cap.rs` (`subdir_caps`): the read-only root reaches every row's scratch.
+scratch-reach-canary = ["azos_ipc/scratch-reach-canary"]
 subtree-root-warrant-canary = ["azos_ipc/subtree-root-warrant-canary"]
 minted-tree-never-freed-canary = ["azos_ipc/minted-tree-never-freed-canary"]
 minted-exit-kept-canary = ["azos_ipc/minted-exit-kept-canary"]

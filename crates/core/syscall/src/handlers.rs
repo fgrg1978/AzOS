@@ -1462,6 +1462,12 @@ pub fn sys_file_openat_typed(dir_raw: u64, rel_ptr: u64, flags: u64) -> i64 {
     };
     let mut buf = [0u8; PATH_MAX_BYTES];
     let rel = match copy_path_from_user(&mut buf, rel_ptr) { Ok(p) => p, Err(e) => return e };
+    let mut joined = [0u8; azos_common::path::MAX_PATH];
+    if let Ok(n) = azos_common::path::join_beneath(&root[..root_len], rel, &mut joined) {
+        if let Err(e) = scratch_reach(&root[..root_len], &joined[..n]) {
+            return e;
+        }
+    }
     if flags.changes_tree() {
         if let Err(e) = write_tree_covers_open(&root[..root_len], rel) {
             return e;
@@ -1728,6 +1734,9 @@ pub(crate) fn file_open_typed_kpath(path: &[u8], flags: OpenFlags) -> i64 {
         record_cap_denial(ty::FILE, 0, true);
         return Status::Denied.to_syscall_ret();
     };
+    if let Err(e) = scratch_reach(&root[..root_len], path) {
+        return e;
+    }
     // The tree covers the path strictly: what is left after the root's
     // components is a plain relative name.
     let skip = root[..root_len].split(|&b| b == b'/').filter(|c| !c.is_empty()).count();
@@ -1775,6 +1784,7 @@ impl KpathRoot {
         match len {
             Some(len) => {
                 root.len = len;
+                scratch_reach(&root.buf[..len], path)?;
                 Ok(root)
             }
             None => {
@@ -2308,10 +2318,29 @@ fn name_in_root(
         return Err(Status::Invalid.to_syscall_ret());
     }
     match azos_common::path::join_beneath(&root[..root_len], name, out) {
-        Ok(n) => Ok((n, root_len)),
+        Ok(n) => scratch_reach(&root[..root_len], &out[..n]).map(|()| (n, root_len)),
         Err(azos_common::path::JoinError::TooLong) => Err(Status::NameTooLong.to_syscall_ret()),
         Err(azos_common::path::JoinError::Invalid) => Err(Status::Invalid.to_syscall_ret()),
     }
+}
+
+/// A row's private scratch is reached only through a tree of the caller's
+/// that is at or beneath the scratch root and covers `path`, never through
+/// a wider directory such as the read-only root
+/// ([`azos_caps::file_cap::scratch_guarded`]); `CapPerms` otherwise, recorded.
+fn scratch_reach(root: &[u8], path: &[u8]) -> Result<(), i64> {
+    use azos_caps::file_cap::{scratch_guarded, scratch_trees_covering, still_covers, tree_in};
+    if !scratch_guarded(root, path) {
+        return Ok(());
+    }
+    let mask = scratch_trees_covering(path);
+    let tid = azos_sched::current_task_tid();
+    let held = mask != 0
+        && azos_caps::cap_store::with_table(tid, |t| {
+            t.holds_kind_where(ty::FILE, azos_abi::cap::CapPerms::READ, |r| tree_in(r, mask) && still_covers(r, path, false, false))
+        })
+        .unwrap_or(false);
+    if held { Ok(()) } else { Err(errno_for_file_err(azos_caps::cap::CapError::MissingPerms)) }
 }
 
 /// The filesystem behind the seam, or `Unsupported` when none is installed.

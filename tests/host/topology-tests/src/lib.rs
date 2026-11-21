@@ -1925,22 +1925,22 @@ mod builder_tests {
     /// `READ` (serving) on `endpoint.infer`, where the inference broker answers
     /// (the behavior task calls it through a capability the kernel mints, and no
     /// driver kind is registered any more), `WRITE` on `memctl` (to mark its blob arena droppable
-    /// between calls: not `READ`, it serves nothing there), and the read-only
-    /// root directory it opens its model files beneath; a frame budget of its
-    /// own.
+    /// between calls: not `READ`, it serves nothing there), and `/fat`
+    /// read-only, its own directory, where its policy and bundles are; a frame
+    /// budget of its own.
     #[test]
     fn the_ml_service_row_grants_exactly_its_endpoints() {
         let t = default_minimal();
         let task = t.find_task(&MaybeStr::from_bytes(b"MLSRV.ELF")).expect("MLSRV.ELF row");
         use azos_abi::cap::{CapKind, CapPerms};
         let caps = t.caps_of(task);
-        assert_eq!(caps.len(), 3, "the inference endpoint, memctl and the root directory, nothing else");
+        assert_eq!(caps.len(), 3, "the inference endpoint, memctl and its directory, nothing else");
         assert_eq!((caps[0].kind, caps[0].perms, caps[0].target), (CapKind::Endpoint, CapPerms::READ, MaybeStr::from_bytes(b"endpoint.infer")),
             "READ serves: the broker is the server of its endpoint and calls nothing through it");
         assert_eq!((caps[1].kind, caps[1].perms, caps[1].target), (CapKind::Endpoint, CapPerms::WRITE, MaybeStr::from_bytes(b"memctl")),
             "WRITE changes what reclaim may take of its own object, and is all it does there");
-        assert_eq!((caps[2].kind, caps[2].perms, caps[2].target), (CapKind::Node, CapPerms::READ, MaybeStr::from_bytes(b"/")),
-            "the root directory is read-only: it names, a write tree writes");
+        assert_eq!((caps[2].kind, caps[2].perms, caps[2].target), (CapKind::Node, CapPerms::READ, MaybeStr::from_bytes(b"/fat")),
+            "its directory is read-only: it reads and changes nothing");
         assert_eq!(task.mem_pages, 80, "a small row's 64 pages and the 16 its stack holds beyond the default");
     }
 
@@ -4684,12 +4684,14 @@ mod launch_cap_tests {
             if t == b"/" {
                 assert_eq!(c.perms, CapPerms::READ);
             } else {
-                assert!(t == b"/tmp" || t == b"/fat", "COREUTIL.ELF holds the tree {:?}", c.target.as_str());
+                let scratch = if azos_topology::builder::PRIVATE_SCRATCH { &b"/tmp/COREUTIL"[..] } else { b"/tmp" };
+                assert!(t == scratch || t == b"/fat", "COREUTIL.ELF holds the tree {:?}", c.target.as_str());
                 assert_eq!(c.perms, CapPerms::RW);
             }
         }
         let rw = |t: &[u8]| topo.caps_of(cu).iter().any(|c| c.perms == CapPerms::RW && c.target.as_bytes() == t);
-        assert!(rw(b"/tmp"), "the file tools write /tmp");
+        assert_eq!(azos_topology::builder::scratch_of(&topo, cu).is_some(), azos_topology::builder::PRIVATE_SCRATCH);
+        assert!(rw(b"/tmp") != azos_topology::builder::PRIVATE_SCRATCH, "the file tools write /tmp only where it is shared");
         assert_eq!(rw(b"/fat"), !azos_limits::CONSOLE_LOCKDOWN, "/fat unless the lockdown withholds it, as for the shell");
         assert!(topo.imports_of(cu).is_empty());
     }
@@ -4985,7 +4987,8 @@ mod launch_cap_tests {
             "the editor holds a right on the terminal",
         );
         assert_eq!(KIBI_RECEIVES.iter().map(|n| n.as_bytes()).collect::<Vec<_>>(), [&b"term"[..]]);
-        assert!(KIBI_CAPS.iter().any(|c| c.kind == CapKind::Node && c.target == MaybeStr::from_bytes(b"/tmp") && c.perms == CapPerms::RW));
+        let scratch: &[u8] = if azos_topology::builder::PRIVATE_SCRATCH { b"/tmp/KIBI" } else { b"/tmp" };
+        assert!(KIBI_CAPS.iter().any(|c| c.kind == CapKind::Node && c.target == MaybeStr::from_bytes(scratch) && c.perms == CapPerms::RW));
         let topo = default_minimal();
         let row = topo.tasks().iter().find(|t| t.name == MaybeStr::from_bytes(TASK_KIBI_IMAGE));
         assert_eq!(row.is_some(), azos_limits::USERSPACE_KIBI, "a row exactly when its symbol is on");
@@ -5272,11 +5275,123 @@ mod launch_cap_tests {
             let root = trees.iter().find(|c| c.target.as_bytes() == b"/")
                 .unwrap_or_else(|| panic!("{} holds no root directory", row.name.as_str()));
             assert_eq!(root.perms, CapPerms::READ, "{}: the root directory writes", row.name.as_str());
+            let scratch = azos_topology::builder::scratch_of(&topo, row);
             for c in trees.iter().filter(|c| c.perms.contains(CapPerms::WRITE)) {
-                assert!(c.target.as_bytes() == b"/tmp" || c.target.as_bytes() == b"/fat",
+                let t = c.target.as_bytes();
+                assert!(t == b"/tmp" || t == b"/fat" || Some(t) == scratch,
                     "{} writes {}", row.name.as_str(), c.target.as_str());
             }
         }
+    }
+
+    /// The trees a row holds: its `Node` grants on a path, with their rights.
+    fn trees_of<'a>(topo: &'a azos_topology::Topology<'a>, row: &azos_topology::TaskSpec<'a>) -> Vec<(&'a [u8], bool)> {
+        use azos_abi::cap::{CapKind, CapPerms};
+        topo.caps_of(row).iter()
+            .filter(|c| c.kind == CapKind::Node && c.target.as_bytes().first() == Some(&b'/'))
+            .map(|c| (c.target.as_str().as_bytes(), c.perms.contains(CapPerms::WRITE)))
+            .collect()
+    }
+
+    /// Does the tree rooted at `root` cover `path` (the path itself or beneath it)?
+    fn covers(root: &[u8], path: &[u8]) -> bool {
+        root == b"/" || path == root || (path.starts_with(root) && path.get(root.len()) == Some(&b'/'))
+    }
+
+    /// **A narrowed row holds the one directory its program opens beneath.**
+    /// Each row below holds no root directory, and its trees name one
+    /// directory (`libsys::fs::own_dir`): the only tree, or the only one held
+    /// read-only with the write trees beneath it. That directory is the one
+    /// its program names its files from, whose spelling the program's source
+    /// carries. A row and a program that disagreed would open the wrong files.
+    ///
+    /// **Canary.** `narrowed-root-canary`: the rows that read `/fat` hold
+    /// the root directory instead.
+    #[test]
+    fn narrowed_rows_hold_their_dir() {
+        use azos_topology::builder::{AUDREF_TREE, FAT_TREE, VMMD_TREE};
+        let src = |p: &str| std::fs::read_to_string(format!("{}/../../../{p}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let rows: &[(&[u8], &[u8], &str, &str)] = &[
+            (b"LOGD.ELF", FAT_TREE, "userspace/services/logd/src/main.rs", "sys::fs::own_dir()"),
+            (b"AUDREF.ELF", AUDREF_TREE, "userspace/services/audref/src/main.rs", "sys::fs::own_dir()"),
+            (b"TRACECTL.ELF", FAT_TREE, "userspace/services/tracectl/src/main.rs", "const OWN: &[u8] = b\"/fat\";"),
+            (b"VMMD.ELF", VMMD_TREE, "userspace/services/vmmd/src/main.rs", "const DISK: &[u8] = b\"DISK.IMG\\0\";"),
+            (b"SSHD.ELF", FAT_TREE, "userspace/services/sshd/src/main.rs", "const OWN: &[u8] = b\"/fat\";"),
+            (b"LXSRV.ELF", FAT_TREE, "userspace/services/lxsrv/src/main.rs", "sys::name_beneath(b\"/fat\", path)"),
+            (b"MLSRV.ELF", FAT_TREE, "userspace/services/infsrv/src/volume.rs", "pub const OWN: &[u8] = b\"/fat\";"),
+            (b"PKGD.ELF", FAT_TREE, "userspace/services/pkgd/src/main.rs", "const OWN: &[u8] = b\"/fat\";"),
+            (b"WHY.ELF", FAT_TREE, "userspace/services/why/src/main.rs", "const OWN: &str = \"fat\";"),
+        ];
+        let topo = default_minimal();
+        let mut seen = 0;
+        for &(image, dir, file, needle) in rows {
+            let Some(row) = topo.find_task(&MaybeStr::from_bytes(image)) else { continue };
+            seen += 1;
+            let name = String::from_utf8_lossy(image);
+            let trees = trees_of(&topo, row);
+            assert!(trees.iter().all(|t| t.0 != b"/"), "{name} holds the root directory");
+            let readers: Vec<_> = trees.iter().filter(|t| !t.1).collect();
+            let own = if trees.len() == 1 { trees[0].0 } else {
+                assert_eq!(readers.len(), 1, "{name}: no one directory names {trees:?}");
+                readers[0].0
+            };
+            assert_eq!(own, dir, "{name}'s own directory");
+            assert!(trees.iter().all(|t| covers(own, t.0)), "{name}: a tree outside {}", String::from_utf8_lossy(own));
+            assert!(src(file).contains(needle), "{file} does not name its directory as `{needle}`");
+        }
+        assert!(seen >= 4, "only {seen} narrowed rows in this topology");
+    }
+
+    /// **Every row's scratch is its own.** Without Kconfig `SHARED_TMP` each
+    /// row that writes beneath `/tmp` writes only its own directory there,
+    /// which no other row but the component manager (who makes it) may
+    /// change, and which a row without the root directory cannot open at
+    /// all. The libsys search bound is the kernel's count of seeded trees.
+    ///
+    /// **Canary.** `shared-scratch-canary`: the rows share `/tmp`.
+    #[test]
+    fn scratch_is_private_per_row() {
+        use azos_topology::builder::{scratch_of, SCRATCH_ROOT, TASK_COMPMGR_IMAGE};
+        let fs = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/core/libsys/src/fs.rs")).unwrap();
+        assert!(fs.contains(&format!("pub const SEEDED_TREES: u32 = {};", crate::file_cap::MAX_TREES)));
+        assert_eq!(SCRATCH_ROOT, crate::file_cap::SCRATCH_ROOT, "the kernel guards the tree the scratch is in");
+        let topo = default_minimal();
+        if azos_limits::SHARED_TMP {
+            assert!(topo.tasks().iter().all(|r| scratch_of(&topo, r).is_none()));
+            return;
+        }
+        let owned: Vec<(&str, &[u8])> = topo.tasks().iter()
+            .filter_map(|r| scratch_of(&topo, r).map(|p| (r.name.as_str(), p))).collect();
+        let sh = topo.find_task(&MaybeStr::from_bytes(b"SH.ELF")).is_some();
+        assert!(!sh || owned.iter().any(|o| o.0 == "SH.ELF"), "the shell has no scratch of its own: {owned:?}");
+        for (i, a) in owned.iter().enumerate() {
+            assert!(owned[i + 1..].iter().all(|b| !covers(a.1, b.1) && !covers(b.1, a.1)), "{a:?} overlaps another scratch");
+        }
+        let mut distinct: Vec<&[u8]> = Vec::new();
+        for row in topo.tasks() {
+            let me = row.name.as_str();
+            let trees = trees_of(&topo, row);
+            for t in &trees {
+                if !distinct.contains(&t.0) {
+                    distinct.push(t.0);
+                }
+            }
+            let wide = trees.iter().any(|t| t.0 == b"/");
+            for &(owner, path) in owned.iter().filter(|o| o.0 != me) {
+                for t in &trees {
+                    if !covers(t.0, path) {
+                        continue;
+                    }
+                    if me == core::str::from_utf8(TASK_COMPMGR_IMAGE).unwrap() {
+                        assert_eq!(t.0, SCRATCH_ROOT);
+                        continue;
+                    }
+                    assert!(!t.1, "{me} may change {owner}'s scratch through {}", String::from_utf8_lossy(t.0));
+                    assert!(wide, "{me} may open {owner}'s scratch through {}", String::from_utf8_lossy(t.0));
+                }
+            }
+        }
+        assert!(distinct.len() <= crate::file_cap::MAX_TREES, "{} distinct trees: {distinct:?}", distinct.len());
     }
 
     /// The skeleton server serves the class of the test leaves
@@ -7430,8 +7545,8 @@ mod rpc_row_tests {
         assert_eq!(azos_topology::types::endpoint_target(&w[1]), Some(&b"rpc-decisions"[..]));
         assert!(w[..2].iter().all(|c| c.perms == CapPerms::WRITE && !c.transfer));
         assert_eq!((w[2].kind, w[2].perms), (CapKind::Endpoint, CapPerms::READ));
-        // `why crash` reads the dumps beneath the read-only root directory, no write tree.
-        assert_eq!((w[3].kind, w[3].perms, w[3].target.as_bytes()), (CapKind::Node, CapPerms::READ, &b"/"[..]));
+        // `why crash` reads the dumps beneath `/fat`, read-only, no write tree.
+        assert_eq!((w[3].kind, w[3].perms, w[3].target.as_bytes()), (CapKind::Node, CapPerms::READ, &b"/fat"[..]));
         if region {
             assert_eq!(
                 (w[4].kind, w[4].perms, w[4].target.as_bytes()),
@@ -7453,9 +7568,8 @@ mod logd_row_tests {
     use azos_topology::default_minimal;
 
     /// **The row is the whole of the sink's authority**: the kernel's log ring
-    /// `READ|MAP` (it can neither write the ring nor hand it on), the `/fat`
-    /// tree its files are written in, and the read-only root directory they are
-    /// opened beneath. No endpoint, to serve or to call; it starts exactly with
+    /// `READ|MAP` (it can neither write the ring nor hand it on) and the `/fat`
+    /// tree its files are written in, its own directory. No endpoint, to serve or to call; it starts exactly with
     /// Kconfig `KLOG`, and the supervisor restarts it on failure.
     ///
     /// **Canary.** Add `WRITE` to the ring grant: the permission assertion goes
@@ -7469,7 +7583,7 @@ mod logd_row_tests {
         let caps = t.caps_of(row);
         // With the sealed security log, its page comes after the ring.
         let page = usize::from(azos_limits::SEC_LOG);
-        assert_eq!(caps.len(), 3 + page);
+        assert_eq!(caps.len(), 2 + page);
         assert_eq!((caps[0].kind, caps[0].perms, caps[0].transfer), (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP), false));
         assert_eq!(caps[0].target.as_bytes(), b"klog.ring");
         if page == 1 {
@@ -7477,7 +7591,6 @@ mod logd_row_tests {
             assert_eq!((caps[1].kind, caps[1].perms, caps[1].transfer, caps[1].target.as_bytes()), (CapKind::MemObj, rwm, false, &b"klog.ack"[..]));
         }
         assert_eq!((caps[1 + page].kind, caps[1 + page].perms, caps[1 + page].target.as_bytes()), (CapKind::Node, CapPerms::RW, &b"/fat"[..]));
-        assert_eq!((caps[2 + page].kind, caps[2 + page].perms, caps[2 + page].target.as_bytes()), (CapKind::Node, CapPerms::READ, &b"/"[..]));
         assert!(caps.iter().all(|c| c.kind != CapKind::Endpoint), "it serves and calls nothing");
         assert_eq!(row.start, azos_limits::KLOG, "it starts exactly with the log");
         assert_eq!(row.restart, azos_topology::RestartPolicy::OnFailure);
@@ -7598,7 +7711,7 @@ mod mcp_row_tests {
     /// the `/fat` tree read-write (wider than it needs: the file layer opens no
     /// file inside a directory, see `SSHD_CAPS`), the right to start the tool image a
     /// command runs
-    /// as and nothing else, and the read-only root directory. It exports
+    /// as and nothing else; `/fat` is its own directory. It exports
     /// nothing and lends nothing. The row exists, and starts, with Kconfig
     /// `SSHD`, and acts as a `User`.
     ///
@@ -7613,8 +7726,8 @@ mod mcp_row_tests {
         let Some(row) = row else { return };
         let caps = t.caps_of(row);
         let coreutil = azos_limits::SSHD_COREUTIL_EXEC;
-        let n = 6 + coreutil as usize;
-        assert_eq!(caps.len(), n, "entropy, the keystore, the volume, the tool launch(es), the root directory, the logins view");
+        let n = 5 + coreutil as usize;
+        assert_eq!(caps.len(), n, "entropy, the keystore, the volume, the tool launch(es), the logins view");
         assert_eq!((caps[0].kind, caps[0].perms, caps[0].target.as_bytes()), (CapKind::Endpoint, CapPerms::READ, &b"entropy"[..]));
         assert_eq!(
             (caps[1].kind, caps[1].perms, caps[1].target.as_bytes(), caps[1].transfer, caps[1].ops),
@@ -7630,7 +7743,7 @@ mod mcp_row_tests {
         if coreutil {
             assert_eq!((caps[4].kind, caps[4].perms, caps[4].target.as_bytes()), (CapKind::Node, CapPerms::EXEC, &b"COREUTIL.ELF"[..]));
         }
-        assert_eq!((caps[n - 2].kind, caps[n - 2].perms, caps[n - 2].target.as_bytes()), (CapKind::Node, CapPerms::READ, &b"/"[..]));
+        assert!(caps.iter().all(|c| c.target.as_bytes() != b"/"), "no root directory");
         assert_eq!(
             (caps[n - 1].kind, caps[n - 1].perms, caps[n - 1].target.as_bytes()),
             (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP), &b"inspect.logins"[..])
@@ -8152,4 +8265,4 @@ const _: () = assert!(azos_drv_api::API_LEVEL == 1);
 const _: () = assert!(azos_devif::API_LEVEL == 2);
 const _: () = assert!(azos_hwbus::API_LEVEL == 1);
 const _: () = assert!(azos_idl::API_LEVEL == 1);
-const _: () = assert!(azos_topology::API_LEVEL == 1);
+const _: () = assert!(azos_topology::API_LEVEL == 2);
