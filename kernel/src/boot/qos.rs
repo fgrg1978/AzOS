@@ -33,7 +33,17 @@ pub(crate) fn discover(dtb_ptr: usize) {
     }
 }
 
+/// A build with no device-tree reader (`azos_soc`, features `soc`, `usb-hc`,
+/// `can-mcp2515`) looks for no controller, and says so: every partition is
+/// then recorded not isolated.
+#[cfg(not(any(feature = "usb-hc", feature = "can-mcp2515", feature = "soc")))]
+fn each(_dtb_ptr: usize, d: &DtSpec) -> usize {
+    azos_records::kwarn!("[QOS] {} controllers not looked for: this build has no device-tree reader", d.compat);
+    0
+}
+
 /// Map and record each available node of `d`; how many were found.
+#[cfg(any(feature = "usb-hc", feature = "can-mcp2515", feature = "soc"))]
 fn each(dtb_ptr: usize, d: &DtSpec) -> usize {
     let mut found = [(0u64, 0u64, None); azos_arch_api::qos::MAX_CONTROLLERS];
     let (mut n, mut extra) = (0, 0);
