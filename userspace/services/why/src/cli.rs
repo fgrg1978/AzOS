@@ -4,7 +4,7 @@
 //! [`DecisionsCall`] and any [`core::fmt::Write`], so the host suite
 //! (`tests/host/decisions-tests`) drives the whole tool through the
 //! generated stubs and a loopback, with the server beyond it.
-use azos_decisions::{fetch, list, seal_mark, DecisionsCall, Filter, IdlError, Mark, RULES, VERDICTS};
+use azos_decisions::{fetch, list, resolve, seal_mark, DecisionsCall, Filter, IdlError, Mark, RULES, VERDICTS};
 use core::fmt::Write;
 
 /// Lines `why` with no arguments prints.
@@ -22,10 +22,13 @@ pub enum Cmd {
     /// The decisions that pass the filter, one line each (at most
     /// [`LIST_MAX`], oldest first).
     List(Filter),
+    /// The chain behind the receipt a refused task was handed: its task id
+    /// and its Domain's id for the refusal (`VTP_LAST_DECISION`).
+    Own(u32, u64),
 }
 
 pub const USAGE: &str =
-    "usage: why [--remote] [ID | list [-r RULE] [-v VERDICT] [-s SUBJECT] [-a AFTER_ID]]\n       why crash [TID]\n       why woke [N]\n";
+    "usage: why [--remote] [ID | own TID RECEIPT | list [-r RULE] [-v VERDICT] [-s SUBJECT] [-a AFTER_ID]]\n       why crash [TID]\n       why woke [N]\n";
 
 fn number(a: &[u8]) -> Option<u64> {
     if a.is_empty() {
@@ -56,6 +59,10 @@ pub fn parse(args: &[&[u8]]) -> Result<Cmd, &'static str> {
     match args {
         [] => Ok(Cmd::Latest),
         [id] if number(id).is_some() => Ok(Cmd::Chain(number(id).unwrap_or(0))),
+        [b"own", tid, id] => {
+            let tid = number(tid).and_then(|t| u32::try_from(t).ok()).ok_or("the task id is a number")?;
+            Ok(Cmd::Own(tid, number(id).ok_or("the receipt is a number")?))
+        }
         [b"list", opts @ ..] => {
             let mut f = Filter::ANY;
             let mut it = opts.iter();
@@ -101,6 +108,13 @@ impl From<core::fmt::Error> for Fail {
 /// or ring, or never made: ids restart at a reset).
 pub fn run<C: DecisionsCall>(cmd: &Cmd, c: &C, out: &mut impl Write) -> Result<i32, Fail> {
     match cmd {
+        Cmd::Own(tid, id) => match resolve(c, *tid, *id)? {
+            Some(seq) => run(&Cmd::Chain(seq), c, out),
+            None => {
+                write!(out, "why: receipt {} of task {} is not kept (the kernel keeps the latest)\n", id, tid)?;
+                Ok(1)
+            }
+        },
         Cmd::Chain(id) => match fetch(c, *id)? {
             Some(p) => {
                 p.write_chain(out)?;

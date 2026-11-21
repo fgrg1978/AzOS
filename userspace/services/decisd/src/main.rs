@@ -65,6 +65,26 @@ fn read_records(tree: &mut Inspector<'static>, buf: &mut [u8]) -> usize {
     .unwrap_or(0)
 }
 
+/// The admin region's receipts back to back into `buf` (`decisions/owned`,
+/// Kconfig `DECISION_OWN_IDS`); the bytes written, 0 when there are none.
+fn read_owned(tree: &mut Inspector<'static>, buf: &mut [u8]) -> usize {
+    const SIZE: usize = azos_decisions::OWNED_SIZE;
+    tree.with(Source::Admin, |r| {
+        let mut at = 0;
+        let Some(dir) = r.lookup("decisions/owned")? else { return Ok(0) };
+        r.children(dir, &mut |_, v| {
+            if let Value::Bytes(b) = v {
+                if b.as_bytes().len() >= SIZE && at + SIZE <= buf.len() {
+                    buf[at..at + SIZE].copy_from_slice(&b.as_bytes()[..SIZE]);
+                    at += SIZE;
+                }
+            }
+        })?;
+        Ok(at)
+    })
+    .unwrap_or(0)
+}
+
 /// The server: the records are read again for every call (the kernel writes
 /// a record into the region where it is recorded, so a call sees every
 /// decision made before it, with no wait).
@@ -78,6 +98,9 @@ impl Handler<Calls> for Decisions<'_> {
     fn call(&mut self, _k: &mut Calls, _handle: u64, req: &MsgDesc, rep: &mut MsgDesc) {
         let n = self.tree.as_mut().map_or(0, |t| read_records(t, self.file));
         self.svc.0.load(&self.file[..n]);
+        let mut owned = [0u8; bin::MAX * azos_decisions::OWNED_SIZE];
+        let n = self.tree.as_mut().map_or(0, |t| read_owned(t, &mut owned));
+        self.svc.0.load_owned(&owned[..n]);
         let _ = DecisionsIdl::dispatch(self.svc, req, rep);
     }
 }

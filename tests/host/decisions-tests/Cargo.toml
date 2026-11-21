@@ -58,6 +58,8 @@ canary-decision-exact-version = ["azos_decision/canary-decision-exact-version"]
 canary-decision-any-major = ["azos_decision/canary-decision-any-major"]
 canary-decision-critical-skipped = ["azos_decision/canary-decision-critical-skipped"]
 canary-decision-exact-length = ["azos_decision/canary-decision-exact-length"]
+# The decision server resolves a receipt whatever task asks (`owned` tests).
+canary-resolve-any-task = []
 
 [profile.release]
 overflow-checks = true

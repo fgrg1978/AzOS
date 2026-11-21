@@ -10,8 +10,10 @@
 //! suite (`tests/host/decisions-tests`) pulls this file in with `#[path]` and
 //! drives it through the generated stubs. The sealed security log's ring,
 //! when the row is granted it, is any [`SecRing`] (`main.rs` maps the
-//! kernel's; the suite hands its own).
-use azos_decisions::{Filter, Mark, ProvenanceRecord, SecRing, Source, PROVENANCE_SIZE};
+//! kernel's; the suite hands its own). The receipts the kernel handed to ring
+//! 3 (`decisions/owned/<n>`, [`OWNED_SIZE`] bytes each) are decoded the same
+//! way ([`BinSource::load_owned`]) and answer `resolve`.
+use azos_decisions::{Filter, Mark, Owned, ProvenanceRecord, SecRing, Source, OWNED_SIZE, PROVENANCE_SIZE};
 
 /// Records the table holds: the kernel publishes as many (Kconfig
 /// `DECISION_VIEW_ROWS`, `kernel/src/boot/inspect_views.rs`).
@@ -22,12 +24,32 @@ pub const MAX: usize = azos_decisions::VIEW_ROWS;
 pub struct BinSource<R> {
     recs: [ProvenanceRecord; MAX],
     n: usize,
+    owned: [Owned; MAX],
+    n_owned: usize,
     ring: Option<R>,
 }
 
+const NO_OWNED: Owned = Owned { seq: 0, tid: 0, domain: 0, id: 0 };
+
 impl<R: SecRing> BinSource<R> {
     pub const fn new() -> Self {
-        Self { recs: [ProvenanceRecord::new(0, 0, 0, [0; 3]); MAX], n: 0, ring: None }
+        Self { recs: [ProvenanceRecord::new(0, 0, 0, [0; 3]); MAX], n: 0, owned: [NO_OWNED; MAX], n_owned: 0, ring: None }
+    }
+
+    /// Replace the receipts with the whole entries in `bytes` (empty ones and
+    /// a partial tail skipped, entries past [`MAX`] dropped). The count kept.
+    pub fn load_owned(&mut self, bytes: &[u8]) -> usize {
+        self.n_owned = 0;
+        for c in bytes.chunks_exact(OWNED_SIZE) {
+            if self.n_owned == MAX {
+                break;
+            }
+            if let Some(o) = Owned::from_bytes(c) {
+                self.owned[self.n_owned] = o;
+                self.n_owned += 1;
+            }
+        }
+        self.n_owned
     }
 
     /// The sealed log's ring `sealed` reads.
@@ -82,6 +104,13 @@ impl<R: SecRing> Source for BinSource<R> {
 
     fn lookup(&self, id: u64) -> Option<ProvenanceRecord> {
         self.recs[..self.n].iter().find(|p| p.seq == id).copied()
+    }
+
+    fn resolve(&self, tid: u32, id: u64) -> Option<u64> {
+        if cfg!(feature = "canary-resolve-any-task") {
+            return self.owned[..self.n_owned].iter().find(|o| o.id == id).map(|o| o.seq);
+        }
+        self.owned[..self.n_owned].iter().find(|o| o.tid == tid && o.id == id).map(|o| o.seq)
     }
 
     fn sealed(&self, p: &ProvenanceRecord) -> Mark {
