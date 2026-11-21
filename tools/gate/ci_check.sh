@@ -16521,6 +16521,10 @@ host_job host_canary_row "decisions: resolve per task canary" decisions-tests ca
 # counts every Domain (receipt-global-id-canary: the record's id is handed out).
 host_job host_canary_row "sched: receipts per Domain canary" sched-wake-tests receipt-global-id-canary \
     receipts_count_one_domain_only
+# The receipt lands in the refused task's own vDSO page and no other task's
+# (vdso-receipt-any-owner-canary: the write ignores the page's owner).
+host_job host_canary_row "mm: receipt page owner canary" syscall-tests vdso-receipt-any-owner-canary \
+    page_holds_its_owners_receipt
 # The universal receipt's full form is version 2: a decoder that accepts any
 # version byte takes a layout it cannot read (provenance-version-skip-canary).
 host_job host_canary_row "decisions: provenance version canary" decisions-tests provenance-version-skip-canary \

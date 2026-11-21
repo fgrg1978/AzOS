@@ -6,18 +6,18 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	2967264
-aarch64-microvm	.rodata	381880
-aarch64-microvm	.data	509832
+aarch64-microvm	.text	2974064
+aarch64-microvm	.rodata	383376
+aarch64-microvm	.data	510344
 aarch64-microvm	.bss	1079344
-aarch64-microvm	reason	next next-b325-b330: accumulated growth of its reviewed fronts
-riscv64-qemu	.text	3043006
-riscv64-qemu	.rodata	537040
-riscv64-qemu	.data	545976
+aarch64-microvm	reason	per-Domain decision receipts and the neverallow decision-records-readers rule
+riscv64-qemu	.text	3050842
+riscv64-qemu	.rodata	538664
+riscv64-qemu	.data	546488
 riscv64-qemu	.bss	2359024
-riscv64-qemu	reason	next next-b325-b330: accumulated growth of its reviewed fronts
-x86_64-microvm	.text	2742217
-x86_64-microvm	.rodata	192176
-x86_64-microvm	.data	680096
+riscv64-qemu	reason	per-Domain decision receipts: the receipts table and hand_out, the admin region's receipt nodes, the neverallow decision-records-readers rule
+x86_64-microvm	.text	2748329
+x86_64-microvm	.rodata	193008
+x86_64-microvm	.data	681952
 x86_64-microvm	.bss	1066608
-x86_64-microvm	reason	next next-b325-b330: accumulated growth of its reviewed fronts
+x86_64-microvm	reason	per-Domain decision receipts and the neverallow decision-records-readers rule
