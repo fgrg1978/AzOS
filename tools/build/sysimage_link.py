@@ -56,6 +56,9 @@ CRYPTO = ("azos_crypto,sha2,curve25519_dalek,ed25519_dalek,ed25519,chacha20poly1
           "hkdf,hmac,digest,cipher,signature,subtle,zeroize,universal_hash,ctr,block_buffer,crypto_common,"
           "generic_array,typenum,inout,opaque_debug")
 LX_CORE = "lx_emul,azos_lx_loader"
+# Always static, whatever --static says: the component manager starts the
+# system and must run when SYSIMG.ELF is missing or refused.
+ALWAYS_STATIC = ("COMPMGR.ELF",)
 UPCALL_SUFFIXES = ("___rust_alloc", "___rust_dealloc", "___rust_realloc", "___rust_alloc_zeroed",
                    "___rust_alloc_error_handler", "___rust_no_alloc_shim_is_unstable_v2", "rust_begin_unwind")
 UPCALL_NAMES = ("_start",)
@@ -247,7 +250,7 @@ def main():
     allow = set(c for c in a.crates.split(",") if c)
     deny = set(CRYPTO.split(",")) if a.no_crypto else set()
     allow = (allow | (set(LX_CORE.split(",")) if a.lx_core else set())) - deny
-    static = set(n.strip() for n in a.static.strip('"').split(",") if n.strip())
+    static = set(n.strip() for n in a.static.strip('"').split(",") if n.strip()) | set(ALWAYS_STATIC)
 
     # Each shipped ELF to its recorded link, by the digest the link wrote.
     recs = {}
@@ -372,6 +375,8 @@ def main():
         if not more:
             break
         inputs += more
+    with open(os.path.join(a.work, "inputs.txt"), "w") as f:
+        f.write("\n".join(inputs) + "\n")
     bad = [s for s in undef if not is_upcall(s)]
     if bad:
         fail("the image reaches out of itself beyond the upcalls: " + ", ".join(bad[:8]))
