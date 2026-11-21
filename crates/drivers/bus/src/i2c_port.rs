@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `I2c` interface over one device of the kernel's I2C masters.
-//!
-//! A chip driver takes an [`azos_devif::I2cCall`] bound to its device; in the
-//! kernel it is `I2cDirect(I2cPort::new(bus, addr))`, in a ring-3 host the
-//! endpoint client, in a host test a fake. One port serves every chip: the
-//! bus and the address are its state, not the chip's.
+//! The `I2c` interface over one device. The bus and address are the port's
+//! state; the kernel, a ring-3 host and a test each supply their own call.
 
 use azos_devif::i2c::{self, Bytes, MAX_BYTES};
 use azos_devif::{outcome, Out};
@@ -24,7 +20,7 @@ impl I2cPort {
         I2cPort { bus, addr }
     }
 
-    /// The port an endpoint badge names (`bus << 8 | address`).
+    /// Port named by an endpoint badge (`bus << 8 | address`).
     pub const fn from_badge(badge: u32) -> Self {
         let (bus, addr) = i2c::unbadge(badge);
         I2cPort { bus, addr }
