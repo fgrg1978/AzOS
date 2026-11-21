@@ -28,6 +28,28 @@ pub(crate) fn halt() -> ! {
     }
 }
 
+/// The read-back of the image's own page-table protection failed (`stage`:
+/// 1 W^X, 2 NX outside the image, 3 the image's alias): the kernel is not
+/// what the boot planned, so the boot stops after a sealed record. Runtime
+/// gate canary `canary=mm-fail-continue` lets the boot go on, for the rows
+/// whose test reads the broken mapping back (`wx-skip`, `nx-skip`).
+fn mm_readback_failed(stage: u64, first: usize, bad: usize) {
+    azos_decision::record(
+        azos_decision::Rule::BootChain,
+        azos_decision::Verdict::Refuse,
+        MM_READBACK_STAGE,
+        [stage, first as u64, bad as u64],
+    );
+    if canary!("mm-fail-continue") {
+        return;
+    }
+    azos_records::kerr!("[MM] page-table read-back failed (stage {}): halting the boot", stage);
+    halt()
+}
+
+/// The subject of the boot-chain record of a failed page-table read-back.
+const MM_READBACK_STAGE: u32 = 0x4d4d_0001;
+
 /// The `[KASLR]` line (Kconfig `KASLR`, every ISA): whether the image was
 /// slid, the entropy bits of the slide and which seed sources fed it. The base
 /// address is printed only on a `BUILD_TYPE_DEV` image: the line is on the
@@ -462,6 +484,10 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
                     rep.checked, rep.write_exec, rep.wrong_flags,
                     rep.unmapped, rep.unsplit_megapage, rep.first_bad,
                 );
+                mm_readback_failed(
+                    1, rep.first_bad,
+                    rep.write_exec + rep.wrong_flags + rep.unmapped + rep.unsplit_megapage,
+                );
             }
 
             // The other half of W^X: everything that is NOT the image.
@@ -503,6 +529,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
                      ({} megapages, {} pages, first {:#x})",
                     left.bytes() >> 20, left.megapages, left.pages, left.first,
                 );
+                mm_readback_failed(2, left.first, left.megapages + left.pages);
             }
 
             // Where the image is mapped twice (x86_64: its link address and
@@ -528,6 +555,10 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
                          {} unmapped, {} unsplit, first bad {:#x}",
                         rep.checked, rep.write_exec, rep.wrong_flags, rep.unmapped,
                         rep.unsplit_megapage + unsplit, rep.first_bad,
+                    );
+                    mm_readback_failed(
+                        3, rep.first_bad,
+                        rep.write_exec + rep.wrong_flags + rep.unmapped + rep.unsplit_megapage + unsplit,
                     );
                 }
             }
