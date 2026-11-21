@@ -19,7 +19,7 @@ fn every_hart_survives_the_tag() {
 }
 
 #[test]
-fn the_task_keeps_the_whole_tag() {
+fn task_keeps_whole_tag() {
     // SAFETY: an all-zero `Task` is the empty slot the scheduler starts from.
     let t: Box<Task> = Box::new(unsafe { core::mem::zeroed() });
     t.ready_site.store(ready_site::at(ready_site::REBALANCE, LAST), Ordering::Relaxed);

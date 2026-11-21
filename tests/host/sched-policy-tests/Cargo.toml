@@ -33,7 +33,7 @@ eevdf-fifo-canary = []
 eevdf-tree-canary = []
 eevdf-noclamp-canary = []
 # `eevdf_core.rs`: the anchor of the mean never moves while the set is not
-# empty; `the_mean_survives_a_set_that_never_empties` must go red.
+# empty; `mean_survives_a_full_queue` must go red.
 eevdf-norebase-canary = []
 # `task_hooks.rs`: the install leaves the fork hook unset;
 # `every_lifecycle_point_reaches_its_hook_after_the_install` must go red.

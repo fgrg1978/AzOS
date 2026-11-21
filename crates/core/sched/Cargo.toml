@@ -94,7 +94,7 @@ timer-rank-canary = []
 eevdf-noclamp-canary = []
 eevdf-nowake-canary = []
 # `eevdf_core.rs`: the mean's anchor never moves while the set is not empty, so
-# its sum outgrows `i64` (host `the_mean_survives_a_set_that_never_empties`).
+# its sum outgrows `i64` (host `mean_survives_a_full_queue`).
 eevdf-norebase-canary = []
 # Gate canaries, never in a real build (`topo::core_levels`, host suite
 # sched-policy-tests `topo`): classes never split on a gap; a class's capacity

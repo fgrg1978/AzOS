@@ -618,6 +618,14 @@ pub fn drain_endpoint(i: usize, code: i32, server: u32) {
     });
 }
 
+/// After a live swap's rebind, `ENDPOINTS` released: answer the calls it found
+/// no donation for ([`ep_queue::complete_refused`]) `Deadlock`, waking each
+/// caller. `server` is the successor, in whose table a refused call's
+/// capabilities wait for the caller to take back.
+pub fn complete_refused_endpoint(i: usize, server: u32) {
+    ep_queue::complete_refused(i, server, complete_one);
+}
+
 /// One call a dead warrant holder strands, completed `PeerDied`, or one
 /// the v1 accept refused, completed `MsgForm`: the caller is woken and
 /// the donation (lent to the endpoint's server, alive) goes back. Nothing
