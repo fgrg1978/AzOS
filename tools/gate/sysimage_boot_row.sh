@@ -14,10 +14,13 @@
 #           lines equal (two processes, the same physical frames). No client is
 #           refused, no program faults, and the boot reaches the user shell.
 # tampered: one byte of SYSIMG.ELF's text is flipped on a copy of the volume.
-#           The boot must refuse the file by its digest and refuse a client by
-#           name (`it names a system image and this kernel maps none`). A kernel
-#           built with `sysimage-boot-unverified-canary` keeps the file and fails
-#           this judgement.
+#           The boot must refuse the file by its digest, leave a decision record
+#           of it (`refusal recorded (BootChain stage 7, receipt N)`), refuse a
+#           client by name (`it names a system image and this kernel maps none`),
+#           and still start the component manager, which is always static. A
+#           kernel built with `sysimage-boot-unverified-canary` keeps the file,
+#           one booted with `SYSIMG_APPEND=canary=sysimage-unrecorded` records
+#           nothing: both fail.
 #
 # Exit status 0 = the judgement holds. SYSIMG_WAIT_S bounds the boot (default
 # 120 s); the log is kept in $SYSIMG_LOG_DIR (default: a fresh directory under
@@ -56,6 +59,7 @@ case "$isa" in
 esac
 
 log="$logdir/$isa-$mode.log"
+[ -n "${SYSIMG_APPEND:-}" ] && args+=(-append "$SYSIMG_APPEND")
 "$qemu" "${args[@]}" </dev/null >"$log" 2>&1 &
 pid=$!
 wait_s="${SYSIMG_WAIT_S:-120}"
@@ -90,6 +94,8 @@ else
     grep -aq '\[SYSIMG\] REFUSED: SYSIMG.ELF is not the image this build sealed' "$log" || say "the tampered image was not refused by its digest"
     grep -aq '\[SYSIMG\] client window' "$log" && say "a client mapped the tampered image"
     grep -aq 'names a system image and this kernel maps none' "$log" || say "no client was refused by name"
+    grep -aqE 'refusal recorded \(BootChain stage [0-9]+, receipt [1-9]' "$log" || say "the refusal left no decision record"
+    grep -aq '\[compmgr\] AzOS component manager' "$log" || say "the component manager did not start"
 fi
 [ "$fail" = 0 ] || echo "  log: $log"
 exit "$fail"

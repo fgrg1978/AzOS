@@ -737,6 +737,9 @@ pub(crate) const NAMES: &[&str] = &[
     // entry/aarch64/boot_hooks.rs: the raw counter is taken for the clock, as if
     // CNTFRQ_EL0 were TIMER_FREQ (ktest `clock_timeout_holds_against_counter`).
     "clock-scale-skip",
+    // boot/sysimage.rs: a refused SYSIMG.ELF leaves no decision record (gate
+    // row `sysimage: unrecorded refusal canary`).
+    "sysimage-unrecorded",
 ];
 const _: () = assert!(NAMES.len() <= azos_limits::CANARY_RUNTIME_MAX as usize);
 
