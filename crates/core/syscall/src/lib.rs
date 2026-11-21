@@ -128,6 +128,8 @@ pub mod families;
 pub mod trace_ctl;
 /// ABI v2 of the call (633..=637).
 pub mod ipc_v2;
+/// The call side of lazy start: the wake and the bounded wait (Kconfig `LAZY_START`).
+pub mod lazy_call;
 /// The deadline a v2 call carries, checked before it is queued.
 pub mod ipc_deadline;
 /// The kernel's own calls to an endpoint a task serves (Phase 4 elasticity).

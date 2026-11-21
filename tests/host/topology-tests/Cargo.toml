@@ -27,6 +27,10 @@ partition-claims-isolation-canary = ["azos_topology/partition-claims-isolation-c
 partition-refuse-skipped-canary = ["azos_topology/partition-refuse-skipped-canary"]
 # Host canary (tests/host/topology-tests): `receives_dir` never reaches the row.
 receives-dir-skipped-canary = ["azos_topology/receives-dir-skipped-canary"]
+# Host canaries (`lazy_rows`).
+lazy-unchecked-canary = ["azos_topology/lazy-unchecked-canary"]
+lazy-once-only-canary = ["azos_topology/lazy-once-only-canary"]
+lazy-nodeadline-canary = ["azos_topology/lazy-nodeadline-canary"]
 # Host canary: every row with scratch shares /tmp (`scratch_is_private_per_row`).
 shared-scratch-canary = ["azos_topology/shared-scratch-canary"]
 # Host canary: the rows that read /fat hold the root directory (`narrowed_rows_hold_their_dir`).

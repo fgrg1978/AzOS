@@ -899,6 +899,7 @@ Options and choices: 993. Defconfigs: 27.
 | `IPC_LABELS` | IPC: provenance labels, and the effect gate's meet over them | n | n | y | y | y | y | y | y | y | y | y | y | y | y | y | n | y | y | y | y | y | y | y | y | y | y | y |
 | `IPC_PORT_NOTICES` | Endpoint no-senders and source-gone notices on event ports | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
 | `IPC_RESOLVE_CACHE` | IPC: per-task cache of the last endpoint a fast call resolved | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
+| `LAZY_START` | Lazy start: a row with start = "lazy" is started by its first call | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n | n |
 | `SYSCALL_LEAN_ENTRY` | Native syscalls save only what the native ABI preserves | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y | y |
 
 ## config/kernel/Kconfig.livepatch

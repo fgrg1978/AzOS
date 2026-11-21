@@ -108,6 +108,9 @@ fn xfers(d: &MsgDesc, now_ns: u64, sender_tid: u32, xs: &mut [CapXfer; V2_CAPS])
             return Err(einval());
         }
         let rights = (c.rights != 0).then(|| CapPerms::from_bits_truncate(c.rights as u8));
+        if dup {
+            crate::lazy_call::note_lend(sender_tid, c.handle);
+        }
         *x = CapXfer { rights, expiry_ns: c.expiry_ns, ..CapXfer::new(CapHandle(c.handle), dup) };
     }
     if n > 0 {
@@ -224,6 +227,13 @@ const ADMISSION: i64 = Status::Admission.to_syscall_ret();
 /// the call is withdrawn unless an answer published first), and must not hold a
 /// spinlock while it does (`crate::kcall::call` checks that before it gets here).
 pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
+    call_v2_after(ep_raw, d, out, false)
+}
+
+/// [`call_v2`]; `waited`: the call already waited for the server of a lazy
+/// row's endpoint, so its clock, checks and chain are read again from the
+/// top and it does not wait a second time.
+fn call_v2_after(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc, waited: bool) -> i64 {
     let (caller_idx, caller_tid) = azos_sched::current_task_slot().unwrap_or((usize::MAX, 0));
     // A deadline already past (or a clock this kernel does not serve), or a
     // capability entry born expired, is refused before anything moves or is
@@ -237,7 +247,16 @@ pub(crate) fn call_v2(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
     if let Err(e) = crate::ipc_deadline::check(d, now, caller_tid) {
         return e;
     }
-    let Some(dest) = crate::dispatch::resolve_endpoint_dest(caller_idx, caller_tid, ep_raw) else { return REFUSED };
+    let dest = match crate::dispatch::resolve_endpoint_dest(caller_idx, caller_tid, ep_raw) {
+        Some(d) => d,
+        // Unserved: for the endpoint of a lazy row the wake, bounded by the
+        // call's deadline (`lazy_call`); for any other, the refusal.
+        None if waited => return REFUSED,
+        None => match crate::lazy_call::await_server(caller_idx, caller_tid, ep_raw, d.deadline) {
+            Ok(()) => return call_v2_after(ep_raw, d, out, true),
+            Err(e) => return e,
+        },
+    };
     // A proxy endpoint is a service on another node: a real-time caller is
     // refused before anything is queued (`ipc_deadline::check_proxy`).
     if let Err(e) = crate::ipc_deadline::check_proxy(

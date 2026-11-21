@@ -15786,6 +15786,49 @@ host_job subdir_host_canary_row "fs: minted tree never freed canary" y minted-tr
 host_job subdir_host_canary_row "fs: minted tree kept at exit canary" y minted-exit-kept-canary exit_frees_minted_trees
 host_job subdir_host_canary_row "fs: stale covering mask canary" y stale-mask-canary stale_mask_is_rechecked
 host_job subdir_host_canary_row "fs: directory lent to any row canary" y lend-without-row-optin-canary lent_only_to_declaring_row
+# Lazy start (Kconfig LAZY_START): a row that says start = "lazy" is read, refused and woken as the option says.
+# On, a best-effort row that serves an endpoint is lazy, and a deadline row, a once-only
+# interface, no endpoint, the manager or a kernel host is refused; a call to its endpoint wakes
+# it only with a deadline. Off, the word is refused at parse. The tree's rows (a lazy row is
+# dormant after load, starts on the first call, is dormant again after a clean end) do not
+# depend on the option: the kernel plan never says lazy without it.
+lazy_host_cfg() { # lazy_host_cfg <file> <y|n>
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$1"
+    if [ "$2" = y ]; then echo 'CONFIG_LAZY_START=y' >>"$1"; else echo '# CONFIG_LAZY_START is not set' >>"$1"; fi
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) \
+        && if [ "$2" = y ]; then grep -qxF 'CONFIG_LAZY_START=y' "$1"; else grep -qxF '# CONFIG_LAZY_START is not set' "$1"; fi
+}
+lazy_host_row() { # <label> <y|n> <test filter> [suite]
+    local label="$1" out cfg="$AZOS_OUT/build/lazy-host-row-$2.config" suite="${4:-topology-tests}"
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    lazy_host_cfg "$cfg" "$2" || { bad; echo "      $cfg lost LAZY_START=$2"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$suite-lazy-$2" \
+        host_cargo out "${REPO_ROOT}/tests/host/$suite" test --release -- "$3"
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+lazy_host_canary_row() { # <label> <y|n> <feature> <test fn> [suite]
+    local cfg="$AZOS_OUT/build/lazy-host-$2-$3.config"
+    ci_tier_skips "$1" && return 0
+    lazy_host_cfg "$cfg" "$2" || { printf "  %-26s" "${1}..."; bad; echo "      $cfg lost LAZY_START=$2"; return; }
+    KCONFIG_CONFIG="$cfg" host_canary_row "$1" "${5:-topology-tests}" "$3" "$4"
+}
+host_job lazy_host_row "lazy start: topology rows, option on" y lazy_
+host_job lazy_host_row "lazy start: topology rows, option off" n lazy_
+host_job lazy_host_row "lazy start: wake and wait, option on" y lazy_wake ipc-tests
+host_job lazy_host_row "lazy start: wake and wait, option off" n lazy_wake ipc-tests
+host_job lazy_host_canary_row "lazy start: claim keeps period canary" y lazy-claim-keeps-posted-canary first_call_posts_one_wake ipc-tests
+host_job lazy_host_canary_row "lazy start: unchecked row canary, on" y lazy-unchecked-canary lazy_refusals_when_on
+host_job lazy_host_canary_row "lazy start: unchecked row canary, off" n lazy-unchecked-canary lazy_refused_when_off
+host_job lazy_host_canary_row "lazy start: once-only list canary" y lazy-once-only-canary lazy_once_only_table
+host_job lazy_host_canary_row "lazy start: no-deadline wake canary" y lazy-nodeadline-canary lazy_call_needs_a_deadline
+host_job host_canary_row "lazy start: call does not wake canary" compmgr-tests compmgr-lazy-nowake-canary lazy_starts_on_first_call
+host_job host_canary_row "lazy start: clean end is final canary" compmgr-tests compmgr-lazy-final-canary clean_end_goes_dormant
+host_job host_canary_row "lazy start: started at load canary" compmgr-tests compmgr-lazy-eager-canary lazy_starts_on_first_call
+host_job lazy_host_canary_row "lazy start: class checked late canary" y lazy-unchecked-canary lazy_class_checked_in_admission
 host_job subdir_host_canary_row "fs: root reaches another scratch canary" y scratch-reach-canary root_misses_other_scratch
 host_job host_canary_row "topology: receives_dir skipped canary" topology-tests receives-dir-skipped-canary receives_dir_is_per_row
 host_job host_canary_row "topology: scratch shared canary" topology-tests shared-scratch-canary scratch_is_private_per_row

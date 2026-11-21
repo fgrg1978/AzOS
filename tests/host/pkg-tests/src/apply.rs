@@ -728,6 +728,7 @@ fn plan(t: &Topology<'static>, first_package_row: usize) -> Vec<tree::Row<'stati
             needs: b"-",
             dir: if i >= first_package_row { b"/pkg/APPS" } else { b"" },
             args: b"",
+            lazy: r.lazy,
         })
         .collect()
 }
