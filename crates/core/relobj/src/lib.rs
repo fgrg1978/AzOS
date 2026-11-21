@@ -53,6 +53,9 @@ mod x86_64;
 
 pub use window::{Placement, Window, WindowError};
 
+/// The level of this crate's public surface (tools/lint/api/relobj.tsv).
+pub const API_LEVEL: u16 = 1;
+
 // ── ELF constants (System V gABI, and the three psABIs) ─────────────────────
 
 const ET_REL: u16 = 1;
