@@ -37,6 +37,8 @@ mod compact;
 mod owned;
 #[cfg(test)]
 mod compat;
+#[cfg(test)]
+mod view;
 
 #[cfg(test)]
 mod tests {

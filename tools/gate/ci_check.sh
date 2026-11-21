@@ -14231,6 +14231,9 @@ host_job host_canary_row "ipc: delegate to an exiting thread canary" ipc-fast-te
 host_job host_canary_row "port: doorbell canary" ipc-tests port-doorbell-canary a_doorbell_reaches_the_ports_bound_to_its_word
 host_job host_canary_row "port: doorbell leak canary" ipc-tests port-bell-leak-canary a_freed_doorbell_leaves_the_filter_with_nothing_to_look_up
 host_job host_canary_row "port: shared doorbells canary" ipc-tests port-bells-shared-canary a_full_port_does_not_take_another_tasks_doorbell
+host_job host_canary_row "port: one lock per port canary" ipc-tests port-global-lock-canary ports_share_no_lock
+host_job host_canary_row "port: slot alignment canary" ipc-tests port-slot-unaligned-canary slots_own_their_cache_lines
+host_job host_canary_row "port: scan hints canary" ipc-tests port-hints-stale-canary scan_hints_name_the_port
 host_job host_canary_row "port: doorbell offset canary" syscall-tests doorbell-wrap-canary a_doorbell_offset_outside_its_region_is_refused
 host_job host_canary_row "port: calls binder canary" syscall-tests calls-any-binder-canary only_the_server_binds_an_endpoints_calls
 # A gpio badge stamped without its controller: the spelling test and the
@@ -16613,6 +16616,13 @@ host_job zpool_host_canary_row "swap: pinned skip once canary" swap-skip-every-p
     a_skipped_pinned_object_is_recorded_once_per_storm
 host_job host_canary_row "swap: kernel ring refused canary" syscall-tests swappable-ring-allowed-canary \
     a_swappable_object_is_refused_as_a_kernel_ring_and_recorded
+# The word form, the tick scale and the record the view is handed (decisions-tests view.rs).
+host_job host_canary_row "decisions: word form canary" decisions-tests prov-words-swap-canary \
+    words_are_the_byte_form
+host_job host_canary_row "decisions: tick scale canary" decisions-tests ticks-ns-truncate-canary \
+    ticks_scale_exactly
+host_job host_canary_row "decisions: view record canary" decisions-tests ring,view-record-no-clock-canary \
+    the_view_gets_lookups_words
 host_job host_canary_row "decisions: memory kill canary" decisions-tests mem-kill-unrecorded-canary \
     a_memory_kill_is_a_record_of_its_victim
 # The durable receipt keeps every number whole (the first two saturated to 32 bits
@@ -17609,6 +17619,8 @@ host_job host_canary_row "wake: ring exclusion canary (host)" sched-wake-tests w
 # `wake-public-tid-canary` (`inspect_metrics.rs`): the public region's wake row carries
 # the TID of the task woken, so a reader of the region without the admin right sees
 # another Domain's task: the inspect-tests row must fail.
+host_job host_canary_row "inspect: bytes from words canary" inspect-tests bytes-words-len-canary \
+    bytes_from_words_read_back
 host_job host_canary_row "wake: public TID canary (host)" inspect-tests wake-public-tid-canary \
     a_public_reader_never_sees_a_task_id
 
@@ -22107,6 +22119,11 @@ CPU 5 lacks hwcap bits"
     # every `chaos_*` test but the parser's reports `not ok` (one boot: the
     # inert registry would also hide `chaos-leak`, which rides above).
     KTEST_CHAOS_INERT="chaos_disk_io_error_recorded chaos_frame_alloc_no_leak chaos_heap_alloc_refused chaos_ipc_send_refused chaos_spurious_irq_tolerated chaos_timer_wake_late_is_not_a_storm chaos_timer_wake_late_not_lost"
+    # `canary=decision-view-stale` overwrites the admin region's row of a decision after the
+    # record (`decision_view_row_is_the_record_lookup_answers`): alone in its boot, because
+    # `decision-skip` leaves the test nothing to compare and it skips.
+    par "ktest decision view canary (rv)" ktest_row "ktest decision view canary (rv)" rv "" "decision_view_row_is_the_record_lookup_answers" "canary=decision-view-stale"
+    par "ktest decision view canary (arm)" ktest_row "ktest decision view canary (arm)" arm "" "decision_view_row_is_the_record_lookup_answers" "canary=decision-view-stale"
     par "ktest chaos-inert canary (rv)" ktest_row "ktest chaos-inert canary (rv)" rv "" "$KTEST_CHAOS_INERT" "canary=chaos-inert"
     par "ktest chaos-inert canary (arm)" ktest_row "ktest chaos-inert canary (arm)" arm "" "$KTEST_CHAOS_INERT" "canary=chaos-inert"
     # `console_rt_lines_only_append` (an RT task's kernel lines

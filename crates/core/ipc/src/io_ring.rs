@@ -418,7 +418,7 @@ impl IoRingState {
 /// Global array of io_ring instances.
 ///
 /// Protected by a single `SpinLock` covering the whole table, the same shape
-/// as `port.rs`'s `PORTS`, `memobj.rs`'s
+/// as `memobj.rs`'s
 /// `MEMOBJS` and `irq_bind.rs`'s `IRQ_BINDINGS`.
 ///
 /// **WHY (W3-F3):** this was the one table in the crate still declared

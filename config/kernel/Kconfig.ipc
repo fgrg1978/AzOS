@@ -344,8 +344,8 @@ config DOMAIN_DEATH_NOTICE
       posts nothing.
 
       Cost: one atomic load on the exit of a Domain's last member when nothing
-      is bound; with a binding, one scan of the port table (MAX_PORTS x
-      MAX_PORT_SOURCES slots) under its lock.
+      is bound; with a binding, one read of the hints of each of the MAX_PORTS
+      ports and one lock hold per port that has a source.
 
 config LAZY_START
     bool "Lazy start: a row with start = \"lazy\" is started by its first call"
