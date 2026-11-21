@@ -357,6 +357,7 @@ fn quiet() {
 
 #[test]
 fn wait_graph_stage1() {
+    let _armed = azos_sync_tests::watchdog::arm();
     G.register_sched(&S);
     canary_cap_depth(0);
     lazy();
@@ -482,6 +483,7 @@ fn wait_graph_stage1() {
 /// release gives it back; an equal or lighter waiter lends nothing.
 #[test]
 fn fair_weight_is_inherited() {
+    let _armed = azos_sync_tests::watchdog::arm();
     static S2: Rec = Rec::new();
     static G2: Graph<N> = Graph::new();
     static O2: [PiWaiters; 2] = [const { PiWaiters::new(EdgeKind::Mutex) }; 2];

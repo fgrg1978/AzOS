@@ -126,6 +126,7 @@ fn abba(a: &'static Mutex<u32>, b: &'static Mutex<u32>, t1: u32, t2: u32,
 
 #[test]
 fn kernel_mutex_abba_returns_deadlock_and_lock_panics() {
+    let _armed = azos_sync_tests::watchdog::arm();
     register_sched(&S);
     set_probes(&PROBES);
     wq_set_callbacks(block, wake, tid);

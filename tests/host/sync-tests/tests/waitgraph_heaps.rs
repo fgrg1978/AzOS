@@ -31,6 +31,7 @@ fn spine(nodes: &[Node], root: u32) -> usize {
 /// walks, at most `log2(n + 1)` long.
 #[test]
 fn heap_matches_a_sorted_model_and_keeps_its_spine_logarithmic() {
+    let _armed = azos_sync_tests::watchdog::arm();
     const N: usize = 4096;
     let mut rng = Xorshift(0x9e37_79b9_7f4a_7c15);
     let mut key = vec![0u64; N];
@@ -92,6 +93,7 @@ static O: [PiWaiters; N] = [const { PiWaiters::new(EdgeKind::Mutex) }; N];
 /// owner inherits is the most urgent of all it owns, however it got there.
 #[test]
 fn an_owner_inherits_the_most_urgent_of_everything_it_owns() {
+    let _armed = azos_sync_tests::watchdog::arm();
     G.register_sched(&S);
     let mut rng = Xorshift(0x2545_f491_4f6c_dd1d);
     // Tasks below 32 own and never wait, the rest wait and never own: no chains.
