@@ -414,9 +414,14 @@ board has MPAM. So on every QEMU row a partitioned row is not isolated and
 says so. `X86_RDT` needs an Intel Xeon or Atom with L3 CAT or an AMD Zen with
 L3 allocation; `A64_MPAM` an Armv8.4+ core with MPAM and firmware that leaves
 it to EL1; `RV_CBQRI` an SoC with Ssqosid and a CBQRI controller (none
-known). QEMU TCG does not advertise `X86_IBPB` or `X86_L1D_FLUSH`. QEMU
-`-cpu max` executes `A64_SPECRES`'s instructions, so the aarch64 ktest row
-sees the branch flush run; the invalidation itself needs a real core. Every
+known). The controllers are found in the device tree only: an ACPI
+system's MPAM table and RQSC table are not read, so there MPAM and CBQRI
+read as "no controller". x86_64 partitions the L3 only: a part with L2 CAT
+alone reads as "no controller". QEMU TCG refuses `X86_IBPB` and `X86_L1D_FLUSH` (`-cpu max,+ibpb,+flush-l1d,enforce`:
+"TCG doesn't support requested feature"). QEMU `-cpu max` reports and
+executes `A64_SPECRES`'s instructions, so the aarch64 ktest row runs the
+branch flush (`a64_specres_branch_flush_runs`, `tp_switch_runs_cpu_flushes`:
+mechanism 2 recorded); the invalidation itself needs a real core. Every
 such path is a row of `tools/lint/hw_rows_pending.tsv`, which
 `tools/lint/hw_rows_pending.py` checks, with its host-model tests.
 
