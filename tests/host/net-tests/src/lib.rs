@@ -6577,10 +6577,14 @@ mod dns_resolver {
     /// The NTP client port `udp::dispatch` intercepts; no query may use it.
     const NTP_CLIENT_PORT: u16 = 1123;
 
+    /// The TTL the far end puts on the address it answers with.
+    static ANSWER_TTL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
+
     fn begin() -> std::sync::MutexGuard<'static, ()> {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         inbound::reset();
         raw::reset();
+        ANSWER_TTL.store(60, std::sync::atomic::Ordering::Relaxed);
         azos_drv_irqchip::clint::set_test_time(200_000);
         arp::insert(SERVER_IP, SERVER_MAC);
         arp::insert(ATTACKER_IP, SERVER_MAC);
@@ -6630,7 +6634,7 @@ mod dns_resolver {
         d.extend_from_slice(&[0xC0, 0x0C]);
         d.extend_from_slice(&1u16.to_be_bytes());   // TYPE A
         d.extend_from_slice(&1u16.to_be_bytes());   // CLASS IN
-        d.extend_from_slice(&60u32.to_be_bytes());  // TTL
+        d.extend_from_slice(&ANSWER_TTL.load(std::sync::atomic::Ordering::Relaxed).to_be_bytes());
         d.extend_from_slice(&4u16.to_be_bytes());   // RDLENGTH
         d.extend_from_slice(&answer_ip);
 
@@ -6783,6 +6787,39 @@ mod dns_resolver {
             assert_eq!(dns::resolve_with_yield(&name, core::hint::spin_loop), None);
             assert!(sent_query().is_none(), "a name no server accepts is not asked");
         }
+    }
+
+    /// An answer is served from the cache for its TTL, and a TTL of 0 is not
+    /// cached at all: the second lookup asks again.
+    #[test]
+    fn answers_cached_for_ttl() {
+        let hz = azos_time::TIMER_FREQ;
+        let t0 = 5_000_000;
+        let _g = begin();
+        ANSWER_TTL.store(10, std::sync::atomic::Ordering::Relaxed);
+        plan(&[base_plan()]);
+        azos_drv_irqchip::clint::set_test_time(t0);
+        assert_eq!(dns::resolve_with_yield("ttl10.test", core::hint::spin_loop), Some([93, 184, 216, 34]));
+
+        raw::reset();
+        azos_drv_irqchip::clint::set_test_time(t0 + 5 * hz);
+        assert_eq!(dns::resolve_with_yield("ttl10.test", core::hint::spin_loop), Some([93, 184, 216, 34]), "inside its TTL");
+        assert!(sent_query().is_none(), "served from the cache");
+
+        azos_drv_irqchip::clint::set_test_time(t0 + 11 * hz);
+        assert_eq!(dns::resolve_with_yield("ttl10.test", core::hint::spin_loop), None, "nobody answers the new query");
+        assert!(sent_query().is_some(), "past its TTL the server is asked again");
+    }
+
+    #[test]
+    fn zero_ttl_not_cached() {
+        let _g = begin();
+        ANSWER_TTL.store(0, std::sync::atomic::Ordering::Relaxed);
+        plan(&[base_plan()]);
+        assert_eq!(dns::resolve_with_yield("ttl0.test", core::hint::spin_loop), Some([93, 184, 216, 34]));
+        raw::reset();
+        assert_eq!(dns::resolve_with_yield("ttl0.test", core::hint::spin_loop), None);
+        assert!(sent_query().is_some(), "TTL 0 means ask again");
     }
 
     /// **A forged datagram must not consume the query slot.**

@@ -474,6 +474,18 @@ config DNS_CACHE_SIZE
       characters, its address and its expiry), the same on riscv64 and
       aarch64: 1152 B at the default 4.
 
+config DNS_CACHE_MAX_TTL
+    int "Longest a DNS answer is cached (seconds)"
+    range 1 86400
+    default 300
+    help
+      crates/net/stack/src/dns.rs, cache_result: an answer is kept for the
+      TTL of its record, never longer than this, and not at all for TTL 0.
+      Lower it where names move quickly; raise it on a link where a lookup
+      is dear.
+
+      Cost: none in RAM. The same on every ISA.
+
 config UDP_MAX_SOCKETS
     int "UDP sockets (bound ports) the stack holds"
     range 4 64
