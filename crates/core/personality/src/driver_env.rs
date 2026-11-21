@@ -20,7 +20,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModuleFormat {
     /// A relocatable ELF64 object (`ET_REL`, a Linux `.ko`), relocated by
-    /// `azos_lx_loader` for the three ISAs.
+    /// `azos_lx_loader` (over `azos_relobj`) for the three ISAs.
     ElfRel,
 }
 

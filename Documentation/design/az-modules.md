@@ -175,7 +175,7 @@ into two slots: the running module's and its replacement's.
   held and served), every import (in the table, of the declared minor, its
   grant declared), the layout in the slot, the regions mapped read-write at
   exact addresses, the relocation against the host's kit addresses only
-  (`lx_loader::Module::load_native`: no ring-0 rewrite), every class export
+  (`azos_relobj::Module::load`: the plain loader, no ring-0 rewrite), every class export
   found, `DOMAIN_MODULE_MAP_X` on the text, the grants bound, the entry
   called. Any refusal before the entry leaves nothing mapped and nothing
   bound; an entry that refuses is unloaded the same way.

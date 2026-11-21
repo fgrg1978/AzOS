@@ -973,13 +973,13 @@ the NIC is a ring pair. It serves `VmCtl` on `endpoint.vmctl`, through which the
 ## lxsrv and lxrt
 
 Source: `userspace/services/lxsrv/src/main.rs`, `userspace/services/lxrt/src/main.rs`,
-`userspace/lib/linux_rt/src/lib.rs`, `crates/core/lx-loader`.
+`userspace/lib/linux_rt/src/lib.rs`, `crates/drivers/lx/loader`.
 
 `LXSRV.ELF` is the Linux driver server (Kconfig `FOREIGN_DRIVERS_LX` with `LX_SERVER_SKELETON`).
 It reads a module from the volume, checks its `.modinfo`, asks the kernel to verify the file's
 hash against the digest table built into the kernel image (`DOMAIN_MODULE_VERIFY`, which
 grants a one-shot token), lays the module out in anonymous regions and relocates it
-(`crates/core/lx-loader`), asks the kernel to flip the text region from read-write to
+(`crates/drivers/lx/loader`), asks the kernel to flip the text region from read-write to
 read-execute (`DOMAIN_MODULE_MAP_X`, never both), and calls its init. A forged token, a range
 larger than the verified module and a reused token are each refused. Its row holds `READ` on
 `entropy` and `ROOT_RO`, and no actuator.
