@@ -6822,6 +6822,37 @@ mod dns_resolver {
         assert!(sent_query().is_some(), "TTL 0 means ask again");
     }
 
+    /// A reply to a query from a NAT-translated port would match a LAN mapping
+    /// and be forwarded: no source port may fall in that range.
+    #[test]
+    fn source_ports_avoid_the_nat_range() {
+        let (lo, hi) = (azos_limits::NAT_PORT_MIN as u32, azos_limits::NAT_PORT_MAX as u32);
+        let mut prev = 0u32;
+        for off in 0..dns::DNS_SOURCE_PORT_SPAN {
+            let p = dns::source_port_at(off) as u32;
+            assert!(p >= 1024, "port {p} is below 1024");
+            assert!(!(lo..=hi).contains(&p), "port {p} is in the NAT range");
+            assert!(p > prev, "ports are distinct and in order");
+            prev = p;
+        }
+        assert_eq!(prev, 65535, "the whole of the rest of the range is reachable");
+    }
+
+    #[test]
+    fn queries_never_leave_from_nat_ports() {
+        let _g = begin();
+        let (lo, hi) = (azos_limits::NAT_PORT_MIN, azos_limits::NAT_PORT_MAX);
+        for i in 0..120 {
+            let name = format!("nat{i}.test");
+            assert_eq!(dns::resolve_with_yield(&name, core::hint::spin_loop), None);
+        }
+        let ports = query_source_ports();
+        assert_eq!(ports.len(), 120);
+        for p in ports {
+            assert!(!(lo as u16..=hi as u16).contains(&p), "port {p} is translated by NAT");
+        }
+    }
+
     /// **A forged datagram must not consume the query slot.**
     ///
     /// `handle_response` latches the FIRST datagram it accepts and

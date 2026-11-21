@@ -176,8 +176,32 @@ pub fn active_port() -> u16 {
 /// range "as large as possible and practicable". 53 is left out: it is the
 /// server port, and a query leaving from it looks like a server's answer.
 const DNS_SOURCE_PORT_MIN: u16 = 1024;
-/// How many ports `DNS_SOURCE_PORT_MIN..=65535` holds.
-const DNS_SOURCE_PORT_SPAN: u64 = 65536 - DNS_SOURCE_PORT_MIN as u64;
+/// The part of the NAT translated range (Kconfig `NAT_PORT_MIN..=NAT_PORT_MAX`)
+/// that lies in `DNS_SOURCE_PORT_MIN..`: a reply to a query from one of its
+/// ports would match a mapping and be forwarded to the LAN host.
+const NAT_HELD_FIRST: u32 = if azos_limits::NAT_PORT_MIN as u32 > DNS_SOURCE_PORT_MIN as u32 {
+    azos_limits::NAT_PORT_MIN as u32
+} else {
+    DNS_SOURCE_PORT_MIN as u32
+};
+const NAT_HELD: u32 = if azos_limits::NAT_PORT_MAX as u32 >= NAT_HELD_FIRST {
+    azos_limits::NAT_PORT_MAX as u32 - NAT_HELD_FIRST + 1
+} else {
+    0
+};
+/// How many ports `DNS_SOURCE_PORT_MIN..=65535` holds outside the NAT range.
+pub(crate) const DNS_SOURCE_PORT_SPAN: u64 = 65536 - DNS_SOURCE_PORT_MIN as u64 - NAT_HELD as u64;
+const _: () = assert!(
+    DNS_SOURCE_PORT_SPAN >= 1024,
+    "NAT_PORT_MIN..NAT_PORT_MAX leaves the resolver fewer than 1024 source ports"
+);
+
+/// The `off`th source port, counting from `DNS_SOURCE_PORT_MIN` and skipping
+/// the NAT range.
+pub(crate) fn source_port_at(off: u64) -> u16 {
+    let port = DNS_SOURCE_PORT_MIN as u32 + off as u32;
+    (if NAT_HELD > 0 && port >= NAT_HELD_FIRST { port + NAT_HELD } else { port }) as u16
+}
 /// mDNS (RFC 6762). A query never leaves from this port.
 const MDNS_PORT: u16 = 5353;
 /// Draws before `new_source_port` gives up. At most `UDP_MAX_SOCKETS` + 2 of
@@ -202,7 +226,7 @@ fn new_tx_id() -> u16 {
 
 /// Pick the source port for one query (RFC 5452 §9.2).
 ///
-/// A fresh port per query from `1024..=65535`, never 5353 (mDNS), never the
+/// A fresh port per query from `1024..=65535` outside the NAT range, never 5353 (mDNS), never the
 /// NTP client port that `udp::dispatch` intercepts, and never a port a socket
 /// is bound to. `None` only if every draw hit one of those.
 ///
@@ -215,9 +239,9 @@ fn new_tx_id() -> u16 {
 fn new_source_port() -> Option<u16> {
     for _ in 0..DNS_SOURCE_PORT_DRAWS {
         // Multiply-shift onto the span rather than `%`, which would favour
-        // the low ports. `< DNS_SOURCE_PORT_SPAN`, so the sum stays <= 65535.
+        // the low ports.
         let off = (runtime_entropy() as u64 * DNS_SOURCE_PORT_SPAN) >> 32;
-        let port = DNS_SOURCE_PORT_MIN + off as u16;
+        let port = source_port_at(off);
         if port != MDNS_PORT && port != udp::NTP_CLIENT_PORT && !udp::port_bound(port) {
             return Some(port);
         }
