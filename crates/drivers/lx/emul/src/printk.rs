@@ -1,23 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! `printk`: level parsing, console filtering and a record ring.
+//! `printk`: level prefix, a fixed record ring, and console filtering.
 //!
-//! In L0 the text arrives already formatted (Linux's `vsnprintf` comes with
-//! the L1 C side); this module handles what happens after formatting:
-//!
-//! * the level prefix: `KERN_SOH` (0x01) followed by `'0'..='7'`, `'c'` for
-//!   `KERN_CONT` or `'d'` for the default level; a message without one gets
-//!   the default message level 4;
-//! * a fixed ring of records that drops the oldest when full and counts
-//!   what it dropped, so a log flood is visible after the fact;
-//! * the console: lines with level below the console loglevel (default 7)
-//!   go to a pluggable sink, tagged `"[LX] "` so the AzOS console shows
-//!   which output came from the Linux layer.
-//!
-//! `KERN_CONT` appends to the previous record while that record has not yet
-//! ended with a newline, as on Linux; on the console the fragment is written
-//! untagged so the line reads as one.
+//! A prefix is `KERN_SOH` (0x01) plus `'0'..='7'`, `'c'` (`KERN_CONT`) or
+//! `'d'` (default). No prefix means level 4. The ring drops the oldest and
+//! counts the drop. Lines below the console loglevel (default 7) go to the
+//! sink, tagged `"[LX] "`. `KERN_CONT` appends until the record ends in a
+//! newline; that fragment is written to the console untagged.
 
 /// Start-of-header byte of a level prefix.
 pub const KERN_SOH: u8 = 0x01;
@@ -63,8 +53,7 @@ pub struct Prefix {
     pub len: usize,
 }
 
-/// Parse the run of `KERN_SOH` headers at the start of `msg`. The first
-/// level wins; an unknown header byte ends the prefix and stays in the text.
+/// Parse the run of `KERN_SOH` headers at the start of `msg`. The first level wins; an unknown header byte ends the prefix and stays in the text.
 pub fn parse_prefix(msg: &[u8]) -> Prefix {
     let mut p = Prefix { level: None, cont: false, len: 0 };
     while msg.len() >= p.len + 2 && msg[p.len] == KERN_SOH {
@@ -103,8 +92,7 @@ impl Record {
         self.level
     }
 
-    /// Sequence number (gap-free across drops, so a reader can see how many
-    /// it missed).
+    /// Sequence number, gap-free across drops.
     pub fn seq(&self) -> u64 {
         self.seq
     }
@@ -232,8 +220,7 @@ impl<const R: usize> Printk<R> {
         }
     }
 
-    /// `printk` of an already-formatted message. Returns the number of text
-    /// bytes stored (prefix excluded).
+    /// `printk` of an already-formatted message. Returns text bytes stored.
     pub fn printk(&mut self, msg: &[u8]) -> usize {
         let p = parse_prefix(msg);
         let body = &msg[p.len..];
@@ -287,8 +274,7 @@ impl<const R: usize> Printk<R> {
         if !new_line {
             sink(level, text);
         } else {
-            // One sink call per line, so a console that writes atomically
-            // never interleaves the tag and the text.
+            // One sink call per line, so an atomic console write cannot split the tag from the text.
             let mut buf = [0u8; 1 + TAG.len() + LINE_MAX];
             let mut n = 0;
             if self.console_open {
@@ -334,9 +320,7 @@ impl<const R: usize> Printk<R> {
     pub fn pr_info(&mut self, text: &[u8]) -> usize {
         self.emit(6, text)
     }
-    /// `pr_debug`: recorded, filtered from the console at the default
-    /// loglevel (Linux compiles it out unless `DEBUG`; keeping the record
-    /// costs nothing and helps post-mortems).
+    /// `pr_debug`. Recorded, and filtered at the default loglevel (Linux compiles it out unless `DEBUG`).
     pub fn pr_debug(&mut self, text: &[u8]) -> usize {
         self.emit(7, text)
     }
@@ -427,7 +411,6 @@ mod tests {
         assert_eq!(r.text(), b"probing ok done\n");
         assert_eq!(r.level(), 6, "a continuation keeps the level of its record");
         assert_eq!(console_text(), b"[LX] probing ok done\n");
-        // The record is closed now: a continuation starts a new one.
         p.pr_cont(b"orphan\n");
         assert_eq!(p.len(), 2);
         assert_eq!(p.last().unwrap().level(), MESSAGE_LOGLEVEL_DEFAULT);

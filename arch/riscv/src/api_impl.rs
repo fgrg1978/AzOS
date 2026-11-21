@@ -112,6 +112,24 @@ impl Cpu for Riscv64 {
     fn set_qos_tag(&self, partition: u16) -> bool {
         crate::ext::ssqosid::set_tag(partition)
     }
+
+    fn qos_controller(&self) -> azos_arch_api::qos::Controller {
+        crate::ext::qos::controller()
+    }
+
+    fn qos_dt_controllers(&self) -> Option<azos_arch_api::qos::DtSpec> {
+        crate::ext::qos::dt_spec()
+    }
+
+    fn qos_apply_plan(&self) {
+        if azos_arch_api::isa::riscv64::CBQRI.allowed() {
+            crate::ext::qos::apply_plan(&crate::ext::qos::CONTROLLERS, &azos_arch_api::qos::PLAN);
+        }
+    }
+
+    fn time_protect_caps(&self) -> u8 {
+        crate::ext::qos::caps()
+    }
 }
 
 impl Interrupts for Riscv64 {

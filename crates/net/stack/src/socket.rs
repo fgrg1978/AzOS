@@ -84,12 +84,9 @@ enum SockKind {
     Packet,
 }
 
-/// Owner stamp for sockets created from **kernel** context: the boot-time
-/// companion link, the OTA listener, TFTP, and the shell's echo server. No real
-/// TID can equal this (`NEXT_TID` is a wrapping counter that skips 0 and
-/// would need to reach `u32::MAX` — and even then the value is only ever
-/// *compared*, never used to reach a slot), so a kernel socket is
-/// unreachable from userspace by construction rather than by a conditional.
+/// Owner stamp for sockets created from kernel context (companion, OTA, TFTP,
+/// the shell echo server). No live TID equals `u32::MAX` (`NEXT_TID` skips 0
+/// and the value is only compared), so userspace cannot name a kernel socket.
 pub const SOCK_OWNER_KERNEL: u32 = u32::MAX;
 
 /// Owner stamp of a slot nobody owns (free, or created before an owner could
@@ -103,11 +100,8 @@ const SOCK_OWNER_NONE: u32 = 0;
 struct Socket {
     kind:   SockKind,
     slot:   i32,   // tcp conn index or udp socket index
-    /// The TCP connection, with its generation: every TCP operation goes
-    /// through this, never through `slot`. A slot freed under the socket (a
-    /// peer's RST) and re-issued to another owner is then out of this fd's
-    /// reach -- `close` on the old fd used to close the new owner's
-    /// connection.
+    /// TCP connection plus generation. Operations use this, never `slot`: a
+    /// slot freed by RST and reissued is then out of this fd's reach.
     tcp:    Option<tcp::TcpHandle>,
     local:  SockAddr,
     remote: SockAddr,
@@ -116,27 +110,13 @@ struct Socket {
     /// Created over IPv6: a stream socket that listens for, accepts and
     /// connects over IPv6 only. `local.port` holds its bound port.
     v6:     bool,
-    /// TID that owns this socket (its creator, or the receiver of a moved
-    /// handle, [`socket_move_owner`]), or [`SOCK_OWNER_KERNEL`].
+    /// Creator's TID, the receiver of [`socket_move_owner`], or
+    /// [`SOCK_OWNER_KERNEL`].
     ///
-    /// **WHY this field exists and what reads it:** `SOCKS` is one flat
-    /// 16-entry array and the fd *is* the index into it, chosen by
-    /// userspace. Every entry point below used to validate only
-    /// `fd < MAX_SOCKETS`, so any task could walk fd 0..15 and read another
-    /// task's inbound TCP stream, inject bytes into its outbound stream, or
-    /// tear down its connection — the OTA channel and the companion link
-    /// included. Sixteen guesses covered the whole table.
-    ///
-    /// The stamp is taken at **create/accept** time and moved with a
-    /// capability move, not read from the scheduler at use time: kernel-side
-    /// poll paths and worker threads run with `user_pt == 0`, where a "who is
-    /// running now" check silently enforces nothing.
-    ///
-    /// The check itself lives in `crates/core/syscall` (`socket_access_ok` in
-    /// `handlers.rs`), which is where the TID comes from — `crates/net/stack` is
-    /// scheduler-agnostic by design and must not depend on `crates/core/sched`.
-    /// Read it through [`socket_owner`]. **A field with no check is worse
-    /// than no field: it reads as protection while enforcing nothing.**
+    /// Taken at create/accept, not from the scheduler at use: poll and workers
+    /// run with `user_pt == 0`, where "who is running" enforces nothing. The
+    /// check is `socket_access_ok` in `crates/core/syscall` (this crate does
+    /// not depend on the scheduler). Read it through [`socket_owner`].
     owner:  u32,
     /// IPv4 groups this socket joined, [`NO_GROUP`] in the unused entries.
     ///
@@ -193,18 +173,11 @@ pub const MAX_MCAST_PER_SOCKET: usize = 4;
 
 /// Most multicast groups one task may hold across all of its sockets.
 ///
-/// Security audit unit 6, finding F4: `igmp::MAX_GROUPS` (8) is machine-wide,
-/// and [`MAX_MCAST_PER_SOCKET`] only bounds one socket. A task holding
-/// [`MAX_SOCKETS_PER_TASK`] sockets could join up to `MAX_SOCKETS_PER_TASK *
-/// MAX_MCAST_PER_SOCKET` groups — enough on its own to fill the whole table —
-/// and every other task's join then fails with [`McastError::TableFull`]
-/// until that task gives groups back.
-///
-/// Half the table, the same rule [`MAX_SOCKETS_PER_TASK`] and
-/// `MAX_HANDLES_PER_TASK` apply to their own machine-wide pools: it closes
-/// the denial without giving any one task the whole resource, at the cost two
-/// tasks at the limit can still fill the table between them (4 + 4 = 8) — the
-/// same trade-off those quotas accept.
+/// `igmp::MAX_GROUPS` is machine-wide and [`MAX_MCAST_PER_SOCKET`] bounds one
+/// socket, so a task with several sockets could fill the table and every
+/// other join would fail with [`McastError::TableFull`]. Half the table, the
+/// same quota [`MAX_SOCKETS_PER_TASK`] uses: two tasks at the limit can still
+/// fill it between them.
 pub const MAX_MCAST_GROUPS_PER_TASK: usize = igmp::MAX_GROUPS / 2;
 
 /// An unused membership entry. `0.0.0.0` is not multicast, so it never
@@ -228,29 +201,15 @@ impl SocketTable {
     }
 }
 
-/// Most sockets ONE ring-3 task may hold at once.
+/// Most sockets one ring-3 task may hold.
 ///
-/// `MAX_SOCKETS` is 16 for the entire machine, not per task, and until this
-/// existed a single userspace program opening sockets in a loop could take all
-/// of them. The denial is silent and lands on whoever asks next: the companion
-/// link's `socket()` returns -1 to a task that did nothing wrong. On a robot
-/// whose e-stop arrives over TCP, "another program used up the sockets" is a
-/// safety failure with a resource-accounting cause.
-///
-/// Half the table. Deliberately not a per-task namespace -- that would be
-/// a much wider change -- but a quota closes the denial without
-/// foreclosing it, and it is the one part of that change that is urgent
-/// rather than merely right.
-///
-/// **Kernel-owned sockets are exempt.** They are created by the companion link,
-/// the OTA listener and the two-node probe, all in-kernel and all bounded by
-/// their own call sites; charging them against a per-task quota would mean
-/// the kernel competing with userspace for its own e-stop channel.
+/// `MAX_SOCKETS` is 16 for the machine. One program opening sockets in a loop
+/// would take all of them, and the next `socket()` — the companion link, the
+/// e-stop channel — fails. Half the table. Kernel-owned sockets are exempt:
+/// charging them would make the kernel compete with userspace for that channel.
 pub const MAX_SOCKETS_PER_TASK: usize = MAX_SOCKETS / 2;
 
 static SOCKS: SpinLock<SocketTable> = SpinLock::new(SocketTable::new());
-
-// ── The egress gate ─────────────────────────────────────────────────────────
 
 /// The seam to the effect gate (`azos_actuation::effect_gate`,
 /// `KIND_NET_EGRESS`), which this crate cannot depend on: asked when a socket
@@ -511,11 +470,9 @@ pub fn socket_create_owned(kind: SocketKind, owner: u32) -> i32 {
 
     let idx = t.alloc().ok_or(-1i32).unwrap_or_else(|_| usize::MAX);
     if idx == usize::MAX { return -1; }
-    // Every field is re-initialised explicitly because slots are recycled.
-    // `owner` in particular MUST be written here: leaving the previous
-    // occupant's TID in place would invert the ownership check — the task
-    // that created the socket could not use it, and the task that used to
-    // own the slot could.
+    // Every field is written. A recycled slot that kept the previous owner's
+    // TID would invert the check: the new task could not use it, and the
+    // previous owner still could.
     t.sockets[idx].kind   = kind;
     t.sockets[idx].slot   = -1;
     t.sockets[idx].tcp    = None;
@@ -825,15 +782,8 @@ pub fn socket_connect(fd: i32, addr: &SockAddr, src_port: u16) -> i32 {
     let fd = fd as usize;
     let kind = { SOCKS.lock().sockets[fd].kind };
 
-    // **Connected UDP.** This used to be `if kind != SockKind::Tcp { return -1 }`
-    // and left UDP with no way at all to name a destination: `sendto` in this
-    // ABI **carries no address** (it dispatched to the same place as `send`),
-    // so a UDP socket could be created and bound but **not sent on**. It was
-    // receive-only.
-    //
-    // Connecting a UDP socket is long-standing BSD semantics — it fixes the
-    // remote peer and `send` starts working — and it **does not touch the
-    // ABI**: `connect` already took the address, it just refused it.
+    // UDP connect names the peer so `send` works. This ABI's `sendto` carries
+    // no address, so connect is the only way to name one.
     if kind == SockKind::Udp {
         if SOCKS.lock().sockets[fd].v6 { return -1; }
         if !egress_admitted_v4(fd, addr) { return EGRESS_REFUSED; }
@@ -887,11 +837,8 @@ fn ephemeral_port() -> u16 {
     tcp::EPHEMERAL_MIN + (NEXT.fetch_add(1, Ordering::Relaxed) % span) as u16
 }
 
-/// How long a blocking connect waits for the three-way handshake, in µs of
-/// counter time (`azos_time::now()`), before it answers -1.
-///
-/// It was 2,000,000 `yield_fn` calls: a count, whose duration depended on
-/// what else was runnable and on how much CPU the host gave the guest.
+/// How long a blocking connect waits for the handshake, in µs of
+/// `azos_time::now()`, before it answers -1. A yield count is not a duration.
 pub const CONNECT_HANDSHAKE_BUDGET_US: u64 = 10_000_000;
 
 /// Fail-safe cap on `yield_fn` calls in the handshake wait. Not the budget —
@@ -899,29 +846,13 @@ pub const CONNECT_HANDSHAKE_BUDGET_US: u64 = 10_000_000;
 /// turning the wait into a hang (same role as `tcp::SEND_ALL_UNTIL_SPIN_CAP`).
 pub const CONNECT_HANDSHAKE_SPIN_CAP: u32 = 5_000_000;
 
-/// Connect and **wait for the handshake to finish**, calling `yield_fn`
+/// Connect and wait until the connection is established, calling `yield_fn`
 /// between looks, for at most [`CONNECT_HANDSHAKE_BUDGET_US`]. The kernel's
 /// `NODE_CONNECT` passes a 1 ms sleep.
 ///
-/// `socket_connect` used to return 0 the moment `tcp::connect` had queued the
-/// SYN, leaving the connection in `SynSent`. Since `tcp::send_data` refuses
-/// anything that is not `Established`, an application doing the obvious
-/// thing —
-///
-/// ```text
-///     connect(...);          // -> 0, "Connected!"
-///     send(...);             // -> -1
-/// ```
-///
-/// — saw a successful connect followed by an immediate send failure, over and
-/// over. `userspace/services/companion_client` sat in exactly that loop, and the log it
-/// produced ("Connected!" then "Send failed") pointed at the transport rather
-/// than at connect's semantics.
-///
-/// POSIX is unambiguous here: a blocking `connect()` does not report success
-/// until the connection is established. `yield_fn` is injected so `crates/net/stack`
-/// stays scheduler-agnostic, the same pattern `connect_with_yield` and
-/// `send_all_with_yield` already use.
+/// `tcp::send_data` refuses anything that is not `Established`, so success
+/// here means a following `send` can proceed. `yield_fn` keeps this crate
+/// scheduler-agnostic.
 pub fn socket_connect_with_yield<F: FnMut()>(
     fd: i32,
     addr: &SockAddr,
@@ -934,19 +865,7 @@ pub fn socket_connect_with_yield<F: FnMut()>(
     let fd = fd as usize;
     let kind = { SOCKS.lock().sockets[fd].kind };
 
-    // **UDP waits for no handshake, but it still has to be able to connect.**
-    //
-    // This is the path the syscall uses (`sys_connect_syscall` calls here, not
-    // `socket_connect`), and it carried its own TCP-only gate. Fixing only
-    // `socket_connect` left ring 3 exactly as blocked as before: the harness
-    // exposed it with `rc=-4001`, i.e. `connect` returning -1 with `socket`
-    // and `bind` already working.
-    //
-    // This is "fix the class, not the instance" in its purest form: two
-    // sibling functions with the same guard, and only one of them touched.
-    // All four `!= SockKind::Tcp` gates in this file were reviewed; the other
-    // three — `socket_listen`, `socket_listen_bound`, `socket_accept_owned` —
-    // are **correct**: UDP has neither listen nor accept.
+    // The syscall path. UDP has no handshake to wait for.
     if kind == SockKind::Udp {
         // With no three-way handshake to complete, there is nothing to yield
         // for.
@@ -1059,7 +978,7 @@ fn await_handshake<F: FnMut()>(h: tcp::TcpHandle, deadline: u64, yield_fn: &mut 
     let start = azos_time::now();
     let end = handshake_end(start, deadline);
     let mut yields: u32 = 0;
-    // N7: the SYN-ACK (or the RST) wakes this task (see `crate::wait`).
+    // The SYN-ACK (or the RST) wakes this task (see `crate::wait`).
     let armed = crate::wait::TCP_WAITERS.arm();
     loop {
         match h.state() {
@@ -1233,10 +1152,7 @@ pub fn socket_send(fd: i32, data: &[u8]) -> i32 {
     }
     match kind {
         SockKind::Tcp => h.map_or(-1, |h| h.send_data(data)),
-        // **UDP already knew how to send.** `udp::sendto` exists and works;
-        // all that was missing was this layer routing to it. The destination
-        // comes from the peer fixed by `connect`, because the `sendto` ABI
-        // does not carry one.
+        // Destination is the peer `connect` fixed: this ABI's `sendto` carries none.
         SockKind::Udp if SOCKS.lock().sockets[fd as usize].v6 => {
             let (peer, local) = {
                 let t = SOCKS.lock();
@@ -1252,11 +1168,7 @@ pub fn socket_send(fd: i32, data: &[u8]) -> i32 {
                 // rather than emit to 0.0.0.0:0, which goes out as garbage.
                 return -1;
             }
-            // **Return bytes sent, not 0.** `udp::sendto` answers 0 on
-            // success and that is not `send`'s contract, which its own doc
-            // states as "returns bytes sent" — and which the TCP arm honours.
-            // A caller checking `sent == len` would read a correct send as a
-            // failure; the boot smoke caught it on the first try.
+            // `udp::sendto` returns 0 on success; `send` returns bytes sent.
             match udp::sendto(slot, &remote.addr, remote.port, data) {
                 r if r < 0 => r,
                 _ => data.len() as i32,
@@ -1267,17 +1179,8 @@ pub fn socket_send(fd: i32, data: &[u8]) -> i32 {
     }
 }
 
-/// Receive data from a socket (non-blocking).
-/// Send to an explicit address. Unconnected UDP.
-///
-/// **The machinery was already there**: `udp::sendto` has taken `dst_ip` and
-/// `dst_port` all along. What was missing was a route from the ABI down to it,
-/// because `NODE_SENDTO` dispatched to the same place as `NODE_SEND` and lost
-/// the address on the way.
-///
-/// TCP has no per-message destination — the connection fixes it — so the
-/// address is ignored there and it behaves as `send`, which is what POSIX
-/// does.
+/// Send to an explicit address. Unconnected UDP. TCP ignores the address:
+/// the connection fixes it, as POSIX does.
 pub fn socket_sendto(fd: i32, data: &[u8], dst: &SockAddr) -> i32 {
     if fd < 0 || fd as usize >= MAX_SOCKETS { return -1; }
     let fd = azos_limits::nospec::array_index_nospec(fd as usize, MAX_SOCKETS) as i32;
@@ -1386,13 +1289,9 @@ pub fn socket_recv(fd: i32, buf: &mut [u8]) -> i32 {
     };
     if slot < 0 { return -1; }
     match kind {
-        // `recv` returns -1 for a closing connection with nothing left to
-        // read, deciding under the lock it reads the ring with. This arm used
-        // to read the state again after that call returned 0: a pass on
-        // another hart that delivered the last segments and the FIN in
-        // between made it report "closed" with those bytes still unread
-        // (seen on the OTA stress, N8: "Connection lost (56916/65536 bytes
-        // received)" after the guest had ACKed the FIN).
+        // `recv` decides "closed" under the lock it reads the ring with.
+        // Reading the state again after a 0 races a FIN on another hart and
+        // reports closed while those bytes are still unread.
         SockKind::Tcp => {
             let Some(h) = h else { return -1 };
             h.recv(buf)
@@ -1551,24 +1450,14 @@ pub fn socket_mcast_leave(fd: i32, group: &[u8; 4]) -> Result<(), McastError> {
     Ok(())
 }
 
-// ── Packet sockets: raw link-layer frames ───────────────────────────────────────
-//
 // A packet socket sees whole Ethernet frames of one interface (or all), by
-// EtherType, and sends whole frames out of the interface that owns the frame's
-// source MAC. It is the transport for protocols that live below IP and that
-// this stack does not implement itself: gPTP (EtherType 0x88F7), LLDP, a
-// bridge's spanning tree. It is a tap, not a filter: the stack still handles
-// the frame as it always did (an ARP packet a socket asked for is still
-// answered).
-//
-// **Receive is a bounded ring per socket**, filled by the receive pass
-// ([`packet_rx`]) and drained by `recv`: no syscall per frame beyond the
-// reader's own, nothing allocated, and a reader that stalls loses the newest
-// frames (counted), never the receive path's time. **Authority:** creating one
-// is the kernel's alone for now. A socket that can put any frame on the wire
-// can forge any peer at layer 2; ring 3 gets one only through a capability
-// the syscall layer checks, which does not exist yet, so `owner` other than
-// [`SOCK_OWNER_KERNEL`] is refused.
+// EtherType, and sends whole frames out of the interface that owns the source
+// MAC. Below-IP protocols this stack does not implement (gPTP 0x88F7, LLDP).
+// A tap, not a filter: the stack still handles the frame. The receive ring
+// ([`packet_rx`]) drops the newest frame when the reader stalls. Creating one
+// is kernel-only: a socket that can put any frame on the wire can forge any
+// layer-2 peer, and ring 3 has no capability for it yet, so any `owner` other
+// than [`SOCK_OWNER_KERNEL`] is refused.
 
 /// Packet sockets at once (Kconfig `NET_PACKET_SOCKETS`).
 pub const PACKET_SOCKETS: usize = azos_limits::NET_PACKET_SOCKETS;
@@ -1792,57 +1681,20 @@ pub fn socket_close(fd: i32) {
 
 /// Close every socket owned by `tid` — called from the task-exit hook.
 ///
-/// **WHY the exit hook must do this:** the owner stamp is what gates access,
-/// and `NEXT_TID` wraps, so a socket left behind by a dead task is inherited
-/// wholesale by the next task that draws the same TID — the gate would then
-/// hand a stranger a live TCP stream and report it as correctly owned. It
-/// also leaks the underlying `tcp`/`udp` slot for the life of the board,
-/// and there are only 16 of them.
+/// `NEXT_TID` wraps, so a socket left by a dead task would be inherited by
+/// the next task that draws the same TID, and the underlying slot (16 of
+/// them) would leak for the life of the board. [`SOCK_OWNER_KERNEL`] and
+/// [`SOCK_OWNER_NONE`] return immediately: companion, OTA and TFTP must not
+/// die because some other task exited, and `current_task_tid()` is 0 when
+/// there is no current task. A later path to `close_slot` needs the same
+/// ownership check.
 ///
-/// Kernel-owned sockets are never touched: the companion link, the OTA listener
-/// and TFTP all run with [`SOCK_OWNER_KERNEL`], and tearing one down
-/// mid-flight because some unrelated task exited would drop the channel the
-/// robot is being commanded over. `SOCK_OWNER_NONE` (0) is excluded for the
-/// same reason — `current_task_tid()` returns 0 for "no current task", so a
-/// hook firing with 0 must be a no-op rather than a table-wide sweep.
-///
-/// Idempotent and safe to call for a TID that owns nothing.
-///
-/// Re-verified (claims_check audit): the guard `if tid ==
-/// SOCK_OWNER_KERNEL || tid == SOCK_OWNER_NONE { return; }` at the top of
-/// this function's body means the per-fd match below (`s.owner == tid`)
-/// runs only for a `tid` that is provably neither sentinel, so a
-/// kernel-owned slot (`owner == SOCK_OWNER_KERNEL`) can never match and
-/// therefore can never be passed to `close_slot`. The separate userspace
-/// path — `SYS_SOCK_SHUTDOWN` → `sys_sock_close` → `socket_access_ok` in
-/// `crates/core/syscall/src/handlers.rs` (`socket_owner(fd) == Some(caller_tid)`)
-/// — is gated the same way: `socket_owner` reports `Some(SOCK_OWNER_KERNEL)`
-/// for a kernel slot, which cannot equal a real caller's TID. Both paths
-/// were re-checked, not just this one; if a third path to `close_slot` is
-/// ever added, it needs the same ownership check or this claim breaks.
-///
-/// **CONTEXT NOTE for whoever wires the task-exit hook.** This is not a pure
-/// bookkeeping sweep like `memobj_release_all`: for a socket in `Established`
-/// or `CloseWait`, `tcp::close` **transmits a FIN synchronously** through
-/// `send_segment` → the NIC driver. That is the correct behaviour (the peer
-/// must learn the connection is gone rather than time out), and it is the
-/// same work `socket_close` has always done from ordinary task context, but
-/// it does mean the exit path now touches the NIC. Specifically:
-///
-///  * It does **not** yield and does **not** block — a single frame is
-///    pushed into the TX ring, or silently dropped if ARP is unresolved.
-///  * A socket that joined multicast groups gives them back, and the LAST
-///    holder of a group transmits an IGMP Leave to `224.0.0.2` — one frame per
-///    group, sent the same way as the FIN.
-///  * No lock is held across the transmit: `close_slot` releases `SOCKS`
-///    before calling `tcp::close`, which in turn releases the `TCP` lock
-///    before calling `send_segment`.
-///  * `SOCKS` uses a plain `SpinLock::lock()`, not `lock_irqsave()`. That is
-///    sound only because `SOCKS` is unreachable from IRQ context — the RX
-///    path goes `ip::handle` → `tcp::handle_checked`, which touches `TCP`,
-///    never this table. Do not add an IRQ-context caller without converting
-///    the whole module to `lock_irqsave()` first; see `crates/core/ipc/port.rs`
-///    for the same-hart deadlock this would otherwise create.
+/// For `Established` or `CloseWait`, `tcp::close` transmits a FIN. It does
+/// not yield: one frame is pushed, or dropped if ARP is unresolved. The last
+/// holder of a multicast group also sends an IGMP Leave. No lock is held
+/// across the transmit. `SOCKS` is a plain `SpinLock`, sound only because the
+/// table is unreachable from IRQ (`ip::handle` touches `TCP`, never this
+/// table); an IRQ caller needs `lock_irqsave` first.
 pub fn socket_release_all(tid: u32) {
     if tid == SOCK_OWNER_KERNEL || tid == SOCK_OWNER_NONE { return; }
     for fd in 0..MAX_SOCKETS {

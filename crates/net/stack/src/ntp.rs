@@ -1,30 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SNTP client — Simple Network Time Protocol (RFC 4330, F05.2).
+//! SNTP client (RFC 4330): one UDP exchange, handed to `azos_syscall::clock`.
 //!
-//! Sends a unicast SNTP request to the configured NTP server and hands the
-//! measurement (the four timestamps of the exchange, [`Exchange`]) to the
-//! clock discipline, which slews the kernel's wall clock toward it (or steps
-//! it at boot, or over its threshold): `azos_syscall::clock`.
-//!
-//! # Design
-//!
-//! - Pure UDP, no TCP dependency.
-//! - Single-request / single-response (SNTP, not full NTP).
-//! - Keeps what the `Net` interface reports of the client (`status`): the
-//!   server, whether an exchange has succeeded, when, and how many have.
-//! - Retry on timeout with exponential backoff.
-//! - The server is the lease's option 42 (`set_leased_server`, `dhcp.rs`) while
-//!   the lease names one, else the address the kernel's NTP client task made
-//!   from the configured name (`set_ntp_server`,
-//!   `kernel/src/tasks/net_clients.rs`, Kconfig `NTP_SERVER`). Until one of
-//!   them has, there is no server and no exchange is sent.
+//! The server is the lease's option 42 while the lease names one, else the
+//! address from Kconfig `NTP_SERVER`. Until one of those is set, nothing is sent.
 
 use super::udp;
 use core::sync::atomic::{AtomicU32, Ordering};
 use azos_sync::SpinLock;
-
-// ── Constants ────────────────────────────────────────────────────────────────
 
 /// UDP port for NTP.
 const NTP_PORT: u16 = 123;
@@ -73,16 +56,22 @@ const NTP_ERA0_BIT: u32 = 0x8000_0000;
 /// LI=0 (no leap), VN=4 (NTPv4), Mode=3 (client): byte 0 = 0b00_100_011.
 const NTP_FLAGS_CLIENT: u8 = 0b00_100_011;
 
-/// Timeout for a single NTP response poll (2 seconds in CLINT ticks at 10 MHz).
-const NTP_TIMEOUT_TICKS: u64 = 20_000_000;
+/// Timeout for the first NTP response poll, in seconds.
+const NTP_TIMEOUT_SECS: u64 = 2;
 
 /// Maximum retry attempts before giving up.
 const NTP_MAX_RETRIES: u32 = 3;
 
 /// Backoff multiplier between retries (ticks added per retry).
-const NTP_RETRY_BACKOFF_TICKS: u64 = azos_time::TIMER_FREQ; // +1 second per retry
+const NTP_RETRY_BACKOFF_SECS: u64 = 1;
 
-// ── State ────────────────────────────────────────────────────────────────────
+/// Poll timeout of attempt `attempt` at a tick rate of `freq`.
+pub(crate) fn poll_timeout_ticks(freq: u64, attempt: u32) -> u64 {
+    if cfg!(feature = "ntp-fixed-timeout-canary") {
+        return 20_000_000 + attempt as u64 * NTP_RETRY_BACKOFF_SECS * freq;
+    }
+    (NTP_TIMEOUT_SECS + attempt as u64 * NTP_RETRY_BACKOFF_SECS) * freq
+}
 
 struct NtpState {
     /// The server the configuration names (`set_ntp_server`).
@@ -106,14 +95,10 @@ struct NtpState {
     /// True only while a request is outstanding.  A response arriving outside
     /// that window is not an answer to anything and is discarded.
     awaiting: bool,
-    /// The nonce we put in the request's transmit-timestamp field.
-    ///
-    /// SNTP's only anti-spoofing mechanism (RFC 4330 §5) is that the server
-    /// echoes this back in the originate field: a response that does not carry
-    /// it did not come from a host that saw our request.  The old code sent an
-    /// all-zero transmit timestamp, so the check was not merely skipped — it
-    /// was *impossible*, and any host on the path could set the robot's wall
-    /// clock to any value after 1970.
+    /// Nonce in the request's transmit timestamp. RFC 4330 §5: the server
+    /// echoes it as the originate timestamp, so a reply that lacks it did not
+    /// see this request. An all-zero transmit timestamp would make that check
+    /// impossible.
     tx_nonce: [u8; NTP_TS_LEN],
 }
 
@@ -229,8 +214,6 @@ fn ntp_ts(buf: &[u8; NTP_PKT_SIZE], at: usize) -> u64 {
     b.copy_from_slice(&buf[at..at + NTP_TS_LEN]);
     u64::from_be_bytes(b)
 }
-
-// ── Public API ────────────────────────────────────────────────────────────────
 
 /// Set the NTP server the configuration names: the kernel's NTP client task
 /// calls this with the address of Kconfig `NTP_SERVER`. A server the lease
@@ -365,7 +348,7 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
                       NTP_CLIENT_PORT, NTP_PORT, &pkt);
 
         // Poll for response with timeout
-        let timeout = NTP_TIMEOUT_TICKS + attempt as u64 * NTP_RETRY_BACKOFF_TICKS;
+        let timeout = poll_timeout_ticks(azos_time::TIMER_FREQ, attempt);
         let deadline = t1_ticks + timeout;
 
         loop {
@@ -385,7 +368,6 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
                     let mut n = NTP.lock();
                     n.awaiting = false;
                 }
-                // Extract transmit timestamp (NTP seconds, big-endian)
                 let buf = NTP.lock().response_buf;
                 let ntp_sec = u32::from_be_bytes([
                     buf[NTP_TRANSMIT_TS_OFFSET],
@@ -401,14 +383,9 @@ pub fn ntp_sync_with_yield(yield_fn: fn()) -> u32 {
                 // fraction is a real instant, the first second of era 1.
                 let zero = buf[NTP_TRANSMIT_TS_OFFSET..NTP_TRANSMIT_TS_OFFSET + NTP_TS_LEN]
                     == [0u8; NTP_TS_LEN];
-                // Plausibility floor, era 0 only. The comment here used to
-                // claim a post-2020 check while the code only rejected
-                // pre-1970, so the value could be set to any instant in the
-                // 20th century. Now the code does what it says: an era-0 time
-                // before `NTP_MIN_PLAUSIBLE_SEC` is a broken server or a stale
-                // replay, and the clock is left alone. Before the era rule
-                // this floor also refused every era-1 time, so from 2036 the
-                // clock would never have synced again.
+                // Era 0 only: a time before `NTP_MIN_PLAUSIBLE_SEC` is a broken
+                // server or a stale replay, and the clock is left alone. Era 1
+                // is exempt — the floor would refuse every time from 2036 on.
                 if zero || (!era1 && ntp_sec < NTP_MIN_PLAUSIBLE_SEC) {
                     break; // zero, implausible, or invalid
                 }

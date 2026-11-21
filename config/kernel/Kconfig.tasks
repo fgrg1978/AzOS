@@ -59,6 +59,18 @@ config SUP_RESTART_BURST
       that exits 0 is never restarted.  systemd's StartLimitBurst, with
       Restart=on-failure.
 
+config DRIVER_MAX_RESTARTS
+    int "Ring-3 driver table: auto-restart attempts before giving up"
+    range 1 16
+    default 3
+    help
+      The driver table (crates/core/sched/src/driver.rs) restarts a driver
+      that stopped answering at most this many times; the next failure
+      leaves it Down until an explicit restart. Independent of the
+      cold-restart supervisor above, which counts within an interval.
+
+      Cost: none.
+
 config SUP_RESTART_INTERVAL_S
     int "Supervised driver: restart-limit interval (seconds)"
     range 1 86400
@@ -364,6 +376,21 @@ choice
 
 endchoice
 
+config WDT_PASS_MS
+    int "System watchdog: pass period (ms)"
+    range 50 2000
+    default 500
+    help
+      sys-wdt wakes on a scheduler timer this often and runs its checks:
+      stack canaries, timer liveness, effect deadlines, hung-task and
+      stuck-CPU scans, the log flush and the OTA confirmation. A stalled
+      effect is driven to its safe state within its deadline plus one
+      pass, a frozen timer is declared after WDT_FROZEN_THRESHOLD passes,
+      and a hung task is reported up to one pass after its timeout.
+
+      Cost: one wake of an RT task per pass; a shorter pass costs more
+      wakes and tightens every bound above.
+
 config HUNG_TASK_TIMEOUT_MS
     int "Hung task: blocked with no switch for this long (ms)"
     depends on HUNG_DETECT
@@ -373,7 +400,7 @@ config HUNG_TASK_TIMEOUT_MS
     help
       How long a task may sit on a wait with an owner, with no context
       switch, before it is reported (once per hang). The scan runs every
-      sys-wdt pass, so the report comes up to one pass (500 ms) later.
+      sys-wdt pass, so the report comes up to one pass (WDT_PASS_MS) later.
       Development builds wait longer for the reason HUNG_ACTION gives. A
       robot or an industrial machine answers within seconds or is stopped.
       No cost: a compare in the sys-wdt pass.

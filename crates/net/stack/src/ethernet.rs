@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// Ethernet layer — port of net/eth.c
-///
-/// Parses and builds Ethernet II frames.
+/// Ethernet II headers: parse and build.
 
 pub const ETH_ALEN:    usize = 6;
 pub const ETH_TYPE_IP:   u16 = 0x0800;
@@ -66,9 +64,8 @@ pub const MAC_BROADCAST: [u8; 6] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
 ///
 /// Returns `true` if the frame was handed to the driver.
 pub fn send_ipv6(frame: &mut [u8], frame_len: usize, dst_ipv6: &[u8; 16]) -> bool {
-    // Destination MAC: multicast → 33:33:LL:LL:LL:LL; unicast → broadcast.
     let dst_mac = if dst_ipv6[0] == 0xFF {
-        // RFC 2464: map FF02::xxxx → 33:33:xx:xx:xx:xx
+        // RFC 2464: the low 32 bits of a multicast address, under 33:33.
         [0x33, 0x33, dst_ipv6[12], dst_ipv6[13], dst_ipv6[14], dst_ipv6[15]]
     } else {
         MAC_BROADCAST
@@ -85,7 +82,6 @@ pub fn send_ipv6_to_mac(frame: &mut [u8], frame_len: usize, dst_mac: &[u8; 6]) -
 
     let our_mac = super::net_get_mac();
 
-    // Fill Ethernet header (14 bytes).
     frame[0..6].copy_from_slice(dst_mac);
     frame[6..12].copy_from_slice(&our_mac);
     let et = ETH_TYPE_IPV6.to_be_bytes();

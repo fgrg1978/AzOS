@@ -1,24 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! Single-thread RCU.
+//! Single-thread RCU. The gap between loop items is a quiescent state.
 //!
-//! With one executor and run-to-completion items, every point *between*
-//! items is a quiescent state: no reader can be inside an
-//! `rcu_read_lock()` section there unless an item leaked one. A grace
-//! period is therefore "the loop reached the end of an item with read depth
-//! zero". The loop calls [`quiescent`] once per pass; callbacks queued before
-//! that point run there, in `call_rcu` order.
-//!
-//! What still needs checking is misuse that would hang or corrupt on Linux:
-//! an unbalanced `rcu_read_unlock`, `synchronize_rcu` inside a read section
-//! (a self-deadlock), and a read section left open across a loop pass.
-//! Each is reported and counted, never ignored.
+//! [`quiescent`] runs callbacks queued before the pass, in order, when the
+//! read depth is zero. An unbalanced unlock, `synchronize_rcu` inside a
+//! read section, or a section left open across a pass is counted.
 
 use core::fmt;
 
-/// RCU callback (`call_rcu`'s `func`) with the caller's data word in place
-/// of Linux's `struct rcu_head *`.
+/// RCU callback: `func(ctx, data)` in place of Linux's `struct rcu_head *`.
 pub type RcuFn<C> = fn(&mut C, usize);
 
 /// RCU misuse.
@@ -26,13 +17,11 @@ pub type RcuFn<C> = fn(&mut C, usize);
 pub enum RcuError {
     /// `rcu_read_unlock` without a matching lock.
     Unbalanced,
-    /// A grace period was requested while a read section is open: would
-    /// deadlock on Linux (`synchronize_rcu`) or means a section leaked
-    /// across a loop pass (`quiescent`).
+    /// Grace period requested inside a read section (`synchronize_rcu`, or a leak at [`quiescent`]).
     InReadSection,
     /// The callback queue is full.
     Full,
-    /// `rcu_barrier` gave up: callbacks keep queueing more callbacks.
+    /// `rcu_barrier` gave up: callbacks kept queueing callbacks.
     NotDrained,
 }
 
@@ -134,8 +123,7 @@ impl<C, const N: usize> Rcu<C, N> {
         self.stats
     }
 
-    /// Start a grace period: fails (and counts) inside a read section,
-    /// otherwise returns the mark that separates callbacks it covers.
+    /// Start a grace period. Fails (and counts) inside a read section; otherwise the mark separating the callbacks it covers.
     pub fn begin_grace_period(&mut self) -> Result<u64, RcuError> {
         if self.depth != 0 {
             self.stats.in_read_section += 1;
@@ -161,9 +149,7 @@ impl<C, const N: usize> Rcu<C, N> {
     }
 }
 
-/// Run one grace period: every callback queued before the call, in order.
-/// A callback that leaves a read section open ends the grace period early
-/// (the remaining callbacks are not safe to run) and is reported.
+/// One grace period. A callback that leaves a read section open stops the rest.
 fn grace_period<C, const N: usize>(
     ctx: &mut C,
     get: fn(&mut C) -> &mut Rcu<C, N>,
@@ -183,10 +169,8 @@ pub fn quiescent<C, const N: usize>(ctx: &mut C, get: fn(&mut C) -> &mut Rcu<C, 
     grace_period(ctx, get)
 }
 
-/// `synchronize_rcu`: inside a read section this is a self-deadlock on
-/// Linux and is refused; outside, every reader has already finished (one
-/// thread), so the grace period completes immediately and callbacks queued
-/// before the call run now.
+/// `synchronize_rcu`. Refused inside a read section (a self-deadlock on Linux).
+/// Outside it completes immediately: one thread, so every reader has already finished.
 pub fn synchronize_rcu<C, const N: usize>(
     ctx: &mut C,
     get: fn(&mut C) -> &mut Rcu<C, N>,
@@ -194,12 +178,8 @@ pub fn synchronize_rcu<C, const N: usize>(
     grace_period(ctx, get)
 }
 
-/// `rcu_barrier`: run grace periods until the queue is empty, including
-/// callbacks queued by callbacks. Linux only waits for callbacks queued
-/// before the barrier; draining to empty is stricter and is what module
-/// unload wants (no callback may outlive the module's text). Bounded to
-/// `N + 1` grace periods; a chain longer than that is reported as
-/// [`RcuError::NotDrained`].
+/// `rcu_barrier`: drain the queue, including callbacks queued by callbacks.
+/// Stricter than Linux (what module unload needs). At most `N + 1` periods, then [`RcuError::NotDrained`].
 pub fn rcu_barrier<C, const N: usize>(ctx: &mut C, get: fn(&mut C) -> &mut Rcu<C, N>) -> Result<usize, RcuError> {
     let mut ran = 0;
     for _ in 0..=N {

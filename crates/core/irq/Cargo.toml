@@ -15,6 +15,8 @@ azos_sync     = { workspace = true }
 azos_decision = { workspace = true }
 
 [features]
+# Gate canary (host suite `irq-tests`): a hotplug move overtaken by an unbind leaves the line owned. Never in a real build.
+irq-move-leaves-line-canary = []
 # Kconfig KTEST: `lines`' test line and storm canary.
 ktest = []
 # Host canaries (tests/host/irq-tests); never set in a kernel build.

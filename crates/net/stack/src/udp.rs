@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// UDP layer — port of net/udp.c
-///
-/// Simple UDP send/receive with Kconfig `UDP_MAX_SOCKETS` bound ports.
-/// Ring-buffer per socket (`UDP_RX_SLOTS` packets, one full-MTU datagram each).
+/// UDP send/receive: `UDP_MAX_SOCKETS` bound ports, one full-MTU ring each.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -21,15 +18,8 @@ const UDP_MAX_DGRAM: usize = ip::ETH_MTU - ip::IP_HDR_MIN;
 
 /// Largest payload a receive slot holds: a full-MTU datagram.
 ///
-/// Derived, not chosen. This used to be a bare 512, and it was the only
-/// place on the receive path that was not sized for a real datagram:
-/// `dhcp.rs` reserves `ETH_MTU`, and `tftp/src/client.rs` reserves its own
-/// 516-byte DATA-sized buffer (smaller than this slot, which still has to
-/// hold a full-MTU datagram for everything else). The 512-byte mismatch
-/// silently truncated every datagram above it and reported the short read
-/// as a complete one, which broke TFTP at its default 512-byte block size
-/// (4 bytes of TFTP header push the datagram to 516) and would corrupt
-/// option parsing on any DHCP reply carrying a long option list.
+/// A shorter cap silently truncates TFTP DATA (516 with its header) and long
+/// DHCP option lists, and the short copy looks like a complete datagram.
 const UDP_RX_PKT_MAX: usize = UDP_MAX_DGRAM - UDP_HDR_SIZE;
 
 #[repr(C, packed)]
@@ -42,36 +32,10 @@ struct UdpHdr {
 
 const UDP_HDR_SIZE: usize = core::mem::size_of::<UdpHdr>();
 
-// ── Receive-path drop counters ───────────────────────────────────────────────
-//
-// The rule every mature stack follows on the receive path is one rule, applied
-// at two different layers: never hand a caller a partial datagram while
-// claiming it is whole.
-//
-//   - At queue time (`push`) that means never truncating. A datagram that does
-//     not fit is dropped entire and counted. Linux does exactly this on
-//     `sk_rcvbuf` overflow — `UDP_MIB_RCVBUFERRORS`, surfaced by `netstat -su`
-//     as "receive buffer errors".
-//   - At delivery time (`pop`) POSIX does allow truncating to the caller's
-//     buffer and discarding the rest, but it signals it: `MSG_TRUNC` in
-//     `msg_flags`. We do not have that flag yet, so we count instead — see the
-//     note on `pop`.
-//
-// A silent loss the operator cannot see is the same defect either way. These
-// counters are the visibility half; the drop is the correctness half.
-
 /// Datagrams refused at queue time for exceeding a receive slot.
 static RX_OVERSIZE_DROPS: AtomicU32 = AtomicU32::new(0);
 
-/// Datagrams evicted at queue time because the socket's ring was full.
-///
-/// "Evicted" is load-bearing: this counts the OLDEST already-queued datagram
-/// being pushed out to make room, not the new arrival being refused. Owner
-/// decision (see the eviction site in `UdpRxBuf::push`): head-drop,
-/// not tail-drop. The count means the same thing either policy would give —
-/// exactly one datagram lost per full-ring event — so nothing here needed to
-/// change when the policy was settled; only which datagram is the one lost
-/// differs, and that is not observable from the counter alone.
+/// Oldest datagrams evicted because the ring was full (head-drop, not a refused arrival).
 static RX_RING_FULL_DROPS: AtomicU32 = AtomicU32::new(0);
 
 /// Deliveries where the caller's buffer was smaller than the datagram, so the
@@ -90,13 +54,10 @@ pub fn rx_drop_stats() -> (u32, u32, u32) {
     )
 }
 
-// ── Per-packet receive slot ──────────────────────────────────────────────────
-
 struct UdpRxPkt {
     data:     [u8; UDP_RX_PKT_MAX],
     len:      usize,
-    /// The sender: an IPv4 address in the first four bytes (the rest zero),
-    /// or an IPv6 one.
+    /// Sender: IPv4 in the first four bytes (rest zero), or a full IPv6 address.
     src_ip:   [u8; 16],
     src_port: u16,
 }
@@ -107,13 +68,8 @@ impl UdpRxPkt {
     }
 }
 
-// ── Ring buffer for received packets ─────────────────────────────────────────
-
-// Deliberately NOT `Copy`. A slot is a full MTU, so a ring is ~6 KiB and a
-// socket a little more; a secondary hart runs on a 16 KiB stack. Moving one by
-// value would be a third of that stack, so the absence of the derive is what
-// makes such a move a compile error instead of a stack overflow found on
-// hardware.
+// Not `Copy`: a ring is ~6 KiB and a secondary hart has a 16 KiB stack.
+// Missing the derive makes a by-value move a compile error.
 struct UdpRxBuf {
     pkts: [UdpRxPkt; UDP_RX_SLOTS],
     head: usize,   // next slot to read
@@ -131,13 +87,10 @@ impl UdpRxBuf {
         }
     }
 
-    /// Reset the ring without touching the payload storage.
+    /// Drop queued datagrams without zeroing the slots.
     ///
-    /// Zeroing the slots would memset ~6 KiB on every `bind`, and building a
-    /// fresh `UdpRxBuf` to assign over this one would put that much on the
-    /// stack. Neither buys anything: `pop` returns early while `count` is 0,
-    /// and it never reads past `len`, which only `push` writes. Stale bytes are
-    /// therefore unreachable, not merely unlikely to be read.
+    /// `pop` returns while `count` is 0 and never reads past `len`. Zeroing
+    /// ~6 KiB, or assigning a fresh ring, only burns stack and time.
     fn clear(&mut self) {
         self.head  = 0;
         self.tail  = 0;
@@ -153,35 +106,10 @@ impl UdpRxBuf {
             return;
         }
         if self.count >= UDP_RX_SLOTS {
-            // Head-drop. Decided (owner): evict the OLDEST
-            // datagram already queued to make room for the one that just
-            // arrived, not the other way around.
-            //
-            // This ring carries sensor telemetry. An IMU reading from 200 ms
-            // ago is worth nothing next to the one that just arrived on the
-            // wire, while a consumer that is momentarily behind must not be
-            // handed that stale reading as if it were current — the value is
-            // individually plausible, so nothing downstream, least of all a
-            // safety envelope built on top of it, can tell it is stale.
-            // Tail-drop (refuse the new arrival, keep what is already queued)
-            // is what Linux does, and it is the right choice for a
-            // general-purpose socket that might be carrying a command instead
-            // of a sample — there, losing the reply you are waiting for is
-            // worse than losing a stale one. This is not that socket.
-            //
-            // The trade-off accepted here, spelled out rather than left
-            // implicit: under sustained overflow the datagrams that survive
-            // are no longer a contiguous prefix of what arrived. They become
-            // a sliding window of the newest four, with a gap wherever an
-            // older one was evicted mid-stream. A consumer that assumes
-            // "if I see datagram N, I must also have seen N-1" no longer gets
-            // that guarantee once the ring has overflowed even once. Ordering
-            // *among* the survivors is still preserved (oldest of what
-            // remains is still popped first); what is given up is
-            // completeness, not order.
-            //
-            // Either policy loses exactly one datagram here, and a silent
-            // eviction would be worse than either — so it is still counted.
+            // Head-drop: this ring carries sensor samples, where a stale reading
+            // is worse than a gap. Tail-drop suits a command socket; this is
+            // not one. Survivors stay ordered but are the newest window, not a
+            // contiguous prefix — N no longer implies N-1 after an overflow.
             RX_RING_FULL_DROPS.fetch_add(1, Ordering::Relaxed);
             self.head = (self.head + 1) % UDP_RX_SLOTS;
             self.count -= 1;
@@ -201,15 +129,9 @@ impl UdpRxBuf {
             return if cfg!(feature = "udp-recv-zero-canary") { 0 } else { RECV_EMPTY };
         }
         let slot = &self.pkts[self.head];
-        // POSIX truncation: the caller asked for fewer bytes than arrived, so
-        // the tail goes. What POSIX also does and we cannot yet is report it —
-        // `recvmsg` raises `MSG_TRUNC` in `msg_flags`, and returns the real
-        // datagram length when the caller passes that flag in. Returning the
-        // full length from here instead of the copied length would silently
-        // break every caller that slices `&buf[..n]`, so the signal has to
-        // arrive as a flag, which means widening the syscall ABI in all three
-        // places it is declared. Until then the loss is at least visible in
-        // the counter rather than invisible entirely.
+        // Truncate to the caller's buffer. Returning the real length would break
+        // callers that slice `&buf[..n]`; POSIX would set MSG_TRUNC instead.
+        // Until that flag exists, the loss is counted.
         let n = slot.len.min(buf.len());
         if n < slot.len {
             RX_TRUNCATED_DELIVERIES.fetch_add(1, Ordering::Relaxed);
@@ -223,9 +145,7 @@ impl UdpRxBuf {
     }
 }
 
-// ── Socket state ─────────────────────────────────────────────────────────────
-
-/// Socket identity. Deliberately carries no payload — see `UdpTable`.
+/// Socket identity. The payload rings live beside these, not inside them.
 pub struct UdpSocket {
     pub local_port:  u16,
     pub remote_ip:   u32,
@@ -247,33 +167,16 @@ impl UdpSocket {
     }
 }
 
-// ── Global socket table ──────────────────────────────────────────────────────
-
-/// Identity and payload, side by side rather than interleaved.
+/// Identities and rings side by side, under one lock.
 ///
-/// The ring used to live inside `UdpSocket`, which made one socket ~5993 bytes
-/// and the table 47 KiB. `dispatch` reads two fields — `bound` and
-/// `local_port` — from each of the eight in turn to find the addressee of an
-/// arriving datagram, and with that stride the eight it touches sit on eight
-/// separate cache lines and eight separate 4 KiB pages. Every datagram paid
-/// that before it could be routed anywhere.
-///
-/// Split, the identities are contiguous and the whole scan is under two cache
-/// lines, prefetched together. The rings are untouched until a socket actually
-/// matches. Nothing about the behaviour changes; the const assertion below is
-/// what keeps it that way, since no test can tell two layouts apart.
-///
-/// **One lock, deliberately.** A separate static for the hot fields would be a
-/// second lock over one state machine: between reading the ports and taking
-/// the socket lock, an `unbind` could land and the datagram would be delivered
-/// to a closed — or worse, recycled and rebound — socket. Both arrays live
-/// under this one guard, and `socks` sits first so acquiring the lock is
-/// likely to pull the scan data in with it.
+/// `dispatch` scans `bound` and `local_port` on every datagram; contiguous
+/// identities fit in two cache lines and the rings stay cold until one matches.
+/// A second lock would let `unbind` recycle a socket between the scan and the
+/// delivery. `socks` is first so taking the lock pulls the scan data in with it.
 struct UdpTable {
     socks: [UdpSocket; UDP_MAX_SOCKETS],
     rx:    [UdpRxBuf;  UDP_MAX_SOCKETS],
-    /// The peer of a connected IPv6 socket, apart from `socks` for the size of
-    /// its identity.
+    /// Peer of a connected IPv6 socket, kept out of `socks` so the identity stays small.
     peer6: [[u8; 16]; UDP_MAX_SOCKETS],
 }
 
@@ -287,9 +190,8 @@ impl UdpTable {
     }
 }
 
-// The point of the split, enforced rather than described. A comment saying
-// "four identities to a cache line" rots the day somebody puts a fat field
-// back in `UdpSocket`; this does not compile that day.
+// A fat field in `UdpSocket` would push the dispatch scan off two cache lines,
+// and no test can tell the layouts apart.
 const _: () = assert!(
     core::mem::size_of::<UdpSocket>() <= 16,
     "a socket identity must stay 16 bytes: dispatch scans all \
@@ -297,8 +199,6 @@ const _: () = assert!(
      arriving datagram",
 );
 
-// `%` on a power of two is a mask; on anything else it is a division, and it
-// sits on the receive path in both `push` and `pop`.
 const _: () = assert!(
     UDP_RX_SLOTS.is_power_of_two(),
     "UDP_RX_SLOTS must be a power of two or the ring indexing costs a divide",
@@ -556,20 +456,14 @@ fn dispatch(src_ip: &[u8; 4], seg: &[u8]) {
     let src_port = u16::from_be_bytes(hdr.src_port);
     let payload  = &seg[UDP_HDR_SIZE..];
 
-    // F05 / F05.2: intercept DNS and NTP responses.
+    // DNS and NTP see the source endpoint, not just the payload. `dst_port`
+    // only names which local port was aimed at — public, and what an off-path
+    // forgery targets. The source, checked against the server the query went
+    // to, is what separates an answer from an injection.
     //
-    // Both handlers receive the source endpoint, not just the payload. Routing
-    // on `dst_port` alone tells you only which of OUR ports a datagram was
-    // aimed at — which is public knowledge and exactly what an off-path
-    // forgery targets. Only the source, checked against the server the query
-    // actually went to, distinguishes an answer from an injection, and neither
-    // handler can perform that check without these two arguments.
-    //
-    // DNS is matched on the outstanding query's own source port, drawn fresh
-    // per query (RFC 5452 §9.2), not on a fixed 5353. With no query
-    // outstanding `active_port` is 0, nothing matches, and a late reply falls
-    // through to the socket table like a datagram to any other port: dropped,
-    // since `dns::new_source_port` never picks a port a socket holds.
+    // DNS matches the outstanding query's source port (RFC 5452 §9.2), not a
+    // fixed 5353. With none outstanding `active_port` is 0 and a late reply
+    // falls through to the socket table.
     let dns_port = super::dns::active_port();
     if dns_port != 0 && dst_port == dns_port {
         super::dns::handle_response(src_ip, src_port, dst_port, payload);
@@ -600,22 +494,12 @@ fn dispatch(src_ip: &[u8; 4], seg: &[u8]) {
     }
 }
 
-/// Receive a UDP-over-IPv6 datagram.
+/// Receive a UDP-over-IPv6 datagram (`next_hdr == NEXTHDR_UDP`).
 ///
-/// Called from `ipv6::ipv6_rx` when `next_hdr == NEXTHDR_UDP`.
-/// Routes the payload to the bound IPv6 socket ([`bind6`]) of that port; an
-/// IPv4 socket is never handed one.
-///
-/// # Source address
-///
-/// A datagram is delivered only to a socket of [`bind6`], whose receive slot
-/// holds the full 128-bit sender. An IPv4 socket is never handed one: its
-/// peer checks and consumers compare four bytes, which an IPv6 sender
-/// controls. [`recvfrom6`] reports the sender.
+/// Delivered only to a [`bind6`] socket, whose slot holds the full sender.
+/// An IPv4 socket is never handed one: its consumers compare four bytes, which
+/// an IPv6 sender controls. [`recvfrom6`] reports the sender.
 pub fn udpv6_rx(src_ipv6: &[u8; 16], dst_ipv6: &[u8; 16], data: &[u8]) {
-    // Same rule as the IPv4 path: trim to the declared UDP length before any
-    // range is derived from it, and reject a length below the header size or
-    // beyond what IP actually delivered.
     let seg = match udp_segment(data) { Some(s) => s, None => return };
     let hdr = unsafe { &*(seg.as_ptr() as *const UdpHdr) };
 

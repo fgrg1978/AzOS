@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Where the node's static Noise key comes from: the kernel, as a DICE
-//! identity.
+//! The node's static Noise key, the kernel's DICE identity
+//! (`HKDF(device seed, measurement of this image)` via `LinkKey::node_key`).
 //!
-//! The key is `HKDF(device seed, measurement of this server's image)`
-//! (`azos_crypto::dice`), derived by the kernel for the Domain that asks and
-//! issued through `LinkKey::node_key` on the `linkkey` endpoint. The server
-//! reads no key from a file and derives nothing from a board secret: the seed
-//! never reaches ring 3, and an image other than the one the topology pinned
-//! the node's `noise_pk` for gets a key whose public half no peer accepts.
-//! This module owns the part that is not the call: refusing an answer that is
-//! no key, handing the key out once and wiping every copy it made.
-//! The call itself is the caller's (the crate has no libsys), as the clock and
-//! the capability calls are.
+//! The seed never reaches ring 3. An image other than the one the topology
+//! pinned gets a key no peer accepts. This module refuses a non-key, hands the
+//! key out once and wipes every copy. The call itself is the caller's.
 
 use azos_crypto::ct::secure_zero;
 use azos_crypto::noise::DH_LEN;
@@ -22,8 +15,7 @@ use crate::chan;
 /// Why there is no identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyError {
-    /// The kernel refused (its outcome code): no seed on this board, an image
-    /// the loader did not measure, or no right on the endpoint.
+    /// The kernel refused (its outcome code): no seed, an unmeasured image, or no right on the endpoint.
     Refused(u32),
     /// The kernel answered, with all zeros: not a key.
     Zero,
@@ -35,9 +27,7 @@ pub struct NodeKey {
 }
 
 impl NodeKey {
-    /// The key from the kernel's four words (`LinkKey::node_key`), which
-    /// `fetch` returns; the words are wiped here. `Err` when the kernel gives
-    /// none or an all-zero one: there is no identity to run under.
+    /// The kernel's four words (`LinkKey::node_key`); they are wiped here. `Err` when the kernel gives none, or all zeros.
     pub fn acquire(fetch: impl FnOnce() -> Result<[u64; 4], u32>) -> Result<NodeKey, KeyError> {
         let mut w = fetch().map_err(KeyError::Refused)?;
         let mut sk = [0u8; DH_LEN];
@@ -56,8 +46,7 @@ impl NodeKey {
         chan::static_public_key(&self.sk)
     }
 
-    /// The secret half, for the engine's `Host::static_key`. The caller wipes
-    /// the copy it makes ([`chan::wipe`]).
+    /// The secret half, for `Host::static_key`. The caller wipes its copy ([`chan::wipe`]).
     pub fn secret(&self) -> [u8; DH_LEN] {
         self.sk
     }

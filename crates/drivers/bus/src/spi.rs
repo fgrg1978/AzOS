@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// SPI master: the `Spi` interface (`SpiPort`, below) over the board's
-/// controllers.
-///
-/// - Kconfig `SPI_PL022` / `SPI_DESIGNWARE`: the PL022 (`spi_pl022.rs`, the
-///   VisionFive 2's) and the DesignWare APB SSI (`spi_dw.rs`, the Raspberry
-///   Pi 5 RP1's) the hardware bus binds from the device tree, numbered in
-///   bind order (`board`). Both unverified on silicon.
-/// - A VisionFive 2, SpacemiT K1 or Raspberry Pi 5 build without them: no
-///   controller, every call fails (`none`). The K1's own SPI (`spacemit,k1-spi`) has no
-///   driver: no reference for its registers is in the tree.
-/// - Everywhere else: an in-memory simulation with two devices (`sim`).
+/// Devices one image tracks. PL022 and DesignWare SSI bind from the tree, in
+/// bind order, unverified on silicon. A VF2, K1 or Pi 5 without them has no
+/// controller (`spacemit,k1-spi` has no register reference). Other builds
+/// simulate two devices.
 pub const SPI_MAX_DEVICES: usize = 8;
 
 /// What the data calls (`spi_transfer`, `spi_write`, `spi_read`) return when a
@@ -59,24 +52,18 @@ impl SpiDevice {
     }
 }
 
-// ── QEMU: in-memory simulation ────────────────────────────────────────────────
-
 #[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "rpi5", feature = "spi-pl022", feature = "spi-dw")))]
 mod sim {
     use super::*;
     use azos_sync::SpinLock;
 
-    /// The simulated controller's clock ceiling, Hz: below the interface's
-    /// [`azos_devif::spi::SPEED_MAX_HZ`], as a real controller's is (it divides
-    /// its peripheral clock).
+    /// Clock ceiling, Hz: below [`azos_devif::spi::SPEED_MAX_HZ`], as a real divider is.
     pub const SIM_SPEED_CEILING_HZ: u32 = 25_000_000;
 
     /// A transfer reaches the devices this module serves.
     pub const SPI_CONTROLLER_DRIVEN: bool = true;
 
-    /// What the controller was last programmed with: the bus is shared, so
-    /// the last chip select to configure it decides how the next transfer
-    /// clocks.
+    /// Last setup programmed. The bus is shared, so the last chip select sets the next clock.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub struct Programmed {
         pub bus:  u8,
@@ -114,26 +101,25 @@ mod sim {
         let mut state = SPI.lock();
         if state.init { return; }
 
-        // Simulated SPI flash (W25Q32) at bus=0 cs=0
-        // JEDEC ID: 0xEF (Winbond), 0x40 (SPI flash), 0x16 (32Mbit)
+        // W25Q32 at bus 0 cs 0: JEDEC EF/40/16, status 0xFF.
         if state.count < SPI_MAX_DEVICES {
             let i = state.count;
             state.devices[i].bus  = 0;
             state.devices[i].cs   = 0;
-            state.devices[i].regs[0] = 0xEF; // Manufacturer ID
-            state.devices[i].regs[1] = 0x40; // Memory type
-            state.devices[i].regs[2] = 0x16; // Capacity (32Mbit)
-            state.devices[i].regs[3] = 0xFF; // Status register default
+            state.devices[i].regs[0] = 0xEF;
+            state.devices[i].regs[1] = 0x40;
+            state.devices[i].regs[2] = 0x16;
+            state.devices[i].regs[3] = 0xFF;
             state.count += 1;
         }
 
-        // Simulated SPI LIDAR placeholder at bus=0 cs=1
+        // LIDAR placeholder at bus 0 cs 1: id A0, firmware 01.
         if state.count < SPI_MAX_DEVICES {
             let i = state.count;
             state.devices[i].bus  = 0;
             state.devices[i].cs   = 1;
-            state.devices[i].regs[0] = 0xA0; // LIDAR device ID
-            state.devices[i].regs[1] = 0x01; // firmware version
+            state.devices[i].regs[0] = 0xA0;
+            state.devices[i].regs[1] = 0x01;
             state.count += 1;
         }
 
@@ -141,19 +127,14 @@ mod sim {
         azos_records::kprintln!("[SPI] Initialized (simulated, {} devices)", state.count);
     }
 
-    /// Full-duplex SPI transfer: write `tx` and simultaneously read into `rx`.
-    ///
-    /// Simulation: writes tx bytes to device register file starting at offset 0,
-    /// then copies from register file into rx.
+    /// Full duplex against the register file from offset 0. `0`, or `-1` when no device.
     pub fn spi_transfer(bus: u8, cs: u8, tx: &[u8], rx: &mut [u8], _wait_us: u32) -> i32 {
         let mut state = SPI.lock();
         match state.find(bus, cs) {
             Some(i) => {
-                // Write tx bytes into device registers
                 for (j, &b) in tx.iter().enumerate() {
                     if j < 256 { state.devices[i].regs[j] = b; }
                 }
-                // Read device registers into rx
                 for (j, b) in rx.iter_mut().enumerate() {
                     *b = state.devices[i].regs[j & 0xFF];
                 }
@@ -177,9 +158,7 @@ mod sim {
         }
     }
 
-    /// Read from a device register via SPI.
-    ///
-    /// Sends register address, then reads `buf.len()` bytes starting from that register.
+    /// `buf.len()` bytes from register `reg`. The length, or `-1`.
     pub fn spi_read(bus: u8, cs: u8, reg: u8, buf: &mut [u8], _wait_us: u32) -> i32 {
         let state = SPI.lock();
         match state.find(bus, cs) {
@@ -203,10 +182,7 @@ mod sim {
         None
     }
 
-    /// Program the controller for the port's mode, clock and chip-select
-    /// hold. The simulation has no wire to retime: it remembers the setup (what
-    /// `spi_info` and `spi_programmed` report) and refuses a clock above
-    /// [`SIM_SPEED_CEILING_HZ`], leaving the setup it had.
+    /// Remember mode, clock and hold. No wire: a clock above [`SIM_SPEED_CEILING_HZ`] is refused and the old setup stays.
     pub fn spi_apply(bus: u8, cs: u8, mode: u8, hz: u32, held: bool, _wait_us: u32) -> Result<(), Refusal> {
         if hz > SIM_SPEED_CEILING_HZ {
             return Err(Refusal::Other);
@@ -242,11 +218,7 @@ mod sim {
 #[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "rpi5", feature = "spi-pl022", feature = "spi-dw")))]
 pub use sim::*;
 
-// ── No controller: a board build without its master's driver ────────────────
-//
-// Every entry point answers failure, the way an I2C bus the tree has no node
-// for does (`i2c.rs`): the `Spi` interface reports `NO_RESOURCE`/`FAULT` and
-// the chips behind it are not started.
+// No controller: every call fails, as an I2C bus with no node does. The interface reports `NO_RESOURCE` or `FAULT`.
 
 #[cfg(all(any(feature = "starfive", feature = "spacemit", feature = "rpi5"), not(any(feature = "spi-pl022", feature = "spi-dw"))))]
 mod none {
@@ -271,18 +243,10 @@ mod none {
 #[cfg(all(any(feature = "starfive", feature = "spacemit", feature = "rpi5"), not(any(feature = "spi-pl022", feature = "spi-dw"))))]
 pub use none::*;
 
-// ── The controllers the hardware bus binds (PL022, DesignWare SSI) ──────────
-//
-// `kernel/src/boot/hwbus.rs` maps a node's window, reads its clock and chip
-// selects from the tree and attaches it: the first is bus 0. Each bus is its
-// controller behind the rules of `spi_ctl::Bus` (one held chip select owns the
-// bus; a native chip select frames one FIFO). With Kconfig `SPI_CLOCK_FLOOR` a
-// transfer is a session of steps, each under the controller's spinlock for at
-// most `SPI_MAX_HOLD_US` (the lock is free between steps), and a setup below
-// `SPI_MIN_SCLK_HZ` is refused; without it a transfer is one hold of the lock,
-// as long as the wire time `spi_ctl::wire_budget_us` bounds. With Kconfig
-// `SPI_BUS_WAIT` a caller that finds a bus owned waits for it, bounded, the
-// owner running at the waiter's priority (`spi_ctl::owned`).
+// The hardware bus attaches in order: the first node is bus 0. A native chip
+// select frames one FIFO. `SPI_CLOCK_FLOOR` splits a transfer into steps of at
+// most `SPI_MAX_HOLD_US` and refuses a clock below `SPI_MIN_SCLK_HZ`.
+// `SPI_BUS_WAIT` waits for an owned bus, the owner at the waiter's priority.
 
 #[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
 mod board {
@@ -306,8 +270,7 @@ mod board {
     );
 
     azos_common::ro_hook! {
-        /// The kernel's "this context may sleep" (registered at boot). Unset:
-        /// no caller may, and a bus another transfer owns answers BUSY.
+        /// Whether this context may sleep. Unset: nobody may, and an owned bus answers BUSY.
         static CAN_SLEEP: fn() -> bool;
     }
 
@@ -319,7 +282,7 @@ mod board {
     /// A bus's ownership, which a caller that finds it owned waits on.
     static OWNERS: [PiOwner; SPI_BUS_COUNT] = [const { PiOwner::new() }; SPI_BUS_COUNT];
 
-    /// `OWNERS[.0]` as [`BusOwner`], with the kernel's clock and its test for a context that may sleep.
+    /// `OWNERS[.0]` as [`BusOwner`].
     struct Gate(usize);
 
     static GATES: [Gate; SPI_BUS_COUNT] = [Gate(0), Gate(1), Gate(2), Gate(3)];
@@ -347,8 +310,7 @@ mod board {
         GATES.get(bus as usize).and_then(|g| gate_for(&POLICY, g))
     }
 
-    /// Wait for the wire with the controller's lock released: sleep when the
-    /// wait is at least a hold long and the context may, else poll.
+    /// Wait with the controller lock released: sleep when the wait is at least one hold and the context may, else poll.
     fn pause(wait_us: u64) {
         if wait_us >= POLICY.hold_us
             && azos_sync::wait_seam::block_until(azos_time::deadline_after_ns(wait_us * 1_000))
@@ -414,9 +376,7 @@ mod board {
             .iter()
             .position(|b| b.compare_exchange(0, base, Ordering::AcqRel, Ordering::Relaxed).is_ok())
             .ok_or(AttachError::Taken)?;
-        // SAFETY: `base` is the register window the hardware bus mapped for
-        // the bound node (the caller's contract), and both drivers access only
-        // offsets inside the block's register map, 32 bits wide and aligned.
+        // SAFETY: `base` is the register window the hardware bus mapped for this node.
         let w = unsafe { Window::new(base) };
         match put(w) {
             Ok(c) => {
@@ -440,8 +400,7 @@ mod board {
         })
     }
 
-    /// The DesignWare SSI at `base` (mapped) becomes the next bus; what its
-    /// probe found.
+    /// The DesignWare SSI at `base` becomes the next bus, and what its probe found.
     #[cfg(feature = "spi-dw")]
     pub fn spi_attach_dw(base: usize, cfg: &crate::spi_dw::Config) -> Result<(u8, crate::spi_dw::Found), AttachError> {
         let mut found = None;
@@ -471,12 +430,7 @@ mod board {
         }
     }
 
-    /// Full duplex on `cs`: `tx` out, `rx` (as long) in, one chip-select
-    /// assertion.
-    ///
-    /// A bus another transfer owns answers BUSY, or (Kconfig `SPI_BUS_WAIT`)
-    /// is waited for at most `wait_us` (the build's bound when longer):
-    /// `SPI_WAIT_TIMEOUT` past it.
+    /// Full duplex on `cs`, one chip-select assertion. An owned bus is `SPI_BUSY`, or `SPI_WAIT_TIMEOUT` after `wait_us` (`SPI_BUS_WAIT`).
     pub fn spi_transfer(bus: u8, cs: u8, tx: &[u8], rx: &mut [u8], wait_us: u32) -> i32 {
         if POLICY.hold_us == 0 {
             return code(on(bus, |c| with_bus!(c, b => b.transfer(cs, tx, rx))));
@@ -516,16 +470,12 @@ mod board {
         buf.len() as i32
     }
 
-    /// Whether `bus` is attached and has chip select `cs`. A SPI device
-    /// cannot be detected from the master: the chip's driver checks its own
-    /// identity.
+    /// `bus` is attached and has chip select `cs`. The master cannot see a device; the chip's driver checks identity.
     pub fn spi_detect(bus: u8, cs: u8) -> bool {
         on(bus, |c| with_bus!(c, b => crate::spi_ctl::Master::lines(&b.m).get(cs).is_some())).unwrap_or(false)
     }
 
-    /// The most bytes one transfer on `cs` frames: one FIFO on a native
-    /// chip select, `None` (no bound) on a GPIO one or a chip select that does
-    /// not exist.
+    /// Bytes one transfer on `cs` frames: one FIFO for a native select, `None` for GPIO or a missing select.
     pub fn spi_frame_max(bus: u8, cs: u8) -> Option<usize> {
         on(bus, |c| {
             with_bus!(c, b => match crate::spi_ctl::Master::lines(&b.m).get(cs) {
@@ -576,14 +526,8 @@ mod board {
 #[cfg(any(feature = "spi-pl022", feature = "spi-dw"))]
 pub use board::*;
 
-// ── The `Spi` interface (azos_devif::spi) ─────────────────────────────────────
-//
-// One value per chip select. The host (kernel or ring 3) checks the op class
-// the capability carries (`WRITE` for every op that clocks bytes, `EXEC` to
-// configure) before it calls in, and
-// resolves the badge with `SpiPort::from_badge`; this layer checks what the
-// device and the controller can do. The functions above are the only way to
-// the wire.
+// One value per chip select. The host checks the capability's op class
+// (`WRITE` to clock, `EXEC` to configure) and resolves [`SpiPort::from_badge`].
 
 use azos_devif::spi::{self, MAX_BYTES, MODES, SPEED_MAX_HZ, SPEED_MIN_HZ};
 use azos_devif::{outcome, Out};
@@ -614,9 +558,7 @@ static SETUPS: azos_sync::SpinLock<[Setup; SPI_MAX_DEVICES]> =
 pub struct SpiPort {
     pub bus: u8,
     pub cs:  u8,
-    /// The longest this port waits for a bus another transfer owns,
-    /// microseconds; the build's bound (`SPI_BUS_WAIT_US`) when that is
-    /// shorter, 0 never waits.
+    /// Longest wait for an owned bus, microseconds. The build's bound when shorter; 0 never waits.
     pub wait_us: u32,
 }
 
@@ -659,14 +601,8 @@ impl SpiPort {
             .or_else(|| table.iter().position(|s| !s.used))
     }
 
-    /// Run one bus operation for this chip select: its setup (mode, clock,
-    /// hold) is programmed first. The controller keeps a setup per chip
-    /// select, so no table lock is held while the operation runs: another
-    /// chip select cannot retime this one's transfer, and the bus is not held
-    /// off other tasks for the table's sake. `BUSY` while a transfer in
-    /// flight owns the bus and this port does not wait for it, `TIMEOUT` when
-    /// it waited and its bound passed; `FAULT` when the controller refuses a
-    /// setup it accepted before.
+    /// Program this select, then run `op`, with no table lock across the wire.
+    /// `BUSY` or `TIMEOUT` when another transfer owns the bus; `FAULT` when a setup the controller took is refused.
     fn on_bus<T>(&self, op: impl FnOnce() -> Result<T, u32>) -> Result<T, u32> {
         self.present()?;
         let s = self.setup_in(&SETUPS.lock());
@@ -679,10 +615,8 @@ impl SpiPort {
         op()
     }
 
-    /// Change this port's setup with `edit` and program the controller with
-    /// the result; the setup is kept only when the controller took it, and a
-    /// refused one leaves nothing behind. A rate below the floor is
-    /// `BAD_ARGUMENT`, a bus owned by a transfer `BUSY`.
+    /// Program `edit`'s result and keep it only if the controller took it.
+    /// Below the floor is `BAD_ARGUMENT`; an owned bus is `BUSY`.
     fn reconfigure(&self, edit: impl FnOnce(&mut Setup)) -> Out<()> {
         if let Err(c) = self.present() {
             return Out::err(c);

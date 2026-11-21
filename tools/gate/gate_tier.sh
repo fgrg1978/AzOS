@@ -30,6 +30,7 @@
 # the size budget still builds the one full release kernel, and the lints run. AZOS_SHARED_TARGET
 # (tools/gate/validate_env.sh) applies to those type-checks.
 # n0 and n1 queue for a host-wide build slot (tools/dev/buildq; BUILDQ=0 skips it).
+# Every host suite runs under tools/gate/step_timeout.py (limits: tools/gate/step_timeouts.tsv), so a hung test turns the step RED.
 # GATE_FAILFAST=1 stops at the first red step; the size budget runs right after the cells.
 # GATE_DRY=1 prints what would run and runs nothing.
 set -uo pipefail
@@ -454,6 +455,7 @@ fi
 # Every feature a host suite's #[path]-pulled files test is declared by that suite (tools/lint/host_cfg_features.py).
 [ "$lints" = 1 ] && { printf "  %-26s" "host cfg features..."; if out="$(python3 tools/lint/host_cfg_features.py --self-test 2>&1 && python3 tools/lint/host_cfg_features.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 # No `allow(dead_code)` in kernel/ or crates/core/ without a `// reason:` (tools/lint/dead_code_lint.py).
+[ "$lints" = 1 ] && { printf "  %-26s" "hardware rows pending..."; if out="$(python3 tools/lint/hw_rows_pending.py --self-test 2>&1 && python3 tools/lint/hw_rows_pending.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 [ "$lints" = 1 ] && { printf "  %-26s" "dead code lint..."; if out="$(python3 tools/lint/dead_code_lint.py --self-test 2>&1 && python3 tools/lint/dead_code_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 [ "$lints" = 1 ] && { printf "  %-26s" "neverallow presets..."; if out="$(python3 tools/lint/check_neverallow.py 2>&1 && python3 tools/lint/check_neverallow.py --canary 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | sed -n 1,5p | sed 's/^/      /'; fi; }
 # A kernel with no personality (Kconfig PERSONALITY_LINUX off) depends on no Linux crate
@@ -747,8 +749,8 @@ for s in $suites; do
     # compile: `cargo check --tests` (nothing runs); COMPILE_ONLY: the tests run, built in the validate profile.
     case "$tier:$compile_only" in
         compile:*) hcmd="cargo check --tests --profile validate" ;;
-        *:1) hcmd="cargo test --profile validate" ;;
-        *) hcmd="cargo test --release" ;;
+        *:1) hcmd="python3 $PWD/tools/gate/step_timeout.py --name host-$s -- cargo test --profile validate" ;;
+        *) hcmd="python3 $PWD/tools/gate/step_timeout.py --name host-$s -- cargo test --release" ;;
     esac
     if out="$(cd "$s" && env CARGO_TARGET_DIR="$htgt" ${kc:+KCONFIG_CONFIG=$kc} $hcmd 2>&1)" \
        && ! printf '%s\n' "$out" | qgrep -q 'test result: FAILED' \
@@ -756,7 +758,7 @@ for s in $suites; do
         echo ok
     else
         echo FAIL; fail=1
-        printf '%s\n' "$out" | grep -E '^(error|warning)|test result|panicked' | sed -n 1,5p | sed 's/^/      /'
+        printf '%s\n' "$out" | grep -E '^(error|warning)|test result|panicked|^GATE TIMEOUT' | sed -n 1,8p | sed 's/^/      /'
     fi
     failfast
 done

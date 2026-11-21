@@ -1,18 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Arm SMMUv3 (architecture spec IHI 0070; QEMU `-M virt,iommu=smmuv3`).
+//! Arm SMMUv3 (IHI 0070; QEMU `-M virt,iommu=smmuv3`).
 //!
-//! A linear stream table maps a StreamID (the PCI requester id) to a Stream
-//! Table Entry (STE, 64 bytes); a translating STE points at a Context
-//! Descriptor (CD, 64 bytes) holding the stage 1 translation table base and
-//! TCR. Commands go in a command queue (16-byte entries), events come out of
-//! an event queue (32-byte entries); both are polled, interrupts stay off.
-//!
-//! STE dword 0: `V` bit 0, `Config` bits 3:1 (abort 0, bypass 4, stage 1
-//! translate 5), `S1Fmt` 5:4, `S1ContextPtr` 51:6, `S1CDMax` 63:59. CD
-//! dword 0: `T0SZ` 5:0, `TG0` 7:6, `IRGN0` 9:8, `ORGN0` 11:10, `SH0` 13:12,
-//! `EPD1` 30, `V` 31, `IPS` 34:32, `AA64` 41, `R` 45, `A` 46, `ASET` 47,
-//! `ASID` 63:48; dword 1 `TTB0` 51:4; dword 3 `MAIR`.
+//! A linear stream table maps a StreamID to a 64-byte STE; a translating STE
+//! points at a CD. Command and event queues are polled; interrupts stay off.
 
 use crate::pgtable::{PtFormat, PtKind};
 use crate::{
@@ -25,8 +16,7 @@ use azos_drvkit::Mmio;
 mod fmt;
 pub use fmt::*;
 
-/// The eight dwords of a Stream Table Entry for `mode`. `cd_pa` is the
-/// Context Descriptor a translating entry points at (ignored otherwise).
+/// STE for `mode`. `cd_pa` is the CD a translating entry points at (ignored otherwise).
 pub fn encode_ste(mode: DomainMode, cd_pa: u64) -> [u64; STE_DWORDS] {
     let mut ste = [0u64; STE_DWORDS];
     match mode {
@@ -60,15 +50,12 @@ pub fn classify(record: &EventRecord) -> DmaFault {
     DmaFault { device_id: record.stream_id, fault_addr: record.input_addr, kind }
 }
 
-// ---- the unit ----
-
-/// The first ASID of a translating device (0 is left alone, as Linux does).
+/// First ASID of a translating device. ASID 0 is left unused.
 const ASID_FIRST: u16 = 1;
 
 const OVFLG: u32 = 1 << 31;
 const CONS_ERR_MASK: u32 = 0x7f << 24;
 
-/// One SMMUv3 with a linear stream table and polled queues.
 pub struct Smmuv3<M: Mmio> {
     mmio: M,
     mem: &'static dyn TableMem,
@@ -82,16 +69,13 @@ pub struct Smmuv3<M: Mmio> {
     evtq: u64,
     evtq_log2: u32,
     evtq_cons: u32,
-    /// One Context Descriptor per ASID: the CD of ASID `a` is at
-    /// `cds + (a - ASID_FIRST) * CD_BYTES`.
+    /// One CD per ASID: ASID `a` is at `cds + (a - ASID_FIRST) * CD_BYTES`.
     cds: u64,
-    /// The ASID of each translating device.
     tags: Tags,
 }
 
 impl<M: Mmio> Smmuv3<M> {
-    /// Bring the unit up for streams `0..=max_dev`. Every stream is refused
-    /// (STE invalid) until `attach`ed.
+    /// Bring the unit up for streams `0..=max_dev`. Every STE stays invalid until `attach`.
     pub fn new(mmio: M, mem: &'static dyn TableMem, max_dev: u32) -> Result<Self, IommuError> {
         let idr0 = mmio.read32(REG_IDR0);
         let idr1 = mmio.read32(REG_IDR1);
@@ -106,7 +90,7 @@ impl<M: Mmio> Smmuv3<M> {
             return Err(IommuError::Unsupported("smmuv3: tables or queues are not programmable"));
         }
         let sid_bits = idr1 & 0x3f;
-        let want = 32 - max_dev.max(1).leading_zeros(); // bits to index 0..=max_dev
+        let want = 32 - max_dev.max(1).leading_zeros(); // bits needed to index 0..=max_dev
         if want > sid_bits {
             return Err(IommuError::Unsupported("smmuv3: stream id space smaller than the devices"));
         }
@@ -218,7 +202,6 @@ impl<M: Mmio> Smmuv3<M> {
         Ok(())
     }
 
-    /// `CMD_SYNC`, then wait for the queue to pass it.
     fn sync(&mut self) -> Result<(), IommuError> {
         self.command(cmd_sync())?;
         self.wait_drained()
@@ -231,13 +214,11 @@ impl<M: Mmio> Smmuv3<M> {
         Ok(self.strtab + dev as u64 * STE_BYTES)
     }
 
-    /// The Context Descriptor of `asid`.
     fn cd_of(&self, asid: u16) -> u64 {
         self.cds + (asid - ASID_FIRST) as u64 * CD_BYTES
     }
 
-    /// Drop what the unit cached under `asid` (the commands are queued: a
-    /// `sync` completes them).
+    /// Queue a drop of what the unit cached under `asid`. `sync` completes it.
     fn tlbi_asid(&mut self, asid: u16) -> Result<(), IommuError> {
         self.command(cmd_tlbi_nh_asid(asid))
     }
@@ -264,10 +245,7 @@ impl<M: Mmio + Send> IommuUnit for Smmuv3<M> {
         self.pt
     }
 
-    /// The device must not be mid-DMA: a live STE is made invalid first.
-    /// A translating device gets an ASID and a CD of its own; one that stops
-    /// translating gives its ASID back once the unit forgot what it cached
-    /// under it.
+    /// Not mid-DMA: a live STE is invalidated first. A translating device gets an ASID and CD, and returns the ASID once the unit has dropped the tag.
     fn attach(&mut self, dev: u32, mode: DomainMode) -> Result<(), IommuError> {
         let slot = self.ste_slot(dev)?;
         if rd64(self.mem, slot, 0) & STE_V != 0 {
@@ -280,16 +258,14 @@ impl<M: Mmio + Send> IommuUnit for Smmuv3<M> {
             DomainMode::Translate { root_pa } => {
                 let asid = self.tags.take(dev).ok_or(IommuError::Unsupported("smmuv3: out of ASIDs"))?;
                 let cd_pa = self.cd_of(asid);
-                // Nothing reads this CD now: the device's STE is invalid and
-                // no other device's points at it.
+                // Nothing reads this CD: this stream's STE is invalid, and no other stream points at it.
                 let cd = encode_cd(root_pa, self.pt.levels, self.oas, asid);
                 for (i, w) in cd.iter().enumerate() {
                     wr64(self.mem, cd_pa, i, *w);
                 }
                 self.mem.clean(cd_pa, CD_BYTES as usize);
                 self.write_ste(dev, slot, encode_ste(mode, cd_pa))?;
-                // The unit may hold the stream's old CD and, under this ASID,
-                // translations of the table the device had before.
+                // The unit may still hold this stream's old CD, and translations cached under this ASID.
                 self.command(cmd_cfgi_cd_all(dev))?;
                 self.tlbi_asid(asid)?;
                 self.sync()
@@ -338,14 +314,9 @@ impl<M: Mmio + Send> IommuUnit for Smmuv3<M> {
     }
 }
 
-// ---- a unit a resident monitor owns ----
-
-/// How a stream is set up when a monitor owns the unit. Stage 2 is the host's
-/// in every case: the monitor builds the entry, the kernel only says what it
-/// wants of stage 1.
+/// Stage-1 choice for a stream whose monitor owns the unit. Stage 2 is the host's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteStream {
-    /// Every access refused.
     Block,
     /// Stage 1 bypassed: bus address == physical, under the host stage 2.
     S2Only,
@@ -353,10 +324,9 @@ pub enum RemoteStream {
     Nested(u64),
 }
 
-/// What the kernel asks of the monitor that owns the unit (VIRT_SPLIT). The
-/// kernel implements it with the monitor's calls; the tests with a model.
+/// What the kernel asks of the monitor that owns the unit (`VIRT_SPLIT`). Tests drive a model of the same calls.
 pub trait Remote: Send {
-    /// Bring the unit up for streams `0..=max_sid`; its `IDR5.OAS` code.
+    /// Bring the unit up for streams `0..=max_sid`. Returns the unit's `IDR5.OAS` code.
     fn init(&self, base: u64, size: u64, max_sid: u32) -> Option<u64>;
     fn attach(&self, sid: u32, stream: RemoteStream) -> bool;
     /// Drop what the unit cached about the stream's stage 1.
@@ -365,10 +335,7 @@ pub trait Remote: Send {
     fn event(&self) -> Option<[u64; 2]>;
 }
 
-/// The same stream interface as [`Smmuv3`], with no register in the kernel's
-/// reach: the stream table, the queues and the registers are the monitor's, and
-/// the kernel keeps what it always kept, the Context Descriptors and the stage 1
-/// tables they name.
+/// [`Smmuv3`]'s stream interface: the monitor owns the table, queues and registers; the kernel keeps the CDs and stage-1 tables.
 pub struct Smmuv3Remote<R: Remote> {
     remote: R,
     mem: &'static dyn TableMem,
@@ -406,15 +373,13 @@ impl<R: Remote> IommuUnit for Smmuv3Remote<R> {
     fn attach(&mut self, dev: u32, mode: DomainMode) -> Result<(), IommuError> {
         match mode {
             DomainMode::Translate { root_pa } => {
-                // A stream that translates already points at this descriptor
-                // (the ASID is kept): it is refused until the new one is written.
+                // This stream's STE still names this CD: block it until the new one is written.
                 if self.tags.of(dev).is_some() && !self.remote.attach(dev, RemoteStream::Block) {
                     return Err(self.refused());
                 }
                 let asid = self.tags.take(dev).ok_or(IommuError::Unsupported("smmuv3: out of ASIDs"))?;
                 let cd_pa = self.cd_of(asid);
-                // The monitor makes the entry that names this descriptor live
-                // only after it is written.
+                // The monitor makes the STE that names this CD live only after the CD is written.
                 let cd = encode_cd(root_pa, self.pt.levels, self.oas, asid);
                 for (i, w) in cd.iter().enumerate() {
                     wr64(self.mem, cd_pa, i, *w);
@@ -430,7 +395,7 @@ impl<R: Remote> IommuUnit for Smmuv3Remote<R> {
                 if !self.remote.attach(dev, stream) {
                     return Err(self.refused());
                 }
-                // The monitor flushed the stream's entry; the ASID it held is free.
+                // The monitor flushed the stream's entry, so the ASID it held is free.
                 self.tags.release(dev);
                 Ok(())
             }
