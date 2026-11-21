@@ -212,12 +212,13 @@ pub const VTP_SENSOR_DATA: usize = 16;
 pub const VTP_SENSOR_DATA_MAX: usize = 32;
 /// Sensor types with a slot: `SENSOR_TYPE_IMU` (0) ..= `SENSOR_TYPE_POWER` (9).
 pub const VTP_SENSOR_SLOTS: usize = 10;
-/// `u64`, after the sensor slots: the per-Domain id of the owner's last
-/// refusal that has a decision record (0: none yet). The id counts the
-/// refusals handed back to the owner's Domain, from 1; it is not the record's
-/// own id and tells nothing of another Domain. Only a holder of the
-/// record-read authority resolves it, with [`VTP_OWNER_TID`], to the record
-/// (`Decisions::resolve`). Written outside the seqlock, one atomic store.
+/// `u64`, after the sensor slots: the receipt of the owner's last refusal
+/// answered with one (0: none yet): the `Admission` counter-offer of an IPC
+/// call or an `OP_CALL`, a `Motor` hold or commit the effect gate refused, a
+/// pledge refusal. It is the owner's Domain's own count, from 1, never a
+/// record's id. Only a holder of the record-read authority resolves it, with
+/// [`VTP_OWNER_TID`], to the record (`Decisions::resolve`). Written outside
+/// the seqlock, one atomic store.
 pub const VTP_LAST_DECISION: usize = VTP_SENSORS + VTP_SENSOR_SLOTS * VTP_SENSOR_STRIDE;
 /// `u32` at offset 4: the per-task page's layout version, [`VDSO_TASK`] as its
 /// word.

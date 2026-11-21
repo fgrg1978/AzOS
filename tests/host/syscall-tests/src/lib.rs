@@ -797,6 +797,12 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod receipt_page {
+        use super::*;
+        include!("receipt_page.rs");
+    }
+
+    #[cfg(test)]
     mod b4 {
         use super::*;
         include!("b4.rs");
