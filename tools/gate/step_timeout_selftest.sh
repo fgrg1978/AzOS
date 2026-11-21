@@ -47,7 +47,7 @@ cat >"$WORK/bin/hung_tests" <<'BIN'
 #!/usr/bin/env bash
 if [ "${1:-}" = --list ]; then printf 'quick::passes: test\nlock::deadlocks: test\n'; exit 0; fi
 echo "test quick::passes ... ok"
-sleep 300 & echo $! >"$(dirname "$0")/../hung.pid"
+sleep 300 & echo $! >"${0%/*}/../hung.pid"
 wait
 BIN
 cat >"$WORK/bin/cargo" <<CARGO
