@@ -15826,6 +15826,7 @@ host_job lazy_host_canary_row "lazy start: unchecked row canary, off" n lazy-unc
 host_job lazy_host_canary_row "lazy start: once-only list canary" y lazy-once-only-canary lazy_once_only_table
 host_job lazy_host_canary_row "lazy start: no-deadline wake canary" y lazy-nodeadline-canary lazy_call_needs_a_deadline
 host_job host_canary_row "lazy start: call does not wake canary" compmgr-tests compmgr-lazy-nowake-canary lazy_starts_on_first_call
+host_job host_canary_row "compmgr up: fixed budget canary" topology-tests compmgr-budget-canary compmgr_budget
 host_job host_canary_row "lazy start: clean end is final canary" compmgr-tests compmgr-lazy-final-canary clean_end_goes_dormant
 host_job host_canary_row "lazy start: started at load canary" compmgr-tests compmgr-lazy-eager-canary lazy_starts_on_first_call
 host_job lazy_host_canary_row "lazy start: class checked late canary" y lazy-unchecked-canary lazy_class_checked_in_admission
@@ -35228,6 +35229,38 @@ done
 for pb_preset in generic robot; do
     par -s "preset boot: $pb_preset aarch64 (hvf)" preset_boot_row "$pb_preset" aarch64 hvf
 done
+
+# ── The manager is up on a plain development image ───────────────────────────
+#
+# tools/gate/compmgr_up_row.py does `make defconfig-generic-sbc-<isa>-dev+qemu`
+# (no overlay), `make build`, `make qemu` and holds the console to the manager
+# reading its plan and starting a component: no `cannot map the plan`, no spawn
+# refused for its budget. The canary builds the old fixed 32-page budget and must
+# turn the row red.
+compmgr_up_row() { # compmgr_up_row <riscv64|aarch64|x86_64> <pass|budget-canary> <label>
+    local isa="$1" scenario="$2" label="$3" out args=("$1")
+    [ "$scenario" = pass ] || args+=("$scenario")
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    out="$CI_LOG_DIR/compmgr-up-$isa-$scenario.out"
+    par_ready
+    if AZOS_OUT="$AZOS_OUT" CI_LOG_DIR="$CI_LOG_DIR" GATE_PGROUP_DIR="$GATE_PGROUP_DIR" \
+        python3 "$REPO_ROOT/tools/gate/compmgr_up_row.py" "${args[@]}" >"$out" 2>&1; then
+        ok; rm -f "$out"
+    else
+        bad; sed 's/^/      /' "$out"
+    fi
+}
+host_row_compmgr_up_judge() {
+    local label="compmgr up: the row's judge" out
+    printf "  %-26s" "${label}..."
+    if out="$(python3 "$REPO_ROOT/tools/gate/compmgr_up_row.py" --self-test 2>&1)"; then ok; else bad; printf '%s\n' "$out" | sed 's/^/      /'; fi
+}
+par "compmgr up: the row's judge" host_row_compmgr_up_judge
+for cu_isa in riscv64 aarch64 x86_64; do
+    par -s "compmgr up: $cu_isa plain dev+qemu" compmgr_up_row "$cu_isa" pass "compmgr up: $cu_isa plain dev+qemu"
+done
+par -s "compmgr up: riscv64 budget canary" compmgr_up_row riscv64 budget-canary "compmgr up: riscv64 budget canary"
 
 # ── Reclaim under real pressure (config/fragments/overlays/reclaim.frag) ─────
 #

@@ -76,7 +76,7 @@ const ENDPOINTS: usize = 64;
 /// Components the view lists, at most (`compmgr`'s `MAX_COMPONENTS`).
 const COMPONENTS: usize = 24;
 /// Pages a view region may take, at most.
-const VIEW_PAGES_MAX: usize = 16;
+const VIEW_PAGES_MAX: usize = azos_topology::builder::INSPECT_VIEW_PAGES_MAX;
 /// Decision records the admin view holds (`decisd`'s table): Kconfig
 /// `DECISION_VIEW_ROWS`.
 #[cfg(any(feature = "decisions", feature = "decisions-durable"))]

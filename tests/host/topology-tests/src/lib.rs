@@ -1088,6 +1088,23 @@ mod manager_authority {
         assert_eq!(azos_topology::builder::COMPMGR_ROW, azos_limits::USERSPACE_COMPMGR);
     }
 
+    /// The manager's budget holds what it takes at spawn (33 pages measured on
+    /// x86_64) and the largest components view the kernel publishes: with the
+    /// view at its cap the manager still maps its plan.
+    ///
+    /// **Canary.** Feature `compmgr-budget-canary` puts back the fixed 32 pages
+    /// that broke the boot (`cannot map the plan`): this fails.
+    #[test]
+    fn compmgr_budget() {
+        if !azos_topology::builder::COMPMGR_ROW {
+            return;
+        }
+        let topo = azos_topology::default_minimal();
+        let row = topo.find_task(&azos_topology::MaybeStr::from_bytes(TASK_COMPMGR_IMAGE)).expect("COMPMGR.ELF row");
+        let view = azos_topology::memory::units_for(azos_topology::builder::INSPECT_VIEW_PAGES_MAX as u64, 1u64 << azos_limits::PAGE_SHIFT);
+        assert!(u64::from(row.mem_pages) >= 33 + view, "{} pages: the 33 of its image and {} of the largest view", row.mem_pages, view);
+    }
+
     fn manager_launches(topo: &azos_topology::Topology<'_>) -> Vec<String> {
         let row = topo.find_task(&azos_topology::MaybeStr::from_bytes(TASK_COMPMGR_IMAGE)).expect("COMPMGR.ELF row");
         topo.caps_of(row)

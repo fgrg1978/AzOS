@@ -3642,8 +3642,23 @@ pub fn manager_view_endpoints(
 /// `tree::MAX_COMPONENTS` components (`tests/host/topology-tests` fails when
 /// the two differ).
 pub const MANAGER_CAPS_MAX: usize = 1 + 24;
-/// Frame budget of `COMPMGR.ELF`: image, stack, page tables, its view buffer
-/// and its table of components; it has no heap.
+/// Pages the kernel may give one introspection view region, at most (the
+/// components view is the manager's plan; it grows with the keys a row carries).
+pub const INSPECT_VIEW_PAGES_MAX: usize = 16;
+/// Topology pages `COMPMGR.ELF` takes at spawn: image, stack, page tables and
+/// the statics of its table of components and its plan; it has no heap.
+/// Measured 33 on x86_64 (`[MEM] spawn REFUSED: ... needs 33 pages`), 36 with
+/// room for a few more bytes of table.
+const COMPMGR_IMAGE_PAGES: u32 = 36;
+/// Frame budget of `COMPMGR.ELF`: its image plus the components view it maps,
+/// whose size the kernel chooses up to [`INSPECT_VIEW_PAGES_MAX`], so the
+/// budget holds the largest view and a row that grows the plan cannot starve
+/// the manager (it ended with `cannot map the plan` when the view and the image
+/// together passed the old fixed 32).
+#[cfg(not(feature = "compmgr-budget-canary"))]
+const COMPMGR_MEM_PAGES: u32 =
+    COMPMGR_IMAGE_PAGES + crate::memory::units_for(INSPECT_VIEW_PAGES_MAX as u64, 1u64 << azos_limits::PAGE_SHIFT) as u32;
+#[cfg(feature = "compmgr-budget-canary")]
 const COMPMGR_MEM_PAGES: u32 = 32;
 
 /// The Zenoh gateway's image (`userspace/services/zenohd`).
