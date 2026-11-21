@@ -635,14 +635,20 @@ pub(crate) fn install_records(w: Writer<'static>, rows: [NodeId; DECISION_ROWS])
     }
 }
 
+/// The records installed by [`install_records`]; `None` before.
+#[cfg(any(feature = "decisions", feature = "decisions-durable"))]
+fn records() -> Option<&'static Records> {
+    // SAFETY: set once, to a leaked allocation that lives for good.
+    unsafe { RECORDS.load(Ordering::Acquire).as_ref() }
+}
+
 /// Decision `seq` is stored: write it into its slot. Where it was recorded,
 /// any context (the wake path among them): no lock; a slot being written by
 /// another caller is written once more by it ([`super::inspect_tasks::coalesce`]),
 /// with the newest id for the slot.
 #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
 fn decision_stored(seq: u64, durable: bool, words: Option<&[u64; azos_decision::PROVENANCE_WORDS]>) {
-    // SAFETY: set once, to a leaked allocation that lives for good.
-    let Some(r) = (unsafe { RECORDS.load(Ordering::Acquire).as_ref() }) else { return };
+    let Some(r) = records() else { return };
     let nth = durable.then(|| r.durable.fetch_add(1, Ordering::Relaxed));
     let k = azos_decision::view_slot(DECISION_ROWS, azos_decision::ON && azos_decision::DURABLE, seq, nth);
     r.seq[k].fetch_max(seq, Ordering::AcqRel);
@@ -668,8 +674,7 @@ fn decision_stored(seq: u64, durable: bool, words: Option<&[u64; azos_decision::
 #[cfg(all(feature = "ktest", any(feature = "decisions", feature = "decisions-durable")))]
 pub(crate) fn decision_row_bytes(seq: u64, scribble: bool) -> Option<alloc::vec::Vec<u8>> {
     use azos_inspect::{Class, Reader, Value};
-    // SAFETY: set once, to a leaked allocation that lives for good.
-    let r = unsafe { RECORDS.load(Ordering::Acquire).as_ref() }?;
+    let r = records()?;
     let k = azos_decision::view_slot(DECISION_ROWS, azos_decision::ON && azos_decision::DURABLE, seq, None);
     if scribble {
         r.w.set_bytes(r.rows[k], &[0u8; azos_decision::PROVENANCE_SIZE]).ok()?;
