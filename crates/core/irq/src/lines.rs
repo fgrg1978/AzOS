@@ -489,7 +489,10 @@ pub fn irq_move_cpu<C: IrqChip>(chip: &C, from: u32, to: u32, back: bool) -> Mov
         let mut bindings = IRQ_BINDINGS.lock_irqsave();
         if !(bindings[i].active && bindings[i].irq == irq) {
             // Unbound meanwhile: routing re-owned the line; hand it back unless rebound.
-            if !msi && !bindings.iter().any(|b| b.active && !b.msi && b.irq == irq) {
+            if !msi
+                && !cfg!(feature = "irq-move-leaves-line-canary")
+                && !bindings.iter().any(|b| b.active && !b.msi && b.irq == irq)
+            {
                 line_released(chip, irq);
             }
             continue;

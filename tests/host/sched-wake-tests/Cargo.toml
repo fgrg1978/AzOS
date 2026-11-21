@@ -49,6 +49,8 @@ azos_devif = { path = "../../../crates/core/devif" }
 [dev-dependencies]
 
 [features]
+# Gate canary (crates): a ready_site tag holds the hart in 4 bits.
+ready-site-narrow-canary = []
 # Gate canaries of `signal_state.rs` (pulled by path), never in a build.
 linux-sig-thread-canary = []
 # Declared for `signal_state.rs`, which names it; never on here (its SIGKILL path is the stub).

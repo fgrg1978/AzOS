@@ -1039,7 +1039,22 @@ pub fn kernel_endpoint_cap_ops(
 ) -> Option<crate::cap::Cap<crate::cap::targets::Endpoint>> {
     let owner = kernel_host(key);
     host_key(owner)?;
-    let (r, _) = create_or_find(owner, None, false, true)?;
+    let (r, _) = if cfg!(feature = "endpoint-find-then-create-canary") {
+        let found = {
+            let eps = ENDPOINTS.lock_irqsave();
+            eps.iter().position(|e| e.active && e.owner_tid == owner).map(|i| LAYOUT.pack(i as u32, eps[i].generation))
+        };
+        match found {
+            Some(r) => (r, false),
+            None => {
+                // The window the old code left open between its scan and its create.
+                (0..2000).for_each(|_| core::hint::spin_loop());
+                create_or_find(owner, None, false, false)?
+            }
+        }
+    } else {
+        create_or_find(owner, None, false, true)?
+    };
     let granted = if ops != 0 {
         crate::cap_store::grant_op_masked::<crate::cap::targets::Endpoint>(tid, perms, r, badge, ops)
     } else if badge == 0 {
