@@ -146,20 +146,15 @@ const POSTRELOC: bool = cfg!(feature = "lx-postreloc");
 
 /// Longest 8.3 module name (`NAME1234.KO` is 11; one spare).
 const NAME_MAX: usize = 12;
-/// Live tokens at once: every environment's (lx: Kconfig `LX_MODULE_TOKENS`),
-/// or a native module host's share if that is more, in one pool.
-/// A server verifies and maps one module at a time; the default four lets a
-/// few servers start in parallel without one evicting another's.
-const SLOTS: usize = {
-    let foreign = driver_env::token_slots(FOREIGN_DRIVER_ENVS);
-    if foreign > AZ_TOKENS { foreign } else { AZ_TOKENS }
-};
-/// Tokens the native module hosts hold at once (Kconfig `AZ_MODULES`): Kconfig
-/// `LX_MODULE_TOKENS`, which every build has.
-#[cfg(feature = "az-modules")]
-const AZ_TOKENS: usize = azos_limits::LX_MODULE_TOKENS;
-#[cfg(not(feature = "az-modules"))]
-const AZ_TOKENS: usize = 0;
+/// Live tokens at once, every module host's in one pool (Kconfig
+/// `MODULE_TOKENS`). A host verifies and maps one module at a time; the
+/// default four lets a few hosts start in parallel without one evicting
+/// another's.
+const SLOTS: usize = azos_limits::MODULE_TOKENS;
+/// The foreign environments' shares (lx: Kconfig `LX_MODULE_TOKENS`): their
+/// servers pinned at once.
+const FOREIGN_TOKENS: usize = driver_env::token_slots(FOREIGN_DRIVER_ENVS);
+const _: () = assert!(FOREIGN_TOKENS <= SLOTS, "a foreign environment's token share is above MODULE_TOKENS");
 
 static TOKENS: azos_sync::SpinLock<crate::module_tokens::Tokens<SLOTS>> =
     azos_sync::SpinLock::new(crate::module_tokens::Tokens::new());
@@ -170,7 +165,7 @@ static TOKENS: azos_sync::SpinLock<crate::module_tokens::Tokens<SLOTS>> =
 static AZ_BOUND: azos_sync::SpinLock<[Option<(azos_azmod::binding::Binding, u32)>; SLOTS]> = azos_sync::SpinLock::new([None; SLOTS]);
 /// The leaf each server has verified first (Kconfig `LX_SERVER_PER_DEVICE`).
 #[cfg(feature = "lx-server-per-device")]
-static PINS: azos_sync::SpinLock<module_map::Pins<SLOTS>> = azos_sync::SpinLock::new(module_map::Pins::new());
+static PINS: azos_sync::SpinLock<module_map::Pins<FOREIGN_TOKENS>> = azos_sync::SpinLock::new(module_map::Pins::new());
 static NONCE: AtomicU32 = AtomicU32::new(0x4c58_0001);
 static REFUSALS: AtomicU32 = AtomicU32::new(0);
 /// Kconfig `CANARY_RUNTIME` (cargo feature `canary-runtime`): the gate
