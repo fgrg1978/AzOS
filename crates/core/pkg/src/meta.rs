@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The package metadata: who the package is, where it may run, what it needs of
-//! the system and which images it carries.
+//! Package metadata. A strict subset of TOML, parsed only after the signature verifies.
 //!
-//! A strict subset of TOML, in this order, each key once:
+//! Keys come in this order, each once:
 //!
 //! ```toml
 //! format = 1
@@ -11,25 +10,22 @@
 //! version = "1.2.0"
 //! abi = 1                              # azos_abi::ABI_VERSION (major.minor word) it was built for
 //! sec_epoch = 3                        # the system security epoch it was signed against
-//! hardware = ["sbc", "desktop"]        # embedded | sbc | desktop | server
+//! hardware = ["sbc", "desktop"]        # embedded, sbc, desktop, server
 //! sbom_sha256 = "<64 hex>"             # the SPDX document that travels beside the package
 //!
 //! [api]                                # the lowest level it needs of each interface
 //! Names = 1
 //! Decisions = 1
 //!
-//! [image.VISION.ELF]                   # one per program; 8.3, upper case, .ELF
+//! [image.VISION.ELF]                   # one per program, 8.3, upper case, .ELF
 //! size = 183264
 //! sha256 = "<64 hex>"
 //! ```
 //!
-//! The metadata is parsed only after its signature has verified. It is short
-//! and checked to the byte: a name outside its alphabet, a key it does not
-//! know, a repeated key, a section out of place or a missing key is a refusal,
-//! never a default. The rows (the warrants and scheduling budgets the package
-//! asks for) are not here: they are `[task.NAME]` sections in the topology's
-//! own syntax, so the parser and the admission that judge a signed CAPS.TOM
-//! judge them.
+//! A name outside its alphabet, an unknown or repeated key, a section out of
+//! place, or a missing key is a refusal. There is no default. Rows are not
+//! metadata. They are `[task.NAME]` sections in the topology's own syntax,
+//! judged by the same parser and admission as a signed CAPS.TOM.
 
 use azos_limits::{PKG_MAX_API, PKG_MAX_IMAGES};
 
@@ -99,10 +95,10 @@ pub struct Meta<'a> {
     pub version: &'a str,
     /// The ABI version it was built for.
     pub abi: u32,
-    /// The system security epoch the author signed it against: the device
-    /// refuses a package below the epoch floor of the system it runs on
-    /// (`azos_ota`'s anti-rollback floor), so a package signed before a fix
-    /// the device has since confirmed cannot be applied again.
+    /// Security epoch the author signed against. The device refuses a package
+    /// below the floor of the system it runs (`azos_ota`'s anti-rollback
+    /// floor), so a package signed before a fix the device has confirmed
+    /// cannot be applied again.
     pub sec_epoch: u32,
     /// The classes it runs on (`HwClass` bits).
     pub hardware: u8,
@@ -243,7 +239,7 @@ enum Sect {
 }
 
 impl<'a> Meta<'a> {
-    /// Parse the metadata text.
+    /// Metadata in `text`, or the first defect.
     pub fn parse(text: &'a [u8]) -> Result<Self, MetaError> {
         core::str::from_utf8(text).map_err(|_| MetaError::Text)?;
         let empty = Image { name: "", size: 0, sha256: [0; 32] };
@@ -260,7 +256,7 @@ impl<'a> Meta<'a> {
             images_len: 0,
         };
         let (mut seen, mut sect, mut api_seen) = (0u8, Sect::Top, false);
-        // The open image: its size and hash are set once each.
+        // Size and hash of the image currently open. Each is set once.
         let (mut size_set, mut hash_set) = (false, false);
         for raw in text.split(|&b| b == b'\n') {
             let line = trim(raw.strip_suffix(b"\r").unwrap_or(raw));
@@ -289,7 +285,7 @@ impl<'a> Meta<'a> {
                     if m.images_len == MAX_IMAGES {
                         return Err(MetaError::TooMany);
                     }
-                    // The name was checked as ASCII text above.
+                    // image_name_ok accepts only ASCII, so this check is defensive.
                     let name = core::str::from_utf8(name).map_err(|_| MetaError::Text)?;
                     if m.images().iter().any(|i| i.name == name) {
                         return Err(MetaError::Repeated);
@@ -320,8 +316,8 @@ impl<'a> Meta<'a> {
                     if seen & bit != 0 {
                         return Err(MetaError::Repeated);
                     }
-                    // `format` leads: nothing else is read under a format this
-                    // parser does not know.
+                    // `format` comes first. A format this parser does not know
+                    // stops the rest of the file being read.
                     if seen == 0 && bit != K_FORMAT {
                         return Err(MetaError::Format);
                     }

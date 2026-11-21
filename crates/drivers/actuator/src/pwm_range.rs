@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The range a PWM channel's period and duty keep, for every backend that
-//! stores both (the simulation, the K1): the duty never past the period. A
-//! period shorter than the duty, or a duty past the period, is refused rather
-//! than clamped: a clamp turns either into full duty. Each backend asks under
-//! its channel's configuration lock, so a period and a duty written at once
-//! cannot pass their checks against each other's old value.
+//! Period and duty limits for the backends that store both (the simulation
+//! and the K1). Duty has to stay within the period. A shorter period, or a
+//! duty past the period, is refused. Clamping either one would come out as
+//! full duty. Each backend asks under its channel's configuration lock, so
+//! the two writes cannot pass their checks against each other's old value.
 //!
-//! No hardware here: `tests/host/drivers-tests` pulls the file with `#[path]`.
+//! No hardware in this file. `tests/host/drivers-tests` pulls it with `#[path]`.
 
 /// What a backend answers for a period or a duty out of range (the `Pwm`
 /// interface's `BAD_ARGUMENT`), apart from its own `-1` for a channel it does

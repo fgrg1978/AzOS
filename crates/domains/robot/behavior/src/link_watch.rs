@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's view of the companion link as the ring-3 engine reports it
-//! (`PKT_LINK_STATE`), and the flight handoff a lost link requests of a drone.
-//! Atomics only, no external crate: the host suite compiles this file.
+//! Companion link as the ring-3 engine reports it (`PKT_LINK_STATE`), and the
+//! flight handoff a lost link asks of a drone. Atomics and this crate only,
+//! so the host suite can compile the file on its own.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -71,7 +71,7 @@ impl LinkWatch {
         self.beat.store(now.max(1), Ordering::Release);
     }
 
-    /// A session that has gone `silence` ticks without a sign.
+    /// `Some` once a live session has been quiet for more than `silence` ticks.
     pub fn tick(&self, now: u64, silence: u64) -> Option<Loss> {
         if cfg!(feature = "link-silence-canary") {
             return None;
