@@ -4935,7 +4935,18 @@ impl<'a> Topology<'a> {
         ncpus: usize,
         order: crate::deadline::LevelOrder,
     ) -> Result<crate::deadline::Report, AdmissionError> {
-        use crate::deadline::{admit, DeadlineRefusal, Item, SchedProfile, MAX_PROFILED, PPM};
+        self.deadline_admission_booked(ncpus, order, None)
+    }
+
+    /// [`deadline_admission`](Self::deadline_admission) with the kernel's own
+    /// reservation `booking` placed first.
+    pub fn deadline_admission_booked(
+        &self,
+        ncpus: usize,
+        order: crate::deadline::LevelOrder,
+        booking: Option<crate::deadline::Booking>,
+    ) -> Result<crate::deadline::Report, AdmissionError> {
+        use crate::deadline::{admit_booked, DeadlineRefusal, Item, SchedProfile, MAX_PROFILED, PPM};
         let iso = self.sched_config.isolcpus;
         let all = if ncpus >= 64 { u64::MAX } else { (1u64 << ncpus) - 1 };
         // `isolcpus` must leave the machine a CPU for everything else.
@@ -4971,7 +4982,7 @@ impl<'a> Topology<'a> {
             items[n] = Item { task: ti as u16, class: ci as u8, level: self.row_level(ti), profile };
             n += 1;
         }
-        admit(&items[..n], ncpus, &budget, order).map_err(AdmissionError::Deadline)
+        admit_booked(&items[..n], ncpus, &budget, order, booking).map_err(AdmissionError::Deadline)
     }
 }
 

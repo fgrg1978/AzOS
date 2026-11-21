@@ -105,3 +105,29 @@ fn a_dry_boot_that_differs_from_the_boot_is_caught() {
     assert!(check_boot_log(&d2, &read_boot_log(failed, 2).unwrap()).is_err());
     assert!(read_boot_log("[MM] W^X ok\n", 2).is_err(), "a console with no install line is not a boot to compare with");
 }
+
+/// The dry boot books the IRQ thread's share under the kernel's condition
+/// (`irq_booking`: Kconfig and an ISA that threads lines) and under no other:
+/// a row that fills the CPU is refused with the share on riscv64 and aarch64,
+/// and admitted on x86_64, which has no IRQ thread, exactly as the real
+/// admission (`deadline_step_booked` with the same booking) decides.
+#[test]
+fn dry_boot_books_like_boot() {
+    use azos_topology::boot_admission::{deadline_step_booked, irq_booking};
+    let full = format!(
+        "[task.a]\nclass = \"rt\"\npriority = 5\nmem = \"locked\"\nmem_pages = 1\n\
+         period_us = 10000\nruntime_us = {}\ncpu_mask = 1\ncaps = []\n\n",
+        azos_topology::deadline::DL_CAP_PPM / 100
+    );
+    let books = azos_limits::IRQ_THREADED && azos_limits::IRQ_INLINE_REFUSES_RT;
+    for isa in [Isa::Riscv64, Isa::Aarch64, Isa::X86_64] {
+        let d = dry_boot_files_on(full.as_bytes(), SCHED, 1, isa);
+        let mut t = Box::new(Topology::empty());
+        azos_topology::parse_sched(SCHED, &mut t).unwrap();
+        azos_topology::parse_caps(full.as_bytes(), &mut t).unwrap();
+        let real = deadline_step_booked(&t, 1, LevelOrder::Edf, &[], irq_booking(0, isa != Isa::X86_64));
+        assert_eq!(d.receipts, real.receipts().copied().collect::<Vec<_>>(), "{isa:?}");
+        let refused = matches!(d.deadline, Some(DeadlineOutcome::Refused(_)));
+        assert_eq!(refused, books && isa.threads_lines(), "{isa:?}");
+    }
+}

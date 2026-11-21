@@ -414,7 +414,12 @@ config IRQ_INLINE_REFUSES_RT
       stopped, the machine halted. Without real-time rows, or with this
       off, the boot goes on and the record says so (Admit). A line
       registered after the boot, and an ISA that threads no kernel line
-      (x86_64), only record. On by default with the hard and mixed
+      (x86_64), only record. With this on, boot admission also books the
+      IRQ thread's share (IRQ_THREAD_BUDGET_PCT) on the boot CPU before it
+      places the real-time rows, so the thread never loses its room to the
+      order of the rows: a topology that does not fit beside the share is
+      refused at admission (irq-inline, cause 6) and not when the thread
+      starts. On by default with the hard and mixed
       real-time axes, which promise that admitted work runs as admitted.
 
 config SCHED_CLASS_FAIR

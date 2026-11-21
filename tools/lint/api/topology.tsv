@@ -21,6 +21,7 @@ boot_admission::enum DeadlineOutcome/BandRefused(Report, DeadlineRefusal)
 boot_admission::enum DeadlineOutcome/Refused(AdmissionError)	
 boot_admission::enum InlineCause	enum InlineCause
 boot_admission::enum InlineCause/Bind(u32)	
+boot_admission::enum InlineCause/Booking	
 boot_admission::enum InlineCause/LateBind(u32)	
 boot_admission::enum InlineCause/NoPort	
 boot_admission::enum InlineCause/NoThread	
@@ -37,7 +38,10 @@ boot_admission::fn Receipt::record	fn record(&self)
 boot_admission::fn band_check	fn band_check(topo: &Topology<'_>, r: &Report) -> Result<(), DeadlineRefusal>
 boot_admission::fn core_class_check	fn core_class_check(topo: &Topology<'_>, classes: &[u8]) -> Result<(), DeadlineRefusal>
 boot_admission::fn deadline_step	fn deadline_step(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8]) -> DeadlineStep
+boot_admission::fn deadline_step_booked	fn deadline_step_booked(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8], irq: Option<Booking>) -> DeadlineStep
 boot_admission::fn huge_leaves_refusal	fn huge_leaves_refusal<'t, 'a>(topo: &'t Topology<'a>) -> Option<(usize, &'t TaskSpec<'a>)>
+boot_admission::fn irq_booking	fn irq_booking(cpu: usize, threads_lines: bool) -> Option<Booking>
+boot_admission::fn irq_booking_if	fn irq_booking_if(cpu: usize, on: bool) -> Option<Booking>
 boot_admission::fn irq_inline	fn irq_inline(cpu: u32, lines: u64, cause: InlineCause, rt_rows: u64, refuses_rt: bool) -> bool
 boot_admission::fn irq_inline_receipt	fn irq_inline_receipt(cpu: u32, lines: u64, cause: InlineCause, rt_rows: u64, refuses_rt: bool) -> Receipt
 boot_admission::fn isolated_without_cpu_receipt	fn isolated_without_cpu_receipt(e: &AdmissionError, ncpus: usize) -> Option<Receipt>
@@ -292,10 +296,16 @@ deadline::enum ProfileFault/NoCpuInMask
 deadline::enum ProfileFault/RuntimeExceedsDeadline	
 deadline::enum ProfileFault/ZeroPeriod	
 deadline::enum ProfileFault/ZeroRuntime	
+deadline::field Booking.band	bool
+deadline::field Booking.cpu	u8
+deadline::field Booking.level	u32
+deadline::field Booking.period_us	u32
+deadline::field Booking.runtime_us	u32
 deadline::field Item.class	u8
 deadline::field Item.level	u32
 deadline::field Item.profile	SchedProfile
 deadline::field Item.task	u16
+deadline::field Report.booking	Option<Booking>
 deadline::field Report.cpu_load_ppm	[u32; MAX_ADMISSION_CPUS]
 deadline::field Report.placed	u16
 deadline::field Report.placement	[(u16, u8); MAX_PROFILED]
@@ -304,14 +314,17 @@ deadline::field SchedProfile.cpu_mask	u64
 deadline::field SchedProfile.deadline_us	u32
 deadline::field SchedProfile.period_us	u32
 deadline::field SchedProfile.runtime_us	u32
+deadline::fn Booking::density_ppm	fn density_ppm(&self) -> u32
 deadline::fn DeadlineRefusal::record_row	const fn record_row(&self) -> u64
 deadline::fn DeadlineRefusal::task	const fn task(&self) -> Option<u16>
 deadline::fn Report::band_check	fn band_check(&self, in_band: impl Fn(u16) -> bool, density: impl Fn(u16) -> u32, band_limit_ppm: u32) -> Result<(), DeadlineRefusal>
 deadline::fn Report::cpu_of	fn cpu_of(&self, task: u16) -> Option<u8>
 deadline::fn SchedProfile::is_declared	const fn is_declared(&self) -> bool
 deadline::fn admit	fn admit(items: &[Item], ncpus: usize, class_budget_ppm: &[u32; MAX_CLASSES], order: LevelOrder) -> Result<Report, DeadlineRefusal>
+deadline::fn admit_booked	fn admit_booked(items: &[Item], ncpus: usize, class_budget_ppm: &[u32; MAX_CLASSES], order: LevelOrd...#9cee0935c2
 deadline::fn band_entry	const fn band_entry(priority: u8, admitted: bool, locked: bool) -> BandEntry
 deadline::fn profile_density	fn profile_density(p: &SchedProfile) -> Option<u32>
+deadline::struct Booking	struct Booking
 deadline::struct Item	struct Item
 deadline::struct Report	struct Report
 deadline::struct SchedProfile	struct SchedProfile
@@ -965,6 +978,7 @@ types::fn Topology::clear	fn clear(&mut self)
 types::fn Topology::clock	fn clock(&self) -> &ClockSpec
 types::fn Topology::companion_noise_pk	fn companion_noise_pk(&self) -> Option<[u8; 32]>
 types::fn Topology::deadline_admission	fn deadline_admission(&self, ncpus: usize, order: crate::deadline::LevelOrder) -> Result<crate::deadline::Report, AdmissionError>
+types::fn Topology::deadline_admission_booked	fn deadline_admission_booked(&self, ncpus: usize, order: crate::deadline::LevelOrder, booking: Optio...#9ea8095495
 types::fn Topology::degrades	fn degrades(&self) -> &[DegradeSpec<'a>]
 types::fn Topology::devices	fn devices(&self) -> &[DeviceSpec<'a>]
 types::fn Topology::displays	fn displays(&self) -> &[DisplaySpec<'a>]
