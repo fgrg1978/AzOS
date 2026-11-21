@@ -115,6 +115,7 @@ crates/drivers/iommu	0	0	0	0	1	0
 crates/drivers/kill-switch	0	0	0	0	1	0
 crates/drivers/kit	10	8	0	0	0	67
 crates/drivers/lx/emul	18	12	0	6	0	-
+crates/drivers/lx/ids	0	0	0	0	1	0
 crates/drivers/lx/loader	0	0	0	0	1	-
 crates/drivers/net	24	4	5	0	0	62
 crates/drivers/nvme	0	0	0	0	1	0
@@ -206,4 +207,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	480
+@unsafe-share	479
