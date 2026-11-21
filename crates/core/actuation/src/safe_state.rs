@@ -1,24 +1,84 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! When a watched device misses `deadline_ns`, the kernel (not the stalled
-//! driver) drives its declared safe op and holds it. A stop does not lift the
-//! hold. It lasts at least `B2_HOLD_MIN_MS`, then only [`release`] with the
-//! operator's signed warrant (`estop::verify_operator_release`) lifts it.
-//! Early or bad warrants are refused. Each miss, refusal, release, and
-//! compensation is one decision record. The hold does not survive reboot.
-//! [`release_from_frame`] is the `PKT_MODE` body that names the device.
+//! Deadline-or-safe-state (innovation B2), the half of the effect gate that
+//! outlives the call: what the kernel does when a device does not commit an
+//! effect by its deadline, and when an effect fails.
 //!
-//! An op that returns late is a miss too, driven by the caller after the op
-//! so the stop is the last write. A failed op is undone by the row's
-//! `compensate` op (`Rule::Compensation`).
+//! # The contract
 //!
-//! The watch table (`EFFECT_WATCH_SLOTS`) is lock-free: one compare-and-swap
-//! claims a slot, completion and [`sweep`] race, and exactly one handles the
-//! miss. A full table refuses the effect. [`sweep`] runs from `sys_wdt`, not
-//! the scheduler timer, so a stalled device is safe within one pass (500 ms)
-//! after its deadline. Drivers must not block or take a lock the stalled
-//! driver may hold. The device layer holds the pins too; [`release`] lifts
-//! that after its own hold.
+//! A reversible effect with a declared deadline (the op's `#[deadline_ns]`,
+//! carried in [`crate::effect_gate::Timing`]) is **watched** from the moment
+//! the gate admits it until the device op returns. If the op has not returned
+//! by `deadline_ns`, the KERNEL drives the device to its declared safe state
+//! (the `safe_state` op of the topology's `[device.*]` row) through its own
+//! hold on the device, not through the driver: the driver is the thing that
+//! stalled. That is one `Rule::SafeState` record, whether the drive worked
+//! (verdict admit) or could not be done (refuse: no such op for the kind, or
+//! the kind's driver says no).
+//!
+//! # The hold
+//!
+//! From the drive on the device is **held**: a further reversible effect is
+//! refused with a receipt, and only stops pass. A stop does NOT lift the
+//! hold, from whichever path (the ring-3 op, the PID loop, `rt_motor_task`,
+//! the e-stop): a device that stalled once is not trusted again because
+//! somebody told it to stop. The hold lasts at least `B2_HOLD_MIN_MS` (Kconfig)
+//! from the last drive, and afterwards only [`release`] lifts it, with the
+//! operator's signed warrant, the same proof and the same key path that
+//! release the e-stop latch (`estop::verify_operator_release`: Ed25519, a
+//! nonce strictly newer than the last accepted one, persisted). A release
+//! that arrives inside the minimum hold, or with a warrant that does not
+//! verify, is refused, and every refusal and every release is one
+//! `Rule::SafeState` record. The operator reaches [`release`] on the companion
+//! link and the UART bridge, as a `PKT_MODE` reset frame that names the
+//! device ([`release_from_frame`]). The hold is volatile (it does not survive a
+//! reboot, which re-initialises the device); the records are in the flight
+//! recorder.
+//!
+//! An op that returns, but late, is a miss too: the caller that finds its own
+//! watch overdue at completion is the one that drives the device, after its
+//! op, so the stop is the last write.
+//!
+//! A reversible effect whose op FAILS (the device reports it did not take
+//! it) is undone by the `compensate` op of the row, run by the kernel:
+//! `Rule::Compensation`, admit when it ran, refuse when the row declares no
+//! inverse or the kind's driver refuses it.
+//!
+//! # Who runs what
+//!
+//! * **The watch** is a small table of in-flight effects
+//!   (Kconfig `EFFECT_WATCH_SLOTS`), lock-free: a slot is claimed by one
+//!   compare-and-swap, filled, and published with a release store;
+//!   completion and the sweep race for it with one compare-and-swap each, and
+//!   the winner is the only one that handles the miss, so there is exactly
+//!   one record per missed effect. A full table refuses the effect (fail
+//!   closed): an effect that cannot be watched is not issued.
+//! * **The timer is the system watchdog's pass** ([`sweep`], called by
+//!   `sys_wdt` on every pass), not the scheduler's timer heap, which a stalled
+//!   or starved scheduler would take down with the thing being watched. The
+//!   price is the pass period: a stalled device is driven to its safe state
+//!   within `deadline + one pass` (500 ms), not at the deadline. A device
+//!   whose deadline is shorter than the pass period is covered by the late
+//!   completion above only when the stalled op returns.
+//! * **The drivers** are per kind ([`register`]): a function that drives a
+//!   device of the kind to a safe-state op, one that runs a compensating op,
+//!   and one that lifts what the drive holds in the device layer. They run in
+//!   the watchdog's task (a real-time task) or in the caller's context, so
+//!   they must not block or take a lock the stalled driver may hold (the
+//!   motor's drive is `azos_robot::motor_safe_state`, which takes none and
+//!   may run on any hart at any time).
+//! * **The device layer holds the drive too.** The motor's drive holds the
+//!   wheel's pins and PWM channel at the coast (`azos_drv_gpio::hold`,
+//!   `azos_drv_actuator::pwm_hold`): a command that was admitted before the
+//!   hold and is still on its way to the pins, or any path that does not
+//!   cross this gate, cannot write over it. [`release`] lifts that hold with
+//!   the device's (the kind's release driver), after its own.
+//!
+//! # Cost
+//!
+//! Per watched effect: one slot claim (a compare-and-swap), three relaxed
+//! stores, one release store, one compare-and-swap to complete, two clock
+//! reads. Unwatched effects (stops, effects with no deadline) pay none of it.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -64,6 +124,8 @@ pub const COMP_RAN: u64 = 0;
 pub const COMP_NO_INVERSE: u64 = 1;
 pub const COMP_REFUSED: u64 = 2;
 
+// ── Kind drivers ────────────────────────────────────────────────────────
+
 /// Drive device `subject` of a kind with `op` (a kind-specific code, from 1;
 /// 0 is "none declared" and never reaches a driver). `true` when it was done.
 pub type DriveFn = fn(subject: u16, op: u8) -> bool;
@@ -105,6 +167,8 @@ pub fn can_drive(kind: u8) -> bool {
     (kind as usize) < MAX_KINDS && REGISTERED.load(Ordering::Acquire) & (1 << kind) != 0
 }
 
+// ── Devices held in their safe state ────────────────────────────────────
+
 /// Per kind and device, the timer tick the kernel last drove it to its safe
 /// state, or 0 when it is not held. The hold is not a bit but a time: the
 /// minimum hold is measured from it.
@@ -121,6 +185,7 @@ fn held_cell(kind: u8, subject: u16) -> Option<&'static AtomicU64> {
     HELD_SINCE.get(kind as usize)?.get(subject as usize)
 }
 
+// REQ: SC-GATE-007
 /// Does the device sit in its safe state after a missed deadline?
 pub fn held(kind: u8, subject: u16) -> bool {
     matches!(held_cell(kind, subject), Some(c) if c.load(Ordering::Acquire) != 0)
@@ -154,6 +219,7 @@ pub enum ReleaseError {
     NoWarrant(ReleaseDenial),
 }
 
+// REQ: SC-SAFE-002
 /// Lift the hold of device `subject` of `kind`, with the operator's signed
 /// warrant (`nonce`, `sig`: the message and the key of the e-stop release).
 ///
@@ -232,7 +298,7 @@ pub const HOLD_RELEASE_BODY_BYTES: usize = RELEASE_PROOF_BYTES + 3;
 /// is a hold release and nothing else: it never reaches the e-stop latch or
 /// degraded mode, so one warrant cannot do both. Any other length is not
 /// this frame (`None`): the bare reset request and the e-stop release proof
-/// stay the other lengths.
+/// keep their historical shapes.
 ///
 /// The warrant is checked as the e-stop release's is
 /// (`verify_operator_release_of`, called by [`release`]), in that one place
@@ -260,6 +326,8 @@ pub fn clear_holds_for_test() {
         }
     }
 }
+
+// ── The watch table ─────────────────────────────────────────────────────
 
 const FREE: u64 = 0;
 const ARMED: u64 = 1;
@@ -428,6 +496,7 @@ pub fn complete(t: Ticket) -> bool {
     false
 }
 
+// REQ: SC-SAFE-001
 /// The system watchdog's pass: drive every device whose watched effect is
 /// overdue at `now` (timer ticks) to its safe state. Returns how many.
 /// Called from the watchdog's task, never from an interrupt.
@@ -456,6 +525,7 @@ pub fn watching() -> usize {
     TABLE.iter().filter(|s| s.state.load(Ordering::Relaxed) & 3 != FREE).count()
 }
 
+// REQ: SC-SAFE-001
 /// Drive the device of `w` to its safe state. `false` when the kind has no
 /// driver, or it refused.
 fn drive_safe(w: &Watched) -> bool {
@@ -478,6 +548,7 @@ fn handle_miss(w: &Watched) {
     );
 }
 
+// REQ: SC-GATE-007
 /// An effect asked for a device held in its safe state: refused. The receipt
 /// is a `Rule::SafeState` record; 0 when decision records are off.
 pub fn refuse_held(e: &Effect) -> u64 {

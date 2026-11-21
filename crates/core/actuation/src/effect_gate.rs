@@ -1,53 +1,194 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Write-ahead receipts: [`issue`] runs the device op only after its record is
-//! committed to this CPU's flight-recorder queue. A record with no effect (a
-//! stop between the two) is the only other state, and it is harmless. The op
-//! is a closure, so nothing issues without committing.
+//! Write-ahead receipts (innovation B1): the effect gate issues a device op
+//! only AFTER the record that describes it is committed to the flight
+//! recorder (its CPU's queue). Every effect that reached a device therefore has a
+//! record; a record without an effect (the machine stopped between the two)
+//! is the only other state a stop can leave, and it is harmless.
 //!
-//! [`Class::Safe`] (stop, brake, coast) is never refused. Its record uses the
-//! safety reserve down to [`crate::logger::STOP_KEEPS_FREE`]; past that the
-//! effect still runs and is counted unrecorded (a warning at each power of
-//! two). [`Class::Reversible`] is refused when the queue holds
-//! [`crate::logger::ORDINARY_QUEUE_LIMIT`] records; the
-//! [`crate::logger::QUEUE_SAFETY_RESERVE`] slots above stay for safety records.
-//! Nothing is evicted; durability is the flusher's. [`Class::Irreversible`]
-//! (Kconfig `EFFECT_IRREVERSIBLE_DURABLE`) is an unlink, a cut, a rename-over,
-//! a snapshot drop, or the OTA slot switch: [`logger::commit_effect_record_durable`]
-//! makes the record durable before the op, on every row including `full`, and
-//! the effect is refused ([`Why::NotDurable`]) when that fails or there is no
-//! recorder. With the option off those effects are reversible. With no recorder
-//! a safe or reversible effect still runs, counted unrecorded.
+//! [`issue`] takes the device op as a closure and runs it itself, so the order
+//! is structural: there is no call that issues without committing.
 //!
-//! A reversible effect may carry a [`Timing`]. [`issue`] refuses one whose
-//! placement plus `commit_ns` cannot fit its deadline (`Rule::EffectDeadline`)
-//! and one whose device is held (`Rule::SafeState`). An admitted effect is
-//! watched ([`crate::safe_state`]); a miss drives the safe op, a failed op the
-//! `compensate` op. A stop is not watched. Only the kinds [`class_of`] names
-//! are irreversible.
+//! # Classes
 //!
-//! Provenance ([`set_provenance_probe`]): a reversible effect is held to the
-//! meet of every principal its data passed through, tighter than the issuer's
-//! own envelope. The gate never rewrites an effect. `Full` restricts nothing;
-//! `Cautious` and `Slow` refuse a motor whose duty (`a1`) exceeds
-//! [`ENVELOPE_DUTY_CAP_PCT`]; `Contained` admits no reversible effect. A
-//! refusal is `Rule::ProvenanceMeet` (`[contributors, label, meet]`). A stop
-//! is never refused. No probe or an empty label changes nothing. A label
-//! holding [`LABEL_AGENT`] never takes the unrecorded `full` path.
+//! * [`Class::Safe`]: the effect moves a device toward its safe state (stop,
+//!   brake, coast). It is NEVER refused: a task entitled to drive must always
+//!   be able to stop, and a full queue must not make the machine unstoppable
+//!   (`motor_host.rs`, `motor.rs`). Its record uses the safety reserve (owner
+//!   decision 16-10: a stop is always recorded), down to the last
+//!   [`crate::logger::STOP_KEEPS_FREE`] slots, which stay for the safety
+//!   records proper so a loop of stops cannot fill the e-stop's slots. Past
+//!   that limit the effect still goes ahead and its record is lost, counted
+//!   as unrecorded (a warning at each power of two). The one place the promise
+//!   gives way, on purpose, and it gives way toward safety.
+//! * [`Class::Reversible`]: the record must be queued. A queue holding
+//!   [`crate::logger::ORDINARY_QUEUE_LIMIT`] records REFUSES the effect with a
+//!   receipt; the [`crate::logger::QUEUE_SAFETY_RESERVE`] slots above stay for
+//!   the safety records (e-stop, release, latch). Nothing is evicted from a
+//!   queue, so a committed record leaves RAM only when the flusher wrote it.
+//!   Durability is the flusher's, a flush interval later.
+//! * [`Class::Irreversible`] (Kconfig `EFFECT_IRREVERSIBLE_DURABLE`): an
+//!   unlink, a cut below a file's size, a rename over an existing file, a
+//!   snapshot drop and the OTA slot switch, which no later
+//!   effect undoes. Its record is made DURABLE before the op: queued as a
+//!   reversible one is, then the caller flushes and waits for the fsync that
+//!   covers it ([`logger::commit_effect_record_durable`]). It is recorded on
+//!   every envelope row, `full` included, and is refused when the record
+//!   cannot be queued or made durable (a queue at its limit after the
+//!   caller's own drain, a flush that failed, a caller that may not block):
+//!   the caller of an unlink sees the refusal, the medium is untouched. Cost:
+//!   one flush and fsync per such effect, on the non-real-time path only.
+//!   With no recorder (the logger is off: no medium opened) it is refused the
+//!   same way, [`Why::NotDurable`]: an unlink must not leave no record because
+//!   the record had nowhere to go.
+//!   With the option off nothing is irreversible: these effects are
+//!   reversible, held to their row and, on a `full` row, not recorded.
 //!
-//! [`KIND_STORAGE_DELETE`], [`KIND_NET_EGRESS`], [`KIND_CONFIG_WRITE`],
-//! [`KIND_OTA_APPLY`], and [`KIND_RT_TIME`] are also held to the Domain's
-//! `[envelope.NAME]` row ([`set_envelope_probe`]). The tighter of the row and
-//! the meet decides. No row answers [`ENVELOPE_FULL`]. A `full` row with no
-//! meet records nothing, except [`Class::Irreversible`] and an agent's effect.
-//! Wire: delete `subject` is `DeleteOp`, `a0` the volume; egress `subject` is
-//! the port, `a0` the address, `a1` the `DestClass` (first packet only);
-//! config `subject` is `ConfigOp`, `a0`/`a1` the key's first eight bytes; ota
-//! `subject` is `OtaOp`, `a0` the slot; rt `a0` is density in ppm against
-//! `RT_CEILING_PPM`.
+//! # Deadline and safe state (innovation B2)
 //!
-//! A refusal is a decision record whose id is the receipt. The issue path
-//! writes one recorder record and no decision record.
+//! A reversible effect may carry a [`Timing`]: the op's declared deadline, the
+//! driver's placement latency and the device row's `commit_ns`. [`issue`]
+//! refuses an effect whose placement latency plus commit time cannot fit its
+//! deadline (`Rule::EffectDeadline`, with a receipt) before anything is
+//! recorded or issued, and a device held in its safe state takes stops only
+//! (`Rule::SafeState` receipt). An admitted effect is watched until its op
+//! returns ([`crate::safe_state`]): a miss drives the device to its declared
+//! safe state, run by the kernel. An op that reports failure is undone by the
+//! row's `compensate` op (`Rule::Compensation`). A stop is never refused by
+//! any of this and is not watched.
+//!
+//! No motor or SoC effect is irreversible (a duty, a direction, a clock): only
+//! the storage and update kinds [`class_of`] names are.
+//!
+//! With no recorder (the logger is off: no medium opened) a safe or reversible
+//! effect goes ahead and is counted as unrecorded: the boot says "console is
+//! the record" on such a board.
+//!
+//! # Provenance (innovation B4)
+//!
+//! A reversible effect is held to the envelope of every principal the data
+//! behind it passed through, not only to the issuer's own. The kernel keeps a
+//! label per task (the set of principal kinds in the request it is serving
+//! and in the answers it has read, `azos_ipc::endpoint::label`) and the
+//! envelope each kind is held to (the most restrictive `envelope` of any
+//! SCHED.TOML class that declares it); [`set_provenance_probe`] is the seam
+//! that reads both, installed by the kernel. [`issue`] asks it for the label
+//! of `e.tid` and the MEET of the label's envelopes (the most restrictive),
+//! and applies that level before anything else:
+//!
+//! * `Full` (0): no restriction.
+//! * `Cautious` (1), `Slow` (2): the effect must fit the level's ceiling. The
+//!   gate admits or refuses, it never rewrites an effect, so a motor effect
+//!   whose duty percent (`a1`) is above [`ENVELOPE_DUTY_CAP_PCT`] is refused
+//!   and its issuer retries lower; any other kind has no magnitude to compare
+//!   and passes.
+//! * `Contained` (3): no reversible effect at all.
+//!
+//! So a value the LLM brain (the companion) touched is held to the companion's slow envelope even
+//! when a fully rated planner (an envelope `full` class) issues the effect: the
+//! planner's label carries the companion's kind. A refusal is
+//! `Rule::ProvenanceMeet` (numbers `[contributors, label, meet]`) with a
+//! receipt, and a stop is never refused. Without a probe, or with an empty
+//! label, nothing changes.
+//!
+//! A label holding an agent ([`LABEL_AGENT`]) never takes the unrecorded
+//! `full` path of the row kinds below: an agent's effect has a record or is
+//! refused, even when its class's envelope is `full`.
+//!
+//! # Storage and network envelopes
+//!
+//! Two more kinds are held to the Domain's `[envelope.NAME]` row of the signed
+//! topology, the row of the scheduler class the Domain's task was seeded from:
+//! [`KIND_STORAGE_DELETE`] (row kind `delete`) and [`KIND_NET_EGRESS`] (row
+//! kind `egress`). The device layer that owns the effect asks the gate before
+//! it acts, through a hook the kernel installs (`azos_fs`'s delete gate, the
+//! socket layer's egress gate; `gate::install`), so those crates do not
+//! depend on this one.
+//!
+//! * `storage_delete`: `subject` is the op (`azos_common::envelope::DeleteOp`:
+//!   a truncate to below the file's size, a rename over an existing file, an
+//!   unlink, the drop of an azvol snapshot), `a0` the volume (the VFS mount
+//!   index, or the first four bytes of a bare azvol's uuid).
+//! * `net_egress`: the Domain's first packet to a destination that is not this
+//!   node, by connect, or by `sendto` to a destination the socket has not yet
+//!   cleared (the socket layer caches that per socket). `subject` is the
+//!   destination port, `a0` the address (IPv4; IPv6 its last four bytes), `a1`
+//!   the destination class (`azos_common::envelope::DestClass`). It is the
+//!   first packet the Domain starts: the replies of an accepted TCP stream
+//!   are not gated.
+//!
+//! The row's level is a ceiling per op and per class
+//! (`DeleteOp::permitted`, `DestClass::permitted`); the provenance meet
+//! applies to them too, the more restrictive of the two deciding. A refusal is
+//! `Rule::EnvelopeDelete` or `Rule::EnvelopeEgress` (numbers
+//! `[op, volume, level]` and `[dest, class, level]`) with a receipt, or
+//! `Rule::ProvenanceMeet` when the meet is the binding limit. The probe
+//! ([`set_envelope_probe`]) answers [`ENVELOPE_FULL`] for a Domain with no
+//! row, a task seeded from no row, or no topology, so the kernel's own work
+//! (OTA, package apply, the log's rotation) and every image whose rows say
+//! `full` behave as before, except that an irreversible effect
+//! ([`Class::Irreversible`]) is recorded durably under `full` too, the
+//! kernel's own unlinks and OTA switch included.
+//!
+//! **Cost.** A delete or egress held by no envelope (level `full`, no meet)
+//! adds the probe and nothing else: no record, no queue slot, so a full queue
+//! cannot refuse an unlink on a dev image. The exception is an effect of
+//! [`Class::Irreversible`] (every delete op, the OTA switch, with
+//! `EFFECT_IRREVERSIBLE_DURABLE`): it is recorded durably under every row. An
+//! agent's effect, and one held by a restriction that lets it through, take
+//! the ordinary reversible path: its
+//! record is committed first, and a queue at its limit refuses it
+//! ([`Why::RingFull`]), as for any reversible effect.
+//!
+//! # Configuration, update and real-time-time envelopes
+//!
+//! Three more kinds are held to a row the same way, from the sites that
+//! cannot depend on this crate (`azos_common::envelope::asked`, installed by
+//! `envelope.rs`):
+//!
+//! * [`KIND_CONFIG_WRITE`] (row kind `config`): a write of a configuration key.
+//!   `subject` is the op (`ConfigOp`: a tuning key, a key that arms or disarms
+//!   a guard, a key that opens a way in or changes what boots), `a0` and `a1`
+//!   the first eight bytes of the key.
+//! * [`KIND_OTA_APPLY`] (row kind `ota`): a step of applying an update,
+//!   staging into the inactive slot or switching the boot record to it
+//!   (`OtaOp`). `subject` is the op, `a0` the slot.
+//! * [`KIND_RT_TIME`] (row kind `rt_time`): a real-time reservation
+//!   (`rt::reserve`). `a0` is its density in parts per million of a hart; the
+//!   row's level is the most one reservation may take
+//!   (`azos_common::envelope::RT_CEILING_PPM`).
+//!
+//! A refusal is `Rule::EnvelopeConfig`, `Rule::EnvelopeOta` or
+//! `Rule::EnvelopeRtTime` (numbers `[op, key, level]`, `[op, slot, level]` and
+//! `[asked_ppm, ceiling_ppm, level]`) with a receipt, or `Rule::ProvenanceMeet`
+//! when the data's meet is the binding limit. Cost and the `full` fast path are
+//! the delete and egress kinds'.
+//!
+//! # The receipt
+//!
+//! A refusal is a decision record (`azos_decision`; `Rule::EffectRecord` for a
+//! full queue or watch table, see [`Why`] for the others) and its id is the
+//! receipt: `why <id>` shows the effect, the reason and how many records were
+//! queued. The refusal path and the B2 miss and compensation paths
+//! ([`crate::safe_state`]) are the only places that write a decision record;
+//! the issue path writes one recorder record and nothing else.
+//!
+//! # Cost on the issue path
+//!
+//! A reversible effect adds to the device op: one clock read and an
+//! interrupts-off section with four atomic read-modify-writes (its CPU
+//! queue's writer handle taken and given back, the number, the held count),
+//! two sequentially consistent stores of the queue's writing flag, a 40-byte
+//! slot store and the head's release, and, past the flush watermark only, a
+//! wake of the log flusher. The number and the held count are two cache lines
+//! every CPU's pushes share. No lock, no I/O, no
+//! allocation. Kconfig `EFFECT_WRITE_AHEAD` off: the gate is not installed and
+//! the op pays none of it.
+//!
+//! A reversible effect with a declared deadline adds the watch ([`crate::safe_state`]):
+//! two clock reads, one compare-and-swap to claim a slot and one to release
+//! it, four stores. Its admission is two loads and a compare. A stop pays
+//! none of it but one load (the held mask) after its op.
 
 #[cfg(not(feature = "effect-issue-before-commit-canary"))]
 use core::sync::atomic::AtomicU32;
@@ -332,8 +473,10 @@ fn unrecorded(e: &Effect) {
 }
 
 /// The rule, subject and numbers of the decision record that refuses `e` for
-/// `why`, so [`issue`] and [`dry_run`] name the same record. `at` is the
-/// refusing queue's index (bits 32..) and length (bits 0..31) for `RingFull`.
+/// `why`: the one place they are decided, so the refusal [`issue`] writes and
+/// the receipt [`dry_run`] returns are the same record. `at` is the refusing
+/// queue's index (bits 32..) and length (bits 0..31) for `RingFull`.
+// REQ: SC-GATE-005 SC-GATE-006 SC-GATE-007
 fn refusal_parts(e: &Effect, t: &Timing, why: Why, at: u64) -> (Rule, u32, [u64; 3]) {
     let effect = (e.kind as u64) << 8 | e.class as u64;
     match why {
@@ -369,6 +512,7 @@ fn refusal_parts(e: &Effect, t: &Timing, why: Why, at: u64) -> (Rule, u32, [u64;
 
 /// Write the refusal record of `e` and return its receipt (`at`: see
 /// [`refusal_parts`]).
+// REQ: SC-GATE-003
 fn refuse(e: &Effect, t: &Timing, why: Why, at: u64) -> Refusal {
     let (rule, subject, n) = refusal_parts(e, t, why, at);
     Refusal { receipt: azos_decision::record_receipt(rule, Verdict::Refuse, subject, n), why }
@@ -383,6 +527,7 @@ fn provenance(tid: u32) -> (u32, u8) {
     }
 }
 
+// REQ: SC-GATE-001
 /// Issue an effect of a kind the robot provider owns (a payload actuator, an
 /// ESC channel) with no deadline and no safe-state entry: its record is
 /// committed, then `op` runs. `false` when no provider serves `kind` or the
@@ -401,6 +546,7 @@ pub fn issue_served(e: &Effect, op: &mut dyn FnMut() -> bool) -> bool {
     issue(e, &Timing::NONE, || ((), op())).is_ok()
 }
 
+// REQ: SC-GATE-004
 /// The record's publish is a release store to RAM; the op's MMIO store that
 /// follows is not ordered after it on aarch64 or riscv64 without this.
 #[cfg(not(feature = "effect-issue-before-commit-canary"))]
@@ -427,23 +573,43 @@ pub fn level_of(tid: u32, kind: u8) -> u8 {
     provenance(tid).1.max(row_level(&e))
 }
 
-/// Commit `e`'s record, or refuse it, for a device write the caller runs next.
-/// A [`Class::Safe`] effect is never refused. Returns once the record is queued
-/// or the effect is refused; it cannot see the write that follows (the rows
-/// under `effect-after-write-canary` write first).
+/// Commit `e`'s record, or refuse it, for a device write the CALLER runs next:
+/// [`issue`] with an op that does nothing. A framework manager that owns its
+/// register write (`azos_soc`) cannot hand it over as a closure across its
+/// own sink trait, so the order is kept by the manager: it calls this, and
+/// only on `Ok` does it write. A [`Class::Safe`] effect is never refused.
 ///
-/// [`Why::Held`] cannot fire for SoC kinds: their `subject` is a provider/op
-/// wire word, and the safe-state tables stop at `safe_state::MAX_KINDS`
-/// (`KIND_MOTOR + 1`), below every SoC kind.
+/// # What is and is not enforced here
+///
+/// This function enforces that the record is queued (or the effect is
+/// refused) when it returns; it cannot see the write that follows. That the
+/// write does not come first is the manager's property, and it is tested there
+/// (`tests/host/soc-tests`, the rows that go red under the feature
+/// `effect-after-write-canary`, which makes every manager write first).
+///
+/// # No safe-state entry can alias these kinds
+///
+/// A [`Class::Reversible`] effect is refused with [`Why::Held`] when
+/// `safe_state::held(kind, subject)` is set. For the SoC kinds `subject` is the
+/// framework's wire word (provider index in the high byte, op in the low one),
+/// a different space from the motor's wheel numbers, so a held bit of that
+/// space would refuse a clock change for the wrong reason. It cannot exist:
+/// the safe-state tables are sized to the kinds that have a safe state
+/// (`safe_state::MAX_KINDS`, which is `KIND_MOTOR + 1` and checked at compile
+/// time to be below every SoC kind), so `held` is false and `can_drive` is
+/// false for kinds 2..6, and no watch is ever armed for them.
 pub fn record(e: &Effect) -> Result<(), Refusal> {
     issue(e, &Timing::NONE, || ((), true))
 }
 
-/// Commit a record nothing may refuse or delay: the operator's RC override.
-/// [`Route::Safe`] whatever `e.class` says: recorded down to the stop limit,
-/// otherwise counted unrecorded. Never a refusal, a decision record, or a
-/// flush. The driving loop still holds it to halt, the envelope, and a held
-/// wheel. `true`: recorded.
+/// Commit the record of an effect a human commands, which nothing may refuse
+/// or delay: the operator's RC override, which drives in place of the command
+/// channel (`azos_safety_core::enforce`). The admission of [`Route::Safe`],
+/// whatever `e.class` says: recorded while the queue has room down to the stop
+/// limit, otherwise lost and counted as unrecorded; never a refusal, a
+/// decision record or a flush. The judge's rules are not applied: the loop
+/// that drives from the override holds it to the halt rule, the envelope and a
+/// held wheel on every write. `true`: recorded.
 pub fn record_unrefused(e: &Effect) -> bool {
     let refusable = cfg!(feature = "unrefused-refusable-canary");
     let committed = matches!(logger::commit_effect_record(e.payload(), refusable), EffectCommit::Committed(_));
@@ -454,10 +620,16 @@ pub fn record_unrefused(e: &Effect) -> bool {
     committed
 }
 
-/// Issue `e`: commit its record, then run `op`, or refuse without running it.
-/// `op` returns its result and whether the device took the effect. A failed
-/// reversible op is undone by `t.compensate_op`. Order: held, deadline, watch,
-/// record, `op`, then complete or compensate.
+// REQ: SC-GATE-001 SC-GATE-002 SC-GATE-003 SC-GATE-005 SC-GATE-006 SC-GATE-007 SC-REC-003
+/// Issue `e`: commit its record, then run `op` (the device write) and return
+/// its result; or refuse, without running `op`.
+///
+/// `op` returns its result and whether the device took the effect (`false`:
+/// it failed). A reversible effect whose op failed is undone by
+/// `t.compensate_op`. Order, for a reversible effect: a held device is
+/// refused, then the deadline admission, then the watch is armed, then the
+/// record is committed, then `op` runs, then the watch is taken down (or the
+/// miss handled) and a failure compensated.
 pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Result<R, Refusal> {
     // Gate canary (host suites only, feature `effect-issue-before-commit-canary`):
     // the op first, the record after. `actuation-tests` must go red under it.
@@ -576,7 +748,9 @@ fn judge(e: &Effect, t: &Timing) -> Result<Route, Why> {
         Class::Safe => Ok(Route::Safe),
         Class::Reversible | Class::Irreversible => {
             let (label, meet) = provenance(e.tid);
-            // Row and provenance both hold: the tighter level decides, a tie is the data's.
+            // The Domain's own row (storage delete, network egress) and
+            // the data's provenance hold an effect together: the more
+            // restrictive level decides, and a tie is the data's.
             let row = row_level(e);
             let level = meet.max(row);
             if level != 0 && !within(e, level) {
@@ -620,10 +794,16 @@ pub struct Receipt {
 /// route (0 stop, 1 bare, 2 recorded, 3 recorded and watched, 4 durable) and 0.
 pub const ADMIT_RULE: Rule = Rule::EffectRecord;
 
-/// The receipt [`issue`] would give `e` now, with no state change. Runs
-/// [`judge`], then looks for the watch slot and queue room `issue` would take.
-/// A stop is admitted. A queue or envelope that changes afterwards changes the
-/// real call. A writer handle held on another CPU (`RecorderBusy`) reads as room.
+/// "Would you admit this effect?": the receipt [`issue`] would give `e` right
+/// now, with no effect and no state change: no record queued, no watch armed,
+/// no decision record written, nothing issued. It runs [`judge`], the code
+/// `issue` runs, then looks for the watch slot and the queue room `issue`
+/// would take. A stop is admitted, as `issue` never refuses one.
+///
+/// The answer holds for the moment it is asked: a queue that fills or an
+/// envelope that tightens afterwards changes the real call's. The one thing
+/// it cannot see is a recorder writer handle held by another CPU at that
+/// instant (`RecorderBusy`), which reads as room.
 pub fn dry_run(e: &Effect, t: &Timing) -> Receipt {
     let effect = (e.kind as u64) << 8 | e.class as u64;
     let admit = |route: u64| Receipt {
