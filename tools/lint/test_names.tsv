@@ -271,7 +271,7 @@ tests/host/flight-tests/src/lib.rs	9
 tests/host/fs-tests/src/azvol_aead.rs	17
 tests/host/fs-tests/src/azvol_cow.rs	23
 tests/host/fs-tests/src/azvol_format.rs	38
-tests/host/fs-tests/src/azvol_mount.rs	31
+tests/host/fs-tests/src/azvol_mount.rs	30
 tests/host/fs-tests/src/beneath_defaults.rs	2
 tests/host/fs-tests/src/block_order.rs	4
 tests/host/fs-tests/src/capdir.rs	10
