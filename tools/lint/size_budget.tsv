@@ -11,11 +11,11 @@ aarch64-microvm	.rodata	386936
 aarch64-microvm	.data	510472
 aarch64-microvm	.bss	1079376
 aarch64-microvm	reason	next next-b332-b361: accumulated growth of its reviewed fronts
-riscv64-qemu	.text	3064426
-riscv64-qemu	.rodata	537952
-riscv64-qemu	.data	546360
-riscv64-qemu	.bss	2371456
-riscv64-qemu	reason	next next-b332-b361: accumulated growth of its reviewed fronts
+riscv64-qemu	.text	3069614
+riscv64-qemu	.rodata	543288
+riscv64-qemu	.data	547768
+riscv64-qemu	.bss	2375552
+riscv64-qemu	reason	integration of f/s2idle, f/sysimg, f/decision-id-domain, f/lx-native-free, f/secure-defaults, f/ipc-port-lock: freezer and wake sets, sealed system image window, decision-id key, lx-free gating, ssh/login rule; .rodata +5336 B, .data +1408 B
 x86_64-microvm	.text	2759049
 x86_64-microvm	.rodata	192304
 x86_64-microvm	.data	682040
