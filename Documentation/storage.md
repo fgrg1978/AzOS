@@ -431,7 +431,8 @@ Source: `crates/drivers/api/src/block.rs`,
 
 `crates/fs/src/fat32.rs` is the FAT32 driver. It sits on a shared block
 cache (`bcache.rs`) and is mounted through the `FileSystem` trait
-(`crates/fs/src/vfs.rs`).
+(`crates/fs/src/vfs.rs`). A FAT handle names a path, not a file, and may go stale: once
+the path is unlinked or replaced it names whatever file holds the path then.
 
 ### The journal
 
@@ -867,8 +868,14 @@ calls `azvol_mount::mount_rows`. For each row, in order:
 
 `AzvolFs` implements `FileSystem` as a streaming backend; its file key is the
 path beneath the mount point (no `.` or `..`, no empty component, at most
-`PATH_KEY_LEN` (64) bytes). It is not page-cached. The volume sits behind a
-`Claim`, not a lock, because its owner waits on the device while holding it.
+`PATH_KEY_LEN` (64) bytes). An open descriptor keeps the inode instead
+(`FileSystem::handle_key`: inode number and `igen`, the slot's generation): it
+follows its file across a rename, and once the file is unlinked, renamed over
+or its slot holds another file, every read, write, truncate and stat of it
+answers `FsErr::Stale` (`CapStale` to ring 3), never an end of file or another
+file's bytes. Authority stays with the path the open was checked against. It is
+not page-cached. The volume sits behind a `Claim`, not a lock, because its owner
+waits on the device while holding it.
 
 **Only `fsync` and `sync` commit.** Nothing commits on its own: no timer, no
 size threshold. A writer that never calls `fsync` loses what it wrote at a power
@@ -879,8 +886,8 @@ owner's multi-file change durable. If the owner exits without committing
 (`Env::alive` says so; task ids are never reused), the next change or commit by
 any task discards the transaction, which is what a power cut at that point
 would have done. Reads see the open transaction's writes. `rename` is its own
-atomic unit: it commits the caller's earlier changes, then copies and removes
-inside one group and commits that. No snapshot or caller-opened change group is
+atomic unit: it commits the caller's earlier changes, then moves the entry (the
+same inode under the new name) inside one group and commits that. No snapshot or caller-opened change group is
 reachable through `AzvolFs`.
 
 Source: `crates/fs/src/azvol/mod.rs`, `crates/fs/src/azvol/layout.rs`,
