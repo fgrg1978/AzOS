@@ -3,7 +3,7 @@
 //! Admission and relocation of a verified module's object.
 
 use azos_drvkit::az::{self, grant, Note};
-use azos_lx_loader::{Isa, Layout, Loaded, Module, Window};
+use azos_relobj::{Isa, Layout, Loaded, Module, Window};
 
 use crate::binding::Slot;
 use crate::stubs::{self, STUB_LEN, WORD_LEN};

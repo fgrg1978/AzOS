@@ -86,16 +86,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "azos_lx_loader"
-version = "0.1.0"
-
-[[package]]
 name = "azos_personality"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_limits",
 ]
+
+[[package]]
+name = "azos_relobj"
+version = "0.1.0"
 
 [[package]]
 name = "azos_rings"
@@ -182,8 +182,8 @@ version = "0.1.0"
 dependencies = [
  "azos_libsys",
  "azos_limits",
- "azos_lx_loader",
  "azos_personality",
+ "azos_relobj",
  "azos_ualloc",
  "lx_emul",
 ]

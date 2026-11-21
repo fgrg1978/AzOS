@@ -57,7 +57,7 @@ crates/core/limits/robot	0	0	0	0	1	0
 crates/core/limits/storage	0	0	0	0	1	0
 crates/core/limits/sys	0	0	0	0	1	0
 crates/core/linux-abi	0	0	0	0	1	0
-crates/core/lx-loader	0	0	0	0	1	0
+crates/core/relobj	0	0	0	0	1	0
 crates/core/mm	326	50	13	0	0	82
 crates/core/ota	0	0	0	0	0	0
 crates/core/percpu	2	4	1	0	0	74

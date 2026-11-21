@@ -38,7 +38,7 @@ version = "0.1.0"
 dependencies = [
  "azos_crypto",
  "azos_drvkit",
- "azos_lx_loader",
+ "azos_relobj",
 ]
 
 [[package]]
@@ -161,7 +161,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "azos_lx_loader"
+name = "azos_relobj"
 version = "0.1.0"
 
 [[package]]
@@ -353,7 +353,7 @@ dependencies = [
  "azos_ina219",
  "azos_libsys",
  "azos_limits",
- "azos_lx_loader",
+ "azos_relobj",
 ]
 
 [[package]]
