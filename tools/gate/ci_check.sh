@@ -13445,6 +13445,23 @@ host_job host_canary_row "lazy fp: exited task canary" arch-api-tests lazy-fp-fr
 host_job host_canary_row "lazy fp: acquire canary" arch-api-tests lazy-fp-acquire-canary the_next_task_s_state_is_loaded_before_it_runs
 host_job host_canary_row "lazy fp: replace area canary" arch-api-tests lazy-fp-replace-area-canary a_replaced_state_reaches_the_area_and_the_live_registers
 host_job host_canary_row "lazy fp: scrub canary" arch-api-tests lazy-fp-scrub-canary a_released_state_is_scrubbed
+# Partitions and time protection (arch/api/src/qos.rs, arch/*/src/ext/qos.rs,
+# crates/core/sched/src/timeprot.rs, boot_admission::partition_step): each
+# canary puts back one hole its test closes. The pass rows are the suites in
+# "host suites: all listed"; the hardware paths no machine here runs are
+# tools/lint/hw_rows_pending.tsv.
+host_job host_canary_row "qos: unfit tag masked canary" arch-api-tests qos-tag-masked-canary unfit_tag_is_refused
+host_job host_canary_row "qos: rdt clos unchecked canary" arch-tests rdt-clos-unchecked-canary rdt_tag_refuses_past_max
+host_job host_canary_row "qos: cbqri status ignored canary" arch-tests cbqri-status-ignored-canary cbqri_failed_request_refuses
+host_job host_canary_row "qos: mpam trapped probe canary" arch-tests mpam-probe-trap-ignored-canary mpam_trapped_probe_is_absent
+host_job host_canary_row "qos: unplanned id tagged canary" sched-wake-tests qos-unplanned-tag-canary effective_tag_refuses_unfit_ids
+host_job host_canary_row "partition: isolation claimed canary" topology-tests partition-claims-isolation-canary partition_without_hardware_not_isolated
+host_job host_canary_row "partition: refusal skipped canary" topology-tests partition-refuse-skipped-canary partition_without_hardware_not_isolated
+host_job host_canary_row "tp: group not inherited canary" sched-wake-tests tp-group-not-inherited-canary child_inherits_protection_group
+host_job host_canary_row "tp: no flush canary" sched-wake-tests tp-no-flush-canary protect_runs_flush_and_pad
+host_job host_canary_row "tp: no record canary" sched-wake-tests tp-no-record-canary record_once_per_mechanism_set
+host_job host_canary_row "tp: armed without Kconfig canary" sched-wake-tests tp-armed-without-kconfig-canary armed_needs_kconfig_opt_in
+host_job host_value_row "tp: armed with TIME_PROTECTION" sched-wake-tests TIME_PROTECTION=y
 host_job host_generic_row "sensor: vdso bind, board-io image without the robot extension" a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain
 host_job host_generic_row "sensor: vdso bind, image with neither robot nor board I/O" a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain virtio-snd,personality-linux
 host_job host_canary_row "sensor: vdso bind canary" syscall-tests virtio-snd,personality-linux,board-io,vdso-bind-canary \
@@ -21128,10 +21145,13 @@ PY
     fi
     # `ram_fs_bound_refuses` (the RAM file systems' entry bound) rides on the
     # same boot: `tmpfs-bound-canary` makes a full table hand out slot 0.
-    KTEST_CANARIES=",percpu-oor-canary,commander-exit-nostop-canary,tmpfs-bound-canary"
+    # `tp_switch_runs_cpu_flushes` and `qos_partition_not_isolated_here`
+    # (boot/qos_ktests.rs): a protected switch writes no record, and a row the
+    # machine cannot isolate is recorded isolated.
+    KTEST_CANARIES=",percpu-oor-canary,commander-exit-nostop-canary,tmpfs-bound-canary,tp-no-record-canary,partition-claims-isolation-canary"
     # F6: the boot-time ones are runtime canaries, armed in the same boot.
     KTEST_BOOT_CANARIES="canary=wx-skip,nx-skip,ro-seal-skip"
-    KTEST_CANARIED="mm_wx_image mm_nx_outside_image mm_ro_after_init_sealed percpu_areas_and_oor_refusal motor_commander_exit_stops_its_wheels a_dead_engines_drivetrain_command_is_stopped_and_the_loop_runs ram_fs_bound_refuses"
+    KTEST_CANARIED="mm_wx_image mm_nx_outside_image mm_ro_after_init_sealed percpu_areas_and_oor_refusal motor_commander_exit_stops_its_wheels a_dead_engines_drivetrain_command_is_stopped_and_the_loop_runs ram_fs_bound_refuses tp_switch_runs_cpu_flushes qos_partition_not_isolated_here"
     # Both ISAs: `wx-skip` leaves the kernel text writable, so
     # the one text-write path (`text_poke`, W^X kept) refuses NotRx and the
     # SpinWait probe sites stay linked to their fallback
