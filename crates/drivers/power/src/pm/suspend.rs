@@ -76,6 +76,20 @@ pub enum Reason {
     Asserted = 13,
 }
 
+/// Reason codes of a partial wake: constants until a gate refuses with one, so
+/// [`Reason::of`] answers `None` for them.
+pub mod reserved_reason {
+    /// A row the suspend would leave frozen holds a live effect.
+    pub const EFFECT_LIVE: u8 = 14;
+    /// A wake source fired while the machine was going down.
+    pub const WAKE_PENDING: u8 = 15;
+}
+
+const _: () = assert!(
+    Reason::Asserted as u8 + 1 == reserved_reason::EFFECT_LIVE
+        && reserved_reason::EFFECT_LIVE + 1 == reserved_reason::WAKE_PENDING
+);
+
 impl Reason {
     /// The number the interface and the record carry.
     pub const fn code(self) -> u32 {
@@ -176,6 +190,16 @@ pub const STATE_ENTER: u64 = 1;
 /// `Record::state`: the machine is back. The time it slept, in milliseconds,
 /// is in the bits above the low byte.
 pub const STATE_RESUME: u64 = 2;
+
+/// `Record::state` values of a partial wake; no step writes them yet.
+pub mod reserved_state {
+    /// Only the woken row's rows thawed; its topology index above the low byte.
+    pub const WAKE_PARTIAL: u64 = 3;
+    /// Back down without a full resume; the milliseconds up above the low byte.
+    pub const REDARK: u64 = 4;
+}
+
+const _: () = assert!(STATE_RESUME + 1 == reserved_state::WAKE_PARTIAL && reserved_state::WAKE_PARTIAL + 1 == reserved_state::REDARK);
 
 /// One `Rule::Suspend` record, before the recorder gives it a subject (the
 /// caller's domain) and a stamp.
