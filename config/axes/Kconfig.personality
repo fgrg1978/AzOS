@@ -87,7 +87,7 @@ config LX_MODULE_POSTRELOC_DIGEST
 
       Modules are placed at exact addresses (LX_MODULE_WINDOW_BASE) and the
       relocation is deterministic, so the build can compute the relocated text
-      (tools/build/module_hashes.py, with the lx-loader and the server's
+      (tools/build/module_hashes.py, with the lx loader and the server's
       symbol addresses). The cost is one SHA-256 over the module text per
       MAP_X (about 100 KiB for the ext4 set) and a server image that must be
       built before the kernel, as the module table already is. Generic default
