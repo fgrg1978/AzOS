@@ -98,6 +98,7 @@ const NSIG: usize = 64;
 /// Longest image path `/proc/self/exe` resolves to (Kconfig `LINUX_EXE_MAX`).
 const EXE_MAX: usize = azos_limits::LINUX_EXE_MAX;
 const _: () = assert!(EXE_MAX <= u8::MAX as usize, "Proc::exe_len holds the length");
+const _: () = assert!(CWD_MAX <= DIR_PATH_MAX && EXE_MAX <= PATH_MAX, "resolve copies the cwd into a kept-path buffer and the image path into a path buffer");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {

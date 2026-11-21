@@ -573,7 +573,9 @@ config LINUX_CWD_MAX
     help
       crates/core/syscall/src/linux.rs CWD_MAX and userspace/lib/linux_rt
       CWD_MAX: a chdir to a longer absolute path fails with ENAMETOOLONG.
-      At most 255: the length is one byte.
+      At most 255 (the length is one byte) and at most LINUX_KEPT_PATH_MAX
+      (a path is resolved from the working directory in a kept-path buffer):
+      the build refuses either.
 
       Costs this many bytes in each process's state. The same on every
       ISA. Unused without PERSONALITY_LINUX.
@@ -601,8 +603,9 @@ config LINUX_EXE_MAX
       EXE_MAX: the image path kept per process for /proc/self/exe (BusyBox's
       applets re-execute it). The in-kernel table refuses to spawn an image
       whose path is longer and does not record a longer execve target; the
-      runtime keeps the path's first LINUX_EXE_MAX bytes. At most 255: the
-      length is one byte.
+      runtime keeps the path's first LINUX_EXE_MAX bytes. At most 255 (the
+      length is one byte) and at most LINUX_PATH_MAX: the build refuses
+      either.
 
       Costs this many bytes in each process's state. The same on every
       ISA. Unused without PERSONALITY_LINUX.
