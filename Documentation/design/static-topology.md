@@ -432,6 +432,33 @@ Source: `crates/core/topology/src/parser.rs` (`cap_spec_from_inline`,
 `flight_without_drivetrain`), `crates/core/ipc/src/cap_seed.rs`,
 `crates/core/abi/src/cap.rs` (`CapPerms`).
 
+### Reserved keys
+
+Some keys are part of the format but no kernel reads them yet. A well-formed
+reserved key is refused with `ParseError::Reserved`, so a signed file never
+asks for something it would not get. A malformed one fails with its own error,
+and a flag at its default value (`false`) means nothing.
+
+| Key | Where | Value | Checked now |
+|-----|-------|-------|-------------|
+| `telemetry` | `[task.NAME]` | boolean | type |
+| `tripwire` | grant | boolean | type; `node` grants only |
+| `ttl` | grant | integer | type; not 0 |
+| `raise_effect` | grant | `safe`, `reversible`, `irreversible` | the word |
+| `dtb_sha256` | top level, binding file | 64 hex digits | the digits |
+| `thaws` | grant | a task row name | type and length; `device` grants on `irq.<N>` only |
+| `wakes` | `[activity.NAME]` | boolean | type; `trigger = "timer"` only |
+
+`thaws` and `wakes` name the wake sources of a partial wake from system
+suspend. `thaws = "ROW"` on an interrupt grant names the row that interrupt
+thaws; `wakes = true` on a timer activity makes its period a wake source for
+its task. The reason codes and record states that go with them are listed in
+[energy.md](../energy.md#system-suspend).
+
+Source: `crates/core/topology/src/parser.rs` (`ParseError::Reserved`,
+`cap_spec_from_inline`, `ActivityStage`),
+`tests/host/topology-tests/src/reserved_keys.rs`.
+
 ### Rows that are not tasks
 
 #### `[pipeline.NAME]`
@@ -700,7 +727,7 @@ authorize = "allow"
 | `[mission]` | `reserve_mj` (at least 1, required); `task`. | At most one section. The named task row must exist. |
 | `[boot_chain.NAME]` | `stage` (0 to 255) and `digest` (64 hex digits), both required. | Name and stage unique, digest not all-zero, stages consecutive from 0. |
 | `[island.NAME]` | `image` (a file name), `sha256` (64 hex digits) and `mailbox` (a queue name) required; `wake` (string array of event names, at most `TOPOLOGY_ISLAND_WAKE`). | Image and mailbox unique, digest not all-zero, event names in the endpoint alphabet and unique. |
-| `[activity.NAME]` | `task` and `trigger` (`idle`, `charging`, `timer`) required; `period_ms`. | `period_ms` (at least 1) exactly for `timer`. One activity per task, and the task row must exist. |
+| `[activity.NAME]` | `task` and `trigger` (`idle`, `charging`, `timer`) required; `period_ms`; `wakes` (reserved, see [Reserved keys](#reserved-keys)). | `period_ms` (at least 1) exactly for `timer`. One activity per task, and the task row must exist. |
 | `[numa.NAME]` | `node` (0 to 63) and `cpus` (CPU mask, not empty), both required. | Node unique; no CPU in two nodes. |
 | `[envelope.NAME]` | `kind` (`config`, `ota`, `egress`, `delete`, `rt_time`, `mic`, `cam`), `class` and `level` (`full`, `cautious`, `slow`, `contained`), all required. | One row per class and kind. The class must exist. Read by the privacy effects, default-deny (`mic` of `Sound::open` and `cam` of `Frame::next`: a class has the effect only through a row of that kind at a level other than `contained`), and, with Kconfig `EFFECT_WRITE_AHEAD`, by the effect gate for `delete` (unlink, rename over a file, cut below a file's size, snapshot drop), `egress` (a Domain's first packet to a destination off the node, by class), `config` (a write of a configuration key, by the key's reach), `ota` (staging an update, switching to it) and `rt_time` (the share of a hart one deadline reservation may take); the levels are ceilings, see [Storage and network envelopes](../effects.md#storage-and-network-envelopes) and [Configuration, update and real-time-time envelopes](../effects.md#configuration-update-and-real-time-time-envelopes). The built-in topology states all five as `full` for `soft_rt`, `best_effort` and `session` (15 rows). A class with no row is `full`. |
 | `[rtc]` | `dev` (required); `utc` (boolean, default `true`). | At most one section. |
