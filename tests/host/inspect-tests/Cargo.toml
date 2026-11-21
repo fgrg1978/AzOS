@@ -22,6 +22,9 @@ wake-public-tid-canary = []
 # task slot's change at the next refresh, not where it happens, and
 # `a_change_is_listed_before_the_note_returns` must fail.
 task-view-stale-canary = []
+# `crates/core/inspect/src/writer.rs`: `set_bytes_words` stores the word count as
+# the length, and `bytes_set_as_words_read_back_as_bytes_set_whole` must fail.
+bytes-words-len-canary = ["azos_inspect/bytes-words-len-canary"]
 
 [profile.release]
 overflow-checks = true

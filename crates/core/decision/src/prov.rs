@@ -400,10 +400,44 @@ impl ProvenanceRecord {
     /// The word form: the full form's bytes as little-endian words, so word
     /// `k` is bytes `8k..8k+8` of [`Self::to_bytes`].
     pub fn to_words(&self) -> [u64; WORDS] {
-        let b = self.to_bytes();
+        const _: () = assert!(
+            OFF_SUBJECT == 4 && OFF_SEQ == 8 && OFF_CLOCK == 16 && OFF_N == 24 && OFF_SLACK == 48
+                && OFF_WARRANT == 56 && OFF_PARENT == 64 && OFF_IMAGE == 72 && OFF_SESSION == 80
+                && OFF_TOPOLOGY_ROW == 88 && OFF_NODE == 92 && OFF_SIGNER == 96 && OFF_PRESENT == 98
+                && OFF_CITE_COUNT == 100 && OFF_SITE == 101 && OFF_RESERVED == 102 && OFF_CITES == 104
+                && CITE_SIZE == 24
+        );
         let mut w = [0u64; WORDS];
-        for (k, v) in w.iter_mut().enumerate() {
-            *v = get64(&b, 8 * k);
+        w[0] = self.rule as u64
+            | (self.verdict as u64) << 8
+            | (FULL_VERSION as u64) << 16
+            | (self.slack_unit as u64) << 24
+            | (self.subject as u64) << 32;
+        w[1] = self.seq;
+        w[2] = self.clock_ns;
+        w[3] = self.n[0];
+        w[4] = self.n[1];
+        w[5] = self.n[2];
+        w[6] = self.slack;
+        w[7] = self.warrant;
+        w[8] = self.parent;
+        w[9] = self.image_hash_prefix;
+        w[10] = self.session_id;
+        w[11] = if cfg!(feature = "prov-words-swap-canary") {
+            self.node_id as u64 | (self.topology_row_id as u64) << 32
+        } else {
+            self.topology_row_id as u64 | (self.node_id as u64) << 32
+        };
+        w[12] = self.signer as u64
+            | (self.present as u64) << 16
+            | (self.cite_count as u64) << 32
+            | (self.site as u64) << 40
+            | (self.reserved as u64) << 48;
+        for (i, c) in self.cites.iter().enumerate() {
+            let at = 13 + 3 * i;
+            w[at] = c.stream as u64 | (c.pad0 as u64) << 16 | (c.generation as u64) << 32;
+            w[at + 1] = c.seq as u64 | (c.pad1 as u64) << 32;
+            w[at + 2] = c.ts_ns;
         }
         w
     }

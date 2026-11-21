@@ -341,6 +341,27 @@ mod decision_ktests {
         }
     }
 
+    // The admin region's row of a ring-only decision is what `lookup` answers
+    // for it, byte for byte. Canary `canary=decision-view-stale`: the row is
+    // overwritten after the record, as a view that fell behind would be, and
+    // the test reports `not ok`.
+    azos_ktest::ktest_late! {
+        fn decision_view_row_is_the_record_lookup_answers() {
+            let id = azos_decision::record_receipt(Rule::DeadlineAdmission, Verdict::Admit, 0x5EED, [3, 5, 8]);
+            if id == 0 {
+                return Err("the record was not stored");
+            }
+            let Some(p) = azos_decision::lookup(id) else { return Err("the record is not held") };
+            let Some(row) = crate::boot::inspect_views::decision_row_bytes(id, canary!("decision-view-stale")) else {
+                return Err("the admin region has no row for it");
+            };
+            if row.as_slice() != p.to_bytes() {
+                return Err("the view's row differs from the record lookup answers");
+            }
+            Ok(())
+        }
+    }
+
     struct Line { b: [u8; 256], n: usize }
     impl core::fmt::Write for Line {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {
