@@ -17338,6 +17338,8 @@ host_job host_canary_row "sched: fair lag clamp canary (host)" sched-policy-test
     lag_is_clamped_when_stored
 host_job host_canary_row "sched: fair wake lag canary (host)" sched-policy-tests eevdf-nowake-canary \
     lag_survives_a_sleep
+host_job host_canary_row "sched: fair mean rebase canary (host)" sched-policy-tests eevdf-norebase-canary \
+    mean_survives_a_full_queue
 host_job host_canary_row "sched: fair tree augmentation canary (host)" sched-policy-tests eevdf-tree-canary \
     the_tree_picks_what_the_list_picks_over_random_sequences
 # A real board has no rangefinder driver: the refusal must leave a record
