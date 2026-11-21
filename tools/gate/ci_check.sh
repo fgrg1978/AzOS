@@ -13307,6 +13307,100 @@ proof_latch_canary_row() {
     fi
 }
 host_job proof_latch_canary_row "proof: e-stop latch canary"
+host_canary_row() { # <label> <suite: tests/host/<suite>, or a repo path> <feature> <test fn> [extra cargo test flag]
+    local label="$1" suite="$2" feat="$3" test="$4" out dir
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    case "$suite" in */*) dir="${REPO_ROOT}/${suite}" ;; *) dir="${REPO_ROOT}/tests/host/${suite}" ;; esac
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$(printf '%s' "$suite" | tr '/' '-')" \
+        host_cargo out "$dir" test --release ${5:+"$5"} --features "$feat" -- "$test"
+    if echo "$out" | qgrep -qE "(test |::)${test} \.\.\. FAILED" \
+       && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then
+        ok; echo "$out" | grep -m1 -A1 "panicked at" | sed -n 2p | cut -c1-200 | sed 's/^/      canary caught: /'
+    else
+        bad; echo "      $suite --features $feat: $test did not fail alone"
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+
+# The kernel half's page-table pool and its funnel (mm-tests, feature hyp-monitor,
+# which the default run of the suite does not build): words of the armed pool go
+# to the monitor and nothing else does, the pool is sized from the RAM, and a pool
+# page never reaches the allocator. host_feature_row is the pass row of
+# host_canary_row: the named test passes alone with the features.
+host_feature_row() { # <label> <suite> <features> <test fn>
+    local label="$1" suite="$2" feats="$3" test="$4" out
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$suite" \
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feats" -- "$test"
+    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
+    else
+        bad; echo "      $suite --features $feats: $test did not pass alone"
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+
+# A host suite built with one Kconfig symbol at another value than the gate's: the
+# config is the robot cell's with that line changed, so the limit under test is the
+# one set here. With a feature and a test the row is a canary (that test must fail
+# alone), else the whole suite must pass.
+host_value_row() { # <label> <suite> <SYMBOL=value> [<feature> <test>]
+    local label="$1" suite="$2" sym="${3%%=*}" val="${3#*=}" feat="${4:-}" test="${5:-}" out cfg
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    cfg="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}.config"
+    mkdir -p "${cfg%/*}"
+    { grep -v "^CONFIG_${sym}=" "$ROBOT_PRIMARY_CONFIG"; echo "CONFIG_${sym}=${val}"; } >"$cfg"
+    if [ -z "$feat" ]; then
+        CARGO_TARGET_DIR="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}" KCONFIG_CONFIG="$cfg" \
+            host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release
+        if echo "$out" | qgrep -qE "^test result: ok\. [1-9][0-9]* passed" && ! echo "$out" | qgrep -qE "^test result: FAILED"; then ok
+        else
+            bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|^warning|panicked at|FAILED" | sed 's/^/      /'
+        fi
+        return
+    fi
+    CARGO_TARGET_DIR="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}-canary" KCONFIG_CONFIG="$cfg" \
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feat" -- "$test"
+    if echo "$out" | qgrep -qE "(test |::)${test} \.\.\. FAILED" \
+       && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then
+        ok; echo "$out" | grep -m1 -A1 "panicked at" | sed -n 2p | cut -c1-200 | sed 's/^/      canary caught: /'
+    else
+        bad; echo "      $suite ${sym}=${val} --features $feat: $test did not fail alone"
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+
+# A host suite's tests that read one Kconfig option, run with the option set to
+# the line given (the suites' robot cell has it at its default). The row fails
+# when the line does not survive `olddefconfig` (a symbol that depends on
+# something the cell does not have), so it never passes on the default.
+opt_host_row() { # <label> <suite> <CONFIG_X=val[+CONFIG_Y=val...]> <test filter> [extra cargo test flag]
+    local label="$1" suite="$2" opt="$3" filt="$4" out name cfg one want wants=()
+    name="${opt%%=*}"
+    cfg="$AZOS_OUT/build/opt-host-${suite}-${name}.config"
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$cfg"
+    for one in ${opt//+/ }; do
+        want="$one"
+        case "$one" in *=n) want="# ${one%%=*} is not set" ;; esac
+        wants[${#wants[@]}]="$want"
+        echo "$want" >>"$cfg"
+    done
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) || { bad; echo "      $cfg did not expand"; return; }
+    for want in "${wants[@]}"; do
+        grep -qxF "$want" "$cfg" || { bad; echo "      $cfg lost $want"; return; }
+    done
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${name}" \
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release ${5:+"$5"} -- "$filt"
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+
 host_job host_canary_row "proof: e-stop latch bounded canary" latch-proof estop-latch-store-canary the_latch_holds_under_every_bounded_interleaving
 host_job host_canary_row "proof: warrant arming bounded canary" latch-proof estop-warrant-arming-canary a_warrant_releases_only_the_arming_it_names_once
 host_job host_canary_row "proof: release past a held source bounded canary" latch-proof estop-release-past-held-canary a_release_never_clears_past_a_held_source
@@ -13366,21 +13460,6 @@ host_cfg_canary_row() {
        && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then ok
     else
         bad; echo "      $suite (RECEIPT_PROVENANCE=$state) --features $feat: $test did not fail alone"
-        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
-    fi
-}
-host_canary_row() { # <label> <suite: tests/host/<suite>, or a repo path> <feature> <test fn> [extra cargo test flag]
-    local label="$1" suite="$2" feat="$3" test="$4" out dir
-    ci_tier_skips "$label" && return 0
-    printf "  %-26s" "${label}..."
-    case "$suite" in */*) dir="${REPO_ROOT}/${suite}" ;; *) dir="${REPO_ROOT}/tests/host/${suite}" ;; esac
-    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$(printf '%s' "$suite" | tr '/' '-')" \
-        host_cargo out "$dir" test --release ${5:+"$5"} --features "$feat" -- "$test"
-    if echo "$out" | qgrep -qE "(test |::)${test} \.\.\. FAILED" \
-       && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then
-        ok; echo "$out" | grep -m1 -A1 "panicked at" | sed -n 2p | cut -c1-200 | sed 's/^/      canary caught: /'
-    else
-        bad; echo "      $suite --features $feat: $test did not fail alone"
         echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
@@ -13680,23 +13759,6 @@ host_job host_canary_row "ext4: an open's badge is its slot canary" ext4-tests b
 host_job host_canary_row "ext4: a late block completion taken canary" ext4-tests stale-completion-canary a_late_completion_is_dropped
 host_job host_canary_row "ext4: the server's row holds one more partition canary" topology-tests ext4d-grant-canary ext4d_holds_its_partition_endpoint_and_region_and_nothing_else
 host_job host_canary_row "coreutils: uniq -c canary" coreutils-tests uniq-count-canary uniq_c_counts_the_run
-# The kernel half's page-table pool and its funnel (mm-tests, feature hyp-monitor,
-# which the default run of the suite does not build): words of the armed pool go
-# to the monitor and nothing else does, the pool is sized from the RAM, and a pool
-# page never reaches the allocator. host_feature_row is the pass row of
-# host_canary_row: the named test passes alone with the features.
-host_feature_row() { # <label> <suite> <features> <test fn>
-    local label="$1" suite="$2" feats="$3" test="$4" out
-    ci_tier_skips "$label" && return 0
-    printf "  %-26s" "${label}..."
-    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$suite" \
-        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feats" -- "$test"
-    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
-    else
-        bad; echo "      $suite --features $feats: $test did not pass alone"
-        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
-    fi
-}
 # host_group_row is the pass row of a group of tests: every test whose path
 # contains <filter> passes (at least one runs), with the suite's default features.
 host_group_row() { # <label> <suite> <filter>
@@ -13708,36 +13770,6 @@ host_group_row() { # <label> <suite> <filter>
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "      $suite: the tests named $filter did not all pass"
-        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
-    fi
-}
-# A host suite built with one Kconfig symbol at another value than the gate's: the
-# config is the robot cell's with that line changed, so the limit under test is the
-# one set here. With a feature and a test the row is a canary (that test must fail
-# alone), else the whole suite must pass.
-host_value_row() { # <label> <suite> <SYMBOL=value> [<feature> <test>]
-    local label="$1" suite="$2" sym="${3%%=*}" val="${3#*=}" feat="${4:-}" test="${5:-}" out cfg
-    ci_tier_skips "$label" && return 0
-    printf "  %-26s" "${label}..."
-    cfg="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}.config"
-    mkdir -p "${cfg%/*}"
-    { grep -v "^CONFIG_${sym}=" "$ROBOT_PRIMARY_CONFIG"; echo "CONFIG_${sym}=${val}"; } >"$cfg"
-    if [ -z "$feat" ]; then
-        CARGO_TARGET_DIR="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}" KCONFIG_CONFIG="$cfg" \
-            host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release
-        if echo "$out" | qgrep -qE "^test result: ok\. [1-9][0-9]* passed" && ! echo "$out" | qgrep -qE "^test result: FAILED"; then ok
-        else
-            bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|^warning|panicked at|FAILED" | sed 's/^/      /'
-        fi
-        return
-    fi
-    CARGO_TARGET_DIR="$AZOS_OUT/target/host-value/${suite}-${sym}-${val}-canary" KCONFIG_CONFIG="$cfg" \
-        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feat" -- "$test"
-    if echo "$out" | qgrep -qE "(test |::)${test} \.\.\. FAILED" \
-       && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then
-        ok; echo "$out" | grep -m1 -A1 "panicked at" | sed -n 2p | cut -c1-200 | sed 's/^/      canary caught: /'
-    else
-        bad; echo "      $suite ${sym}=${val} --features $feat: $test did not fail alone"
         echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
@@ -15920,34 +15952,6 @@ host_job host_canary_row "switch ctx: dead FP words canary" arch-tests switch-fp
 host_job host_canary_row "module map: reclaim held off canary" syscall-tests exec-reclaim-canary module_map_x_waits_out_a_store_in_flight
 host_job host_canary_row "vdso: cpu time of the last CPU canary" syscall-tests vdso-8cpu-canary tick_interval_covers_every_cpu
 host_job host_canary_row "munmap: stack batch canary" syscall-tests unmap-stack-batch-canary a_release_unmaps_a_region_with_one_shootdown_per_batch
-# A host suite's tests that read one Kconfig option, run with the option set to
-# the line given (the suites' robot cell has it at its default). The row fails
-# when the line does not survive `olddefconfig` (a symbol that depends on
-# something the cell does not have), so it never passes on the default.
-opt_host_row() { # <label> <suite> <CONFIG_X=val[+CONFIG_Y=val...]> <test filter> [extra cargo test flag]
-    local label="$1" suite="$2" opt="$3" filt="$4" out name cfg one want wants=()
-    name="${opt%%=*}"
-    cfg="$AZOS_OUT/build/opt-host-${suite}-${name}.config"
-    ci_tier_skips "$label" && return 0
-    printf "  %-26s" "${label}..."
-    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$cfg"
-    for one in ${opt//+/ }; do
-        want="$one"
-        case "$one" in *=n) want="# ${one%%=*} is not set" ;; esac
-        wants[${#wants[@]}]="$want"
-        echo "$want" >>"$cfg"
-    done
-    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) || { bad; echo "      $cfg did not expand"; return; }
-    for want in "${wants[@]}"; do
-        grep -qxF "$want" "$cfg" || { bad; echo "      $cfg lost $want"; return; }
-    done
-    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${name}" \
-        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release ${5:+"$5"} -- "$filt"
-    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
-    else
-        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
-    fi
-}
 # The suite's thp_vmm tests pass without testing anything on a cell with MM_THP_RESV off,
 # which the host suites' robot cell is: these rows run them with it on.
 thp_host_cfg() { # thp_host_cfg <file>
