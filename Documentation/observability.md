@@ -202,9 +202,10 @@ what `RuleInfo::fields` names.
 - The introspection tree's admin region holds the newest 24 records whole and
   binary (`decisions/records/<n>`, `ProvenanceRecord::to_bytes`, record `id` in
   slot `id % 24`: from the ring, or the durable journal), each written where it
-  is recorded (`azos_decision::set_view_sink`); the public region has the counts
-  (`decisions/{recorded, deny_dropped}`). The admin
-  region is the one that may name a task, and a record's subject may be one.
+  is recorded (`azos_decision::set_view_sink`), and the counts
+  (`metrics/decisions/*`). The admin region is the one that may name a task, and
+  a record's subject may be one; the counts are every Domain's activity, so the
+  public region carries none of them.
 - `DECISD.ELF` serves the `Decisions` object (`userspace/lib/decisions`) over the
   `endpoint.decisions` endpoint to any row holding a call capability (`WRITE`) on
   it. That right is the record-read authority: a caller reads every Domain's
@@ -319,7 +320,6 @@ sched/{tasks_ready, tasks_blocked, tasks_running,
        rt/{...}, balance/{...}}
 memory/{page_size, pages_total, pages_free, pages_used, peak_user_pages,
         quota_refusals, budget_growths, domains}
-decisions/{recorded, deny_dropped}
 system/{version, platform}
 fs/tmpfs/{files, used_bytes, max_bytes}                    (the /tmp mount)
 devices/<handle>/{name, identity, state, driver, base, size, irq}
@@ -331,6 +331,7 @@ metrics/...                               (below)
 admin: sched/tasks/<row>/{tid, name, state, priority, parent}   (64 rows, or MAX_TASKS; tid 0: a free row)
 admin: wake/{now_us, rN}                                    (WAKE_RING_ENTRIES: the wake log with task IDs)
 admin: decisions/records/<n>                                (the newest 24 records, bytes; record id in slot id % 24)
+admin: metrics/decisions/{recorded, deny_dropped, lost, unknown_rule, by_rule/<rule name>}
 admin: decisions/owned/<n>                                  (DECISION_OWN_IDS: the receipts handed to ring 3, 24 bytes each: record id, tid, Domain, receipt)
 ```
 
@@ -379,7 +380,6 @@ metrics/sched/{switches_voluntary, switches_preempted, migrations}
 metrics/energy/{gov/..., idle/..., domains/dN/opp}          (energy model)
 metrics/net/{packet/{delivered, dropped}, rx_drops/.., arp_txq/.., ethN/{mtu, attached, configured}}
 metrics/memory/{zones/.., zpool/..}
-metrics/decisions/{lost, unknown_rule, by_rule/<rule name>}
 metrics/syscalls/{unshown, dN/{domain, none, authority, block_wake}}   (DOMAIN_ENTRY_COUNTERS)
 metrics/storage/{written_bytes, unowned_bytes, unshown, dN/{domain, written_bytes}}
 metrics/sync/<site>/{expired, lost}                         (bounded sleeps)

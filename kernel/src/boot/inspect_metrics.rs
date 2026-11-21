@@ -11,7 +11,7 @@
 //! metrics/energy/domains/dN/opp
 //! metrics/net/{packet/{delivered, dropped}, rx_drops/{..}, arp_txq/{..}, ethN/{mtu, attached, configured}}
 //! metrics/memory/{zones/{pagetable,ring}_{free,total}, zpool/{..}}
-//! metrics/decisions/{lost, unknown_rule, by_rule/<rule name>}
+//! metrics/decisions/{recorded, deny_dropped, lost, unknown_rule, by_rule/<rule name>}   (admin region only)
 //! metrics/syscalls/{unshown, dN/{domain, none, authority, block_wake}}
 //! metrics/storage/{written_bytes, unowned_bytes, unshown, dN/{domain, written_bytes}}
 //! metrics/sync/<site>/{expired, lost}                  (bounded sleeps, `azos_sync::waitstat`)
@@ -174,7 +174,15 @@ pub(crate) struct Shape {
     pub wake: usize,
     pub wake_sources: usize,
     pub wake_source_name: fn(usize) -> &'static str,
+    /// The tree carries `metrics/decisions`: every Domain's decisions counted,
+    /// so the kernel builds it in the admin region ([`DecisionIds`]) and never
+    /// in the public one ([`PUBLIC_DECISIONS`]).
+    pub decisions: bool,
 }
+
+/// Does the public tree carry `metrics/decisions`? Never: its counts are every
+/// Domain's activity (canary `decision-metrics-public-canary`: it does).
+pub(crate) const PUBLIC_DECISIONS: bool = cfg!(feature = "decision-metrics-public-canary");
 
 /// Everything one refresh publishes. Counters first, then gauges.
 #[derive(Clone, Copy)]
@@ -198,6 +206,9 @@ pub(crate) struct Snapshot {
     pub by_rule: [u64; RULES_MAX],
     pub unknown_rule: u64,
     pub lost: u64,
+    /// Decisions recorded since boot, and caller-paced ones the rate limit dropped.
+    pub recorded: u64,
+    pub deny_dropped: u64,
     /// Per group: `[domain key, entries by case]`.
     pub groups: [[u64; GROUP_COLS]; DOMAIN_GROUPS],
     pub unshown: u64,
@@ -241,6 +252,8 @@ impl Snapshot {
         by_rule: [0; RULES_MAX],
         unknown_rule: 0,
         lost: 0,
+        recorded: 0,
+        deny_dropped: 0,
         groups: [[0; GROUP_COLS]; DOMAIN_GROUPS],
         unshown: 0,
         written: 0,
@@ -387,9 +400,7 @@ pub(crate) struct Metrics {
     iface: [[NodeId; 3]; IFACES_MAX],
     zones: [NodeId; ZONES.len()],
     zpool: [NodeId; ZPOOL.len()],
-    by_rule: [NodeId; RULES_MAX],
-    unknown_rule: NodeId,
-    lost: NodeId,
+    dec: DecisionIds,
     groups: [[NodeId; GROUP_COLS]; DOMAIN_GROUPS],
     unshown: NodeId,
     written: NodeId,
@@ -406,6 +417,59 @@ pub(crate) struct Metrics {
 }
 
 const NONE: NodeId = NodeId::ROOT;
+
+/// `decisions/` under a `metrics` directory: the counts of every Domain's
+/// decisions. Built by the kernel in the admin region only.
+#[derive(Clone, Copy)]
+pub(crate) struct DecisionIds {
+    by_rule: [NodeId; RULES_MAX],
+    unknown_rule: NodeId,
+    lost: NodeId,
+    recorded: NodeId,
+    deny_dropped: NodeId,
+}
+
+impl DecisionIds {
+    pub(crate) const NONE: Self =
+        Self { by_rule: [NONE; RULES_MAX], unknown_rule: NONE, lost: NONE, recorded: NONE, deny_dropped: NONE };
+
+    pub(crate) fn build(
+        b: &mut Builder<'_, '_>, metrics: NodeId, rules: usize, rule_name: fn(usize) -> &'static str,
+    ) -> Result<Self, Error> {
+        if rules > RULES_MAX {
+            return Err(Error::BadSize);
+        }
+        let mut d = Self::NONE;
+        let dir = b.dir(metrics, "decisions")?;
+        d.recorded = b.u64(dir, "recorded", 0)?;
+        d.deny_dropped = b.u64(dir, "deny_dropped", 0)?;
+        d.lost = b.u64(dir, "lost", 0)?;
+        d.unknown_rule = b.u64(dir, "unknown_rule", 0)?;
+        let by = b.dir(dir, "by_rule")?;
+        for (i, slot) in d.by_rule.iter_mut().enumerate().take(rules) {
+            *slot = b.u64(by, rule_name(i), 0)?;
+        }
+        Ok(d)
+    }
+
+    /// Write the counts of `s`; the writes that failed.
+    pub(crate) fn publish(&self, w: &Writer<'_>, s: &Snapshot, rules: usize) -> u32 {
+        let mut bad = 0u32;
+        let mut put = |id: NodeId, v: u64| {
+            if id != NONE && w.set_u64(id, v).is_err() {
+                bad += 1;
+            }
+        };
+        for (id, v) in self.by_rule.iter().zip(s.by_rule).take(rules) {
+            put(*id, v);
+        }
+        put(self.unknown_rule, s.unknown_rule);
+        put(self.lost, s.lost);
+        put(self.recorded, s.recorded);
+        put(self.deny_dropped, s.deny_dropped);
+        bad
+    }
+}
 
 fn leaves(b: &mut Builder<'_, '_>, dir: NodeId, names: &[&str], out: &mut [NodeId]) -> Result<(), Error> {
     for (slot, name) in out.iter_mut().zip(names) {
@@ -442,9 +506,7 @@ impl Metrics {
             iface: [[NONE; 3]; IFACES_MAX],
             zones: [NONE; ZONES.len()],
             zpool: [NONE; ZPOOL.len()],
-            by_rule: [NONE; RULES_MAX],
-            unknown_rule: NONE,
-            lost: NONE,
+            dec: DecisionIds::NONE,
             groups: [[NONE; GROUP_COLS]; DOMAIN_GROUPS],
             unshown: NONE,
             written: NONE,
@@ -507,12 +569,8 @@ impl Metrics {
             leaves(b, p, &ZPOOL, &mut m.zpool)?;
         }
 
-        let d = b.dir(root, "decisions")?;
-        m.lost = b.u64(d, "lost", 0)?;
-        m.unknown_rule = b.u64(d, "unknown_rule", 0)?;
-        let by = b.dir(d, "by_rule")?;
-        for (i, slot) in m.by_rule.iter_mut().enumerate().take(shape.rules) {
-            *slot = b.u64(by, (shape.rule_name)(i), 0)?;
+        if shape.decisions {
+            m.dec = DecisionIds::build(b, root, shape.rules, shape.rule_name)?;
         }
 
         let sc = b.dir(root, "syscalls")?;
@@ -615,11 +673,14 @@ impl Metrics {
                 put(*id, v);
             }
         }
-        for (id, v) in self.by_rule.iter().zip(s.by_rule).take(sh.rules) {
-            put(*id, v);
+        if sh.decisions {
+            bad += self.dec.publish(w, s, sh.rules);
         }
-        put(self.unknown_rule, s.unknown_rule);
-        put(self.lost, s.lost);
+        let mut put = |id: NodeId, v: u64| {
+            if id != NONE && w.set_u64(id, v).is_err() {
+                bad += 1;
+            }
+        };
         for (ids, vals) in self.groups.iter().zip(s.groups) {
             for (id, v) in ids.iter().zip(vals) {
                 put(*id, v);
@@ -901,6 +962,8 @@ mod kernel {
         storage: DomainGroups,
         woken: DomainGroups,
         wake_rate: WakeRate,
+        /// `metrics/decisions` in the admin region ([`build_admin`]).
+        admin_dec: Option<(DecisionIds, usize)>,
     }
 
     const _: () = assert!(azos_limits::NR_CPUS as usize <= CPUS_MAX);
@@ -965,19 +1028,34 @@ mod kernel {
     /// the ring is off.
     pub(crate) fn build_admin(b: &mut Builder<'_, '_>) -> Result<AdminWake, Error> {
         use azos_sched::wake_log;
-        build_admin_wake(b, if wake_log::ENABLED { wake_log::ENTRIES } else { 0 })
+        let wake = build_admin_wake(b, if wake_log::ENABLED { wake_log::ENTRIES } else { 0 })?;
+        if !PUBLIC_DECISIONS {
+            let metrics = b.dir(NodeId::ROOT, "metrics")?;
+            let rules = if azos_decision::ON { azos_decision::RULES.len() } else { 0 };
+            let dec = DecisionIds::build(b, metrics, rules, rule_name)?;
+            if let Some(st) = STATE.lock().as_mut() {
+                st.admin_dec = Some((dec, rules));
+            }
+        }
+        Ok(wake)
     }
 
     /// Write the ring's entries into the admin wake log; the values not
     /// published.
     pub(crate) fn refresh_admin(w: &Writer<'_>, a: &AdminWake) -> u32 {
         use azos_sched::wake_log;
+        let mut bad = 0;
+        if let Some(st) = STATE.lock().as_ref() {
+            if let Some((d, rules)) = &st.admin_dec {
+                bad += d.publish(w, &st.snap, *rules);
+            }
+        }
         if !wake_log::ENABLED {
-            return 0;
+            return bad;
         }
         let mut e = [wake_log::Entry::default(); WAKE_MAX];
         let n = wake_log::RING.snapshot(&mut e[..wake_log::ENTRIES]);
-        a.publish(w, ticks_to_us(azos_time::now()), e[..n].iter().map(|w| admin_wake_row(&wake_entry(w))))
+        bad + a.publish(w, ticks_to_us(azos_time::now()), e[..n].iter().map(|w| admin_wake_row(&wake_entry(w))))
     }
 
     /// Ticks of the clock in microseconds.
@@ -1000,6 +1078,7 @@ mod kernel {
             wake: azos_sched::wake_log::ENTRIES,
             wake_sources: azos_sched::wake_log::Src::ALL.len(),
             wake_source_name,
+            decisions: PUBLIC_DECISIONS,
         };
         let m = Metrics::build(b, shape)?;
         let mut g = STATE.lock();
@@ -1022,6 +1101,7 @@ mod kernel {
             storage: DomainGroups::new(),
             woken: DomainGroups::new(),
             wake_rate: WakeRate::new(),
+            admin_dec: None,
         });
         Ok(())
     }
@@ -1062,6 +1142,8 @@ mod kernel {
             snap.lost = rules.lost;
             snap.migrations = rules.counts[azos_decision::Rule::WakePlacement as usize];
         }
+        snap.recorded = azos_decision::total();
+        snap.deny_dropped = azos_decision::deny_dropped_total();
 
         #[cfg(feature = "energy")]
         {
