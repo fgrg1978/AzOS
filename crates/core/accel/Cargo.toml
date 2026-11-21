@@ -20,7 +20,12 @@ domain-canary = []
 record-canary = []
 window-canary = []
 qpu-live-canary = []
+# serve: a context's arena may be larger than what it reserved. isolate: a
+# context's completions go to the first context's ring.
+arena-canary = []
+isolate-canary = []
 
 [dependencies]
 azos_abi = { path = "../abi" }
 azos_decision = { path = "../decision" }
+azos_rings = { path = "../rings" }

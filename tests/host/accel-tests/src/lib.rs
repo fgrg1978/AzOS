@@ -240,3 +240,168 @@ fn an_unsupported_op_and_a_bad_slot_complete_with_their_code() {
     s[7] = 9;
     assert_eq!(serve_one(&mut Soft, &mut Slice::new(1000, 1000), &mut arena, &s, clock(1000)).code, code::BAD_ARGUMENT);
 }
+
+mod serve_tests {
+    use super::*;
+    use azos_accel::serve::{Attach, Server};
+    use azos_rings::region::{RingStep, SpscSlots};
+
+    const SLOTS: u32 = 4;
+
+    struct Client {
+        cmds: SpscSlots<8>,
+        done: SpscSlots<8>,
+        arena: &'static mut [u8],
+        at: Attach,
+    }
+
+    fn region(bytes: usize) -> &'static mut [u8] {
+        let v = vec![0u64; bytes.div_ceil(8) + 8].leak();
+        let base = (v.as_mut_ptr() as usize).next_multiple_of(64);
+        unsafe { core::slice::from_raw_parts_mut(base as *mut u8, bytes) }
+    }
+
+    fn client(domain: u32, mem: u64, slice_us: u32) -> Client {
+        let ring = SpscSlots::<8>::bytes(SLOTS);
+        let (c, d) = (region(ring), region(ring));
+        let cmds = SpscSlots::<8> { base: c.as_ptr() as usize, cap: SLOTS };
+        let done = SpscSlots::<8> { base: d.as_ptr() as usize, cap: SLOTS };
+        cmds.init();
+        done.init();
+        let arena = region(mem as usize);
+        let at = Attach { domain, mem_bytes: mem, slice_us, cmds, done, arena_base: arena.as_ptr() as usize, arena_len: mem as usize };
+        Client { cmds, done, arena, at }
+    }
+
+    fn server() -> Server<Soft, 4> {
+        Server::new(Soft, LIM)
+    }
+
+    fn submit(c: &Client, j: &Job) {
+        assert_ne!(c.cmds.try_push(&j.to_slot()), RingStep::Blocked);
+    }
+
+    fn reap(c: &Client) -> Option<Completion> {
+        let mut s = [0u64; 8];
+        (c.done.try_pop(&mut s) != RingStep::Blocked).then(|| Completion::from_slot(&s).unwrap())
+    }
+
+    fn put(c: &mut Client, j: &Job, bytes: &[i8]) {
+        for (i, b) in bytes.iter().enumerate() {
+            c.arena[j.in_off as usize + i] = *b as u8;
+        }
+    }
+
+    #[test]
+    fn a_job_goes_over_the_rings_and_completes_with_the_answer() {
+        let mut s = server();
+        let mut c = client(1, 4096, 300);
+        let i = s.attach(c.at, |_| {}).unwrap();
+        let j = matmul_job(2, 2, 2);
+        put(&mut c, &j, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        submit(&c, &j);
+        assert_eq!(s.poll(clock(1000), |_| {}), 1);
+        let d = reap(&c).unwrap();
+        assert_eq!((d.tag, d.code), (7, code::OK));
+        assert_eq!(out_i32(c.arena, &j, 4), vec![1 * 5 + 2 * 7, 1 * 6 + 2 * 8, 3 * 5 + 4 * 7, 3 * 6 + 4 * 8]);
+        assert!(reap(&c).is_none());
+        s.detach(i, |_| {});
+    }
+
+    #[test]
+    fn an_overbudget_attach_is_refused_with_a_record_and_holds_nothing() {
+        let mut s = server();
+        let mut records = Vec::new();
+        let big = client(2, 33 * 1024, 100);
+        let r = s.attach(big.at, |p| records.push(p)).unwrap_err();
+        assert_eq!(r.reason, reason::DOMAIN_MEMORY);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].rule, Rule::AccelAdmission as u8);
+        let ok = client(2, 32 * 1024, 100);
+        assert!(s.attach(ok.at, |_| {}).is_ok(), "the refusal reserved nothing");
+    }
+
+    #[test]
+    fn a_client_cannot_map_more_than_it_reserved() {
+        let mut s = server();
+        let mut c = client(3, 8192, 100);
+        c.at.mem_bytes = 4096;
+        assert!(s.attach(c.at, |_| {}).is_err());
+    }
+
+    #[test]
+    fn a_job_over_the_slice_completes_refused_() {
+        let mut s = server();
+        let c = client(1, 4096, 150);
+        let _ = s.attach(c.at, |_| {}).unwrap();
+        let j = matmul_job(2, 2, 2);
+        submit(&c, &j);
+        submit(&c, &Job { tag: 8, ..j });
+        assert_eq!(s.poll(clock(80_000), |_| {}), 2);
+        let (a, b) = (reap(&c).unwrap(), reap(&c).unwrap());
+        assert_eq!((a.code, b.code), (code::OK, code::REFUSED));
+    }
+
+    #[test]
+    fn contexts_are_served_apart_and_never_see_each_others_completions() {
+        let mut s = server();
+        let (mut a, mut b) = (client(1, 4096, 300), client(2, 4096, 300));
+        s.attach(a.at, |_| {}).unwrap();
+        s.attach(b.at, |_| {}).unwrap();
+        let j = matmul_job(2, 2, 2);
+        put(&mut a, &j, &[1; 8]);
+        put(&mut b, &j, &[2; 8]);
+        submit(&a, &Job { tag: 100, ..j });
+        submit(&b, &Job { tag: 200, ..j });
+        assert_eq!(s.poll(clock(1000), |_| {}), 2);
+        assert_eq!(reap(&a).map(|d| d.tag), Some(100));
+        assert_eq!(reap(&b).map(|d| d.tag), Some(200));
+        assert!(reap(&a).is_none() && reap(&b).is_none());
+        assert_eq!(out_i32(a.arena, &j, 1), vec![2]);
+        assert_eq!(out_i32(b.arena, &j, 1), vec![8]);
+    }
+
+    #[test]
+    fn a_full_completion_ring_holds_the_context_back_and_drops_nothing() {
+        let mut s = server();
+        let c = client(1, 4096, 600);
+        s.attach(c.at, |_| {}).unwrap();
+        let j = Job { wcet_us: 1, ..matmul_job(1, 1, 1) };
+        for t in 0..SLOTS as u64 {
+            submit(&c, &Job { tag: t, ..j });
+        }
+        assert_eq!(s.poll(clock(1000), |_| {}), SLOTS as usize);
+        for t in 4..8u64 {
+            submit(&c, &Job { tag: t, ..j });
+        }
+        assert_eq!(s.poll(clock(1000), |_| {}), 0, "the client has not drained");
+        let tags: Vec<u64> = std::iter::from_fn(|| reap(&c)).map(|d| d.tag).collect();
+        assert_eq!(tags, vec![0, 1, 2, 3]);
+        assert_eq!(s.poll(clock(1000), |_| {}), 4);
+        assert_eq!(std::iter::from_fn(|| reap(&c)).map(|d| d.tag).collect::<Vec<_>>(), vec![4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn detach_completes_what_was_queued_refused_and_returns_the_reservation() {
+        let mut s = server();
+        let c = client(1, 32 * 1024, 600);
+        let i = s.attach(c.at, |_| {}).unwrap();
+        submit(&c, &matmul_job(2, 2, 2));
+        s.detach(i, |_| {});
+        assert_eq!(reap(&c).map(|d| d.code), Some(code::REFUSED));
+        let again = client(1, 32 * 1024, 600);
+        assert!(s.attach(again.at, |_| {}).is_ok());
+    }
+
+    #[test]
+    fn a_waiting_client_is_woken_once() {
+        let mut s = server();
+        let c = client(1, 4096, 300);
+        s.attach(c.at, |_| {}).unwrap();
+        let mut woken = Vec::new();
+        let _ = c.done.consumer_sleep();
+        submit(&c, &matmul_job(2, 2, 2));
+        s.poll(clock(1000), |a| woken.push(a));
+        assert_eq!(woken.len(), 1);
+    }
+}

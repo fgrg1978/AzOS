@@ -13,6 +13,7 @@ azos_accel = { path = "../../../crates/core/accel" }
 azos_accel_soft = { path = "../../../crates/drivers/accel-soft" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_decision = { path = "../../../crates/core/decision" }
+azos_rings = { path = "../../../crates/core/rings" }
 azos_devif = { path = "../../../crates/core/devif" }
 
 [features]
@@ -21,6 +22,8 @@ domain-canary = ["azos_accel/domain-canary"]
 record-canary = ["azos_accel/record-canary"]
 window-canary = ["azos_accel/window-canary"]
 qpu-live-canary = ["azos_accel/qpu-live-canary"]
+arena-canary = ["azos_accel/arena-canary"]
+isolate-canary = ["azos_accel/isolate-canary"]
 narrow-acc-canary = ["azos_accel_soft/narrow-acc-canary"]
 
 [profile.release]

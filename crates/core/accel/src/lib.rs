@@ -31,3 +31,4 @@ pub const SERVE: CapPerms = CapPerms::READ;
 /// Words of one slot of either ring: one cache line.
 pub const SLOT_WORDS: usize = 8;
 pub mod exec;
+pub mod serve;
