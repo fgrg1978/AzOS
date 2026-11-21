@@ -51,7 +51,7 @@ crates/core/limits/storage	8	0	0	2	250
 crates/core/limits/sys	8	0	0	2	250
 crates/core/linux-abi	2499	471	154	59	274
 crates/core/lx-loader	1966	298	102	66	237
-crates/core/mm	30010	5075	1014	1481	252
+crates/core/mm	29364	4768	704	1454	236
 crates/core/ota	6547	1510	325	393	340
 crates/core/percpu	624	81	6	13	160
 crates/core/personality	395	82	27	4	286
@@ -87,7 +87,7 @@ crates/drivers/baro	296	43	12	9	216
 crates/drivers/base	1140	234	80	96	360
 crates/drivers/block	8616	1257	176	493	224
 crates/drivers/board	277	37	8	21	238
-crates/drivers/bus	6359	1039	331	272	258
+crates/drivers/bus	5643	686	109	136	165
 crates/drivers/buzzer	231	33	17	4	234
 crates/drivers/cam-ring	553	35	17	31	150
 crates/drivers/camera	183	21	18	34	399
@@ -109,7 +109,7 @@ crates/drivers/iommu	2839	317	140	113	201
 crates/drivers/kill-switch	231	22	37	33	398
 crates/drivers/kit	1396	208	106	32	248
 crates/drivers/lx/emul	9025	928	407	187	169
-crates/drivers/net	4963	859	280	214	273
+crates/drivers/net	4086	369	68	74	125
 crates/drivers/nvme	509	60	5	13	153
 crates/drivers/pci	2930	540	116	126	267
 crates/drivers/pcspk	131	19	19	2	305
@@ -134,8 +134,8 @@ crates/lib/bench	1404	204	231	83	369
 crates/lib/control/ahrs	336	52	24	39	342
 crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
-crates/net/stack	17788	3808	336	2254	360
-crates/net/tftp	878	197	73	113	436
+crates/net/stack	16172	3134	216	1505	300
+crates/net/tftp	687	139	11	53	295
 kernel	78820	8266	4197	8524	266
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8560	1452	90	812	275
@@ -163,7 +163,7 @@ userspace/lib/packages	2148	347	129	73	256
 userspace/lib/power	123	29	16	2	382
 userspace/lib/quic	1536	125	118	60	197
 userspace/lib/relibc-azos/overlay	2841	220	133	153	178
-userspace/lib/rpc	4059	716	229	120	262
+userspace/lib/rpc	3520	399	77	60	152
 userspace/lib/srv	471	83	41	25	316
 userspace/lib/term	319	78	72	2	476
 userspace/lib/tls	856	74	101	30	239
