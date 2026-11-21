@@ -895,151 +895,159 @@ azos_ktest::ktest_late! {
     }
 }
 
-// ── A stop under an expired ceiling ─────────────────────────────────────────
+#[cfg(feature = "effect-gate")]
+mod stop_lands {
+    use super::*;
 
-const SL_EP: &[u8] = b"r1.stoplands";
-const MOTOR_ID: u32 = azos_devif::motor::MOTOR_ID;
-/// The IDL request header word: interface, level, op (`azos_idl::header`).
-const fn header(id: u32, level: u16, op: u16) -> u64 {
-    ((id as u64) << 32) | ((level as u64) << 16) | op as u64
-}
-const OP_SPEED: u16 = 1;
-const OP_DRIVE: u16 = 2;
-static SL_READY: AtomicBool = AtomicBool::new(false);
-static SL_DONE: AtomicBool = AtomicBool::new(false);
-/// What the server saw: 0 = nothing, else a step reached (see the checks).
-static SL_STEP: AtomicU64 = AtomicU64::new(0);
-static SL_RC: [AtomicI64; 4] = [const { AtomicI64::new(NOT_YET) }; 4];
-static SL_STATUS: [AtomicU64; 4] = [const { AtomicU64::new(u64::MAX) }; 4];
-static SL_RECORDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static SL_TID: AtomicU64 = AtomicU64::new(0);
+    // ── A stop under an expired ceiling ─────────────────────────────────────────
 
-fn effect_deadline_records(tid: u32) -> u64 {
-    let mut n = 0;
-    azos_decision::for_each(|r| {
-        if r.rule == azos_decision::Rule::EffectDeadline as u8 && r.subject == tid {
-            n += 1;
+    const SL_EP: &[u8] = b"r1.stoplands";
+    const MOTOR_ID: u32 = azos_devif::motor::MOTOR_ID;
+    /// The IDL request header word: interface, level, op (`azos_idl::header`).
+    const fn header(id: u32, level: u16, op: u16) -> u64 {
+        ((id as u64) << 32) | ((level as u64) << 16) | op as u64
+    }
+    const OP_SPEED: u16 = 1;
+    const OP_DRIVE: u16 = 2;
+    static SL_READY: AtomicBool = AtomicBool::new(false);
+    static SL_DONE: AtomicBool = AtomicBool::new(false);
+    /// What the server saw: 0 = nothing, else a step reached (see the checks).
+    static SL_STEP: AtomicU64 = AtomicU64::new(0);
+    static SL_RC: [AtomicI64; 4] = [const { AtomicI64::new(NOT_YET) }; 4];
+    static SL_STATUS: [AtomicU64; 4] = [const { AtomicU64::new(u64::MAX) }; 4];
+    static SL_RECORDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static SL_TID: AtomicU64 = AtomicU64::new(0);
+
+    fn effect_deadline_records(tid: u32) -> u64 {
+        let mut n = 0;
+        azos_decision::for_each(|r| {
+            if r.rule == azos_decision::Rule::EffectDeadline as u8 && r.subject == tid {
+                n += 1;
+            }
+        });
+        n
+    }
+
+    fn motor_call(ep: u64, op: u16, a: u64, b: u64, n: u8) -> (i64, u64) {
+        let mut m = MsgDesc { version: MSG_VERSION, n_words: n, ..MsgDesc::default() };
+        m.words[0] = header(MOTOR_ID, 1, op);
+        m.words[1] = a;
+        m.words[2] = b;
+        let mut out = SyscallOut::new();
+        let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+        (rc, m.words[0])
+    }
+
+    /// Takes a deadline call whose ceiling is 20 ms away, waits it out, then asks the motor
+    /// interface for a stop and a drive: by `SYS_IPC_CALL` and by an io_ring `OP_CALL`
+    /// pass under an expired deadline.
+    fn sl_server(_: usize) {
+        let me = azos_sched::current_task_tid();
+        SL_TID.store(me as u64, Ordering::Release);
+        if !serve(SL_EP) {
+            return;
         }
-    });
-    n
-}
-
-fn motor_call(ep: u64, op: u16, a: u64, b: u64, n: u8) -> (i64, u64) {
-    let mut m = MsgDesc { version: MSG_VERSION, n_words: n, ..MsgDesc::default() };
-    m.words[0] = header(MOTOR_ID, 1, op);
-    m.words[1] = a;
-    m.words[2] = b;
-    let mut out = SyscallOut::new();
-    let rc = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
-    (rc, m.words[0])
-}
-
-/// Takes a deadline call whose ceiling is 20 ms away, waits it out, then asks the motor
-/// interface for a stop and a drive: by `SYS_IPC_CALL` and by an io_ring `OP_CALL`
-/// pass under an expired deadline.
-fn sl_server(_: usize) {
-    let me = azos_sched::current_task_tid();
-    SL_TID.store(me as u64, Ordering::Release);
-    if !serve(SL_EP) {
-        return;
-    }
-    SL_READY.store(true, Ordering::Release);
-    let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
-    let mut out = SyscallOut::new();
-    let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
-    if h < 0 {
-        return;
-    }
-    let Some(cap) = azos_ipc::endpoint::kernel_endpoint_cap(me, CapPerms::RW, azos_devif::key::MOTOR, 0) else {
-        SL_STEP.store(1, Ordering::Release);
-        SL_DONE.store(true, Ordering::Release);
-        return;
-    };
-    let ep = cap.raw().0 as u64;
-    while now_ns() <= m.deadline {
-        sleep_ms(5);
-    }
-    // 0: SYS_IPC_CALL stop; 1: SYS_IPC_CALL drive.
-    let r0 = effect_deadline_records(me);
-    let (rc, st) = motor_call(ep, OP_SPEED, 0, 0, 2);
-    SL_RC[0].store(rc, Ordering::Relaxed);
-    SL_STATUS[0].store(st, Ordering::Relaxed);
-    SL_RECORDS[0].store(effect_deadline_records(me) - r0, Ordering::Relaxed);
-    let r1 = effect_deadline_records(me);
-    let (rc, st) = motor_call(ep, OP_DRIVE, 0, 30, 3);
-    SL_RC[1].store(rc, Ordering::Relaxed);
-    SL_STATUS[1].store(st, Ordering::Relaxed);
-    SL_RECORDS[1].store(effect_deadline_records(me) - r1, Ordering::Relaxed);
-    // 2, 3: the same two through a ring pass whose deadline has passed.
-    if let Some((id, phys)) = azos_ipc::io_ring::io_ring_create(me as usize) {
-        use azos_ipc::io_ring::{IoRing, SqEntry, OP_CALL};
-        let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
-        let words = [[header(MOTOR_ID, 1, OP_SPEED), 0u64, 0], [header(MOTOR_ID, 1, OP_DRIVE), 0, 30]];
-        for (k, w) in words.iter().enumerate() {
-            let before = effect_deadline_records(me);
-            // SAFETY: a fresh ring this task owns; only this task submits.
-            let (res, status) = unsafe {
-                (*ring).deadline.store(1, Ordering::Release);
-                for (i, x) in w.iter().enumerate() {
-                    (&mut (*ring).data_buf)[k * 64 + i * 8..k * 64 + i * 8 + 8].copy_from_slice(&x.to_ne_bytes());
-                }
-                let tail = (*ring).sq_tail.load(Ordering::Acquire);
-                (*ring).sq_entries[tail as usize % azos_ipc::io_ring::RING_SQ_SIZE] = SqEntry {
-                    opcode: OP_CALL, flags: 0, param0: ep as u32, param1: (k * 64) as u32,
-                    param2: if k == 0 { 2 } else { 3 }, addr: 0, reg: 0, param3: 0, user_data: k as u64,
+        SL_READY.store(true, Ordering::Release);
+        let mut m = MsgDesc { version: azos_abi::ipc_msg::MSG_VERSION, ..MsgDesc::default() };
+        let mut out = SyscallOut::new();
+        let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
+        if h < 0 {
+            return;
+        }
+        let Some(cap) = azos_ipc::endpoint::kernel_endpoint_cap(me, CapPerms::RW, azos_devif::key::MOTOR, 0) else {
+            SL_STEP.store(1, Ordering::Release);
+            SL_DONE.store(true, Ordering::Release);
+            return;
+        };
+        let ep = cap.raw().0 as u64;
+        // Spinning, on the hart its caller is pinned to and above the caller's priority: the
+        // caller's timer wake (which withdraws a call at its deadline, and with it this
+        // server's warrant) cannot run before the calls below.
+        while now_ns() <= m.deadline {
+            core::hint::spin_loop();
+        }
+        // 0: SYS_IPC_CALL stop; 1: SYS_IPC_CALL drive.
+        let r0 = effect_deadline_records(me);
+        let (rc, st) = motor_call(ep, OP_SPEED, 0, 0, 2);
+        SL_RC[0].store(rc, Ordering::Relaxed);
+        SL_STATUS[0].store(st, Ordering::Relaxed);
+        SL_RECORDS[0].store(effect_deadline_records(me) - r0, Ordering::Relaxed);
+        let r1 = effect_deadline_records(me);
+        let (rc, st) = motor_call(ep, OP_DRIVE, 0, 30, 3);
+        SL_RC[1].store(rc, Ordering::Relaxed);
+        SL_STATUS[1].store(st, Ordering::Relaxed);
+        SL_RECORDS[1].store(effect_deadline_records(me) - r1, Ordering::Relaxed);
+        // 2, 3: the same two through a ring pass whose deadline has passed.
+        if let Some((id, phys)) = azos_ipc::io_ring::io_ring_create(me as usize) {
+            use azos_ipc::io_ring::{IoRing, SqEntry, OP_CALL};
+            let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
+            let words = [[header(MOTOR_ID, 1, OP_SPEED), 0u64, 0], [header(MOTOR_ID, 1, OP_DRIVE), 0, 30]];
+            for (k, w) in words.iter().enumerate() {
+                let before = effect_deadline_records(me);
+                // SAFETY: a fresh ring this task owns; only this task submits.
+                let (res, status) = unsafe {
+                    (*ring).deadline.store(1, Ordering::Release);
+                    for (i, x) in w.iter().enumerate() {
+                        (&mut (*ring).data_buf)[k * 64 + i * 8..k * 64 + i * 8 + 8].copy_from_slice(&x.to_ne_bytes());
+                    }
+                    let tail = (*ring).sq_tail.load(Ordering::Acquire);
+                    (*ring).sq_entries[tail as usize % azos_ipc::io_ring::RING_SQ_SIZE] = SqEntry {
+                        opcode: OP_CALL, flags: 0, param0: ep as u32, param1: (k * 64) as u32,
+                        param2: if k == 0 { 2 } else { 3 }, addr: 0, reg: 0, param3: 0, user_data: k as u64,
+                    };
+                    (*ring).sq_tail.store(tail + 1, Ordering::Release);
+                    let n = azos_ipc::io_ring::io_ring_submit(id);
+                    let c = (*ring).cq_entries[k % azos_ipc::io_ring::RING_CQ_SIZE];
+                    let w0 = u64::from_ne_bytes((&(*ring).data_buf)[k * 64..k * 64 + 8].try_into().unwrap());
+                    (if n == 1 { c.result as i64 } else { -777 }, if c.flags & azos_ipc::io_ring::CQE_F_REFUSED != 0 { u64::MAX - 1 } else { w0 })
                 };
-                (*ring).sq_tail.store(tail + 1, Ordering::Release);
-                let n = azos_ipc::io_ring::io_ring_submit(id);
-                let c = (*ring).cq_entries[k % azos_ipc::io_ring::RING_CQ_SIZE];
-                let w0 = u64::from_ne_bytes((&(*ring).data_buf)[k * 64..k * 64 + 8].try_into().unwrap());
-                (if n == 1 { c.result as i64 } else { -777 }, if c.flags & azos_ipc::io_ring::CQE_F_REFUSED != 0 { u64::MAX - 1 } else { w0 })
-            };
-            SL_RC[2 + k].store(res, Ordering::Relaxed);
-            SL_STATUS[2 + k].store(status, Ordering::Relaxed);
-            SL_RECORDS[2 + k].store(effect_deadline_records(me) - before, Ordering::Relaxed);
+                SL_RC[2 + k].store(res, Ordering::Relaxed);
+                SL_STATUS[2 + k].store(status, Ordering::Relaxed);
+                SL_RECORDS[2 + k].store(effect_deadline_records(me) - before, Ordering::Relaxed);
+            }
         }
+        let r = desc(1, 0);
+        dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
+        SL_DONE.store(true, Ordering::Release);
     }
-    let r = desc(1, 0);
-    dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
-    SL_DONE.store(true, Ordering::Release);
-}
 
-fn sl_client(_: usize) {
-    let Some(ep) = client_cap(SL_EP) else { return };
-    let mut m = desc(1, now_ns() + 20_000_000);
-    let mut out = SyscallOut::new();
-    let _ = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
-}
+    fn sl_client(_: usize) {
+        let Some(ep) = client_cap(SL_EP) else { return };
+        let mut m = desc(1, now_ns() + 20_000_000);
+        let mut out = SyscallOut::new();
+        let _ = dispatch(SYS_IPC_CALL, [ep, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
+    }
 
-azos_ktest::ktest_late! {
-    fn ipc_chain_stop_lands_under_an_expired_ceiling() {
-        azos_sched::task_create_affinity("r1-sl-srv", sl_server, 0, PRIO, -1);
-        crate::ktest::wait("the server never claimed its endpoint", || SL_READY.load(Ordering::Acquire))?;
-        azos_sched::task_create_affinity("r1-sl-cli", sl_client, 0, PRIO, -1);
-        crate::ktest::wait("the server never finished", || SL_DONE.load(Ordering::Acquire))?;
-        if SL_STEP.load(Ordering::Acquire) == 1 {
-            return Err("the server got no capability on the motor interface");
-        }
-        for (k, what) in ["SYS_IPC_CALL stop", "SYS_IPC_CALL drive", "ring stop", "ring drive"].iter().enumerate() {
-            azos_records::kprintln!("# r1-stop: {} rc={} status={:#x} effect-deadline records={}", what,
-                SL_RC[k].load(Ordering::Relaxed), SL_STATUS[k].load(Ordering::Relaxed), SL_RECORDS[k].load(Ordering::Relaxed));
-        }
-        for k in [0, 2] {
-            if SL_RC[k].load(Ordering::Relaxed) < 0 || SL_STATUS[k].load(Ordering::Relaxed) >= u64::MAX - 1 {
-                return Err("a stop under an expired ceiling was refused before it reached the interface");
+    azos_ktest::ktest_late! {
+        fn ipc_chain_stop_lands_under_an_expired_ceiling() {
+            azos_sched::task_create_affinity("r1-sl-srv", sl_server, 0, BUD_SERVER_PRIO, 0);
+            crate::ktest::wait("the server never claimed its endpoint", || SL_READY.load(Ordering::Acquire))?;
+            azos_sched::task_create_affinity("r1-sl-cli", sl_client, 0, PRIO, 0);
+            crate::ktest::wait("the server never finished", || SL_DONE.load(Ordering::Acquire))?;
+            if SL_STEP.load(Ordering::Acquire) == 1 {
+                return Err("the server got no capability on the motor interface");
             }
-            if SL_RECORDS[k].load(Ordering::Relaxed) != 0 {
-                return Err("a stop was refused by the effect gate");
+            for (k, what) in ["SYS_IPC_CALL stop", "SYS_IPC_CALL drive", "ring stop", "ring drive"].iter().enumerate() {
+                azos_records::kprintln!("# r1-stop: {} rc={} status={:#x} effect-deadline records={}", what,
+                    SL_RC[k].load(Ordering::Relaxed), SL_STATUS[k].load(Ordering::Relaxed), SL_RECORDS[k].load(Ordering::Relaxed));
             }
+            for k in [0, 2] {
+                if SL_RC[k].load(Ordering::Relaxed) < 0 || SL_STATUS[k].load(Ordering::Relaxed) >= u64::MAX - 1 {
+                    return Err("a stop under an expired ceiling was refused before it reached the interface");
+                }
+                if SL_RECORDS[k].load(Ordering::Relaxed) != 0 {
+                    return Err("a stop was refused by the effect gate");
+                }
+            }
+            for k in [1, 3] {
+                if SL_RC[k].load(Ordering::Relaxed) < 0 || SL_STATUS[k].load(Ordering::Relaxed) >= u64::MAX - 1 {
+                    return Err("a drive was refused before the effect gate saw it");
+                }
+                if SL_RECORDS[k].load(Ordering::Relaxed) != 1 {
+                    return Err("the effect gate did not refuse a drive under an expired ceiling with one Rule::EffectDeadline record");
+                }
+            }
+            Ok(())
         }
-        for k in [1, 3] {
-            if SL_RC[k].load(Ordering::Relaxed) < 0 || SL_STATUS[k].load(Ordering::Relaxed) >= u64::MAX - 1 {
-                return Err("a drive was refused before the effect gate saw it");
-            }
-            if SL_RECORDS[k].load(Ordering::Relaxed) != 1 {
-                return Err("the effect gate did not refuse a drive under an expired ceiling with one Rule::EffectDeadline record");
-            }
-        }
-        Ok(())
     }
 }

@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What a lost companion session (or verdict) arms, per robot profile. Pure
-//! and dependency-free: the kernel (`azos_safety_core::frames`) and the ring-3
-//! behaviour engine (`companion_client`) both compile this file, so they cannot
-//! disagree on what each profile does.
+//! What a lost companion session or verdict arms, per robot profile. Pure, so
+//! the kernel (`azos_safety_core::frames`) and the ring-3 engine
+//! (`companion_client`) can both compile it and cannot drift apart.
 //!
-//! * Wheeled and Ackermann: stop. The drivetrain coasts at duty 0 and the
-//!   kernel's degraded mode refuses every motor write until the operator's
-//!   signed clear.
-//! * Drone: motors are never cut in the air. The engine starts no manoeuvre and
-//!   the kernel hands control to the flight failsafe (`azos_flight::failsafe`:
-//!   hold position, then a controlled landing). Motors stop only on the
-//!   ground (disarmed) or on an e-stop.
-//! * Humanoid: hold a safe posture. There is no posture code in the tree, so the
-//!   hold is the stop: every joint drive is halted through the motor gate, the
-//!   same as the ground profiles, and the posture hold is the one place a
-//!   posture controller attaches.
+//! Wheeled and Ackermann stop. The drivetrain coasts at duty 0, and degraded
+//! mode refuses every motor write until the operator's signed clear.
+//!
+//! A drone's motors stay powered in the air. The engine starts no manoeuvre
+//! and the kernel hands control to the flight failsafe
+//! (`azos_flight::failsafe` holds position, then lands). Motors stop on the
+//! ground, disarmed, or on an e-stop.
+//!
+//! A humanoid is meant to hold a safe posture. Nothing in the tree does that
+//! yet, so the hold is the stop: every joint drive is halted through the
+//! motor gate, same as the ground profiles. A posture controller attaches
+//! there.
 
 /// The engine's report of the companion link to the kernel (`PKT_LINK_STATE`
 /// payload byte). The session is up: also sent as a beat while it stays up.
@@ -34,7 +34,7 @@ pub const LINK_RX_SILENCE_MS: u64 = 3_000;
 /// A verdict missing continuously for this long counts as lost (ms).
 pub const VERDICT_LOSS_MS: u64 = 2_000;
 
-/// The robot types `ROBOT_TYPE_ID` numbers.
+/// Values of `ROBOT_TYPE_ID`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
     Wheeled,

@@ -639,6 +639,9 @@ pub(crate) const NAMES: &[&str] = &[
     // Not a fault: the boot is under `-icount`, so ktest
     // `a_cross_hart_wake_reaches_an_idle_hart_at_once` may judge its bound.
     "wake-ipi-virtual-time",
+    // smokes/kbench.rs `other`: the second task of a cross-CPU scenario goes
+    // to the first one's CPU (ktest `kbench_ipc_cross_core`).
+    "kbench-same-cpu",
     // crates/core/sched/src/classes.rs `dl_boost_for`: a DL waiter's boost is
     // the band's top level only, so a later-deadline reservation out-ranks
     // the owner (ktest `waitgraph_dl_boost_competes_by_deadline`).

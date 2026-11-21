@@ -972,6 +972,12 @@ pub const PORT_SRC_CAPS: u64 = 9;
 /// answers `Invalid` for it until it is implemented.
 pub const PORT_SRC_STOP: u64 = 10;
 
+/// Port source: the first call (or lend) that finds the endpoint of a dormant
+/// lazy row unserved (Kconfig `LAZY_START`). Bound by the component manager
+/// alone, with source word 0; reports [`PORT_EVENT_LAZY`], once per dormant
+/// period of each endpoint.
+pub const PORT_SRC_LAZY: u64 = 11;
+
 /// Event source type: an io_ring has completions.
 pub const PORT_EVENT_RING: u8 = 2;
 
@@ -1026,6 +1032,10 @@ pub const PORT_EVENT_CALLS: u8 = 9;
 /// Event source type: the bound doorbell word was woken
 /// ([`PORT_SRC_DOORBELL`]); `source_id` is the region capability's handle.
 pub const PORT_EVENT_DOORBELL: u8 = 10;
+
+/// Event source type: a dormant lazy row's endpoint was reached
+/// ([`PORT_SRC_LAZY`]); `source_id` is the row's number in the topology.
+pub const PORT_EVENT_LAZY: u8 = 11;
 
 /// Byte offset of the event's code (`u16`, little-endian; a status's number,
 /// `azos_abi::error::Status`, 0 for an ordinary event) in the 16-byte port event. Bytes 12..16 are

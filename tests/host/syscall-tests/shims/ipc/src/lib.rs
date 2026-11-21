@@ -57,6 +57,9 @@ pub mod port;
 #[path = "../../../../../../crates/core/ipc/src/port_link.rs"]
 pub mod port_link;
 
+#[path = "../../../../../../crates/core/ipc/src/lazy_wake.rs"]
+pub mod lazy_wake;
+
 // Endpoints. The real module, like every other name here: the authority
 // check `SYS_IPC_CALL` delegates to lives in it, and `unit6_contain`
 // asserts that a forged endpoint handle records exactly one denial under
