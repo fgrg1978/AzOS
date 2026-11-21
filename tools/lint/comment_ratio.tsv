@@ -136,7 +136,7 @@ crates/lib/control/flight-math	528	120	103	31	481
 crates/net/ethercat	974	176	59	13	255
 crates/net/stack	17788	3808	336	2254	360
 crates/net/tftp	878	197	73	113	436
-kernel	80209	8426	4315	8556	266
+kernel	78833	8268	4197	8524	266
 userspace/bench/latbench	226	17	31	33	358
 userspace/bench/vsbench	8560	1452	90	812	275
 userspace/bench/vssrv	45	3	16	2	467
@@ -173,7 +173,7 @@ userspace/lib/zenoh	2266	156	85	20	115
 userspace/services/audiod	1542	154	178	66	258
 userspace/services/audref	340	25	45	8	229
 userspace/services/companion_client	3019	425	121	197	246
-userspace/services/compmgr	2582	291	224	98	237
+userspace/services/compmgr	1496	191	152	64	272
 userspace/services/compositor	1461	153	108	71	227
 userspace/services/coreutil	298	5	14	16	117
 userspace/services/decisd	197	16	35	13	325
