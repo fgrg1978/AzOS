@@ -1328,7 +1328,7 @@ fn refuse(d: &Domain, key: Key, mask: u32, tid: u32, door: Door, nr: u64, bit: u
 /// The record's own id counts every Domain's decisions and is never the
 /// answer (canary `receipt-global-id-canary`: it is).
 pub fn hand_out(key: Key, tid: u32, seq: u64) -> u64 {
-    if cfg!(feature = "receipt-global-id-canary") {
+    if cfg!(feature = "receipt-global-id-canary") || GLOBAL_ID_CANARY.load(Ordering::Relaxed) {
         return seq;
     }
     if !azos_decision::OWN_IDS || seq == 0 {
@@ -1341,6 +1341,15 @@ pub fn hand_out(key: Key, tid: u32, seq: u64) -> u64 {
         f(tid, id);
     }
     id
+}
+
+/// Runtime canary `canary=receipt-global-id`: [`hand_out`] answers the
+/// record's id.
+static GLOBAL_ID_CANARY: AtomicBool = AtomicBool::new(false);
+
+/// Arm `canary=receipt-global-id` (boot only).
+pub fn canary_receipt_global_id() {
+    GLOBAL_ID_CANARY.store(true, Ordering::Relaxed);
 }
 
 azos_common::ro_hook! {

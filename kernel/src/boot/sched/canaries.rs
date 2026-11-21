@@ -118,6 +118,10 @@ pub(in crate::boot) fn install_ipc_runtime() {
     if canary!("ipc-reg-reply-canary") {
         azos_syscall::ipc_v2::canary_reg_reply();
     }
+    // Runtime canary: a refusal's receipt is the record's id.
+    if canary!("receipt-global-id") {
+        azos_sched::domain::canary_receipt_global_id();
+    }
     if canary!("ipc-cancel-notice-canary") {
         azos_ipc::fastcall::canary_no_cancel_notice();
     }

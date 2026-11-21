@@ -16525,6 +16525,10 @@ host_job host_canary_row "sched: receipts per Domain canary" sched-wake-tests re
 # (vdso-receipt-any-owner-canary: the write ignores the page's owner).
 host_job host_canary_row "mm: receipt page owner canary" syscall-tests vdso-receipt-any-owner-canary \
     page_holds_its_owners_receipt
+# Every Domain's decision counts are in the admin region only
+# (decision-metrics-public-canary: the public tree carries them).
+host_job host_canary_row "inspect: decision counts admin-only canary" inspect-tests decision-metrics-public-canary \
+    public_tree_has_no_decisions
 # The universal receipt's full form is version 2: a decoder that accepts any
 # version byte takes a layout it cannot read (provenance-version-skip-canary).
 host_job host_canary_row "decisions: provenance version canary" decisions-tests provenance-version-skip-canary \
@@ -20447,6 +20451,18 @@ PY
         -smp 4 -global virtio-mmio.force-legacy=false \
         -drive file=$AZOS_OUT/build/disk-abitest.img,if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0
+    # A ring-3 task refused twice reads its Domain's own receipts 1 and 2 from
+    # its vDSO task page (abitest `check_own_receipt`, its first check, and
+    # abichild `receipt`). Canary `canary=receipt-global-id`: the receipt is
+    # the record's id, a count over every Domain, and the check prints FAIL.
+    par_row qemu_run "receipts: a refused task reads its own" "ABITEST]   ok   receipt: its own receipts" 120 \
+        -smp 4 -global virtio-mmio.force-legacy=false \
+        -drive file=$AZOS_OUT/build/disk-abitest.img,if=none,format=raw,id=hd0 \
+        -device virtio-blk-device,drive=hd0
+    par_row qemu_run "receipts: a refused task reads its own canary" "ABITEST]  FAIL  receipt: its own receipts" 120 \
+        -smp 4 -global virtio-mmio.force-legacy=false \
+        -drive file=$AZOS_OUT/build/disk-abitest.img,if=none,format=raw,id=hd0 \
+        -device virtio-blk-device,drive=hd0 -append "canary=receipt-global-id"
 
     # The vDSO write is masked. `vdso_update` claims the page
     # by making `seq` odd; every ring-3 clock read retries while it is odd.
