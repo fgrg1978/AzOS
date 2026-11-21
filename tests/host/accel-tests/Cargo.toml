@@ -24,6 +24,7 @@ window-canary = ["azos_accel/window-canary"]
 qpu-live-canary = ["azos_accel/qpu-live-canary"]
 arena-canary = ["azos_accel/arena-canary"]
 isolate-canary = ["azos_accel/isolate-canary"]
+device-mem-canary = ["azos_accel/device-mem-canary"]
 narrow-acc-canary = ["azos_accel_soft/narrow-acc-canary"]
 
 [profile.release]
