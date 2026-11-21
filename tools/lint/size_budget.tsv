@@ -6,23 +6,18 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	2987760
-aarch64-microvm	.rodata	382656
-aarch64-microvm	.data	510216
+aarch64-microvm	.text	2993904
+aarch64-microvm	.rodata	386936
+aarch64-microvm	.data	510472
 aarch64-microvm	.bss	1079376
-aarch64-microvm	reason	next next-b332-b352-r1: accumulated growth of its reviewed fronts
-riscv64-qemu	.text	3061398
-riscv64-qemu	.rodata	537936
-riscv64-qemu	.data	546104
+aarch64-microvm	reason	next next-b332-b361: accumulated growth of its reviewed fronts
+riscv64-qemu	.text	3064426
+riscv64-qemu	.rodata	537952
+riscv64-qemu	.data	546360
 riscv64-qemu	.bss	2371456
-riscv64-qemu	reason	next next-b332-b352-r1: accumulated growth of its reviewed fronts
-x86_64-microvm	.text	2756425
+riscv64-qemu	reason	next next-b332-b361: accumulated growth of its reviewed fronts
+x86_64-microvm	.text	2759049
 x86_64-microvm	.rodata	192304
-x86_64-microvm	.data	681656
+x86_64-microvm	.data	682040
 x86_64-microvm	.bss	1071000
-x86_64-microvm	reason	next next-b332-b352-r1: accumulated growth of its reviewed fronts
-riscv64-sysimage	.text	111304
-riscv64-sysimage	.rodata	13040
-riscv64-sysimage	.data	0
-riscv64-sysimage	.bss	0
-riscv64-sysimage	reason	COMPMGR.ELF always static: 15 clients
+x86_64-microvm	reason	next next-b332-b361: accumulated growth of its reviewed fronts

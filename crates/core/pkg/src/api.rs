@@ -1,27 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The interfaces this device serves and their levels: what a package's
-//! `[api]` is held to ([`crate::Device::api`]).
+//! Interface names and levels a package's `[api]` is checked against
+//! ([`crate::Device::api`]).
 //!
-//! One table, for the two places that judge a package: the ring-3 installer
-//! (`userspace/services/pkgd`) and the kernel's boot-time apply
-//! (`kernel/src/boot/pkg_apply.rs`), which repeats the installer's decision and
-//! must not reach a different one. The levels of the interfaces the kernel
-//! hosts are read off their own definitions (`<Name>Idl::LEVEL`). The four
-//! served by ring-3 libraries (`Decisions`, `Names`, `Packages`, `Terminal`)
-//! live in crates the kernel does not link; their levels are restated in
-//! [`USER_SERVED`], and both `pkgd` (at compile time) and the host suite
-//! compare them with the libraries' own, so the restatement cannot drift.
+//! The ring-3 installer (`userspace/services/pkgd`) and the kernel boot apply
+//! (`kernel/src/boot/pkg_apply.rs`) both judge from this table. Kernel-hosted
+//! levels come from `<Name>Idl::LEVEL`. `Decisions`, `Names`, `Packages` and
+//! `Terminal` live in crates the kernel does not link, so their levels are
+//! copied into [`USER_SERVED`]. `pkgd` (at compile time) and the host suite
+//! compare that copy with the libraries.
 
 use azos_devif as d;
 
-/// Interfaces in [`device_api`].
+/// Length of [`device_api`].
 pub const COUNT: usize = 17;
 
-/// The levels of the interfaces ring-3 libraries serve.
+/// Levels copied from the ring-3 libraries the kernel does not link.
 pub const USER_SERVED: UserServed = UserServed { decisions: 1, names: 1, packages: 2, terminal: 2 };
 
-/// The levels of the four interfaces served from ring 3.
+/// The four levels in [`USER_SERVED`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct UserServed {
     /// `azos_decisions::DecisionsIdl::LEVEL`.
@@ -34,7 +31,7 @@ pub struct UserServed {
     pub terminal: u32,
 }
 
-/// The device's interface table, sorted by name.
+/// Every interface this device serves, sorted by name.
 pub fn device_api() -> [(&'static str, u32); COUNT] {
     let u = USER_SERVED;
     [
