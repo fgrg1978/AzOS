@@ -21300,10 +21300,9 @@ PY
     # The freezer of a system suspend on the generic kernel (no robot
     # extension: SYSTEM_SUSPEND needs !USE_ROBOT) with suspend to idle on: a
     # timer wake source thaws only its row; the other row stays parked until
-    # the freeze ends. Canary: the freeze point parks nothing. The cell needs
-    # ENERGY, and three tests fail with ENERGY on alone (same selection, no
-    # suspend): they are named, so a fourth turns the row red.
-    SUSPEND_KTEST_KNOWN="a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff ipc_chain_stop_lands_under_an_expired_ceiling"
+    # the freeze ends. Canary: the freeze point parks nothing. No test is
+    # expected to fail in this cell.
+    SUSPEND_KTEST_KNOWN=""
     suspend_ktest_row() { # <label> <rv|arm> <extra features> <expected not-ok> [ERE]
         local KTEST_FEATS="qemu,ktest" cfg
         mkdir -p "$CI_LOG_DIR"
