@@ -1,24 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What a kernel-hosted op knows of its caller.
-//!
-//! A task that holds a capability to a kernel-hosted endpoint calls it like
-//! any endpoint; the dispatcher (`azos_syscall::khost`) admits the call and
-//! runs the interface's server on the caller's own stack with a [`Caller`]:
-//!
-//! * the **badge** of the capability the call went through: the resource it
-//!   stands for (a pin, a bus and an address, a wheel pair, a partition: each
-//!   interface says), stamped from the signed topology and not the holder's to
-//!   change;
-//! * its **rights**, the op classes: `READ` observes, `WRITE` acts, `EXEC`
-//!   controls. [`Caller::allows`] is the one check an op makes before it
-//!   touches anything, and it applies the containment rule (a contained system
-//!   refuses the acting class, observation stays live).
-//!
-//! Every function is `#[inline]`: the servers that call them sit in this
-//! crate and in the dispatcher's, and the attribute compiles them with each
-//! caller, as one crate did, so no hosted op pays a call or a copy of its
-//! `Caller` for the crate boundary.
+//! What a kernel-hosted op knows of its caller: badge (stamped from the
+//! signed topology) and rights. [`Caller::allows`] applies containment
+//! (`WRITE` refused, observation live). Every function is `#[inline]`.
 
 use azos_abi::cap::{CapHandle, CapPerms};
 
@@ -46,29 +30,21 @@ impl azos_devhost_api::Who for Caller {
 }
 
 impl Caller {
-    /// May the caller use op class `class` (`READ`, `WRITE` or `EXEC`)?
-    /// False when the capability lacks it, and for `WRITE` also while the
-    /// system is contained (observation stays live, acting does
-    /// not).
+    /// May the caller use class `class`? False when the capability lacks it, and for `WRITE` while contained.
     #[inline]
     pub fn allows(&self, class: CapPerms) -> bool {
         self.rights.contains(class) && !(class.contains(CapPerms::WRITE) && azos_caps::cap::degraded_active())
     }
 
-    /// Does the capability carry op class `class`, whatever containment says?
-    /// For the ops whose refusal is made one level down: the motor layer's
-    /// halt rule admits a stop while containment is armed, so the capability
-    /// check in front of it must not refuse the stop first.
+    /// Does the capability carry `class`, whatever containment says? A stop must
+    /// not be refused here: the halt rule admits it while containment is armed.
     #[inline]
     pub fn holds(&self, class: CapPerms) -> bool {
         self.rights.contains(class)
     }
 
-    /// Does the caller's own table also hold `need` on the kernel-hosted
-    /// endpoint `key` that carries `badge` (containment applies to `WRITE`)?
-    /// The other wheel of a pair rule. A capability of the device as it was
-    /// (its generation moved, `azos_common::devgen`) counts only when
-    /// `stop_only`: a stale partner may still go toward rest and nothing else.
+    /// Does the table also hold `need` on endpoint `key` / `badge`? Containment
+    /// applies to `WRITE`. A moved generation counts only for `stop_only`.
     #[inline]
     pub fn also_holds(&self, key: u16, badge: u32, need: CapPerms, stop_only: bool) -> bool {
         if need.contains(CapPerms::WRITE) && azos_caps::cap::degraded_active() {
@@ -77,10 +53,8 @@ impl Caller {
         self.also_carries(key, badge, need, stop_only)
     }
 
-    /// [`also_holds`](Self::also_holds) without the containment step, as
-    /// [`holds`](Self::holds) is to [`allows`](Self::allows): the other wheel
-    /// of a drivetrain command, whose halt rule refuses motion one level down
-    /// and must let a stop through.
+    /// [`also_holds`](Self::also_holds) without containment. The halt rule refuses
+    /// motion one level down and must let a stop through.
     #[inline]
     pub fn also_carries(&self, key: u16, badge: u32, need: CapPerms, stop_only: bool) -> bool {
         azos_caps::cap_store::read_table(self.tid, |t| {
@@ -97,8 +71,7 @@ impl Caller {
         .unwrap_or(false)
     }
 
-    /// Does the caller's own table hold `need` on ANY endpoint of interface
-    /// `key`, whatever its badge, ignoring containment? The e-stop's gate.
+    /// Does the table hold `need` on any endpoint of `key`, ignoring containment? The e-stop's gate.
     #[inline]
     pub fn holds_any(&self, key: u16, need: CapPerms) -> bool {
         azos_caps::cap_store::read_table(self.tid, |t| {
@@ -110,9 +83,7 @@ impl Caller {
         .unwrap_or(false)
     }
 
-    /// Record a refusal for a right the table lacks on ANOTHER endpoint (the
-    /// second wheel of a pair rule): the capability used carried the class,
-    /// the set the op needs did not.
+    /// Record a refusal of a right the table lacks on another endpoint.
     #[inline]
     pub fn deny_missing(&self) {
         super::denial::note(
@@ -122,9 +93,8 @@ impl Caller {
         );
     }
 
-    /// The gate every op of a device interface makes first: the caller may use
-    /// op class `class`, else the refusal is recorded and the op answers
-    /// [`outcome::DENIED`](azos_devif::outcome::DENIED) with nothing done.
+    /// The gate every op makes first: class `class`, else the refusal is recorded
+    /// and the op answers [`outcome::DENIED`](azos_devif::outcome::DENIED).
     #[inline]
     pub fn gate<T: Default>(&self, class: CapPerms) -> Result<(), azos_devif::Out<T>> {
         if self.allows(class) {
@@ -134,9 +104,7 @@ impl Caller {
         Err(azos_devif::Out::err(azos_devif::outcome::DENIED))
     }
 
-    /// Record a refusal by op class: the flight recorder's capability-denial
-    /// record (the same record a refused typed call wrote), charged to the
-    /// caller.
+    /// Record a refusal by op class, the same capability-denial record a typed call wrote.
     #[inline]
     pub fn deny(&self, class: CapPerms) {
         let e = if self.rights.contains(class) {
@@ -149,16 +117,9 @@ impl Caller {
 }
 
 impl Caller {
-    /// Run `f` on the kernel's address of the first `bytes` bytes of the
-    /// memory object the caller's capability `raw` names: a buffer the caller
-    /// shares for one call (`Cap<KeyBuf>`, `Cap<FrameBuf>`).
-    ///
-    /// `BAD_ARGUMENT` for a handle that is not a memory object or one smaller
-    /// than `least` bytes, `DENIED` (recorded under the object's kind) for a
-    /// missing `READ` or `WRITE`, `UNSUPPORTED` for an object the kernel cannot
-    /// touch as one piece (read-only, shared with a clone, hidden from the
-    /// kernel, or not physically contiguous). `f` runs with the region table's
-    /// lock held.
+    /// Run `f` on the kernel address of the first `bytes` of buffer `raw`, the
+    /// region-table lock held. `BAD_ARGUMENT` when it is not a memory object or
+    /// is short. `DENIED` for a missing right. `UNSUPPORTED` when it is not one piece.
     #[inline]
     pub fn with_buffer(&self, raw: u32, least: usize, bytes: usize, f: impl FnOnce(usize)) -> Result<(), u32> {
         let region = self.shm_region(raw, least)?;
@@ -169,10 +130,8 @@ impl Caller {
         }
     }
 
-    /// The kernel's hold on the first `bytes` bytes of the caller's buffer
-    /// `raw`, which may be of any frames, to write them outside the region
-    /// table's lock (`Frame::next`); the same refusals as
-    /// [`with_buffer`](Self::with_buffer).
+    /// Hold on the first `bytes` of buffer `raw`, so `Frame::next` can write them
+    /// outside the region table's lock. Same refusals as [`with_buffer`](Self::with_buffer).
     #[cfg(feature = "use-robot")]
     #[inline]
     pub fn pin_buffer(&self, raw: u32, least: usize, bytes: usize) -> Result<Pinned, u32> {
@@ -185,8 +144,7 @@ impl Caller {
         }
     }
 
-    /// The region of the memory object the caller's capability `raw` names, held
-    /// with `READ` and `WRITE` and at least `least` bytes long.
+    /// The region `raw` names, held `READ` and `WRITE` and at least `least` bytes.
     #[inline]
     fn shm_region(&self, raw: u32, least: usize) -> Result<u32, u32> {
         let named = azos_caps::cap_store::read_table(self.tid, |t| t.peek_raw(CapHandle(raw))).flatten();
@@ -208,9 +166,8 @@ impl Caller {
         Ok(region)
     }
 
-    /// [`deny`](Self::deny) for the ops the recovery console also offers: the
-    /// console's refusal line, `[AUTHORITY] <cmd> REFUSED`, is printed only
-    /// when the record was actually handed to the recorder (a bounded stream).
+    /// [`deny`](Self::deny) for the recovery console. Its `[AUTHORITY]` line is
+    /// printed only when the record was handed to the recorder.
     #[inline]
     pub fn deny_cmd(&self, class: CapPerms, cmd: &str) {
         let e = if self.rights.contains(class) {
@@ -226,8 +183,7 @@ impl Caller {
     }
 }
 
-/// The kernel's hold on a caller's buffer (`Caller::pin_buffer`): the pages
-/// stay, whatever the caller does with the object, until this is dropped.
+/// Hold on a caller's buffer: the pages stay, whatever the caller does, until this drops.
 #[cfg(feature = "use-robot")]
 pub struct Pinned {
     region: u32,
@@ -254,10 +210,8 @@ impl Pinned {
         for (k, addr) in self.addrs[..self.pages].iter().enumerate() {
             let off = k * page;
             let n = page.min(src.len().saturating_sub(off));
-            // SAFETY: `addr` is the direct-map address of page `k` of a
-            // read-write object nobody shares a frame of, held by the kernel's
-            // reference for as long as `self` lives; `n` is within the page and
-            // `off + n` within `src`.
+            // SAFETY: `addr` is page `k`'s direct-map address of a read-write object
+            // nobody shares, held for `self`'s life; `n` fits the page and `src`.
             unsafe { core::ptr::copy_nonoverlapping(src.as_ptr().add(off), *addr as *mut u8, n) }
         }
     }
@@ -286,10 +240,8 @@ pub fn caller(tid: u32, ep_raw: u32) -> Option<Caller> {
     })?
 }
 
-/// Is the device `ext` names, of interface `key`, past the generation `ext`
-/// carries? Only a build with Kconfig CAP_SLOT_EXT has a stamp to compare: a
-/// capability reads as generation 0 without it, and comparing that with a
-/// bumped device would refuse every capability of the wheel for good.
+/// Is the device `ext` names, of interface `key`, past the generation it
+/// carries? Without `CAP_SLOT_EXT` every capability reads as generation 0.
 /// Canary `device-gen-without-ext-canary`: compared without the stamp.
 #[inline]
 pub fn device_moved(key: u16, ext: &azos_caps::cap::CapExt) -> bool {
@@ -297,12 +249,9 @@ pub fn device_moved(key: u16, ext: &azos_caps::cap::CapExt) -> bool {
         && ext.gen != azos_common::devgen::current(key, ext.badge)
 }
 
-/// Is the region one a kernel end of a ring may address? A swappable object is
-/// not (`azos_mm::memobj`, "Swappable objects"): the refusal is recorded, with
-/// `site` saying which attach it was (1 a device or sound queue, 2 a NIC queue,
-/// 3 a buffer shared for one call: a key or frame buffer).
-///
-/// Canary `swappable-ring-allowed-canary`: the object is let through.
+/// May a kernel ring end address this region? A swappable object's pages can
+/// be out; the refusal is recorded (`site`: 1 device or sound, 2 a NIC queue,
+/// 3 one call's buffer). Canary `swappable-ring-allowed-canary`: let through.
 #[inline]
 pub fn ring_addressable(tid: u32, region: u32, pages: usize, site: u64) -> bool {
     let swappable = azos_ipc::memobj::memobj_describe_ref(region).is_ok_and(|d| d.attrs & azos_ipc::memobj::ATTR_SWAPPABLE != 0);

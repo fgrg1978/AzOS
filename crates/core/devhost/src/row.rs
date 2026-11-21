@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The row a hosted interface takes in the kernel's endpoint table.
-//!
-//! A host writes its row next to its server ([`hosted!`]), so the IDL's
-//! dispatcher is compiled with the server it calls; the dispatcher's table
-//! (`azos_syscall::khost`) lists the rows and calls a row's `dispatch` through
-//! its one function pointer.
+//! The row a hosted interface takes in the kernel's endpoint table. A host
+//! writes it next to its server ([`hosted!`]), so the dispatcher is compiled
+//! with the server it calls.
 
 use azos_abi::ipc_msg::MsgDesc;
 
 use crate::caller::Caller;
 
-/// One hosted interface: its host key, whether its requests may carry
-/// capability entries (derived from the IDL: some op takes a `Cap` or a
-/// `Lent`), whether an io_ring pass may serve a call through a capability of
-/// a given badge, and the server dispatching a request for one caller.
+/// One hosted interface: its key, whether requests carry capabilities, whether
+/// an io_ring pass may serve a badge, and the server for one caller.
 pub struct Hosted {
     pub key: u16,
     pub takes_caps: bool,
@@ -44,8 +39,7 @@ macro_rules! hosted {
             ring: $crate::row::not_on_the_ring,
             idempotent: |op| <$idl>::OPS.iter().any(|o| o.op == op && o.idempotent()),
             dispatch: {
-                // A named item, not a closure: it is compiled in the crate that
-                // writes the row, beside the server it calls.
+                // A named item, not a closure: compiled beside the server it calls.
                 fn dispatch(
                     who: &$crate::caller::Caller,
                     req: &azos_abi::ipc_msg::MsgDesc,
