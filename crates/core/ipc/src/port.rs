@@ -9,19 +9,19 @@
 //! # Object generation
 //!
 //! Every port carries a generation, stamped at create from its own slot's
-//! generation source (`PortTable::next_gen`, per slot, never reset) and
+//! generation source (`SlotGens::next_gen`, per slot, never reset) and
 //! cleared when the slot is freed. A `Cap<Port>`, an IRQ→port binding and the
 //! `SYS_PORT_WAIT` sleeper hold the packed `(index, generation)` reference
-//! (`objref::PORT`), and every `_ref` function compares it inside the `PORTS`
-//! hold that does the work: a reference to a destroyed port, or to its index
+//! (`objref::PORT`), and every `_ref` function compares it inside the port's
+//! lock hold that does the work: a reference to a destroyed port, or to its index
 //! after another port took it, answers `Stale` and touches nothing.
 //!
 //! # Waiters
 //!
 //! A task waiting on a port (`SYS_PORT_WAIT`) registers as a waiter of the
-//! port's packed reference, keyed by its task-pool slot, in the same `PORTS`
-//! hold as its empty poll ([`port_wait_begin_at`]). Queueing an event and
-//! destroying or releasing the port detach the port's waiters under `PORTS`
+//! port's packed reference, keyed by its task-pool slot, in the same port
+//! lock hold as its empty poll ([`port_wait_begin_at`]). Queueing an event and
+//! destroying or releasing the port detach the port's waiters under its lock
 //! and wake each by TID after releasing it
 //! (`azos_sched::wait::wake_port_waiter`), which stamps a waiter that has
 //! not blocked yet: an event between the poll and the block is not lost.
@@ -88,7 +88,7 @@
 //! round-robin from the slot after the last one delivered.
 
 use crate::cap::ty;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use azos_sync::SpinLock;
 pub use azos_limits::MAX_PORTS;
 use azos_limits::MAX_TASKS;
@@ -239,7 +239,7 @@ pub struct Port {
     pub pending: [PortEvent; PORT_MAX_SOURCES],
     pub pending_count: AtomicU32,
     /// Stamped at create from this slot's own entry in
-    /// `PortTable::next_gen`, 0 while the slot is free:
+    /// `SlotGens::next_gen`, 0 while the slot is free:
     /// per-slot, so this index's generation only ever grows
     /// *between wraps*. Within one wrap cycle no two incarnations at this
     /// index share a generation, but a wrap (this slot's own targeted sweep,
@@ -249,7 +249,7 @@ pub struct Port {
     /// whole pool.
     pub generation: u32,
     /// This slot's own wrap counter, stamped at create from
-    /// `PortTable::epoch[i]`. Bumped only when slot `i` itself wraps (never on
+    /// `SlotGens::epoch[i]`. Bumped only when slot `i` itself wraps (never on
     /// an ordinary create/destroy), so it is what tells apart two incarnations
     /// that legitimately drew the same post-wrap generation at the same
     /// index. Needed because a port binding
@@ -261,7 +261,7 @@ pub struct Port {
     /// index and generation.
     pub epoch: u32,
     /// Head of this port's waiter list: a task-pool slot in
-    /// `PortTable::waiters`, or `NO_WAITER`.
+    /// `WAITERS`, or `NO_WAITER`.
     pub waiter_head: u16,
     /// Registrations on the list, at most [`PORT_MAX_WAITERS`].
     pub waiter_count: u8,
@@ -279,14 +279,14 @@ const EMPTY_SRC: PortSource = PortSource {
     gone: 0,
 };
 
-/// Sources whose `binder` is set, machine-wide; changed only with `PORTS`
-/// held. Lets [`port_cap_event`] — called on every revoke, move and table
+/// Sources whose `binder` is set, machine-wide; changed only with the lock
+/// of the port that holds the source. Lets [`port_cap_event`] — called on every revoke, move and table
 /// wipe (each task exit) — return without walking the table when no binding
 /// was made through a capability.
 static CAP_BOUND: AtomicUsize = AtomicUsize::new(0);
 
 /// Sources of kind [`PortSourceKind::Domain`], machine-wide; changed only with
-/// `PORTS` held. A Domain's end ([`port_domain_gone`]) returns on one load of
+/// the port's lock held. A Domain's end ([`port_domain_gone`]) returns on one load of
 /// it when no binding exists.
 static DOMAIN_BOUND: AtomicUsize = AtomicUsize::new(0);
 // `PortSource::binder` is a cap-table slot + 1 in a `u16`.
@@ -297,15 +297,15 @@ fn cap_bound_in(port: &Port) -> usize {
     port.sources.iter().filter(|s| s.kind != PortSourceKind::None && s.binder != 0).count()
 }
 
-/// Clear port `i` (`Port::empty()`), keeping [`CAP_BOUND`] exact. `PORTS` held.
-fn clear_port_locked(t: &mut PortTable, i: usize) {
-    let n = cap_bound_in(&t[i]);
+/// Clear a port (`Port::empty()`), keeping [`CAP_BOUND`] exact. Its lock held.
+fn clear_port_locked(port: &mut Held) {
+    let n = cap_bound_in(port);
     if n != 0 {
         CAP_BOUND.fetch_sub(n, Ordering::Relaxed);
     }
     for s in 0..PORT_MAX_SOURCES {
-        let kind = t[i].sources[s].kind;
-        count_bell_locked(&mut t[i], kind, false);
+        let kind = port.sources[s].kind;
+        count_bell_locked(port, kind, false);
         if let PortSourceKind::Domain(_) = kind {
             DOMAIN_BOUND.fetch_sub(1, Ordering::Relaxed);
         }
@@ -313,10 +313,11 @@ fn clear_port_locked(t: &mut PortTable, i: usize) {
     // A live port gives its record back to the Domain it was charged to (atomic
     // subtractions, safe under the table lock).
     // From the key stored at create, not the owner's task slot (reused by then).
-    if t[i].active && t[i].owner_task != usize::MAX {
-        crate::cap_store::kmem_discharge(t[i].kmem_key, crate::cap_store::KMEM_PORT, PORT_KMEM_BYTES);
+    if port.active && port.owner_task != usize::MAX {
+        crate::cap_store::kmem_discharge(port.kmem_key, crate::cap_store::KMEM_PORT, PORT_KMEM_BYTES);
     }
-    t[i] = Port::empty();
+    **port = Port::empty();
+    port.publish();
 }
 
 impl Port {
@@ -357,6 +358,7 @@ const _: () = assert!(PORT_MAX_WAITERS <= u8::MAX as usize);
 
 /// Where a waiter registration stands.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
 enum WaiterState {
     /// No registration in this task-pool slot.
     Free,
@@ -367,6 +369,17 @@ enum WaiterState {
     /// Detached because the port was destroyed or released; the second half
     /// answers `Stale` without polling.
     Gone,
+}
+
+impl WaiterState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Waiting,
+            2 => Self::Woken,
+            3 => Self::Gone,
+            _ => Self::Free,
+        }
+    }
 }
 
 /// One task's registration as a waiter of a port, indexed by task-pool slot.
@@ -396,36 +409,158 @@ impl PortWaiter {
     }
 }
 
-/// The port pool and its waiter registry, under one lock (`PORTS`), so a
-/// registration adds no lock and no lock-order edge.
-///
-/// `waiters` has one entry per task-pool slot, since a task waits in at most
-/// one syscall: 16 B each, `MAX_TASKS` × 16 B = 512 B / 1 KiB / 64 KiB of BSS
-/// for embedded / edge / fleet (32 / 64 / 4096 tasks). The registry therefore
-/// cannot fill. Each port threads its waiters through `next`
+/// Waiter registry: one entry per task-pool slot, since a task waits in at
+/// most one syscall: 16 B each, `MAX_TASKS` x 16 B = 512 B / 1 KiB / 64 KiB of
+/// BSS for embedded / edge / fleet (32 / 64 / 4096 tasks). The registry
+/// therefore cannot fill. Each port threads its waiters through `next`
 /// (`Port::waiter_head: u16`, `Port::waiter_count: u8`).
-struct PortTable {
-    ports: [Port; MAX_PORTS],
-    waiters: [PortWaiter; MAX_TASKS],
-    /// Per-slot generation source: decision
-    /// entry `i` is the generation index `i`'s *next* create
-    /// will stamp. Starts at 1 (`0` doubles as "mid-sweep"), never reset by an
-    /// ordinary destroy — only by that slot's own targeted wrap sweep. See
-    /// `objref`'s module doc ("Per-slot generations...").
+///
+/// An entry's `tid`, `port` and `epoch` are written by its task alone. While
+/// the entry is `Waiting` it is on the list of the port `port` names, and
+/// every other field is read and written only with that port's lock held;
+/// `Woken` and `Gone` entries are off every list and read back only by their
+/// task, which takes that same lock first.
+struct WaiterCell {
+    tid: AtomicU32,
+    port: AtomicU32,
+    epoch: AtomicU32,
+    next: AtomicU16,
+    state: AtomicU8,
+    timed: AtomicBool,
+}
+
+impl WaiterCell {
+    const fn empty() -> Self {
+        Self {
+            tid: AtomicU32::new(0),
+            port: AtomicU32::new(0),
+            epoch: AtomicU32::new(0),
+            next: AtomicU16::new(NO_WAITER),
+            state: AtomicU8::new(WaiterState::Free as u8),
+            timed: AtomicBool::new(false),
+        }
+    }
+
+    fn get(&self) -> PortWaiter {
+        PortWaiter {
+            tid: self.tid.load(Ordering::Relaxed),
+            port: self.port.load(Ordering::Relaxed),
+            epoch: self.epoch.load(Ordering::Relaxed),
+            next: self.next.load(Ordering::Relaxed),
+            state: WaiterState::from_u8(self.state.load(Ordering::Relaxed)),
+            timed: self.timed.load(Ordering::Relaxed),
+        }
+    }
+
+    fn set(&self, w: PortWaiter) {
+        self.tid.store(w.tid, Ordering::Relaxed);
+        self.port.store(w.port, Ordering::Relaxed);
+        self.epoch.store(w.epoch, Ordering::Relaxed);
+        self.next.store(w.next, Ordering::Relaxed);
+        self.state.store(w.state as u8, Ordering::Relaxed);
+        self.timed.store(w.timed, Ordering::Relaxed);
+    }
+}
+
+static WAITERS: [WaiterCell; MAX_TASKS] = [const { WaiterCell::empty() }; MAX_TASKS];
+
+/// Per-slot generation sources, under [`CREATE`].
+struct SlotGens {
+    /// Entry `i` is the generation index `i`'s *next* create will stamp.
+    /// Starts at 1 (`0` doubles as "mid-sweep"), never reset by an ordinary
+    /// destroy, only by that slot's own targeted wrap sweep. See `objref`'s
+    /// module doc ("Per-slot generations...").
     next_gen: [u32; MAX_PORTS],
-    /// Per-slot wrap counter: entry `i` is bumped only when slot `i` itself
-    /// wraps, stamped into `Port::epoch` at create. See `Port::epoch`.
+    /// Entry `i` is bumped only when slot `i` itself wraps, stamped into
+    /// `Port::epoch` at create. See `Port::epoch`.
     epoch: [u32; MAX_PORTS],
+}
+
+/// One slot of the port table: the port behind its own lock, and what a scan
+/// can read without taking it. The hints are published by [`Held::publish`],
+/// still under the lock, so a scan that skips a slot on them misses at most a
+/// port created after the scan began. Aligned to a cache line, so the lock
+/// word of one slot never shares a line with the tail of its neighbour's.
+#[cfg_attr(not(feature = "port-slot-unaligned-canary"), repr(align(64)))]
+struct PortSlot {
+    port: SpinLock<Port>,
+    hints: AtomicU32,
+    owner: AtomicUsize,
+}
+
+/// `PortSlot::hints`: the slot holds a live port.
+const HINT_LIVE: u32 = 1;
+/// `PortSlot::hints`: the port has at least one source.
+const HINT_SOURCES: u32 = 2;
+/// `PortSlot::hints`: the port has at least one doorbell source.
+const HINT_BELLS: u32 = 4;
+
+impl PortSlot {
+    const fn new() -> Self {
+        Self { port: SpinLock::new(Port::empty()), hints: AtomicU32::new(0), owner: AtomicUsize::new(usize::MAX) }
+    }
+}
+
+/// A port's lock held.
+struct Held<'a> {
+    guard: azos_sync::IrqSaveGuard<'a, Port>,
+    slot: &'a PortSlot,
+    #[cfg(feature = "port-global-lock-canary")]
+    _all: azos_sync::IrqSaveGuard<'a, ()>,
+}
+
+impl core::ops::Deref for Held<'_> {
+    type Target = Port;
+    #[inline]
+    fn deref(&self) -> &Port {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for Held<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Port {
+        &mut self.guard
+    }
+}
+
+impl Held<'_> {
+    /// Publish the slot's hints. Called by every function that changes what
+    /// they name (`active`, `owner_task`, `source_count`, `bells`), before the
+    /// lock is released, so the hot paths that change none of them read none.
+    #[inline]
+    fn publish(&self) {
+        if cfg!(feature = "port-hints-stale-canary") {
+            return;
+        }
+        let p = &*self.guard;
+        let hints = if p.active { HINT_LIVE } else { 0 }
+            | if p.source_count != 0 { HINT_SOURCES } else { 0 }
+            | if p.bells != 0 { HINT_BELLS } else { 0 };
+        self.slot.owner.store(if p.active { p.owner_task } else { usize::MAX }, Ordering::Relaxed);
+        self.slot.hints.store(hints, Ordering::Release);
+    }
+
+    /// [`Self::publish`] for a hint that was just set, called before the
+    /// machine-wide count a scan reads first is raised ([`CAP_BOUND`],
+    /// [`DOMAIN_BOUND`], [`BELL_FILTER`]): the barrier makes the hint visible
+    /// to every scan that sees the count, so a scan that skips a slot on its
+    /// hint cannot miss a source bound before the count.
+    #[inline]
+    fn publish_raised(&self) {
+        self.publish();
+        core::sync::atomic::fence(Ordering::Release);
+    }
 }
 
 /// Buckets of [`BELL_FILTER`].
 const BELL_BUCKETS: usize = 64;
 
 /// Doorbell sources bound, per bucket of the region they name
-/// ([`bell_bucket`]); changed only with `PORTS` held, read without it. A
+/// ([`bell_bucket`]); changed only with a port's lock held, read without it. A
 /// futex wake of a word whose region's bucket is 0 reads one atomic and
 /// takes no lock: the interrupt arm of a producer whose region no consumer
-/// bound as a doorbell never meets `PORTS`.
+/// bound as a doorbell never meets a port lock.
 static BELL_FILTER: [AtomicU32; BELL_BUCKETS] = [const { AtomicU32::new(0) }; BELL_BUCKETS];
 
 /// The [`BELL_FILTER`] bucket of the region `obj` (its packed reference).
@@ -434,13 +569,14 @@ fn bell_bucket(obj: u32) -> usize {
 }
 
 /// Account a doorbell source of `kind` added (`up`) or freed in `port`.
-/// `PORTS` held. Canary `port-bell-leak-canary` (host): a free leaves its
+/// The port's lock held. Canary `port-bell-leak-canary` (host): a free leaves its
 /// count behind.
-fn count_bell_locked(port: &mut Port, kind: PortSourceKind, up: bool) {
+fn count_bell_locked(port: &mut Held, kind: PortSourceKind, up: bool) {
     let PortSourceKind::Doorbell { obj, .. } = kind else { return };
     let f = &BELL_FILTER[bell_bucket(obj)];
     if up {
         port.bells += 1;
+        port.publish_raised();
         f.fetch_add(1, Ordering::SeqCst);
         // An aarch64 LL/SC add has no trailing barrier: without the fence the
         // consumer's later relaxed sleep announcement can become visible before
@@ -452,20 +588,7 @@ fn count_bell_locked(port: &mut Port, kind: PortSourceKind, up: bool) {
     }
 }
 
-impl core::ops::Index<usize> for PortTable {
-    type Output = Port;
-    fn index(&self, i: usize) -> &Port {
-        &self.ports[i]
-    }
-}
-
-impl core::ops::IndexMut<usize> for PortTable {
-    fn index_mut(&mut self, i: usize) -> &mut Port {
-        &mut self.ports[i]
-    }
-}
-
-/// The TIDs of the waiters detached from one port, woken after `PORTS` is
+/// The TIDs of the waiters detached from one port, woken after the port's lock is
 /// released.
 struct Detached {
     /// `(tid, timed)` of each detached waiter.
@@ -488,7 +611,7 @@ impl Detached {
     const NONE: Detached = Detached { tids: [(0, false); PORT_MAX_WAITERS], n: 0 };
 
     /// Wake each detached waiter by TID with the reason it blocks on.
-    /// Called with `PORTS` released.
+    /// Called with the port's lock released.
     fn wake(&self, r: u32) {
         for &(tid, timed) in &self.tids[..self.n] {
             wake_waiter(tid, timed, r);
@@ -496,42 +619,64 @@ impl Detached {
     }
 }
 
-/// Global port array.
+/// The port table: [`SLOTS`], one lock per port.
 ///
-/// Protected by a single `SpinLock` covering the whole table (coarse-
-/// grained, same shape as the other pools'). Unlike them though,
-/// this lock is shared with IRQ context: `port_queue_event_bound()` is called
-/// from `irq_bind::irq_dispatch()`, itself invoked from the PLIC IRQ
-/// handler, while `port_bind()` / `port_poll()` / `port_create()` /
-/// `port_destroy()` / `port_owner()` / `port_has_events()` all run in
-/// syscall context. Every accessor below therefore uses `lock_irqsave()`,
-/// never plain `lock()`: if a syscall on hart N took a plain lock and an
-/// IRQ then fired on that same hart N before release, the IRQ handler
-/// would spin forever on a lock whose holder can't run again until the
-/// IRQ handler returns — a same-hart deadlock. `lock_irqsave()` avoids
-/// this by disabling local interrupts for the duration of the critical
-/// section (see `azos_sync::spinlock`).
+/// **Lock order**, outermost first: the cap-table locks and `ENDPOINTS`, then
+/// [`CREATE`], then one port's lock. No path holds two port locks: a scan over
+/// the table (`port_release_all`, `port_cap_event`, `port_domain_gone`,
+/// `port_ring_doorbell`) takes one, finishes with it and moves to the next, so
+/// two scans cannot wait on each other. [`CREATE`] is taken only to create,
+/// and only in front of the slot it fills. Nothing is taken while a port lock
+/// is held: the memory ledger and the doorbell and binding counts are atomics.
 ///
-/// **Wakes run after `PORTS` is released** (`Detached::wake`), never under
-/// it: no path nests `PORTS` with the scheduler's `CPU_LOCKS`.
-/// One scheduler path does take `PORTS`, through a hook: a reservation that
+/// The port locks are shared with IRQ context: `port_queue_event_bound()` is
+/// called from `irq_bind::irq_dispatch()`, and the syscall side runs on the
+/// same harts. Every accessor therefore uses `lock_irqsave()`, never plain
+/// `lock()`: an IRQ on the hart that holds a plain lock would spin forever on
+/// it.
+///
+/// **Wakes run after the port lock is released** (`Detached::wake`), never
+/// under it: no path nests a port lock with the scheduler's `CPU_LOCKS`.
+/// One scheduler path does take one, through a hook: a reservation that
 /// ran out under a passive server (`azos_sched::rt::flush_timeout`, from the
 /// pick and the tick of its CPU once its owner state is written and before a
 /// run-queue lock is taken) reaches `fastcall::proxy_timed_out` and
-/// `endpoint::post_call_notice`, which takes `ENDPOINTS`, then `PORTS`
+/// `endpoint::post_call_notice`, which takes `ENDPOINTS`, then the port
 /// ([`port_post_notice`]), and wakes after both are released. No other
 /// does: `azos_sched` names no `azos_ipc` function
 /// (`crates/core/sched/Cargo.toml`), and a doorbell is rung by the wakes'
 /// producers, never from `futex::wake_key`.
-/// The waiter registry lives inside this lock ([`PortTable`]).
-const EMPTY_PORT: Port = Port::empty();
-const EMPTY_WAITER: PortWaiter = PortWaiter::empty();
-static PORTS: SpinLock<PortTable> = SpinLock::new(PortTable {
-    ports: [EMPTY_PORT; MAX_PORTS],
-    waiters: [EMPTY_WAITER; MAX_TASKS],
-    next_gen: [1u32; MAX_PORTS],
-    epoch: [0u32; MAX_PORTS],
-});
+///
+/// Producers on different ports share no lock and no cache line of the table
+/// (the waiter registry apart, which a producer reads only when it wakes one).
+static SLOTS: [PortSlot; MAX_PORTS] = [const { PortSlot::new() }; MAX_PORTS];
+
+/// Serialises port creation (the per-task quota count, the free-slot choice)
+/// and holds the per-slot generation sources. Held in front of the slot a
+/// create fills; never by the paths that use or free a port.
+static CREATE: SpinLock<SlotGens> =
+    SpinLock::new(SlotGens { next_gen: [1u32; MAX_PORTS], epoch: [0u32; MAX_PORTS] });
+
+/// Take port `i`'s lock. `i < MAX_PORTS`. The caller of the three lockers is
+/// the site lockdep and the latency trace name.
+#[track_caller]
+#[inline]
+fn lock_slot(i: usize) -> Held<'static> {
+    let slot = &SLOTS[i];
+    #[cfg(feature = "port-global-lock-canary")]
+    let _all = CANARY_ALL.lock_irqsave();
+    Held {
+        guard: slot.port.lock_irqsave(),
+        slot,
+        #[cfg(feature = "port-global-lock-canary")]
+        _all,
+    }
+}
+
+/// The host canary: every port lock is taken behind one lock shared by the
+/// table, as the table was.
+#[cfg(feature = "port-global-lock-canary")]
+static CANARY_ALL: SpinLock<()> = SpinLock::new(());
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -569,9 +714,9 @@ pub fn port_create_ref(owner_task: usize) -> Option<u32> {
 ///
 /// **Per-slot generation, swept only at its own index.**
 /// Each slot's generation is its own
-/// (`PortTable::next_gen`); when slot `i`'s reaches `LAYOUT.gen_max()`, this
+/// (`SlotGens::next_gen`); when slot `i`'s reaches `LAYOUT.gen_max()`, this
 /// marks it mid-sweep (`next_gen[i] = 0`, which the free-slot scan already
-/// treats as unavailable), releases `PORTS`, runs
+/// treats as unavailable), releases `CREATE`, runs
 /// `objref::sweep_index(ty::PORT, i)` — which revokes only the stale
 /// `Cap<Port>`s left over at index `i`, nothing live — bumps `epoch[i]` (so a
 /// binding or waiter recorded before the wrap cannot match the port that
@@ -601,56 +746,74 @@ fn create_slot(owner_task: usize, kmem_key: u32) -> Option<(u32, u32)> {
     // Two passes at most: the second runs only after this call's own
     // per-slot wrap sweep finishes.
     for _ in 0..2 {
-        let mut ports = PORTS.lock_irqsave();
-        // Counted under the SAME lock that allocates. Checking the quota and
-        // then taking the lock would let two of a task's own threads both
-        // pass the check and both allocate, which is the bug one level down.
-        // Same rule and same reasoning as `socket_create`'s quota.
-        let held = ports.ports.iter().filter(|p| p.active && p.owner_task == owner_task).count();
+        let mut gens = CREATE.lock_irqsave();
+        // Counted under the lock every create takes. Checking the quota and
+        // then creating would let two of a task's own threads both pass the
+        // check and both allocate, which is the bug one level down. Same rule
+        // and same reasoning as `socket_create`'s quota. A destroy racing the
+        // count only ever lowers it.
+        let held = SLOTS
+            .iter()
+            .filter(|s| s.hints.load(Ordering::Acquire) & HINT_LIVE != 0 && s.owner.load(Ordering::Relaxed) == owner_task)
+            .count();
         if held >= MAX_PORTS_PER_TASK {
             return None;
         }
         // `next_gen[i] != 0` excludes a slot this call has marked mid-sweep.
-        let slot = (0..MAX_PORTS).find(|&i| !ports[i].active && ports.next_gen[i] != 0)?;
+        let slot = (0..MAX_PORTS)
+            .find(|&i| SLOTS[i].hints.load(Ordering::Acquire) & HINT_LIVE == 0 && gens.next_gen[i] != 0)?;
         // Taken once a free slot is known, so a full table or a quota
         // refusal consumes none.
-        let gen = match objref::take_slot_gen(ports.next_gen[slot], LAYOUT) {
+        let gen = match objref::take_slot_gen(gens.next_gen[slot], LAYOUT) {
             objref::SlotGen::Gen(g) => g,
             objref::SlotGen::Wrap => {
-                ports.next_gen[slot] = 0;
-                drop(ports);
+                gens.next_gen[slot] = 0;
+                drop(gens);
                 objref::sweep_index(ty::PORT, slot as u32);
-                ports = PORTS.lock_irqsave();
-                ports.epoch[slot] = ports.epoch[slot].wrapping_add(1);
-                ports.next_gen[slot] = 1;
+                gens = CREATE.lock_irqsave();
+                gens.epoch[slot] = gens.epoch[slot].wrapping_add(1);
+                gens.next_gen[slot] = 1;
                 continue;
             }
         };
-        ports.next_gen[slot] = gen + 1;
-        let epoch = ports.epoch[slot];
-        ports[slot] = Port::empty();
-        ports[slot].owner_task = owner_task;
-        ports[slot].kmem_key = kmem_key;
-        ports[slot].active = true;
-        ports[slot].generation = gen;
-        ports[slot].epoch = epoch;
+        let mut port = lock_slot(slot);
+        if port.active {
+            // A destroy that has not published its hints yet cannot be seen
+            // here: only creates make a slot live, and they hold `CREATE`.
+            return None;
+        }
+        gens.next_gen[slot] = gen + 1;
+        let epoch = gens.epoch[slot];
+        *port = Port::empty();
+        port.owner_task = owner_task;
+        port.kmem_key = kmem_key;
+        port.active = true;
+        port.generation = gen;
+        port.epoch = epoch;
+        port.publish();
         return Some((LAYOUT.pack(slot as u32, gen), epoch));
     }
     None
 }
 
-/// Resolve a packed reference to its slot, with `PORTS` held by the caller.
+/// Lock the port a packed reference names.
 ///
 /// `Stale` unless the slot is active and carries the reference's generation: a
 /// freed slot (generation 0), a slot reused by another port, and a bare
 /// in-range index (generation 0) all answer `Stale`.
-fn live_index(ports: &PortTable, r: u32) -> Result<usize, PortCapError> {
+#[track_caller]
+#[inline]
+fn lock_live(r: u32) -> Result<Held<'static>, PortCapError> {
     let i = LAYOUT.idx(r) as usize;
     let g = LAYOUT.gen(r);
-    if g == 0 || i >= MAX_PORTS || !ports[i].active || ports[i].generation != g {
+    if g == 0 || i >= MAX_PORTS {
         return Err(PortCapError::Cap(CapError::Stale));
     }
-    Ok(i)
+    let port = lock_slot(i);
+    if !port.active || port.generation != g {
+        return Err(PortCapError::Cap(CapError::Stale));
+    }
+    Ok(port)
 }
 
 /// The packed reference of live port `port_id`, or `None` if its slot is not
@@ -662,85 +825,97 @@ pub fn port_ref(port_id: u32) -> Option<u32> {
 }
 
 /// [`port_ref`] and this slot's own wrap epoch ([`Port::epoch`]), from one
-/// `PORTS` hold.
+/// port lock hold.
 pub fn port_ref_epoch(port_id: u32) -> Option<(u32, u32)> {
     if port_id as usize >= MAX_PORTS { return None; }
     // Masked after the check (Spectre v1, `azos_limits::nospec`).
     let port_id = azos_limits::nospec::array_index_nospec(port_id as usize, MAX_PORTS) as u32;
-    let ports = PORTS.lock_irqsave();
-    let port = &ports[port_id as usize];
+    let port = lock_slot(port_id as usize);
     if port.active { Some((LAYOUT.pack(port_id, port.generation), port.epoch)) } else { None }
 }
 
 /// The epoch of the live port a packed reference names; `Stale` otherwise.
 pub fn port_live_epoch(r: u32) -> Result<u32, PortCapError> {
-    let ports = PORTS.lock_irqsave();
-    let i = live_index(&ports, r)?;
-    Ok(ports[i].epoch)
+    Ok(lock_live(r)?.epoch)
 }
 
 /// Detach every waiter of port `i`, marking each `state`; the TIDs are woken
-/// after `PORTS` is released ([`Detached::wake`]). `PORTS` held.
+/// after the port's lock is released ([`Detached::wake`]). Its lock held.
 ///
 /// With nobody waiting this is one read of `waiter_head`: the gate that keeps
 /// an event or a destroy from waking anyone. (Before the registry each of
 /// them ran `wake_by_port`'s sweep of all `MAX_TASKS` slots.)
-fn detach_waiters_locked(t: &mut PortTable, i: usize, state: WaiterState) -> Detached {
+#[inline]
+fn detach_waiters_locked(port: &mut Port, state: WaiterState) -> Detached {
     let mut d = Detached::NONE;
-    let mut cur = t.ports[i].waiter_head;
+    let mut cur = port.waiter_head;
     if cur == NO_WAITER {
         return d;
     }
     // The list never holds more than `PORT_MAX_WAITERS` (`port_wait_begin`).
     while cur != NO_WAITER && d.n < PORT_MAX_WAITERS {
-        let w = &mut t.waiters[cur as usize];
-        d.tids[d.n] = (w.tid, w.timed);
+        let w = &WAITERS[cur as usize];
+        d.tids[d.n] = (w.tid.load(Ordering::Relaxed), w.timed.load(Ordering::Relaxed));
         d.n += 1;
-        w.state = state;
-        cur = w.next;
-        w.next = NO_WAITER;
+        w.state.store(state as u8, Ordering::Relaxed);
+        cur = w.next.load(Ordering::Relaxed);
+        w.next.store(NO_WAITER, Ordering::Relaxed);
     }
-    t.ports[i].waiter_head = NO_WAITER;
-    t.ports[i].waiter_count = 0;
+    port.waiter_head = NO_WAITER;
+    port.waiter_count = 0;
     d
 }
 
-/// Remove the registration in task-pool slot `slot`, unlinking it from its
-/// port's list if it is still on one (a `Woken` or `Gone` registration is
-/// detached already). `PORTS` held.
-fn clear_waiter_locked(t: &mut PortTable, slot: usize) {
-    let w = t.waiters[slot];
+/// Remove the registration in task-pool slot `slot`, unlinking it from `port`'s
+/// list if it is still on one (a `Woken` or `Gone` registration is detached
+/// already). `port` is the port the registration names (`PortWaiter::port`),
+/// locked by the caller.
+fn clear_waiter_locked(port: &mut Port, slot: usize) {
+    let w = WAITERS[slot].get();
     if w.state == WaiterState::Waiting {
         // A `Waiting` registration is on the list of the port its reference
         // indexes: every path that frees a port detaches its waiters first.
-        let i = LAYOUT.idx(w.port) as usize;
-        if i < MAX_PORTS {
-            let mut prev = NO_WAITER;
-            let mut cur = t.ports[i].waiter_head;
-            let mut steps = 0;
-            while cur != NO_WAITER && steps < PORT_MAX_WAITERS {
-                let next = t.waiters[cur as usize].next;
-                if cur as usize == slot {
-                    if prev == NO_WAITER {
-                        t.ports[i].waiter_head = next;
-                    } else {
-                        t.waiters[prev as usize].next = next;
-                    }
-                    t.ports[i].waiter_count = t.ports[i].waiter_count.saturating_sub(1);
-                    break;
+        let mut prev = NO_WAITER;
+        let mut cur = port.waiter_head;
+        let mut steps = 0;
+        while cur != NO_WAITER && steps < PORT_MAX_WAITERS {
+            let next = WAITERS[cur as usize].next.load(Ordering::Relaxed);
+            if cur as usize == slot {
+                if prev == NO_WAITER {
+                    port.waiter_head = next;
+                } else {
+                    WAITERS[prev as usize].next.store(next, Ordering::Relaxed);
                 }
-                prev = cur;
-                cur = next;
-                steps += 1;
+                port.waiter_count = port.waiter_count.saturating_sub(1);
+                break;
             }
+            prev = cur;
+            cur = next;
+            steps += 1;
         }
     }
-    t.waiters[slot] = PortWaiter::empty();
+    WAITERS[slot].set(PortWaiter::empty());
+}
+
+/// Remove the registration in task-pool slot `slot` wherever it stands: the
+/// port it names is locked first. Called by the slot's task, the only writer
+/// of the fields that name that port.
+fn clear_waiter(slot: usize) {
+    let w = WAITERS[slot].get();
+    if w.state == WaiterState::Free {
+        return;
+    }
+    let i = LAYOUT.idx(w.port) as usize;
+    if w.state == WaiterState::Waiting && i < MAX_PORTS {
+        clear_waiter_locked(&mut lock_slot(i), slot);
+    } else {
+        WAITERS[slot].set(PortWaiter::empty());
+    }
 }
 
 /// Destroy a port.
 ///
-/// Its registered waiters are detached as gone and woken after `PORTS` is
+/// Its registered waiters are detached as gone and woken after the port's lock is
 /// released; their [`port_wait_end`] answers `Stale` (`CapStale` from
 /// `SYS_PORT_WAIT`) instead of sleeping on a reference nothing will ever wake
 /// again.
@@ -748,12 +923,11 @@ pub fn port_destroy(port_id: u32) {
     if port_id as usize >= MAX_PORTS { return; }
     let port_id = azos_limits::nospec::array_index_nospec(port_id as usize, MAX_PORTS) as u32;
     let (r, gone) = {
-        let mut ports = PORTS.lock_irqsave();
-        let i = port_id as usize;
-        let r = LAYOUT.pack(port_id, ports[i].generation);
+        let mut port = lock_slot(port_id as usize);
+        let r = LAYOUT.pack(port_id, port.generation);
         // A port that is not active has no waiters: the detach reads the gate.
-        let gone = detach_waiters_locked(&mut ports, i, WaiterState::Gone);
-        clear_port_locked(&mut ports, i);
+        let gone = detach_waiters_locked(&mut port, WaiterState::Gone);
+        clear_port_locked(&mut port);
         (r, gone)
     };
     gone.wake(r);
@@ -763,10 +937,9 @@ pub fn port_destroy(port_id: u32) {
 /// index is not the one it names (nothing is destroyed, nobody is woken).
 pub fn port_destroy_ref(r: u32) -> Result<(), PortCapError> {
     let gone = {
-        let mut ports = PORTS.lock_irqsave();
-        let i = live_index(&ports, r)?;
-        let gone = detach_waiters_locked(&mut ports, i, WaiterState::Gone);
-        clear_port_locked(&mut ports, i);
+        let mut port = lock_live(r)?;
+        let gone = detach_waiters_locked(&mut port, WaiterState::Gone);
+        clear_port_locked(&mut port);
         gone
     };
     gone.wake(r);
@@ -777,30 +950,27 @@ pub fn port_destroy_ref(r: u32) -> Result<(), PortCapError> {
 pub fn port_bind(port_id: u32, kind: PortSourceKind, user_key: u64) -> bool {
     if port_id as usize >= MAX_PORTS { return false; }
     let port_id = azos_limits::nospec::array_index_nospec(port_id as usize, MAX_PORTS) as u32;
-    // IRQ-safe: PORTS is shared with port_queue_event_bound(), which runs from
-    // PLIC IRQ dispatch on the same hart. See the comment on `PORTS`.
-    let mut ports = PORTS.lock_irqsave();
-    let port = &mut ports[port_id as usize];
+    let mut port = lock_slot(port_id as usize);
     if !port.active { return false; }
-    insert_source_locked(port, kind, user_key, 0, 0).is_some()
+    insert_source_locked(&mut port, kind, user_key, 0, 0).is_some()
 }
 
 /// [`port_bind`] through a packed reference: `Stale` for another incarnation,
 /// `Full` when the port already has `PORT_MAX_SOURCES` sources.
 pub fn port_bind_ref(r: u32, kind: PortSourceKind, user_key: u64) -> Result<(), PortCapError> {
-    let mut ports = PORTS.lock_irqsave();
-    let i = live_index(&ports, r)?;
-    insert_source_locked(&mut ports[i], kind, user_key, 0, 0)
+    let mut port = lock_live(r)?;
+    insert_source_locked(&mut port, kind, user_key, 0, 0)
         .map(|_| ())
         .ok_or(PortCapError::Full)
 }
 
 /// Store a source in the first free slot of `port`'s table; its index, or
-/// `None` when every slot is taken. `PORTS` held.
-fn insert_source_locked(port: &mut Port, kind: PortSourceKind, user_key: u64, handle: u32, binder: u16) -> Option<usize> {
+/// `None` when every slot is taken. The port's lock held.
+fn insert_source_locked(port: &mut Held, kind: PortSourceKind, user_key: u64, handle: u32, binder: u16) -> Option<usize> {
     let s = port.sources.iter().position(|src| src.kind == PortSourceKind::None)?;
     port.sources[s] = PortSource { kind, user_key, pending: false, handle, binder, gone: 0 };
     port.source_count += 1;
+    port.publish_raised();
     if binder != 0 {
         CAP_BOUND.fetch_add(1, Ordering::Relaxed);
     }
@@ -815,8 +985,8 @@ fn insert_source_locked(port: &mut Port, kind: PortSourceKind, user_key: u64, ha
     Some(s)
 }
 
-/// Free source slot `s` of `port`. `PORTS` held.
-fn free_source_locked(port: &mut Port, s: usize) {
+/// Free source slot `s` of `port`. Its lock held.
+fn free_source_locked(port: &mut Held, s: usize) {
     if port.sources[s].kind != PortSourceKind::None {
         if port.sources[s].binder != 0 {
             CAP_BOUND.fetch_sub(1, Ordering::Relaxed);
@@ -828,6 +998,7 @@ fn free_source_locked(port: &mut Port, s: usize) {
         }
         port.sources[s] = EMPTY_SRC;
         port.source_count -= 1;
+        port.publish();
     }
 }
 
@@ -856,10 +1027,8 @@ pub fn port_bind_object_as(
     r: u32, kind: PortSourceKind, handle: u32, user_key: u64, binder: Option<usize>,
 ) -> Result<(PortLink, bool), PortCapError> {
     let binder = binder.map_or(0u16, |b| (b as u16).wrapping_add(1));
-    let mut ports = PORTS.lock_irqsave();
-    let i = live_index(&ports, r)?;
-    let epoch = ports[i].epoch;
-    let port = &mut ports[i];
+    let mut port = lock_live(r)?;
+    let epoch = port.epoch;
     let link = |s: usize| PortLink { port: r, epoch, slot: s as u8 };
     if let Some(s) = port.sources.iter().position(|src| src.kind == kind && src.gone == 0) {
         let old = port.sources[s].binder;
@@ -873,7 +1042,7 @@ pub fn port_bind_object_as(
         port.sources[s].binder = binder;
         return Ok((link(s), false));
     }
-    let s = insert_source_locked(port, kind, user_key, handle, binder).ok_or(PortCapError::Full)?;
+    let s = insert_source_locked(&mut port, kind, user_key, handle, binder).ok_or(PortCapError::Full)?;
     Ok((link(s), true))
 }
 
@@ -902,13 +1071,13 @@ pub fn port_bind_object_as(
 ///  * `Wiped` (the exit reset, a reused slot): every source bound from that
 ///    table is freed.
 ///
-/// Runs with the cap-table lock(s) held; takes `PORTS` (table → pool), wakes
+/// Runs with the cap-table lock(s) held; takes the ports' locks one at a time, wakes
 /// nobody. A port waiter keeps waiting for its other sources. With no
 /// capability-made binding anywhere it is one atomic load.
 pub fn port_cap_event(e: crate::cap_store::CapEvent) {
     use crate::cap_store::CapEvent;
     // The host canary: nothing follows or dies with the capability.
-    if cfg!(feature = "port-revoke-canary") || CAP_BOUND.load(Ordering::Relaxed) == 0 {
+    if cfg!(feature = "port-revoke-canary") || CAP_BOUND.load(Ordering::Acquire) == 0 {
         return;
     }
     // The object a capability of `kind` names: an endpoint is the object of
@@ -950,12 +1119,14 @@ pub fn port_cap_event(e: crate::cap_store::CapEvent) {
         },
         CapEvent::Wiped { slot } => (tag(slot), 0u16, None),
     };
-    let mut ports = PORTS.lock_irqsave();
     for i in 0..MAX_PORTS {
-        if !ports[i].active || ports[i].source_count == 0 {
+        if SLOTS[i].hints.load(Ordering::Acquire) & HINT_SOURCES == 0 {
             continue;
         }
-        let port = &mut ports[i];
+        let mut port = lock_slot(i);
+        if !port.active || port.source_count == 0 {
+            continue;
+        }
         for s in 0..PORT_MAX_SOURCES {
             let src = port.sources[s];
             if src.kind == PortSourceKind::None || src.binder != from {
@@ -967,7 +1138,7 @@ pub fn port_cap_event(e: crate::cap_store::CapEvent) {
             if to != 0 {
                 port.sources[s].binder = to;
             } else {
-                free_source_locked(port, s);
+                free_source_locked(&mut port, s);
             }
         }
     }
@@ -981,23 +1152,22 @@ pub fn port_cap_bound_count() -> usize {
 /// Free the source `link` names, if its slot still holds `kind` in the port
 /// incarnation it names (the undo of an added [`port_bind_object`]).
 pub fn port_unbind_link(link: PortLink, kind: PortSourceKind) {
-    let mut ports = PORTS.lock_irqsave();
-    if let Some((i, s)) = link_slot_locked(&ports, link, kind) {
-        free_source_locked(&mut ports[i], s);
-    }
+    let Some((mut port, s)) = lock_link(link, kind) else { return };
+    free_source_locked(&mut port, s);
 }
 
-/// The `(port index, source slot)` `link` names, if the port is live, of the
-/// link's epoch, and the slot holds `kind`. `PORTS` held.
-fn link_slot_locked(ports: &PortTable, link: PortLink, kind: PortSourceKind) -> Option<(usize, usize)> {
-    let i = live_index(ports, link.port).ok()?;
+/// Lock the port `link` names, and answer it with the source slot the link
+/// names, if the port is live, of the link's epoch, and the slot holds `kind`.
+#[track_caller]
+fn lock_link(link: PortLink, kind: PortSourceKind) -> Option<(Held<'static>, usize)> {
+    let port = lock_live(link.port).ok()?;
     let s = link.slot as usize;
-    if ports[i].epoch != link.epoch || s >= PORT_MAX_SOURCES || ports[i].sources[s].kind != kind
-        || ports[i].sources[s].gone != 0
+    if port.epoch != link.epoch || s >= PORT_MAX_SOURCES || port.sources[s].kind != kind
+        || port.sources[s].gone != 0
     {
         return None;
     }
-    Some((i, s))
+    Some((port, s))
 }
 
 /// Does `link` still name a live source slot holding `kind`? The binder asks
@@ -1008,26 +1178,24 @@ pub fn port_link_valid(link: PortLink, kind: PortSourceKind) -> bool {
     if link.is_none() {
         return false;
     }
-    let ports = PORTS.lock_irqsave();
-    link_slot_locked(&ports, link, kind).is_some()
+    lock_link(link, kind).is_some()
 }
 
 /// The producer side of an io_ring source: mark the source `link`
 /// names pending and wake the port's registered waiters (after releasing
-/// `PORTS`). Called after the producer's own lock is released, never under it.
+/// the port's lock). Called after the producer's own lock is released, never under it.
 ///
 /// Answers whether the link named a live source holding `kind`; `false`
 /// (nothing marked, nobody woken) tells the producer its link is dead, and it
 /// may clear it.
 ///
-/// With nobody waiting, the cost is one `PORTS` hold, the generation, epoch
+/// With nobody waiting, the cost is one port lock hold, the generation, epoch
 /// and kind compares, and one read of the waiter-list head.
 pub fn port_signal(link: PortLink, kind: PortSourceKind) -> bool {
     let woken = {
-        let mut ports = PORTS.lock_irqsave();
-        let Some((i, s)) = link_slot_locked(&ports, link, kind) else { return false };
-        ports[i].sources[s].pending = true;
-        detach_waiters_locked(&mut ports, i, WaiterState::Woken)
+        let Some((mut port, s)) = lock_link(link, kind) else { return false };
+        port.sources[s].pending = true;
+        detach_waiters_locked(&mut port, WaiterState::Woken)
     };
     woken.wake(link.port);
     true
@@ -1055,11 +1223,10 @@ pub fn port_source_gone(link: PortLink, kind: PortSourceKind, code: u16) -> bool
         return false;
     }
     let woken = {
-        let mut ports = PORTS.lock_irqsave();
-        let Some((i, s)) = link_slot_locked(&ports, link, kind) else { return false };
-        ports[i].sources[s].gone = code.max(1);
-        ports[i].sources[s].pending = false;
-        detach_waiters_locked(&mut ports, i, WaiterState::Woken)
+        let Some((mut port, s)) = lock_link(link, kind) else { return false };
+        port.sources[s].gone = code.max(1);
+        port.sources[s].pending = false;
+        detach_waiters_locked(&mut port, WaiterState::Woken)
     };
     woken.wake(link.port);
     true
@@ -1077,11 +1244,10 @@ pub fn port_post_notice(link: PortLink, kind: PortSourceKind, source_type: u8, c
         return false;
     }
     let woken = {
-        let mut ports = PORTS.lock_irqsave();
-        let Some((i, s)) = link_slot_locked(&ports, link, kind) else { return false };
-        let key = ports[i].sources[s].user_key;
-        queue_locked(&mut ports[i], PortEvent { key, source_type, source_id: id, code, cpu: 0 });
-        detach_waiters_locked(&mut ports, i, WaiterState::Woken)
+        let Some((mut port, s)) = lock_link(link, kind) else { return false };
+        let key = port.sources[s].user_key;
+        queue_locked(&mut port, PortEvent { key, source_type, source_id: id, code, cpu: 0 });
+        detach_waiters_locked(&mut port, WaiterState::Woken)
     };
     woken.wake(link.port);
     true
@@ -1097,20 +1263,18 @@ pub fn port_post_gone(r: u32, epoch: u32, kind: PortSourceKind, key: u64, handle
         return false;
     }
     let woken = {
-        let mut ports = PORTS.lock_irqsave();
-        let Ok(i) = live_index(&ports, r) else { return false };
-        if ports[i].epoch != epoch {
+        let Ok(mut port) = lock_live(r) else { return false };
+        if port.epoch != epoch {
             return false;
         }
-        let port = &mut ports[i];
-        match insert_source_locked(port, kind, key, handle, 0) {
+        match insert_source_locked(&mut port, kind, key, handle, 0) {
             Some(s) => port.sources[s].gone = code.max(1),
             None => queue_locked(
-                port,
+                &mut port,
                 PortEvent { key, source_type: PORT_EVENT_SOURCE_GONE, source_id: handle, code: code.max(1), cpu: 0 },
             ),
         }
-        detach_waiters_locked(&mut ports, i, WaiterState::Woken)
+        detach_waiters_locked(&mut port, WaiterState::Woken)
     };
     woken.wake(r);
     true
@@ -1126,20 +1290,18 @@ pub fn port_post_gone(r: u32, epoch: u32, kind: PortSourceKind, key: u64, handle
 /// goes round to compute it again.
 pub fn port_arm_timer(r: u32, user_key: u64, deadline_ns: u64) -> Result<(), PortCapError> {
     let woken = {
-        let mut ports = PORTS.lock_irqsave();
-        let i = live_index(&ports, r)?;
-        let port = &mut ports[i];
+        let mut port = lock_live(r)?;
         let armed = port.sources.iter().position(|src| {
             matches!(src.kind, PortSourceKind::Timer(_)) && src.user_key == user_key
         });
         match armed {
             Some(s) => port.sources[s].kind = PortSourceKind::Timer(deadline_ns),
             None => {
-                insert_source_locked(port, PortSourceKind::Timer(deadline_ns), user_key, 0, 0)
+                insert_source_locked(&mut port, PortSourceKind::Timer(deadline_ns), user_key, 0, 0)
                     .ok_or(PortCapError::Full)?;
             }
         }
-        detach_waiters_locked(&mut ports, i, WaiterState::Woken)
+        detach_waiters_locked(&mut port, WaiterState::Woken)
     };
     woken.wake(r);
     Ok(())
@@ -1158,16 +1320,15 @@ pub fn port_bind_doorbell(
 ) -> Result<(), PortCapError> {
     let kind = PortSourceKind::Doorbell { obj, offset };
     let binder = binder.map_or(0u16, |b| (b as u16).wrapping_add(1));
-    let mut t = PORTS.lock_irqsave();
-    let i = live_index(&t, r)?;
-    if let Some(s) = t[i].sources.iter().position(|src| src.kind == kind && src.gone == 0) {
-        let old = t[i].sources[s].binder;
+    let mut t = lock_live(r)?;
+    if let Some(s) = t.sources.iter().position(|src| src.kind == kind && src.gone == 0) {
+        let old = t.sources[s].binder;
         if old != 0 && binder == 0 {
             CAP_BOUND.fetch_sub(1, Ordering::Relaxed);
         } else if old == 0 && binder != 0 {
             CAP_BOUND.fetch_add(1, Ordering::Relaxed);
         }
-        let src = &mut t[i].sources[s];
+        let src = &mut t.sources[s];
         src.user_key = user_key;
         src.handle = handle;
         src.binder = binder;
@@ -1178,7 +1339,7 @@ pub fn port_bind_doorbell(
     {
         return Err(PortCapError::Full);
     }
-    insert_source_locked(&mut t[i], kind, user_key, handle, binder).ok_or(PortCapError::Full)?;
+    insert_source_locked(&mut t, kind, user_key, handle, binder).ok_or(PortCapError::Full)?;
     Ok(())
 }
 
@@ -1192,22 +1353,21 @@ pub fn port_bind_domain(
 ) -> Result<(), PortCapError> {
     let kind = PortSourceKind::Domain(domain);
     let binder = binder.map_or(0u16, |b| (b as u16).wrapping_add(1));
-    let mut t = PORTS.lock_irqsave();
-    let i = live_index(&t, r)?;
-    if let Some(s) = t[i].sources.iter().position(|src| src.kind == kind && src.gone == 0) {
-        let old = t[i].sources[s].binder;
+    let mut t = lock_live(r)?;
+    if let Some(s) = t.sources.iter().position(|src| src.kind == kind && src.gone == 0) {
+        let old = t.sources[s].binder;
         if old != 0 && binder == 0 {
             CAP_BOUND.fetch_sub(1, Ordering::Relaxed);
         } else if old == 0 && binder != 0 {
             CAP_BOUND.fetch_add(1, Ordering::Relaxed);
         }
-        let src = &mut t[i].sources[s];
+        let src = &mut t.sources[s];
         src.user_key = user_key;
         src.handle = handle;
         src.binder = binder;
         return Ok(());
     }
-    insert_source_locked(&mut t[i], kind, user_key, handle, binder).ok_or(PortCapError::Full)?;
+    insert_source_locked(&mut t, kind, user_key, handle, binder).ok_or(PortCapError::Full)?;
     Ok(())
 }
 
@@ -1215,27 +1375,25 @@ pub fn port_bind_domain(
 /// hook): every port source bound to it is marked gone, `PeerDied`, with the
 /// code as the event's `source_id`, and its port's waiters are woken. Each
 /// binding reports once. One atomic load when no Domain is bound anywhere.
-/// Interrupt context is safe (`PORTS` is taken with interrupts masked and
+/// Interrupt context is safe (a port lock is taken with interrupts masked and
 /// nothing sleeps). Canary `port-no-vanish`: nothing is marked.
 pub fn port_domain_gone(domain: u32, code: i32) {
     if !azos_limits::DOMAIN_DEATH_NOTICE
-        || DOMAIN_BOUND.load(Ordering::Relaxed) == 0
+        || DOMAIN_BOUND.load(Ordering::Acquire) == 0
         || CANARY_NO_VANISH.load(Ordering::Relaxed)
     {
         return;
     }
     let kind = PortSourceKind::Domain(domain);
-    let mut from = 0;
-    loop {
+    for i in 0..MAX_PORTS {
+        if SLOTS[i].hints.load(Ordering::Acquire) & HINT_SOURCES == 0 {
+            continue;
+        }
         let (r, woken) = {
-            let mut t = PORTS.lock_irqsave();
-            let Some(i) = (from..MAX_PORTS)
-                .find(|&i| t[i].active && t[i].sources.iter().any(|src| src.kind == kind && src.gone == 0))
-            else {
-                return;
-            };
-            from = i + 1;
-            let port = &mut t[i];
+            let mut port = lock_slot(i);
+            if !port.active || !port.sources.iter().any(|src| src.kind == kind && src.gone == 0) {
+                continue;
+            }
             for s in 0..PORT_MAX_SOURCES {
                 let src = port.sources[s];
                 if src.kind != kind || src.gone != 0 {
@@ -1248,14 +1406,14 @@ pub fn port_domain_gone(domain: u32, code: i32) {
                         key: src.user_key, source_type: PORT_EVENT_SOURCE_GONE, source_id: code as u32,
                         code: epeerdied, cpu: 0,
                     };
-                    queue_locked(port, event);
-                    free_source_locked(port, s);
+                    queue_locked(&mut port, event);
+                    free_source_locked(&mut port, s);
                 } else {
                     port.sources[s].gone = epeerdied;
                     port.sources[s].handle = code as u32;
                 }
             }
-            (LAYOUT.pack(i as u32, t[i].generation), detach_waiters_locked(&mut t, i, WaiterState::Woken))
+            (LAYOUT.pack(i as u32, port.generation), detach_waiters_locked(&mut port, WaiterState::Woken))
         };
         woken.wake(r);
     }
@@ -1270,12 +1428,11 @@ pub fn port_doorbell_bucket_live(obj: u32) -> bool {
 /// Free the source of the port `r` names that holds `kind` (the undo of a
 /// bind whose capability went meanwhile). Nothing for a stale `r`.
 pub fn port_unbind_kind(r: u32, kind: PortSourceKind) {
-    let mut t = PORTS.lock_irqsave();
-    let Ok(i) = live_index(&t, r) else { return };
+    let Ok(mut t) = lock_live(r) else { return };
     // A slot already gone holds an event not yet taken, and is not the bind
     // being undone.
-    if let Some(s) = t[i].sources.iter().position(|src| src.kind == kind && src.gone == 0) {
-        free_source_locked(&mut t[i], s);
+    if let Some(s) = t.sources.iter().position(|src| src.kind == kind && src.gone == 0) {
+        free_source_locked(&mut t, s);
     }
 }
 
@@ -1317,27 +1474,26 @@ pub fn ring_word(key: azos_sched::futex::Key) {
 /// released): mark every doorbell source bound to it pending and wake its
 /// port's waiters. Interrupt context included (a kernel producer's
 /// `notify_wake_kernel`). One atomic load when no doorbell names a region of
-/// `obj`'s bucket; otherwise one `PORTS` hold per port it reaches.
+/// `obj`'s bucket; otherwise one port lock hold per port with a doorbell.
 pub fn port_ring_doorbell(obj: u32, offset: u32) {
     // The host canary: no wake reaches a doorbell.
     if cfg!(feature = "port-doorbell-canary") || !port_doorbell_bucket_live(obj) {
         return;
     }
     let kind = PortSourceKind::Doorbell { obj, offset };
-    let mut from = 0;
-    loop {
+    for i in 0..MAX_PORTS {
+        if SLOTS[i].hints.load(Ordering::Acquire) & HINT_BELLS == 0 {
+            continue;
+        }
         let (r, woken) = {
-            let mut t = PORTS.lock_irqsave();
-            let Some(i) = (from..MAX_PORTS).find(|&i| {
-                t[i].active && t[i].bells != 0 && t[i].sources.iter().any(|src| src.kind == kind && src.gone == 0)
-            }) else {
-                return;
-            };
-            from = i + 1;
-            for src in t[i].sources.iter_mut().filter(|src| src.kind == kind && src.gone == 0) {
+            let mut t = lock_slot(i);
+            if !t.active || t.bells == 0 || !t.sources.iter().any(|src| src.kind == kind && src.gone == 0) {
+                continue;
+            }
+            for src in t.sources.iter_mut().filter(|src| src.kind == kind && src.gone == 0) {
                 src.pending = true;
             }
-            (LAYOUT.pack(i as u32, t[i].generation), detach_waiters_locked(&mut t, i, WaiterState::Woken))
+            (LAYOUT.pack(i as u32, t.generation), detach_waiters_locked(&mut t, WaiterState::Woken))
         };
         woken.wake(r);
     }
@@ -1358,10 +1514,8 @@ pub struct Unbound {
 /// port `r` names. `Stale` for another incarnation of the port.
 pub fn port_unbind_key(r: u32, event_type: u8, user_key: u64) -> Result<Unbound, PortCapError> {
     let mut out = Unbound { items: [(PortSourceKind::None, PortLink::NONE); PORT_MAX_SOURCES], n: 0 };
-    let mut ports = PORTS.lock_irqsave();
-    let i = live_index(&ports, r)?;
-    let epoch = ports[i].epoch;
-    let port = &mut ports[i];
+    let mut port = lock_live(r)?;
+    let epoch = port.epoch;
     for s in 0..PORT_MAX_SOURCES {
         let src = port.sources[s];
         if src.kind != PortSourceKind::None
@@ -1370,14 +1524,14 @@ pub fn port_unbind_key(r: u32, event_type: u8, user_key: u64) -> Result<Unbound,
         {
             out.items[out.n] = (src.kind, PortLink { port: r, epoch, slot: s as u8 });
             out.n += 1;
-            free_source_locked(port, s);
+            free_source_locked(&mut port, s);
         }
     }
     Ok(out)
 }
 
 /// The earliest deadline of a timer armed on `port`, `u64::MAX` for none.
-/// `PORTS` held.
+/// The port's lock held.
 fn next_timer_locked(port: &Port) -> u64 {
     if port.source_count == 0 {
         return u64::MAX;
@@ -1393,8 +1547,8 @@ fn next_timer_locked(port: &Port) -> u64 {
 
 /// Take the event of the first ready source-table entry at or after the
 /// cursor: a pending io_ring (its bit cleared) or a timer whose
-/// deadline is at or before `now_ns` (its slot freed). `PORTS` held.
-fn take_source_locked(port: &mut Port, now_ns: u64) -> Option<PortEvent> {
+/// deadline is at or before `now_ns` (its slot freed). The port's lock held.
+fn take_source_locked(port: &mut Held, now_ns: u64) -> Option<PortEvent> {
     if port.source_count == 0 {
         return None;
     }
@@ -1433,8 +1587,8 @@ fn take_source_locked(port: &mut Port, now_ns: u64) -> Option<PortEvent> {
 
 /// The next event of `port` at `now_ns`: a queued IRQ event or a ready
 /// source, alternating between the two when both have one (see the module
-/// doc). `PORTS` held.
-fn take_event_locked(port: &mut Port, now_ns: u64) -> Option<PortEvent> {
+/// doc). The port's lock held.
+fn take_event_locked(port: &mut Held, now_ns: u64) -> Option<PortEvent> {
     let taken = if port.sources_first {
         take_source_locked(port, now_ns).map(|e| (e, true)).or_else(|| dequeue_locked(port).map(|e| (e, false)))
     } else {
@@ -1445,7 +1599,7 @@ fn take_event_locked(port: &mut Port, now_ns: u64) -> Option<PortEvent> {
     Some(event)
 }
 
-/// Append `event` to `port`'s pending queue if there is room. `PORTS` held.
+/// Append `event` to `port`'s pending queue if there is room. Its lock held.
 #[inline]
 fn queue_locked(port: &mut Port, event: PortEvent) {
     let idx = port.pending_count.load(Ordering::Relaxed) as usize;
@@ -1456,21 +1610,20 @@ fn queue_locked(port: &mut Port, event: PortEvent) {
 }
 
 /// Queue an event on a port, by index, and wake the port's registered waiters
-/// (after releasing `PORTS`).
+/// (after releasing the port's lock).
 ///
 /// Must use the same `lock_irqsave()` discipline as the syscall-side
-/// accessors — see the comment on `PORTS`. The IRQ path uses
+/// accessors — see the comment on `SLOTS`. The IRQ path uses
 /// [`port_queue_event_bound`].
 pub fn port_queue_event(port_id: u32, event: PortEvent) {
     if port_id as usize >= MAX_PORTS { return; }
     let port_id = azos_limits::nospec::array_index_nospec(port_id as usize, MAX_PORTS) as u32;
     let (r, woken) = {
-        let mut ports = PORTS.lock_irqsave();
-        let i = port_id as usize;
-        if !ports[i].active { return; }
-        queue_locked(&mut ports[i], event);
-        let r = LAYOUT.pack(port_id, ports[i].generation);
-        (r, detach_waiters_locked(&mut ports, i, WaiterState::Woken))
+        let mut port = lock_slot(port_id as usize);
+        if !port.active { return; }
+        queue_locked(&mut port, event);
+        let r = LAYOUT.pack(port_id, port.generation);
+        (r, detach_waiters_locked(&mut port, WaiterState::Woken))
     };
     woken.wake(r);
 }
@@ -1480,10 +1633,9 @@ pub fn port_queue_event(port_id: u32, event: PortEvent) {
 /// full queue drops the event, as [`port_queue_event`] does, and still wakes.
 pub fn port_queue_event_ref(r: u32, event: PortEvent) -> Result<(), PortCapError> {
     let woken = {
-        let mut ports = PORTS.lock_irqsave();
-        let i = live_index(&ports, r)?;
-        queue_locked(&mut ports[i], event);
-        detach_waiters_locked(&mut ports, i, WaiterState::Woken)
+        let mut port = lock_live(r)?;
+        queue_locked(&mut port, event);
+        detach_waiters_locked(&mut port, WaiterState::Woken)
     };
     woken.wake(r);
     Ok(())
@@ -1501,29 +1653,25 @@ pub fn port_queue_event_ref(r: u32, event: PortEvent) -> Result<(), PortCapError
 /// post-wrap generation, and only the epoch tells the two apart.
 ///
 /// Cost in the PLIC handler: with nobody waiting, one read of the port's
-/// waiter-list head inside the `PORTS` hold that queues. With `k` registered
+/// waiter-list head inside the lock hold that queues. With `k` registered
 /// waiters, `k` TID-directed wakes after the hold, each a scan of the task
 /// pool that stops at the addressee plus a CAS. The first delivery detaches
 /// the waiters, so further bindings of the same IRQ to the same port read the
 /// gate only.
 pub fn port_queue_event_bound(r: u32, epoch: u32, event: PortEvent) -> bool {
     let woken = {
-        let mut ports = PORTS.lock_irqsave();
-        let i = match live_index(&ports, r) {
-            Ok(i) => i,
-            Err(_) => return false,
-        };
-        if ports[i].epoch != epoch {
+        let Ok(mut port) = lock_live(r) else { return false };
+        if port.epoch != epoch {
             return false;
         }
-        queue_locked(&mut ports[i], event);
-        detach_waiters_locked(&mut ports, i, WaiterState::Woken)
+        queue_locked(&mut port, event);
+        detach_waiters_locked(&mut port, WaiterState::Woken)
     };
     woken.wake(r);
     true
 }
 
-/// Dequeue the oldest pending event of `port`. `PORTS` held.
+/// Dequeue the oldest pending event of `port`. Its lock held.
 #[inline]
 fn dequeue_locked(port: &mut Port) -> Option<PortEvent> {
     let count = port.pending_count.load(Ordering::Acquire);
@@ -1541,11 +1689,9 @@ fn dequeue_locked(port: &mut Port) -> Option<PortEvent> {
 pub fn port_poll(port_id: u32) -> Option<PortEvent> {
     if port_id as usize >= MAX_PORTS { return None; }
     let port_id = azos_limits::nospec::array_index_nospec(port_id as usize, MAX_PORTS) as u32;
-    // IRQ-safe: shares PORTS with port_queue_event_bound(). See comment on `PORTS`.
-    let mut ports = PORTS.lock_irqsave();
-    let port = &mut ports[port_id as usize];
+    let mut port = lock_slot(port_id as usize);
     if !port.active { return None; }
-    take_event_locked(port, 0)
+    take_event_locked(&mut port, 0)
 }
 
 /// [`port_poll`] through a packed reference: `Stale` for another incarnation,
@@ -1557,9 +1703,8 @@ pub fn port_poll_ref(r: u32) -> Result<PortEvent, PortCapError> {
 /// [`port_poll_ref`] at `now_ns` (the time counter, in nanoseconds): a timer
 /// whose deadline is at or before it is due.
 pub fn port_poll_ref_at(r: u32, now_ns: u64) -> Result<PortEvent, PortCapError> {
-    let mut ports = PORTS.lock_irqsave();
-    let i = live_index(&ports, r)?;
-    take_event_locked(&mut ports[i], now_ns).ok_or(PortCapError::Empty)
+    let mut port = lock_live(r)?;
+    take_event_locked(&mut port, now_ns).ok_or(PortCapError::Empty)
 }
 
 /// What the first half of a port wait found ([`port_wait_begin_at`]).
@@ -1604,7 +1749,7 @@ fn wait_race_hook() {
 /// First half of a wait on the port `r` names, at `now_ns`, ending at
 /// `deadline_ns` (both nanoseconds on the time counter): take an event if one
 /// is ready and, when none is and the deadline has not passed, register `tid`
-/// as a waiter of `r` **in the same `PORTS` hold**. An event that arrives
+/// as a waiter of `r` **in the same port lock hold**. An event that arrives
 /// after this check — queued by an IRQ or a ring completion
 /// (`port_signal`), or a destroy — finds the registration and wakes `tid` by
 /// TID, which stamps a task that has not blocked yet, so its block returns at
@@ -1623,14 +1768,15 @@ fn wait_race_hook() {
 /// A registration still in `tid`'s slot (left by the slot's previous tenant)
 /// is removed first. Call with no cap-table lock held: the caller blocks next.
 pub fn port_wait_begin_at(r: u32, tid: u32, now_ns: u64, deadline_ns: u64) -> Result<PortWaitStart, PortCapError> {
-    // Resolved before `PORTS`: `idx_for_tid` is an unlocked task-pool scan.
+    // Resolved before the port's lock: `idx_for_tid` is an unlocked task-pool scan.
     let slot = match azos_sched::idx_for_tid(tid) {
         Some(s) if s < MAX_TASKS => s,
         _ => return Err(PortCapError::Full),
     };
-    let mut ports = PORTS.lock_irqsave();
-    let i = live_index(&ports, r)?;
-    if let Some(event) = take_event_locked(&mut ports[i], now_ns) {
+    // A registration left by the slot's previous tenant, on whatever port.
+    clear_waiter(slot);
+    let mut port = lock_live(r)?;
+    if let Some(event) = take_event_locked(&mut port, now_ns) {
         return Ok(PortWaitStart::Event(event));
     }
     if now_ns >= deadline_ns {
@@ -1640,38 +1786,33 @@ pub fn port_wait_begin_at(r: u32, tid: u32, now_ns: u64, deadline_ns: u64) -> Re
     // An event in the gap finds no waiter to wake and only sets its bit; the
     // caller then registers and sleeps past it.
     #[cfg(all(test, feature = "port-recheck-canary"))]
-    let (mut ports, i) = {
-        drop(ports);
+    let mut port = {
+        drop(port);
         wait_race_hook();
-        let ports = PORTS.lock_irqsave();
-        let i = live_index(&ports, r)?;
-        (ports, i)
+        lock_live(r)?
     };
-    clear_waiter_locked(&mut ports, slot);
-    if ports[i].waiter_count as usize >= PORT_MAX_WAITERS {
+    if port.waiter_count as usize >= PORT_MAX_WAITERS {
         return Err(PortCapError::Full);
     }
-    let until = deadline_ns.min(next_timer_locked(&ports[i]));
-    let head = ports[i].waiter_head;
-    let epoch = ports[i].epoch;
-    ports.waiters[slot] = PortWaiter {
+    let until = deadline_ns.min(next_timer_locked(&port));
+    WAITERS[slot].set(PortWaiter {
         tid,
         port: r,
-        epoch,
-        next: head,
+        epoch: port.epoch,
+        next: port.waiter_head,
         state: WaiterState::Waiting,
         timed: until != u64::MAX,
-    };
-    ports[i].waiter_head = slot as u16;
-    ports[i].waiter_count += 1;
-    drop(ports);
+    });
+    port.waiter_head = slot as u16;
+    port.waiter_count += 1;
+    drop(port);
     #[cfg(all(test, not(feature = "port-recheck-canary")))]
     wait_race_hook();
     Ok(PortWaitStart::Registered { slot: PortWaitSlot(slot as u16), until })
 }
 
 /// Second half of a port wait: deregister the slot [`port_wait_begin_at`]
-/// returned and, in the same `PORTS` hold, take one event at `now_ns`.
+/// returned and, in the same port lock hold, take one event at `now_ns`.
 ///
 /// - `Ok(event)`: taken;
 /// - `Err(Empty)`: the port is live and nothing is ready (another waiter
@@ -1688,20 +1829,23 @@ pub fn port_wait_end_at(slot: PortWaitSlot, tid: u32, r: u32, now_ns: u64) -> Re
     if s >= MAX_TASKS {
         return Err(STALE);
     }
-    let mut ports = PORTS.lock_irqsave();
-    let w = ports.waiters[s];
-    if w.state == WaiterState::Free || w.tid != tid || w.port != r {
+    let w = WAITERS[s].get();
+    let i = LAYOUT.idx(r) as usize;
+    if w.state == WaiterState::Free || w.tid != tid || w.port != r || i >= MAX_PORTS {
         return Err(STALE);
     }
-    clear_waiter_locked(&mut ports, s);
+    // The port's lock first: a detach writes the state under it. The slot is
+    // locked even when its port was destroyed or reused, and then only read.
+    let mut port = lock_slot(i);
+    let w = WAITERS[s].get();
+    clear_waiter_locked(&mut port, s);
     if w.state == WaiterState::Gone {
         return Err(STALE);
     }
-    let i = live_index(&ports, r)?;
-    if ports[i].epoch != w.epoch {
+    if !port.active || port.generation != LAYOUT.gen(r) || LAYOUT.gen(r) == 0 || port.epoch != w.epoch {
         return Err(STALE);
     }
-    take_event_locked(&mut ports[i], now_ns).ok_or(PortCapError::Empty)
+    take_event_locked(&mut port, now_ns).ok_or(PortCapError::Empty)
 }
 
 /// [`port_wait_begin_at`] with no clock and no deadline, for callers that
@@ -1762,15 +1906,14 @@ pub fn port_wait_until_ref(
 pub fn port_has_events(port_id: u32) -> bool {
     if port_id as usize >= MAX_PORTS { return false; }
     let port_id = azos_limits::nospec::array_index_nospec(port_id as usize, MAX_PORTS) as u32;
-    let ports = PORTS.lock_irqsave();
-    let port = &ports[port_id as usize];
+    let port = lock_slot(port_id as usize);
     port.active
         && (port.pending_count.load(Ordering::Relaxed) > 0 || port.sources.iter().any(|s| s.pending))
 }
 
 /// Release every port owned by `tid` — task-exit hook (IPC-3).
 ///
-/// **WHY this exists (IPC-3):** `PORTS` is a fixed `MAX_PORTS`-entry BSS
+/// **WHY this exists (IPC-3):** the port table is a fixed `MAX_PORTS`-entry BSS
 /// table and nothing ever reclaimed it. `task_release_all` called only
 /// `handle_revoke_all`, `cap_store::reset` and `memobj_release_all`, so a task
 /// that died holding a port burned that slot for the life of the board:
@@ -1800,57 +1943,39 @@ pub fn port_has_events(port_id: u32) -> bool {
 /// [`port_destroy`] does: they are other tasks holding a capability to the
 /// port, and none is left asleep on a freed reference.
 ///
-/// Cost: exit path only. One pass over `MAX_PORTS` under the lock the table
-/// already uses, split into further holds only when the freed ports' waiters
-/// exceed one batch of `PORT_MAX_WAITERS` (woken between holds), plus one
-/// `idx_for_tid` scan and hold for the dying task's own registration. Nothing
-/// added to `port_poll`.
+/// Cost: exit path only. One read of the hints of each of the `MAX_PORTS`
+/// slots, one lock hold per port the task owns (its waiters woken after the
+/// hold), plus one `idx_for_tid` scan and hold for the dying task's own
+/// registration. Nothing added to `port_poll`.
 pub fn port_release_all(tid: u32) {
     if let Some(slot) = azos_sched::idx_for_tid(tid) {
         if slot < MAX_TASKS {
-            let mut ports = PORTS.lock_irqsave();
-            if ports.waiters[slot].state != WaiterState::Free && ports.waiters[slot].tid == tid {
-                clear_waiter_locked(&mut ports, slot);
+            let w = WAITERS[slot].get();
+            if w.state != WaiterState::Free && w.tid == tid {
+                clear_waiter(slot);
             }
         }
     }
-    let mut start = 0usize;
-    loop {
-        let mut batch = [(0u32, false, 0u32); PORT_MAX_WAITERS];
-        let mut n = 0usize;
-        let mut resume = None;
+    for i in 0..MAX_PORTS {
+        // `owner_task` is a TID widened to `usize` (`port_create(tid as usize)`
+        // at every call site, `port_create_cap` here included). Compare in `usize` so the `usize::MAX`
+        // "unowned" sentinel can never alias a real u32 TID.
+        if SLOTS[i].hints.load(Ordering::Acquire) & HINT_LIVE == 0
+            || SLOTS[i].owner.load(Ordering::Relaxed) != tid as usize
         {
-            let mut ports = PORTS.lock_irqsave();
-            for i in start..MAX_PORTS {
-                // `owner_task` is a TID widened to `usize` (`port_create(tid as usize)`
-                // at every call site, `port_create_cap` here included). Compare in `usize` so the `usize::MAX`
-                // "unowned" sentinel can never alias a real u32 TID.
-                if !(ports[i].active && ports[i].owner_task == tid as usize) {
-                    continue;
-                }
-                if n + ports[i].waiter_count as usize > PORT_MAX_WAITERS {
-                    // Freed in the next hold, after this batch is woken. The
-                    // batch is not empty here (one port's waiters always fit),
-                    // so every hold frees at least one port.
-                    resume = Some(i);
-                    break;
-                }
-                let r = LAYOUT.pack(i as u32, ports[i].generation);
-                let gone = detach_waiters_locked(&mut ports, i, WaiterState::Gone);
-                for &(w, timed) in &gone.tids[..gone.n] {
-                    batch[n] = (w, timed, r);
-                    n += 1;
-                }
-                clear_port_locked(&mut ports, i);
+            continue;
+        }
+        let (r, gone) = {
+            let mut port = lock_slot(i);
+            if !(port.active && port.owner_task == tid as usize) {
+                continue;
             }
-        }
-        for &(w, timed, r) in &batch[..n] {
-            wake_waiter(w, timed, r);
-        }
-        match resume {
-            Some(i) => start = i,
-            None => break,
-        }
+            let r = LAYOUT.pack(i as u32, port.generation);
+            let gone = detach_waiters_locked(&mut port, WaiterState::Gone);
+            clear_port_locked(&mut port);
+            (r, gone)
+        };
+        gone.wake(r);
     }
 }
 
@@ -1858,7 +1983,7 @@ pub fn port_release_all(tid: u32) {
 pub fn port_owner(port_id: u32) -> usize {
     if port_id as usize >= MAX_PORTS { return usize::MAX; }
     let port_id = azos_limits::nospec::array_index_nospec(port_id as usize, MAX_PORTS) as u32;
-    PORTS.lock_irqsave()[port_id as usize].owner_task
+    lock_slot(port_id as usize).owner_task
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1921,7 +2046,7 @@ pub fn port_create_cap(tid: u32) -> Option<crate::cap::Cap<crate::cap::targets::
 }
 
 /// Typed `port_poll`: validates the cap (requires `READ`) and dequeues one
-/// event; the port's generation is compared inside the `PORTS` hold that
+/// event; the port's generation is compared inside the port lock hold that
 /// dequeues.
 pub fn port_poll_cap(
     table: &crate::cap::CapTable,
@@ -1973,21 +2098,23 @@ pub fn port_destroy_cap(
 }
 
 /// Wipe the port table and its per-slot generation sources. Host-test hygiene
-/// only — the suite shares one static `PORTS`. Never built into the kernel: a
+/// only — the suite shares one static port table. Never built into the kernel: a
 /// reachable "destroy every port on the board" entry point is the DoS
 /// a port's capability exists to prevent.
 #[cfg(test)]
 pub fn __port_reset_for_tests() {
-    let mut ports = PORTS.lock_irqsave();
     CAP_BOUND.store(0, Ordering::Relaxed);
     DOMAIN_BOUND.store(0, Ordering::Relaxed);
+    let mut gens = CREATE.lock_irqsave();
     for i in 0..MAX_PORTS {
-        ports[i] = Port::empty();
-        ports.next_gen[i] = 1;
-        ports.epoch[i] = 0;
+        let mut port = lock_slot(i);
+        *port = Port::empty();
+        port.publish();
+        gens.next_gen[i] = 1;
+        gens.epoch[i] = 0;
     }
-    for w in ports.waiters.iter_mut() {
-        *w = PortWaiter::empty();
+    for w in WAITERS.iter() {
+        w.set(PortWaiter::empty());
     }
     for f in BELL_FILTER.iter() {
         f.store(0, Ordering::Relaxed);
@@ -1998,13 +2125,13 @@ pub fn __port_reset_for_tests() {
 /// wrap without `LAYOUT.gen_max()` create/destroy cycles at that index.
 #[cfg(test)]
 pub fn __port_set_next_gen_for_tests(i: usize, next_gen: u32) {
-    PORTS.lock_irqsave().next_gen[i] = next_gen;
+    CREATE.lock_irqsave().next_gen[i] = next_gen;
 }
 
 /// The generation stamped in slot `port_id` (host tests).
 #[cfg(test)]
 pub fn __port_generation_for_tests(port_id: u32) -> u32 {
-    PORTS.lock_irqsave()[port_id as usize].generation
+    lock_slot(port_id as usize).generation
 }
 
 #[cfg(test)]
@@ -2260,7 +2387,7 @@ mod tests {
     /// table, and the new port keeps its event. The destroy is the untyped
     /// `port_destroy`, which revokes nothing, so only the generation refuses.
     ///
-    /// **Canary.** Drop `ports[i].generation != g` from `live_index`: both old
+    /// **Canary.** Drop `port.generation != g` from `lock_live`: both old
     /// capabilities poll the new port's event.
     #[test]
     fn a_recreated_index_is_stale_in_every_table_that_named_the_old_port() {
@@ -2287,7 +2414,7 @@ mod tests {
     ///
     /// **Canary.** Keep the generation across `*port = Port::empty()` in
     /// `port_destroy`: the slot's generation reads non-zero. (B's poll stays
-    /// `Stale` under that mutation, by construction: `live_index` also requires
+    /// `Stale` under that mutation, by construction: `lock_live` also requires
     /// the slot to be active.)
     #[test]
     fn a_kernel_destroy_stales_a_holder() {
@@ -2378,7 +2505,7 @@ mod tests {
     /// (7) A bare in-range index (generation 0) resolves to nothing, whether
     /// its slot is live or free.
     ///
-    /// **Canary.** Drop `g == 0` and the generation compare from `live_index`:
+    /// **Canary.** Drop `g == 0` and the generation compare from `lock_live`:
     /// the bare capability polls A's live port.
     #[test]
     fn a_bare_index_capability_never_resolves() {
@@ -2400,7 +2527,7 @@ mod tests {
     /// that index.
     ///
     /// **Canary.** Resolve `port_bind_ref` by `LAYOUT.idx` instead of
-    /// `live_index`: the stale bind reads `Ok`.
+    /// `lock_live`: the stale bind reads `Ok`.
     #[test]
     fn the_reference_forms_refuse_an_old_reference() {
         let _g = setup();
@@ -2453,11 +2580,11 @@ mod tests {
     }
 
     fn waiter_count(r: u32) -> u8 {
-        PORTS.lock_irqsave()[LAYOUT.idx(r) as usize].waiter_count
+        lock_slot(LAYOUT.idx(r) as usize).waiter_count
     }
 
     fn waiter_state(tid: u32) -> WaiterState {
-        PORTS.lock_irqsave().waiters[tid as usize].state
+        WAITERS[tid as usize].get().state
     }
 
     /// (a) The lost wakeup R8.1 closes. An event lands after the waiter's
@@ -2533,7 +2660,7 @@ mod tests {
     /// **Canaries.** Skip the detach in `port_destroy_ref`: no wake is
     /// recorded, the waiter would sleep on a reference nothing wakes. Mark
     /// destroyed waiters `Woken`: the state reads `Woken` (the answer stays
-    /// `Stale` through `live_index`, by construction).
+    /// `Stale` through `lock_live`, by construction).
     #[test]
     fn a_destroy_between_the_poll_and_the_block_ends_the_wait_with_stale() {
         let _g = setup();
@@ -2784,7 +2911,7 @@ mod tests {
     }
 
     fn sources(r: u32) -> usize {
-        PORTS.lock_irqsave()[LAYOUT.idx(r) as usize].source_count
+        lock_slot(LAYOUT.idx(r) as usize).source_count
     }
 
     const CH: PortSourceKind = PortSourceKind::Ring(0x0C01);
@@ -3314,10 +3441,9 @@ mod tests {
         let dom = 0x0007_0003;
         port_bind_domain(r, dom, 5, 0xD0, None).unwrap();
         {
-            let mut t = PORTS.lock_irqsave();
-            let i = live_index(&t, r).unwrap();
+            let mut t = lock_live(r).unwrap();
             for n in 0..PORT_MAX_SOURCES {
-                queue_locked(&mut t[i], PortEvent { key: n as u64, source_type: PORT_EVENT_IRQ, source_id: 0, code: 0, cpu: 0 });
+                queue_locked(&mut t, PortEvent { key: n as u64, source_type: PORT_EVENT_IRQ, source_id: 0, code: 0, cpu: 0 });
             }
         }
         port_domain_gone(dom, 3);
@@ -3432,5 +3558,97 @@ mod tests {
         assert!(cap_store::close(A, recv.raw(), ty::ENDPOINT).is_some());
         assert!(!port_link_valid(l, EP), "the endpoint's binding went with its last READ capability");
         cap_store::set_cap_event_hook(|_| {});
+    }
+
+    /// **Producers on different ports share no lock.** One port's lock is
+    /// held; an event queued and polled on another port completes meanwhile.
+    /// **Canary** `port-global-lock-canary`: every port lock is taken behind
+    /// one shared lock, and the producer waits for the holder.
+    #[test]
+    fn ports_share_no_lock() {
+        let _g = setup();
+        let a = port_create(1).unwrap();
+        let b = port_create(1).unwrap();
+        let held = lock_slot(a as usize);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let ev = PortEvent { key: 7, source_type: PORT_EVENT_IRQ, source_id: 0, code: 0, cpu: 0 };
+            port_queue_event(b, ev);
+            tx.send(port_poll(b)).unwrap();
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(3));
+        drop(held);
+        t.join().unwrap();
+        let got = got.expect("the producer on the other port waited for the held lock");
+        assert_eq!(got.map(|e| e.key), Some(7));
+    }
+
+    /// Producers on their own ports, with another thread creating and
+    /// destroying ports around them, lose and cross nothing.
+    #[test]
+    fn own_port_producers_lose_nothing() {
+        let _g = setup();
+        const PRODUCERS: u64 = 4;
+        const ROUNDS: u64 = 2000;
+        let ports: Vec<u32> = (0..PRODUCERS).map(|_| port_create(1).unwrap()).collect();
+        let churn = std::thread::spawn(|| {
+            for _ in 0..ROUNDS {
+                if let Some(p) = port_create(2) {
+                    port_destroy(p);
+                }
+            }
+        });
+        let workers: Vec<_> = ports
+            .iter()
+            .enumerate()
+            .map(|(t, &p)| {
+                std::thread::spawn(move || {
+                    for n in 0..ROUNDS {
+                        let key = (t as u64) << 32 | n;
+                        port_queue_event(p, PortEvent { key, source_type: PORT_EVENT_IRQ, source_id: 0, code: 0, cpu: 0 });
+                        assert_eq!(port_poll(p).map(|e| e.key), Some(key));
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        churn.join().unwrap();
+        for &p in &ports {
+            assert_eq!(port_poll(p), None);
+        }
+    }
+
+    /// A scan skips a slot on the hints its last holder published, so they
+    /// must name what the port holds: live, sources, doorbells, owner.
+    /// **Canary** `port-hints-stale-canary`: nothing is published.
+    #[test]
+    fn scan_hints_name_the_port() {
+        let _g = setup();
+        let hints = |p: u32| SLOTS[p as usize].hints.load(Ordering::Acquire);
+        let r = port_create_ref(5).unwrap();
+        let p = LAYOUT.idx(r);
+        assert_eq!(hints(p), HINT_LIVE);
+        assert_eq!(SLOTS[p as usize].owner.load(Ordering::Relaxed), 5);
+        port_bind_doorbell(r, 0x0B01, 8, 1, 0xB, None).unwrap();
+        assert_eq!(hints(p), HINT_LIVE | HINT_SOURCES | HINT_BELLS);
+        port_unbind_kind(r, PortSourceKind::Doorbell { obj: 0x0B01, offset: 8 });
+        assert_eq!(hints(p), HINT_LIVE);
+        port_release_all(5);
+        assert_eq!(hints(p), 0, "the owner's exit freed it");
+        assert_eq!(SLOTS[p as usize].owner.load(Ordering::Relaxed), usize::MAX);
+    }
+
+    /// Two ports' slots never share a cache line, so producers on different
+    /// ports do not bounce one.
+    /// **Canary** `port-slot-unaligned-canary`: the slots are packed.
+    #[test]
+    fn slots_own_their_cache_lines() {
+        let size = core::mem::size_of::<PortSlot>();
+        assert_eq!(size % 64, 0, "a slot is a whole number of lines");
+        let at = |i: usize| &SLOTS[i] as *const PortSlot as usize;
+        assert_eq!(at(0) % 64, 0, "and starts on one");
+        assert_eq!(at(1) - at(0), size);
     }
 }

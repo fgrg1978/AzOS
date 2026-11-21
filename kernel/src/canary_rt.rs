@@ -77,6 +77,9 @@ pub(crate) const NAMES: &[&str] = &[
     // `decision_admission_recorded`, `decision_cap_denial_recorded`,
     // `why_resolves_a_refused_reservation`).
     "decision-skip",
+    // boot/chaos.rs: the admin region's row of a decision is overwritten after
+    // the record (ktest `decision_view_row_is_the_record_lookup_answers`).
+    "decision-view-stale",
     // boot/chaos.rs: the first kernel log line after the record handover is
     // written under a stale sequence; `logd` must drop it and count it (gate
     // row `records logd drops a stale sequence`).
