@@ -1,58 +1,53 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Memory a ring-3 driver's device may reach: a physically contiguous memory
-//! object bound to one device and that device's domain.
+//! A physically contiguous object bound to one device and that device's
+//! domain, which is all a ring-3 driver's device may reach.
 //!
-//! The device sees the object and nothing else. [`map`] puts the object's run
-//! in the device's domain and answers the bus address the driver programs; an
-//! IOMMU domain then reaches those pages only, a software-checked one checks
-//! them against RAM, and memory that was never bound is never in a domain
-//! through this path. The kernel keeps a reference on the object for as long
-//! as the binding lives, so its frames cannot go back to the allocator under
-//! the device.
+//! [`map`] puts the object's run in the domain and returns the bus address
+//! the driver programs. An IOMMU domain then reaches those pages only. A
+//! software-checked one checks them against RAM. Memory that was never bound
+//! does not enter a domain on this path. The kernel holds a reference for the
+//! life of the binding, so the frames cannot return to the allocator while
+//! the device can still use them.
 //!
-//! [`release`] is the one way a binding ends, whatever ended it (the driver's
-//! unmap, its exit, the device's unbind): the domain's unmap first, which
-//! for an IOMMU domain flushes the unit's cached translations, and only
-//! then the kernel's reference, after which the frames may be freed. An unmap
-//! that failed may have left a translation the device can still use: the
-//! reference is then kept for good and its bytes counted
-//! ([`crate::leaked_bytes`]), as [`crate::unmap_and_free`] does for the
-//! kernel's own buffers.
+//! [`release`] is the only way a binding ends, whether the driver unmapped,
+//! the thread exited, or the device unbound. Unmap runs first. On an IOMMU
+//! domain it flushes cached translations. The kernel reference drops
+//! only after that, and only then may the frames be freed. A failed unmap may
+//! have left a translation the device can still use, so the reference stays
+//! and the bytes are counted ([`crate::leaked_bytes`]), same as
+//! [`crate::unmap_and_free`] for the kernel's own buffers.
 //!
-//! [`Table`] is the bookkeeping, pure so a host test drives it: one binding
-//! per object, recorded with the thread that made it and the domain it was
-//! mapped through (its end unmaps from that domain, never from one looked up
-//! again), at most a share of the table per process. A binding whose device
-//! could not be shown stopped is *parked*: it keeps its pages and its record,
-//! ends for nobody, and no new binding is made for that device, so a driver
-//! that crashes and restarts keeps at most one object's worth of memory out
-//! of the allocator. A binding being ended keeps its record until it is
-//! freed or parked, so parking cannot fail.
+//! [`Table`] is the bookkeeping, with no lock of its own, so a host test can
+//! drive it. One binding per object, stored with the thread that made it and
+//! the domain it was mapped through. The end unmaps that domain, not one
+//! looked up again. Each process may hold a share of the table.
 //!
-//! [`reuse_for_ring3`] is the rule the kernel hands an IOMMU domain out to
-//! ring 3 by.
+//! A binding whose device could not be shown stopped is parked. It keeps its
+//! pages and its record, nobody ends it, and that device gets no new binding.
+//! A driver that crashes and restarts therefore holds at most one object
+//! out of the allocator. A binding already being ended keeps its record until
+//! it is freed or parked, so the park itself cannot fail for lack of a slot.
 
 use crate::{Direction, DmaAddr, DmaDomain, DmaError};
 
-/// One live binding: `obj` mapped for device `dev` by thread `owner` of
-/// process `group`, through `domain`.
+/// One live binding. Thread `owner` of process `group` mapped object `obj` for device `dev` through `domain`.
 #[derive(Clone, Copy)]
 pub struct Binding {
-    /// The thread that made the binding (its exit ends it).
+    /// Thread that made the binding. Its exit ends it.
     pub owner: u32,
-    /// Its process: the table's share is counted per process.
+    /// Process of `owner`. The table's share is counted per process, not per thread.
     pub group: u32,
-    /// The device, as the hardware bus names it.
+    /// Device, in the hardware bus's own numbering.
     pub dev: u32,
-    /// The memory object (its packed reference).
+    /// Packed reference of the memory object.
     pub obj: u32,
-    /// The object's physical run.
+    /// Physical base of the object's contiguous run.
     pub pa: u64,
     pub len: usize,
-    /// What the device was told.
+    /// Bus address that was programmed into the device.
     pub bus: DmaAddr,
-    /// The domain the object was mapped through.
+    /// Domain the object was mapped through. Release unmaps this one, not a domain looked up later.
     pub domain: &'static dyn DmaDomain,
 }
 
@@ -81,23 +76,25 @@ impl core::fmt::Debug for Binding {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindError {
-    /// The object is bound already (to this device or another), or a binding
-    /// of the device is being ended.
+    /// `obj` is already bound, to this device or another, or some binding of
+    /// the device is in the middle of ending.
     Busy,
-    /// The table has no free record.
+    /// No free slot. The table does not grow.
     Full,
-    /// The process holds its share of the table already.
+    /// This process already holds its share of the table.
     Quota,
-    /// A binding of the device is parked: its pages are kept.
+    /// A binding of the device is parked, so its pages stay reserved.
     Parked,
-    /// The domain refused the mapping.
+    /// [`DmaDomain::map`] refused. The inner error says why.
     Domain(DmaError),
 }
 
-/// May the kernel hand ring 3 a device's existing IOMMU domain: one ring 3
-/// was handed and still has live bindings in (`ring3_live`), or one that
-/// translates and maps nothing (a kernel driver's, after an unbind, with
-/// nothing it left behind; ring 3's own once its bindings ended).
+/// Whether an existing IOMMU domain may be handed to ring 3.
+///
+/// Yes when it already translates for ring 3 and still has live bindings
+/// (`ring3_live`). Also yes when it translates and maps nothing. That is a
+/// kernel driver's domain after unbind, with nothing left behind, or ring 3's
+/// own domain once its bindings have ended.
 pub const fn reuse_for_ring3(enabled: bool, empty: bool, ring3_live: bool) -> bool {
     if cfg!(feature = "ring3-reuse-canary") {
         return enabled && empty;
@@ -105,15 +102,13 @@ pub const fn reuse_for_ring3(enabled: bool, empty: bool, ring3_live: bool) -> bo
     (enabled && ring3_live) || (enabled && empty)
 }
 
-/// Runtime canary: [`map`] records the binding without putting the object in
-/// the domain, so behind an IOMMU the device's first access to it faults.
+/// Runtime canary: [`map`] records the binding and skips the domain, so behind an IOMMU the device's first access faults.
 #[cfg(feature = "dma-bind-skip-map-canary")]
 const SKIP_MAP: bool = true;
 #[cfg(not(feature = "dma-bind-skip-map-canary"))]
 const SKIP_MAP: bool = false;
 
-/// Put `[pa, pa + len)` in `domain` for `dir`: the bus address the device is
-/// told.
+/// Install `[pa, pa + len)` in `domain` for `dir`. Returns the bus address to program.
 pub fn map(domain: &dyn DmaDomain, pa: u64, len: usize, dir: Direction) -> Result<DmaAddr, DmaError> {
     if SKIP_MAP {
         return Ok(DmaAddr(pa));
@@ -121,10 +116,11 @@ pub fn map(domain: &dyn DmaDomain, pa: u64, len: usize, dir: Direction) -> Resul
     domain.map(pa, len, dir)
 }
 
-/// End binding `b`: take the object out of the domain it was mapped through,
-/// then call `drop_ref`, which gives the kernel's reference back (the frames
-/// may go). A failed unmap keeps the reference: `drop_ref` is not called and
-/// the bytes are counted as leaked.
+/// End binding `b`.
+///
+/// Unmap uses the domain stored on `b`. Then `drop_ref` drops the kernel's
+/// reference and the frames may be freed. If unmap fails, `drop_ref` is not
+/// called and the bytes are counted as leaked. The translation may still be live.
 pub fn release(b: &Binding, drop_ref: impl FnOnce(u32)) -> Result<(), DmaError> {
     let r = if SKIP_MAP { Ok(()) } else { b.domain.unmap(b.bus, b.len) };
     if r.is_err() && !crate::alloc::free_anyway() {
@@ -135,26 +131,24 @@ pub fn release(b: &Binding, drop_ref: impl FnOnce(u32)) -> Result<(), DmaError> 
     r
 }
 
-/// Where a record stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum State {
     Free = 0,
     Live,
-    /// Taken by an end that has not said yet whether it frees or parks it.
+    /// An end has the slot and has not yet freed or parked it.
     Ending,
     Parked,
 }
 
-/// A binding taken out for its end: [`Table::finish`] frees or parks its
-/// record.
+/// A binding pulled out for its end. [`Table::finish`] frees the record or parks it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Taken {
     slot: usize,
     pub binding: Binding,
 }
 
-/// Up to `N` bindings.
+/// Fixed table of bindings. No lock inside. The kernel locks around it, tests mutate it directly.
 pub struct Table<const N: usize> {
     slots: [Option<Binding>; N],
     state: [State; N],
@@ -171,17 +165,16 @@ impl<const N: usize> Table<N> {
         Table { slots: [None; N], state: [State::Free; N] }
     }
 
-    /// Bindings one process may hold: a quarter of the table, so one driver,
-    /// however many threads it has, cannot take every record from the others.
+    /// Live bindings one process may hold. A quarter of the table, so one
+    /// driver, however many threads it has, cannot take every slot.
     pub const PER_PROCESS: usize = if N >= 4 { N / 4 } else { 1 };
 
     fn with(&self, st: State) -> impl Iterator<Item = &Binding> + '_ {
         (0..N).filter(move |&i| self.state[i] == st).filter_map(move |i| self.slots[i].as_ref())
     }
 
-    /// May process `group` bind `obj` to `dev`: the object is free, the device
-    /// has no parked binding and none being ended, the process is under its
-    /// share and there is room.
+    /// Preflight for [`Self::insert`], before the caller has a bus address.
+    /// Does not reserve a slot.
     pub fn can_insert(&self, group: u32, dev: u32, obj: u32) -> Result<(), BindError> {
         if self.slots.iter().flatten().any(|s| s.obj == obj) || self.with(State::Ending).any(|s| s.dev == dev) {
             return Err(BindError::Busy);
@@ -198,7 +191,7 @@ impl<const N: usize> Table<N> {
         Ok(())
     }
 
-    /// Record `b` (checked first with [`Self::can_insert`]).
+    /// Record `b` as live. Same refusals as [`Self::can_insert`].
     pub fn insert(&mut self, b: Binding) -> Result<(), BindError> {
         self.can_insert(b.group, b.dev, b.obj)?;
         let i = self.state.iter().position(|s| *s == State::Free).ok_or(BindError::Full)?;
@@ -207,10 +200,13 @@ impl<const N: usize> Table<N> {
         Ok(())
     }
 
-    /// Record `b` parked at once: a map the unit did not confirm taking back
-    /// may have left the object in the domain, so its pages are kept and the
-    /// device gets no new binding, as for one whose end could not stop it.
-    /// `b.bus` is what the object would have been told; no end ever unmaps it.
+    /// Park `b` immediately.
+    ///
+    /// For a map that was written and whose undo the unit did not confirm.
+    /// The object may still sit in the domain, so the pages stay and the
+    /// device gets no further binding, same as an end that could not show the
+    /// device stopped. `b.bus` is the address that would have been programmed.
+    /// Nothing unmaps it later.
     pub fn insert_parked(&mut self, b: Binding) -> Result<(), BindError> {
         self.can_insert(b.group, b.dev, b.obj)?;
         let i = self.state.iter().position(|s| *s == State::Free).ok_or(BindError::Full)?;
@@ -225,20 +221,20 @@ impl<const N: usize> Table<N> {
         Some(Taken { slot, binding: self.slots[slot]? })
     }
 
-    /// Take the binding `owner` made of `obj` for `dev` for its end; its
-    /// record stays until [`Self::finish`].
+    /// Pull the binding `owner` made of `obj` for `dev`, so it can be ended.
+    /// The record stays until [`Self::finish`], so the slot cannot be reused mid-end.
     pub fn take(&mut self, owner: u32, dev: u32, obj: u32) -> Option<Taken> {
         self.take_where(|b| b.owner == owner && b.dev == dev && b.obj == obj)
     }
 
-    /// Take one binding `owner` made, any: the exit path takes them one at a
-    /// time and ends each outside the table's lock.
+    /// Pull one live binding `owner` made. The exit path does this one at a
+    /// time and ends each binding outside the table lock.
     pub fn take_owned(&mut self, owner: u32) -> Option<Taken> {
         self.take_where(|b| b.owner == owner)
     }
 
-    /// The end of `t` is over: its record goes, or, with `park`, stays for
-    /// good (its pages kept, its device given nothing new).
+    /// The end of `t` is done. The record goes. With `park`, it stays, the
+    /// pages stay with it, and the device is given nothing new.
     pub fn finish(&mut self, t: Taken, park: bool) {
         if park && !cfg!(feature = "park-drop-canary") {
             self.state[t.slot] = State::Parked;
@@ -248,12 +244,12 @@ impl<const N: usize> Table<N> {
         }
     }
 
-    /// Has `dev` a live binding?
+    /// Whether `dev` has a live binding. Parked records, and ones being ended, do not count.
     pub fn has_live(&self, dev: u32) -> bool {
         self.with(State::Live).any(|b| b.dev == dev)
     }
 
-    /// Live bindings.
+    /// Live bindings. Parked slots, and ones being ended, stay occupied and are not counted.
     pub fn len(&self) -> usize {
         self.with(State::Live).count()
     }
