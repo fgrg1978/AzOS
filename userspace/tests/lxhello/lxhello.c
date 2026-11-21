@@ -341,8 +341,9 @@ static void stage_fork(void)
 {
     // Round 48: an inherited descriptor shares its open file description
     // (one offset) with the parent, as in Linux. The child writes "a", the
-    // parent then writes "b": the file is "ab", not "b".
-    i64 sf = lx_sc4(NR_openat, AT_FDCWD, "/tmp/LXFORK", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    // parent then writes "b": the file is "ab", not "b". In the row's
+    // scratch, which the component manager makes.
+    i64 sf = lx_sc4(NR_openat, AT_FDCWD, "/tmp/LXHELLO/LXFORK", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     i64 pid = sf >= 0 ? lx_sc6(NR_clone, 17, 0, 0, 0, 0, 0) : -1;
     if (pid == 0) {
         lx_sc1(NR_exit_group, lx_sc3(NR_write, sf, "a", 1) == 1 ? 0 : 1);
@@ -351,7 +352,7 @@ static void stage_fork(void)
     if (pid > 0) lx_sc4(NR_wait4, pid, &st, 0, 0);
     i64 wb = sf >= 0 ? lx_sc3(NR_write, sf, "b", 1) : -1;
     if (sf >= 0) lx_sc1(NR_close, sf);
-    i64 rf = lx_sc4(NR_openat, AT_FDCWD, "/tmp/LXFORK", O_RDONLY, 0);
+    i64 rf = lx_sc4(NR_openat, AT_FDCWD, "/tmp/LXHELLO/LXFORK", O_RDONLY, 0);
     i64 rn = rf >= 0 ? lx_sc3(NR_read, rf, big, 8) : -1;
     if (rf >= 0) lx_sc1(NR_close, rf);
     big[rn > 0 ? rn : 0] = 0;

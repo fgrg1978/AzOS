@@ -12,6 +12,8 @@ azos_abi = { path = "../../../crates/core/abi" }
 [dev-dependencies]
 
 [features]
+# `vdso`: the call-site predicate ignores the number (`vdso_entry_*` go red).
+vdso-entry-range-canary = ["azos_abi/vdso-entry-range-canary"]
 cap-is-copy-canary = ["azos_abi/cap-is-copy-canary"]
 # `exit_note`: a fault encodes as an exit (`a_fault_never_reads_as_an_exit` goes red).
 faulted-reads-as-exited-canary = ["azos_abi/faulted-reads-as-exited-canary"]

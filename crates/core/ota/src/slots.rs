@@ -98,9 +98,12 @@ fn fs_write_plain_boot_meta(meta: &BootMeta) {
 /// in the *other* file remains valid.
 pub fn ota_write_boot_meta(meta: &BootMeta) {
     let (rec_a, rec_b) = ota_read_boot_meta_records();
-    let current_best = ota_pick_boot_meta_record(rec_a, rec_b);
+    let Some(target_slot) = ota_meta_write_target(rec_a, rec_b).filter(|_| !meta.refused) else {
+        azos_records::kerr!("[OTA] BOOTMETA is refused: not written");
+        return;
+    };
+    let current_best = ota_pick_boot_meta_record(rec_a.record(), rec_b.record());
     let next_seq = ota_next_seq(current_best);
-    let target_slot = ota_pick_meta_write_slot(rec_a, rec_b);
     let target_path = if target_slot == SLOT_A {
         OTA_META_PATH_A
     } else {
@@ -111,6 +114,44 @@ pub fn ota_write_boot_meta(meta: &BootMeta) {
     // Keep U-Boot's view (boot.cmd's `env import -t` of the plain file)
     // in sync with what the kernel just decided.
     fs_write_plain_boot_meta(meta);
+}
+
+/// Steer the next boot to the recovery slot while BOOTMETA is refused: only the plain file U-Boot reads
+/// is written, the refused state ([`BootMeta::refused`], slot R); the records stay as they are. Whether
+/// the file read back names R.
+pub fn ota_steer_refused_to_recovery() -> bool {
+    fs_write_plain_boot_meta(&BootMeta::refused());
+    crate::read_plain_boot_meta().is_some_and(|m| m.active_slot == SLOT_R)
+}
+
+/// The floors this boot can still read with BOOTMETA refused; `None` when one cannot be read.
+fn known_floors() -> Option<KnownFloors> {
+    let fw_version = crate::secure_boot::secure_boot_recovery_fw_version()?;
+    #[cfg(feature = "key-rotation")]
+    let (key_epoch, mod_key_epoch, key_seq) = crate::keyset_dev::chain_floors()?;
+    #[cfg(not(feature = "key-rotation"))]
+    let (key_epoch, mod_key_epoch, key_seq) = (0, 0, 0);
+    Some(KnownFloors { fw_version, sec_epoch: crate::floor::lift(0), key_epoch, key_seq, mod_key_epoch })
+}
+
+/// Rewrite a refused BOOTMETA from the signed recovery image: a record of this build's format, both
+/// files and the plain one, every floor at what the boot can still read
+/// ([`pure::ota_repair_allowed_pure`]). The record written, read back; the caller records the decision.
+pub fn ota_repair_boot_meta() -> Result<BootMeta, RepairRefusal> {
+    let (a, b) = ota_read_boot_meta_records();
+    let refused = ota_boot_meta_state(a, b) == MetaState::Refused;
+    let known = known_floors().ok_or(RepairRefusal::Storage)?;
+    let meta = pure::ota_repair_meta_pure(&known);
+    pure::ota_repair_allowed_pure(refused, running_slot(), &meta, &known)?;
+    let rec = BootMetaRecord { meta, seq: 1 };
+    fs_write_meta_record(OTA_META_PATH_A, &rec);
+    fs_write_meta_record(OTA_META_PATH_B, &rec);
+    fs_write_plain_boot_meta(&meta);
+    let (a, b) = ota_read_boot_meta_records();
+    match ota_boot_meta_state(a, b) {
+        MetaState::Record(r) if r.meta == meta => Ok(meta),
+        _ => Err(RepairRefusal::Storage),
+    }
 }
 
 /// Apply boot metadata to runtime atomics.
@@ -422,7 +463,7 @@ pub struct BootValidation {
 /// a twin, `/fat/BOOTCNT.BIN`, cleared at the end of late init instead.
 pub fn ota_boot_validate() -> BootValidation {
     let (rec_a, rec_b) = ota_read_boot_meta_records();
-    let fresh = rec_a.is_none() && rec_b.is_none();
+    let fresh = rec_a == MetaFile::Unusable && rec_b == MetaFile::Unusable;
     let mut meta = ota_read_boot_meta();
     let prior_unconfirmed = meta.boot_count;
     let max_attempts = CFG_OTA_MAX_BOOT_ATTEMPTS.load(Ordering::Relaxed);

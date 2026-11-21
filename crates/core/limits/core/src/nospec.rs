@@ -1,36 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Spectre variant 1 (bounds-check bypass) index masking — the analogue of
-//! Linux's `array_index_nospec`.
+//! Spectre v1 index masking (Linux `array_index_nospec`). A mispredicted
+//! bounds check can load past the table; the mask is all-ones iff
+//! `index < size`, with no branch, so that load reads entry 0.
 //!
-//! A bounds check is a branch, and a core may run the load after it before
-//! the branch resolves. With a mispredicted check and an index from ring 3,
-//! that load reads past the table, and a second load whose address depends on
-//! the value read leaves a cache footprint ring 3 can time. The fix is to make
-//! the index itself, not only the branch, depend on the comparison: the mask
-//! below is all-ones when `index < size` and zero otherwise, computed without
-//! a branch, so a load under a mispredicted check reads entry 0.
+//! - riscv64: `sltu` + `neg` (the disassembly canary's anchor).
+//! - aarch64: `cmp` + `sbc` + `csdb`. Arm may speculate the conditional;
+//!   `csdb` stops that (a NOP where unsupported).
+//! - elsewhere: Linux's portable shift.
 //!
-//! - riscv64: `sltu` + `neg`. No conditional instruction whose result could be
-//!   predicted, and the sequence is the anchor the disassembly canary looks for.
-//! - aarch64: `cmp` + `sbc` + `csdb`, Linux arm64's sequence. Arm permits a
-//!   conditional data-processing result to be speculated; `csdb` is the
-//!   barrier that stops that (a `hint` that is a NOP on cores without it).
-//! - any other target: the portable shift formula, Linux's generic one
-//!   (`tests/host/cap-tests` runs the aarch64 sequence on an aarch64 host).
-//!
-//! Switch: `CONFIG_MITIGATION_SPECTRE_V1_INDEX` (config/axes/Kconfig.security). Off, every
-//! function here returns the index unchanged and compiles to nothing.
-//!
-//! Lives in this crate, next to the switch, because every file that indexes a
-//! Kconfig-sized table with a user value already depends on it — the host test
-//! crates that `#[path]`-pull those files included.
+//! Off (`MITIGATION_SPECTRE_V1_INDEX`): the index is returned unchanged.
 
 /// Whether the mask is compiled in (Kconfig `MITIGATION_SPECTRE_V1_INDEX`).
 pub const ENABLED: bool = crate::MITIGATION_SPECTRE_V1_INDEX;
 
 /// All-ones when `index < size`, zero otherwise, without a branch.
-/// Tested in `tests/host/cap-tests` (`nospec_tests`).
 #[inline(always)]
 pub fn mask(index: usize, size: usize) -> usize {
     #[cfg(all(target_arch = "riscv64", not(kani)))]

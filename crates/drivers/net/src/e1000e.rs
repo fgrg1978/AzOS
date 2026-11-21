@@ -1,81 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Intel e1000e Ethernet (Kconfig `DRV_E1000E`, cargo feature `e1000e`):
-//! the 82574L QEMU models and the PCH LAN controllers (I217, I218, I219).
+//! Intel e1000e (Kconfig `DRV_E1000E`): the 82574L and PCH LAN parts
+//! (I217, I218, I219). Ids are in `hwbus.ids`. Rings, paths and bring-up are
+//! [`crate::pci_nic`]; [`E1000eWire`] is the register map igc also uses.
 //!
-//! The ids the bus binds it to are in `crates/drivers/net/hwbus.ids`; it is
-//! one more backend of the NIC table of [`crate::net_queue`].
+//! Receive write-back is legacy (length overlays the buffer address) or
+//! extended (`RFCTL.EXTEN`, Kconfig `E1000E_EXT_DESC`): 16 bytes, status in
+//! the same low byte, length and errors elsewhere. Transmit length is 16-bit
+//! legacy or 20-bit extended (`DEXT`, `DTYP` = 1); `DD` is in the same place.
+//! The device never sees a caller's buffer. RX and TX locks are separate so a
+//! reply inside the receive path can send. MSI unmasks `RXT0`, `RXDMT0`,
+//! `RXO` and link-status; [`msi_irq`] reads `ICR` (which clears it) and takes
+//! no lock. Without a route the NIC is polled.
 //!
-//! # Shape
-//!
-//! Two parts in this file and a shared one beside it:
-//!
-//! * **The wire format** (always compiled when the module is): register
-//!   offsets and bits, the three descriptor layouts, the ring cursors, the
-//!   MAC and link decoding, and [`E1000eWire`], which plugs them into the
-//!   shared device half. No MMIO, no memory the device sees, no `unsafe`,
-//!   so `tests/host/drivers-tests` runs every function against the e1000e
-//!   software developer's manual's layouts on the host.
-//! * **The device** (`feature = "e1000e"`): the reset, the queue set-up and
-//!   the [`E1000eNetQueue`] entry points `net_queue` forwards to.
-//! * **[`crate::pci_nic`]**, shared with igc: the rings and buffers, the
-//!   receive and transmit paths, the interrupt hook, the MSI wiring and the
-//!   order of the bring-up.
-//!
-//! # Rings and buffers
-//!
-//! One receive ring and one transmit ring, in `.bss`, one 2 KiB buffer per
-//! descriptor (`E1000E_RX_DESCS`, `E1000E_TX_DESCS`). The device is never
-//! handed a caller's memory: `send` copies the frame into the descriptor's
-//! staging buffer and returns, `recv` copies the frame out of the receive
-//! buffer and re-posts it. The rings and buffers are `azos_drvkit::Dma`
-//! buffers, carved from the driver's `.bss` storage and mapped through the
-//! function's DMA domain (`azos_drv_virtio::virtio::kit_dma`) before the
-//! controller is started; the interrupt is an `azos_drvkit::Irq`
-//! (`azos_drv_base::kit_irq::MsiIrq`).
-//!
-//! The receive and transmit sides have a lock each, so a frame the stack
-//! answers from inside the receive path can be sent without waiting for the
-//! receive lock (`recv` copies out and drops nothing it holds across the
-//! caller: `reap_rx` takes it once per frame).
-//!
-//! # Descriptor formats (Kconfig `E1000E_EXT_DESC`)
-//!
-//! Receive: the *legacy* write-back overlays the buffer address with the
-//! length, checksum, status and errors; the *extended* one (selected by
-//! `RFCTL.EXTEN`) carries a status-and-error word, the length and the VLAN
-//! tag, and is what the Linux driver speaks. Both are 16 bytes and both have
-//! status in the same low byte, so which one is in use only changes where
-//! [`rx_status`] reads the length and the errors from. Transmit: the legacy
-//! data descriptor has a 16-bit length, the extended data descriptor
-//! (`DEXT` with `DTYP = 1`) a 20-bit one; the status write-back (`DD`) is in
-//! the same place in both.
-//!
-//! # Interrupts
-//!
-//! One MSI when the machine routes it: the receive causes (`RXT0`, `RXDMT0`,
-//! `RXO`) and the link-status change are unmasked in `IMS`; the transmit
-//! side is reclaimed lazily by `send`. [`msi_irq`] runs in the interrupt
-//! path: it reads `ICR` (which clears it), notes a link change, counts, and
-//! takes no lock. Without a route the controller runs polled and
-//! [`irq_driven`] is false.
-//!
-//! # Not done (needs the hardware)
-//!
-//! The I219 is behind the ME and an LPC-attached PHY power state; a cold
-//! board may need the LANPHYPC toggle and the ULP exit that Linux's
-//! `ich8lan.c` does before the PHY answers, and the Skylake-and-later parts
-//! have the descriptor-ring flush workaround (`PCICFG_DESC_RING_STATUS`).
-//! None of that is here: the QEMU model needs none of it and a wrong guess
-//! at the vendor's chicken bits is worse than a missing one. The driver
-//! reads the MAC the controller's own NVM load left in `RAL0/RAH0`.
+//! Not here: the I219 ME/LANPHYPC/ULP sequence and the Skylake descriptor-ring
+//! flush. The MAC is whatever the NVM load left in `RAL0`/`RAH0`.
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("e1000e descriptors are little-endian words read as native u64s");
-
-// ---------------------------------------------------------------------
-// Registers (offsets from BAR 0) and bits
-// ---------------------------------------------------------------------
 
 pub const REG_CTRL: usize = 0x0000;
 pub const REG_STATUS: usize = 0x0008;
@@ -83,8 +25,7 @@ pub const REG_EECD: usize = 0x0010;
 pub const REG_ICR: usize = 0x00c0;
 pub const REG_IMS: usize = 0x00d0;
 pub const REG_IMC: usize = 0x00d8;
-/// The interrupt block at 0xc0: the 8254x's, kept by the 82574 and by the
-/// 82576 (the igb family, which igc drives as QEMU's `-device igb`).
+/// Interrupt block at 0xc0: the 8254x's, kept by the 82574 and the 82576 (QEMU `igb`).
 pub const IRQ_REGS: crate::pci_nic::IrqRegs = crate::pci_nic::IrqRegs { icr: REG_ICR, ims: REG_IMS, imc: REG_IMC };
 pub const REG_RCTL: usize = 0x0100;
 pub const REG_TCTL: usize = 0x0400;
@@ -115,8 +56,7 @@ pub const CTRL_FRCDPX: u32 = 1 << 12;
 pub const CTRL_RST: u32 = 1 << 26;
 pub const CTRL_VME: u32 = 1 << 30;
 pub const CTRL_PHY_RST: u32 = 1 << 31;
-/// `CTRL` bits bring-up clears: forced speed and duplex (the link is
-/// auto-negotiated), VLAN mode, and the PHY reset line.
+/// `CTRL` bits bring-up clears: forced speed and duplex, VLAN mode, PHY reset.
 pub const CTRL_CLEAR: u32 = CTRL_FRCSPD | CTRL_FRCDPX | CTRL_VME | CTRL_PHY_RST;
 
 pub const STATUS_LU: u32 = 1 << 1;
@@ -126,17 +66,13 @@ pub const RCTL_EN: u32 = 1 << 1;
 pub const RCTL_MPE: u32 = 1 << 4;
 pub const RCTL_BAM: u32 = 1 << 15;
 pub const RCTL_SECRC: u32 = 1 << 26;
-/// Receive control: enabled, broadcast accepted, every multicast accepted
-/// (the stack's own filter decides), the CRC stripped; `BSIZE` and `BSEX`
-/// left 0 = 2048-byte buffers ([`BUF_SIZE`]).
+/// Receive enabled, broadcast and all multicast, CRC stripped. `BSIZE`/`BSEX` 0 is a 2048-byte buffer.
 pub const RCTL_RUN: u32 = RCTL_EN | RCTL_BAM | RCTL_MPE | RCTL_SECRC;
 
 pub const TCTL_EN: u32 = 1 << 1;
 pub const TCTL_PSP: u32 = 1 << 3;
 pub const TCTL_RTLC: u32 = 1 << 24;
-/// Transmit control: enabled, short frames padded to 60 bytes, the
-/// collision threshold 15 and distance 63 the manual gives for full duplex,
-/// late collisions retransmitted.
+/// Transmit enabled, pad to 60, collision threshold 15 and distance 63 (full duplex), retransmit late collisions.
 pub const TCTL_RUN: u32 = TCTL_EN | TCTL_PSP | TCTL_RTLC | (15 << 4) | (63 << 12);
 /// Inter-packet gap for copper: IPGT 8, IPGR1 8, IPGR2 6.
 pub const TIPG_COPPER: u32 = 8 | (8 << 10) | (6 << 20);
@@ -157,17 +93,13 @@ pub const ICR_RX: u32 = ICR_RXT0 | ICR_RXDMT0 | ICR_RXO;
 /// What `IMS` unmasks in interrupt mode.
 pub const IMS_RUN: u32 = ICR_RX | ICR_LSC;
 
-// ---------------------------------------------------------------------
-// Rings
-// ---------------------------------------------------------------------
-
 /// Bytes of one descriptor, in every format.
 pub const DESC_BYTES: usize = 16;
 /// Bytes of one receive or transmit buffer (`RCTL.BSIZE` = 0).
 pub const BUF_SIZE: usize = 2048;
 /// The largest frame `send` takes: header plus 1500 bytes of payload.
 pub const TX_FRAME_MAX: usize = 1514;
-/// The ring length is programmed in 128-byte units.
+/// The programmed ring length is a multiple of 128 bytes.
 pub const RING_MULTIPLE: usize = 128 / DESC_BYTES;
 
 /// Bytes the controller is told the ring of `n` descriptors holds.
@@ -180,8 +112,7 @@ pub const fn ring_next(i: u16, n: usize) -> u16 {
     if i as usize + 1 >= n { 0 } else { i + 1 }
 }
 
-/// One descriptor as two little-endian words. What each means depends on the
-/// ring and the direction (see the constructors and decoders below).
+/// One descriptor as two little-endian words. Meaning depends on the ring and the direction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct Desc {
@@ -191,10 +122,7 @@ pub struct Desc {
 
 const _: () = assert!(core::mem::size_of::<Desc>() == DESC_BYTES);
 
-// ---- Receive ----
-
-/// A receive descriptor handed to the controller: the buffer's bus address,
-/// nothing else. The same in the legacy and the extended format.
+/// A receive descriptor: the buffer's bus address. Same in both formats.
 pub const fn rx_post(buf_bus: u64) -> Desc {
     Desc { lo: buf_bus, hi: 0 }
 }
@@ -202,11 +130,7 @@ pub const fn rx_post(buf_bus: u64) -> Desc {
 /// Receive status bits (the low byte of the status word, both formats).
 pub const RXD_STAT_DD: u8 = 1 << 0;
 pub const RXD_STAT_EOP: u8 = 1 << 1;
-/// Receive error bits (an `errors` byte; in the extended format the top
-/// byte of the status-and-error word): CRC/alignment (`CE`), symbol (`SE`),
-/// sequence (`SEQ`), carrier extension (`CXE`) and RX data (`RXE`). The
-/// checksum errors (`TCPE`, `IPE`) are not here: no offload is enabled, so
-/// they carry no meaning.
+/// Frame errors (`CE`, `SE`, `SEQ`, `CXE`, `RXE`). Checksum errors are omitted: no offload is enabled.
 pub const RXD_ERR_FRAME: u8 = 0x01 | 0x02 | 0x04 | 0x10 | 0x80;
 
 /// What a written-back receive descriptor says.
@@ -222,11 +146,9 @@ pub struct RxStatus {
     pub bad: bool,
 }
 
-/// Decode the write-back of a receive descriptor from its second word.
-///
-/// Legacy: length in bits 15:0, checksum 31:16, status 39:32, errors 47:40.
-/// Extended: the status-and-error word in 31:0 (status in its low byte,
-/// errors in its top byte), length in 47:32, VLAN tag in 63:48.
+/// Decode a receive write-back.
+/// Legacy: length 15:0, checksum 31:16, status 39:32, errors 47:40.
+/// Extended: status and errors in 31:0 (status low byte, errors top byte), length 47:32, VLAN 63:48.
 pub const fn rx_status(hi: u64, extended: bool) -> RxStatus {
     let (status, errors, len) = if extended {
         (hi as u8, (hi >> 24) as u8, (hi >> 32) as u16)
@@ -241,19 +163,13 @@ pub const fn rx_status(hi: u64, extended: bool) -> RxStatus {
     }
 }
 
-/// Whether a written-back descriptor is a frame the stack should see:
-/// complete in one descriptor, error-free, at least an Ethernet header, and
-/// one the caller's buffer can hold. `discarding` is set while the tail of a
-/// frame that spilled over several descriptors drains (the buffers are
-/// 2 KiB and jumbo frames are off, so it is a hardware misbehaviour, not a
-/// case to deliver).
+/// A frame the stack should see: one descriptor, no error, at least a header, fits `room`.
+/// `discarding` is the tail of a spilled frame (2 KiB buffers, jumbo off: a hardware misbehaviour).
 pub const fn rx_accept(st: &RxStatus, discarding: bool, room: usize) -> bool {
     !discarding && st.eop && !st.bad && st.len as usize >= 14 && st.len as usize <= room
 }
 
-/// Receive-side bookkeeping, apart from the memory: which descriptor is next
-/// to read and how many consumed ones have not been given back to the
-/// controller (written to `RDT`) yet.
+/// Next descriptor to read, and consumed ones not yet written back to `RDT`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RxCursor {
     pub clean: u16,
@@ -267,15 +183,12 @@ impl RxCursor {
         RxCursor { clean: 0, unposted: 0, discarding: false }
     }
 
-    /// The `RDT` that hands every descriptor but one to the controller: the
-    /// one before `clean` stays with the driver, so a full ring (head ==
-    /// tail) cannot be mistaken for an empty one. Initially `n - 1`.
+    /// `RDT` with every descriptor but the one before `clean` handed over, so head == tail is empty. Initially `n - 1`.
     pub const fn rdt(&self, n: usize) -> u16 {
         if self.clean == 0 { (n - 1) as u16 } else { self.clean - 1 }
     }
 
-    /// Consume the descriptor at `clean`: returns its index. The caller
-    /// re-posts it ([`rx_post`]) before the next `flush_due`.
+    /// Consume `clean` and return its index. Re-post it before the next `flush_due`.
     pub fn take(&mut self, n: usize) -> u16 {
         let i = self.clean;
         self.clean = ring_next(i, n);
@@ -283,9 +196,7 @@ impl RxCursor {
         i
     }
 
-    /// Whether `unposted` descriptors are enough to be worth an `RDT` write
-    /// now (`batch` of them); the write is also made whenever the ring is
-    /// found empty, so nothing waits behind a half batch.
+    /// `unposted >= batch`. The empty-ring path also writes `RDT`, so a short batch does not stall.
     pub const fn flush_due(&self, batch: u16) -> bool {
         self.unposted >= batch
     }
@@ -294,8 +205,6 @@ impl RxCursor {
         self.unposted = 0;
     }
 }
-
-// ---- Transmit ----
 
 /// Transmit command bits (the byte above the length, both formats).
 pub const TXD_CMD_EOP: u8 = 1 << 0;
@@ -307,11 +216,8 @@ pub const TXD_DTYP_DATA: u64 = 1 << 20;
 /// Descriptor done, in the status nibble of the second dword.
 pub const TXD_STAT_DD: u64 = 1;
 
-/// A transmit descriptor for one whole frame in one buffer: end of packet,
-/// the FCS appended by the controller, a status write-back when done.
-///
-/// Legacy: length in 15:0 of the second word's low dword, command in 31:24.
-/// Extended: length in 19:0, `DTYP` in 23:20, command (with `DEXT`) in 31:24.
+/// One whole frame: EOP, controller FCS, status write-back.
+/// Legacy: length 15:0, command 31:24. Extended: length 19:0, `DTYP` 23:20, command with `DEXT` in 31:24.
 pub const fn tx_frame(buf_bus: u64, len: usize, extended: bool) -> Desc {
     let cmd = (TXD_CMD_EOP | TXD_CMD_IFCS | TXD_CMD_RS) as u64;
     let dword = if extended {
@@ -322,15 +228,12 @@ pub const fn tx_frame(buf_bus: u64, len: usize, extended: bool) -> Desc {
     Desc { lo: buf_bus, hi: dword }
 }
 
-/// Has the controller written the transmit descriptor back? (`DD`, bit 0 of
-/// the second dword's status nibble: the same place in both formats.)
+/// `DD`, bit 0 of the second dword's status nibble. Same place in both formats.
 pub const fn tx_done(hi: u64) -> bool {
     (hi >> 32) & TXD_STAT_DD != 0
 }
 
-/// Transmit-side bookkeeping: the oldest descriptor the controller may
-/// still own (`clean`) and the next to fill (`tail`). One slot stays empty,
-/// so `clean == tail` means empty and `next(tail) == clean` full.
+/// Oldest descriptor the controller may own (`clean`) and the next to fill (`tail`). One slot stays empty, so `clean == tail` is empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TxCursor {
     pub clean: u16,
@@ -356,9 +259,7 @@ impl TxCursor {
         Some(i)
     }
 
-    /// Give back the descriptors the controller has finished, oldest first,
-    /// stopping at the first that `done` says is still in flight. Returns
-    /// how many.
+    /// Free finished descriptors, oldest first, stopping at the first still in flight. Returns how many.
     pub fn reclaim(&mut self, n: usize, mut done: impl FnMut(u16) -> bool) -> usize {
         let mut freed = 0;
         while self.clean != self.tail && done(self.clean) {
@@ -369,13 +270,7 @@ impl TxCursor {
     }
 }
 
-// ---------------------------------------------------------------------
-// MAC, link
-// ---------------------------------------------------------------------
-
-/// The station address `RAL0`/`RAH0` hold: the controller's NVM load puts
-/// it there at reset. `None` for the values an unprogrammed or unreadable
-/// register file gives: all zero, all ones, or a multicast address.
+/// Station address from `RAL0`/`RAH0` (the NVM load at reset). `None` for all-zero, all-ones, or multicast.
 pub const fn mac_from_ra(ral: u32, rah: u32) -> Option<[u8; 6]> {
     let mac = [ral as u8, (ral >> 8) as u8, (ral >> 16) as u8, (ral >> 24) as u8, rah as u8, (rah >> 8) as u8];
     let mut zero = true;
@@ -425,15 +320,10 @@ pub const fn icr_wakes_rx(icr: u32) -> bool {
     icr & ICR_RX != 0
 }
 
-// ---------------------------------------------------------------------
-// The wire map, as the shared device half runs it
-// ---------------------------------------------------------------------
-
 /// Kconfig `E1000E_EXT_DESC`.
 pub const EXT: bool = azos_limits::E1000E_EXT_DESC;
 
-/// e1000e's register map, descriptors and link decoding for
-/// [`crate::pci_nic`], the device half this driver shares with igc.
+/// e1000e's register map, descriptors and link decoding for [`crate::pci_nic`].
 pub struct E1000eWire;
 
 impl crate::pci_nic::Wire for E1000eWire {
@@ -472,10 +362,6 @@ impl crate::pci_nic::Wire for E1000eWire {
     }
 }
 
-// ---------------------------------------------------------------------
-// The device
-// ---------------------------------------------------------------------
-
 #[cfg(feature = "e1000e")]
 pub use device::*;
 
@@ -509,8 +395,7 @@ mod device {
             IRQ_REGS
         }
 
-        /// Manual reset: mask interrupts, stop both engines, let in-flight
-        /// DMA finish, then `CTRL.RST`; the bit clears itself.
+        /// Mask, stop both engines, drain DMA, then `CTRL.RST` (it clears itself).
         fn reset(r: &Regs<Self>, _info: &FunctionInfo, _model: ()) -> Result<(), NicError> {
             r.quiesce();
             if !r.reset_via(CTRL_RST) {
@@ -530,10 +415,8 @@ mod device {
             r.describe_ring(&Self::RX, rx_ring_bus, rx_n);
             r.zero_ring(&Self::RX);
             r.wr(REG_RXDCTL, r.rd(REG_RXDCTL) | XDCTL_GRAN | XDCTL_QUEUE_ENABLE);
-            // The 82574 and the PCH parts report the queue enable bit
-            // sticky (Linux waits for it).
+            // The 82574 and the PCH parts leave the queue-enable bit sticky.
             r.await_queues();
-            // No checksum offload; extended descriptors on request.
             r.wr(REG_RXCSUM, 0);
             if EXT {
                 r.wr(REG_RFCTL, r.rd(REG_RFCTL) | RFCTL_EXTEN);
@@ -549,8 +432,7 @@ mod device {
         }
     }
 
-    /// Bring up the e1000e function `info` as a NIC of the table (see
-    /// [`Nic::init_pci`]).
+    /// Bring up the e1000e function `info` (see [`Nic::init_pci`]).
     pub fn init_pci<C, R>(
         cfg: &mut C,
         info: &FunctionInfo,
@@ -564,8 +446,7 @@ mod device {
         NIC.init_pci(cfg, info, window, route, &MEM)
     }
 
-    /// Interrupt-path hook: `true` when `token` is this NIC's vector (see
-    /// [`Nic::msi_irq`]).
+    /// `true` when `token` is this NIC's vector (see [`Nic::msi_irq`]).
     #[inline]
     pub fn msi_irq(token: u32) -> bool {
         NIC.msi_irq(token)
@@ -610,60 +491,35 @@ mod device {
     }
 }
 
-// ---------------------------------------------------------------------
-// Host tests
-// ---------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// **Discriminates.** The legacy and the extended write-back put the
-    /// length and the status in different places: the same hardware words
-    /// decode differently, and each format decodes its own. Swap the two
-    /// arms of `rx_status` and both halves fail.
     #[test]
     fn rx_status_reads_each_format_where_the_manual_puts_it() {
-        // Legacy: length 0x0123, checksum 0xbeef, status DD|EOP, errors 0.
         let legacy = 0x0123 | 0xbeef << 16 | ((RXD_STAT_DD | RXD_STAT_EOP) as u64) << 32;
         let st = rx_status(legacy, false);
         assert_eq!(st, RxStatus { done: true, eop: true, len: 0x0123, bad: false });
-        // Extended: status-and-error word 0x00000003 in 31:0, length 0x0456
-        // in 47:32, VLAN tag in 63:48.
         let ext = 0x3 | 0x0456 << 32 | 0x8100 << 48;
         let st = rx_status(ext, true);
         assert_eq!(st, RxStatus { done: true, eop: true, len: 0x0456, bad: false });
-        // Read with the wrong format, neither is right.
         assert_ne!(rx_status(legacy, true).len, 0x0123);
         assert_ne!(rx_status(ext, false).len, 0x0456);
     }
 
-    /// **Discriminates.** A descriptor the controller has not written back
-    /// reads as not done, whatever length garbage the buffer address left
-    /// behind in the legacy overlay; a frame error sets `bad` in both
-    /// formats (the legacy errors byte, the extended word's top byte), and
-    /// a checksum-only error does not.
     #[test]
     fn rx_status_done_and_errors() {
         assert!(!rx_status(0x0600, false).done);
         assert!(!rx_status(0x0600 << 32, true).done);
         let dd_eop = (RXD_STAT_DD | RXD_STAT_EOP) as u64;
-        // CRC error (bit 0 of the errors byte).
         assert!(rx_status(dd_eop << 32 | 0x01 << 40 | 60, false).bad);
         assert!(rx_status(dd_eop | 0x01 << 24 | 60 << 32, true).bad);
-        // RXE (bit 7).
         assert!(rx_status(dd_eop << 32 | 0x80 << 40 | 60, false).bad);
         assert!(rx_status(dd_eop | 0x80 << 24 | 60 << 32, true).bad);
-        // TCPE and IPE only: not a frame error.
         assert!(!rx_status(dd_eop << 32 | 0x60 << 40 | 60, false).bad);
         assert!(!rx_status(dd_eop | 0x60 << 24 | 60 << 32, true).bad);
     }
 
-    /// **Discriminates.** What the stack is handed: one whole good frame
-    /// that fits. A part of a frame (no EOP), an errored one, a runt, one
-    /// the caller cannot hold, and anything while the tail of a dropped
-    /// frame drains are each refused; flipping any one condition of
-    /// `rx_accept` fails its line.
     #[test]
     fn rx_accept_refuses_everything_but_a_whole_good_frame() {
         let good = RxStatus { done: true, eop: true, len: 60, bad: false };
@@ -677,11 +533,6 @@ mod tests {
         assert!(!rx_accept(&good, true, 1514), "draining a dropped frame");
     }
 
-    /// **Discriminates.** Both transmit layouts bit for bit: the legacy has
-    /// a 16-bit length and the command in 31:24 (EOP|IFCS|RS = 0x0b); the
-    /// extended adds `DTYP` = 1 and `DEXT` (0x20 in the command byte) and
-    /// has a 20-bit length. A frame of 1514 bytes fits both; one of 70000
-    /// bytes shows the legacy truncates at 16 bits and the extended at 20.
     #[test]
     fn tx_frame_encodes_both_layouts() {
         let legacy = tx_frame(0x1000, 60, false);
@@ -695,23 +546,15 @@ mod tests {
         assert_eq!(tx_frame(0, 70000, true).hi & 0xf_ffff, 70000);
     }
 
-    /// **Discriminates.** `DD` is bit 0 of the second dword's status
-    /// nibble in both transmit formats, and a descriptor the driver filled
-    /// (command bits, length, no status) is not done.
     #[test]
     fn tx_done_reads_the_status_nibble() {
         assert!(!tx_done(tx_frame(0x1000, 60, false).hi));
         assert!(!tx_done(tx_frame(0x1000, 60, true).hi));
         assert!(tx_done(tx_frame(0x1000, 60, false).hi | 1 << 32));
         assert!(tx_done(tx_frame(0x1000, 60, true).hi | 1 << 32));
-        // Bit 0 of the low dword is the length, not a status.
         assert!(!tx_done(1));
     }
 
-    /// **Discriminates.** The station address byte order: `RAL0` carries
-    /// bytes 0-3 least significant first, `RAH0` bytes 4-5, and its AV bit
-    /// is not part of the address. Unprogrammed values are refused: zeros,
-    /// ones, and a multicast address (bit 0 of the first byte).
     #[test]
     fn mac_from_ra_orders_bytes_and_refuses_junk() {
         let mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
@@ -725,9 +568,6 @@ mod tests {
         assert_eq!(mac_from_ra(0x1200_5453, rah), None, "multicast");
     }
 
-    /// **Discriminates.** Link from `STATUS`: down is down whatever the
-    /// speed bits say; up reports 10, 100, and 1000 for both encodings of
-    /// gigabit (0x80 and 0xc0).
     #[test]
     fn link_from_status_decodes_speed() {
         assert_eq!(link_from_status(0x40), Link { up: false, mbps: 0 });
@@ -737,9 +577,6 @@ mod tests {
         assert_eq!(link_from_status(STATUS_LU | 0xc0), Link { up: true, mbps: 1000 });
     }
 
-    /// **Discriminates.** The transmit cursor keeps one slot empty: a ring
-    /// of 8 takes 7 frames, refuses the 8th, and takes it again once one
-    /// completes, with the indices wrapping past the end.
     #[test]
     fn tx_cursor_fills_to_n_minus_one_and_wraps() {
         let n = 8;
@@ -749,27 +586,18 @@ mod tests {
         }
         assert!(c.full(n));
         assert_eq!(c.push(n), None);
-        // The controller finishes the first three.
         let mut done = [true, true, true, false, false, false, false, false];
         let freed = c.reclaim(n, |i| done[i as usize]);
         assert_eq!(freed, 3);
         assert!(!c.full(n));
-        // Three more fit, wrapping past index 7.
         assert_eq!(c.push(n), Some(7));
         assert_eq!(c.push(n), Some(0));
         assert_eq!(c.push(n), Some(1));
         assert!(c.full(n));
-        // Reclaim stops at the first descriptor still in flight, even if a
-        // later one reads done.
         done = [false, true, true, false, true, true, true, true];
         assert_eq!(c.reclaim(n, |i| done[i as usize]), 0, "descriptor 3 is oldest and not done");
     }
 
-    /// **Discriminates.** The receive tail: before any frame it is `n - 1`
-    /// (one descriptor stays with the driver); after consuming `k` it is
-    /// `k - 1`, wrapping to `n - 1` at `k = n`. A tail equal to the next
-    /// descriptor to read would hand the controller a ring it reads as
-    /// empty.
     #[test]
     fn rx_cursor_tail_trails_the_read_index_by_one() {
         let n = 8;
@@ -787,8 +615,6 @@ mod tests {
         assert_eq!(c.rdt(n), 7, "full circle");
     }
 
-    /// **Discriminates.** The `RDT` write is batched: not due until `batch`
-    /// descriptors are waiting, due then, and clear after it is made.
     #[test]
     fn rx_cursor_batches_the_tail_write() {
         let n = 64;
@@ -804,9 +630,7 @@ mod tests {
         assert_eq!(c.unposted, 0);
     }
 
-    /// The software model of the controller used below: it owns the ring
-    /// from `RDH` to `RDT`, writes a frame into the buffer of the next
-    /// descriptor it owns and writes the descriptor back.
+    /// Owns descriptors from `RDH` to `RDT` and writes them back.
     struct FakeRx {
         ring: [Desc; 8],
         head: usize,
@@ -829,13 +653,6 @@ mod tests {
         }
     }
 
-    /// The whole receive handshake against that model, in both formats: a
-    /// burst of frames is read back in order with the right lengths, a
-    /// frame the controller had no room for is the only one lost, the
-    /// ring runs dry exactly when it should and refills after the tail
-    /// write. **Discriminates** a cursor that mis-orders, skips or
-    /// re-reads a descriptor, and a tail that is off by one (the model
-    /// drops a frame when `head == tail`).
     #[test]
     fn rx_ring_round_trips_a_burst_in_both_formats() {
         for ext in [false, true] {
@@ -843,7 +660,6 @@ mod tests {
             let mut dev = FakeRx { ring: [rx_post(0); 8], head: 0, ext };
             let mut cur = RxCursor::new();
             let mut tail = cur.rdt(n) as usize;
-            // Eight arrive; the controller owns descriptors 0..=6 only.
             let accepted: usize = (0..8).map(|i| dev.deliver(tail, 60 + i, true, 0) as usize).sum();
             assert_eq!(accepted, 7, "one descriptor always stays with the driver");
             let mut got = [0u16; 8];
@@ -857,24 +673,19 @@ mod tests {
                 got[k] = st.len;
                 k += 1;
                 let i = cur.take(n);
-                dev.ring[i as usize] = rx_post(0x1000 * i as u64); // re-posted: DD cleared
+                dev.ring[i as usize] = rx_post(0x1000 * i as u64);
             }
             assert_eq!(&got[..7], &[60, 61, 62, 63, 64, 65, 66]);
             assert_eq!(k, 7);
             tail = cur.rdt(n) as usize;
             cur.flushed();
             assert_eq!(tail, 6);
-            // The ring is whole again: the next burst is accepted.
             assert!(dev.deliver(tail, 100, true, 0));
             assert!(rx_status(dev.ring[cur.clean as usize].hi, ext).done);
             assert_eq!(rx_status(dev.ring[cur.clean as usize].hi, ext).len, 100);
         }
     }
 
-    /// **Discriminates.** A frame that spilled over two descriptors is
-    /// dropped whole: the first (no EOP) and the second (EOP) are both
-    /// refused, and the frame after them is delivered. A cursor that
-    /// forgets to arm `discarding` delivers the second half as a frame.
     #[test]
     fn rx_split_frame_is_dropped_as_a_whole() {
         let first = RxStatus { done: true, eop: false, len: 2048, bad: false };
@@ -889,10 +700,6 @@ mod tests {
         assert_eq!(verdicts, [false, false, true]);
     }
 
-    /// **Discriminates.** The values that program the controller, against
-    /// the manual's register maps: the ring length is in 128-byte units, a
-    /// ring of 64 receive descriptors is 1024 bytes, and the control words
-    /// are what bring-up writes (enable bit, broadcast, strip CRC).
     #[test]
     fn programmed_values() {
         assert_eq!(RING_MULTIPLE, 8);

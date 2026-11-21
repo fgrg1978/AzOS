@@ -47,6 +47,7 @@ fn records() -> Vec<azos_decision::ProvenanceRecord> {
 
 #[test]
 fn deadlock_refused_with_record() {
+    let _armed = azos_sync_tests::watchdog::arm();
     G.register_sched(&S);
     // Task 1 holds M1 and task 2 holds M2 (the graph's owner record, which
     // the real `Mutex` sets lazily at the first waiter).

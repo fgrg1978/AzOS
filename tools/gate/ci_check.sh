@@ -914,7 +914,7 @@ test_host() {
         # header: a panic in a thread the test spawned names '<unnamed>', and
         # -m4 below kept only the first few lines), then the panic messages.
         echo "$out" | sed -n 's/^---- \(.*\) stdout ----$/      failed test: \1/p'
-        echo "$out" | grep -m4 -E "^error|^warning: [a-z]|test result: FAILED" \
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|^warning: [a-z]|test result: FAILED" \
             | sed 's/^/      /'
         echo "$out" | grep -m8 -A1 "panicked at" | grep -v '^--$' | sed 's/^/      /'
         ci_debug_dump "host-${label}" "$out"
@@ -5388,8 +5388,10 @@ key_set_boot_row() { # key_set_boot_row <riscv64|aarch64>
     work="$CI_LOG_DIR/keyset-$isa"; rm -rf "$work"; mkdir -p "$work"
     kimg="$work/kernel"; disk="$work/disk.img"
     local feats="qemu,secure-boot-enforced,CONFIG_OTA_SIG_MANDATORY=y,CONFIG_KEY_ROTATION=y"
+    # The genesis value binds the module key the kernel embeds: the first record names the same one.
+    local modkey="$REPO_ROOT/tools/keys/test_module_pub.bin"
     if [ "$isa" = riscv64 ]; then
-        if ! PROD_PUBKEY_PATH="$OTAE2E_KEY" ROOT_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_root_pub.bin" kbuild "$feats"; then
+        if ! PROD_PUBKEY_PATH="$OTAE2E_KEY" ROOT_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_root_pub.bin" MODULE_PUBKEY_PATH="$modkey" kbuild "$feats"; then
             bad; echo "      riscv64 kernel with the key set did not build"; return
         fi
         cp "$KERNEL" "$kimg"
@@ -5397,7 +5399,7 @@ key_set_boot_row() { # key_set_boot_row <riscv64|aarch64>
         make_disk $AZOS_OUT/build/disk.img $AZOS_OUT/build/disk-signed.img
         cp $AZOS_OUT/build/disk-signed.img "$disk"
     else
-        if ! PROD_PUBKEY_PATH="$OTAE2E_KEY" ROOT_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_root_pub.bin" a64_kbuild "$feats"; then
+        if ! PROD_PUBKEY_PATH="$OTAE2E_KEY" ROOT_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_root_pub.bin" MODULE_PUBKEY_PATH="$modkey" a64_kbuild "$feats"; then
             bad; echo "      aarch64 kernel with the key set did not build"; return
         fi
         cp "$A64_IMG" "$kimg"
@@ -5410,7 +5412,7 @@ key_set_boot_row() { # key_set_boot_row <riscv64|aarch64>
     # embedded key, and an enforced boot with that key retired has nothing that verifies slot A.
     local root="$REPO_ROOT/tools/keys/test_root_priv.bin"
     if ! python3 tools/sign/gen_test_key.py --dir "$work" --stem second >/dev/null 2>&1 \
-       || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 1 --anchor-key "$OTAE2E_KEY" --key "$work/second_pub.bin" --epoch 1 --out "$work/r1" >/dev/null 2>&1 \
+       || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 1 --anchor-key "$OTAE2E_KEY" --module-key "$modkey" --key "$work/second_pub.bin" --epoch 1 --out "$work/r1" >/dev/null 2>&1 \
        || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 2 --prev-record "$work/r1" --key "$REPO_ROOT/tools/keys/test_root_pub.bin" --epoch 1 --out "$work/r2" >/dev/null 2>&1 \
        || ! cat "$work/r1" "$work/r2" >"$work/KEYSET.A" \
        || ! mcopy -o -i "$disk" "$work/KEYSET.A" ::KEYSET.A 2>/dev/null; then
@@ -13347,7 +13349,7 @@ host_cfg_row() {
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "      $suite (RECEIPT_PROVENANCE=$state): $filter did not pass"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 # host_cfg_canary_row <label> <suite> <on|off> <feature> <test fn>: the same
@@ -13364,7 +13366,7 @@ host_cfg_canary_row() {
        && echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then ok
     else
         bad; echo "      $suite (RECEIPT_PROVENANCE=$state) --features $feat: $test did not fail alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_canary_row() { # <label> <suite: tests/host/<suite>, or a repo path> <feature> <test fn> [extra cargo test flag]
@@ -13379,7 +13381,7 @@ host_canary_row() { # <label> <suite: tests/host/<suite>, or a repo path> <featu
         ok; echo "$out" | grep -m1 -A1 "panicked at" | sed -n 2p | cut -c1-200 | sed 's/^/      canary caught: /'
     else
         bad; echo "      $suite --features $feat: $test did not fail alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 # A host suite built with a feature on (a Kconfig option's cell) that must pass whole.
@@ -13391,7 +13393,7 @@ host_features_row() { # <label> <suite: tests/host/<suite>> <features>
         host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feats"
     if echo "$out" | qgrep -qE "^test result: ok\. [1-9][0-9]* passed" && ! echo "$out" | qgrep -qE "^test result: FAILED"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|^warning|panicked at|FAILED" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|^warning|panicked at|FAILED" | sed 's/^/      /'
     fi
 }
 # A mutant (tools/test/mutants.tsv) is a canary from outside the code: tools/test/mutate.py
@@ -13427,7 +13429,7 @@ host_generic_row() { # <label> <test fn> [features, default the board I/O's]
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      syscall-tests --no-default-features: $test did not pass alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 # The user FP state machine every ISA shares (arch/api/src/lazy_fp.rs): each
@@ -13493,7 +13495,7 @@ lease_off_row() { # <label>
        && echo "$out2" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      the build with EFFECT_LEASES off is not the build without the lease code"
-        echo "$out$out2" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out$out2" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_job lease_off_row "effect lease: build with it off"
@@ -13674,7 +13676,7 @@ host_feature_row() { # <label> <suite> <features> <test fn>
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      $suite --features $feats: $test did not pass alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 # host_group_row is the pass row of a group of tests: every test whose path
@@ -13688,7 +13690,7 @@ host_group_row() { # <label> <suite> <filter>
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "      $suite: the tests named $filter did not all pass"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 # A host suite built with one Kconfig symbol at another value than the gate's: the
@@ -13707,7 +13709,7 @@ host_value_row() { # <label> <suite> <SYMBOL=value> [<feature> <test>]
             host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release
         if echo "$out" | qgrep -qE "^test result: ok\. [1-9][0-9]* passed" && ! echo "$out" | qgrep -qE "^test result: FAILED"; then ok
         else
-            bad; echo "$out" | grep -m4 -E "^error|^warning|panicked at|FAILED" | sed 's/^/      /'
+            bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|^warning|panicked at|FAILED" | sed 's/^/      /'
         fi
         return
     fi
@@ -13718,7 +13720,7 @@ host_value_row() { # <label> <suite> <SYMBOL=value> [<feature> <test>]
         ok; echo "$out" | grep -m1 -A1 "panicked at" | sed -n 2p | cut -c1-200 | sed 's/^/      canary caught: /'
     else
         bad; echo "      $suite ${sym}=${val} --features $feat: $test did not fail alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_job host_feature_row "mm: pool funnel (model)" mm-tests hyp-monitor words_in_the_armed_pool_go_to_the_monitor_and_nothing_else_does
@@ -13977,7 +13979,7 @@ pid_max_dt_row() { # <label>
         host_cargo out "${REPO_ROOT}/tests/host/drivers-tests" test --release -- motor_pid_tick_bounds
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 pid_max_dt_canary_row() { # <label> <feature> <test fn>
@@ -14001,7 +14003,7 @@ can_off_row() { # <label> <test fn>
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      drivers-tests --no-default-features: $test did not pass alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_job can_off_row "can: no backend, not ready" without_a_controller_the_interface_is_not_ready
@@ -14322,7 +14324,7 @@ host_ingress_off_row() { # <label> <test fn> [features on]
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      actuation-tests --no-default-features ${feats:+--features $feats}: $test did not pass alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_job host_ingress_off_row "estop ingress: option off builds none of it" the_ingress_is_not_built_when_its_option_is_off
@@ -14625,6 +14627,25 @@ host_job host_canary_row "keyset: spliced record canary" crypto-tests keyset-can
 host_job host_canary_row "keyset: reordered chain canary" crypto-tests keyset-canary-prev-ignored a_reordered_chain_is_refused
 host_job host_canary_row "keyset: chain file splice canary" ota-tests key-rotation,keyset-canary-prev-ignored a_record_from_another_chain_in_the_file_is_not_applied
 host_job host_canary_row "keyset: key role canary" crypto-tests keyset-canary-role-ignored each_role_verifies_its_own
+# The genesis value binds the module key; a record of another layout is refused (crypto-tests keyset_tests).
+host_job host_canary_row "keyset: genesis module canary" crypto-tests keyset-canary-genesis-module genesis_binds_the_module_key
+host_job host_canary_row "keyset: record format canary" crypto-tests keyset-canary-format-ignored unknown_record_format_refused
+host_job host_canary_row "keyset: genesis held key canary" crypto-tests keyset-canary-genesis-raw genesis_uses_held_module_key
+host_job host_canary_row "keyset: enforced cut canary" ota-tests key-rotation,trust-canary-cut-keeps-set enforced_cut_leaves_no_key
+# BOOTMETA of another format is refused and fails closed, an unknown key is skipped; the OTA
+# header's proof slot: empty taken, malformed or carrying a proof refused, the trailer's head
+# parsed by its own version (ota-tests).
+host_job host_canary_row "ota: bootmeta format canary" ota-tests update-canary-bootmeta-format bootmeta_unknown_format_refused
+host_job host_canary_row "ota: bootmeta refused canary" ota-tests update-canary-meta-refused-open refused_bootmeta_fails_closed
+host_job host_canary_row "ota: bootmeta unknown key canary" ota-tests update-canary-bootmeta-unknown-key bootmeta_unknown_key_skipped
+host_job host_canary_row "ota: proof head canary" ota-tests update-canary-proof-head ota_proof_trailer_head_parses
+# A refused BOOTMETA: A/B refused, the recovery image boots, its repair lowers no floor, no update applies.
+host_job host_canary_row "ota: refused A/B slot canary" ota-tests update-canary-refused-floors refused_normal_slot_refused
+host_job host_canary_row "ota: refused recovery boots canary" ota-tests update-canary-refused-slot refused_recovery_still_boots
+host_job host_canary_row "ota: repair floor canary" ota-tests update-canary-repair-floor recovery_cannot_lower_a_floor
+host_job host_canary_row "ota: refused update canary" ota-tests update-canary-refused-floors recovery_cannot_apply_an_update
+host_job host_canary_row "ota: header malformed canary" ota-tests update-canary-header-malformed ota_header_malformed_proof_refused
+host_job host_canary_row "ota: header proof canary" ota-tests update-canary-proof-accepted ota_header_with_proof_refused
 host_job host_canary_row "ota: module floor canary" ota-tests update-canary-mod-floor a_module_floor_only_rises
 host_job host_feature_row "ota: chain file splice refused" ota-tests key-rotation a_record_from_another_chain_in_the_file_is_not_applied
 # The record tool writes the layout the device reads, the hash link included (it checks the fixture crypto-tests reads).
@@ -14664,7 +14685,7 @@ tftp_install_row() { # <label>
     else
         bad
         echo "$out" | sed -n 's/^---- \(.*\) stdout ----$/      failed test: \1/p'
-        echo "$out" | grep -m4 -E "^error|test result" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result" | sed 's/^/      /'
         ci_debug_dump "tftp-install" "$out"
     fi
 }
@@ -14687,7 +14708,7 @@ tftp_bundle_row() { # <label>
     else
         bad
         echo "$out" | sed -n 's/^---- \(.*\) stdout ----$/      failed test: \1/p'
-        echo "$out" | grep -m4 -E "^error|test result" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result" | sed 's/^/      /'
         ci_debug_dump "tftp-bundle" "$out"
     fi
 }
@@ -14907,7 +14928,7 @@ pkg_updates_row() { # <label>
     else
         bad
         echo "$out" | sed -n 's/^---- \(.*\) stdout ----$/      failed test: \1/p'
-        echo "$out" | grep -m4 -E "^error|test result" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result" | sed 's/^/      /'
         ci_debug_dump "pkg-updates" "$out"
     fi
 }
@@ -15063,6 +15084,10 @@ host_job host_canary_row "hyp: L-4 VLPI frame pointers canary" hv-tests canary-r
     the_vlpi_frame_of_a_gicv4_redistributor_has_no_table_pointer_the_host_may_write
 host_job host_canary_row "perm: vdso mprotect canary (host)" syscall-tests vdso-write-canary \
     mprotect_never_makes_the_vdso_writable
+# Kconfig SYSCALL_VDSO_ONLY: the call-site predicate binds the trap PC to its own
+# number's entry (abi-tests vdso_entry_*); the canary checks only the range.
+host_job host_canary_row "vdso-only: entry range canary (host)" abi-tests vdso-entry-range-canary \
+    vdso_entry_wrong_site_refused
 # A Linux module loads only from the signed build-time digest table: the
 # verdict refuses a name with no row (module_tokens::verdict). The canary
 # admits such a name, as a second root of trust would, and the test must fail.
@@ -15433,7 +15458,7 @@ usb_limits_row() { # <label>
         host_cargo out "${REPO_ROOT}/tests/host/usb-tests" test --release -- configured a_device_its_driver_gave_up
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 usb_limits_canary_row() { # <label>
@@ -15446,7 +15471,7 @@ usb_limits_canary_row() { # <label>
     if echo "$out" | qgrep -qE "test result: FAILED\. [0-9]+ passed; [1-9][0-9]* failed"; then ok
     else
         bad; echo "      canary-limits-fixed: the limit tests did not fail with constants"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_job usb_limits_row "usb: strike, window and ban limits from Kconfig"
@@ -15709,7 +15734,7 @@ subdir_host_row() { # <label> <y|n> <test filter>
         host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- "$3"
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 subdir_host_canary_row() { # <label> <y|n> <feature> <test fn>
@@ -15732,9 +15757,32 @@ host_job subdir_host_canary_row "fs: minted tree never freed canary" y minted-tr
 host_job subdir_host_canary_row "fs: minted tree kept at exit canary" y minted-exit-kept-canary exit_frees_minted_trees
 host_job subdir_host_canary_row "fs: stale covering mask canary" y stale-mask-canary stale_mask_is_rechecked
 host_job subdir_host_canary_row "fs: directory lent to any row canary" y lend-without-row-optin-canary lent_only_to_declaring_row
+host_job subdir_host_canary_row "fs: root reaches another scratch canary" y scratch-reach-canary root_misses_other_scratch
 host_job host_canary_row "topology: receives_dir skipped canary" topology-tests receives-dir-skipped-canary receives_dir_is_per_row
+host_job host_canary_row "topology: scratch shared canary" topology-tests shared-scratch-canary scratch_is_private_per_row
+# The scratch rows with Kconfig SHARED_TMP on and off: private /tmp/<IMAGE> per row, or /tmp shared.
+shared_tmp_host_row() { # <label> <y|n>
+    local label="$1" out cfg="$AZOS_OUT/build/shared-tmp-host-$2.config"
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$cfg"
+    if [ "$2" = y ]; then echo 'CONFIG_SHARED_TMP=y' >>"$cfg"; else echo '# CONFIG_SHARED_TMP is not set' >>"$cfg"; fi
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1)
+    if [ "$2" = y ]; then grep -qxF 'CONFIG_SHARED_TMP=y' "$cfg"; else grep -qxF '# CONFIG_SHARED_TMP is not set' "$cfg"; fi \
+        || { bad; echo "      $cfg lost SHARED_TMP=$2"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/topology-tests-shared-tmp-$2" \
+        host_cargo out "${REPO_ROOT}/tests/host/topology-tests" test --release -- scratch
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+host_job shared_tmp_host_row "topology: private scratch (SHARED_TMP=n)" n
+host_job shared_tmp_host_row "topology: shared /tmp (SHARED_TMP=y)" y
+host_job host_canary_row "topology: narrowed rows hold the root canary" topology-tests narrowed-root-canary narrowed_rows_hold_their_dir
 host_job host_canary_row "sh: jail writable by default canary" sh-tests jail-writable-canary jail_defaults_to_read_only
 host_job host_canary_row "libsys: lent directory ignored as root canary" libsys-tests startup-dir-ignored-canary lent_directory_is_the_root
+host_job host_canary_row "libsys: own directory first of two canary" libsys-tests own-dir-first-canary own_dir_names_the_tree
 host_job host_canary_row "roles: dir role word unknown canary" abi-tests role-dir-unknown-canary dir_role_carries_one_directory
 # canary-tls12: a client asked for TLS 1.3 only speaks 1.2 to a server that has no 1.3.
 host_job host_canary_row "tls: 1.3 only canary" tls-tests canary-tls12 a_client_limited_to_tls13_refuses_a_tls12_only_server
@@ -15817,6 +15865,10 @@ host_job host_canary_row "wait graph: heap shape canary" sync-tests pi-heap-no-s
 host_job host_canary_row "timer heap: rank canary" sched-wake-tests timer-rank-canary wake_due_pops_the_urgent_class_first
 host_job host_canary_row "time: deadline rounds up canary" time-tests deadline-floor-canary a_deadline_is_never_reached_early
 host_job host_canary_row "wait seam: dropped wake canary" sync-tests wait-seam-wake-canary one_installer_routes_every_call --test=wait_seam
+# The sync-tests shim leases a hart of its own to every thread that names none:
+# shared, threads a test spawns race on one hart's queued-lock node and hang.
+host_job host_canary_row "sync tests: hart lease canary" sync-tests unnamed-hart-zero-canary \
+    unnamed_threads_own_distinct_harts --lib
 host_job host_canary_row "tlbi: no ceiling canary" arch-tests tlbi-no-ceiling-canary a_shootdown_past_the_ceiling_is_one_flush
 # The PLIC's per-CPU S-mode context comes from the device tree's map: dropped,
 # the VisionFive 2's U74 harts take QEMU virt's odd contexts.
@@ -15846,7 +15898,7 @@ opt_host_row() { # <label> <suite> <CONFIG_X=val> <test filter> [extra cargo tes
         host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release ${5:+"$5"} -- "$filt"
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 # The suite's thp_vmm tests pass without testing anything on a cell with MM_THP_RESV off,
@@ -15865,7 +15917,7 @@ thp_host_row() { # <label>
         host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- thp_vmm
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 thp_host_canary_row() { # <label> <feature> <test fn>
@@ -15939,7 +15991,7 @@ pi_names_off_row() { # <label>
         host_cargo out "${REPO_ROOT}/tests/host/sync-tests" test --release --test pi_owner_names -- with_futex_pi_off
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 host_job pi_names_off_row "pi names: FUTEX_PI off"
@@ -16014,7 +16066,7 @@ zpool_host_row() { # <label> <test fn>
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      syscall-tests (MM_RECLAIM_COMPRESS=y): $2 did not pass alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 zpool_host_canary_row() { # <label> <feature> <test fn>
@@ -16042,7 +16094,7 @@ hv_host_row() { # <label> <test fn>
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "      syscall-tests (hv-host): $2 did not pass alone"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 hv_host_canary_row() { # <label> <feature> <test fn>
@@ -16085,7 +16137,7 @@ domain_host_row() { # <label> <suite> <on|cap-off|death-off> <test filter>
     if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "      $2 (DOMAIN $3): $4 did not pass"
-        echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 domain_host_canary_row() { # <label> <suite> <feature> <test fn> [on|cap-off|death-off]
@@ -16874,7 +16926,7 @@ noext_host_row() { # <label> <test fn>
         host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- "$2"
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
-        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
 noext_host_canary_row() { # <label> <feature> <test fn>
@@ -17078,7 +17130,7 @@ host_dma_share_row() { # <label> [feature]
         a_process_cannot_hold_more_than_its_share_of_the_table
     if [ -z "$feat" ]; then
         if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
-        else bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'; fi
+        else bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'; fi
     elif echo "$out" | qgrep -qE "test result: FAILED\. 0 passed; 1 failed"; then ok
     else bad; echo "      $feat: the share test did not fail alone"; fi
 }
@@ -17644,7 +17696,7 @@ test_host_features() { # test_host_features <label> <crate-dir> <features>
     else
         bad
         echo "$out" | sed -n 's/^---- \(.*\) stdout ----$/      failed test: \1/p'
-        echo "$out" | grep -m4 -E "^error|test result: FAILED|panicked at" \
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result: FAILED|panicked at" \
             | sed 's/^/      /'
         [ -n "${GATE_DEBUG_DIR:-}" ] && echo "$out" >"$GATE_DEBUG_DIR/hf-${label//[^A-Za-z0-9]/_}.log"
     fi
@@ -18307,7 +18359,7 @@ lx_kbuild_row() { # <label> <mode: modules|repro|canary>
         if echo "$out" | qgrep -q "test result: ok. 3 passed" && ! echo "$out" | qgrep -qE "SKIP|FAILED|^warning: .*generated"; then
             ok
         else
-            bad; echo "$out" | grep -m4 -E "^error|SKIP|test result|panicked at" | sed 's/^/      /'
+            bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|SKIP|test result|panicked at" | sed 's/^/      /'
         fi ;;
     repro)
         local two="$AZOS_OUT/build/lx/kbuild-repro"
@@ -18336,7 +18388,7 @@ lx_kbuild_row() { # <label> <mode: modules|repro|canary>
         if echo "$out" | qgrep -q "test result: ok. 9 passed" && ! echo "$out" | qgrep -qE "SKIP|FAILED|^warning: .*generated"; then
             ok
         else
-            bad; echo "$out" | grep -m4 -E "^error|SKIP|test result|panicked at" | sed 's/^/      /'
+            bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|SKIP|test result|panicked at" | sed 's/^/      /'
         fi ;;
     esac
 }
@@ -18374,6 +18426,23 @@ gate_pgroup_row() {
     fi
 }
 ci_row "gate: host groups killed" gate_pgroup_row
+# A host-test step that outlives its limit ends RED and leaves nothing running
+# (tools/gate/step_timeout.py); the canary (kill disabled) must fail on the survivors.
+step_timeout_row() {
+    printf "  %-26s" "gate: hung step ends RED..."
+    local out cout
+    if ! out="$(bash "${REPO_ROOT}/tools/gate/step_timeout_selftest.sh" 2>&1)"; then
+        bad; printf '%s\n' "$out" | sed -n 1,3p | sed 's/^/      /'; return
+    fi
+    if cout="$(GATE_STEP_TIMEOUT_CANARY=1 bash "${REPO_ROOT}/tools/gate/step_timeout_selftest.sh" 2>&1)"; then
+        bad; echo "      canary passed: the self-test does not see a surviving process"
+    elif ! printf '%s\n' "$cout" | qgrep -q "^FAIL: .* survived"; then
+        bad; printf '%s\n' "$cout" | sed -n 1,3p | sed 's/^/      canary: /'
+    else
+        ok
+    fi
+}
+ci_row "gate: hung step ends RED" step_timeout_row
 volume_stale_row() {
     printf "  %-26s" "gate: stale volume remade..."
     local out cout
@@ -22751,6 +22820,45 @@ CPU 5 lacks hwcap bits"
     par "x86_64: blk: idle disk is no stall (virtio-blk)" x86_blk_idle_row "x86_64: blk: idle disk is no stall (virtio-blk)" virtio
     par "x86_64: blk: idle disk is no stall (NVMe)" x86_blk_idle_row "x86_64: blk: idle disk is no stall (NVMe)" nvme
     par "x86_64: blk: idle disk is no stall (AHCI)" x86_blk_idle_row "x86_64: blk: idle disk is no stall (AHCI)" ahci
+    # The key set across boots on x86_64, as key_set_boot_row on the other two ISAs: a two-record
+    # chain replays and BOOTMETA remembers min_key_seq=2; the chain cut back to one record is
+    # refused at the next boot. Not enforced (no signed slot on this volume): the cut leaves the
+    # replay's set, and no record applies.
+    x86_key_set_boot_row() {
+        local label="x86_64: key set chain, cut chain refused" why=""
+        printf "  %-26s" "${label}..."
+        mkdir -p "$CI_LOG_DIR"
+        local work="$CI_LOG_DIR/keyset-x86_64" root="$REPO_ROOT/tools/keys/test_root_priv.bin"
+        local modkey="$REPO_ROOT/tools/keys/test_module_pub.bin"
+        rm -rf "$work"; mkdir -p "$work"
+        local kimg="$work/kernel" dimg="$work/disk.img" log1="$work/boot1.log" log2="$work/boot2.log"
+        PROD_PUBKEY_PATH="$OTAE2E_KEY" ROOT_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_root_pub.bin" MODULE_PUBKEY_PATH="$modkey" \
+            x86_kbuild "CONFIG_KEY_ROTATION=y" "$kimg" || { bad; echo "      x86_64 kernel with the key set did not build"; return; }
+        fresh_disk $AZOS_OUT/build/disk-x86_64.img && cp $AZOS_OUT/build/disk-x86_64.img "$dimg" \
+            || { bad; echo "      $AZOS_OUT/build/disk-x86_64.img did not build"; return; }
+        if ! python3 tools/sign/gen_test_key.py --dir "$work" --stem second >/dev/null 2>&1 \
+           || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 1 --anchor-key "$OTAE2E_KEY" --module-key "$modkey" --key "$work/second_pub.bin" --epoch 1 --out "$work/r1" >/dev/null 2>&1 \
+           || ! python3 tools/sign/keyset_record.py add --root-priv "$root" --seq 2 --prev-record "$work/r1" --key "$REPO_ROOT/tools/keys/test_root_pub.bin" --epoch 1 --out "$work/r2" >/dev/null 2>&1 \
+           || ! cat "$work/r1" "$work/r2" >"$work/KEYSET.A" \
+           || ! mcopy -o -i "$dimg" "$work/KEYSET.A" ::KEYSET.A 2>/dev/null; then
+            bad; echo "      could not make the record chain"; return
+        fi
+        par_ready
+        x86_qemu "$kimg" "$log1" 150 '\[KEYS\] update key set: [0-9]+ record|KERNEL PANIC' -smp 2 -nic none \
+            -drive "file=$dimg,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 || return
+        grep -aqF "[KEYS] update key set: 2 record(s) applied" "$log1" || why="the two-record chain was not replayed"
+        [ -z "$why" ] && [ "$(otae2e_field "$dimg" min_key_seq)" != 2 ] && why="BOOTMETA does not remember min_key_seq=2"
+        [ -z "$why" ] && { mcopy -o -i "$dimg" "$work/r1" ::KEYSET.A 2>/dev/null || why="could not cut the chain"; }
+        if [ -z "$why" ]; then
+            x86_qemu "$kimg" "$log2" 150 'shorter than BOOTMETA remembers|KERNEL PANIC' -smp 2 -nic none \
+                -drive "file=$dimg,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 || return
+            grep -aqF "[KEYS] update key set: 1 record(s) applied" "$log2" && grep -aqF "shorter than BOOTMETA remembers" "$log2" \
+                && ! grep -aqE 'KERNEL PANIC|\[X86-TRAP\]' "$log2" || why="the cut chain was not refused (log kept: $log2)"
+        fi
+        if [ -z "$why" ]; then ok; rm -rf "$work"; return; fi
+        bad; echo "      $why"
+    }
+    par "x86_64: key set chain, cut chain refused" x86_key_set_boot_row
     # Ring-3 port I/O (Kconfig X86_IOPORT_*, `ty::IOPORT`, DEVICE_IOPORT_ENABLE):
     # BUZZDRV.ELF opens PIT channel 2 (0x42-0x43) and the speaker gate (0x61)
     # through its topology grants and checks, silently, that channel 2 counts
@@ -23728,6 +23836,95 @@ CPU 5 lacks hwcap bits"
     par "core file: a fault (x86)" core_fault_row "core file: a fault (x86)" x86 whole
     par "core file: a fault, cut at the budget (x86)" core_fault_row "core file: a fault, cut at the budget (x86)" x86 cut
     par "core file: a fault, core off canary (x86)" core_fault_row "core file: a fault, core off canary (x86)" x86 off
+    # Kconfig SYSCALL_VDSO_ONLY, end to end on the three ISAs: abitest reads the vDSO flag, issues
+    # getpid through yield's vDSO entry (`check_vdso_call_site`) and the unclaimed number 999 raw from its
+    # own text (`check_missing_dispatch_arms`). `on`: both are refused (Denied) with a `[VDSO]` record
+    # and the task goes on, and the code page survives an unmap (the libsys call after it still finds
+    # its entry). `off`: both reach the dispatch. Canaries, each green only when red:
+    # `entry` (vdso-entry-check-canary: every call site passes) must turn the refusal check FAIL;
+    # `unmap` (vdso-code-unmap-canary: the page can be cleared) must lose the survival check.
+    vdso_only_row() { # vdso_only_row <label> <isa: rv|arm|x86> <on|off|entry|unmap>
+        local label="$1" isa="$2" mode="$3" line feats="" tag cfg log kimg disk why=""
+        printf "  %-26s" "${label}..."
+        mkdir -p "$CI_LOG_DIR"
+        tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
+        log="$CI_LOG_DIR/$tag.log"; kimg="$CI_LOG_DIR/kernel-$tag"; disk="$CI_LOG_DIR/disk-$tag.img"
+        cfg="$(cd "$CI_LOG_DIR" && pwd)/vdso-$tag.config"
+        line="CONFIG_SYSCALL_VDSO_ONLY=y"
+        case "$mode" in
+            off)   line="# CONFIG_SYSCALL_VDSO_ONLY is not set" ;;
+            entry) feats="vdso-entry-check-canary" ;;
+            unmap) feats="vdso-code-unmap-canary" ;;
+        esac
+        rm -f "$log" "$kimg" "$disk"
+        case "$isa" in
+        rv|arm)
+            { grep -v -E '^(# )?CONFIG_SYSCALL_VDSO_ONLY[= ]' "$([ "$isa" = rv ] && echo "$PRIMARY_CONFIG" || echo "$GATE_AARCH64_CONFIG")"; printf '%s\n' "$line"; } >"$cfg" \
+                && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
+                && grep -qxF "$line" "$cfg" \
+                || { bad; echo "      could not make the Kconfig ($cfg)"; return; }
+            if [ "$isa" = rv ]; then
+                KCONFIG_CONFIG="$cfg" kbuild "qemu${feats:+,$feats}" || { bad; echo "      riscv64 kernel did not build"; return; }
+                cp "$KERNEL" "$kimg"
+                make_disk $AZOS_OUT/build/disk-abitest.img; cp $AZOS_OUT/build/disk-abitest.img "$disk"
+            else
+                AARCH64_CONFIG="$cfg" a64_kbuild "qemu${feats:+,$feats}" || { bad; echo "      aarch64 kernel did not build"; return; }
+                cp "$A64_IMG" "$kimg"
+                make $AZOS_OUT/build/disk-aarch64-abitest.img >/dev/null 2>&1 || { bad; echo "      disk image build failed"; return; }
+                cp $AZOS_OUT/build/disk-aarch64-abitest.img "$disk"
+            fi
+            par_ready
+            while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+            if [ "$isa" = rv ]; then
+                "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
+                    -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+            else
+                "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" -global virtio-mmio.force-legacy=false \
+                    -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+            fi
+            local pid=$! i=0
+            while [ "$i" -lt 300 ] && kill -0 "$pid" 2>/dev/null; do
+                grep -aqE "ABITEST\] [0-9]+ check\(s\) run|Killing user|KERNEL PANIC" "$log" 2>/dev/null && break
+                i=$((i + 1)); sleep 1
+            done
+            sleep 3; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null ;;
+        x86)
+            { cat "config/defconfigs/$(gate_defc x86 qemu).config"; echo "$GATE_KCONFIG_EXTRA"; printf '%s\n' "$line"; } >"$cfg.def"
+            X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-vdso.elf \
+            X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg.def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-vdso-$mode.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-vdso-$mode X86_64_IMG=$AZOS_OUT/build/kernel-x86_64-vdso.elf" \
+                x86_kbuild "$feats" "$kimg" || { bad; echo "      make x86_64 did not build"; return; }
+            grep -qxF "$line" "$AZOS_OUT/build/x86_64-vdso-$mode.config" || { bad; echo "      the x86_64 config lost: $line"; return; }
+            make $AZOS_OUT/build/disk-x86_64-abitest.img >/dev/null 2>&1 || { bad; echo "      disk image build failed"; return; }
+            cp $AZOS_OUT/build/disk-x86_64-abitest.img "$disk"
+            par_ready
+            x86_qemu "$kimg" "$log" 300 'ABITEST\] [0-9]+ check\(s\) run|Killing user|KERNEL PANIC' -smp 2 \
+                -drive "file=$disk,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 \
+                || { rm -f "$kimg" "$kimg.features" "$disk"; return; }
+            sleep 1 ;;
+        esac
+        rm -f "$kimg" "$kimg.features" "$disk"
+        local refused="ok   vdso-only: another number's entry is refused" raw='ok   unknown syscall number, raw, vdso-only -> Denied' \
+            survives='ok   vdso-only: the code page survives an unmap'
+        case "$mode" in
+            on)    grep -aqF "$refused" "$log" || why="a call through another number's entry was not refused"
+                   grep -aqF "$raw" "$log" || why="${why:+$why; }the raw trap was not refused"
+                   grep -aqF "$survives" "$log" || why="${why:+$why; }the code page did not survive an unmap"
+                   grep -aqE '^\[VDSO\] tid=[0-9]+ syscall [0-9]+ refused: trap at 0x[0-9a-f]+ is not its vDSO entry' "$log" || why="${why:+$why; }no [VDSO] record" ;;
+            off)   grep -aqF 'ok   vdso-off: a call through another entry runs' "$log" || why="the call through another entry did not run with the option off"
+                   grep -aqF 'ok   unknown syscall number -> Unsupported' "$log" || why="${why:+$why; }the raw trap did not reach the dispatch" ;;
+            entry) grep -aqF "FAIL  vdso-only: another number's entry is refused" "$log" || why="canary did not bite: the refusal check did not fail" ;;
+            unmap) grep -aqF "$refused" "$log" || why="the canary build lost the refusal too"
+                   grep -aqF "$survives" "$log" && why="canary did not bite: the code page survived" ;;
+        esac
+        if [ -z "$why" ]; then ok; rm -f "$log" "$cfg" "$cfg.def"; return; fi
+        bad; echo "      $why"; grep -aE "ABITEST\].*vdso|\[VDSO\]|Killing user" "$log" | sed -n 1,6p | sed 's/^/      /'; echo "      kept: $log"
+    }
+    for vdso_isa in rv arm x86; do
+        par "vdso-only: raw trap refused ($vdso_isa)" vdso_only_row "vdso-only: raw trap refused ($vdso_isa)" "$vdso_isa" on
+        par "vdso-only: off, raw trap runs ($vdso_isa)" vdso_only_row "vdso-only: off, raw trap runs ($vdso_isa)" "$vdso_isa" off
+        par "vdso-only: entry check canary ($vdso_isa)" vdso_only_row "vdso-only: entry check canary ($vdso_isa)" "$vdso_isa" entry
+        par "vdso-only: code unmap canary ($vdso_isa)" vdso_only_row "vdso-only: code unmap canary ($vdso_isa)" "$vdso_isa" unmap
+    done
     # The `# leak:` note: the runtime canary kheap-leak-kept leaves one 24-byte block allocated in an early
     # test, and the note must name it.
     KTEST_NOTE_RE=$'^# leak: kheap_leaks_reports_a_block_nobody_freed: 1 blocks, 24 bytes still allocated\n^#   block 0x[0-9a-f]+ size 24 '
@@ -25066,7 +25263,7 @@ CPU 5 lacks hwcap bits"
         # Three short boots of one volume: start its boot count at 0 (the
         # Makefile's BOOTMETA), so none of them is the fourth unconfirmed boot
         # that enters SAFE MODE whatever booted the base image before.
-        printf "active_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" >"$dir/BOOTMETA"
+        printf "format=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" >"$dir/BOOTMETA"
         mdel -i "$img" ::BOOTMETA.A ::BOOTMETA.B >/dev/null 2>&1 || true
         if ! mcopy -o -i "$img" "$dir/BOOTMETA" ::BOOTMETA 2>/dev/null \
            || ! python3 tools/sign/device_provision.py "$img" >/dev/null \
@@ -31987,12 +32184,12 @@ tracectl start sched
             if [ "$ush_isa" = x86 ]; then
                 bb_pipe_cmd="busybox sh -c 'x=\$(echo pipe-in | { read l; echo \${#l}; }); echo wc-out=\$x'"
                 bb_pipe_marker="wc-out=7"
-                bb_count_cmd="busybox sh -c '{ (echo a); (echo b); } > /tmp/BBF; c=; while read l; do c=\$c.; done < /tmp/BBF; echo bbfork-\${#c}'"
+                bb_count_cmd="busybox sh -c '{ (echo a); (echo b); } > /tmp/BUSYBOX/BBF; c=; while read l; do c=\$c.; done < /tmp/BUSYBOX/BBF; echo bbfork-\${#c}'"
                 bb_refused=""
             else
                 bb_pipe_cmd="busybox sh -c 'x=\$(echo pipe-in | wc -c); echo wc-out=\$x'"
                 bb_pipe_marker="wc-out=8"
-                bb_count_cmd="busybox sh -c '{ (echo a); (echo b); } > /tmp/BBF; echo bbfork-\$(cat /tmp/BBF | wc -l)'"
+                bb_count_cmd="busybox sh -c '{ (echo a); (echo b); } > /tmp/BUSYBOX/BBF; echo bbfork-\$(cat /tmp/BUSYBOX/BBF | wc -l)'"
                 bb_refused="openat refused by the capability check: -EACCES (recorded)"
             fi
             USH_DISK=busybox USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|SECCOMP" par_row ushell_row "linux: busybox sh ($ush_isa)" "$ush_isa" "$ush_feat,linux-busybox-test,spawn-log" PASS \

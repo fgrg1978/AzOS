@@ -656,6 +656,9 @@ pub(crate) fn zero_word_native(
     out: &mut SyscallOut,
 ) -> i64 {
     use azos_sched::filter::FilterVerdict;
+    if !crate::handlers::native_call_site_ok(num, sepc) {
+        return crate::handlers::refuse_raw_syscall(num, sepc);
+    }
     match verdict {
         Some(FilterVerdict::Allow) | None => {}
         Some(FilterVerdict::Audit) => crate::handlers::record_seccomp_audit(num as u16),

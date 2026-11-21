@@ -20,7 +20,8 @@
 //!
 //! The cells are thread-local because `cargo test` runs tests in parallel
 //! threads; `sync-tests` additionally serialises everything that touches the
-//! shared `PREEMPT` slots (see its `guard()`).
+//! shared `PREEMPT` slots (see its `guard()`). A thread that never calls
+//! `set_hart` is leased a hart of its own (see `lease`).
 //!
 //! # `arm_on_sstatus_read` — the same-hart-interrupt injection point
 //!
@@ -58,8 +59,10 @@
 use std::cell::Cell;
 
 thread_local! {
-    /// What `cpu::hart_id()` reports on this thread.
-    static HART: Cell<usize> = const { Cell::new(0) };
+    /// What `cpu::hart_id()` reports on this thread: `None` until the thread
+    /// names one or reaches the hart for the first time (a lease).
+    static HART: Cell<Option<usize>> = const { Cell::new(None) };
+    static LEASE: Lease = const { Lease(Cell::new(None)) };
     /// Whether `cpu::read_sstatus()` reports `SSTATUS_SIE` set on this thread.
     static SIE: Cell<bool> = const { Cell::new(true) };
     /// One-shot callback fired by the next `cpu::read_sstatus()` call, before
@@ -70,9 +73,50 @@ thread_local! {
     static ON_HART_ID_READ: Cell<Option<fn()>> = const { Cell::new(None) };
 }
 
-/// Set the hart id this thread's `hart_id()` will report.
+/// Set the hart id this thread's `hart_id()` will report. Two threads that
+/// name the same hart at the same time break what the kernel code assumes of
+/// a hart (one context on it, nesting only by interrupts).
 pub fn set_hart(h: usize) {
-    HART.with(|c| c.set(h));
+    HART.with(|c| c.set(Some(h)));
+}
+
+/// Harts leased to threads that never named one, indexed by hart.
+static LEASED: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
+
+/// A thread's leased hart, given back when the thread exits.
+struct Lease(Cell<Option<usize>>);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.get() {
+            LEASED.lock().unwrap_or_else(|e| e.into_inner())[h] = false;
+        }
+    }
+}
+
+/// A hart no other live thread holds, from the top of the range down: hart 0
+/// and the low ids belong to the tests that name theirs. The per-CPU state
+/// the kernel code indexes by hart (the queued lock's nodes, the preemption
+/// depth) then has one context per hart, as on a machine. Shared by default,
+/// threads a test spawns would race on one hart's MCS node and lose the
+/// hand-off for good.
+fn lease() -> usize {
+    let mut t = LEASED.lock().unwrap_or_else(|e| e.into_inner());
+    t.resize(azos_limits::NR_CPUS, false);
+    let h = if cfg!(feature = "unnamed-hart-zero-canary") {
+        Some(0)
+    } else {
+        (1..t.len()).rev().find(|&h| !t[h])
+    };
+    let Some(h) = h else {
+        panic!("more than {} threads reach a hart at once: name one with set_hart", t.len() - 1)
+    };
+    if h != 0 {
+        t[h] = true;
+        LEASE.with(|l| l.0.set(Some(h)));
+    }
+    HART.with(|c| c.set(Some(h)));
+    h
 }
 
 /// Set whether S-mode interrupts read as enabled on this thread.
@@ -117,7 +161,7 @@ pub mod cpu {
         if let Some(f) = super::ON_HART_ID_READ.with(|c| c.take()) {
             f();
         }
-        super::HART.with(|c| c.get())
+        super::HART.with(|c| c.get()).unwrap_or_else(super::lease)
     }
 
     /// Same bit position as the kernel's `arch/riscv/src/cpu.rs`.

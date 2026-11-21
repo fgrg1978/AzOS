@@ -245,6 +245,60 @@ mod tests {
         assert!(!ota_validate_header(&h, OTA_PLATFORM_QEMU, TEST_MAX_IMAGE_SIZE));
     }
 
+    /// A header whose proof slot is empty (no `OTA_FLAG_PROOF`) parses and validates, signed or not.
+    #[test]
+    fn ota_header_empty_proof_accepted() {
+        for flags in [0, OTA_FLAG_SIGNED] {
+            let h = OtaHeader { flags, ..good_header() };
+            assert_eq!(ota_parse_header(&encode(&h)), Some(h));
+            assert!(ota_validate_header(&h, OTA_PLATFORM_QEMU, TEST_MAX_IMAGE_SIZE));
+        }
+    }
+
+    /// A malformed header is refused at parse: a proof without a signature, a flag bit the version
+    /// does not define, a reserved byte that is not zero. **Canary:** `update-canary-header-malformed`.
+    #[test]
+    fn ota_header_malformed_proof_refused() {
+        let proof_unsigned = encode(&OtaHeader { flags: OTA_FLAG_PROOF, ..good_header() });
+        assert!(ota_parse_header(&proof_unsigned).is_none(), "a proof of an unsigned image");
+        let undefined = encode(&OtaHeader { flags: OTA_FLAG_SIGNED | 0x08, ..good_header() });
+        assert!(ota_parse_header(&undefined).is_none(), "a flag bit this version lacks");
+        for at in [22, 23] {
+            let mut reserved = encode(&OtaHeader { flags: OTA_FLAG_SIGNED, ..good_header() });
+            reserved[at] = 1;
+            assert!(ota_parse_header(&reserved).is_none(), "reserved byte {at}");
+        }
+    }
+
+    /// The proof trailer's head names its length only in its own layout: magic, version, a zero word.
+    /// No device requires a proof yet, and the header's flag never makes one required.
+    /// **Canary:** `update-canary-proof-head`.
+    #[test]
+    fn ota_proof_trailer_head_parses() {
+        let mut head = [0u8; OTA_PROOF_HEAD_LEN];
+        head[..4].copy_from_slice(&OTA_PROOF_MAGIC);
+        head[4..6].copy_from_slice(&OTA_PROOF_VERSION.to_le_bytes());
+        head[8..12].copy_from_slice(&300u32.to_le_bytes());
+        assert_eq!(ota_parse_proof_head(&head), Some(300));
+        for (at, v) in [(0, b'X'), (4, 2), (6, 1)] {
+            let mut bad = head;
+            bad[at] = v;
+            assert_eq!(ota_parse_proof_head(&bad), None, "byte {at}");
+        }
+        assert_eq!(ota_parse_proof_head(&head[..OTA_PROOF_HEAD_LEN - 1]), None);
+        const { assert!(!OTA_PROOF_REQUIRED) };
+        assert!(ota_validate_header(&good_header(), OTA_PLATFORM_QEMU, TEST_MAX_IMAGE_SIZE));
+    }
+
+    /// A signed stream that carries a proof parses, and is refused: this build reads no proof, so it
+    /// takes no byte of the stream. **Canary:** `update-canary-proof-accepted`.
+    #[test]
+    fn ota_header_with_proof_refused() {
+        let h = OtaHeader { flags: OTA_FLAG_SIGNED | OTA_FLAG_PROOF, ..good_header() };
+        assert_eq!(ota_parse_header(&encode(&h)), Some(h));
+        assert!(!ota_validate_header(&h, OTA_PLATFORM_QEMU, TEST_MAX_IMAGE_SIZE));
+    }
+
     // ──────────────────────────────────────────────────────────────────────
     // OT01.F — Boot-loop simulation: panic 4× → automatic rollback
     // ──────────────────────────────────────────────────────────────────────
@@ -445,6 +499,7 @@ mod tests {
             min_mod_key_epoch: 4,
             mod_floors: [crate::pure::ModFloor::FREE; crate::pure::MOD_FLOORS_MAX],
             bad_slots:    1 << SLOT_R,
+            refused: false,
         };
 
         let mut buf = [0u8; 512];
@@ -572,6 +627,7 @@ mod tests {
                 sec_epoch_a: 8, sec_epoch_b: 9, min_sec_epoch: 8, min_key_epoch: 0, min_key_seq: 0, min_mod_key_epoch: 0,
                 mod_floors: [crate::pure::ModFloor::FREE; crate::pure::MOD_FLOORS_MAX],
                 bad_slots: 1 << SLOT_B,
+                refused: false,
             },
             seq: 42,
         };
@@ -651,6 +707,143 @@ mod tests {
         let (buf, n) = serialize(&rec);
         let parsed = parse_boot_meta_record(&buf[..n]).unwrap();
         assert_eq!(parsed.seq, u32::MAX);
+    }
+
+    /// `text` with its `crc=` line: a record whose CRC holds.
+    fn sealed(text: &str) -> Vec<u8> {
+        let mut v = text.as_bytes().to_vec();
+        v.extend_from_slice(format!("crc=0x{:08x}\n", crc32(text.as_bytes())).as_bytes());
+        v
+    }
+
+    /// The record and the plain file open with `format=1`; a record of another format, or of a
+    /// `format=` not in canonical decimal, or without the line, is refused, its CRC good though it is.
+    /// **Canary:** `update-canary-bootmeta-format`.
+    #[test]
+    fn bootmeta_unknown_format_refused() {
+        let rec = record(4, SLOT_B, SLOT_A, 1);
+        let (buf, n) = serialize(&rec);
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(text.starts_with("format=1\nseq=4\n"), "{text}");
+        let mut plain = [0u8; 512];
+        let m = serialize_boot_meta(&rec.meta, &mut plain);
+        assert!(plain[..m].starts_with(b"format=1\n"));
+        let body = &text[..text.find("crc=").unwrap()];
+        assert_eq!(parse_boot_meta_record(&sealed(body)), Some(rec));
+        for later in ["format=2\n", "format=0\n", "format=1x\n", "format=01\n", "format=\n", ""] {
+            let other = body.replacen("format=1\n", later, 1);
+            assert_eq!(read_boot_meta_file(&sealed(&other)), MetaFile::Refused, "{later:?}");
+            assert!(!boot_meta_format_ok(other.as_bytes(), false));
+        }
+    }
+
+    /// A refused file fails closed: whatever the other file holds, the state is refused, nothing is
+    /// written over either, and the state's floors are the highest, so no slot, update or key record
+    /// clears them. A torn file is not refused: the next write replaces it.
+    /// **Canary:** `update-canary-meta-refused-open`.
+    #[test]
+    fn refused_bootmeta_fails_closed() {
+        let good = MetaFile::Record(record(5, SLOT_A, SLOT_A, 0));
+        let (buf, n) = serialize(&record(9, SLOT_B, SLOT_B, 0));
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        let newer = read_boot_meta_file(&sealed(&text[..text.find("crc=").unwrap()].replacen("format=1\n", "format=2\n", 1)));
+        assert_eq!(newer, MetaFile::Refused);
+        for (a, b) in [(newer, good), (good, newer), (newer, MetaFile::Unusable)] {
+            assert_eq!(ota_boot_meta_state(a, b), MetaState::Refused);
+            assert_eq!(ota_meta_write_target(a, b), None, "a refused file is never overwritten");
+        }
+        assert_eq!(ota_meta_write_target(MetaFile::Unusable, good), Some(SLOT_A), "a torn file is replaced");
+        let closed = BootMeta::refused();
+        assert!(closed.refused && closed.min_fw_version == u32::MAX && closed.min_sec_epoch == u32::MAX);
+        assert_eq!((closed.min_key_epoch, closed.min_key_seq, closed.min_mod_key_epoch), (u32::MAX, u32::MAX, u32::MAX));
+        assert_eq!(closed.mod_floor(b"INADRV"), Some(u32::MAX));
+        assert!(!ota_check_rollback_pure(u32::MAX - 1, closed.min_fw_version));
+    }
+
+    /// With BOOTMETA refused an A/B slot clears no boot floor. **Canary:** `update-canary-refused-floors`.
+    #[test]
+    fn refused_normal_slot_refused() {
+        let m = BootMeta::refused();
+        for slot in [SLOT_A, SLOT_B] {
+            assert!(ota_boot_floor_pure(slot, u32::MAX - 1, 7, m.min_fw_version, m.min_sec_epoch).is_err(), "slot {slot}");
+        }
+    }
+
+    /// With BOOTMETA refused the signed recovery image still boots: the state names it, and the boot
+    /// floor exempts it. **Canary:** `update-canary-refused-slot`.
+    #[test]
+    fn refused_recovery_still_boots() {
+        let m = BootMeta::refused();
+        assert_eq!((m.active_slot, m.last_good), (SLOT_R, SLOT_R));
+        assert_eq!(ota_boot_floor_pure(SLOT_R, 1, 0, m.min_fw_version, m.min_sec_epoch), Ok(()));
+    }
+
+    /// The repair is made only from the refused state, only on the recovery slot, and lowers no floor the
+    /// boot can still read. **Canary:** `update-canary-repair-floor`.
+    #[test]
+    fn recovery_cannot_lower_a_floor() {
+        let known = KnownFloors { fw_version: 9, sec_epoch: 4, key_epoch: 2, key_seq: 6, mod_key_epoch: 1 };
+        let meta = ota_repair_meta_pure(&known);
+        assert_eq!(ota_repair_allowed_pure(true, Some(SLOT_R), &meta, &known), Ok(()));
+        assert_eq!((meta.active_slot, meta.min_key_seq, meta.refused), (SLOT_R, 6, false));
+        assert_eq!(ota_repair_allowed_pure(false, Some(SLOT_R), &meta, &known), Err(RepairRefusal::NotRefused));
+        for running in [Some(SLOT_A), Some(SLOT_B), None] {
+            assert_eq!(ota_repair_allowed_pure(true, running, &meta, &known), Err(RepairRefusal::NotRecovery));
+        }
+        let lowered: [fn(&mut BootMeta); 5] = [
+            |m| m.min_fw_version -= 1, |m| m.min_sec_epoch -= 1, |m| m.min_key_epoch -= 1,
+            |m| m.min_key_seq -= 1, |m| m.min_mod_key_epoch -= 1,
+        ];
+        for (i, lower) in lowered.iter().enumerate() {
+            let mut m = meta;
+            lower(&mut m);
+            assert_eq!(ota_repair_allowed_pure(true, Some(SLOT_R), &m, &known), Err(RepairRefusal::FloorLowered), "floor {i}");
+        }
+    }
+
+    /// With BOOTMETA refused, recovery admits no update: no system set clears the epoch floor and no
+    /// image the firmware floor. **Canary:** `update-canary-refused-floors`.
+    #[test]
+    fn recovery_cannot_apply_an_update() {
+        let m = BootMeta::refused();
+        assert!(ota_update_allowed_pure(&m, u32::MAX - 1, u32::MAX - 1).is_err());
+        assert!(!ota_check_rollback_pure(u32::MAX - 1, m.min_fw_version));
+    }
+
+    /// A key this build does not know is skipped: a later minor's record reads as the fields it has.
+    /// **Canary:** `update-canary-bootmeta-unknown-key`.
+    #[test]
+    fn bootmeta_unknown_key_skipped() {
+        let rec = record(9, SLOT_A, SLOT_A, 2);
+        let (buf, n) = serialize(&rec);
+        let text = core::str::from_utf8(&buf[..n]).unwrap();
+        let body = format!("{}later_key=7\n", &text[..text.find("crc=").unwrap()]);
+        assert_eq!(parse_boot_meta_record(&sealed(&body)), Some(rec));
+    }
+
+    /// The longest record is the length the buffer's const assert is taken over, and round-trips.
+    #[test]
+    fn bootmeta_worst_length_holds() {
+        let mut meta = BootMeta {
+            active_slot: SLOT_R, last_good: SLOT_R, boot_count: u32::MAX,
+            fw_version_a: u32::MAX, fw_version_b: u32::MAX, fw_version_r: u32::MAX,
+            image_size_a: u32::MAX, image_size_b: u32::MAX, image_size_r: u32::MAX,
+            image_crc_a: u32::MAX, image_crc_b: u32::MAX, image_crc_r: u32::MAX,
+            min_fw_version: u32::MAX, authenticated_fw_version_a: u32::MAX, authenticated_fw_version_b: u32::MAX,
+            sec_epoch_a: u32::MAX, sec_epoch_b: u32::MAX, min_sec_epoch: u32::MAX,
+            min_key_epoch: u32::MAX, min_key_seq: u32::MAX, min_mod_key_epoch: u32::MAX,
+            bad_slots: (1 << SLOT_A) | (1 << SLOT_B) | (1 << SLOT_R),
+            ..BootMeta::default()
+        };
+        for i in 0..MOD_FLOORS_MAX {
+            let name = [b'A' + i as u8; MOD_FLOOR_NAME_MAX];
+            assert_eq!(meta.raise_mod_floor(&name, u32::MAX), Ok(true));
+        }
+        let rec = BootMetaRecord { meta, seq: u32::MAX };
+        let mut buf = [0u8; META_RECORD_MAX_BYTES];
+        let n = serialize_boot_meta_record(&rec, &mut buf);
+        assert_eq!(n, META_RECORD_WORST_LEN);
+        assert_eq!(parse_boot_meta_record(&buf[..n]), Some(rec));
     }
 
     // ──────────────────────────────────────────────────────────────────────

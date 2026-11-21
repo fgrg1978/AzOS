@@ -76,6 +76,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402,F401
 import out_dir  # noqa: E402
+import step_timeout  # noqa: E402
 
 REAL = os.environ.get("CI_REAL_CARGO", "cargo")
 ACC = os.environ.get("CI_BUILD_ACC", "")
@@ -419,6 +420,8 @@ def evict(keep):
 
 
 def run_real(argv, capture):
+    if not capture and "test" in argv[:2]:
+        return step_timeout.run([REAL] + argv), b"", b""
     if not capture:
         return subprocess.call([REAL] + argv), b"", b""
     p = subprocess.run([REAL] + argv, capture_output=True)

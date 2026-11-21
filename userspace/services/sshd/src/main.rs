@@ -153,10 +153,11 @@ fn watch_memory() {
     ALLOC.watch_pressure(memory_short);
 }
 
-/// The tree this program may change, and the files in it.
 /// The host key's name in the keystore (at most 16 bytes).
 const HOST_KEY_NAME: &[u8] = b"sshd.host";
 const _: () = assert!(HOST_KEY_NAME.len() <= 16);
+/// The row's own directory, the one tree it holds, and the files in it.
+const OWN: &[u8] = b"/fat";
 const AUTH_LOG: &[u8] = b"/fat/SSHAUTH.LOG\0";
 /// The log of before the last rotation.
 const AUTH_LOG_OLD: &[u8] = b"/fat/SSHAUTH.OLD\0";
@@ -189,9 +190,14 @@ fn put(line: &str) {
 
 // ── The volume ──────────────────────────────────────────────────────────────
 
+/// Open the absolute `path` beneath the row's own directory ([`OWN`]).
+fn open_path(path: &[u8], flags: sys::OpenFlags) -> Result<sys::Cap<sys::targets::File>, FsError> {
+    sys::fs::open_own(sys::name_beneath(OWN, path).ok_or(FsError::Invalid)?, flags)
+}
+
 /// A file, whole, up to `buf.len()` bytes. `Err` is the open's refusal.
 fn read_file(path: &[u8], buf: &mut [u8]) -> Result<usize, FsError> {
-    let file = sys::fs::open_root(path, sys::OpenFlags::READ)?;
+    let file = open_path(path, sys::OpenFlags::READ)?;
     let mut got = 0;
     while got < buf.len() {
         match sys::fs::read(file.as_ref(), &mut buf[got..]) {
@@ -204,7 +210,7 @@ fn read_file(path: &[u8], buf: &mut [u8]) -> Result<usize, FsError> {
 
 /// The size of a file, counted up to `cap` bytes.
 fn file_len(path: &[u8], cap: usize) -> usize {
-    let Ok(file) = sys::fs::open_root(path, sys::OpenFlags::READ) else {
+    let Ok(file) = open_path(path, sys::OpenFlags::READ) else {
         return 0;
     };
     let mut buf = [0u8; 512];
@@ -220,7 +226,7 @@ fn file_len(path: &[u8], cap: usize) -> usize {
 
 /// Write `data` to `path` with `flags`. `Err`: it was not all written.
 fn write_file(path: &[u8], flags: sys::OpenFlags, data: &[u8]) -> Result<(), ()> {
-    let file = sys::fs::open_root(path, flags).map_err(|_| ())?;
+    let file = open_path(path, flags).map_err(|_| ())?;
     let mut at = 0;
     while at < data.len() {
         match sys::fs::write(file.as_ref(), &data[at..]) {
@@ -562,7 +568,7 @@ impl Spawner {
         out[dir.len()..dir.len() + n].copy_from_slice(&file[..n]);
         let len = dir.len() + n;
         out[len] = 0;
-        match sys::fs::open_root(&out[..len + 1], sys::OpenFlags::READ) {
+        match open_path(&out[..len + 1], sys::OpenFlags::READ) {
             Ok(_image) => Ok(len),
             Err(_) => Err("command not found"),
         }

@@ -1,28 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Which ring-3 task last left each wheel turning, so its death can stop the
-//! wheel (a dead commander's
-//! motors go to a SAFE STOP, recorded with its reason).
+//! Which ring-3 task last left each wheel turning, so its death can stop it.
 //!
-//! The motor ops (`speed`, `direction`, `drive`) write a duty
-//! that stays on the channel until something writes another. `rt_motor_task`
-//! rewrites both wheels every control tick only while its command channel is
-//! live and its watchdog has not fired; in SAFE STOP it writes once and then
-//! leaves the wheels alone, so a ring-3 write after that persists. A task that
-//! dies after commanding a wheel at speed (a fault, a kill, a crash of
-//! `reflex` mid-backup) left it turning with nobody in charge.
-//!
-//! Each successful write is noted against its wheel: a non-zero applied duty
-//! names the caller, a zero one clears the wheel (it is stopped, by whoever).
-//! At exit, [`release`] takes every wheel the dying task still names; the
-//! kernel's exit hook stops those wheels (duty 0, coast) and records the
-//! event (`SAFETY_ESTOP`, action `ESTOP_ACTION_COMMANDER_LOST`, which does
-//! NOT latch: the machine is stopped, not locked, and a restarted commander
-//! drives again — the same contract as rt_motor's own SAFE STOP).
-//!
-//! Lock-free: one `AtomicU32` per wheel, compare-and-swap on release, so a
-//! wheel another task has taken over meanwhile is never stopped on the dead
-//! task's account.
+//! A duty stays on the channel until something writes another. `rt_motor_task`
+//! rewrites both wheels only while its command channel is live; in SAFE STOP
+//! it writes once and leaves them, so a ring-3 write after that persists.
+//! A non-zero applied duty names the caller; zero clears the wheel. At exit,
+//! [`release`] takes the wheels that task still names and the exit hook stops
+//! them (duty 0, coast). The record is `SAFETY_ESTOP` /
+//! `ESTOP_ACTION_COMMANDER_LOST` and does not latch: a restarted commander
+//! drives again. Compare-and-swap on release, so a wheel another task has
+//! taken over is not stopped on the dead task's account.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -58,8 +46,7 @@ impl<const N: usize> Commanders<N> {
         }
         let mut mask = 0u32;
         for (i, w) in self.by_wheel.iter().enumerate().take(32) {
-            // A plain load first: on almost every exit no wheel names the
-            // task, and the exit then costs one load per wheel.
+            // A load first: almost every exit names no wheel.
             if w.load(Ordering::Relaxed) == tid
                 && w.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
             {
@@ -77,8 +64,7 @@ impl<const N: usize> Commanders<N> {
 
 static COMMANDERS: Commanders<{ azos_robot::MAX_MOTORS }> = Commanders::new();
 
-/// The current task's write to `wheel` left `applied`: note it. Called by the
-/// typed motor handlers after `motor_set_reporting`.
+/// The current task's write to `wheel` left `applied`: note it.
 #[inline]
 pub fn note_current(wheel: u32, applied: Option<u32>) {
     if azos_limits::MOTOR_COMMANDER_EXIT_STOP {
@@ -86,8 +72,7 @@ pub fn note_current(wheel: u32, applied: Option<u32>) {
     }
 }
 
-/// [`note_current`] for a caller that already has the TID (the speed and
-/// move handlers; the ktest that stands in for a ring-3 commander).
+/// [`note_current`] for a caller that already has the TID.
 #[inline]
 pub fn note(wheel: u32, tid: u32, applied: Option<u32>) {
     if azos_limits::MOTOR_COMMANDER_EXIT_STOP {
@@ -100,9 +85,7 @@ pub fn commander(wheel: u32) -> u32 {
     COMMANDERS.commander(wheel)
 }
 
-/// The last [`exit_stop`] that stopped something: `(tid << 32) | mask` of
-/// the wheels the motor layer reported at duty 0 after the stop. Read by the
-/// ktest; 0 before any.
+/// The last [`exit_stop`] that stopped something: `(tid << 32) | mask` of the wheels confirmed at duty 0.
 static LAST_EXIT_STOP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// `(tid, wheels confirmed at duty 0)` of the last [`exit_stop`] that took a
@@ -112,11 +95,8 @@ pub fn last_exit_stop() -> (u32, u32) {
     ((v >> 32) as u32, v as u32)
 }
 
-/// Task `tid` is exiting: stop (duty 0, coast) every wheel it still
-/// commands. Returns `(taken, stopped)`: the wheels it commanded, and those
-/// the motor layer confirmed at duty 0 (bit `i` = wheel `i`); the caller
-/// records the event. Nothing is taken with Kconfig
-/// `MOTOR_COMMANDER_EXIT_STOP` off.
+/// `tid` is exiting: coast every wheel it still commands. `(taken, stopped)`,
+/// bit `i` = wheel `i`. Nothing is taken with the exit-stop switch off.
 pub fn exit_stop(tid: u32) -> (u32, u32) {
     if !azos_limits::MOTOR_COMMANDER_EXIT_STOP {
         return (0, 0);

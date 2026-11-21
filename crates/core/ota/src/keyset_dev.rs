@@ -88,20 +88,30 @@ pub struct KeySetStatus {
     pub seq: u32,
     /// The chain is shorter than BOOTMETA remembers: no record is applied until it is restored.
     pub cut: bool,
+    /// The first eight bytes of the genesis value, big endian: what the first record must link to
+    /// (`keyset_record.py genesis` prints the same for the keys a signer names).
+    pub genesis8: u64,
 }
 
 fn status_of(set: &Set, applied: u32, stopped: Option<(usize, Refusal)>, cut: bool) -> KeySetStatus {
-    KeySetStatus { applied, stopped, floor: set.floor(), verifying: set.verifying(), seq: set.seq(), cut }
+    let g = *anchor().head();
+    let genesis8 = u64::from_be_bytes([g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7]]);
+    KeySetStatus { applied, stopped, floor: set.floor(), verifying: set.verifying(), seq: set.seq(), cut, genesis8 }
 }
 
 /// Both mirrors replayed against BOOTMETA's floors and the recovery slot's rule; `with` gets the replay and the rule.
+/// A refused BOOTMETA holds no floor this build can read: the chain alone says what it reaches, so the
+/// signed recovery image still verifies (and the chain cannot be judged cut until BOOTMETA is repaired).
 fn replay_both<T>(
     chain: &[[u8; CHAIN_MAX]; 2],
     lens: [usize; 2],
     each: impl FnMut(&Judged),
     with: impl FnOnce(trust::Mirrors<KEY_SET_N>, &trust::RecoveryRule<'_>) -> T,
 ) -> T {
-    let meta = crate::ota_read_boot_meta();
+    let meta = match crate::ota_read_boot_meta() {
+        m if m.refused => crate::BootMeta::default(),
+        m => m,
+    };
     let mut r_sig = [0u8; azos_crypto::sig::RSIG_FILE_MAX];
     let n = read_file(RECOVERY_SIG_PATH, &mut r_sig);
     let rule = trust::RecoveryRule::new(&r_sig[..n], meta.min_key_seq, crate::secure_boot::secure_boot_enforced_at_compile_time());
@@ -127,14 +137,25 @@ pub fn key_set_load(each: &mut dyn FnMut(&Judged)) -> KeySetStatus {
     };
     let lens = [read_file(CHAIN_PATHS[0], &mut chain[0]), read_file(CHAIN_PATHS[1], &mut chain[1])];
     let m = replay_both(&chain, lens, |o| each(o), |m, _| m);
-    *SET.lock() = InForce::Set(m.replay.set);
+    let held = trust::in_force_after_load(&m, crate::secure_boot::secure_boot_enforced_at_compile_time());
+    *SET.lock() = held;
     if m.cut {
         each(&Judged::plain(Outcome { op: 0, seq: m.replay.set.seq(), key8: 0, floor: m.replay.set.floor(), result: Err(Refusal::Cut) }));
     } else {
         let (epoch, seq) = trust::floors_to_hold(&m.replay.set);
         crate::slots::ota_raise_key_floors(epoch, m.replay.set.floor_of(Role::Module), seq);
     }
-    status_of(&m.replay.set, m.replay.applied, m.replay.stopped, m.cut)
+    status_of(&held.keys(anchor), m.replay.applied, m.replay.stopped, m.cut)
+}
+
+/// The floors the chain on the volume reaches by itself, `(epoch, module epoch, seq)`: what a repair
+/// of a refused BOOTMETA keeps. `None` when the chain is claimed.
+#[must_use]
+pub fn chain_floors() -> Option<(u32, u32, u32)> {
+    let mut chain = CHAIN.try_acquire()?;
+    let lens = [read_file(CHAIN_PATHS[0], &mut chain[0]), read_file(CHAIN_PATHS[1], &mut chain[1])];
+    let m = replay_both(&chain, lens, |_| {}, |m, _| m);
+    Some((m.replay.set.floor(), m.replay.set.floor_of(Role::Module), m.replay.set.seq()))
 }
 
 /// The set in force, as [`key_set_load`] reports it.
@@ -156,6 +177,11 @@ pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Judged)) -> Outcome {
         return o;
     };
     let held = *SET.lock();
+    if crate::ota_read_boot_meta().refused {
+        let o = refuse(Refusal::Cut, &held.keys(anchor));
+        each(&Judged::plain(o));
+        return o;
+    }
     let lens = [read_file(CHAIN_PATHS[0], &mut chain[0]), read_file(CHAIN_PATHS[1], &mut chain[1])];
     let (m, set, mut o, unchecked) = replay_both(&chain, lens, |_| {}, |m, rule| {
         let mut set = m.replay.set;

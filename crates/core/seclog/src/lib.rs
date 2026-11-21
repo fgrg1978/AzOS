@@ -1,78 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The sealed security log (Kconfig `SEC_LOG`): the format of its records,
-//! the hash chain over them, the seals, the text line `logd` writes and the
-//! verifier a forensic tool runs over an exported log.
+//! The sealed security log (Kconfig `SEC_LOG`): record format, hash chain,
+//! seals, the line `logd` writes, and the verifier over an exported log.
 //!
-//! # Where the records are
+//! Per boot, `head_0 = SHA-256("azos/seclog/v1" || boot_anchor || nonce)` and
+//! `head_i = SHA-256(0x01 || head_{i-1} || canon_i)` over the [canonical
+//! bytes](canon). Seal `k` commits `data_k = SHA-256(0x02 || boot_anchor ||
+//! nonce || k || counter_k || through_k || sink_lost_k || sink_start_k ||
+//! sink_digest_k || head)`; `anchor_k = SHA-256(anchor_{k-1} || data_k)`
+//! (TPM 2.0 `NV_Extend` of a SHA-256 index). A seal carries `anchor_{k-1}`,
+//! the boot anchor and the nonce, so it checks, and links its boot, without
+//! earlier records.
 //!
-//! There is one record substrate (`azos_records`): the security records are
-//! the records of its security ring, behind the same envelope as the kernel
-//! log's and the decisions', and `logd`, the substrate's one sink, writes them
-//! to its files as `@security` lines. A record is one of these kinds:
-//!
-//! * [`kind::EVENT`]: a decision record of a security class ([`Class`]),
-//!   copied by `azos_decision` when it is written, with the subject's
-//!   lineage: the task that created it and its Domain ([`Event`]).
-//! * [`kind::IMAGE`]: an image's full digest, its package and what admitted
-//!   it, once per digest a boot, before the first event that names its
-//!   prefix ([`Image`]).
-//! * [`kind::ANCHOR`]: the boot's identity and its link to what came before
-//!   it: the value and counter the seal backend held when the boot started,
-//!   a random nonce, and why the boot seals without hardware if it does
-//!   ([`Anchor`]).
-//! * [`kind::SEAL`]: the head of the chain through a sequence number, the
-//!   backend's value before and after it was committed there, and the boot it
-//!   belongs to ([`Seal`]).
-//! * [`kind::LOSS`]: records the sealer never saw (the ring lapped it, or a
-//!   producer never finished one), by class ([`Loss`]).
-//! * [`kind::SINK_LOSS`]: records the sealer folded and the sink, `logd`, lost
-//!   (it says which, and the kernel counts their classes) ([`Loss`]).
-//! * [`kind::HELD`]: records the producers' rate cap held back, by class
-//!   ([`Held`]).
-//!
-//! # The chain
-//!
-//! Per boot, in sequence order: `head_0 = SHA-256("azos/seclog/v1" ||
-//! boot_anchor || nonce)`, `head_i = SHA-256(0x01 || head_{i-1} || canon_i)`,
-//! `canon` the record's [canonical bytes](canon) (every envelope field but the
-//! source, and the payload). Seal `k` commits `data_k = SHA-256(0x02 ||
-//! boot_anchor || nonce || k || counter_k || through_k || sink_lost_k ||
-//! sink_start_k || sink_digest_k || head)` to the
-//! backend, whose value becomes `anchor_k = SHA-256(anchor_{k-1} || data_k)`:
-//! the rule of a TPM 2.0 `NV_Extend` into a SHA-256 index, which the TPM
-//! computes itself. Every seal carries `anchor_{k-1}`, the boot anchor and the
-//! nonce, so a seal is checked, and its boot linked to the previous one,
-//! without the records before it.
-//!
-//! # Versions
-//!
-//! The format is [`VERSION_OF`] (`major.minor`, `azos_rings::version`). The
-//! chain, the canonical bytes and the tag carry the major only, so a later
-//! minor leaves every head and seal as it was; a line's tag is `v<major>` or
-//! `v<major>.<minor>`. A reader of a later minor decodes what it knows: an
-//! event of a class it does not know is [`EventClass::Other`], and the event
-//! says whether it is high value ([`EVENT_HIGH_VALUE`]); a record of a kind
-//! it does not know is folded into the chain and named, never read; the
-//! bytes past a payload's known length are folded and skipped. The by-class
-//! counts have [`CLASSES`] slots whatever the minor, so a class a later minor
-//! adds changes no record's length. A record of another major, earlier or
-//! later, is refused by name ([`FormatError`]). An anchor
-//! or a seal is a trust claim: one with a flag, a backend or a reason this
-//! reader does not know is refused, and so is a record of a kind it does not
-//! know with [`kind::CRITICAL`] set ([`refused`]).
-//!
-//! What a seal proves depends on where the anchor lives, and every record
-//! says which ([`Backend`], [`FLAG_HARDWARE`], [`FLAG_UNDELETABLE`]). On a TPM
-//! the counter (`counter_k`, a `TPM_NT_COUNTER` index the kernel increments
-//! once per seal and no one can lower) makes a removed seal or boot visible
-//! against the live counter. The anchor index the OS defines itself in the
-//! owner hierarchy can be undefined and replayed by anyone who can send owner
-//! commands: against that actor the TPM proves no seal was removed, not that
-//! no record was rewritten. An index created in the platform hierarchy that
-//! can never be deleted ([`FLAG_UNDELETABLE`]) proves both. The forward-only
-//! backend keeps the anchor in kernel memory and prints each seal on the
-//! console for a receiver off the device; the local seal is advisory.
+//! The chain carries the major only. An owner-hierarchy anchor can be
+//! replayed, so it does not prove that no record was rewritten;
+//! [`FLAG_UNDELETABLE`] does. Forward-only seals are advisory.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -90,18 +32,15 @@ pub mod verify;
 pub use azos_rings::region::record::Envelope;
 pub use azos_rings::version::{FormatError, Version};
 
-/// The version of the format.
+/// Format version (`major.minor`).
 pub const VERSION_OF: Version = Version::new(VERSION as u16, 0);
-/// Its major: the first byte of every record's canonical bytes and the
-/// number of its line's tag.
+/// Its major: the first byte of every canonical record, and of its line's tag.
 pub const VERSION: u8 = 1;
 /// The surface a [`FormatError`] of the log names.
 pub const SURFACE: &str = "seclog";
 /// Payload bytes a security ring slot holds: the largest kind's, a seal's.
 pub const PAYLOAD: usize = 208;
-/// Class numbers a by-class count covers (index = the class's number):
-/// every class of this major, those a later minor adds too. Fixed, so a new
-/// class moves no [`Loss`] or [`Held`] byte.
+/// Slots in a by-class count (index = the class number). Fixed, so a new class moves no [`Loss`] or [`Held`] byte.
 pub const CLASSES: usize = 32;
 /// SHA-256 digest bytes.
 pub const HASH: usize = 32;
@@ -111,7 +50,7 @@ pub type Hash = [u8; HASH];
 pub const CANON_MAX: usize = CANON_HDR + PAYLOAD;
 const CANON_HDR: usize = 1 + 8 + 8 + 1 + 2 + 1 + 1 + 2;
 
-/// The record kinds: the envelope's `kind`.
+/// Record kinds: the envelope's `kind`.
 pub mod kind {
     pub const EVENT: u16 = 1;
     pub const ANCHOR: u16 = 2;
@@ -120,23 +59,19 @@ pub mod kind {
     pub const HELD: u16 = 5;
     pub const SINK_LOSS: u16 = 6;
     pub const IMAGE: u16 = 7;
-    /// Kinds 8 to 15 are reserved for later minors; one that carries trust is
-    /// written with [`CRITICAL`].
+    /// Kinds 8 to 15, for later minors; a trust-carrying one is written with [`CRITICAL`].
     pub const RESERVED_FIRST: u16 = 8;
     pub const RESERVED_LAST: u16 = 15;
-    /// Set in a kind a later minor adds whose record carries trust (as a
-    /// seal does): a reader that does not know the kind refuses it rather
-    /// than skip it. Clear: the reader may fold it unread.
+    /// Set on a later minor's kind that carries trust: a reader that does not know it refuses it. Clear: fold it unread.
     pub const CRITICAL: u16 = 0x8000;
 
-    /// One of the kinds this reader reads.
+    /// A kind this reader decodes.
     pub const fn known(k: u16) -> bool {
         matches!(k, EVENT | ANCHOR | SEAL | LOSS | HELD | SINK_LOSS | IMAGE)
     }
 }
 
-/// What a security event is about. Numbers 3 (screen capture) and 8 (a
-/// debugger's attach) are reserved for classes that have no producer yet.
+/// What a security event is about. Numbers 3 (screen capture) and 8 (a debugger attach) have no producer yet.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Class {
@@ -148,22 +83,17 @@ pub enum Class {
     Update = 7,
     Login = 9,
     Usb = 10,
-    /// The decision layer held records of a security rule back (its rate
-    /// limit), and says how many: the drop is in the chain.
+    /// The decision layer's rate limit held security records back; the drop is in the chain.
     Limited = 11,
-    /// A defence the build asked for is not there on this board (a CPU
-    /// guard, an undeletable TPM index for the OTA floor).
+    /// A defence the build asked for is absent on this board (a CPU guard, an undeletable TPM index).
     Hardening = 12,
-    /// A safety refusal: an e-stop clear refused, a device held in or driven
-    /// to its safe state, a missed effect deadline, a safety-line operation.
+    /// A safety refusal: e-stop, safe state, a missed effect deadline, or a safety-line operation.
     Safety = 13,
 }
 
 const _: () = assert!((Class::Safety as usize) < CLASSES);
 
-/// Class numbers reserved for classes no producer emits yet. A reader decodes
-/// an event of one as [`EventClass::Other`]; the number is the name's, so two
-/// blocks cannot take the same one.
+/// Class numbers no producer emits yet. A reader decodes one as [`EventClass::Other`]; the number is the name's.
 pub mod reserved_class {
     pub const PROCESS: u8 = 14;
     pub const FILE: u8 = 15;
@@ -220,15 +150,13 @@ impl Class {
         }
     }
 
-    /// A class whose loss hides what spyware does (every class but the
-    /// capability denials and the bucket's reports of them).
+    /// A loss of this class hides what spyware does (every class but capability denials and their reports).
     pub const fn high_value(self) -> bool {
         !matches!(self, Class::CapDenial | Class::Limited)
     }
 }
 
-/// An event's class as a reader takes it: one it knows, or the number of
-/// one a later minor added, kept and given no meaning.
+/// An event's class: one this reader knows, or a later minor's number, kept and given no meaning.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EventClass {
     Known(Class),
@@ -264,8 +192,7 @@ impl EventClass {
         }
     }
 
-    /// As [`Class::high_value`]; a class this reader does not know is
-    /// taken as one (an event says for itself: [`Event::high_value`]).
+    /// As [`Class::high_value`]; an unknown class counts as one (see [`Event::high_value`]).
     pub const fn high_value(self) -> bool {
         match self {
             EventClass::Known(c) => c.high_value(),
@@ -290,8 +217,7 @@ pub enum Reason {
     Configured = 1,
     /// No TPM answered at boot.
     NoTpm = 2,
-    /// The anchor's or the counter's index exists with other attributes, size
-    /// or policy, or another password: someone else defined it.
+    /// The anchor or counter index exists with other attributes, size, policy, or password.
     IndexUnusable = 3,
     /// The indexes could not be defined or read.
     ReadFailed = 4,
@@ -324,14 +250,11 @@ impl Reason {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Backend {
-    /// Kernel memory, each seal printed on the console: advisory on the
-    /// device, binding only for a receiver that kept the console.
+    /// Kernel memory; each seal is printed. Advisory on the device, binding for whoever kept the console.
     Forward = 1,
     /// A TPM 2.0 NV index of type extend.
     TpmNv = 2,
-    /// A monitor outside the kernel's reach (a hypervisor, a secure element)
-    /// holds the anchor. Named so a verifier of this major does not refuse
-    /// it; no build emits it yet.
+    /// A monitor outside the kernel (a hypervisor, a secure element). Named so this major does not refuse it; no build emits it yet.
     Monitor = 3,
 }
 
@@ -354,28 +277,20 @@ impl Backend {
     }
 }
 
-/// An anchor's or a seal's flag: the value is held by the hardware (read
-/// from it, or the extend was accepted). Clear: advisory.
+/// The value is held by the hardware (read from it, or the extend was accepted). Clear: advisory.
 pub const FLAG_HARDWARE: u8 = 1;
-/// A seal's flag: the index, read back after the extend, did not hold the
-/// value the extend gives: someone else extended it. The seal's anchor is the
-/// value read back.
+/// Read-back was not the extend's value: someone else extended the index. The seal's anchor is that read-back.
 pub const FLAG_DIVERGED: u8 = 2;
-/// An anchor's or a seal's flag: the anchor's index was created in the
-/// platform hierarchy and can never be deleted (`TPMA_NV_PLATFORMCREATE`,
-/// `TPMA_NV_POLICY_DELETE`, a policy nothing satisfies).
+/// The anchor index is platform-created and can never be deleted (`TPMA_NV_PLATFORMCREATE`, `TPMA_NV_POLICY_DELETE`).
 pub const FLAG_UNDELETABLE: u8 = 4;
-/// The flags this reader knows. Every flag of an anchor or a seal says how
-/// far its value is held, so one it does not know refuses the record.
+/// The flags this reader knows. An unknown flag on an anchor or a seal refuses the record.
 pub const FLAGS_KNOWN: u8 = FLAG_HARDWARE | FLAG_DIVERGED | FLAG_UNDELETABLE;
 
 const fn flags_known(f: u8) -> bool {
     cfg!(feature = "canary-trust-claim-skipped") || f & !FLAGS_KNOWN == 0
 }
 
-/// Does the record carry a trust claim this reader does not know: a kind it
-/// does not know with [`kind::CRITICAL`] set, or an anchor or a seal with a
-/// flag, a backend or a reason it does not know? A verifier refuses it.
+/// A trust claim this reader does not know: [`kind::CRITICAL`] on an unknown kind, or an anchor or seal with an unknown flag, backend, or reason.
 pub fn refused(kind: u16, payload: &[u8]) -> bool {
     let claim = |at: usize| payload.get(at).is_some_and(|&f| !flags_known(f));
     match kind {
@@ -407,7 +322,6 @@ fn hash_at(p: &[u8], at: usize) -> Hash {
     h
 }
 
-/// The slots a count is written and read in: all of them.
 const SLOTS: usize = if cfg!(feature = "canary-classes-known-only") { Class::Safety as usize + 1 } else { CLASSES };
 
 fn put_classes(p: &mut [u8], at: usize, c: &[u32; CLASSES]) {
@@ -424,13 +338,10 @@ fn classes_at(p: &[u8], at: usize) -> [u32; CLASSES] {
     c
 }
 
-/// An event's flag: its class is one whose loss hides what spyware does
-/// ([`Class::high_value`]), so a reader that does not know the class still
-/// knows that.
+/// The event's class is one whose loss hides what spyware does, so a reader that does not know the class still knows.
 pub const EVENT_HIGH_VALUE: u8 = 1;
 
-/// A security event: the decision record it copies, and the lineage of its
-/// subject when the subject is a task.
+/// A security event: the decision it copies, and its subject's lineage when that subject is a task.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Event {
     /// The decision record's id (0: it was stored nowhere else).
@@ -444,11 +355,9 @@ pub struct Event {
     pub n: [u64; 3],
     pub image_hash_prefix: u64,
     pub topology_row_id: u32,
-    /// The task that created the subject, when the record was written (0:
-    /// the kernel started it, or the subject is not a task).
+    /// The task that created the subject (0: the kernel started it, or the subject is not a task).
     pub parent: u32,
-    /// The subject's Domain key, index and generation: what names the Domain
-    /// after the task has gone (0: none, or the subject is not a task).
+    /// The subject's Domain key, index and generation (0: none, or the subject is not a task).
     pub domain: u32,
 }
 
@@ -461,8 +370,7 @@ impl Event {
         Event { id, subject, rule, verdict, class: class.into(), flags, n, image_hash_prefix: 0, topology_row_id: 0, parent: 0, domain: 0 }
     }
 
-    /// Is this a record whose loss hides what spyware does? A class this
-    /// reader knows says so itself; one it does not, the event's flag.
+    /// Whether a loss of this record hides what spyware does. A known class says so; an unknown one uses the flag.
     pub const fn high_value(&self) -> bool {
         match self.class {
             EventClass::Known(c) => c.high_value(),
@@ -485,8 +393,7 @@ impl Event {
         p
     }
 
-    /// The event the first [`Self::LEN`] bytes hold (the rest is a later
-    /// minor's). `None`: too short.
+    /// The event in the first [`Self::LEN`] bytes (the rest is a later minor's). `None`: too short.
     pub fn decode(p: &[u8]) -> Option<Event> {
         if p.len() < Self::LEN {
             return None;
@@ -511,11 +418,8 @@ impl Event {
     }
 }
 
-/// An image the kernel admitted an exec of: its full digest, the package
-/// that carries it (zero for an image the build shipped), what admitted it
-/// (the exec record's basis) and its topology row (1-based, 0 for none).
-/// An event names the image by the digest's first 8 bytes; this record,
-/// once a digest a boot, before that event, gives the rest.
+/// An image the kernel admitted: full digest, package (zero if the build shipped it), basis, and topology row (1-based, 0 for none).
+/// Once per digest a boot, before any event names its prefix.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Image {
     pub digest: Hash,
@@ -553,13 +457,11 @@ impl Image {
     }
 }
 
-/// A boot's identity and link: the backend's value and counter when the boot
-/// started, and the nonce its chain begins from.
+/// A boot's identity and link: the backend's value and counter at boot, and the nonce the chain starts from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Anchor {
     pub backend: Backend,
-    /// [`FLAG_HARDWARE`] (the value and counter were read from the hardware),
-    /// [`FLAG_UNDELETABLE`].
+    /// [`FLAG_HARDWARE`] (the value and counter were read from the hardware), [`FLAG_UNDELETABLE`].
     pub flags: u8,
     pub reason: Reason,
     pub nonce: u64,
@@ -584,8 +486,7 @@ impl Anchor {
         p
     }
 
-    /// `None`: too short, or a trust claim this reader does not know
-    /// ([`refused`]).
+    /// `None`: too short, or a trust claim this reader does not know ([`refused`]).
     pub fn decode(p: &[u8]) -> Option<Anchor> {
         if p.len() < Self::LEN || !flags_known(p[1]) {
             return None;
@@ -601,14 +502,11 @@ impl Anchor {
     }
 }
 
-/// A seal: the chain's head over every record before `through`, committed to
-/// the backend as the `count`th seal of the boot whose anchor and nonce it
-/// names, and the backend's value before and after.
+/// The chain's head over every record before `through`, committed as the `count`th seal of the boot it names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Seal {
     pub backend: Backend,
-    /// [`FLAG_HARDWARE`] (the backend took the commit), [`FLAG_DIVERGED`],
-    /// [`FLAG_UNDELETABLE`].
+    /// [`FLAG_HARDWARE`] (the backend took the commit), [`FLAG_DIVERGED`], [`FLAG_UNDELETABLE`].
     pub flags: u8,
     /// Seals of this boot, this one included.
     pub count: u32,
@@ -618,22 +516,16 @@ pub struct Seal {
     pub counter: u64,
     pub nonce: u64,
     pub head: Hash,
-    /// The backend's value after the commit (with [`FLAG_DIVERGED`], the value
-    /// read back).
+    /// The backend's value after the commit (the read-back, when [`FLAG_DIVERGED`]).
     pub anchor: Hash,
-    /// The backend's value before it: the previous seal's anchor, or the boot
-    /// anchor.
+    /// The backend's value before it: the previous seal's anchor, or the boot anchor.
     pub prev: Hash,
     pub boot_anchor: Hash,
-    /// Records the kernel has declared the sink lost this boot, through
-    /// `through`: what the `sink-loss` records the seal covers must add up to.
+    /// Sink records the kernel has declared lost this boot, through `through`: the seal's sink-loss records must add up to it.
     pub sink_lost: u64,
-    /// Where the sink started reading this boot (the end of its first claim
-    /// from 0; 0 if it started at the boot's first record): the records
-    /// before it are gone honestly.
+    /// Where the sink started this boot (end of its first claim from 0; 0 if it started at the first record). Records before it are gone honestly.
     pub sink_start: u64,
-    /// The running digest of those declarations (`chain::declaration`):
-    /// each one's range and classes, so one cannot be edited unseen.
+    /// Running digest of those declarations (`chain::declaration`): each range and its classes, so one cannot be edited unseen.
     pub sink_digest: Hash,
 }
 
@@ -661,8 +553,7 @@ impl Seal {
         p
     }
 
-    /// `None`: too short, or a trust claim this reader does not know
-    /// ([`refused`]).
+    /// `None`: too short, or a trust claim this reader does not know ([`refused`]).
     pub fn decode(p: &[u8]) -> Option<Seal> {
         if p.len() < Self::LEN || !flags_known(p[1]) {
             return None;
@@ -685,12 +576,8 @@ impl Seal {
     }
 }
 
-/// `count` records from `first` that did not reach where they were going:
-/// the sealer never folded them ([`kind::LOSS`]), or the sink never wrote
-/// them ([`kind::SINK_LOSS`]); `by_class` counts them by class where the
-/// kernel knows it (index 0: class unknown). `sink_alive`, of a sink loss:
-/// the sink's heartbeat had moved within the kernel's stall window when it
-/// declared the loss, so the loss rests on the sink's claim alone.
+/// `count` records from `first` the sealer never folded ([`kind::LOSS`]) or the sink never wrote ([`kind::SINK_LOSS`]).
+/// `by_class` counts them where the class is known (0: unknown). `sink_alive`: the heartbeat had moved inside the stall window, so the loss rests on the sink's claim.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Loss {
     pub first: u64,
@@ -721,9 +608,7 @@ impl Loss {
     }
 }
 
-/// Records the producers' rate cap held back since the last such record, by
-/// class (Kconfig `SEC_LOG_PER_S`), and the subjects (tasks) it held back
-/// most since boot, with their counts.
+/// Records the rate cap held back since the last such record (Kconfig `SEC_LOG_PER_S`), by class, and the subjects held most since boot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Held {
     pub by_class: [u32; CLASSES],
@@ -762,9 +647,7 @@ const _: () = assert!(
         && Held::LEN <= PAYLOAD
 );
 
-/// The canonical bytes of a record into `out`; their length. A payload
-/// longer than [`PAYLOAD`] is cut there, as the ring cuts it. The version
-/// byte is the major: a later minor's records fold as this one's do.
+/// Canonical bytes of a record into `out`, and their length. A payload longer than [`PAYLOAD`] is cut, as the ring cuts it; the version byte is the major.
 pub fn canon(env: &Envelope, payload: &[u8], out: &mut [u8; CANON_MAX]) -> usize {
     let len = (env.len as usize).min(PAYLOAD).min(payload.len());
     out[0] = VERSION;

@@ -8,6 +8,9 @@
 //! takes that table as its own and enters ring 3 through the ordinary first
 //! entry (`sret_to_user`). The code checks, in ring 3:
 //!
+//! Every call goes through its vDSO entry (the code page is mapped too), so
+//! the test runs with Kconfig SYSCALL_VDSO_ONLY on as well as off.
+//!
 //!   1. `SYS_GETPID` returns (the `syscall` entry and the `sysretq` return,
 //!      or `iretq` with Kconfig `X86_SYSRET=n`), and XMM0 survives it;
 //!   2. the process registers a foreign entry (a fork is the foreign-ABI
@@ -48,7 +51,10 @@ core::arch::global_asm!(
     "    movabsq ${mark}, %rax",
     "    movq %rax, %xmm0",
     "    movl ${getpid}, %eax",
-    "    syscall",
+    "    leaq 8f(%rip), %r12",
+    "    movabsq ${getpid_e}, %r11",
+    "    jmp *%r11",
+    "8:",
     "    movq %rax, 0(%r15)",
     "    movq %xmm0, %rbx",
     "    movabsq ${mark}, %rcx",
@@ -58,47 +64,71 @@ core::arch::global_asm!(
     "    movl ${foreign_entry}, %eax",
     "    movl ${entry}, %edi",
     "    xorl %esi, %esi",
-    "    syscall",
+    "    leaq 8f(%rip), %r12",
+    "    movabsq ${foreign_entry_e}, %r11",
+    "    jmp *%r11",
+    "8:",
     "    testq %rax, %rax",
     "    jnz 9f",
     "    movl ${foreign_fork}, %eax",
-    "    syscall",
+    "    leaq 8f(%rip), %r12",
+    "    movabsq ${foreign_fork_e}, %r11",
+    "    jmp *%r11",
+    "8:",
     "    testq %rax, %rax",
     "    js 9f",
     "    jz 5f",
-    "    movq %rax, %r12",
+    "    movq %rax, %r14",
     "    movq %rax, 16(%r15)",
-    "1:  movq %r12, %rdx",
+    "1:  movq %r14, %rdx",
     "    movq %rsp, %r10",
     "    movl ${self_}, %edi",
     "    movl ${wait_op}, %esi",
     "    movl ${invoke}, %eax",
-    "    syscall",
-    "    cmpq %r12, %rax",
+    "    leaq 8f(%rip), %r12",
+    "    movabsq ${invoke_e}, %r11",
+    "    jmp *%r11",
+    "8:",
+    "    cmpq %r14, %rax",
     "    je 2f",
     "    movl ${yield_}, %eax",
-    "    syscall",
+    "    leaq 8f(%rip), %r12",
+    "    movabsq ${yield__e}, %r11",
+    "    jmp *%r11",
+    "8:",
     "    jmp 1b",
     "2:  movslq (%rsp), %rax",
     "    movq %rax, 24(%r15)",
     "    movq ${done}, 32(%r15)",
     "    xorl %edi, %edi",
     "    movl ${exit}, %eax",
-    "    syscall",
+    "    leaq 8f(%rip), %r12",
+    "    movabsq ${exit_e}, %r11",
+    "    jmp *%r11",
+    "8:",
     "5:  movq %xmm0, %rbx",
     "    movabsq ${mark}, %rcx",
     "    cmpq %rcx, %rbx",
     "    jne 6f",
     "    movl $42, %edi",
     "    movl ${exit}, %eax",
-    "    syscall",
+    "    leaq 8f(%rip), %r12",
+    "    movabsq ${exit_e}, %r11",
+    "    jmp *%r11",
+    "8:",
     "6:  movl $43, %edi",
     "    movl ${exit}, %eax",
-    "    syscall",
+    "    leaq 8f(%rip), %r12",
+    "    movabsq ${exit_e}, %r11",
+    "    jmp *%r11",
+    "8:",
     "9:  movq ${bad}, 32(%r15)",
     "    movl $1, %edi",
     "    movl ${exit}, %eax",
-    "    syscall",
+    "    leaq 8f(%rip), %r12",
+    "    movabsq ${exit_e}, %r11",
+    "    jmp *%r11",
+    "8:",
     "x86_ring3_code_end:",
     ".popsection",
     result = const RESULT_VA,
@@ -114,6 +144,12 @@ core::arch::global_asm!(
     wait_op = const azos_abi::invoke::INVOKE_REGS as u32 | azos_abi::invoke::DOMAIN_WAIT as u32,
     yield_ = const azos_abi::syscall_nr::SYS_YIELD,
     exit = const azos_abi::syscall_nr::SYS_EXIT,
+    exit_e = const azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_EXIT),
+    foreign_entry_e = const azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_FOREIGN_ENTRY),
+    foreign_fork_e = const azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_FOREIGN_FORK),
+    getpid_e = const azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_GETPID),
+    invoke_e = const azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_INVOKE),
+    yield__e = const azos_abi::vdso::syscall_entry(azos_abi::syscall_nr::SYS_YIELD),
     options(att_syntax),
 );
 
@@ -158,7 +194,10 @@ fn setup() -> Result<(), &'static str> {
     unsafe { core::ptr::copy_nonoverlapping(start as *const u8, addr::phys_to_virt(code) as *mut u8, len) };
     let root = vmm::create_pagetable().map_err(|_| "no page table")?;
     let ps = azos_arch::PAGE_SIZE;
-    if vmm::map(root, CODE_VA, code, PagePerms::USER_RX).is_err()
+    let vdso_code = azos_mm::vdso::code_page_phys();
+    if vdso_code == 0
+        || vmm::map(root, azos_mm::vdso::VDSO_CODE_VA, vdso_code, PagePerms::USER_RX).is_err()
+        || vmm::map(root, CODE_VA, code, PagePerms::USER_RX).is_err()
         || vmm::map(root, STACK_TOP - ps, stack, PagePerms::USER_RW).is_err()
         || vmm::map(root, RESULT_VA, res, PagePerms::USER_RW).is_err()
     {

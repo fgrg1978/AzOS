@@ -22,6 +22,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
 [features]
 # Host canary (tests/host/topology-tests): `receives_dir` never reaches the row.
 receives-dir-skipped-canary = ["azos_topology/receives-dir-skipped-canary"]
+# Host canary: every row with scratch shares /tmp (`scratch_is_private_per_row`).
+shared-scratch-canary = ["azos_topology/shared-scratch-canary"]
+# Host canary: the rows that read /fat hold the root directory (`narrowed_rows_hold_their_dir`).
+narrowed-root-canary = ["azos_topology/narrowed-root-canary"]
 # Host canaries (`boot_admission_tests`): a refused IRQ thread never refuses the boot beside
 # real-time rows; its fallback outside them leaves no record.
 irq-inline-runs-rt-canary = ["azos_topology/irq-inline-runs-rt-canary"]
@@ -30,6 +34,7 @@ irq-book-skipped-canary = ["azos_topology/irq-book-skipped-canary"]
 # Declared for the pulled file_cap.rs (`trees_covering_for_write`); its canary runs in syscall-tests.
 reserved-subtree-canary = []
 minted-pkg-write-canary = []
+scratch-reach-canary = []
 minted-tree-never-freed-canary = []
 minted-exit-kept-canary = []
 stale-mask-canary = []

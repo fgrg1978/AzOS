@@ -64,7 +64,7 @@ impl Line {
 /// Read a whole (small) file into `buf`. `None` when it cannot be opened or
 /// read; otherwise the bytes read, up to `buf.len()`.
 pub fn read_file(path: &[u8], buf: &mut [u8]) -> Option<usize> {
-    let file = sys::fs::open_root(path, sys::OpenFlags::READ).ok()?;
+    let file = sys::fs::open_own(sys::name_beneath(crate::volume::OWN, path)?, sys::OpenFlags::READ).ok()?;
     let mut n = 0usize;
     while n < buf.len() {
         let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut buf[n..]) else { break };

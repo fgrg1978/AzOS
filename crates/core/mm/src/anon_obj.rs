@@ -1,45 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The unnamed anonymous object behind a private `mmap`: its pages' slots
-//! ([`crate::slot`]), owned by one address space and reached only through its
-//! mappings (`crate::mapping`), with no capability and no table slot.
+//! Anonymous object behind a private `mmap`: its slots, owned by one address
+//! space and reached only through that space's mappings.
 //!
-//! **Pages are numbered by address.** The page of an object a mapping maps at
-//! `va` is `va >> PAGE_SHIFT`, as Linux numbers an anonymous VMA's pages: the
-//! object has one mapper, so the number is unique, and a new mapping next to
-//! one of the object's, below it or above it, continues the object's pages
-//! and folds into that record. A page no mapping covers has an `Empty` slot.
+//! The page mapped at `va` is `va >> PAGE_SHIFT`. One mapper, so a neighbour
+//! continues the same pages; a page no mapping covers is `Empty`.
 //!
-//! **Slots.** [`SLOTS_INLINE`] pages from the first one the object was made
-//! for (Kconfig `MM_SLOTS_INLINE`) have their words inside the object. The
-//! others sit in 4 KiB chunks of [`PER_CHUNK`] words: the first [`NEAR`]
-//! chunks from the object's first one through pointers in the object, the rest
-//! of a window of [`PER_CHUNK`] chunks around it (half below, half above)
-//! through one directory page. Chunks and the directory are allocated on the
-//! first touch of a page they hold and charged to the space's Domain within
-//! its limit ([`crate::vmm::TableCharge::Take`]: kernel memory the
-//! reservation did not count, so a touch past the limit is refused for it);
-//! an absent chunk is a run of `Empty` slots. A `munmap` that leaves no
-//! mapping of the object over a chunk's pages frees the chunk. A mapping that would
-//! leave the window ([`AnonObj::holds`]) gets an object of its own.
+//! [`SLOTS_INLINE`] words live in the object. The rest sit in chunk pages:
+//! the first [`NEAR`] chunks through pointers here, a window of [`PER_CHUNK`]
+//! chunks around that through one directory. Chunks are charged with
+//! [`TableCharge::Take`] (not part of the reservation), so a touch past the
+//! Domain limit is refused. A mapping outside [`AnonObj::holds`] gets its own
+//! object. An absent chunk is a run of `Empty` slots.
 //!
-//! **Locking.** The object has one mapper, its space, so the space's lock is
-//! its lock: every slot word is written under it, which is also what keeps the
-//! object alive (a mapping names it under that lock, and the object goes only
-//! when no mapping does). The two exceptions: `munmap`'s empty of the slots
-//! of a range no mapping names any more, which nothing else reaches, and a
-//! fork's clone writing the slots of the child's object, whose space no task
-//! runs on yet (under the group's layout lock). Chunks are allocated before the
-//! lock is taken and installed under it ([`Spare`]).
+//! The space's lock is the object's lock, and is what keeps it alive. Two
+//! exceptions write without it: `munmap` emptying slots no mapping names, and
+//! a fork writing the child's object before any task runs on it. Chunks are
+//! allocated before the lock and installed under it ([`Spare`]).
 //!
-//! **Frames.** A `Frame` slot and the page-table leaf of its page name the same
-//! frame: the leaf is written when the slot becomes `Frame` and cleared when
-//! it stops being one, and a copy-on-write break moves both. A fork's clone
-//! (`pager::fork_clone`) gives the child's object the same `Frame` word and
-//! leaf, read-only on both sides, with one more reference on the frame. The leaf sweep of
-//! `munmap` and of the space's end frees the frame (`vmm::unmap_user_range_and_free`,
-//! `vmm::destroy_user_pagetable`); the object never frees one, so a
-//! frame is freed once.
+//! A `Frame` slot and its leaf name the same frame. The object never frees a
+//! frame; `munmap` and address-space teardown do, so a frame is freed once.
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 

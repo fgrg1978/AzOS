@@ -45,14 +45,14 @@ static SERIAL: Mutex<()> = Mutex::new(());
 /// [`with_futex_pi_off_no_name_gives_a_thread`] has anything to check.
 const ON: bool = ENABLED;
 
-fn setup() -> std::sync::MutexGuard<'static, ()> {
+fn setup() -> (azos_sync_tests::watchdog::Armed, std::sync::MutexGuard<'static, ()>) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     ONCE.call_once(|| register_sched(&S));
     for t in 1..10 {
         task_reset(t);
     }
-    g
+    (azos_sync_tests::watchdog::arm(), g)
 }
 
 #[derive(Clone, Copy)]

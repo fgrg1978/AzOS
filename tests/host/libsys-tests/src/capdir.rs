@@ -7,7 +7,7 @@
 //! `lib.rs` cannot be pulled into a host test (it is `ecall`), so the rows
 //! that concern the wrappers read its source: what is checked is what ships.
 
-use super::libsys::below_root;
+use super::libsys::{below_root, name_beneath};
 
 const LIB: &str = include_str!("../../../../crates/core/libsys/src/lib.rs");
 const FS: &str = include_str!("../../../../crates/core/libsys/src/fs.rs");
@@ -33,6 +33,17 @@ fn below_root_takes_off_the_leading_slashes_only() {
     assert_eq!(below_root(b"/"), b"");
     assert_eq!(below_root(b""), b"");
     assert_eq!(below_root(b"/../etc"), b"../etc", "the kernel refuses the climb, not this");
+}
+
+/// **A path beneath a directory becomes its name there; any other is none.**
+#[test]
+fn name_beneath_strips_the_directory() {
+    assert_eq!(name_beneath(b"/fat/VM", b"/fat/VM/DISK.IMG\0"), Some(&b"DISK.IMG\0"[..]));
+    assert_eq!(name_beneath(b"/fat/", b"/fat//x\0"), Some(&b"x\0"[..]));
+    assert_eq!(name_beneath(b"/fat", b"/fat\0"), Some(&b".\0"[..]), "the directory itself");
+    assert_eq!(name_beneath(b"/fat", b"/fatter/x\0"), None, "a sibling with the same prefix");
+    assert_eq!(name_beneath(b"/fat", b"/tmp/x\0"), None);
+    assert_eq!(name_beneath(b"/fat", b"/fat/../tmp\0"), Some(&b"../tmp\0"[..]), "the kernel refuses the climb");
 }
 
 /// **No ambient path open is left in the native API.** `DOMAIN_OPEN`, `open`,

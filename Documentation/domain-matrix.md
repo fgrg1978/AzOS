@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 947. Domains: 11.
+Options and choices: 949. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 910 | 250 | 37 | 0 |
-| robot | 943 | 287 | 4 | 32 |
-| industrial | 911 | 272 | 36 | 0 |
-| automotive | 910 | 274 | 37 | 0 |
-| firmware | 864 | 195 | 83 | 0 |
-| iot-hmi | 910 | 272 | 37 | 0 |
-| wearable | 864 | 207 | 83 | 0 |
-| gateway | 910 | 267 | 37 | 0 |
-| desktop | 910 | 283 | 37 | 0 |
-| server | 910 | 279 | 37 | 0 |
-| microvm | 910 | 232 | 37 | 0 |
+| generic | 912 | 250 | 37 | 0 |
+| robot | 945 | 287 | 4 | 32 |
+| industrial | 913 | 273 | 36 | 0 |
+| automotive | 912 | 275 | 37 | 0 |
+| firmware | 866 | 197 | 83 | 0 |
+| iot-hmi | 912 | 273 | 37 | 0 |
+| wearable | 866 | 209 | 83 | 0 |
+| gateway | 912 | 268 | 37 | 0 |
+| desktop | 912 | 284 | 37 | 0 |
+| server | 912 | 280 | 37 | 0 |
+| microvm | 912 | 233 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -865,6 +865,7 @@ On by default in exactly one domain, available in others:
 | `KASLR_REQUIRE` | require: refuse to boot without a seed | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● |
 | `PT_PROTECTION_SOFT` | Page-table pool: software write window where the CPU has no supervisor key | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SLAB_HARDENED` | Harden the slab and buddy free lists (obfuscated links, safe unlink) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SYSCALL_VDSO_ONLY` | Native syscalls only from their vDSO entry (call-site check) | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `USER_ALLOC_GUARD_PAGES` | Ring-3 allocator: guard pages around blocks and large allocations | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `USER_ALLOC_POISON_FREED` | Ring-3 allocator: poison freed chunks and check the poison | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `USER_ALLOC_RANDOMIZE` | Ring-3 allocator: randomize chunk placement | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
@@ -1269,6 +1270,7 @@ On by default in exactly one domain, available in others:
 | `FS_EXT4_RING3` | ext4 volumes, read-only, parsed and served in ring 3 (EXT4D.ELF) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ |
 | `FS_SUBDIR_CAPS` | A task mints a Cap&lt;Dir&gt; for a subdirectory it holds and lends it to a child | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `FS_WRITEBACK` | FAT32 write-back block cache (writes queue in RAM; fsync/sync make them durable) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `SHARED_TMP` | The rows that need scratch share /tmp instead of each holding a private directory | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.keystore
 
