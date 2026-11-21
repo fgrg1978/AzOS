@@ -1,36 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Interfaces whose NIC queue a ring-3 program took from the stack (the
-//! packet rings of `ty::NIC_QUEUE`, `azos_abi::nic_queue`).
+//! Interfaces whose NIC queue a ring-3 program took from the stack.
 //!
-//! The rings and the attachment are the syscall layer's
-//! (`azos_syscall::nicq`): it owns the regions, this crate cannot see them.
-//! What lives here is what the stack must do differently while a queue is
-//! taken, and who may take one:
+//! The rings live in `azos_syscall::nicq`; this crate only changes what the
+//! stack does while a queue is taken, and who may take one.
 //!
-//! * **The stack does not see a taken queue.** The receive pass hands its
-//!   frames to the taker ([`pass`], the [`Sink`] the kernel installs) with
-//!   the stamp read at the driver boundary, instead of to the packet sockets,
-//!   ARP and IP; nothing the stack builds leaves by it ([`stack_may_send`],
-//!   asked by `net_raw_send`), and the taker's frames leave by
-//!   `crate::nic_queue_send`. The interface keeps its address and its
-//!   routes: what the stack would send by it is refused, as by an interface
-//!   whose NIC went away.
-//! * **One queue per NIC.** Every backend of `azos_drv_net::net_queue` runs
-//!   one receive and one transmit ring ([`QUEUES_PER_NIC`]), so taking queue 0
-//!   takes the whole NIC from the stack.
-//! * **Who may take one** ([`verdict`]): the interface must have a NIC and the
-//!   queue must exist; nobody else may hold it; and it must not carry what the
-//!   node needs to stay reachable and stoppable. The primary interface is
-//!   refused outright: it is the one every kernel service runs on (TCP's and
-//!   IPv6's address, DHCP, DNS, SNTP, the default route). So is the interface
-//!   the route to the link peer leaves by ([`set_hooks`]' `link_peer`, the
-//!   companion the behavior task dials): the e-stop arrives on that connection.
-//!   A refusal is a decision record (`Rule::NicQueue`).
+//! A taken queue's frames go to the kernel's [`Sink`] ([`pass`]), stamped at
+//! the driver boundary, not to packet sockets, ARP, or IP. The stack sends
+//! nothing by it ([`stack_may_send`]); the taker sends with
+//! `crate::nic_queue_send`. The address and routes stay; a send is refused as
+//! if the NIC were gone.
 //!
-//! The capability that names the queue is the topology's choice (a row's
-//! `nicq.eth<N>.<queue>`); these checks run at the attach, because a NIC can
-//! come and go after the seed and the link peer's route can change.
+//! [`QUEUES_PER_NIC`] is 1, so queue 0 is the whole NIC. [`verdict`] requires a
+//! NIC and a free queue, and refuses the primary (every kernel service) and
+//! the link peer's egress (the e-stop). Those two refusals are
+//! `Rule::NicQueue` records. The checks run at attach: a NIC and the peer's
+//! route can change after the seed.
 
 use crate::ip::{self, IfIndex, MAX_IFS, PRIMARY_IF};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -67,10 +52,10 @@ impl Refusal {
     }
 }
 
-/// May queue `queue` of interface `ifindex` be taken? `has_nic`: the interface
-/// exists and a NIC is attached to it; `taken`: an attachment holds it now;
-/// `link_egress`: the interface the route to the link peer leaves by (`None`:
-/// no link peer, or no route to it). Pure, so a host suite can drive it.
+/// May queue `queue` of `ifindex` be taken?
+///
+/// `has_nic`: a NIC is attached. `taken`: an attachment holds it.
+/// `link_egress`: the link peer's route (`None` if there is no peer or no route).
 pub fn verdict(ifindex: IfIndex, queue: u8, has_nic: bool, taken: bool, link_egress: Option<IfIndex>) -> Result<(), Refusal> {
     if !has_nic {
         return Err(Refusal::NoNic);
@@ -132,10 +117,10 @@ pub fn taken(ifindex: IfIndex) -> bool {
     slot(ifindex).is_some_and(|t| t.load(Ordering::Acquire))
 }
 
-/// Take queue `queue` of `ifindex` from the stack for task `tid` (the subject
-/// of a refusal's record), and answer the interface's MAC. From the return on
-/// the receive pass hands the interface's frames to the sink and the stack
-/// sends nothing by it.
+/// Take queue `queue` of `ifindex` for task `tid`. Returns the interface MAC.
+///
+/// From here the receive pass hands that interface's frames to the sink, and
+/// the stack sends nothing by it. `tid` is the subject of a refusal record.
 pub fn take(tid: u32, ifindex: IfIndex, queue: u8) -> Result<[u8; 6], Refusal> {
     let iface = ip::iface_get(ifindex).filter(|i| i.attached());
     let link_egress = LINK_PEER.get().and_then(|f| f()).and_then(|peer| ip::route(&peer)).map(|e| e.ifindex);
@@ -182,12 +167,11 @@ pub fn stamp_now() -> u64 {
     azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)
 }
 
-/// The receive pass's turn on `ifindex`: when its queue is taken, drain up to
-/// `budget` frames through `recv` (the NIC's `reap_rx`: at most `max`
-/// frames handed to the callback, the count returned) into the sink, each
-/// with its stamp, and return how many; `None` when the stack drains the
-/// interface itself. A frame of a taken queue never reaches the stack: not
-/// the packet sockets, not ARP, not IP.
+/// Drain up to `budget` frames of a taken `ifindex` into the sink.
+///
+/// `recv` is the NIC's `reap_rx`. Returns how many were delivered, or `None`
+/// when the stack still owns the interface. A taken queue's frame never
+/// reaches packet sockets, ARP, or IP.
 pub fn pass(ifindex: IfIndex, budget: usize, recv: &mut dyn FnMut(usize, &mut dyn FnMut(&[u8])) -> usize) -> Option<usize> {
     if cfg!(feature = "nic-queue-blind-canary") || !taken(ifindex) {
         return None;

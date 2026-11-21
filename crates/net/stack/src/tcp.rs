@@ -1,29 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// TCP layer — hardened TCP stack (RFC 793 + RFC 6298 + RFC 6528 + RFC 5681)
+/// TCP (RFC 793, 6298, 6528, 5681). `TCP_MAX_CONNS` connections.
 ///
-/// Simplified TCP state machine; connection count is `TCP_MAX_CONNS`
-/// (`azos_limits`, per-Kconfig-profile — 8 at edge, 4 embedded, 1024
-/// fleet), not a fixed number.
-/// Supports listen/connect/send/recv/close with:
-///   - ISN randomization (RFC 6528)
-///   - A send queue holding every unacknowledged byte once, several segments
-///     in flight, retransmission from SND.UNA (RFC 793 §3.7, RFC 6298)
-///   - Keep-alive probes
-///   - Sequence number validation
-///   - Congestion control (RFC 5681) with NewReno recovery (RFC 6582)
-///   - MSS negotiation
-///   - Window scaling (RFC 7323), only when both SYNs carry the option
-///   - SACK (RFC 2018): blocks for the out-of-order queue, and a scoreboard of
-///     the blocks the peer sends so a retransmission skips what it holds
-///   - Timestamps (RFC 7323, Kconfig `TCP_TIMESTAMPS`): RTT measured from every
-///     ACK of new data, and PAWS against old duplicates
-///   - ECN (RFC 3168, Kconfig `TCP_ECN`): negotiated in the handshake; a mark
-///     is echoed until the sender says it reacted, and the sender halves its
-///     window once per window of data
-///   - SYN cookies (RFC 4987 §3.6, Kconfig `TCP_SYNCOOKIES`): a listener whose
-///     half-open slots are all taken answers with a stateless SYN-ACK
-///   - Simultaneous open (RFC 793 §3.4)
+/// Listen, connect, send, recv, close. ISNs are randomized. The send queue
+/// holds every unacked byte once and retransmits from SND.UNA. Also keep-alive,
+/// NewReno (RFC 6582), MSS, window scale (RFC 7323, only if both SYNs carry it),
+/// SACK (RFC 2018), timestamps and PAWS (`TCP_TIMESTAMPS`), ECN (`TCP_ECN`),
+/// SYN cookies (`TCP_SYNCOOKIES`), and simultaneous open.
 
 use azos_sync::SpinLock;
 
@@ -32,17 +15,10 @@ use super::{ip, ipv6};
 pub use azos_limits::TCP_MAX_CONNS;
 use wcet_macro::wcet;
 
-// ---------------------------------------------------------------------------
-// Addresses
-// ---------------------------------------------------------------------------
-
-/// One end of a connection: IPv4 or IPv6. A connection's family is fixed by
-/// its remote address when it is opened, or by the segment that opens it; the
-/// state machine below does not look at it. Only four things do: the
-/// pseudo-header, the frame the segment leaves in, the MSS (an IPv6 header is
-/// 20 bytes longer), and the ARP resolution IPv4 needs and IPv6 does not.
+/// One end of a connection. The family is fixed at open; the state machine ignores it.
 ///
-/// A `From<[u8; 4]>` and a `From<[u8; 16]>` keep every IPv4 caller as it was.
+/// Only the pseudo-header, the outgoing frame, the MSS (IPv6's header is 20
+/// bytes longer), and IPv4's ARP look at it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum IpAddr {
     V4([u8; 4]),
@@ -78,7 +54,6 @@ impl core::fmt::Display for IpAddr {
 impl IpAddr {
     pub fn is_v6(&self) -> bool { matches!(self, IpAddr::V6(_)) }
 
-    /// The address bytes: 4 or 16 of them.
     fn octets(&self) -> &[u8] {
         match self {
             IpAddr::V4(a) => &a[..],
@@ -103,54 +78,29 @@ fn mss_for(remote: &IpAddr) -> usize {
     if remote.is_v6() { TCP_MSS_V6 } else { TCP_MSS }
 }
 
-// ---------------------------------------------------------------------------
-// Connection limits
-// ---------------------------------------------------------------------------
-
-/// Per-connection receive ring buffer size (bytes), from `.config`
-/// (`CONFIG_TCP_BUF_SIZE`, a per-profile default in `config/subsys/Kconfig.net`).
-/// Must be a power of two for efficient modular arithmetic
-/// (`crates/core/limits/build.rs` rejects anything else), and large enough for
-/// loss recovery (see the assertion after `DUP_ACK_THRESHOLD`).
-/// Sized to keep OTA / large transfers flowing without window-stalls: a
-/// 4 KB buffer fills in ~3 segments at MSS=1460 and stalls the sender if
-/// the consumer task can't drain instantly. 128 KiB (edge, embedded) gives the
-/// OTA recv task generous breathing room across FAT32 write latencies and
-/// burst arrivals; fleet, with 1024 connections, uses 16 KiB. Everything below
-/// that depends on the size derives from this one constant.
+/// Per-connection receive ring (`CONFIG_TCP_BUF_SIZE`), a power of two.
+///
+/// `crates/core/limits/build.rs` rejects anything else. Large enough for loss
+/// recovery (the assertion after `DUP_ACK_THRESHOLD`). A 4 KiB ring fills in
+/// about three segments and stalls a sender whose consumer is in a slow write.
 const TCP_BUF_SIZE: usize = azos_limits::TCP_BUF_SIZE;
 
-/// Ring buffer index mask — used instead of modulo for power-of-two buffers.
+/// Index mask for the power-of-two receive ring.
 const TCP_BUF_MASK: usize = TCP_BUF_SIZE - 1;
 
-/// Per-connection send ring: every byte between SND.UNA and SND.NXT, kept once.
+/// Send ring: every byte from SND.UNA to SND.NXT, once.
 ///
-/// The same size as the receive ring, which is what `config/limits/Kconfig.limits` already
-/// budgets per connection ("RX + TX"). It is also the hard ceiling on bytes in
-/// flight: `cwnd` and the peer's window may both be larger, but a byte that is
-/// not in this ring cannot be retransmitted, so it is never sent.
+/// Same size as the receive ring. Also the ceiling on bytes in flight: a byte
+/// that is not here cannot be retransmitted, so it is never sent.
 const TCP_SND_BUF_SIZE: usize = TCP_BUF_SIZE;
 
-/// Send ring index mask.
+/// Index mask for the send ring.
 const TCP_SND_BUF_MASK: usize = TCP_SND_BUF_SIZE - 1;
 
-/// Most bytes one `recv` may copy while holding `TCP.lock()`.
+/// Most bytes one `recv` copies while holding `TCP.lock()`.
 ///
-/// The copy is byte-at-a-time through a ring, roughly eleven RV64 instructions
-/// per byte once the mask and wraparound bookkeeping are counted. It was bounded
-/// only by `min(bytes buffered, caller's buffer)` -- a property of the CALLER,
-/// not of this function. Today every caller happens to cap at 4 KiB because
-/// `NODE_RECV` does, which is ~45,000 instructions; nothing stopped a future one
-/// from asking for the whole 128 KiB ring and holding the lock for ~1.4 million.
-///
-/// That was merely rude until K-C29 step 2 made every `SpinLock` section
-/// non-preemptible. Now it is a real-time latency floor set by whoever calls
-/// `recv`, which is exactly the kind of bound that should belong to the
-/// function rather than to its callers being careful.
-///
-/// A short read is not a failure in TCP -- returning fewer bytes than asked for
-/// is ordinary and every correct caller already loops -- so the cap costs
-/// nothing but an extra call.
+/// The copy is byte-at-a-time and the lock is non-preemptible, so the bound
+/// lives here. A short read is ordinary; the caller loops.
 const TCP_RECV_MAX_PER_CALL: usize = azos_limits::TCP_RECV_MAX_PER_CALL;
 
 /// TCP Maximum Segment Size — max payload bytes per segment.
@@ -163,17 +113,10 @@ const TCP_MSS_V6: usize = TCP_MSS - 20;
 /// Maximum TCP segment buffer size (MSS + max TCP header with options).
 const TCP_SEGMENT_BUF_SIZE: usize = TCP_MSS + TCP_HDR_MAX;
 
-/// The largest value the 16-bit window field can carry, capped by what the
-/// receive ring can hold.
+/// Window of every SYN, and of a connection that did not negotiate scaling.
 ///
-/// This is the window of every SYN and SYN-ACK (RFC 7323 §2.2: the window of a
-/// segment carrying SYN is never scaled), and the whole receive window of a
-/// connection that did not negotiate scaling.
-///
-/// The ring holds `TCP_BUF_SIZE - 1` bytes, not `TCP_BUF_SIZE`: `rx_free_space`
-/// keeps one slot free so that a full ring is not read as an empty one. From a
-/// 65536-byte ring up the field's own 65535 is the lower bound and the two
-/// agree; below it, `TCP_BUF_SIZE` would promise a byte there is no room for.
+/// Unscaled (RFC 7323 §2.2). The ring holds `TCP_BUF_SIZE - 1`: one slot stays
+/// free so a full ring is not read as empty. Above 65535 the field itself caps it.
 const TCP_WINDOW_SIZE: u16 = window_clamp(TCP_BUF_SIZE - 1);
 
 /// Saturate a byte count into the 16-bit window field.
@@ -181,15 +124,11 @@ const fn window_clamp(free: usize) -> u16 {
     if free > u16::MAX as usize { u16::MAX } else { free as u16 }
 }
 
-/// Our window-scale shift (RFC 7323), offered in every SYN we originate and
-/// echoed in a SYN-ACK when the peer offered one.
+/// Window-scale shift (RFC 7323), offered on every SYN we send and echoed when the peer offered one.
 ///
-/// The smallest shift that lets the field describe the whole receive ring:
-/// for 128 KiB that is 1, and for a ring of 64 KiB or less it is 0 — the
-/// unscaled field already covers it, and the option is still offered so that
-/// the PEER's window can be scaled. A larger shift only costs precision — the field is
-/// rounded down by `2^shift` bytes on every segment — and buys nothing, since
-/// no free-space value above `TCP_BUF_SIZE - 1` exists to advertise.
+/// The smallest shift that covers the receive ring. A larger one only rounds
+/// the field down by `2^shift` and cannot advertise more than `TCP_BUF_SIZE - 1`.
+/// Shift 0 still offers the option, so the peer's window can be scaled.
 const RCV_WSCALE: u8 = {
     let mut s = 0u8;
     while ((TCP_BUF_SIZE - 1) >> s) > u16::MAX as usize && s < TCP_WSCALE_MAX {
@@ -210,11 +149,7 @@ const fn adv_window(free: usize, shift: u8) -> u16 {
     window_clamp(free >> shift)
 }
 
-// ---------------------------------------------------------------------------
-// TCP header constants
-// ---------------------------------------------------------------------------
-
-/// Minimum TCP header length in bytes (5 × 4-byte words).
+/// Minimum TCP header: 5 words.
 const TCP_HDR_MIN: usize = 20;
 
 /// Maximum TCP header length: a data offset of 15 words (RFC 793), i.e. 40
@@ -223,10 +158,6 @@ const TCP_HDR_MAX: usize = 60;
 
 /// Most option bytes one segment can carry.
 const TCP_OPT_MAX: usize = TCP_HDR_MAX - TCP_HDR_MIN;
-
-// ---------------------------------------------------------------------------
-// TCP flags
-// ---------------------------------------------------------------------------
 
 const TCP_FIN: u8 = 0x01;
 const TCP_SYN: u8 = 0x02;
@@ -248,34 +179,30 @@ const TCP_ECN: bool = azos_limits::TCP_ECN;
 /// path that drops ECN-setup SYNs gets a connection without it.
 const ECN_SETUP_SYN: u8 = TCP_SYN | if TCP_ECN { TCP_ECE | TCP_CWR } else { 0 };
 
-// ---------------------------------------------------------------------------
-// MSS option
-// ---------------------------------------------------------------------------
-
-/// TCP option kind for Maximum Segment Size.
+/// Option kind: Maximum Segment Size.
 const TCP_OPT_MSS: u8 = 2;
 
-/// TCP option length for MSS (kind + len + 2-byte value).
+/// MSS option length: kind, length, 2-byte value.
 const TCP_OPT_MSS_LEN: u8 = 4;
 
-/// TCP option kind: End of Options List.
+/// Option kind: end of list.
 const TCP_OPT_EOL: u8 = 0;
 
-/// TCP option kind: No-Operation (padding).
+/// Option kind: no-operation (padding).
 const TCP_OPT_NOP: u8 = 1;
 
-/// Default remote MSS when peer does not advertise one (RFC 879).
+/// Remote MSS when the peer advertises none (RFC 879).
 const TCP_DEFAULT_REMOTE_MSS: u16 = 536;
 
-/// TCP option kind: Window Scale (RFC 7323 §2.2), length 3.
+/// Option kind: window scale (RFC 7323 §2.2).
 const TCP_OPT_WSCALE: u8 = 3;
 const TCP_OPT_WSCALE_LEN: u8 = 3;
 
-/// TCP option kind: SACK-Permitted (RFC 2018 §2), length 2. SYN only.
+/// Option kind: SACK-permitted (RFC 2018 §2). SYN only.
 const TCP_OPT_SACK_PERM: u8 = 4;
 const TCP_OPT_SACK_PERM_LEN: u8 = 2;
 
-/// TCP option kind: SACK (RFC 2018 §3), length 2 + 8 per block.
+/// Option kind: SACK (RFC 2018 §3), 2 + 8 bytes per block.
 const TCP_OPT_SACK: u8 = 5;
 
 /// SACK blocks per segment. Two NOPs, kind and length plus 8 bytes a block
@@ -283,7 +210,7 @@ const TCP_OPT_SACK: u8 = 5;
 /// holds more than `OOO_MAX_SEGMENTS` = 4 disjoint ranges anyway.
 const SACK_MAX_BLOCKS: usize = 4;
 
-/// TCP option kind: Timestamps (RFC 7323 §3.2), length 10: TSval, TSecr.
+/// Option kind: timestamps (RFC 7323 §3.2): TSval, TSecr.
 const TCP_OPT_TS: u8 = 8;
 const TCP_OPT_TS_LEN: u8 = 10;
 
@@ -299,33 +226,17 @@ const SACK_MAX_BLOCKS_TS: usize = 3;
 /// Kconfig `TCP_TIMESTAMPS`: offer and accept the Timestamps option.
 const TCP_TIMESTAMPS: bool = azos_limits::TCP_TIMESTAMPS;
 
-// ---------------------------------------------------------------------------
-// ISN generation (RFC 6528)
-// ---------------------------------------------------------------------------
-
-/// Runtime-seeded secret for ISN generation. Was previously a compile-time
-/// constant; an attacker with the binary could predict every initial sequence
-/// number and trivially hijack a TCP session (RFC 6528 explicitly warns
-/// against this).
+/// Runtime-seeded ISN secret (RFC 6528). A key known from the binary makes every ISN predictable.
 ///
-/// Two sources, in order. `net_init()` XORs in the boot mtime
-/// (`isn_secret_seed`): not strong randomness, but unpredictable from a
-/// static analysis of the binary alone. Then `init` replaces the secret with
-/// bytes from the kernel entropy pool when a seeded source is installed
-/// (`isn_secret_from_pool`); without one the mtime seed is what stays.
+/// `net_init` XORs in the boot mtime (`isn_secret_seed`). `init` replaces the
+/// secret from the entropy pool when one is installed (`isn_secret_from_pool`).
 ///
-/// was a 32-bit `AtomicU32` fed into FNV-1a, a bijection mod 2^32 at
-/// every step — one observed ISN minus the low-variance `mtime`-derived time
-/// term (`generate_isn`'s `ticks as u32`) recovers this secret exactly, after
-/// which every later ISN for any 4-tuple is computable, turning a blind
-/// injection from a ~2^16 guess into a certainty. 32 bytes (256-bit)
-/// is the full HMAC-SHA256 key size, well past RFC 6528's 128-bit floor.
+/// Thirty-two bits through FNV-1a is a bijection: one ISN minus the low-variance
+/// time term (`generate_isn`'s `ticks as u32`) recovers the key, and every later
+/// ISN is then known. 32 bytes is an HMAC-SHA256 key, past the RFC's 128-bit floor.
 const ISN_SECRET_DEFAULT: [u8; 32] = [
-    // Same role the old `0xA5F0_3C7B` constant played: a fixed, non-zero
-    // default so an unseeded board is not predictable from an all-zero key.
-    // `isn_secret_seed` XORs boot entropy over the first 4 bytes below, same
-    // as it always did; `isn_secret_from_pool` overwrites the whole key with
-    // pool output once a seeded entropy source exists.
+    // Non-zero so an unseeded board is not an all-zero key. The mtime seed
+    // covers the first four bytes; the pool overwrites the key.
     0xA5, 0xF0, 0x3C, 0x7B, 0x91, 0xE2, 0x6D, 0x14,
     0x58, 0xB3, 0x2A, 0xC7, 0xF1, 0x09, 0x84, 0xDE,
     0x33, 0x7A, 0xC1, 0x5E, 0x9B, 0x02, 0x6F, 0xD8,
@@ -391,10 +302,10 @@ pub fn reset_isn_secret() {
     ISN_SECRET_DRAWN.store(false, Release);
 }
 
-/// Seed the ISN secret from a runtime entropy source. Called once during
-/// `net_init`. Each call XORs into the secret's first 4 bytes, so a later
-/// seed adds to an earlier one rather than replacing it (matching the old
-/// `u32`-wide behaviour on the bytes that carry it).
+/// XOR `entropy` into the first four bytes of the ISN secret (`net_init`).
+///
+/// A later seed adds to an earlier one. The ephemeral-port cursor moves too,
+/// so a reboot does not redial a 4-tuple the peer may still hold.
 pub fn isn_secret_seed(entropy: u32) {
     let eb = entropy.to_le_bytes();
     {
@@ -403,87 +314,48 @@ pub fn isn_secret_seed(entropy: u32) {
             s[i] ^= eb[i];
         }
     }
-    // The ephemeral port cursor starts somewhere new on every boot, so a
-    // reboot does not redial a 4-tuple the peer may still hold.
     let mut t = TCP.lock();
     t.eph_next ^= entropy;
 }
 
-// ---------------------------------------------------------------------------
-// Retransmission timer (RFC 6298)
-// ---------------------------------------------------------------------------
-
-/// Initial retransmission timeout in milliseconds.
+/// Initial retransmission timeout, milliseconds (RFC 6298).
 const RTO_INITIAL_MS: u64 = 1000;
 
-/// Minimum retransmission timeout in milliseconds.
+/// Minimum retransmission timeout, milliseconds.
 const RTO_MIN_MS: u64 = 200;
 
-/// Maximum retransmission timeout in milliseconds (60 seconds).
+/// Maximum retransmission timeout, milliseconds.
 const RTO_MAX_MS: u64 = 60_000;
 
-/// The least the variance term adds to SRTT in the RTO: RFC 6298 §2.3's
-/// `max(G, K*RTTVAR)`, with this floor above G. On a path whose round trip
-/// does not vary, RTTVAR decays towards 0, and G alone (1 ms) puts the RTO a
-/// millisecond above SRTT — shorter than a resend's round trip, so above
-/// `RTO_MIN_MS` a loss recovery times out while its resend is on the way
-/// (measured in `net-tests` `tcp_rto_estimate`). 200 ms is
-/// `RTO_MIN_MS` and Linux's `tcp_rto_min`, the floor Linux keeps under
-/// `mdev_max`. The RTO is never below RFC 6298's, so the floor adds no
-/// timeout; a real one fires up to this much later.
+/// Least the variance term adds to SRTT: RFC 6298 §2.3's `max(G, K*RTTVAR)`.
+///
+/// On a steady path RTTVAR decays to 0, and G alone (1 ms) puts the RTO a
+/// millisecond above SRTT — shorter than a resend's round trip, so recovery
+/// times out while the resend is in flight. The RTO stays at least the RFC's.
 const RTO_VAR_FLOOR_MS: u64 = 200;
 
-/// Maximum retransmission attempts before connection is considered dead.
+/// Retransmissions before the connection is dead.
 const RETX_MAX_ATTEMPTS: u8 = 8;
 
-// ---------------------------------------------------------------------------
-// Handshake (half-open) timer
-// ---------------------------------------------------------------------------
-
-/// Interval between SYN / SYN-ACK retransmissions, in milliseconds.
+/// Interval between SYN / SYN-ACK retransmissions, milliseconds.
 ///
-/// Deliberately a fixed interval and NOT `rto_ticks`: backing off the
-/// connection's RTO during the handshake would carry an inflated value into
-/// `Established`, where nothing resets it until the first RTT sample, and the
-/// first lost data segment would then wait seconds instead of ~1 s.
+/// Fixed, not `rto_ticks`. Backing off during the handshake would carry an
+/// inflated RTO into `Established`, and the first lost data segment would wait
+/// seconds for a sample that resets it.
 const SYN_RETRY_INTERVAL_MS: u64 = 1_000;
 
-/// SYN / SYN-ACK retransmissions before a half-open slot is abandoned.
+/// SYN / SYN-ACK retries before a half-open slot returns to `Closed`.
 ///
-/// This is what bounds the lifetime of a half-open connection: 4 retries at
-/// `SYN_RETRY_INTERVAL_MS` means a `SynSent` / `SynRcvd` slot lives at most
-/// ~5 s without progress, then returns to `Closed`.
-///
-/// Before this existed nothing reaped those slots at all — `tcp_tick`'s only
-/// reaper was gated on `unacked`, which neither `connect()` nor the listener
-/// path ever sets — so `MAX_HALF_OPEN_PER_LISTENER`'s comment about slots
-/// being "reaped on RTO" described a mechanism that did not exist.  Four
-/// SYNs that were never completed silenced a listener permanently, and eight
-/// consumed `TCP_MAX_CONNS`, so the robot could not dial out either.  Both
-/// conditions survived until reboot.
+/// Four at [`SYN_RETRY_INTERVAL_MS`] is about 5 s. `tcp_tick` reaps on
+/// `unacked`, which neither `connect` nor the listener sets, so this count is
+/// the slot's lifetime.
 const SYN_MAX_RETRIES: u8 = 4;
 
-// ---------------------------------------------------------------------------
-// Zero-window persist timer
-// ---------------------------------------------------------------------------
-
-/// RFC 1122 §4.2.2.17 persist timer: how long to wait before probing a peer
-/// that advertised a zero window.
+/// First wait before probing a zero window (RFC 1122 §4.2.2.17).
 ///
-/// **Why this must exist at all.** When the peer's window closes, `send_data`
-/// returns 0 and the sender simply stops. Reopening is entirely the peer's
-/// job: it sends a window update when its application drains the buffer. That
-/// update is a bare ACK — it carries no data, so the peer never retransmits it.
-/// Lose that one segment and both ends wait for each other forever: the peer
-/// believes it has told us the window is open, and we believe it is still
-/// closed. Nothing times out, because nothing is unacknowledged. The
-/// connection is not slow, it is dead, and the retransmission machinery cannot
-/// see it because there is nothing outstanding to retransmit.
-///
-/// So the sender must be the one to break the tie. Start at 500 ms rather than
-/// the RTO, because this is not a loss estimate — it is "the peer is busy, ask
-/// again later" — and the point is to be cheap while the peer legitimately has
-/// a full buffer.
+/// A window update is a bare ACK, so the peer never retransmits it. Lose it
+/// and both sides wait forever: nothing is outstanding, so the RTO cannot see
+/// the stall. 500 ms, not the RTO — the peer may simply have a full buffer.
 const PERSIST_INITIAL_MS: u64 = 500;
 
 /// Ceiling for the persist backoff. RFC 1122 requires the probe interval to
@@ -492,70 +364,26 @@ const PERSIST_INITIAL_MS: u64 = 500;
 /// a maximum interval.
 const PERSIST_MAX_MS: u64 = 60_000;
 
-/// Consecutive persist probes the peer may leave UNANSWERED before the
-/// connection is torn down.
+/// Unanswered persist probes before teardown.
 ///
-/// The distinction this rests on, and the one the first version of the persist
-/// timer got wrong. RFC 1122 §4.2.2.17 forbids dropping a connection *because
-/// its window is zero* -- a peer whose application is slow is healthy, and
-/// killing it recreates the deadlock the timer exists to break. It says
-/// nothing about a peer that has stopped answering at all, and those are not
-/// the same state: one replies to every probe with `win=0`, the other replies
-/// to nothing.
-///
-/// Without this the second case was immortal. Moving persist above the
-/// retransmission timer was right -- retransmitting into a zero window can
-/// never be acknowledged -- but it also took that path's `RETX_MAX_ATTEMPTS`
-/// teardown away from the one state that still needed it. A peer that
-/// advertised `win=0` and then had its cable pulled probed every 60 s forever,
-/// holding one of 16 connection slots, with keepalive skipped because the
-/// persist branch `continue`s past it.
-///
-/// So: count probes, and reset the count on ANY segment from the peer, which
-/// is what makes "still there, still full" cost nothing and "gone" terminate.
-/// This is `tcp_probe_timer`'s rule in Linux, bounded by `tcp_retries2`.
-///
-/// Eight, to match `RETX_MAX_ATTEMPTS`: it is the same judgement -- "this peer
-/// has stopped responding" -- and two different numbers for one judgement is
-/// how they drift apart.
+/// RFC 1122 forbids dropping a connection because its window is zero: a peer
+/// that answers `win=0` is healthy, one that answers nothing is not. Any
+/// segment resets the count. The persist path skips keep-alive, so this is the
+/// only teardown, and it matches [`RETX_MAX_ATTEMPTS`].
 const PERSIST_MAX_UNANSWERED: u8 = RETX_MAX_ATTEMPTS;
 
-/// How long a connection may sit in `FinWait2` before the slot is reclaimed.
+/// How long `FinWait2` may hold a slot.
 ///
-/// `FinWait2` means we closed, the peer acknowledged our FIN, and we are now
-/// waiting for the peer to close its own direction. Nothing obliges it to
-/// hurry, and nothing obliges it to ever do it: a peer that crashes here, or
-/// one whose application simply never calls close, leaves us waiting forever.
-/// Every other teardown state now has a bound; this one held a slot for the
-/// life of the boot, and eight of them is a robot that can neither dial out nor
-/// accept a connection.
-///
-/// 60 s, matching Linux's `tcp_fin_timeout` default. Long enough that a peer
-/// with a slow application is not cut off mid-work, short enough that a dead
-/// one does not cost a slot until reboot.
+/// Our FIN is acknowledged; the peer may never close. 60 s (Linux
+/// `tcp_fin_timeout`): a slow application is not cut off, a dead peer does not
+/// keep the slot for the boot.
 const FIN_WAIT2_TIMEOUT_MS: u64 = 60_000;
 
-/// Timer ticks per millisecond (10 MHz clock).
-/// CLINT ticks in one millisecond, **derived from the board** rather than
-/// assumed.
+/// CLINT ticks in one millisecond, from the board's `TIMER_FREQ`.
 ///
-/// This was `10_000` — the qemu `mtime` rate divided by a thousand — and every
-/// timer in this file is built on it: the RTO floor and ceiling, the SYN retry
-/// interval, TIME-WAIT, keep-alive, the persist backoff. `platform.rs` records
-/// the real rates and flags the one that matters: **4 MHz on the JH7110
-/// (VF2)** and 24 MHz on the K1.
-///
-/// So on the board this project is being brought up on, every one of those
-/// durations ran **2.5x long**: a 30-second keep-alive at 75 seconds, and a
-/// death budget of up to eight RTOs stretching past seven minutes. Nothing in
-/// the gate could catch it, because the host suites and QEMU both run at
-/// 10 MHz — the failure only exists on hardware, which is precisely the class
-/// of bug a bring-up gate is supposed to be for.
-///
-/// `arch/riscv/src/irq/clint.rs` already had the right pattern
-/// (`TIMER_FREQ = platform::hw::TIMER_FREQ`, ticks computed from it) and
-/// `motor_pid`, `wcet` and `bench` already used it. All of `crates/net/stack` did
-/// not.
+/// QEMU is 10 MHz, the JH7110 is 4 MHz, the K1 is 24 MHz. A hard-coded 10_000
+/// makes every timer here 2.5× long on the VF2, and the host suites run at
+/// 10 MHz so they cannot see it.
 const TICKS_PER_MS: u64 = azos_time::TIMER_FREQ / 1_000;
 
 /// The Timestamps clock: milliseconds since boot (RFC 7323 §5.4 asks for a
@@ -568,10 +396,6 @@ fn ts_clock(now: u64) -> u32 {
 /// RFC 7323 §5.5: a TS.Recent taken this long ago, 24 days, is no longer
 /// compared against: the peer's clock may have wrapped past it meanwhile.
 const PAWS_IDLE_TICKS: u64 = 24 * 86_400 * azos_time::TIMER_FREQ;
-
-// ---------------------------------------------------------------------------
-// Delayed acknowledgements (RFC 1122 §4.2.3.2, RFC 5681 §4.2)
-// ---------------------------------------------------------------------------
 
 /// Longest an in-order segment's ACK is held (`CONFIG_TCP_DELACK_MS`), in
 /// ticks. 0: every in-order segment is acknowledged at once.
@@ -598,9 +422,7 @@ pub const TCP_DELACK_PASS_FLUSH: bool = azos_limits::TCP_DELACK_PASS_FLUSH;
 /// atomic swap instead of a table scan.
 static ACK_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Pure ACKs, by what sent them: `[at once on the receive path, end of a poll
-/// pass, delayed-ACK timer, window update from recv, piggybacked on our own
-/// segment (no pure ACK needed)]`. Relaxed counters for the gate and QEMU rows.
+/// Pure ACKs by cause: immediate, end of a poll pass, timer, window update, piggybacked.
 static ACK_STATS: [core::sync::atomic::AtomicU64; 5] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 5];
 const ACKS_NOW: usize = 0;
@@ -627,34 +449,22 @@ pub fn acks_held() -> bool {
 /// [`TCP_DELACK_TICKS`], for the poller's sleep bound.
 pub const fn delack_ticks() -> u64 { TCP_DELACK_TICKS }
 
-// ---------------------------------------------------------------------------
-// Keep-alive
-// ---------------------------------------------------------------------------
-
-/// Keep-alive interval: 30 seconds, derived from `TIMER_FREQ` so it stays
-/// 30 real seconds on every board (`platform.rs`: 10 MHz QEMU, 4 MHz VF2,
-/// 24 MHz K1, 1 GHz aarch64 — a hard-coded tick count would silently be
-/// the wrong duration on three of those four).
+/// Keep-alive interval: 30 s of [`azos_time::TIMER_FREQ`], so it stays 30 s on every board.
 const KEEPALIVE_INTERVAL_TICKS: u64 = 30 * azos_time::TIMER_FREQ;
 
-/// Maximum keep-alive probes before declaring connection dead.
+/// Keep-alive probes before the connection is dead.
 const KEEPALIVE_MAX_PROBES: u8 = 3;
 
-// ---------------------------------------------------------------------------
-// Congestion control (Reno)
-// ---------------------------------------------------------------------------
-
-/// Initial window (RFC 6928 §2): min(10 × SMSS, max(2 × SMSS, 14600)) bytes,
-/// never past the send ring. Set when the handshake completes, once the SMSS
-/// is known ([`TcpConn::open_window`]). Linux, FreeBSD and Windows start at
-/// ten segments; the two of RFC 5681 cost a short transfer (an RPC reply, a
-/// package index) four extra round trips to reach the same window.
+/// Initial window (RFC 6928 §2): min(10×SMSS, max(2×SMSS, 14600)), not past the send ring.
+///
+/// Set when the handshake completes ([`TcpConn::open_window`]). RFC 5681's two
+/// segments cost a short transfer four extra round trips.
 const IW_SEGMENTS: u32 = 10;
 
 /// The byte bound in RFC 6928's formula, for a small SMSS.
 const IW_BYTES: u32 = 14_600;
 
-/// Initial slow-start threshold: equals receive buffer size.
+/// Initial slow-start threshold: the receive buffer.
 const SSTHRESH_INITIAL: u32 = TCP_BUF_SIZE as u32;
 
 /// Fast retransmit threshold: 3 duplicate ACKs. RFC 6675's DupThresh too, where
@@ -664,14 +474,9 @@ const DUP_ACK_THRESHOLD: u8 = 3;
 
 /// The send ring holds at least `DUP_ACK_THRESHOLD + 1` full segments.
 ///
-/// Loss recovery starts from duplicate ACKs, or with SACK from DupThresh
-/// segments' worth of SACKed bytes above a hole, and both come only from
-/// segments sent after the lost one. A ring that cannot hold that flight leaves
-/// every loss to the retransmission timer. On the host at a 4096-byte ring
-/// `tcp_throughput::a_lost_middle_segment_is_recovered_with_the_stream_intact`
-/// saw the lost segment resent 240 ms after it left, by timeout. The smallest
-/// power of two that passes is 8192; `crates/core/limits/build.rs` rejects a smaller
-/// `CONFIG_TCP_BUF_SIZE` with a readable message before this is evaluated.
+/// Duplicate ACKs and SACKed bytes above a hole come only from segments sent
+/// after the lost one. A shorter flight recovers only by timeout.
+/// `crates/core/limits/build.rs` rejects a smaller `CONFIG_TCP_BUF_SIZE`.
 const _: () = assert!(
     TCP_SND_BUF_SIZE >= (DUP_ACK_THRESHOLD as usize + 1) * TCP_MSS,
     "TCP_BUF_SIZE must hold DUP_ACK_THRESHOLD + 1 full-size segments",
@@ -693,20 +498,12 @@ const SACK_SCOREBOARD: usize = 4;
 /// and its ACK continues where the bound stopped.
 const RECOVERY_RETX_BURST: usize = 4;
 
-/// Least interval between two ACKs sent in reply to unacceptable segments on
-/// one connection (RFC 793 §3.9 asks for one each time).
+/// Least interval between ACKs of unacceptable segments (RFC 793 §3.9 wants one each).
 ///
-/// Without an answer a peer whose ACK was lost retransmits data we already
-/// hold until it gives up, and a keep-alive probe goes unanswered. With an
-/// answer to every one, anyone who can spoof the 4-tuple gets one segment
-/// toward the real peer per segment sent. 500 ms is Linux's
-/// `tcp_invalid_ratelimit`: two replies a second per connection, whatever
-/// arrives.
+/// Silence makes a peer whose ACK was lost retransmit until it gives up. An
+/// answer to every one lets a spoofed 4-tuple reflect one segment per segment.
+/// Two a second, per connection.
 const INVALID_ACK_INTERVAL_MS: u64 = 500;
-
-// ---------------------------------------------------------------------------
-// Path MTU discovery (RFC 1191, with RFC 5927's validation)
-// ---------------------------------------------------------------------------
 
 /// Smallest path MTU a Fragmentation Needed message may set: 576, the
 /// datagram every IPv4 host must be able to receive (RFC 791, RFC 1122
@@ -729,15 +526,10 @@ const PMTU_MSS_FLOOR: u16 = PMTU_FLOOR - PMTU_HDR_OCTETS;
 /// the highest plateau below the length of the datagram it quotes.
 const PMTU_PLATEAUS: [u16; 7] = [32000, 17914, 8166, 4352, 2002, 1492, 1006];
 
-/// Consecutive timeouts of a segment one full SMSS long after which the path
-/// is taken to be dropping segments of that size without saying so — a PMTU
-/// black hole (RFC 2923) — and the MSS is halved, floored at
-/// `PMTU_MSS_FLOOR`, in the manner of RFC 4821's fallback (its upward search
-/// is not implemented). Three is Linux's `tcp_retries1`, the point at which
-/// its black-hole handling lowers the MSS when `tcp_mtu_probing` is enabled
-/// (it is off by default there). A wrong guess — a congested path that lost
-/// the same full segment three times — costs throughput for the rest of the
-/// connection, never data.
+/// Full-SMSS timeouts before the path is treated as a PMTU black hole (RFC 2923).
+///
+/// The MSS is then halved, floored at [`PMTU_MSS_FLOOR`] (RFC 4821's fallback;
+/// the upward search is not implemented). A wrong guess costs throughput, not data.
 const PMTU_BLACKHOLE_RTOS: u8 = 3;
 
 /// Fragmentation Needed messages examined per `PMTU_ICMP_WINDOW_TICKS`,
@@ -748,56 +540,34 @@ const PMTU_ICMP_BUDGET_PER_WINDOW: u32 = 10;
 /// oversized segment in flight, a handful; a flood gets ten a window.
 const PMTU_ICMP_WINDOW_TICKS: u64 = azos_time::TIMER_FREQ / 10;
 
-// ---------------------------------------------------------------------------
-// Out-of-order reassembly (F01)
-// ---------------------------------------------------------------------------
-
-/// Maximum number of out-of-order segments buffered per connection.
+/// Out-of-order segments buffered per connection.
 const OOO_MAX_SEGMENTS: usize = 4;
 
-/// Maximum data bytes per out-of-order segment: one full-size segment
-/// (`TCP_MSS`, the MSS our SYN advertises), so a segment a peer cuts at that
-/// MSS is held whole. A longer one is truncated to it, and the ACK and SACK
-/// blocks cover only what was kept. 4 × 1460 B of `TcpConn` per connection;
-/// A 256 B buffer is less than one segment.
+/// Bytes kept per out-of-order segment: one [`TCP_MSS`].
+///
+/// A longer segment is truncated, and the ACK and SACK cover only what was kept.
 const OOO_SEGMENT_MAX_LEN: usize = TCP_MSS;
 
-// ---------------------------------------------------------------------------
-// FIN state machine (F01)
-// ---------------------------------------------------------------------------
-
-/// TIME-WAIT duration in milliseconds (2 × MSL, MSL = 1 second for LAN).
+/// TIME-WAIT, milliseconds (2×MSL; MSL is 1 s on a LAN).
 const TIME_WAIT_MS: u64 = 2_000;
 
-// ---------------------------------------------------------------------------
-// RTT fixed-point scaling
-// ---------------------------------------------------------------------------
-
-/// Fixed-point multiplier for SRTT/RTTVAR (×1000).
+/// Fixed-point multiplier for SRTT and RTTVAR.
 const RTT_SCALE: u64 = 1000;
 
-/// SRTT smoothing factor: alpha = 1/8, so (1 - alpha) = 7/8.
+/// SRTT smoothing: α = 1/8, so the kept weight is 7/8.
 const SRTT_ALPHA_INV: u64 = 8;
 
-/// RTTVAR smoothing factor: beta = 1/4, so (1 - beta) = 3/4.
+/// RTTVAR smoothing: β = 1/4, so the kept weight is 3/4.
 const RTTVAR_BETA_INV: u64 = 4;
 
-/// Clock granularity for RTO lower bound (1 ms in ticks).
+/// Clock granularity G for the RTO floor: 1 ms in ticks.
 const CLOCK_GRANULARITY_TICKS: u64 = TICKS_PER_MS;
 
-// ---------------------------------------------------------------------------
-// TCP checksum field offset in header
-// ---------------------------------------------------------------------------
-
-/// Byte offset of the checksum field within the TCP header.
+/// Byte offset of the checksum in the TCP header.
 const TCP_CHECKSUM_OFFSET: usize = 16;
 
-/// Byte offset + 1 of the checksum field (second byte).
+/// Second byte of the checksum field.
 const TCP_CHECKSUM_OFFSET_HI: usize = 17;
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
 
 /// Where loss recovery stands (RFC 5681 §3.2, RFC 6582, RFC 6675).
 #[derive(Clone, Copy, PartialEq)]
@@ -843,16 +613,12 @@ struct TcpHdr {
     dst_port: [u8; 2],
     seq:      [u8; 4],
     ack:      [u8; 4],
-    data_off: u8,     // header length in 32-bit words (high 4 bits)
+    data_off: u8,     // high 4 bits: header length in 32-bit words
     flags:    u8,
     window:   [u8; 2],
     checksum: [u8; 2],
     urgent:   [u8; 2],
 }
-
-// ---------------------------------------------------------------------------
-// Out-of-order segment buffer
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 struct OooSegment {
@@ -868,10 +634,6 @@ impl OooSegment {
     }
 }
 
-// ---------------------------------------------------------------------------
-// TcpConn
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy)]
 pub struct TcpConn {
     pub state:        TcpState,
@@ -881,49 +643,36 @@ pub struct TcpConn {
     pub remote_port:  u16,
     pub seq:          u32,
     pub ack:          u32,
-    pub was_accepted: bool,   // socket_accept() has claimed this slot
+    pub was_accepted: bool,   // `socket_accept` has claimed this slot
     pub rx_buf:       [u8; TCP_BUF_SIZE],
     pub rx_head:      usize,
     pub rx_tail:      usize,
 
-    // --- Send queue and retransmission (RFC 793 §3.7, RFC 6298) ---
-    /// SND.UNA, the oldest byte the peer has not acknowledged. `seq` is
-    /// SND.NXT; the bytes between the two are in flight, and "anything
-    /// unacknowledged" is exactly `snd_una != seq` — there is no separate
-    /// flag to disagree with it.
+    /// SND.UNA. `seq` is SND.NXT; in-flight is exactly `snd_una != seq`.
     snd_una:          u32,
-    /// Every byte in flight, once, as a ring: the byte at SND.UNA is at
-    /// `tx_head`. Retransmissions are cut from here, from SND.UNA, rather than
-    /// replayed from per-segment copies — so a retransmission may carry more
-    /// than the segment that was lost, as Linux's does, and a SACKed range is
-    /// skipped by arithmetic instead of by searching copies.
+    /// Bytes in flight, once. SND.UNA is at `tx_head`; a resend is cut from
+    /// here, and a SACKed range is skipped by arithmetic.
     tx_buf:           [u8; TCP_SND_BUF_SIZE],
     tx_head:          usize,
-    /// When the retransmission timer was last (re)started: on sending into
-    /// an empty queue (§5.1), on an ACK of new data (§5.3), on a timeout
-    /// (§5.6), and on an ACK reporting new SACKed bytes during SACK recovery
-    /// (`process_ack`). In the handshake and FIN states it times those retries instead.
+    /// When the retransmission timer last started: a send into an empty queue,
+    /// an ACK of new data, a timeout, or new SACK during recovery. In the
+    /// handshake and FIN states it times those retries.
     retx_time:        u64,
     rto_ticks:        u64,            // current RTO in ticks
     srtt:             u64,            // smoothed RTT (×1000 fixed-point)
     rttvar:           u64,            // RTT variance (×1000 fixed-point)
-    /// Whether `srtt` and `rttvar` hold a measurement. A sample of 0 ticks —
-    /// an ACK in the tick its segment left — leaves `srtt` at 0, so `srtt`
-    /// itself cannot say whether one was taken.
+    /// Whether `srtt` holds a sample. A 0-tick RTT leaves `srtt` at 0, so the value cannot say.
     rtt_measured:     bool,
     /// Consecutive timeouts without the peer acknowledging anything new.
     retx_count:       u8,
-    /// One segment is timed at a time (RFC 6298 §3): `rtt_seq` is the
-    /// sequence just past it and `rtt_time` when it left. Cleared by any
-    /// retransmission, which is Karn's algorithm: an ACK after a
-    /// retransmission cannot say which transmission it answers.
+    /// One segment is timed (RFC 6298 §3): `rtt_seq` is just past it. Cleared on
+    /// any resend (Karn): that ACK cannot say which copy it answers.
     rtt_on:           bool,
     rtt_seq:          u32,
     rtt_time:         u64,
 
-    // --- Keep-alive ---
-    last_activity:    u64,            // last rx/tx timestamp (ticks)
-    keepalive_probes: u8,             // probes sent without reply
+    last_activity:    u64,            // last rx/tx, ticks
+    keepalive_probes: u8,             // probes sent without a reply
     /// Tick at which the current persist cycle last probed, 0 when the peer's
     /// window is open. Kept separate from `last_activity` because a probe IS
     /// activity, and folding them would let the keepalive timer and this one
@@ -936,8 +685,7 @@ pub struct TcpConn {
     /// any inbound segment, NOT by a window that is still zero.
     persist_probes:   u8,
 
-    // --- Congestion control (RFC 5681, RFC 6582) ---
-    cwnd:             u32,            // congestion window (bytes)
+    cwnd:             u32,            // congestion window, bytes
     ssthresh:         u32,            // slow-start threshold
     dup_ack_count:    u8,             // duplicate ACK counter
     recovery:         Recovery,
@@ -964,24 +712,17 @@ pub struct TcpConn {
     /// none has. See `INVALID_ACK_INTERVAL_MS`.
     last_invalid_ack: u64,
 
-    // --- MSS negotiation ---
-    remote_mss:       u16,            // MSS advertised by remote peer
+    remote_mss:       u16,
     /// The MSS the path allows as far as this connection has learned; 0 until
     /// an ICMP Fragmentation Needed (`icmp_frag_needed`) or a black-hole
     /// timeout (`tcp_tick`) lowers it. Only ever lowered. Kept apart from
     /// `remote_mss`, which records what the peer advertised.
     pmtu_mss:         u16,
 
-    // --- Peer's advertised receive window (RFC 793 SND.WND) ---
-    /// Last advertised receive window from the peer, in BYTES — already
-    /// multiplied by `snd_wscale`. Bound on how many bytes we can have in
-    /// flight. Updated on every inbound ACK.
-    /// Pre-fix: not stored at all; sender ignored the peer's window
-    /// and could overshoot it, causing the peer to drop segments.
+    /// Peer's window in bytes, already scaled by `snd_wscale` (RFC 793 SND.WND). Bounds bytes in flight.
     remote_window:    u32,
 
-    // --- Window scaling (RFC 7323) ---
-    /// Both SYNs carried a Window Scale option. Kept apart from the shifts
+    /// Both SYNs carried Window Scale. Kept apart from the shifts
     /// because a negotiated shift may legitimately be 0, and because a
     /// SYN-ACK retransmission must repeat exactly the options the first one
     /// carried.
@@ -993,12 +734,10 @@ pub struct TcpConn {
     /// 0 unless `wscale_ok`.
     rcv_wscale:       u8,
 
-    // --- SACK (RFC 2018) ---
     /// Both SYNs carried SACK-Permitted, so our ACKs may carry SACK blocks.
     sack_ok:          bool,
 
-    // --- Timestamps (RFC 7323) ---
-    /// Both SYNs carried the Timestamps option: every segment after the
+    /// Both SYNs carried Timestamps: every segment after the
     /// handshake carries it too (§3.2), PAWS applies (§5) and every ACK of
     /// new data is an RTT sample (§4).
     ts_ok:            bool,
@@ -1014,8 +753,7 @@ pub struct TcpConn {
     /// Last.ACK.sent (§4.3): the acknowledgement our latest segment carried.
     ts_last_ack:      u32,
 
-    // --- ECN (RFC 3168) ---
-    /// Both ends agreed in the handshake: our new data leaves ECT(0), and the
+    /// Both ends agreed: new data leaves ECT(0), and the marks below apply.
     /// marks and echoes below apply.
     ecn_ok:           bool,
     /// A CE-marked segment arrived and the sender has not yet said it reacted
@@ -1028,18 +766,15 @@ pub struct TcpConn {
     /// window of data).
     ecn_recover:      u32,
 
-    // --- Out-of-order reassembly (F01) ---
     ooo_buf:          [OooSegment; OOO_MAX_SEGMENTS],
     /// Sequence of the most recent segment queued out of order. RFC 2018 §4
     /// puts the block holding it first, so a sender that reads only the first
     /// block still learns about the newest arrival.
     ooo_recent:       u32,
 
-    // --- FIN state machine (F01) ---
     fin_seq:          u32,            // sequence number of our FIN
     time_wait_start:  u64,            // tick when TimeWait began
 
-    // --- Delayed ACK (RFC 1122 §4.2.3.2, RFC 5681 §4.2) ---
     /// RCV.NXT has moved past what our last segment acknowledged and no ACK
     /// has left for it yet. Cleared by every segment we send that carries the
     /// current `ack` (see [`TcpConn::advertise`]).
@@ -1060,12 +795,9 @@ pub struct TcpConn {
     /// never late.
     rcv_adv:          u32,
 
-    /// Generation of this slot: bumped each time [`TcpLayer::alloc`] hands
-    /// the slot out. A [`TcpHandle`] carries the value it was issued with,
-    /// and every operation through a handle whose generation no longer
-    /// matches is refused, so a slot freed under its owner (a peer's RST, a
-    /// timer) and re-issued to someone else cannot be acted on through the
-    /// old owner's handle. Never reset: `reset_conn_state` leaves it alone.
+    /// Bumped each time [`TcpLayer::alloc`] hands the slot out. A [`TcpHandle`]
+    /// is refused once it no longer matches, so a slot freed under its owner
+    /// and reissued cannot be driven by the old handle. `reset_conn_state` leaves it.
     gen:              u32,
 }
 
@@ -1182,12 +914,11 @@ impl TcpConn {
         self.persist_time     = 0;
         self.persist_ticks    = 0;
         self.persist_probes   = 0;
-        // Set when the handshake completes and the SMSS is known
-        // (`open_window`): nothing is sent before that.
+        // Set in `open_window` once the SMSS is known. Nothing is sent before that.
         self.cwnd             = 0;
         self.ssthresh         = SSTHRESH_INITIAL;
         self.remote_mss       = TCP_DEFAULT_REMOTE_MSS;
-        // What one path allowed says nothing about the next connection's.
+        // The last connection's path says nothing about this one.
         self.pmtu_mss         = 0;
         self.rx_head          = 0;
         self.rx_tail          = 0;
@@ -1207,11 +938,8 @@ impl TcpConn {
         self.ecn_echo         = false;
         self.ecn_cwr          = false;
         self.ecn_recover      = 0;
-        // The out-of-order queue too. It was not cleared here, so a reused
-        // slot kept the previous connection's held segments: bytes from one
-        // peer that a flush could splice into another's stream if the new
-        // RCV.NXT ever reached their sequence, and ranges a SACK block would
-        // now report as received.
+        // A reused slot must not splice the previous connection's held bytes
+        // into this stream, or SACK them as received.
         for seg in self.ooo_buf.iter_mut() {
             seg.valid = false;
         }
@@ -1222,14 +950,8 @@ impl TcpConn {
         self.ack_due          = 0;
         self.rcv_unacked      = 0;
         self.rcv_adv          = 0;
-        // was NOT cleared here. `accept()` (below) hands a slot to the
-        // caller only `!was_accepted`, and this flag was cleared only on the
-        // RST arm and the SynRcvd reaper — never on an orderly close
-        // (`close()`/FIN teardown/`LastAck`→`Closed`). Both open paths call
-        // this fn (`connect` and the listener's SynRcvd setup), so clearing
-        // it here means every fresh connection — reused slot or not — starts
-        // unclaimed, and a listener that `accept()`s once is not permanently
-        // deaf to the next client landing in the same slot.
+        // A reused slot starts unclaimed. Otherwise one `accept` leaves the
+        // listener deaf to the next client in this slot.
         self.was_accepted     = false;
     }
 
@@ -1329,8 +1051,7 @@ impl TcpConn {
         } else {
             (IW_SEGMENTS * smss).min((2 * smss).max(IW_BYTES))
         }.min(TCP_SND_BUF_SIZE as u32);
-        // The handshake's retries are not the data's: the retransmission
-        // budget starts afresh.
+        // The handshake's retries are not the data's.
         self.retx_count = 0;
     }
 
@@ -1490,61 +1211,33 @@ pub fn flush_held_acks(due_only: bool) -> usize {
 
 impl TcpConn {
 
-    /// The largest receive window this connection can ever have advertised,
-    /// in bytes: what "in window" means for an inbound segment.
+    /// Largest window this connection can advertise: what "in window" means.
     ///
-    /// Without scaling that is 65535, exactly the constant every acceptability
-    /// check used before, so a connection that negotiated nothing — which
-    /// includes every peer that does not offer the option — keeps the same
-    /// blind-injection cost. With scaling it is the whole ring.
+    /// Unscaled, 65535, so a peer that did not offer the option keeps that
+    /// blind-injection cost. Scaled, the whole ring.
     fn rcv_wnd_max(&self) -> u32 {
         ((TCP_WINDOW_SIZE as u32) << self.rcv_wscale).min(TCP_BUF_SIZE as u32)
     }
 }
 
-// ---------------------------------------------------------------------------
-// TcpLayer
-// ---------------------------------------------------------------------------
-
 struct TcpLayer {
     conns:        ConnTable,
     our_mac:      [u8; 6],
     our_ip:       [u8; 4],
-    /// hint for `find_conn` — the slot it matched last time.
-    ///
-    /// `TcpConn` is 268 KB at the edge profile (38 KB at fleet), so a plain
-    /// linear scan of `conns` touches one cache line per slot at a stride
-    /// far larger than any prefetcher follows — every inbound segment paid
-    /// that, up to `TCP_MAX_CONNS` touches (8 at edge, 1024 at fleet), under
-    /// the single global lock every OTHER inbound segment is also waiting
-    /// on. TCP traffic is bursty per-connection: many consecutive segments
-    /// share the same 4-tuple, so checking this slot first turns the common
-    /// case into ONE touch instead of the whole table.
-    ///
-    /// Purely a hint, never trusted blind: `find_conn` re-checks the
-    /// 4-tuple (and that the slot is not `Closed`) before returning it, so
-    /// a stale value — the slot closed, or was reused for a different
-    /// peer — costs exactly the fallback scan below, never a wrong answer.
-    /// `TCP_MAX_CONNS` itself is the "no hint yet" sentinel (`new()`'s
-    /// value), since it is never a valid index.
+    /// Slot `find_conn` matched last. A `TcpConn` is far larger than a cache
+    /// line, and bursts share a 4-tuple, so the common case is one touch.
+    /// Re-checked before use; `TCP_MAX_CONNS` means none yet.
     last_matched: usize,
     /// Next offset into the ephemeral port range ([`TcpLayer::ephemeral_port`]);
     /// seeded from boot entropy by [`isn_secret_seed`].
     eph_next:     u32,
 }
 
-/// Slots `find_conn` actually examined (hint check + fallback scan combined),
-/// summed since boot. Exists so a host test can measure exactly what M26
-/// changed — this crate has no cycle counter or `-icount` on the host,
-/// where neither instructions nor a hardware cache-miss counter exist, but
-/// "how many slots did the lookup touch" is countable in Rust alone and is
-/// the number the fix claims to move.
+/// Slots `find_conn` examined since boot (hint check plus the fallback scan).
 static FIND_CONN_SLOT_TOUCHES: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-/// Read [`FIND_CONN_SLOT_TOUCHES`]. `pub` so `tests/host/net-tests` (which pulls
-/// this file in whole via `#[path]`) can read it directly, the same as any
-/// other function here.
+/// [`FIND_CONN_SLOT_TOUCHES`]. Public because host tests `#[path]`-include this file.
 pub fn find_conn_slot_touches() -> u64 {
     FIND_CONN_SLOT_TOUCHES.load(core::sync::atomic::Ordering::Relaxed)
 }
@@ -1698,13 +1391,10 @@ const EPHEMERAL_SPAN: u32 = EPHEMERAL_MAX as u32 - EPHEMERAL_MIN as u32 + 1;
 /// One TCP connection, as its owner holds it: the slot and the generation the
 /// slot had when it was issued (see `TcpConn::gen`).
 ///
-/// **The only way to reach a connection from outside this crate.** Every
-/// operation on a handle whose slot has since been freed and re-issued is a
-/// no-op: `close`/`abort` do nothing, `send` and `recv`
-/// answer -1, `state` answers `Closed`. A bare slot index has no such check:
-/// a kernel task that closed "its" slot after a wait closed whichever
-/// connection held the slot by then -- the companion link's, after a refused
-/// connect let RST free the slot and the link's dial took it.
+/// The only way to reach a connection from outside this crate. A handle whose
+/// slot was freed and reissued is a no-op (`send`/`recv` answer -1, `state`
+/// answers `Closed`). A bare slot index is not: closing it after a wait
+/// closes whoever holds the slot by then.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TcpHandle {
     slot: u32,
@@ -1811,26 +1501,12 @@ impl TcpCell {
 
 static TCP: TcpCell = TcpCell(SpinLock::new(TcpLayer::new()));
 
-// ---------------------------------------------------------------------------
-// ISN generation (RFC 6528)
-// ---------------------------------------------------------------------------
-
-/// ISN generator, RFC 6528: `ISN = M + F(localip, localport, remoteip,
-/// remoteport, secretkey)`. `M` is the 4 µs timer below; `F` is HMAC-SHA256
-/// keyed on `ISN_SECRET`, taking the 4-tuple as its message.
+/// RFC 6528: `ISN = M + F(4-tuple, secret)`. `M` is the timer below; `F` is HMAC-SHA256.
 ///
-/// this replaced an invertible FNV-1a hash (each step a bijection
-/// mod 2^32) over the same inputs. FNV is not the keyed cryptographic hash
-/// RFC 6528 §3 asks for — one observed ISN let an attacker subtract the
-/// (bounded, low-variance) time term and invert every FNV step in order to
-/// recover the 32-bit secret, after which the ISN for any other 4-tuple was
-/// just another hash computation. HMAC-SHA256 has no such inversion: only
-/// the low 32 bits of the 256-bit MAC are used, and a preimage attack on
-/// those is the same cost as guessing them outright.
-///
-/// The next 32 bits are the connection's Timestamps offset (RFC 7323 §7.1),
-/// returned second: one keyed hash gives both, and neither says anything
-/// about the other.
+/// FNV-1a is a bijection, so one ISN minus the time term recovers a 32-bit key
+/// and every other 4-tuple. Only the low 32 bits of the MAC are the ISN, so a
+/// preimage costs a guess. The next 32 bits are the Timestamps offset
+/// (RFC 7323 §7.1): one hash, and neither value says anything about the other.
 fn generate_isn(src_ip: &IpAddr, dst_ip: &IpAddr, src_port: u16, dst_port: u16) -> (u32, u32) {
     let sp = src_port.to_be_bytes();
     let dp = dst_port.to_be_bytes();
@@ -1842,15 +1518,10 @@ fn generate_isn(src_ip: &IpAddr, dst_ip: &IpAddr, src_port: u16, dst_port: u16) 
     let h = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
     let ts_off = u32::from_le_bytes([mac[4], mac[5], mac[6], mac[7]]);
 
-    // Add time component for uniqueness across reboots and so an ISN never
-    // repeats for the same 4-tuple within one boot even if F() ever did.
+    // Time, so the same 4-tuple does not repeat an ISN within a boot or across one.
     let ticks = azos_time::now();
     (h.wrapping_add(ticks as u32), ts_off)
 }
-
-// ---------------------------------------------------------------------------
-// SYN cookies (RFC 4987 §3.6)
-// ---------------------------------------------------------------------------
 
 /// Kconfig `TCP_SYNCOOKIES`: a listener whose half-open slots are all taken
 /// answers a SYN with a cookie instead of reaping its oldest half-open slot.
@@ -2052,10 +1723,6 @@ fn cookie_accept(local: &IpAddr, remote: &IpAddr, lport: u16, rport: u16, seq: u
     Some(idx)
 }
 
-// ---------------------------------------------------------------------------
-// MSS option parsing
-// ---------------------------------------------------------------------------
-
 /// What a peer's SYN or SYN-ACK offered.
 #[derive(Clone, Copy)]
 struct SynOptions {
@@ -2200,12 +1867,6 @@ fn parse_ts(opts: &[u8]) -> Option<(u32, u32)> {
     Some((u32::from_be_bytes([v[0], v[1], v[2], v[3]]), u32::from_be_bytes([v[4], v[5], v[6], v[7]])))
 }
 
-// ---------------------------------------------------------------------------
-// Sequence number validation
-// ---------------------------------------------------------------------------
-
-
-
 /// Is `ack` inside `[SND.UNA - MAX.SND.WND, SND.NXT]` (RFC 5961 §5.2)?
 ///
 /// Inclusive at both ends: a pure window update legitimately carries
@@ -2230,39 +1891,15 @@ fn ack_credible(idx: usize, flags: u8, ack_num: u32) -> bool {
     ack_acceptable(ack_num, c.snd_una, c.seq.wrapping_add(1))
 }
 
-/// RFC 793 §3.3 acceptability test for a segment on a synchronised connection.
+/// RFC 793 §3.3 acceptability for a synchronised connection. Every segment, not only data.
 ///
-/// Every inbound segment must pass this — not only the ones carrying data.
-/// The window check used to sit inside `if !payload.is_empty()`, so a
-/// payload-free segment skipped it entirely and still reached the ACK
-/// processing that stores the peer's advertised window: a single spoofed bare
-/// ACK advertising window 0 stopped the transmit side forever (`send_data`
-/// returns 0 on a closed window) while the connection went on looking healthy.
-/// The same unchecked path drove `dup_ack_count` and the congestion window.
-///
-/// With this in place, an off-path attacker who has already guessed the
-/// 4-tuple must additionally land `seq` inside a 64 KiB window out of the
-/// 2^32 sequence space — the whole ring on a connection that negotiated window
-/// scaling, because that is the window we really offer there (128 KiB on
-/// edge; a ring below 64 KiB, as on fleet, caps both).
-///
-/// The window used is `rcv_wnd_max`, not the live advertised window: it is a
-/// superset of what we have really advertised, which keeps legitimate peers
-/// (retransmissions, segments in flight when our window shrank) from being
-/// rejected while still costing a blind attacker ~2^16 (~2^15 scaled).
-///
-/// `seg_len` counts a FIN as one byte. The RFC's table has four cases, and the
-/// one that matters in practice is the last: a segment whose FIRST byte is
-/// behind RCV.NXT but whose LAST is not. That is an ordinary retransmission
-/// that overlaps what already arrived, and testing the first byte alone
-/// dropped it in silence. `process_inbound_payload` trims the front.
-///
-/// A zero-length segment at `RCV.NXT - 1` — the keep-alive probe, and our own
-/// persist probe — is NOT acceptable. It used to be, as an exception, on the
-/// reasoning that a node dropping the other's probes would be torn down by
-/// its keep-alive timer. Accepting it did not help that: a probe asks for an
-/// answer, and nothing answered. The caller now replies to every unacceptable
-/// segment with an ACK (RFC 793 §3.9), which is the answer the probe wants.
+/// A bare ACK that skips this still stores the advertised window: window 0
+/// stops `send_data` while the connection looks healthy, and it drives
+/// `dup_ack_count`. The window is `rcv_wnd_max`, a superset of what was
+/// advertised, so a retransmission that overlaps RCV.NXT is kept and a blind
+/// attacker still faces ~2^16. `seg_len` counts a FIN. A zero-length segment
+/// at `RCV.NXT - 1` (keep-alive, persist) is not acceptable; the caller ACKs
+/// every unacceptable segment (RFC 793 §3.9), which is the answer the probe wants.
 fn segment_acceptable(seq_num: u32, seg_len: usize, rcv_nxt: u32, rcv_wnd: u32) -> bool {
     if seq_in_window(seq_num, rcv_nxt, rcv_wnd) {
         return true;
@@ -2271,11 +1908,7 @@ fn segment_acceptable(seq_num: u32, seg_len: usize, rcv_nxt: u32, rcv_wnd: u32) 
         && seq_in_window(seq_num.wrapping_add(seg_len as u32 - 1), rcv_nxt, rcv_wnd)
 }
 
-// ---------------------------------------------------------------------------
-// RTT / RTO update (RFC 6298)
-// ---------------------------------------------------------------------------
-
-/// Update SRTT, RTTVAR, and RTO from a measured RTT sample.
+/// Update SRTT, RTTVAR, and RTO from one sample.
 fn update_rtt(conn: &mut TcpConn, measured_ticks: u64) {
     let r = measured_ticks * RTT_SCALE; // scale to fixed-point
 
@@ -2286,22 +1919,18 @@ fn update_rtt(conn: &mut TcpConn, measured_ticks: u64) {
         conn.rttvar = r / 2;
         conn.rtt_measured = true;
     } else {
-        // RTTVAR = (1 - beta) * RTTVAR + beta * |SRTT - R|
         let diff = if conn.srtt > r { conn.srtt - r } else { r - conn.srtt };
         conn.rttvar = (conn.rttvar * (RTTVAR_BETA_INV - 1) + diff) / RTTVAR_BETA_INV;
 
-        // SRTT = (1 - alpha) * SRTT + alpha * R
         conn.srtt = (conn.srtt * (SRTT_ALPHA_INV - 1) + r) / SRTT_ALPHA_INV;
     }
 
-    // RTO = SRTT + max(G, 4 * RTTVAR, RTO_VAR_FLOOR). G, 1 ms, is below the
-    // floor; it stays because RFC 6298 §2.3 writes the term with it.
+    // SRTT + max(G, 4*RTTVAR, floor). G is below the floor; RFC 6298 §2.3 still writes it.
     let rttvar_component = conn.rttvar * 4 / RTT_SCALE;
     let floor = CLOCK_GRANULARITY_TICKS.max(RTO_VAR_FLOOR_MS * TICKS_PER_MS);
     let k_rttvar = if rttvar_component > floor { rttvar_component } else { floor };
     let rto = conn.srtt / RTT_SCALE + k_rttvar;
 
-    // Clamp to [RTO_MIN, RTO_MAX]
     let rto_min = RTO_MIN_MS * TICKS_PER_MS;
     let rto_max = RTO_MAX_MS * TICKS_PER_MS;
     conn.rto_ticks = if rto < rto_min {
@@ -2313,11 +1942,7 @@ fn update_rtt(conn: &mut TcpConn, measured_ticks: u64) {
     };
 }
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
-/// Configure the TCP layer with our network addresses.
+/// Configure the TCP layer with our addresses.
 pub fn init(mac: [u8; 6], ip: [u8; 4]) {
     isn_secret_from_pool();
     let mut t = TCP.lock();
@@ -2325,25 +1950,16 @@ pub fn init(mac: [u8; 6], ip: [u8; 4]) {
     t.our_ip  = ip;
 }
 
-/// Re-point the TCP layer at a new local address.
+/// Point TCP at a new local address.
 ///
-/// TCP keeps its own copy of the address because every segment needs it for the
-/// pseudo-header. `init` used to be the only writer, so anything that changed
-/// the address afterwards — DHCP is the one that matters — left TCP building
-/// and verifying checksums against the OLD address while the rest of the stack
-/// had moved on. Symptom: every TCP segment silently fails checksum and the
-/// connection never establishes, with no error anywhere.
-///
-/// Called from `net_set_ip`, so callers configure the address in one place.
-/// Changing the address with connections live is not meaningful — existing
-/// slots keep the endpoints they were opened with — but at boot, which is when
-/// DHCP runs, there are none.
+/// Every segment checksums against this copy. DHCP changes the address after
+/// `init`; a stale copy fails every checksum with no other error. Live slots
+/// keep the endpoints they were opened with. Called from `net_set_ip`.
 pub fn set_our_ip(ip: [u8; 4]) {
     let mut t = TCP.lock();
     t.our_ip = ip;
 }
 
-/// Listen on a port.  Returns connection slot index or -1 on failure.
 /// Listen on `port`. Returns the slot index or -1. By slot: for this crate's
 /// host tests; everything else holds a [`TcpHandle`] ([`TcpHandle::listen`]).
 #[allow(dead_code)]
@@ -2383,13 +1999,9 @@ fn listen_h(port: u16, v6: bool) -> Option<TcpHandle> {
 /// -1 also when another slot holds the same 4-tuple in any state but
 /// `TimeWait` (see below); the caller retries once that connection is gone.
 ///
-/// **First-SYN behavior**: this function does NOT block on ARP — if the
-/// destination MAC is not cached, `ip::send` returns -1, the SYN is dropped
-/// silently, and the caller must retry (typically via the companion-task's
-/// outer reconnect loop).  Use `connect_with_yield` instead for a
-/// blocking-with-yield variant that issues the SYN only once ARP has
-/// resolved, eliminating the "first attempt always stalls" pattern under
-/// SLIRP/QEMU.
+/// Does not block on ARP. `ip::send` queues an unresolved frame and the
+/// retransmission timer starts at queue time, so a slow reply can retransmit
+/// a SYN that never left. [`connect_with_yield`] resolves first.
 ///
 /// `src_port == 0` picks a free port from the ephemeral range under the same
 /// lock hold that takes the slot ([`TcpLayer::ephemeral_port`]); -1 when the
@@ -2418,17 +2030,9 @@ fn connect_h<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> Option
     let mac = t.our_mac;
     let src_port = if src_port == 0 { t.ephemeral_port()? } else { src_port };
 
-    // **A 4-tuple held by a live connection refuses the connect.** A 4-tuple
-    // names one connection (RFC 793 §2.7), and an OPEN of one that exists is
-    // an error (§3.9). The case that arrives in practice is a redial from a
-    // fixed local port while the old connection is still closing (FIN-WAIT-1,
-    // FIN-WAIT-2, LAST-ACK): `alloc` handed out a second slot, `find_conn`
-    // kept routing the 4-tuple to the old one, and the new slot sat in
-    // SYN-SENT while its SYN-ACK was dropped or answered with the old
-    // connection's numbers. Linux refuses the same connect (EADDRNOTAVAIL).
-    // The caller retries; the old connection's own teardown bounds the wait,
-    // and TIME-WAIT below does not refuse at all. Aborting the old connection
-    // instead would reset the peer and discard whatever it had not yet read.
+    // A live connection already holds this 4-tuple (RFC 793 §2.7, §3.9).
+    // A second slot would not be the one `find_conn` returns. TIME-WAIT is
+    // reclaimed below. Aborting the closing one would RST the peer.
     for c in t.conns.iter() {
         if c.state != TcpState::Closed
             && c.state != TcpState::Listen
@@ -2441,19 +2045,10 @@ fn connect_h<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> Option
         }
     }
 
-    // **A 4-tuple still in TIME-WAIT is reclaimed, not duplicated.** The companion
-    // link dials from a fixed local port, so after `close()` from Established
-    // its reconnect names exactly the 4-tuple our old slot holds for
-    // `TIME_WAIT_MS`. Nothing checked: `alloc` handed out a second slot for
-    // the same 4-tuple, `find_conn` returns whichever has the lower index, and
-    // when that was the TIME-WAIT slot the SYN-ACK was swallowed by its arm —
-    // the handshake stalled until the old slot expired.
-    //
-    // What TIME-WAIT protects is the new incarnation from segments of the old
-    // one. We choose the new ISS, so we can place it past every sequence
-    // number the old connection used — its FIN was the last — and strictly
-    // past the RCV.NXT a peer holding its own TIME-WAIT compares a SYN against
-    // (RFC 1122 §4.2.2.13). RFC 6191 rests the same reuse on the same rule.
+    // TIME-WAIT for this 4-tuple is reclaimed, not duplicated. The new ISS is
+    // placed past every sequence the previous connection used (its FIN was
+    // the last) and past the RCV.NXT a peer in TIME-WAIT compares a SYN
+    // against (RFC 1122 §4.2.2.13, RFC 6191).
     let mut iss_floor: Option<u32> = None;
     for c in t.conns.iter_mut() {
         if c.state == TcpState::TimeWait
@@ -2486,7 +2081,6 @@ fn connect_h<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> Option
     t.conns[idx].ts_off = ts_off;
     let tsval = t.conns[idx].ts_val(azos_time::now());
 
-    // Send SYN with MSS, Window Scale, SACK-Permitted and Timestamps
     send_syn_segment(&mac, &ip, &dst_ip, src_port, dst_port, ECN_SETUP_SYN, seq, 0,
                      SynOffer::all(tsval));
     drop(t);
@@ -2496,26 +2090,13 @@ fn connect_h<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> Option
     Some(h)
 }
 
-/// Like `connect`, but yields until the ARP cache has the destination MAC
-/// before issuing the SYN.
+/// [`connect`] after the peer's MAC is in the ARP cache.
 ///
-/// Corrected: this doc used to say the first
-/// `ip::send` inside `crate::send_syn_segment` "would normally trigger an
-/// ARP request and return -1" on a cold cache — stale. `ip::send` queues an
-/// unresolved frame instead of dropping it (see its own doc), so a plain
-/// `connect()` SYN is no longer lost on an ARP miss either. What this
-/// function still buys over that: the queued SYN waits for
-/// `arp::arp_resolved` to release it, on no particular schedule relative to
-/// this function's own budget, and it still counts as "sent" for `tcp_tick`'s
-/// retransmission timer the instant it is queued — so a slow ARP reply can
-/// make the very first retransmission fire before the original frame ever
-/// reached the wire. Resolving up front, then calling the standard
-/// `connect` (which now hits the populated cache and sends the SYN in one
-/// pass), keeps the SYN and its retransmission clock in step.
-///
-/// `yield_fn` is injected to keep `crates/net/stack` scheduler-agnostic — same
-/// pattern as `send_all_with_yield`.  Falls back to the non-blocking
-/// `connect` after [`CONNECT_ARP_BUDGET_US`] to bound worst-case latency.
+/// `ip::send` queues an unresolved frame and the retransmission timer starts
+/// at queue time, so a slow ARP reply can retransmit a SYN that never left.
+/// Resolving first keeps the SYN and that clock in step. Falls back to
+/// [`connect`] after [`CONNECT_ARP_BUDGET_US`]. `yield_fn` keeps this crate
+/// off the scheduler.
 #[allow(dead_code)]
 pub(crate) fn connect_with_yield<A: Into<IpAddr>, F: FnMut()>(
     dst_ip:   A,
@@ -2533,15 +2114,10 @@ fn connect_with_yield_h<A: Into<IpAddr>, F: FnMut()>(
     mut yield_fn: F,
 ) -> Option<TcpHandle> {
     let dst_ip: IpAddr = dst_ip.into();
-    // Snapshot our addresses to issue the ARP request without holding TCP.lock.
+    // Copy the addresses out so the ARP request does not hold `TCP.lock`.
     let (our_mac, our_ip) = { let t = TCP.lock(); (t.our_mac, t.our_ip) };
 
-    // If the cache already has the entry (subsequent connects, gateway hot),
-    // skip the resolution step entirely.
-    // If we time out, fall through to plain `connect` anyway — it'll fire
-    // another ARP and return SynSent; the caller's reconnect loop is still the
-    // last-resort fallback.
-    // IPv6 has no ARP; its frames leave without a resolution step.
+    // A timeout still calls `connect`. IPv6 has no ARP.
     if let IpAddr::V4(d) = dst_ip {
         let _ = resolve_peer_mac(&our_mac, &our_ip, &d, CONNECT_ARP_BUDGET_US, &mut yield_fn);
     }
@@ -2549,37 +2125,15 @@ fn connect_with_yield_h<A: Into<IpAddr>, F: FnMut()>(
     connect_h(dst_ip, dst_port, src_port)
 }
 
-/// Wall-clock budget for resolving the peer's MAC before a DATA segment, in µs.
+/// Budget for resolving the peer's MAC before a DATA segment, in µs.
 ///
-/// **Derived from the deadlines on this path, then checked against a
-/// measurement** — neither half alone was enough.
-///
-/// The deadlines: `rt_motor_task`'s watchdog SAFE-STOPs after 500 ms without a
-/// command, and `companion_client` runs its loop every 50 ms. A send that blocks
-/// for a loop period delays one command; one that blocks for the watchdog
-/// interval stops the robot. So the ceiling is an order of magnitude under the
-/// watchdog, and at most one loop period.
-///
-/// The measurement (`arp-timing`, with the ARP microbenchmarks
-/// restored to wiping the live cache as a hostile load): resolution completed
-/// in **9 428 µs and 9 742 µs** over two runs, ~5 700 yields each. So 50 ms is
-/// ~5x the observed worst case, and the earlier 500-yield budget failed simply
-/// because ~5 700 were needed.
-///
-/// **On real hardware this number is wrong and must be re-measured.** ARP
-/// answers in tens of µs there; ~9.5 ms is QEMU TCG. Build with `arp-timing`
-/// and read `[ARPTIME]` — that is what the feature is for.
-// NOTE: the layer below no longer LOSES a packet on an ARP miss —
-// `ip::send` queues it and delivers it when the reply lands. That makes this
-// pre-resolve an optimisation (it keeps the segment in order and avoids a
-// round trip's worth of latency on the first send) rather than the difference
-// between a datagram arriving and vanishing. The budget below is still a QEMU
-// number and still needs measuring on the board.
+/// `rt_motor_task` SAFE-STOPs after 500 ms without a command; `companion_client`
+/// loops every 50 ms, so this is one loop period. ~10 ms is QEMU TCG; hardware
+/// answers in tens of µs — re-measure with `arp-timing` (`[ARPTIME]`).
+/// `ip::send` queues an ARP miss, so this only keeps the segment in order.
 pub const SEND_ARP_BUDGET_US: u64 = 50_000;
 
-/// Same, for `connect`. Larger because connecting is a one-off that no control
-/// loop is waiting on, and the old count was documented as "a fraction of a
-/// second under QEMU".
+/// Same, for `connect`. Larger: no control loop is waiting on it.
 pub const CONNECT_ARP_BUDGET_US: u64 = 500_000;
 
 /// Fail-safe iteration cap for [`resolve_peer_mac`]. Not the budget — the
@@ -2587,30 +2141,12 @@ pub const CONNECT_ARP_BUDGET_US: u64 = 500_000;
 /// the loop into a hang.
 pub const ARP_RESOLVE_SPIN_CAP: u32 = 5_000_000;
 
-/// [`send_data`], but resolve the peer's MAC first if the ARP cache has lost it.
+/// [`send_data`] after resolving an IPv4 peer whose MAC the cache has lost.
 ///
-/// **The defect this closes.** `ip::send` answers an ARP miss by emitting a
-/// request and returning -1, and `send_data` turns any transmit failure into
-/// -1 — which reaches ring 3 as a fatal error. `companion_client` treats any
-/// negative as fatal and tears down a healthy `Established` connection over a
-/// cache miss. Measured: the ARP microbenchmarks were evicting the
-/// gateway's entry, and the symptom read as a TCP transport bug three layers
-/// away.
-///
-/// `connect_with_yield` has done exactly this since it was written, and its
-/// doc says why — "the first `ip::send` would normally trigger an ARP request
-/// and return -1". The data path never got the same treatment.
-///
-/// **Why pre-resolve instead of reporting the transient.** Returning 0
-/// ("retry later", which is what this function already answers for a closed
-/// peer window and for a full send window) was considered and REJECTED:
-/// callers that read 0 as success — `companion_client` does —
-/// would silently drop the frame, trading a visible failure for silent data
-/// loss. Pre-resolving keeps the return contract untouched, so no existing
-/// caller changes behaviour.
-///
-/// **Cost in the common case: one cache lookup.** The yield loop is entered
-/// only on a miss.
+/// A queued ARP miss still starts the retransmission timer before the frame
+/// is on the wire. Callers that treat any negative as fatal must not see that
+/// miss as a dead connection. Returning 0 was rejected: some of them read 0
+/// as success and would drop the bytes. A hit is one lookup.
 pub(crate) fn send_data_with_yield<F: FnMut()>(r: impl Into<Ref>, data: &[u8], mut yield_fn: F) -> i32 {
     let r = r.into();
     let (our_mac, our_ip, dst_ip) = {
@@ -2620,47 +2156,23 @@ pub(crate) fn send_data_with_yield<F: FnMut()>(r: impl Into<Ref>, data: &[u8], m
     };
     // IPv6 has no ARP; its frames leave without a resolution step.
     let IpAddr::V4(dst_ip) = dst_ip else { return send_data(r, data) };
-    // Timed out: fall through anyway. `send_data` will fire another ARP through
-    // `ip::send` and report the failure as it always did — this makes the
-    // common miss survivable, it does not promise delivery to a peer that never
-    // answers.
+    // A timeout still sends. This survives a slow reply; it does not promise one.
     let _ = resolve_peer_mac(&our_mac, &our_ip, &dst_ip, SEND_ARP_BUDGET_US, &mut yield_fn);
     send_data(r, data)
 }
 
-/// Resolve the peer's MAC, bounded in TIME, before a segment goes out.
+/// Resolve the peer's MAC before `budget_us`, not a yield count.
 ///
-/// **Shared by `connect_with_yield` and `send_data_with_yield`**, which had
-/// the same loop written twice with two different yield-count constants.
-///
-/// **Why a deadline and not a yield count.** Both budgets used to be counts,
-/// and a count is not a bound on anything a robot cares about: one yield costs
-/// tens of µs on hardware and orders of magnitude more under QEMU TCG, so the
-/// same constant meant two unrelated stalls. `send` sits on the actuation path
-/// — `rt_motor_task`'s watchdog SAFE-STOPs the machine after 500 ms without a
-/// command, and `companion_client` drives its loop at 50 ms — so the question that
-/// matters is "how long can this block", and only a clock answers it.
-///
-/// **The iteration cap is a fail-safe, not the budget.** If the timer ever
-/// stops advancing, a pure deadline loop spins forever; this cannot. It is set
-/// far above any realistic count so the deadline is what normally ends the
-/// loop.
-///
-/// Returns `true` if the MAC is in the cache when it gives up.
+/// A yield is tens of µs on hardware and far more under QEMU, so a count is
+/// not a stall bound. [`ARP_RESOLVE_SPIN_CAP`] only stops a timer that has
+/// stopped. Returns whether the MAC is cached when this gives up.
 fn resolve_peer_mac<F: FnMut()>(
     our_mac: &[u8; 6], our_ip: &[u8; 4], dst_ip: &[u8; 4],
     budget_us: u64, mut yield_fn: F,
 ) -> bool {
-    // `lookup_solicited_verified`, not `lookup` — an
-    // unsolicited entry (planted by a request nobody asked,
-    // `arp::learn_unsolicited`) must not short-circuit resolution for a
-    // connection WE are opening. Before this, one crafted request claiming
-    // to be `dst_ip`, sent before this dial ever ran, was enough: `lookup`
-    // returned it, no request went out, and the SYN below went straight to
-    // the attacker. Now a fresh, solicited request always goes out when the
-    // only thing cached is unsolicited. `_verified` additionally fires a
-    // NUD-style unicast re-check when the cached entry, though solicited, has
-    // gone stale (`ARP_REACHABLE_TICKS`) — see its own doc.
+    // Solicited and fresh only. An unsolicited entry must not answer a dial
+    // we are opening: one forged request would send the SYN to the attacker.
+    // A stale solicited entry gets a unicast re-check (`ARP_REACHABLE_TICKS`).
     if crate::arp::lookup_solicited_verified(our_mac, our_ip, dst_ip).is_some() { return true; }
     // registered before the request leaves and before every look below,
     // so the reply's `arp::handle` wakes this task (see `crate::wait`).
@@ -2865,11 +2377,10 @@ fn send_data_inner(r: Ref, data: &[u8]) -> i32 {
     n as i32
 }
 
-/// Maximum number of `yield_fn` calls `send_all_with_yield` will spin before
-/// giving up.  Acts as a soft timeout — if the peer never advances cwnd /
-/// never ACKs, we don't loop forever.  Sized for tens of seconds under QEMU
-/// TCG (where each yield may cost ~milliseconds) and a few hundred ms on
-/// real hardware.
+/// Yields [`send_all_with_yield`] will spin before it gives up.
+///
+/// A yield is milliseconds under QEMU TCG and far less on hardware, so this
+/// is tens of seconds there and a few hundred milliseconds on a board.
 pub const SEND_ALL_MAX_YIELDS: u32 = 10_000;
 
 /// Is anything this connection sent still unacknowledged (SND.UNA != SND.NXT)?
@@ -2879,31 +2390,12 @@ pub(crate) fn is_unacked(r: impl Into<Ref>) -> bool {
     t.live(r) && t.conns[r.idx].flight() != 0
 }
 
-/// Send all bytes of `data`, looping over partial `send_data` calls.
+/// Hand every byte of `data` to [`send_data`], which sends at most one segment.
 ///
-/// `send_data` returns at most one TCP segment's worth (bounded by cwnd,
-/// remote MSS, or remote window — whichever is smallest).  Callers that
-/// trust the first return value drop every byte past the segment boundary
-/// (root cause of #39 / sensor-pump pt2).
-///
-/// This helper loops until all `data.len()` bytes have been handed to the
-/// stack OR the connection drops OR the yield budget is exhausted (timeout).
-///
-/// **It does not wait for an ACK between segments.** It used to, because the
-/// connection had a single retransmission slot and a second segment would
-/// have overwritten the first's only copy — and that wait is what made every
-/// kernel sender stop-and-wait whatever the window said. Every byte in flight
-/// is in the send ring now, so it sends as long as `send_data` accepts, and
-/// yields only when `send_data` answers 0: the window is full and an ACK has
-/// to open it.
-///
-/// `yield_fn` is injected (instead of pulling in `crates/core/sched`) to keep the
-/// `net` crate scheduler-agnostic.  Kernel callers pass
-/// `azos_sched::task_yield`; userspace can pass a syscall yield.
-///
-/// Returns bytes successfully sent (≤ `data.len()`).  Callers should check
-/// `sent < data.len()` to detect partial completion (rare — peer stall).
-/// "Sent" is "handed to the wire", not "acknowledged".
+/// Does not wait for an ACK between segments: the send ring holds every byte
+/// in flight, so a second segment does not overwrite the first. Yields only
+/// when `send_data` returns 0 (the window is full). `yield_fn` keeps this
+/// crate off the scheduler. Returns bytes handed to the wire, not acknowledged.
 pub(crate) fn send_all_with_yield<F: FnMut()>(
     r: impl Into<Ref>,
     data: &[u8],
@@ -2919,11 +2411,10 @@ pub(crate) fn send_all_with_yield<F: FnMut()>(
     while sent_total < data.len() && yields < SEND_ALL_MAX_YIELDS {
         let n = send_data(r, &data[sent_total..]);
         if n < 0 {
-            // Connection dropped or fd invalid — caller will observe partial.
             break;
         }
         if n == 0 {
-            // Peer window closed / cwnd not yet open — yield and retry.
+            // Window full.
             crate::net_tx_batch_end(batch);
             yield_fn();
             batch = crate::net_tx_batch_begin();
@@ -2996,7 +2487,7 @@ pub(crate) fn send_all_until<F: FnMut()>(
     sent_total
 }
 
-/// Read received data from a connection.  Returns bytes read, 0 if none.
+/// Bytes copied, 0 if none are queued, -1 if the connection is gone.
 pub(crate) fn recv(r: impl Into<Ref>, buf: &mut [u8]) -> i32 {
     let r = r.into();
     let n = recv_inner(r, buf);
@@ -3024,18 +2515,11 @@ fn recv_inner(r: Ref, buf: &mut [u8]) -> i32 {
             buf[i] = c.rx_buf[c.rx_head & TCP_BUF_MASK];
             c.rx_head = (c.rx_head + 1) & TCP_BUF_MASK;
         }
-        // Window update. It used to go out as a pure ACK on EVERY read
-        // that returned a byte. Now, with RFC 1122 §4.2.3.3's receiver SWS
-        // floor (the edge must move by min(ring/2, SMSS)):
-        // - at once when the peer is close to stalling on it: the window we
-        //   can offer is at least twice what is left of the one last
-        //   advertised (Linux's `tcp_cleanup_rbuf` rule), or this read
-        //   emptied the ring while an ACK for a pushed (PSH or short)
-        //   segment is held (the request was consumed, its ACK need not wait
-        //   for a reply to ride on);
-        // - otherwise held like a delayed ACK: the next data segment's ACK,
-        //   the end of the next poll pass or `TCP_DELACK_TICKS` carries it,
-        //   one update however many reads happened in between.
+        // Window update (RFC 1122 §4.2.3.3): the edge must move by
+        // min(ring/2, SMSS). Send it now when the peer is near stall (the
+        // offer is at least twice what the last ACK left) or this read emptied
+        // the ring while a pushed segment's ACK is held. Otherwise hold it
+        // like a delayed ACK, one update however many reads happened.
         let free     = rx_free_space(c) as u32;
         let left     = c.rcv_adv.wrapping_sub(c.ack);
         let left     = if left >= 1u32 << 31 { 0 } else { left };
@@ -3069,21 +2553,11 @@ fn recv_inner(r: Ref, buf: &mut [u8]) -> i32 {
     n as i32
 }
 
-/// Close a connection (proper FIN state machine — F01).
+/// RST the peer, then drop the slot.
 ///
-/// Established → send FIN → FinWait1 (active close)
-/// CloseWait  → send FIN → LastAck   (passive close response)
-/// Abort a connection: tell the peer, then drop the slot.
-///
-/// `close()` is the orderly teardown -- FIN, wait for the peer's FIN, TIME-WAIT
-/// -- and on any state other than `Established`/`CloseWait` it silently sets
-/// `Closed` and tells the peer nothing at all. That leaves a half-open peer
-/// with no way to learn the connection is gone until its own retransmission
-/// budget expires, which on a link carrying motor commands is minutes of an
-/// operator believing they still have a channel.
-///
-/// This is the other half: RST, immediately, no waiting. Use it when the
-/// connection is known bad rather than finished.
+/// [`close`] is the orderly FIN path, and outside `Established`/`CloseWait` it
+/// tells the peer nothing. A half-open peer then waits out its own
+/// retransmission budget. Use this when the connection is known bad.
 ///
 /// The RST carries `snd.nxt` because that is the sequence the peer's own
 /// acceptability check expects -- a reset outside the peer's window is
@@ -3132,24 +2606,13 @@ fn send_fin_and_advance(r: Ref) -> bool {
     send_segment(&mac, &ip, &dst_ip, src_port, dst_port, TCP_FIN | TCP_ACK | opts.flags, seq,
                  ack_val, &[], win, opts.get());
     let mut t = TCP.lock();
-    // Freed and re-issued while the FIN was going out (a RST on another
-    // hart): the FIN was this connection's last word; the slot's new owner
-    // keeps its state. `true`: the caller has nothing left to do either.
+    // Freed under us while the FIN was in flight: the new owner keeps its state.
     if !t.live(r) { return true; }
     t.conns[idx].fin_seq = seq;
     t.conns[idx].state   = next_state;
-    // Arm the teardown timer. Sending the FIN and setting the state is not
-    // enough -- nothing marks anything outstanding, so no branch of
-    // `tcp_tick` would ever resend it, and a single lost FIN left the slot in
-    // this state until reboot. Eight of those and the robot can neither dial
-    // out nor listen.
-    //
-    // Only with nothing in flight. With data outstanding the same two fields
-    // are that data's retransmission timer and its count of timeouts, and
-    // stamping them here would restart the timer at the moment of `close()`
-    // and hand a peer that has stopped answering a fresh set of backed-off
-    // retries. The FIN's timer starts instead when the last of that data is
-    // acknowledged: `process_ack` stamps both fields then.
+    // A lost FIN is never resent unless something is outstanding. Arm the
+    // timer only on an empty flight: these fields are the data's timer while
+    // bytes remain, and `process_ack` starts the FIN's when the last is acked.
     if t.conns[idx].flight() == 0 {
         t.conns[idx].retx_time  = azos_time::now();
         t.conns[idx].retx_count = 0;
@@ -3350,22 +2813,19 @@ fn process_inbound_payload(
             c.hold_ack(now, pushed, true);
             return;
         }
-        // Send ACK with actual free window (flow control — F01), and SACK
-        // blocks for whatever is still held beyond a remaining hole.
+        // ACK the free window, with SACK for what is held past a hole.
         let a = c.take_ack(now);
         drop(t);
         send_ack(mac, &a);
         ack_count(ACKS_NOW);
     } else if seq.wrapping_sub(expected_ack) < rcv_wnd {
-        // Out-of-order but within window — buffer it (F01)
+        // Out of order, inside the window.
         let mut t = TCP.lock();
         let c = &mut t.conns[idx];
         store_ooo_segment(c, seq, payload);
         c.ooo_recent = seq;
         c.last_activity = now;
-        // Send duplicate ACK (signals missing data to sender). With SACK it
-        // also says exactly what did arrive, so the sender need not resend it.
-        // Never held (RFC 5681 §4.2: out-of-order data is ACKed at once).
+        // Duplicate ACK, at once (RFC 5681 §4.2). SACK names what did arrive.
         let a = c.take_ack(now);
         drop(t);
         send_ack(mac, &a);
@@ -3376,18 +2836,7 @@ fn process_inbound_payload(
     // unacknowledged — the peer's own retransmission timer will resend it).
 }
 
-/// Process a TCP segment whose checksum has already been verified.
-///
-/// Private by design: `handle_checked` is the only way in, so this cannot be
-/// reached without the mandatory checksum validation having run first.
-/// Re-verified (the previous line numbers
-/// here — 1256/1265/1267 — had already drifted false): `handle_checked` is
-/// `fn handle`'s sole call site, and that call is unconditionally preceded
-/// by the checksum-mismatch `return` in the same function, a few lines
-/// above it. If a second call site to `handle` is ever added, or the
-/// checksum check moves after that call, this claim goes false silently —
-/// re-grep `handle(` in this file before trusting it again, rather than
-/// trusting line numbers, which is exactly what let this go stale once.
+/// A segment whose checksum `handle_checked` already verified. That is the only caller.
 fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
     if data.len() < TCP_HDR_MIN { return; }
     let hdr = unsafe { &*(data.as_ptr() as *const TcpHdr) };
@@ -3397,10 +2846,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
     let ack_num   = u32::from_be_bytes(hdr.ack);
     let flags     = hdr.flags;
 
-    // Sensor-pump (#39) trace probe: log every inbound TCP segment with
-    // flags + seq + ack + payload length so we can compare against what
-    // the companion claims to send.  Gated on `--features qemu` so production
-    // builds pay nothing.
+    // Inbound trace, qemu builds only.
     #[cfg(feature = "qemu")]
     {
         let off_hdr = ((hdr.data_off >> 4) as usize) * 4;
@@ -3412,15 +2858,11 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
             dst_port, flags, seq, ack_num, pl_len
         );
     }
-    // Peer's advertised receive window — we cap our outbound size by
-    // this so we don't overshoot and force the peer to drop segments.
+    // Peer's window, unscaled. Outbound flight is capped by it.
     let peer_win  = u16::from_be_bytes(hdr.window);
     let off       = ((hdr.data_off >> 4) as usize) * 4;
-    // RFC 793: data_off >= 5 (20-byte minimum header) and the header cannot
-    // extend past the segment end.  Both are malformed — DROP, don't guess.
-    // The previous clamp (off < 20 → treat as 20) reinterpreted option bytes
-    // as payload; the `off > len → payload = &[]` fallback processed flags
-    // from a header that claims bytes the segment doesn't contain.
+    // data_off below 5, or past the segment, is malformed. Clamping either
+    // one reads option bytes as payload or acts on a header the segment lacks.
     if off < TCP_HDR_MIN || off > data.len() { return; }
     let payload   = &data[off..];
     // RFC 7323 §3.2: (TSval, TSecr), read on every segment; it means
@@ -3437,14 +2879,12 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
     };
     let now = azos_time::now();
 
-    // Find an existing connection
     let idx_opt = { TCP.lock().find_conn(dst_port, src_ip, src_port) };
 
-    // A new SYN for a 4-tuple in TIME-WAIT, to a port that is listening: the
-    // peer is reconnecting from the same port. RFC 1122 §4.2.2.13 lets it in
-    // when its sequence is past the old connection's RCV.NXT, which is what
-    // keeps a stale duplicate of the old SYN out. The TIME-WAIT arm answers
-    // only FINs, so this used to be swallowed until the old slot expired.
+    // A bare SYN for a 4-tuple in TIME-WAIT, on a listening port: the peer is
+    // reconnecting. RFC 1122 §4.2.2.13 accepts it only past the old RCV.NXT,
+    // which keeps a duplicate of the old SYN out. The TIME-WAIT arm answers
+    // only FINs, so this would otherwise sit until the slot expired.
     let idx_opt = match idx_opt {
         Some(i) if flags & (TCP_SYN | TCP_ACK | TCP_RST) == TCP_SYN => {
             let mut t = TCP.lock();
@@ -3469,10 +2909,9 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
         // keeps the slot allocated forever (resource-exhaustion DoS), and
         // the send queue keeps the retransmission timer and cwnd running.
         if flags & TCP_RST != 0 {
-            // Every state validates the RST before acting on it. The previous
-            // version exempted SynSent/SynRcvd with the comment "validated
-            // elsewhere" — there was no elsewhere, so a RST bearing any
-            // sequence number closed a connecting socket.
+            // Every state validates the RST before acting on it. SynSent and
+            // SynRcvd are not exempt: a RST with any sequence would close a
+            // connecting socket.
             let (st, rcv_nxt, iss) = {
                 let t = TCP.lock();
                 (t.conns[idx].state, t.conns[idx].ack, t.conns[idx].seq)
@@ -3493,24 +2932,12 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 // SynRcvd and every synchronised state: the sequence must be
                 // EXACTLY `RCV.NXT` (RFC 5961 §3.2).
                 //
-                // This accepted anything inside the 64 KiB receive window,
-                // which is the half of RFC 5961 that does not hold: it cuts a
-                // blind reset from 2^32 guesses to 2^32 / 2^16 = 65 536 spoofed
-                // segments against a 4-tuple that was public knowledge (the
-                // companion's local port was fixed at 12345). About a second of
-                // packets tore the companion link down. The kernel now dials the
-                // companion from a port drawn per connection from the dynamic range
-                // (`kernel/src/main.rs`), so the 4-tuple is predictable, not
-                // fixed.
-                //
-                // The RFC answers an in-window-but-not-exact RST with a
-                // challenge ACK so a genuine peer can re-send an exact one.
-                // Deliberately NOT done here: a challenge ACK per spoofed RST is
-                // a new reflection path, and this stack already had to budget
-                // the one it has (`send_rst`). The cost is that a real reset
-                // whose sequence overtook data we never received is ignored,
-                // and the connection ends by retransmission timeout or
-                // keep-alive instead of at once.
+                // RFC 5961 §3.2 wants the sequence exactly at RCV.NXT. An in-window
+                // RST cuts a blind reset to 2^16 guesses against a known
+                // 4-tuple. A challenge ACK for the in-window case is a
+                // reflection path (this stack already budgets `send_rst`), so
+                // it is not sent: a real reset whose sequence overtook data we
+                // never received ends by retransmission timeout or keep-alive.
                 _ => seq == rcv_nxt,
             };
             if !acceptable {
@@ -3533,26 +2960,11 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
         let state = { TCP.lock().conns[idx].state };
         match state {
             TcpState::SynSent if flags & TCP_ACK != 0 => {
-                // RFC 793 §3.4: a SYN-ACK is only ours if it acknowledges our
-                // SYN — SEG.ACK must equal ISS+1. `c.seq` still holds the ISS
-                // here (it is incremented on the transition below).
-                //
-                // This arm used to match on flags alone and never read
-                // `ack_num`, which made the RFC 6528 ISN randomisation
-                // decorative on the active-open path: an off-path attacker who
-                // guessed the 4-tuple (16 tries, given the deterministic
-                // ephemeral port) could complete our handshake without ever
-                // seeing the SYN-ACK, and hand the application a connection to
-                // a host of their choosing.
-                //
-                // Any other ACK is answered with a reset at SEG.ACK (RFC 793
-                // §3.9, SYN-SENT) — the peer holds a connection we do not, a
-                // half-open left by a reboot, and nothing else tells it. The
-                // connection itself is left alone: the reset carries the
-                // peer's own number, so it cannot be used to close ours. It
-                // goes through `send_rst`, so it shares the reflection budget
-                // of the closed-port resets. This is a reply to a bad ACK, not
-                // an RFC 5961 challenge ACK; those stay out.
+                // RFC 793 §3.4: SEG.ACK must be ISS+1. `seq` still holds the ISS.
+                // Any other ACK is a half-open the peer still holds (a reboot).
+                // Reset at SEG.ACK and leave this connection: the reset carries
+                // the peer's number, so it cannot close ours, and it shares
+                // `send_rst`'s reflection budget. Not an RFC 5961 challenge ACK.
                 let iss = { TCP.lock().conns[idx].seq };
                 if ack_num != iss.wrapping_add(1) {
                     send_rst(&mac, &ip, src_ip, dst_port, src_port, flags, seq, ack_num, 0);
@@ -3561,7 +2973,6 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 // Acknowledges our SYN but carries none of its own: nothing
                 // to do in this state.
                 if flags & TCP_SYN == 0 { return; }
-                // SYN-ACK received → parse its options, send ACK, move to Established
                 let peer_opts = parse_syn_options(data, off);
                 {
                     let mut t = TCP.lock();
@@ -3721,31 +3132,13 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 c.keepalive_probes = 0;
                 c.open_window();
             }
-            // `CloseWait` shares Established's segment processing: the peer
-            // has sent its FIN, but RFC 1122 §4.2.2.13 says nothing stops US
-            // from still sending, and nothing stops the ACK/congestion
-            // bookkeeping for those sends from working exactly as it does in
-            // Established. Before half-close, `CloseWait` had no arm at all
-            // here, so an ACK for data sent from that state (unreachable
-            // before `send_data` accepted it) would never have cleared
-            // `unacked` — the RTO timer would have retransmitted the segment
-            // forever and eventually torn the connection down at
-            // `RETX_MAX_ATTEMPTS`, even though the peer had already
-            // acknowledged it.
-            //
-            // The FIN-consumption block at the bottom of this arm is inert on
-            // a second entry: `CloseWait` is reached only by already having
-            // advanced `c.ack` past the peer's FIN, so a retransmitted FIN
-            // (the peer's ACK of our ACK was lost) fails the "consumed once
-            // landed" check below and is silently ignored — the same outcome
-            // as before this change (there was no arm to answer it either).
+            // CloseWait still sends (RFC 1122 §4.2.2.13), so its ACKs must
+            // clear the flight or the RTO retransmits until teardown. A
+            // retransmitted FIN fails the "consumed once landed" check: this
+            // state is reached only after `ack` passed it.
             TcpState::Established | TcpState::CloseWait => {
-                // --- Sequence number validation ---
-                //
-                // Applied to EVERY segment, data-bearing or not. See
-                // `segment_acceptable`: the check used to be nested inside the
-                // payload branch, so a bare ACK reached the window/congestion
-                // bookkeeping below with no validation at all.
+                // Every segment, not only data. A bare ACK that skips this
+                // still updates the window and the congestion state.
                 let fin = flags & TCP_FIN != 0;
                 let (expected_ack, rcv_wnd) = {
                     let t = TCP.lock();
@@ -3762,23 +3155,11 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                     return;
                 }
 
-                // --- ACK acceptability (RFC 5961 §5.2) ---
-                //
-                // The ACK processing below trusts the segment with
-                // `remote_window`, `persist_probes` and `last_activity`, and
-                // the payload below trusts it with the stream. A blind sender
-                // who lands `seq` in the 64 KiB window — 2^16 guesses — must
-                // not get either by guessing the rest: the segment has to
-                // carry an ACK that acknowledges something we could have sent.
-                //
-                // Dropped whole, silently, before payload or FIN are looked at
-                // (RFC 9293 §3.10.7.4: no ACK bit, drop; RFC 5961 §5, blind
-                // data injection). That includes a segment WITHOUT the bit: the
-                // value check used to run only for segments that carried it, so
-                // leaving it off skipped the check and delivered the payload.
-                // Cost: a genuine peer whose ACK lags more than one window
-                // loses this segment to its own retransmission timer; rare on a
-                // one-hop robot link.
+                // RFC 5961 §5.2 / RFC 9293 §3.10.7.4: landing `seq` in the window
+                // is not enough. The ACK must cover something we could have
+                // sent, and a segment with the bit clear is dropped whole —
+                // otherwise the payload skips the check. A peer whose ACK lags
+                // more than one window loses the segment to its own timer.
                 let ack_present = flags & TCP_ACK != 0;
                 if !cfg!(feature = "tcp-no-ack-canary") && !ack_present {
                     return;
@@ -3795,7 +3176,6 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                     return;
                 }
 
-                // --- ACK processing ---
                 if ack_ok {
                     process_ack(idx, &mac, &ip, ack_num, peer_win,
                                 payload.is_empty() && flags & (TCP_SYN | TCP_FIN) == 0,
@@ -3803,8 +3183,6 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                                 flags & TCP_ECE != 0, now);
                 }
 
-                // --- Payload processing with OOO reassembly (F01) ---
-                //
                 // After the peer's FIN there is no more text to take (RFC 9293
                 // §3.10.7.4, CLOSE-WAIT: ignore it): `RCV.NXT` is past the FIN,
                 // so what starts there is bytes the peer promised not to send.
@@ -3821,7 +3199,6 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                                             flags & TCP_PSH != 0, marked, now);
                 }
 
-                // --- FIN handling ---
                 if flags & TCP_FIN != 0 {
                     // Only honour a FIN whose sequence is in the receive window
                     // (RFC 5961). The check at the top of this arm is broader —
@@ -3847,22 +3224,16 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                     if c.ack != seq.wrapping_add(payload.len() as u32) {
                         return;
                     }
-                    c.ack = c.ack.wrapping_add(1); // FIN consumes one sequence number
+                    c.ack = c.ack.wrapping_add(1);
                     c.state = TcpState::CloseWait;
                     c.last_activity = now;
                     let a = c.take_ack(now);
                     drop(t);
-                    // ACK the FIN
                     send_ack(&mac, &a);
                 }
             }
-            // --- FIN state machine states (F01) ---
-            //
-            // Both states below now run `process_inbound_payload` first. Half-
-            // close means WE sent the FIN; the peer has not, and RFC 1122
-            // §4.2.2.13 permits it to keep sending until it does. A peer's
-            // trailing data arriving here must be stored and ACKed, not
-            // dropped.
+            // Half-close: we sent the FIN, the peer has not. RFC 1122 §4.2.2.13
+            // lets it keep sending, so trailing data is stored and ACKed.
             TcpState::FinWait1 => {
                 // Same drop as the synchronised arm above: the payload below is
                 // stored on `seq` alone.
@@ -3949,10 +3320,7 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 if flags & TCP_FIN != 0 {
                     let mut t = TCP.lock();
                     let c = &mut t.conns[idx];
-                    // The FIN must fall in the receive window. This state
-                    // previously accepted a FIN bearing any sequence number
-                    // whatsoever, which both closed the connection on command
-                    // and left `c.ack` pointing somewhere arbitrary.
+                    // Any sequence number would close the connection and park `ack` anywhere.
                     if !seq_in_window(seq, expected_ack, rcv_wnd) { return; }
                     // Only consume once every byte ahead of it has actually
                     // landed — see the identical guard in FinWait1 above.
@@ -3977,32 +3345,19 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                                           &data[TCP_HDR_MIN..off], ts_in.map(|t| t.1), now);
                     let mut t = TCP.lock();
                     let c = &mut t.conns[idx];
-                    // Only the ACK of OUR FIN closes the connection
-                    // (SEG.ACK == FIN sequence + 1). Any ACK used to do it,
-                    // including one carrying a stale or forged acknowledgement
-                    // number, so the slot could be freed while the peer still
-                    // considered the connection open — and reused for a new
-                    // peer while the old one's segments were still arriving.
+                    // Only SEG.ACK == FIN+1. Any ACK would free the slot while the
+                    // peer still holds it, and the next occupant would see the old segments.
                     if ack_num != c.fin_seq.wrapping_add(1) { return; }
                     c.state = TcpState::Closed;
                     c.clear_send_queue();
                 }
             }
             TcpState::TimeWait => {
-                // RFC 793 §3.5: a FIN arriving here is the peer retransmitting
-                // because our final ACK was lost. Ignoring it is not harmless
-                // — it is the exact reason the peer is stuck: it sits in
-                // LastAck resending a FIN nobody answers, and now that this
-                // stack retransmits its own FIN, a peer running the same code
-                // spends its whole budget and then tears the connection down
-                // as if we had vanished.
-                //
-                // So re-ACK, and restart the timer. Restarting matters as much
-                // as the ACK: the point of TIME-WAIT is to outlive every
-                // in-flight segment of this connection, and a retransmitted
-                // FIN is proof that something is still in flight. Leaving the
-                // original deadline would let the slot be reused while the
-                // peer is still talking to it.
+                // RFC 793 §3.5: a FIN here is the peer retransmitting because our
+                // final ACK was lost. Re-ACK and restart the timer. TIME-WAIT
+                // exists to outlive every in-flight segment, and a retransmitted
+                // FIN is proof something still is. The original deadline would
+                // reuse the slot while the peer is still talking to it.
                 //
                 // Only for a FIN. A stray ACK or data segment here gets
                 // nothing, or two stacks in TIME-WAIT would answer each other.
@@ -4110,23 +3465,10 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                 return;
             }
             if half_open >= MAX_HALF_OPEN_PER_LISTENER {
-                // a SYN trickle at or below the reaper's own cadence
-                // (one every `SYN_MAX_RETRIES` x `SYN_RETRY_INTERVAL_MS` =
-                // ~5 s) keeps this cap saturated forever — the comment this
-                // replaced claimed the cap "can only ever delay a connection,
-                // never deafen the listener permanently", which held only for
-                // a single burst, not a sustained trickle. The audit's [rec]
-                // is SYN cookies (stateless until the third leg, once the ISN
-                // is the HMAC from U06-6); with Kconfig TCP_SYNCOOKIES (above)
-                // they answer instead. Without them this is the fallback it
-                // names: reap the OLDEST half-open slot for this listener and let
-                // the new SYN take it. An attacker sending one SYN per
-                // reaped slot still churns the table indefinitely (no CPU or
-                // memory cost beyond today's), but a legitimate client is no
-                // longer dropped behind the trickle — it displaces the
-                // longest-waiting half-open attempt, which is either the
-                // attacker's own oldest slot or a peer who was about to be
-                // reaped anyway.
+                // A trickle at the reaper's cadence (~5 s) keeps this cap full.
+                // Cookies answer instead when they are on. Otherwise reap the
+                // oldest half-open slot for this listener: a new SYN displaces
+                // the longest wait rather than being dropped behind the trickle.
                 let oldest = {
                     let t = TCP.lock();
                     let mut found: Option<(usize, u64)> = None;
@@ -4213,21 +3555,16 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool) {
                     let _ = listen_idx; // keep listener alive
                     (c.synack_offer(now), c.synack_flags())
                 };
-                // Send SYN-ACK with MSS and whatever the SYN offered
                 let ack_n = { TCP.lock().conns[new_idx].ack };
                 send_syn_segment(&mac, &ip, src_ip, dst_port, src_port,
                              offer.1, our_seq, ack_n, offer.0);
                 // A listener's child left `Listen`/`Closed`: its SYN-ACK
-                // retransmission now needs `tcp_tick`.
+                // retransmission needs `tcp_tick`.
                 timer_kick();
             }
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Acknowledgements and loss recovery (RFC 5681, RFC 6582, RFC 2018)
-// ---------------------------------------------------------------------------
 
 /// What an inbound ACK asks the sender to resend once the lock is dropped.
 #[derive(Clone, Copy, PartialEq)]
@@ -4259,12 +3596,10 @@ enum Resend {
 /// `dup_candidate` is the part of RFC 5681's duplicate-ACK definition only
 /// the caller can see: the segment carries no data and neither SYN nor FIN.
 /// The rest is checked here — the ACK equals SND.UNA, something is in flight,
-/// and the window is the same as the last one advertised. The window test is
-/// what the old counter lacked: a window update is an ACK repeating SND.UNA,
-/// and three of them — a peer draining its buffer does exactly that — read as
-/// a loss, halving the window and resending a segment nobody lost. So did
-/// three data segments from a peer with nothing new to acknowledge, which on a
-/// link that talks both ways is ordinary traffic.
+/// and the window is the same as the last one advertised. A window update is
+/// an ACK repeating SND.UNA, and three of them — a peer draining its buffer —
+/// would read as a loss. So would three data segments from a peer with
+/// nothing new to acknowledge.
 ///
 /// `tsecr`: the segment's Timestamps echo, the RTT sample of a connection that
 /// negotiated them (RFC 7323 §4). `ece`: it carried ECN-Echo (RFC 3168).
@@ -4825,18 +4160,12 @@ fn sack_prune(c: &mut TcpConn) {
     c.sacked_n = n as u8;
 }
 
-/// Acknowledgement processing for our data still in flight in `FinWait1` or
-/// `LastAck`.
+/// Acknowledgements of data still in flight in `FinWait1` or `LastAck`.
 ///
-/// `close()` sends its FIN at SND.NXT whatever is still unacknowledged, and
-/// with several segments in flight that is the ordinary case. These states
-/// used to process no acknowledgement of data and `tcp_tick` retried only the
-/// FIN, so a segment lost just before a close was never resent: the peer,
-/// missing it, never acknowledged the FIN either, and the slot was reaped with
-/// the stream short.
-///
-/// The same two gates as `Established`: the segment is in the receive window,
-/// and the ACK acknowledges nothing we never sent — the FIN counts as sent.
+/// The FIN goes out at SND.NXT with data still unacked. Retrying only the FIN
+/// never resends a segment lost just before close, so the peer never ACKs the
+/// FIN and the slot is reaped with the stream short. Same two gates as
+/// `Established`; the FIN counts as sent.
 fn ack_data_in_fin_state(
     idx: usize, mac: &[u8; 6], ip: &IpAddr, seq: u32, ack_num: u32, flags: u8,
     peer_win: u16, payload_len: usize, expected_ack: u32, rcv_wnd: u32,
@@ -4925,10 +4254,6 @@ fn send_invalid_ack(idx: usize, mac: &[u8; 6], ip: &IpAddr, now: u64) {
                       opts.get(), &[], 0);
 }
 
-// ---------------------------------------------------------------------------
-// OOO reassembly helpers (F01)
-// ---------------------------------------------------------------------------
-
 /// Every held entry fits in one SACK option, so every one is reported: what
 /// `store_ooo_segment` relies on when it refuses to evict. Beside Timestamps,
 /// three fit, and it holds three.
@@ -4940,12 +4265,8 @@ fn store_ooo_segment(c: &mut TcpConn, seg_seq: u32, data: &[u8]) {
     let copy_len = data.len().min(OOO_SEGMENT_MAX_LEN);
     if copy_len == 0 { return; }
 
-    // Check if we already have this segment. A segment at the same sequence
-    // is not necessarily the same segment: a sender that re-cuts its
-    // retransmissions from SND.UNA — this stack's does, so does Linux's — may
-    // resend a short held segment as a longer one. Keep whichever copy holds
-    // more, or the longer one's tail is thrown away and has to come round
-    // again.
+    // Same sequence can be a longer resend cut from SND.UNA. Keep the longer
+    // copy, or its tail has to come round again.
     for i in 0..OOO_MAX_SEGMENTS {
         if c.ooo_buf[i].valid && c.ooo_buf[i].seq == seg_seq {
             if copy_len > c.ooo_buf[i].len as usize {
@@ -4956,21 +4277,10 @@ fn store_ooo_segment(c: &mut TcpConn, seg_seq: u32, data: &[u8]) {
         }
     }
 
-    // A free slot, or the arrival is dropped, whatever its sequence: beyond
-    // every held entry, before them, or over one. A held entry is never
-    // evicted. Every held entry has been
-    // reported: the ACK answering it named it in a SACK block when SACK was
-    // negotiated, and all of them fit in one option (the assert above).
-    // Evicting one is reneging (RFC 2018 §8). The sender keeps the range as
-    // delivered, SACK recovery skips it, and only a retransmission timeout
-    // repairs it. With one-MSS slots each block covers a whole segment: the
-    // eviction this replaced (the farthest entry, for any arrival) left a
-    // sender scoreboard of 128,480 B against 5,840 B held, and timeouts that
-    // backed off to 3.5 s (`tcp_throughput`). A dropped arrival
-    // was never acknowledged or reported, so the peer sends it again.
-    // Beside Timestamps a SACK option has room for three blocks, so a
-    // connection that negotiated both holds three entries: a fourth could
-    // not be reported.
+    // Never evict a held entry. It was named in a SACK block (they fit in one
+    // option), and eviction is reneging (RFC 2018 §8): the sender skips it
+    // until a timeout. A dropped arrival was never reported, so it is resent.
+    // With Timestamps only three blocks fit.
     let cap = if c.sack_ok && c.ts_ok { SACK_MAX_BLOCKS_TS } else { OOO_MAX_SEGMENTS };
     let Some(s) = (0..cap).find(|&i| !c.ooo_buf[i].valid) else { return };
     c.ooo_buf[s].seq = seg_seq;
@@ -4979,18 +4289,12 @@ fn store_ooo_segment(c: &mut TcpConn, seg_seq: u32, data: &[u8]) {
     c.ooo_buf[s].valid = true;
 }
 
-/// Flush OOO segments that are now contiguous with conn.ack.
+/// Deliver held segments that RCV.NXT has reached or moved into.
 ///
-/// "Contiguous" includes an entry that RCV.NXT has moved INTO: the peer
-/// retransmits whole segments, so an in-order segment routinely covers the
-/// front of a held one. Such an entry used to be matched only on
-/// `seq == c.ack` exactly, so once RCV.NXT passed its first byte it never
-/// matched again — its tail was never delivered, and it sat below RCV.NXT
-/// holding a slot until evicted. Now its already-received front is skipped and
-/// the rest delivered, and an entry wholly behind RCV.NXT is retired. Both
-/// matter to SACK: a block must never report a range below the cumulative ACK.
+/// A retransmission covers the front of a held entry. Skip that front; retire
+/// an entry wholly behind RCV.NXT. A SACK block must not name a range below
+/// the cumulative ACK.
 fn flush_ooo_segments(c: &mut TcpConn) {
-    // Repeat until no more contiguous segments found
     let mut flushed = true;
     while flushed {
         flushed = false;
@@ -5007,9 +4311,7 @@ fn flush_ooo_segments(c: &mut TcpConn) {
                 c.ooo_buf[i].valid = false;
                 continue;
             }
-            // This segment is now contiguous — write to rx_buf.
-            // Same correctness rule as the in-order path: only advance
-            // c.ack by the bytes we actually stored.
+            // Advance `ack` only by the bytes actually stored.
             let mut j = behind as usize;
             while j < len {
                 let next = (c.rx_tail + 1) & TCP_BUF_MASK;
@@ -5020,15 +4322,12 @@ fn flush_ooo_segments(c: &mut TcpConn) {
             }
             c.ack = c.ack.wrapping_add((j - behind as usize) as u32);
             if j == len {
-                // Whole segment landed — retire the OOO slot.
                 c.ooo_buf[i].valid = false;
                 flushed = true;
                 break; // restart scan since ack changed
             }
-            // The ring filled mid-segment. Keep only what did not fit, re-based
-            // at the new RCV.NXT, so the next flush after a drain picks it up
-            // instead of finding it stranded below RCV.NXT. Don't loop again or
-            // we'd spin.
+            // The ring filled mid-segment. Keep the tail, re-based at RCV.NXT,
+            // or the next flush finds it stranded below `ack`. Stop: looping spins.
             let seg = &mut c.ooo_buf[i];
             seg.data.copy_within(j..len, 0);
             seg.seq = seg.seq.wrapping_add(j as u32);
@@ -5038,10 +4337,10 @@ fn flush_ooo_segments(c: &mut TcpConn) {
     }
 }
 
-/// Calculate free space in the receive buffer (for flow control — F01).
+/// Bytes the receive ring can still take. One slot stays free so full is not empty.
 fn rx_free_space(c: &TcpConn) -> usize {
     let used = c.rx_available();
-    TCP_BUF_SIZE.saturating_sub(used).saturating_sub(1) // -1 to avoid full==empty ambiguity
+    TCP_BUF_SIZE.saturating_sub(used).saturating_sub(1)
 }
 
 /// Build the SACK option (RFC 2018 §3) describing `c`'s out-of-order queue into
@@ -5112,10 +4411,6 @@ fn sack_option(c: &TcpConn, out: &mut [u8], max_blocks: usize) -> usize {
     }
     4 + 8 * m
 }
-
-// ---------------------------------------------------------------------------
-// send_segment with custom window (F01 flow control)
-// ---------------------------------------------------------------------------
 
 /// [`send_segment`] without its `qemu` trace: for data segments and probes,
 /// which would flood it.
@@ -5217,11 +4512,6 @@ fn timer_kick() {
         f();
     }
 }
-
-// ---------------------------------------------------------------------------
-// TCP deadlines on the kernel timer (the stack is woken when a timer
-// falls due, not by the net poll task's cadence)
-// ---------------------------------------------------------------------------
 
 /// When the net poll task will next wake by itself, in ticks; 0 while it
 /// runs (it recomputes its deadline before sleeping, so nothing it arms
@@ -5413,28 +4703,15 @@ fn tcp_timers() {
             continue;
         }
 
-        // --- Handshake (half-open) timer ---
-        //
-        // The retransmission branch below is gated on data in flight, and
-        // there is none for the whole handshake — a SYN carries no data to
-        // put in the send ring.
-        // That is why half-open slots previously lived forever: this was the
-        // reaper `MAX_HALF_OPEN_PER_LISTENER` assumed existed. Four SYNs that
-        // were opened and abandoned deafened a listener until reboot; eight
-        // took every slot in the table.
-        //
-        // `retx_time` is seeded to the creation instant by `reset_conn_state`,
-        // so it serves as both "when the last SYN went out" and "when this
-        // slot was born", and `retx_count` — unused while nothing is in
-        // flight — counts the retries. Retransmitting rather than only reaping is also
-        // the correct behaviour: a dropped SYN-ACK now recovers in ~1 s
-        // instead of stalling until the peer gives up.
+        // No data is in flight during the handshake, so the retransmission
+        // branch below never sees these slots. `retx_time` is the creation
+        // instant and `retx_count` counts SYN retries. Resending recovers a
+        // dropped SYN-ACK in about a second; the count is what frees the slot.
         if state == TcpState::SynSent || state == TcpState::SynRcvd {
             let interval = SYN_RETRY_INTERVAL_MS * TICKS_PER_MS;
             if now.saturating_sub(retx_time) >= interval {
                 timer_fired(retx_time + interval, now);
                 if retx_count >= SYN_MAX_RETRIES {
-                    // Budget spent — free the slot.
                     let mut t = TCP.lock();
                     let c = &mut t.conns[idx];
                     c.state        = TcpState::Closed;
@@ -5443,13 +4720,9 @@ fn tcp_timers() {
                     c.was_accepted = false;
                     continue;
                 }
-                // Re-send our SYN (active open) or SYN-ACK (passive open).
-                // `conn_seq` is still the ISS in both states: it is only
-                // advanced on the transition to Established. A SYN retry asks
-                // for no ECN (`ECN_SETUP_SYN`).
-                // The retry repeats the first transmission's options exactly:
-                // a SYN-ACK retransmission that dropped Window Scale would
-                // leave the peer scaling windows we read unscaled.
+                // `conn_seq` is still the ISS. A SYN retry asks for no ECN. The
+                // options match the first transmission: dropping Window Scale
+                // would make the peer scale windows we read unscaled.
                 let (syn_flags, syn_ack, offer) = {
                     let mut t = TCP.lock();
                     let c = &mut t.conns[idx];
@@ -5470,29 +4743,14 @@ fn tcp_timers() {
             continue;
         }
 
-        // ORDERING: this sits ABOVE the retransmission timer, and that is the
-        // whole point rather than a stylistic choice.
-        //
-        // `remote_window` is updated by EVERY ACK, but SND.UNA only moves on an
-        // ACK that advances. So a peer can hold our segment, acknowledge
-        // nothing, and drop its window to zero -- leaving data in flight and
-        // `remote_win == 0` at the same time. With the retransmission timer
-        // first, that state retransmits a segment into a window the peer has
-        // just said is zero. The peer has nowhere to put it, so it cannot
-        // acknowledge it, so `retx_count` climbs, `cwnd` collapses and
-        // `ssthresh` halves on each pass as if this were congestion -- and after
-        // RETX_MAX_ATTEMPTS the connection is declared dead and closed.
-        //
-        // A healthy peer that was merely busy for a few seconds thus gets its
-        // connection torn down, by the machinery meant to survive loss. RFC 1122
-        // §4.2.2.17 is explicit that a connection must NOT be dropped for
-        // persisting against a zero window; probing is what that state calls
-        // for, and a probe carries no data, so it costs the peer nothing to
-        // answer and nothing counts against the retransmission budget.
+        // Above the retransmission timer. An ACK can shrink `remote_window` to
+        // zero while SND.UNA stays put, so data is in flight into a window the
+        // peer has closed. Retransmitting that climbs `retx_count` and kills
+        // the connection. RFC 1122 §4.2.2.17: do not drop a connection for a
+        // zero window; probe, and a probe carries no data.
 
-        // --- FinWait2: the peer owes us a FIN and may never send one ---
-        //
-        // Reclaimed rather than retransmitted, because there is nothing to
+        // FinWait2: the peer owes a FIN and may never send one. Reclaimed
+        // rather than retransmitted, because there is nothing to
         // retransmit: our FIN was acknowledged, and the missing segment is the
         // peer's. Resending anything would be asking a question we have already
         // had answered.
@@ -5506,32 +4764,11 @@ fn tcp_timers() {
             continue;
         }
 
-        // --- Teardown retransmission: FinWait1 / LastAck ---
-        //
-        // A FIN occupies a byte of sequence space and must be retransmitted
-        // like any other, and until now nothing did. `close()` sent it through
-        // `send_segment`, set `fin_seq` and the state, and marked nothing
-        // outstanding -- so no branch below ever looked at it again. One lost
-        // FIN parked the slot in `FinWait1` or `LastAck` permanently, and with
-        // eight slots the robot could neither dial out nor accept a
-        // connection. The same class `SYN_MAX_RETRIES` already closed for
-        // half-open slots, stopped at the handshake.
-        //
-        // Reuses `retx_time`/`retx_count`, which no other branch touches in
-        // these two states, and the same interval and budget as the SYN
-        // reaper: the judgement is identical -- "this peer has stopped
-        // answering" -- and a second set of constants for one judgement is how
-        // they drift apart.
-        //
-        // On budget exhaustion the slot is freed rather than left. An
-        // unreclaimable slot is the failure this exists to prevent, so giving
-        // up must not recreate it.
-        //
-        // Only once no data is in flight. Data sent before `close()` must be
-        // acknowledged before the FIN behind it can be, so until then these
-        // states fall through to the retransmission timer below, which
-        // resends the data — retrying the FIN alone would retry the one
-        // segment the peer cannot yet accept.
+        // A FIN is a sequence byte and is retransmitted like one. `retx_time`
+        // and `retx_count` are free in FinWait1 and LastAck; same interval and
+        // budget as the SYN reaper. Budget spent frees the slot. Only while
+        // no data is in flight: data before `close()` must be acknowledged
+        // first, or a FIN retry is a segment the peer cannot accept yet.
         if (state == TcpState::FinWait1 || state == TcpState::LastAck) && !outstanding {
             let interval = SYN_RETRY_INTERVAL_MS * TICKS_PER_MS;
             if now.saturating_sub(retx_time) >= interval {
@@ -5543,18 +4780,10 @@ fn tcp_timers() {
                     c.retx_count = 0;
                     continue;
                 }
-                // `fin_seq` is the semantically right field -- the sequence
-                // `close()` recorded the FIN at -- but it is worth saying that
-                // NO reachable input distinguishes it from `conn_seq` today:
-                // `close()` sets `fin_seq = seq` and nothing advances `seq`
-                // over the FIN afterwards, so the two are equal in both
-                // teardown states. Substituting `conn_seq` fails no test, and
-                // that is recorded here rather than papered over with a test
-                // that would pass against either.
-                //
-                // They diverge the moment `snd.nxt` is advanced over the FIN,
-                // which RFC 793 wants and this stack does not yet do. Using
-                // `fin_seq` is what makes that change safe to land later.
+                // `fin_seq` equals `conn_seq` today: `close` sets `fin_seq = seq`
+                // and nothing advances `seq` over the FIN. They diverge once
+                // SND.NXT moves over the FIN, which RFC 793 wants. Using
+                // `fin_seq` is what makes that change safe.
                 let fin_seq = { TCP.lock().conns[idx].fin_seq };
                 let o = opts();
                 send_segment(&mac, &lip, &rip, lp, rp, TCP_FIN | TCP_ACK | o.flags,
@@ -5566,9 +4795,7 @@ fn tcp_timers() {
             continue;
         }
 
-        // --- Persist timer (RFC 1122 §4.2.2.17) ---
-        //
-        // Before keepalive, because the two would otherwise fight: a closed
+        // Persist timer (RFC 1122 §4.2.2.17), before keepalive: a closed
         // window is not an idle connection, and letting keepalive handle it
         // would tear down a peer that is merely busy.
         //
@@ -5631,14 +4858,10 @@ fn tcp_timers() {
             continue;
         }
 
-        // The window reopened: end the persist cycle. Kept beside the persist
-        // block and above the retransmission timer, because that branch
-        // `continue`s: leaving the reset below it means a connection with an
-        // outstanding segment carries its backoff across the reopen until the
-        // first tick that does not retransmit.
-        // The window reopened: end the persist cycle so the next close starts
-        // from the initial interval rather than inheriting a minute of backoff
-        // from an unrelated earlier stall.
+        // Window reopened: clear the persist cycle before the retransmission
+        // timer, which `continue`s. Otherwise a stall's backoff survives into
+        // the next close, and an outstanding segment keeps it until a tick
+        // that does not retransmit.
         if persist_ticks != 0 && remote_win != 0 {
             let mut t = TCP.lock();
             t.conns[idx].persist_time   = 0;
@@ -5646,14 +4869,12 @@ fn tcp_timers() {
             t.conns[idx].persist_probes = 0;
         }
 
-        // --- Retransmission timer (RFC 6298 §5.4-5.6) ---
-        //
-        // Also reached from FinWait1 and LastAck while data is in flight; see
+        // Retransmission timer (RFC 6298 §5.4–5.6). Also reached from FinWait1
+        // and LastAck while data is in flight; see
         // the teardown branch above.
         if outstanding && now.saturating_sub(retx_time) >= rto {
             timer_fired(retx_time + rto, now);
             if retx_count >= RETX_MAX_ATTEMPTS {
-                // Connection is dead — close it
                 let mut t = TCP.lock();
                 t.conns[idx].state = TcpState::Closed;
                 t.conns[idx].clear_send_queue();
@@ -5726,7 +4947,6 @@ fn tcp_timers() {
             continue;
         }
 
-        // --- TIME-WAIT timer (F01) ---
         if state == TcpState::TimeWait {
             let tw_start = { TCP.lock().conns[idx].time_wait_start };
             let tw_duration = TIME_WAIT_MS * TICKS_PER_MS;
@@ -5738,22 +4958,10 @@ fn tcp_timers() {
             continue;
         }
 
-        // --- Keep-alive (Established and CloseWait) ---
-        //
-        // `CloseWait` previously had no bound at all: the peer has already
-        // sent its FIN, so `FinWait2`'s "peer owes us a FIN" reaper does not
-        // apply, and before half-close nothing else in this state was ever
-        // exercised (no data flowed, so `unacked` and the retransmission
-        // timer never applied either). If our own application never calls
-        // `close` and the peer has vanished — crashed,
-        // rebooted, cable pulled — the slot is idle and would sit forever,
-        // the exact failure `FIN_WAIT2_TIMEOUT_MS` exists to prevent on the
-        // other side of a close. `CloseWait` is otherwise ordinary
-        // Established-shaped traffic now (see the merged match arm in
-        // `handle`), so it gets the same protection: this same probe timer
-        // that already resets `keepalive_probes` on ANY inbound segment
-        // (bare ACK included, per the `ACK processing` block shared with
-        // Established).
+        // CloseWait too: the peer's FIN is already in, so the FinWait2 reaper
+        // does not apply, and an application that never closes would hold the
+        // slot for the boot if the peer vanished. Any inbound segment resets
+        // the probe count.
         if (state == TcpState::Established || state == TcpState::CloseWait) && !outstanding {
             if now.saturating_sub(last_act) >= KEEPALIVE_INTERVAL_TICKS {
                 timer_fired(last_act + KEEPALIVE_INTERVAL_TICKS, now);
@@ -5879,10 +5087,6 @@ pub(crate) fn conn_rtt(r: impl Into<Ref>) -> Option<RttEstimate> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// TcpHandle: the connection API outside this crate
-// ---------------------------------------------------------------------------
-
 impl TcpHandle {
     /// Open a connection to `dst_ip:dst_port` from `src_port` (0: a free
     /// port from the ephemeral range). Sends the SYN and returns at once;
@@ -5977,10 +5181,6 @@ impl TcpHandle {
     pub fn rtt(self) -> Option<RttEstimate> { conn_rtt(self) }
 }
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
 /// Build and send a SYN or SYN-ACK: MSS always, plus the options in `offer`.
 ///
 /// Layout is Linux's — MSS, SACK-Permitted + Timestamps, NOP + Window Scale —
@@ -6027,31 +5227,12 @@ fn send_syn_segment(
 }
 /// Answer a segment that belongs to no connection, per RFC 793 §3.4.
 ///
-/// **Why silence is the wrong answer here.** Three concrete failures on this
-/// machine, all of them recovery problems rather than protocol pedantry:
-///
-/// * **After the robot reboots**, the companion's socket survives. We come up with
-///   an empty connection table, its segments match no slot, and we say nothing.
-///   The companion sees a black hole until its own retransmission budget runs out
-///   — on Linux defaults that is `tcp_retries2` = 15, minutes — and for that
-///   whole window the operator believes they are commanding a robot that is
-///   not listening. An RST ends it in microseconds on a one-hop link.
-/// * **A SYN to a port with no listener** makes a client wait out its entire
-///   SYN budget instead of failing immediately.
-/// * **A half-open peer** left by our own teardown has nothing to tell it.
-///
-/// The sequence rules are the fiddly part and are not negotiable, because a
-/// reset carrying the wrong sequence is discarded by the peer's own
-/// acceptability check and is therefore the same as sending nothing:
-///
-/// * If the offending segment carried ACK: `SEQ = SEG.ACK`, no ACK bit.
-/// * Otherwise: `SEQ = 0`, `ACK = SEG.SEQ + SEG.LEN`, ACK bit set.
-///
-/// `seg_len` counts SYN and FIN as one byte each, which is why it is passed in
-/// rather than derived from the payload length.
-///
-/// **Never in response to a RST.** Two stacks that both answered resets with
-/// resets would trade them forever.
+/// Silence leaves a peer that survived our reboot, a SYN to a closed port, or
+/// a half-open peer waiting out its own retransmission budget. A reset with
+/// the wrong sequence is discarded and is the same as silence: ACK set means
+/// `SEQ = SEG.ACK` and no ACK bit; otherwise `SEQ = 0`, `ACK = SEG.SEQ +
+/// SEG.LEN`, ACK set. `seg_len` counts SYN and FIN. Never in response to a
+/// RST: two stacks would trade them forever.
 fn send_rst(
     our_mac:  &[u8; 6],
     our_ip:   &IpAddr,
@@ -6087,13 +5268,10 @@ static RST_SENT_IN_WINDOW: core::sync::atomic::AtomicU32 = core::sync::atomic::A
 
 /// May `send_rst` answer one more segment now?
 ///
-/// **Every segment for no connection drew a reset, unmetered.** Correct per
-/// RFC 793 and a 1:1 reflector: spoof a victim as source, aim a flood at any
-/// closed port, and the robot spends its transmit path and its link — a
-/// safety resource here — resetting someone else's connection attempts. A
-/// fixed budget per window keeps the useful behaviour (a peer that dials a
-/// dead port is told at once) and caps the rest. Races between harts can let
-/// a window run a few over; the bound only has to hold in order of magnitude.
+/// An unmetered RST per unmatched segment is a reflector: spoof a victim and
+/// flood a closed port, and the link is spent resetting someone else. A fixed
+/// budget keeps a dial to a dead port answered and caps the rest. Harts can
+/// run a window a few over; the bound is an order of magnitude.
 fn rst_budget_allows(now: u64) -> bool {
     use core::sync::atomic::Ordering;
     let start = RST_WINDOW_START.load(Ordering::Relaxed);
@@ -6145,10 +5323,6 @@ pub fn reset_rst_budget() {
     RST_WINDOW_START.store(0, Ordering::Relaxed);
     RST_SENT_IN_WINDOW.store(0, Ordering::Relaxed);
 }
-
-// ---------------------------------------------------------------------------
-// ICMP Fragmentation Needed (RFC 1191 §4, validated per RFC 5927)
-// ---------------------------------------------------------------------------
 
 /// What became of the Fragmentation Needed messages `icmp_frag_needed` saw,
 /// and of black-hole fallbacks, since boot.
