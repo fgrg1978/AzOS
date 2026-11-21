@@ -7733,7 +7733,7 @@ mod ntp_client {
     const PLAUSIBLE_NTP_SEC: u32 = 3_786_825_600;
 
     #[test]
-    fn poll_timeout_follows_the_tick_rate() {
+    fn ntp_timeout_follows_tick_rate() {
         for freq in [4_000_000u64, 10_000_000, 54_000_000, 1_000_000_000] {
             assert_eq!(ntp::poll_timeout_ticks(freq, 0), 2 * freq, "first poll lasts 2 s at {freq} Hz");
             assert_eq!(ntp::poll_timeout_ticks(freq, 2), 4 * freq, "each retry adds 1 s at {freq} Hz");
@@ -8456,7 +8456,7 @@ mod arp_tx_queue {
     /// A request nobody asked for plants a binding, but a datagram to that peer
     /// must wait for an answer to our own question, not leave for the planted MAC.
     #[test]
-    fn a_planted_binding_does_not_carry_a_datagram() {
+    fn planted_binding_carries_nothing() {
         let _g = begin(3_100_000);
         let dst = [10, 0, 0, 46];
         arp::handle(&arp_request_from(PEER_MAC, dst), &OUR_MAC, &OUR_IP);
