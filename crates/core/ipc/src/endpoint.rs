@@ -424,7 +424,7 @@ pub fn flush_notices() {
 /// out): one `PORT_EVENT_CALL_NOTICE` on the port the endpoint's notices are
 /// bound to (`source_id` the handle's low 32 bits). Nothing when the endpoint
 /// is gone or unbound, or with Kconfig `IPC_PORT_NOTICES` n. No lock held;
-/// takes `ENDPOINTS`, then `PORTS` (`port::port_post_notice`).
+/// takes `ENDPOINTS`, then the port's lock (`port::port_post_notice`).
 pub fn post_call_notice(i: usize, handle: u64, code: u16) {
     if !azos_limits::IPC_PORT_NOTICES {
         return;

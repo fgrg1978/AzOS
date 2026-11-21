@@ -68,7 +68,7 @@
 //!
 //! A binding stores the port's packed `(index, generation)` reference and the
 //! epoch that generation was taken under. Delivery compares both inside the
-//! `PORTS` hold that queues (`port::port_queue_event_bound`); a mismatch
+//! port lock hold that queues (`port::port_queue_event_bound`); a mismatch
 //! queues and wakes nothing and is counted in [`irq_port_drops`]. The epoch is
 //! needed even though a port's own generation counter is per-slot: that
 //! slot's targeted wrap sweep (`objref::sweep_index`) resets its generation to
@@ -668,7 +668,7 @@ pub fn irq_grant_msi_cap(
 /// A line nobody binds (the delivery raced an unbind) is dropped.
 pub fn irq_dispatch(irq: u32) {
     // The binding is read under the lock and the event queued after it:
-    // `port_queue_event_bound` takes `PORTS`' own lock.
+    // `port_queue_event_bound` takes the port's own lock.
     let (port, epoch, key, cpu) = {
         let mut bindings = IRQ_BINDINGS.lock_irqsave();
         let Some(b) = bindings.iter_mut().find(|b| b.active && !b.msi && b.irq == irq) else {
