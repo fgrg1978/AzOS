@@ -2225,7 +2225,7 @@ fn may_signal(me: u32, me_thread: u32, p: u32) -> bool {
 
 /// Post `s` to process `p` (thread `thread`: to exactly that thread) on
 /// behalf of process `me`; a native target gets its stop request instead.
-fn signal_one(me: u32, p: u32, thread: Option<u32>, s: u64) {
+fn signal_one(me: u32, p: u32, thread: Option<u32>, s: u64) -> bool {
     let r = match thread {
         // Gate canary only: a thread-directed signal is taken as the process's.
         Some(_) if cfg!(feature = "linux-tkill-process-canary") => sigst::post(p, s as u32, me),
@@ -2241,6 +2241,7 @@ fn signal_one(me: u32, p: u32, thread: Option<u32>, s: u64) {
     if p != me {
         azos_records::kprintln!("[SIGNAL] tid={} -> tid={} sig={} ({:?})", me, thread.unwrap_or(p), s, r);
     }
+    r == sigst::Posted::Overflow
 }
 
 /// `tkill(tid, sig)` / `tgkill(tgid, tid, sig)` (`tgid` 0: not checked):
@@ -2264,7 +2265,9 @@ fn sys_tkill(tgid: i64, tid: i64, s: u64) -> i64 {
     if p != me {
         reach(k::SYS_STOP);
     }
-    signal_one(me, p, Some(t), s);
+    if signal_one(me, p, Some(t), s) {
+        return neg(le::EAGAIN);
+    }
     0
 }
 
@@ -2320,6 +2323,7 @@ fn sys_kill(pid: i64, s: u64) -> i64 {
         }
     }
     let mut hit = 0u32;
+    let mut overflow = false;
     let mut reached = false;
     for &p in &list[..n] {
         if p == 0 || !may_signal(me, me_thread, p) || azos_sched::idx_for_tid(p).is_none() {
@@ -2333,9 +2337,15 @@ fn sys_kill(pid: i64, s: u64) -> i64 {
             reach(k::SYS_STOP);
             reached = true;
         }
-        signal_one(me, p, None, s);
+        overflow |= signal_one(me, p, None, s);
     }
-    if hit == 0 { neg(le::ESRCH) } else { 0 }
+    if hit == 0 {
+        neg(le::ESRCH)
+    } else if overflow {
+        neg(le::EAGAIN)
+    } else {
+        0
+    }
 }
 
 /// The frame being built or read back, as words. One at a time: a frame is
