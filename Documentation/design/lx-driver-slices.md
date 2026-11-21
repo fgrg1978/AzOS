@@ -13,7 +13,7 @@ Source: `crates/drivers/lx/FS_EXT4_UNRESOLVED`, `crates/drivers/lx/DEVICE_SOURCE
 
 `ext4.ko`, `jbd2.ko` and `mbcache.ko` already build for every ISA and pass the module rules, but they are built to run in ring 0. In ring 3 their privileged instructions fault. Their per-CPU and `current` accesses assume registers that a user thread cannot read, and the x86_64 code model reaches its symbols through sign-extended 32-bit absolute addresses. Each of these needs an answer before the slice can provide the symbols `crates/drivers/lx/FS_EXT4_UNRESOLVED` still lists. Hosting the modules in the kernel instead would answer all of them at once, at the cost of GPL code in ring 0. That option is rejected.
 
-Source: `crates/drivers/lx/FS_EXT4_UNRESOLVED`, `crates/core/lx-loader/src/lib.rs`.
+Source: `crates/drivers/lx/FS_EXT4_UNRESOLVED`, `crates/drivers/lx/loader/src/lib.rs`.
 
 ## Detailed design
 
@@ -61,7 +61,7 @@ A fixed window turns that layout into a rule the build checks:
 
 The server image, whose symbols the modules import, is linked low on every ISA, at the image base of the native user targets (`--image-base=0x200000` in `sdk/targets/<isa>-unknown-azos.json`). Both of its relocation reaches therefore hold: the x86_64 absolute range and the riscv64 and aarch64 PC-relative range.
 
-Source: `crates/core/sched/src/process.rs` (`USER_STACK_TOP`, the window checks), `config/axes/Kconfig.personality`, `crates/core/syscall/src/module_window.rs`, `crates/core/syscall/src/module_ops.rs` (`sys_module_map_x`), `crates/core/lx-loader/src/window.rs`, `sdk/targets`.
+Source: `crates/core/sched/src/process.rs` (`USER_STACK_TOP`, the window checks), `config/axes/Kconfig.personality`, `crates/core/syscall/src/module_window.rs`, `crates/core/syscall/src/module_ops.rs` (`sys_module_map_x`), `crates/core/relobj/src/window.rs`, `sdk/targets`.
 
 ### 2. A virtual interrupt flag
 
@@ -78,7 +78,7 @@ An interrupt reaches a server only as a notification its loop passes to `Env::de
 
 The digest covers the input bytes, and the rewrite is a fixed function of them, as relocation is. It gives a compromised server nothing it could not already do between `DOMAIN_MODULE_VERIFY` and `DOMAIN_MODULE_MAP_X`.
 
-Source: `crates/drivers/lx/emul/src/sched.rs` (atomic context), `crates/core/lx-loader/src/lib.rs` (`Module::layout`, `Error`).
+Source: `crates/drivers/lx/emul/src/sched.rs` (atomic context), `crates/core/relobj/src/lib.rs` (`Module::layout`, `Error`).
 
 ### 3. Per-CPU state and `current`
 
@@ -129,7 +129,7 @@ Source: `kernel/src/entry/x86_64/trap.rs` (`IA32_KERNEL_GS_BASE` at the first en
 
 ### No GPL code in ring 0
 
-The kernel's part is the window (a flag and its checks) and, on aarch64, `TPIDR_EL0` kept per task (for every task), all in project code. The rewriter lives in `crates/core/lx-loader`, and the virtual interrupt flag and per-CPU symbols in `crates/drivers/lx/emul` and `lxsrv`. All of it is project Rust under the project licence. Linux code stays in `lxbase.ko` and the Linux modules, mapped only in the server.
+The kernel's part is the window (a flag and its checks) and, on aarch64, `TPIDR_EL0` kept per task (for every task), all in project code. The rewriter lives in `crates/drivers/lx/loader`, and the virtual interrupt flag and per-CPU symbols in `crates/drivers/lx/emul` and `lxsrv`. All of it is project Rust under the project licence. Linux code stays in `lxbase.ko` and the Linux modules, mapped only in the server.
 
 Source: `tools/lint/lx_license_lint.py` (T1 to T5, A1).
 
@@ -137,8 +137,8 @@ Source: `tools/lint/lx_license_lint.py` (T1 to T5, A1).
 
 | Piece | Where | Tests |
 |---|---|---|
-| The module window: the Kconfig range, the fixed no-replace flag on `SYS_MO_MAP` for a task that holds a live module token, the break kept below it, the window check in `DOMAIN_MODULE_MAP_X`, and the loader's planner | `crates/core/sched/src/process.rs`, `crates/core/syscall/src/module_window.rs`, `crates/core/lx-loader/src/window.rs`, `lxsrv` | `tests/host/syscall-tests`, `tests/host/lx-loader-tests` |
-| The instruction rewriter: the riscv64 `sstatus` rewrites and the aarch64 `SP_EL0`/`TPIDR_EL1`/`TPIDR_EL2` rewrites, with a refusal for anything else privileged | `crates/core/lx-loader/src/riscv64.rs`, `crates/core/lx-loader/src/aarch64.rs` | `tests/host/lx-loader-tests`, over the built filesystem set |
+| The module window: the Kconfig range, the fixed no-replace flag on `SYS_MO_MAP` for a task that holds a live module token, the break kept below it, the window check in `DOMAIN_MODULE_MAP_X`, and the loader's planner | `crates/core/sched/src/process.rs`, `crates/core/syscall/src/module_window.rs`, `crates/core/relobj/src/window.rs`, `lxsrv` | `tests/host/syscall-tests`, `tests/host/lx-loader-tests` |
+| The instruction rewriter: the riscv64 `sstatus` rewrites and the aarch64 `SP_EL0`/`TPIDR_EL1`/`TPIDR_EL2` rewrites, with a refusal for anything else privileged | `crates/drivers/lx/loader/src/rewrite/riscv64.rs`, `crates/drivers/lx/loader/src/rewrite/aarch64.rs` | `tests/host/lx-loader-tests`, over the built filesystem set |
 | `TPIDR_EL0` saved and restored per task for every task (a native relibc task writes it too) | `crates/core/sched/src/fp.rs` | ktests in `kernel/src/boot/sched/ktests/` |
 | Interrupt lines: `request_irq`, `request_threaded_irq`, `free_irq`, `enable_irq` and `disable_irq` over the kernel's mask-until-ACK line, with thread functions on their own tasks; the `irqsave` family over the emulated interrupt flag | `crates/drivers/lx/emul/src/irq.rs`, `crates/drivers/lx/emul/src/lock.rs` | the crate's unit tests |
 | The preemption count, the spinlock calls that raise it, the CPU number, and `current` as a word per task, installed at each task switch through the server's `CurrentOps` | `crates/drivers/lx/emul/src/percpu.rs` | the crate's unit tests |

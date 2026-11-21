@@ -83,7 +83,7 @@ The image's userland is a Kconfig choice, `USERLAND`: `native` (our shell and to
 
 The mechanism to load unmodified Linux kernel modules into ring-3 server processes, one process per driver class, through a compatibility layer over a pinned Linux tree, exists and is exercised with a test module; no device driver class is enabled yet. A server holds no actuator capability, and no safety decision reads its output. The kernel never links a Linux object.
 
-Source: `crates/drivers/lx/`, `crates/core/lx-loader`, `crates/core/syscall/src/module_ops.rs`, `userspace/services/lxsrv`, `config/axes/Kconfig.personality`, `tools/build/lx_*`, `tools/lint/lx_license_lint.py`.
+Source: `crates/drivers/lx/`, `crates/core/relobj`, `crates/core/syscall/src/module_ops.rs`, `userspace/services/lxsrv`, `config/axes/Kconfig.personality`, `tools/build/lx_*`, `tools/lint/lx_license_lint.py`.
 
 ### Pieces
 
@@ -93,7 +93,7 @@ Source: `crates/drivers/lx/`, `crates/core/lx-loader`, `crates/core/syscall/src/
 | Glue | `crates/drivers/lx/glue/lxbase.c`, `crates/drivers/lx/glue/Kbuild` | `lxbase.ko`: the base of the layer, compiled by Linux's own Kbuild against the pinned tree. It exports the Linux symbols the validated modules import and forwards them to the host ABI. GPL-2.0-only. |
 | Host ABI | `crates/drivers/lx/HOST_ABI` | Every symbol `lxsrv` exports to modules: `lxh_alloc`, `lxh_free`, `lxh_hwcap`, and the C string and memory functions. Plain scalars and pointers, no Linux type. |
 | Compatibility base | `crates/drivers/lx/emul` (`lx_emul`) | A `no_std` Rust crate that re-implements the behaviour of Linux core APIs drivers call (allocation, locks, timers, workqueues, RCU, `printk`, the device model, reference counts, the exported-symbol table) with fixed-capacity containers and generation-checked handles. No Linux source is copied. See [Threads in the server](#threads-in-the-server). |
-| Loader | `crates/core/lx-loader` (`azos_lx_loader`) | Turns a relocatable `.ko` into code and data a ring-3 server can run. |
+| Loader | `crates/drivers/lx/loader` (`azos_lx_loader`) | Turns a relocatable `.ko` into code and data a ring-3 server can run: the Kbuild section rules, the `.modinfo` admission, the ring-3 rewrite and the `__ksymtab` exports, over the native relocatable-object loader `crates/core/relobj` (`azos_relobj`). |
 | Kernel half of loading | `crates/core/syscall/src/module_ops.rs` | `DOMAIN_MODULE_VERIFY` and `DOMAIN_MODULE_MAP_X`. |
 | Server | `userspace/services/lxsrv` (`LXSRV.ELF`) | Runs the `lx_emul` loop on its own stacks and clock (`src/tasks.rs`) and the whole module path; its topology row (kernels with the `lx-server` feature) grants one capability, READ on the kernel entropy pool, which keys its allocator. |
 | Module build | `tools/build/lx_kbuild/`, `make lx-kbuild` | Runs Kbuild for riscv64 and aarch64 in a pinned container with no network and the tree mounted read-only; `make lx-kbuild-repro` rebuilds from scratch and requires identical `.ko` hashes. |
@@ -112,7 +112,7 @@ To Linux the server is one CPU, number 0, with a per-CPU offset of 0 (`crates/dr
 
 ### The module path
 
-The loader is three pure steps (`azos_lx_loader`; it allocates nothing and holds no state, and the host tests in `tests/host/lx-loader-tests` run the code the server runs):
+The loader is three pure steps (`azos_lx_loader` over `azos_relobj`; it allocates nothing and holds no state, and the host tests in `tests/host/lx-loader-tests` run the code the server runs):
 
 1. `Module::parse` checks the header (ELF64, little-endian, `ET_REL`, riscv64 or aarch64) and every section header against the file length.
 2. `Module::layout` places every allocated section in one of two regions: text (`SHF_EXECINSTR`) and data (everything else, `.rodata` included).
@@ -127,7 +127,7 @@ The kernel decides whether bytes may run at all, because this tree's rules forbi
 3. The server calls `DOMAIN_MODULE_MAP_X` with the token and the text range. The kernel consumes the token, checks the range (inside the module window, at most the verified length rounded up to a page, every page the caller's own private read-write page), and flips it read-write to read-execute one PTE update per page (`vmm::set_user_range_exec`). Data stays read-write and never executable; text is never writable and executable at once.
 4. The server calls the module's init function.
 
-The relocation engine runs in ring 3 because a kernel that relocated would parse untrusted input in supervisor mode. `LX_MODULE_TOKENS` sizes the token table; a token is dropped when its task exits. The two calls exist only with the `lx-loader` feature (`FOREIGN_DRIVERS_LX` with `LX_SERVER_SKELETON`).
+The relocation engine runs in ring 3 because a kernel that relocated would parse untrusted input in supervisor mode. `MODULE_TOKENS` sizes the token table every module host shares (`LX_MODULE_TOKENS`, at most that, is the Linux servers' share and their pins); a token is dropped when its task exits. The two calls exist only with the `module-loader` feature, which the `lx-loader` feature (`FOREIGN_DRIVERS_LX` with `LX_SERVER_SKELETON`: the digest table) and `az-modules` (Kconfig `AZ_MODULES`) turn on.
 
 `LXSRV.ELF` also probes the token rules: a forged token, a range larger than the verified module and a token used twice are each refused. Its test module `LXTEST.KO` is compiled by `make` for both ISAs from this project's own C (`userspace/tests/lxmod/lxtest.c`), with no Linux header.
 
@@ -177,7 +177,7 @@ The project is `Apache-2.0 OR GPL-2.0-only`. Code that includes a Linux kernel h
 |---|---|---|
 | `crates/drivers/lx/glue/` (`lxbase.c`, its `Kbuild`) | GPL-2.0-only | Compiled against Linux headers by Linux's Kbuild |
 | `third_party/linux` and every `.ko` built from it | GPL-2.0-only | Unmodified Linux; the submodule carries no patch |
-| `crates/drivers/lx/emul`, `crates/core/lx-loader`, `userspace/services/lxsrv` | `Apache-2.0 OR GPL-2.0-only` | Rust that includes no Linux header and copies no Linux code: it re-implements behaviour |
+| `crates/drivers/lx/emul`, `crates/drivers/lx/loader`, `userspace/services/lxsrv` | `Apache-2.0 OR GPL-2.0-only` | Rust that includes no Linux header and copies no Linux code: it re-implements behaviour |
 | `crates/drivers/lx/` data files (`LINUX_PIN`, `HOST_ABI`, `DEVICE_SOURCES`, `FS_EXT4_UNRESOLVED`) and `tools/lx_*` | `Apache-2.0 OR GPL-2.0-only` | Lists and tools of this project; they read the Linux tree as data |
 | `LXTEST.KO` (`userspace/tests/lxmod/lxtest.c`) | `Apache-2.0 OR GPL-2.0-only`, module tag `Dual Apache/GPL` | This project's C, built with no Linux header |
 | The kernel image | `Apache-2.0 OR GPL-2.0-only` | It never links a Linux object: no GPL code runs in ring 0 |

@@ -9,7 +9,7 @@ Native driver modules (`.az`, Documentation/design/az-modules.md): the signed
 container, the kernel's verdict on it, and the ring-3 host's admission (the
 note, the kit ABI, imports against the kit's table only, the grants) and
 lifecycle (load, unload, replace) over the relocatable-module loader
-(`azos_lx_loader`), in a ring-3 host or in the kernel (`ring0`). Pure logic,
+(`azos_relobj`), in a ring-3 host or in the kernel (`ring0`). Pure logic,
 no_std, no allocation and no unsafe: the host owns the memory and the kernel
 makes text executable. Host-tested by
 tests/host/azmod-tests.
@@ -19,7 +19,7 @@ tests/host/azmod-tests.
 default = ["host"]
 # The ring-3 host's half (admission, placement, lifecycle). Without it only
 # the signed container and its verdict, what the kernel links.
-host = ["dep:azos_lx_loader", "dep:azos_drvkit"]
+host = ["dep:azos_relobj", "dep:azos_drvkit"]
 # Host canaries, never in a real build (tests/host/azmod-tests):
 # the kernel's verdict takes any framed module, signed or not;
 signature-unchecked-canary = []
@@ -59,5 +59,5 @@ import-since-ignored-canary = ["host"]
 
 [dependencies]
 azos_crypto = { path = "../crypto", default-features = false }
-azos_lx_loader = { path = "../lx-loader", optional = true }
+azos_relobj = { path = "../relobj", optional = true }
 azos_drvkit = { path = "../../drivers/kit", optional = true }

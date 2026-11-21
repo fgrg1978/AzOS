@@ -32,7 +32,7 @@ use azos_abi::invoke::{
     DOMAIN_SUBREAPER,
     is_domain_self, op, op_class, op_kind, op_of, LOG_CONSOLE_WAIT, LOG_CONSOLE_WRITE, INVOKE_FLAGS_KNOWN, INVOKE_OP_MASK, INVOKE_REGS, INVOKE_REG_WORDS,
 };
-#[cfg(any(feature = "lx-loader", feature = "az-modules"))]
+#[cfg(feature = "module-loader")]
 use azos_abi::invoke::{DOMAIN_MODULE_MAP_X, DOMAIN_MODULE_VERIFY};
 use azos_abi::ipc_msg::{MsgDesc, MSG_WORDS_MAX, MSG_VERSION};
 use azos_caps::cap::{targets, Cap, CapError};
@@ -295,9 +295,9 @@ fn domain_self_op(c: &mut Call) -> i64 {
             0
         }
         DOMAIN_VDSO_MAP => crate::vdso_notify::sys_vdso_task_map(),
-        #[cfg(any(feature = "lx-loader", feature = "az-modules"))]
+        #[cfg(feature = "module-loader")]
         DOMAIN_MODULE_VERIFY => crate::module_ops::sys_module_verify(w[0], w[1], w[2], w[3]),
-        #[cfg(any(feature = "lx-loader", feature = "az-modules"))]
+        #[cfg(feature = "module-loader")]
         DOMAIN_MODULE_MAP_X => crate::module_ops::sys_module_map_x(w[0], w[1], w[2]),
         DOMAIN_MMIO_MAP => crate::mmio::sys_mmio_map(w[0], w[1]),
         DOMAIN_SUP_GIVE_UP => crate::domain_cap::give_up(c.tid, w[0]),
