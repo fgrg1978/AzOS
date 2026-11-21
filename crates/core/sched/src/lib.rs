@@ -155,7 +155,7 @@ pub fn wakelat_ipi() -> (u32, u32, u32) { scheduler::wakelat::ipi_read() }
 #[cfg(feature = "ipc-census")]
 pub fn wakelat_ipi_recv() { scheduler::wakelat::ipi_recv() }
 
-/// `(tid, ready_site_byte, hart, b1, b2, b4, b8)` — see `scheduler::wakelat`.
+/// `(tid, ready_site_tag, hart, b1, b2, b4, b8)` — see `scheduler::wakelat`.
 #[cfg(feature = "ipc-census")]
 pub fn wakelat_worst() -> (u32, u32, u32, u32, u32, u32, u32) {
     scheduler::wakelat::worst()

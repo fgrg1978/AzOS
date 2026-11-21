@@ -97,6 +97,8 @@ mod personality_state_tests;
 // The signal words (`signal_state.rs`), compiled as they are; `group` is the
 // part of the thread-group table they ask about.
 #[cfg(test)]
+mod ready_site_tests;
+#[cfg(test)]
 mod signal_host;
 #[cfg(test)]
 mod signal_tests;
