@@ -73,6 +73,7 @@ ROLES = {
         "make_help.txt", "micro_topology.py", "module_hashes.py", "prune_build.py", "relibc_build.sh",
         "relibc_cc.sh", "sdk_build.py", "sdk_cargo.py", "sdk_std.py", "syscall_defs.py", "test_gen_userspace_kconfig.py", "wcet_points.py",
         "test_kconfig_to_cargo.py", "test_az_module_window.py", "test_sdk_build.py", "test_preset_prompt.py", "test_user_isa.py", "third_party_fetch.sh", "user_link_args.py",
+        "sysimage_ld.py", "sysimage_link.py",
     ],
     "gate": [
         "check_fast.py", "check_fast.sh", "ci_cargo.py", "ci_check.sh", "ci_full.sh",
@@ -97,6 +98,7 @@ ROLES = {
         "x86_64_direct_calls_check.sh", "x86_64_simd_free_check.sh",
     ],
     "image": [
+        "sysimage_pack.py", "test_sysimage_pack.py",
         "azpkg.py", "azpkg_licences.txt", "blklog_crash_image.py", "boot.cmd", "check_board_disk.py",
         "gen_board_manifest.py", "kaslr_image.sh", "make_ext4_fixture.py", "make_gguf.py", "make_mbl.py", "make_parted_disk.py",
         "mkazvol.py", "ota_delta.py", "test_board_manifest.py", "test_user_images.py",
