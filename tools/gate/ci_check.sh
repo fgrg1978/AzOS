@@ -15831,6 +15831,49 @@ host_job subdir_host_canary_row "fs: minted tree never freed canary" y minted-tr
 host_job subdir_host_canary_row "fs: minted tree kept at exit canary" y minted-exit-kept-canary exit_frees_minted_trees
 host_job subdir_host_canary_row "fs: stale covering mask canary" y stale-mask-canary stale_mask_is_rechecked
 host_job subdir_host_canary_row "fs: directory lent to any row canary" y lend-without-row-optin-canary lent_only_to_declaring_row
+# Lazy start (Kconfig LAZY_START): a row that says start = "lazy" is read, refused and woken as the option says.
+# On, a best-effort row that serves an endpoint is lazy, and a deadline row, a once-only
+# interface, no endpoint, the manager or a kernel host is refused; a call to its endpoint wakes
+# it only with a deadline. Off, the word is refused at parse. The tree's rows (a lazy row is
+# dormant after load, starts on the first call, is dormant again after a clean end) do not
+# depend on the option: the kernel plan never says lazy without it.
+lazy_host_cfg() { # lazy_host_cfg <file> <y|n>
+    cp "${REPO_ROOT}/config/defconfigs/${GATE_ROBOT_DEFC_RV}.config" "$1"
+    if [ "$2" = y ]; then echo 'CONFIG_LAZY_START=y' >>"$1"; else echo '# CONFIG_LAZY_START is not set' >>"$1"; fi
+    (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) \
+        && if [ "$2" = y ]; then grep -qxF 'CONFIG_LAZY_START=y' "$1"; else grep -qxF '# CONFIG_LAZY_START is not set' "$1"; fi
+}
+lazy_host_row() { # <label> <y|n> <test filter> [suite]
+    local label="$1" out cfg="$AZOS_OUT/build/lazy-host-row-$2.config" suite="${4:-topology-tests}"
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    lazy_host_cfg "$cfg" "$2" || { bad; echo "      $cfg lost LAZY_START=$2"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$suite-lazy-$2" \
+        host_cargo out "${REPO_ROOT}/tests/host/$suite" test --release -- "$3"
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+lazy_host_canary_row() { # <label> <y|n> <feature> <test fn> [suite]
+    local cfg="$AZOS_OUT/build/lazy-host-$2-$3.config"
+    ci_tier_skips "$1" && return 0
+    lazy_host_cfg "$cfg" "$2" || { printf "  %-26s" "${1}..."; bad; echo "      $cfg lost LAZY_START=$2"; return; }
+    KCONFIG_CONFIG="$cfg" host_canary_row "$1" "${5:-topology-tests}" "$3" "$4"
+}
+host_job lazy_host_row "lazy start: topology rows, option on" y lazy_
+host_job lazy_host_row "lazy start: topology rows, option off" n lazy_
+host_job lazy_host_row "lazy start: wake and wait, option on" y lazy_wake ipc-tests
+host_job lazy_host_row "lazy start: wake and wait, option off" n lazy_wake ipc-tests
+host_job lazy_host_canary_row "lazy start: claim keeps period canary" y lazy-claim-keeps-posted-canary first_call_posts_one_wake ipc-tests
+host_job lazy_host_canary_row "lazy start: unchecked row canary, on" y lazy-unchecked-canary lazy_refusals_when_on
+host_job lazy_host_canary_row "lazy start: unchecked row canary, off" n lazy-unchecked-canary lazy_refused_when_off
+host_job lazy_host_canary_row "lazy start: once-only list canary" y lazy-once-only-canary lazy_once_only_table
+host_job lazy_host_canary_row "lazy start: no-deadline wake canary" y lazy-nodeadline-canary lazy_call_needs_a_deadline
+host_job host_canary_row "lazy start: call does not wake canary" compmgr-tests compmgr-lazy-nowake-canary lazy_starts_on_first_call
+host_job host_canary_row "lazy start: clean end is final canary" compmgr-tests compmgr-lazy-final-canary clean_end_goes_dormant
+host_job host_canary_row "lazy start: started at load canary" compmgr-tests compmgr-lazy-eager-canary lazy_starts_on_first_call
+host_job lazy_host_canary_row "lazy start: class checked late canary" y lazy-unchecked-canary lazy_class_checked_in_admission
 host_job subdir_host_canary_row "fs: root reaches another scratch canary" y scratch-reach-canary root_misses_other_scratch
 host_job host_canary_row "topology: receives_dir skipped canary" topology-tests receives-dir-skipped-canary receives_dir_is_per_row
 host_job host_canary_row "topology: scratch shared canary" topology-tests shared-scratch-canary scratch_is_private_per_row
@@ -21652,14 +21695,14 @@ CPU 5 lacks hwcap bits"
     par "ktest kcall contain canary (arm)" ktest_row "ktest kcall contain canary (arm)" arm "" "kernel_named_act_call_is_refused_under_containment" "canary=kcall-contain-skip"
     # A descriptor-form call that carries a deadline waits on the timer
     # (kernel/src/smokes/ipc_user_deadline.rs).
-    par "ktest user call deadline handoff canary (rv)" ktest_row "ktest user call deadline handoff canary (rv)" rv ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it"
-    par "ktest user call deadline handoff canary (arm)" ktest_row "ktest user call deadline handoff canary (arm)" arm ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it"
+    par "ktest user call deadline handoff canary (rv)" ktest_row "ktest user call deadline handoff canary (rv)" rv ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_that_times_out_in_the_queue_gets_its_capability_back"
+    par "ktest user call deadline handoff canary (arm)" ktest_row "ktest user call deadline handoff canary (arm)" arm ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_that_times_out_in_the_queue_gets_its_capability_back"
     par "ktest user call settle once canary (rv)" ktest_row "ktest user call settle once canary (rv)" rv ",call-abandon-answered-canary" "a_user_call_and_its_deadline_settle_once"
     par "ktest user call settle once canary (arm)" ktest_row "ktest user call settle once canary (arm)" arm ",call-abandon-answered-canary" "a_user_call_and_its_deadline_settle_once"
     par "ktest user call queued caps canary (rv)" ktest_row "ktest user call queued caps canary (rv)" rv "" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back" "canary=call-timeout-strands-caps"
     par "ktest user call queued caps canary (arm)" ktest_row "ktest user call queued caps canary (arm)" arm "" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back" "canary=call-timeout-strands-caps"
-    par "ktest user call direct handoff canary (rv)" ktest_row "ktest user call direct handoff canary (rv)" rv ",call-wait-always-timed-canary" "a_user_call_without_a_deadline_takes_the_handoff"
-    par "ktest user call direct handoff canary (arm)" ktest_row "ktest user call direct handoff canary (arm)" arm ",call-wait-always-timed-canary" "a_user_call_without_a_deadline_takes_the_handoff"
+    par "ktest user call direct handoff canary (rv)" ktest_row "ktest user call direct handoff canary (rv)" rv ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff"
+    par "ktest user call direct handoff canary (arm)" ktest_row "ktest user call direct handoff canary (arm)" arm ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff"
     # powermon-mint: the power read's call to the ring-3 INA219 host goes
     # through a capability minted into the reader's own table.
     par "ktest powermon mint canary (rv)" ktest_row "ktest powermon mint canary (rv)" rv "" "a_power_read_leaves_no_capability_with_the_reader" "canary=powermon-mint"
@@ -21693,6 +21736,24 @@ CPU 5 lacks hwcap bits"
     for isa in rv arm; do
         par "ktest cross-hart wake, -icount ($isa)" ktest_wake_ipi_row "ktest cross-hart wake, -icount ($isa)" "$isa" "" "" "canary=wake-ipi-virtual-time"
         par "ktest cross-hart wake canary, -icount ($isa)" ktest_wake_ipi_row "ktest cross-hart wake canary, -icount ($isa)" "$isa" "" "a_cross_hart_wake_reaches_an_idle_hart_at_once" "canary=wake-ipi-virtual-time,wake-no-ipi"
+    done
+    # Kconfig KTEST_BENCH: the in-kernel microbenchmarks (kernel/src/smokes/kbench.rs)
+    # run and print one `# kbench` line per scenario, in virtual time. The row asserts
+    # that the lines exist and that every task ran on its CPU, not a time.
+    # kbench-same-cpu: the second task of a cross-CPU scenario shares the first one's CPU.
+    ktest_bench_row() {
+        local KTEST_FEATS="qemu,use-robot,ktest,ktest-bench,chaos,decisions,decisions-durable"
+        KTEST_QEMU_EXTRA="-icount shift=0,sleep=off" ktest_row "$1" "$2" "" "$3" "$4" "$5"
+    }
+    kbench_lines='^# kbench spin lock\+unlock, N CPUs on one lock: min [0-9]
+^# kbench decision record, N CPUs on one ring: min [0-9]
+^# kbench ipc call\+reply, client and server on two CPUs: min [0-9]
+^# kbench ipc call\+reply, N clients on N CPUs, 1 endpoint: min [0-9]
+^# kbench port, N producers on one port queue_event: min [0-9]
+^# kbench wake to run, waiter on an idle CPU: min [0-9]'
+    for isa in rv arm; do
+        par "ktest bench, -icount ($isa)" ktest_bench_row "ktest bench, -icount ($isa)" "$isa" "" "" "$kbench_lines"
+        par "ktest bench canary, -icount ($isa)" ktest_bench_row "ktest bench canary, -icount ($isa)" "$isa" "kbench_ipc_cross_core kbench_ipc_n_endpoints kbench_wake_local_remote" "canary=kbench-same-cpu" ""
     done
     # arm-tpidr-all-tasks: only a Linux task's TPIDR_EL0 is kept, not a
     # native task's, the old rule (aarch64 only; riscv64's `tp` is in the trap
@@ -22171,6 +22232,17 @@ CPU 5 lacks hwcap bits"
     }
     par "ktest ipc resume canary (rv)" ktest_resume_row "ktest ipc resume canary (rv)" rv
     par "ktest ipc resume canary (arm)" ktest_resume_row "ktest ipc resume canary (arm)" arm
+    # Kconfig ENERGY on, generic cell: the whole list passes, and the call's deadline wait and the
+    # hand-off without a deadline are named (they are ENERGY-independent; ENERGY off is `ktest, no robot
+    # extension`). The boot line proves the energy code is in the kernel. Canary: a call with no deadline
+    # sleeps on a timer (`call-wait-always-timed-canary`), which the same cell must still turn red.
+    KTEST_ENERGY_DL_RE=$'^\\[ENERGY\\] dtb: \n^ok [0-9]+ - a_user_call_with_a_deadline_to_a_hung_server_ends_at_it$\n^ok [0-9]+ - a_user_call_without_a_deadline_takes_the_handoff$'
+    ktest_row_energy() { KCFG_TAG=energy KCFG_LINE="CONFIG_ENERGY=y" KCFG_GREP="CONFIG_ENERGY=y" ktest_row_cfgline "$@"; }
+    ktest_energy_generic_row() { local KTEST_FEATS="qemu,ktest"; ktest_row_energy "$@"; }
+    par "ktest energy on (rv)" ktest_energy_generic_row "ktest energy on (rv)" rv "" "" "" "$KTEST_ENERGY_DL_RE"
+    par "ktest energy on (arm)" ktest_energy_generic_row "ktest energy on (arm)" arm "" "" "" "$KTEST_ENERGY_DL_RE"
+    par "ktest energy on canary (rv)" ktest_energy_generic_row "ktest energy on canary (rv)" rv ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff"
+    par "ktest energy on canary (arm)" ktest_energy_generic_row "ktest energy on canary (arm)" arm ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff"
     # N9 (Kconfig FUTEX_REQUEUE, kernel/src/smokes/futex_requeue.rs), one boot
     # of the pass row's kernel: `canary=futex-requeue-wake-all` (a requeue
     # wakes every waiter on the condition word and moves none: the herd

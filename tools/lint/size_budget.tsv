@@ -6,18 +6,18 @@
 # 512 B): a commit that grows the image updates this file with a reason,
 # make size-update REASON=".." (one that shrinks it, to lock the gain in).
 # label	group	bytes   |   label	reason	text
-aarch64-microvm	.text	2985712
-aarch64-microvm	.rodata	386384
-aarch64-microvm	.data	510216
+aarch64-microvm	.text	2993904
+aarch64-microvm	.rodata	386936
+aarch64-microvm	.data	510472
 aarch64-microvm	.bss	1079376
-aarch64-microvm	reason	secure defaults: the hardened microvm cell now has the console lockdown and login on; read-back halt and authority rows
-riscv64-qemu	.text	3062874
-riscv64-qemu	.rodata	541968
-riscv64-qemu	.data	546104
+aarch64-microvm	reason	next next-b332-b361: accumulated growth of its reviewed fronts
+riscv64-qemu	.text	3064426
+riscv64-qemu	.rodata	537952
+riscv64-qemu	.data	546360
 riscv64-qemu	.bss	2371456
-riscv64-qemu	reason	secure defaults: page-table read-back halt, console lockdown and login defaults, SSH login rule, authority rows
-x86_64-microvm	.text	2725001
-x86_64-microvm	.rodata	169888
-x86_64-microvm	.data	660536
-x86_64-microvm	.bss	1066904
-x86_64-microvm	reason	secure defaults: the hardened microvm cell now has the console lockdown and login on; read-back halt and authority rows
+riscv64-qemu	reason	next next-b332-b361: accumulated growth of its reviewed fronts
+x86_64-microvm	.text	2759049
+x86_64-microvm	.rodata	192304
+x86_64-microvm	.data	682040
+x86_64-microvm	.bss	1071000
+x86_64-microvm	reason	next next-b332-b361: accumulated growth of its reviewed fronts

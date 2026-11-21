@@ -184,7 +184,7 @@ pub fn sys_port_destroy_typed(cap_raw: u64) -> i64 {
 
 /// Port source types in `SYS_PORT_BIND`'s (512) encoding, which 575 keeps.
 use azos_abi::syscall_nr::{
-    PORT_SRC_CALLS, PORT_SRC_DOMAIN, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_PRESSURE, PORT_SRC_RING,
+    PORT_SRC_CALLS, PORT_SRC_DOMAIN, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_LAZY, PORT_SRC_PRESSURE, PORT_SRC_RING,
     PORT_SRC_STOP, PORT_SRC_TIMER,
 };
 
@@ -373,6 +373,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         Domain(u32),
         Timer(u64),
         Pressure,
+        Lazy,
         Remove(u8),
     }
     // A const, so a build without the death notice drops the Domain arms.
@@ -400,6 +401,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             // A child Domain's end: the death notice needs the handle for it.
             PORT_SRC_DOMAIN => DOMAIN_BIND,
             PORT_SRC_STOP => cfg!(feature = "stop-source-open-canary"),
+            PORT_SRC_LAZY => azos_limits::LAZY_START,
             _ => false,
         };
         if !known || flags & !PORT_BIND_F_REMOVE != 0 || (ty != PORT_SRC_DOORBELL && offset != 0) {
@@ -414,6 +416,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                 PORT_SRC_DOORBELL => port::PORT_EVENT_DOORBELL,
                 PORT_SRC_PRESSURE => port::PORT_EVENT_PRESSURE,
                 PORT_SRC_DOMAIN => port::PORT_EVENT_SOURCE_GONE,
+                PORT_SRC_LAZY => port::PORT_EVENT_LAZY,
                 _ => return Err(Refusal::Status(Status::Invalid)),
             };
             return Ok((r, Source::Remove(ev)));
@@ -446,6 +449,9 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             // The Domain's own budget: nothing to resolve, only to name.
             PORT_SRC_PRESSURE if source == u64::from(azos_abi::invoke::DOMAIN_SELF.as_raw()) => Source::Pressure,
             PORT_SRC_PRESSURE => return Err(Refusal::Status(Status::Invalid)),
+            // Only the component manager hears of the wake of a lazy row.
+            PORT_SRC_LAZY if source == 0 && is_manager(tid) => Source::Lazy,
+            PORT_SRC_LAZY => return Err(Refusal::Status(if source == 0 { Status::Denied } else { Status::Invalid })),
             _ => Source::Timer(source),
         };
         Ok((r, src))
@@ -554,6 +560,15 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             let bind = azos_sched::domain::PressureBind { port: r, epoch, key };
             if azos_sched::domain::set_pressure_port(dom, bind) { 0 } else { Status::CapStale.to_syscall_ret() }
         }
+        Source::Lazy => {
+            let Ok(epoch) = port::port_live_epoch(r) else { return Status::CapStale.to_syscall_ret() };
+            azos_ipc::lazy_wake::bind(r, epoch, key);
+            0
+        }
+        // A lazy binding has no slot in the port's source table.
+        Source::Remove(port::PORT_EVENT_LAZY) => {
+            if azos_ipc::lazy_wake::unbind(r, key) { 0 } else { Status::NotFound.to_syscall_ret() }
+        }
         // A pressure binding has no slot in the port's source table.
         Source::Remove(port::PORT_EVENT_PRESSURE) => {
             let dom = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
@@ -579,6 +594,12 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             if gone.n == 0 { Status::NotFound.to_syscall_ret() } else { 0 }
         }
     }
+}
+
+/// Is task `tid` the component manager (the row of its image is the
+/// manager's)? The one task that may bind [`PORT_SRC_LAZY`].
+fn is_manager(tid: u32) -> bool {
+    azos_sched::task_row(tid).is_some_and(|r| r.name.split(|b| *b == 0).next() == Some(azos_topology::builder::TASK_COMPMGR_IMAGE))
 }
 
 /// `SYS_PORT_WAIT`: a0=cap (`Cap<Port>`), a1=out_ptr,

@@ -440,7 +440,7 @@ neverallow::struct NeverallowRefusal	struct NeverallowRefusal
 neverallow::struct Permit	struct Permit
 neverallow::struct Rule	struct Rule @opaque
 parser::const CAPS_FORMAT_MAX	const CAPS_FORMAT_MAX: u8 = 1
-parser::const CAPS_FORMAT_MINOR	const CAPS_FORMAT_MINOR: u16 = 0
+parser::const CAPS_FORMAT_MINOR	const CAPS_FORMAT_MINOR: u16 = 1
 parser::const EFFECT_RAISE_KEY	const EFFECT_RAISE_KEY: &str = "raise_effect"
 parser::const OPT_PREFIX	const OPT_PREFIX: &[u8] = b"opt_"
 parser::const SURFACE	const SURFACE: &str = "topology"
@@ -639,6 +639,7 @@ types::const NAMES_ENDPOINT	const NAMES_ENDPOINT: &[u8] = b"names"
 types::const NIC_MTU_DEFAULT	const NIC_MTU_DEFAULT: u16 = 1500
 types::const NIC_MTU_RANGE	const NIC_MTU_RANGE: (u16, u16) = (576, 9216)
 types::const NUMA_NODE_MAX	const NUMA_NODE_MAX: u8 = 63
+types::const ONCE_ONLY_ENDPOINTS	const ONCE_ONLY_ENDPOINTS: &[&[u8]] = if cfg!(feature = "lazy-once-only-canary") { &[] } else { &[b"...#49b34db771
 types::const PARTITION_MAX	const PARTITION_MAX: u8 = 16
 types::const PEER_NODES	const PEER_NODES: usize = azos_limits::TOPOLOGY_PEER_NODES
 types::const PROXY_PREFIX	const PROXY_PREFIX: &[u8] = b"rpc-"
@@ -667,6 +668,17 @@ types::enum FwProto/Any = 0
 types::enum FwProto/Icmp = 3	
 types::enum FwProto/Tcp = 1	
 types::enum FwProto/Udp = 2	
+types::enum LazyGate	enum LazyGate
+types::enum LazyGate/NoDeadline	
+types::enum LazyGate/NotLazy	
+types::enum LazyGate/Wake(usize)	
+types::enum LazyRefusal	enum LazyRefusal
+types::enum LazyRefusal/Disabled	
+types::enum LazyRefusal/NoEndpoint	
+types::enum LazyRefusal/NotBestEffort	
+types::enum LazyRefusal/NotStartable	
+types::enum LazyRefusal/NotStarted	
+types::enum LazyRefusal/OnceOnly	
 types::enum LeaseRefusal	enum LeaseRefusal
 types::enum LeaseRefusal/CoastOnGravity	
 types::enum LeaseRefusal/Incomplete	
@@ -859,6 +871,7 @@ types::field TaskSpec.imports_start	u32
 types::field TaskSpec.instances	u16
 types::field TaskSpec.isolated	bool
 types::field TaskSpec.kmem_kib	u32
+types::field TaskSpec.lazy	bool
 types::field TaskSpec.lx_class	MaybeStr<'a>
 types::field TaskSpec.mem_huge_mib	u16
 types::field TaskSpec.mem_locked	bool
@@ -1012,6 +1025,9 @@ types::fn Topology::has_operator_pubkey	fn has_operator_pubkey(&self) -> bool
 types::fn Topology::imports_of	fn imports_of(&self, task: &TaskSpec<'a>) -> &[MaybeStr<'a>]
 types::fn Topology::islands	fn islands(&self) -> &[IslandSpec<'a>]
 types::fn Topology::keys	fn keys(&self) -> &[KeySpec<'a>]
+types::fn Topology::lazy_call_gate	fn lazy_call_gate(&self, name: &[u8], deadline_ns: u64) -> LazyGate
+types::fn Topology::lazy_refusal	fn lazy_refusal(&self, t: &TaskSpec<'a>) -> Option<LazyRefusal>
+types::fn Topology::lazy_row_serving	fn lazy_row_serving(&self, name: &[u8]) -> Option<usize>
 types::fn Topology::livepatches	fn livepatches(&self) -> &[LivepatchSpec<'a>]
 types::fn Topology::logins	fn logins(&self) -> &[LoginSpec<'a>]
 types::fn Topology::mission	fn mission(&self) -> Option<&MissionSpec<'a>>
@@ -1081,6 +1097,7 @@ types::fn Topology::set_last_task_imports	fn set_last_task_imports(&mut self, na
 types::fn Topology::set_last_task_instances	fn set_last_task_instances(&mut self, n: u16) -> bool
 types::fn Topology::set_last_task_isolated	fn set_last_task_isolated(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_kmem_kib	fn set_last_task_kmem_kib(&mut self, kib: u32) -> bool
+types::fn Topology::set_last_task_lazy	fn set_last_task_lazy(&mut self) -> Result<bool, AdmissionError>
 types::fn Topology::set_last_task_lx_class	fn set_last_task_lx_class(&mut self, class: MaybeStr<'a>) -> Result<bool, AdmissionError>
 types::fn Topology::set_last_task_mem_huge_mib	fn set_last_task_mem_huge_mib(&mut self, mib: u16) -> bool
 types::fn Topology::set_last_task_mem_locked	fn set_last_task_mem_locked(&mut self, locked: bool) -> bool

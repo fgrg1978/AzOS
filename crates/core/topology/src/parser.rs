@@ -159,8 +159,8 @@ pub const CAPS_FORMAT_MAX: u8 = 1;
 /// needs a new major). In a file of a newer minor an unknown key is refused
 /// like any other, unless its name starts with [`OPT_PREFIX`] and its value is
 /// one plain scalar: then it is skipped. Unknown sections, enum values and cap
-/// kinds stay refused.
-pub const CAPS_FORMAT_MINOR: u16 = 0;
+/// kinds stay refused. Minor 1: the value `start = "lazy"`.
+pub const CAPS_FORMAT_MINOR: u16 = 1;
 
 /// The mark of a key a writer lets an older reader of the same major drop:
 /// one that grants, limits and trusts nothing, so a row means the same
@@ -1135,6 +1135,7 @@ struct TaskExt<'a> {
     time_protection: bool,
     mem_pages_max: u32,
     auditor: bool,
+    lazy: bool,
     receives: [MaybeStr<'a>; crate::types::MAX_IMPORTS],
     receives_len: usize,
     receives_dir: bool,
@@ -1152,6 +1153,7 @@ impl Default for TaskExt<'_> {
             time_protection: false,
             mem_pages_max: 0,
             auditor: false,
+            lazy: false,
             receives: [MaybeStr::from_bytes(&[]); crate::types::MAX_IMPORTS],
             receives_len: 0,
             receives_dir: false,
@@ -1171,6 +1173,9 @@ impl<'a> TaskExt<'a> {
         topology.set_last_task_principal(self.principal);
         topology.set_last_task_mem_pages_max(self.mem_pages_max);
         topology.set_last_task_auditor(self.auditor);
+        if self.lazy {
+            topology.set_last_task_lazy().map_err(ParseError::Admission)?;
+        }
         // A partition id on a row that is no security boundary is refused
         // here, not when the key is read: the keys come in any order.
         if !topology.set_last_task_boundary(self.security_boundary, self.partition_id)
@@ -1776,16 +1781,29 @@ fn handle_task_kv<'a>(
             *sqpoll_idle_ms = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
             Ok(())
         }
-        // The kernel starts this image at boot. `true` or `false`
-        // only, as `transfer`; a row that says nothing is not started.
+        // The system starts this image at boot. `true` or `false`
+        // only, as `transfer`, or `"lazy"`: started by the component
+        // manager on the first call to an endpoint the row serves
+        // (Kconfig `LAZY_START`, refused without it at commit); a row that
+        // says nothing is not started.
         // Nothing may follow the word: `start = trueish` is refused, not read
         // as `true`.
+        "start" if after.starts_with(b"\"") => {
+            let (v, tail) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
+            if !skip_inline_ws(tail).is_empty() || v != b"lazy" {
+                return Err(ParseError::BadValue);
+            }
+            *start = true;
+            ext.lazy = true;
+            Ok(())
+        }
         "start" => {
             let (b, tail) = parse_bool(after)?;
             if !skip_inline_ws(tail).is_empty() {
                 return Err(ParseError::BadValue);
             }
             *start = b;
+            ext.lazy = false;
             Ok(())
         }
         // What the supervisor does when a supervised task
