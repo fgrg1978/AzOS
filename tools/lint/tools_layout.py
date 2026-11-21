@@ -109,7 +109,7 @@ ROLES = {
     "bench": [
         "chain_linux.sh", "hyp_cost.py", "hyp_cost_selftest.py", "lat_linux/", "limits_cost.py", "linux_seccomp_launch/", "net_lane_baseline.tsv", "net_lane_gate.py", "net_lane_gate_selftest.py",
         "vsbench_aarch64.sh", "vsbench_compare.sh", "vsbench_cost.sh", "vsbench_linux.conf", "vsbench_linux_image.sh", "vsbench_linux_in.sh",
-        "vsbench_split.sh", "vsbench_tcp_pcap.py", "vsbench_tcp_peer.py", "vsbench_x86_64.sh",
+        "vsbench_split.sh", "vsbench_tcp_pcap.py", "vsbench_tcp_peer.py", "vsbench_x86_64.sh", "xcore_linux/",
     ],
     "dev": [
         "buildq", "debug_script.py", "dev_dfu_recovery.sh", "dev_uart.py", "esp32_bridge/", "farm/",
@@ -147,6 +147,7 @@ NO_CALLER = {
     "text_equiv.py": "compares two kernels' .text: an A/B a person picks the two builds for",
     "qemu.sh": "interactive QEMU launcher (console, gdb): a person at the terminal",
     "limits_cost.py": "RAM cost of a sizing option: two builds per option a person chooses to price",
+    "xcore_linux/": "the Linux side of the in-kernel cross-CPU lines (KTEST_BENCH): a person runs it on a Linux machine or guest next to a ktest-bench boot",
 }
 
 # Files that are data or a self-contained unit's own parts: called through the
