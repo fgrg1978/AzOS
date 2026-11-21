@@ -432,7 +432,7 @@ fn emit(
     } else if is_broadcast {
         [0xffu8; 6]
     } else {
-        match arp::lookup_on(eg.ifindex, &eg.next_hop) {
+        match arp::lookup_solicited_verified_on(eg.ifindex, our_mac, our_ip, &eg.next_hop) {
             Some(m) => m,
             None    => {
                 // Unknown MAC: the ARP goes out and the frame waits. The caller

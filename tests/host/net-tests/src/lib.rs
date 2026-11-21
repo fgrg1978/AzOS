@@ -8453,6 +8453,20 @@ mod arp_tx_queue {
                    "an incoming request carries the address too");
     }
 
+    /// A request nobody asked for plants a binding, but a datagram to that peer
+    /// must wait for an answer to our own question, not leave for the planted MAC.
+    #[test]
+    fn a_planted_binding_does_not_carry_a_datagram() {
+        let _g = begin(3_100_000);
+        let dst = [10, 0, 0, 46];
+        arp::handle(&arp_request_from(PEER_MAC, dst), &OUR_MAC, &OUR_IP);
+        assert_eq!(arp::lookup(&dst), Some(PEER_MAC), "precondition: the request planted a binding");
+        raw::reset();
+        assert_eq!(ip::send(&OUR_MAC, &OUR_IP, &dst, ip::IP_PROTO_UDP, b"x"), 0);
+        assert!(ipv4_frames_to(PEER_MAC).is_empty(), "nothing may leave for an unasked binding");
+        assert_eq!(arp_frames(), 1, "the peer is asked for its own address");
+    }
+
     /// **The deadline is checked AT DRAIN TIME too, and this is the only path
     /// that reaches it.** Written because a canary found the hole: deleting
     /// the drain-time expiry check left every other test in this module green.

@@ -394,11 +394,20 @@ pub fn lookup_solicited_verified(
     our_mac: &[u8; 6], our_ip: &[u8; 4], ip: &[u8; 4],
 ) -> Option<[u8; 6]> {
     let (ifindex, our_mac, our_ip) = question_link(our_mac, our_ip, ip)?;
+    lookup_solicited_verified_on(ifindex, &our_mac, &our_ip, ip)
+}
+
+/// [`lookup_solicited_verified`] in the cache of link `ifindex`: what
+/// `ip::send` asks, so a datagram never leaves for a MAC nobody was asked
+/// about.
+pub fn lookup_solicited_verified_on(
+    ifindex: IfIndex, our_mac: &[u8; 6], our_ip: &[u8; 4], ip: &[u8; 4],
+) -> Option<[u8; 6]> {
     let now = azos_time::now();
     let found = table(ifindex)?.lock().get_solicited_with_age(ip, now);
     if let Some((mac, stale)) = found {
         if stale && !pending_is_fresh(ifindex, ip, now) {
-            send_request_unicast(ifindex, &our_mac, &our_ip, ip, &mac);
+            send_request_unicast(ifindex, our_mac, our_ip, ip, &mac);
         }
         return Some(mac);
     }
