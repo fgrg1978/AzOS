@@ -61,33 +61,75 @@ static IGNORED: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS
 /// still `tid`'s and the last write to its words. A slot's words are cleared
 /// or handed to another task only once this is 0 ([`quiesce`]).
 static POSTERS: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
-/// Signal numbers a slot keeps a sender for: all 64 with the Linux
-/// personality, none without it (nothing is posted here then).
-const SENDER_SIGS: usize = if azos_limits::PERSONALITY_LINUX { 64 } else { 0 };
-type Senders = [u32; SENDER_SIGS];
-/// The TID that sent each signal that is pending (`si_pid`), 0 for the
-/// kernel: the first poster's, as Linux keeps the first siginfo of a signal
-/// that is already pending. An entry is read only while its bit of [`PENDING`]
-/// is set, and is written, with that bit, by the post that sets it, under the
-/// slot's lock: the taker sees the bit and its sender together.
-static SENDER: [azos_sync::SpinLock<Senders>; MAX_TASKS] =
-    [const { azos_sync::SpinLock::new([0; SENDER_SIGS]) }; MAX_TASKS];
+/// Entries of a slot's sender table: Kconfig `LINUX_SIGINFO_SLOTS` with the
+/// Linux personality, none without it (nothing is posted here then).
+const SENDER_SLOTS: usize = if azos_limits::PERSONALITY_LINUX { azos_limits::LINUX_SIGINFO_SLOTS } else { 0 };
 
-/// Canary `signal-sender-per-slot-canary`: one cell for every signal, as the
-/// slot's single sender word was (host `later_post_keeps_other_senders`).
-fn sender_ix(sig: u32) -> usize {
-    if cfg!(feature = "signal-sender-per-slot-canary") { 0 } else { sig as usize - 1 }
+/// Who posted each signal that is pending (`si_pid`, 0 for the kernel): the
+/// first poster's, as Linux keeps the first siginfo of a signal that is
+/// already pending. `sig[i]` 0 is a free entry.
+#[derive(Clone, Copy)]
+struct Senders {
+    sig: [u8; SENDER_SLOTS],
+    tid: [u32; SENDER_SLOTS],
 }
 
-fn sender_of(senders: &Senders, sig: u32) -> u32 {
-    senders.get(sender_ix(sig)).copied().unwrap_or(0)
-}
+impl Senders {
+    const EMPTY: Senders = Senders { sig: [0; SENDER_SLOTS], tid: [0; SENDER_SLOTS] };
 
-fn set_sender(senders: &mut Senders, sig: u32, sender: u32) {
-    if let Some(e) = senders.get_mut(sender_ix(sig)) {
-        *e = sender;
+    /// Canary `signal-sender-per-slot-canary`: one cell for every signal, as the
+    /// slot's single sender word was (host `later_post_keeps_other_senders`).
+    fn one_cell() -> bool {
+        cfg!(feature = "signal-sender-per-slot-canary")
+    }
+
+    fn full(&self) -> bool {
+        !Self::one_cell() && self.sig.iter().all(|&s| s != 0)
+    }
+
+    /// Remember `sender` for newly pending `sig`; false when the table is full.
+    fn record(&mut self, sig: u32, sender: u32) -> bool {
+        let at = if Self::one_cell() { Some(0) } else { self.sig.iter().position(|&s| s == 0) };
+        match at {
+            Some(i) => {
+                self.sig[i] = sig as u8;
+                self.tid[i] = sender;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The sender of `sig`, whose bit was just cleared: its entry goes; 0 with none.
+    fn take(&mut self, sig: u32) -> u32 {
+        if Self::one_cell() {
+            return self.tid.first().copied().unwrap_or(0);
+        }
+        match self.sig.iter().position(|&s| s as u32 == sig) {
+            Some(i) => {
+                self.sig[i] = 0;
+                self.tid[i]
+            }
+            None => 0,
+        }
+    }
+
+    /// Forget the signals in `mask`.
+    fn forget(&mut self, mask: u64) {
+        for s in self.sig.iter_mut() {
+            if *s != 0 && mask & bit(*s as u32) != 0 {
+                *s = 0;
+            }
+        }
     }
 }
+
+/// The senders, with each pending bit of [`PENDING`]: an entry is written, with
+/// that bit, by the post that sets it, under the slot's lock, so a taker sees
+/// the bit and its sender together.
+static SENDER: [azos_sync::SpinLock<Senders>; MAX_TASKS] =
+    [const { azos_sync::SpinLock::new(Senders::EMPTY) }; MAX_TASKS];
+
 /// A `rt_sigreturn` waits to be applied at this slot's return to user mode.
 static RESTORE: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
 /// Where that `rt_sigreturn` found its frame (the user stack pointer).
@@ -144,6 +186,7 @@ const fn bit(sig: u32) -> u64 {
     if sig == 0 || sig > 64 { 0 } else { 1u64 << (sig - 1) }
 }
 const SIGKILL: u32 = 9;
+const SIGRTMIN: u32 = 32;
 const UNBLOCKABLE: u64 = bit(9) | bit(19);
 
 fn slot_of(tid: u32) -> Option<usize> {
@@ -191,6 +234,7 @@ fn detach_slot(idx: usize) {
     TID[idx].store(0, Ordering::SeqCst);
     quiesce(idx);
     PENDING[idx].store(0, Ordering::Release);
+    SENDER[idx].lock_irqsave().forget(!0);
     PROC_PENDING[idx].store(0, Ordering::Release);
     resync(idx);
     if RESTORE[idx].swap(0, Ordering::AcqRel) != 0 {
@@ -225,7 +269,7 @@ pub fn detach(tid: u32) {
     TID[idx].store(0, Ordering::SeqCst);
     quiesce(idx);
     let moved = PENDING[idx].swap(0, Ordering::SeqCst) & PROC_PENDING[idx].swap(0, Ordering::AcqRel);
-    let senders = *SENDER[idx].lock_irqsave();
+    let mut senders = *SENDER[idx].lock_irqsave();
     detach_slot(idx);
     // Runtime canary `sig-exit-drop`: the signal is dropped with the thread.
     if moved == 0
@@ -240,7 +284,7 @@ pub fn detach(tid: u32) {
     while m != 0 {
         let sig = m.trailing_zeros() + 1;
         m &= m - 1;
-        let _ = post(lead, sig, sender_of(&senders, sig));
+        let _ = post(lead, sig, senders.take(sig));
     }
 }
 
@@ -256,6 +300,9 @@ pub enum Posted {
     Pending,
     /// `SIGKILL`: ended through the forced-stop path (`128 + 9`).
     Killed,
+    /// A real-time signal that is not pending, and the slot's sender table is
+    /// full: refused, as Linux refuses it when its sigqueue is full (`EAGAIN`).
+    Overflow,
 }
 
 /// The member of `tid`'s process that takes process-directed signal `sig`:
@@ -333,11 +380,17 @@ fn post_one_between(tid: u32, sig: u32, sender: u32, process: Option<u32>, betwe
             return Posted::Discarded;
         }
         let mut senders = SENDER[idx].lock_irqsave();
+        let fresh = PENDING[idx].load(Ordering::SeqCst) & b == 0;
+        if fresh && sig >= SIGRTMIN && senders.full() {
+            drop(senders);
+            POSTERS[idx].fetch_sub(1, Ordering::Release);
+            return Posted::Overflow;
+        }
         if process.is_some() {
             PROC_PENDING[idx].fetch_or(b, Ordering::AcqRel);
         }
         if PENDING[idx].fetch_or(b, Ordering::SeqCst) & b == 0 {
-            set_sender(&mut senders, sig, sender);
+            senders.record(sig, sender);
         }
         drop(senders);
         POSTERS[idx].fetch_sub(1, Ordering::Release);
@@ -381,7 +434,7 @@ pub fn take_current() -> Option<(u32, u32)> {
     if TID[idx].load(Ordering::Acquire) != tid {
         return None;
     }
-    let senders = SENDER[idx].lock_irqsave();
+    let mut senders = SENDER[idx].lock_irqsave();
     loop {
         let p = PENDING[idx].load(Ordering::Acquire);
         let ready = p & !BLOCKED[idx].load(Ordering::Relaxed);
@@ -391,7 +444,7 @@ pub fn take_current() -> Option<(u32, u32)> {
         let sig = ready.trailing_zeros() + 1;
         let b = bit(sig);
         if PENDING[idx].compare_exchange(p, p & !b, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            let sender = sender_of(&senders, sig);
+            let sender = senders.take(sig);
             drop(senders);
             PROC_PENDING[idx].fetch_and(!b, Ordering::AcqRel);
             resync(idx);
@@ -465,6 +518,7 @@ pub fn set_current_ignored(ignored: u64) {
         IGNORED[i].store(ign, Ordering::Release);
         PENDING[i].fetch_and(!ign, Ordering::AcqRel);
         PROC_PENDING[i].fetch_and(!ign, Ordering::AcqRel);
+        SENDER[i].lock_irqsave().forget(ign);
         resync(i);
     };
     set(idx);
@@ -609,7 +663,8 @@ pub(crate) fn hand_over(from: usize, to: usize) {
     let moved = PENDING[from].swap(0, Ordering::AcqRel);
     let moved_proc = PROC_PENDING[from].swap(0, Ordering::AcqRel);
     if !cfg!(feature = "exec-sig-handover-canary") {
-        let from_senders = *SENDER[from].lock_irqsave();
+        let mut from_senders = *SENDER[from].lock_irqsave();
+        SENDER[from].lock_irqsave().forget(!0);
         let mut to_senders = SENDER[to].lock_irqsave();
         PROC_PENDING[to].fetch_or(moved_proc & moved, Ordering::AcqRel);
         let mut m = moved;
@@ -617,7 +672,7 @@ pub(crate) fn hand_over(from: usize, to: usize) {
             let sig = m.trailing_zeros() + 1;
             m &= m - 1;
             if PENDING[to].fetch_or(bit(sig), Ordering::AcqRel) & bit(sig) == 0 {
-                set_sender(&mut to_senders, sig, sender_of(&from_senders, sig));
+                to_senders.record(sig, from_senders.take(sig));
             }
         }
     }

@@ -99,3 +99,48 @@ fn exit_reposts_each_sender() {
     let got = drain();
     assert!(got.contains(&(USR1, 4242)) && got.contains(&(USR2, 777)), "{got:?}");
 }
+
+/// The signals tried in order: the standard ones, then the real-time ones.
+fn order() -> Vec<u32> {
+    (1..=64).filter(|s| *s != 9).collect()
+}
+
+#[test]
+fn full_table_refuses_realtime() {
+    let _g = lock();
+    let tid = task(7);
+    host::set_current(7);
+    let n = azos_limits::LINUX_SIGINFO_SLOTS;
+    let sigs = order();
+    for (i, s) in sigs.iter().take(n).enumerate() {
+        assert_eq!(sig::post_thread(tid, *s, 100 + i as u32), sig::Posted::Pending);
+    }
+    let rest: Vec<u32> = sigs[n..].iter().copied().filter(|s| *s >= 32).collect();
+    let Some(&rt) = rest.first() else { return };
+    assert_eq!(sig::post_thread(tid, rt, 5), sig::Posted::Overflow, "a new real-time signal finds no entry");
+    let first = sigs[0];
+    assert_eq!(sig::post_thread(tid, first, 9999), sig::Posted::Pending);
+    let got = drain();
+    assert!(got.contains(&(first, 100)), "a pending signal keeps its first sender: {got:?}");
+    assert!(!got.iter().any(|(s, _)| *s == rt), "the refused signal is not pending");
+}
+
+#[test]
+fn full_table_delivers_standard_unsent() {
+    let _g = lock();
+    let tid = task(7);
+    host::set_current(7);
+    let n = azos_limits::LINUX_SIGINFO_SLOTS;
+    // Fill with real-time signals, then post a standard one.
+    let rts: Vec<u32> = (32..=64).collect();
+    if n > rts.len() {
+        return;
+    }
+    for (i, s) in rts.iter().take(n).enumerate() {
+        assert_eq!(sig::post_thread(tid, *s, 100 + i as u32), sig::Posted::Pending);
+    }
+    assert_eq!(sig::post_thread(tid, 10, 4242), sig::Posted::Pending);
+    let got = drain();
+    assert!(got.contains(&(10, 0)), "delivered with no sender: {got:?}");
+    assert!(got.contains(&(32, 100)), "the others keep theirs: {got:?}");
+}
