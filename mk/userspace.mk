@@ -92,7 +92,8 @@ lx-kbuild-repro:
 # The post-relocation rows (Kconfig LX_MODULE_POSTRELOC_DIGEST) hash the text as
 # the server leaves it, so they depend on the server image (its symbol
 # addresses), the loader and the module window.
-LX_POSTRELOC_SRC := $(wildcard crates/core/relobj/src/*.rs tests/host/lx-loader-tests/src/*.rs tests/host/lx-loader-tests/src/bin/*.rs) \
+LX_POSTRELOC_SRC := $(wildcard crates/core/relobj/src/*.rs crates/drivers/lx/loader/src/*.rs crates/drivers/lx/loader/src/rewrite/*.rs) \
+                    $(wildcard tests/host/lx-loader-tests/src/*.rs tests/host/lx-loader-tests/src/bin/*.rs) \
                     crates/core/syscall/src/module_postreloc.rs crates/drivers/lx/HOST_ABI \
                     tools/build/lx_module_map.py tools/build/lx_device_table.py \
                     crates/drivers/lx/DEVICE_SOURCES crates/drivers/lx/FIXTURE_IDS

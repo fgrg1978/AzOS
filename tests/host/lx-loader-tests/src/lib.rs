@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Host tests for `crates/core/lx-loader` (the Linux driver server's module loader).
+//! Host tests for `crates/drivers/lx/loader` (the Linux driver server's module loader) and the `crates/core/relobj` it is built on.
 //!
 //! Two independent oracles:
 //!
@@ -16,7 +16,7 @@
 
 #![cfg(test)]
 
-use azos_lx_loader::{admit, encode, license_is_gpl_compatible, Error, Isa, Module, Region};
+use azos_lx_loader::{admit, encode, license_is_gpl_compatible, Error, Isa, Module, Refusal, Region};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -410,13 +410,13 @@ fn modinfo_admission() {
         assert_eq!(m.modinfo(b"license"), Some(&b"Dual Apache/GPL"[..]));
         assert_eq!(m.modinfo(b"name"), Some(&b"lxtest"[..]));
         assert_eq!(admit(&m, b"azos-lx0"), Ok(()));
-        assert_eq!(admit(&m, b"azos-lx1"), Err(Error::Vermagic(b"azos-lx0")));
+        assert_eq!(admit(&m, b"azos-lx1"), Err(Refusal::Vermagic(b"azos-lx0")));
         // Canary: the same bytes with the licence tag rewritten in place.
         let mut bad = obj.clone();
         let at = bad.windows(15).position(|w| w == b"Dual Apache/GPL").unwrap();
         bad[at..at + 15].copy_from_slice(b"Proprietary\0\0\0\0");
         let mb = Module::parse(&bad, Some(isa)).unwrap();
-        assert_eq!(admit(&mb, b"azos-lx0"), Err(Error::License(b"Proprietary")));
+        assert_eq!(admit(&mb, b"azos-lx0"), Err(Refusal::License(b"Proprietary")));
     }
     assert!(license_is_gpl_compatible(b"GPL v2"));
     assert!(!license_is_gpl_compatible(b"GPL v3"), "exact match only, like Linux");
