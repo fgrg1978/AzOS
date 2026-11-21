@@ -202,6 +202,31 @@ config KTEST
       Development builds only (BUILD_TYPE): the `ktest` feature on a release
       .config does not compile.
 
+config KTEST_BENCH
+    # cargo-feature: ktest-bench
+    bool "In-kernel microbenchmarks in ktest (spin lock, decision record, IPC across CPUs, ports, wakes)"
+    depends on KTEST
+    default n
+    help
+      Adds late ktests that pin kernel tasks to chosen CPUs and time one
+      primitive with the board's counter, printing `# kbench <what>: min,
+      median, p99, max` per operation (kernel/src/smokes/kbench.rs): a spin
+      lock alone and contended, a decision record alone and from several
+      CPUs, an IPC call and reply on one CPU and across CPUs, N clients on N
+      endpoints against N clients on one, port events from one and from
+      several CPUs, a wake to the first instruction on the waker's CPU and on
+      an idle one. They assert placement, not time, and need two CPUs for
+      the cross-CPU lines (they skip on one). Ring 3 cannot pin a thread, so
+      only a kernel task can put the two ends on chosen CPUs.
+
+      Off (default in every mode and preset): none of it is compiled and
+      the ktest list is unchanged. On: the benchmark code and its static
+      sample buffers in a ktest kernel, and extra boot time per test. Lockdep
+      (LOCKDEP_KTEST) is on in ktest kernels and adds its hash to every lock
+      the lines time (hundreds of instructions): read the lock lines against
+      each other, or build with LOCKDEP_N for the bare lock.
+      Maps to the kernel cargo feature `ktest-bench`.
+
 config KTEST_SEMIHOSTING_EXIT
     bool "ktest runner leaves QEMU through semihosting SYS_EXIT (aarch64)"
     depends on ARCH_AARCH64 && BUILD_TYPE_DEV

@@ -27,7 +27,7 @@ crates/core/chaos	0	0	0	0	1	0
 crates/core/common	4	0	0	0	0	32
 crates/core/config	8	0	0	0	0	75
 crates/core/crypto	15	2	1	0	0	21
-crates/core/decision	3	0	3	0	0	62
+crates/core/decision	3	0	3	0	0	63
 crates/core/devhost	5	0	0	0	0	22
 crates/core/devhost-api	0	0	0	0	1	0
 crates/core/devif	0	0	0	0	1	0
@@ -41,10 +41,10 @@ crates/core/idl	0	0	0	0	1	0
 crates/core/idl-macros	0	0	0	0	1	-
 crates/core/image	0	0	0	0	1	0
 crates/core/inspect	1	1	0	0	0	3
-crates/core/ipc	32	9	5	0	0	62
+crates/core/ipc	32	9	5	0	0	61
 crates/core/irq	0	0	0	0	1	0
 crates/core/ktest	3	0	0	0	0	66
-crates/core/libsys	125	16	2	0	0	94
+crates/core/libsys	124	16	2	0	0	94
 crates/core/libsys-macros	0	0	0	0	1	-
 crates/core/limits	0	0	0	0	1	0
 crates/core/limits/core	4	0	0	0	0	95
@@ -142,7 +142,7 @@ crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
 crates/net/stack	17	0	2	0	0	50
 crates/net/tftp	0	0	0	0	1	-
-kernel	423	15	10	52	0	56
+kernel	422	15	10	52	0	55
 micro	20	4	0	0	0	67
 tools/bench/linux_seccomp_launch	11	2	0	2	0	-
 tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-
@@ -206,4 +206,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	478
+@unsafe-share	477

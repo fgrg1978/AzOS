@@ -570,7 +570,57 @@ pub struct TaskSpec<'a> {
     /// Domain that does not say so keeps its records on the machine. `false`
     /// unless declared.
     pub export_decisions: bool,
+    /// `start = "lazy"` in the row (Kconfig `LAZY_START`): `start` is `true`
+    /// too, but the component manager spawns the row only when a call arrives
+    /// on an endpoint it serves, not at boot. Only a best-effort row that
+    /// serves an endpoint may be lazy ([`Topology::lazy_refusal`]). `false`
+    /// unless declared.
+    pub lazy: bool,
 }
+
+/// Why a row may not be lazy ([`Topology::lazy_refusal`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LazyRefusal {
+    /// The build has no lazy start (Kconfig `LAZY_START` off).
+    Disabled,
+    /// The row is not started at all (`start` is not `true`).
+    NotStarted,
+    /// The row is not in a fair class or declares a deadline or a
+    /// reservation: a row that starts on demand cannot promise a start time.
+    NotBestEffort,
+    /// The row serves no task-hosted endpoint, so nothing could wake it.
+    NoEndpoint,
+    /// The row serves an interface with a `#[once_only]` op: an actuation
+    /// cannot wait for a service to boot.
+    OnceOnly,
+    /// The component manager, a row of Linux class or a row the kernel hosts:
+    /// the system or a device needs them at boot.
+    NotStartable,
+}
+
+/// What a call to an unserved endpoint may do ([`Topology::lazy_call_gate`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LazyGate {
+    /// Not the endpoint of a lazy row, or the build has no lazy start: the
+    /// call is refused.
+    NotLazy,
+    /// The endpoint is a lazy row's and the call carries no deadline: refused,
+    /// nothing woken. A lazy route requires a deadline so that no caller waits
+    /// forever on a service that never starts.
+    NoDeadline,
+    /// The endpoint is the lazy row `n`'s (its topology row number) and the
+    /// call has a deadline: wake the row and wait for its server.
+    Wake(usize),
+}
+
+/// The endpoints whose interface has a `#[once_only]` op, among the ones
+/// `userspace/services/compmgr/src/contracts.rs` knows. Kept equal to the IDL
+/// by `tests/host/topology-tests` (`lazy_rows`).
+pub const ONCE_ONLY_ENDPOINTS: &[&[u8]] = if cfg!(feature = "lazy-once-only-canary") {
+    &[]
+} else {
+    &[b"endpoint.packages", b"endpoint.audio", b"endpoint.infer"]
+};
 
 /// The personality a row's image speaks (`abi = "<name>"`, by
 /// `PersonalityId::by_name`).
@@ -715,6 +765,7 @@ impl<'a> TaskSpec<'a> {
             mem_pages_max: 0,
             auditor: false,
             export_decisions: false,
+            lazy: false,
         }
     }
 
@@ -4368,6 +4419,9 @@ impl<'a> Topology<'a> {
             auditor: false,
             // No record leaves the machine unless the row says so.
             export_decisions: false,
+            // Started at boot as `start` says, unless the row says
+            // `start = "lazy"` (`set_last_task_lazy`).
+            lazy: false,
         };
         self.tasks_len += 1;
         Ok(())
@@ -4639,6 +4693,84 @@ impl<'a> Topology<'a> {
         true
     }
 
+    /// Why `t` (a row of this topology) may not be lazy, `None` when it may.
+    /// Every rule is checked from the row's own declarations, so the answer
+    /// does not depend on the order its keys came in.
+    pub fn lazy_refusal(&self, t: &TaskSpec<'a>) -> Option<LazyRefusal> {
+        if !azos_limits::LAZY_START {
+            return Some(LazyRefusal::Disabled);
+        }
+        if !t.start {
+            return Some(LazyRefusal::NotStarted);
+        }
+        if t.name.as_bytes() == crate::builder::TASK_COMPMGR_IMAGE
+            || !t.lx_class.is_empty()
+            || t.place.host != crate::placement::Host::Ring3
+        {
+            return Some(LazyRefusal::NotStartable);
+        }
+        let fair = self.find_class(&t.class_name).is_none_or(|c| c.policy == PolicyKind::Fair);
+        if !fair || t.profile.is_declared() || t.profile.core_class.is_some() {
+            return Some(LazyRefusal::NotBestEffort);
+        }
+        let mut serves = false;
+        for c in self.caps_of(t) {
+            if c.kind != CapKind::Endpoint || !c.perms.contains(CapPerms::READ) || endpoint_target(c).is_none() {
+                continue;
+            }
+            serves = true;
+            if ONCE_ONLY_ENDPOINTS.contains(&c.target.as_bytes()) {
+                return Some(LazyRefusal::OnceOnly);
+            }
+        }
+        (!serves).then_some(LazyRefusal::NoEndpoint)
+    }
+
+    /// The number of the lazy row that serves the endpoint `name` (without its
+    /// `endpoint.` prefix); `None` for an endpoint of any other row, and in a
+    /// build without lazy start.
+    pub fn lazy_row_serving(&self, name: &[u8]) -> Option<usize> {
+        if !azos_limits::LAZY_START {
+            return None;
+        }
+        let serves = |t: &TaskSpec<'a>| {
+            self.caps_of(t).iter().any(|c| {
+                c.kind == CapKind::Endpoint && c.perms.contains(CapPerms::READ) && endpoint_target(c) == Some(name)
+            })
+        };
+        self.tasks().iter().position(|t| t.lazy && t.start && serves(t))
+    }
+
+    /// What a call with `deadline_ns` (0: none) to the unserved endpoint
+    /// `name` (without its `endpoint.` prefix) may do (Kconfig `LAZY_START`):
+    /// wake the lazy row that serves it, or be refused. The call side's one
+    /// decision, `azos_syscall::lazy_call`.
+    // The canary feature is the host suite's (`tests/host/topology-tests`).
+    #[allow(unexpected_cfgs)]
+    pub fn lazy_call_gate(&self, name: &[u8], deadline_ns: u64) -> LazyGate {
+        let Some(row) = self.lazy_row_serving(name) else { return LazyGate::NotLazy };
+        // Gate canary: a call with no deadline wakes the row as one with it does.
+        if deadline_ns == 0 && !cfg!(feature = "lazy-nodeadline-canary") {
+            return LazyGate::NoDeadline;
+        }
+        LazyGate::Wake(row)
+    }
+
+    /// Make the most recently pushed task lazy ([`TaskSpec::lazy`]), after
+    /// every other key of the row is set. `Ok(false)` when no task has been
+    /// pushed; a row that may not be lazy is refused.
+    pub fn set_last_task_lazy(&mut self) -> Result<bool, AdmissionError> {
+        if self.tasks_len == 0 {
+            return Ok(false);
+        }
+        let i = self.tasks_len as usize - 1;
+        if !cfg!(feature = "lazy-unchecked-canary") && self.lazy_refusal(&self.tasks[i]).is_some() {
+            return Err(AdmissionError::BadRow(crate::RowKind::Task));
+        }
+        self.tasks[i].lazy = true;
+        Ok(true)
+    }
+
     /// Give the most recently pushed task the auditor role
     /// ([`TaskSpec::auditor`]). `false` when no task has been pushed.
     pub fn set_last_task_auditor(&mut self, on: bool) -> bool {
@@ -4780,6 +4912,12 @@ impl<'a> Topology<'a> {
         for task in self.tasks() {
             if self.find_class(&task.class_name).is_none() {
                 return Err(AdmissionError::UnknownClass);
+            }
+        }
+        // A lazy row's class may not have been known at its commit: ask again.
+        for task in self.tasks().iter().filter(|t| t.lazy) {
+            if !cfg!(feature = "lazy-unchecked-canary") && self.lazy_refusal(task).is_some() {
+                return Err(AdmissionError::BadRow(crate::RowKind::Task));
             }
         }
         // One writer per motor: the rule `parse_caps` applies to a loaded

@@ -44,6 +44,9 @@ pub mod kregion;
 #[path = "../../../../crates/core/ipc/src/port.rs"]
 pub mod port;
 
+#[path = "../../../../crates/core/ipc/src/lazy_wake.rs"]
+pub mod lazy_wake;
+
 // The link a bound channel or io_ring stores (`port.rs` and `io_ring.rs`).
 #[path = "../../../../crates/core/ipc/src/port_link.rs"]
 pub mod port_link;

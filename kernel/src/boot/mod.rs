@@ -288,6 +288,7 @@ pub(crate) fn install_sched_hooks() {
     sched::install_task_hooks();
     sched::install_ushell_hooks();
     ipc::install_memobj_hooks();
+    ipc::install_lazy_wakeups();
     caps::install_cap_hooks();
     sched::install_ipc_runtime();
     sync::install_waitgraph_hooks();

@@ -133,7 +133,7 @@ mod tests {
     }
 
     /// A whole plan, one component a line as `image restart serves needs
-    /// [dir]` (the fields of `topology/components/<n>`); a line with the
+    /// [dir] [lazy]` (the fields of `topology/components/<n>`); a line with the
     /// wrong number of fields is a row with no `restart`, which is no
     /// component. Blank lines are not rows.
     fn load(view: &str, burst: u8, w: &mut World) -> Tree {
@@ -146,8 +146,10 @@ mod tests {
             .filter(|l| !l.trim().is_empty())
             .map(|l| {
                 let f: Vec<&str> = l.split(' ').filter(|x| !x.is_empty()).collect();
+                let lazy = f.last() == Some(&"lazy");
+                let f = if lazy { &f[..f.len() - 1] } else { &f[..] };
                 if f.len() < 4 || f.len() > 5 {
-                    return Row { image: f.first().copied().unwrap_or("").as_bytes(), restart: b"", serves: b"", needs: b"", dir: b"", args: b"" };
+                    return Row { image: f.first().copied().unwrap_or("").as_bytes(), restart: b"", serves: b"", needs: b"", dir: b"", args: b"", lazy: false };
                 }
                 Row {
                     image: f[0].as_bytes(),
@@ -156,6 +158,7 @@ mod tests {
                     needs: f[3].as_bytes(),
                     dir: f.get(4).copied().unwrap_or("").as_bytes(),
                     args: b"",
+                    lazy,
                 }
             })
             .collect();
@@ -907,8 +910,8 @@ mod tests {
         use crate::request::argv_block;
         use azos_abi::ushell::SPAWN_ARGV_MAX;
         let rows = [
-            Row { image: b"LXSRV.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: b"LXBASE.KO:0:2 XZ_DEC.KO:3:5" },
-            Row { image: b"OTHER.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: b"" },
+            Row { image: b"LXSRV.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: b"LXBASE.KO:0:2 XZ_DEC.KO:3:5", lazy: false },
+            Row { image: b"OTHER.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: b"", lazy: false },
         ];
         let mut w = World::new();
         let mut t = Tree::new(intensity(3));
@@ -946,8 +949,8 @@ mod tests {
         assert_eq!(argc as usize, azos_limits::LX_MODULES_PER_SERVER + 1);
         let over = [&full[..], b" X"].concat();
         let rows = [
-            Row { image: b"LXSRV.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: &full },
-            Row { image: b"LXOVER.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: &over },
+            Row { image: b"LXSRV.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: &full, lazy: false },
+            Row { image: b"LXOVER.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", args: &over, lazy: false },
         ];
         let mut w = World::new();
         let mut t = Tree::new(intensity(3));
@@ -955,5 +958,108 @@ mod tests {
         t.tick(&mut w);
         assert_eq!(w.spawned_names(), ["LXSRV.ELF"], "a row over the limit was started");
         assert_eq!(w.args, [String::from_utf8(full).unwrap()]);
+    }
+
+    // ---- lazy rows ---------------------------------------------------------
+
+    const LAZY_PLAN: &str = "SH.ELF on-failure - endpoint.lazy\n\
+                             LAZY.ELF on-failure endpoint.lazy - lazy\n";
+
+    /// **A lazy row is not running after load and starts on the first call**
+    /// (Kconfig `LAZY_START`): the plan's lazy row is dormant, nothing
+    /// spawns it, and the one record of its start follows a wake.
+    ///
+    /// **Canary** `compmgr-lazy-nowake-canary`: a call does not wake the row.
+    #[test]
+    fn lazy_starts_on_first_call() {
+        let mut w = World::new();
+        let mut t = load(LAZY_PLAN, 3, &mut w);
+        t.start_all(&mut w);
+        assert_eq!(w.spawned_names(), ["SH.ELF"], "a lazy row was started at load");
+        assert_eq!(t.state_of(b"LAZY.ELF"), Some(State::Dormant));
+        t.tick(&mut w);
+        assert_eq!(w.spawned_names(), ["SH.ELF"], "a tick started a dormant row");
+        assert!(t.wake(b"LAZY.ELF", &mut w));
+        t.tick(&mut w);
+        assert_eq!(w.spawned_names(), ["SH.ELF", "LAZY.ELF"]);
+        assert_eq!(t.state_of(b"LAZY.ELF"), Some(State::Running));
+        assert_eq!((w.count(EventKind::Wake, "LAZY.ELF"), w.count(EventKind::Start, "LAZY.ELF")), (1, 1));
+    }
+
+    /// A dependent does not wait for a dormant server: its call is what wakes
+    /// the server. The order still puts the server first.
+    #[test]
+    fn dependent_skips_dormant_server() {
+        let mut w = World::new();
+        let mut t = load(LAZY_PLAN, 3, &mut w);
+        assert_eq!(order(&t), ["LAZY.ELF", "SH.ELF"]);
+        t.start_all(&mut w);
+        assert_eq!(t.state_of(b"SH.ELF"), Some(State::Running));
+    }
+
+    /// A wake is for a dormant lazy row and for nothing else: an unknown or
+    /// an eager component, a row already running or coming back from a
+    /// failure, and a second call before the first start, start nothing more.
+    #[test]
+    fn wake_needs_a_dormant_row() {
+        let mut w = World::new();
+        let mut t = load(LAZY_PLAN, 3, &mut w);
+        t.start_all(&mut w);
+        assert!(!t.wake(b"NOPE.ELF", &mut w));
+        assert!(!t.wake(b"SH.ELF", &mut w), "an eager row is not woken");
+        assert!(t.wake(b"LAZY.ELF", &mut w));
+        assert!(!t.wake(b"LAZY.ELF", &mut w), "a second call before the start");
+        t.tick(&mut w);
+        assert!(!t.wake(b"LAZY.ELF", &mut w), "a running row");
+        let tid = w.tid_of("LAZY.ELF");
+        t.exit(tid, 1, &mut w);
+        assert!(!t.wake(b"LAZY.ELF", &mut w), "a row on its way back from a failure");
+        assert_eq!(w.spawned_names().iter().filter(|n| **n == "LAZY.ELF").count(), 2, "the failure restarts it as any component");
+        assert_eq!(w.count(EventKind::Restart, "LAZY.ELF"), 1);
+    }
+
+    /// A clean end, whatever the `restart` key says, makes the row dormant
+    /// and the next call starts it again; the budget of failures is not
+    /// charged for it.
+    ///
+    /// **Canary** `compmgr-lazy-final-canary`: a clean end is final, as for an
+    /// eager row.
+    #[test]
+    fn clean_end_goes_dormant() {
+        for restart in ["on-failure", "always", "no"] {
+            let mut w = World::new();
+            let plan = format!("LAZY.ELF {restart} endpoint.lazy - lazy\n");
+            let mut t = load(&plan, 1, &mut w);
+            for round in 1..=3 {
+                assert!(t.wake(b"LAZY.ELF", &mut w), "{restart} round {round}");
+                t.tick(&mut w);
+                let tid = w.tid_of("LAZY.ELF");
+                assert!(t.exit(tid, 0, &mut w));
+                assert_eq!(t.state_of(b"LAZY.ELF"), Some(State::Dormant), "{restart} round {round}");
+            }
+            assert_eq!(w.spawned_names().len(), 3, "{restart}");
+            assert_eq!(w.count(EventKind::Dormant, "LAZY.ELF"), 3);
+            assert_eq!(w.count(EventKind::GiveUp, "LAZY.ELF"), 0, "a clean end spent the budget");
+        }
+    }
+
+    /// A lazy row's failure contract and dependents are an eager row's: a
+    /// server with no contract takes its dependents down with it
+    /// (`rest_for_one`), and a lazy row that gives up leaves them blocked.
+    #[test]
+    fn lazy_failure_is_ordinary() {
+        let mut w = World::new();
+        let mut t = load(LAZY_PLAN, 1, &mut w);
+        t.start_all(&mut w);
+        assert!(t.wake(b"LAZY.ELF", &mut w));
+        t.tick(&mut w);
+        let tid = w.tid_of("LAZY.ELF");
+        t.exit(tid, 7, &mut w);
+        assert_eq!(w.stopped.len(), 1, "the dependent was stopped behind a server with no contract");
+        let tid = w.tid_of("LAZY.ELF");
+        w.now += 1;
+        t.exit(tid, 7, &mut w);
+        assert_eq!(t.state_of(b"LAZY.ELF"), Some(State::Down));
+        assert_eq!(t.state_of(b"SH.ELF"), Some(State::Blocked));
     }
 }

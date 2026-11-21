@@ -76,7 +76,7 @@ pub fn sleep_ms(ms: u64) {
 /// two `SYS_SLEEP_UNTIL` callers it had, so the inlining that shapes the
 /// `SYS_SLEEP_UNTIL` arm (vsbench's `sleep-until0` lane) is untouched. With
 /// the helpers calling it, it was outlined into a symbol of its own.
-fn sleep_until_tick(deadline: u64) {
+pub(crate) fn sleep_until_tick(deadline: u64) {
     use azos_sched::{task_block_outcome, BlockOutcome, WaitReason};
     while get_time() < deadline {
         if task_block_outcome(WaitReason::Timer(deadline)) == BlockOutcome::Refused {

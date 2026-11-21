@@ -34,6 +34,9 @@ fn endpoint(w: u32) -> Result<CapRef<'static, Endpoint>, IdlError> {
 
 /// The transport's code: the failed call's word.
 fn transport(e: azos_abi::call_error::IpcError) -> IdlError {
+    if matches!(e, azos_abi::call_error::IpcError::Deadline) {
+        return IdlError::DeadlineExpired;
+    }
     IdlError::Transport(-(e.code() as isize))
 }
 

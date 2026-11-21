@@ -28,7 +28,7 @@
 //! inspect.rpc         RPCSRV.ELF  endpoints/<name>/{index, server}, peers/<n>/{class, node, noise_pk},
 //!                                 exports/<n>/{endpoint, class} (of the endpoints listed)
 //! inspect.mcp         MCPD.ELF    endpoints/<name>/{index, server}
-//! inspect.components  COMPMGR.ELF components/<n>/{image, restart, serves, needs, dir, start}, scratch/<n>/{image, path}, scratch/rows, components/rows
+//! inspect.components  COMPMGR.ELF components/<n>/{image, restart, serves, needs, dir, start, lazy, row}, scratch/<n>/{image, path}, scratch/rows, components/rows
 //! inspect.logins      SSHD.ELF, LOGIND.ELF   logins/<n>/{user, key}
 //! inspect.clock       PTPD.ELF    clock/ptp_domain
 //! inspect.device      PKGD.ELF, RPCSRV.ELF   device/{id, topology_floor, boot_count}
@@ -414,6 +414,8 @@ fn build_components(
             text(b, d, "dir", dir_s)?;
             lx_modules(b, d, row)?;
             ids.starts.push((b.u64(d, "start", super::row_startable(i) as u64)?, i));
+            b.u64(d, "lazy", row.lazy as u64)?;
+            b.u64(d, "row", i as u64)?;
             n += 1;
             Ok(())
         })();
