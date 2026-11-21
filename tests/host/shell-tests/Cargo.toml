@@ -10,3 +10,7 @@ description = "Host-side tests for the console authority decision in crates/core
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
 azos_devif = { path = "../../../crates/core/devif" }
+
+[features]
+# Canary: the rows `ota rollback` and `config set watchdog_ms` are checked only under the lockdown.
+console-authority-canary = []
