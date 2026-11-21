@@ -1,53 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Page generations for the reclaimer (Kconfig `MM_RECLAIM_COMPRESS`): which of
-//! a Domain's resident anonymous pages has gone longest without being used.
-//! MGLRU-lite: Linux's multi-generational LRU keeps four generations per
-//! cgroup and walks the oldest first; this keeps the same four, in 2 bits a
-//! page, fed by the Accessed bit (`Mmu::harvest_accessed`).
+//! Four page generations for the reclaimer (`MM_RECLAIM_COMPRESS`), 2 bits a
+//! page, fed by `Mmu::harvest_accessed`.
 //!
-//! **Why generations.** The reclaimer used to walk a Domain's pages by address
-//! with a clock hand, so the page it compressed first was the lowest one, not
-//! the coldest. A page that is used again a moment after it left costs an
-//! unmap, a shoot-down on every hart, a compression, a decryption and a
-//! decompression for nothing; the Accessed bit says which pages are about to
-//! be that.
+//! Age 0 was used since the last pass; age [`OLDEST`] has been idle for three
+//! or more. A first sighting starts at [`FIRST_IDLE`] when Accessed is clear,
+//! else 0. Reclaim walks oldest first. An MMU with no Accessed bit reports
+//! nothing accessed, every page ages to [`OLDEST`], and the walk is address
+//! order.
 //!
-//! **The four generations** are an age, 0 (used since the last pass) to 3
-//! (idle for three passes or more). A pass ([`AgeTable::observe`]) moves every
-//! page it sees one older and sends the pages the harvest reports accessed
-//! back to 0. A page first seen is not young merely because it is new: it
-//! starts at [`FIRST_IDLE`] when its Accessed bit is clear (not used since it
-//! was mapped, but not yet watched idle), and at 0 when it is set. Reclaim
-//! walks from the oldest generation ([`AgeTable::pick`]): the pages of age 3
-//! first, then 2, 1 and, only when the Domain still has to give memory back,
-//! 0. A model whose `Mmu` keeps no Accessed bit (`pte_accessed_bit() == 0`)
-//! reports nothing as accessed, every page ages to 3 and the walk is address
-//! order again, which is what it was before this file.
-//!
-//! **Incompressible pages skip the compressor.** A page the coder gave up on
-//! (`Packed::Skip`, above `MM_ZPOOL_MAX_RATIO_PCT`) used to be offered again by
-//! every storm: an unmap, a shoot-down, a full compression attempt and a put
-//! back, each time. [`AgeTable::mark_incompressible`] flags it, [`AgeTable::pick`]
-//! no longer offers it, and the flag is dropped when a pass sees the page
-//! accessed: a page nobody touched has the bytes it had. (Zero and
-//! same-filled pages need no such rule: `zpool::Codec::pack` looks for one
-//! repeated word before it compresses anything, and they cost an index entry.)
-//!
-//! **The table.** Pages are tracked in chunks of [`WINDOW`] pages (exactly what
-//! one `harvest_accessed` call reports): per chunk the owning space, the two
-//! bit-planes of the 2-bit ages, a valid mask and the skip mask, 48 bytes for
-//! 64 pages. The chunks are kept sorted by `(space, chunk)` so a lookup is a
-//! binary search and a pass over a space meets them in address order. The
-//! table is bounded (`MM_AGING_CHUNKS`); a chunk that does not fit is not
-//! tracked, its pages are never offered (so the Domain's reclaim is bounded by
-//! the table, not by the walk), and [`Tally::overflow`] says so. Only the
-//! reclaim task touches it.
-//!
-//! This file depends on `core` and `azos_limits` alone, and knows page numbers,
-//! not addresses or page tables; the walk that feeds it is `pager::age_slots`,
-//! over the objects' slots.
-//! `tests/host/mm-tests` pulls it with `#[path]`.
+//! [`AgeTable::mark_incompressible`] keeps a page the coder gave up on
+//! (`Packed::Skip`) out of later storms until a pass sees it accessed.
+//! Chunks that do not fit (`MM_AGING_CHUNKS`) are not tracked and never
+//! offered. Only the reclaim task touches the table.
 
 /// Pages per chunk: what one `Mmu::harvest_accessed` call reports.
 pub const WINDOW: usize = 64;
