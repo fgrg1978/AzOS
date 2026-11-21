@@ -37,7 +37,10 @@
 //!   the halt rule and the envelope on every write, and never calls the gate:
 //!   a full recorder queue must not be able to refuse the control loop. So
 //!   every source the loop drives from must take its record at its own
-//!   ingress, as this one does.
+//!   ingress, as this one does. The operator's RC override takes its records
+//!   where the enforcer publishes the sticks (`azos_safety_core::enforce`),
+//!   the same wheel effects ([`command_effect`]) on the stop's admission: a
+//!   human taking control is recorded when there is room and never refused.
 //!
 //! * **Deadline or safe state** (innovation B2): each of those ops also hands
 //!   the gate its contract: the op's IDL `#[deadline_ns]`, the server's
@@ -546,6 +549,17 @@ pub fn wheel_speed_via(id: u32, tid: u32, ep: u32, pct: u32) -> Result<(i32, Opt
     Ok((rc, applied))
 }
 
+/// `wheel`'s half `v` (a signed duty percent) of a drivetrain command from
+/// `tid`, as the effect gate sees it: backward below 0, toward rest at 0. The
+/// one mapping for every source the drivetrain loop drives from (the command
+/// channel here, the RC override at its own ingress).
+pub fn command_effect(wheel: u32, v: i32, tid: u32, ep: u32) -> MotorEffect {
+    let (dir, pct) = if v < 0 { (DIR_BACKWARD, v.unsigned_abs()) } else { (DIR_FORWARD, v as u32) };
+    let safe = toward_safe(dir, pct);
+    MotorEffect { wheel, tid, dir, pct, toward_safe: safe,
+                  timing: timing_of(safe, wheel, azos_devif::motor::MotorIdl::OP_COMMAND), ep }
+}
+
 /// The drivetrain's `command` op for task `tid`: each wheel's effect through
 /// the gate in turn (its write-ahead record, a held wheel's refusal, the
 /// deadline watch, `tid`'s provenance), the command published to the
@@ -568,12 +582,7 @@ pub fn drivetrain_command(left: i32, right: i32, tid: u32) -> Result<(), Unissue
 /// once for the command, at the first wheel that is not toward rest (a command
 /// that rests both wheels is a stop and takes none).
 pub fn drivetrain_command_via(left: i32, right: i32, tid: u32, ep: u32) -> Result<(), Unissued> {
-    let effect = |wheel: u32, v: i32, ep: u32| {
-        let (dir, pct) = if v < 0 { (DIR_BACKWARD, v.unsigned_abs()) } else { (DIR_FORWARD, v as u32) };
-        let safe = toward_safe(dir, pct);
-        MotorEffect { wheel, tid, dir, pct, toward_safe: safe,
-                      timing: timing_of(safe, wheel, azos_devif::motor::MotorIdl::OP_COMMAND), ep }
-    };
+    let effect = |wheel: u32, v: i32, ep: u32| command_effect(wheel, v, tid, ep);
     let right_pays = left == 0 && right != 0;
     let (l, r) = (effect(0, left, if right_pays { 0 } else { ep }), effect(1, right, if right_pays { ep } else { 0 }));
     let l_res = through_gate(&l, || ((), true));
