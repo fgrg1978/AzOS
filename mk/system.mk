@@ -13,7 +13,8 @@ $(USER_ON_STAMP): FORCE
 	  && { cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@; }
 
 # Kconfig SYSIMAGE_STATIC: those programs keep the static, LTO link.
-SYSIMG_STATIC_NAMES := $(subst $(comma), ,$(subst ",,$(shell sed -n 's/^CONFIG_SYSIMAGE_STATIC=//p' '$(KCONFIG_CONFIG)' 2>/dev/null)))
+# COMPMGR.ELF always (tools/build/sysimage_link.py ALWAYS_STATIC): recovery runs without the image.
+SYSIMG_STATIC_NAMES := COMPMGR.ELF $(subst $(comma), ,$(subst ",,$(shell sed -n 's/^CONFIG_SYSIMAGE_STATIC=//p' '$(KCONFIG_CONFIG)' 2>/dev/null)))
 sysimg_static_paths = $(foreach e,$(1),$(if $(filter $(firstword $(subst =, ,$(e))),$(SYSIMG_STATIC_NAMES)),$(lastword $(subst =, ,$(e)))))
 SYSIMG_STATIC_PATHS := $(call sysimg_static_paths,$(IMAGE_ELFS) $(IMAGE_ELFS_AARCH64) $(IMAGE_ELFS_X86_64))
 ifneq ($(SYSIMG_STATIC_PATHS),)
