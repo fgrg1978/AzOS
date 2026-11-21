@@ -187,6 +187,10 @@ pub struct Avg {
     s: i128,
 }
 
+/// `|S|` past which the anchor moves to the mean: well inside the `i64` that
+/// [`Avg::mean`] divides in.
+const REBASE_AT: u128 = 1 << 62;
+
 impl Avg {
     /// The empty set.
     pub const fn new() -> Self {
@@ -200,6 +204,20 @@ impl Avg {
         }
         self.w += e.weight as u64;
         self.s += e.weight as i128 * (e.vruntime as i128 - self.anchor as i128);
+        self.rebase();
+    }
+
+    /// Move the anchor to the mean once `S` has grown large. `V` keeps its
+    /// value (`S` becomes the remainder of the division the mean takes), so
+    /// a set that never empties, whose virtual time only advances, never
+    /// pushes `S` past what [`mean`](Self::mean) divides in.
+    fn rebase(&mut self) {
+        if cfg!(feature = "eevdf-norebase-canary") || self.w == 0 || self.s.unsigned_abs() <= REBASE_AT {
+            return;
+        }
+        let shift = self.s / self.w as i128;
+        self.anchor = self.anchor.saturating_add(shift as i64);
+        self.s -= shift * self.w as i128;
     }
 
     /// Take `e` out of the set: the exact inverse of [`add`](Self::add) for an
@@ -210,6 +228,7 @@ impl Avg {
             self.s = 0;
         } else {
             self.s -= e.weight as i128 * (e.vruntime as i128 - self.anchor as i128);
+            self.rebase();
         }
     }
 
@@ -226,9 +245,9 @@ impl Avg {
     }
 
     /// `V`: the weighted mean (rounded toward the anchor); `None` for the
-    /// empty set. The sum is clamped to `i64` before the divide (an `i128`
-    /// divide is a library call): it is a few slices times the queued weight,
-    /// far inside `i64`.
+    /// empty set. The sum is divided as an `i64` (an `i128` divide is a
+    /// library call): [`rebase`](Self::rebase) keeps it inside, the clamp
+    /// only guards the bound.
     pub fn mean(&self) -> Option<i64> {
         if self.w == 0 {
             return None;
