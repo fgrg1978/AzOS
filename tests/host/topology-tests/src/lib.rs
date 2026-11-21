@@ -5741,6 +5741,7 @@ mod signed_topology_tests {
         assert_eq!(SignedRefusal::Replay { counter: u64::MAX, floor: 2 }.code(), 0x91FF_FFFF);
         assert_eq!(SignedRefusal::Unbound { missing: UNBOUND_DEVICE }.code(), 0xA100_0001);
         assert_eq!(SignedRefusal::Unprovisioned.code(), 0xB000_0000);
+        assert_eq!(SignedRefusal::Partition { row: 2, why: 4 }.code(), 0xC100_0204);
     }
 }
 

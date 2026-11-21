@@ -55,7 +55,7 @@ pub struct VdsoFacts {
     pub tid: u32,
     pub switches_voluntary: u64,
     pub switches_preempted: u64,
-    pub ready_site: u8,
+    pub ready_site: crate::task::ready_site::Tag,
     pub hart: usize,
 }
 
@@ -655,22 +655,21 @@ pub fn set_task_kmem_kib(idx: usize, kib: u32) {
 /// The row's resource partition (`TaskSpec::partition_id`, `MemSpec::partition`)
 /// for the Domain `d`: `0` declares nothing and leaves the Domain where it is
 /// (a child Domain starts in its creator's partition, `domain::create_child`);
-/// otherwise the Domain is put there, or in the default partition with a
-/// console line when the hardware cannot tag it (`qos::fit`).
+/// otherwise the Domain is put under the tag the hardware can carry for it
+/// (`qos::effective`, the default partition when none) and marked isolated
+/// when the controller gives that partition a share of its own. Whether a
+/// row that is not isolated may run at all was the admission's question
+/// (Kconfig `QOS_PARTITION_REFUSE`), answered before the spawn.
 fn install_partition(d: crate::domain::Key, partition: u16) {
     use azos_arch::Cpu;
+    use azos_arch_api::qos;
     if partition == 0 {
         return;
     }
-    let max = azos_arch::ARCH.qos_max_partition();
-    let fitted = crate::qos::fit(partition, max);
-    if fitted != partition {
-        azos_records::kwarn!(
-            "[QOS] partition {} is above the {} this hart can tag: the Domain runs in partition 0",
-            partition, max
-        );
-    }
-    crate::domain::set_partition(d, fitted);
+    let c = azos_arch::ARCH.qos_controller();
+    let rank = qos::PLAN.rank(partition);
+    crate::domain::set_partition(d, crate::qos::effective(partition, c, rank.is_some()));
+    crate::domain::set_isolated(d, qos::isolation(partition, c, rank).is_ok());
 }
 
 /// Declare the resource partition of the CURRENT task's Domain: an exec
@@ -1270,7 +1269,7 @@ pub fn task_census() -> (u32, u32, u32, [u32; MAX_CPUS], u32, u32, [u32; 5]) {
 /// the impossible state, not just how many. Fills `(tid, priority, home_cpu,
 /// name[0..8])` per victim; unsynchronised like the census, for the same
 /// reason (must not perturb the race it measures).
-pub fn ready_unqueued_ids(out: &mut [(u32, u32, u32, [u8; 8], u8)]) -> usize {
+pub fn ready_unqueued_ids(out: &mut [(u32, u32, u32, [u8; 8], crate::task::ready_site::Tag)]) -> usize {
     let mut n = 0usize;
     unsafe {
         for i in 0..MAX_TASKS {

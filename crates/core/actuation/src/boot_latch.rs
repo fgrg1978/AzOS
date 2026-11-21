@@ -6,13 +6,9 @@
 use crate::logger::{BootLatch, BootReplay};
 use azos_records::kprintln;
 
-/// Report the replayed latch, activate the e-stop if it latches, seed the
-/// operator-release nonce floor and the pinned release key, and seed the serial the new session's
-/// `logger_init` will open — all three answers `logger::replay_boot`'s
-/// single scan produces (the nonce floor and
-/// the serial used to not exist, and the latch used to be the only thing
-/// this scan was for). Call before `logger_init`, same ordering the old
-/// latch-only `apply` already required.
+/// Report the replayed latch, arm a carried-over e-stop, and seed the
+/// release-nonce floor, the pinned release key, and the session serial.
+/// Call before `logger_init`.
 pub fn apply(replay: BootReplay) {
     match replay.latch {
         BootLatch::NoRecord =>
@@ -24,27 +20,19 @@ pub fn apply(replay: BootReplay) {
         BootLatch::Unreadable =>
             azos_records::kwarn!("[SAFETY] ESTOP restored: the flight recorder could not be read — failing safe"),
     }
-    // A number read back, not just a claim: the gate row for "boot 2 resumes
-    // the previous session's serial, not 0" greps this line, and the
-    // release-nonce floor is visible here for the same reason — both are
-    // otherwise invisible state that only mattered the moment a bug in
-    // `replay_boot` or its seeding shipped silently.
+    // The boot-2 gate greps this line: serial and nonce floor are otherwise invisible.
     kprintln!(
         "[SAFETY] flight recorder resuming at serial {} (release nonce floor {})",
         replay.next_serial, replay.release_nonce_floor,
     );
-    // The last session's stop carried over, not a new one: it arms the latch
-    // and runs no stop work and no `estop_stop` (nothing moves yet, and a
-    // `Rule::EstopRestop` would claim a source stopped again). `record` then
-    // writes it durably as `ESTOP_ACTION_RESTORED`.
+    // A carried-over stop only arms the latch: nothing moves yet, and
+    // `estop_stop` would record a fresh restop. `record` writes
+    // `ESTOP_ACTION_RESTORED`.
     if replay.latch.latches() {
         crate::estop::estop_activate();
     }
-    // Seeded BEFORE `operator_authority_init` can accept a key and BEFORE
-    // `logger_init` opens anything — see `safety::RELEASE_NONCE_FLOOR`'s and
-    // `logger::logger_seed_next_serial`'s docs for why each ordering
-    // matters. `fetch_max`-based on the safety side, so seeding here is
-    // always safe even if a future caller seeds it again.
+    // Before a key can be accepted and before `logger_init` opens a file.
+    // The nonce floor is `fetch_max`, so a later seed cannot lower it.
     crate::estop::release_nonce_floor_seed(replay.release_nonce_floor);
     crate::estop::operator_key_pin_seed(replay.operator_key_pin);
     crate::logger::logger_seed_boot_state(&replay);
@@ -52,8 +40,7 @@ pub fn apply(replay: BootReplay) {
 
 /// Record a restored latch durably. Call after `logger_init`.
 pub fn record(boot_latch: BootLatch) {
-    // The restore is a stop and is recorded like one: it is the
-    // record the NEXT boot reads if nobody clears this one.
+    // The next boot reads this if nobody clears the latch.
     if boot_latch.latches() {
         let detail = match boot_latch {
             BootLatch::Armed(action) => action as u32,

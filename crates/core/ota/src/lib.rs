@@ -223,7 +223,7 @@ pub const OTA_RECV_BUF_SIZE: usize = 4096;
 // ── Boot loop detection ────────────────────────────────────────────────────
 
 /// Seconds of successful uptime before marking boot as good.
-pub const OTA_BOOT_GOOD_DELAY_S: u32 = 30;
+pub const OTA_BOOT_GOOD_DELAY_S: u32 = azos_limits::OTA_BOOT_GOOD_DELAY_S as u32;
 
 /// One-shot latch for the "fell back to the unauthenticated legacy BOOTMETA"
 /// warning in [`ota_read_boot_meta`]. 0 = not yet warned, 1 = warned.

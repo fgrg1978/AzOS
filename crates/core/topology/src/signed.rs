@@ -91,17 +91,25 @@ pub enum SignedRefusal {
     /// The policy binds the topology to this device, and the device has no
     /// record (`tools/sign/device_provision.py`) to compare with.
     Unprovisioned,
+    /// A row declares a cache partition the hardware cannot isolate, under
+    /// Kconfig `QOS_PARTITION_REFUSE` (`boot_admission::partition_step`).
+    Partition {
+        /// The first such row.
+        row: u16,
+        /// `azos_arch_api::qos::Refusal` code.
+        why: u8,
+    },
 }
 
 impl SignedRefusal {
     /// The `detail` word of the flight-recorder record: bits 28..31 the step
     /// that refused (1 incomplete, 2 too large, 3 signature, 4 parse,
     /// 5 admission, 6 huge leaves, 7 SCHED.TOM hash, 8 wrong device,
-    /// 9 replay, 10 unbound, 11 unprovisioned), bits 24..27 the file (1 CAPS,
-    /// 2 SCHED, 0 none), bits 0..23 the step's own value: the `present` mask
-    /// of an incomplete set, the missing-key bits of an unbound one, the
-    /// replayed counter (saturated) of a replay, the file's major when it is
-    /// later than the reader's.
+    /// 9 replay, 10 unbound, 11 unprovisioned, 12 partition), bits 24..27 the
+    /// file (1 CAPS, 2 SCHED, 0 none), bits 0..23 the step's own value: the
+    /// `present` mask of an incomplete set, the missing-key bits of an unbound
+    /// one, the replayed counter (saturated) of a replay, the file's major
+    /// when it is later than the reader's, a partition's row << 8 | why.
     pub const fn code(&self) -> u32 {
         let (step, file, low) = match *self {
             SignedRefusal::Incomplete { present } => (1u32, 0u32, present as u32),
@@ -118,6 +126,7 @@ impl SignedRefusal {
             }
             SignedRefusal::Unbound { missing } => (10, SignedFile::Caps as u32, missing as u32),
             SignedRefusal::Unprovisioned => (11, 0, 0),
+            SignedRefusal::Partition { row, why } => (12, SignedFile::Caps as u32, (row as u32) << 8 | why as u32),
         };
         (step << 28) | (file << 24) | low
     }
