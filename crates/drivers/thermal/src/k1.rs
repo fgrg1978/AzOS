@@ -1,119 +1,95 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! SpacemiT K1 (X60 cores): the board object of the thermal framework. The
-//! five-channel `TSEN` temperature block as a [`SensorBank`], and the
-//! [`OppActuator`] that moves a cluster's clock and its supply together.
+//! SpacemiT K1 (X60): the thermal board object. Five-channel `TSEN` as a
+//! [`SensorBank`], and an [`OppActuator`] that moves a cluster's clock and
+//! its supply together.
 //!
-//! The K1 is the first board here whose rail the kernel can move: the Pi
-//! asks firmware, the JH7110 runs below the voltage firmware left. A K1
-//! cluster has a CPU PLL/divider (the APMU `CPU_C0` / `CPU_C1` clock
-//! controls) and a PMIC buck behind an I2C bus, so a frequency is only half
-//! of an operating point; the other half is the voltage the cores need at it.
+//! The K1 rail can move. The Pi asks firmware for the clock, and the JH7110
+//! stays at or below the voltage firmware left. A K1 cluster has an APMU
+//! `CPU_C0` / `CPU_C1` clock and a PMIC buck on I2C, so a frequency is half
+//! of an operating point. The other half is the voltage the cores need there.
 //!
-//! # The table
+//! [`K1Table::from_dt`] takes each OPP's voltage from `operating-points-v2`
+//! (`opp-microvolt`, kept on `azos_dtb::DtOpp`). The table is keyed by kHz,
+//! the same number `azos_energy::model::Opp` uses, so the energy model stays
+//! voltage-free. A frequency with no row is [`ActuateError::Refused`]. A
+//! voltage nobody wrote down is not guessed.
 //!
-//! [`K1Table::from_dt`] reads the voltage of each OPP from the device tree's
-//! `operating-points-v2` (`opp-microvolt`, kept by `azos_dtb::DtOpp`). The
-//! table is keyed by kHz, the same number as `azos_energy::model::Opp`'s, so
-//! the energy model stays voltage-free and a request for a frequency that is
-//! not in the table is [`ActuateError::Refused`] (a voltage nobody wrote down
-//! is not guessed).
+//! An OPP whose target sits above its own `opp-microvolt` maximum, or above
+//! the rail's `regulator-max-microvolt` (the second argument of
+//! [`K1Table::from_dt`]), is dropped, counted in [`K1Table::dropped`], and
+//! refused if asked for. It is never clamped. Running the frequency below
+//! the voltage the DT requires is the failure, and clamping the other way
+//! is the Linux 7.3 K1 maximum-voltage bug. A faster OPP must not ask for
+//! less voltage than a slower one ([`TableError::NotMonotonic`]). The
+//! up and down ordering depends on that. The DT does not sort its OPPs.
+//! The table is slowest first.
 //!
-//! * **The ceiling.** An OPP whose target voltage is above its own
-//!   `opp-microvolt` maximum, or above the rail's `regulator-max-microvolt`
-//!   (the second argument of [`K1Table::from_dt`], from the regulator
-//!   framework's constraints), is dropped from the table, counted in
-//!   [`K1Table::dropped`], and refused when asked for. It is never clamped:
-//!   running the frequency at a lower voltage than the DT says it needs is
-//!   the failure, and a higher one is the Linux 7.3 K1 maximum-voltage bug.
-//! * **Monotonic.** The voltage of a faster OPP is not below the voltage of a
-//!   slower one. The ordering below relies on it (a table that is not is
-//!   [`TableError::NotMonotonic`]).
-//! * **Slowest first.** The DT does not order its OPPs; the table does.
+//! Clock and rail are read back before every move. A step the rail refused
+//! last time, or the frequency firmware booted at, must not leave the
+//! ordering wrong. The frequency that counts is the one the clock will make
+//! ([`K1Hw::round_khz`]). A DT row of 819000000 Hz can come back as
+//! 819200000 from the PLL divider, so the voltage for a move is the slowest
+//! row at or above the frequency that results ([`K1Table::need_uv`]), not
+//! the row's own voltage when the clock lands above it.
 //!
-//! # The order
+//! On the way up the rail is raised first, and it is not lowered on the way
+//! (if it already sits above what is needed, it stays). The actuator waits
+//! the rail's ramp (`regulator-ramp-delay`, microvolts per microsecond),
+//! then raises the clock. If the clock will not move, the rail is put back
+//! and the cluster is left as it was found. On the way down, or at the same
+//! frequency, the clock moves first and the rail follows. Nothing above the
+//! ceiling is written. A refused request writes nothing.
 //!
-//! The clock and the rail are read back before every move, never assumed, so
-//! a step the rail refused last time, or the frequency firmware booted at,
-//! cannot leave the ordering wrong. The frequency that counts is the one the
-//! clock will *make* ([`K1Hw::round_khz`]): a DT row says 819000000 and the
-//! PLL divider makes 819200000, so the voltage a move needs is the voltage of
-//! the slowest row at or above the frequency that results ([`K1Table::need_uv`]),
-//! never the row's own when the clock lands above it.
+//! `azos_energy::opp::Dvfs` treats the domain as sitting on the OPP of the
+//! last `Ok`, and on the previous OPP after an `Err`. Heat caps and restores
+//! by that belief, so the answer is about the clock. That is what the heat
+//! and the governor asked about.
 //!
-//! * **Going up**: the rail is raised first (never lowered: if it already
-//!   sits above what is needed it stays), the actuator waits the rail's ramp
-//!   (`regulator-ramp-delay`, microvolts per microsecond), then the clock is
-//!   raised. A clock that will not move puts the rail back where it was, so
-//!   the cluster is left as it was found.
-//! * **Going down** (or the same frequency): the clock first, then the rail
-//!   to what is now needed.
-//! * Nothing above the ceiling is ever written, and a refused request writes
-//!   nothing.
+//! `Err` means the clock did not move. A rail raised for the attempt is put
+//! back. If that put-back fails too, the rail stays higher than the clock
+//! needs. That is safe. It is counted in [`K1Opp::lagged`] and left for
+//! [`K1Opp::take_lag`].
 //!
-//! # What `Ok` and `Err` say about the machine
-//!
-//! The thermal runtime's bookkeeping (`azos_energy::opp::Dvfs`) believes the
-//! domain is at the OPP of the last `Ok` and at the previous one after an
-//! `Err`, and the heat caps and restores by that belief. So the answer is
-//! about the *clock*, which is what the heat and the governor asked about:
-//!
-//! * `Err`: the clock did not move. A rail that was raised for it is put back
-//!   (and, if that put-back fails too, the rail stays higher than the clock
-//!   needs: safe, counted in [`K1Opp::lagged`] and left in [`K1Opp::take_lag`]).
-//! * `Ok`: the clock is at the OPP asked, as far as the clock reports it. The
-//!   rail may be a step behind: a rail that would not follow the clock *down*
-//!   (or would not be raised after the clock fell) is not a refusal of the
-//!   throttle, which is done, and answering `Err` would make the runtime
-//!   believe the domain still runs at the old OPP (and raise the degrade level
-//!   for a cap that took effect, and never restore a clock it thinks it never
-//!   lowered). The supply above what the clock needs wastes power and breaks
-//!   nothing; it is reported through [`K1Opp::take_lag`], and the next move
-//!   reads the state again and retries the rail. The one exception is the
-//!   same-frequency case where the rail is *below* what the clock needs and
-//!   cannot be raised: nothing moved, and that is an `Err`.
-//!
-//! # A rail two clusters share
+//! `Ok` means the clock is at the OPP asked, as far as the clock reports.
+//! The rail may be a step behind. A rail that will not follow the clock
+//! down, or will not rise after the clock has fallen, is not a refusal of
+//! the throttle. The throttle is done. Answering `Err` would make the
+//! runtime treat the domain as still on the old OPP, raise the degrade
+//! level for a cap that took effect, and skip restoring a clock it thinks
+//! it never lowered. Extra supply voltage wastes power and breaks nothing.
+//! It comes out through [`K1Opp::take_lag`]. The next move reads the state
+//! again and retries the rail. The exception is the same-frequency case
+//! where the rail is below what the clock needs and cannot be raised.
+//! Nothing moved, and that is an `Err`.
 //!
 //! The Milk-V Jupiter tree puts all eight CPUs on one buck
 //! (`cpu-supply = <&buck1_0v9>`), so lowering cluster 0 must not take the
-//! rail from cluster 1. [`K1Hw::rail_of`] says which domains share a rail, and
-//! the voltage a move asks for is the largest of what this cluster needs at
-//! its new clock and what every other cluster on the rail needs at the clock
-//! it runs now (the slowest row at or above its read-back). A cluster that is
-//! not bound, or whose clock is above its fastest row (nothing says what it
-//! needs), holds the rail where it is: the rail is not lowered below what it
-//! is running at while such a cluster shares it. A cluster on the rail that
-//! cannot be read stops the move before anything is written.
+//! rail from cluster 1. [`K1Hw::rail_of`] says which domains share a rail.
+//! The voltage asked for is the larger of what this cluster needs at its
+//! new clock and what every other cluster on the rail needs at the clock
+//! it is running (the slowest row at or above its read-back). A cluster
+//! that is not bound, or whose clock is above its fastest row, holds the
+//! rail where it is. The rail is not taken below what that cluster is
+//! running at. A cluster on the rail that cannot be read stops the move
+//! before anything is written.
 //!
-//! # Hardware
+//! [`K1Hw`] covers up to two clusters ([`MAX_K1_DOMAINS`], domain `n` is
+//! cluster `Cn`). [`crate::k1_soc::SocK1Hw`] implements it on the SoC clock
+//! framework, one operation at a time, and on the P1 PMIC buck. The buck is
+//! driven with no lock held, because a voltage step is several I2C
+//! transfers. [`crate::k1_soc::k1_plan`] builds the tables and the wires
+//! from the device tree. `Documentation/energy.md` lists what the board
+//! still has to confirm.
 //!
-//! [`K1Hw`] is the seam: the clocks and rails of up to two clusters
-//! ([`MAX_K1_DOMAINS`], domain `n` = cluster `Cn`). [`crate::k1_soc::SocK1Hw`]
-//! is it over the SoC clock framework (the K1 clock provider of `azos_soc`,
-//! one operation at a time) and the P1 PMIC buck behind the I2C master, driven
-//! with no lock held because a voltage step is several I2C transfers;
-//! [`crate::k1_soc::k1_plan`] builds the tables and wires from the device
-//! tree. The host suite pins the logic against fakes and against those
-//! providers over register models; `Documentation/energy.md` lists what the
-//! board must confirm.
-//!
-//! # The sensor
-//!
-//! [`K1Tsensor`] is the K1's `TSEN` block (`spacemit,k1-tsensor`) as a
-//! [`SensorBank`]: five channels, polled (the interrupt path of the Linux
-//! driver is not used: the thermal tick polls). The kernel starts it at probe
-//! (`kernel/src/boot/hwbus.rs`, `k1-tsensor`) through [`K1Tsensor::start`],
-//! which refuses to bind a window that does not hold what it wrote. Its zones
-//! name a channel by the cell of `thermal-sensors` ([`sensor_of`]).
-//!
-//! # Users
-//!
-//! The kernel's thermal task (`kernel/src/boot/thermal.rs`, `Board::K1`)
-//! builds [`K1Opp`] for each tick and the runtime from [`runtime_from_dt`].
-//! Host-tested (`tests/host/thermal-tests`, `k1_opp` and `k1_tsensor`
-//! modules, and `tests/host/soc-tests`, the `k1` wire tests over the Jupiter
-//! fixture).
+//! [`K1Tsensor`] is the `TSEN` block (`spacemit,k1-tsensor`): five channels,
+//! polled. The thermal tick polls, so the interrupt lines stay masked. The
+//! kernel starts the block at probe (`kernel/src/boot/hwbus.rs`,
+//! `k1-tsensor`) through [`K1Tsensor::start`], which refuses a window that
+//! does not hold what was written. Zones name a channel by the
+//! `thermal-sensors` cell ([`sensor_of`]). The kernel thermal task
+//! (`kernel/src/boot/thermal.rs`, `Board::K1`) builds a [`K1Opp`] for each
+//! tick and the runtime from [`runtime_from_dt`].
 
 use azos_dtb::{DtOppTable, DtThermal, DT_ENERGY_OPPS};
 use azos_energy::model::{EnergyModel, Opp};
@@ -124,42 +100,40 @@ use crate::runtime::{Report, Runtime};
 use crate::sensor::{SensorBank, SensorError};
 use azos_drvkit::Mmio;
 
-/// Clusters the actuator drives (the K1 has two, `C0` and `C1`).
+/// Clusters this actuator drives. The K1 has two, `C0` and `C1`.
 pub const MAX_K1_DOMAINS: usize = 2;
-/// OPPs per table (what `azos_dtb` records).
+/// OPPs one table can hold. Same bound `azos_dtb` records.
 pub const MAX_K1_OPPS: usize = DT_ENERGY_OPPS;
 
-/// One operating point: a frequency and the voltage it runs at.
+/// One operating point: the clock, and the voltage the cores need at it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct K1Row {
     /// Core clock, kHz.
     pub freq_khz: u32,
-    /// Supply, microvolts.
+    /// Supply the cores need at that clock, microvolts.
     pub uv: u32,
 }
 
-/// Why a table could not be made.
+/// Why [`K1Table::from_dt`] refused the table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableError {
-    /// No OPP survived (none in the DT, or all of them over the ceiling).
+    /// Nothing left: the DT had no OPPs, or every one was over the ceiling.
     Empty,
-    /// An OPP has no usable `opp-microvolt`: a K1 table with a hole in its
-    /// voltages cannot be run, so the whole table is refused.
+    /// An OPP has no usable `opp-microvolt`. A hole in the voltages cannot be run, so the whole table is refused.
     NoVoltage,
-    /// An OPP's `opp-hz` is zero or does not fit kHz in a `u32`.
+    /// An OPP's `opp-hz` is zero, or does not fit in kHz in a `u32`.
     BadFrequency,
-    /// Two OPPs have the same kHz.
+    /// Two OPPs share a kHz.
     Duplicate,
     /// A faster OPP asks for less voltage than a slower one.
     NotMonotonic,
-    /// The rail has no `regulator-max-microvolt`: no ceiling, no voltage.
+    /// The rail has no `regulator-max-microvolt`, so there is no ceiling to hold the table to.
     NoCeiling,
-    /// The ramp rate is zero: the wait after a raise could not be computed.
+    /// Ramp rate is zero, so the wait after a raise cannot be computed.
     ZeroRamp,
 }
 
-/// One cluster's OPPs, slowest first, and the limits they were checked
-/// against.
+/// One cluster's OPPs, slowest first, plus the limits they were checked against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct K1Table {
     rows: [K1Row; MAX_K1_OPPS],
@@ -170,9 +144,8 @@ pub struct K1Table {
 }
 
 impl K1Table {
-    /// The table of `t`. `rail_max_uv` is the rail's `regulator-max-microvolt`
-    /// and `ramp_uv_per_us` its `regulator-ramp-delay` (microvolts per
-    /// microsecond).
+    /// Table of `t`. `rail_max_uv` is the rail's `regulator-max-microvolt`.
+    /// `ramp_uv_per_us` is its `regulator-ramp-delay`, microvolts per microsecond.
     pub fn from_dt(t: &DtOppTable, rail_max_uv: u32, ramp_uv_per_us: u32) -> Result<Self, TableError> {
         if rail_max_uv == 0 {
             return Err(TableError::NoCeiling);
@@ -192,13 +165,12 @@ impl K1Table {
             if o.uv == 0 {
                 return Err(TableError::NoVoltage);
             }
-            // The ceiling of this OPP: its own maximum (a one-cell
-            // `opp-microvolt` makes it the target) and the rail's.
+            // This OPP's ceiling is its own maximum (a one-cell `opp-microvolt` makes that the target) and the rail's.
             if o.uv > o.uv_max || o.uv > rail_max_uv {
                 out.dropped = out.dropped.saturating_add(1);
                 continue;
             }
-            // Insert keeping the table slowest first.
+            // The DT does not sort by frequency. Keep the table slowest first.
             let mut i = out.n as usize;
             out.rows[i] = K1Row { freq_khz: khz, uv: o.uv };
             while i > 0 && out.rows[i - 1].freq_khz > out.rows[i].freq_khz {
@@ -221,85 +193,85 @@ impl K1Table {
         Ok(out)
     }
 
-    /// The rows, slowest first.
+    /// Rows, slowest first.
     pub fn rows(&self) -> &[K1Row] {
         &self.rows[..self.n as usize]
     }
 
-    /// OPPs left out because their voltage is over a ceiling.
+    /// OPPs left out because their voltage is over a ceiling. They are refused if asked for.
     pub fn dropped(&self) -> u8 {
         self.dropped
     }
 
-    /// The highest voltage the actuator will ever ask the rail for.
+    /// Highest voltage the actuator will ask the rail for.
     pub fn ceiling_uv(&self) -> u32 {
         self.ceiling_uv
     }
 
-    /// The row for exactly `khz`.
+    /// Row whose frequency is exactly `khz`. A near miss is not a row.
     pub fn row(&self, khz: u32) -> Option<K1Row> {
         self.rows().iter().copied().find(|r| r.freq_khz == khz)
     }
 
-    /// The voltage a cluster needs to run at `khz`: that of the slowest row at
-    /// or above it. `None` when `khz` is above the fastest row, which no
-    /// voltage in the table is known to carry.
+    /// Voltage a cluster needs at `khz`: the slowest row at or above it.
+    ///
+    /// `None` when `khz` is above the fastest row. No voltage in the table is known to carry that clock.
     pub fn need_uv(&self, khz: u32) -> Option<u32> {
         self.rows().iter().find(|r| r.freq_khz >= khz).map(|r| r.uv)
     }
 
-    /// Microseconds the rail needs to rise by `delta_uv`, rounded up.
+    /// Microseconds the rail needs to rise by `delta_uv`, rounded up so a short step still waits.
     fn ramp_us(&self, delta_uv: u32) -> u32 {
         delta_uv.div_ceil(self.ramp_uv_per_us)
     }
 }
 
-/// The clocks and rails of the clusters, supplied by the board.
+/// Clocks and rails of the clusters. The board supplies this.
 pub trait K1Hw {
-    /// The cluster's clock now, kHz.
+    /// Cluster clock as it reads back, kHz.
     fn cpu_khz(&mut self, domain: usize) -> Result<u32, ActuateError>;
-    /// Run the cluster at `khz`.
+    /// Program the cluster PLL/divider toward `khz`. The rate that sticks may differ. See [`K1Hw::round_khz`].
     fn set_cpu_khz(&mut self, domain: usize, khz: u32) -> Result<(), ActuateError>;
-    /// The cluster's supply now, microvolts.
+    /// Cluster supply as it reads back, microvolts.
     fn voltage_uv(&mut self, domain: usize) -> Result<u32, ActuateError>;
-    /// Set the cluster's supply to exactly `uv` microvolts.
+    /// Set the cluster supply to exactly `uv` microvolts. Not "the closest the buck can make".
     fn set_voltage_uv(&mut self, domain: usize, uv: u32) -> Result<(), ActuateError>;
-    /// The frequency the cluster's clock will read back after
-    /// `set_cpu_khz(domain, khz)`: the clock makes the closest rate it can,
-    /// which is not always the asked one. Writes nothing.
+    /// Frequency `set_cpu_khz(domain, khz)` will read back.
+    ///
+    /// The clock makes the closest rate it can, which is not always the one asked. Writes nothing.
     fn round_khz(&mut self, domain: usize, khz: u32) -> Result<u32, ActuateError>;
-    /// The rail the cluster is supplied from, as a number only compared for
-    /// equality: clusters that return the same one share a buck. `None`:
-    /// the board does not say, and the cluster is taken to have its own.
+    /// Rail id, compared only for equality. Clusters that return the same id share a buck.
+    ///
+    /// `None` means the board does not say, and the cluster is taken to have a rail of its own.
     fn rail_of(&self, domain: usize) -> Option<u8>;
     /// Busy-wait at least `us` microseconds.
     fn delay_us(&mut self, us: u32);
 }
 
-/// A move that left a rail short of the clock's plan: the supply did not reach
-/// `want_uv`. Not a refusal; see the module documentation, "What `Ok` and `Err`
-/// say about the machine".
+/// A move that left the rail off the clock's plan: the supply did not reach `want_uv`.
+///
+/// This is not a refusal of the throttle. `Ok` still means the clock moved. See the module docs for when a lag is an `Err` instead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RailLag {
-    /// The cluster.
+    /// Cluster whose rail fell short.
     pub domain: u8,
-    /// The cluster's clock after the move, kHz: the one the throttle asked
-    /// for when the move answered `Ok`, the one it was found at when it did
-    /// not (a clock that would not move after the rail was raised for it).
+    /// Clock after the move, kHz. The rate the throttle asked for when the
+    /// move answered `Ok`. The rate the cluster was found at when it did
+    /// not (the clock would not move after the rail had been raised for it).
     pub khz: u32,
-    /// The supply as it was read before the write that failed, microvolts.
-    /// A write that failed on its read-back may have taken effect: this is
-    /// the last value known to be on the rail, not a measurement.
+    /// Supply read before the write that failed, microvolts. A write that
+    /// failed its read-back may still have taken effect, so this is the last
+    /// value known to be on the rail, not a fresh measurement.
     pub last_uv: u32,
-    /// The voltage the move wanted on the rail.
+    /// Voltage the move wanted on the rail.
     pub want_uv: u32,
     /// What the rail answered.
     pub err: ActuateError,
 }
 
-/// The K1 actuator: a table per cluster over one [`K1Hw`].
+/// K1 actuator: one table per cluster, over one [`K1Hw`].
 pub struct K1Opp<H> {
-    /// The clocks and rails.
+    /// Board access to the clocks and rails.
     pub hw: H,
     tables: [Option<K1Table>; MAX_K1_DOMAINS],
     lag: Option<RailLag>,
@@ -307,13 +279,12 @@ pub struct K1Opp<H> {
 }
 
 impl<H: K1Hw> K1Opp<H> {
-    /// No cluster is bound: every request is `Unsupported` until
-    /// [`K1Opp::bind`].
+    /// No cluster bound yet. Every request is `Unsupported` until [`K1Opp::bind`].
     pub const fn new(hw: H) -> Self {
         Self { hw, tables: [None; MAX_K1_DOMAINS], lag: None, lagged: 0 }
     }
 
-    /// Give `domain` its table. `false` for a domain the K1 does not have.
+    /// Give `domain` its table. False for a domain past [`MAX_K1_DOMAINS`].
     pub fn bind(&mut self, domain: usize, table: K1Table) -> bool {
         match self.tables.get_mut(domain) {
             Some(slot) => {
@@ -324,13 +295,12 @@ impl<H: K1Hw> K1Opp<H> {
         }
     }
 
-    /// The last move that left a rail short, if it was not taken yet
-    /// ([`RailLag`]).
+    /// Last move that left a rail short, if the caller has not taken it yet.
     pub fn take_lag(&mut self) -> Option<RailLag> {
         self.lag.take()
     }
 
-    /// Moves that left a rail short since this actuator was made, wrapping.
+    /// Moves that left a rail short since this actuator was made. Wraps.
     pub fn lagged(&self) -> u32 {
         self.lagged
     }
@@ -340,9 +310,9 @@ impl<H: K1Hw> K1Opp<H> {
         self.lag = Some(RailLag { domain: domain as u8, khz, last_uv, want_uv, err });
     }
 
-    /// The voltage the *other* clusters on `domain`'s rail need at the clock
-    /// they run now (0 if it has none). A cluster that has no table, or whose
-    /// clock no row carries, needs "what the rail is at": `cur_uv`.
+    /// Voltage the other clusters on `domain`'s rail need at the clock they are running. Zero if this cluster has the rail to itself.
+    ///
+    /// A cluster with no table, or whose clock no row carries, needs the rail left where it is: `cur_uv`.
     fn shared_need(&mut self, domain: usize, cur_uv: u32) -> Result<u32, ActuateError> {
         let Some(rail) = self.hw.rail_of(domain) else { return Ok(0) };
         let mut need = 0;
@@ -364,26 +334,24 @@ impl<H: K1Hw> OppActuator for K1Opp<H> {
     fn set_opp(&mut self, domain: usize, opp: &Opp) -> Result<(), ActuateError> {
         let t = self.tables.get(domain).copied().flatten().ok_or(ActuateError::Unsupported)?;
         let row = t.row(opp.freq_khz).ok_or(ActuateError::Refused)?;
-        // Dropped at construction already; checked again so no path to the
-        // rail depends on how the table was built.
+        // Already dropped at construction. Checked again so no path to the rail depends on how the table was built.
         if row.uv > t.ceiling_uv {
             return Err(ActuateError::Refused);
         }
         // The clock that will result, and the voltage it needs: the slowest
-        // row at or above it. A clock that would land above the fastest row
-        // has no voltage anyone wrote down.
+        // row at or above it. Above the fastest row, nobody wrote a voltage down.
         let target_khz = self.hw.round_khz(domain, row.freq_khz)?;
         let own_uv = t.need_uv(target_khz).ok_or(ActuateError::Refused)?;
         let cur_khz = self.hw.cpu_khz(domain)?;
         let cur_uv = self.hw.voltage_uv(domain)?;
-        // What the rail must carry: this cluster's need and the others on it.
+        // What the rail must carry: this cluster, and every other cluster on the same buck.
         let want_uv = own_uv.max(self.shared_need(domain, cur_uv)?);
         if want_uv > t.ceiling_uv {
             return Err(ActuateError::Refused);
         }
 
         if target_khz > cur_khz {
-            // Up: the rail first, and only ever up.
+            // Up: rail first, and only ever upwards.
             let raised = want_uv > cur_uv;
             if raised {
                 self.hw.set_voltage_uv(domain, want_uv)?;
@@ -391,11 +359,11 @@ impl<H: K1Hw> OppActuator for K1Opp<H> {
             }
             if let Err(e) = self.hw.set_cpu_khz(domain, row.freq_khz) {
                 // Leave the cluster as it was found: put the rail back to the
-                // voltage the cluster was already running at (not checked
-                // against the table: that is firmware's). If the put-back
-                // fails too the higher voltage stays, which is below the
-                // ceiling and so safe; the clock did not move, so this is an
-                // `Err` with the rail left short of the plan.
+                // voltage it was already running at. That voltage is
+                // firmware's, so it is not checked against the table. If the
+                // put-back fails too, the higher voltage stays. It is under
+                // the ceiling, so it is safe. The clock did not move, so this
+                // is an `Err` with the rail off the plan.
                 if raised {
                     if let Err(back) = self.hw.set_voltage_uv(domain, cur_uv) {
                         self.note_lag(domain, cur_khz, want_uv, cur_uv, back);
@@ -405,7 +373,7 @@ impl<H: K1Hw> OppActuator for K1Opp<H> {
             }
             Ok(())
         } else {
-            // Down, or the same frequency: the clock first, then the rail.
+            // Down, or the same frequency: clock first, then the rail.
             let moved = target_khz < cur_khz;
             if moved {
                 self.hw.set_cpu_khz(domain, row.freq_khz)?;
@@ -417,12 +385,11 @@ impl<H: K1Hw> OppActuator for K1Opp<H> {
                             self.hw.delay_us(t.ramp_us(want_uv - cur_uv));
                         }
                     }
-                    // The clock is where it was asked and the supply is short
-                    // of the plan, or the plan was to lower it and it did not
-                    // come down: the throttle is done either way.
+                    // The clock is where it was asked. The supply is short of the
+                    // plan, or it was meant to fall and did not. Either way
+                    // the throttle is done.
                     Err(e) if moved || want_uv < cur_uv => self.note_lag(domain, target_khz, cur_uv, want_uv, e),
-                    // The clock did not move and the supply is below what it
-                    // needs and cannot be raised: not an operating point.
+                    // The clock did not move, and the supply is below what it needs and cannot be raised. That is not an operating point.
                     Err(e) => return Err(e),
                 }
             }
@@ -431,86 +398,72 @@ impl<H: K1Hw> OppActuator for K1Opp<H> {
     }
 }
 
-// ---- the temperature sensor ----
-
-/// Register offsets and fields of the `TSEN` block. All from Linux v7.3
-/// `drivers/thermal/spacemit/k1_tsensor.c` (`K1_TSENSOR_*`).
+/// Register offsets of the `TSEN` block, from Linux v7.3 `drivers/thermal/spacemit/k1_tsensor.c` (`K1_TSENSOR_*`).
 mod reg {
-    /// `K1_TSENSOR_PCTRL_REG`.
+    /// `K1_TSENSOR_PCTRL_REG`. Mode, tune and the enable bit share this word.
     pub const PCTRL: usize = 0x00;
     pub const PCTRL_ENABLE: u32 = 1 << 0;
     pub const PCTRL_TEMP_MODE: u32 = 1 << 3;
     pub const PCTRL_RAW_SEL: u32 = 1 << 7;
-    /// `CTUNE`, bits 11:8.
+    /// `CTUNE`, bits 11:8. Cleared at start. The Linux init does not program a tune.
     pub const PCTRL_CTUNE: u32 = 0xf << 8;
-    /// `SW_CTRL`, bits 21:18.
+    /// `SW_CTRL`, bits 21:18. Cleared so the block runs in hardware auto mode.
     pub const PCTRL_SW_CTRL: u32 = 0xf << 18;
     pub const PCTRL_HW_AUTO_MODE: u32 = 1 << 23;
-    /// `K1_TSENSOR_EN_REG`: one bit per sensor.
+    /// `K1_TSENSOR_EN_REG`. One bit per sensor.
     pub const EN: usize = 0x08;
-    /// `K1_TSENSOR_TIME_REG`, `K1_TSENSOR_TIME_MASK` is bits 23:0; the init
-    /// sets the three fields below to all ones (`GENMASK`s).
+    /// `K1_TSENSOR_TIME_REG`. `K1_TSENSOR_TIME_MASK` is bits 23:0. Init writes the three fields below to all ones, the same `GENMASK`s the Linux driver uses.
     pub const TIME: usize = 0x0c;
     pub const TIME_MASK: u32 = 0x00ff_ffff;
     pub const TIME_FIELDS: u32 = (0x3 << 20) | (0xf << 4) | 0xf;
-    /// `K1_TSENSOR_INT_EN_REG`: written all ones, which masks every
-    /// interrupt (the tick polls).
+    /// `K1_TSENSOR_INT_EN_REG`. Written as all ones, which masks every interrupt. The tick polls.
     pub const INT_EN: usize = 0x14;
-    /// `K1_TSENSOR_DATA_REG(x)`: `0x20 + (x / 2) * 4`; even sensors in the low
-    /// half-word, odd in the high.
+    /// `K1_TSENSOR_DATA_REG(x)` at `0x20 + (x / 2) * 4`. Even sensors sit in the low half-word, odd sensors in the high one.
     pub const DATA_BASE: usize = 0x20;
 }
 
-/// Sensors of the block (`MAX_SENSOR_NUMBER`): 0 soc, 1 package, 2 gpu,
-/// 3 cluster 0, 4 cluster 1 (the binding's `#thermal-sensor-cells`).
+/// Sensors in the block (`MAX_SENSOR_NUMBER`): 0 soc, 1 package, 2 gpu, 3 cluster 0, 4 cluster 1. That order is the binding's `#thermal-sensor-cells`.
 pub const K1_SENSORS: u8 = 5;
-/// `TEMPERATURE_OFFSET`: the reading is degrees Celsius plus 278.
+/// `TEMPERATURE_OFFSET`. The raw reading is degrees Celsius plus 278.
 const TEMPERATURE_OFFSET: i32 = 278;
 
-/// Why [`K1Tsensor::start`] left the block alone or found it not running.
+/// Why [`K1Tsensor::start`] left the block alone, or found it not converting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartError {
-    /// `PCTRL` read as all ones: nothing answers behind the window. No
-    /// register was written.
+    /// `PCTRL` read as all ones: nothing answers behind the window. No register was written.
     NoWindow,
-    /// The block answers but did not keep what was written (held in reset, or
-    /// its clock off): the registers were written and the block is not
-    /// converting.
+    /// The block answers but did not keep the write (held in reset, or its clock off). The registers were written, and it is not converting.
     NotHeld,
 }
 
-/// The K1 temperature sensor block.
+/// K1 `TSEN` block.
 pub struct K1Tsensor<B> {
     bus: B,
 }
 
 impl<B: Mmio> K1Tsensor<B> {
-    /// Wrap the bus. The sensors are not converting yet: call
-    /// [`K1Tsensor::start`].
+    /// Window behind `bus`. Nothing is converting until [`K1Tsensor::start`].
     pub const fn new(bus: B) -> Self {
         Self { bus }
     }
 
-    /// `k1_tsensor_init`: mask the interrupts, set the sampling time and
-    /// filter, put every sensor in hardware auto mode and power the block up,
-    /// enable each sensor.
+    /// `k1_tsensor_init`: mask interrupts, set the sample time and filter,
+    /// put every sensor in hardware auto mode, power the block, enable each sensor.
     ///
-    /// Clock and reset of the block are the platform's (`CLK_TSEN`,
-    /// `CLK_TSEN_BUS`, `RESET_TSEN` of the APBC controller, which has no
-    /// provider here), so the window is checked rather than assumed:
+    /// Clock and reset belong to the platform (`CLK_TSEN`, `CLK_TSEN_BUS`,
+    /// `RESET_TSEN` on the APBC controller, which has no provider here), so
+    /// the window is checked instead of assumed. Before any write, `PCTRL`
+    /// is read. All ones is what an empty window returns, and the block is
+    /// refused ([`StartError::NoWindow`]) with no register touched. After
+    /// the last write, `PCTRL` and `EN` are read back. A block held in reset
+    /// reads zeros no matter what was written, and is refused
+    /// ([`StartError::NotHeld`]).
     ///
-    /// * before anything is written, `PCTRL` is read; an all-ones word is what
-    ///   a window with nothing behind it returns, and the block is refused
-    ///   ([`StartError::NoWindow`]) with no register touched;
-    /// * after the last write, `PCTRL` and `EN` are read back; a block held in
-    ///   reset (it reads zeros whatever is written) does not keep the bits,
-    ///   and is refused ([`StartError::NotHeld`]).
-    ///
-    /// The read-back sees a window that answers and does not hold the write.
-    /// It cannot see a window that does not answer at all: an unclocked APB
-    /// peripheral may stall the bus instead of returning, and no code at this
-    /// level can tell. The APBC clock and reset are the platform's to give
-    /// before the probe.
+    /// That read-back catches a window that answers and drops the write. It
+    /// cannot catch a window that does not answer at all. An unclocked APB
+    /// peripheral may stall the bus instead of returning, and nothing at
+    /// this level can tell those apart. The platform has to enable the APBC
+    /// clock and release reset before probe.
     pub fn start(&mut self) -> Result<(), StartError> {
         let p = self.bus.read32(reg::PCTRL);
         if p == 0xffff_ffff {
@@ -537,10 +490,11 @@ impl<B: Mmio> K1Tsensor<B> {
 }
 
 impl<B: Mmio> SensorBank for K1Tsensor<B> {
-    /// Sensor `sensor`, milli-degrees Celsius. `Invalid` for a block that is
-    /// not running (control or enable bit clear), for a conversion that has
-    /// not landed (0), and for an all-ones half-word (what a window with nothing
-    /// behind it reads as).
+    /// Sensor `sensor`, milli-degrees Celsius.
+    ///
+    /// [`SensorError::Invalid`] when the block is not running (control or
+    /// enable bit clear), the conversion has not landed (0), or the half-word
+    /// is all ones (an empty window reads that way).
     fn read_mdeg(&mut self, sensor: u8) -> Result<i32, SensorError> {
         if sensor >= K1_SENSORS {
             return Err(SensorError::Absent);
@@ -557,19 +511,22 @@ impl<B: Mmio> SensorBank for K1Tsensor<B> {
     }
 }
 
-/// The sensor channel a zone's `thermal-sensors = <&tsensor N>` names: the
-/// K1's binding makes the cell the channel (`#thermal-sensor-cells = <1>`),
-/// so a zone on channel 3 reads channel 3. `Runtime::from_dt`'s
-/// `single_sensor` is the one-sensor boards' rule (cell 0 only) and would drop
-/// the other four zones of the Jupiter tree. The phandle is not compared: a K1
+/// Channel a zone's `thermal-sensors = <&tsensor N>` names.
+///
+/// The K1 binding makes the cell the channel (`#thermal-sensor-cells = <1>`),
+/// so a zone on channel 3 reads channel 3.
+/// [`crate::runtime::single_sensor`] only accepts cell 0 and would drop the
+/// other four zones of the Jupiter tree. The phandle is not compared. A K1
 /// tree has one sensor controller.
 pub fn sensor_of(_phandle: u32, cell: u32) -> Option<u8> {
     u8::try_from(cell).ok().filter(|&c| c < K1_SENSORS)
 }
 
-/// The runtime of a K1 whose device tree is `dt`: [`Runtime::from_dt`] with
-/// the K1's sensor rule ([`sensor_of`]), and each domain's boot OPP taken from
-/// `boot_khz(domain)` (the cluster clock read back).
+/// Runtime for a K1 whose device tree is `dt`.
+///
+/// Same shape as [`Runtime::from_dt`], but the sensor cell is a channel
+/// ([`sensor_of`]). Each domain's boot OPP comes from `boot_khz(domain)`,
+/// the cluster clock read back.
 pub fn runtime_from_dt(
     dt: &DtThermal,
     model: &EnergyModel,
