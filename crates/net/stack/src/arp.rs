@@ -648,24 +648,3 @@ fn send_reply(our_mac: &[u8; 6], our_ip: &[u8; 4], dst_mac: &[u8; 6], dst_ip: &[
     ethernet::build(&mut frame, dst_mac, our_mac, ETH_TYPE_ARP, &arp_buf);
     let _ = super::net_raw_send(&frame);
 }
-
-/// Print the ARP caches, one block per interface that has entries.
-pub fn dump() {
-    azos_records::kconsoleln!("[ARP] Cache:");
-    for (n, t) in ARP_TABLES.iter().enumerate() {
-        let t = t.lock();
-        for i in 0..ARP_CACHE_SIZE {
-            if t.entries[i].valid {
-                let ip  = &t.entries[i].ip;
-                let mac = &t.entries[i].mac;
-                let name = ip::iface_name(n as IfIndex + 1);
-                azos_records::kconsoleln!(
-                    "[ARP]   {}{}  {}.{}.{}.{} -> {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-                    core::str::from_utf8(&name[..3]).unwrap_or("?"), name[3] as char,
-                    ip[0], ip[1], ip[2], ip[3],
-                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-                );
-            }
-        }
-    }
-}
