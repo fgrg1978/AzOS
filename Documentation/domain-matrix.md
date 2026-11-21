@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 949. Domains: 11.
+Options and choices: 952. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 912 | 250 | 37 | 0 |
-| robot | 945 | 287 | 4 | 32 |
-| industrial | 913 | 273 | 36 | 0 |
-| automotive | 912 | 275 | 37 | 0 |
-| firmware | 866 | 197 | 83 | 0 |
-| iot-hmi | 912 | 273 | 37 | 0 |
-| wearable | 866 | 209 | 83 | 0 |
-| gateway | 912 | 268 | 37 | 0 |
-| desktop | 912 | 284 | 37 | 0 |
-| server | 912 | 280 | 37 | 0 |
-| microvm | 912 | 233 | 37 | 0 |
+| generic | 915 | 250 | 37 | 0 |
+| robot | 948 | 287 | 4 | 32 |
+| industrial | 916 | 273 | 36 | 0 |
+| automotive | 915 | 275 | 37 | 0 |
+| firmware | 868 | 197 | 84 | 0 |
+| iot-hmi | 915 | 273 | 37 | 0 |
+| wearable | 868 | 209 | 84 | 0 |
+| gateway | 915 | 268 | 37 | 0 |
+| desktop | 915 | 284 | 37 | 0 |
+| server | 915 | 280 | 37 | 0 |
+| microvm | 915 | 233 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -1083,6 +1083,9 @@ On by default in exactly one domain, available in others:
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `EXEC_REMOVABLE_REHASH` | Hash every image spawned from a removable volume (no digest or kept-frame cache) | ○ | ● | ● | ● | — | ○ | — | ● | ● | ● | ○ |
 | `SDK_TEST_PROGRAMS` | Native SDK: build the SDK's own test and the TLS probe with the system | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SHARED_SYSIMAGE` | Sealed shared system image: one read-only copy of the leaf crates | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SYSIMAGE_CRYPTO` | Crypto crates in the system image | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SYSIMAGE_LX_CORE` | The lx core (lx_emul, the lx loader) in the system image | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ |
 
 ## config/subsys/Kconfig.audio
 
