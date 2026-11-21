@@ -2,10 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `DOMAIN_MODULE_VERIFY` and `DOMAIN_MODULE_MAP_X`: the kernel half of
 //! loading a relocatable module into a ring-3 server (stage
-//! L0b). Compiled with the `lx-loader` feature (Kconfig
-//! `FOREIGN_DRIVERS_LX` + `LX_SERVER_SKELETON`) or the `az-modules` feature
-//! (Kconfig `AZ_MODULES`, [`verify_az`]: a native module admitted by its
-//! signature); without either both numbers are unassigned.
+//! L0b). Compiled with the `module-loader` feature, which the `lx-loader`
+//! feature (Kconfig `FOREIGN_DRIVERS_LX` + `LX_SERVER_SKELETON`: the digest
+//! table below) and the `az-modules` feature (Kconfig `AZ_MODULES`,
+//! [`verify_az`]: a native module admitted by its signature) turn on; without
+//! it both numbers are unassigned.
 //!
 //! Two rules in this tree forbid the obvious loader: `sys_mmap` refuses
 //! `PROT_EXEC` and there is no `mprotect` (W^X by construction), and every
@@ -23,7 +24,7 @@
 //!    row is refused like a wrong digest, and no manifest, key or runtime
 //!    list can add a row ([`crate::module_tokens::verdict`]).
 //! 2. The server relocates the module into its own anonymous memory
-//!    (`crates/core/lx-loader`), then calls `DOMAIN_MODULE_MAP_X` with the
+//!    (`crates/drivers/lx/loader`), then calls `DOMAIN_MODULE_MAP_X` with the
 //!    token and the text range. The kernel consumes the token, checks the
 //!    range (at most the verified length rounded up to a page; every page
 //!    the caller's own private read-write page) and flips it read-write ->
