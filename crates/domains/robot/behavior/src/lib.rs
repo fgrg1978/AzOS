@@ -2,12 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
 
-//! The robot's behaviour stack as the kernel keeps it: the safety layer's
-//! checks and envelope (run by the robot enforcer), the companion protocol's
-//! framing and the frames that ask for authority, the payload drivers, the RC
-//! receiver's policy, the sensor bus and the layer switches the ring-3
-//! behaviour engine (`userspace/services/companion_client`) reads. Choosing a
-//! motion is the engine's.
+//! Kernel half of the behaviour stack: safety checks and the motor envelope,
+//! companion framing, payload drivers, the RC policy, the sensor bus, and
+//! the layer switches. The ring-3 engine
+//! (`userspace/services/companion_client`) reads the switches and chooses
+//! the motion.
 
 pub mod types;
 pub mod switches;
@@ -15,17 +14,16 @@ pub mod containment;
 pub mod link_watch;
 pub mod companion_protocol;
 pub mod safety;
-// The RC receiver's safety policy (Kconfig `RC_INPUT`).
+// RC receiver policy. Present when Kconfig `RC_INPUT` is on.
 #[cfg(feature = "rc-input")]
 pub mod rc_link;
 pub mod sensor_bus;
 pub mod payload;
-// The flight recorder and the e-stop latch moved to `azos_actuation`
-//: they are cross-cutting. Re-exported at their old paths, so
-// `crate::logger` / `azos_behavior::logger` keep resolving.
+// Flight recorder and e-stop latch live in `azos_actuation` (they cut
+// across robot types). Re-exported so `crate::logger` and
+// `azos_behavior::logger` still resolve.
 pub use azos_actuation::{estop, logger};
 
-// Re-export public API
 pub use types::*;
 
 pub use switches::{layer_mask, layer_set_enabled};
@@ -55,7 +53,6 @@ pub use companion_protocol::{
     PAYLOAD_TYPE_SPRAY, PAYLOAD_TYPE_GRIPPER, PAYLOAD_TYPE_CAM_TRIGGER,
     PAYLOAD_OFF, PAYLOAD_ON, GRIPPER_OPEN, GRIPPER_CLOSED,
     SENSOR_FRAME_SIZE, STATUS_FRAME_SIZE, FRAME_OVERHEAD,
-    // Config keys + values
     CFG_KEY_LED, CFG_KEY_POWER, CFG_KEY_CAMERA, CFG_KEY_WIFI,
     CFG_KEY_LIDAR_HZ, CFG_KEY_BUZZER, CFG_KEY_SIREN,
     CFG_KEY_SPOTLIGHT, CFG_KEY_LASER,

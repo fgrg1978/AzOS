@@ -206,6 +206,9 @@ pub(crate) mod wake_ipi;
 // The futex requeue wakes one waiter, not the herd.
 #[cfg(feature = "ktest")]
 pub(crate) mod futex_requeue;
+// In-kernel microbenchmarks (Kconfig KTEST_BENCH).
+#[cfg(feature = "ktest-bench")]
+pub(crate) mod kbench;
 // An RT LOCK_PI waiter boosts
 // the fair owner of the word through the futex table; UNLOCK_PI restores it.
 #[cfg(feature = "ktest")]

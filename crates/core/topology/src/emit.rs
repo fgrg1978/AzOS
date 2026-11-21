@@ -168,7 +168,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if t.mem_huge_mib != 0 { writeln!(out, "mem_huge_mib = {}", t.mem_huge_mib)?; }
         if t.sqpoll_idle_ms != 0 { writeln!(out, "sqpoll_idle_ms = {}", t.sqpoll_idle_ms)?; }
         if t.instances != 0 { writeln!(out, "instances = {}", t.instances)?; }
-        if t.start { writeln!(out, "start = true")?; }
+        if t.lazy { writeln!(out, "start = \"lazy\"")?; } else if t.start { writeln!(out, "start = true")?; }
         if t.restart != RestartPolicy::OnFailure { writeln!(out, "restart = \"{}\"", t.restart.as_str())?; }
         if !t.abi.is_native() { writeln!(out, "abi = \"{}\"", t.abi.name())?; }
         if t.timer_slack { writeln!(out, "timer_slack = true")?; }
@@ -473,7 +473,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if x.mem_huge_mib != y.mem_huge_mib { return Some("task mem_huge_mib"); }
         if x.sqpoll_idle_ms != y.sqpoll_idle_ms { return Some("task sqpoll_idle_ms"); }
         if x.instances != y.instances { return Some("task instances"); }
-        if x.start != y.start { return Some("task start"); }
+        if x.start != y.start || x.lazy != y.lazy { return Some("task start"); }
         if x.restart != y.restart { return Some("task restart"); }
         if x.abi != y.abi { return Some("task abi"); }
         if x.timer_slack != y.timer_slack { return Some("task timer_slack"); }

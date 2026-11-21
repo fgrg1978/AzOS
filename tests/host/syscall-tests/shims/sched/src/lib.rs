@@ -556,6 +556,19 @@ pub fn current_task_parent_tid() -> u32 { 5 }
 /// the handler is not the path under test by accident.
 pub fn task_priority(_tid: u32) -> Option<u32> { Some(16) }
 
+/// Mirrors `azos_sched::TaskRow`.
+#[derive(Clone, Copy)]
+pub struct TaskRow {
+    pub tid: u32,
+    pub parent: u32,
+    pub priority: u32,
+    pub state: u8,
+    pub name: [u8; 16],
+}
+
+/// No task table here: a handler that asks for a row gets none.
+pub fn task_row(_tid: u32) -> Option<TaskRow> { None }
+
 /// Which Domain each task is in, as `(tid, key)`: the tasks a test put in a
 /// Domain with [`shim_bind_domain`], and no others.
 static TASK_DOMAINS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());

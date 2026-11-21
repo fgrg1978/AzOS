@@ -794,7 +794,7 @@ major.
 | e-stop frame | 1.0 | `azos_actuation::estop_ingress` |
 | package container, index, index body | 1.0, 1.0, 1.0 | `azos_pkg` |
 | OTA header, delta | 1.0, 1.0 | `azos_ota` |
-| `CAPS.TOML` | 1.0 (`format`, `format_minor`) | `azos_topology::parser` |
+| `CAPS.TOML` | 1.1 (`format`, `format_minor`) | `azos_topology::parser` |
 | `CONFIG.SIG` sidecar | 1.0 | `azos_topology::verify` |
 | extension contract | `API_LEVEL` 1, `API_MINOR` 0 | `azos_ext_api` |
 | lx host ABI | 1.0 | `lxsrv`, `crates/drivers/lx/HOST_ABI` |
