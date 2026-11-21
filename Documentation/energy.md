@@ -318,7 +318,7 @@ With Kconfig `SYSTEM_SUSPEND` (depends on `ENERGY`; unavailable on the robot, in
 ```text
 gates      enabled; the platform can sleep and come back; no system power
            assertion live; no row to freeze holds a live effect; one CPU
-           online; a wake source exists
+           online; the caller holds a wake source
 record     Rule::Suspend, Admit, state ENTER
 freeze     user tasks stop at their next return to user mode
 quiesce    devices go down (suspend to idle: the volumes are synced only)
@@ -341,7 +341,7 @@ A step that fails undoes the steps before it, newest first, and the suspend is r
 | `NoResumeEntry` | 3 | the kernel has no entry point for the firmware to resume at |
 | `NoAcpiS3` | 4 | x86_64: S3 needs the DSDT's `\_S3` object, which only an AML interpreter reads |
 | `CpusOnline` | 5 | a CPU other than the caller's is online (with `CPU_HOTPLUG`, take them off first) |
-| `NoWakeSource` | 6 | no wake source: the caller holds no interrupt capability and the topology names none |
+| `NoWakeSource` | 6 | the caller holds no interrupt capability: nothing could end the sleep |
 | `FreezeFailed` | 7 | the user tasks could not be frozen |
 | `DeviceBusy` | 8 | a device refused to go down (a live wakelock, or a failing callback) |
 | `SaveFailed` | 9 | the CPU or interrupt state could not be saved |
@@ -358,7 +358,9 @@ The record states are `ENTER` (1), `RESUME` (2, the milliseconds slept above the
 
 Kconfig `SUSPEND_FREEZER` (`azos_sched::scheduler::freezer`, the rule in `crates/core/sched/src/freeze_rule.rs`). While a freeze is on, a user task whose topology row is not thawed stops at its next return to user mode, after a syscall or an interrupt taken from user mode (a safe point: no kernel lock held), and waits there until its row thaws. Kernel tasks never return to user mode and are never stopped. Off, every freeze point is one load of a constant.
 
-A task woken while frozen runs when its wake is a wake source of the signed topology: its own timer for the task of a `wakes` timer activity, an event on a port or ring for the holder of a `thaws` grant. That source's wake set thaws (its root's signed `wake_closure`, the holder added) and the suspend sequence records a partial wake. A task called over fast IPC by a task of a thawed row thaws its own row (the set widens, recorded the same way). Anything else parks; the holder of a timer source parks on its period, so its timer still wakes the machine. The `Power` op `wake_all` (`WRITE`) asks for a full wake: every row thaws and `suspend` answers.
+A task woken while frozen runs when its wake is a wake source of the signed topology: its own timer for the task of a `wakes` timer activity, an event on a port or ring for the holder of a `thaws` grant. That source's wake set thaws (its root's signed `wake_closure`, the holder added) and the suspend sequence records a partial wake. A task called over fast IPC by a task of a thawed row thaws its own row (the set widens, recorded the same way). Anything else parks; the holder of a timer source parks on its period, so its timer still wakes the machine.
+
+Two things end the sleep in full (every row thaws and `suspend` answers): an interrupt on a line the caller of `suspend` binds (its interrupt capabilities are the wake sources the `NoWakeSource` gate counts), and the `Power` op `wake_all` (`WRITE`), which a woken row calls when the user wants the whole machine. The topology's sources only thaw their sets.
 
 ### Suspend to idle
 
@@ -366,7 +368,14 @@ Kconfig `SUSPEND_TO_IDLE` (depends on `SUSPEND_FREEZER`; on for the desktop, IoT
 
 Without `SUSPEND_TO_IDLE` the sleep is the firmware call (PSCI `SYSTEM_SUSPEND`, SBI `SUSP`), refused today: riscv64 and aarch64 have no resume entry (`RESUME_ENTRY` is `None` in both `firmware.rs`) and x86_64 cannot read `\_S3`. The boot prints `[ENERGY] system suspend: available` or `not available (reason)`.
 
-Not covered yet: kernel devices do not go down in suspend to idle (a per-record resume on first use needs a hook in each driver's submit path); effect leases have no runtime table in the kernel, so `EffectLive` counts the effect gate's held effects only; a device wakelock of a ring-3 driver is not seen by the kernel, so it does not hold a redark; a call over a slow endpoint (a port wake) does not widen.
+Not covered yet:
+
+- kernel devices do not go down in suspend to idle (a per-record resume on first use needs a hook in each driver's submit path);
+- effect leases have no runtime table in the kernel, so `EffectLive` counts the effect gate's held effects only (Kconfig `EFFECT_SPECULATION`);
+- a device wakelock of a ring-3 driver is not seen by the kernel, so it does not hold a redark;
+- a widen reaches a server woken from its receive by a fast-IPC call; a call over a slow endpoint (a port wake), a call to a server already parked at its freeze point, and a kernel call into a ring-3 driver (no row) do not widen;
+- any timer wake of a timer source's holder thaws its set, so `period_ms` does not bound how often the machine wakes;
+- the volumes are synced after the freeze, so a ring-3 driver the sync needs must be in no frozen row.
 
 **System power assertions** (`azos_energy::assertion`, the `powerassert` endpoint, `azos_devif::power_assert::PowerAssert`): the machine-wide form of a device wakelock. `hold(reason, ttl_ms)` (`WRITE`) keeps the machine out of system suspend, and a woken set up (no redark while one is live); the owner is the calling task, the reason the holder's code (recorded, never interpreted), the timeout at most `POWER_ASSERTION_TTL_MAX_MS`, and each task holds at most `POWER_ASSERTIONS_PER_TASK` (16 in all). `release(id)` (`WRITE`) gives it back, its owner only; `stats(sel)` (`READ`) reads the counters. A refusal and a lapse (released by the kernel at the timeout, the holder silent) are `power-assertion` decision records. A separate endpoint from `power`, whose `WRITE` is the shutdown. User: `PKGD.ELF` holds one around every request it serves (reason `REASON_PACKAGE`).
 

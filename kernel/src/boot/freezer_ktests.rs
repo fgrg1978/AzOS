@@ -9,8 +9,12 @@
 //! queued as an event for the suspend sequence) and it keeps running; the
 //! other row stays parked until the freeze ends.
 //!
-//! Canary `freezer-no-park-canary`: the freeze point parks nothing, the
-//! second row runs on, and the test fails.
+//! An interrupt on a line of the suspend's caller is a full wake; one on
+//! another task's line is not.
+//!
+//! Canaries: `freezer-no-park-canary` (the freeze point parks nothing, the
+//! second row runs on) and `freezer-irq-ignored-canary` (the caller's
+//! interrupt does not end the sleep) fail the test.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -21,6 +25,8 @@ use azos_sched::scheduler::freezer::{self, Event};
 const TICK_ROW: u16 = azos_limits::MAX_TASKS as u16 - 1;
 const OTHER_ROW: u16 = azos_limits::MAX_TASKS as u16;
 const PERIOD_MS: u64 = 20;
+/// A TID no task has: the test names the caller, nothing is delivered to it.
+const CALLER: u32 = u32::MAX - 1;
 
 static TICKS: AtomicU32 = AtomicU32::new(0);
 static OTHERS: AtomicU32 = AtomicU32::new(0);
@@ -76,6 +82,12 @@ fn scenario() -> Result<(), &'static str> {
     let (t1, o1) = counts();
     let partial = freezer::take_event();
     let parked = freezer::parked();
+    freezer::set_full_waker(CALLER);
+    freezer::irq_delivered(CALLER + 1);
+    let stray_full = freezer::full_requested();
+    freezer::irq_delivered(CALLER);
+    let caller_full = freezer::full_requested();
+    freezer::set_full_waker(0);
     freezer::thaw_all();
 
     if t1 <= t0 {
@@ -89,6 +101,12 @@ fn scenario() -> Result<(), &'static str> {
     }
     if parked == 0 {
         return Err("nothing was parked");
+    }
+    if stray_full {
+        return Err("an interrupt on another task's line ended the sleep");
+    }
+    if !caller_full {
+        return Err("an interrupt on the caller's line did not end the sleep");
     }
     crate::ktest::wait("the other row did not run after the thaw", || counts().1 > o1)?;
     crate::kprintln!("[KTEST] freezer: timer row ran {} time(s) frozen, the other row parked at {}", t1 - t0, o1);

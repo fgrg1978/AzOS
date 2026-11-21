@@ -20,7 +20,7 @@ use azos_sync::SpinLock;
 use crate::freeze_rule::{self, Cause, RowMask, Source, Verdict, EMPTY, ROW_WORDS};
 use crate::task::{TaskState, WaitReason};
 
-use super::{proc_slot, task_ref, MAX_TASKS};
+use super::{proc_slot, MAX_TASKS};
 
 /// Wake sources one topology may name (Kconfig `SUSPEND_WAKE_SOURCES`).
 pub const SOURCES_MAX: usize = azos_limits::SUSPEND_WAKE_SOURCES;
@@ -33,6 +33,9 @@ static CAUSE: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
 static WOKE: AtomicBool = AtomicBool::new(false);
 /// A full wake was asked for ([`request_full`]).
 static FULL: AtomicBool = AtomicBool::new(false);
+/// The task an interrupt on one of its own lines fully wakes: the caller of
+/// the suspend.
+static WAKER: AtomicU32 = AtomicU32::new(0);
 
 struct Sources {
     list: [Source; SOURCES_MAX],
@@ -133,6 +136,21 @@ pub fn request_full() -> bool {
     true
 }
 
+/// The task whose interrupts end the sleep: the suspend's caller, whose
+/// interrupt capabilities are its wake sources.
+pub fn set_full_waker(tid: u32) {
+    WAKER.store(tid, Ordering::Release);
+}
+
+/// An interrupt was queued on a port of task `owner` while a freeze is on:
+/// one on a line the suspend's caller binds is a full wake.
+#[cold]
+pub fn irq_delivered(owner: u32) {
+    if owner != 0 && owner == WAKER.load(Ordering::Acquire) && !cfg!(feature = "freezer-irq-ignored-canary") {
+        request_full();
+    }
+}
+
 /// A full wake was asked for since [`freeze`].
 pub fn full_requested() -> bool {
     FULL.load(Ordering::Acquire)
@@ -149,8 +167,7 @@ pub fn would_freeze(idx: usize) -> bool {
     pending()
         && idx < MAX_TASKS
         && super::tid_for_idx(idx).is_some()
-        // SAFETY: a live slot.
-        && unsafe { task_ref(idx) }.task_satp != 0
+        && super::TASKS[idx].task_satp != 0
         && !freeze_rule::has(&thawed(), row_of(idx))
 }
 
@@ -202,8 +219,7 @@ fn thaw(set: &RowMask) {
 
 /// The row of the task in slot `idx`: its process leader's.
 fn row_of(idx: usize) -> u16 {
-    // SAFETY: a valid slot index; the row is written before the task runs.
-    unsafe { task_ref(proc_slot(idx)) }.mem.row
+    super::TASKS[proc_slot(idx)].mem.row
 }
 
 fn wake_parked(runs: impl Fn(u16) -> bool) {
@@ -302,8 +318,7 @@ pub fn set_busy() -> bool {
     let m = thawed();
     (0..MAX_TASKS).any(|idx| {
         super::tid_for_idx(idx).is_some() && {
-            // SAFETY: a live slot.
-            let t = unsafe { task_ref(idx) };
+            let t = &super::TASKS[idx];
             t.task_satp != 0 && freeze_rule::has(&m, row_of(idx)) && t.state() != TaskState::Blocked
         }
     })

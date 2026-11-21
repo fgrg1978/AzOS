@@ -332,10 +332,13 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
                 false
             })
         });
-        // The topology is installed by now; its sources are read afresh for
-        // each suspend.
+        // The topology's sources thaw their sets; only an interrupt on a
+        // line the caller holds ends the sleep, so only those count. The
+        // topology is installed by now; its sources are read afresh for each
+        // suspend.
         install_wake_sources();
-        n + azos_sched::scheduler::freezer::sources()
+        azos_sched::scheduler::freezer::set_full_waker(caller);
+        n
     }
 
     fn live_effects(&self) -> u32 {
