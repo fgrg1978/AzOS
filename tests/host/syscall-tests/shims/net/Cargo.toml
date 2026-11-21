@@ -45,3 +45,5 @@ arp-emit-unsolicited-canary = []
 ipv6-echo-short-buffer-canary = []
 # Pulled in by #[path] from crates/net/stack/src/ntp.rs.
 ntp-fixed-timeout-canary = []
+# Pulled in by #[path] from crates/net/stack/src/nat.rs.
+nat-local-port-canary = []
