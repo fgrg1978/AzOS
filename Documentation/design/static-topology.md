@@ -446,12 +446,12 @@ and a flag at its default value (`false`) means nothing.
 | `ttl` | grant | integer | type; not 0 |
 | `raise_effect` | grant | `safe`, `reversible`, `irreversible` | the word |
 | `dtb_sha256` | top level, binding file | 64 hex digits | the digits |
-| `thaws` | grant | a task row name | type and length; `device` grants on `irq.<N>` only |
+| `thaws` | grant | a task row name | type and length; only on a `device` grant of `irq.<N>` or `msi.<k>`, or the `memobj` grant of `input.events` |
 | `wakes` | `[activity.NAME]` | boolean | type; `trigger = "timer"` only |
 
 `thaws` and `wakes` name the wake sources of a partial wake from system
-suspend. `thaws = "ROW"` on an interrupt grant names the row that interrupt
-thaws; `wakes = true` on a timer activity makes its period a wake source for
+suspend. `thaws = "ROW"` on an interrupt grant, or on the grant of the kernel
+input drivers' stream, names the row that source thaws; `wakes = true` on a timer activity makes its period a wake source for
 its task. The reason codes and record states that go with them are listed in
 [energy.md](../energy.md#system-suspend).
 
