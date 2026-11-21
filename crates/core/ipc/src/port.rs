@@ -538,6 +538,17 @@ impl Held<'_> {
         self.slot.owner.store(if p.active { p.owner_task } else { usize::MAX }, Ordering::Relaxed);
         self.slot.hints.store(hints, Ordering::Release);
     }
+
+    /// [`Self::publish`] for a hint that was just set, called before the
+    /// machine-wide count a scan reads first is raised ([`CAP_BOUND`],
+    /// [`DOMAIN_BOUND`], [`BELL_FILTER`]): the barrier makes the hint visible
+    /// to every scan that sees the count, so a scan that skips a slot on its
+    /// hint cannot miss a source bound before the count.
+    #[inline]
+    fn publish_raised(&self) {
+        self.publish();
+        core::sync::atomic::fence(Ordering::Release);
+    }
 }
 
 /// Buckets of [`BELL_FILTER`].
@@ -558,11 +569,12 @@ fn bell_bucket(obj: u32) -> usize {
 /// Account a doorbell source of `kind` added (`up`) or freed in `port`.
 /// The port's lock held. Canary `port-bell-leak-canary` (host): a free leaves its
 /// count behind.
-fn count_bell_locked(port: &mut Port, kind: PortSourceKind, up: bool) {
+fn count_bell_locked(port: &mut Held, kind: PortSourceKind, up: bool) {
     let PortSourceKind::Doorbell { obj, .. } = kind else { return };
     let f = &BELL_FILTER[bell_bucket(obj)];
     if up {
         port.bells += 1;
+        port.publish_raised();
         f.fetch_add(1, Ordering::SeqCst);
         // An aarch64 LL/SC add has no trailing barrier: without the fence the
         // consumer's later relaxed sleep announcement can become visible before
@@ -952,6 +964,7 @@ fn insert_source_locked(port: &mut Held, kind: PortSourceKind, user_key: u64, ha
     let s = port.sources.iter().position(|src| src.kind == PortSourceKind::None)?;
     port.sources[s] = PortSource { kind, user_key, pending: false, handle, binder, gone: 0 };
     port.source_count += 1;
+    port.publish_raised();
     if binder != 0 {
         CAP_BOUND.fetch_add(1, Ordering::Relaxed);
     }
@@ -963,7 +976,6 @@ fn insert_source_locked(port: &mut Held, kind: PortSourceKind, user_key: u64, ha
         // and then reads this count, as `count_bell_locked` orders a bell.
         core::sync::atomic::fence(Ordering::SeqCst);
     }
-    port.publish();
     Some(s)
 }
 
@@ -1059,7 +1071,7 @@ pub fn port_bind_object_as(
 pub fn port_cap_event(e: crate::cap_store::CapEvent) {
     use crate::cap_store::CapEvent;
     // The host canary: nothing follows or dies with the capability.
-    if cfg!(feature = "port-revoke-canary") || CAP_BOUND.load(Ordering::Relaxed) == 0 {
+    if cfg!(feature = "port-revoke-canary") || CAP_BOUND.load(Ordering::Acquire) == 0 {
         return;
     }
     // The object a capability of `kind` names: an endpoint is the object of
@@ -1360,7 +1372,7 @@ pub fn port_bind_domain(
 /// nothing sleeps). Canary `port-no-vanish`: nothing is marked.
 pub fn port_domain_gone(domain: u32, code: i32) {
     if !azos_limits::DOMAIN_DEATH_NOTICE
-        || DOMAIN_BOUND.load(Ordering::Relaxed) == 0
+        || DOMAIN_BOUND.load(Ordering::Acquire) == 0
         || CANARY_NO_VANISH.load(Ordering::Relaxed)
     {
         return;
