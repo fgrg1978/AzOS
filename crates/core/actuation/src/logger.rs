@@ -1,71 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! E06 — Mission logging / replay / analytics.
+//! Flight recorder: fixed 32-byte safety records, one queue per CPU, flushed
+//! to FAT32 in push order. Telemetry is loss-tolerant and goes to `azos_records`.
 //!
-//! Compact safety records in RAM, one queue per CPU, flushed to FAT32 in the
-//! order they were pushed for post-mortem analysis: the e-stop latch, the
-//! release floors, an effect's write-ahead record, the other safety
-//! violations. All records are fixed-size
-//! (32 bytes on-wire) so that replay readers don't have to parse variable-length
-//! records.
-//!
-//! The telemetry events (a motor command, a mode change, a skill, a waypoint,
-//! an error, a sensor snapshot) are not in these queues: they are loss-tolerant
-//! and go to their own ring of the record region (`azos_records`), which
-//! `logd` writes to its files.
-//!
-//! File layout on disk:
-//!   /LOG/LOGNNNNN.BIN          N = monotonic session serial (5 digits)
-//!   Header 16B:  b"RBL1" | version u16 LE | state records u8 | reserved u8
-//!                | session serial u32 LE | open_ts low word u32 LE
-//!   Records 32B each: see LogRecord below.
-//!
-//! File rotation: when the current file exceeds LOG_FILE_ROTATE_BYTES, it is
-//! fsynced + closed and a new file is opened with the next serial number.
-//! The header is written together with the state records it counts (the
-//! e-stop latch, the release nonce floor, the release-key pin, as of the
-//! open), so a boot reads the newest file and not the history behind it. The
-//! serial in the header lets a boot find the newest file once the names have
-//! wrapped at LOG_SERIAL_WRAP.
-//!
-//! Analytics counters (in RAM, reset at init):
-//!   - total_distance_mm      (from odometry events)
-//!   - mission_duration_ticks (CLINT ticks since logger_init)
-//!   - battery_mah_used       (INA219 integration, caller feeds microamp-hours)
-//!   - safety_violations      (incremented per SafetyViolation event)
-//!   - events_dropped         (records a full queue refused)
-//!   - flush_errors           (storage errors during flush)
+//! `/LOG/LOGNNNNN.BIN` (session serial, 5 digits). Header 16 B: `b"RBL1" |
+//! version u16 LE | state records u8 | reserved u8 | serial u32 LE | open_ts
+//! low u32 LE`. Records are 32 B ([`LogRecord`]). Past `LOG_FILE_ROTATE_BYTES`
+//! the file is fsynced and the next serial opened. The header is written with
+//! the state records it counts (e-stop latch, release-nonce floor, release-key
+//! pin), so a boot reads the newest file. The serial finds it after `LOG_SERIAL_WRAP`.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use azos_common::hook::{AtomicFn, Install};
 use azos_sync::waitqueue::WaitQueue;
 use azos_sync::SpinLock;
 
-// ---------------------------------------------------------------------------
-// Storage seam — the flight recorder's only contact with a filesystem.
-// ---------------------------------------------------------------------------
-//
-// `crates/domains/robot/behavior` is core (the actuation authority) and `crates/fs` is
-// scaffolding (FAT32 is the only filesystem this OS has, but nothing in it
-// can move or stop a motor). This module used to call `fat32_mount_volume`/
-// `mkdir`/`open`/`write`/`fsync`/`close`/`file_stat` directly, which put a
-// hard dependency edge from core onto scaffolding (`tools/lint/tcb_check.sh`).
-//
-// That turned out to be seven calls, not "the full FAT32 API": the recorder
-// never reads, seeks, lists a directory, or looks a path back up —
-// `fat32_read`, `fat32_seek`, `fat32_opendir`, `fat32_unlink_*` and
-// `fat32_ls_root` have no caller here. One of the seven did nothing at all —
-// `fat32_file_stat`'s `(pos, size)` was bound and immediately discarded,
-// because `bytes_written` was already tracked from `fat32_write`'s own
-// return value — so it is dropped rather than carried into the seam below.
-// What is left is: open a destination for a session serial, append bytes to
-// it, fsync it, close it. That is the `LogStorage` trait — the smallest
-// interface that serves "somewhere durable to put records" and "start a new
-// file when the old one wraps", not a mirror of FAT32's own API.
-//
-// The kernel supplies the implementation over `azos_fs` at boot, the
-// same shape `crates/net/tftp`'s `UdpTransport` uses to take its UDP operations
-// from `crates/net/stack` through the kernel rather than depending on it.
+// The recorder's only contact with a filesystem: open, append, fsync, close.
+// The kernel supplies it over `azos_fs` at boot. This crate does not name FAT32.
 
 /// Opaque handle to one open log destination. Assigned and interpreted only
 /// by the [`LogStorage`] implementation that issued it — the recorder never
@@ -74,14 +25,9 @@ use azos_sync::SpinLock;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LogHandle(pub u32);
 
-/// Failure modes a [`LogStorage`] implementation can report.
-///
-/// Deliberately not `azos_fs::FsError` re-exported under a new name —
-/// that would still couple this crate to `fs`'s enum shape, just without the
-/// `Cargo.toml` edge to show it. The recorder only ever branches on
-/// success/failure (`logger_flush`'s retry loop, `log_safety_violation_durable`'s
-/// best-effort return), so two variants are enough: there is nowhere to
-/// write, or the medium accepted the call but did not complete it.
+/// Failure a [`LogStorage`] implementation can report. Not `fs`'s error type:
+/// the recorder only branches on nowhere-to-write, an incomplete call, or a
+/// real-time caller that must not block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogStorageError {
     /// No storage is registered, the medium is not mounted, or it refused
@@ -96,62 +42,31 @@ pub enum LogStorageError {
     Deferred,
 }
 
-/// The durable-storage seam the flight recorder writes through.
-///
-/// Four operations, matched one-for-one to what this module actually does:
-/// open a destination for a session serial (creating whatever directory
-/// structure it needs), append bytes to it, fsync it, close it. No read, no
-/// seek, no directory listing, no path lookup — a seam that mirrored the
-/// whole filesystem interface would have moved the dependency, not broken
-/// it.
+/// The durable-storage seam: open a session, append, fsync, close. No read,
+/// seek, directory listing, or path lookup.
 pub trait LogStorage: Sync {
-    /// Open (creating/truncating as needed) the destination for session
-    /// `serial`. The implementation owns the mapping from serial to a real
-    /// path/volume; [`make_log_path`] is exposed so it does not have to
-    /// invent a naming scheme that could drift from this module's own
-    /// on-disk format.
-    ///
-    /// TRUNCATE is still correct to request here (`open_flags::TRUNCATE` in
-    /// the kernel's implementation) — this module never calls `open` twice
-    /// on the same `serial` within one boot lineage except at the
-    /// `LOG_SERIAL_WRAP` reuse point, which the wrap notice
-    /// (`SAFETY_LOG_WRAPPED`) exists to make an event rather than a silent
-    /// loss. See [`logger_seed_next_serial`] for why every OTHER `open` now
-    /// lands on a serial that has never been written this lineage, making
-    /// the truncate a no-op in practice rather than the every-boot data-loss
-    /// it used to be.
+    /// Open (creating or truncating) the destination for session `serial`.
+    /// [`make_log_path`] is the naming scheme. TRUNCATE is correct: a serial
+    /// is opened once per lineage except at `LOG_SERIAL_WRAP`, which
+    /// [`SAFETY_LOG_WRAPPED`] records. See [`logger_seed_next_serial`].
     fn open(&self, serial: u32) -> Result<LogHandle, LogStorageError>;
 
-    /// Append `buf` to `handle`. Must return the number of bytes actually
-    /// written — same contract `fat32_write` had: a short write is valid,
-    /// and `logger_flush` retries the remainder rather than treating it as
-    /// torn.
+    /// Append `buf`. A short write is valid; `logger_flush` retries the rest.
     fn write(&self, handle: LogHandle, buf: &[u8]) -> Result<usize, LogStorageError>;
 
     /// Force `handle`'s data durably to the medium.
     fn fsync(&self, handle: LogHandle) -> Result<(), LogStorageError>;
 
-    /// Close `handle`. This module never inspects the result — closing stays
-    /// part of the seam because what happens on failure is the
-    /// implementation's decision, not something to paper over silently here.
+    /// Close `handle`. This module does not inspect the result.
     fn close(&self, handle: LogHandle) -> Result<(), LogStorageError>;
 }
 
-/// The registered storage implementation. `None` until [`logger_set_storage`]
-/// runs (normally once, at boot, before `logger_init`); every public entry
-/// point below treats "no storage registered" the same as a failed mount —
-/// `LogStorageError::Unavailable`.
-///
-/// A `SpinLock`, not a `Mutex`: this only ever guards a pointer copy.
-/// Unlike `LOG_FILE`, nothing is held across real I/O here.
-///
-/// Lock order, relevant since K-C29: `logger_flush` takes and releases this
-/// BEFORE taking `LOG_FILE` (they never overlap there); `logger_shutdown`
-/// takes this WHILE `LOG_FILE` is held, but only ever for the instant of a
-/// pointer copy inside `current_storage()`, never across the `fsync`/`close`
-/// calls that follow. So `LOG_STORAGE` is never held while a caller tries to
-/// acquire `LOG_FILE` — the one direction that would matter for a deadlock —
-/// on either path. `RING` is unaffected: nothing here ever touches it.
+/// The registered storage implementation. `None` until [`logger_set_storage`].
+/// No storage is [`LogStorageError::Unavailable`]. A `SpinLock`: it guards a
+/// pointer copy, never I/O. `logger_flush` takes this and releases it before
+/// `LOG_FILE`; `logger_shutdown` copies the pointer while `LOG_FILE` is held
+/// and drops this before `fsync`/`close`. This lock is never held across an
+/// attempt to take `LOG_FILE`.
 static LOG_STORAGE: SpinLock<Option<&'static dyn LogStorage>> = SpinLock::new(None);
 
 /// Register the storage implementation the recorder writes through. The
@@ -164,10 +79,6 @@ pub fn logger_set_storage(storage: &'static dyn LogStorage) {
 fn current_storage() -> Result<&'static dyn LogStorage, LogStorageError> {
     LOG_STORAGE.lock().ok_or(LogStorageError::Unavailable)
 }
-
-// ---------------------------------------------------------------------------
-// Event kinds — one u8 per record.
-// ---------------------------------------------------------------------------
 
 /// Periodic sensor snapshot (~1 Hz).
 pub const LOG_EVT_SENSOR_SNAPSHOT: u8 = 0x01;
@@ -195,46 +106,22 @@ pub const LOG_FLAG_EFFECT: u8 = 0x01;
 /// latch from.
 pub const LOG_FLAG_HISTORY: u8 = 0x02;
 
-// ── Safety-event codes for `log_safety_violation` ────────────────────────────
-//
-// The product thesis says no motor moves outside a safety envelope, without an
-// explicit capability, and **without a record**. These are that record's
-// vocabulary. They are deliberately few: the recorder is wired for safety
-// events only, not for general logging, so a code here has to earn its place by
-// naming something a person would be asked about after an incident.
-//
-// `violation_code` says WHAT happened; `action_code` says which of several
-// sources or outcomes; `detail` carries the numbers.
+// `violation_code` is what happened, `action_code` which source, `detail` the numbers.
 
 /// The motor envelope refused a command. `action_code` 0 = clamping began,
-/// 1 = the command came back inside bounds. `detail` packs the left-wheel pair
-/// as `(asked as u16) << 16 | (applied as u16)`, which is what an investigator
-/// asks first: what was requested, and what actually reached the wheels.
+/// 1 = back inside bounds. `detail` is `(asked as u16) << 16 | (applied as u16)`.
 pub const SAFETY_ENVELOPE_REFUSED: u8 = 0x01;
 
-/// Emergency stop. `action_code` names the source, because they do not mean
-/// the same thing to whoever reads the log afterwards: 0 = companion over TCP,
-/// 1 = companion over UART, 2 = the physical GPIO kill switch, 3 = cleared by an
-/// operator MODE command, 4 = a refused MODE clear, the refusal ordinal in
-/// `detail` (and, in records written before 6 existed, a ring-3 stop), 5 =
-/// restored at boot from the previous session's record
-/// ([`ESTOP_ACTION_RESTORED`]), 6 = a ring-3 program through `motor.estop`,
-/// `detail` the latching tid with the top bit set when it re-latched within
-/// 10 s of an operator clear (`safety::ring3_estop_record`).
-/// (7 is not a source: it is the boot self-check's synthetic record, which
-/// carries `detail = 0xE5700000` so it cannot be mistaken for a real stop.)
-/// 8 = a geofence breach (`safety::ESTOP_ACTION_GEOFENCE`), `detail` the
-/// overshoot in metres. 9 = `sys-wdt`'s stack-canary check
-/// (`safety::ESTOP_ACTION_STACK_OVERFLOW`), `detail` the count of
-/// overwritten canaries. 10 = `sys-wdt`'s timer-liveness check
-/// (`safety::ESTOP_ACTION_TIMER_FROZEN`), `detail` the stall count.
-/// 11 = the config authority this device had is gone at boot
-/// (`safety::ESTOP_ACTION_CONFIG_AUTHORITY`), `detail` the
-/// `azos_config::AuthorityLoss` code.
-/// 15 = the hung-task or stuck-CPU detector's safe stop (`safety::ESTOP_ACTION_HANG`),
-/// `detail` the task's tid or the CPU's id with the top bit set.
-/// 16 = the UART e-stop line did not answer at boot (`safety::ESTOP_ACTION_LINE_DEAD`),
-/// `detail` 0.
+/// Emergency stop. `action_code` is the source: 0 companion TCP, 1 UART,
+/// 2 GPIO kill switch, 3 operator MODE clear, 4 refused MODE clear (`detail`
+/// the refusal ordinal; also a ring-3 stop in records from before code 6),
+/// 5 restored at boot ([`ESTOP_ACTION_RESTORED`]), 6 ring-3 `motor.estop`
+/// (`detail` the tid, top bit set within 10 s of a clear), 7 boot self-check
+/// (`detail = 0xE5700000`, not a real stop), 8 geofence (`detail` metres),
+/// 9 `sys-wdt` stack-canary (`detail` overwritten canaries), 10 timer liveness
+/// (`detail` stall count), 11 config authority gone (`detail` `AuthorityLoss`),
+/// 15 hung task or stuck CPU (`detail` tid or CPU id, top bit set),
+/// 16 UART e-stop line dead (`detail` 0).
 pub const SAFETY_ESTOP: u8 = 0x02;
 
 /// Degraded mode entered, changed or left. `action_code` is the level that is
@@ -247,286 +134,102 @@ pub const SAFETY_DEGRADE: u8 = 0x03;
 /// pin, channel, id — with the top bit set when the refused access was a write.
 pub const SAFETY_CAP_DENIED: u8 = 0x04;
 
-/// The log serial wrapped and an older file was overwritten.
-///
-/// `make_log_path` takes `serial % 100_000` and opens with TRUNCATE, so the
-/// hundred-thousand-and-first file overwrites the first. **Circular is the
-/// right behaviour for a flight recorder** — keeping the most recent history is
-/// the point, and refusing to record would silence the machine exactly when it
-/// has been running longest. What was wrong is that it happened in silence.
-/// Now the wrap is itself an event: history was discarded, here is when.
-/// `detail` carries the serial that was reused.
+/// The log serial wrapped and an older file was overwritten. `serial % 100_000`
+/// with TRUNCATE reuses the first file; circular is right for a flight recorder,
+/// and the wrap is itself an event. `detail` is the serial reused.
 pub const SAFETY_LOG_WRAPPED: u8 = 0x05;
 
-/// The companion changed the graded degrade level.
-///
-/// `action_code` carries the new level (0 = FULL … 3 = CONTAINED); `detail`
-/// carries the level it replaced, so a reader can see the transition and not
-/// just the destination.
-///
-/// Every change is recorded, including the intermediate CAUTIOUS and SLOW
-/// levels. `SAFETY_DEGRADE` already records the
-/// one-bit degraded-mode view on both arm and clear; recording only CONTAINED here
-/// would have left the same gap the graded levels exist to close, namely why
-/// the robot was moving slowly rather than merely whether it had stopped.
-///
-/// A change to the SAME level is not recorded. The companion may resend a standing
-/// level at any cadence it likes — the level is sticky by design — and a
-/// recorder that logged every repeat would fill the medium with the fact that
-/// nothing happened.
+/// The companion changed the graded degrade level. `action_code` is the new
+/// level (0 = FULL … 3 = CONTAINED), `detail` the level it replaced. Every
+/// change is recorded, including CAUTIOUS and SLOW (`SAFETY_DEGRADE` is only
+/// the one-bit view). The same level again is not: the level is sticky.
 pub const SAFETY_SEMANTIC_LEVEL: u8 = 0x06;
 
-/// A `PKT_SEMANTIC_LEVEL` arrived with no payload byte and was treated as
-/// CONTAINED.
-///
-/// Separate from `SAFETY_SEMANTIC_LEVEL` on purpose. That code says the companion
-/// asked for a level; this one says the kernel could not tell what was asked
-/// and stopped the robot. They are different events with different causes — a
-/// truncated packet is a link fault or a hostile sender, not a decision — and
-/// collapsing them would make the fail-closed path invisible in the record at
-/// exactly the moment it mattered.
+/// A `PKT_SEMANTIC_LEVEL` with no payload byte, treated as CONTAINED. Separate
+/// from `SAFETY_SEMANTIC_LEVEL`: that code is a decision, this one is a truncated
+/// packet, and collapsing them hides the fail-closed path.
 pub const SAFETY_SEMANTIC_MALFORMED: u8 = 0x07;
 
-/// A companion packet arrived whose type this build does not act on.
-///
-/// `action_code` carries the packet type; `detail` the payload length.
-///
-/// The dispatch chains for both the network path and the UART bridge end
-/// without an `else`, so an unrecognised type was counted as received and
-/// dropped — no log line, and no counter separating "handled" from "ignored".
-/// A companion that put the robot into `CONTAINED` with `PKT_SEMANTIC_LEVEL`
-/// against a kernel built before the graded levels therefore got no error at all, and
-/// the robot kept running at `FULL` while the companion's own record said it was
-/// contained. Fail-open by omission, and every future packet type inherits it.
-///
-/// This is the cheapest half of the companion-link capability handshake and it stands
-/// alone: it does not make
-/// the two sides agree, but it turns a silence into a record. The full
-/// capability handshake is the other half.
-///
-/// Recorded for a type the kernel PARSES but does not act on as well —
-/// `PKT_WAYPOINT` and the three OTA types are decoded by `companion_protocol.rs`
-/// and dispatched nowhere — because from the sender's side those are exactly
-/// as ineffective as a type that does not exist.
+/// A companion packet this build does not act on, including types it parses
+/// and dispatches nowhere (`PKT_WAYPOINT`, the OTA types). `action_code` is
+/// the type, `detail` the payload length. An unrecognised type would otherwise
+/// be counted as received and dropped, so a companion that asked for a level
+/// this kernel does not implement gets silence and the robot stays at FULL.
 pub const SAFETY_UNKNOWN_PKT: u8 = 0x08;
 
-/// `estop_gpio_pin` names a pin the kernel cannot poll, so the physical kill
-/// switch is not armed. `detail` carries the configured value.
-///
-/// The poll is `if pin < 64 && gpio_read(pin) == 0`, which skips a malformed or
-/// out-of-range value in exactly the same silence as a deliberate absence. An
-/// operator who typed `estop_gpio_pin=GPIO5` got a robot with no kill switch
-/// and nothing to tell them. Recorded rather than only printed: a boot log
-/// scrolls past, the recorder does not.
+/// `estop_gpio_pin` names a pin the kernel cannot poll, so the kill switch is
+/// not armed. `detail` is the configured value. The poll skips an out-of-range
+/// pin in the same silence as no pin; the record outlives the boot log.
 pub const SAFETY_ESTOP_PIN_INVALID: u8 = 0x09;
 
-/// A **typed** capability dereference was refused: `Cap<T>` was stale, of the
-/// wrong kind, or lacked the permission asked for.
-///
-/// ## Why a second code and not `SAFETY_CAP_DENIED`
-///
-/// The two records cannot share a shape. `SAFETY_CAP_DENIED`'s `detail` is the
-/// object that was refused, with the write bit in bit 31 — both measured, both
-/// meaningful. A typed refusal has neither: the dereference FAILED, so no
-/// object was ever resolved, and `CapError` does not carry the permission that
-/// was asked for. Writing `detail = 0` on this path would be indistinguishable
-/// from a real record, because the untyped target (`handlers::denial_target`) is 0 for `Disk` —
-/// an untyped Disk denial on the read path IS `detail = 0`. So reuse would make an unmeasured value forge a measured
-/// one.
-///
-/// With its own code, `detail` is free to carry what this path actually knows
-/// and the untyped one does not: WHY. See `CapError::code()`.
-///
-/// ## What is shared, deliberately
-///
-/// `action_code` is the SAME frozen kind numbering as `SAFETY_CAP_DENIED` —
-/// GPIO is 2 whichever syscall was used (`CapKind::denial_code`). During the
-/// dual-mode migration the same physical event arrives by either path, and an
-/// analyst grouping by device must not have to know which one the program
-/// happened to call.
-///
-/// ## What is deliberately NOT recorded
-///
-/// `CapError::Contained` never reaches here. That refusal is degraded mode
-/// working as designed against a task that HOLDS the capability, not a program
-/// reaching for authority it lacks. Recording it would bury every real denial
-/// under the flood of a containment episode — which is the one moment the
-/// recording matters most.
+/// A typed `Cap<T>` dereference was refused (stale, wrong kind, or no permission).
+/// Not `SAFETY_CAP_DENIED`: that `detail` is the object, write bit in bit 31, and
+/// an untyped Disk read denial is `detail = 0`, so a typed `detail = 0` would
+/// forge one. Here `detail` is `CapError::code()`. `action_code` is the same
+/// `CapKind::denial_code`. `CapError::Contained` is not recorded: the task holds
+/// the capability and degraded mode is working.
 pub const SAFETY_CAP_DENIED_TYPED: u8 = 0x0A;
 
-/// Capability denials a task was refused a record for, written as one record.
-///
-/// `action_code` is the kind of the suppressed denials — the same frozen
-/// numbering `SAFETY_CAP_DENIED` and `SAFETY_CAP_DENIED_TYPED` use — or `0xFF`
-/// when they were of more than one kind. `detail` is how many were suppressed.
-/// Typed and untyped denials share one count: they are one task reaching for
-/// one kind of object, whichever syscall it used.
-///
-/// Two other records use the same per-task entry and window, each with a budget
-/// of its own: `SAFETY_SECCOMP_AUDIT`, summarised under `action_code` `0xFE`
-/// (`DENIAL_KIND_SECCOMP_AUDIT` in `handlers.rs`), and ring-3
-/// `SAFETY_EXEC_REFUSED`, under `0xFD` (`DENIAL_KIND_EXEC_REFUSED`). Each class
-/// that suppressed anything writes its own summary, so a flood of one class
-/// neither silences another nor merges with it (a shared budget let `captest`'s
-/// capability denials suppress its audit record, gate 40); `0xFF` marks
-/// capability denials of more than one kind.
-///
-/// ## Why denials are bounded at all
-///
-/// Both denial codes above only reach the in-memory queue of their CPU, which
-/// holds a bounded number of records. A ring-3 loop presenting forged handles
-/// wrote one record per syscall, which between two watchdog flushes took the
-/// room of the queue-only records next to it — degrade-level changes, sys-wdt
-/// events, `SAFETY_UNKNOWN_PKT`. So `crates/core/syscall` admits a few denial records per
-/// task per window and counts the rest (`admit_denial_record` in
-/// `handlers.rs`). Per task, so one task's flood cannot silence another's
-/// denials.
-///
-/// ## Why a summary rather than a silence
-///
-/// A recording that stopped at the bound would make the loudest program look
-/// like the quietest one. This record is how a flood stays in the black box:
-/// as its size rather than its length. It is written when the window closes —
-/// on the task's next denial, on the watchdog's flush, or at the task's exit —
-/// and carries no TID, like the records it stands for.
+/// Denials a task was refused a record for, as one record. `action_code` is
+/// the kind (`SAFETY_CAP_DENIED` / `SAFETY_CAP_DENIED_TYPED` numbering) or
+/// `0xFF` for more than one kind; `detail` is the count. `SAFETY_SECCOMP_AUDIT`
+/// summarises under `0xFE`, ring-3 `SAFETY_EXEC_REFUSED` under `0xFD`, each
+/// with its own budget so one class cannot silence another. The queue is
+/// bounded; a forged-handle loop would evict the records beside it. A summary
+/// keeps the flood's size. Written when the window closes, with no TID.
 pub const SAFETY_CAP_DENIED_SUPPRESSED: u8 = 0x0B;
 
-/// A syscall outside the running image's seccomp profile was LET THROUGH, and
-/// this is the record of it.
-///
-/// Only an image profile in audit mode does that (`ImageProfile::audit` in
-/// `crates/core/caps/src/seccomp.rs`: `CAPTEST.ELF` and `ABITEST.ELF`, the two test
-/// binaries that probe the kernel with calls it must refuse on its own). Every
-/// other image profile refuses such a call with `-1` and marks it only in the
-/// in-memory trace ring. `action_code` is 0; `detail` is the syscall number,
-/// narrowed to the 16 bits the filter compares.
-///
-/// Recorded the way the capability denials are: into the queue, through their
-/// per-task bound (`admit_denial_record` in `crates/core/syscall/src/handlers.rs`)
-/// with a budget of its own, onto the disk with the watchdog's flush. A loop of
-/// unlisted calls writes at most four of these per task per window and one
-/// `SAFETY_CAP_DENIED_SUPPRESSED` summary with `action_code` `0xFE`, cannot push
-/// the records beside it out of the queue, and cannot be silenced by the same
-/// task's capability denials.
+/// A syscall outside the image profile was let through. Only an audit-mode
+/// profile does that; every other profile refuses and marks the trace ring.
+/// `action_code` is 0, `detail` the syscall number. Own per-task budget; a loop
+/// writes at most four plus one `SAFETY_CAP_DENIED_SUPPRESSED` summary (`0xFE`).
 pub const SAFETY_SECCOMP_AUDIT: u8 = 0x0C;
 
-/// An exec was refused because no seccomp image profile is bound to the image.
-///
-/// Each image profile is bound to the SHA-256 of the exact ELF the build copies
-/// onto the disk image (`crates/core/caps/src/seccomp.rs`), and the table is a
-/// whitelist: every exec path hashes the bytes it is about to load and does not
-/// load an image that matches none, so a replaced binary, one rebuilt after the
-/// kernel, or one nobody profiled does not run. `action_code` names the path:
-/// 0 = the autorun loader, 1 = the shell's `exec`, 2 = a ring-3 `SYS_SPAWN_EX` or
-/// Linux `execve`, 3 = the shell's `spawn`. `detail` is the first four bytes
-/// of the image's SHA-256, big-endian, so the record says which bytes were
-/// refused.
-///
-/// Action 4 is the one refusal of a BOUND image: a `SYS_SPAWN_EX` of an image the
-/// signed topology has no row for (`crates/core/syscall/src/spawn.rs`,
-/// `SPAWN_REFUSED_ACTION_NO_ROW`).
-/// Action 5 is a `SYS_SPAWN_EX` without the launch grant. Action
-/// 6 is a streamed image (larger than the exec bounce buffer) whose
-/// bytes at load did not hash to the digest it was planned by: the file
-/// changed between the two reads. Action 7 is the autorun loader's refusal to
-/// stage an image (`kernel/src/tasks/loader.rs`): it needs more frames than the
-/// loading Domain's budget, than the allocator forms in one run, or than are
-/// free; `detail` is the frames it needed, not a digest. Action 8 is a
-/// `SYS_SPAWN_EX` or `execve` of a program of a package installed below its
-/// security floor (Kconfig `PKG_SEC_FLOOR_ENFORCE`).
-///
-/// The autorun loader and the shell write it durably: a refused autorun is a
-/// robot that did not start its program, and the likely next event is a person
-/// power-cycling it. The ring-3 refusal goes through the capability denials'
-/// per-task bound, on a budget of its own, into the queue (summary `action_code`
-/// `0xFD`), so a program
-/// retrying exec in a loop gets neither a synchronous write per call nor a way
-/// to push other records out.
+/// An exec was refused: no seccomp profile is bound to the image's SHA-256.
+/// `action_code`: 0 autorun, 1 shell `exec`, 2 ring-3 `SYS_SPAWN_EX` or
+/// `execve`, 3 shell `spawn`, 4 bound image with no topology row, 5 no launch
+/// grant, 6 streamed bytes that no longer hash to the planned digest, 7 autorun
+/// could not stage (`detail` is frames needed, not a digest), 8 package below
+/// `PKG_SEC_FLOOR_ENFORCE`. Otherwise `detail` is the digest's first four
+/// bytes, big-endian. Autorun and the shell write it durably (the next event
+/// is often a power cycle). Ring 3 uses its own denial budget (summary `0xFD`).
 pub const SAFETY_EXEC_REFUSED: u8 = 0x0D;
 
-/// A capability the signed topology declares was REFUSED by its minter, so the
-/// task started without it. `detail` carries the
-/// `CapKind` discriminant.
-///
-/// **Not the same event as a kind with no minter at all.** That one is a
-/// documented gap in the kernel and says nothing about this topology; both used
-/// to print the same "no typed minter yet" line, so a real refusal — a second
-/// server declared on one endpoint name, an exhausted pool, a target that does
-/// not parse — was reported under a cause that was not true.
-///
-/// Written durably, and for the same reason `SAFETY_EXEC_REFUSED` is: the
-/// consequence shows up later and somewhere else, as an actuation denied or a
-/// service that answers nobody, and by then the console line is long gone. The
-/// question it has to answer is "why was this refused", and the honest answer
-/// is that the program never held the capability.
+/// A capability the signed topology declares was refused by its minter, so the
+/// task started without it. `detail` is the `CapKind` discriminant. Not "no
+/// minter": that says nothing about this topology. Durable, like
+/// `SAFETY_EXEC_REFUSED`: the consequence shows up later, after the console line.
 pub const SAFETY_CAP_SEED_REFUSED: u8 = 0x0E;
 
-/// A task was killed because the page allocator was empty when it wrote to one
-/// of its own copy-on-write pages.
-///
-/// **The one page fault where the program did nothing wrong.**
-/// `handle_cow_fault` has four failure paths and three of them mean "this was
-/// never a copy-on-write fault": a null dereference, an unmapped address, a
-/// write to a page that is not COW. Those are program bugs and the kill is
-/// correct. `OutOfMemory` is the innocent one, and until this code existed it
-/// printed the same `[PAGE FAULT]` block as a null dereference — sending
-/// whoever read the log hunting a pointer bug that was not there.
-///
-/// Durable for the reason `SAFETY_EXEC_REFUSED` is: the consequence surfaces
-/// later and elsewhere, as a controller that stopped answering, and by then
-/// the console line is gone. `detail` carries the faulting address.
+/// A task was killed because a copy-on-write fault found the page allocator
+/// empty. The other fault paths are program bugs; this one is not, so it must
+/// not look like a null dereference. Durable, like `SAFETY_EXEC_REFUSED`.
+/// `detail` is the faulting address.
 pub const SAFETY_COW_OOM: u8 = 0x0F;
 
 /// Boot refused to start the first ring-3 program because the actuation gate
-/// (`azos_robot::motor::set_motor_gate`) was not installed yet.
-///
-/// The motor write path already fails
-/// closed with no gate installed (`gate_speed` in `crates/domains/robot/robot/src/
-/// motor.rs` now returns 0, not the requested speed), and this is the
-/// second, independent layer — boot refuses to hand a user program the CPU
-/// at all while that is true, rather than trusting the fail-closed default
-/// alone. At `f2abbe4`, `azos_safety_core::actuation::install()`
-/// (`kernel/src/boot/seams.rs`, inside the unconditional
-/// `install_ring3_seams()`) always runs before `autorun_task` ever reaches
-/// `exec_user`, so this should never fire in a shipped boot — it exists for
-/// the ordering bug a future refactor could introduce, not one known to
-/// exist today. `action_code`/`detail` are unused (0): there is exactly one
-/// cause, unlike `SAFETY_EXEC_REFUSED`'s three.
+/// was not installed. The motor path already fails closed; this is the second
+/// layer, so a user program is not handed the CPU on that default alone.
+/// `action_code` and `detail` are 0: one cause.
 pub const SAFETY_ACTUATION_GATE_ABSENT: u8 = 0x10;
 
-/// A durable record of the operator-release nonce floor
-/// `safety::verify_operator_release` just advanced to. Not a `SAFETY_ESTOP`
-/// variant: `estop_action_latches`'s scan filters on `payload[0] ==
-/// SAFETY_ESTOP` exactly so the latch replay never has to reason about this
-/// record, and [`scan_open_log_file_for_boot`] filters on this code
-/// separately in the same pass.
-///
-/// `detail`'s usual 4-byte slot cannot hold a `u64` nonce, so this record
-/// widens: `payload[4..8]` is the nonce's low 32 bits (the same offset
-/// `log_safety_violation`'s `detail` uses), `payload[8..12]` the high 32 —
-/// the one record in this file whose shape is not "violation/action/detail".
-/// See [`log_release_nonce_floor_durable`].
+/// The operator-release nonce floor just advanced to. Not a `SAFETY_ESTOP`:
+/// latch replay filters on `payload[0] == SAFETY_ESTOP`, and the boot scan
+/// filters this code in the same pass. A `u64` does not fit `detail`, so
+/// `payload[4..8]` is the low 32 bits and `payload[8..12]` the high.
 pub const SAFETY_RELEASE_NONCE: u8 = 0x11;
 
-/// The fingerprint of the e-stop release key a boot provisioned from the
-/// signed topology (G1): the key that boot, and every later one, must offer
-/// again. `payload[4..20]` is [`OPERATOR_KEY_FP_BYTES`] bytes of
-/// `estop::operator_key_fp`. Written by `estop::operator_key_pin_install`,
-/// through [`log_operator_key_pin_durable`], on EVERY boot that installs the
-/// key, and re-emitted into every file a rotation opens (see
-/// [`KEY_PIN_CARRY`]): the serials wrap at [`LOG_SERIAL_WRAP`] and the wrap
-/// overwrites the oldest files, so a pin written once would eventually be
-/// overwritten and the next boot would take a changed key for the first one.
-/// [`replay_boot`] finds the newest.
-///
-/// The carried copy is part of the open: it is in the same write as the
-/// header, so no file has a header without it.
+/// Fingerprint of the e-stop release key this boot provisioned.
+/// `payload[4..20]` is [`OPERATOR_KEY_FP_BYTES`] of `estop::operator_key_fp`.
+/// Written on every boot that installs the key and into every file a rotation
+/// opens ([`KEY_PIN_CARRY`]): serials wrap and overwrite the oldest file, so a
+/// pin written once would vanish and the next boot would take a new key as the
+/// first. The copy is in the same write as the header.
 pub const SAFETY_OPERATOR_KEY: u8 = 0x1D;
 
-/// I-13 rolled a recoverable fault of the control task back
+/// A recoverable fault of the control task was rolled back
 /// (`azos_safety_core::txn`): the motor command was zeroed and the task
-/// restarted at its entry, which writes this record. `action_code` 0,
-/// `detail` the boot's rollback count so far. Not a latch: the loop runs on.
+/// restarted. `action_code` 0, `detail` the boot's rollback count. Not a latch.
 pub const SAFETY_TXN_ROLLBACK: u8 = 0x1E;
 
 /// A ring-3 task was killed because the first touch of a page it had reserved
@@ -548,12 +251,8 @@ pub const OPERATOR_KEY_FP_BYTES: usize = LOG_PAYLOAD_BYTES - 4;
 /// carries the elapsed tick count at the moment it latched.
 pub const SAFETY_SENSOR_INCOHERENT: u8 = 0x12;
 
-/// A payload command (spray pump, gripper, camera shutter) was refused
-/// because the e-stop latch holds (coordinator audit).
-/// Before this decision `payload_exec` had no e-stop check at all — a 12 V
-/// spray pump kept running through a latched e-stop, and a gripper/shutter
-/// command was silently applied too. `action_code` carries the
-/// `PayloadCmd::payload_type` refused; `detail` is unused (0).
+/// A payload command was refused because the e-stop latch holds.
+/// `action_code` is the `PayloadCmd::payload_type`; `detail` is 0.
 pub const SAFETY_PAYLOAD_REFUSED: u8 = 0x13;
 
 /// A ring-3 entropy read (the companion link's ephemeral key among them) was
@@ -562,22 +261,11 @@ pub const SAFETY_PAYLOAD_REFUSED: u8 = 0x13;
 /// `detail` the caller's TID.
 pub const SAFETY_ENTROPY_UNSEEDED_REFUSED: u8 = 0x14;
 
-/// A ring-3 task's topology row names a scheduling class this build's
-/// scheduler does not have, so its class and priority were NOT
-/// applied: the task runs at the priority it was created with instead of the
-/// one the signed topology declares. `action_code` is the site (0 = autorun,
-/// 1 = `SYS_SPAWN_EX`), `detail` the task's TID.
-///
-/// Also written (sites 2 = autorun, 3 = `SYS_SPAWN_EX`) when the row WAS applied
-/// but asked for a priority below the ring-3 floor (`RT_PRIORITY_THRESHOLD`,
-/// 12) and was raised to it: the task runs less urgently than its row says.
-///
-/// Site 4: an io_ring's `sqpoll` permit refused on a one-hart machine (the
-/// poller would share its owner's hart); `detail` is the owner's TID.
-///
-/// Site 5: a priority donation to a ring-3 task was raised to the
-/// ring-3 floor — the donor (a kernel real-time task) was more urgent than a
-/// ring-3 task may run; `detail` is the target's TID, once per target task.
+/// A ring-3 topology row this build could not apply as written. `detail` is
+/// the TID. Sites: 0 autorun / 1 `SYS_SPAWN_EX`, class not applied; 2 autorun
+/// / 3 `SYS_SPAWN_EX`, priority below the ring-3 floor (12) raised to it;
+/// 4 `sqpoll` refused on one hart (`detail` the owner's TID); 5 a donation
+/// to a ring-3 task raised to that floor, once per target.
 pub const SAFETY_TOPO_CLASS_REFUSED: u8 = 0x16;
 
 /// A supervised task was restarted, given up on, or ended under its topology
@@ -857,9 +545,8 @@ pub const fn rtwd_repeats_from_detail(detail: u32) -> (u32, bool) {
 }
 
 /// Which motor-watchdog transitions get a console line and a
-/// [`SAFETY_RT_WATCHDOG`] record (see its doc). No clock and no I/O in it:
-/// the caller passes the time, prints, records, and the policy is
-/// host-tested (`tests/host/behavior-tests`).
+/// [`SAFETY_RT_WATCHDOG`] record (see its doc). No clock and no I/O: the
+/// caller passes the time, prints, and records.
 pub struct RtWatchdogReports {
     window_ticks: u64,
     window_start: u64,
@@ -916,36 +603,13 @@ impl RtWatchdogReports {
     }
 }
 
-/// Decide what a `PKT_SEMANTIC_LEVEL` arrival should put in the recorder.
+/// What a `PKT_SEMANTIC_LEVEL` puts in the recorder, or `None` when nothing
+/// should be written. Shared by the network link and the UART bridge.
 ///
-/// Returns `Some((violation_code, action_code, detail))` for
-/// [`log_safety_violation`], or `None` when nothing should be written.
-///
-/// A pure function, and deliberately not left inline in the handler. The
-/// kernel takes this packet on two paths — the network link and the UART
-/// bridge — and both need the same answer. Two copies of a safety policy in
-/// two `else if` arms is how they drift, and neither one is reachable from a
-/// host test. This is.
-///
-/// Three decisions live here, and each is one an inline version got to make
-/// implicitly:
-///
-/// * **`effective`, not the requested byte.** `degrade_level_set` clamps an
-///   out-of-range index to CONTAINED. Recording the wire value would put a
-///   level in the log that the kernel never actually entered.
-/// * **`previous` in `detail`.** The record carries the transition, not just
-///   the destination, so a reader can see what was in force before. The caller
-///   has to sample it *before* the store; after it, it is gone.
-/// * **Malformed wins over unchanged.** A truncated packet is recorded even
-///   when it changes nothing — the robot may already be CONTAINED — because
-///   the event being recorded is that the kernel could not tell what was asked
-///   and stopped, which is a link fault or a hostile sender, not a decision.
-///   Checking "did the level change" first would hide exactly that case.
-///
-/// And one non-event: a well-formed packet that re-states the level already in
-/// force writes nothing. The level is sticky by design and the companion may
-/// resend it at any cadence, so logging repeats would fill the medium with the
-/// fact that nothing happened.
+/// Record `effective` (the level after clamping), not the wire byte, and
+/// `previous` in `detail` (sampled before the store). A truncated packet is
+/// recorded even when the level does not change. A well-formed repeat of the
+/// level already in force writes nothing: the companion may resend it.
 pub const fn semantic_level_record(
     malformed: bool,
     effective: u8,
@@ -959,10 +623,6 @@ pub const fn semantic_level_record(
         None
     }
 }
-
-// ---------------------------------------------------------------------------
-// Record layout — 32 bytes fixed.
-// ---------------------------------------------------------------------------
 
 /// Size of a log record on disk (bytes).
 pub const LOG_RECORD_SIZE: usize = 32;
@@ -1004,34 +664,12 @@ impl LogRecord {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Durable queues: one per CPU, one producer each, never evicted.
-// ---------------------------------------------------------------------------
-//
-// Owner rule: a real-time task never does block I/O, and never
-// waits for a task that does. Every encoder below runs in whatever task logs
-// the event (the 1 kHz motor loop, the RT watchdog, the syscall path, a fault
-// handler), so the queue it pushes into takes no lock. Each CPU has its own
-// `azos_rings::Queue`: single producer, single consumer, every record taken
-// exactly once. The producer handle is the queue's one writer (`producer()`
-// hands it out once, it is not `Clone`); a push takes it with interrupts off
-// on its CPU, so no other context of that CPU can be its second writer, and
-// a context that finds it out (a CPU sharing the queue past `LOG_QUEUES`)
-// takes the next queue's.
-//
-// Nothing is evicted. A queue at its limit for the record's class refuses the
-// record ([`Admit`]): an effect is refused with a receipt, any other record
-// is counted lost (`events_dropped`; a latching e-stop also in
-// `logger_latch_stats` and on the console). So a record the recorder took is
-// on the medium after the flusher's pass, or still in RAM.
-//
-// Order across CPUs: a push takes a number from one counter (`NEXT_SEQ`)
-// while it holds the writer handle and after it checked the room, so the push
-// that follows cannot fail and every number taken is pushed. The flusher (the
-// one consumer, under the flush claim `LOG_FILE`) writes the records in that
-// order: the next number is at the front of one of the queues, or its
-// producer is between taking it and publishing it (a few stores with
-// interrupts off) and the flusher waits for it.
+// One queue per CPU, no lock, nothing evicted. A push takes the writer handle
+// with interrupts off, then a number from `NEXT_SEQ`, so it cannot fail after
+// the number is taken. The flusher (one consumer, under `LOG_FILE`) writes
+// that order and waits if the producer is between the take and the publish.
+// A full queue refuses ([`Admit`]); a taken record stays in RAM until the
+// medium has it. A CPU past `LOG_QUEUES` uses the next queue.
 
 /// Records one CPU's queue holds before the flusher writes them (Kconfig
 /// `LOG_QUEUE_ENTRIES`, a power of two).
@@ -1278,7 +916,6 @@ fn queue_push_n(recs: &[LogRecord], admit: Admit) -> Result<Pushed, Refused> {
 
 /// Does a queue at its limit refuse the record (the canaries make it answer as
 /// if it took it)?
-// REQ: SC-REC-001 SC-REC-002
 fn full_refuses() -> bool {
     !cfg!(feature = "durable-full-canary") && !LOG_CANARY_FULL_DROPS.load(Ordering::Relaxed)
 }
@@ -1371,36 +1008,20 @@ fn ring_len() -> usize {
     HELD.0.load(Ordering::Acquire) as usize
 }
 
-// ---------------------------------------------------------------------------
-// Global state (atomics for counters/flags; the flush lock).
-// ---------------------------------------------------------------------------
-
 /// True after successful `logger_init`.
 static LOG_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Monotonic session serial number.
-///
-/// **Not persisted by this static — it cannot survive a reboot on its own,
-/// being a plain in-process integer.**
-/// the kernel seeds this from [`replay_boot`]'s `next_serial` (a real
-/// filesystem scan of the previous session's tail, via
-/// [`logger_seed_next_serial`]) BEFORE calling [`logger_init`]. Before this
-/// decision every boot left this at its default `0`, and `logger_init`
-/// opened serial 0 with TRUNCATE — so the second boot's first act was to
-/// erase the first boot's record. A boot that skips the seed (a test that
-/// calls `logger_init` directly, or a future caller that forgets) gets that
-/// same old behaviour back: serial 0, TRUNCATE, silently. There is no way to
-/// make forgetting the seed anything other than silent from inside this
-/// file alone — the seam is [`logger_seed_next_serial`], and getting it
-/// called is the caller's responsibility, same as `logger_set_storage`
-/// already is.
+/// Monotonic session serial. Not durable by itself: seed it from
+/// [`replay_boot`]'s `next_serial` via [`logger_seed_next_serial`] before
+/// [`logger_init`]. An unseeded boot opens serial 0 with TRUNCATE and erases
+/// the previous file. Forgetting the seed is silent; calling it is the
+/// caller's job, as [`logger_set_storage`] is.
 static LOG_SERIAL: AtomicU32 = AtomicU32::new(0);
 
-/// The release-key fingerprint every file this logger opens must carry (G1),
-/// set when a boot installs the key and cleared by [`logger_shutdown`] (it
-/// lives as long as the logger session). A file opened by a
-/// rotation writes it with its header ([`write_file_header`]), so the newest
-/// file always holds the pin and the wrap, which overwrites the OLDEST file,
-/// cannot take the only copy. A `SpinLock`: it guards a 16-byte copy.
+/// The release-key fingerprint every file this logger opens must carry, set
+/// when a boot installs the key and cleared by [`logger_shutdown`]. A rotation
+/// writes it with the header ([`write_file_header`]), so the newest file holds
+/// the pin and a wrap, which overwrites the oldest file, cannot take the only
+/// copy. A `SpinLock`: it guards a 16-byte copy.
 static KEY_PIN_CARRY: SpinLock<Option<[u8; OPERATOR_KEY_FP_BYTES]>> = SpinLock::new(None);
 /// The e-stop latch as of the newest `SAFETY_ESTOP` logged: 0 released,
 /// [`LATCH_SET`] or'd with the action that latched it. Written into every file
@@ -1410,22 +1031,13 @@ const LATCH_SET: u32 = 0x100;
 /// The highest release nonce durably recorded, carried like [`LATCH_CARRY`].
 static NONCE_CARRY: AtomicU64 = AtomicU64::new(0);
 
-/// What the one consumer holds: the open file and the records it took off the
-/// queues and the medium has not taken yet.
-///
-/// The flush claim: owned for the WHOLE flush, which is a loop of
-/// `LogStorage::write` calls plus an `fsync` — real disk I/O on the other
-/// side of the seam. Owning it is what serialises two flushers and makes the
-/// queues' consumer single. It is a [`Claim`](azos_sync::claim::Claim), not a
-/// `Mutex` (no `Mutex` across device I/O; the claim's exchange
-/// mutex is held for the instant of taking and giving it): no real-time task
-/// ever takes it — an RT caller of [`logger_flush`] wakes the log flusher
-/// instead — so there is no RT waiter whose priority an owner would need to
-/// inherit, and a waiter sleeps rather than spinning.
-///
-/// Every caller is task context: the log flusher, `logger_shutdown`, and
-/// non-RT `*_durable` callers. No interrupt handler touches this. Its owner
-/// is counted for the panic path by `azos_sync::claim::held_by`.
+/// The open file and the records taken off the queues that the medium has not
+/// taken yet. Held for the whole flush (writes plus `fsync`), which makes the
+/// consumer single. A [`Claim`](azos_sync::claim::Claim), not a `Mutex`: the
+/// exchange mutex is held only while taking and giving it, and no real-time
+/// task takes it (an RT [`logger_flush`] wakes the flusher). No interrupt
+/// handler touches it. Its owner is counted for the panic path by
+/// `azos_sync::claim::held_by`.
 static LOG_FILE: azos_sync::claim::Claim<Flush> = azos_sync::claim::Claim::new(Flush::EMPTY);
 
 /// The consumer's side of the queues.
@@ -1463,37 +1075,17 @@ impl Flush {
     };
 }
 
-// ---------------------------------------------------------------------------
-// The log flusher: the one place RT tasks' records reach the medium.
-// ---------------------------------------------------------------------------
-//
-// Owner rule: a real-time task never does block I/O. An RT caller
-// of `logger_flush` (the RT watchdog's periodic flush, a `*_durable` record
-// from the motor loop after its SAFE STOP) bumps `FLUSH_REQ` and wakes the
-// flusher, a kernel task at `LOG_FLUSHER_PRIORITY` (outside the RT band),
-// which flushes every queue — records in push order, the RT caller's
-// included — and runs any deferred I/O job (`defer_io`). The RT caller
-// returns at once.
-//
-// Durability bound for an RT caller's record: it is on the medium (fsync'd)
-// once the flusher has run one flush after the request — the time for the
-// scheduler to run the flusher (the highest priority outside the RT band
-// unless configured otherwise; the RT band's own budget, `RT_BAND_*`,
-// guarantees it a share) plus one flush. The trigger is the request itself,
-// not the watermark or the watchdog's cadence. A non-RT caller still
-// flushes synchronously, so its `Ok` keeps meaning "fsync confirmed".
+// An RT caller of `logger_flush` bumps `FLUSH_REQ` and wakes the flusher
+// (`LOG_FLUSHER_PRIORITY`, outside the RT band). The record is durable once
+// that flush's fsync returns. A non-RT caller flushes itself, so its `Ok`
+// means the fsync confirmed.
 
 /// Bumped by every flush request; the flusher sleeps while it is unchanged.
 static FLUSH_REQ: AtomicU32 = AtomicU32::new(0);
 
-// ---------------------------------------------------------------------------
-// The latch record's durability (FX11). An e-stop latch is a safety
-// property: the next boot starts latched only if the latching `SAFETY_ESTOP`
-// reached the medium, so the system says "durable" only after a flush whose
-// `fsync` (a device flush on the kernel's storage) covered that record's
-// number — the marker follows the write, from the task that wrote. Until then
-// the record is in RAM: in its queue or with the flusher, never evicted.
-// ---------------------------------------------------------------------------
+// A latching `SAFETY_ESTOP` is durable only after an fsync covered its
+// number. Until then it is in its queue or with the flusher, never evicted.
+// The next boot starts latched only if that record reached the medium.
 
 /// Number + 1 of the newest latching `SAFETY_ESTOP` not yet known durable; 0:
 /// none pending.
@@ -1611,9 +1203,8 @@ static DEFERRED_IO: [AtomicFn<fn()>; LOG_FLUSHER_JOBS] = [const { AtomicFn::new(
 pub const LOG_FLUSHER_JOBS: usize = azos_limits::LOG_FLUSHER_JOBS as usize;
 
 azos_common::ro_hook! {
-    /// Kernel hook: "is the calling task real-time?" (base priority in the RT
-    /// band). Unset on the host and before the scheduler exists: every
-    /// caller then flushes itself, as before the rule.
+    /// Kernel hook: is the calling task real-time? Unset on the host and
+    /// before the scheduler exists: every caller then flushes itself.
     static RT_CALLER_FN: fn() -> bool;
 }
 
@@ -1827,10 +1418,6 @@ struct OpenLogFile {
     snap:          u64,
 }
 
-// ---------------------------------------------------------------------------
-// Logger configuration.
-// ---------------------------------------------------------------------------
-
 /// Rotate the log file when it exceeds this many bytes.
 pub const LOG_FILE_ROTATE_BYTES: u32 = 1024 * 1024;
 /// Flush to disk when this many records are queued (one queue's, or the
@@ -1852,34 +1439,15 @@ const SNAPSHOT_MAX: usize = 3;
 pub const REPLAY_MAX_FILES: u32 = 64;
 /// Size of the on-disk file header.
 pub const LOG_FILE_HEADER_BYTES: usize = 16;
-/// Records encoded per write inside a flush (tune for WCET).
-///
-/// **Not the queue capacity.** It used to be, which put a 128-record batch
-/// (4 KiB) and a 4 KiB encode buffer in one `logger_flush` frame — 8 KiB on a
-/// kernel stack of 16 KiB, which is what `CONFIG_KERNEL_STACK_SIZE_KB` was
-/// everywhere before the default was raised and still is on embedded, with the FAT32
-/// write path and its own sector buffering called from underneath it. A flush
-/// now loops over chunks, so the queues still empty in one call but the frame
-/// stays small: 16 records is 512 B of encode buffer, exactly one sector.
+/// Records encoded per write inside a flush. Not the queue capacity: a
+/// 128-record batch plus its encode buffer was 8 KiB on a 16 KiB kernel stack,
+/// under the FAT32 write path. The flush loops; 16 records is one 512 B sector.
 pub const LOG_FLUSH_BATCH_MAX: usize = 16;
 
-// ---------------------------------------------------------------------------
-// Public API — lifecycle.
-// ---------------------------------------------------------------------------
-
-/// Seed the serial [`logger_init`] will open next. **Call BEFORE
-/// `logger_init`** — that call reads the stored serial the moment it runs,
-/// not lazily.
-///
-/// The caller is expected to pass
-/// [`BootReplay::next_serial`], from a [`replay_boot`] scan of the medium
-/// this boot is about to write to — one past the previous session's
-/// highest serial, so the new session never reuses (and, per that scan
-/// having found it via [`replay_tail_serial`]'s existence check rather than
-/// its own rotation state, never truncates) a serial that may already hold
-/// bytes. A caller with no medium to scan (a blank one, or one
-/// `replay_boot` could not read — both fold to `next_serial: 0` already)
-/// passes `0` and gets today's fresh-boot behaviour unchanged.
+/// Seed the serial [`logger_init`] opens. Call before it: it reads the serial
+/// when it runs. Pass [`BootReplay::next_serial`], one past the previous
+/// session, so the new file never truncates a serial that holds bytes.
+/// `0` is a blank or unreadable medium.
 pub fn logger_seed_next_serial(next: u32) {
     LOG_SERIAL.store(next, Ordering::Relaxed);
 }
@@ -1987,15 +1555,8 @@ fn logger_flush_now() -> Result<usize, LogStorageError> {
 
 /// The flush proper, under `LOG_FILE` ([`logger_flush_now`]).
 fn logger_flush_locked() -> Result<usize, LogStorageError> {
-    // Fetched once, up front: it is a pointer copy behind a `SpinLock`, not
-    // the storage doing any I/O, so nothing about K-C29's "don't hold a
-    // spinlock across I/O" concern applies to grabbing it here.
-    //
-    // Counted the same way as the "no file open" branch just below: both are
-    // "this flush could not write anywhere", and `flush_errors` is the one
-    // counter an operator has for "the recorder tried and failed" — it must
-    // not go quiet just because the reason was a missing seam instead of a
-    // missing file.
+    // A pointer copy, not I/O: this lock is not held across the writes.
+    // A missing seam counts as a flush error, the same as no file open.
     let storage = match current_storage() {
         Ok(s) => s,
         Err(e) => {
@@ -2004,15 +1565,9 @@ fn logger_flush_locked() -> Result<usize, LogStorageError> {
         }
     };
 
-    // The claim is held for the whole flush, which is what serialises two
-    // flushers (a timer tick and `logger_shutdown` on another hart) and makes
-    // the queues' consumer single.
-    //
-    // LOCK ORDER: there is one lock left. The queues take none (a producer
-    // takes its queue's writer handle with an atomic), so pushing a record
-    // while `LOG_FILE` is held — the wrap notice below does — cannot invert
-    // anything. Host-checked under real thread contention by
-    // `behavior-tests::flight_recorder::concurrent_flush_and_push_never_invert_the_file_ring_order`.
+    // Held for the whole flush, so two flushers cannot interleave and the
+    // consumer stays single. The queues take no lock, so a push while
+    // `LOG_FILE` is held (the wrap notice below) cannot invert the order.
     let mut guard = LOG_FILE.acquire();
     let st: &mut Flush = &mut guard;
     if st.file.is_none() {
@@ -2033,21 +1588,10 @@ fn logger_flush_locked() -> Result<usize, LogStorageError> {
         if r.stop { break; }
     }
 
-    // ── The wrap notice belongs in the file whose ending it describes ──────
-    //
-    // It used to be emitted inside `open_log_file`, which runs AFTER the old
-    // handle is closed below — so the record stayed queued and reached
-    // disk inside the NEXT file, the one that had just truncated the history
-    // the notice was about. `open_log_file`'s own comment said so and called
-    // the fix "real work, not attempted here". This is that work.
-    //
-    // Decide the rotation first, then, if the serial about to be used is past
-    // the wrap point, push the notice and drain ONE more batch while the old
-    // handle is still open. `open_log_file` is told not to emit it again, so
-    // it is written exactly once.
-    //
-    // `log_safety_violation` takes no lock (the queues are lock-free), so
-    // pushing it while FILE is held here orders nothing.
+    // The wrap notice belongs in the file whose ending it describes.
+    // `open_log_file` runs after this handle is closed, so the record would
+    // land in the next file. Push it and drain one more batch while this
+    // handle is still open. `log_safety_violation` takes no lock.
     let rotate = torn || st.file.as_ref().is_some_and(|f| f.bytes_written >= LOG_FILE_ROTATE_BYTES);
     // One read, used for both the decision and the record: `fetch_add` below
     // returns this same value as `next_serial` (it returns the OLD one), and
@@ -2057,30 +1601,18 @@ fn logger_flush_locked() -> Result<usize, LogStorageError> {
     let wrapping = rotate && next_serial >= LOG_SERIAL_WRAP;
     if wrapping {
         log_safety_violation(SAFETY_LOG_WRAPPED, 0, next_serial);
-        // Drain, not one pass. The notice is the newest record while
-        // `flush_one_batch` takes at most `LOG_FLUSH_BATCH_MAX` (16) in
-        // order, so a single pass only reaches it when fewer than 16 records
-        // are queued ahead of it. That is true after a clean drain and false
-        // exactly where it matters: the loop above stops early on a torn or
-        // failed write WITHOUT consuming, so the queues can still hold many
-        // records at this point — and the notice would ride them into the
-        // new file, which is the defect this whole branch exists to fix.
-        // `stop` still terminates on failure or on no progress, so this
-        // cannot spin.
+        // Drain, not one pass: a torn write leaves the queues full, and one
+        // batch of 16 would carry the notice into the next file. `stop` ends
+        // the loop on failure or no progress.
         loop {
             let r = flush_one_batch(storage, st);
             total += r.consumed;
             if r.stop { break; }
         }
-        // Neither `torn` nor `failure` is folded in from these passes, and both
-        // omissions are deliberate. `torn` only ever decides `rotate`, which
-        // is already true here — the file is being closed either way, so a
-        // partial record at its very end changes nothing. And a failure
-        // writing the NOTICE must not turn a flush whose actual records
-        // landed into an `Err` for its caller (`log_safety_violation_durable`
-        // reads that as "your record is not durable", which would be a lie).
-        // It is not swallowed: `flush_one_batch` bumps `LOG_FLUSH_ERRORS` on
-        // any short or failed write, notice included.
+        // A failure writing the notice must not turn a flush whose records
+        // landed into `Err` (`log_safety_violation_durable` reads that as
+        // "not durable"). `flush_one_batch` still counts it in
+        // `LOG_FLUSH_ERRORS`. `torn` already decided this rotation.
     }
 
     if rotate {
@@ -2232,7 +1764,6 @@ fn staged_durable(st: &mut Flush, n: usize) -> usize {
     n
 }
 
-// REQ: SC-REC-004
 /// Encode and write the staged batch, topped up from the queues, into the
 /// open file, retrying a short write, then fsync it. Records leave RAM only
 /// once an `Ok` fsync of a file that holds them covered them: a failed or
@@ -2338,10 +1869,6 @@ fn flush_one_batch(storage: &'static dyn LogStorage, st: &mut Flush) -> BatchOut
     BatchOutcome { consumed, torn: false, failure: None, stop: n < LOG_FLUSH_BATCH_MAX }
 }
 
-// ---------------------------------------------------------------------------
-// Telemetry encoders — each wraps `telemetry()`, the record region's ring.
-// ---------------------------------------------------------------------------
-
 /// Log an odometry/sensor snapshot. Also updates the distance counter if
 /// `distance_delta_mm > 0`.
 pub fn log_sensor_snapshot(
@@ -2392,29 +1919,12 @@ pub enum EffectCommit {
     Inactive,
 }
 
-// ---------------------------------------------------------------------------
-// Receipt index (innovation B3): what the device last did, in O(1)
-// ---------------------------------------------------------------------------
-//
-// A committed effect record is the device's receipt: the effect gate issues
-// the op only after it. A warrant can be conditioned on one (the `RECEIPT`
-// caveat, `azos_caps::cap::caveat::receipt`), and the resolve asks here, so the
-// question "did this device stop in the last 200 ms, and has nothing moved it
-// since" is two loads, not a walk of the queues (which are bounded and
-// flushed, and are no index).
-//
-// A receipt is named by a device and a kind. The device is `effect kind << 8 |
-// subject` (`effect_gate::Effect`: the wheel for a motor); the kind is the
-// effect's class byte (0 toward the safe state, 1 reversible). The contrary of
-// a kind is the other one (`kind ^ 1`): a drive receipt is contradicted by a
-// later stop, and the reverse. The index keeps the time of the newest receipt
-// of each (device, kind), one word each, written by whoever commits the
-// record (`fetch_max`, lock-free) and read lock-free; it is not durable and
-// not replayed (a reboot leaves no receipts, so a conditioned warrant
-// refuses until the device acts again: fail closed).
-//
-// The bounds are `safe_state::MAX_KINDS` and `MAX_SUBJECTS` (that module is
-// not linked with this one in every host suite, hence the copies).
+// Newest receipt of each (device, kind), two loads for a `RECEIPT` caveat.
+// Device is `effect kind << 8 | subject`; kind is the class byte (0 safe, 1
+// reversible); the contrary is `kind ^ 1`. `fetch_max`, lock-free, not
+// durable: a reboot leaves no receipts, so a conditioned warrant refuses
+// until the device acts again. Bounds copy `safe_state`'s; that module is
+// not linked in every host suite.
 
 /// Effect kinds the index holds.
 const RECEIPT_EFFECT_KINDS: usize = 4;
@@ -2483,7 +1993,6 @@ pub fn receipt_ages(device: u16, kind: u8) -> (u64, u64) {
     receipt_ages_at(device, kind, now_ticks())
 }
 
-// REQ: SC-REC-001 SC-REC-002 SC-REC-003
 /// Commit a write-ahead effect record (`effect_gate`) to this CPU's queue.
 ///
 /// `refusable`: the record may be refused (`EffectCommit::Full`, nothing
@@ -2616,31 +2125,13 @@ pub fn log_safety_violation_admitted(violation_code: u8, action_code: u8, detail
     }
 }
 
-/// Record a safety violation AND push it to disk before returning.
+/// Record a safety violation and push it to disk before returning.
 ///
-/// `log_safety_violation` alone only reaches the in-memory queue; durability
-/// waits for the watchdog's periodic flush, roughly half a second away. For
-/// most events that is the right trade -- a flush blocks on the block device,
-/// and the watchdog is the one task that already does I/O-shaped work on a
-/// cadence where the cost buys nothing back from the control loop.
-///
-/// An e-stop is the exception, and it is the exception the log exists for. It
-/// is the event most likely to be followed within milliseconds by a reset, a
-/// power cut, or a human pulling the plug -- so leaving it in RAM for half a
-/// second means the record of the incident is lost to the incident. The
-/// periodic flush is a throughput mechanism; this is a durability one, and the
-/// two are not interchangeable.
-///
-/// Safe to block here because every caller has ALREADY stopped the motors and
-/// disarmed the ESC before reaching this line. There is no control loop left
-/// to starve: the machine is stationary, and the only thing left to get right
-/// is the account of why.
-///
-/// Best-effort by design. It returns the flush result so a caller can count
-/// failures, but a log that cannot be written must never stop an e-stop from
-/// completing. `Ok` means the storage's `fsync` confirmed the record durable;
-/// a record that was written but whose `fsync` failed (on the kernel's
-/// storage: the device could not flush, or the flush failed) is an `Err`.
+/// The queue alone waits for the watchdog's flush, about half a second. An
+/// e-stop is often followed at once by a reset, so that wait loses the record.
+/// Callers have already stopped the motors. `Ok` means the storage `fsync`
+/// covered the record; a written record whose fsync failed is `Err`. A log
+/// that cannot be written must not stop the e-stop.
 pub fn log_safety_violation_durable(
     violation_code: u8, action_code: u8, detail: u32,
 ) -> Result<usize, LogStorageError> {
@@ -2667,23 +2158,11 @@ pub fn log_safety_violation_durable(
     logger_flush()
 }
 
-// REQ: SC-ESTOP-006
-/// Durably record the operator-release nonce floor `verify_operator_release`
-/// just accepted (persistence closes the replay
-/// window a captured signed release has across a reset; no TRNG on any
-/// target board to seed a fresh, unpredictable challenge instead).
-///
-/// Durable for the same reason [`log_safety_violation_durable`] is: the
-/// event most likely to be followed within milliseconds by a reset is
-/// exactly the one whose record must survive it. `safety::
-/// verify_operator_release` calls this BEFORE it advances its own in-memory
-/// floor — see that function's doc — so a crash between the two leaves the
-/// in-memory floor behind the disk's, never ahead of it; [`replay_boot`]'s
-/// scan is what a later boot uses to catch it back up.
-///
-/// Not folded into `log_safety_violation` (a `SAFETY_ESTOP`-shaped record):
-/// this event's payload needs a `u64`, not a `u32` `detail` — see
-/// [`SAFETY_RELEASE_NONCE`]'s doc for the layout.
+/// Durably record the release-nonce floor just accepted. A captured proof
+/// replays across reset unless this survives it; there is no TRNG to mint a
+/// fresh challenge. `verify_operator_release` calls this before it advances
+/// the in-memory floor, so a crash leaves disk ahead of or equal to memory.
+/// The payload is a `u64` ([`SAFETY_RELEASE_NONCE`]), not a `u32` detail.
 pub fn log_release_nonce_floor_durable(nonce: u64) -> Result<usize, LogStorageError> {
     let mut payload = [0u8; LOG_PAYLOAD_BYTES];
     payload[0] = SAFETY_RELEASE_NONCE;
@@ -2694,15 +2173,10 @@ pub fn log_release_nonce_floor_durable(nonce: u64) -> Result<usize, LogStorageEr
     logger_flush()
 }
 
-/// Durably record the release-key fingerprint a boot provisioned (G1): the
-/// next boot's [`replay_boot`] hands it back, and a different key is refused.
-/// Durable for the reason [`log_release_nonce_floor_durable`] is: the pin is
-/// worthless if a reset can lose it between the key being installed and the
-/// first release.
-///
-/// On success the fingerprint is also carried into every file a later
-/// rotation opens ([`KEY_PIN_CARRY`]); on failure nothing is carried, so a
-/// pin that did not land is not written by a later rotation either.
+/// Durably record the release-key fingerprint a boot provisioned. The next
+/// boot's [`replay_boot`] hands it back, and a different key is refused. On
+/// success it is also carried into every later file ([`KEY_PIN_CARRY`]); a
+/// pin that did not land is not carried.
 pub fn log_operator_key_pin_durable(
     fp: &[u8; OPERATOR_KEY_FP_BYTES],
 ) -> Result<usize, LogStorageError> {
@@ -2734,7 +2208,7 @@ pub fn logger_carry_key_pin(fp: &[u8; OPERATOR_KEY_FP_BYTES]) {
 /// `Ok` for OTHER records (for the release nonce floor that `Ok` would
 /// advance the in-memory floor with nothing on disk;
 /// `verify_operator_release` refuses on `Err`). `Ok(None)`: the logger is
-/// off, as before (the flush reports it).
+/// off (the flush reports it).
 fn push_durable(payload: [u8; LOG_PAYLOAD_BYTES]) -> Result<Option<u64>, LogStorageError> {
     push_durable_group(&[payload], reserve_admit(&payload))
 }
@@ -2840,10 +2314,6 @@ pub fn log_error(subsystem: u8, error_code: u16, detail: u32) {
     telemetry(LOG_EVT_ERROR, payload);
 }
 
-// ---------------------------------------------------------------------------
-// Analytics view.
-// ---------------------------------------------------------------------------
-
 /// Snapshot of the in-memory analytics counters.
 #[derive(Clone, Copy, Debug)]
 pub struct LoggerAnalytics {
@@ -2899,10 +2369,6 @@ pub fn logger_analytics_reset() {
     LOG_HOLES.store(0, Ordering::Relaxed);
     LOG_INIT_TS.store(now_ticks(), Ordering::Relaxed);
 }
-
-// ---------------------------------------------------------------------------
-// Internals.
-// ---------------------------------------------------------------------------
 
 /// Record one telemetry event in its ring of the record region. No lock, no
 /// allocation and no console: the real-time motor loop and a fault handler
@@ -3038,7 +2504,6 @@ fn busy_clock() -> u64 {
 /// module's own on-disk format promises, instead of inventing a naming
 /// scheme that could drift from it.
 pub fn make_log_path(serial: u32, out: &mut [u8; 17]) {
-    // "/LOG/LOG00000.BIN"  = 17 bytes.
     out.copy_from_slice(b"/LOG/LOG00000.BIN");
     let mut n = serial % LOG_SERIAL_WRAP;
     let digits_start = 8; // "/LOG/LOG" is 8 chars, then 5 digits.
@@ -3054,33 +2519,11 @@ pub fn make_log_path(serial: u32, out: &mut [u8; 17]) {
 /// drift apart: `make_log_path` takes `serial % LOG_SERIAL_WRAP`.
 pub const LOG_SERIAL_WRAP: u32 = 100_000;
 
-// ---------------------------------------------------------------------------
-// Boot replay — the e-stop latch (and the release-nonce floor) survive a
-// reset.
-// ---------------------------------------------------------------------------
-//
-// At boot, the last `SAFETY_ESTOP` in the durable
-// record decides whether the machine starts latched. A session that ended
-// latched starts latched; a log file that exists but cannot be read also starts
-// latched (fail safe); no volume and no log file is a fresh boot. A latch that a
-// power cycle clears is a latch anyone within reach of the plug can clear, and
-// the durable e-stop write exists for exactly the reset that follows it.
-//
-// **It must still run BEFORE `logger_init` — for a different reason now.**
-// Every boot used to start at serial 0 and open it with
-// TRUNCATE, so running after `logger_init` would have erased the very file
-// this reads. `logger_init` no longer reuses a serial that might hold bytes
-// (see `logger_seed_next_serial`/`BootReplay::next_serial`), so a `logger_
-// init` first would no longer destroy anything — but it does not know
-// `next_serial` unless something already ran this scan, and the scan is
-// this replay. The ordering is now "the seed depends on this having run
-// first", not "this must beat a truncation".
-//
-// Read-only, and deliberately not part of `LogStorage`: the recorder's seam
-// stays append-only. Replay is one pass at boot through its own four
-// operations, and the decision (`replay_boot`) is a pure function of what
-// they return, so the host suite can hand it every shape of disk it has to
-// read correctly.
+// Boot replay: the last durable `SAFETY_ESTOP` decides whether the machine
+// starts latched. An unreadable log starts latched; no volume is a fresh boot.
+// Run before `logger_init`: the seed's `next_serial` comes from this scan.
+// Not part of `LogStorage` (the recorder stays append-only). `replay_boot` is
+// a pure function of what the read operations return.
 
 /// `SAFETY_ESTOP` action code of the record written when boot replay restores
 /// the latch. `detail` carries the action code that was replayed, or
@@ -3231,24 +2674,18 @@ impl BootLatch {
     }
 }
 
-/// Everything one boot needs from the durable record, found in a SINGLE walk
-/// over the files — including the
-/// operator-release nonce floor — and replaces the old "every session starts
-/// at serial 0 and truncates it" scheme.
+/// What one boot reads from the durable record in one walk: the latch, the
+/// next serial, the release-nonce floor and the release-key pin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootReplay {
     /// Whether this boot must start with the e-stop latched, and why.
     pub latch: BootLatch,
-    /// The serial the NEW session's `logger_init` must open — one past the
-    /// highest serial found on the medium, so a new session never reuses,
-    /// and therefore never truncates, a serial that may still hold a
-    /// previous session's bytes. `0` on a blank medium.
+    /// One past the highest serial on the medium, so the new file never
+    /// truncates a serial that still holds bytes. `0` on a blank medium.
     pub next_serial: u32,
-    /// The highest operator-release nonce durably recorded before this
-    /// boot, or `0` when none was ever recorded (including a blank or
-    /// unreadable medium) — the same starting value
-    /// `safety::RELEASE_NONCE_FLOOR` already has for a fresh process, so
-    /// seeding with `0` is a no-op rather than a special case.
+    /// Highest operator-release nonce durably recorded, or `0` when none was
+    /// (a blank or unreadable medium included). Seeding with `0` matches a
+    /// fresh `RELEASE_NONCE_FLOOR`.
     pub release_nonce_floor: u64,
     /// The newest release-key fingerprint durably recorded before this boot
     /// ([`SAFETY_OPERATOR_KEY`]), or `None` when no boot ever pinned one.
@@ -3310,13 +2747,8 @@ pub fn replay_boot(src: &mut dyn LogReplaySource) -> BootReplay {
     loop {
         walked += 1;
         match scan_open_log_file_for_boot(src, serial) {
-            // A genuinely corrupt or unreadable file (bad magic, a short
-            // header, an I/O failure) fails the LATCH safe, exactly as
-            // before. It does not touch the nonce or key answers: an
-            // unreadable file's own release history was never trusted to
-            // begin with, and a nonce this walk cannot see is a nonce that
-            // cannot be replayed against by an attacker who could not read
-            // it either.
+            // Unreadable: the latch fails safe. Nonce and key stay unanswered
+            // here; a nonce this walk cannot see cannot be replayed from it.
             Err(_) if latch.is_none() => latch = Some(BootLatch::Unreadable),
             Err(_) => {}
             // A file of an older lap of the names: the history this lineage
@@ -3354,18 +2786,13 @@ pub fn replay_boot(src: &mut dyn LogReplaySource) -> BootReplay {
     }
 }
 
-// REQ: SC-ESTOP-007
-/// Decide the boot latch alone — a thin wrapper over [`replay_boot`] kept for
-/// every existing caller (production and the host suite) that only ever
-/// needed the latch half of this answer.
+/// The boot latch alone, from [`replay_boot`].
 pub fn replay_boot_latch(src: &mut dyn LogReplaySource) -> BootLatch {
     replay_boot(src).latch
 }
 
-/// The last latch-relevant `SAFETY_ESTOP` action, the last
-/// `SAFETY_RELEASE_NONCE` value and the last `SAFETY_OPERATOR_KEY` pin found
-/// in `serial`'s file — one read pass answering all, since [`replay_boot`] needs both from every file it
-/// visits anyway.
+/// The last latch-relevant `SAFETY_ESTOP`, `SAFETY_RELEASE_NONCE` and
+/// `SAFETY_OPERATOR_KEY` in `serial`'s file, one read pass.
 fn scan_open_log_file_for_boot(
     src: &mut dyn LogReplaySource, serial: u32,
 ) -> Result<FileScan, LogStorageError> {
@@ -3381,16 +2808,8 @@ fn scan_open_log_file_body(
     let mut hdr = [0u8; LOG_FILE_HEADER_BYTES];
     let got = read_full(src, &mut hdr)?;
     if got == 0 {
-        // A file that exists but holds nothing at all — a crash between
-        // `open` and the header write, the ONLY way a file this module
-        // creates can be completely empty. Under the append-only numbering
-        // this replaces TRUNCATE-at-serial-0 with, nothing was erased to
-        // produce this: the file below it (if any) still holds whatever it
-        // held before this boot's aborted attempt. So this is not evidence
-        // of corruption and must not fail the latch safe on its own — it
-        // answers "nothing found here", identical to a file that opened
-        // fine and simply never recorded an estop or a release, and the
-        // walk in `replay_boot` falls through to the file below it.
+        // Empty: a crash between `open` and the header write. Not corruption.
+        // The file below still holds what it held, and the walk continues.
         return Ok(FileScan::EMPTY);
     }
     if got != LOG_FILE_HEADER_BYTES || &hdr[0..4] != LOG_FILE_MAGIC {
@@ -3464,38 +2883,13 @@ fn open_log_file(serial: u32) -> Result<(), LogStorageError> {
 /// handle. Everyone else passes `false` and this function emits it, which
 /// keeps the cold-`logger_init` path (below) covered.
 fn open_file(serial: u32, notice_already_written: bool) -> Result<OpenLogFile, LogStorageError> {
-    // The serial wrapped, so this open is about to TRUNCATE a file that already
-    // holds history. Circular is correct for a flight recorder — the most
-    // recent record is the one an investigator wants, and refusing to log
-    // would silence the machine precisely when it has been running longest.
-    // Doing it in silence was not correct: whoever reads the logs afterwards
-    // has no way to tell "nothing happened before this" from "the beginning
-    // was overwritten". So the discard is itself an event.
-    //
-    // WHERE THE BYTES LAND. This used to emit the notice here and then call
-    // `logger_flush` (through a wrapper) to push it out, which pinned the
-    // call ORDER (notice before truncate) but not the DESTINATION. On the
-    // realistic path — a rotation from `logger_flush` — that flush found
-    // `LOG_FILE` already `None`, so it was a no-op and the record reached
-    // disk inside the file this call was about to open: the notice about a
-    // discarded history sat in the file that had just discarded it, saying
-    // nothing an investigator can use.
-    //
-    // The rotate branch of `logger_flush` now does it upstream, while the
-    // old handle is still open, and passes `notice_already_written = true`.
-    // Its one boundary: the notice has to REACH a queue. If this CPU's queue
-    // is at its limit when the rotation triggers, `push_event_at` drops it and
-    // bumps `LOG_DROPPED`, and no amount of flushing recovers it — the drain
-    // that would have made room is the thing that just failed. That case
-    // leaves the `LOG_SAFETY_COUNT` bump as the only trace, same as the cold
-    // path below.
-    // What is left here is the cold path: `logger_init` at a serial already
-    // past the wrap point, where there is no old file to land in anyway.
-    // (`LOG_ACTIVE` is still false there, so `push_event_at` drops the record
-    // before any queue while `LOG_SAFETY_COUNT` still moves —
-    // `log_safety_violation` bumps that counter unconditionally. The counter
-    // is the only durable trace on that path; it is only reachable via
-    // `set_serial_for_test`, since `LOG_SERIAL` does not survive a boot.)
+    // The serial wrapped, so this open TRUNCATEs a file that holds history.
+    // Circular is correct; silence is not, so the discard is `SAFETY_LOG_WRAPPED`.
+    // `logger_flush` writes that notice into the old file and passes
+    // `notice_already_written`. A full queue drops it (`LOG_DROPPED`,
+    // `LOG_SAFETY_COUNT`). The cold `logger_init` path has no old file;
+    // `LOG_ACTIVE` is still false, so the counter is the only trace, and only
+    // `set_serial_for_test` reaches it.
     //
     // Order is still pinned and tested by
     // `the_wrap_notice_is_logged_before_the_truncating_open`, which now also
@@ -3571,10 +2965,6 @@ fn write_file_header(serial: u32, buf: &mut [u8; LOG_FILE_HEADER_BYTES + SNAPSHO
     buf[12..16].copy_from_slice(&(ts as u32).to_le_bytes());
     (LOG_FILE_HEADER_BYTES + n * LOG_RECORD_SIZE, snap)
 }
-
-// ---------------------------------------------------------------------------
-// Helpful test-friendly accessors.
-// ---------------------------------------------------------------------------
 
 /// Records the recorder holds in RAM, every queue's and the flusher's (for
 /// tests / diagnostics).
@@ -3708,18 +3098,16 @@ pub fn cpu_for_test(cpu: Option<usize>) {
     CPU_FOR_TEST.with(|c| c.set(cpu));
 }
 
-/// The receipt index (B3). Each test takes its own device, so the statics the
-/// suites share do not interleave.
+/// Each test takes its own device, so the statics the suites share do not
+/// interleave.
 #[cfg(test)]
 mod receipt_index_tests {
     use super::*;
 
-    /// Timebase ticks in `ms` milliseconds.
     fn ms(n: u64) -> u64 {
         n * (azos_time::TIMER_FREQ / 1000)
     }
 
-    /// An effect payload: kind, class, subject.
     fn payload(kind: u8, class: u8, subject: u16) -> [u8; LOG_PAYLOAD_BYTES] {
         let mut p = [0u8; LOG_PAYLOAD_BYTES];
         p[0] = kind;
@@ -3731,10 +3119,8 @@ mod receipt_index_tests {
     const DRIVE: u8 = 1;
     const STOP: u8 = 0;
 
-    /// A receipt is found by its device and kind, aged against the instant
-    /// asked, with the contrary kind's age beside it. **Canary.** Key the
-    /// cell by `subject` alone in `receipt_cell`: the second device below
-    /// answers the first one's receipt, red.
+    /// Canary: key `receipt_cell` by `subject` alone and the second device
+    /// answers the first one's receipt.
     #[test]
     fn a_receipt_is_found_by_device_and_kind() {
         let (a, b) = ((1u16 << 8) | 5, (1u16 << 8) | 6);
@@ -3745,11 +3131,8 @@ mod receipt_index_tests {
         assert_eq!(receipt_ages_at(b, DRIVE, ms(350)), (NO_RECEIPT_AGE, NO_RECEIPT_AGE), "another wheel");
     }
 
-    /// A later receipt of the contrary kind is younger than the receipt it
-    /// contradicts, and a newer receipt of the kind itself replaces the age.
-    /// A late-noted older receipt (a slower hart) does not take the cell back.
-    /// **Canary.** Store instead of `fetch_max` in `receipt_note`: the stale
-    /// note below turns the age back, red.
+    /// Canary: `receipt_note` stores instead of `fetch_max`, so a stale note
+    /// turns the age back.
     #[test]
     fn the_newest_receipt_of_each_kind_is_kept() {
         let d = (2u16 << 8) | 1;
@@ -3762,9 +3145,8 @@ mod receipt_index_tests {
         assert_eq!(receipt_ages_at(d, DRIVE, ms(300)), (50, 100), "a stale note does not regress it");
     }
 
-    /// A coordinate the index does not hold has no receipt, and noting one
-    /// writes nothing anywhere else. **Canary.** Drop the bound on `subject`
-    /// in `receipt_cell`: the note lands in the next kind's cells, red.
+    /// Canary: drop the `subject` bound in `receipt_cell` and the note lands
+    /// in the next kind's cells.
     #[test]
     fn coordinates_outside_the_index_leave_no_receipt() {
         let edge = (3u16 << 8) | (RECEIPT_SUBJECTS as u16 - 1);
@@ -3779,8 +3161,6 @@ mod receipt_index_tests {
         assert_eq!(receipt_ages_at(edge, DRIVE, ms(20)), (10, NO_RECEIPT_AGE), "the last device is held");
     }
 
-    /// The tick-to-millisecond conversion is exact, rounds down, never
-    /// overflows and reads a receipt from the future as age 0.
     #[test]
     fn age_is_exact_and_bounded() {
         let f = azos_time::TIMER_FREQ;
