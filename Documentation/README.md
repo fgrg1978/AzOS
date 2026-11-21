@@ -36,6 +36,7 @@ is a one-file map that links into the pages below.
 
 | Document | What it covers |
 |---|---|
+| [accelerators.md](accelerators.md) | The accelerator contract: classes, job rings, admission, isolation, backends. |
 | [hal.md](hal.md) | The arch trait surface, the facade, the ISA extension model, the per-ISA layout and the generic trap layer. |
 | [drivers.md](drivers.md) | The driver framework, the two placements, the driver crates. |
 | [contracts/devhost.md](contracts/devhost.md) | The device-host contract: what the kernel side that hosts a driver provides, `DeviceHost`, and what the boundary costs. |

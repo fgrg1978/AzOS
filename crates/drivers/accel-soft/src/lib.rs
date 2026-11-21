@@ -9,10 +9,11 @@ use azos_accel::backend::Backend;
 use azos_accel::class::{backend_id, Class};
 use azos_accel::job::{op, Extent, Job, JobError};
 
-/// Device memory the software backend offers: what a driver's arena may be.
-pub const MEMORY_BYTES: u64 = 1 << 20;
-
-pub struct Soft;
+/// The software backend. It offers `mem_bytes` of "device" memory: what the
+/// reservations of all its contexts may add up to.
+pub struct Soft {
+    pub mem_bytes: u64,
+}
 
 fn split<'a>(arena: &'a mut [u8], job: &Job, ext: Extent) -> Result<(&'a [u8], &'a mut [u8]), JobError> {
     let (i, o) = (usize::try_from(job.in_off).map_err(|_| JobError::Fault)?, usize::try_from(job.out_off).map_err(|_| JobError::Fault)?);
@@ -55,7 +56,7 @@ impl Backend for Soft {
     const CLASS: Class = Class::Npu;
 
     fn memory_bytes(&self) -> u64 {
-        MEMORY_BYTES
+        self.mem_bytes
     }
 
     fn supports(&self, o: u32) -> bool {

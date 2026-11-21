@@ -24,6 +24,8 @@ qpu-live-canary = []
 # context's completions go to the first context's ring.
 arena-canary = []
 isolate-canary = []
+# device-mem: the device offers the configured room whatever its own memory.
+device-mem-canary = []
 
 [dependencies]
 azos_abi = { path = "../abi" }

@@ -49,7 +49,11 @@ pub struct Server<B: Backend, const N: usize> {
 }
 
 impl<B: Backend, const N: usize> Server<B, N> {
-    pub fn new(backend: B, lim: Limits) -> Self {
+    /// The device offers the lesser of its own memory and the configured room.
+    pub fn new(backend: B, mut lim: Limits) -> Self {
+        if !cfg!(feature = "device-mem-canary") {
+            lim.device_mem_bytes = lim.device_mem_bytes.min(backend.memory_bytes());
+        }
         Self { ledger: Ledger::new(B::ID, lim), period_us: lim.period_us, ctx: [const { None }; N], backend }
     }
 

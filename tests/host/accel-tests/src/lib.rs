@@ -12,6 +12,7 @@ use azos_accel_soft::Soft;
 use azos_decision::{Rule, Verdict};
 use std::cell::Cell;
 
+const SOFT: Soft = Soft { mem_bytes: 1 << 20 };
 const LIM: Limits = Limits { device_mem_bytes: 64 * 1024, period_us: 1000, domain_mem_bytes: 32 * 1024, domain_slice_us: 600 };
 
 fn matmul_job(m: u32, n: u32, k: u32) -> Job {
@@ -155,7 +156,7 @@ fn matmul_matches_the_reference() {
     let (a, b) = ([1i8, -2, 3, 4, 5, -6], [7i8, 8, -9, 10, 11, 12]);
     let mut arena = arena_with(&j, &a, &b);
     let mut slice = Slice::new(1000, 1000);
-    let c = serve_one(&mut Soft, &mut slice, &mut arena, &j.to_slot(), clock(1000));
+    let c = serve_one(&mut SOFT, &mut slice, &mut arena, &j.to_slot(), clock(1000));
     assert_eq!((c.tag, c.code), (7, code::OK));
     let mut want = Vec::new();
     for i in 0..2 {
@@ -172,7 +173,7 @@ fn matmul_accumulates_wider_than_its_inputs() {
     let j = matmul_job(1, 1, k);
     let a = vec![127i8; k as usize];
     let mut arena = arena_with(&j, &a, &a);
-    let c = serve_one(&mut Soft, &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
+    let c = serve_one(&mut SOFT, &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
     assert_eq!(c.code, code::OK);
     assert_eq!(out_i32(&arena, &j, 1), vec![127 * 127 * 64]);
 }
@@ -182,7 +183,7 @@ fn conv1d_matches_the_reference() {
     let j = Job { op: op::CONV1D_I8, m: 6, n: 1, k: 3, out_off: 16, ..matmul_job(1, 1, 1) };
     let (x, w) = ([1i8, 2, 3, 4, 5, 6], [1i8, 0, -1]);
     let mut arena = arena_with(&j, &x, &w);
-    let c = serve_one(&mut Soft, &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
+    let c = serve_one(&mut SOFT, &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
     assert_eq!(c.code, code::OK);
     assert_eq!(out_i32(&arena, &j, 4), vec![-2, -2, -2, -2]);
 }
@@ -192,11 +193,11 @@ fn a_past_deadline_and_an_unfit_worst_case_are_refused_before_the_device_runs() 
     let mut j = matmul_job(2, 2, 2);
     j.deadline_ns = 500_000;
     let mut arena = arena_with(&j, &[1; 4], &[1; 4]);
-    let c = serve_one(&mut Soft, &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
+    let c = serve_one(&mut SOFT, &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
     assert_eq!(c.code, code::REFUSED);
     j.deadline_ns = 0;
     j.wcet_us = 2000;
-    let c = serve_one(&mut Soft, &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
+    let c = serve_one(&mut SOFT, &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
     assert_eq!(c.code, code::REFUSED);
     assert!(arena[j.out_off as usize..][..16].iter().all(|&b| b == 0), "nothing ran");
 }
@@ -234,11 +235,11 @@ fn an_unsupported_op_and_a_bad_slot_complete_with_their_code() {
     let mut arena = vec![0u8; 4096];
     let mut j = matmul_job(2, 2, 2);
     j.op = 77;
-    let c = serve_one(&mut Soft, &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
+    let c = serve_one(&mut SOFT, &mut Slice::new(1000, 1000), &mut arena, &j.to_slot(), clock(1000));
     assert_eq!(c.code, code::UNSUPPORTED);
     let mut s = j.to_slot();
     s[7] = 9;
-    assert_eq!(serve_one(&mut Soft, &mut Slice::new(1000, 1000), &mut arena, &s, clock(1000)).code, code::BAD_ARGUMENT);
+    assert_eq!(serve_one(&mut SOFT, &mut Slice::new(1000, 1000), &mut arena, &s, clock(1000)).code, code::BAD_ARGUMENT);
 }
 
 mod serve_tests {
@@ -274,7 +275,7 @@ mod serve_tests {
     }
 
     fn server() -> Server<Soft, 4> {
-        Server::new(Soft, LIM)
+        Server::new(SOFT, LIM)
     }
 
     fn submit(c: &Client, j: &Job) {
@@ -403,5 +404,14 @@ mod serve_tests {
         submit(&c, &matmul_job(2, 2, 2));
         s.poll(clock(1000), |a| woken.push(a));
         assert_eq!(woken.len(), 1);
+    }
+
+    #[test]
+    fn the_device_offers_the_lesser_of_its_memory_and_the_configured_room() {
+        let mut s: Server<Soft, 2> = Server::new(Soft { mem_bytes: 8192 }, LIM);
+        let big = client(1, 16 * 1024, 100);
+        assert_eq!(s.attach(big.at, |_| {}).unwrap_err().reason, reason::DEVICE_MEMORY);
+        let fits = client(1, 8192, 100);
+        assert!(s.attach(fits.at, |_| {}).is_ok());
     }
 }
