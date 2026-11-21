@@ -1,38 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Effect leases: the table behind a non-Safe effect that holds only while its
-//! holder keeps commanding (design: `Documentation/design/effect-leases.md`).
+//! Effect leases: a non-Safe effect holds only while its holder keeps
+//! commanding. Keyed by (holder, kind, subject); it holds at exactly
+//! `armed + period` and lapses one tick later. The table decides and drives
+//! nothing.
 //!
-//! A lease is keyed by (holder, kind, subject), carries a renewal period and
-//! the Safe op to drive when it lapses, and expires when `now > deadline`:
-//! at exactly `armed + period` it holds, one tick later it has lapsed. The
-//! table decides and reports; it drives nothing, takes no lock and depends on
-//! nothing of the effect gate, so the gate's wiring (phase 2) is a caller of
-//! these functions and nothing here changes when the gate does.
-//!
-//! # Time
-//!
-//! Ticks are the caller's (the timer ticks the gate already reads), passed as
-//! `Option<u64>`: `None` is a clock that is not set yet. With no clock nothing
-//! expires by time, and a lease armed or renewed then is stamped by the first
-//! [`LeaseTable::expire_check`] that has one. [`LeaseTable::revoke`] needs no
-//! clock. Every sum saturates: a period or a deadline too large to matter is a
-//! deadline that is never reached, never a wrapped small one.
-//!
-//! # Concurrency
-//!
-//! Lock-free, callable from the timer interrupt. A slot's `state` word is
-//! `generation << 2 | FREE / ARMED / BUSY`; whoever changes a slot first takes
-//! it with one compare-and-swap (ARMED to BUSY), so a renewal and an expiry
-//! race for it and exactly one wins: a lapse fires once, and a renewal that
-//! lost learns it ([`RenewError::Stale`]). The generation moves on at every
-//! free, so a [`Handle`] kept past the lease's end never touches the slot's
-//! next lease.
-//!
-//! `next_due` is a hint, never above the earliest deadline of a live lease
-//! (0 while one is unstamped or being changed), so the tick's check is one
-//! load and a compare; the sweep recomputes it and loses its store to a
-//! concurrent arm or an earlier renewal, so the hint is only ever too early.
+//! Ticks are the caller's `Option<u64>`. `None` expires nothing by time; a
+//! lease armed then is stamped by the first [`LeaseTable::expire_check`] with
+//! a clock. Sums saturate, so a deadline never wraps to a small one.
+//! Lock-free: `state` is `generation << 2 | FREE / ARMED / BUSY`, taken by one
+//! compare-and-swap, so a lapse fires once. A [`Handle`] past the lease's end
+//! misses the slot's next lease. `next_due` is a hint and only ever too early.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 

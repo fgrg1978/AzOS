@@ -18,7 +18,7 @@
 //!    addresses the module window gives them (Kconfig `LX_MODULE_WINDOW_*`,
 //!    mapped exactly there with `MapFlags::EXACT` while the verify token
 //!    is live), resolve its imports against this server's export table and
-//!    relocate it (`crates/core/lx-loader`);
+//!    relocate it (`crates/drivers/lx/loader`);
 //! 5. `DOMAIN_MODULE_MAP_X`: the kernel flips the text region read-write to
 //!    read-execute (never both);
 //! 6. call the module's `lxtest_init` and compare its result with the value

@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The resource-partition tag follows the task (riscv64 Ssqosid `srmcfg`;
-//! aarch64 MPAM and x86_64 RDT answer "no tagging" until they implement
-//! `Cpu::qos_max_partition`/`Cpu::set_qos_tag`).
+//! The resource-partition tag follows the task (`azos_arch_api::qos`: riscv64
+//! Ssqosid `srmcfg`, aarch64 MPAM, x86_64 RDT CLOS).
 //!
 //! Every memory request a hart issues carries a small id that a cache or
 //! bandwidth controller apportions by. A task's id is its Domain's
-//! `partition_id` (`domain::partition_of`): the `partition_id` of its topology
-//! task row, inherited by a child Domain. On a context switch the incoming
-//! task's id is made the hart's ([`HartTags::retag`], called from
-//! `asid::prepare_switch`, the one place all three switch sites pass
-//! through), and only when it differs from what this hart already holds: a
-//! kernel with no partitioned row writes the tag once per hart (the first
-//! switch-in, since the CSR's reset value is the hardware's, not ours).
+//! `partition_id` (`domain::partition_of`): the tag in force for the
+//! `partition_id` of its topology task row ([`effective`]), inherited by a
+//! child Domain. On a context switch the incoming task's id is made the
+//! hart's ([`HartTags::retag`], called from `asid::prepare_switch`, the one
+//! place all three switch sites pass through), and only when it differs from
+//! what this hart already holds: a kernel with no partitioned row writes the
+//! tag once per hart (the first switch-in, since the register's reset value
+//! is the hardware's, not ours).
 //!
 //! The kernel's own work for a task (a syscall, a fault) runs under that
 //! task's tag, as on Linux: it is the task's cache footprint. A kernel task
@@ -67,12 +67,14 @@ impl HartTags {
 /// The tags of every hart (`asid::prepare_switch`).
 pub static TAGS: HartTags = HartTags::new();
 
-/// The partition a Domain actually runs in when its row asks for `want` on a
-/// machine whose hart tags up to `max` (`Cpu::qos_max_partition`): `want`
-/// itself when it fits, or when the machine does not tag at all (`max == 0`:
-/// nothing to alias, and the declared id stays visible to introspection);
-/// the default partition `0` when `want` is above `max`, because a masked
-/// write would put it in another partition's share.
-pub const fn fit(want: u16, max: u16) -> u16 {
-    if max != 0 && want > max { 0 } else { want }
+/// The tag a Domain whose row asks for `want` runs under on `c`
+/// (`azos_arch_api::qos::tag`), or the default partition when it does not
+/// fit (refused, never masked). On a machine whose controller isolates,
+/// only an id the plan holds (`planned`) is tagged: an unplanned id keeps
+/// the reset share, the whole cache, and would overlap every planned slice.
+pub const fn effective(want: u16, c: azos_arch_api::qos::Controller, planned: bool) -> u16 {
+    match azos_arch_api::qos::tag(want, c.tag_max) {
+        Ok(t) if !c.isolates() || planned || cfg!(feature = "qos-unplanned-tag-canary") => t,
+        _ => 0,
+    }
 }

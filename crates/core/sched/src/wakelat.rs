@@ -28,7 +28,7 @@ pub static LONG: AtomicU32 = AtomicU32::new(0);
 pub static LONG_RANG: AtomicU32 = AtomicU32::new(0);
 /// Worst delay seen, in CLINT ticks.
 pub static MAX_DELAY: AtomicU64 = AtomicU64::new(0);
-/// Identity of the worst case: tid, the `ready_site` byte (site | hart<<4)
+/// Identity of the worst case: tid, the `ready_site` tag (site | hart<<4)
 /// that armed it, and the hart that finally dispatched it.
 ///
 /// A bare maximum says a wake was slow; it does not say whether the same
@@ -99,7 +99,7 @@ pub fn measure(idx: usize) {
     }
 }
 
-/// `(tid, ready_site_byte, dispatching_hart, b1, b2, b4, b8)`
+/// `(tid, ready_site_tag, dispatching_hart, b1, b2, b4, b8)`
 pub fn worst() -> (u32, u32, u32, u32, u32, u32, u32) {
     (MAX_TID.load(Ordering::Relaxed),
      MAX_SITE.load(Ordering::Relaxed),
