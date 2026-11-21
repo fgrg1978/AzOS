@@ -58,7 +58,7 @@ builder::const AUTORUN_SERVER_PRIORITY	const AUTORUN_SERVER_PRIORITY: u8 = 15
 builder::const BEHAVIOR_ROW	const BEHAVIOR_ROW: bool = azos_limits::USERSPACE_BEHAVIOR
 builder::const BUILTIN_DEVICE_ROWS	#[cfg(feature = "qemu-devices")] const BUILTIN_DEVICE_ROWS: &[(&[u8], &[u8])] = &[(b"virtio-blk", b"...#f422e75fef
 builder::const BUILTIN_DEVICE_ROWS#2	#[cfg(not(feature = "qemu-devices"))] const BUILTIN_DEVICE_ROWS: &[(&[u8], &[u8])] = &[]
-builder::const BUSYBOX_ROW	const BUSYBOX_ROW: bool = cfg!(feature = "personality-linux") && (cfg!(feature = "linux-busybox-test...#4ecf4af3dc
+builder::const BUSYBOX_ROW	const BUSYBOX_ROW: bool = (cfg!(feature = "linux-busybox-test") || azos_limits::BUSYBOX) && azos_limits::PERSONALITY_LINUX
 builder::const BUZZDRV_ROW	const BUZZDRV_ROW: bool = azos_limits::USERSPACE_BUZZDRV
 builder::const BUZZER_START_HOST	const BUZZER_START_HOST: Host = if cfg!(feature = "buzzer-kernel") { Host::Kernel } else { Host::Ring3 }
 builder::const CLIENT_SERVICE_PRIORITY	const CLIENT_SERVICE_PRIORITY: u8 = 25

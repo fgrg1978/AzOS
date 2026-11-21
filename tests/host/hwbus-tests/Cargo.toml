@@ -18,7 +18,7 @@ description = "Host-side tests for crates/drivers/hwbus (patterns, match tables,
 [dependencies]
 # With the foreign binding: this suite pins the foreign-driver rules (the
 # lx table's own ids, the bus-master refusal, one server per device). The
-# build without it is the one soc-tests and syscall-tests run.
+# build without it is the one syscall-tests, usb-tests and topology-tests run.
 azos_hwbus = { path = "../../../crates/drivers/hwbus", features = ["foreign"] }
 azos_lx_ids = { path = "../../../crates/drivers/lx/ids" }
 
