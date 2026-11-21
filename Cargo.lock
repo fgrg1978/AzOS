@@ -127,7 +127,7 @@ version = "0.1.0"
 dependencies = [
  "azos_crypto",
  "azos_drvkit",
- "azos_lx_loader",
+ "azos_relobj",
 ]
 
 [[package]]
@@ -1021,10 +1021,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "azos_lx_loader"
-version = "0.1.0"
-
-[[package]]
 name = "azos_mm"
 version = "0.1.0"
 dependencies = [
@@ -1166,6 +1162,10 @@ dependencies = [
  "azos_wcet",
  "azos_wdt",
 ]
+
+[[package]]
+name = "azos_relobj"
+version = "0.1.0"
 
 [[package]]
 name = "azos_rings"

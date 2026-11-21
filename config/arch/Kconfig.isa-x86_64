@@ -878,6 +878,69 @@ choice
 endchoice
 
 choice
+    prompt "RDT allocation (CAT L3 masks, MBA, IA32_PQR_ASSOC CLOS)"
+    default X86_RDT_PROBE
+    help
+      Intel Resource Director Technology allocation, and AMD's L3 allocation
+      on the same leaf: the CLOS field of IA32_PQR_ASSOC (0xC8F, bits 63:32)
+      is the partition tag the scheduler writes on a context switch from the
+      incoming task's Domain `partition_id` (`Cpu::set_qos_tag`). Each CLOS of
+      the boot's partition plan (arch/api/src/qos.rs) gets an equal,
+      disjoint, contiguous slice of the L3 ways in IA32_L3_QOS_MASK_n
+      (0xC90 + n), CLOS 0 the first; each hart writes its cache domain's
+      masks before its first tag after the plan changes. With QOS_BW_MAX_PCT,
+      Intel MBA (IA32_L2_QoS_Ext_BW_Thrtl_n, 0xD50 + n) caps each non-default
+      CLOS. CPUID.(7,0):EBX[15] PQE, CPUID.(0x10,0):EBX[1] L3 CAT and
+      CPUID.(0x10,1) (CBM length, highest COS) and (0x10,3) (MBA). A CLOS
+      above the highest COS is refused, never masked. QEMU TCG models none of
+      it. n: nothing is read or written. require: a CPU without L3 CAT is
+      refused.
+
+    config X86_RDT_NEVER
+        bool "n: never use it"
+    config X86_RDT_PROBE
+        bool "probe: use it when the boot finds it, fall back otherwise"
+    config X86_RDT_REQUIRE
+        bool "require: baseline; refuse to boot without it"
+endchoice
+
+choice
+    prompt "IBPB (indirect branch prediction barrier) for time protection"
+    default X86_IBPB_PROBE
+    help
+      IA32_PRED_CMD (0x49) bit 0 on a switch between two time-protected
+      Domains (TIME_PROTECTION): branch predictions made before it do not
+      steer indirect branches after it. CPUID.(7,0):EDX[26] (Intel) or
+      CPUID.80000008H:EBX[12] (AMD); the MSR is written only when one says
+      so (there is no MSR fault fixup). n: never written, the record says no
+      branch flush. require: a CPU without it is refused.
+
+    config X86_IBPB_NEVER
+        bool "n: never use it"
+    config X86_IBPB_PROBE
+        bool "probe: use it when the boot finds it, fall back otherwise"
+    config X86_IBPB_REQUIRE
+        bool "require: baseline; refuse to boot without it"
+endchoice
+
+choice
+    prompt "L1D flush (IA32_FLUSH_CMD) for time protection"
+    default X86_L1D_FLUSH_PROBE
+    help
+      IA32_FLUSH_CMD (0x10B) bit 0 on a switch between two time-protected
+      Domains (TIME_PROTECTION): writes back and invalidates the L1 data
+      cache. CPUID.(7,0):EDX[28]. n: never written, the record says no L1D
+      flush. require: a CPU without it is refused.
+
+    config X86_L1D_FLUSH_NEVER
+        bool "n: never use it"
+    config X86_L1D_FLUSH_PROBE
+        bool "probe: use it when the boot finds it, fall back otherwise"
+    config X86_L1D_FLUSH_REQUIRE
+        bool "require: baseline; refuse to boot without it"
+endchoice
+
+choice
     prompt "WAITPKG (UMONITOR/UMWAIT/TPAUSE)"
     default X86_WAITPKG_PROBE
     help

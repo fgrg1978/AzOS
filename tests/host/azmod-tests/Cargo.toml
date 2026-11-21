@@ -13,7 +13,7 @@ azos_azmod = { path = "../../../crates/core/azmod" }
 azos_crypto = { path = "../../../crates/core/crypto" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_drvkit = { path = "../../../crates/drivers/kit" }
-azos_lx_loader = { path = "../../../crates/core/lx-loader" }
+azos_relobj = { path = "../../../crates/core/relobj" }
 azos_ina219 = { path = "../../../crates/drivers/ina219" }
 azos_ina219_az = { path = "../../../crates/drivers/ina219/az" }
 

@@ -1,0 +1,19 @@
+[package]
+name = "azos_relobj"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = """
+The relocatable-object loader: parses an ELF64 ET_REL object, lays its
+allocated sections out into a text region and a data region, resolves
+undefined symbols through a caller-supplied table, and applies the riscv64,
+aarch64 and x86_64 relocation subset small-code-model `-fno-pic` objects need.
+An object format adds its section policy and a text pass through hooks. Pure
+logic, no_std, no allocation and no syscalls: the host owns the memory and asks
+the kernel to make the text executable. Used by the native module host
+(azos_azmod) and by the Linux driver layer (crates/drivers/lx/loader).
+Host-tested by tests/host/azmod-tests and tests/host/lx-loader-tests.
+"""
+
+[dependencies]

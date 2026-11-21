@@ -43,6 +43,13 @@ pub mod preempt_core;
 pub mod preempt {
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    /// Preemption off for a window: nothing to hold off on the host.
+    pub struct CriticalSection;
+
+    pub fn critical_section() -> CriticalSection {
+        CriticalSection
+    }
+
     static DEPTH: AtomicU32 = AtomicU32::new(0);
 
     /// Matches the real `preempt::depth()` signature exactly, so `wait.rs`
@@ -73,5 +80,12 @@ pub mod spinlock {
         pub fn lock(&self) -> std::sync::MutexGuard<'_, T> {
             self.inner.lock().unwrap_or_else(|e| e.into_inner())
         }
+
+        /// No interrupts on the host: the same exclusion as `lock`.
+        pub fn lock_irqsave(&self) -> std::sync::MutexGuard<'_, T> {
+            self.lock()
+        }
     }
 }
+
+pub use spinlock::SpinLock;

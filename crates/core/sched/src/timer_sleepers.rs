@@ -771,7 +771,7 @@ struct LostNote {
     armed: Option<u64>,
     word: u32,
     reason: Option<u64>,
-    site: u8,
+    site: crate::task::ready_site::Tag,
     pops: u32,
     name: [u8; 16],
 }

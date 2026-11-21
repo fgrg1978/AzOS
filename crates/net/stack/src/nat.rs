@@ -356,7 +356,7 @@ impl Inner {
             let taken = (base..base + WAYS).any(|i| {
                 let e = &self.ents[i];
                 i != v && e.live(now) && e.proto == k.proto && e.wan_port == p
-            });
+            }) || (!cfg!(feature = "nat-local-port-canary") && local_port_taken(p));
             if !taken {
                 wan_port = Some(p);
                 self.cursor = self.cursor.wrapping_add(n as u32 + 1);
@@ -380,6 +380,21 @@ impl Inner {
 
 static NAT: SpinLock<Inner> = SpinLock::new(Inner::new());
 static MASQUERADE: AtomicBool = AtomicBool::new(azos_limits::NET_NAT);
+
+/// Does this stack use `port` itself (a bound UDP socket, a TCP connection or
+/// listener, the resolver's query port, the NTP client's)? A reply to it would
+/// match a mapping and go to the LAN host, and the mapping would take its traffic.
+fn local_port_taken(port: u16) -> bool {
+    crate::udp::port_bound(port)
+        || crate::tcp::port_in_use(port)
+        || crate::dns::active_port() == port
+        || port == crate::udp::NTP_CLIENT_PORT
+}
+
+/// Test-only: pin the hash seed, so the port a flow is given repeats.
+pub fn pin_seed_for_test(seed: u64) {
+    NAT.lock().seed = seed | 1;
+}
 
 /// Is the masquerade on (Kconfig `NET_NAT`)? One relaxed load.
 #[inline(always)]

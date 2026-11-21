@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 950. Domains: 11.
+Options and choices: 975. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 913 | 250 | 37 | 0 |
-| robot | 946 | 287 | 4 | 32 |
-| industrial | 914 | 273 | 36 | 0 |
-| automotive | 913 | 275 | 37 | 0 |
-| firmware | 867 | 197 | 83 | 0 |
-| iot-hmi | 913 | 273 | 37 | 0 |
-| wearable | 867 | 209 | 83 | 0 |
-| gateway | 913 | 268 | 37 | 0 |
-| desktop | 913 | 284 | 37 | 0 |
-| server | 913 | 280 | 37 | 0 |
-| microvm | 913 | 233 | 37 | 0 |
+| generic | 938 | 252 | 37 | 0 |
+| robot | 971 | 289 | 4 | 32 |
+| industrial | 939 | 276 | 36 | 0 |
+| automotive | 938 | 278 | 37 | 0 |
+| firmware | 892 | 200 | 83 | 0 |
+| iot-hmi | 938 | 276 | 37 | 0 |
+| wearable | 892 | 212 | 83 | 0 |
+| gateway | 938 | 271 | 37 | 0 |
+| desktop | 938 | 287 | 37 | 0 |
+| server | 938 | 283 | 37 | 0 |
+| microvm | 938 | 236 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -233,6 +233,9 @@ On by default in exactly one domain, available in others:
 | `A64_LSE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_LSE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_LSE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MPAM_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MPAM_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_MPAM_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_MTE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_MTE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_MTE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -261,6 +264,9 @@ On by default in exactly one domain, available in others:
 | `A64_SHA2_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_SHA2_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_SHA2_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_SPECRES_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_SPECRES_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `A64_SPECRES_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_SVE_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_SVE_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `A64_SVE_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -281,9 +287,11 @@ On by default in exactly one domain, available in others:
 | choice | Branch target identification (FEAT_BTI) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | CRC32 instructions (FEAT_CRC32) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | EL0 kernel-half access disable (FEAT_E0PD) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | FEAT_SPECRES prediction restriction (CFP/DVP/CPP RCTX) for time protection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Guarded control stack (FEAT_GCS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Hardware Access flag update (FEAT_HAFDBS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | LSE atomics (FEAT_LSE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | MPAM partition id (MPAM0_EL1/MPAM1_EL1 PARTID) and MSC cache portions | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Memory tagging (FEAT_MTE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | POE (stage-1 permission overlays, FEAT_S1POE) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Performance Monitors (PMUv3: cycle counter, instructions, one event) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -310,6 +318,9 @@ On by default in exactly one domain, available in others:
 | `RV_AIA_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RV_AIA_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `RV_AIA_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_CBQRI_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `RV_CBQRI_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `RV_CBQRI_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RV_H_NEVER` | n: never use it | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● |
 | `RV_H_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RV_H_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -379,6 +390,7 @@ On by default in exactly one domain, available in others:
 | `RV_ZKR_PROBE` | probe: use it when the boot finds it, fall back otherwise | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `RV_ZKR_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | AIA (APLIC + IMSIC interrupt controller) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
+| choice | CBQRI capacity controllers (cache block masks per RCID) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
 | choice | H (hypervisor extension) | ● NEVER | ● NEVER | ● PROBE | ● PROBE | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER | ● NEVER |
 | choice | Performance counters (SBI PMU, Zicntr cycle and instret) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
 | choice | Sscofpmf (counter-overflow interrupt) | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE | ● PROBE |
@@ -462,6 +474,9 @@ On by default in exactly one domain, available in others:
 | `X86_GBPAGES_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_GBPAGES_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_GBPAGES_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_IBPB_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_IBPB_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_IBPB_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_INVARIANT_TSC_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_INVARIANT_TSC_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_INVARIANT_TSC_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -472,6 +487,9 @@ On by default in exactly one domain, available in others:
 | `X86_INVPCID_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_INVPCID_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_KERNEL_GLOBAL_PAGES` | Global (G) kernel leaves | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_L1D_FLUSH_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_L1D_FLUSH_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_L1D_FLUSH_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_LA57_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_LA57_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_LA57_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -502,6 +520,9 @@ On by default in exactly one domain, available in others:
 | `X86_RDSEED_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_RDSEED_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_RDSEED_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_RDT_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_RDT_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_RDT_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_SHA_NI_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_SHA_NI_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_SHA_NI_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -563,10 +584,12 @@ On by default in exactly one domain, available in others:
 | choice | CET shadow stack | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | FMA3 (fused multiply-add) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | FSGSBASE (rd/wrgsbase) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | IBPB (indirect branch prediction barrier) for time protection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | INVLPGB (broadcast TLB invalidation) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | INVPCID (targeted TLB invalidation) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Intel VMX hypervisor (VMX, EPT, VMLAUNCH) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Invariant TSC | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | L1D flush (IA32_FLUSH_CMD) for time protection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | LA57 (5-level paging) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | LAPIC TSC-deadline timer | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | MOVBE (byte-swapping load/store) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -578,6 +601,7 @@ On by default in exactly one domain, available in others:
 | choice | Performance counters (Intel architectural PMU, AMD core counters) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | RDRAND (DRBG output) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | RDSEED (conditioned entropy) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | RDT allocation (CAT L3 masks, MBA, IA32_PQR_ASSOC CLOS) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | SHA-NI (SHA-1/SHA-256 instructions) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | SMAP (supervisor-mode access prevention) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | SMEP (supervisor-mode execution prevention) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -644,7 +668,6 @@ On by default in exactly one domain, available in others:
 | `CHAOS` | Fault injection (chaos=&lt;point&gt;:&lt;rate&gt; on the kernel command line) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `FLIGHT_TOOL_DRIVETRAIN` | Gate kernel: the drivetrain belongs to FLIGHT.ELF | — | ○ | — | — | — | — | — | — | — | — | — |
 | `KTEST` | In-kernel tests (ktest): run every registered test at boot, then power off | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `KTEST_BENCH` | In-kernel microbenchmarks in ktest (spin lock, decision record, IPC across CPUs, ports, wakes) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KTEST_SEMIHOSTING_EXIT` | ktest runner leaves QEMU through semihosting SYS_EXIT (aarch64) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `LAT_FAT_SMOKE` | Gate kernel: the latency smoke with its disk load through FAT32 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `PROFILER_PMU` | Profiler: sample on a PMU cycle-counter overflow | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -865,8 +888,10 @@ On by default in exactly one domain, available in others:
 | `KASLR_PROBE` | probe: slide when the boot finds a seed, else run at the link address | ● | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KASLR_REQUIRE` | require: refuse to boot without a seed | ○ | ○ | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● |
 | `PT_PROTECTION_SOFT` | Page-table pool: software write window where the CPU has no supervisor key | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `QOS_PARTITION_REFUSE` | Refuse a partitioned row the hardware cannot isolate | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `SLAB_HARDENED` | Harden the slab and buddy free lists (obfuscated links, safe unlink) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `SYSCALL_VDSO_ONLY` | Native syscalls only from their vDSO entry (call-site check) | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `TIME_PROTECTION` | Time protection between opted-in Domains | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USER_ALLOC_GUARD_PAGES` | Ring-3 allocator: guard pages around blocks and large allocations | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `USER_ALLOC_POISON_FREED` | Ring-3 allocator: poison freed chunks and check the poison | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `USER_ALLOC_RANDOMIZE` | Ring-3 allocator: randomize chunk placement | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
