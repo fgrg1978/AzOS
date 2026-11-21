@@ -465,11 +465,12 @@ config TIME_PROTECTION
     bool "Time protection between opted-in Domains"
     default n
     help
-      A topology row with `time_protection = true` puts its Domain (and the
-      Domains created beneath it) in a protected group. When a hart
-      switches into a protected Domain and the last protected Domain whose
-      state it still holds is of another group (whatever ran in between),
-      the switch flushes what the CPU allows: the L1 data cache (x86_64
+      A topology row with `time_protection = true` time-protects its Domain
+      (and each Domain created beneath it, a fork or a spawn) from every
+      other time-protected Domain. When a hart switches into a protected
+      Domain and the last protected Domain whose state it still holds is
+      another one (whatever ran in between), the switch flushes what the
+      CPU allows: the L1 data cache (x86_64
       X86_L1D_FLUSH), the branch predictors (x86_64 X86_IBPB, aarch64
       A64_SPECRES; riscv64 has no architected way), and counts the cache
       partitions of step QOS_PARTITION when the two Domains hold distinct

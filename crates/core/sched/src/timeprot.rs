@@ -2,17 +2,18 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Time protection between opted-in Domains (Kconfig `TIME_PROTECTION`).
 //!
-//! A row with `time_protection = true` puts its Domain, and the Domains
-//! created beneath it, in a group (`domain::set_time_protection`). Each hart
-//! remembers the last protected Domain whose state it still holds: its group,
-//! its partition and whether that partition is isolated ([`Last`]). Switching
-//! into a protected Domain of another group runs the flushes the CPU has
+//! A row with `time_protection = true` time-protects its Domain, and each
+//! Domain created beneath it, from every other time-protected Domain
+//! (`domain::set_time_protection`; a Domain is its own group, its threads
+//! share it). Each hart remembers the last protected Domain whose state it
+//! still holds: its group, its partition and whether that partition is
+//! isolated ([`Last`]). Switching into another protected Domain runs the flushes the CPU has
 //! (`Cpu::time_protect`: L1D, branch predictors), counts the cache partition
 //! when both Domains hold distinct isolated ones, and pads the switch to
 //! Kconfig `TIME_PROTECTION_PAD_NS`. Whatever ran between them (an
 //! unprotected Domain, the idle task) does not reset the memory, so
 //! A, idle, B still protects A from B. An unprotected Domain is not
-//! protected from: opting in is per pair of groups.
+//! protected from: both Domains of a pair opt in.
 //!
 //! The record (`Rule::TimeProtection`) is written the first time each
 //! mechanism set runs for a Domain, not on every switch: Admit with the set,
@@ -42,7 +43,7 @@ pub static OVERRUNS: AtomicU64 = AtomicU64::new(0);
 /// (`domain::tp_any`)?
 #[inline(always)]
 pub fn armed() -> bool {
-    ON && domain::tp_any()
+    (ON || cfg!(feature = "tp-armed-without-kconfig-canary")) && domain::tp_any()
 }
 
 /// What a hart holds of the last protected Domain that ran on it.

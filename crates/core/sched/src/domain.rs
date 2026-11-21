@@ -373,9 +373,6 @@ struct Domain {
     /// The hardware resource partition its tasks run under ([`set_partition`]).
     /// Atomic: the context-switch path of any hart reads it ([`partition_of`]).
     partition: AtomicU16,
-    /// The time-protection group it is in ([`set_time_protection`]): the key
-    /// of the Domain whose row opted in; [`NONE`] for none.
-    tp_group: AtomicU32,
     /// The mechanism sets a `time-protection` record was written for, one bit
     /// per set ([`note_time_protection`]).
     tp_noted: AtomicU16,
@@ -417,7 +414,6 @@ impl Domain {
             pressure_port: SpinLock::new(None),
             login_grant: SpinLock::new(None),
             partition: AtomicU16::new(0),
-            tp_group: AtomicU32::new(NONE),
             tp_noted: AtomicU16::new(0),
             flags: AtomicU32::new(0),
             page_cap: AtomicU32::new(0),
@@ -484,6 +480,9 @@ const FLAG_HANDLE_MINTED: u32 = 2;
 /// [`Domain::flags`]: its partition has a cache share no other partition
 /// holds (`azos_arch_api::qos::isolation` passed when it was installed).
 const FLAG_ISOLATED: u32 = 4;
+/// [`Domain::flags`]: the Domain is time-protected from every other
+/// time-protected Domain ([`set_time_protection`]).
+const FLAG_TIME_PROTECT: u32 = 8;
 
 /// Table index of `key` (what the capability store indexes its tables by).
 #[inline(always)]
@@ -578,17 +577,13 @@ pub fn create_child(parent: Key) -> Option<Key> {
         d.pledge.store(get(parent).map_or(PLEDGE_ALL, |p| p.pledge.load(Ordering::Acquire)), Ordering::Relaxed);
         d.refused.store(0, Ordering::Relaxed);
         // A child runs where its creator does until its own row says
-        // otherwise, isolated as much as its creator, and in its time-protection group.
+        // otherwise, isolated as much as its creator, and time-protected if
+        // its creator is.
         d.partition.store(get(parent).map_or(0, |p| p.partition.load(Ordering::Relaxed)), Ordering::Relaxed);
         *d.pressure_port.lock() = None;
         *d.login_grant.lock() = None;
-        d.flags.store(get(parent).map_or(0, |p| p.flags.load(Ordering::Relaxed) & FLAG_ISOLATED), Ordering::Relaxed);
-        let group = if cfg!(feature = "tp-group-not-inherited-canary") {
-            NONE
-        } else {
-            get(parent).map_or(NONE, |p| p.tp_group.load(Ordering::Relaxed))
-        };
-        d.tp_group.store(group, Ordering::Relaxed);
+        let kept = if cfg!(feature = "tp-group-not-inherited-canary") { FLAG_ISOLATED } else { FLAG_ISOLATED | FLAG_TIME_PROTECT };
+        d.flags.store(get(parent).map_or(0, |p| p.flags.load(Ordering::Relaxed) & kept), Ordering::Relaxed);
         d.tp_noted.store(0, Ordering::Relaxed);
         // A narrowed page limit binds every Domain created beneath (each on
         // its own, not their sum). Canary `narrow-cap-not-inherited-canary`:
@@ -1555,16 +1550,18 @@ pub fn isolated(key: Key) -> bool {
     key != NONE && DOMAINS.get(index(key)).is_some_and(|d| d.flags.load(Ordering::Relaxed) & FLAG_ISOLATED != 0)
 }
 
-/// Put the domain `key` names in its own time-protection group (its row
-/// opted in), or take it out of any. A Domain created beneath it inherits
-/// the group.
+/// Time-protect the domain `key` names from every other time-protected
+/// Domain (its row opted in), or stop. A Domain created beneath it is
+/// time-protected too, as a Domain of its own.
 pub fn set_time_protection(key: Key, on: bool) {
     if let Some(d) = get(key) {
-        d.tp_group.store(if on { key } else { NONE }, Ordering::Relaxed);
-        d.tp_noted.store(0, Ordering::Relaxed);
         if on {
+            d.flags.fetch_or(FLAG_TIME_PROTECT, Ordering::Relaxed);
             TP_ANY.store(true, Ordering::Relaxed);
+        } else {
+            d.flags.fetch_and(!FLAG_TIME_PROTECT, Ordering::Relaxed);
         }
+        d.tp_noted.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1578,14 +1575,13 @@ pub fn tp_any() -> bool {
     TP_ANY.load(Ordering::Relaxed)
 }
 
-/// The time-protection group of the Domain `key` names; [`NONE`] for none.
-/// The switch path's read, like [`partition_of`].
+/// The time-protection group of the Domain `key` names: itself when it is
+/// time-protected, [`NONE`] when not. The switch path's read, like
+/// [`partition_of`].
 #[inline(always)]
 pub fn tp_group(key: Key) -> Key {
-    if key == NONE {
-        return NONE;
-    }
-    DOMAINS.get(index(key)).map_or(NONE, |d| d.tp_group.load(Ordering::Relaxed))
+    let on = key != NONE && DOMAINS.get(index(key)).is_some_and(|d| d.flags.load(Ordering::Relaxed) & FLAG_TIME_PROTECT != 0);
+    if on { key } else { NONE }
 }
 
 /// Note that a protected switch into the Domain `key` names ran the

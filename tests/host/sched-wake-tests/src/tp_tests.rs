@@ -94,7 +94,7 @@ fn child_inherits_protection_group() {
     domain::set_isolated(a, true);
     assert_eq!(domain::tp_group(a), a);
     let c = domain::create_child(a).unwrap();
-    assert_eq!(domain::tp_group(c), a, "the child is in its creator's group");
+    assert_eq!(domain::tp_group(c), c, "the child is protected, as a Domain of its own");
     assert!(domain::isolated(c), "and as isolated as its creator");
     domain::set_time_protection(c, false);
     assert_eq!(domain::tp_group(c), domain::NONE, "its own row decides");
@@ -114,4 +114,18 @@ fn records(d: u32) -> Vec<(u8, [u64; 3])> {
         }
     });
     v
+}
+
+/// Kconfig `TIME_PROTECTION` off: an opted-in Domain arms nothing; on, it
+/// arms the switch path (gate rows for both values).
+#[test]
+fn armed_needs_kconfig_opt_in() {
+    let _s = serial();
+    assert!(!crate::timeprot::armed() || crate::timeprot::ON);
+    let d = domain::create().unwrap();
+    domain::set_time_protection(d, true);
+    assert_eq!(crate::timeprot::armed(), crate::timeprot::ON);
+    while domain::live(d) != 0 {
+        domain::leave(d);
+    }
 }

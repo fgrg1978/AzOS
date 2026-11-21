@@ -55,11 +55,13 @@ azos_devif = { path = "../../../crates/core/devif" }
 # unplanned id is tagged (`effective_tag_refuses_unfit_ids`), a child leaves
 # its creator's group (`child_inherits_protection_group`), a protected switch
 # flushes nothing (`protect_runs_flush_and_pad`) or writes no record
-# (`record_once_per_mechanism_set`).
+# (`record_once_per_mechanism_set`), the switch path arms without the Kconfig
+# option (`armed_needs_kconfig_opt_in`).
 qos-unplanned-tag-canary = []
 tp-group-not-inherited-canary = []
 tp-no-flush-canary = []
 tp-no-record-canary = []
+tp-armed-without-kconfig-canary = []
 # `wait.rs` `client_waits_on`: a reply does not wake a caller that bounds its wait by a timer (host: sched-wake-tests `a_reply_wakes_timed_caller`).
 call-timed-wake-canary = []
 # Mirrors azos_sched's (domain.rs is pulled in): the pledge refusal bucket is the task's.
