@@ -3,17 +3,10 @@
 
 //! Exported-symbol table and the registry of unimplemented symbols.
 //!
-//! The `.ko` loader (later stage) resolves every undefined symbol of a
-//! module against a table sorted by name. Sorting is checked at compile time
-//! with [`is_sorted_unique`] in a `const` assertion, so a mis-ordered or
-//! duplicated entry is a build error rather than a lookup that silently
-//! misses.
-//!
-//! Symbols a driver references but the layer does not implement are bound
-//! to "dummies" that report themselves. [`Dummies::hit`] counts every call
-//! and logs `unimplemented <name>` once per name (the console tag adds
-//! `[LX] `), so the log shows each gap once and a gate row can assert that
-//! the total is zero.
+//! The loader resolves undefined symbols against a table sorted by name.
+//! [`is_sorted_unique`] is checked in `const` context, so a mis-ordered or
+//! duplicate entry is a build error. [`Dummies::hit`] counts every call and
+//! logs each name once (every hit, once the registry is full).
 
 use crate::printk::Printk;
 
@@ -24,8 +17,7 @@ pub struct Symbol {
     pub name: &'static str,
     /// Address the loader patches in.
     pub addr: usize,
-    /// `EXPORT_SYMBOL_GPL`: only modules with a GPL-compatible license may
-    /// bind to it.
+    /// `EXPORT_SYMBOL_GPL`: only a GPL-compatible module may bind it.
     pub gpl_only: bool,
 }
 
@@ -61,7 +53,6 @@ pub const fn cmp_names(a: &str, b: &str) -> core::cmp::Ordering {
 }
 
 /// True if `syms` is strictly ascending by name (sorted, no duplicates).
-/// Intended for `const _: () = assert!(is_sorted_unique(TABLE));`.
 pub const fn is_sorted_unique(syms: &[Symbol]) -> bool {
     let mut i = 1;
     while i < syms.len() {
@@ -80,8 +71,7 @@ pub struct SymbolTable {
 }
 
 impl SymbolTable {
-    /// Wrap a table; `None` if it is not sorted and unique (the run-time
-    /// twin of the compile-time check, for tables built elsewhere).
+    /// `None` unless `syms` is sorted and unique.
     pub const fn new(syms: &'static [Symbol]) -> Option<Self> {
         if is_sorted_unique(syms) {
             Some(SymbolTable { syms })
@@ -116,8 +106,7 @@ impl SymbolTable {
     }
 }
 
-/// Registry of calls to unimplemented symbols, remembering up to `N`
-/// distinct names.
+/// Registry of calls to unimplemented symbols, remembering up to `N` distinct names.
 #[derive(Debug)]
 pub struct Dummies<const N: usize> {
     names: [Option<&'static str>; N],
@@ -138,10 +127,7 @@ impl<const N: usize> Dummies<N> {
         Dummies { names: [None; N], counts: [0; N], total: 0, overflow: 0 }
     }
 
-    /// Record a call to the unimplemented symbol `name`, logging it at
-    /// `KERN_WARNING` the first time. When the registry is full a name can
-    /// no longer be deduplicated; it is then logged on every hit and
-    /// counted in [`Dummies::overflow`], erring towards visibility.
+    /// Record a call. Logged once per name, or on every hit once full ([`Dummies::overflow`]).
     pub fn hit<const R: usize>(&mut self, name: &'static str, log: &mut Printk<R>) {
         self.total += 1;
         let mut free = None;
@@ -208,7 +194,6 @@ mod tests {
         Symbol { name: "queue_work_on", addr: 0x40, gpl_only: true },
         Symbol { name: "queue_work_onx", addr: 0x50, gpl_only: false },
     ];
-    // The compile-time check this module exists for.
     const _: () = assert!(is_sorted_unique(TABLE));
 
     #[test]
