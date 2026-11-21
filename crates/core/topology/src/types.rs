@@ -558,6 +558,12 @@ pub struct TaskSpec<'a> {
     /// signer whose ceiling has [`SignerSpec::auditor`]. `false` unless
     /// declared.
     pub auditor: bool,
+    /// `export_decisions = true` in the row: the decision records of the
+    /// row's Domain may leave the machine through a gateway (`RPCSRV.ELF`,
+    /// `ZENOHD.ELF`, `MCPD.ELF`, which read through an export-only right). A
+    /// Domain that does not say so keeps its records on the machine. `false`
+    /// unless declared.
+    pub export_decisions: bool,
 }
 
 /// The personality a row's image speaks (`abi = "<name>"`, by
@@ -701,6 +707,7 @@ impl<'a> TaskSpec<'a> {
             partition_id: 0,
             mem_pages_max: 0,
             auditor: false,
+            export_decisions: false,
         }
     }
 
@@ -4351,6 +4358,8 @@ impl<'a> Topology<'a> {
             // No role unless the row says `auditor = true`
             // (`set_last_task_auditor`).
             auditor: false,
+            // No record leaves the machine unless the row says so.
+            export_decisions: false,
         };
         self.tasks_len += 1;
         Ok(())
@@ -4629,6 +4638,17 @@ impl<'a> Topology<'a> {
             return false;
         }
         self.tasks[self.tasks_len as usize - 1].auditor = on;
+        true
+    }
+
+    /// Let the decision records of the most recently pushed task's Domain be
+    /// exported ([`TaskSpec::export_decisions`]). `false` when no task has
+    /// been pushed.
+    pub fn set_last_task_export_decisions(&mut self, on: bool) -> bool {
+        if self.tasks_len == 0 {
+            return false;
+        }
+        self.tasks[self.tasks_len as usize - 1].export_decisions = on;
         true
     }
 

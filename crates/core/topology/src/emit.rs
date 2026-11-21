@@ -185,6 +185,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if t.partition_id != 0 { writeln!(out, "partition_id = {}", t.partition_id)?; }
         if t.mem_pages_max != 0 { writeln!(out, "mem_pages_max = {}", t.mem_pages_max)?; }
         if t.auditor { writeln!(out, "auditor = true")?; }
+        if t.export_decisions { writeln!(out, "export_decisions = true")?; }
         let imports = topo.imports_of(t);
         if !imports.is_empty() {
             write!(out, "imports = [")?;
@@ -485,6 +486,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if x.partition_id != y.partition_id { return Some("task partition_id"); }
         if x.mem_pages_max != y.mem_pages_max { return Some("task mem_pages_max"); }
         if x.auditor != y.auditor { return Some("task auditor"); }
+        if x.export_decisions != y.export_decisions { return Some("task export_decisions"); }
         if topo_imports_differ(a, b, x, y) { return Some("task imports"); }
         if topo_receives_differ(a, b, x, y) { return Some("task receives"); }
         if x.receives_dir != y.receives_dir { return Some("task receives_dir"); }

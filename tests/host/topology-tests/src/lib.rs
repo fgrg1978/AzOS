@@ -8202,6 +8202,42 @@ mod decisd_seal_mark_tests {
     }
 }
 
+/// **`export_decisions` is a Domain's own opt-in.** Absent, a row exports
+/// nothing; `true` survives the emitter; a value that is not a bool, or a row
+/// that says it twice, is refused. The gateways' rows of the built-in topology
+/// opt in (their receipts are their own decisions) and no other row does.
+#[cfg(test)]
+mod export_decisions_tests {
+    use azos_topology::{default_minimal, parse_caps, ParseError, Topology};
+
+    fn parse(text: &'static [u8]) -> (Box<Topology<'static>>, Result<(), ParseError>) {
+        let mut t = Box::new(Topology::empty());
+        let r = parse_caps(text, &mut t);
+        (t, r)
+    }
+
+    #[test]
+    fn export_is_a_rows_opt_in() {
+        let (t, r) = parse(b"format = 1\n[task.APP.ELF]\nclass = \"best_effort\"\npriority = 20\ncaps = []\n");
+        assert_eq!(r, Ok(()));
+        assert!(!t.tasks()[0].export_decisions, "absent is no export");
+        let (t, r) = parse(b"format = 1\n[task.APP.ELF]\nclass = \"best_effort\"\npriority = 20\nexport_decisions = true\ncaps = []\n");
+        assert_eq!(r, Ok(()));
+        assert!(t.tasks()[0].export_decisions);
+        let mut text = String::new();
+        azos_topology::emit::emit_caps(&t, &azos_topology::parser::Binding::default(), &mut text).unwrap();
+        assert!(text.contains("export_decisions = true"), "{text}");
+        let twice = b"format = 1\n[task.APP.ELF]\nclass = \"best_effort\"\npriority = 20\nexport_decisions = true\nexport_decisions = false\ncaps = []\n";
+        assert_eq!(parse(twice).1, Err(ParseError::BadValue));
+        let not_bool = b"format = 1\n[task.APP.ELF]\nclass = \"best_effort\"\npriority = 20\nexport_decisions = 1\ncaps = []\n";
+        assert!(parse(not_bool).1.is_err());
+        for row in default_minimal().tasks() {
+            let gateway = [&b"ZENOHD.ELF"[..], b"MCPD.ELF"].contains(&row.name.as_bytes());
+            assert_eq!(row.export_decisions, gateway, "{:?}", core::str::from_utf8(row.name.as_bytes()));
+        }
+    }
+}
+
 /// The auditor role (Kconfig `AUDIT`) and the reference auditor's row
 /// (Kconfig `USERSPACE_AUDREF`). Run with the option on and off (gate row
 /// `auditor(role)`).

@@ -78,3 +78,54 @@ fn why_parses_own() {
     assert_eq!(p(&["own", "7", "12"]), Ok(Cmd::Own(7, 12)));
     assert!(p(&["own", "7"]).is_err() && p(&["own", "x", "1"]).is_err() && p(&["own", "4294967296", "1"]).is_err());
 }
+
+fn call(badge: Option<u32>) -> MsgDesc {
+    let mut m = MsgDesc::default();
+    if let Some(b) = badge {
+        m.flags |= azos_abi::ipc_msg::MSG_BADGED;
+        m.badge = u64::from(b);
+    }
+    m
+}
+
+/// **A gateway never reads a non-exporting Domain's record.** A call through
+/// the export-only right (the kernel's sticky badge, kept by every copy a
+/// gateway derives, its own bits beside it) is answered from the export view
+/// alone, so a record of another Domain is not held for it and its receipt
+/// resolves to nothing; a reader on the machine (no badge, or another) reads
+/// every record. **Canary** `canary-export-unfiltered`: the export call is
+/// answered from every record and the other Domain's reaches the peer.
+#[test]
+fn export_call_sees_exported_only() {
+    use azos_abi::cap::DECISIONS_EXPORT_BADGE as X;
+    let (mine, theirs) = (rec(41, Rule::CallAdmission, Verdict::Refuse, 7, [1, 2, 3]), rec(42, Rule::Pledge, Verdict::Refuse, 9, [4, 5, 6]));
+    for (badge, export) in [(Some(X), true), (Some(X | 17), true), (None, false), (Some(17), false)] {
+        assert_eq!(crate::bin::export_only(&call(badge)), export, "badge {badge:?}");
+    }
+    let mut s = Bin::new();
+    s.load(&bytes(&[mine]));
+    s.set_export_only(crate::bin::export_only(&call(Some(X | 3))));
+    let b: Vec<u8> = [Owned { seq: 41, tid: 7, domain: 1, id: 1 }, Owned { seq: 42, tid: 9, domain: 2, id: 1 }]
+        .iter()
+        .flat_map(|o| o.to_bytes())
+        .collect();
+    s.load_owned(&b);
+    let s = RefCell::new(Service(s));
+    assert_eq!(why(Cmd::Chain(42), &s).0, 1, "the other Domain's record is not held for the gateway");
+    assert_eq!(why(Cmd::Own(9, 1), &s).0, 1, "nor does its receipt resolve");
+    assert_eq!(why(Cmd::Own(7, 1), &s).0, 0, "the exporting Domain's does");
+    let _ = theirs;
+}
+
+/// A record's subject names its Domain only when it is a task or a Domain;
+/// a device's, a CPU's or a row's record is of no Domain and is never
+/// exported. **Canary** `canary-export-any-subject`.
+#[test]
+fn export_subject_is_a_domain() {
+    use azos_decision::owned::{subject_of, Subject};
+    let rule = |name: &str| azos_decision::RULES.iter().position(|r| r.name == name).unwrap() as u8;
+    assert_eq!(subject_of(rule("call-admission"), 7), Subject::Task(7));
+    assert_eq!(subject_of(rule("kmem-charge"), 0x0002_0001), Subject::Domain(0x0002_0001));
+    assert_eq!(subject_of(rule("device-admission"), 3), Subject::None);
+    assert_eq!(subject_of(250, 3), Subject::None, "an unknown rule");
+}

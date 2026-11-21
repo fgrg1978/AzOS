@@ -102,3 +102,24 @@ pub fn owned_at(slot: usize) -> Option<Owned> {
 pub fn resolve(tid: u32, id: u64) -> Option<u64> {
     (0..OWNED_ROWS).filter_map(owned_at).find(|o| o.tid == tid && o.id == id).map(|o| o.seq)
 }
+
+/// What a record's subject names, for the export of its Domain's records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Subject {
+    /// A task id: its Domain is the task's.
+    Task(u32),
+    /// A Domain key.
+    Domain(u32),
+    /// Something of no Domain (a device, a CPU, a row): never exported.
+    None,
+}
+
+/// The subject of a record of rule `rule` ([`crate::RuleInfo::subject`]).
+pub fn subject_of(rule: u8, subject: u32) -> Subject {
+    match crate::RULES.get(rule as usize).map(|r| r.subject) {
+        Some("tid" | "task") => Subject::Task(subject),
+        Some("domain") if !cfg!(feature = "canary-export-any-subject") => Subject::Domain(subject),
+        _ if cfg!(feature = "canary-export-any-subject") => Subject::Domain(subject),
+        _ => Subject::None,
+    }
+}

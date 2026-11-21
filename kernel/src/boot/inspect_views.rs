@@ -594,8 +594,17 @@ pub(crate) fn build_admin(b: &mut Builder<'_, '_>, out: &mut AdminDecisions) -> 
             *id = b.bytes(dir, &Num::name("", k as u64), azos_decision::OWNED_SIZE, &[])?;
         }
     }
+    let dir = b.dir(dec, "export")?;
+    for (k, id) in out.export.iter_mut().enumerate() {
+        *id = b.bytes(dir, &Num::name("", k as u64), azos_decision::PROVENANCE_SIZE, &[])?;
+    }
     Ok(())
 }
+
+/// Slots of `decisions/export/<n>`: the newest records of the Domains whose
+/// rows say `export_decisions = true`, all the gateways' right reads.
+#[cfg(any(feature = "decisions", feature = "decisions-durable"))]
+pub(crate) const EXPORT_ROWS: usize = DECISION_ROWS / 2;
 
 /// The admin region's decision nodes: the records (`decisions/records/<n>`)
 /// and, with Kconfig `DECISION_OWN_IDS`, the ids handed to ring 3 for them
@@ -605,12 +614,17 @@ pub(crate) fn build_admin(b: &mut Builder<'_, '_>, out: &mut AdminDecisions) -> 
 pub(crate) struct AdminDecisions {
     pub(crate) records: [NodeId; DECISION_ROWS],
     pub(crate) owned: [NodeId; azos_decision::OWNED_ROWS],
+    pub(crate) export: [NodeId; EXPORT_ROWS],
 }
 
 #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
 impl AdminDecisions {
     pub(crate) const EMPTY: Self =
-        Self { records: [NodeId::ROOT; DECISION_ROWS], owned: [NodeId::ROOT; azos_decision::OWNED_ROWS] };
+        Self {
+            records: [NodeId::ROOT; DECISION_ROWS],
+            owned: [NodeId::ROOT; azos_decision::OWNED_ROWS],
+            export: [NodeId::ROOT; EXPORT_ROWS],
+        };
 }
 
 /// The admin region's record slots and their writers' state.
@@ -619,6 +633,10 @@ struct Records {
     w: Writer<'static>,
     rows: [NodeId; DECISION_ROWS],
     owned: [NodeId; azos_decision::OWNED_ROWS],
+    export: [NodeId; EXPORT_ROWS],
+    /// Exported records written so far: the next one's export slot.
+    exported: core::sync::atomic::AtomicU64,
+    export_busy: [core::sync::atomic::AtomicU8; EXPORT_ROWS],
     /// Per slot: the newest id stored for it.
     seq: [core::sync::atomic::AtomicU64; DECISION_ROWS],
     /// Per slot: `inspect_tasks::coalesce`'s flag.
@@ -639,6 +657,9 @@ pub(crate) fn install_records(w: Writer<'static>, nodes: AdminDecisions) {
         w,
         rows: nodes.records,
         owned: nodes.owned,
+        export: nodes.export,
+        exported: core::sync::atomic::AtomicU64::new(0),
+        export_busy: [const { core::sync::atomic::AtomicU8::new(0) }; EXPORT_ROWS],
         seq: [const { core::sync::atomic::AtomicU64::new(0) }; DECISION_ROWS],
         busy: [const { core::sync::atomic::AtomicU8::new(0) }; DECISION_ROWS],
         durable: core::sync::atomic::AtomicU64::new(0),
@@ -683,6 +704,27 @@ fn decision_stored(seq: u64, durable: bool) {
             let _ = r.w.set_bytes(r.rows[k], &p.to_bytes());
         }
     });
+    if let Some(p) = azos_decision::lookup(seq).filter(exportable) {
+        let e = (r.exported.fetch_add(1, Ordering::Relaxed) % EXPORT_ROWS as u64) as usize;
+        super::inspect_tasks::coalesce(&r.export_busy[e], || {
+            let _ = r.w.set_bytes(r.export[e], &p.to_bytes());
+        });
+    }
+}
+
+/// May record `p` leave the machine? Only when its subject is a task or a
+/// Domain whose row says `export_decisions = true`
+/// (`azos_sched::domain::exports_decisions`); a record of no Domain (a
+/// device, a CPU, a row) never does.
+#[cfg(any(feature = "decisions", feature = "decisions-durable"))]
+fn exportable(p: &azos_decision::ProvenanceRecord) -> bool {
+    use azos_decision::owned::{subject_of, Subject};
+    let dom = match subject_of(p.rule, p.subject) {
+        Subject::Task(tid) => azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain),
+        Subject::Domain(key) => key,
+        Subject::None => return false,
+    };
+    azos_sched::domain::exports_decisions(dom)
 }
 
 /// Slot `k` of the ids handed to ring 3 changed: write it. The table's own

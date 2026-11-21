@@ -58,6 +58,9 @@ canary-global-security-bucket = []
 # too; an image's record is written at every exec, not once a digest a boot.
 canary-lineage-unwritten = []
 canary-lineage-any-subject = []
+# Host canary (decisions-tests `owned::`), never in a real build: a record of
+# any subject is taken for a Domain's, and so for an export.
+canary-export-any-subject = []
 canary-image-every-exec = []
 # Host canary (decisions-tests `seclog`), never in a real build: the image
 # records are written with SEC_LOG_IMAGE off too.

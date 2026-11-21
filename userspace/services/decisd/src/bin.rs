@@ -13,7 +13,16 @@
 //! kernel's; the suite hands its own). The receipts the kernel handed to ring
 //! 3 (`decisions/owned/<n>`, [`OWNED_SIZE`] bytes each) are decoded the same
 //! way ([`BinSource::load_owned`]) and answer `resolve`.
-use azos_decisions::{Filter, Mark, Owned, ProvenanceRecord, SecRing, Source, OWNED_SIZE, PROVENANCE_SIZE};
+use azos_decisions::{Filter, Mark, MsgDesc, Owned, ProvenanceRecord, SecRing, Source, OWNED_SIZE, PROVENANCE_SIZE};
+
+/// Is `req` a call through the export-only right (`azos_abi::cap::DECISIONS_EXPORT_BADGE`,
+/// the kernel's sticky badge on a gateway's lend right)?
+pub fn export_only(req: &MsgDesc) -> bool {
+    if cfg!(feature = "canary-export-unfiltered") {
+        return false;
+    }
+    req.flags & azos_abi::ipc_msg::MSG_BADGED != 0 && req.badge & u64::from(azos_abi::cap::DECISIONS_EXPORT_BADGE) != 0
+}
 
 /// Records the table holds: the kernel publishes as many (Kconfig
 /// `DECISION_VIEW_ROWS`, `kernel/src/boot/inspect_views.rs`).
@@ -26,6 +35,8 @@ pub struct BinSource<R> {
     n: usize,
     owned: [Owned; MAX],
     n_owned: usize,
+    /// The records loaded are the export view: a receipt resolves only to one of them.
+    export_only: bool,
     ring: Option<R>,
 }
 
@@ -33,7 +44,12 @@ const NO_OWNED: Owned = Owned { seq: 0, tid: 0, domain: 0, id: 0 };
 
 impl<R: SecRing> BinSource<R> {
     pub const fn new() -> Self {
-        Self { recs: [ProvenanceRecord::new(0, 0, 0, [0; 3]); MAX], n: 0, owned: [NO_OWNED; MAX], n_owned: 0, ring: None }
+        Self { recs: [ProvenanceRecord::new(0, 0, 0, [0; 3]); MAX], n: 0, owned: [NO_OWNED; MAX], n_owned: 0, export_only: false, ring: None }
+    }
+
+    /// The records loaded are the export view ([`export_only`]).
+    pub fn set_export_only(&mut self, on: bool) {
+        self.export_only = on;
     }
 
     /// Replace the receipts with the whole entries in `bytes` (empty ones and
@@ -107,10 +123,12 @@ impl<R: SecRing> Source for BinSource<R> {
     }
 
     fn resolve(&self, tid: u32, id: u64) -> Option<u64> {
-        if cfg!(feature = "canary-resolve-any-task") {
-            return self.owned[..self.n_owned].iter().find(|o| o.id == id).map(|o| o.seq);
-        }
-        self.owned[..self.n_owned].iter().find(|o| o.tid == tid && o.id == id).map(|o| o.seq)
+        let seq = if cfg!(feature = "canary-resolve-any-task") {
+            self.owned[..self.n_owned].iter().find(|o| o.id == id).map(|o| o.seq)
+        } else {
+            self.owned[..self.n_owned].iter().find(|o| o.tid == tid && o.id == id).map(|o| o.seq)
+        }?;
+        (!self.export_only || self.lookup(seq).is_some()).then_some(seq)
     }
 
     fn sealed(&self, p: &ProvenanceRecord) -> Mark {
