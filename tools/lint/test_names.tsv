@@ -537,7 +537,7 @@ tests/host/seclog-tests/src/lib.rs	37
 tests/host/seclog-tests/src/pass.rs	10
 tests/host/seclog-tests/src/tool.rs	15
 tests/host/sh-tests/src/lib.rs	19
-tests/host/shell-tests/src/lib.rs	9
+tests/host/shell-tests/src/lib.rs	7
 tests/host/soc-tests/src/bind_tests.rs	15
 tests/host/soc-tests/src/board_drivers_tests.rs	8
 tests/host/soc-tests/src/clk_tests.rs	15

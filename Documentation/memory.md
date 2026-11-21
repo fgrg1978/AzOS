@@ -672,7 +672,10 @@ section's last page. The ranges are computed once (`wx::plan_with_ro`) and the
 same output is applied and then read back from the page table
 (`vmm::verify_wx`): the boot prints `[MM] W^X ok: N pages checked` only when
 the readback is clean, and `[MM] W^X FAILED` with the count of W+X, wrongly
-flagged, unmapped and unsplit pages otherwise.
+flagged, unmapped and unsplit pages otherwise. A failed read-back (W^X, the NX
+sweep outside the image, or the image's alias in the RAM map) stops the boot:
+it writes a `BootChain` refusal record and halts. Only the gate's runtime
+canary `mm-fail-continue` lets the boot go on.
 
 `.data.ro_after_init` holds every function-pointer hook (`ro_hook!`) and, on
 x86_64, the IDT. It is mapped read-write with the rest of `.data` while the
