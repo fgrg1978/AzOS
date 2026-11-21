@@ -65,9 +65,6 @@ def main(argv):
         if argv[1] == "--const" and len(argv) > 2:
             const = argv[2]
             argv = argv[:1] + argv[3:]
-        elif argv[1] == "--sysimage" and len(argv) > 2:
-            sysimage = argv[2]
-            argv = argv[:1] + argv[3:]
         elif argv[1] == "--skip-missing":
             skip_missing = True
             argv = argv[:1] + argv[2:]
@@ -76,6 +73,11 @@ def main(argv):
     if len(argv) < 2:
         sys.exit("usage: image_hashes.py [--const NAME] [--skip-missing] <out.rs> [NAME=path.elf ...]")
     out = argv[1]
+    # `--sysimage=PATH` (Kconfig SHARED_SYSIMAGE) follows the pairs.
+    for a in argv[2:]:
+        if a.startswith("--sysimage="):
+            sysimage = a.split("=", 1)[1]
+    argv = [a for a in argv if not a.startswith("--sysimage=")]
     rows = []
     seen = set()
     for pair in argv[2:]:
@@ -104,7 +106,7 @@ def main(argv):
         body = ", ".join(f"0x{b:02x}" for b in digest)
         lines.append(f'    ("{name}", [{body}]),')
     lines.append("];")
-    # The sealed system image (Kconfig SHARED_SYSIMAGE, `--sysimage`): its
+    # The sealed system image (Kconfig SHARED_SYSIMAGE, `--sysimage=`): its
     # digest is never a program's, so it is a constant of its own, which the
     # kernel compares SYSIMG.ELF with at boot. Every image table carries it.
     if const == "IMAGE_SHA256":

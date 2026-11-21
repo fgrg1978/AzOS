@@ -43,7 +43,7 @@ $(IMAGE_HASHES): userspace/image_hashes.py $(IMAGE_ELF_PATHS_ON) $(USER_ON_STAMP
                $(if $(LXRT_NEED),$(LXRT_ELF)) $(if $(SYSIMG_ON),$(SYSIMG_ELF))
 	@mkdir -p $(OUT_BUILD)
 	$(if $(filter-out $(LXHELLO_ELF),$(IMAGE_ELF_PATHS_ON)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF),$(IMAGE_ELF_PATHS_ON)))
-	python3 userspace/image_hashes.py $(if $(SYSIMG_ON),--sysimage $(SYSIMG_ELF)) $@ $(IMAGE_ELFS_ON)
+	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_ON) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF))
 	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(OUT_BUILD)/thirdparty_hashes.rs \
 		BUSYBOX.ELF=$(BUSYBOX_ELF_RISCV64) LXTHR.ELF=$(LXTHR_ELF_RISCV64)
 
@@ -112,7 +112,7 @@ $(IMAGE_HASHES_AARCH64): userspace/image_hashes.py $(IMAGE_ELF_PATHS_AARCH64_ON)
                $(if $(LXRT_NEED),$(LXRT_ELF_AARCH64)) $(if $(SYSIMG_ON),$(SYSIMG_ELF_AARCH64))
 	@mkdir -p $(OUT_BUILD)
 	$(if $(filter-out $(LXHELLO_ELF_AARCH64),$(IMAGE_ELF_PATHS_AARCH64_ON)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF_AARCH64),$(IMAGE_ELF_PATHS_AARCH64_ON)))
-	python3 userspace/image_hashes.py $(if $(SYSIMG_ON),--sysimage $(SYSIMG_ELF_AARCH64)) $@ $(IMAGE_ELFS_AARCH64_ON)
+	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_AARCH64_ON) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_AARCH64))
 	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(OUT_BUILD)/thirdparty_hashes_aarch64.rs \
 		BUSYBOX.ELF=$(BUSYBOX_ELF_AARCH64) LXTHR.ELF=$(LXTHR_ELF_AARCH64)
 
@@ -1009,7 +1009,7 @@ $(IMAGE_HASHES_X86_64): userspace/image_hashes.py $(IMAGE_ELF_PATHS_X86_64_ON) $
 	@mkdir -p $(OUT_BUILD)
 	python3 tools/lint/user_entry_lint.py --image $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_ON))
 	$(if $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_ON)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_ON)))
-	python3 userspace/image_hashes.py $(if $(SYSIMG_ON),--sysimage $(SYSIMG_ELF_X86_64)) $@ $(IMAGE_ELFS_X86_64_ON)
+	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_X86_64_ON) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_X86_64))
 
 $(THIRDPARTY_HASHES_X86_64): userspace/image_hashes.py $(wildcard $(BUSYBOX_ELF_X86_64))
 	@mkdir -p $(OUT_BUILD)
