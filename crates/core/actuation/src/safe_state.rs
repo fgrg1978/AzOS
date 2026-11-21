@@ -54,12 +54,14 @@
 //!   one record per missed effect. A full table refuses the effect (fail
 //!   closed): an effect that cannot be watched is not issued.
 //! * **The timer is the system watchdog's pass** ([`sweep`], called by
-//!   `sys_wdt` on every pass), not the scheduler's timer heap, which a stalled
-//!   or starved scheduler would take down with the thing being watched. The
-//!   price is the pass period: a stalled device is driven to its safe state
-//!   within `deadline + one pass` (500 ms), not at the deadline. A device
-//!   whose deadline is shorter than the pass period is covered by the late
-//!   completion above only when the stalled op returns.
+//!   `sys_wdt` on every pass). The pass sleeps on a scheduler timer
+//!   (Kconfig `WDT_PASS_MS`, 500 ms by default), so a scheduler that no
+//!   longer fires timers stops the sweep too; the hardware watchdog, kicked
+//!   from the timer ISR, is the backstop for that. The price is the pass
+//!   period: a stalled device is driven to its safe state within
+//!   `deadline + one pass`, not at the deadline. A device whose deadline is
+//!   shorter than the pass period is covered by the late completion above
+//!   only when the stalled op returns.
 //! * **The drivers** are per kind ([`register`]): a function that drives a
 //!   device of the kind to a safe-state op, one that runs a compensating op,
 //!   and one that lifts what the drive holds in the device layer. They run in

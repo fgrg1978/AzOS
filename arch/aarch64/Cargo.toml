@@ -38,6 +38,8 @@ azos_limits       = { package = "azos_limits_core", path = "../../crates/core/li
 bitflags          = { workspace = true }
 
 [features]
+# `ext/qos.rs`: a trapped MPAM probe reads as every PARTID; arch-tests `mpam_trapped_probe_is_absent` must fail.
+mpam-probe-trap-ignored-canary = []
 # Gate canary, never in a real build: `CalleeSaved` carries the eight dead
 # `d8..d15` words again (+64 bytes per task), so `the_switch_context_keeps_no_fp_words` must fail.
 switch-fp-words-canary = []

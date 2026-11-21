@@ -333,3 +333,52 @@ fn irq_share_any_row_order() {
     }
     assert!(loads.windows(2).all(|w| w[0] == w[1]), "{loads:?}");
 }
+
+/// Partitioned rows `A` (id 3) and `B` (id 5) and an ordinary row between.
+fn partitioned() -> Topology<'static> {
+    topo("[task.A.ELF]\nsecurity_boundary = true\npartition_id = 3\ncaps = []\n\
+          [task.N.ELF]\ncaps = []\n\
+          [task.B.ELF]\nsecurity_boundary = true\npartition_id = 5\ncaps = []\n"
+        .to_string())
+}
+
+fn partition_records(t: &Topology<'_>, c: azos_arch_api::qos::Controller, refuse: bool) -> (Vec<Receipt>, Result<(), (usize, u8)>) {
+    use azos_arch_api::qos::{isolation, Plan, Refusal};
+    use azos_topology::boot_admission::{partition_ids, partition_step};
+    let plan = Plan::new();
+    plan.publish(partition_ids(t));
+    let mut v = Vec::new();
+    let iso = |id| isolation(id, c, plan.rank(id)).map_err(Refusal::code);
+    let r = partition_step(t, iso, (c.kind as u64) << 16 | c.alloc_max as u64, refuse, |rc| v.push(*rc));
+    (v, r)
+}
+
+#[test]
+fn partition_without_hardware_not_isolated() {
+    use azos_arch_api::qos::{Controller, Refusal};
+    let t = partitioned();
+    let (v, r) = partition_records(&t, Controller::NONE, false);
+    assert_eq!(r, Ok(()), "without QOS_PARTITION_REFUSE the rows run");
+    let rc = |row: u32, id: u64| Receipt { rule: Rule::Partition, verdict: Verdict::Place, subject: row, numbers: [id, 0, 1] };
+    assert_eq!(v, [rc(1, 3), rc(3, 5)], "one record per partitioned row, why 1: no tag");
+    let (v, r) = partition_records(&t, Controller::NONE, true);
+    assert_eq!(r, Err((0, Refusal::NoController.code())), "the first row refuses the topology");
+    assert!(v.iter().all(|r| r.verdict == Verdict::Refuse));
+}
+
+#[test]
+fn partition_isolated_with_a_controller() {
+    use azos_arch_api::qos::{Controller, Kind, Refusal};
+    let t = partitioned();
+    let rdt = Controller { kind: Kind::Rdt, tag_max: 15, alloc_max: 15, cbm_width: 11 };
+    let (v, r) = partition_records(&t, rdt, true);
+    assert_eq!(r, Ok(()));
+    assert_eq!(v.iter().map(|r| (r.verdict, r.numbers)).collect::<Vec<_>>(),
+        [(Verdict::Admit, [3, 3 << 16 | 15, 0]), (Verdict::Admit, [5, 3 << 16 | 15, 0])]);
+    let tag_only = Controller { kind: Kind::None, tag_max: 4095, alloc_max: 0, cbm_width: 0 };
+    let (v, r) = partition_records(&t, tag_only, true);
+    assert_eq!(r, Err((0, Refusal::TagOnly.code())), "a tag with nothing behind it isolates nothing");
+    assert_eq!(v[0].numbers[2], 2);
+    let narrow = Controller { cbm_width: 2, ..rdt };
+    assert_eq!(partition_records(&t, narrow, true).1, Err((0, Refusal::PlanFull.code())), "two ways for three slices");
+}

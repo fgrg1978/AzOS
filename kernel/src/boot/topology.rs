@@ -580,6 +580,10 @@ fn admit(
         return Err(SignedRefusal::Admission(AdmissionError::Deadline(e)));
     }
 
+    // 1b. Cache partitions: the plan of the rows' ids, the controllers
+    // programmed with it, and each partitioned row isolated or not.
+    admit_partitions(topo, mode)?;
+
     // 2. A row that asks for a 2 MiB-leaf region on a kernel built without
     // the option is refused, not run without the region it was written for.
     if let Some((i, t)) = ba::huge_leaves_refusal(topo) {
@@ -751,6 +755,52 @@ mod dma_contig_canary {
                 }
             }
             kprintln!("[CANARY] dma-contig: {} frames given back, {} free", back, azos_mm::pmm::free_pages());
+        }
+    }
+}
+
+/// The partition step of [`admit`]: publish the plan, program the
+/// controllers, write one `partition` record per partitioned row
+/// (`boot_admission::partition_step`, which the host dry boot replays), and
+/// under Kconfig `QOS_PARTITION_REFUSE` refuse a topology with a row the
+/// hardware cannot isolate. Time-protection rows are announced with the
+/// mechanisms this CPU has.
+fn admit_partitions(topo: &azos_topology::Topology<'static>, mode: Mode) -> Result<(), azos_topology::signed::SignedRefusal> {
+    use azos_arch::Cpu;
+    use azos_arch_api::qos;
+    use azos_topology::boot_admission as ba;
+    let planned = qos::PLAN.publish(ba::partition_ids(topo));
+    azos_arch::ARCH.qos_apply_plan();
+    let c = azos_arch::ARCH.qos_controller();
+    if planned != 0 {
+        kprintln!("[QOS] partition plan: {} partition(s); controller {:?}, {} capacity bits, ids up to {}",
+            planned, c.kind, c.cbm_width, c.alloc_max);
+    }
+    let iso = |id| qos::isolation(id, c, qos::PLAN.rank(id)).map_err(qos::Refusal::code);
+    let controller = (c.kind as u64) << 16 | c.alloc_max as u64;
+    let step = ba::partition_step(topo, iso, controller, azos_limits::QOS_PARTITION_REFUSE, |r| {
+        r.record();
+        if r.verdict != azos_decision::Verdict::Admit {
+            kprintln!("[QOS] row {} partition {}: NOT isolated (why {})", r.subject - 1, r.numbers[0], r.numbers[2]);
+        }
+    });
+    let tp_rows = topo.tasks().iter().filter(|t| t.time_protection).count();
+    if tp_rows != 0 {
+        if azos_sched::timeprot::ON {
+            kprintln!("[TP] {} time-protected row(s); flush mechanisms on this CPU: {:#x} (1 L1D, 2 branch), pad {} ns",
+                tp_rows, azos_arch::ARCH.time_protect_caps(), azos_sched::timeprot::PAD_NS);
+        } else {
+            azos_records::kwarn!("[TP] {} row(s) ask for time protection; this kernel is built without TIME_PROTECTION: none runs", tp_rows);
+        }
+    }
+    match step {
+        Ok(()) => Ok(()),
+        Err((row, why)) => {
+            if mode == Mode::Final {
+                halt_refused(format_args!("[TOPO] Partition admission REFUSED: row {} declares a partition this machine \
+                     cannot isolate (why {}; QOS_PARTITION_REFUSE)", row, why));
+            }
+            Err(azos_topology::signed::SignedRefusal::Partition { row: row as u16, why })
         }
     }
 }

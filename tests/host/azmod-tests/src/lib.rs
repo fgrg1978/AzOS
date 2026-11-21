@@ -18,7 +18,7 @@ mod ring0;
 use azos_azmod::{Host, Platform, Refusal};
 use azos_crypto::sig::{key_id, manifest_message, RsigKind, SigAlg};
 use azos_drvkit::az::{self, grant, Grant};
-use azos_lx_loader::Isa;
+use azos_relobj::Isa;
 use std::path::PathBuf;
 
 /// The window `make az` binds a module to: Kconfig's defaults of

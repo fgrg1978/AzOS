@@ -43,7 +43,7 @@ use azos_abi::syscall_nr::{PORT_EVENT_CALLS, PORT_EVENT_DOORBELL, PORT_EVENT_IRQ
 pub use azos_abi::syscall_nr::PortEventInfo as Event;
 
 /// Calls taken in one turn before the port is looked at again.
-pub const CALL_BATCH: usize = 8;
+pub const CALL_BATCH: usize = azos_limits::SRV_CALL_BATCH as usize;
 
 /// [`CALL_BATCH`], or every queued call with the host canary `batch-canary`
 /// (a storm of calls then starves the other sources).
