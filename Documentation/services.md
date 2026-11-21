@@ -84,10 +84,10 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `WHY.ELF` | `userspace/services/why` | by the shell | nothing | `endpoint.decisions`, `endpoint.rpc-decisions` | W both, R `entropy`, R `/fat` (its own directory: the crash dumps on the volume), R+M `MemObj inspect.public` (Kconfig `INSPECT`, not under `CONSOLE_LOCKDOWN`) |
 | `PKGD.ELF` | `userspace/services/pkgd` | every hardware class but embedded | `endpoint.packages` (`Packages`) | `ota`, a pinned HTTPS source (a TCP socket, by its seccomp profile) | R `endpoint.packages`, RW `/fat/PKG`, R `ota`, R `entropy`, R `/fat` (its own directory: the signed topology it judges a package against; `/fat/PKG` beneath it is its write tree) |
 | `PKG.ELF` | `userspace/services/pkg` | by the shell | nothing | `endpoint.packages` | W `endpoint.packages`, `ROOT_RO` (it opens the package file the user names) |
-| `RPCSRV.ELF` | `userspace/services/rpcsrv` | with Kconfig `RPC_PEER_NODE` set | `endpoint.rpc-*` proxies | the real endpoints it exports | R `endpoint.rpc-decisions`, W+transfer `endpoint.decisions`, R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.rpc` |
+| `RPCSRV.ELF` | `userspace/services/rpcsrv` | with Kconfig `RPC_PEER_NODE` set | `endpoint.rpc-*` proxies | the real endpoints it exports | R `endpoint.rpc-decisions`, W+transfer `endpoint.decisions` (export-only: the kernel's sticky badge), R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.rpc` |
 | `RPCQUIC.ELF` | `userspace/services/rpcquic` | with Kconfig `RPC_QUIC` | nothing | UDP to `rpcsrv`, QUIC to the peer | R `entropy` |
-| `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions`, R `entropy` |
-| `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions`, R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.mcp` |
+| `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions` (export-only), R `entropy`; `export_decisions = true` |
+| `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions` (export-only), R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.mcp`; `export_decisions = true` |
 | `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock`, R+M `MemObj inspect.clock` |
 | `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default y but on `MICRO`, certifiable and embedded-profile builds) | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), RW `/fat` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
 | `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default n) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
@@ -549,7 +549,12 @@ log and which seal of the boot covers it (Kconfig `DECISD_SEAL_MARK`: its row al
 klog.sec` read-only, the security ring alone, and none of the kernel's other records),
 and `resolve` the record a task's receipt names (`decisions/owned/<n>`, Kconfig
 `DECISION_OWN_IDS`), for the task it was handed to only. A caller reads every Domain's
-records, so the neverallow rule `decision-records-readers` names who may hold the call right.
+records, so the neverallow rule `decision-records-readers` names who may hold the call right. A
+call through a gateway's export-only right (the sticky badge `DECISIONS_EXPORT_BADGE` the kernel
+stamps on the lend right of `endpoint.decisions`, kept by every copy) is answered from
+`decisions/export/<n>` alone: the records of the Domains whose rows say `export_decisions = true`.
+RPCSRV, ZENOHD and MCPD therefore forward no other Domain's record; ZENOHD's and MCPD's own rows
+export, since their receipts are their own decisions.
 
 **why** is the client: a std program. It holds the call right
 on `endpoint.decisions` and prints the chain a record holds: rule, verdict, subject, the

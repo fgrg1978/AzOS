@@ -213,6 +213,17 @@ what `RuleInfo::fields` names.
   a topology that grants it, or a right on the proxy `endpoint.rpc-decisions`,
   to any row but the server, the named readers (`WHY.ELF`, `COMPSRV.ELF`,
   `RPCSRV.ELF`, `ZENOHD.ELF`, `MCPD.ELF`) and the rows of the auditor role.
+  The three gateways forward records off the machine, and forward only those of
+  the Domains whose row says `export_decisions = true` in the signed topology
+  (absent: none of the Domain's records leaves the machine). This holds on the
+  read side: the kernel grants a gateway's lend right on `endpoint.decisions`
+  (`DUP`, no `READ`) with the sticky badge `azos_abi::cap::DECISIONS_EXPORT_BADGE`,
+  which every copy it derives keeps (`CapExt::STICKY`), and the server answers a
+  call that carries it from `decisions/export/<n>` alone: the admin region's view
+  of the records whose subject is a task or a Domain whose row exports (a
+  device's, a CPU's or a row's record is of no Domain and never exported). A
+  receipt resolves for such a call only to one of those records. The gateways'
+  own rows export, since the receipts they hand out are their own decisions.
   The holders of the admin introspection region read the records directly, as
   the server does. `query` lists ids matching a `Filter` (rule, verdict, subject, an
   exclusive `after` id) a page at a time; `get` returns one record in three parts
@@ -332,6 +343,7 @@ admin: sched/tasks/<row>/{tid, name, state, priority, parent}   (64 rows, or MAX
 admin: wake/{now_us, rN}                                    (WAKE_RING_ENTRIES: the wake log with task IDs)
 admin: decisions/records/<n>                                (the newest 24 records, bytes; record id in slot id % 24)
 admin: metrics/decisions/{recorded, deny_dropped, lost, unknown_rule, by_rule/<rule name>}
+admin: decisions/export/<n>                                 (the newest 12 records of the Domains whose rows say export_decisions = true: all a gateway reads)
 admin: decisions/owned/<n>                                  (DECISION_OWN_IDS: the receipts handed to ring 3, 24 bytes each: record id, tid, Domain, receipt)
 ```
 
