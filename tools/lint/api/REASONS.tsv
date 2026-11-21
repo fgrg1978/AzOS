@@ -24,3 +24,4 @@ idl	1	IDL: Unsupported status for an unserved unstable op, UNSTABLE_OP_BASE, OpI
 devif	2	CAN Frame: len, ts_ns, frame-kind flags, check_send (ABI v1 reservation) (+12 -2 ~1)
 topology	1	IRQ thread booking at boot admission (+14 -0 ~0)
 arch_api	2	arch contract: ArchPlatform::vdso_syscall_entry (required) and VdsoSyscallEntry, the vDSO code page's per-ISA entry (Kconfig SYSCALL_VDSO_ONLY) (+6 -0 ~1)
+topology	2	rows hold their own directory instead of the root (AUDREF_CAPS, KIBI_CAPS); private scratch beneath /tmp (SCRATCH_ROOT, PRIVATE_SCRATCH, scratch_of); FAT_TREE, VMMD_TREE (+5 -0 ~3)

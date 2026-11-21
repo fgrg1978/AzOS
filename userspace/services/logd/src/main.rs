@@ -62,25 +62,21 @@ const KEYS: usize = azos_limits::LOGD_TELEMETRY_KEYS as usize;
 const PAYLOAD: usize = wire::PAYLOAD_BYTES;
 
 
-/// The tree the row grants, beneath the root directory.
-const DIR: &[u8] = b"fat/";
-
 /// Bytes of one batch: the lines a period's write carries at most.
 const BATCH: usize = 4096;
 
-/// The volume, over libsys: opens are beneath the root `Cap<Dir>`, and the
-/// write authority is the row's `/fat` tree.
+/// The volume, over libsys: opens are beneath the row's own directory, the
+/// `/fat` tree it may write.
 struct SysVol {
     root: CapRef<'static, Dir>,
 }
 
 impl SysVol {
-    /// `fat/KLOGn.TXT\0` for `name`.
+    /// `KLOGn.TXT\0` for `name`.
     fn path(name: &[u8]) -> ([u8; 32], usize) {
         let mut p = [0u8; 32];
-        p[..DIR.len()].copy_from_slice(DIR);
-        p[DIR.len()..DIR.len() + name.len()].copy_from_slice(name);
-        (p, DIR.len() + name.len())
+        p[..name.len()].copy_from_slice(name);
+        (p, name.len())
     }
 }
 
@@ -530,8 +526,8 @@ fn run() -> i32 {
         say(b"logd: the klog.ring is not a record region this build reads\n");
         return 0;
     };
-    let Ok(root) = sys::fs::root() else {
-        say(b"logd: no root directory granted\n");
+    let Ok(root) = sys::fs::own_dir() else {
+        say(b"logd: no directory granted\n");
         return 0;
     };
     let (sink, resumed) = open(region, root);

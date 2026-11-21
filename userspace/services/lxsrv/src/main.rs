@@ -431,7 +431,7 @@ fn read_static(path: &[u8]) -> Option<&'static [u8]> {
 }
 
 fn read_file(path: &[u8], buf: &mut [u8]) -> Option<usize> {
-    let file = sys::fs::open_root(path, sys::OpenFlags::READ).ok()?;
+    let file = sys::fs::open_own(sys::name_beneath(b"/fat", path)?, sys::OpenFlags::READ).ok()?;
     let mut n = 0;
     while n < buf.len() {
         let Ok(r @ 1..) = sys::fs::read(file.as_ref(), &mut buf[n..]) else { break };

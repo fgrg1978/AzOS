@@ -1363,6 +1363,7 @@ mod image_profiles {
         // pure half, `tree.rs`) and the table of IDL failure contracts.
         ("COMPMGR.ELF", Lang::Rust, &[
             src!("userspace/services/compmgr/src/main.rs"),
+            src!("userspace/services/compmgr/src/scratch.rs"),
             src!("userspace/services/compmgr/src/tree.rs"),
             src!("userspace/services/compmgr/src/contracts.rs"),
             src!("userspace/services/compmgr/src/request.rs"),
