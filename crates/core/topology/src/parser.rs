@@ -996,10 +996,17 @@ fn cap_spec_from_inline<'a>(
     }
     let perms = perms.unwrap_or(CapPerms::READ);
     let target = target.unwrap_or(MaybeStr::from_bytes(&[]));
-    // The row a wake interrupt thaws out of a system suspend: only a wired
-    // interrupt line is a wake source.
+    // The row a wake source thaws out of a system suspend. A wake source is
+    // an interrupt the row is granted, or the kernel input drivers' stream,
+    // whose interrupts the kernel takes.
     if thaws {
-        if kind != CapKind::Device || !target.as_bytes().starts_with(b"irq.") {
+        let t = target.as_bytes();
+        let source = match kind {
+            CapKind::Device => t.starts_with(b"irq.") || t.starts_with(b"msi."),
+            CapKind::MemObj => t == b"input.events",
+            _ => false,
+        };
+        if !source {
             return Err(ParseError::BadValue);
         }
         is_reserved = true;

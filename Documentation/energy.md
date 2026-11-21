@@ -356,7 +356,7 @@ Codes 14 and 15 and record states 3 and 4 are reserved for a partial wake, in wh
 | `reserved_state::WAKE_PARTIAL` | 3 | a wake source thawed its rows while the rest stayed frozen; the woken row's topology index above the low byte |
 | `reserved_state::REDARK` | 4 | the woken rows went idle and the machine went back down without a full resume; the time up, in milliseconds, above the low byte |
 
-The topology keys that will name what a wake source thaws are reserved too: `thaws` on an interrupt grant and `wakes` on a timer activity ([static-topology.md](design/static-topology.md#reserved-keys)).
+The topology keys that will name what a wake source thaws are reserved too: `thaws` on an interrupt or input-stream grant and `wakes` on a timer activity ([static-topology.md](design/static-topology.md#reserved-keys)).
 
 **System power assertions** (`azos_energy::assertion`, the `powerassert` endpoint, `azos_devif::power_assert::PowerAssert`): the machine-wide form of a device wakelock. `hold(reason, ttl_ms)` (`WRITE`) keeps the machine out of system suspend; the owner is the calling task, the reason the holder's code (recorded, never interpreted), the timeout at most `POWER_ASSERTION_TTL_MAX_MS`, and each task holds at most `POWER_ASSERTIONS_PER_TASK` (16 in all). `release(id)` (`WRITE`) gives it back, its owner only; `stats(sel)` (`READ`) reads the counters. A refusal and a lapse (released by the kernel at the timeout, the holder silent) are `power-assertion` decision records. A separate endpoint from `power`, whose `WRITE` is the shutdown. User: `PKGD.ELF` holds one around every request it serves (reason `REASON_PACKAGE`).
 

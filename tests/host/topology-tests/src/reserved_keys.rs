@@ -39,19 +39,22 @@ fn reserved_keys_are_refused() {
     assert_eq!(caps(&top), Err(ParseError::Reserved));
     assert_eq!(parse_binding(format!("format = 1\ndtb_sha256 = \"{hex}\"\n").as_bytes()), Err(ParseError::Reserved));
     assert_eq!(grant(&format!("{IRQ}, thaws = \"UI.ELF\"")), Err(ParseError::Reserved));
+    assert_eq!(grant("kind = \"device\", target = \"msi.0\", thaws = \"UI.ELF\""), Err(ParseError::Reserved));
+    assert_eq!(grant("kind = \"memobj\", target = \"input.events\", thaws = \"UI.ELF\""), Err(ParseError::Reserved));
     assert_eq!(activity("trigger = \"timer\"\nperiod_ms = 60000\nwakes = true\n"), Err(ParseError::Reserved));
 }
 
-/// A wake key is checked for where it may stand: `thaws` on an interrupt
-/// line only, `wakes` on a timer activity only, and `wakes = false` says
-/// nothing.
+/// A wake key is checked for where it may stand: `thaws` on an interrupt or
+/// the input stream only, `wakes` on a timer activity only, and `wakes =
+/// false` says nothing.
 #[test]
 fn wake_keys_are_validated() {
     assert_eq!(grant(IRQ), Ok(()));
     assert_eq!(grant(&format!("{IRQ}, thaws = \"\"")), Err(ParseError::BadValue));
     assert_eq!(grant(&format!("{IRQ}, thaws = 1")), Err(ParseError::TypeMismatch));
     assert_eq!(grant(&format!("{IRQ}, thaws = \"{}\"", "A".repeat(MAX_TASK_NAME_LEN + 1))), Err(ParseError::BadValue));
-    assert_eq!(grant("kind = \"device\", target = \"msi.0\", thaws = \"UI.ELF\""), Err(ParseError::BadValue));
+    assert_eq!(grant("kind = \"device\", target = \"mmio.0\", thaws = \"UI.ELF\""), Err(ParseError::BadValue));
+    assert_eq!(grant("kind = \"memobj\", target = \"klog.ring\", thaws = \"UI.ELF\""), Err(ParseError::BadValue));
     assert_eq!(grant("kind = \"endpoint\", target = \"entropy\", thaws = \"UI.ELF\""), Err(ParseError::BadValue));
     assert_eq!(activity("trigger = \"timer\"\nperiod_ms = 60000\nwakes = false\n"), Ok(()));
     assert_eq!(activity("trigger = \"idle\"\nwakes = true\n"), Err(ParseError::BadValue));
