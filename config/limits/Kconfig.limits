@@ -2018,8 +2018,11 @@ config EXEC_IMAGE_CACHE_KB
       if it had loaded it.
 
 config SHARED_SYSIMAGE
+    # cargo-feature: sysimage
     bool "Sealed shared system image: one read-only copy of the leaf crates"
     depends on !MICRO
+    default y if (PRESET_DESKTOP || PRESET_SERVER) && !HWCLASS_EMBEDDED
+    default y if FOREIGN_DRIVERS_LX && LX_SERVER_SKELETON && LX_MODULE_TOKENS > 1 && !HWCLASS_EMBEDDED && !PRESET_ROBOT && !PRESET_IOT_HMI && !PRESET_WEARABLE
     default n
     help
       tools/build/sysimage_link.py, tools/image/sysimage_pack.py,
@@ -2035,7 +2038,15 @@ config SHARED_SYSIMAGE
       relibc, assembly) stay static.
 
       Off: every program is a static, LTO-linked ELF, as before; the kernel
-      maps no window and refuses an image that names one.
+      maps no window, refuses an image that names one, and links none of
+      the image's code (feature `sysimage`).
+
+      Default y where many processes run the same leaf code: the desktop
+      and server profiles, and a build whose lx environment starts more
+      than one driver server (LX_MODULE_TOKENS > 1 servers at once, each a
+      spawn of LXSRV.ELF). Default n on the small profiles (MCU, micro, IoT,
+      wearable, robot): few processes, and the image's resident pages and
+      the clients' lost LTO cost more there than the sharing returns.
 
       Cost: the image's pages stay resident while the system runs, and the
       clients are linked without LTO across the boundary (each call into the
@@ -2060,10 +2071,12 @@ config SYSIMAGE_STATIC
     depends on SHARED_SYSIMAGE
     default ""
     help
-      Programs of the selection that never depend on the system image, for
-      example COMPMGR.ELF: they are shipped static even with SHARED_SYSIMAGE
-      on (a recovery path that must run if SYSIMG.ELF is missing or
-      refused). Empty: every native program the Rust link drives is a client.
+      More programs of the selection that never depend on the system
+      image: they are shipped static, LTO-linked, even with SHARED_SYSIMAGE
+      on. COMPMGR.ELF is always static, whatever this says: the component
+      manager starts the system, and it must run when SYSIMG.ELF is missing
+      or refused. Empty: every other native program the Rust link drives
+      is a client.
 
 config SYSIMAGE_CRYPTO
     bool "Crypto crates in the system image"
