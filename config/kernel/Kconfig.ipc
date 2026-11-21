@@ -155,6 +155,20 @@ config IPC_LABELS
       per call record (the label beside the words), 4 B per principal kind,
       and a few loads and one OR on the send, accept and reply of an IPC.
 
+config IDL_UNSTABLE_OPS
+    bool "IDL: serve the ops an interface marks #[unstable]"
+    default n
+    help
+      An IDL op marked #[unstable] (crates/core/idl: today Infer::attach and
+      Infer::detach, whose command and completion queues no service drives
+      yet) is outside the ABI of its interface's level and numbered from
+      UNSTABLE_OP_BASE. Off, the generated dispatcher and direct stub answer
+      it Unsupported before the implementation runs, and the ML service
+      gives back what the request moved. On, the ML service (MLSRV.ELF) is
+      built with azos_idl's `unstable` feature and dispatches them. For a
+      front that finishes such an op; no preset turns it on.
+      Cost: none either way (a constant branch the compiler folds).
+
 config SYSCALL_LEAN_ENTRY
     bool "Native syscalls save only what the native ABI preserves"
     default y

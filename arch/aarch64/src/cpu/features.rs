@@ -1,44 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What this CPU actually implements, read from the architectural ID registers.
+//! What this CPU implements, from the architectural ID registers.
 //!
-//! The compile-time baseline is the Kconfig level `AARCH64_LEVEL` (8.0 by
-//! default, 8.2 on the Raspberry Pi 5): [`level_missing`] checks it against
-//! the ID registers before the first lock. Every other feature here is an
-//! extension with its own `make config` choice (n / probe / require,
-//! `azos_arch_api::isa::aarch64`). [`Features::meets_armv8_5_baseline`] is
-//! what the security properties (PAuth, BTI, MTE) would need, reported, not
-//! required.
+//! [`level_missing`] checks Kconfig `AARCH64_LEVEL` before the first lock.
+//! Other features are n / probe / require. Nothing here is a hard
+//! requirement: a core without the feature takes the other path.
 //!
-//! # Why this is nicer than the RISC-V equivalent, and why it is still a probe
-//!
-//! RISC-V has no architectural way to ask a hart what it implements: reading an
-//! unimplemented CSR traps, so `arch/riscv/src/cache.rs` has to take the
-//! device tree's word for it *and* execute the instruction under a private
-//! `stvec` to see whether it faults. AArch64 has `ID_AA64*_EL1`: reading them
-//! at EL1 is architectural, always succeeds, and the values are defined by the
-//! ARM ARM. So this module needs no trap handler and no fallback path of its
-//! own — the register IS the answer.
-//!
-//! What does NOT change is the rule around it: **no extension is ever a hard
-//! requirement.** Every user of this module branches, with a path that works on
-//! a CPU that lacks the feature. A binary that assumes MTE and meets a
-//! Cortex-A53 must degrade, not fault. The VF2 taught that lesson on the other
-//! ISA: the board turned out to be plain `rv64gc`, and every extension item
-//! written for it had no target.
-//!
-//! # Reading the fields
-//!
-//! Each ID register is a set of 4-bit fields. A field is `0b0000` when the
-//! feature is absent, and the values are monotonic: a larger value implies
-//! everything a smaller one provides. So `>= 1` is the right test, never `== 1`
-//! — a future CPU reporting `0b0010` still has the feature.
+//! `ID_AA64*_EL1` reads succeed at EL1. Fields are 4 bits and monotonic, so
+//! the test is `>= 1`, never `== 1`.
 
-// `target_arch` alone is NOT the right guard, and the host test caught it:
-// this repo is developed on an Apple Silicon Mac, where `target_arch =
-// "aarch64"` is true but the code runs at EL0 under a kernel. `ID_AA64*_EL1`
-// is an EL1 register, so the read was an illegal instruction and killed the
-// test process. `target_os = "none"` is what means "we ARE the kernel".
+// `target_os = "none"`, not `target_arch` alone: the host Mac is aarch64
+// at EL0, where `ID_AA64*_EL1` is an illegal instruction.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -391,13 +363,8 @@ pub fn read_id_regs() -> IdRegs {
     }
 }
 
-/// Read the ID registers and report what they say.
-///
-/// Safe: `ID_AA64*_EL1` are readable at EL1 by definition, and this writes
-/// nothing. Anywhere that is not bare-metal aarch64 — the riscv64 kernel that
-/// links this crate as essentially-empty, and the host test build, which on an
-/// Apple Silicon Mac IS `target_arch = "aarch64"` but runs at EL0 — it answers
-/// [`Features::NONE`] without executing anything.
+/// Read the ID registers. Off bare-metal aarch64 (the host is aarch64 at EL0)
+/// this returns [`Features::NONE`] and issues no `mrs`.
 pub fn detect() -> Features {
     #[cfg(all(target_arch = "aarch64", target_os = "none"))]
     {
@@ -423,9 +390,6 @@ pub fn detect() -> Features {
 mod tests {
     use super::*;
 
-    /// The field extractor, against hand-built register values. This is the
-    /// half that can be wrong without any hardware to notice: a shift off by
-    /// four reads a neighbouring feature's bits and reports it as this one.
     #[test]
     fn a_field_reads_its_own_four_bits_and_no_others() {
         // Every nibble distinct, so a wrong shift cannot coincidentally match.
@@ -437,9 +401,6 @@ mod tests {
         assert_eq!(field(reg, 60), 0xF);
     }
 
-    /// The tests are `>= n`, never `== n`: ID fields are monotonic, so a future
-    /// CPU reporting a larger value still has the feature. `==` is how a port
-    /// silently loses a feature on the next generation of silicon.
     #[test]
     fn a_larger_field_value_still_counts_as_present() {
         for v in 1..=0xFu64 {
@@ -450,7 +411,6 @@ mod tests {
         assert!(3u64 >= 2, "MTE=3 (asymmetric) still provides synchronous checking");
     }
 
-    /// The baseline is the conjunction, not "any of them".
     #[test]
     fn the_baseline_needs_all_four() {
         let all = Features {
@@ -471,9 +431,6 @@ mod tests {
         assert!(!Features::NONE.meets_armv8_5_baseline());
     }
 
-    /// CRC32, AES/PMULL and SHA2 come from their own
-    /// ID_AA64ISAR0_EL1 nibbles and nothing else. Each field is set alone
-    /// here, so a shift that reads a neighbour reports the wrong feature.
     #[test]
     fn the_hwcap_bits_come_from_their_isar0_fields() {
         let none = decode(0, 0, 0);
@@ -498,9 +455,6 @@ mod tests {
         assert!(!f.crc32 && !f.aes && !f.sha2 && !f.pmull);
     }
 
-    /// FEAT_RNG comes from ISAR0 [63:60] alone: QEMU `max` reports 1 there,
-    /// the Cortex-A76 (Raspberry Pi 5) 0. Its neighbour TLB [59:56] set
-    /// alone is not RNG, and the top nibble set alone moves nothing else.
     #[test]
     fn the_rng_bit_comes_from_isar0_top_nibble() {
         assert!(decode(1 << 60, 0, 0).rng);
@@ -543,9 +497,6 @@ mod tests {
         assert!(IdRegs { mmfr3: 3 << 8, ..z }.s1pie(), "a larger value still counts");
     }
 
-    /// FEAT_E0PD comes from ID_AA64MMFR2_EL1 [63:60] alone: QEMU `max` reports
-    /// 1 there; the Cortex-A53/A72/A76 report 0. Its neighbour EVT [59:56] set
-    /// alone is not E0PD, and the top nibble moves no other feature.
     #[test]
     fn the_e0pd_bit_comes_from_mmfr2_top_nibble() {
         let r = |mmfr2| IdRegs { mmfr2, ..IdRegs::default() };
@@ -559,18 +510,6 @@ mod tests {
         assert!(!IdRegs { mmfr2: 1 << 60, ..IdRegs::default() }.pan(), "E0PD leaked into PAN");
     }
 
-    /// A build that is not bare-metal aarch64 must answer NONE **without
-    /// executing anything**.
-    ///
-    /// This test is why the guard is `target_os = "none"` and not just
-    /// `target_arch`: the host here is an Apple Silicon Mac, so `target_arch =
-    /// "aarch64"` holds, and the first version of this module happily emitted
-    /// `mrs ID_AA64ISAR1_EL1` — an EL1 read from EL0 — which killed the test
-    /// process with an illegal instruction. If this test ever dies rather than
-    /// fails, the guard has been widened back.
-    /// The level check, against QEMU's Cortex-A53 (8.0), Cortex-A76 (8.2)
-    /// and a `max`-like value: each meets its own level and names the first
-    /// missing feature of the next.
     #[test]
     fn the_level_check_names_the_first_missing_feature() {
         let a53 = IdRegs { isar0: 0x0000_0000_0001_1120, isar1: 0, pfr0: 0x2222,
@@ -607,10 +546,6 @@ mod tests {
         assert!(!neighbours.pan());
     }
 
-    /// WFxT, TLBIRANGE and PMUv3 each come from their own nibble alone, and
-    /// the two that are not `>= 1` say so: WFxT needs 2 (1 is reserved),
-    /// TLBIRANGE needs 2 (1 is FEAT_TLBIOS, no range forms), and PMUVer
-    /// 0xF is an IMPLEMENTATION DEFINED PMU, not PMUv3.
     #[test]
     fn hafdbs_comes_from_mmfr1_low_nibble_alone() {
         let z = IdRegs::default();

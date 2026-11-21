@@ -43,7 +43,7 @@ fn tid_of_slot(t: TaskId) -> Option<u32> {
     ((t as usize) < SLOTS).then_some(tid(t))
 }
 
-fn setup() -> std::sync::MutexGuard<'static, ()> {
+fn setup() -> (azos_sync_tests::watchdog::Armed, std::sync::MutexGuard<'static, ()>) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     ONCE.call_once(|| {
@@ -52,7 +52,7 @@ fn setup() -> std::sync::MutexGuard<'static, ()> {
     for t in [OWNER, WAITER, LOCKER] {
         task_reset(t);
     }
-    g
+    (azos_sync_tests::watchdog::arm(), g)
 }
 
 /// One key's view. `exit_on_lookup` / `exit_on_swap`: the owner's whole exit

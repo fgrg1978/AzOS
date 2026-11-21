@@ -28,7 +28,7 @@
 //! inspect.rpc         RPCSRV.ELF  endpoints/<name>/{index, server}, peers/<n>/{class, node, noise_pk},
 //!                                 exports/<n>/{endpoint, class} (of the endpoints listed)
 //! inspect.mcp         MCPD.ELF    endpoints/<name>/{index, server}
-//! inspect.components  COMPMGR.ELF components/<n>/{image, restart, serves, needs, dir, start, lazy, row}, components/rows
+//! inspect.components  COMPMGR.ELF components/<n>/{image, restart, serves, needs, dir, start, lazy, row}, scratch/<n>/{image, path}, scratch/rows, components/rows
 //! inspect.logins      SSHD.ELF, LOGIND.ELF   logins/<n>/{user, key}
 //! inspect.clock       PTPD.ELF    clock/ptp_domain
 //! inspect.device      PKGD.ELF, RPCSRV.ELF   device/{id, topology_floor, boot_count}
@@ -419,7 +419,26 @@ fn build_components(
         })();
     });
     r?;
+    build_scratch(b, top, topo)?;
     b.u64(dir, "rows", n as u64)?;
+    Ok(())
+}
+
+/// Every row's private scratch (`scratch/<n>/{image, path}`,
+/// `azos_topology::builder::scratch_of`), whoever starts the row: the manager
+/// makes each directory and empties it, at boot and before it starts the row.
+/// Written before `components/rows`, so a whole plan has the whole list.
+fn build_scratch(b: &mut Builder<'_, '_>, top: NodeId, topo: &azos_topology::Topology<'_>) -> Result<(), Error> {
+    let dir = b.dir(top, "scratch")?;
+    let mut n = 0u64;
+    for row in topo.tasks() {
+        let Some(path) = azos_topology::builder::scratch_of(topo, row) else { continue };
+        let d = b.dir(dir, &Num::name("", n))?;
+        text(b, d, "image", row.name.as_str())?;
+        text(b, d, "path", core::str::from_utf8(path).map_err(|_| Error::Corrupt)?)?;
+        n += 1;
+    }
+    b.u64(dir, "rows", n)?;
     Ok(())
 }
 

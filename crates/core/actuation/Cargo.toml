@@ -139,6 +139,9 @@ irreversible-off-canary = []
 # not recorded.
 irreversible-inactive-canary = []
 agent-bare-canary = []
+# Gate canary only (host suite `actuation-tests`): the RC override's record
+# (`effect_gate::record_unrefused`) is refused by a queue at its effect limit.
+unrefused-refusable-canary = []
 # Gate canary only (host suite `actuation-tests`): the effect gate issues the
 # device op BEFORE committing its record, so the write-ahead tests must go red.
 effect-issue-before-commit-canary = []

@@ -35,3 +35,8 @@ panic = "abort"
 [package.metadata.azos]
 default = "MCP_BRIDGE"
 start = "MCP_BRIDGE"
+
+[features]
+# Canary: `catalog::proposed` ignores the declared effect class and keeps the
+# `#[once_only]` rule (`effect_class_decides_proposal` goes red).
+proposed-once-only-canary = []

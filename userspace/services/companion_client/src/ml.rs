@@ -324,7 +324,7 @@ pub fn outcome_of_error(e: IdlError) -> MlOutcome {
     match e {
         IdlError::DeadlineExpired => MlOutcome::Late,
         IdlError::Transport(code) if code as i64 == Status::Deadline.to_syscall_ret() => MlOutcome::Late,
-        IdlError::Transport(_) | IdlError::PeerDied | IdlError::NoConnection | IdlError::Refused => {
+        IdlError::Transport(_) | IdlError::PeerDied | IdlError::NoConnection | IdlError::Refused | IdlError::Unsupported => {
             MlOutcome::Unavailable
         }
         IdlError::BadInterface | IdlError::BadOp | IdlError::LevelTooNew | IdlError::Malformed => MlOutcome::Malformed,

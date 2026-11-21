@@ -323,3 +323,80 @@ fn every_interface_gets_a_ring_stub_and_a_reply_name_may_not_collide() {
     assert!(t.contains("fn ping_reply"), "{t}");
     rejects("trait Probe { fn ping(&self) -> u32; fn ping_reply(&self) -> u32; }", "collides with the ring stub");
 }
+
+// ── the effect word ─────────────────────────────────────────────────────
+
+/// Bits 3-4 carry the class plus one, bit 5 `physical`, beside the delivery
+/// flag; the attribute leaves the emitted trait.
+#[test]
+fn effect_word_layout() {
+    let src = accepts(
+        "trait T {
+            fn a(&mut self);
+            #[effect(safe)] fn b(&mut self);
+            #[idempotent] #[effect(reversible)] fn c(&mut self);
+            #[effect(irreversible, physical)] fn d(&mut self);
+            #[effect(physical, safe)] fn e(&mut self);
+        }",
+    );
+    assert_eq!(flags_of(&src), vec![0, 1 << 3, 1 | 2 << 3, 3 << 3 | 1 << 5, 1 << 3 | 1 << 5]);
+    assert!(!src.contains("# [effect"), "{src}");
+}
+
+/// **Canary.** `effect-two-classes-canary` takes the last class: red.
+#[test]
+fn two_effect_classes_are_refused() {
+    rejects("trait T { #[effect(safe, irreversible)] fn a(&mut self); }", "names one class");
+    accepts("trait T { #[effect(irreversible)] fn a(&mut self); }");
+}
+
+#[test]
+fn effect_attributes_are_checked() {
+    rejects("trait T { #[effect(physical)] fn a(&mut self); }", "`physical` alone declares none");
+    rejects("trait T { #[effect(safe, physical, physical)] fn a(&mut self); }", "`physical` given twice");
+    rejects("trait T { #[effect(read)] fn a(&mut self); }", "takes one class");
+    rejects("trait T { #[effect] fn a(&mut self); }", "takes one class");
+    rejects("trait T { #[effect = safe] fn a(&mut self); }", "takes one class");
+    rejects("trait T { #[effect(safe)] #[effect(safe)] fn a(&mut self); }", "`#[effect]` twice");
+}
+
+// ── unstable ops ────────────────────────────────────────────────────────
+
+/// An unstable op is marked in its row, and its dispatch arm and its direct
+/// stub answer `Unsupported` unless `SERVE_UNSTABLE`; a stable op's do not.
+#[test]
+fn an_unstable_op_is_gated() {
+    let src = accepts("trait T { fn a(&mut self); #[unstable] fn b(&mut self); }");
+    assert_eq!(field_of(&src, "unstable"), ["false", "true"]);
+    let gate = "if ! :: azos_idl :: SERVE_UNSTABLE { return :: azos_idl :: __private :: Err (:: azos_idl :: IdlError :: Unsupported) ; }";
+    assert_eq!(src.matches(gate).count(), 2, "{src}");
+    assert!(src.contains(&format!("x if x == Self :: OP_B => {{ {gate}")), "{src}");
+    assert!(!src.contains("# [unstable"), "{src}");
+    rejects("trait T { #[unstable(soon)] fn a(&mut self); }", "takes no arguments");
+    rejects("trait T { #[unstable] #[unstable] fn a(&mut self); }", "`#[unstable]` twice");
+}
+
+/// An interface with neither attribute expands as before: no gate, no
+/// effect bits.
+#[test]
+fn plain_interfaces_expand_unchanged() {
+    let src = accepts("trait T { #[idempotent] fn a(&mut self); #[at_most_once] fn b(&mut self); }");
+    assert!(!src.contains("SERVE_UNSTABLE"), "{src}");
+    assert_eq!(field_of(&src, "unstable"), ["false", "false"]);
+    assert_eq!(flags_of(&src), vec![1, 2]);
+}
+
+/// By position, stable ops count from 1 among the stable ones and unstable
+/// ops from `UNSTABLE_OP_BASE` among the unstable ones, wherever they sit; an
+/// explicit number is checked against its side of the base.
+#[test]
+fn unstable_ops_numbered_from_base() {
+    let src = accepts("trait T { fn a(&mut self); #[unstable] fn b(&mut self); fn c(&mut self); #[unstable] fn d(&mut self); }");
+    assert!(src.contains("OP_A : u16 = 1u16"), "{src}");
+    assert!(src.contains("OP_C : u16 = 2u16"), "{src}");
+    assert!(src.contains("OP_B : u16 = :: azos_idl :: UNSTABLE_OP_BASE + 0u16"), "{src}");
+    assert!(src.contains("OP_D : u16 = :: azos_idl :: UNSTABLE_OP_BASE + 1u16"), "{src}");
+    let explicit = accepts("trait T { #[unstable] #[op = 0x8002] fn a(&mut self); #[op = 1] fn b(&mut self); }");
+    assert!(explicit.contains("(TIdl :: OP_A >= :: azos_idl :: UNSTABLE_OP_BASE) == true"), "{explicit}");
+    assert!(explicit.contains("(TIdl :: OP_B >= :: azos_idl :: UNSTABLE_OP_BASE) == false"), "{explicit}");
+}

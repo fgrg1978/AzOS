@@ -144,11 +144,13 @@ fn k1_probe(_: usize) {
                     opcode: OP_FILE_WRITE,
                     flags: if i + 1 == N_WRITES { SQE_F_LINK } else { 0 },
                     param0: 0, param1: 0, param2: 64, addr: 0, reg: 0,
+                    param3: 0,
                     user_data: i as u64,
                 };
             }
             (*r).sq_entries[N_WRITES] = SqEntry {
                 opcode: OP_FSYNC, flags: 0, param0: 0, param1: 0, param2: 0, addr: 0, reg: 0,
+                param3: 0,
                 user_data: FSYNC_UD,
             };
             (*r).sq_tail.store((N_WRITES + 1) as u32, SeqCst);

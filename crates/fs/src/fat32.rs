@@ -3573,9 +3573,11 @@ impl FName {
 /// leading slash, NUL-padded: `PKG/SYS_B/KERN.BIN`. The key is the path and
 /// not a cluster number, so it stays right across a rename of a directory or
 /// a directory removed and made again, and it is the page cache's name for
-/// the file. `None` for a path with no component, a component that is not an
-/// 8.3 name, more than `FAT32_MAX_PATH_DEPTH` of them, or one that does not
-/// fit the key (63 bytes).
+/// the file. An open descriptor keeps it too ([`crate::vfs::FileSystem::handle_key`]'s
+/// default): a FAT handle names a path and may go stale, naming whatever file
+/// holds the path once it is unlinked or replaced. `None` for a path with no
+/// component, a component that is not an 8.3 name, more than
+/// `FAT32_MAX_PATH_DEPTH` of them, or one that does not fit the key (63 bytes).
 fn key_of_path(path: &[u8]) -> Option<crate::vfs::InodeKey> {
     let mut comps: [&[u8]; FAT32_MAX_PATH_DEPTH] = [&[]; FAT32_MAX_PATH_DEPTH];
     let n = split_path(path, &mut comps).ok()?;

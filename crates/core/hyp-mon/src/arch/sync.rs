@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The synchronous-trap dispatch for traps taken from EL1: the monitor calls
-//! (HVC on the ABI's id range), the trapped SMC/PSCI path (F3), and the host
-//! stage-2 fault path (F2). `regs` is x0..x30 as the vector stub saved them.
+//! Synchronous traps from EL1: monitor HVCs, the SMC/PSCI filter, system
+//! registers, and host stage-2 faults. `regs` is x0..x30 as the vector stub
+//! saved them.
 
 use crate::state::HYP;
 use azos_hyp_api::{
@@ -51,8 +51,8 @@ pub fn handle(regs: *mut u64) {
 fn hvc(regs: *mut u64) {
     let id = reg(regs, 0);
     if !is_monitor_call(id) {
-        // Not a monitor call: QEMU virt's PSCI conduit is HVC, so a PSCI or
-        // SMCCC function id is filtered and forwarded like a trapped SMC.
+        // QEMU virt's PSCI conduit is HVC, so a PSCI or SMCCC id is filtered
+        // like a trapped SMC.
         super::psci::hvc_call(regs);
         return;
     }

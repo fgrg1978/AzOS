@@ -1,26 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The boot admission of the topology's guest rows.
+//! Boot admission of the topology's guest rows: whether this machine, in
+//! this role, can host them. [`admit`] answers once, before any VM exists.
 //!
-//! The rows are parsed and verified by the topology (names unique, CPUs and
-//! memory present, an envelope on every row); what is left is whether *this
-//! machine, in this role* can host them. [`admit`] answers once, before any
-//! VM exists, from facts the boot hands it ([`HostFacts`]):
-//!
-//! * the role (Kconfig `VIRT`): a `none` kernel hosts nothing, so rows are
-//!   refused as a set rather than half-run;
-//! * the hardware ([`HvStatus`]): no extension, no guests (a boot line says
-//!   why; the kernel boots on unless Kconfig `HV_REQUIRE` says otherwise);
-//! * the harts: vCPUs may use the harts that hold no deadline reservation
-//!   ([`crate::vcpu::allowed`]); a static partition pins each vCPU to a hart
-//!   of its own, hosted shares them;
-//! * the memory the rows ask for against what the host has free, and against
-//!   what the memory-object table can describe (guest RAM is MemObj frames,
-//!   [`HostFacts::max_guest_mib`]);
-//! * the backends the rows list, against those someone serves.
-//!
-//! It records nothing in the decision ring: no admission rule is reserved
-//! for guests, and an admission is a boot line, not a runtime refusal.
+//! Role `none` refuses every row. No hypervisor extension refuses them. vCPUs
+//! may use only harts with no deadline reservation; static pins one hart each,
+//! hosted shares them. Guest RAM must fit free memory and
+//! [`HostFacts::max_guest_mib`]. A backend nobody serves refuses the row.
 
 use azos_arch_api::HvStatus;
 use azos_topology::GuestSpec;
@@ -28,9 +14,7 @@ use azos_topology::GuestSpec;
 use crate::backend::Backend;
 use crate::vm::{MAX_VCPUS, MAX_VMS};
 
-/// Does a device model exist for backend `name`? The names are
-/// [`crate::backend::Backend`]'s; a name outside it is a device nobody will
-/// serve and the row is refused at admission.
+/// Whether `name` is a [`crate::backend::Backend`]. Anything else is refused.
 pub fn is_known_device(name: &[u8]) -> bool {
     Backend::from_name(name).is_some()
 }
@@ -67,13 +51,10 @@ pub struct HostFacts {
     pub rt: u64,
     /// MiB the host can give to guests now (free memory net of the kernel's reserve).
     pub free_mib: u64,
-    /// MiB of guest RAM the memory-object table can describe: guest RAM is
-    /// MemObj frames, a MemObj holds a bounded number of pages and the table
-    /// a bounded number of objects, shared with everything else that has one.
+    /// MiB of guest RAM the memory-object table can describe.
     pub max_guest_mib: u64,
 }
 
-/// Why the rows were not admitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// The image's role is `none`.
@@ -96,7 +77,6 @@ pub enum Refusal {
     UnknownDevice { guest: u8, device: u8 },
 }
 
-/// A plan the table installs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Admitted {
     pub guests: u8,
@@ -104,17 +84,15 @@ pub struct Admitted {
     pub vcpus: u16,
     /// MiB over all rows.
     pub mem_mib: u64,
-    /// Harts each guest's vCPUs may run on: the non-real-time online harts
-    /// for hosted, the guest's own for static.
+    /// Harts each guest's vCPUs may run on: the non-real-time online set when
+    /// hosted, that guest's own harts when static.
     pub affinity: [u64; MAX_VMS],
     /// Static: vCPU `n` of a guest is pinned to the `n`-th hart of its mask,
     /// not free to take any of them.
     pub pinned: bool,
 }
 
-/// Admit `rows` on a machine described by `facts`. No rows is always an
-/// empty plan: a kernel with the hypervisor built in and no guest declared
-/// has nothing to refuse.
+/// Admit `rows` against `facts`. No rows is an empty plan.
 pub fn admit(rows: &[GuestSpec<'_>], facts: &HostFacts) -> Result<Admitted, Refusal> {
     let mut plan = Admitted { guests: 0, vcpus: 0, mem_mib: 0, affinity: [0; MAX_VMS], pinned: false };
     if rows.is_empty() {

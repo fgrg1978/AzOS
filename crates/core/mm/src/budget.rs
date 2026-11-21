@@ -1,80 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Per-task frame budget arithmetic (scan unit 3 finding 3).
+//! Per-Domain frame budget and kernel-memory ledger.
 //!
-//! **WHY THIS FILE EXISTS.** The enforcement — `mm_charge` / `mm_discharge` /
-//! `mm_reset_charge` / `set_current_user_page_limit`, all in
-//! `crates/core/sched/src/scheduler.rs` — now delegates to `PageBudget`, held by the
-//! task's domain (`crates/core/sched/src/domain.rs`), which
-//! all of a process's threads share, behind `PER_CPU[cpu].current_idx`.
-//! `scheduler.rs` is RV64 context-switch machinery (asm, CSRs, PLIC, a
-//! 4000-line global task table) and cannot be `#[path]`-pulled onto the host —
-//! the same reason `tests/host/syscall-tests` stands up a hand-written stub for
-//! `azos_sched` instead of linking the real crate. So this file is what
-//! gives the arithmetic that decides "does this charge succeed" a host test of
-//! the REAL code, not a transcription like
-//! `tests/host/syscall-tests/shims/sched/src/lib.rs`, which says plainly it is
-//! proving the WIRING in `handlers.rs`, not this decision.
+//! A charge is all-or-nothing and saturating: `overflow-checks` with `panic = "abort"` would reset the board on a wrapping add, and a partial charge would count memory the caller did not get. `limit == 0` is unlimited.
 //!
-//! `PageBudget` is that decision, factored out to where it has no dependency on
-//! a task table, a hart, or a scheduler at all — three plain counters and three
-//! methods. `tests/host/mm-tests` pulls this file with `#[path]`, the same pattern
-//! as `wx.rs` and `cow_table.rs`, and tests the actual shipping code: the twin
-//! that used to live inline on `TASKS[idx].{user_pages, user_pages_peak,
-//! user_page_limit}` is gone, replaced by the four call sites (`mm_charge`,
-//! `mm_discharge`, `mm_reset_charge`, `set_current_user_page_limit`,
-//! `current_user_pages`, `mm_peak_pages`, plus the four reset-on-reuse sites:
-//! creation of a domain, `set_current_user_info` (exec), `set_task_user_info`
-//! (fork), and `mm_reset_charge` itself) all reading/writing the task's domain.
-//! `MM_QUOTA_REFUSALS` and `MM_PEAK_GLOBAL` stay in `scheduler.rs` — they are
-//! cross-task globals, not per-task budget state.
+//! The charge counts resident frames. A compressed page is discharged and [`PageBudget::charge_restore`] charges it again, never refused: a fault cannot report a quota failure. No frame limit means no watermarks and no reclaim.
 //!
-//! Semantics are a byte-for-byte transcription of the three functions above,
-//! checked against them line by line:
-//!   - `pages == 0` is always a no-op success, and never touches the peak.
-//!   - `limit == 0` means unlimited.
-//!   - the add is **saturating**: this workspace builds with
-//!     `overflow-checks = true` and `panic = "abort"` (see `mm-tests`'s own
-//!     `[profile.release]`, which reproduces it), so a plain `+` here would be
-//!     a board reset on the target, not a caught error. Precedent:
-//!     `Liveness::alive` in `crates/core/actuation/src/liveness.rs`.
-//!   - a charge that would exceed the limit charges **nothing** — partial
-//!     charges would leave the counter describing memory the caller did not
-//!     get.
-//!   - discharge is also saturating: an over-discharge floors at 0 instead of
-//!     wrapping to `u32::MAX` and silently disabling the budget.
-//!   - `reset` clears both `used` and `peak` — matching `mm_reset_charge`,
-//!     which is called on `exec_user` and on exit, where the address space the
-//!     peak described is gone too.
-//!
-//! **Reclaim** (Kconfig `MM_RECLAIM_COMPRESS`): the same ledger also carries the
-//! Domain's watermarks and the bookkeeping of one reclaim
-//! storm. The charge counts RESIDENT frames: a page the reclaimer compressed is
-//! discharged (its bytes are the pool's quota, `zpool.rs`, H5) and a restore
-//! charges it again with [`PageBudget::charge_restore`], which cannot be
-//! refused, because a fault that finds its page compressed has nowhere to
-//! report a quota failure (the task would die for memory it was promised); the
-//! overshoot is at most the Domain's compressed pages, and the charge being
-//! over `high` starts the next storm. The decisions (when a storm may start,
-//! what the one record of a storm says) live here so the host tests run the
-//! shipping code; the loop that picks victims, unmaps and stores them needs the
-//! pager and is not in this file. A Domain with no frame limit has no watermarks and never reclaims.
-//! This file depends on `core` alone (the sched-wake and syscall-tests shims
-//! pull it); the percentages are `zpool.rs`'s.
-//!
-//! **Pressure** (Rule `MemPressure`): the same ledger names the Domain's level of
-//! pressure, [`Pressure`], from the charge and the marks above it: `Warning`
-//! from the high watermark (where reclaim starts), `Critical` at the limit
-//! (the next charge is refused), `Normal` below. [`PageBudget::pressure_change`]
-//! is the one place a level changes: it moves the Domain's remembered level
-//! and answers the change once, so the reclaim task can tell the Domain's
-//! Port about it BEFORE it opens a storm (the program trims its own caches
-//! first, `azos_ualloc`). The way down has hysteresis ([`pressure_after`]).
-//!
-//! **Kernel memory** (`KmemBudget`, below) is the second ledger of the same
-//! Domain: the bytes the kernel keeps FOR the Domain (its capability table,
-//! endpoint queues, MemObj metadata, page tables grown at run time), bounded by
-//! the row's `kmem_kib`. Same rules: atomic, all-or-nothing, saturating.
+//! [`Pressure`] is `Warning` at the high watermark and `Critical` at the limit, reported once before a storm. The way down has hysteresis ([`pressure_after`]). [`KmemBudget`] is the same rules, in bytes.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -105,14 +37,10 @@ impl Pressure {
     }
 }
 
-/// The level a Domain at `cur` moves to when `used` pages are charged against
-/// `limit` with watermarks `low < high`. `limit == 0` or `high == 0` (no
-/// marks): always `Normal`.
-///
-/// Up is immediate: `used >= limit` is `Critical`, `used >= high` is at least
-/// `Warning`. Down needs room, so a Domain does not flap at a boundary a
-/// storm just left: `Critical` stays until the charge is below `high`, and
-/// `Warning` until it is at or below `low` (where a storm stops).
+/// The level a Domain at `cur` moves to. Up is immediate (`Critical` at the
+/// limit, `Warning` at `high`). Down waits: `Critical` until below `high`,
+/// `Warning` until at or below `low`, so a storm's boundary does not flap.
+/// No limit or no marks: `Normal`.
 #[must_use]
 pub const fn pressure_after(cur: Pressure, used: u32, low: u32, high: u32, limit: u32) -> Pressure {
     // Canary `pressure-flap-canary`: the level forgets where it was, so it
@@ -131,17 +59,8 @@ pub const fn pressure_after(cur: Pressure, used: u32, low: u32, high: u32, limit
     }
 }
 
-/// One Domain's frame accounting: how much it has charged, the high-water
-/// mark, and its declared ceiling. `0` limit means unlimited — the state every
-/// task whose topology row does not declare `mem_pages` starts in.
-///
-/// **Atomic.** A Domain is charged from every hart its members run on, and now
-/// from other Domains too (a MemObj MOVE charges the receiver from the sender's
-/// thread; a freed object gives back to the holder from whichever task drops
-/// the last reference). `charge` is a compare-and-swap loop on `used`, so two
-/// harts can never both pass the limit test on the same headroom and the count
-/// never loses an update; `discharge` is a saturating atomic subtract. Every
-/// method takes `&self`.
+/// One Domain's frame accounting. `0` limit means unlimited. `charge` is a
+/// compare-and-swap on `used`; `discharge` saturates. Every method takes `&self`.
 #[derive(Debug, Default)]
 #[repr(C)]
 pub struct PageBudget {
@@ -177,11 +96,9 @@ pub struct PageBudget {
     base: AtomicU32,
 }
 
-/// Pages every Domain's growth past its base may take, together: what
-/// admission left free after the admitted bases, their copy-on-write copies
-/// and the kernel reserve ([`set_growth_pool`]). Growth takes from it and
-/// gives back, so no growth can take a frame an admitted base was promised.
-/// 0 until admission sets it: nothing grows.
+/// Pages every Domain's growth past its base may take, together. Growth takes
+/// from it and gives back, so no growth can take a frame an admitted base was
+/// promised. 0 until admission sets it.
 static GROWTH_POOL: AtomicU64 = AtomicU64::new(0);
 
 /// Set the growth pool to `pages` (admission's free pages less what it
@@ -263,13 +180,9 @@ pub struct StormRecord {
     pub bytes_in: u64,
     /// What the pool holds for them (zero for a same-filled page).
     pub bytes_out: u64,
-    /// The storm ended because the pool had no room (not because the Domain
-    /// reached its low watermark or the source ran dry): the next reclaim
-    /// stage, writing a segment to swap, is due. Not one of the decision
-    /// record's fields.
+    /// The pool had no room: the next stage, writing a segment to swap, is due.
     pub full: bool,
-    /// The pool said no to a page: it did not compress or there was no room.
-    /// Not one of the decision record's fields.
+    /// The pool refused a page (incompressible, or no room).
     pub refused: bool,
 }
 
@@ -305,11 +218,7 @@ impl StormRecord {
     pub const fn fields(&self) -> [u64; 3] { [self.pages as u64, self.bytes_in, self.bytes_out] }
 }
 
-/// Is `pct` percent or more of `total` frames in use (`free` are not)? The
-/// system watermark test, with the arithmetic of a Domain's: the reclaim task
-/// (`kernel/src/tasks/reclaim.rs`) asks it against `MM_RECLAIM_HIGH_PCT` to
-/// know a pass is due, and against `MM_RECLAIM_LOW_PCT` to know it may stop.
-/// Never true for a machine with no frames.
+/// Is `pct` percent or more of `total` frames in use? Never true with no frames.
 #[must_use]
 pub const fn used_at_least(free: usize, total: usize, pct: u32) -> bool {
     total != 0 && total.saturating_sub(free).saturating_mul(100) >= total.saturating_mul(pct as usize)
@@ -344,11 +253,8 @@ impl PageBudget {
     #[must_use]
     pub fn limit(&self) -> u32 { self.limit.load(Ordering::Relaxed) }
 
-    /// Declare the budget, in 4 KiB pages. `0` = no limit. Mirrors
-    /// `set_current_user_page_limit`. A limit declared this way has no
-    /// watermarks (and a Domain slot that is reused for a new one cannot keep
-    /// the marks of the old limit): [`set_limit_marked`](Self::set_limit_marked)
-    /// is the declaration that gives it reclaim.
+    /// Declare the budget, in 4 KiB pages. `0` = no limit, and no watermarks:
+    /// [`set_limit_marked`](Self::set_limit_marked) is the declaration that reclaims.
     pub fn set_limit(&self, limit: u32) {
         self.declare(limit);
         self.set_watermarks(0, 0);
@@ -358,10 +264,8 @@ impl PageBudget {
         self.aged.store(0, Ordering::Relaxed);
     }
 
-    /// Declare the budget and, with it, where reclaim starts and stops: the
-    /// high and low watermarks are `high_pct` and `low_pct` percent of `limit`
-    /// ([`watermarks_for`]; `high_pct == 0`: reclaim is off, none). The one call
-    /// the Domain's frame limit goes through when its topology row is applied.
+    /// Declare the budget and its watermarks (`high_pct` / `low_pct` percent;
+    /// `high_pct == 0` turns reclaim off).
     pub fn set_limit_marked(&self, limit: u32, high_pct: u32, low_pct: u32) {
         self.declare(limit);
         let (low, high) = watermarks_for(limit, high_pct, low_pct);
@@ -392,12 +296,9 @@ impl PageBudget {
     #[must_use]
     pub fn low(&self) -> u32 { self.low.load(Ordering::Relaxed) }
 
-    /// Is a storm due: the charge at or above the high watermark, or the last
-    /// storm stopped for want of room with the charge still above `low`? The
-    /// second holds a pass to its word: it wrote a segment to make that room,
-    /// and a Domain told `warning` is told `normal` only at `low`, so a storm
-    /// that did not go on there would leave a program that held back waiting
-    /// for good. A few loads: the trigger site asks it without a lock.
+    /// Is a storm due: charge at or above `high`, or the last storm stopped
+    /// for want of room with the charge still above `low`? The second holds
+    /// the pass to its word: pressure stays `Warning` until `low`.
     #[must_use]
     pub fn over_high(&self) -> bool {
         let high = self.high.load(Ordering::Relaxed);
@@ -409,15 +310,13 @@ impl PageBudget {
                     && used > self.low.load(Ordering::Relaxed)))
     }
 
-    /// How the storm that just ended stopped: `true` when the pool had no room
-    /// and it had made progress, so the next one goes on from there. One that
-    /// freed nothing does not ask again before the charge is back at `high`.
+    /// The storm stopped for want of room after freeing pages, so the next one
+    /// continues. One that freed nothing waits until the charge is back at `high`.
     pub fn storm_cut_short(&self, cut_short: bool) {
         self.cut_short.store(cut_short, Ordering::Relaxed);
     }
 
-    /// The level the charge puts the Domain at now, given the level it was last
-    /// reported at. Two loads and the arithmetic of [`pressure_after`].
+    /// The level the charge puts the Domain at, given the level last reported.
     #[must_use]
     pub fn pressure(&self) -> Pressure {
         pressure_after(
@@ -435,10 +334,8 @@ impl PageBudget {
         Pressure::from_u8(self.level.load(Ordering::Acquire)).unwrap_or(Pressure::Normal)
     }
 
-    /// If the level is not the one last reported, report it: `Some((from, to))`
-    /// exactly once per change, whichever hart asks (a compare-and-swap on the
-    /// remembered level), `None` when nothing changed. The reclaim task calls
-    /// it before it opens a storm, and tells the Domain's Port about a `Some`.
+    /// `Some((from, to))` once per level change, whichever hart asks; `None`
+    /// when nothing changed. Asked before a storm opens.
     pub fn pressure_change(&self) -> Option<(Pressure, Pressure)> {
         let from = self.reported();
         let to = self.pressure();
@@ -448,11 +345,9 @@ impl PageBudget {
         self.level.compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Relaxed).ok().map(|_| (from, to))
     }
 
-    /// Do the Domain's pages need aging at `now` (`aging.rs`; ticks of the
-    /// caller's clock, `interval` of them between passes)? Only a Domain with
-    /// watermarks whose charge is above `low` is aged: below it nothing can be
-    /// asked of it soon, and the pass costs a walk and, without a hardware
-    /// Accessed bit, a fault per page. A Domain never aged is due at once.
+    /// Do the Domain's pages need aging at `now` (`interval` ticks of the
+    /// caller's clock)? Only above `low`: below it the pass is a walk, and
+    /// without a hardware Accessed bit a fault per page, for nothing soon.
     #[must_use]
     pub fn aging_due(&self, now: u64, interval: u64) -> bool {
         if !self.wants_aging() {
@@ -462,10 +357,8 @@ impl PageBudget {
         last == 0 || now.saturating_sub(last) >= interval
     }
 
-    /// Does the Domain keep page ages at all: it has watermarks and its
-    /// charge is above `low`? The part of [`aging_due`](Self::aging_due) that
-    /// does not depend on the clock. What stops being true drops the Domain's
-    /// chunks from the age table (`AgeTable::retain_owners`).
+    /// Watermarks, and the charge above `low`. What stops being true drops
+    /// the Domain's chunks from the age table.
     #[must_use]
     pub fn wants_aging(&self) -> bool {
         self.high.load(Ordering::Relaxed) != 0 && self.used.load(Ordering::Relaxed) > self.low.load(Ordering::Relaxed)
@@ -477,16 +370,10 @@ impl PageBudget {
         self.aged.store(now.max(1), Ordering::Relaxed);
     }
 
-    /// Open a reclaim storm: the one running reclaim of this Domain. `Ok`
-    /// only when the Domain is not on a locked row, the caller
-    /// is not on a real-time hart, the charge is at or above `high`, and no
-    /// storm is open. Close it with [`storm_end`](Self::storm_end), which
-    /// answers the storm's one decision record.
-    ///
-    /// `locked` and `rt_hart` are the caller's facts (`domain::mem_locked`, the
-    /// hart's class); they are arguments so that the rule "locked rows and RT
-    /// harts are never reclaimed" is one decision with one test, not two
-    /// checks at two call sites.
+    /// Open this Domain's one reclaim storm. `Ok` only when the row is not
+    /// locked, the hart is not real-time, the charge is at or above `high`,
+    /// and no storm is open. `locked` and `rt_hart` are arguments so that
+    /// rule is one decision, not two call sites.
     pub fn storm_begin(&self, locked: bool, rt_hart: bool) -> Result<(), NoStorm> {
         if locked && !cfg!(feature = "storm-ignore-locked-canary") {
             return Err(NoStorm::Locked);
@@ -538,10 +425,8 @@ impl PageBudget {
         Some(StormRecord { pages, bytes_in: u64::from(pages) * u64::from(page_bytes), bytes_out, full: false, refused: false })
     }
 
-    /// Charge `pages` for a restore (the fault found its page compressed and
-    /// gave it a frame), or for the page table a reserved page's first touch
-    /// builds: saturating, never refused, and the peak follows. See the header
-    /// for why the limit is not tested here.
+    /// Charge `pages` for a restore or a reserved page's first table: saturating,
+    /// never refused (a fault has nowhere to report a quota failure).
     pub fn charge_restore(&self, pages: u32) {
         if pages == 0 { return; }
         // Canary `budget-restore-refused-canary`: a restore past the limit is
@@ -557,11 +442,7 @@ impl PageBudget {
         self.peak.fetch_max(next, Ordering::Relaxed);
     }
 
-    /// Charge `pages` frames. Returns `false` and charges NOTHING if that would
-    /// exceed a nonzero limit. Mirrors `mm_charge` exactly (the cross-task
-    /// `MM_QUOTA_REFUSALS`/`MM_PEAK_GLOBAL` counters in `scheduler.rs` are the
-    /// caller's job on a `false`/`true` result respectively — this struct only
-    /// holds the one Domain's numbers).
+    /// Charge `pages`, all or nothing. `false` and nothing charged past a nonzero limit.
     pub fn charge(&self, pages: u32) -> bool {
         if pages == 0 { return true; }
         let mut cur = self.used.load(Ordering::Relaxed);
@@ -591,15 +472,11 @@ impl PageBudget {
         }
     }
 
-    /// Charge the `pages` one request (an `mmap`, a `brk` growth) reserves, all
-    /// or nothing. Past the limit the limit grows to hold the request, up to
-    /// the ceiling ([`Self::set_ceiling`]), when `may_grow` (a real-time or
-    /// locked Domain never grows: its memory is sized, not discovered). The
-    /// growth is the request's, never a page more, is taken from the growth
-    /// pool ([`set_growth_pool`]: refused when the pool cannot hold it) and is
-    /// counted in [`Self::grown`]. The other charges (tables, the image, shm)
-    /// stay within the limit as it is, grown or not; a fork's child is charged
-    /// the tables and slot chunks its clone built inside its reservation's request.
+    /// Charge one request (`mmap`, `brk`), all or nothing. Past the limit the
+    /// limit grows to hold it, up to the ceiling, when `may_grow` (a real-time
+    /// or locked Domain never grows). The growth is taken from the growth pool
+    /// and is never a page more than the request. Other charges stay within
+    /// the limit as it stands.
     pub fn charge_request(&self, pages: u32, may_grow: bool) -> Result<Granted, RequestRefused> {
         if self.charge(pages) {
             return Ok(Granted::Within);
@@ -666,22 +543,16 @@ impl PageBudget {
     #[must_use]
     pub fn ceiling(&self) -> u32 { self.ceiling.load(Ordering::Relaxed) }
 
-    /// Give `pages` frames back. Mirrors `mm_discharge`. A saturating atomic
-    /// subtract: concurrent discharges and charges never lose an update.
+    /// Give `pages` frames back. Saturating, so concurrent updates are not lost.
     pub fn discharge(&self, pages: u32) {
         if pages == 0 { return; }
         let _ = self.used.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |u| Some(u.saturating_sub(pages)));
     }
 
-    /// Forget the charge of the address space that is going and keep what
-    /// outlives it: `keep` pages, the frames of the MemObjs and the io_ring pages
-    /// the Domain still holds (an exec drops the old image and keeps those
-    /// references; they are given back later, by their release). Peak restarts
-    /// from `keep`. The caller makes the count and this store in one step under
-    /// the object table's lock (`domain::reset_budget`, the retained hook), so a
-    /// restore, a MOVE-in, a release or a purge from another hart cannot fall
-    /// between them. Like [`reset`](Self::reset), not for a Domain whose
-    /// frames are charged from elsewhere outside that lock.
+    /// Drop the address space's charge and keep `keep` pages that outlive it
+    /// (MemObjs, io_ring pages an exec still holds). Peak restarts from `keep`.
+    /// The caller stores this under the object table's lock, so a restore or
+    /// a MOVE cannot land between the count and the store.
     /// Canary `budget-exec-zeroes-canary`: nothing is kept, so a later release
     /// discharges from the new image's count.
     pub fn reset_keeping(&self, keep: u32) {
@@ -691,10 +562,8 @@ impl PageBudget {
         self.cut_short.store(false, Ordering::Relaxed);
     }
 
-    /// Give the growth past the base back to the pool: the Domain's last member
-    /// has gone, and a dead Domain keeps nothing that was promised to others.
-    /// The limit is left as it is (a late discharge needs no room); the next
-    /// declaration of the limit finds nothing more to give back.
+    /// Give growth past the base back to the pool: a dead Domain keeps nothing
+    /// promised to others. The limit stays (a late discharge needs no room).
     /// Canary `budget-death-keeps-growth-canary`: nothing is given back until
     /// the slot is declared again.
     pub fn release_growth(&self) {
@@ -703,11 +572,8 @@ impl PageBudget {
         }
     }
 
-    /// Forget the used count AND the peak — the address space either
-    /// described is gone. Mirrors `mm_reset_charge`. Not for a Domain that is
-    /// being charged: it runs at creation, exec and exit. The reported level
-    /// stays: a Domain that was told `Warning` is told `Normal` by the next
-    /// [`pressure_change`](Self::pressure_change), not left believing it.
+    /// Clear `used` and `peak`. Not while the Domain is being charged: creation,
+    /// exec and exit. The reported level stays until the next [`pressure_change`](Self::pressure_change).
     pub fn reset(&self) {
         self.used.store(0, Ordering::Release);
         self.peak.store(0, Ordering::Relaxed);
@@ -715,41 +581,26 @@ impl PageBudget {
     }
 }
 
-// ── Kernel memory (KMEM-CHARGE) ────────────────────────────────────────────
-
-/// The object classes whose kernel memory is charged to the Domain they are
-/// made for. The classes are the structures a Domain's own operations make the
-/// kernel keep, not the allocator they come from: the capability tables, the
-/// endpoint queues and the MemObj metadata are fixed pools, so each object has
-/// a constant size, charged when the object is claimed for the Domain and
-/// returned when it is released.
+/// Kernel objects charged to the Domain they are made for. Fixed pools, so
+/// each object has a constant size, charged when claimed and returned when released.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum KmemClass {
-    /// The Domain's capability table, charged once when the Domain first
-    /// claims its table.
+    /// The Domain's capability table, charged once on first claim.
     CapTable = 0,
-    /// One endpoint's call queue and slot, charged to the Domain that creates
-    /// (or, for a named endpoint, first claims) the endpoint.
+    /// One endpoint's call queue and slot.
     EpQueue = 1,
-    /// One MemObj region's metadata (its page table of frames and holder
-    /// records), charged to the Domain that holds the object's charge.
+    /// One MemObj region's metadata.
     MemObjMeta = 2,
-    /// A page-table frame the Domain's own mappings grew after its address
-    /// space was installed. The frame is ALSO in the frame budget
-    /// ([`PageBudget`]): two ledgers, two limits, by design (the frame budget
-    /// bounds memory the Domain can map, this one bounds what the kernel keeps
-    /// for it).
+    /// A page-table frame grown after the address space was installed. Also in
+    /// the frame budget: two ledgers, two limits (mapped memory, and what the
+    /// kernel keeps).
     PageTable = 3,
-    /// One io_ring's table entry (`IoRingState`), charged to the Domain of the task
-    /// that creates the ring while the ring lives. The ring's page is a frame of
-    /// the frame budget.
+    /// One io_ring table entry. The ring's page is a frame-budget frame.
     IoRing = 4,
-    /// One event port (`Port`: its sources, event queue and waiter records),
-    /// charged to the Domain of the task that creates it.
+    /// One event port.
     Port = 5,
-    /// A block call's bounce buffer, while the call (or a queued request) holds it:
-    /// kernel heap sized by the call's `len`.
+    /// A block call's bounce buffer, kernel heap sized by the call's `len`.
     Bounce = 6,
 }
 
@@ -798,20 +649,13 @@ pub struct KmemRefusal {
     pub limit: u64,
 }
 
-/// One Domain's kernel-memory ledger: bytes held per [`KmemClass`], the sum,
-/// and the declared ceiling (`kmem_kib` of the task row, in bytes; `0` =
-/// none). Bytes, `u64`: `kmem_kib` is a `u32` of KiB and a ceiling in bytes
-/// does not fit 32 bits.
+/// One Domain's kernel-memory ledger: bytes per [`KmemClass`], the sum, and
+/// the ceiling (`kmem_kib` in bytes; `0` = none). `u64` because a `u32` of
+/// KiB does not fit in 32 bits as bytes.
 ///
-/// **No lock.** `charge` is a compare-and-swap loop on `used`, like
-/// [`PageBudget::charge`]; `discharge` is a saturating atomic subtract. Neither
-/// takes a lock nor waits, so a caller may charge or discharge from under any
-/// other lock (the capability-store table lock, the endpoint table lock)
-/// without a lock order to keep, from any hart, from any Domain.
-///
-/// `used` always equals the sum of the classes: a discharge removes at most
-/// what its class holds, and takes that same amount off `used`, so an
-/// over-discharge of one class cannot eat another class's bytes.
+/// No lock: `charge` is a compare-and-swap on `used`, `discharge` a saturating
+/// subtract, so a caller may charge from under another lock. `used` equals the
+/// sum of the classes: a discharge removes at most what its class holds.
 #[derive(Debug, Default)]
 pub struct KmemBudget {
     used: AtomicU64,
@@ -846,10 +690,8 @@ impl KmemBudget {
         self.limit.store(u64::from(kib) * 1024, Ordering::Relaxed);
     }
 
-    /// Charge `bytes` to `class`, all or nothing. A charge that would take the
-    /// ledger past a nonzero limit changes nothing and answers the refusal the
-    /// caller records. `bytes == 0` always succeeds. Saturating: the workspace
-    /// builds with `overflow-checks`, so a plain add would be a reset.
+    /// Charge `bytes` to `class`, all or nothing. Past a nonzero limit: nothing
+    /// changes, and the refusal is what the caller records. Saturating.
     pub fn charge(&self, class: KmemClass, bytes: u64) -> Result<(), KmemRefusal> {
         if bytes == 0 { return Ok(()); }
         let mut cur = self.used.load(Ordering::Relaxed);
@@ -887,11 +729,8 @@ impl KmemBudget {
         }
     }
 
-    /// Charge `bytes` to `class` whatever the limit says: for kernel memory the
-    /// Domain was promised and cannot be refused (the page table a first touch
-    /// of a reserved page needs, as [`PageBudget::charge_restore`] is for the
-    /// frame). Saturating; the ledger may pass its limit, and the next plain
-    /// charge is refused until it is given back.
+    /// Charge `bytes` whatever the limit says: memory the Domain was promised
+    /// (a reserved page's first table). The ledger may pass its limit.
     /// Canary `kmem-promised-refused-canary`: past the limit it is dropped.
     pub fn charge_unrefused(&self, class: KmemClass, bytes: u64) {
         if bytes == 0 { return; }
@@ -936,11 +775,8 @@ impl KmemBudget {
     }
 }
 
-/// The `(low, high)` watermarks, in pages, of a frame budget of `limit` pages
-/// whose reclaim starts at `high_pct` percent of it and stops at `low_pct`
-/// percent. `(0, 0)` for no limit (a Domain without one never reclaims) and for
-/// `high_pct == 0` (reclaim is off). Always `low < high`, and `high` at least
-/// one page: a limit too small to take a percentage of still has a watermark.
+/// `(low, high)` watermarks, in pages. `(0, 0)` for no limit or `high_pct == 0`.
+/// Always `low < high`, and `high` at least one page.
 #[must_use]
 pub const fn watermarks_for(limit: u32, high_pct: u32, low_pct: u32) -> (u32, u32) {
     if limit == 0 || high_pct == 0 {

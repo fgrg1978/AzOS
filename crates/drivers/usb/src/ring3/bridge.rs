@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's half of a ring-3 class driver.
-//!
-//! The bridge stands where the class driver would stand, and trusts nothing it
-//! reads from the region.
+//! The kernel's half of a ring-3 class driver. It stands where the driver would, and trusts nothing it reads from the region.
 
 use azos_devif::outcome::{BAD_ARGUMENT, DENIED, NO_RESOURCE, OK};
 use azos_rings::region::RingStep;
@@ -104,8 +101,7 @@ pub struct Bridge<'q> {
 }
 
 impl<'q> Bridge<'q> {
-    /// A bridge with no window yet: it serves nothing until [`Bridge::arm`]. The
-    /// kernel keeps one in a static and arms it once the controller is up.
+    /// No window yet: nothing is served until [`Bridge::arm`]. The kernel keeps one in a static and arms it once the controller is up.
     pub const fn unarmed(rings: &'q [PipeRings; MAX_PIPES]) -> Bridge<'q> {
         Bridge { rings, window: None, held: [None; MAX_HELD], pipes: [const { None }; MAX_PIPES], strikes: 0, cut: false }
     }
@@ -175,9 +171,8 @@ impl<'q> Bridge<'q> {
             || self.held.iter().flatten().any(|h| h.0 == claim && h.1 == Held::Live)
     }
 
-    /// One pass: events out, requests answered, submissions in, completions
-    /// out. When it leaves something for the driver ([`Pump::to_driver`]) the
-    /// caller rings the driver's door ([`View::ring_driver`]) once.
+    /// One pass: events out, requests answered, submissions in, completions out.
+    /// If anything is left for the driver ([`Pump::to_driver`]), the caller rings its door once.
     pub fn pump<R: Regs, M: Memory, C: Clock>(
         &mut self,
         usb: &mut Usb<'q, R, M, C>,
@@ -370,17 +365,14 @@ impl<'q> Bridge<'q> {
         }
     }
 
-    /// The driver is not trusted any more: after a [`Bridge::reset`], nothing is
-    /// offered again and a hello is not answered.
+    /// The driver is not trusted: after [`Bridge::reset`], nothing is offered and a hello is not answered.
     pub fn cut_off(&mut self) {
         self.held = [None; MAX_HELD];
         self.cut = true;
     }
 
-    /// A new instance of the driver said hello (or the old one is being
-    /// stopped): close the pipes it had in the core, give the ends back, clear
-    /// the region and offer every claim again, so the instance that waits for
-    /// the acknowledgement finds them.
+    /// A new instance said hello, or the old one is stopping: close its pipes, return the ends, clear the
+    /// region and offer every claim again, so the instance waiting for the ack finds them.
     pub fn reset<R: Regs, M: Memory, C: Clock>(&mut self, usb: &mut Usb<'q, R, M, C>, view: &View) {
         for id in 0..MAX_PIPES {
             if let Some(mut s) = self.pipes[id].take() {

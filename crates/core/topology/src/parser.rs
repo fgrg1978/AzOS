@@ -100,6 +100,13 @@ pub enum ParseError {
     /// More energy domains, OPPs per domain or idle states per
     /// domain than `azos_energy`'s fixed pools hold.
     TooManyEnergyEntries,
+    /// A key this format reserves (`telemetry`, `tripwire`, `ttl`,
+    /// `dtb_sha256`, `raise_effect`), well formed, that no kernel reads yet:
+    /// refused, so a file never asks for something it would not get.
+    Reserved,
+    /// `raise_effect` names a class below the one the IDL declares for the
+    /// op ([`check_effect_raise`]).
+    EffectLowered,
 }
 
 impl ParseError {
@@ -130,6 +137,8 @@ impl ParseError {
             ParseError::TooManyEnergyEntries => (21, 0),
             ParseError::FormatTooNew(e) => (22, e.record.major as u32),
             ParseError::OptNotScalar => (23, 0),
+            ParseError::Reserved => (24, 0),
+            ParseError::EffectLowered => (25, 0),
         };
         error << 16 | value
     }
@@ -156,6 +165,40 @@ pub const CAPS_FORMAT_MINOR: u16 = 1;
 /// one that grants, limits and trusts nothing, so a row means the same
 /// without it. A reader that knows such a key reads it like any other.
 pub const OPT_PREFIX: &[u8] = b"opt_";
+
+fn reserved() -> Result<(), ParseError> {
+    if cfg!(feature = "topo-reserved-canary") {
+        return Ok(());
+    }
+    Err(ParseError::Reserved)
+}
+
+/// The grant field that raises the effect class an op declares in its IDL
+/// (`"safe"`, `"reversible"` or `"irreversible"`, the classes of
+/// `azos_actuation::kind::Class`). A row may only raise: [`check_effect_raise`].
+/// Reserved until the IDL carries `#[effect]`.
+pub const EFFECT_RAISE_KEY: &str = "raise_effect";
+
+/// The class a `raise_effect` word names, as the IDL's effect word spells it:
+/// the `Class` value plus one, so 0 stays "undeclared".
+pub const fn effect_class_word(word: &[u8]) -> Option<u8> {
+    match word {
+        b"safe" => Some(1),
+        b"reversible" => Some(2),
+        b"irreversible" => Some(3),
+        _ => None,
+    }
+}
+
+/// May a row ask `row` of an op whose IDL declares `declared` (both as
+/// [`effect_class_word`] spells them, 0 = undeclared)? A row only raises: the
+/// same class or a higher one passes, a lower one is [`ParseError::EffectLowered`].
+pub const fn check_effect_raise(declared: u8, row: u8) -> Result<(), ParseError> {
+    if row == 0 || (row < declared && !cfg!(feature = "topo-effect-lower-canary")) {
+        return Err(ParseError::EffectLowered);
+    }
+    Ok(())
+}
 
 /// The surface a [`FormatError`] of CAPS.TOML names.
 pub const SURFACE: &str = "topology";
@@ -253,7 +296,7 @@ fn top_level_line(line: &[u8], b: &mut Binding, declared: &mut Declared) -> Resu
     let Ok((key, after)) = take_ident(line) else {
         return Err(ParseError::UnknownField);
     };
-    if key != b"device" && key != b"counter" && key != b"sched_sha256" {
+    if key != b"device" && key != b"counter" && key != b"sched_sha256" && key != b"dtb_sha256" {
         return unknown_key(line, b);
     }
     let after = skip_inline_ws(after);
@@ -275,6 +318,14 @@ fn top_level_line(line: &[u8], b: &mut Binding, declared: &mut Declared) -> Resu
                 return Err(ParseError::BadValue);
             }
             b.counter = Some(n);
+        }
+        b"dtb_sha256" => {
+            let (v, tail) = parse_quoted_string(after, 64)?;
+            if !skip_inline_ws(tail).is_empty() {
+                return Err(ParseError::BadValue);
+            }
+            parse_hex::<32>(v)?;
+            return reserved();
         }
         _ => {
             let (v, tail) = parse_quoted_string(after, 64)?;
@@ -869,8 +920,27 @@ fn cap_spec_from_inline<'a>(
     // The ops of a kernel-hosted interface the grant is limited to (bit n = the
     // op numbered n); absent, every op.
     let mut ops: Option<u64> = None;
+    // Reserved keys, well formed: refused once the whole grant is known.
+    let mut tripwire = false;
+    let mut is_reserved = false;
     for (k, v) in fields {
         match k.as_str() {
+            "tripwire" => match v {
+                InlineValue::Bool(b) => tripwire = *b,
+                _ => return Err(ParseError::TypeMismatch),
+            },
+            "ttl" => match v {
+                InlineValue::Int(n) if *n != 0 => is_reserved = true,
+                InlineValue::Int(_) => return Err(ParseError::BadValue),
+                _ => return Err(ParseError::TypeMismatch),
+            },
+            EFFECT_RAISE_KEY => match v {
+                InlineValue::Str(w) => {
+                    effect_class_word(w).ok_or(ParseError::UnknownEnumValue)?;
+                    is_reserved = true;
+                }
+                _ => return Err(ParseError::TypeMismatch),
+            },
             "kind" => {
                 let s = match v {
                     InlineValue::Str(s) => *s,
@@ -911,6 +981,12 @@ fn cap_spec_from_inline<'a>(
         }
     }
     let kind = kind.ok_or(ParseError::MissingField)?;
+    if tripwire {
+        if kind != CapKind::Node {
+            return Err(ParseError::BadValue);
+        }
+        is_reserved = true;
+    }
     let perms = perms.unwrap_or(CapPerms::READ);
     let target = target.unwrap_or(MaybeStr::from_bytes(&[]));
     // the drivetrain's endpoints (`motor.<wheel>`)
@@ -938,6 +1014,9 @@ fn cap_spec_from_inline<'a>(
     let ops = ops.unwrap_or(0);
     if ops != 0 && (kind != CapKind::Endpoint || target.as_str().starts_with("endpoint.")) {
         return Err(ParseError::BadValue);
+    }
+    if is_reserved {
+        reserved()?;
     }
     Ok(CapSpec { kind, perms, target, transfer, ops })
 }
@@ -1885,6 +1964,14 @@ fn handle_task_kv<'a>(
                         return Err(ParseError::BadValue);
                     }
                 }
+            }
+            Ok(())
+        }
+        // The telemetry role: reserved, `true` is refused until a kernel
+        // reads it; `false` is the default and says nothing.
+        "telemetry" => {
+            if bool_only(after)? {
+                return reserved();
             }
             Ok(())
         }

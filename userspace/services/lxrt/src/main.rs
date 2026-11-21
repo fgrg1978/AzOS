@@ -453,17 +453,22 @@ mod successor {
         // registers it rewrites are never read back. On failure only rax and
         // the call's clobbers changed.
         unsafe {
+            // The vDSO entries return through r12: no stack is touched.
             core::arch::asm!(
-                "syscall",
+                "lea r12, [rip + 4f]",
+                "jmp {create}",
+                "4:",
                 "test rax, rax",
                 "js 3f",
                 "2:",
                 "mov eax, {sleep}",
                 "mov rdi, {hour}",
                 "mov esi, {rel}",
-                "syscall",
-                "jmp 2b",
+                "lea r12, [rip + 2b]",
+                "jmp {sleep_entry}",
                 "3:",
+                create = in(reg) azos_abi::vdso::syscall_entry(SYS_THREAD_CREATE),
+                sleep_entry = in(reg) azos_abi::vdso::syscall_entry(SYS_SLEEP_UNTIL),
                 sleep = const SYS_SLEEP_UNTIL,
                 hour = const 3_600_000_000_000u64,
                 rel = const SLEEP_RELATIVE,
@@ -473,7 +478,7 @@ mod successor {
                 in("rdx") frame as *const ForeignFrame as u64,
                 in("r10") 0u64,
                 in("r8") tp,
-                lateout("rcx") _, lateout("r11") _,
+                out("rcx") _, out("r11") _, out("r12") _,
                 options(nostack),
             );
         }

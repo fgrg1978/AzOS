@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What the monitor checks in a stage-1 word before it writes one into the
-//! kernel half's tables: the descriptor must be well formed at its level, a
-//! leaf must carry AF (the walker's hardware update would need a stage-2 write
-//! the read-only pool refuses), no DBM, no contiguous hint (a run's TLB entry
-//! could stand in for a frozen neighbour) and never be writable and executable
-//! at EL1,
-//! and the level a pool page serves is fixed by its first use. Pure, so the
-//! host suite checks it.
+//! Checks on a stage-1 word before it is written into the kernel half.
+//! Well formed at its level. A leaf has AF (a hardware update would need a
+//! stage-2 write the read-only pool refuses), no DBM, no contiguous hint (one
+//! TLB entry could cover a frozen neighbour), and is never both writable and
+//! executable at EL1. The level a pool page serves is fixed by its first use.
 
 #[path = "../../../../../arch/aarch64/src/mmu/pte_fmt.rs"]
 #[allow(dead_code)] // reason: shared by source with the kernel's page-table code, which uses the rest
@@ -65,9 +62,9 @@ pub fn word_error(w: Word, word: u64) -> Option<&'static str> {
     None
 }
 
-/// Why a word already in the tables at the lock is refused: it breaks the
-/// rules of any word, or it is a block over the image (a later split of it would
-/// have to rewrite a frozen slot, so the lock fails where it is reported).
+/// Why a word already in the tables at the lock is refused: it breaks
+/// [`word_error`], or it is a block over the image. Splitting that block later
+/// would rewrite a frozen slot.
 pub fn lock_word_error(w: Word, word: u64, level: usize, image: &[[u64; 2]]) -> Option<&'static str> {
     if level > 0 && maps_image(w, image) { return Some("a block leaf over the image"); }
     word_error(w, word)
@@ -111,9 +108,8 @@ pub struct Claims {
     pub target: Option<(u64, usize)>,
 }
 
-/// Why replacing `expected` by `new` in a table of `level` is refused; the
-/// claims it makes otherwise. `in_pool` says whether a table address is a pool
-/// page, `tag` gives a pool page's tag.
+/// Why replacing `expected` by `new` at `level` is refused, or the level claims
+/// the write makes. `in_pool` and `tag` describe pool pages.
 pub fn write_error(
     expected: u64,
     new: u64,
@@ -145,9 +141,9 @@ pub fn write_error(
     Ok(Claims { entry: level, target })
 }
 
-/// The leaf `va` resolves to from `root`, with its physical address: `read`
-/// gives the word at a physical address. `None` when the walk meets an
-/// invalid word, a reserved one, or a table where the levels run out.
+/// `(pa, descriptor)` the leaf `va` resolves to from `root`. `read` is the
+/// word at a physical address. `None` on an invalid or reserved word, or when
+/// the levels run out.
 pub fn resolve(read: impl Fn(u64) -> u64, root: u64, va: u64, page_shift: u32) -> Option<(u64, u64)> {
     let bits = page_shift - 3;
     let mut table = root;
@@ -182,10 +178,10 @@ pub fn image_error(read: impl Fn(u64) -> u64, root: u64, va: u64, pa: u64, len: 
 /// `TTBR1_EL1.BADDR` (bits 47:1; bit 0 is CnP) and the ASID field.
 pub const TTBR1_BADDR: u64 = 0x0000_FFFF_FFFF_FFFE;
 const TTBR1_ASID: u64 = 0xFFFF << 48;
-/// The `TCR_EL1` fields that decide how a `TTBR1_EL1` walk reads the tables:
-/// T1SZ, IRGN1, ORGN1, SH1, TG1 and DS. EPD1 (a boot step turns the half off), A1
-/// and the rest (HA, TBI, IPS) are not the monitor's to compare: with the root
-/// the monitor's, a half that is off or read by another ASID reaches nothing.
+/// `TCR_EL1` fields that decide how a `TTBR1_EL1` walk reads the tables:
+/// T1SZ, IRGN1, ORGN1, SH1, TG1, and DS. EPD1, A1, HA, TBI, and IPS are not
+/// compared: with the monitor's root, a half that is off or read by another
+/// ASID reaches nothing.
 pub const TCR_WALK: u64 = 0xFF3F_0000 | TCR_DS;
 /// `TCR_EL1.DS` (FEAT_LPA2): it changes how descriptor bits 9:8 are read.
 pub const TCR_DS: u64 = 1 << 59;
@@ -262,18 +258,17 @@ pub enum Vm {
     Ttbr1,
 }
 
-/// Why a `TCR_EL1` value may not be written: it reads the kernel half differently
-/// from the locked one while the half is on. A value with EPD1 set (the boot's
-/// identity-map form, T1 fields zero) turns the half off and reaches nothing.
+/// Why a `TCR_EL1` write is refused: it reads the kernel half differently while
+/// the half is on. EPD1 turns the half off (the boot identity-map form) and
+/// reaches nothing.
 pub fn tcr_write_error(v: u64, locked: u64) -> Option<&'static str> {
     if v & TCR_EPD1 != 0 { None } else { tcr_error(v, locked) }
 }
 
-/// May the monitor carry out a trapped EL1 write of `v` to `reg`? Before the pool
-/// is locked, no (the pin refuses them). After it: `TTBR1_EL1` only to the locked
-/// root, `TCR_EL1` only with the locked walk fields or the half off, `SCTLR_EL1`
-/// only with the MMU on and the locked byte order and WXN, pinned or not; everything
-/// else is dropped.
+/// Whether a trapped EL1 write of `v` to `reg` may be carried out. Before the
+/// pool is locked, no. After it: `TTBR1_EL1` only to the locked root, `TCR_EL1`
+/// only with the locked walk fields or the half off, `SCTLR_EL1` only with the
+/// MMU on and the locked byte order and WXN.
 pub fn write_allowed(reg: Vm, v: u64, locked: Option<Locked>) -> bool {
     let Some(l) = locked else { return false };
     match reg {
@@ -283,8 +278,8 @@ pub fn write_allowed(reg: Vm, v: u64, locked: Option<Locked>) -> bool {
     }
 }
 
-/// The affinity that names a core: Aff3:Aff2:Aff1:Aff0 of `MPIDR_EL1`. Aff0 alone
-/// does not (a DynamIQ core's number is in Aff1 and every Aff0 is 0).
+/// Aff3:Aff2:Aff1:Aff0 of `MPIDR_EL1`. Aff0 alone does not name a core: on
+/// DynamIQ the number is in Aff1 and every Aff0 is 0.
 pub const fn affinity(mpidr: u64) -> u64 {
     mpidr & AFF_MASK
 }
@@ -292,13 +287,10 @@ pub const fn affinity(mpidr: u64) -> u64 {
 /// Aff3:Aff2:Aff1:Aff0 of an `MPIDR_EL1`.
 pub const AFF_MASK: u64 = 0x0000_00FF_00FF_FFFF;
 
-/// The EL2 stack and resume-context slots, one per core by full affinity: a
-/// core that goes off or down and comes back finds the slot it had, so slots
-/// are not used up by power cycles. The entry stub (`entry.rs`) reads `keys`
-/// by symbol (first field) and checks the slot holds the core's own key before
-/// it takes the slot's stack; `psci.rs` claims the slot of a core it is about
-/// to start or that is about to power down, and stores the context the kernel
-/// wants back in x0 there.
+/// EL2 stack and resume-context slots, one per core by full affinity. A core
+/// that goes off and comes back finds the same slot. `keys` is first: the
+/// entry stub reads it by symbol and checks the key before taking the stack.
+/// `psci` stores the context the kernel wants back in x0.
 #[repr(C)]
 pub struct PeSlots<const N: usize> {
     pub keys: [AtomicU64; N],
@@ -310,9 +302,8 @@ impl<const N: usize> PeSlots<N> {
         PeSlots { keys: [const { AtomicU64::new(0) }; N], ctx: [const { AtomicU64::new(0) }; N] }
     }
 
-    /// Remember `ctx` for the core `aff` (the kernel's x0 when it resumes) and
-    /// give back its slot, the value the monitor passes through firmware, and
-    /// whether the slot was taken by this call.
+    /// Store `ctx` (the kernel's x0 on resume) for `aff`. Returns the slot, which
+    /// is what firmware is given, and whether this call took it.
     pub fn record(&self, aff: u64, ctx: u64) -> Option<(usize, bool)> {
         let (slot, fresh) = self.claim(aff)?;
         self.ctx[slot].store(ctx, Ordering::Release);
@@ -338,13 +329,12 @@ impl<const N: usize> PeSlots<N> {
         (aff & if cfg!(feature = "hyp-pe-aff0-canary") { 0xff } else { AFF_MASK }) | 1 << 63
     }
 
-    /// The slot of `aff` and whether this call took it: the slot it has, else
-    /// the first free one. `None` when every slot belongs to another core:
-    /// cores, not power cycles, are what `N` bounds. A slot given back can
-    /// leave a hole, so a core is looked for before any free slot is taken.
+    /// Slot of `aff`, and whether this call took it. The slot it already has,
+    /// else the first free one. `None` when every slot belongs to another core:
+    /// `N` bounds cores, not power cycles. A released slot can leave a hole.
     pub fn claim(&self, aff: u64) -> Option<(usize, bool)> {
         let key = Self::key(aff);
-        // Canary `hyp-pe-seq-canary` (host suite only): every call takes a fresh slot, as the old counter did.
+        // Canary `hyp-pe-seq-canary` (host suite only): every call takes a fresh slot.
         if cfg!(feature = "hyp-pe-seq-canary") {
             return self.keys.iter().position(|s| s.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire).is_ok()).map(|i| (i, true));
         }
@@ -388,21 +378,21 @@ impl<const N: usize> PinTable<N> {
     }
 }
 
-/// What the CPU has that changes how a stage-1 descriptor or the walk is read and
+/// CPU features that change how a stage-1 descriptor or the walk is read, and
 /// that the monitor does not check word by word.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Extensions {
     /// None of `TCR2_EL1`, `PIR_EL1`: nothing to do.
     None,
-    /// FEAT_TCRX or FEAT_S1PIE, with FEAT_HCX to trap them: `HCRX_EL2` is
-    /// programmed to trap EL1's accesses and `TCR2_EL1` is zeroed.
+    /// FEAT_TCRX or FEAT_S1PIE, with FEAT_HCX: `HCRX_EL2` traps EL1 and
+    /// `TCR2_EL1` is zeroed.
     Trap,
     /// FEAT_TCRX or FEAT_S1PIE without FEAT_HCX: no way to hold them, the lock is refused.
     Unenforceable,
 }
 
-/// `HCRX_EL2` exists (`ID_AA64MMFR1_EL1.HCX`, bits 43:40), whatever else the CPU
-/// has: its reset value is UNKNOWN, so it is written whole on every such PE.
+/// `ID_AA64MMFR1_EL1.HCX` (bits 43:40). Reset is UNKNOWN, so the register is
+/// written whole on every such PE.
 pub fn has_hcrx(mmfr1: u64) -> bool {
     !cfg!(feature = "hyp-hcrx-skip-canary") && (mmfr1 >> 40) & 0xf != 0
 }

@@ -1,30 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The backends a guest row names, and the envelope's ceiling on their reach.
+//! Backends a guest row names, and the envelope ceiling on their effects.
 //!
-//! A `[guest.NAME]` row lists its backends by name in `devices = [...]`; the
-//! position in that list is the device index every other interface uses
-//! (`Vm::window`'s `device`, a trap's window). `Vm::config` tells the ring-3
-//! monitor which kind sits at which index ([`pack`]), so the device models are
-//! built from the row and not from a table of their own.
-//!
-//! # The envelope as a ceiling on reach
-//!
-//! The row's `envelope` is "the ceiling on the effects the guest may cause
-//! through its backends". An effect a backend causes goes as far as the
-//! backend takes it, and the ladder is by how far that is ([`Reach`]): the
-//! monitor's own console, the disk image, the network, a physical pin. The
-//! envelope names the farthest reach it allows ([`allows`]); a guest store to
-//! a window of a backend past that is **refused** at the trap
-//! (`Rule::GuestEgress`), before any device model sees it. Loads are never
-//! egress: they cause nothing.
-//!
-//! | envelope  | farthest reach |
-//! |-----------|----------------|
-//! | full      | a physical pin |
-//! | cautious  | the network |
-//! | slow      | the disk image |
-//! | contained | none: the guest causes no effect at all |
+//! Device index is the position in the row's `devices` list. A guest store
+//! whose backend [`Reach`] is past [`allows`] is refused at the trap
+//! (`Rule::GuestEgress`) before any device model sees it. Loads are not
+//! egress. [`Reach::Inert`] is always allowed. `contained` allows nothing
+//! else; `slow` stops at the disk, `cautious` at the network, `full` at a pin.
 
 use azos_topology::Envelope;
 
@@ -96,8 +78,7 @@ impl Backend {
     }
 }
 
-/// The farthest reach `envelope` allows, `None` for the one that allows no
-/// effect.
+/// Farthest [`Reach`] `envelope` allows. `None` allows no effect.
 pub const fn ceiling(envelope: Envelope) -> Option<Reach> {
     match envelope {
         Envelope::Full => Some(Reach::Physical),
@@ -107,8 +88,7 @@ pub const fn ceiling(envelope: Envelope) -> Option<Reach> {
     }
 }
 
-/// May a guest under `envelope` cause the effects of `reach`? What reaches
-/// nowhere ([`Reach::Inert`]) is always allowed.
+/// Whether `envelope` permits effects of `reach`. [`Reach::Inert`] always is.
 pub fn allows(envelope: Envelope, reach: Reach) -> bool {
     if reach == Reach::Inert {
         return true;
@@ -119,9 +99,8 @@ pub fn allows(envelope: Envelope, reach: Reach) -> bool {
     ceiling(envelope).is_some_and(|c| reach <= c)
 }
 
-/// The kinds of a row's backends, 4 bits each, device 0 lowest; 0 is a name
-/// the table does not know (admission refuses such a row, so none reaches a
-/// monitor).
+/// Kinds of a row's backends, 4 bits each, device 0 in the low bits. 0 is an
+/// unknown name; admission refuses that row.
 pub fn pack(devices: &[azos_topology::MaybeStr<'_>]) -> u64 {
     devices.iter().take(16).enumerate().fold(0u64, |w, (i, d)| {
         let code = Backend::from_name(d.as_bytes()).map_or(0, |b| b as u8) as u64;

@@ -42,10 +42,15 @@ pub(crate) fn install_vdso(timebase_hz: u64, counter_scale: Option<(u64, u64, u6
         // which `spawn` maps into every Linux process.
         #[cfg(feature = "personality-linux-runtime")]
         azos_sched::foreign::set_runtime_image(LINUX_RUNTIME_ELF);
-        // The riscv64 sigreturn trampoline Linux handlers return to
-        // (a no-op on aarch64 and without the personality).
+        // The code page: the native syscall entries, and the riscv64
+        // sigreturn trampoline Linux handlers return to.
         #[cfg(feature = "personality-linux")]
-        azos_mm::vdso::sigtramp_init(&azos_linux_abi::signal::RV_SIGRETURN_CODE);
+        azos_mm::vdso::code_page_init(&azos_linux_abi::signal::RV_SIGRETURN_CODE);
+        #[cfg(not(feature = "personality-linux"))]
+        azos_mm::vdso::code_page_init(&[]);
+        if azos_limits::SYSCALL_VDSO_ONLY {
+            azos_mm::vdso::vdso_set_flags(azos_abi::vdso::VDSO_FLAG_SYSCALL_VDSO_ONLY);
+        }
         azos_mm::vdso::vdso_set_timebase(timebase_hz);
         // riscv64: ring 3 reads `time` itself when the boot hart's read of it
         // did not trap into S-mode (`cpu::time_readable` says why that is the
@@ -1024,6 +1029,7 @@ pub(crate) fn install_ring3_seams() {
                 F::Busy => Status::Busy,
                 F::ReadOnly => Status::ReadOnly,
                 F::Denied => Status::Denied,
+                F::Stale => Status::CapStale,
             }
             .to_syscall_ret()
         }

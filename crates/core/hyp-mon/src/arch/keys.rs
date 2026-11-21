@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Keystore roots held in guarded memory. The kernel writes a root into pages
-//! it donates with `guard_pages` and names it here; from then on no EL1 or EL0
-//! access reaches the bytes, and the monitor is the only one that can run the
-//! root through HKDF. The root never leaves: `key_derive` returns what was
-//! derived from it.
+//! Keystore roots in guarded memory. The kernel writes a root into pages it
+//! donated with `guard_pages` and names it here; after that no EL1 or EL0
+//! access reaches the bytes. `key_derive` returns the HKDF output; the root
+//! stays.
 
 use azos_crypto::ct::secure_zero;
 use crate::state::HYP;
@@ -16,8 +15,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// Where each root is (0: not set), written once.
 static ROOT_PA: [AtomicU64; KEY_ROOTS] = [const { AtomicU64::new(0) }; KEY_ROOTS];
 
-/// `key_root_set(slot, pa)`: refused for an unknown slot, for bytes outside
-/// guarded memory, and for a slot already set.
+/// `key_root_set(slot, pa)`. Refused for an unknown slot, bytes outside
+/// guarded memory, or a slot already set.
 pub fn root_set(slot: u64, pa: u64) -> i64 {
     super::s2::with_guard(|g, _, _| {
         if key_root_error(slot, pa, g).is_some() {
@@ -41,9 +40,9 @@ pub fn derive(slot: u64, req_pa: u64) -> Result<[u8; KEY_LEN], i64> {
         if derive_req_addr_error(req_pa, ram, hole, hole_end, g).is_some() {
             return Err(INVALID);
         }
-        // SAFETY: the EL2 identity map covers RAM; the request is the kernel's
-        // (8-aligned, in RAM, clear of the monitor and of guarded pages, checked above)
-        // and the root lies in guarded memory (checked when it was set).
+        // SAFETY: EL2 identity map covers RAM. The request is the kernel's
+        // (8-aligned, in RAM, clear of the monitor and of guarded pages, checked
+        // above); the root is in guarded memory (checked when it was set).
         let (req, mut root): (DeriveReq, [u8; KEY_LEN]) = unsafe {
             (core::ptr::read_volatile(req_pa as *const DeriveReq), core::ptr::read_volatile(root_pa as *const [u8; KEY_LEN]))
         };

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 2
+# api_level 3
 apply::enum RowSched	enum RowSched<'a>
 apply::enum RowSched/Apply { class_name: MaybeStr<'a>, declared: u8, priority: u8}	
 apply::enum RowSched/NoRow	
@@ -21,6 +21,7 @@ boot_admission::enum DeadlineOutcome/BandRefused(Report, DeadlineRefusal)
 boot_admission::enum DeadlineOutcome/Refused(AdmissionError)	
 boot_admission::enum InlineCause	enum InlineCause
 boot_admission::enum InlineCause/Bind(u32)	
+boot_admission::enum InlineCause/Booking	
 boot_admission::enum InlineCause/LateBind(u32)	
 boot_admission::enum InlineCause/NoPort	
 boot_admission::enum InlineCause/NoThread	
@@ -37,7 +38,10 @@ boot_admission::fn Receipt::record	fn record(&self)
 boot_admission::fn band_check	fn band_check(topo: &Topology<'_>, r: &Report) -> Result<(), DeadlineRefusal>
 boot_admission::fn core_class_check	fn core_class_check(topo: &Topology<'_>, classes: &[u8]) -> Result<(), DeadlineRefusal>
 boot_admission::fn deadline_step	fn deadline_step(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8]) -> DeadlineStep
+boot_admission::fn deadline_step_booked	fn deadline_step_booked(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8], irq: Option<Booking>) -> DeadlineStep
 boot_admission::fn huge_leaves_refusal	fn huge_leaves_refusal<'t, 'a>(topo: &'t Topology<'a>) -> Option<(usize, &'t TaskSpec<'a>)>
+boot_admission::fn irq_booking	fn irq_booking(cpu: usize, threads_lines: bool) -> Option<Booking>
+boot_admission::fn irq_booking_if	fn irq_booking_if(cpu: usize, on: bool) -> Option<Booking>
 boot_admission::fn irq_inline	fn irq_inline(cpu: u32, lines: u64, cause: InlineCause, rt_rows: u64, refuses_rt: bool) -> bool
 boot_admission::fn irq_inline_receipt	fn irq_inline_receipt(cpu: u32, lines: u64, cause: InlineCause, rt_rows: u64, refuses_rt: bool) -> Receipt
 boot_admission::fn isolated_without_cpu_receipt	fn isolated_without_cpu_receipt(e: &AdmissionError, ncpus: usize) -> Option<Receipt>
@@ -47,7 +51,7 @@ boot_admission::fn rt_rows	fn rt_rows(topo: &Topology<'_>) -> u64
 boot_admission::struct DeadlineStep	struct DeadlineStep @opaque
 boot_admission::struct Receipt	struct Receipt
 builder::const AUDIOD_ROW	const AUDIOD_ROW: bool = azos_limits::AUDIOD
-builder::const AUDREF_CAPS	const AUDREF_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPe...#7164af3657
+builder::const AUDREF_CAPS	const AUDREF_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPe...#46b93dd11e
 builder::const AUDREF_ROW	const AUDREF_ROW: bool = azos_limits::USERSPACE_AUDREF
 builder::const AUDREF_TREE	const AUDREF_TREE: &[u8] = b"/fat/AUDIT"
 builder::const AUTORUN_SERVER_PRIORITY	const AUTORUN_SERVER_PRIORITY: u8 = 15
@@ -69,6 +73,7 @@ builder::const EXT4D_CAPS	const EXT4D_CAPS: &[CapSpec] = &[CapSpec { kind: CapKi
 builder::const EXT4D_ROW	const EXT4D_ROW: bool = azos_limits::FS_EXT4_RING3
 builder::const FAKE_ENERGY_MODEL	#[cfg(all(feature = "energy-fake-model", not(feature = "energy-fake-balanced")))] const FAKE_ENERGY_...#d79297ed84
 builder::const FAKE_ENERGY_MODEL#2	#[cfg(feature = "energy-fake-balanced")] const FAKE_ENERGY_MODEL: &[u8] = br#" [energy] mode = "bala...#1ee207d81c
+builder::const FAT_TREE	const FAT_TREE: &[u8] = b"/fat"
 builder::const FLIGHT_ROW	const FLIGHT_ROW: bool = azos_limits::USERSPACE_FLIGHT
 builder::const HIDDRV_CAPS	const HIDDRV_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPe...#3cb9ff158a
 builder::const HIDDRV_ROW	const HIDDRV_ROW: bool = cfg!(feature = "usb-hid-ring3") && azos_limits::USERSPACE_HIDDRV
@@ -79,7 +84,7 @@ builder::const INPUTD_ROW	const INPUTD_ROW: bool = azos_limits::INPUTD && TERM_I
 builder::const KEYS_LOGIN_OPS	const KEYS_LOGIN_OPS: u64 = 1 <<11 | 1 <<14
 builder::const KEYS_SIGNER_OPS	const KEYS_SIGNER_OPS: u64 = 1 <<1 | 1 <<4 | 1 <<5
 builder::const KEYS_SSH_OPS	const KEYS_SSH_OPS: u64 = KEYS_SIGNER_OPS | 1 <<12 | 1 <<13 | 1 <<14
-builder::const KIBI_CAPS	const KIBI_CAPS: &[CapSpec] = if azos_limits::CONSOLE_LOCKDOWN { &[TMP_RW, ROOT_RO, WHY_ENTROPY] } e...#9b18119b10
+builder::const KIBI_CAPS	const KIBI_CAPS: &[CapSpec] = if azos_limits::CONSOLE_LOCKDOWN { &[KIBI_SCRATCH, ROOT_RO, WHY_ENTROP...#6737efa146
 builder::const KIBI_RECEIVES	const KIBI_RECEIVES: &[MaybeStr<'static>] = &[MaybeStr::from_bytes(b"term")]
 builder::const LINK_KEY_NODE_KEY_OPS	const LINK_KEY_NODE_KEY_OPS: u64 = 1 <<2
 builder::const LOGIND_ROW	const LOGIND_ROW: bool = azos_limits::CONSOLE_LOGIN && azos_limits::USERSPACE_LOGIND
@@ -93,12 +98,14 @@ builder::const PKGD_MEM_PAGES	const PKGD_MEM_PAGES: u32 = { let kb = azos_limits
 builder::const PKGD_ROW	const PKGD_ROW: bool = !azos_limits::HWCLASS_EMBEDDED && azos_limits::BOOT_SLOTS
 builder::const PKG_MEM_PAGES	const PKG_MEM_PAGES: u32 = (PKG_IMAGE_PAGES + (azos_limits::PKG_MAX_KB as u64).div_ceil(4)) as u32
 builder::const PORT_TOOL_CAPS	const PORT_TOOL_CAPS: &[CapSpec] = &[ROOT_RO, WHY_ENTROPY]
+builder::const PRIVATE_SCRATCH	const PRIVATE_SCRATCH: bool = !azos_limits::SHARED_TMP && !cfg!(feature = "shared-scratch-canary")
 builder::const PTPD_ROW	const PTPD_ROW: bool = azos_limits::PTPD
 builder::const REFLEX_ROW	const REFLEX_ROW: bool = azos_limits::USERSPACE_REFLEX
 builder::const RNGDRV_ROW	const RNGDRV_ROW: bool = cfg!(feature = "virtio-rng-ring3") && azos_limits::USERSPACE_RNGDRV
 builder::const RNGDRV_RT	const RNGDRV_RT: crate::deadline::SchedProfile = crate::deadline::SchedProfile { period_us: 1_000_00...#3030c2ca9a
 builder::const RPCQUIC_ROW	const RPCQUIC_ROW: bool = azos_limits::RPC_QUIC
 builder::const RTCDRV_ROW	const RTCDRV_ROW: bool = cfg!(feature = "rtc-ring3") && azos_limits::USERSPACE_RTCDRV
+builder::const SCRATCH_ROOT	const SCRATCH_ROOT: &[u8] = b"/tmp"
 builder::const SERVICE_PRIORITY	const SERVICE_PRIORITY: u8 = 24
 builder::const SH_LAUNCHES	const SH_LAUNCHES: &[(&[u8], bool)] = &[(TASK_TOOLBOX_IMAGE, azos_limits::USERSPACE_TOOLBOX), (TASK_...#40b5ec05db
 builder::const SH_LAUNCHES_DROPPED	const SH_LAUNCHES_DROPPED: usize = SH_LAUNCHES.len() - SH_LAUNCHES_KEPT
@@ -153,6 +160,7 @@ builder::const TERM_SCREEN_REGION	const TERM_SCREEN_REGION: bool = azos_limits::
 builder::const TOOL_PRIORITY	const TOOL_PRIORITY: u8 = 27
 builder::const VMMD_MEM_PAGES	const VMMD_MEM_PAGES: u32 = 44
 builder::const VMMD_ROW	const VMMD_ROW: bool = azos_limits::HV
+builder::const VMMD_TREE	const VMMD_TREE: &[u8] = b"/fat/VM"
 builder::const VMMD_VCPUS_MAX	const VMMD_VCPUS_MAX: usize = 16
 builder::const ZENOH_GW_ROW	const ZENOH_GW_ROW: bool = azos_limits::ZENOH_GW
 builder::fn console_gated	fn console_gated(logins: usize) -> bool
@@ -164,11 +172,12 @@ builder::fn login_call_withheld	fn login_call_withheld(spec: &CapSpec<'_>, login
 builder::fn manager_starts	fn manager_starts(r: &crate::types::TaskSpec<'_>) -> bool
 builder::fn manager_view_endpoints	fn manager_view_endpoints(topo: &Topology<'_>, row: &crate::types::TaskSpec<'_>, w: &mut impl core::fmt::Write) -> core::fmt::Result
 builder::fn moves_at_run_time	fn moves_at_run_time(r: &crate::types::TaskSpec<'_>) -> bool
+builder::fn scratch_of	fn scratch_of<'a>(topo: &crate::types::Topology<'a>, row: &crate::types::TaskSpec<'a>) -> Option<&'a [u8]>
 builder::fn sh_launch_kept	const fn sh_launch_kept(image: &[u8], carried: &[(&[u8], bool)]) -> bool
 builder::fn sshd_caps	const fn sshd_caps(coreutil_exec: bool) -> &'static [CapSpec<'static>]
 builder::fn term_input_ring	const fn term_input_ring(virtio_input: bool, ps2: bool, usb_hid: bool) -> bool
 builder::fn vmmd_pages	fn vmmd_pages(guests: &[crate::types::GuestSpec<'_>]) -> u64
-crate::const API_LEVEL	const API_LEVEL: u16 = 2
+crate::const API_LEVEL	const API_LEVEL: u16 = 3
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	
@@ -292,10 +301,16 @@ deadline::enum ProfileFault/NoCpuInMask
 deadline::enum ProfileFault/RuntimeExceedsDeadline	
 deadline::enum ProfileFault/ZeroPeriod	
 deadline::enum ProfileFault/ZeroRuntime	
+deadline::field Booking.band	bool
+deadline::field Booking.cpu	u8
+deadline::field Booking.level	u32
+deadline::field Booking.period_us	u32
+deadline::field Booking.runtime_us	u32
 deadline::field Item.class	u8
 deadline::field Item.level	u32
 deadline::field Item.profile	SchedProfile
 deadline::field Item.task	u16
+deadline::field Report.booking	Option<Booking>
 deadline::field Report.cpu_load_ppm	[u32; MAX_ADMISSION_CPUS]
 deadline::field Report.placed	u16
 deadline::field Report.placement	[(u16, u8); MAX_PROFILED]
@@ -304,14 +319,17 @@ deadline::field SchedProfile.cpu_mask	u64
 deadline::field SchedProfile.deadline_us	u32
 deadline::field SchedProfile.period_us	u32
 deadline::field SchedProfile.runtime_us	u32
+deadline::fn Booking::density_ppm	fn density_ppm(&self) -> u32
 deadline::fn DeadlineRefusal::record_row	const fn record_row(&self) -> u64
 deadline::fn DeadlineRefusal::task	const fn task(&self) -> Option<u16>
 deadline::fn Report::band_check	fn band_check(&self, in_band: impl Fn(u16) -> bool, density: impl Fn(u16) -> u32, band_limit_ppm: u32) -> Result<(), DeadlineRefusal>
 deadline::fn Report::cpu_of	fn cpu_of(&self, task: u16) -> Option<u8>
 deadline::fn SchedProfile::is_declared	const fn is_declared(&self) -> bool
 deadline::fn admit	fn admit(items: &[Item], ncpus: usize, class_budget_ppm: &[u32; MAX_CLASSES], order: LevelOrder) -> Result<Report, DeadlineRefusal>
+deadline::fn admit_booked	fn admit_booked(items: &[Item], ncpus: usize, class_budget_ppm: &[u32; MAX_CLASSES], order: LevelOrd...#9cee0935c2
 deadline::fn band_entry	const fn band_entry(priority: u8, admitted: bool, locked: bool) -> BandEntry
 deadline::fn profile_density	fn profile_density(p: &SchedProfile) -> Option<u32>
+deadline::struct Booking	struct Booking
 deadline::struct Item	struct Item
 deadline::struct Report	struct Report
 deadline::struct SchedProfile	struct SchedProfile
@@ -420,12 +438,14 @@ neverallow::struct Permit	struct Permit
 neverallow::struct Rule	struct Rule @opaque
 parser::const CAPS_FORMAT_MAX	const CAPS_FORMAT_MAX: u8 = 1
 parser::const CAPS_FORMAT_MINOR	const CAPS_FORMAT_MINOR: u16 = 1
+parser::const EFFECT_RAISE_KEY	const EFFECT_RAISE_KEY: &str = "raise_effect"
 parser::const OPT_PREFIX	const OPT_PREFIX: &[u8] = b"opt_"
 parser::const SURFACE	const SURFACE: &str = "topology"
 parser::const VERSION_OF	const VERSION_OF: Version = Version::new(CAPS_FORMAT_MAX as u16, CAPS_FORMAT_MINOR)
 parser::enum ParseError	enum ParseError
 parser::enum ParseError/Admission(AdmissionError)	
 parser::enum ParseError/BadValue	
+parser::enum ParseError/EffectLowered	
 parser::enum ParseError/FormatTooNew(FormatError)	
 parser::enum ParseError/LeaseKeysOff	
 parser::enum ParseError/MissingEquals	
@@ -433,6 +453,7 @@ parser::enum ParseError/MissingField
 parser::enum ParseError/MotorWriteConflict	
 parser::enum ParseError/NameTooLong	
 parser::enum ParseError/OptNotScalar	
+parser::enum ParseError/Reserved	
 parser::enum ParseError/TooManyCapsPerTask	
 parser::enum ParseError/TooManyEnergyEntries	
 parser::enum ParseError/TooManyInlineFields	
@@ -456,6 +477,8 @@ parser::field MotorWriteConflict.motor_id	u32
 parser::field MotorWriteConflict.second_task	usize
 parser::fn ParseError::code	const fn code(&self) -> u32
 parser::fn cap_kind_word	fn cap_kind_word(kind: CapKind) -> Option<&'static str>
+parser::fn check_effect_raise	const fn check_effect_raise(declared: u8, row: u8) -> Result<(), ParseError>
+parser::fn effect_class_word	const fn effect_class_word(word: &[u8]) -> Option<u8>
 parser::fn flight_without_drivetrain	fn flight_without_drivetrain(topology: &Topology<'_>) -> Option<usize>
 parser::fn motor_write_conflict	fn motor_write_conflict(topology: &Topology<'_>) -> Option<MotorWriteConflict>
 parser::fn parse_binding	fn parse_binding(input: &[u8]) -> Result<Binding, ParseError>
@@ -973,6 +996,7 @@ types::fn Topology::clear	fn clear(&mut self)
 types::fn Topology::clock	fn clock(&self) -> &ClockSpec
 types::fn Topology::companion_noise_pk	fn companion_noise_pk(&self) -> Option<[u8; 32]>
 types::fn Topology::deadline_admission	fn deadline_admission(&self, ncpus: usize, order: crate::deadline::LevelOrder) -> Result<crate::deadline::Report, AdmissionError>
+types::fn Topology::deadline_admission_booked	fn deadline_admission_booked(&self, ncpus: usize, order: crate::deadline::LevelOrder, booking: Optio...#9ea8095495
 types::fn Topology::degrades	fn degrades(&self) -> &[DegradeSpec<'a>]
 types::fn Topology::devices	fn devices(&self) -> &[DeviceSpec<'a>]
 types::fn Topology::displays	fn displays(&self) -> &[DisplaySpec<'a>]

@@ -124,6 +124,13 @@ impl ArchPlatform for Riscv64 {
         }
     }
 
+    /// `ecall; ret`; zero words are illegal instructions; `sepc` is the
+    /// `ecall` itself.
+    #[inline]
+    fn vdso_syscall_entry(&self) -> azos_arch_api::VdsoSyscallEntry {
+        azos_arch_api::VdsoSyscallEntry { code: [0x73, 0, 0, 0, 0x67, 0x80, 0, 0], fill: 0, trap_pc: 0 }
+    }
+
     /// The SBI remote fence waits in firmware; no other hart takes an interrupt.
     fn tlb_remote_flush_masked_ok(&self) -> bool { true }
 
@@ -183,8 +190,8 @@ impl ArchPlatform for Riscv64 {
         crate::tlb::publish(crate::cpu::hart_id(), word);
     }
 
-    /// `csrw satp` + `sfence.vma` (and the TLB-holder publish `write_satp`
-    /// does). Written unconditionally, as before.
+    /// `csrw satp` + `sfence.vma` (and the publish `write_satp` does).
+    /// Written unconditionally.
     #[inline]
     fn install_user_root_local(&self, word: usize) {
         crate::cpu::write_satp(word);

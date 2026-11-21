@@ -7,7 +7,7 @@
 //! (filters, bitrate, leaving bus-off): a task that may listen to the bus is
 //! not thereby a node that can speak on it, nor one that can retune it.
 //!
-//! A frame is the four words of [`Frame`]. The calls are the control-rate
+//! A frame is the five words of [`Frame`]. The calls are the control-rate
 //! path (a command frame, a heartbeat); a task that follows a busy bus
 //! reads it from a ring the controller's stream owns.
 //!
@@ -26,8 +26,8 @@ pub const CAN_ID: u32 = 0x4341_4E20;
 
 /// Controllers the interface can name.
 pub const CONTROLLERS: u32 = 4;
-/// Most data bytes of a frame.
-pub const MAX_DLC: u32 = 8;
+/// Most data bytes of a classic frame.
+pub const MAX_CLASSIC_LEN: u32 = 8;
 /// Largest standard (11-bit) identifier.
 pub const STD_ID_MAX: u32 = 0x7FF;
 /// Largest extended (29-bit) identifier.
@@ -41,6 +41,20 @@ pub const BITRATE_MAX: u32 = 1_000_000;
 pub const FLAG_EXTENDED: u32 = 1;
 /// `Frame::flags`: a remote transmission request.
 pub const FLAG_RTR: u32 = 2;
+/// `Frame::flags`: CAN FD bit-rate switch. Reserved: no driver sets it yet.
+pub const FLAG_BRS: u32 = 1 << 4;
+/// `Frame::flags`: CAN FD error-state indicator. Reserved.
+pub const FLAG_ESI: u32 = 1 << 5;
+/// `Frame::flags`: where the frame-kind field starts.
+pub const KIND_SHIFT: u32 = 8;
+/// `Frame::flags`: the frame-kind field (four bits).
+pub const KIND_MASK: u32 = 0xF << KIND_SHIFT;
+/// Frame kind: classic CAN 2.0, up to [`MAX_CLASSIC_LEN`] bytes.
+pub const KIND_CLASSIC: u32 = 0;
+/// Frame kind: CAN FD (up to 64 bytes). Reserved until an FD driver exists.
+pub const KIND_FD: u32 = 1;
+/// Frame kind: CAN XL. Reserved.
+pub const KIND_XL: u32 = 2;
 
 /// [`Can::state`]: the controller has not been started.
 pub const STATE_UNINIT: u32 = 0;
@@ -50,70 +64,95 @@ pub const STATE_ACTIVE: u32 = 1;
 /// [`Can::recover`] brings it back.
 pub const STATE_BUS_OFF: u32 = 2;
 
-/// One frame: identifier, flags, data length and up to eight data bytes
-/// packed little-endian into one word.
+/// One frame: identifier, flags, payload length in bytes, the first eight
+/// payload bytes packed little-endian into one word, and the receive time.
+/// A longer payload (FD, XL) will arrive as a ring record behind the same
+/// header, never by growing this struct.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Frame {
     pub id: u32,
-    /// `FLAG_*`.
+    /// `FLAG_*` and the frame kind in `KIND_MASK`.
     pub flags: u32,
-    /// Data bytes that are meaningful, 0..=[`MAX_DLC`].
-    pub dlc: u32,
+    /// Payload bytes, a count and not a DLC code; 0..=[`MAX_CLASSIC_LEN`] for a classic frame.
+    pub len: u32,
     /// The data, byte `i` in bits `8 * i..8 * i + 8`; the rest zero.
     pub data: u64,
+    /// Monotonic receive time in nanoseconds; 0 when not stamped. Ignored on send.
+    pub ts_ns: u64,
 }
 
 impl Frame {
-    /// A data frame of `data` (at most eight bytes of it).
+    /// A classic data frame of `data` (at most eight bytes of it).
     pub fn new(id: u32, flags: u32, data: &[u8]) -> Frame {
-        let n = data.len().min(MAX_DLC as usize);
+        let n = data.len().min(MAX_CLASSIC_LEN as usize);
         let mut word = 0u64;
         for (i, b) in data[..n].iter().enumerate() {
             word |= (*b as u64) << (i * 8);
         }
-        Frame { id, flags, dlc: n as u32, data: word }
+        Frame { id, flags, len: n as u32, data: word, ts_ns: 0 }
     }
 
     /// Copy the data bytes into `out`; returns how many were copied.
     pub fn copy_to(&self, out: &mut [u8]) -> usize {
-        let n = (self.dlc.min(MAX_DLC) as usize).min(out.len());
+        let n = (self.len.min(MAX_CLASSIC_LEN) as usize).min(out.len());
         for (i, o) in out[..n].iter_mut().enumerate() {
             *o = (self.data >> (i * 8)) as u8;
         }
         n
     }
 
-    /// Is the frame one the controller can transmit: a length of at most
-    /// eight, an identifier of the width its flag says, data only where the
-    /// length says (a remote request carries none)?
+    /// The frame-kind field of `flags`.
+    pub fn kind(&self) -> u32 {
+        (self.flags & KIND_MASK) >> KIND_SHIFT
+    }
+
+    /// Is the frame one the controller can transmit: classic kind, a length
+    /// of at most eight, an identifier of the width its flag says, data only
+    /// where the length says (a remote request carries none)? `ts_ns` is not
+    /// part of what is sent.
     pub fn is_valid(&self) -> bool {
         let id_max = if self.flags & FLAG_EXTENDED != 0 { EXT_ID_MAX } else { STD_ID_MAX };
-        let used = if self.dlc >= 8 { u64::MAX } else { (1u64 << (self.dlc * 8)) - 1 };
-        self.dlc <= MAX_DLC
+        let used = if self.len >= 8 { u64::MAX } else { (1u64 << (self.len * 8)) - 1 };
+        self.len <= MAX_CLASSIC_LEN
             && self.id <= id_max
             && self.flags & !(FLAG_EXTENDED | FLAG_RTR) == 0
             && self.data & !used == 0
             && (self.flags & FLAG_RTR == 0 || self.data == 0)
     }
+
+    /// What `send` answers for a frame it must not transmit: `UNSUPPORTED`
+    /// for a reserved FD or XL kind, `BAD_ARGUMENT` for any other invalid one.
+    pub fn check_send(&self) -> Result<(), u32> {
+        let fd_or_xl = if cfg!(feature = "can-fd-kind-canary") { false } else { matches!(self.kind(), KIND_FD | KIND_XL) };
+        if fd_or_xl {
+            Err(crate::outcome::UNSUPPORTED)
+        } else if self.is_valid() {
+            Ok(())
+        } else {
+            Err(crate::outcome::BAD_ARGUMENT)
+        }
+    }
 }
 
 impl Wire for Frame {
-    const WORDS: usize = 4;
+    const WORDS: usize = 5;
     const CAPS: usize = 0;
     fn put(&self, w: &mut Writer<'_>) {
         self.id.put(w);
         self.flags.put(w);
-        self.dlc.put(w);
+        self.len.put(w);
         self.data.put(w);
+        self.ts_ns.put(w);
     }
     fn get(r: &mut Reader<'_>) -> Self {
-        Frame { id: u32::get(r), flags: u32::get(r), dlc: u32::get(r), data: u64::get(r) }
+        Frame { id: u32::get(r), flags: u32::get(r), len: u32::get(r), data: u64::get(r), ts_ns: u64::get(r) }
     }
 }
 
 #[azos_interface(id = 0x4341_4E20, level = 1)]
 pub trait Can {
-    /// Transmit `frame` (not [`Frame::is_valid`]: `BAD_ARGUMENT`). `NOT_READY`
+    /// Transmit `frame` (not [`Frame::is_valid`]: `BAD_ARGUMENT`; an FD or XL
+    /// kind: `UNSUPPORTED`). `NOT_READY`
     /// before the controller is started or while it listens for the bus's
     /// rate (it joins after a good frame, `set_bitrate` or `recover`),
     /// `FAULT` when it is off the bus

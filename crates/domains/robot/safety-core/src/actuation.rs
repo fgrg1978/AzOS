@@ -202,7 +202,7 @@ fn esc_throttle_gate(ch: u8, asked: u16, write: &mut dyn FnMut(u16) -> bool) -> 
 
 /// A motor op as the effect gate sees it.
 #[cfg(feature = "effect-gate")]
-fn gate_pair(e: &azos_syscall::motor_host::MotorEffect) -> (azos_actuation::effect_gate::Effect, azos_actuation::effect_gate::Timing) {
+pub(crate) fn gate_pair(e: &azos_syscall::motor_host::MotorEffect) -> (azos_actuation::effect_gate::Effect, azos_actuation::effect_gate::Timing) {
     use azos_actuation::effect_gate::{Class, Effect, Timing, KIND_MOTOR};
     let effect = Effect {
         kind: KIND_MOTOR,

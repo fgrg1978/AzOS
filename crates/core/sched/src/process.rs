@@ -714,7 +714,40 @@ pub fn fill_elf_segments(
         }
         off += n;
     }
-    true
+    let mut walk = elf_bounds::SegWalk::new(hdr, file_len, header, image_params());
+    if (&mut walk).any(|s| s.is_err()) {
+        return false;
+    }
+    if !walk.finish().native {
+        return true;
+    }
+    let mut read = |va: usize, out: &mut [u8]| -> bool {
+        let mut done = 0usize;
+        while done < out.len() {
+            let Some(at) = va.checked_add(done) else { return false };
+            let Some(phys) = vmm::translate_user(user_pt, at & !(PAGE_SIZE - 1), false) else { return false };
+            let in_page = at & (PAGE_SIZE - 1);
+            let n = (PAGE_SIZE - in_page).min(out.len() - done);
+            // SAFETY: a frame `load_elf_hdr` mapped for this image, read
+            // through the kernel's own mapping of RAM; `n` stays in it.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (azos_mm::addr::phys_to_virt(phys) + in_page) as *const u8,
+                    out[done..].as_mut_ptr(),
+                    n,
+                );
+            }
+            done += n;
+        }
+        true
+    };
+    match elf_bounds::check_relocs(hdr, header, EXPECTED_MACHINE, true, &mut read) {
+        Ok(_) => true,
+        Err(r) => {
+            azos_records::kwarn!("[EXEC] image REFUSED: {} (a native image may be relocated)", r);
+            false
+        }
+    }
 }
 
 pub(crate) fn load_elf(elf: &[u8]) -> Result<ExecContext, LoadError> {
@@ -1074,6 +1107,14 @@ fn load_elf_into(
         return None;
     }
     let (stack_req, native) = (end.stack_req, end.native);
+    let relocatable = elf_bounds::check_native_layout(elf, hdr, native).and_then(|()| {
+        // A streamed image's relocations are read once it is filled (`fill_elf_segments`).
+        elf_bounds::check_relocs(elf, hdr, EXPECTED_MACHINE, copy && native, &mut |va, out| elf_bounds::read_loaded(elf, hdr, va, out))
+    });
+    if let Err(r) = relocatable {
+        azos_records::kwarn!("[EXEC] image REFUSED: {} (a native image may be relocated)", r);
+        return None;
+    }
     // Canary (`user-stack-request-canary`): the request is not read, and every
     // image gets the default stack. Never in a normal build.
     #[cfg(feature = "user-stack-request-canary")]
@@ -1141,21 +1182,20 @@ fn finish_user_space(user_pt: usize, e_entry: u64, brk_va: usize, mut frames: u3
         va += PAGE_SIZE;
     }
 
-    // The riscv64 sigreturn trampoline, read-execute, the page after
-    // the vDSO (`vdso::SIGTRAMP_USER_VA`; the vDSO itself is `map_vdso`'s, once
-    // the address space exists). Shared, never written by a task:
-    // a fork shares the leaf as it is (`cow::fork_cow`) and teardown never
-    // frees it. Absent (0) on aarch64, whose musl passes its own restorer. A
-    // failure is not fatal: a handler without its return path is refused at
-    // delivery and the task ends as the default action would end it.
-    let tramp = vdso::sigtramp_phys();
-    if tramp != 0 && VDSO_FITS_BELOW_USER_CEILING && vdso::SIGTRAMP_USER_VA < USER_STACK_TOP {
-        let _ = vmm::map(
-            user_pt,
-            vdso::SIGTRAMP_USER_VA,
-            tramp,
-            PagePerms { accessed: true, ..PagePerms::USER_RX },
-        );
+    // The vDSO code page, read-execute (`vdso::VDSO_CODE_VA`; the data page
+    // is `map_vdso`'s, once the address space exists): every native syscall
+    // entry and the riscv64 Linux sigreturn trampoline. Shared, never written
+    // by a task: a fork shares the leaf as it is (`cow::fork_cow`), teardown
+    // never frees it, and under SYSCALL_VDSO_ONLY no task can unmap it. An
+    // image without it could not make one native call, so it is refused.
+    let code = vdso::code_page_phys();
+    let code_mapped = code != 0
+        && VDSO_FITS_BELOW_USER_CEILING
+        && vdso::VDSO_CODE_VA + PAGE_SIZE <= USER_STACK_TOP
+        && vmm::map(user_pt, vdso::VDSO_CODE_VA, code, PagePerms { accessed: true, ..PagePerms::USER_RX }).is_ok();
+    if !code_mapped {
+        azos_records::kwarn!("[EXEC] refused: the vDSO code page is not mapped at {:#x}", vdso::VDSO_CODE_VA);
+        return None;
     }
 
     // ── Kernel entries — LAST, and after this point nothing may fail ────────

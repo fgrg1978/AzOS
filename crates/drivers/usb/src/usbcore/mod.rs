@@ -1,46 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The USB core: the device table, enumeration, hubs, pipes, claims.
+//! The USB core: device table, enumeration, hubs, pipes, claims. [`Usb`] owns
+//! one controller and is driven by [`Usb::service`], which blocks for resets
+//! and control transfers.
 //!
-//! [`Usb`] owns a controller ([`hc::Hc`]: an xHCI, or a DesignWare USB 2.0
-//! core) and everything above it.
-//! It is driven by one call, [`Usb::service`], made from a kernel task (or from
-//! an interrupt handler's deferred half): it drains the controller's events,
-//! enumerates what appeared on a port, removes what left, offers new devices
-//! to the class drivers in the [`Registry`] it is lent, and moves the
-//! transfers class drivers queued on their pipes to the controller and their
-//! completions back. Enumeration blocks the caller for the length of the
-//! reset and the control transfers (milliseconds; the clock is the
-//! controller's), which is what a dedicated task is for.
+//! A device is a slot plus a generation ([`Claim`]), never a pointer. Removing
+//! a hub removes its children first. A claim opens only its interface's
+//! endpoints ([`Usb::open_pipe`]) and may send only the control requests
+//! [`Usb::control_allowed`] names: standard reads, and class or vendor requests
+//! to that interface or its endpoints. A vendor request to the device itself is
+//! allowed only when the claim holds the device's only interface (a vendor
+//! function such as a USB Ethernet register file). SET_CONFIGURATION and
+//! SET_ADDRESS stay with the core.
 //!
-//! # Devices
-//!
-//! A device is a controller slot. Its handle everywhere above the hardware is
-//! the slot number plus a generation (the [`Claim`]), never a pointer. A hub's
-//! children are slots too, linked through the hub's port table; removing a
-//! hub removes everything below it first, children before parents.
-//!
-//! # Authority
-//!
-//! A class driver holds a [`Claim`] on one interface. Everything it can do to
-//! the device goes through the claim: the endpoints it may open are those of
-//! its interface ([`Usb::open_pipe`]), the control requests it may send are
-//! those that address its interface or its interface's endpoints, plus the
-//! reads every driver may make ([`Usb::control_allowed`]). Class and vendor
-//! requests to the device or to a hub port, SET_CONFIGURATION, SET_ADDRESS and
-//! the rest of the device-wide standard requests are the core's; the one
-//! exception is a vendor request to a device (not a hub) whose only interface
-//! the claim holds, which is how a vendor function (a USB Ethernet chip's
-//! registers) is reached, and concerns nothing but that function.
-//!
-//! # A controller reset
-//!
-//! A command the controller leaves unanswered, or an error it reports, makes
-//! it reset itself (`crate::xhci`, the device fault policy). Every device it held is then
-//! gone: the next turn removes each one as an unplug would (its transfers
-//! end `Disconnected`, its class drivers are told, `Detached` is emitted),
-//! then enumerates every connected port again, so a class driver sees its
-//! device go away and come back with a new generation.
+//! A controller that resets (`crate::xhci`) drops every device as an unplug
+//! (transfers end `Disconnected`, drivers are told, `Detached` is emitted) and
+//! enumerates connected ports again, so the device returns with a new generation.
 
 pub mod desc;
 pub mod budget;
@@ -74,8 +49,7 @@ pub const MAX_HUB_PORTS: usize = 15;
 
 /// What a control transfer of the core waits at most.
 const CONTROL_TIMEOUT_US: u64 = 1_000_000;
-/// Polls of a control transfer, 100 microseconds apart, before the wait becomes
-/// 1 ms sleeps.
+/// Polls of a control transfer, 100 µs apart, before the wait becomes 1 ms sleeps.
 const CONTROL_SPIN_POLLS: u32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,8 +119,7 @@ pub struct Hub {
     pub mps: u16,
     /// A transfer is queued on the status-change endpoint.
     pub armed: bool,
-    /// Ports whose connection was held back by their failure budget and is
-    /// looked at again on the next turn (bit n: port n).
+    /// Ports the failure budget held back, looked at again next turn (bit n: port n).
     pub retry: u32,
 }
 
@@ -236,8 +209,7 @@ pub struct Stats {
     pub detached: u32,
     /// Hot-plug events dropped because nobody drained the queue.
     pub events_lost: u32,
-    /// Completions that did not fit a pipe's ring (a driver exceeding the
-    /// depth).
+    /// Completions that did not fit a pipe's ring (the driver exceeded the depth).
     pub completions_lost: u32,
     /// Interfaces the admission rows refused to every class driver.
     pub refused: u32,
@@ -269,10 +241,7 @@ pub struct Usb<'q, R: Regs, M: Memory, C: Clock> {
     held_events: [Option<UsbEvent>; 8],
     /// Root ports (bit n-1 for port n) with a change to look at.
     root_pending: [u64; 4],
-    /// Root ports with a connection nobody has enumerated yet: set by a
-    /// connect change (or at start for a port already connected), cleared by
-    /// the attempt. The change events a port reset raises must not start
-    /// another one.
+    /// Root ports with a connection not yet enumerated. A reset's own change events must not start another.
     root_connect: [u64; 4],
     /// Root ports whose connection their failure budget held back: looked at
     /// again on the next turn.
@@ -291,10 +260,7 @@ pub struct Usb<'q, R: Regs, M: Memory, C: Clock> {
 pub(crate) const CTL_BYTES: usize = 2048;
 
 impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
-    /// A core over a started controller. `rings` are the pipes' ring pairs
-    /// (static in the kernel); `events` is the producer end of the hot-plug
-    /// queue. Every port with something connected is looked at on the first
-    /// [`Usb::service`].
+    /// A core over a started controller. `rings` are the pipes' ring pairs; `events` is the hot-plug producer. Connected ports are looked at on the first [`Usb::service`].
     pub fn new(
         hc: Xhci<R, M, C>,
         rings: &'q [PipeRings; MAX_PIPES],
@@ -306,12 +272,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         Ok(unsafe { slot.assume_init() })
     }
 
-    /// [`Usb::new`] in place: the core is built in `slot`, field by field,
-    /// and never exists as a value on the caller's stack. It is 37 KB with
-    /// the default limits (the controller 19 KB, the device table 15 KB) and
-    /// grows with `USB_MAX_DEVICES`; a kernel that boxes it builds it in the
-    /// box (`Box::new_uninit`), where `new` would put two or three copies of
-    /// it in the frame of the function that starts the controller.
+    /// [`Usb::new`] in place. The core is about 37 KB with the default limits and grows with `USB_MAX_DEVICES`, so it is never a value on the caller's stack.
     pub fn init<'a>(
         slot: &'a mut core::mem::MaybeUninit<Self>,
         hc: Xhci<R, M, C>,
@@ -323,10 +284,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         Self::init_rest(slot, rings, events)
     }
 
-    /// [`Usb::init`] for a controller that does not exist yet: it is started
-    /// in place too ([`Xhci::init`]), so neither the controller nor the core
-    /// is ever a value on the caller's stack (together 37 KB with the default
-    /// limits).
+    /// [`Usb::init`] for a controller started in place too ([`Xhci::init`]), so neither value lands on the caller's stack.
     #[allow(clippy::too_many_arguments)]
     pub fn init_controller<'a>(
         slot: &'a mut core::mem::MaybeUninit<Self>,
@@ -342,8 +300,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         Self::init_rest(slot, rings, events)
     }
 
-    /// [`Usb::init_controller`] for a DesignWare USB 2.0 core
-    /// ([`crate::dwc2::Dwc2::init`], in place too).
+    /// [`Usb::init_controller`] for a DWC2, also started in place.
     #[cfg(feature = "dwc2")]
     pub fn init_dwc2<'a>(
         slot: &'a mut core::mem::MaybeUninit<Self>,
@@ -358,10 +315,9 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         Self::init_rest(slot, rings, events)
     }
 
-    /// The place of the `hc` field in `slot`, as a `MaybeUninit`.
+    /// The `hc` field of `slot`, as a `MaybeUninit`.
     fn hc_slot(slot: &mut core::mem::MaybeUninit<Self>) -> &mut core::mem::MaybeUninit<Hc<R, M, C>> {
-        // SAFETY: `hc` is the first thing `init_rest` assumes written; this is
-        // its place, as a `MaybeUninit` (same layout as the value).
+        // SAFETY: `hc` is the first thing `init_rest` assumes written; this is its place, as a `MaybeUninit`.
         unsafe { &mut *core::ptr::addr_of_mut!((*slot.as_mut_ptr()).hc).cast::<core::mem::MaybeUninit<Hc<R, M, C>>>() }
     }
 
@@ -372,11 +328,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         events: Producer<'q, UsbEvent, EVENT_DEPTH>,
     ) -> Result<&'a mut Self, UsbError> {
         let p = slot.as_mut_ptr();
-        // SAFETY: `hc` is initialized (the callers' contract), `p` is valid
-        // and aligned for a `Self`; every other field is written exactly once,
-        // through `addr_of_mut!` (no reference to a field before it is
-        // written), before `&mut *p` is formed. The tables are filled
-        // element by element so that no table-sized temporary is made.
+        // SAFETY: `hc` is initialized (the callers' contract) and `p` is valid and aligned. Every other field is written once through `addr_of_mut!` before `&mut *p`. Tables are filled element by element so no table-sized temporary is made.
         let u = unsafe {
             let ctl = (*core::ptr::addr_of_mut!((*p).hc)).take_page().ok_or(xhci::Error::NoMemory)?;
             let hubbuf = (*core::ptr::addr_of_mut!((*p).hc)).take_page().ok_or(xhci::Error::NoMemory)?;
@@ -408,8 +360,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         Ok(u)
     }
 
-    /// A port failed to bring its device up: back off, and after the budget
-    /// leave it alone and say so in a decision record.
+    /// A port failed to bring its device up: back off, and after the budget ignore it and record that.
     pub(crate) fn port_failed(&mut self, root_port: u8, route: u32) -> budget::Failed {
         self.stats.failed = self.stats.failed.saturating_add(1);
         let now = self.hc.clock().now_us();
@@ -420,8 +371,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         r
     }
 
-    /// Whether a device reported as misbehaving counts against its port
-    /// (until set, Kconfig `USB_FAULT_BAN`).
+    /// Whether a misbehaving device counts against its port (`USB_FAULT_BAN`).
     pub fn set_fault_ban(&mut self, on: bool) {
         self.budget.fault_ban = on;
     }
@@ -431,12 +381,8 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         self.stats.last_refusal
     }
 
-    /// The class driver holding `claim` says its device broke the driver's
-    /// contract. The strike is kept against the physical port, not the device:
-    /// plugging the device back does not clear it, and the third one within
-    /// [`budget::STRIKE_MEMORY_US`] ignores the port for [`budget::BAN_US`].
-    /// Returns whether the port is now ignored; `None` for a claim that names no
-    /// device or only a whole device (a watcher has no say).
+    /// Strike the physical port of `claim`. Strikes survive replug; enough of them within [`budget::STRIKE_MEMORY_US`] ignore the port for [`budget::BAN_US`].
+    /// `Some` is whether the port is now ignored. `None`: no device, or a device-scope claim.
     pub(crate) fn device_misbehaved(&mut self, claim: Claim) -> Option<bool> {
         if claim.is_device_scope() {
             return None;
@@ -457,14 +403,12 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         Some(banned)
     }
 
-    /// The rows that decide which interfaces may bind a class driver; until
-    /// they are set the build's own default applies ([`Admission::build`]).
+    /// Rows that decide which interfaces may bind. Until set, [`Admission::build`] applies.
     pub fn set_admission(&mut self, admission: Admission) {
         self.admission = admission;
     }
 
-    /// Every root port with something connected is enumerated on the next
-    /// turn: at start, and after a controller reset.
+    /// Mark every connected root port for enumeration on the next turn.
     fn look_at_connected_ports(&mut self) {
         for p in 1..=self.hc.ports() {
             if self.hc.port_status(p).connected() {
@@ -472,8 +416,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
                 self.mark_connect(p, true);
             }
         }
-        // Power-good: a port the controller powered just now needs its
-        // device to come up before the first look.
+        // A port the controller just powered needs its device to come up before the first look.
         if self.hc.port_power_switched() {
             self.hc.clock().delay_us(100_000);
         }
@@ -500,8 +443,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
     }
 
-    /// Set (or clear) the "connection to enumerate" flag of a root port;
-    /// whether it was set.
+    /// Set or clear the "connection to enumerate" flag. Returns whether it was set.
     pub(crate) fn mark_connect(&mut self, port: u8, on: bool) -> bool {
         let i = port as usize - 1;
         let was = self.root_connect[i / 64] & 1 << (i % 64) != 0;
@@ -537,7 +479,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
     }
 
-    /// One turn of the core. See the module documentation.
+    /// One turn: events, resets, port changes, then pipe submissions.
     pub fn service(&mut self, reg: &mut Registry<'_>) {
         self.hc.poll();
         self.drain();
@@ -547,7 +489,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
         self.root_ports(reg);
         self.hub_ports(reg);
-        // A reset the enumeration's commands made, before anything is queued.
+        // A reset the enumeration's commands caused, before anything is queued.
         self.after_reset(reg);
         self.pump();
         // What the controller finished while the submissions went in.
@@ -559,10 +501,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         self.flush_events();
     }
 
-    /// The controller was reset (module documentation): remove every device
-    /// it held, children with their hubs, then look at every connected port
-    /// again. The controller refuses commands until [`Xhci::ack_reset`], so
-    /// the removal sends nothing for the slots it forgot.
+    /// After a controller reset, remove every device (the controller refuses commands until [`Xhci::ack_reset`], so forgotten slots get no command) and look at connected ports again.
     fn after_reset(&mut self, reg: &mut Registry<'_>) {
         if !self.hc.reset_pending() {
             return;
@@ -588,15 +527,14 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         self.look_at_connected_ports();
     }
 
-    /// Hand the controller's events to whoever they belong to.
+
     fn drain(&mut self) {
         while let Some(ev) = self.hc.next_event() {
             let _ = self.handle(ev);
         }
     }
 
-    /// One controller event. A completion of the core's own control transfer
-    /// is returned to the caller that waits for it.
+    /// One controller event. A completion of the core's own control transfer is returned to its waiter.
     pub(crate) fn handle(&mut self, ev: HcEvent) -> Option<Done> {
         match ev {
             HcEvent::PortChange(p) => {
@@ -631,12 +569,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
     }
 
-    // ---- Control transfers of the core ----
-
-    /// A control transfer on a device's endpoint 0, waited for. The data
-    /// stage uses the core's control buffer: `data_out` is sent for an OUT
-    /// request, an IN request reads up to `setup.length` bytes into
-    /// `data_in`. Returns the bytes transferred.
+    /// A control transfer on endpoint 0, waited for. OUT sends `data_out` from the core's buffer; IN reads up to `setup.length` into `data_in`. Returns bytes transferred.
     pub(crate) fn control(
         &mut self,
         slot: u8,
@@ -686,16 +619,14 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
                 return Err(UsbError::Hc(xhci::Error::Reset));
             }
             if self.hc.clock().now_us() >= deadline {
-                // `ctl` serves the next request of any device: a late answer
-                // must not land there.
+                // `ctl` serves the next request of any device: a late answer must not land there.
                 if !cfg!(feature = "canary-core-control-no-abort") {
                     self.hc.abort_ep(Xhci::<R, M, C>::ep0_index(slot));
                     self.drain();
                 }
                 return Err(UsbError::Timeout);
             }
-            // A device that answers does so within a millisecond or so; one that
-            // does not is waited for in sleeps, not spins.
+            // A device that answers does so within about a millisecond; one that does not is waited for in sleeps.
             polls = polls.saturating_add(1);
             self.hc.clock().delay_us(if polls <= CONTROL_SPIN_POLLS { 100 } else { 1_000 });
         };
@@ -721,21 +652,18 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
     }
 
-    /// Bring halted endpoints back and deliver the completions that makes.
+    /// Bring halted endpoints back and deliver the completions that produces.
     pub(crate) fn recover(&mut self) {
         self.hc.recover_halted();
         self.drain();
     }
-
-    // ---- Pipes: the class drivers' side ----
 
     fn claim_device(&self, claim: Claim) -> Option<&Device> {
         let d = self.device(claim.slot())?;
         (d.generation == claim.generation()).then_some(d)
     }
 
-    /// Does `claim` hold endpoint `ep` (an address)? The control endpoint is
-    /// everyone's.
+    /// Does `claim` hold endpoint `ep`? The control endpoint is not claimed this way.
     fn claim_has_endpoint(d: &Device, claim: Claim, ep: u8) -> Option<desc::EndpointDesc> {
         if claim.is_device_scope() {
             return None;
@@ -744,14 +672,12 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         iface.endpoints().iter().find(|e| e.address == ep).copied()
     }
 
-    /// May a holder of `claim` send this control request? See the module
-    /// documentation.
+    /// May a holder of `claim` send this control request? See the module docs.
     pub fn control_allowed(&self, claim: Claim, setup: &Setup) -> bool {
         let Some(d) = self.claim_device(claim) else { return false };
         let recip = setup.recipient();
         if setup.kind() == 0 {
-            // Standard requests: the reads every driver may make, and what
-            // concerns the claimed interface.
+            // Standard requests: the reads every driver may make, and what concerns the claimed interface.
             return match recip {
                 0 => setup.is_in() && matches!(setup.request, desc::REQ_GET_DESCRIPTOR | desc::REQ_GET_STATUS),
                 RT_RECIP_INTERFACE => !claim.is_device_scope() && (setup.index & 0xff) as u8 == claim.iface(),
@@ -759,11 +685,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
                 _ => false,
             };
         }
-        // Class and vendor requests: the interface and its endpoints only. A
-        // request to the device or to a hub port is the core's, except a
-        // vendor one to a device whose only interface the claim holds: the
-        // function is the whole device then, and vendor functions (a USB
-        // Ethernet chip's register file) are reached that way.
+        // Class and vendor requests: the interface and its endpoints only. A request to the device or a hub port is the core's, except a vendor request to a non-hub whose only interface this claim holds.
         match recip {
             RT_RECIP_INTERFACE => !claim.is_device_scope() && (setup.index & 0xff) as u8 == claim.iface(),
             RT_RECIP_ENDPOINT => Self::claim_has_endpoint(d, claim, (setup.index & 0xff) as u8).is_some(),
@@ -778,21 +700,12 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
     }
 
-    /// Open a pipe for `claim` on endpoint `ep` (an address; 0: the control
-    /// endpoint) of the interface's own endpoint table. The class driver then
-    /// takes its ends of the pipe's rings ([`pipe::PipeEnd::take`] on the same
-    /// index of the ring array).
+    /// Open a pipe on endpoint `ep` (0: control) of the interface's own table. The driver then takes that index's ring ends.
     pub fn open_pipe(&mut self, claim: Claim, ep: u8) -> Result<u8, OpenError> {
         self.open_pipe_alt(claim, ep, 0)
     }
 
-    /// As [`Usb::open_pipe`] for endpoint `ep` of alternate setting `alt` of
-    /// the claimed interface (0: the interface's own table, see
-    /// [`desc::InterfaceDesc::alt_setting`]). The endpoint's parameters are
-    /// the setting's: a camera's streaming interface has a setting per
-    /// bandwidth and the driver opens the one it selected with SET_INTERFACE.
-    /// Isochronous endpoints open for IN only; a transfer on one is a single
-    /// service interval (the endpoint's bytes per interval at most).
+    /// [`Usb::open_pipe`] for alternate setting `alt` (0: the interface's own table). The endpoint's parameters are that setting's. Isochronous opens IN only; one transfer is one service interval.
     pub fn open_pipe_alt(&mut self, claim: Claim, ep: u8, alt: u8) -> Result<u8, OpenError> {
         let Some(d) = self.claim_device(claim).copied() else { return Err(OpenError::NoDevice) };
         if claim.is_device_scope() {
@@ -845,14 +758,11 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         Ok(id)
     }
 
-    /// The endpoint context to configure for endpoint `e` of a device at
-    /// `speed`, on pipe `id`.
+    /// Endpoint context for `e` at `speed`, on pipe `id`.
     fn ep_spec(speed: Speed, e: &desc::EndpointDesc, dci: u8, id: u8) -> EpSpec {
         use xhci::context as cx;
         let ty = e.transfer_type();
-        // Bytes the endpoint moves per service interval (xHCI 1.2 section
-        // 6.2.3.8): the SuperSpeed companion's, else the packet size times
-        // the transactions per microframe of a high-bandwidth endpoint.
+        // Bytes per service interval (xHCI 1.2 §6.2.3.8): the SuperSpeed companion's, else packet size times transactions per microframe.
         let bpi = if e.has_companion && e.bytes_per_interval != 0 {
             e.bytes_per_interval as u32
         } else {
@@ -883,8 +793,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             .is_some_and(|ix| d.owner[ix] != 0)
     }
 
-    /// Close a pipe `claim` opened. Transfers queued on it are dropped, those
-    /// in flight stopped: their buffers are the caller's again on return.
+    /// Close a pipe `claim` opened. Queued transfers are dropped and in-flight ones stopped; the buffers are the caller's again on return.
     pub fn close_pipe(&mut self, claim: Claim, id: u8) -> Result<(), OpenError> {
         let ix = id as usize;
         if ix >= MAX_PIPES || self.pipes[ix].kind != PipeKind::Class || self.pipes[ix].claim != claim {
@@ -894,7 +803,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         Ok(())
     }
 
-    /// Free pipe `ix`: drop its queued transfers, its endpoint, its ring ends.
+    /// Free pipe `ix`: drop queued transfers, the endpoint and the ring ends.
     pub(crate) fn release_pipe(&mut self, ix: usize) {
         let (slot, dci, dead, is_ctl, inflight) = {
             let p = &self.pipes[ix];
@@ -909,8 +818,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             } else if inflight > 0 && !cfg!(feature = "canary-ep0-close-no-abort") {
                 self.hc.abort_ep(Xhci::<R, M, C>::ep0_index(slot));
             }
-            // With the pipe still open: its completions reach its ring, not
-            // whoever takes the slot next.
+            // Drain while the pipe is still open, so completions hit its ring and not the next holder.
             self.drain();
         }
         self.pipes[ix] = Pipe::FREE;
@@ -938,7 +846,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
     }
 
-    /// Move class drivers' submissions to the controller.
+
     fn pump(&mut self) {
         for ix in 0..MAX_PIPES {
             if self.pipes[ix].kind != PipeKind::Class || self.pipes[ix].dead || self.pipes[ix].end.is_none() {
@@ -1023,7 +931,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
     }
 
-    /// Free what is left of the pipes of `slot`.
+
     pub(crate) fn reap_pipes(&mut self, slot: u8) {
         for ix in 0..MAX_PIPES {
             if self.pipes[ix].kind != PipeKind::Free && self.pipes[ix].slot == slot {
@@ -1044,8 +952,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         self.pipes.get(id as usize).is_some_and(|p| p.kind == PipeKind::Class)
     }
 
-    /// The session a class driver's endpoint badge selects: the
-    /// [`UsbDevice`] implementation for `claim`.
+    /// The [`UsbDevice`] for `claim`.
     pub fn session(&mut self, claim: Claim) -> Session<'_, 'q, R, M, C> {
         Session { usb: self, claim }
     }
@@ -1093,13 +1000,11 @@ impl<'q, R: Regs, M: Memory, C: Clock> Host<'q> for Usb<'q, R, M, C> {
 pub enum OpenError {
     /// The claim names no live device, or the pipe is not the claim's.
     NoDevice,
-    /// The endpoint is not the claimed interface's, or the claim is a
-    /// device-scope one, or the interface is not held by a driver.
+    /// The endpoint is not the claimed interface's, the claim is device-scope, or no driver holds the interface.
     Denied,
     /// The endpoint is open already, or no pipe is free.
     Busy,
-    /// An isochronous OUT endpoint, or a transfer type that is none of bulk,
-    /// interrupt and isochronous.
+    /// Isochronous OUT, or a transfer type other than bulk, interrupt or isochronous.
     Unsupported,
     /// The controller refused the endpoint.
     Fault,
@@ -1110,8 +1015,7 @@ enum SubmitError {
     Refused(Status),
 }
 
-/// The [`UsbDevice`] a class driver's endpoint reaches: one claim's view of
-/// the core.
+/// One claim's view of the core.
 pub struct Session<'a, 'q, R: Regs, M: Memory, C: Clock> {
     usb: &'a mut Usb<'q, R, M, C>,
     claim: Claim,

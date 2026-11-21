@@ -1,33 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Ssqosid: the `srmcfg` CSR, a resource-partition tag on every memory
-//! request the hart issues (Kconfig `RV_SSQOSID`).
+//! Ssqosid: `srmcfg` (0x181), a partition tag on every memory request
+//! (Kconfig `RV_SSQOSID`).
 //!
-//! `srmcfg` (0x181) holds two fields: RCID (bits 11:0), the resource control
-//! id a CBQRI cache-capacity or memory-bandwidth controller apportions by, and
-//! MCID (bits 27:16), the monitoring id its counters group by. Both widths are
-//! implementation-defined (up to 12 bits). The kernel writes the same number
-//! to both: the Domain's `partition_id` (`azos_sched::qos`, on a context
-//! switch), so a partition's share and its measured use are one id.
+//! RCID (bits 11:0) is what a CBQRI controller apportions by; MCID (bits
+//! 27:16) is what its counters group by. Widths are WARL, at most 12 bits.
+//! Both fields get the Domain's `partition_id`.
 //!
-//! Two steps, the shape H and Zkr use ([`super::hv::probe`], `seed.rs`):
-//! cpu@0's device tree declares `ssqosid` (`DtbInfo::isa_ssqosid`), then one
-//! trap-safe write of ones to both fields and a read-back under a private
-//! `stvec`. The read-back is the Linux `vmid` method: the fields are WARL, so
-//! the bits that stick are the implemented width. The device tree alone is not
-//! trusted (Smstateen or the firmware may withhold the CSR from S-mode, and
-//! the access then traps). The old value is written back, so the probe
-//! changes nothing.
+//! cpu@0's device tree must name `ssqosid`, then one trap-safe write of ones
+//! and a read-back under a private `stvec` (Smstateen or firmware may
+//! withhold the CSR). The bits that stick are the width. The old value is
+//! written back.
 //!
-//! **A partition id that does not fit is refused, never masked.** RCID wider
-//! than the hardware field would alias another partition's share: the tag is
-//! then not written ([`set_tag`] answers `false`) and the caller keeps the
-//! default partition (`azos_sched::domain::set_partition`). A partition id
-//! that fits RCID but not MCID keeps its RCID and is monitored under MCID 0:
-//! isolation is the property, counting is not.
-//!
-//! The decision is made once on the boot hart; the harts of one machine are
-//! taken to be uniform (as `riscv,isa` of cpu@0 stands for all of them).
+//! An id that does not fit RCID is refused, never masked: it would alias
+//! another partition. [`set_tag`] returns `false` and the caller keeps the
+//! default. An id that fits RCID but not MCID keeps its RCID and is counted
+//! under MCID 0. Decided once on the boot hart.
 
 use core::sync::atomic::{AtomicU16, Ordering};
 

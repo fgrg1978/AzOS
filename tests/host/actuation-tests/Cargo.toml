@@ -90,6 +90,9 @@ irreversible-off-canary = []
 # agent's effect on a `full` row is not recorded.
 irreversible-inactive-canary = []
 agent-bare-canary = []
+# Gate canary only (host suite `actuation-tests`): the RC override's record
+# (`effect_gate::record_unrefused`) is refused by a queue at its effect limit.
+unrefused-refusable-canary = []
 # providers.rs: the devices phase is not ordered with the others
 # (`each_boot_phase_runs_once_and_in_order` goes red).
 devices-phase-canary = []
@@ -194,6 +197,8 @@ azos_arch_api = { path = "../../../arch/api" }
 beh_test_drivers = { path = "../behavior-tests/shims/drivers" }
 azos_limits = { path = "../behavior-tests/shims/limits", package = "beh_test_limits" }
 azos_sync = { path = "../cap-tests/shims/sync", package = "cap_test_sync" }
+# The IDL effect word, whose class is `kind::Class` plus one (`irreversible.rs`).
+azos_idl = { path = "../../../crates/core/idl" }
 # Real: the e-stop release authority `estop.rs` verifies signatures with.
 azos_crypto = { path = "../../../crates/core/crypto" }
 # Test-only signer for the operator's release warrant (`azos_crypto` verifies

@@ -38,6 +38,9 @@ mprotect-shared-canary = ["azos_mm/mprotect-shared-canary"]
 # Gate canary only (security): mprotect(RW) on the vDSO page is
 # granted again (in place while the frame has no other counted holder).
 vdso-write-canary = ["azos_mm/vdso-write-canary"]
+vdso-code-unmap-canary = ["azos_mm/vdso-code-unmap-canary"]
+# SYSCALL_VDSO_ONLY: the call-site check accepts a trap from anywhere.
+vdso-entry-check-canary = ["azos_syscall/vdso-entry-check-canary"]
 cow-reuse-canary = ["azos_mm/cow-reuse-canary"]
 cow-spurious-canary = ["azos_mm/cow-spurious-canary"]
 cow-shared-write-canary = ["azos_mm/cow-shared-write-canary"]

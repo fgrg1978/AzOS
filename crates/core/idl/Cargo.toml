@@ -17,3 +17,14 @@ name = "azos_idl"
 [dependencies]
 azos_abi = { path = "../abi" }
 azos_idl_macros = { path = "../idl-macros" }
+
+[features]
+# Serve the ops an interface marks #[unstable] (`SERVE_UNSTABLE`): a front
+# that finishes one builds with it; no image does.
+unstable = []
+# Canary: `SERVE_UNSTABLE` is on in every build, so an unstable op is served
+# by a default server (`unstable_ops_are_not_served` goes red).
+unstable-served-canary = []
+# Canary: `OpInfo::delivery` reads the whole flags byte, so an op with an
+# effect word has no delivery (`effect_word_keeps_delivery` goes red).
+delivery-unmasked-canary = []

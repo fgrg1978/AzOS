@@ -7,35 +7,21 @@ pub fn switch_pagetable(pt_phys: usize) {
     ARCH.switch_pt(pt_phys, 0);
 }
 
-/// Get the kernel page table physical address.
-/// Forget the kernel page table. **Host test harnesses only.**
-///
-/// Not a kernel operation and compiled out on the target: on a board, losing
-/// the kernel page table mid-flight is the fault this file exists to prevent.
-///
-/// Host suites recycle the page arena between tests, and a recycled page is
-/// handed straight back out. `KERNEL_PT` survived that reset holding the
-/// physical address of a page some later test now owns, so the next walk read
-/// another test's data as page-table entries -- returning arbitrary answers on
-/// a good day and segfaulting on a bad one. The failure looked like a bug in
-/// whichever test ran second, which is the worst shape a harness defect can
-/// take.
-///
-/// Nothing read `KERNEL_PT` outside the two tests that set it, so this sat
-/// dormant until `va_is_kernel_mapped` gave every memory syscall a reason to
-/// consult it.
+/// Forget the kernel page table. Host harnesses only: they recycle the page
+/// arena, and a stale `KERNEL_PT` makes the next walk read another test's
+/// page as entries.
 #[cfg(not(target_os = "none"))]
 pub fn shim_forget_kernel_pt() {
     *KERNEL_PT.lock() = 0;
     KERNEL_ROOT.store(0, Ordering::Relaxed);
 }
 
+/// The kernel page table's physical address.
 pub fn kernel_pagetable() -> usize {
     *KERNEL_PT.lock()
 }
 
-/// Recursively destroy a page table, freeing all intermediate PT pages.
-/// Does NOT free leaf (mapped) physical pages.
+/// Free intermediate page-table pages. Does not free mapped leaves.
 pub fn destroy_pagetable(pt_phys: usize) {
     // Out of the merged-root roster before any table is freed, whatever the
     // caller (`pt_release` already cleared it; a direct caller may not have).
@@ -43,12 +29,8 @@ pub fn destroy_pagetable(pt_phys: usize) {
     destroy_pagetable_at_level(pt_phys, 2)
 }
 
-/// [`destroy_pagetable`], tracking `level` through the recursion so
-/// `pte_is_leaf` is asked at the level it is actually reading — the root
-/// call is level 2 (RISC-V L2), its recursion into a table pointer is
-/// level 1, and so on. RISC-V's leaf check ignores `level` entirely, so
-/// this was equivalent to a level-blind recursion before the page-table
-/// abstraction; aarch64's genuinely needs the right level at each depth.
+/// [`destroy_pagetable`] at `level`. aarch64's leaf test needs the level;
+/// RISC-V's ignores it.
 fn destroy_pagetable_at_level(pt_phys: usize, level: usize) {
     if pt_phys == 0 {
         return;
@@ -57,40 +39,26 @@ fn destroy_pagetable_at_level(pt_phys: usize, level: usize) {
         let pte_ptr = (crate::addr::phys_to_virt(pt_phys + i * 8)) as *const u64;
         let pte = unsafe { core::ptr::read_volatile(pte_ptr) };
         if ARCH.pte_is_valid(pte) && !ARCH.pte_is_leaf(pte, level) && level > 0 {
-            // Intermediate table — recurse one level down.
             destroy_pagetable_at_level(ARCH.pte_phys(pte), level - 1);
         }
     }
-    // Free this page table page
     let _ = pmm::free_page(PhysAddr::new(pt_phys));
 }
 
-/// Split megapages covering a range into 4K pages.
-///
-/// This is necessary before enforce_wx(), because different kernel sections
-/// (text, rodata, data) within the same 2 MiB megapage need different
-/// permissions. A megapage is one PTE covering 2 MiB — we can't set
-/// text=RX and data=RW within the same PTE.
-///
-/// For each megapage that overlaps [start, end): allocate an L0 table,
-/// create 512 individual 4K PTEs with the same physical addresses,
-/// and replace the megapage L1 entry with a pointer to the L0 table.
-/// Returns the number of megapages it could NOT split because `alloc_page`
-/// failed. A non-zero count means `enforce_wx` is about to write 4 KiB flags
-/// into a 2 MiB leaf and retag the whole thing — `verify_wx` reports the same
-/// megapages as `UnsplitMegapage`, so the two agree by construction, but the
-/// caller gets the number before any damage rather than after.
+/// Split each megapage overlapping `[start, end)` into 4 KiB leaves with the
+/// same addresses and permissions. One PTE cannot be both RX text and RW data,
+/// so [`enforce_wx`] needs this. Returns how many stayed whole because
+/// `alloc_page` failed: a silent skip would let `enforce_wx` retag a 2 MiB
+/// leaf (`verify_wx` reports those as `UnsplitMegapage`).
 pub fn split_mega_range(start: usize, end: usize) -> usize {
     let kpt = *KERNEL_PT.lock();
 
-    // Align to megapage boundaries
     let mega_start = start & !(MEGA_SIZE - 1);
     let mega_end = (end + MEGA_SIZE - 1) & !(MEGA_SIZE - 1);
 
     let mut unsplit = 0usize;
     let mut addr = mega_start;
     while addr < mega_end {
-        // Check if this address is mapped as a megapage
         let vpn2 = ARCH.vpn(addr, 2);
         let vpn1 = ARCH.vpn(addr, 1);
 
@@ -111,30 +79,18 @@ pub fn split_mega_range(start: usize, end: usize) -> usize {
         let l1_pte = unsafe { core::ptr::read_volatile(l1_pte_ptr) };
 
         if !ARCH.pte_is_valid(l1_pte) || !ARCH.pte_is_leaf(l1_pte, 1) {
-            // Not a megapage (already 4K or invalid) — skip
             addr += MEGA_SIZE;
             continue;
         }
 
-        // This is a megapage at L1. Split it into 512 × 4K pages.
         let mega_phys = ARCH.pte_phys(l1_pte);
-        // Carry the megapage's OWN permissions down to the 512 leaves. This
-        // used to read `PteFlags::KERNEL_RWX; // preserve original flags`,
-        // which preserved nothing — it forced RWX onto every page of every
-        // megapage it touched, including the part past `kernel_end` that
-        // `enforce_wx` never revisits. Today `init` maps all of RAM RWX so
-        // the constant happened to equal the truth; the comment was a
-        // promise the code did not keep, and the first mapping created with
-        // anything else would have been silently widened.
+        // The leaves keep this megapage's permissions. Forcing KERNEL_RWX would widen a mapping `enforce_wx` never revisits past `kernel_end`.
         let mega_flags = ARCH.pte_perms(l1_pte);
 
-        // Allocate a new L0 page table
         let l0_page = match table_page(kpt, 0) {
             Ok(p) => p,
             Err(_) => {
-                // OOM — this megapage stays a 2 MiB leaf. Counted, not
-                // swallowed: leaving it silent is what made the boot log say
-                // "W^X enforced" over an unenforced kernel.
+                // Stays a 2 MiB leaf. Counted: a silent skip is what let boot claim W^X over an unsplit kernel.
                 unsplit += 1;
                 addr += MEGA_SIZE;
                 continue;
@@ -142,7 +98,6 @@ pub fn split_mega_range(start: usize, end: usize) -> usize {
         };
         let l0_pt = l0_page.as_usize();
 
-        // Fill L0 with 512 entries pointing to consecutive 4K pages
         for i in 0..PTES {
             let pa = mega_phys + i * PAGE_SIZE;
             let pte = ARCH.pte_make_leaf(pa, mega_flags, 0)
@@ -153,11 +108,9 @@ pub fn split_mega_range(start: usize, end: usize) -> usize {
             }
         }
 
-        // Replace the L1 megapage entry with a pointer to the L0 table
         let new_l1 = ARCH.pte_make_table(l0_pt);
         unsafe { crate::pt::pt_set(l1_pte_ptr, new_l1) };
 
-        // Flush TLB for this range
         for i in 0..PTES {
             ARCH.flush_tlb_page(addr + i * PAGE_SIZE);
         }
@@ -167,20 +120,9 @@ pub fn split_mega_range(start: usize, end: usize) -> usize {
     unsplit
 }
 
-/// Initialize the VMM: create kernel page table with identity mapping.
-///
-/// `mem_start`: physical RAM start (e.g., 0x8000_0000)
-/// `mem_size`: total RAM in bytes
-///
-/// Uses 2 MiB megapages for the bulk of RAM (reduces PT pages from ~90 to ~2
-/// for 128 MiB), with 4 KiB pages for unaligned head/tail regions.
-/// The VA the kernel's own mappings live at for a given physical address.
-///
-/// Identity on riscv64 (one address space, `satp`). On aarch64 the kernel
-/// executes in the upper half through `TTBR1_EL1`, so its table must be
-/// keyed on the SAME virtual addresses the linker gave its symbols —
-/// `crate::addr::phys_to_virt` is that one offset, shared with the linker
-/// script and `boot.S` through a single constant.
+/// The VA of a kernel mapping of `pa`. Identity on riscv64. On aarch64 the
+/// kernel runs in the upper half (`TTBR1_EL1`), so the table is keyed on
+/// `phys_to_virt`, the same offset the linker and `boot.S` use.
 #[inline]
 fn kernel_va(pa: usize) -> usize {
     crate::addr::phys_to_virt(pa)
@@ -195,8 +137,8 @@ pub fn ram_end() -> usize {
     RAM_END.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// A RAM map that ran out of table pages is a boot that has lost memory: it is
-/// reported, not skipped. Any other answer (a block already there) is as before.
+/// Out of table pages is a boot that has lost memory, so it is reported.
+/// Any other answer (a block already mapped) is success.
 fn ram_mapped(r: KResult<()>) -> KResult<()> {
     match r {
         Err(KernelError::OutOfMemory) => Err(KernelError::OutOfMemory),
@@ -217,7 +159,7 @@ pub fn init(mem_start: usize, mem_size: usize) -> KResult<()> {
     let mem_end = mem_start + mem_size;
     RAM_END.store(mem_end, core::sync::atomic::Ordering::Relaxed);
 
-    // Phase 1: 4 KiB pages for any unaligned head (mem_start → first 2M boundary)
+    // 4 KiB pages for the unaligned head, megapages for the aligned bulk, 4 KiB for the tail.
     let mega_start = (mem_start + MEGA_SIZE - 1) & !(MEGA_SIZE - 1);
     let mut addr = mem_start;
     while addr < mega_start && addr < mem_end {
@@ -225,7 +167,6 @@ pub fn init(mem_start: usize, mem_size: usize) -> KResult<()> {
         addr += PAGE_SIZE;
     }
 
-    // Phase 2: 2 MiB megapages for the aligned bulk
     let mega_end = mem_end & !(MEGA_SIZE - 1);
     addr = mega_start;
     while addr < mega_end {
@@ -233,15 +174,10 @@ pub fn init(mem_start: usize, mem_size: usize) -> KResult<()> {
         addr += MEGA_SIZE;
     }
 
-    // Phase 3: 4 KiB pages for any unaligned tail (last partial 2M block)
     while addr < mem_end {
         ram_mapped(map(kpt, kernel_va(addr), addr, PagePerms::KERNEL_RWX))?;
         addr += PAGE_SIZE;
     }
-
-    // NOTE: MMIO mappings are NOT done here — they are platform-specific
-    // and are added by kernel_main() after vmm::init() returns.
-    // Use map_mmio_region() for each platform's device addresses.
 
     Ok(())
 }
@@ -250,34 +186,24 @@ pub fn init(mem_start: usize, mem_size: usize) -> KResult<()> {
 /// [`map_mega`] compare against it while a caller may hold that lock.
 pub(super) static KERNEL_ROOT: AtomicUsize = AtomicUsize::new(0);
 
-/// The first VPN[2] slot no user root reaches, or `usize::MAX` before
-/// [`set_user_ceiling`]. Every slot from here up is a kernel-only slot: one
-/// L1 table the kernel root owns and [`copy_kernel_entries_to_user`] links
-/// (the root PTE copied word for word, never the table) into every user
-/// root, so all roots map it identically. Below it are the merge slots,
-/// where the kernel's entries sit in the user root's own L1.
+/// First VPN[2] slot no user root reaches (`usize::MAX` before
+/// [`set_user_ceiling`]). From here up, one kernel L1 is linked into every
+/// user root. Below it, the kernel's entries sit in the user root's own L1.
 pub(super) static KERNEL_ONLY_FROM: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// Kconfig `RV_KERNEL_GLOBAL`: kernel leaves of a kernel-only slot carry the
-/// Sv39 G bit. riscv64 only: aarch64's kernel half is `TTBR1_EL1` (global by
-/// construction), x86_64 would use `PG_GLOBAL` and does not yet.
+/// Kernel leaves of a kernel-only slot carry the Sv39 G bit. riscv64 only.
 pub(super) const KERNEL_GLOBAL: bool = KERNEL_HALF_IN_ROOT && azos_limits::RV_KERNEL_GLOBAL;
 
-/// riscv64: the kernel half lives in the user root's own level-2 table
-/// (one `satp`), so kernel-only slots exist there. aarch64 keeps the kernel
-/// in `TTBR1_EL1` (its user roots hold device windows above the stack, owned
-/// by the root) and x86_64 merges at the PDPT level below a four-level root.
+/// riscv64 keeps the kernel half in the user root, so kernel-only slots exist
+/// there. aarch64's kernel is `TTBR1_EL1`; x86_64 merges below the root.
 const KERNEL_HALF_IN_ROOT: bool = <azos_arch::ArchImpl as ArchPlatform>::KERNEL_HALF_IN_USER_ROOT;
 
 /// aarch64: the kernel's table is `TTBR1_EL1`'s, which a task's root never
 /// reaches; a task's root receives only the device windows, page by page.
 pub(super) const KERNEL_ROOT_SEPARATE: bool = <azos_arch::ArchImpl as ArchPlatform>::KERNEL_ROOT_SEPARATE;
 
-/// Record where the user address space ends (`USER_STACK_TOP`, from the
-/// board's layout): the slots at and above the one holding `ceiling`'s
-/// round-up are kernel-only. Called once by the boot hart before [`init`],
-/// so the kernel map is built with G already in place. Slot 0 is never
-/// kernel-only (user code links at `0x20_0000`).
+/// Slots at and above `ceiling` are kernel-only. Once, before [`init`], so
+/// the kernel map is built with G already set. Slot 0 never is.
 pub fn set_user_ceiling(ceiling: usize) {
     if !KERNEL_HALF_IN_ROOT {
         return;
@@ -298,11 +224,8 @@ pub const fn kernel_global() -> bool {
     KERNEL_GLOBAL
 }
 
-/// The G bit for a leaf `map`/`map_mega` writes at `va` into `pt`: set only
-/// in the kernel root, only in a kernel-only slot. A merge slot (the
-/// kernel's low MMIO beside user code and the user window) never gets it:
-/// a G entry matches under any ASID, so it is sound only at a VA every root
-/// maps the same way.
+/// G for a leaf at `va` in `pt`: kernel root, kernel-only slot only. A G
+/// entry matches under any ASID, so a merge slot never gets it.
 #[inline(always)]
 pub(super) fn kernel_global_bit(pt: usize, va: usize) -> u64 {
     if !KERNEL_GLOBAL
@@ -321,15 +244,10 @@ pub(super) fn keep_global(old: u64) -> u64 {
     if KERNEL_GLOBAL { old & ARCH.pte_global_bit() } else { 0 }
 }
 
-/// Map the kernel image `[va_start, va_end)` (its run addresses) onto the
-/// frames it occupies (`addr::virt_to_phys`), where that differs from the RAM
-/// map [`init`] built (x86_64: the image in the top 2 GiB, RAM in the direct
-/// map; aarch64 with KASLR: the image in its own window); nothing to do where
-/// they are one map (`addr::image_is_separate`). The frames are wherever the
-/// loader put the image, so a megapage is used only where the virtual and
-/// physical addresses are both 2 MiB-aligned; `KERNEL_RWX` as `init` maps
-/// RAM: the W^X pass that follows splits and tightens it. Returns the bytes
-/// mapped.
+/// Map the kernel image `[va_start, va_end)` onto its frames where that is
+/// not the RAM map [`init`] built (`addr::image_is_separate`). Megapages only
+/// where both addresses are 2 MiB-aligned. `KERNEL_RWX`, as `init`; the W^X
+/// pass splits and tightens. Returns bytes mapped.
 pub fn map_kernel_image(va_start: usize, va_end: usize) -> KResult<usize> {
     if !crate::addr::image_is_separate() {
         return Ok(0);
@@ -351,20 +269,13 @@ pub fn map_kernel_image(va_start: usize, va_end: usize) -> KResult<usize> {
     Ok(end - start)
 }
 
-/// Device windows the kernel has mapped, recorded so they can be replayed
-/// into a task's page table.
+/// Device windows replayed into a task's page table.
 ///
-/// **Why a task's table needs them at all.** On aarch64 the kernel executes
-/// from `TTBR1_EL1` while every task switch rewrites `TTBR0_EL1`, and device
-/// registers live at LOW physical addresses — the half a task owns. A kernel
-/// that touches a device while a user task is current (a `write` syscall
-/// reaching the UART, a virtio doorbell on the task's own behalf) resolves
-/// that address through the TASK's table, so the window has to be there.
-/// They are mapped [`PagePerms::MMIO`]: present for EL1, absent for EL0, and
-/// device memory there as in the kernel's table (one type per frame).
-///
-/// Fixed capacity, no allocation: this runs before the heap on some paths.
-/// Kconfig `MAX_MMIO_REGIONS` (was the literal 16).
+/// On aarch64 the kernel runs from `TTBR1_EL1` and a task switch rewrites
+/// `TTBR0_EL1`, but device registers sit in the low half the task owns. A
+/// kernel access while that task is current resolves through the task's
+/// table, so the window is [`PagePerms::MMIO`]: present at EL1, absent at
+/// EL0. Fixed capacity (Kconfig `MAX_MMIO_REGIONS`): this can run before the heap.
 const MAX_MMIO_REGIONS: usize = azos_limits::MAX_MMIO_REGIONS;
 static MMIO_REGIONS: SpinLock<[(usize, usize); MAX_MMIO_REGIONS]> =
     SpinLock::new([(0, 0); MAX_MMIO_REGIONS]);
@@ -376,10 +287,7 @@ static MMIO_REGION_COUNT: SpinLock<usize> = SpinLock::new(0);
 /// moment a task's table is installed.
 static DEVICE_PT: SpinLock<usize> = SpinLock::new(0);
 
-/// Replay the recorded device windows into `pt`.
-///
-/// Returns how many pages were mapped, so a caller can print a read-back
-/// number rather than asserting that it worked.
+/// Replay the recorded device windows into `pt`. Returns pages mapped.
 pub fn map_recorded_mmio_into(pt: usize) -> usize {
     let regions = *MMIO_REGIONS.lock();
     let count = *MMIO_REGION_COUNT.lock();
@@ -388,22 +296,7 @@ pub fn map_recorded_mmio_into(pt: usize) -> usize {
         if size == 0 {
             continue;
         }
-        // **2 MiB blocks, not 4 KiB pages.** This runs for every task's page
-        // table, so the cost lands on `fork`: mapping the GIC's
-        // redistributor window page by page (a megabyte for eight cores)
-        // took `fork+exit` on aarch64 from 139,955 to 283,454 instructions,
-        // measured. One entry per 2 MiB brings it back. A block is safe here
-        // because every recorded window is device space that no task maps:
-        // the lowest is at 0x0800_0000, far above the 0x20_0000 a ring-3 ELF
-        // links at, and nothing rounds down into VA 0 (the null guard).
-        //
-        // **Pages, not blocks, above a 4 KiB granule.** A level-1 block is
-        // 32 MiB at an aarch64 16 KiB granule and 512 MiB at 64 KiB: rounded
-        // out to that, the window at 0x0800_0000 would claim the slot the
-        // ring-3 image links into (0x20_0000) under 64 KiB, and a 32 MiB slot
-        // around every window under 16 KiB. A page there is 16 or 64 KiB, so
-        // the page-by-page cost that motivated the blocks is 4x / 16x
-        // smaller to begin with.
+        // 2 MiB blocks: this runs on every fork, and the windows are device space no task maps (lowest 0x0800_0000, above the 0x20_0000 link address). A larger granule's level-1 block would swallow that link address, so those builds map page by page.
         if MEGA_SIZE == 2 * 1024 * 1024 {
             let block_start = base & !(MEGA_SIZE - 1);
             let block_end = (base + size + MEGA_SIZE - 1) & !(MEGA_SIZE - 1);
@@ -429,9 +322,8 @@ pub fn map_recorded_mmio_into(pt: usize) -> usize {
 }
 
 /// The first recorded device-window page `user_pt` already maps, as
-/// `(vpn2, vpn1)` for the exec refusal message, or `None`. The page-granular
-/// counterpart of [`kernel_entry_collision`]'s slot check, for the layout
-/// where device windows are mapped into a task's table page by page.
+/// `(vpn2, vpn1)`, or `None`. Page-granular counterpart of
+/// [`kernel_entry_collision`], for windows mapped page by page.
 pub(super) fn mmio_page_collision(user_pt: usize) -> Option<(usize, usize)> {
     let regions = *MMIO_REGIONS.lock();
     let count = *MMIO_REGION_COUNT.lock();
@@ -449,9 +341,8 @@ pub(super) fn mmio_page_collision(user_pt: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// Device windows [`map_mmio_region`] refused because the record was full
-/// (N12i): the kernel reports the first refusal on the console, this counts
-/// every one.
+/// Device windows [`map_mmio_region`] refused because the record was full.
+/// The kernel reports the first; this counts every one.
 static MMIO_REGIONS_REFUSED: AtomicUsize = AtomicUsize::new(0);
 
 /// How many device windows [`map_mmio_region`] refused for a full record.
@@ -459,37 +350,10 @@ pub fn mmio_regions_refused() -> usize {
     MMIO_REGIONS_REFUSED.load(Ordering::Relaxed)
 }
 
-/// Map the device window `[base, base + size)` into the kernel's table (and
-/// the aarch64 device-only table), record it for replay into task tables,
-/// and push it into the live roots.
-///
-/// **Device memory** ([`PagePerms::MMIO`]): aarch64 Device-nGnRE,
-/// x86 PAT UC, riscv64 Svpbmt `IO` where the extension is on (the PMA decides
-/// otherwise). It used to be `KERNEL_RW`, write-back: on aarch64 every window
-/// above the boot's 1 GiB Device block (a Raspberry Pi 5's peripherals, PCIe
-/// BARs, a high ECAM) was cacheable Normal memory, open to speculative reads
-/// and merged writes; on x86 only an MTRR that happened to cover the range
-/// made it uncached. Device memory faults on an unaligned access where Normal
-/// memory did not: a window is for register accesses only.
-///
-/// **Published before it returns**: the leaves are made visible to the next
-/// table walk (`flush_tlb_all`, the barrier and invalidate each ISA needs
-/// after a PTE write), so a caller may touch a register at once.
-///
-/// `Err` when a page could not be mapped (no frame for a table, an address
-/// the format cannot hold): the record is taken back, so a later call maps
-/// the window again instead of finding it "covered". A page some other
-/// window already maps (two devices in one page) is not an error.
-///
-/// `Err(CapacityFull)`, with NOTHING mapped, when the record already holds
-/// Kconfig `MAX_MMIO_REGIONS` windows (it used to map the window and
-/// drop the record silently, so the kernel reached the device and every task
-/// table built later did not). The refusal is counted
-/// ([`mmio_regions_refused`]); the caller says it.
-///
-/// A window an earlier record already covers is `Ok` without a second record
-/// and without mapping again: two owners of one node (the SoC pin framework and
-/// the GPIO driver share the pad controller's window) cost one slot, not two.
+/// Map `[base, base + size)` as device memory into the kernel table and the
+/// aarch64 device-only table, record it, and push it into live roots.
+/// `Err` takes the record back. `CapacityFull` maps nothing and is counted.
+/// A window an earlier record already covers is `Ok` with no second record.
 pub fn map_mmio_region(base: usize, size: usize) -> KResult<()> {
     {
         let mut count = MMIO_REGION_COUNT.lock();
@@ -535,29 +399,17 @@ pub fn map_mmio_region(base: usize, size: usize) -> KResult<()> {
         }
         return Err(e);
     }
-    // Roots built before this window: without
-    // this a task current on another hart could not reach the device.
+    // Live roots were built before this window.
     let _ = propagate_kernel_entries();
     Ok(())
 }
 
-/// Map the framebuffer `[pa, pa + len)` into the kernel's table as read/write,
-/// never-executable memory of type `mem` (write-combining for pixels), at
-/// `phys_to_virt(pa)`. Returns that address and the memory type the leaf
-/// really carries: on a machine where `mem` has no encoding of its own (a
-/// riscv64 hart without Svpbmt, whose PTE has no type field) the pages stay
-/// plain and the answer is `WB`.
-///
-/// A page the kernel already maps (the ramfb buffer is `.bss`, direct-mapped
-/// write-back; a framebuffer inside RAM is in the direct map too) is
-/// REWRITTEN in place, so there is never a second, cacheable alias of the
-/// same frame: it is cleaned out of the data cache (aarch64), unmapped (which
-/// splits a 2 MiB leaf) and mapped again with the new type. A page nothing
-/// maps (the Limine framebuffer, a PCI BAR) is mapped fresh. Not recorded as
-/// an MMIO window: the replay into task tables maps device memory
-/// (`PagePerms::MMIO`), a second type for the same frames.
-///
-/// The caller owns the range: nothing else may touch it while it is remapped.
+/// Map `[pa, pa + len)` read/write, never executable, type `mem`, at
+/// `phys_to_virt(pa)`. Returns that address and the type the leaf really
+/// carries (`WB` where `mem` has no encoding). An existing mapping is
+/// rewritten in place, cache cleaned first, so there is no second cacheable
+/// alias. Not an MMIO record: replay would give the frames a second type.
+/// The caller owns the range for the remap.
 pub fn map_framebuffer(pa: usize, len: usize, mem: MemType) -> KResult<(usize, MemType)> {
     let start = pa & !(PAGE_SIZE - 1);
     let end = (pa + len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
@@ -587,20 +439,8 @@ pub fn map_framebuffer(pa: usize, len: usize, mem: MemType) -> KResult<(usize, M
     Ok((crate::addr::phys_to_virt(pa), perms.mem))
 }
 
-// REQ-013
-/// Enforce W^X policy: remap kernel sections with correct permissions.
-///
-/// After init(), everything is KERNEL_RWX (needed during boot before paging).
-/// This function tightens permissions per section:
-///   .text      → RX (no write — prevent code injection)
-///   .rodata    → RO (no write, no execute)
-///   .data/.bss → RW (no execute — prevent data execution)
-///
-/// Page-boundary handling: if .text and .rodata share a 4K page (the
-/// boundary falls mid-page), that page stays RX (text wins, since
-/// removing X would crash any code in that page).
-///
-/// Must be called AFTER split_mega_range() and enable_paging().
+/// Tighten kernel sections after paging: `.text` RX, `.rodata` RO, `.data`/`.bss` RW.
+/// A page shared by text and rodata stays RX. Call after `split_mega_range`.
 pub fn enforce_wx(
     text_start: usize, text_end: usize,
     rodata_start: usize, rodata_end: usize,
@@ -608,10 +448,7 @@ pub fn enforce_wx(
 ) {
     let kpt = *KERNEL_PT.lock();
 
-    // The boundary arithmetic lives in `wx::plan` so `verify_wx` below reads
-    // the SAME ranges rather than re-deriving them. A verifier with its own
-    // copy of this rule would agree everywhere except the shared boundary
-    // pages, which are the only part worth checking.
+    // `wx::plan` is the one copy of the ranges, so `verify_wx` cannot disagree on a shared boundary page.
     for r in wx::plan_with_ro(text_start, text_end, rodata_start, rodata_end,
                               data_start, kernel_end, ro_after_init()) {
         if !r.is_empty() {
@@ -619,16 +456,11 @@ pub fn enforce_wx(
         }
     }
 
-    // Flush TLB on ALL harts to apply new permissions
     ARCH.flush_tlb_all();
 }
 
-// ── `.data.ro_after_init`: set-once hooks, sealed read-only after boot ─────
-//
-// `azos_common::hook` places every boot-installed function-pointer hook (and
-// the x86_64 IDT) in the linker section `.data.ro_after_init`: page-aligned at
-// both ends, inside the data range, so [`enforce_wx`] maps it RW while the
-// boot installs the hooks. [`seal_ro_after_init`] then flips it RO.
+// `.data.ro_after_init` holds the boot hooks (and the x86_64 IDT). [`enforce_wx`]
+// maps it RW; [`seal_ro_after_init`] flips it RO.
 
 static RO_START: AtomicUsize = AtomicUsize::new(0);
 static RO_END: AtomicUsize = AtomicUsize::new(0);
@@ -663,17 +495,12 @@ impl crate::ptprot::Window for ArchWindow {
     }
 }
 
-/// The software window (Kconfig `PT_PROTECTION_SOFT`): the pool is read-only in
-/// the direct map, and a word is written with its page flipped writable for the
-/// one store, interrupts off, one window at a time. The leaves of the pool's
-/// pages sit in tables of the table zone (re-homed at engage if an earlier
-/// split took them from the pool), which stay writable. It does not nest and
-/// never re-enters itself: a window's own writes are to those tables, never to
-/// the pool. Where the ISA can flush remote TLBs with interrupts masked
-/// (`tlb_remote_flush_masked_ok`) the close reaches every CPU; elsewhere a CPU
-/// that read the page during a window keeps a writable translation until it is
-/// evicted, and the protection holds on the writing CPU only. Bug hardening,
-/// not a boundary against an attacker.
+/// Software window: the pool is read-only in the direct map, and one page is
+/// flipped writable for one store, interrupts off. The pool's own leaves live
+/// in the table zone and stay writable, so the window does not re-enter itself.
+/// Remote TLBs are flushed only where that is safe with interrupts masked;
+/// elsewhere a CPU that read during the window keeps a writable translation
+/// until eviction. Hardening, not an attacker boundary.
 #[cfg(feature = "pt-protection-soft")]
 struct SoftWindow;
 
@@ -801,12 +628,10 @@ pub fn install_pt_protection_hook() {
     crate::ptpool::set_writer_hook(pool_write);
 }
 
-/// PT_PROTECTION: make the pool's pages unwritable to the kernel, then arm the
-/// pool so every later word of it goes through a write window. With the ISA's
-/// key: tag the pages and deny writes to the key on this CPU. Without one and
-/// with `PT_PROTECTION_SOFT`: read-only in the direct map. After
-/// `seal_ro_after_init`, with one CPU up and no user root yet (the changes are
-/// written into the one kernel root).
+/// Make the pool's pages unwritable, then arm it so every later word goes
+/// through a write window. With a key: tag the pages and deny writes to the
+/// key on this CPU. Without one (`PT_PROTECTION_SOFT`): read-only in the
+/// direct map. After `seal_ro_after_init`, one CPU, no user root yet.
 #[cfg(feature = "pt-protection")]
 pub fn engage_pt_protection() -> crate::ptprot::Engaged {
     use crate::ptprot::Engaged;
@@ -956,15 +781,11 @@ pub fn verify_guarded(start: usize, end: usize) -> (usize, usize) {
     (checked, open)
 }
 
-/// Make `.data.ro_after_init` read-only, in the image's mapping and, on
-/// x86_64, in its direct-map alias (a writable alias would defeat the point).
-/// Call once every boot-time hook is installed and no other CPU runs: the
-/// remap ends with a TLB flush. Returns the pages remapped; 0 when no span was
-/// registered.
-///
-/// The caller seals `azos_common::hook` first (that flag is stored while the
-/// page is still writable) and reads the result back with
-/// [`verify_ro_after_init`].
+/// Make `.data.ro_after_init` read-only, including its x86_64 direct-map
+/// alias (a writable alias would defeat it). Once, after every boot hook is
+/// installed and no other CPU runs. Returns pages remapped, 0 if no span was
+/// registered. The caller seals `azos_common::hook` first, while the page is
+/// still writable.
 pub fn seal_ro_after_init() -> usize {
     let spans = ro_after_init_spans();
     RO_SEALED.store(true, Ordering::Release);
@@ -993,24 +814,9 @@ pub fn verify_ro_after_init() -> wx::WxReport {
     verify_ranges(&ranges)
 }
 
-// REQ-013
-/// Read the kernel page table back and report what W^X actually achieved.
-///
-/// `enforce_wx` returns nothing, `remap_range` silently skips anything that is
-/// not a valid 4 KiB leaf, and `split_mega_range` skips a megapage without a
-/// word when `alloc_page` fails. Every one of those failures leaves the boot
-/// log printing `W^X enforced` over a kernel that is still writable and
-/// executable. This is the readback that turns that line into a measurement.
-///
-/// Takes the same six section bounds as `enforce_wx` and must be called with
-/// the same values — it re-plans from them rather than trusting a cached
-/// result, so passing different bounds reports on different memory, which is
-/// the caller's business.
-///
-/// Reports on the kernel image ONLY. Everything outside it — the heap, page
-/// frames, task stacks — is mapped `KERNEL_RWX` by `init` and loses EXEC in a
-/// separate pass once paging is on ([`strip_exec_outside_image`]); the
-/// readback for that pass is a different function, not this one.
+/// Read the kernel image back against the same plan as [`enforce_wx`].
+/// `remap_range` skips a non-leaf and `split_mega_range` skips a megapage it
+/// cannot split, both silently. Outside the image is [`strip_exec_outside_image`].
 pub fn verify_wx(
     text_start: usize, text_end: usize,
     rodata_start: usize, rodata_end: usize,
@@ -1030,9 +836,7 @@ fn verify_ranges(ranges: &[wx::WxRange]) -> wx::WxReport {
         let mut addr = r.start;
         while addr < r.end {
             let verdict = if megapage_leaf_at(kpt, addr) {
-                // One unsplit 2 MiB leaf covers this address and 511 others.
-                // Counting it 512 times would drown the report, so charge it
-                // once and skip the megapage.
+                // One unsplit 2 MiB leaf: count it once, not 512 times.
                 wx::PageVerdict::UnsplitMegapage
             } else {
                 match walk(kpt, addr, false) {
@@ -1058,20 +862,10 @@ fn verify_ranges(ranges: &[wx::WxRange]) -> wx::WxReport {
     report
 }
 
-/// Walk the RAM *outside* the kernel image, one leaf at a time.
-///
-/// Factored out so the sweep that strips EXEC and the sweep that verifies it
-/// cannot disagree about what "outside the image" means or about how to step
-/// over a megapage. `f` is handed `(vaddr, pte_ptr, level)` — `level` is the
-/// trait level the leaf was found at (2 = gigapage, 1 = megapage, 0 = 4 KiB
-/// page), not just a "is this big" bool, so a caller that needs to rebuild
-/// the word (e.g. after `wx::without_exec`) has what `pte_make_leaf` needs.
-///
-/// Megapages are visited ONCE and then skipped whole. Walking them 4 KiB at a
-/// time would rewrite the same L1 entry 512 times — harmless for the flags,
-/// but it would make any count returned mean "addresses visited" rather than
-/// "mappings changed", which is the kind of number that reads as a
-/// measurement and is not one.
+/// One leaf at a time of RAM outside the kernel image, shared by the EXEC
+/// strip and its readback. `f` gets `(vaddr, pte_ptr, level)` (`2` gigapage,
+/// `1` megapage, `0` page). A megapage is visited once: walking it per page
+/// would rewrite one L1 entry 512 times and count addresses, not mappings.
 fn for_each_leaf_outside_image(
     pt_phys: usize,
     mem_start: usize, mem_end: usize,
@@ -1097,8 +891,7 @@ fn for_each_leaf_outside_image(
             continue;
         }
         if ARCH.pte_is_leaf(l2, 2) {
-            // A gigapage. Not produced by `init` today, handled so a future
-            // change to it cannot silently skip a gigabyte.
+            // A gigapage. `init` does not make one; skipping it would hide a gigabyte.
             f(addr, l2_ptr, 2);
             addr = (addr & !(GIGA_SIZE - 1)) + GIGA_SIZE;
             continue;
@@ -1111,10 +904,7 @@ fn for_each_leaf_outside_image(
         }
         if ARCH.pte_is_leaf(l1, 1) {
             let mega_base = addr & !(MEGA_SIZE - 1);
-            // Only whole megapages, and only ones that do not overlap the
-            // image. A megapage straddling `image_end` would have been split
-            // by `split_mega_range`, so this is belt to that brace: retagging
-            // a straddling leaf would strip X from kernel `.text`.
+            // Not a megapage that overlaps the image: retagging it would strip X from `.text`.
             if mega_base >= image_end || mega_base + MEGA_SIZE <= image_start {
                 f(addr, l1_ptr, 1);
             }
@@ -1130,30 +920,9 @@ fn for_each_leaf_outside_image(
     }
 }
 
-// REQ-013
-/// Remove EXEC from every RAM mapping that is not the kernel image.
-///
-/// **Why this is a separate pass and not a flag change in [`init`].** `init`
-/// runs before `enable_paging()`, and the kernel is executing out of the very
-/// memory it is mapping. Mapping `.text` without X there would fault on the
-/// first instruction fetch after paging comes on — a silent boot death with
-/// no output to diagnose it from. So `init` keeps `KERNEL_RWX`, `enforce_wx`
-/// tightens the image, and this strips everything else, with paging already
-/// live so a mistake presents as a fault at a known PC.
-///
-/// **What this closes.** `init` maps ALL of RAM `KERNEL_RWX` and `enforce_wx`
-/// only ever touched the image — on a 128 MiB board that left ~121 MiB
-/// writable and executable in the kernel's own page table: the heap, every
-/// frame `pmm` hands out, every task stack. Ring 3 never executed through
-/// those mappings (it runs from its own table with `USER_RX`), so this is a
-/// mitigation that was missing rather than a hole that was being used.
-///
-/// Verified before doing it that nothing executes outside `.text`:
-/// `arch/riscv/boot/linker.ld` has the sections in order with `_kernel_end` after
-/// `.bss`, the tree's only `#[link_section]` is the secure-boot public key,
-/// and the vDSO page holds atomics, not code.
-///
-/// Returns what it changed.
+/// Remove EXEC from every RAM mapping outside the kernel image. Not a flag
+/// in [`init`]: that runs before paging, out of the memory it maps, so `.text`
+/// without X dies on the first fetch. This runs once paging is live.
 pub fn strip_exec_outside_image(
     mem_start: usize, mem_end: usize,
     image_start: usize, image_end: usize,
@@ -1175,11 +944,8 @@ pub fn strip_exec_outside_image(
     rep
 }
 
-/// Read back what is still executable outside the kernel image.
-///
-/// The companion to [`strip_exec_outside_image`], and the reason that function
-/// is worth trusting: it reports what it changed, this reports what remains.
-/// A clean sweep is the two agreeing that nothing is left.
+/// What is still executable outside the kernel image, the readback of
+/// [`strip_exec_outside_image`].
 pub fn verify_no_exec_outside_image(
     mem_start: usize, mem_end: usize,
     image_start: usize, image_end: usize,
@@ -1196,12 +962,8 @@ pub fn verify_no_exec_outside_image(
     rep
 }
 
-/// Is `vaddr` covered by a 2 MiB leaf at L1 (i.e. never split)?
-///
-/// `walk` returns a megapage leaf and a 4 KiB leaf through the same
-/// `*mut u64`, with nothing to tell them apart — which is exactly how an
-/// unsplit megapage would read as a well-behaved page here. So this descends
-/// by hand instead of asking `walk`.
+/// Is `vaddr` a level-1 leaf? `walk` returns a megapage and a 4 KiB leaf
+/// through the same pointer, so an unsplit megapage would look like a page.
 fn megapage_leaf_at(pt_phys: usize, vaddr: usize) -> bool {
     let l2t = l2_table(pt_phys, vaddr);
     if no_l2(l2t) { return false; }
@@ -1209,29 +971,17 @@ fn megapage_leaf_at(pt_phys: usize, vaddr: usize) -> bool {
         core::ptr::read_volatile((crate::addr::phys_to_virt(l2t + ARCH.vpn(vaddr, 2) * 8)) as *const u64)
     };
     if !ARCH.pte_is_valid(l2) || ARCH.pte_is_leaf(l2, 2) {
-        // A gigapage leaf at L2 is the same problem one level up; an invalid
-        // entry is not a megapage and is reported as unmapped by the caller.
+        // A gigapage is the same problem one level up. An invalid entry is not a megapage.
         return ARCH.pte_is_valid(l2) && ARCH.pte_is_leaf(l2, 2);
     }
     let l1 = l1_read(crate::addr::phys_to_virt(ARCH.pte_phys(l2) + ARCH.vpn(vaddr, 1) * 8) as *const u64);
     ARCH.pte_is_valid(l1) && ARCH.pte_is_leaf(l1, 1)
 }
 
-/// Unmap page 0 (null pointer guard).
-///
-/// Dereferencing a null pointer (address 0x0) will cause a page fault
-/// Replace the boot-time identity map in `TTBR0_EL1` with a table that maps
-/// ONLY the device windows.
-///
-/// aarch64 only, and only once the kernel is executing from `TTBR1_EL1`.
-/// Until this runs, the low half still carries the bootstrap identity map,
-/// which means two things that are both wrong once the split exists: the
-/// kernel can still reach any physical RAM by its raw address (the very
-/// aliasing this migration removes), and VA 0 is covered by the bootstrap's
-/// 1 GiB device block, so a null dereference does NOT fault — the null-guard
-/// probe caught exactly that.
-///
-/// Returns the pages mapped, so the caller can print a read-back count.
+/// Replace the bootstrap identity map in `TTBR0_EL1` with device windows only.
+/// Until this runs the kernel can still reach RAM by its raw address, and VA 0
+/// sits in the 1 GiB device block, so a null dereference does not fault.
+/// Returns the pages mapped.
 pub fn install_device_only_ttbr0() -> KResult<usize> {
     let pt = create_pagetable()?;
     let pages = map_recorded_mmio_into(pt);
@@ -1241,14 +991,13 @@ pub fn install_device_only_ttbr0() -> KResult<usize> {
     Ok(pages)
 }
 
-/// instead of silently reading/writing address 0.
+/// Unmap page 0 so a null dereference faults.
 pub fn null_guard() {
     let kpt = *KERNEL_PT.lock();
     unmap(kpt, 0);
 }
 
-/// Remap a range of 4K pages with new flags (for W^X enforcement).
-/// Only modifies leaf PTEs that are already valid.
+/// Rewrite valid 4 KiB leaves in `[start, end)` with `flags`. Skips a non-leaf.
 fn remap_range(pt_phys: usize, start: usize, end: usize, flags: PagePerms) {
     let mut addr = start & !(PAGE_SIZE - 1);
     while addr < end {

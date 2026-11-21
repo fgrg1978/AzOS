@@ -32,9 +32,7 @@ pub struct Aarch64;
 /// `&dyn Cpu` / `&dyn Mmu` / etc. slot.
 pub static AARCH64: Aarch64 = Aarch64;
 
-// ──────────────────────────────────────────────────────────────────────────
 // Deep idle
-// ──────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_arch = "aarch64")]
 use crate::firmware::{IdleLadder, PowerStateFormat, SuspendState};
@@ -84,9 +82,7 @@ impl Aarch64 {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
 // Cpu
-// ──────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_arch = "aarch64")]
 impl Cpu for Aarch64 {
@@ -147,9 +143,7 @@ impl Cpu for Aarch64 {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
 // Interrupts
-// ──────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_arch = "aarch64")]
 impl Interrupts for Aarch64 {
@@ -213,29 +207,16 @@ impl Interrupts for Aarch64 {
 
     #[inline]
     fn send_ipi(&self, target_hart: usize) {
-        // this used to hand-roll its own
-        // `ICC_SGI1R_EL1` encoding — Aff0/Aff1 only, no Aff2/Aff3/RS, and
-        // no `dsb ishst` before the write. `gic::send_sgi`/`sgi1r_encode`
-        // (`arch/aarch64::gic`) is the tested, complete encoder
-        // and carries the barrier
-        // `send_sgi`'s own doc says is required whenever the SGI's
-        // receiver depends on a store the sender made just before sending
-        // it — true here: `scheduler.rs`'s cross-CPU wake writes the
-        // target's ready-queue entry before calling `send_ipi`.
-        //
-        // `target_hart` is a LOGICAL cpu index (0..num_cpus); the SGI names
-        // the PE by its MPIDR affinity, which `azos_percpu` maps from the
-        // DTB's `/cpus` (on QEMU virt's flat `-smp N` the two coincide; on a
-        // clustered board they do not). A CPU the map lacks gets no SGI.
+        // `target_hart` is a logical index. The SGI names the PE by MPIDR
+        // affinity; a CPU the map lacks gets none. `send_sgi` barriers
+        // first: the wake stored the ready-queue entry before this call.
         if let Some(affinity) = azos_percpu::hw_id(target_hart) {
             crate::irq::gic::send_sgi(affinity as u32, 0);
         }
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
 // Mmu
-// ──────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_arch = "aarch64")]
 impl Mmu for Aarch64 {
@@ -495,9 +476,7 @@ impl Mmu for Aarch64 {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
 // Boot
-// ──────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_arch = "aarch64")]
 impl Boot for Aarch64 {
@@ -548,11 +527,7 @@ impl Boot for Aarch64 {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Vector (B1.vec)
-// ──────────────────────────────────────────────────────────────────────────
-//
-// The scalar loop: the kernel is soft-float (`fp::dot_f32_scalar`).
+// Soft-float: the scalar loop in `fp::dot_f32_scalar`.
 
 #[cfg(target_arch = "aarch64")]
 impl Vector for Aarch64 {
@@ -562,9 +537,6 @@ impl Vector for Aarch64 {
     }
 }
 
-// ── Ring-3 port I/O ─────────────────────────────────────────────────────────
-//
-// No port space: devices are memory-mapped, and ring 3 reaches them through
-// `DOMAIN_MMIO_MAP`. The defaults load nothing, and the op that opens ports
-// answers NoDevice before it looks at a handle (`azos_arch_api::ioport`).
+// No port space: devices are memory-mapped (`DOMAIN_MMIO_MAP`). The default
+// impl loads nothing; opening a port answers NoDevice before any handle.
 impl azos_arch_api::IoPorts for Aarch64 {}

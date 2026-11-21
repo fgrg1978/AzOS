@@ -57,13 +57,15 @@ unsafe fn raw_syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
     unsafe {
         #[cfg(target_arch = "riscv64")]
         core::arch::asm!(
-            "ecall",
+            "jalr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("a7") nr,
             inlateout("a0") a0 as isize => ret,
             in("a1") a1,
             in("a2") a2,
             lateout("t0") _, lateout("t1") _, lateout("t2") _, lateout("t3") _,
             lateout("t4") _, lateout("t5") _, lateout("t6") _, lateout("a7") _,
+            out("ra") _,
             options(nostack),
         );
         // aarch64 twin (phase 6 prep — see
@@ -71,7 +73,8 @@ unsafe fn raw_syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
         // mirror a7/a0..a2.
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("x8") nr,
             inlateout("x0") a0 as isize => ret,
             in("x1") a1,
@@ -79,18 +82,23 @@ unsafe fn raw_syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         // x86_64: rax/rdi rsi rdx mirror a7/a0..a2; `syscall` writes rcx and
         // r11, the contract's only clobbers.
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             inlateout("rax") nr as isize => ret,
             in("rdi") a0,
             in("rsi") a1,
             in("rdx") a2,
             lateout("rcx") _, lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -477,9 +485,12 @@ impl BlockRing {
     /// previous entry's completion: a refusal read as that entry's 512.
     fn io(&self, write: bool, badge: u32, sector: u32, buf: &mut [u8]) -> isize {
         let len = buf.len();
+        if len > self.ring.data_len() {
+            return -1;
+        }
         if write {
-            // SAFETY: the data buffer is `DATA_SIZE` bytes and `len` is at most
-            // that (the callers pass one or two sectors).
+            // SAFETY: the data buffer is `data_len` bytes and `len` is at most
+            // that (checked above).
             unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), self.ring.data(), len) };
         }
         let tag = self.tag.get() + 1;

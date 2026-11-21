@@ -97,7 +97,10 @@ fn tick(now: u64) {
         rc_enforce(now);
         static MANUAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
         let mut manual = MANUAL.load(Ordering::Relaxed);
-        match rc_sticks(now, &mut manual) {
+        let sticks = rc_sticks(now, &mut manual);
+        #[cfg(feature = "effect-gate")]
+        rc_record(sticks);
+        match sticks {
             Some((l, r)) => {
                 RC_OVERRIDE.publish((((l as i16 as u16 as u32) << 16) | r as i16 as u16 as u32) as i32, now);
             }
@@ -175,6 +178,38 @@ fn rc_sticks(now: u64, manual: &mut bool) -> Option<(i32, i32)> {
     }
     *manual = sticks.is_some();
     if cfg!(feature = "rc-stick-canary") { None } else { sticks }
+}
+
+/// The override's record, taken here at its ingress as a drivetrain command
+/// takes its own (`motor_host`'s control-loop contract): each wheel's effect
+/// when the override starts and whenever the sticks change, on the stop's
+/// admission, so a full queue loses the record and never the operator's
+/// control; a lost one is taken again on the next pass. None is taken while
+/// the halt rule holds (nothing moves, as in `motor_host::through_gate`).
+/// Its end is not an effect: the loop goes back to the command channel.
+#[cfg(all(feature = "rc-input", feature = "effect-gate"))]
+fn rc_record(sticks: Option<(i32, i32)>) {
+    use core::sync::atomic::AtomicU64;
+    // Two i16 sticks fill 32 bits, so this is never a pair of them.
+    const NONE: u64 = u64::MAX;
+    static LAST: AtomicU64 = AtomicU64::new(NONE);
+    let Some((l, r)) = sticks else {
+        LAST.store(NONE, Ordering::Relaxed);
+        return;
+    };
+    let packed = (l as i16 as u16 as u64) << 16 | r as i16 as u16 as u64;
+    if LAST.load(Ordering::Relaxed) == packed || azos_robot::motor_halted() {
+        return;
+    }
+    let tid = azos_sched::current_task_tid();
+    let mut recorded = true;
+    for (wheel, v) in [(0, l), (1, r)] {
+        let (effect, _) = crate::actuation::gate_pair(&azos_syscall::motor_host::command_effect(wheel, v, tid, 0));
+        recorded &= azos_actuation::effect_gate::record_unrefused(&effect);
+    }
+    if recorded {
+        LAST.store(packed, Ordering::Relaxed);
+    }
 }
 
 /// The fence arms at the first good fix, and a breach latches the e-stop

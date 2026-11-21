@@ -19,6 +19,8 @@ confirm-evaluated-canary = []
 reserved-subtree-canary = []
 # Gate canary: a WRITE tree minted at or beneath /fat/PKG covers a change there as the installer's own does.
 minted-pkg-write-canary = []
+# Host canary (syscall-tests `subdir_caps`): the read-only root reaches every row's scratch.
+scratch-reach-canary = []
 # Gate canary: a minted tree's entry is never freed when its last reference goes.
 minted-tree-never-freed-canary = []
 # Gate canary: a table wiped at a task's exit does not count its minted trees' handles out.
@@ -48,6 +50,12 @@ fork-revoke-canary = []
 memobj-sweep-no-hook-canary = ["azos_mm/memobj-sweep-no-hook-canary"]
 revoke-parks-loses-cap-canary = []
 file-message-transfer-canary = []
+# Host canary (tests/host/cap-tests): a message may carry a copy of a `Cap<Socket>`.
+socket-dup-message-canary = []
+# Host canary (tests/host/cap-tests): a task's transfer does not ask for `TRANSFER`.
+move-without-transfer-canary = []
+# Host canary (tests/host/cap-tests): a refused move without keep consumes a `Cap<Socket>`.
+socket-refusal-consumes-canary = []
 forward-full-silent-canary = []
 forward-full-per-slot-canary = []
 cap-refusal-consumes-always-canary = []

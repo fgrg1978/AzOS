@@ -23,7 +23,7 @@
 //!   Data buffer: large results (LiDAR scans, camera frames)
 
 use crate::cap::ty;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use azos_sync::SpinLock;
 
 use crate::cap::objref;
@@ -194,36 +194,9 @@ const _: () = assert!(RING_DATA_BUF_SIZE <= u16::MAX as usize);
 // Shared structures (mapped in both kernel and userspace)
 // ---------------------------------------------------------------------------
 
-/// Submission queue entry — written by userspace, read by kernel.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct SqEntry {
-    pub opcode: u16,
-    pub flags: u16,
-    /// A capability handle (a socket, a file, an endpoint, a `Cap<Shm>`), a
-    /// partition's badge, or a scalar.
-    pub param0: u32,
-    /// Offset into `data_buf` (or into a registered buffer), or a scalar.
-    pub param1: u32,
-    /// Length in bytes, or an `OP_CALL`'s word count.
-    pub param2: u32,
-    /// Low half of a block entry's first sector.
-    pub addr: u16,
-    /// High half of a block entry's first sector, or a registered buffer's
-    /// slot.
-    pub reg: u16,
-    /// Opaque tag for correlation.
-    pub user_data: u64,
-}
-
-/// Completion queue entry — written by kernel, read by userspace.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct CqEntry {
-    pub user_data: u64,    // copied from SqEntry
-    pub result: i32,       // bytes read, or negative error
-    pub flags: u32,        // `CQE_F_*`
-}
+/// The entries and the page, `#[repr(C)]` in the io_ring ABI surface: one
+/// definition for the kernel and ring 3.
+pub use azos_abi::io_ring::{CqEntry, IoRing, SqEntry};
 
 /// [`CqEntry::flags`] bit: the kernel refused the entry, and `result` is a
 /// negative errno (`azos_abi::error::Status`). Clear when the operation ran:
@@ -259,24 +232,9 @@ pub const CQE_F_DURABLE: u32 = 1 << 2;
 /// linked entry after it runs.
 pub const CQE_F_HANDLE: u32 = 1 << 3;
 
-// The ring page is ABI: ring 3 reads and writes it at the address
-// `SYS_RING_SETUP` returns. These pin the offsets it relies on.
+// The kernel's names for the page's constants are the ABI's.
 const _: () = {
-    assert!(core::mem::size_of::<SqEntry>() == 32);
-    assert!(core::mem::size_of::<CqEntry>() == 16);
-    assert!(core::mem::offset_of!(IoRing, header) == azos_abi::io_ring::HEADER);
-    assert!(core::mem::offset_of!(IoRing, sq_head) == azos_abi::io_ring::SQ_HEAD);
-    assert!(core::mem::offset_of!(IoRing, sq_tail) == azos_abi::io_ring::SQ_TAIL);
-    assert!(core::mem::offset_of!(IoRing, sq_entries) == azos_abi::io_ring::SQ_ENTRIES);
-    assert!(core::mem::offset_of!(IoRing, cq_head) == azos_abi::io_ring::CQ_HEAD);
-    assert!(core::mem::offset_of!(IoRing, cq_tail) == azos_abi::io_ring::CQ_TAIL);
-    assert!(core::mem::offset_of!(IoRing, cq_entries) == azos_abi::io_ring::CQ_ENTRIES);
-    assert!(core::mem::offset_of!(IoRing, data_buf) == azos_abi::io_ring::DATA);
-    assert!(core::mem::offset_of!(IoRing, sq_flags) == azos_abi::io_ring::SQ_FLAGS);
-    assert!(core::mem::offset_of!(IoRing, deadline) == azos_abi::io_ring::DEADLINE);
-    // The deadline word is the structure's last field and fills its tail: no
-    // hidden padding after it, so the header's size is the structure's.
-    assert!(core::mem::size_of::<IoRing>() == azos_abi::io_ring::RING_LAYOUT_SIZE);
+    assert!(RING_GEOMETRY.fits());
     // Opcodes, flags and sizes ring 3 compiles against (`azos_abi::io_ring`).
     assert!(OP_NOP == azos_abi::io_ring::OP_NOP);
     assert!(OP_NET_SEND == azos_abi::io_ring::OP_NET_SEND);
@@ -306,39 +264,14 @@ const _: () = {
     assert!(RING_SQ_SIZE == azos_abi::io_ring::SQ_SIZE as usize);
     assert!(RING_CQ_SIZE == azos_abi::io_ring::CQ_SIZE as usize);
     assert!(RING_DATA_BUF_SIZE == azos_abi::io_ring::DATA_SIZE);
-    assert!(core::mem::size_of::<IoRing>() <= 4096);
+    assert!(core::mem::size_of::<IoRing>() <= azos_arch::PAGE_SIZE);
 };
 
-/// The shared ring structure (fits in ~4 KiB page).
-#[repr(C)]
-pub struct IoRing {
-    /// `azos_abi::io_ring::IO_RING_VERSION` as its word, written by the kernel
-    /// at setup and never again.
-    pub header: AtomicU64,
-
-    // Submission queue
-    pub sq_head: AtomicU32,          // kernel consumes from here
-    pub sq_tail: AtomicU32,          // userspace produces to here
-    pub sq_entries: [SqEntry; RING_SQ_SIZE],
-
-    // Completion queue
-    pub cq_head: AtomicU32,          // userspace consumes from here
-    pub cq_tail: AtomicU32,          // kernel produces to here
-    pub cq_entries: [CqEntry; RING_CQ_SIZE],
-
-    // Shared data buffer for large results
-    pub data_buf: [u8; RING_DATA_BUF_SIZE],
-
-    /// `SQ_F_*`: [`SQ_F_SQPOLL`] once an SQ poller runs this ring,
-    /// [`SQ_F_NEED_WAKEUP`] while that poller is parked. Written by the
-    /// kernel only; ring 3 reads it after publishing `sq_tail`.
-    pub sq_flags: AtomicU32,
-
-    /// `azos_abi::io_ring::DEADLINE`: the deadline the entries of a pass are
-    /// held to, absolute ns on `MONO`, 0 = none. Written by ring 3, read once
-    /// per pass.
-    pub deadline: AtomicU64,
-}
+/// What the kernel writes at `azos_abi::io_ring::GEOMETRY`: the layout of
+/// [`IoRing`] in the one page `SYS_RING_SETUP` maps. Never read back: the
+/// page is ring 3's to write.
+const RING_GEOMETRY: azos_abi::io_ring::Geometry =
+    azos_abi::io_ring::Geometry::of_constants(azos_arch::PAGE_SIZE as u32);
 
 // ---------------------------------------------------------------------------
 // Kernel-side ring management
@@ -882,6 +815,7 @@ fn create_core(owner_task: usize) -> Option<(u32, usize)> {
                     (*ring).cq_head.store(0, Ordering::Relaxed);
                     (*ring).cq_tail.store(0, Ordering::Relaxed);
                     (*ring).sq_flags.store(0, Ordering::Relaxed);
+                    (*ring).geometry = RING_GEOMETRY;
                     (*ring).header.store(azos_abi::io_ring::IO_RING_VERSION.to_word(), Ordering::Release);
                 }
                 return Some((LAYOUT.pack(i as u32, gen), phys));
@@ -2564,13 +2498,13 @@ fn dispatch_entry(
 /// read: no flag bit outside `SQE_F_KNOWN`, a registered buffer
 /// ([`SQE_F_FIXED`]) only on an opcode that moves bytes, and zero in every
 /// field the opcode does not read (`azos_abi::io_ring::sqe_fields`), so a
-/// later version can give each of them a meaning. A table read and five
+/// later version can give each of them a meaning. A table read and six
 /// compares on the path every entry takes. Canaries
 /// `ioring-sqe-flags-unchecked-canary` (any flag bit passes) and
 /// `ioring-sqe-params-unchecked-canary` (any field passes).
 #[inline(always)]
 fn sqe_shape_ok(sqe: &SqEntry) -> bool {
-    use azos_abi::io_ring::{sqe_fields, SQE_ADDR, SQE_F_KNOWN, SQE_P0, SQE_P1, SQE_P2, SQE_REG};
+    use azos_abi::io_ring::{sqe_fields, SQE_ADDR, SQE_F_KNOWN, SQE_P0, SQE_P1, SQE_P2, SQE_P3, SQE_REG};
     let fixed = sqe.flags & SQE_F_FIXED != 0;
     if fixed && !takes_fixed(sqe.opcode) {
         return false;
@@ -2582,7 +2516,8 @@ fn sqe_shape_ok(sqe: &SqEntry) -> bool {
         | if sqe.param1 != 0 { SQE_P1 } else { 0 }
         | if sqe.param2 != 0 { SQE_P2 } else { 0 }
         | if sqe.addr != 0 { SQE_ADDR } else { 0 }
-        | if sqe.reg != 0 { SQE_REG } else { 0 };
+        | if sqe.reg != 0 { SQE_REG } else { 0 }
+        | if sqe.param3 != 0 { SQE_P3 } else { 0 };
     set & !sqe_fields(sqe.opcode, fixed) == 0 || cfg!(feature = "ioring-sqe-params-unchecked-canary")
 }
 
@@ -3929,6 +3864,7 @@ mod tests {
             param2: 0,
             addr: 0,
             reg: 0,
+            param3: 0,
             user_data: 0,
         };
         assert_eq!(IO_ERR_INVALID_OP, azos_abi::error::Status::Unsupported.to_syscall_ret() as i32, "an unknown opcode is Unsupported");
@@ -3961,6 +3897,7 @@ mod tests {
             param2: 1,
             addr: 0,
             reg: 0,
+            param3: 0,
             user_data: 0xABCD_1234,
         };
         (*ring).sq_tail.store(1, Ordering::Release);
@@ -4016,7 +3953,7 @@ mod tests {
     }
 
     fn sqe(opcode: u16, param0: u32, param1: u32, param2: u32, addr: u16, reg: u16) -> SqEntry {
-        SqEntry { opcode, flags: 0, param0, param1, param2, addr, reg, user_data: 0 }
+        SqEntry { opcode, flags: 0, param0, param1, param2, addr, reg, param3: 0, user_data: 0 }
     }
 
     /// [`sqe`] with each field the opcode does not read left zero.
@@ -5074,6 +5011,28 @@ mod tests {
         }
         assert_eq!(run(sqe(OP_NOP, 0, 0, 0, 0, 0)), (IO_OK, 0));
         assert_ne!(run(sqe(OP_NET_SEND, 5, 0, 4, 0, 0)).0, IO_ERR_INVALID_PARAM, "a send reads what it was given");
+    }
+
+    /// **No opcode reads `param3`**: an entry of any named opcode with it set
+    /// is refused `Invalid` unread, the block entries (which read every other
+    /// field) included. Canary `ioring-sqe-params-unchecked-canary`: they run.
+    #[test]
+    fn param3_is_refused_unread() {
+        use azos_abi::io_ring::{sqe_fields, SQE_P3};
+        let (_g, id, phys) = setup_unpriv();
+        // SAFETY: as above.
+        let run = |e| unsafe { done(submit_one_cqe(id, phys, e)) };
+        let named = [
+            OP_NOP, OP_NET_SEND, OP_NET_RECV, OP_BUF_REGISTER, OP_BUF_UNREGISTER, OP_FILE_READ, OP_FILE_WRITE, OP_CALL,
+            OP_TIMER, OP_NOTIFY_WAIT, OP_SQPOLL_START, OP_FSYNC, OP_BLOCK_READ, OP_BLOCK_WRITE, OP_NET_CONNECT,
+            OP_NET_ACCEPT,
+        ];
+        for op in named {
+            assert_eq!(sqe_fields(op, false) & SQE_P3, 0, "opcode {op} reads param3");
+            assert_eq!(sqe_fields(op, true) & SQE_P3, 0, "fixed opcode {op} reads param3");
+            assert_eq!(run(SqEntry { param3: 1, ..sqe(op, 0, 0, 0, 0, 0) }), (IO_ERR_INVALID_PARAM, CQE_F_REFUSED), "opcode {op}");
+        }
+        assert_eq!(run(sqe(OP_NOP, 0, 0, 0, 0, 0)), (IO_OK, 0));
     }
 
     /// **A block entry needs the partition's endpoint with the op class, whole
@@ -6203,7 +6162,7 @@ mod tests {
     /// A block entry: `badge` 1, `len` bytes at the data-buffer offset `off`,
     /// partition-relative sector `sector`.
     fn blk(op: u16, off: u32, len: u32, sector: u16, flags: u16, ud: u64) -> SqEntry {
-        SqEntry { opcode: op, flags, param0: 1, param1: off, param2: len, addr: sector, reg: 0, user_data: ud }
+        SqEntry { opcode: op, flags, param0: 1, param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud }
     }
 
     /// A ring of a kernel owner (no capability stands in the way), with the

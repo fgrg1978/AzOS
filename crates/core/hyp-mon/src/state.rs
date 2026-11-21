@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The monitor's frozen-after-boot state: the invariant mask `probe` reports,
-//! the violation ring, and the one PSCI entry the kernel is allowed to resume
-//! at. All of it lives in the image's `.bss` (zero-filled into the blob), so
-//! the monitor carves it at link time and never allocates.
+//! Frozen-after-boot state: the invariant mask `probe` reports, the violation
+//! ring, and the one PSCI entry a resume may use. All of it is `.bss`, carved
+//! at link time.
 
 use azos_hyp_api::{Ring, Violation};
 use core::cell::UnsafeCell;
@@ -14,15 +13,14 @@ pub const RING_LEN: usize = 64;
 
 pub struct Hyp {
     inv: AtomicU64,
-    /// The one EL1 entry a `CPU_ON`/resume may use (F3). 0 = not yet set.
+    /// The one EL1 entry a `CPU_ON` or resume may use. 0 until set.
     legal_entry: AtomicU64,
     ring_lock: SpinLock,
     ring: UnsafeCell<Ring<RING_LEN>>,
     inited: AtomicBool,
 }
 
-// The monitor is single-threaded per PE at init and serializes the ring with
-// its own lock; the UnsafeCell is reached only under that lock.
+// One thread per PE at init, and the ring is taken only under `ring_lock`.
 unsafe impl Sync for Hyp {}
 
 pub static HYP: Hyp = Hyp {
@@ -34,8 +32,7 @@ pub static HYP: Hyp = Hyp {
 };
 
 impl Hyp {
-    /// Primary-only, once: nothing to pre-fill today beyond marking the ring
-    /// live, but it is the single place later fronts seed frozen state.
+    /// Primary PE, once: mark the ring live.
     pub fn init_once(&self) {
         self.inited.store(true, Ordering::Release);
     }
@@ -52,9 +49,6 @@ impl Hyp {
         self.inv.load(Ordering::Acquire)
     }
 
-    /// F3: record the single legal entry on the first `CPU_ON`, refuse a change.
-    /// Returns the entry in force.
-    /// The lock names the legal entry; it replaces whatever came first.
     pub fn set_legal_entry(&self, entry: u64) {
         self.legal_entry.store(entry, Ordering::Release);
     }
@@ -85,8 +79,8 @@ impl Hyp {
     }
 }
 
-/// A bare test-and-set lock; EL2 runs with interrupts masked, so it is never
-/// held across a sleep and the bounded critical sections keep it short.
+/// Test-and-set lock. EL2 runs with interrupts masked, so it is never held
+/// across a sleep.
 pub struct SpinLock(AtomicBool);
 
 impl SpinLock {

@@ -23,8 +23,8 @@ The binding record names, for each slot of the host's module window, where the
 text goes and the SHA-256 of the text once relocated there; the kernel makes
 nothing else executable. It is computed by `az_bind`
 (tests/host/azmod-tests, the same placement and relocation a host loads with)
-for the window and page size of KCONFIG_CONFIG (LX_MODULE_WINDOW_BASE,
-LX_MODULE_WINDOW_SIZE, and PAGE_SHIFT for that configuration's ISA), else the
+for the window and page size of KCONFIG_CONFIG (AZ_MODULE_WINDOW_BASE,
+AZ_MODULE_WINDOW_SIZE, and PAGE_SHIFT for that configuration's ISA), else the
 Kconfig defaults; `--window-base`, `--window-size` and `--page-shift` override.
 
 The key is a module key: the TEST one by default (tools/sign/gen_test_key.py).
@@ -90,7 +90,7 @@ def hardening_of(flags):
 
 BUILD = {isa: (f, hardening_of(f)) for isa, f in FLAGS.items()}
 ELF_MACHINE = {"riscv64": 243, "aarch64": 183, "x86_64": 62}
-# Kconfig's defaults of LX_MODULE_WINDOW_BASE, LX_MODULE_WINDOW_SIZE and PAGE_SHIFT.
+# Kconfig's defaults of AZ_MODULE_WINDOW_BASE, AZ_MODULE_WINDOW_SIZE and PAGE_SHIFT.
 WINDOW_DEFAULT = (0x0400_0000, 0x0200_0000, 12)
 CONFIG_ISA = {"CONFIG_ARCH_RISCV64": "riscv64", "CONFIG_ARCH_AARCH64": "aarch64", "CONFIG_ARCH_X86_64": "x86_64"}
 
@@ -104,8 +104,8 @@ def window_of(isa, a):
         for line in Path(cfg).read_text().splitlines():
             k, _, v = line.partition("=")
             vals[k.strip()] = v.strip()
-        base = int(vals.get("CONFIG_LX_MODULE_WINDOW_BASE", hex(base)), 0)
-        size = int(vals.get("CONFIG_LX_MODULE_WINDOW_SIZE", hex(size)), 0)
+        base = int(vals.get("CONFIG_AZ_MODULE_WINDOW_BASE", hex(base)), 0)
+        size = int(vals.get("CONFIG_AZ_MODULE_WINDOW_SIZE", hex(size)), 0)
         if any(vals.get(k) == "y" and v == isa for k, v in CONFIG_ISA.items()):
             shift = int(vals.get("CONFIG_PAGE_SHIFT", shift))
     base = a.window_base if a.window_base is not None else base

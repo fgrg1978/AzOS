@@ -618,8 +618,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_IPC_CALL,
             // `check_threads` and the FP-state checks (THREADS).
             SYS_THREAD_CREATE, SYS_IPC_REPLY_DELEGATE, SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
-            // `check_mmap_prot` (security).
-            SYS_MO_MAP,
+            // `check_mmap_prot` (security), `check_vdso_call_site`.
+            SYS_MO_MAP, SYS_MO_UNMAP,
             // `check_tcp_accept_via_ring`: a connect and an accept on a ring.
             SYS_RING_SETUP, SYS_RING_ENTER,
         ],
@@ -849,9 +849,9 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // hands a give-up to the kernel (`DOMAIN_SUP_GIVE_UP`, which releases the
     // row's held endpoints and records it), and sleeps on a port the children's
     // Domain handles report their ends to (`DOMAIN_CREATE_PORT`, `PORT_BIND`,
-    // `SYS_PORT_WAIT`) so an exit is seen when it happens. No
-    // device, network, file write or console-input call: it holds no
-    // capability of its own; what a child may do is its own row.
+    // `SYS_PORT_WAIT`) so an exit is seen when it happens, and makes and
+    // empties each row's scratch (the `NODE_*` ops). No device, network or
+    // console-input call; what a child may do is its own row.
     ImageProfile {
         image: "COMPMGR.ELF",
         syscalls: sys_nrs![
@@ -861,7 +861,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         audit: false,
         ops: inv_ops![
             MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE, DOMAIN_UPTIME, DOMAIN_WAIT, DOMAIN_SUP_GIVE_UP, DOMAIN_CREATE_PORT,
-            PORT_BIND
+            PORT_BIND, NODE_READDIR, NODE_UNLINKAT, NODE_MKDIRAT
         ],
         ifaces: NO_IFACES,
     },
@@ -1198,22 +1198,6 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     ImageProfile {
         image: "LOGD.ELF",
         syscalls: sys_nrs![SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_SLEEP_UNTIL, SYS_MO_MAP],
-        audit: false,
-        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, NODE_WRITE, NODE_FSYNC, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
-        ifaces: NO_IFACES,
-    },
-    // The reference auditor (Kconfig USERSPACE_AUDREF): logd's shape over the
-    // security ring alone. Maps the ring its row grants (`SYS_CAP_INFO`,
-    // `MEMOBJ_ACQUIRE`, `SYS_MO_MAP` read-only), sleeps between periods
-    // (`SYS_SLEEP_UNTIL`), and writes its files beneath the root directory
-    // (`NODE_OPENAT`, read the newest file's tail to resume, append,
-    // `NODE_FSYNC`, `SYS_CAP_CLOSE`), plus its start-up lines on the console;
-    // the clock is `DOMAIN_UPTIME` where ring 3 may not read the counter; its
-    // batch is behind a `sys::Lock`, which yields while it is held
-    // (`SYS_YIELD`). No spawn, no endpoint, no device, no network.
-    ImageProfile {
-        image: "AUDREF.ELF",
-        syscalls: sys_nrs![SYS_EXIT, SYS_YIELD, SYS_INVOKE, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_SLEEP_UNTIL, SYS_MO_MAP],
         audit: false,
         ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, NODE_WRITE, NODE_FSYNC, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
         ifaces: NO_IFACES,
@@ -1600,6 +1584,22 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         audit: false,
         ops: inv_ops![MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE, DOMAIN_WAIT, DOMAIN_UPTIME],
         ifaces: &[azos_devif::key::KEYS],
+    },
+    // The reference auditor (Kconfig USERSPACE_AUDREF): logd's shape over the
+    // security ring alone. Maps the ring its row grants (`SYS_CAP_INFO`,
+    // `MEMOBJ_ACQUIRE`, `SYS_MO_MAP` read-only), sleeps between periods
+    // (`SYS_SLEEP_UNTIL`), and writes its files beneath the root directory
+    // (`NODE_OPENAT`, read the newest file's tail to resume, append,
+    // `NODE_FSYNC`, `SYS_CAP_CLOSE`), plus its start-up lines on the console;
+    // the clock is `DOMAIN_UPTIME` where ring 3 may not read the counter; its
+    // batch is behind a `sys::Lock`, which yields while it is held
+    // (`SYS_YIELD`). No spawn, no endpoint, no device, no network.
+    ImageProfile {
+        image: "AUDREF.ELF",
+        syscalls: sys_nrs![SYS_EXIT, SYS_YIELD, SYS_INVOKE, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_SLEEP_UNTIL, SYS_MO_MAP],
+        audit: false,
+        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, NODE_WRITE, NODE_FSYNC, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
+        ifaces: NO_IFACES,
     },
     // Hypervisor H1: the virtual-machine monitor. It calls the kernel's `vm`
     // and `vcpu` interfaces (`SYS_IPC_CALL`: create the VM, attach its RAM,

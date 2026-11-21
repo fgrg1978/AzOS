@@ -16,6 +16,9 @@ azos_rings = { path = "../rings" }
 # display's (the host test `only_an_exec_call_grant_carries_the_safety_badge`
 # goes red).
 safety-badge-any-canary = []
+# Canary: `Frame::check_send` lets an FD or XL kind through (the host test
+# `a_can_fd_frame_is_refused_unsupported` goes red).
+can-fd-kind-canary = []
 # Canary: `gpio::badge` drops the controller, so a capability on controller
 # 1's pin names controller 0's (the cross-controller refusal tests go red).
 badge-without-controller-canary = []

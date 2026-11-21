@@ -268,6 +268,20 @@ fat-check-never-fails-canary = []
 fat-hard-error-ignored-canary = []
 azvol-check-never-fails-canary = []
 azvol-unclean-unchecked-canary = []
+# azvol handle identity canaries, each must turn a fs-tests test red.
+#   azvol-handle-igen-canary:  a descriptor's key passes with another
+#                              generation (unlink + recreate reads the new file)
+#   azvol-handle-path-canary:  a descriptor keeps the path (a rename loses it)
+#   azvol-handle-free-canary:  a descriptor's freed inode passes the check
+#                              (a file renamed over is not Stale)
+#   azvol-read-eof-canary:     a failed read_at answers 0 bytes
+#   azvol-abort-igen-canary:   an aborted group's generations are handed out
+#                              again
+azvol-handle-igen-canary = []
+azvol-handle-path-canary = []
+azvol-handle-free-canary = []
+azvol-read-eof-canary = []
+azvol-abort-igen-canary = []
 ro-open-canary = []
 # Host canary (fs-tests `capdir`): a directory opens as a file.
 dir-opens-as-file-canary = []

@@ -13,9 +13,12 @@ $(IMAGE_HASHES_BOARD): userspace/image_hashes.py \
 	@mkdir -p $(BOARD_DIR)
 	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_BOARD)
 
+# Every image the tables bind is relocatable: ET_DYN, relative relocations
+# only (tools/lint/elf_relocs.py --pie; the Linux image is not held to it).
 $(IMAGE_HASHES): userspace/image_hashes.py $(IMAGE_ELF_PATHS_ON) $(USER_ON_STAMP) \
                $(if $(LXRT_NEED),$(LXRT_ELF))
 	@mkdir -p $(OUT_BUILD)
+	$(if $(filter-out $(LXHELLO_ELF),$(IMAGE_ELF_PATHS_ON)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF),$(IMAGE_ELF_PATHS_ON)))
 	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_ON)
 	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(OUT_BUILD)/thirdparty_hashes.rs \
 		BUSYBOX.ELF=$(BUSYBOX_ELF_RISCV64) LXTHR.ELF=$(LXTHR_ELF_RISCV64)
@@ -84,6 +87,7 @@ $(OUT_BUILD)/disk-x86_64-busybox.img: $(OUT_BUILD)/disk-x86_64.img $(wildcard $(
 $(IMAGE_HASHES_AARCH64): userspace/image_hashes.py $(IMAGE_ELF_PATHS_AARCH64_ON) $(USER_ON_STAMP) \
                $(if $(LXRT_NEED),$(LXRT_ELF_AARCH64))
 	@mkdir -p $(OUT_BUILD)
+	$(if $(filter-out $(LXHELLO_ELF_AARCH64),$(IMAGE_ELF_PATHS_AARCH64_ON)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF_AARCH64),$(IMAGE_ELF_PATHS_AARCH64_ON)))
 	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_AARCH64_ON)
 	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(OUT_BUILD)/thirdparty_hashes_aarch64.rs \
 		BUSYBOX.ELF=$(BUSYBOX_ELF_AARCH64) LXTHR.ELF=$(LXTHR_ELF_AARCH64)
@@ -230,7 +234,7 @@ $(OUT_BUILD)/disk-envelope.img $(OUT_BUILD)/disk-companionlies.img \
 	@printf "$(DISK_INI_riscv64)autorun=$(AUTORUN_ELF)\n" \
 		> $@.tmp_config.ini
 	@printf "$(CFG_EXTRA)" >> $@.tmp_config.ini
-	@printf "active_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" \
+	@printf "format=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" \
 		> $@.tmp_bootmeta
 	# W2-B5: every image from this recipe ships CONFIG.SIG, signed with
 	# the same dev/test key `crates/core/topology::TRUSTED_PUBKEY` embeds; without it
@@ -452,7 +456,7 @@ $(VF2_DISK) $(OUT_BUILD)/disk-board-k1.img $(OUT_BUILD)/disk-board-fleet.img: \
 	mkfs.fat -F 32 -n "ROBTOS" $@ 32768
 	@printf "$(DISK_INI_riscv64)autorun=$(AUTORUN_ELF)\n" \
 		> $@.tmp_board_config.ini
-	@printf "active_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" \
+	@printf "format=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" \
 		> $@.tmp_board_bootmeta
 	$(call provision_and_sign_config,$@.tmp_board_config.ini,$@.tmp_board_config.sig,$(BOARD_SIGN_PRIV))
 	mcopy -i $@ $(BOARD_DIR)/behavior.mbl ::BEHAVIOR.MBL
@@ -550,7 +554,7 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(OUT_BUILD)/disk-aarc
 	mkfs.fat -F 32 -n "ROBTOS" $@ 32768
 	@printf "Hello from AzOS FAT32!\n" > $@.tmp_hello_aarch64.txt
 	@printf "$(DISK_INI_aarch64)autorun=$(AUTORUN_ELF_AARCH64)\n" > $@.tmp_config_aarch64.ini
-	@printf "active_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" \
+	@printf "format=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" \
 		> $@.tmp_bootmeta_aarch64
 	mcopy -i $@ $@.tmp_hello_aarch64.txt ::HELLO.TXT
 	mcopy -i $@ $(HELLO_ELF_AARCH64) ::HELLO.ELF
@@ -980,6 +984,7 @@ $(IMAGE_HASHES_X86_64): userspace/image_hashes.py $(IMAGE_ELF_PATHS_X86_64_ON) $
                $(if $(LXRT_NEED_X86_64),$(LXRT_ELF_X86_64)) $(THIRDPARTY_HASHES_X86_64)
 	@mkdir -p $(OUT_BUILD)
 	python3 tools/lint/user_entry_lint.py --image $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_ON))
+	$(if $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_ON)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_ON)))
 	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_X86_64_ON)
 
 $(THIRDPARTY_HASHES_X86_64): userspace/image_hashes.py $(wildcard $(BUSYBOX_ELF_X86_64))
@@ -1014,7 +1019,7 @@ $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_BUILD)/disk-x86_64-captest.img $(OUT_
 	mkfs.fat -F 32 -n "ROBTOS" $@ 32768
 	@printf "Hello from AzOS FAT32!\n" > $@.tmp_hello.txt
 	@printf "$(DISK_INI_x86_64)autorun=$(AUTORUN_ELF_X86_64)\n" > $@.tmp_config.ini
-	@printf "active_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" > $@.tmp_bootmeta
+	@printf "format=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=0\nfw_version_b=0\n" > $@.tmp_bootmeta
 	mcopy -i $@ $@.tmp_hello.txt ::HELLO.TXT
 	mcopy -i $@ $(HELLO_ELF_X86_64) ::HELLO.ELF
 	mcopy -i $@ $(SYSTEST_ELF_X86_64) ::SYSTEST.ELF

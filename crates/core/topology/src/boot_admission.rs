@@ -13,7 +13,7 @@
 
 use azos_decision::{Rule, Verdict};
 
-use crate::deadline::{profile_density, LevelOrder, Report, RT_BAND_THRESHOLD};
+use crate::deadline::{profile_density, Booking, LevelOrder, Report, RT_BAND_THRESHOLD};
 use crate::{AdmissionError, DeadlineRefusal, TaskSpec, Topology};
 
 /// One decision record the boot admission writes: the arguments of
@@ -63,12 +63,14 @@ pub enum DeadlineOutcome {
 pub struct DeadlineStep {
     /// What was decided.
     pub outcome: DeadlineOutcome,
-    receipts: [Option<Receipt>; 2],
+    receipts: [Option<Receipt>; 3],
 }
 
 impl DeadlineStep {
     /// The records, in write order: `Rule::DeadlineAdmission`, then
-    /// `Rule::RtBandCap` when some row was placed.
+    /// `Rule::RtBandCap` when some row was placed, then `Rule::IrqInline`
+    /// (cause `Booking`) when the rows were refused only because of the
+    /// IRQ thread's booked share.
     pub fn receipts(&self) -> impl Iterator<Item = &Receipt> {
         self.receipts.iter().flatten()
     }
@@ -84,24 +86,49 @@ impl DeadlineStep {
 /// refusal `placed` is 0 and the third number names the first row refused,
 /// `DeadlineRefusal::record_row`), then, when some row was placed,
 /// `RtBandCap` (subject = `ncpus`; `placed`, the cap, the row refused or 0).
+///
+/// With [`deadline_step_booked`], `irq` is the IRQ thread's share ([`irq_booking`]), booked on its CPU
+/// before any row is placed, so no row order can leave the thread without the
+/// room its reservation asks for at run time. When the rows are refused with
+/// it and would be admitted without it, one more record, `IrqInline` (Refuse,
+/// cause `Booking`), names the share as the reason.
 pub fn deadline_step(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8]) -> DeadlineStep {
+    deadline_step_booked(topo, ncpus, order, classes, None)
+}
+
+/// [`deadline_step`] with the IRQ thread's share booked first.
+pub fn deadline_step_booked(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8], irq: Option<Booking>) -> DeadlineStep {
+    let irq = irq.filter(|_| !cfg!(feature = "irq-book-skipped-canary"));
+    let mut step = step_with(topo, ncpus, order, classes, irq);
+    let refused = matches!(step.outcome, DeadlineOutcome::Refused(_) | DeadlineOutcome::BandRefused(..));
+    if let (true, Some(b)) = (refused, irq) {
+        let alone = step_with(topo, ncpus, order, classes, None);
+        if matches!(alone.outcome, DeadlineOutcome::Admitted(_)) {
+            let rc = irq_inline_receipt(b.cpu as u32, 0, InlineCause::Booking, rt_rows(topo), true);
+            step.receipts[2] = Some(rc);
+        }
+    }
+    step
+}
+
+fn step_with(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, classes: &[u8], irq: Option<Booking>) -> DeadlineStep {
     let rows = topo.tasks().len() as u64;
     let cpus = ncpus as u32;
     if let Err(e) = core_class_check(topo, classes) {
         let refused = Receipt { rule: Rule::DeadlineAdmission, verdict: Verdict::Refuse, subject: cpus, numbers: [0, rows, e.record_row()] };
-        return DeadlineStep { outcome: DeadlineOutcome::Refused(AdmissionError::Deadline(e)), receipts: [Some(refused), None] };
+        return DeadlineStep { outcome: DeadlineOutcome::Refused(AdmissionError::Deadline(e)), receipts: [Some(refused), None, None] };
     }
-    let r = match topo.deadline_admission(ncpus, order) {
+    let r = match topo.deadline_admission_booked(ncpus, order, irq) {
         Ok(r) => r,
         Err(e) => {
             let row = if let AdmissionError::Deadline(d) = &e { d.record_row() } else { 0 };
             let refused = Receipt { rule: Rule::DeadlineAdmission, verdict: Verdict::Refuse, subject: cpus, numbers: [0, rows, row] };
-            return DeadlineStep { outcome: DeadlineOutcome::Refused(e), receipts: [Some(refused), None] };
+            return DeadlineStep { outcome: DeadlineOutcome::Refused(e), receipts: [Some(refused), None, None] };
         }
     };
     let admitted = Receipt { rule: Rule::DeadlineAdmission, verdict: Verdict::Admit, subject: cpus, numbers: [r.placed as u64, rows, 0] };
     if r.placed == 0 {
-        return DeadlineStep { outcome: DeadlineOutcome::Admitted(r), receipts: [Some(admitted), None] };
+        return DeadlineStep { outcome: DeadlineOutcome::Admitted(r), receipts: [Some(admitted), None, None] };
     }
     let band = band_check(topo, &r);
     let band_receipt = Receipt {
@@ -114,7 +141,7 @@ pub fn deadline_step(topo: &Topology<'_>, ncpus: usize, order: LevelOrder, class
         Ok(()) => DeadlineOutcome::Admitted(r),
         Err(e) => DeadlineOutcome::BandRefused(r, e),
     };
-    DeadlineStep { outcome, receipts: [Some(admitted), Some(band_receipt)] }
+    DeadlineStep { outcome, receipts: [Some(admitted), Some(band_receipt), None] }
 }
 
 /// Single-type cluster: where the CPUs differ in core class (`classes[c]` is
@@ -241,6 +268,9 @@ pub enum InlineCause {
     /// The ISA threads no kernel line (x86_64: the IOAPIC loses an edge
     /// raised while its entry is masked).
     NoThread,
+    /// Boot admission could not book the thread's share beside the
+    /// real-time rows: they were refused with it and fit without it.
+    Booking,
 }
 
 impl InlineCause {
@@ -252,6 +282,7 @@ impl InlineCause {
             InlineCause::Bind(line) => 3 << 32 | line as u64,
             InlineCause::LateBind(line) => 4 << 32 | line as u64,
             InlineCause::NoThread => 5 << 32,
+            InlineCause::Booking => 6 << 32,
         }
     }
 
@@ -259,8 +290,31 @@ impl InlineCause {
     /// not stop a machine that is running them, and an ISA that threads no
     /// line would refuse every such image.
     const fn at_boot(self) -> bool {
-        matches!(self, InlineCause::Reservation(_) | InlineCause::NoPort | InlineCause::Bind(_))
+        matches!(self, InlineCause::Reservation(_) | InlineCause::NoPort | InlineCause::Bind(_) | InlineCause::Booking)
     }
+}
+
+/// The IRQ thread's share as boot admission books it on `cpu`: its Kconfig
+/// budget of its period at its priority, in the band when that priority is.
+/// `None` unless the kernel threads its lines (`IRQ_THREADED`, and the ISA
+/// threads one: `threads_lines`) and a refused thread would stop the boot
+/// (`IRQ_INLINE_REFUSES_RT`): without that a share that does not fit costs
+/// the boot nothing, so admission does not reserve it.
+pub fn irq_booking(cpu: usize, threads_lines: bool) -> Option<Booking> {
+    irq_booking_if(cpu, threads_lines && azos_limits::IRQ_THREADED && azos_limits::IRQ_INLINE_REFUSES_RT)
+}
+
+/// [`irq_booking`] with the options already decided.
+pub fn irq_booking_if(cpu: usize, on: bool) -> Option<Booking> {
+    let period = azos_limits::IRQ_THREAD_PERIOD_US as u32;
+    let level = azos_limits::IRQ_THREAD_PRIORITY as u32;
+    on.then(|| Booking {
+        cpu: cpu.min(u8::MAX as usize) as u8,
+        runtime_us: (period as u64 * azos_limits::IRQ_THREAD_BUDGET_PCT as u64 / 100).max(1) as u32,
+        period_us: period,
+        level,
+        band: level < RT_BAND_THRESHOLD as u32,
+    })
 }
 
 /// The `irq-inline` record of `lines` kernel lines left in the interrupt

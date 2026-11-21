@@ -38,12 +38,15 @@ pub struct AuthorityRow {
 pub const CMD_CONFIG_SET_WATCHDOG: &str = "config set (watchdog_ms)";
 /// See [`CMD_CONFIG_SET_WATCHDOG`].
 pub const CMD_OTA_ROLLBACK: &str = "ota rollback";
+/// The rewrite of a refused BOOTMETA from the recovery image: checked on every build.
+pub const CMD_OTA_BOOTMETA_REPAIR: &str = "ota bootmeta repair";
 
 /// Every consequential shell command U11-5 named, with the endpoint its
 /// action maps to.
 pub const AUTHORITY_TABLE: &[AuthorityRow] = &[
     AuthorityRow { cmd: CMD_CONFIG_SET_WATCHDOG, iface: key::CONFIG, need_write: true, always: false },
     AuthorityRow { cmd: CMD_OTA_ROLLBACK, iface: key::OTA, need_write: true, always: false },
+    AuthorityRow { cmd: CMD_OTA_BOOTMETA_REPAIR, iface: key::OTA, need_write: true, always: true },
     AuthorityRow { cmd: CMD_REBOOT, iface: key::POWER, need_write: true, always: true },
     AuthorityRow { cmd: CMD_SHUTDOWN, iface: key::POWER, need_write: true, always: true },
 ];

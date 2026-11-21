@@ -51,6 +51,9 @@ service = ["dep:azos_libsys", "dep:azos_crypto", "dep:azos_topology"]
 # Makefile passes it only then. Without either the build fails
 # (`crates/core/topology/build.rs`).
 dev-key = ["service", "azos_topology/dev-key"]
+# Canary: a request the dispatchers refuse keeps the capabilities it moved
+# (`the_queue_form_is_unsupported_and_gives_its_objects_back` goes red).
+refused-caps-kept-canary = []
 
 [[bin]]
 name = "infsrv"

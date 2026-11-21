@@ -2,37 +2,22 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Cache maintenance for aarch64.
 //!
-//! ARMv8 is mostly hardware-cache-coherent for normal RAM ops
-//! through Inner-Shareable cacheable mappings, but three classes
-//! of code still need explicit cache maintenance:
+//! Normal Inner-Shareable RAM is coherent in hardware. Explicit maintenance
+//! is still required for:
 //!
-//!   1. **DMA buffer hand-off**: a non-coherent master reads RAM, not the
-//!      CPU's caches, so the kernel cleans (`dcache_clean`) what it wrote
-//!      before the device reads it and cleans-and-invalidates
-//!      (`dcache_clean_and_invalidate`) around a transfer the device writes
-//!      (`cache::cmo_clean` / `cache::cmo_flush` behind `DMA_NONCOHERENT`).
+//! 1. DMA to a non-coherent master: [`dcache_clean`] before the device
+//!    reads, [`dcache_clean_and_invalidate`] around a device write
+//!    (`DMA_NONCOHERENT`).
+//! 2. Instruction writes: clean to the point of unification, then
+//!    [`icache_invalidate_all`].
+//! 3. Hand-off to another observer (pstore, secondary stacks): clean to
+//!    the point of coherency.
 //!
-//!   2. **JIT / dynamic code**: after the kernel writes instructions into a
-//!      Normal-WB page it cleans the writes out to the point of unification
-//!      (`dcache_clean`), then `icache_invalidate_all` so the I-cache reloads
-//!      from RAM.
-//!
-//!   3. **Hand-off to another observer** (`kernel/src/pstore.rs`, the
-//!      secondary harts' stacks): clean to the point of coherency before the
-//!      other observer reads.
-//!
-//! Every loop strides by the D-cache line size the CPU reports in
-//! `CTR_EL0.DminLine`, read per call (one `mrs`): a hard-coded 64 bytes
-//! would skip or misalign lines on a core with 32- or 128-byte lines and
-//! corrupt DMA data silently. The architecture defines `DminLine` as the
-//! smallest D-cache line any cache the PE uses has, so the stride never
-//! skips a line.
-//!
-//! Operation reference: Arm ARM §D7 "Memory cache and TLB
-//! maintenance instructions".
+//! Loops stride by `CTR_EL0.DminLine`, the smallest D-cache line this PE
+//! uses. A fixed 64-byte stride skips or misaligns 32- or 128-byte lines.
+//! Arm ARM §D7.
 
-/// The D-cache line size in bytes, from `CTR_EL0.DminLine` (bits 19:16,
-/// log2 of the size in 32-bit words).
+/// D-cache line size from `CTR_EL0.DminLine` (bits 19:16, log2 of words).
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn line_size_bytes() -> usize {
@@ -48,12 +33,10 @@ fn line_size_bytes() -> usize {
     4usize << ((ctr >> 16) & 0xf)
 }
 
-/// `DSB SY` — wait for every preceding maintenance by VA to the point of
-/// coherency, and every memory access, to complete for the full system. A
-/// non-coherent DMA master is not in the inner-shareable domain, so `dsb ish`
-/// does not tell it the clean is done: Linux ends `dcache_clean_poc` /
-/// `dcache_inval_poc` with `dsb sy` for the same reason. Not `nomem`: memory
-/// accesses must not move across it.
+/// `DSB SY`: preceding maintenance-by-VA and memory accesses complete for
+/// the whole system. A non-coherent DMA master is outside the
+/// inner-shareable domain, so `dsb ish` does not order the clean for it.
+/// Not `nomem`: accesses must not move across it.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 fn dsb_sy() {
@@ -63,10 +46,8 @@ fn dsb_sy() {
     }
 }
 
-/// **Clean** the D-cache range `[va, va + len)` to Point of
-/// Coherency (PoC) — writes dirty lines back to RAM but keeps
-/// them in cache. Use before handing a buffer to a non-coherent
-/// DMA-out device.
+/// Clean `[va, va + len)` to the point of coherency: dirty lines reach RAM
+/// and stay cached. Before a non-coherent DMA read.
 ///
 /// # Safety
 /// `[va, va + len)` must be mapped.
@@ -88,10 +69,9 @@ pub unsafe fn dcache_clean(va: usize, len: usize) {
     dsb_sy();
 }
 
-/// **Clean and invalidate** the D-cache range — writes dirty lines back and
-/// drops them, so the next read pulls fresh data from RAM. Use when handing
-/// a buffer off entirely, or before reading memory a non-coherent device
-/// wrote.
+/// Clean and invalidate `[va, va + len)`: dirty lines reach RAM and drop,
+/// so the next read comes from RAM. Before reading what a non-coherent
+/// device wrote, or when handing a buffer off entirely.
 ///
 /// # Safety
 /// `[va, va + len)` must be mapped.
@@ -113,10 +93,8 @@ pub unsafe fn dcache_clean_and_invalidate(va: usize, len: usize) {
     dsb_sy();
 }
 
-/// Invalidate **all** of this PE's I-cache (Inner Shareable —
-/// broadcasts to other PEs). Use after writing instructions to
-/// a page so cores fetch the new code instead of the stale
-/// cached copy.
+/// Invalidate this PE's I-cache and broadcast (`IC IALLUIS`). After
+/// writing instructions, so fetch sees the new code.
 #[cfg(target_arch = "aarch64")]
 pub fn icache_invalidate_all() {
     // SAFETY: cache maintenance and barriers.
@@ -130,8 +108,6 @@ pub fn icache_invalidate_all() {
     }
 }
 
-// ── Host-build stubs ────────────────────────────────────────
-
 #[cfg(not(target_arch = "aarch64"))]
 pub unsafe fn dcache_clean(_va: usize, _len: usize) {}
 #[cfg(not(target_arch = "aarch64"))]
@@ -139,67 +115,34 @@ pub unsafe fn dcache_clean_and_invalidate(_va: usize, _len: usize) {}
 #[cfg(not(target_arch = "aarch64"))]
 pub fn icache_invalidate_all() {}
 
-// ── Bulk zeroing and the ISA-neutral cache-op names ──────────
-//
-// Bulk page zeroing — the aarch64 side of `azos_arch::cache`.
-//
-// RISC-V's `arch/riscv/src/cache.rs` dispatches to `cbo.zero`
-// (Zicboz) behind a DTB-driven, trap-verified probe, with a scalar
-// `core::ptr::write_bytes` fallback whenever the extension is absent or
-// unproven. `crates/core/mm` (`pmm::alloc_page`, which the pager's zero page
-// comes from, `vdso::vdso_init`) calls `azos_arch::cache::zero_memory` expecting
-// that same signature on every ISA — this module gives aarch64 the
-// fallback half of that contract.
-//
-// **What this is not, honestly.** VMSAv8-A's answer to the same problem
-// is `DC ZVA` (Data Cache Zero by Virtual Address), gated by `DCZID_EL0`
-// for whether it is permitted and at what block size. That fast path is
-// not implemented here — this always takes the scalar route. Per the
-// project's rule for an ISA-specific fast path with no arch-api
-// equivalent yet ("route through arch-api if an equivalent exists;
-// otherwise an honest aarch64 side that never fakes success"): a plain
-// `write_bytes` genuinely zeroes the memory, correctly, every time — it is
-// slower than `DC ZVA` would be, never wrong. Wiring up `DC ZVA` (with the
-// same "probe it, don't just trust the ID register" discipline
-// `zicboz_select` uses) is a follow-up, not a correctness gap.
+// Always scalar. `DC ZVA` (`DCZID_EL0`) is the fast path and is not wired;
+// `write_bytes` still zeroes the memory.
 
-/// Zero `len` bytes at `addr`. See the module doc for why this is always
-/// the scalar path on aarch64 today.
+/// Zero `len` bytes at `addr`.
 ///
 /// # Safety
-/// `addr` must be a valid, writable address for `len` bytes, with no
-/// other live reference to that memory — the same contract
-/// `core::ptr::write_bytes` has, since that is exactly what this calls.
+/// `addr` must be valid and writable for `len` bytes, with no other live
+/// reference — the [`core::ptr::write_bytes`] contract.
 #[inline]
 pub unsafe fn zero_memory(addr: usize, len: usize) {
     unsafe { core::ptr::write_bytes(addr as *mut u8, 0, len) };
 }
 
-/// aarch64 side of `azos_arch::cache::zicboz_select`
-/// (`kernel/src/entry/riscv64/boot_hooks.rs` calls it, unconditionally, once at boot).
-///
-/// Zicboz is a RISC-V extension name — there is nothing to select on this
-/// ISA, so this always answers `false` (no fast path taken) rather than
-/// reusing the RISC-V name for a probe that would be meaningless here.
-/// [`zero_memory`] above is always the scalar path regardless of this
-/// return value; see the module doc for why `DC ZVA` (the real aarch64
-/// fast path) isn't wired up yet. Arguments are accepted and ignored so a
-/// caller written against the RISC-V signature (DTB-declared extension +
-/// block size) compiles unchanged on this ISA.
+/// RISC-V Zicboz probe name, so the boot hook compiles here. Nothing to
+/// select on this ISA: always `false`, and [`zero_memory`] stays scalar.
 #[inline]
 pub fn zicboz_select(_dt_zicboz: bool, _dt_block_size: u32) -> bool {
     false
 }
 
-/// ISA-neutral name of RISC-V's Zicbom check: can the CPU write back and
-/// drop a range of its data cache for a DMA master? Always, with
-/// `DC CVAC` / `DC CIVAC`.
+/// Can the CPU write back and drop a data-cache range for a DMA master?
+/// Yes: `DC CVAC` / `DC CIVAC`.
 #[inline]
 pub fn cmo_available() -> bool {
     true
 }
 
-/// Write back every dirty cache line of `[va, va + len)` to the point of
+/// Write back every dirty line of `[va, va + len)` to the point of
 /// coherency; they stay cached (`DC CVAC`).
 ///
 /// # Safety
@@ -209,7 +152,7 @@ pub unsafe fn cmo_clean(va: usize, len: usize) {
     unsafe { dcache_clean(va, len) }
 }
 
-/// Write back and drop every cache line of `[va, va + len)` (`DC CIVAC`).
+/// Write back and drop every line of `[va, va + len)` (`DC CIVAC`).
 ///
 /// # Safety
 /// `[va, va + len)` must be mapped.

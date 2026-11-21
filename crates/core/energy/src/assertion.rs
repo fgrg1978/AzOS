@@ -1,24 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! System power assertions: a task's claim that the machine must not enter
-//! system suspend while it works (macOS `IOPMAssertion`, Android's partial
-//! wake lock, Windows' `PowerSetRequest(PowerRequestSystemRequired)`).
+//! A task's claim that the machine must not enter system suspend: owner, `POWER_ASSERT_REASON_*` (recorded, never interpreted) and a timeout.
 //!
-//! The device wakelock of runtime PM (`azos_devif::power::runtime`, Kconfig
-//! `DEVICE_WAKELOCKS`) keeps one device up; an assertion is the same warrant
-//! for the whole machine: it names its **owner** (the task that took it, as
-//! the kernel saw the call), a **reason** (the holder's
-//! `POWER_ASSERT_REASON_*`, recorded, never interpreted) and a **timeout**.
-//! The ledger is bounded by a quota (live assertions per owner, the longest
-//! timeout it grants) and by its capacity ([`MAX_ASSERTIONS`] in all), so one
-//! task cannot keep the machine awake for ever. An assertion whose owner died
-//! or forgot lapses at its timeout: the ledger drops it and hands it to the
-//! caller ([`Ledger::reap`]), which records it.
-//!
-//! No clock, no lock, no allocation: the kernel passes the time
-//! (milliseconds, any monotonic clock) and keeps the ledger under its own
-//! lock (`azos_sched::energy`); the suspend sequence refuses while
-//! [`Ledger::live`] is not zero (`azos_drv_power::pm::suspend::Reason::Asserted`).
+//! Bounded by a per-owner quota and by [`MAX_ASSERTIONS`]. A forgotten assertion lapses at its timeout ([`Ledger::reap`]). No clock and no lock: the caller passes milliseconds and holds the ledger. Suspend refuses while [`Ledger::live`] is not zero.
 
 /// Assertions the ledger holds at once, every owner together.
 pub const MAX_ASSERTIONS: usize = 16;
@@ -33,8 +17,7 @@ pub struct Quota {
 }
 
 impl Quota {
-    /// `per_owner` is clamped to `1..=MAX_ASSERTIONS`, `max_ttl_ms` to at
-    /// least 1.
+    /// `per_owner` is clamped to `1..=MAX_ASSERTIONS`; `max_ttl_ms` to at least 1.
     pub const fn new(per_owner: u32, max_ttl_ms: u32) -> Quota {
         let n = if per_owner == 0 {
             1
@@ -75,8 +58,7 @@ pub enum AssertError {
     Quota,
     /// The ledger is full (every owner together).
     Full,
-    /// No live assertion of this owner has that id (never granted, released,
-    /// lapsed, or another owner's).
+    /// No live assertion of this owner has that id.
     NoAssertion,
 }
 
@@ -113,8 +95,7 @@ impl Ledger {
         }
     }
 
-    /// Drop every assertion whose timeout has passed at `now_ms`, handing
-    /// each to `lapsed` (oldest slot first) before it is forgotten.
+    /// Drop assertions expired at `now_ms`, handing each to `lapsed` first.
     pub fn reap(&mut self, now_ms: u64, mut lapsed: impl FnMut(&Assertion)) {
         for slot in self.slots.iter_mut() {
             if slot.id != 0 && slot.expiry_ms <= now_ms {
@@ -125,8 +106,7 @@ impl Ledger {
         }
     }
 
-    /// Live assertions at `now_ms` (the lapsed ones not counted: they are
-    /// dropped by the next [`Ledger::reap`]).
+    /// Live at `now_ms`. Expired ones are not counted; [`Ledger::reap`] drops them.
     pub fn live(&self, now_ms: u64) -> u32 {
         self.slots.iter().filter(|a| a.id != 0 && a.expiry_ms > now_ms).count() as u32
     }
@@ -136,9 +116,7 @@ impl Ledger {
         self.slots.iter().filter(|a| a.id != 0 && a.owner == owner && a.expiry_ms > now_ms).count() as u32
     }
 
-    /// Grant `owner` an assertion for `reason` lasting `ttl_ms` from `now_ms`:
-    /// its id. Call [`Ledger::reap`] first, so a lapsed one does not hold a
-    /// slot or count against the quota.
+    /// Grant `owner` an assertion; returns its id. Call [`Ledger::reap`] first, or a lapsed one still holds a slot and counts against the quota.
     pub fn hold(&mut self, owner: u32, reason: u32, ttl_ms: u32, now_ms: u64) -> Result<u32, AssertError> {
         let refused = |l: &mut Ledger, e| {
             l.counters.refused = l.counters.refused.wrapping_add(1);
@@ -168,8 +146,7 @@ impl Ledger {
         Ok(id)
     }
 
-    /// `owner` gives assertion `id` back. Only its owner may: an id is not a
-    /// capability another task can spend.
+    /// `owner` releases `id`. Another task's id is not a capability it can spend.
     pub fn release(&mut self, owner: u32, id: u32) -> Result<Assertion, AssertError> {
         let Some(slot) = self.slots.iter_mut().find(|a| a.id != 0 && a.id == id && a.owner == owner) else {
             return Err(AssertError::NoAssertion);

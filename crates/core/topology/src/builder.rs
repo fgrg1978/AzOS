@@ -576,13 +576,11 @@ const RESOURCE_DISK_PART0: &[u8] = b"block.part.0";
 // truncate need a `Cap<File>` WRITE tree covering the path). QEMU only, for
 // `userspace/tests/captest`: `/fat`, the FAT32 volume, and `/tmp`, the tmpfs
 // directory its positive mkdir/rmdir use. A board topology grants no tree:
-// nothing in ring 3 there changes the tree, and a grant is authority. (Every
-// row does hold the read-only root directory, `ROOT_RO`: it names, it changes
-// nothing.)
+// nothing in ring 3 there changes the tree, and a grant is authority. (This
+// row holds the read-only root directory, `ROOT_RO`, for the programs it
+// hosts: it names, it changes nothing.)
 #[cfg(feature = "cap-refusal-canary")]
 const RESOURCE_TREE_FAT: &[u8] = b"/fat";
-#[cfg(feature = "cap-refusal-canary")]
-const RESOURCE_TREE_TMP: &[u8] = b"/tmp";
 
 #[cfg(all(feature = "cap-refusal-canary", topo_arch_riscv64))]
 const RESOURCE_IRQ_RTC: &[u8] = b"irq.11";
@@ -950,12 +948,11 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
                 perms: CapPerms::RW,
                 target: MaybeStr::from_bytes(RESOURCE_TREE_FAT), transfer: false, ops: 0,
         },
+            // `/tmp` itself, shared: this row is started by the kernel's
+            // loader from volumes that carry no component manager, so no
+            // private directory would be made for it.
             #[cfg(feature = "cap-refusal-canary")]
-            CapSpec {
-                kind: CapKind::Node,
-                perms: CapPerms::RW,
-                target: MaybeStr::from_bytes(RESOURCE_TREE_TMP), transfer: false, ops: 0,
-        },
+            TMP_RW,
             #[cfg(all(feature = "cap-refusal-canary", topo_bare))]
             CapSpec {
                 kind: CapKind::Device,
@@ -1524,8 +1521,8 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
                     perms: CapPerms::WRITE,
                     target: MaybeStr::from_bytes(RESOURCE_MEMCTL), transfer: false, ops: 0,
                 },
-                // Reads the model file it is told to load.
-                ROOT_RO,
+                // Reads the policy and the bundles on the volume.
+                FAT_RO,
             ],
         )
         .expect("default_minimal_topology: MLSRV.ELF push failed");
@@ -2121,11 +2118,12 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     }
     // Gate only (`linux-threads-test`): `LXTHR.ELF`
     // (`make lxthreads`), a static musl program using pthreads, a Linux row
-    // holding only `/tmp`. Its frame budget covers four thread stacks
+    // holding only its scratch, and the root its POSIX paths are resolved
+    // beneath. Its frame budget covers four thread stacks
     // (musl maps about 140 KiB each) beside its own image and heap.
     #[cfg(feature = "linux-threads-test")]
     if LXTHR_ROW {
-        topo.push_task(MaybeStr::from_bytes(TASK_LXTHR_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, &[TMP_RW, ROOT_RO])
+        topo.push_task(MaybeStr::from_bytes(TASK_LXTHR_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, &[LXTHR_SCRATCH, ROOT_RO])
             .expect("default_minimal_topology: LXTHR.ELF push failed");
         topo.set_last_task_mem_pages(LXTHR_MEM_PAGES + LINUX_RUNTIME_PAGES);
         topo.set_last_task_instances(LXTHR_INSTANCES);
@@ -2427,11 +2425,17 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // right to start each image the topology starts: `SYS_SPAWN_EX` checks a
     // `Cap<Launch>` on the image whoever the caller is, so the row grants
     // `EXEC` on every other `start = true` row, one by one. The child holds
-    // what its own row grants, never the manager's.
+    // what its own row grants, never the manager's. Without Kconfig
+    // `SHARED_TMP` it also holds `/tmp` read-write, where it makes each row's
+    // private scratch ([`scratch_of`]) and empties it.
     if COMPMGR_ROW {
-        let mut caps = [CapSpec::empty(); MANAGER_CAPS_MAX];
+        let mut caps = [CapSpec::empty(); MANAGER_CAPS_MAX + 1];
         caps[0] = INSPECT_COMPONENTS_CAP;
         let mut n = 1;
+        if PRIVATE_SCRATCH {
+            caps[n] = TMP_RW;
+            n += 1;
+        }
         // Rows past the manager's table are not started either (it records
         // and skips them), so they get no grant.
         for r in topo.tasks().iter().filter(|r| manager_starts(r)).take(MANAGER_CAPS_MAX - 1) {
@@ -2587,17 +2591,17 @@ const BUSYBOX_INSTANCES: u16 = 4;
 /// `LXHELLO.ELF`'s, so the exec between the two rows changes it and the gate
 /// reads the exec'd image's priority (`apply_exec_row`).
 const BUSYBOX_PRIORITY: u8 = if cfg!(feature = "linux-exec-row-test") { TOOL_PRIORITY - 2 } else { TOOL_PRIORITY };
-/// `BUSYBOX.ELF`'s authority: `/tmp` read-write, and the read-only root
-/// directory ([`ROOT_RO`]: it reads where it always could, and writes only
-/// under `/tmp`). Gate only
+/// `BUSYBOX.ELF`'s authority: its scratch read-write, and the read-only root
+/// directory ([`ROOT_RO`]: a POSIX shell resolves every absolute path its
+/// commands name; it writes only in its scratch). Gate only
 /// (`linux-exec-row-test`): also `/fat` read-write and the grant to
 /// `execve` `LXHELLO.ELF`, whose own row holds only `/tmp`: the exec'd image
 /// must lose the write on `/fat` (it runs with its target row's authority).
 #[cfg(not(feature = "linux-exec-row-test"))]
-const BUSYBOX_CAPS: &[CapSpec] = &[TMP_RW, ROOT_RO];
+const BUSYBOX_CAPS: &[CapSpec] = &[BUSYBOX_SCRATCH, ROOT_RO];
 #[cfg(feature = "linux-exec-row-test")]
 const BUSYBOX_CAPS: &[CapSpec] = &[
-    TMP_RW,
+    BUSYBOX_SCRATCH,
     ROOT_RO,
     CapSpec { kind: CapKind::Node, perms: CapPerms::RW, target: MaybeStr::from_bytes(b"/fat"), transfer: false, ops: 0 },
     LXHELLO_LAUNCH,
@@ -2684,8 +2688,8 @@ const LXSRV_MEM_PAGES: u32 = 160;
 /// which keys and randomizes the hardened allocator it links (`azos_ualloc`,
 /// Kconfig `USER_ALLOC_*`). Like every interface grant the kernel withholds it
 /// from an image whose seccomp row does not list the interface (the row does).
-/// And the read-only root directory ([`ROOT_RO`]): the kernel modules it loads
-/// are files it opens by path.
+/// And `/fat` read-only ([`FAT_RO`]), its own directory: the kernel modules it
+/// loads are files there.
 #[cfg(feature = "lx-server")]
 const LXSRV_CAPS: &[CapSpec] = &[
     CapSpec {
@@ -2693,7 +2697,7 @@ const LXSRV_CAPS: &[CapSpec] = &[
         perms: CapPerms::READ,
         target: MaybeStr::from_bytes(RESOURCE_ENTROPY), transfer: false, ops: 0,
     },
-    ROOT_RO,
+    FAT_RO,
 ];
 
 /// The driver class the skeleton server answers to: the class of the test leaves
@@ -2788,17 +2792,18 @@ const VMMD_CTL: CapSpec = CapSpec {
     target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_VMCTL), transfer: false, ops: 0,
 };
 /// Where the guest's disk image lives: the one tree it may change.
+pub const VMMD_TREE: &[u8] = b"/fat/VM";
 const VMMD_DISK_TREE: CapSpec = CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(b"/fat/VM"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(VMMD_TREE), transfer: false, ops: 0,
 };
 /// `VMMD.ELF`'s authority: its VM and its vCPUs, the endpoint it serves
-/// `VmCtl` on, the disk image's tree, and the read-only root directory
-/// ([`ROOT_RO`]) it names the image through. No motor, pin or network
+/// `VmCtl` on, and the guest's tree, its own directory, where the disk image,
+/// the guest kernels and the command line are. No motor, pin or network
 /// authority: a guest's reach is exactly this.
-const VMMD_CAPS: [CapSpec<'static>; VMMD_VCPU_GRANTS + 4] = {
-    let mut caps = [ROOT_RO; VMMD_VCPU_GRANTS + 4];
+const VMMD_CAPS: [CapSpec<'static>; VMMD_VCPU_GRANTS + 3] = {
+    let mut caps = [VMMD_VM; VMMD_VCPU_GRANTS + 3];
     caps[0] = VMMD_VM;
     let mut k = 0;
     while k < VMMD_VCPU_GRANTS {
@@ -2832,36 +2837,85 @@ const LXHELLO_MEM_PAGES: u32 = 48;
 /// grandchild that forks another) beside the parent.
 #[cfg(feature = "linux-abi-test")]
 const LINUX_FORK_INSTANCES_TEST: u16 = 4;
-/// `/tmp` read-write (round 48: its fork test writes one inherited file
-/// from parent and child); nothing under `/fat`.
+/// Its scratch read-write (its fork test writes one inherited file from
+/// parent and child), the root its POSIX paths are resolved beneath; nothing
+/// under `/fat`.
 #[cfg(all(feature = "linux-abi-test", not(feature = "linux-abi-caps-canary")))]
-const LXHELLO_CAPS: &[CapSpec] = &[TMP_RW, ROOT_RO, LXHELLO_LAUNCH];
+const LXHELLO_CAPS: &[CapSpec] = &[LXHELLO_SCRATCH, ROOT_RO, LXHELLO_LAUNCH];
 #[cfg(all(feature = "linux-abi-test", feature = "linux-abi-caps-canary"))]
-const LXHELLO_CAPS: &[CapSpec] = &[TMP_RW, ROOT_RO, LXHELLO_LAUNCH, CapSpec {
+const LXHELLO_CAPS: &[CapSpec] = &[LXHELLO_SCRATCH, ROOT_RO, LXHELLO_LAUNCH, CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::RW,
     target: MaybeStr::from_bytes(b"/fat"), transfer: false, ops: 0,
 }];
 /// The tree on `/`, read-only: the task's root `Cap<Dir>`
 /// (`azos_abi::invoke::ROOT_DIR_RESOURCE`). Every open of a ring-3 task is made
-/// beneath a directory it holds, and a POSIX layer or a service that names its
-/// files by absolute path resolves them against this one. It NAMES, it does
-/// not write: an open or a call that changes the tree needs a write tree
-/// (`FAT_RW`, `TMP_RW`, ...) covering the file, so a row holding only this one
-/// reads (as every row could before the directory capability) and changes
-/// nothing. Storage L12-B moves each service onto the narrower directory it
-/// needs and drops this grant from the rows that no longer name a path.
+/// beneath a directory it holds. It NAMES, it does not write: an open or a
+/// call that changes the tree needs a write tree (`FAT_RW`, a scratch, ...)
+/// covering the file. Only a row that opens the paths a user types or a POSIX
+/// program names holds it, and its row says so; every other row holds the one
+/// directory it reads (its own, `libsys::fs::own_dir`) and nothing above it.
+/// It does not reach another row's scratch beneath [`SCRATCH_ROOT`]: the
+/// kernel opens a path there only for a task holding a tree that covers it
+/// at or beneath [`SCRATCH_ROOT`] (`azos_caps::file_cap::scratch_guarded`).
 const ROOT_RO: CapSpec = CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::READ,
     target: MaybeStr::from_bytes(b"/"), transfer: false, ops: 0,
 };
-/// The `/tmp` tree, read-write.
+/// The `/tmp` tree, read-write: with Kconfig `SHARED_TMP` the scratch the rows
+/// that need one share; without it the component manager's alone, which makes
+/// each row's private directory beneath it ([`scratch`]).
 const TMP_RW: CapSpec = CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(b"/tmp"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(SCRATCH_ROOT), transfer: false, ops: 0,
 };
+/// The tmpfs the scratch directories are in.
+pub const SCRATCH_ROOT: &[u8] = b"/tmp";
+/// Does each row that needs scratch get a directory of its own beneath
+/// [`SCRATCH_ROOT`], granted to it alone (Kconfig `SHARED_TMP` off)? Canary
+/// `shared-scratch-canary`: every such row shares `/tmp`.
+pub const PRIVATE_SCRATCH: bool = !azos_limits::SHARED_TMP && !cfg!(feature = "shared-scratch-canary");
+/// A row's scratch, read-write: `own`, its directory beneath [`SCRATCH_ROOT`]
+/// that no other row is granted and the component manager makes empty
+/// (`scratch_of`), or `/tmp` itself where it is shared.
+const fn scratch(own: &'static [u8]) -> CapSpec<'static> {
+    CapSpec {
+        kind: CapKind::Node,
+        perms: CapPerms::RW,
+        target: MaybeStr::from_bytes(if PRIVATE_SCRATCH { own } else { SCRATCH_ROOT }),
+        transfer: false,
+        ops: 0,
+    }
+}
+/// The scratch of `SH.ELF`, `COREUTIL.ELF`, `KIBI.ELF` and the Linux rows.
+const SH_SCRATCH: CapSpec = scratch(b"/tmp/SH");
+const COREUTIL_SCRATCH: CapSpec = scratch(b"/tmp/COREUTIL");
+const KIBI_SCRATCH: CapSpec = scratch(b"/tmp/KIBI");
+#[cfg(feature = "linux-abi-test")]
+const LXHELLO_SCRATCH: CapSpec = scratch(b"/tmp/LXHELLO");
+const BUSYBOX_SCRATCH: CapSpec = scratch(b"/tmp/BUSYBOX");
+#[cfg(feature = "linux-threads-test")]
+const LXTHR_SCRATCH: CapSpec = scratch(b"/tmp/LXTHR");
+
+/// The private scratch directory of `row`: the target of its read-write tree
+/// strictly beneath [`SCRATCH_ROOT`], which the component manager makes
+/// empty at boot and before each start of the row (`inspect.components`,
+/// `scratch/`). `None` for a row with no scratch, or with `/tmp` shared.
+pub fn scratch_of<'a>(topo: &crate::types::Topology<'a>, row: &crate::types::TaskSpec<'a>) -> Option<&'a [u8]> {
+    topo.caps_of(row)
+        .iter()
+        .map(|c| (c, c.target.as_str().as_bytes()))
+        .find(|(c, t)| {
+            c.kind == CapKind::Node
+                && c.perms.contains(CapPerms::WRITE)
+                && t.len() > SCRATCH_ROOT.len() + 1
+                && t.starts_with(SCRATCH_ROOT)
+                && t[SCRATCH_ROOT.len()] == b'/'
+        })
+        .map(|(_, t)| t)
+}
 
 /// `SH.ELF`'s authority outside `CONSOLE_LOCKDOWN`: [`SH_CAPS`], plus the
 /// right to start `BUSYBOX.ELF` when the topology carries its row
@@ -3036,8 +3090,8 @@ const TRACECTL_MEM_PAGES: u32 = 64;
 /// race the first on every tail.
 const TRACECTL_INSTANCES: u16 = 2;
 /// `TRACECTL.ELF`'s authority: `Cap<Trace>` read-write, and `/fat`
-/// read-write for a trace file (opened beneath the read-only root
-/// directory, [`ROOT_RO`]; the `/fat` tree is the write authority). Under `trace-cap-canary` the tracer grant is
+/// read-write, its own directory, for a trace file and the images it reads
+/// symbols from. Under `trace-cap-canary` the tracer grant is
 /// withheld: every control call is refused by the capability and recorded
 /// (gate row `trace: refused without Cap<Trace>`).
 #[cfg(not(feature = "trace-cap-canary"))]
@@ -3048,16 +3102,27 @@ const TRACECTL_CAPS: &[CapSpec] = &[
         target: MaybeStr::from_bytes(b"trace"), transfer: false, ops: 0,
     },
     FAT_RW,
-    ROOT_RO,
 ];
 #[cfg(feature = "trace-cap-canary")]
-const TRACECTL_CAPS: &[CapSpec] = &[FAT_RW, ROOT_RO];
+const TRACECTL_CAPS: &[CapSpec] = &[FAT_RW];
 /// The `/fat` tree, read-write.
 const FAT_RW: CapSpec = CapSpec {
     kind: CapKind::Node,
     perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(b"/fat"), transfer: false, ops: 0,
+    target: MaybeStr::from_bytes(FAT_TREE), transfer: false, ops: 0,
 };
+/// The `/fat` tree, read-only: the own directory of a service that reads
+/// files at the volume's root and changes none. Canary
+/// `narrowed-root-canary`: the root directory instead.
+const FAT_RO: CapSpec = CapSpec {
+    kind: CapKind::Node,
+    perms: CapPerms::READ,
+    target: MaybeStr::from_bytes(if cfg!(feature = "narrowed-root-canary") { b"/" } else { FAT_TREE }),
+    transfer: false,
+    ops: 0,
+};
+/// The boot volume's tree.
+pub const FAT_TREE: &[u8] = b"/fat";
 
 // The ring-3 priorities (lower = more urgent; the fair class weighs a task by
 // its number, `azos_sched::eevdf_core::weight_of_prio`). Every server strictly
@@ -3183,19 +3248,20 @@ pub const TASK_COREUTIL_IMAGE: &[u8] = b"COREUTIL.ELF";
 const COREUTIL_MEM_PAGES: u32 = 48;
 /// Live `COREUTIL.ELF` instances: Kconfig `COREUTIL_INSTANCES`.
 const COREUTIL_INSTANCES: u16 = azos_limits::COREUTIL_INSTANCES as u16;
-/// `COREUTIL.ELF`'s authority outside `CONSOLE_LOCKDOWN`: the shell's write
-/// trees (`/fat`, `/tmp`; not the USB stick, which only the shell writes) and
-/// the read-only root directory they are opened beneath. No endpoint, no
+/// `COREUTIL.ELF`'s authority outside `CONSOLE_LOCKDOWN`: `/fat` and its own
+/// scratch read-write (not the USB stick, which only the shell writes) and
+/// the read-only root directory they are opened beneath: the tools open the
+/// paths the user types, anywhere (the shell's `jail` narrows a run). No endpoint, no
 /// region, no task view. The canaries put one thing too many in the row
 /// (`coreutil-grant-canary`) or take the trees out (`coreutil-write-canary`).
 #[cfg(not(any(feature = "coreutil-write-canary", feature = "coreutil-grant-canary")))]
-const COREUTIL_CAPS: &[CapSpec] = &[FAT_RW, TMP_RW, ROOT_RO];
+const COREUTIL_CAPS: &[CapSpec] = &[FAT_RW, COREUTIL_SCRATCH, ROOT_RO];
 #[cfg(feature = "coreutil-write-canary")]
 const COREUTIL_CAPS: &[CapSpec] = &[ROOT_RO];
 #[cfg(feature = "coreutil-grant-canary")]
-const COREUTIL_CAPS: &[CapSpec] = &[FAT_RW, TMP_RW, TOOLBOX_NET_CAP, ROOT_RO];
-/// Under `CONSOLE_LOCKDOWN` only `/tmp`, as the shell.
-const COREUTIL_CAPS_LOCKDOWN: &[CapSpec] = &[TMP_RW, ROOT_RO];
+const COREUTIL_CAPS: &[CapSpec] = &[FAT_RW, COREUTIL_SCRATCH, TOOLBOX_NET_CAP, ROOT_RO];
+/// Under `CONSOLE_LOCKDOWN` only its scratch, as the shell.
+const COREUTIL_CAPS_LOCKDOWN: &[CapSpec] = &[COREUTIL_SCRATCH, ROOT_RO];
 
 /// What the shell holds outside `CONSOLE_LOCKDOWN`, before the launch grants
 /// of the optional rows ([`SH_CAPS_UNLOCKED`]): [`SH_CAPS_BASE`], and with
@@ -3299,9 +3365,9 @@ const SH_LAUNCHES_KEPT: usize = {
     n
 };
 /// The shell's trees after its launches. The root directory ([`ROOT_RO`]) is
-/// what it opens its paths beneath: a redirection or `mkdir` changes only
-/// where `/fat` or `/tmp` covers it.
-const SH_TREES: &[CapSpec] = &[FAT_RW, TMP_RW, TASK_VIEW_CAP, ROOT_RO];
+/// what it opens its paths beneath: it resolves every path the user types.
+/// A redirection or `mkdir` changes only where `/fat` or its scratch covers it.
+const SH_TREES: &[CapSpec] = &[FAT_RW, SH_SCRATCH, TASK_VIEW_CAP, ROOT_RO];
 const SH_CAPS_BASE_KEPT: [CapSpec<'static>; SH_LAUNCHES_KEPT + SH_TREES.len()] = {
     let mut out = [ROOT_RO; SH_LAUNCHES_KEPT + SH_TREES.len()];
     let (mut i, mut n) = (0, 0);
@@ -3708,9 +3774,10 @@ const SSHD_MEM_PAGES: u32 = 192;
 /// neither the raw board seed nor the node key reaches the one task that faces
 /// the network), the `/fat` tree read-write ([`FAT_RW`]),
 /// the right to start the tool image a command runs as (`TOOLBOX.ELF`; with
-/// Kconfig `SSHD_COREUTIL_EXEC` also `COREUTIL.ELF`, see [`sshd_caps`]), the
-/// read-only root directory ([`ROOT_RO`]) and the kernel's view of the signed
-/// topology's logins ([`INSPECT_LOGINS_CAP`]).
+/// Kconfig `SSHD_COREUTIL_EXEC` also `COREUTIL.ELF`, see [`sshd_caps`]) and
+/// the kernel's view of the signed topology's logins ([`INSPECT_LOGINS_CAP`]).
+/// `/fat` is its own directory: its log and the images it checks before a
+/// start are files there.
 ///
 /// **A login does not start `COREUTIL.ELF`**, because that image's row is the
 /// shell's write authority (`FAT_RW`, reaching every directory of the volume
@@ -3735,7 +3802,6 @@ const SSHD_CAPS: &[CapSpec] = &[
     KEYS_SIGNER,
     FAT_RW,
     CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_TOOLBOX_IMAGE), transfer: false, ops: 0 },
-    ROOT_RO,
     INSPECT_LOGINS_CAP,
 ];
 /// [`SSHD_CAPS`] with the right to start `COREUTIL.ELF` (Kconfig `SSHD_COREUTIL_EXEC`).
@@ -3745,7 +3811,6 @@ const SSHD_CAPS_COREUTIL: &[CapSpec] = &[
     FAT_RW,
     CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_TOOLBOX_IMAGE), transfer: false, ops: 0 },
     CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_COREUTIL_IMAGE), transfer: false, ops: 0 },
-    ROOT_RO,
     INSPECT_LOGINS_CAP,
 ];
 
@@ -3994,12 +4059,11 @@ const LOGD_KLOG_ACK: CapSpec = CapSpec {
     target: MaybeStr::from_bytes(b"klog.ack"), transfer: false, ops: 0,
 };
 /// `LOGD.ELF`'s authority: the ring, its page with the security log, and the
-/// `/fat` tree its files are written in (opened beneath the read-only root
-/// directory, [`ROOT_RO`]).
+/// `/fat` tree its files are written in, its own directory.
 const LOGD_CAPS: &[CapSpec] = if azos_limits::SEC_LOG {
-    &[LOGD_KLOG_RING, LOGD_KLOG_ACK, FAT_RW, ROOT_RO]
+    &[LOGD_KLOG_RING, LOGD_KLOG_ACK, FAT_RW]
 } else {
-    &[LOGD_KLOG_RING, FAT_RW, ROOT_RO]
+    &[LOGD_KLOG_RING, FAT_RW]
 };
 
 /// The reference auditor (`userspace/services/audref`).
@@ -4013,8 +4077,8 @@ const AUDREF_MEM_PAGES: u32 = 64;
 /// The tree its files are written in: the one it may change.
 pub const AUDREF_TREE: &[u8] = b"/fat/AUDIT";
 /// `AUDREF.ELF`'s authority, what a certified vendor's auditor row asks for
-/// too: the sealed log's ring alone, read-only, its tree, and the read-only
-/// root its tree is opened beneath ([`ROOT_RO`]).
+/// too: the sealed log's ring alone, read-only, and its tree, its own
+/// directory.
 pub const AUDREF_CAPS: &[CapSpec] = &[
     CapSpec {
         kind: CapKind::MemObj,
@@ -4022,7 +4086,6 @@ pub const AUDREF_CAPS: &[CapSpec] = &[
         target: MaybeStr::from_bytes(b"klog.sec"), transfer: false, ops: 0,
     },
     CapSpec { kind: CapKind::Node, perms: CapPerms::RW, target: MaybeStr::from_bytes(AUDREF_TREE), transfer: false, ops: 0 },
-    ROOT_RO,
 ];
 
 /// The decision query tool's image (`userspace/services/why`).
@@ -4039,17 +4102,18 @@ const WHY_MEM_PAGES: u32 = 64;
 /// the interface, so the grant is not withheld). The local endpoint is listed
 /// first: the pool numbers endpoints in the order the topology first names
 /// them, and the tool takes the second as the remote one. `why crash` reads the
-/// crash dumps (`CRASHn.DMP`) the kernel leaves in the Domains' write trees,
-/// beneath the read-only root directory ([`ROOT_RO`], found by its constant
-/// resource, `sys::root_dir`); it writes nothing, so it holds no write tree.
+/// crash dumps (`CRASHn.DMP`) the kernel leaves in the Domains' write trees on
+/// the volume, beneath `/fat` read-only ([`FAT_RO`], its own directory); it
+/// writes nothing, so it holds no write tree. A dump in a row's private
+/// scratch is not its to read.
 /// `why woke` reads the wake log of the public introspection region
 /// ([`INSPECT_PUBLIC_CAP`], Kconfig INSPECT, and not under the console
 /// lockdown): metrics, no task names (the admin region and the task view are
 /// not its).
 const WHY_CAPS: &[CapSpec] = if azos_limits::INSPECT && !azos_limits::CONSOLE_LOCKDOWN {
-    &[DECISIONS_CALL, RPC_DECISIONS_CALL, WHY_ENTROPY, ROOT_RO, INSPECT_PUBLIC_CAP]
+    &[DECISIONS_CALL, RPC_DECISIONS_CALL, WHY_ENTROPY, FAT_RO, INSPECT_PUBLIC_CAP]
 } else {
-    &[DECISIONS_CALL, RPC_DECISIONS_CALL, WHY_ENTROPY, ROOT_RO]
+    &[DECISIONS_CALL, RPC_DECISIONS_CALL, WHY_ENTROPY, FAT_RO]
 };
 const WHY_ENTROPY: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
@@ -4077,11 +4141,12 @@ pub const TASK_KIBI_IMAGE: &[u8] = b"KIBI.ELF";
 /// the stack, the hardened allocator's blocks and the rows of the file it
 /// edits.
 const KIBI_MEM_PAGES: u32 = 512;
-/// What the editor holds: the shell's write trees (only `/tmp` under
-/// `CONSOLE_LOCKDOWN`, as `COREUTIL.ELF`), the root directory they are opened
-/// beneath, and the `entropy` interface `std`'s allocator is keyed from.
+/// What the editor holds: `/fat` and its scratch read-write (only the scratch
+/// under `CONSOLE_LOCKDOWN`, as `COREUTIL.ELF`), the root directory they are
+/// opened beneath (it edits the file the user names), and the `entropy`
+/// interface `std`'s allocator is keyed from.
 pub const KIBI_CAPS: &[CapSpec] =
-    if azos_limits::CONSOLE_LOCKDOWN { &[TMP_RW, ROOT_RO, WHY_ENTROPY] } else { &[FAT_RW, TMP_RW, ROOT_RO, WHY_ENTROPY] };
+    if azos_limits::CONSOLE_LOCKDOWN { &[KIBI_SCRATCH, ROOT_RO, WHY_ENTROPY] } else { &[FAT_RW, KIBI_SCRATCH, ROOT_RO, WHY_ENTROPY] };
 /// What the editor may be handed at spawn: the terminal its shell lends the job
 /// (`endpoint.term`, badged with the job), never a grant of its own.
 pub const KIBI_RECEIVES: &[MaybeStr<'static>] = &[MaybeStr::from_bytes(b"term")];
@@ -4170,12 +4235,12 @@ const PKG_POWER_ASSERT: CapSpec =
     CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE, target: MaybeStr::from_bytes(b"powerassert"), transfer: false, ops: 0 };
 /// `PKGD.ELF`'s authority: the right to serve `endpoint.packages`, the
 /// staging tree, to read the boot slots, to draw entropy and to keep the
-/// machine awake while it works. It opens the
-/// packages by path beneath the read-only root directory ([`ROOT_RO`]); the
-/// staging tree is its write authority. The network it dials for `fetch` is its
+/// machine awake while it works. Its own directory is `/fat` read-only
+/// ([`FAT_RO`]): the signed topology it judges a package against is at the
+/// volume's root, and the staging tree beneath it is its write authority. The network it dials for `fetch` is its
 /// seccomp profile's (the socket ops), as for the relay of the QUIC link.
 const PKGD_CAPS: &[CapSpec] =
-    &[PACKAGES_SERVE, PKG_STAGE_TREE, PKG_OTA_STATUS, PKG_ENTROPY, ROOT_RO, PKG_POWER_ASSERT, INSPECT_DEVICE_CAP];
+    &[PACKAGES_SERVE, PKG_STAGE_TREE, PKG_OTA_STATUS, PKG_ENTROPY, FAT_RO, PKG_POWER_ASSERT, INSPECT_DEVICE_CAP];
 
 /// The package tool's image (`userspace/services/pkg`).
 pub const TASK_PKG_IMAGE: &[u8] = b"PKG.ELF";
@@ -4452,7 +4517,7 @@ const TOOLBOX_CAPS_LOCKDOWN: &[CapSpec] = &[ROOT_RO];
 
 /// Under `CONSOLE_LOCKDOWN`: the volume is not the shell's to change, and it
 /// may not start a privileged tool (no launch grant on `POWER.ELF`). It still
-/// reads (the root directory, read-only) and writes `/tmp`.
+/// reads (the root directory, read-only) and writes its scratch.
 const SH_CAPS_LOCKDOWN: &[CapSpec] = &[
     CapSpec {
         kind: CapKind::Node,
@@ -4464,7 +4529,7 @@ const SH_CAPS_LOCKDOWN: &[CapSpec] = &[
         perms: CapPerms::EXEC,
         target: MaybeStr::from_bytes(TASK_COREUTIL_IMAGE), transfer: false, ops: 0,
     },
-    TMP_RW,
+    SH_SCRATCH,
     ROOT_RO,
 ];
 

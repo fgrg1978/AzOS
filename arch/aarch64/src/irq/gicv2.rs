@@ -1,42 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! GICv2 — the memory-mapped Generic Interrupt Controller (GIC-400, the
-//! Cortex-A15 GIC): a distributor (GICD) and, per CPU, a CPU interface (GICC)
-//! reached through MMIO at one address that each CPU sees banked.
+//! GICv2 (GIC-400): a distributor and a per-CPU banked CPU interface.
+//! [`select`] runs for `arm,gic-400` or `arm,cortex-a15-gic`; `irq::gic`
+//! then comes here.
 //!
-//! The boot selects it ([`select`]) when the device tree names an
-//! `arm,gic-400` or `arm,cortex-a15-gic` node; `azos_irq::gic` makes
-//! the choice and passes the node's two `reg` windows. With nothing selected
-//! every `irq::gic` function takes its GICv3 branch, as before. When this is
-//! selected those functions come here instead, so the callers (the IRQ
-//! handler, the IPI sender, the ring-3 line binding) do not know which
-//! controller they use.
-//!
-//! What differs from GICv3 ([`super::gic`]):
-//!
-//! - No system-register CPU interface and no redistributor. A CPU's SGI/PPI
-//!   state sits in `GICD_*0` registers that read and write the calling CPU's
-//!   own copy; its priority mask and acknowledge are the GICC frame.
-//! - Routing is a CPU-interface bit mask per SPI (`GICD_ITARGETSR`, one byte
-//!   per INTID), not an affinity (`GICD_IROUTER`). The mask of a CPU is not
-//!   its MPIDR: each CPU reads it from its own banked `GICD_ITARGETSR0`
-//!   ([`init_cpu_interface`]) and the table [`IF_TABLE`] maps the affinity the
-//!   rest of the kernel names a CPU by to that mask. Eight interfaces at most.
-//! - An SGI goes out by a write to `GICD_SGIR` (target mask + INTID), and
-//!   `GICC_IAR` says which CPU sent it: the end of the interrupt must carry
-//!   that CPU back, so [`iar`] keeps it for [`eoir`].
-//! - Priorities are the upper bits only and the distributor has no
-//!   affinity routing, no LPIs, no ITS: ring 3 gets no MSI here.
-//!
-//! The pure halves (register encodings, the interface table) compile
-//! everywhere so the host tests run them as written; only the MMIO and the
-//! `dsb` are `aarch64`-gated.
+//! Unlike GICv3 there is no system-register CPU interface and no
+//! redistributor: SGI/PPI state is the calling CPU's banked `GICD_*0`, and
+//! the priority mask and acknowledge are the GICC frame. An SPI routes by
+//! a CPU-interface byte in `GICD_ITARGETSR`, not an affinity. That mask is
+//! not the MPIDR: each CPU reads its banked `GICD_ITARGETSR0` and
+//! [`IF_TABLE`] maps affinity to it. Eight interfaces at most. An SGI is a
+//! `GICD_SGIR` write; `GICC_IAR` names the sender, and [`eoir`] must write
+//! that CPU back. No affinity routing, no LPIs, no ITS. GIC Architecture
+//! Specification v2.0 §4–§5.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-// ──────────────────────────────────────────────────────────────────────────
 // Register offsets (GIC Architecture Specification v2.0, §4 and §5)
-// ──────────────────────────────────────────────────────────────────────────
 
 const GICD_CTLR: usize = 0x000;
 const GICD_TYPER: usize = 0x004;
@@ -69,9 +49,7 @@ const DEFAULT_PRIORITY_WORD: u32 = 0xA0A0_A0A0;
 /// The most CPU interfaces a GICv2 has: the width of a target mask.
 pub const MAX_INTERFACES: usize = 8;
 
-// ──────────────────────────────────────────────────────────────────────────
 // Pure encode/decode — no `target_arch` gate (see gic.rs for why).
-// ──────────────────────────────────────────────────────────────────────────
 
 /// `GICD_SGIR` for SGI `intid` (0..=15, masked if wider) sent to the CPU
 /// interfaces in `target_mask`: `TargetListFilter` 0 (the list), the mask at
@@ -125,9 +103,7 @@ pub const fn own_interface_mask(itargetsr0: u32) -> u8 {
     0
 }
 
-// ──────────────────────────────────────────────────────────────────────────
 // Selection and the CPU-interface table
-// ──────────────────────────────────────────────────────────────────────────
 
 /// A GICv2 is the controller of this boot ([`select`]).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -208,9 +184,7 @@ pub fn interface_mask(key: u32) -> Option<u8> {
     slot_of(key).map(|i| if_entry_mask(IF_TABLE[i].load(Ordering::Acquire)))
 }
 
-// ──────────────────────────────────────────────────────────────────────────
 // MMIO
-// ──────────────────────────────────────────────────────────────────────────
 
 #[cfg(target_arch = "aarch64")]
 #[inline]

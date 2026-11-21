@@ -19,17 +19,11 @@
 //! nothing, but [`GCS_INDEX`]. `TCR_EL1.HD` is never set, so DBM has no effect
 //! where PIE is off and the same words are right under both schemes.
 //!
-//! **Premises** the encodings do not settle (the Arm ARM was not reachable;
-//! Linux's headers give the field positions and nibble values only): PAN
-//! applies to a page EL0 can read or write under `PIRE0_EL1`, as it does to
-//! AP\[1\] under the direct bits (the kernel and user indices give EL0 the same
-//! access either way, so the outcome is the same if PAN also counts EL0
-//! execute; Linux's `PIE_E0` grants EL0 read on its user pages and its uaccess
-//! still relies on PAN; a ktest checks it on the S1PIE row). This one carries
-//! security weight: were it wrong, EL1 would reach user pages freely with PIE
-//! on. Hierarchical permissions play no part: no table descriptor here carries
-//! APTable/XNTable (`make_table`, a host row holds it). Whether bit 7 removes write under PIE does not
-//! matter: no word the code builds has bit 7 set on a writable index.
+//! PAN must apply to a page EL0 can read or write under `PIRE0_EL1`, as it
+//! does to AP\[1\]. The kernel and user indices give EL0 the same access
+//! either way. If that is wrong, EL1 reaches user pages with PIE on. No table
+//! descriptor carries APTable/XNTable. Bit 7 never sits on a writable index
+//! this code builds, so whether PIE treats it as removing write does not matter.
 //!
 //! EL2 must let EL1 at the registers: `HCRX_EL2.TCR2En` and the
 //! `HFGRTR_EL2`/`HFGWTR_EL2` n-bits `nPIR_EL1`, `nPIRE0_EL1` (`mmu/boot.rs`).

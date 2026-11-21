@@ -33,6 +33,8 @@ drvkit = ["dep:azos_drvkit"]
 pi-lock-no-fast-path-canary = []
 # Canary of the root (`libsys-tests` enables it): a directory lent as `Role::Dir` is not the root.
 startup-dir-ignored-canary = []
+# Canary of the own directory (`libsys-tests` enables it): the first of two directories is taken.
+own-dir-first-canary = []
 # Canary of the typed spawn, never in a build (`libsys-tests` enables it): the
 # child's handle is the task id the call returns, not the Domain handle the
 # kernel wrote into the request.
@@ -48,6 +50,9 @@ dma-unmapped-twice-canary = []
 # Canary of the ring stubs' transport, never in a build (`libsys-tests` enables
 # it): a CallSlot queues its call in the first window, not its own.
 call-slot-window-canary = []
+# Canary of the ring page's geometry, never in a build (`libsys-tests` enables
+# it): setup ignores the page's geometry and uses the constants.
+ring-geometry-constant-canary = []
 # Canary of the anonymous map, never in a build (`libsys-tests` enables it): a
 # placed mapping is asked for without `EXACT`, so the kernel places it anywhere.
 anon-exact-dropped-canary = []

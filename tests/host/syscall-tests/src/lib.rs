@@ -887,6 +887,12 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod socket_move {
+        use super::*;
+        include!("socket_move.rs");
+    }
+
+    #[cfg(test)]
     mod mcast_caps {
         use super::*;
         include!("mcast_caps.rs");

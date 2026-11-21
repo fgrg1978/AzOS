@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The EL2 entry stub and vector table, in asm.
+//! EL2 entry stub and vector table, in asm.
 //!
-//! `_azos_monitor_enter` is where the kernel's boot trampoline branches on the
-//! primary PE (via `bl`, so LR is the EL1 return). It turns on EL2 stage-1
-//! (an identity map baked into the image, PA-independent), claims this PE's
-//! stack with an atomic now that exclusives work, saves the caller's GPRs,
-//! runs `hyp_el2_init`, restores them and `eret`s the caller into EL1 — so the
-//! kernel's boot registers (the FDT pointer included) survive unchanged.
+//! `_azos_monitor_enter` is the boot trampoline's `bl` on the primary PE, so
+//! LR is the EL1 return. It turns on the PA-independent stage-1 identity map,
+//! claims this PE's stack (exclusives work only after the MMU is on), saves
+//! the caller's GPRs, runs `hyp_el2_init`, restores them, and `eret`s. The
+//! kernel's boot registers, including the FDT pointer, survive.
 //!
-//! `_hyp_vectors` routes a synchronous trap from EL1 (an HVC, or once
-//! `HCR_EL2.TSC` is set in F3 an SMC, or a stage-2 fault in F2) through
-//! `hyp_sync_from_el1`.
+//! `_hyp_vectors` sends a synchronous trap from EL1 (HVC, SMC once
+//! `HCR_EL2.TSC` is set, or a stage-2 fault) through `hyp_sync_from_el1`.
 
 use super::{MAX_PES, STACK_SIZE};
 

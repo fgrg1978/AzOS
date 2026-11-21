@@ -62,6 +62,27 @@ pub trait Odd {
 
 pub struct OddState;
 
+/// Ops whose effect class decides what their tool does, beside the delivery.
+#[azos_interface(id = 0x4546_4643, level = 1, words = 4)]
+pub trait Effects {
+    #[idempotent]
+    #[effect(irreversible)]
+    fn wipe(&mut self) -> u32;
+    #[at_most_once]
+    #[effect(reversible, physical)]
+    fn move_arm(&mut self, to: u32) -> u32;
+    #[idempotent]
+    #[effect(safe, physical)]
+    fn stop(&mut self) -> u32;
+    #[once_only]
+    #[on_failure(degrade)]
+    #[effect(reversible)]
+    fn toggle(&mut self) -> u32;
+    #[unstable]
+    #[idempotent]
+    fn later(&self) -> u32;
+}
+
 impl Odd for OddState {
     fn plain(&mut self) -> u32 {
         7

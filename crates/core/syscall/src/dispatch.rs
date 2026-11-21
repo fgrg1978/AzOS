@@ -656,6 +656,9 @@ pub(crate) fn zero_word_native(
     out: &mut SyscallOut,
 ) -> i64 {
     use azos_sched::filter::FilterVerdict;
+    if !crate::handlers::native_call_site_ok(num, sepc) {
+        return crate::handlers::refuse_raw_syscall(num, sepc);
+    }
     match verdict {
         Some(FilterVerdict::Allow) | None => {}
         Some(FilterVerdict::Audit) => crate::handlers::record_seccomp_audit(num as u16),
@@ -1139,8 +1142,8 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         SYS_MO_UNMAP => crate::memory::sys_mo_unmap(a0, a1, a2),
 
         // AZOS Phase 1 W5 batch 3 — Cap<IoRing> typed io_ring API.
-        SYS_RING_SETUP  => sys_ioring_create_typed(a0),
-        SYS_RING_ENTER  => sys_ioring_submit_typed(a0),
+        SYS_RING_SETUP  => sys_ioring_create_typed(a0, a1, a2),
+        SYS_RING_ENTER  => sys_ioring_submit_typed(a0, a1, a2),
 
         _ => crate::syscall_table::UNKNOWN_CALL,
     }

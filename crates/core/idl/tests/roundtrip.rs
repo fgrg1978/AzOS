@@ -210,7 +210,7 @@ fn delivery_is_the_attribute_and_an_unmarked_op_has_none() {
 
 #[test]
 fn the_remote_failures_are_statuses_and_distinct() {
-    let all = [IdlError::NoConnection, IdlError::PeerDied, IdlError::DeadlineExpired, IdlError::Refused];
+    let all = [IdlError::NoConnection, IdlError::PeerDied, IdlError::DeadlineExpired, IdlError::Refused, IdlError::Unsupported];
     for (i, e) in all.iter().enumerate() {
         assert_ne!(e.status(), STATUS_OK);
         assert!(e.status() < 16, "small and non-negative: the fast path shares reply word 0 with its error code");

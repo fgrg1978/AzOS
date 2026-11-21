@@ -12,3 +12,9 @@ description = "Host stand-in for azos_arch, used only by tests/host/sync-tests. 
 # to provide `Interrupts` + `ARCH` because `spinlock.rs` and `preempt.rs`
 # reach interrupt state through them, not through `cpu::`.
 azos_arch_api = { path = "../../../../../arch/api" }
+# NR_CPUS bounds the harts `lease` hands out (the kernel code's per-CPU arrays).
+azos_limits = { path = "../../../../../crates/core/limits" }
+
+[features]
+# Every thread that never names a hart is hart 0 (the shared-node hang).
+unnamed-hart-zero-canary = []

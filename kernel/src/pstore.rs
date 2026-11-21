@@ -27,7 +27,8 @@
 //! failed), and waits — bounded — for a contained hart that is writing or
 //! clearing the region, so the two never interleave inside it.
 //!
-//! **Read.** [`recover`] runs right after `/fat` mounts: a valid record is
+//! **Read.** [`recover`] runs once `/fat` is mounted and the flight recorder
+//! is up (a rotation of the log is an effect it records): a valid record is
 //! appended to `/fat/CRASH.LOG` through the normal file path, a damaged one
 //! is reported and noted there, and the region is cleared.
 //!

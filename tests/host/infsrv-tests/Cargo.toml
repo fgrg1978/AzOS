@@ -20,6 +20,11 @@ azos_decisions = { path = "../../../userspace/lib/decisions" }
 azos_ml = { path = "../../../userspace/lib/ml" }
 azos_crypto = { path = "../../../crates/core/crypto" }
 
+[features]
+# Serve the IDL's #[unstable] ops: the Infer queue ops reach the service.
+idl-unstable = ["azos_idl/unstable"]
+refused-caps-kept-canary = ["infsrv/refused-caps-kept-canary"]
+
 [profile.release]
 overflow-checks = true
 

@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The virtual IOAPIC of an x86 guest (Intel 82093AA datasheet, the version
-//! 0x20 register set with the EOI register): the redirection table, edge and
-//! level lines, and the EOI broadcast that clears a level entry's remote IRR.
+//! Virtual IOAPIC (Intel 82093AA, version 0x20 with the EOI register):
+//! redirection entries, edge and level lines, and the EOI that clears a level
+//! entry's remote IRR.
 //!
-//! Like [`crate::vlapic`] it is a pure model. The device model of a pin (the
-//! virtual UART, a virtio transport, the HPET) calls [`Vioapic::set_irq`] when
-//! its line changes; the exit handler passes an `Exit::Mmio` inside the
-//! IOAPIC window to [`Vioapic::mmio_read`] / [`Vioapic::mmio_write`]; and a
-//! vLAPIC's [`Effect::Eoi`] comes back through [`deliver_effect`]. Everything
-//! the IOAPIC does to the vCPUs is a [`Msgs`] batch of [`Ipi`]s for
-//! [`deliver_all`], which routes each to the vLAPICs.
+//! Pure model. [`Vioapic::set_irq`] is the pin, [`Vioapic::mmio_read`] /
+//! [`Vioapic::mmio_write`] the window, [`deliver_effect`] a vLAPIC
+//! [`Effect::Eoi`]. What it sends is a [`Msgs`] batch of [`Ipi`]s.
 
 use crate::vlapic::{route, Delivery, Effect, Fault, Ipi, Shorthand, Vlapic};
 
@@ -34,8 +30,7 @@ const RTE_LOW_POLARITY: u64 = 1 << 13;
 const RTE_LEVEL: u64 = 1 << 15;
 const RTE_MASKED: u64 = 1 << 16;
 const RTE_REMOTE_IRR: u64 = 1 << 14;
-/// Writable bits of the low dword: vector, delivery mode, destination mode,
-/// polarity, trigger mode, mask. Delivery status and remote IRR are read-only.
+/// Writable bits of the low dword. Delivery status and remote IRR are read-only.
 const RTE_LOW_WRITABLE: u64 = 0xFF | 7 << 8 | RTE_LOGICAL | RTE_LOW_POLARITY | RTE_LEVEL | RTE_MASKED;
 
 const NO_MSG: Ipi = Ipi {
@@ -105,9 +100,7 @@ pub struct Vioapic {
     line: [bool; PINS],
     /// Remote IRR of each level-triggered entry: delivered, not yet EOI'd.
     rirr: u32,
-    /// Pins a device model raised once ([`Vioapic::pulse`]) on a level entry
-    /// and the entry has not delivered yet: the line counts as active until
-    /// the message goes out, and no longer.
+    /// Level pins [`Vioapic::pulse`] latched until the message is sent.
     latched: u32,
 }
 
@@ -134,8 +127,8 @@ impl Vioapic {
         self.line[pin] ^ (self.rte[pin] & RTE_LOW_POLARITY != 0) || self.latched >> pin & 1 != 0
     }
 
-    /// Send the entry's message; a level-triggered one stays outstanding
-    /// (remote IRR) until its vector's EOI comes back.
+    /// Send the entry's message. A level-triggered one stays outstanding
+    /// (remote IRR) until that vector's EOI.
     fn fire(&mut self, pin: usize, out: &mut Msgs) {
         let e = self.rte[pin];
         let Some(delivery) = Delivery::from_bits((e >> 8 & 7) as u32) else { return };
@@ -158,10 +151,9 @@ impl Vioapic {
         });
     }
 
-    /// The device model drives input `pin` to `level`. An edge entry sends on
-    /// the line going active; a level entry sends while the line is active and
-    /// no earlier message is outstanding. A masked entry sends nothing (an
-    /// edge on it is lost; a level one is sent when unmasked).
+    /// Drive input `pin` to `level`. An edge sends on the rising active edge; a
+    /// level sends while active and no message is outstanding. A masked entry
+    /// drops an edge and holds a level until unmasked.
     pub fn set_irq(&mut self, pin: usize, level: bool) -> Msgs {
         let mut out = Msgs::new();
         if pin >= PINS {
@@ -183,12 +175,9 @@ impl Vioapic {
         out
     }
 
-    /// The device model raises `pin` once, with no line to lower afterwards
-    /// (an interrupt event the monitor is handed, `Vcpu::inject`). An edge
-    /// entry sees one edge. A level entry sees the line active until its
-    /// message goes out: at once, or when the guest unmasks it, or when the
-    /// EOI of the message before it releases it, so two events that arrive
-    /// before the guest's EOI are one interrupt and none is lost.
+    /// Raise `pin` once, with no line to lower (`Vcpu::inject`). An edge is one
+    /// edge. A level stays active until its message goes out, so two events
+    /// before the EOI are one interrupt and neither is lost.
     pub fn pulse(&mut self, pin: usize) -> Msgs {
         let mut out = Msgs::new();
         if pin >= PINS {
@@ -206,9 +195,8 @@ impl Vioapic {
         out
     }
 
-    /// A vLAPIC's EOI of a level-triggered `vector` reached the IOAPIC: the
-    /// entries carrying it are no longer outstanding, and one whose line is
-    /// still active sends again.
+    /// A vLAPIC EOI of level-triggered `vector`: those entries are no longer
+    /// outstanding, and one whose line is still active sends again.
     pub fn eoi(&mut self, vector: u8) -> Msgs {
         let mut out = Msgs::new();
         for pin in 0..PINS {
@@ -221,8 +209,6 @@ impl Vioapic {
         }
         out
     }
-
-    // ── indirect registers ─────────────────────────────────────────────
 
     fn reg_read(&self, idx: u8) -> u32 {
         match idx {
@@ -287,8 +273,7 @@ impl Vioapic {
         })
     }
 
-    /// An `Exit::Mmio` write inside the window. A write of an entry can send
-    /// (an unmasked level line that is active): the messages come back.
+    /// An `Exit::Mmio` write inside the window. Writing an entry can send.
     pub fn mmio_write(&mut self, gpa: u64, size: u8, val: u32) -> Result<Msgs, Fault> {
         Ok(match self.offset(gpa, size)? {
             REG_SEL => {
@@ -302,15 +287,13 @@ impl Vioapic {
     }
 }
 
-/// Route every message of `msgs` to the VM's vCPUs; the mask of vCPUs that
-/// received any.
+/// Route `msgs` to the VM's vCPUs. Mask of vCPUs that received any.
 pub fn deliver_all(apics: &mut [Vlapic], msgs: &Msgs) -> u64 {
     msgs.as_slice().iter().fold(0, |hit, m| hit | route(apics, None, m))
 }
 
-/// Raise the interrupt lines of `lines` (bit `n`, pin `n`, as
-/// `GuestCtx::irqs` carries them) once each, and route what the IOAPIC sends
-/// to the vCPUs. The mask of vCPUs that received a message.
+/// Pulse each set bit of `lines` (bit `n` is pin `n`, as `GuestCtx::irqs`)
+/// and route what that sends. Mask of vCPUs that received a message.
 pub fn pulse_lines(apics: &mut [Vlapic], ioapic: &mut Vioapic, lines: u64) -> u64 {
     let mut hit = 0;
     for pin in (0..PINS).filter(|&p| lines >> p & 1 != 0) {
@@ -320,10 +303,9 @@ pub fn pulse_lines(apics: &mut [Vlapic], ioapic: &mut Vioapic, lines: u64) -> u6
     hit
 }
 
-/// Apply what a write to vCPU `src`'s APIC asked of the VM: send an IPI, or
-/// broadcast a level EOI to the IOAPIC (and send what that releases).
-/// `Remapped` is the handler's own business (the window moved) and does
-/// nothing here. The mask of vCPUs that received a message.
+/// Apply vCPU `src`'s [`Effect`]: send an IPI, or broadcast a level EOI and
+/// send what that releases. [`Effect::Remapped`] is the handler's (the window
+/// moved) and does nothing here. Mask of vCPUs that received a message.
 pub fn deliver_effect(apics: &mut [Vlapic], ioapic: &mut Vioapic, src: usize, e: Effect) -> u64 {
     match e {
         Effect::None | Effect::Remapped => 0,

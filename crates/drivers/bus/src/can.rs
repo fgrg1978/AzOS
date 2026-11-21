@@ -37,6 +37,10 @@ const CAN_RX_CAP: usize = 16;
 /// Maximum number of ID filters.
 pub const CAN_MAX_FILTERS: usize = 8;
 
+fn now_ns() -> u64 {
+    (azos_time::now() as u128 * 1_000_000_000 / azos_time::freq().max(1) as u128) as u64
+}
+
 /// Standard CAN ID mask (11 bits).
 const CAN_STD_ID_MASK: u32 = 0x7FF;
 
@@ -51,26 +55,28 @@ pub const CAN_DEFAULT_BITRATE: u32 = 500_000;
 pub struct CanFrame {
     /// Arbitration ID (11-bit standard or 29-bit extended).
     pub id: u32,
-    /// Data length code (0-8).
-    pub dlc: u8,
+    /// Payload length in bytes (0-8).
+    pub len: u8,
     /// Payload data.
     pub data: [u8; CAN_MAX_DLC],
     /// Extended frame flag (29-bit ID).
     pub extended: bool,
     /// Remote Transmission Request.
     pub rtr: bool,
+    /// Receive time, nanoseconds since reset; 0 until the RX ring stamps it.
+    pub ts_ns: u64,
 }
 
 impl CanFrame {
     pub const fn new() -> Self {
-        CanFrame { id: 0, dlc: 0, data: [0u8; CAN_MAX_DLC], extended: false, rtr: false }
+        CanFrame { id: 0, len: 0, data: [0u8; CAN_MAX_DLC], extended: false, rtr: false, ts_ns: 0 }
     }
 
-    /// Clamp `data` to `CAN_MAX_DLC` bytes and copy it in, filling `dlc`;
+    /// Clamp `data` to `CAN_MAX_DLC` bytes and copy it in, filling `len`;
     /// the ID mask each constructor applies is the only thing that differs.
     fn with_payload(mut self, data: &[u8]) -> Self {
-        self.dlc = data.len().min(CAN_MAX_DLC) as u8;
-        self.data[..self.dlc as usize].copy_from_slice(&data[..self.dlc as usize]);
+        self.len = data.len().min(CAN_MAX_DLC) as u8;
+        self.data[..self.len as usize].copy_from_slice(&data[..self.len as usize]);
         self
     }
 
@@ -222,7 +228,10 @@ impl RxSide {
         }
     }
 
-    fn push(&mut self, frame: CanFrame) -> bool {
+    fn push(&mut self, mut frame: CanFrame) -> bool {
+        if !cfg!(feature = "can-rx-unstamped-canary") {
+            frame.ts_ns = now_ns().max(1);
+        }
         let next = (self.head + 1) % CAN_RX_CAP;
         if next == self.tail {
             return false;
@@ -588,20 +597,22 @@ impl CanFrame {
         f.copy_to(&mut data);
         CanFrame {
             id: f.id,
-            dlc: f.dlc as u8,
+            len: f.len as u8,
             data,
             extended: f.flags & iface::FLAG_EXTENDED != 0,
             rtr: f.flags & iface::FLAG_RTR != 0,
+            ts_ns: 0,
         }
     }
 
     pub fn to_iface(&self) -> iface::Frame {
         let flags = if self.extended { iface::FLAG_EXTENDED } else { 0 } | if self.rtr { iface::FLAG_RTR } else { 0 };
-        let n = (self.dlc as usize).min(CAN_MAX_DLC);
+        let n = (self.len as usize).min(CAN_MAX_DLC);
         // A remote request carries no data, whatever the buffer held.
         let data: &[u8] = if self.rtr { &[] } else { &self.data[..n] };
         let mut f = iface::Frame::new(self.id, flags, data);
-        f.dlc = n as u32;
+        f.len = n as u32;
+        f.ts_ns = self.ts_ns;
         f
     }
 }
@@ -615,8 +626,8 @@ fn served(r: Result<(), u32>) -> Out<()> {
 
 impl azos_devif::Can for CanPort {
     fn send(&mut self, frame: iface::Frame) -> Out<()> {
-        if !frame.is_valid() {
-            return Out::err(outcome::BAD_ARGUMENT);
+        if let Err(c) = frame.check_send() {
+            return Out::err(c);
         }
         served(can_send(&CanFrame::from_iface(&frame)))
     }
