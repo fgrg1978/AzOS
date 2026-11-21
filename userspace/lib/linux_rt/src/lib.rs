@@ -189,23 +189,27 @@ pub struct SpawnImage<'a> {
 pub const EXEC_STRINGS: usize = azos_abi::ushell::SPAWN_ARGV_MAX;
 pub const EXEC_ARGC: usize = azos_abi::ushell::SPAWN_ARGC_MAX;
 
-/// Descriptors per process (0..FDS).
-pub const FDS: usize = 16;
-/// Open directories per process.
-pub const DIRS: usize = 4;
-/// Longest path kept for an open directory or an open file.
-pub const KEEP_PATH_MAX: usize = 96;
-/// Longest working directory.
-pub const CWD_MAX: usize = 64;
-/// Longest path an open/stat call resolves.
-pub const PATH_MAX: usize = 256;
+/// Descriptors per process, 0..FDS (Kconfig `LINUX_FDS`).
+pub const FDS: usize = azos_limits::LINUX_FDS;
+/// Open directories per process (Kconfig `LINUX_DIRS`).
+pub const DIRS: usize = azos_limits::LINUX_DIRS;
+const _: () = assert!(DIRS <= u8::MAX as usize, "FdEnt::dir holds a directory index");
+/// Longest path kept for an open directory or an open file (Kconfig `LINUX_KEPT_PATH_MAX`).
+pub const KEEP_PATH_MAX: usize = azos_limits::LINUX_KEPT_PATH_MAX;
+const _: () = assert!(KEEP_PATH_MAX <= u8::MAX as usize, "a kept path's length is one byte");
+/// Longest working directory (Kconfig `LINUX_CWD_MAX`).
+pub const CWD_MAX: usize = azos_limits::LINUX_CWD_MAX;
+const _: () = assert!(CWD_MAX <= u8::MAX as usize, "State::cwd_len holds the length");
+/// Longest path an open/stat call resolves (Kconfig `LINUX_PATH_MAX`).
+pub const PATH_MAX: usize = azos_limits::LINUX_PATH_MAX;
 /// Bytes one read, write, readv or writev moves at most (Kconfig
 /// `LINUX_IO_MAX`).
 pub const IO_MAX: usize = azos_limits::LINUX_IO_MAX;
 /// Signals with an action slot (1..=64).
 pub const NSIG: usize = 64;
-/// Longest image path `/proc/self/exe` resolves to.
-pub const EXE_MAX: usize = 64;
+/// Longest image path `/proc/self/exe` resolves to (Kconfig `LINUX_EXE_MAX`).
+pub const EXE_MAX: usize = azos_limits::LINUX_EXE_MAX;
+const _: () = assert!(EXE_MAX <= u8::MAX as usize, "State::exe_len holds the length");
 /// Size of the native directory-entry name buffer.
 pub const NAME_BYTES: usize = azos_abi::syscall_nr::READDIR_NAME_BYTES;
 

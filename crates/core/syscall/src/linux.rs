@@ -74,26 +74,30 @@ use azos_abi::syscall_nr as k;
 use azos_linux_abi::signal as sig;
 use azos_sched::scheduler::signal as sigst;
 
-/// Linux tasks alive at once.
-pub(crate) const PROCS: usize = 8;
+/// Linux tasks alive at once (Kconfig `LINUX_PROCS`).
+pub(crate) const PROCS: usize = azos_limits::LINUX_PROCS;
 const _: () = assert!(PROCS < u8::MAX as usize, "State::proc holds an entry index + 1");
-/// Descriptors per Linux task (0..FDS).
-const FDS: usize = 16;
-/// Open directories per Linux task.
-const DIRS: usize = 4;
-/// Longest directory path kept for an open directory.
-const DIR_PATH_MAX: usize = 96;
-/// Longest working directory.
-const CWD_MAX: usize = 64;
-/// Longest path an open/stat call resolves.
-const PATH_MAX: usize = 256;
+/// Descriptors per Linux task, 0..FDS (Kconfig `LINUX_FDS`).
+const FDS: usize = azos_limits::LINUX_FDS;
+/// Open directories per Linux task (Kconfig `LINUX_DIRS`).
+const DIRS: usize = azos_limits::LINUX_DIRS;
+const _: () = assert!(DIRS <= u8::MAX as usize, "FdEnt::dir holds a directory index");
+/// Longest directory path kept for an open directory (Kconfig `LINUX_KEPT_PATH_MAX`).
+const DIR_PATH_MAX: usize = azos_limits::LINUX_KEPT_PATH_MAX;
+const _: () = assert!(DIR_PATH_MAX <= u8::MAX as usize, "DirEnt::len holds the length");
+/// Longest working directory (Kconfig `LINUX_CWD_MAX`).
+const CWD_MAX: usize = azos_limits::LINUX_CWD_MAX;
+const _: () = assert!(CWD_MAX <= u8::MAX as usize, "Proc::cwd_len holds the length");
+/// Longest path an open/stat call resolves (Kconfig `LINUX_PATH_MAX`).
+const PATH_MAX: usize = azos_limits::LINUX_PATH_MAX;
 /// Bytes one read, write, readv or writev moves at most (at most the native
 /// clamp, 4096). Kconfig `LINUX_IO_MAX`.
 const IO_MAX: usize = azos_limits::LINUX_IO_MAX;
 /// Signals with an action slot (1..=64).
 const NSIG: usize = 64;
-/// Longest image path `/proc/self/exe` resolves to.
-const EXE_MAX: usize = 64;
+/// Longest image path `/proc/self/exe` resolves to (Kconfig `LINUX_EXE_MAX`).
+const EXE_MAX: usize = azos_limits::LINUX_EXE_MAX;
+const _: () = assert!(EXE_MAX <= u8::MAX as usize, "Proc::exe_len holds the length");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
