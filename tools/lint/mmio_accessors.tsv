@@ -32,7 +32,7 @@
 1	crates/core/ipc/src/io_ring.rs	a submission entry in a user-shared ring
 3	crates/core/ipc/src/trace.rs	kernel text (jump sites)
 3	crates/core/libsys/src/dev.rs	secrets zeroed on the stack
-22	crates/core/libsys/src/lib.rs	the vDSO and task pages, in RAM
+24	crates/core/libsys/src/lib.rs	the vDSO and task pages, in RAM
 4	crates/core/libsys/src/ring.rs	a shared ring window
 6	crates/core/mm/src/cow.rs	page table entries
 1	crates/core/mm/src/image_frames.rs	a page table entry

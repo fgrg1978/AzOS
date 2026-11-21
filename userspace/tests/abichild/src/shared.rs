@@ -284,6 +284,15 @@ pub fn wait_child(tid: u32, note: &mut i32) -> isize {
     -(sys::Status::TimedOut as isize)
 }
 
+/// `receipt` mode's exit codes: its two refusals were answered in its vDSO
+/// page with its Domain's receipts 1 and 2; no page; the pledge refused; no
+/// receipt; another number.
+pub const RECEIPT_OK: i32 = 0x60;
+pub const RECEIPT_NO_PAGE: i32 = 0x61;
+pub const RECEIPT_NO_PLEDGE: i32 = 0x62;
+pub const RECEIPT_NONE: i32 = 0x63;
+pub const RECEIPT_WRONG: i32 = 0x64;
+
 /// The image every process of the tree runs, NUL-terminated for `spawn_ex`.
 pub const CHILD_IMAGE: &[u8] = b"/fat/ABICHILD.ELF\0";
 

@@ -113,6 +113,16 @@ pub(in crate::boot) fn install_task_hooks() {
     if azos_limits::DOMAIN_DEATH_NOTICE {
         azos_sched::domain::set_death_hook(azos_ipc::port::port_domain_gone);
     }
+    // A refusal's receipt reaches the refused task's per-task vDSO page.
+    if azos_decision::OWN_IDS {
+        azos_sched::domain::set_receipt_page_hook(receipt_page);
+    }
+}
+
+fn receipt_page(tid: u32, id: u64) {
+    if let Some(idx) = azos_sched::idx_for_tid(tid) {
+        azos_mm::vdso::task_page_set_last_decision(idx, tid, id);
+    }
 }
 
 #[inline(always)]

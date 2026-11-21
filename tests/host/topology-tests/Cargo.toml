@@ -64,6 +64,8 @@ packages-call-unbadged-canary = []
 decisd-whole-record-region-canary = ["azos_topology/decisd-whole-record-region-canary"]
 # Host canary: any row may hold klog.ring, klog.ack or klog.sec.
 record-objects-any-row-canary = ["azos_topology/record-objects-any-row-canary"]
+# The decision-records-readers rule finds nothing (`only_readers_call_the_decisions`).
+decision-readers-any-row-canary = ["azos_topology/decision-readers-any-row-canary"]
 auditor-role-any-row-canary = ["azos_topology/auditor-role-any-row-canary"]
 # Host canary: a `[usb.*]` row's `port` selector matches every port.
 # Host canary: boot admission ignores `RT_DL_CAP_PCT` (`boot_admission_stops_at_the_dl_cap`).
@@ -238,6 +240,8 @@ safety-read-neverallow-canary = ["azos_topology/safety-read-neverallow-canary"]
 cap-close-no-gen-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 confirm-evaluated-canary = []
+# Pulled in by #[path] from crates/core/caps/src/cap.rs.
+sticky-badge-dropped-canary = []
 # Pulled in by #[path] from crates/core/ipc/src/endpoint.rs.
 endpoint-find-then-create-canary = []
 

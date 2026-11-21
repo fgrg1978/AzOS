@@ -354,6 +354,7 @@ vdso-entry-check-canary	hot	crates/core/syscall/src/handlers.rs: the syscall ent
 vdso-write-canary	hot	crates/core/mm/src/vmm.rs: the page-table walk
 vdso-write-window	pending	
 virtio-input-canary	pending	
+decision-metrics-public-canary	host-shared	kernel/src/boot/inspect_metrics.rs, the host row runs tests/host/inspect-tests with this feature
 wake-public-tid-canary	host-shared	kernel/src/boot/inspect_metrics.rs, the host row runs tests/host/inspect-tests with this feature
 wdt-sim	pending	
 writev-per-segment-canary	pending	

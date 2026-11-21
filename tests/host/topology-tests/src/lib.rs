@@ -6471,6 +6471,41 @@ mod neverallow_tests {
         assert_eq!(t.neverallow_admission(&SERVER, false), err, "with the option off");
     }
 
+    /// **Only the decision server, the named readers and the auditor role
+    /// hold a right on the decision server's endpoint or its proxy:** a
+    /// package row calling it is refused, by admission too and with the
+    /// option off; a named reader asking for another's grant is refused; the
+    /// built-in topology passes. An auditor row is excused only with AUDIT.
+    ///
+    /// **Canary** `decision-readers-any-row-canary`: the rule finds nothing,
+    /// and the package row is accepted.
+    #[test]
+    fn only_readers_call_the_decisions() {
+        let r = rule("decision-records-readers");
+        let call = cap(CapKind::Endpoint, CapPerms::WRITE, b"endpoint.decisions");
+        let proxy = cap(CapKind::Endpoint, CapPerms::WRITE, b"endpoint.rpc-decisions");
+        let want = |grant: u16| Some(NeverallowRefusal { rule: r, row: 0, kind: CapKind::Endpoint.denial_code(), grant });
+        let refused = |name: &'static [u8], caps: &[CapSpec<'static>]| refusal(&one_row(name, caps), &SERVER);
+        assert_eq!(refused(b"APP.PKG", &[call]), want(0), "a package row");
+        assert_eq!(refused(b"APP.PKG", &[proxy]), want(0), "the proxy reads the peer's");
+        for name in [&b"WHY.ELF"[..], b"COMPSRV.ELF", b"MCPD.ELF", b"ZENOHD.ELF", b"RPCSRV.ELF"] {
+            assert_eq!(refused(name, &[call]), None, "{:?}", core::str::from_utf8(name));
+        }
+        assert_eq!(refused(b"COMPSRV.ELF", &[call, proxy]), want(1), "the panel reads this node's only");
+        assert_eq!(refused(b"APP.PKG", &[cap(CapKind::Endpoint, CapPerms::WRITE, b"endpoint.names")]), None, "another endpoint");
+        let mut a = one_row(b"VENDOR.ELF", &[call]);
+        a.set_last_task_auditor(true);
+        assert_eq!(refusal(&a, &SERVER), if azos_limits::AUDIT { None } else { want(0) }, "an auditor");
+
+        assert_eq!(default_minimal().admission_check(), Ok(()));
+        let mut t = default_minimal();
+        let row = t.tasks_len() as u16;
+        t.push_task(MaybeStr::from_bytes(b"APP.PKG"), MaybeStr::from_bytes(b"best_effort"), 0, &[call]).unwrap();
+        let err = Err(AdmissionError::Neverallow(NeverallowRefusal { rule: r, row, kind: CapKind::Endpoint.denial_code(), grant: 0 }));
+        assert_eq!(t.admission_check(), err, "whatever TOPOLOGY_NEVERALLOW says");
+        assert_eq!(t.neverallow_admission(&SERVER, false), err, "with the option off");
+    }
+
     /// `admission_check` is where a topology is refused, with the refusal the
     /// kernel records, and the decision follows Kconfig `TOPOLOGY_NEVERALLOW`.
     ///
@@ -7220,7 +7255,7 @@ mod msi_slot_tests {
         assert_eq!(refused(&row(&[slot, nic])), None);
         // The `always` rules are the safety ones.
         let always: Vec<_> = RULES.iter().filter(|r| r.always).map(|r| r.id).collect();
-        assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "safety-read-device-not-ring3", "record-objects-designated-rows"]);
+        assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "safety-read-device-not-ring3", "record-objects-designated-rows", "decision-records-readers"]);
         let bad = two(&[slot, nic], &[slot, dev(b"mmio.pci:1b36:0010")]);
         assert!(neverallow::check_always(&bad, &env).is_err(), "a lint-off admission still refuses it");
         assert!(neverallow::check_always(&row(&[slot, nic]), &env).is_ok());
@@ -8186,6 +8221,42 @@ mod decisd_seal_mark_tests {
             if !grants(caps, b"klog.sec").is_empty() {
                 assert!(name == azos_topology::builder::TASK_DECISD_IMAGE || row.auditor, "{label}");
             }
+        }
+    }
+}
+
+/// **`export_decisions` is a Domain's own opt-in.** Absent, a row exports
+/// nothing; `true` survives the emitter; a value that is not a bool, or a row
+/// that says it twice, is refused. The gateways' rows of the built-in topology
+/// opt in (their receipts are their own decisions) and no other row does.
+#[cfg(test)]
+mod export_decisions_tests {
+    use azos_topology::{default_minimal, parse_caps, ParseError, Topology};
+
+    fn parse(text: &'static [u8]) -> (Box<Topology<'static>>, Result<(), ParseError>) {
+        let mut t = Box::new(Topology::empty());
+        let r = parse_caps(text, &mut t);
+        (t, r)
+    }
+
+    #[test]
+    fn export_opt_in_per_row() {
+        let (t, r) = parse(b"format = 1\n[task.APP.ELF]\nclass = \"best_effort\"\npriority = 20\ncaps = []\n");
+        assert_eq!(r, Ok(()));
+        assert!(!t.tasks()[0].export_decisions, "absent is no export");
+        let (t, r) = parse(b"format = 1\n[task.APP.ELF]\nclass = \"best_effort\"\npriority = 20\nexport_decisions = true\ncaps = []\n");
+        assert_eq!(r, Ok(()));
+        assert!(t.tasks()[0].export_decisions);
+        let mut text = String::new();
+        azos_topology::emit::emit_caps(&t, &azos_topology::parser::Binding::default(), &mut text).unwrap();
+        assert!(text.contains("export_decisions = true"), "{text}");
+        let twice = b"format = 1\n[task.APP.ELF]\nclass = \"best_effort\"\npriority = 20\nexport_decisions = true\nexport_decisions = false\ncaps = []\n";
+        assert_eq!(parse(twice).1, Err(ParseError::BadValue));
+        let not_bool = b"format = 1\n[task.APP.ELF]\nclass = \"best_effort\"\npriority = 20\nexport_decisions = 1\ncaps = []\n";
+        assert!(parse(not_bool).1.is_err());
+        for row in default_minimal().tasks() {
+            let gateway = [&b"ZENOHD.ELF"[..], b"MCPD.ELF"].contains(&row.name.as_bytes());
+            assert_eq!(row.export_decisions, gateway, "{:?}", core::str::from_utf8(row.name.as_bytes()));
         }
     }
 }

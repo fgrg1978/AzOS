@@ -59,6 +59,8 @@ narrow-cap-not-inherited-canary = []
 task-cross-type-canary = []
 # Gate canary (trap-tests `pledge`): the pledge refusal bucket is the task, not the Domain.
 pledge-per-tid-canary = []
+# Gate canary (sched-wake-tests `domain_receipts`): a refusal's receipt is the record's own id, a count over every Domain.
+receipt-global-id-canary = []
 # Print per-phase means of fork, exit and wait (`prof.rs`); for
 # QEMU `-icount` profiling only. Never in a real build.
 fork-profile = []

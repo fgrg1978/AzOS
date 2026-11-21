@@ -76,6 +76,7 @@ fn full(cpus: usize) -> Shape {
         wake: WAKE_SLOTS,
         wake_sources: WAKE_SOURCE_NAMES.len(),
         wake_source_name,
+        decisions: true,
     }
 }
 
@@ -103,7 +104,9 @@ fn expected_nodes(s: &Shape) -> usize {
     if s.zpool {
         n += 1 + 7;
     }
-    n += 1 + 2 + 1 + s.rules; // decisions
+    if s.decisions {
+        n += 1 + 4 + 1 + s.rules; // decisions
+    }
     n += 1 + 1 + DOMAIN_GROUPS * 5; // syscalls: unshown, and per group a dir and four leaves
     n += 1 + 3 + DOMAIN_GROUPS * 3; // storage: written, unowned, unshown, and per group a dir and two leaves
     n += 1 + s.sites * 3; // sync: per site a dir, expired and lost
@@ -219,6 +222,35 @@ fn the_subtree_has_the_pinned_layout() {
     assert!(all.iter().all(|p| p.starts_with("metrics/")));
 }
 
+/// **Every Domain's decision counts are in the admin region only:** the
+/// public tree the kernel builds has no `metrics/decisions`, and the admin
+/// region's (`DecisionIds`) holds the counts, the newest record id among them,
+/// for a reader of that region. **Canary** `decision-metrics-public-canary`:
+/// the public tree carries them.
+#[test]
+fn public_tree_has_no_decisions() {
+    let v = words(12);
+    let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
+    build(&w, Shape { decisions: PUBLIC_DECISIONS, ..full(2) }).0.unwrap();
+    let rd = Reader::open(Region::from_atomics(&v), Class::Public).unwrap();
+    assert_eq!(rd.lookup("metrics/decisions").unwrap(), None);
+    assert!(rd.lookup("metrics/sched/migrations").unwrap().is_some());
+    let a = words(4);
+    let w = Writer::init(Region::from_atomics(&a), Class::Admin).unwrap();
+    let mut d = None;
+    w.rebuild(|b| {
+        let m = b.dir(NodeId::ROOT, "metrics")?;
+        d = Some(DecisionIds::build(b, m, rule_count(), rule_name)?);
+        Ok(())
+    })
+    .unwrap();
+    let s = Snapshot { recorded: 41, deny_dropped: 2, ..Snapshot::ZERO };
+    assert_eq!(d.unwrap().publish(&w, &s, rule_count()), 0);
+    assert!(Reader::open(Region::from_atomics(&a), Class::Public).is_err(), "the admin region is not a public one");
+    let rd = Reader::open(Region::from_atomics(&a), Class::Admin).unwrap();
+    assert_eq!((val(&rd, "metrics/decisions/recorded"), val(&rd, "metrics/decisions/deny_dropped")), (Some(41), Some(2)));
+}
+
 #[test]
 fn a_part_that_is_not_compiled_in_has_no_node() {
     let v = words(12);
@@ -236,6 +268,7 @@ fn a_part_that_is_not_compiled_in_has_no_node() {
         wake: 0,
         wake_sources: 0,
         wake_source_name,
+        decisions: true,
     };
     build(&w, shape).0.unwrap();
     let rd = Reader::open(Region::from_atomics(&v), Class::Public).unwrap();
@@ -681,8 +714,8 @@ fn the_perfetto_trace_has_a_counter_track_per_node() {
     view::trace_end(&mut out).unwrap();
     assert!(out.starts_with("{\"traceEvents\":[\n{\"name\":\"process_name\""));
     assert!(out.ends_with("\n]}\n"));
-    // One sample per node per pass: lost, unknown_rule, one per rule, twice.
-    assert_eq!(out.matches("\"ph\":\"C\"").count(), 2 * (2 + rule_count()));
+    // One sample per node per pass: recorded, deny_dropped, lost, unknown_rule, one per rule, twice.
+    assert_eq!(out.matches("\"ph\":\"C\"").count(), 2 * (4 + rule_count()));
     assert!(out.contains(
         ",\n{\"name\":\"metrics/decisions/by_rule/wake-placement\",\"ph\":\"C\",\"ts\":250123.456,\"pid\":0,\"args\":{\"v\":7}}"
     ));

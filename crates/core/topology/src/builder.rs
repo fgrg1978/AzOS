@@ -2226,6 +2226,9 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.push_task(MaybeStr::from_bytes(TASK_ZENOHD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, ZENOHD_CAPS)
             .expect("default_minimal_topology: ZENOHD.ELF push failed");
         topo.set_last_task_mem_pages(ZENOHD_MEM_PAGES);
+        // Its receipts are its own decisions (the derive of each warrant it
+        // hands out), which its export-only right reads only if they export.
+        topo.set_last_task_export_decisions(true);
         topo.set_last_task_start(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }
@@ -2293,6 +2296,9 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.push_task(MaybeStr::from_bytes(TASK_MCPD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, MCPD_CAPS)
             .expect("default_minimal_topology: MCPD.ELF push failed");
         topo.set_last_task_mem_pages(MCPD_MEM_PAGES);
+        // Its receipts are its own decisions (the derive of each warrant it
+        // hands out), which its export-only right reads only if they export.
+        topo.set_last_task_export_decisions(true);
         topo.set_last_task_start(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }
@@ -3901,9 +3907,11 @@ pub const TASK_DECISD_IMAGE: &[u8] = b"DECISD.ELF";
 pub const TASK_MEMPRESS_IMAGE: &[u8] = b"MEMPRESS.ELF";
 /// Frame budget of `DECISD.ELF`: image, stack and page tables (46 pages), and
 /// its static table of decoded records and the copy it reads them into
-/// (each Kconfig `DECISION_VIEW_ROWS` records); no heap.
-const DECISD_MEM_PAGES: u32 =
-    46 + 2 * (azos_decision::VIEW_ROWS * azos_decision::PROVENANCE_SIZE).div_ceil(4096) as u32;
+/// (each Kconfig `DECISION_VIEW_ROWS` records), and the same of the receipts
+/// handed to ring 3; no heap.
+const DECISD_MEM_PAGES: u32 = 46
+    + 2 * (azos_decision::VIEW_ROWS * azos_decision::PROVENANCE_SIZE).div_ceil(4096) as u32
+    + 2 * (azos_decision::OWNED_ROWS * azos_decision::OWNED_SIZE).div_ceil(4096) as u32;
 /// `DECISD.ELF`'s authority: the right to serve `endpoint.decisions`, and the
 /// records it serves: the introspection tree's admin region (a record's
 /// subject may be a task), granted against the task view, which the row lists

@@ -96,10 +96,10 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `WHY.ELF` | `userspace/services/why` | by the shell | nothing | `endpoint.decisions`, `endpoint.rpc-decisions` | W both, R `entropy`, R `/fat` (its own directory: the crash dumps on the volume), R+M `MemObj inspect.public` (Kconfig `INSPECT`, not under `CONSOLE_LOCKDOWN`) |
 | `PKGD.ELF` | `userspace/services/pkgd` | every hardware class but embedded | `endpoint.packages` (`Packages`) | `ota`, a pinned HTTPS source (a TCP socket, by its seccomp profile) | R `endpoint.packages`, RW `/fat/PKG`, R `ota`, R `entropy`, R `/fat` (its own directory: the signed topology it judges a package against; `/fat/PKG` beneath it is its write tree) |
 | `PKG.ELF` | `userspace/services/pkg` | by the shell | nothing | `endpoint.packages` | W `endpoint.packages`, `ROOT_RO` (it opens the package file the user names) |
-| `RPCSRV.ELF` | `userspace/services/rpcsrv` | with Kconfig `RPC_PEER_NODE` set | `endpoint.rpc-*` proxies | the real endpoints it exports | R `endpoint.rpc-decisions`, W+transfer `endpoint.decisions`, R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.rpc` |
+| `RPCSRV.ELF` | `userspace/services/rpcsrv` | with Kconfig `RPC_PEER_NODE` set | `endpoint.rpc-*` proxies | the real endpoints it exports | R `endpoint.rpc-decisions`, W+transfer `endpoint.decisions` (export-only: the kernel's sticky badge), R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.rpc` |
 | `RPCQUIC.ELF` | `userspace/services/rpcquic` | with Kconfig `RPC_QUIC` | nothing | UDP to `rpcsrv`, QUIC to the peer | R `entropy` |
-| `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions`, R `entropy` |
-| `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions`, R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.mcp` |
+| `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions` (export-only), R `entropy`; `export_decisions = true` |
+| `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions` (export-only), R `entropy`, R `linkkey` (`node_key` only), R+M `MemObj inspect.mcp`; `export_decisions = true` |
 | `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock`, R+M `MemObj inspect.clock` |
 | `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default y but on `MICRO`, certifiable and embedded-profile builds) | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), RW `/fat` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
 | `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default n) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
@@ -116,7 +116,7 @@ The interfaces the services share, from `userspace/lib/`:
 |---|---|---|---|
 | `Names` | `0x4E41_4D45` | `userspace/lib/names` | `lookup`, `who_serves` |
 | `Terminal` | `0x5445_524D` | `userspace/lib/term` | `size`, `set_size`, `set_mode`, `set_echo`, `set_foreground`, `set_prompt`, `begin_line`, `redraw`, `read_event`, `line_chunk`, `history`, `hangup` |
-| `Decisions` | `0x4445_4349` | `userspace/lib/decisions` | `query`, `get` |
+| `Decisions` | `0x4445_4349` | `userspace/lib/decisions` | `query`, `get`, `sealed`, `resolve` |
 | `Login` | `0x4C4F_474E` | `userspace/lib/login` | `state`, `login`, `end` |
 | `Packages` | `0x504B_4753` | `userspace/lib/packages` | `admit`, `install`, `remove`, `installed`, `update`, `fetch`, `fetch_update` |
 | `Input` | `0x494E_5054` | `crates/core/devif/src/input.rs` | `take_focus`, `release`, `trusted`, `status` |
@@ -558,13 +558,22 @@ against. For each request it waits for the refresh that began after it and reads
 records again, so a request sees the decisions of the moment it is made. `query` returns the ids that pass
 a filter, `get` returns one part of one record, `sealed` whether the record is in the sealed security
 log and which seal of the boot covers it (Kconfig `DECISD_SEAL_MARK`: its row also maps `MemObj
-klog.sec` read-only, the security ring alone, and none of the kernel's other records).
+klog.sec` read-only, the security ring alone, and none of the kernel's other records),
+and `resolve` the record a task's receipt names (`decisions/owned/<n>`, Kconfig
+`DECISION_OWN_IDS`), for the task it was handed to only. A caller reads every Domain's
+records, so the neverallow rule `decision-records-readers` names who may hold the call right. A
+call through a gateway's export-only right (the sticky badge `DECISIONS_EXPORT_BADGE` the kernel
+stamps on the lend right of `endpoint.decisions`, kept by every copy) is answered from
+`decisions/export/<n>` alone: the records of the Domains whose rows say `export_decisions = true`.
+RPCSRV, ZENOHD and MCPD therefore forward no other Domain's record; ZENOHD's and MCPD's own rows
+export, since their receipts are their own decisions.
 
 **why** is the client: a std program. It holds the call right
 on `endpoint.decisions` and prints the chain a record holds: rule, verdict, subject, the
 numbers the rule compared, the capability slot, the topology row, the image hash prefix and
 the clock, then `sealed`: the seal of this boot that holds it, not yet, never or unknown. `why --remote` asks the decision server of the peer node through the proxy
-`endpoint.rpc-decisions`. `why crash [TID]` reads the minidump of a task a fault killed
+`endpoint.rpc-decisions`. `why own TID RECEIPT` prints the chain behind the receipt a
+refused task was handed (`VTP_LAST_DECISION` of its vDSO task page). `why crash [TID]` reads the minidump of a task a fault killed
 from the dump files on the volume, beneath `/fat` read-only, its own directory; a dump in a
 row's private scratch is not its to read.
 

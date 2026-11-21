@@ -165,3 +165,5 @@ qos-rt-slack-canary = ["azos_sched_core/qos-rt-slack-canary"]
 call-slot-park-canary = ["azos_devif/call-slot-park-canary"]
 # Forwarded to azos_sched_core (rt_core.rs): the call budget is not charged.
 ipc-budget-canary = ["azos_sched_core/ipc-budget-canary"]
+# Pulled in by #[path] from crates/core/sched/src/domain.rs.
+receipt-global-id-canary = []

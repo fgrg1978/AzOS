@@ -44,10 +44,14 @@
 //!
 //! `sealed` request: the id. The reply is a [`Mark`] ([`Mark::pack`]); all
 //! zero is [`Mark::Unavailable`], what a server without the log answers.
+//!
+//! `resolve` request: a task id and its receipt; reply word 0 the decision's
+//! id, 0 when unknown. A caller reads every Domain's decisions: the call right
+//! is the record-read authority (neverallow `decision-records-readers`).
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub use azos_decision::{Filter, ProvenanceRecord, PROVENANCE_SIZE, PROVENANCE_WORDS, RULES, VERDICTS, VIEW_ROWS};
+pub use azos_decision::{Filter, Owned, ProvenanceRecord, OWNED_SIZE, PROVENANCE_SIZE, PROVENANCE_WORDS, RULES, VERDICTS, VIEW_ROWS};
 pub use azos_idl::{IdlError, MsgDesc, Transport};
 use azos_idl::azos_interface;
 
@@ -82,6 +86,10 @@ pub trait Decisions {
     /// Whether decision `id` is sealed, as a [`Mark`] ([`Mark::pack`]).
     #[idempotent]
     fn sealed(&self, id: u64) -> [u64; REPLY_WORDS];
+    /// The decision receipt `id` of task `tid` (`VTP_LAST_DECISION`) names:
+    /// word 0 its id, 0 when no longer kept.
+    #[idempotent]
+    fn resolve(&self, tid: u32, id: u64) -> [u64; REPLY_WORDS];
 }
 
 /// Where a decision stands in the sealed security log.
@@ -295,6 +303,9 @@ pub trait Source {
     fn sealed(&self, _p: &ProvenanceRecord) -> Mark {
         Mark::Unavailable
     }
+    fn resolve(&self, _tid: u32, _id: u64) -> Option<u64> {
+        None
+    }
 }
 
 /// The Decisions object served from a [`Source`].
@@ -324,4 +335,18 @@ impl<S: Source> Decisions for Service<S> {
         }
         .pack()
     }
+
+    fn resolve(&self, tid: u32, id: u64) -> [u64; REPLY_WORDS] {
+        let mut out = [0u64; REPLY_WORDS];
+        if id != 0 {
+            out[0] = self.0.resolve(tid, id).unwrap_or(0);
+        }
+        out
+    }
+}
+
+/// [`Decisions::resolve`]; `Ok(None)` when no longer kept.
+pub fn resolve<C: DecisionsCall>(c: &C, tid: u32, id: u64) -> Result<Option<u64>, IdlError> {
+    let w = c.resolve(tid, id)?;
+    Ok((w[0] != 0).then_some(w[0]))
 }
