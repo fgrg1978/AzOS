@@ -2108,6 +2108,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // row and the shell's grant to start it, so a deployment that ships
     // BusyBox runs it from the shell; the gate's `linux-busybox-test` adds it
     // to a configuration without the Kconfig option.
+    #[cfg(feature = "personality-linux")]
     if BUSYBOX_ROW {
         topo.push_task(MaybeStr::from_bytes(TASK_BUSYBOX_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), BUSYBOX_PRIORITY, BUSYBOX_CAPS)
             .expect("default_minimal_topology: BUSYBOX.ELF push failed");
@@ -2566,8 +2567,9 @@ const LXTHR_INSTANCES: u16 = 2;
 /// Does the built-in topology carry the `BUSYBOX.ELF` row? With the Linux
 /// personality, when the `.config` says `BUSYBOX` (a deployment that ships
 /// it) or the gate asks for it (`linux-busybox-test`).
-pub const BUSYBOX_ROW: bool =
-    (cfg!(feature = "linux-busybox-test") || azos_limits::BUSYBOX) && azos_limits::PERSONALITY_LINUX;
+pub const BUSYBOX_ROW: bool = cfg!(feature = "personality-linux")
+    && (cfg!(feature = "linux-busybox-test") || azos_limits::BUSYBOX)
+    && azos_limits::PERSONALITY_LINUX;
 
 /// The third-party BusyBox image.
 pub const TASK_BUSYBOX_IMAGE: &[u8] = b"BUSYBOX.ELF";
@@ -2581,15 +2583,18 @@ pub const TASK_BUSYBOX_IMAGE: &[u8] = b"BUSYBOX.ELF";
 /// transient during `ls`: 259 pages, wherever the kernel places the mappings
 /// (traced on riscv64). 512 leaves room for that and one more
 /// fork level.
+#[cfg(feature = "personality-linux")]
 const BUSYBOX_MEM_PAGES: u32 = 512;
 /// Live `BUSYBOX.ELF` processes: the shell and the processes it forks count
 /// against the row (a fork child is an instance), so a pipeline of three and
 /// the shell are 4; a fork past them is refused (`Again`). The gate row
 /// `linux: fork past the row's instances` forks one more.
+#[cfg(feature = "personality-linux")]
 const BUSYBOX_INSTANCES: u16 = 4;
 /// `BUSYBOX.ELF`'s priority. Under `linux-exec-row-test` a notch away from
 /// `LXHELLO.ELF`'s, so the exec between the two rows changes it and the gate
 /// reads the exec'd image's priority (`apply_exec_row`).
+#[cfg(feature = "personality-linux")]
 const BUSYBOX_PRIORITY: u8 = if cfg!(feature = "linux-exec-row-test") { TOOL_PRIORITY - 2 } else { TOOL_PRIORITY };
 /// `BUSYBOX.ELF`'s authority: its scratch read-write, and the read-only root
 /// directory ([`ROOT_RO`]: a POSIX shell resolves every absolute path its
@@ -2597,7 +2602,7 @@ const BUSYBOX_PRIORITY: u8 = if cfg!(feature = "linux-exec-row-test") { TOOL_PRI
 /// (`linux-exec-row-test`): also `/fat` read-write and the grant to
 /// `execve` `LXHELLO.ELF`, whose own row holds only `/tmp`: the exec'd image
 /// must lose the write on `/fat` (it runs with its target row's authority).
-#[cfg(not(feature = "linux-exec-row-test"))]
+#[cfg(all(feature = "personality-linux", not(feature = "linux-exec-row-test")))]
 const BUSYBOX_CAPS: &[CapSpec] = &[BUSYBOX_SCRATCH, ROOT_RO];
 #[cfg(feature = "linux-exec-row-test")]
 const BUSYBOX_CAPS: &[CapSpec] = &[
@@ -2674,6 +2679,7 @@ const OTA_CAPS: &[CapSpec] = &[CapSpec {
 }];
 
 /// The Linux driver server skeleton's image.
+#[cfg(feature = "lx-server")]
 pub const TASK_LXSRV_IMAGE: &[u8] = b"LXSRV.ELF";
 /// Frame budget of `LXSRV.ELF`: image and stack, a 64 KiB module buffer in
 /// `.bss`, and the two module regions it maps (a few pages for the test
@@ -2824,6 +2830,7 @@ pub const LXHELLO_ROW: bool = cfg!(feature = "linux-abi-test") && azos_limits::P
 /// and data+bss pages (`userspace/services/lxrt`, about 32 KiB), the page
 /// tables of the window it is mapped in, and the stack it grows on the
 /// program's own stack. 0 with the in-kernel personality.
+#[cfg(feature = "personality-linux")]
 const LINUX_RUNTIME_PAGES: u32 = if azos_limits::PERSONALITY_LINUX_RUNTIME { 16 } else { 0 };
 
 /// The Linux personality's test image, gate only.
@@ -2895,6 +2902,7 @@ const COREUTIL_SCRATCH: CapSpec = scratch(b"/tmp/COREUTIL");
 const KIBI_SCRATCH: CapSpec = scratch(b"/tmp/KIBI");
 #[cfg(feature = "linux-abi-test")]
 const LXHELLO_SCRATCH: CapSpec = scratch(b"/tmp/LXHELLO");
+#[cfg(feature = "personality-linux")]
 const BUSYBOX_SCRATCH: CapSpec = scratch(b"/tmp/BUSYBOX");
 #[cfg(feature = "linux-threads-test")]
 const LXTHR_SCRATCH: CapSpec = scratch(b"/tmp/LXTHR");

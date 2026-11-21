@@ -281,6 +281,7 @@ dependencies = [
  "azos_abi",
  "azos_crypto",
  "azos_decision",
+ "azos_devif",
  "azos_hwbus_match",
  "azos_limits_sys",
  "azos_rings",

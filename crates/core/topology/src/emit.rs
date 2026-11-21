@@ -172,6 +172,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if t.restart != RestartPolicy::OnFailure { writeln!(out, "restart = \"{}\"", t.restart.as_str())?; }
         if !t.abi.is_native() { writeln!(out, "abi = \"{}\"", t.abi.name())?; }
         if t.timer_slack { writeln!(out, "timer_slack = true")?; }
+        #[cfg(feature = "foreign-drivers-lx")]
         if !t.lx_class.is_empty() { writeln!(out, "lx_class = \"{}\"", quoted(&t.lx_class)?)?; }
         if t.place.host != Host::Ring3 { writeln!(out, "place = \"{}\"", t.place.host.as_str())?; }
         if t.place.stateless { writeln!(out, "stateless = true")?; }
@@ -475,6 +476,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if x.restart != y.restart { return Some("task restart"); }
         if x.abi != y.abi { return Some("task abi"); }
         if x.timer_slack != y.timer_slack { return Some("task timer_slack"); }
+        #[cfg(feature = "foreign-drivers-lx")]
         if x.lx_class != y.lx_class { return Some("task lx_class"); }
         if x.place != y.place { return Some("task placement"); }
         if x.shadow != y.shadow { return Some("task shadow"); }

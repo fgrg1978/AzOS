@@ -379,10 +379,11 @@ stream-hash-nocheck-canary = ["stream-hash-flip-canary"]
 # unassigned and the kernel cannot make ring-3 memory executable at all.
 module-loader = []
 # The Linux part of the module loader (L0b): the module digest table
-# `$AZOS_OUT/build/module_hashes*.rs` the two calls check a `.ko` against. On
+# `$AZOS_OUT/build/module_hashes*.rs` the two calls check a `.ko` against, the
+# hardware bus's foreign classes and the topology's `lx_class` rows. On
 # with Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON (kernel feature
 # `lx-server`).
-lx-loader = ["module-loader", "azos_personality/foreign-drivers-lx"]
+lx-loader = ["module-loader", "azos_personality/foreign-drivers-lx", "azos_drv_bus/foreign-drivers", "azos_topology/foreign-drivers-lx"]
 # Kconfig AZ_MODULES: the same two calls admit a native driver module (`.az`)
 # by its signature (`azos_azmod::kernel_verdict`, a module key), not by a
 # row of the digest table, so a module changes without a kernel rebuild. No

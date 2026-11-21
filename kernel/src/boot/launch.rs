@@ -97,9 +97,13 @@ fn is_console_row(r: &azos_topology::TaskSpec) -> bool {
 
 /// A Linux class server (`lx_class`) starts only once the hardware bus has
 /// bound a device one of that class's ids matched.
+#[cfg(feature = "lx-server")]
 fn launch_row_wanted(r: &azos_topology::TaskSpec) -> bool {
-    r.lx_class.is_empty()
-        || (azos_limits::FOREIGN_DRIVERS_LX && azos_drv_bus::hwbus::with(|b| b.linux_class_wanted(r.lx_class.as_str())))
+    r.lx_class.is_empty() || azos_drv_bus::hwbus::with(|b| b.foreign_class_bound(r.lx_class.as_str()).is_some())
+}
+#[cfg(not(feature = "lx-server"))]
+fn launch_row_wanted(_: &azos_topology::TaskSpec) -> bool {
+    true
 }
 
 /// The rows to start at boot, in the order to start them, handed to `f` with
@@ -208,6 +212,7 @@ pub(crate) fn boot_launch_task(_: usize) {
                 core::str::from_utf8(c.path()).unwrap_or("?"));
         }
     }
+    #[cfg(feature = "lx-server")]
     for r in topo.tasks().iter().filter(|r| r.start && !launch_row_wanted(r)) {
         kprintln!("[DRVLAUNCH] {} waits: no device of Linux class {} was admitted",
             r.name.as_str(), r.lx_class.as_str());

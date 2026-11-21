@@ -58,7 +58,7 @@
 #![deny(missing_docs)]
 
 /// The contract's API level: bumped with a removed or changed public item (tools/lint/api_surface.py).
-pub const API_LEVEL: u16 = 2;
+pub const API_LEVEL: u16 = 3;
 
 pub mod apply;
 pub mod boot_admission;
@@ -159,6 +159,7 @@ pub enum AdmissionError {
     ForeignRowHoldsHardware,
     /// A row with `lx_class` (a Linux driver server) holds anything but
     /// directory trees and read-only entropy, sensor or clock endpoints.
+    #[cfg(feature = "foreign-drivers-lx")]
     LinuxServerRowHoldsEffect,
     /// An `imports` name is empty, too long, outside `[A-Za-z0-9_-]`, or listed
     /// twice in one row.

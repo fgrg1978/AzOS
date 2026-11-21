@@ -107,6 +107,10 @@ pub enum ParseError {
     /// `raise_effect` names a class below the one the IDL declares for the
     /// op ([`check_effect_raise`]).
     EffectLowered,
+    /// `lx_class` in a build without the lx driver environment (Kconfig
+    /// `FOREIGN_DRIVERS_LX`): no server of the row's class could ever start,
+    /// so the file is refused instead.
+    ForeignDriversOff,
 }
 
 impl ParseError {
@@ -139,6 +143,7 @@ impl ParseError {
             ParseError::OptNotScalar => (23, 0),
             ParseError::Reserved => (24, 0),
             ParseError::EffectLowered => (25, 0),
+            ParseError::ForeignDriversOff => (26, 0),
         };
         error << 16 | value
     }
@@ -1244,6 +1249,7 @@ pub fn parse_caps<'a>(
                 topology.set_last_task_restart(current_task_restart);
                 topology.set_last_task_abi(current_task_abi).map_err(ParseError::Admission)?;
                 topology.set_last_task_timer_slack(current_task_timer_slack);
+                #[cfg(feature = "foreign-drivers-lx")]
                 if !current_task_lx_class.is_empty() {
                     topology.set_last_task_lx_class(current_task_lx_class).map_err(ParseError::Admission)?;
                 }
@@ -1448,6 +1454,7 @@ pub fn parse_caps<'a>(
         topology.set_last_task_restart(current_task_restart);
         topology.set_last_task_abi(current_task_abi).map_err(ParseError::Admission)?;
         topology.set_last_task_timer_slack(current_task_timer_slack);
+        #[cfg(feature = "foreign-drivers-lx")]
         if !current_task_lx_class.is_empty() {
             topology.set_last_task_lx_class(current_task_lx_class).map_err(ParseError::Admission)?;
         }
@@ -1796,6 +1803,15 @@ fn handle_task_kv<'a>(
         // This row serves a Linux driver class; the kernel starts it
         // only when an id of that class matched a device the hardware bus
         // admitted. A quoted word, nothing after it.
+        #[cfg(not(feature = "foreign-drivers-lx"))]
+        "lx_class" => {
+            let _ = lx_class;
+            if cfg!(feature = "lx-off-ignored-canary") {
+                return Ok(());
+            }
+            Err(ParseError::ForeignDriversOff)
+        }
+        #[cfg(feature = "foreign-drivers-lx")]
         "lx_class" => {
             let (v, tail) = parse_quoted_string(after, crate::types::DEVICE_DRIVER_MAX)?;
             if !skip_inline_ws(tail).is_empty() {
