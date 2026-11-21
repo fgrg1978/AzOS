@@ -467,7 +467,7 @@ endif
 AARCH64_PG_TABLE  := $(subst -,_,$(AARCH64_PG_SUFFIX))
 UTGT_AARCH64      := $(OUT_TGT)/user-aarch64$(AARCH64_PG_SUFFIX)
 AARCH64_UFLAGS     = --target $(USER_SPECS)/$(TARGET_AARCH64).json \
-	--config 'target.$(TARGET_AARCH64).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)"$(AARCH64_PG_LINK)$(if $(AARCH64_USER_ISA),$(comma)$(AARCH64_USER_ISA))]'
+	--config 'target.$(TARGET_AARCH64).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)"$(AARCH64_PG_LINK)$(SYSIMG_RUSTFLAG)$(if $(AARCH64_USER_ISA),$(comma)$(AARCH64_USER_ISA))]'
 AARCH64_DIR    := $(OUT_BUILD)/aarch64$(AARCH64_PG_SUFFIX)
 HELLO_ELF_AARCH64     := $(AARCH64_DIR)/hello.elf
 LXHELLO_ELF_AARCH64   := $(AARCH64_DIR)/lxhello.elf
@@ -546,6 +546,21 @@ VSBENCH_ELF_AARCH64   := $(AARCH64_DIR)/vsbench.elf
 # one that would have matched the duplicate. `-not -name '* [0-9]*'` drops
 # any name with a space then a digit, the shape every one of these
 # duplicates takes; it does nothing when no duplicate exists.
+# Kconfig SHARED_SYSIMAGE: every ring-3 Rust image is linked without LTO
+# through tools/build/sysimage_ld.py, which records the link for the system
+# image step (mk/images.mk, tools/build/sysimage_link.py). Off, nothing here
+# changes the build.
+SYSIMG_ON := $(shell sed -n 's/^CONFIG_SHARED_SYSIMAGE=y$$/y/p' '$(KCONFIG_CONFIG)' 2>/dev/null)
+SYSIMG_RECORDS := $(OUT_BUILD)/sysimg/link
+# A program Kconfig SYSIMAGE_STATIC names is built as with the option off
+# (`SYSIMG_CLIENT :=` on its targets, mk/system.mk).
+SYSIMG_CLIENT = $(SYSIMG_ON)
+SYSIMG_ENV = $(if $(SYSIMG_CLIENT),CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 AZOS_SYSIMG_RECORD='$(SYSIMG_RECORDS)' )
+SYSIMG_RUSTFLAG = $(if $(SYSIMG_CLIENT),$(comma)"-C"$(comma)"linker=$(CURDIR)/tools/build/sysimage_ld.py")
+# The link mode, a prerequisite of every ring-3 ELF (LIBSYS_SRC): turning the
+# option on or off relinks them all.
+SYSIMG_MODE := $(OUT_BUILD)/sysimage.mode
+SYSIMG_MODE_WORD := $(if $(SYSIMG_ON),no-lto cgu=1 sysimage_ld static=$(subst ",,$(shell sed -n 's/^CONFIG_SYSIMAGE_STATIC=//p' '$(KCONFIG_CONFIG)' 2>/dev/null)))
 LIBSYS_DIR := crates/core/libsys
 # The ring-3 server runtime (userspace/lib/srv), for the images built on it.
 SRV_SRC = userspace/lib/srv/Cargo.toml $(wildcard userspace/lib/srv/src/*.rs)
@@ -555,7 +570,7 @@ LIBSYS_SRC := $(LIBSYS_DIR)/Cargo.toml $(LIBSYS_DIR)/src/lib.rs \
               crates/core/rings/Cargo.toml $(shell find crates/core/rings/src -name '*.rs' -not -name '* [0-9]*') \
               crates/core/ktest/Cargo.toml $(shell find crates/core/ktest/src -name '*.rs' -not -name '* [0-9]*') \
               crates/core/libsys-macros/Cargo.toml $(shell find crates/core/libsys-macros/src -name '*.rs' -not -name '* [0-9]*') \
-              Cargo.toml userspace/rustc_stable_metadata.py
+              Cargo.toml userspace/rustc_stable_metadata.py $(SYSIMG_MODE)
 # (libsys takes `azos_abi` from the root workspace manifest, so the abi
 # sources and that manifest are prerequisites of every ring-3 ELF as well, and
 # so is the rustc wrapper below, which decides their bytes.)
@@ -603,12 +618,12 @@ RV_USER_ISA = $(if $(shell grep -qs '^CONFIG_ARCH_RISCV64=y$$' '$(RV_USER_KCONFI
 # stack an image asks for, `-z stack-size`) is tracked by cargo itself.
 # The dated toolchain of rust-toolchain.toml, for every explicit `cargo +<channel>`.
 RUST_CHANNEL := $(shell sh tools/lib/rust_channel.sh)
-USPACE_BUILD := RUSTC_WRAPPER='$(CURDIR)/userspace/rustc_stable_metadata.py' $(BUILDQ_BIN) $(CARGO) +$(RUST_CHANNEL) build --release -Zjson-target-spec
+USPACE_BUILD = $(SYSIMG_ENV)RUSTC_WRAPPER='$(CURDIR)/userspace/rustc_stable_metadata.py' $(BUILDQ_BIN) $(CARGO) +$(RUST_CHANNEL) build --release -Zjson-target-spec
 # Each ISA's target and rustflags: the wrapper's digest (above) and the Kconfig
 # codegen flags. A recipe adds exactly one of RV_UFLAGS, AARCH64_UFLAGS and
 # X86_64_UFLAGS after $(USPACE_BUILD).
 RV_UFLAGS = --target $(USER_SPECS)/$(TARGET_RISCV64_USER).json \
-	--config 'target.$(TARGET_RISCV64_USER).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)"$(if $(RV_USER_ISA),$(comma)$(RV_USER_ISA))]'
+	--config 'target.$(TARGET_RISCV64_USER).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)"$(SYSIMG_RUSTFLAG)$(if $(RV_USER_ISA),$(comma)$(RV_USER_ISA))]'
 
 # ── The native SDK (plan phase 6, item 2) ───────────────────────────────────
 # A Rust `std` program for `<isa>-unknown-azos` (sdk/targets): `std` is built
@@ -1027,7 +1042,7 @@ QEMU_X86_64_FLAGS := -M microvm -cpu $(QEMU_X86_64_CPU) -nographic -no-reboot \
 TARGET_X86_64 := x86_64-unknown-azos
 X86_64_DIR    := $(OUT_BUILD)/x86_64
 X86_64_UFLAGS  = --target $(USER_SPECS)/$(TARGET_X86_64).json \
-	--config 'target.$(TARGET_X86_64).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)","--cfg=curve25519_dalek_backend=\"serial\"",'"$$(python3 $(CURDIR)/tools/build/kconfig_to_cargo.py --user-rustflags --toml $(X86_64_KCONFIG))"']'
+	--config 'target.$(TARGET_X86_64).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)"$(SYSIMG_RUSTFLAG),"--cfg=curve25519_dalek_backend=\"serial\"",'"$$(python3 $(CURDIR)/tools/build/kconfig_to_cargo.py --user-rustflags --toml $(X86_64_KCONFIG))"']'
 X86_64_UBUILT := $(TARGET_X86_64)/release
 HELLO_ELF_X86_64     := $(X86_64_DIR)/hello.elf
 SYSTEST_ELF_X86_64   := $(X86_64_DIR)/syscall_test.elf

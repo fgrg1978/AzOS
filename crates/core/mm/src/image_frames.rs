@@ -94,6 +94,7 @@ pub struct ImagePages {
     meta: usize,
     n: u16,
     shared: u16,
+    sealed: u16,
 }
 
 impl ImagePages {
@@ -104,6 +105,9 @@ impl ImagePages {
     /// Frames these records keep allocated: the record frame, the templates
     /// and the shared frames (each of which a running task may also hold).
     pub fn frames_held(&self) -> u32 { 1 + self.n as u32 }
+    /// Pages of the range that were a sealed run's (the system image's
+    /// window), left out: the spawn maps the window again itself.
+    pub fn sealed(&self) -> u32 { self.sealed as u32 }
 
     fn records(&self) -> &[[u64; 2]] {
         // SAFETY: `meta` is a frame `capture` allocated and filled with `n`
@@ -132,13 +136,18 @@ pub fn capture(user_pt: usize, lo: usize, hi: usize, max_frames: u32) -> Option<
     let pages = (hi - lo) / PAGE_SIZE;
     if pages > MAX_PAGES || (pages as u32).saturating_add(1) > max_frames { return None; }
     let meta = pmm::alloc_page().ok()?.as_usize();
-    let mut kept = ImagePages { meta, n: 0, shared: 0 };
+    let mut kept = ImagePages { meta, n: 0, shared: 0, sealed: 0 };
     let recs = phys_to_virt(meta) as *mut [u64; 2];
     let mut va = lo;
     while va < hi {
         let Some(pte) = user_leaf(user_pt, va) else { va += PAGE_SIZE; continue };
         let perms = ARCH.pte_perms(pte);
         let phys = ARCH.pte_phys(pte);
+        if crate::sealed::contains(phys) {
+            kept.sealed += 1;
+            va += PAGE_SIZE;
+            continue;
+        }
         if !perms.user || ARCH.pte_is_cow(pte) || pmm::frame_index(phys).is_none() {
             release(kept);
             return None;

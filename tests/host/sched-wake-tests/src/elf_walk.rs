@@ -20,8 +20,9 @@ const RW: u32 = 6;
 const ABI_TYPE: u32 = 0x4157;
 const ABI_TYPE_PRE_V1: u32 = 0x4156;
 const ABI: Version = Version::new(1, 2);
+const SYSIMAGE_TYPE: u32 = 0x4158;
 
-fn params(machine: u16, refuse_exec_headers: bool) -> ImageParams {
+pub(super) fn params(machine: u16, refuse_exec_headers: bool) -> ImageParams {
     ImageParams {
         machine,
         limits: SegLimits { guard_limit: 0x1_0000, low_max: 0x0200_0000, page_size: 4096 },
@@ -29,15 +30,17 @@ fn params(machine: u16, refuse_exec_headers: bool) -> ImageParams {
         abi_note_type: ABI_TYPE,
         abi_note_type_pre_v1: ABI_TYPE_PRE_V1,
         abi: ABI,
+        sysimage_note_type: SYSIMAGE_TYPE,
+        sysimage: None,
     }
 }
 
 /// `(p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz)`.
-type Ph = (u32, u32, u64, u64, u64, u64);
+pub(super) type Ph = (u32, u32, u64, u64, u64, u64);
 
 /// A 64-bit little-endian image of `len` bytes: the ELF header, then the
 /// program headers at offset 64.
-fn image(machine: u16, entry: u64, phs: &[Ph], len: usize) -> Vec<u8> {
+pub(super) fn image(machine: u16, entry: u64, phs: &[Ph], len: usize) -> Vec<u8> {
     let mut b = vec![0u8; len];
     b[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
     b[4] = 2;
