@@ -197,6 +197,24 @@ fn task_subreaper(op: u64) -> isize {
     sys::invoke(sys::invoke_abi::DOMAIN_SELF.as_raw(), sys::invoke_abi::DOMAIN_SUBREAPER, [op, 0, 0, 0]).0
 }
 
+/// **A refused task reads its own receipt** (`VTP_LAST_DECISION`): a child
+/// that pledged away the read class is refused twice and finds its Domain's
+/// receipts 1 and 2 in its vDSO task page, not a record's id. First, so the
+/// QEMU row reads it before any other check runs.
+fn check_own_receipt() {
+    let pid = spawn_child(&[b"receipt"]);
+    expect_true(b"receipt: spawn a child that is refused twice", pid > 0);
+    if pid <= 0 {
+        return;
+    }
+    let mut note = 0;
+    let mut deadline = Deadline::in_ms(20_000);
+    while !deadline.expired() && shared::wait_child(pid as u32, &mut note) <= 0 {
+        sys::sleep(1);
+    }
+    expect_eq(b"receipt: its own receipts 1 and 2 in its vDSO page", note as isize, shared::RECEIPT_OK as isize);
+}
+
 /// A plain boolean assertion with no syscall return to show.
 fn expect_true(name: &[u8], ok: bool) {
     report(name, ok, if ok { 0 } else { -1 });
@@ -218,6 +236,7 @@ fn abitest_main() -> ! {
         finish();
     }
 
+    check_own_receipt();
     check_process();
     // Chain E commit 8: the native syscall register contract. Early, before
     // any check leaves a child behind.

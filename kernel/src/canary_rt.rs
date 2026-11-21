@@ -500,6 +500,10 @@ pub(crate) const NAMES: &[&str] = &[
     // dispatch.rs `fast_ipc_reply_words`: the register reply answers a call with a
     // ceiling (ktest `ipc_chain_register_reply_of_a_deadline_call_is_refused`).
     "ipc-reg-reply-canary",
+    // sched/domain.rs `hand_out`: a refusal's receipt is the record's id, a
+    // count over every Domain (gate row `receipts: a refused task's own
+    // receipt canary`, abitest `check_own_receipt`).
+    "receipt-global-id",
     // crates/core/ipc/src/fastcall.rs `post_canceled`: a withdrawn call's server is not told
     // (ktest `ipc_chain_cancel_notice_reaches_the_server`).
     "ipc-cancel-notice-canary",
