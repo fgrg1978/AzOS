@@ -5,8 +5,10 @@
 RISC-V test programs (userspace/tests/hello/hello.S, syscall_test/test.S), so
 that no syscall number is restated in assembly.
 
-NAME is a `SYS_*` constant of crates/core/abi/src/syscall_nr.rs, or one of the
-derived words below (read from crates/core/abi/src/invoke.rs and cap.rs):
+NAME is a `SYS_*` constant of crates/core/abi/src/syscall_nr.rs, which also
+defines `VDSO_ENTRY_<NAME>`, the user address of its vDSO entry (the programs
+branch there instead of trapping themselves: Kconfig SYSCALL_VDSO_ONLY), or
+one of the derived words below (read from crates/core/abi/src/invoke.rs and cap.rs):
 
   INVOKE_CONSOLE_WRITE   INVOKE_REGS | LOG_CONSOLE_WRITE (the op word)
   CONSOLE_TYPE           ty::CONSOLE.raw() (pinned by tests/host/abi-tests)
@@ -25,15 +27,25 @@ import azos_tools  # noqa: E402
 ROOT = Path(azos_tools.ROOT).resolve()
 NR = (ROOT / "crates/core/abi/src/syscall_nr.rs").read_text()
 INV = (ROOT / "crates/core/abi/src/invoke.rs").read_text()
+VDSO = (ROOT / "crates/core/abi/src/vdso.rs").read_text()
 
 
 def const(src, name):
-    m = re.search(r"^\s*pub const %s: u\d+ = ([^;]+);" % re.escape(name), src, re.M)
+    m = re.search(r"^\s*pub const %s: (?:u\d+|usize) = ([^;]+);" % re.escape(name), src, re.M)
     if not m:
         sys.exit("syscall_defs: no constant %s" % name)
     e = m.group(1).strip()
     m2 = re.fullmatch(r"1 << (\d+)", e)
-    return 1 << int(m2.group(1)) if m2 else int(e, 0)
+    return 1 << int(m2.group(1)) if m2 else int(e.replace("_", ""), 0)
+
+
+def vdso_entry(nr):
+    """`azos_abi::vdso::syscall_entry(nr)`."""
+    m = re.search(r"^pub const VDSO_CODE_VA: usize = VDSO_USER_BASE \+ VDSO_CODE_OFFSET;", VDSO, re.M)
+    if not m:
+        sys.exit("syscall_defs: VDSO_CODE_VA is no longer VDSO_USER_BASE + VDSO_CODE_OFFSET")
+    base = const(VDSO, "VDSO_USER_BASE") + const(VDSO, "VDSO_CODE_OFFSET")
+    return base + nr * const(VDSO, "VDSO_SYSCALL_STRIDE")
 
 
 KINDS = {"Endpoint": 1, "MemObj": 2, "Queue": 3, "Port": 4, "Domain": 5, "Node": 6, "Device": 7, "Log": 8}
@@ -53,6 +65,7 @@ out = []
 for n in sys.argv[1:]:
     if n.startswith("SYS_"):
         v = const(NR, n)
+        out.append("--defsym VDSO_ENTRY_%s=%d" % (n, vdso_entry(v)))
     elif n == "INVOKE_CONSOLE_WRITE":
         v = const(INV, "INVOKE_REGS") | op_const(INV, "LOG_CONSOLE_WRITE")
     elif n.startswith("INVOKE_"):

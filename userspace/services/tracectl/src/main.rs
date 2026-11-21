@@ -171,16 +171,27 @@ fn err(msg: &[u8]) {
 /// A file written whole: made when missing, cut to zero.
 const REWRITE: sys::OpenFlags = sys::OpenFlags::WRITE.union(sys::OpenFlags::CREATE).union(sys::OpenFlags::TRUNCATE);
 
-/// The task's root `Cap<Dir>`, which every file is opened beneath; the exit
-/// code (after saying so) when its row grants none.
+/// The row's own directory, the one tree it holds: every file is opened
+/// beneath it.
+const OWN: &[u8] = b"/fat";
+
+/// The row's own `Cap<Dir>`; the exit code (after saying so) when its row
+/// grants none.
 fn root_dir() -> Result<CapRef<'static, Dir>, i32> {
-    sys::fs::root().map_err(|e| err_rc(b"root directory", -(e.code() as isize)))
+    sys::fs::own_dir().map_err(|e| err_rc(b"directory", -(e.code() as isize)))
 }
 
-/// Open `path` (not NUL-terminated; a leading `/` names the same file as none)
-/// beneath `root`: `NODE_OPENAT`. A name of 64 bytes or more is `Invalid`.
+/// The name beneath [`OWN`] of `path` (not NUL-terminated): an absolute path
+/// beneath it, or a relative name, which is beneath it already. `None` for an
+/// absolute path elsewhere.
+pub(crate) fn beneath_own(path: &[u8]) -> Option<&[u8]> {
+    if path.first() == Some(&b'/') { sys::name_beneath(OWN, path) } else { Some(path) }
+}
+
+/// Open `path` ([`beneath_own`]) beneath `root`: `NODE_OPENAT`. A name of 64
+/// bytes or more, or a path outside the directory, is `Invalid`.
 fn open_beneath(root: CapRef<'_, Dir>, path: &[u8], flags: sys::OpenFlags) -> Result<Cap<File>, sys::call_error::FsError> {
-    let path = sys::below_root(path);
+    let path = beneath_own(path).ok_or(sys::call_error::FsError::Invalid)?;
     let mut p = [0u8; 64];
     if path.len() >= p.len() {
         return Err(sys::call_error::FsError::Invalid);

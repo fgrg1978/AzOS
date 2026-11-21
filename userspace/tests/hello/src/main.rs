@@ -67,7 +67,8 @@ fn sc(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     unsafe {
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             in("x8") nr,
             inlateout("x0") a0 => ret,
             in("x1") a1,
@@ -76,13 +77,17 @@ fn sc(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             lateout("x7") _, lateout("x8") _, lateout("x9") _, lateout("x10") _,
             lateout("x11") _, lateout("x12") _, lateout("x13") _, lateout("x14") _,
             lateout("x15") _, lateout("x16") _, lateout("x17") _,
+            out("x30") _,
             options(nostack),
         );
         // x86_64: rax = number, rdi rsi rdx r10 = arguments; `syscall` writes
         // rcx and r11.
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(nr),
             inlateout("rax") nr => ret,
             in("rdi") a0,
             in("rsi") a1,
@@ -90,6 +95,7 @@ fn sc(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             in("r10") a3,
             lateout("rcx") _,
             lateout("r11") _,
+            out("r12") _,
             options(nostack),
         );
     }
@@ -107,14 +113,18 @@ fn exit(code: u64) -> ! {
     unsafe {
         #[cfg(target_arch = "aarch64")]
         core::arch::asm!(
-            "svc #0",
+            "blr {entry}",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_EXIT),
             in("x8") SYS_EXIT,
             in("x0") code,
             options(nostack, noreturn),
         );
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
-            "syscall",
+            "lea r12, [rip + 2f]",
+            "jmp {entry}",
+            "2:",
+            entry = in(reg) azos_abi::vdso::syscall_entry(SYS_EXIT),
             in("rax") SYS_EXIT,
             in("rdi") code,
             options(nostack, noreturn),

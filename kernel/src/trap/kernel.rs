@@ -146,6 +146,16 @@ impl<F: ArchFrame> SyscallServices<F> for Kernel {
     }
 
     #[inline(always)]
+    fn call_site_ok(num: u64, pc: u64) -> bool {
+        azos_syscall::handlers::native_call_site_ok(num, pc)
+    }
+
+    #[inline(always)]
+    fn call_site_refused(num: u64, pc: u64) -> i64 {
+        azos_syscall::handlers::refuse_raw_syscall(num, pc)
+    }
+
+    #[inline(always)]
     fn shortcut(num: u64) -> Option<i64> {
         match azos_syscall::syscall_register_only(num) {
             SyscallEntry::Done(r) => Some(r),

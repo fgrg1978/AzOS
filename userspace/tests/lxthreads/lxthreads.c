@@ -648,8 +648,9 @@ int main(int argc, char **argv)
     pthread_t t[NT];
     int created = 0, joined = 0, tls_ok = 1;
     tls_var = 1;
-    shared_fd = open("/tmp/LXT", O_RDWR | O_CREAT | O_TRUNC, 0644);
-    check("open /tmp/LXT", shared_fd >= 0);
+    // The row's scratch, which the component manager makes.
+    shared_fd = open("/tmp/LXTHR/LXT", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check("open /tmp/LXTHR/LXT", shared_fd >= 0);
 
     int err = 0;
     for (long i = 0; i < NT; i++) {

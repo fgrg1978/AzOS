@@ -3576,7 +3576,9 @@ fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Threads + Uacc
     abi.write(b"\n");
 
     // 1. Syscall floor. Everything else is quoted against this, so it is
-    //    measured first and never inside another batch.
+    //    measured first and never inside another batch. On AzOS it includes
+    //    the branch into the vDSO entry and, with Kconfig SYSCALL_VDSO_ONLY,
+    //    the kernel's call-site check: compare a y and an n build.
     let t_floor = batch(N, || abi.null_syscall());
     let floor_ns = ns_per_op(t_floor, N);
     report(abi, b"syscall-floor", t_floor, N, floor_ns);

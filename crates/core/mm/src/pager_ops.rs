@@ -11,18 +11,13 @@ const MAX_PIECES: usize = 8;
 /// their object until it ends.
 const CHUNKS_FREED: usize = MAX_MAP_BYTES / (anon_obj::PER_CHUNK * PAGE_SIZE) + 2;
 
-/// Take `[s, e)` out of every mapping of the space `r`, for `munmap` and
-/// `mprotect(PROT_NONE)`. Returns the reserved pages in the range that were
-/// never committed: the caller discharges those itself, and its sweep frees
-/// (and discharges) the committed ones. Call it **before** the sweep: once
-/// it returns, no fault can commit a page in the range.
+/// Take `[s, e)` out of every mapping, for `munmap` and `mprotect(PROT_NONE)`.
 ///
-/// The slots of the anonymous pieces are emptied (their frames are the
-/// sweep's to free, their pool pages go here), and an object no mapping names
-/// any more goes with them.
-///
-/// `Full` (nothing changed) when cutting a mapping in two needs a record the
-/// space does not have.
+/// Returns reserved pages that were never committed; the caller discharges
+/// those, and its sweep frees the committed ones. Call it before the sweep:
+/// once it returns, no fault can commit a page in the range. Anonymous slots
+/// are emptied here (frames are the sweep's); an object no mapping names goes
+/// too. `Full`, nothing changed, when a split needs a record the space lacks.
 pub fn release_range(r: SpaceRef, s: usize, e: usize) -> Result<usize, MapError> {
     // A file or shared-object mapping goes whole or not at all, or the page
     // cache's count of mappings would be wrong (`MapSet::whole_cut_ok`): asked
@@ -233,17 +228,12 @@ pub(crate) enum Swap {
     Held(u32),
 }
 
-/// A copy-on-write break of the page at `va` under `root` swaps its leaf
-/// (`leaf`) from `old` to `new`, a leaf on another frame: the leaf and, for a
-/// page of an anonymous mapping of the space whose root it is (the running
-/// task's, or another task's a kernel write reaches), its slot move together,
+/// Swap the leaf at `va` from `old` to `new`, and the anonymous slot with it,
 /// under the space's lock.
 ///
-/// Not while a fork holds the space: a sibling of the forking thread may still
-/// store through a writable translation of the old frame that the fork's
-/// shootdown has not reached, and that frame is the child's from the fork on;
-/// a break then would leave the store in the child and not in the parent's new
-/// frame. The break waits for the fork's end and the store faults again.
+/// Not while a fork holds the space: a sibling may still store through a
+/// writable translation of the old frame, which is the child's from the fork
+/// on. The break waits and the store faults again.
 /// Canary `cow-break-during-fork-canary`: it goes through.
 ///
 /// Canary `cow-slot-canary`: the slot stays on the old frame.
@@ -299,20 +289,16 @@ pub(super) fn held_hook() {
 #[inline(always)]
 pub(super) fn held_hook() {}
 
-/// The fork of the parent's (`parent`) mappings into its child (`child`): the
-/// same records, each anonymous object of the parent cloned into one of the
-/// child's ([`clone_slots`]: its slot words, every resident frame shared
-/// copy-on-write and every compressed page a share of the pool's entry), and
-/// the private file pages the fork's walk shared counted. Returns the reserved
-/// pages the child holds uncommitted, for the caller to charge to the child.
+/// Clone `parent`'s mappings into `child`: each anonymous object via
+/// [`clone_slots`] (resident frames shared copy-on-write, compressed pages a
+/// share of the pool entry), and the private file pages the walk shared.
+/// Returns the child's uncommitted reserved pages, for the caller to charge.
 ///
-/// The child's slots and leaves come from one read of each parent slot, so a
-/// page a sibling thread commits during the fork is either the child's (read
-/// after the commit, shared and counted) or a zero page of its own (read
-/// before). The mapping set itself cannot change meanwhile (the caller holds
-/// the group's `mm_lock`), and nothing runs on the child's table yet. The
-/// child's leaf tables and slot chunks are built under a root that is not the
-/// running task's, so the caller charges them (`take_current_pt_build`).
+/// One read of each parent slot, so a sibling's commit during the fork is
+/// either shared with the child or a zero page of the child's own. The caller
+/// holds `mm_lock`, and nothing runs on the child's table yet. The caller
+/// charges the child's tables (`take_current_pt_build`): they are not built
+/// under the running task's root.
 pub fn fork_clone(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> {
     let r = fork_clone_twinned(parent, child);
     // The twins served this fork only.
@@ -550,30 +536,20 @@ const SHARE_READ_ONLY: bool = !cfg!(feature = "cow-shared-write-canary");
 /// Slots [`clone_slots`] reads under the parent's lock at a time.
 const CLONE_BATCH: usize = 64;
 
-/// The fork of one anonymous mapping `m`: the child's object `co` gets the
-/// parent's (`po`) slot words, and every page the parent holds in a frame is
-/// shared with it copy-on-write: one more reference on the frame (taken before
-/// either side's leaf names it as shared), the parent's leaf read-only and the
-/// child's the same word. A compressed or swapped page is the marker word, its
-/// pool entry the child's share ([`zpool_dup`]); nothing is restored.
+/// Fork anonymous mapping `m`: `co` gets `po`'s slot words. A resident frame
+/// is shared copy-on-write (the extra reference is taken before either leaf
+/// names it shared); a compressed or swapped page is the marker, its pool
+/// entry the child's share. Nothing is restored.
 ///
-/// The parent's slots are read, and their frames' references taken, under its
-/// lock, a batch at a time: a sibling thread's copy-on-write break swaps the
-/// slot under that lock and drops its reference on the old frame only after,
-/// so a frame read here is never one the break has freed. The rest runs without
-/// the lock. The child gets the frame its slot word named at the read, and the
-/// parent's leaf is made read-only only while it still names that frame: a
-/// sibling's break since then gave the parent a private frame of its own, and a
-/// reuse that raced the reference takes it back (`cow::handle_cow_fault`). The
-/// fork's hold ([`ForkHold`]) keeps the reclaimer and restores off the parent,
-/// so no marker changes, and none is in transit. On a refusal the references
-/// given to the child's leaves are its teardown's to give back; the others go
-/// back here.
+/// Slots are read under the parent's lock, a batch at a time: a sibling's
+/// break drops the old frame's reference only after that lock, so a frame
+/// read here is not one the break has freed. The parent's leaf is made
+/// read-only only while it still names that frame. [`ForkHold`] keeps reclaim
+/// and restores off the parent, so no marker changes. On refusal, references
+/// already given to the child's leaves are its teardown's; the rest return here.
 ///
-/// A batch lies in one leaf table, so in one chunk of slots: both objects'
-/// words are read as runs ([`anon_obj::AnonObj::run`]) and both tables
-/// indexed in place; only a batch across the inline slots' end takes the slots
-/// one by one.
+/// A batch is one leaf table and one slot chunk, read as a run. Only a batch
+/// across the inline slots' end takes slots one by one.
 fn clone_slots(
     parent: SpaceRef,
     child: SpaceRef,
@@ -774,15 +750,12 @@ fn leaf_tables(proot: usize, croot: usize, va: usize) -> Result<(Option<*mut u64
     }
 }
 
-/// The parent's leaf `leaf` of a page whose frame `f` the child now shares,
-/// made read-only (copy-on-write in a writable mapping); the word the child's
-/// leaf gets.
+/// Make the parent's leaf of shared frame `f` read-only, and return the word
+/// the child's leaf gets.
 ///
-/// Under the fork's hold the leaf of a `Frame(f)` slot names `f`: a sibling's
-/// break waits for the fork ([`cow_swap`]), a reuse keeps the frame, and the
-/// reclaimer is held off. A leaf that names another frame or none is refused
-/// (`Invalid`): left as it is, the parent's next fault would install `f`
-/// writable from its slot under a child that maps it.
+/// Under the fork's hold a `Frame(f)` slot's leaf names `f`. A leaf that
+/// names another frame is `Invalid`: the parent's next fault would install
+/// `f` writable under a child that maps it.
 fn share_leaf(leaf: Option<&AtomicU64>, f: usize, write: bool, c: &mut Cloned) -> Result<u64, MapError> {
     if let Some(a) = leaf {
         let mut cur = a.load(Ordering::Acquire);

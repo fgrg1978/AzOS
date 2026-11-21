@@ -18,6 +18,19 @@
 //!   calls it through one `ARCH_ENTRY` constant chosen in exactly one `cfg`
 //!   block with a `compile_error!` for any other ISA.
 
+/// One native syscall entry of the vDSO code page, as this ISA encodes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VdsoSyscallEntry {
+    /// The trap instruction and a return through the link register
+    /// (riscv64 `ra`, aarch64 `x30`, x86_64 `r12`), padded with `fill`.
+    pub code: [u8; 8],
+    /// What fills the page outside the entries: a trap on this ISA.
+    pub fill: u8,
+    /// How far past the entry's first byte the trapping PC is when the
+    /// trap is taken (`sepc`, `ELR_EL1`, `RCX`).
+    pub trap_pc: u64,
+}
+
 /// ISA primitives shared crates call instead of reaching into an ISA module.
 pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
     /// `true` when instruction fetch observes a data write only after the
@@ -39,6 +52,10 @@ pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
     /// Make every CPU's instruction fetch observe all data writes this CPU
     /// made before the call (local fence plus the remote broadcast).
     fn icache_sync_all(&self);
+
+    /// The native syscall entry the vDSO code page repeats for every number
+    /// (`azos_abi::vdso`, Kconfig SYSCALL_VDSO_ONLY).
+    fn vdso_syscall_entry(&self) -> VdsoSyscallEntry;
 
     /// Invalidate the translation of the page holding `va` on EVERY CPU.
     fn flush_tlb_page_all(&self, va: usize);

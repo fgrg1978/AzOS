@@ -606,6 +606,21 @@ mod tests {
         assert_eq!(fs::pick_root(None, || Err(FsError::NotFound)).err(), Some(FsError::NotFound));
     }
 
+    /// **The own directory is the one the row grants, or the one that only
+    /// reads among write trees; never one of two that write.**
+    ///
+    /// **Canary.** `own-dir-first-canary`: the first of several is taken.
+    #[test]
+    fn own_dir_names_the_tree() {
+        let d = |slot, w| azos_abi::cap::CapRef::<targets::Dir>::from_raw(word::<targets::Dir>(slot)).map(|d| (d, w));
+        let pick = |v: Vec<Option<_>>| fs::sole_dir(v.into_iter()).map(|r| r.raw());
+        assert_eq!(pick(vec![None, d(5, true), None]), Ok(word::<targets::Dir>(5)));
+        assert_eq!(pick(vec![d(5, true), d(6, false)]), Ok(word::<targets::Dir>(6)), "the reader names");
+        assert_eq!(pick(vec![d(5, true), None, d(6, true)]), Err(FsError::Invalid), "two write trees");
+        assert_eq!(pick(vec![d(5, false), d(6, false)]), Err(FsError::Invalid), "two readers");
+        assert_eq!(pick(vec![None, None]), Err(FsError::NotFound));
+    }
+
     /// **The root directory is looked up once and never closed.** The first
     /// call asks the table for the `Dir` on `ROOT_DIR_RESOURCE`; later calls
     /// answer the same word without a trap, and no view of it closes it. A

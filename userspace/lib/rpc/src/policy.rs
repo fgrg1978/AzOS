@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What the signed topology lets this node do over a link: the server's view of
-//! it (the view region `inspect.rpc`, `peers/` and `exports/`,
-//! `kernel/src/boot/inspect_views.rs`), and the catalog of
-//! interfaces the server knows how to carry.
+//! The server's view of the signed topology (`inspect.rpc`) and the interfaces it can carry.
 //!
-//! A peer is a node of a `[peer.NAME]` class with the static Noise key the
-//! topology pins for it (`noise_pk`): it is how the node is told from anyone
-//! else. A node whose class pins no key is no peer, and has no session.
-//!
-//! **Nothing leaves the node except through an export**, and only to the
-//! nodes of its class: the engine answers a request for an interface with no
-//! export for the requester's class with `Refused`, whatever the peer asked.
+//! A peer is a `[peer.NAME]` node with the pinned `noise_pk`; a class with no key
+//! has no session. Nothing leaves except through an export to that class: no
+//! export for the requester is `Refused`.
 
 use azos_idl::OpInfo;
 
@@ -56,8 +49,7 @@ impl Name {
 pub struct Export {
     /// The endpoint's name.
     pub name: Name,
-    /// Its pool index, what `SYS_CAP_INFO(Endpoint, index)` turns into the
-    /// handle this task holds.
+    /// Pool index: `SYS_CAP_INFO(Endpoint, index)` is the handle this task holds.
     pub index: u32,
     /// The class that may ask for it.
     pub class: Name,
@@ -83,10 +75,8 @@ impl Policy {
         n_exports: 0,
     };
 
-    /// Add `node`, of class `class`, pinned to `pk`. Refused (`false`, nothing
-    /// added) for a class that is no name, node 0 (this node), an all-zero
-    /// key, or a full table: a policy only ever has less in it than the
-    /// topology said, never more.
+    /// Add `node` of class `class`, pinned to `pk`. `false`, and nothing added, for a bad name,
+    /// node 0, an all-zero key, or a full table: the policy only ever has less than the topology said.
     pub fn add_peer(&mut self, class: &[u8], node: NodeId, pk: &[u8; 32]) -> bool {
         let Some(c) = Name::new(class) else { return false };
         if node == 0 || *pk == [0; 32] || self.n_peers == PEERS_MAX {
@@ -109,8 +99,7 @@ impl Policy {
         true
     }
 
-    /// The class `node` belongs to; `None` for a node the topology does not
-    /// know.
+    /// Class of `node`; `None` if the topology does not know it.
     pub fn class_of(&self, node: NodeId) -> Option<Name> {
         self.peers[..self.n_peers].iter().find(|(_, n, _)| *n == node).map(|(c, _, _)| *c)
     }
@@ -131,8 +120,7 @@ impl Policy {
     }
 }
 
-/// An interface the server can carry: the endpoint it is served on, its id and
-/// its op table (`<Name>Idl::OPS`, where each op declares how it is delivered).
+/// An interface this server can carry: endpoint name, id, and op table (`<Name>Idl::OPS`).
 #[derive(Clone, Copy)]
 pub struct Service {
     /// The endpoint's name (`endpoint.<name>`).

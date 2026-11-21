@@ -1,36 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Waiting on a network event instead of sleep-polling for it.
+//! Block on a network event instead of polling for it.
 //!
-//! A task that waits for a handshake, a send window, an ARP reply, a DNS
-//! answer or an incoming connection used to sleep 1 ms (or yield) and look
-//! again, up to its budget: ~1,000 wakes a second per waiter, and up to a
-//! scheduler tick of latency after the event. Now the waiter puts its TID in
-//! a [`WaitQueue`] slot **before** it checks its condition, then blocks until its
-//! deadline; the receive path that makes the condition true (`tcp::handle`,
+//! The waiter stores its TID in a [`WaitQueue`] slot before it checks its
+//! condition, then blocks until its deadline. The receive path (`tcp::handle`,
 //! `arp::handle`, `dns::handle_response`) calls [`WaitQueue::notify`] after it
-//! drops its lock, which wakes the waiter. The deadline stays the bound.
+//! drops its lock. An event between the check and the block wakes a task that
+//! is still running, so the block returns at once. The deadline stays the bound.
 //!
-//! **No lost wake-up.** The slot is armed before the condition is read. An
-//! event that lands between that read and the block finds the TID and wakes a
-//! task that is still running; the scheduler stamps that wake and the
-//! block that follows returns at once. Same protocol as `net_timer_kick`.
+//! Each side stores, then loads what the other stored. Acquire/release does not
+//! order a store before a later load (x86 TSO reorders that pair; ARM and
+//! RISC-V more), so both can miss and the waiter sleeps to its deadline. A
+//! `SeqCst` fence between the store and the load, in `arm` and `notify` only,
+//! forbids it. Callers keep arm-then-check.
 //!
-//! **Memory order: a store-buffer (Dekker) pair.** Each side stores and then
-//! loads what the other stored: the waiter registers (`armed`) then reads its
-//! condition; the notifier stores the event (the caller's store, before the
-//! call) then reads `armed`. Acquire/release does not order a store before a
-//! later load, on any ISA (x86 TSO reorders exactly that pair; ARM and RISC-V
-//! more), so both loads could read the old value: the waiter misses the event,
-//! the notifier sees nobody armed, and the waiter sleeps to its deadline. A
-//! `SeqCst` fence on each side, between the store and the load, forbids it:
-//! one of the two sees the other. `arm` and `notify` are the only places that
-//! carry them, and every caller keeps the arm-then-check order.
-//!
-//! **Scheduler-agnostic.** This crate does not link the scheduler: it waits on
-//! the wait seam the kernel installs ([`enable`] opens it). With none (host
-//! tests, a boot before the scheduler) and when every slot of a kind is held by other
-//! waiters, the caller's own `yield_fn` is the wait, exactly as before.
+//! This crate does not link the scheduler. With no wait seam ([`enable`]), or
+//! when every slot is taken, the caller's `yield_fn` is the wait.
 
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -155,7 +140,7 @@ impl Armed<'_> {
         fallback();
     }
 
-    /// Whether a notify can end this wait (else it is the old poll).
+    /// Whether a notify can end this wait.
     pub fn is_armed(&self) -> bool { self.slot.is_some() }
 }
 
