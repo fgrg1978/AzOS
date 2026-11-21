@@ -180,14 +180,14 @@ const DNS_SOURCE_PORT_MIN: u16 = 1024;
 /// inside `DNS_SOURCE_PORT_MIN..`: a reply to a query from one of them would
 /// match a mapping and be forwarded to the LAN host. None without masquerade
 /// (Kconfig `NET_NAT`), which then costs the resolver no port.
-const fn nat_held(nat: bool, nat_min: u32, nat_max: u32) -> (u32, u32) {
+pub(crate) const fn nat_held(nat: bool, nat_min: u32, nat_max: u32) -> (u32, u32) {
     let first = if nat_min > DNS_SOURCE_PORT_MIN as u32 { nat_min } else { DNS_SOURCE_PORT_MIN as u32 };
     if nat && nat_max >= first { (first, nat_max - first + 1) } else { (0, 0) }
 }
 const NAT_HELD: (u32, u32) =
     nat_held(azos_limits::NET_NAT, azos_limits::NAT_PORT_MIN as u32, azos_limits::NAT_PORT_MAX as u32);
 /// How many ports `DNS_SOURCE_PORT_MIN..=65535` holds outside `held`.
-const fn source_port_span(held: (u32, u32)) -> u64 {
+pub(crate) const fn source_port_span(held: (u32, u32)) -> u64 {
     65536 - DNS_SOURCE_PORT_MIN as u64 - held.1 as u64
 }
 pub(crate) const DNS_SOURCE_PORT_SPAN: u64 = source_port_span(NAT_HELD);
@@ -205,16 +205,6 @@ pub(crate) const fn port_at(off: u64, held: (u32, u32)) -> u16 {
 /// The `off`th source port this build's resolver may use.
 pub(crate) fn source_port_at(off: u64) -> u16 {
     port_at(off, NAT_HELD)
-}
-
-/// The held range for a given NAT setting, for the tests.
-pub(crate) const fn held_for(nat: bool, nat_min: u32, nat_max: u32) -> (u32, u32) {
-    nat_held(nat, nat_min, nat_max)
-}
-
-/// The span of source ports left by `held`, for the tests.
-pub(crate) const fn span_for(held: (u32, u32)) -> u64 {
-    source_port_span(held)
 }
 
 /// mDNS (RFC 6762). A query never leaves from this port.
