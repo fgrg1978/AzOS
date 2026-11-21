@@ -36,7 +36,7 @@ pub use admit::{admit, bind_slot, load, place, Admitted};
 #[cfg(feature = "host")]
 pub use host::{Host, Platform, Running, GRANTS_MAX, SLOTS};
 #[cfg(feature = "host")]
-pub use azos_lx_loader::Isa;
+pub use azos_relobj::Isa;
 #[cfg(feature = "host")]
 pub mod ring0;
 #[cfg(feature = "host")]

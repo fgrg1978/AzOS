@@ -12,7 +12,7 @@ use azos_azmod::ring0::{Kernel, Ring0};
 use azos_azmod::{Host, Refusal};
 use azos_crypto::sig::RsigKind;
 use azos_drvkit::az::{self, grant, Grant};
-use azos_lx_loader::Isa;
+use azos_relobj::Isa;
 use std::collections::HashMap;
 
 /// A kernel-half pool address, far from the ring-3 window the record binds.
@@ -317,7 +317,7 @@ fn ring0_needs_landing_pads() {
         let mut obj = obj.to_vec();
         let (pad, nop): (&[u8], &[u8]) =
             if isa == Isa::X86_64 { (&[0xf3, 0x0f, 0x1e, 0xfa], &[0x0f, 0x1f, 0x40, 0x00]) } else { (&[0x5f, 0x24, 0x03, 0xd5], &[0x1f, 0x20, 0x03, 0xd5]) };
-        let m = azos_lx_loader::Module::parse(&obj, Some(isa)).unwrap();
+        let m = azos_relobj::Module::parse(&obj, Some(isa)).unwrap();
         let i = (0..m.section_count()).find(|&i| m.section_name(i).unwrap() == b".text.azmod_entry").expect("the entry's section");
         let at = m.section(i).unwrap().offset as usize;
         assert_eq!(&obj[at..at + 4], pad, "{name}: the entry starts with its landing pad");

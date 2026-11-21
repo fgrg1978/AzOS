@@ -50,7 +50,7 @@ crates/core/limits/robot	8	0	0	2	250
 crates/core/limits/storage	8	0	0	2	250
 crates/core/limits/sys	8	0	0	2	250
 crates/core/linux-abi	2499	471	154	59	274
-crates/core/lx-loader	1966	298	102	66	237
+crates/core/relobj	1966	298	102	66	237
 crates/core/mm	29992	5074	1014	1480	252
 crates/core/ota	6547	1510	325	393	340
 crates/core/percpu	624	81	6	13	160

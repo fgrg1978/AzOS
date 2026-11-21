@@ -92,7 +92,7 @@ lx-kbuild-repro:
 # The post-relocation rows (Kconfig LX_MODULE_POSTRELOC_DIGEST) hash the text as
 # the server leaves it, so they depend on the server image (its symbol
 # addresses), the loader and the module window.
-LX_POSTRELOC_SRC := $(wildcard crates/core/lx-loader/src/*.rs tests/host/lx-loader-tests/src/*.rs tests/host/lx-loader-tests/src/bin/*.rs) \
+LX_POSTRELOC_SRC := $(wildcard crates/core/relobj/src/*.rs tests/host/lx-loader-tests/src/*.rs tests/host/lx-loader-tests/src/bin/*.rs) \
                     crates/core/syscall/src/module_postreloc.rs crates/drivers/lx/HOST_ABI \
                     tools/build/lx_module_map.py tools/build/lx_device_table.py \
                     crates/drivers/lx/DEVICE_SOURCES crates/drivers/lx/FIXTURE_IDS
@@ -281,7 +281,7 @@ INA_DRV_FEATURES_ARG = $(if $(INA219_AS_MODULE),--no-default-features) $(if $(IN
 # What INADRV.ELF is built from besides its main.rs: the chip's source, or
 # (as a module host) the board constants, the host and the module loader.
 INA_DRV_AZ_SRC := crates/drivers/ina219/src/board.rs $(INA_DRV_DIR)/src/az.rs $(wildcard crates/core/azmod/src/*.rs) \
-                  $(wildcard crates/core/lx-loader/src/*.rs) crates/drivers/kit/src/az.rs
+                  $(wildcard crates/core/relobj/src/*.rs) crates/drivers/kit/src/az.rs
 INA_DRV_CHIP = $(if $(INA219_AS_MODULE),$(INA_DRV_AZ_SRC),$(INA219_CHIP_SRC))
 INA_DRV_SOURCE_CHECK = $(if $(INA219_AS_MODULE),@true,python3 tools/lint/chip_source_check.py ina219)
 $(OUT_BUILD)/ina_drv.features: FORCE

@@ -127,7 +127,7 @@ userspace/tests/{abitest,abichild,syscall_test,uhello,hello}/**	syscall
 userspace/bench/latbench/**	syscall
 tools/bench/lat_linux/**	syscall
 # personality
-crates/core/{linux-abi,personality,lx-loader}/**	personality
+crates/core/{linux-abi,personality}/**	personality
 crates/drivers/lx/**	personality
 crates/core/syscall/src/{linux,linux_native,foreign,foreign_fork,personality}.rs	personality
 kernel/src/trap/foreign.rs	personality
@@ -161,6 +161,7 @@ crates/core/{devhost,devhost-api,devif,ext-api,azmod}/**	devhost
 crates/drivers/{api,kit,hwbus}/**	devhost
 crates/drivers/bus/src/hwbus*	devhost
 crates/core/hwbus-match/**	devhost
+crates/core/relobj/**	devhost
 kernel/src/{drv_supervisor,az_ring0}.rs	devhost
 kernel/src/boot/{devices,driver_records,hwbus,drv_contain}.rs	devhost
 userspace/lib/srv/**	devhost

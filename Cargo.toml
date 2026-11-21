@@ -579,7 +579,7 @@ members = [
     "crates/drivers/rtc",
     # The relocatable-module loader the Linux server uses.
     # no_std, no Linux code; host-tested via tests/host/lx-loader-tests.
-    "crates/core/lx-loader",
+    "crates/core/relobj",
 ]
 
 [workspace.dependencies]

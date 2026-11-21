@@ -111,7 +111,7 @@ SUBSYS = [
     ("safety", r"safety|e-stop|estop|watchdog|wdt|envelope|reflex|geofence|actuation|behavior|panic|safe mode",
      "crates/core/actuation/** crates/domains/robot/** crates/drivers/rc-esc/** crates/lib/control/** kernel/src/panic.rs kernel/src/behavior_*.rs"),
     ("lx", r"\blx\b|lx:|linux",
-     "crates/drivers/lx/** crates/core/lx-loader/** crates/core/linux-abi/** userspace/tests/lx* "
+     "crates/drivers/lx/** crates/core/relobj/** crates/core/linux-abi/** userspace/tests/lx* "
      "crates/core/syscall/src/linux.rs"),
     ("trace", r"trace|flight recorder", "crates/core/trace/** crates/core/rings/** kernel/src/lat_trace.rs"),
     ("energy", r"energy|power", "crates/core/energy/** crates/drivers/power/**"),
