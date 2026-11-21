@@ -1,38 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Synopsys DesignWare APB SSI as a SPI master (`snps,dw-apb-ssi`): the
-//! controller of the Raspberry Pi 5's RP1 SPI blocks.
+//! DesignWare APB SSI as a SPI master (`snps,dw-apb-ssi`), the RP1's blocks.
+//! Unverified on silicon. The databook is not in the tree; the map, divider and
+//! FIFO/chip-select probes are from Linux v6.16-rc7 `spi-dw.h`, `spi-dw-core.c`
+//! and `spi-dw-mmio.c`. Binds whatever node of this compatible the firmware gives.
 //!
-//! **Unverified on silicon.** Nothing here has run on a DesignWare SSI. The
-//! DW_apb_ssi databook is not in the tree, and neither is the RP1 peripheral
-//! document nor any tree that places the RP1's SPI blocks (Linux v7.2.9
-//! `rp1-common.dtsi` has none): the driver binds whatever node of this
-//! compatible the firmware's tree gives. The register map, the bits, the
-//! divider rule and the probes of the FIFO depth, the chip-select count and
-//! the frame-size field come from Linux v6.16-rc7 `drivers/spi/spi-dw.h`
-//! (`dw.h:NNN`), `spi-dw-core.c` (`dw-core.c:NNN`) and `spi-dw-mmio.c`
-//! (`dw-mmio.c:NNN`), read for facts; nothing copied.
-//!
-//! PIO only, polled, in steps (`Master::step`, bounded by `spi_ctl::Policy`);
-//! a transfer that moves no byte for a byte's wire time fails. The block is disabled (`SSIENR` 0)
-//! whenever the frame format or the divider is written, which also empties
-//! both FIFOs (`dw.h:267-279`).
-//!
-//! Chip select: the controller asserts its own line (`SER` bit) while its
-//! transmit FIFO has data and drops it when the FIFO empties (`dw-core.c:
-//! 383-385`). A native-select transfer is therefore loaded into the FIFO
-//! whole before `SER` is set, the order of `dw-core.c:556-573`, which bounds
-//! it to one FIFO of bytes. With `cs-gpios` the driver drives the line and a
-//! `SER` bit is still set, which the controller needs to clock at all
+//! Polled steps (`spi_ctl::Policy`). Disabled (`SSIENR` 0) while the format or
+//! divider is written, which also empties both FIFOs (`dw.h:267-279`). A native
+//! select (`SER`) drops when the TX FIFO empties, so the frame is loaded whole
+//! before `SER` is set (`dw-core.c:556-573`) and is one FIFO long. With
+//! `cs-gpios` a `SER` bit is still set: the block will not clock without it
 //! (`dw-core.c:96-101`).
-//!
-//! Generic over `azos_drvkit::{Mmio, Ticks}`: `tests/host/drivers-tests` runs
-//! it against a model of the block.
 
 use crate::spi_ctl::{wire_budget_us, Cs, CsGpios, Cursor, Lines, Master, Setup, SpiError};
 use azos_drvkit::{Mmio, Ticks};
 
-/// The register map and the fields: the one table every access goes through.
+/// Register map. Every access goes through this.
 pub mod map {
     // Registers (dw.h:37-61).
     pub const CTRLR0: usize = 0x00;
