@@ -1,30 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The wiring of the envelopes (Kconfig `EFFECT_WRITE_AHEAD`): the effect gate
-//! (`effect_gate.rs`) holds a delete on a volume, a Domain's first packet to a
-//! destination off the node, a configuration write, a step of applying an
-//! update and a real-time reservation to the Domain's `[envelope.NAME]` row of
-//! the signed topology. The filesystem, the socket layer, the configuration
-//! store, the updater and the scheduler sit below this crate, so each asks
-//! through a hook it owns (the last three through
-//! `azos_common::envelope::asked`); this file installs the ends:
-//!
-//! * the **probe** the gate asks for a Domain's row: the task's scheduler
-//!   class from the topology row it was seeded from (`azos_sched::seed_row::row_of`, a
-//!   thread through its process), the class's `delete` or `egress` ceiling;
-//! * `azos_fs`'s delete gate, which passes the op and the volume of a change
-//!   ([`delete_gate`]; the kernel hands it to `azos_fs::set_delete_gate`,
-//!   since `fs` is scaffolding and a core crate may not depend on it);
-//! * `azos_net`'s egress gate, which passes the socket owner and the
-//!   destination;
-//! * the **ask gate** of `azos_common::envelope`, which passes a configuration
-//!   write, a step of an update (both the calling task's) or a reservation
-//!   (the task it admits).
-//!
-//! A task seeded from no topology row (the kernel's own work: OTA, package
-//! apply, log rotation), a boot with no topology, and a class with no row all
-//! answer `full`: nothing is held. The refusal and its receipt are the
-//! gate's.
+//! Envelope wiring (Kconfig `EFFECT_WRITE_AHEAD`): deletes, a Domain's first
+//! off-node packet, config writes, update steps, and real-time reservations
+//! are held to the Domain's `[envelope.NAME]` row. Callers below this crate
+//! ask through hooks installed here. No topology row, no class row, or the
+//! kernel's own work answers `full`.
 
 use azos_common::envelope::{DeleteOp, DestClass};
 use azos_topology::EffectKind;
@@ -90,9 +70,7 @@ fn egress_gate(owner: u32, class: DestClass, dest: u32, port: u16) -> bool {
     };
     let ok = effect_gate::record(&e).is_ok();
     if ok && azos_records::SECURITY {
-        // The rate cap's share is the owner's root Domain's: one
-        // application's tasks and the children it spawns share one. A task
-        // already gone is no Domain's (`NONE`, which no live Domain is).
+        // Rate-cap share is the owner's root Domain. A gone task is `NONE`.
         let domain = azos_sched::idx_for_tid(owner)
             .map_or(azos_sched::domain::NONE, |i| azos_sched::domain::root_of(azos_sched::task_domain(i)));
         azos_decision::record_keyed(
