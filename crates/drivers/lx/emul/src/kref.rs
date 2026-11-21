@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-//! `refcount_t` and `struct kref`.
+//! `refcount_t` and `struct kref`, with Linux's saturation hardening.
 //!
-//! A reference count bug is a use-after-free waiting to happen, so the
-//! counter follows Linux's `refcount_t` hardening rather than a plain
-//! integer: any operation that would wrap, resurrect a dead object or go
-//! below zero instead *saturates* the counter at [`REFCOUNT_SATURATED`] and
-//! records a warning. A saturated object is leaked (never released again),
-//! which is the safe failure: a leak cannot be exploited, a double release
-//! can.
+//! Wrap, resurrection of a dead object, or a drop below zero pins the
+//! counter at [`REFCOUNT_SATURATED`] and warns. A saturated object is leaked:
+//! a leak cannot be exploited, a double release can.
 
 use core::cell::Cell;
 
-/// Value a misused counter is pinned at: far from both 0 and the wrap
-/// point, so no number of further increments or decrements reaches either.
+/// Value a misused counter is pinned at: far from both 0 and the wrap point, so further increments or decrements reach neither.
 pub const REFCOUNT_SATURATED: i32 = i32::MIN / 2;
 
 /// Kind of refcount misuse, as Linux classifies it.
@@ -30,8 +25,7 @@ pub enum RefWarn {
     Saturated,
 }
 
-/// `refcount_t`. `Cell`-based so it can be shared by `&` like the Linux
-/// field it stands for; single-threaded by construction.
+/// `refcount_t`. `Cell`-based so it can be shared by `&` like the Linux field it stands for; single-threaded by construction.
 #[derive(Debug, Default)]
 pub struct Refcount {
     val: Cell<i32>,
@@ -86,9 +80,7 @@ impl Refcount {
         }
     }
 
-    /// `refcount_inc_not_zero`: false (and no change) at 0. A saturated
-    /// counter reports true: the object is pinned forever, so taking a
-    /// reference is safe.
+    /// `refcount_inc_not_zero`: false at 0. True when saturated: the object is pinned, so another reference is safe.
     pub fn inc_not_zero(&self) -> bool {
         match self.val.get() {
             0 => false,
@@ -107,8 +99,7 @@ impl Refcount {
         }
     }
 
-    /// `refcount_dec_and_test`: true exactly when this call took the count
-    /// from 1 to 0 and the caller must release.
+    /// `refcount_dec_and_test`: true only on the 1→0 transition.
     pub fn dec_and_test(&self) -> bool {
         match self.val.get() {
             1 => {
@@ -159,8 +150,7 @@ impl Kref {
         self.refcount.inc_not_zero()
     }
 
-    /// `kref_put`: calls `release` and returns true when the last reference
-    /// is dropped. `release` runs at most once per `init`.
+    /// `kref_put`: runs `release` at most once, when the last reference drops.
     pub fn put(&self, release: impl FnOnce()) -> bool {
         if self.refcount.dec_and_test() {
             release();
