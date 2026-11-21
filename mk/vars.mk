@@ -558,7 +558,7 @@ SYSIMG_RUSTFLAG = $(if $(SYSIMG_CLIENT),$(comma)"-C"$(comma)"linker=$(CURDIR)/to
 # The link mode, a prerequisite of every ring-3 ELF (LIBSYS_SRC): turning the
 # option on or off relinks them all.
 SYSIMG_MODE := $(OUT_BUILD)/sysimage.mode
-SYSIMG_MODE_WORD := $(if $(SYSIMG_ON),no-lto cgu=1 sysimage_ld)
+SYSIMG_MODE_WORD := $(if $(SYSIMG_ON),no-lto cgu=1 sysimage_ld static=$(subst ",,$(shell sed -n 's/^CONFIG_SYSIMAGE_STATIC=//p' '$(KCONFIG_CONFIG)' 2>/dev/null)))
 LIBSYS_DIR := crates/core/libsys
 # The ring-3 server runtime (userspace/lib/srv), for the images built on it.
 SRV_SRC = userspace/lib/srv/Cargo.toml $(wildcard userspace/lib/srv/src/*.rs)
