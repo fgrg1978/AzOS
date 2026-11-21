@@ -34,13 +34,10 @@ pub fn ticks() -> u64 {
     TICK_COUNT.load(Ordering::Relaxed) as u64
 }
 
-/// K-A1: liveness counter, incremented once per `rt_motor_task` iteration.
-/// The timer ISR feeds the hardware WDT only while this advances, so a hung
-/// control task (motors frozen at their last command) lets the WDT reset the
-/// board instead of being masked by the still-running ISR. Zero means no
-/// control task has ever run (an image without one): the feed then never
-/// stalls on it. `pub` because the control task lives in a domain crate
-/// (`azos_safety_core::rt_motor`).
+/// Liveness counter, once per `rt_motor_task` iteration. The timer ISR feeds
+/// the hardware watchdog only while this advances, so a hung control task
+/// lets the board reset. Zero: no control task has run, and the feed does
+/// not stall on it.
 pub static CONTROL_HEARTBEAT: AtomicU32 = AtomicU32::new(0);
 
 /// The control heartbeat, read-only: completed `rt_motor_task` iterations.
@@ -57,31 +54,20 @@ pub static ENFORCE_HEARTBEAT: AtomicU32 = AtomicU32::new(0);
 
 /// Both heartbeats as the feeder last saw them (hart-0-owned).
 static WDT_FEED: crate::liveness::Feed = crate::liveness::Feed::new();
-/// Ticks the control task may stall before the WDT stops being fed. At the
-/// 100 Hz tick this is ~400 ms of grace; with the 500 ms HW timeout the board
-/// resets within ~900 ms of a genuine control-task hang. Comfortably above the
-/// RT-priority control task's real scheduling period, so no false resets.
+/// Ticks the control task may stall before the watchdog stops being fed.
+/// ~400 ms at 100 Hz, above the control task's period.
 const WDT_CONTROL_STALL_LIMIT: u32 = 40;
-/// The same ~400 ms of grace in time, which the tick count only approximates:
-/// timer interrupts are not 100 Hz. Each handler programs the nearest timer
-/// sleeper, and (ONESHOT) a task blocking on a timer deadline
-/// moves the comparator too, so with a 1 ms sleeper on hart 0 forty ticks are
-/// ~40 ms (measured default boot, -smp 1: ~600 handler entries/s on riscv64
-/// before that change). The feed continues while EITHER bound still holds, so
-/// the grace is never shorter than 400 ms and never longer than it was.
+/// The same grace in time. Timer interrupts are not 100 Hz: each handler
+/// programs the nearest sleeper, and a 1 ms sleeper makes forty ticks ~40 ms.
+/// The feed continues while either bound holds, so the grace is never under 400 ms.
 const WDT_CONTROL_STALL_GRACE_MS: u64 = 400;
 
 /// Timer ISR and the IPI handler (the panic handler's stop IPI): if any hart
 /// has panicked, stop this hart's actuators and park it.
 #[inline]
 pub fn halt_if_panicked() {
-    // If any hart has panicked, halt this one: bring our actuators to a
-    // safe state and halt without kicking the WDT or scheduling, so
-    // the board resets cleanly instead of limping on in a bad state.
     if azos_common::is_panicked() {
-        // The actuators belong to an extension (the robot's wheels and ESC):
-        // its effect provider's lock-free stop, installed at boot. Run here,
-        // in the same order.
+        // The extension's lock-free stop, installed at boot.
         crate::gate::run_panic_stops();
         // The panicking CPU waits for this bit before it prints (Kconfig
         // PANIC_QUIESCE): from here on this CPU writes nothing.
@@ -95,20 +81,14 @@ pub fn halt_if_panicked() {
     }
 }
 
-/// Timer ISR: K-A1 hardware-WDT feed, gated on `CONTROL_HEARTBEAT` and
-/// `ENFORCE_HEARTBEAT`.
+/// Timer ISR: hardware-watchdog feed, gated on both heartbeats.
 #[inline]
 pub fn feed_from_timer_tick() {
-    // K-A1: feed the hardware WDT from hart 0 only, and only while the RT
-    // control task and the enforcement task are advancing. Kicking
-    // unconditionally would keep the board alive with the motors at their last
-    // command; gating on the heartbeats lets the HW WDT reset instead. A
-    // heartbeat still at 0 never stalls the feed (no boot-time false reset).
-    // The tick-count and time bounds hold together: the feed continues while
-    // EITHER does, never shorter than 400 ms. The trap path does not set
-    // `sstatus.SIE` before `schedule()`, so no second timer trap runs between
-    // the feeder's loads and stores on hart 0.
-    // (WDT is a no-op on QEMU; real effect on VF2/K1.)
+    // Hart 0 only, and only while both heartbeats advance. An unconditional
+    // kick would leave the motors at their last command. A heartbeat still at
+    // 0 never stalls the feed. The feed continues while either bound holds.
+    // No second timer trap runs between the loads and stores: the trap path
+    // does not set `sstatus.SIE` before `schedule()`.
     // percpu-hint: the watchdog tick runs in the timer interrupt: interrupts off
     if azos_arch::ARCH.hart_id() == 0 {
         let grace = azos_time::TIMER_FREQ.saturating_mul(WDT_CONTROL_STALL_GRACE_MS) / 1_000;

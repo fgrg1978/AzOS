@@ -13445,8 +13445,26 @@ host_job host_canary_row "lazy fp: exited task canary" arch-api-tests lazy-fp-fr
 host_job host_canary_row "lazy fp: acquire canary" arch-api-tests lazy-fp-acquire-canary the_next_task_s_state_is_loaded_before_it_runs
 host_job host_canary_row "lazy fp: replace area canary" arch-api-tests lazy-fp-replace-area-canary a_replaced_state_reaches_the_area_and_the_live_registers
 host_job host_canary_row "lazy fp: scrub canary" arch-api-tests lazy-fp-scrub-canary a_released_state_is_scrubbed
+# Partitions and time protection (arch/api/src/qos.rs, arch/*/src/ext/qos.rs,
+# crates/core/sched/src/timeprot.rs, boot_admission::partition_step): each
+# canary puts back one hole its test closes. The pass rows are the suites in
+# "host suites: all listed"; the hardware paths no machine here runs are
+# tools/lint/hw_rows_pending.tsv.
+host_job host_canary_row "qos: unfit tag masked canary" arch-api-tests qos-tag-masked-canary unfit_tag_is_refused
+host_job host_canary_row "qos: rdt clos unchecked canary" arch-tests rdt-clos-unchecked-canary rdt_tag_refuses_past_max
+host_job host_canary_row "qos: cbqri status ignored canary" arch-tests cbqri-status-ignored-canary cbqri_failed_request_refuses
+host_job host_canary_row "qos: mpam trapped probe canary" arch-tests mpam-probe-trap-ignored-canary mpam_trapped_probe_is_absent
+host_job host_canary_row "qos: unplanned id tagged canary" sched-wake-tests qos-unplanned-tag-canary effective_tag_refuses_unfit_ids
+host_job host_canary_row "partition: isolation claimed canary" topology-tests partition-claims-isolation-canary partition_without_hardware_not_isolated
+host_job host_canary_row "partition: refusal skipped canary" topology-tests partition-refuse-skipped-canary partition_without_hardware_not_isolated
+host_job host_canary_row "tp: group not inherited canary" sched-wake-tests tp-group-not-inherited-canary child_inherits_protection_group
+host_job host_canary_row "tp: no flush canary" sched-wake-tests tp-no-flush-canary protect_runs_flush_and_pad
+host_job host_canary_row "tp: no record canary" sched-wake-tests tp-no-record-canary record_once_per_mechanism_set
+host_job host_canary_row "tp: armed without Kconfig canary" sched-wake-tests tp-armed-without-kconfig-canary armed_needs_kconfig_opt_in
+host_job host_value_row "tp: armed with TIME_PROTECTION" sched-wake-tests TIME_PROTECTION=y
 host_job host_generic_row "sensor: vdso bind, board-io image without the robot extension" a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain
 host_job host_generic_row "sensor: vdso bind, image with neither robot nor board I/O" a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain virtio-snd,personality-linux
+host_job host_canary_row "dma: ring-3 unconfined device canary" syscall-tests dma-ring3-unconfined-canary an_unconfined_device_is_refused_without_the_acceptance
 host_job host_canary_row "sensor: vdso bind canary" syscall-tests virtio-snd,personality-linux,board-io,vdso-bind-canary \
     a_vdso_bind_of_a_robot_sensor_follows_the_robot_domain --no-default-features
 # The native basic utilities (userspace/lib/coreutils): each canary puts one bug back, and the
@@ -13770,6 +13788,7 @@ host_job host_canary_row "personality: state read by the scheduler canary" sched
     the_personality_is_the_abi_byte_whatever_the_state
 host_job host_canary_row "personality: hosted refusal in the native word canary" sched-wake-tests hosted-refusal-native-word-canary \
     a_hosted_program_is_refused_in_its_personality_words
+host_job host_canary_row "signal: sender per slot canary" sched-wake-tests signal-sender-per-slot-canary later_post_keeps_other_senders
 # The identity calls are the Linux personality's one body
 # (userspace/lib/linux_rt `Runtime::identity`), run over the program's memory
 # only, as the kernel's instance runs them. The canary keeps no mask.
@@ -14278,6 +14297,16 @@ host_job host_canary_row "ipv6: unspecified UDP source canary" net-tests ipv6-un
 host_job host_canary_row "udp: duplicate bind canary" net-tests udp-dup-bind-canary a_taken_udp_port_is_refused_to_a_second_bind
 # NAT (nat.rs, behind NET_NAT): a SYN on a closing flow is new to the forward hook, and an
 # adjusted checksum never stores 0x0000 where only 0xFFFF verifies or "none" would be said.
+host_job host_canary_row "net: arp emit unsolicited canary" net-tests arp-emit-unsolicited-canary planted_binding_carries_nothing
+host_job host_canary_row "net: dns name cap 63 canary" net-tests dns-name-cap-63-canary long_name_resolves
+host_job host_canary_row "net: dns ttl ignored canary" net-tests dns-ttl-ignored-canary zero_ttl_not_cached
+host_job host_canary_row "net: dns port in nat canary" net-tests dns-port-in-nat-canary ports_avoid_the_nat_range
+host_job host_canary_row "net: ntp fixed timeout canary" net-tests ntp-fixed-timeout-canary ntp_timeout_follows_tick_rate
+host_job host_canary_row "net: ipv6 echo short buffer canary" net-tests ipv6-echo-short-buffer-canary full_mtu_echo_is_answered
+host_job host_canary_row "ready site narrow canary" sched-wake-tests ready-site-narrow-canary every_hart_survives_the_tag
+host_job host_canary_row "irq move leaves line canary" irq-tests irq-move-leaves-line-canary move_racing_unbind_releases_line
+host_job host_canary_row "endpoint find then create canary" ipc-tests endpoint-find-then-create-canary racing_grants_make_one_endpoint
+host_job host_canary_row "nat: local port canary" net-tests nat-local-port-canary nat_avoids_local_ports
 host_job host_canary_row "nat: closing SYN canary" net-tests nat-closing-syn-canary a_syn_on_a_closing_flow_is_a_new_connection_to_the_forward_hook
 host_job host_canary_row "nat: zero ICMP-quote checksum canary" net-tests nat-zero-checksum-canary an_icmp_error_never_quotes_a_udp_checksum_of_zero
 host_job host_canary_row "nat: all-zero echo canary" net-tests nat-zero-checksum-canary an_all_zero_echo_reply_keeps_a_checksum_that_verifies
@@ -17380,6 +17409,8 @@ host_job host_canary_row "sched: fair lag clamp canary (host)" sched-policy-test
     lag_is_clamped_when_stored
 host_job host_canary_row "sched: fair wake lag canary (host)" sched-policy-tests eevdf-nowake-canary \
     lag_survives_a_sleep
+host_job host_canary_row "sched: fair mean rebase canary (host)" sched-policy-tests eevdf-norebase-canary \
+    mean_survives_a_full_queue
 host_job host_canary_row "sched: fair tree augmentation canary (host)" sched-policy-tests eevdf-tree-canary \
     the_tree_picks_what_the_list_picks_over_random_sequences
 # A real board has no rangefinder driver: the refusal must leave a record
@@ -21171,10 +21202,13 @@ PY
     fi
     # `ram_fs_bound_refuses` (the RAM file systems' entry bound) rides on the
     # same boot: `tmpfs-bound-canary` makes a full table hand out slot 0.
-    KTEST_CANARIES=",percpu-oor-canary,commander-exit-nostop-canary,tmpfs-bound-canary"
+    # `tp_switch_runs_cpu_flushes` and `qos_partition_not_isolated_here`
+    # (boot/qos_ktests.rs): a protected switch writes no record, and a row the
+    # machine cannot isolate is recorded isolated.
+    KTEST_CANARIES=",percpu-oor-canary,commander-exit-nostop-canary,tmpfs-bound-canary,tp-no-record-canary,partition-claims-isolation-canary"
     # F6: the boot-time ones are runtime canaries, armed in the same boot.
     KTEST_BOOT_CANARIES="canary=wx-skip,nx-skip,ro-seal-skip"
-    KTEST_CANARIED="mm_wx_image mm_nx_outside_image mm_ro_after_init_sealed percpu_areas_and_oor_refusal motor_commander_exit_stops_its_wheels a_dead_engines_drivetrain_command_is_stopped_and_the_loop_runs ram_fs_bound_refuses"
+    KTEST_CANARIED="mm_wx_image mm_nx_outside_image mm_ro_after_init_sealed percpu_areas_and_oor_refusal motor_commander_exit_stops_its_wheels a_dead_engines_drivetrain_command_is_stopped_and_the_loop_runs ram_fs_bound_refuses tp_switch_runs_cpu_flushes qos_partition_not_isolated_here"
     # Both ISAs: `wx-skip` leaves the kernel text writable, so
     # the one text-write path (`text_poke`, W^X kept) refuses NotRx and the
     # SpinWait probe sites stay linked to their fallback

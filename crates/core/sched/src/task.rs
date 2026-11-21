@@ -178,6 +178,28 @@ pub enum TaskState {
 /// K-C26 site tags for [`Task::ready_site`]. Kept next to the field so a new
 /// `Ready` writer cannot be added without seeing that it must tag itself.
 pub mod ready_site {
+    /// A site tag and the hart that wrote it: the site in the low nibble, the
+    /// hart above it.
+    pub type Tag = u16;
+
+    /// Bits of a [`Tag`] below the hart: the site.
+    pub const HART_SHIFT: u32 = 4;
+    const _: () = assert!(
+        (azos_limits::NR_CPUS as u32 - 1) >> (Tag::BITS - HART_SHIFT) == 0,
+        "a ready_site tag holds a hart below NR_CPUS"
+    );
+
+    /// `site` as written by `hart`.
+    pub const fn at(site: u8, hart: usize) -> Tag {
+        let hart = if cfg!(feature = "ready-site-narrow-canary") { hart & 0xf } else { hart };
+        site as Tag | (hart as Tag) << HART_SHIFT
+    }
+
+    /// The hart that wrote `tag`.
+    pub const fn hart(tag: Tag) -> usize {
+        (tag >> HART_SHIFT) as usize
+    }
+
     /// `task_create`: fresh slot, plain store (slot not yet visible to wakers).
     pub const CREATE: u8 = 1;
     /// `do_schedule`: the preempted task re-enqueued at its own priority.
@@ -191,8 +213,8 @@ pub mod ready_site {
     /// `rebalance_from_offline_cpus`: task moved off a dead hart.
     pub const REBALANCE: u8 = 6;
 
-    pub fn name(tag: u8) -> &'static str {
-        match tag & 0x0f {
+    pub fn name(tag: Tag) -> &'static str {
+        match (tag & 0x0f) as u8 {
             CREATE => "create", PREEMPT => "preempt", KC24_RESCUE => "kc24",
             WAKE => "wake", REAP => "reap", REBALANCE => "rebalance",
             _ => "none",
@@ -1071,7 +1093,7 @@ pub struct Task {
 
     /// K-C26 provenance: who last set this task `Ready`, and on which hart.
     ///
-    /// Low nibble = site tag (see `ready_site`), high nibble = hart id. Written
+    /// Low nibble = site tag (see `ready_site`), the bits above it = hart id. Written
     /// with a relaxed store right after every transition to `Ready`; read only
     /// by the census when it finds a task Ready-in-no-queue.
     ///
@@ -1083,7 +1105,7 @@ pub struct Task {
     /// five places in the tree that publish `Ready`, and a common one across
     /// four simultaneous victims would be conclusive. Relaxed is deliberate —
     /// this must not add ordering to the paths it observes.
-    pub ready_site: core::sync::atomic::AtomicU8,
+    pub ready_site: core::sync::atomic::AtomicU16,
 
     /// Context switches this task gave up voluntarily — it yielded, blocked
     /// or exited — counted only when a switch ACTUALLY happened.

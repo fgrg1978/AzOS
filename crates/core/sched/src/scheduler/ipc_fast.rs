@@ -487,7 +487,7 @@ unsafe fn direct_switch_block<const FAST: bool>(cpu: usize, ti: usize, reason: W
                 hist_reaccount(cur);
                 task.wait_reason.store(WaitReason::None);
                 task.ready_site.store(
-                    crate::task::ready_site::KC24_RESCUE | ((cpu as u8) << 4),
+                    crate::task::ready_site::at(crate::task::ready_site::KC24_RESCUE, cpu),
                     Ordering::Relaxed,
                 );
                 if !cpu_enqueue_locked(cpu, cur) {

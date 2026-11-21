@@ -13,6 +13,8 @@ name = "azos_arch_riscv64"
 # Requires QEMU with -cpu rv64,v=true,vlen=128,vext_spec=v1.0.
 # VisionFive 2 (SiFive U74) does NOT support the V extension.
 [features]
+# `ext/qos.rs`: a CBQRI request that failed counts as done; arch-tests `cbqri_failed_request_refuses` must fail.
+cbqri-status-ignored-canary = []
 rvv = []
 # Canary of `src/irq/plic_map.rs` (built by tests/host/arch-tests): the device
 # tree's context map is dropped, every hart resolves to QEMU virt's layout or none.

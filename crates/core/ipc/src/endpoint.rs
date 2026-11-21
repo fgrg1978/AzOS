@@ -645,6 +645,10 @@ mod glue {
         })
         .map_err(map)
     }
+    /// Answer the calls a rebind found no donation for, `ENDPOINTS` released.
+    pub fn complete_refused(i: usize, server: u32) {
+        crate::fastcall::complete_refused_endpoint(i, server)
+    }
     pub fn represent(i: usize, gen: u32, old: u32) -> Result<(usize, usize), HandoverError> {
         crate::ep_queue::represent(i, gen, old).map_err(map)
     }
@@ -748,6 +752,7 @@ mod glue {
     ) -> Result<crate::port_link::PortLink, HandoverError> {
         refusal(i).map(|()| crate::port_link::PortLink::NONE)
     }
+    pub fn complete_refused(_i: usize, _server: u32) {}
     pub fn represent(_i: usize, _gen: u32, _old: u32) -> Result<(usize, usize), HandoverError> { Ok((0, 0)) }
     pub fn in_service(_i: usize, _old: u32) -> usize { 0 }
     use crate::port_link::{LinkSet, PortLink};
@@ -813,6 +818,13 @@ fn live_index(eps: &[Endpoint; MAX_ENDPOINTS], r: u32) -> Result<usize, Endpoint
 /// `next_gen[i]` to `1`, and retries. Must not be called with a cap-table
 /// lock held.
 fn create_core(owner_tid: u32, name: Option<&[u8]>, quota: bool) -> Option<u32> {
+    create_or_find(owner_tid, name, quota, false).map(|(r, _)| r)
+}
+
+/// [`create_core`], or with `reuse_owner` the endpoint `owner_tid` already
+/// owns, found under the same hold of `ENDPOINTS` that would create it (a
+/// kernel-hosted interface has one): `(reference, whether it was created)`.
+fn create_or_find(owner_tid: u32, name: Option<&[u8]>, quota: bool, reuse_owner: bool) -> Option<(u32, bool)> {
     // KMEM-CHARGE: the endpoint is kernel memory kept for the Domain of its
     // owner (none for a kernel-served or not yet claimed one, which the claim
     // charges). Charged before the table's lock; a refusal of any kind below
@@ -822,6 +834,11 @@ fn create_core(owner_tid: u32, name: Option<&[u8]>, quota: bool) -> Option<u32> 
     // per-slot wrap sweep finishes.
     for _ in 0..2 {
         let mut eps = ENDPOINTS.lock_irqsave();
+        if reuse_owner {
+            if let Some(i) = eps.iter().position(|e| e.active && e.owner_tid == owner_tid) {
+                return Some((LAYOUT.pack(i as u32, eps[i].generation), false));
+            }
+        }
         // A named endpoint that already exists is never created twice: the
         // whole point of a name is that both sides reach the SAME object.
         if let Some(n) = name {
@@ -866,7 +883,7 @@ fn create_core(owner_tid: u32, name: Option<&[u8]>, quota: bool) -> Option<u32> 
         SENDERS[slot].store(u64::from(gen) << 32, Ordering::Release);
         publish(&eps, slot);
         glue::open(slot, gen, owner_tid);
-        return Some(LAYOUT.pack(slot as u32, gen));
+        return Some((LAYOUT.pack(slot as u32, gen), true));
     }
     None
 }
@@ -1008,7 +1025,8 @@ pub fn table_holds_host_badge_right_uncontained(table: &CapTable, key: u16, badg
 ///
 /// `None`, nothing granted, when the key is out of range, the pool or the cap
 /// table is full, or a non-zero badge is asked of a build without Kconfig
-/// CAP_SLOT_EXT. A refused grant destroys an endpoint this call created.
+/// CAP_SLOT_EXT. A refused grant leaves the endpoint: another task may
+/// already hold a capability to it, and the next grant finds it.
 ///
 /// Must not be called with a cap-table lock held.
 pub fn kernel_endpoint_cap(
@@ -1033,17 +1051,21 @@ pub fn kernel_endpoint_cap_ops(
 ) -> Option<crate::cap::Cap<crate::cap::targets::Endpoint>> {
     let owner = kernel_host(key);
     host_key(owner)?;
-    let (r, created) = {
+    let (r, _) = if cfg!(feature = "endpoint-find-then-create-canary") {
         let found = {
             let eps = ENDPOINTS.lock_irqsave();
-            eps.iter()
-                .position(|e| e.active && e.owner_tid == owner)
-                .map(|i| LAYOUT.pack(i as u32, eps[i].generation))
+            eps.iter().position(|e| e.active && e.owner_tid == owner).map(|i| LAYOUT.pack(i as u32, eps[i].generation))
         };
         match found {
             Some(r) => (r, false),
-            None => (create_core(owner, None, false)?, true),
+            None => {
+                // The window the old code left open between its scan and its create.
+                (0..2000).for_each(|_| core::hint::spin_loop());
+                create_or_find(owner, None, false, false)?
+            }
         }
+    } else {
+        create_or_find(owner, None, false, true)?
     };
     let granted = if ops != 0 {
         crate::cap_store::grant_op_masked::<crate::cap::targets::Endpoint>(tid, perms, r, badge, ops)
@@ -1052,9 +1074,6 @@ pub fn kernel_endpoint_cap_ops(
     } else {
         crate::cap_store::grant_badged::<crate::cap::targets::Endpoint>(tid, perms, r, badge)
     };
-    if granted.is_none() && created {
-        let _ = destroy_ref(r);
-    }
     // The device behind the badge, as it is now: a re-initialisation of it
     // (`azos_common::devgen::bump`) makes this capability, and every copy of
     // it, stale.
@@ -2096,6 +2115,14 @@ pub fn endpoint_rebind_all(old: u32, new: u32) -> Result<usize, HandoverError> {
         n += 1;
     }
     drop(eps);
+    // The calls whose donation the successor's wait refused are answered
+    // `Deadlock` now, and their callers woken: the successor may be blocked
+    // on one of them and never accept.
+    for (i, &(_, r)) in owed.iter().enumerate() {
+        if r != 0 {
+            glue::complete_refused(i, new);
+        }
+    }
     // The successor's port hears of the calls queued during the handover,
     // with no lock held (`port::port_signal`'s rule).
     for &(link, r) in owed.iter().filter(|(l, _)| !l.is_none()) {
@@ -2649,6 +2676,38 @@ mod tests {
         // A key outside the range grants nothing.
         assert!(kernel_endpoint_cap(CLIENT, CapPerms::READ, 0, 0).is_none());
         assert!(kernel_endpoint_cap(CLIENT, CapPerms::READ, KERNEL_HOST_KEYS, 0).is_none());
+    }
+
+    /// Tasks spawned together grant themselves the same kernel-hosted
+    /// interface for the first time: one endpoint results, and every holder
+    /// reaches it.
+    #[test]
+    fn racing_grants_make_one_endpoint() {
+        let _g = setup();
+        let tids = [SERVER, CLIENT, THIRD, HEIR];
+        for round in 0..300u32 {
+            __endpoint_reset_for_tests();
+            for t in tids {
+                crate::cap_store::reset(t);
+            }
+            let go = std::sync::Barrier::new(tids.len());
+            let refs: Vec<Option<u32>> = std::thread::scope(|s| {
+                let handles: Vec<_> = tids
+                    .iter()
+                    .map(|&t| {
+                        let go = &go;
+                        s.spawn(move || {
+                            go.wait();
+                            let cap = kernel_endpoint_cap(t, CapPerms::READ, 5, 0).expect("grant");
+                            crate::cap_store::with_table(t, |tb| tb.peek_raw(cap.raw()).map(|x| x.2)).flatten()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert_eq!(endpoint_live_count(), 1, "round {round}: a duplicate endpoint");
+            assert!(refs.iter().all(|r| r.is_some() && *r == refs[0]), "round {round}: {refs:?}");
+        }
     }
 
     /// **Any right calls a kernel-hosted endpoint; a task-hosted one still

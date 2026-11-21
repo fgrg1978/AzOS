@@ -11,11 +11,11 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 .	7	10	1	0	0	-
-arch/aarch64	223	53	1	3	0	75
-arch/api	44	21	1	0	0	45
+arch/aarch64	230	53	1	3	0	76
+arch/api	48	22	1	0	0	49
 arch/facade	0	0	0	0	1	0
-arch/riscv	170	47	0	3	0	91
-arch/x86_64	168	21	5	11	0	58
+arch/riscv	172	47	0	3	0	91
+arch/x86_64	168	21	5	11	0	57
 crates/core/abi	3	2	0	0	0	16
 crates/core/actuation	0	0	0	0	1	0
 crates/core/azmod	0	0	0	0	1	0
@@ -41,7 +41,7 @@ crates/core/idl	0	0	0	0	1	0
 crates/core/idl-macros	0	0	0	0	1	-
 crates/core/image	0	0	0	0	1	0
 crates/core/inspect	1	1	0	0	0	3
-crates/core/ipc	32	9	5	0	0	61
+crates/core/ipc	32	9	5	0	0	62
 crates/core/irq	0	0	0	0	1	0
 crates/core/ktest	3	0	0	0	0	66
 crates/core/libsys	124	16	2	0	0	94
@@ -67,7 +67,7 @@ crates/core/records	12	1	1	0	0	100
 crates/core/recovery	5	0	0	0	0	55
 crates/core/rings	48	15	10	0	0	94
 crates/core/safety-list	0	0	0	0	1	0
-crates/core/sched	412	151	15	3	0	69
+crates/core/sched	412	151	15	3	0	68
 crates/core/sched-core	0	0	0	0	1	0
 crates/core/seclog	0	0	0	0	1	0
 crates/core/stdrt	49	1	5	0	0	-
@@ -139,14 +139,14 @@ crates/lib/bench	0	0	0	0	1	0
 crates/lib/control/ahrs	0	0	0	0	1	0
 crates/lib/control/flight-math	0	0	0	0	1	0
 crates/net/ethercat	0	0	0	0	1	-
-crates/net/stack	20	0	2	0	0	57
+crates/net/stack	17	0	2	0	0	50
 crates/net/tftp	0	0	0	0	1	-
 kernel	422	15	10	52	0	56
 micro	20	4	0	0	0	67
 tools/bench/linux_seccomp_launch	11	2	0	2	0	-
 tools/bench/linux_seccomp_launch/host-tests	0	0	0	0	1	-
 userspace/bench/latbench	3	0	0	0	0	-
-userspace/bench/vsbench	202	12	7	3	0	-
+userspace/bench/vsbench	203	12	7	3	0	-
 userspace/drivers/hid_drv	2	0	0	0	0	-
 userspace/drivers/ina_drv	14	0	1	0	0	-
 userspace/drivers/rng_drv	3	0	0	0	0	-
@@ -205,4 +205,4 @@ userspace/services/tracectl	2	0	2	0	0	-
 userspace/services/vmmd	23	5	2	0	0	-
 userspace/services/why	1	0	0	0	0	-
 userspace/services/zenohd	0	0	0	0	1	-
-@unsafe-share	479
+@unsafe-share	478
