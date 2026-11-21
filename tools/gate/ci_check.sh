@@ -21666,14 +21666,14 @@ CPU 5 lacks hwcap bits"
     par "ktest kcall contain canary (arm)" ktest_row "ktest kcall contain canary (arm)" arm "" "kernel_named_act_call_is_refused_under_containment" "canary=kcall-contain-skip"
     # A descriptor-form call that carries a deadline waits on the timer
     # (kernel/src/smokes/ipc_user_deadline.rs).
-    par "ktest user call deadline handoff canary (rv)" ktest_row "ktest user call deadline handoff canary (rv)" rv ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it"
-    par "ktest user call deadline handoff canary (arm)" ktest_row "ktest user call deadline handoff canary (arm)" arm ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it"
+    par "ktest user call deadline handoff canary (rv)" ktest_row "ktest user call deadline handoff canary (rv)" rv ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_that_times_out_in_the_queue_gets_its_capability_back"
+    par "ktest user call deadline handoff canary (arm)" ktest_row "ktest user call deadline handoff canary (arm)" arm ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_that_times_out_in_the_queue_gets_its_capability_back"
     par "ktest user call settle once canary (rv)" ktest_row "ktest user call settle once canary (rv)" rv ",call-abandon-answered-canary" "a_user_call_and_its_deadline_settle_once"
     par "ktest user call settle once canary (arm)" ktest_row "ktest user call settle once canary (arm)" arm ",call-abandon-answered-canary" "a_user_call_and_its_deadline_settle_once"
     par "ktest user call queued caps canary (rv)" ktest_row "ktest user call queued caps canary (rv)" rv "" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back" "canary=call-timeout-strands-caps"
     par "ktest user call queued caps canary (arm)" ktest_row "ktest user call queued caps canary (arm)" arm "" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back" "canary=call-timeout-strands-caps"
-    par "ktest user call direct handoff canary (rv)" ktest_row "ktest user call direct handoff canary (rv)" rv ",call-wait-always-timed-canary" "a_user_call_without_a_deadline_takes_the_handoff"
-    par "ktest user call direct handoff canary (arm)" ktest_row "ktest user call direct handoff canary (arm)" arm ",call-wait-always-timed-canary" "a_user_call_without_a_deadline_takes_the_handoff"
+    par "ktest user call direct handoff canary (rv)" ktest_row "ktest user call direct handoff canary (rv)" rv ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff"
+    par "ktest user call direct handoff canary (arm)" ktest_row "ktest user call direct handoff canary (arm)" arm ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff"
     # powermon-mint: the power read's call to the ring-3 INA219 host goes
     # through a capability minted into the reader's own table.
     par "ktest powermon mint canary (rv)" ktest_row "ktest powermon mint canary (rv)" rv "" "a_power_read_leaves_no_capability_with_the_reader" "canary=powermon-mint"
@@ -22203,6 +22203,17 @@ CPU 5 lacks hwcap bits"
     }
     par "ktest ipc resume canary (rv)" ktest_resume_row "ktest ipc resume canary (rv)" rv
     par "ktest ipc resume canary (arm)" ktest_resume_row "ktest ipc resume canary (arm)" arm
+    # Kconfig ENERGY on, generic cell: the whole list passes, and the call's deadline wait and the
+    # hand-off without a deadline are named (they are ENERGY-independent; ENERGY off is `ktest, no robot
+    # extension`). The boot line proves the energy code is in the kernel. Canary: a call with no deadline
+    # sleeps on a timer (`call-wait-always-timed-canary`), which the same cell must still turn red.
+    KTEST_ENERGY_DL_RE=$'^\\[ENERGY\\] dtb: \n^ok [0-9]+ - a_user_call_with_a_deadline_to_a_hung_server_ends_at_it$\n^ok [0-9]+ - a_user_call_without_a_deadline_takes_the_handoff$'
+    ktest_row_energy() { KCFG_TAG=energy KCFG_LINE="CONFIG_ENERGY=y" KCFG_GREP="CONFIG_ENERGY=y" ktest_row_cfgline "$@"; }
+    ktest_energy_generic_row() { local KTEST_FEATS="qemu,ktest"; ktest_row_energy "$@"; }
+    par "ktest energy on (rv)" ktest_energy_generic_row "ktest energy on (rv)" rv "" "" "" "$KTEST_ENERGY_DL_RE"
+    par "ktest energy on (arm)" ktest_energy_generic_row "ktest energy on (arm)" arm "" "" "" "$KTEST_ENERGY_DL_RE"
+    par "ktest energy on canary (rv)" ktest_energy_generic_row "ktest energy on canary (rv)" rv ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff"
+    par "ktest energy on canary (arm)" ktest_energy_generic_row "ktest energy on canary (arm)" arm ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff"
     # N9 (Kconfig FUTEX_REQUEUE, kernel/src/smokes/futex_requeue.rs), one boot
     # of the pass row's kernel: `canary=futex-requeue-wake-all` (a requeue
     # wakes every waiter on the condition word and moves none: the herd
