@@ -14815,6 +14815,19 @@ host_job host_canary_row "fs check: azvol damage passes canary" fs-tests azvol-c
     an_unclean_mount_is_checked_and_damage_makes_the_volume_read_only_or_refused
 host_job host_canary_row "fs check: azvol unclean unchecked canary" fs-tests azvol-unclean-unchecked-canary \
     an_unclean_mount_is_checked_and_damage_makes_the_volume_read_only_or_refused
+# An azvol descriptor names its inode (fs-tests `azvol_mount`): unlink and a new
+# file under the name, a rename, a rename over it, a read after the unlink, and
+# a discarded create leave it Stale or let it follow, never another file or EOF.
+host_job host_canary_row "azvol handle: generation unchecked canary" fs-tests azvol-handle-igen-canary \
+    azvol_mount::unlink_recreate_leaves_old_stale
+host_job host_canary_row "azvol handle: path kept canary" fs-tests azvol-handle-path-canary \
+    azvol_mount::rename_handle_follows_the_file
+host_job host_canary_row "azvol handle: freed inode passes canary" fs-tests azvol-handle-free-canary \
+    azvol_mount::rename_over_target_stales_it
+host_job host_canary_row "azvol handle: read error as EOF canary" fs-tests azvol-read-eof-canary \
+    azvol_mount::read_after_unlink_is_stale
+host_job host_canary_row "azvol handle: aborted generation reissued canary" fs-tests azvol-abort-igen-canary \
+    azvol_mount::aborted_create_never_reissued
 host_job host_canary_row "network: TFTP forged package canary" pkg-tests pkg-verify-skip-canary \
     tftp_source::a_forged_package_fetched_over_tftp_is_refused
 # Updates and advisories (`pkg outdated`, `pkg upgrade`, Kconfig

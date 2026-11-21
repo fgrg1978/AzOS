@@ -14,11 +14,20 @@
 //!
 //! # What a file is here
 //!
-//! The backend's key for a file is its path beneath the mount point
+//! The backend's key for a name is its path beneath the mount point
 //! (`a/b/c`, at most [`PATH_KEY_LEN`] bytes, no `.` or `..`, no empty
 //! component): azvol has directories, so unlike tmpfs the key may hold `/`.
-//! Every call resolves the path under the volume's lock; the engine caches
+//! A call with it resolves the path under the volume's lock; the engine caches
 //! the inodes, so a repeat costs the directory lookups and no device read.
+//!
+//! An open descriptor keeps another key ([`FileSystem::handle_key`]): the
+//! inode and its generation (`igen`) at open, no path. Every call with it
+//! checks that the inode is in use under that generation, so the descriptor
+//! follows its file across a rename and answers [`FsErr::Stale`] once the
+//! file is unlinked, renamed over, or its slot holds another file: never an
+//! end of file, never another file's bytes. Authority stays with the path:
+//! the open checked it.
+//!
 //! The backend is [`streaming`](FileSystem::streaming): the VFS reads and
 //! writes it in place at the descriptor's offset. The volume is held as a
 //! [`Claim`], not a lock: its owner waits on the device while it holds it
@@ -72,7 +81,7 @@
 //!
 //! [`rename`](FileSystem::rename) is its own atomic unit: it commits the
 //! caller's earlier changes first (a commit point of the owner's choosing),
-//! then copies and removes inside one group, and commits that.
+//! then moves the entry inside one group, and commits that.
 //!
 //! No snapshot or caller-opened change group is reachable from here. The
 //! engine has both (`snap.rs`, `group.rs`) and ring 3 has no call for either:
@@ -95,13 +104,6 @@ use crate::vfs::{
     DirEnt, FileStat, FileSystem, FsCheck, FsErr, InodeKey, SectorRun, StatFs, FS_TYPE_AZVOL, INODE_KEY_LEN, NAME_MAX, PATH_KEY_LEN,
     S_IFDIR, S_IFREG,
 };
-
-/// Deepest directory a rename walks (the longest key is
-/// [`PATH_KEY_LEN`] bytes, so 32 one-letter components): the recursion is
-/// bounded, whatever the medium holds.
-const MAX_DEPTH: usize = PATH_KEY_LEN / 2;
-/// Bytes copied per step by rename.
-const COPY_CHUNK: usize = 64 * 1024;
 
 // ─── The system around the mount ──────────────────────────────────────────────
 
@@ -169,10 +171,53 @@ fn fs_err(e: Error) -> FsErr {
     }
 }
 
+impl From<Error> for FsErr {
+    fn from(e: Error) -> FsErr {
+        fs_err(e)
+    }
+}
+
 /// The key's path: its bytes up to the first NUL.
 fn key_path(key: &InodeKey) -> &[u8] {
     let n = key.bytes.iter().position(|&b| b == 0).unwrap_or(INODE_KEY_LEN);
     &key.bytes[..n]
+}
+
+/// Byte 1 of a descriptor's key; byte 0 is NUL, which no path key starts with.
+const HANDLE_TAG: u8 = 0xA5;
+
+/// A descriptor's key for inode `ino` of generation `igen`.
+fn inode_key(ino: u64, igen: u32) -> InodeKey {
+    let mut bytes = [0u8; INODE_KEY_LEN];
+    bytes[1] = HANDLE_TAG;
+    bytes[8..16].copy_from_slice(&ino.to_le_bytes());
+    bytes[16..20].copy_from_slice(&igen.to_le_bytes());
+    InodeKey { bytes }
+}
+
+/// The inode and generation of a descriptor's key; `None` for a path key.
+fn handle_of(key: &InodeKey) -> Option<(u64, u32)> {
+    if key.bytes[0] != 0 || key.bytes[1] != HANDLE_TAG {
+        return None;
+    }
+    let (mut ino, mut igen) = ([0u8; 8], [0u8; 4]);
+    ino.copy_from_slice(&key.bytes[8..16]);
+    igen.copy_from_slice(&key.bytes[16..20]);
+    Some((u64::from_le_bytes(ino), u32::from_le_bytes(igen)))
+}
+
+/// The inode `key` names: a path is looked up; a descriptor's key must name
+/// an inode still in use under the generation it was opened with.
+fn ino_of<D: BlockDev>(v: &mut Volume<D>, key: &InodeKey) -> Result<u64, FsErr> {
+    let Some((ino, igen)) = handle_of(key) else {
+        return Ok(v.lookup_path(key_path(key))?);
+    };
+    match v.igen(ino) {
+        Ok(now) if now == igen || cfg!(feature = "azvol-handle-igen-canary") => Ok(ino),
+        Err(Error::NotFound) if cfg!(feature = "azvol-handle-free-canary") => Ok(ino),
+        Ok(_) | Err(Error::NotFound) => Err(FsErr::Stale),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// A path the mount accepts: relative, components non-empty and neither `.`
@@ -240,12 +285,27 @@ impl<D: BlockDev + Send> AzvolFs<D> {
 
     /// A change: the checks, the caller's transaction (opened if there is
     /// none), the clock, then `f` on the volume.
-    fn change<R>(&self, f: impl FnOnce(&mut Volume<D>) -> Result<R, Error>) -> Result<R, FsErr> {
+    fn change<R>(&self, f: impl FnOnce(&mut Volume<D>) -> Result<R, FsErr>) -> Result<R, FsErr> {
+        self.change_file(None, |v, _| f(v))
+    }
+
+    /// [`change`](Self::change) of the file `key` names (`f` gets its
+    /// inode), resolved before the transaction opens: a key that names
+    /// nothing leaves none open to hold the other writers off.
+    fn change_file<R>(
+        &self,
+        key: Option<&InodeKey>,
+        f: impl FnOnce(&mut Volume<D>, u64) -> Result<R, FsErr>,
+    ) -> Result<R, FsErr> {
         if self.read_only {
             return Err(FsErr::ReadOnly);
         }
         let mut g = self.state.acquire();
         self.fence(&mut g)?;
+        let ino = match key {
+            Some(k) => ino_of(&mut g.vol, k)?,
+            None => 0,
+        };
         if g.txn.is_none() {
             // Nothing is pending (every commit and discard ends the group),
             // so this commits nothing.
@@ -253,13 +313,13 @@ impl<D: BlockDev + Send> AzvolFs<D> {
             g.txn = Some(self.env.tid());
         }
         g.vol.set_time_ns(self.env.now_ns());
-        f(&mut g.vol).map_err(fs_err)
+        f(&mut g.vol, ino)
     }
 
     /// A read: `f` on the volume.
-    fn look<R>(&self, f: impl FnOnce(&mut Volume<D>) -> Result<R, Error>) -> Result<R, FsErr> {
+    fn look<R>(&self, f: impl FnOnce(&mut Volume<D>) -> Result<R, FsErr>) -> Result<R, FsErr> {
         let mut g = self.state.acquire();
-        f(&mut g.vol).map_err(fs_err)
+        f(&mut g.vol)
     }
 
     /// Make the caller's transaction durable. `Busy` when another live task
@@ -534,71 +594,6 @@ pub fn mount_rows<'a, D: BlockDev + Send + 'static>(
     }
 }
 
-// ─── Trees: copy, remove ─────────────────────────────────────────────
-
-/// Remove `name` under `dir`, a directory with everything below it.
-fn remove_tree<D: BlockDev>(v: &mut Volume<D>, dir: u64, name: &[u8], depth: usize) -> Result<(), Error> {
-    if depth > MAX_DEPTH {
-        return Err(Error::TooBig);
-    }
-    let e = v.lookup(dir, name)?;
-    if e.kind == Kind::Dir {
-        for c in v.readdir(e.ino)? {
-            remove_tree(v, e.ino, &c.name, depth + 1)?;
-        }
-    }
-    v.unlink(dir, name)
-}
-
-/// Copy the `size` bytes of file `src` into the (new, empty) file `dst`.
-fn copy_file<D: BlockDev>(v: &mut Volume<D>, src: u64, dst: u64, size: u64) -> Result<(), Error> {
-    let mut buf = vec![0u8; COPY_CHUNK];
-    let mut off = 0u64;
-    while off < size {
-        let want = ((size - off) as usize).min(COPY_CHUNK);
-        let n = v.read(src, off, &mut buf[..want])?;
-        if n == 0 {
-            return Err(Error::Corrupt("file shorter than its size"));
-        }
-        if v.write(dst, off, &buf[..n])? != n {
-            return Err(Error::NoSpace);
-        }
-        off += n as u64;
-    }
-    Ok(())
-}
-
-/// Copy the entry `src` (name `name` in `sdir`) to `dname` in `ddir`, then
-/// its subtree if it is a directory.
-fn copy_tree<D: BlockDev>(
-    v: &mut Volume<D>,
-    src: u64,
-    kind: Kind,
-    ddir: u64,
-    dname: &[u8],
-    depth: usize,
-) -> Result<(), Error> {
-    if depth > MAX_DEPTH {
-        return Err(Error::TooBig);
-    }
-    match kind {
-        Kind::Dir => {
-            let d = v.create(ddir, dname, Kind::Dir, 0o755)?;
-            for c in v.readdir(src)? {
-                copy_tree(v, c.ino, c.kind, d, &c.name, depth + 1)?;
-            }
-            Ok(())
-        }
-        Kind::File => {
-            let mode = v.stat(src)?.mode;
-            let f = v.create(ddir, dname, Kind::File, mode)?;
-            let size = v.stat(src)?.size;
-            copy_file(v, src, f, size)
-        }
-        _ => Err(Error::Corrupt("directory entry of a kind a tree does not hold")),
-    }
-}
-
 // ─── FileSystem ───────────────────────────────────────────────────────────────
 
 /// A stat of the inode as the VFS's [`FileStat`].
@@ -648,11 +643,21 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
 
     fn stat(&self, key: &InodeKey) -> Result<FileStat, FsErr> {
         self.look(|v| {
-            let ino = v.lookup_path(key_path(key))?;
-            v.stat(ino)
+            let ino = ino_of(v, key)?;
+            Ok(v.stat(ino)?)
         })
         .map(|st| file_stat(&st))
-        .map_err(|_| FsErr::NotFound)
+        .map_err(|e| if e == FsErr::Stale { e } else { FsErr::NotFound })
+    }
+
+    fn handle_key(&self, key: &InodeKey) -> Result<InodeKey, FsErr> {
+        if cfg!(feature = "azvol-handle-path-canary") {
+            return Ok(*key);
+        }
+        self.look(|v| {
+            let ino = ino_of(v, key)?;
+            Ok(inode_key(ino, v.igen(ino)?))
+        })
     }
 
     fn read_all(&self, key: &InodeKey, st: &FileStat, dst: &mut [u8]) -> Result<usize, FsErr> {
@@ -668,11 +673,11 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
             let ino = match v.lookup(dir, name) {
                 Ok(e) => e.ino,
                 Err(Error::NotFound) => v.create(dir, name, Kind::File, 0o644)?,
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             };
             v.truncate(ino, 0)?;
             if v.write(ino, 0, src)? != src.len() {
-                return Err(Error::NoSpace);
+                return Err(FsErr::NoSpace);
             }
             Ok(())
         })
@@ -684,27 +689,26 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         self.change(|v| {
             let dir = v.lookup_path(parent)?;
             if v.lookup(dir, name)?.kind == Kind::Dir {
-                return Err(Error::IsDir);
+                return Err(FsErr::IsDir);
             }
-            v.unlink(dir, name)
+            Ok(v.unlink(dir, name)?)
         })
         .map_err(|_| FsErr::Io)
     }
 
     fn read_at(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
-        self.look(|v| {
-            let ino = v.lookup_path(key_path(key))?;
-            v.read(ino, offset, dst)
-        })
-        .or(Ok(0))
+        let r = self.look(|v| {
+            let ino = ino_of(v, key)?;
+            Ok(v.read(ino, offset, dst)?)
+        });
+        if cfg!(feature = "azvol-read-eof-canary") {
+            return r.or(Ok(0));
+        }
+        r
     }
 
     fn write_at(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, FsErr> {
-        self.change(|v| {
-            let ino = v.lookup_path(key_path(key))?;
-            v.write(ino, offset, src)
-        })
-        .map_err(|_| FsErr::Io)
+        self.change_file(Some(key), |v, ino| Ok(v.write(ino, offset, src)?))
     }
 
     fn streaming(&self) -> bool {
@@ -717,18 +721,15 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
             let dir = v.lookup_path(parent)?;
             match v.lookup(dir, name) {
                 Ok(e) if e.kind == Kind::File => Ok(()),
-                Ok(_) => Err(Error::IsDir),
-                Err(Error::NotFound) => v.create(dir, name, Kind::File, 0o644).map(|_| ()),
-                Err(e) => Err(e),
+                Ok(_) => Err(FsErr::IsDir),
+                Err(Error::NotFound) => Ok(v.create(dir, name, Kind::File, 0o644).map(|_| ())?),
+                Err(e) => Err(e.into()),
             }
         })
     }
 
     fn truncate(&self, key: &InodeKey, len: u64) -> Result<(), FsErr> {
-        self.change(|v| {
-            let ino = v.lookup_path(key_path(key))?;
-            v.truncate(ino, len)
-        })
+        self.change_file(Some(key), |v, ino| Ok(v.truncate(ino, len)?))
     }
 
     /// Swap file: `len` is whole blocks. Zeroed blocks are written through the
@@ -743,21 +744,20 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
             return Err(FsErr::Invalid);
         }
         let zeros = [0u8; BLOCK_SIZE];
-        let r = self.change(|v| {
-            let ino = v.lookup_path(key_path(key))?;
+        let r = self.change_file(Some(key), |v, ino| {
             let size = v.stat(ino)?.size;
             if len > size {
                 let mut at = size;
                 while at < len {
                     let n = ((len - at) as usize).min(BLOCK_SIZE);
                     if v.write(ino, at, &zeros[..n])? != n {
-                        return Err(Error::NoSpace);
+                        return Err(FsErr::NoSpace);
                     }
                     at += n as u64;
                 }
                 Ok(())
             } else if len < size {
-                v.truncate(ino, len)
+                Ok(v.truncate(ino, len)?)
             } else {
                 Ok(())
             }
@@ -772,7 +772,7 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
     fn swap_runs(&self, key: &InodeKey, len: u64, out: &mut [SectorRun]) -> Result<usize, FsErr> {
         let mut g = self.state.acquire();
         let v = &mut g.vol;
-        let ino = v.lookup_path(key_path(key)).map_err(fs_err)?;
+        let ino = ino_of(v, key)?;
         if len > v.stat(ino).map_err(fs_err)?.size {
             return Err(FsErr::Invalid);
         }
@@ -799,7 +799,7 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         let (parent, leaf) = split(name);
         self.change(|v| {
             let dir = v.lookup_path(parent)?;
-            v.create(dir, leaf, Kind::Dir, 0o755).map(|_| ())
+            Ok(v.create(dir, leaf, Kind::Dir, 0o755).map(|_| ())?)
         })
     }
 
@@ -811,20 +811,19 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         self.change(|v| {
             let dir = v.lookup_path(parent)?;
             if v.lookup(dir, leaf)?.kind != Kind::Dir {
-                return Err(Error::NotDir);
+                return Err(FsErr::NotDir);
             }
-            v.unlink(dir, leaf)
+            Ok(v.unlink(dir, leaf)?)
         })
     }
 
-    /// Rename, atomically: the engine has no rename record, so the entry is
-    /// copied to its new name and the old one removed inside one change
-    /// group (a cut leaves the old name or the new, whole). The caller's
-    /// earlier changes are committed first, so a rename is a commit point
-    /// for its caller; another live task's open transaction answers `Busy`.
-    /// An existing file at `to` is replaced; an existing directory only by an
-    /// empty one. The work is the size of the tree, not a directory-entry
-    /// change; a native rename in the engine would make it O(1).
+    /// Rename, atomically: the engine moves the entry, the same inode under
+    /// the new name (an open descriptor follows it), inside one change group.
+    /// The caller's earlier changes are committed first, so a rename is a
+    /// commit point for its caller; another live task's open transaction
+    /// answers `Busy`. An existing file at `to` is replaced (its descriptors
+    /// go stale); an existing directory only by an empty one. A directory
+    /// cannot move beneath itself (`Invalid`).
     fn rename(&self, from: &[u8], to: &[u8]) -> Result<(), FsErr> {
         if !path_ok(from) || !path_ok(to) {
             return Err(FsErr::Invalid);
@@ -834,10 +833,6 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         }
         if from == to {
             return Ok(());
-        }
-        // A directory cannot move beneath itself.
-        if to.len() > from.len() && to.starts_with(from) && to[from.len()] == b'/' {
-            return Err(FsErr::Invalid);
         }
         let mut g = self.state.acquire();
         self.fence(&mut g)?;
@@ -851,20 +846,8 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         let (tp, tname) = split(to);
         let r = (|| {
             let sdir = v.lookup_path(fp)?;
-            let src = v.lookup(sdir, fname)?;
             let ddir = v.lookup_path(tp)?;
-            match v.lookup(ddir, tname) {
-                Ok(d) => match (src.kind, d.kind) {
-                    (Kind::File, Kind::File) => v.unlink(ddir, tname)?,
-                    (Kind::Dir, Kind::Dir) => v.unlink(ddir, tname)?, // NotEmpty if it is not
-                    (Kind::File, _) => return Err(Error::IsDir),
-                    _ => return Err(Error::NotDir),
-                },
-                Err(Error::NotFound) => {}
-                Err(e) => return Err(e),
-            }
-            copy_tree(v, src.ino, src.kind, ddir, tname, 0)?;
-            remove_tree(v, sdir, fname, 0)
+            v.rename(sdir, fname, ddir, tname)
         })();
         match r {
             Ok(()) => v.commit_group().map_err(fs_err),
