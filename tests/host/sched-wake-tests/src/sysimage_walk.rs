@@ -3,13 +3,15 @@
 //! The system-image note of the header walk (`elf_bounds::SegWalk`,
 //! `sysimage_served`) on the three machines: a client runs only against the
 //! image its note names, never on a kernel without it, never on the window,
-//! and an unknown critical note is refused. Canaries:
+//! and an unknown critical note is refused; the boot keeps only the
+//! SYSIMG.ELF the build sealed (`sysimage_file`). Canaries:
 //! `sysimage-note-ignored-canary`, `sysimage-digest-unchecked-canary`,
-//! `sysimage-overlap-canary`, `note-unknown-ignored-canary`.
+//! `sysimage-overlap-canary`, `note-unknown-ignored-canary`,
+//! `sysimage-boot-unverified-canary`.
 
 use super::elf_bounds::{
-    parse_header, sysimage_note, SegWalk, SysImage, SysImageRefusal, WalkEnd, WalkReject, EM_AARCH64, EM_RISCV,
-    EM_X86_64, PT_LOAD, PT_NOTE,
+    parse_header, sysimage_file, sysimage_note, SegWalk, SysImage, SysImageFile, SysImageFileRefusal, SysImageRefusal,
+    WalkEnd, WalkReject, EM_AARCH64, EM_RISCV, EM_X86_64, PT_LOAD, PT_NOTE,
 };
 use super::elf_walk::{image, params, Ph};
 
@@ -152,5 +154,63 @@ fn unknown_critical_note_is_refused() {
         let opt = [(0x8000_0077, vec![0u8; 4])];
         let img = client(m, &[note_ph(&opt), TEXT], &opt);
         assert_eq!(run(m, &img, None).map(|e| e.sysimage), Ok(None));
+    }
+}
+
+const PAGE: usize = 0x1000;
+
+/// SYSIMG.ELF as the packer writes it: a header page, then one page of
+/// read-only data at `IMG.base` and one of text after it, flags as given.
+fn sysimage(m: u16, ro_flags: u32, rx_flags: u32) -> Vec<u8> {
+    let base = IMG.base;
+    let mut b = image(m, 0, &[
+        (PT_LOAD, ro_flags, PAGE as u64, base, 0x40, 0x40),
+        (PT_LOAD, rx_flags, 2 * PAGE as u64, base + PAGE as u64, 0x80, 0x80),
+    ], 3 * PAGE);
+    b[2 * PAGE..2 * PAGE + 4].copy_from_slice(&[0x13, 0, 0, 0]);
+    b
+}
+
+fn boot(file: &[u8], digest: [u8; 32], expected: Option<[u8; 32]>, m: u16) -> Result<SysImageFile, SysImageFileRefusal> {
+    sysimage_file(file, &digest, expected, m, params(m, true).limits)
+}
+
+/// **The boot maps the image the build sealed**, read-only data then text.
+#[test]
+fn boot_takes_the_sealed_image() {
+    for m in MACHINES {
+        let got = boot(&sysimage(m, 4, 5), [7; 32], Some([7; 32]), m);
+        assert_eq!(got, Ok(SysImageFile { base: IMG.base as usize, text: IMG.base as usize + PAGE, len: 2 * PAGE }));
+    }
+}
+
+/// **A tampered SYSIMG.ELF is refused at boot**: its digest is not the one
+/// the build compiled in.
+///
+/// **Canary.** `sysimage-boot-unverified-canary`: the boot keeps it.
+#[test]
+fn boot_refuses_a_tampered_image() {
+    for m in MACHINES {
+        assert_eq!(boot(&sysimage(m, 4, 5), [8; 32], Some([7; 32]), m), Err(SysImageFileRefusal::Digest));
+    }
+}
+
+/// **A build without an image maps none**, and its clients are refused.
+#[test]
+fn missing_image_maps_nothing() {
+    for m in MACHINES {
+        assert_eq!(boot(&sysimage(m, 4, 5), [7; 32], None, m), Err(SysImageFileRefusal::NotBuilt));
+        assert_eq!(run(m, &bound(m, IMG), None).err(), Some(WalkReject::SysImage(SysImageRefusal::NoImage)));
+    }
+}
+
+/// **The image is never writable**: a writable or executable read-only
+/// segment, or a writable text segment, is refused.
+#[test]
+fn writable_image_is_refused() {
+    for m in MACHINES {
+        for (ro, rx) in [(6, 5), (5, 5), (4, 7), (4, 4)] {
+            assert_eq!(boot(&sysimage(m, ro, rx), [7; 32], Some([7; 32]), m), Err(SysImageFileRefusal::Layout), "{ro} {rx}");
+        }
     }
 }

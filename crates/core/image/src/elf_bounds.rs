@@ -378,6 +378,105 @@ pub fn sysimage_served(named: SysImage, loaded: Option<SysImage>) -> Result<SysI
     }
 }
 
+/// The two segments of SYSIMG.ELF as the kernel maps them: read-only data
+/// from `base`, text from `text` up to `base + len`, both whole pages. The
+/// window's bytes sit in the file from offset `page`, page for page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SysImageFile {
+    pub base: usize,
+    pub text: usize,
+    pub len: usize,
+}
+
+/// Why the boot refused SYSIMG.ELF: the kernel then maps no image, and every
+/// client is refused ([`SysImageRefusal::NoImage`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysImageFileRefusal {
+    /// The build compiled in no digest: it has no system image.
+    NotBuilt,
+    /// The volume has no SYSIMG.ELF, or it does not read whole.
+    Missing,
+    /// Its SHA-256 is not the one the build compiled in.
+    Digest,
+    /// Its headers are not exactly one read-only and one read-execute
+    /// segment, page for page from offset `page`, inside the user range.
+    Layout,
+}
+
+impl core::fmt::Display for SysImageFileRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            SysImageFileRefusal::NotBuilt => "the build has no system image",
+            SysImageFileRefusal::Missing => "SYSIMG.ELF is missing or unreadable",
+            SysImageFileRefusal::Digest => "SYSIMG.ELF is not the image this build sealed",
+            SysImageFileRefusal::Layout => "SYSIMG.ELF is not laid out as a system image",
+        })
+    }
+}
+
+/// Is `file` (whose SHA-256 is `digest`) the system image the build sealed
+/// (`expected`), laid out for `machine` with `limits`? Canary
+/// `sysimage-boot-unverified-canary`: any digest is taken.
+pub fn sysimage_file(
+    file: &[u8],
+    digest: &[u8; 32],
+    expected: Option<[u8; 32]>,
+    machine: u16,
+    limits: SegLimits,
+) -> Result<SysImageFile, SysImageFileRefusal> {
+    let expected = expected.ok_or(SysImageFileRefusal::NotBuilt)?;
+    if *digest != expected && !cfg!(feature = "sysimage-boot-unverified-canary") {
+        return Err(SysImageFileRefusal::Digest);
+    }
+    let bad = SysImageFileRefusal::Layout;
+    let hdr = parse_header(file, machine).ok_or(bad)?;
+    let page = limits.page_size;
+    let mut loads = [(0u32, 0usize, 0usize, 0usize, 0usize); 2];
+    let mut n = 0usize;
+    for i in 0..hdr.phnum {
+        let ph = i.checked_mul(hdr.phentsize).and_then(|x| x.checked_add(hdr.phoff)).ok_or(bad)?;
+        if ph.checked_add(56).map_or(true, |e| e > file.len()) {
+            return Err(bad);
+        }
+        if rd32(file, ph) != PT_LOAD {
+            continue;
+        }
+        if n == 2 {
+            return Err(bad);
+        }
+        let (flags, off, va) = (rd32(file, ph + 4), rd64(file, ph + 8) as usize, rd64(file, ph + 16) as usize);
+        let (filesz, memsz) = (rd64(file, ph + 32) as usize, rd64(file, ph + 40) as usize);
+        loads[n] = (flags, off, va, filesz, memsz);
+        n += 1;
+    }
+    let [(rf, roff, base, rsz, rmem), (xf, xoff, text, xsz, xmem)] = loads;
+    let in_file = |off: usize, va: usize, sz: usize| {
+        va.checked_sub(base).and_then(|d| page.checked_add(d)) == Some(off)
+            && off.checked_add(sz).is_some_and(|e| e <= file.len())
+    };
+    let end = text.checked_add(xsz).map(|e| page_up(e, page)).ok_or(bad)?;
+    let ok = n == 2
+        && rf == PF_R_FLAG
+        && xf == PF_R_FLAG | PF_X
+        && rsz == rmem
+        && xsz == xmem
+        && base % page == 0
+        && text % page == 0
+        && base >= limits.guard_limit
+        && base.checked_add(rsz).is_some_and(|e| e <= text)
+        && end <= limits.low_max
+        && in_file(roff, base, rsz)
+        && in_file(xoff, text, xsz)
+        && file.len() == page + (end - base);
+    if !ok {
+        return Err(bad);
+    }
+    Ok(SysImageFile { base, text, len: end - base })
+}
+
+/// `PF_R` of a program header's `p_flags`.
+pub const PF_R_FLAG: u32 = 4;
+
 /// Every note named `AZOS` in the `PT_NOTE` program header at byte `ph` of
 /// `elf`, in order, as `(type, descriptor)`. `None` when the segment or a
 /// note in it does not parse; the notes before that point were handed to `f`.

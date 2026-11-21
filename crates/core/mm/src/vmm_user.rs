@@ -173,7 +173,7 @@ fn kernel_shared_user_frame(phys: usize) -> bool {
     }
     let vdso = crate::vdso::vdso_phys();
     let tramp = crate::vdso::code_page_phys();
-    (vdso != 0 && phys == vdso) || (tramp != 0 && phys == tramp)
+    (vdso != 0 && phys == vdso) || (tramp != 0 && phys == tramp) || crate::sealed::contains(phys)
 }
 
 /// Does the user leaf at `vaddr` map a [`kernel_shared_user_frame`]? What

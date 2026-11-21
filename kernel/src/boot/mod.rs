@@ -46,6 +46,8 @@ pub(crate) use config_auth::*;
 pub(crate) mod entropy_pool;
 mod topology;
 pub(crate) use topology::*;
+mod sysimage;
+pub(crate) use sysimage::install_sysimage;
 #[cfg(feature = "energy")]
 mod energy;
 #[cfg(feature = "energy")]

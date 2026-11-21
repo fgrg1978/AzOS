@@ -39,6 +39,9 @@ image-aux-unchecked-canary = []
 # of another digest, `sysimage-overlap-canary` lets a segment sit on the
 # window, `note-unknown-ignored-canary` ignores a critical note of an unknown
 # type.
+# `sysimage-boot-unverified-canary` takes a SYSIMG.ELF of any digest
+# (`elf_bounds::sysimage_file`).
+sysimage-boot-unverified-canary = []
 sysimage-note-ignored-canary = []
 sysimage-digest-unchecked-canary = []
 sysimage-overlap-canary = []

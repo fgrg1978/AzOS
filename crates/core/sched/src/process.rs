@@ -149,7 +149,7 @@ pub use azos_image::elf_bounds;
 /// definitions. This is the only place they are named together; `elf_bounds`
 /// declares none of them itself, so there is nothing to drift.
 #[inline]
-const fn seg_limits() -> elf_bounds::SegLimits {
+pub(crate) const fn seg_limits() -> elf_bounds::SegLimits {
     elf_bounds::SegLimits {
         guard_limit: vmm::USER_GUARD_LIMIT,
         low_max: USER_LOW_MAX,
@@ -165,7 +165,7 @@ const fn seg_limits() -> elf_bounds::SegLimits {
 /// seccomp image binding, so a host build expects EM_RISCV. A "matches
 /// neither ISA" value turned that test's real machine-check pass into a
 /// rejection before the loader got to the check the test is about.
-const EXPECTED_MACHINE: u16 = <azos_arch::ArchImpl as ArchPlatform>::ELF_MACHINE;
+pub(crate) const EXPECTED_MACHINE: u16 = <azos_arch::ArchImpl as ArchPlatform>::ELF_MACHINE;
 const _: () = assert!(matches!(EXPECTED_MACHINE, elf_bounds::EM_RISCV | elf_bounds::EM_AARCH64 | elf_bounds::EM_X86_64));
 
 /// Everything the header walk is told ([`elf_bounds::ImageParams`]).
@@ -791,6 +791,7 @@ pub(crate) fn load_elf_cached(
     let _ = crate::scheduler::take_current_pt_build();
     let user_pt = vmm::create_pagetable().ok()?;
     let built = azos_mm::image_frames::map_into(pages, user_pt)
+        .filter(|_| pages.sealed() == 0 || crate::sysimage::map_into(user_pt).is_some())
         .and_then(|n| finish_user_space(user_pt, entry, brk as usize, n, stack));
     match built {
         Some(mut ctx) => {
@@ -1114,6 +1115,10 @@ fn load_elf_into(
     // instruction alignment, or not in a file-backed executable segment.
     let end = walk.finish();
     if !end.entry_ok {
+        return None;
+    }
+    // The system image the note named and the walk matched: its frames, shared.
+    if end.sysimage.is_some() && crate::sysimage::map_into(user_pt).is_none() {
         return None;
     }
     let (stack_req, native) = (end.stack_req, end.native);
