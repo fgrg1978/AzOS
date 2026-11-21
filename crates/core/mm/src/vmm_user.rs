@@ -2,87 +2,22 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::*;
 
-/// Is the frame behind this user leaf the task's own, and therefore its to
-/// release?
+/// Is the frame behind this user leaf the task's own?
 ///
-/// Four conditions, and each excludes a different kind of frame that a user
-/// page table can legitimately point at without owning:
-///
-/// * **No `USER` bit** — a kernel mapping that reached a user table. Never
-///   ours. This arm has **no test and cannot be given a useful one**: mutating
-///   it away fails nothing, because nothing upstream can put a kernel leaf
-///   where this function would see one. Kept as defence in depth, and
-///   recorded here as an untested guard rather than given a test that would
-///   pass against any mutation of it.
-///
-///   "Nothing upstream" is an enumeration, not a hope — re-derived
-///   because the previous wording credited it all to one guard and there are
-///   two. Every function in this file that WRITES a PTE, and what stops each:
-///
-///   - `map` and `unmap` — `write_would_enter_kernel_table`, which is the
-///     guard the old comment named.
-///   - `add_user_leaf_perms` — **not that guard.** It has its own: it refuses
-///     any leaf above L0 (a superpage means the kernel's merged entries, or
-///     a locked row's region, which must stay as mapped) and
-///     refuses any leaf without `USER`, so it can only ever rewrite a user
-///     leaf. Remove that `USER` check and this arm becomes reachable; the
-///     other guard will not catch it. (Its own doc comment, "Verified true,
-///     not just asserted", cites these same two lines back at this one.)
-///   - `remap_range` — never called with a user root: its only callers pass
-///     `kpt`, the kernel table, during boot-time permission hardening.
-///   - `map_mega` — with a user root from two callers, neither of which
-///     reaches this function: `map_recorded_mmio_into` (aarch64 device
-///     windows, `KERNEL_RW`: no `USER` bit) and `map_user_mega_range` (a
-///     locked row's boot-reserved region, Kconfig `LOCKED_HUGE_LEAVES`).
-///     Both are LEVEL-1 leaves, which teardown and `take_user_leaf` skip
-///     before they get here: only level-0 leaves are judged by this function.
-///
-///   So the property holds, and it holds through two independent mechanisms
-///   in different functions. A reader deleting one of them on the strength of
-///   the other is the failure this note exists to prevent.
-/// * **A mapping of frames another owner holds, anywhere.** Nothing here tells
-///   it from a task's own: no count, no marker. The space's records do (a
-///   shared object, a shared file, a physical range: the vDSO page, a device
-///   window, a ring page), and the callers clear those leaves first
-///   (`pager::unmap_shared`, from `release_range` and `aspace::destroy`). A
-///   reader who drops that call brings back a free of a frame another mapper
-///   or a device holds.
-/// * **The riscv64 sigreturn trampoline** — the kernel's own page, mapped
-///   executable in every address space by the loader, with no record: it is
-///   not a physical range, which is never executable.
-/// * **`cow::page_decref` says no** — a COW page another task still holds.
-///
-/// Extracted so `unmap_user_and_free` and `destroy_user_pagetable`
-/// cannot disagree about what a task owns. They used to be the same rule
-/// written once: teardown had it, and `sys_munmap` had nothing at all, which
-/// is how every mmap/munmap pair leaked its frames for the life of the boot.
+/// No `USER` bit: never ours (several checks keep a kernel leaf from arriving;
+/// dropping one makes this arm the backstop). Frames another owner holds have
+/// no count; callers clear those first. The riscv64 sigreturn trampoline is
+/// the kernel's page. `page_decref` refuses a page another task still holds.
 fn user_leaf_is_task_owned(l0: u64, tramp_phys: usize) -> bool {
     if !ARCH.pte_perms(l0).user { return false; }
     let phys = ARCH.pte_phys(l0);
-    // Nor the riscv64 sigreturn trampoline (the kernel's own page).
     if tramp_phys != 0 && phys == tramp_phys { return false; }
     crate::cow::page_decref(phys)
 }
 
-/// Unmap one user page and release its frame if the task owns it.
-///
-/// `sys_munmap` used `unmap`, which clears the PTE and frees nothing. There is
-/// no per-task frame list, and exit teardown only frees what is still mapped —
-/// so every `mmap` + `munmap` pair leaked its frames permanently. A fork+exec
-/// loop repeats it with a fresh break each time, and the end state is a PMM
-/// with nothing left: no further fork, exec, mmap or page-table allocation for
-/// the rest of the boot. For a robot that is not a crash, it is a machine that
-/// cannot respawn its controller.
-///
-/// Returns whether a frame was actually released, so a caller can count.
-///
-/// **`page_decref` has a side effect and is called exactly once per page**, in
-/// `user_leaf_is_task_owned`. Calling it twice for one unmap would drop a
-/// shared COW page while another task still reads it — the failure mode of a
-/// double free here is not a leak but kernel memory handed to two owners.
-///
-/// Single-page form of [`unmap_user_range_and_free`]; `sys_munmap` uses the
-/// range form. Kept for callers that remove one page (host tests today).
+/// Unmap one user page and free its frame if the task owns it.
+/// `page_decref` runs once inside [`user_leaf_is_task_owned`]; a second call
+/// would drop a shared COW page. The shootdown is before the free.
 pub fn unmap_user_and_free(pt_phys: usize, vaddr: usize) -> bool {
     // A page of a promoted block: split it first (`false` if it stays whole).
     if !split_user_mega(pt_phys, vaddr) {
@@ -110,14 +45,9 @@ pub const UNMAP_BATCH_PAGES: usize = 32;
 /// The same when they are held on a page of their own.
 pub const UNMAP_GATHER_PAGES: usize = PAGE_SIZE / core::mem::size_of::<usize>();
 
-/// [`unmap_user_and_free`] over `[start, end)`, with ONE shootdown per batch
-/// instead of one per page: clear the batch's PTEs, shoot them down, and only
-/// then free its frames. A range past [`UNMAP_BATCH_PAGES`] gathers its frames
-/// on a borrowed page, [`UNMAP_GATHER_PAGES`] per batch (Linux's `mmu_gather`
-/// batch page); with none to borrow, on the stack, where a batch alone may not
-/// reach `TLB_FLUSH_CEILING_PAGES`: a range past it then flushes each batch
-/// whole, as the ISA's shootdown does with any batch past it.
-/// Returns the frames released.
+/// [`unmap_user_and_free`] over `[start, end)`: clear a batch, shoot it down,
+/// then free. Past [`UNMAP_BATCH_PAGES`] the frames sit on a borrowed page.
+/// Returns frames released.
 pub fn unmap_user_range_and_free(pt_phys: usize, start: usize, end: usize) -> u32 {
     unmap_user_range(pt_phys, start, end, true)
 }
@@ -130,16 +60,11 @@ pub fn unmap_user_range_keep(pt_phys: usize, start: usize, end: usize) {
     unmap_user_range(pt_phys, start, end, false);
 }
 
-/// Clear the 4 KiB user leaf at `va` of `pt_phys`, freeing no frame and
-/// shooting nothing down: the caller does ([`shootdown_user_range`], over the
-/// range [`LeafClear::Cleared`] names) before the frame it named is read,
-/// reused or freed. The take of a shared object's page clears with the object
-/// table held and shoots down after it drops it (`memobj::memobj_swap_take`).
-/// A member of a contiguous run splits the run in place and names the whole run;
-/// on an ISA that needs break-before-make for that (aarch64 without FEAT_BBM
-/// level 2) the split's shootdown runs here, a broadcast with no IPI. A
-/// translation that is not the task's to clear (a block, a kernel table, a copy
-/// of a kernel translation) is [`LeafClear::Refused`].
+/// Clear the 4 KiB user leaf at `va`, freeing nothing and shooting nothing
+/// down: the caller does ([`shootdown_user_range`]) before the frame is reused.
+/// A contiguous-run member splits the run here; on aarch64 without FEAT_BBM
+/// level 2 that split's shootdown is a broadcast with no IPI.
+/// [`LeafClear::Refused`]: a block, a kernel table, or a copied kernel translation.
 pub fn clear_user_leaf_unflushed(pt_phys: usize, va: usize) -> LeafClear {
     let va = va & !(PAGE_SIZE - 1);
     match take_leaf0(pt_phys, va, false, true) {
@@ -239,12 +164,9 @@ pub enum UserPage {
     Other,
 }
 
-/// Classify the page at `vaddr` (page-aligned) of the user table `pt_phys`.
-/// The kernel's frames every address space maps the same (the vDSO data page,
-/// the signal trampoline): a user's page table never gets write on them.
-/// `mprotect(RW)` on the vDSO wrote the one global frame in place while it
-/// had no other counted holder, and made it copy-on-write otherwise. Gate
-/// canary `vdso-write-canary`: answers `false`.
+/// The vDSO page and the signal trampoline: every address space maps the same
+/// frames, so a user table never gets write on them. Canary `vdso-write-canary`:
+/// answers `false`.
 fn kernel_shared_user_frame(phys: usize) -> bool {
     if cfg!(feature = "vdso-write-canary") {
         return false;
@@ -290,21 +212,11 @@ pub fn user_page(pt_phys: usize, vaddr: usize) -> UserPage {
     if !f.user { UserPage::Other } else { UserPage::Leaf { exec: f.exec } }
 }
 
-/// Give every user leaf in `[start, end)` exactly the
-/// write permission `write` (`mprotect`), then one shootdown of the
-/// range if anything changed. Read stays; execute is never combined with
-/// write (a leaf with execute is left alone when `write`; the caller refuses
-/// that range first).
-///
-/// **Copy-on-write.** A COW leaf is read-only and shared with another
-/// address space. Made writable it stays COW: the next store breaks it, as it
-/// would have before (the page was writable when the fork made it COW). Made
-/// read-only it loses the COW marker, so a store faults instead of breaking
-/// it into a writable copy; its frame stays shared and counted.
-/// A plain read-only leaf whose frame another space maps (a fork
-/// shares read-only pages as they are) made writable becomes COW too, never
-/// writable in place (`rewrite_leaf_write`). Returns how many entries
-/// changed.
+/// Give every user leaf in `[start, end)` write permission `write`, then one
+/// shootdown if anything changed. Execute is never combined with write.
+/// A COW leaf made writable stays COW; made read-only it loses the marker.
+/// A read-only leaf another space maps becomes COW rather than writable in
+/// place. Returns how many entries changed.
 pub fn protect_user_range(pt_phys: usize, start: usize, end: usize, write: bool) -> usize {
     let mut changed = protect_megas(pt_phys, start, end, write);
     let first = start & !(PAGE_SIZE - 1);
@@ -341,19 +253,11 @@ pub fn protect_user_range(pt_phys: usize, start: usize, end: usize, write: bool)
     changed
 }
 
-/// Rewrite the user leaf at `ptr` (now `pte`, permissions `f`, never
-/// executable when `write`) with `write` as its write permission and no COW
-/// marker. When write is ADDED and the frame has another
-/// holder (a fork shared it read-only, or it is copy-on-write), the leaf is
-/// made copy-on-write instead, so the first store breaks it into this space's
-/// own copy; setting the bit would let this space write a frame another
-/// space maps (a fork child's `mprotect(RW)` wrote its parent's page). The
-/// count is read, the entry written, and the count read again: a fork that
-/// counts the frame (`fork_cow_shared_held`: addref, then swap the parent's entry)
-/// between the first read and the write either swaps the entry after it (and
-/// makes it copy-on-write itself) or is seen by the second read, which makes
-/// it copy-on-write here.
-/// Gate canary `mprotect-shared-canary`: the bit is set whatever the count.
+/// Set `write` on the user leaf at `ptr` and clear COW, unless another holder
+/// exists: then the leaf becomes COW, so this space cannot write a frame
+/// another maps. The count is read, the entry written, and the count read
+/// again; a fork that addrefs between them is caught by the second read.
+/// Canary `mprotect-shared-canary`: the bit is set whatever the count.
 fn rewrite_leaf_write(ptr: *mut u64, pte: u64, f: PagePerms, write: bool) -> bool {
     let phys = ARCH.pte_phys(pte);
     let Ok(word) = ARCH.pte_make_leaf(phys, PagePerms { write, ..f }, 0) else { return false };
@@ -369,21 +273,10 @@ fn rewrite_leaf_write(ptr: *mut u64, pte: u64, f: PagePerms, write: bool) -> boo
     true
 }
 
-/// Set (`write == true`) or clear (`false`) the write permission of every
-/// 4 KiB USER leaf in `[start, end)` of the user table rooted at `pt_phys`,
-/// then shoot the range down on every hart that may hold it — ONE shootdown
-/// for the whole range, and only if a leaf changed. Returns how many leaves
-/// changed. For `mprotect` and `SYS_MO_MAP`'s protect form.
-///
-/// Touches only what [`add_user_leaf_perms`] would: L0 leaves that are
-/// already `USER`, below any kernel table (`write_would_enter_kernel_table`
-/// refuses the rest), never a megapage or gigapage. Write is never added to
-/// an executable leaf (W^X). A missing leaf is skipped: a page that is not
-/// mapped has nothing to protect. Every other permission bit is carried over.
-///
-/// The removal needs its shootdown before it is a guarantee (another hart may
-/// cache the writable translation); the give-back is shot down as well, so a
-/// hart holding the read-only translation does not fault once more on it.
+/// Set or clear write on every 4 KiB USER leaf in `[start, end)`, then one
+/// shootdown if a leaf changed. Same leaves as [`add_user_leaf_perms`]: never
+/// a kernel table, a superpage, or write added to an executable leaf. The
+/// removal's shootdown is what makes it a guarantee.
 pub fn set_user_range_write(pt_phys: usize, start: usize, end: usize, write: bool) -> usize {
     let mut changed = protect_megas(pt_phys, start, end, write);
     let first = start & !(PAGE_SIZE - 1);
@@ -407,18 +300,14 @@ pub fn set_user_range_write(pt_phys: usize, start: usize, end: usize, write: boo
     changed
 }
 
-/// Flip every 4 KiB USER leaf in `[start, end)` from read-write to
-/// read-execute, ALL OR NOTHING, then shoot the range down on every hart:
-/// [`freeze_user_range`] and [`ExecFreeze::commit`] with nothing between.
-/// Returns the number of pages flipped, or `Err` with nothing changed.
+/// Flip every 4 KiB USER leaf in `[start, end)` to read-execute, all or
+/// nothing, then shoot the range down. `Err` changes nothing.
 pub fn set_user_range_exec(pt_phys: usize, start: usize, end: usize) -> KResult<usize> {
     Ok(freeze_user_range(pt_phys, start, end)?.commit())
 }
 
-/// A user range made read-only and not executable by [`freeze_user_range`],
-/// the reclaimer held off it until [`ExecFreeze::commit`] or
-/// [`ExecFreeze::abort`] consumes this. Nothing in the range can be written
-/// or executed while it lives, and no page of it is taken by the reclaimer.
+/// A range [`freeze_user_range`] made read-only and not executable. The
+/// reclaimer stays off it until [`ExecFreeze::commit`] or [`ExecFreeze::abort`].
 #[must_use = "a frozen range stays read-only until it is committed or aborted"]
 pub struct ExecFreeze {
     pt: usize,
@@ -427,30 +316,12 @@ pub struct ExecFreeze {
     _reclaim: Option<crate::pager::ReclaimPause>,
 }
 
-/// Phase one of the only path that turns ring-3 data into ring-3 code
-/// (`DOMAIN_MODULE_MAP_X`): every 4 KiB USER leaf in `[start, end)` goes from
-/// read-write to **read-only, not executable**, ALL OR NOTHING, and the range
-/// is shot down on every hart (kernel copies in flight through the page
-/// finish first), so the caller can look at bytes no thread can change and
-/// none can run, then [`ExecFreeze::commit`] or [`ExecFreeze::abort`].
-///
-/// Every page must be, before anything is written:
-///
-/// * a valid L0 leaf the user-image mapper produced (no megapage, no kernel
-///   table: [`user_l0_leaf`]), `USER`, readable, **writable, not executable**
-///   (a page that is already executable, or read-only, was not produced by
-///   `sys_mmap` for this purpose);
-/// * not copy-on-write and held by no other task (`page_getref` <= 1): a
-///   frame another address space still maps would become executable there
-///   through a write here, or change under this task's code;
-/// * in no mapping of a shared object, of a file or of a physical range
-///   (`pager::has_whole`; a device window, the vDSO page): their frames are
-///   another owner's and carry no count, so only the record says another
-///   writer reaches them.
-///
-/// The space's records are held from the look at them to the last store; the
-/// reclaim pause is returned in the guard, so a page cannot be swapped out
-/// and come back writable and not executable before the commit.
+/// Make every 4 KiB USER leaf in `[start, end)` read-only and not executable,
+/// all or nothing, then shoot the range down. The only path that turns ring-3
+/// data into code. Every page must already be a writable, non-executable user
+/// leaf, not shared and in no shared, file or physical mapping. The reclaimer
+/// stays off until commit, so a page cannot come back writable. `Err` changes
+/// nothing.
 pub fn freeze_user_range(pt_phys: usize, start: usize, end: usize) -> KResult<ExecFreeze> {
     if start & (PAGE_SIZE - 1) != 0 || end <= start || end & (PAGE_SIZE - 1) != 0 {
         return Err(KernelError::InvalidArg);
@@ -605,13 +476,10 @@ fn user_l0_leaf(pt_phys: usize, vaddr: usize) -> Option<*mut u64> {
     Some(l0_ptr)
 }
 
-/// Clear the 4 KiB user leaf at `vaddr` WITHOUT invalidating any TLB, and say
-/// what the caller must release once it has: `None` if there was no leaf of
-/// ours to clear (not mapped, a megapage/gigapage — the kernel's, or a locked
-/// row's region —, a kernel table), `Some(0)`
-/// if one was cleared but its frame is not the task's (`free` was not asked,
-/// the trampoline, a COW sibling still holds it), `Some(phys)` if the frame is the task's own.
-/// The caller MUST shoot the address down before freeing `phys`.
+/// Clear the 4 KiB user leaf at `vaddr` without a TLB shootdown.
+/// `None`: nothing of ours (absent, a superpage, a kernel table). `Some(0)`:
+/// cleared, frame not the task's. `Some(phys)`: the task's frame. The caller
+/// shoots the address down before freeing `phys`.
 fn take_user_leaf(pt_phys: usize, vaddr: usize, free: bool) -> Option<usize> {
     match take_leaf0(pt_phys, vaddr, free, false) {
         Took::Cleared { owned, .. } => Some(owned),
@@ -637,11 +505,8 @@ enum Took {
 fn take_leaf0(pt_phys: usize, vaddr: usize, free: bool, defer: bool) -> Took {
     if write_would_enter_kernel_table(pt_phys, vaddr) { return Took::Refused; }
 
-    // Descend by hand rather than through `walk`, for the same reason `unmap`
-    // does: `walk` returns a megapage or gigapage leaf directly, and treating
-    // one as a 4 KiB page would hand `page_decref` the base of a 2 MiB region.
-    // Neither is ever created by `map`, so reaching one means a kernel mapping,
-    // and it is not ours to touch.
+    // Not `walk`: it returns a superpage leaf, and treating that as 4 KiB
+    // would hand `page_decref` the base of a 2 MiB region.
     let l2t = l2_table(pt_phys, vaddr);
     if no_l2(l2t) { return Took::Absent; }
     let vpn2 = ARCH.vpn(vaddr, 2);
@@ -663,9 +528,7 @@ fn take_leaf0(pt_phys: usize, vaddr: usize, free: bool, defer: bool) -> Took {
     if !ARCH.pte_is_valid(l0) || !ARCH.pte_is_leaf(l0, 0) {
         return if split.is_some() { Took::Cleared { owned: 0, split } } else { Took::Absent };
     }
-    // N12i: a copy of the kernel's own translation (a device window the
-    // merge put in this table) is not the task's to clear or hand to the
-    // frame free.
+    // A copy of the kernel's translation is not the task's to clear or free.
     if !user_may_modify(l0, vaddr, 0) { return Took::Refused; }
 
     let owned = free && user_leaf_is_task_owned(l0, crate::vdso::sigtramp_phys());
@@ -676,49 +539,16 @@ fn take_leaf0(pt_phys: usize, vaddr: usize, free: bool, defer: bool) -> Took {
     Took::Cleared { owned: if owned { phys } else { 0 }, split }
 }
 
-/// Tear down a **user** page table: free its own intermediate tables and its
-/// USER leaf pages, and release its `PT_META` slot.
-///
-/// This is the teardown [`destroy_pagetable`] cannot be: that one recurses
-/// into every valid non-leaf entry, which on a user PT that has been through
-/// [`copy_kernel_entries_to_user`] means walking into — and freeing — the
-/// kernel's own L1/L0 tables. Handing those frames back to the PMM while the
-/// kernel is still executing out of them is not a leak, it is a machine that
-/// stops.
-///
-/// Kernel tables are grafted in at two different depths and both must be
-/// recognised:
-///   - **L2**: a VPN[2] slot the user never touched holds a copy of the
-///     kernel's L2 PTE, i.e. a pointer to the kernel's L1 table.
-///   - **L1**: at VPN[2]=0 the user owns the L1 table, but individual slots
-///     inside it (CLINT, PLIC, UART, …) point at the kernel's L0 tables.
-///     A teardown that compared only at L2 would recurse into the user's own
-///     L1, reach slot 16, and free the kernel's CLINT L0 table — a corruption
-///     that surfaces at a random later moment, nowhere near this code.
-///
-/// Leaf pages are released through [`crate::cow::page_decref`], so a page
-/// still shared with a forked peer survives; an untracked (sole-owner) page is
-/// freed. The mappings of frames another owner holds (a shared object, a
-/// shared file, a physical range such as the vDSO page) are records of the
-/// address space, and their leaves are cleared before this runs
-/// (`pager::forget`): no leaf here is one.
-///
-/// The ROOT frame is freed last, after the full 512-slot L2 walk, and the
-/// teardown is **refused, whole, while any hart still translates through
-/// `pt_phys`** ([`azos_arch_api::Mmu::root_holders`]): it returns that hart mask
-/// and frees nothing — leaf pages, L0/L1 tables and the root alike, because a
-/// live root reaches all of them. A leaked address space is a bounded loss; its
-/// frames reissued under a hart that still walks them is the page fault on
-/// kernel text this check was added for (a dying hart kept the root in `satp`
-/// while another hart's slot claim freed it and reused the frame). Returns 0
-/// when the table was torn down (or `pt_phys` is 0).
+/// Tear down a user page table: its tables and USER leaves, then the `PT_META`
+/// slot. [`destroy_pagetable`] would free kernel tables grafted in. Another
+/// owner's frames are cleared first. Refused whole, freeing nothing, while any
+/// hart still translates through it: reissuing a frame under a live walker
+/// faults in kernel text. Returns that hart mask, or 0.
 pub fn destroy_user_pagetable(pt_phys: usize) -> usize {
     if pt_phys == 0 { return 0; }
-    // Out of the merged-root roster before the first frame is freed (N12g):
-    // `propagate_kernel_entries` writes into roster roots under `PT_META`,
-    // one hold per root, and this lock acquisition orders after any
-    // per-root merge in progress. A refused
-    // teardown below leaks the root; it stays out of the roster.
+    // Out of the merged-root roster before the first frame is freed.
+    // `propagate_kernel_entries` writes roster roots under `PT_META`, and this
+    // lock orders after a merge in progress. A refused teardown leaks the root.
     meta_set_merged(pt_phys, false);
 
     let holders = ARCH.root_holders(pt_phys);
@@ -739,11 +569,10 @@ pub fn destroy_user_pagetable(pt_phys: usize) -> usize {
             let l2: u64 = unsafe {
                 core::ptr::read_volatile((crate::addr::phys_to_virt(u_l2 + vpn2 * 8)) as *const u64)
             };
-            // Gigapage leaves are only ever created by the kernel mapper.
+            // A kernel gigapage: not this table's.
             if !ARCH.pte_is_valid(l2) || ARCH.pte_is_leaf(l2, 2) { continue; }
             let u_l1 = ARCH.pte_phys(l2);
 
-            // Which L1 table does the kernel use for this slot (if any)?
             let k_l1 = if k_l2 != 0 {
                 let kpte: u64 = unsafe {
                     core::ptr::read_volatile((crate::addr::phys_to_virt(k_l2 + vpn2 * 8)) as *const u64)
@@ -769,13 +598,9 @@ pub fn destroy_user_pagetable(pt_phys: usize) -> usize {
                 let l1: u64 = unsafe {
                     core::ptr::read_volatile((crate::addr::phys_to_virt(u_l1 + vpn1 * 8)) as *const u64)
                 };
-                // A level-1 leaf is not this table's to free: a kernel mapping
-                // (the aarch64 device windows) or a locked row's region
-                // (`map_user_mega_range`, Kconfig LOCKED_HUGE_LEAVES), which is
-                // a physical range of the space and was cleared with its record —
-                // leave it alone. The exception is a promoted block (Kconfig
-                // MM_THP_RESV): a USER leaf onto frames the task's own, freed one
-                // by one.
+                // A level-1 leaf is not this table's: a kernel mapping, a locked
+                // region's pinned frames, or (the exception) a promoted block
+                // of the task's own frames.
                 if !ARCH.pte_is_valid(l1) { continue; }
                 if ARCH.pte_is_leaf(l1, 1) {
                     if crate::resv::ENABLED && ARCH.pte_perms(l1).user
@@ -805,8 +630,7 @@ pub fn destroy_user_pagetable(pt_phys: usize) -> usize {
                         core::ptr::read_volatile((crate::addr::phys_to_virt(u_l0 + vpn0 * 8)) as *const u64)
                     };
                     if !ARCH.pte_is_valid(l0) || !ARCH.pte_is_leaf(l0, 0) { continue; }
-                    // A leaf without USER is a kernel mapping that found its way
-                    // in — never ours to free.
+                    // No USER bit: a kernel mapping, not ours.
                     if user_leaf_is_task_owned(l0, tramp_phys) {
                         let _ = pmm::free_page(PhysAddr::new(ARCH.pte_phys(l0)));
                     }
@@ -837,14 +661,10 @@ pub struct UserRun {
     pub exec: bool,
 }
 
-/// The runs of user pages mapped in the table at `pt_phys`, lowest address
-/// first: the first `out.len()` are stored, and the count of all of them is
-/// returned beside the stored count (`(stored, total)`). Read only, takes no
-/// lock and allocates nothing (the crash dump of a task a fault killed,
-/// `kernel/src/trap/crash.rs`). The pages it sees are the ones teardown
-/// would free or share: a leaf without USER and the tables borrowed from the
-/// kernel are skipped, a promoted block is one run of its size. Pages of a
-/// mapping not in the table are not listed.
+/// User-page runs in `pt_phys`, lowest address first. Stores the first
+/// `out.len()` and returns `(stored, total)`. Read only, no lock, no
+/// allocation (a fault-killed task's crash dump). Skips non-USER leaves and
+/// tables borrowed from the kernel; a promoted block is one run.
 pub fn user_runs(pt_phys: usize, out: &mut [UserRun]) -> (usize, usize) {
     struct Acc<'a> {
         out: &'a mut [UserRun],
@@ -924,18 +744,10 @@ pub fn user_runs(pt_phys: usize, out: &mut [UserRun]) -> (usize, usize) {
     (acc.stored, acc.total)
 }
 
-// ── Superpage reservations (Kconfig `MM_THP_RESV`) ──────────────────────────
-//
-// The page-table half of `crate::resv`: a fully filled reservation becomes ONE
-// level-1 USER leaf (a "promoted block"), and every operation that works on
-// 4 KiB leaves first settles the promoted blocks in its range, because most of
-// this file reads a user level-1 leaf as a locked row's region (never the
-// task's to touch). A promoted block is told from one by its frame: a locked
-// region's are pinned for the whole boot, a promoted block's came from the
-// page allocator and are the task's own, freed one by one.
-//
-// All of it folds to nothing when `resv::ENABLED` is false: `promoted_leaf`
-// answers `None` and every caller below tests it first.
+// A filled reservation becomes one level-1 user leaf. Callers that want 4 KiB
+// leaves settle those blocks first: a user level-1 leaf is otherwise a locked
+// row's region. A promoted block's frames are the task's; a locked region's
+// are pinned. Folds away when `resv::ENABLED` is false.
 
 const _: () = assert!(crate::resv::BLOCK_SIZE == MEGA_SIZE);
 
@@ -1025,30 +837,16 @@ pub(crate) fn user_block_untouched(pt_phys: usize, block_va: usize) -> bool {
     pt_word(ARCH.pte_phys(l2), ARCH.vpn(block_va, 1)).load(Ordering::Acquire) == ARCH.pte_empty()
 }
 
-/// Replace the level-1 word `old` of the block at `block_va` by `new`, a
-/// table for a leaf or a leaf for a table (`promote_user_block`,
-/// `split_user_mega`). `None`: the slot no longer held `old`, nothing
-/// changed. `Some(flushed)`: done; `flushed` says the old translations of the
-/// block's range are already gone on every CPU, so the caller's shootdown is
-/// not needed.
+/// Replace the level-1 word `old` at `block_va` with `new`. `None`: the slot
+/// no longer held `old`. `Some(flushed)`: done, and `flushed` means every CPU
+/// has already dropped the block's old translations.
 ///
-/// Without `Mmu::block_change_needs_bbm` one compare-and-swap, and the caller
-/// shoots down afterwards. With it, break-before-make:
-///
-/// 1. break: the slot becomes [`azos_arch_api::PTE_BBM_PARK`], invalid, by CAS
-///    from `old`, so a racing writer of the slot loses cleanly;
-/// 2. the shootdown of the block's range, a hardware broadcast on aarch64 (no
-///    IPI to wait for with interrupts off): when it returns no CPU holds a
-///    translation of the block or a walk of the old table;
-/// 3. make: `new` is stored and published.
-///
-/// Steps 1 to 3 run with interrupts off on one CPU, so the window is the
-/// shootdown's length and cannot be stretched by a preemption. A CPU that
-/// touches the block in the window takes a translation fault, and a software
-/// walk (`walk`, `translate`, the unmap and sweep paths) waits in [`l1_load`]
-/// for the make instead of reading the slot as empty. A fault handler of the
-/// space takes the table lock first, and `promote_user_block` holds it across
-/// the window, so the handler runs after the make.
+/// Without break-before-make, one CAS and the caller shoots down afterwards.
+/// With it: park the slot (`PTE_BBM_PARK`) by CAS, shoot the block down (an
+/// aarch64 broadcast, no IPI), then store `new`, interrupts off so a
+/// preemption cannot stretch the window. A walker waits in [`l1_load`] rather
+/// than reading the park as empty. The caller holds the space lock across the
+/// window, so a fault handler runs after the make.
 fn l1_replace(pt_phys: usize, block_va: usize, slot: &core::sync::atomic::AtomicU64, old: u64, new: u64) -> Option<bool> {
     if !ARCH.block_change_needs_bbm() {
         return crate::pt::pt_cas(slot, old, new).ok().map(|_| false);
@@ -1066,22 +864,12 @@ fn l1_replace(pt_phys: usize, block_va: usize, slot: &core::sync::atomic::Atomic
     broke.then_some(true)
 }
 
-/// Replace the level-0 table of the block at `block_va` with one level-1 leaf
-/// onto the run at `run_pa`, if the table holds exactly the run: every entry
-/// a valid user leaf onto frame `i` of the run, readable, writable iff
-/// `write`, not executable, not copy-on-write. The old table is returned for
-/// [`promote_finish`], which the caller runs after dropping its locks, with
-/// whether the change already flushed the block's translations. `None`:
-/// nothing changed. The caller holds the space's region record whole
-/// (`pager::after_install`'s lock), so the map cannot change under the swap.
-///
-/// The change is [`l1_replace`]: one compare-and-swap where the CPU does not
-/// need break-before-make (RISC-V, x86, an aarch64 system whose CPUs all have
-/// FEAT_BBM level 2; the map is the same before and after, as `unmap`'s split
-/// of a megapage already relies on), the break-before-make sequence on
-/// Cortex-A53 and A76 among others. QEMU does not model the conflict abort,
-/// so what the hardware does on the Raspberry Pi 3 and 5 is a board check;
-/// the host rows pin the order and the wait.
+/// Replace the block's level-0 table with one level-1 leaf onto `run_pa` when
+/// every entry is a user leaf of that run (writable iff `write`, not executable,
+/// not COW). `None`: nothing changed. Returns the old table and whether the
+/// swap already flushed. The caller holds the space lock. [`l1_replace`]: one
+/// CAS, or the BBM sequence on Cortex-A53 and A76 (QEMU does not model the
+/// conflict abort).
 pub(crate) fn promote_user_block(pt_phys: usize, block_va: usize, run_pa: usize, write: bool) -> Option<(usize, bool)> {
     if !crate::resv::ENABLED {
         return None;
@@ -1133,19 +921,10 @@ pub(crate) fn promote_finish(pt_phys: usize, block_va: usize, old_l0: usize, flu
     let _ = table_charge(pt_phys, TableCharge::Return);
 }
 
-/// Split the promoted block that maps `vaddr` back into 512 4 KiB leaves.
-/// `true` when no promoted block maps `vaddr` afterwards (there was none, or
-/// it is split); `false` when the table for it could not be had (the block
-/// stays a leaf).
-///
-/// The table is charged to the task like any other, but a refused charge does
-/// not stop the split: promotion gave the task a table back, and the one
-/// taken here replaces it.
-///
-/// A block-to-table change is the other direction of what FEAT_BBM guards,
-/// and goes through [`l1_replace`] too: on a CPU that needs break-before-make
-/// the block is unmapped for the length of the shootdown, and the threads of
-/// the space that touch it wait for the table.
+/// Split the promoted block at `vaddr` back into 4 KiB leaves. `true` when
+/// none remains; `false` when the table could not be had. A refused table
+/// charge does not stop the split: promotion gave a table back and this one
+/// replaces it. Goes through [`l1_replace`].
 pub(crate) fn split_user_mega(pt_phys: usize, vaddr: usize) -> bool {
     let Some((slot, w)) = promoted_leaf(pt_phys, vaddr) else { return true };
     let base = ARCH.pte_phys(w);
