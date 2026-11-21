@@ -2,27 +2,27 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Which domain a device sits in.
 //!
-//! A device is named by its PCI requester id (`bus << 8 | device << 3 |
-//! function`), the number every IOMMU flavour keys on; a platform device
-//! (virtio-mmio) has none and uses the default domain. The boot installs
-//! the default and one domain per device an IOMMU translates; a driver asks
+//! A PCI device is named by its requester id (`bus << 8 | device << 3 |
+//! function`), the number every IOMMU flavour keys on. A platform device
+//! (virtio-mmio) has none and uses the default domain. Boot installs the
+//! default, and one domain per device an IOMMU translates. A driver asks
 //! [`domain_for`] at probe and keeps the answer.
 //!
-//! A platform device may also differ from the default in two respects: its
-//! cache coherence, and the bus between it and memory. The firmware says so
-//! per device (device tree `dma-coherent`, and `dma-ranges` on a bus above
-//! it: a Raspberry Pi's VideoCore bus sees RAM at 0xc000_0000), the boot
-//! records the difference with [`declare_mmio`], and [`domain_for_mmio`]
-//! returns the default domain seen through it: same mapping rules, the
-//! device's own answer to `coherent()`, and every bus address moved by the
-//! bus's offset within the window it reaches.
+//! A platform device can also differ in cache coherence, and in the bus
+//! between it and memory. Firmware says so per device, with `dma-coherent` on
+//! the node and `dma-ranges` on a bus above it. A Raspberry Pi's VideoCore bus
+//! sees RAM at `0xc000_0000`. Boot records the difference with
+//! [`declare_mmio`]. [`domain_for_mmio`] is the default domain seen through
+//! that record. Mapping rules stay those of the default. `coherent()` is this
+//! device's answer. Every bus address is shifted by the bus offset, inside
+//! the window the bus reaches.
 
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::domain::{DmaDomain, IdentityDomain};
 
-/// Devices that can have a domain of their own at once.
+/// How many devices may have a domain of their own. The table does not grow.
 pub const MAX_BOUND: usize = 16;
 
 const EMPTY: u8 = 0;
@@ -35,8 +35,8 @@ struct Slot {
     domain: UnsafeCell<Option<&'static dyn DmaDomain>>,
 }
 
-// SAFETY: `dev` and `domain` are written only by the one installer that won
-// the EMPTY -> WRITING transition, and read only after READY (Acquire).
+// SAFETY: `dev` and `domain` are written only by the installer that won
+// EMPTY -> WRITING, and read only after a READY load with Acquire.
 unsafe impl Sync for Slot {}
 
 impl Slot {
@@ -48,7 +48,7 @@ impl Slot {
         if self.state.compare_exchange(EMPTY, WRITING, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
-        // SAFETY: we own the slot between WRITING and READY.
+        // SAFETY: this thread won EMPTY -> WRITING, so no other thread reads or writes the fields until READY.
         unsafe {
             *self.dev.get() = dev;
             *self.domain.get() = Some(d);
@@ -61,7 +61,7 @@ impl Slot {
         if self.state.load(Ordering::Acquire) != READY {
             return None;
         }
-        // SAFETY: READY means the installer finished; the fields never change again.
+        // SAFETY: READY was loaded with Acquire, pairing with the installer's Release. The fields are not written again.
         unsafe { (*self.domain.get()).map(|d| (*self.dev.get(), d)) }
     }
 }
@@ -69,31 +69,32 @@ impl Slot {
 static DEFAULT: Slot = Slot::new();
 static BOUND: [Slot; MAX_BOUND] = [const { Slot::new() }; MAX_BOUND];
 
-/// What a device with no domain of its own gets before the boot installs a
-/// default: unchecked, and coherent (the only machines without a boot-time
-/// answer are the ones that never asked).
+/// Domain used when boot has not installed a default yet. Unchecked, and
+/// coherent. The machines that never install one are the machines that never
+/// ask.
 static FALLBACK: IdentityDomain = IdentityDomain::new(true);
 
-/// The domain of a device nobody installed one for, usable in a `const`
-/// initialiser (a driver's `static` state starts out with it).
+/// Stand-in domain for a device nobody installed one for. Usable from a
+/// `const` initialiser, which is how a driver's `static` state starts.
 pub const fn fallback() -> &'static dyn DmaDomain {
     &FALLBACK
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallError {
-    /// A domain is already installed for that device (or as the default).
+    /// Already recorded. A domain for that device or for the default, or a
+    /// register range that overlaps one already stored. A reversed range counts.
     Taken,
-    /// `MAX_BOUND` devices already have one.
+    /// The fixed table for that kind of install is full ([`MAX_BOUND`] or [`MAX_MMIO`]).
     Full,
 }
 
-/// Install the domain of every device that has none of its own. Once.
+/// Install the domain used by every device that has none of its own. Once.
 pub fn install_default(d: &'static dyn DmaDomain) -> Result<(), InstallError> {
     if DEFAULT.install(0, d) { Ok(()) } else { Err(InstallError::Taken) }
 }
 
-/// Install the domain of the PCI device `requester_id`. Once per device.
+/// Install the domain of PCI device `requester_id`. Once for that device.
 pub fn install_for(requester_id: u32, d: &'static dyn DmaDomain) -> Result<(), InstallError> {
     if BOUND.iter().filter_map(Slot::get).any(|(dev, _)| dev == requester_id) {
         return Err(InstallError::Taken);
@@ -106,8 +107,8 @@ pub fn install_for(requester_id: u32, d: &'static dyn DmaDomain) -> Result<(), I
     Err(InstallError::Full)
 }
 
-/// The domain of a device: its own if one was installed, else the default,
-/// else an unchecked identity domain.
+/// Domain for `requester_id`. Its own if one was installed, otherwise the
+/// default, otherwise the unchecked identity stand-in.
 pub fn domain_for(requester_id: Option<u32>) -> &'static dyn DmaDomain {
     if let Some(id) = requester_id {
         if let Some((_, d)) = BOUND.iter().filter_map(Slot::get).find(|(dev, _)| *dev == id) {
@@ -120,39 +121,36 @@ pub fn domain_for(requester_id: Option<u32>) -> &'static dyn DmaDomain {
     }
 }
 
-// ---------------------------------------------------------------------
-// Platform devices whose coherence differs from the default's
-// ---------------------------------------------------------------------
-
-/// Platform devices that can differ from the default at once.
+/// Platform devices whose coherence or bus window may differ from the default.
 pub const MAX_MMIO: usize = 16;
 
-/// How a platform device differs from the default domain ([`declare_mmio`]).
+/// Where a platform device differs from the default domain. Recorded by [`declare_mmio`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MmioView {
-    /// Its coherence, `None` for the default's.
+    /// This device's coherence. `None` keeps the default domain's answer.
     pub coherent: Option<bool>,
-    /// What its bus adds to a CPU physical address (device tree `dma-ranges`).
+    /// What the device's bus adds to a CPU physical address. Device-tree `dma-ranges`.
     pub offset: u64,
-    /// The highest CPU physical address (inclusive) its bus reaches.
+    /// Highest CPU physical address (inclusive) this bus can reach.
     pub cpu_limit: u64,
 }
 
 impl MmioView {
-    /// The default domain with only the coherence changed.
+    /// Default domain, with only the coherence overridden. Offset stays zero and the window stays open.
     pub const fn coherent(coherent: bool) -> Self {
         MmioView { coherent: Some(coherent), offset: 0, cpu_limit: u64::MAX }
     }
 
-    /// The default domain behind a bus that adds `offset` to a CPU address
-    /// at or below `cpu_limit`.
+    /// Default domain behind a bus that adds `offset` to a CPU address at or below `cpu_limit`.
     pub const fn translated(offset: u64, cpu_limit: u64) -> Self {
         MmioView { coherent: None, offset, cpu_limit }
     }
 
-    /// The bus address of CPU address `pa` mapped `len` bytes long by the
-    /// default to `bus` (its CPU-side address in the default's numbering);
-    /// `None` past the window.
+    /// Where the default's bus address `bus` lands on this device's bus.
+    ///
+    /// `bus` is still the CPU physical address, in the default domain's
+    /// numbering, for a mapping `len` bytes long. `None` when that range runs
+    /// past the window.
     pub const fn bus_of(&self, bus: u64, len: usize) -> Option<u64> {
         match bus.checked_add(len as u64 - 1) {
             Some(end) if end <= self.cpu_limit => Some(bus.wrapping_add(self.offset)),
@@ -160,12 +158,12 @@ impl MmioView {
         }
     }
 
-    /// See [`DmaDomain::cpu_limit`].
+    /// CPU address to allocate under so the result stays within both this window and `bus_limit`. [`DmaDomain::cpu_limit`] is the driver-facing form.
     pub const fn cpu_limit_for(&self, bus_limit: u64) -> u64 {
         if self.offset == 0 {
             return if bus_limit < self.cpu_limit { bus_limit } else { self.cpu_limit };
         }
-        // The window is CPU [0, cpu_limit] at bus [offset, offset + cpu_limit].
+        // CPU [0, cpu_limit] is bus [offset, offset + cpu_limit]. A bus limit below `offset` reaches no CPU address.
         if bus_limit < self.offset {
             return 0;
         }
@@ -174,16 +172,15 @@ impl MmioView {
     }
 }
 
-/// The platform devices whose registers start in `[lo, hi]` and their view
-/// of the default domain.
+/// One recorded range of platform-device register bases, and how those devices see the default domain. `[lo, hi]` is inclusive.
 struct MmioSlot {
     state: AtomicU8,
     range: UnsafeCell<(u64, u64)>,
     view: UnsafeCell<MmioView>,
 }
 
-// SAFETY: as `Slot`: written only by the installer that won EMPTY -> WRITING,
-// read only after READY (Acquire).
+// SAFETY: `range` and `view` are written only by the installer that won
+// EMPTY -> WRITING, and read only after a READY load with Acquire.
 unsafe impl Sync for MmioSlot {}
 
 impl MmioSlot {
@@ -195,7 +192,7 @@ impl MmioSlot {
         if self.state.compare_exchange(EMPTY, WRITING, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
-        // SAFETY: we own the slot between WRITING and READY.
+        // SAFETY: the compare-exchange won, so this thread owns `range` and `view` until it stores READY.
         unsafe {
             *self.range.get() = range;
             *self.view.get() = view;
@@ -205,7 +202,7 @@ impl MmioSlot {
     }
 
     fn range(&self) -> Option<(u64, u64)> {
-        // SAFETY: READY means the installer finished; the fields never change again.
+        // SAFETY: the Acquire load of READY pairs with the declarer's Release. `range` is not written after that.
         (self.state.load(Ordering::Acquire) == READY).then(|| unsafe { *self.range.get() })
     }
 
@@ -214,7 +211,7 @@ impl MmioSlot {
     }
 
     fn view(&self) -> MmioView {
-        // SAFETY: only read through `domain_for_mmio`, after READY.
+        // SAFETY: callers reach this only after `holds` has observed READY. `view` does not change after that.
         unsafe { *self.view.get() }
     }
 }
@@ -256,12 +253,15 @@ impl DmaDomain for MmioSlot {
     }
 }
 
-/// Record how the platform devices whose registers start in `[lo, hi]` differ
-/// from the default domain (`view`: their coherence, their bus's offset and
-/// window): one device (`lo == hi`), or every device of a bus that moves
-/// their DMA alike (a Raspberry Pi's `/soc`). Once per device; the boot
-/// records only the devices that differ, and never a range with another
-/// device inside that does not share the view.
+/// Record how platform devices whose registers start in `[lo, hi]` differ
+/// from the default domain.
+///
+/// `view` carries their coherence, the bus offset, and the window. `lo == hi`
+/// is one device. A wider range is every device on a bus that moves DMA the
+/// same way, such as a Raspberry Pi's `/soc`. Once per range. Boot records
+/// only devices that differ, and never a range that also covers a device
+/// which does not share the view. A reversed range or an overlap is
+/// [`InstallError::Taken`].
 pub fn declare_mmio(lo: u64, hi: u64, view: MmioView) -> Result<(), InstallError> {
     if lo > hi || MMIO.iter().any(|s| s.range().is_some_and(|(a, b)| a <= hi && lo <= b)) {
         return Err(InstallError::Taken);
@@ -274,8 +274,8 @@ pub fn declare_mmio(lo: u64, hi: u64, view: MmioView) -> Result<(), InstallError
     Err(InstallError::Full)
 }
 
-/// The domain of the platform device whose registers start at `base`: the
-/// default seen through what the device declared, else the default.
+/// Domain of the platform device whose registers start at `base`. The default,
+/// seen through what that device declared, or the plain default if it declared nothing.
 pub fn domain_for_mmio(base: u64) -> &'static dyn DmaDomain {
     match MMIO.iter().find(|s| s.holds(base)) {
         Some(s) => s,
