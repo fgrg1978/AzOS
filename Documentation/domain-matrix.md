@@ -64,23 +64,23 @@ how options and presets work is in [config.md](config.md).
 | server | PRESET_SERVER | HWCLASS_SERVER |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 949. Domains: 11.
+Options and choices: 950. Domains: 11.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 912 | 250 | 37 | 0 |
-| robot | 945 | 287 | 4 | 32 |
-| industrial | 913 | 273 | 36 | 0 |
-| automotive | 912 | 275 | 37 | 0 |
-| firmware | 866 | 197 | 83 | 0 |
-| iot-hmi | 912 | 273 | 37 | 0 |
-| wearable | 866 | 209 | 83 | 0 |
-| gateway | 912 | 268 | 37 | 0 |
-| desktop | 912 | 284 | 37 | 0 |
-| server | 912 | 280 | 37 | 0 |
-| microvm | 912 | 233 | 37 | 0 |
+| generic | 913 | 251 | 37 | 0 |
+| robot | 946 | 288 | 4 | 32 |
+| industrial | 914 | 274 | 36 | 0 |
+| automotive | 913 | 276 | 37 | 0 |
+| firmware | 867 | 198 | 83 | 0 |
+| iot-hmi | 913 | 274 | 37 | 0 |
+| wearable | 867 | 210 | 83 | 0 |
+| gateway | 913 | 269 | 37 | 0 |
+| desktop | 913 | 285 | 37 | 0 |
+| server | 913 | 281 | 37 | 0 |
+| microvm | 913 | 234 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -821,6 +821,7 @@ On by default in exactly one domain, available in others:
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | server | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `DECISION_OWN_IDS` | Explainable decision records: a refusal hands back its Domain's own id | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `DECISION_RECORDS_CONSOLE` | Print every decision record on the console | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `DECISION_RECORDS_DEV` | Explainable decision records: the ring, every rule | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● |
 | `DECISION_REFUSALS_DURABLE` | Explainable decision records: durable receipt of every refusal | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
