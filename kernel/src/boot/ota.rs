@@ -41,8 +41,8 @@ pub(crate) fn install_boot_set() {
 #[cfg(feature = "key-rotation")]
 fn load_key_set() {
     let s = azos_ota::key_set_load(&mut |o| azos_recovery::key_rotation_record(o));
-    kprintln!("[KEYS] update key set: {} record(s) applied, key epoch floor {}, {} verifying key(s)",
-        s.applied, s.floor, s.verifying);
+    kprintln!("[KEYS] update key set: {} record(s) applied, key epoch floor {}, {} verifying key(s), genesis {:016x}",
+        s.applied, s.floor, s.verifying, s.genesis8);
     if let Some((at, why)) = s.stopped {
         azos_records::kwarn!("[KEYS] the record chain stops at byte {}: {:?}", at, why);
     }
